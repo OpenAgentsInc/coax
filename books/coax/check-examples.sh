@@ -61,6 +61,8 @@ trap 'find "$tmp" -depth -delete' EXIT
 fail=0
 for src in "${sources[@]}"; do
   unit=${src#examples/}; selected "${unit%.coax}" || continue
+  if [[ "$unit" == "ch26_psionic.coax" && ! -f ../../psionic/lib/tensor.coax ]]; then continue; fi
+  if [[ "$unit" == "ch26_verse.coax" && ! -f ../../metaverse/worlds/hud.coax ]]; then continue; fi
   name=${src%.coax}
   if [[ -f $name.out ]]; then
     expected_status=0

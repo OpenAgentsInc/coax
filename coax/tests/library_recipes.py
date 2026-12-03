@@ -52,6 +52,8 @@ class LibraryRecipesTests(unittest.TestCase):
         self.checks("ch26_protocol")
 
     def test_psionic_checks(self):
+        if not (ROOT / "psionic/lib/tensor.coax").is_file():
+            self.skipTest("standalone coax checkout: psionic absent")
         self.checks("ch26_psionic")
 
     def test_protocol_checked_o0_native_sanitized(self):
@@ -61,9 +63,13 @@ class LibraryRecipesTests(unittest.TestCase):
         self.native("ch26_protocol", "-O2")
 
     def test_psionic_checked_o0_native_sanitized(self):
+        if not (ROOT / "psionic/lib/tensor.coax").is_file():
+            self.skipTest("standalone coax checkout: psionic absent")
         self.native("ch26_psionic", "-O0")
 
     def test_psionic_checked_o2_native_sanitized(self):
+        if not (ROOT / "psionic/lib/tensor.coax").is_file():
+            self.skipTest("standalone coax checkout: psionic absent")
         self.native("ch26_psionic", "-O2")
 
 

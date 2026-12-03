@@ -1,4 +1,4 @@
-#import_proto "../../../proto/descriptors/ios-home.pb" as Home;
+#import_proto "ios-home.pb" as Home;
 #import "Basic";
 
 // The screen's own rules, applied after the codec has checked the wire.

@@ -1,4 +1,4 @@
-#import_proto "../../../proto/descriptors/ios-home.pb" as Home;
+#import_proto "ios-home.pb" as Home;
 #import "Basic";
 
 main :: () {

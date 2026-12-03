@@ -20,10 +20,10 @@ for mode in debug release; do
   "$out/demo" "$out/preview.pb"
 done
 if [[ -n ${PROTOC:-} ]]; then
-  "$PROTOC" --descriptor_set_in="$root/proto/descriptors/ios-home.pb" \
+  "$PROTOC" --descriptor_set_in="$root/books/coax/examples/ios-home.pb" \
     --decode=openagents.engine.v1.HudInvocation < "$out/preview.pb" > "$out/decoded.txt"
   diff -u expected-protoc.txt "$out/decoded.txt"
-  "$PROTOC" --descriptor_set_in="$root/proto/descriptors/ios-home.pb" \
+  "$PROTOC" --descriptor_set_in="$root/books/coax/examples/ios-home.pb" \
     --encode=openagents.engine.v1.HudInvocation < expected-protoc.txt > "$out/oracle.pb"
   cmp "$out/preview.pb" "$out/oracle.pb"
   echo "protoc: both directions agree"

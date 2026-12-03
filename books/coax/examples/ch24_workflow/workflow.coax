@@ -1,4 +1,4 @@
-#import_proto "../../../../proto/descriptors/ios-home.pb" as Book;
+#import_proto "../ios-home.pb" as Book;
 #load "../lib/ch15_request_policy.coax";
 
 // Representation only: decoded bytes grant no permission to invoke a HUD action.

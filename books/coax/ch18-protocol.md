@@ -76,7 +76,7 @@ encode it, and print the bytes.
 Filename: ch18_start_button.coax
 
 ```jai
-#import_proto "../../../proto/descriptors/ios-home.pb" as Home;
+#import_proto "ios-home.pb" as Home;
 #import "Basic";
 
 main :: () {
@@ -164,7 +164,7 @@ To read the generated declarations, or save them to a file, use
 `coax proto` from the repository root:
 
 ```shell
-$ coax proto proto/descriptors/ios-home.pb --prefix Home -o /tmp/home-codecs.coax
+$ coax proto books/coax/examples/ios-home.pb --prefix Home -o /tmp/home-codecs.coax
 $ wc -l /tmp/home-codecs.coax
     4769 /tmp/home-codecs.coax
 ```
@@ -209,7 +209,7 @@ missing and a field that's zero.
 Filename: ch18_home_config.coax
 
 ```jai
-#import_proto "../../../proto/descriptors/ios-home.pb" as Home;
+#import_proto "ios-home.pb" as Home;
 #import "Basic";
 
 main :: () {
@@ -381,7 +381,7 @@ Let's write that policy as a function and throw some bad input at it.
 Filename: ch18_admit.coax
 
 ```jai
-#import_proto "../../../proto/descriptors/ios-home.pb" as Home;
+#import_proto "ios-home.pb" as Home;
 #import "Basic";
 
 // The screen's own rules, applied after the codec has checked the wire.
@@ -530,7 +530,7 @@ them into a bounded scratch buffer and applies the screen's admission
 policy:
 
 ```jai
-#import_proto "../proto/descriptors/ios-home.pb" as Home;
+#import_proto "books/coax/examples/ios-home.pb" as Home;
 // ...
   config:=Home_HomeConfiguration_decode_minimal(scratch[0..<count]);
   if config.error!=0 {return false;}
