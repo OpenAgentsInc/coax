@@ -87,10 +87,12 @@ if [[ -n "$why" ]]; then
   steps=(); n="$(sed -n 's|^// tool.sh: run-steps \([0-9][0-9]*\)$|\1|p' "$src" | head -n 1)"; [[ -z "$n" ]] || steps=(--run-steps "$n")
   release=(); ! grep -qs '^// tool.sh: release$' "$src" || release=(--release)
   stack=(); n="$(sed -n 's|^// tool.sh: stack-gib \([0-9][0-9]*\)$|\1|p' "$src" | head -n 1)"; [[ -z "$n" ]] || stack=("-DCOAX_TOOL_STACK=((size_t)$n<<30)")
+  pkgs=(); [[ ! -d "$repo/coax/lib" ]] || pkgs+=(--pkg "coax=$repo/coax/lib")
+  [[ ! -d "$repo/psionic/lib" ]] || pkgs+=(--pkg "psionic=$repo/psionic/lib")
   work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
   "$coax" c "$repo/coax/lib/crypto/entropy.coax" --library --header "$work/entropy-policy.h" > "$work/entropy.c"
-  "$coax" deps "$src" ${steps[@]+"${steps[@]}"} > "$work/deps.json" 2> /dev/null & deps_pid=$!
-  "$coax" c "$src" --library ${steps[@]+"${steps[@]}"} ${release[@]+"${release[@]}"} > "$work/$name.c"
+  "$coax" deps "$src" ${pkgs[@]+"${pkgs[@]}"} ${steps[@]+"${steps[@]}"} > "$work/deps.json" 2> /dev/null & deps_pid=$!
+  "$coax" c "$src" --library ${pkgs[@]+"${pkgs[@]}"} ${steps[@]+"${steps[@]}"} ${release[@]+"${release[@]}"} > "$work/$name.c"
   mkdir -p "$(dirname "$bin")"
   # IEEE arithmetic as written (no fused multiply-adds, as coax/web/wasm.sh, and pow() the C
   # library's, not folded to x * x): a tool that reproduces another program's floats
