@@ -113,9 +113,12 @@ su_dir :: (path: string) -> string {
 // The repo path of rel (a #load's string) from dir (a repo path): "." and
 // ".." resolved, "" when it climbs out of the repo.
 su_norm :: (dir: string, rel: string, out: [] u8) -> string {
+  d := dir; r := rel;
+  if su_starts(rel, 0, "@coax/") { d = "coax/lib"; r = rel[6..<rel.count]; }
+  else if su_starts(rel, 0, "@psionic/") { d = "psionic/lib"; r = rel[9..<rel.count]; }
   starts: [256] int; n := 0; used := 0;
   for pass: 0..<2 {
-    s := ifx pass == 0 then dir else rel;
+    s := ifx pass == 0 then d else r;
     i := 0;
     // At i == s.count, part is empty and skipped; i advances past s.count.
     while i <= s.count { // mutant: equivalent
@@ -336,7 +339,7 @@ su_loads :: (text: string, path: string, a: [] SuArena, loads: [] string, tests:
   #assert !su_in("apps/cli/main.coax");
 }
 su_in :: (path: string) -> bool {
-  roots := [13] string.["metaverse/web/", "apps/coax-site/", "metaverse/worlds/", "metaverse/engine/", "metaverse/everglade/", "metaverse/rules/", "metaverse/room/", "metaverse/tools/", "services/", "coax-libs/", "coax/web/", "coax/lib/", "pay/"];
+  roots := [14] string.["metaverse/web/", "apps/coax-site/", "metaverse/worlds/", "metaverse/engine/", "metaverse/everglade/", "metaverse/rules/", "metaverse/room/", "metaverse/tools/", "services/", "coax-libs/", "protocols/", "coax/web/", "coax/lib/", "pay/"];
   for r: roots { if su_starts(path, 0, r) { return !su_contains(path, "/."); } }
   return false;
 }

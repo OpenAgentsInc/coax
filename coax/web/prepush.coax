@@ -733,9 +733,9 @@ PP_SKIP_CHANGELOG :: 256; PP_SKIP_BOOKS :: 512; PP_SKIP_REMOTE :: 1024;
 // What the machine says: the environment (OA_PREPUSH_TESTS, COAX, OA_PREPUSH_COAX_OWN_STALE,
 // OA_PREPUSH_COAX_EXACT), whether coax/bin/coax and the file COAX names exist, and which
 // repo-specific checks are absent in this checkout.
-PpEnv :: struct { tests: string; coax: string; own_stale: string; exact: string; has_compiler: bool; cached_exists: bool; skip: int; }
+PpEnv :: struct { tests: string; coax: string; own_stale: string; exact: string; has_compiler: bool; cached_exists: bool; skip: int; vendored: bool; }
 PpRun :: struct {
-  t0: int; deadline: int; seconds: int; tests: bool; changed: string; base: string; commit: string;
+  t0: int; deadline: int; seconds: int; tests: bool; vendored: bool; changed: string; base: string; commit: string;
   order: [PP_JOBS] int; norder: int;                   // the jobs to start, in order
   name: [PP_JOBS] string; argv: [PP_JOBS] [PP_ARGS] string; argc: [PP_JOBS] int; env: string;
   start_failed: bool; busy: bool; remote_started: bool; remote_skip: string; pool_off: string; pool_b: [1024] u8;
@@ -759,30 +759,35 @@ pp_args :: (r: [] PpRun, k: int) -> [] string { return r[0].argv[k][0..<r[0].arg
 // now (ms): false when there is nothing to run (the push changes only documents).
 pp_begin :: (r: [] PpRun, e: PpEnv, base: string, commit: string, changed: string, seconds: int, now: int) -> bool {
   if pp_only_docs(changed) { pp_say(r, "prepush: the push changes only documents; no checks to run\n", "", "", "", ""); return false; }
-  r[0].t0 = now; r[0].deadline = now + seconds * 1000; r[0].seconds = seconds;
+  r[0].t0 = now; r[0].deadline = now + seconds * 1000; r[0].seconds = seconds; r[0].vendored = e.vendored;
   r[0].changed = changed; r[0].base = base; r[0].commit = commit;
-  tc := [2] string.["coax/web/tool.sh", "tools-check"];
-  ep := [2] string.["coax/web/tool.sh", "everglade-parity"];
-  wc := [4] string.["coax/web/tool.sh", "wire-check", "--base", base];
-  lc := [4] string.["coax/web/tool.sh", "layer-check", "--base", base];
-  sl := [5] string.["coax/web/tool.sh", "suites", "--since", base, "--list"];
-  rs := [2] string.["coax/remote/remote.sh", "status"];
+  tool_sh := ifx e.vendored then "vendor/coax/coax/web/tool.sh" else "coax/web/tool.sh";
+  remote_sh := ifx e.vendored then "vendor/coax/coax/remote/remote.sh" else "coax/remote/remote.sh";
+  sk_test := ifx e.vendored then "vendor/coax/coax/web/state-keep.test.ts" else "coax/web/state-keep.test.ts";
+  wg_coax := ifx e.vendored then "vendor/coax/coax/web/wgsl-module.coax" else "coax/web/wgsl-module.coax";
+  cl_coax := ifx e.vendored then "vendor/coax/coax/web/changelog-page.coax" else "coax/web/changelog-page.coax";
+  tc := [2] string.[tool_sh, "tools-check"];
+  ep := [2] string.[tool_sh, "everglade-parity"];
+  wc := [4] string.[tool_sh, "wire-check", "--base", base];
+  lc := [4] string.[tool_sh, "layer-check", "--base", base];
+  sl := [5] string.[tool_sh, "suites", "--since", base, "--list"];
+  rs := [2] string.[remote_sh, "status"];
   // what a code reload keeps (coax/web/state-keep.js, #13411): 13 tests, a tenth of a second (#13426)
-  sk := [3] string.["bun", "test", "coax/web/state-keep.test.ts"];
+  sk := [3] string.["bun", "test", sk_test];
   // each realm's reference for agents is what its sources write now (coax/web/agent-reference.coax, #13430)
-  ar := [3] string.["coax/web/tool.sh", "agent-reference", "--check"];
+  ar := [3] string.[tool_sh, "agent-reference", "--check"];
   // what receives a tap (coax/web/drive-hit-check.coax, #13448): headless Chrome on a fixture page, two seconds,
   // when the push changes the driver. Without a browser it cannot run and is not counted.
-  dh := [2] string.["coax/web/tool.sh", "drive-hit-check"];
+  dh := [2] string.[tool_sh, "drive-hit-check"];
   // the committed .wgsl and their copies are what their Coax writes (coax/web/wgsl-module.coax, #12702):
   // newland.wgsl's copy for the Pylon guide went stale twice with no check before a push (1eafdd7fea)
-  wg := [4] string.["coax/web/tool.sh", "coax/web/wgsl-module.coax", "--site", "--check"];
+  wg := [4] string.[tool_sh, wg_coax, "--site", "--check"];
   // the changelog page is what coax/CHANGELOG.md writes (#13592); --write regenerates it
-  cl := [3] string.["coax/web/tool.sh", "coax/web/changelog-page.coax", "--check"];
+  cl := [3] string.[tool_sh, cl_coax, "--check"];
   // every root above a changed .coax file compiles (tool.sh suites --check-affected: the #load graph,
   // nearest first, a failure the merge base shares not counted): 76ded7e0e0 broke page/todos.coax,
   // which no suite the push changed loads, and the desktop page and app stopped compiling on main
-  ca := [5] string.["coax/web/tool.sh", "suites", "--since", base, "--check-affected"];
+  ca := [5] string.[tool_sh, "suites", "--since", base, "--check-affected"];
   // fast metadata-only book validation (~2 s, zero compiler execution): chapter registries, links,
   // provenance and route metadata (scripts/check-books.sh --check)
   bk := [3] string.["bash", "scripts/check-books.sh", "--check"];
@@ -843,7 +848,9 @@ pp_tick :: (r: [] PpRun, jobs: [] PpJob) -> int {
       else {
         // the pushed commit itself on the host, its files left there (check.sh only, as AGENTS.md says)
         // with the merge base: the #authority suites also mutate the procedures the push changed (#13583)
-        ra := [8] string.["coax/remote/remote.sh", "run", "--no-fallback", "--commit", "", "--", "coax/remote/check.sh", "only"];
+        rem := ifx r[0].vendored then "vendor/coax/coax/remote/remote.sh" else "coax/remote/remote.sh";
+        chk := ifx r[0].vendored then "vendor/coax/coax/remote/check.sh" else "coax/remote/check.sh";
+        ra := [8] string.[rem, "run", "--no-fallback", "--commit", "", "--", chk, "only"];
         pp_want(r, PP_REMOTE, "coax test", ra[..]);
         r[0].argv[PP_REMOTE][4] = r[0].commit;
         r[0].argv[PP_REMOTE][8] = r[0].suites; r[0].argv[PP_REMOTE][9] = r[0].base; r[0].argc[PP_REMOTE] = 10;

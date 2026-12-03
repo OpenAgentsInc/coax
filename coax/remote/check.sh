@@ -116,15 +116,16 @@ step() {   # name cmd...: run one step into the log; a failure is listed
 # doesn't match. A host builds it with static GCC for musl from nixpkgs
 # (host-job.sh), so the suites run in that environment there.
 compiler_env=()
-coax_root="$(cd -P coax && cd .. && pwd -P)"
-if ! coax/provenance.sh verify "$coax_root" coax/bin/coax coax/bin/provenance-check coax/bin/provenance.record > /dev/null 2>&1 &&
+coax_dir=coax; [[ -d coax ]] || coax_dir=vendor/coax/coax
+coax_root="$(cd -P "$coax_dir" && cd .. && pwd -P)"
+if ! "$coax_dir/provenance.sh" verify "$coax_root" "$coax_dir/bin/coax" "$coax_dir/bin/provenance-check" "$coax_dir/bin/provenance.record" > /dev/null 2>&1 &&
    command -v nix > /dev/null; then
   m="$(uname -m)"
   compiler_env=(nix shell nixpkgs#pkgsStatic.stdenv.cc nixpkgs#python3 nixpkgs#gnumake --command
     env CC="$m-unknown-linux-musl-gcc" CXX="$m-unknown-linux-musl-g++" COAX_LDFLAGS=-static)
 fi
 suites() {   # args for tool.sh suites
-  step suites ${compiler_env[@]+"${compiler_env[@]}"} coax/web/tool.sh suites --jobs "${OA_CHECK_JOBS:-8}" "$@"
+  step suites ${compiler_env[@]+"${compiler_env[@]}"} "$coax_dir/web/tool.sh" suites --jobs "${OA_CHECK_JOBS:-8}" "$@"
   local s=$?
   sed -nE 's/^FAIL ([^ :]+\.coax)([ :].*)?$/suite \1/p' "$log" | sort -u >> "$out/failed"
   return "$s"

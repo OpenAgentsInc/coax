@@ -170,7 +170,8 @@ rm -rf "$in"
 # The compiler: coax/build.sh installs the published Linux build for this
 # tree's compiler sources (or bootstraps one), once per source fingerprint.
 cd "$tree" || infra "no tree"
-coax_root="$(cd -P coax && cd .. && pwd -P)" || infra "no coax tree"
+coax_dir=coax; [[ -d coax ]] || coax_dir=vendor/coax/coax
+coax_root="$(cd -P "$coax_dir" && cd .. && pwd -P)" || infra "no coax tree"
 compiler_line=""
 # The Linux release toolchain (publish-host.sh): static GCC for musl from
 # nixpkgs. The fingerprint names the toolchain too, so it is taken in it.
@@ -183,8 +184,8 @@ toolchain=(nix shell nixpkgs#pkgsStatic.stdenv.cc nixpkgs#python3 nixpkgs#gnumak
 # job ("was not built from this tree"), which the pipeline read as a failing
 # commit (2026-11-11: five false culprits, main-green set back 3 hours, #13255).
 slot_compiler_ok() {
-  [[ -x coax/bin/coax && "$(cat ~/slots/$slot/compiler 2> /dev/null)" == "$fingerprint" ]] || return 1
-  "${toolchain[@]}" coax/provenance.sh verify "$coax_root" coax/bin/coax coax/bin/provenance-check coax/bin/provenance.record > /dev/null 2>&1
+  [[ -x "$coax_dir/bin/coax" && "$(cat ~/slots/$slot/compiler 2> /dev/null)" == "$fingerprint" ]] || return 1
+  "${toolchain[@]}" "$coax_dir/provenance.sh" verify "$coax_root" "$coax_dir/bin/coax" "$coax_dir/bin/provenance-check" "$coax_dir/bin/provenance.record" > /dev/null 2>&1
 }
 # The slot's last check, kept (#13645): published.sh name and provenance.sh
 # verify hash every compiler input one process a file, inside nix shell, about
@@ -206,7 +207,7 @@ compiler_memo() {
     echo "$pin"; printf '%s\n' "${toolchain[@]}"
     for v in COAX_LDFLAGS COAX_HOST_TARGET SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET DEVELOPER_DIR CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH; do printf '%s=%s\n' "$v" "${!v-}"; done
     cat ~/slots/$slot/compiler 2> /dev/null
-    stat -c '%n %i %s %Y' coax/bin/coax coax/bin/provenance-check coax/bin/provenance.record || return 1
+    stat -c '%n %i %s %Y' "$coax_dir/bin/coax" "$coax_dir/bin/provenance-check" "$coax_dir/bin/provenance.record" || return 1
   } 2> /dev/null | sha256sum | cut -c1-64
 }
 memo_file=~/slots/$slot/compiler.memo
@@ -218,14 +219,14 @@ if [[ -n "$memo" && "$(cat "$memo_file" 2> /dev/null)" == "$memo" ]]; then
   compiler_line="compiler as the slot's last job"
 else
 rm -f "$memo_file"
-fingerprint="$(coax/published.sh name "$coax_root" 2> /dev/null || echo unknown)"
+fingerprint="$("$coax_dir/published.sh" name "$coax_root" 2> /dev/null || echo unknown)"
 if ! slot_compiler_ok; then
   # A compiler another host built for these sources (#13119): build.sh's
   # cache entry (~/.cache/coax-release/FINGERPRINT), from the shared bucket
   # under compiler/ARCH/FINGERPRINT.tar.gz. build.sh verifies it against this
   # tree's fingerprint and its record before installing it, else bootstraps.
   release_cache="${COAX_RELEASE_CACHE:-$HOME/.cache/coax-release}"
-  release_key="$("${toolchain[@]}" coax/provenance.sh fingerprint "$coax_root" 2> /dev/null || true)"
+  release_key="$("${toolchain[@]}" "$coax_dir/provenance.sh" fingerprint "$coax_root" 2> /dev/null || true)"
   compiler_object="compiler/$(uname -m)/$release_key.tar.gz"
   tool="${COAX_SHARED_CACHE_TOOL:-}"
   fetched=0 compiler_began=$(date +%s)
@@ -237,9 +238,9 @@ if ! slot_compiler_ok; then
     fi
     rm -rf "$got"
   fi
-  if ! "${toolchain[@]}" coax/build.sh > ~/slots/$slot/build.log 2>&1; then
+  if ! "${toolchain[@]}" "$coax_dir/build.sh" > ~/slots/$slot/build.log 2>&1; then
     tail -n 30 ~/slots/$slot/build.log >&2
-    infra "coax/build.sh failed on $(hostname) (log above)"
+    infra "$coax_dir/build.sh failed on $(hostname) (log above)"
   fi
   echo "$fingerprint" > ~/slots/$slot/compiler
   if grep -q "installed the checked build" ~/slots/$slot/build.log && (( fetched )); then

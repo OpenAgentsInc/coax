@@ -204,7 +204,7 @@ wc_test_path :: (path: string) -> bool {
 // comes from are judged.
 wc_scanned :: (path: string) -> bool {
   if wc_style(path) < 0 || path == WC_SELF || path == "services/api/schema.sql" { return false; }
-  if wc_starts(path, "docs/") || wc_starts(path, "proto/") || wc_starts(path, "projects/") || wc_starts(path, "web/") || wc_starts(path, "apps/web/") || wc_starts(path, "packages/") { return false; }
+  if wc_starts(path, "docs/") || wc_starts(path, "proto/") || wc_starts(path, "protocols/proto/") || wc_starts(path, "projects/") || wc_starts(path, "web/") || wc_starts(path, "apps/web/") || wc_starts(path, "packages/") { return false; }
   return !wc_test_path(path);
 }
 // Whether path has no folder below dir.
@@ -236,8 +236,8 @@ wc_path_kind :: (path: string, has_route: bool) -> int {
   if wc_directly(path, "metaverse/room/room-") && wc_ends(path, ".coax") { return WC_ROOM; }
   if wc_directly(path, "metaverse/everglade/server/") && wc_ends(path, ".coax") { return WC_ROOM; }   // Everglade's room (#13267)
   if wc_directly(path, "metaverse/worlds/orbit-league/server/") && wc_ends(path, ".coax") { return WC_ROOM; }   // Orbit League's room (#13347)
-  if wc_starts(path, "proto/coder/") || wc_starts(path, "proto/verse/") || wc_starts(path, "proto/aethyrforge/") || wc_starts(path, "proto/aethyr/") || wc_starts(path, "proto/world/") || wc_starts(path, "proto/psionic/") { return WC_PROFILE; }
-  if wc_starts(path, "proto/openagents/") && wc_ends(path, ".proto") { return WC_PROTO; }
+  if wc_starts(path, "proto/coder/") || wc_starts(path, "proto/verse/") || wc_starts(path, "proto/aethyrforge/") || wc_starts(path, "proto/aethyr/") || wc_starts(path, "proto/world/") || wc_starts(path, "proto/psionic/") || wc_starts(path, "protocols/proto/coder/") || wc_starts(path, "protocols/proto/verse/") || wc_starts(path, "protocols/proto/aethyrforge/") || wc_starts(path, "protocols/proto/aethyr/") || wc_starts(path, "protocols/proto/world/") || wc_starts(path, "protocols/proto/psionic/") { return WC_PROFILE; }
+  if (wc_starts(path, "proto/openagents/") || wc_starts(path, "protocols/proto/openagents/")) && wc_ends(path, ".proto") { return WC_PROTO; }
   return 0;
 }
 
@@ -505,27 +505,27 @@ wc_owner_has :: (owner: string, codec: string) -> bool {
     // the session wire and the link input: the two files of metaverse/everglade/shared/ the room and the page both load (#13346)
     || codec == "metaverse/everglade/shared/everglade-wire.coax" || codec == "metaverse/everglade/shared/everglade-link-wire.coax" || codec == "metaverse/everglade/shared/wire-table.coax"; }
   if owner == "realm-authoring" { return wc_under(codec, "metaverse/engine/editor/") || wc_under(codec, "metaverse/worlds/aethyrforge/") || wc_under(codec, "metaverse/gamebuilder/") || wc_starts(codec, "metaverse/web/worldbuilder") || wc_under(codec, "services/api/worldbuilder.c") || wc_under(codec, "services/api/realms.c"); }
-  if owner == "identity" { return wc_starts(codec, "services/api/auth") || wc_starts(codec,"services/api/account-settings") || wc_starts(codec,"services/api/messaging/") || codec == "services/api/agent-wire.coax" || wc_under(codec, "coax-libs/workos/"); }   // the account's agents, devices, messaging and WorkOS auth adapter (contexts.txt)
-  if owner == "payments" { return wc_under(codec, "pay/") || wc_under(codec, "coax-libs/pay/") || wc_under(codec, "coax/lib/pay/") || wc_under(codec, "coax/lib/bitcoin/") || wc_under(codec, "coax/lib/lightning/") || wc_under(codec, "coax/lib/lnaddr/")
-    || codec == "coax/lib/nostr/vault-wallet.coax"; }   // the wallet backup's codec stays below Nostr (docs/architecture/contexts.md)
-  if owner == "coder" { return wc_under(codec, "coder/") || wc_under(codec, "apps/daemon/") || wc_under(codec, "coax-libs/agent/") || wc_under(codec, "coax-libs/boat/") || wc_under(codec, "coax-libs/inky/") || (wc_under(codec, "coax/lib/microcoder/") || wc_under(codec, "coax-libs/microcoder/")) || (wc_under(codec, "coax/lib/gateway/") || wc_under(codec, "coax-libs/gateway/")) || wc_under(codec, "coax-libs/repo/") || wc_under(codec, "coax-libs/lean/") || wc_under(codec, "coax-libs/tbench/") || wc_under(codec, "coax-libs/gbench/") || wc_under(codec, "coax-libs/local/") || wc_under(codec, "coax-libs/cloud/") || wc_under(codec, "services/repo/") || wc_under(codec, "services/agent/"); }
-  if owner == "chat" { return wc_under(codec, "services/api/chat.c") || wc_starts(codec, "services/api/chat-history") || wc_starts(codec, "services/api/account-chat") || wc_starts(codec, "services/api/gamebuilder-agent"); }
-  if owner == "projects" { return codec == "coax-libs/project/api-wire.coax" || codec == "coax-libs/project/api-profile.coax" || codec == "coax-libs/project/bindings-wire.coax" || wc_starts(codec,"services/api/projects") || wc_under(codec, "services/api/private.c") || wc_under(codec, "services/api/drops.c") || wc_under(codec, "services/project/"); }
-  if owner == "nostr" { return wc_under(codec, "nostr/") || (wc_under(codec, "coax/lib/nostr/") && codec != "coax/lib/nostr/vault-wallet.coax"); }
-  if owner == "psionic" { return wc_under(codec, "psionic/") || wc_under(codec, "coax/lib/systemone/") || wc_under(codec, "services/api/inference.c") || wc_starts(codec, "services/api/mesh"); }   // /api/v1/systemone is a System One door
+  if owner == "identity" { return wc_starts(codec, "services/api/auth") || wc_starts(codec,"services/api/account-settings") || wc_starts(codec,"services/api/messaging/") || codec == "services/api/agent-wire.coax" || codec == "coax-libs/cloud/agent-wire.coax" || wc_under(codec, "coax-libs/workos/"); }   // the account's agents, devices, messaging and WorkOS auth adapter (contexts.txt)
+  if owner == "payments" { return wc_under(codec, "pay/") || wc_under(codec, "coax-libs/pay/") || wc_under(codec, "protocols/bitcoin/") || wc_under(codec, "coax/lib/pay/") || wc_under(codec, "coax/lib/bitcoin/") || wc_under(codec, "coax/lib/lightning/") || wc_under(codec, "coax/lib/lnaddr/") || wc_under(codec, "vendor/coax/coax/lib/pay/") || wc_under(codec, "vendor/coax/coax/lib/bitcoin/") || wc_under(codec, "vendor/coax/coax/lib/lightning/") || wc_under(codec, "vendor/coax/coax/lib/lnaddr/")
+    || codec == "coax/lib/nostr/vault-wallet.coax" || codec == "vendor/coax/coax/lib/nostr/vault-wallet.coax"; }   // the wallet backup's codec stays below Nostr (docs/architecture/contexts.md)
+  if owner == "coder" { return wc_under(codec, "coder/") || wc_under(codec, "apps/daemon/") || wc_under(codec, "coax-libs/agent/") || wc_under(codec, "coax-libs/boat/") || wc_under(codec, "coax-libs/inky/") || (wc_under(codec, "coax/lib/microcoder/") || wc_under(codec, "vendor/coax/coax/lib/microcoder/") || wc_under(codec, "coax-libs/microcoder/")) || (wc_under(codec, "coax/lib/gateway/") || wc_under(codec, "vendor/coax/coax/lib/gateway/") || wc_under(codec, "coax-libs/gateway/")) || wc_under(codec, "coax-libs/repo/") || wc_under(codec, "coax-libs/lean/") || wc_under(codec, "coax-libs/tbench/") || wc_under(codec, "coax-libs/gbench/") || wc_under(codec, "coax-libs/local/") || (wc_under(codec, "coax-libs/cloud/") && !wc_starts(codec, "coax-libs/cloud/account-chat") && codec != "coax-libs/cloud/agent-wire.coax" && codec != "coax-libs/cloud/projects-chat-wire.coax") || wc_under(codec, "services/repo/") || wc_under(codec, "services/agent/"); }
+  if owner == "chat" { return wc_under(codec, "services/api/chat.c") || wc_starts(codec, "services/api/chat-history") || wc_starts(codec, "services/api/account-chat") || wc_starts(codec, "coax-libs/cloud/account-chat") || wc_starts(codec, "services/api/gamebuilder-agent"); }
+  if owner == "projects" { return wc_under(codec, "coax-libs/project/") || codec == "coax-libs/cloud/projects-chat-wire.coax" || wc_starts(codec,"services/api/projects") || wc_under(codec, "services/api/private.c") || wc_under(codec, "services/api/drops.c") || wc_under(codec, "services/project/"); }
+  if owner == "nostr" { return wc_under(codec, "nostr/") || wc_under(codec, "protocols/nostr/") || ((wc_under(codec, "coax/lib/nostr/") || wc_under(codec, "vendor/coax/coax/lib/nostr/")) && codec != "coax/lib/nostr/vault-wallet.coax" && codec != "vendor/coax/coax/lib/nostr/vault-wallet.coax"); }
+  if owner == "psionic" { return wc_under(codec, "psionic/") || wc_under(codec, "vendor/psionic/psionic/") || wc_under(codec, "coax/lib/systemone/") || wc_under(codec, "vendor/coax/coax/lib/systemone/") || wc_under(codec, "services/api/inference.c") || wc_starts(codec, "services/api/mesh"); }   // /api/v1/systemone is a System One door
   if owner == "engine" { return wc_under(codec, "metaverse/engine/") && !wc_under(codec, "metaverse/engine/session/") && !wc_under(codec, "metaverse/engine/net/") && !wc_under(codec, "metaverse/engine/editor/"); }
   if owner == "realm-tools" { return wc_under(codec, "metaverse/worlds/tools/") || wc_under(codec, "metaverse/tools/"); }
   if owner == "splice" { return wc_under(codec, "metaverse/worlds/splice-bots/"); }
   // the realms that keep records of their own (contexts.txt): Haunted House, the iOS home, Ice Cream's checks, the native realm host
   if owner == "realms" { return wc_starts(codec, "metaverse/worlds/haunt") || codec == "metaverse/worlds/home.coax" || wc_under(codec, "metaverse/worlds/icecream/") || wc_under(codec, "metaverse/worlds/gpu/"); }
-  if owner == "protocol" { return wc_under(codec, "proto/"); }
+  if owner == "protocol" { return wc_under(codec, "proto/") || wc_under(codec, "protocols/proto/"); }
   if owner == "toolchain" {
-    return wc_under(codec, "coax/") && codec != "coax-libs/project/api-wire.coax" && codec != "coax-libs/project/api-profile.coax" && codec != "coax-libs/project/bindings-wire.coax" && !wc_starts(codec,"services/api/projects") && !wc_under(codec, "coax-libs/agent/") && !wc_under(codec, "coax-libs/inky/") && !(wc_under(codec, "coax/lib/microcoder/") || wc_under(codec, "coax-libs/microcoder/"))
+    return (wc_under(codec, "coax/") || wc_under(codec, "vendor/coax/coax/")) && codec != "coax-libs/project/api-wire.coax" && codec != "coax-libs/project/api-profile.coax" && codec != "coax-libs/project/bindings-wire.coax" && !wc_starts(codec,"services/api/projects") && !wc_under(codec, "coax-libs/agent/") && !wc_under(codec, "coax-libs/inky/") && !(wc_under(codec, "coax/lib/microcoder/") || wc_under(codec, "vendor/coax/coax/lib/microcoder/") || wc_under(codec, "coax-libs/microcoder/"))
       && !wc_under(codec, "coax-libs/repo/") && !wc_under(codec, "coax-libs/lean/") && !wc_under(codec, "coax-libs/tbench/") && !wc_under(codec, "coax-libs/gbench/") && !wc_under(codec, "coax-libs/local/") && !wc_under(codec, "coax-libs/cloud/") && !wc_under(codec, "services/repo/") && !wc_under(codec, "services/agent/")
-      && !(wc_under(codec, "coax/lib/gateway/") || wc_under(codec, "coax-libs/gateway/")) && !wc_under(codec, "coax/lib/nostr/") && !wc_under(codec, "coax/lib/pay/")
-      && !wc_under(codec, "coax/lib/bitcoin/") && !wc_under(codec, "coax/lib/lightning/") && !wc_under(codec, "coax/lib/lnaddr/")
+      && !(wc_under(codec, "coax/lib/gateway/") || wc_under(codec, "vendor/coax/coax/lib/gateway/") || wc_under(codec, "coax-libs/gateway/")) && !wc_under(codec, "coax/lib/nostr/") && !wc_under(codec, "vendor/coax/coax/lib/nostr/") && !wc_under(codec, "coax/lib/pay/") && !wc_under(codec, "vendor/coax/coax/lib/pay/")
+      && !wc_under(codec, "coax/lib/bitcoin/") && !wc_under(codec, "vendor/coax/coax/lib/bitcoin/") && !wc_under(codec, "coax/lib/lightning/") && !wc_under(codec, "vendor/coax/coax/lib/lightning/") && !wc_under(codec, "coax/lib/lnaddr/") && !wc_under(codec, "vendor/coax/coax/lib/lnaddr/")
       && !wc_starts(codec,"services/api/account-settings") && !wc_starts(codec,"services/api/messaging/")
-      && !wc_under(codec, "coax/lib/systemone/") && !wc_under(codec, "metaverse/room/") && !wc_starts(codec, "services/api/auth") && codec != "services/api/agent-wire.coax" && !wc_under(codec, "coax-libs/workos/")
+      && !wc_under(codec, "coax/lib/systemone/") && !wc_under(codec, "vendor/coax/coax/lib/systemone/") && !wc_under(codec, "metaverse/room/") && !wc_starts(codec, "services/api/auth") && codec != "services/api/agent-wire.coax" && !wc_under(codec, "coax-libs/workos/")
       && !wc_under(codec, "services/api/worldbuilder.c") && !wc_under(codec, "services/api/realms.c")
       && !(wc_under(codec, "services/api/chat.c") || wc_starts(codec, "services/api/chat-history") || wc_starts(codec, "services/api/account-chat") || wc_starts(codec, "services/api/gamebuilder-agent")) && !wc_under(codec, "services/api/private.c") && !wc_under(codec, "services/api/drops.c") && !wc_under(codec, "services/project/")
       && !wc_under(codec, "services/api/inference.c") && !wc_starts(codec, "services/api/mesh") && !wc_under(codec, "services/api/analytics.c")
@@ -679,7 +679,7 @@ wc_judge_registry :: (d: Jv, allow: string, used: [] bool, run: WcRun) -> int #e
     id := wc_field(d, k, "id");
     codec := wc_field(d, k, "codec"); schema := wc_schema_file(wc_field(d, k, "schema"));
     if codec.count > 0 && !fs_exists(codec) { bad += 1; if !run.quiet { print("FAIL registry: the row \"%\" names a codec that is not there: % (correct the row in %)\n", id, codec, WC_REGISTRY); } }
-    if wc_starts(schema, "proto/") && !fs_exists(schema) { bad += 1; if !run.quiet { print("FAIL registry: the row \"%\" names a schema that is not there: % (correct the row in %)\n", id, schema, WC_REGISTRY); } }
+    if (wc_starts(schema, "proto/") || wc_starts(schema, "protocols/proto/")) && !fs_exists(schema) { bad += 1; if !run.quiet { print("FAIL registry: the row \"%\" names a schema that is not there: % (correct the row in %)\n", id, schema, WC_REGISTRY); } }
     // a check names the files it runs: each word with a / that is no flag or URL
     check := wc_field(d, k, "check"); w := 0;
     while true {
@@ -818,10 +818,11 @@ tool_main :: () -> int #export_c #effects(all) {
   if !args_load(args[..]) { tool_errln("usage: coax/web/tool.sh wire-check [--base REV] [--list] [--registry PATH] [--allowlist PATH] [--modules PATH] [--content PATH]"); return 2; }
   run: WcRun; run.list = args_has(args[..], "--list");
   base := args_value(args[..], "--base", "origin/main");
-  reg_path := args_value(args[..], "--registry", WC_REGISTRY);
-  allow_path := args_value(args[..], "--allowlist", WC_ALLOW);
-  mod_path := args_value(args[..], "--modules", WC_MODULES);
-  content_path := args_value(args[..], "--content", WC_CONTENT);
+  use_protocols := !args_has(args[..], "--registry") && !fs_exists(WC_REGISTRY) && fs_exists("protocols/proto/registry.json");
+  reg_path := args_value(args[..], "--registry", ifx use_protocols then "protocols/proto/registry.json" else WC_REGISTRY);
+  allow_path := args_value(args[..], "--allowlist", ifx use_protocols then "protocols/proto/wire-allowlist.txt" else WC_ALLOW);
+  mod_path := args_value(args[..], "--modules", ifx use_protocols then "protocols/proto/modules.json" else WC_MODULES);
+  content_path := args_value(args[..], "--content", ifx use_protocols then "protocols/proto/verse/everglade-content-ids-v1.json" else WC_CONTENT);
   err: [4096] u8;
   // The base is where this checkout left it (git merge-base HEAD BASE). A checkout behind BASE
   // (the after-landing check of a commit main has moved past) is compared with its own ancestor,
@@ -841,7 +842,7 @@ tool_main :: () -> int #export_c #effects(all) {
   mtext: [1048576] u8; mnodes: [16384] JvNode; md: [1] Jv;
   mn := fs_read(mod_path, mtext[..]);
   if mn < 0 {
-    if args_has(args[..], "--modules") || fs_exists("proto/openagents") { print("wire-check: % is missing or not JSON\n", mod_path); return 2; }
+    if args_has(args[..], "--modules") || fs_exists("proto/openagents") || fs_exists("protocols/proto/openagents") { print("wire-check: % is missing or not JSON\n", mod_path); return 2; }
     _ = jv_parse(md[..], "{}", mnodes[..]);
   } else if !jv_parse(md[..], cast(string) mtext[0..<mn], mnodes[..]) {
     print("wire-check: % is missing or not JSON\n", mod_path); return 2;

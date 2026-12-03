@@ -147,10 +147,13 @@ lc_parse :: (row: string) -> LcLoad {
 // or rel is absolute.
 lc_resolve :: (dir: string, rel: string, out: [] u8) -> string {
   if rel.count > 0 && rel[0] == '/' { return ""; }
+  d := dir; r := rel;
+  if lc_starts(rel, "@coax/") { d = "coax/lib"; r = cast(string) rel[6..<rel.count]; }
+  else if lc_starts(rel, "@psionic/") { d = "psionic/lib"; r = cast(string) rel[9..<rel.count]; }
   n := 0;
   starts: [256] int; depth := 0;
   for pass: 0..<2 {
-    s := ifx pass == 0 then dir else rel;
+    s := ifx pass == 0 then d else r;
     i := 0;
     while i < s.count {
       e := i;
@@ -483,7 +486,7 @@ lc_context_allows :: (m: LcCtxMap, a: int, b: int) -> bool {
 lc_rule :: (from: string, to: string) -> int {
   if (lc_starts(from, "metaverse/engine/") || lc_starts(from, "metaverse/rules/")) && (lc_starts(to, "metaverse/worlds/") || lc_starts(to, "metaverse/web/") || lc_starts(to, "verse/") || lc_starts(to, "apps/") || lc_starts(to, "metaverse/everglade/") || lc_starts(to, "coax/web/")) { return LC_UP_ENGINE; }
   if lc_starts(from, "metaverse/everglade/") && (lc_starts(to, "apps/") || lc_starts(to, "metaverse/web/")) { return LC_UP_EVERGLADE; }
-  if (lc_starts(from, "metaverse/engine/") || lc_starts(from, "metaverse/rules/") || lc_starts(from, "metaverse/everglade/") || lc_starts(from, "services/api/") || lc_starts(from, "metaverse/room/") || lc_starts(from, "pay/") || lc_starts(from, "coax-libs/pay/")) && (lc_in_tests(to) || lc_checks_file(to)) { return LC_TESTS; }
+  if (lc_starts(from, "metaverse/engine/") || lc_starts(from, "metaverse/rules/") || lc_starts(from, "metaverse/everglade/") || lc_starts(from, "services/api/") || lc_starts(from, "coax-libs/cloud/") || lc_starts(from, "metaverse/room/") || lc_starts(from, "pay/") || lc_starts(from, "coax-libs/pay/")) && (lc_in_tests(to) || lc_checks_file(to)) { return LC_TESTS; }
   return 0;
 }
 // Including contexts.txt: fixed rules take precedence; otherwise cross-context disallowed loads return LC_CONTEXT.
@@ -633,7 +636,7 @@ lc_judge_with_contexts :: (loads: string, tools: string, allow: string, ctxs: Lc
     if !l.ok { continue; }
     if l.from != last {
       last = l.from;
-      in_fixed := lc_starts(l.from, "metaverse/engine/") || lc_starts(l.from, "metaverse/rules/") || lc_starts(l.from, "metaverse/everglade/") || lc_starts(l.from, "services/api/") || lc_starts(l.from, "metaverse/room/") || lc_starts(l.from, "pay/") || lc_starts(l.from, "coax-libs/pay/");
+      in_fixed := lc_starts(l.from, "metaverse/engine/") || lc_starts(l.from, "metaverse/rules/") || lc_starts(l.from, "metaverse/everglade/") || lc_starts(l.from, "services/api/") || lc_starts(l.from, "coax-libs/cloud/") || lc_starts(l.from, "metaverse/room/") || lc_starts(l.from, "pay/") || lc_starts(l.from, "coax-libs/pay/");
       last_judged = in_fixed || (ctxs.n > 0 && lc_context_of(ctxs, l.from) >= 0);
       last_support = ifx last_judged then lc_support(l.from, tools) else false;
     }
