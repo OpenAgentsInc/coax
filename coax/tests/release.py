@@ -201,11 +201,13 @@ class Release(unittest.TestCase):
     seen.add(stage)
   self.assertIn('09',seen)
  def test_publisher_rejects_drift_before_credentials_or_network(self):
+  if not (ROOT/'scripts/publish-coax-book.py').is_file(): self.skipTest('standalone coax checkout: publisher script absent')
   spec=importlib.util.spec_from_file_location('coax_publisher',ROOT/'scripts/publish-coax-book.py');mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
   with mock.patch.object(mod.subprocess,'run',side_effect=subprocess.CalledProcessError(1,['drift'])) as run, mock.patch.object(mod,'token_from_file') as token, mock.patch.object(mod.urllib.request,'build_opener') as network, mock.patch('sys.argv',['publisher','--token-file','secret']):
    with self.assertRaises(subprocess.CalledProcessError):mod.main()
    run.assert_called_once();token.assert_not_called();network.assert_not_called()
  def test_publisher_rejects_book_claim_drift_before_credentials_or_network(self):
+  if not (ROOT/'scripts/publish-coax-book.py').is_file(): self.skipTest('standalone coax checkout: publisher script absent')
   spec=importlib.util.spec_from_file_location('coax_publisher_claims',ROOT/'scripts/publish-coax-book.py');mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
   failure=subprocess.CalledProcessError(1,['book-claims'])
   with mock.patch.object(mod.subprocess,'run',side_effect=[subprocess.CompletedProcess(['release'],0),failure]) as run, mock.patch.object(mod,'token_from_file') as token, mock.patch.object(mod.urllib.request,'build_opener') as network, mock.patch('sys.argv',['publisher','--token-file','secret']):

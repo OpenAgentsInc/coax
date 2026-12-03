@@ -12,10 +12,10 @@ import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
 SCRIPT=ROOT/'provenance.sh'
-RELEASE_DOCUMENTS=('README.md','spec.md','ROADMAP.md','STATUS.md','release-status.json','CHANGELOG.md',
- 'book/appendix-a-keywords.md','book/appendix-b-error-codes.md','book/ch01-getting-started.md',
- 'book/ch06-memory.md','book/ch27-inside-coax0.md','book/ch28-road-ahead.md','book/ch10-organizing-programs.md',
- 'generated/current.md','generated/version-example.md')
+RELEASE_DOCUMENTS=('coax/README.md','coax/spec.md','coax/ROADMAP.md','coax/STATUS.md','coax/release-status.json','coax/CHANGELOG.md',
+ 'books/coax/appendix-a-keywords.md','books/coax/appendix-b-error-codes.md','books/coax/ch01-getting-started.md',
+ 'books/coax/ch06-memory.md','books/coax/ch27-inside-coax0.md','books/coax/ch28-road-ahead.md','books/coax/ch10-organizing-programs.md',
+ 'coax/generated/current.md','coax/generated/version-example.md')
 BUILD_ARTIFACTS=('lexer.c','lexer.h','parser.c','parser.h','checker.c','checker.h','sources.c','sources.h',
  'proto_runtime.inc','proto_importer.c','proto_importer.h')
 # The bootstrap test's waits on build.sh order its steps by files, not by time: each wait ends
@@ -45,7 +45,9 @@ class ProvenanceTests(unittest.TestCase):
   (self.tree/'coax/lib/crypto').mkdir();shutil.copy2(ROOT/'lib/crypto/sha256-kernel.coax',self.tree/'coax/lib/crypto/sha256-kernel.coax')
   for name in ('build.sh','bootstrap-build.sh','bootstrap-mutation-shards.sh','mutation-gate.sh','check-proto-cap.sh','provenance.sh','provenance-bridge.c','release.coax','release-model.coax'):
    shutil.copy2(ROOT/name,self.tree/'coax'/name)
-  for name in RELEASE_DOCUMENTS+('changelog.coax','changelog-model.coax','changelog-bridge.c'):
+  for name in RELEASE_DOCUMENTS:
+   target=self.tree/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT.parent/name,target)
+  for name in ('changelog.coax','changelog-model.coax','changelog-bridge.c'):
    target=self.tree/'coax'/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/name,target)
   shutil.copy2(ROOT.parent/'scripts/coax-release.sh',self.tree/'scripts/coax-release.sh')
   self.binary=Path(self.tmp.name)/'coax';self.binary.write_bytes(b'tested compiler fixture');self.binary.chmod(0o755)

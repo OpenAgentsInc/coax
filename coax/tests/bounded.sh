@@ -17,8 +17,10 @@ fixture() {
   if cmp -s "$out/actual" "$expected"; then echo "ok   $source matches $expected"; else
     echo "FAIL $source differs from $expected" >&2; diff "$expected" "$out/actual" | head -20 >&2; return 1; fi
 }
-fixture coax/tests/bounded/shadow.coax coax/tests/bounded/shadow.expected
-if [[ -f psionic/examples/shadow.coax ]]; then
-  fixture psionic/examples/shadow.coax coax/tests/bounded/shadow-example.expected
-fi
-fixture coax/tests/bounded/forest.coax coax/tests/bounded/forest.expected
+for pair in \
+  "coax/tests/bounded/shadow.coax:coax/tests/bounded/shadow.expected" \
+  "psionic/examples/shadow.coax:coax/tests/bounded/shadow-example.expected" \
+  "coax/tests/bounded/forest.coax:coax/tests/bounded/forest.expected"; do
+  src="${pair%%:*}"; exp="${pair#*:}"
+  if [[ -f "$src" ]]; then fixture "$src" "$exp"; fi
+done

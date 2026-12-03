@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNNER = ROOT / 'book' / 'check-examples.sh'
+RUNNER = ROOT.parent / 'books' / 'coax' / 'check-examples.sh'
 
 
 class BookSelection(unittest.TestCase):
@@ -18,7 +18,7 @@ class BookSelection(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='coax-book-selection-')
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
-        self.book = self.base / 'coax' / 'book'
+        self.book = self.base / 'books' / 'coax'
         self.book.mkdir(parents=True)
         shutil.copyfile(RUNNER, self.book / 'check-examples.sh')
         self.log = self.base / 'executed.jsonl'
@@ -45,7 +45,7 @@ class BookSelection(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         compiler = self.base / 'coax' / 'bin' / 'coax'
-        compiler.parent.mkdir()
+        compiler.parent.mkdir(parents=True, exist_ok=True)
         compiler.write_text('''#!/usr/bin/env python3
 import json, os, pathlib, sys
 args = sys.argv[1:]

@@ -209,10 +209,10 @@ class Sources(unittest.TestCase):
             self.error(mod,"E0600",mod)
 
     def test_relative_proto_input_uses_declaring_unit(self):
-        profile=ROOT.parent/"proto/descriptors/ios-home.pb"
+        profile=ROOT/"tests/proto/types.pb"
         (self.base/"adapter").mkdir()
         shutil.copy(profile,self.base/"adapter/types.pb")
-        adapter=self.write("adapter/codec.coax",'#import_proto "types.pb" as Wire;\nread :: ()->u64 #effects(all) {return Wire_HudInvocation_get_revision(Wire_HudInvocation_new()).value;}')
+        adapter=self.write("adapter/codec.coax",'#import_proto "types.pb" as Wire;\nread :: ()->u64 #effects(all) {return Wire_Scalars_get_fixed64_value(Wire_Scalars_new()).value;}')
         main=self.write("main.coax",'#authority;\n#load "adapter/codec.coax";\nmain :: () {}')
         self.success("c",main)
         deps=json.loads(self.success("deps",main))
@@ -368,7 +368,7 @@ int main(void) {
 
     def test_relocated_compiler_needs_no_helpers_for_load_and_proto(self):
         shutil.copy(COAX,self.base/"coax")
-        profile=ROOT.parent/"proto/descriptors/ios-home.pb"
+        profile=ROOT/"tests/proto/types.pb"
         self.write("codec.coax",f'#import_proto "{profile}" as Wire;')
         main=self.write("main.coax",'#load "codec.coax";\nanswer :: ()->int #export_c #effects(all) {return 42;}')
         env=dict(os.environ,PATH="/path-with-no-tools")

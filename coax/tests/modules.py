@@ -322,8 +322,8 @@ class ModuleRevisions(unittest.TestCase):
         self.assertEqual([d["name"] for d in un["legacy_declarations"]], ["page_frame"])
         self.assertNotIn("page_frame", json.dumps(r["declarations"]))
         (root / "proto").mkdir()
-        shutil.copy(ROOT.parent / "proto/descriptors/ios-home.pb", root / "proto/types.pb")
-        (root / "proto/codec.coax").write_text('#module "game.wire";\n#import_proto "types.pb" as Wire;\nwire_rev :: () -> u64 #effects(all) { return Wire_HudInvocation_get_revision(Wire_HudInvocation_new()).value; }\n')
+        shutil.copy(ROOT / "tests/proto/types.pb", root / "proto/types.pb")
+        (root / "proto/codec.coax").write_text('#module "game.wire";\n#import_proto "types.pb" as Wire;\nwire_rev :: () -> u64 #effects(all) { return Wire_Scalars_get_fixed64_value(Wire_Scalars_new()).value; }\n')
         (root / "wire.coax").write_text('#load "proto/codec.coax";\nmain :: () {}\n')
         r = self.modules(root / "wire.coax")
         wire = next(m for m in r["modules"] if m["id"] == "game.wire")
@@ -790,7 +790,7 @@ class TargetSpans(unittest.TestCase):
 
     def test_generated_declarations_name_their_directive(self):
         root = self.tree({"wire.coax": '#module "game.wire";\n\n#import_proto "types.pb" as Wire;\nmain :: () {}\n'})
-        shutil.copy(ROOT.parent / "proto/descriptors/ios-home.pb", root / "types.pb")
+        shutil.copy(ROOT / "tests/proto/types.pb", root / "types.pb")
         r = self.report(root / "wire.coax")
         gen = [d for d in r["declarations"] if d["generated"]]
         self.assertTrue(gen)
