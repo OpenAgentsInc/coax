@@ -464,7 +464,7 @@ wc_judge_path :: (d: Jv, modules: Jv, allow: string, used: [] bool, run: WcRun, 
     if !run.quiet { print("FAIL rule 4: % has no row in % with a check. Fix: add a row whose \"schema\" is this file and whose \"check\" is the command that reads it and compares it with the codec's bytes, or delete the file: %.\n", path, WC_REGISTRY, WC_HOW); } // mutant: equivalent (diagnostic CLI print only; return count and state are unchanged)
     return 1;
   }
-  rel := cast(string) path[6..<path.count];      // below proto/
+  rel := ifx wc_starts(path, "protocols/proto/") then cast(string) path[16..<path.count] else cast(string) path[6..<path.count];      // below proto/
   if wc_in_profiles(modules, rel) || wc_covered(d, path, false, true) || wc_excused(allow, used, "proto", path, "") { return 0; }
   if !run.quiet { print("FAIL rule 5: % is in no profile of % and no row marks it no-consumer. Fix: add it to the profile of the program that imports it, or add a row with \"status\": \"no-consumer\" in %: %.\n", path, WC_MODULES, WC_REGISTRY, WC_HOW); } // mutant: equivalent (diagnostic CLI print only; return count and state are unchanged)
   return 1;
@@ -913,6 +913,14 @@ tool_main :: () -> int #export_c #effects(all) {
     for c: allow_path { spec[sn] = c; sn += 1; }
     show := [3] string.["git", "show", cast(string) spec[0..<sn]];
     s := proc_run(show[..], 60000, body[..], err[..]);
+    if (s.started != 0 || s.status != 0) && allow_path == "protocols/proto/wire-allowlist.txt" {
+      sn = 0;
+      for c: base { if sn < 900 { spec[sn] = c; sn += 1; } }
+      spec[sn] = ':'; sn += 1;
+      for c: WC_ALLOW { spec[sn] = c; sn += 1; }
+      show[2] = cast(string) spec[0..<sn];
+      s = proc_run(show[..], 60000, body[..], err[..]);
+    }
     // no file at the base: this is the commit that adds it, and every line is new
     before := ifx s.started == 0 && s.status == 0 then cast(string) body[0..<s.out_n] else "";
     bad += wc_grown(allow, before, run, added[..]);
