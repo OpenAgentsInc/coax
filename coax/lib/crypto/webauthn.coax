@@ -22,6 +22,7 @@
 // this branches freely.
 #load "cose.coax";
 #load "p256_ecdsa.coax";
+#load "ml_dsa.coax";
 #load "../json/json.coax";
 #authority;
 
@@ -336,6 +337,73 @@ wa_signed :: (flags: string, rest: string, pad: int, client: string, uv: bool, s
   data[36] = 1; #assert webauthn_assert(data, c, s, k, challenge, WA_EXAMPLE_ORIGIN, WA_RP, false, 0, true).error == WA_SIGNATURE;
 }
 
+#test "registration and assertion: AKP ML-DSA-44 (-48), ML-DSA-65 (-49) and ML-DSA-87 (-50) passkeys" #steps 400000000000 #traversal 4294967296 {
+  ws: [1] MlDsaWork;
+  seed: [32] u8; for i: 0..<32 { seed[i] = cast(u8) (0x41 + i); }
+  ad: [64] u8; cd: [256] u8; ch: [32] u8;
+  data := cb_unhex(WA_AUTH_HEX, ad[..]);
+  c := wa_text(WA_GET_CLIENT, cd[..]);
+  challenge := cb_unhex(WA_GET_CHALLENGE, ch[..]);
+
+  // Build signed message: authenticatorData || SHA-256(clientDataJSON)
+  msg: [128] u8;
+  for i: 0..<data.count { msg[i] = data[i]; }
+  #assert sha256_hash_checked(c, msg[data.count..<data.count + 32], false) == SHA_OK;
+  mlen := data.count + 32;
+  empty_ctx: [1] u8;
+
+  // Test ML-DSA-44 (-48), ML-DSA-65 (-49), and ML-DSA-87 (-50) table-driven assertion & registration
+  pk65: [MLDSA65_PK_BYTES] u8; sk65: [MLDSA65_SK_BYTES] u8; sig65: [MLDSA65_SIG_BYTES] u8;
+  #assert mldsa65_keygen(ws[..], seed[..], pk65[..], sk65[..]);
+  #assert mldsa65_sign_det(ws[..], sk65[..], msg[0..<mlen], empty_ctx[0..<0], sig65[..]);
+
+  cose65: [10 + MLDSA65_PK_BYTES] u8;
+  cose65[0] = 0xa3; cose65[1] = 0x01; cose65[2] = 0x07; cose65[3] = 0x03; cose65[4] = 0x38; cose65[5] = 0x30;
+  cose65[6] = 0x20; cose65[7] = 0x59; cose65[8] = cast(u8) (MLDSA65_PK_BYTES >> 8); cose65[9] = cast(u8) (MLDSA65_PK_BYTES & 255);
+  for i: 0..<MLDSA65_PK_BYTES { cose65[10 + i] = pk65[i]; }
+
+  // Build none attestationObject around cose65 key (authData prefix 87 bytes from WA_ATTESTATION_HEX + cose65)
+  att_base: [400] u8; ab := cb_unhex(WA_ATTESTATION_HEX, att_base[..]);
+  auth_len := 87 + cose65.count;
+  att65: [2200] u8;
+  // { "fmt": "none", "attStmt": {}, "authData": bstr(auth_len) }
+  for i: 0..<28 { att65[i] = ab[i]; }
+  att65[28] = 0x59; att65[29] = cast(u8) (auth_len >> 8); att65[30] = cast(u8) (auth_len & 255);
+  for i: 0..<87 { att65[31 + i] = ab[30 + i]; }
+  for i: 0..<cose65.count { att65[31 + 87 + i] = cose65[i]; }
+  reg_cd: [600] u8; reg_ch: [32] u8;
+  reg := webauthn_register(att65[0..<31 + auth_len], wa_text(WA_REG_CLIENT, reg_cd[..]), cb_unhex(WA_REG_CHALLENGE, reg_ch[..]), WA_EXAMPLE_ORIGIN, WA_RP, false);
+  #assert reg.error == WA_OK && reg.alg == COSE_MLDSA65 && reg.key_count == cose65.count;
+
+  r65 := webauthn_assert(data, c, sig65[..], cose65[..], challenge, WA_EXAMPLE_ORIGIN, WA_RP, false, 0, true);
+  #assert r65.error == WA_OK;
+  sig65[100] ^= 1;
+  #assert webauthn_assert(data, c, sig65[..], cose65[..], challenge, WA_EXAMPLE_ORIGIN, WA_RP, false, 0, true).error == WA_SIGNATURE;
+  sig65[100] ^= 1;
+  #assert webauthn_assert(data, c, sig65[0..<MLDSA65_SIG_BYTES - 1], cose65[..], challenge, WA_EXAMPLE_ORIGIN, WA_RP, false, 0, true).error == WA_SIGNATURE;
+
+  // ML-DSA-44 (-48) and ML-DSA-87 (-50) dispatch paths
+  pk44: [MLDSA44_PK_BYTES] u8; sk44: [MLDSA44_SK_BYTES] u8; sig44: [MLDSA44_SIG_BYTES] u8;
+  #assert mldsa44_keygen(ws[..], seed[..], pk44[..], sk44[..]);
+  #assert mldsa44_sign_det(ws[..], sk44[..], msg[0..<mlen], empty_ctx[0..<0], sig44[..]);
+  cose44: [10 + MLDSA44_PK_BYTES] u8;
+  cose44[0] = 0xa3; cose44[1] = 0x01; cose44[2] = 0x07; cose44[3] = 0x03; cose44[4] = 0x38; cose44[5] = 0x2f;
+  cose44[6] = 0x20; cose44[7] = 0x59; cose44[8] = cast(u8) (MLDSA44_PK_BYTES >> 8); cose44[9] = cast(u8) (MLDSA44_PK_BYTES & 255);
+  for i: 0..<MLDSA44_PK_BYTES { cose44[10 + i] = pk44[i]; }
+  #assert webauthn_assert(data, c, sig44[..], cose44[..], challenge, WA_EXAMPLE_ORIGIN, WA_RP, false, 0, true).error == WA_OK;
+
+  pk87: [MLDSA87_PK_BYTES] u8; sk87: [MLDSA87_SK_BYTES] u8; sig87: [MLDSA87_SIG_BYTES] u8;
+  #assert mldsa87_keygen(ws[..], seed[..], pk87[..], sk87[..]);
+  #assert mldsa87_sign_det(ws[..], sk87[..], msg[0..<mlen], empty_ctx[0..<0], sig87[..]);
+  cose87: [10 + MLDSA87_PK_BYTES] u8;
+  cose87[0] = 0xa3; cose87[1] = 0x01; cose87[2] = 0x07; cose87[3] = 0x03; cose87[4] = 0x38; cose87[5] = 0x31;
+  cose87[6] = 0x20; cose87[7] = 0x59; cose87[8] = cast(u8) (MLDSA87_PK_BYTES >> 8); cose87[9] = cast(u8) (MLDSA87_PK_BYTES & 255);
+  for i: 0..<MLDSA87_PK_BYTES { cose87[10 + i] = pk87[i]; }
+  #assert webauthn_assert(data, c, sig87[..], cose87[..], challenge, WA_EXAMPLE_ORIGIN, WA_RP, false, 0, true).error == WA_OK;
+  bad_ck: CoseKey; bad_ck.alg = -999;
+  #assert !wa_verify_cose_sig(bad_ck, msg[0..<mlen], seed[..], sig65[..]);
+}
+
 // ---- base64url, without padding (RFC 4648 section 5), for the challenge
 wa_b64url_char :: (v: u32) -> u8 #effects(all) {
   if v < 26 { return cast(u8) ('A' + v); }
@@ -476,10 +544,22 @@ webauthn_assert :: (auth_data: [] u8, client_data: [] u8, signature: [] u8, publ
   // message itself (SHA-512, inside ed25519_verify).
   hash: [32] u8;
   #assert sha256_hash_checked(message[0..<n], hash[..], false) == SHA_OK;
-  good := ifx key.alg == COSE_ES256 then p256_verify_der(hash[..], key.point[..], signature, false)
-          else ifx key.alg == COSE_EDDSA then ed25519_verify(signature, message[0..<n], key.ed25519[..])
-          else rsa_verify_sha256(key.modulus[0..<key.modulus_count], signature, message[0..<n]);
-  if !good { out.error = WA_SIGNATURE; return out; }
+  if !wa_verify_cose_sig(key, message[0..<n], hash[..], signature) { out.error = WA_SIGNATURE; return out; }
   if (stored_count != 0 || parsed.count != 0) && parsed.count <= stored_count { out.error = WA_COUNTER; }
   return out;
+}
+
+wa_verify_cose_sig :: (key: CoseKey, message: [] u8, hash32: [] u8, signature: [] u8) -> bool #effects(all) {
+  k := key;
+  if k.alg == COSE_ES256 { return p256_verify_der(hash32, k.point[..], signature, false); }
+  if k.alg == COSE_EDDSA { return ed25519_verify(signature, message, k.ed25519[..]); }
+  if k.alg == COSE_RS256 { return rsa_verify_sha256(k.modulus[0..<k.modulus_count], signature, message); }
+  if k.alg == COSE_MLDSA44 || k.alg == COSE_MLDSA65 || k.alg == COSE_MLDSA87 {
+    ws: [1] MlDsaWork;
+    empty_ctx: [1] u8;
+    if k.alg == COSE_MLDSA44 { return mldsa44_verify(ws[..], k.mldsa[0..<MLDSA44_PK_BYTES], message, empty_ctx[0..<0], signature); }
+    if k.alg == COSE_MLDSA65 { return mldsa65_verify(ws[..], k.mldsa[0..<MLDSA65_PK_BYTES], message, empty_ctx[0..<0], signature); }
+    return mldsa87_verify(ws[..], k.mldsa[0..<MLDSA87_PK_BYTES], message, empty_ctx[0..<0], signature);
+  }
+  return false;
 }

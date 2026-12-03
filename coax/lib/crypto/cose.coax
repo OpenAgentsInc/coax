@@ -5,12 +5,15 @@
 //   EC2 P-256, ES256 (-7):   {1: 2, 3: -7, -1: 1, -2: x (32 bytes), -3: y (32 bytes)}
 //   OKP Ed25519, EdDSA (-8): {1: 1, 3: -8, -1: 6, -2: x (32 bytes)}
 //   RSA, RS256 (-257):       {1: 3, 3: -257, -1: n (256 to 512 bytes), -2: e = 65537}
+//   AKP ML-DSA (-48/-49/-50): {1: 7, 3: alg, -1: pub (1312 / 1952 / 2592 bytes)}
 //
 // The P-256 point must be on the curve (p2_decode); the RSA modulus must be
 // what rsa_verify_sha256 admits (2048 to 4096 bits, odd) with the exponent
 // 65537 in its shortest bytes. The Ed25519 x must be a key ed25519_verify
 // could accept: a canonical encoding of a point on the curve, not of small
-// order (ed25519_public_key_ok). A private part (-4, d) or any
+// order (ed25519_public_key_ok). AKP ML-DSA keys (draft-ietf-cose-dilithium)
+// carry their exact FIPS 204 public key byte string under label -1 (pub) with
+// no private seed (-2, priv). A private part (-4, d, or -2 on AKP) or any
 // other label refuses: the map must hold exactly the labels above.
 // Inputs are public, so this branches freely.
 #load "cbor.coax";
@@ -20,10 +23,19 @@
 #authority;
 
 COSE_ES256 :: -7; COSE_EDDSA :: -8; COSE_RS256 :: -257;
-COSE_OKP :: 1; COSE_EC2 :: 2; COSE_RSA :: 3;
+COSE_MLDSA44 :: -48; COSE_MLDSA65 :: -49; COSE_MLDSA87 :: -50;
+COSE_OKP :: 1; COSE_EC2 :: 2; COSE_RSA :: 3; COSE_AKP :: 7;
 // alg 0 when not ok. point is SEC 1 uncompressed (04 || x || y) for ES256;
-// ed25519 the x for EdDSA; modulus[0..<modulus_count] the n for RS256.
-CoseKey :: struct { alg: int; point: [65] u8; ed25519: [32] u8; modulus: [512] u8; modulus_count: int; ok: bool; }
+// ed25519 the x for EdDSA; modulus[0..<modulus_count] the n for RS256;
+// mldsa[0..<mldsa_count] the FIPS 204 public key for ML-DSA-44/65/87.
+CoseKey :: struct {
+  alg: int;
+  point: [65] u8;
+  ed25519: [32] u8;
+  modulus: [512] u8; modulus_count: int;
+  mldsa: [2592] u8; mldsa_count: int;
+  ok: bool;
+}
 
 // Hex parts joined into out, for the tests.
 cose_build :: (parts: [8] string, out: [] u8) -> [] u8 #effects(all) {
@@ -113,7 +125,7 @@ COSE_ED :: "582044e06ddd331c36a8dc667bab52bcae63486c916aa5e339e6acebaa84934bf832
       }
     }
   }
-  // 255 and 513 bytes refuse.
+    // 255 and 513 bytes refuse.
   for size: [2] int.[255, 513] {
     n := 0;
     for c: cb_unhex("a4010303390100205901", head[..]) { b[n] = c; n += 1; }
@@ -122,6 +134,52 @@ COSE_ED :: "582044e06ddd331c36a8dc667bab52bcae63486c916aa5e339e6acebaa84934bf832
     n += size; b[n] = 0x21; b[n+1] = 0x43; b[n+2] = 1; b[n+3] = 0; b[n+4] = 1; n += 5;
     #assert !cose_key(b[0..<n]).ok;
   }
+}
+
+#test "AKP ML-DSA (-48, -49, -50): exact FIPS 204 public key sizes read; private or wrong fields refuse" {
+  b: [2700] u8;
+  algs := [3] int.[COSE_MLDSA44, COSE_MLDSA65, COSE_MLDSA87];
+  cb_algs := [3] u8.[0x2f, 0x30, 0x31];
+  sizes := [3] int.[1312, 1952, 2592];
+  #assert cose_mldsa_pk_bytes(-47) == 0 && cose_mldsa_pk_bytes(-51) == 0 && cose_mldsa_pk_bytes(0) == 0;
+  // Unknown AKP alg (-47) with 0-byte pub bstr: exercises want_pk == 0 when pub.arg == want_pk
+  #assert !cose_parses([8] string.["a3010703382e2040", "", "", "", "", "", "", ""]);
+  for idx: 0..<3 {
+    sz := sizes[idx];
+    // {1: 7, 3: alg, -1: bstr(sz)}
+    b[0] = 0xa3; b[1] = 0x01; b[2] = 0x07; b[3] = 0x03; b[4] = 0x38; b[5] = cb_algs[idx];
+    b[6] = 0x20; b[7] = 0x59; b[8] = cast(u8) (sz >> 8); b[9] = cast(u8) (sz & 255);
+    for i: 0..<sz { b[10 + i] = cast,trunc(u8) (i * 7 + 3); }
+    n := 10 + sz;
+    k := cose_key(b[0..<n]);
+    #assert k.ok && k.alg == algs[idx] && k.mldsa_count == sz && k.mldsa[0] == 3 && k.mldsa[sz - 1] == cast,trunc(u8) ((sz - 1) * 7 + 3);
+    #assert k.modulus_count == 0 && k.point[0] == 0 && k.ed25519[0] == 0;
+    // Wrong kty, wrong alg, text instead of bstr, wrong label (-2 instead of -1), 1 byte short/long, or extra private -2 label
+    b[2] = 0x01; #assert !cose_key(b[0..<n]).ok; b[2] = 0x07;
+    b[5] = 0x2e; #assert !cose_key(b[0..<n]).ok; b[5] = cb_algs[idx];
+    b[7] = 0x79; #assert !cose_key(b[0..<n]).ok; b[7] = 0x59;
+    b[6] = 0x21; #assert !cose_key(b[0..<n]).ok; b[6] = 0x20;
+    // 1 byte shorter bstr
+    sz_m := sz - 1;
+    b[8] = cast(u8) (sz_m >> 8); b[9] = cast(u8) (sz_m & 255);
+    #assert !cose_key(b[0..<n - 1]).ok;
+    // 1 byte longer bstr
+    sz_p := sz + 1;
+    b[8] = cast(u8) (sz_p >> 8); b[9] = cast(u8) (sz_p & 255); b[n] = 0xaa;
+    #assert !cose_key(b[0..<n + 1]).ok;
+    // Restore valid length, then add private key label -2 (0x21 0x40) with map size 4 (0xa4)
+    b[8] = cast(u8) (sz >> 8); b[9] = cast(u8) (sz & 255);
+    b[0] = 0xa4; b[n] = 0x21; b[n + 1] = 0x40;
+    #assert !cose_key(b[0..<n + 2]).ok;
+  }
+}
+
+// Table-driven FIPS 204 public-key byte length for COSE AKP algorithms.
+cose_mldsa_pk_bytes :: (alg: int) -> int #effects(all) {
+  algs := [3] int.[COSE_MLDSA44, COSE_MLDSA65, COSE_MLDSA87];
+  lens := [3] int.[1312, 1952, 2592];
+  for i: 0..<3 { if algs[i] == alg { return lens[i]; } }
+  return 0;
 }
 
 // A COSE key from its CBOR bytes.
@@ -151,6 +209,12 @@ cose_key :: (data: [] u8) -> CoseKey #effects(all) {
     if !cose_rsa_ok(cbor_payload(data, n)) { return out; }
     for i: 0..<cast(int) n.arg { out.modulus[i] = data[n.data + i]; }
     out.modulus_count = cast(int) n.arg;
+  } else if kty.value == COSE_AKP && map.arg == 3 && alg.ok {
+    want_pk := cose_mldsa_pk_bytes(cast(int) alg.value);
+    pub := cbor_map_int(data, map, -1);
+    if want_pk == 0 || pub.major != CBOR_BYTES || cast(int) pub.arg != want_pk { return out; }
+    for i: 0..<want_pk { out.mldsa[i] = data[pub.data + i]; }
+    out.mldsa_count = want_pk;
   } else { return out; }
   out.alg = cast(int) alg.value; out.ok = true;
   return out;

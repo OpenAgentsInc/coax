@@ -31,13 +31,14 @@ GW_VERTEX_LOCATION :: "us";
 GW_VERTEX_KEY_ENV :: "GW_VERTEX_TOKEN";
 GW_VERTEX_FLASH :: "google/gemini-4-hydrogen";     // the OpenAI endpoint's name; the native one drops "google/"
 GW_VERTEX_TOKEN_TTL_MS :: 3000000;                 // tokens live an hour: mint again after 50 minutes
+GW_VERTEX_TOKEN_MAX :: 16384;                      // >=16 KB headroom for hybrid/ML-DSA-signed OAuth2/JWT tokens
 GW_VERTEX_METADATA_URL :: "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
 
 GwVertex :: struct {
   project: string = GW_VERTEX_PROJECT;
   location: string = GW_VERTEX_LOCATION;
   host: string;                  // "" for Google's; a test server otherwise
-  token: [4096] u8; nt: int;
+  token: [GW_VERTEX_TOKEN_MAX] u8; nt: int;
   minted_ms: int;
   source: string;                // "env", "gcloud", "metadata" once minted
   url: [512] u8; nu: int;
@@ -124,7 +125,7 @@ gw_vertex_token_file :: (v: [] GwVertex, gcloud: string, keyfile: string, config
   env: [3] string;
   env[0] = cast(string) eb[0..<n]; env[1] = cast(string) eb[n..<m]; env[2] = cast(string) eb[m..<k];
   args: [4] string; args[0] = gcloud; args[1] = "auth"; args[2] = "application-default"; args[3] = "print-access-token";
-  buf: [4096] u8;
+  buf: [GW_VERTEX_TOKEN_MAX] u8;
   t := gw_run_line_env(args[..], env[..], buf[..], 30000);
   return ifx gw_vertex_keep(v, t, "gcloud", cxproc_now_ms()) then "" else "gcloud could not mint a Vertex token from the key file";
 }
@@ -132,7 +133,7 @@ gw_vertex_token_file :: (v: [] GwVertex, gcloud: string, keyfile: string, config
 gw_vertex_token :: (v: [] GwVertex) -> string {
   if v[0].nt > 0 && cxproc_now_ms() - v[0].minted_ms < GW_VERTEX_TOKEN_TTL_MS { return ""; }
   v[0].nt = 0;
-  buf: [4096] u8;
+  buf: [GW_VERTEX_TOKEN_MAX] u8;
   t := gw_env("VERTEX_ACCESS_TOKEN", buf[..]);
   if t.count > 0 { return ifx gw_vertex_keep(v, t, "env", cxproc_now_ms()) then "" else "VERTEX_ACCESS_TOKEN is not a token"; }
   keyfile: [1024] u8;
@@ -146,7 +147,7 @@ gw_vertex_token :: (v: [] GwVertex) -> string {
   margs[4] = "-H"; margs[5] = "Metadata-Flavor: Google"; margs[6] = "--"; margs[7] = GW_VERTEX_METADATA_URL;
   j := gw_run_line(margs[..], buf[..], 5000);
   if j.count > 0 && json_valid(j) {
-    ab: [4096] u8; ar: [1] ClArena; ar[0] = ClArena.{buf = ab[..]};
+    ab: [GW_VERTEX_TOKEN_MAX] u8; ar: [1] ClArena; ar[0] = ClArena.{buf = ab[..]};
     if gw_vertex_keep(v, cl_str(ar[..], j, "access_token"), "metadata", cxproc_now_ms()) { return ""; }
   }
   return "no Vertex credential: set VERTEX_ACCESS_TOKEN or GOOGLE_APPLICATION_CREDENTIALS, or run on GCP";
@@ -204,4 +205,10 @@ gw_vertex_token :: (v: [] GwVertex) -> string {
   body := gw_translate(g, GwRequest.{model = "gemini-4-argon", messages = msgs[..]}, out[..], why[..]);
   ab: [512] u8; ar: [1] ClArena; ar[0] = ClArena.{buf = ab[..]};
   #assert cl_str(ar[..], body, "generationConfig.thinkingConfig.thinkingLevel") == "";   // no effort: the model's own
+  // PQC ML-DSA / hybrid OAuth2 bearer tokens (>6 KB) fit comfortably within GW_VERTEX_TOKEN_MAX (16 KB)
+  pqc_tok: [GW_VERTEX_TOKEN_MAX + 1] u8;
+  for i: 0..<GW_VERTEX_TOKEN_MAX + 1 { pqc_tok[i] = 'A'; }
+  #assert gw_vertex_keep(v[..], cast(string) pqc_tok[0..<6400], "env", 10) && v[0].nt == 6400;
+  #assert gw_vertex_keep(v[..], cast(string) pqc_tok[0..<GW_VERTEX_TOKEN_MAX], "env", 20) && v[0].nt == GW_VERTEX_TOKEN_MAX;
+  #assert !gw_vertex_keep(v[..], cast(string) pqc_tok[..], "env", 30);
 }
