@@ -213,7 +213,8 @@ def registry_problems(book, root=REPO):
     numbers = [c.get("number") for c in chapters]
     if numbers != list(range(1, len(chapters) + 1)):
         errors.append(f"{where}: chapter numbers must be 1..{len(chapters)} in order")
-    others = {b: {c["number"] for c in registry_load(b, root)["chapters"]} for b in BOOKS if b != book}
+    others = {b: {c["number"] for c in registry_load(b, root)["chapters"]}
+              for b in BOOKS if b != book and (root / BOOKS[b] / "chapters.json").is_file()}
     by_file = {}
     for c in chapters:
         n, status, name = c.get("number"), c.get("status"), c.get("file")
@@ -250,7 +251,7 @@ def registry_problems(book, root=REPO):
                 if dep == n or dep not in numbers:
                     errors.append(f"{label}: unknown dependency {dep}")
             elif not (isinstance(dep, str) and re.fullmatch(r"(?:" + "|".join(re.escape(b) for b in BOOKS) + r"):\d+", dep)
-                      and dep.split(":")[0] != book and int(dep.split(":")[1]) in others[dep.split(":")[0]]):
+                      and dep.split(":")[0] != book and dep.split(":")[0] in others and int(dep.split(":")[1]) in others[dep.split(":")[0]]):
                 errors.append(f"{label}: unknown dependency {dep!r} (use N or book:N)")
         for field in ("source", "adopted_by"):
             for item in c[field]:
@@ -357,7 +358,7 @@ def registry_problems(book, root=REPO):
             c = by_file.get(name)
             if c and (label.startswith("design draft") != (c["status"] == "design draft")):
                 errors.append(f"PLAN.md: {name} is labelled '{label.strip()[:40]}' but the registry says {c['status']}")
-    errors.extend(dependency_problems({b: registry_load(b, root) for b in BOOKS}))
+    errors.extend(dependency_problems({b: registry_load(b, root) for b in BOOKS if (root / BOOKS[b] / "chapters.json").is_file()}))
     return errors
 
 
@@ -370,7 +371,7 @@ if __name__ == "__main__":
         unknown = [b for b in named if b not in BOOKS]
         if unknown:
             sys.exit(f"--registry: unknown book {', '.join(unknown)} (one of {', '.join(sorted(BOOKS | BOOK_ALIASES))})")
-        for book in sorted(named or BOOKS):
+        for book in sorted(named or [b for b in BOOKS if (REPO / BOOKS[b] / "chapters.json").is_file()]):
             errors = registry_problems(book)
             for error in errors:
                 print(error, file=sys.stderr)

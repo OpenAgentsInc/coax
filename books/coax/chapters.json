@@ -130,7 +130,6 @@
         "cpu"
       ],
       "adopted_by": [
-        "coax-libs/agent/engine/lab.coax",
         "coax/lib/text/nfkc.coax"
       ]
     },
@@ -177,10 +176,7 @@
       "qualified_targets": [
         "cpu"
       ],
-      "adopted_by": [
-        "psionic/lib/shadow.coax",
-        "metaverse/worlds/fairy-forest/forest.coax"
-      ]
+      "adopted_by": []
     },
     {
       "number": 9,
@@ -300,9 +296,7 @@
       "qualified_targets": [
         "cpu"
       ],
-      "adopted_by": [
-        "coax-libs/agent/engine/lab.coax"
-      ]
+      "adopted_by": []
     },
     {
       "number": 16,
@@ -338,7 +332,6 @@
       ],
       "source": [
         "books/coax/examples/lib/ch17_glow.coax",
-        "metaverse/worlds/light.coax",
         "coax/lib/compute/apple.coax",
         "coax/lib/compute/mma.coax",
         "coax/lib/gpu/frame.coax"
@@ -348,10 +341,7 @@
         "metal",
         "cuda"
       ],
-      "adopted_by": [
-        "apps/ios/generate.sh",
-        "psionic/platform/inkling-metal.c"
-      ]
+      "adopted_by": []
     },
     {
       "number": 18,
@@ -388,11 +378,7 @@
       "qualified_targets": [
         "cpu"
       ],
-      "adopted_by": [
-        "apps/ios/generate.sh",
-        "metaverse/web/build.sh",
-        "metaverse/gamebuilder/web/build.sh"
-      ]
+      "adopted_by": []
     },
     {
       "number": 20,
@@ -413,9 +399,7 @@
       "qualified_targets": [
         "cpu"
       ],
-      "adopted_by": [
-        "coax-libs/agent/engine/lab.coax"
-      ]
+      "adopted_by": []
     },
     {
       "number": 21,
@@ -473,9 +457,7 @@
       "qualified_targets": [
         "cpu"
       ],
-      "adopted_by": [
-        "coax-libs/agent/engine/lab.coax"
-      ]
+      "adopted_by": []
     },
     {
       "number": 25,
@@ -490,18 +472,12 @@
         "books/coax/examples/ch25_jitter.coax",
         "books/coax/examples/ch25_meter.coax",
         "books/coax/examples/ch25_turns.coax",
-        "books/coax/examples/ch25_vad.coax",
-        "metaverse/worlds/voice.coax",
-        "metaverse/engine/net/voice-wire.coax",
-        "metaverse/worlds/voice-floor.coax",
-        "pay/voice-meter.coax"
+        "books/coax/examples/ch25_vad.coax"
       ],
       "qualified_targets": [
         "cpu"
       ],
-      "adopted_by": [
-        "metaverse/worlds/platform/voice.c"
-      ]
+      "adopted_by": []
     },
     {
       "number": 26,
@@ -522,10 +498,7 @@
       "qualified_targets": [
         "cpu"
       ],
-      "adopted_by": [
-        "metaverse/worlds/gpu/everglade-pass.coax",
-        "psionic/lib/serve-engine.coax"
-      ]
+      "adopted_by": []
     },
     {
       "number": 27,
@@ -574,11 +547,7 @@
       "qualified_targets": [
         "cpu"
       ],
-      "adopted_by": [
-        "metaverse/engine/cam/spacecam.coax",
-        "psionic/lib/robotics/panda-fk-types.coax",
-        "psionic/lib/robotics/panda-fk-math.coax"
-      ]
+      "adopted_by": []
     },
     {
       "number": 30,
@@ -601,9 +570,7 @@
       "qualified_targets": [
         "cpu"
       ],
-      "adopted_by": [
-        "metaverse/engine/space/ephemeris.coax"
-      ]
+      "adopted_by": []
     },
     {
       "number": 31,
@@ -795,11 +762,7 @@
         "cpu",
         "wasm"
       ],
-      "adopted_by": [
-        "metaverse/web/build.sh",
-        "metaverse/gamebuilder/web/build.sh",
-        "metaverse/worlds/gpu/everglade-pass.coax"
-      ]
+      "adopted_by": []
     },
     {
       "number": 42,
