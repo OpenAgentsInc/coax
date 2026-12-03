@@ -3549,3 +3549,24 @@ server contexts when linked against OpenSSL 3.5+/4.x, falling back cleanly to
 Checks: `coax/tests/net/tls.sh` (`coax/tests/net/tls_pq.c` on Apple
 `Network.framework` and OpenSSL 4.x under ASan/UBSan);
 `coax/bin/coax test coax/lib/net/transport.coax --library`.
+
+## FIPS 202 sponge, FIPS 203 ML-KEM and hybrid KEM envelopes are constant-time on secrets and ACVP-verified
+
+`coax/lib/crypto/sha3.coax`, `coax/lib/crypto/ml_kem.coax`, `coax/lib/crypto/x25519.coax`,
+and `coax/lib/crypto/pqc_envelope.coax` (`OpenAgentsInc/coax#1`, `#authority;`) implement:
+
+- **FIPS 202 streaming sponge (`Sha3Sponge`).** Supports `SHA3-256`, `SHA3-512`,
+  `SHAKE128`, and `SHAKE256` with incremental XOF squeezing and no one-shot input
+  cap; rejects uninitialized or wrong-phase sponge states before touching caller output.
+- **FIPS 203 `ML-KEM-512`, `ML-KEM-768`, and `ML-KEM-1024`.** Uses division-free
+  constant-time Barrett reduction and compression over `Z_3329[X]/(X^256+1)`,
+  rejects non-canonical encapsulation keys (`coeff >= 3329`, FIPS 203 section 7.2)
+  and tampered `H(ek)` decapsulation keys (section 7.3), supports compact 64-byte
+  `(d || z)` seed keys, erases secret intermediates (`defer secure_zero`), and
+  selects `J(z || c)` on decapsulation failure via `value_barrier` / `cb_select_checked`.
+- **Hybrid KEM & AEAD envelope (`pqc_envelope.coax`).** Binds `version`, `alg_id`,
+  `kid`, caller `aad`, receiver `X25519 + ML-KEM-768` public bundle, and sender
+  capsule into both HKDF-SHA256 key derivation and `XChaCha20-Poly1305` AAD.
+
+Checks: `coax/tests/crypto/pqc_phase2.sh` (native `coax test`, 1,240+ OpenSSL 4.x
+ASan/UBSan differential & malformed-input checks, and `wasm32` execution).

@@ -1,0 +1,272 @@
+// Crypto-agile Post-Quantum Hybrid KEM & AEAD Envelope (`pqc_envelope.coax`).
+//
+// Implements `hybrid-x25519-mlkem768-hkdf-sha256` per
+// `OpenAgentsInc/pqc/agility/envelope-format.md`:
+//   - Binary header: [version: u8 = 1][alg_id: u16be][kid: u64be] (11 bytes)
+//   - Hybrid capsule: header (11 B) || eph_x25519 (32 B) || mlkem768_ct (1088 B) = 1131 B
+//   - Sealed AEAD envelope (`alg_id = 0x0102`):
+//     capsule (1131 B) || nonce24 (24 B) || XChaCha20-Poly1305(msg, tag16)
+//   - Version, algorithm ID, key ID, caller AAD, receiver public bundle, and
+//     sender capsule are cryptographically bound into both HKDF-SHA256 key
+//     derivation and AEAD associated data so downgrade and cross-protocol
+//     replay attacks fail authentication.
+#load "x25519.coax";
+#load "ml_kem.coax";
+#load "hkdf.coax";
+#load "xchacha20_poly1305.coax";
+#authority;
+
+PQC_ENV_VERSION_V1 :: cast(u8) 1;
+PQC_ALG_HYBRID_X25519_MLKEM768_HKDF :: cast(u16) 0x0101;
+PQC_ALG_HYBRID_X25519_MLKEM768_XCP :: cast(u16) 0x0102;
+
+PQC_ENV_HEADER_BYTES :: 11;          // v(1) + alg(2) + kid(8)
+PQC_KEM768_PUB_BYTES :: 1216;        // x25519_pk(32) + mlkem768_ek(1184)
+PQC_KEM768_DK_BYTES :: 2432;         // x25519_sk(32) + mlkem768_dk(2400)
+PQC_KEM768_SEED_SK_BYTES :: 96;      // x25519_sk(32) + mlkem768_seed(64)
+PQC_KEM768_EPH_SEED_BYTES :: 64;     // eph_x25519_sk(32) + mlkem768_m(32)
+PQC_KEM768_CAPSULE_BYTES :: 1131;    // header(11) + eph_x25519(32) + mlkem768_ct(1088)
+PQC_SEAL768_RAND_BYTES :: 88;        // eph_seed(64) + xcp_nonce(24)
+PQC_SEAL768_OVERHEAD :: 1171;        // capsule(1131) + nonce(24) + poly1305_tag(16)
+
+#test "hybrid-x25519-mlkem768-hkdf-sha256 round-trip, seed decap and tamper/downgrade rejection" #steps 800000000 {
+  seed96: [96] u8; eph64: [64] u8; rand88: [88] u8;
+  for i: 0..<96 { seed96[i] = cast,trunc(u8) (i * 17 + 3); }
+  for i: 0..<64 { eph64[i] = cast,trunc(u8) (i * 31 + 9); }
+  for i: 0..<88 { rand88[i] = cast,trunc(u8) (i * 43 + 21); }
+
+  pub: [PQC_KEM768_PUB_BYTES] u8;
+  dk: [PQC_KEM768_DK_BYTES] u8;
+  #assert pqc_kem768_keygen(seed96[..], pub[..], dk[..]);
+
+  aad := [15] u8.[111, 112, 101, 110, 97, 103, 101, 110, 116, 115, 45, 97, 97, 100, 49];
+  kid: u64 = 0x2026120300000001;
+  cap: [PQC_KEM768_CAPSULE_BYTES] u8;
+  k_enc: [32] u8; k_dec: [32] u8; k_seed: [32] u8;
+
+  #assert pqc_kem768_encap_det(pub[..], kid, aad[..], eph64[..], cap[..], k_enc[..]);
+  #assert cap[0] == PQC_ENV_VERSION_V1 && cap[1] == 0x01 && cap[2] == 0x01;
+  #assert pqc_kem768_decap(dk[..], kid, aad[..], cap[..], k_dec[..]);
+  #assert pqc_kem768_decap_seed(seed96[..], kid, aad[..], cap[..], k_seed[..]);
+  #assert cb_ct_equal(k_enc[..], k_dec[..]) == CB_MAX64;
+  #assert cb_ct_equal(k_enc[..], k_seed[..]) == CB_MAX64;
+
+  // Wrong kid, wrong version, wrong alg_id, or wrong AAD must fail or derive distinct key.
+  #assert !pqc_kem768_decap(dk[..], kid + 1, aad[..], cap[..], k_dec[..]);
+  bad_ver := cap; bad_ver[0] = 2;
+  #assert !pqc_kem768_decap(dk[..], kid, aad[..], bad_ver[..], k_dec[..]);
+  bad_alg := cap; bad_alg[2] = 0x00;
+  #assert !pqc_kem768_decap(dk[..], kid, aad[..], bad_alg[..], k_dec[..]);
+
+  other_aad := aad; other_aad[0] ^= 1;
+  #assert pqc_kem768_decap(dk[..], kid, other_aad[..], cap[..], k_dec[..]);
+  #assert cb_ct_equal(k_enc[..], k_dec[..]) == 0;
+
+  // Full XChaCha20-Poly1305 sealed envelope round-trip and tamper rejection.
+  msg := [19] u8.[112, 113, 99, 32, 115, 101, 97, 108, 101, 100, 32, 99, 104, 97, 110, 110, 101, 108, 33];
+  sealed: [PQC_SEAL768_OVERHEAD + 19] u8;
+  opened: [19] u8;
+  #assert pqc_envelope_seal_det(pub[..], kid, aad[..], msg[..], rand88[..], sealed[..]);
+  #assert pqc_envelope_open(dk[..], kid, aad[..], sealed[..], opened[..]);
+  #assert cb_ct_equal(opened[..], msg[..]) == CB_MAX64;
+  for i: 0..<19 { opened[i] = 0; }
+  #assert pqc_envelope_open_seed(seed96[..], kid, aad[..], sealed[..], opened[..]);
+  #assert cb_ct_equal(opened[..], msg[..]) == CB_MAX64;
+
+  // Tampering AAD, header kid, ML-KEM ct, X25519 ephemeral pk, or AEAD tag refuses open cleanly.
+  #assert !pqc_envelope_open(dk[..], kid, other_aad[..], sealed[..], opened[..]);
+  tampered := sealed; tampered[20] ^= 0x01;   // flip bit in eph_x25519
+  #assert !pqc_envelope_open(dk[..], kid, aad[..], tampered[..], opened[..]);
+  tampered = sealed; tampered[100] ^= 0x01;   // flip bit in mlkem768_ct -> implicit rej -> AEAD MAC fails!
+  #assert !pqc_envelope_open(dk[..], kid, aad[..], tampered[..], opened[..]);
+  tampered = sealed; tampered[sealed.count - 1] ^= 0x01; // flip bit in Poly1305 tag
+  #assert !pqc_envelope_open(dk[..], kid, aad[..], tampered[..], opened[..]);
+}
+
+pqc_write_header :: (version: u8, alg_id: u16, kid: u64, out11: [] u8) -> bool #effects(all) {
+  if out11.count < PQC_ENV_HEADER_BYTES { return false; }
+  out11[0] = version;
+  out11[1] = cast,trunc(u8) (alg_id >> 8);
+  out11[2] = cast,trunc(u8) (alg_id & 0xff);
+  return cb_store_be64(out11, 3, kid);
+}
+
+pqc_check_header :: (hdr: [] u8, want_alg: u16, want_kid: u64) -> bool #effects(all) {
+  if hdr.count < PQC_ENV_HEADER_BYTES { return false; }
+  if hdr[0] != PQC_ENV_VERSION_V1 { return false; }
+  alg := (cast(u16) hdr[1] << 8) | cast(u16) hdr[2];
+  if alg != want_alg { return false; }
+  rkid := cb_load_be64(hdr, 3);
+  return rkid.ok && rkid.value == want_kid;
+}
+
+// Domain-separated SHA3-256 transcript digest binding header, AAD, receiver keys and capsule.
+pqc_transcript_hash :: (hdr11: [] u8, aad: [] u8, rx_pub1216: [] u8, eph_x32: [] u8, mlkem_ct1088: [] u8, out32: [] u8) -> bool #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]);
+  aad_len_be: [8] u8;
+  if !cb_store_be64(aad_len_be[..], 0, cast(u64) aad.count) { return false; }
+  if !sha3_256_init(sp[..]) { return false; }
+  if !sha3_absorb_str(sp[..], "openagents.pqc.transcript.v1") { return false; }
+  if !sha3_absorb(sp[..], hdr11[0..<11]) { return false; }
+  if !sha3_absorb(sp[..], aad_len_be[..]) { return false; }
+  if !sha3_absorb(sp[..], aad) { return false; }
+  if !sha3_absorb(sp[..], rx_pub1216[0..<PQC_KEM768_PUB_BYTES]) { return false; }
+  if !sha3_absorb(sp[..], eph_x32[0..<32]) { return false; }
+  if !sha3_absorb(sp[..], mlkem_ct1088[0..<MLKEM768_CT_BYTES]) { return false; }
+  return sha3_final(sp[..], out32);
+}
+
+pqc_derive_hybrid_key :: (pq_ss32: [] u8, x_ss32: [] u8, th32: [] u8, out32: [] u8) -> bool #effects(all) {
+  ikm: [64] u8;
+  prk: [32] u8;
+  info: [66] u8;
+  defer {
+    secure_zero(ikm[..]); #assert crypto_zeroed(ikm[..]);
+    secure_zero(prk[..]); #assert crypto_zeroed(prk[..]);
+  }
+  for i: 0..<32 {
+    ikm[i] = pq_ss32[i];
+    ikm[32 + i] = x_ss32[i];
+  }
+  label := "hybrid-x25519-mlkem768-hkdf-sha256";
+  for i: 0..<34 { info[i] = label[i]; }
+  for i: 0..<32 { info[34 + i] = th32[i]; }
+
+  salt: [1] u8;
+  if hkdf_extract_checked(salt[0..<0], ikm[..], prk[..], false) != SHA_OK { return false; }
+  return hkdf_expand_checked(prk[..], info[..], out32[0..<32], 32, false) == SHA_OK;
+}
+
+pqc_kem768_keygen :: (seed96: [] u8, pub1216: [] u8, dk2432: [] u8) -> bool #export_c #effects(all) {
+  if seed96.count != PQC_KEM768_SEED_SK_BYTES || pub1216.count < PQC_KEM768_PUB_BYTES || dk2432.count < PQC_KEM768_DK_BYTES {
+    return false;
+  }
+  if !x25519_public_from_secret(seed96[0..<32], pub1216[0..<32]) { return false; }
+  for i: 0..<32 { dk2432[i] = seed96[i]; }
+  return mlkem768_keygen_internal(seed96[32..<96], pub1216[32..<PQC_KEM768_PUB_BYTES], dk2432[32..<PQC_KEM768_DK_BYTES]);
+}
+
+pqc_kem768_encap_alg :: (alg_id: u16, pub1216: [] u8, kid: u64, aad: [] u8, eph_seed64: [] u8, capsule1131: [] u8, shared_key32: [] u8) -> bool #effects(all) {
+  if pub1216.count != PQC_KEM768_PUB_BYTES || eph_seed64.count != PQC_KEM768_EPH_SEED_BYTES ||
+     capsule1131.count < PQC_KEM768_CAPSULE_BYTES || shared_key32.count < 32 {
+    return false;
+  }
+  x_ss: [32] u8;
+  pq_ss: [32] u8;
+  th: [32] u8;
+  defer {
+    secure_zero(x_ss[..]); #assert crypto_zeroed(x_ss[..]);
+    secure_zero(pq_ss[..]); #assert crypto_zeroed(pq_ss[..]);
+  }
+  if !pqc_write_header(PQC_ENV_VERSION_V1, alg_id, kid, capsule1131[0..<11]) { return false; }
+  if !x25519_public_from_secret(eph_seed64[0..<32], capsule1131[11..<43]) { return false; }
+  if !x25519_ecdh(eph_seed64[0..<32], pub1216[0..<32], x_ss[..]) { return false; }
+  if !mlkem768_encaps_internal(pub1216[32..<PQC_KEM768_PUB_BYTES], eph_seed64[32..<64], capsule1131[43..<1131], pq_ss[..]) {
+    return false;
+  }
+  if !pqc_transcript_hash(capsule1131[0..<11], aad, pub1216, capsule1131[11..<43], capsule1131[43..<1131], th[..]) {
+    return false;
+  }
+  return pqc_derive_hybrid_key(pq_ss[..], x_ss[..], th[..], shared_key32);
+}
+
+pqc_kem768_decap_alg :: (alg_id: u16, dk2432: [] u8, expected_kid: u64, aad: [] u8, capsule1131: [] u8, shared_key32: [] u8) -> bool #effects(all) {
+  if dk2432.count != PQC_KEM768_DK_BYTES || capsule1131.count != PQC_KEM768_CAPSULE_BYTES || shared_key32.count < 32 {
+    return false;
+  }
+  if !pqc_check_header(capsule1131[0..<11], alg_id, expected_kid) { return false; }
+
+  rx_pub: [PQC_KEM768_PUB_BYTES] u8;
+  if !x25519_public_from_secret(dk2432[0..<32], rx_pub[0..<32]) { return false; }
+  // Extract ek from mlkem768_dk[1152..<2336].
+  for i: 0..<MLKEM768_EK_BYTES { rx_pub[32 + i] = dk2432[32 + 1152 + i]; }
+
+  x_ss: [32] u8;
+  pq_ss: [32] u8;
+  th: [32] u8;
+  defer {
+    secure_zero(x_ss[..]); #assert crypto_zeroed(x_ss[..]);
+    secure_zero(pq_ss[..]); #assert crypto_zeroed(pq_ss[..]);
+  }
+  if !x25519_ecdh(dk2432[0..<32], capsule1131[11..<43], x_ss[..]) { return false; }
+  if !mlkem768_decaps_internal(dk2432[32..<PQC_KEM768_DK_BYTES], capsule1131[43..<1131], pq_ss[..]) {
+    return false;
+  }
+  if !pqc_transcript_hash(capsule1131[0..<11], aad, rx_pub[..], capsule1131[11..<43], capsule1131[43..<1131], th[..]) {
+    return false;
+  }
+  return pqc_derive_hybrid_key(pq_ss[..], x_ss[..], th[..], shared_key32);
+}
+
+pqc_kem768_encap_det :: (pub1216: [] u8, kid: u64, aad: [] u8, eph_seed64: [] u8, capsule1131: [] u8, shared_key32: [] u8) -> bool #export_c #effects(all) {
+  return pqc_kem768_encap_alg(PQC_ALG_HYBRID_X25519_MLKEM768_HKDF, pub1216, kid, aad, eph_seed64, capsule1131, shared_key32);
+}
+
+pqc_kem768_decap :: (dk2432: [] u8, expected_kid: u64, aad: [] u8, capsule1131: [] u8, shared_key32: [] u8) -> bool #export_c #effects(all) {
+  return pqc_kem768_decap_alg(PQC_ALG_HYBRID_X25519_MLKEM768_HKDF, dk2432, expected_kid, aad, capsule1131, shared_key32);
+}
+
+pqc_kem768_decap_seed :: (seed96: [] u8, expected_kid: u64, aad: [] u8, capsule1131: [] u8, shared_key32: [] u8) -> bool #export_c #effects(all) {
+  if seed96.count != PQC_KEM768_SEED_SK_BYTES { return false; }
+  pub: [PQC_KEM768_PUB_BYTES] u8;
+  dk: [PQC_KEM768_DK_BYTES] u8;
+  defer { secure_zero(dk[..]); #assert crypto_zeroed(dk[..]); }
+  if !pqc_kem768_keygen(seed96, pub[..], dk[..]) { return false; }
+  return pqc_kem768_decap(dk[..], expected_kid, aad, capsule1131, shared_key32);
+}
+
+pqc_aead_aad_digest :: (capsule1131: [] u8, nonce24: [] u8, aad: [] u8, out32: [] u8) -> bool #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]);
+  aad_len_be: [8] u8;
+  if !cb_store_be64(aad_len_be[..], 0, cast(u64) aad.count) { return false; }
+  return sha3_256_init(sp[..]) &&
+         sha3_absorb_str(sp[..], "openagents.pqc.aead.aad.v1") &&
+         sha3_absorb(sp[..], capsule1131[0..<PQC_KEM768_CAPSULE_BYTES]) &&
+         sha3_absorb(sp[..], nonce24[0..<24]) &&
+         sha3_absorb(sp[..], aad_len_be[..]) &&
+         sha3_absorb(sp[..], aad) &&
+         sha3_final(sp[..], out32);
+}
+
+pqc_envelope_seal_det :: (pub1216: [] u8, kid: u64, aad: [] u8, msg: [] u8, rand88: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  if rand88.count != PQC_SEAL768_RAND_BYTES || msg.count > XCP_MAX_TEXT || out.count < PQC_SEAL768_OVERHEAD + msg.count {
+    return false;
+  }
+  key: [32] u8;
+  aad_digest: [32] u8;
+  defer { secure_zero(key[..]); #assert crypto_zeroed(key[..]); }
+
+  if !pqc_kem768_encap_alg(PQC_ALG_HYBRID_X25519_MLKEM768_XCP, pub1216, kid, aad, rand88[0..<64], out[0..<1131], key[..]) {
+    return false;
+  }
+  for i: 0..<24 { out[1131 + i] = rand88[64 + i]; }
+  if !pqc_aead_aad_digest(out[0..<1131], out[1131..<1155], aad, aad_digest[..]) { return false; }
+  return xcp_seal(key[..], out[1131..<1155], aad_digest[..], msg, out[1155 ..< 1155 + msg.count + 16], false);
+}
+
+pqc_envelope_open :: (dk2432: [] u8, expected_kid: u64, aad: [] u8, box: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  if box.count < PQC_SEAL768_OVERHEAD { return false; }
+  msg_len := box.count - PQC_SEAL768_OVERHEAD;
+  if msg_len > XCP_MAX_TEXT || out.count < msg_len { return false; }
+
+  key: [32] u8;
+  aad_digest: [32] u8;
+  defer { secure_zero(key[..]); #assert crypto_zeroed(key[..]); }
+
+  if !pqc_kem768_decap_alg(PQC_ALG_HYBRID_X25519_MLKEM768_XCP, dk2432, expected_kid, aad, box[0..<1131], key[..]) {
+    return false;
+  }
+  if !pqc_aead_aad_digest(box[0..<1131], box[1131..<1155], aad, aad_digest[..]) { return false; }
+  return xcp_open(key[..], box[1131..<1155], aad_digest[..], box[1155..<box.count], out[0..<msg_len], false);
+}
+
+pqc_envelope_open_seed :: (seed96: [] u8, expected_kid: u64, aad: [] u8, box: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  if seed96.count != PQC_KEM768_SEED_SK_BYTES { return false; }
+  pub: [PQC_KEM768_PUB_BYTES] u8;
+  dk: [PQC_KEM768_DK_BYTES] u8;
+  defer { secure_zero(dk[..]); #assert crypto_zeroed(dk[..]); }
+  if !pqc_kem768_keygen(seed96, pub[..], dk[..]) { return false; }
+  return pqc_envelope_open(dk[..], expected_kid, aad, box, out);
+}

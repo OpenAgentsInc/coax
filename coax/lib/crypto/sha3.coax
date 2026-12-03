@@ -1,22 +1,59 @@
-// SHA3-256 (FIPS 202), one-shot over a bounded byte view. Its only
-// consumer is the checksum of a Tor v3 onion address (Bitcoin chapter 75),
-// so inputs are capped at 4096 bytes. Everything it hashes is public: an
-// onion service's public key and a fixed prefix.
+// FIPS 202: Keccak-f[1600] permutation and caller-owned streaming sponge for
+// SHA3-256, SHA3-512, SHAKE128 and SHAKE256 (with incremental XOF squeeze and
+// no one-shot input length cap).
+#load "erasure.coax";
 #authority;
-SHA3_MAX_INPUT :: 4096;
-SHA3_RATE :: 136;          // 1600 - 2 * 256 bits, in bytes
 
-#test "NIST's SHA3-256 examples: the empty message, \"abc\" and 448 bits" {
-  out: [32] u8;
-  #assert sha3_256("", out[..]);
-  #assert sha3_same(out[..], "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
-  #assert sha3_256("abc", out[..]);
-  #assert sha3_same(out[..], "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
-  #assert sha3_256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", out[..]);
-  #assert sha3_same(out[..], "41c0dba2a9d6240849100376a8235e2c82e1b9998a999e21db32dd97496d3376");
+SHAKE128_RATE :: 168;       // (1600 - 256) / 8
+SHAKE256_RATE :: 136;       // (1600 - 512) / 8
+SHA3_256_RATE :: 136;       // (1600 - 512) / 8
+SHA3_512_RATE :: 72;        // (1600 - 1024) / 8
+SHA3_RATE :: 136;
+
+SHA3_DOMAIN :: cast(u8) 0x06;
+SHAKE_DOMAIN :: cast(u8) 0x1f;
+
+SHA3_PHASE_INIT :: 1;
+SHA3_PHASE_SQUEEZE :: 2;
+SHA3_PHASE_DONE :: 3;
+
+Sha3Sponge :: struct {
+  lanes: [25] u64;
+  rate: int;
+  domain: u8;
+  out_fixed: int;
+  pos: int;
+  phase: int;
 }
-#test "padding boundaries agree with independent python hashlib values" {
-  // python3 -c 'import hashlib;print(hashlib.sha3_256(bytes(i % 256 for i in range(n))).hexdigest())'
+
+#test "NIST FIPS 202 KATs: SHA3-256, SHA3-512, SHAKE128 and SHAKE256" {
+  out32: [32] u8;
+  out64: [64] u8;
+  #assert sha3_256("", out32[..]);
+  #assert sha3_same(out32[..], "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
+  #assert sha3_256("abc", out32[..]);
+  #assert sha3_same(out32[..], "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+  #assert sha3_256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", out32[..]);
+  #assert sha3_same(out32[..], "41c0dba2a9d6240849100376a8235e2c82e1b9998a999e21db32dd97496d3376");
+
+  abc := [3] u8.[97, 98, 99];
+  #assert sha3_512_bytes(abc[0..<0], out64[..]);
+  #assert sha3_same(out64[..], "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26");
+  #assert sha3_512_bytes(abc[..], out64[..]);
+  #assert sha3_same(out64[..], "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0");
+
+  #assert shake128_bytes(abc[0..<0], out32[..]);
+  #assert sha3_same(out32[..], "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26");
+  #assert shake128_bytes(abc[..], out32[..]);
+  #assert sha3_same(out32[..], "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8");
+
+  #assert shake256_bytes(abc[0..<0], out64[..]);
+  #assert sha3_same(out64[..], "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be");
+  #assert shake256_bytes(abc[..], out64[..]);
+  #assert sha3_same(out64[..], "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4");
+}
+
+#test "rate padding boundaries and inputs past 4096 bytes match FIPS 202" #steps 50000000 {
   lengths := [6] int.[135, 136, 137, 200, 271, 272];
   expected := [6] string.[
     "fded8fd9d6551c601eeb3b7c6bc5e5cfd8aad1d015b7e9aaa9c9b9475231d5e2",
@@ -31,12 +68,101 @@ SHA3_RATE :: 136;          // 1600 - 2 * 256 bits, in bytes
     #assert sha3_256(cast(string) input[0..<lengths[k]], out[..]);
     #assert sha3_same(out[..], expected[k]);
   }
+  // Unbounded past old 4096 cap: 5000 zero bytes.
+  big: [5000] u8;
+  #assert sha3_256(cast(string) big[..], out[..]);
+  s: [1] Sha3Sponge;
+  #assert sha3_256_init(s[..]);
+  #assert sha3_absorb(s[..], big[0..<2500]) && sha3_absorb(s[..], big[2500..<5000]);
+  out2: [32] u8;
+  #assert sha3_final(s[..], out2[..]);
+  for i: 0..<32 { #assert out[i] == out2[i]; }
 }
-#test "refusals: a short output or an oversized input" {
-  out: [32] u8; big: [SHA3_MAX_INPUT + 1] u8;
-  #assert !sha3_256("abc", out[0..<31]);
-  #assert sha3_256(cast(string) big[0..<SHA3_MAX_INPUT], out[..]);
-  #assert !sha3_256(cast(string) big[..], out[..]);
+
+#forall "streaming absorb and incremental XOF squeeze agree across chunking" len_idx: 0..<9, chunk_idx: 0..<3 {
+  lengths := [9] int.[0, 1, 71, 72, 73, 135, 136, 167, 169];
+  chunks := [3] int.[1, 13, 72];
+  n := lengths[len_idx]; chunk := chunks[chunk_idx];
+  buf: [170] u8; for i: 0..<170 { buf[i] = cast,trunc(u8) (i * 37 + 11); }
+
+  // SHA3-512 streaming vs one-shot
+  one64: [64] u8; str64: [64] u8;
+  #assert sha3_512_bytes(buf[0..<n], one64[..]);
+  s: [1] Sha3Sponge; #assert sha3_512_init(s[..]);
+  at := 0;
+  while at < n {
+    take := ifx n - at < chunk then n - at else chunk;
+    #assert sha3_absorb(s[..], buf[at..<at + take]);
+    at += take;
+  }
+  #assert sha3_final(s[..], str64[..]);
+  for i: 0..<64 { #assert one64[i] == str64[i]; }
+
+  // SHAKE128 incremental squeeze across rate boundary (350 bytes > 2 * 168)
+  one_xof: [350] u8; str_xof: [350] u8;
+  #assert shake128_bytes(buf[0..<n], one_xof[..]);
+  #assert shake128_init(s[..]);
+  at = 0;
+  while at < n {
+    take := ifx n - at < chunk then n - at else chunk;
+    #assert sha3_absorb(s[..], buf[at..<at + take]);
+    at += take;
+  }
+  sq := 0;
+  while sq < 350 {
+    take := ifx 350 - sq < chunk then 350 - sq else chunk;
+    #assert sha3_squeeze(s[..], str_xof[sq..<sq + take]);
+    sq += take;
+  }
+  for i: 0..<350 { #assert one_xof[i] == str_xof[i]; }
+}
+
+#test "sponge state validation, phase guards and wipe" {
+  s: [1] Sha3Sponge;
+  empty_sp := s[0..<0];
+  msg := [3] u8.[1, 2, 3];
+  out64: [64] u8;
+
+  // Uninitialized sponge and empty sponge slice refuse everything.
+  #assert !sha3_256_init(empty_sp) && !sha3_512_init(empty_sp);
+  #assert !shake128_init(empty_sp) && !shake256_init(empty_sp);
+  #assert !sha3_absorb(empty_sp, msg[..]) && !sha3_absorb(s[..], msg[..]);
+  #assert !sha3_absorb_str(empty_sp, "a") && !sha3_absorb_str(s[..], "a");
+  #assert !sha3_pad(empty_sp) && !sha3_pad(s[..]);
+  #assert !sha3_squeeze(empty_sp, out64[..]) && !sha3_squeeze(s[..], out64[..]);
+  #assert !sha3_final(empty_sp, out64[..]) && !sha3_final(s[..], out64[..]);
+
+  // Fixed-digest sponge refuses squeeze and short output, and refuses absorb/final after DONE.
+  #assert sha3_256_init(s[..]);
+  #assert !sha3_squeeze(s[..], out64[0..<32]);
+  #assert !sha3_final(s[..], out64[0..<31]);
+  #assert !sha3_256("abc", out64[0..<31]);
+  #assert !sha3_256_bytes(msg[..], out64[0..<31]);
+  #assert !sha3_512_bytes(msg[..], out64[0..<63]);
+  #assert sha3_final(s[..], out64[0..<32]);
+  #assert !sha3_absorb(s[..], msg[..]) && !sha3_final(s[..], out64[0..<32]);
+
+  // XOF sponge refuses sha3_final, and refuses absorb after squeeze starts.
+  #assert shake256_init(s[..]);
+  #assert !sha3_final(s[..], out64[..]);
+  #assert sha3_squeeze(s[..], out64[0..<0]);
+  #assert !sha3_absorb(s[..], msg[..]) && !sha3_pad(s[..]);
+  #assert sha3_squeeze(s[..], out64[0..<16]);
+
+  // Corrupted fields refuse.
+  bad := s[0]; bad.rate = 100; #assert !sha3_sponge_valid(bad);
+  bad = s[0]; bad.domain = 0x01; #assert !sha3_sponge_valid(bad);
+  bad = s[0]; bad.pos = -1; #assert !sha3_sponge_valid(bad);
+  bad = s[0]; bad.pos = bad.rate + 1; #assert !sha3_sponge_valid(bad);
+  bad = s[0]; bad.phase = 4; #assert !sha3_sponge_valid(bad);
+  #assert sha3_256_init(s[..]);
+  bad = s[0]; bad.pos = bad.rate; #assert !sha3_sponge_valid(bad);
+
+  // Wipe zeroes lanes and resets phase.
+  s[0].lanes[0] = 0xdeadbeefcafebabe;
+  sha3_wipe(s[..]);
+  #assert crypto_zeroed(s[0].lanes[..]) && s[0].phase == 0;
+  sha3_wipe(empty_sp);
 }
 
 // book:begin keccak
@@ -69,37 +195,152 @@ sha3_permute :: (a: [] u64) #effects(all) {
     a[0] ^= SHA3_RC[round];
   }
 }
-// The padded message's byte at: SHA-3's domain bits 01, then pad10*1.
-sha3_padded :: (input: string, at: int, total: int) -> u8 #effects(all) {
-  if at < input.count { return input[at]; }
-  v: u8 = 0;
-  if at == input.count { v = 0x06; }
-  if at == total - 1 { v |= 0x80; }
-  return v;
-}
-// SHA3-256 of input into out[0..<32]; false (out untouched) when input is
-// over SHA3_MAX_INPUT or out is shorter than 32.
+// SHA3-256 of input into out[0..<32]; false (out untouched) when out is shorter than 32.
 sha3_256 :: (input: string, out: [] u8) -> bool #export_c #effects(all) {
-  if input.count > SHA3_MAX_INPUT || out.count < 32 { return false; }
-  total := (input.count / SHA3_RATE + 1) * SHA3_RATE;
-  a: [25] u64;
-  at := 0;
-  while at < total {
-    for i: 0..<SHA3_RATE / 8 {
-      lane: u64 = 0;
-      for j: 0..<8 { lane |= cast(u64) sha3_padded(input, at + 8 * i + j, total) << (8 * j); }
-      a[i] ^= lane;
-    }
-    sha3_permute(a[..]);
-    at += SHA3_RATE;
-  }
-  for i: 0..<32 { out[i] = cast,trunc(u8) (a[i / 8] >> (8 * (i % 8))); }
-  return true;
+  if out.count < 32 { return false; }
+  s: [1] Sha3Sponge;
+  defer sha3_wipe(s[..]);
+  if !sha3_256_init(s[..]) || !sha3_absorb_str(s[..], input) { return false; }
+  return sha3_final(s[..], out);
 }
 // book:end keccak
+
+sha3_mode_valid :: (rate: int, domain: u8, out_fixed: int) -> bool #effects(all) {
+  if domain == SHAKE_DOMAIN && out_fixed == 0 {
+    return rate == SHAKE128_RATE || rate == SHAKE256_RATE;
+  }
+  if domain == SHA3_DOMAIN {
+    return (rate == SHA3_256_RATE && out_fixed == 32) ||
+           (rate == SHA3_512_RATE && out_fixed == 64);
+  }
+  return false;
+}
+
+sha3_sponge_valid :: (s: Sha3Sponge) -> bool #effects(all) {
+  if !sha3_mode_valid(s.rate, s.domain, s.out_fixed) { return false; }
+  if s.phase == SHA3_PHASE_INIT { return s.pos >= 0 && s.pos < s.rate; }
+  if s.phase == SHA3_PHASE_SQUEEZE { return s.out_fixed == 0 && s.pos >= 0 && s.pos <= s.rate; }
+  if s.phase == SHA3_PHASE_DONE { return s.out_fixed > 0 && s.pos == 0; }
+  return false;
+}
+
+sha3_init_mode :: (s: [] Sha3Sponge, rate: int, domain: u8, out_fixed: int) -> bool #effects(all) {
+  if s.count < 1 || !sha3_mode_valid(rate, domain, out_fixed) { return false; }
+  s[0] = Sha3Sponge.{rate = rate, domain = domain, out_fixed = out_fixed, pos = 0, phase = SHA3_PHASE_INIT};
+  return true;
+}
+
+sha3_256_init :: (s: [] Sha3Sponge) -> bool #export_c #effects(all) { return sha3_init_mode(s, SHA3_256_RATE, SHA3_DOMAIN, 32); }
+sha3_512_init :: (s: [] Sha3Sponge) -> bool #export_c #effects(all) { return sha3_init_mode(s, SHA3_512_RATE, SHA3_DOMAIN, 64); }
+shake128_init :: (s: [] Sha3Sponge) -> bool #export_c #effects(all) { return sha3_init_mode(s, SHAKE128_RATE, SHAKE_DOMAIN, 0); }
+shake256_init :: (s: [] Sha3Sponge) -> bool #export_c #effects(all) { return sha3_init_mode(s, SHAKE256_RATE, SHAKE_DOMAIN, 0); }
+
+sha3_wipe :: (s: [] Sha3Sponge) #export_c #effects(all) {
+  if s.count < 1 { return; }
+  secure_zero(s[0].lanes[..]);
+  #assert crypto_zeroed(s[0].lanes[..]);
+  s[0] = Sha3Sponge.{};
+}
+
+sha3_absorb_byte :: (s: [] Sha3Sponge, b: u8) #effects(all) {
+  p := s[0].pos;
+  s[0].lanes[p / 8] ^= cast(u64) b << (8 * (p % 8));
+  p += 1;
+  if p == s[0].rate {
+    sha3_permute(s[0].lanes[..]);
+    p = 0;
+  }
+  s[0].pos = p;
+}
+
+sha3_absorb :: (s: [] Sha3Sponge, data: [] u8) -> bool #export_c #effects(all) {
+  if s.count < 1 || !sha3_sponge_valid(s[0]) || s[0].phase != SHA3_PHASE_INIT { return false; }
+  for b: data { sha3_absorb_byte(s, b); }
+  return true;
+}
+
+sha3_absorb_str :: (s: [] Sha3Sponge, text: string) -> bool #effects(all) {
+  if s.count < 1 || !sha3_sponge_valid(s[0]) || s[0].phase != SHA3_PHASE_INIT { return false; }
+  for b: text { sha3_absorb_byte(s, b); }
+  return true;
+}
+
+sha3_apply_pad :: (s: [] Sha3Sponge) #effects(all) {
+  p := s[0].pos;
+  last := s[0].rate - 1;
+  s[0].lanes[p / 8] ^= cast(u64) s[0].domain << (8 * (p % 8));
+  s[0].lanes[last / 8] ^= cast(u64) 0x80 << (8 * (last % 8));
+  sha3_permute(s[0].lanes[..]);
+  s[0].pos = 0;
+}
+
+sha3_pad :: (s: [] Sha3Sponge) -> bool #export_c #effects(all) {
+  if s.count < 1 || !sha3_sponge_valid(s[0]) || s[0].phase != SHA3_PHASE_INIT || s[0].out_fixed != 0 { return false; }
+  sha3_apply_pad(s);
+  s[0].phase = SHA3_PHASE_SQUEEZE;
+  return true;
+}
+
+sha3_squeeze :: (s: [] Sha3Sponge, out: [] u8) -> bool #export_c #effects(all) {
+  if s.count < 1 || !sha3_sponge_valid(s[0]) || s[0].out_fixed != 0 { return false; }
+  if s[0].phase == SHA3_PHASE_INIT {
+    sha3_apply_pad(s);
+    s[0].phase = SHA3_PHASE_SQUEEZE;
+  }
+  for i: 0..<out.count {
+    if s[0].pos == s[0].rate {
+      sha3_permute(s[0].lanes[..]);
+      s[0].pos = 0;
+    }
+    p := s[0].pos;
+    out[i] = cast,trunc(u8) (s[0].lanes[p / 8] >> (8 * (p % 8)));
+    s[0].pos = p + 1;
+  }
+  return true;
+}
+
+sha3_final :: (s: [] Sha3Sponge, out: [] u8) -> bool #export_c #effects(all) {
+  if s.count < 1 || !sha3_sponge_valid(s[0]) || s[0].phase != SHA3_PHASE_INIT || s[0].out_fixed <= 0 { return false; }
+  n := s[0].out_fixed;
+  if out.count < n { return false; }
+  sha3_apply_pad(s);
+  for i: 0..<n {
+    out[i] = cast,trunc(u8) (s[0].lanes[i / 8] >> (8 * (i % 8)));
+  }
+  s[0].phase = SHA3_PHASE_DONE;
+  return true;
+}
+
+sha3_256_bytes :: (input: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  if out.count < 32 { return false; }
+  s: [1] Sha3Sponge;
+  defer sha3_wipe(s[..]);
+  return sha3_256_init(s[..]) && sha3_absorb(s[..], input) && sha3_final(s[..], out);
+}
+
+sha3_512_bytes :: (input: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  if out.count < 64 { return false; }
+  s: [1] Sha3Sponge;
+  defer sha3_wipe(s[..]);
+  return sha3_512_init(s[..]) && sha3_absorb(s[..], input) && sha3_final(s[..], out);
+}
+
+shake128_bytes :: (input: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  s: [1] Sha3Sponge;
+  defer sha3_wipe(s[..]);
+  return shake128_init(s[..]) && sha3_absorb(s[..], input) && sha3_squeeze(s[..], out);
+}
+
+shake256_bytes :: (input: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  s: [1] Sha3Sponge;
+  defer sha3_wipe(s[..]);
+  return shake256_init(s[..]) && sha3_absorb(s[..], input) && sha3_squeeze(s[..], out);
+}
+
 sha3_same :: (d: [] u8, hex: string) -> bool #effects(all) {
+  if hex.count != 2 * d.count { return false; }
   digits := "0123456789abcdef";
-  for i: 0..<32 {
+  for i: 0..<d.count {
     if hex[2 * i] != digits[cast(int) (d[i] >> 4)] || hex[2 * i + 1] != digits[cast(int) (d[i] & 15)] { return false; }
   }
   return true;
