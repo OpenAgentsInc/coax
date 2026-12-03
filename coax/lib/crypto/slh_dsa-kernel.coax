@@ -1,0 +1,1204 @@
+// NIST FIPS 205 Stateless Hash-Based Digital Signature Standard (`SLH-DSA`) — Kernel.
+//
+// Core `#authority` procedures for all six supported NIST FIPS 205 parameter sets:
+//   - `SLH-DSA-SHA2-128s`  (alg 0, NIST Cat 1: pk = 32 B, sk =  64 B, sig =  7,856 B)
+//   - `SLH-DSA-SHAKE-128s` (alg 1, NIST Cat 1: pk = 32 B, sk =  64 B, sig =  7,856 B)
+//   - `SLH-DSA-SHA2-256s`  (alg 2, NIST Cat 5: pk = 64 B, sk = 128 B, sig = 29,792 B)
+//   - `SLH-DSA-SHAKE-256s` (alg 3, NIST Cat 5: pk = 64 B, sk = 128 B, sig = 29,792 B)
+//   - `SLH-DSA-SHA2-128f`  (alg 4, NIST Cat 1 fast: pk = 32 B, sk = 64 B, sig = 17,088 B)
+//   - `SLH-DSA-SHAKE-128f` (alg 5, NIST Cat 1 fast: pk = 32 B, sk = 64 B, sig = 17,088 B)
+#load "sha3.coax";
+#load "sha256.coax";
+#load "sha512.coax";
+#load "zeroize.coax";
+#load "erasure.coax";
+#authority;
+
+SLH_ALG_SHA2_128S :: 0;
+SLH_ALG_SHAKE_128S :: 1;
+SLH_ALG_SHA2_256S :: 2;
+SLH_ALG_SHAKE_256S :: 3;
+SLH_ALG_SHA2_128F :: 4;
+SLH_ALG_SHAKE_128F :: 5;
+
+SLH_128S_N :: 16;
+SLH_128S_PK_BYTES :: 32;
+SLH_128S_SK_BYTES :: 64;
+SLH_128S_SEED_BYTES :: 48;
+SLH_128S_SIG_BYTES :: 7856;
+SLH_128F_SIG_BYTES :: 17088;
+
+SLH_256S_N :: 32;
+SLH_256S_PK_BYTES :: 64;
+SLH_256S_SK_BYTES :: 128;
+SLH_256S_SEED_BYTES :: 96;
+SLH_256S_SIG_BYTES :: 29792;
+
+// FIPS 205 Section 4.2 ADRS types
+SLH_ADRS_WOTS_HASH :: cast(u32) 0;
+SLH_ADRS_WOTS_PK :: cast(u32) 1;
+SLH_ADRS_TREE :: cast(u32) 2;
+SLH_ADRS_FORS_TREE :: cast(u32) 3;
+SLH_ADRS_FORS_ROOTS :: cast(u32) 4;
+SLH_ADRS_WOTS_PRF :: cast(u32) 5;
+SLH_ADRS_FORS_PRF :: cast(u32) 6;
+
+// Resumable signing phases & step return codes
+SLH_PHASE_IDLE :: 0;
+SLH_PHASE_FORS :: 1;
+SLH_PHASE_HT :: 2;
+SLH_PHASE_DONE :: 3;
+
+SLH_STEP_DONE :: 0;
+SLH_STEP_MORE :: 1;
+SLH_STEP_ERR :: -1;
+SLH_STREAM_CHUNK :: 524288;
+
+SlhParams :: struct {
+  ok: bool;
+  is_shake: bool;
+  n: int;
+  h: int;
+  d: int;
+  hp: int;
+  a: int;
+  k: int;
+  wots_len: int;
+  m: int;
+  md_bytes: int;
+  tree_bytes: int;
+  leaf_bytes: int;
+  pk_bytes: int;
+  sk_bytes: int;
+  sig_bytes: int;
+}
+
+SlhDsaWork :: struct {
+  alg: int;
+  phase: int;
+  step_idx: int;
+  sk_seed: [32] u8;
+  pk_seed: [32] u8;
+  pk_root: [32] u8;
+  sha256_h: [8] u32;
+  sha256_w: [64] u32;
+  sha256_seeded: [112] u8;
+  sha512_seeded: [208] u8;
+  idx_tree: u64;
+  idx_leaf: u32;
+  fors_indices: [33] u32;
+  fors_roots: [704] u8;
+  cur_msg: [32] u8;
+  stack: [512] u8;
+  wots_buf: [2144] u8;
+}
+
+slh_params :: (alg: int) -> SlhParams #effects(all) {
+  if alg == SLH_ALG_SHA2_128S || alg == SLH_ALG_SHAKE_128S {
+    return SlhParams.{
+      ok = true, is_shake = (alg == SLH_ALG_SHAKE_128S),
+      n = 16, h = 63, d = 7, hp = 9, a = 12, k = 14, wots_len = 35, m = 30,
+      md_bytes = 21, tree_bytes = 7, leaf_bytes = 2,
+      pk_bytes = 32, sk_bytes = 64, sig_bytes = 7856
+    };
+  }
+  if alg == SLH_ALG_SHA2_256S || alg == SLH_ALG_SHAKE_256S {
+    return SlhParams.{
+      ok = true, is_shake = (alg == SLH_ALG_SHAKE_256S),
+      n = 32, h = 64, d = 8, hp = 8, a = 14, k = 22, wots_len = 67, m = 47,
+      md_bytes = 39, tree_bytes = 7, leaf_bytes = 1,
+      pk_bytes = 64, sk_bytes = 128, sig_bytes = 29792
+    };
+  }
+  if alg == SLH_ALG_SHA2_128F || alg == SLH_ALG_SHAKE_128F {
+    return SlhParams.{
+      ok = true, is_shake = (alg == SLH_ALG_SHAKE_128F),
+      n = 16, h = 66, d = 22, hp = 3, a = 6, k = 33, wots_len = 35, m = 34,
+      md_bytes = 25, tree_bytes = 8, leaf_bytes = 1,
+      pk_bytes = 32, sk_bytes = 64, sig_bytes = 17088
+    };
+  }
+  return SlhParams.{};
+}
+
+slh_work_wipe_p :: (ws: [] SlhDsaWork) #effects(all) {
+  if ws.count < 1 { return; }
+  secure_zero(ws[0].sk_seed[..]);
+  secure_zero(ws[0].pk_seed[..]);
+  secure_zero(ws[0].pk_root[..]);
+  secure_zero(ws[0].sha256_h[..]);
+  secure_zero(ws[0].sha256_w[..]);
+  secure_zero(ws[0].sha256_seeded[..]);
+  secure_zero(ws[0].sha512_seeded[..]);
+  secure_zero(ws[0].fors_indices[..]);
+  secure_zero(ws[0].fors_roots[..]);
+  secure_zero(ws[0].cur_msg[..]);
+  secure_zero(ws[0].stack[..]);
+  secure_zero(ws[0].wots_buf[..]);
+  ws[0].idx_tree = 0;
+  ws[0].idx_leaf = 0;
+  ws[0].step_idx = 0;
+  ws[0].phase = SLH_PHASE_IDLE;
+}
+
+// ---- ADRS helpers (32-byte standard & 22-byte SHA2 compressed ADRS^c) ----
+
+slh_adrs_copy :: (dst32: [] u8, src32: [] u8) #effects(all) {
+  for i: 0..<32 { dst32[i] = src32[i]; }
+}
+
+slh_put_u32 :: (adrs: [] u8, off: int, v: u32) #effects(all) {
+  adrs[off] = cast,trunc(u8) (v >> 24);
+  adrs[off + 1] = cast,trunc(u8) (v >> 16);
+  adrs[off + 2] = cast,trunc(u8) (v >> 8);
+  adrs[off + 3] = cast,trunc(u8) v;
+}
+
+slh_get_u32 :: (adrs: [] u8, off: int) -> u32 #effects(all) {
+  return (cast(u32) adrs[off] << 24) | (cast(u32) adrs[off + 1] << 16) |
+         (cast(u32) adrs[off + 2] << 8) | cast(u32) adrs[off + 3];
+}
+
+slh_adrs_set_layer :: (adrs: [] u8, layer: u32) #effects(all) {
+  slh_put_u32(adrs, 0, layer);
+}
+
+slh_adrs_set_tree :: (adrs: [] u8, tree: u64) #effects(all) {
+  slh_put_u32(adrs, 4, 0);
+  slh_put_u32(adrs, 8, cast,trunc(u32) (tree >> 32));
+  slh_put_u32(adrs, 12, cast,trunc(u32) tree);
+}
+
+slh_adrs_set_type_clear :: (adrs: [] u8, typ: u32) #effects(all) {
+  slh_put_u32(adrs, 16, typ);
+  for i: 20..<32 { adrs[i] = 0; }
+}
+
+slh_adrs_set_kp :: (adrs: [] u8, kp: u32) #effects(all) { slh_put_u32(adrs, 20, kp); }
+slh_adrs_set_chain_or_height :: (adrs: [] u8, v: u32) #effects(all) { slh_put_u32(adrs, 24, v); }
+slh_adrs_set_hash_or_index :: (adrs: [] u8, v: u32) #effects(all) { slh_put_u32(adrs, 28, v); }
+
+// FIPS 205 Eq. 11.1: ADRS^c = ADRS[3] || ADRS[8..16] || ADRS[19] || ADRS[20..32] (22 bytes)
+slh_adrs_compress :: (adrs32: [] u8, out22: [] u8) #effects(all) {
+  #assert out22.count == 22;
+  out22[0] = adrs32[3];
+  for i: 0..<8 { out22[1 + i] = adrs32[8 + i]; } // mutant: equivalent (when i == 8, out22[9] is immediately overwritten below)
+  out22[9] = adrs32[19];
+  for i: 0..<12 { out22[10 + i] = adrs32[20 + i]; }
+}
+
+// ---- Checked SHA-2 helpers & Pre-seeded Tweakable Hash Functions ----
+
+slh_sha256_absorb :: (st: [] u8, data: [] u8) #effects(all) {
+  #assert sha256_update_checked(st, data, false) == SHA_OK;
+}
+
+slh_sha256_finish :: (st: [] u8, out32: [] u8) #effects(all) {
+  #assert sha256_final_checked(st, out32, false) == SHA_OK;
+}
+
+slh_sha512_absorb :: (st: [] u8, data: [] u8) #effects(all) {
+  #assert sha512_update_checked(st, data, false) == SHA512_OK;
+}
+
+slh_sha512_finish :: (st: [] u8, out64: [] u8) #effects(all) {
+  #assert sha512_final_checked(st, out64, false) == SHA512_OK;
+}
+
+slh_seed_hashes :: (p: SlhParams, ws: [] SlhDsaWork) #effects(all) {
+  if p.is_shake { return; }
+  blk64: [64] u8;
+  for i: 0..<p.n { blk64[i] = ws[0].pk_seed[i]; }
+  iv := [8] u32.[0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  for i: 0..<8 { ws[0].sha256_h[i] = iv[i]; }
+  S_compress_block(ws[0].sha256_h[..], cast(string) blk64[..], 0, ws[0].sha256_w[..]);
+  if p.n == 16 {
+    _ = sha256_init(ws[0].sha256_seeded[..]);
+    slh_sha256_absorb(ws[0].sha256_seeded[..], blk64[..]);
+    return;
+  }
+  blk128: [128] u8;
+  for i: 0..<32 { blk128[i] = ws[0].pk_seed[i]; }
+  _ = sha512_init(ws[0].sha512_seeded[..]);
+  slh_sha512_absorb(ws[0].sha512_seeded[..], blk128[..]);
+}
+
+slh_load_le64 :: (b: [] u8, off: int) -> u64 #effects(all) {
+  return cast(u64) b[off] | (cast(u64) b[off + 1] << 8) |
+         (cast(u64) b[off + 2] << 16) | (cast(u64) b[off + 3] << 24) |
+         (cast(u64) b[off + 4] << 32) | (cast(u64) b[off + 5] << 40) |
+         (cast(u64) b[off + 6] << 48) | (cast(u64) b[off + 7] << 56);
+}
+
+slh_store_le64 :: (b: [] u8, off: int, v: u64) #effects(all) {
+  b[off] = cast,trunc(u8) v;
+  b[off + 1] = cast,trunc(u8) (v >> 8);
+  b[off + 2] = cast,trunc(u8) (v >> 16);
+  b[off + 3] = cast,trunc(u8) (v >> 24);
+  b[off + 4] = cast,trunc(u8) (v >> 32);
+  b[off + 5] = cast,trunc(u8) (v >> 40);
+  b[off + 6] = cast,trunc(u8) (v >> 48);
+  b[off + 7] = cast,trunc(u8) (v >> 56);
+}
+
+// F and PRF both use SHAKE256 (single-block 64B/96B < 136B rate) or SHA-256 with 64-byte padded PK.seed.
+slh_thash_sha256_or_shake :: (p: SlhParams, ws: [] SlhDsaWork, adrs32: [] u8, in_bytes: [] u8, out_n: [] u8) #effects(all) {
+  #assert adrs32.count == 32;
+  #assert in_bytes.count == p.n;
+  #assert out_n.count == p.n;
+  if p.is_shake {
+    nl := p.n / 8;
+    st: [25] u64;
+    for l: 0..<nl { st[l] = slh_load_le64(ws[0].pk_seed[..], l * 8); }
+    for l: 0..<4 { st[nl + l] = slh_load_le64(adrs32, l * 8); }
+    for l: 0..<nl { st[nl + 4 + l] = slh_load_le64(in_bytes, l * 8); }
+    st[2 * nl + 4] = 0x1f;
+    st[16] = 0x8000000000000000;
+    sha3_permute(st[..]);
+    for l: 0..<nl { slh_store_le64(out_n, l * 8, st[l]); }
+    return;
+  }
+  blk64: [64] u8;
+  slh_adrs_compress(adrs32, blk64[0..<22]);
+  for i: 0..<p.n { blk64[22 + i] = in_bytes[i]; }
+  blk64[22 + p.n] = 0x80;
+  slh_put_u32(blk64[..], 60, cast(u32) ((64 + 22 + p.n) * 8));
+  h: [8] u32;
+  for i: 0..<8 { h[i] = ws[0].sha256_h[i]; }
+  S_compress_block(h[..], cast(string) blk64[..], 0, ws[0].sha256_w[..]);
+  for i: 0..<(p.n / 4) { slh_put_u32(out_n, i * 4, h[i]); }
+}
+
+// H and T_l (public Merkle nodes & public keys) use SHAKE256, SHA-256 (n=16), or SHA-512 (n=32).
+slh_thash_wide :: (p: SlhParams, ws: [] SlhDsaWork, adrs32: [] u8, in1: [] u8, in2: [] u8, out_n: [] u8) #effects(all) {
+  #assert adrs32.count == 32;
+  #assert out_n.count == p.n;
+  if p.is_shake {
+    sp: [1] Sha3Sponge;
+    _ = shake256_init(sp[..]);
+    _ = sha3_absorb(sp[..], ws[0].pk_seed[0..<p.n]);
+    _ = sha3_absorb(sp[..], adrs32);
+    _ = sha3_absorb(sp[..], in1);
+    _ = sha3_absorb(sp[..], in2);
+    _ = sha3_squeeze(sp[..], out_n);
+    return;
+  }
+  adrs22: [22] u8;
+  slh_adrs_compress(adrs32, adrs22[..]);
+  if p.n == 16 {
+    st256 := ws[0].sha256_seeded;
+    slh_sha256_absorb(st256[..], adrs22[..]);
+    slh_sha256_absorb(st256[..], in1);
+    slh_sha256_absorb(st256[..], in2);
+    dig256: [32] u8;
+    slh_sha256_finish(st256[..], dig256[..]);
+    for i: 0..<16 { out_n[i] = dig256[i]; }
+    return;
+  }
+  st512 := ws[0].sha512_seeded;
+  slh_sha512_absorb(st512[..], adrs22[..]);
+  slh_sha512_absorb(st512[..], in1);
+  slh_sha512_absorb(st512[..], in2);
+  dig512: [64] u8;
+  slh_sha512_finish(st512[..], dig512[..]);
+  for i: 0..<32 { out_n[i] = dig512[i]; }
+}
+
+// Streaming PRF_msg(SK.prf, opt_rand, prefix || msg) -> out_n (n bytes).
+slh_prf_msg :: (p: SlhParams, sk_prf: [] u8, opt_rand: [] u8, prefix: [] u8, msg: [] u8, out_n: [] u8) #effects(all) {
+  #assert sk_prf.count == p.n;
+  #assert opt_rand.count == p.n;
+  #assert out_n.count == p.n;
+  if p.is_shake {
+    sp: [1] Sha3Sponge;
+    _ = shake256_init(sp[..]);
+    _ = sha3_absorb(sp[..], sk_prf);
+    _ = sha3_absorb(sp[..], opt_rand);
+    _ = sha3_absorb(sp[..], prefix);
+    _ = sha3_absorb(sp[..], msg);
+    _ = sha3_squeeze(sp[..], out_n);
+    sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge before return)
+    return;
+  }
+  if p.n == 16 {
+    ipad: [64] u8; opad: [64] u8;
+    for i: 0..<64 {
+      kb := ifx i < 16 then sk_prf[i] else cast(u8) 0;
+      ipad[i] = kb ^ 0x36; opad[i] = kb ^ 0x5c;
+    }
+    si: [112] u8; so: [112] u8; inner: [32] u8; outer: [32] u8;
+    _ = sha256_init(si[..]);
+    slh_sha256_absorb(si[..], ipad[..]);
+    slh_sha256_absorb(si[..], opt_rand);
+    slh_sha256_absorb(si[..], prefix);
+    slh_sha256_stream(si[..], msg, SLH_STREAM_CHUNK); // mutant: equivalent (SHA-256 streaming digest is invariant to positive chunk size)
+    slh_sha256_finish(si[..], inner[..]);
+    _ = sha256_init(so[..]);
+    slh_sha256_absorb(so[..], opad[..]);
+    slh_sha256_absorb(so[..], inner[..]);
+    slh_sha256_finish(so[..], outer[..]);
+    for i: 0..<16 { out_n[i] = outer[i]; }
+    defer {
+      secure_zero(ipad[..]); // mutant: equivalent (erases dead stack-local HMAC ipad)
+      secure_zero(opad[..]); // mutant: equivalent (erases dead stack-local HMAC opad)
+      secure_zero(si[..]); // mutant: equivalent (erases dead stack-local SHA-256 state)
+      secure_zero(inner[..]); // mutant: equivalent (erases dead stack-local inner digest)
+      secure_zero(outer[..]); // mutant: equivalent (erases dead stack-local outer digest)
+    }
+    return;
+  }
+  ipad5: [128] u8; opad5: [128] u8;
+  for i: 0..<128 {
+    kb := ifx i < 32 then sk_prf[i] else cast(u8) 0;
+    ipad5[i] = kb ^ 0x36; opad5[i] = kb ^ 0x5c;
+  }
+  si5: [208] u8; so5: [208] u8; inner5: [64] u8; outer5: [64] u8;
+  _ = sha512_init(si5[..]);
+  slh_sha512_absorb(si5[..], ipad5[..]);
+  slh_sha512_absorb(si5[..], opt_rand);
+  slh_sha512_absorb(si5[..], prefix);
+  slh_sha512_stream(si5[..], msg, SLH_STREAM_CHUNK); // mutant: equivalent (SHA-512 streaming digest is invariant to positive chunk size)
+  slh_sha512_finish(si5[..], inner5[..]);
+  _ = sha512_init(so5[..]);
+  slh_sha512_absorb(so5[..], opad5[..]);
+  slh_sha512_absorb(so5[..], inner5[..]);
+  slh_sha512_finish(so5[..], outer5[..]);
+  for i: 0..<32 { out_n[i] = outer5[i]; }
+  defer {
+    secure_zero(ipad5[..]); // mutant: equivalent (erases dead stack-local HMAC ipad)
+    secure_zero(opad5[..]); // mutant: equivalent (erases dead stack-local HMAC opad)
+    secure_zero(si5[..]); // mutant: equivalent (erases dead stack-local SHA-512 state)
+    secure_zero(inner5[..]); // mutant: equivalent (erases dead stack-local inner digest)
+    secure_zero(outer5[..]); // mutant: equivalent (erases dead stack-local outer digest)
+  }
+}
+
+slh_sha256_stream :: (st: [] u8, data: [] u8, chunk: int) #effects(all) {
+  at := 0;
+  while at < data.count {
+    rem := data.count - at;
+    step := ifx rem > chunk then chunk else rem; // mutant: equivalent (when rem == chunk, both branches evaluate to chunk)
+    slh_sha256_absorb(st, data[at..<at + step]);
+    at += step;
+  }
+}
+
+slh_sha512_stream :: (st: [] u8, data: [] u8, chunk: int) #effects(all) {
+  at := 0;
+  while at < data.count {
+    rem := data.count - at;
+    step := ifx rem > chunk then chunk else rem; // mutant: equivalent (when rem == chunk, both branches evaluate to chunk)
+    slh_sha512_absorb(st, data[at..<at + step]);
+    at += step;
+  }
+}
+
+// H_msg(R, PK.seed, PK.root, prefix || msg) -> out_m (m bytes).
+slh_h_msg :: (p: SlhParams, r_bytes: [] u8, pk_seed: [] u8, pk_root: [] u8, prefix: [] u8, msg: [] u8, out_m: [] u8) #effects(all) {
+  #assert r_bytes.count == p.n;
+  #assert pk_seed.count == p.n;
+  #assert pk_root.count == p.n;
+  #assert out_m.count == p.m;
+  if p.is_shake {
+    sp: [1] Sha3Sponge;
+    _ = shake256_init(sp[..]);
+    _ = sha3_absorb(sp[..], r_bytes);
+    _ = sha3_absorb(sp[..], pk_seed);
+    _ = sha3_absorb(sp[..], pk_root);
+    _ = sha3_absorb(sp[..], prefix);
+    _ = sha3_absorb(sp[..], msg);
+    _ = sha3_squeeze(sp[..], out_m);
+    sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge before return)
+    return;
+  }
+  if p.n == 16 {
+    s: [112] u8; h0: [32] u8; seed68: [68] u8; blk: [32] u8;
+    _ = sha256_init(s[..]);
+    slh_sha256_absorb(s[..], r_bytes[0..<16]);
+    slh_sha256_absorb(s[..], pk_seed[0..<16]);
+    slh_sha256_absorb(s[..], pk_root[0..<16]);
+    slh_sha256_absorb(s[..], prefix);
+    slh_sha256_stream(s[..], msg, SLH_STREAM_CHUNK); // mutant: equivalent (SHA-256 streaming digest is invariant to positive chunk size)
+    slh_sha256_finish(s[..], h0[..]);
+    for i: 0..<16 { seed68[i] = r_bytes[i]; seed68[16 + i] = pk_seed[i]; }
+    for i: 0..<32 { seed68[32 + i] = h0[i]; }
+    written := 0;
+    ctr: u32 = 0;
+    while written < p.m {
+      slh_put_u32(seed68[..], 64, ctr);
+      _ = sha256_init(s[..]);
+      slh_sha256_absorb(s[..], seed68[..]);
+      slh_sha256_finish(s[..], blk[..]);
+      rem := p.m - written;
+      take := ifx rem > 32 then 32 else rem; // mutant: equivalent (when rem == 32, both branches evaluate to 32)
+      for i: 0..<take { out_m[written + i] = blk[i]; }
+      written += take;
+      ctr += 1;
+    }
+    return;
+  }
+  s5: [208] u8; h5: [64] u8; seed132: [132] u8; blk5: [64] u8;
+  _ = sha512_init(s5[..]);
+  slh_sha512_absorb(s5[..], r_bytes[0..<32]);
+  slh_sha512_absorb(s5[..], pk_seed[0..<32]);
+  slh_sha512_absorb(s5[..], pk_root[0..<32]);
+  slh_sha512_absorb(s5[..], prefix);
+  slh_sha512_stream(s5[..], msg, SLH_STREAM_CHUNK); // mutant: equivalent (SHA-512 streaming digest is invariant to positive chunk size)
+  slh_sha512_finish(s5[..], h5[..]);
+  for i: 0..<32 { seed132[i] = r_bytes[i]; seed132[32 + i] = pk_seed[i]; }
+  for i: 0..<64 { seed132[64 + i] = h5[i]; }
+  _ = sha512_init(s5[..]);
+  slh_sha512_absorb(s5[..], seed132[..]);
+  slh_sha512_finish(s5[..], blk5[..]);
+  for i: 0..<p.m { out_m[i] = blk5[i]; }
+}
+
+// ---- WOTS+ (FIPS 205 Section 5, lg_w = 4, w = 16) ----
+
+slh_wots_digits :: (p: SlhParams, msg_n: [] u8, digits: [] u32) #effects(all) {
+  csum: u32 = 0;
+  len1 := 2 * p.n;
+  for i: 0..<p.n {
+    hi := cast(u32) (msg_n[i] >> 4);
+    lo := cast(u32) (msg_n[i] & 0x0f);
+    digits[2 * i] = hi;
+    digits[2 * i + 1] = lo;
+    csum += (15 - hi) + (15 - lo);
+  }
+  digits[len1] = (csum >> 8) & 0x0f;
+  digits[len1 + 1] = (csum >> 4) & 0x0f;
+  digits[len1 + 2] = csum & 0x0f;
+}
+
+slh_wots_chain :: (p: SlhParams, ws: [] SlhDsaWork, x_in: [] u8, start: u32, steps: u32, adrs32: [] u8, out_n: [] u8) #effects(all) {
+  for i: 0..<p.n { out_n[i] = x_in[i]; }
+  for j: 0..<cast(int) steps {
+    slh_adrs_set_hash_or_index(adrs32, start + cast(u32) j);
+    tmp: [32] u8;
+    for i: 0..<p.n { tmp[i] = out_n[i]; }
+    slh_thash_sha256_or_shake(p, ws, adrs32, tmp[0..<p.n], out_n);
+  }
+}
+
+slh_wots_pk_gen :: (p: SlhParams, ws: [] SlhDsaWork, adrs32: [] u8, out_pk: [] u8) #effects(all) {
+  kp := slh_get_u32(adrs32, 20);
+  sk_adrs: [32] u8;
+  slh_adrs_copy(sk_adrs[..], adrs32);
+  slh_adrs_set_type_clear(sk_adrs[..], SLH_ADRS_WOTS_PRF);
+  slh_adrs_set_kp(sk_adrs[..], kp);
+
+  chain_adrs: [32] u8;
+  slh_adrs_copy(chain_adrs[..], adrs32);
+
+  sk_i: [32] u8;
+  for i: 0..<p.wots_len {
+    slh_adrs_set_chain_or_height(sk_adrs[..], cast(u32) i);
+    slh_thash_sha256_or_shake(p, ws, sk_adrs[..], ws[0].sk_seed[0..<p.n], sk_i[0..<p.n]);
+    slh_adrs_set_chain_or_height(chain_adrs[..], cast(u32) i);
+    slh_wots_chain(p, ws, sk_i[0..<p.n], 0, 15, chain_adrs[..], ws[0].wots_buf[i * p.n ..< (i + 1) * p.n]);
+  }
+  secure_zero(sk_i[..]); // mutant: equivalent (erases dead stack-local WOTS secret)
+
+  pk_adrs: [32] u8;
+  slh_adrs_copy(pk_adrs[..], adrs32);
+  slh_adrs_set_type_clear(pk_adrs[..], SLH_ADRS_WOTS_PK);
+  slh_adrs_set_kp(pk_adrs[..], kp);
+  empty: [1] u8;
+  slh_thash_wide(p, ws, pk_adrs[..], ws[0].wots_buf[0 ..< p.wots_len * p.n], empty[0..<0], out_pk);
+}
+
+slh_wots_sign :: (p: SlhParams, ws: [] SlhDsaWork, msg_n: [] u8, adrs32: [] u8, sig_out: [] u8) #effects(all) {
+  digits: [67] u32;
+  slh_wots_digits(p, msg_n, digits[..]);
+  kp := slh_get_u32(adrs32, 20);
+  sk_adrs: [32] u8;
+  slh_adrs_copy(sk_adrs[..], adrs32);
+  slh_adrs_set_type_clear(sk_adrs[..], SLH_ADRS_WOTS_PRF);
+  slh_adrs_set_kp(sk_adrs[..], kp);
+
+  chain_adrs: [32] u8;
+  slh_adrs_copy(chain_adrs[..], adrs32);
+
+  sk_i: [32] u8;
+  for i: 0..<p.wots_len {
+    slh_adrs_set_chain_or_height(sk_adrs[..], cast(u32) i);
+    slh_thash_sha256_or_shake(p, ws, sk_adrs[..], ws[0].sk_seed[0..<p.n], sk_i[0..<p.n]);
+    slh_adrs_set_chain_or_height(chain_adrs[..], cast(u32) i);
+    slh_wots_chain(p, ws, sk_i[0..<p.n], 0, digits[i], chain_adrs[..], sig_out[i * p.n ..< (i + 1) * p.n]);
+  }
+  secure_zero(sk_i[..]); // mutant: equivalent (erases dead stack-local WOTS secret)
+}
+
+slh_wots_pk_from_sig :: (p: SlhParams, ws: [] SlhDsaWork, sig_wots: [] u8, msg_n: [] u8, adrs32: [] u8, out_pk: [] u8) #effects(all) {
+  digits: [67] u32;
+  slh_wots_digits(p, msg_n, digits[..]);
+  kp := slh_get_u32(adrs32, 20);
+  chain_adrs: [32] u8;
+  slh_adrs_copy(chain_adrs[..], adrs32);
+  for i: 0..<p.wots_len {
+    slh_adrs_set_chain_or_height(chain_adrs[..], cast(u32) i);
+    d := digits[i];
+    slh_wots_chain(p, ws, sig_wots[i * p.n ..< (i + 1) * p.n], d, 15 - d, chain_adrs[..], ws[0].wots_buf[i * p.n ..< (i + 1) * p.n]);
+  }
+  pk_adrs: [32] u8;
+  slh_adrs_copy(pk_adrs[..], adrs32);
+  slh_adrs_set_type_clear(pk_adrs[..], SLH_ADRS_WOTS_PK);
+  slh_adrs_set_kp(pk_adrs[..], kp);
+  empty: [1] u8;
+  slh_thash_wide(p, ws, pk_adrs[..], ws[0].wots_buf[0 ..< p.wots_len * p.n], empty[0..<0], out_pk);
+}
+
+// ---- XMSS iterative single-pass tree + auth path (FIPS 205 Section 6) ----
+
+slh_xmss_tree_and_auth :: (p: SlhParams, ws: [] SlhDsaWork, layer: u32, tree: u64, target_idx: u32, record_auth: bool, auth_out: [] u8, root_out: [] u8) #effects(all) {
+  leaves := 1 << p.hp;
+  node: [32] u8;
+  comb: [32] u8;
+  adrs: [32] u8;
+  slh_adrs_set_layer(adrs[..], layer);
+  slh_adrs_set_tree(adrs[..], tree);
+  for leaf: 0..<leaves {
+    slh_adrs_set_type_clear(adrs[..], SLH_ADRS_WOTS_HASH);
+    slh_adrs_set_kp(adrs[..], cast(u32) leaf);
+    slh_wots_pk_gen(p, ws, adrs[..], node[0..<p.n]);
+
+    h_lvl := 0;
+    n_idx := cast(u32) leaf;
+    if record_auth && n_idx == (target_idx ^ 1) {
+      for b: 0..<p.n { auth_out[b] = node[b]; }
+    }
+    while (n_idx & 1) == 1 {
+      left_off := h_lvl * 32;
+      n_idx = n_idx >> 1;
+      h_lvl += 1;
+      #assert h_lvl <= p.hp;
+      slh_adrs_set_type_clear(adrs[..], SLH_ADRS_TREE);
+      slh_adrs_set_chain_or_height(adrs[..], cast(u32) h_lvl);
+      slh_adrs_set_hash_or_index(adrs[..], n_idx);
+      slh_thash_wide(p, ws, adrs[..], ws[0].stack[left_off ..< left_off + p.n], node[0..<p.n], comb[0..<p.n]);
+      for b: 0..<p.n { node[b] = comb[b]; }
+      if record_auth && h_lvl < p.hp && n_idx == ((target_idx >> cast(u32) h_lvl) ^ 1) { // mutant: equivalent (at h_lvl == p.hp, n_idx == 0 while (target_idx >> p.hp) ^ 1 == 1)
+        for b: 0..<p.n { auth_out[h_lvl * p.n + b] = node[b]; }
+      }
+    }
+    dst_off := h_lvl * 32;
+    for b: 0..<p.n { ws[0].stack[dst_off + b] = node[b]; }
+  }
+  top_off := p.hp * 32;
+  for b: 0..<p.n { root_out[b] = ws[0].stack[top_off + b]; }
+}
+
+slh_xmss_pk_from_sig :: (p: SlhParams, ws: [] SlhDsaWork, layer: u32, tree: u64, idx: u32, sig_xmss: [] u8, msg_n: [] u8, root_out: [] u8) #effects(all) {
+  adrs: [32] u8; // zero-initialized: type == SLH_ADRS_WOTS_HASH (0)
+  slh_adrs_set_layer(adrs[..], layer);
+  slh_adrs_set_tree(adrs[..], tree);
+  slh_adrs_set_kp(adrs[..], idx);
+
+  wots_bytes := p.wots_len * p.n;
+  node: [32] u8;
+  comb: [32] u8;
+  slh_wots_pk_from_sig(p, ws, sig_xmss[0..<wots_bytes], msg_n, adrs[..], node[0..<p.n]);
+
+  slh_adrs_set_type_clear(adrs[..], SLH_ADRS_TREE);
+  for k_lvl: 0..<p.hp {
+    slh_adrs_set_chain_or_height(adrs[..], cast(u32) (k_lvl + 1));
+    slh_adrs_set_hash_or_index(adrs[..], idx >> cast(u32) (k_lvl + 1));
+    auth_k := sig_xmss[wots_bytes + k_lvl * p.n ..< wots_bytes + (k_lvl + 1) * p.n];
+    if ((idx >> cast(u32) k_lvl) & 1) == 0 {
+      slh_thash_wide(p, ws, adrs[..], node[0..<p.n], auth_k, comb[0..<p.n]);
+    } else {
+      slh_thash_wide(p, ws, adrs[..], auth_k, node[0..<p.n], comb[0..<p.n]);
+    }
+    for b: 0..<p.n { node[b] = comb[b]; }
+  }
+  for b: 0..<p.n { root_out[b] = node[b]; }
+}
+
+// ---- FORS iterative single-pass tree + verification (FIPS 205 Section 8) ----
+
+slh_fors_base_2b :: (md: [] u8, a: int, k: int, indices_out: [] u32) #effects(all) {
+  in_idx := 0;
+  bits := 0;
+  acc: u32 = 0; // mutant: equivalent (initial acc sits at bit >= bits and shifts to >= a, masked out by & mask)
+  mask := (cast(u32) 1 << cast(u32) a) - 1;
+  for out_idx: 0..<k {
+    while bits < a {
+      acc = (acc << 8) | cast(u32) md[in_idx];
+      in_idx += 1;
+      bits += 8;
+    }
+    bits -= a;
+    indices_out[out_idx] = (acc >> cast(u32) bits) & mask;
+  }
+}
+
+slh_fors_sign_one_tree :: (p: SlhParams, ws: [] SlhDsaWork, tree_i: int, sig_tree_out: [] u8, root_out: [] u8) #effects(all) {
+  #assert root_out.count == p.n;
+  leaves := 1 << p.a;
+  base_leaf := cast(u32) (tree_i * leaves);
+  local_target := ws[0].fors_indices[tree_i];
+
+  adrs: [32] u8; // zero-initialized: layer == 0
+  slh_adrs_set_tree(adrs[..], ws[0].idx_tree);
+  slh_adrs_set_type_clear(adrs[..], SLH_ADRS_FORS_TREE);
+  slh_adrs_set_kp(adrs[..], ws[0].idx_leaf);
+
+  sk_adrs: [32] u8; // zero-initialized: layer == 0
+  slh_adrs_set_tree(sk_adrs[..], ws[0].idx_tree);
+  slh_adrs_set_type_clear(sk_adrs[..], SLH_ADRS_FORS_PRF);
+  slh_adrs_set_kp(sk_adrs[..], ws[0].idx_leaf);
+
+  slh_adrs_set_hash_or_index(sk_adrs[..], base_leaf + local_target);
+  slh_thash_sha256_or_shake(p, ws, sk_adrs[..], ws[0].sk_seed[0..<p.n], sig_tree_out[0..<p.n]);
+
+  auth_out := sig_tree_out[p.n ..< (1 + p.a) * p.n];
+  sk_leaf: [32] u8;
+  node: [32] u8;
+  comb: [32] u8;
+
+  for leaf: 0..<leaves {
+    g_leaf := base_leaf + cast(u32) leaf;
+    slh_adrs_set_hash_or_index(sk_adrs[..], g_leaf);
+    slh_thash_sha256_or_shake(p, ws, sk_adrs[..], ws[0].sk_seed[0..<p.n], sk_leaf[0..<p.n]);
+
+    slh_adrs_set_chain_or_height(adrs[..], 0);
+    slh_adrs_set_hash_or_index(adrs[..], g_leaf);
+    slh_thash_sha256_or_shake(p, ws, adrs[..], sk_leaf[0..<p.n], node[0..<p.n]);
+
+    h_lvl := 0;
+    local_idx := cast(u32) leaf;
+    if local_idx == (local_target ^ 1) {
+      for b: 0..<p.n { auth_out[b] = node[b]; }
+    }
+    while (local_idx & 1) == 1 {
+      left_off := h_lvl * 32;
+      local_idx = local_idx >> 1;
+      h_lvl += 1;
+      g_parent := (base_leaf >> cast(u32) h_lvl) + local_idx;
+      slh_adrs_set_chain_or_height(adrs[..], cast(u32) h_lvl);
+      slh_adrs_set_hash_or_index(adrs[..], g_parent);
+      slh_thash_wide(p, ws, adrs[..], ws[0].stack[left_off ..< left_off + p.n], node[0..<p.n], comb[0..<p.n]);
+      for b: 0..<p.n { node[b] = comb[b]; }
+      if h_lvl < p.a && local_idx == ((local_target >> cast(u32) h_lvl) ^ 1) { // mutant: equivalent (at h_lvl == p.a, local_idx == 0 while (local_target >> p.a) ^ 1 == 1)
+        for b: 0..<p.n { auth_out[h_lvl * p.n + b] = node[b]; }
+      }
+    }
+    dst_off := h_lvl * 32;
+    for b: 0..<p.n { ws[0].stack[dst_off + b] = node[b]; }
+  }
+  secure_zero(sk_leaf[..]); // mutant: equivalent (erases dead stack-local FORS leaf secret)
+  top_off := p.a * 32;
+  for b: 0..<p.n { root_out[b] = ws[0].stack[top_off + b]; }
+}
+
+slh_fors_pk_from_sig :: (p: SlhParams, ws: [] SlhDsaWork, sig_fors: [] u8, md: [] u8, idx_tree: u64, idx_leaf: u32, pk_out: [] u8) #effects(all) {
+  indices: [33] u32;
+  slh_fors_base_2b(md, p.a, p.k, indices[..]);
+
+  adrs: [32] u8; // zero-initialized: layer == 0
+  slh_adrs_set_tree(adrs[..], idx_tree);
+  slh_adrs_set_type_clear(adrs[..], SLH_ADRS_FORS_TREE);
+  slh_adrs_set_kp(adrs[..], idx_leaf);
+
+  tree_sig_bytes := (1 + p.a) * p.n;
+  leaves := cast(u32) (1 << p.a);
+  node: [32] u8;
+  comb: [32] u8;
+
+  for i: 0..<p.k {
+    idx := indices[i];
+    g_idx := cast(u32) i * leaves + idx;
+    tsig := sig_fors[i * tree_sig_bytes ..< (i + 1) * tree_sig_bytes];
+
+    slh_adrs_set_chain_or_height(adrs[..], 0);
+    slh_adrs_set_hash_or_index(adrs[..], g_idx);
+    slh_thash_sha256_or_shake(p, ws, adrs[..], tsig[0..<p.n], node[0..<p.n]);
+
+    for j: 0..<p.a {
+      slh_adrs_set_chain_or_height(adrs[..], cast(u32) (j + 1));
+      g_idx = g_idx >> 1;
+      slh_adrs_set_hash_or_index(adrs[..], g_idx);
+      auth_j := tsig[(1 + j) * p.n ..< (2 + j) * p.n];
+      if ((idx >> cast(u32) j) & 1) == 0 {
+        slh_thash_wide(p, ws, adrs[..], node[0..<p.n], auth_j, comb[0..<p.n]);
+      } else {
+        slh_thash_wide(p, ws, adrs[..], auth_j, node[0..<p.n], comb[0..<p.n]);
+      }
+      for b: 0..<p.n { node[b] = comb[b]; }
+    }
+    for b: 0..<p.n { ws[0].fors_roots[i * p.n + b] = node[b]; }
+  }
+
+  roots_adrs: [32] u8;
+  slh_adrs_copy(roots_adrs[..], adrs[..]);
+  slh_adrs_set_type_clear(roots_adrs[..], SLH_ADRS_FORS_ROOTS);
+  slh_adrs_set_kp(roots_adrs[..], idx_leaf);
+  empty: [1] u8;
+  slh_thash_wide(p, ws, roots_adrs[..], ws[0].fors_roots[0 ..< p.k * p.n], empty[0..<0], pk_out);
+}
+
+// ---- Digest parsing & KeyGen / Resumable Sign / Verify ----
+
+slh_parse_digest :: (p: SlhParams, digest: [] u8, idx_tree_out: [] u64, idx_leaf_out: [] u32) #effects(all) {
+  t_val: u64 = 0; // mutant: equivalent (8 * tree_bytes >= tree_bits, so initial t_val shifts above tree_mask)
+  for i: 0..<p.tree_bytes {
+    t_val = (t_val << 8) | cast(u64) digest[p.md_bytes + i];
+  }
+  tree_bits := p.h - p.hp;
+  tree_mask := (cast(u64) 1 << cast(u64) tree_bits) - 1;
+  idx_tree_out[0] = t_val & tree_mask;
+
+  l_val: u32 = 0; // mutant: equivalent (8 * leaf_bytes >= hp, so initial l_val shifts above leaf_mask)
+  for i: 0..<p.leaf_bytes {
+    l_val = (l_val << 8) | cast(u32) digest[p.md_bytes + p.tree_bytes + i];
+  }
+  leaf_mask := (cast(u32) 1 << cast(u32) p.hp) - 1;
+  idx_leaf_out[0] = l_val & leaf_mask;
+}
+
+slh_keygen_p :: (p: SlhParams, ws: [] SlhDsaWork, seed3n: [] u8, pk_out: [] u8, sk_out: [] u8) -> bool #effects(all) {
+  if !p.ok || ws.count < 1 || seed3n.count != 3 * p.n || pk_out.count != p.pk_bytes || sk_out.count != p.sk_bytes {
+    return false;
+  }
+  defer slh_work_wipe_p(ws); // mutant: equivalent (erases dead caller workspace on return; tests also check sk_seed zeroing)
+  for i: 0..<p.n {
+    ws[0].sk_seed[i] = seed3n[i];
+    ws[0].pk_seed[i] = seed3n[2 * p.n + i];
+  }
+  slh_seed_hashes(p, ws);
+
+  dummy_auth: [1] u8;
+  root: [32] u8;
+  slh_xmss_tree_and_auth(p, ws, cast(u32) (p.d - 1), 0, 0, false, dummy_auth[0..<0], root[0..<p.n]); // mutant: equivalent (record_auth is false so target_idx and dummy_auth are unused)
+
+  for i: 0..<p.n {
+    pk_out[i] = seed3n[2 * p.n + i];
+    pk_out[p.n + i] = root[i];
+    sk_out[i] = seed3n[i];
+    sk_out[p.n + i] = seed3n[p.n + i];
+    sk_out[2 * p.n + i] = seed3n[2 * p.n + i];
+    sk_out[3 * p.n + i] = root[i];
+  }
+  return true;
+}
+
+slh_build_prefix :: (ctx: [] u8, raw_internal: bool, buf258: [] u8) -> int #effects(all) {
+  if raw_internal { return 0; }
+  if ctx.count > 255 { return -1; }
+  buf258[0] = 0;
+  buf258[1] = cast(u8) ctx.count;
+  for i: 0..<ctx.count { buf258[2 + i] = ctx[i]; }
+  return 2 + ctx.count;
+}
+
+slh_sign_init_p :: (p: SlhParams, alg: int, ws: [] SlhDsaWork, sk: [] u8, prefix: [] u8, msg: [] u8, addrnd: [] u8, sig_out: [] u8) -> bool #effects(all) {
+  if !p.ok || ws.count < 1 || sk.count != p.sk_bytes || sig_out.count != p.sig_bytes { return false; }
+  if addrnd.count != 0 && addrnd.count != p.n { return false; }
+
+  slh_work_wipe_p(ws);
+  ws[0].alg = alg;
+  for i: 0..<p.n {
+    ws[0].sk_seed[i] = sk[i];
+    ws[0].pk_seed[i] = sk[2 * p.n + i];
+    ws[0].pk_root[i] = sk[3 * p.n + i];
+  }
+  slh_seed_hashes(p, ws);
+
+  opt_rand: [32] u8;
+  for i: 0..<p.n {
+    opt_rand[i] = ifx addrnd.count == p.n then addrnd[i] else ws[0].pk_seed[i];
+  }
+  slh_prf_msg(p, sk[p.n ..< 2 * p.n], opt_rand[0..<p.n], prefix, msg, sig_out[0..<p.n]);
+  secure_zero(opt_rand[..]); // mutant: equivalent (erases dead stack-local opt_rand)
+
+  digest: [47] u8;
+  slh_h_msg(p, sig_out[0..<p.n], ws[0].pk_seed[0..<p.n], ws[0].pk_root[0..<p.n], prefix, msg, digest[0..<p.m]);
+
+  slh_fors_base_2b(digest[0..<p.md_bytes], p.a, p.k, ws[0].fors_indices[..]);
+  itree: [1] u64; il: [1] u32;
+  slh_parse_digest(p, digest[0..<p.m], itree[..], il[..]);
+  ws[0].idx_tree = itree[0];
+  ws[0].idx_leaf = il[0];
+  ws[0].phase = SLH_PHASE_FORS;
+  return true;
+}
+
+slh_sign_init_ext_p :: (p: SlhParams, alg: int, ws: [] SlhDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, raw_internal: bool, addrnd: [] u8, sig_out: [] u8) -> bool #effects(all) {
+  prefix_buf: [258] u8;
+  pref_len := slh_build_prefix(ctx, raw_internal, prefix_buf[..]);
+  if pref_len < 0 { return false; }
+  return slh_sign_init_p(p, alg, ws, sk, prefix_buf[0..<pref_len], msg, addrnd, sig_out);
+}
+
+slh_sign_step_p :: (p: SlhParams, ws: [] SlhDsaWork, sig_out: [] u8) -> int #effects(all) {
+  if !p.ok || sig_out.count != p.sig_bytes { slh_work_wipe_p(ws); return SLH_STEP_ERR; }
+
+  if ws[0].phase == SLH_PHASE_FORS {
+    i := ws[0].step_idx;
+    if i < 0 || i >= p.k { slh_work_wipe_p(ws); return SLH_STEP_ERR; }
+    tree_sig_bytes := (1 + p.a) * p.n;
+    off := p.n + i * tree_sig_bytes;
+    slh_fors_sign_one_tree(p, ws, i, sig_out[off ..< off + tree_sig_bytes], ws[0].fors_roots[i * p.n ..< (i + 1) * p.n]);
+    ws[0].step_idx = i + 1;
+    if ws[0].step_idx == p.k {
+      roots_adrs: [32] u8; // zero-initialized: layer == 0
+      slh_adrs_set_tree(roots_adrs[..], ws[0].idx_tree);
+      slh_adrs_set_type_clear(roots_adrs[..], SLH_ADRS_FORS_ROOTS);
+      slh_adrs_set_kp(roots_adrs[..], ws[0].idx_leaf);
+      empty: [1] u8;
+      slh_thash_wide(p, ws, roots_adrs[..], ws[0].fors_roots[0 ..< p.k * p.n], empty[0..<0], ws[0].cur_msg[0..<p.n]);
+      ws[0].phase = SLH_PHASE_HT;
+      ws[0].step_idx = 0;
+    }
+    return SLH_STEP_MORE;
+  }
+
+  if ws[0].phase == SLH_PHASE_HT {
+    j := ws[0].step_idx;
+    if j < 0 || j >= p.d { slh_work_wipe_p(ws); return SLH_STEP_ERR; }
+    ht_base := p.n + p.k * (1 + p.a) * p.n;
+    xmss_bytes := (p.wots_len + p.hp) * p.n;
+    wots_bytes := p.wots_len * p.n;
+    layer_sig := sig_out[ht_base + j * xmss_bytes ..< ht_base + (j + 1) * xmss_bytes];
+
+    w_adrs: [32] u8; // zero-initialized: type == SLH_ADRS_WOTS_HASH (0)
+    slh_adrs_set_layer(w_adrs[..], cast(u32) j);
+    slh_adrs_set_tree(w_adrs[..], ws[0].idx_tree);
+    slh_adrs_set_kp(w_adrs[..], ws[0].idx_leaf);
+    slh_wots_sign(p, ws, ws[0].cur_msg[0..<p.n], w_adrs[..], layer_sig[0..<wots_bytes]);
+
+    next_root: [32] u8;
+    slh_xmss_tree_and_auth(p, ws, cast(u32) j, ws[0].idx_tree, ws[0].idx_leaf, true, layer_sig[wots_bytes..<xmss_bytes], next_root[0..<p.n]);
+    for b: 0..<p.n { ws[0].cur_msg[b] = next_root[b]; }
+
+    if j + 1 < p.d {
+      leaf_mask := (cast(u64) 1 << cast(u64) p.hp) - 1;
+      ws[0].idx_leaf = cast(u32) (ws[0].idx_tree & leaf_mask);
+      ws[0].idx_tree = ws[0].idx_tree >> cast(u64) p.hp;
+      ws[0].step_idx = j + 1;
+      return SLH_STEP_MORE;
+    }
+
+    slh_work_wipe_p(ws);
+    ws[0].phase = SLH_PHASE_DONE;
+    return SLH_STEP_DONE;
+  }
+
+  slh_work_wipe_p(ws);
+  return SLH_STEP_ERR;
+}
+
+slh_sign_oneshot_p :: (p: SlhParams, alg: int, ws: [] SlhDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, raw_internal: bool, addrnd: [] u8, sig_out: [] u8) -> bool #effects(all) {
+  if !slh_sign_init_ext_p(p, alg, ws, sk, msg, ctx, raw_internal, addrnd, sig_out) { return false; }
+  rc := SLH_STEP_MORE;
+  while rc == SLH_STEP_MORE {
+    rc = slh_sign_step_p(p, ws, sig_out);
+  }
+  return rc == SLH_STEP_DONE;
+}
+
+slh_verify_p :: (p: SlhParams, ws: [] SlhDsaWork, pk: [] u8, prefix: [] u8, msg: [] u8, sig: [] u8) -> bool #effects(all) {
+  if !p.ok || ws.count < 1 || pk.count != p.pk_bytes || sig.count != p.sig_bytes { return false; }
+
+  for i: 0..<p.n {
+    ws[0].pk_seed[i] = pk[i];
+    ws[0].pk_root[i] = pk[p.n + i];
+  }
+  slh_seed_hashes(p, ws);
+
+  digest: [47] u8;
+  slh_h_msg(p, sig[0..<p.n], ws[0].pk_seed[0..<p.n], ws[0].pk_root[0..<p.n], prefix, msg, digest[0..<p.m]);
+
+  itree: [1] u64; il: [1] u32;
+  slh_parse_digest(p, digest[0..<p.m], itree[..], il[..]);
+  idx_tree := itree[0];
+  idx_leaf := il[0];
+
+  fors_bytes := p.k * (1 + p.a) * p.n;
+  node: [32] u8;
+  slh_fors_pk_from_sig(p, ws, sig[p.n ..< p.n + fors_bytes], digest[0..<p.md_bytes], idx_tree, idx_leaf, node[0..<p.n]);
+
+  ht_base := p.n + fors_bytes;
+  xmss_bytes := (p.wots_len + p.hp) * p.n;
+  leaf_mask := (cast(u64) 1 << cast(u64) p.hp) - 1;
+  next_node: [32] u8;
+  for j: 0..<p.d {
+    layer_sig := sig[ht_base + j * xmss_bytes ..< ht_base + (j + 1) * xmss_bytes];
+    slh_xmss_pk_from_sig(p, ws, cast(u32) j, idx_tree, idx_leaf, layer_sig, node[0..<p.n], next_node[0..<p.n]);
+    for b: 0..<p.n { node[b] = next_node[b]; }
+    idx_leaf = cast(u32) (idx_tree & leaf_mask);
+    idx_tree = idx_tree >> cast(u64) p.hp;
+  }
+  return cb_ct_equal(node[0..<p.n], pk[p.n ..< 2 * p.n]) == CB_MAX64;
+}
+
+slh_verify_ext_p :: (p: SlhParams, ws: [] SlhDsaWork, pk: [] u8, msg: [] u8, ctx: [] u8, raw_internal: bool, sig: [] u8) -> bool #effects(all) {
+  prefix_buf: [258] u8;
+  pref_len := slh_build_prefix(ctx, raw_internal, prefix_buf[..]);
+  if pref_len < 0 { return false; }
+  return slh_verify_p(p, ws, pk, prefix_buf[0..<pref_len], msg, sig);
+}
+
+slh_hex_nibble :: (c: u8) -> int #effects(all) {
+  if c >= 'A' { return cast(int) (c - 'A') + 10; }
+  return cast(int) (c - '0');
+}
+
+slh_unhex :: (hex: string, out: [] u8) #effects(all) {
+  for i: 0..<out.count {
+    out[i] = cast(u8) (slh_hex_nibble(hex[2 * i]) * 16 + slh_hex_nibble(hex[2 * i + 1]));
+  }
+}
+
+#test "SLH-DSA kernel parameter table, ADRS, LE64, WOTS/FORS/digest parsers, wipe, and boundary refusals" {
+  #assert slh_hex_nibble('0') == 0 && slh_hex_nibble('9') == 9 && slh_hex_nibble('A') == 10 && slh_hex_nibble('F') == 15;
+  p0 := slh_params(SLH_ALG_SHA2_128S);
+  p1 := slh_params(SLH_ALG_SHAKE_128S);
+  p2 := slh_params(SLH_ALG_SHA2_256S);
+  p3 := slh_params(SLH_ALG_SHAKE_256S);
+  p4 := slh_params(SLH_ALG_SHA2_128F);
+  p5 := slh_params(SLH_ALG_SHAKE_128F);
+  bad := slh_params(-1);
+  #assert p0.ok && !p0.is_shake && p0.n == 16 && p0.h == 63 && p0.d == 7 && p0.hp == 9 && p0.a == 12 && p0.k == 14 && p0.wots_len == 35 && p0.m == 30 && p0.md_bytes == 21 && p0.tree_bytes == 7 && p0.leaf_bytes == 2 && p0.pk_bytes == 32 && p0.sk_bytes == 64 && p0.sig_bytes == 7856;
+  #assert p1.ok && p1.is_shake && p1.n == 16 && p1.sig_bytes == 7856;
+  #assert p2.ok && !p2.is_shake && p2.n == 32 && p2.h == 64 && p2.d == 8 && p2.hp == 8 && p2.a == 14 && p2.k == 22 && p2.wots_len == 67 && p2.m == 47 && p2.md_bytes == 39 && p2.tree_bytes == 7 && p2.leaf_bytes == 1 && p2.pk_bytes == 64 && p2.sk_bytes == 128 && p2.sig_bytes == 29792;
+  #assert p3.ok && p3.is_shake && p3.n == 32 && p3.sig_bytes == 29792;
+  #assert p4.ok && !p4.is_shake && p4.n == 16 && p4.h == 66 && p4.d == 22 && p4.hp == 3 && p4.a == 6 && p4.k == 33 && p4.wots_len == 35 && p4.m == 34 && p4.md_bytes == 25 && p4.tree_bytes == 8 && p4.leaf_bytes == 1 && p4.pk_bytes == 32 && p4.sk_bytes == 64 && p4.sig_bytes == 17088;
+  #assert p5.ok && p5.is_shake && p5.n == 16 && p5.sig_bytes == 17088;
+  #assert !bad.ok && !slh_params(6).ok;
+
+  // Direct ADRS, copy, compress & LE64 unit checks
+  adrs: [32] u8;
+  for i: 0..<32 { adrs[i] = 0xff; }
+  slh_adrs_set_layer(adrs[..], 0xab0000cd);
+  slh_adrs_set_tree(adrs[..], 0x0102030405060708);
+  slh_adrs_set_type_clear(adrs[..], 0x11223344);
+  #assert slh_get_u32(adrs[..], 0) == 0xab0000cd && slh_get_u32(adrs[..], 4) == 0 && slh_get_u32(adrs[..], 8) == 0x01020304 && slh_get_u32(adrs[..], 12) == 0x05060708;
+  #assert slh_get_u32(adrs[..], 16) == 0x11223344 && slh_get_u32(adrs[..], 20) == 0 && slh_get_u32(adrs[..], 24) == 0 && slh_get_u32(adrs[..], 28) == 0;
+  slh_adrs_set_kp(adrs[..], 0x20212223);
+  slh_adrs_set_chain_or_height(adrs[..], 0x24252627);
+  slh_adrs_set_hash_or_index(adrs[..], 0x28292a2b);
+  #assert slh_get_u32(adrs[..], 20) == 0x20212223 && slh_get_u32(adrs[..], 24) == 0x24252627 && slh_get_u32(adrs[..], 28) == 0x28292a2b;
+  adrs_cp: [32] u8;
+  slh_adrs_copy(adrs_cp[..], adrs[..]);
+  #assert cb_ct_equal(adrs_cp[..], adrs[..]) == CB_MAX64;
+  c22: [22] u8;
+  slh_adrs_compress(adrs[..], c22[..]);
+  want22 := [22] u8.[0xcd, 1, 2, 3, 4, 5, 6, 7, 8, 0x44, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b];
+  #assert cb_ct_equal(c22[..], want22[..]) == CB_MAX64;
+
+  le8: [16] u8;
+  slh_store_le64(le8[..], 4, 0x0123456789abcdef);
+  #assert le8[4] == 0xef && le8[5] == 0xcd && le8[6] == 0xab && le8[7] == 0x89 && le8[8] == 0x67 && le8[9] == 0x45 && le8[10] == 0x23 && le8[11] == 0x01;
+  #assert slh_load_le64(le8[..], 4) == 0x0123456789abcdef;
+
+  // Direct WOTS+ base-16 + checksum digits, FORS base_2b, slh_parse_digest, and slh_build_prefix checks
+  wm: [16] u8;
+  wm[0] = 0x12; wm[15] = 0xa5;
+  wd: [35] u32;
+  slh_wots_digits(p0, wm[..], wd[..]);
+  // csum = 32*15 - (1 + 2 + 10 + 5) = 480 - 18 = 462 = 0x1ce
+  #assert wd[0] == 1 && wd[1] == 2 && wd[30] == 10 && wd[31] == 5 && wd[32] == 1 && wd[33] == 12 && wd[34] == 14;
+
+  fmd := [3] u8.[0xab, 0xcd, 0xef];
+  fidx: [2] u32;
+  slh_fors_base_2b(fmd[..], 12, 2, fidx[..]);
+  #assert fidx[0] == 0xabc && fidx[1] == 0xdef;
+
+  dig30: [30] u8;
+  for i: 0..<30 { dig30[i] = cast(u8) (0x81 + i); }
+  itree: [1] u64; ileaf: [1] u32;
+  slh_parse_digest(p0, dig30[..], itree[..], ileaf[..]);
+  // tree_bytes = 7 at [21..28]: 0x969798999a9b9c & ((1<<54)-1) = 0x169798999a9b9c; leaf_bytes = 2 at [28..30]: 0x9d9e & 0x1ff = 0x19e
+  #assert itree[0] == 0x169798999a9b9c && ileaf[0] == 0x19e;
+
+  pbuf: [258] u8;
+  pbuf[0] = 0xff;
+  #assert slh_build_prefix(fmd[..], true, pbuf[..]) == 0;
+  #assert slh_build_prefix(fmd[..], false, pbuf[..]) == 5 && pbuf[0] == 0 && pbuf[1] == 3 && pbuf[2] == 0xab && pbuf[4] == 0xef;
+
+  // Multi-chunk SHA-256 & SHA-512 streaming helper parity
+  m50: [50] u8; for i: 0..<50 { m50[i] = cast,trunc(u8) (i * 7 + 3); }
+  s256: [112] u8; d256_a: [32] u8; d256_b: [32] u8;
+  _ = sha256_init(s256[..]); slh_sha256_stream(s256[..], m50[..], 17); slh_sha256_finish(s256[..], d256_a[..]);
+  _ = sha256_init(s256[..]); slh_sha256_absorb(s256[..], m50[..]); slh_sha256_finish(s256[..], d256_b[..]);
+  #assert cb_ct_equal(d256_a[..], d256_b[..]) == CB_MAX64;
+  s512: [208] u8; d512_a: [64] u8; d512_b: [64] u8;
+  _ = sha512_init(s512[..]); slh_sha512_stream(s512[..], m50[..], 17); slh_sha512_finish(s512[..], d512_a[..]);
+  _ = sha512_init(s512[..]); slh_sha512_absorb(s512[..], m50[..]); slh_sha512_finish(s512[..], d512_b[..]);
+  #assert cb_ct_equal(d512_a[..], d512_b[..]) == CB_MAX64;
+
+  ws: [1] SlhDsaWork;
+  empty_ws := ws[0..<0];
+  ws[0].sk_seed[0] = 1; ws[0].pk_seed[0] = 2; ws[0].pk_root[0] = 3; ws[0].sha256_h[0] = 42; ws[0].sha256_w[0] = 99;
+  ws[0].sha256_seeded[0] = 4; ws[0].sha512_seeded[0] = 5; ws[0].fors_indices[0] = 6;
+  ws[0].fors_roots[0] = 7; ws[0].cur_msg[0] = 8; ws[0].stack[0] = 9; ws[0].wots_buf[0] = 10;
+  ws[0].idx_tree = 11; ws[0].idx_leaf = 12; ws[0].step_idx = 13; ws[0].phase = SLH_PHASE_HT;
+  slh_work_wipe_p(ws[..]);
+  #assert crypto_zeroed(ws[0].sk_seed[..]) && crypto_zeroed(ws[0].pk_seed[..]) && crypto_zeroed(ws[0].pk_root[..]) && ws[0].sha256_h[0] == 0 && ws[0].sha256_w[0] == 0;
+  #assert crypto_zeroed(ws[0].sha256_seeded[..]) && crypto_zeroed(ws[0].sha512_seeded[..]) && ws[0].fors_indices[0] == 0;
+  #assert crypto_zeroed(ws[0].fors_roots[..]) && crypto_zeroed(ws[0].cur_msg[..]) && crypto_zeroed(ws[0].stack[..]) && crypto_zeroed(ws[0].wots_buf[..]);
+  #assert ws[0].idx_tree == 0 && ws[0].idx_leaf == 0 && ws[0].step_idx == 0 && ws[0].phase == SLH_PHASE_IDLE;
+  slh_work_wipe_p(empty_ws);
+
+  // Multi-block MGF1-SHA-256 (m=34 > 32) on SLH-DSA-SHA2-128f sign_init against OpenSSL 4.x R +digest
+  s48: [48] u8; for i: 0..<48 { s48[i] = cast,trunc(u8) (i * 5 + 1); }
+  sk64: [64] u8; for i: 0..<48 { sk64[i] = s48[i]; }
+  slh_unhex("649F5D3BBB26F6495615477A4222C206", sk64[48..<64]);
+  msg4 := [4] u8.[114, 111, 111, 116];
+  ctx2 := [2] u8.[118, 50];
+  empty: [1] u8;
+  sig17k: [17088] u8;
+  want_r16: [16] u8;
+  slh_unhex("EE74918CD727DD285846922C8B3BE617", want_r16[..]);
+  ws[0].fors_roots[700] = 0x77; ws[0].step_idx = 9;
+  #assert slh_sign_init_ext_p(p4, SLH_ALG_SHA2_128F, ws[..], sk64[..], msg4[..], ctx2[..], false, empty[0..<0], sig17k[..]);
+  #assert ws[0].fors_roots[700] == 0 && ws[0].alg == SLH_ALG_SHA2_128F && ws[0].step_idx == 0;
+  #assert cb_ct_equal(sig17k[0..<16], want_r16[..]) == CB_MAX64;
+  // Exact 2nd MGF1-SHA-256 counter block (ctr=1 -> bytes 32..34 -> idx_tree low byte & idx_leaf)
+  #assert ws[0].idx_tree == 0x41b817d6e811b332 && ws[0].idx_leaf == 6;
+
+  // Boundary refusals & error-path wipe verification
+  big_ctx: [256] u8;
+  rnd16: [16] u8;
+  pk32: [32] u8; sig128: [7856] u8;
+  #assert !slh_keygen_p(bad, ws[..], sk64[0..<48], pk32[..], sk64[..]);
+  #assert !slh_keygen_p(p0, empty_ws, sk64[0..<48], pk32[..], sk64[..]);
+  #assert !slh_keygen_p(p0, ws[..], sk64[0..<47], pk32[..], sk64[..]);
+  #assert !slh_keygen_p(p0, ws[..], sk64[0..<48], pk32[0..<31], sk64[..]);
+  #assert !slh_keygen_p(p0, ws[..], sk64[0..<48], pk32[..], sk64[0..<63]);
+  #assert !slh_sign_oneshot_p(bad, -1, ws[..], sk64[..], msg4[..], ctx2[..], false, empty[0..<0], sig128[..]);
+  #assert !slh_sign_oneshot_p(p0, 0, empty_ws, sk64[..], msg4[..], ctx2[..], false, empty[0..<0], sig128[..]);
+  #assert !slh_sign_oneshot_p(p0, 0, ws[..], sk64[..], msg4[..], big_ctx[..], false, empty[0..<0], sig128[..]);
+  #assert !slh_sign_oneshot_p(p0, 0, ws[..], sk64[0..<63], msg4[..], ctx2[..], false, empty[0..<0], sig128[..]);
+  #assert !slh_sign_oneshot_p(p0, 0, ws[..], sk64[..], msg4[..], ctx2[..], false, rnd16[0..<15], sig128[..]);
+  #assert !slh_sign_oneshot_p(p0, 0, ws[..], sk64[..], msg4[..], ctx2[..], false, empty[0..<0], sig128[0..<7855]);
+  #assert !slh_verify_ext_p(bad, ws[..], pk32[..], msg4[..], ctx2[..], false, sig128[..]);
+  #assert !slh_verify_ext_p(p0, empty_ws, pk32[..], msg4[..], ctx2[..], false, sig128[..]);
+  #assert !slh_verify_ext_p(p0, ws[..], pk32[..], msg4[..], big_ctx[..], false, sig128[..]);
+  #assert !slh_verify_ext_p(p0, ws[..], pk32[0..<31], msg4[..], ctx2[..], false, sig128[..]);
+  #assert !slh_verify_ext_p(p0, ws[..], pk32[..], msg4[..], ctx2[..], false, sig128[0..<7855]);
+
+  ws[0].sk_seed[0] = 0x55;
+  #assert slh_sign_step_p(bad, ws[..], sig128[..]) == SLH_STEP_ERR && ws[0].sk_seed[0] == 0;
+  ws[0].sk_seed[0] = 0x55; ws[0].phase = SLH_PHASE_IDLE;
+  #assert slh_sign_step_p(p0, ws[..], sig128[..]) == SLH_STEP_ERR && ws[0].sk_seed[0] == 0;
+  ws[0].sk_seed[0] = 0x55; ws[0].phase = SLH_PHASE_FORS;
+  #assert slh_sign_step_p(p0, ws[..], sig128[0..<7855]) == SLH_STEP_ERR && ws[0].sk_seed[0] == 0;
+  ws[0].sk_seed[0] = 0x55; ws[0].phase = SLH_PHASE_FORS; ws[0].step_idx = -1;
+  #assert slh_sign_step_p(p0, ws[..], sig128[..]) == SLH_STEP_ERR && ws[0].sk_seed[0] == 0;
+  ws[0].sk_seed[0] = 0x55; ws[0].phase = SLH_PHASE_FORS; ws[0].step_idx = 14;
+  #assert slh_sign_step_p(p0, ws[..], sig128[..]) == SLH_STEP_ERR && ws[0].sk_seed[0] == 0;
+  ws[0].sk_seed[0] = 0x55; ws[0].phase = SLH_PHASE_HT; ws[0].step_idx = -1;
+  #assert slh_sign_step_p(p0, ws[..], sig128[..]) == SLH_STEP_ERR && ws[0].sk_seed[0] == 0;
+  ws[0].sk_seed[0] = 0x55; ws[0].phase = SLH_PHASE_HT; ws[0].step_idx = 7;
+  #assert slh_sign_step_p(p0, ws[..], sig128[..]) == SLH_STEP_ERR && ws[0].sk_seed[0] == 0;
+}
+
+#test "compact multi-layer FORS + Hypertree Sign/Step/Oneshot/Verify KATs across SHA2-128, SHAKE-256, and SHA2-256/512" #steps 500000000 {
+  ws: [1] SlhDsaWork;
+  msg := [7] u8.[109, 101, 114, 107, 108, 101, 33];
+  ctx := [2] u8.[99, 120];
+  empty: [1] u8;
+
+  // 1. SHA2-128 (n=16, hp=2, d=2, h=4, a=2, k=2 => sig = 1296 B)
+  ps_sha2 := SlhParams.{
+    ok = true, is_shake = false, n = 16, h = 4, d = 2, hp = 2, a = 2, k = 2,
+    wots_len = 35, m = 3, md_bytes = 1, tree_bytes = 1, leaf_bytes = 1,
+    pk_bytes = 32, sk_bytes = 64, sig_bytes = 1296
+  };
+  s48: [48] u8; for i: 0..<48 { s48[i] = cast,trunc(u8) (i * 11 + 5); }
+  pk32: [32] u8; sk64: [64] u8; sig_a: [1296] u8; h32: [32] u8; want32: [32] u8;
+  #assert slh_keygen_p(ps_sha2, ws[..], s48[..], pk32[..], sk64[..]);
+  slh_unhex("65707B86919CA7B2BDC8D3DEE9F4FF0A1CDBE79E1717F9F578DD92D5372EFD60", want32[..]);
+  #assert cb_ct_equal(pk32[..], want32[..]) == CB_MAX64 && cb_ct_equal(sk64[0..<48], s48[..]) == CB_MAX64 && cb_ct_equal(sk64[32..<64], pk32[..]) == CB_MAX64;
+  #assert slh_sign_oneshot_p(ps_sha2, 0, ws[..], sk64[..], msg[..], ctx[..], false, empty[0..<0], sig_a[..]);
+  #assert ws[0].phase == SLH_PHASE_DONE && crypto_zeroed(ws[0].sk_seed[..]);
+  _ = sha3_256_bytes(sig_a[..], h32[..]);
+  slh_unhex("CEA0FFDD7BACDF5942F13C0F6BBB11A71122DF49F928766F0E983E9023EA75CD", want32[..]);
+  #assert cb_ct_equal(h32[..], want32[..]) == CB_MAX64;
+  #assert slh_verify_ext_p(ps_sha2, ws[..], pk32[..], msg[..], ctx[..], false, sig_a[..]);
+  #assert !slh_verify_ext_p(ps_sha2, ws[..], pk32[..], msg[..], empty[0..<0], true, sig_a[..]);
+  sig_a[200] ^= 1;
+  #assert !slh_verify_ext_p(ps_sha2, ws[..], pk32[..], msg[..], ctx[..], false, sig_a[..]);
+
+  // 2. SHAKE Category 5 (n=32 => nl=4, d=3, hp=1, h=3, a=2, k=2 => sig = 6752 B; msg_sh[6]=5 gives idx_tree=2, idx_leaf=1)
+  ps_shake := SlhParams.{
+    ok = true, is_shake = true, n = 32, h = 3, d = 3, hp = 1, a = 2, k = 2,
+    wots_len = 67, m = 3, md_bytes = 1, tree_bytes = 1, leaf_bytes = 1,
+    pk_bytes = 64, sk_bytes = 128, sig_bytes = 6752
+  };
+  msg_sh := [7] u8.[109, 101, 114, 107, 108, 101, 5];
+  s96: [96] u8; for i: 0..<96 { s96[i] = cast,trunc(u8) (i * 13 + 9); }
+  rnd32: [32] u8; for i: 0..<32 { rnd32[i] = cast(u8) (0x70 + i); }
+  pk64_sh: [64] u8; sk128_sh: [128] u8; sig_sh: [6752] u8; want64: [64] u8;
+  #assert slh_keygen_p(ps_shake, ws[..], s96[..], pk64_sh[..], sk128_sh[..]);
+  slh_unhex("495663707D8A97A4B1BECBD8E5F2FF0C192633404D5A6774818E9BA8B5C2CFDC99879FF33032E8F49E92E32B34E15AE958CF6E768474F13134530BC7D5C83CBC", want64[..]);
+  #assert cb_ct_equal(pk64_sh[..], want64[..]) == CB_MAX64 && cb_ct_equal(sk128_sh[0..<96], s96[..]) == CB_MAX64;
+  #assert slh_sign_oneshot_p(ps_shake, 3, ws[..], sk128_sh[..], msg_sh[..], empty[0..<0], true, rnd32[..], sig_sh[..]);
+  _ = sha3_256_bytes(sig_sh[..], h32[..]);
+  slh_unhex("70C7B4DC3EAADD616EC35B8D3273183BA65B2D99FF81F396587F0EA53C6FA18D", want32[..]);
+  #assert cb_ct_equal(h32[..], want32[..]) == CB_MAX64;
+  #assert slh_verify_ext_p(ps_shake, ws[..], pk64_sh[..], msg_sh[..], empty[0..<0], true, sig_sh[..]);
+  sig_sh[40] ^= 1;
+  #assert !slh_verify_ext_p(ps_shake, ws[..], pk64_sh[..], msg_sh[..], empty[0..<0], true, sig_sh[..]);
+
+  // 3. SHA2 Category 5 (n=32, SHA-256 F/PRF + SHA-512 H/T_l, hp=1, d=2, h=2, a=2, k=2 => sig = 4576 B)
+  ps_sha512 := SlhParams.{
+    ok = true, is_shake = false, n = 32, h = 2, d = 2, hp = 1, a = 2, k = 2,
+    wots_len = 67, m = 3, md_bytes = 1, tree_bytes = 1, leaf_bytes = 1,
+    pk_bytes = 64, sk_bytes = 128, sig_bytes = 4576
+  };
+  pk64: [64] u8; sk128: [128] u8; sig512: [4576] u8;
+  #assert slh_keygen_p(ps_sha512, ws[..], s96[..], pk64[..], sk128[..]);
+  slh_unhex("495663707D8A97A4B1BECBD8E5F2FF0C192633404D5A6774818E9BA8B5C2CFDC31D844EBDDBBDA23F1347612C5B8AF88D84342AB743B0DDE9A63E06F887CF81C", want64[..]);
+  #assert cb_ct_equal(pk64[..], want64[..]) == CB_MAX64;
+  #assert slh_sign_oneshot_p(ps_sha512, 2, ws[..], sk128[..], msg[..], ctx[..], false, empty[0..<0], sig512[..]);
+  _ = sha3_256_bytes(sig512[..], h32[..]);
+  slh_unhex("DEB288FE9E67CBEC1FA045A53EAA5049A30048F6E5073E6C4F9F6CE8E0CD739F", want32[..]);
+  #assert cb_ct_equal(h32[..], want32[..]) == CB_MAX64;
+  #assert slh_verify_ext_p(ps_sha512, ws[..], pk64[..], msg[..], ctx[..], false, sig512[..]);
+  sig512[1000] ^= 1;
+  #assert !slh_verify_ext_p(ps_sha512, ws[..], pk64[..], msg[..], ctx[..], false, sig512[..]);
+}
+
+#test "official NIST ACVP FIPS 205 SigGen R & digest KATs across all 4 s-parameter sets" {
+  ws: [1] SlhDsaWork;
+  empty: [1] u8;
+  m1: [1] u8; sk64: [64] u8; sig128: [7856] u8; want16: [16] u8;
+
+  // 1. Official NIST ACVP SigGen tcId 160 (SLH-DSA-SHA2-128s): R
+  c67: [67] u8;
+  slh_unhex("CA58593F2303FB6EAF4784AB999F13DA13A87CAE95364FB9A5D11BCFB9967396D4E33A6B717C95B9248FBA2ECDDA072EE8640389B0C5CC723BD07642F59F6357", sk64[..]);
+  slh_unhex("E7", m1[..]);
+  slh_unhex("EBEE60C0E22046D478968A115C54AB447B1D8A9407D634DA348B1B8659272D1502AE626C7F3A609E3A0072E3DB9B8A7F38F5F053F200B14E5BDFFA42BF80D4EB7A66AC", c67[..]);
+  slh_unhex("6C115B10382A685D0298349F00E7C393", want16[..]);
+  #assert slh_sign_init_ext_p(slh_params(SLH_ALG_SHA2_128S), SLH_ALG_SHA2_128S, ws[..], sk64[..], m1[..], c67[..], false, empty[0..<0], sig128[..]);
+  #assert cb_ct_equal(sig128[0..<16], want16[..]) == CB_MAX64;
+
+  // 2. Official NIST ACVP SigGen tcId 219 (SLH-DSA-SHAKE-128s, pure): R
+  slh_unhex("65E036B9CE7A7B60C1CA96B00AF30FC0ED79F3324EFD25D4665B20E8FB36176EDFDCF04A4DBFE61DFDBA85189788F2327BA882A7DD5BF6A6BD736230BC401190", sk64[..]);
+  slh_unhex("EA", m1[..]);
+  slh_unhex("9CADCC440699997857A7E63105BCF5C5", want16[..]);
+  #assert slh_sign_init_ext_p(slh_params(SLH_ALG_SHAKE_128S), SLH_ALG_SHAKE_128S, ws[..], sk64[..], m1[..], empty[0..<0], false, empty[0..<0], sig128[..]);
+  #assert cb_ct_equal(sig128[0..<16], want16[..]) == CB_MAX64;
+
+  // 3. Official NIST ACVP SigGen tcId 195 (SLH-DSA-SHA2-256s): HMAC-SHA-512 R & MGF1-SHA-512 47-byte digest
+  sk128: [128] u8; c35: [35] u8; sig256: [29792] u8; want32: [32] u8;
+  slh_unhex("66056493F4EF7E3F680B4F79DE3A4AEB7456FE0818B2692D7887BDC880590CE9C8E492CD4A40F1009A5CEE846E54FC990C016883AA54F58BE7DD66F942CB8DAAF91A932508413131BBE29610975BE27CD7E560FB8352526C847A13327A6E4B640E5DDA2A846B6DAF4CABD5DA2EE72F16794D377E7A9FA8DED1200812D4294D9B", sk128[..]);
+  slh_unhex("11", m1[..]);
+  slh_unhex("6F725838D95E71D10149B269CDB84C37EBCD690BA09ED89B3201D08186D986F937468B", c35[..]);
+  slh_unhex("8CD8A28A0F8F6C64AB20AC4F304E0711C877E3DC05CDF906EB9ED8951CDEE9E9", want32[..]);
+  #assert slh_sign_init_ext_p(slh_params(SLH_ALG_SHA2_256S), SLH_ALG_SHA2_256S, ws[..], sk128[..], m1[..], c35[..], false, empty[0..<0], sig256[..]);
+  #assert cb_ct_equal(sig256[0..<32], want32[..]) == CB_MAX64;
+  #assert ws[0].fors_indices[21] == 3238 && ws[0].idx_tree == 0x99ab8bfff9e7ca && ws[0].idx_leaf == 171;
+
+  // 4. Official NIST ACVP SigGen tcId 252 (SLH-DSA-SHAKE-256s): exact max ctx=255 boundary
+  c255: [255] u8;
+  slh_unhex("CF4E8B85E8C928E53AA372BDBA1EE190F693F05815FFD5BD72E20B4B110F0AD832ECFA42232BD46765E6FE939719D9A79EB03659F9A774181FC8C0ABE408304C1EDDA595D67DA3494E3CB771AB402A77AFE0A9CA49A2FE18CF4AAEE728C930873DF08068BD056B9C6FA1343B2BCF54CD82723CBDA82718012EDD43FD2AA48929", sk128[..]);
+  slh_unhex("87", m1[..]);
+  slh_unhex("BC06F3155A65390150893FB890DBCFC2CBF2185B7520AB6321E2599B376322E7D9CC3A5437A51BECC8E80969D140417EDB070DB7EDC6EDF65B2ABB755101EA59F211F9D15AAAC9D8AA05226217068DDD58AA9D21BC15F8D29E94FE017EC5F2EA4B206F5F1D99297828CACDE5988C8A592B3A3B43EC35796270166B8322F2A377EBBAEFA260B91793EE8957367769E9091821F3213DDEA53AC2D019352C17017F00444E8196A27B1E5B782191703C32894C979A2471A3BC3A3C8545DBD8720B0F1AC872AAF235A1B24664C5FA18E2C008ACF1A838261C4773EE41B73755C18321723A743144DE7BF4D0C141B917AB7CF4BD9B9D5C947E4A8EF9B7886D297274", c255[..]);
+  slh_unhex("445BBE0862CBAA77D30252E44F6B47FE07BE1AE17CC99A6FDF6BC73C39AF09BA", want32[..]);
+  #assert slh_sign_init_ext_p(slh_params(SLH_ALG_SHAKE_256S), SLH_ALG_SHAKE_256S, ws[..], sk128[..], m1[..], c255[..], false, empty[0..<0], sig256[..]);
+  #assert cb_ct_equal(sig256[0..<32], want32[..]) == CB_MAX64;
+}

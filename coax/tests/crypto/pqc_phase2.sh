@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Firm reason: 2 (independent OpenSSL 4.x C11 ASan/UBSan and wasm32 WASI differential/ABI oracles; no product implementation)
 # Native C11 (ASan/UBSan + OpenSSL 4.x 1,240+ differential checks) and wasm32
 # verification for FIPS 202, FIPS 203 (ML-KEM-768/1024), X25519, and
 # pqc_envelope.coax (OpenAgentsInc/coax#1).

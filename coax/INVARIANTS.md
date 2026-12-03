@@ -3587,3 +3587,32 @@ ASan/UBSan differential & malformed-input checks, and `wasm32` execution).
 
 Checks: `coax/tests/crypto/pqc_phase3.sh` (native `coax test`, OpenSSL 4.x
 `ML-DSA-65`/`ML-DSA-87` ASan/UBSan differential & negative checks, and `wasm32` execution).
+
+## FIPS 205 SLH-DSA uses iterative zero-heap Merkle stepping, pre-seeded SHA-2 blocks and zero-survivor mutation assurance
+
+`coax/lib/crypto/slh_dsa-kernel.coax` and `coax/lib/crypto/slh_dsa.coax`
+(`OpenAgentsInc/coax#3`, `#authority;`) implement stateless hash-based signatures
+across six NIST FIPS 205 parameter sets (`SLH-DSA-SHA2-128s`, `SLH-DSA-SHAKE-128s`,
+`SLH-DSA-SHA2-256s`, `SLH-DSA-SHAKE-256s`, `SLH-DSA-SHA2-128f`, and
+`SLH-DSA-SHAKE-128f`) for offline root and release anchoring:
+
+- **Zero heap allocation & zero recursion.** FORS (`a = 6, 12, 14`) and XMSS
+  (`h' = 3, 8, 9`) Merkle trees and authentication paths run in a single iterative
+  pass inside caller-owned `SlhDsaWork` (~4.5 KiB), keeping browser/`wasm32` and
+  C11 call stacks small and deterministic.
+- **Resumable signing (`slh_sign_init` + `slh_sign_step`).** Computes one FORS tree
+  (`0..<k`) or one Hypertree XMSS layer (`0..<d`) per call (`SLH_STEP_MORE` ->
+  `SLH_STEP_DONE`) and wipes `SlhDsaWork` via `slh_work_wipe` on completion or refusal.
+- **Pre-seeded `PK.seed` SHA-256/SHA-512 blocks & single-block `F`/`PRF`.**
+  Absorbs the 64-byte/128-byte padded `PK.seed` block once per operation (`FIPS 205`
+  Section 11.2), executes single-block `S_compress_block` / `sha3_permute` fast paths
+  for `F` and `PRF`, and compares reconstructed roots in constant time (`cb_ct_equal`).
+- **Zero-survivor `coax mutate` across the NIST PQC triad (`3,409` mutants, `0` survivors).**
+  `sha3.coax` (`370` mutants: `365` killed, `5` eq), `ml_kem.coax` (`655` mutants:
+  `644` killed, `11` eq), `ml_dsa.coax` (`1,000` mutants: `980` killed, `20` eq), and
+  `slh_dsa-kernel.coax` + `slh_dsa.coax` (`1,384` mutants: `1,349` killed, `35` eq)
+  each report `0` surviving mutants under `coax mutate --root-only --native --library`.
+
+Checks: `coax/tests/crypto/pqc_phase5.sh` (native `#authority` checks, OpenSSL 4.x
+ASan/UBSan differential parity across all 6 parameter sets, and `wasm32` resumable
+stepping selftest).

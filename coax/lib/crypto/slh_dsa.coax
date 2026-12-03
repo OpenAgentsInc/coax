@@ -1,0 +1,135 @@
+// NIST FIPS 205 Stateless Hash-Based Digital Signature Standard (`SLH-DSA`).
+//
+// Public `#export_c` C11 / `wasm32` / Coax entrypoints across six official NIST
+// FIPS 205 parameter sets (`OpenAgentsInc/coax#3`):
+//   - `SLH-DSA-SHA2-128s`  (`0`), `SLH-DSA-SHAKE-128s` (`1`)
+//   - `SLH-DSA-SHA2-256s`  (`2`), `SLH-DSA-SHAKE-256s` (`3`)
+//   - `SLH-DSA-SHA2-128f`  (`4`), `SLH-DSA-SHAKE-128f` (`5`)
+#load "slh_dsa-kernel.coax";
+#authority;
+
+slh_work_wipe :: (ws: [] SlhDsaWork) #export_c #effects(all) {
+  slh_work_wipe_p(ws);
+}
+
+slh_keygen :: (alg: int, ws: [] SlhDsaWork, seed3n: [] u8, pk_out: [] u8, sk_out: [] u8) -> bool #export_c #effects(all) {
+  return slh_keygen_p(slh_params(alg), ws, seed3n, pk_out, sk_out);
+}
+
+slh_sign_init :: (alg: int, ws: [] SlhDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, raw_internal: bool, addrnd: [] u8, sig_out: [] u8) -> bool #export_c #effects(all) {
+  return slh_sign_init_ext_p(slh_params(alg), alg, ws, sk, msg, ctx, raw_internal, addrnd, sig_out);
+}
+
+slh_sign_step :: (ws: [] SlhDsaWork, sig_out: [] u8) -> int #export_c #effects(all) {
+  if ws.count < 1 { return SLH_STEP_ERR; }
+  return slh_sign_step_p(slh_params(ws[0].alg), ws, sig_out);
+}
+
+slh_sign_det :: (alg: int, ws: [] SlhDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> bool #export_c #effects(all) {
+  e: [1] u8;
+  return slh_sign_oneshot_p(slh_params(alg), alg, ws, sk, msg, ctx, false, e[0..<0], sig_out);
+}
+
+slh_sign_hedged :: (alg: int, ws: [] SlhDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, addrnd: [] u8, sig_out: [] u8) -> bool #export_c #effects(all) {
+  p := slh_params(alg);
+  if !p.ok { return false; }
+  if addrnd.count != p.n { return false; }
+  return slh_sign_oneshot_p(p, alg, ws, sk, msg, ctx, false, addrnd, sig_out);
+}
+
+slh_sign_internal :: (alg: int, ws: [] SlhDsaWork, sk: [] u8, msg: [] u8, addrnd: [] u8, sig_out: [] u8) -> bool #export_c #effects(all) {
+  e: [1] u8;
+  return slh_sign_oneshot_p(slh_params(alg), alg, ws, sk, msg, e[0..<0], true, addrnd, sig_out); // mutant: equivalent (raw_internal is true so ctx is ignored by slh_build_prefix)
+}
+
+slh_verify :: (alg: int, ws: [] SlhDsaWork, pk: [] u8, msg: [] u8, ctx: [] u8, sig: [] u8) -> bool #export_c #effects(all) {
+  return slh_verify_ext_p(slh_params(alg), ws, pk, msg, ctx, false, sig);
+}
+
+slh_verify_internal :: (alg: int, ws: [] SlhDsaWork, pk: [] u8, msg: [] u8, sig: [] u8) -> bool #export_c #effects(all) {
+  e: [1] u8;
+  return slh_verify_ext_p(slh_params(alg), ws, pk, msg, e[0..<0], true, sig); // mutant: equivalent (raw_internal is true so ctx is ignored by slh_build_prefix)
+}
+
+#test "SLH-DSA public API boundary refusals, wipe, and ACVP SHA2-128s FORS tree step KAT (tcId 160)" #steps 400000000 {
+  ws: [1] SlhDsaWork;
+  empty_ws := ws[0..<0];
+  ws[0].sk_seed[0] = 9;
+  slh_work_wipe(ws[..]);
+  #assert ws[0].sk_seed[0] == 0;
+
+  msg := [4] u8.[116, 101, 115, 116];
+  ctx := [4] u8.[114, 111, 111, 116];
+  big_ctx: [256] u8;
+  rnd16: [16] u8;
+  pk32: [32] u8; sk64: [64] u8; sig128: [7856] u8;
+  #assert !slh_keygen(-1, ws[..], sk64[0..<48], pk32[..], sk64[..]);
+  #assert !slh_sign_init(-1, ws[..], sk64[..], msg[..], ctx[..], false, rnd16[0..<0], sig128[..]);
+  #assert slh_sign_step(empty_ws, sig128[..]) == SLH_STEP_ERR;
+  ws[0].alg = -1;
+  #assert slh_sign_step(ws[..], sig128[..]) == SLH_STEP_ERR;
+  #assert !slh_sign_det(-1, ws[..], sk64[..], msg[..], ctx[..], sig128[..]);
+  #assert !slh_sign_det(SLH_ALG_SHA2_128S, ws[..], sk64[..], msg[..], big_ctx[..], sig128[..]);
+  #assert !slh_sign_hedged(-1, ws[..], sk64[..], msg[..], ctx[..], rnd16[..], sig128[..]);
+  #assert !slh_sign_hedged(SLH_ALG_SHA2_128S, ws[..], sk64[..], msg[..], ctx[..], rnd16[0..<15], sig128[..]);
+  #assert !slh_sign_hedged(SLH_ALG_SHA2_128S, ws[..], sk64[..], msg[..], big_ctx[..], rnd16[..], sig128[..]);
+  #assert !slh_sign_internal(-1, ws[..], sk64[..], msg[..], rnd16[..], sig128[..]);
+  #assert !slh_verify(-1, ws[..], pk32[..], msg[..], ctx[..], sig128[..]);
+  #assert !slh_verify(SLH_ALG_SHA2_128S, ws[..], pk32[..], msg[..], big_ctx[..], sig128[..]);
+  #assert !slh_verify_internal(-1, ws[..], pk32[..], msg[..], sig128[..]);
+
+  // Official NIST ACVP SigGen tcId 160 (SLH-DSA-SHA2-128s): R + FORS tree 0 (224 B)
+  m1: [1] u8; c67: [67] u8; want224: [224] u8; empty: [1] u8;
+  slh_unhex("CA58593F2303FB6EAF4784AB999F13DA13A87CAE95364FB9A5D11BCFB9967396D4E33A6B717C95B9248FBA2ECDDA072EE8640389B0C5CC723BD07642F59F6357", sk64[..]);
+  slh_unhex("E7", m1[..]);
+  slh_unhex("EBEE60C0E22046D478968A115C54AB447B1D8A9407D634DA348B1B8659272D1502AE626C7F3A609E3A0072E3DB9B8A7F38F5F053F200B14E5BDFFA42BF80D4EB7A66AC", c67[..]);
+  slh_unhex("6C115B10382A685D0298349F00E7C393ECEB8B7BB8811E36B73DE2EFC69249AB3012EE5F141852E1FC793A044B0D025D2DE76BD1B6E9A827B4A6E445825E13B3B3ADD23E32BF8608CA03015360B3A27963F90618EF75DDD60FAFB00208FAC2E3F5EC937A97B930C6A44F644F3F91792DC984EE5E5748C5BC183538E9482ACF9F8E314172DE3336A2FDEA051E4284ECBF7D440DA64DE244B4B059D54349432B17217110F625E46C7B975A09625EF650D32558D64E74081A8C4763FC05090515F51F9F80578F1287CEECECB437661FDE6584798E6A5A65DC5896A06B4496429E84", want224[..]);
+  #assert slh_sign_init(SLH_ALG_SHA2_128S, ws[..], sk64[..], m1[..], c67[..], false, empty[0..<0], sig128[..]);
+  #assert slh_sign_step(ws[..], sig128[..]) == SLH_STEP_MORE;
+  #assert cb_ct_equal(sig128[0..<224], want224[..]) == CB_MAX64;
+}
+
+#test "SLH-DSA-SHA2-128f public KeyGen, deterministic Sign/Verify KAT against OpenSSL 4.x, and tamper refusals" #steps 3000000000 {
+  ws: [1] SlhDsaWork;
+  s48: [48] u8; for i: 0..<48 { s48[i] = cast,trunc(u8) (i * 5 + 1); }
+  pk32: [32] u8; sk64: [64] u8; want_pk: [32] u8; want_head: [32] u8; want_tail: [16] u8;
+  slh_unhex("A1A6ABB0B5BABFC4C9CED3D8DDE2E7EC649F5D3BBB26F6495615477A4222C206", want_pk[..]);
+  slh_unhex("EE74918CD727DD285846922C8B3BE61793BA01F7393D83188BB0EF74672A496C", want_head[..]);
+  slh_unhex("1FE11609B1F6C8BBEDE6BCC9790D3309", want_tail[..]);
+  #assert slh_keygen(SLH_ALG_SHA2_128F, ws[..], s48[..], pk32[..], sk64[..]);
+  #assert cb_ct_equal(pk32[..], want_pk[..]) == CB_MAX64 && crypto_zeroed(ws[0].sk_seed[..]);
+
+  msg := [4] u8.[114, 111, 111, 116];
+  ctx := [2] u8.[118, 50];
+  empty: [1] u8;
+  sig: [17088] u8;
+  #assert slh_sign_det(SLH_ALG_SHA2_128F, ws[..], sk64[..], msg[..], ctx[..], sig[..]);
+  #assert cb_ct_equal(sig[0..<32], want_head[..]) == CB_MAX64 && cb_ct_equal(sig[17072..<17088], want_tail[..]) == CB_MAX64;
+  #assert slh_verify(SLH_ALG_SHA2_128F, ws[..], pk32[..], msg[..], ctx[..], sig[..]);
+  #assert !slh_verify(SLH_ALG_SHA2_128F, ws[..], pk32[..], msg[..], empty[0..<0], sig[..]);
+}
+
+#test "SLH-DSA-SHA2-128f public hedged Sign/Verify wrapper" #steps 3000000000 {
+  ws: [1] SlhDsaWork;
+  s48: [48] u8; for i: 0..<48 { s48[i] = cast,trunc(u8) (i * 5 + 1); }
+  pk32: [32] u8; sk64: [64] u8;
+  #assert slh_keygen(SLH_ALG_SHA2_128F, ws[..], s48[..], pk32[..], sk64[..]);
+  msg := [4] u8.[114, 111, 111, 116];
+  ctx := [2] u8.[118, 50];
+  rnd16: [16] u8; for i: 0..<16 { rnd16[i] = cast(u8) (0xaa + i); }
+  sig: [17088] u8;
+  #assert slh_sign_hedged(SLH_ALG_SHA2_128F, ws[..], sk64[..], msg[..], ctx[..], rnd16[..], sig[..]);
+  #assert slh_verify(SLH_ALG_SHA2_128F, ws[..], pk32[..], msg[..], ctx[..], sig[..]);
+}
+
+#test "SLH-DSA-SHA2-128f public raw-internal Sign/Verify wrappers" #steps 3000000000 {
+  ws: [1] SlhDsaWork;
+  s48: [48] u8; for i: 0..<48 { s48[i] = cast,trunc(u8) (i * 5 + 1); }
+  pk32: [32] u8; sk64: [64] u8;
+  #assert slh_keygen(SLH_ALG_SHA2_128F, ws[..], s48[..], pk32[..], sk64[..]);
+  msg := [4] u8.[114, 111, 111, 116];
+  empty: [1] u8;
+  sig: [17088] u8;
+  #assert slh_sign_internal(SLH_ALG_SHA2_128F, ws[..], sk64[..], msg[..], empty[0..<0], sig[..]);
+  #assert slh_verify_internal(SLH_ALG_SHA2_128F, ws[..], pk32[..], msg[..], sig[..]);
+}

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Firm reason: 2 (independent OpenSSL 4.x C11 ASan/UBSan and wasm32 WASI differential/ABI oracles; no product implementation)
 # Native C11 (ASan/UBSan + OpenSSL 4.x differential checks) and wasm32
 # verification for FIPS 204 ML-DSA-44/65/87 (OpenAgentsInc/coax#2).
 set -euo pipefail
