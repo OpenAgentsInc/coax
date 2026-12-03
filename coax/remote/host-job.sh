@@ -134,25 +134,31 @@ fi
   if [[ -d "$tree/coax" && ! -L "$tree/coax" ]] && [[ "$(git -C "$tree" ls-tree "$commit" coax 2> /dev/null | awk '{print $2}')" == 120000 ]]; then
     rm -rf "$tree/coax"
   fi
-  if [[ -e "$tree/vendor/coax/.git" ]] && ! git -C "$tree" cat-file -e "$commit:.gitmodules" 2> /dev/null; then
-    rm -rf "$tree/vendor/coax"
+  if [[ -d "$tree/psionic" && ! -L "$tree/psionic" ]] && [[ "$(git -C "$tree" ls-tree "$commit" psionic 2> /dev/null | awk '{print $2}')" == 120000 ]]; then
+    rm -rf "$tree/psionic"
+  fi
+  if [[ -e "$tree/vendor/coax/.git" || -e "$tree/vendor/psionic/.git" ]] && ! git -C "$tree" cat-file -e "$commit:.gitmodules" 2> /dev/null; then
+    rm -rf "$tree/vendor/coax" "$tree/vendor/psionic"
   fi
   git -C "$tree" checkout -q --detach -f "$commit" || exit 1
   git -C "$tree" clean -qfd || exit 1
   if [[ -f "$tree/.gitmodules" ]]; then
-    sub_sha="$(git -C "$tree" ls-tree "$commit" vendor/coax 2> /dev/null | awk '{print $3}')"
-    sub_mirror=~/oa/.oa-submodules/coax.git
-    if [[ -n "$sub_sha" ]]; then
+    git -C "$tree" submodule sync --quiet || exit 1
+    for sub_path in vendor/coax vendor/psionic; do
+      sub_sha="$(git -C "$tree" ls-tree "$commit" "$sub_path" 2> /dev/null | awk '{print $3}')"
+      [[ -n "$sub_sha" ]] || continue
+      sub_url="$(git -C "$tree" config -f "$tree/.gitmodules" --get "submodule.$sub_path.url" 2> /dev/null || true)"
+      [[ -n "$sub_url" ]] || continue
+      sub_mirror=~/oa/.oa-submodules/$(basename "$sub_path").git
       if [[ ! -d "$sub_mirror" ]]; then
         mkdir -p ~/oa/.oa-submodules
-        git clone --bare -q https://github.com/OpenAgentsInc/coax.git "$sub_mirror" || exit 1
+        git clone --bare -q "$sub_url" "$sub_mirror" || exit 1
       elif ! git -C "$sub_mirror" cat-file -e "$sub_sha^{commit}" 2> /dev/null; then
         git -C "$sub_mirror" fetch -q origin "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*" || exit 1
       fi
-      git -C "$tree" submodule sync --quiet || exit 1
-      git -C "$tree" submodule update --init --force --quiet --reference "$sub_mirror" vendor/coax ||
-        git -C "$tree" submodule update --init --force --quiet vendor/coax || exit 1
-    fi
+      git -C "$tree" submodule update --init --force --quiet --reference "$sub_mirror" "$sub_path" ||
+        git -C "$tree" submodule update --init --force --quiet "$sub_path" || exit 1
+    done
   fi
   # clean -d keeps ignored files, and a build in this slot leaves the project pages' table
   # (projects/baked.coax, written by `openagents project bake` from that build's commit). A
@@ -297,7 +303,7 @@ cache_line=""
 # The files the command wrote or changed come back: everything newer than the
 # marker, except Git's, the compiler's and node_modules.
 cd "$tree" || infra "no tree"
-find . \( -path ./.git -o -path ./vendor/coax -o -path ./coax/bin -o -name node_modules \) -prune -o -type f -newer "$marker" -print0 > "$tmp/files"
+find . \( -path ./.git -o -path ./vendor/coax -o -path ./vendor/psionic -o -path ./coax/bin -o -name node_modules \) -prune -o -type f -newer "$marker" -print0 > "$tmp/files"
 tar --null -cf "$tmp/files.tar" -T "$tmp/files" 2> /dev/null
 echo "$status" > "$tmp/status"
 printf 'slot=%s setup=%s run=%s files=%s%s\n' "$slot" "$((ready - began))" "$((ended - ready))" "$(tr -cd '\0' < "$tmp/files" | wc -c)" "$cache_line" > "$tmp/times"
