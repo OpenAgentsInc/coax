@@ -63,7 +63,17 @@ extern "C" {
    A timed-out Apple read stays pending and later bytes remain available.
    Flush failure requires closing; partial writes must never be replayed.
    cxtls_version(h) is the negotiated protocol
-   (0x0303 for TLS 1.2, 0x0304 for TLS 1.3). cxtls_close(h) sends
+   (0x0303 for TLS 1.2, 0x0304 for TLS 1.3).
+   cxtls_group(h) returns the negotiated IANA TLS 1.3 NamedGroup codepoint
+   (e.g. CXTLS_GROUP_X25519_MLKEM768 = 0x11ec, CXTLS_GROUP_SECP256R1_MLKEM768 =
+   0x11eb, CXTLS_GROUP_X25519 = 0x001d), CXTLS_GROUP_UNKNOWN (0) when no named
+   group was negotiated or the platform backend (Apple Network.framework) does
+   not expose group metadata, or CXTLS_ERROR on an invalid handle.
+   cxtls_pq_strict(enable) toggles opt-in strict post-quantum mode (0: default
+   hybrid-preferred mode; 1: require TLS 1.3 + hybrid/pure ML-KEM key exchange,
+   refusing classical fallback with CXTLS_PQ_REQUIRED). Backends that cannot
+   attest negotiated groups return CXTLS_UNSUPPORTED when enable == 1.
+   cxtls_close(h) sends
    close_notify without waiting, frees the TLS state and closes h. */
 #define CXTLS_EOF (-1)
 #define CXTLS_TIMEOUT (-2)
@@ -75,6 +85,17 @@ extern "C" {
 #define CXTLS_NAME (-10)
 #define CXTLS_VERSION (-11)
 #define CXTLS_END_UNVERIFIED (-12)
+#define CXTLS_PQ_REQUIRED (-16)
+#define CXTLS_GROUP_UNKNOWN (0)
+#define CXTLS_GROUP_SECP256R1 (0x0017)
+#define CXTLS_GROUP_SECP384R1 (0x0018)
+#define CXTLS_GROUP_X25519 (0x001d)
+#define CXTLS_GROUP_MLKEM512 (0x0200)
+#define CXTLS_GROUP_MLKEM768 (0x0201)
+#define CXTLS_GROUP_MLKEM1024 (0x0202)
+#define CXTLS_GROUP_SECP256R1_MLKEM768 (0x11eb)
+#define CXTLS_GROUP_X25519_MLKEM768 (0x11ec)
+#define CXTLS_GROUP_SECP384R1_MLKEM1024 (0x11ed)
 #define CXTLS_MAX_HOST (253)
 #define CXTLS_MAX_IN (16384)
 #define CXTLS_MAX_OUT (1048576)
@@ -89,6 +110,8 @@ int64_t cxtls_flush(int64_t h, int64_t timeout_ms);
 int64_t cxtls_read(int64_t h, int64_t timeout_ms);
 int64_t cxtls_byte(int64_t h, int64_t i);
 int64_t cxtls_version(int64_t h);
+int64_t cxtls_group(int64_t h);
+int64_t cxtls_pq_strict(int64_t enable);
 int64_t cxtls_close(int64_t h);
 
 /* Server mode, for C hosts only (coax/platform/socket-server-native.c, the
@@ -134,6 +157,8 @@ typedef struct cxtls_server cxtls_server;
 int64_t cxtls_server_load(const char *cert_path, const char *key_path);
 cxtls_server *cxtls_server_new(int fd);
 int64_t cxtls_server_handshake(cxtls_server *s);
+int64_t cxtls_server_group(cxtls_server *s);
+int64_t cxtls_server_pq_strict(int64_t enable);
 int cxtls_server_want(cxtls_server *s);
 int64_t cxtls_server_read(cxtls_server *s, unsigned char *buf, int64_t cap);
 int64_t cxtls_server_pending(cxtls_server *s);

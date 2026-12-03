@@ -5,10 +5,47 @@
 // contracts are in socket-native.h and tls-native.h. Link both, with the
 // flags from coax/platform/tls-env.sh.
 #load "socket_foreign.coax";
+
+CXTLS_PQ_REQUIRED :: -16;
+CXTLS_GROUP_UNKNOWN :: 0;
+CXTLS_GROUP_SECP256R1 :: 0x0017;
+CXTLS_GROUP_SECP384R1 :: 0x0018;
+CXTLS_GROUP_X25519 :: 0x001d;
+CXTLS_GROUP_MLKEM512 :: 0x0200;
+CXTLS_GROUP_MLKEM768 :: 0x0201;
+CXTLS_GROUP_MLKEM1024 :: 0x0202;
+CXTLS_GROUP_SECP256R1_MLKEM768 :: 0x11eb;
+CXTLS_GROUP_X25519_MLKEM768 :: 0x11ec;
+CXTLS_GROUP_SECP384R1_MLKEM1024 :: 0x11ed;
+
 cxtls_host_push :: (byte: int) -> int #foreign #effects(all);
 cxtls_connect :: (port: int, timeout_ms: int) -> int #foreign #effects(all);
 cxtls_write :: (h: int, byte: int) -> int #foreign #effects(all);
 cxtls_flush :: (h: int, timeout_ms: int) -> int #foreign #effects(all);
 cxtls_read :: (h: int, timeout_ms: int) -> int #foreign #effects(all);
 cxtls_byte :: (h: int, i: int) -> int #foreign #effects(all);
+cxtls_version :: (h: int) -> int #foreign #effects(all);
+cxtls_group :: (h: int) -> int #foreign #effects(all);
+cxtls_pq_strict :: (enable: int) -> int #foreign #effects(all);
 cxtls_close :: (h: int) -> int #foreign #effects(all);
+
+cxtls_group_is_pq :: (g: int) -> bool {
+  return g == CXTLS_GROUP_X25519_MLKEM768 ||
+         g == CXTLS_GROUP_SECP256R1_MLKEM768 ||
+         g == CXTLS_GROUP_SECP384R1_MLKEM1024 ||
+         (g >= CXTLS_GROUP_MLKEM512 && g <= CXTLS_GROUP_MLKEM1024);
+}
+
+#test "cxtls_group_is_pq classifies hybrid and pure ML-KEM vs classical groups" {
+  #assert cxtls_group_is_pq(CXTLS_GROUP_X25519_MLKEM768);
+  #assert cxtls_group_is_pq(CXTLS_GROUP_SECP256R1_MLKEM768);
+  #assert cxtls_group_is_pq(CXTLS_GROUP_SECP384R1_MLKEM1024);
+  #assert cxtls_group_is_pq(CXTLS_GROUP_MLKEM512);
+  #assert cxtls_group_is_pq(CXTLS_GROUP_MLKEM768);
+  #assert cxtls_group_is_pq(CXTLS_GROUP_MLKEM1024);
+  #assert !cxtls_group_is_pq(CXTLS_GROUP_UNKNOWN);
+  #assert !cxtls_group_is_pq(CXTLS_GROUP_X25519);
+  #assert !cxtls_group_is_pq(CXTLS_GROUP_SECP256R1);
+  #assert !cxtls_group_is_pq(CXTLS_GROUP_SECP384R1);
+  #assert !cxtls_group_is_pq(0x01ff) && !cxtls_group_is_pq(0x0203);
+}

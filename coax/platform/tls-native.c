@@ -8,12 +8,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(CXTLS_USE_OPENSSL)
 #include "tls-apple.inc"
 /* Server mode is not written for Network.framework yet (nw_listener). */
 int64_t cxtls_server_load(const char *cert_path, const char *key_path) { (void)cert_path; (void)key_path; return CXTLS_UNSUPPORTED; }
 cxtls_server *cxtls_server_new(int fd) { (void)fd; return NULL; }
 int64_t cxtls_server_handshake(cxtls_server *s) { (void)s; return CXTLS_UNSUPPORTED; }
+int64_t cxtls_server_group(cxtls_server *s) { (void)s; return CXTLS_UNSUPPORTED; }
+int64_t cxtls_server_pq_strict(int64_t enable) { (void)enable; return CXTLS_UNSUPPORTED; }
 int cxtls_server_want(cxtls_server *s) { (void)s; return 0; }
 int64_t cxtls_server_read(cxtls_server *s, unsigned char *buf, int64_t cap) { (void)s; (void)buf; (void)cap; return CXTLS_UNSUPPORTED; }
 int64_t cxtls_server_pending(cxtls_server *s) { (void)s; return 0; }
@@ -49,12 +51,53 @@ static SSL_CTX *cxtls_ctx = NULL;
 static char cxtls_host[CXTLS_MAX_HOST + 1];
 static int cxtls_host_len = 0;
 static int cxtls_host_bad = 0;
+static int cxtls_client_pq_only = 0;
+
+#define CXTLS_DEFAULT_GROUPS "X25519MLKEM768:SecP256r1MLKEM768:X25519:prime256v1"
+#define CXTLS_CLASSIC_GROUPS "X25519:prime256v1:secp384r1"
+#define CXTLS_PQ_ONLY_GROUPS "X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024"
+
+static int cxtls_apply_default_groups(SSL_CTX *c) {
+  if (SSL_CTX_set1_groups_list(c, CXTLS_DEFAULT_GROUPS) == 1) return 1;
+  ERR_clear_error();
+  return SSL_CTX_set1_groups_list(c, CXTLS_CLASSIC_GROUPS) == 1;
+}
+
+static int64_t cxtls_ssl_group(SSL *ssl) {
+  if (ssl == NULL) return CXTLS_ERROR;
+  int nid = (int)SSL_get_negotiated_group(ssl);
+  if (nid == NID_undef || nid == 0) return CXTLS_GROUP_UNKNOWN;
+  const char *name = SSL_group_to_name(ssl, nid);
+  if (name != NULL) {
+    if (strcmp(name, "X25519MLKEM768") == 0) return CXTLS_GROUP_X25519_MLKEM768;
+    if (strcmp(name, "SecP256r1MLKEM768") == 0) return CXTLS_GROUP_SECP256R1_MLKEM768;
+    if (strcmp(name, "SecP384r1MLKEM1024") == 0) return CXTLS_GROUP_SECP384R1_MLKEM1024;
+    if (strcmp(name, "MLKEM512") == 0 || strcmp(name, "ML-KEM-512") == 0) return CXTLS_GROUP_MLKEM512;
+    if (strcmp(name, "MLKEM768") == 0 || strcmp(name, "ML-KEM-768") == 0) return CXTLS_GROUP_MLKEM768;
+    if (strcmp(name, "MLKEM1024") == 0 || strcmp(name, "ML-KEM-1024") == 0) return CXTLS_GROUP_MLKEM1024;
+    if (strcmp(name, "X25519") == 0 || strcmp(name, "x25519") == 0) return CXTLS_GROUP_X25519;
+    if (strcmp(name, "prime256v1") == 0 || strcmp(name, "P-256") == 0 || strcmp(name, "secp256r1") == 0) return CXTLS_GROUP_SECP256R1;
+    if (strcmp(name, "secp384r1") == 0 || strcmp(name, "P-384") == 0) return CXTLS_GROUP_SECP384R1;
+  }
+#ifdef TLSEXT_nid_unknown
+  if ((nid & TLSEXT_nid_unknown) != 0) return (int64_t)(nid & 0xffff);
+#endif
+  return CXTLS_GROUP_UNKNOWN;
+}
+
+static int cxtls_is_pq_group(int64_t g) {
+  return g == CXTLS_GROUP_X25519_MLKEM768 ||
+         g == CXTLS_GROUP_SECP256R1_MLKEM768 ||
+         g == CXTLS_GROUP_SECP384R1_MLKEM1024 ||
+         (g >= CXTLS_GROUP_MLKEM512 && g <= CXTLS_GROUP_MLKEM1024);
+}
 
 static SSL_CTX *cxtls_context(void) {
   if (cxtls_ctx != NULL) return cxtls_ctx;
   SSL_CTX *c = SSL_CTX_new(TLS_client_method());
   if (c == NULL) return NULL;
   int ok = SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
+  ok = ok && cxtls_apply_default_groups(c);
   SSL_CTX_set_options(c, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
   SSL_CTX_set_mode(c, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
   SSL_CTX_set_verify(c, SSL_VERIFY_PEER, NULL);
@@ -113,6 +156,16 @@ static int64_t cxtls_handshake_error(SSL *ssl, int err) {
   return CXTLS_HANDSHAKE;
 }
 
+static int cxtls_set_peer_host(SSL *ssl, const char *host) {
+#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+  if (SSL_set1_ipaddr(ssl, host) == 1) return 1;
+  ERR_clear_error();
+  return SSL_set1_dnsname(ssl, host) == 1;
+#else
+  return SSL_set1_host(ssl, host) == 1;
+#endif
+}
+
 int64_t cxtls_start(int64_t h, int64_t timeout_ms) {
   int bad = cxtls_host_bad || cxtls_host_len == 0 || timeout_ms < 0;
   cxtls_host[cxtls_host_len] = 0;
@@ -127,8 +180,14 @@ int64_t cxtls_start(int64_t h, int64_t timeout_ms) {
   SSL *ssl = SSL_new(ctx);
   if (ssl == NULL) return CXTLS_ERROR;
   SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-  if (SSL_set_fd(ssl, fd) != 1 || SSL_set_tlsext_host_name(ssl, host) != 1 || SSL_set1_host(ssl, host) != 1) {
+  if (SSL_set_fd(ssl, fd) != 1 || SSL_set_tlsext_host_name(ssl, host) != 1 || !cxtls_set_peer_host(ssl, host)) {
     SSL_free(ssl); ERR_clear_error(); return CXTLS_ERROR;
+  }
+  if (cxtls_client_pq_only) {
+    if (SSL_set_min_proto_version(ssl, TLS1_3_VERSION) != 1 ||
+        SSL_set1_groups_list(ssl, CXTLS_PQ_ONLY_GROUPS) != 1) {
+      SSL_free(ssl); ERR_clear_error(); return CXTLS_PQ_REQUIRED;
+    }
   }
   int64_t deadline = cxsock_now_ms() + timeout_ms;
   int64_t result = 0;
@@ -142,12 +201,17 @@ int64_t cxtls_start(int64_t h, int64_t timeout_ms) {
       continue;
     }
     result = cxtls_handshake_error(ssl, err);
+    if (cxtls_client_pq_only && (result == CXTLS_HANDSHAKE || result == CXTLS_VERSION)) result = CXTLS_PQ_REQUIRED;
     break;
   }
   /* SSL_connect verified the chain and the name (SSL_VERIFY_PEER aborts the
      handshake otherwise); check again so no path admits an unverified peer. */
   if (result == 0 && (SSL_get_verify_result(ssl) != X509_V_OK || SSL_get0_peer_certificate(ssl) == NULL)) result = CXTLS_UNTRUSTED;
   if (result == 0 && SSL_version(ssl) < TLS1_2_VERSION) result = CXTLS_VERSION;
+  if (result == 0 && cxtls_client_pq_only &&
+      (SSL_version(ssl) < TLS1_3_VERSION || !cxtls_is_pq_group(cxtls_ssl_group(ssl)))) {
+    result = CXTLS_PQ_REQUIRED;
+  }
   cxtls_slot *s = &cxtls_slots[h];
   if (result == 0 && s->out == NULL) s->out = (unsigned char *)malloc(CXTLS_MAX_OUT);
   if (result == 0 && s->out == NULL) result = CXTLS_ERROR;
@@ -241,6 +305,27 @@ int64_t cxtls_version(int64_t h) {
   return SSL_version(s->ssl);
 }
 
+int64_t cxtls_group(int64_t h) {
+  cxtls_slot *s = cxtls_get(h);
+  if (s == NULL) return CXTLS_ERROR;
+  return cxtls_ssl_group(s->ssl);
+}
+
+int64_t cxtls_pq_strict(int64_t enable) {
+  if (enable == 0) { cxtls_client_pq_only = 0; return 0; }
+  if (enable != 1) return CXTLS_ERROR;
+  SSL_CTX *ctx = cxtls_context();
+  if (ctx == NULL) return CXTLS_ERROR;
+  SSL *probe = SSL_new(ctx);
+  if (probe == NULL) { ERR_clear_error(); return CXTLS_ERROR; }
+  int ok = SSL_set1_groups_list(probe, CXTLS_PQ_ONLY_GROUPS) == 1;
+  SSL_free(probe);
+  ERR_clear_error();
+  if (!ok) return CXTLS_UNSUPPORTED;
+  cxtls_client_pq_only = 1;
+  return 0;
+}
+
 int64_t cxtls_close(int64_t h) {
   cxtls_slot *s = cxtls_get(h);
   if (s == NULL) return CXTLS_ERROR;
@@ -258,6 +343,7 @@ struct cxtls_server {
   int want;               /* POLLIN or POLLOUT: what the last call waits for */
 };
 static SSL_CTX *cxtls_server_ctx = NULL;
+static int cxtls_srv_pq_only = 0;
 
 /* The private key, read only from a regular file this user owns with no
    group or other bits, opened without following a link and checked on the
@@ -283,6 +369,7 @@ int64_t cxtls_server_load(const char *cert_path, const char *key_path) {
   if (c == NULL) { EVP_PKEY_free(key); ERR_clear_error(); return CXTLS_ERROR; }
   int64_t result = 0;
   if (SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION) != 1) result = CXTLS_ERROR;
+  if (result == 0 && !cxtls_apply_default_groups(c)) result = CXTLS_ERROR;
   SSL_CTX_set_options(c, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION | SSL_OP_CIPHER_SERVER_PREFERENCE);
   SSL_CTX_set_mode(c, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
   SSL_CTX_set_verify(c, SSL_VERIFY_NONE, NULL);
@@ -310,6 +397,11 @@ cxtls_server *cxtls_server_new(int fd) {
   if (s->ssl == NULL || SSL_set_fd(s->ssl, fd) != 1) {
     SSL_free(s->ssl); free(s); ERR_clear_error(); return NULL;
   }
+  if (cxtls_srv_pq_only &&
+      (SSL_set_min_proto_version(s->ssl, TLS1_3_VERSION) != 1 ||
+       SSL_set1_groups_list(s->ssl, CXTLS_PQ_ONLY_GROUPS) != 1)) {
+    SSL_free(s->ssl); free(s); ERR_clear_error(); return NULL;
+  }
   SSL_set_accept_state(s->ssl);
   s->want = POLLIN;
   return s;
@@ -323,7 +415,12 @@ int64_t cxtls_server_handshake(cxtls_server *s) {
   if (r == 1) {
     s->want = POLLIN;
     ERR_clear_error();
-    return SSL_version(s->ssl) < TLS1_2_VERSION ? CXTLS_VERSION : 1;
+    if (SSL_version(s->ssl) < TLS1_2_VERSION) return CXTLS_VERSION;
+    if (cxtls_srv_pq_only &&
+        (SSL_version(s->ssl) < TLS1_3_VERSION || !cxtls_is_pq_group(cxtls_ssl_group(s->ssl)))) {
+      return CXTLS_PQ_REQUIRED;
+    }
+    return 1;
   }
   int err = SSL_get_error(s->ssl, r);
   if (err == SSL_ERROR_WANT_READ) { s->want = POLLIN; return 0; }
@@ -338,8 +435,29 @@ int64_t cxtls_server_handshake(cxtls_server *s) {
           reason == SSL_R_VERSION_TOO_LOW) result = CXTLS_VERSION;
     }
   }
+  if (cxtls_srv_pq_only && (result == CXTLS_HANDSHAKE || result == CXTLS_VERSION)) result = CXTLS_PQ_REQUIRED;
   ERR_clear_error();
   return result;
+}
+
+int64_t cxtls_server_group(cxtls_server *s) {
+  if (s == NULL || !SSL_is_init_finished(s->ssl)) return CXTLS_ERROR;
+  return cxtls_ssl_group(s->ssl);
+}
+
+int64_t cxtls_server_pq_strict(int64_t enable) {
+  if (enable == 0) { cxtls_srv_pq_only = 0; return 0; }
+  if (enable != 1) return CXTLS_ERROR;
+  if (cxtls_server_ctx != NULL) {
+    SSL *probe = SSL_new(cxtls_server_ctx);
+    if (probe == NULL) { ERR_clear_error(); return CXTLS_ERROR; }
+    int ok = SSL_set1_groups_list(probe, CXTLS_PQ_ONLY_GROUPS) == 1;
+    SSL_free(probe);
+    ERR_clear_error();
+    if (!ok) return CXTLS_UNSUPPORTED;
+  }
+  cxtls_srv_pq_only = 1;
+  return 0;
 }
 
 int cxtls_server_want(cxtls_server *s) { return s == NULL ? 0 : s->want; }

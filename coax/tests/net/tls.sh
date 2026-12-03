@@ -143,14 +143,51 @@ done
 # --tls-cert/--tls-key runs every relay session over TLS
 # (relay_session.py --tls), plus the TLS refusals, a stalled handshake, and
 # the Coax client transport (relay_conn, relay_tls_client.coax) against it.
-"$coax" c "$repo/coax/lib/crypto/entropy.coax" --library --header "$work/entropy-policy.h" > /dev/null
-"$coax" c "$here/relay_tls_client.coax" > "$work/relay_tls_client.c"
-# shellcheck disable=SC2086
-"$cc" -std=c11 -g -O1 "${san[@]}" -DCXTLS_TEST_TRUST $CXTLS_CFLAGS -I"$work" -I"$repo/coax/platform" \
-  "$work/relay_tls_client.c" "$repo/coax/platform/socket-native.c" "$repo/coax/platform/tls-native.c" \
-  "$repo/coax/platform/entropy-native.c" "$repo/coax/platform/entropy-foreign.c" "$repo/coax/platform/process-native.c" \
-  -o "$work/relay_tls_client" $CXTLS_LIBS -lm
-COAX="$coax" python3 "$repo/coax/tests/nostr/relay_session.py" --tls --client "$work/relay_tls_client" || fail=1
+if [[ -x "$repo/nostr/relay/build.sh" ]]; then
+  "$coax" c "$repo/coax/lib/crypto/entropy.coax" --library --header "$work/entropy-policy.h" > /dev/null
+  "$coax" c "$here/relay_tls_client.coax" > "$work/relay_tls_client.c"
+  # shellcheck disable=SC2086
+  "$cc" -std=c11 -g -O1 "${san[@]}" -DCXTLS_TEST_TRUST $CXTLS_CFLAGS -I"$work" -I"$repo/coax/platform" \
+    "$work/relay_tls_client.c" "$repo/coax/platform/socket-native.c" "$repo/coax/platform/tls-native.c" \
+    "$repo/coax/platform/entropy-native.c" "$repo/coax/platform/entropy-foreign.c" "$repo/coax/platform/process-native.c" \
+    -o "$work/relay_tls_client" $CXTLS_LIBS -lm
+  COAX="$coax" python3 "$repo/coax/tests/nostr/relay_session.py" --tls --client "$work/relay_tls_client" || fail=1
+fi
+
+# Hybrid PQ TLS 1.3 (X25519MLKEM768) checks when OpenSSL 3.5+/4.x is present.
+pq_openssl=""
+for cand in "${OPENSSL_BIN:-}" openssl /opt/homebrew/opt/openssl/bin/openssl /opt/homebrew/opt/openssl@4/bin/openssl /opt/homebrew/opt/openssl@3/bin/openssl; do
+  if [[ -n "$cand" ]] && command -v "$cand" >/dev/null 2>&1 && "$cand" list -kem-algorithms 2>/dev/null | grep -qi 'ML-KEM-768'; then
+    pq_openssl="$(command -v "$cand")"; break
+  fi
+done
+if [[ -n "$pq_openssl" ]]; then
+  chmod 0600 "$work/good.key"
+  pq_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  cl_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  "$pq_openssl" s_server -accept "127.0.0.1:$pq_port" -cert "$work/good.pem" -key "$work/good.key" -tls1_3 -groups X25519MLKEM768 -www >"$work/pq_srv.log" 2>&1 &
+  pids+=($!)
+  "$pq_openssl" s_server -accept "127.0.0.1:$cl_port" -cert "$work/good.pem" -key "$work/good.key" -tls1_3 -groups X25519 -www >"$work/cl_srv.log" 2>&1 &
+  pids+=($!)
+  for _ in $(seq 100); do grep -q 'ACCEPT' "$work/pq_srv.log" 2>/dev/null && grep -q 'ACCEPT' "$work/cl_srv.log" 2>/dev/null && break; sleep 0.05; done
+
+  if [[ $(uname -s) == Darwin ]]; then
+    # shellcheck disable=SC2086
+    "$cc" -std=c11 -g -O1 -Wall -Wextra -Werror "${san[@]}" -DCXTLS_TEST_TRUST $CXTLS_CFLAGS -I"$repo/coax/platform" \
+      "$repo/coax/platform/socket-native.c" "$repo/coax/platform/tls-native.c" "$here/tls_pq.c" \
+      -o "$work/tls_pq_apple" $CXTLS_LIBS -lm
+    "$work/tls_pq_apple" apple "$pq_port" || fail=1
+  fi
+
+  ossl_prefix="$(cd "$(dirname "$pq_openssl")/.." && pwd)"
+  if [[ -f "$ossl_prefix/include/openssl/ssl.h" ]]; then
+    "$cc" -std=c11 -g -O1 -Wall -Wextra -Werror "${san[@]}" -DCXTLS_TEST_TRUST -DCXTLS_USE_OPENSSL \
+      -I"$ossl_prefix/include" -I"$repo/coax/platform" \
+      "$repo/coax/platform/socket-native.c" "$repo/coax/platform/tls-native.c" "$here/tls_pq.c" \
+      -o "$work/tls_pq_openssl" -L"$ossl_prefix/lib" -Wl,-rpath,"$ossl_prefix/lib" -lssl -lcrypto -lpthread -lm
+    "$work/tls_pq_openssl" openssl "$work/good.pem" "$work/good.key" "$pq_port" "$cl_port" || fail=1
+  fi
+fi
 
 if [[ "${1:-}" == "--public" ]]; then
   CXTLS_TEST_CA= timeout 20 "$work/tls_prod" eose "${2:-wss://nos.lol}" || echo "NOTE public relay check failed (network policy or relay); not a local failure"

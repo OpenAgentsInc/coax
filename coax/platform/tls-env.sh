@@ -35,7 +35,7 @@ case "$(uname -s)" in
           done
         fi
         if [[ -n "$cxtls_libdir" && -e "$cxtls_libdir/libcrypto.so" && -f "$cxtls_inc/openssl/ssl.h" ]] &&
-           grep -Eqs '^#[[:space:]]*define[[:space:]]+OPENSSL_VERSION_MAJOR[[:space:]]+3([^0-9]|$)' "$cxtls_inc/openssl/opensslv.h"; then
+           grep -Eqs '^#[[:space:]]*define[[:space:]]+OPENSSL_VERSION_MAJOR[[:space:]]+(3|4)([^0-9]|$)' "$cxtls_inc/openssl/opensslv.h"; then
           CXTLS_CFLAGS="${CXTLS_CFLAGS:--I$cxtls_inc}"
           CXTLS_LIBS="${CXTLS_LIBS:--L$cxtls_libdir -lssl -lcrypto}"
         fi

@@ -19,6 +19,9 @@ int64_t cxsock_host_push(int64_t b){(void)b;return 0;}
 int64_t cxtls_host_push(int64_t b){return cxsock_host_push(b);}
 int64_t cxsock_connect(int64_t p,int64_t wait){(void)p;(void)wait;return -1;}
 int64_t cxtls_connect(int64_t p,int64_t wait){return cxsock_connect(p,wait);}
+int64_t cxtls_version(int64_t h){(void)h;return 0x0304;}
+int64_t cxtls_group(int64_t h){(void)h;return 0x11ec;}
+int64_t cxtls_pq_strict(int64_t enable){(void)enable;return 0;}
 int64_t cxsock_now_ms(void){return 0;}
 int64_t cxrand_draw(coax_v_u8 out,int64_t n){(void)out;(void)n;return 0;}
 

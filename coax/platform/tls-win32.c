@@ -12,4 +12,6 @@ int64_t cxtls_flush(int64_t h, int64_t timeout_ms) { (void)h; (void)timeout_ms; 
 int64_t cxtls_read(int64_t h, int64_t timeout_ms) { (void)h; (void)timeout_ms; return CXTLS_UNSUPPORTED; }
 int64_t cxtls_byte(int64_t h, int64_t i) { (void)h; (void)i; return 0; }
 int64_t cxtls_version(int64_t h) { (void)h; return 0; }
+int64_t cxtls_group(int64_t h) { (void)h; return CXTLS_UNSUPPORTED; }
+int64_t cxtls_pq_strict(int64_t enable) { (void)enable; return CXTLS_UNSUPPORTED; }
 int64_t cxtls_close(int64_t h) { (void)h; return 0; }

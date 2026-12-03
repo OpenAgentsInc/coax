@@ -284,6 +284,14 @@ int64_t cxtls_byte(int64_t h, int64_t i) {
 int64_t cxtls_version(int64_t h) {
   cxtls_slot *s = cxtls_get(h); return s ? s->version : CXTLS_ERROR;
 }
+int64_t cxtls_group(int64_t h) {
+  cxtls_slot *s = cxtls_get(h); return s ? CXTLS_GROUP_UNKNOWN : CXTLS_ERROR;
+}
+int64_t cxtls_pq_strict(int64_t enable) {
+  if (enable == 0) return 0;
+  if (enable == 1) return CXTLS_UNSUPPORTED;
+  return CXTLS_ERROR;
+}
 int64_t cxtls_close(int64_t h) {
   cxtls_slot *s = cxtls_get(h); if (!s) return CXTLS_ERROR;
   /* cancel negotiates protocol shutdown, and delivers outstanding completions

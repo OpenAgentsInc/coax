@@ -3527,3 +3527,25 @@ compile needs a job ...; a report a reason, a stored module and the limits",
 `coax/web/api/tests/script_checks.coax` ("a module that is switched off is
 not served", "no new edit names a module that is switched off", "the
 world's published revision stays as it was").
+
+## Native TLS prefers hybrid post-quantum key exchange and never fabricates group telemetry
+
+`coax/platform/tls-native.c` (`OpenAgentsInc/pqc#1`) configures hybrid PQ TLS 1.3
+groups (`X25519MLKEM768:SecP256r1MLKEM768:X25519:prime256v1`) on both client and
+server contexts when linked against OpenSSL 3.5+/4.x, falling back cleanly to
+`X25519:prime256v1:secp384r1` on older OpenSSL 3.x without ML-KEM.
+
+- **Canonical IANA group telemetry (`cxtls_group`, `cxtls_server_group`).**
+  Returns IANA TLS 1.3 `NamedGroup` codepoints (`0x11ec` for `X25519MLKEM768`,
+  `0x11eb` for `SecP256r1MLKEM768`, `0x11ed` for `SecP384r1MLKEM1024`, `0x001d`
+  for `X25519`), or `CXTLS_GROUP_UNKNOWN` (`0`) when the platform backend
+  (Apple `Network.framework`) does not expose negotiated group metadata.
+- **Strict PQ mode (`cxtls_pq_strict(1)`, `cxtls_server_pq_strict(1)`).**
+  Enforces TLS 1.3 minimum and PQ-only groups (`X25519MLKEM768`,
+  `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), rejecting classical fallback with
+  `CXTLS_PQ_REQUIRED` (`-16`); backends that cannot attest the negotiated group
+  return `CXTLS_UNSUPPORTED` (`-7`) rather than silently permitting classical KEX.
+
+Checks: `coax/tests/net/tls.sh` (`coax/tests/net/tls_pq.c` on Apple
+`Network.framework` and OpenSSL 4.x under ASan/UBSan);
+`coax/bin/coax test coax/lib/net/transport.coax --library`.
