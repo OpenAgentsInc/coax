@@ -116,7 +116,8 @@ step() {   # name cmd...: run one step into the log; a failure is listed
 # doesn't match. A host builds it with static GCC for musl from nixpkgs
 # (host-job.sh), so the suites run in that environment there.
 compiler_env=()
-if ! coax/provenance.sh verify "$root" coax/bin/coax coax/bin/provenance-check coax/bin/provenance.record > /dev/null 2>&1 &&
+coax_root="$(cd -P coax && cd .. && pwd -P)"
+if ! coax/provenance.sh verify "$coax_root" coax/bin/coax coax/bin/provenance-check coax/bin/provenance.record > /dev/null 2>&1 &&
    command -v nix > /dev/null; then
   m="$(uname -m)"
   compiler_env=(nix shell nixpkgs#pkgsStatic.stdenv.cc nixpkgs#python3 nixpkgs#gnumake --command
@@ -159,9 +160,9 @@ sizes() {
   awk '$4 >= 98 { print "size " $1 ": " $2 " bytes of " $3 " (" $4 "%)" }' "$out/sizes.txt" >> "$out/warnings.txt"
 }
 # What the web build builds: a branch that changes none of it skips the build.
-web_inputs='^(metaverse/web/|metaverse/engine/|metaverse/worlds/|metaverse/everglade/|metaverse/rules/|coax/web/|coax/lib/|coax/src/|coax/platform/|coax/bootstrap/|psionic/|protocol/)'
+web_inputs='^(metaverse/web/|metaverse/engine/|metaverse/worlds/|metaverse/everglade/|metaverse/rules/|coax/web/|coax/lib/|coax/src/|coax/platform/|coax/bootstrap/|vendor/coax$|psionic/|protocol/)'
 # A change to these rebuilds every module (the compiler, the Wasm toolchain, the build itself).
-web_whole='^(coax/src/|coax/bootstrap/|coax/lib/compiler/|coax/platform/|coax/web/wasm\.sh|coax/web/toolchain\.sh|coax/web/wasm-size\.coax|metaverse/web/build\.sh)'
+web_whole='^(coax/src/|coax/bootstrap/|coax/lib/compiler/|coax/platform/|coax/web/wasm\.sh|coax/web/toolchain\.sh|coax/web/wasm-size\.coax|vendor/coax$|metaverse/web/build\.sh)'
 # The modules a branch touched, from build.sh's wasm.sh lines: a module is
 # touched when the branch changed one of its units' sources (coax deps) or
 # its face. Each runs as build.sh runs it; wasm.sh checks its budget.
@@ -205,7 +206,7 @@ faces() {
 }
 # What the API suite (services/api/test.sh) builds and runs: its C and Coax, the
 # project runner, the Coax library and platform it compiles with, the limits page it compares.
-api_inputs='^(services/api/|services/agent/|coax/lib/|coax/platform/|coax/src/|coax/bootstrap/|metaverse/web/docs/limits/)'
+api_inputs='^(services/api/|services/agent/|coax/lib/|coax/platform/|coax/src/|coax/bootstrap/|vendor/coax$|metaverse/web/docs/limits/)'
 api() { step api services/api/test.sh --part "$1" || status=1; }
 # OpenAgents daemon checks (#13239; host daemon lives in apps/daemon/).
 coder() {

@@ -319,12 +319,18 @@ case "${1:-}" in
     if [[ ! -e "$co/.git" ]]; then
       git -C "$root" worktree prune
       git -C "$root" worktree add -q --detach --no-checkout "$co" "$mref" || exit 1
-      git -C "$co" sparse-checkout set --cone coax/remote || exit 1
+    fi
+    git -C "$co" sparse-checkout set --cone coax/remote vendor/coax || exit 1
+    if [[ -d "$co/coax" && ! -L "$co/coax" ]] && [[ "$(git -C "$co" ls-tree "$mref" coax 2> /dev/null | awk '{print $2}')" == 120000 ]]; then
+      rm -rf "$co/coax"
     fi
     git -C "$co" checkout -q --detach "$mref" || exit 1
+    if [[ -f "$co/.gitmodules" ]]; then
+      git -C "$co" submodule sync --quiet && git -C "$co" submodule update --init --force --quiet vendor/coax || exit 1
+    fi
     keep="OA_REMOTE_STATE OA_REMOTE_DAILY_USD CLOUDSDK_CONFIG OA_PIPELINE_SHARED OA_PIPELINE_NOTIFY OA_AFTER_REVERT OA_AFTER_STANDIN"
     esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<< "$1"; }
-    cmd="cd '$co' || exit 1; if git fetch -q $pl_remote '+refs/heads/$pl_main:$mref'; then git checkout -q --detach '$mref'; fi; exec coax/remote/after.sh --watch"
+    cmd="cd '$co' || exit 1; if git fetch -q $pl_remote '+refs/heads/$pl_main:$mref'; then if [[ -d coax && ! -L coax ]] && [[ \"\$(git ls-tree '$mref' coax 2>/dev/null | awk '{print \$2}')\" == 120000 ]]; then rm -rf coax; fi; git checkout -q --detach '$mref'; if [[ -f .gitmodules ]]; then git submodule sync --quiet && git submodule update --init --force --quiet vendor/coax; fi; fi; exec coax/remote/after.sh --watch"
     if [[ "$(uname -s)" == Linux ]]; then
       # A systemd user service on a Linux host: the same command, restarted a
       # minute after it stops (Restart=always also takes new pipeline scripts),
@@ -1180,7 +1186,7 @@ run_head() {
   elif [[ -n "$ref" && "$head" != "$ref" && ! -f "$dir/status" ]] && due last-fast "$fast_gap"; then
     kind=fast
     # A changed compiler can change any check, so that head gets a full run.
-    if [[ ! -f "$dir/full" ]] && git diff --name-only "$ref" "$head" | grep -E '^coax/(src|bootstrap)/|^coax/(build|provenance)\.sh$|^coax/web/native-check\.c$' > /dev/null; then kind=full; fi
+    if [[ ! -f "$dir/full" ]] && git diff --name-only "$ref" "$head" | grep -E '^coax/(src|bootstrap)/|^coax/(build|provenance)\.sh$|^coax/web/native-check\.c$|^vendor/coax$' > /dev/null; then kind=full; fi
   fi
   if [[ -z "$kind" ]]; then
     # main has not moved since a red run: its failures are still there.
@@ -1230,7 +1236,8 @@ run_head() {
   local compiler=0
   case "$compiler_mode" in
     always) compiler=1 ;;
-    auto) if [[ -z "$base" ]]; then compiler=1
+    auto) if [[ "$(git ls-tree "$head" coax 2> /dev/null | awk '{print $2}')" == 120000 ]]; then compiler=0
+          elif [[ -z "$base" ]]; then compiler=1
           elif git diff --name-only "$base" "$head" | grep -E '^coax/(src|tests|bootstrap|lib/compiler)/' > /dev/null; then compiler=1; fi ;;
   esac
   (( compiler == 0 )) || for (( i = 1; i <= 8; i++ )); do jobs+=("compiler $i/8"); done
@@ -1551,7 +1558,7 @@ if (( watch == 1 )); then
     flaky_prune
     # Under launchd (after.sh install): new pipeline scripts on main are taken
     # by stopping here; launchd starts the watcher again on them.
-    if [[ -n "${OA_AFTER_SUPERVISED:-}" ]] && ! git diff --quiet HEAD "$main_ref" -- coax/remote 2> /dev/null; then
+    if [[ -n "${OA_AFTER_SUPERVISED:-}" ]] && ! git diff --quiet HEAD "$main_ref" -- coax/remote vendor/coax 2> /dev/null; then
       pl_say "after: the pipeline's scripts changed on $pl_main; starting again on them"
       exit 0
     fi

@@ -45,7 +45,12 @@ tool_main :: () -> int #export_c #effects(all) {
   // --check-affected compiles with $COAX when the hook names one (coax/remote/hooks/pre-push picks it).
   if args_has(a[..], "--check-affected") && since.count == 0 { tool_errln("suites: --check-affected needs --since REF"); return 2; }
   if !list_only && !args_has(a[..], "--affected") && !args_has(a[..], "--check-affected") {
-    av0 := [6] string.["coax/provenance.sh", "verify", root, "coax/bin/coax", "coax/bin/provenance-check", "coax/bin/provenance.record"];
+    coax_root := root;
+    cr_buf: [4096] u8;
+    if fs_exists(fs_join(root, "vendor/coax/coax/provenance.sh", cr_buf[..])) {
+      coax_root = su_keep(arena[..], fs_join(root, "vendor/coax", cr_buf[..]));
+    }
+    av0 := [6] string.["coax/provenance.sh", "verify", coax_root, "coax/bin/coax", "coax/bin/provenance-check", "coax/bin/provenance.record"];
     pv := su_run(av0[..], root, big[..]);
     if pv.started != 0 || pv.status != 0 { tool_err("suites: "); tool_err(coax); tool_errln(" was not built from this tree; run coax/build.sh"); return 2; }
   }
@@ -197,7 +202,7 @@ tool_main :: () -> int #export_c #effects(all) {
           found := -1;
           for f: 0..<nf { if files[f] == path { found = f; break; } }
           if found >= 0 { hit[found] = true; any_changed = true; }
-          else if (want_affected && su_web_input(path, faces)) || (!want_affected && su_input(path)) { by_graph = false; }
+          else if path == "vendor/coax" || (want_affected && su_web_input(path, faces)) || (!want_affected && su_input(path)) { by_graph = false; }
         }
       }
       c0 = e + 1;

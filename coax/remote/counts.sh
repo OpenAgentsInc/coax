@@ -27,7 +27,7 @@
 # the growth is not red. A count that falls is the new baseline.
 set -uo pipefail
 export LC_ALL=C
-CN_FILES=(metaverse/everglade/features.coax everglade/features.coax proto/wire-allowlist.txt coax/tools-port.txt metaverse/engine/layer-allowlist.txt metaverse-engine/layer-allowlist.txt contexts.txt services/api/schema.sql ':(glob)services/api/*.c')
+CN_FILES=(metaverse/everglade/features.coax everglade/features.coax proto/wire-allowlist.txt scripts/tools-port.txt coax/tools-port.txt metaverse/engine/layer-allowlist.txt metaverse-engine/layer-allowlist.txt contexts.txt services/api/schema.sql ':(glob)services/api/*.c')
 CN_NAMES="parity-known parity-gaps wire-allowlist tools-port layer-engine-up layer-everglade-up layer-tests layer-context sql-rules-routes"
 cn_show() {   # rev: NAME VALUE lines (a count whose file is missing at REV is left out)
   local r="$1" feat_path="" allow_path=""
@@ -48,11 +48,18 @@ cn_show() {   # rev: NAME VALUE lines (a count whose file is missing at REV is l
     /^CC_TO_MOVE_COUNT :: [0-9]+/ { sub(/^CC_TO_MOVE_COUNT :: /, ""); sub(/;.*/, ""); n = $0; next }
     /^CC_TO_MOVE :: \[[0-9]+\]/ && n == "" { sub(/^CC_TO_MOVE :: \[/, ""); sub(/\].*/, ""); n = $0 }
     END { if (n != "") print "components-to-move " n }'
-  local f n
-  for f in wire-allowlist:proto/wire-allowlist.txt tools-port:coax/tools-port.txt; do
-    git cat-file -e "$r:${f#*:}" 2> /dev/null || continue
-    echo "${f%%:*} $(git show "$r:${f#*:}" | grep -cvE '^[[:space:]]*(#|$)')"
-  done
+  local f n tp_path=""
+  if git cat-file -e "$r:proto/wire-allowlist.txt" 2> /dev/null; then
+    echo "wire-allowlist $(git show "$r:proto/wire-allowlist.txt" | grep -cvE '^[[:space:]]*(#|$)')"
+  fi
+  if git cat-file -e "$r:scripts/tools-port.txt" 2> /dev/null; then
+    tp_path="scripts/tools-port.txt"
+  elif git cat-file -e "$r:coax/tools-port.txt" 2> /dev/null; then
+    tp_path="coax/tools-port.txt"
+  fi
+  if [[ -n "$tp_path" ]]; then
+    echo "tools-port $(git show "$r:$tp_path" | grep -cvE '^[[:space:]]*(#|$)')"
+  fi
   if git cat-file -e "$r:metaverse/engine/layer-allowlist.txt" 2> /dev/null; then
     allow_path="metaverse/engine/layer-allowlist.txt"
   elif git cat-file -e "$r:metaverse-engine/layer-allowlist.txt" 2> /dev/null; then

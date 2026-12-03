@@ -131,8 +131,29 @@ fi
   if [[ ! -d "$tree/.git" && ! -f "$tree/.git" ]]; then
     git worktree add -q --detach "$tree" "$commit" || exit 1
   fi
+  if [[ -d "$tree/coax" && ! -L "$tree/coax" ]] && [[ "$(git -C "$tree" ls-tree "$commit" coax 2> /dev/null | awk '{print $2}')" == 120000 ]]; then
+    rm -rf "$tree/coax"
+  fi
+  if [[ -e "$tree/vendor/coax/.git" ]] && ! git -C "$tree" cat-file -e "$commit:.gitmodules" 2> /dev/null; then
+    rm -rf "$tree/vendor/coax"
+  fi
   git -C "$tree" checkout -q --detach -f "$commit" || exit 1
   git -C "$tree" clean -qfd || exit 1
+  if [[ -f "$tree/.gitmodules" ]]; then
+    sub_sha="$(git -C "$tree" ls-tree "$commit" vendor/coax 2> /dev/null | awk '{print $3}')"
+    sub_mirror=~/oa/.oa-submodules/coax.git
+    if [[ -n "$sub_sha" ]]; then
+      if [[ ! -d "$sub_mirror" ]]; then
+        mkdir -p ~/oa/.oa-submodules
+        git clone --bare -q https://github.com/OpenAgentsInc/coax.git "$sub_mirror" || exit 1
+      elif ! git -C "$sub_mirror" cat-file -e "$sub_sha^{commit}" 2> /dev/null; then
+        git -C "$sub_mirror" fetch -q origin "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*" || exit 1
+      fi
+      git -C "$tree" submodule sync --quiet || exit 1
+      git -C "$tree" submodule update --init --force --quiet --reference "$sub_mirror" vendor/coax ||
+        git -C "$tree" submodule update --init --force --quiet vendor/coax || exit 1
+    fi
+  fi
   # clean -d keeps ignored files, and a build in this slot leaves the project pages' table
   # (projects/baked.coax, written by `openagents project bake` from that build's commit). A
   # later job's suites would load it as if it were this commit's: project-frames.coax failed
@@ -149,6 +170,7 @@ rm -rf "$in"
 # The compiler: coax/build.sh installs the published Linux build for this
 # tree's compiler sources (or bootstraps one), once per source fingerprint.
 cd "$tree" || infra "no tree"
+coax_root="$(cd -P coax && cd .. && pwd -P)" || infra "no coax tree"
 compiler_line=""
 # The Linux release toolchain (publish-host.sh): static GCC for musl from
 # nixpkgs. The fingerprint names the toolchain too, so it is taken in it.
@@ -162,7 +184,7 @@ toolchain=(nix shell nixpkgs#pkgsStatic.stdenv.cc nixpkgs#python3 nixpkgs#gnumak
 # commit (2026-11-11: five false culprits, main-green set back 3 hours, #13255).
 slot_compiler_ok() {
   [[ -x coax/bin/coax && "$(cat ~/slots/$slot/compiler 2> /dev/null)" == "$fingerprint" ]] || return 1
-  "${toolchain[@]}" coax/provenance.sh verify "$tree" coax/bin/coax coax/bin/provenance-check coax/bin/provenance.record > /dev/null 2>&1
+  "${toolchain[@]}" coax/provenance.sh verify "$coax_root" coax/bin/coax coax/bin/provenance-check coax/bin/provenance.record > /dev/null 2>&1
 }
 # The slot's last check, kept (#13645): published.sh name and provenance.sh
 # verify hash every compiler input one process a file, inside nix shell, about
@@ -176,11 +198,11 @@ compiler_memo() {
   local files=(coax/build.sh coax/bootstrap-build.sh coax/bootstrap-mutation-shards.sh coax/mutation-gate.sh coax/check-proto-cap.sh
                coax/provenance.sh coax/provenance-bridge.c coax/release.coax coax/release-model.coax coax/changelog.coax
                coax/changelog-model.coax coax/changelog-bridge.c coax/lib/crypto/sha256-kernel.coax scripts/coax-release.sh)
-  [[ -z "$(git ls-files -o -- "${dirs[@]}" "${files[@]}" 2> /dev/null | head -1)" ]] || return 1
-  git diff --quiet HEAD -- "${dirs[@]}" "${files[@]}" 2> /dev/null || return 1
+  [[ -z "$(git -C "$coax_root" ls-files -o -- "${dirs[@]}" "${files[@]}" 2> /dev/null | head -1)" ]] || return 1
+  git -C "$coax_root" diff --quiet HEAD -- "${dirs[@]}" "${files[@]}" 2> /dev/null || return 1
   { echo coax-remote-compiler-memo-1
-    git rev-parse "${dirs[@]/#/HEAD:}" || return 1
-    git ls-tree HEAD -- "${files[@]}" || return 1
+    git -C "$coax_root" rev-parse "${dirs[@]/#/HEAD:}" || return 1
+    git -C "$coax_root" ls-tree HEAD -- "${files[@]}" || return 1
     echo "$pin"; printf '%s\n' "${toolchain[@]}"
     for v in COAX_LDFLAGS COAX_HOST_TARGET SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET DEVELOPER_DIR CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH; do printf '%s=%s\n' "$v" "${!v-}"; done
     cat ~/slots/$slot/compiler 2> /dev/null
@@ -196,14 +218,14 @@ if [[ -n "$memo" && "$(cat "$memo_file" 2> /dev/null)" == "$memo" ]]; then
   compiler_line="compiler as the slot's last job"
 else
 rm -f "$memo_file"
-fingerprint="$(coax/published.sh name "$tree" 2> /dev/null || echo unknown)"
+fingerprint="$(coax/published.sh name "$coax_root" 2> /dev/null || echo unknown)"
 if ! slot_compiler_ok; then
   # A compiler another host built for these sources (#13119): build.sh's
   # cache entry (~/.cache/coax-release/FINGERPRINT), from the shared bucket
   # under compiler/ARCH/FINGERPRINT.tar.gz. build.sh verifies it against this
   # tree's fingerprint and its record before installing it, else bootstraps.
   release_cache="${COAX_RELEASE_CACHE:-$HOME/.cache/coax-release}"
-  release_key="$("${toolchain[@]}" coax/provenance.sh fingerprint "$tree" 2> /dev/null || true)"
+  release_key="$("${toolchain[@]}" coax/provenance.sh fingerprint "$coax_root" 2> /dev/null || true)"
   compiler_object="compiler/$(uname -m)/$release_key.tar.gz"
   tool="${COAX_SHARED_CACHE_TOOL:-}"
   fetched=0 compiler_began=$(date +%s)
@@ -274,7 +296,7 @@ cache_line=""
 # The files the command wrote or changed come back: everything newer than the
 # marker, except Git's, the compiler's and node_modules.
 cd "$tree" || infra "no tree"
-find . \( -path ./.git -o -path ./coax/bin -o -name node_modules \) -prune -o -type f -newer "$marker" -print0 > "$tmp/files"
+find . \( -path ./.git -o -path ./vendor/coax -o -path ./coax/bin -o -name node_modules \) -prune -o -type f -newer "$marker" -print0 > "$tmp/files"
 tar --null -cf "$tmp/files.tar" -T "$tmp/files" 2> /dev/null
 echo "$status" > "$tmp/status"
 printf 'slot=%s setup=%s run=%s files=%s%s\n' "$slot" "$((ready - began))" "$((ended - ready))" "$(tr -cd '\0' < "$tmp/files" | wc -c)" "$cache_line" > "$tmp/times"
