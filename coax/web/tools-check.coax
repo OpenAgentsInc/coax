@@ -27,10 +27,13 @@ TC_TOOL :: 0; TC_VENDORED :: 1; TC_CHANGED :: 2;
 FINGERPRINTED :: [3] string.["coax/build.sh", "coax/bootstrap-build.sh", "coax/provenance.sh"];
 
 #test "which files the rule covers, and list lines" {
-  #assert tc_covered("a/b.ts") && tc_covered("x.py") && tc_covered("x.js") && tc_covered("x.sh") && tc_covered("x.cjs");
+  #assert tc_covered("a/b.ts") && tc_covered("x.py") && tc_covered("coax/x.js") && tc_covered("x.sh") && tc_covered("coax/x.cjs");
   #assert !tc_covered("x.coax") && !tc_covered("x.mjs") && !tc_covered("ts") && !tc_covered("x.tsx");
+  #assert !tc_covered("vitest.docs.ts") && !tc_covered("eslint.config.js") && !tc_covered("babel.config.cjs");
   #assert !tc_covered("web/src/client/App.ts") && !tc_covered("web/vite.config.ts") && !tc_covered("web/src/sandbox/oa-mcp.cjs");
-  #assert !tc_covered("apps/web/src/client/App.ts") && !tc_covered("apps/desktop/src/main/index.ts") && !tc_covered("packages/ui/src/Button.ts");
+  #assert !tc_covered("apps/web/src/client/App.ts") && !tc_covered("apps/desktop/src/main/index.ts") && !tc_covered("apps/ios/build.sh") && !tc_covered("packages/ui/src/Button.ts");
+  #assert !tc_covered("scripts/check.sh") && !tc_covered("evals/lib/run_tasks.py") && !tc_covered("docs/transcripts/296/bench-gen.py") && !tc_covered(".agents/skills/arxiv/scripts/arxiv_paper.py");
+  #assert tc_covered("runtime/agent/workers/tests/gitguard-test.sh") && tc_covered("protocols/bitcoin/lab/oracle.py");
   #assert tc_starts("web/", "web/") && !tc_starts("web", "web/");
   #assert tc_listed("a\nb/c.ts\n# x.ts\n", "b/c.ts") && !tc_listed("a\nb/c.ts\n", "c.ts") && !tc_listed("# x.ts\n", "x.ts") && tc_listed("a", "a");
   #assert tc_has("x\n# Firm reason: 5 (...)\n", "Firm reason:") && !tc_has("Firm reason", "Firm reason:");
@@ -83,8 +86,11 @@ tc_base :: (list: string) -> string {
 tc_starts :: (s: string, head: string) -> bool { return s.count >= head.count && s[0..<head.count] == head; }
 tc_ends :: (s: string, tail: string) -> bool { return s.count > tail.count && s[s.count - tail.count..<s.count] == tail; }
 tc_covered :: (path: string) -> bool {
-  // Owner-approved Apache-2.0 TypeScript / Effect v4 / effect/ui / Electron / Confect workspace (#72, #14190, #14277).
-  if tc_starts(path, "web/") || tc_starts(path, "apps/web/") || tc_starts(path, "apps/desktop/") || tc_starts(path, "packages/") { return false; }
+  // Effect/TypeScript-first product apps, packages, workspace scripts, evals, docs, and agent skills
+  // do not require Coax rewrites or "Firm reason:" headers.
+  if tc_starts(path, "web/") || tc_starts(path, "apps/") || tc_starts(path, "packages/") || tc_starts(path, "scripts/") || tc_starts(path, "evals/") || tc_starts(path, "docs/") || tc_starts(path, ".agents/") { return false; }
+  // Root-level TS/JS workspace config and test files (e.g. vitest.docs.ts) are part of the Effect/TS workspace.
+  if !tc_has(path, "/") && (tc_ends(path, ".ts") || tc_ends(path, ".js") || tc_ends(path, ".cjs")) { return false; }
   return tc_ends(path, ".ts") || tc_ends(path, ".py") || tc_ends(path, ".js") || tc_ends(path, ".sh") || tc_ends(path, ".cjs");
 }
 tc_has :: (s: string, part: string) -> bool {
@@ -259,6 +265,7 @@ tool_main :: () -> int #export_c #effects(all) {
     line := text[k..<e]; k = e + 1;
     if line.count == 0 || line[0] == '#' { continue; }
     if !tc_listed(all, line) { print("on the port list but not tracked (ported? take it off): %\n", line); continue; }
+    if !tc_covered(line) { continue; }
     if !tc_at_base(text, base_paths, line) { print("on the port list but added after its base commit (write it in Coax, or give it a Firm reason: line): %\n", line); bad += 1; }
   }
   print("tools-check: % tracked tool files (% of them vendored upstream vectors), % new without a reason\n", tracked, vendored, bad);

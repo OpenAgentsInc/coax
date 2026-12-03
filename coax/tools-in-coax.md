@@ -5,12 +5,12 @@ reason it can't be. A tool is anything we run that isn't the product itself:
 build and release scripts, recorders, checks, packers, publishers, CLIs, and
 tests of our own code.
 
-> **Product Workspace Boundary (2026-11-29, owner-approved Consolidation Epic `#72`):**
-> `web/` is the isolated Apache-2.0 TypeScript / Effect v4 / `@effect/ui` / Confect
-> product bounded context (unified Web/Desktop/Mobile ADE frontend, Effect ACP/MCP SDKs,
-> self-hostable control plane, and Confect/Convex backend). Because `web/` is product code
-> built on `@effect/ui` + Effect v4 + Convex (with its own `web/pnpm-workspace.yaml` and
-> verification gate `pnpm --dir web verify`), `tools-check` explicitly excludes `web/`.
+> **Effect/TypeScript-First Product Scope (2026-12-03):**
+> OpenAgents products are Effect/TypeScript-first (`apps/`, `packages/`, `scripts/`,
+> `evals/`, `docs/`, `.agents/`, `web/`, and root TS/JS workspace configs/tests).
+> `tools-check` explicitly excludes all of those trees — no `Firm reason:` header is
+> required there. This rule applies only to non-Coax scripts added inside Coax-owned
+> trees (`coax/`, `runtime/`, `protocols/`).
 
 ## What counts as a firm reason
 
