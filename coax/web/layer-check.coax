@@ -483,7 +483,7 @@ lc_context_allows :: (m: LcCtxMap, a: int, b: int) -> bool {
 lc_rule :: (from: string, to: string) -> int {
   if (lc_starts(from, "metaverse/engine/") || lc_starts(from, "metaverse/rules/")) && (lc_starts(to, "metaverse/worlds/") || lc_starts(to, "metaverse/web/") || lc_starts(to, "verse/") || lc_starts(to, "apps/") || lc_starts(to, "metaverse/everglade/") || lc_starts(to, "coax/web/")) { return LC_UP_ENGINE; }
   if lc_starts(from, "metaverse/everglade/") && (lc_starts(to, "apps/") || lc_starts(to, "metaverse/web/")) { return LC_UP_EVERGLADE; }
-  if (lc_starts(from, "metaverse/engine/") || lc_starts(from, "metaverse/rules/") || lc_starts(from, "metaverse/everglade/") || lc_starts(from, "services/api/") || lc_starts(from, "metaverse/room/") || lc_starts(from, "pay/")) && (lc_in_tests(to) || lc_checks_file(to)) { return LC_TESTS; }
+  if (lc_starts(from, "metaverse/engine/") || lc_starts(from, "metaverse/rules/") || lc_starts(from, "metaverse/everglade/") || lc_starts(from, "services/api/") || lc_starts(from, "metaverse/room/") || lc_starts(from, "pay/") || lc_starts(from, "coax-libs/pay/")) && (lc_in_tests(to) || lc_checks_file(to)) { return LC_TESTS; }
   return 0;
 }
 // Including contexts.txt: fixed rules take precedence; otherwise cross-context disallowed loads return LC_CONTEXT.
@@ -633,7 +633,7 @@ lc_judge_with_contexts :: (loads: string, tools: string, allow: string, ctxs: Lc
     if !l.ok { continue; }
     if l.from != last {
       last = l.from;
-      in_fixed := lc_starts(l.from, "metaverse/engine/") || lc_starts(l.from, "metaverse/rules/") || lc_starts(l.from, "metaverse/everglade/") || lc_starts(l.from, "services/api/") || lc_starts(l.from, "metaverse/room/") || lc_starts(l.from, "pay/");
+      in_fixed := lc_starts(l.from, "metaverse/engine/") || lc_starts(l.from, "metaverse/rules/") || lc_starts(l.from, "metaverse/everglade/") || lc_starts(l.from, "services/api/") || lc_starts(l.from, "metaverse/room/") || lc_starts(l.from, "pay/") || lc_starts(l.from, "coax-libs/pay/");
       last_judged = in_fixed || (ctxs.n > 0 && lc_context_of(ctxs, l.from) >= 0);
       last_support = ifx last_judged then lc_support(l.from, tools) else false;
     }
@@ -1206,7 +1206,7 @@ LC_T_ALLOW :: "# seed\nengine-up metaverse/engine/net/latency.coax -> metaverse/
   #assert lc_rule("metaverse/engine/ui/draw.coax", "metaverse/worlds/hud/frame.coax") == LC_UP_ENGINE && lc_rule("metaverse/engine/a.coax", "metaverse/everglade/zone.coax") == LC_UP_ENGINE && lc_rule("metaverse/engine/a.coax", "coax/web/wasm-chrome.coax") == LC_UP_ENGINE;
   #assert lc_rule("metaverse/engine/a.coax", "coax/lib/json/json.coax") == 0 && lc_rule("metaverse/engine/a.coax", "psionic/lib/a.coax") == 0 && lc_rule("metaverse/engine/a.coax", "metaverse/engine/b.coax") == 0;
   #assert lc_rule("metaverse/everglade/zone.coax", "metaverse/web/hud.coax") == LC_UP_EVERGLADE && lc_rule("metaverse/everglade/zone.coax", "metaverse/everglade/a.coax") == 0 && lc_rule("metaverse/everglade/zone.coax", "metaverse/engine/a.coax") == 0;
-  #assert lc_rule("metaverse/engine/move/walk.coax", "metaverse/engine/tests/walk-fixture.coax") == LC_TESTS && lc_rule("metaverse/everglade/a.coax", "coax/lib/tests/x.coax") == LC_TESTS && lc_rule("services/api/a.coax", "services/api/tests/x.coax") == LC_TESTS && lc_rule("metaverse/room/a.coax", "metaverse/room/tests/x.coax") == LC_TESTS && lc_rule("pay/a.coax", "coax/tests/x.coax") == LC_TESTS && lc_rule("pay/a.coax", "coax/lib/x.coax") == 0;
+  #assert lc_rule("metaverse/engine/move/walk.coax", "metaverse/engine/tests/walk-fixture.coax") == LC_TESTS && lc_rule("metaverse/everglade/a.coax", "coax/lib/tests/x.coax") == LC_TESTS && lc_rule("services/api/a.coax", "services/api/tests/x.coax") == LC_TESTS && lc_rule("metaverse/room/a.coax", "metaverse/room/tests/x.coax") == LC_TESTS && lc_rule("pay/a.coax", "coax/tests/x.coax") == LC_TESTS && lc_rule("pay/a.coax", "coax/lib/x.coax") == 0 && lc_rule("coax-libs/pay/a.coax", "coax/tests/x.coax") == LC_TESTS && lc_rule("coax-libs/pay/a.coax", "coax/lib/x.coax") == 0;
   // the other trees are not judged here
   #assert lc_rule("metaverse/rules/srd/a-probes.coax", "metaverse/worlds/experimental-hostiles.coax") == LC_UP_ENGINE && lc_rule("metaverse/rules/srd/a.coax", "metaverse/engine/tests/x.coax") == LC_TESTS && lc_rule("metaverse/rules/srd/a.coax", "metaverse/engine/core/math.coax") == 0;
   #assert lc_rule("metaverse/worlds/a.coax", "apps/b.coax") == 0 && lc_rule("coax/lib/a.coax", "coax/lib/tests/b.coax") == 0;
