@@ -208,13 +208,13 @@ faces() {
 # What the API suite (services/api/test.sh) builds and runs: its C and Coax, the
 # project runner, the Coax library and platform it compiles with, the limits page it compares.
 api_inputs='^(services/api/|services/agent/|coax/lib/|coax/platform/|coax/src/|coax/bootstrap/|vendor/coax$|metaverse/web/docs/limits/)'
-api() { step api services/api/test.sh --part "$1" || status=1; }
+api() { [[ -x services/api/test.sh ]] || return 0; step api services/api/test.sh --part "$1" || status=1; }
 # OpenAgents daemon checks (#13239; host daemon lives in apps/daemon/).
 coder() {
-  step daemon-checks coax/bin/coax test apps/daemon/host.coax --library || status=1
+  step daemon-checks "$coax_dir/bin/coax" test apps/daemon/host.coax --library || status=1
 }
 coder_touched() {   # whether the change since $arg reaches daemon or Coax agent runtime/workers
-  grep -Eq '^(apps/daemon/|coax-libs/agent/(core|runtime|workers|knowledge)/)' "$out/changed" && return 0
+  grep -Eq '^(apps/daemon/|(coax-libs|runtime)/agent/(core|runtime|workers|knowledge)/)' "$out/changed" && return 0
   affected_files || return 0
   grep -qxF apps/daemon/host.coax "$out/affected"
 }
@@ -340,7 +340,7 @@ migrations() {   # [BASE]
   step migration-schema coax/web/tool.sh services/api/migration-check.coax --schema || status=1
 }
 # build.sh stops on it before any module, and no module job runs build.sh.
-visuals() { step check-visuals coax/web/check-visuals.sh metaverse/web || status=1; }
+visuals() { [[ -d metaverse/web ]] || return 0; step check-visuals "$coax_dir/web/check-visuals.sh" metaverse/web || status=1; }
 # The other committed files the web build writes (#13117): each realm's page
 # from realms.json, and the changelog page from coax/CHANGELOG.md.
 generated() {
@@ -435,6 +435,7 @@ cards() { step realm-cards bun coax/web/og.ts --cards metaverse/web || status=1;
 # pinned docs/dnd/encounter-ttk.md, failing on a row moved more than its share (the log names each);
 # with PROD, Everglade II's pair against production's (e2_gate)
 room() {
+  [[ -x metaverse/room/build.sh ]] || return 0
   step room-build metaverse/room/build.sh || { status=1; return; }
   step room-webtransport metaverse/room/wt-check.sh 9441 || status=1
   step encounter-ttk coax/web/tool.sh metaverse/room/encounter-sim.coax --check docs/dnd/encounter-ttk.md || status=1
@@ -694,8 +695,9 @@ run() {   # mode arg: one check
       # A unit that failed ("== UNIT: FAILED (N) in S s") or run.sh's own note
       # ("FAIL UNIT: why"); a unit's inner "FAIL some case" lines name no unit.
       sed -nE 's/^== ([^ :]+): FAILED .*/compiler \1/p; s/^FAIL ([^ :]+): .*/compiler \1/p' "$log" | sort -u >> "$out/failed" ;;
-    wasm) step wasm env COAXIAL_MODE=release metaverse/web/build.sh || status=1 ;;
+    wasm) [[ -x metaverse/web/build.sh ]] || return 0; step wasm env COAXIAL_MODE=release metaverse/web/build.sh || status=1 ;;
     modules)
+      [[ -x metaverse/web/build.sh ]] || return 0
       module_cmds | awk -v p="$arg" 'BEGIN { split(p, f, "/") } (NR - 1) % f[2] == f[1] - 1' > "$out/modules"
       step modules build_modules || status=1
       cat "$out"/module-*.log >> "$log" 2> /dev/null ;;

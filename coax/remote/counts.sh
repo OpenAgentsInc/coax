@@ -11,7 +11,7 @@
 #
 # The counts: parity-known and parity-gaps (metaverse/everglade/features.coax EF_KNOWN and
 # EF_GAPS), components-to-move (coax/web/components-check.coax CC_TO_MOVE),
-# wire-allowlist (the lines of proto/wire-allowlist.txt), tools-port (the lines of
+# wire-allowlist (the lines of proto/wire-allowlist.txt protocols/proto/wire-allowlist.txt), tools-port (the lines of
 # coax/tools-port.txt), layer-RULE (metaverse/engine/layer-allowlist.txt's lines per rule)
 # and sql-rules-routes (services/api/*.c calling plpgsql functions in schema.sql, directly or
 # through sql functions that call them).
@@ -49,7 +49,9 @@ cn_show() {   # rev: NAME VALUE lines (a count whose file is missing at REV is l
     /^CC_TO_MOVE :: \[[0-9]+\]/ && n == "" { sub(/^CC_TO_MOVE :: \[/, ""); sub(/\].*/, ""); n = $0 }
     END { if (n != "") print "components-to-move " n }'
   local f n tp_path=""
-  if git cat-file -e "$r:proto/wire-allowlist.txt" 2> /dev/null; then
+  if git cat-file -e "$r:protocols/proto/wire-allowlist.txt" 2> /dev/null; then
+    echo "wire-allowlist $(git show "$r:protocols/proto/wire-allowlist.txt" | grep -cvE '^[[:space:]]*(#|$)')"
+  elif git cat-file -e "$r:proto/wire-allowlist.txt" 2> /dev/null; then
     echo "wire-allowlist $(git show "$r:proto/wire-allowlist.txt" | grep -cvE '^[[:space:]]*(#|$)')"
   fi
   if git cat-file -e "$r:scripts/tools-port.txt" 2> /dev/null; then
