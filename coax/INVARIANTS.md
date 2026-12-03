@@ -3570,3 +3570,20 @@ and `coax/lib/crypto/pqc_envelope.coax` (`OpenAgentsInc/coax#1`, `#authority;`) 
 
 Checks: `coax/tests/crypto/pqc_phase2.sh` (native `coax test`, 1,240+ OpenSSL 4.x
 ASan/UBSan differential & malformed-input checks, and `wasm32` execution).
+
+## FIPS 204 ML-DSA uses caller-owned workspaces, context domain separation and strict hint/norm checks
+
+`coax/lib/crypto/ml_dsa.coax` (`OpenAgentsInc/coax#2`, `#authority;`) implements
+`ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87`:
+
+- **Division-free arithmetic.** Uses 3-step Solinas reduction mod `2^23 - 2^13 + 1`
+  and exact shift-multiply `Decompose`, avoiding secret-dependent division instructions.
+- **Caller-owned `MlDsaWork` workspace.** Keeps ~96 KiB of polynomial matrices off
+  `wasm32` / native call stacks and wipes secret vectors via `defer mldsa_work_wipe`.
+- **Context-string domain separation & strict verification.** Prepends
+  `0x00 || len(ctx) || ctx` (refusing `len(ctx) > 255`), supports both deterministic
+  and hedged signing, and rejects `||z||_inf >= gamma1 - beta`, unsorted/out-of-range
+  `HintBitUnpack` indices, and nonzero hint padding bytes.
+
+Checks: `coax/tests/crypto/pqc_phase3.sh` (native `coax test`, OpenSSL 4.x
+`ML-DSA-65`/`ML-DSA-87` ASan/UBSan differential & negative checks, and `wasm32` execution).

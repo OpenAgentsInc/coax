@@ -1,0 +1,960 @@
+// NIST FIPS 204: Module-Lattice-Based Digital Signature Standard
+// (ML-DSA-44, ML-DSA-65 and ML-DSA-87).
+//
+// Ring R_q = Z_8380417[X] / (X^256 + 1), 8-layer NTT/INTT, division-free
+// 3-step Solinas reduction mod (2^23 - 2^13 + 1) and exact shift-multiply
+// Decompose, caller-owned MlDsaWork workspace (safe for wasm32 stacks),
+// context-string domain separation (`0x00 || len(ctx) || ctx || M`),
+// deterministic and hedged signing, strict HintBitUnpack / infinity-norm
+// verification, and `value_barrier` + `defer secure_zero` erasure.
+#load "bytes.coax";
+#load "sha3.coax";
+#authority;
+
+MLDSA_N :: 256;
+MLDSA_Q :: cast(u32) 8380417;
+MLDSA_Q64 :: cast(u64) 8380417;
+MLDSA_D :: 13;
+MLDSA_SEED_BYTES :: 32;
+MLDSA_RND_BYTES :: 32;
+MLDSA_MU_BYTES :: 64;
+MLDSA_TR_BYTES :: 64;
+MLDSA_INTT_SCALE :: cast(u32) 8347681;   // 256^-1 mod 8380417
+
+MLDSA44_PK_BYTES :: 1312;
+MLDSA44_SK_BYTES :: 2560;
+MLDSA44_SIG_BYTES :: 2420;
+
+MLDSA65_PK_BYTES :: 1952;
+MLDSA65_SK_BYTES :: 4032;
+MLDSA65_SIG_BYTES :: 3309;
+
+MLDSA87_PK_BYTES :: 2592;
+MLDSA87_SK_BYTES :: 4896;
+MLDSA87_SIG_BYTES :: 4627;
+
+// Exact u64 multipliers for floor(r / alpha) with shift 44 on 0 <= r < q.
+MLDSA_DIV_190464 :: cast(u64) 92364889;
+MLDSA_DIV_523776 :: cast(u64) 33587233;
+
+MlDsaPoly :: struct { c: [256] u32; }
+MlDsaSPoly :: struct { c: [256] s32; }
+
+// Caller-owned workspace (~96 KiB) keeping polynomial matrices off small wasm32 stacks.
+MlDsaWork :: struct {
+  a_hat: [64] MlDsaPoly;     // up to 8 x 8
+  s1_hat: [7] MlDsaPoly;
+  s2_hat: [8] MlDsaPoly;
+  t0_hat: [8] MlDsaPoly;
+  t1: [8] MlDsaPoly;
+  y: [7] MlDsaSPoly;
+  y_hat: [7] MlDsaPoly;
+  w: [8] MlDsaPoly;
+  z: [7] MlDsaSPoly;
+  h: [8] MlDsaPoly;
+  buf: [768] u8;
+}
+
+// 1753^{BitRev_8(m)} mod 8380417 for m = 0..255 (FIPS 204 Appendix B).
+MLDSA_ZETAS :: [256] u32.[
+  1, 4808194, 3765607, 3761513, 5178923, 5496691, 5234739, 5178987,
+  7778734, 3542485, 2682288, 2129892, 3764867, 7375178, 557458, 7159240,
+  5010068, 4317364, 2663378, 6705802, 4855975, 7946292, 676590, 7044481,
+  5152541, 1714295, 2453983, 1460718, 7737789, 4795319, 2815639, 2283733,
+  3602218, 3182878, 2740543, 4793971, 5269599, 2101410, 3704823, 1159875,
+  394148, 928749, 1095468, 4874037, 2071829, 4361428, 3241972, 2156050,
+  3415069, 1759347, 7562881, 4805951, 3756790, 6444618, 6663429, 4430364,
+  5483103, 3192354, 556856, 3870317, 2917338, 1853806, 3345963, 1858416,
+  3073009, 1277625, 5744944, 3852015, 4183372, 5157610, 5258977, 8106357,
+  2508980, 2028118, 1937570, 4564692, 2811291, 5396636, 7270901, 4158088,
+  1528066, 482649, 1148858, 5418153, 7814814, 169688, 2462444, 5046034,
+  4213992, 4892034, 1987814, 5183169, 1736313, 235407, 5130263, 3258457,
+  5801164, 1787943, 5989328, 6125690, 3482206, 4197502, 7080401, 6018354,
+  7062739, 2461387, 3035980, 621164, 3901472, 7153756, 2925816, 3374250,
+  1356448, 5604662, 2683270, 5601629, 4912752, 2312838, 7727142, 7921254,
+  348812, 8052569, 1011223, 6026202, 4561790, 6458164, 6143691, 1744507,
+  1753, 6444997, 5720892, 6924527, 2660408, 6600190, 8321269, 2772600,
+  1182243, 87208, 636927, 4415111, 4423672, 6084020, 5095502, 4663471,
+  8352605, 822541, 1009365, 5926272, 6400920, 1596822, 4423473, 4620952,
+  6695264, 4969849, 2678278, 4611469, 4829411, 635956, 8129971, 5925040,
+  4234153, 6607829, 2192938, 6653329, 2387513, 4768667, 8111961, 5199961,
+  3747250, 2296099, 1239911, 4541938, 3195676, 2642980, 1254190, 8368000,
+  2998219, 141835, 8291116, 2513018, 7025525, 613238, 7070156, 6161950,
+  7921677, 6458423, 4040196, 4908348, 2039144, 6500539, 7561656, 6201452,
+  6757063, 2105286, 6006015, 6346610, 586241, 7200804, 527981, 5637006,
+  6903432, 1994046, 2491325, 6987258, 507927, 7192532, 7655613, 6545891,
+  5346675, 8041997, 2647994, 3009748, 5767564, 4148469, 749577, 4357667,
+  3980599, 2569011, 6764887, 1723229, 1665318, 2028038, 1163598, 5011144,
+  3994671, 8368538, 7009900, 3020393, 3363542, 214880, 545376, 7609976,
+  3105558, 7277073, 508145, 7826699, 860144, 3430436, 140244, 6866265,
+  6195333, 3123762, 2358373, 6187330, 5365997, 6663603, 2926054, 7987710,
+  8077412, 3531229, 4405932, 4606686, 1900052, 7598542, 1054478, 7648983
+];
+
+#test "Solinas mod 8380417, 8-layer NTT/INTT, Power2Round, Decompose and UseHint invariants" #steps 300000000 {
+  spots := [9] u64.[0, 1, 8380416, 8380417, 8380418, 16760833, 16760834, 70231389093889, 561851112751112];
+  for x: spots { #assert cast(u64) mldsa_mod_q(x) == x % 8380417; }
+
+  // Schoolbook negacyclic multiplication vs 8-layer NTT/INTT
+  a: MlDsaPoly; b: MlDsaPoly; school: MlDsaPoly;
+  for i: 0..<256 {
+    a.c[i] = cast(u32) ((i * 9719 + 41) % 8380417);
+    b.c[i] = cast(u32) ((i * 31337 + 1009) % 8380417);
+  }
+  for i: 0..<256 {
+    acc: u64 = 0;
+    for j: 0..<256 {
+      prod := cast(u64) a.c[j] * cast(u64) b.c[(256 + i - j) % 256] % 8380417;
+      if j <= i { acc = (acc + prod) % 8380417; }
+      else { acc = (acc + 8380417 - prod) % 8380417; }
+    }
+    school.c[i] = cast(u32) acc;
+  }
+  ah := mldsa_ntt(a);
+  bh := mldsa_ntt(b);
+  #assert mldsa_poly_eq(mldsa_intt(ah), a);
+  got := mldsa_intt(mldsa_ntt_mul(ah, bh));
+  #assert mldsa_poly_eq(got, school);
+
+  // Power2Round & Decompose exact reconstruction r == (r1 * alpha + r0) mod q
+  samples := [8] u32.[0, 1, 4096, 4097, 95232, 261888, 8380416 - 261888, 8380416];
+  for r: samples {
+    pr := mldsa_power2round(r);
+    #assert pr.r0 > -4096 && pr.r0 <= 4096;
+    rec_p := (cast(s64) pr.r1 * 8192 + cast(s64) pr.r0 + 8380417) % 8380417;
+    #assert rec_p == cast(s64) r;
+
+    for g2: [2] u32.[95232, 261888] {
+      dc := mldsa_decompose(r, g2);
+      #assert dc.r0 >= -cast(s32) g2 && dc.r0 <= cast(s32) g2;
+      rec_d := (cast(s64) dc.r1 * cast(s64) (2 * g2) + cast(s64) dc.r0 + 8380417) % 8380417;
+      #assert rec_d == cast(s64) r;
+    }
+  }
+}
+
+#test "ML-DSA-44, ML-DSA-65 and ML-DSA-87 deterministic + hedged sign/verify, context separation and tamper refusals" #steps 1500000000 {
+  ws: [1] MlDsaWork;
+  seed: [32] u8; rnd: [32] u8; msg := [14] u8.[111, 112, 101, 110, 97, 103, 101, 110, 116, 115, 45, 112, 113, 99];
+  ctx := [7] u8.[114, 101, 108, 101, 97, 115, 101];
+  for i: 0..<32 { seed[i] = cast,trunc(u8) (i * 19 + 5); rnd[i] = cast,trunc(u8) (i * 37 + 11); }
+
+  // ML-DSA-65 deterministic + hedged + context separation + negative tests
+  pk65: [MLDSA65_PK_BYTES] u8; sk65: [MLDSA65_SK_BYTES] u8; sig65: [MLDSA65_SIG_BYTES] u8; sig65_h: [MLDSA65_SIG_BYTES] u8;
+  #assert mldsa65_keygen(ws[..], seed[..], pk65[..], sk65[..]);
+  #assert mldsa65_sign_det(ws[..], sk65[..], msg[..], ctx[..], sig65[..]);
+  #assert mldsa65_verify(ws[..], pk65[..], msg[..], ctx[..], sig65[..]);
+  #assert mldsa65_sign_hedged(ws[..], sk65[..], msg[..], ctx[..], rnd[..], sig65_h[..]);
+  #assert mldsa65_verify(ws[..], pk65[..], msg[..], ctx[..], sig65_h[..]);
+  #assert cb_ct_equal(sig65[..], sig65_h[..]) == 0;
+
+  // Wrong context, empty context, tampered message, tampered sig, or >255-byte context MUST refuse
+  #assert !mldsa65_verify(ws[..], pk65[..], msg[..], ctx[0..<0], sig65[..]);
+  bad_msg := msg; bad_msg[0] ^= 1;
+  #assert !mldsa65_verify(ws[..], pk65[..], bad_msg[..], ctx[..], sig65[..]);
+  bad_sig := sig65; bad_sig[10] ^= 1;
+  #assert !mldsa65_verify(ws[..], pk65[..], msg[..], ctx[..], bad_sig[..]);
+  bad_hint := sig65; bad_hint[MLDSA65_SIG_BYTES - 1] = 200; // > omega=55
+  #assert !mldsa65_verify(ws[..], pk65[..], msg[..], ctx[..], bad_hint[..]);
+  long_ctx: [256] u8;
+  #assert !mldsa65_sign_det(ws[..], sk65[..], msg[..], long_ctx[..], sig65[..]);
+  #assert !mldsa65_verify(ws[..], pk65[..], msg[..], long_ctx[..], sig65[..]);
+
+  // ML-DSA-87 & ML-DSA-44 round-trips (pure, hedged, internal, external-mu)
+  mu64: [64] u8; for i: 0..<64 { mu64[i] = cast,trunc(u8) (i * 13 + 9); }
+  #assert mldsa65_sign_internal(ws[..], sk65[..], msg[..], rnd[..], sig65[..]);
+  #assert mldsa65_verify_internal(ws[..], pk65[..], msg[..], sig65[..]);
+  #assert mldsa65_sign_mu(ws[..], sk65[..], mu64[..], rnd[..], sig65[..]);
+  #assert mldsa65_verify_mu(ws[..], pk65[..], mu64[..], sig65[..]);
+
+  pk87: [MLDSA87_PK_BYTES] u8; sk87: [MLDSA87_SK_BYTES] u8; sig87: [MLDSA87_SIG_BYTES] u8;
+  #assert mldsa87_keygen(ws[..], seed[..], pk87[..], sk87[..]);
+  #assert mldsa87_sign_det(ws[..], sk87[..], msg[..], ctx[..], sig87[..]);
+  #assert mldsa87_verify(ws[..], pk87[..], msg[..], ctx[..], sig87[..]);
+  #assert mldsa87_sign_hedged(ws[..], sk87[..], msg[..], ctx[..], rnd[..], sig87[..]);
+  #assert mldsa87_verify(ws[..], pk87[..], msg[..], ctx[..], sig87[..]);
+  #assert mldsa87_sign_internal(ws[..], sk87[..], msg[..], rnd[..], sig87[..]);
+  #assert mldsa87_verify_internal(ws[..], pk87[..], msg[..], sig87[..]);
+  #assert mldsa87_sign_mu(ws[..], sk87[..], mu64[..], rnd[..], sig87[..]);
+  #assert mldsa87_verify_mu(ws[..], pk87[..], mu64[..], sig87[..]);
+
+  pk44: [MLDSA44_PK_BYTES] u8; sk44: [MLDSA44_SK_BYTES] u8; sig44: [MLDSA44_SIG_BYTES] u8;
+  #assert mldsa44_keygen(ws[..], seed[..], pk44[..], sk44[..]);
+  #assert mldsa44_sign_det(ws[..], sk44[..], msg[..], ctx[..], sig44[..]);
+  #assert mldsa44_verify(ws[..], pk44[..], msg[..], ctx[..], sig44[..]);
+  #assert mldsa44_sign_hedged(ws[..], sk44[..], msg[..], ctx[..], rnd[..], sig44[..]);
+  #assert mldsa44_verify(ws[..], pk44[..], msg[..], ctx[..], sig44[..]);
+  #assert mldsa44_sign_internal(ws[..], sk44[..], msg[..], rnd[..], sig44[..]);
+  #assert mldsa44_verify_internal(ws[..], pk44[..], msg[..], sig44[..]);
+  #assert mldsa44_sign_mu(ws[..], sk44[..], mu64[..], rnd[..], sig44[..]);
+  #assert mldsa44_verify_mu(ws[..], pk44[..], mu64[..], sig44[..]);
+}
+
+mldsa_unhex :: (hex: string, out: [] u8) #effects(all) {
+  for i: 0..<out.count {
+    hi := hex[2 * i]; lo := hex[2 * i + 1];
+    hv := ifx hi >= 'a' then hi - 'a' + 10 else ifx hi >= 'A' then hi - 'A' + 10 else hi - '0';
+    lv := ifx lo >= 'a' then lo - 'a' + 10 else ifx lo >= 'A' then lo - 'A' + 10 else lo - '0';
+    out[i] = (hv << 4) | lv;
+  }
+}
+
+#test "official NIST ACVP ML-DSA-65 (tcId 26) and ML-DSA-87 (tcId 51) KeyGen KATs" #steps 800000000 {
+  ws: [1] MlDsaWork;
+  seed: [32] u8; digest: [32] u8;
+  pk65: [MLDSA65_PK_BYTES] u8; sk65: [MLDSA65_SK_BYTES] u8;
+  mldsa_unhex("89FA68C4FB91EF4B99881FEEC9C101B9B58387D20AC49067FCD0948EE63ABDF7", seed[..]);
+  #assert mldsa65_keygen(ws[..], seed[..], pk65[..], sk65[..]);
+  #assert sha3_256_bytes(pk65[..], digest[..]) && sha3_same(digest[..], "d353e49a2d72452586aa17f6fb6d1679ba77baf1d8dd7664f619725674f97bb2");
+  #assert sha3_256_bytes(sk65[..], digest[..]) && sha3_same(digest[..], "01b0c5a73f46a76a7e0a606647804ed74d7a89c2f75b50c328a5b45a5c5136a1");
+
+  pk87: [MLDSA87_PK_BYTES] u8; sk87: [MLDSA87_SK_BYTES] u8;
+  mldsa_unhex("8998D24AC3C5BC14F7A882DB264AD148BDA19CA0245B5FF3619C23886EAAE8E8", seed[..]);
+  #assert mldsa87_keygen(ws[..], seed[..], pk87[..], sk87[..]);
+  #assert sha3_256_bytes(pk87[..], digest[..]) && sha3_same(digest[..], "f85fd04b0e65c0c21f8e4806e9c95580f28f9f4b8cf97b6a2ed8481dc391226f");
+  #assert sha3_256_bytes(sk87[..], digest[..]) && sha3_same(digest[..], "68d0d3619c8c91a8aac848cab071bcb102883da23a0af1900a9318646030ed25");
+}
+
+MlDsaParams :: struct {
+  k: int; l: int; eta: int; tau: int; beta: int;
+  gamma1: u32; gamma2: u32; omega: int;
+  c_tilde_bytes: int; z_bits: int; z_poly_bytes: int;
+  s_bits: int; s_poly_bytes: int; w1_bits: int; w1_poly_bytes: int;
+  pk_bytes: int; sk_bytes: int; sig_bytes: int;
+}
+
+mldsa_params :: (level: int) -> MlDsaParams #effects(all) {
+  if level == 44 {
+    return MlDsaParams.{
+      k = 4, l = 4, eta = 2, tau = 39, beta = 78,
+      gamma1 = 131072, gamma2 = 95232, omega = 80,
+      c_tilde_bytes = 32, z_bits = 18, z_poly_bytes = 576,
+      s_bits = 3, s_poly_bytes = 96, w1_bits = 6, w1_poly_bytes = 192,
+      pk_bytes = MLDSA44_PK_BYTES, sk_bytes = MLDSA44_SK_BYTES, sig_bytes = MLDSA44_SIG_BYTES
+    };
+  }
+  if level == 65 {
+    return MlDsaParams.{
+      k = 6, l = 5, eta = 4, tau = 49, beta = 196,
+      gamma1 = 524288, gamma2 = 261888, omega = 55,
+      c_tilde_bytes = 48, z_bits = 20, z_poly_bytes = 640,
+      s_bits = 4, s_poly_bytes = 128, w1_bits = 4, w1_poly_bytes = 128,
+      pk_bytes = MLDSA65_PK_BYTES, sk_bytes = MLDSA65_SK_BYTES, sig_bytes = MLDSA65_SIG_BYTES
+    };
+  }
+  return MlDsaParams.{
+    k = 8, l = 7, eta = 2, tau = 60, beta = 120,
+    gamma1 = 524288, gamma2 = 261888, omega = 75,
+    c_tilde_bytes = 64, z_bits = 20, z_poly_bytes = 640,
+    s_bits = 3, s_poly_bytes = 96, w1_bits = 4, w1_poly_bytes = 128,
+    pk_bytes = MLDSA87_PK_BYTES, sk_bytes = MLDSA87_SK_BYTES, sig_bytes = MLDSA87_SIG_BYTES
+  };
+}
+
+mldsa_poly_eq :: (a: MlDsaPoly, b: MlDsaPoly) -> bool #effects(all) {
+  for i: 0..<256 { if a.c[i] != b.c[i] { return false; } }
+  return true;
+}
+
+mldsa_work_wipe :: (ws: [] MlDsaWork) #effects(all) {
+  if ws.count < 1 { return; }
+  for i: 0..<7 {
+    secure_zero(ws[0].s1_hat[i].c[..]); #assert crypto_zeroed(ws[0].s1_hat[i].c[..]);
+    secure_zero(ws[0].y[i].c[..]); #assert crypto_zeroed(ws[0].y[i].c[..]);
+    secure_zero(ws[0].y_hat[i].c[..]); #assert crypto_zeroed(ws[0].y_hat[i].c[..]);
+    secure_zero(ws[0].z[i].c[..]); #assert crypto_zeroed(ws[0].z[i].c[..]);
+  }
+  for i: 0..<8 {
+    secure_zero(ws[0].s2_hat[i].c[..]); #assert crypto_zeroed(ws[0].s2_hat[i].c[..]);
+    secure_zero(ws[0].t0_hat[i].c[..]); #assert crypto_zeroed(ws[0].t0_hat[i].c[..]);
+    secure_zero(ws[0].w[i].c[..]); #assert crypto_zeroed(ws[0].w[i].c[..]);
+  }
+  secure_zero(ws[0].buf[..]); #assert crypto_zeroed(ws[0].buf[..]);
+}
+
+// Constant-time exact Solinas reduction mod q = 2^23 - 2^13 + 1 for 0 <= x <= 16 * q^2.
+mldsa_mod_q :: (x: u64) -> u32 #effects(all) {
+  s1 := (x & 0x7fffff) + mul_wrap(x >> 23, 8191);
+  s2 := (s1 & 0x7fffff) + mul_wrap(s1 >> 23, 8191);
+  s3 := (s2 & 0x7fffff) + mul_wrap(s2 >> 23, 8191);
+  ge := sub_wrap(8380416, s3) >> 63;
+  return cast,trunc(u32) sub_wrap(s3, cb_ct_select64(cb_mask(ge), MLDSA_Q64, 0));
+}
+
+mldsa_add_q :: (a: u32, b: u32) -> u32 #effects(all) {
+  s := cast(u64) a + cast(u64) b;
+  ge := sub_wrap(8380416, s) >> 63;
+  return cast,trunc(u32) sub_wrap(s, cb_ct_select64(cb_mask(ge), MLDSA_Q64, 0));
+}
+
+mldsa_sub_q :: (a: u32, b: u32) -> u32 #effects(all) {
+  return mldsa_add_q(a, MLDSA_Q - b);
+}
+
+mldsa_mul_q :: (a: u32, b: u32) -> u32 #effects(all) {
+  return mldsa_mod_q(mul_wrap(cast(u64) a, cast(u64) b));
+}
+
+// Map signed x in (-q, q) to canonical [0, q - 1] in constant time.
+mldsa_from_signed :: (x: s32) -> u32 #effects(all) {
+  neg_bit := cast(u64) (cast,trunc(u32) x >> 31);
+  addend := cast,trunc(u32) cb_ct_select64(cb_mask(neg_bit), MLDSA_Q64, 0);
+  return add_wrap(cast,trunc(u32) x, addend);
+}
+
+// Map canonical r in [0, q - 1] to centered (-q/2, q/2] in constant time.
+mldsa_to_centered :: (r: u32) -> s32 #effects(all) {
+  gt := sub_wrap(4190208, cast(u64) r) >> 63;
+  sub := cast,trunc(u32) cb_ct_select64(cb_mask(gt), MLDSA_Q64, 0);
+  return cast,trunc(s32) sub_wrap(r, sub);
+}
+
+mldsa_abs32 :: (x: s32) -> u32 #effects(all) {
+  ux := cast,trunc(u32) x;
+  neg_mask := cast,trunc(u32) cb_mask(cast(u64) (ux >> 31));
+  return sub_wrap(ux ^ neg_mask, neg_mask);
+}
+
+// FIPS 204 Algorithm 41: 8-layer NTT.
+mldsa_ntt :: (w: MlDsaPoly) -> MlDsaPoly #effects(all) {
+  r := w;
+  m := 0;
+  span := 128;
+  while span >= 1 {
+    start := 0;
+    while start < 256 {
+      m += 1;
+      z := MLDSA_ZETAS[m];
+      for j: start..<start + span {
+        t := mldsa_mul_q(z, r.c[j + span]);
+        r.c[j + span] = mldsa_sub_q(r.c[j], t);
+        r.c[j] = mldsa_add_q(r.c[j], t);
+      }
+      start += 2 * span;
+    }
+    span /= 2;
+  }
+  return r;
+}
+
+// FIPS 204 Algorithm 42: 8-layer NTT^-1.
+mldsa_intt :: (w: MlDsaPoly) -> MlDsaPoly #effects(all) {
+  r := w;
+  m := 256;
+  span := 1;
+  while span <= 128 {
+    start := 0;
+    while start < 256 {
+      m -= 1;
+      z := MLDSA_ZETAS[m];
+      for j: start..<start + span {
+        t := r.c[j];
+        r.c[j] = mldsa_add_q(t, r.c[j + span]);
+        diff := mldsa_sub_q(r.c[j + span], t);
+        r.c[j + span] = mldsa_mul_q(z, diff);
+      }
+      start += 2 * span;
+    }
+    span *= 2;
+  }
+  for j: 0..<256 {
+    r.c[j] = mldsa_mul_q(r.c[j], MLDSA_INTT_SCALE);
+  }
+  return r;
+}
+
+mldsa_ntt_mul :: (a: MlDsaPoly, b: MlDsaPoly) -> MlDsaPoly #effects(all) {
+  r: MlDsaPoly;
+  for i: 0..<256 { r.c[i] = mldsa_mul_q(a.c[i], b.c[i]); }
+  return r;
+}
+
+mldsa_poly_add :: (a: MlDsaPoly, b: MlDsaPoly) -> MlDsaPoly #effects(all) {
+  r: MlDsaPoly;
+  for i: 0..<256 { r.c[i] = mldsa_add_q(a.c[i], b.c[i]); }
+  return r;
+}
+
+mldsa_poly_sub :: (a: MlDsaPoly, b: MlDsaPoly) -> MlDsaPoly #effects(all) {
+  r: MlDsaPoly;
+  for i: 0..<256 { r.c[i] = mldsa_sub_q(a.c[i], b.c[i]); }
+  return r;
+}
+
+MlDsaSplit :: struct { r1: u32; r0: s32; }
+
+// FIPS 204 Algorithm 35: Power2Round(r) with d = 13 (2^13 = 8192).
+mldsa_power2round :: (r: u32) -> MlDsaSplit #effects(all) {
+  rem := r & 8191;
+  gt := sub_wrap(4096, cast(u64) rem) >> 63;
+  corr := cast,trunc(u32) cb_ct_select64(cb_mask(gt), 8192, 0);
+  r0 := cast,trunc(s32) sub_wrap(rem, corr);
+  r1 := cast,trunc(u32) (cast(s32) r - r0) >> 13;
+  return MlDsaSplit.{r1 = r1, r0 = r0};
+}
+
+// FIPS 204 Algorithm 36: Decompose(r) in constant time without hardware division.
+mldsa_decompose :: (r: u32, gamma2: u32) -> MlDsaSplit #effects(all) {
+  alpha := 2 * gamma2;
+  mul := ifx gamma2 == 95232 then MLDSA_DIV_190464 else MLDSA_DIV_523776;
+  q_est := cast,trunc(u32) (mul_wrap(cast(u64) r, mul) >> 44);
+  rem := r - q_est * alpha;
+  gt := sub_wrap(cast(u64) gamma2, cast(u64) rem) >> 63;
+  gt_mask := cb_mask(gt);
+  r0 := cast,trunc(s32) rem - cast,trunc(s32) cb_ct_select64(gt_mask, cast(u64) alpha, 0);
+  r1 := q_est + cast,trunc(u32) cb_ct_select64(gt_mask, 1, 0);
+
+  // Corner case: if r - r0 == q - 1 (equiv. r >= q - 1 - gamma2), set r1 = 0 and r0 -= 1.
+  diff := cast(s64) r - cast(s64) r0;
+  at_top := cb_mask(cast(u64) (ifx diff == 8380416 then 1 else 0));
+  r1 = cast,trunc(u32) cb_ct_select64(at_top, 0, cast(u64) r1);
+  r0 -= cast,trunc(s32) cb_ct_select64(at_top, 1, 0);
+  return MlDsaSplit.{r1 = r1, r0 = r0};
+}
+
+// FIPS 204 Algorithm 39: MakeHint(z, r).
+mldsa_make_hint :: (z: u32, r: u32, gamma2: u32) -> u32 #effects(all) {
+  r1 := mldsa_decompose(r, gamma2).r1;
+  v1 := mldsa_decompose(mldsa_add_q(r, z), gamma2).r1;
+  return ifx r1 != v1 then cast(u32) 1 else cast(u32) 0;
+}
+
+// FIPS 204 Algorithm 40: UseHint(h, r).
+mldsa_use_hint :: (h: u32, r: u32, gamma2: u32) -> u32 #effects(all) {
+  sp := mldsa_decompose(r, gamma2);
+  if h == 0 { return sp.r1; }
+  m := ifx gamma2 == 95232 then cast(u32) 44 else cast(u32) 16;
+  if sp.r0 > 0 { return (sp.r1 + 1) % m; }
+  return (sp.r1 + m - 1) % m;
+}
+
+// FIPS 204 Algorithm 16: SimpleBitPack (bits_per in {4, 6, 10}).
+mldsa_simple_pack :: (w: MlDsaPoly, bits_per: int, out: [] u8) #effects(all) {
+  nbytes := 32 * bits_per;
+  for i: 0..<nbytes { out[i] = 0; }
+  for i: 0..<256 {
+    val := w.c[i];
+    for j: 0..<bits_per {
+      bidx := i * bits_per + j;
+      bit := cast,trunc(u8) ((val >> cast(u32) j) & 1);
+      out[bidx / 8] |= bit << cast(u32) (bidx % 8);
+    }
+  }
+}
+
+mldsa_simple_unpack :: (src: [] u8, bits_per: int) -> MlDsaPoly #effects(all) {
+  w: MlDsaPoly;
+  for i: 0..<256 {
+    acc: u32 = 0;
+    for j: 0..<bits_per {
+      bidx := i * bits_per + j;
+      bit := cast(u32) ((src[bidx / 8] >> cast(u32) (bidx % 8)) & 1);
+      acc |= bit << cast(u32) j;
+    }
+    w.c[i] = acc;
+  }
+  return w;
+}
+
+// FIPS 204 Algorithm 18: BitPack(w, a, b) encoding z_i = b - w[i] in bits_per bits.
+mldsa_bit_pack :: (w: MlDsaSPoly, b: s32, bits_per: int, out: [] u8) #effects(all) {
+  nbytes := 32 * bits_per;
+  for i: 0..<nbytes { out[i] = 0; }
+  for i: 0..<256 {
+    u := cast,trunc(u32) (b - w.c[i]);
+    for j: 0..<bits_per {
+      bidx := i * bits_per + j;
+      bit := cast,trunc(u8) ((u >> cast(u32) j) & 1);
+      out[bidx / 8] |= bit << cast(u32) (bidx % 8);
+    }
+  }
+}
+
+// FIPS 204 Algorithm 19: BitUnpack(src, a, b) checking unpacked u <= a + b.
+mldsa_bit_unpack_checked :: (src: [] u8, a: s32, b: s32, bits_per: int, out: [] MlDsaSPoly) -> bool #effects(all) {
+  if src.count < 32 * bits_per || out.count < 1 { return false; }
+  max_u := cast,trunc(u32) (a + b);
+  w: MlDsaSPoly;
+  for i: 0..<256 {
+    u: u32 = 0;
+    for j: 0..<bits_per {
+      bidx := i * bits_per + j;
+      bit := cast(u32) ((src[bidx / 8] >> cast(u32) (bidx % 8)) & 1);
+      u |= bit << cast(u32) j;
+    }
+    if u > max_u { return false; }
+    w.c[i] = b - cast,trunc(s32) u;
+  }
+  out[0] = w;
+  return true;
+}
+
+// FIPS 204 Algorithm 20: HintBitPack(h).
+mldsa_hint_pack :: (p: MlDsaParams, h: [] MlDsaPoly, out: [] u8) #effects(all) {
+  for i: 0..<p.omega + p.k { out[i] = 0; }
+  idx := 0;
+  for i: 0..<p.k {
+    for j: 0..<256 {
+      if h[i].c[j] != 0 {
+        out[idx] = cast(u8) j;
+        idx += 1;
+      }
+    }
+    out[p.omega + i] = cast(u8) idx;
+  }
+}
+
+// FIPS 204 Algorithm 21: HintBitUnpack(y) with strict malformed-hint refusal.
+mldsa_hint_unpack :: (p: MlDsaParams, y: [] u8, h: [] MlDsaPoly) -> bool #effects(all) {
+  if y.count != p.omega + p.k || h.count < p.k { return false; }
+  for i: 0..<p.k { h[i] = MlDsaPoly.{}; }
+  idx := 0;
+  for i: 0..<p.k {
+    end_i := cast(int) y[p.omega + i];
+    if end_i < idx || end_i > p.omega { return false; }
+    first := idx;
+    while idx < end_i {
+      if idx > first && y[idx - 1] >= y[idx] { return false; }
+      h[i].c[cast(int) y[idx]] = 1;
+      idx += 1;
+    }
+  }
+  for i: idx..<p.omega {
+    if y[i] != 0 { return false; }
+  }
+  return true;
+}
+
+// FIPS 204 Algorithm 30: RejNTTPoly(rho || s || r).
+mldsa_rej_ntt_poly :: (rho32: [] u8, col_s: u8, row_r: u8) -> MlDsaPoly #effects(all) {
+  sp: [1] Sha3Sponge;
+  _ = shake128_init(sp[..]);
+  _ = sha3_absorb(sp[..], rho32[0..<32]);
+  sr := [2] u8.[col_s, row_r];
+  _ = sha3_absorb(sp[..], sr[..]);
+
+  a: MlDsaPoly;
+  j := 0;
+  b: [3] u8;
+  while j < 256 {
+    _ = sha3_squeeze(sp[..], b[..]);
+    z := cast(u32) b[0] | (cast(u32) b[1] << 8) | ((cast(u32) b[2] & 0x7f) << 16);
+    if z < MLDSA_Q {
+      a.c[j] = z;
+      j += 1;
+    }
+  }
+  sha3_wipe(sp[..]);
+  return a;
+}
+
+// FIPS 204 Algorithm 31: RejBoundedPoly(rho_prime64 || IntegerToBytes(nonce, 2)).
+mldsa_rej_bounded_poly :: (rho_prime64: [] u8, nonce: u16, eta: int) -> MlDsaSPoly #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]);
+  _ = shake256_init(sp[..]);
+  _ = sha3_absorb(sp[..], rho_prime64[0..<64]);
+  nb := [2] u8.[cast,trunc(u8) (nonce & 0xff), cast,trunc(u8) (nonce >> 8)];
+  _ = sha3_absorb(sp[..], nb[..]);
+
+  s: MlDsaSPoly;
+  j := 0;
+  byte_buf: [1] u8;
+  while j < 256 {
+    _ = sha3_squeeze(sp[..], byte_buf[..]);
+    z0 := cast(u32) (byte_buf[0] & 0x0f);
+    z1 := cast(u32) (byte_buf[0] >> 4);
+    for half: 0..<2 {
+      zv := ifx half == 0 then z0 else z1;
+      if eta == 2 {
+        if zv < 15 && j < 256 {
+          q5 := (zv * 205) >> 10;     // exact floor(zv / 5) for 0 <= zv <= 14
+          rem5 := zv - 5 * q5;
+          s.c[j] = 2 - cast(s32) rem5;
+          j += 1;
+        }
+      } else {
+        if zv < 9 && j < 256 {
+          s.c[j] = 4 - cast(s32) zv;
+          j += 1;
+        }
+      }
+    }
+  }
+  return s;
+}
+
+// FIPS 204 Algorithm 29: SampleInBall(c_tilde).
+mldsa_sample_in_ball :: (c_tilde: [] u8, tau: int) -> MlDsaPoly #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]);
+  _ = shake256_init(sp[..]);
+  _ = sha3_absorb(sp[..], c_tilde);
+  sign_bytes: [8] u8;
+  _ = sha3_squeeze(sp[..], sign_bytes[..]);
+  signs := cb_load_le64(sign_bytes[..], 0).value;
+
+  c: MlDsaPoly;
+  one_byte: [1] u8;
+  sign_pos := 0;
+  for i: 256 - tau ..< 256 {
+    j := 256;
+    while j > i {
+      _ = sha3_squeeze(sp[..], one_byte[..]);
+      j = cast(int) one_byte[0];
+    }
+    c.c[i] = c.c[j];
+    bit := (signs >> cast(u32) sign_pos) & 1;
+    sign_pos += 1;
+    c.c[j] = ifx bit == 0 then cast(u32) 1 else MLDSA_Q - 1;
+  }
+  return c;
+}
+
+mldsa_spoly_to_ntt :: (s: MlDsaSPoly) -> MlDsaPoly #effects(all) {
+  p: MlDsaPoly;
+  for i: 0..<256 { p.c[i] = mldsa_from_signed(s.c[i]); }
+  return mldsa_ntt(p);
+}
+
+// FIPS 204 Algorithm 6: ML-DSA.KeyGen_internal(xi).
+mldsa_keygen_level :: (level: int, ws: [] MlDsaWork, seed32: [] u8, pk: [] u8, sk: [] u8) -> bool #effects(all) {
+  p := mldsa_params(level);
+  if ws.count < 1 || seed32.count != MLDSA_SEED_BYTES || pk.count < p.pk_bytes || sk.count < p.sk_bytes {
+    return false;
+  }
+  defer mldsa_work_wipe(ws);
+
+  // (rho, rho', K) <- H(xi || k || l, 128)
+  seed_in: [34] u8;
+  expanded: [128] u8;
+  defer {
+    secure_zero(seed_in[..]); #assert crypto_zeroed(seed_in[..]);
+    secure_zero(expanded[..]); #assert crypto_zeroed(expanded[..]);
+  }
+  for i: 0..<32 { seed_in[i] = seed32[i]; }
+  seed_in[32] = cast(u8) p.k;
+  seed_in[33] = cast(u8) p.l;
+  if !shake256_bytes(seed_in[..], expanded[..]) { return false; }
+
+  for r: 0..<p.k {
+    for s: 0..<p.l {
+      ws[0].a_hat[r * 8 + s] = mldsa_rej_ntt_poly(expanded[0..<32], cast(u8) s, cast(u8) r);
+    }
+  }
+
+  // Pack pk[0..32] = rho, sk[0..32] = rho, sk[32..64] = K
+  for i: 0..<32 {
+    pk[i] = expanded[i];
+    sk[i] = expanded[i];
+    sk[32 + i] = expanded[96 + i];
+  }
+
+  s1_off := 128;
+  for i: 0..<p.l {
+    sp := mldsa_rej_bounded_poly(expanded[32..<96], cast(u16) i, p.eta);
+    mldsa_bit_pack(sp, cast(s32) p.eta, p.s_bits, sk[s1_off + i * p.s_poly_bytes ..< s1_off + (i + 1) * p.s_poly_bytes]);
+    ws[0].s1_hat[i] = mldsa_spoly_to_ntt(sp);
+    secure_zero(sp.c[..]);
+  }
+
+  s2_off := s1_off + p.l * p.s_poly_bytes;
+  t0_off := s2_off + p.k * p.s_poly_bytes;
+  for i: 0..<p.k {
+    sp2 := mldsa_rej_bounded_poly(expanded[32..<96], cast(u16) (p.l + i), p.eta);
+    mldsa_bit_pack(sp2, cast(s32) p.eta, p.s_bits, sk[s2_off + i * p.s_poly_bytes ..< s2_off + (i + 1) * p.s_poly_bytes]);
+
+    acc: MlDsaPoly;
+    for j: 0..<p.l {
+      acc = mldsa_poly_add(acc, mldsa_ntt_mul(ws[0].a_hat[i * 8 + j], ws[0].s1_hat[j]));
+    }
+    as1 := mldsa_intt(acc);
+
+    t1_poly: MlDsaPoly;
+    t0_poly: MlDsaSPoly;
+    for cidx: 0..<256 {
+      ti := mldsa_add_q(as1.c[cidx], mldsa_from_signed(sp2.c[cidx]));
+      pr := mldsa_power2round(ti);
+      t1_poly.c[cidx] = pr.r1;
+      t0_poly.c[cidx] = pr.r0;
+    }
+    mldsa_simple_pack(t1_poly, 10, pk[32 + i * 320 ..< 32 + (i + 1) * 320]);
+    mldsa_bit_pack(t0_poly, 4096, 13, sk[t0_off + i * 416 ..< t0_off + (i + 1) * 416]);
+    secure_zero(sp2.c[..]);
+    secure_zero(t0_poly.c[..]);
+  }
+
+  // tr <- H(pk, 64) into sk[64..128]
+  return shake256_bytes(pk[0..<p.pk_bytes], sk[64..<128]);
+}
+
+// Compute mu = H(tr || [0x00, len(ctx), ctx] || M, 64) or H(tr || M', 64) when raw_internal is true.
+mldsa_compute_mu :: (tr64: [] u8, msg: [] u8, ctx: [] u8, raw_internal: bool, mu64: [] u8) -> bool #effects(all) {
+  if !raw_internal && ctx.count > 255 { return false; }
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]);
+  if !shake256_init(sp[..]) || !sha3_absorb(sp[..], tr64[0..<64]) { return false; }
+  if !raw_internal {
+    hdr := [2] u8.[0, cast(u8) ctx.count];
+    if !sha3_absorb(sp[..], hdr[..]) || !sha3_absorb(sp[..], ctx) { return false; }
+  }
+  if !sha3_absorb(sp[..], msg) { return false; }
+  return sha3_squeeze(sp[..], mu64[0..<64]);
+}
+
+// Core FIPS 204 Algorithm 7 signing given 64-byte mu and 32-byte rnd.
+mldsa_sign_mu_level :: (level: int, ws: [] MlDsaWork, sk: [] u8, mu64: [] u8, rnd32: [] u8, sig: [] u8) -> bool #effects(all) {
+  p := mldsa_params(level);
+  if ws.count < 1 || sk.count != p.sk_bytes || mu64.count != MLDSA_MU_BYTES || rnd32.count != MLDSA_RND_BYTES || sig.count < p.sig_bytes {
+    return false;
+  }
+  defer mldsa_work_wipe(ws);
+
+  // Decode sk = rho(32) || K(32) || tr(64) || s1 || s2 || t0
+  s1_off := 128;
+  s2_off := s1_off + p.l * p.s_poly_bytes;
+  t0_off := s2_off + p.k * p.s_poly_bytes;
+  tmp_sp: [1] MlDsaSPoly;
+  defer { secure_zero(tmp_sp[0].c[..]); #assert crypto_zeroed(tmp_sp[0].c[..]); }
+
+  for i: 0..<p.l {
+    if !mldsa_bit_unpack_checked(sk[s1_off + i * p.s_poly_bytes ..< s1_off + (i + 1) * p.s_poly_bytes], cast(s32) p.eta, cast(s32) p.eta, p.s_bits, tmp_sp[..]) {
+      return false;
+    }
+    ws[0].s1_hat[i] = mldsa_spoly_to_ntt(tmp_sp[0]);
+  }
+  for i: 0..<p.k {
+    if !mldsa_bit_unpack_checked(sk[s2_off + i * p.s_poly_bytes ..< s2_off + (i + 1) * p.s_poly_bytes], cast(s32) p.eta, cast(s32) p.eta, p.s_bits, tmp_sp[..]) {
+      return false;
+    }
+    ws[0].s2_hat[i] = mldsa_spoly_to_ntt(tmp_sp[0]);
+  }
+  for i: 0..<p.k {
+    if !mldsa_bit_unpack_checked(sk[t0_off + i * 416 ..< t0_off + (i + 1) * 416], 4095, 4096, 13, tmp_sp[..]) {
+      return false;
+    }
+    ws[0].t0_hat[i] = mldsa_spoly_to_ntt(tmp_sp[0]);
+  }
+
+  for r: 0..<p.k {
+    for s: 0..<p.l {
+      ws[0].a_hat[r * 8 + s] = mldsa_rej_ntt_poly(sk[0..<32], cast(u8) s, cast(u8) r);
+    }
+  }
+
+  // rho'' <- H(K || rnd || mu, 64)
+  rho_pp: [64] u8;
+  defer { secure_zero(rho_pp[..]); #assert crypto_zeroed(rho_pp[..]); }
+  sp_rpp: [1] Sha3Sponge;
+  defer sha3_wipe(sp_rpp[..]);
+  if !shake256_init(sp_rpp[..]) ||
+     !sha3_absorb(sp_rpp[..], sk[32..<64]) ||
+     !sha3_absorb(sp_rpp[..], rnd32) ||
+     !sha3_absorb(sp_rpp[..], mu64) ||
+     !sha3_squeeze(sp_rpp[..], rho_pp[..]) { return false; }
+
+  kappa: u16 = 0;
+  for attempt: 0..<1024 {
+    // y <- ExpandMask(rho'', kappa)
+    for r: 0..<p.l {
+      sp_m: [1] Sha3Sponge;
+      _ = shake256_init(sp_m[..]);
+      _ = sha3_absorb(sp_m[..], rho_pp[..]);
+      idx_le := [2] u8.[cast,trunc(u8) ((kappa + cast(u16) r) & 0xff), cast,trunc(u8) ((kappa + cast(u16) r) >> 8)];
+      _ = sha3_absorb(sp_m[..], idx_le[..]);
+      _ = sha3_squeeze(sp_m[..], ws[0].buf[0..<p.z_poly_bytes]);
+      sha3_wipe(sp_m[..]);
+      _ = mldsa_bit_unpack_checked(ws[0].buf[0..<p.z_poly_bytes], cast(s32) (p.gamma1 - 1), cast(s32) p.gamma1, p.z_bits, ws[0].y[r ..< r + 1]);
+      ws[0].y_hat[r] = mldsa_spoly_to_ntt(ws[0].y[r]);
+    }
+    kappa += cast(u16) p.l;
+
+    // w <- INTT(A_hat o y_hat); absorb w1Encode(HighBits(w)) into c_tilde = H(mu || w1Encode(w1), c_tilde_bytes)
+    sp_c: [1] Sha3Sponge;
+    _ = shake256_init(sp_c[..]);
+    _ = sha3_absorb(sp_c[..], mu64);
+    for i: 0..<p.k {
+      acc: MlDsaPoly;
+      for j: 0..<p.l {
+        acc = mldsa_poly_add(acc, mldsa_ntt_mul(ws[0].a_hat[i * 8 + j], ws[0].y_hat[j]));
+      }
+      ws[0].w[i] = mldsa_intt(acc);
+      w1_poly: MlDsaPoly;
+      for cidx: 0..<256 {
+        w1_poly.c[cidx] = mldsa_decompose(ws[0].w[i].c[cidx], p.gamma2).r1;
+      }
+      mldsa_simple_pack(w1_poly, p.w1_bits, ws[0].buf[0..<p.w1_poly_bytes]);
+      _ = sha3_absorb(sp_c[..], ws[0].buf[0..<p.w1_poly_bytes]);
+    }
+    _ = sha3_squeeze(sp_c[..], sig[0..<p.c_tilde_bytes]);
+    sha3_wipe(sp_c[..]);
+
+    c_hat := mldsa_ntt(mldsa_sample_in_ball(sig[0..<p.c_tilde_bytes], p.tau));
+
+    // z = y + INTT(c_hat o s1_hat); accumulate norm check across all coefficients without early exit.
+    reject: u64 = 0;
+    z_bound := p.gamma1 - cast(u32) p.beta;
+    for j: 0..<p.l {
+      cs1 := mldsa_intt(mldsa_ntt_mul(c_hat, ws[0].s1_hat[j]));
+      for cidx: 0..<256 {
+        zc := ws[0].y[j].c[cidx] + mldsa_to_centered(cs1.c[cidx]);
+        ws[0].z[j].c[cidx] = zc;
+        abs_z := mldsa_abs32(zc);
+        // Reject if abs_z >= z_bound (i.e. z_bound - 1 - abs_z wraps negative)
+        reject |= sub_wrap(cast(u64) (z_bound - 1), cast(u64) abs_z) >> 63;
+      }
+    }
+
+    // r0 = LowBits(w - cs2); check ||r0||_inf < gamma2 - beta
+    r0_bound := p.gamma2 - cast(u32) p.beta;
+    wcs2: [8] MlDsaPoly;
+    for i: 0..<p.k {
+      cs2 := mldsa_intt(mldsa_ntt_mul(c_hat, ws[0].s2_hat[i]));
+      wcs2[i] = mldsa_poly_sub(ws[0].w[i], cs2);
+      for cidx: 0..<256 {
+        r0 := mldsa_decompose(wcs2[i].c[cidx], p.gamma2).r0;
+        abs_r0 := mldsa_abs32(r0);
+        reject |= sub_wrap(cast(u64) (r0_bound - 1), cast(u64) abs_r0) >> 63;
+      }
+    }
+
+    if value_barrier(reject) != 0 { continue; }
+
+    // ct0 = INTT(c_hat o t0_hat); check ||ct0||_inf < gamma2 and MakeHint(-ct0, w - cs2 + ct0) <= omega
+    hint_ones := 0;
+    for i: 0..<p.k {
+      ct0 := mldsa_intt(mldsa_ntt_mul(c_hat, ws[0].t0_hat[i]));
+      for cidx: 0..<256 {
+        abs_ct0 := mldsa_abs32(mldsa_to_centered(ct0.c[cidx]));
+        reject |= sub_wrap(cast(u64) (p.gamma2 - 1), cast(u64) abs_ct0) >> 63;
+        neg_ct0 := mldsa_sub_q(0, ct0.c[cidx]);
+        w_plus := mldsa_add_q(wcs2[i].c[cidx], ct0.c[cidx]);
+        hv := mldsa_make_hint(neg_ct0, w_plus, p.gamma2);
+        ws[0].h[i].c[cidx] = hv;
+        hint_ones += cast(int) hv;
+      }
+    }
+    for i: 0..<8 { secure_zero(wcs2[i].c[..]); }
+    if value_barrier(reject) != 0 || hint_ones > p.omega { continue; }
+
+    // Pack signature: c_tilde || z || HintBitPack(h)
+    z_off := p.c_tilde_bytes;
+    for j: 0..<p.l {
+      mldsa_bit_pack(ws[0].z[j], cast(s32) p.gamma1, p.z_bits, sig[z_off + j * p.z_poly_bytes ..< z_off + (j + 1) * p.z_poly_bytes]);
+    }
+    h_off := z_off + p.l * p.z_poly_bytes;
+    mldsa_hint_pack(p, ws[0].h[0..<p.k], sig[h_off ..< h_off + p.omega + p.k]);
+    return true;
+  }
+  return false;
+}
+
+// Core FIPS 204 Algorithm 8 verification given pk, 64-byte mu (or msg+ctx), and sig.
+mldsa_verify_core :: (level: int, ws: [] MlDsaWork, pk: [] u8, msg: [] u8, ctx: [] u8, raw_internal: bool, ext_mu: bool, sig: [] u8) -> bool #effects(all) {
+  p := mldsa_params(level);
+  if ws.count < 1 || pk.count != p.pk_bytes || sig.count != p.sig_bytes { return false; }
+  if !ext_mu && !raw_internal && ctx.count > 255 { return false; }
+
+  // Unpack z and verify ||z||_inf < gamma1 - beta
+  z_off := p.c_tilde_bytes;
+  z_bound := p.gamma1 - cast(u32) p.beta;
+  for j: 0..<p.l {
+    if !mldsa_bit_unpack_checked(sig[z_off + j * p.z_poly_bytes ..< z_off + (j + 1) * p.z_poly_bytes], cast(s32) (p.gamma1 - 1), cast(s32) p.gamma1, p.z_bits, ws[0].z[j ..< j + 1]) {
+      return false;
+    }
+    for cidx: 0..<256 {
+      if mldsa_abs32(ws[0].z[j].c[cidx]) >= z_bound { return false; }
+    }
+    ws[0].y_hat[j] = mldsa_spoly_to_ntt(ws[0].z[j]);
+  }
+
+  h_off := z_off + p.l * p.z_poly_bytes;
+  if !mldsa_hint_unpack(p, sig[h_off ..< p.sig_bytes], ws[0].h[0..<p.k]) { return false; }
+
+  mu: [64] u8;
+  if ext_mu {
+    if msg.count != MLDSA_MU_BYTES { return false; }
+    for i: 0..<64 { mu[i] = msg[i]; }
+  } else {
+    tr: [64] u8;
+    if !shake256_bytes(pk, tr[..]) { return false; }
+    if !mldsa_compute_mu(tr[..], msg, ctx, raw_internal, mu[..]) { return false; }
+  }
+
+  c_hat := mldsa_ntt(mldsa_sample_in_ball(sig[0..<p.c_tilde_bytes], p.tau));
+
+  sp_c: [1] Sha3Sponge;
+  _ = shake256_init(sp_c[..]);
+  _ = sha3_absorb(sp_c[..], mu[..]);
+
+  for i: 0..<p.k {
+    acc: MlDsaPoly;
+    for j: 0..<p.l {
+      a_ij := mldsa_rej_ntt_poly(pk[0..<32], cast(u8) j, cast(u8) i);
+      acc = mldsa_poly_add(acc, mldsa_ntt_mul(a_ij, ws[0].y_hat[j]));
+    }
+    t1_i := mldsa_simple_unpack(pk[32 + i * 320 ..< 32 + (i + 1) * 320], 10);
+    for cidx: 0..<256 { t1_i.c[cidx] = t1_i.c[cidx] << MLDSA_D; }
+    ct1 := mldsa_ntt_mul(c_hat, mldsa_ntt(t1_i));
+    w_approx := mldsa_intt(mldsa_poly_sub(acc, ct1));
+
+    w1_prime: MlDsaPoly;
+    for cidx: 0..<256 {
+      w1_prime.c[cidx] = mldsa_use_hint(ws[0].h[i].c[cidx], w_approx.c[cidx], p.gamma2);
+    }
+    mldsa_simple_pack(w1_prime, p.w1_bits, ws[0].buf[0..<p.w1_poly_bytes]);
+    _ = sha3_absorb(sp_c[..], ws[0].buf[0..<p.w1_poly_bytes]);
+  }
+
+  c_tilde_prime: [64] u8;
+  _ = sha3_squeeze(sp_c[..], c_tilde_prime[0..<p.c_tilde_bytes]);
+  sha3_wipe(sp_c[..]);
+  return cb_ct_equal(sig[0..<p.c_tilde_bytes], c_tilde_prime[0..<p.c_tilde_bytes]) == CB_MAX64;
+}
+
+mldsa_sign_ext :: (level: int, ws: [] MlDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, rnd32: [] u8, sig: [] u8) -> bool #effects(all) {
+  p := mldsa_params(level);
+  if sk.count != p.sk_bytes || ctx.count > 255 { return false; }
+  mu: [64] u8;
+  defer { secure_zero(mu[..]); #assert crypto_zeroed(mu[..]); }
+  if !mldsa_compute_mu(sk[64..<128], msg, ctx, false, mu[..]) { return false; }
+  return mldsa_sign_mu_level(level, ws, sk, mu[..], rnd32, sig);
+}
+
+mldsa_sign_internal_msg :: (level: int, ws: [] MlDsaWork, sk: [] u8, msg: [] u8, rnd32: [] u8, sig: [] u8) -> bool #effects(all) {
+  p := mldsa_params(level);
+  if sk.count != p.sk_bytes { return false; }
+  mu: [64] u8;
+  defer { secure_zero(mu[..]); #assert crypto_zeroed(mu[..]); }
+  empty: [1] u8;
+  if !mldsa_compute_mu(sk[64..<128], msg, empty[0..<0], true, mu[..]) { return false; }
+  return mldsa_sign_mu_level(level, ws, sk, mu[..], rnd32, sig);
+}
+
+// Public exported C / Coax APIs for ML-DSA-44, ML-DSA-65 (default), and ML-DSA-87.
+mldsa44_keygen :: (ws: [] MlDsaWork, seed32: [] u8, pk: [] u8, sk: [] u8) -> bool #export_c #effects(all) { return mldsa_keygen_level(44, ws, seed32, pk, sk); }
+mldsa44_sign_hedged :: (ws: [] MlDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, rnd32: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_sign_ext(44, ws, sk, msg, ctx, rnd32, sig); }
+mldsa44_sign_det :: (ws: [] MlDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, sig: [] u8) -> bool #export_c #effects(all) { z: [32] u8; return mldsa_sign_ext(44, ws, sk, msg, ctx, z[..], sig); }
+mldsa44_sign_internal :: (ws: [] MlDsaWork, sk: [] u8, msg: [] u8, rnd32: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_sign_internal_msg(44, ws, sk, msg, rnd32, sig); }
+mldsa44_sign_mu :: (ws: [] MlDsaWork, sk: [] u8, mu64: [] u8, rnd32: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_sign_mu_level(44, ws, sk, mu64, rnd32, sig); }
+mldsa44_verify :: (ws: [] MlDsaWork, pk: [] u8, msg: [] u8, ctx: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_verify_core(44, ws, pk, msg, ctx, false, false, sig); }
+mldsa44_verify_internal :: (ws: [] MlDsaWork, pk: [] u8, msg: [] u8, sig: [] u8) -> bool #export_c #effects(all) { e: [1] u8; return mldsa_verify_core(44, ws, pk, msg, e[0..<0], true, false, sig); }
+mldsa44_verify_mu :: (ws: [] MlDsaWork, pk: [] u8, mu64: [] u8, sig: [] u8) -> bool #export_c #effects(all) { e: [1] u8; return mldsa_verify_core(44, ws, pk, mu64, e[0..<0], true, true, sig); }
+
+mldsa65_keygen :: (ws: [] MlDsaWork, seed32: [] u8, pk: [] u8, sk: [] u8) -> bool #export_c #effects(all) { return mldsa_keygen_level(65, ws, seed32, pk, sk); }
+mldsa65_sign_hedged :: (ws: [] MlDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, rnd32: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_sign_ext(65, ws, sk, msg, ctx, rnd32, sig); }
+mldsa65_sign_det :: (ws: [] MlDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, sig: [] u8) -> bool #export_c #effects(all) { z: [32] u8; return mldsa_sign_ext(65, ws, sk, msg, ctx, z[..], sig); }
+mldsa65_sign_internal :: (ws: [] MlDsaWork, sk: [] u8, msg: [] u8, rnd32: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_sign_internal_msg(65, ws, sk, msg, rnd32, sig); }
+mldsa65_sign_mu :: (ws: [] MlDsaWork, sk: [] u8, mu64: [] u8, rnd32: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_sign_mu_level(65, ws, sk, mu64, rnd32, sig); }
+mldsa65_verify :: (ws: [] MlDsaWork, pk: [] u8, msg: [] u8, ctx: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_verify_core(65, ws, pk, msg, ctx, false, false, sig); }
+mldsa65_verify_internal :: (ws: [] MlDsaWork, pk: [] u8, msg: [] u8, sig: [] u8) -> bool #export_c #effects(all) { e: [1] u8; return mldsa_verify_core(65, ws, pk, msg, e[0..<0], true, false, sig); }
+mldsa65_verify_mu :: (ws: [] MlDsaWork, pk: [] u8, mu64: [] u8, sig: [] u8) -> bool #export_c #effects(all) { e: [1] u8; return mldsa_verify_core(65, ws, pk, mu64, e[0..<0], true, true, sig); }
+
+mldsa87_keygen :: (ws: [] MlDsaWork, seed32: [] u8, pk: [] u8, sk: [] u8) -> bool #export_c #effects(all) { return mldsa_keygen_level(87, ws, seed32, pk, sk); }
+mldsa87_sign_hedged :: (ws: [] MlDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, rnd32: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_sign_ext(87, ws, sk, msg, ctx, rnd32, sig); }
+mldsa87_sign_det :: (ws: [] MlDsaWork, sk: [] u8, msg: [] u8, ctx: [] u8, sig: [] u8) -> bool #export_c #effects(all) { z: [32] u8; return mldsa_sign_ext(87, ws, sk, msg, ctx, z[..], sig); }
+mldsa87_sign_internal :: (ws: [] MlDsaWork, sk: [] u8, msg: [] u8, rnd32: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_sign_internal_msg(87, ws, sk, msg, rnd32, sig); }
+mldsa87_sign_mu :: (ws: [] MlDsaWork, sk: [] u8, mu64: [] u8, rnd32: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_sign_mu_level(87, ws, sk, mu64, rnd32, sig); }
+mldsa87_verify :: (ws: [] MlDsaWork, pk: [] u8, msg: [] u8, ctx: [] u8, sig: [] u8) -> bool #export_c #effects(all) { return mldsa_verify_core(87, ws, pk, msg, ctx, false, false, sig); }
+mldsa87_verify_internal :: (ws: [] MlDsaWork, pk: [] u8, msg: [] u8, sig: [] u8) -> bool #export_c #effects(all) { e: [1] u8; return mldsa_verify_core(87, ws, pk, msg, e[0..<0], true, false, sig); }
+mldsa87_verify_mu :: (ws: [] MlDsaWork, pk: [] u8, mu64: [] u8, sig: [] u8) -> bool #export_c #effects(all) { e: [1] u8; return mldsa_verify_core(87, ws, pk, mu64, e[0..<0], true, true, sig); }
