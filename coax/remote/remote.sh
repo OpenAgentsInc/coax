@@ -303,7 +303,7 @@ here_run() {   # CMD...: runs it here in a free slot and exits with its status; 
   local slots_dir="$HOME/.openagents/build-slots" s n="${OA_LOCAL_SLOTS:-2}" started rc
   local busy_why=""
   if busy_here; then remote_why="this computer is busy: $busy_why"; return 0; fi
-  if [[ ! -x "$(git rev-parse --show-toplevel 2> /dev/null)/coax/bin/coax" ]]; then
+  local _top; _top="$(git rev-parse --show-toplevel 2> /dev/null)"; if [[ ! -x "$_top/coax/bin/coax" && ! -x "$_top/vendor/coax/coax/bin/coax" ]]; then
     remote_why="this checkout has no compiler (coax/build.sh installs one)"; return 0
   fi
   mkdir -p "$slots_dir"

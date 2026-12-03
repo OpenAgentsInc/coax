@@ -330,7 +330,7 @@ case "${1:-}" in
     fi
     keep="OA_REMOTE_STATE OA_REMOTE_DAILY_USD CLOUDSDK_CONFIG OA_PIPELINE_SHARED OA_PIPELINE_NOTIFY OA_AFTER_REVERT OA_AFTER_STANDIN"
     esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<< "$1"; }
-    cmd="cd '$co' || exit 1; if git fetch -q $pl_remote '+refs/heads/$pl_main:$mref'; then if [[ -d coax && ! -L coax ]] && [[ \"\$(git ls-tree '$mref' coax 2>/dev/null | awk '{print \$2}')\" == 120000 ]]; then rm -rf coax; fi; git checkout -q --detach '$mref'; if [[ -f .gitmodules ]]; then git submodule sync --quiet && git submodule update --init --force --quiet vendor/coax; fi; fi; exec coax/remote/after.sh --watch"
+    cmd="cd '$co' || exit 1; if git fetch -q $pl_remote '+refs/heads/$pl_main:$mref'; then if [[ -d coax && ! -L coax ]] && [[ \"\$(git ls-tree '$mref' coax 2>/dev/null | awk '{print \$2}')\" == 120000 ]]; then rm -rf coax; fi; git checkout -q --detach '$mref'; if [[ -f .gitmodules ]]; then git submodule sync --quiet && git submodule update --init --force --quiet vendor/coax; fi; fi; if [[ -x coax/remote/after.sh ]]; then exec coax/remote/after.sh --watch; else exec vendor/coax/coax/remote/after.sh --watch; fi"
     if [[ "$(uname -s)" == Linux ]]; then
       # A systemd user service on a Linux host: the same command, restarted a
       # minute after it stops (Restart=always also takes new pipeline scripts),
@@ -469,8 +469,16 @@ check() {   # commit outdir check-args...
     else
       # check-visuals runs as itself, so a bisect can run it on commits whose
       # check.sh has no such step.
-      local cmd=(coax/remote/check.sh "$@")
-      [[ "$1" != visuals ]] || cmd=(coax/web/check-visuals.sh metaverse/web)
+      local coax_r=coax
+      git cat-file -e "$commit:coax/remote/check.sh" 2> /dev/null || coax_r=vendor/coax/coax
+      local cmd=("$coax_r/remote/check.sh" "$@")
+      if [[ "$1" == visuals ]]; then
+        if git cat-file -e "$commit:metaverse/web" 2> /dev/null; then
+          cmd=("$coax_r/web/check-visuals.sh" metaverse/web)
+        else
+          cmd=("$coax_r/remote/check.sh" visuals)
+        fi
+      fi
       # Without the lock descriptors: nothing a job leaves behind holds the watcher's locks.
       OA_REMOTE_AVOID="$avoid" OA_REMOTE_FRESH_COMPILER="$fresh" OA_REMOTE_TIMEOUT=$(( limit - 60 )) timeout "$(( limit + queue ))" "$here/remote.sh" run --commit "$commit" --out "$dir" --no-fallback -- "${cmd[@]}" > "$dir/out" 2>&1 7>&- 8>&-; s=$?
     fi
@@ -611,7 +619,7 @@ fuzz_of() {   # head
   local head="$1" dir="$results/$1/fuzz"
   mkdir -p "$dir"
   (
-    OA_REMOTE_TIMEOUT=$(( fuzz_hours * 3600 + 1800 )) "$here/remote.sh" run --commit "$head" --out "$dir" --no-fallback -- coax/remote/check.sh fuzz "$fuzz_hours" > "$dir/out" 2>&1
+    OA_REMOTE_TIMEOUT=$(( fuzz_hours * 3600 + 1800 )) "$here/remote.sh" run --commit "$head" --out "$dir" --no-fallback -- $(git cat-file -e "$head:coax/remote/check.sh" 2> /dev/null && echo coax || echo vendor/coax/coax)/remote/check.sh fuzz "$fuzz_hours" > "$dir/out" 2>&1
     s=$?
     if (( s == 1 )); then
       gh issue create --repo "$pl_repo" --title "Nightly fuzz: the room's fuzzers failed at ${head:0:10}" --body "\`metaverse/room/fuzz/fuzz.sh long $fuzz_hours\` on \`$head\` stopped on an input (#13283). Make it \`metaverse/room/fuzz/corpus/NAME/regress-WHAT\`, fix it, and add the case to wire-fuzz.coax when it is the room's. The inputs: \`$dir/\` on the coordinator's Mac.
@@ -652,7 +660,7 @@ soak_of() {   # head
         rm -f "$results/last-soak"; exit 0; }
       tok="$(sed -n 's/^lock-token //p' <<<"$got")"
     fi
-    OA_REMOTE_TIMEOUT=$(( soak_seconds + 2700 )) "$here/remote.sh" run --commit "$head" --out "$dir" --no-fallback -- coax/remote/check.sh soak "$soak_seconds" "$soak_players" "$day" > "$dir/out" 2>&1 &
+    OA_REMOTE_TIMEOUT=$(( soak_seconds + 2700 )) "$here/remote.sh" run --commit "$head" --out "$dir" --no-fallback -- $(git cat-file -e "$head:coax/remote/check.sh" 2> /dev/null && echo coax || echo vendor/coax/coax)/remote/check.sh soak "$soak_seconds" "$soak_players" "$day" > "$dir/out" 2>&1 &
     run=$!
     # once a minute: is staging still the soak's? (1: taken over. 2, the lock unread, is not held against the run)
     while kill -0 "$run" 2> /dev/null; do
@@ -1236,7 +1244,7 @@ run_head() {
   local compiler=0
   case "$compiler_mode" in
     always) compiler=1 ;;
-    auto) if [[ "$(git ls-tree "$head" coax 2> /dev/null | awk '{print $2}')" == 120000 ]]; then compiler=0
+    auto) if ! git cat-file -e "$head:coax/src" 2> /dev/null; then compiler=0
           elif [[ -z "$base" ]]; then compiler=1
           elif git diff --name-only "$base" "$head" | grep -E '^coax/(src|tests|bootstrap|lib/compiler)/' > /dev/null; then compiler=1; fi ;;
   esac
