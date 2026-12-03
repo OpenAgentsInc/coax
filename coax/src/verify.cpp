@@ -2399,15 +2399,31 @@ static std::multiset<std::string> import_directives(const std::string &t) {
 // changed when its directive is not in REF's copy of the unit, as written
 // (comments and layout aside), or when the descriptor the directive reads
 // differs from REF's or is not in REF.
-static bool changed_procedures(const File *file, const std::string &ref, std::set<const ProcDecl *> *changed) {
+static bool changed_procedures(const File *file, const std::string &ref, bool root_only, std::set<const ProcDecl *> *changed) {
   struct UnitDiff {
     bool read = false, absent = false;
     std::vector<DeclText> now;
     std::map<std::pair<std::string, uint32_t>, std::string> then;
     std::multiset<std::string> directives_then;  // REF's #import_proto directives
   };
+  struct RepoRef {
+    bool ok = false, missing = false;
+    std::string resolved;
+    std::string err_repo;
+  };
   std::map<const SourceUnit *, UnitDiff> units;
-  std::map<std::string, bool> repos;  // repository root -> REF resolves there
+  std::map<std::string, RepoRef> repos;  // repository root -> effective REF there
+  std::string entry_canonical = (!file->src->units.empty() && file->src->units[0]) ? file->src->units[0]->canonical
+                                                                                   : std::filesystem::weakly_canonical(file->src->path).string();
+  std::string entry_top;
+  if (!entry_canonical.empty()) {
+    std::string edir = std::filesystem::path(entry_canonical).parent_path().string();
+    if (git_output(edir, {"rev-parse", "--show-toplevel"}, &entry_top)) {
+      while (!entry_top.empty() && (entry_top.back() == '\n' || entry_top.back() == '\r')) entry_top.pop_back();
+    } else {
+      entry_top.clear();
+    }
+  }
   // REF's text of the file at canonical path, or false when it isn't in REF
   // (or not in a repository). Sets *bad when REF isn't a commit there.
   auto ref_text = [&](const std::string &canonical, std::string *text, bool *bad) -> bool {
@@ -2416,21 +2432,47 @@ static bool changed_procedures(const File *file, const std::string &ref, std::se
     while (!top.empty() && (top.back() == '\n' || top.back() == '\r')) top.pop_back();
     auto known = repos.find(top);
     if (known == repos.end()) {
+      RepoRef rr;
+      rr.err_repo = top;
       std::string ignored;
-      known = repos.emplace(top, git_output(top, {"rev-parse", "--verify", "--quiet", ref + "^{commit}"}, &ignored)).first;
+      const bool is_sub = !entry_top.empty() && top.size() > entry_top.size() + 1 &&
+                          top.compare(0, entry_top.size(), entry_top) == 0 && top[entry_top.size()] == '/';
+      if (is_sub) {
+        if (!git_output(entry_top, {"rev-parse", "--verify", "--quiet", ref + "^{commit}"}, &ignored)) {
+          rr.err_repo = entry_top;
+        } else {
+          std::string sub_rel = top.substr(entry_top.size() + 1), sub_sha;
+          if (!git_output(entry_top, {"rev-parse", "--verify", "--quiet", ref + ":" + sub_rel}, &sub_sha)) {
+            rr.ok = true;
+            rr.missing = true;  // submodule did not exist at REF: treat unit as new
+          } else {
+            while (!sub_sha.empty() && (sub_sha.back() == '\n' || sub_sha.back() == '\r')) sub_sha.pop_back();
+            if (git_output(top, {"rev-parse", "--verify", "--quiet", sub_sha + "^{commit}"}, &ignored)) {
+              rr.ok = true;
+              rr.resolved = sub_sha;
+            }
+          }
+        }
+      } else if (git_output(top, {"rev-parse", "--verify", "--quiet", ref + "^{commit}"}, &ignored)) {
+        rr.ok = true;
+        rr.resolved = ref;
+      }
+      known = repos.emplace(top, rr).first;
     }
-    if (!known->second) {
-      fprintf(stderr, "coax: --changed %s: no such commit in %s\n", ref.c_str(), top.c_str());
+    if (!known->second.ok) {
+      fprintf(stderr, "coax: --changed %s: no such commit in %s\n", ref.c_str(), known->second.err_repo.c_str());
       *bad = true;
       return false;
     }
+    if (known->second.missing) return false;
     std::string relative = canonical.size() > top.size() + 1 && canonical.compare(0, top.size(), top) == 0
                                ? canonical.substr(top.size() + 1) : tree_path(canonical);
-    return git_output(top, {"show", ref + ":" + relative}, text);
+    return git_output(top, {"show", known->second.resolved + ":" + relative}, text);
   };
   // Per generated region: whether its descriptor is REF's, byte for byte.
   std::map<size_t, bool> descriptor_same;
   for (const ProcDecl *p : file->procs) {
+    if (root_only && !p->root_source) continue;
     // A generated procedure: the region holding it, its directive and descriptor.
     size_t region = file->src->generated.size();
     for (size_t g = 0; g < file->src->generated.size(); g++)
@@ -2793,7 +2835,7 @@ static int mutate_command(Arena *arena, File *file, const MutationOptions &opt) 
   // --changed REF: read before the baseline, so a bad REF costs nothing.
   std::set<const ProcDecl *> changed;
   if (!opt.changed.empty()) {
-    if (!changed_procedures(file, opt.changed, &changed)) { g_evidence.infrastructure = true; return 1; }
+    if (!changed_procedures(file, opt.changed, opt.root_only, &changed)) { g_evidence.infrastructure = true; return 1; }
     baseline.changed = &changed;
   }
   // --changed with no mutation site in any unit's scope: nothing to measure

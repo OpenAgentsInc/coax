@@ -292,6 +292,47 @@ main :: () {}
         source.write_text(source.read_text().replace('"other.pb"', '"wire.pb"').replace('x+1', 'x+1+0'))
         self.assertEqual(changed(), (1, total))
 
+    def test_changed_resolves_submodule_gitlink(self):
+        # Loaded units inside a git submodule resolve REF via the superproject's
+        # gitlink so superproject commit SHAs work cleanly without failing in the
+        # submodule repository.
+        sub_origin = self.d / 'sub-origin'
+        sub_origin.mkdir()
+        (sub_origin / 'lib.coax').write_text('sub_add :: (x:int)->int #effects(all) { return x + 3; }\n')
+        subprocess.run(['git', 'init', '-q'], cwd=sub_origin, check=True)
+        subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=sub_origin, check=True)
+        subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=sub_origin, check=True)
+        subprocess.run(['git', 'add', '-A'], cwd=sub_origin, check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'sub base'], cwd=sub_origin, check=True)
+        super_dir = self.d / 'super'
+        super_dir.mkdir()
+        subprocess.run(['git', 'init', '-q'], cwd=super_dir, check=True)
+        subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=super_dir, check=True)
+        subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=super_dir, check=True)
+        subprocess.run(['git', '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(sub_origin), 'vendor/sub'], cwd=super_dir, check=True)
+        entry = super_dir / 'app.coax'
+        entry.write_text('''#load "vendor/sub/lib.coax";
+own :: (x:int)->int #effects(all) { return sub_add(x) + 1; }
+#test "ok" { #assert own(2) == 6 && sub_add(4) == 7; }
+main :: () {}
+''')
+        subprocess.run(['git', 'add', '-A'], cwd=super_dir, check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'super base'], cwd=super_dir, check=True)
+        base_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=super_dir, text=True).strip()
+        # No changes against superproject commit SHA: 0 of 2 procedures.
+        r0 = self.run_mutate('--changed', base_sha, source=entry)
+        self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+        self.assertIn(f'mutation scope: changed since {base_sha} (0 of 2 procedures; every check retained)', r0.stdout)
+        # Edit only the superproject file: only own is mutated, not vendor/sub/lib.coax.
+        entry.write_text(entry.read_text().replace('sub_add(x) + 1', 'sub_add(x) + 2').replace('own(2) == 6', 'own(2) == 7'))
+        r1 = self.run_mutate('--changed', base_sha, source=entry)
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertIn(f'mutation scope: changed since {base_sha} (1 of 2 procedures; every check retained)', r1.stdout)
+        # Invalid ref still fails cleanly.
+        rbad = self.run_mutate('--changed', 'deadbeefdeadbeef', source=entry)
+        self.assertNotEqual(rbad.returncode, 0)
+        self.assertIn('no such commit', rbad.stderr)
+
     def test_flag_is_not_accepted_by_other_commands(self):
         r = subprocess.run([str(COMPILER), 'test', str(self.entry), '--root-only'], capture_output=True, text=True, timeout=90)
         self.assertNotEqual(r.returncode, 0)
