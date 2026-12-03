@@ -919,7 +919,7 @@ tool_main :: () -> int #export_c #effects(all) {
   }
 
   // Rule 7: the content numbers against the base's copy.
-  if args_has(args[..], "--content") || fs_exists(content_path) || fs_exists("proto/verse") {
+  if args_has(args[..], "--content") || fs_exists(content_path) || fs_exists("metaverse/everglade") {
     ctext: [1048576] u8; cnodes: [16384] JvNode; cd: [1] Jv;
     cnow := fs_read(content_path, ctext[..]);
     if cnow < 0 || !jv_parse(cd[..], cast(string) ctext[0..<cnow], cnodes[..]) { print("FAIL %: missing or not JSON\n", content_path); bad += 1; }
