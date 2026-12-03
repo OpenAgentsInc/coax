@@ -1,0 +1,115 @@
+# Non-Coax tools still to port to Coax (coax/tools-in-coax.md). One tracked
+# path a line; a path leaves when its port lands (the same commit deletes it).
+# This list only shrinks. A file that stays non-Coax says why in a header
+# line starting "Firm reason:" instead of being listed here, except
+# coax/build.sh, coax/bootstrap-build.sh and coax/provenance.sh: bootstrap
+# (reason 4) whose bytes are part of the compiler's provenance fingerprint,
+# so a header line would force every checkout to rebuild coax0.
+# The commit this list was taken at: a listed path must have been tracked there
+# (tools-check), so a tool written since is Coax or says its Firm reason:.
+# A folder that has moved since says so in a line "# moved: OLD/ -> NEW/", and a
+# listed path under NEW/ must have been tracked there under OLD/.
+# moved: metaverse/ -> metaverse/worlds/
+# moved: metaverse-engine/ -> metaverse/engine/
+# moved: tools/coax-nostr/ -> nostr/coax-nostr/
+# moved: tools/coax-unicode/ -> coax/tests/unicode-tools/
+# moved: apps/openagents-ios/ -> apps/ios/
+# moved: coax/book/ -> books/coax/
+# moved: aethyr/book/ -> books/metaverse-engine/
+# moved: coax/web/api/ -> services/api/
+# moved: coax/web/agent/ -> services/agent/
+# moved: coax/web/project/ -> services/project/
+# moved: coax/web/voice/ -> services/voice/
+# moved: coax/web/unlock/ -> services/unlock/
+# moved: coax/lib/microcoder/ -> coax-libs/microcoder/
+books/coax/check-examples.sh
+books/coax/check-structure.py
+books/coax/examples/ch20_interop/run.sh
+books/coax/examples/ch24_workflow/run.sh
+coax/check-proto-cap.sh
+coax/lib/gateway/fixtures/gen.py
+coax/lib/gateway/live.sh
+coax/lib/gateway/smoke.sh
+coax/lib/gateway/smoke_server.py
+coax/lib/nostr/fixtures/json_suite.py
+coax/lib/nostr/fixtures/nip42_events.ts
+coax/platform/tls-env.sh
+coax/tests/browser_status.js
+coax/tests/net/relay_poll_budget.sh
+coax/tests/net/tls.sh
+coax/tests/nostr/phrase_gate_format.test.ts
+coax/tests/nostr/rust_relay_sandbox.sh
+coax/tests/qr/capture_reference.ts
+coax/tests/run.sh
+coax/tools/coax_lldb.py
+coax/tools/differential.py
+coax/web/cdn.sh
+coax/web/check-visuals.sh
+coax/web/chrome.ts
+coax/web/deploy.sh
+coax/web/frametime.ts
+coax/web/golden-check.sh
+coax/web/golden-pages.test.ts
+coax/web/golden-pages.ts
+coax/web/golden-policy.test.ts
+coax/web/golden-policy.ts
+coax/web/golden-serve.ts
+coax/web/goldens.ts
+coax/web/http-requests.test.ts
+coax/web/nip-pages.py
+coax/web/og-card.py
+coax/web/og-render.ts
+coax/web/og.test.ts
+coax/web/og.ts
+coax/web/perf.ts
+coax/web/pin.sh
+coax/web/place-reload.ts
+coax/web/playtest-switch.sh
+coax/web/realms.test.ts
+coax/web/realms.ts
+coax/web/release.sh
+coax/web/rollback.sh
+coax/web/scene-ready.test.ts
+coax/web/serve.sh
+coax/web/smoke.sh
+coax/web/storage.test.ts
+coax/web/strip.ts
+coax/web/style-check.ts
+coax/web/style-measures.test.ts
+coax/web/style-measures.ts
+coax/web/tests/home_live_browser.ts
+coax/web/tests/home_live_wasm.test.ts
+coax/web/tests/home_pylon_browser.ts
+coax/web/tests/home_pylon_ui.test.ts
+coax/web/tests/home_runtime.ts
+coax/web/tests/nip_pages.py
+coax/web/tests/nip_pages_http.py
+coax/web/tests/pylon-live.ts
+coax/web/tests/wasm_isolation.py
+coax/web/toolchain.sh
+coax/web/upload.py
+coax/web/wasm.sh
+scripts/coax-release.sh
+coax/tests/unicode-tools/tables.py
+
+# 2026-11-02: found by tools-check's first enforced run (release.sh) with neither a
+# Firm reason: line nor a place on this list; written after the 2026-10-30 rule or
+# missed by the first sweep. Each is ported, or gets a Firm reason: header and leaves.
+books/coax/capability-claims.py
+coax/lib/text/fixtures/regex_suite.py
+coax/tests/bounded.sh
+coax/tests/nostr/ncryptsec_vector.sh
+coax/tests/systemone-lifecycle.sh
+coax/tests/systemone-process-lifecycle.sh
+coax/tools/bounded_process.py
+coax/tools/native_check_baseline.py
+coax/tools/native_check_execution.py
+coax/tools/native_checks.py
+coax/tools/native_execution_identities.py
+coax/tools/native_execution_policy.py
+coax/tools/native_forall_execution.py
+coax/tools/native_forall_policy.py
+coax/tools/native_semantics_execution.py
+coax/tools/native_semantics_policy.py
+coax/web/smoke-compare.sh
+coax/web/tests/smoke_compare_test.sh
