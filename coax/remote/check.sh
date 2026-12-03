@@ -277,45 +277,60 @@ changed_since() {   # the files changed since $arg, in $out/changed
 }
 _realms_assets_synced=0
 ensure_realms_assets() {
+  [[ -d metaverse ]] || return 0
   [[ "$_realms_assets_synced" == 1 ]] && return 0
   _realms_assets_synced=1
-  step assets-sync coax/web/tool.sh assets-sync --group realms || status=1
+  step assets-sync "$coax_dir/web/tool.sh" assets-sync --group realms || status=1
 }
 reports() {
   ensure_realms_assets
-  step tools-check coax/web/tool.sh tools-check || status=1
-  step remote-cleanup coax/remote/test-remote.sh || status=1
-  step after-gates coax/remote/test-after.sh || status=1
-  step release-rules metaverse/room/test-vm-deploy.sh || status=1   # a promotion pins its build; a release holds staging (#13398)
-  step serve-image coax/web/serve-parts.sh --check || status=1   # the production serve image's Dockerfile compiles serve.c with every part (#13447)
-  step everglade-parity coax/web/tool.sh everglade-parity || status=1
+  step tools-check "$coax_dir/web/tool.sh" tools-check || status=1
+  step remote-cleanup "$coax_dir/remote/test-remote.sh" || status=1
+  step after-gates "$coax_dir/remote/test-after.sh" || status=1
+  if [[ -f metaverse/room/test-vm-deploy.sh ]]; then
+    step release-rules metaverse/room/test-vm-deploy.sh || status=1   # a promotion pins its build; a release holds staging (#13398)
+  fi
+  if [[ -f "$coax_dir/web/serve-parts.sh" && -d metaverse ]]; then
+    step serve-image "$coax_dir/web/serve-parts.sh" --check || status=1   # the production serve image's Dockerfile compiles serve.c with every part (#13447)
+  fi
+  if [[ -f metaverse/tools/everglade-parity.coax ]]; then
+    step everglade-parity "$coax_dir/web/tool.sh" everglade-parity || status=1
+  fi
   # Splice's page is built with its content tables' own bytes (#13404)
-  step splice-content coax/web/tool.sh metaverse/worlds/splice-bots/tools/content-check.coax metaverse/worlds/splice-bots/content/splice.content --check || status=1
+  if [[ -f metaverse/worlds/splice-bots/tools/content-check.coax ]]; then
+    step splice-content "$coax_dir/web/tool.sh" metaverse/worlds/splice-bots/tools/content-check.coax metaverse/worlds/splice-bots/content/splice.content --check || status=1
+  fi
   # Everglade's tables hold their rules, and the kept tables of the release before are the revision before them (#13408)
-  step everglade-content coax/web/tool.sh metaverse/everglade/model/tools/content-check.coax metaverse/everglade/content/everglade.content || status=1
-  rig_checks
-  step wire-check coax/web/tool.sh wire-check || status=1
-  step layer-check coax/web/tool.sh layer-check || status=1
+  if [[ -f metaverse/everglade/model/tools/content-check.coax ]]; then
+    step everglade-content "$coax_dir/web/tool.sh" metaverse/everglade/model/tools/content-check.coax metaverse/everglade/content/everglade.content || status=1
+  fi
+  [[ -d metaverse/everglade ]] && rig_checks
+  step wire-check "$coax_dir/web/tool.sh" wire-check || status=1
+  step layer-check "$coax_dir/web/tool.sh" layer-check || status=1
   # the editor has no look of its own: the frames set in the mono skin, as the chat page (#13416)
-  step editor-skin coax/web/tool.sh editor-skin-check || status=1
-  native_style
-  migrations
-  step prepush-replay coax/web/tool.sh prepush --replay-check || status=1
-  step wgsl coax/web/tool.sh coax/web/wgsl-module.coax --site --check || status=1
-  # each realm's reference for agents is what its sources write (#13430)
-  step agent-reference coax/web/tool.sh agent-reference --check || status=1
-  visuals
-  generated
-  pack_reader_c
-  desktop_units
-  packs_admitted
-  host_core
-  format_profiles
-  frame_plan_h
-  frame_plan_walk
-  app_realms
-  pack_cells
-  cards
+  if [[ -d metaverse ]]; then
+    step editor-skin "$coax_dir/web/tool.sh" editor-skin-check || status=1
+    native_style
+  fi
+  [[ -f services/api/migration-check.coax ]] && migrations
+  step prepush-replay "$coax_dir/web/tool.sh" prepush --replay-check || status=1
+  if [[ -d metaverse ]]; then
+    step wgsl "$coax_dir/web/tool.sh" "$coax_dir/web/wgsl-module.coax" --site --check || status=1
+    # each realm's reference for agents is what its sources write (#13430)
+    step agent-reference "$coax_dir/web/tool.sh" agent-reference --check || status=1
+    visuals
+    generated
+    pack_reader_c
+    desktop_units
+    packs_admitted
+    host_core
+    format_profiles
+    frame_plan_h
+    frame_plan_walk
+    app_realms
+    pack_cells
+    cards
+  fi
 }
 # The API's migrations (#13301, services/api/migrations/README.md): a new one takes a number above
 # BASE's and no other file's, one that landed never changes (migrations.sha256), and schema.sql is
