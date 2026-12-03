@@ -320,7 +320,7 @@ case "${1:-}" in
       git -C "$root" worktree prune
       git -C "$root" worktree add -q --detach --no-checkout "$co" "$mref" || exit 1
     fi
-    git -C "$co" sparse-checkout set --cone coax/remote vendor/coax || exit 1
+    git -C "$co" sparse-checkout set --cone --skip-checks coax/remote vendor || exit 1
     if [[ -d "$co/coax" && ! -L "$co/coax" ]] && [[ "$(git -C "$co" ls-tree "$mref" coax 2> /dev/null | awk '{print $2}')" == 120000 ]]; then
       rm -rf "$co/coax"
     fi
