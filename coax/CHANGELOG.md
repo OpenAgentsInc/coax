@@ -15,7 +15,7 @@ versions. [`STATUS.md`](STATUS.md) describes current support;
 
 ## 0.53.0 — Standalone Coax Repository — 2026-12-02
 
-Commit: pending
+Commit: [`856a4f04131929dbcca3bbe73e2fc987db82f0cf`](https://github.com/OpenAgentsInc/coax/commit/856a4f04131929dbcca3bbe73e2fc987db82f0cf)
 
 - Extract the Coax compiler, core standard libraries, generic Web/WebGPU host,
   and Coax Book into standalone public repository `OpenAgentsInc/coax` (from
