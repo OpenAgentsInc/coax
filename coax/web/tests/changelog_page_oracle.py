@@ -120,7 +120,7 @@ class ChangelogOracle(unittest.TestCase):
     def fixture(self, note='- Encode [source](STATUS.md) <script> & "quote" safely.', version=None, title="Bounded Release Checks"):
         version = version or self.version
         digest = "1" * 40
-        return f"# Coax changelog\n\n## {version} — {title} — 2026-10-31\n\nCommit: [`{digest}`](https://github.com/OpenAgentsInc/openagents/commit/{digest})\n\n{note}\n"
+        return f"# Coax changelog\n\n## {version} — {title} — 2026-10-31\n\nCommit: [`{digest}`](https://github.com/OpenAgentsInc/coax/commit/{digest})\n\n{note}\n"
 
     def run_tool(self, root, mode):
         return subprocess.run([str(self.tool), mode], cwd=root, capture_output=True, text=True, timeout=30)
