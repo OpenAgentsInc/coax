@@ -222,6 +222,7 @@ const ErrorInfo ERRORS[] = {
     {"E0705", "shader entry point not found", "coax spirv --vertex NAME and --fragment NAME make entry points of procedures declared in the file or the units it loads. Name one of them, spelled as declared."},
     {"E0706", "outside the WGSL writer", "coax wgsl writes a whole module the way lib/compiler/wgsl.coax does. The construct named in the message is one that writer doesn't accept; rewrite it with what coax spirv lowers, or keep it in the C library."},
     {"E0707", "outside the Metal graphics writer", "coax metal --vertex/--fragment writes the checked graphics subset in lib/compiler/metal-shader.coax. Keep portable storage layouts, stage interfaces and the reported resource slot limits."},
+    {"E0708", "outside the freestanding C11 profile", "coax c --freestanding emits ISO C11 freestanding code with zero libc dependencies (only <stddef.h>, <stdint.h>, <stdbool.h> and extern coax_os_trap). print(...) and #transaction are refused under --freestanding; with --no-float, f32/f64 types, float literals and floating-point operations are also refused."},
 
     // ---- E08xx: generic structs ----
     {"E0800", "generic struct without arguments", "A type that names a generic struct gives an argument for each parameter: Pair(int), Box(f64, 4). A literal Pair.{a = 1, b = 2} deduces them from its fields instead."},

@@ -812,9 +812,12 @@ struct EmitOptions {
   bool cuda = false;     // CUDA C for NVRTC: the compute subset (lib/compiler/compute.coax)
   bool quantity_device = false; // device output is outside initial quantity qualification
   bool metal_compute = false;  // Metal Shading Language compute kernels: the same subset, f64 as float-float
+  bool freestanding = false;  // --freestanding: ISO C11 freestanding headers only, coax_os_trap, zero libc
+  bool no_float = false;  // --no-float (with --freestanding): refuse float types, literals and operations
   int32_t split = 0;  // --split N: a --library unit's C as N translation units and a shared one (#12938)
   uint64_t split_unit = 512 << 10;  // --split-unit BYTES: one translation unit per this many bytes of procedures' C
 };
+bool freestanding_admit(const File *file, const EmitOptions &opts);
 std::string emit_c(const File *file, const EmitOptions &opts);
 // Marks the procedures that reach a check unit as check code (never emitted);
 // E0616, and false, when main or an #export_c procedure is one of them.

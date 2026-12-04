@@ -73,13 +73,60 @@ static void coax_tx_close(coax_tx_context *tx, _Bool rollback) {
 
 // Isolate the seed's complete generated runtime from the caller's symbols.
 // Every definition is private to this translation unit, including exports.
-static std::string strict_math_runtime() {
+static std::string strict_math_runtime(bool freestanding = false) {
   std::string s=R"COAXNOTICE(/* Fixed Coax math, derived from fdlibm.
 Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 Developed at SunSoft, a Sun Microsystems, Inc. business.
 Permission to use, copy, modify, and distribute this software is freely
 granted, provided that this notice is preserved. */
 )COAXNOTICE";
+  if (freestanding) {
+    std::string body = STRICT_MATH_SEED;
+    size_t start = body.find("/* Types */");
+    if (start != std::string::npos) body.erase(0, start);
+    for (const auto &[from, to] : {
+             std::pair{"COAX_coax_", "COAX_coax_sm_"},
+             {"COAX_LAYOUT(", "_Static_assert("},
+             {"coax_t_", "coax_sm_t_"},
+             {"coax_v_", "coax_sm_v_"},
+             {"coax_a66_u64", "coax_sm_a66_u64"},
+             {"coax_a69_u64", "coax_sm_a69_u64"},
+             {"coax_a3_f64", "coax_sm_a3_f64"},
+             {"coax_a6_f64", "coax_sm_a6_f64"},
+             {"coax_k0", "coax_sm_k0"},
+             {"coax_elem_", "coax_sm_elem_"},
+             {"coax_mkview_", "coax_sm_mkview_"},
+             {"coax_p_", "coax_sm_p_"},
+             {"SM_", "coax_sm_"},
+             {"fabs(", "coax_fs_fabs("},
+             {"floor(", "coax_fs_floor("},
+             {"coax_sm_a69_u64 l_p = ((coax_sm_a69_u64){0});", "coax_sm_a69_u64 l_p; coax_fs_memset(&l_p, 0, sizeof l_p);"},
+             {"coax_sm_a3_f64 l_f = ((coax_sm_a3_f64){0});", "coax_sm_a3_f64 l_f; coax_fs_memset(&l_f, 0, sizeof l_f);"},
+         }) {
+      size_t at = 0;
+      while ((at = body.find(from, at)) != std::string::npos) { body.replace(at, strlen(from), to); at += strlen(to); }
+    }
+    size_t at = 0;
+    while ((at = body.find("\ndouble coax_sm_", at)) != std::string::npos) { body.insert(at + 1, "static "); at += 8; }
+    s += body;
+    for (const char *name : {"sin", "cos", "exp", "log"})
+      s += "\nstatic float coax_sm_" + std::string(name) + "f(float x) { return (float)coax_sm_" + name + "((double)x); }\n";
+    s += "\nstatic double coax_sm_tan(double x) { return coax_sm_sin(x) / coax_sm_cos(x); }\n";
+    s += "static float coax_sm_tanf(float x) { return (float)coax_sm_tan((double)x); }\n";
+    s += "static double coax_sm_pow(double x, double y) {\n"
+         "  if (y == 0.0 || x == 1.0) return 1.0;\n"
+         "  if (x != x || y != y) return __builtin_nan(\"\");\n"
+         "  if (x > 0.0) return coax_sm_exp(y * coax_sm_log(x));\n"
+         "  if (x == 0.0) return y > 0.0 ? 0.0 : __builtin_inf();\n"
+         "  double iy = coax_fs_floor(y);\n"
+         "  if (iy != y) return __builtin_nan(\"\");\n"
+         "  double r = coax_sm_exp(y * coax_sm_log(-x));\n"
+         "  double half = iy * 0.5;\n"
+         "  return coax_fs_floor(half) == half ? r : -r;\n"
+         "}\n";
+    s += "static float coax_sm_powf(float x, float y) { return (float)coax_sm_pow((double)x, (double)y); }\n";
+    return s;
+  }
   s+=STRICT_MATH_SEED;
   for (const auto &[from,to] : {std::pair{"coax_","coax_sm_"}, {"SM_","coax_sm_"}, {"COAX_","COAX_SM_"}}) {
     size_t at=0;
@@ -89,6 +136,184 @@ granted, provided that this notice is preserved. */
   while((at=s.find("\ndouble coax_sm_",at))!=std::string::npos) {s.insert(at+1,"static ");at+=8;}
   for (const char *name : {"sin","cos","exp","log"})
     s += "\nstatic float coax_sm_"+std::string(name)+"f(float x) { return (float)coax_sm_"+name+"((double)x); }\n";
+  return s;
+}
+
+static const char *FREESTANDING_RUNTIME_HEAD = R"COAXRT(/* Freestanding Coax C11 runtime: ISO C11 freestanding headers only, zero libc. */
+#pragma STDC FP_CONTRACT OFF
+#if defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#endif
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+typedef struct { const char *data; int64_t count; } coax_string;
+#define COAX_STR(lit, n) ((coax_string){(lit), (n)})
+#if defined(__cplusplus)
+#define COAX_NORETURN [[noreturn]]
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define COAX_NORETURN _Noreturn
+#elif defined(__GNUC__)
+#define COAX_NORETURN __attribute__((noreturn))
+#else
+#define COAX_NORETURN
+#endif
+
+extern COAX_NORETURN void coax_os_trap(const char *file, int32_t line, const char *what);
+COAX_NORETURN static void coax_trap(const char *what, int32_t line) {
+  coax_os_trap(coax_source_path, line, what);
+}
+
+static inline int coax_fs_memcmp(const void *a, const void *b, size_t n) {
+  const unsigned char *x = (const unsigned char *)a;
+  const unsigned char *y = (const unsigned char *)b;
+  for (size_t i = 0; i < n; i++) {
+    if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+  }
+  return 0;
+}
+static inline void *coax_fs_memcpy(void *dst, const void *src, size_t n) {
+  unsigned char *d = (unsigned char *)dst;
+  const unsigned char *s = (const unsigned char *)src;
+  for (size_t i = 0; i < n; i++) d[i] = s[i];
+  return dst;
+}
+static inline void *coax_fs_memset(void *dst, int c, size_t n) {
+  unsigned char *d = (unsigned char *)dst;
+  for (size_t i = 0; i < n; i++) d[i] = (unsigned char)c;
+  return dst;
+}
+
+#define COAX_INT_OPS(T, N, SIGNED, MIN)                                                                  \
+  static inline T coax_add_##N(T a, T b, int32_t l) { T r; if (__builtin_add_overflow(a, b, &r)) coax_trap("integer overflow in '+'", l); return r; } \
+  static inline T coax_sub_##N(T a, T b, int32_t l) { T r; if (__builtin_sub_overflow(a, b, &r)) coax_trap("integer overflow in '-'", l); return r; } \
+  static inline T coax_mul_##N(T a, T b, int32_t l) { T r; if (__builtin_mul_overflow(a, b, &r)) coax_trap("integer overflow in '*'", l); return r; } \
+  static inline T coax_neg_##N(T a, int32_t l) { T r; if (__builtin_sub_overflow((T)0, a, &r)) coax_trap("integer overflow in unary '-'", l); return r; } \
+  static inline T coax_wadd_##N(T a, T b) { T r; __builtin_add_overflow(a, b, &r); return r; }         \
+  static inline T coax_wsub_##N(T a, T b) { T r; __builtin_sub_overflow(a, b, &r); return r; }         \
+  static inline T coax_wmul_##N(T a, T b) { T r; __builtin_mul_overflow(a, b, &r); return r; }         \
+  static inline T coax_wneg_##N(T a) { T r; __builtin_sub_overflow((T)0, a, &r); return r; }           \
+  static inline T coax_div_##N(T a, T b, int32_t l) {                                                   \
+    if (b == 0) coax_trap("division by zero", l);                                                       \
+    if (SIGNED && a == MIN && b == (T)-1) coax_trap("integer overflow in '/'", l);                      \
+    return (T)(a / b);                                                                                  \
+  }                                                                                                     \
+  static inline T coax_mod_##N(T a, T b, int32_t l) {                                                   \
+    if (b == 0) coax_trap("division by zero in '%'", l);                                                \
+    if (SIGNED && b == (T)-1) return 0;                                                                 \
+    return (T)(a % b);                                                                                  \
+  }                                                                                                     \
+  static inline T coax_shl_##N(T a, int64_t b, int32_t l) {                                             \
+    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) coax_trap("shift amount out of range", l);            \
+    return (T)((uint64_t)a << b);                                                                       \
+  }                                                                                                     \
+  static inline T coax_shr_##N(T a, int64_t b, int32_t l) {                                             \
+    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) coax_trap("shift amount out of range", l);            \
+    return (T)(a >> b);                                                                                 \
+  }
+COAX_INT_OPS(int8_t, s8, 1, INT8_MIN)
+COAX_INT_OPS(int16_t, s16, 1, INT16_MIN)
+COAX_INT_OPS(int32_t, s32, 1, INT32_MIN)
+COAX_INT_OPS(int64_t, s64, 1, INT64_MIN)
+COAX_INT_OPS(uint8_t, u8, 0, 0)
+COAX_INT_OPS(uint16_t, u16, 0, 0)
+COAX_INT_OPS(uint32_t, u32, 0, 0)
+COAX_INT_OPS(uint64_t, u64, 0, 0)
+
+static inline int64_t coax_index(int64_t i, int64_t n, int32_t l) {
+  if (i < 0 || i >= n) coax_trap("index out of bounds", l);
+  return i;
+}
+static inline void coax_slice_check(int64_t lo, int64_t hi, int64_t n, int32_t l) {
+  if (lo < 0 || hi < lo || hi > n) coax_trap("slice out of bounds", l);
+}
+static inline uint8_t coax_byte(coax_string s, int64_t i, int32_t l) { return (uint8_t)s.data[coax_index(i, s.count, l)]; }
+static inline coax_string coax_substr(coax_string s, int64_t lo, int64_t hi, int32_t l) {
+  coax_slice_check(lo, hi, s.count, l);
+  coax_string r = {s.data + lo, hi - lo};
+  return r;
+}
+static inline _Bool coax_string_eq(coax_string a, coax_string b) {
+  return a.count == b.count && (a.count == 0 || coax_fs_memcmp(a.data, b.data, (size_t)a.count) == 0);
+}
+
+static inline int64_t coax_cast_ss(int64_t v, int64_t lo, int64_t hi, int32_t l) {
+  if (v < lo || v > hi) coax_trap("cast out of range", l);
+  return v;
+}
+static inline uint64_t coax_cast_su(int64_t v, uint64_t hi, int32_t l) {
+  if (v < 0 || (uint64_t)v > hi) coax_trap("cast out of range", l);
+  return (uint64_t)v;
+}
+static inline int64_t coax_cast_us(uint64_t v, int64_t hi, int32_t l) {
+  if (v > (uint64_t)hi) coax_trap("cast out of range", l);
+  return (int64_t)v;
+}
+static inline uint64_t coax_cast_uu(uint64_t v, uint64_t hi, int32_t l) {
+  if (v > hi) coax_trap("cast out of range", l);
+  return v;
+}
+static inline _Bool coax_bytes_overlap(const void *a, int64_t n, const void *b, int64_t m) {
+  if(n<=0 || m<=0) return 0;
+  uintptr_t x=(uintptr_t)a,y=(uintptr_t)b;
+  return x<=y ? y-x<(uint64_t)n : x-y<(uint64_t)m;
+}
+)COAXRT";
+
+static const char *FREESTANDING_FLOAT_RUNTIME = R"COAXRT(
+static inline int64_t coax_ftoi_s(double v, int64_t lo, int64_t hi, int32_t l) {
+  if (!(v >= -9223372036854775808.0 && v < 9223372036854775808.0)) coax_trap("cast out of range", l);
+  int64_t i = (int64_t)v;
+  if (i < lo || i > hi) coax_trap("cast out of range", l);
+  return i;
+}
+static inline float coax_f32_from_bits(uint32_t x){float f;coax_fs_memcpy(&f,&x,4);return f;}
+static inline double coax_f64_from_bits(uint64_t x){double f;coax_fs_memcpy(&f,&x,8);return f;}
+static inline uint32_t coax_f32_bits(float f){uint32_t x;coax_fs_memcpy(&x,&f,4);return x;}
+static inline uint64_t coax_f64_bits(double f){uint64_t x;coax_fs_memcpy(&x,&f,8);return x;}
+static inline double coax_fs_fabs(double x) { return coax_f64_from_bits(coax_f64_bits(x) & UINT64_C(0x7fffffffffffffff)); }
+static inline float coax_fs_fabsf(float x) { return coax_f32_from_bits(coax_f32_bits(x) & UINT32_C(0x7fffffff)); }
+static inline double coax_fs_floor(double x) {
+  if (x == 0.0 || !(x == x) || coax_fs_fabs(x) >= 4503599627370496.0) return x;
+  int64_t i = (int64_t)x;
+  double d = (double)i;
+  return d > x ? d - 1.0 : d;
+}
+static inline float coax_fs_floorf(float x) {
+  if (x == 0.0f || !(x == x) || coax_fs_fabsf(x) >= 8388608.0f) return x;
+  int32_t i = (int32_t)x;
+  float f = (float)i;
+  return f > x ? f - 1.0f : f;
+}
+static inline double coax_fs_sqrt(double x) {
+  if (x != x) return x;
+  if (x < 0.0) return __builtin_nan("");
+  if (x == 0.0 || !(x - x == 0.0)) return x;
+  double scale = 1.0;
+  uint64_t b = coax_f64_bits(x);
+  if ((b >> 52) == 0) { x *= 0x1p+54; scale = 0x1p-27; b = coax_f64_bits(x); }
+  double y = coax_f64_from_bits((b >> 1) + UINT64_C(0x1ff8000000000000));
+  for (int i = 0; i < 6; i++) y = 0.5 * (y + x / y);
+  return y * scale;
+}
+static inline float coax_fs_sqrtf(float x) { return (float)coax_fs_sqrt((double)x); }
+static inline float coax_to_f32(double v, int32_t l) {
+  if (v == v && (v - v) == 0.0 && coax_fs_fabs(v) >= 3.4028235677973366e38) coax_trap("cast out of range", l);
+  return (float)v;
+}
+static inline uint64_t coax_ftoi_u(double v, uint64_t hi, int32_t l) {
+  if (!(v > -1.0 && v < 18446744073709551616.0)) coax_trap("cast out of range", l);
+  uint64_t u = (uint64_t)v;
+  if (u > hi) coax_trap("cast out of range", l);
+  return u;
+}
+)COAXRT";
+
+static std::string freestanding_runtime(bool no_float) {
+  std::string s = FREESTANDING_RUNTIME_HEAD;
+  if (!no_float) s += FREESTANDING_FLOAT_RUNTIME;
   return s;
 }
 
@@ -1514,6 +1739,18 @@ struct Emitter {
       return "precise::" + name;
     }
     if (opts.metal) return e->intrinsic == Intrinsic::abs ? "abs" : name;
+    if (opts.freestanding) {
+      const bool f32 = e->type == &T_F32;
+      if (e->intrinsic == Intrinsic::abs) return f32 ? "coax_fs_fabsf" : "coax_fs_fabs";
+      if (e->intrinsic == Intrinsic::floor) return f32 ? "coax_fs_floorf" : "coax_fs_floor";
+      if (e->intrinsic == Intrinsic::sqrt) return f32 ? "coax_fs_sqrtf" : "coax_fs_sqrt";
+      if (e->intrinsic == Intrinsic::sin || e->intrinsic == Intrinsic::cos ||
+          e->intrinsic == Intrinsic::exp || e->intrinsic == Intrinsic::log ||
+          e->intrinsic == Intrinsic::tan || e->intrinsic == Intrinsic::pow) {
+        strict_math = true;
+        return "coax_sm_" + name + (f32 ? "f" : "");
+      }
+    }
     if (!opts.cuda && (e->intrinsic==Intrinsic::sin || e->intrinsic==Intrinsic::cos ||
                       e->intrinsic==Intrinsic::exp || e->intrinsic==Intrinsic::log)) {
       strict_math=true;
@@ -2850,14 +3087,16 @@ struct Emitter {
   // keep the by-value form, which reads better and costs nothing.
   static constexpr int32_t kInPlaceBytes = 4096;
   bool in_place_type(Type t) const {
-    return !device() && !t->physical && (t->kind == TypeKind::struct_ || t->kind == TypeKind::array) && t->size >= kInPlaceBytes;
+    const int32_t limit = opts.freestanding ? 64 : kInPlaceBytes;
+    return !device() && !t->physical && (t->kind == TypeKind::struct_ || t->kind == TypeKind::array) && t->size >= limit;
   }
   bool in_place_lit(const Expr *e) const {
     return e && e->kind == ExprKind::struct_lit && in_place_type(e->type) && !control(e);
   }
   // Writes t's zeros and declared defaults over *ptr.
   std::string clear_in_place(Type t, const std::string &ptr) {
-    return needs_init(t) ? "coax_initp_" + tag(t) + "(" + ptr + ");" : "memset(" + ptr + ", 0, sizeof *(" + ptr + "));";
+    return needs_init(t) ? "coax_initp_" + tag(t) + "(" + ptr + ");"
+                         : std::string(opts.freestanding ? "coax_fs_memset(" : "memset(") + ptr + ", 0, sizeof *(" + ptr + "));";
   }
   // Stores struct literal e into *ptr, a stable pointer expression. The
   // explicit values are evaluated first, in source order, since they may
@@ -3014,7 +3253,7 @@ struct Emitter {
         }
         std::string decl = (n32 && n32->narrow_vars.count(s) ? std::string("int32_t") : c_type(s->type)) + " " + local_name(s->name);
         // A large local is built in place, not copied from a temporary (#13735).
-        if (s->expr ? in_place_lit(s->expr) : !s->uninit && in_place_type(s->type) && needs_init(s->type)) {
+        if (s->expr ? in_place_lit(s->expr) : !s->uninit && in_place_type(s->type) && (opts.freestanding || needs_init(s->type))) {
           line(decl + ";");
           if (s->expr) build_in_place("&" + local_name(s->name), s->expr);
           else line(clear_in_place(s->type, "&" + local_name(s->name)));
@@ -3940,7 +4179,8 @@ std::string init_functions(const File *file, Emitter &em, std::string *protos_ou
     Type t = init_types[idx];
     std::string c = c_type(t);
     const std::string &tg = init_tags[idx];
-    std::string b = local + "void coax_initp_" + tg + "(" + c + " *v) {\n  memset(v, 0, sizeof *v);\n";
+    std::string b = local + "void coax_initp_" + tg + "(" + c + " *v) {\n  " +
+                    std::string(em.opts.freestanding ? "coax_fs_memset" : "memset") + "(v, 0, sizeof *v);\n";
     if (t->kind == TypeKind::struct_) {
       for (const Field &f : t->struct_decl->fields) {
         if (f.init) b += "  v->" + to_std(f.name) + " = " + em.ex(f.init) + ";\n";
@@ -4031,7 +4271,8 @@ std::string state_defaults(const File *file, Emitter &em) {
     if (!host_default(t)) continue;
     std::string c = c_type(t), tg = tag(t);
     protos += "void coax_default_" + tg + "(" + c + " *p);\n";
-    bodies += "__attribute__((weak)) void coax_default_" + tg + "(" + c + " *p) {\n  memset(p, 0, sizeof *p);\n";
+    bodies += "__attribute__((weak)) void coax_default_" + tg + "(" + c + " *p) {\n  " +
+              std::string(em.opts.freestanding ? "coax_fs_memset" : "memset") + "(p, 0, sizeof *p);\n";
     if (t->kind == TypeKind::struct_) {
       for (const Field &f : t->struct_decl->fields) {
         if (f.init) bodies += "  p->" + to_std(f.name) + " = " + em.ex(f.init) + ";\n";
@@ -4061,8 +4302,8 @@ std::string escape_path(const std::string &path) {
 
 }  // namespace
 
-static std::string source_runtime(const File *file, bool verification = false) {
-  if (file->src->units.size()<2 && !verification) return RUNTIME;
+static std::string source_runtime(const File *file, bool verification = false, bool freestanding = false, bool no_float = false) {
+  if (file->src->units.size()<2 && !verification) return freestanding ? freestanding_runtime(no_float) : std::string(RUNTIME);
   std::string out="struct coax_source_range { int first, last, base, fixed; const char *path; };\n";
   if (verification) {
     const std::string &path = file->src->units.empty() ? file->src->path : file->src->units.front()->canonical;
@@ -4088,7 +4329,8 @@ static std::string source_runtime(const File *file, bool verification = false) {
   out+="static const char *coax_path_for(int line) { const struct coax_source_range *r=coax_find_source(line); return r?r->path:"+
        std::string(verification ? "coax_verification_source_path" : "coax_source_path")+"; }\n";
   out+="static int coax_line_for(int line) { const struct coax_source_range *r=coax_find_source(line); return r?(r->fixed?r->base:r->base+line-r->first):line; }\n";
-  std::string runtime=RUNTIME;std::string needle="coax_source_path, line, what";
+  std::string runtime = freestanding ? freestanding_runtime(no_float) : std::string(RUNTIME);
+  std::string needle="coax_source_path, line, what";
   runtime.replace(runtime.find(needle),needle.size(),"coax_path_for(line), coax_line_for(line), what");
   if (verification) {
     const std::string trap = "COAX_NORETURN static void coax_trap(const char *what, int32_t line) {";
@@ -11139,7 +11381,7 @@ static std::string emit_c_split(const File *file, const EmitOptions &opts, uint6
   std::string inits = init_functions(file, em, &init_protos, &all, &init_uses, true);
   laps.lap("emit.inits");
   const std::string uses = inits + init_uses;
-  std::string shows = show_functions(file, em, &uses, &show_protos, &all);
+  std::string shows = opts.freestanding ? std::string() : show_functions(file, em, &uses, &show_protos, &all);
   laps.lap("emit.shows");
   em.unit_ct_ids = nullptr; em.unit_ct_values = nullptr;
   shared.text = "\n" + inits + shows + "\n" + hosted;
@@ -11153,8 +11395,8 @@ static std::string emit_c_split(const File *file, const EmitOptions &opts, uint6
   const std::string view_uses = uses + shows;
   std::string s = "/* Generated by coax0 from " + file->src->path + " (coax c --split " + std::to_string(units) + "). Do not edit: change the .coax file. */\n";
   s += "static const char *coax_source_path = \"" + escape_path(file->src->path) + "\";\n";
-  s += source_runtime(file);
-  if (em.strict_math) s += strict_math_runtime();
+  s += source_runtime(file, false, opts.freestanding, opts.no_float);
+  if (em.strict_math) s += strict_math_runtime(opts.freestanding);
   if (em.transactions) s += transaction_runtime();
   if (em.erasure) s += ZERO_RUNTIME;
   if (em.barrier) s += BARRIER_RUNTIME;
@@ -11184,6 +11426,114 @@ static std::string emit_c_split(const File *file, const EmitOptions &opts, uint6
   }
   laps.lap("emit.assemble");
   return s;
+}
+
+bool freestanding_admit(const File *file, const EmitOptions &opts) {
+  bool ok = true;
+  std::set<Type> seen_types;
+  std::function<bool(Type)> has_float = [&](Type t) -> bool {
+    if (!t) return false;
+    if (t->physical) return has_float(t->physical);
+    if (t->kind == TypeKind::floating || t->kind == TypeKind::untyped_float) return true;
+    if (!seen_types.insert(t).second) return false;
+    if (t->kind == TypeKind::array || t->kind == TypeKind::view || t->kind == TypeKind::optional) return has_float(t->elem);
+    if (t->kind == TypeKind::result) return has_float(t->elem) || has_float(t->sum_error);
+    if (t->kind == TypeKind::struct_ && t->struct_decl) {
+      for (const Field &f : t->struct_decl->fields) if (has_float(f.type)) return true;
+    }
+    if (t->kind == TypeKind::union_ && t->union_decl) {
+      for (const UnionVariant &v : t->union_decl->variants) if (has_float(v.type)) return true;
+    }
+    return false;
+  };
+  auto check_float_type = [&](Type t, Loc loc, const char *what) {
+    if (!opts.no_float) return;
+    seen_types.clear();
+    if (has_float(t)) {
+      error_at(file->src, loc, "E0708", std::string(what) + " uses floating-point type under --freestanding --no-float",
+               "use integer/fixed-point types or omit --no-float");
+      ok = false;
+    }
+  };
+  std::function<void(const Expr *)> walk_expr = [&](const Expr *e) {
+    if (!e) return;
+    if (e->builtin_print) {
+      error_at(file->src, e->loc, "E0708", "print(...) is not supported under --freestanding",
+               "use a #foreign serial/console output procedure or omit --freestanding");
+      ok = false;
+    }
+    if (opts.no_float) {
+      bool is_float_op = e->kind == ExprKind::float_lit || e->intrinsic != Intrinsic::none ||
+                         (e->byte_intrinsic >= ByteIntrinsic::f32_from_bits && e->byte_intrinsic <= ByteIntrinsic::f64_bits);
+      if (!is_float_op) {
+        seen_types.clear();
+        is_float_op = has_float(e->type);
+      }
+      if (is_float_op) {
+        error_at(file->src, e->loc, "E0708", "floating-point operation or literal is not supported under --freestanding --no-float",
+                 "remove floating-point operations or omit --no-float");
+        ok = false;
+        return;
+      }
+    }
+    walk_expr(e->lhs);
+    walk_expr(e->rhs);
+    walk_expr(e->third);
+    for (const Expr *a : e->args) walk_expr(a);
+    for (const FieldInit &fi : e->fields) walk_expr(fi.value);
+  };
+  std::function<void(const Stmt *)> walk_stmt = [&](const Stmt *s) {
+    if (!s) return;
+    if (s->kind == StmtKind::transaction_) {
+      error_at(file->src, s->loc, "E0708", "#transaction is not supported under --freestanding",
+               "remove #transaction or omit --freestanding");
+      ok = false;
+    }
+    if (s->kind == StmtKind::var || s->kind == StmtKind::for_range || s->kind == StmtKind::for_each)
+      check_float_type(s->type, s->loc, "variable");
+    walk_expr(s->expr);
+    walk_expr(s->expr2);
+    walk_expr(s->target);
+    for (const Stmt *c : s->body) walk_stmt(c);
+    walk_stmt(s->then_);
+    walk_stmt(s->else_);
+    for (const SwitchCase *sc : s->cases) {
+      if (sc->binding) check_float_type(sc->binding->type, sc->binding->loc, "switch binding");
+      walk_expr(sc->enum_pattern);
+      walk_stmt(sc->body);
+    }
+  };
+  if (opts.no_float) {
+    for (const StructDecl *d : file->structs) {
+      const SourceUnit *u = source_unit_at(file->src, d->loc);
+      if (u && u->check_unit) continue;
+      for (const Field &f : d->fields) {
+        check_float_type(f.type, f.loc, "struct field");
+        walk_expr(f.init);
+      }
+    }
+    for (const UnionDecl *d : file->unions) {
+      const SourceUnit *u = source_unit_at(file->src, d->loc);
+      if (u && u->check_unit) continue;
+      for (const UnionVariant &v : d->variants) check_float_type(v.type, v.loc, "union variant");
+    }
+    for (const ConstDecl *c : file->constants) {
+      const SourceUnit *u = source_unit_at(file->src, c->loc);
+      if (u && u->check_unit) continue;
+      check_float_type(c->type, c->loc, "constant");
+    }
+  }
+  bool prune_active = false;
+  const std::unordered_set<const ProcDecl *> reached = reachable_procs(file, opts, &prune_active);
+  const std::set<const ProcDecl *> called = prune_active ? std::set<const ProcDecl *>{} : called_instances(file);
+  for (const ProcDecl *p : file->procs) {
+    if (p->check_unit) continue;
+    if (prune_active ? reached.count(p) == 0 : (p->origin && !called.count(p))) continue;
+    check_float_type(p->ret, p->loc, "procedure return");
+    for (const Param &prm : p->params) check_float_type(prm.type, p->loc, "procedure parameter");
+    walk_stmt(p->body);
+  }
+  return ok;
 }
 
 std::string emit_c(const File *file, const EmitOptions &opts) {
@@ -11236,7 +11586,7 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
   std::string inits = init_functions(file, em, nullptr, &all, &init_uses, opts.library);
   laps.lap("emit.inits");
   const std::string uses = inits + init_uses;
-  std::string shows = show_functions(file, em, &uses, nullptr, &all);
+  std::string shows = opts.freestanding ? std::string() : show_functions(file, em, &uses, nullptr, &all);
   laps.lap("emit.shows");
 
   TypeWriter types;
@@ -11248,8 +11598,8 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
   const std::string view_uses = uses + shows;
   std::string s = "/* Generated by coax0 from " + file->src->path + ". Do not edit: change the .coax file. */\n";
   s += "static const char *coax_source_path = \"" + escape_path(file->src->path) + "\";\n";
-  s += source_runtime(file);
-  if (em.strict_math) s += strict_math_runtime();
+  s += source_runtime(file, false, opts.freestanding, opts.no_float);
+  if (em.strict_math) s += strict_math_runtime(opts.freestanding);
   if (em.transactions) s += transaction_runtime();
   if (em.erasure) s += ZERO_RUNTIME;
   if (em.barrier) s += BARRIER_RUNTIME;
