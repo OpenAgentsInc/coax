@@ -13,7 +13,7 @@ CK_Loc :: struct {line:int;column:int;offset:int;}
 CK_Kind :: enum u8 {invalid;void_;integer;floating;bool_;string_;untyped_int;untyped_float;struct_;enum_;array;view;param;union_;result;optional;}
 CK_Tag :: enum u32 {invalid=0;type_named=1;type_array=2;type_view=3;type_dynamic=4;type_param=5;type_optional=6;
   expr_int=16;expr_float=17;expr_bool=18;expr_string=19;expr_ident=20;expr_call=21;expr_unary=22;expr_binary=23;expr_run=24;expr_field=25;expr_index=26;expr_slice=27;expr_struct=28;expr_array=29;expr_cast=30;expr_ifx=31;expr_enum=32;expr_ct=33;expr_sum=34;expr_null=35;expr_some=36;expr_try=37;expr_or_else=38;
-  stmt_block=40;stmt_expr=41;stmt_var=42;stmt_assign=43;stmt_return=44;stmt_if=45;stmt_while=46;stmt_range=47;stmt_each=48;stmt_break=49;stmt_continue=50;stmt_defer=51;stmt_assert=52;stmt_switch=53;stmt_transaction=54;
+  stmt_block=40;stmt_expr=41;stmt_var=42;stmt_assign=43;stmt_return=44;stmt_if=45;stmt_while=46;stmt_range=47;stmt_each=48;stmt_break=49;stmt_continue=50;stmt_defer=51;stmt_assert=52;stmt_switch=53;stmt_transaction=54;stmt_lease=55;
   proc=64;constant=65;struct_=66;enum_=67;param=68;field=69;member=70;field_init=71;import_=72;check=73;file=74;assert_=75;unit_factor=76;union_=77;variant=78;switch_case=79;effect_name=80;case_binding=81;
 }
 CK_Lowering :: enum u8 {none;spatial_binary;spatial_unary;invalid=255;}
@@ -26,7 +26,7 @@ CK_Node :: struct {a:int;b:int;c:int;d:int;head:int;tail:int;next:int;type:int;p
   origin:int;pristine:int;chain:int;key:string;unit:Q_Unit;unit_form:int;unit_link:int;frame:SP_Frame;spatial_link:int;mutation_proc:int;borrow_binding:int;borrow_owner:int;borrow_writes:int;borrow_returns:int;borrow_calls:int;borrow_next:int;borrow_previous:int;borrow_query:int;retain_head:int;retain_count:int;effect_head:int;effect_loc:CK_Loc;sum_variant:int= -1;propagate_type:int;source_unit:int;retain_return:int;
   mutation_op:u32;frame_decl:bool;lowering:CK_Lowering;mutation_status:CK_Mutation;borrow_status:u8;retain_mark:CR_Phase;retain_incomplete:bool;retain_relation:bool;effect_present:bool;pure_decl:bool;}
 CK_Type :: struct {name:string;size:int;alignment:int=1;bits:int;elem:int;length:int;decl:int;id:int;scope:int;need:int;carrier:int;unit:int;space:SP_Type;retain_fields:int;sum_error:int;sum_payload_offset:int;sum_default:int= -1;kind:CK_Kind;is_signed:bool;readonly_state:u8;retain_presence:u8;retain_mutable:u8;retain_join:u8;}
-CK_Local :: struct {name:string;type:int;loc:CK_Loc;immutable:string;local_backing:bool;decl:int;}
+CK_Local :: struct {name:string;type:int;loc:CK_Loc;immutable:string;local_backing:bool;decl:int;read_lease:bool;}
 CK_Error :: struct {loc:CK_Loc;code:string;message:string;fix:string;}
 // Where a type is being resolved, for $T: which procedure owns the type
 // parameters in scope (generic) and whether this position may bind one (site).

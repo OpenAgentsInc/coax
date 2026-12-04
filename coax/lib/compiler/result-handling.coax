@@ -117,7 +117,7 @@ CF_collect :: (f:CF_Context,id:int,depth:int) #effects(all) {
  if n.kind==CK_Tag.stmt_var && CF_result(f.c,n.type) {if f.flow.count>0 {ignored:=RF_register(f.flow,f.state[0].collected,id,depth);}f.state[0].collected+=1;}
  if n.kind==CK_Tag.stmt_block {at:=n.head;while at!=0 {CF_collect(f,at,depth+1);at=f.c.nodes[at].next;}}
  else if n.kind==CK_Tag.stmt_if {CF_collect(f,n.c,depth);CF_collect(f,n.d,depth);}
- else if n.kind==CK_Tag.stmt_while || n.kind==CK_Tag.stmt_range || n.kind==CK_Tag.stmt_each || n.kind==CK_Tag.stmt_defer || n.kind==CK_Tag.stmt_transaction {CF_collect(f,n.c,depth);}
+ else if n.kind==CK_Tag.stmt_while || n.kind==CK_Tag.stmt_range || n.kind==CK_Tag.stmt_each || n.kind==CK_Tag.stmt_defer || n.kind==CK_Tag.stmt_transaction || n.kind==CK_Tag.stmt_lease {CF_collect(f,n.c,depth);}
  else if n.kind==CK_Tag.stmt_switch {at:=n.head;while at!=0 {CF_collect(f,f.c.nodes[at].b,depth);at=f.c.nodes[at].next;}}
 }
 CF_exit :: (f:CF_Context,scope:int,loc:CK_Loc) #effects(all) {
@@ -160,6 +160,7 @@ CF_expr :: (f:CF_Context,id:int,consume:bool) #effects(all) {
 CF_stmt :: (f:CF_Context,id:int) #effects(all) {
  if id==0 || !f.state[0].alive || !CF_ok(f) {return;}n:=f.c.nodes[id];if !RF_tick(f.flow) || !CK_enter(f.c,n.loc) {return;}defer CK_leave(f.c);
  if n.kind==CK_Tag.stmt_transaction {CF_stmt(f,n.c);return;}
+ if n.kind==CK_Tag.stmt_lease {CF_read(f,n.a);CF_read(f,n.b);CF_stmt(f,n.c);return;}
  if n.kind==CK_Tag.stmt_block {
   f.state[0].depth+=1;at:=n.head;while at!=0 && f.state[0].alive && CF_ok(f) {CF_stmt(f,at);at=f.c.nodes[at].next;}
   if f.state[0].alive {CF_exit(f,f.state[0].depth,n.loc);}

@@ -134,6 +134,8 @@ unit_mutation_schedule() {
 unit_build_profiles() { python3 tests/build_profiles.py; }
 unit_semantic_profiles() { python3 tests/semantic_profiles.py; }
 unit_freestanding() { python3 tests/freestanding.py; }
+unit_lease() { python3 tests/lease.py; }
+unit_bpf() { python3 tests/bpf_profile.py; }
 unit_checker() {
   python3 tests/checker.py && python3 tests/borrow_summaries.py && python3 tests/borrow_summary_systemone.py && \
     COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/retained_borrows.py && \
@@ -300,7 +302,7 @@ unit_spatial() {
 # Every unit, in the order the whole suite runs them.
 UNITS=(pass fail examples pulse python native strict_math native_checks lexer parser budget strings traversal
   provenance query packages steps library_checks authority_cache check_reuse serve parallel_checks job_budget loaded release mutation_schedule
-  build_profiles semantic_profiles freestanding checker systemone results book sources reflection library_tools
+  build_profiles semantic_profiles freestanding lease bpf checker systemone results book sources reflection library_tools
   sequence bounded kept clock debugging nostr constant_time wrapping inline integer_ops nominal_ids handles effect_contracts script_profile transactions compat mul_wide cuda proto_cap proto proto_policy
   proto_message verify wire_checks generated_checks wire_core importer_checks fingerprint_checks
   unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend)

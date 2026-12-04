@@ -127,6 +127,32 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
     }
     CK_stmt(c,s.c);return;
   }
+  if s.kind==CK_Tag.stmt_lease {
+    acq:=CK_value(c,s.a,CK_Hint.{});
+    rel:=CK_value(c,s.b,CK_Hint.{});
+    if rel!=CK_NONE && c.types[rel].kind==CK_Kind.result {CK_error(c,c.nodes[s.b].loc,"E0990","#lease release expression cannot return an unhandled Result","handle errors inside the release adapter");}
+    view_ty:=CK_NONE;
+    if acq!=CK_NONE {
+      if c.types[acq].kind!=CK_Kind.view {
+        CK_error(c,c.nodes[s.a].loc,"E0990",CK_join2(c,"#lease acquire expression must produce a view, found ",c.types[acq].name),"return a [] T or [] const T view from the acquire adapter");
+      }else if s.flag {
+        if CK_readonly(c,acq) {CK_error(c,c.nodes[s.a].loc,"E0992","cannot open a write #lease on a read-only view","use '#lease name read = ...' or acquire a writable view");}
+        else {view_ty=acq;}
+      }else {
+        ro:=CK_intern(c,CK_Kind.view,c.types[acq].elem,1);
+        if !CK_readonly(c,acq) {CK_readonly_coerce(c,s.a,ro);}
+        view_ty=ro;
+      }
+    }
+    c.nodes[id].type=view_ty;
+    mark:=c.state[0].local_count;
+    why:="read lease";if s.flag {why="write lease";}
+    CK_declare_id(c,s.name,view_ty,s.loc2,why,id);
+    if !s.flag {at:=CK_local(c,s.name);if at>=0 {c.locals[at].read_lease=true;}}
+    CK_stmt(c,s.c);
+    c.state[0].local_count=mark;
+    return;
+  }
   if s.kind==CK_Tag.stmt_var {
     declared:=CK_resolve(c,s.d,CK_Access.value);
     // A type that failed to resolve (0) is neither an inline sum nor nondefaultable.
@@ -138,7 +164,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
       parts:=[5] string.["'",s.name,"' is ",c.types[declared].name,CK_join2(c," but is initialized with ",c.types[init].name)];CK_error(c,c.nodes[s.a].loc,"E0325",CK_text(c,parts[..]),fix);
     }
     t:=init;if s.d!=CK_NONE {t=declared;}c.nodes[id].type=t;immutable:="";if c.types[t].kind==CK_Kind.result {immutable="Result binding";}CK_declare_id(c,s.name,t,s.loc,immutable,id);
-    CK_taint_borrow(c,s.name,s.a);return;
+    CK_taint_borrow(c,s.name,s.a);if CK_read_leased(c,s.a) {at:=CK_local(c,s.name);if at>=0 {c.locals[at].read_lease=true;}}return;
   }
   if s.kind==CK_Tag.stmt_assign {
     target_expr:=c.nodes[s.c];
@@ -151,7 +177,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
       else {mismatch:=t!=target;if shift {mismatch=!CK_integer(c,t);}if mismatch {parts:=[4] string.["the target is ",c.types[target].name,", given ",c.types[t].name];CK_error(c,c.nodes[s.a].loc,"E0327",CK_text(c,parts[..]),"");}
         else if CK_integer(c,target) {CK_counter_arithmetic(c,s.loc,op,s.c,CK_NONE);}}
     }else if t!=target {fix:="";if CK_numeric(c,target) && CK_numeric(c,t) {fix=CK_join3(c,"convert it: cast(",c.types[target].name,") x");}parts:=[4] string.["the target is ",c.types[target].name,", assigned ",c.types[t].name];CK_error(c,c.nodes[s.a].loc,"E0327",CK_text(c,parts[..]),fix);}
-    CK_borrow_write(c,id);if target_expr.kind==CK_Tag.expr_ident {CK_taint_borrow(c,target_expr.name,s.a);}return;
+    CK_borrow_write(c,id);if target_expr.kind==CK_Tag.expr_ident {CK_taint_borrow(c,target_expr.name,s.a);if CK_read_leased(c,s.a) {at:=CK_local(c,target_expr.name);if at>=0 {c.locals[at].read_lease=true;}}}return;
   }
   if s.kind==CK_Tag.stmt_return {
     CK_borrow_return(c,id);if c.state[0].defer_depth!=0 {CK_error(c,s.loc,"E0361","a deferred statement cannot return","return after the defer runs instead");return;}
@@ -185,7 +211,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
 CK_always_returns :: (c:CK_Context,id:int)->bool #effects(all) {
   if id<2 {return false;}if !CK_enter(c,c.nodes[id].loc) {return false;}defer CK_leave(c);s:=c.nodes[id];
   if s.kind==CK_Tag.stmt_return {return true;}
-  if s.kind==CK_Tag.stmt_transaction {return CK_always_returns(c,s.c);}
+  if s.kind==CK_Tag.stmt_transaction || s.kind==CK_Tag.stmt_lease {return CK_always_returns(c,s.c);}
   if s.kind==CK_Tag.stmt_block {child:=s.head;while child!=CK_NONE {if CK_always_returns(c,child) {return true;}child=c.nodes[child].next;}return false;}
   if s.kind==CK_Tag.stmt_if {return CK_always_returns(c,s.c) && CK_always_returns(c,s.d);}
   if s.kind==CK_Tag.stmt_switch {at:=s.head;if at==0 {return false;}while at!=0 {if !CK_always_returns(c,c.nodes[at].b) {return false;}at=c.nodes[at].next;}return true;}return false;
@@ -208,7 +234,7 @@ CK_collisions :: (c:CK_Context,library:bool) #effects(all) {
       // further for names that some other module also declares.
       if c.nodes[id].collides {c.nodes[id].clash=c.state[0].clashes;c.state[0].clashes=id;}
       if c.nodes[id].collides && d.kind!=CK_Tag.constant {
-        if d.kind==CK_Tag.proc {if d.flag || d.flag2 {CK_error(c,d.loc,"E0387",CK_join3(c,"C symbol '",d.name,"' is declared by more than one module"),"rename one; #export_c and #foreign names are global C symbols");}}
+        if d.kind==CK_Tag.proc {if d.flag || d.flag2 || d.name2.count!=0 {CK_error(c,d.loc,"E0387",CK_join3(c,"C symbol '",d.name,"' is declared by more than one module"),"rename one; #export_c and #foreign names are global C symbols");}}
         else if library {CK_error(c,d.loc,"E0387",CK_join3(c,"type '",d.name,"' is declared by more than one module, and a C library header spells types by name"),"rename one of them");}
         else if d.scope!=0 {c.types[d.type].scope=d.scope;c.types[d.type].name=CK_join3(c,CK_module_name(c,d.scope),".",d.name);}
       }
@@ -287,6 +313,7 @@ CK_metal_expr :: (c:CK_Context,id:int) #effects(all) {
 CK_metal_stmt :: (c:CK_Context,id:int) #effects(all) {
   if id==CK_NONE {return;}s:=c.nodes[id];if !CK_enter(c,s.loc) {return;}defer CK_leave(c);
   if s.kind==CK_Tag.stmt_while || s.kind==CK_Tag.stmt_range || s.kind==CK_Tag.stmt_each {CK_metal_error(c,s.loc,"a loop");return;}
+  if s.kind==CK_Tag.stmt_lease {CK_metal_error(c,s.loc,"#lease");return;}
   if s.kind==CK_Tag.stmt_assert {CK_metal_error(c,s.loc,"#assert");return;}
   if s.kind==CK_Tag.stmt_var && !CK_metal_type(s.type) {CK_metal_error(c,s.loc,CK_join3(c,"a ",c.types[s.type].name," local"));return;}
   CK_metal_expr(c,s.a);if s.kind==CK_Tag.stmt_assign {CK_metal_expr(c,s.c);}
@@ -432,8 +459,8 @@ CK_run :: (c:CK_Context,used:int,options:CK_Options)->bool #export_c #effects(al
       param:=p.head;while param!=CK_NONE {c.nodes[param].type=CK_resolve(c,c.nodes[param].a,CK_Access.value);param=c.nodes[param].next;}
       c.state[0].site=CK_Site.result;c.nodes[id].type=1;if p.a!=CK_NONE {c.nodes[id].type=CK_resolve(c,p.a,CK_Access.value);}
       c.state[0].generic=CK_NONE;if p.flag2 {CK_foreign(c,id);}
-      if c.nodes[id].generic && p.flag {CK_error(c,p.loc,"E0398",CK_join3(c,"'",p.name,"' has type parameters, so it cannot be #export_c"),"export a procedure with concrete types that does the work");}
-      if p.flag {any_export=true;if p.name=="main" {CK_error(c,p.loc,"E0369","'main' cannot be exported; it is the program's entry point","");}else if p.name.count>=5 && p.name[0..<5]=="coax_" {CK_error(c,p.loc,"E0369","exported names cannot start with 'coax_', which the runtime uses","");}}
+      if c.nodes[id].generic && (p.flag || p.name2.count!=0) {what:=ifx p.flag then "#export_c" else "#bpf_sec";CK_error(c,p.loc,"E0398",CK_join3(c,"'",p.name,CK_join2(c,"' has type parameters, so it cannot be ",what)),"export a procedure with concrete types that does the work");}
+      if p.flag || p.name2.count!=0 {any_export=true;if p.name=="main" {CK_error(c,p.loc,"E0369","'main' cannot be exported; it is the program's entry point","");}else if p.name.count>=5 && p.name[0..<5]=="coax_" {CK_error(c,p.loc,"E0369","exported names cannot start with 'coax_', which the runtime uses","");}}
     }id=p.next;
   }
   id=c.nodes[1].head;while id!=CK_NONE {n:=c.nodes[id];if n.kind==CK_Tag.constant {

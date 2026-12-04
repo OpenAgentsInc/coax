@@ -99,3 +99,38 @@ binary64 midpoint. Direct decimal-to-binary32 rounding remains a separate
 design/migration question. This release does not silently change that behavior.
 Arbitrary native check executables and wider backend conformance remain separate
 roadmap gates. See [`tests/semantic_profiles.py`](tests/semantic_profiles.py).
+
+## Freestanding C11 (`--freestanding`, `--no-float`) and Restricted eBPF C (`--bpf`)
+
+- **`coax c FILE.coax --freestanding [--no-float]`**: emits ISO C11 freestanding output using only `<stddef.h>`, `<stdint.h>`, and `<stdbool.h>`, routing runtime traps to `extern _Noreturn void coax_os_trap(const char *file, int32_t line, const char *what)`. Refuses `print(...)`, `#transaction`, and (with `--no-float`) floating-point types/literals/operations with `E0708`.
+- **`coax c FILE.coax --bpf`** (also admitted by `coax check FILE.coax --bpf`): compiles restricted Coax policy units into Clang `-target bpf -O2 -g -c` C for Linux 6.18+ `sched_ext` (`SEC("struct_ops/...")`) and `lsm/bpf` (`SEC("lsm/...")`).
+  - **Directives**:
+    - `#bpf_license "GPL";` (optional at file scope; defaults to `"GPL"` under `--bpf` and emits `char _license[] SEC("license") = "...";`).
+    - `#bpf_sec("section_name")` on a concrete non-foreign procedure emits `SEC("section_name")` with the Coax procedure's exact C symbol name (e.g., `#bpf_sec("struct_ops/oa_select_cpu")`, `#bpf_sec("lsm/file_open")`).
+    - `#foreign #bpf_helper(ID)` (numeric Linux BPF helper ID `1..1024`) emits `static RET (* const name)(...) = (RET (*)(...))ID;` so Clang lowers calls directly to `call ID` with zero undefined symbols.
+    - `#foreign #bpf_helper("kfunc")` (or bare `#foreign #bpf_helper`) emits an `extern` kfunc prototype resolved by libbpf at load time.
+  - **Check-time verifier enforcement**:
+    - `E0708`: no floating-point types, literals, or operations.
+    - `E0709`: no direct or mutual recursion.
+    - `E0710`: no unbounded loops (`while`, runtime-bounded `for i: 0..<n`, and `for x: slice` are refused; use constant-bounded `for i: 0..<N` or `for x: fixed_array`).
+    - `E0711`: no heap allocation or dynamic memory (`#transaction`, `print(...)`, `#effects(allocates)`, and runtime `string` values are refused).
+    - `E0712`: static stack frame budget `<= 512` bytes per function (including inlined helpers).
+    - `E0713`: only `#pure` / `#effects(reads, writes, traps)` on BPF procedures and whitelisted `#foreign #bpf_helper` declarations whose effects stay within `foreign, reads, writes, traps`; uninitialized locals (`= ---`) and `> 5` parameters on `#bpf_sec` / `#bpf_helper` are refused.
+  - **Fail-closed traps**: bounds, arithmetic, cast, sum-tag, and `#assert` traps lower to a verifier-safe fail-closed early return (`-1` for signed integers, `0` for unsigned/enums, `false` for `bool`, zero-value for aggregates) with zero `abort()`, zero `__builtin_trap()`, and zero undefined external symbols.
+
+## Scoped `#lease` Blocks (S3a)
+
+```coax
+#lease view read = adapter_acquire_read(buf) release adapter_release_read(buf) {
+  sum := checksum(view);
+}
+
+#lease dst write = adapter_acquire_write(buf) release adapter_release_write(buf) {
+  dst[0] = 42;
+}
+```
+
+- Entering `#lease` evaluates `<acquire_expr>` (must produce a view `[] T` or `[] const T`; `read` coerces to `[] const T`, `write` requires writable `[] T`) and binds the immutable scoped view `<binding>`.
+- Exiting via normal fallthrough, `return`, `break`, `continue`, or `try` propagation always runs `<release_expr>` deterministically once (after any inner `defer`s).
+- Compile-time refusal codes: `E0990` (invalid `#lease` form/acquire type), `E0991` (leased view, subslice, alias, or record escapes the block), `E0992` (write through a `read` lease or reassigning the lease binding), `E0993` (in-block release, requeue/conflicting call, direct target mutation, or conflicting nested `#lease`).
+

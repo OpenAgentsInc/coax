@@ -589,21 +589,22 @@ struct Expr {
 };
 
 struct SwitchCase;
-enum class StmtKind : uint8_t { block, expr, var, assign, ret, if_, while_, for_range, for_each, break_, continue_, defer, assert_, switch_, transaction_ };
+enum class StmtKind : uint8_t { block, expr, var, assign, ret, if_, while_, for_range, for_each, break_, continue_, defer, assert_, switch_, transaction_, lease_ };
 
 struct Stmt {
   StmtKind kind;
   Loc loc;
   Slice<Stmt *> body;          // block
   Expr *expr = nullptr;        // expr, var init, assign value, return value, condition,
-                               // for_range lower bound, for_each collection
-  Expr *expr2 = nullptr;       // for_range upper bound
+                               // for_range lower bound, for_each collection, lease acquire
+  Expr *expr2 = nullptr;       // for_range upper bound, lease release
   Expr *target = nullptr;      // assign: the place
-  Str name, name2;             // var; for: element/counter and optional index
+  Str name, name2;             // var; for: element/counter and optional index; lease: view binding
   Loc name2_loc;
   TypeExpr *type_expr = nullptr;  // var: declared type, null when inferred
-  Type type = &T_INVALID;      // var/for: resolved type of `name`
+  Type type = &T_INVALID;      // var/for/lease: resolved type of `name`
   bool uninit = false;         // var: `= ---`; expr: `_ = e;`, a value dropped on purpose
+  bool lease_write = false;    // lease: false = read, true = write
   Tok op = Tok::equal;         // assign: = += -= ...
   uint8_t own_effects = 0;     // assign: the compound update's CK_effects bits
   Stmt *then_ = nullptr, *else_ = nullptr;  // if (then_ is a block), loops and defer (then_)
@@ -652,8 +653,12 @@ struct ProcDecl {
   bool check_unit = false; // check code, never emitted: declared in a check unit (SourceUnit::check_unit) or a caller of such
   bool authority = false; // obligation belongs to the authored source unit
   bool export_c = false;
-  bool inline_c = false;  // #inline: the C lowering copies the body into each caller (inline_notes)
+  bool inline_c = false;  // #inline: the C lowering copies the body into each caller (op 1)
   bool foreign = false;  // #foreign: a C symbol the host provides; no body
+  Str bpf_sec;           // #bpf_sec("..."): ELF section attribute under --bpf
+  bool bpf_helper = false;         // #bpf_helper / #bpf_helper(ID) / #bpf_helper("kfunc")
+  bool bpf_helper_has_id = false;  // true when #bpf_helper(ID) gave a numeric helper ID
+  uint64_t bpf_helper_id = 0;      // numeric Linux BPF helper ID (1..1024)
   bool generic = false;  // has $T type parameters: checked; only its instances are emitted
   Str key;  // an instance: its bindings, length-prefixed, appended to the template's C name
   const ProcDecl *origin = nullptr;  // an instance: the generic procedure it was made from
@@ -762,6 +767,8 @@ struct CheckDecl {
 struct CheckInput;
 struct File {
   bool has_transactions = false;
+  bool has_leases = false;
+  Str bpf_license;       // #bpf_license "..."; (defaults to "GPL" under --bpf)
   ~File();
   std::shared_ptr<CtMemory> ct_memory = std::make_shared<CtMemory>();
   std::vector<std::unique_ptr<Value>> frozen_values;
@@ -814,10 +821,13 @@ struct EmitOptions {
   bool metal_compute = false;  // Metal Shading Language compute kernels: the same subset, f64 as float-float
   bool freestanding = false;  // --freestanding: ISO C11 freestanding headers only, coax_os_trap, zero libc
   bool no_float = false;  // --no-float (with --freestanding): refuse float types, literals and operations
+  bool bpf = false;       // --bpf: restricted Linux eBPF C profile (no float/recursion/unbounded loops/heap, <=512B stack, fail-closed traps)
   int32_t split = 0;  // --split N: a --library unit's C as N translation units and a shared one (#12938)
   uint64_t split_unit = 512 << 10;  // --split-unit BYTES: one translation unit per this many bytes of procedures' C
 };
+bool lease_admit(const File *file);
 bool freestanding_admit(const File *file, const EmitOptions &opts);
+bool bpf_admit(const File *file, const EmitOptions &opts);
 std::string emit_c(const File *file, const EmitOptions &opts);
 // Marks the procedures that reach a check unit as check code (never emitted);
 // E0616, and false, when main or an #export_c procedure is one of them.

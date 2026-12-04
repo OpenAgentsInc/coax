@@ -289,10 +289,19 @@ CK_op :: (op:u32)->string #effects(all) {
   return names[cast(int)op];
 }
 
+CK_read_leased :: (c:CK_Context,id:int)->bool #effects(all) {
+  if id<2 {return false;}e:=c.nodes[id];if !CK_enter(c,e.loc) {return false;}defer CK_leave(c);
+  if e.kind==CK_Tag.expr_ident {at:=CK_local(c,e.name);return at>=0 && c.locals[at].read_lease;}
+  if e.kind==CK_Tag.expr_slice || e.kind==CK_Tag.expr_cast || e.kind==CK_Tag.expr_field || e.kind==CK_Tag.expr_index {return CK_read_leased(c,e.a);}
+  if e.kind==CK_Tag.expr_ifx {return CK_read_leased(c,e.b) || CK_read_leased(c,e.c);}
+  if e.kind==CK_Tag.expr_struct {f:=e.head;while f!=CK_NONE {if CK_read_leased(c,c.nodes[f].a) {return true;}f=c.nodes[f].next;}}
+  if e.kind==CK_Tag.expr_array {a:=e.head;while a!=CK_NONE {if CK_read_leased(c,a) {return true;}a=c.nodes[a].next;}}
+  return false;
+}
 CK_immutable :: (c:CK_Context,id:int)->string #effects(all) {
   e:=c.nodes[id];if e.kind==CK_Tag.expr_ident {local:=CK_local(c,e.name);if local>=0 {return c.locals[local].immutable;}return "constant";}
   if e.kind==CK_Tag.expr_field {if c.types[c.nodes[e.a].type].kind==CK_Kind.struct_ {return CK_immutable(c,e.a);}return "count";}
-  if e.kind==CK_Tag.expr_index {kind:=c.types[c.nodes[e.a].type].kind;if kind==CK_Kind.view {if CK_readonly(c,c.nodes[e.a].type) {return "read-only view";}return "";}if kind==CK_Kind.string_ {return "string byte";}return CK_immutable(c,e.a);}
+  if e.kind==CK_Tag.expr_index {kind:=c.types[c.nodes[e.a].type].kind;if kind==CK_Kind.view {if CK_readonly(c,c.nodes[e.a].type) {if CK_read_leased(c,e.a) {return "read lease";}return "read-only view";}return "";}if kind==CK_Kind.string_ {return "string byte";}return CK_immutable(c,e.a);}
   return "temporary";
 }
 CK_mutable :: (c:CK_Context,id:int,loc:CK_Loc) #effects(all) {
@@ -303,6 +312,8 @@ CK_mutable :: (c:CK_Context,id:int,loc:CK_Loc) #effects(all) {
   else if why=="string byte" {CK_error(c,loc,"E0359","strings are immutable","copy the bytes into a '[N] u8'");}
   else if why=="count" {CK_error(c,loc,"E0359","'.count' cannot be assigned","");}
   else if why=="temporary" {CK_error(c,loc,"E0359","this value is a temporary and cannot be assigned","store it in a variable first");}
+  else if why=="read lease" {CK_error(c,loc,"E0992","cannot write through a read lease","open a write lease ('#lease view write = ...') to modify elements");}
+  else if why=="write lease" {CK_error(c,loc,"E0992","a lease view binding cannot be reassigned","mutate its elements instead, or open a new #lease block");}
   else {CK_error(c,loc,"E0359",CK_join3(c,"a ",why," cannot be assigned"),"copy it into a local variable");}
 }
 CK_field_list :: (c:CK_Context,id:int,members:bool)->string #effects(all) {

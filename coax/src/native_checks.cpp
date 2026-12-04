@@ -148,7 +148,7 @@ struct NativeCheckFacts {
 
   void statement(const Stmt *stmt) {
     if (!stmt) return;
-    if (stmt->kind == StmtKind::switch_) hazard(8, stmt->loc);
+    if (stmt->kind == StmtKind::switch_ || stmt->kind == StmtKind::lease_) hazard(8, stmt->loc);
     if ((stmt->kind == StmtKind::assign || stmt->kind == StmtKind::ret) && stmt->expr && nc_borrowed_type(stmt->expr->type))
       hazard(4, stmt->loc);
     if (stmt->kind == StmtKind::var) {

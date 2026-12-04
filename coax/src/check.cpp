@@ -83,6 +83,8 @@ static_assert(COAX_CK_Tag_expr_some == COAX_PS_Tag_expr_some, "checker/parser AB
 static_assert(COAX_CK_Tag_expr_try == COAX_PS_Tag_expr_try, "checker/parser ABI: expr_try");
 static_assert(COAX_CK_Tag_expr_or_else == COAX_PS_Tag_expr_or_else, "checker/parser ABI: expr_or_else");
 static_assert(COAX_CK_Tag_stmt_switch == COAX_PS_Tag_stmt_switch, "checker/parser ABI: stmt_switch");
+static_assert((uint8_t)StmtKind::lease_ == COAX_CK_Tag_stmt_lease-40, "checker statement ABI: lease");
+static_assert(COAX_CK_Tag_stmt_lease == COAX_PS_Tag_stmt_lease, "checker/parser ABI: stmt_lease");
 static_assert(COAX_CK_Tag_union_ == COAX_PS_Tag_decl_union, "checker/parser ABI: union_");
 static_assert(COAX_CK_Tag_variant == COAX_PS_Tag_decl_variant, "checker/parser ABI: variant");
 static_assert(COAX_CK_Tag_switch_case == COAX_PS_Tag_switch_case, "checker/parser ABI: switch_case");
@@ -97,7 +99,7 @@ static bool checked_expr_tag(uint32_t kind) { switch(kind) {
   default:return false;
 }}
 static bool checked_stmt_tag(uint32_t kind) { switch(kind) {
-  case COAX_CK_Tag_stmt_block:case COAX_CK_Tag_stmt_expr:case COAX_CK_Tag_stmt_var:case COAX_CK_Tag_stmt_assign:case COAX_CK_Tag_stmt_return:case COAX_CK_Tag_stmt_if:case COAX_CK_Tag_stmt_while:case COAX_CK_Tag_stmt_range:case COAX_CK_Tag_stmt_each:case COAX_CK_Tag_stmt_break:case COAX_CK_Tag_stmt_continue:case COAX_CK_Tag_stmt_defer:case COAX_CK_Tag_stmt_assert:case COAX_CK_Tag_stmt_switch:case COAX_CK_Tag_stmt_transaction:return true;
+  case COAX_CK_Tag_stmt_block:case COAX_CK_Tag_stmt_expr:case COAX_CK_Tag_stmt_var:case COAX_CK_Tag_stmt_assign:case COAX_CK_Tag_stmt_return:case COAX_CK_Tag_stmt_if:case COAX_CK_Tag_stmt_while:case COAX_CK_Tag_stmt_range:case COAX_CK_Tag_stmt_each:case COAX_CK_Tag_stmt_break:case COAX_CK_Tag_stmt_continue:case COAX_CK_Tag_stmt_defer:case COAX_CK_Tag_stmt_assert:case COAX_CK_Tag_stmt_switch:case COAX_CK_Tag_stmt_transaction:case COAX_CK_Tag_stmt_lease:return true;
   default:return false;
 }}
 static std::string checked_text(coax_string s) {return std::string(s.data?s.data:"",(size_t)s.count);}
@@ -384,12 +386,12 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
     if(checked_type_tag(v.kind)){auto *p=checked_ref<TypeExpr>(objects,id);p->kind=(TypeExpr::Kind)(v.kind-1);p->loc=loc;p->name=name;p->read_only=v.flag;p->length=v.a && nodes[(size_t)v.a].kind==COAX_CK_Tag_type_param?nullptr:checked_ref<Expr>(objects,v.a);p->elem=checked_ref<TypeExpr>(objects,v.b);}
     else if(checked_expr_tag(v.kind)){auto *p=checked_ref<Expr>(objects,id);p->kind=(ExprKind)(v.kind-16);p->loc=loc;p->text=name;p->type=ty;p->int_value=v.value;memcpy(&p->float_value,&v.floating,8);p->op=(Tok)v.op;
       p->effects=v.effects;p->own_effects=v.own_effects;p->lhs=checked_ref<Expr>(objects,v.a);p->rhs=checked_ref<Expr>(objects,v.b);p->third=checked_ref<Expr>(objects,v.c);p->type_expr=checked_ref<TypeExpr>(objects,v.d);p->trunc=v.flag;p->negative=v.negative;p->folded=v.folded;p->compiler_generated=CK_generated(v.mark);p->lowering=v.lowering;p->mutation_status=v.mutation_status;p->mutation_op=(Tok)v.mutation_op;p->mutation_proc=checked_ref<ProcDecl>(objects,v.mutation_proc);p->field_index=(int32_t)v.field_index;p->proc=checked_ref<ProcDecl>(objects,v.proc);p->constant=checked_ref<ConstDecl>(objects,v.constant);p->builtin_print=v.builtin_print;p->byte_intrinsic=(ByteIntrinsic)v.byte_intrinsic;p->intrinsic=(Intrinsic)v.intrinsic;p->args={};p->fields={};p->sum_variant=(int32_t)v.sum_variant;p->propagate_type=v.propagate_type?types[(size_t)v.propagate_type]:nullptr;}
-    else if(checked_stmt_tag(v.kind)){auto *p=checked_ref<Stmt>(objects,id);p->kind=(StmtKind)(v.kind-40);p->own_effects=v.own_effects;p->loc=loc;p->name=name;p->name2=fast_str(v.name2);p->name2_loc=checked_loc(v.loc2);p->type=ty;p->expr=checked_ref<Expr>(objects,v.a);p->expr2=checked_ref<Expr>(objects,v.b);p->target=nullptr;p->type_expr=nullptr;p->then_=nullptr;p->else_=nullptr;p->uninit=v.flag;
+    else if(checked_stmt_tag(v.kind)){auto *p=checked_ref<Stmt>(objects,id);p->kind=(StmtKind)(v.kind-40);p->own_effects=v.own_effects;p->loc=loc;p->name=name;p->name2=fast_str(v.name2);p->name2_loc=checked_loc(v.loc2);p->type=ty;p->expr=checked_ref<Expr>(objects,v.a);p->expr2=checked_ref<Expr>(objects,v.b);p->target=nullptr;p->type_expr=nullptr;p->then_=nullptr;p->else_=nullptr;p->uninit=v.kind==COAX_CK_Tag_stmt_lease?false:v.flag;p->lease_write=v.kind==COAX_CK_Tag_stmt_lease?v.flag:false;
       if(v.kind==COAX_CK_Tag_stmt_var)p->type_expr=checked_ref<TypeExpr>(objects,v.d);
       else if(v.kind==COAX_CK_Tag_stmt_assign){p->target=checked_ref<Expr>(objects,v.c);p->op=(Tok)v.op;}
       else {p->then_=checked_ref<Stmt>(objects,v.c);p->else_=checked_ref<Stmt>(objects,v.d);}}
     else switch(v.kind){
-      case COAX_CK_Tag_proc:{auto *p=checked_ref<ProcDecl>(objects,id);p->loc=loc;p->name=name;p->ret_expr=checked_ref<TypeExpr>(objects,v.a);p->body=checked_ref<Stmt>(objects,v.b);p->ret=ty;p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->generic=v.generic;p->scope=v.collides?(int32_t)v.scope:0;p->key=fast_str(v.key);p->origin=checked_ref<ProcDecl>(objects,v.origin);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);break;}
+      case COAX_CK_Tag_proc:{auto *p=checked_ref<ProcDecl>(objects,id);p->loc=loc;p->name=name;p->ret_expr=checked_ref<TypeExpr>(objects,v.a);p->body=checked_ref<Stmt>(objects,v.b);p->ret=ty;p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=fast_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->generic=v.generic;p->scope=v.collides?(int32_t)v.scope:0;p->key=fast_str(v.key);p->origin=checked_ref<ProcDecl>(objects,v.origin);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);break;}
       case COAX_CK_Tag_constant:{auto *p=checked_ref<ConstDecl>(objects,id);p->loc=loc;p->name=name;p->expr=checked_ref<Expr>(objects,v.a);p->type=ty;p->checked=(uint8_t)v.mark;break;}
       case COAX_CK_Tag_struct_:{auto *p=checked_ref<StructDecl>(objects,id);p->identity=v.quantity==3?1:v.quantity==4?2:0;p->loc=loc;p->persisted=v.flag;
         p->name=name;p->type=types[(size_t)v.type];p->state=(uint8_t)v.mark;p->generic=v.generic;p->key=fast_str(v.key);p->origin=checked_ref<StructDecl>(objects,v.origin);break;}

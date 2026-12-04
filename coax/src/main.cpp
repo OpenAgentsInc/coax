@@ -154,6 +154,7 @@ template <class F> static void burst(size_t count, size_t grain, F &&work) {
 #include "emit_c.cpp"
 #include "native_checks.cpp"
 #include "effects.cpp"
+#include "lease.cpp"
 #include "compute.cpp"
 #include "spirv.cpp"
 #include "shader.cpp"
@@ -1221,6 +1222,7 @@ struct LoweringReport {
       case StmtKind::assert_: unsupported = "#assert statements are not in the lowering subset"; break;
       case StmtKind::switch_: unsupported = "switch requires a sum-capable lowering profile"; break;
       case StmtKind::transaction_: unsupported = "#transaction requires an undo-aware lowering profile"; break;
+      case StmtKind::lease_: unsupported = "#lease requires a region-aware lowering profile"; break;
     }
   }
 };
@@ -2365,6 +2367,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
   if (ok && serve_request() && !parsed && !mutation_lowering && !g_timings.on() && g_semantic.path.empty() && g_evidence.path.empty() && !skeleton_off()) {
     const std::string options = "library=" + std::to_string(library) + " metal=" + std::to_string(opts.metal) + " quantity_device=" + std::to_string(opts.quantity_device) +
                                 " freestanding=" + std::to_string(opts.freestanding) + " no_float=" + std::to_string(opts.no_float) +
+                                " bpf=" + std::to_string(opts.bpf) +
                                 " development=" + std::to_string(opts.development) + " profile=" + std::to_string(opts.profile_identity) +
                                 " near=" + std::to_string(capacity_near_percent()) + " library_checks=" + std::to_string(g_library_checks) +
                                 " run_checks=" + std::to_string(run_checks);
@@ -2411,6 +2414,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     if(ok)ok=check_unit_calls(file);
     if(ok)ok=inline_notes(file);
     if(ok)ok=script_profile(file);
+    if(ok)ok=lease_admit(file);
     if(ok){TimedPhase phase{"effect contracts"};ok=effect_contracts(file,opts);}
     if(ok)record_tree_costs(file);
     // --run-steps overrides the entry file's #run_steps; either replaces the default.
@@ -2438,7 +2442,8 @@ static bool compile(const char *path, const EmitOptions &opts, Output what, std:
     }
   }
   if (opts.cuda || opts.metal_compute) {file.cuda=opts.cuda;if(!compute_admit(&file,opts.metal_compute)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}}
-  if (opts.freestanding && !freestanding_admit(&file, opts)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}
+  if (opts.bpf) {if(!bpf_admit(&file, opts)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}}
+  else if (opts.freestanding && !freestanding_admit(&file, opts)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}
   TimedPhase phase{"emit"};
   if(!g_timings.source_map.empty() && !write_file(g_timings.source_map,emit_debug_map(&file))) {fprintf(stderr,"coax: cannot write source map '%s'\n",g_timings.source_map.c_str());return false;}
   for(const ProcDecl *p:file.procs)if(p->origin)g_timings.instances++;
@@ -2529,7 +2534,7 @@ static int usage() {
           "       coax build   file.coax [-o out] [--release] [--keep-c]\n"
           "       coax lib     file.coax [-o out.o] [--release] [--keep-c]\n"
           "       coax header  file.coax [-o out.h]\n"
-          "       coax c       file.coax [--release] [--freestanding [--no-float]] [--library [--header out.h] [--split N [--split-unit BYTES]]]\n"
+          "       coax c       file.coax [--release] [--freestanding [--no-float]] [--bpf] [--library [--header out.h] [--split N [--split-unit BYTES]]]\n"
           "       coax checks-c file.coax [--verification-abi 1|2] [--only SUBSTR] [-o checks.c]  verification-only checked C\n"
           "       coax metal   file.coax [--vertex V --fragment F [--tree]] [-o out.metal]\n"
           "       coax cuda    file.coax [--release]\n"
@@ -2994,6 +2999,7 @@ static int main_impl(int argc, char **argv) {
     else if (a == "--lib" || a == "--library") opts.library = true;
     else if (a == "--freestanding" && (cmd == "c" || cmd == "check")) opts.freestanding = true;
     else if (a == "--no-float" && (cmd == "c" || cmd == "check")) opts.no_float = true;
+    else if (a == "--bpf" && (cmd == "c" || cmd == "check")) { opts.bpf = true; opts.freestanding = true; opts.no_float = true; opts.library = true; }
     else if (a == "--split" && cmd == "c") {
       // A --library unit's C as up to N translation units and a shared one (#12938).
       const char *value = i + 1 < argc ? argv[i + 1] : "";

@@ -45,6 +45,7 @@ PS_Tag :: enum u32 {
   stmt_assert_ = 52;
   stmt_switch = 53;
   stmt_transaction = 54;
+  stmt_lease = 55;
   decl_proc = 64;
   decl_constant = 65;
   decl_struct_ = 66;
@@ -451,6 +452,22 @@ PS_uninitialized :: (t:[] PS_Token,s:[] PS_State)->bool #effects(all) {for i:0..
 PS_stmt :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8)->int #effects(all) {
   v:=PS_peek(t,s,0);if v.kind==10 {return PS_block(t,n,s,out);}
   if v.kind==6 && v.text=="transaction" {PS_skip(t,s);id:=PS_new(n,s,out,PS_Tag.stmt_transaction,v.loc);n[id].c=PS_block(t,n,s,out);return PS_valid(s,id);}
+  if v.kind==6 && v.text=="lease" {
+    PS_skip(t,s);
+    binding:=PS_ident(t,s,out,"a lease view binding name");if s[0].code!="" {return 0;}
+    mode:=PS_ident(t,s,out,"'read' or 'write' after the lease binding");if s[0].code!="" {return 0;}
+    is_write:=false;
+    if mode.text=="write" {is_write=true;}
+    else if mode.text!="read" {PS_fail(s,out,mode.loc,"E0990","expected 'read' or 'write' in #lease","#lease view read = acquire(buf) release release_fn(buf) { ... }");return 0;}
+    PS_expect(t,s,out,23,"after the #lease mode");if s[0].code!="" {return 0;}
+    acq:=PS_expression(t,n,s,out);if s[0].code!="" {return 0;}
+    rel_kw:=PS_ident(t,s,out,"'release' after the #lease acquire expression");if s[0].code!="" {return 0;}
+    if rel_kw.text!="release" {PS_fail(s,out,rel_kw.loc,"E0990","expected 'release' after the #lease acquire expression","#lease view read = acquire(buf) release release_fn(buf) { ... }");return 0;}
+    rel:=PS_expression(t,n,s,out);if s[0].code!="" {return 0;}
+    id:=PS_new(n,s,out,PS_Tag.stmt_lease,v.loc);
+    n[id].name=binding.text;n[id].loc2=binding.loc;n[id].flag=is_write;n[id].a=acq;n[id].b=rel;
+    n[id].c=PS_block(t,n,s,out);return PS_valid(s,id);
+  }
   if v.kind==6 && v.text=="if" {return PS_profile_stmt(t,n,s,out);}
   if v.kind==6 && v.text=="assert" {PS_skip(t,s);id:=PS_new(n,s,out,PS_Tag.stmt_assert_,v.loc);n[id].a=PS_expression(t,n,s,out);PS_expect(t,s,out,15,"after #assert");return PS_valid(s,id);}
   if v.kind==2 {
@@ -509,6 +526,22 @@ PS_switch :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8)->int #effects(all)
  #assert id!=0 && state[0].code=="" && nodes[id].kind==PS_Tag.stmt_transaction && cast(u32)nodes[id].kind==54;
  #assert nodes[id].loc.line==7 && nodes[id].loc.column==3 && nodes[nodes[id].c].kind==PS_Tag.stmt_block && state[0].pos==3;
 }
+#forall "lease syntax parses read and write blocks and rejects bad mode or missing release" mode:0..<4 {
+ tokens:=[10]PS_Token.[
+   PS_Token.{kind=6,text="lease",loc=PS_Loc.{line=4,column=2}},
+   PS_Token.{kind=1,text="v",loc=PS_Loc.{line=4,column=9}},
+   PS_Token.{kind=1,text=ifx mode==1 then "write" else ifx mode==2 then "rw" else "read",loc=PS_Loc.{line=4,column=11}},
+   PS_Token.{kind=23},
+   PS_Token.{kind=1,text="a"},
+   PS_Token.{kind=1,text=ifx mode==3 then "drop" else "release",loc=PS_Loc.{line=4,column=20}},
+   PS_Token.{kind=1,text="r"},
+   PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}
+ ];
+ nodes:[16]PS_Node;state:[1]PS_State;message:[256]u8;
+ id:=PS_stmt(tokens[..],nodes[..],state[..],message[..]);
+ if mode<2 {#assert id!=0 && state[0].code=="" && nodes[id].kind==PS_Tag.stmt_lease && cast(u32)nodes[id].kind==55 && nodes[id].name=="v" && nodes[id].flag==(mode==1) && nodes[id].a!=0 && nodes[id].b!=0 && nodes[nodes[id].c].kind==PS_Tag.stmt_block;}
+ else {#assert id==0 && state[0].code=="E0990";}
+}
 PS_starts_proc :: (t:[] PS_Token,s:[] PS_State)->bool #effects(all) {
   if !PS_at(t,s,8) {return false;}depth:=0;i:=0;
   while PS_peek(t,s,i).kind!=0 {k:=PS_peek(t,s,i).kind;if k==8 {depth+=1;}if k==9 {depth-=1;if depth==0 {after:=PS_peek(t,s,i+1).kind;return after==10 || after==19 || after==6;}}i+=1;}return false;
@@ -525,12 +558,30 @@ PS_proc :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,name:PS_Token)->i
   while PS_at(t,s,6) && s[0].code=="" {
     d:=PS_take(t,s);if d.text=="pure" || d.text=="effects" {PS_effect_decl(t,n,s,out,id,d);}
     else if d.text=="export_c" {n[id].flag=true;}
-    else if d.text=="inline" {n[id].op=1;}  // #inline: the C lowering copies the body into each caller (op 1)
-    else if d.text=="foreign" {if n[id].flag2 {PS_fail(s,out,d.loc,"E0210","#foreign is repeated","");return 0;}n[id].flag2=true;if n[id].flag {PS_fail(s,out,d.loc,"E0210","a procedure is either #foreign or #export_c, not both","");return 0;}
+    else if d.text=="inline" {if n[id].op==2 || n[id].op==3 {PS_fail(s,out,d.loc,"E0210","#inline cannot be combined with #bpf_helper","");return 0;}n[id].op=1;}  // #inline: the C lowering copies the body into each caller (op 1)
+    else if d.text=="bpf_sec" {
+      if n[id].name2.count!=0 {PS_fail(s,out,d.loc,"E0210","#bpf_sec is repeated","");return 0;}
+      PS_expect(t,s,out,8,"after #bpf_sec");if s[0].code!="" {return 0;}
+      sec:=PS_peek(t,s,0);
+      if sec.kind!=5 || sec.text.count==0 {PS_fail(s,out,sec.loc,"E0210","#bpf_sec requires a non-empty section name string","#bpf_sec(\"struct_ops/...\") or #bpf_sec(\"lsm/...\")");return 0;}
+      PS_skip(t,s);n[id].name2=sec.text;PS_expect(t,s,out,9,"after the #bpf_sec section name");
+    }else if d.text=="bpf_helper" {
+      if n[id].op==2 || n[id].op==3 {PS_fail(s,out,d.loc,"E0210","#bpf_helper is repeated","");return 0;}
+      if n[id].op==1 {PS_fail(s,out,d.loc,"E0210","#bpf_helper cannot be combined with #inline","");return 0;}
+      if PS_at(t,s,8) {
+        PS_skip(t,s);arg:=PS_peek(t,s,0);
+        if arg.kind==3 && arg.value>=1 && arg.value<=1024 {PS_skip(t,s);n[id].op=3;n[id].value=arg.value;}
+        else if arg.kind==5 && arg.text=="kfunc" {PS_skip(t,s);n[id].op=2;}
+        else {PS_fail(s,out,arg.loc,"E0210","#bpf_helper expects a BPF helper ID (1..1024) or \"kfunc\"","#bpf_helper(15) or #bpf_helper(\"kfunc\")");return 0;}
+        PS_expect(t,s,out,9,"after the #bpf_helper argument");
+      }else {n[id].op=2;}
+    }else if d.text=="foreign" {if n[id].flag2 {PS_fail(s,out,d.loc,"E0210","#foreign is repeated","");return 0;}n[id].flag2=true;if n[id].flag {PS_fail(s,out,d.loc,"E0210","a procedure is either #foreign or #export_c, not both","");return 0;}
     }else {parts:=[3] string.["#",d.text," is not supported on procedures by coax0 yet"];PS_error(s,out,d.loc,"E0210","",parts[..]);return 0;}
   }
   // An #export_c procedure keeps its C symbol, and a #foreign one has no body here: neither can be copied into its callers.
   if n[id].op==1 && (n[id].flag || n[id].flag2) {PS_fail(s,out,name.loc,"E0210","#inline is for a procedure only this program calls, not #export_c or #foreign","");return 0;}
+  if n[id].name2.count!=0 && (n[id].flag2 || n[id].op==1 || n[id].op==2 || n[id].op==3) {PS_fail(s,out,name.loc,"E0210","#bpf_sec cannot be combined with #foreign, #inline or #bpf_helper","");return 0;}
+  if (n[id].op==2 || n[id].op==3) && !n[id].flag2 {PS_fail(s,out,name.loc,"E0210","#bpf_helper requires #foreign","");return 0;}
   if n[id].flag2 {
     if n[id].flag {PS_fail(s,out,name.loc,"E0210","a procedure is either #foreign or #export_c, not both","");return 0;}
     PS_expect(t,s,out,15,"after #foreign; a foreign procedure has no body");return PS_valid(s,id);
@@ -877,6 +928,12 @@ PS_parse_build :: (source:string,t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,
       }else if v.text=="assert" {id=PS_new(n,s,out,PS_Tag.decl_assertion,v.loc);n[id].a=PS_expression(t,n,s,out);PS_expect(t,s,out,15,"after #assert");}
       else if v.text=="test" || v.text=="forall" {id=PS_check(source,t,n,s,out,v);}
       else if v.text=="authority" {n[root].flag=true;PS_expect(t,s,out,15,"after #authority");continue;}
+      else if v.text=="bpf_license" {
+        m:=PS_peek(t,s,0);
+        if m.kind!=5 || m.text.count==0 {PS_fail(s,out,m.loc,"E0210","expected a non-empty license string after #bpf_license","write #bpf_license \"GPL\";");break;}
+        if n[root].name2.count!=0 && n[root].name2!=m.text {PS_fail(s,out,v.loc,"E0210","#bpf_license is declared with a conflicting license","");break;}
+        PS_skip(t,s);n[root].name2=m.text;PS_expect(t,s,out,15,"after #bpf_license");continue;
+      }
       else if v.text=="run_steps" {PS_run_steps(t,n,s,out,root,v);continue;}
       else {parts:=[3] string.["#",v.text," is not supported by coax0 yet"];PS_error(s,out,v.loc,"E0210","",parts[..]);break;}
     }else if v.kind==1 && PS_peek(t,s,1).kind==17 {
@@ -5551,4 +5608,19 @@ PS_frame_test_tokens :: ()->[19]PS_Token #effects(all) {
   if form==1 {#assert state[0].code=="" && nodes[id].kind==PS_Tag.stmt_var && nodes[id].name=="x" && !nodes[id].flag;}
   if form==3 {#assert state[0].code=="" && nodes[id].kind==PS_Tag.stmt_var && nodes[id].name=="_" && !nodes[id].flag;}
   if form==4 {#assert state[0].code!="" || nodes[id].kind!=PS_Tag.stmt_expr || !nodes[id].flag;}
+}
+#test "bpf_sec, bpf_helper and bpf_license directives parse and validate" {
+  nodes:[32] PS_Node;state:[1] PS_State;message:[512] u8;
+  sec_t:=[9] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="bpf_sec"},PS_Token.{kind=8},PS_Token.{kind=5,text="lsm/file_open"},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  id:=PS_proc(sec_t[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="hook"});
+  #assert id!=0 && state[0].code=="" && nodes[id].name2=="lsm/file_open";
+  hlp_t:=[9] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},PS_Token.{kind=6,text="bpf_helper"},PS_Token.{kind=8},PS_Token.{kind=3,value=15},PS_Token.{kind=9},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};id=PS_proc(hlp_t[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="uid"});
+  #assert id!=0 && state[0].code=="" && nodes[id].flag2 && nodes[id].op==3 && nodes[id].value==15;
+  kf_t:=[6] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},PS_Token.{kind=6,text="bpf_helper"},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};id=PS_proc(kf_t[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="kick"});
+  #assert id!=0 && state[0].code=="" && nodes[id].flag2 && nodes[id].op==2;
+  lic_t:=[4] PS_Token.[PS_Token.{kind=6,text="bpf_license"},PS_Token.{kind=5,text="GPL"},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};r:=PS_parse("",lic_t[..],nodes[..],state[..],message[..]);
+  #assert r.ok && state[0].code=="" && nodes[r.root].name2=="GPL";
 }

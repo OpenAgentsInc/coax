@@ -835,7 +835,7 @@ struct Evaluator {
   }
   static void lend_scan(const Stmt *s, const ProcDecl *p, uint64_t *bits) {
     if (!s || !*bits) return;
-    if (s->kind == StmtKind::transaction_) { *bits = 0; return; }
+    if (s->kind == StmtKind::transaction_ || s->kind == StmtKind::lease_) { *bits = 0; return; }
     if (s->kind == StmtKind::assign) lend_drop(s->target, p, bits);
     lend_scan(s->expr, p, bits);
     lend_scan(s->expr2, p, bits);
@@ -1265,6 +1265,15 @@ struct Evaluator {
       case StmtKind::defer:
         resolve_slots_stmt(s->then_, env, true);
         break;
+      case StmtKind::lease_: {
+        resolve_slots_expr(s->expr, env, in_defer);
+        resolve_slots_expr(s->expr2, env, in_defer);
+        const size_t mark = env.size();
+        env.push_back(s->name);
+        resolve_slots_stmt(s->then_, env, in_defer);
+        env.resize(mark);
+        break;
+      }
       default:
         resolve_slots_expr(s->target, env, in_defer);
         resolve_slots_expr(s->expr, env, in_defer);
@@ -2422,6 +2431,19 @@ struct Evaluator {
               for(size_t i=0;i<at->before->size();i++)(*at->owner)[(size_t)at->offset+i]=(*at->before)[i];
             frame.locals=std::move(locals_before);
           }
+        }
+        return flow;
+      }
+      case StmtKind::lease_: {
+        CT_STMT_EVAL(acquired, s->expr);
+        const size_t mark = frame.locals.size();
+        frame.locals.push_back({s->name, std::move(acquired), true, false});
+        Flow flow = stmt(s->then_, frame, returned);
+        frame.locals.resize(mark);
+        if (!failed) {
+          auto rel_out = expression(s->expr2, frame, true);
+          if (rel_out.returning && !failed)
+            err(s->expr2->loc, "E0401", "control transfer in #lease release");
         }
         return flow;
       }

@@ -51,7 +51,7 @@ CR_address :: (b:CB_Context,id:int,path:BS_Path,slot_type:int,out:[]BS_Origin)->
   // Its owner is a bound current-frame declaration, not the old descriptor.
   if e.kind==CK_Tag.expr_ident && e.borrow_binding!=0 {
    decl:=e.borrow_binding;if decl<2 || decl>b.c.state[0].used {CK_resource(b.c,e.loc);return CB_Result.{};}n:=b.c.nodes[decl];owner:=n.borrow_owner;
-   if (n.kind!=CK_Tag.param && n.kind!=CK_Tag.stmt_var && n.kind!=CK_Tag.stmt_each && n.kind!=CK_Tag.case_binding) || n.type!=e.type || slot_type>=b.c.state[0].type_count {CK_resource(b.c,e.loc);return CB_Result.{};}
+   if (n.kind!=CK_Tag.param && n.kind!=CK_Tag.stmt_var && n.kind!=CK_Tag.stmt_each && n.kind!=CK_Tag.case_binding && n.kind!=CK_Tag.stmt_lease) || n.type!=e.type || slot_type>=b.c.state[0].type_count {CK_resource(b.c,e.loc);return CB_Result.{};}
    if owner<2 || owner>b.c.state[0].used || (b.c.nodes[owner].kind!=CK_Tag.proc && b.c.nodes[owner].kind!=CK_Tag.check) {CK_resource(b.c,e.loc);return CB_Result.{};}
    return CB_put(b,out,CB_Result.{},BS_Origin.{kind=BS_LOCAL,root=decl,type=slot_type,path=path});
   }

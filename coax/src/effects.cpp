@@ -126,7 +126,7 @@ struct EffectFacts {
   }
   void statement(const Stmt *s) {
     if(!s)return;
-    switch(s->kind){case StmtKind::block:case StmtKind::expr:case StmtKind::var:case StmtKind::assign:case StmtKind::ret:case StmtKind::if_:case StmtKind::while_:case StmtKind::for_range:case StmtKind::for_each:case StmtKind::break_:case StmtKind::continue_:case StmtKind::defer:case StmtKind::assert_:break;case StmtKind::switch_:if(!language)site(3,s->loc);break;
+    switch(s->kind){case StmtKind::block:case StmtKind::expr:case StmtKind::var:case StmtKind::assign:case StmtKind::ret:case StmtKind::if_:case StmtKind::while_:case StmtKind::for_range:case StmtKind::for_each:case StmtKind::break_:case StmtKind::continue_:case StmtKind::defer:case StmtKind::assert_:case StmtKind::lease_:break;case StmtKind::switch_:if(!language)site(3,s->loc);break;
       case StmtKind::transaction_:
         if(!language)site(3,s->loc);
         else {
@@ -221,7 +221,7 @@ static bool effect_contracts(const File *file,const EmitOptions &opts) {
   // A template's declaration is checked even before any concrete call exists.
   for(const auto *p:file->generics){
     declaration(p);
-    if(EC_required(g_require_effect_declarations,p->authority,p->export_c,p->foreign,false)&&!p->effect_present){
+    if(EC_required(g_require_effect_declarations,p->authority,p->export_c||p->bpf_sec.count!=0,p->foreign,false)&&!p->effect_present){
       error_at(file->src,p->loc,"E0942","procedure '"+to_std(p->name)+"' requires #effects in this unit");valid=false;
     }
   }
@@ -236,8 +236,16 @@ static bool effect_contracts(const File *file,const EmitOptions &opts) {
   for(size_t i=0;i<n;i++){
     const auto *p=f.procedures[i];auto &row=procedures[i];row.declared=p->effect_present;row.foreign=p->foreign;
     const bool check=check_procs.count(p)!=0;
-    row.required=EC_required(g_require_effect_declarations,p->authority,p->export_c,p->foreign,check||to_std(p->name)=="main");
+    row.required=EC_required(g_require_effect_declarations,p->authority,p->export_c||p->bpf_sec.count!=0,p->foreign,check||to_std(p->name)=="main");
     row.allowed=f.transaction_roots.count(p)?TX_effects():declaration(p);
+    if(p->foreign&&p->bpf_helper&&p->effect_present){
+      constexpr uint32_t BPF_HELPER_MASK=2u|8u|16u|32u; // foreign | traps | reads | writes
+      if((row.allowed&~BPF_HELPER_MASK)==0){
+        const uint32_t charged=row.allowed&~2u;
+        row.foreign=false;row.declared=true;row.required=false;row.allowed=charged;
+        for(size_t k=0;k<f.sites.size();k++)if(f.sites[k].procedure==(int64_t)i&&f.sites[k].kind==2)sites[k].effects=charged;
+      }
+    }
 #ifndef COAX_BOOTSTRAP_IMPORTER
     if(!script||check)continue;
     const uint8_t kind=script_unit_kind(file,p->loc);

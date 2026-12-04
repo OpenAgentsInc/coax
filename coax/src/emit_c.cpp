@@ -317,6 +317,289 @@ static std::string freestanding_runtime(bool no_float) {
   return s;
 }
 
+static const char *BPF_RUNTIME = R"COAXRT(/* Restricted Coax eBPF C runtime: zero libc, fail-closed verifier-safe checks. */
+#if defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-label"
+#endif
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#ifndef SEC
+#define SEC(name) __attribute__((section(name), used))
+#endif
+#ifndef COAX_BPF_INLINE
+#define COAX_BPF_INLINE static inline __attribute__((always_inline))
+#endif
+
+typedef struct { const char *data; int64_t count; } coax_string;
+#define COAX_STR(lit, n) ((coax_string){(lit), (n)})
+#define coax_trap(what, line) ((void)(*coax_bpf_fault = 1))
+
+COAX_BPF_INLINE int coax_fs_memcmp(const void *a, const void *b, size_t n) {
+  const unsigned char *x = (const unsigned char *)a;
+  const unsigned char *y = (const unsigned char *)b;
+  for (size_t i = 0; i < n; i++) {
+    if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+  }
+  return 0;
+}
+COAX_BPF_INLINE void *coax_fs_memcpy(void *dst, const void *src, size_t n) {
+  unsigned char *d = (unsigned char *)dst;
+  const unsigned char *s = (const unsigned char *)src;
+  for (size_t i = 0; i < n; i++) d[i] = s[i];
+  return dst;
+}
+COAX_BPF_INLINE void *coax_fs_memset(void *dst, int c, size_t n) {
+  unsigned char *d = (unsigned char *)dst;
+  for (size_t i = 0; i < n; i++) d[i] = (unsigned char)c;
+  return dst;
+}
+
+#define COAX_BPF_SMALL_S(T, N, LO, HI)                                                                    \
+  COAX_BPF_INLINE T coax_add_##N##_(T a, T b, int *f) { int64_t r = (int64_t)a + (int64_t)b; if (r < LO || r > HI) { *f = 1; return 0; } return (T)r; } \
+  COAX_BPF_INLINE T coax_sub_##N##_(T a, T b, int *f) { int64_t r = (int64_t)a - (int64_t)b; if (r < LO || r > HI) { *f = 1; return 0; } return (T)r; } \
+  COAX_BPF_INLINE T coax_mul_##N##_(T a, T b, int *f) { int64_t r = (int64_t)a * (int64_t)b; if (r < LO || r > HI) { *f = 1; return 0; } return (T)r; } \
+  COAX_BPF_INLINE T coax_neg_##N##_(T a, int *f) { int64_t r = -(int64_t)a; if (r < LO || r > HI) { *f = 1; return 0; } return (T)r; } \
+  COAX_BPF_INLINE T coax_wadd_##N(T a, T b) { return (T)((uint64_t)a + (uint64_t)b); }                   \
+  COAX_BPF_INLINE T coax_wsub_##N(T a, T b) { return (T)((uint64_t)a - (uint64_t)b); }                   \
+  COAX_BPF_INLINE T coax_wmul_##N(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); }                   \
+  COAX_BPF_INLINE T coax_wneg_##N(T a) { return (T)((uint64_t)0 - (uint64_t)a); }                        \
+  COAX_BPF_INLINE T coax_div_##N##_(T a, T b, int *f) {                                                  \
+    if (b == 0 || (a == (T)LO && b == (T)-1)) { *f = 1; return 0; }                                      \
+    uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)(int64_t)a : (uint64_t)(int64_t)a;                     \
+    uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)(int64_t)b : (uint64_t)(int64_t)b;                     \
+    uint64_t q = ua / ub;                                                                                \
+    return ((a < 0) ^ (b < 0)) ? (T)((uint64_t)0 - q) : (T)q;                                            \
+  }                                                                                                      \
+  COAX_BPF_INLINE T coax_mod_##N##_(T a, T b, int *f) {                                                  \
+    if (b == 0) { *f = 1; return 0; }                                                                    \
+    if (b == (T)-1) return 0;                                                                            \
+    uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)(int64_t)a : (uint64_t)(int64_t)a;                     \
+    uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)(int64_t)b : (uint64_t)(int64_t)b;                     \
+    uint64_t r = ua % ub;                                                                                \
+    return a < 0 ? (T)((uint64_t)0 - r) : (T)r;                                                          \
+  }                                                                                                      \
+  COAX_BPF_INLINE T coax_shl_##N##_(T a, int64_t b, int *f) {                                            \
+    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) { *f = 1; return 0; }                                  \
+    return (T)((uint64_t)a << b);                                                                        \
+  }                                                                                                      \
+  COAX_BPF_INLINE T coax_shr_##N##_(T a, int64_t b, int *f) {                                            \
+    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) { *f = 1; return 0; }                                  \
+    return (T)(a >> b);                                                                                  \
+  }
+
+#define COAX_BPF_SMALL_U(T, N, HI)                                                                       \
+  COAX_BPF_INLINE T coax_add_##N##_(T a, T b, int *f) { uint64_t r = (uint64_t)a + (uint64_t)b; if (r > HI) { *f = 1; return 0; } return (T)r; } \
+  COAX_BPF_INLINE T coax_sub_##N##_(T a, T b, int *f) { if (b > a) { *f = 1; return 0; } return (T)(a - b); } \
+  COAX_BPF_INLINE T coax_mul_##N##_(T a, T b, int *f) { uint64_t r = (uint64_t)a * (uint64_t)b; if (r > HI) { *f = 1; return 0; } return (T)r; } \
+  COAX_BPF_INLINE T coax_neg_##N##_(T a, int *f) { if (a != 0) { *f = 1; return 0; } return 0; }         \
+  COAX_BPF_INLINE T coax_wadd_##N(T a, T b) { return (T)((uint64_t)a + (uint64_t)b); }                   \
+  COAX_BPF_INLINE T coax_wsub_##N(T a, T b) { return (T)((uint64_t)a - (uint64_t)b); }                   \
+  COAX_BPF_INLINE T coax_wmul_##N(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); }                   \
+  COAX_BPF_INLINE T coax_wneg_##N(T a) { return (T)((uint64_t)0 - (uint64_t)a); }                        \
+  COAX_BPF_INLINE T coax_div_##N##_(T a, T b, int *f) { if (b == 0) { *f = 1; return 0; } return (T)(a / b); } \
+  COAX_BPF_INLINE T coax_mod_##N##_(T a, T b, int *f) { if (b == 0) { *f = 1; return 0; } return (T)(a % b); } \
+  COAX_BPF_INLINE T coax_shl_##N##_(T a, int64_t b, int *f) {                                            \
+    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) { *f = 1; return 0; }                                  \
+    return (T)((uint64_t)a << b);                                                                        \
+  }                                                                                                      \
+  COAX_BPF_INLINE T coax_shr_##N##_(T a, int64_t b, int *f) {                                            \
+    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) { *f = 1; return 0; }                                  \
+    return (T)(a >> b);                                                                                  \
+  }
+
+COAX_BPF_SMALL_S(int8_t, s8, INT8_MIN, INT8_MAX)
+COAX_BPF_SMALL_S(int16_t, s16, INT16_MIN, INT16_MAX)
+COAX_BPF_SMALL_S(int32_t, s32, INT32_MIN, INT32_MAX)
+COAX_BPF_SMALL_U(uint8_t, u8, UINT8_MAX)
+COAX_BPF_SMALL_U(uint16_t, u16, UINT16_MAX)
+COAX_BPF_SMALL_U(uint32_t, u32, UINT32_MAX)
+
+COAX_BPF_INLINE int64_t coax_add_s64_(int64_t a, int64_t b, int *f) {
+  int64_t r = (int64_t)((uint64_t)a + (uint64_t)b);
+  if (((a ^ r) & (b ^ r)) < 0) { *f = 1; return 0; }
+  return r;
+}
+COAX_BPF_INLINE int64_t coax_sub_s64_(int64_t a, int64_t b, int *f) {
+  int64_t r = (int64_t)((uint64_t)a - (uint64_t)b);
+  if (((a ^ b) & (a ^ r)) < 0) { *f = 1; return 0; }
+  return r;
+}
+COAX_BPF_INLINE uint64_t coax_umul64_checked_(uint64_t a, uint64_t b, int *f) {
+  uint64_t a_hi = a >> 32, a_lo = a & UINT64_C(0xffffffff);
+  uint64_t b_hi = b >> 32, b_lo = b & UINT64_C(0xffffffff);
+  if (a_hi != 0 && b_hi != 0) { *f = 1; return 0; }
+  uint64_t cross = a_hi * b_lo + b_hi * a_lo;
+  if (cross > UINT64_C(0xffffffff)) { *f = 1; return 0; }
+  uint64_t p_lo = a_lo * b_lo;
+  uint64_t p_hi = cross << 32;
+  uint64_t r = p_lo + p_hi;
+  if (r < p_lo) { *f = 1; return 0; }
+  return r;
+}
+COAX_BPF_INLINE int64_t coax_mul_s64_(int64_t a, int64_t b, int *f) {
+  uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;
+  uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;
+  int ov = 0;
+  uint64_t ur = coax_umul64_checked_(ua, ub, &ov);
+  if (ov) { *f = 1; return 0; }
+  if ((a < 0) ^ (b < 0)) {
+    if (ur > (uint64_t)INT64_MAX + 1u) { *f = 1; return 0; }
+    return (int64_t)((uint64_t)0 - ur);
+  }
+  if (ur > (uint64_t)INT64_MAX) { *f = 1; return 0; }
+  return (int64_t)ur;
+}
+COAX_BPF_INLINE int64_t coax_neg_s64_(int64_t a, int *f) {
+  if (a == INT64_MIN) { *f = 1; return 0; }
+  return (int64_t)((uint64_t)0 - (uint64_t)a);
+}
+COAX_BPF_INLINE int64_t coax_wadd_s64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+COAX_BPF_INLINE int64_t coax_wsub_s64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+COAX_BPF_INLINE int64_t coax_wmul_s64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+COAX_BPF_INLINE int64_t coax_wneg_s64(int64_t a) { return (int64_t)((uint64_t)0 - (uint64_t)a); }
+COAX_BPF_INLINE int64_t coax_div_s64_(int64_t a, int64_t b, int *f) {
+  if (b == 0 || (a == INT64_MIN && b == -1)) { *f = 1; return 0; }
+  uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;
+  uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;
+  uint64_t q = ua / ub;
+  return ((a < 0) ^ (b < 0)) ? (int64_t)((uint64_t)0 - q) : (int64_t)q;
+}
+COAX_BPF_INLINE int64_t coax_mod_s64_(int64_t a, int64_t b, int *f) {
+  if (b == 0) { *f = 1; return 0; }
+  if (b == -1) return 0;
+  uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;
+  uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;
+  uint64_t r = ua % ub;
+  return a < 0 ? (int64_t)((uint64_t)0 - r) : (int64_t)r;
+}
+COAX_BPF_INLINE int64_t coax_shl_s64_(int64_t a, int64_t b, int *f) {
+  if ((uint64_t)b >= 64u) { *f = 1; return 0; }
+  return (int64_t)((uint64_t)a << b);
+}
+COAX_BPF_INLINE int64_t coax_shr_s64_(int64_t a, int64_t b, int *f) {
+  if ((uint64_t)b >= 64u) { *f = 1; return 0; }
+  return a >> b;
+}
+
+COAX_BPF_INLINE uint64_t coax_add_u64_(uint64_t a, uint64_t b, int *f) { uint64_t r = a + b; if (r < a) { *f = 1; return 0; } return r; }
+COAX_BPF_INLINE uint64_t coax_sub_u64_(uint64_t a, uint64_t b, int *f) { if (b > a) { *f = 1; return 0; } return a - b; }
+COAX_BPF_INLINE uint64_t coax_mul_u64_(uint64_t a, uint64_t b, int *f) { return coax_umul64_checked_(a, b, f); }
+COAX_BPF_INLINE uint64_t coax_neg_u64_(uint64_t a, int *f) { if (a != 0) { *f = 1; return 0; } return 0; }
+COAX_BPF_INLINE uint64_t coax_wadd_u64(uint64_t a, uint64_t b) { return a + b; }
+COAX_BPF_INLINE uint64_t coax_wsub_u64(uint64_t a, uint64_t b) { return a - b; }
+COAX_BPF_INLINE uint64_t coax_wmul_u64(uint64_t a, uint64_t b) { return a * b; }
+COAX_BPF_INLINE uint64_t coax_wneg_u64(uint64_t a) { return (uint64_t)0 - a; }
+COAX_BPF_INLINE uint64_t coax_div_u64_(uint64_t a, uint64_t b, int *f) { if (b == 0) { *f = 1; return 0; } return a / b; }
+COAX_BPF_INLINE uint64_t coax_mod_u64_(uint64_t a, uint64_t b, int *f) { if (b == 0) { *f = 1; return 0; } return a % b; }
+COAX_BPF_INLINE uint64_t coax_shl_u64_(uint64_t a, int64_t b, int *f) { if ((uint64_t)b >= 64u) { *f = 1; return 0; } return a << b; }
+COAX_BPF_INLINE uint64_t coax_shr_u64_(uint64_t a, int64_t b, int *f) { if ((uint64_t)b >= 64u) { *f = 1; return 0; } return a >> b; }
+
+#define coax_add_s8(a, b, l) coax_add_s8_(a, b, coax_bpf_fault)
+#define coax_add_s16(a, b, l) coax_add_s16_(a, b, coax_bpf_fault)
+#define coax_add_s32(a, b, l) coax_add_s32_(a, b, coax_bpf_fault)
+#define coax_add_s64(a, b, l) coax_add_s64_(a, b, coax_bpf_fault)
+#define coax_add_u8(a, b, l) coax_add_u8_(a, b, coax_bpf_fault)
+#define coax_add_u16(a, b, l) coax_add_u16_(a, b, coax_bpf_fault)
+#define coax_add_u32(a, b, l) coax_add_u32_(a, b, coax_bpf_fault)
+#define coax_add_u64(a, b, l) coax_add_u64_(a, b, coax_bpf_fault)
+#define coax_sub_s8(a, b, l) coax_sub_s8_(a, b, coax_bpf_fault)
+#define coax_sub_s16(a, b, l) coax_sub_s16_(a, b, coax_bpf_fault)
+#define coax_sub_s32(a, b, l) coax_sub_s32_(a, b, coax_bpf_fault)
+#define coax_sub_s64(a, b, l) coax_sub_s64_(a, b, coax_bpf_fault)
+#define coax_sub_u8(a, b, l) coax_sub_u8_(a, b, coax_bpf_fault)
+#define coax_sub_u16(a, b, l) coax_sub_u16_(a, b, coax_bpf_fault)
+#define coax_sub_u32(a, b, l) coax_sub_u32_(a, b, coax_bpf_fault)
+#define coax_sub_u64(a, b, l) coax_sub_u64_(a, b, coax_bpf_fault)
+#define coax_mul_s8(a, b, l) coax_mul_s8_(a, b, coax_bpf_fault)
+#define coax_mul_s16(a, b, l) coax_mul_s16_(a, b, coax_bpf_fault)
+#define coax_mul_s32(a, b, l) coax_mul_s32_(a, b, coax_bpf_fault)
+#define coax_mul_s64(a, b, l) coax_mul_s64_(a, b, coax_bpf_fault)
+#define coax_mul_u8(a, b, l) coax_mul_u8_(a, b, coax_bpf_fault)
+#define coax_mul_u16(a, b, l) coax_mul_u16_(a, b, coax_bpf_fault)
+#define coax_mul_u32(a, b, l) coax_mul_u32_(a, b, coax_bpf_fault)
+#define coax_mul_u64(a, b, l) coax_mul_u64_(a, b, coax_bpf_fault)
+#define coax_neg_s8(a, l) coax_neg_s8_(a, coax_bpf_fault)
+#define coax_neg_s16(a, l) coax_neg_s16_(a, coax_bpf_fault)
+#define coax_neg_s32(a, l) coax_neg_s32_(a, coax_bpf_fault)
+#define coax_neg_s64(a, l) coax_neg_s64_(a, coax_bpf_fault)
+#define coax_neg_u8(a, l) coax_neg_u8_(a, coax_bpf_fault)
+#define coax_neg_u16(a, l) coax_neg_u16_(a, coax_bpf_fault)
+#define coax_neg_u32(a, l) coax_neg_u32_(a, coax_bpf_fault)
+#define coax_neg_u64(a, l) coax_neg_u64_(a, coax_bpf_fault)
+#define coax_div_s8(a, b, l) coax_div_s8_(a, b, coax_bpf_fault)
+#define coax_div_s16(a, b, l) coax_div_s16_(a, b, coax_bpf_fault)
+#define coax_div_s32(a, b, l) coax_div_s32_(a, b, coax_bpf_fault)
+#define coax_div_s64(a, b, l) coax_div_s64_(a, b, coax_bpf_fault)
+#define coax_div_u8(a, b, l) coax_div_u8_(a, b, coax_bpf_fault)
+#define coax_div_u16(a, b, l) coax_div_u16_(a, b, coax_bpf_fault)
+#define coax_div_u32(a, b, l) coax_div_u32_(a, b, coax_bpf_fault)
+#define coax_div_u64(a, b, l) coax_div_u64_(a, b, coax_bpf_fault)
+#define coax_mod_s8(a, b, l) coax_mod_s8_(a, b, coax_bpf_fault)
+#define coax_mod_s16(a, b, l) coax_mod_s16_(a, b, coax_bpf_fault)
+#define coax_mod_s32(a, b, l) coax_mod_s32_(a, b, coax_bpf_fault)
+#define coax_mod_s64(a, b, l) coax_mod_s64_(a, b, coax_bpf_fault)
+#define coax_mod_u8(a, b, l) coax_mod_u8_(a, b, coax_bpf_fault)
+#define coax_mod_u16(a, b, l) coax_mod_u16_(a, b, coax_bpf_fault)
+#define coax_mod_u32(a, b, l) coax_mod_u32_(a, b, coax_bpf_fault)
+#define coax_mod_u64(a, b, l) coax_mod_u64_(a, b, coax_bpf_fault)
+#define coax_shl_s8(a, b, l) coax_shl_s8_(a, b, coax_bpf_fault)
+#define coax_shl_s16(a, b, l) coax_shl_s16_(a, b, coax_bpf_fault)
+#define coax_shl_s32(a, b, l) coax_shl_s32_(a, b, coax_bpf_fault)
+#define coax_shl_s64(a, b, l) coax_shl_s64_(a, b, coax_bpf_fault)
+#define coax_shl_u8(a, b, l) coax_shl_u8_(a, b, coax_bpf_fault)
+#define coax_shl_u16(a, b, l) coax_shl_u16_(a, b, coax_bpf_fault)
+#define coax_shl_u32(a, b, l) coax_shl_u32_(a, b, coax_bpf_fault)
+#define coax_shl_u64(a, b, l) coax_shl_u64_(a, b, coax_bpf_fault)
+#define coax_shr_s8(a, b, l) coax_shr_s8_(a, b, coax_bpf_fault)
+#define coax_shr_s16(a, b, l) coax_shr_s16_(a, b, coax_bpf_fault)
+#define coax_shr_s32(a, b, l) coax_shr_s32_(a, b, coax_bpf_fault)
+#define coax_shr_s64(a, b, l) coax_shr_s64_(a, b, coax_bpf_fault)
+#define coax_shr_u8(a, b, l) coax_shr_u8_(a, b, coax_bpf_fault)
+#define coax_shr_u16(a, b, l) coax_shr_u16_(a, b, coax_bpf_fault)
+#define coax_shr_u32(a, b, l) coax_shr_u32_(a, b, coax_bpf_fault)
+#define coax_shr_u64(a, b, l) coax_shr_u64_(a, b, coax_bpf_fault)
+
+COAX_BPF_INLINE int64_t coax_index_(int64_t i, int64_t n, int *f) {
+  if (i < 0 || i >= n) { *f = 1; return 0; }
+  return i;
+}
+COAX_BPF_INLINE void coax_slice_check_(int64_t lo, int64_t hi, int64_t n, int *f) {
+  if (lo < 0 || hi < lo || hi > n) *f = 1;
+}
+COAX_BPF_INLINE int64_t coax_cast_ss_(int64_t v, int64_t lo, int64_t hi, int *f) {
+  if (v < lo || v > hi) { *f = 1; return 0; }
+  return v;
+}
+COAX_BPF_INLINE uint64_t coax_cast_su_(int64_t v, uint64_t hi, int *f) {
+  if (v < 0 || (uint64_t)v > hi) { *f = 1; return 0; }
+  return (uint64_t)v;
+}
+COAX_BPF_INLINE int64_t coax_cast_us_(uint64_t v, int64_t hi, int *f) {
+  if (v > (uint64_t)hi) { *f = 1; return 0; }
+  return (int64_t)v;
+}
+COAX_BPF_INLINE uint64_t coax_cast_uu_(uint64_t v, uint64_t hi, int *f) {
+  if (v > hi) { *f = 1; return 0; }
+  return v;
+}
+#define coax_index(i, n, l) coax_index_(i, n, coax_bpf_fault)
+#define coax_slice_check(lo, hi, n, l) coax_slice_check_(lo, hi, n, coax_bpf_fault)
+#define coax_cast_ss(v, lo, hi, l) coax_cast_ss_(v, lo, hi, coax_bpf_fault)
+#define coax_cast_su(v, hi, l) coax_cast_su_(v, hi, coax_bpf_fault)
+#define coax_cast_us(v, hi, l) coax_cast_us_(v, hi, coax_bpf_fault)
+#define coax_cast_uu(v, hi, l) coax_cast_uu_(v, hi, coax_bpf_fault)
+
+COAX_BPF_INLINE _Bool coax_bytes_overlap(const void *a, int64_t n, const void *b, int64_t m) {
+  if (n <= 0 || m <= 0) return 0;
+  uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+  return x <= y ? y - x < (uint64_t)n : x - y < (uint64_t)m;
+}
+)COAXRT";
+
 static const char *RUNTIME = R"COAXRT(/* Coax float arithmetic is plain IEEE, one rounding per operation: no fused
    multiply-add, so results match compile-time evaluation and other compilers. */
 #pragma STDC FP_CONTRACT OFF
@@ -1509,6 +1792,8 @@ struct Emitter {
   bool strict_math = false;
   bool transactions = false;
   std::map<size_t,std::string> transaction_scopes;
+  std::map<size_t,const Expr *> lease_releases;
+  bool bpf_fail_used = false;
   struct TxLocal { Str name; Type type; bool writable; bool initialized; };
   std::vector<TxLocal> transaction_locals;
   std::vector<std::vector<const Stmt *>> defers;  // per open block
@@ -1604,6 +1889,7 @@ struct Emitter {
 
   uint64_t by_ref_mask(const ProcDecl *p) {
     if (!p || opts.cuda || opts.metal || opts.metal_compute || opts.debug_info) return 0;
+    if (opts.bpf) return 0;
     if (!p->body || p->export_c || p->foreign || p->inline_c || p->params.count == 0 || str_eq(p->name, "main")) return 0;
     auto it = ref_param_masks.find(p);
     if (it != ref_param_masks.end()) return it->second;
@@ -1634,7 +1920,7 @@ struct Emitter {
     walk_s = [&](const Stmt *s) {
       if (!s || has_tx) return;
       if (s->kind == StmtKind::transaction_) { has_tx = true; return; }
-      if (s->kind == StmtKind::var || s->kind == StmtKind::for_range || s->kind == StmtKind::for_each) {
+      if (s->kind == StmtKind::var || s->kind == StmtKind::for_range || s->kind == StmtKind::for_each || s->kind == StmtKind::lease_) {
         if (s->name.count) shadowed.insert(to_std(s->name));
         if (s->name2.count) shadowed.insert(to_std(s->name2));
       }
@@ -1764,7 +2050,7 @@ struct Emitter {
       if (found != verification_names.end()) return found->second;
     }
     if (device() && p->export_c) return "coax_k_" + to_std(p->name);  // the kernel wrapper keeps the name
-    if (p->export_c || p->foreign) return to_std(p->name);
+    if (p->export_c || p->foreign || p->bpf_sec.count != 0) return to_std(p->name);
     std::string base = p->scope ? "coax_q" + std::to_string(p->scope) + "p_" + to_std(p->name) : "coax_p_" + to_std(p->name);
     return p->origin ? base + "__" + to_std(p->key) : base;
   }
@@ -1977,6 +2263,7 @@ struct Emitter {
     if(e->kind==ExprKind::try_ || e->kind==ExprKind::or_else){
       std::string value=capture(e->lhs);
       line("if ("+value+".tag >= "+std::to_string(sum_count(e->lhs->type))+") coax_trap(\"invalid sum tag\", "+std::to_string(e->loc.line)+");");
+      if (opts.bpf) bpf_check_fault();
       int32_t success=e->lhs->type->kind==TypeKind::optional ? 1 : 0;
       std::string payload="("+value+").payload."+sum_member(success);
       if(e->kind==ExprKind::try_){
@@ -2749,6 +3036,8 @@ struct Emitter {
         }
         std::string name = e->intrinsic != Intrinsic::none ? math_name(e) : (rmask ? ref_proc_name(e->proc) : proc_name(e->proc));
         bool hidden = opts.metal_compute && e->intrinsic == Intrinsic::none;  // the lane and the error word
+        bool bpf_hidden = opts.bpf && e->intrinsic == Intrinsic::none && e->proc &&
+                          !e->proc->foreign && !e->proc->export_c && e->proc->bpf_sec.count == 0;
         return ordered(ops, [&](const std::vector<std::string> &t) {
           std::string s = name + "(";
           for (int32_t i = 0; i < e->args.count; i++) {
@@ -2770,6 +3059,7 @@ struct Emitter {
             }
           }
           if (hidden) s += std::string(e->args.count ? ", " : "") + "coax_lane, coax_err";
+          if (bpf_hidden) s += std::string(e->args.count ? ", " : "") + "coax_bpf_fault";
           return s + ")";
         });
       }
@@ -2831,10 +3121,22 @@ struct Emitter {
           return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
             return "coax_byte(" + t[0] + ", " + t[1] + ", " + line + ")";
           });
-        if (lt->kind == TypeKind::view)
+        if (lt->kind == TypeKind::view) {
+          if (opts.bpf) {
+            std::string vt = new_temp(c_type(lt));
+            std::string vexpr = ex(e->lhs);
+            this->line(vt + " = " + vexpr + ";");
+            std::string it = new_temp("int64_t");
+            std::string iexpr = ex(e->rhs);
+            this->line(it + " = (int64_t)(" + iexpr + ");");
+            this->line("if (!" + vt + ".data || " + it + " < 0 || " + it + " >= " + vt + ".count) { *coax_bpf_fault = 1; goto coax_bpf_fail; }");
+            bpf_fail_used = true;
+            return "(" + vt + ".data[" + it + "])";
+          }
           return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
             return "(*coax_elem_" + tag(lt) + "(" + t[0] + ", " + t[1] + ", " + line + "))";
           }, true);
+        }
         return ordered({{e->lhs, is_place(e->lhs)}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
           return "(" + t[0] + ").e[coax_index(" + t[1] + ", " + std::to_string(lt->length) + ", " + line + ")]";
         }, is_place(e));
@@ -3032,16 +3334,36 @@ struct Emitter {
     if(type->kind!=TypeKind::result&&type->kind!=TypeKind::optional)return "0";
     return "coax_txr_abort("+std::string(type->kind==TypeKind::result?"1":"2")+", "+value+".tag, 1)";
   }
+  void emit_lease_release(const Expr *rel) {
+    if (!rel) return;
+    std::string r = ex(rel);
+    if (rel->type && rel->type != &T_VOID) line("(void)(" + r + ");");
+    else line(r + ";");
+  }
+  void bpf_check_fault() {
+    if (!opts.bpf) return;
+    line("if (*coax_bpf_fault) goto coax_bpf_fail;");
+    bpf_fail_used = true;
+  }
+  std::string bpf_fail_value(Type t) {
+    if (!t || t == &T_VOID) return "";
+    if (t == &T_BOOL) return "false";
+    if (is_int(t)) return t->is_signed ? "(" + c_type(t) + ")-1" : "(" + c_type(t) + ")0";
+    if (t->kind == TypeKind::enum_) return "(" + c_type(t) + ")0";
+    return "((" + c_type(t) + "){0})";
+  }
   void emit_defers_from(size_t depth,const std::string &failure="0") {
     for (size_t s = defers.size(); s-- > depth;){
       for (size_t i = defers[s].size(); i-- > 0;) stmt(defers[s][i]);
+      auto lr = lease_releases.find(s);
+      if (lr != lease_releases.end()) emit_lease_release(lr->second);
       auto tx=transaction_scopes.find(s);if(tx!=transaction_scopes.end())line("coax_tx_close(&"+tx->second+", "+failure+");");
     }
   }
 
   bool any_defers_from(size_t depth) {
     for (size_t s = depth; s < defers.size(); s++)
-      if (!defers[s].empty()||transaction_scopes.count(s)) return true;
+      if (!defers[s].empty()||transaction_scopes.count(s)||lease_releases.count(s)) return true;
     return false;
   }
 
@@ -3087,6 +3409,7 @@ struct Emitter {
   // keep the by-value form, which reads better and costs nothing.
   static constexpr int32_t kInPlaceBytes = 4096;
   bool in_place_type(Type t) const {
+    if (opts.bpf) return false;
     const int32_t limit = opts.freestanding ? 64 : kInPlaceBytes;
     return !device() && !t->physical && (t->kind == TypeKind::struct_ || t->kind == TypeKind::array) && t->size >= limit;
   }
@@ -3129,6 +3452,18 @@ struct Emitter {
       return;
     }
     if (s->op == Tok::equal) {
+      if (opts.bpf) {
+        std::string p = new_temp(pointer_type(target));
+        std::string lhs_e = ex(target);
+        line(p + " = &(" + lhs_e + ");");
+        bpf_check_fault();
+        std::string rhs_e = ex(s->expr);
+        std::string v = new_temp(c_type(s->expr->type));
+        line(v + " = " + rhs_e + ";");
+        bpf_check_fault();
+        line("*" + p + " = " + v + ";");
+        return;
+      }
       bool order = control(target) || control(s->expr) || lowering_place_first(target, s->expr, policy());
       if (!order) {
         // Same order as the C the old emitter produced under Clang: target, then value.
@@ -3152,6 +3487,32 @@ struct Emitter {
         line(t + " = (int32_t)(" + t + ")" + op + "(int32_t)(" + ex(s->expr) + ");");
         return;
       }
+    }
+    if (opts.bpf) {
+      std::string p = new_temp(pointer_type(target));
+      std::string v = new_temp(c_type(s->expr->type));
+      std::string lhs_e = ex(target);
+      line(p + " = &(" + lhs_e + ");");
+      bpf_check_fault();
+      std::string rhs_e = ex(s->expr);
+      line(v + " = " + rhs_e + ";");
+      bpf_check_fault();
+      Expr place{}, value{}, bin{};
+      place.kind = ExprKind::ident; place.type = target->type;
+      value.kind = ExprKind::ident; value.type = s->expr->type;
+      bin.kind = ExprKind::binary; bin.loc = s->loc; bin.type = target->type; bin.op = compound_op(s->op);
+      std::string marker_a = "\x01", marker_b = "\x02";
+      place.text = Str{marker_a.c_str(), 1}; value.text = Str{marker_b.c_str(), 1};
+      bin.lhs = &place; bin.rhs = &value;
+      std::string text = binary(&bin);
+      std::string a = local_name(place.text), b = local_name(value.text);
+      for (size_t at; (at = text.find(a)) != std::string::npos;) text.replace(at, a.size(), "(*" + p + ")");
+      for (size_t at; (at = text.find(b)) != std::string::npos;) text.replace(at, b.size(), v);
+      std::string r = new_temp(c_type(target->type));
+      line(r + " = " + text + ";");
+      bpf_check_fault();
+      line("*" + p + " = " + r + ";");
+      return;
     }
     // x op= v: the place is evaluated once, then v, then the update.
     Expr place{}, value{}, bin{};
@@ -3211,12 +3572,33 @@ struct Emitter {
         line("coax_tx_close(&"+context+", 0);");
         transaction_scopes.erase(scope);defers.pop_back();indent--;line("}");break;
       }
+      case StmtKind::lease_: {
+        const size_t local_mark = transaction_locals.size();
+        line("{");
+        indent++;
+        std::string acq = ex(s->expr);
+        line(c_type(s->type) + " " + local_name(s->name) + " = " + acq + ";");
+        if (opts.bpf) bpf_check_fault();
+        const size_t scope = defers.size();
+        defers.push_back({});
+        lease_releases.emplace(scope, s->expr2);
+        stmt(s->then_);
+        emit_lease_release(s->expr2);
+        if (opts.bpf) bpf_check_fault();
+        lease_releases.erase(scope);
+        defers.pop_back();
+        transaction_locals.resize(local_mark);
+        indent--;
+        line("}");
+        break;
+      }
       case StmtKind::block: block_body(s); break;
       case StmtKind::expr:
         if (s->expr->kind == ExprKind::call && s->expr->builtin_print && check_binary) line("coax_nc_refuse(\"output\");");
         else if (s->expr->kind == ExprKind::call && s->expr->builtin_print) print(s->expr);
         else if (s->uninit) line("(void)(" + ex(s->expr) + ");");  // _ = e; (parser: a stmt_expr with its flag set)
         else line(ex(s->expr) + ";");
+        if (opts.bpf) bpf_check_fault();
         break;
       case StmtKind::var: {
         transaction_locals.push_back({s->name,s->type,true,!s->uninit});
@@ -3262,10 +3644,22 @@ struct Emitter {
         if (s->expr) decl += " = " + ex(s->expr);
         else if (!s->uninit) decl += " = " + zero_value(s->type);  // zero or defaults, unless `---`
         line(decl + ";");
+        if (opts.bpf && s->expr) bpf_check_fault();
         break;
       }
       case StmtKind::assign: assign(s); break;
       case StmtKind::ret:
+        if (opts.bpf) {
+          if (s->expr) {
+            std::string rv = ex(s->expr);
+            line("coax_ret = " + rv + ";");
+            ret_temp = true;
+            bpf_check_fault();
+          }
+          if (any_defers_from(0)) emit_defers_from(0, "0");
+          line(s->expr ? "return coax_ret;" : "return;");
+          break;
+        }
         if (!any_defers_from(0)) {
           line(s->expr ? "return " + ex(s->expr) + ";" : "return;");
           break;
@@ -3284,6 +3678,13 @@ struct Emitter {
         break;
       case StmtKind::defer: break;  // registered by the enclosing block
       case StmtKind::assert_:  // checked in every build, like bounds and casts
+        if (opts.bpf) {
+          std::string cond = condition(s->expr);
+          bpf_check_fault();
+          line("if (!" + cond + ") { *coax_bpf_fault = 1; goto coax_bpf_fail; }");
+          bpf_fail_used = true;
+          break;
+        }
         line("if (!" + condition(s->expr) + ") coax_trap(\"assertion failed\", " + std::to_string(s->loc.line) + ");");
         break;
       case StmtKind::if_:
@@ -3296,7 +3697,15 @@ struct Emitter {
           if (s->else_) { line("else {"); indent++; stmt(s->else_); indent--; line("}"); }
           break;
         }
-        line("if " + condition(s->expr));
+        if (opts.bpf) {
+          std::string cond_v = ex(s->expr);
+          std::string cond_t = new_temp("_Bool");
+          line(cond_t + " = (" + cond_v + ");");
+          bpf_check_fault();
+          line("if (" + cond_t + ")");
+        } else {
+          line("if " + condition(s->expr));
+        }
         stmt(s->then_);
         if (s->else_) {
           line("else");
@@ -3305,7 +3714,11 @@ struct Emitter {
         break;
       case StmtKind::switch_: {
         std::string value=capture(s->expr);
-        if(is_sum(s->expr->type))line("if ("+value+".tag >= "+std::to_string(sum_count(s->expr->type))+") coax_trap(\"invalid sum tag\", "+std::to_string(s->loc.line)+");");
+        if (opts.bpf) bpf_check_fault();
+        if(is_sum(s->expr->type)) {
+          line("if ("+value+".tag >= "+std::to_string(sum_count(s->expr->type))+") coax_trap(\"invalid sum tag\", "+std::to_string(s->loc.line)+");");
+          if (opts.bpf) bpf_check_fault();
+        }
         line("{");indent++;
         for(int32_t i=0;i<s->cases.count;i++){
           const SwitchCase *arm=s->cases[i];
@@ -3317,7 +3730,10 @@ struct Emitter {
           if(arm->binding)transaction_locals.push_back({arm->binding->name,arm->binding->type,false,true});
           stmt(arm->body);transaction_locals.resize(mark);indent--;line("}");
         }
-        if(s->cases.count)line("else coax_trap(\"invalid switch tag\", "+std::to_string(s->loc.line)+");");
+        if(s->cases.count) {
+          line("else coax_trap(\"invalid switch tag\", "+std::to_string(s->loc.line)+");");
+          if (opts.bpf) bpf_check_fault();
+        }
         indent--;line("}");break;
       }
       case StmtKind::while_:
@@ -3651,15 +4067,33 @@ struct Emitter {
 
   // ---- declarations ----
 
+  std::string bpf_helper_decl(const ProcDecl *p) {
+    std::string params;
+    if (p->params.count == 0) params = "void";
+    for (int32_t i = 0; i < p->params.count; i++) {
+      if (i) params += ", ";
+      params += c_type(p->params[i].type);
+    }
+    std::string ret = c_type(p->ret);
+    if (p->bpf_helper_has_id) {
+      return "static " + ret + " (* const " + to_std(p->name) + ")(" + params + ") = (" + ret + " (*)(" + params + "))" + std::to_string(p->bpf_helper_id);
+    }
+    return "extern " + ret + " " + to_std(p->name) + "(" + params + ")";
+  }
+
   std::string prototype(const ProcDecl *p, bool header = false, bool allow_ref = true) {
+    if (opts.bpf && p->foreign && p->bpf_helper) return bpf_helper_decl(p);
     // #inline, where this unit holds the one definition: not a device kernel's helper, a header or a --split unit.
-    const bool inline_here = p->inline_c && !header && !split && !opts.cuda && !opts.metal_compute;
+    const bool inline_here = p->inline_c && !header && !split && !opts.cuda && !opts.metal_compute && !opts.bpf;
     inlined = inlined || inline_here;
     const uint64_t rmask = (!header && allow_ref) ? by_ref_mask(p) : 0;
     const bool metal_cold_fallback = opts.metal_compute && g_narrow.count(p) && !(n32 && n32->proc == p);
-    std::string s = (opts.cuda ? "static __device__ " : metal_cold_fallback ? "static __attribute__((noinline)) " : opts.metal_compute ? "static inline " : header || (p->export_c && !verification) ? "" : p->foreign && !check_binary ? "extern " : split ? "" : inline_here ? "COAX_INLINE " : "static ") + c_type(p->ret) + " " +
+    const bool bpf_internal = opts.bpf && !p->foreign && !p->export_c && p->bpf_sec.count == 0;
+    const bool exported = p->export_c || p->bpf_sec.count != 0;
+    std::string sec_prefix = (opts.bpf && !header && p->bpf_sec.count != 0) ? "SEC(\"" + escape_path(to_std(p->bpf_sec)) + "\") " : "";
+    std::string s = sec_prefix + (opts.cuda ? "static __device__ " : metal_cold_fallback ? "static __attribute__((noinline)) " : opts.metal_compute ? "static inline " : bpf_internal ? "COAX_BPF_INLINE " : header || (exported && !verification) ? "" : p->foreign && !check_binary ? "extern " : split ? "" : inline_here ? "COAX_INLINE " : "static ") + c_type(p->ret) + " " +
                     (rmask ? ref_proc_name(p) : proc_name(p)) + (n32 && n32->proc == p ? "_n32" : "") + "(";
-    if (p->params.count == 0 && !opts.metal_compute) s += "void";
+    if (p->params.count == 0 && !opts.metal_compute && !bpf_internal) s += "void";
     for (int32_t i = 0; i < p->params.count; i++) {
       if (i) s += ", ";
       if (i < 64 && ((rmask >> i) & 1u)) {
@@ -3670,6 +4104,7 @@ struct Emitter {
         else if (!is_c_keyword(p->params[i].name)) s += " " + to_std(p->params[i].name);
       }
     }
+    if (bpf_internal) s += std::string(p->params.count ? ", " : "") + "int *coax_bpf_fault";
     // Metal: every procedure carries the simdgroup lane and the launch's error words.
     if (opts.metal_compute) s += std::string(p->params.count ? ", " : "") + "uint coax_lane, thread uint *coax_err";
     // A group kernel's threadgroup arrays live in its entry, which passes them in.
@@ -3691,6 +4126,7 @@ struct Emitter {
     temps.clear();
     lowered.clear();
     ret_temp = false;
+    bpf_fail_used = false;
     indent = 1;
     std::string saved;
     // Emit the body's statements, then wrap them with the temporaries.
@@ -3703,7 +4139,11 @@ struct Emitter {
     defers.pop_back();
     for (size_t i = mine.size(); i-- > 0;) stmt(mine[i]);
     std::string body = out;mapping_active=false;
+    const bool bpf_top = opts.bpf && (p->bpf_sec.count != 0 || p->export_c);
     std::string s = "\n" + (opts.debug_info ? debug_line(file,p->loc) : "") + prototype(p) + " {\n";
+    if (bpf_top) {
+      s += "  int coax_bpf_fault_var = 0;\n  int *coax_bpf_fault = &coax_bpf_fault_var;\n";
+    }
     if (check_binary) {
       auto id = coverage_ids.find(p);
       if (id != coverage_ids.end()) s += "  coax_nc_cov[" + std::to_string(id->second) + "] = 1;\n";
@@ -3711,7 +4151,12 @@ struct Emitter {
     }
     if (ret_temp) s += "  " + c_type(p->ret) + " coax_ret;\n";
     for (const std::string &t : temps) s += "  " + t + "\n";
-    s += body + "}\n";
+    s += body;
+    if (opts.bpf && bpf_fail_used) {
+      std::string fv = bpf_fail_value(p->ret);
+      s += "coax_bpf_fail:\n  " + (fv.empty() ? std::string("return;") : "return " + fv + ";") + "\n";
+    }
+    s += "}\n";
     if (current_ref_mask && !split && !check_binary) {
       s += prototype(p, false, false) + " { ";
       if (p->ret && p->ret != &T_VOID) s += "return ";
@@ -4114,7 +4559,7 @@ static void scan_coax_calls(const std::string &text, F &&on_call) {
   }
 }
 
-std::string view_helpers(const std::string *uses = nullptr) {
+std::string view_helpers(const std::string *uses = nullptr, bool bpf = false) {
   std::unordered_set<std::string_view> called;
   if (uses) {
     called.reserve(512);
@@ -4128,22 +4573,44 @@ std::string view_helpers(const std::string *uses = nullptr) {
     std::string tg = tag(t);
     if (!emitted.insert(tg).second) continue;
     std::string c = c_type(t), e = (t->length==1 ? "const " : "") + c_type(t->elem);
-    if (t->elem == &T_U8) {
+    if (t->elem == &T_U8 && !bpf) {
       std::string sb = "coax_string_of_bytes" + std::string(t->length==1 ? "_readonly" : "");
       if (want(sb))
         s += "static inline coax_string " + sb + "(" + c + " v) { coax_string s = {(const char *)v.data, v.count}; return s; }\n";
     }
     std::string fe = "coax_elem_" + tg;
-    if (want(fe))
-      s += "static inline " + e + " *" + fe + "(" + c + " v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }\n";
+    if (want(fe)) {
+      if (bpf) {
+        s += "COAX_BPF_INLINE " + e + " *" + fe + "_(" + c + " v, int64_t i, int32_t l, int *coax_bpf_fault) { (void)l; return &v.data[coax_index(i, v.count, l)]; }\n";
+        s += "#define " + fe + "(v, i, l) " + fe + "_(v, i, l, coax_bpf_fault)\n";
+      } else {
+        s += "static inline " + e + " *" + fe + "(" + c + " v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }\n";
+      }
+    }
     std::string fm = "coax_mkview_" + tg;
-    if (want(fm))
-      s += "static inline " + c + " " + fm + "(" + e + " *data, int64_t n, int64_t lo, int64_t hi, int32_t l) {\n"
-           "  coax_slice_check(lo, hi, n, l);\n  " + c + " r = {data + lo, hi - lo};\n  return r;\n}\n";
+    if (want(fm)) {
+      if (bpf) {
+        s += "COAX_BPF_INLINE " + c + " " + fm + "_(" + e + " *data, int64_t n, int64_t lo, int64_t hi, int32_t l, int *coax_bpf_fault) {\n"
+             "  (void)l; coax_slice_check(lo, hi, n, l);\n  if (*coax_bpf_fault) { " + c + " z = {NULL, 0}; return z; }\n"
+             "  " + c + " r = {data + lo, hi - lo};\n  return r;\n}\n";
+        s += "#define " + fm + "(data, n, lo, hi, l) " + fm + "_(data, n, lo, hi, l, coax_bpf_fault)\n";
+      } else {
+        s += "static inline " + c + " " + fm + "(" + e + " *data, int64_t n, int64_t lo, int64_t hi, int32_t l) {\n"
+             "  coax_slice_check(lo, hi, n, l);\n  " + c + " r = {data + lo, hi - lo};\n  return r;\n}\n";
+      }
+    }
     std::string fr = "coax_reslice_" + tg;
-    if (want(fr))
-      s += "static inline " + c + " " + fr + "(" + c + " v, int64_t lo, int64_t hi, int32_t l) {\n"
-           "  coax_slice_check(lo, hi, v.count, l);\n  " + c + " r = {v.data + lo, hi - lo};\n  return r;\n}\n";
+    if (want(fr)) {
+      if (bpf) {
+        s += "COAX_BPF_INLINE " + c + " " + fr + "_(" + c + " v, int64_t lo, int64_t hi, int32_t l, int *coax_bpf_fault) {\n"
+             "  (void)l; coax_slice_check(lo, hi, v.count, l);\n  if (*coax_bpf_fault) { " + c + " z = {NULL, 0}; return z; }\n"
+             "  " + c + " r = {v.data + lo, hi - lo};\n  return r;\n}\n";
+        s += "#define " + fr + "(v, lo, hi, l) " + fr + "_(v, lo, hi, l, coax_bpf_fault)\n";
+      } else {
+        s += "static inline " + c + " " + fr + "(" + c + " v, int64_t lo, int64_t hi, int32_t l) {\n"
+             "  coax_slice_check(lo, hi, v.count, l);\n  " + c + " r = {v.data + lo, hi - lo};\n  return r;\n}\n";
+      }
+    }
   }
   return s;
 }
@@ -11117,7 +11584,7 @@ static std::unordered_set<const ProcDecl *> reachable_procs(const File *file, co
   for (const ProcDecl *p : file->procs) {
     if (p->check_unit) continue;
     if (!opts.library && str_eq(p->name, "main")) visit_proc(p);
-    if (p->export_c) {
+    if (p->export_c || p->bpf_sec.count != 0) {
       visit_proc(p);
       if (has_u0 && p->loc.offset >= u0_begin && p->loc.offset <= u0_end) unit0_has_export = true;
     }
@@ -11536,6 +12003,387 @@ bool freestanding_admit(const File *file, const EmitOptions &opts) {
   return ok;
 }
 
+bool bpf_admit(const File *file, const EmitOptions &opts) {
+  bool ok = true;
+  std::set<Type> seen_types;
+  std::function<bool(Type)> has_float = [&](Type t) -> bool {
+    if (!t) return false;
+    if (t->physical) return has_float(t->physical);
+    if (t->kind == TypeKind::floating || t->kind == TypeKind::untyped_float) return true;
+    if (!seen_types.insert(t).second) return false;
+    if (t->kind == TypeKind::array || t->kind == TypeKind::view || t->kind == TypeKind::optional) return has_float(t->elem);
+    if (t->kind == TypeKind::result) return has_float(t->elem) || has_float(t->sum_error);
+    if (t->kind == TypeKind::struct_ && t->struct_decl) {
+      for (const Field &f : t->struct_decl->fields) if (has_float(f.type)) return true;
+    }
+    if (t->kind == TypeKind::union_ && t->union_decl) {
+      for (const UnionVariant &v : t->union_decl->variants) if (has_float(v.type)) return true;
+    }
+    return false;
+  };
+  std::function<bool(Type)> has_string = [&](Type t) -> bool {
+    if (!t) return false;
+    if (t->physical) return has_string(t->physical);
+    if (t->kind == TypeKind::string_) return true;
+    if (!seen_types.insert(t).second) return false;
+    if (t->kind == TypeKind::array || t->kind == TypeKind::view || t->kind == TypeKind::optional) return has_string(t->elem);
+    if (t->kind == TypeKind::result) return has_string(t->elem) || has_string(t->sum_error);
+    if (t->kind == TypeKind::struct_ && t->struct_decl) {
+      for (const Field &f : t->struct_decl->fields) if (has_string(f.type)) return true;
+    }
+    if (t->kind == TypeKind::union_ && t->union_decl) {
+      for (const UnionVariant &v : t->union_decl->variants) if (has_string(v.type)) return true;
+    }
+    return false;
+  };
+  auto check_float_type = [&](Type t, Loc loc, const char *what) {
+    seen_types.clear();
+    if (has_float(t)) {
+      error_at(file->src, loc, "E0708", std::string(what) + " uses floating-point type under --bpf",
+               "use integer/fixed-point types in BPF programs");
+      ok = false;
+    }
+  };
+  auto check_string_type = [&](Type t, Loc loc, const char *what) {
+    seen_types.clear();
+    if (has_string(t)) {
+      error_at(file->src, loc, "E0711", std::string(what) + " uses dynamic string type under --bpf",
+               "use fixed-size byte arrays ([N] u8) or integers under --bpf");
+      ok = false;
+    }
+  };
+  std::function<bool(const Expr *, int64_t *)> bpf_const_int = [&](const Expr *e, int64_t *out) -> bool {
+    if (!e) return false;
+    if (e->kind == ExprKind::int_lit) {
+      *out = e->negative ? -(int64_t)e->int_value : (int64_t)e->int_value;
+      return true;
+    }
+    if (e->kind == ExprKind::ident && e->constant && e->constant->expr)
+      return bpf_const_int(e->constant->expr, out);
+    if (e->kind == ExprKind::field && e->field_index == -2 && e->lhs && e->lhs->type &&
+        e->lhs->type->kind == TypeKind::array) {
+      *out = e->lhs->type->length;
+      return true;
+    }
+    if (e->kind == ExprKind::unary && e->op == Tok::minus) {
+      int64_t v = 0;
+      if (!bpf_const_int(e->lhs, &v) || v == INT64_MIN) return false;
+      *out = -v;
+      return true;
+    }
+    if (e->kind == ExprKind::cast && is_int(e->type)) return bpf_const_int(e->lhs, out);
+    if (e->kind == ExprKind::binary) {
+      int64_t a = 0, b = 0;
+      if (!bpf_const_int(e->lhs, &a) || !bpf_const_int(e->rhs, &b)) return false;
+      if (e->op == Tok::plus) { *out = a + b; return true; }
+      if (e->op == Tok::minus) { *out = a - b; return true; }
+      if (e->op == Tok::star) { *out = a * b; return true; }
+      if (e->op == Tok::slash && b != 0 && !(a == INT64_MIN && b == -1)) { *out = a / b; return true; }
+    }
+    return false;
+  };
+  auto slot_bytes = [](Type t) -> int64_t {
+    if (!t || t == &T_VOID) return 0;
+    int64_t sz = t->size;
+    if (sz < 8) sz = 8;
+    return (sz + 7) & ~int64_t(7);
+  };
+
+  // 1. Reject floating-point declarations globally (mirrors --no-float / E0708).
+  for (const StructDecl *d : file->structs) {
+    const SourceUnit *u = source_unit_at(file->src, d->loc);
+    if (u && u->check_unit) continue;
+    for (const Field &f : d->fields) check_float_type(f.type, f.loc, "struct field");
+  }
+  for (const UnionDecl *d : file->unions) {
+    const SourceUnit *u = source_unit_at(file->src, d->loc);
+    if (u && u->check_unit) continue;
+    for (const UnionVariant &v : d->variants) check_float_type(v.type, v.loc, "union variant");
+  }
+  for (const ConstDecl *c : file->constants) {
+    const SourceUnit *u = source_unit_at(file->src, c->loc);
+    if (u && u->check_unit) continue;
+    check_float_type(c->type, c->loc, "constant");
+  }
+
+  bool prune_active = false;
+  const std::unordered_set<const ProcDecl *> reached = reachable_procs(file, opts, &prune_active);
+  const std::set<const ProcDecl *> called = prune_active ? std::set<const ProcDecl *>{} : called_instances(file);
+  auto emitted = [&](const ProcDecl *p) {
+    return !p->check_unit && (prune_active ? reached.count(p) != 0 : (!p->origin || called.count(p)));
+  };
+
+  std::vector<const ProcDecl *> active_procs;
+  std::unordered_map<const ProcDecl *, std::vector<std::pair<const ProcDecl *, Loc>>> call_graph;
+  std::unordered_map<const ProcDecl *, int64_t> own_stack;
+
+  for (const ProcDecl *p : file->procs) {
+    if (!emitted(p)) continue;
+    active_procs.push_back(p);
+
+    // 6a. Foreign declarations must be whitelisted #bpf_helper with effects within {foreign, reads, writes, traps}.
+    if (p->foreign) {
+      if (!p->bpf_helper) {
+        error_at(file->src, p->loc, "E0713",
+                 "#foreign procedure '" + to_std(p->name) + "' is not a whitelisted #bpf_helper under --bpf",
+                 "annotate BPF helpers with #bpf_helper(ID) or #bpf_helper(\"kfunc\") and restrict effects");
+        ok = false;
+      } else {
+        if (p->params.count > 5) {
+          error_at(file->src, p->loc, "E0713",
+                   "#bpf_helper '" + to_std(p->name) + "' takes more than 5 arguments (BPF ABI limit is 5)",
+                   "reduce parameters to at most 5");
+          ok = false;
+        }
+        if (!p->effect_present) {
+          error_at(file->src, p->loc, "E0713",
+                   "#bpf_helper '" + to_std(p->name) + "' requires #effects(...) within foreign, reads, writes, traps",
+                   "write #effects(foreign, reads) or #effects(foreign, writes)");
+          ok = false;
+        } else {
+          for (const EffectName &en : p->effect_names) {
+            std::string nm = to_std(en.name);
+            if (nm != "foreign" && nm != "reads" && nm != "writes" && nm != "traps" && nm != "computes") {
+              error_at(file->src, en.loc, "E0713",
+                       "effect '" + nm + "' on #bpf_helper '" + to_std(p->name) + "' is not allowed under --bpf",
+                       "BPF helpers may declare only foreign, reads, writes and traps");
+              ok = false;
+            }
+          }
+        }
+      }
+      check_float_type(p->ret, p->loc, "BPF helper return");
+      check_string_type(p->ret, p->loc, "BPF helper return");
+      for (const Param &prm : p->params) {
+        check_float_type(prm.type, prm.loc, "BPF helper parameter");
+        check_string_type(prm.type, prm.loc, "BPF helper parameter");
+      }
+      continue;
+    }
+
+    // 6b. Non-foreign procedure effect bounds: only {computes, reads, writes, traps} (or #pure).
+    if (p->effect_present) {
+      for (const EffectName &en : p->effect_names) {
+        std::string nm = to_std(en.name);
+        if (nm == "allocates") {
+          error_at(file->src, en.loc, "E0711",
+                   "effect 'allocates' on procedure '" + to_std(p->name) + "' is not allowed under --bpf",
+                   "remove dynamic allocation and restrict to #effects(reads, writes, traps)");
+          ok = false;
+        } else if (nm != "computes" && nm != "reads" && nm != "writes" && nm != "traps") {
+          error_at(file->src, en.loc, "E0713",
+                   "effect '" + nm + "' on procedure '" + to_std(p->name) + "' is not allowed under --bpf",
+                   "BPF procedures may declare only #pure or #effects(reads, writes, traps)");
+          ok = false;
+        }
+      }
+    }
+    if (p->bpf_sec.count != 0 && p->params.count > 5) {
+      error_at(file->src, p->loc, "E0713",
+               "#bpf_sec procedure '" + to_std(p->name) + "' takes more than 5 arguments (BPF ABI limit is 5)",
+               "reduce parameters to at most 5");
+      ok = false;
+    }
+
+    check_float_type(p->ret, p->loc, "procedure return");
+    check_string_type(p->ret, p->loc, "procedure return");
+    int64_t stack = 0;
+    if (p->ret && p->ret != &T_VOID && p->ret->size > 8) stack += slot_bytes(p->ret);
+    for (int32_t i = 0; i < p->params.count; i++) {
+      const Param &prm = p->params[i];
+      check_float_type(prm.type, prm.loc, "procedure parameter");
+      check_string_type(prm.type, prm.loc, "procedure parameter");
+      if (prm.type && (prm.type->size > 8 || i >= 5)) stack += slot_bytes(prm.type);
+    }
+
+    auto &edges = call_graph[p];
+    std::function<void(const Expr *)> walk_expr = [&](const Expr *e) {
+      if (!e) return;
+      if (e->builtin_print) {
+        error_at(file->src, e->loc, "E0711", "print(...) is not allowed under --bpf",
+                 "remove print(...) or use a BPF ringbuf/trace helper");
+        ok = false;
+      }
+      if (e->kind == ExprKind::float_lit || e->intrinsic != Intrinsic::none ||
+          (e->byte_intrinsic >= ByteIntrinsic::f32_from_bits && e->byte_intrinsic <= ByteIntrinsic::f64_bits)) {
+        error_at(file->src, e->loc, "E0708", "floating-point operation or literal is not allowed under --bpf",
+                 "use integer/fixed-point arithmetic under --bpf");
+        ok = false;
+        return;
+      }
+      seen_types.clear();
+      if (has_float(e->type)) {
+        error_at(file->src, e->loc, "E0708", "floating-point expression is not allowed under --bpf",
+                 "use integer/fixed-point arithmetic under --bpf");
+        ok = false;
+        return;
+      }
+      if (e->kind == ExprKind::string_lit) {
+        error_at(file->src, e->loc, "E0711", "runtime string literal is not allowed under --bpf",
+                 "use fixed-size byte arrays or integer codes under --bpf");
+        ok = false;
+      } else {
+        check_string_type(e->type, e->loc, "expression");
+      }
+      if (e->kind == ExprKind::call && e->proc) {
+        if (e->proc->foreign) {
+          if (!e->proc->bpf_helper) {
+            error_at(file->src, e->loc, "E0713",
+                     "call to non-#bpf_helper foreign procedure '" + to_std(e->proc->name) + "' is not allowed under --bpf",
+                     "only whitelisted #bpf_helper declarations may be called under --bpf");
+            ok = false;
+          }
+        } else {
+          edges.push_back({e->proc, e->loc});
+        }
+      }
+      walk_expr(e->lhs);
+      walk_expr(e->rhs);
+      walk_expr(e->third);
+      for (const Expr *a : e->args) walk_expr(a);
+      for (const FieldInit &fi : e->fields) walk_expr(fi.value);
+    };
+
+    std::function<void(const Stmt *)> walk_stmt = [&](const Stmt *s) {
+      if (!s) return;
+      if (s->kind == StmtKind::transaction_) {
+        error_at(file->src, s->loc, "E0711", "#transaction requires dynamic heap logging and is not allowed under --bpf",
+                 "remove #transaction under --bpf");
+        ok = false;
+      }
+      if (s->kind == StmtKind::while_) {
+        error_at(file->src, s->loc, "E0710", "'while' loop has no static iteration bound under --bpf",
+                 "use a statically bounded 'for i: 0..<N' loop or 'for x: fixed_array'");
+        ok = false;
+      }
+      if (s->kind == StmtKind::for_range) {
+        int64_t lo = 0, hi = 0;
+        if (!bpf_const_int(s->expr, &lo) || !bpf_const_int(s->expr2, &hi)) {
+          error_at(file->src, s->loc, "E0710", "'for' range loop bounds must be compile-time integer constants under --bpf",
+                   "use constant bounds such as 'for i: 0..<64' or a fixed array's '.count'");
+          ok = false;
+        } else if (hi > lo && (hi - lo) > 65536) {
+          error_at(file->src, s->loc, "E0710",
+                   "'for' loop trip count (" + std::to_string(hi - lo) + ") exceeds the --bpf static loop bound (65536)",
+                   "reduce the loop bound to at most 65536 iterations");
+          ok = false;
+        }
+        stack += slot_bytes(s->type);
+      }
+      if (s->kind == StmtKind::for_each) {
+        if (!s->expr || !s->expr->type || s->expr->type->kind != TypeKind::array) {
+          error_at(file->src, s->loc, "E0710",
+                   "'for' iteration over a runtime-sized view or string is unbounded under --bpf",
+                   "iterate over a fixed-size '[N] T' array or use a constant-bounded 'for i: 0..<N' loop");
+          ok = false;
+        }
+        stack += slot_bytes(s->type);
+        if (s->name2.count) stack += 8;
+      }
+      if (s->kind == StmtKind::var) {
+        if (s->uninit) {
+          error_at(file->src, s->loc, "E0713", "uninitialized variable ('= ---') is unsafe and not allowed under --bpf",
+                   "initialize the variable explicitly or use zero initialization");
+          ok = false;
+        }
+        check_float_type(s->type, s->loc, "variable");
+        check_string_type(s->type, s->loc, "variable");
+        stack += slot_bytes(s->type);
+      }
+      if (s->kind == StmtKind::lease_) {
+        check_float_type(s->type, s->loc, "lease view");
+        check_string_type(s->type, s->loc, "lease view");
+        stack += slot_bytes(s->type);
+      }
+      walk_expr(s->expr);
+      walk_expr(s->expr2);
+      walk_expr(s->target);
+      for (const Stmt *c : s->body) walk_stmt(c);
+      walk_stmt(s->then_);
+      walk_stmt(s->else_);
+      for (const SwitchCase *sc : s->cases) {
+        if (sc->binding) {
+          check_float_type(sc->binding->type, sc->binding->loc, "switch binding");
+          check_string_type(sc->binding->type, sc->binding->loc, "switch binding");
+          stack += slot_bytes(sc->binding->type);
+        }
+        walk_expr(sc->enum_pattern);
+        walk_stmt(sc->body);
+      }
+    };
+
+    walk_stmt(p->body);
+    own_stack[p] = stack;
+    if (stack > 512) {
+      error_at(file->src, p->loc, "E0712",
+               "procedure '" + to_std(p->name) + "' requires " + std::to_string(stack) +
+               " bytes of stack, exceeding the 512-byte BPF limit",
+               "reduce local array/struct sizes or move state into BPF maps");
+      ok = false;
+    }
+  }
+
+  // 2. Recursion detection (direct and mutual call cycles -> E0709).
+  std::unordered_map<const ProcDecl *, int> color;  // 0=unvisited, 1=visiting, 2=done
+  bool has_cycle = false;
+  std::function<void(const ProcDecl *)> dfs_cycle = [&](const ProcDecl *p) {
+    color[p] = 1;
+    auto it = call_graph.find(p);
+    if (it != call_graph.end()) {
+      for (const auto &[callee, loc] : it->second) {
+        int c = color[callee];
+        if (c == 1) {
+          error_at(file->src, loc, "E0709",
+                   "recursive call from '" + to_std(p->name) + "' to '" + to_std(callee->name) +
+                   "' is not allowed under --bpf",
+                   "replace recursion with a statically bounded 'for' loop");
+          ok = false;
+          has_cycle = true;
+        } else if (c == 0) {
+          dfs_cycle(callee);
+        }
+      }
+    }
+    color[p] = 2;
+  };
+  for (const ProcDecl *p : active_procs) {
+    if (!p->foreign && color[p] == 0) dfs_cycle(p);
+  }
+
+  // 5b. Combined inlined stack frame check across the acyclic call graph (<= 512 B -> E0712).
+  if (!has_cycle) {
+    std::unordered_map<const ProcDecl *, int64_t> total_stack;
+    std::function<int64_t(const ProcDecl *)> calc_total = [&](const ProcDecl *p) -> int64_t {
+      auto it = total_stack.find(p);
+      if (it != total_stack.end()) return it->second;
+      int64_t best_callee = 0;
+      auto cit = call_graph.find(p);
+      if (cit != call_graph.end()) {
+        for (const auto &[callee, loc] : cit->second) {
+          (void)loc;
+          best_callee = std::max(best_callee, calc_total(callee));
+        }
+      }
+      int64_t tot = own_stack[p] + best_callee;
+      total_stack[p] = tot;
+      return tot;
+    };
+    for (const ProcDecl *p : active_procs) {
+      if (p->foreign) continue;
+      int64_t tot = calc_total(p);
+      if (own_stack[p] <= 512 && tot > 512) {
+        error_at(file->src, p->loc, "E0712",
+                 "procedure '" + to_std(p->name) + "' requires " + std::to_string(tot) +
+                 " bytes of stack including inlined callees, exceeding the 512-byte BPF limit",
+                 "reduce local stack usage across '" + to_std(p->name) + "' and its helpers");
+        ok = false;
+      }
+    }
+  }
+
+  return ok;
+}
+
 std::string emit_c(const File *file, const EmitOptions &opts) {
   if (opts.cuda) return emit_cuda(file, opts);
   if (opts.metal_compute) return emit_metal_compute(file, opts);
@@ -11581,9 +12429,9 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
   }
   std::vector<Type> all;
   collect_types(file, &all);
-  std::string hosted = opts.library ? state_defaults(file, em) : std::string();
+  std::string hosted = (opts.library && !opts.bpf) ? state_defaults(file, em) : std::string();
   const std::string init_uses = functions + hosted;
-  std::string inits = init_functions(file, em, nullptr, &all, &init_uses, opts.library);
+  std::string inits = init_functions(file, em, nullptr, &all, &init_uses, opts.library && !opts.bpf);
   laps.lap("emit.inits");
   const std::string uses = inits + init_uses;
   std::string shows = opts.freestanding ? std::string() : show_functions(file, em, &uses, nullptr, &all);
@@ -11596,9 +12444,13 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
   laps.lap("emit.types");
 
   const std::string view_uses = uses + shows;
-  std::string s = "/* Generated by coax0 from " + file->src->path + ". Do not edit: change the .coax file. */\n";
-  s += "static const char *coax_source_path = \"" + escape_path(file->src->path) + "\";\n";
-  s += source_runtime(file, false, opts.freestanding, opts.no_float);
+  std::string s = "/* Generated by coax0" + std::string(opts.bpf ? " (--bpf)" : "") + " from " + file->src->path + ". Do not edit: change the .coax file. */\n";
+  if (opts.bpf) {
+    s += BPF_RUNTIME;
+  } else {
+    s += "static const char *coax_source_path = \"" + escape_path(file->src->path) + "\";\n";
+    s += source_runtime(file, false, opts.freestanding, opts.no_float);
+  }
   if (em.strict_math) s += strict_math_runtime(opts.freestanding);
   if (em.transactions) s += transaction_runtime();
   if (em.erasure) s += ZERO_RUNTIME;
@@ -11610,7 +12462,7 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
   s += "#define COAX_LAYOUT(c, m) _Static_assert(c, m)\n";
   s += "\n/* Types */\n" + types.out;
   if (em.wide) s += WIDE_RUNTIME;
-  s += view_helpers(&view_uses);
+  s += view_helpers(&view_uses, opts.bpf);
   if (em.transactions) s += transaction_captures(types.done);
   if (!em.ct_values.empty()) {
     s += "\n/* Values computed at compile time */\n";
@@ -11624,9 +12476,13 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
   for (const ProcDecl *p : file->procs) if (emitted(p)) s += em.prototype(p) + ";\n";
   s += functions;
   s += hosted;
+  if (opts.bpf) {
+    std::string lic = file->bpf_license.count ? to_std(file->bpf_license) : std::string("GPL");
+    s += "\nchar _license[] SEC(\"license\") = \"" + escape_path(lic) + "\";\n";
+  }
   bool has_main = false;
   for (const ProcDecl *p : file->procs) has_main = has_main || str_eq(p->name, "main");
-  if (!opts.library && has_main) s += "\nint main(void) {\n  coax_p_main();\n  return 0;\n}\n";
+  if (!opts.library && !opts.bpf && has_main) s += "\nint main(void) {\n  coax_p_main();\n  return 0;\n}\n";
   laps.lap("emit.assemble");
   return s;
 }

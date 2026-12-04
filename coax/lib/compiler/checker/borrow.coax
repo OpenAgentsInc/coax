@@ -448,6 +448,7 @@ CB_query :: (b:CB_Context,kind:u8,decl:int,path:BS_Path,out:[]BS_Origin)->CB_Res
    r=CB_put(b,out,r,BS_Origin.{kind=BS_PARAMETER,root=ordinal,role=BS_DESCRIPTOR,type=CB_key(b,t,kind==3),path=path});
   }else if n.kind==CK_Tag.case_binding {r=CB_expr(b,n.a,CB_prepend(b,path,BS_VARIANT,n.sum_variant),kind==3,out);}
   else if n.kind==CK_Tag.stmt_var {if n.a!=0 {r=CB_expr(b,n.a,path,kind==3,out);}else {r=CB_default(b,n.type,path,out);}}
+  else if n.kind==CK_Tag.stmt_lease {r=CB_Result.{};}
   else if n.kind==CK_Tag.stmt_each {collection:=b.c.types[b.c.nodes[n.a].type];r=CB_expr(b,n.a,CB_prepend(b,path,ifx collection.kind==CK_Kind.array then BS_ELEMENT else BS_DEREFERENCE,ifx collection.kind==CK_Kind.array then 2147483647 else 0),false,out);}
   else {CK_resource(b.c,n.loc);return CB_Result.{};}
   if !(kind==3 && !indirect) {write:=n.borrow_writes;temp:[64]BS_Origin;
@@ -500,7 +501,7 @@ CB_reset_heads :: (b:CB_Context)->bool #effects(all) {
  c:=b.c;if c.state[0].used<1 || c.state[0].used>=c.nodes.count {CK_resource(c,CK_Loc.{line=1,column=1});return false;}
  // Only declarations can own memo chains; expression scanning spends no query work.
  // All concrete cloning is over, and these heads live for this invocation only.
- for id:2..<c.state[0].used+1 {tag:=c.nodes[id].kind;if tag==CK_Tag.proc || tag==CK_Tag.param || tag==CK_Tag.stmt_var || tag==CK_Tag.stmt_each || tag==CK_Tag.case_binding {if !CB_tick(b,c.nodes[id].loc) {return false;}c.nodes[id].borrow_query=0;CB_close(b);}}
+ for id:2..<c.state[0].used+1 {tag:=c.nodes[id].kind;if tag==CK_Tag.proc || tag==CK_Tag.param || tag==CK_Tag.stmt_var || tag==CK_Tag.stmt_each || tag==CK_Tag.case_binding || tag==CK_Tag.stmt_lease {if !CB_tick(b,c.nodes[id].loc) {return false;}c.nodes[id].borrow_query=0;CB_close(b);}}
  return true;
 }
 CB_run :: (c:CK_Context,queries:[]CK_BorrowQuery,origins:[]BS_Origin) #effects(all) {state:[1]CB_State;CB_run_with(c,queries,origins,state[..]);}
