@@ -1,0 +1,1023 @@
+// Mainline BitTorrent DHT (BEP 5 / BEP 32 / BEP 42 / BEP 44) #authority policy:
+// - BEP 42 CRC32c (Castagnoli) external-IPv4/IPv6-bound node ID generation and
+//   validation with RFC 1918 / loopback / link-local / ULA local-network exemptions
+// - Rotating 5-minute stateless HMAC-SHA256 write-token issuance & verification
+// - 160-bit XOR metric, Kademlia bucket indexing, and compact peer/node codecs
+//   (IPv4 6B/26B, BEP 32 IPv6 18B/38B)
+// - 160-bucket Kademlia routing table (K = 8 good nodes + replacement cache)
+//   and canonical persistent dht.dat serializer/loader
+#load "bencode.coax";
+#load "../crypto/hmac.coax";
+#authority;
+
+BT_DHT_IPV4 :: 4;
+BT_DHT_IPV6 :: 6;
+BT_DHT_ID_BYTES :: 20;
+BT_DHT_BUCKETS :: 160;
+BT_DHT_K :: 8;
+BT_DHT_REPLACEMENTS :: 2;
+BT_DHT_MAX_FAILS :: 3;
+BT_DHT_TOKEN_BYTES :: 16;
+BT_DHT_TOKEN_WINDOW_SEC :: 300;
+BT_DHT_COMPACT_PEER4 :: 6;
+BT_DHT_COMPACT_PEER6 :: 18;
+BT_DHT_COMPACT_NODE4 :: 26;
+BT_DHT_COMPACT_NODE6 :: 38;
+
+BtDhtPeer :: struct {
+  family: int;
+  ip: [16] u8;
+  port: int;
+  ok: bool;
+}
+
+BtDhtNode :: struct {
+  id: [BT_DHT_ID_BYTES] u8;
+  family: int;
+  ip: [16] u8;
+  port: int;
+  last_seen_sec: int;
+  failures: int;
+  ok: bool;
+}
+
+BtDhtBucket :: struct {
+  nodes: [BT_DHT_K] BtDhtNode;
+  count: int;
+  replacements: [BT_DHT_REPLACEMENTS] BtDhtNode;
+  rep_count: int;
+}
+
+BtDhtTable :: struct {
+  self_id: [BT_DHT_ID_BYTES] u8;
+  enforce_bep42: bool;
+  buckets: [BT_DHT_BUCKETS] BtDhtBucket;
+}
+
+// ---- BEP 42 Castagnoli CRC32c & External-IP Node ID Binding ----
+
+bt_crc32c :: (data: [] const u8) -> u32 #effects(all) {
+  crc: u32 = 0xFFFFFFFF;
+  for b: data {
+    crc = crc ^ cast(u32) b;
+    for bit: 0..<8 {
+      mask := ifx (crc & 1) != 0 then cast(u32) 0x82F63B78 else cast(u32) 0;
+      crc = (crc >> 1) ^ mask;
+    }
+  }
+  return crc ^ 0xFFFFFFFF;
+}
+
+// BEP 42 local/unroutable IPv4 exemption:
+// 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8, 0.0.0.0/8.
+bt_dht_ip4_is_local :: (ip4: [] const u8) -> bool #effects(all) {
+  if ip4.count < 4 { return false; }
+  b0 := ip4[0];
+  b1 := ip4[1];
+  if b0 == 0 || b0 == 10 || b0 == 127 { return true; }
+  if b0 == 172 && (b1 & 0xf0) == 16 { return true; }
+  if b0 == 192 && b1 == 168 { return true; }
+  if b0 == 169 && b1 == 254 { return true; }
+  return false;
+}
+
+// BEP 42 local/unroutable IPv6 exemption:
+// :: (unspecified), ::1 (loopback), fe80::/10 (link-local), fc00::/7 (RFC 4193 ULA).
+bt_dht_ip6_is_local :: (ip6: [] const u8) -> bool #effects(all) {
+  if ip6.count < 16 { return false; }
+  if (ip6[0] & 0xfe) == 0xfc { return true; }
+  if ip6[0] == 0xfe && (ip6[1] & 0xc0) == 0x80 { return true; }
+  for i: 0..<15 {
+    if ip6[i] != 0 { return false; }
+  }
+  return ip6[15] <= 1;
+}
+
+// Compute the BEP 42 CRC32c digest for (family, ip, r3 = rand & 7).
+// IPv4 masks with 0x030f3fff and sets (r3 << 29); IPv6 masks high 64 bits with
+// {0x01,0x03,0x07,0x0f,0x1f,0x3f,0x7f,0xff} and sets (r3 << 5) in byte 0.
+bt_dht_bep42_crc :: (family: int, ip: [] const u8, r_byte: u8) -> u32 #effects(all) {
+  r := (r_byte & 0x07) << 5;
+  if family == BT_DHT_IPV4 {
+    masked4 := [4] u8.[
+      (ip[0] & 0x03) | r,
+      ip[1] & 0x0f,
+      ip[2] & 0x3f,
+      ip[3]
+    ];
+    return bt_crc32c(masked4[..]);
+  }
+  v6_mask := [8] u8.[0x01, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xff];
+  masked6: [8] u8;
+  for i: 0..<8 {
+    masked6[i] = ip[i] & v6_mask[i];
+  }
+  masked6[0] = masked6[0] | r;
+  return bt_crc32c(masked6[..]);
+}
+
+bt_dht_ip_len_ok :: (family: int, ip: [] const u8) -> bool #effects(all) {
+  if family == BT_DHT_IPV4 { return ip.count >= 4; }
+  if family == BT_DHT_IPV6 { return ip.count >= 16; }
+  return false;
+}
+
+// Validate a 20-byte DHT node ID against its observed external IP per BEP 42.
+// Local/loopback/RFC 1918/ULA peers are exempt per BEP 42 so LAN and localhost
+// test swarms interoperate without external IP discovery.
+bt_dht_id_valid_bep42 :: (node_id: [] const u8, family: int, ip: [] const u8) -> bool #effects(all) {
+  if node_id.count != BT_DHT_ID_BYTES || !bt_dht_ip_len_ok(family, ip) {
+    return false;
+  }
+  if family == BT_DHT_IPV4 && bt_dht_ip4_is_local(ip) { return true; }
+  if family == BT_DHT_IPV6 && bt_dht_ip6_is_local(ip) { return true; }
+  crc := bt_dht_bep42_crc(family, ip, node_id[19]);
+  b0 := cast,trunc(u8) (crc >> 24);
+  b1 := cast,trunc(u8) (crc >> 16);
+  b2_top5 := cast,trunc(u8) (crc >> 8) & 0xf8;
+  return node_id[0] == b0 && node_id[1] == b1 && (node_id[2] & 0xf8) == b2_top5;
+}
+
+// Generate a BEP 42 compliant 20-byte node ID from 20 bytes of random entropy
+// and an IPv4/IPv6 address.
+bt_dht_generate_id_bep42 :: (
+  family: int,
+  ip: [] const u8,
+  entropy20: [] const u8,
+  out_id20: [] u8
+) -> bool #effects(all) {
+  if entropy20.count < BT_DHT_ID_BYTES || out_id20.count < BT_DHT_ID_BYTES {
+    return false;
+  }
+  if !bt_dht_ip_len_ok(family, ip) { return false; }
+  for i: 3..<BT_DHT_ID_BYTES {
+    out_id20[i] = entropy20[i];
+  }
+  crc := bt_dht_bep42_crc(family, ip, entropy20[19]);
+  out_id20[0] = cast,trunc(u8) (crc >> 24);
+  out_id20[1] = cast,trunc(u8) (crc >> 16);
+  out_id20[2] = (cast,trunc(u8) (crc >> 8) & 0xf8) | (entropy20[2] & 0x07);
+  return true;
+}
+
+// ---- Rotating 5-Minute HMAC-SHA256 Write Tokens ----
+
+bt_dht_token_at_epoch :: (
+  secret32: [] const u8,
+  family: int,
+  ip: [] const u8,
+  epoch: u64,
+  out_tok16: [] u8
+) -> bool #effects(all) {
+  if secret32.count != 32 || out_tok16.count < BT_DHT_TOKEN_BYTES || !bt_dht_ip_len_ok(family, ip) {
+    return false;
+  }
+  key: [32] u8;
+  for i: 0..<32 { key[i] = secret32[i]; }
+  ip_bytes := ifx family == BT_DHT_IPV4 then 4 else 16; // mutant: equivalent // bt_dht_ip_len_ok already restricted family to 4 or 6
+  msg: [25] u8;
+  msg[0] = cast(u8) family;
+  for i: 0..<ip_bytes { msg[1 + i] = ip[i]; }
+  for j: 0..<8 {
+    msg[1 + ip_bytes + j] = cast,trunc(u8) (epoch >> cast(u64) ((7 - j) * 8));
+  }
+  mac: [32] u8;
+  if hmac_sha256_checked(key[..], msg[0..<1 + ip_bytes + 8], mac[..], false) != SHA_OK {
+    return false; // mutant: equivalent // 32-byte key, <=25-byte distinct msg, and 32-byte distinct mac always satisfy hmac_sha256_request
+  }
+  for i: 0..<BT_DHT_TOKEN_BYTES { out_tok16[i] = mac[i]; }
+  return true;
+}
+
+bt_dht_token_issue :: (
+  secret32: [] const u8,
+  family: int,
+  ip: [] const u8,
+  now_sec: int,
+  out_tok16: [] u8
+) -> bool #effects(all) {
+  if now_sec < 0 { return false; }
+  epoch := cast(u64) (now_sec / BT_DHT_TOKEN_WINDOW_SEC);
+  return bt_dht_token_at_epoch(secret32, family, ip, epoch, out_tok16);
+}
+
+bt_dht_token_verify :: (
+  secret32: [] const u8,
+  family: int,
+  ip: [] const u8,
+  now_sec: int,
+  token: [] const u8
+) -> bool #effects(all) {
+  if now_sec < 0 || token.count != BT_DHT_TOKEN_BYTES { return false; }
+  tok_copy: [BT_DHT_TOKEN_BYTES] u8;
+  for i: 0..<BT_DHT_TOKEN_BYTES { tok_copy[i] = token[i]; }
+  epoch := cast(u64) (now_sec / BT_DHT_TOKEN_WINDOW_SEC);
+  expect: [BT_DHT_TOKEN_BYTES] u8;
+  if !bt_dht_token_at_epoch(secret32, family, ip, epoch, expect[..]) {
+    return false;
+  }
+  if cb_ct_equal(tok_copy[..], expect[..]) == CB_MAX64 {
+    return true;
+  }
+  if epoch == 0 { return false; }
+  _ = bt_dht_token_at_epoch(secret32, family, ip, epoch - 1, expect[..]);
+  return cb_ct_equal(tok_copy[..], expect[..]) == CB_MAX64;
+}
+
+// ---- 160-Bit XOR Distance & Compact Endpoint / Node Codecs ----
+
+bt_dht_id_eq :: (a: [] const u8, b: [] const u8) -> bool #effects(all) {
+  if a.count < BT_DHT_ID_BYTES || b.count < BT_DHT_ID_BYTES { return false; }
+  for i: 0..<BT_DHT_ID_BYTES {
+    if a[i] != b[i] { return false; }
+  }
+  return true;
+}
+
+// Compare XOR distance to `target`: -1 if `a` is closer, 1 if `b` is closer, 0 if equal.
+bt_dht_xor_cmp :: (a: [] const u8, b: [] const u8, target: [] const u8) -> int #effects(all) {
+  for i: 0..<BT_DHT_ID_BYTES {
+    da := a[i] ^ target[i];
+    db := b[i] ^ target[i];
+    if da != db {
+      return ifx da < db then -1 else 1; // mutant: equivalent // da != db already holds here
+    }
+  }
+  return 0;
+}
+
+// Kademlia common-prefix bucket index in 0..<160 (0 = differs in MSB bit 159,
+// 159 = differs only in LSB bit 0, -1 = identical IDs or short slice).
+bt_dht_bucket_index :: (self_id: [] const u8, peer_id: [] const u8) -> int #effects(all) {
+  if self_id.count < BT_DHT_ID_BYTES || peer_id.count < BT_DHT_ID_BYTES {
+    return -1;
+  }
+  for byte_idx: 0..<BT_DHT_ID_BYTES {
+    diff := self_id[byte_idx] ^ peer_id[byte_idx];
+    if diff != 0 {
+      for bit: 0..<8 { // mutant: equivalent // diff != 0 guarantees a 1 bit in 0..<8 before loop exit
+        if (diff & cast(u8) (0x80 >> bit)) != 0 {
+          return byte_idx * 8 + bit;
+        }
+      }
+    }
+  }
+  return -1;
+}
+
+bt_dht_port_ok :: (port: int) -> bool #effects(all) {
+  return port >= 1 && port <= 65535;
+}
+
+bt_dht_pack_peer :: (family: int, ip: [] const u8, port: int, out: [] u8) -> int #effects(all) {
+  if !bt_dht_port_ok(port) || !bt_dht_ip_len_ok(family, ip) { return -1; }
+  ip_len := ifx family == BT_DHT_IPV4 then 4 else 16; // mutant: equivalent // bt_dht_ip_len_ok restricted family to 4 or 6
+  need := ip_len + 2;
+  if out.count < need { return -1; }
+  for i: 0..<ip_len { out[i] = ip[i]; }
+  out[ip_len] = cast,trunc(u8) (port >> 8);
+  out[ip_len + 1] = cast,trunc(u8) port;
+  return need;
+}
+
+bt_dht_unpack_peer :: (raw: [] const u8) -> BtDhtPeer #effects(all) {
+  if raw.count != BT_DHT_COMPACT_PEER4 && raw.count != BT_DHT_COMPACT_PEER6 {
+    return BtDhtPeer.{};
+  }
+  ip_len := raw.count - 2;
+  port := (cast(int) raw[ip_len] << 8) | cast(int) raw[ip_len + 1];
+  if !bt_dht_port_ok(port) { return BtDhtPeer.{}; }
+  p: BtDhtPeer;
+  p.family = ifx ip_len == 4 then BT_DHT_IPV4 else BT_DHT_IPV6; // mutant: equivalent // raw.count is 6 or 18 so ip_len is 4 or 16
+  for i: 0..<ip_len { p.ip[i] = raw[i]; }
+  p.port = port;
+  p.ok = true;
+  return p;
+}
+
+bt_dht_pack_node :: (node: BtDhtNode, out: [] u8) -> int #effects(all) {
+  if !node.ok || out.count < BT_DHT_ID_BYTES { return -1; } // mutant: equivalent // out.count == 20 gives a 0-byte peer slice rejected by bt_dht_pack_peer
+  pn := bt_dht_pack_peer(node.family, node.ip[..], node.port, out[BT_DHT_ID_BYTES..<out.count]);
+  if pn < 0 { return -1; } // mutant: equivalent // bt_dht_pack_peer returns -1 on error or 6/18 (> 0) on success
+  for i: 0..<BT_DHT_ID_BYTES { out[i] = node.id[i]; }
+  return BT_DHT_ID_BYTES + pn;
+}
+
+bt_dht_unpack_node :: (raw: [] const u8, family: int) -> BtDhtNode #effects(all) {
+  want := ifx family == BT_DHT_IPV4 then BT_DHT_COMPACT_NODE4 else ifx family == BT_DHT_IPV6 then BT_DHT_COMPACT_NODE6 else -1; // mutant: equivalent // raw.count >= 0 so want == 0 would still fail raw.count < 26 below
+  if want < 0 || raw.count != want { return BtDhtNode.{}; } // mutant: equivalent // valid want is 26 or 38
+  peer := bt_dht_unpack_peer(raw[BT_DHT_ID_BYTES..<want]);
+  if !peer.ok { return BtDhtNode.{}; }
+  n: BtDhtNode;
+  for i: 0..<BT_DHT_ID_BYTES { n.id[i] = raw[i]; }
+  n.family = family;
+  n.ip = peer.ip;
+  n.port = peer.port;
+  n.ok = true;
+  return n;
+}
+
+bt_dht_unpack_nodes_blob :: (raw: [] const u8, family: int, out: [] BtDhtNode) -> int #effects(all) {
+  stride := ifx family == BT_DHT_IPV4 then BT_DHT_COMPACT_NODE4 else ifx family == BT_DHT_IPV6 then BT_DHT_COMPACT_NODE6 else 0;
+  if stride == 0 || raw.count % stride != 0 { return -1; }
+  total := raw.count / stride;
+  written := 0;
+  for i: 0..<total {
+    n := bt_dht_unpack_node(raw[i * stride..<(i + 1) * stride], family);
+    if n.ok && written < out.count {
+      out[written] = n;
+      written += 1;
+    }
+  }
+  return written;
+}
+
+// ---- 160-Bucket Kademlia Routing Table (K = 8 + Replacement Cache) ----
+
+bt_dht_table_init :: (table: [] BtDhtTable, self_id20: [] const u8, enforce_bep42: bool) -> bool #effects(all) {
+  if table.count == 0 || self_id20.count != BT_DHT_ID_BYTES { return false; }
+  table[0] = BtDhtTable.{enforce_bep42 = enforce_bep42};
+  for i: 0..<BT_DHT_ID_BYTES { table[0].self_id[i] = self_id20[i]; }
+  return true;
+}
+
+bt_dht_make_node :: (
+  id20: [] const u8,
+  family: int,
+  ip: [] const u8,
+  port: int,
+  now_sec: int
+) -> BtDhtNode #effects(all) {
+  if id20.count != BT_DHT_ID_BYTES || !bt_dht_port_ok(port) || !bt_dht_ip_len_ok(family, ip) {
+    return BtDhtNode.{};
+  }
+  n: BtDhtNode;
+  for i: 0..<BT_DHT_ID_BYTES { n.id[i] = id20[i]; }
+  n.family = family;
+  ip_len := ifx family == BT_DHT_IPV4 then 4 else 16; // mutant: equivalent // bt_dht_ip_len_ok restricted family to 4 or 6
+  for i: 0..<ip_len { n.ip[i] = ip[i]; }
+  n.port = port;
+  n.last_seen_sec = ifx now_sec < 0 then 0 else now_sec; // mutant: equivalent // now_sec == 0 evaluates to 0 in both branches
+  n.ok = true;
+  return n;
+}
+
+// Observe a verified responsive node: updates existing entry (moving to tail),
+// inserts if bucket < K, replaces any failed node (failures >= BT_DHT_MAX_FAILS),
+// or caches in the bucket's replacement list when all K slots are healthy.
+bt_dht_table_observe :: (
+  table: [] BtDhtTable,
+  id20: [] const u8,
+  family: int,
+  ip: [] const u8,
+  port: int,
+  now_sec: int
+) -> bool #effects(all) {
+  if table.count == 0 { return false; }
+  node := bt_dht_make_node(id20, family, ip, port, now_sec);
+  if !node.ok { return false; }
+  if table[0].enforce_bep42 && !bt_dht_id_valid_bep42(id20, family, ip) {
+    return false;
+  }
+  bidx := bt_dht_bucket_index(table[0].self_id[..], id20);
+  if bidx < 0 { return false; }
+
+  cnt := table[0].buckets[bidx].count;
+  for i: 0..<cnt {
+    if bt_dht_id_eq(table[0].buckets[bidx].nodes[i].id[..], id20) {
+      for j: i..<cnt - 1 {
+        table[0].buckets[bidx].nodes[j] = table[0].buckets[bidx].nodes[j + 1];
+      }
+      table[0].buckets[bidx].nodes[cnt - 1] = node;
+      return true;
+    }
+  }
+
+  if cnt < BT_DHT_K {
+    table[0].buckets[bidx].nodes[cnt] = node;
+    table[0].buckets[bidx].count = cnt + 1;
+    return true;
+  }
+
+  // Bucket is full: evict the first bad node (failures >= BT_DHT_MAX_FAILS) if present.
+  for i: 0..<BT_DHT_K {
+    if table[0].buckets[bidx].nodes[i].failures >= BT_DHT_MAX_FAILS {
+      for j: i..<BT_DHT_K - 1 {
+        table[0].buckets[bidx].nodes[j] = table[0].buckets[bidx].nodes[j + 1];
+      }
+      table[0].buckets[bidx].nodes[BT_DHT_K - 1] = node;
+      return true;
+    }
+  }
+
+  // All K nodes are healthy: record in bounded replacement cache (MRU at end).
+  rc := table[0].buckets[bidx].rep_count;
+  for i: 0..<rc {
+    if bt_dht_id_eq(table[0].buckets[bidx].replacements[i].id[..], id20) {
+      table[0].buckets[bidx].replacements[i] = node;
+      return true;
+    }
+  }
+  if rc < BT_DHT_REPLACEMENTS {
+    table[0].buckets[bidx].replacements[rc] = node;
+    table[0].buckets[bidx].rep_count = rc + 1;
+  } else {
+    for j: 0..<BT_DHT_REPLACEMENTS - 1 {
+      table[0].buckets[bidx].replacements[j] = table[0].buckets[bidx].replacements[j + 1];
+    }
+    table[0].buckets[bidx].replacements[BT_DHT_REPLACEMENTS - 1] = node;
+  }
+  return true;
+}
+
+// Mark a node timeout; if failures reach BT_DHT_MAX_FAILS and a replacement
+// node is waiting, promote the newest replacement immediately.
+bt_dht_table_mark_fail :: (table: [] BtDhtTable, id20: [] const u8) -> bool #effects(all) {
+  if table.count == 0 { return false; }
+  bidx := bt_dht_bucket_index(table[0].self_id[..], id20);
+  if bidx < 0 { return false; }
+  cnt := table[0].buckets[bidx].count;
+  for i: 0..<cnt {
+    if bt_dht_id_eq(table[0].buckets[bidx].nodes[i].id[..], id20) {
+      table[0].buckets[bidx].nodes[i].failures += 1;
+      rc := table[0].buckets[bidx].rep_count;
+      if table[0].buckets[bidx].nodes[i].failures >= BT_DHT_MAX_FAILS && rc > 0 {
+        promoted := table[0].buckets[bidx].replacements[rc - 1];
+        table[0].buckets[bidx].rep_count = rc - 1;
+        for j: i..<cnt - 1 {
+          table[0].buckets[bidx].nodes[j] = table[0].buckets[bidx].nodes[j + 1];
+        }
+        table[0].buckets[bidx].nodes[cnt - 1] = promoted;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+// Collect up to out.count closest healthy (failures < BT_DHT_MAX_FAILS) nodes to target20.
+// family_filter == 0 accepts any family; 4 or 6 restricts to that IP family.
+bt_dht_table_closest :: (
+  table: [] BtDhtTable,
+  target20: [] const u8,
+  family_filter: int,
+  out: [] BtDhtNode
+) -> int #effects(all) {
+  if table.count == 0 || target20.count != BT_DHT_ID_BYTES || out.count == 0 {
+    return 0;
+  }
+  found := 0;
+  for b: 0..<BT_DHT_BUCKETS {
+    cnt := table[0].buckets[b].count;
+    for s: 0..<cnt {
+      cand := table[0].buckets[b].nodes[s];
+      if cand.failures >= BT_DHT_MAX_FAILS { continue; }
+      if family_filter != 0 && cand.family != family_filter { continue; }
+      // Ordered insertion by XOR distance to target20:
+      pos := found;
+      while pos > 0 && bt_dht_xor_cmp(cand.id[..], out[pos - 1].id[..], target20) < 0 { // mutant: equivalent // routing table holds distinct 20B IDs so XOR distances never tie
+        pos -= 1;
+      }
+      if found < out.count {
+        j := found;
+        while j > pos {
+          out[j] = out[j - 1];
+          j -= 1;
+        }
+        out[pos] = cand;
+        found += 1;
+      } else if pos < out.count {
+        j := out.count - 1;
+        while j > pos {
+          out[j] = out[j - 1];
+          j -= 1;
+        }
+        out[pos] = cand;
+      }
+    }
+  }
+  return found;
+}
+
+bt_dht_table_count :: (table: [] BtDhtTable) -> int #effects(all) {
+  if table.count == 0 { return 0; }
+  total := 0;
+  for b: 0..<BT_DHT_BUCKETS {
+    total += table[0].buckets[b].count;
+  }
+  return total;
+}
+
+// ---- Persistent dht.dat Bencode Serializer & Loader ----
+
+bt_dht_table_encode :: (table: [] BtDhtTable, out: [] u8) -> int #effects(all) {
+  if table.count == 0 { return -1; }
+  v4_buf: [BT_DHT_BUCKETS * BT_DHT_K * BT_DHT_COMPACT_NODE4] u8;
+  v6_buf: [BT_DHT_BUCKETS * BT_DHT_K * BT_DHT_COMPACT_NODE6] u8;
+  v4_off := 0;
+  v6_off := 0;
+  for b: 0..<BT_DHT_BUCKETS {
+    cnt := table[0].buckets[b].count;
+    for s: 0..<cnt {
+      node := table[0].buckets[b].nodes[s];
+      if node.failures >= BT_DHT_MAX_FAILS { continue; }
+      if node.family == BT_DHT_IPV4 {
+        n := bt_dht_pack_node(node, v4_buf[v4_off..<v4_buf.count]);
+        if n > 0 { v4_off += n; } // mutant: equivalent // valid table nodes always pack to 26 bytes
+      } else if node.family == BT_DHT_IPV6 { // mutant: equivalent // table only admits IPV4 (4) and IPV6 (6)
+        n := bt_dht_pack_node(node, v6_buf[v6_off..<v6_buf.count]);
+        if n > 0 { v6_off += n; } // mutant: equivalent // valid table nodes always pack to 38 bytes
+      }
+    }
+  }
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "id") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) table[0].self_id[..]) { return -1; }
+  if !bt_be_write_key(w[..], out, "nodes") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) v4_buf[0..<v4_off]) { return -1; }
+  if !bt_be_write_key(w[..], out, "nodes6") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) v6_buf[0..<v6_off]) { return -1; }
+  if !bt_be_write_key(w[..], out, "v") { return -1; }
+  if !bt_be_write_int(w[..], out, 1) { return -1; }
+  if !bt_be_end(w[..], out) { return -1; }
+  return bt_be_writer_finish(w[..]);
+}
+
+bt_dht_table_decode :: (
+  raw: [] u8,
+  enforce_bep42: bool,
+  now_sec: int,
+  table_out: [] BtDhtTable
+) -> bool #effects(all) {
+  if table_out.count == 0 { return false; }
+  root := bt_be_parse(raw, true);
+  if root.kind != BT_BE_DICT { return false; }
+  v_sp := bt_be_dict_find(raw, root.start, root.end, "v");
+  if v_sp.kind != BT_BE_INT || v_sp.int_val != 1 { return false; }
+  id_sp := bt_be_dict_find(raw, root.start, root.end, "id");
+  if id_sp.kind != BT_BE_BYTES || id_sp.int_val != BT_DHT_ID_BYTES { return false; }
+  n4_sp := bt_be_dict_find(raw, root.start, root.end, "nodes");
+  if n4_sp.kind != BT_BE_BYTES || n4_sp.int_val % BT_DHT_COMPACT_NODE4 != 0 { return false; }
+  n6_sp := bt_be_dict_find(raw, root.start, root.end, "nodes6");
+  if n6_sp.kind != BT_BE_BYTES || n6_sp.int_val % BT_DHT_COMPACT_NODE6 != 0 { return false; }
+
+  _ = bt_dht_table_init(table_out, raw[id_sp.payload_start..<id_sp.payload_end], enforce_bep42);
+  c4 := n4_sp.int_val / BT_DHT_COMPACT_NODE4;
+  for i: 0..<c4 {
+    off := n4_sp.payload_start + i * BT_DHT_COMPACT_NODE4;
+    n := bt_dht_unpack_node(raw[off..<off + BT_DHT_COMPACT_NODE4], BT_DHT_IPV4);
+    if !n.ok { return false; }
+    _ = bt_dht_table_observe(table_out, n.id[..], BT_DHT_IPV4, n.ip[..], n.port, now_sec);
+  }
+  c6 := n6_sp.int_val / BT_DHT_COMPACT_NODE6;
+  for i: 0..<c6 {
+    off := n6_sp.payload_start + i * BT_DHT_COMPACT_NODE6;
+    n := bt_dht_unpack_node(raw[off..<off + BT_DHT_COMPACT_NODE6], BT_DHT_IPV6);
+    if !n.ok { return false; }
+    _ = bt_dht_table_observe(table_out, n.id[..], BT_DHT_IPV6, n.ip[..], n.port, now_sec);
+  }
+  return true;
+}
+
+// ---- Unit & Property Tests ----
+
+#test "BEP 42 Castagnoli CRC32c, official IPv4/IPv6 node ID vectors, and local exemptions" {
+  c9 := [9] u8.['1', '2', '3', '4', '5', '6', '7', '8', '9'];
+  #assert bt_crc32c(c9[..]) == 0xE3069283;
+  #assert bt_crc32c(c9[0..<0]) == 0;
+
+  // Official BEP 42 specification IPv4 vectors:
+  // 124.31.75.21  rand=1  -> 5fbfbf...01
+  // 21.75.31.124  rand=86 -> 5a3ce9...56
+  // 65.23.51.170  rand=22 -> a5d432...16
+  // 84.124.73.14  rand=65 -> 1b0321...41
+  // 43.213.53.83  rand=90 -> e56f6c...5a
+  ips := [20] u8.[
+    124, 31, 75, 21,
+    21, 75, 31, 124,
+    65, 23, 51, 170,
+    84, 124, 73, 14,
+    43, 213, 53, 83
+  ];
+  rands := [5] u8.[1, 86, 22, 65, 90];
+  want_b0 := [5] u8.[0x5f, 0x5a, 0xa5, 0x1b, 0xe5];
+  want_b1 := [5] u8.[0xbf, 0x3c, 0xd4, 0x03, 0x6f];
+  want_b2 := [5] u8.[0xb8, 0xe8, 0x30, 0x20, 0x68];
+
+  ent: [20] u8;
+  id: [20] u8;
+  for k: 0..<5 {
+    for i: 0..<19 { ent[i] = cast(u8) (i * 7 + 3); }
+    ent[2] = 0xff;
+    ent[19] = rands[k];
+    ip_slice := ips[k * 4..<(k + 1) * 4];
+    #assert bt_dht_generate_id_bep42(BT_DHT_IPV4, ip_slice, ent[..], id[..]);
+    #assert id[0] == want_b0[k] && id[1] == want_b1[k] && (id[2] & 0xf8) == want_b2[k];
+    #assert (id[2] & 0x07) == 0x07 && id[3] == ent[3] && id[19] == rands[k];
+    #assert bt_dht_id_valid_bep42(id[..], BT_DHT_IPV4, ip_slice);
+    // Flipping any bit in the top 21 bits or r bits invalidates BEP 42:
+    id[0] ^= 0x01; #assert !bt_dht_id_valid_bep42(id[..], BT_DHT_IPV4, ip_slice); id[0] ^= 0x01;
+    id[1] ^= 0x01; #assert !bt_dht_id_valid_bep42(id[..], BT_DHT_IPV4, ip_slice); id[1] ^= 0x01;
+    id[2] ^= 0x08; #assert !bt_dht_id_valid_bep42(id[..], BT_DHT_IPV4, ip_slice); id[2] ^= 0x08;
+    // Flipping low 3 bits of id[2] stays valid!
+    id[2] ^= 0x05; #assert bt_dht_id_valid_bep42(id[..], BT_DHT_IPV4, ip_slice);
+  }
+
+  // Also verify ent[2] = 0xf8 on vector 0 (124.31.75.21 has crc >> 8 == 0xbf, bit 0 == 1) keeps low 3 bits 0:
+  ent[2] = 0xf8;
+  ent[19] = rands[0];
+  #assert bt_dht_generate_id_bep42(BT_DHT_IPV4, ips[0..<4], ent[..], id[..]);
+  #assert id[2] == 0xb8;
+
+  // IPv6 BEP 42 generation & validation on global 2001:db8::/32 address (exact v6_mask bit boundaries):
+  ip6 := [16] u8.[0x21, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xff, 1, 2, 3, 4, 5, 6, 7, 8];
+  #assert !bt_dht_ip6_is_local(ip6[..]);
+  ent[19] = 5;
+  #assert bt_dht_generate_id_bep42(BT_DHT_IPV6, ip6[..], ent[..], id[..]);
+  #assert bt_dht_id_valid_bep42(id[..], BT_DHT_IPV6, ip6[..]);
+  // Changing r bits in id[19] invalidates IPv6 BEP 42:
+  id[19] = 6;
+  #assert !bt_dht_id_valid_bep42(id[..], BT_DHT_IPV6, ip6[..]);
+  id[19] = 5;
+  // Changing host suffix (bytes 8..15) or unmasked upper bits of bytes 0..6 keeps same masked /64 -> still valid!
+  ip6_same64 := ip6;
+  ip6_same64[15] ^= 0xff;
+  ip6_same64[0] ^= 0x02;
+  ip6_same64[1] ^= 0x04;
+  ip6_same64[2] ^= 0x08;
+  ip6_same64[3] ^= 0x10;
+  ip6_same64[4] ^= 0x20;
+  ip6_same64[5] ^= 0x40;
+  ip6_same64[6] ^= 0x80;
+  #assert bt_dht_id_valid_bep42(id[..], BT_DHT_IPV6, ip6_same64[..]);
+  // Flipping each masked bit in bytes 0..7 invalidates BEP 42!
+  inc_bits := [8] u8.[0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
+  for bi: 0..<8 {
+    ip6_diff := ip6;
+    ip6_diff[bi] ^= inc_bits[bi];
+    #assert !bt_dht_id_valid_bep42(id[..], BT_DHT_IPV6, ip6_diff[..]);
+  }
+  ip6_low7 := ip6;
+  ip6_low7[7] ^= 0x01;
+  #assert !bt_dht_id_valid_bep42(id[..], BT_DHT_IPV6, ip6_low7[..]);
+
+  // Local IPv4 / IPv6 exemptions (BEP 42):
+  spoof: [20] u8;
+  for i: 0..<20 { spoof[i] = 0xaa; }
+  loc4_a := [4] u8.[10, 0, 0, 1];
+  loc4_b := [4] u8.[172, 16, 0, 1];
+  loc4_c := [4] u8.[172, 31, 255, 1];
+  pub4_b := [4] u8.[172, 32, 0, 1];
+  pub4_c := [4] u8.[172, 15, 0, 1];
+  loc4_d := [4] u8.[192, 168, 1, 5];
+  pub4_d := [4] u8.[192, 169, 1, 5];
+  loc4_e := [4] u8.[169, 254, 10, 20];
+  pub4_e := [4] u8.[169, 253, 10, 20];
+  loc4_f := [4] u8.[127, 0, 0, 1];
+  loc4_g := [4] u8.[0, 0, 0, 0];
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, loc4_a[..]);
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, loc4_b[..]);
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, loc4_c[..]);
+  #assert !bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, pub4_b[..]);
+  #assert !bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, pub4_c[..]);
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, loc4_d[..]);
+  #assert !bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, pub4_d[..]);
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, loc4_e[..]);
+  #assert !bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, pub4_e[..]);
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, loc4_f[..]);
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV4, loc4_g[..]);
+  #assert !bt_dht_ip4_is_local(loc4_a[0..<3]);
+
+  loc6_loop := [16] u8.[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+  loc6_zero := [16] u8.[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  pub6_two := [16] u8.[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+  loc6_ll := [16] u8.[0xfe, 0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+  pub6_msb := [16] u8.[0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  pub6_fec0 := [16] u8.[0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+  loc6_ula1 := [16] u8.[0xfc, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+  loc6_ula2 := [16] u8.[0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV6, loc6_loop[..]);
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV6, loc6_zero[..]);
+  #assert !bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV6, pub6_two[..]);
+  #assert !bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV6, pub6_msb[..]);
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV6, loc6_ll[..]);
+  #assert !bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV6, pub6_fec0[..]);
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV6, loc6_ula1[..]);
+  #assert bt_dht_id_valid_bep42(spoof[..], BT_DHT_IPV6, loc6_ula2[..]);
+  #assert !bt_dht_ip6_is_local(loc6_loop[0..<15]);
+
+  // Refusals on bad family / short buffers:
+  #assert !bt_dht_id_valid_bep42(id[0..<19], BT_DHT_IPV4, loc4_a[..]);
+  #assert !bt_dht_id_valid_bep42(id[..], 99, loc4_a[..]);
+  #assert !bt_dht_id_valid_bep42(id[..], BT_DHT_IPV4, loc4_a[0..<3]);
+  #assert !bt_dht_id_valid_bep42(id[..], BT_DHT_IPV6, ip6[0..<15]);
+  #assert !bt_dht_generate_id_bep42(BT_DHT_IPV4, loc4_a[..], ent[0..<19], id[..]);
+  #assert !bt_dht_generate_id_bep42(BT_DHT_IPV4, loc4_a[..], ent[..], id[0..<19]);
+  #assert !bt_dht_generate_id_bep42(0, loc4_a[..], ent[..], id[..]);
+}
+
+#test "rotating 5-minute HMAC-SHA256 write tokens accept current and previous window only" {
+  sec: [32] u8;
+  for i: 0..<32 { sec[i] = cast(u8) (i + 1); }
+  ip4 := [4] u8.[84, 124, 73, 14];
+  ip4_other := [4] u8.[84, 124, 73, 15];
+  ip6 := [16] u8.[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+  tok: [16] u8;
+  tok6: [16] u8;
+
+  // Epoch 0 (t = 0..299):
+  #assert bt_dht_token_issue(sec[..], BT_DHT_IPV4, ip4[..], 0, tok[..]);
+  #assert bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 0, tok[..]);
+  #assert bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 299, tok[..]);
+  // Previous window accepted in epoch 1 (t = 300..599):
+  #assert bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 300, tok[..]);
+  #assert bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 599, tok[..]);
+  // Expired in epoch 2 (t >= 600):
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 600, tok[..]);
+
+  // Wrong IP (including byte 0), wrong secret[0], wrong family, tampered byte[0]/[15], high 64-bit epoch byte[0]:
+  ip4_b0 := [4] u8.[85, 124, 73, 14];
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4_b0[..], 100, tok[..]);
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4_other[..], 100, tok[..]);
+  sec[0] ^= 0x01;
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 0, tok[..]);
+  sec[0] ^= 0x01;
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV6, ip6[..], 100, tok[..]);
+  tok[0] ^= 0x01;
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 0, tok[..]);
+  tok[0] ^= 0x01;
+  tok[15] ^= 0x01;
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 0, tok[..]);
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 400, tok[..]);
+  tok[15] ^= 0x01;
+
+  // High 64-bit epoch sensitivity (byte 0 of big-endian u64 epoch != 0):
+  tok_hi: [16] u8;
+  tok_hi2: [16] u8;
+  // Independent Python HMAC-SHA256 vector for epoch = 0x0102030405060708:
+  want_vec := [16] u8.[127, 213, 52, 237, 62, 64, 128, 200, 57, 169, 51, 144, 73, 192, 205, 243];
+  #assert bt_dht_token_at_epoch(sec[..], BT_DHT_IPV4, ip4[..], cast(u64) 0x0102030405060708, tok_hi[..]);
+  #assert cb_ct_equal(tok_hi[..], want_vec[..]) == CB_MAX64;
+  #assert bt_dht_token_at_epoch(sec[..], BT_DHT_IPV4, ip4[..], cast(u64) 144115188075855872, tok_hi2[..]);
+  #assert cb_ct_equal(tok_hi[..], tok_hi2[..]) == 0;
+  #assert bt_dht_token_issue(sec[..], BT_DHT_IPV4, ip4[..], 9000000000000000000, tok_hi[..]);
+  #assert bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 9000000000000000000, tok_hi[..]);
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 0, tok_hi[..]);
+
+  #assert bt_dht_token_issue(sec[..], BT_DHT_IPV6, ip6[..], 1500, tok6[..]);
+  #assert bt_dht_token_verify(sec[..], BT_DHT_IPV6, ip6[..], 1799, tok6[..]);
+  #assert bt_dht_token_verify(sec[..], BT_DHT_IPV6, ip6[..], 1800, tok6[..]);
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV6, ip6[..], 2100, tok6[..]);
+
+  #assert !bt_dht_token_issue(sec[..], BT_DHT_IPV4, ip4[..], -1, tok[..]);
+  #assert !bt_dht_token_issue(sec[0..<31], BT_DHT_IPV4, ip4[..], 10, tok[..]);
+  #assert !bt_dht_token_issue(sec[..], BT_DHT_IPV4, ip4[..], 10, tok[0..<15]);
+  #assert !bt_dht_token_issue(sec[..], 5, ip4[..], 10, tok[..]);
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], -1, tok[..]);
+  #assert !bt_dht_token_verify(sec[..], BT_DHT_IPV4, ip4[..], 10, tok[0..<15]);
+  #assert !bt_dht_token_verify(sec[0..<31], BT_DHT_IPV4, ip4[..], 10, tok[..]);
+}
+
+#test "160-bit XOR metric, bucket indexing, compact codecs, routing table, and dht.dat persistence" {
+  self_id: [20] u8;
+  peer_id: [20] u8;
+  #assert bt_dht_bucket_index(self_id[..], peer_id[..]) == -1;
+  #assert bt_dht_bucket_index(self_id[0..<19], peer_id[..]) == -1;
+  #assert bt_dht_bucket_index(self_id[..], peer_id[0..<19]) == -1;
+  #assert !bt_dht_id_eq(self_id[0..<19], peer_id[..]);
+  #assert !bt_dht_id_eq(self_id[..], peer_id[0..<19]);
+
+  // Test every single bit 0..<160:
+  for bit_pos: 0..<160 {
+    for z: 0..<20 { peer_id[z] = 0; }
+    peer_id[bit_pos / 8] = cast(u8) (0x80 >> (bit_pos % 8));
+    #assert bt_dht_bucket_index(self_id[..], peer_id[..]) == bit_pos;
+  }
+
+  t20: [20] u8; t20[0] = 0xf0;
+  a20: [20] u8; a20[0] = 0xf1; // dist 0x01
+  b20: [20] u8; b20[0] = 0xe0; // dist 0x10
+  #assert !bt_dht_id_eq(a20[..], b20[..]);
+  a20_last := a20; a20_last[19] = 1;
+  #assert !bt_dht_id_eq(a20[..], a20_last[..]);
+  #assert bt_dht_xor_cmp(a20[..], b20[..], t20[..]) == -1;
+  #assert bt_dht_xor_cmp(b20[..], a20[..], t20[..]) == 1;
+  #assert bt_dht_xor_cmp(a20[..], a20[..], t20[..]) == 0;
+
+  // Compact peer & node pack/unpack (IPv4 6B/26B, port 1 and 65535 boundaries, and IPv6 18B/38B):
+  pbuf: [38] u8;
+  ip4 := [4] u8.[127, 0, 0, 1];
+  ip6 := [16] u8.[0xfd, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+  #assert bt_dht_pack_peer(BT_DHT_IPV4, ip4[..], 1, pbuf[..]) == 6 && bt_dht_unpack_peer(pbuf[0..<6]).port == 1;
+  #assert bt_dht_pack_peer(BT_DHT_IPV4, ip4[..], 65535, pbuf[..]) == 6 && bt_dht_unpack_peer(pbuf[0..<6]).port == 65535;
+  #assert bt_dht_pack_peer(BT_DHT_IPV4, ip4[..], 6881, pbuf[..]) == 6;
+  up4 := bt_dht_unpack_peer(pbuf[0..<6]);
+  #assert up4.ok && up4.family == BT_DHT_IPV4 && up4.port == 6881 && up4.ip[0] == 127 && up4.ip[3] == 1;
+
+  #assert bt_dht_pack_peer(BT_DHT_IPV6, ip6[..], 51413, pbuf[..]) == 18;
+  up6 := bt_dht_unpack_peer(pbuf[0..<18]);
+  #assert up6.ok && up6.family == BT_DHT_IPV6 && up6.port == 51413 && up6.ip[0] == 0xfd && up6.ip[15] == 1;
+
+  // Port 0 and wrong lengths rejected:
+  #assert bt_dht_pack_peer(BT_DHT_IPV4, ip4[..], 0, pbuf[..]) == -1;
+  #assert bt_dht_pack_peer(BT_DHT_IPV4, ip4[..], 65536, pbuf[..]) == -1;
+  #assert bt_dht_pack_peer(BT_DHT_IPV4, ip4[..], 6881, pbuf[0..<5]) == -1;
+  #assert bt_dht_pack_peer(9, ip4[..], 6881, pbuf[..]) == -1;
+  pbuf[4] = 0; pbuf[5] = 0;
+  #assert !bt_dht_unpack_peer(pbuf[0..<6]).ok;
+  #assert !bt_dht_unpack_peer(pbuf[0..<7]).ok;
+
+  n4 := bt_dht_make_node(a20[..], BT_DHT_IPV4, ip4[..], 6881, -5);
+  #assert n4.ok && n4.last_seen_sec == 0 && n4.ip[0] == 127 && n4.ip[3] == 1;
+  #assert bt_dht_pack_node(n4, pbuf[..]) == 26;
+  #assert bt_dht_pack_node(n4, pbuf[0..<25]) == -1;
+  #assert bt_dht_pack_node(n4, pbuf[0..<19]) == -1;
+  #assert bt_dht_pack_node(BtDhtNode.{}, pbuf[..]) == -1;
+  bad_fam_n := n4; bad_fam_n.family = 99;
+  #assert bt_dht_pack_node(bad_fam_n, pbuf[..]) == -1;
+  bad_port_n := n4; bad_port_n.port = 0;
+  #assert bt_dht_pack_node(bad_port_n, pbuf[..]) == -1;
+  un4 := bt_dht_unpack_node(pbuf[0..<26], BT_DHT_IPV4);
+  #assert un4.ok && un4.family == BT_DHT_IPV4 && un4.ip[0] == 127 && un4.port == 6881 && bt_dht_id_eq(un4.id[..], a20[..]);
+  #assert !bt_dht_unpack_node(pbuf[0..<25], BT_DHT_IPV4).ok;
+  #assert !bt_dht_unpack_node(pbuf[0..<26], 99).ok;
+
+  blob52: [52] u8;
+  #assert bt_dht_pack_node(n4, blob52[0..<26]) == 26;
+  n4b := bt_dht_make_node(b20[..], BT_DHT_IPV4, ip4[..], 6882, 10);
+  #assert bt_dht_pack_node(n4b, blob52[26..<52]) == 26;
+  decoded_nodes: [4] BtDhtNode;
+  #assert bt_dht_unpack_nodes_blob(blob52[..], BT_DHT_IPV4, decoded_nodes[..]) == 2;
+  #assert decoded_nodes[0].port == 6881 && decoded_nodes[1].port == 6882;
+  #assert bt_dht_unpack_nodes_blob(blob52[..], BT_DHT_IPV4, decoded_nodes[0..<1]) == 1;
+  #assert bt_dht_unpack_nodes_blob(blob52[0..<27], BT_DHT_IPV4, decoded_nodes[..]) == -1;
+  #assert bt_dht_unpack_nodes_blob(blob52[..], 0, decoded_nodes[..]) == -1;
+
+  // IPv6 compact nodes6 blob (76B = 2 * 38B):
+  blob76: [76] u8;
+  n6a := bt_dht_make_node(a20[..], BT_DHT_IPV6, ip6[..], 9001, 1);
+  n6b := bt_dht_make_node(b20[..], BT_DHT_IPV6, ip6[..], 9002, 2);
+  #assert bt_dht_pack_node(n6a, blob76[0..<38]) == 38;
+  #assert bt_dht_pack_node(n6b, blob76[38..<76]) == 38;
+  #assert bt_dht_unpack_nodes_blob(blob76[..], BT_DHT_IPV6, decoded_nodes[..]) == 2;
+  #assert decoded_nodes[0].family == BT_DHT_IPV6 && decoded_nodes[0].port == 9001 && decoded_nodes[1].port == 9002;
+  #assert bt_dht_unpack_nodes_blob(blob76[0..<39], BT_DHT_IPV6, decoded_nodes[..]) == -1;
+
+  // Routing table K=8 + replacement cache + failure promotion + BEP 42 enforcement:
+  self_id[0] = 0x12;
+  tbl: [1] BtDhtTable;
+  #assert !bt_dht_table_init(tbl[0..<0], self_id[..], true);
+  #assert !bt_dht_table_init(tbl[..], self_id[0..<19], true);
+  #assert bt_dht_table_init(tbl[..], self_id[..], true);
+  #assert tbl[0].self_id[0] == 0x12;
+  #assert !bt_dht_table_observe(tbl[0..<0], a20[..], BT_DHT_IPV4, ip4[..], 6881, 1);
+  // Self ID rejected:
+  #assert !bt_dht_table_observe(tbl[..], self_id[..], BT_DHT_IPV4, ip4[..], 6881, 1);
+  // Bad port rejected:
+  #assert !bt_dht_table_observe(tbl[..], a20[..], BT_DHT_IPV4, ip4[..], 0, 1);
+  // Public IP with non-BEP42 node ID rejected:
+  pub_ip := [4] u8.[84, 124, 73, 14];
+  #assert !bt_dht_table_observe(tbl[..], a20[..], BT_DHT_IPV4, pub_ip[..], 6881, 1);
+
+  // Fill bucket 0 (nodes differing in bit 0, byte 0 >= 0x80 vs self_id[0] == 0x12) with 8 healthy local nodes + 3 replacements:
+  for k: 0..<11 {
+    nid: [20] u8;
+    nid[0] = 0x80;
+    nid[19] = cast(u8) (k + 1);
+    #assert bt_dht_table_observe(tbl[..], nid[..], BT_DHT_IPV4, ip4[..], 7000 + k, 100 + k);
+    if k == 8 { #assert tbl[0].buckets[0].rep_count == 1; }
+  }
+  #assert tbl[0].buckets[0].count == 8 && tbl[0].buckets[0].rep_count == 2;
+  // Replacements shifted: k=8 (port 7008) was evicted when k=10 (port 7010) arrived -> [7009, 7010]!
+  #assert tbl[0].buckets[0].replacements[0].port == 7009 && tbl[0].buckets[0].replacements[1].port == 7010;
+  // Re-observing replacements[0] updates in place:
+  rep0_id: [20] u8; rep0_id[0] = 0x80; rep0_id[19] = 10;
+  #assert bt_dht_table_observe(tbl[..], rep0_id[..], BT_DHT_IPV4, ip4[..], 8010, 204);
+  #assert tbl[0].buckets[0].replacements[0].port == 8010;
+  // Re-observing existing node moves it to MRU tail (index 7):
+  first_id: [20] u8; first_id[0] = 0x80; first_id[19] = 1;
+  #assert bt_dht_table_observe(tbl[..], first_id[..], BT_DHT_IPV4, ip4[..], 7999, 200);
+  #assert tbl[0].buckets[0].nodes[7].port == 7999;
+  // Re-observing replacements[1] updates in place:
+  rep_id: [20] u8; rep_id[0] = 0x80; rep_id[19] = 11;
+  #assert bt_dht_table_observe(tbl[..], rep_id[..], BT_DHT_IPV4, ip4[..], 8111, 205);
+  #assert tbl[0].buckets[0].replacements[1].port == 8111;
+
+  // Mark 3 failures on node with id[19]==2 -> promotes replacement with port 8111!
+  victim: [20] u8; victim[0] = 0x80; victim[19] = 2;
+  #assert bt_dht_table_mark_fail(tbl[..], victim[..]);
+  #assert bt_dht_table_mark_fail(tbl[..], victim[..]);
+  #assert tbl[0].buckets[0].rep_count == 2;
+  #assert bt_dht_table_mark_fail(tbl[..], victim[..]);
+  #assert tbl[0].buckets[0].rep_count == 1;
+  #assert tbl[0].buckets[0].nodes[7].port == 8111;
+  #assert !bt_dht_table_mark_fail(tbl[..], victim[..]);
+  #assert !bt_dht_table_mark_fail(tbl[0..<0], victim[..]);
+  #assert !bt_dht_table_mark_fail(tbl[..], self_id[..]);
+
+  // Drain remaining replacement, then fail another node 3 times and replace via observe:
+  v3: [20] u8; v3[0] = 0x80; v3[19] = 3;
+  for f: 0..<3 { #assert bt_dht_table_mark_fail(tbl[..], v3[..]); }
+  #assert tbl[0].buckets[0].rep_count == 0;
+  v4: [20] u8; v4[0] = 0x80; v4[19] = 4;
+  for f: 0..<3 { #assert bt_dht_table_mark_fail(tbl[..], v4[..]); }
+  fresh: [20] u8; fresh[0] = 0x80; fresh[19] = 99;
+  #assert bt_dht_table_observe(tbl[..], fresh[..], BT_DHT_IPV4, ip4[..], 9099, 300);
+  #assert tbl[0].buckets[0].nodes[7].port == 9099;
+
+  // Mark 2 failures (< BT_DHT_MAX_FAILS = 3) on id[19]==5 (stays healthy & encoded!)
+  // and 3 failures (== BT_DHT_MAX_FAILS) on id[19]==6 (excluded from closest & dht.dat!):
+  v5: [20] u8; v5[0] = 0x80; v5[19] = 5;
+  #assert bt_dht_table_mark_fail(tbl[..], v5[..]);
+  #assert bt_dht_table_mark_fail(tbl[..], v5[..]);
+  v6_bad: [20] u8; v6_bad[0] = 0x80; v6_bad[19] = 6;
+  for f: 0..<3 { #assert bt_dht_table_mark_fail(tbl[..], v6_bad[..]); }
+
+  // Add TWO IPv6 nodes (buckets > 0 so they arrive AFTER bucket 0 in closest scan and shift closer slots!)
+  v6_id1: [20] u8; v6_id1[0] = 0x52; v6_id1[19] = 7;
+  v6_id2: [20] u8; v6_id2[0] = 0x52; v6_id2[19] = 6;
+  #assert bt_dht_table_observe(tbl[..], v6_id1[..], BT_DHT_IPV6, ip6[..], 51413, 301);
+  #assert bt_dht_table_observe(tbl[..], v6_id2[..], BT_DHT_IPV6, ip6[..], 51414, 302);
+  #assert bt_dht_table_count(tbl[..]) == 10 && bt_dht_table_count(tbl[0..<0]) == 0;
+
+  // Query closest to v6_id2: bucket 0 nodes are scanned first (distance ~0xd2..), then bucket 1
+  // inserts v6_id1 (dist 1) and v6_id2 (dist 0) at index 0, shifting all slots!
+  closest: [4] BtDhtNode;
+  #assert bt_dht_table_closest(tbl[..], v6_id2[..], 0, closest[0..<1]) == 1;
+  #assert bt_dht_id_eq(closest[0].id[..], v6_id2[..]);
+  #assert bt_dht_table_closest(tbl[..], v6_id2[..], 0, closest[..]) == 4;
+  #assert bt_dht_id_eq(closest[0].id[..], v6_id2[..]) && bt_dht_id_eq(closest[1].id[..], v6_id1[..]);
+  #assert bt_dht_xor_cmp(closest[1].id[..], closest[2].id[..], v6_id2[..]) < 0;
+  #assert bt_dht_xor_cmp(closest[2].id[..], closest[3].id[..], v6_id2[..]) < 0;
+  // Also test shifting when found < out.count (out capacity 16 > 9 healthy nodes):
+  all_healthy: [16] BtDhtNode;
+  #assert bt_dht_table_closest(tbl[..], v6_id2[..], 0, all_healthy[..]) == 9; // v6_bad excluded, v5 (failures=2) included!
+  for c_i: 0..<4 {
+    #assert bt_dht_id_eq(closest[c_i].id[..], all_healthy[c_i].id[..]);
+  }
+  #assert bt_dht_id_eq(all_healthy[0].id[..], v6_id2[..]) && bt_dht_id_eq(all_healthy[1].id[..], v6_id1[..]);
+  for m: 0..<8 {
+    #assert bt_dht_xor_cmp(all_healthy[m].id[..], all_healthy[m + 1].id[..], v6_id2[..]) < 0;
+  }
+
+  #assert bt_dht_table_closest(tbl[..], v6_id2[..], BT_DHT_IPV6, closest[..]) == 2;
+  #assert bt_dht_table_closest(tbl[..], v6_id2[..], BT_DHT_IPV4, closest[..]) == 4;
+  #assert bt_dht_table_closest(tbl[0..<0], v6_id2[..], 0, closest[..]) == 0;
+  #assert bt_dht_table_closest(tbl[..], v6_id2[0..<19], 0, closest[..]) == 0;
+  #assert bt_dht_table_closest(tbl[..], v6_id2[..], 0, closest[0..<0]) == 0;
+
+  dat: [2048] u8;
+  dlen := bt_dht_table_encode(tbl[..], dat[..]);
+  #assert dlen > 0;
+  #assert bt_dht_table_encode(tbl[0..<0], dat[..]) == -1;
+  for cap: 0..<dlen {
+    #assert bt_dht_table_encode(tbl[..], dat[0..<cap]) == -1;
+  }
+
+  tbl2: [1] BtDhtTable;
+  #assert bt_dht_table_decode(dat[0..<dlen], true, 400, tbl2[..]);
+  #assert bt_dht_table_count(tbl2[..]) == 9; // 7 healthy v4 (including v5 with 2 fails; excluding v6_bad with 3 fails) + 2 v6!
+  #assert bt_dht_id_eq(tbl2[0].self_id[..], self_id[..]);
+  #assert !bt_dht_table_decode(dat[0..<dlen], true, 400, tbl2[0..<0]);
+  #assert !bt_dht_table_decode(dat[0..<dlen - 1], true, 400, tbl2[..]);
+
+  // Negative dht.dat decode tests (unsorted keys, bad v, bad id, bad nodes/nodes6, port 0 inside nodes/nodes6):
+  bad_raw: [256] u8;
+  bad_cases := [9] string.[
+    "d1:vi1e2:id20:012345678901234567895:nodes0:6:nodes60:e", // unsorted keys ("v" before "id")
+    "d2:id20:012345678901234567895:nodes0:6:nodes60:1:vi2ee", // v != 1
+    "d2:id20:012345678901234567895:nodes0:6:nodes60:1:v1:1e", // v not int
+    "d2:id19:01234567890123456785:nodes0:6:nodes60:1:vi1ee",  // id len 19
+    "d2:idi1e5:nodes0:6:nodes60:1:vi1ee",                     // id not bytes
+    "d2:id20:012345678901234567895:nodes1:x6:nodes60:1:vi1ee",// nodes len % 26 != 0
+    "d2:id20:012345678901234567895:nodesi0e6:nodes60:1:vi1ee",// nodes not bytes
+    "d2:id20:012345678901234567895:nodes0:6:nodes61:x1:vi1ee",// nodes6 len % 38 != 0
+    "d2:id20:012345678901234567895:nodes0:6:nodes6i0e1:vi1ee" // nodes6 not bytes
+  ];
+  for bc: bad_cases {
+    #assert !bt_dht_table_decode(bt_test_copy(bc, bad_raw[..]), true, 400, tbl2[..]);
+  }
+  // Zero port in first v4 node & zero port in second v6 node rejected by bt_dht_table_decode:
+  dat_bad_v4 := dat;
+  n4_find := bt_be_dict_find(dat_bad_v4[0..<dlen], 0, dlen, "nodes");
+  dat_bad_v4[n4_find.payload_start + 24] = 0;
+  dat_bad_v4[n4_find.payload_start + 25] = 0;
+  #assert !bt_dht_table_decode(dat_bad_v4[0..<dlen], true, 400, tbl2[..]);
+
+  dat_bad_v6 := dat;
+  n6_find := bt_be_dict_find(dat_bad_v6[0..<dlen], 0, dlen, "nodes6");
+  dat_bad_v6[n6_find.payload_start + 38 + 36] = 0;
+  dat_bad_v6[n6_find.payload_start + 38 + 37] = 0;
+  #assert !bt_dht_table_decode(dat_bad_v6[0..<dlen], true, 400, tbl2[..]);
+}
+
+#forall "BEP 42 generated node IDs always pass BEP 42 validation on global IPv4" a: 1..<5, r: 0..<8 {
+  ip := [4] u8.[cast(u8) (20 + a), 75, 31, 124];
+  ent: [20] u8;
+  ent[2] = cast(u8) r;
+  ent[19] = cast(u8) (r + 16);
+  out: [20] u8;
+  #assert bt_dht_generate_id_bep42(BT_DHT_IPV4, ip[..], ent[..], out[..]);
+  #assert bt_dht_id_valid_bep42(out[..], BT_DHT_IPV4, ip[..]);
+}

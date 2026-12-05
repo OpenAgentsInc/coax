@@ -1,0 +1,1318 @@
+// Serverless BEP 44 mutable Ed25519 DHT pointers (`pf keep` wire-compatible):
+// - Strict Hugging Face / PirateFace repo ID normalization (`REPO_STRICT`)
+// - Deterministic RFC 5869 HKDF-SHA256 seed derivation (`info = "pirateface/keep/v1"`)
+// - Ed25519 expanded keypair derivation, deterministic signing, & verification
+// - BEP 44 salted target (`SHA1(pubkey32 || "pf-keep/v1")`), canonical signature
+//   buffer (`4:salt10:pf-keep/v13:seqi<seq>e1:v<bencoded>`), and monotonic `seq`/`cas`
+// - Compact JSON record parser, <= 4 entry / <= 1000-byte bencoded merger, and
+//   v1/v2/hybrid magnet formatter matching `pirateface_cli/src/pirateface/keep/`.
+#load "bencode.coax";
+#load "../crypto/hkdf.coax";
+#load "../crypto/ed25519.coax";
+#load "../crypto/sha1.coax";
+#load "../json/json.coax";
+#authority;
+
+BT_KEEP_SALT :: "pf-keep/v1";
+BT_KEEP_KEY_INFO :: "pirateface/keep/v1";
+BT_KEEP_HF_PREFIX :: "https://huggingface.co/";
+BT_KEEP_MAX_PART :: 96;
+BT_KEEP_MAX_REPO :: 193;
+BT_KEEP_MAX_VALUE :: 1000;
+BT_KEEP_MAX_ENTRIES :: 4;
+BT_KEEP_MAX_NAME :: 255;
+BT_KEEP_MAX_NOTE :: 80;
+BT_KEEP_MAX_SALT :: 64;
+
+BT_BEP44_OK :: 0;
+BT_BEP44_ERR_VALUE_TOO_BIG :: 205;
+BT_BEP44_ERR_CAS :: 301;
+BT_BEP44_ERR_SEQ :: 302;
+BT_BEP44_ERR_INVALID :: 203;
+
+BtKeepEntry :: struct {
+  has_ih: bool;
+  ih: [40] u8;
+  has_ih2: bool;
+  ih2: [64] u8;
+  has_n: bool;
+  n_buf: [BT_KEEP_MAX_NAME] u8;
+  n_len: int;
+  has_sz: bool;
+  sz: int;
+  has_f: bool;
+  f: int;
+  has_at: bool;
+  at: int;
+  has_note: bool;
+  note_buf: [BT_KEEP_MAX_NOTE] u8;
+  note_len: int;
+  ok: bool;
+}
+
+// ---- Repo Normalization & HKDF-SHA256 Key Derivation ----
+
+bt_keep_is_ws :: (c: u8) -> bool #effects(all) {
+  return c == ' ' || (c >= 9 && c <= 13);
+}
+
+bt_keep_lower :: (c: u8) -> u8 #effects(all) {
+  return ifx c >= 'A' && c <= 'Z' then c + 32 else c;
+}
+
+bt_keep_is_alnum_lower :: (c: u8) -> bool #effects(all) {
+  return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+bt_keep_is_part_char :: (c: u8) -> bool #effects(all) {
+  return bt_keep_is_alnum_lower(c) || c == '.' || c == '_' || c == '-';
+}
+
+bt_keep_is_hex_lower :: (s: [] const u8, want: int) -> bool #effects(all) {
+  if s.count != want { return false; }
+  for i: 0..<want {
+    c := s[i];
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false; }
+  }
+  return true;
+}
+
+// Normalize a repo identifier into `author/model` matching `pirateface.keep.key.normalize`:
+// 1. Strip ASCII whitespace
+// 2. Strip case-insensitive "https://huggingface.co/" prefix
+// 3. Strip leading/trailing '/' and lowercase ASCII
+// 4. Enforce REPO_STRICT: `[a-z0-9][a-z0-9._-]{0,95}/[a-z0-9][a-z0-9._-]{0,95}`
+// Returns normalized byte length written to `out`, or -1 on refusal.
+bt_keep_normalize :: (repo: string, out: [] u8) -> int #effects(all) {
+  lo := 0;
+  hi := repo.count;
+  while lo < hi && bt_keep_is_ws(repo[lo]) { lo += 1; }
+  while hi > lo && bt_keep_is_ws(repo[hi - 1]) { hi -= 1; }
+
+  hf := BT_KEEP_HF_PREFIX;
+  if hi - lo >= hf.count { // mutant: equivalent // len == hf.count strips to "" or leaves two '/' chars so both paths return -1
+    pref_match := true;
+    for i: 0..<hf.count {
+      if bt_keep_lower(repo[lo + i]) != hf[i] {
+        pref_match = false;
+      }
+    }
+    if pref_match { lo += hf.count; }
+  }
+
+  while lo < hi && repo[lo] == '/' { lo += 1; }
+  while hi > lo && repo[hi - 1] == '/' { hi -= 1; }
+
+  total := hi - lo;
+  if out.count < total {
+    return -1;
+  }
+
+  slash := -1;
+  for i: 0..<total {
+    c := bt_keep_lower(repo[lo + i]);
+    if c == '/' {
+      if slash >= 0 { return -1; } // mutant: equivalent // leading '/' was stripped above so slash is -1 or >= 1
+      slash = i;
+    } else if !bt_keep_is_part_char(c) {
+      return -1;
+    }
+    out[i] = c;
+  }
+  if slash < 1 || slash > BT_KEEP_MAX_PART { return -1; }
+  model_len := total - slash - 1;
+  if model_len < 1 || model_len > BT_KEEP_MAX_PART { return -1; }
+  if !bt_keep_is_alnum_lower(out[0]) || !bt_keep_is_alnum_lower(out[slash + 1]) {
+    return -1;
+  }
+  return total;
+}
+
+// Derive the 32-byte Ed25519 seed for `repo` via RFC 5869 HKDF-SHA256
+// (`salt = [32]u8.{0...}`, `ikm = normalize(repo)`, `info = "pirateface/keep/v1"`).
+bt_keep_seed :: (repo: string, out32: [] u8) -> bool #effects(all) {
+  if out32.count < 32 { return false; }
+  norm: [BT_KEEP_MAX_REPO] u8;
+  n := bt_keep_normalize(repo, norm[..]);
+  if n < 0 { return false; } // mutant: equivalent // bt_keep_normalize returns -1 on refusal or >= 3 on success
+
+  zero_salt: [32] u8;
+  prk: [32] u8;
+  if hkdf_extract_checked(zero_salt[..], norm[0..<n], prk[..], false) != SHA_OK {
+    return false; // mutant: equivalent // fixed 32B salt, <=193B ikm, 32B distinct prk always succeed
+  }
+  info_str := BT_KEEP_KEY_INFO;
+  info_buf: [32] u8;
+  for i: 0..<info_str.count { info_buf[i] = info_str[i]; }
+  if hkdf_expand_checked(prk[..], info_buf[0..<info_str.count], out32[0..<32], 32, false) != SHA_OK {
+    return false; // mutant: equivalent // 32B prk, 18B info, 32B out always satisfy hkdf_expand_request
+  }
+  return true;
+}
+
+// ---- Ed25519 Keypair & Deterministic Signing (RFC 8032 / libtorrent Expanded Key) ----
+
+// Expand a 32-byte Ed25519 seed into the 64-byte expanded secret key
+// (`clamped_scalar32 || nonce_prefix32`, matching `pirateface.keep.ed25519.keypair`)
+// and 32-byte compressed public key.
+bt_keep_keypair_from_seed :: (
+  seed32: [] const u8,
+  out_expanded_sk64: [] u8,
+  out_pk32: [] u8
+) -> bool #effects(all) {
+  if seed32.count != 32 || out_expanded_sk64.count < 64 || out_pk32.count < 32 {
+    return false;
+  }
+  s_copy: [32] u8;
+  for i: 0..<32 { s_copy[i] = seed32[i]; }
+  h: [64] u8;
+  if !sha512(s_copy[..], h[..]) {
+    return false; // mutant: equivalent // 32-byte input and 64-byte output always satisfy sha512_two_ok
+  }
+  h[0] = h[0] & 0xf8;
+  h[31] = (h[31] & 0x3f) | 0x40;
+  for i: 0..<64 { out_expanded_sk64[i] = h[i]; }
+
+  scalar := ed_load(h[0..<32]);
+  pt := ed_double_mul(scalar, P2Num.{}, ed_identity());
+  ed_encode(pt, out_pk32[0..<32]);
+  return true;
+}
+
+BT_KEEP_MAX_SIGN_MSG :: 1280;
+
+// Sign `message` using a 64-byte expanded Ed25519 secret key (`clamped_a32 || prefix32`)
+// and its 32-byte public key, emitting the 64-byte signature `R || S`.
+bt_keep_sign_expanded :: (
+  expanded_sk64: [] const u8,
+  pk32: [] const u8,
+  message: [] const u8,
+  out_sig64: [] u8
+) -> bool #effects(all) {
+  if expanded_sk64.count != 64 || pk32.count != 32 || out_sig64.count < 64 {
+    return false;
+  }
+  if message.count > BT_KEEP_MAX_SIGN_MSG { return false; }
+
+  pref32: [32] u8;
+  scalar_bytes: [32] u8;
+  for i: 0..<32 {
+    scalar_bytes[i] = expanded_sk64[i];
+    pref32[i] = expanded_sk64[32 + i];
+  }
+  // Msg copy into mutable slice view for sha512_two without allocation (bounded <= 2048 B for BEP 44,
+  // or streamed via sha512 state for general messages):
+  st: [SHA512_STATE_BYTES] u8;
+  _ = sha512_init(st[..]);
+  _ = sha512_update_checked(st[..], pref32[..], false);
+  // Chunk message in 256-byte local slices so `message` stays `[] const u8`:
+  chunk: [256] u8;
+  off := 0;
+  while off < message.count {
+    take := ifx message.count - off < 256 then message.count - off else 256; // mutant: equivalent // equal yields 256 either way
+    for j: 0..<take { chunk[j] = message[off + j]; }
+    _ = sha512_update_checked(st[..], chunk[0..<take], false);
+    off += take;
+  }
+  r_digest: [64] u8;
+  _ = sha512_final_checked(st[..], r_digest[..], false);
+
+  r_scalar := ed_reduce64(r_digest[..]);
+  r_pt := ed_double_mul(r_scalar, P2Num.{}, ed_identity());
+  r_enc: [32] u8;
+  ed_encode(r_pt, r_enc[..]);
+
+  pk_copy: [32] u8;
+  for i: 0..<32 { pk_copy[i] = pk32[i]; }
+  _ = sha512_init(st[..]);
+  _ = sha512_update_checked(st[..], r_enc[..], false);
+  _ = sha512_update_checked(st[..], pk_copy[..], false);
+  off = 0;
+  while off < message.count {
+    take := ifx message.count - off < 256 then message.count - off else 256; // mutant: equivalent // equal yields 256 either way
+    for j: 0..<take { chunk[j] = message[off + j]; }
+    _ = sha512_update_checked(st[..], chunk[0..<take], false);
+    off += take;
+  }
+  k_digest: [64] u8;
+  _ = sha512_final_checked(st[..], k_digest[..], false);
+
+  k_scalar := ed_reduce64(k_digest[..]);
+  a_mod := p2_from(p2_to(ed_load(scalar_bytes[..]), ED_L), ED_L);
+  ka := p2_mont(k_scalar, p2_to(a_mod, ED_L), ED_L);
+  s_scalar := p2_add(r_scalar, ka, ED_L);
+
+  for i: 0..<32 { out_sig64[i] = r_enc[i]; }
+  ed_store(s_scalar, out_sig64[32..<64]);
+  return true;
+}
+
+// ---- BEP 44 Target, Canonical Signing Buffer & Mutable Record Admission ----
+
+bt_bep44_target :: (pubkey32: [] const u8, salt: string, out20: [] u8) -> bool #effects(all) {
+  if pubkey32.count != 32 || salt.count > BT_KEEP_MAX_SALT || out20.count < 20 {
+    return false;
+  }
+  buf: [32 + BT_KEEP_MAX_SALT] u8;
+  for i: 0..<32 { buf[i] = pubkey32[i]; }
+  for i: 0..<salt.count { buf[32 + i] = salt[i]; }
+  return sha1_hash(cast(string) buf[0..<32 + salt.count], out20);
+}
+
+bt_keep_target :: (pubkey32: [] const u8, out20: [] u8) -> bool #effects(all) {
+  return bt_bep44_target(pubkey32, BT_KEEP_SALT, out20);
+}
+
+bt_keep_put_str :: (out: [] u8, at: int, s: string) -> int #effects(all) {
+  if at < 0 || out.count - at < s.count { return -1; }
+  for i: 0..<s.count { out[at + i] = s[i]; }
+  return at + s.count;
+}
+
+// Construct the canonical BEP 44 byte sequence to sign/verify:
+//   [4:salt<len>:<salt>]3:seqi<seq>e1:v<bencoded_value_bytes>
+// Enforces BEP 44 limits: 0 <= salt.count <= 64, seq >= 0, 2 <= bencoded_val.count <= 1000,
+// and bencoded_val must be a single syntactically valid bencode value.
+bt_bep44_sign_buf :: (
+  salt: string,
+  seq: int,
+  bencoded_val: [] const u8,
+  out: [] u8
+) -> int #effects(all) {
+  if seq < 0 || salt.count > BT_KEEP_MAX_SALT { return -1; }
+  if bencoded_val.count < 2 || bencoded_val.count > BT_KEEP_MAX_VALUE { return -1; }
+
+  val_copy: [BT_KEEP_MAX_VALUE] u8;
+  for i: 0..<bencoded_val.count { val_copy[i] = bencoded_val[i]; }
+  if !bt_be_validate(val_copy[0..<bencoded_val.count], false) { return -1; }
+
+  pos := 0;
+  if salt.count > 0 {
+    pos = bt_keep_put_str(out, pos, "4:salt");
+    pos = bt_be_write_raw_bytes(out, pos, salt);
+  }
+  pos = bt_keep_put_str(out, pos, "3:seqi");
+  pos = bt_be_put_u64_dec(out, pos, cast(u64) seq);
+  pos = bt_keep_put_str(out, pos, "e1:v");
+  return bt_keep_put_str(out, pos, cast(string) val_copy[0..<bencoded_val.count]);
+}
+
+bt_bep44_sign_mutable :: (
+  expanded_sk64: [] const u8,
+  pk32: [] const u8,
+  salt: string,
+  seq: int,
+  bencoded_val: [] const u8,
+  out_sig64: [] u8
+) -> bool #effects(all) {
+  sbuf: [1280] u8;
+  n := bt_bep44_sign_buf(salt, seq, bencoded_val, sbuf[..]);
+  if n < 0 { return false; } // mutant: equivalent // bt_bep44_sign_buf returns -1 on refusal or >= 13 on success
+  return bt_keep_sign_expanded(expanded_sk64, pk32, sbuf[0..<n], out_sig64);
+}
+
+bt_bep44_verify_mutable :: (
+  pk32: [] const u8,
+  salt: string,
+  seq: int,
+  bencoded_val: [] const u8,
+  sig64: [] const u8
+) -> bool #effects(all) {
+  if pk32.count != 32 || sig64.count != 64 { return false; }
+  sbuf: [1280] u8;
+  n := bt_bep44_sign_buf(salt, seq, bencoded_val, sbuf[..]);
+  if n < 0 { return false; } // mutant: equivalent // bt_bep44_sign_buf returns -1 on refusal or >= 13 on success
+  sig_copy: [64] u8;
+  pk_copy: [32] u8;
+  for i: 0..<64 { sig_copy[i] = sig64[i]; }
+  for i: 0..<32 { pk_copy[i] = pk32[i]; }
+  return ed25519_verify(sig_copy[..], sbuf[0..<n], pk_copy[..]);
+}
+
+// Enforce BEP 44 mutable `put` admission (value cap, signature, `cas`, monotonic `seq`):
+// Returns BT_BEP44_OK (0), 203 (bad signature/input), 205 (value > 1000B), 301 (cas mismatch), or 302 (older seq).
+bt_bep44_admit_put :: (
+  pk32: [] const u8,
+  salt: string,
+  new_seq: int,
+  new_bencoded_val: [] const u8,
+  sig64: [] const u8,
+  has_cas: bool,
+  cas_seq: int,
+  has_existing: bool,
+  existing_seq: int,
+  existing_bencoded_val: [] const u8
+) -> int #effects(all) {
+  if new_bencoded_val.count > BT_KEEP_MAX_VALUE {
+    return BT_BEP44_ERR_VALUE_TOO_BIG;
+  }
+  if has_cas && cas_seq < 0 {
+    return BT_BEP44_ERR_INVALID;
+  }
+  if !bt_bep44_verify_mutable(pk32, salt, new_seq, new_bencoded_val, sig64) {
+    return BT_BEP44_ERR_INVALID;
+  }
+  if has_existing {
+    if new_seq < existing_seq {
+      return BT_BEP44_ERR_SEQ;
+    }
+    if new_seq == existing_seq {
+      if new_bencoded_val.count != existing_bencoded_val.count {
+        return BT_BEP44_ERR_SEQ;
+      }
+      for i: 0..<new_bencoded_val.count {
+        if new_bencoded_val[i] != existing_bencoded_val[i] {
+          return BT_BEP44_ERR_SEQ;
+        }
+      }
+      return BT_BEP44_OK;
+    }
+    if has_cas && existing_seq != cas_seq {
+      return BT_BEP44_ERR_CAS;
+    }
+  }
+  return BT_BEP44_OK;
+}
+
+// ---- `pf keep` Record Codec (`{"v":1,"repo":"...","t":[...]}`), Merge & Magnet ----
+
+bt_keep_entry_valid :: (e: BtKeepEntry) -> bool #effects(all) {
+  if !e.ok { return false; }
+  if !e.has_ih && !e.has_ih2 { return false; }
+  if e.has_ih && !bt_keep_is_hex_lower(e.ih[..], 40) { return false; }
+  if e.has_ih2 && !bt_keep_is_hex_lower(e.ih2[..], 64) { return false; }
+  if e.has_n && (e.n_len < 0 || e.n_len > BT_KEEP_MAX_NAME) { return false; }
+  if e.has_sz && e.sz < 0 { return false; }
+  if e.has_f && e.f < 0 { return false; }
+  if e.has_at && e.at < 0 { return false; }
+  if e.has_note && (e.note_len < 0 || e.note_len > BT_KEEP_MAX_NOTE) { return false; }
+  return true;
+}
+
+bt_keep_entry_same :: (a: BtKeepEntry, b: BtKeepEntry) -> bool #effects(all) {
+  if a.has_ih && b.has_ih {
+    same_v1 := true;
+    for i: 0..<40 {
+      if a.ih[i] != b.ih[i] { same_v1 = false; }
+    }
+    if same_v1 { return true; }
+  }
+  if a.has_ih2 && b.has_ih2 {
+    same_v2 := true;
+    for i: 0..<64 {
+      if a.ih2[i] != b.ih2[i] { same_v2 = false; }
+    }
+    if same_v2 { return true; }
+  }
+  return false;
+}
+
+bt_keep_parse_one_entry :: (d: Jv, obj: int) -> BtKeepEntry #effects(all) {
+  if jv_kind(d, obj) != JV_OBJECT { return BtKeepEntry.{}; }
+  e: BtKeepEntry;
+  tmp: [512] u8;
+
+  ih_node := jv_get(d, obj, "ih");
+  if ih_node != -1 {
+    n := jv_str(d, ih_node, tmp[..]);
+    if n < 0 { return BtKeepEntry.{}; }
+    if n > 0 {
+      if n != 40 || !bt_keep_is_hex_lower(tmp[0..<40], 40) { return BtKeepEntry.{}; }
+      for i: 0..<40 { e.ih[i] = tmp[i]; }
+      e.has_ih = true;
+    }
+  }
+
+  ih2_node := jv_get(d, obj, "ih2");
+  if ih2_node != -1 {
+    n := jv_str(d, ih2_node, tmp[..]);
+    if n < 0 { return BtKeepEntry.{}; }
+    if n > 0 {
+      if n != 64 || !bt_keep_is_hex_lower(tmp[0..<64], 64) { return BtKeepEntry.{}; }
+      for i: 0..<64 { e.ih2[i] = tmp[i]; }
+      e.has_ih2 = true;
+    }
+  }
+
+  if !e.has_ih && !e.has_ih2 { return BtKeepEntry.{}; }
+
+  n_node := jv_get(d, obj, "n");
+  if n_node != -1 {
+    n := jv_str(d, n_node, tmp[..]);
+    if n < 0 || n > BT_KEEP_MAX_NAME { return BtKeepEntry.{}; }
+    for i: 0..<n { e.n_buf[i] = tmp[i]; }
+    e.n_len = n;
+    e.has_n = true;
+  }
+
+  sz_node := jv_get(d, obj, "sz");
+  if sz_node != -1 {
+    v := jv_int(d, sz_node, -1);
+    if v < 0 { return BtKeepEntry.{}; }
+    e.sz = v;
+    e.has_sz = true;
+  }
+
+  f_node := jv_get(d, obj, "f");
+  if f_node != -1 {
+    v := jv_int(d, f_node, -1);
+    if v < 0 { return BtKeepEntry.{}; }
+    e.f = v;
+    e.has_f = true;
+  }
+
+  at_node := jv_get(d, obj, "at");
+  if at_node != -1 {
+    v := jv_int(d, at_node, -1);
+    if v < 0 { return BtKeepEntry.{}; }
+    e.at = v;
+    e.has_at = true;
+  }
+
+  note_node := jv_get(d, obj, "note");
+  if note_node != -1 {
+    n := jv_str(d, note_node, tmp[..]);
+    if n < 0 || n > BT_KEEP_MAX_NOTE { return BtKeepEntry.{}; }
+    for i: 0..<n { e.note_buf[i] = tmp[i]; }
+    e.note_len = n;
+    e.has_note = true;
+  }
+
+  e.ok = true;
+  return e;
+}
+
+// Parse valid `pf keep` torrent entries for `repo` from a raw JSON string.
+// Malformed JSON, wrong version (`v != 1`), or mismatched `repo` yields 0 entries.
+bt_keep_parse_entries :: (
+  raw_json: string,
+  repo: string,
+  out_entries: [] BtKeepEntry
+) -> int #effects(all) {
+  if out_entries.count == 0 || raw_json.count > BT_KEEP_MAX_VALUE {
+    return 0;
+  }
+  norm_buf: [BT_KEEP_MAX_REPO] u8;
+  norm_len := bt_keep_normalize(repo, norm_buf[..]);
+  if norm_len < 0 { return 0; } // mutant: equivalent // bt_keep_normalize returns -1 on refusal or >= 3 on success
+  norm_repo := cast(string) norm_buf[0..<norm_len];
+
+  nodes: [256] JvNode;
+  d: [1] Jv;
+  if !jv_parse(d[..], raw_json, nodes[..]) { return 0; }
+  v := d[0];
+  if jv_kind(v, 0) != JV_OBJECT { return 0; }
+  if jv_int(v, jv_get(v, 0, "v"), 0) != 1 { return 0; }
+
+  repo_buf: [BT_KEEP_MAX_REPO + 1] u8;
+  rn := jv_str(v, jv_get(v, 0, "repo"), repo_buf[..]);
+  if rn != norm_len || cast(string) repo_buf[0..<rn] != norm_repo { return 0; }
+
+  t_arr := jv_get(v, 0, "t");
+  if jv_kind(v, t_arr) != JV_ARRAY { return 0; }
+
+  written := 0;
+  count := jv_len(v, t_arr);
+  for i: 0..<count {
+    e := bt_keep_parse_one_entry(v, jv_at(v, t_arr, i));
+    if e.ok && written < out_entries.count {
+      out_entries[written] = e;
+      written += 1;
+    }
+  }
+  return written;
+}
+
+// Encode `{"v":1,"repo":"...","t":[...]}` compact JSON (`separators=(",",":")`,
+// `ensure_ascii=False`) into `out_json`, returning byte length or -1 on error.
+bt_keep_encode_json :: (
+  repo: string,
+  entries: [] const BtKeepEntry,
+  out_json: [] u8
+) -> int #effects(all) {
+  norm_buf: [BT_KEEP_MAX_REPO] u8;
+  norm_len := bt_keep_normalize(repo, norm_buf[..]);
+  if norm_len < 0 { return -1; } // mutant: equivalent // bt_keep_normalize returns -1 on refusal or >= 3 on success
+  if entries.count > BT_KEEP_MAX_ENTRIES { return -1; }
+  for i: 0..<entries.count {
+    if !bt_keep_entry_valid(entries[i]) { return -1; }
+  }
+
+  o: [1] Jo;
+  jo_start(o[..], out_json);
+  jo_obj(o[..]);
+  jo_key(o[..], "v");
+  jo_int(o[..], 1);
+  jo_key(o[..], "repo");
+  jo_str(o[..], cast(string) norm_buf[0..<norm_len]);
+  jo_key(o[..], "t");
+  jo_arr(o[..]);
+  for i: 0..<entries.count {
+    e := entries[i];
+    jo_obj(o[..]);
+    if e.has_ih {
+      jo_key(o[..], "ih");
+      jo_str(o[..], cast(string) e.ih[..]);
+    }
+    if e.has_ih2 {
+      jo_key(o[..], "ih2");
+      jo_str(o[..], cast(string) e.ih2[..]);
+    }
+    if e.has_n {
+      jo_key(o[..], "n");
+      jo_str(o[..], cast(string) e.n_buf[0..<e.n_len]);
+    }
+    if e.has_sz {
+      jo_key(o[..], "sz");
+      jo_int(o[..], e.sz);
+    }
+    if e.has_f {
+      jo_key(o[..], "f");
+      jo_int(o[..], e.f);
+    }
+    if e.has_at {
+      jo_key(o[..], "at");
+      jo_int(o[..], e.at);
+    }
+    if e.has_note {
+      jo_key(o[..], "note");
+      jo_str(o[..], cast(string) e.note_buf[0..<e.note_len]);
+    }
+    jo_end(o[..]);
+  }
+  jo_end(o[..]);
+  jo_end(o[..]);
+  if o[0].bad { return -1; }
+  return o[0].n;
+}
+
+// Exact bencode byte-string wire length (`<decimal_digits(n)>:<n_bytes>`) for a raw JSON payload.
+bt_keep_bencoded_len :: (raw_len: int) -> int #effects(all) {
+  if raw_len < 0 { return -1; }
+  digits := 1;
+  v := raw_len;
+  while v >= 10 {
+    digits += 1;
+    v /= 10;
+  }
+  return digits + 1 + raw_len;
+}
+
+bt_keep_entry_at :: (e: BtKeepEntry) -> int #effects(all) {
+  return ifx e.has_at then e.at else 0; // mutant: equivalent // when e.has_at is true and e.at == 0 both return 0
+}
+
+// Merge `new_entry` into `existing_json` for `repo` matching `pirateface.keep.record.merge`:
+// - `new_entry` is placed first
+// - Existing entries with distinct `ih`/`ih2` are stably ordered by `-at`
+// - Up to 4 entries are retained whose bencoded JSON value is <= 1000 bytes
+// Returns encoded JSON length in `out_json`, or -1 if `repo`/`new_entry` is invalid or > 1000B alone.
+bt_keep_merge :: (
+  existing_json: string,
+  repo: string,
+  new_entry: BtKeepEntry,
+  out_json: [] u8
+) -> int #effects(all) {
+  norm_buf: [BT_KEEP_MAX_REPO] u8;
+  norm_len := bt_keep_normalize(repo, norm_buf[..]);
+  if norm_len < 0 { return -1; } // mutant: equivalent // bt_keep_normalize returns -1 on refusal or >= 3 on success
+  if !bt_keep_entry_valid(new_entry) { return -1; }
+  norm_repo := cast(string) norm_buf[0..<norm_len];
+
+  parsed: [16] BtKeepEntry;
+  pcount := bt_keep_parse_entries(existing_json, norm_repo, parsed[..]);
+
+  others: [16] BtKeepEntry;
+  ocount := 0;
+  for i: 0..<pcount {
+    if !bt_keep_entry_same(parsed[i], new_entry) {
+      others[ocount] = parsed[i];
+      ocount += 1;
+    }
+  }
+  // Stable insertion sort by descending `at`:
+  for i: 1..<ocount {
+    cur := others[i];
+    cur_at := bt_keep_entry_at(cur);
+    j := i;
+    while j > 0 && bt_keep_entry_at(others[j - 1]) < cur_at {
+      others[j] = others[j - 1];
+      j -= 1;
+    }
+    others[j] = cur;
+  }
+
+  kept: [BT_KEEP_MAX_ENTRIES] BtKeepEntry;
+  kcount := 0;
+  scratch: [4096] u8;
+
+  // Candidate 0 is `new_entry`, followed by `others[0..<ocount]`:
+  total_cands := 1 + ocount;
+  for idx: 0..<total_cands {
+    if kcount < BT_KEEP_MAX_ENTRIES {
+      cand := ifx idx == 0 then new_entry else others[idx - 1];
+      trial: [BT_KEEP_MAX_ENTRIES] BtKeepEntry;
+      for m: 0..<kcount { trial[m] = kept[m]; }
+      trial[kcount] = cand;
+      jlen := bt_keep_encode_json(norm_repo, trial[0..<kcount + 1], scratch[..]);
+      if bt_keep_bencoded_len(jlen) <= BT_KEEP_MAX_VALUE {
+        kept[kcount] = cand;
+        kcount += 1;
+      }
+    }
+  }
+  if kcount == 0 { return -1; }
+  return bt_keep_encode_json(norm_repo, kept[0..<kcount], out_json);
+}
+
+bt_keep_quote_safe :: (c: u8) -> bool #effects(all) {
+  if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+    return true;
+  }
+  return c == '-' || c == '.' || c == '_' || c == '~' || c == '/';
+}
+
+// Format a `BtKeepEntry` as a magnet URI matching `pirateface.keep.record.magnet_of`:
+// `magnet:?[xt=urn:btih:<ih>][&xt=urn:btmh:1220<ih2>][&dn=<urllib.parse.quote(n)>]`
+bt_keep_format_magnet :: (e: BtKeepEntry, out: [] u8) -> int #effects(all) {
+  if !bt_keep_entry_valid(e) { return -1; }
+  pos := bt_keep_put_str(out, 0, "magnet:?");
+  has_param := false;
+  if e.has_ih {
+    ih1 := e.ih;
+    pos = bt_keep_put_str(out, pos, "xt=urn:btih:");
+    pos = bt_keep_put_str(out, pos, cast(string) ih1[..]);
+    has_param = true;
+  }
+  if e.has_ih2 {
+    ih2 := e.ih2;
+    if has_param { pos = bt_keep_put_str(out, pos, "&"); }
+    pos = bt_keep_put_str(out, pos, "xt=urn:btmh:1220");
+    pos = bt_keep_put_str(out, pos, cast(string) ih2[..]);
+    has_param = true; // mutant: equivalent // at least one of has_ih or has_ih2 is true, and dn checks has_param below
+  }
+  if e.has_n && e.n_len > 0 {
+    pos = bt_keep_put_str(out, pos, "&dn=");
+    if pos < 0 { return -1; } // mutant: equivalent // pos is -1 on overflow or >= 62 after magnet xt prefix
+    hex_up := "0123456789ABCDEF";
+    for i: 0..<e.n_len {
+      c := e.n_buf[i];
+      if bt_keep_quote_safe(c) {
+        if pos >= out.count { return -1; }
+        out[pos] = c;
+        pos += 1;
+      } else {
+        if out.count - pos < 3 { return -1; }
+        out[pos] = '%';
+        out[pos + 1] = hex_up[cast(int) (c >> 4)];
+        out[pos + 2] = hex_up[cast(int) (c & 15)];
+        pos += 3;
+      }
+    }
+  }
+  return pos;
+}
+
+// ---- Unit & Parity Tests ----
+
+bt_keep_make_v2_entry :: (ih2_hex: string, name: string, sz: int, f: int, at: int) -> BtKeepEntry #effects(all) {
+  e: BtKeepEntry;
+  for i: 0..<64 { e.ih2[i] = ih2_hex[i]; }
+  e.has_ih2 = true;
+  if name.count > 0 {
+    for i: 0..<name.count { e.n_buf[i] = name[i]; }
+    e.n_len = name.count;
+    e.has_n = true;
+  }
+  e.sz = sz; e.has_sz = true;
+  e.f = f; e.has_f = true;
+  e.at = at; e.has_at = true;
+  e.ok = true;
+  return e;
+}
+
+#test "direct character, hex, quote-safe, put_str, bencoded_len, and sign_buf fast boundaries" {
+  // Whitespace, lower, alnum, part_char, quote_safe:
+  #assert bt_keep_is_ws(' ') && bt_keep_is_ws(9) && bt_keep_is_ws(13);
+  #assert !bt_keep_is_ws(8) && !bt_keep_is_ws(14) && !bt_keep_is_ws(31) && !bt_keep_is_ws(33);
+  #assert bt_keep_lower('A') == 'a' && bt_keep_lower('Z') == 'z' && bt_keep_lower('@') == '@' && bt_keep_lower('[') == '[';
+  #assert bt_keep_is_alnum_lower('a') && bt_keep_is_alnum_lower('z') && bt_keep_is_alnum_lower('0') && bt_keep_is_alnum_lower('9');
+  #assert !bt_keep_is_alnum_lower('`') && !bt_keep_is_alnum_lower('{') && !bt_keep_is_alnum_lower('/') && !bt_keep_is_alnum_lower(':');
+  #assert bt_keep_is_part_char('a') && bt_keep_is_part_char('0') && bt_keep_is_part_char('.') && bt_keep_is_part_char('_') && bt_keep_is_part_char('-');
+  #assert !bt_keep_is_part_char(',') && !bt_keep_is_part_char('/') && !bt_keep_is_part_char('^');
+
+  #assert bt_keep_quote_safe('A') && bt_keep_quote_safe('Z') && bt_keep_quote_safe('a') && bt_keep_quote_safe('z') && bt_keep_quote_safe('0') && bt_keep_quote_safe('9');
+  #assert bt_keep_quote_safe('-') && bt_keep_quote_safe('.') && bt_keep_quote_safe('_') && bt_keep_quote_safe('~') && bt_keep_quote_safe('/');
+  #assert !bt_keep_quote_safe('@') && !bt_keep_quote_safe('[') && !bt_keep_quote_safe('`') && !bt_keep_quote_safe('{') && !bt_keep_quote_safe(':') && !bt_keep_quote_safe(' ');
+
+  // Hex lower helper:
+  hx_ok := [4] u8.['0', '9', 'a', 'f'];
+  hx_bad0 := [4] u8.['/', '9', 'a', 'f'];
+  hx_bad1 := [4] u8.[':', '9', 'a', 'f'];
+  hx_bad2 := [4] u8.['`', '9', 'a', 'f'];
+  hx_bad3 := [4] u8.['g', '9', 'a', 'f'];
+  hx_bad4 := [4] u8.['A', '9', 'a', 'f'];
+  #assert bt_keep_is_hex_lower(hx_ok[..], 4);
+  #assert !bt_keep_is_hex_lower(hx_ok[..], 3) && !bt_keep_is_hex_lower(hx_ok[..], 5);
+  #assert !bt_keep_is_hex_lower(hx_bad0[..], 4) && !bt_keep_is_hex_lower(hx_bad1[..], 4);
+  #assert !bt_keep_is_hex_lower(hx_bad2[..], 4) && !bt_keep_is_hex_lower(hx_bad3[..], 4) && !bt_keep_is_hex_lower(hx_bad4[..], 4);
+
+  // put_str & bencoded_len boundaries:
+  pbuf: [4] u8;
+  #assert bt_keep_put_str(pbuf[..], -1, "a") == -1;
+  #assert bt_keep_put_str(pbuf[..], 0, "abcd") == 4 && cast(string) pbuf[..] == "abcd";
+  #assert bt_keep_put_str(pbuf[..], 1, "abcd") == -1;
+  #assert bt_keep_bencoded_len(-1) == -1 && bt_keep_bencoded_len(0) == 2 && bt_keep_bencoded_len(9) == 11 && bt_keep_bencoded_len(10) == 13 && bt_keep_bencoded_len(99) == 102 && bt_keep_bencoded_len(100) == 104 && bt_keep_bencoded_len(996) == 1000 && bt_keep_bencoded_len(997) == 1001;
+
+  // Fast BEP 44 sign_buf & target boundaries (seq=0, 1-byte salt, 2-byte bencode "le", trailing bencode refusal, 64-byte salt, 1000-byte vs 1001-byte bencode):
+  sbuf: [1200] u8;
+  min_benc := [2] u8.['l', 'e'];
+  sn_min := bt_bep44_sign_buf("", 0, min_benc[..], sbuf[..]);
+  #assert sn_min == 13 && cast(string) sbuf[0..<sn_min] == "3:seqi0e1:vle";
+  sn_s1 := bt_bep44_sign_buf("x", 0, min_benc[..], sbuf[..]);
+  #assert sn_s1 == 22 && cast(string) sbuf[0..<sn_s1] == "4:salt1:x3:seqi0e1:vle";
+  #assert bt_bep44_sign_buf("x", 0, min_benc[..], sbuf[0..<sn_s1]) == sn_s1;
+  trailing_benc := [4] u8.['i', '0', 'e', 'e'];
+  #assert bt_bep44_sign_buf("", 0, trailing_benc[..], sbuf[..]) == -1;
+  noncanon_dict := [14] u8.['d', '1', ':', 'b', 'i', '1', 'e', '1', ':', 'a', 'i', '2', 'e', 'e'];
+  #assert bt_bep44_sign_buf("", 0, noncanon_dict[..], sbuf[..]) == 25;
+  #assert bt_bep44_sign_buf("", 0, min_benc[0..<1], sbuf[..]) == -1;
+  #assert bt_bep44_sign_buf("", -1, min_benc[..], sbuf[..]) == -1;
+
+  salt65: [65] u8;
+  for i: 0..<65 { salt65[i] = 's'; }
+  #assert bt_bep44_sign_buf(cast(string) salt65[0..<64], 0, min_benc[..], sbuf[..]) == 6 + 3 + 64 + 13;
+  #assert bt_bep44_sign_buf(cast(string) salt65[..], 0, min_benc[..], sbuf[..]) == -1;
+
+  v1000: [1001] u8;
+  v1000[0] = '9'; v1000[1] = '9'; v1000[2] = '6'; v1000[3] = ':';
+  for i: 4..<1000 { v1000[i] = 'a'; }
+  #assert bt_bep44_sign_buf("", 0, v1000[0..<1000], sbuf[..]) == 1011;
+  v1000[2] = '7';
+  v1000[1000] = 'a';
+  #assert bt_bep44_sign_buf("", 0, v1000[..], sbuf[..]) == -1;
+
+  pk32: [33] u8;
+  tgt20: [20] u8;
+  #assert bt_bep44_target(pk32[0..<32], cast(string) salt65[0..<64], tgt20[..]);
+  #assert !bt_bep44_target(pk32[0..<31], "", tgt20[..]) && !bt_bep44_target(pk32[..], "", tgt20[..]);
+  #assert !bt_bep44_target(pk32[0..<32], cast(string) salt65[..], tgt20[..]);
+  #assert !bt_bep44_target(pk32[0..<32], "", tgt20[0..<19]);
+}
+
+#test "entry validation, entry equality, JSON codec, and magnet edge boundaries" {
+  ih_a := "a9993e364706816aba3e25717850c26c9cd0d89d";
+  ih2_a := "1111111111111111111111111111111111111111111111111111111111111111";
+
+  // Direct bt_keep_entry_valid field boundaries:
+  base: BtKeepEntry;
+  #assert !bt_keep_entry_valid(base);
+  base.ok = true;
+  #assert !bt_keep_entry_valid(base);
+  for i: 0..<40 { base.ih[i] = ih_a[i]; }
+  base.has_ih = true;
+  // Unset optional fields with negative scratch numbers remain valid when has_* is false:
+  base.n_len = -1; base.sz = -1; base.f = -1; base.at = -1; base.note_len = -1;
+  #assert bt_keep_entry_valid(base);
+
+  e_bad := base; e_bad.ih[39] = 'G'; #assert !bt_keep_entry_valid(e_bad);
+  e_v2: BtKeepEntry; e_v2.ok = true; e_v2.has_ih2 = true;
+  for i: 0..<64 { e_v2.ih2[i] = ih2_a[i]; }
+  #assert bt_keep_entry_valid(e_v2);
+  e_v2_bad := e_v2; e_v2_bad.ih2[63] = 'G'; #assert !bt_keep_entry_valid(e_v2_bad);
+
+  e_n := base; e_n.has_n = true;
+  e_n.n_len = 0; #assert bt_keep_entry_valid(e_n);
+  e_n.n_len = 255; #assert bt_keep_entry_valid(e_n);
+  e_n.n_len = -1; #assert !bt_keep_entry_valid(e_n);
+  e_n.n_len = 256; #assert !bt_keep_entry_valid(e_n);
+
+  e_sz := base; e_sz.has_sz = true;
+  e_sz.sz = 0; #assert bt_keep_entry_valid(e_sz);
+  e_sz.sz = -1; #assert !bt_keep_entry_valid(e_sz);
+
+  e_f := base; e_f.has_f = true;
+  e_f.f = 0; #assert bt_keep_entry_valid(e_f);
+  e_f.f = -1; #assert !bt_keep_entry_valid(e_f);
+
+  e_at := base; e_at.has_at = true;
+  e_at.at = 0; #assert bt_keep_entry_valid(e_at);
+  e_at.at = -1; #assert !bt_keep_entry_valid(e_at);
+
+  e_nt := base; e_nt.has_note = true;
+  e_nt.note_len = 0; #assert bt_keep_entry_valid(e_nt);
+  e_nt.note_len = 80; #assert bt_keep_entry_valid(e_nt);
+  e_nt.note_len = -1; #assert !bt_keep_entry_valid(e_nt);
+  e_nt.note_len = 81; #assert !bt_keep_entry_valid(e_nt);
+
+  // Direct bt_keep_entry_same boundaries (ih[0], ih[39], ih2[0], ih2[63], mismatched flags WITH identical backing bytes!):
+  b1 := base;
+  #assert bt_keep_entry_same(base, b1) && !bt_keep_entry_same(base, e_v2) && !bt_keep_entry_same(e_v2, base);
+  b_unflagged_v1 := base; b_unflagged_v1.has_ih = false;
+  #assert !bt_keep_entry_same(base, b_unflagged_v1) && !bt_keep_entry_same(b_unflagged_v1, base);
+  b1.ih[0] = 'b'; #assert !bt_keep_entry_same(base, b1);
+  b1 = base; b1.ih[39] = '0'; #assert !bt_keep_entry_same(base, b1);
+
+  v2_b := e_v2;
+  #assert bt_keep_entry_same(e_v2, v2_b);
+  v2_unflagged := e_v2; v2_unflagged.has_ih2 = false;
+  #assert !bt_keep_entry_same(e_v2, v2_unflagged) && !bt_keep_entry_same(v2_unflagged, e_v2);
+  v2_b.ih2[0] = '2'; #assert !bt_keep_entry_same(e_v2, v2_b);
+  v2_b = e_v2; v2_b.ih2[63] = '2'; #assert !bt_keep_entry_same(e_v2, v2_b);
+
+  // Encode JSON boundaries (0 entries, 4 entries, 5 entries, bad repo, invalid entry, short buffer):
+  jout: [1024] u8;
+  empty_ents: [1] BtKeepEntry;
+  n0 := bt_keep_encode_json("org/model", empty_ents[0..<0], jout[..]);
+  #assert n0 > 0 && cast(string) jout[0..<n0] == "{\"v\":1,\"repo\":\"org/model\",\"t\":[]}";
+  #assert bt_keep_encode_json("org/model", empty_ents[0..<0], jout[0..<n0 - 1]) == -1;
+  #assert bt_keep_encode_json("bad repo", empty_ents[0..<0], jout[..]) == -1;
+  five_ents := [5] BtKeepEntry.[e_v2, e_v2, e_v2, e_v2, e_v2];
+  #assert bt_keep_encode_json("org/model", five_ents[0..<4], jout[..]) > 0;
+  #assert bt_keep_encode_json("org/model", five_ents[..], jout[..]) == -1;
+  five_ents[0].ok = false;
+  #assert bt_keep_encode_json("org/model", five_ents[0..<1], jout[..]) == -1;
+
+  // Parse entries exhaustive field boundaries (`ih:""`, `ih2:""`, 0 values, negative/non-string/overlong fields, root non-object, 1000 vs 1001 len):
+  parsed: [8] BtKeepEntry;
+  #assert bt_keep_parse_entries("", "org/model", parsed[..]) == 0;
+  #assert bt_keep_parse_entries("{\"v\":1,\"repo\":\"org/model\",\"t\":[]}", "org/model", parsed[0..<0]) == 0;
+  #assert bt_keep_parse_entries("{\"v\":1,\"repo\":\"org/model\",\"t\":[]}", "bad repo", parsed[..]) == 0;
+  #assert bt_keep_parse_entries("[]", "org/model", parsed[..]) == 0;
+  #assert bt_keep_parse_entries("{\"repo\":\"org/model\",\"t\":[{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\"}]}", "org/model", parsed[..]) == 0;
+  #assert bt_keep_parse_entries("{\"v\":2,\"repo\":\"org/model\",\"t\":[{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\"}]}", "org/model", parsed[..]) == 0;
+  #assert bt_keep_parse_entries("{\"v\":1,\"repo\":123,\"t\":[{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\"}]}", "org/model", parsed[..]) == 0;
+  #assert bt_keep_parse_entries("{\"v\":1,\"repo\":\"org/mode\",\"t\":[{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\"}]}", "org/model", parsed[..]) == 0;
+
+  // Empty `ih:""` with valid `ih2` (and `sz:42,f:7,at:0,n:"",note:""`) succeeds; empty both fails:
+  ok_zero := "{\"v\":1,\"repo\":\"org/model\",\"t\":[{\"ih\":\"\",\"ih2\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"n\":\"\",\"sz\":42,\"f\":7,\"at\":0,\"note\":\"\"},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"ih2\":\"\",\"sz\":0,\"f\":0}]}";
+  #assert bt_keep_parse_entries(ok_zero, "org/model", parsed[..]) == 2;
+  #assert !parsed[0].has_ih && parsed[0].has_ih2 && parsed[0].has_n && parsed[0].n_len == 0 && parsed[0].has_sz && parsed[0].sz == 42 && parsed[0].has_f && parsed[0].f == 7 && parsed[0].has_at && parsed[0].at == 0 && parsed[0].has_note && parsed[0].note_len == 0;
+  #assert parsed[1].has_ih && !parsed[1].has_ih2 && parsed[1].has_sz && parsed[1].sz == 0 && parsed[1].has_f && parsed[1].f == 0;
+  #assert bt_keep_parse_entries(ok_zero, "org/model", parsed[0..<1]) == 1;
+
+  bad_items := "{\"v\":1,\"repo\":\"org/model\",\"t\":[{},{\"ih\":\"\",\"ih2\":\"\"},{\"ih\":\"a\",\"ih2\":\"1111111111111111111111111111111111111111111111111111111111111111\"},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"ih2\":\"a\"},{\"ih\":1},{\"ih2\":1},{\"ih2\":\"short\"},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89G\"},{\"ih2\":\"111111111111111111111111111111111111111111111111111111111111111G\"},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"n\":1},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"sz\":\"x\"},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"f\":-1},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"f\":\"x\"},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"at\":-1},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"at\":\"x\"},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"note\":1}]}";
+  #assert bt_keep_parse_entries(bad_items, "org/model", parsed[..]) == 0;
+
+  // Exact 255-char `n` and 80-char `note` accepted; 256-char `n` and 81-char `note` rejected:
+  raw_lim: [512] u8;
+  rl := bt_keep_put_str(raw_lim[..], 0, "{\"v\":1,\"repo\":\"a/b\",\"t\":[{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"n\":\"");
+  for i: 0..<255 { raw_lim[rl + i] = 'x'; }
+  rl += 255;
+  rl = bt_keep_put_str(raw_lim[..], rl, "\",\"note\":\"");
+  for i: 0..<80 { raw_lim[rl + i] = 'y'; }
+  rl += 80;
+  rl = bt_keep_put_str(raw_lim[..], rl, "\"}]}");
+  #assert bt_keep_parse_entries(cast(string) raw_lim[0..<rl], "a/b", parsed[..]) == 1 && parsed[0].n_len == 255 && parsed[0].note_len == 80;
+
+  rl = bt_keep_put_str(raw_lim[..], 0, "{\"v\":1,\"repo\":\"a/b\",\"t\":[{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"n\":\"");
+  for i: 0..<256 { raw_lim[rl + i] = 'x'; }
+  rl += 256;
+  rl = bt_keep_put_str(raw_lim[..], rl, "\"}]}");
+  #assert bt_keep_parse_entries(cast(string) raw_lim[0..<rl], "a/b", parsed[..]) == 0;
+
+  rl = bt_keep_put_str(raw_lim[..], 0, "{\"v\":1,\"repo\":\"a/b\",\"t\":[{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"note\":\"");
+  for i: 0..<81 { raw_lim[rl + i] = 'y'; }
+  rl += 81;
+  rl = bt_keep_put_str(raw_lim[..], rl, "\"}]}");
+  #assert bt_keep_parse_entries(cast(string) raw_lim[0..<rl], "a/b", parsed[..]) == 0;
+
+  // Exact 1000-byte raw_json accepted, 1001-byte rejected:
+  pad1001: [1001] u8;
+  pl := bt_keep_put_str(pad1001[..], 0, "{\"v\":1,\"repo\":\"a/b\",\"t\":[{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\"}]}");
+  for i: pl..<1001 { pad1001[i] = ' '; }
+  #assert bt_keep_parse_entries(cast(string) pad1001[0..<1000], "a/b", parsed[..]) == 1;
+  #assert bt_keep_parse_entries(cast(string) pad1001[..], "a/b", parsed[..]) == 0;
+
+  // Magnet v2-only + 1-char dn + percent encoding + exact & short buffer capacities:
+  m_v2 := e_v2;
+  m_v2.has_n = true;
+  m_v2.n_buf[0] = 'a'; m_v2.n_buf[1] = 0xab;
+  m_v2.n_len = 2;
+  mbuf: [256] u8;
+  ml := bt_keep_format_magnet(m_v2, mbuf[..]);
+  #assert ml > 0 && cast(string) mbuf[0..<ml] == "magnet:?xt=urn:btmh:12201111111111111111111111111111111111111111111111111111111111111111&dn=a%AB";
+  #assert bt_keep_format_magnet(m_v2, mbuf[0..<ml]) == ml;
+  for cap: 0..<ml {
+    #assert bt_keep_format_magnet(m_v2, mbuf[0..<cap]) == -1;
+  }
+  m_n1 := e_v2; m_n1.has_n = true; m_n1.n_buf[0] = 'z'; m_n1.n_len = 1;
+  ml_n1 := bt_keep_format_magnet(m_n1, mbuf[..]);
+  #assert cast(string) mbuf[0..<ml_n1] == "magnet:?xt=urn:btmh:12201111111111111111111111111111111111111111111111111111111111111111&dn=z";
+  m_empty_n := e_v2; m_empty_n.has_n = true; m_empty_n.n_len = 0;
+  ml_en := bt_keep_format_magnet(m_empty_n, mbuf[..]);
+  #assert cast(string) mbuf[0..<ml_en] == "magnet:?xt=urn:btmh:12201111111111111111111111111111111111111111111111111111111111111111";
+  #assert !bt_keep_make_v2_entry(ih2_a, "", 1, 1, 1).has_n;
+}
+
+#test "REPO_STRICT normalization and HKDF-SHA256 seed parity with pirateface_cli" {
+  norm: [256] u8;
+  n1 := bt_keep_normalize("  HTTPS://HuggingFace.co//thinkingmachines/Inkling-2-Mini/// \t\n", norm[..]);
+  #assert n1 == 31 && cast(string) norm[0..<n1] == "thinkingmachines/inkling-2-mini";
+
+  n2 := bt_keep_normalize("BaseLabs/Elephant-1", norm[..]);
+  #assert n2 == 19 && cast(string) norm[0..<n2] == "baselabs/elephant-1";
+  #assert bt_keep_normalize("BaseLabs/Elephant-1", norm[0..<19]) == 19;
+  #assert bt_keep_normalize("BaseLabs/Elephant-1", norm[0..<18]) == -1;
+  #assert bt_keep_normalize("0a._-/9z._-", norm[..]) == 11;
+  #assert bt_keep_normalize(" a/b ", norm[..]) == 3;
+  #assert bt_keep_normalize("https://huggingface.co/a/b", norm[..]) == 3;
+  #assert bt_keep_normalize("xttps://huggingface.co/a/b", norm[..]) == -1;
+
+  // Exact boundary: 96-char author + '/' + 96-char model = 193 chars accepted; 97 rejected!
+  max_repo: [195] u8;
+  for i: 0..<96 { max_repo[i] = 'a'; }
+  max_repo[96] = '/';
+  for i: 0..<96 { max_repo[97 + i] = '9'; }
+  #assert bt_keep_normalize(cast(string) max_repo[0..<193], norm[..]) == 193;
+
+  too_long_author: [100] u8;
+  for i: 0..<97 { too_long_author[i] = 'a'; }
+  too_long_author[97] = '/';
+  too_long_author[98] = 'b';
+  #assert bt_keep_normalize(cast(string) too_long_author[0..<99], norm[..]) == -1;
+
+  too_long_model: [100] u8;
+  too_long_model[0] = 'a';
+  too_long_model[1] = '/';
+  for i: 0..<97 { too_long_model[2 + i] = 'b'; }
+  #assert bt_keep_normalize(cast(string) too_long_model[0..<99], norm[..]) == -1;
+
+  // Reject malformed repo IDs (missing slash, extra slash, non-alnum start, bad chars):
+  bad_repos := [14] string.[
+    "", "   ", "/", "noslash", "a/b/c",
+    ".hidden/model", "author/.hidden", "-dash/model", "author/_under",
+    "author/mo del", "author/mo@del", "https://huggingface.co/",
+    "https://huggingface.co/onlyauthor/", "a/"
+  ];
+  for br: bad_repos {
+    #assert bt_keep_normalize(br, norm[..]) == -1;
+  }
+
+  // Exact Python `pirateface.keep.key.repo_seed` & `ed25519.keypair` & `target` vectors:
+  seed: [32] u8;
+  sk64: [64] u8;
+  pk32: [32] u8;
+  tgt20: [20] u8;
+  hex64: [64] u8;
+  hex40: [40] u8;
+
+  #assert !bt_keep_seed("thinkingmachines/Inkling-2-Mini", seed[0..<31]);
+  #assert !bt_keep_seed("bad repo", seed[..]);
+  #assert bt_keep_seed("https://huggingface.co/thinkingmachines/Inkling-2-Mini/", seed[..]);
+  #assert sha512_hexeq(seed[..], "f6067744965ca2f8da729663750db6b97d1e4efb42d4baff6111d5ce19b4aa90");
+
+  #assert bt_keep_keypair_from_seed(seed[..], sk64[..], pk32[..]);
+  #assert sha512_hexeq(pk32[..], "2b2a2bd8e6bfa01ab5f29b0bd4f21b6dd1246596d1eb20845bd28453e4bdbf5d");
+  #assert bt_keep_target(pk32[..], tgt20[..]) && sha1_hex(tgt20[..], hex40[..]);
+  #assert cast(string) hex40[..] == "5b6b0300f6e84cf0e89d40a0db79d6a41d68d8f5";
+
+  // Second vector: baselabs/elephant-1
+  #assert bt_keep_seed("baselabs/elephant-1", seed[..]);
+  #assert sha512_hexeq(seed[..], "cf0a845c2119cdcf6104053b380c3b97d28bd9cef9043ba83f2c4902d966c651");
+  #assert bt_keep_keypair_from_seed(seed[..], sk64[..], pk32[..]);
+  #assert sha512_hexeq(pk32[..], "b5679193273bda83046d5470b8d738ec10b087a17632860c786b1897a4a27c8c");
+  #assert bt_keep_target(pk32[..], tgt20[..]) && sha1_hex(tgt20[..], hex40[..]);
+  #assert cast(string) hex40[..] == "9b93878cb4590f3f886a46ea62c40615b167eaf7";
+
+  // Third vector: clamping boundary seed (`[3, 0, ...]`) with dirty `sk64` buffer:
+  seed_b3: [32] u8;
+  seed_b3[0] = 3;
+  for i: 0..<64 { sk64[i] = 0xff; }
+  #assert bt_keep_keypair_from_seed(seed_b3[..], sk64[..], pk32[..]);
+  #assert sha512_hexeq(sk64[..], "b8d4e74d6ddbf085771aa159c91c5465edd306540bd2c869d03acdae7ae0ee6ad8ed5983147d56ef465b955d4e4a0ce21f1c281a8d55e08d35d816f55163543f");
+
+  #assert !bt_keep_keypair_from_seed(seed[0..<31], sk64[..], pk32[..]);
+  seed33: [33] u8;
+  #assert !bt_keep_keypair_from_seed(seed33[..], sk64[..], pk32[..]);
+  #assert !bt_keep_keypair_from_seed(seed[..], sk64[0..<63], pk32[..]);
+  #assert !bt_keep_keypair_from_seed(seed[..], sk64[..], pk32[0..<31]);
+  _ = hex64;
+}
+
+#test "BEP 44 Test Vectors 1 & 2, pf keep signature parity, and monotonic seq/cas admission" #steps 40000000000 #traversal 4294967296 {
+  sk64: [64] u8;
+  pk32: [32] u8;
+  sig64: [64] u8;
+  tgt20: [20] u8;
+  hex40: [40] u8;
+
+  _ = cb_unhex("e06d3183d14159228433ed599221b80bd0a5ce8352e4bdf0262f76786ef1c74db7e7a9fea2c0eb269d61e3b38e450a22e754941ac78479d6c54e1faf6037881d", sk64[..]);
+  _ = cb_unhex("77ff84905a91936367c01360803104f92432fcd904a43511876df5cdf3e7e548", pk32[..]);
+
+  // Official BEP 44 Test Vector 1 (unsalted):
+  bval: [32] u8;
+  bval_s := "12:Hello World!";
+  for i: 0..<bval_s.count { bval[i] = bval_s[i]; }
+  sbuf: [128] u8;
+  sn1 := bt_bep44_sign_buf("", 1, bval[0..<bval_s.count], sbuf[..]);
+  #assert sn1 == 26 && cast(string) sbuf[0..<sn1] == "3:seqi1e1:v12:Hello World!";
+  #assert bt_bep44_target(pk32[..], "", tgt20[..]) && sha1_hex(tgt20[..], hex40[..]);
+  #assert cast(string) hex40[..] == "4a533d47ec9c7d95b1ad75f576cffc641853b750";
+  #assert bt_bep44_sign_mutable(sk64[..], pk32[..], "", 1, bval[0..<bval_s.count], sig64[..]);
+  #assert sha512_hexeq(sig64[..], "305ac8aeb6c9c151fa120f120ea2cfb923564e11552d06a5d856091e5e853cff1260d3f39e4999684aa92eb73ffd136e6f4f3ecbfda0ce53a1608ecd7ae21f01");
+  #assert bt_bep44_verify_mutable(pk32[..], "", 1, bval[0..<bval_s.count], sig64[..]);
+
+  // Official BEP 44 Test Vector 2 (salt = "foobar"):
+  sn2 := bt_bep44_sign_buf("foobar", 1, bval[0..<bval_s.count], sbuf[..]);
+  #assert sn2 == 40 && cast(string) sbuf[0..<sn2] == "4:salt6:foobar3:seqi1e1:v12:Hello World!";
+  #assert bt_bep44_target(pk32[..], "foobar", tgt20[..]) && sha1_hex(tgt20[..], hex40[..]);
+  #assert cast(string) hex40[..] == "411eba73b6f087ca51a3795d9c8c938d365e32c1";
+  #assert bt_bep44_sign_mutable(sk64[..], pk32[..], "foobar", 1, bval[0..<bval_s.count], sig64[..]);
+  #assert sha512_hexeq(sig64[..], "6834284b6b24c3204eb2fea824d82f88883a3d95e8b4a21b8c0ded553d17d17ddf9a8a7104b1258f30bed3787e6cb896fca78c58f8e03b5f18f14951a87d9a08");
+  #assert bt_bep44_verify_mutable(pk32[..], "foobar", 1, bval[0..<bval_s.count], sig64[..]);
+
+  // Exact PirateFace `pf keep` vector for `thinkingmachines/inkling-2-mini`:
+  seed: [32] u8;
+  #assert bt_keep_seed("thinkingmachines/Inkling-2-Mini", seed[..]);
+  #assert bt_keep_keypair_from_seed(seed[..], sk64[..], pk32[..]);
+  e1 := bt_keep_make_v2_entry(
+    "70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b",
+    "mtp.safetensors",
+    635801416,
+    1,
+    1796430000
+  );
+  jbuf: [512] u8;
+  jlen := bt_keep_merge("", "thinkingmachines/Inkling-2-Mini", e1, jbuf[..]);
+  #assert jlen == 188;
+  #assert cast(string) jbuf[0..<jlen] == "{\"v\":1,\"repo\":\"thinkingmachines/inkling-2-mini\",\"t\":[{\"ih2\":\"70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b\",\"n\":\"mtp.safetensors\",\"sz\":635801416,\"f\":1,\"at\":1796430000}]}";
+
+  benc_v: [512] u8;
+  bv_len := bt_be_write_raw_bytes(benc_v[..], 0, cast(string) jbuf[0..<jlen]);
+  #assert bv_len == 192 && bt_keep_bencoded_len(jlen) == 192;
+  #assert bt_bep44_sign_mutable(sk64[..], pk32[..], BT_KEEP_SALT, 1, benc_v[0..<bv_len], sig64[..]);
+  #assert sha512_hexeq(sig64[..], "14edd2ac6220f7d3ae31a8a13467493945c2db82588456fe51fda779b4da8a117c740422f5f4c9a27179c04c3b6d694c2c6677fd4be05c37155a4c808064e305");
+  #assert bt_bep44_verify_mutable(pk32[..], BT_KEEP_SALT, 1, benc_v[0..<bv_len], sig64[..]);
+
+  // BEP 44 admission rules (cas, seq, identical republish, tamper, >1000B):
+  empty_v: [1] u8;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 1, benc_v[0..<bv_len], sig64[..], false, 0, false, 0, empty_v[0..<0]) == BT_BEP44_OK;
+  // Identical seq=1 republish succeeds:
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 1, benc_v[0..<bv_len], sig64[..], false, 0, true, 1, benc_v[0..<bv_len]) == BT_BEP44_OK;
+  // Lower seq rejected (302):
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 1, benc_v[0..<bv_len], sig64[..], false, 0, true, 2, benc_v[0..<bv_len]) == BT_BEP44_ERR_SEQ;
+  // Same seq with different existing value rejected (302) for both different length AND same length (differing at index 0 or last byte):
+  other_v := [4] u8.['2', ':', 'o', 'k'];
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 1, benc_v[0..<bv_len], sig64[..], false, 0, true, 1, other_v[..]) == BT_BEP44_ERR_SEQ;
+  same_len_diff0: [512] u8;
+  same_len_difflast: [512] u8;
+  for i: 0..<bv_len {
+    same_len_diff0[i] = benc_v[i];
+    same_len_difflast[i] = benc_v[i];
+  }
+  same_len_diff0[0] ^= 1;
+  same_len_difflast[bv_len - 1] ^= 1;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 1, benc_v[0..<bv_len], sig64[..], false, 0, true, 1, same_len_diff0[0..<bv_len]) == BT_BEP44_ERR_SEQ;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 1, benc_v[0..<bv_len], sig64[..], false, 0, true, 1, same_len_difflast[0..<bv_len]) == BT_BEP44_ERR_SEQ;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 1, benc_v[0..<bv_len], sig64[..], false, -1, true, 0, other_v[..]) == BT_BEP44_OK;
+  // CAS mismatch rejected (301), CAS match accepted (0), has_cas=false ignores cas_seq:
+  sig_seq2: [64] u8;
+  #assert bt_bep44_sign_mutable(sk64[..], pk32[..], BT_KEEP_SALT, 2, benc_v[0..<bv_len], sig_seq2[..]);
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 2, benc_v[0..<bv_len], sig_seq2[..], true, 1, true, 1, benc_v[0..<bv_len]) == BT_BEP44_OK;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 2, benc_v[0..<bv_len], sig_seq2[..], true, 0, true, 0, benc_v[0..<bv_len]) == BT_BEP44_OK;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 2, benc_v[0..<bv_len], sig_seq2[..], false, 99, true, 1, benc_v[0..<bv_len]) == BT_BEP44_OK;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 2, benc_v[0..<bv_len], sig_seq2[..], true, 0, true, 1, benc_v[0..<bv_len]) == BT_BEP44_ERR_CAS;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 2, benc_v[0..<bv_len], sig_seq2[..], true, -1, false, 0, empty_v[0..<0]) == BT_BEP44_ERR_INVALID;
+
+  // Oversized > 1000B rejected with 205; exact 1000B reaches signature check (203, not 205):
+  big_v: [1001] u8;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 3, big_v[0..<1000], sig_seq2[..], false, 0, false, 0, empty_v[0..<0]) == BT_BEP44_ERR_INVALID;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 3, big_v[..], sig_seq2[..], false, 0, false, 0, empty_v[0..<0]) == BT_BEP44_ERR_VALUE_TOO_BIG;
+
+  // Multi-chunk `bt_keep_sign_expanded` (`1280` bytes == 5 distinct chunks) & length refusals (`1281`, `65`, `33`):
+  msg1281: [1281] u8;
+  for i: 0..<1280 { msg1281[i] = cast,trunc(u8) ((i * 37 + (i >> 8)) & 255); }
+  sig_big: [64] u8;
+  #assert bt_keep_sign_expanded(sk64[..], pk32[..], msg1281[0..<1280], sig_big[..]);
+  #assert ed25519_verify(sig_big[..], msg1281[0..<1280], pk32[..]);
+  #assert !bt_keep_sign_expanded(sk64[..], pk32[..], msg1281[..], sig_big[..]);
+
+  sk65: [65] u8;
+  pk33: [33] u8;
+  sig65: [65] u8;
+  #assert !bt_bep44_verify_mutable(pk33[..], "", 1, bval[0..<bval_s.count], sig64[..]);
+  #assert !bt_bep44_verify_mutable(pk32[..], "", 1, bval[0..<bval_s.count], sig65[..]);
+  #assert !bt_keep_sign_expanded(sk65[..], pk32[..], bval[0..<5], sig64[..]);
+  #assert !bt_keep_sign_expanded(sk64[..], pk33[..], bval[0..<5], sig64[..]);
+
+  // Bad signature / bad salt / short buffer refusals:
+  sig_seq2[0] ^= 1;
+  #assert bt_bep44_admit_put(pk32[..], BT_KEEP_SALT, 2, benc_v[0..<bv_len], sig_seq2[..], false, 0, false, 0, empty_v[0..<0]) == BT_BEP44_ERR_INVALID;
+  long_salt: [65] u8;
+  for i: 0..<65 { long_salt[i] = 's'; }
+  #assert bt_bep44_sign_buf(cast(string) long_salt[..], 1, bval[0..<bval_s.count], sbuf[..]) == -1;
+  #assert bt_bep44_sign_buf("", -1, bval[0..<bval_s.count], sbuf[..]) == -1;
+  #assert bt_bep44_sign_buf("", 1, bval[0..<1], sbuf[..]) == -1;
+  bad_benc := [3] u8.['i', 'x', 'e'];
+  #assert bt_bep44_sign_buf("", 1, bad_benc[..], sbuf[..]) == -1;
+  for cap: 0..<sn2 {
+    #assert bt_bep44_sign_buf("foobar", 1, bval[0..<bval_s.count], sbuf[0..<cap]) == -1;
+  }
+  #assert !bt_bep44_target(pk32[0..<31], "", tgt20[..]);
+  #assert !bt_bep44_target(pk32[..], cast(string) long_salt[..], tgt20[..]);
+  #assert !bt_bep44_target(pk32[..], "", tgt20[0..<19]);
+  #assert !bt_bep44_verify_mutable(pk32[0..<31], "", 1, bval[0..<bval_s.count], sig64[..]);
+  #assert !bt_bep44_verify_mutable(pk32[..], "", 1, bval[0..<bval_s.count], sig64[0..<63]);
+  #assert !bt_bep44_verify_mutable(pk32[..], "", -1, bval[0..<bval_s.count], sig64[..]);
+  #assert !bt_bep44_sign_mutable(sk64[..], pk32[..], "", -1, bval[0..<bval_s.count], sig64[..]);
+  #assert !bt_keep_sign_expanded(sk64[0..<63], pk32[..], bval[0..<5], sig64[..]);
+  #assert !bt_keep_sign_expanded(sk64[..], pk32[0..<31], bval[0..<5], sig64[..]);
+  #assert !bt_keep_sign_expanded(sk64[..], pk32[..], bval[0..<5], sig64[0..<63]);
+}
+
+#test "pf keep merge (<= 4 entries, <= 1000B bencoded, deduplication, -at ordering) and magnet formatting" {
+  repo := "org/model";
+  e_old := bt_keep_make_v2_entry("1111111111111111111111111111111111111111111111111111111111111111", "a.gguf", 100, 1, 10);
+  e_mid := bt_keep_make_v2_entry("2222222222222222222222222222222222222222222222222222222222222222", "b.gguf", 200, 1, 20);
+  e_new := bt_keep_make_v2_entry("3333333333333333333333333333333333333333333333333333333333333333", "c.gguf", 300, 1, 30);
+  e_four := bt_keep_make_v2_entry("4444444444444444444444444444444444444444444444444444444444444444", "d.gguf", 400, 1, 40);
+  e_five := bt_keep_make_v2_entry("5555555555555555555555555555555555555555555555555555555555555555", "e.gguf", 500, 1, 5);
+
+  buf1: [1024] u8;
+  buf2: [1024] u8;
+  n := bt_keep_merge("", repo, e_old, buf1[..]);
+  #assert n > 0;
+  n = bt_keep_merge(cast(string) buf1[0..<n], repo, e_new, buf2[..]);
+  #assert n > 0;
+  n = bt_keep_merge(cast(string) buf2[0..<n], repo, e_mid, buf1[..]);
+  #assert n > 0;
+  n = bt_keep_merge(cast(string) buf1[0..<n], repo, e_four, buf2[..]);
+  #assert n > 0;
+  // Adding 5th entry (even with older `at = 5`) puts `e_five` first and keeps 3 newest others (`40, 30, 20`), dropping `10`:
+  n = bt_keep_merge(cast(string) buf2[0..<n], repo, e_five, buf1[..]);
+  #assert n > 0 && bt_keep_bencoded_len(n) <= 1000;
+
+  parsed: [8] BtKeepEntry;
+  cnt := bt_keep_parse_entries(cast(string) buf1[0..<n], repo, parsed[..]);
+  #assert cnt == 4;
+  #assert parsed[0].at == 5 && parsed[1].at == 40 && parsed[2].at == 30 && parsed[3].at == 20;
+
+  // Re-publishing `e_new` with updated `at = 99` and `note` deduplicates `3333...` instead of duplicating it:
+  e_new_upd := e_new;
+  e_new_upd.at = 99;
+  note_s := "quantized Q4_K_M";
+  for i: 0..<note_s.count { e_new_upd.note_buf[i] = note_s[i]; }
+  e_new_upd.note_len = note_s.count;
+  e_new_upd.has_note = true;
+  // Also add v1 `ih`:
+  ih1 := "a9993e364706816aba3e25717850c26c9cd0d89d";
+  for i: 0..<40 { e_new_upd.ih[i] = ih1[i]; }
+  e_new_upd.has_ih = true;
+
+  n = bt_keep_merge(cast(string) buf1[0..<n], repo, e_new_upd, buf2[..]);
+  #assert n > 0;
+  cnt = bt_keep_parse_entries(cast(string) buf2[0..<n], repo, parsed[..]);
+  #assert cnt == 4 && parsed[0].at == 99 && parsed[0].has_ih && parsed[0].has_note;
+  #assert cast(string) parsed[0].note_buf[0..<parsed[0].note_len] == note_s;
+
+  // Magnet formatting (hybrid v1+v2 + percent-encoded dn):
+  e_mag := parsed[0];
+  dn_sp := "my model/v1.gguf";
+  for i: 0..<dn_sp.count { e_mag.n_buf[i] = dn_sp[i]; }
+  e_mag.n_len = dn_sp.count;
+  mbuf: [512] u8;
+  mlen := bt_keep_format_magnet(e_mag, mbuf[..]);
+  #assert mlen > 0;
+  #assert cast(string) mbuf[0..<mlen] == "magnet:?xt=urn:btih:a9993e364706816aba3e25717850c26c9cd0d89d&xt=urn:btmh:12203333333333333333333333333333333333333333333333333333333333333333&dn=my%20model/v1.gguf";
+
+  // v1-only magnet without dn:
+  e_v1: BtKeepEntry;
+  for i: 0..<40 { e_v1.ih[i] = ih1[i]; }
+  e_v1.has_ih = true;
+  e_v1.ok = true;
+  mlen1 := bt_keep_format_magnet(e_v1, mbuf[..]);
+  #assert cast(string) mbuf[0..<mlen1] == "magnet:?xt=urn:btih:a9993e364706816aba3e25717850c26c9cd0d89d";
+
+  // 1000-byte bencoded budget trims older large entries while still keeping smaller ones that fit:
+  big1 := bt_keep_make_v2_entry("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", 1, 1, 50);
+  for i: 0..<220 { big1.n_buf[i] = 'x'; }
+  big1.n_len = 220; big1.has_n = true;
+  for i: 0..<80 { big1.note_buf[i] = 'y'; }
+  big1.note_len = 80; big1.has_note = true;
+
+  big2 := big1;
+  for i: 0..<64 { big2.ih2[i] = 'b'; }
+  big2.at = 60;
+
+  big3 := big1;
+  for i: 0..<64 { big3.ih2[i] = 'c'; }
+  big3.at = 70;
+
+  // Each big entry is ~430 bytes JSON, so 2 fit in <= 1000B (~850B), 3rd big (~1280B) is skipped,
+  // while tiny `e_old` (~110B) DOES fit as entry #3 (<= 1000B)!
+  n = bt_keep_merge("", repo, e_old, buf1[..]);
+  n = bt_keep_merge(cast(string) buf1[0..<n], repo, big1, buf2[..]);
+  n = bt_keep_merge(cast(string) buf2[0..<n], repo, big2, buf1[..]);
+  n = bt_keep_merge(cast(string) buf1[0..<n], repo, big3, buf2[..]);
+  #assert n > 0 && bt_keep_bencoded_len(n) <= 1000;
+  cnt = bt_keep_parse_entries(cast(string) buf2[0..<n], repo, parsed[..]);
+  #assert cnt == 3;
+  #assert parsed[0].at == 70 && parsed[1].at == 60 && parsed[2].at == 10;
+
+  // Refusals & malformed JSON resilience:
+  #assert bt_keep_parse_entries("not json", repo, parsed[..]) == 0;
+  #assert bt_keep_parse_entries("{\"v\":2,\"repo\":\"org/model\",\"t\":[]}", repo, parsed[..]) == 0;
+  #assert bt_keep_parse_entries("{\"v\":1,\"repo\":\"other/model\",\"t\":[]}", repo, parsed[..]) == 0;
+  #assert bt_keep_parse_entries("{\"v\":1,\"repo\":\"org/model\",\"t\":\"bad\"}", repo, parsed[..]) == 0;
+  // Mixed malformed & valid entries in `t` keeps only valid ones:
+  mixed := "{\"v\":1,\"repo\":\"org/model\",\"t\":[123,{\"ih\":\"bad\"},{\"ih2\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"sz\":-5},{\"ih\":\"a9993e364706816aba3e25717850c26c9cd0d89d\",\"f\":2}]}";
+  #assert bt_keep_parse_entries(mixed, repo, parsed[..]) == 1 && parsed[0].f == 2;
+
+  #assert bt_keep_merge("", "bad repo", e_old, buf1[..]) == -1;
+  #assert bt_keep_merge("", repo, BtKeepEntry.{}, buf1[..]) == -1;
+  #assert bt_keep_merge("", repo, e_old, buf1[0..<10]) == -1;
+
+  // Tie stability on equal `at` AND missing `has_at` (`at` defaults to 0):
+  e_tie1 := bt_keep_make_v2_entry("6666666666666666666666666666666666666666666666666666666666666666", "first.gguf", 1, 1, 20);
+  e_tie2 := bt_keep_make_v2_entry("7777777777777777777777777777777777777777777777777777777777777777", "second.gguf", 1, 1, 20);
+  e_no_at := bt_keep_make_v2_entry("8888888888888888888888888888888888888888888888888888888888888888", "noat.gguf", 1, 1, 999);
+  e_no_at.has_at = false;
+  tie_existing := "{\"v\":1,\"repo\":\"org/model\",\"t\":[{\"ih2\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"n\":\"noat.gguf\"},{\"ih2\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"n\":\"first.gguf\",\"at\":20},{\"ih2\":\"7777777777777777777777777777777777777777777777777777777777777777\",\"n\":\"second.gguf\",\"at\":20}]}";
+  nt := bt_keep_merge(tie_existing, repo, e_old, buf1[..]);
+  #assert nt > 0 && bt_keep_parse_entries(cast(string) buf1[0..<nt], repo, parsed[..]) == 4;
+  #assert cast(string) parsed[1].n_buf[0..<parsed[1].n_len] == "first.gguf";
+  #assert cast(string) parsed[2].n_buf[0..<parsed[2].n_len] == "second.gguf";
+  #assert !parsed[3].has_at;
+  _ = e_tie1; _ = e_tie2;
+
+  // Single valid entry whose JSON-escaped quotes push bencoded length > 1000B returns -1 (`kcount == 0`):
+  huge_e := e_old;
+  for i: 0..<255 { huge_e.n_buf[i] = '"'; }
+  huge_e.n_len = 255; huge_e.has_n = true;
+  for i: 0..<80 { huge_e.note_buf[i] = '"'; }
+  huge_e.note_len = 80; huge_e.has_note = true;
+  long_r: [193] u8;
+  for i: 0..<96 { long_r[i] = 'a'; }
+  long_r[96] = '/';
+  for i: 0..<96 { long_r[97 + i] = 'b'; }
+  #assert bt_keep_merge("", cast(string) long_r[..], huge_e, buf1[..]) == -1;
+
+  // Exact 1000-byte bencoded budget (`jlen == 996` -> `996:` + 996 == 1000 accepted; `jlen == 997` -> 1001 dropped!):
+  // Measure 1-entry JSON length for `repo` + `e_old` and tune a 2nd entry's `n_len` so 2-entry JSON is 996 then 997:
+  b_exact := bt_keep_make_v2_entry("9999999999999999999999999999999999999999999999999999999999999999", "x", 1, 1, 50);
+  base_1 := bt_keep_merge("", cast(string) long_r[..], e_old, buf1[..]);
+  // Probe 2-entry size with `n_len = 1` on `long_r`:
+  probe_2 := bt_keep_merge(cast(string) buf1[0..<base_1], cast(string) long_r[..], b_exact, buf2[..]);
+  // Increase `huge_r` / `e_pad` so 2 entries land at exactly `jlen == 996`:
+  e_pad := e_old;
+  for i: 0..<250 { e_pad.n_buf[i] = 'p'; }
+  e_pad.n_len = 250; e_pad.has_n = true;
+  for i: 0..<80 { e_pad.note_buf[i] = 'r'; }
+  e_pad.note_len = 80; e_pad.has_note = true;
+  base_pad := bt_keep_merge("", cast(string) long_r[..], e_pad, buf1[..]);
+  probe_pad := bt_keep_merge(cast(string) buf1[0..<base_pad], cast(string) long_r[..], b_exact, buf2[..]);
+  need_extra := 996 - probe_pad;
+  for i: 0..<1 + need_extra { b_exact.n_buf[i] = 'q'; }
+  b_exact.n_len = 1 + need_extra;
+  n_996 := bt_keep_merge(cast(string) buf1[0..<base_pad], cast(string) long_r[..], b_exact, buf2[..]);
+  #assert n_996 == 996 && bt_keep_bencoded_len(n_996) == 1000;
+  #assert bt_keep_parse_entries(cast(string) buf2[0..<n_996], cast(string) long_r[..], parsed[..]) == 2;
+  b_exact.n_buf[b_exact.n_len] = 'q';
+  b_exact.n_len += 1;
+  n_drop := bt_keep_merge(cast(string) buf1[0..<base_pad], cast(string) long_r[..], b_exact, buf2[..]);
+  #assert bt_keep_parse_entries(cast(string) buf2[0..<n_drop], cast(string) long_r[..], parsed[..]) == 1;
+  _ = probe_2;
+
+  #assert bt_keep_format_magnet(BtKeepEntry.{}, mbuf[..]) == -1;
+}

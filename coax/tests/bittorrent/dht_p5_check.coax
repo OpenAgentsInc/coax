@@ -1,0 +1,272 @@
+// End-to-end verification tool for Swarm P5 (#14367):
+// 1. Local 5-node Kademlia DHT swarm (`bootstrap` + 4 DHT nodes) over real UDP sockets:
+//    - Iterative alpha = 3 `find_node` multi-hop routing table convergence
+//    - Durable `0600` `dht.dat` save & reload round-trip
+//    - BEP 52 truncated `btmh[0..<20]` + v1 `btih` `announce_peer` -> `get_peers`
+//    - Serverless BEP 44 `pf keep` Ed25519 `publish(seq=1)` -> `publish(seq=2, cas=1, merge)`
+//      -> `resolve` + forged/stale KRPC `put` refusal (`203` / `302`)
+// 2. Live public Mainline BitTorrent DHT probe (`<= 8s` bounded timeout) against
+//    `router.bittorrent.com:6881`, `dht.transmissionbt.com:6881`, and
+//    `router.utorrent.com:6881`.
+#import "Basic";
+#load "../../lib/bittorrent/dht.coax";
+#load "../../lib/sys/tool.coax";
+
+check_local_swarm :: () -> bool {
+  print("=== [1/2] Local 5-node Kademlia DHT + BEP 44 pf keep swarm ===\n");
+  swarm: [5] BtDhtRuntime;
+  for i: 0..<5 {
+    if !bt_dht_open(swarm[i..<i + 1], 0, true) {
+      print("FAIL: could not bind local UDP socket %\n", i);
+      for k: 0..<i { bt_dht_close(swarm[k..<k + 1]); }
+      return false;
+    }
+  }
+
+  boot_ep := [1] UdpEndpoint.[udp_ep4(127, 0, 0, 1, swarm[0].port)];
+
+  // 1. Bootstrap nodes 1..4 against node 0 via iterative alpha=3 `find_node`:
+  for i: 1..<5 {
+    cands: [BT_DHT_SHORTLIST_CAP] BtDhtCand;
+    peers: [4] BtDhtPeer;
+    self_id := swarm[i].table[0].self_id;
+    lk := bt_dht_iterative_lookup(
+      swarm[i..<i + 1],
+      swarm[..],
+      BT_KRPC_Q_FIND_NODE,
+      self_id[..],
+      self_id[0..<0],
+      "",
+      boot_ep[..],
+      1500,
+      250,
+      cands[..],
+      peers[..]
+    );
+    if lk.responded_nodes < 1 {
+      print("FAIL: node % failed to bootstrap via find_node\n", i);
+      for k: 0..<5 { bt_dht_close(swarm[k..<k + 1]); }
+      return false;
+    }
+  }
+  print("  bootstrap ok: node0 table_count=%, node4 table_count=%\n",
+        bt_dht_table_count(swarm[0].table[..]), bt_dht_table_count(swarm[4].table[..]));
+
+  // 2. Durable `dht.dat` save & reload check:
+  tmp_buf: [1024] u8;
+  tmp_dir := fs_temp("coax-dht-p5-", tmp_buf[..]);
+  if tmp_dir.count == 0 {
+    print("FAIL: fs_temp failed\n");
+    for k: 0..<5 { bt_dht_close(swarm[k..<k + 1]); }
+    return false;
+  }
+  dat_buf: [1024] u8;
+  dat_path := fs_join(tmp_dir, "dht.dat", dat_buf[..]);
+  saved_ok := bt_dht_save_file(swarm[4..<5], dat_path);
+  reloaded: [1] BtDhtRuntime;
+  open_rel := bt_dht_open(reloaded[..], 0, true);
+  load_ok := open_rel && saved_ok && bt_dht_load_file(reloaded[..], dat_path);
+  reloaded_cnt := bt_dht_table_count(reloaded[0].table[..]);
+  bt_dht_close(reloaded[..]);
+  _ = fs_remove(tmp_dir);
+  if !load_ok || reloaded_cnt < 1 {
+    print("FAIL: dht.dat save/load failed (load_ok=%, count=%)\n", load_ok, reloaded_cnt);
+    for k: 0..<5 { bt_dht_close(swarm[k..<k + 1]); }
+    return false;
+  }
+  print("  dht.dat persistence ok: reloaded % verified nodes\n", reloaded_cnt);
+
+  // 3. BEP 52 truncated btmh[0..<20] announce_peer + get_peers across the 5-node swarm:
+  // Live PirateFace mtp.safetensors btmh: 70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b
+  btmh32: [32] u8;
+  _ = cb_unhex("70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b", btmh32[..]);
+  ih20: [20] u8;
+  _ = bt_dht_target_from_btmh(btmh32[..], ih20[..]);
+
+  // Node 1 announces explicit TCP port 51413; Node 2 announces with implied_port = true (its UDP port!):
+  no_seeds: [1] UdpEndpoint;
+  acks1 := bt_dht_announce_with_peers(swarm[1..<2], swarm[..], ih20[..], 51413, false, no_seeds[0..<0], 1500, 250);
+  acks2 := bt_dht_announce_with_peers(swarm[2..<3], swarm[..], ih20[..], 6881, true, no_seeds[0..<0], 1500, 250);
+  if acks1 < 1 || acks2 < 1 {
+    print("FAIL: announce_peer failed (acks1=%, acks2=%)\n", acks1, acks2);
+    for k: 0..<5 { bt_dht_close(swarm[k..<k + 1]); }
+    return false;
+  }
+
+  // Node 4 resolves peers for `ih20` via iterative get_peers:
+  cands: [BT_DHT_SHORTLIST_CAP] BtDhtCand;
+  found_peers: [16] BtDhtPeer;
+  empty_pk: [1] u8;
+  gp := bt_dht_iterative_lookup(
+    swarm[4..<5],
+    swarm[..],
+    BT_KRPC_Q_GET_PEERS,
+    ih20[..],
+    empty_pk[0..<0],
+    "",
+    no_seeds[0..<0],
+    1500,
+    250,
+    cands[..],
+    found_peers[..]
+  );
+  saw_51413 := false;
+  saw_implied := false;
+  for p_i: 0..<gp.peer_count {
+    if found_peers[p_i].port == 51413 { saw_51413 = true; }
+    if found_peers[p_i].port == swarm[2].port { saw_implied = true; }
+  }
+  if !saw_51413 || !saw_implied {
+    print("FAIL: get_peers missed announced peers (count=%, saw_51413=%, saw_implied=%)\n",
+          gp.peer_count, saw_51413, saw_implied);
+    for k: 0..<5 { bt_dht_close(swarm[k..<k + 1]); }
+    return false;
+  }
+  print("  get_peers + announce_peer (explicit + implied_port=1) ok: % peers discovered\n", gp.peer_count);
+
+  // 4. Signed BEP 44 `pf keep` publish -> merge publish (CAS) -> resolve round-trip:
+  e1 := bt_keep_make_v2_entry(
+    "70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b",
+    "mtp.safetensors",
+    635801416,
+    1,
+    1796430000
+  );
+  seq_out: [1] int;
+  stored1 := bt_dht_keep_publish_ex(
+    swarm[1..<2],
+    swarm[..],
+    "https://huggingface.co/thinkingmachines/Inkling-2-Mini/",
+    e1,
+    no_seeds[0..<0],
+    2000,
+    250,
+    seq_out[..]
+  );
+  if stored1 < 1 || seq_out[0] != 1 {
+    print("FAIL: initial pf keep publish failed (stored=%, seq=%)\n", stored1, seq_out[0]);
+    for k: 0..<5 { bt_dht_close(swarm[k..<k + 1]); }
+    return false;
+  }
+
+  e2 := bt_keep_make_v2_entry(
+    "eb63bf06d424d016388f09d16c6ea980d5129351000000000000000000000002",
+    "Inkling-2-Mini-Q4_K_M.gguf",
+    17630000000,
+    1,
+    1796430500
+  );
+  stored2 := bt_dht_keep_publish_ex(
+    swarm[2..<3],
+    swarm[..],
+    "thinkingmachines/inkling-2-mini",
+    e2,
+    no_seeds[0..<0],
+    2000,
+    250,
+    seq_out[..]
+  );
+  if stored2 < 1 || seq_out[0] != 2 {
+    print("FAIL: merged CAS pf keep publish failed (stored=%, seq=%)\n", stored2, seq_out[0]);
+    for k: 0..<5 { bt_dht_close(swarm[k..<k + 1]); }
+    return false;
+  }
+
+  resolved: [8] BtKeepEntry;
+  res_seq: [1] int;
+  rcnt := bt_dht_keep_resolve_ex(
+    swarm[3..<4],
+    swarm[..],
+    "thinkingmachines/Inkling-2-Mini",
+    no_seeds[0..<0],
+    2000,
+    250,
+    resolved[..],
+    res_seq[..]
+  );
+  mag_buf: [512] u8;
+  mlen := ifx rcnt > 0 then bt_keep_format_magnet(resolved[0], mag_buf[..]) else -1;
+  if rcnt != 2 || res_seq[0] != 2 || mlen <= 0 {
+    print("FAIL: pf keep resolve mismatch (rcnt=%, seq=%, mlen=%)\n", rcnt, res_seq[0], mlen);
+    for k: 0..<5 { bt_dht_close(swarm[k..<k + 1]); }
+    return false;
+  }
+  print("  pf keep BEP 44 put->merge(cas=1)->get ok: seq=%, entries=%, top_magnet=%\n",
+        res_seq[0], rcnt, cast(string) mag_buf[0..<mlen]);
+
+  for k: 0..<5 { bt_dht_close(swarm[k..<k + 1]); }
+  return true;
+}
+
+check_public_mainline_dht :: () -> bool {
+  print("=== [2/2] Live Public Mainline DHT Probe (<= 8s bounded timeout) ===\n");
+  t0 := cxsock_now_ms();
+  eps: [12] UdpEndpoint;
+  n_eps := bt_dht_resolve_public_bootstraps(eps[..]);
+  if n_eps < 1 {
+    print("FAIL: could not resolve any public Mainline DHT bootstrap router\n");
+    return false;
+  }
+  print("  resolved % public bootstrap IPv4 endpoints (first=%.%.%.%:%)\n",
+        n_eps, eps[0].addr[0], eps[0].addr[1], eps[0].addr[2], eps[0].addr[3], eps[0].port);
+
+  rt: [1] BtDhtRuntime;
+  // Note: enforce_bep42 = false for bootstrap discovery since many legacy Mainline routers
+  // (router.bittorrent.com / router.utorrent.com) use pre-BEP 42 long-lived node IDs, while
+  // we also count how many discovered public nodes satisfy strict BEP 42!
+  if !bt_dht_open(rt[..], 0, false) {
+    print("FAIL: could not bind WAN UDP socket for Mainline DHT probe\n");
+    return false;
+  }
+
+  no_pump: [1] BtDhtRuntime;
+  cands: [BT_DHT_SHORTLIST_CAP] BtDhtCand;
+  peers: [BT_DHT_MAX_MSG_PEERS] BtDhtPeer;
+
+  // Probe live PirateFace mtp.safetensors BEP 52 truncated btmh[0..<20] via iterative `get_peers`:
+  btmh32: [32] u8;
+  _ = cb_unhex("70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b", btmh32[..]);
+  ih20: [20] u8;
+  _ = bt_dht_target_from_btmh(btmh32[..], ih20[..]);
+
+  empty_pk: [1] u8;
+  lk := bt_dht_iterative_lookup(
+    rt[..],
+    no_pump[0..<0],
+    BT_KRPC_Q_GET_PEERS,
+    ih20[..],
+    empty_pk[0..<0],
+    "",
+    eps[0..<n_eps],
+    6000,
+    900,
+    cands[..],
+    peers[..]
+  );
+
+  elapsed := cxsock_now_ms() - t0;
+  tbl_nodes := bt_dht_table_count(rt[0].table[..]);
+  bep42_valid_cnt := 0;
+  for i: 0..<lk.closest_count {
+    if cands[i].responded && bt_dht_id_valid_bep42(cands[i].node.id[..], cands[i].node.family, cands[i].node.ip[..]) {
+      bep42_valid_cnt += 1;
+    }
+  }
+  bt_dht_close(rt[..]);
+
+  print("  live Mainline DHT exchange complete in % ms: responded_nodes=%, table_nodes=%, shortlist=%, bep42_valid_responders=%, peers=%\n",
+        elapsed, lk.responded_nodes, tbl_nodes, lk.closest_count, bep42_valid_cnt, lk.peer_count);
+
+  if lk.responded_nodes < 1 || tbl_nodes < 1 || elapsed > 10000 {
+    print("FAIL: live Mainline DHT probe did not complete cleanly within 10s\n");
+    return false;
+  }
+  return true;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  if !check_local_swarm() { return 1; }
+  if !check_public_mainline_dht() { return 1; }
+  print("PASS: dht_p5_check (local 5-node swarm + BEP 44 pf keep + live Mainline DHT)\n");
+  return 0;
+}

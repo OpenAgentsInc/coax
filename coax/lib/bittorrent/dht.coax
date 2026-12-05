@@ -1,0 +1,1695 @@
+// Mainline BitTorrent Kademlia DHT runtime (BEP 5 / BEP 32 / BEP 42 / BEP 44 / BEP 52):
+// - KRPC bencode query/response/error codec (`ping`, `find_node`, `get_peers`,
+//   `announce_peer`, and BEP 44 `get` / `put`)
+// - Non-blocking dual-role UDP responder & iterative alpha = 3 lookup engine
+//   over `udp_wan.coax` (`cxudp2_*`)
+// - Public bootstrap resolution (`router.bittorrent.com:6881`,
+//   `dht.transmissionbt.com:6881`, `router.utorrent.com:6881`) and local swarm bootstrap
+// - Serverless `pf keep` resolve & publish round-trip + durable `0600` `dht.dat` persistence
+#load "dht_policy.coax";
+#load "dht_keep.coax";
+#load "../net/udp_wan.coax";
+#load "../sys/fs.coax";
+#load "../crypto/rand_foreign.coax";
+
+BT_DHT_ALPHA :: 3;
+BT_DHT_SHORTLIST_CAP :: 64;
+BT_DHT_MAX_MSG_NODES :: 32;
+BT_DHT_MAX_MSG_PEERS :: 32;
+BT_DHT_MAX_TXID :: 16;
+BT_DHT_MAX_TOKEN :: 64;
+BT_DHT_STORE_SWARMS :: 16;
+BT_DHT_STORE_PEERS_PER_SWARM :: 16;
+BT_DHT_STORE_MUTABLE :: 16;
+
+BT_KRPC_NONE :: 0;
+BT_KRPC_QUERY :: 1;
+BT_KRPC_RESPONSE :: 2;
+BT_KRPC_ERROR :: 3;
+
+BT_KRPC_Q_NONE :: 0;
+BT_KRPC_Q_PING :: 1;
+BT_KRPC_Q_FIND_NODE :: 2;
+BT_KRPC_Q_GET_PEERS :: 3;
+BT_KRPC_Q_ANNOUNCE_PEER :: 4;
+BT_KRPC_Q_GET :: 5;
+BT_KRPC_Q_PUT :: 6;
+
+BT_DHT_PUBLIC_HOSTS :: [3] string.[
+  "router.bittorrent.com",
+  "dht.transmissionbt.com",
+  "router.utorrent.com"
+];
+BT_DHT_PUBLIC_PORT :: 6881;
+
+BtKrpcMsg :: struct {
+  kind: int;
+  q_method: int;
+  txid: [BT_DHT_MAX_TXID] u8;
+  txid_len: int;
+  has_sender_id: bool;
+  sender_id: [BT_DHT_ID_BYTES] u8;
+  has_target: bool;
+  target: [BT_DHT_ID_BYTES] u8;
+  port: int;
+  implied_port: int;
+  token: [BT_DHT_MAX_TOKEN] u8;
+  token_len: int;
+  external_ip: BtDhtPeer;
+  nodes: [BT_DHT_MAX_MSG_NODES] BtDhtNode;
+  node_count: int;
+  peers: [BT_DHT_MAX_MSG_PEERS] BtDhtPeer;
+  peer_count: int;
+  // BEP 44 fields:
+  has_k: bool;
+  k: [32] u8;
+  salt: [BT_KEEP_MAX_SALT] u8;
+  salt_len: int;
+  has_seq: bool;
+  seq: int;
+  has_cas: bool;
+  cas: int;
+  has_sig: bool;
+  sig: [64] u8;
+  has_v: bool;
+  v_benc: [BT_KEEP_MAX_VALUE] u8;
+  v_benc_len: int;
+  v_str: [BT_KEEP_MAX_VALUE] u8;
+  v_str_len: int;
+  v_is_str: bool;
+  // Error fields:
+  err_code: int;
+  err_msg: [128] u8;
+  err_msg_len: int;
+  ok: bool;
+}
+
+BtDhtSwarmSlot :: struct {
+  used: bool;
+  infohash: [BT_DHT_ID_BYTES] u8;
+  peers: [BT_DHT_STORE_PEERS_PER_SWARM] BtDhtPeer;
+  count: int;
+}
+
+BtDhtMutableSlot :: struct {
+  used: bool;
+  target: [BT_DHT_ID_BYTES] u8;
+  k: [32] u8;
+  salt: [BT_KEEP_MAX_SALT] u8;
+  salt_len: int;
+  seq: int;
+  sig: [64] u8;
+  v_benc: [BT_KEEP_MAX_VALUE] u8;
+  v_benc_len: int;
+}
+
+BtDhtCand :: struct {
+  node: BtDhtNode;
+  queried: bool;
+  responded: bool;
+  failed: bool;
+  sent_ms: int;
+  txid: [4] u8;
+  token: [BT_DHT_MAX_TOKEN] u8;
+  token_len: int;
+}
+
+BtDhtRuntime :: struct {
+  udp4: int;
+  port: int;
+  next_tx: u32;
+  token_secret: [32] u8;
+  table: [1] BtDhtTable;
+  swarms: [BT_DHT_STORE_SWARMS] BtDhtSwarmSlot;
+  mutables: [BT_DHT_STORE_MUTABLE] BtDhtMutableSlot;
+  queries_rx: int;
+  responses_rx: int;
+  ok: bool;
+}
+
+BtDhtLookupResult :: struct {
+  responded_nodes: int;
+  closest_count: int;
+  peer_count: int;
+  has_mutable: bool;
+  mutable_seq: int;
+  mutable_json: [BT_KEEP_MAX_VALUE] u8;
+  mutable_json_len: int;
+}
+
+// ---- BEP 52 Truncated Infohash Helper ----
+
+// BEP 52 Section "DHT": v2 infohashes are announced/queried on the 160-bit DHT
+// using the first 20 bytes of SHA-256(info) (`btmh[0..<20]`).
+bt_dht_target_from_btmh :: (btmh32: [] const u8, out20: [] u8) -> bool {
+  if btmh32.count < 32 || out20.count < 20 { return false; }
+  for i: 0..<20 { out20[i] = btmh32[i]; }
+  return true;
+}
+
+// ---- Pre-encoded Bencode Value Writer Helper (for BEP 44 `v`) ----
+
+bt_be_write_preencoded :: (w: [] BtBeWriter, out: [] u8, benc: [] const u8) -> bool {
+  if !bt_be_writer_can_value(w) || benc.count < 2 || benc.count > BT_KEEP_MAX_VALUE {
+    return bt_be_writer_fail(w);
+  }
+  tmp: [BT_KEEP_MAX_VALUE] u8;
+  for i: 0..<benc.count { tmp[i] = benc[i]; }
+  if !bt_be_validate(tmp[0..<benc.count], false) {
+    return bt_be_writer_fail(w);
+  }
+  if out.count - w[0].pos < benc.count {
+    return bt_be_writer_fail(w);
+  }
+  for i: 0..<benc.count { out[w[0].pos + i] = benc[i]; }
+  w[0].pos += benc.count;
+  bt_be_writer_finish_scalar(w);
+  return true;
+}
+
+// ---- KRPC Wire Encoders ----
+
+bt_krpc_finish_envelope :: (w: [] BtBeWriter, out: [] u8, txid: string, y_val: string) -> int {
+  if txid.count < 1 || txid.count > BT_DHT_MAX_TXID { return -1; }
+  if !bt_be_write_key(w, out, "t") { return -1; }
+  if !bt_be_write_bytes(w, out, txid) { return -1; }
+  if !bt_be_write_key(w, out, "y") { return -1; }
+  if !bt_be_write_bytes(w, out, y_val) { return -1; }
+  if !bt_be_end(w, out) { return -1; }
+  return bt_be_writer_finish(w);
+}
+
+bt_krpc_encode_ping :: (txid: string, self_id20: [] const u8, out: [] u8) -> int {
+  if self_id20.count != BT_DHT_ID_BYTES { return -1; }
+  id_copy: [20] u8;
+  for i: 0..<20 { id_copy[i] = self_id20[i]; }
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "a") { return -1; }
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "id") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) id_copy[..]) { return -1; }
+  if !bt_be_end(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "q") { return -1; }
+  if !bt_be_write_bytes(w[..], out, "ping") { return -1; }
+  return bt_krpc_finish_envelope(w[..], out, txid, "q");
+}
+
+bt_krpc_encode_find_node :: (
+  txid: string,
+  self_id20: [] const u8,
+  target20: [] const u8,
+  want_both: bool,
+  out: [] u8
+) -> int {
+  if self_id20.count != BT_DHT_ID_BYTES || target20.count != BT_DHT_ID_BYTES { return -1; }
+  id_c: [20] u8; tgt_c: [20] u8;
+  for i: 0..<20 { id_c[i] = self_id20[i]; tgt_c[i] = target20[i]; }
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "a") { return -1; }
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "id") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) id_c[..]) { return -1; }
+  if !bt_be_write_key(w[..], out, "target") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) tgt_c[..]) { return -1; }
+  if want_both {
+    if !bt_be_write_key(w[..], out, "want") { return -1; }
+    if !bt_be_begin_list(w[..], out) { return -1; }
+    if !bt_be_write_bytes(w[..], out, "n4") { return -1; }
+    if !bt_be_write_bytes(w[..], out, "n6") { return -1; }
+    if !bt_be_end(w[..], out) { return -1; }
+  }
+  if !bt_be_end(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "q") { return -1; }
+  if !bt_be_write_bytes(w[..], out, "find_node") { return -1; }
+  return bt_krpc_finish_envelope(w[..], out, txid, "q");
+}
+
+bt_krpc_encode_get_peers :: (
+  txid: string,
+  self_id20: [] const u8,
+  infohash20: [] const u8,
+  want_both: bool,
+  out: [] u8
+) -> int {
+  if self_id20.count != BT_DHT_ID_BYTES || infohash20.count != BT_DHT_ID_BYTES { return -1; }
+  id_c: [20] u8; ih_c: [20] u8;
+  for i: 0..<20 { id_c[i] = self_id20[i]; ih_c[i] = infohash20[i]; }
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "a") { return -1; }
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "id") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) id_c[..]) { return -1; }
+  if !bt_be_write_key(w[..], out, "info_hash") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) ih_c[..]) { return -1; }
+  if want_both {
+    if !bt_be_write_key(w[..], out, "want") { return -1; }
+    if !bt_be_begin_list(w[..], out) { return -1; }
+    if !bt_be_write_bytes(w[..], out, "n4") { return -1; }
+    if !bt_be_write_bytes(w[..], out, "n6") { return -1; }
+    if !bt_be_end(w[..], out) { return -1; }
+  }
+  if !bt_be_end(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "q") { return -1; }
+  if !bt_be_write_bytes(w[..], out, "get_peers") { return -1; }
+  return bt_krpc_finish_envelope(w[..], out, txid, "q");
+}
+
+bt_krpc_encode_announce_peer :: (
+  txid: string,
+  self_id20: [] const u8,
+  infohash20: [] const u8,
+  port: int,
+  implied_port: bool,
+  token: [] const u8,
+  out: [] u8
+) -> int {
+  if self_id20.count != BT_DHT_ID_BYTES || infohash20.count != BT_DHT_ID_BYTES { return -1; }
+  if !bt_dht_port_ok(port) || token.count < 1 || token.count > BT_DHT_MAX_TOKEN { return -1; }
+  id_c: [20] u8; ih_c: [20] u8; tok_c: [BT_DHT_MAX_TOKEN] u8;
+  for i: 0..<20 { id_c[i] = self_id20[i]; ih_c[i] = infohash20[i]; }
+  for i: 0..<token.count { tok_c[i] = token[i]; }
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "a") { return -1; }
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "id") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) id_c[..]) { return -1; }
+  if !bt_be_write_key(w[..], out, "implied_port") { return -1; }
+  if !bt_be_write_int(w[..], out, ifx implied_port then 1 else 0) { return -1; }
+  if !bt_be_write_key(w[..], out, "info_hash") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) ih_c[..]) { return -1; }
+  if !bt_be_write_key(w[..], out, "port") { return -1; }
+  if !bt_be_write_int(w[..], out, port) { return -1; }
+  if !bt_be_write_key(w[..], out, "token") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) tok_c[0..<token.count]) { return -1; }
+  if !bt_be_end(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "q") { return -1; }
+  if !bt_be_write_bytes(w[..], out, "announce_peer") { return -1; }
+  return bt_krpc_finish_envelope(w[..], out, txid, "q");
+}
+
+bt_krpc_encode_get :: (
+  txid: string,
+  self_id20: [] const u8,
+  target20: [] const u8,
+  min_seq: int,
+  out: [] u8
+) -> int {
+  if self_id20.count != BT_DHT_ID_BYTES || target20.count != BT_DHT_ID_BYTES { return -1; }
+  id_c: [20] u8; tgt_c: [20] u8;
+  for i: 0..<20 { id_c[i] = self_id20[i]; tgt_c[i] = target20[i]; }
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "a") { return -1; }
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "id") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) id_c[..]) { return -1; }
+  if min_seq >= 0 {
+    if !bt_be_write_key(w[..], out, "seq") { return -1; }
+    if !bt_be_write_int(w[..], out, min_seq) { return -1; }
+  }
+  if !bt_be_write_key(w[..], out, "target") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) tgt_c[..]) { return -1; }
+  if !bt_be_end(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "q") { return -1; }
+  if !bt_be_write_bytes(w[..], out, "get") { return -1; }
+  return bt_krpc_finish_envelope(w[..], out, txid, "q");
+}
+
+bt_krpc_encode_put :: (
+  txid: string,
+  self_id20: [] const u8,
+  token: [] const u8,
+  pk32: [] const u8,
+  salt: string,
+  seq: int,
+  has_cas: bool,
+  cas_seq: int,
+  sig64: [] const u8,
+  bencoded_val: [] const u8,
+  out: [] u8
+) -> int {
+  if self_id20.count != BT_DHT_ID_BYTES || pk32.count != 32 || sig64.count != 64 { return -1; }
+  if token.count < 1 || token.count > BT_DHT_MAX_TOKEN || salt.count > BT_KEEP_MAX_SALT || seq < 0 { return -1; }
+  if has_cas && cas_seq < 0 { return -1; }
+  id_c: [20] u8; pk_c: [32] u8; sig_c: [64] u8; tok_c: [BT_DHT_MAX_TOKEN] u8;
+  for i: 0..<20 { id_c[i] = self_id20[i]; }
+  for i: 0..<32 { pk_c[i] = pk32[i]; }
+  for i: 0..<64 { sig_c[i] = sig64[i]; }
+  for i: 0..<token.count { tok_c[i] = token[i]; }
+
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "a") { return -1; }
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if has_cas {
+    if !bt_be_write_key(w[..], out, "cas") { return -1; }
+    if !bt_be_write_int(w[..], out, cas_seq) { return -1; }
+  }
+  if !bt_be_write_key(w[..], out, "id") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) id_c[..]) { return -1; }
+  if !bt_be_write_key(w[..], out, "k") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) pk_c[..]) { return -1; }
+  if salt.count > 0 {
+    if !bt_be_write_key(w[..], out, "salt") { return -1; }
+    if !bt_be_write_bytes(w[..], out, salt) { return -1; }
+  }
+  if !bt_be_write_key(w[..], out, "seq") { return -1; }
+  if !bt_be_write_int(w[..], out, seq) { return -1; }
+  if !bt_be_write_key(w[..], out, "sig") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) sig_c[..]) { return -1; }
+  if !bt_be_write_key(w[..], out, "token") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) tok_c[0..<token.count]) { return -1; }
+  if !bt_be_write_key(w[..], out, "v") { return -1; }
+  if !bt_be_write_preencoded(w[..], out, bencoded_val) { return -1; }
+  if !bt_be_end(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "q") { return -1; }
+  if !bt_be_write_bytes(w[..], out, "put") { return -1; }
+  return bt_krpc_finish_envelope(w[..], out, txid, "q");
+}
+
+bt_krpc_encode_pong :: (
+  txid: string,
+  self_id20: [] const u8,
+  ext_peer: BtDhtPeer,
+  out: [] u8
+) -> int {
+  if self_id20.count != BT_DHT_ID_BYTES { return -1; }
+  id_c: [20] u8;
+  for i: 0..<20 { id_c[i] = self_id20[i]; }
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if ext_peer.ok {
+    ip_c: [18] u8;
+    pn := bt_dht_pack_peer(ext_peer.family, ext_peer.ip[..], ext_peer.port, ip_c[..]);
+    if pn > 0 {
+      if !bt_be_write_key(w[..], out, "ip") { return -1; }
+      if !bt_be_write_bytes(w[..], out, cast(string) ip_c[0..<pn]) { return -1; }
+    }
+  }
+  if !bt_be_write_key(w[..], out, "r") { return -1; }
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "id") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) id_c[..]) { return -1; }
+  if !bt_be_end(w[..], out) { return -1; }
+  return bt_krpc_finish_envelope(w[..], out, txid, "r");
+}
+
+bt_krpc_encode_lookup_reply :: (
+  txid: string,
+  self_id20: [] const u8,
+  nodes4: [] const BtDhtNode,
+  nodes6: [] const BtDhtNode,
+  token: [] const u8,
+  peers: [] const BtDhtPeer,
+  out: [] u8
+) -> int {
+  if self_id20.count != BT_DHT_ID_BYTES { return -1; }
+  id_c: [20] u8;
+  for i: 0..<20 { id_c[i] = self_id20[i]; }
+
+  n4_blob: [BT_DHT_K * BT_DHT_COMPACT_NODE4] u8;
+  n4_off := 0;
+  for i: 0..<nodes4.count {
+    if n4_off + BT_DHT_COMPACT_NODE4 <= n4_blob.count {
+      n := bt_dht_pack_node(nodes4[i], n4_blob[n4_off..<n4_blob.count]);
+      if n > 0 { n4_off += n; }
+    }
+  }
+  n6_blob: [BT_DHT_K * BT_DHT_COMPACT_NODE6] u8;
+  n6_off := 0;
+  for i: 0..<nodes6.count {
+    if n6_off + BT_DHT_COMPACT_NODE6 <= n6_blob.count {
+      n := bt_dht_pack_node(nodes6[i], n6_blob[n6_off..<n6_blob.count]);
+      if n > 0 { n6_off += n; }
+    }
+  }
+
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "r") { return -1; }
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "id") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) id_c[..]) { return -1; }
+  if n4_off > 0 || (n6_off == 0 && peers.count == 0) {
+    if !bt_be_write_key(w[..], out, "nodes") { return -1; }
+    if !bt_be_write_bytes(w[..], out, cast(string) n4_blob[0..<n4_off]) { return -1; }
+  }
+  if n6_off > 0 {
+    if !bt_be_write_key(w[..], out, "nodes6") { return -1; }
+    if !bt_be_write_bytes(w[..], out, cast(string) n6_blob[0..<n6_off]) { return -1; }
+  }
+  if token.count > 0 {
+    tok_c: [BT_DHT_MAX_TOKEN] u8;
+    for i: 0..<token.count { tok_c[i] = token[i]; }
+    if !bt_be_write_key(w[..], out, "token") { return -1; }
+    if !bt_be_write_bytes(w[..], out, cast(string) tok_c[0..<token.count]) { return -1; }
+  }
+  if peers.count > 0 {
+    if !bt_be_write_key(w[..], out, "values") { return -1; }
+    if !bt_be_begin_list(w[..], out) { return -1; }
+    p_c: [18] u8;
+    for i: 0..<peers.count {
+      pn := bt_dht_pack_peer(peers[i].family, peers[i].ip[..], peers[i].port, p_c[..]);
+      if pn > 0 {
+        if !bt_be_write_bytes(w[..], out, cast(string) p_c[0..<pn]) { return -1; }
+      }
+    }
+    if !bt_be_end(w[..], out) { return -1; }
+  }
+  if !bt_be_end(w[..], out) { return -1; }
+  return bt_krpc_finish_envelope(w[..], out, txid, "r");
+}
+
+bt_krpc_encode_get_reply :: (
+  txid: string,
+  self_id20: [] const u8,
+  token: [] const u8,
+  nodes4: [] const BtDhtNode,
+  nodes6: [] const BtDhtNode,
+  has_item: bool,
+  pk32: [] const u8,
+  seq: int,
+  sig64: [] const u8,
+  bencoded_val: [] const u8,
+  out: [] u8
+) -> int {
+  if self_id20.count != BT_DHT_ID_BYTES || token.count < 1 || token.count > BT_DHT_MAX_TOKEN {
+    return -1;
+  }
+  id_c: [20] u8; tok_c: [BT_DHT_MAX_TOKEN] u8;
+  for i: 0..<20 { id_c[i] = self_id20[i]; }
+  for i: 0..<token.count { tok_c[i] = token[i]; }
+
+  n4_blob: [BT_DHT_K * BT_DHT_COMPACT_NODE4] u8;
+  n4_off := 0;
+  for i: 0..<nodes4.count {
+    if n4_off + BT_DHT_COMPACT_NODE4 <= n4_blob.count {
+      n := bt_dht_pack_node(nodes4[i], n4_blob[n4_off..<n4_blob.count]);
+      if n > 0 { n4_off += n; }
+    }
+  }
+  n6_blob: [BT_DHT_K * BT_DHT_COMPACT_NODE6] u8;
+  n6_off := 0;
+  for i: 0..<nodes6.count {
+    if n6_off + BT_DHT_COMPACT_NODE6 <= n6_blob.count {
+      n := bt_dht_pack_node(nodes6[i], n6_blob[n6_off..<n6_blob.count]);
+      if n > 0 { n6_off += n; }
+    }
+  }
+
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "r") { return -1; }
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "id") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) id_c[..]) { return -1; }
+  if has_item {
+    if pk32.count != 32 || sig64.count != 64 { return -1; }
+    pk_c: [32] u8;
+    for i: 0..<32 { pk_c[i] = pk32[i]; }
+    if !bt_be_write_key(w[..], out, "k") { return -1; }
+    if !bt_be_write_bytes(w[..], out, cast(string) pk_c[..]) { return -1; }
+  }
+  if n4_off > 0 || (!has_item && n6_off == 0) {
+    if !bt_be_write_key(w[..], out, "nodes") { return -1; }
+    if !bt_be_write_bytes(w[..], out, cast(string) n4_blob[0..<n4_off]) { return -1; }
+  }
+  if n6_off > 0 {
+    if !bt_be_write_key(w[..], out, "nodes6") { return -1; }
+    if !bt_be_write_bytes(w[..], out, cast(string) n6_blob[0..<n6_off]) { return -1; }
+  }
+  if has_item {
+    sig_c: [64] u8;
+    for i: 0..<64 { sig_c[i] = sig64[i]; }
+    if !bt_be_write_key(w[..], out, "seq") { return -1; }
+    if !bt_be_write_int(w[..], out, seq) { return -1; }
+    if !bt_be_write_key(w[..], out, "sig") { return -1; }
+    if !bt_be_write_bytes(w[..], out, cast(string) sig_c[..]) { return -1; }
+  }
+  if !bt_be_write_key(w[..], out, "token") { return -1; }
+  if !bt_be_write_bytes(w[..], out, cast(string) tok_c[0..<token.count]) { return -1; }
+  if has_item {
+    if !bt_be_write_key(w[..], out, "v") { return -1; }
+    if !bt_be_write_preencoded(w[..], out, bencoded_val) { return -1; }
+  }
+  if !bt_be_end(w[..], out) { return -1; }
+  return bt_krpc_finish_envelope(w[..], out, txid, "r");
+}
+
+bt_krpc_encode_error :: (txid: string, code: int, message: string, out: [] u8) -> int {
+  w: [1] BtBeWriter;
+  if !bt_be_begin_dict(w[..], out) { return -1; }
+  if !bt_be_write_key(w[..], out, "e") { return -1; }
+  if !bt_be_begin_list(w[..], out) { return -1; }
+  if !bt_be_write_int(w[..], out, code) { return -1; }
+  if !bt_be_write_bytes(w[..], out, message) { return -1; }
+  if !bt_be_end(w[..], out) { return -1; }
+  return bt_krpc_finish_envelope(w[..], out, txid, "e");
+}
+
+// ---- Universal KRPC Wire Decoder ----
+
+bt_krpc_extract_v :: (pkt: [] u8, d_start: int, d_end: int, m: [] BtKrpcMsg) {
+  v_sp := bt_be_dict_find(pkt, d_start, d_end, "v");
+  if !v_sp.ok { return; }
+  raw_len := v_sp.end - v_sp.start;
+  if raw_len < 2 || raw_len > BT_KEEP_MAX_VALUE { return; }
+  for i: 0..<raw_len { m[0].v_benc[i] = pkt[v_sp.start + i]; }
+  m[0].v_benc_len = raw_len;
+  m[0].has_v = true;
+  if v_sp.kind == BT_BE_BYTES && v_sp.int_val <= BT_KEEP_MAX_VALUE {
+    for i: 0..<v_sp.int_val { m[0].v_str[i] = pkt[v_sp.payload_start + i]; }
+    m[0].v_str_len = v_sp.int_val;
+    m[0].v_is_str = true;
+  }
+}
+
+bt_krpc_decode :: (pkt: [] u8) -> BtKrpcMsg {
+  m: [1] BtKrpcMsg;
+  root := bt_be_parse(pkt, false);
+  if root.kind != BT_BE_DICT { return BtKrpcMsg.{}; }
+
+  t_sp := bt_be_dict_find(pkt, root.start, root.end, "t");
+  if t_sp.kind != BT_BE_BYTES || t_sp.int_val < 1 || t_sp.int_val > BT_DHT_MAX_TXID {
+    return BtKrpcMsg.{};
+  }
+  for i: 0..<t_sp.int_val { m[0].txid[i] = pkt[t_sp.payload_start + i]; }
+  m[0].txid_len = t_sp.int_val;
+
+  y_sp := bt_be_dict_find(pkt, root.start, root.end, "y");
+  if y_sp.kind != BT_BE_BYTES || y_sp.int_val != 1 { return BtKrpcMsg.{}; }
+  y_ch := pkt[y_sp.payload_start];
+
+  ip_sp := bt_be_dict_find(pkt, root.start, root.end, "ip");
+  if ip_sp.kind == BT_BE_BYTES {
+    m[0].external_ip = bt_dht_unpack_peer(pkt[ip_sp.payload_start..<ip_sp.payload_end]);
+  }
+
+  if y_ch == 'q' {
+    q_sp := bt_be_dict_find(pkt, root.start, root.end, "q");
+    a_sp := bt_be_dict_find(pkt, root.start, root.end, "a");
+    if q_sp.kind != BT_BE_BYTES || a_sp.kind != BT_BE_DICT { return BtKrpcMsg.{}; }
+    q_name := cast(string) pkt[q_sp.payload_start..<q_sp.payload_end];
+    id_sp := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "id");
+    if id_sp.kind != BT_BE_BYTES || id_sp.int_val != BT_DHT_ID_BYTES { return BtKrpcMsg.{}; }
+    for i: 0..<20 { m[0].sender_id[i] = pkt[id_sp.payload_start + i]; }
+    m[0].has_sender_id = true;
+    m[0].kind = BT_KRPC_QUERY;
+
+    if q_name == "ping" {
+      m[0].q_method = BT_KRPC_Q_PING;
+    } else if q_name == "find_node" {
+      tgt := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "target");
+      if tgt.kind != BT_BE_BYTES || tgt.int_val != 20 { return BtKrpcMsg.{}; }
+      for i: 0..<20 { m[0].target[i] = pkt[tgt.payload_start + i]; }
+      m[0].has_target = true;
+      m[0].q_method = BT_KRPC_Q_FIND_NODE;
+    } else if q_name == "get_peers" {
+      ih := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "info_hash");
+      if ih.kind != BT_BE_BYTES || ih.int_val != 20 { return BtKrpcMsg.{}; }
+      for i: 0..<20 { m[0].target[i] = pkt[ih.payload_start + i]; }
+      m[0].has_target = true;
+      m[0].q_method = BT_KRPC_Q_GET_PEERS;
+    } else if q_name == "announce_peer" {
+      ih := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "info_hash");
+      tok := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "token");
+      prt := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "port");
+      if ih.kind != BT_BE_BYTES || ih.int_val != 20 { return BtKrpcMsg.{}; }
+      if tok.kind != BT_BE_BYTES || tok.int_val < 1 || tok.int_val > BT_DHT_MAX_TOKEN { return BtKrpcMsg.{}; }
+      for i: 0..<20 { m[0].target[i] = pkt[ih.payload_start + i]; }
+      m[0].has_target = true;
+      for i: 0..<tok.int_val { m[0].token[i] = pkt[tok.payload_start + i]; }
+      m[0].token_len = tok.int_val;
+      if prt.kind == BT_BE_INT { m[0].port = prt.int_val; }
+      imp := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "implied_port");
+      if imp.kind == BT_BE_INT && imp.int_val == 1 { m[0].implied_port = 1; }
+      m[0].q_method = BT_KRPC_Q_ANNOUNCE_PEER;
+    } else if q_name == "get" {
+      tgt := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "target");
+      if tgt.kind != BT_BE_BYTES || tgt.int_val != 20 { return BtKrpcMsg.{}; }
+      for i: 0..<20 { m[0].target[i] = pkt[tgt.payload_start + i]; }
+      m[0].has_target = true;
+      sq := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "seq");
+      if sq.kind == BT_BE_INT && sq.int_val >= 0 {
+        m[0].has_seq = true;
+        m[0].seq = sq.int_val;
+      }
+      m[0].q_method = BT_KRPC_Q_GET;
+    } else if q_name == "put" {
+      tok := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "token");
+      k_sp := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "k");
+      sq_sp := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "seq");
+      sg_sp := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "sig");
+      if tok.kind != BT_BE_BYTES || tok.int_val < 1 || tok.int_val > BT_DHT_MAX_TOKEN { return BtKrpcMsg.{}; }
+      if k_sp.kind != BT_BE_BYTES || k_sp.int_val != 32 { return BtKrpcMsg.{}; }
+      if sq_sp.kind != BT_BE_INT || sq_sp.int_val < 0 { return BtKrpcMsg.{}; }
+      if sg_sp.kind != BT_BE_BYTES || sg_sp.int_val != 64 { return BtKrpcMsg.{}; }
+      for i: 0..<tok.int_val { m[0].token[i] = pkt[tok.payload_start + i]; }
+      m[0].token_len = tok.int_val;
+      for i: 0..<32 { m[0].k[i] = pkt[k_sp.payload_start + i]; }
+      m[0].has_k = true;
+      m[0].seq = sq_sp.int_val;
+      m[0].has_seq = true;
+      for i: 0..<64 { m[0].sig[i] = pkt[sg_sp.payload_start + i]; }
+      m[0].has_sig = true;
+      salt_sp := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "salt");
+      if salt_sp.ok {
+        if salt_sp.kind != BT_BE_BYTES || salt_sp.int_val > BT_KEEP_MAX_SALT { return BtKrpcMsg.{}; }
+        for i: 0..<salt_sp.int_val { m[0].salt[i] = pkt[salt_sp.payload_start + i]; }
+        m[0].salt_len = salt_sp.int_val;
+      }
+      cas_sp := bt_be_dict_find(pkt, a_sp.start, a_sp.end, "cas");
+      if cas_sp.ok {
+        if cas_sp.kind != BT_BE_INT { return BtKrpcMsg.{}; }
+        m[0].has_cas = true;
+        m[0].cas = cas_sp.int_val;
+      }
+      bt_krpc_extract_v(pkt, a_sp.start, a_sp.end, m[..]);
+      if !m[0].has_v { return BtKrpcMsg.{}; }
+      m[0].q_method = BT_KRPC_Q_PUT;
+    } else {
+      m[0].q_method = BT_KRPC_Q_NONE;
+    }
+    m[0].ok = true;
+    return m[0];
+  }
+
+  if y_ch == 'r' {
+    r_sp := bt_be_dict_find(pkt, root.start, root.end, "r");
+    if r_sp.kind != BT_BE_DICT { return BtKrpcMsg.{}; }
+    id_sp := bt_be_dict_find(pkt, r_sp.start, r_sp.end, "id");
+    if id_sp.kind != BT_BE_BYTES || id_sp.int_val != 20 { return BtKrpcMsg.{}; }
+    for i: 0..<20 { m[0].sender_id[i] = pkt[id_sp.payload_start + i]; }
+    m[0].has_sender_id = true;
+    m[0].kind = BT_KRPC_RESPONSE;
+
+    tok := bt_be_dict_find(pkt, r_sp.start, r_sp.end, "token");
+    if tok.kind == BT_BE_BYTES && tok.int_val >= 1 && tok.int_val <= BT_DHT_MAX_TOKEN {
+      for i: 0..<tok.int_val { m[0].token[i] = pkt[tok.payload_start + i]; }
+      m[0].token_len = tok.int_val;
+    }
+
+    n4_sp := bt_be_dict_find(pkt, r_sp.start, r_sp.end, "nodes");
+    if n4_sp.kind == BT_BE_BYTES && n4_sp.int_val % BT_DHT_COMPACT_NODE4 == 0 {
+      c4 := bt_dht_unpack_nodes_blob(pkt[n4_sp.payload_start..<n4_sp.payload_end], BT_DHT_IPV4, m[0].nodes[..]);
+      if c4 > 0 { m[0].node_count = c4; }
+    }
+    n6_sp := bt_be_dict_find(pkt, r_sp.start, r_sp.end, "nodes6");
+    if n6_sp.kind == BT_BE_BYTES && n6_sp.int_val % BT_DHT_COMPACT_NODE6 == 0 && m[0].node_count < BT_DHT_MAX_MSG_NODES {
+      c6 := bt_dht_unpack_nodes_blob(
+        pkt[n6_sp.payload_start..<n6_sp.payload_end],
+        BT_DHT_IPV6,
+        m[0].nodes[m[0].node_count..<BT_DHT_MAX_MSG_NODES]
+      );
+      if c6 > 0 { m[0].node_count += c6; }
+    }
+
+    vals_sp := bt_be_dict_find(pkt, r_sp.start, r_sp.end, "values");
+    if vals_sp.kind == BT_BE_LIST {
+      pos := vals_sp.payload_start;
+      while pos < vals_sp.payload_end {
+        el := bt_be_parse_at(pkt, pos, false);
+        if !el.ok { break; }
+        pos = el.end;
+        if el.kind == BT_BE_BYTES && m[0].peer_count < BT_DHT_MAX_MSG_PEERS {
+          peer := bt_dht_unpack_peer(pkt[el.payload_start..<el.payload_end]);
+          if peer.ok {
+            m[0].peers[m[0].peer_count] = peer;
+            m[0].peer_count += 1;
+          }
+        }
+      }
+    }
+
+    k_sp := bt_be_dict_find(pkt, r_sp.start, r_sp.end, "k");
+    if k_sp.kind == BT_BE_BYTES && k_sp.int_val == 32 {
+      for i: 0..<32 { m[0].k[i] = pkt[k_sp.payload_start + i]; }
+      m[0].has_k = true;
+    }
+    sq_sp := bt_be_dict_find(pkt, r_sp.start, r_sp.end, "seq");
+    if sq_sp.kind == BT_BE_INT && sq_sp.int_val >= 0 {
+      m[0].seq = sq_sp.int_val;
+      m[0].has_seq = true;
+    }
+    sg_sp := bt_be_dict_find(pkt, r_sp.start, r_sp.end, "sig");
+    if sg_sp.kind == BT_BE_BYTES && sg_sp.int_val == 64 {
+      for i: 0..<64 { m[0].sig[i] = pkt[sg_sp.payload_start + i]; }
+      m[0].has_sig = true;
+    }
+    bt_krpc_extract_v(pkt, r_sp.start, r_sp.end, m[..]);
+    m[0].ok = true;
+    return m[0];
+  }
+
+  if y_ch == 'e' {
+    e_sp := bt_be_dict_find(pkt, root.start, root.end, "e");
+    if e_sp.kind != BT_BE_LIST { return BtKrpcMsg.{}; }
+    c_sp := bt_be_parse_at(pkt, e_sp.payload_start, false);
+    if c_sp.kind != BT_BE_INT { return BtKrpcMsg.{}; }
+    m_sp := bt_be_parse_at(pkt, c_sp.end, false);
+    if m_sp.kind != BT_BE_BYTES { return BtKrpcMsg.{}; }
+    m[0].kind = BT_KRPC_ERROR;
+    m[0].err_code = c_sp.int_val;
+    take := ifx m_sp.int_val < 128 then m_sp.int_val else 128;
+    for i: 0..<take { m[0].err_msg[i] = pkt[m_sp.payload_start + i]; }
+    m[0].err_msg_len = take;
+    m[0].ok = true;
+    return m[0];
+  }
+
+  return BtKrpcMsg.{};
+}
+
+// ---- Runtime Lifecycle, Persistence, and Server Responder ----
+
+bt_dht_ep_from_peer :: (p: BtDhtPeer) -> UdpEndpoint {
+  ep: UdpEndpoint;
+  ep.family = p.family;
+  ep.addr = p.ip;
+  ep.port = p.port;
+  return ep;
+}
+
+bt_dht_peer_from_ep :: (ep: UdpEndpoint) -> BtDhtPeer {
+  p: BtDhtPeer;
+  if !bt_dht_port_ok(ep.port) { return p; }
+  if ep.family != BT_DHT_IPV4 && ep.family != BT_DHT_IPV6 { return p; }
+  p.family = ep.family;
+  p.ip = ep.addr;
+  p.port = ep.port;
+  p.ok = true;
+  return p;
+}
+
+bt_dht_open :: (rt: [] BtDhtRuntime, bind_port: int, enforce_bep42: bool) -> bool {
+  if rt.count == 0 { return false; }
+  rt[0] = BtDhtRuntime.{udp4 = -1};
+  h := cxudp2_bind(CXSOCK_IPV4, bind_port, 0);
+  if h < 0 { return false; }
+  ent: [56] u8;
+  if cxrand_draw(ent[..], 56) != 0 {
+    _ = cxudp2_close(h);
+    return false;
+  }
+  rt[0].udp4 = h;
+  rt[0].port = cxudp2_port(h);
+  rt[0].next_tx = (cast(u32) ent[52] << 24) | (cast(u32) ent[53] << 16) | (cast(u32) ent[54] << 8) | cast(u32) ent[55];
+  for i: 0..<32 { rt[0].token_secret[i] = ent[20 + i]; }
+
+  loop_ip := [4] u8.[127, 0, 0, 1];
+  self_id: [20] u8;
+  _ = bt_dht_generate_id_bep42(BT_DHT_IPV4, loop_ip[..], ent[0..<20], self_id[..]);
+  _ = bt_dht_table_init(rt[0].table[..], self_id[..], enforce_bep42);
+  rt[0].ok = true;
+  return true;
+}
+
+bt_dht_close :: (rt: [] BtDhtRuntime) {
+  if rt.count == 0 { return; }
+  if rt[0].udp4 >= 0 {
+    _ = cxudp2_close(rt[0].udp4);
+    rt[0].udp4 = -1;
+  }
+  rt[0].ok = false;
+}
+
+bt_dht_save_file :: (rt: [] BtDhtRuntime, path: string) -> bool {
+  if rt.count == 0 || !rt[0].ok { return false; }
+  dir := fs_dir(path);
+  if dir != "." && dir != "/" {
+    _ = fs_mkdir_private(dir);
+  }
+  buf: [65536] u8;
+  n := bt_dht_table_encode(rt[0].table[..], buf[..]);
+  if n < 0 { return false; }
+  return fs_replace_durable(path, cast(string) buf[0..<n]);
+}
+
+bt_dht_load_file :: (rt: [] BtDhtRuntime, path: string) -> bool {
+  if rt.count == 0 || !rt[0].ok { return false; }
+  buf: [65536] u8;
+  n := fs_read(path, buf[..]);
+  if n <= 0 { return false; }
+  now_sec := cxsock_now_ms() / 1000;
+  enforce := rt[0].table[0].enforce_bep42;
+  return bt_dht_table_decode(buf[0..<n], enforce, now_sec, rt[0].table[..]);
+}
+
+bt_dht_store_peer :: (rt: [] BtDhtRuntime, ih20: [] const u8, peer: BtDhtPeer) {
+  if !peer.ok { return; }
+  slot := -1;
+  free_slot := -1;
+  for i: 0..<BT_DHT_STORE_SWARMS {
+    if rt[0].swarms[i].used {
+      if bt_dht_id_eq(rt[0].swarms[i].infohash[..], ih20) {
+        slot = i;
+      }
+    } else if free_slot < 0 {
+      free_slot = i;
+    }
+  }
+  if slot < 0 {
+    slot = ifx free_slot >= 0 then free_slot else 0;
+    rt[0].swarms[slot] = BtDhtSwarmSlot.{used = true};
+    for i: 0..<20 { rt[0].swarms[slot].infohash[i] = ih20[i]; }
+  }
+  cnt := rt[0].swarms[slot].count;
+  for i: 0..<cnt {
+    ex := rt[0].swarms[slot].peers[i];
+    if ex.family == peer.family && ex.port == peer.port {
+      ip_len := ifx peer.family == BT_DHT_IPV4 then 4 else 16;
+      same_ip := true;
+      for b: 0..<ip_len {
+        if ex.ip[b] != peer.ip[b] { same_ip = false; }
+      }
+      if same_ip { return; }
+    }
+  }
+  if cnt < BT_DHT_STORE_PEERS_PER_SWARM {
+    rt[0].swarms[slot].peers[cnt] = peer;
+    rt[0].swarms[slot].count = cnt + 1;
+  } else {
+    rt[0].swarms[slot].peers[0] = peer;
+  }
+}
+
+bt_dht_load_peers :: (rt: [] BtDhtRuntime, ih20: [] const u8, out: [] BtDhtPeer) -> int {
+  for i: 0..<BT_DHT_STORE_SWARMS {
+    if rt[0].swarms[i].used && bt_dht_id_eq(rt[0].swarms[i].infohash[..], ih20) {
+      cnt := rt[0].swarms[i].count;
+      take := ifx cnt < out.count then cnt else out.count;
+      for j: 0..<take { out[j] = rt[0].swarms[i].peers[j]; }
+      return take;
+    }
+  }
+  return 0;
+}
+
+bt_dht_handle_query :: (rt: [] BtDhtRuntime, msg_in: BtKrpcMsg, from: UdpEndpoint, now_sec: int) {
+  msg := msg_in;
+  tx := cast(string) msg.txid[0..<msg.txid_len];
+  from_peer := bt_dht_peer_from_ep(from);
+  if !from_peer.ok { return; }
+  _ = bt_dht_table_observe(rt[0].table[..], msg.sender_id[..], from_peer.family, from_peer.ip[..], from_peer.port, now_sec);
+
+  tx_buf: [2048] u8;
+  out_n := -1;
+
+  if msg.q_method == BT_KRPC_Q_PING {
+    out_n = bt_krpc_encode_pong(tx, rt[0].table[0].self_id[..], from_peer, tx_buf[..]);
+  } else if msg.q_method == BT_KRPC_Q_FIND_NODE {
+    c4: [BT_DHT_K] BtDhtNode;
+    c6: [BT_DHT_K] BtDhtNode;
+    n4 := bt_dht_table_closest(rt[0].table[..], msg.target[..], BT_DHT_IPV4, c4[..]);
+    n6 := bt_dht_table_closest(rt[0].table[..], msg.target[..], BT_DHT_IPV6, c6[..]);
+    no_tok: [1] u8;
+    no_peers: [1] BtDhtPeer;
+    out_n = bt_krpc_encode_lookup_reply(tx, rt[0].table[0].self_id[..], c4[0..<n4], c6[0..<n6], no_tok[0..<0], no_peers[0..<0], tx_buf[..]);
+  } else if msg.q_method == BT_KRPC_Q_GET_PEERS {
+    tok: [BT_DHT_TOKEN_BYTES] u8;
+    _ = bt_dht_token_issue(rt[0].token_secret[..], from_peer.family, from_peer.ip[..], now_sec, tok[..]);
+    c4: [BT_DHT_K] BtDhtNode;
+    c6: [BT_DHT_K] BtDhtNode;
+    n4 := bt_dht_table_closest(rt[0].table[..], msg.target[..], BT_DHT_IPV4, c4[..]);
+    n6 := bt_dht_table_closest(rt[0].table[..], msg.target[..], BT_DHT_IPV6, c6[..]);
+    peers: [BT_DHT_STORE_PEERS_PER_SWARM] BtDhtPeer;
+    pc := bt_dht_load_peers(rt, msg.target[..], peers[..]);
+    out_n = bt_krpc_encode_lookup_reply(tx, rt[0].table[0].self_id[..], c4[0..<n4], c6[0..<n6], tok[..], peers[0..<pc], tx_buf[..]);
+  } else if msg.q_method == BT_KRPC_Q_ANNOUNCE_PEER {
+    if !bt_dht_token_verify(rt[0].token_secret[..], from_peer.family, from_peer.ip[..], now_sec, msg.token[0..<msg.token_len]) {
+      out_n = bt_krpc_encode_error(tx, 203, "Bad token", tx_buf[..]);
+    } else {
+      ann_port := ifx msg.implied_port == 1 then from_peer.port else msg.port;
+      if !bt_dht_port_ok(ann_port) {
+        out_n = bt_krpc_encode_error(tx, 203, "Invalid port", tx_buf[..]);
+      } else {
+        ann_peer := from_peer;
+        ann_peer.port = ann_port;
+        bt_dht_store_peer(rt, msg.target[..], ann_peer);
+        out_n = bt_krpc_encode_pong(tx, rt[0].table[0].self_id[..], from_peer, tx_buf[..]);
+      }
+    }
+  } else if msg.q_method == BT_KRPC_Q_GET {
+    tok: [BT_DHT_TOKEN_BYTES] u8;
+    _ = bt_dht_token_issue(rt[0].token_secret[..], from_peer.family, from_peer.ip[..], now_sec, tok[..]);
+    c4: [BT_DHT_K] BtDhtNode;
+    c6: [BT_DHT_K] BtDhtNode;
+    n4 := bt_dht_table_closest(rt[0].table[..], msg.target[..], BT_DHT_IPV4, c4[..]);
+    n6 := bt_dht_table_closest(rt[0].table[..], msg.target[..], BT_DHT_IPV6, c6[..]);
+
+    slot := -1;
+    for i: 0..<BT_DHT_STORE_MUTABLE {
+      if rt[0].mutables[i].used && bt_dht_id_eq(rt[0].mutables[i].target[..], msg.target[..]) {
+        slot = i;
+      }
+    }
+    if slot >= 0 && !(msg.has_seq && rt[0].mutables[slot].seq <= msg.seq) {
+      item_rec := rt[0].mutables[slot];
+      out_n = bt_krpc_encode_get_reply(
+        tx,
+        rt[0].table[0].self_id[..],
+        tok[..],
+        c4[0..<n4],
+        c6[0..<n6],
+        true,
+        item_rec.k[..],
+        item_rec.seq,
+        item_rec.sig[..],
+        item_rec.v_benc[0..<item_rec.v_benc_len],
+        tx_buf[..]
+      );
+    } else {
+      empty_b: [1] u8;
+      out_n = bt_krpc_encode_get_reply(
+        tx,
+        rt[0].table[0].self_id[..],
+        tok[..],
+        c4[0..<n4],
+        c6[0..<n6],
+        false,
+        empty_b[0..<0],
+        0,
+        empty_b[0..<0],
+        empty_b[0..<0],
+        tx_buf[..]
+      );
+    }
+  } else if msg.q_method == BT_KRPC_Q_PUT {
+    if !bt_dht_token_verify(rt[0].token_secret[..], from_peer.family, from_peer.ip[..], now_sec, msg.token[0..<msg.token_len]) {
+      out_n = bt_krpc_encode_error(tx, 203, "Bad token", tx_buf[..]);
+    } else {
+      salt_s := cast(string) msg.salt[0..<msg.salt_len];
+      tgt20: [20] u8;
+      if !bt_bep44_target(msg.k[..], salt_s, tgt20[..]) {
+        out_n = bt_krpc_encode_error(tx, 203, "Invalid target", tx_buf[..]);
+      } else {
+        slot := -1;
+        free_slot := -1;
+        for i: 0..<BT_DHT_STORE_MUTABLE {
+          if rt[0].mutables[i].used {
+            if bt_dht_id_eq(rt[0].mutables[i].target[..], tgt20[..]) { slot = i; }
+          } else if free_slot < 0 {
+            free_slot = i;
+          }
+        }
+        has_ex := slot >= 0;
+        ex_seq := ifx has_ex then rt[0].mutables[slot].seq else 0;
+        empty_v: [1] u8;
+        ex_val := ifx has_ex then rt[0].mutables[slot].v_benc[0..<rt[0].mutables[slot].v_benc_len] else empty_v[0..<0];
+        code := bt_bep44_admit_put(
+          msg.k[..],
+          salt_s,
+          msg.seq,
+          msg.v_benc[0..<msg.v_benc_len],
+          msg.sig[..],
+          msg.has_cas,
+          msg.cas,
+          has_ex,
+          ex_seq,
+          ex_val
+        );
+        if code != BT_BEP44_OK {
+          err_s := ifx code == 301 then "Invalid cas" else ifx code == 302 then "Sequence number less than current" else ifx code == 205 then "Message too big" else "Invalid signature";
+          out_n = bt_krpc_encode_error(tx, code, err_s, tx_buf[..]);
+        } else {
+          dst := ifx slot >= 0 then slot else ifx free_slot >= 0 then free_slot else 0;
+          rec: BtDhtMutableSlot;
+          rec.used = true;
+          rec.target = tgt20;
+          rec.k = msg.k;
+          for i: 0..<msg.salt_len { rec.salt[i] = msg.salt[i]; }
+          rec.salt_len = msg.salt_len;
+          rec.seq = msg.seq;
+          rec.sig = msg.sig;
+          for i: 0..<msg.v_benc_len { rec.v_benc[i] = msg.v_benc[i]; }
+          rec.v_benc_len = msg.v_benc_len;
+          rt[0].mutables[dst] = rec;
+          out_n = bt_krpc_encode_pong(tx, rt[0].table[0].self_id[..], from_peer, tx_buf[..]);
+        }
+      }
+    }
+  } else {
+    out_n = bt_krpc_encode_error(tx, 204, "Method Unknown", tx_buf[..]);
+  }
+
+  if out_n > 0 {
+    _ = udp_send_ep(rt[0].udp4, from, tx_buf[0..<out_n]);
+  }
+}
+
+// ---- Iterative Alpha = 3 Lookup Engine ----
+
+bt_dht_next_txid :: (rt: [] BtDhtRuntime, out4: [] u8) {
+  rt[0].next_tx = add_wrap(rt[0].next_tx, 1);
+  v := rt[0].next_tx;
+  out4[0] = cast,trunc(u8) (v >> 24);
+  out4[1] = cast,trunc(u8) (v >> 16);
+  out4[2] = cast,trunc(u8) (v >> 8);
+  out4[3] = cast,trunc(u8) v;
+}
+
+bt_dht_shortlist_insert :: (
+  list: [] BtDhtCand,
+  count_now: int,
+  node: BtDhtNode,
+  self_id20: [] const u8,
+  target20: [] const u8
+) -> int {
+  if !node.ok || bt_dht_id_eq(node.id[..], self_id20) { return count_now; }
+  for i: 0..<count_now {
+    if bt_dht_id_eq(list[i].node.id[..], node.id[..]) {
+      return count_now;
+    }
+    // Bootstrap seed entries may have synthetic zero ID before their first reply; dedup by IP+port too:
+    if list[i].node.family == node.family && list[i].node.port == node.port {
+      same_ip := true;
+      ip_len := ifx node.family == BT_DHT_IPV4 then 4 else 16;
+      for b: 0..<ip_len {
+        if list[i].node.ip[b] != node.ip[b] { same_ip = false; }
+      }
+      if same_ip && list[i].queried { return count_now; }
+    }
+  }
+  pos := count_now;
+  while pos > 0 && bt_dht_xor_cmp(node.id[..], list[pos - 1].node.id[..], target20) < 0 {
+    pos -= 1;
+  }
+  cnt := count_now;
+  if cnt < list.count {
+    j := cnt;
+    while j > pos {
+      list[j] = list[j - 1];
+      j -= 1;
+    }
+    list[pos] = BtDhtCand.{node = node};
+    return cnt + 1;
+  }
+  if pos < list.count {
+    j := list.count - 1;
+    while j > pos {
+      list[j] = list[j - 1];
+      j -= 1;
+    }
+    list[pos] = BtDhtCand.{node = node};
+  }
+  return cnt;
+}
+
+bt_dht_dedup_add_peer :: (peers: [] BtDhtPeer, count_now: int, cand: BtDhtPeer) -> int {
+  if !cand.ok || count_now >= peers.count { return count_now; }
+  ip_len := ifx cand.family == BT_DHT_IPV4 then 4 else 16;
+  for i: 0..<count_now {
+    if peers[i].family == cand.family && peers[i].port == cand.port {
+      same := true;
+      for b: 0..<ip_len {
+        if peers[i].ip[b] != cand.ip[b] { same = false; }
+      }
+      if same { return count_now; }
+    }
+  }
+  peers[count_now] = cand;
+  return count_now + 1;
+}
+
+// Drain all pending UDP datagrams on `rt` (handling incoming queries as a server!).
+// Useful for pumping local multi-node DHT swarms or background maintenance.
+bt_dht_pump :: (rt: [] BtDhtRuntime) -> int {
+  if rt.count == 0 || !rt[0].ok { return 0; }
+  rx_buf: [2048] u8;
+  handled := 0;
+  while handled < 64 {
+    rv := udp_recv_ep(rt[0].udp4, rx_buf[..]);
+    if rv.status != 0 { break; }
+    handled += 1;
+    msg := bt_krpc_decode(rx_buf[0..<rv.bytes]);
+    if !msg.ok { continue; }
+    now_sec := cxsock_now_ms() / 1000;
+    if msg.kind == BT_KRPC_QUERY {
+      rt[0].queries_rx += 1;
+      bt_dht_handle_query(rt, msg, rv.from, now_sec);
+    } else if msg.kind == BT_KRPC_RESPONSE {
+      rt[0].responses_rx += 1;
+      fp := bt_dht_peer_from_ep(rv.from);
+      if fp.ok {
+        _ = bt_dht_table_observe(rt[0].table[..], msg.sender_id[..], fp.family, fp.ip[..], fp.port, now_sec);
+      }
+    }
+  }
+  return handled;
+}
+
+// Core iterative alpha = 3 Kademlia lookup over `rt` (with optional `peers_to_pump`
+// slice so single-thread local multi-node DHT swarms can progress deterministically
+// alongside real WAN sockets!).
+bt_dht_iterative_lookup :: (
+  rt: [] BtDhtRuntime,
+  peers_to_pump: [] BtDhtRuntime,
+  q_method: int,
+  target20: [] const u8,
+  expected_pk32: [] const u8,
+  expected_salt: string,
+  seeds: [] const UdpEndpoint,
+  timeout_ms: int,
+  rpc_timeout_ms: int,
+  cands_out: [] BtDhtCand,
+  peers_out: [] BtDhtPeer
+) -> BtDhtLookupResult {
+  res: BtDhtLookupResult;
+  res.mutable_seq = -1;
+  if rt.count == 0 || !rt[0].ok || target20.count != 20 || timeout_ms <= 0 {
+    return res;
+  }
+
+  scount := 0;
+  init_nodes: [BT_DHT_K * 2] BtDhtNode;
+  nc := bt_dht_table_closest(rt[0].table[..], target20, 0, init_nodes[..]);
+  for i: 0..<nc {
+    scount = bt_dht_shortlist_insert(cands_out, scount, init_nodes[i], rt[0].table[0].self_id[..], target20);
+  }
+  for i: 0..<seeds.count {
+    ep := seeds[i];
+    if ep.family == BT_DHT_IPV4 && bt_dht_port_ok(ep.port) {
+      // Seed node with synthetic ID until its response reveals its real 20-byte node ID:
+      syn_id: [20] u8;
+      syn_id[19] = cast(u8) (i + 1);
+      sn := bt_dht_make_node(syn_id[..], BT_DHT_IPV4, ep.addr[0..<4], ep.port, 0);
+      if sn.ok && scount < cands_out.count {
+        cands_out[scount] = BtDhtCand.{node = sn};
+        scount += 1;
+      }
+    }
+  }
+  if scount == 0 { return res; }
+
+  start_ms := cxsock_now_ms();
+  deadline_ms := start_ms + timeout_ms;
+  tx_pkt: [512] u8;
+  rx_pkt: [2048] u8;
+
+  while cxsock_now_ms() < deadline_ms {
+    now_ms := cxsock_now_ms();
+    now_sec := now_ms / 1000;
+
+    // 1. Expire timed-out in-flight RPCs:
+    inflight := 0;
+    for i: 0..<scount {
+      if cands_out[i].queried && !cands_out[i].responded && !cands_out[i].failed {
+        if now_ms - cands_out[i].sent_ms >= rpc_timeout_ms {
+          cands_out[i].failed = true;
+          _ = bt_dht_table_mark_fail(rt[0].table[..], cands_out[i].node.id[..]);
+        } else {
+          inflight += 1;
+        }
+      }
+    }
+
+    // 2. Launch up to BT_DHT_ALPHA (3) concurrent RPCs to closest unqueried candidates:
+    for i: 0..<scount {
+      if inflight >= BT_DHT_ALPHA { break; }
+      if !cands_out[i].queried {
+        tx4: [4] u8;
+        bt_dht_next_txid(rt, tx4[..]);
+        tx_s := cast(string) tx4[..];
+        pkt_len := -1;
+        if q_method == BT_KRPC_Q_FIND_NODE {
+          pkt_len = bt_krpc_encode_find_node(tx_s, rt[0].table[0].self_id[..], target20, false, tx_pkt[..]);
+        } else if q_method == BT_KRPC_Q_GET_PEERS {
+          pkt_len = bt_krpc_encode_get_peers(tx_s, rt[0].table[0].self_id[..], target20, false, tx_pkt[..]);
+        } else if q_method == BT_KRPC_Q_GET {
+          pkt_len = bt_krpc_encode_get(tx_s, rt[0].table[0].self_id[..], target20, -1, tx_pkt[..]);
+        }
+        if pkt_len > 0 {
+          ep := bt_dht_ep_from_peer(BtDhtPeer.{
+            family = cands_out[i].node.family,
+            ip = cands_out[i].node.ip,
+            port = cands_out[i].node.port,
+            ok = true
+          });
+          _ = udp_send_ep(rt[0].udp4, ep, tx_pkt[0..<pkt_len]);
+          cands_out[i].queried = true;
+          cands_out[i].sent_ms = now_ms;
+          cands_out[i].txid = tx4;
+          inflight += 1;
+        } else {
+          cands_out[i].queried = true;
+          cands_out[i].failed = true;
+        }
+      }
+    }
+
+    // Pump optional local test peers (excluding `rt` itself!) so single-process swarms reply immediately:
+    for p_idx: 0..<peers_to_pump.count {
+      if peers_to_pump[p_idx].udp4 != rt[0].udp4 {
+        _ = bt_dht_pump(peers_to_pump[p_idx..<p_idx + 1]);
+      }
+    }
+
+    // 3. Receive & process all ready UDP datagrams on `rt`:
+    got_any := false;
+    for drain: 0..<32 {
+      rv := udp_recv_ep(rt[0].udp4, rx_pkt[..]);
+      if rv.status != 0 { break; }
+      got_any = true;
+      msg := bt_krpc_decode(rx_pkt[0..<rv.bytes]);
+      if !msg.ok { continue; }
+      if msg.kind == BT_KRPC_QUERY {
+        rt[0].queries_rx += 1;
+        bt_dht_handle_query(rt, msg, rv.from, now_sec);
+        continue;
+      }
+      if msg.kind != BT_KRPC_RESPONSE { continue; }
+
+      matched := -1;
+      if msg.txid_len == 4 {
+        for i: 0..<scount {
+          if cands_out[i].queried && !cands_out[i].responded {
+            if cands_out[i].txid[0] == msg.txid[0] && cands_out[i].txid[1] == msg.txid[1]
+               && cands_out[i].txid[2] == msg.txid[2] && cands_out[i].txid[3] == msg.txid[3] {
+              matched = i;
+            }
+          }
+        }
+      }
+      if matched < 0 { continue; }
+
+      rt[0].responses_rx += 1;
+      res.responded_nodes += 1;
+      cands_out[matched].responded = true;
+      cands_out[matched].failed = false;
+      cands_out[matched].node.id = msg.sender_id;
+
+      fp := bt_dht_peer_from_ep(rv.from);
+      if fp.ok {
+        cands_out[matched].node.family = fp.family;
+        cands_out[matched].node.ip = fp.ip;
+        cands_out[matched].node.port = fp.port;
+        _ = bt_dht_table_observe(rt[0].table[..], msg.sender_id[..], fp.family, fp.ip[..], fp.port, now_sec);
+      }
+      if msg.token_len > 0 {
+        for b: 0..<msg.token_len { cands_out[matched].token[b] = msg.token[b]; }
+        cands_out[matched].token_len = msg.token_len;
+      }
+
+      for ni: 0..<msg.node_count {
+        nd := msg.nodes[ni];
+        if nd.family == BT_DHT_IPV4 {
+          _ = bt_dht_table_observe(rt[0].table[..], nd.id[..], nd.family, nd.ip[..], nd.port, now_sec);
+          scount = bt_dht_shortlist_insert(cands_out, scount, nd, rt[0].table[0].self_id[..], target20);
+        }
+      }
+
+      for pi: 0..<msg.peer_count {
+        res.peer_count = bt_dht_dedup_add_peer(peers_out, res.peer_count, msg.peers[pi]);
+      }
+
+      if q_method == BT_KRPC_Q_GET && msg.has_v && msg.has_k && msg.has_seq && msg.has_sig {
+        if expected_pk32.count == 32 {
+          exp_pk: [32] u8;
+          for b: 0..<32 { exp_pk[b] = expected_pk32[b]; }
+          if cb_ct_equal(msg.k[..], exp_pk[..]) == CB_MAX64 {
+            if bt_bep44_verify_mutable(expected_pk32, expected_salt, msg.seq, msg.v_benc[0..<msg.v_benc_len], msg.sig[..]) {
+              if msg.seq > res.mutable_seq && msg.v_is_str {
+                res.has_mutable = true;
+                res.mutable_seq = msg.seq;
+                for b: 0..<msg.v_str_len { res.mutable_json[b] = msg.v_str[b]; }
+                res.mutable_json_len = msg.v_str_len;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Convergence check:
+    // Stop when K closest non-failed candidates have all responded AND no closer unqueried candidate remains!
+    any_inflight := false;
+    good_k := 0;
+    all_top_k_done := true;
+    for i: 0..<scount {
+      if cands_out[i].failed { continue; }
+      if good_k < BT_DHT_K {
+        good_k += 1;
+        if !cands_out[i].responded {
+          all_top_k_done = false;
+        }
+      }
+      if cands_out[i].queried && !cands_out[i].responded {
+        any_inflight = true;
+      }
+    }
+    if (good_k > 0 && all_top_k_done && !any_inflight) || (!any_inflight && good_k == 0) {
+      break;
+    }
+    if !got_any && peers_to_pump.count == 0 {
+      // Brief non-busy wait via 2ms socket read timeout on invalid/idle wait:
+      t0 := cxsock_now_ms();
+      while cxsock_now_ms() - t0 < 2 && cxsock_now_ms() < deadline_ms {}
+    }
+  }
+
+  res.closest_count = scount;
+  return res;
+}
+
+// Resolve public Mainline DHT bootstrap routers (`router.bittorrent.com:6881`,
+// `dht.transmissionbt.com:6881`, `router.utorrent.com:6881`) into IPv4 endpoints.
+bt_dht_resolve_public_bootstraps :: (out_eps: [] UdpEndpoint) -> int {
+  written := 0;
+  addrs: [64] u8;
+  fams: [4] int;
+  hosts := BT_DHT_PUBLIC_HOSTS;
+  for h_idx: 0..<hosts.count {
+    n := udp_resolve_host(hosts[h_idx], addrs[..], fams[..], 4);
+    if n > 0 {
+      for r: 0..<n {
+        if fams[r] == CXSOCK_IPV4 && written < out_eps.count {
+          base := r * 16;
+          out_eps[written] = udp_ep4(addrs[base], addrs[base + 1], addrs[base + 2], addrs[base + 3], BT_DHT_PUBLIC_PORT);
+          written += 1;
+        }
+      }
+    }
+  }
+  return written;
+}
+
+// Announce `infohash20` to up to K closest responsive token-bearing nodes from a lookup.
+bt_dht_announce_with_peers :: (
+  rt: [] BtDhtRuntime,
+  peers_to_pump: [] BtDhtRuntime,
+  infohash20: [] const u8,
+  peer_port: int,
+  implied_port: bool,
+  seeds: [] const UdpEndpoint,
+  timeout_ms: int,
+  rpc_timeout_ms: int
+) -> int {
+  cands: [BT_DHT_SHORTLIST_CAP] BtDhtCand;
+  found_peers: [BT_DHT_MAX_MSG_PEERS] BtDhtPeer;
+  empty_pk: [1] u8;
+  _ = bt_dht_iterative_lookup(
+    rt,
+    peers_to_pump,
+    BT_KRPC_Q_GET_PEERS,
+    infohash20,
+    empty_pk[0..<0],
+    "",
+    seeds,
+    timeout_ms / 2 + 1,
+    rpc_timeout_ms,
+    cands[..],
+    found_peers[..]
+  );
+
+  sent := 0;
+  tx_ids: [BT_DHT_K][4] u8;
+  pkt: [512] u8;
+  for i: 0..<BT_DHT_SHORTLIST_CAP {
+    if sent >= BT_DHT_K { break; }
+    if cands[i].responded && cands[i].token_len > 0 {
+      tx4: [4] u8;
+      bt_dht_next_txid(rt, tx4[..]);
+      tx_ids[sent] = tx4;
+      plen := bt_krpc_encode_announce_peer(
+        cast(string) tx4[..],
+        rt[0].table[0].self_id[..],
+        infohash20,
+        peer_port,
+        implied_port,
+        cands[i].token[0..<cands[i].token_len],
+        pkt[..]
+      );
+      if plen > 0 {
+        ep := bt_dht_ep_from_peer(BtDhtPeer.{
+          family = cands[i].node.family,
+          ip = cands[i].node.ip,
+          port = cands[i].node.port,
+          ok = true
+        });
+        _ = udp_send_ep(rt[0].udp4, ep, pkt[0..<plen]);
+        sent += 1;
+      }
+    }
+  }
+  if sent == 0 { return 0; }
+
+  acks := 0;
+  acked: [BT_DHT_K] bool;
+  deadline := cxsock_now_ms() + (timeout_ms / 2 + 1);
+  rx: [2048] u8;
+  while acks < sent && cxsock_now_ms() < deadline {
+    for p_idx: 0..<peers_to_pump.count {
+      if peers_to_pump[p_idx].udp4 != rt[0].udp4 {
+        _ = bt_dht_pump(peers_to_pump[p_idx..<p_idx + 1]);
+      }
+    }
+    rv := udp_recv_ep(rt[0].udp4, rx[..]);
+    if rv.status != 0 { continue; }
+    msg := bt_krpc_decode(rx[0..<rv.bytes]);
+    if msg.ok && msg.kind == BT_KRPC_RESPONSE && msg.txid_len == 4 {
+      for k: 0..<sent {
+        if !acked[k] && tx_ids[k][0] == msg.txid[0] && tx_ids[k][1] == msg.txid[1]
+           && tx_ids[k][2] == msg.txid[2] && tx_ids[k][3] == msg.txid[3] {
+          acked[k] = true;
+          acks += 1;
+        }
+      }
+    }
+  }
+  return acks;
+}
+
+// High-level serverless `pf keep publish` round-trip over the DHT (`get` -> `merge` -> signed `put`).
+bt_dht_keep_publish_ex :: (
+  rt: [] BtDhtRuntime,
+  peers_to_pump: [] BtDhtRuntime,
+  repo: string,
+  entry: BtKeepEntry,
+  seeds: [] const UdpEndpoint,
+  timeout_ms: int,
+  rpc_timeout_ms: int,
+  out_seq: [] int
+) -> int {
+  seed32: [32] u8;
+  sk64: [64] u8;
+  pk32: [32] u8;
+  target20: [20] u8;
+  if !bt_keep_seed(repo, seed32[..]) { return -1; }
+  if !bt_keep_keypair_from_seed(seed32[..], sk64[..], pk32[..]) { return -1; }
+  if !bt_keep_target(pk32[..], target20[..]) { return -1; }
+
+  cands: [BT_DHT_SHORTLIST_CAP] BtDhtCand;
+  unused_peers: [4] BtDhtPeer;
+  lk := bt_dht_iterative_lookup(
+    rt,
+    peers_to_pump,
+    BT_KRPC_Q_GET,
+    target20[..],
+    pk32[..],
+    BT_KEEP_SALT,
+    seeds,
+    timeout_ms / 2 + 1,
+    rpc_timeout_ms,
+    cands[..],
+    unused_peers[..]
+  );
+
+  existing_json := ifx lk.has_mutable then cast(string) lk.mutable_json[0..<lk.mutable_json_len] else "";
+  merged_json: [BT_KEEP_MAX_VALUE] u8;
+  mlen := bt_keep_merge(existing_json, repo, entry, merged_json[..]);
+  if mlen < 0 { return -1; }
+
+  benc_val: [BT_KEEP_MAX_VALUE] u8;
+  bv_len := bt_be_write_raw_bytes(benc_val[..], 0, cast(string) merged_json[0..<mlen]);
+  if bv_len < 0 || bv_len > BT_KEEP_MAX_VALUE { return -1; }
+
+  next_seq := ifx lk.has_mutable then lk.mutable_seq + 1 else 1;
+  sig64: [64] u8;
+  if !bt_bep44_sign_mutable(sk64[..], pk32[..], BT_KEEP_SALT, next_seq, benc_val[0..<bv_len], sig64[..]) {
+    return -1;
+  }
+
+  sent := 0;
+  tx_ids: [BT_DHT_K][4] u8;
+  pkt: [2048] u8;
+  for i: 0..<BT_DHT_SHORTLIST_CAP {
+    if sent >= BT_DHT_K { break; }
+    if cands[i].responded && cands[i].token_len > 0 {
+      tx4: [4] u8;
+      bt_dht_next_txid(rt, tx4[..]);
+      tx_ids[sent] = tx4;
+      plen := bt_krpc_encode_put(
+        cast(string) tx4[..],
+        rt[0].table[0].self_id[..],
+        cands[i].token[0..<cands[i].token_len],
+        pk32[..],
+        BT_KEEP_SALT,
+        next_seq,
+        lk.has_mutable,
+        lk.mutable_seq,
+        sig64[..],
+        benc_val[0..<bv_len],
+        pkt[..]
+      );
+      if plen > 0 {
+        ep := bt_dht_ep_from_peer(BtDhtPeer.{
+          family = cands[i].node.family,
+          ip = cands[i].node.ip,
+          port = cands[i].node.port,
+          ok = true
+        });
+        _ = udp_send_ep(rt[0].udp4, ep, pkt[0..<plen]);
+        sent += 1;
+      }
+    }
+  }
+  if sent == 0 { return 0; }
+
+  stored := 0;
+  acked: [BT_DHT_K] bool;
+  deadline := cxsock_now_ms() + (timeout_ms / 2 + 1);
+  rx: [2048] u8;
+  while stored < sent && cxsock_now_ms() < deadline {
+    for p_idx: 0..<peers_to_pump.count {
+      if peers_to_pump[p_idx].udp4 != rt[0].udp4 {
+        _ = bt_dht_pump(peers_to_pump[p_idx..<p_idx + 1]);
+      }
+    }
+    rv := udp_recv_ep(rt[0].udp4, rx[..]);
+    if rv.status != 0 { continue; }
+    msg := bt_krpc_decode(rx[0..<rv.bytes]);
+    if msg.ok && msg.kind == BT_KRPC_RESPONSE && msg.txid_len == 4 {
+      for k: 0..<sent {
+        if !acked[k] && tx_ids[k][0] == msg.txid[0] && tx_ids[k][1] == msg.txid[1]
+           && tx_ids[k][2] == msg.txid[2] && tx_ids[k][3] == msg.txid[3] {
+          acked[k] = true;
+          stored += 1;
+        }
+      }
+    }
+  }
+  if out_seq.count > 0 { out_seq[0] = next_seq; }
+  return stored;
+}
+
+// High-level serverless `pf keep resolve` over the DHT (`get` + Ed25519 signature check + parse).
+bt_dht_keep_resolve_ex :: (
+  rt: [] BtDhtRuntime,
+  peers_to_pump: [] BtDhtRuntime,
+  repo: string,
+  seeds: [] const UdpEndpoint,
+  timeout_ms: int,
+  rpc_timeout_ms: int,
+  out_entries: [] BtKeepEntry,
+  out_seq: [] int
+) -> int {
+  seed32: [32] u8;
+  sk64: [64] u8;
+  pk32: [32] u8;
+  target20: [20] u8;
+  if !bt_keep_seed(repo, seed32[..]) { return -1; }
+  if !bt_keep_keypair_from_seed(seed32[..], sk64[..], pk32[..]) { return -1; }
+  if !bt_keep_target(pk32[..], target20[..]) { return -1; }
+
+  cands: [BT_DHT_SHORTLIST_CAP] BtDhtCand;
+  unused_peers: [4] BtDhtPeer;
+  lk := bt_dht_iterative_lookup(
+    rt,
+    peers_to_pump,
+    BT_KRPC_Q_GET,
+    target20[..],
+    pk32[..],
+    BT_KEEP_SALT,
+    seeds,
+    timeout_ms,
+    rpc_timeout_ms,
+    cands[..],
+    unused_peers[..]
+  );
+  if !lk.has_mutable {
+    if out_seq.count > 0 { out_seq[0] = -1; }
+    return 0;
+  }
+  if out_seq.count > 0 { out_seq[0] = lk.mutable_seq; }
+  return bt_keep_parse_entries(cast(string) lk.mutable_json[0..<lk.mutable_json_len], repo, out_entries);
+}
+
+// ---- Unit Tests for KRPC Wire Codec & BEP 52 Truncation ----
+
+#test "KRPC query, response, error, and BEP 44 get/put bencode round-trips" {
+  buf: [2048] u8;
+  id20: [20] u8;
+  tgt20: [20] u8;
+  for i: 0..<20 { id20[i] = cast(u8) (i + 1); tgt20[i] = cast(u8) (0xa0 + i); }
+
+  // BEP 52 32-byte btmh -> 20-byte DHT target:
+  btmh32: [32] u8;
+  for i: 0..<32 { btmh32[i] = cast(u8) (0x30 + i); }
+  trunc20: [20] u8;
+  #assert bt_dht_target_from_btmh(btmh32[..], trunc20[..]);
+  #assert trunc20[0] == 0x30 && trunc20[19] == 0x43;
+  #assert !bt_dht_target_from_btmh(btmh32[0..<31], trunc20[..]);
+
+  // 1. ping / pong:
+  n := bt_krpc_encode_ping("t1", id20[..], buf[..]);
+  #assert n > 0;
+  mp := bt_krpc_decode(buf[0..<n]);
+  #assert mp.ok && mp.kind == BT_KRPC_QUERY && mp.q_method == BT_KRPC_Q_PING;
+  #assert cast(string) mp.txid[0..<mp.txid_len] == "t1" && bt_dht_id_eq(mp.sender_id[..], id20[..]);
+
+  ext := BtDhtPeer.{family = BT_DHT_IPV4, ip = [16] u8.[84, 124, 73, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port = 6881, ok = true};
+  n = bt_krpc_encode_pong("t1", tgt20[..], ext, buf[..]);
+  #assert n > 0;
+  mr := bt_krpc_decode(buf[0..<n]);
+  #assert mr.ok && mr.kind == BT_KRPC_RESPONSE && mr.external_ip.ok && mr.external_ip.port == 6881;
+
+  // 2. find_node & get_peers + lookup reply:
+  n = bt_krpc_encode_find_node("t2", id20[..], tgt20[..], true, buf[..]);
+  mf := bt_krpc_decode(buf[0..<n]);
+  #assert mf.ok && mf.q_method == BT_KRPC_Q_FIND_NODE && bt_dht_id_eq(mf.target[..], tgt20[..]);
+
+  n = bt_krpc_encode_get_peers("t3", id20[..], trunc20[..], true, buf[..]);
+  mg := bt_krpc_decode(buf[0..<n]);
+  #assert mg.ok && mg.q_method == BT_KRPC_Q_GET_PEERS && bt_dht_id_eq(mg.target[..], trunc20[..]);
+
+  ip4 := [4] u8.[127, 0, 0, 1];
+  nd4 := [1] BtDhtNode.[bt_dht_make_node(id20[..], BT_DHT_IPV4, ip4[..], 7001, 1)];
+  no6: [1] BtDhtNode;
+  tok := [4] u8.['t', 'o', 'k', '1'];
+  prs := [1] BtDhtPeer.[BtDhtPeer.{family = BT_DHT_IPV4, ip = [16] u8.[127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port = 51413, ok = true}];
+  n = bt_krpc_encode_lookup_reply("t3", tgt20[..], nd4[..], no6[0..<0], tok[..], prs[..], buf[..]);
+  ml := bt_krpc_decode(buf[0..<n]);
+  #assert ml.ok && ml.kind == BT_KRPC_RESPONSE && ml.node_count == 1 && ml.peer_count == 1;
+  #assert ml.peers[0].port == 51413 && ml.token_len == 4;
+
+  // 3. announce_peer (implied_port = 1):
+  n = bt_krpc_encode_announce_peer("t4", id20[..], trunc20[..], 6881, true, tok[..], buf[..]);
+  ma := bt_krpc_decode(buf[0..<n]);
+  #assert ma.ok && ma.q_method == BT_KRPC_Q_ANNOUNCE_PEER && ma.implied_port == 1 && ma.port == 6881;
+
+  // 4. BEP 44 get / put / get_reply:
+  pk32: [32] u8; sig64: [64] u8;
+  for i: 0..<32 { pk32[i] = cast(u8) (i + 10); }
+  for i: 0..<64 { sig64[i] = cast(u8) (i + 20); }
+  bval: [32] u8;
+  bv_len := bt_be_write_raw_bytes(bval[..], 0, "{\"v\":1}");
+  n = bt_krpc_encode_put("t5", id20[..], tok[..], pk32[..], BT_KEEP_SALT, 4, true, 3, sig64[..], bval[0..<bv_len], buf[..]);
+  #assert n > 0;
+  mput := bt_krpc_decode(buf[0..<n]);
+  #assert mput.ok && mput.q_method == BT_KRPC_Q_PUT && mput.has_k && mput.has_seq && mput.seq == 4;
+  #assert mput.has_cas && mput.cas == 3 && mput.has_v && mput.v_is_str;
+  #assert cast(string) mput.v_str[0..<mput.v_str_len] == "{\"v\":1}";
+
+  n = bt_krpc_encode_get_reply("t6", id20[..], tok[..], nd4[..], no6[0..<0], true, pk32[..], 4, sig64[..], bval[0..<bv_len], buf[..]);
+  mgetr := bt_krpc_decode(buf[0..<n]);
+  #assert mgetr.ok && mgetr.kind == BT_KRPC_RESPONSE && mgetr.has_v && mgetr.seq == 4 && mgetr.node_count == 1;
+
+  // 5. KRPC error:
+  n = bt_krpc_encode_error("t7", 302, "Sequence number less than current", buf[..]);
+  merr := bt_krpc_decode(buf[0..<n]);
+  #assert merr.ok && merr.kind == BT_KRPC_ERROR && merr.err_code == 302;
+}
