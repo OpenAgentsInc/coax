@@ -1,0 +1,574 @@
+// SHRINCS Dual-Mode Hash-Based Signatures for Post-Quantum Bitcoin (`shrincs.coax`).
+//
+// Combines two SHA-256-only FIPS 205 hash-signature paths under one 32-byte
+// public key `pk32 = PK.seed (16 B) || T_dual(PK.seed, ADRS_ROOT, root_xmss || root_slh)`:
+//   1. Compact stateful XMSS path (`mode = 0x01`, `hp = 4`, 16 leaves/key, 659 B sig)
+//      guarded by `#authority` monotonic `ShrincsState` (`next_leaf`, `tainted` backup flag).
+//   2. Stateless fallback SLH-DSA path (`mode = 0x02`, `h = 18, d = 3, hp = 6, a = 8, k = 16`,
+//      4,321 B sig) requiring zero mutable state after restoring from a seed backup.
+//
+// Security rests solely on SHA-256 preimage/second-preimage/PRF resistance (NIST Cat 1,
+// n = 16 bytes = 128-bit security), matching Bitcoin's proof-of-work hash assumption.
+#load "slh_dsa-kernel.coax";
+#authority;
+
+SHRINCS_PK_BYTES :: 32;
+SHRINCS_SK_BYTES :: 80;       // SK.seed(16) || SK.prf(16) || PK.seed(16) || root_xmss(16) || root_slh(16)
+SHRINCS_SEED_BYTES :: 48;     // SK.seed(16) || SK.prf(16) || PK.seed(16)
+
+SHRINCS_MODE_STATEFUL :: cast(u8) 0x01;
+SHRINCS_MODE_STATELESS :: cast(u8) 0x02;
+
+SHRINCS_XMSS_HP :: 4;
+SHRINCS_XMSS_LEAVES :: 16;    // 1 << SHRINCS_XMSS_HP: initial spend + up to 15 RBF fee bumps
+SHRINCS_XMSS_LAYER :: cast(u32) 0x53485201;
+SHRINCS_ADRS_DUAL_ROOT :: cast(u32) 7;
+SHRINCS_ALG_STATELESS :: 100;
+
+// Compact stateful signature: mode(1) || leaf_idx_be16(2) || R(16) || root_slh(16) || wots(560) || auth(64) = 659 B.
+SHRINCS_STATEFUL_SIG_BYTES :: 659;
+// Bitcoin-tuned stateless SLH-DSA core: R(16) + FORS(16 * 9 * 16 = 2304) + HT(3 * (35 + 6) * 16 = 1968) = 4288 B.
+SHRINCS_SLH_CORE_BYTES :: 4288;
+// Stateless fallback signature: mode(1) || root_xmss(16) || root_slh(16) || slh_core(4288) = 4321 B.
+SHRINCS_STATELESS_SIG_BYTES :: 4321;
+
+ShrincsState :: struct {
+  initialized: bool;
+  tainted: bool;
+  next_leaf: u32;
+}
+
+shrincs_stateless_params :: () -> SlhParams #effects(all) {
+  return SlhParams.{
+    ok = true, is_shake = false,
+    n = 16, h = 18, d = 3, hp = 6, a = 8, k = 16, wots_len = 35, m = 20,
+    md_bytes = 16, tree_bytes = 2, leaf_bytes = 2,
+    pk_bytes = 32, sk_bytes = 64, sig_bytes = SHRINCS_SLH_CORE_BYTES
+  };
+}
+
+shrincs_xmss_params :: () -> SlhParams #effects(all) {
+  return SlhParams.{
+    ok = true, is_shake = false,
+    n = 16, h = 4, d = 1, hp = SHRINCS_XMSS_HP, a = 4, k = 1, wots_len = 35, m = 16,
+    md_bytes = 16, tree_bytes = 0, leaf_bytes = 1,
+    pk_bytes = 32, sk_bytes = 64, sig_bytes = 624
+  };
+}
+
+shrincs_state_init_fresh :: (st: [] ShrincsState) -> bool #export_c #effects(all) {
+  if st.count != 1 { return false; }
+  st[0] = ShrincsState.{ initialized = true, tainted = false, next_leaf = 0 };
+  return true;
+}
+
+// Restoring a wallet from a stateless seed phrase MUST mark stateful keys tainted
+// so one-time WOTS+ leaves can never be reused across devices or backups.
+shrincs_state_mark_restored :: (st: [] ShrincsState) -> bool #export_c #effects(all) {
+  if st.count != 1 { return false; }
+  st[0] = ShrincsState.{ initialized = true, tainted = true, next_leaf = SHRINCS_XMSS_LEAVES };
+  return true;
+}
+
+shrincs_load_pk_seed :: (p: SlhParams, ws: [] SlhDsaWork, pk_seed16: [] u8) #effects(all) {
+  #assert pk_seed16.count == 16;
+  for i: 0..<16 { ws[0].pk_seed[i] = pk_seed16[i]; }
+  slh_seed_hashes(p, ws);
+}
+
+shrincs_dual_root :: (ws: [] SlhDsaWork, pk_seed16: [] u8, root_xmss16: [] u8, root_slh16: [] u8, out16: [] u8) #effects(all) {
+  #assert root_xmss16.count == 16;
+  #assert root_slh16.count == 16;
+  #assert out16.count == 16;
+  p := shrincs_xmss_params();
+  shrincs_load_pk_seed(p, ws, pk_seed16);
+  adrs: [32] u8;
+  slh_adrs_set_layer(adrs[..], SHRINCS_XMSS_LAYER);
+  slh_adrs_set_type_clear(adrs[..], SHRINCS_ADRS_DUAL_ROOT);
+  slh_thash_wide(p, ws, adrs[..], root_xmss16, root_slh16, out16);
+}
+
+shrincs_stateful_msg16 :: (r16: [] u8, pk32: [] u8, leaf_idx: u32, prefix: [] u8, msg: [] u8, out16: [] u8) #effects(all) {
+  #assert r16.count == 16;
+  #assert pk32.count == 32;
+  #assert out16.count == 16;
+  s: [112] u8; dig: [32] u8; idx_be: [2] u8; dom: [23] u8;
+  tag := "SHRINCS.stateful.msg.v1";
+  for i: 0..<23 { dom[i] = tag[i]; }
+  idx_be[0] = cast,trunc(u8) (leaf_idx >> 8);
+  idx_be[1] = cast,trunc(u8) leaf_idx;
+  _ = sha256_init(s[..]);
+  slh_sha256_absorb(s[..], dom[..]);
+  slh_sha256_absorb(s[..], r16);
+  slh_sha256_absorb(s[..], pk32);
+  slh_sha256_absorb(s[..], idx_be[..]);
+  slh_sha256_absorb(s[..], prefix);
+  slh_sha256_stream(s[..], msg, SLH_STREAM_CHUNK); // mutant: equivalent (SHA-256 streaming digest is invariant to positive chunk size)
+  slh_sha256_finish(s[..], dig[..]);
+  for i: 0..<16 { out16[i] = dig[i]; }
+}
+
+shrincs_keygen_p :: (ps: SlhParams, ws: [] SlhDsaWork, seed48: [] u8, pk_out32: [] u8, sk_out80: [] u8) -> bool #effects(all) {
+  if !ps.ok || ps.n != 16 || ws.count < 1 || seed48.count != SHRINCS_SEED_BYTES || pk_out32.count != SHRINCS_PK_BYTES || sk_out80.count != SHRINCS_SK_BYTES {
+    return false;
+  }
+  defer slh_work_wipe_p(ws); // mutant: equivalent (erases dead caller workspace on return; tests check sk_seed zeroing)
+
+  px := shrincs_xmss_params();
+  for i: 0..<16 {
+    ws[0].sk_seed[i] = seed48[i];
+    ws[0].pk_seed[i] = seed48[32 + i];
+  }
+  slh_seed_hashes(px, ws);
+  dummy: [1] u8;
+  root_xmss: [16] u8;
+  slh_xmss_tree_and_auth(px, ws, SHRINCS_XMSS_LAYER, 0, 0, false, dummy[0..<0], root_xmss[..]); // mutant: equivalent (record_auth is false so target_idx and dummy are unused)
+
+  pk_slh: [32] u8;
+  sk_slh: [64] u8;
+  defer { secure_zero(sk_slh[..]); #assert crypto_zeroed(sk_slh[..]); } // mutant: equivalent (erases dead stack-local SLH secret key)
+  #assert slh_keygen_p(ps, ws, seed48, pk_slh[..], sk_slh[..]);
+
+  dual: [16] u8;
+  shrincs_dual_root(ws, seed48[32..<48], root_xmss[..], pk_slh[16..<32], dual[..]);
+
+  for i: 0..<16 {
+    pk_out32[i] = seed48[32 + i];
+    pk_out32[16 + i] = dual[i];
+    sk_out80[i] = seed48[i];
+    sk_out80[16 + i] = seed48[16 + i];
+    sk_out80[32 + i] = seed48[32 + i];
+    sk_out80[48 + i] = root_xmss[i];
+    sk_out80[64 + i] = pk_slh[16 + i];
+  }
+  return true;
+}
+
+shrincs_keygen :: (ws: [] SlhDsaWork, seed48: [] u8, pk_out32: [] u8, sk_out80: [] u8) -> bool #export_c #effects(all) {
+  return shrincs_keygen_p(shrincs_stateless_params(), ws, seed48, pk_out32, sk_out80);
+}
+
+// Signs `msg` via the compact 659-byte stateful XMSS path. Atomically consumes one leaf
+// index in `st[0]` before computing WOTS+ secrets. Refuses tainted or exhausted state.
+shrincs_sign_stateful :: (ws: [] SlhDsaWork, st: [] ShrincsState, sk80: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> bool #export_c #effects(all) {
+  if ws.count < 1 || st.count != 1 || sk80.count != SHRINCS_SK_BYTES || sig_out.count != SHRINCS_STATEFUL_SIG_BYTES {
+    return false;
+  }
+  if !st[0].initialized || st[0].tainted || st[0].next_leaf >= SHRINCS_XMSS_LEAVES {
+    return false;
+  }
+  prefix_buf: [258] u8;
+  pref_len := slh_build_prefix(ctx, false, prefix_buf[..]);
+  if pref_len < 0 { return false; } // mutant: equivalent (slh_build_prefix returns -1 on error or 2 + ctx.count >= 2)
+
+  // Consume the one-time leaf counter monotonically BEFORE touching secret chains.
+  leaf_idx := st[0].next_leaf;
+  st[0].next_leaf = leaf_idx + 1;
+
+  defer slh_work_wipe_p(ws); // mutant: equivalent (erases dead caller workspace before return)
+  px := shrincs_xmss_params();
+  dual: [16] u8;
+  shrincs_dual_root(ws, sk80[32..<48], sk80[48..<64], sk80[64..<80], dual[..]);
+
+  pk32: [32] u8;
+  for i: 0..<16 {
+    pk32[i] = sk80[32 + i];
+    pk32[16 + i] = dual[i];
+    ws[0].sk_seed[i] = sk80[i];
+  }
+
+  sig_out[0] = SHRINCS_MODE_STATEFUL;
+  sig_out[1] = 0;
+  sig_out[2] = cast,trunc(u8) leaf_idx;
+
+  // Bind leaf_idx into opt_rand so PRF_msg never repeats even across identical messages.
+  opt_rand: [16] u8;
+  for i: 0..<16 { opt_rand[i] = sk80[32 + i]; }
+  opt_rand[0] ^= sig_out[2];
+  slh_prf_msg(px, sk80[16..<32], opt_rand[..], prefix_buf[0..<pref_len], msg, sig_out[3..<19]);
+  for i: 0..<16 { sig_out[19 + i] = sk80[64 + i]; } // root_slh
+
+  m16: [16] u8;
+  shrincs_stateful_msg16(sig_out[3..<19], pk32[..], leaf_idx, prefix_buf[0..<pref_len], msg, m16[..]);
+
+  w_adrs: [32] u8; // type == SLH_ADRS_WOTS_HASH (0)
+  slh_adrs_set_layer(w_adrs[..], SHRINCS_XMSS_LAYER);
+  slh_adrs_set_kp(w_adrs[..], leaf_idx);
+  slh_wots_sign(px, ws, m16[..], w_adrs[..], sig_out[35..<sig_out.count]);
+
+  chk_root: [16] u8;
+  slh_xmss_tree_and_auth(px, ws, SHRINCS_XMSS_LAYER, 0, leaf_idx, true, sig_out[595..<659], chk_root[..]);
+  // Fault-attack self-check: generated XMSS root must match stored sk80[48..<64].
+  if cb_ct_equal(chk_root[..], sk80[48..<64]) != CB_MAX64 {
+    secure_zero(sig_out);
+    return false;
+  }
+  return true;
+}
+
+shrincs_sign_stateless_p :: (ps: SlhParams, ws: [] SlhDsaWork, sk80: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> bool #effects(all) {
+  need := 33 + ps.sig_bytes;
+  if !ps.ok || ps.n != 16 || ws.count < 1 || sk80.count != SHRINCS_SK_BYTES || sig_out.count != need {
+    return false;
+  }
+  sk_slh: [64] u8;
+  defer { secure_zero(sk_slh[..]); #assert crypto_zeroed(sk_slh[..]); } // mutant: equivalent (erases dead stack-local SLH secret key)
+  for i: 0..<16 {
+    sk_slh[i] = sk80[i];
+    sk_slh[16 + i] = sk80[16 + i];
+    sk_slh[32 + i] = sk80[32 + i];
+    sk_slh[48 + i] = sk80[64 + i];
+  }
+
+  empty_rnd: [1] u8;
+  if !slh_sign_oneshot_p(ps, SHRINCS_ALG_STATELESS, ws, sk_slh[..], msg, ctx, false, empty_rnd[0..<0], sig_out[33..<need]) { // mutant: equivalent (slh_sign_oneshot_p stores alg in wiped workspace metadata without affecting SHA2/SHAKE output)
+    return false;
+  }
+  sig_out[0] = SHRINCS_MODE_STATELESS;
+  for i: 0..<16 {
+    sig_out[1 + i] = sk80[48 + i];  // root_xmss
+    sig_out[17 + i] = sk80[64 + i]; // root_slh
+  }
+  return true;
+}
+
+// Signs `msg` via the 4,321-byte stateless SLH-DSA fallback path (safe without state).
+shrincs_sign_stateless :: (ws: [] SlhDsaWork, sk80: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> bool #export_c #effects(all) {
+  return shrincs_sign_stateless_p(shrincs_stateless_params(), ws, sk80, msg, ctx, sig_out);
+}
+
+shrincs_sign_auto_p :: (ps: SlhParams, ws: [] SlhDsaWork, st: [] ShrincsState, sk80: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> int #effects(all) {
+  if st.count != 1 { return 0; }
+  if st[0].initialized && !st[0].tainted && st[0].next_leaf < SHRINCS_XMSS_LEAVES {
+    if sig_out.count < SHRINCS_STATEFUL_SIG_BYTES { return 0; }
+    return ifx shrincs_sign_stateful(ws, st, sk80, msg, ctx, sig_out[0..<SHRINCS_STATEFUL_SIG_BYTES]) then SHRINCS_STATEFUL_SIG_BYTES else 0;
+  }
+  need := 33 + ps.sig_bytes;
+  if sig_out.count < need { return 0; }
+  return ifx shrincs_sign_stateless_p(ps, ws, sk80, msg, ctx, sig_out[0..<need]) then need else 0;
+}
+
+// Automatic SHRINCS wallet dispatcher: uses compact 659 B stateful signing when `st` is
+// untainted and has leaves remaining, otherwise falls back to 4,321 B stateless SLH-DSA.
+// Returns bytes written (`659` or `4321`), or `0` on refusal.
+shrincs_sign_auto :: (ws: [] SlhDsaWork, st: [] ShrincsState, sk80: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> int #export_c #effects(all) {
+  return shrincs_sign_auto_p(shrincs_stateless_params(), ws, st, sk80, msg, ctx, sig_out);
+}
+
+shrincs_verify_p :: (ps: SlhParams, ws: [] SlhDsaWork, pk32: [] u8, msg: [] u8, ctx: [] u8, sig: [] u8) -> bool #effects(all) {
+  if !ps.ok || ps.n != 16 || ws.count < 1 || pk32.count != SHRINCS_PK_BYTES { return false; }
+  if sig.count < 1 { return false; } // mutant: equivalent (every accepted mode requires sig.count == 659 or 33 + ps.sig_bytes >= 33, so sig.count == 1 also returns false)
+  prefix_buf: [258] u8;
+  pref_len := slh_build_prefix(ctx, false, prefix_buf[..]);
+  if pref_len < 0 { return false; } // mutant: equivalent (slh_build_prefix returns -1 on error or 2 + ctx.count >= 2)
+
+  mode := sig[0];
+  if mode == SHRINCS_MODE_STATEFUL {
+    if sig.count != SHRINCS_STATEFUL_SIG_BYTES { return false; }
+    if sig[1] != 0 || sig[2] >= SHRINCS_XMSS_LEAVES { return false; }
+    leaf_idx := cast(u32) sig[2];
+
+    px := shrincs_xmss_params();
+    shrincs_load_pk_seed(px, ws, pk32[0..<16]);
+
+    m16: [16] u8;
+    shrincs_stateful_msg16(sig[3..<19], pk32, leaf_idx, prefix_buf[0..<pref_len], msg, m16[..]);
+
+    cand_xmss: [16] u8;
+    slh_xmss_pk_from_sig(px, ws, SHRINCS_XMSS_LAYER, 0, leaf_idx, sig[35..<659], m16[..], cand_xmss[..]);
+
+    cand_dual: [16] u8;
+    shrincs_dual_root(ws, pk32[0..<16], cand_xmss[..], sig[19..<35], cand_dual[..]);
+    return cb_ct_equal(cand_dual[..], pk32[16..<32]) == CB_MAX64;
+  }
+
+  if mode == SHRINCS_MODE_STATELESS {
+    need := 33 + ps.sig_bytes;
+    if sig.count != need { return false; }
+    cand_dual: [16] u8;
+    shrincs_dual_root(ws, pk32[0..<16], sig[1..<17], sig[17..<33], cand_dual[..]);
+    if cb_ct_equal(cand_dual[..], pk32[16..<32]) != CB_MAX64 { return false; }
+
+    pk_slh: [32] u8;
+    for i: 0..<16 {
+      pk_slh[i] = pk32[i];
+      pk_slh[16 + i] = sig[17 + i];
+    }
+    return slh_verify_ext_p(ps, ws, pk_slh[..], msg, ctx, false, sig[33..<need]);
+  }
+  return false;
+}
+
+// Verifies either a 659-byte stateful SHRINCS signature or a 4,321-byte stateless fallback
+// signature against the unified 32-byte SHRINCS public key `pk32`.
+shrincs_verify :: (ws: [] SlhDsaWork, pk32: [] u8, msg: [] u8, ctx: [] u8, sig: [] u8) -> bool #export_c #effects(all) {
+  return shrincs_verify_p(shrincs_stateless_params(), ws, pk32, msg, ctx, sig);
+}
+
+#test "SHRINCS fast unit killers: state transitions, dual root, msg16 digest, and input refusals" {
+  ws: [1] SlhDsaWork;
+  empty_ws := ws[0..<0];
+  st: [1] ShrincsState;
+  two_st: [2] ShrincsState;
+
+  ps := shrincs_stateless_params();
+  px := shrincs_xmss_params();
+  #assert ps.ok && !ps.is_shake && ps.n == 16 && ps.h == 18 && ps.d == 3 && ps.hp == 6 && ps.a == 8 && ps.k == 16 && ps.wots_len == 35 && ps.m == 20 && ps.md_bytes == 16 && ps.tree_bytes == 2 && ps.leaf_bytes == 2 && ps.pk_bytes == 32 && ps.sk_bytes == 64 && ps.sig_bytes == SHRINCS_SLH_CORE_BYTES;
+  #assert px.ok && !px.is_shake && px.n == 16 && px.h == 4 && px.d == 1 && px.hp == 4 && px.a == 4 && px.k == 1 && px.wots_len == 35 && px.m == 16 && px.md_bytes == 16 && px.tree_bytes == 0 && px.leaf_bytes == 1 && px.pk_bytes == 32 && px.sk_bytes == 64 && px.sig_bytes == 624;
+
+  #assert !shrincs_state_init_fresh(st[0..<0]) && !shrincs_state_init_fresh(two_st[..]);
+  #assert !shrincs_state_mark_restored(st[0..<0]) && !shrincs_state_mark_restored(two_st[..]);
+  #assert shrincs_state_init_fresh(st[..]) && st[0].initialized && !st[0].tainted && st[0].next_leaf == 0;
+  #assert shrincs_state_mark_restored(st[..]) && st[0].initialized && st[0].tainted && st[0].next_leaf == SHRINCS_XMSS_LEAVES;
+
+  // Dual root & stateful_msg16 sensitivity to first/last bytes, ADRS, domain tag, and prefix
+  pks: [16] u8; rx: [16] u8; rs: [16] u8; d1: [16] u8; d2: [16] u8;
+  for i: 0..<16 { pks[i] = cast(u8) (i + 1); rx[i] = cast(u8) (i + 33); rs[i] = cast(u8) (i + 65); }
+  shrincs_dual_root(ws[..], pks[..], rx[..], rs[..], d1[..]);
+  // Independent manual check of shrincs_dual_root via slh_thash_wide at layer=0x53485201, type=7
+  adrs_ref: [32] u8; d_ref: [16] u8; ws_ref: [1] SlhDsaWork;
+  for i: 0..<16 { ws_ref[0].pk_seed[i] = pks[i]; }
+  slh_seed_hashes(px, ws_ref[..]);
+  slh_adrs_set_layer(adrs_ref[..], SHRINCS_XMSS_LAYER);
+  slh_adrs_set_type_clear(adrs_ref[..], SHRINCS_ADRS_DUAL_ROOT);
+  slh_thash_wide(px, ws_ref[..], adrs_ref[..], rx[..], rs[..], d_ref[..]);
+  #assert cb_ct_equal(d1[..], d_ref[..]) == CB_MAX64;
+  pks[0] ^= 1; shrincs_dual_root(ws[..], pks[..], rx[..], rs[..], d2[..]); pks[0] ^= 1;
+  #assert cb_ct_equal(d1[..], d2[..]) == 0;
+  rx[0] ^= 1; shrincs_dual_root(ws[..], pks[..], rx[..], rs[..], d2[..]); rx[0] ^= 1;
+  #assert cb_ct_equal(d1[..], d2[..]) == 0;
+  rs[0] ^= 1; shrincs_dual_root(ws[..], pks[..], rx[..], rs[..], d2[..]); rs[0] ^= 1;
+  #assert cb_ct_equal(d1[..], d2[..]) == 0;
+
+  pk32: [32] u8; sk80: [80] u8; seed48: [48] u8;
+  for i: 0..<32 { pk32[i] = cast(u8) (i + 9); }
+  m1: [16] u8; m_ref: [32] u8;
+  shrincs_stateful_msg16(rx[..], pk32[..], 0x0102, rs[0..<4], pks[0..<5], m1[..]);
+  // Independent contiguous SHA-256 reference of ("SHRINCS.stateful.msg.v1" || rx || pk32 || 0x0102 || rs[0..4] || pks[0..5])
+  cat_buf: [82] u8;
+  tstr := "SHRINCS.stateful.msg.v1";
+  for i: 0..<23 { cat_buf[i] = tstr[i]; }
+  for i: 0..<16 { cat_buf[23 + i] = rx[i]; }
+  for i: 0..<32 { cat_buf[39 + i] = pk32[i]; }
+  cat_buf[71] = 0x01; cat_buf[72] = 0x02;
+  for i: 0..<4 { cat_buf[73 + i] = rs[i]; }
+  for i: 0..<5 { cat_buf[77 + i] = pks[i]; }
+  #assert sha256_hash_checked(cat_buf[..], m_ref[..], false) == SHA_OK;
+  #assert cb_ct_equal(m1[..], m_ref[0..<16]) == CB_MAX64;
+
+  // Fast boundary checks on keygen, sign, auto, verify without running full trees
+  sig_sf: [SHRINCS_STATEFUL_SIG_BYTES] u8;
+  sig_sl: [SHRINCS_STATELESS_SIG_BYTES] u8;
+  big_ctx: [256] u8;
+  #assert !shrincs_keygen(empty_ws, seed48[..], pk32[..], sk80[..]);
+  #assert !shrincs_keygen(ws[..], seed48[0..<47], pk32[..], sk80[..]);
+  #assert !shrincs_keygen(ws[..], seed48[..], pk32[0..<31], sk80[..]);
+  #assert !shrincs_keygen(ws[..], seed48[..], pk32[..], sk80[0..<79]);
+
+  st[0] = ShrincsState.{};
+  #assert !shrincs_sign_stateful(ws[..], st[..], sk80[..], pks[..], rs[..], sig_sf[..]);
+  #assert shrincs_state_init_fresh(st[..]);
+  #assert !shrincs_sign_stateful(empty_ws, st[..], sk80[..], pks[..], rs[..], sig_sf[..]);
+  #assert !shrincs_sign_stateful(ws[..], two_st[..], sk80[..], pks[..], rs[..], sig_sf[..]);
+  #assert !shrincs_sign_stateful(ws[..], st[..], sk80[0..<79], pks[..], rs[..], sig_sf[..]);
+  #assert !shrincs_sign_stateful(ws[..], st[..], sk80[..], pks[..], rs[..], sig_sf[0..<658]);
+  #assert !shrincs_sign_stateful(ws[..], st[..], sk80[..], pks[..], big_ctx[..], sig_sf[..]);
+  #assert shrincs_sign_auto(ws[..], two_st[..], sk80[..], pks[..], rs[..], sig_sl[..]) == 0;
+  #assert shrincs_sign_auto(ws[..], st[..], sk80[..], pks[..], rs[..], sig_sf[0..<658]) == 0;
+  #assert shrincs_state_mark_restored(st[..]);
+  #assert shrincs_sign_auto(ws[..], st[..], sk80[..], pks[..], rs[..], sig_sl[0..<4320]) == 0;
+
+  #assert !shrincs_sign_stateless(empty_ws, sk80[..], pks[..], rs[..], sig_sl[..]);
+  #assert !shrincs_sign_stateless(ws[..], sk80[0..<79], pks[..], rs[..], sig_sl[..]);
+  #assert !shrincs_sign_stateless(ws[..], sk80[..], pks[..], rs[..], sig_sl[0..<4320]);
+  #assert !shrincs_sign_stateless(ws[..], sk80[..], pks[..], big_ctx[..], sig_sl[..]);
+
+  #assert !shrincs_verify(empty_ws, pk32[..], pks[..], rs[..], sig_sf[..]);
+  #assert !shrincs_verify(ws[..], pk32[0..<31], pks[..], rs[..], sig_sf[..]);
+  #assert !shrincs_verify(ws[..], pk32[..], pks[..], rs[..], sig_sf[0..<0]);
+  #assert !shrincs_verify(ws[..], pk32[..], pks[..], big_ctx[..], sig_sf[..]);
+  sig_sf[0] = SHRINCS_MODE_STATEFUL;
+  #assert !shrincs_verify(ws[..], pk32[..], pks[..], rs[..], sig_sf[0..<658]);
+  sig_sf[1] = 1;
+  #assert !shrincs_verify(ws[..], pk32[..], pks[..], rs[..], sig_sf[..]);
+  sig_sf[1] = 0; sig_sf[2] = 16;
+  #assert !shrincs_verify(ws[..], pk32[..], pks[..], rs[..], sig_sf[..]);
+  sig_sl[0] = SHRINCS_MODE_STATELESS;
+  #assert !shrincs_verify(ws[..], pk32[..], pks[..], rs[..], sig_sl[0..<4320]);
+  #assert !shrincs_verify(ws[..], pk32[..], pks[..], rs[..], sig_sl[..]);
+  sig_sf[0] = 0x03;
+  #assert !shrincs_verify(ws[..], pk32[..], pks[..], rs[..], sig_sf[..]);
+}
+
+#test "SHRINCS stateful XMSS mode: keygen, monotonic counter, fault self-check, leaf 15 exhaustion, and tamper refusals" #steps 800000000 {
+  ps_mini := SlhParams.{
+    ok = true, is_shake = false, n = 16, h = 2, d = 2, hp = 1, a = 2, k = 2,
+    wots_len = 35, m = 3, md_bytes = 1, tree_bytes = 1, leaf_bytes = 1,
+    pk_bytes = 32, sk_bytes = 64, sig_bytes = 1264
+  };
+  ps_bad := ps_mini; ps_bad.ok = false;
+  ps_n32 := ps_mini; ps_n32.n = 32;
+
+  ws: [1] SlhDsaWork;
+  empty_ws := ws[0..<0];
+  st: [1] ShrincsState;
+
+  seed48: [48] u8;
+  for i: 0..<48 { seed48[i] = cast,trunc(u8) (i * 7 + 3); }
+  pk32: [32] u8;
+  sk80: [80] u8;
+
+  #assert !shrincs_keygen_p(ps_bad, ws[..], seed48[..], pk32[..], sk80[..]);
+  #assert !shrincs_keygen_p(ps_n32, ws[..], seed48[..], pk32[..], sk80[..]);
+  #assert !shrincs_keygen_p(ps_mini, empty_ws, seed48[..], pk32[..], sk80[..]);
+  #assert shrincs_keygen_p(ps_mini, ws[..], seed48[..], pk32[..], sk80[..]);
+  #assert crypto_zeroed(ws[0].sk_seed[..]);
+  for i: 0..<48 { #assert sk80[i] == seed48[i]; }
+  for i: 0..<16 { #assert pk32[i] == seed48[32 + i]; }
+
+  msg := [7] u8.[98, 105, 116, 99, 111, 105, 110];
+  ctx := [6] u8.[98, 105, 112, 51, 54, 48];
+  big_ctx: [256] u8;
+  sig_sf: [SHRINCS_STATEFUL_SIG_BYTES] u8;
+  sig_sl: [1297] u8;
+
+  #assert shrincs_state_init_fresh(st[..]);
+  #assert shrincs_sign_auto_p(ps_mini, ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sf[0..<658]) == 0;
+  #assert shrincs_sign_auto_p(ps_mini, ws[..], st[..], sk80[..], msg[..], big_ctx[..], sig_sf[..]) == 0;
+  for i: 0..<659 { sig_sl[i] = 0xff; }
+  n_auto := shrincs_sign_auto_p(ps_mini, ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sl[0..<659]);
+  #assert n_auto == SHRINCS_STATEFUL_SIG_BYTES && st[0].next_leaf == 1;
+  #assert sig_sl[0] == SHRINCS_MODE_STATEFUL && sig_sl[1] == 0 && sig_sl[2] == 0;
+  // Verify exact PRF_msg determinism for R = sig_sl[3..<19]
+  r_exp: [16] u8; opt_exp: [16] u8; pref_exp: [258] u8;
+  plen := slh_build_prefix(ctx[..], false, pref_exp[..]);
+  for i: 0..<16 { opt_exp[i] = sk80[32 + i]; }
+  opt_exp[0] ^= 0;
+  slh_prf_msg(shrincs_xmss_params(), sk80[16..<32], opt_exp[..], pref_exp[0..<plen], msg[..], r_exp[..]);
+  #assert cb_ct_equal(sig_sl[3..<19], r_exp[..]) == CB_MAX64;
+  #assert shrincs_verify(ws[..], pk32[..], msg[..], ctx[..], sig_sl[0..<SHRINCS_STATEFUL_SIG_BYTES]);
+
+  // Fault-attack check: corrupting stored root_xmss in sk80 causes self-check refusal and zeroes sig_out.
+  bad_sk := sk80;
+  bad_sk[48] ^= 0x01;
+  sig_sf[0] = 0xaa;
+  #assert !shrincs_sign_stateful(ws[..], st[..], bad_sk[..], msg[..], ctx[..], sig_sf[..]);
+  #assert sig_sf[0] == 0 && st[0].next_leaf == 2;
+
+  // Jump to leaf 15 (max valid leaf = 15), verify opt_rand leaf-index XOR, high/low bytes, and exhaustion boundary.
+  st[0].next_leaf = 15;
+  for i: 0..<659 { sig_sf[i] = 0xff; }
+  #assert shrincs_sign_stateful(ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sf[..]);
+  #assert st[0].next_leaf == 16 && sig_sf[1] == 0 && sig_sf[2] == 15;
+  opt_exp[0] = sk80[32] ^ 15;
+  slh_prf_msg(shrincs_xmss_params(), sk80[16..<32], opt_exp[..], pref_exp[0..<plen], msg[..], r_exp[..]);
+  #assert cb_ct_equal(sig_sf[3..<19], r_exp[..]) == CB_MAX64;
+  #assert shrincs_verify(ws[..], pk32[..], msg[..], ctx[..], sig_sf[..]);
+  #assert !shrincs_sign_stateful(ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sf[..]);
+
+  bad_sf := sig_sf; bad_sf[1] = 1; // non-zero high byte of leaf_idx on otherwise valid signature!
+  #assert !shrincs_verify(ws[..], pk32[..], msg[..], ctx[..], bad_sf[..]);
+  // Crafted leaf_idx == 16 signature with matching synthetic dual root MUST be rejected at boundary!
+  forged16 := sig_sf;
+  forged16[1] = 0; forged16[2] = 16;
+  px16 := shrincs_xmss_params();
+  for i: 0..<16 { ws[0].sk_seed[i] = sk80[i]; }
+  shrincs_load_pk_seed(px16, ws[..], pk32[0..<16]);
+  pk16: [32] u8; m16_f: [16] u8; cand16: [16] u8; dual16: [16] u8; wad16: [32] u8;
+  for i: 0..<16 { pk16[i] = pk32[i]; }
+  // First compute dual root for kp=16 iteratively? No: m16 depends on pk16, so sign WOTS after fixing pk16?
+  // Wait: WOTS signature depends on m16 which depends on pk16 which depends on cand_xmss which depends on WOTS pubkey (NOT signature)!
+  // WOTS public key at kp=16 depends ONLY on sk_seed & pk_seed, NOT on m16!
+  wots_pk16: [16] u8;
+  slh_adrs_set_layer(wad16[..], SHRINCS_XMSS_LAYER);
+  slh_adrs_set_kp(wad16[..], 16);
+  slh_wots_pk_gen(px16, ws[..], wad16[..], wots_pk16[..]);
+  // Fold wots_pk16 up the 4 auth siblings in forged16[595..<659] (for idx=16, (16 >> k)&1 == 0 at k=0..3)
+  node16 := wots_pk16;
+  tad16: [32] u8;
+  slh_adrs_set_layer(tad16[..], SHRINCS_XMSS_LAYER);
+  slh_adrs_set_type_clear(tad16[..], SLH_ADRS_TREE);
+  for k: 0..<4 {
+    slh_adrs_set_chain_or_height(tad16[..], cast(u32) (k + 1));
+    slh_adrs_set_hash_or_index(tad16[..], cast(u32) (16 >> (k + 1)));
+    slh_thash_wide(px16, ws[..], tad16[..], node16[..], forged16[595 + k * 16 ..< 611 + k * 16], node16[..]);
+  }
+  shrincs_dual_root(ws[..], pk16[0..<16], node16[..], forged16[19..<35], dual16[..]);
+  for i: 0..<16 { pk16[16 + i] = dual16[i]; }
+  shrincs_stateful_msg16(forged16[3..<19], pk16[..], 16, pref_exp[0..<plen], msg[..], m16_f[..]);
+  for i: 0..<16 { ws[0].sk_seed[i] = sk80[i]; }
+  shrincs_load_pk_seed(px16, ws[..], pk16[0..<16]);
+  slh_wots_sign(px16, ws[..], m16_f[..], wad16[..], forged16[35..<595]);
+  #assert !shrincs_verify(ws[..], pk16[..], msg[..], ctx[..], forged16[..]);
+
+  bad_sf = sig_sf; bad_sf[20] ^= 0x01; // corrupt root_slh
+  #assert !shrincs_verify(ws[..], pk32[..], msg[..], ctx[..], bad_sf[..]);
+  bad_sf = sig_sf; bad_sf[100] ^= 0x01; // corrupt WOTS+
+  #assert !shrincs_verify(ws[..], pk32[..], msg[..], ctx[..], bad_sf[..]);
+}
+
+#test "SHRINCS stateless SLH-DSA fallback mode: tainted backup guard, round-trip, and tamper refusals" #steps 800000000 {
+  ps_mini := SlhParams.{
+    ok = true, is_shake = false, n = 16, h = 2, d = 2, hp = 1, a = 2, k = 2,
+    wots_len = 35, m = 3, md_bytes = 1, tree_bytes = 1, leaf_bytes = 1,
+    pk_bytes = 32, sk_bytes = 64, sig_bytes = 1264
+  };
+  ps_bad := ps_mini; ps_bad.ok = false;
+  ps_n32 := ps_mini; ps_n32.n = 32;
+
+  ws: [1] SlhDsaWork;
+  empty_ws := ws[0..<0];
+  st: [1] ShrincsState;
+  seed48: [48] u8;
+  for i: 0..<48 { seed48[i] = cast,trunc(u8) (i * 7 + 3); }
+  pk32: [32] u8;
+  sk80: [80] u8;
+  #assert shrincs_keygen_p(ps_mini, ws[..], seed48[..], pk32[..], sk80[..]);
+
+  msg := [7] u8.[98, 105, 116, 99, 111, 105, 110];
+  ctx := [6] u8.[98, 105, 112, 51, 54, 48];
+  big_ctx: [256] u8;
+  sig_sf: [SHRINCS_STATEFUL_SIG_BYTES] u8;
+  sig_sl: [1297] u8;
+
+  // Exhausted untainted state (`tainted == false, next_leaf == 16`) ALSO dispatches to stateless SLH-DSA!
+  st[0] = ShrincsState.{ initialized = true, tainted = false, next_leaf = SHRINCS_XMSS_LEAVES };
+  #assert shrincs_sign_auto_p(ps_mini, ws[..], st[..], sk80[..], msg[..], big_ctx[..], sig_sl[..]) == 0;
+  #assert shrincs_sign_auto_p(ps_mini, ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sl[..]) == 1297;
+
+  // Mark wallet restored -> tainted! Auto dispatcher falls back to stateless SLH-DSA!
+  #assert shrincs_state_mark_restored(st[..]);
+  st[0].next_leaf = 0; // Even with next_leaf == 0, tainted state MUST refuse stateful signing!
+  #assert !shrincs_sign_stateful(ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sf[..]);
+  #assert !shrincs_sign_stateless_p(ps_bad, ws[..], sk80[..], msg[..], ctx[..], sig_sl[..]);
+  #assert !shrincs_sign_stateless_p(ps_n32, ws[..], sk80[..], msg[..], ctx[..], sig_sl[..]);
+  #assert !shrincs_sign_stateless_p(ps_mini, empty_ws, sk80[..], msg[..], ctx[..], sig_sl[..]);
+  #assert !shrincs_sign_stateless_p(ps_mini, ws[..], sk80[0..<79], msg[..], ctx[..], sig_sl[..]);
+  #assert !shrincs_sign_stateless_p(ps_mini, ws[..], sk80[..], msg[..], ctx[..], sig_sl[0..<1296]);
+  #assert !shrincs_sign_stateless_p(ps_mini, ws[..], sk80[..], msg[..], big_ctx[..], sig_sl[..]);
+
+  n_sl := shrincs_sign_auto_p(ps_mini, ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sl[..]);
+  #assert n_sl == 1297 && sig_sl[0] == SHRINCS_MODE_STATELESS;
+  // Verify exact deterministic SLH-DSA R (`sig_sl[33..<49]`) from `sk_prf = sk80[16..<32]`
+  r_sl_exp: [16] u8; pref_sl: [258] u8;
+  plen_sl := slh_build_prefix(ctx[..], false, pref_sl[..]);
+  slh_prf_msg(ps_mini, sk80[16..<32], sk80[32..<48], pref_sl[0..<plen_sl], msg[..], r_sl_exp[..]);
+  #assert cb_ct_equal(sig_sl[33..<49], r_sl_exp[..]) == CB_MAX64;
+  #assert !shrincs_verify_p(ps_bad, ws[..], pk32[..], msg[..], ctx[..], sig_sl[..]);
+  #assert !shrincs_verify_p(ps_n32, ws[..], pk32[..], msg[..], ctx[..], sig_sl[..]);
+  #assert !shrincs_verify_p(ps_mini, empty_ws, pk32[..], msg[..], ctx[..], sig_sl[..]);
+  #assert !shrincs_verify_p(ps_mini, ws[..], pk32[0..<31], msg[..], ctx[..], sig_sl[..]);
+  #assert !shrincs_verify_p(ps_mini, ws[..], pk32[..], msg[..], ctx[..], sig_sl[0..<0]);
+  bad_1b := [1] u8.[0x03];
+  #assert !shrincs_verify_p(ps_mini, ws[..], pk32[..], msg[..], ctx[..], bad_1b[..]);
+  #assert shrincs_verify_p(ps_mini, ws[..], pk32[..], msg[..], ctx[..], sig_sl[..]);
+  #assert !shrincs_verify_p(ps_mini, ws[..], pk32[..], msg[..], ctx[..], sig_sl[0..<1296]);
+  #assert !shrincs_verify_p(ps_mini, ws[..], pk32[..], msg[0..<6], ctx[..], sig_sl[..]);
+
+  bad_sl := sig_sl; bad_sl[5] ^= 0x01; // corrupt root_xmss
+  #assert !shrincs_verify_p(ps_mini, ws[..], pk32[..], msg[..], ctx[..], bad_sl[..]);
+  bad_sl = sig_sl; bad_sl[20] ^= 0x01; // corrupt root_slh
+  #assert !shrincs_verify_p(ps_mini, ws[..], pk32[..], msg[..], ctx[..], bad_sl[..]);
+  bad_sl = sig_sl; bad_sl[200] ^= 0x01; // corrupt FORS/HT body
+  #assert !shrincs_verify_p(ps_mini, ws[..], pk32[..], msg[..], ctx[..], bad_sl[..]);
+}

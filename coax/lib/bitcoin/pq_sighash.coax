@@ -1,0 +1,339 @@
+// Streaming BIP-342 `TapSighash` for Post-Quantum Bitcoin (`pq_sighash.coax`).
+//
+// Pure `SHA-256` `#authority` unit with zero elliptic-curve, lattice, or hash-tree
+// dependencies and zero 4,096-byte `BT_TX` or 16-input `BT_IO` transaction caps.
+#load "pq_policy.coax";
+#load "pq_tx_helper.coax" #test;
+#authority;
+
+PQS_NO_CODESEP :: 0xffffffff;
+PQS_ANNEX_TAG :: 0x50;
+
+PQS_HT_DEFAULT :: 0;
+PQS_HT_ALL :: 1;
+PQS_HT_NONE :: 2;
+PQS_HT_SINGLE :: 3;
+PQS_HT_ANYONECANPAY :: 0x80;
+
+PqSpendCtx :: struct {
+  tx_bytes: [] u8;
+  t: Tx;
+  ins: [] TxIn;
+  outs: [] TxOut;
+  items: [] TxItem;
+  index: int;
+  spent: [] PqSpentCoin;
+}
+
+pqs_put :: (out: [] u8, at: int, s: [] u8) -> int #effects(all) {
+  for i: 0..<s.count { out[at + i] = s[i]; }
+  return at + s.count;
+}
+
+pqs_le :: (out: [] u8, at: int, v: int, n: int) -> int #effects(all) {
+  for i: 0..<n { out[at + i] = cast,trunc(u8) (v >> (8 * i)); }
+  return at + n;
+}
+
+pqs_sha_stream_chunk :: (st: [] u8, data: [] u8) #effects(all) {
+  at := 0;
+  while at < data.count {
+    end := at + 65536; if end > data.count { end = data.count; } // mutant: equivalent (SHA-256 streaming digest is invariant to chunk boundary)
+    #assert sha256_update_checked(st, data[at..<end], false) == SHA_OK;
+    at = end;
+  }
+}
+
+pqs_tap_hashes :: (sc: PqSpendCtx, h: [][32] u8) -> bool #effects(all) {
+  st: [SHA_STATE_BYTES] u8;
+  tmp: [9] u8;
+  b := sc.tx_bytes;
+
+  // h[0]: sha_prevouts
+  #assert sha256_init(st[..]) == SHA_OK;
+  for k: 0..<sc.t.nin {
+    op := sc.ins[k].outpoint;
+    #assert sha256_update_checked(st[..], b[op ..< op + 36], false) == SHA_OK;
+  }
+  #assert sha256_final_checked(st[..], h[0][..], false) == SHA_OK;
+
+  // h[1]: sha_amounts
+  #assert sha256_init(st[..]) == SHA_OK;
+  for k: 0..<sc.t.nin {
+    amt := sc.spent[k].amount;
+    if amt < 0 || amt > FEE_MAX_MONEY { return false; }
+    _ = pqs_le(tmp[..], 0, amt, 8);
+    #assert sha256_update_checked(st[..], tmp[0..<8], false) == SHA_OK;
+  }
+  #assert sha256_final_checked(st[..], h[1][..], false) == SHA_OK;
+
+  // h[2]: sha_scriptpubkeys
+  #assert sha256_init(st[..]) == SHA_OK;
+  for k: 0..<sc.t.nin {
+    spk := sc.spent[k].spk;
+    cn := tx_compact_write_vartime(tmp[..], 0, spk.count);
+    #assert sha256_update_checked(st[..], tmp[0..<cn], false) == SHA_OK;
+    pqs_sha_stream_chunk(st[..], spk);
+  }
+  #assert sha256_final_checked(st[..], h[2][..], false) == SHA_OK;
+
+  // h[3]: sha_sequences
+  #assert sha256_init(st[..]) == SHA_OK;
+  for k: 0..<sc.t.nin {
+    sq := sc.ins[k].sequence;
+    #assert sha256_update_checked(st[..], b[sq ..< sq + 4], false) == SHA_OK;
+  }
+  #assert sha256_final_checked(st[..], h[3][..], false) == SHA_OK;
+
+  // h[4]: sha_outputs
+  #assert sha256_init(st[..]) == SHA_OK;
+  for k: 0..<sc.t.nout {
+    o := sc.outs[k];
+    pqs_sha_stream_chunk(st[..], b[o.value ..< o.script + o.script_n]);
+  }
+  #assert sha256_final_checked(st[..], h[4][..], false) == SHA_OK;
+  return true;
+}
+
+pq_tapscript_sighash_vartime :: (sc: PqSpendCtx, leaf_version: int, script: [] u8,
+                                 annex: [] u8, codesep: int, hashtype: int, out32: [] u8) -> bool #export_c #effects(all) {
+  if out32.count != 32 || !pq_valid_hashtype(hashtype) { return false; }
+  if sc.t.code != TX_OK || sc.index < 0 || sc.index >= sc.t.nin || sc.spent.count != sc.t.nin { return false; }
+  if codesep < 0 || codesep > PQS_NO_CODESEP { return false; }
+  if annex.count > 0 && annex[0] != PQS_ANNEX_TAG { return false; }
+
+  base := hashtype & 3;
+  anyone := (hashtype & PQS_HT_ANYONECANPAY) != 0;
+  if base == PQS_HT_SINGLE && sc.index >= sc.t.nout { return false; }
+
+  leaf_hash: [32] u8;
+  if p2mr_leaf_hash_vartime(leaf_version, script, leaf_hash[..]) != P2MR_OK { return false; }
+
+  h: [5][32] u8;
+  if !pqs_tap_hashes(sc, h[..]) { return false; }
+
+  st: [SHA_STATE_BYTES] u8;
+  #assert bitcoin_tagged_init(st[..], BH_TAPSIGHASH) == SHA_OK;
+
+  b := sc.tx_bytes;
+  head: [10] u8; // head[0] == 0x00 epoch by zero-init
+  head[1] = cast(u8) hashtype;
+  for k: 0..<4 {
+    head[2 + k] = b[k];
+    head[6 + k] = b[sc.t.locktime + k];
+  }
+  #assert sha256_update_checked(st[..], head[..], false) == SHA_OK;
+
+  if !anyone {
+    for k: 0..<4 { #assert sha256_update_checked(st[..], h[k][..], false) == SHA_OK; }
+  }
+  if base != PQS_HT_SINGLE && base != PQS_HT_NONE {
+    #assert sha256_update_checked(st[..], h[4][..], false) == SHA_OK;
+  }
+
+  present := ifx annex.count > 0 then 1 else 0;
+  stype := [1] u8.[cast(u8) (2 + present)];
+  #assert sha256_update_checked(st[..], stype[..], false) == SHA_OK;
+
+  if anyone {
+    inp := sc.ins[sc.index];
+    #assert sha256_update_checked(st[..], b[inp.outpoint ..< inp.outpoint + 36], false) == SHA_OK;
+    amt_b: [9] u8;
+    _ = pqs_le(amt_b[..], 0, sc.spent[sc.index].amount, 8);
+    #assert sha256_update_checked(st[..], amt_b[0..<8], false) == SHA_OK;
+    spk := sc.spent[sc.index].spk;
+    cn := tx_compact_write_vartime(amt_b[..], 0, spk.count);
+    #assert sha256_update_checked(st[..], amt_b[0..<cn], false) == SHA_OK;
+    pqs_sha_stream_chunk(st[..], spk);
+    #assert sha256_update_checked(st[..], b[inp.sequence ..< inp.sequence + 4], false) == SHA_OK;
+  } else {
+    idx_b: [4] u8;
+    _ = pqs_le(idx_b[..], 0, sc.index, 4);
+    #assert sha256_update_checked(st[..], idx_b[..], false) == SHA_OK;
+  }
+
+  if present == 1 {
+    ast: [SHA_STATE_BYTES] u8; ac: [9] u8; ahash: [32] u8;
+    acn := tx_compact_write_vartime(ac[..], 0, annex.count);
+    #assert sha256_init(ast[..]) == SHA_OK;
+    #assert sha256_update_checked(ast[..], ac[0..<acn], false) == SHA_OK;
+    pqs_sha_stream_chunk(ast[..], annex);
+    #assert sha256_final_checked(ast[..], ahash[..], false) == SHA_OK;
+    #assert sha256_update_checked(st[..], ahash[..], false) == SHA_OK;
+  }
+
+  if base == PQS_HT_SINGLE {
+    ost: [SHA_STATE_BYTES] u8; ohash: [32] u8;
+    o := sc.outs[sc.index];
+    #assert sha256_init(ost[..]) == SHA_OK;
+    pqs_sha_stream_chunk(ost[..], b[o.value ..< o.script + o.script_n]);
+    #assert sha256_final_checked(ost[..], ohash[..], false) == SHA_OK;
+    #assert sha256_update_checked(st[..], ohash[..], false) == SHA_OK;
+  }
+
+  ext_tail: [37] u8; // ext_tail[32] == 0x00 key_version by zero-init
+  _ = pqs_put(ext_tail[..], 0, leaf_hash[..]);
+  _ = pqs_le(ext_tail[..], 33, codesep, 4);
+  #assert sha256_update_checked(st[..], ext_tail[..], false) == SHA_OK;
+  #assert sha256_final_checked(st[..], out32, false) == SHA_OK;
+  return true;
+}
+
+#test "PQ streaming TapSighash: exact byte-level BIP-342 SigMsg reference equivalence and all refusal boundaries" {
+  spk: [34] u8; spk[0] = 0x52; spk[1] = 32;
+  for i: 0..<32 { spk[2 + i] = cast(u8) (i + 1); }
+  spk2 := spk; spk2[33] ^= 0x55;
+  leaf := [3] u8.[0x51, 0xab, 0x51];
+  annex := [3] u8.[0x50, 0x11, 0x22];
+  bad_annex := [2] u8.[0x51, 0x00];
+  empty := leaf[0..<0];
+
+  // Build a 2-input, 1-output transaction (`nin = 2, nout = 1`) so `index == 1 >= nout` tests SINGLE refusal!
+  tx2: [256] u8;
+  tn2 := pq_build_2in_tx(85000, spk2[..], tx2[..]);
+  // Give locktime distinct bytes (`0x04030201`) and version (`0x02000000`)
+  tx2[tn2 - 4] = 1; tx2[tn2 - 3] = 2; tx2[tn2 - 2] = 3; tx2[tn2 - 1] = 4;
+  ins: [4] TxIn; outs: [4] TxOut; items: [8] TxItem;
+  t := tx_read_vartime(tx2[0..<tn2], true, ins[..], outs[..], items[..]);
+  spent := [2] PqSpentCoin.[PqSpentCoin.{ amount = 50000, spk = spk[..] }, PqSpentCoin.{ amount = 60000, spk = spk2[..] }];
+  sc := PqSpendCtx.{ tx_bytes = tx2[0..<tn2], t = t, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = spent[..] };
+
+  out: [32] u8;
+  le4: [4] u8; _ = pqs_le(le4[..], 0, 0x04030201, 4);
+  #assert le4[0] == 1 && le4[1] == 2 && le4[2] == 3 && le4[3] == 4;
+  annex1 := [1] u8.[0x50]; bad_annex1 := [1] u8.[0x51];
+  #assert !pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], bad_annex1[..], 0, 0, out[..]);
+  #assert pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], annex1[..], 0, 0, out[..]);
+  out_no_ax: [32] u8;
+  #assert pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 0, out_no_ax[..]);
+  #assert cb_ct_equal(out[..], out_no_ax[..]) == 0;
+  #assert !pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 0, out[0..<31]);
+  #assert !pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 4, out[..]);
+  #assert !pq_tapscript_sighash_vartime(sc, -1, leaf[..], empty, 0, 0, out[..]);
+  #assert !pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], empty, -1, 0, out[..]);
+  #assert !pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], empty, PQS_NO_CODESEP + 1, 0, out[..]);
+  #assert !pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], bad_annex[..], 0, 0, out[..]);
+
+  sc_bad_t := sc; sc_bad_t.t.code = 1;
+  #assert !pq_tapscript_sighash_vartime(sc_bad_t, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 0, out[..]);
+  sc_idx_neg := sc; sc_idx_neg.index = -1;
+  #assert !pq_tapscript_sighash_vartime(sc_idx_neg, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 0, out[..]);
+  sc_idx_hi := sc; sc_idx_hi.index = 2;
+  #assert !pq_tapscript_sighash_vartime(sc_idx_hi, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 0, out[..]);
+  sc_sp1 := sc; sc_sp1.spent = spent[0..<1];
+  #assert !pq_tapscript_sighash_vartime(sc_sp1, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 0, out[..]);
+
+  // Input 1 with SINGLE (`index == 1 >= nout == 1`) MUST refuse, while ALL (`1`) succeeds!
+  sc_in1 := sc; sc_in1.index = 1;
+  #assert !pq_tapscript_sighash_vartime(sc_in1, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, PQS_HT_SINGLE, out[..]);
+  #assert !pq_tapscript_sighash_vartime(sc_in1, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 0x83, out[..]);
+  #assert pq_tapscript_sighash_vartime(sc_in1, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, PQS_HT_ALL, out[..]);
+
+  // Spent amount boundaries (`0`, `FEE_MAX_MONEY`, `-1`, `FEE_MAX_MONEY + 1`)
+  sp_zero := [2] PqSpentCoin.[PqSpentCoin.{ amount = 0, spk = spk[..] }, PqSpentCoin.{ amount = FEE_MAX_MONEY, spk = spk2[..] }];
+  sc_zm := sc; sc_zm.spent = sp_zero[..];
+  #assert pq_tapscript_sighash_vartime(sc_zm, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 0, out[..]);
+  sp_neg := [2] PqSpentCoin.[PqSpentCoin.{ amount = -1, spk = spk[..] }, spent[1]];
+  sc_neg := sc; sc_neg.spent = sp_neg[..];
+  #assert !pq_tapscript_sighash_vartime(sc_neg, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 0, out[..]);
+  sp_ov := [2] PqSpentCoin.[PqSpentCoin.{ amount = FEE_MAX_MONEY + 1, spk = spk[..] }, spent[1]];
+  sc_ov := sc; sc_ov.spent = sp_ov[..];
+  #assert !pq_tapscript_sighash_vartime(sc_ov, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, 0, out[..]);
+
+  // Independent contiguous BIP-341/342 reference construction for:
+  //   (a) input 1, SIGHASH_DEFAULT (0), annex = [0x50, 0x11, 0x22], codesep = 0x01020304
+  //   (b) input 0, SIGHASH_SINGLE | ANYONECANPAY (0x83), no annex, codesep = PQS_NO_CODESEP
+  //   (c) input 0, SIGHASH_NONE (2), no annex, codesep = 0
+  lh: [32] u8;
+  #assert p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, leaf[..], lh[..]) == P2MR_OK;
+  hp: [32] u8; ha: [32] u8; hspk: [32] u8; hseq: [32] u8; hout: [32] u8; hanx: [32] u8; hsingle: [32] u8;
+  cat: [256] u8; p := 0;
+  p = pqs_put(cat[..], 0, tx2[ins[0].outpoint ..< ins[0].outpoint + 36]);
+  p = pqs_put(cat[..], p, tx2[ins[1].outpoint ..< ins[1].outpoint + 36]);
+  #assert sha256_hash_checked(cat[0..<p], hp[..], false) == SHA_OK;
+  p = pqs_le(cat[..], 0, 50000, 8); p = pqs_le(cat[..], p, 60000, 8);
+  #assert sha256_hash_checked(cat[0..<p], ha[..], false) == SHA_OK;
+  cat[0] = 34; p = pqs_put(cat[..], 1, spk[..]); cat[p] = 34; p = pqs_put(cat[..], p + 1, spk2[..]);
+  #assert sha256_hash_checked(cat[0..<p], hspk[..], false) == SHA_OK;
+  p = pqs_put(cat[..], 0, tx2[ins[0].sequence ..< ins[0].sequence + 4]);
+  p = pqs_put(cat[..], p, tx2[ins[1].sequence ..< ins[1].sequence + 4]);
+  #assert sha256_hash_checked(cat[0..<p], hseq[..], false) == SHA_OK;
+  out0_slice := tx2[outs[0].value ..< outs[0].script + outs[0].script_n];
+  #assert sha256_hash_checked(out0_slice, hout[..], false) == SHA_OK;
+  #assert sha256_hash_checked(out0_slice, hsingle[..], false) == SHA_OK;
+  cat[0] = 3; p = pqs_put(cat[..], 1, annex[..]);
+  #assert sha256_hash_checked(cat[0..<p], hanx[..], false) == SHA_OK;
+
+  // Case (a): input 1, DEFAULT (0), annex, codesep = 0x01020304
+  msg_a: [256] u8; ma := 0;
+  msg_a[0] = 0; msg_a[1] = 0; ma = 2;
+  ma = pqs_put(msg_a[..], ma, tx2[0..<4]);
+  ma = pqs_put(msg_a[..], ma, tx2[tn2 - 4 ..< tn2]);
+  ma = pqs_put(msg_a[..], ma, hp[..]); ma = pqs_put(msg_a[..], ma, ha[..]);
+  ma = pqs_put(msg_a[..], ma, hspk[..]); ma = pqs_put(msg_a[..], ma, hseq[..]);
+  ma = pqs_put(msg_a[..], ma, hout[..]);
+  msg_a[ma] = 3; ma += 1; // spend_type = 2 + 1
+  ma = pqs_le(msg_a[..], ma, 1, 4); // index = 1
+  ma = pqs_put(msg_a[..], ma, hanx[..]);
+  ma = pqs_put(msg_a[..], ma, lh[..]);
+  msg_a[ma] = 0; ma += 1;
+  ma = pqs_le(msg_a[..], ma, 0x01020304, 4);
+  exp_a: [32] u8; got_a: [32] u8;
+  #assert bitcoin_tagged_checked(BH_TAPSIGHASH, msg_a[0..<ma], exp_a[..], false) == SHA_OK;
+  #assert pq_tapscript_sighash_vartime(sc_in1, PQ_LEAF_TAPSCRIPT, leaf[..], annex[..], 0x01020304, PQS_HT_DEFAULT, got_a[..]);
+  #assert cb_ct_equal(got_a[..], exp_a[..]) == CB_MAX64;
+
+  // Case (b): input 0, SINGLE | ANYONECANPAY (0x83), no annex, codesep = PQS_NO_CODESEP
+  msg_b: [256] u8; mb := 0;
+  msg_b[0] = 0; msg_b[1] = 0x83; mb = 2;
+  mb = pqs_put(msg_b[..], mb, tx2[0..<4]);
+  mb = pqs_put(msg_b[..], mb, tx2[tn2 - 4 ..< tn2]);
+  msg_b[mb] = 2; mb += 1;
+  mb = pqs_put(msg_b[..], mb, tx2[ins[0].outpoint ..< ins[0].outpoint + 36]);
+  mb = pqs_le(msg_b[..], mb, 50000, 8);
+  msg_b[mb] = 34; mb = pqs_put(msg_b[..], mb + 1, spk[..]);
+  mb = pqs_put(msg_b[..], mb, tx2[ins[0].sequence ..< ins[0].sequence + 4]);
+  mb = pqs_put(msg_b[..], mb, hsingle[..]);
+  mb = pqs_put(msg_b[..], mb, lh[..]);
+  msg_b[mb] = 0; mb += 1;
+  mb = pqs_le(msg_b[..], mb, PQS_NO_CODESEP, 4);
+  exp_b: [32] u8; got_b: [32] u8;
+  #assert bitcoin_tagged_checked(BH_TAPSIGHASH, msg_b[0..<mb], exp_b[..], false) == SHA_OK;
+  #assert pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], empty, PQS_NO_CODESEP, 0x83, got_b[..]);
+  #assert cb_ct_equal(got_b[..], exp_b[..]) == CB_MAX64;
+
+  // Case (c): input 0, NONE (2) and ALL (1), exact independent reference match!
+  msg_c: [256] u8; mc := 0;
+  msg_c[0] = 0; msg_c[1] = PQS_HT_NONE; mc = 2;
+  mc = pqs_put(msg_c[..], mc, tx2[0..<4]);
+  mc = pqs_put(msg_c[..], mc, tx2[tn2 - 4 ..< tn2]);
+  mc = pqs_put(msg_c[..], mc, hp[..]); mc = pqs_put(msg_c[..], mc, ha[..]);
+  mc = pqs_put(msg_c[..], mc, hspk[..]); mc = pqs_put(msg_c[..], mc, hseq[..]);
+  msg_c[mc] = 2; mc += 1;
+  mc = pqs_le(msg_c[..], mc, 0, 4);
+  mc = pqs_put(msg_c[..], mc, lh[..]);
+  msg_c[mc] = 0; mc += 1;
+  mc = pqs_le(msg_c[..], mc, 0, 4);
+  exp_none: [32] u8; got_none: [32] u8; got_all: [32] u8;
+  #assert bitcoin_tagged_checked(BH_TAPSIGHASH, msg_c[0..<mc], exp_none[..], false) == SHA_OK;
+  #assert pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, PQS_HT_NONE, got_none[..]);
+  #assert cb_ct_equal(got_none[..], exp_none[..]) == CB_MAX64;
+
+  // ALL (`0x01`) has bit 0 set (`0x01 & 0x80 == 0` -> `!anyone`!), proving `0x80` mask doesn't misread bit 0!
+  msg_all: [256] u8; mall := 0;
+  msg_all[0] = 0; msg_all[1] = PQS_HT_ALL; mall = 2;
+  mall = pqs_put(msg_all[..], mall, tx2[0..<4]);
+  mall = pqs_put(msg_all[..], mall, tx2[tn2 - 4 ..< tn2]);
+  mall = pqs_put(msg_all[..], mall, hp[..]); mall = pqs_put(msg_all[..], mall, ha[..]);
+  mall = pqs_put(msg_all[..], mall, hspk[..]); mall = pqs_put(msg_all[..], mall, hseq[..]);
+  mall = pqs_put(msg_all[..], mall, hout[..]);
+  msg_all[mall] = 2; mall += 1;
+  mall = pqs_le(msg_all[..], mall, 0, 4);
+  mall = pqs_put(msg_all[..], mall, lh[..]);
+  msg_all[mall] = 0; mall += 1;
+  mall = pqs_le(msg_all[..], mall, 0, 4);
+  exp_all: [32] u8;
+  #assert bitcoin_tagged_checked(BH_TAPSIGHASH, msg_all[0..<mall], exp_all[..], false) == SHA_OK;
+  #assert pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, leaf[..], empty, 0, PQS_HT_ALL, got_all[..]);
+  #assert cb_ct_equal(got_all[..], exp_all[..]) == CB_MAX64;
+}

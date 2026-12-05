@@ -1,0 +1,143 @@
+// Post-Quantum Hardened Wallet Seed Backup Policy & Hybrid KEM Slot (`vault-wallet-pq.coax`).
+//
+// Closes the Harvest-Now-Decrypt-Later (HNDL) / ECC-break vulnerability in `vault-wallet.coax`:
+//   - In v1 (`vault-wallet.coax`), an optional `nostr` slot wraps the 32-byte Vault Master Key
+//     (VMK) using `secp256k1` NIP-44 self-ECDH to the user's public `npub`. If `secp256k1` is
+//     broken, an adversary holding the backup ciphertext and public `npub` recovers
+//     `VMK -> DEK -> BIP-39 master entropy`, compromising even post-quantum Bitcoin outputs
+//     derived from that seed.
+//   - Under v2 (`wb_pq_slots_check`, `wb_pq_verify`), ANY `secp256k1` NIP-44 `nostr` slot in the
+//     backup slot set is unconditionally refused (`WB_PQ_FORBIDDEN_NOSTR`).
+//   - Provides a crypto-agile hybrid `X25519 + ML-KEM-768 + XChaCha20-Poly1305` self-custody slot
+//     (`wb_pq_kem_slot_seal_det` / `wb_pq_kem_slot_open`) binding `(account, vault, kid)` into the
+//     transcript and AEAD associated data so VMK recovery remains post-quantum secure.
+#load "vault-wallet.coax";
+#load "../crypto/pqc_envelope.coax";
+#authority;
+
+WB_PQ_FORBIDDEN_NOSTR :: 20;
+WB_PQ_KEM_VMK_BOX_BYTES :: 1203;   // PQC_SEAL768_OVERHEAD (1171) + VMK (32)
+WB_PQ_AAD_MAX :: 160;
+
+// Checks that a wallet backup slot set satisfies all `vault-wallet` rules AND contains
+// zero classical `secp256k1` NIP-44 `nostr` slots.
+wb_pq_slots_check :: (slots: string) -> int #export_c #effects(all) {
+  s := wb_slots_read(slots);
+  if s.code != WB_OK { return s.code; }
+  if s.nostr > 0 { return WB_PQ_FORBIDDEN_NOSTR; }
+  return wb_enough(s.prf, s.recovery);
+}
+
+// Verifies a complete backup (`passkey-prf` + `scrypt` `recovery`) under the post-quantum
+// v2 policy: refuses if any `secp256k1` `nostr` slot is present before opening the seed.
+wb_pq_verify :: (object: [] u8, slots: string, account: string, epoch: int,
+                 prf: [] u8, credential: [] u8, recovery_secret: [] u8, entropy: [] u8) -> int #export_c #effects(all) {
+  code := wb_pq_slots_check(slots);
+  if code != WB_OK { return code; }
+  return wb_verify(object, slots, account, epoch, prf, credential, recovery_secret, entropy);
+}
+
+wb_pq_build_aad :: (account: string, vault: string, aad_out: [] u8) -> int #effects(all) {
+  if !wb_account_ok(account) || !vt_hex64(vault) { return -1; }
+  prefix := "openagents.wallet-backup.pq-slot.v2:";
+  need := prefix.count + account.count + 1 + vault.count;
+  if aad_out.count < need { return -1; }
+  n := 0;
+  for i: 0..<prefix.count { aad_out[n] = prefix[i]; n += 1; }
+  for i: 0..<account.count { aad_out[n] = account[i]; n += 1; }
+  aad_out[n] = ':'; n += 1;
+  for i: 0..<vault.count { aad_out[n] = vault[i]; n += 1; }
+  return n;
+}
+
+// Seals the 32-byte VMK to the user's hybrid `X25519 + ML-KEM-768` public key (`pub1216`),
+// binding `(account, vault, kid)` into both HKDF key derivation and XChaCha20-Poly1305 AAD.
+wb_pq_kem_slot_seal_det :: (pub1216: [] u8, kid: u64, account: string, vault: string,
+                            vmk32: [] u8, rand88: [] u8, box_out: [] u8) -> bool #export_c #effects(all) {
+  if vmk32.count != 32 || box_out.count != WB_PQ_KEM_VMK_BOX_BYTES { return false; }
+  aad: [WB_PQ_AAD_MAX] u8;
+  an := wb_pq_build_aad(account, vault, aad[..]);
+  if an < 0 { return false; } // mutant: equivalent (wb_pq_build_aad returns -1 on error or >= 103 on valid 31B account + 64B vault, never 0 or 1)
+  return pqc_envelope_seal_det(pub1216, kid, aad[0..<an], vmk32, rand88, box_out);
+}
+
+// Opens the 32-byte VMK from a `WB_PQ_KEM_VMK_BOX_BYTES` capsule using the user's 96-byte
+// hybrid `X25519 + ML-KEM-768` seed (`seed96`), refusing wrong `kid`, `account`, or `vault`.
+wb_pq_kem_slot_open_seed :: (seed96: [] u8, expected_kid: u64, account: string, vault: string,
+                             box: [] u8, vmk_out32: [] u8) -> bool #export_c #effects(all) {
+  if vmk_out32.count != 32 || box.count != WB_PQ_KEM_VMK_BOX_BYTES { return false; }
+  aad: [WB_PQ_AAD_MAX] u8;
+  an := wb_pq_build_aad(account, vault, aad[..]);
+  if an < 0 { return false; } // mutant: equivalent (wb_pq_build_aad returns -1 on error or >= 103 on valid 31B account + 64B vault, never 0 or 1)
+  return pqc_envelope_open_seed(seed96, expected_kid, aad[0..<an], box, vmk_out32);
+}
+
+#test "PQ wallet backup policy refuses secp256k1 nostr slots and seals/opens VMK via hybrid X25519+ML-KEM-768" #steps 3000000000 {
+  j: [WB_SLOTS_TEXT_MAX] u8;
+  two := wbt_join(j[..], WBT_SLOT_PRF, WBT_SLOT_RECOVERY, "");
+  #assert wb_pq_slots_check(two) == WB_OK;
+
+  j3: [WB_SLOTS_TEXT_MAX] u8;
+  three := wbt_join(j3[..], WBT_SLOT_PRF, WBT_SLOT_RECOVERY, WBT_SLOT_NOSTR);
+  // Classical v1 accepts the NIP-44 nostr slot; PQ v2 refuses it unconditionally!
+  #assert wb_slots_check(three) == WB_OK;
+  #assert wb_pq_slots_check(three) == WB_PQ_FORBIDDEN_NOSTR;
+  #assert wb_pq_slots_check(WBT_SLOT_PRF) == WB_NEEDS_RECOVERY;
+  #assert wb_pq_slots_check("") == WB_TOO_MANY;
+
+  // Full backup make + PQ verify passes with PRF + scrypt recovery, and refuses if nostr slot or bad slot is passed.
+  fresh: [WB_FRESH] u8; vt_hex_test(WBT_FRESH, fresh[..]);
+  prf: [32] u8; vt_hex_test(WBT_PRF_SECRET, prf[..]);
+  cred: [20] u8; #assert vt_b64(WBT_CREDENTIAL, cred[..], 20);
+  sec: [32] u8; vt_hex_test(WBT_CODE_SECRET, sec[..]);
+  salt: [16] u8; #assert vt_b64(WBT_CODE_SALT, salt[..], 16);
+  seed16: [16] u8; for i: 0..<16 { seed16[i] = cast(u8) (i + 5); }
+  slots_buf: [WB_SLOTS_TEXT_MAX] u8; object_buf: [WB_OBJECT_MAX] u8;
+  m := wb_make(slots_buf[..], object_buf[..], WBT_ACCOUNT, 1, WBT_T0, seed16[..], prf[..], cred[..], "openagents.com", "Mac (test)", sec[..], salt[..], 17, fresh[..]);
+  #assert m.code == WB_OK;
+  #assert wb_pq_verify(object_buf[0..<m.object], cast(string) slots_buf[0..<m.slots], WBT_ACCOUNT, 1, prf[..], cred[..], sec[..], seed16[..]) == WB_OK;
+  #assert wb_pq_verify(object_buf[0..<m.object], three, WBT_ACCOUNT, 1, prf[..], cred[..], sec[..], seed16[..]) == WB_PQ_FORBIDDEN_NOSTR;
+  // Empty credential returns WB_INPUT in wb_verify, proving wb_pq_verify short-circuits on WB_SLOT (1) first:
+  #assert wb_pq_verify(object_buf[0..<m.object], "{}", WBT_ACCOUNT, 1, prf[..], cred[0..<0], sec[..], seed16[..]) == WB_SLOT;
+
+  // Exact AAD layout & exact capacity boundary checks
+  want_aad := "openagents.wallet-backup.pq-slot.v2:acct_aaaaaaaaaaaaaaaaaaaaaaaaaa:7c952b756eb12f1c1ed5f876e4a94d97e5b554b7fc1373c1ce3fc4d7e556a845";
+  aad_buf: [WB_PQ_AAD_MAX] u8;
+  #assert wb_pq_build_aad(WBT_ACCOUNT, WBT_VAULT, aad_buf[0..<want_aad.count - 1]) == -1;
+  #assert wb_pq_build_aad(WBT_ACCOUNT, WBT_VAULT, aad_buf[0..<want_aad.count]) == want_aad.count;
+  #assert cast(string) aad_buf[0..<want_aad.count] == want_aad;
+  #assert wb_pq_build_aad("bad", WBT_VAULT, slots_buf[..]) == -1;
+  #assert wb_pq_build_aad(WBT_ACCOUNT, "bad", slots_buf[..]) == -1;
+
+  // Hybrid X25519 + ML-KEM-768 VMK slot round-trip and domain/tamper refusals
+  seed96: [96] u8; rand88: [88] u8;
+  for i: 0..<96 { seed96[i] = cast,trunc(u8) (i * 19 + 7); }
+  for i: 0..<88 { rand88[i] = cast,trunc(u8) (i * 29 + 11); }
+  pub1216: [PQC_KEM768_PUB_BYTES] u8;
+  dk2432: [PQC_KEM768_DK_BYTES] u8;
+  #assert pqc_kem768_keygen(seed96[..], pub1216[..], dk2432[..]);
+
+  vmk: [32] u8; vt_hex_test(WBT_VMK, vmk[..]);
+  box: [WB_PQ_KEM_VMK_BOX_BYTES] u8;
+  out_vmk: [33] u8;
+  kid: u64 = 1;
+
+  #assert !wb_pq_kem_slot_seal_det(pub1216[..], kid, WBT_ACCOUNT, WBT_VAULT, vmk[0..<31], rand88[..], box[..]);
+  #assert !wb_pq_kem_slot_seal_det(pub1216[..], kid, WBT_ACCOUNT, WBT_VAULT, vmk[..], rand88[..], box[0..<1202]);
+  #assert !wb_pq_kem_slot_seal_det(pub1216[..], kid, "bad", WBT_VAULT, vmk[..], rand88[..], box[..]);
+  #assert wb_pq_kem_slot_seal_det(pub1216[..], kid, WBT_ACCOUNT, WBT_VAULT, vmk[..], rand88[..], box[..]);
+
+  #assert !wb_pq_kem_slot_open_seed(seed96[..], kid, WBT_ACCOUNT, WBT_VAULT, box[0..<1202], out_vmk[0..<32]);
+  #assert !wb_pq_kem_slot_open_seed(seed96[..], kid, WBT_ACCOUNT, WBT_VAULT, box[..], out_vmk[0..<31]);
+  #assert !wb_pq_kem_slot_open_seed(seed96[..], kid, WBT_ACCOUNT, WBT_VAULT, box[..], out_vmk[..]);
+  #assert !wb_pq_kem_slot_open_seed(seed96[..], kid, "bad", WBT_VAULT, box[..], out_vmk[0..<32]);
+  #assert !wb_pq_kem_slot_open_seed(seed96[..], kid + 1, WBT_ACCOUNT, WBT_VAULT, box[..], out_vmk[0..<32]);
+  #assert !wb_pq_kem_slot_open_seed(seed96[..], kid, "acct_bbbbbbbbbbbbbbbbbbbbbbbbbb", WBT_VAULT, box[..], out_vmk[0..<32]);
+  #assert !wb_pq_kem_slot_open_seed(seed96[..], kid, WBT_ACCOUNT, "1111111111111111111111111111111111111111111111111111111111111111", box[..], out_vmk[0..<32]);
+
+  #assert wb_pq_kem_slot_open_seed(seed96[..], kid, WBT_ACCOUNT, WBT_VAULT, box[..], out_vmk[0..<32]);
+  #assert cb_ct_equal(out_vmk[0..<32], vmk[..]) == CB_MAX64;
+
+  tampered := box; tampered[90] ^= 0x01; // corrupt ML-KEM-768 ct
+  #assert !wb_pq_kem_slot_open_seed(seed96[..], kid, WBT_ACCOUNT, WBT_VAULT, tampered[..], out_vmk[0..<32]);
+}

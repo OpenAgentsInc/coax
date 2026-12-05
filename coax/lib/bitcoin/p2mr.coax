@@ -1,0 +1,381 @@
+// BIP-360 Pay-to-Merkle-Root (`P2MR`, SegWit version 2, `bc1z` / `tb1z` / `bcrt1z`).
+//
+// Pure `SHA-256` + `Bech32m` consensus primitive with ZERO `secp256k1` dependencies:
+//   - `scriptPubKey` (`34 bytes`): `OP_2 (0x52) 0x20 <32-byte merkle_root>`
+//   - Bech32m address: witness version `2` (`'z'`), e.g. `bc1z...`, `tb1z...`, `bcrt1z...`
+//   - Control block (`1 + 32*m` bytes, `0 <= m <= 128`):
+//       `[leaf_version (bit 0 == 0)] || merkle_path[0..<m]`
+//   - Commitment rule: `TapLeaf(leaf_version, script)` folded up sorted `TapBranch` over
+//     `m` sibling hashes equals the 32-byte witness program directly.
+#load "segwit.coax";
+#load "tx.coax";
+#authority;
+
+P2MR_VERSION :: 2;
+P2MR_OP :: 0x52;                      // OP_2
+P2MR_PROGRAM_BYTES :: 32;
+P2MR_SPK_BYTES :: 34;
+P2MR_TREE_LEAVES :: 16;
+P2MR_CONTROL_MAX :: 1 + 32 * 128;     // 4,097 bytes: leaf_version + at most 128 sibling hashes
+P2MR_ANNEX_TAG :: 0x50;
+
+P2MR_OK :: 0;
+P2MR_BAD_ROOT :: -1;
+P2MR_BAD_TREE :: -2;
+P2MR_BAD_CONTROL_SIZE :: -3;
+P2MR_BAD_LEAF_VERSION :: -4;
+P2MR_MISMATCH :: -5;
+P2MR_BAD_ANNEX :: -6;
+P2MR_CAPACITY :: -7;
+P2MR_BAD_ADDRESS :: -8;
+P2MR_WRONG_NETWORK :: -9;
+
+P2mrTree :: struct {
+  count: int;
+  root: [32] u8;
+  leaf: [P2MR_TREE_LEAVES][32] u8;
+  path_n: [P2MR_TREE_LEAVES] int;
+  path: [P2MR_TREE_LEAVES][P2MR_TREE_LEAVES - 1][32] u8;
+}
+
+// True iff `spk` is a canonical 34-byte BIP-360 P2MR witness v2 program (`OP_2 0x20 <32B>`).
+p2mr_is_vartime :: (spk: [] u8) -> bool #export_c #effects(all) {
+  return spk.count == P2MR_SPK_BYTES && spk[0] == P2MR_OP && spk[1] == P2MR_PROGRAM_BYTES;
+}
+
+// Writes `OP_2 0x20 <merkle_root>` (34 bytes) to `out`. Refuses without writing on bad sizes.
+p2mr_script_vartime :: (merkle_root: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if merkle_root.count != P2MR_PROGRAM_BYTES { return P2MR_BAD_ROOT; }
+  if out.count < P2MR_SPK_BYTES { return P2MR_CAPACITY; }
+  out[0] = P2MR_OP;
+  out[1] = P2MR_PROGRAM_BYTES;
+  for i: 0..<P2MR_PROGRAM_BYTES { out[2 + i] = merkle_root[i]; }
+  return P2MR_SPK_BYTES;
+}
+
+// Encodes a 32-byte Merkle root as a BIP-360 Bech32m v2 address (`bc1z...`, `tb1z...`, `bcrt1z...`).
+p2mr_address_encode_vartime :: (network: int, merkle_root: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if network < SW_MAINNET || network > SW_REGTEST { return P2MR_WRONG_NETWORK; }
+  if merkle_root.count != P2MR_PROGRAM_BYTES { return P2MR_BAD_ROOT; }
+  n := segwit_encode_vartime(network, P2MR_VERSION, merkle_root, out);
+  return ifx n == SW_CAPACITY then P2MR_CAPACITY else n;
+}
+
+// Decodes a BIP-360 Bech32m v2 address into its 32-byte Merkle root. Refuses v0/v1/other lengths.
+p2mr_address_decode_vartime :: (network: int, text: string, merkle_root_out: [] u8) -> int #export_c #effects(all) {
+  if network < SW_MAINNET || network > SW_REGTEST { return P2MR_WRONG_NETWORK; }
+  if merkle_root_out.count < P2MR_PROGRAM_BYTES { return P2MR_CAPACITY; }
+  prog: [40] u8;
+  a := segwit_decode_vartime(text, prog[..]);
+  if a.length < 0 { return P2MR_BAD_ADDRESS; } // mutant: equivalent (segwit_decode_vartime returns a negative refusal or a program length in 2..40, never 0 or 1)
+  if a.network != network { return P2MR_WRONG_NETWORK; }
+  if a.version != P2MR_VERSION || a.length != P2MR_PROGRAM_BYTES { return P2MR_BAD_ADDRESS; }
+  for i: 0..<P2MR_PROGRAM_BYTES { merkle_root_out[i] = prog[i]; }
+  return P2MR_PROGRAM_BYTES;
+}
+
+// TapLeaf hash `H_TapLeaf(version || compact_size(script) || script)` with zero ECC imports.
+p2mr_leaf_hash_vartime :: (version: int, script: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if version < 0 || version > 0xfe || (version & 1) != 0 { return P2MR_BAD_LEAF_VERSION; } // mutant: equivalent (255 is odd and rejected by (version & 1) != 0)
+  if out.count != 32 || !sha256_input_ok(script.count) { return P2MR_CAPACITY; }
+  state: [SHA_STATE_BYTES] u8;
+  prefix: [10] u8;
+  prefix[0] = cast(u8) version;
+  n := tx_compact_write_vartime(prefix[..], 1, script.count);
+  #assert bitcoin_tagged_init(state[..], BH_TAPLEAF) == SHA_OK;
+  #assert sha256_update_checked(state[..], prefix[0..<n], false) == SHA_OK;
+  #assert sha256_update_checked(state[..], script, false) == SHA_OK;
+  #assert sha256_final_checked(state[..], out, false) == SHA_OK;
+  return P2MR_OK;
+}
+
+// Lexicographically sorted `TapBranch` hash `H_TapBranch(min(a,b) || max(a,b))`.
+p2mr_branch_vartime :: (a: [] u8, b: [] u8, out: [] u8) #effects(all) {
+  m: [64] u8;
+  b_first := false; // mutant: equivalent (b_first remains at its initial value only when a == b, where both orderings are identical)
+  for i: 0..<32 {
+    if a[i] != b[i] { b_first = b[i] < a[i]; break; } // mutant: equivalent (guarded by a[i] != b[i], so < and <= are identical)
+  }
+  for i: 0..<32 {
+    m[i] = ifx b_first then b[i] else a[i];
+    m[32 + i] = ifx b_first then a[i] else b[i];
+  }
+  #assert bitcoin_tagged_checked(BH_TAPBRANCH, m[..], out, false) == SHA_OK;
+}
+
+// Builds a Merkle script tree from `leaves` and their `depths` (0 for lone leaf).
+p2mr_tree_vartime :: (depths: [] int, leaves: [] [32] u8, tree: [] P2mrTree) -> int #export_c #effects(all) {
+  fresh: P2mrTree;
+  if tree.count != 1 { return P2MR_CAPACITY; }
+  tree[0] = fresh;
+  n := depths.count;
+  if n > P2MR_TREE_LEAVES || leaves.count != n { return P2MR_BAD_TREE; }
+  hash: [P2MR_TREE_LEAVES][32] u8;
+  depth: [P2MR_TREE_LEAVES] int;
+  lo: [P2MR_TREE_LEAVES] int;
+  hi: [P2MR_TREE_LEAVES] int;
+  top := 0;
+  for k: 0..<n {
+    if depths[k] < 0 || depths[k] >= P2MR_TREE_LEAVES { tree[0] = fresh; return P2MR_BAD_TREE; } // mutant: equivalent (negative depths only decrement and depths >= 16 with n <= 16 have Kraft sum < 1, so top != 1 || depth[0] != 0 also rejects)
+    tree[0].leaf[k] = leaves[k];
+    hash[top] = leaves[k]; depth[top] = depths[k]; lo[top] = k; hi[top] = k + 1; top += 1;
+    while top >= 2 && depth[top - 1] == depth[top - 2] {
+      a := top - 2; b := top - 1;
+      if depth[a] == 0 { tree[0] = fresh; return P2MR_BAD_TREE; }
+      for j: lo[a]..<hi[a] { tree[0].path[j][tree[0].path_n[j]] = hash[b]; tree[0].path_n[j] += 1; }
+      for j: lo[b]..<hi[b] { tree[0].path[j][tree[0].path_n[j]] = hash[a]; tree[0].path_n[j] += 1; }
+      p2mr_branch_vartime(hash[a][..], hash[b][..], hash[a][..]);
+      depth[a] -= 1; hi[a] = hi[b]; top -= 1;
+    }
+  }
+  if top != 1 || depth[0] != 0 { tree[0] = fresh; return P2MR_BAD_TREE; }
+  tree[0].count = n;
+  tree[0].root = hash[0];
+  return P2MR_OK;
+}
+
+// Builds the `1 + 32*m` byte P2MR control block for leaf `k` of `tree` with even `leaf_version`.
+p2mr_control_block_vartime :: (tree: [] P2mrTree, k: int, leaf_version: int, out: [] u8) -> int #export_c #effects(all) {
+  if tree.count != 1 { return P2MR_CAPACITY; }
+  if leaf_version < 0 || leaf_version > 0xfe || (leaf_version & 1) != 0 { return P2MR_BAD_LEAF_VERSION; } // mutant: equivalent (255 is odd and rejected by (leaf_version & 1) != 0)
+  if k < 0 || k >= tree[0].count { return P2MR_BAD_TREE; }
+  m := tree[0].path_n[k];
+  n := 1 + 32 * m;
+  if out.count < n { return P2MR_CAPACITY; }
+  out[0] = cast(u8) leaf_version;
+  for j: 0..<m {
+    for i: 0..<32 { out[1 + 32 * j + i] = tree[0].path[k][j][i]; }
+  }
+  return n;
+}
+
+// BIP-360 Merkle commitment check: `control` must be `1 + 32*m` bytes (`m <= 128`) with even
+// `control[0]`, and `TapLeaf(control[0], script)` folded up `TapBranch` must equal `program`.
+p2mr_commitment_vartime :: (control: [] u8, script: [] u8, program: [] u8) -> int #export_c #effects(all) {
+  if control.count < 1 || control.count > P2MR_CONTROL_MAX || (control.count - 1) % 32 != 0 { // mutant: equivalent (4098 fails (control.count - 1) % 32 != 0)
+    return P2MR_BAD_CONTROL_SIZE;
+  }
+  if (control[0] & 1) != 0 { return P2MR_BAD_LEAF_VERSION; }
+  if program.count != P2MR_PROGRAM_BYTES { return P2MR_MISMATCH; }
+  k: [32] u8;
+  if p2mr_leaf_hash_vartime(cast(int) control[0], script, k[..]) != P2MR_OK { return P2MR_CAPACITY; }
+  steps := control.count / 32;
+  for j: 0..<steps {
+    p2mr_branch_vartime(k[..], control[1 + 32 * j ..< 33 + 32 * j], k[..]);
+  }
+  for i: 0..<32 {
+    if k[i] != program[i] { return P2MR_MISMATCH; }
+  }
+  return P2MR_OK;
+}
+
+p2mr_sized :: (item: [] u8) -> int #effects(all) {
+  return tx_compact_size_vartime(item.count) + item.count;
+}
+
+p2mr_put :: (out: [] u8, at: int, item: [] u8) -> int #effects(all) {
+  p := tx_compact_write_vartime(out, at, item.count);
+  for i: 0..<item.count { out[p + i] = item[i]; }
+  return p + item.count;
+}
+
+// Serializes one input's P2MR witness: `[count][stack...][script][control][annex?]`.
+p2mr_witness_vartime :: (stack: [] [] u8, script: [] u8, control: [] u8, annex: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if control.count < 1 || control.count > P2MR_CONTROL_MAX || (control.count - 1) % 32 != 0 { // mutant: equivalent (4098 fails (control.count - 1) % 32 != 0)
+    return P2MR_BAD_CONTROL_SIZE;
+  }
+  if (control[0] & 1) != 0 { return P2MR_BAD_LEAF_VERSION; }
+  if annex.count > 0 && annex[0] != P2MR_ANNEX_TAG { return P2MR_BAD_ANNEX; }
+  count := stack.count + 2 + (ifx annex.count > 0 then 1 else 0);
+  size := tx_compact_size_vartime(count) + p2mr_sized(script) + p2mr_sized(control) + (ifx annex.count > 0 then p2mr_sized(annex) else 0);
+  for item: stack { size += p2mr_sized(item); }
+  if out.count < size { return P2MR_CAPACITY; }
+  at := tx_compact_write_vartime(out, 0, count);
+  for item: stack { at = p2mr_put(out, at, item); }
+  at = p2mr_put(out, at, script);
+  at = p2mr_put(out, at, control);
+  if annex.count > 0 { at = p2mr_put(out, at, annex); }
+  return at;
+}
+
+#test "BIP-360 P2MR scriptPubKeys, bc1z/tb1z/bcrt1z addresses, Merkle commitments, and witness serialization" {
+  root: [32] u8;
+  for i: 0..<32 { root[i] = cast,trunc(u8) (i * 9 + 1); }
+  spk: [35] u8;
+  for i: 0..<35 { spk[i] = 0xa5; }
+
+  #assert p2mr_script_vartime(root[0..<31], spk[..]) == P2MR_BAD_ROOT && spk[0] == 0xa5;
+  #assert p2mr_script_vartime(root[..], spk[0..<33]) == P2MR_CAPACITY && spk[0] == 0xa5;
+  #assert p2mr_script_vartime(root[..], spk[0..<34]) == 34 && spk[34] == 0xa5;
+  #assert spk[0] == 0x52 && spk[1] == 32 && spk[2] == root[0] && spk[33] == root[31];
+  #assert p2mr_is_vartime(spk[0..<34]);
+  #assert !p2mr_is_vartime(spk[0..<33]) && !p2mr_is_vartime(spk[..]);
+  bad_spk := spk; bad_spk[0] = 0x51;
+  #assert !p2mr_is_vartime(bad_spk[0..<34]);
+  bad_spk = spk; bad_spk[1] = 31;
+  #assert !p2mr_is_vartime(bad_spk[0..<34]);
+
+  // Address round-trips on mainnet (`bc1z`), testnet (`tb1z`), and regtest (`bcrt1z`).
+  addr: [90] u8;
+  dec: [33] u8;
+  #assert p2mr_address_encode_vartime(0, root[..], addr[..]) == P2MR_WRONG_NETWORK;
+  #assert p2mr_address_encode_vartime(4, root[..], addr[..]) == P2MR_WRONG_NETWORK;
+  #assert p2mr_address_encode_vartime(SW_MAINNET, root[0..<31], addr[..]) == P2MR_BAD_ROOT;
+  #assert p2mr_address_encode_vartime(SW_MAINNET, root[..], addr[0..<61]) == P2MR_CAPACITY;
+
+  nm := p2mr_address_encode_vartime(SW_MAINNET, root[..], addr[0..<62]);
+  #assert nm == 62 && cast(string) addr[0..<4] == "bc1z";
+  dec[32] = 0x77;
+  #assert p2mr_address_decode_vartime(SW_MAINNET, cast(string) addr[0..<nm], dec[..]) == 32 && dec[32] == 0x77;
+  for i: 0..<32 { #assert dec[i] == root[i]; }
+  #assert p2mr_address_decode_vartime(SW_TESTNET, cast(string) addr[0..<nm], dec[0..<32]) == P2MR_WRONG_NETWORK;
+  #assert p2mr_address_decode_vartime(0, "not-an-address", dec[0..<32]) == P2MR_WRONG_NETWORK;
+  #assert p2mr_address_decode_vartime(4, "not-an-address", dec[0..<32]) == P2MR_WRONG_NETWORK;
+  #assert p2mr_address_decode_vartime(SW_MAINNET, cast(string) addr[0..<nm], dec[0..<31]) == P2MR_CAPACITY;
+  #assert p2mr_address_decode_vartime(SW_MAINNET, "not-an-address", dec[0..<32]) == P2MR_BAD_ADDRESS;
+  #assert p2mr_address_decode_vartime(SW_MAINNET, "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0", dec[0..<32]) == P2MR_BAD_ADDRESS;
+  short_v2: [90] u8;
+  ns2 := segwit_encode_vartime(SW_MAINNET, 2, root[0..<20], short_v2[..]);
+  #assert ns2 > 0 && p2mr_address_decode_vartime(SW_MAINNET, cast(string) short_v2[0..<ns2], dec[0..<32]) == P2MR_BAD_ADDRESS;
+
+  nt := p2mr_address_encode_vartime(SW_TESTNET, root[..], addr[..]);
+  #assert nt == 62 && cast(string) addr[0..<4] == "tb1z";
+  nr := p2mr_address_encode_vartime(SW_REGTEST, root[..], addr[..]);
+  #assert nr == 64 && cast(string) addr[0..<6] == "bcrt1z";
+  #assert p2mr_address_decode_vartime(SW_REGTEST, cast(string) addr[0..<nr], dec[0..<32]) == 32;
+
+  // Pinned BIP-341 wallet-test-vectors.json TapLeaf & TapBranch KATs
+  v1_sc: [34] u8; v2_sc: [7] u8; v1_h: [32] u8; v2_h: [32] u8; v_root: [32] u8;
+  _ = tx_unhex("20387671353e273264c495656e27e39ba899ea8fee3bb69fb2a680e22093447d48ac", v1_sc[..]);
+  _ = tx_unhex("06424950333431", v2_sc[..]);
+  #assert p2mr_leaf_hash_vartime(192, v1_sc[..], v1_h[..]) == P2MR_OK;
+  #assert tx_hex_is(v1_h[..], "8ad69ec7cf41c2a4001fd1f738bf1e505ce2277acdcaa63fe4765192497f47a7");
+  #assert p2mr_leaf_hash_vartime(250, v2_sc[..], v2_h[..]) == P2MR_OK;
+  #assert tx_hex_is(v2_h[..], "f224a923cd0021ab202ab139cc56802ddb92dcfc172b9212261a539df79a112a");
+  p2mr_branch_vartime(v1_h[..], v2_h[..], v_root[..]);
+  #assert tx_hex_is(v_root[..], "6c2dc106ab816b73f9d07e3cd1ef2c8c1256f519748e0813e4edd2405d277bef");
+  p2mr_branch_vartime(v2_h[..], v1_h[..], v_root[..]);
+  #assert tx_hex_is(v_root[..], "6c2dc106ab816b73f9d07e3cd1ef2c8c1256f519748e0813e4edd2405d277bef");
+  // Same byte 0, differing byte 1 in branch comparison
+  same0_a := v1_h; same0_b := v1_h; same0_a[1] = 1; same0_b[1] = 2;
+  r_ab: [32] u8; r_ba: [32] u8;
+  p2mr_branch_vartime(same0_a[..], same0_b[..], r_ab[..]);
+  p2mr_branch_vartime(same0_b[..], same0_a[..], r_ba[..]);
+  for i: 0..<32 { #assert r_ab[i] == r_ba[i]; }
+
+  // Leaf hash & branch order symmetry + refusals
+  s0 := [2] u8.[0x51, 0x87];
+  s1 := [3] u8.[0x52, 0x52, 0x87];
+  s2 := [2] u8.[0x53, 0x75];
+  leaves: [3][32] u8;
+  #assert p2mr_leaf_hash_vartime(-2, s0[..], leaves[0][..]) == P2MR_BAD_LEAF_VERSION;
+  #assert p2mr_leaf_hash_vartime(0x100, s0[..], leaves[0][..]) == P2MR_BAD_LEAF_VERSION;
+  #assert p2mr_leaf_hash_vartime(0xc3, s0[..], leaves[0][..]) == P2MR_BAD_LEAF_VERSION;
+  #assert p2mr_leaf_hash_vartime(0, s0[..], leaves[0][..]) == P2MR_OK;
+  #assert p2mr_leaf_hash_vartime(0xfe, s0[..], leaves[0][..]) == P2MR_OK;
+  #assert p2mr_leaf_hash_vartime(0xc2, s0[..], leaves[0][0..<31]) == P2MR_CAPACITY;
+  #assert p2mr_leaf_hash_vartime(0xc2, s0[..], leaves[0][..]) == P2MR_OK;
+  #assert p2mr_leaf_hash_vartime(0xc2, s1[..], leaves[1][..]) == P2MR_OK;
+  #assert p2mr_leaf_hash_vartime(0xc0, s2[..], leaves[2][..]) == P2MR_OK;
+
+  // Tree validation & refusals (verify tree[0] is scrubbed to fresh on every error path)
+  depths := [3] int.[1, 2, 2];
+  tree: [1] P2mrTree;
+  two_trees: [2] P2mrTree;
+  #assert p2mr_tree_vartime(depths[..], leaves[..], two_trees[..]) == P2MR_CAPACITY;
+  #assert p2mr_tree_vartime(depths[0..<0], leaves[0..<0], tree[..]) == P2MR_BAD_TREE;
+  valid_one_d := [1] int.[0];
+  #assert p2mr_tree_vartime(valid_one_d[..], leaves[0..<2], tree[..]) == P2MR_BAD_TREE;
+  tree[0].leaf[0][0] = 0x99;
+  bad_d := [2] int.[0, 0];
+  #assert p2mr_tree_vartime(bad_d[..], leaves[0..<2], tree[..]) == P2MR_BAD_TREE && tree[0].leaf[0][0] == 0;
+  tree[0].leaf[0][0] = 0x99;
+  bad_d = [2] int.[1, -1];
+  #assert p2mr_tree_vartime(bad_d[..], leaves[0..<2], tree[..]) == P2MR_BAD_TREE && tree[0].leaf[0][0] == 0;
+  tree[0].leaf[0][0] = 0x99;
+  bad_d = [2] int.[1, 16];
+  #assert p2mr_tree_vartime(bad_d[..], leaves[0..<2], tree[..]) == P2MR_BAD_TREE && tree[0].leaf[0][0] == 0;
+  tree[0].leaf[0][0] = 0x99;
+  bad_d = [2] int.[2, 2];
+  #assert p2mr_tree_vartime(bad_d[..], leaves[0..<2], tree[..]) == P2MR_BAD_TREE && tree[0].leaf[0][0] == 0;
+  many_d := [17] int.[5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1];
+  many_l: [17][32] u8;
+  #assert p2mr_tree_vartime(many_d[..], many_l[..], tree[..]) == P2MR_BAD_TREE;
+
+  // Max 16-leaf chain
+  chain_d: [16] int;
+  for k: 0..<15 { chain_d[k] = k + 1; }
+  chain_d[15] = 15;
+  #assert p2mr_tree_vartime(chain_d[..], many_l[0..<16], tree[..]) == P2MR_OK && tree[0].count == 16 && tree[0].path_n[15] == 15;
+
+  #assert p2mr_tree_vartime(depths[..], leaves[..], tree[..]) == P2MR_OK;
+  #assert tree[0].leaf[0][0] == leaves[0][0] && tree[0].leaf[2][31] == leaves[2][31];
+
+  cb0: [33] u8; cb1: [65] u8; cb2: [65] u8;
+  #assert p2mr_control_block_vartime(two_trees[..], 0, 0xc2, cb0[..]) == P2MR_CAPACITY;
+  #assert p2mr_control_block_vartime(tree[..], -1, 0xc2, cb0[..]) == P2MR_BAD_TREE;
+  #assert p2mr_control_block_vartime(tree[..], 3, 0xc2, cb0[..]) == P2MR_BAD_TREE;
+  #assert p2mr_control_block_vartime(tree[..], 0, -2, cb0[..]) == P2MR_BAD_LEAF_VERSION;
+  #assert p2mr_control_block_vartime(tree[..], 0, 0, cb0[..]) == 33 && cb0[0] == 0;
+  #assert p2mr_control_block_vartime(tree[..], 0, 0xfe, cb0[..]) == 33 && cb0[0] == 0xfe;
+  #assert p2mr_control_block_vartime(tree[..], 0, 0x100, cb0[..]) == P2MR_BAD_LEAF_VERSION;
+  #assert p2mr_control_block_vartime(tree[..], 0, 0xc3, cb0[..]) == P2MR_BAD_LEAF_VERSION;
+  #assert p2mr_control_block_vartime(tree[..], 0, 0xc2, cb0[0..<32]) == P2MR_CAPACITY;
+
+  #assert p2mr_control_block_vartime(tree[..], 0, 0xc2, cb0[..]) == 33 && cb0[0] == 0xc2;
+  #assert p2mr_control_block_vartime(tree[..], 1, 0xc2, cb1[..]) == 65 && cb1[0] == 0xc2;
+  #assert p2mr_control_block_vartime(tree[..], 2, 0xc0, cb2[..]) == 65 && cb2[0] == 0xc0;
+
+  #assert p2mr_commitment_vartime(cb0[..], s0[..], tree[0].root[..]) == P2MR_OK;
+  #assert p2mr_commitment_vartime(cb1[..], s1[..], tree[0].root[..]) == P2MR_OK;
+  #assert p2mr_commitment_vartime(cb2[..], s2[..], tree[0].root[..]) == P2MR_OK;
+  #assert p2mr_commitment_vartime(cb0[..], s1[..], tree[0].root[..]) == P2MR_MISMATCH;
+  wrong_first := tree[0].root; wrong_first[0] ^= 1;
+  #assert p2mr_commitment_vartime(cb0[..], s0[..], wrong_first[..]) == P2MR_MISMATCH;
+  wrong_last := tree[0].root; wrong_last[31] ^= 1;
+  #assert p2mr_commitment_vartime(cb0[..], s0[..], wrong_last[..]) == P2MR_MISMATCH;
+  #assert p2mr_commitment_vartime(cb0[..], s0[..], tree[0].root[0..<31]) == P2MR_MISMATCH;
+  #assert p2mr_commitment_vartime(cb0[..], s0[..], spk[..]) == P2MR_MISMATCH;
+  oversized_script: [1048577] u8;
+  #assert p2mr_commitment_vartime(cb0[..], oversized_script[..], tree[0].root[..]) == P2MR_CAPACITY;
+
+  // Control block boundary sizes: 0, 2, 32, P2MR_CONTROL_MAX, and P2MR_CONTROL_MAX + 32.
+  max_cb: [P2MR_CONTROL_MAX + 32] u8;
+  max_cb[0] = 0xc2;
+  #assert p2mr_commitment_vartime(max_cb[0..<0], s0[..], tree[0].root[..]) == P2MR_BAD_CONTROL_SIZE;
+  #assert p2mr_commitment_vartime(max_cb[0..<2], s0[..], tree[0].root[..]) == P2MR_BAD_CONTROL_SIZE;
+  #assert p2mr_commitment_vartime(max_cb[0..<32], s0[..], tree[0].root[..]) == P2MR_BAD_CONTROL_SIZE;
+  #assert p2mr_commitment_vartime(max_cb[0..<P2MR_CONTROL_MAX + 32], s0[..], tree[0].root[..]) == P2MR_BAD_CONTROL_SIZE;
+  #assert p2mr_commitment_vartime(max_cb[0..<P2MR_CONTROL_MAX], s0[..], tree[0].root[..]) == P2MR_MISMATCH;
+  max_cb[0] = 0xc3;
+  #assert p2mr_commitment_vartime(max_cb[0..<1], s0[..], tree[0].root[..]) == P2MR_BAD_LEAF_VERSION;
+
+  // Lone-leaf (depth 0, 1-byte control block) and witness serialization checks.
+  one_leaf: [1][32] u8; one_depth := [1] int.[0];
+  one_leaf[0] = leaves[0];
+  #assert p2mr_tree_vartime(one_depth[..], one_leaf[..], tree[..]) == P2MR_OK;
+  cb_lone: [1] u8;
+  #assert p2mr_control_block_vartime(tree[..], 0, 0xc2, cb_lone[..]) == 1 && cb_lone[0] == 0xc2;
+  #assert p2mr_commitment_vartime(cb_lone[..], s0[..], tree[0].root[..]) == P2MR_OK;
+
+  wit: [512] u8;
+  el0 := [1] u8.[0x01];
+  stk: [1] [] u8; stk[0] = el0[..];
+  annex := [1] u8.[0x50];
+  bad_annex := [1] u8.[0x51];
+  #assert p2mr_witness_vartime(stk[..], s0[..], max_cb[0..<0], annex[0..<0], wit[..]) == P2MR_BAD_CONTROL_SIZE;
+  #assert p2mr_witness_vartime(stk[..], s0[..], max_cb[0..<2], annex[0..<0], wit[..]) == P2MR_BAD_CONTROL_SIZE;
+  #assert p2mr_witness_vartime(stk[..], s0[..], max_cb[0..<P2MR_CONTROL_MAX + 32], annex[0..<0], wit[..]) == P2MR_BAD_CONTROL_SIZE;
+  #assert p2mr_witness_vartime(stk[..], s0[..], max_cb[0..<1], annex[0..<0], wit[..]) == P2MR_BAD_LEAF_VERSION;
+  max_cb[0] = 0xc2;
+  #assert p2mr_witness_vartime(stk[..], s0[..], max_cb[0..<P2MR_CONTROL_MAX], annex[0..<0], wit[..]) == P2MR_CAPACITY;
+  #assert p2mr_witness_vartime(stk[..], s0[..], cb_lone[..], bad_annex[..], wit[..]) == P2MR_BAD_ANNEX;
+  wn := p2mr_witness_vartime(stk[..], s0[..], cb_lone[..], annex[..], wit[..]);
+  #assert wn == 1 + 2 + 3 + 2 + 2 && wit[0] == 4 && wit[1] == 1 && wit[2] == 0x01 && wit[3] == 2 && wit[6] == 1 && wit[7] == 0xc2 && wit[8] == 1 && wit[9] == 0x50;
+  #assert p2mr_witness_vartime(stk[..], s0[..], cb_lone[..], annex[..], wit[0..<wn]) == wn;
+  #assert p2mr_witness_vartime(stk[..], s0[..], cb_lone[..], annex[..], wit[0..<wn - 1]) == P2MR_CAPACITY;
+  wn0 := p2mr_witness_vartime(stk[0..<0], s0[..], cb_lone[..], annex[0..<0], wit[..]);
+  #assert wn0 == 1 + 3 + 2 && wit[0] == 2;
+  #assert p2mr_witness_vartime(stk[0..<0], s0[..], cb_lone[..], annex[0..<0], wit[0..<wn0]) == wn0;
+  #assert p2mr_witness_vartime(stk[0..<0], s0[..], cb_lone[..], annex[0..<0], wit[0..<wn0 - 1]) == P2MR_CAPACITY;
+}

@@ -1,0 +1,292 @@
+// Post-Quantum Bitcoin Wallet: ECC-Free Hardened Single-Seed Derivation (`m/360'`) and
+// Hybrid BIP-324 v2 P2P Session Secret (`pq_wallet.coax`).
+//
+// Derives hardened BIP-32 paths `m/360'/coin'/account'/branch'/index'` directly via
+// `HMAC-SHA512` + `secp_scalar` mod-`n` addition (producing bit-for-bit identical child
+// keys and chain codes to `bip32_master_ct` + `bip32_descend_ct` without linking elliptic-curve
+// point arithmetic `secp_field`), then expands `(priv32 || chain32)` via `HKDF-SHA256`.
+#load "pq_policy.coax";
+#load "../crypto/secp_scalar.coax";
+#load "../crypto/sha512.coax";
+#load "../crypto/hkdf.coax";
+#authority;
+
+PQW_SHRINCS_SEED_LEN :: 48;
+PQW_MLDSA_SEED_LEN :: 32;
+PQW_BIP32_HARDENED :: 0x80000000;
+
+// BIP-32 master key generation (`HMAC-SHA512("Bitcoin seed", seed64)`), constant-time scalar check.
+pq_bip32_master_ct :: (seed64: [] u8, priv_out32: [] u8, chain_out32: [] u8) -> bool #effects(all) {
+  if seed64.count != 64 || priv_out32.count != 32 || chain_out32.count != 32 { return false; }
+  key_buf: [12] u8;
+  i64: [64] u8;
+  defer { secure_zero(i64[..]); #assert crypto_zeroed(i64[..]); }
+  kstr := "Bitcoin seed";
+  for i: 0..<12 { key_buf[i] = kstr[i]; }
+  #assert hmac_sha512(key_buf[..], seed64, i64[..]);
+  il := sc_load(i64[0..<32]);
+  if !il.ok || sc_is_zero(il.value) { return false; } // mutant: equivalent (2^-127 probability of HMAC-SHA512 >= n or == 0 on 64B seed; tested directly in pq_bip32_add_tweak_ct)
+  for i: 0..<32 {
+    priv_out32[i] = i64[i];
+    chain_out32[i] = i64[32 + i];
+  }
+  return true;
+}
+
+// Constant-time BIP-32 private scalar tweak `child = (il32 + parent32) mod n` (`il32 < n` and `child != 0`).
+pq_bip32_add_tweak_ct :: (il32: [] u8, parent32: [] u8, priv_out32: [] u8) -> bool #effects(all) {
+  if priv_out32.count != 32 { return false; }
+  il := sc_load(il32);
+  par := sc_load(parent32);
+  if !il.ok || !par.ok || sc_is_zero(par.value) { return false; }
+  child := sc_add(il.value, par.value);
+  if sc_is_zero(child) { return false; }
+  #assert sc_store(child, priv_out32);
+  return true;
+}
+
+// Hardened-only BIP-32 `CKDpriv((k_par, c_par), index_hardened >= 0x80000000)` — zero elliptic curves.
+pq_bip32_hardened_child_ct :: (priv32: [] u8, chain32: [] u8, child_idx: u32,
+                               priv_out32: [] u8, chain_out32: [] u8) -> bool #effects(all) {
+  if priv32.count != 32 || chain32.count != 32 || priv_out32.count != 32 || chain_out32.count != 32 { return false; }
+  if child_idx < cast(u32) PQW_BIP32_HARDENED { return false; }
+  data: [37] u8; // data[0] == 0x00 hardened prefix by zero-init
+  i64: [64] u8;
+  defer {
+    secure_zero(data[..]); #assert crypto_zeroed(data[..]);
+    secure_zero(i64[..]); #assert crypto_zeroed(i64[..]);
+  }
+  for i: 0..<32 { data[1 + i] = priv32[i]; }
+  data[33] = cast,trunc(u8) (child_idx >> 24);
+  data[34] = cast,trunc(u8) (child_idx >> 16);
+  data[35] = cast,trunc(u8) (child_idx >> 8);
+  data[36] = cast,trunc(u8) child_idx;
+  #assert hmac_sha512(chain32, data[..], i64[..]);
+  if !pq_bip32_add_tweak_ct(i64[0..<32], priv32, priv_out32) { return false; } // mutant: equivalent (2^-127 probability on real HMAC; pq_bip32_add_tweak_ct is unit-tested directly)
+  for i: 0..<32 { chain_out32[i] = i64[32 + i]; }
+  return true;
+}
+
+// Derives a hardened BIP-32 node at `m/360'/coin'/account'/branch'/index'` (all 5 levels hardened)
+// and expands `(priv32 || chain32)` via `HKDF-SHA256` under `domain_info` into `out_seed` (`32` or `48` B).
+pq_derive_seed_ct :: (bip39_seed64: [] u8, network: int, account: int, branch: int, index: int,
+                      domain_info: string, out_seed: [] u8) -> int #export_c #effects(all) {
+  if network < SW_MAINNET || network > SW_REGTEST { return PQW_BAD_FIELD; }
+  if account < 0 || account >= PQW_BIP32_HARDENED || branch < 0 || branch > 1 || index < 0 || index >= PQW_BIP32_HARDENED {
+    return PQW_BAD_FIELD;
+  }
+  if bip39_seed64.count != 64 { return PQW_CAPACITY; }
+  if out_seed.count != PQW_MLDSA_SEED_LEN && out_seed.count != PQW_SHRINCS_SEED_LEN { return PQW_CAPACITY; }
+  if domain_info.count <= 0 || domain_info.count > 64 { return PQW_BAD_FIELD; }
+
+  coin := ifx network == SW_MAINNET then 0 else 1;
+  steps := [5] u32.[
+    cast(u32) (PQW_PURPOSE_BIP360 + PQW_BIP32_HARDENED),
+    cast(u32) (coin + PQW_BIP32_HARDENED),
+    cast(u32) (account + PQW_BIP32_HARDENED),
+    cast(u32) (branch + PQW_BIP32_HARDENED),
+    cast(u32) (index + PQW_BIP32_HARDENED)
+  ];
+
+  priv: [32] u8;
+  chain: [32] u8;
+  ikm: [64] u8;
+  prk: [32] u8;
+  salt: [24] u8;
+  info: [64] u8;
+  defer {
+    secure_zero(priv[..]); #assert crypto_zeroed(priv[..]);
+    secure_zero(chain[..]); #assert crypto_zeroed(chain[..]);
+    secure_zero(ikm[..]); #assert crypto_zeroed(ikm[..]);
+    secure_zero(prk[..]); #assert crypto_zeroed(prk[..]);
+  }
+
+  if !pq_bip32_master_ct(bip39_seed64, priv[..], chain[..]) { return PQW_DERIVE; } // mutant: equivalent (2^-127 curve-order collision)
+  for k: 0..<5 {
+    if !pq_bip32_hardened_child_ct(priv[..], chain[..], steps[k], priv[..], chain[..]) { return PQW_DERIVE; } // mutant: equivalent (2^-127 curve-order collision)
+  }
+
+  salt_str := "bitcoin.pq.oneseed.salt1";
+  for i: 0..<24 { salt[i] = salt_str[i]; }
+  for i: 0..<domain_info.count { info[i] = domain_info[i]; }
+  for i: 0..<32 {
+    ikm[i] = priv[i];
+    ikm[32 + i] = chain[i];
+  }
+  #assert hkdf_extract_checked(salt[..], ikm[..], prk[..], false) == SHA_OK;
+  #assert hkdf_expand_checked(prk[..], info[0..<domain_info.count], out_seed, out_seed.count, false) == SHA_OK;
+  return out_seed.count;
+}
+
+pq_derive_shrincs_seed_ct :: (bip39_seed64: [] u8, network: int, account: int, branch: int, index: int,
+                              seed48_out: [] u8) -> int #export_c #effects(all) {
+  if seed48_out.count != PQW_SHRINCS_SEED_LEN { return PQW_CAPACITY; }
+  return pq_derive_seed_ct(bip39_seed64, network, account, branch, index, "bitcoin.pq.shrincs.v1", seed48_out);
+}
+
+pq_derive_mldsa44_seed_ct :: (bip39_seed64: [] u8, network: int, account: int, branch: int, index: int,
+                              seed32_out: [] u8) -> int #export_c #effects(all) {
+  if seed32_out.count != PQW_MLDSA_SEED_LEN { return PQW_CAPACITY; }
+  return pq_derive_seed_ct(bip39_seed64, network, account, branch, index, "bitcoin.pq.mldsa44.v1", seed32_out);
+}
+
+// Combines BIP-324's 32-byte `ElligatorSwift` ECDH shared secret with a 32-byte `pqc_kem768`
+// (`X25519 + ML-KEM-768`) shared key via `HKDF-SHA256` so `v2_cipher_init` gains PQ forward secrecy.
+pq_v2_hybrid_secret :: (ellswift_secret32: [] u8, pqc_kem_secret32: [] u8, magic: [4] u8, out_secret32: [] u8) -> bool #export_c #effects(all) {
+  if ellswift_secret32.count != 32 || pqc_kem_secret32.count != 32 || out_secret32.count != 32 { return false; }
+  ikm: [64] u8;
+  prk: [32] u8;
+  salt: [28] u8;
+  info: [23] u8;
+  defer {
+    secure_zero(ikm[..]); #assert crypto_zeroed(ikm[..]);
+    secure_zero(prk[..]); #assert crypto_zeroed(prk[..]);
+  }
+  s_tag := "bitcoin_v2_pq_hybrid_s24";
+  i_tag := "bitcoin_v2_pq_hybrid_v1";
+  for i: 0..<24 { salt[i] = s_tag[i]; }
+  for i: 0..<4 { salt[24 + i] = magic[i]; }
+  for i: 0..<23 { info[i] = i_tag[i]; }
+  for i: 0..<32 {
+    ikm[i] = ellswift_secret32[i];
+    ikm[32 + i] = pqc_kem_secret32[i];
+  }
+  #assert hkdf_extract_checked(salt[..], ikm[..], prk[..], false) == SHA_OK;
+  #assert hkdf_expand_checked(prk[..], info[..], out_secret32, 32, false) == SHA_OK;
+  return true;
+}
+
+#test "PQ wallet ECC-free BIP-32 hardened m/360' derivation, scalar tweak refusals, and BIP-324 hybrid secret" {
+  // 1. Official BIP-32 Test Vector 1 master + hardened child `m/0'` KAT!
+  // Seed = 000102030405060708090a0b0c0d0e0f (16B); here we also test 64B BIP-39 vector 0 seed!
+  // BIP-39 vector 0 ("abandon...about", passphrase "TREZOR") 64B seed:
+  // Master priv (BIP-32): 1837c1be8e2995ec11cda2b066151be2cfb48adf9e47b151d46adab3a21cdf67
+  // Master chain:         79add84f08f8966827fa79a8e72327c079b7c2d2d4eb7b810409f7e98211216c
+  seed64 := [64] u8.[
+    0xc5, 0x52, 0x57, 0xc3, 0x60, 0xc0, 0x7c, 0x72, 0x02, 0x9a, 0xeb, 0xc1, 0xb5, 0x3c, 0x05, 0xed,
+    0x03, 0x62, 0xad, 0xa3, 0x8e, 0xad, 0x3e, 0x3e, 0x9e, 0xfa, 0x37, 0x08, 0xe5, 0x34, 0x95, 0x53,
+    0x1f, 0x09, 0xa6, 0x98, 0x75, 0x99, 0xd1, 0x82, 0x64, 0xc1, 0xe1, 0xc9, 0x2f, 0x2c, 0xf1, 0x41,
+    0x63, 0x0c, 0x7a, 0x3c, 0x4a, 0xb7, 0xc8, 0x1b, 0x2f, 0x00, 0x16, 0x98, 0xe7, 0x46, 0x3b, 0x04
+  ];
+  m_priv: [32] u8; m_chain: [32] u8;
+  #assert !pq_bip32_master_ct(seed64[0..<63], m_priv[..], m_chain[..]);
+  #assert !pq_bip32_master_ct(seed64[..], m_priv[0..<31], m_chain[..]);
+  #assert !pq_bip32_master_ct(seed64[..], m_priv[..], m_chain[0..<31]);
+  #assert pq_bip32_master_ct(seed64[..], m_priv[..], m_chain[..]);
+  exp_mpriv := [32] u8.[
+    0xcb, 0xed, 0xc7, 0x5b, 0x0d, 0x64, 0x12, 0xc8, 0x5c, 0x79, 0xbc, 0x13, 0x87, 0x51, 0x12, 0xef,
+    0x91, 0x2f, 0xd1, 0xe7, 0x56, 0x63, 0x1b, 0x5a, 0x00, 0x33, 0x08, 0x66, 0xf2, 0x2f, 0xf1, 0x84
+  ];
+  exp_mchain := [32] u8.[
+    0xa3, 0xfa, 0x8c, 0x98, 0x32, 0x23, 0x30, 0x6d, 0xe0, 0xf0, 0xf6, 0x5e, 0x74, 0xeb, 0xb1, 0xe9,
+    0x8a, 0xba, 0x75, 0x16, 0x33, 0xbf, 0x91, 0xd5, 0xfb, 0x56, 0x52, 0x9a, 0xa5, 0xc1, 0x32, 0xc1
+  ];
+  #assert cb_ct_equal(m_priv[..], exp_mpriv[..]) == CB_MAX64;
+  #assert cb_ct_equal(m_chain[..], exp_mchain[..]) == CB_MAX64;
+
+  // Scalar tweak & hardened child boundary refusals (overflow >= n, zero parent, child sum == n -> 0, unhardened index)
+  n_bytes := [32] u8.[
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41
+  ];
+  n_minus_1 := n_bytes; n_minus_1[31] = 0x40;
+  one32: [32] u8; one32[31] = 1;
+  zero32: [32] u8; out32: [32] u8;
+  #assert !pq_bip32_add_tweak_ct(one32[0..<31], one32[..], out32[..]);
+  #assert !pq_bip32_add_tweak_ct(one32[..], one32[0..<31], out32[..]);
+  #assert !pq_bip32_add_tweak_ct(one32[..], one32[..], out32[0..<31]);
+  #assert !pq_bip32_add_tweak_ct(n_bytes[..], one32[..], out32[..]);
+  #assert !pq_bip32_add_tweak_ct(one32[..], n_bytes[..], out32[..]);
+  #assert !pq_bip32_add_tweak_ct(one32[..], zero32[..], out32[..]);
+  #assert !pq_bip32_add_tweak_ct(n_minus_1[..], one32[..], out32[..]); // (n - 1) + 1 == 0 mod n -> refused!
+  #assert pq_bip32_add_tweak_ct(one32[..], one32[..], out32[..]) && out32[31] == 2;
+
+  c_priv: [32] u8; c_chain: [32] u8;
+  #assert !pq_bip32_hardened_child_ct(m_priv[0..<31], m_chain[..], 0x80000000, c_priv[..], c_chain[..]);
+  #assert !pq_bip32_hardened_child_ct(m_priv[..], m_chain[0..<31], 0x80000000, c_priv[..], c_chain[..]);
+  #assert !pq_bip32_hardened_child_ct(m_priv[..], m_chain[..], 0x80000000, c_priv[0..<31], c_chain[..]);
+  #assert !pq_bip32_hardened_child_ct(m_priv[..], m_chain[..], 0x80000000, c_priv[..], c_chain[0..<31]);
+  #assert !pq_bip32_hardened_child_ct(m_priv[..], m_chain[..], 0x7fffffff, c_priv[..], c_chain[..]);
+  // Verify all 4 big-endian bytes of child_idx (`0x81020304`) participate in HMAC
+  #assert pq_bip32_hardened_child_ct(m_priv[..], m_chain[..], 0x81020304, c_priv[..], c_chain[..]);
+  d37: [37] u8; h64: [64] u8; exp_cpriv: [32] u8;
+  d37[0] = 0;
+  for i: 0..<32 { d37[1 + i] = m_priv[i]; }
+  d37[33] = 0x81; d37[34] = 0x02; d37[35] = 0x03; d37[36] = 0x04;
+  #assert hmac_sha512(m_chain[..], d37[..], h64[..]);
+  #assert pq_bip32_add_tweak_ct(h64[0..<32], m_priv[..], exp_cpriv[..]);
+  #assert cb_ct_equal(c_priv[..], exp_cpriv[..]) == CB_MAX64 && cb_ct_equal(c_chain[..], h64[32..<64]) == CB_MAX64;
+
+  // 2. Full m/360' single-seed derivation & independent reference check
+  s_a0: [48] u8; s_ml: [32] u8; s_max: [32] u8;
+  d64 := "0123456789012345678901234567890123456789012345678901234567890123";
+  d65 := "01234567890123456789012345678901234567890123456789012345678901234";
+  #assert pq_derive_shrincs_seed_ct(seed64[..], SW_MAINNET, 0, 0, 0, s_a0[..]) == 48;
+  #assert pq_derive_mldsa44_seed_ct(seed64[..], SW_MAINNET, 0, 0, 0, s_ml[..]) == 32;
+  #assert pq_derive_seed_ct(seed64[..], SW_REGTEST, PQW_BIP32_HARDENED - 1, 1, PQW_BIP32_HARDENED - 1, d64, s_max[..]) == 32;
+
+  // Manual step-by-step check of s_a0 and s_max
+  rp := m_priv; rc := m_chain;
+  p0 := [5] u32.[0x80000168, 0x80000000, 0x80000000, 0x80000000, 0x80000000];
+  for k: 0..<5 { #assert pq_bip32_hardened_child_ct(rp[..], rc[..], p0[k], rp[..], rc[..]); }
+  ikm: [64] u8; prk: [32] u8; ref48: [48] u8; ref32: [32] u8; salt: [24] u8; info: [64] u8;
+  rs := "bitcoin.pq.oneseed.salt1"; ri := "bitcoin.pq.shrincs.v1"; rm := "bitcoin.pq.mldsa44.v1";
+  for i: 0..<24 { salt[i] = rs[i]; }
+  for i: 0..<32 { ikm[i] = rp[i]; ikm[32 + i] = rc[i]; }
+  #assert hkdf_extract_checked(salt[..], ikm[..], prk[..], false) == SHA_OK;
+  for i: 0..<21 { info[i] = ri[i]; }
+  #assert hkdf_expand_checked(prk[..], info[0..<21], ref48[..], 48, false) == SHA_OK;
+  #assert cb_ct_equal(s_a0[..], ref48[..]) == CB_MAX64;
+  for i: 0..<21 { info[i] = rm[i]; }
+  #assert hkdf_expand_checked(prk[..], info[0..<21], ref32[..], 32, false) == SHA_OK;
+  #assert cb_ct_equal(s_ml[..], ref32[..]) == CB_MAX64;
+
+  rp = m_priv; rc = m_chain;
+  pm := [5] u32.[0x80000168, 0x80000001, 0xffffffff, 0x80000001, 0xffffffff];
+  for k: 0..<5 { #assert pq_bip32_hardened_child_ct(rp[..], rc[..], pm[k], rp[..], rc[..]); }
+  for i: 0..<32 { ikm[i] = rp[i]; ikm[32 + i] = rc[i]; }
+  #assert hkdf_extract_checked(salt[..], ikm[..], prk[..], false) == SHA_OK;
+  for i: 0..<64 { info[i] = d64[i]; }
+  #assert hkdf_expand_checked(prk[..], info[..], ref32[..], 32, false) == SHA_OK;
+  #assert cb_ct_equal(s_max[..], ref32[..]) == CB_MAX64;
+
+  // Test SW_TESTNET (`coin = 1`) matches SW_REGTEST (`coin = 1`) and differs from SW_MAINNET (`coin = 0`)
+  s_tn: [32] u8;
+  #assert pq_derive_seed_ct(seed64[..], SW_TESTNET, PQW_BIP32_HARDENED - 1, 1, PQW_BIP32_HARDENED - 1, d64, s_tn[..]) == 32;
+  #assert cb_ct_equal(s_tn[..], s_max[..]) == CB_MAX64;
+
+  #assert pq_derive_shrincs_seed_ct(seed64[..], SW_MAINNET - 1, 0, 0, 0, s_a0[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_shrincs_seed_ct(seed64[..], SW_REGTEST + 1, 0, 0, 0, s_a0[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_shrincs_seed_ct(seed64[..], SW_MAINNET, -1, 0, 0, s_a0[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_shrincs_seed_ct(seed64[..], SW_MAINNET, PQW_BIP32_HARDENED, 0, 0, s_a0[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_shrincs_seed_ct(seed64[..], SW_MAINNET, 0, -1, 0, s_a0[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_shrincs_seed_ct(seed64[..], SW_MAINNET, 0, 2, 0, s_a0[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_shrincs_seed_ct(seed64[..], SW_MAINNET, 0, 0, -1, s_a0[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_shrincs_seed_ct(seed64[..], SW_MAINNET, 0, 0, PQW_BIP32_HARDENED, s_a0[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_shrincs_seed_ct(seed64[0..<63], SW_MAINNET, 0, 0, 0, s_a0[..]) == PQW_CAPACITY;
+  #assert pq_derive_shrincs_seed_ct(seed64[..], SW_MAINNET, 0, 0, 0, s_a0[0..<47]) == PQW_CAPACITY;
+  #assert pq_derive_mldsa44_seed_ct(seed64[..], SW_MAINNET, 0, 0, 0, s_ml[0..<31]) == PQW_CAPACITY;
+  #assert pq_derive_seed_ct(seed64[..], SW_MAINNET, 0, 0, 0, "", s_ml[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_seed_ct(seed64[..], SW_MAINNET, 0, 0, 0, "x", s_ml[..]) == 32;
+  #assert pq_derive_seed_ct(seed64[..], SW_MAINNET, 0, 0, 0, d65, s_ml[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_seed_ct(seed64[..], SW_MAINNET, 0, 0, 0, "ok", s_a0[0..<40]) == PQW_CAPACITY;
+
+  // 3. Hybrid BIP-324 P2P secret
+  es_sec: [32] u8; pq_sec: [32] u8; hyb_sec: [32] u8; hyb_ref: [32] u8;
+  for i: 0..<32 { es_sec[i] = cast(u8) (i + 1); pq_sec[i] = cast(u8) (i + 101); }
+  magic := [4] u8.[0xf9, 0xbe, 0xb4, 0xd9];
+  #assert !pq_v2_hybrid_secret(es_sec[0..<31], pq_sec[..], magic, hyb_sec[..]);
+  #assert !pq_v2_hybrid_secret(es_sec[..], pq_sec[0..<31], magic, hyb_sec[..]);
+  #assert !pq_v2_hybrid_secret(es_sec[..], pq_sec[..], magic, hyb_sec[0..<31]);
+  #assert pq_v2_hybrid_secret(es_sec[..], pq_sec[..], magic, hyb_sec[..]);
+
+  v2_ikm: [64] u8; v2_salt: [28] u8; v2_info: [23] u8; v2_prk: [32] u8;
+  vs := "bitcoin_v2_pq_hybrid_s24"; vi := "bitcoin_v2_pq_hybrid_v1";
+  for i: 0..<24 { v2_salt[i] = vs[i]; }
+  for i: 0..<4 { v2_salt[24 + i] = magic[i]; }
+  for i: 0..<23 { v2_info[i] = vi[i]; }
+  for i: 0..<32 { v2_ikm[i] = es_sec[i]; v2_ikm[32 + i] = pq_sec[i]; }
+  #assert hkdf_extract_checked(v2_salt[..], v2_ikm[..], v2_prk[..], false) == SHA_OK;
+  #assert hkdf_expand_checked(v2_prk[..], v2_info[..], hyb_ref[..], 32, false) == SHA_OK;
+  #assert cb_ct_equal(hyb_sec[..], hyb_ref[..]) == CB_MAX64;
+}

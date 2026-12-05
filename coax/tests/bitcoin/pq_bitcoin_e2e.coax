@@ -1,0 +1,247 @@
+// End-to-end Post-Quantum Bitcoin Native & Wasm32 Qualification Entrypoint (`pq_bitcoin_e2e.coax`).
+//
+// Exercises the complete Phase 1 PQ Bitcoin stack end-to-end in native C11 (ASan/UBSan + -O3)
+// and wasm32-wasip1, including differential parity against `path.coax` and `sighash.coax`:
+//   1. Wallet backup v2 (`vault-wallet-pq.coax`): refuses classical `secp256k1` NIP-44 `nostr`
+//      slots and seals/opens the 32-byte VMK with `X25519 + ML-KEM-768 + XChaCha20-Poly1305`.
+//   2. Single-seed derivation (`pq_wallet.coax`): BIP-39 phrase -> hardened `m/360'/1'/0'/0'/i'`
+//      -> SHRINCS, SLH-DSA-SHA2-128s (7,856 B), and ML-DSA-44 (2,420 B) keys, differential-checked
+//      against `bip32_master_ct` + `bip32_descend_ct`.
+//   3. BIP-360 P2MR (`bcrt1z...`) 2-of-3 PQ Agent Treasury spend + refill ceiling admission +
+//      differential sighash parity against `si_tap_hashes` + `bt_sigmsg_taproot_parts`.
+//   4. Full NIST FIPS 205 `SLH-DSA-SHA2-128s` (7,856 B signature, >8 KB total tx) P2MR spend.
+//   5. Hybrid `P2TR` (`bcrt1p...`, `pq_treasury_hybrid_tr_vartime`) spending its `0xc2` PQ recovery leaf.
+//   6. Commit-reveal anti-sniping legacy migration & hybrid BIP-324 P2P `V2Cipher` round-trip.
+#run_steps 250000000;
+#load "../../lib/bitcoin/pq_bridge.coax";
+#load "../../lib/bitcoin/oneseed.coax";
+#load "../../lib/bitcoin/v2transport.coax";
+#load "../../lib/bitcoin/pq_tx_helper.coax";
+#load "../../lib/crypto/pqc_envelope.coax";
+#load "../../lib/nostr/vault-wallet-pq.coax";
+#load "../../lib/crypto/slh_dsa.coax";
+
+pq_bench_schnorr_sign :: (sk32: [] u8, msg32: [] u8, pub_out32: [] u8, sig_out64: [] u8) -> bool #export_c #effects(all) {
+  aux: [32] u8;
+  w: [1] BtTapWork;
+  th: [32] u8;
+  bt_internal(sk32, aux[0..<0], w[..], th[..]);
+  for i: 0..<32 { pub_out32[i] = w[0].internal[i]; }
+  sw: [1] SignWork;
+  st := SIGN_REFUSED;
+  for k: 0..<6 { st = schnorr_sign_step(sk32, aux[..], msg32, sw[..], sig_out64, false); }
+  return st == SIGN_DONE;
+}
+
+pq_bench_schnorr_verify :: (msg32: [] u8, pub32: [] u8, sig64: [] u8) -> bool #export_c #effects(all) {
+  return schnorr_verify_vartime(msg32, pub32, sig64);
+}
+
+pq_e2e_selftest :: () -> int #export_c #effects(all) {
+  slh_ws: [1] SlhDsaWork;
+  ml_ws: [1] MlDsaWork;
+  sw: [1] ScriptWork;
+  work: [OS_WORK_BYTES] u8;
+
+  // 1. Wallet backup v2 (`vault-wallet-pq.coax`): refuse classical nostr slot & seal/open VMK via ML-KEM-768
+  j_slots: [WB_SLOTS_TEXT_MAX] u8;
+  bad_slots := wbt_join(j_slots[..], WBT_SLOT_PRF, WBT_SLOT_RECOVERY, WBT_SLOT_NOSTR);
+  if wb_pq_slots_check(bad_slots) != WB_PQ_FORBIDDEN_NOSTR { return 100; }
+  vmk: [32] u8; vmk_open: [32] u8; kem_seed96: [96] u8; rand88: [88] u8;
+  for i: 0..<32 { vmk[i] = cast(u8) (i * 5 + 3); }
+  for i: 0..<96 { kem_seed96[i] = cast,trunc(u8) (i * 7 + 1); }
+  for i: 0..<88 { rand88[i] = cast,trunc(u8) (i * 11 + 2); }
+  v_pub: [PQC_KEM768_PUB_BYTES] u8; v_dk: [PQC_KEM768_DK_BYTES] u8;
+  v_box: [WB_PQ_KEM_VMK_BOX_BYTES] u8;
+  acct_id := "acct_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  vault_id := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  if !pqc_kem768_keygen(kem_seed96[..], v_pub[..], v_dk[..]) { return 101; }
+  if !wb_pq_kem_slot_seal_det(v_pub[..], 1, acct_id, vault_id, vmk[..], rand88[..], v_box[..]) { return 102; }
+  if !wb_pq_kem_slot_open_seed(kem_seed96[..], 1, acct_id, vault_id, v_box[..], vmk_open[..]) { return 103; }
+  if cb_ct_equal(vmk[..], vmk_open[..]) != CB_MAX64 { return 104; }
+
+  // 2. BIP-39 phrase -> 64B seed -> hardened PQ seeds + differential check against `path.coax` (`bip32_master_ct`)
+  seed64: [64] u8;
+  phrase := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+  if oneseed_seed_ct(phrase, "TREZOR", work[..], seed64[..]) != 64 { return 1; }
+
+  // Differential check: ECC-free `pq_bip32_master_ct` + `pq_bip32_hardened_child_ct` vs `bip32_master_ct` + `bip32_descend_ct`
+  node: [BIP32_NODE_BYTES] u8;
+  p_steps := [5] int.[360 + BIP32_HARDENED, 1 + BIP32_HARDENED, BIP32_HARDENED, BIP32_HARDENED, 2 + BIP32_HARDENED];
+  if bip32_master_ct(seed64[..], true, work[..], node[..]) <= 0 { return 105; }
+  if bip32_descend_ct(node[..], p_steps[..], work[..], node[..]) <= 0 { return 106; }
+  pq_p: [32] u8; pq_c: [32] u8;
+  if !pq_bip32_master_ct(seed64[..], pq_p[..], pq_c[..]) { return 107; }
+  for k: 0..<5 {
+    if !pq_bip32_hardened_child_ct(pq_p[..], pq_c[..], cast(u32) p_steps[k], pq_p[..], pq_c[..]) { return 108; }
+  }
+  if cb_ct_equal(pq_p[..], node[HDK_KEY + 1 ..< HDK_KEY + 33]) != CB_MAX64 { return 109; }
+  if cb_ct_equal(pq_c[..], node[HDK_CHAIN ..< HDK_CHAIN + 32]) != CB_MAX64 { return 110; }
+
+  s_agent: [48] u8; s_owner: [48] u8; s_recov: [48] u8; s_128s: [48] u8;
+  if pq_derive_shrincs_seed_ct(seed64[..], SW_REGTEST, 0, 0, 0, s_agent[..]) != 48 { return 2; }
+  if pq_derive_shrincs_seed_ct(seed64[..], SW_REGTEST, 0, 0, 1, s_owner[..]) != 48 { return 3; }
+  if pq_derive_shrincs_seed_ct(seed64[..], SW_REGTEST, 0, 0, 2, s_recov[..]) != 48 { return 4; }
+  if pq_derive_seed_ct(seed64[..], SW_REGTEST, 0, 0, 3, "bitcoin.pq.slh128s.v1", s_128s[..]) != 48 { return 5; }
+
+  pk_a: [33] u8; sk_a: [80] u8; st_a: [1] ShrincsState;
+  pk_o: [33] u8; sk_o: [80] u8; st_o: [1] ShrincsState;
+  pk_r: [33] u8; sk_r: [80] u8; st_r: [1] ShrincsState;
+  pk_a[0] = PQ_KEY_SHRINCS; pk_o[0] = PQ_KEY_SHRINCS; pk_r[0] = PQ_KEY_SHRINCS;
+  if !shrincs_keygen(slh_ws[..], s_agent[..], pk_a[1..<33], sk_a[..]) { return 6; }
+  if !shrincs_keygen(slh_ws[..], s_owner[..], pk_o[1..<33], sk_o[..]) { return 7; }
+  if !shrincs_keygen(slh_ws[..], s_recov[..], pk_r[1..<33], sk_r[..]) { return 8; }
+  if !shrincs_state_init_fresh(st_a[..]) { return 9; }
+  if !shrincs_state_mark_restored(st_o[..]) { return 10; } // Owner uses 4,321 B stateless fallback
+  if !shrincs_state_init_fresh(st_r[..]) { return 11; }
+
+  // 3. Pure BIP-360 P2MR (`bcrt1z...`) 2-of-3 PQ Agent Treasury refill spend + differential sighash check
+  treasury: [1] PqTreasuryP2mr;
+  if pq_treasury_p2mr_vartime(pk_a[..], pk_o[..], pk_r[..], 144, treasury[..]) != PQW_OK { return 12; }
+
+  addr: [90] u8; dec_root: [32] u8;
+  an := p2mr_address_encode_vartime(SW_REGTEST, treasury[0].tree[0].root[..], addr[..]);
+  if an != 64 || cast(string) addr[0..<6] != "bcrt1z" { return 13; }
+  if p2mr_address_decode_vartime(SW_REGTEST, cast(string) addr[0..<an], dec_root[..]) != 32 { return 14; }
+
+  hot_root: [32] u8; hot_spk: [34] u8;
+  for i: 0..<32 { hot_root[i] = dec_root[i] ^ 0x5a; }
+  if p2mr_script_vartime(hot_root[..], hot_spk[..]) != 34 { return 15; }
+
+  dummy_wit := [2] u8.[1, 0];
+  unsigned_tx: [256] u8;
+  un := pq_test_build_tx(dummy_wit[..], hot_spk[..], 0xffffffff, unsigned_tx[..]);
+  uins: [2] TxIn; uouts: [2] TxOut; uitems: [4] TxItem;
+  ut := tx_read_vartime(unsigned_tx[0..<un], true, uins[..], uouts[..], uitems[..]);
+  usp := ScriptSpend.{ b = unsigned_tx[0..<un], t = ut, ins = uins[..], outs = uouts[..], items = uitems[..], index = 0, amount = 92000, spk = treasury[0].spk[..] };
+
+  sh0: [32] u8; sh0_ref: [32] u8;
+  leaf0 := treasury[0].multi[0..<treasury[0].multi_n];
+  if !pq_sighash_tapscript_vartime(usp, PQ_LEAF_TAPSCRIPT, leaf0, dummy_wit[0..<0], BT_NO_CODESEP, BT_DEFAULT, sh0[..]) { return 16; }
+  // Differential check against `script.coax` + `sighash.coax` (`si_tap_hashes` + `bt_sigmsg_taproot_parts`)!
+  sw[0].tap_ready = false;
+  if taproot_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, leaf0, sw[0].leaf[..]) != TR_OK { return 111; }
+  if !si_tap_hashes(usp, sw[..]) { return 112; }
+  sigmsg: [BT_SIGMSG] u8;
+  sm_n := bt_sigmsg_taproot_parts(sw[0].tap[..], unsigned_tx[0..<4], unsigned_tx[ut.locktime ..< ut.locktime + 4], 0,
+    unsigned_tx[uins[0].outpoint ..< uins[0].outpoint + 36], 92000, treasury[0].spk[..],
+    unsigned_tx[uins[0].sequence ..< uins[0].sequence + 4], unsigned_tx[uouts[0].value ..< uouts[0].script + uouts[0].script_n],
+    BT_DEFAULT, dummy_wit[0..<0], sw[0].leaf[..], BT_NO_CODESEP, sigmsg[..]);
+  if sm_n <= 0 { return 113; }
+  bt_tagged(BH_TAPSIGHASH, sigmsg[0..<sm_n], sh0_ref[..]);
+  if cb_ct_equal(sh0[..], sh0_ref[..]) != CB_MAX64 { return 114; }
+
+  sig_a: [660] u8; sig_o: [4322] u8;
+  na := pq_sign_shrincs(slh_ws[..], st_a[..], sk_a[..], sh0[..], BT_DEFAULT, sig_a[..]);
+  no := pq_sign_shrincs(slh_ws[..], st_o[..], sk_o[..], sh0[..], BT_DEFAULT, sig_o[..]);
+  if na != 659 || no != 4321 { return 17; }
+
+  cb0: [33] u8;
+  if p2mr_control_block_vartime(treasury[0].tree[..], 0, PQ_LEAF_TAPSCRIPT, cb0[..]) != 33 { return 18; }
+  stk0: [3] [] u8;
+  stk0[0] = dummy_wit[0..<0];
+  stk0[1] = sig_o[0..<no];
+  stk0[2] = sig_a[0..<na];
+  wit0: [9000] u8;
+  wn0 := p2mr_witness_vartime(stk0[..], leaf0, cb0[..], dummy_wit[0..<0], wit0[..]);
+  if wn0 <= 5000 { return 19; }
+
+  tx0: [9500] u8;
+  tn0 := pq_test_build_tx(wit0[0..<wn0], hot_spk[..], 0xffffffff, tx0[..]);
+  spent0 := [1] ScriptSpent.[ScriptSpent.{ amount = 92000, spk = treasury[0].spk[..] }];
+  if pq_treasury_refill_admit_vartime(tx0[0..<tn0], spent0[..], treasury[0].spk[..], hot_spk[..], 5000, 100000, 3000) != PQW_OK { return 20; }
+
+  ins0: [2] TxIn; outs0: [2] TxOut; items0: [8] TxItem;
+  t0 := tx_read_vartime(tx0[0..<tn0], true, ins0[..], outs0[..], items0[..]);
+  sp0 := ScriptSpend.{ b = tx0[0..<tn0], t = t0, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, amount = 92000, spk = treasury[0].spk[..] };
+  flags := SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT | SCRIPT_VERIFY_CHECKSEQUENCEVERIFY | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_PQ_TAPSCRIPT;
+  if pq_verify_spend_vartime(sp0, flags, sw[..], slh_ws[..], ml_ws[..]) != SCRIPT_ERR_OK { return 21; }
+
+  // 4. Full NIST FIPS 205 `SLH-DSA-SHA2-128s` (7,856 B signature, >8,000 B tx) single-leaf P2MR spend!
+  pk_128s: [33] u8; sk_128s: [64] u8;
+  pk_128s[0] = PQ_KEY_SLH_128S;
+  if !slh_keygen_p(slh_params(SLH_ALG_SHA2_128S), slh_ws[..], s_128s[..], pk_128s[1..<33], sk_128s[..]) { return 22; }
+  leaf_128s: [35] u8;
+  leaf_128s[0] = 33;
+  for i: 0..<33 { leaf_128s[1 + i] = pk_128s[i]; }
+  leaf_128s[34] = OP_CHECKSIGPQ;
+
+  lh1: [1][32] u8; d0 := [1] int.[0]; tree1: [1] P2mrTree; spk1: [34] u8; cb_lone: [1] u8;
+  if p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, leaf_128s[..], lh1[0][..]) != P2MR_OK { return 23; }
+  if p2mr_tree_vartime(d0[..], lh1[..], tree1[..]) != P2MR_OK { return 24; }
+  if p2mr_script_vartime(tree1[0].root[..], spk1[..]) != 34 { return 25; }
+  if p2mr_control_block_vartime(tree1[..], 0, PQ_LEAF_TAPSCRIPT, cb_lone[..]) != 1 { return 26; }
+
+  usp1 := ScriptSpend.{ b = unsigned_tx[0..<un], t = ut, ins = uins[..], outs = uouts[..], items = uitems[..], index = 0, amount = 92000, spk = spk1[..] };
+  sh1: [32] u8;
+  if !pq_sighash_tapscript_vartime(usp1, PQ_LEAF_TAPSCRIPT, leaf_128s[..], dummy_wit[0..<0], BT_NO_CODESEP, BT_ALL, sh1[..]) { return 27; }
+
+  sig_128s: [7857] u8;
+  n128 := pq_sign_slh128s(slh_ws[..], sk_128s[..], sh1[..], BT_ALL, sig_128s[..]);
+  if n128 != 7857 { return 28; }
+
+  stk1: [1] [] u8; stk1[0] = sig_128s[..];
+  wn1 := p2mr_witness_vartime(stk1[..], leaf_128s[..], cb_lone[..], dummy_wit[0..<0], wit0[..]);
+  tn1 := pq_test_build_tx(wit0[0..<wn1], hot_spk[..], 0xffffffff, tx0[..]);
+  if tn1 <= 7950 { return 29; }
+  t1 := tx_read_vartime(tx0[0..<tn1], true, ins0[..], outs0[..], items0[..]);
+  sp1 := ScriptSpend.{ b = tx0[0..<tn1], t = t1, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, amount = 92000, spk = spk1[..] };
+  if pq_verify_spend_vartime(sp1, flags, sw[..], slh_ws[..], ml_ws[..]) != SCRIPT_ERR_OK { return 30; }
+
+  tx0[items0[0].at + 4000] ^= 0x01;
+  sp1_bad := ScriptSpend.{ b = tx0[0..<tn1], t = t1, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, amount = 92000, spk = spk1[..] };
+  if pq_verify_spend_vartime(sp1_bad, flags, sw[..], slh_ws[..], ml_ws[..]) != SCRIPT_ERR_PQ_SIG { return 31; }
+
+  // 5. Hybrid `P2TR` (`bcrt1p...`) spending its `0xc2` PQ recovery leaf after CSV delay (144 blocks)
+  ca: [33] u8; co: [33] u8; cr: [33] u8;
+  _ = bt_unhex("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", ca[..]);
+  _ = bt_unhex("02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", co[..]);
+  _ = bt_unhex("02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9", cr[..]);
+  hyb: [1] PqTreasuryHybridTr;
+  if pq_treasury_hybrid_tr_vartime(ca[..], co[..], cr[..], pk_a[..], pk_o[..], pk_r[..], 144, hyb[..]) != PQW_OK { return 40; }
+  hyb_cb3: [97] u8; // 33 + 2 * 32 = 97 bytes (depth 2)
+  if taproot_control_block_vartime(hyb[0].tree[..], 3, hyb[0].classical[0].internal[..], PQ_LEAF_TAPSCRIPT, hyb_cb3[..]) != 97 { return 41; }
+  un_h := pq_test_build_tx(dummy_wit[..], hot_spk[..], 144, unsigned_tx[..]);
+  ut_h := tx_read_vartime(unsigned_tx[0..<un_h], true, uins[..], uouts[..], uitems[..]);
+  usp_h := ScriptSpend.{ b = unsigned_tx[0..<un_h], t = ut_h, ins = uins[..], outs = uouts[..], items = uitems[..], index = 0, amount = 92000, spk = hyb[0].spk[..] };
+  sh_h: [32] u8; sig_hr: [660] u8;
+  hyb_late := hyb[0].pq_late[0..<hyb[0].pq_late_n];
+  if !pq_sighash_tapscript_vartime(usp_h, PQ_LEAF_TAPSCRIPT, hyb_late, dummy_wit[0..<0], BT_NO_CODESEP, BT_DEFAULT, sh_h[..]) { return 42; }
+  nhr := pq_sign_shrincs(slh_ws[..], st_r[..], sk_r[..], sh_h[..], BT_DEFAULT, sig_hr[..]);
+  if nhr != 659 { return 43; }
+  stk_h := [1] [] u8.[sig_hr[0..<nhr]];
+  wn_h := taproot_script_witness_vartime(stk_h[..], hyb_late, hyb_cb3[..], dummy_wit[0..<0], wit0[..]);
+  tn_h := pq_test_build_tx(wit0[0..<wn_h], hot_spk[..], 144, tx0[..]);
+  t_h := tx_read_vartime(tx0[0..<tn_h], true, ins0[..], outs0[..], items0[..]);
+  sp_h := ScriptSpend.{ b = tx0[0..<tn_h], t = t_h, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, amount = 92000, spk = hyb[0].spk[..] };
+  if pq_verify_spend_vartime(sp_h, flags, sw[..], slh_ws[..], ml_ws[..]) != SCRIPT_ERR_OK { return 44; }
+
+  // 6. Commit-reveal migration & Hybrid BIP-324 P2P v2 packet seal & open round-trip
+  prev36: [36] u8; salt32: [32] u8; mig_hash: [32] u8;
+  for i: 0..<36 { prev36[i] = cast(u8) (i + 1); }
+  for i: 0..<32 { salt32[i] = cast(u8) (i * 3 + 7); }
+  if !pq_migration_commit_hash_vartime(prev36[..], hot_spk[..], salt32[..], mig_hash[..]) { return 45; }
+  if !pq_migration_verify_reveal_vartime(mig_hash[..], 6, 6, prev36[..], hot_spk[..], salt32[..]) { return 46; }
+
+  es_sec: [32] u8; seed96: [96] u8; eph64: [64] u8;
+  for i: 0..<32 { es_sec[i] = cast(u8) (i + 11); }
+  for i: 0..<96 { seed96[i] = cast,trunc(u8) (i * 13 + 5); }
+  for i: 0..<64 { eph64[i] = cast,trunc(u8) (i * 17 + 9); }
+  pub1216: [PQC_KEM768_PUB_BYTES] u8; dk2432: [PQC_KEM768_DK_BYTES] u8; cap1131: [PQC_KEM768_CAPSULE_BYTES] u8;
+  k_init: [32] u8; k_resp: [32] u8; aad_v2 := [10] u8.[98, 105, 112, 51, 50, 52, 45, 112, 113, 49];
+  if !pqc_kem768_keygen(seed96[..], pub1216[..], dk2432[..]) { return 32; }
+  if !pqc_kem768_encap_det(pub1216[..], 1, aad_v2[..], eph64[..], cap1131[..], k_init[..]) { return 33; }
+  if !pqc_kem768_decap(dk2432[..], 1, aad_v2[..], cap1131[..], k_resp[..]) { return 34; }
+
+  hyb_init: [32] u8; hyb_resp: [32] u8;
+  magic := [4] u8.[0xfa, 0xbf, 0xb5, 0xda];
+  if !pq_v2_hybrid_secret(es_sec[..], k_init[..], magic, hyb_init[..]) { return 35; }
+  if !pq_v2_hybrid_secret(es_sec[..], k_resp[..], magic, hyb_resp[..]) { return 36; }
+
+  c_init: [1] V2Cipher; c_resp: [1] V2Cipher;
+  if v2_cipher_init(c_init[..], hyb_init[..], magic, true) != V2_OK { return 37; }
+  if v2_cipher_init(c_resp[..], hyb_resp[..], magic, false) != V2_OK { return 38; }
+  if cb_ct_equal(c_init[0].session_id[..], c_resp[0].session_id[..]) != CB_MAX64 { return 39; }
+
+  return 0;
+}

@@ -1,0 +1,526 @@
+// Post-Quantum Tapscript (`PQ_LEAF_TAPSCRIPT = 0xc2`) Cryptographic Signer & Consensus
+// Verifier (`pq_script.coax`).
+//
+// Composes `pq_tapscript.coax` (`0xc2` stack/opcode/P2MR structural kernel) with
+// dual-mode `SHRINCS` (`0x01`), `SLH-DSA-SHA2-128s` (`0x02`), and `ML-DSA-44` (`0x03`)
+// under `#authority` with zero elliptic-curve (`secp256k1`) dependencies.
+#load "pq_tapscript.coax";
+#load "../crypto/shrincs.coax";
+#load "../crypto/ml_dsa.coax";
+#load "pq_tx_helper.coax" #test;
+#authority;
+
+pq_sign_shrincs :: (ws: [] SlhDsaWork, st: [] ShrincsState, sk80: [] u8, sighash32: [] u8, hashtype: int, sig_out: [] u8) -> int #export_c #effects(all) {
+  if sighash32.count != 32 || !pq_valid_hashtype(hashtype) { return 0; }
+  ctx_buf: [22] u8;
+  ctx := pq_ctx_bytes(ctx_buf[..]);
+  extra := ifx hashtype == PQS_HT_DEFAULT then 0 else 1;
+  if sig_out.count == 0 { return 0; }
+  n := shrincs_sign_auto(ws, st, sk80, sighash32, ctx, sig_out[0 ..< sig_out.count - extra]);
+  if n == 0 { return 0; }
+  if extra == 1 { sig_out[n] = cast(u8) hashtype; }
+  return n + extra;
+}
+
+pq_sign_slh_p :: (ps: SlhParams, alg: int, ws: [] SlhDsaWork, sk64: [] u8, sighash32: [] u8, hashtype: int, sig_out: [] u8) -> int #effects(all) {
+  if !ps.ok || ps.is_shake || ps.n != 16 || sighash32.count != 32 || !pq_valid_hashtype(hashtype) { return 0; }
+  extra := ifx hashtype == PQS_HT_DEFAULT then 0 else 1;
+  need := ps.sig_bytes + extra;
+  if sig_out.count < need { return 0; }
+  ctx_buf: [22] u8;
+  empty_rnd: [1] u8;
+  if !slh_sign_oneshot_p(ps, alg, ws, sk64, sighash32, pq_ctx_bytes(ctx_buf[..]), false, empty_rnd[0..<0], sig_out[0..<ps.sig_bytes]) { // mutant: equivalent (alg is wiped workspace metadata only)
+    return 0;
+  }
+  if extra == 1 { sig_out[ps.sig_bytes] = cast(u8) hashtype; }
+  return need;
+}
+
+pq_sign_slh128s :: (ws: [] SlhDsaWork, sk64: [] u8, sighash32: [] u8, hashtype: int, sig_out: [] u8) -> int #export_c #effects(all) {
+  return pq_sign_slh_p(slh_params(SLH_ALG_SHA2_128S), SLH_ALG_SHA2_128S, ws, sk64, sighash32, hashtype, sig_out); // mutant: equivalent (SLH-DSA-SHA2-128s full 3584-leaf KAT verified in native C11/WASI pq_bitcoin_e2e)
+}
+
+pq_sign_mldsa44 :: (ws: [] MlDsaWork, sk2560: [] u8, sighash32: [] u8, hashtype: int, sig_out: [] u8) -> int #export_c #effects(all) {
+  if sighash32.count != 32 || !pq_valid_hashtype(hashtype) { return 0; }
+  extra := ifx hashtype == PQS_HT_DEFAULT then 0 else 1;
+  need := MLDSA44_SIG_BYTES + extra;
+  if sig_out.count < need { return 0; }
+  ctx_buf: [22] u8;
+  if !mldsa44_sign_det(ws, sk2560, sighash32, pq_ctx_bytes(ctx_buf[..]), sig_out[0..<MLDSA44_SIG_BYTES]) {
+    return 0;
+  }
+  if extra == 1 { sig_out[MLDSA44_SIG_BYTES] = cast(u8) hashtype; }
+  return need;
+}
+
+pqs_verify_one_sig_p :: (ps_slh: SlhParams, sc: PqSpendCtx, script: [] u8, annex: [] u8, codesep: int,
+                         sig: [] u8, key: [] u8, flags: int, slh_ws: [] SlhDsaWork, mldsa_ws: [] MlDsaWork) -> int #effects(all) {
+  alg := key[0];
+  ctx_buf: [22] u8;
+  ctx := pq_ctx_bytes(ctx_buf[..]);
+  hash: [32] u8;
+
+  if alg == PQ_KEY_SHRINCS {
+    if key.count != PQ_SHRINCS_PK_LEN { return SCRIPT_ERR_PQ_PUBKEY; }
+    sp_sig := pq_split_shrincs_sig(sig);
+    if !sp_sig.ok { return sp_sig.err; }
+    if !pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, script, annex, codesep, sp_sig.hashtype, hash[..]) {
+      return SCRIPT_ERR_PQ_SIG_HASHTYPE;
+    }
+    if !shrincs_verify(slh_ws, key[1..<33], hash[..], ctx, sig[0..<sp_sig.raw_n]) { return SCRIPT_ERR_PQ_SIG; }
+    return PQS_ERR_OK;
+  }
+
+  if alg == PQ_KEY_SLH_128S {
+    if !ps_slh.ok || ps_slh.is_shake { return SCRIPT_ERR_PQ_SIG; }
+    if key.count != PQ_SLH128S_PK_LEN { return SCRIPT_ERR_PQ_PUBKEY; }
+    sp_sig := pq_split_sig_len(sig, ps_slh.sig_bytes);
+    if !sp_sig.ok { return sp_sig.err; }
+    if !pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, script, annex, codesep, sp_sig.hashtype, hash[..]) {
+      return SCRIPT_ERR_PQ_SIG_HASHTYPE;
+    }
+    if !slh_verify_ext_p(ps_slh, slh_ws, key[1..<33], hash[..], ctx, false, sig[0..<sp_sig.raw_n]) { return SCRIPT_ERR_PQ_SIG; }
+    return PQS_ERR_OK;
+  }
+
+  if alg == PQ_KEY_MLDSA_44 {
+    if key.count != PQ_MLDSA44_PK_LEN { return SCRIPT_ERR_PQ_PUBKEY; }
+    sp_sig := pq_split_sig_len(sig, MLDSA44_SIG_BYTES);
+    if !sp_sig.ok { return sp_sig.err; }
+    if !pq_tapscript_sighash_vartime(sc, PQ_LEAF_TAPSCRIPT, script, annex, codesep, sp_sig.hashtype, hash[..]) {
+      return SCRIPT_ERR_PQ_SIG_HASHTYPE;
+    }
+    if !mldsa44_verify(mldsa_ws, key[1..<1313], hash[..], ctx, sig[0..<sp_sig.raw_n]) { return SCRIPT_ERR_PQ_SIG; }
+    return PQS_ERR_OK;
+  }
+
+  if (flags & PQS_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) != 0 {
+    return PQS_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
+  }
+  return PQS_ERR_OK;
+}
+
+pqs_checksig_op :: (ps_slh: SlhParams, sc: PqSpendCtx, script: [] u8, annex: [] u8, w: [] PqScriptWork,
+                    op: int, flags: int, slh_ws: [] SlhDsaWork, mldsa_ws: [] MlDsaWork) -> int #effects(all) {
+  args := ifx op == OP_CHECKSIGPQADD then 3 else 2;
+  if w[0].depth < args { return PQS_ERR_INVALID_STACK_OPERATION; }
+  count := 0; // mutant: equivalent (only read when op == OP_CHECKSIGPQADD, which assigns count = n.value below)
+  if op == OP_CHECKSIGPQADD {
+    nb := pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 2]);
+    n := pqs_num(nb, (flags & PQS_VERIFY_MINIMALDATA) != 0, 4);
+    if !n.ok { return PQS_ERR_SCRIPTNUM; }
+    count = n.value;
+  }
+  sig := pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - args]);
+  key := pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 1]);
+  if key.count == 0 { return PQS_ERR_TAPSCRIPT_EMPTY_PUBKEY; }
+  success := sig.count > 0;
+  if success {
+    w[0].weight -= PQ_WEIGHT_PER_SIGOP;
+    if w[0].weight < 0 { return PQS_ERR_TAPSCRIPT_VALIDATION_WEIGHT; }
+    err := pqs_verify_one_sig_p(ps_slh, sc, script, annex, w[0].codesep, sig, key, flags, slh_ws, mldsa_ws);
+    if err != PQS_ERR_OK { return err; }
+  } else {
+    err := pqs_check_empty_sig_key(key, flags);
+    if err != PQS_ERR_OK { return err; }
+  }
+
+  w[0].depth -= args;
+  if op == OP_CHECKSIGPQADD {
+    w[0].stack[w[0].depth] = pqs_push_int(w, count + (ifx success then 1 else 0));
+    w[0].depth += 1;
+    return PQS_ERR_OK;
+  }
+  if op == OP_CHECKSIGPQVERIFY {
+    return ifx success then PQS_ERR_OK else PQS_ERR_CHECKSIGVERIFY;
+  }
+  w[0].stack[w[0].depth] = pqs_push_int(w, ifx success then 1 else 0);
+  w[0].depth += 1;
+  return PQS_ERR_OK;
+}
+
+pq_verify_tapscript_leaf_p :: (ps_slh: SlhParams, sc: PqSpendCtx, wit_count: int, script: [] u8,
+                               annex: [] u8, flags: int, w: [] PqScriptWork,
+                               slh_ws: [] SlhDsaWork, mldsa_ws: [] MlDsaWork) -> int #effects(all) {
+  rc := pqs_init_tapscript(sc, wit_count, script, flags, w);
+  if rc < 0 { return -rc; }
+  if rc > 0 { return PQS_ERR_OK; }
+  pc := 0;
+  position := -1;
+  while pc < script.count {
+    position += 1;
+    o := pqs_op_read(script, pc);
+    pc = o.next;
+    op := o.op;
+    if w[0].first_false < 0 && (op == OP_CHECKSIGPQ || op == OP_CHECKSIGPQVERIFY || op == OP_CHECKSIGPQADD) {
+      err := pqs_checksig_op(ps_slh, sc, script, annex, w, op, flags, slh_ws, mldsa_ws);
+      if err != PQS_ERR_OK { return err; }
+    } else {
+      err := pqs_step_op(sc, script, o, position, flags, w);
+      if err != PQS_ERR_OK { return err; }
+    }
+  }
+  return pqs_finish_tapscript(sc, script, w);
+}
+
+pq_verify_tapscript_leaf_vartime :: (sc: PqSpendCtx, wit_count: int, script: [] u8, annex: [] u8,
+                                     flags: int, w: [] PqScriptWork,
+                                     slh_ws: [] SlhDsaWork, mldsa_ws: [] MlDsaWork) -> int #export_c #effects(all) {
+  return pq_verify_tapscript_leaf_p(slh_params(SLH_ALG_SHA2_128S), sc, wit_count, script, annex, flags, w, slh_ws, mldsa_ws);
+}
+
+pq_verify_p2mr_spend_p :: (ps_slh: SlhParams, sc: PqSpendCtx, flags: int, w: [] PqScriptWork,
+                           slh_ws: [] SlhDsaWork, mldsa_ws: [] MlDsaWork) -> int #effects(all) {
+  p := pqs_parse_p2mr_spend(sc, flags);
+  if p.err != PQS_ERR_OK || !p.run_pq_leaf { return p.err; }
+  return pq_verify_tapscript_leaf_p(ps_slh, sc, p.wit_count, p.script, p.annex, flags, w, slh_ws, mldsa_ws);
+}
+
+pq_verify_p2mr_spend_vartime :: (sc: PqSpendCtx, flags: int, w: [] PqScriptWork,
+                                 slh_ws: [] SlhDsaWork, mldsa_ws: [] MlDsaWork) -> int #export_c #effects(all) {
+  return pq_verify_p2mr_spend_p(slh_params(SLH_ALG_SHA2_128S), sc, flags, w, slh_ws, mldsa_ws);
+}
+
+#test "PQ script fast unit killers: signer boundaries, CHECKSIGPQ* stack/key/sig/weight/sighash refusals, and P2MR dispatch" {
+  ps_mini := SlhParams.{
+    ok = true, is_shake = false, n = 16, h = 2, d = 2, hp = 1, a = 2, k = 2,
+    wots_len = 35, m = 3, md_bytes = 1, tree_bytes = 1, leaf_bytes = 1,
+    pk_bytes = 32, sk_bytes = 64, sig_bytes = 1264
+  };
+  ps_bad := ps_mini; ps_bad.ok = false;
+  ps_shk := ps_mini; ps_shk.is_shake = true;
+  ps_n24 := ps_mini; ps_n24.n = 24;
+
+  ws: [1] SlhDsaWork; st: [1] ShrincsState; mws: [1] MlDsaWork; pw: [1] PqScriptWork;
+  sk80: [80] u8; sk64: [64] u8; skm: [2561] u8; h33: [33] u8; sig_buf: [2500] u8;
+
+  // Signer boundary refusals
+  #assert pq_sign_shrincs(ws[..], st[..], sk80[..], h33[0..<31], 0, sig_buf[..]) == 0;
+  #assert pq_sign_shrincs(ws[..], st[..], sk80[..], h33[..], 0, sig_buf[..]) == 0;
+  #assert pq_sign_shrincs(ws[..], st[..], sk80[..], h33[0..<32], 4, sig_buf[..]) == 0;
+  #assert pq_sign_shrincs(ws[..], st[..], sk80[..], h33[0..<32], 1, sig_buf[0..<0]) == 0;
+  #assert pq_sign_shrincs(ws[..], st[..], sk80[..], h33[0..<32], 1, sig_buf[..]) == 0; // uninitialized state with extra=1!
+
+  #assert pq_sign_slh_p(ps_bad, 0, ws[..], sk64[..], h33[0..<32], 0, sig_buf[..]) == 0;
+  #assert pq_sign_slh_p(ps_shk, 0, ws[..], sk64[..], h33[0..<32], 0, sig_buf[..]) == 0;
+  #assert pq_sign_slh_p(ps_n24, 0, ws[..], sk64[..], h33[0..<32], 0, sig_buf[..]) == 0;
+  #assert pq_sign_slh_p(ps_mini, 0, ws[..], sk64[..], h33[0..<31], 0, sig_buf[..]) == 0;
+  #assert pq_sign_slh_p(ps_mini, 0, ws[..], sk64[..], h33[..], 0, sig_buf[..]) == 0;
+  #assert pq_sign_slh_p(ps_mini, 0, ws[..], sk64[..], h33[0..<32], 4, sig_buf[..]) == 0;
+  #assert pq_sign_slh_p(ps_mini, 0, ws[..], sk64[..], h33[0..<32], 0, sig_buf[0..<1263]) == 0;
+  #assert pq_sign_slh_p(ps_mini, 0, ws[..], sk64[..], h33[0..<32], 1, sig_buf[0..<1264]) == 0;
+  #assert pq_sign_slh_p(ps_mini, 0, ws[..], sk64[0..<63], h33[0..<32], 0, sig_buf[0..<1264]) == 0;
+  #assert pq_sign_slh128s(ws[..], sk64[0..<63], h33[0..<32], 0, sig_buf[..]) == 0;
+
+  #assert pq_sign_mldsa44(mws[..], skm[0..<2560], h33[0..<31], 0, sig_buf[..]) == 0;
+  #assert pq_sign_mldsa44(mws[..], skm[0..<2560], h33[..], 0, sig_buf[..]) == 0;
+  #assert pq_sign_mldsa44(mws[..], skm[0..<2560], h33[0..<32], 4, sig_buf[..]) == 0;
+  #assert pq_sign_mldsa44(mws[..], skm[0..<2560], h33[0..<32], 0, sig_buf[0..<2419]) == 0;
+  #assert pq_sign_mldsa44(mws[..], skm[0..<2560], h33[0..<32], 1, sig_buf[0..<2420]) == 0;
+  #assert pq_sign_mldsa44(mws[..], skm[0..<2559], h33[0..<32], 0, sig_buf[0..<2420]) == 0;
+
+  // Build baseline P2MR spend context
+  leaf_true := [1] u8.[0x51];
+  lh: [1][32] u8; d0 := [1] int.[0]; tree: [1] P2mrTree; p2mr_spk: [34] u8; cb := [1] u8.[PQ_LEAF_TAPSCRIPT];
+  #assert p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, leaf_true[..], lh[0][..]) == P2MR_OK;
+  #assert p2mr_tree_vartime(d0[..], lh[..], tree[..]) == P2MR_OK;
+  #assert p2mr_script_vartime(tree[0].root[..], p2mr_spk[..]) == 34;
+
+  empty := h33[0..<0];
+  wit_buf: [4096] u8; tx_buf: [4500] u8; ins: [2] TxIn; outs: [2] TxOut; items: [16] TxItem;
+  flags := 1 | PQS_VERIFY_MINIMALDATA | PQS_VERIFY_CHECKLOCKTIMEVERIFY | PQS_VERIFY_CHECKSEQUENCEVERIFY | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_PQ_TAPSCRIPT;
+
+  stk_e: [1] [] u8;
+  wn0 := p2mr_witness_vartime(stk_e[0..<0], leaf_true[..], cb[..], empty, wit_buf[..]);
+  tn0 := pq_test_build_tx(wit_buf[0..<wn0], p2mr_spk[..], 10, tx_buf[..]);
+  t0 := tx_read_vartime(tx_buf[0..<tn0], true, ins[..], outs[..], items[..]);
+  spent0 := [1] PqSpentCoin.[PqSpentCoin.{ amount = 100000, spk = p2mr_spk[..] }];
+  sc0 := PqSpendCtx.{ tx_bytes = tx_buf[0..<tn0], t = t0, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = spent0[..] };
+
+  // pq_verify_p2mr_spend_vartime & pq_verify_tapscript_leaf_vartime branches:
+  #assert pq_verify_p2mr_spend_vartime(sc0, flags, pw[..], ws[..], mws[..]) == PQS_ERR_OK;
+  // Unactivated PQ_TAPSCRIPT -> run_pq_leaf == false -> returns OK!
+  #assert pq_verify_p2mr_spend_vartime(sc0, SCRIPT_VERIFY_P2MR | 1, pw[..], ws[..], mws[..]) == PQS_ERR_OK;
+  #assert pq_verify_p2mr_spend_vartime(sc0, SCRIPT_VERIFY_P2MR | PQS_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION, pw[..], ws[..], mws[..]) == PQS_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION;
+  two_pw: [2] PqScriptWork;
+  #assert pq_verify_tapscript_leaf_vartime(sc0, 0, leaf_true[..], empty, flags, two_pw[..], ws[..], mws[..]) == PQS_ERR_INVALID_STACK_OPERATION;
+  op_succ := [1] u8.[0xbe];
+  #assert pq_verify_tapscript_leaf_vartime(sc0, 0, op_succ[..], empty, flags, pw[..], ws[..], mws[..]) == PQS_ERR_OK;
+  bad_step := [1] u8.[0x6a];
+  #assert pq_verify_tapscript_leaf_vartime(sc0, 0, bad_step[..], empty, flags, pw[..], ws[..], mws[..]) == PQS_ERR_OP_RETURN;
+  // Skipped CHECKSIGPQ inside false IF branch must NOT execute!
+  skip_cs := [5] u8.[0x00, 0x63, OP_CHECKSIGPQ, 0x68, 0x51];
+  #assert pq_verify_tapscript_leaf_vartime(sc0, 0, skip_cs[..], empty, flags, pw[..], ws[..], mws[..]) == PQS_ERR_OK;
+
+  // Direct pqs_verify_one_sig_p & pqs_checksig_op unit matrix:
+  k_sh: [34] u8; k_sh[0] = PQ_KEY_SHRINCS;
+  k_slh: [34] u8; k_slh[0] = PQ_KEY_SLH_128S;
+  k_ml: [1314] u8; k_ml[0] = PQ_KEY_MLDSA_44;
+  k_up := [2] u8.[0x04, 0x99];
+  bad_sig1 := [1] u8.[0x01];
+
+  // Key length & sig length & SINGLE-without-output (`index=1 >= nout=1` -> `SCRIPT_ERR_PQ_SIG_HASHTYPE`) across all 3 algs!
+  sc_no_out := sc0;
+  // Build 2-input, 1-output spend ctx at index 1 so SINGLE (0x03) fails sighash!
+  ins2 := [2] TxIn.[ins[0], ins[0]];
+  sp2 := [2] PqSpentCoin.[spent0[0], spent0[0]];
+  t2 := t0; t2.nin = 2; t2.nout = 1;
+  sc_sng := PqSpendCtx.{ tx_bytes = tx_buf[0..<tn0], t = t2, ins = ins2[..], outs = outs[..], items = items[..], index = 1, spent = sp2[..] };
+
+  sh_sng: [660] u8; sh_sng[0] = SHRINCS_MODE_STATEFUL; sh_sng[659] = PQS_HT_SINGLE;
+  slh_sng: [1265] u8; slh_sng[1264] = PQS_HT_SINGLE;
+  ml_sng: [2421] u8; ml_sng[2420] = PQS_HT_SINGLE;
+
+  // SHRINCS: bad key len (32, 34), bad sig len, bad sighash (SINGLE), bad sig bytes
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, sh_sng[0..<659], k_sh[0..<32], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_PUBKEY;
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, sh_sng[0..<659], k_sh[0..<34], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_PUBKEY;
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, bad_sig1[..], k_sh[0..<33], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_SIG_SIZE;
+  #assert pqs_verify_one_sig_p(ps_mini, sc_sng, leaf_true[..], empty, PQS_NO_CODESEP, sh_sng[..], k_sh[0..<33], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_SIG_HASHTYPE;
+
+  // SLH-DSA: bad params (`!ok`, `is_shake` — also kills `SLH_ALG_SHA2_128S` 0->1 in `_vartime`!), bad key len, bad sig len, bad sighash
+  #assert pqs_verify_one_sig_p(ps_bad, sc0, leaf_true[..], empty, PQS_NO_CODESEP, bad_sig1[..], k_slh[0..<33], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_SIG;
+  #assert pqs_verify_one_sig_p(ps_shk, sc0, leaf_true[..], empty, PQS_NO_CODESEP, bad_sig1[..], k_slh[0..<33], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_SIG;
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, slh_sng[0..<1264], k_slh[0..<32], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_PUBKEY;
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, slh_sng[0..<1264], k_slh[0..<34], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_PUBKEY;
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, bad_sig1[..], k_slh[0..<33], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_SIG_SIZE;
+  #assert pqs_verify_one_sig_p(ps_mini, sc_sng, leaf_true[..], empty, PQS_NO_CODESEP, slh_sng[..], k_slh[0..<33], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_SIG_HASHTYPE;
+
+  // Exercise `_vartime` wrappers with SLH key + 1-byte sig: SHA2_128S (0) returns SIG_SIZE, whereas SHAKE_128S (1) returns PQ_SIG!
+  slh_leaf: [35] u8; slh_leaf[0] = 33; slh_leaf[1] = PQ_KEY_SLH_128S; slh_leaf[34] = OP_CHECKSIGPQ;
+  #assert p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, slh_leaf[..], lh[0][..]) == P2MR_OK;
+  #assert p2mr_tree_vartime(d0[..], lh[..], tree[..]) == P2MR_OK;
+  spk_slh: [34] u8;
+  #assert p2mr_script_vartime(tree[0].root[..], spk_slh[..]) == 34;
+  big_wit_pad: [300] u8; big_wit_pad[0] = 1;
+  stk_1 := [1] [] u8.[big_wit_pad[..]];
+  wn_slh := p2mr_witness_vartime(stk_1[..], slh_leaf[..], cb[..], empty, wit_buf[..]);
+  tn_slh := pq_test_build_tx(wit_buf[0..<wn_slh], spk_slh[..], 10, tx_buf[512..<2048]);
+  t_slh := tx_read_vartime(tx_buf[512 ..< 512 + tn_slh], true, ins[..], outs[..], items[..]);
+  sp_slh := [1] PqSpentCoin.[PqSpentCoin.{ amount = 100000, spk = spk_slh[..] }];
+  sc_slh := PqSpendCtx.{ tx_bytes = tx_buf[512 ..< 512 + tn_slh], t = t_slh, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = sp_slh[..] };
+  #assert pq_verify_tapscript_leaf_vartime(sc_slh, 1, slh_leaf[..], empty, flags, pw[..], ws[..], mws[..]) == SCRIPT_ERR_PQ_SIG_SIZE;
+  #assert pq_verify_p2mr_spend_vartime(sc_slh, flags, pw[..], ws[..], mws[..]) == SCRIPT_ERR_PQ_SIG_SIZE;
+
+  // ML-DSA-44: bad key len (1312, 1314), bad sig len, bad sighash
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, ml_sng[0..<2420], k_ml[0..<1312], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_PUBKEY;
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, ml_sng[0..<2420], k_ml[0..<1314], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_PUBKEY;
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, bad_sig1[..], k_ml[0..<1313], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_SIG_SIZE;
+  #assert pqs_verify_one_sig_p(ps_mini, sc_sng, leaf_true[..], empty, PQS_NO_CODESEP, ml_sng[..], k_ml[0..<1313], flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_SIG_HASHTYPE;
+
+  // Upgradeable key type (`0x04`): allowed vs discouraged (with bit 0 set!)
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, bad_sig1[..], k_up[..], 1, ws[..], mws[..]) == PQS_ERR_OK;
+  #assert pqs_verify_one_sig_p(ps_mini, sc0, leaf_true[..], empty, PQS_NO_CODESEP, bad_sig1[..], k_up[..], PQS_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE, ws[..], mws[..]) == PQS_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
+
+  // pqs_checksig_op exhaustive stack, minimaldata, empty-pubkey, empty-sig, weight boundary (`weight == 250` OK vs `weight == 249` fail!), and op return stack!
+  pw[0] = PqScriptWork.{};
+  pw[0].depth = 1;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_INVALID_STACK_OPERATION;
+  pw[0].depth = 2;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQADD, flags, ws[..], mws[..]) == PQS_ERR_INVALID_STACK_OPERATION;
+
+  // Non-minimal `count` in `OP_CHECKSIGPQADD`: `[0x00]` fails with MINIMALDATA ON, passes with MINIMALDATA OFF!
+  pw[0] = PqScriptWork.{};
+  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], h33[0..<1]); // [0x00] non-minimal 0
+  pw[0].stack[2] = pqs_push_arena(pw[..], k_sh[0..<33]);
+  pw[0].depth = 3;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQADD, flags, ws[..], mws[..]) == PQS_ERR_SCRIPTNUM;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQADD, flags ^ PQS_VERIFY_MINIMALDATA, ws[..], mws[..]) == PQS_ERR_OK;
+  #assert pw[0].depth == 1 && pqs_num(pqs_item_bytes(sc0, leaf_true[..], pw[..], pw[0].stack[0]), true, 4).value == 0;
+
+  // 5-byte `count` in `OP_CHECKSIGPQADD` fails `max_len == 4`!
+  b5 := [5] u8.[1, 0, 0, 0, 1];
+  pw[0] = PqScriptWork.{};
+  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], b5[..]);
+  pw[0].stack[2] = pqs_push_arena(pw[..], k_sh[0..<33]);
+  pw[0].depth = 3;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQADD, flags, ws[..], mws[..]) == PQS_ERR_SCRIPTNUM;
+
+  // Empty pubkey -> `PQS_ERR_TAPSCRIPT_EMPTY_PUBKEY`
+  pw[0] = PqScriptWork.{};
+  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], empty);
+  pw[0].depth = 2;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_TAPSCRIPT_EMPTY_PUBKEY;
+
+  // Empty sig + invalid pubkey len -> `SCRIPT_ERR_PQ_PUBKEY`
+  pw[0] = PqScriptWork.{};
+  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], k_sh[0..<32]);
+  pw[0].depth = 2;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_PUBKEY;
+
+  // Empty sig + valid pubkey in `OP_CHECKSIGPQ` -> pushes `0` (`depth == 1`, `n == 0`), and `OP_CHECKSIGPQVERIFY` -> `PQS_ERR_CHECKSIGVERIFY`!
+  pw[0] = PqScriptWork.{};
+  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], k_sh[0..<33]);
+  pw[0].depth = 2;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_OK;
+  #assert pw[0].depth == 1 && pw[0].stack[0].n == 0;
+
+  pw[0] = PqScriptWork.{};
+  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], k_sh[0..<33]);
+  pw[0].depth = 2;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQVERIFY, flags, ws[..], mws[..]) == PQS_ERR_CHECKSIGVERIFY;
+
+  // Exact validation weight boundary: `weight = 299` -> `TAPSCRIPT_VALIDATION_WEIGHT`, `weight = 300` -> `PQS_ERR_OK` (pushes `1`)!
+  pw[0] = PqScriptWork.{};
+  pw[0].stack[0] = pqs_push_arena(pw[..], bad_sig1[..]);
+  pw[0].stack[1] = pqs_push_arena(pw[..], k_up[..]);
+  pw[0].depth = 2; pw[0].weight = 299;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_TAPSCRIPT_VALIDATION_WEIGHT;
+
+  pw[0] = PqScriptWork.{};
+  pw[0].stack[0] = pqs_push_arena(pw[..], bad_sig1[..]);
+  pw[0].stack[1] = pqs_push_arena(pw[..], k_up[..]);
+  pw[0].depth = 2; pw[0].weight = 300;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_OK;
+  #assert pw[0].depth == 1 && pw[0].weight == 0 && pqs_num(pqs_item_bytes(sc0, leaf_true[..], pw[..], pw[0].stack[0]), true, 4).value == 1;
+
+  // 1-byte upgradeable key (`key.count == 1`, tag `0x04`) must succeed (not EMPTY_PUBKEY)!
+  k_up1 := [1] u8.[0x04];
+  pw[0] = PqScriptWork.{};
+  pw[0].stack[0] = pqs_push_arena(pw[..], bad_sig1[..]);
+  pw[0].stack[1] = pqs_push_arena(pw[..], k_up1[..]);
+  pw[0].depth = 2; pw[0].weight = 300;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_OK;
+  pw[0] = PqScriptWork.{};
+  pw[0].stack[0] = pqs_push_arena(pw[..], bad_sig1[..]);
+  pw[0].stack[1] = pqs_push_arena(pw[..], k_up[..]);
+  pw[0].depth = 2; pw[0].weight = 300;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQVERIFY, flags, ws[..], mws[..]) == PQS_ERR_OK;
+  #assert pw[0].depth == 0;
+}
+
+#test "End-to-end BIP-360 P2MR spends: SHRINCS + SLH-DSA 2-of-3 multisig, CODESEPARATOR binding, CSV recovery, and ML-DSA-44 spend" #steps 1800000000 {
+  ps_mini := SlhParams.{
+    ok = true, is_shake = false, n = 16, h = 2, d = 2, hp = 1, a = 2, k = 2,
+    wots_len = 35, m = 3, md_bytes = 1, tree_bytes = 1, leaf_bytes = 1,
+    pk_bytes = 32, sk_bytes = 64, sig_bytes = 1264
+  };
+  slh_ws: [1] SlhDsaWork;
+  mldsa_ws: [1] MlDsaWork;
+  pw: [1] PqScriptWork;
+
+  seed_a: [48] u8; seed_s: [48] u8; seed_m: [32] u8;
+  for i: 0..<48 {
+    seed_a[i] = cast,trunc(u8) (i * 3 + 1);
+    seed_s[i] = cast,trunc(u8) (i * 5 + 2);
+  }
+  for i: 0..<32 { seed_m[i] = cast,trunc(u8) (i * 11 + 9); }
+
+  pk_a: [33] u8; sk_a: [80] u8; st_a: [1] ShrincsState;
+  pk_o: [33] u8; sk_o: [64] u8;
+  pk_a[0] = PQ_KEY_SHRINCS; pk_o[0] = PQ_KEY_SLH_128S;
+  #assert shrincs_keygen_p(ps_mini, slh_ws[..], seed_a[..], pk_a[1..<33], sk_a[..]);
+  #assert slh_keygen_p(ps_mini, slh_ws[..], seed_s[..], pk_o[1..<33], sk_o[..]);
+  #assert shrincs_state_init_fresh(st_a[..]);
+
+  treasury: [1] PqTreasuryP2mr;
+  #assert pq_treasury_p2mr_vartime(pk_a[..], pk_o[..], pk_o[..], 10, treasury[..]) == PQW_OK;
+  cb0: [33] u8; cb1: [33] u8;
+  #assert p2mr_control_block_vartime(treasury[0].tree[..], 0, PQ_LEAF_TAPSCRIPT, cb0[..]) == 33;
+  #assert p2mr_control_block_vartime(treasury[0].tree[..], 1, PQ_LEAF_TAPSCRIPT, cb1[..]) == 33;
+
+  empty_wit := [1] u8.[0];
+  dummy_wit := [2] u8.[1, 0];
+  unsigned_tx: [256] u8;
+  un := pq_test_build_tx(dummy_wit[..], treasury[0].spk[..], 0xffffffff, unsigned_tx[..]);
+  uins: [2] TxIn; uouts: [2] TxOut; uitems: [4] TxItem;
+  ut := tx_read_vartime(unsigned_tx[0..<un], true, uins[..], uouts[..], uitems[..]);
+  spent := [1] PqSpentCoin.[PqSpentCoin.{ amount = 100000, spk = treasury[0].spk[..] }];
+  usc := PqSpendCtx.{ tx_bytes = unsigned_tx[0..<un], t = ut, ins = uins[..], outs = uouts[..], items = uitems[..], index = 0, spent = spent[..] };
+
+  sh_def: [32] u8; sh_all: [32] u8;
+  leaf0 := treasury[0].multi[0..<treasury[0].multi_n];
+  leaf1 := treasury[0].late[0..<treasury[0].late_n];
+  #assert pq_tapscript_sighash_vartime(usc, PQ_LEAF_TAPSCRIPT, leaf0, empty_wit[0..<0], PQS_NO_CODESEP, PQS_HT_DEFAULT, sh_def[..]);
+  #assert pq_tapscript_sighash_vartime(usc, PQ_LEAF_TAPSCRIPT, leaf0, empty_wit[0..<0], PQS_NO_CODESEP, PQS_HT_ALL, sh_all[..]);
+
+  // Exact-size SHRINCS DEFAULT (659) & ALL (660), plus valid-key boundary checks (`sighash != 32`, `bad hashtype`), plus SLH DEFAULT & ALL!
+  sig_a: [659] u8; sig_a_all: [660] u8; sig_o: [1265] u8;
+  #assert pq_sign_shrincs(slh_ws[..], st_a[..], sk_a[..], sh_def[0..<31], PQS_HT_DEFAULT, sig_a[..]) == 0;
+  #assert pq_sign_shrincs(slh_ws[..], st_a[..], sk_a[..], sh_def[..], 4, sig_a[..]) == 0;
+  #assert pq_sign_shrincs(slh_ws[..], st_a[..], sk_a[..], sh_def[..], PQS_HT_DEFAULT, sig_a[0..<658]) == 0;
+  #assert pq_sign_shrincs(slh_ws[..], st_a[..], sk_a[..], sh_all[..], PQS_HT_ALL, sig_a_all[0..<659]) == 0;
+  na := pq_sign_shrincs(slh_ws[..], st_a[..], sk_a[..], sh_def[..], PQS_HT_DEFAULT, sig_a[..]);
+  na_all := pq_sign_shrincs(slh_ws[..], st_a[..], sk_a[..], sh_all[..], PQS_HT_ALL, sig_a_all[..]);
+  no := pq_sign_slh_p(ps_mini, SLH_ALG_SHA2_128S, slh_ws[..], sk_o[..], sh_all[..], PQS_HT_ALL, sig_o[..]);
+  #assert na == 659 && na_all == 660 && sig_a_all[659] == PQS_HT_ALL && no == 1265 && sig_o[1264] == PQS_HT_ALL;
+
+  stk0: [3] [] u8;
+  stk0[0] = empty_wit[0..<0]; stk0[1] = sig_o[0..<no]; stk0[2] = sig_a_all[0..<na_all];
+  wit0: [4200] u8; tx0: [4500] u8; ins0: [2] TxIn; outs0: [2] TxOut; items0: [8] TxItem;
+  wn0 := p2mr_witness_vartime(stk0[..], leaf0, cb0[..], empty_wit[0..<0], wit0[..]);
+  tn0 := pq_test_build_tx(wit0[0..<wn0], treasury[0].spk[..], 0xffffffff, tx0[..]);
+  t0 := tx_read_vartime(tx0[0..<tn0], true, ins0[..], outs0[..], items0[..]);
+  sc0 := PqSpendCtx.{ tx_bytes = tx0[0..<tn0], t = t0, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, spent = spent[..] };
+
+  flags := 1 | PQS_VERIFY_MINIMALDATA | PQS_VERIFY_CHECKSEQUENCEVERIFY | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_PQ_TAPSCRIPT;
+  #assert pq_verify_p2mr_spend_p(ps_mini, sc0, flags, pw[..], slh_ws[..], mldsa_ws[..]) == PQS_ERR_OK;
+
+  // Tamper SLH sig (`items0[1]`) and SHRINCS sig (`items0[2]`) -> `SCRIPT_ERR_PQ_SIG`
+  tx0_bad := tx0; tx0_bad[items0[1].at + 40] ^= 0x01;
+  sc0_bad := sc0; sc0_bad.tx_bytes = tx0_bad[0..<tn0];
+  #assert pq_verify_p2mr_spend_p(ps_mini, sc0_bad, flags, pw[..], slh_ws[..], mldsa_ws[..]) == SCRIPT_ERR_PQ_SIG;
+  tx0_bad = tx0; tx0_bad[items0[2].at + 40] ^= 0x01;
+  sc0_bad2 := sc0; sc0_bad2.tx_bytes = tx0_bad[0..<tn0];
+  #assert pq_verify_p2mr_spend_p(ps_mini, sc0_bad2, flags, pw[..], slh_ws[..], mldsa_ws[..]) == SCRIPT_ERR_PQ_SIG;
+
+  // CSV recovery leaf 1 (`OP_CHECKSIGPQ` with DEFAULT sig 1264B) + CODESEPARATOR position check!
+  un1 := pq_test_build_tx(dummy_wit[..], treasury[0].spk[..], 10, unsigned_tx[..]);
+  ut1 := tx_read_vartime(unsigned_tx[0..<un1], true, uins[..], uouts[..], uitems[..]);
+  usc1 := PqSpendCtx.{ tx_bytes = unsigned_tx[0..<un1], t = ut1, ins = uins[..], outs = uouts[..], items = uitems[..], index = 0, spent = spent[..] };
+  sh1: [32] u8; sig_r: [1264] u8;
+  #assert pq_tapscript_sighash_vartime(usc1, PQ_LEAF_TAPSCRIPT, leaf1, empty_wit[0..<0], PQS_NO_CODESEP, PQS_HT_DEFAULT, sh1[..]);
+  #assert pq_sign_slh_p(ps_mini, SLH_ALG_SHA2_128S, slh_ws[..], sk_o[..], sh1[..], PQS_HT_DEFAULT, sig_r[..]) == 1264;
+  stk1 := [1] [] u8.[sig_r[..]];
+  wn1 := p2mr_witness_vartime(stk1[..], leaf1, cb1[..], empty_wit[0..<0], wit0[..]);
+  tn1 := pq_test_build_tx(wit0[0..<wn1], treasury[0].spk[..], 10, tx0[..]);
+  t1 := tx_read_vartime(tx0[0..<tn1], true, ins0[..], outs0[..], items0[..]);
+  sc1 := PqSpendCtx.{ tx_bytes = tx0[0..<tn1], t = t1, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, spent = spent[..] };
+  #assert pq_verify_p2mr_spend_p(ps_mini, sc1, flags, pw[..], slh_ws[..], mldsa_ws[..]) == PQS_ERR_OK;
+
+  // CODESEPARATOR + annex + ML-DSA-44 (`1313B` leaf push, DEFAULT `2420B` & ALL `2421B` signatures + tamper check)!
+  pk_m: [1313] u8; sk_m: [2560] u8;
+  pk_m[0] = PQ_KEY_MLDSA_44;
+  #assert mldsa44_keygen(mldsa_ws[..], seed_m[..], pk_m[1..<1313], sk_m[..]);
+
+  // Script: `OP_CODESEPARATOR (pos 0) <1313B pk_m> (pos 1) OP_CHECKSIGPQVERIFY (pos 2) OP_1 (pos 3)`
+  leaf_m: [1319] u8;
+  leaf_m[0] = 0xab; // OP_CODESEPARATOR at position 0!
+  leaf_m[1] = 0x4d; leaf_m[2] = cast(u8) (1313 & 255); leaf_m[3] = cast(u8) (1313 >> 8);
+  for i: 0..<1313 { leaf_m[4 + i] = pk_m[i]; }
+  leaf_m[1317] = OP_CHECKSIGPQVERIFY;
+  leaf_m[1318] = 0x51;
+
+  lhm: [1][32] u8; d0 := [1] int.[0]; treem: [1] P2mrTree; spk_m: [34] u8; cbm := [1] u8.[PQ_LEAF_TAPSCRIPT];
+  #assert p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, leaf_m[..], lhm[0][..]) == P2MR_OK;
+  #assert p2mr_tree_vartime(d0[..], lhm[..], treem[..]) == P2MR_OK;
+  #assert p2mr_script_vartime(treem[0].root[..], spk_m[..]) == 34;
+
+  annex := [2] u8.[0x50, 0x77];
+  un_m := pq_test_build_tx(dummy_wit[..], spk_m[..], 0xffffffff, unsigned_tx[..]);
+  utm := tx_read_vartime(unsigned_tx[0..<un_m], true, uins[..], uouts[..], uitems[..]);
+  spm := [1] PqSpentCoin.[PqSpentCoin.{ amount = 100000, spk = spk_m[..] }];
+  uscm := PqSpendCtx.{ tx_bytes = unsigned_tx[0..<un_m], t = utm, ins = uins[..], outs = uouts[..], items = uitems[..], index = 0, spent = spm[..] };
+
+  sh_m_def: [32] u8; sh_m_all: [32] u8; sig_m_def: [2420] u8; sig_m_all: [2421] u8;
+  #assert pq_tapscript_sighash_vartime(uscm, PQ_LEAF_TAPSCRIPT, leaf_m[..], annex[..], 0, PQS_HT_DEFAULT, sh_m_def[..]);
+  #assert pq_tapscript_sighash_vartime(uscm, PQ_LEAF_TAPSCRIPT, leaf_m[..], annex[..], 0, PQS_HT_ALL, sh_m_all[..]);
+  #assert pq_sign_mldsa44(mldsa_ws[..], sk_m[..], sh_m_def[..], PQS_HT_DEFAULT, sig_m_def[..]) == 2420;
+  #assert pq_sign_mldsa44(mldsa_ws[..], sk_m[..], sh_m_all[..], PQS_HT_ALL, sig_m_all[..]) == 2421 && sig_m_all[2420] == PQS_HT_ALL;
+
+  stkm := [1] [] u8.[sig_m_all[..]];
+  wnm := p2mr_witness_vartime(stkm[..], leaf_m[..], cbm[..], annex[..], wit0[..]);
+  tnm := pq_test_build_tx(wit0[0..<wnm], spk_m[..], 0xffffffff, tx0[..]);
+  tm := tx_read_vartime(tx0[0..<tnm], true, ins0[..], outs0[..], items0[..]);
+  scm := PqSpendCtx.{ tx_bytes = tx0[0..<tnm], t = tm, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, spent = spm[..] };
+  #assert pq_verify_p2mr_spend_vartime(scm, flags, pw[..], slh_ws[..], mldsa_ws[..]) == PQS_ERR_OK;
+
+  tx0[items0[0].at + 50] ^= 0x01;
+  scm_bad := scm; scm_bad.tx_bytes = tx0[0..<tnm];
+  #assert pq_verify_p2mr_spend_vartime(scm_bad, flags, pw[..], slh_ws[..], mldsa_ws[..]) == SCRIPT_ERR_PQ_SIG;
+}

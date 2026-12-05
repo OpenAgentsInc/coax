@@ -1,0 +1,440 @@
+// Post-Quantum Bitcoin Consensus Constants, Pure P2MR Agent Treasuries, Refill Admission
+// Policy, Commit-Reveal Anti-Sniping Migration, and Block-Weight / Throughput Model (`pq_policy.coax`).
+//
+// Pure hash/script/policy `#authority` unit with zero elliptic-curve (`secp256k1`), lattice,
+// or PBKDF2 dependencies so light clients, explorers, and policy engines can verify PQ
+// treasuries, refill ceilings, migration commitments, and witness weights in microseconds.
+#load "p2mr.coax";
+#load "fees.coax";
+#load "../crypto/erasure.coax";
+#load "pq_tx_helper.coax" #test;
+#authority;
+
+SCRIPT_VERIFY_P2MR :: 1 << 21;
+SCRIPT_VERIFY_PQ_TAPSCRIPT :: 1 << 22;
+
+PQ_LEAF_TAPSCRIPT :: 0xc2;
+
+OP_CHECKSIGPQ :: 0xbb;
+OP_CHECKSIGPQVERIFY :: 0xbc;
+OP_CHECKSIGPQADD :: 0xbd;
+
+PQ_KEY_SHRINCS :: cast(u8) 0x01;
+PQ_KEY_SLH_128S :: cast(u8) 0x02;
+PQ_KEY_MLDSA_44 :: cast(u8) 0x03;
+
+PQ_SHRINCS_PK_LEN :: 33;          // 0x01 || pk32
+PQ_SLH128S_PK_LEN :: 33;          // 0x02 || pk32
+PQ_MLDSA44_PK_LEN :: 1313;        // 0x03 || pk1312
+
+PQ_SHRINCS_SF_SIG_RAW :: 659;
+PQ_SHRINCS_SL_SIG_RAW :: 4321;
+PQ_SLH128S_SIG_RAW :: 7856;
+PQ_MLDSA44_SIG_RAW :: 2420;
+
+PQ_MAX_SCRIPT_ELEMENT :: 1313;    // fits ML-DSA-44 tagged public key push in leaf scripts
+PQ_MAX_WITNESS_ELEMENT :: 17089;  // fits SHRINCS (660/4322 B), ML-DSA-44 (2421 B), SLH-128s (7857 B), SLH-128f (17089 B)
+PQ_WEIGHT_PER_SIGOP :: 300;       // validation weight deducted per non-empty PQ signature check
+
+SCRIPT_ERR_PQ_SIG_SIZE :: 56;
+SCRIPT_ERR_PQ_SIG_HASHTYPE :: 57;
+SCRIPT_ERR_PQ_SIG :: 58;
+SCRIPT_ERR_PQ_PUBKEY :: 59;
+
+PQW_OK :: 0;
+PQW_BAD_FIELD :: -1;
+PQW_CAPACITY :: -2;
+PQW_DERIVE :: -3;
+PQW_BAD_KEY :: -4;
+PQW_BAD_DELAY :: -5;
+PQW_BAD_TX :: -6;
+PQW_FOREIGN_INPUT :: -7;
+PQW_PAYMENT :: -8;
+PQW_OVER_CEILING :: -9;
+PQW_FEE :: -10;
+PQW_NO_REFILL :: -11;
+
+PQW_PURPOSE_BIP360 :: 360;
+PQW_MULTI_LEAF_MAX :: 110;   // 3 * 35 + 2 = 107 bytes
+PQW_RECOV_LEAF_MAX :: 48;    // 35 + 10 + 2 = 47 bytes
+
+PqSigSplit :: struct { ok: bool; raw_n: int; hashtype: int; err: int; }
+
+pq_ctx_bytes :: (out22: [] u8) -> [] u8 #effects(all) {
+  #assert out22.count >= 22;
+  s := "BIP360-PQ-Tapscript-v1";
+  for i: 0..<22 { out22[i] = s[i]; }
+  return out22[0..<22];
+}
+
+// Like BIP-340: `raw_len` bytes means `SIGHASH_DEFAULT` (`0x00`); `raw_len + 1` bytes carries
+// a non-zero `hashtype` in the final byte (`0x00` explicitly appended is refused).
+pq_split_sig_len :: (sig: [] u8, raw_len: int) -> PqSigSplit #effects(all) {
+  if sig.count == raw_len {
+    return PqSigSplit.{ ok = true, raw_n = raw_len, hashtype = 0, err = 0 };
+  }
+  if sig.count == raw_len + 1 {
+    ht := cast(int) sig[raw_len];
+    if ht == 0 { return PqSigSplit.{ err = SCRIPT_ERR_PQ_SIG_HASHTYPE }; }
+    return PqSigSplit.{ ok = true, raw_n = raw_len, hashtype = ht, err = 0 };
+  }
+  return PqSigSplit.{ err = SCRIPT_ERR_PQ_SIG_SIZE };
+}
+
+pq_split_shrincs_sig :: (sig: [] u8) -> PqSigSplit #effects(all) {
+  if sig.count < 1 { return PqSigSplit.{ err = SCRIPT_ERR_PQ_SIG_SIZE }; } // mutant: equivalent (sig.count == 0 fails raw_len 659/4321 and mode check)
+  if sig[0] == 0x01 { return pq_split_sig_len(sig, PQ_SHRINCS_SF_SIG_RAW); }
+  if sig[0] == 0x02 { return pq_split_sig_len(sig, PQ_SHRINCS_SL_SIG_RAW); }
+  return PqSigSplit.{ err = SCRIPT_ERR_PQ_SIG_SIZE };
+}
+
+pq_valid_hashtype :: (hashtype: int) -> bool #effects(all) {
+  return (hashtype >= 0 && hashtype <= 3) || (hashtype >= 0x81 && hashtype <= 0x83);
+}
+
+// Encodes a positive minimal CScriptNum `1..65535` push at `out[at]` (for BIP-68 CSV delays).
+pq_push_delay_num :: (delay: int, out: [] u8, at: int) -> int #effects(all) {
+  if delay >= 1 && delay <= 16 {
+    out[at] = cast(u8) (0x50 + delay);
+    return at + 1;
+  }
+  if delay <= 0x7f {
+    out[at] = 1;
+    out[at + 1] = cast(u8) delay;
+    return at + 2;
+  }
+  if delay <= 0x7fff {
+    out[at] = 2;
+    out[at + 1] = cast,trunc(u8) delay;
+    out[at + 2] = cast,trunc(u8) (delay >> 8);
+    return at + 3;
+  }
+  out[at] = 3;
+  out[at + 1] = cast,trunc(u8) delay;
+  out[at + 2] = cast,trunc(u8) (delay >> 8);
+  out[at + 3] = 0;
+  return at + 4;
+}
+
+pqw_valid_33_pq_key :: (k: [] u8) -> bool #effects(all) {
+  return k.count == 33 && (k[0] == PQ_KEY_SHRINCS || k[0] == PQ_KEY_SLH_128S);
+}
+
+// Builds the two PQ tapscript leaves (`multi_pq(2, A, O, R)` and `and_v(pk_pq(R), older(delay))`).
+pqw_build_pq_leaves :: (agent33: [] u8, owner33: [] u8, recovery33: [] u8, delay: int,
+                        multi_out: [] u8, late_out: [] u8) -> PqSigSplit #effects(all) {
+  if !pqw_valid_33_pq_key(agent33) || !pqw_valid_33_pq_key(owner33) || !pqw_valid_33_pq_key(recovery33) {
+    return PqSigSplit.{ err = PQW_BAD_KEY };
+  }
+  if delay < 1 || delay > 0xffff { return PqSigSplit.{ err = PQW_BAD_DELAY }; }
+  if multi_out.count < 107 || late_out.count < 42 { return PqSigSplit.{ err = PQW_CAPACITY }; }
+
+  at := 0;
+  for i: 0..<3 {
+    key := ifx i == 0 then agent33 else ifx i == 1 then owner33 else recovery33;
+    multi_out[at] = 33;
+    for j: 0..<33 { multi_out[at + 1 + j] = key[j]; }
+    multi_out[at + 34] = ifx i == 0 then OP_CHECKSIGPQ else OP_CHECKSIGPQADD;
+    at += 35;
+  }
+  multi_out[at] = 0x52; multi_out[at + 1] = 0x9c; // OP_2 OP_NUMEQUAL
+  multi_n := at + 2;
+
+  late_out[0] = 33;
+  for j: 0..<33 { late_out[1 + j] = recovery33[j]; }
+  late_out[34] = OP_CHECKSIGPQVERIFY;
+  n := pq_push_delay_num(delay, late_out, 35);
+  late_out[n] = 0xb2;     // OP_CHECKSEQUENCEVERIFY
+  late_out[n + 1] = 0x75; // OP_DROP
+  late_out[n + 2] = 0x51; // OP_1 (leaves clean single truth item on stack!)
+  late_n := n + 3;
+  return PqSigSplit.{ ok = true, raw_n = multi_n, hashtype = late_n, err = PQW_OK };
+}
+
+PqTreasuryP2mr :: struct {
+  multi: [PQW_MULTI_LEAF_MAX] u8;
+  multi_n: int;
+  late: [PQW_RECOV_LEAF_MAX] u8;
+  late_n: int;
+  tree: [1] P2mrTree;
+  spk: [P2MR_SPK_BYTES] u8;
+}
+
+// Pure post-quantum BIP-360 `P2MR` (`bc1z`) agent treasury: zero elliptic curves anywhere.
+pq_treasury_p2mr_vartime :: (agent33: [] u8, owner33: [] u8, recovery33: [] u8, delay: int,
+                             out: [] PqTreasuryP2mr) -> int #export_c #effects(all) {
+  if out.count != 1 { return PQW_CAPACITY; }
+  fresh: PqTreasuryP2mr;
+  out[0] = fresh;
+  built := pqw_build_pq_leaves(agent33, owner33, recovery33, delay, out[0].multi[..], out[0].late[..]);
+  if !built.ok { return built.err; }
+  out[0].multi_n = built.raw_n;
+  out[0].late_n = built.hashtype;
+
+  leaves: [2][32] u8;
+  depths := [2] int.[1, 1];
+  m_slice := out[0].multi[0..<built.raw_n];
+  l_slice := out[0].late[0..<built.hashtype];
+  #assert p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, m_slice, leaves[0][..]) == P2MR_OK;
+  #assert p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, l_slice, leaves[1][..]) == P2MR_OK;
+  #assert p2mr_tree_vartime(depths[..], leaves[..], out[0].tree[..]) == P2MR_OK;
+  #assert p2mr_script_vartime(out[0].tree[0].root[..], out[0].spk[..]) == P2MR_SPK_BYTES;
+  return PQW_OK;
+}
+
+PqSpentCoin :: struct { amount: int; spk: [] u8; }
+
+// `#authority` agent refill admission policy for a PQ treasury transaction.
+pq_treasury_refill_admit_coins_vartime :: (tx_bytes: [] u8, spent: [] PqSpentCoin, treasury_spk: [] u8, hot_spk: [] u8,
+                                           hot_balance: int, hot_ceiling: int, max_fee: int) -> int #effects(all) {
+  if treasury_spk.count == 0 || hot_spk.count == 0 || cb_ct_equal(treasury_spk, hot_spk) == CB_MAX64 { return PQW_BAD_FIELD; }
+  if hot_balance < 0 || hot_ceiling <= 0 || max_fee < 0 { return PQW_BAD_FIELD; }
+  ins: [64] TxIn; outs: [64] TxOut; items: [256] TxItem;
+  t := tx_read_vartime(tx_bytes, true, ins[..], outs[..], items[..]);
+  if t.code != TX_OK || spent.count != t.nin { return PQW_BAD_TX; }
+
+  in_total := 0;
+  for i: 0..<t.nin {
+    if cb_ct_equal(spent[i].spk, treasury_spk) != CB_MAX64 { return PQW_FOREIGN_INPUT; }
+    if spent[i].amount <= 0 || spent[i].amount > FEE_MAX_MONEY - in_total { return PQW_BAD_TX; }
+    in_total += spent[i].amount;
+  }
+
+  out_total := 0;
+  refill := 0;
+  for k: 0..<t.nout {
+    val := tx_le_vartime(tx_bytes, outs[k].value, 8);
+    if val <= 0 || val > FEE_MAX_MONEY - out_total { return PQW_BAD_TX; }
+    out_total += val;
+    ospk := tx_bytes[outs[k].script ..< outs[k].script + outs[k].script_n];
+    if cb_ct_equal(ospk, hot_spk) == CB_MAX64 {
+      refill += val;
+    } else if cb_ct_equal(ospk, treasury_spk) != CB_MAX64 {
+      return PQW_PAYMENT;
+    }
+  }
+
+  if out_total > in_total { return PQW_FEE; }
+  if in_total - out_total > max_fee { return PQW_FEE; }
+  if refill == 0 { return PQW_NO_REFILL; }
+  if hot_balance > FEE_MAX_MONEY - refill || hot_balance + refill > hot_ceiling { return PQW_OVER_CEILING; }
+  return PQW_OK;
+}
+
+// Two-phase Commit-Reveal anti-sniping hash:
+// `SHA256("BIP360.migration.v1" || legacy_outpoint36 || dest_p2mr_spk34 || salt32)`.
+pq_migration_commit_hash_vartime :: (legacy_outpoint36: [] u8, dest_p2mr_spk34: [] u8,
+                                     salt32: [] u8, out_hash32: [] u8) -> bool #export_c #effects(all) {
+  if legacy_outpoint36.count != 36 || !p2mr_is_vartime(dest_p2mr_spk34) || salt32.count != 32 || out_hash32.count != 32 {
+    return false;
+  }
+  buf: [121] u8;
+  tag := "BIP360.migration.v1";
+  for i: 0..<19 { buf[i] = tag[i]; }
+  for i: 0..<36 { buf[19 + i] = legacy_outpoint36[i]; }
+  for i: 0..<34 { buf[55 + i] = dest_p2mr_spk34[i]; }
+  for i: 0..<32 { buf[89 + i] = salt32[i]; }
+  #assert sha256_hash_checked(buf[..], out_hash32, false) == SHA_OK;
+  return true;
+}
+
+pq_migration_verify_reveal_vartime :: (committed_hash32: [] u8, confirmations: int, min_confs: int,
+                                       legacy_outpoint36: [] u8, dest_p2mr_spk34: [] u8, salt32: [] u8) -> bool #export_c #effects(all) {
+  if committed_hash32.count != 32 || min_confs < 1 || confirmations < min_confs { return false; }
+  want: [32] u8;
+  if !pq_migration_commit_hash_vartime(legacy_outpoint36, dest_p2mr_spk34, salt32, want[..]) { return false; }
+  return cb_ct_equal(committed_hash32, want[..]) == CB_MAX64;
+}
+
+pq_spend_weight_vartime :: (non_witness_bytes: int, witness_bytes: int, witness_scale: int) -> int #export_c #effects(all) {
+  if non_witness_bytes < 60 || non_witness_bytes > 1000000 || witness_bytes < 0 || witness_bytes > 4000000 { return -1; }
+  if witness_scale != 4 && witness_scale != 8 && witness_scale != 16 { return -1; }
+  w4 := witness_scale / 4;
+  scaled_wit := (witness_bytes + w4 - 1) / w4;
+  return non_witness_bytes * 4 + scaled_wit;
+}
+
+pq_block_mtps_vartime :: (tx_weight: int) -> int #export_c #effects(all) {
+  if tx_weight <= 0 || tx_weight > FEE_MAX_BLOCK_WEIGHT { return -1; }
+  txs_per_block := FEE_MAX_BLOCK_WEIGHT / tx_weight;
+  return (txs_per_block * 1000) / 600;
+}
+
+#test "PQ policy unit checks: sig split, hashtypes, delay pushes, P2MR treasuries, refill admission, commit-reveal, and TPS" {
+  // 1. Context & signature splitters
+  c22: [22] u8;
+  #assert cast(string) pq_ctx_bytes(c22[..]) == "BIP360-PQ-Tapscript-v1";
+
+  s660: [661] u8;
+  #assert !pq_split_shrincs_sig(s660[0..<0]).ok && pq_split_shrincs_sig(s660[0..<0]).err == SCRIPT_ERR_PQ_SIG_SIZE;
+  s660[0] = 0x03;
+  #assert !pq_split_shrincs_sig(s660[0..<659]).ok && pq_split_shrincs_sig(s660[0..<659]).err == SCRIPT_ERR_PQ_SIG_SIZE;
+  s660[0] = 0x01;
+  #assert !pq_split_shrincs_sig(s660[0..<658]).ok && pq_split_shrincs_sig(s660[0..<658]).err == SCRIPT_ERR_PQ_SIG_SIZE;
+  #assert !pq_split_shrincs_sig(s660[..]).ok && pq_split_shrincs_sig(s660[..]).err == SCRIPT_ERR_PQ_SIG_SIZE;
+  r0 := pq_split_shrincs_sig(s660[0..<659]);
+  #assert r0.ok && r0.raw_n == 659 && r0.hashtype == 0 && r0.err == 0;
+  s660[659] = 0x00;
+  #assert !pq_split_shrincs_sig(s660[0..<660]).ok && pq_split_shrincs_sig(s660[0..<660]).err == SCRIPT_ERR_PQ_SIG_HASHTYPE;
+  s660[659] = 0x83;
+  r1 := pq_split_shrincs_sig(s660[0..<660]);
+  #assert r1.ok && r1.raw_n == 659 && r1.hashtype == 0x83 && r1.err == 0;
+
+  s4322: [4322] u8; s4322[0] = 0x02;
+  #assert pq_split_shrincs_sig(s4322[0..<4321]).ok && pq_split_shrincs_sig(s4322[0..<4321]).raw_n == 4321;
+  s4322[4321] = 0x01;
+  #assert pq_split_shrincs_sig(s4322[..]).ok && pq_split_shrincs_sig(s4322[..]).hashtype == 1;
+
+  #assert !pq_valid_hashtype(-1) && pq_valid_hashtype(0) && pq_valid_hashtype(3) && !pq_valid_hashtype(4);
+  #assert !pq_valid_hashtype(0x80) && pq_valid_hashtype(0x81) && pq_valid_hashtype(0x83) && !pq_valid_hashtype(0x84);
+
+  // 2. Delay push encodings across all 4 CScriptNum width boundaries (1..16, 17..127, 128..32767, 32768..65535)
+  dbuf: [8] u8;
+  #assert pq_push_delay_num(1, dbuf[..], 0) == 1 && dbuf[0] == 0x51;
+  #assert pq_push_delay_num(16, dbuf[..], 0) == 1 && dbuf[0] == 0x60;
+  #assert pq_push_delay_num(17, dbuf[..], 0) == 2 && dbuf[0] == 1 && dbuf[1] == 17;
+  #assert pq_push_delay_num(127, dbuf[..], 0) == 2 && dbuf[0] == 1 && dbuf[1] == 127;
+  #assert pq_push_delay_num(128, dbuf[..], 0) == 3 && dbuf[0] == 2 && dbuf[1] == 0x80 && dbuf[2] == 0x00;
+  #assert pq_push_delay_num(0x7fff, dbuf[..], 0) == 3 && dbuf[0] == 2 && dbuf[1] == 0xff && dbuf[2] == 0x7f;
+  for i: 0..<8 { dbuf[i] = 0xee; }
+  #assert pq_push_delay_num(0x8000, dbuf[..], 0) == 4 && dbuf[0] == 3 && dbuf[1] == 0x00 && dbuf[2] == 0x80 && dbuf[3] == 0x00 && dbuf[4] == 0xee;
+  #assert pq_push_delay_num(0xffff, dbuf[..], 0) == 4 && dbuf[0] == 3 && dbuf[1] == 0xff && dbuf[2] == 0xff && dbuf[3] == 0x00;
+
+  // 3. Pure P2MR Agent Treasury
+  pa: [33] u8; po: [33] u8; pr: [33] u8;
+  pa[0] = PQ_KEY_SHRINCS; po[0] = PQ_KEY_SHRINCS; pr[0] = PQ_KEY_SLH_128S;
+  for i: 1..<33 { pa[i] = cast(u8) i; po[i] = cast(u8) (i + 40); pr[i] = cast(u8) (i + 80); }
+  bad_pk := pa; bad_pk[0] = 0x03;
+
+  m_short: [106] u8; l_short: [41] u8; m_ok: [107] u8; l_ok: [42] u8;
+  #assert pqw_build_pq_leaves(pa[..], po[..], pr[..], 144, m_short[..], l_ok[..]).err == PQW_CAPACITY;
+  #assert pqw_build_pq_leaves(pa[..], po[..], pr[..], 144, m_ok[..], l_short[..]).err == PQW_CAPACITY;
+  b_exact := pqw_build_pq_leaves(pa[..], po[..], pr[..], 0xffff, m_ok[..], l_ok[..]);
+  #assert b_exact.ok && b_exact.raw_n == 107 && b_exact.hashtype == 42 && b_exact.err == PQW_OK;
+  #assert m_ok[0] == 33 && m_ok[1] == pa[0] && m_ok[34] == OP_CHECKSIGPQ;
+  #assert m_ok[35] == 33 && m_ok[36] == po[0] && m_ok[37] == po[1] && m_ok[69] == OP_CHECKSIGPQADD;
+  #assert m_ok[70] == 33 && m_ok[71] == pr[0] && m_ok[104] == OP_CHECKSIGPQADD;
+  #assert m_ok[105] == 0x52 && m_ok[106] == 0x9c;
+  #assert l_ok[0] == 33 && l_ok[1] == pr[0] && l_ok[34] == OP_CHECKSIGPQVERIFY;
+  #assert l_ok[39] == 0xb2 && l_ok[40] == 0x75 && l_ok[41] == 0x51;
+
+  tp: [1] PqTreasuryP2mr; two_tp: [2] PqTreasuryP2mr;
+  #assert pq_treasury_p2mr_vartime(pa[..], po[..], pr[..], 144, two_tp[..]) == PQW_CAPACITY;
+  tp[0].multi_n = 777;
+  #assert pq_treasury_p2mr_vartime(pa[0..<32], po[..], pr[..], 144, tp[..]) == PQW_BAD_KEY && tp[0].multi_n == 0;
+  #assert pq_treasury_p2mr_vartime(pa[..], bad_pk[..], pr[..], 144, tp[..]) == PQW_BAD_KEY;
+  #assert pq_treasury_p2mr_vartime(pa[..], po[..], bad_pk[..], 144, tp[..]) == PQW_BAD_KEY;
+  #assert pq_treasury_p2mr_vartime(pa[..], po[..], pr[..], 0, tp[..]) == PQW_BAD_DELAY;
+  #assert pq_treasury_p2mr_vartime(pa[..], po[..], pr[..], 65536, tp[..]) == PQW_BAD_DELAY;
+  #assert pq_treasury_p2mr_vartime(pa[..], po[..], pr[..], 1, tp[..]) == PQW_OK && tp[0].late_n == 39;
+  #assert pq_treasury_p2mr_vartime(pa[..], po[..], pr[..], 65535, tp[..]) == PQW_OK && tp[0].late_n == 42;
+  exp_lh0: [32] u8; exp_lh1: [32] u8;
+  #assert p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, m_ok[..], exp_lh0[..]) == P2MR_OK;
+  #assert p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, l_ok[..], exp_lh1[..]) == P2MR_OK;
+  #assert cb_ct_equal(tp[0].tree[0].leaf[0][..], exp_lh0[..]) == CB_MAX64;
+  #assert cb_ct_equal(tp[0].tree[0].leaf[1][..], exp_lh1[..]) == CB_MAX64;
+  #assert pq_treasury_p2mr_vartime(pa[..], po[..], pr[..], 144, tp[..]) == PQW_OK;
+  #assert p2mr_is_vartime(tp[0].spk[..]) && tp[0].multi_n == 107 && tp[0].late_n == 41;
+
+  // 4. Refill admission policy checks
+  hot_spk := tp[0].spk; hot_spk[33] ^= 0xff;
+  other_spk := hot_spk; other_spk[32] ^= 0xff;
+  dummy_wit := [2] u8.[1, 0];
+  empty := dummy_wit[0..<0];
+
+  rtx: [256] u8;
+  rn := pq_build_1in_tx(dummy_wit[..], 90000, hot_spk[..], 3000, tp[0].spk[..], 0xffffffff, rtx[..]);
+  c1 := [1] PqSpentCoin.[PqSpentCoin.{ amount = 95000, spk = tp[0].spk[..] }];
+  #assert pq_treasury_refill_admit_coins_vartime(rtx[0..<rn], c1[..], tp[0].spk[..], hot_spk[..], 10000, 100000, 2000) == PQW_OK;
+  #assert pq_treasury_refill_admit_coins_vartime(rtx[0..<rn], c1[..], tp[0].spk[..], hot_spk[..], 10001, 100000, 2000) == PQW_OVER_CEILING;
+  #assert pq_treasury_refill_admit_coins_vartime(rtx[0..<rn], c1[..], tp[0].spk[..], hot_spk[..], 10000, 100000, 1999) == PQW_FEE;
+
+  // 1-satoshi exact boundary (`hot_ceiling = 1, refill = 1, spent = 1, fee = 0`)
+  tx_1sat: [256] u8;
+  n1s := pq_build_1in_tx(empty, 1, hot_spk[..], 0, empty, 0xffffffff, tx_1sat[..]);
+  c_1s := [1] PqSpentCoin.[PqSpentCoin.{ amount = 1, spk = tp[0].spk[..] }];
+  #assert pq_treasury_refill_admit_coins_vartime(tx_1sat[0..<n1s], c_1s[..], tp[0].spk[..], hot_spk[..], 0, 1, 0) == PQW_OK;
+  #assert pq_treasury_refill_admit_coins_vartime(tx_1sat[0..<n1s], c_1s[..], tp[0].spk[..], hot_spk[..], FEE_MAX_MONEY - 1, FEE_MAX_MONEY + 100, 0) == PQW_OK;
+  #assert pq_treasury_refill_admit_coins_vartime(tx_1sat[0..<n1s], c_1s[..], tp[0].spk[..], hot_spk[..], FEE_MAX_MONEY, FEE_MAX_MONEY + 100, 0) == PQW_OVER_CEILING;
+
+  // 2-input and 2-output FEE_MAX_MONEY accumulation boundaries
+  tx_2in: [256] u8;
+  n2i := pq_build_2in_tx(FEE_MAX_MONEY, hot_spk[..], tx_2in[..]);
+  c2_ok := [2] PqSpentCoin.[PqSpentCoin.{ amount = FEE_MAX_MONEY - 10, spk = tp[0].spk[..] }, PqSpentCoin.{ amount = 10, spk = tp[0].spk[..] }];
+  c2_ov := [2] PqSpentCoin.[PqSpentCoin.{ amount = FEE_MAX_MONEY - 10, spk = tp[0].spk[..] }, PqSpentCoin.{ amount = 11, spk = tp[0].spk[..] }];
+  #assert pq_treasury_refill_admit_coins_vartime(tx_2in[0..<n2i], c2_ok[..], tp[0].spk[..], hot_spk[..], 0, FEE_MAX_MONEY, 0) == PQW_OK;
+  #assert pq_treasury_refill_admit_coins_vartime(tx_2in[0..<n2i], c2_ov[..], tp[0].spk[..], hot_spk[..], 0, FEE_MAX_MONEY, 0) == PQW_BAD_TX;
+
+  tx_2out_ok: [256] u8; tx_2out_ov: [256] u8;
+  n2o_ok := pq_build_1in_tx(empty, FEE_MAX_MONEY - 10, hot_spk[..], 10, tp[0].spk[..], 0xffffffff, tx_2out_ok[..]);
+  n2o_ov := pq_build_1in_tx(empty, FEE_MAX_MONEY - 10, hot_spk[..], 11, tp[0].spk[..], 0xffffffff, tx_2out_ov[..]);
+  c_max := [1] PqSpentCoin.[PqSpentCoin.{ amount = FEE_MAX_MONEY, spk = tp[0].spk[..] }];
+  #assert pq_treasury_refill_admit_coins_vartime(tx_2out_ok[0..<n2o_ok], c_max[..], tp[0].spk[..], hot_spk[..], 0, FEE_MAX_MONEY, 0) == PQW_OK;
+  #assert pq_treasury_refill_admit_coins_vartime(tx_2out_ov[0..<n2o_ov], c_max[..], tp[0].spk[..], hot_spk[..], 0, FEE_MAX_MONEY, 0) == PQW_BAD_TX;
+
+  ltx: [256] u8;
+  ln := pq_build_1in_tx(empty, 95000, hot_spk[..], 0, empty, 0xffffffff, ltx[..]);
+  c_low := [1] PqSpentCoin.[PqSpentCoin.{ amount = 94999, spk = tp[0].spk[..] }];
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<ln], c_low[..], tp[0].spk[..], hot_spk[..], 0, 95000, 5000) == PQW_FEE;
+  c_zero := [1] PqSpentCoin.[PqSpentCoin.{ amount = 0, spk = tp[0].spk[..] }];
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<ln], c_zero[..], tp[0].spk[..], hot_spk[..], 0, 95000, 5000) == PQW_BAD_TX;
+  c_for := [1] PqSpentCoin.[PqSpentCoin.{ amount = 95000, spk = other_spk[..] }];
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<ln], c_for[..], tp[0].spk[..], hot_spk[..], 0, 95000, 5000) == PQW_FOREIGN_INPUT;
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<ln], c2_ok[..], tp[0].spk[..], hot_spk[..], 0, 95000, 5000) == PQW_BAD_TX;
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<4], c1[..], tp[0].spk[..], hot_spk[..], 0, 95000, 5000) == PQW_BAD_TX;
+
+  ztx: [256] u8;
+  zn := pq_build_1in_tx(empty, 0, hot_spk[..], 0, empty, 0xffffffff, ztx[..]);
+  #assert pq_treasury_refill_admit_coins_vartime(ztx[0..<zn], c1[..], tp[0].spk[..], hot_spk[..], 0, 95000, 95000) == PQW_BAD_TX;
+  ptx: [256] u8;
+  pn := pq_build_1in_tx(empty, 90000, other_spk[..], 0, empty, 0xffffffff, ptx[..]);
+  #assert pq_treasury_refill_admit_coins_vartime(ptx[0..<pn], c1[..], tp[0].spk[..], hot_spk[..], 0, 95000, 5000) == PQW_PAYMENT;
+  ctx_only: [256] u8;
+  cn := pq_build_1in_tx(empty, 90000, tp[0].spk[..], 0, empty, 0xffffffff, ctx_only[..]);
+  #assert pq_treasury_refill_admit_coins_vartime(ctx_only[0..<cn], c1[..], tp[0].spk[..], hot_spk[..], 0, 95000, 5000) == PQW_NO_REFILL;
+
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<ln], c1[..], empty, hot_spk[..], 0, 95000, 0) == PQW_BAD_FIELD;
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<ln], c1[..], tp[0].spk[..], empty, 0, 95000, 0) == PQW_BAD_FIELD;
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<ln], c1[..], tp[0].spk[..], tp[0].spk[..], 0, 95000, 0) == PQW_BAD_FIELD;
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<ln], c1[..], tp[0].spk[..], hot_spk[..], -1, 95000, 0) == PQW_BAD_FIELD;
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<ln], c1[..], tp[0].spk[..], hot_spk[..], 0, 0, 0) == PQW_BAD_FIELD;
+  #assert pq_treasury_refill_admit_coins_vartime(ltx[0..<ln], c1[..], tp[0].spk[..], hot_spk[..], 0, 95000, -1) == PQW_BAD_FIELD;
+
+  // 5. Commit-reveal migration (independent sequential SHA-256 verification of all 4 fields)
+  prev36: [36] u8; salt32: [32] u8; chash: [32] u8; chash_ref: [32] u8; ref121: [121] u8;
+  for i: 0..<36 { prev36[i] = cast(u8) (i + 1); }
+  for i: 0..<32 { salt32[i] = cast(u8) (i * 3 + 7); }
+  non_p2mr := tp[0].spk; non_p2mr[0] = 0x51;
+  #assert !pq_migration_commit_hash_vartime(prev36[0..<35], tp[0].spk[..], salt32[..], chash[..]);
+  #assert !pq_migration_commit_hash_vartime(prev36[..], non_p2mr[..], salt32[..], chash[..]);
+  #assert !pq_migration_commit_hash_vartime(prev36[..], tp[0].spk[..], salt32[0..<31], chash[..]);
+  #assert !pq_migration_commit_hash_vartime(prev36[..], tp[0].spk[..], salt32[..], chash[0..<31]);
+  #assert pq_migration_commit_hash_vartime(prev36[..], tp[0].spk[..], salt32[..], chash[..]);
+  pos := 0;
+  mtag := "BIP360.migration.v1";
+  for i: 0..<mtag.count { ref121[pos] = mtag[i]; pos += 1; }
+  for i: 0..<36 { ref121[pos] = prev36[i]; pos += 1; }
+  for i: 0..<34 { ref121[pos] = tp[0].spk[i]; pos += 1; }
+  for i: 0..<32 { ref121[pos] = salt32[i]; pos += 1; }
+  #assert pos == 121 && sha256_hash_checked(ref121[..], chash_ref[..], false) == SHA_OK;
+  #assert cb_ct_equal(chash[..], chash_ref[..]) == CB_MAX64;
+
+  #assert !pq_migration_verify_reveal_vartime(chash[0..<31], 6, 6, prev36[..], tp[0].spk[..], salt32[..]);
+  #assert !pq_migration_verify_reveal_vartime(chash[..], 5, 6, prev36[..], tp[0].spk[..], salt32[..]);
+  #assert !pq_migration_verify_reveal_vartime(chash[..], 6, 0, prev36[..], tp[0].spk[..], salt32[..]);
+  #assert !pq_migration_verify_reveal_vartime(chash[..], 6, 1, prev36[0..<35], tp[0].spk[..], salt32[..]);
+  #assert pq_migration_verify_reveal_vartime(chash[..], 1, 1, prev36[..], tp[0].spk[..], salt32[..]);
+  bad_hash := chash; bad_hash[0] ^= 1;
+  #assert !pq_migration_verify_reveal_vartime(bad_hash[..], 6, 6, prev36[..], tp[0].spk[..], salt32[..]);
+
+  // 6. Block weight & TPS boundaries
+  #assert pq_spend_weight_vartime(59, 0, 4) == -1 && pq_spend_weight_vartime(60, 0, 4) == 240;
+  #assert pq_spend_weight_vartime(1000000, 4000000, 8) == 6000000 && pq_spend_weight_vartime(1000001, 0, 4) == -1;
+  #assert pq_spend_weight_vartime(60, -1, 4) == -1 && pq_spend_weight_vartime(60, 4000001, 4) == -1;
+  #assert pq_spend_weight_vartime(60, 1, 8) == 241 && pq_spend_weight_vartime(60, 1, 16) == 241;
+  #assert pq_spend_weight_vartime(135, 734, 4) == 1274 && pq_block_mtps_vartime(1274) == 5231;
+  #assert pq_spend_weight_vartime(135, 7933, 16) == 2524 && pq_block_mtps_vartime(2524) == 2640;
+  #assert pq_spend_weight_vartime(135, 100, 5) == -1;
+  #assert pq_block_mtps_vartime(0) == -1 && pq_block_mtps_vartime(1) == 6666666;
+  #assert pq_block_mtps_vartime(FEE_MAX_BLOCK_WEIGHT) == 1 && pq_block_mtps_vartime(FEE_MAX_BLOCK_WEIGHT + 1) == -1;
+}

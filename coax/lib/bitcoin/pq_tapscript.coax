@@ -1,0 +1,741 @@
+// Post-Quantum Tapscript (`0xc2`) Stack, Opcode, Conditional, Locktime, and BIP-360 `P2MR`
+// Structural Kernel (`pq_tapscript.coax`).
+//
+// Pure `SHA-256` `#authority` unit with zero elliptic-curve, lattice, or hash-tree
+// dependencies; cryptographic `OP_CHECKSIGPQ*` signature dispatch composes on top in `pq_script.coax`.
+#load "pq_sighash.coax";
+#load "pq_tx_helper.coax" #test;
+#authority;
+
+PQS_ERR_OK :: 0;
+PQS_ERR_EVAL_FALSE :: 2;
+PQS_ERR_OP_RETURN :: 3;
+PQS_ERR_SCRIPTNUM :: 4;
+PQS_ERR_PUSH_SIZE :: 6;
+PQS_ERR_STACK_SIZE :: 8;
+PQS_ERR_VERIFY :: 11;
+PQS_ERR_EQUALVERIFY :: 12;
+PQS_ERR_CHECKSIGVERIFY :: 14;
+PQS_ERR_NUMEQUALVERIFY :: 15;
+PQS_ERR_BAD_OPCODE :: 16;
+PQS_ERR_INVALID_STACK_OPERATION :: 18;
+PQS_ERR_UNBALANCED_CONDITIONAL :: 20;
+PQS_ERR_NEGATIVE_LOCKTIME :: 21;
+PQS_ERR_UNSATISFIED_LOCKTIME :: 22;
+PQS_ERR_MINIMALDATA :: 25;
+PQS_ERR_CLEANSTACK :: 30;
+PQS_ERR_DISCOURAGE_UPGRADABLE_NOPS :: 33;
+PQS_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION :: 35;
+PQS_ERR_DISCOURAGE_OP_SUCCESS :: 36;
+PQS_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE :: 37;
+PQS_ERR_WITNESS_PROGRAM_WITNESS_EMPTY :: 39;
+PQS_ERR_WITNESS_PROGRAM_MISMATCH :: 40;
+PQS_ERR_WITNESS_MALLEATED :: 41;
+PQS_ERR_TAPROOT_WRONG_CONTROL_SIZE :: 48;
+PQS_ERR_TAPSCRIPT_VALIDATION_WEIGHT :: 49;
+PQS_ERR_TAPSCRIPT_CHECKMULTISIG :: 50;
+PQS_ERR_TAPSCRIPT_MINIMALIF :: 51;
+PQS_ERR_TAPSCRIPT_EMPTY_PUBKEY :: 52;
+
+PQS_VERIFY_MINIMALDATA :: 1 << 6;
+PQS_VERIFY_DISCOURAGE_UPGRADABLE_NOPS :: 1 << 7;
+PQS_VERIFY_CHECKLOCKTIMEVERIFY :: 1 << 9;
+PQS_VERIFY_CHECKSEQUENCEVERIFY :: 1 << 10;
+PQS_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION :: 1 << 18;
+PQS_VERIFY_DISCOURAGE_OP_SUCCESS :: 1 << 19;
+PQS_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE :: 1 << 20;
+
+PQS_MAX_STACK :: 1000;
+PQS_WEIGHT_OFFSET :: 50;
+PQS_LOCKTIME_THRESHOLD :: 500000000;
+PQS_SEQ_FINAL :: 0xffffffff;
+PQS_SEQ_DISABLE :: 1 << 31;
+PQS_SEQ_TYPE :: 1 << 22;
+PQS_SEQ_MASK :: 0xffff;
+
+PQS_SRC_TX :: 0;
+PQS_SRC_SCRIPT :: 1;
+PQS_SRC_ARENA :: 2;
+
+PqStackItem :: struct { src: int; at: int; n: int; }
+
+PqScriptWork :: struct {
+  stack: [1004] PqStackItem;
+  depth: int;
+  arena: [8192] u8;
+  used: int;
+  codesep: int;
+  weight: int;
+  cond_size: int;
+  first_false: int;
+}
+
+PqNum :: struct { ok: bool; value: int; }
+PqOp :: struct { ok: bool; op: int; at: int; n: int; next: int; }
+PqP2mrParsed :: struct { err: int; run_pq_leaf: bool; wit_count: int; script: [] u8; annex: [] u8; }
+
+pqs_op_read :: (s: [] u8, pc: int) -> PqOp #effects(all) {
+  if pc < 0 || pc >= s.count { return PqOp.{}; }
+  op := cast(int) s[pc];
+  cur := pc + 1;
+  if op <= 0x4e {
+    width := ifx op < 0x4c then 0 else ifx op == 0x4c then 1 else ifx op == 0x4d then 2 else 4;
+    if width > s.count - cur { return PqOp.{}; }
+    size := ifx width == 0 then op else tx_le_vartime(s, cur, width);
+    cur += width;
+    if size > s.count - cur { return PqOp.{}; }
+    return PqOp.{ ok = true, op = op, at = cur, n = size, next = cur + size };
+  }
+  return PqOp.{ ok = true, op = op, at = cur, n = 0, next = cur };
+}
+
+pqs_op_success_vartime :: (op: int) -> bool #export_c #effects(all) {
+  return op == 80 || op == 98 || (op >= 126 && op <= 129) || (op >= 131 && op <= 134) ||
+         (op >= 137 && op <= 138) || (op >= 141 && op <= 142) || (op >= 149 && op <= 153) ||
+         (op >= 190 && op <= 254);
+}
+
+pqs_minimal_push :: (data: [] u8, op: int) -> bool #effects(all) {
+  if data.count == 0 { return op == 0x00; }
+  if data.count == 1 && data[0] >= 1 && data[0] <= 16 { return op == 0x50 + cast(int) data[0]; }
+  if data.count == 1 && data[0] == 0x81 { return op == 0x4f; }
+  if data.count <= 75 { return op == data.count; } // mutant: equivalent (for count == 76, op == 76 and op == 0x4c are identical)
+  if data.count <= 255 { return op == 0x4c; }
+  return op == 0x4d;
+}
+
+pqs_bool :: (b: [] u8) -> bool #effects(all) {
+  for i: 0..<b.count {
+    if b[i] != 0 {
+      return !(i == b.count - 1 && b[i] == 0x80);
+    }
+  }
+  return false;
+}
+
+pqs_num :: (b: [] u8, minimal: bool, max_len: int) -> PqNum #effects(all) {
+  if b.count > max_len { return PqNum.{}; }
+  if b.count == 0 { return PqNum.{ ok = true, value = 0 }; }
+  if minimal && (b[b.count - 1] & 0x7f) == 0 {
+    if b.count <= 1 || (b[b.count - 2] & 0x80) == 0 { return PqNum.{}; }
+  }
+  v := 0;
+  for i: 0..<b.count { v |= cast(int) b[i] << (8 * i); }
+  if (b[b.count - 1] & 0x80) != 0 {
+    v -= 0x80 << (8 * (b.count - 1));
+    return PqNum.{ ok = true, value = -v };
+  }
+  return PqNum.{ ok = true, value = v };
+}
+
+pqs_item_bytes :: (sc: PqSpendCtx, script: [] u8, w: [] PqScriptWork, elem: PqStackItem) -> [] u8 #effects(all) {
+  if elem.src == PQS_SRC_TX { return sc.tx_bytes[elem.at ..< elem.at + elem.n]; }
+  if elem.src == PQS_SRC_SCRIPT { return script[elem.at ..< elem.at + elem.n]; }
+  return w[0].arena[elem.at ..< elem.at + elem.n];
+}
+
+pqs_push_arena :: (w: [] PqScriptWork, data: [] u8) -> PqStackItem #effects(all) {
+  at := w[0].used;
+  for i: 0..<data.count { w[0].arena[at + i] = data[i]; }
+  w[0].used = at + data.count;
+  return PqStackItem.{ src = PQS_SRC_ARENA, at = at, n = data.count };
+}
+
+pqs_push_int :: (w: [] PqScriptWork, v: int) -> PqStackItem #effects(all) {
+  if v == 0 { return PqStackItem.{ src = PQS_SRC_ARENA, at = 0, n = 0 }; }
+  neg := v < 0; // mutant: equivalent (v == 0 returned above, so v < 0, v <= 0, and v < 1 agree on all nonzero integers)
+  abs_v := ifx neg then -v else v;
+  buf: [9] u8;
+  n := 0;
+  while abs_v > 0 {
+    buf[n] = cast,trunc(u8) abs_v;
+    abs_v >>= 8;
+    n += 1;
+  }
+  if (buf[n - 1] & 0x80) != 0 {
+    buf[n] = ifx neg then 0x80 else 0x00;
+    n += 1;
+  } else if neg {
+    buf[n - 1] |= 0x80;
+  }
+  return pqs_push_arena(w, buf[0..<n]);
+}
+
+pqs_witness_total_size :: (sc: PqSpendCtx) -> int #effects(all) {
+  inp := sc.ins[sc.index];
+  c: [9] u8;
+  total := tx_compact_write_vartime(c[..], 0, inp.count);
+  for k: 0..<inp.count {
+    elem := sc.items[inp.first + k];
+    total += tx_compact_write_vartime(c[..], 0, elem.n) + elem.n;
+  }
+  return total;
+}
+
+// Validates public-key tag & length rules when `sig` is empty (`OP_0`) during `OP_CHECKSIGPQ*`.
+pqs_check_empty_sig_key :: (key: [] u8, flags: int) -> int #effects(all) {
+  if key.count == 0 { return PQS_ERR_TAPSCRIPT_EMPTY_PUBKEY; }
+  alg := key[0];
+  if alg == PQ_KEY_SHRINCS {
+    return ifx key.count == PQ_SHRINCS_PK_LEN then PQS_ERR_OK else SCRIPT_ERR_PQ_PUBKEY;
+  }
+  if alg == PQ_KEY_SLH_128S {
+    return ifx key.count == PQ_SLH128S_PK_LEN then PQS_ERR_OK else SCRIPT_ERR_PQ_PUBKEY;
+  }
+  if alg == PQ_KEY_MLDSA_44 {
+    return ifx key.count == PQ_MLDSA44_PK_LEN then PQS_ERR_OK else SCRIPT_ERR_PQ_PUBKEY;
+  }
+  if (flags & PQS_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) != 0 {
+    return PQS_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
+  }
+  return PQS_ERR_OK;
+}
+
+// Pre-scans `script` for malformed ops / `OP_SUCCESSx`, checks stack/element limits, and loads witness items.
+// Returns `1` when an `OP_SUCCESSx` makes the script immediately valid, `0` to proceed to execution, or `< 0` (`-err`) on error.
+pqs_init_tapscript :: (sc: PqSpendCtx, wit_count: int, script: [] u8, flags: int, w: [] PqScriptWork) -> int #effects(all) {
+  if w.count != 1 { return -PQS_ERR_INVALID_STACK_OPERATION; }
+  pc := 0;
+  while pc < script.count {
+    o := pqs_op_read(script, pc);
+    if !o.ok { return -PQS_ERR_BAD_OPCODE; }
+    if pqs_op_success_vartime(o.op) {
+      return ifx (flags & PQS_VERIFY_DISCOURAGE_OP_SUCCESS) != 0 then -PQS_ERR_DISCOURAGE_OP_SUCCESS else 1;
+    }
+    pc = o.next;
+  }
+  if wit_count > PQS_MAX_STACK { return -PQS_ERR_STACK_SIZE; }
+  first_wit := sc.ins[sc.index].first;
+  for k: 0..<wit_count {
+    if sc.items[first_wit + k].n > PQ_MAX_WITNESS_ELEMENT { return -PQS_ERR_PUSH_SIZE; }
+  }
+  w[0].depth = wit_count;
+  w[0].used = 0;
+  w[0].codesep = PQS_NO_CODESEP;
+  w[0].weight = pqs_witness_total_size(sc) + PQS_WEIGHT_OFFSET;
+  w[0].cond_size = 0;
+  w[0].first_false = -1;
+  for k: 0..<wit_count {
+    elem := sc.items[first_wit + k];
+    w[0].stack[k] = PqStackItem.{ src = PQS_SRC_TX, at = elem.at, n = elem.n };
+  }
+  return 0;
+}
+
+// Executes one non-`CHECKSIGPQ` opcode `o` at `position`.
+pqs_step_op :: (sc: PqSpendCtx, script: [] u8, o: PqOp, position: int, flags: int, w: [] PqScriptWork) -> int #effects(all) {
+  if o.n > PQ_MAX_SCRIPT_ELEMENT { return PQS_ERR_PUSH_SIZE; }
+  running := w[0].first_false < 0;
+  minimal := (flags & PQS_VERIFY_MINIMALDATA) != 0;
+  op := o.op;
+
+  if running && op <= 0x4e {
+    if minimal && !pqs_minimal_push(script[o.at ..< o.at + o.n], op) { return PQS_ERR_MINIMALDATA; }
+    w[0].stack[w[0].depth] = PqStackItem.{ src = PQS_SRC_SCRIPT, at = o.at, n = o.n };
+    w[0].depth += 1;
+  } else if running && (op == 0x4f || (op >= 0x51 && op <= 0x60)) {
+    w[0].stack[w[0].depth] = pqs_push_int(w, op - 0x50);
+    w[0].depth += 1;
+  } else if op >= 0x63 && op <= 0x68 {
+    if op == 0x63 || op == 0x64 {
+      if w[0].cond_size >= 128 { return PQS_ERR_UNBALANCED_CONDITIONAL; }
+      if running {
+        if w[0].depth < 1 { return PQS_ERR_INVALID_STACK_OPERATION; }
+        top := pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 1]);
+        if top.count > 1 || (top.count == 1 && top[0] != 1) { return PQS_ERR_TAPSCRIPT_MINIMALIF; }
+        v := (top.count == 1) != (op == 0x64);
+        w[0].depth -= 1;
+        if !v { w[0].first_false = w[0].cond_size; }
+      }
+      w[0].cond_size += 1;
+    } else if op == 0x67 {
+      if w[0].cond_size == 0 { return PQS_ERR_UNBALANCED_CONDITIONAL; }
+      top_idx := w[0].cond_size - 1;
+      if w[0].first_false == top_idx { w[0].first_false = -1; }
+      else if w[0].first_false < 0 { w[0].first_false = top_idx; }
+    } else if op == 0x68 {
+      if w[0].cond_size == 0 { return PQS_ERR_UNBALANCED_CONDITIONAL; }
+      w[0].cond_size -= 1;
+      if w[0].first_false == w[0].cond_size { w[0].first_false = -1; }
+    } else {
+      return PQS_ERR_BAD_OPCODE;
+    }
+  } else if running {
+    if op == 0x61 {
+    } else if op == 0x69 {
+      if w[0].depth < 1 { return PQS_ERR_INVALID_STACK_OPERATION; }
+      if !pqs_bool(pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 1])) { return PQS_ERR_VERIFY; }
+      w[0].depth -= 1;
+    } else if op == 0x6a {
+      return PQS_ERR_OP_RETURN;
+    } else if op == 0x75 {
+      if w[0].depth < 1 { return PQS_ERR_INVALID_STACK_OPERATION; }
+      w[0].depth -= 1;
+    } else if op == 0x76 {
+      if w[0].depth < 1 { return PQS_ERR_INVALID_STACK_OPERATION; }
+      w[0].stack[w[0].depth] = w[0].stack[w[0].depth - 1];
+      w[0].depth += 1;
+    } else if op == 0x87 || op == 0x88 {
+      if w[0].depth < 2 { return PQS_ERR_INVALID_STACK_OPERATION; }
+      b1 := pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 2]);
+      b2 := pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 1]);
+      eq := b1.count == b2.count && (b1.count == 0 || cb_ct_equal(b1, b2) == CB_MAX64);
+      w[0].depth -= 2;
+      if op == 0x88 {
+        if !eq { return PQS_ERR_EQUALVERIFY; }
+      } else {
+        w[0].stack[w[0].depth] = pqs_push_int(w, ifx eq then 1 else 0);
+        w[0].depth += 1;
+      }
+    } else if op == 0x9c || op == 0x9d {
+      if w[0].depth < 2 { return PQS_ERR_INVALID_STACK_OPERATION; }
+      n1 := pqs_num(pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 2]), minimal, 4);
+      n2 := pqs_num(pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 1]), minimal, 4);
+      if !n1.ok || !n2.ok { return PQS_ERR_SCRIPTNUM; }
+      eq := n1.value == n2.value;
+      w[0].depth -= 2;
+      if op == 0x9d {
+        if !eq { return PQS_ERR_NUMEQUALVERIFY; }
+      } else {
+        w[0].stack[w[0].depth] = pqs_push_int(w, ifx eq then 1 else 0);
+        w[0].depth += 1;
+      }
+    } else if op == 0xa8 {
+      if w[0].depth < 1 { return PQS_ERR_INVALID_STACK_OPERATION; }
+      in_b := pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 1]);
+      dig: [32] u8;
+      #assert sha256_hash_checked(in_b, dig[..], false) == SHA_OK;
+      w[0].stack[w[0].depth - 1] = pqs_push_arena(w, dig[..]);
+    } else if op == 0xab {
+      w[0].codesep = position;
+    } else if op == 0xae || op == 0xaf {
+      return PQS_ERR_TAPSCRIPT_CHECKMULTISIG;
+    } else if op == 0xb1 && (flags & PQS_VERIFY_CHECKLOCKTIMEVERIFY) != 0 {
+      if w[0].depth < 1 { return PQS_ERR_INVALID_STACK_OPERATION; }
+      ln := pqs_num(pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 1]), minimal, 5);
+      if !ln.ok { return PQS_ERR_SCRIPTNUM; }
+      if ln.value < 0 { return PQS_ERR_NEGATIVE_LOCKTIME; }
+      tx_lt := tx_le_vartime(sc.tx_bytes, sc.t.locktime, 4);
+      tx_seq := tx_le_vartime(sc.tx_bytes, sc.ins[sc.index].sequence, 4);
+      if (tx_lt < PQS_LOCKTIME_THRESHOLD) != (ln.value < PQS_LOCKTIME_THRESHOLD) { return PQS_ERR_UNSATISFIED_LOCKTIME; }
+      if ln.value > tx_lt || tx_seq == PQS_SEQ_FINAL { return PQS_ERR_UNSATISFIED_LOCKTIME; }
+    } else if op == 0xb2 && (flags & PQS_VERIFY_CHECKSEQUENCEVERIFY) != 0 {
+      if w[0].depth < 1 { return PQS_ERR_INVALID_STACK_OPERATION; }
+      sn := pqs_num(pqs_item_bytes(sc, script, w, w[0].stack[w[0].depth - 1]), minimal, 5);
+      if !sn.ok { return PQS_ERR_SCRIPTNUM; }
+      if sn.value < 0 { return PQS_ERR_NEGATIVE_LOCKTIME; }
+      if (sn.value & PQS_SEQ_DISABLE) == 0 {
+        tx_ver := tx_le_vartime(sc.tx_bytes, 0, 4);
+        tx_seq := tx_le_vartime(sc.tx_bytes, sc.ins[sc.index].sequence, 4); // mutant: equivalent (CSV inspects only bits 0..15, 22, and 31 of sequence)
+        if tx_ver < 2 || (tx_seq & PQS_SEQ_DISABLE) != 0 { return PQS_ERR_UNSATISFIED_LOCKTIME; }
+        if (sn.value & PQS_SEQ_TYPE) != (tx_seq & PQS_SEQ_TYPE) { return PQS_ERR_UNSATISFIED_LOCKTIME; }
+        if (sn.value & PQS_SEQ_MASK) > (tx_seq & PQS_SEQ_MASK) { return PQS_ERR_UNSATISFIED_LOCKTIME; }
+      }
+    } else if op >= 0xb0 && op <= 0xb9 {
+      if (flags & PQS_VERIFY_DISCOURAGE_UPGRADABLE_NOPS) != 0 {
+        return PQS_ERR_DISCOURAGE_UPGRADABLE_NOPS;
+      }
+    } else {
+      return PQS_ERR_BAD_OPCODE;
+    }
+  }
+  if w[0].depth > PQS_MAX_STACK { return PQS_ERR_STACK_SIZE; }
+  return PQS_ERR_OK;
+}
+
+pqs_finish_tapscript :: (sc: PqSpendCtx, script: [] u8, w: [] PqScriptWork) -> int #effects(all) {
+  if w[0].cond_size != 0 { return PQS_ERR_UNBALANCED_CONDITIONAL; }
+  if w[0].depth != 1 { return PQS_ERR_CLEANSTACK; }
+  if !pqs_bool(pqs_item_bytes(sc, script, w, w[0].stack[0])) { return PQS_ERR_EVAL_FALSE; }
+  return PQS_ERR_OK;
+}
+
+// Validates BIP-360 `P2MR` witness framing, optional annex, and Merkle commitment.
+pqs_parse_p2mr_spend :: (sc: PqSpendCtx, flags: int) -> PqP2mrParsed #effects(all) {
+  if sc.t.code != TX_OK || sc.index < 0 || sc.index >= sc.t.nin || sc.spent.count != sc.t.nin {
+    return PqP2mrParsed.{ err = PQS_ERR_WITNESS_PROGRAM_MISMATCH };
+  }
+  spk := sc.spent[sc.index].spk;
+  if !p2mr_is_vartime(spk) { return PqP2mrParsed.{ err = PQS_ERR_WITNESS_PROGRAM_MISMATCH }; }
+  if sc.ins[sc.index].script_n != 0 { return PqP2mrParsed.{ err = PQS_ERR_WITNESS_MALLEATED }; }
+
+  count := sc.ins[sc.index].count;
+  if count == 0 { return PqP2mrParsed.{ err = PQS_ERR_WITNESS_PROGRAM_WITNESS_EMPTY }; }
+  first := sc.ins[sc.index].first;
+  annex := sc.tx_bytes[0..<0];
+  if count >= 2 {
+    last := sc.items[first + count - 1];
+    if last.n > 0 && sc.tx_bytes[last.at] == PQS_ANNEX_TAG {
+      annex = sc.tx_bytes[last.at ..< last.at + last.n];
+      count -= 1;
+    }
+  }
+  if count < 2 { return PqP2mrParsed.{ err = PQS_ERR_WITNESS_PROGRAM_MISMATCH }; }
+
+  ctrl_it := sc.items[first + count - 1];
+  scr_it := sc.items[first + count - 2];
+  control := sc.tx_bytes[ctrl_it.at ..< ctrl_it.at + ctrl_it.n];
+  code := sc.tx_bytes[scr_it.at ..< scr_it.at + scr_it.n];
+
+  chk := p2mr_commitment_vartime(control, code, spk[2..<34]);
+  if chk == P2MR_BAD_CONTROL_SIZE { return PqP2mrParsed.{ err = PQS_ERR_TAPROOT_WRONG_CONTROL_SIZE }; }
+  if chk != P2MR_OK { return PqP2mrParsed.{ err = PQS_ERR_WITNESS_PROGRAM_MISMATCH }; }
+
+  leaf_ver := cast(int) control[0];
+  if leaf_ver == PQ_LEAF_TAPSCRIPT && (flags & SCRIPT_VERIFY_PQ_TAPSCRIPT) != 0 {
+    return PqP2mrParsed.{ err = PQS_ERR_OK, run_pq_leaf = true, wit_count = count - 2, script = code, annex = annex };
+  }
+  if (flags & PQS_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) != 0 {
+    return PqP2mrParsed.{ err = PQS_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION };
+  }
+  return PqP2mrParsed.{ err = PQS_ERR_OK };
+}
+
+#test "PQ tapscript kernel exhaustive opcode, conditional, locktime, stack, and P2MR structural checks" {
+  // 1. op_success & op_read
+  #assert !pqs_op_success_vartime(OP_CHECKSIGPQ) && !pqs_op_success_vartime(OP_CHECKSIGPQVERIFY) && !pqs_op_success_vartime(OP_CHECKSIGPQADD);
+  #assert !pqs_op_success_vartime(79) && pqs_op_success_vartime(80) && !pqs_op_success_vartime(81);
+  #assert !pqs_op_success_vartime(97) && pqs_op_success_vartime(98) && !pqs_op_success_vartime(99);
+  #assert !pqs_op_success_vartime(125) && pqs_op_success_vartime(126) && pqs_op_success_vartime(129) && !pqs_op_success_vartime(130);
+  #assert pqs_op_success_vartime(131) && pqs_op_success_vartime(134) && !pqs_op_success_vartime(135);
+  #assert !pqs_op_success_vartime(136) && pqs_op_success_vartime(137) && pqs_op_success_vartime(138) && !pqs_op_success_vartime(139);
+  #assert !pqs_op_success_vartime(140) && pqs_op_success_vartime(141) && pqs_op_success_vartime(142) && !pqs_op_success_vartime(143);
+  #assert !pqs_op_success_vartime(148) && pqs_op_success_vartime(149) && pqs_op_success_vartime(153) && !pqs_op_success_vartime(154);
+  #assert !pqs_op_success_vartime(189) && pqs_op_success_vartime(190) && pqs_op_success_vartime(254) && !pqs_op_success_vartime(255);
+
+  b1400: [1400] u8;
+  #assert !pqs_op_read(b1400[0..<1], -1).ok && !pqs_op_read(b1400[0..<1], 1).ok;
+  pd1_ok := [2] u8.[0x4c, 0]; pd1_bad := [1] u8.[0x4c];
+  pd2_ok := [3] u8.[0x4d, 0, 0]; pd2_bad := [2] u8.[0x4d, 0];
+  pd4_ok := [6] u8.[0x4e, 1, 0, 0, 0, 0xaa]; pd4_bad := [4] u8.[0x4e, 0, 0, 0];
+  #assert pqs_op_read(pd1_ok[..], 0).ok && !pqs_op_read(pd1_bad[..], 0).ok;
+  #assert pqs_op_read(pd2_ok[..], 0).ok && !pqs_op_read(pd2_bad[..], 0).ok;
+  r_pd4 := pqs_op_read(pd4_ok[..], 0);
+  #assert r_pd4.ok && r_pd4.at == 5 && r_pd4.n == 1 && r_pd4.next == 6 && !pqs_op_read(pd4_bad[..], 0).ok;
+  op_true_b := [1] u8.[0x51];
+  r_op1 := pqs_op_read(op_true_b[..], 0);
+  #assert r_op1.ok && r_op1.op == 0x51 && r_op1.n == 0 && r_op1.next == 1;
+
+  // 2. minimal_push, bool, num, push_int, check_empty_sig_key
+  #assert pqs_minimal_push(b1400[0..<0], 0x00) && !pqs_minimal_push(b1400[0..<0], 0x4c);
+  b1400[0] = 0; #assert pqs_minimal_push(b1400[0..<1], 1) && !pqs_minimal_push(b1400[0..<1], 0x4c);
+  b1400[0] = 1; #assert pqs_minimal_push(b1400[0..<1], 0x51) && !pqs_minimal_push(b1400[0..<1], 1);
+  b1400[0] = 16; #assert pqs_minimal_push(b1400[0..<1], 0x60) && !pqs_minimal_push(b1400[0..<1], 1);
+  b1400[0] = 17; #assert pqs_minimal_push(b1400[0..<1], 1) && !pqs_minimal_push(b1400[0..<1], 0x4c);
+  b1400[0] = 0x81; #assert pqs_minimal_push(b1400[0..<1], 0x4f) && !pqs_minimal_push(b1400[0..<1], 1);
+  #assert pqs_minimal_push(b1400[0..<75], 75) && !pqs_minimal_push(b1400[0..<75], 0x4c);
+  #assert pqs_minimal_push(b1400[0..<76], 0x4c) && pqs_minimal_push(b1400[0..<255], 0x4c) && !pqs_minimal_push(b1400[0..<255], 0x4d);
+  #assert pqs_minimal_push(b1400[0..<256], 0x4d) && !pqs_minimal_push(b1400[0..<256], 0x4e);
+
+  nz1 := [1] u8.[0x80]; nz2 := [2] u8.[0x00, 0x80]; pos2 := [2] u8.[0x01, 0x00]; pad2 := [2] u8.[0x80, 0x00]; neg128 := [2] u8.[0x80, 0x80];
+  four_b := [4] u8.[0x01, 0x00, 0x00, 0x01];
+  #assert !pqs_bool(b1400[0..<0]) && !pqs_bool(nz1[..]) && !pqs_bool(nz2[..]) && pqs_bool(pos2[..]) && pqs_bool(pad2[..]);
+  #assert !pqs_num(b1400[0..<5], true, 4).ok && pqs_num(four_b[..], true, 4).ok && pqs_num(four_b[..], true, 4).value == 0x01000001;
+  #assert pqs_num(b1400[0..<0], true, 4).ok && pqs_num(b1400[0..<0], true, 4).value == 0;
+  #assert !pqs_num(nz1[..], true, 4).ok && pqs_num(nz1[..], false, 4).ok && pqs_num(nz1[..], false, 4).value == 0;
+  #assert !pqs_num(nz2[..], true, 4).ok && !pqs_num(pos2[..], true, 4).ok;
+  #assert pqs_num(pad2[..], true, 4).ok && pqs_num(pad2[..], true, 4).value == 128;
+  #assert pqs_num(neg128[..], true, 4).ok && pqs_num(neg128[..], true, 4).value == -128;
+
+  pw: [1] PqScriptWork; dummy_sc: PqSpendCtx;
+  z_it := pqs_push_int(pw[..], 0);
+  #assert z_it.src == PQS_SRC_ARENA && z_it.at == 0 && z_it.n == 0;
+  for tv: [8] int.[0, 1, -1, -2, 127, 128, -128, -32769] {
+    elem := pqs_push_int(pw[..], tv);
+    #assert elem.src == PQS_SRC_ARENA;
+    dec := pqs_num(pqs_item_bytes(dummy_sc, b1400[0..<0], pw[..], elem), true, 4);
+    #assert dec.ok && dec.value == tv;
+  }
+
+  k_mldsa: [1313] u8;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<0], 0) == PQS_ERR_TAPSCRIPT_EMPTY_PUBKEY;
+  k_mldsa[0] = PQ_KEY_SHRINCS;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<33], 0) == PQS_ERR_OK;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<32], 0) == SCRIPT_ERR_PQ_PUBKEY;
+  k_mldsa[0] = PQ_KEY_SLH_128S;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<33], 0) == PQS_ERR_OK;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<34], 0) == SCRIPT_ERR_PQ_PUBKEY;
+  k_mldsa[0] = PQ_KEY_MLDSA_44;
+  #assert pqs_check_empty_sig_key(k_mldsa[..], 0) == PQS_ERR_OK;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<1312], 0) == SCRIPT_ERR_PQ_PUBKEY;
+  k_mldsa[0] = 0x04;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<2], 1) == PQS_ERR_OK;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<2], PQS_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) == PQS_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
+
+  // 3. P2MR parse & tapscript execution helper
+  leaf_true := [1] u8.[0x51];
+  lh: [1][32] u8; d0 := [1] int.[0]; tree: [1] P2mrTree; p2mr_spk: [34] u8; cb := [1] u8.[PQ_LEAF_TAPSCRIPT];
+  #assert p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, leaf_true[..], lh[0][..]) == P2MR_OK;
+  #assert p2mr_tree_vartime(d0[..], lh[..], tree[..]) == P2MR_OK;
+  #assert p2mr_script_vartime(tree[0].root[..], p2mr_spk[..]) == 34;
+
+  empty := b1400[0..<0]; annex := [2] u8.[0x50, 0xaa];
+  wit_buf: [2048] u8; tx0_buf: [512] u8; ins0: [2] TxIn; outs0: [2] TxOut; items0: [16] TxItem;
+  tx_buf: [2300] u8; ins: [2] TxIn; outs: [2] TxOut; items: [1008] TxItem;
+  flags := 1 | PQS_VERIFY_MINIMALDATA | PQS_VERIFY_CHECKLOCKTIMEVERIFY | PQS_VERIFY_CHECKSEQUENCEVERIFY | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_PQ_TAPSCRIPT;
+
+  stk_e: [1] [] u8;
+  wn0 := p2mr_witness_vartime(stk_e[0..<0], leaf_true[..], cb[..], annex[..], wit_buf[..]);
+  tn0 := pq_test_build_tx(wit_buf[0..<wn0], p2mr_spk[..], 10, tx0_buf[..]);
+  t0 := tx_read_vartime(tx0_buf[0..<tn0], true, ins0[..], outs0[..], items0[..]);
+  spent0 := [1] PqSpentCoin.[PqSpentCoin.{ amount = 100000, spk = p2mr_spk[..] }];
+  sc0 := PqSpendCtx.{ tx_bytes = tx0_buf[0..<tn0], t = t0, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, spent = spent0[..] };
+
+  p0 := pqs_parse_p2mr_spend(sc0, flags);
+  #assert p0.err == PQS_ERR_OK && p0.run_pq_leaf && p0.wit_count == 0 && p0.annex.count == 2;
+  // Valid P2MR spend with 1-byte annex (`last.n == 1`) and without annex (`annex.count == 0`, `count == 2`)
+  wn_ax1b := p2mr_witness_vartime(stk_e[0..<0], leaf_true[..], cb[..], annex[0..<1], tx_buf[0..<64]);
+  tn_ax1b := pq_test_build_tx(tx_buf[0..<wn_ax1b], p2mr_spk[..], 10, tx_buf[128..<640]);
+  t_ax1b := tx_read_vartime(tx_buf[128 ..< 128 + tn_ax1b], true, ins[..], outs[..], items[..]);
+  sc_ax1b := PqSpendCtx.{ tx_bytes = tx_buf[128 ..< 128 + tn_ax1b], t = t_ax1b, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = spent0[..] };
+  p_ax1b := pqs_parse_p2mr_spend(sc_ax1b, flags);
+  #assert p_ax1b.err == PQS_ERR_OK && p_ax1b.run_pq_leaf && p_ax1b.annex.count == 1;
+
+  wn_no_ax := p2mr_witness_vartime(stk_e[0..<0], leaf_true[..], cb[..], empty, tx_buf[0..<64]);
+  tn_no_ax := pq_test_build_tx(tx_buf[0..<wn_no_ax], p2mr_spk[..], 10, tx_buf[128..<640]);
+  t_no_ax := tx_read_vartime(tx_buf[128 ..< 128 + tn_no_ax], true, ins[..], outs[..], items[..]);
+  sc_no_ax := PqSpendCtx.{ tx_bytes = tx_buf[128 ..< 128 + tn_no_ax], t = t_no_ax, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = spent0[..] };
+  p_no_ax := pqs_parse_p2mr_spend(sc_no_ax, flags);
+  #assert p_no_ax.err == PQS_ERR_OK && p_no_ax.run_pq_leaf && p_no_ax.annex.count == 0;
+
+  // Unactivated PQ_TAPSCRIPT treats 0xc2 leaf as upgradeable (with bit 0 set to test flag mask)!
+  p_unact := pqs_parse_p2mr_spend(sc0, SCRIPT_VERIFY_P2MR | 1);
+  #assert p_unact.err == PQS_ERR_OK && !p_unact.run_pq_leaf;
+  #assert pqs_parse_p2mr_spend(sc0, SCRIPT_VERIFY_P2MR | PQS_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION).err == PQS_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION;
+
+  // P2MR structural refusals
+  sc_bt := sc0; sc_bt.t.code = 1; #assert pqs_parse_p2mr_spend(sc_bt, flags).err == PQS_ERR_WITNESS_PROGRAM_MISMATCH;
+  sc_in := sc0; sc_in.index = -1; #assert pqs_parse_p2mr_spend(sc_in, flags).err == PQS_ERR_WITNESS_PROGRAM_MISMATCH;
+  sc_ih := sc0; sc_ih.index = 1; #assert pqs_parse_p2mr_spend(sc_ih, flags).err == PQS_ERR_WITNESS_PROGRAM_MISMATCH;
+  sc_se := sc0; sc_se.spent = spent0[0..<0]; #assert pqs_parse_p2mr_spend(sc_se, flags).err == PQS_ERR_WITNESS_PROGRAM_MISMATCH;
+  non_p2mr := p2mr_spk; non_p2mr[0] = 0x51;
+  sp_np := [1] PqSpentCoin.[PqSpentCoin.{ amount = 100000, spk = non_p2mr[..] }];
+  sc_np := sc0; sc_np.spent = sp_np[..]; #assert pqs_parse_p2mr_spend(sc_np, flags).err == PQS_ERR_WITNESS_PROGRAM_MISMATCH;
+  ins_mal := ins0; ins_mal[0].script_n = 1;
+  sc_mal := sc0; sc_mal.ins = ins_mal[..]; #assert pqs_parse_p2mr_spend(sc_mal, flags).err == PQS_ERR_WITNESS_MALLEATED;
+
+  tn_ew := pq_build_1in_tx(empty, 90000, p2mr_spk[..], 0, empty, 10, tx_buf[..]);
+  t_ew := tx_read_vartime(tx_buf[0..<tn_ew], true, ins[..], outs[..], items[..]);
+  sc_ew := PqSpendCtx.{ tx_bytes = tx_buf[0..<tn_ew], t = t_ew, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = spent0[..] };
+  #assert pqs_parse_p2mr_spend(sc_ew, flags).err == PQS_ERR_WITNESS_PROGRAM_WITNESS_EMPTY;
+
+  // 1-item + 2-byte annex (count = 2 -> count - 1 = 1 < 2 -> MISMATCH 40, not WRONG_CONTROL_SIZE 48!)
+  ax1_wit := [6] u8.[2, 1, 0x51, 2, 0x50, 0xaa];
+  tn_ax1 := pq_test_build_tx(ax1_wit[..], p2mr_spk[..], 10, tx_buf[..]);
+  t_ax1 := tx_read_vartime(tx_buf[0..<tn_ax1], true, ins[..], outs[..], items[..]);
+  sc_ax1 := PqSpendCtx.{ tx_bytes = tx_buf[0..<tn_ax1], t = t_ax1, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = spent0[..] };
+  #assert pqs_parse_p2mr_spend(sc_ax1, flags).err == PQS_ERR_WITNESS_PROGRAM_MISMATCH;
+
+  // Empty trailing witness item followed by locktime[0] == 0x50 MUST NOT be stripped as annex!
+  emp_tail_wit := [6] u8.[3, 1, 0x51, 1, 0xc2, 0];
+  tn_et := pq_test_build_tx(emp_tail_wit[..], p2mr_spk[..], 10, tx_buf[..]);
+  _ = pqs_le(tx_buf[..], tn_et - 4, 0x50, 4);
+  t_et := tx_read_vartime(tx_buf[0..<tn_et], true, ins[..], outs[..], items[..]);
+  sc_et := PqSpendCtx.{ tx_bytes = tx_buf[0..<tn_et], t = t_et, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = spent0[..] };
+  #assert pqs_parse_p2mr_spend(sc_et, flags).err == PQS_ERR_TAPROOT_WRONG_CONTROL_SIZE;
+
+  csw := [6] u8.[2, 1, 0x51, 2, 0xc2, 0x00];
+  tn_cs := pq_test_build_tx(csw[..], p2mr_spk[..], 10, tx_buf[..]);
+  t_cs := tx_read_vartime(tx_buf[0..<tn_cs], true, ins[..], outs[..], items[..]);
+  sc_cs := PqSpendCtx.{ tx_bytes = tx_buf[0..<tn_cs], t = t_cs, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = spent0[..] };
+  #assert pqs_parse_p2mr_spend(sc_cs, flags).err == PQS_ERR_TAPROOT_WRONG_CONTROL_SIZE;
+  wrong_spk := p2mr_spk; wrong_spk[33] ^= 1;
+  sp_wr := [1] PqSpentCoin.[PqSpentCoin.{ amount = 100000, spk = wrong_spk[..] }];
+  sc_wr := sc0; sc_wr.spent = sp_wr[..];
+  #assert pqs_parse_p2mr_spend(sc_wr, flags).err == PQS_ERR_WITNESS_PROGRAM_MISMATCH;
+
+  // 4. Init + step + finish exhaustive tapscript checks
+  two_pw: [2] PqScriptWork;
+  #assert pqs_init_tapscript(sc0, 0, leaf_true[..], flags, two_pw[..]) == -PQS_ERR_INVALID_STACK_OPERATION;
+  #assert pqs_init_tapscript(sc0, 1001, leaf_true[..], flags, pw[..]) == -PQS_ERR_STACK_SIZE;
+  bad_trunc := [2] u8.[2, 0xaa];
+  #assert pqs_init_tapscript(sc0, 0, bad_trunc[..], flags, pw[..]) == -PQS_ERR_BAD_OPCODE;
+  op_succ := [1] u8.[0xbe];
+  #assert pqs_init_tapscript(sc0, 0, op_succ[..], flags, pw[..]) == 1;
+  #assert pqs_init_tapscript(sc0, 0, op_succ[..], flags | PQS_VERIFY_DISCOURAGE_OP_SUCCESS, pw[..]) == -PQS_ERR_DISCOURAGE_OP_SUCCESS;
+
+  // Exact witness weight, state reset (`used`, `codesep`, `cond_size`), `wit_count == 1000`, and multi-input `first_wit > 0`!
+  pw[0].used = 77; pw[0].codesep = 9; pw[0].cond_size = 5;
+  #assert pqs_init_tapscript(sc0, 0, leaf_true[..], flags, pw[..]) == 0;
+  #assert pw[0].used == 0 && pw[0].codesep == PQS_NO_CODESEP && pw[0].cond_size == 0 && pw[0].weight == wn0 + PQS_WEIGHT_OFFSET;
+  sc_1000 := sc0; sc_1000.items = items[..];
+  for k: 0..<1000 { items[k] = TxItem.{ at = 0, n = 0 }; }
+  #assert pqs_init_tapscript(sc_1000, 1000, leaf_true[..], flags, pw[..]) == 0;
+
+  tx_buf[0] = 0x07; tx_buf[1] = 0x08;
+  ins_2i := [2] TxIn.[TxIn.{ first = 0, count = 1 }, TxIn.{ first = 1, count = 2 }];
+  items[0] = TxItem.{ at = 1, n = 1 };
+  items[1] = TxItem.{ at = 0, n = 1 };
+  items[2] = TxItem.{ at = 0, n = 1 };
+  sp_2i := [2] PqSpentCoin.[PqSpentCoin.{ amount = 50000, spk = p2mr_spk[..] }, PqSpentCoin.{ amount = 60000, spk = p2mr_spk[..] }];
+  sc_2i := PqSpendCtx.{ tx_bytes = tx_buf[0..<16], t = Tx.{ code = TX_OK, nin = 2, nout = 1 }, ins = ins_2i[..], outs = outs0[..], items = items[..], index = 1, spent = sp_2i[..] };
+  eq_scr := [4] u8.[0x88, 1, 0x07, 0x87];
+  pw[0].stack[0] = PqStackItem.{ src = PQS_SRC_TX, at = 1, n = 1 };
+  #assert pqs_init_tapscript(sc_2i, 2, eq_scr[..], flags ^ PQS_VERIFY_MINIMALDATA, pw[..]) == 0;
+  #assert pw[0].stack[0].src == PQS_SRC_TX && pw[0].stack[0].at == 0 && pw[0].stack[0].n == 1;
+  #assert pqs_item_bytes(sc_2i, eq_scr[..], pw[..], pw[0].stack[0])[0] == 0x07;
+  // Oversized witness element on input 1 (`first_wit + 1`)
+  items[2].n = PQ_MAX_WITNESS_ELEMENT + 1;
+  #assert pqs_init_tapscript(sc_2i, 2, eq_scr[..], flags, pw[..]) == -PQS_ERR_PUSH_SIZE;
+
+  // Oversized witness element (`17090` > `17089`) vs `17089` exact!
+  it_over := items0; it_over[0].n = PQ_MAX_WITNESS_ELEMENT + 1;
+  sc_wov := sc0; sc_wov.items = it_over[..];
+  #assert pqs_init_tapscript(sc_wov, 1, leaf_true[..], flags, pw[..]) == -PQS_ERR_PUSH_SIZE;
+  it_exact := items0; it_exact[0].n = PQ_MAX_WITNESS_ELEMENT; it_exact[0].at = 0;
+  big_tx_dummy: [18000] u8;
+  sc_wex := sc0; sc_wex.tx_bytes = big_tx_dummy[..]; sc_wex.items = it_exact[..];
+  #assert pqs_init_tapscript(sc_wex, 1, leaf_true[..], flags, pw[..]) == 0;
+
+  // Oversized script push (`1314` > `1313`) vs `1313` exact!
+  spush_ov: [1317] u8; spush_ov[0] = 0x4d; spush_ov[1] = cast(u8) (1314 & 255); spush_ov[2] = cast(u8) (1314 >> 8);
+  #assert pqs_init_tapscript(sc0, 0, spush_ov[..], flags, pw[..]) == 0;
+  #assert pqs_step_op(sc0, spush_ov[..], pqs_op_read(spush_ov[..], 0), 0, flags, pw[..]) == PQS_ERR_PUSH_SIZE;
+  spush_ex: [1316] u8; spush_ex[0] = 0x4d; spush_ex[1] = cast(u8) (1313 & 255); spush_ex[2] = cast(u8) (1313 >> 8);
+  #assert pqs_init_tapscript(sc0, 0, spush_ex[..], flags, pw[..]) == 0;
+  #assert pqs_step_op(sc0, spush_ex[..], pqs_op_read(spush_ex[..], 0), 0, flags, pw[..]) == PQS_ERR_OK;
+
+  // Stack boundary (`999 -> 1000` OK vs `1000 -> 1001` STACK_SIZE) & conditional depth (`127 -> 128` OK vs `128 ->` UNBALANCED)
+  pw[0].depth = 999;
+  #assert pqs_step_op(sc0, leaf_true[..], pqs_op_read(leaf_true[..], 0), 0, flags, pw[..]) == PQS_ERR_OK;
+  #assert pqs_step_op(sc0, leaf_true[..], pqs_op_read(leaf_true[..], 0), 0, flags, pw[..]) == PQS_ERR_STACK_SIZE;
+  op_if_b := [1] u8.[0x63];
+  pw[0].depth = 0; pw[0].first_false = 0; pw[0].cond_size = 127;
+  #assert pqs_step_op(sc0, op_if_b[..], pqs_op_read(op_if_b[..], 0), 0, flags, pw[..]) == PQS_ERR_OK;
+  #assert pqs_step_op(sc0, op_if_b[..], pqs_op_read(op_if_b[..], 0), 0, flags, pw[..]) == PQS_ERR_UNBALANCED_CONDITIONAL;
+
+  b42 := [1] u8.[0x42]; sha_42: [32] u8;
+  #assert sha256_hash_checked(b42[..], sha_42[..], false) == SHA_OK;
+
+  // Run mini-interpreter helper over 48 test scripts covering every branch of pqs_step_op & pqs_finish_tapscript!
+  for cid: 0..<48 {
+    sb: [48] u8; sn := 0;
+    seq_v := cast(u32) 10; lt_v := 100; ver_v := 2; use_flags := flags;
+    want := PQS_ERR_OK;
+    if cid == 0 { sb[0] = 1; sb[1] = 0x01; sn = 2; want = PQS_ERR_MINIMALDATA; }
+    else if cid == 1 { sb[0] = 1; sb[1] = 0x01; sn = 2; use_flags = flags ^ PQS_VERIFY_MINIMALDATA; want = PQS_ERR_OK; }
+    else if cid == 2 { sb[0] = 0x4f; sb[1] = 1; sb[2] = 0x81; sb[3] = 0x9c; sn = 4; use_flags = flags ^ PQS_VERIFY_MINIMALDATA; want = PQS_ERR_OK; } // OP_1NEGATE == -1
+    else if cid == 3 { sb[0] = 0x51; sb[1] = 0x52; sb[2] = 0x88; sn = 3; want = PQS_ERR_EQUALVERIFY; }
+    else if cid == 4 { sb[0] = 0x51; sb[1] = 0x87; sn = 2; want = PQS_ERR_INVALID_STACK_OPERATION; }
+    else if cid == 5 { sb[0] = 0x00; sb[1] = 0x00; sb[2] = 0x87; sb[3] = 0x51; sb[4] = 0x88; sb[5] = 0x51; sn = 6; want = PQS_ERR_OK; } // ("" == "") == 1
+    else if cid == 6 { sb[0] = 0x51; sb[1] = 0x52; sb[2] = 0x87; sn = 3; want = PQS_ERR_EVAL_FALSE; }
+    else if cid == 7 { sb[0] = 0x61; sb[1] = 0x52; sb[2] = 0x76; sb[3] = 0x87; sn = 4; want = PQS_ERR_OK; } // NOP 2 DUP EQUAL
+    else if cid == 8 { sb[0] = 0x69; sn = 1; want = PQS_ERR_INVALID_STACK_OPERATION; }
+    else if cid == 9 { sb[0] = 0x00; sb[1] = 0x69; sn = 2; want = PQS_ERR_VERIFY; }
+    else if cid == 10 { sb[0] = 0x6a; sn = 1; want = PQS_ERR_OP_RETURN; }
+    else if cid == 11 { sb[0] = 0x75; sn = 1; want = PQS_ERR_INVALID_STACK_OPERATION; }
+    else if cid == 12 { sb[0] = 0x76; sn = 1; want = PQS_ERR_INVALID_STACK_OPERATION; }
+    else if cid == 13 { sb[0] = 0x52; sb[1] = 0x52; sb[2] = 0x9c; sb[3] = 0x51; sb[4] = 0x88; sb[5] = 0x51; sn = 6; want = PQS_ERR_OK; } // (2 num== 2) == 1
+    else if cid == 14 { sb[0] = 0x51; sb[1] = 0x52; sb[2] = 0x9c; sn = 3; want = PQS_ERR_EVAL_FALSE; }
+    else if cid == 15 { sb[0] = 0x52; sb[1] = 0x52; sb[2] = 0x9d; sb[3] = 0x51; sn = 4; want = PQS_ERR_OK; }
+    else if cid == 16 { sb[0] = 0x51; sb[1] = 0x52; sb[2] = 0x9d; sn = 3; want = PQS_ERR_NUMEQUALVERIFY; }
+    else if cid == 17 { sb[0] = 0x51; sb[1] = 0x9c; sn = 2; want = PQS_ERR_INVALID_STACK_OPERATION; }
+    else if cid == 18 { sb[0] = 5; sb[1] = 1; sb[2] = 1; sb[3] = 1; sb[4] = 1; sb[5] = 1; sb[6] = 0x51; sb[7] = 0x9c; sn = 8; want = PQS_ERR_SCRIPTNUM; }
+    else if cid == 19 { sb[0] = 0xa8; sn = 1; want = PQS_ERR_INVALID_STACK_OPERATION; }
+    else if cid == 20 {
+      // 1 <0x42> SHA256 CODESEP <sha256(0x42)> EQUALVERIFY -> checks digest & depth - 1 (non-empty input)!
+      sb[0] = 0x51; sb[1] = 1; sb[2] = 0x42; sb[3] = 0xa8; sb[4] = 0xab; sb[5] = 32;
+      for j: 0..<32 { sb[6 + j] = sha_42[j]; }
+      sb[38] = 0x88; sn = 39; want = PQS_ERR_OK;
+    }
+    else if cid == 21 { sb[0] = 0xae; sn = 1; want = PQS_ERR_TAPSCRIPT_CHECKMULTISIG; }
+    else if cid == 22 { sb[0] = 0xaf; sn = 1; want = PQS_ERR_TAPSCRIPT_CHECKMULTISIG; }
+    else if cid == 23 { sb[0] = 0x63; sb[1] = 0x68; sn = 2; want = PQS_ERR_INVALID_STACK_OPERATION; }
+    else if cid == 24 { sb[0] = 1; sb[1] = 2; sb[2] = 0x63; sb[3] = 0x51; sb[4] = 0x68; sn = 5; use_flags = flags ^ PQS_VERIFY_MINIMALDATA; want = PQS_ERR_TAPSCRIPT_MINIMALIF; }
+    else if cid == 25 { sb[0] = 0x51; sb[1] = 0x63; sb[2] = 0x51; sb[3] = 0x67; sb[4] = 0x00; sb[5] = 0x68; sn = 6; want = PQS_ERR_OK; }
+    else if cid == 26 { sb[0] = 0x00; sb[1] = 0x63; sb[2] = 0x63; sb[3] = 0x6a; sb[4] = 0x67; sb[5] = 0x6a; sb[6] = 0x68; sb[7] = 0x67; sb[8] = 0x51; sb[9] = 0x68; sn = 10; want = PQS_ERR_OK; } // nested ELSE inside false outer IF!
+    else if cid == 27 { sb[0] = 0x00; sb[1] = 0x64; sb[2] = 0x51; sb[3] = 0x68; sn = 4; want = PQS_ERR_OK; }
+    else if cid == 28 { sb[0] = 0x67; sn = 1; want = PQS_ERR_UNBALANCED_CONDITIONAL; }
+    else if cid == 29 { sb[0] = 0x68; sn = 1; want = PQS_ERR_UNBALANCED_CONDITIONAL; }
+    else if cid == 30 { sb[0] = 0x51; sb[1] = 0x63; sb[2] = 0x51; sn = 3; want = PQS_ERR_UNBALANCED_CONDITIONAL; }
+    else if cid == 31 { sb[0] = 0x65; sn = 1; want = PQS_ERR_BAD_OPCODE; }
+    else if cid == 32 { sb[0] = 0x51; sb[1] = 0x51; sn = 2; want = PQS_ERR_CLEANSTACK; }
+    else if cid == 33 { sb[0] = 0xb9; sb[1] = 0x51; sn = 2; want = PQS_ERR_OK; } // NOP10 (0xb9) allowed
+    else if cid == 34 { sb[0] = 0xb9; sb[1] = 0x51; sn = 2; use_flags = flags | PQS_VERIFY_DISCOURAGE_UPGRADABLE_NOPS; want = PQS_ERR_DISCOURAGE_UPGRADABLE_NOPS; }
+    else if cid == 35 { sb[0] = 0xba; sn = 1; want = PQS_ERR_BAD_OPCODE; } // 0xba (OP_CHECKSIGADD) disabled in 0xc2!
+    else if cid == 36 { sb[0] = 0x4e; sb[1] = 1; sb[5] = 0x01; sn = 6; use_flags = flags ^ PQS_VERIFY_MINIMALDATA; want = PQS_ERR_OK; } // OP_PUSHDATA4 PQS_SRC_SCRIPT item!
+    else if cid == 37 { sb[0] = 0x60; sb[1] = 1; sb[2] = 16; sb[3] = 0x9c; sn = 4; use_flags = flags ^ PQS_VERIFY_MINIMALDATA; want = PQS_ERR_OK; } // OP_16 == 16
+    else if cid == 38 { sb[0] = 2; sb[1] = 1; sb[2] = 1; sb[3] = 0x63; sb[4] = 0x51; sb[5] = 0x68; sn = 6; want = PQS_ERR_TAPSCRIPT_MINIMALIF; } // 2-byte IF arg!
+    else if cid == 39 { sb[0] = 0x00; sb[1] = 0x63; sb[2] = 0x6a; sb[3] = 0x68; sb[4] = 0x51; sn = 5; want = PQS_ERR_OK; } // 0 IF OP_RETURN ENDIF 1 (resume after ENDIF!)
+    else if cid == 40 { sb[0] = 0x51; sb[1] = 5; sb[2] = 1; sb[3] = 1; sb[4] = 1; sb[5] = 1; sb[6] = 1; sb[7] = 0x9c; sn = 8; want = PQS_ERR_SCRIPTNUM; } // 5-byte top n2!
+    else if cid == 41 { sb[0] = 0xb1; sb[1] = 0x51; sn = 2; use_flags = flags ^ PQS_VERIFY_CHECKLOCKTIMEVERIFY; want = PQS_ERR_OK; } // CLTV flag OFF -> NOP2!
+    else if cid == 42 { sb[0] = 0xb2; sb[1] = 0x51; sn = 2; use_flags = flags ^ PQS_VERIFY_CHECKSEQUENCEVERIFY; want = PQS_ERR_OK; } // CSV flag OFF -> NOP3!
+    else if cid == 43 { sb[0] = 0x51; sb[1] = 0x69; sb[2] = 0x51; sn = 3; want = PQS_ERR_OK; } // 1 VERIFY 1
+    else if cid == 44 { sb[0] = 0xb0; sb[1] = 0x51; sn = 2; want = PQS_ERR_OK; } // NOP1 (0xb0)
+    else if cid == 45 { sb[0] = 0xb0; sb[1] = 0x51; sn = 2; use_flags = flags | PQS_VERIFY_DISCOURAGE_UPGRADABLE_NOPS; want = PQS_ERR_DISCOURAGE_UPGRADABLE_NOPS; }
+    else if cid == 46 { sb[0] = 0x00; sb[1] = 0xa8; sb[2] = 0x75; sb[3] = 0x51; sn = 4; want = PQS_ERR_OK; } // SHA256 at depth == 1!
+    else { sb[0] = 0xff; sn = 1; want = PQS_ERR_BAD_OPCODE; }
+
+    pw[0] = PqScriptWork.{};
+    tn_x := pq_test_build_tx(wit_buf[0..<wn0], p2mr_spk[..], seq_v, tx_buf[..]);
+    _ = pqs_le(tx_buf[..], 0, ver_v, 4);
+    _ = pqs_le(tx_buf[..], tn_x - 4, lt_v, 4);
+    t_x := tx_read_vartime(tx_buf[0..<tn_x], true, ins[..], outs[..], items[..]);
+    sc_x := PqSpendCtx.{ tx_bytes = tx_buf[0..<tn_x], t = t_x, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = spent0[..] };
+
+    rc_i := pqs_init_tapscript(sc_x, 0, sb[0..<sn], use_flags, pw[..]);
+    got := PQS_ERR_OK;
+    if rc_i < 0 { got = -rc_i; }
+    else if rc_i == 0 {
+      pc_x := 0; pos_x := -1;
+      while pc_x < sn {
+        pos_x += 1;
+        ox := pqs_op_read(sb[0..<sn], pc_x);
+        pc_x = ox.next;
+        got = pqs_step_op(sc_x, sb[0..<sn], ox, pos_x, use_flags, pw[..]);
+        if got != PQS_ERR_OK { break; }
+      }
+      if got == PQS_ERR_OK { got = pqs_finish_tapscript(sc_x, sb[0..<sn], pw[..]); }
+    }
+    #assert got == want;
+    if cid == 20 { #assert pw[0].codesep == 3; }
+  }
+
+  // 5. Exhaustive CLTV & CSV boundary checks
+  for lid: 0..<24 {
+    sb: [16] u8; sn := 0; seq_v := cast(u32) 10; lt_v := 100; ver_v := 2; non_wit := false; want := PQS_ERR_OK;
+    if lid == 0 { sb[0] = 0xb1; sn = 1; want = PQS_ERR_INVALID_STACK_OPERATION; }
+    else if lid == 1 { sb[0] = 6; sb[7] = 0xb1; sn = 8; want = PQS_ERR_SCRIPTNUM; }
+    else if lid == 2 { sb[0] = 0x4f; sb[1] = 0xb1; sn = 2; want = PQS_ERR_NEGATIVE_LOCKTIME; }
+    else if lid == 3 { sb[0] = 0x00; sb[1] = 0xb1; sb[2] = 0x75; sb[3] = 0x51; sn = 4; lt_v = 0; want = PQS_ERR_OK; } // ln=0, lt=0 OK!
+    else if lid == 4 { sb[0] = 0x5a; sb[1] = 0xb1; sb[2] = 0x75; sb[3] = 0x51; sn = 4; lt_v = 10; want = PQS_ERR_OK; } // ln=10 == lt=10 OK!
+    else if lid == 5 { sb[0] = 0x5a; sb[1] = 0xb1; sb[2] = 0x75; sb[3] = 0x51; sn = 4; lt_v = 9; want = PQS_ERR_UNSATISFIED_LOCKTIME; }
+    else if lid == 6 { sb[0] = 0x5a; sb[1] = 0xb1; sb[2] = 0x75; sb[3] = 0x51; sn = 4; lt_v = 500000000; want = PQS_ERR_UNSATISFIED_LOCKTIME; }
+    else if lid == 7 { sb[0] = 4; sb[1] = 0x00; sb[2] = 0x65; sb[3] = 0xcd; sb[4] = 0x1d; sb[5] = 0xb1; sb[6] = 0x75; sb[7] = 0x51; sn = 8; lt_v = 500000000; want = PQS_ERR_OK; } // ln=500000000 == lt=500000000 OK!
+    else if lid == 8 { sb[0] = 0x5a; sb[1] = 0xb1; sb[2] = 0x75; sb[3] = 0x51; sn = 4; seq_v = 0xffffffff; want = PQS_ERR_UNSATISFIED_LOCKTIME; }
+    else if lid == 9 { sb[0] = 0xb2; sn = 1; want = PQS_ERR_INVALID_STACK_OPERATION; }
+    else if lid == 10 { sb[0] = 6; sb[7] = 0xb2; sn = 8; want = PQS_ERR_SCRIPTNUM; }
+    else if lid == 11 { sb[0] = 0x4f; sb[1] = 0xb2; sn = 2; want = PQS_ERR_NEGATIVE_LOCKTIME; } // negative CSV!
+    else if lid == 12 { sb[0] = 0x00; sb[1] = 0xb2; sb[2] = 0x75; sb[3] = 0x51; sn = 4; seq_v = 0; want = PQS_ERR_OK; } // CSV 0 == 0 OK!
+    else if lid == 13 { sb[0] = 0x51; sb[1] = 0xb2; sb[2] = 0x75; sb[3] = 0x51; sn = 4; seq_v = 0; want = PQS_ERR_UNSATISFIED_LOCKTIME; } // CSV 1 > 0 fail (tests bit 0 vs DISABLE)!
+    else if lid == 14 { sb[0] = 0x5a; sb[1] = 0xb2; sb[2] = 0x75; sb[3] = 0x51; sn = 4; seq_v = 10; want = PQS_ERR_OK; } // CSV 10 == 10 OK!
+    else if lid == 15 { sb[0] = 5; sb[4] = 0x80; sb[6] = 0xb2; sb[7] = 0x75; sb[8] = 0x51; sn = 9; ver_v = 1; seq_v = 0xffffffff; want = PQS_ERR_OK; } // sn DISABLE set -> no-op even on v1!
+    else if lid == 16 { sb[0] = 0x5a; sb[1] = 0xb2; sb[2] = 0x75; sb[3] = 0x51; sn = 4; ver_v = 1; non_wit = true; want = PQS_ERR_UNSATISFIED_LOCKTIME; } // non-segwit v1 (byte 4 = nin=1) fails!
+    else if lid == 17 { sb[0] = 0x5a; sb[1] = 0xb2; sb[2] = 0x75; sb[3] = 0x51; sn = 4; seq_v = 0x8000000a; want = PQS_ERR_UNSATISFIED_LOCKTIME; } // tx_seq disabled!
+    else if lid == 18 { sb[0] = 0x51; sb[1] = 0xb2; sb[2] = 0x75; sb[3] = 0x51; sn = 4; seq_v = 1; want = PQS_ERR_OK; } // tx_seq = 1 (bit 0 set, DISABLE off) OK!
+    else if lid == 19 { sb[0] = 0x51; sb[1] = 0xb2; sb[2] = 0x75; sb[3] = 0x51; sn = 4; seq_v = (1 << 22) | 1; want = PQS_ERR_UNSATISFIED_LOCKTIME; } // sn=1 vs seq TYPE set!
+    else if lid == 20 { sb[0] = 3; sb[1] = 1; sb[3] = 0x40; sb[4] = 0xb2; sb[5] = 0x75; sb[6] = 0x51; sn = 7; seq_v = 1; want = PQS_ERR_UNSATISFIED_LOCKTIME; } // sn TYPE set vs seq=1!
+    else if lid == 21 { sb[0] = 3; sb[1] = 10; sb[3] = 0x40; sb[4] = 0xb2; sb[5] = 0x75; sb[6] = 0x51; sn = 7; seq_v = (1 << 22) | 10; want = PQS_ERR_OK; } // both TYPE set OK!
+    else if lid == 22 { sb[0] = 3; sb[1] = 10; sb[3] = 0x01; sb[4] = 0xb2; sb[5] = 0x75; sb[6] = 0x51; sn = 7; seq_v = 10; want = PQS_ERR_OK; } // sn has bit 16 set (masked out by 0xffff)!
+    else { sb[0] = 0x5a; sb[1] = 0xb2; sb[2] = 0x75; sb[3] = 0x51; sn = 4; seq_v = (1 << 16) | 10; want = PQS_ERR_OK; } // tx_seq has bit 16 set (masked out by 0xffff)!
+
+    tn_l := ifx non_wit then pq_build_1in_tx(empty, 90000, p2mr_spk[..], 0, empty, seq_v, tx_buf[..])
+                        else pq_test_build_tx(wit_buf[0..<wn0], p2mr_spk[..], seq_v, tx_buf[..]);
+    _ = pqs_le(tx_buf[..], 0, ver_v, 4);
+    _ = pqs_le(tx_buf[..], tn_l - 4, lt_v, 4);
+    t_l := tx_read_vartime(tx_buf[0..<tn_l], !non_wit, ins[..], outs[..], items[..]);
+    sc_l := PqSpendCtx.{ tx_bytes = tx_buf[0..<tn_l], t = t_l, ins = ins[..], outs = outs[..], items = items[..], index = 0, spent = spent0[..] };
+    #assert pqs_init_tapscript(sc_l, 0, sb[0..<sn], flags ^ PQS_VERIFY_MINIMALDATA, pw[..]) == 0;
+    got_l := PQS_ERR_OK;
+    pc_l := 0; pos_l := -1;
+    while pc_l < sn {
+      pos_l += 1;
+      ol := pqs_op_read(sb[0..<sn], pc_l);
+      pc_l = ol.next;
+      got_l = pqs_step_op(sc_l, sb[0..<sn], ol, pos_l, flags ^ PQS_VERIFY_MINIMALDATA, pw[..]);
+      if got_l != PQS_ERR_OK { break; }
+    }
+    if got_l == PQS_ERR_OK { got_l = pqs_finish_tapscript(sc_l, sb[0..<sn], pw[..]); }
+    #assert got_l == want;
+  }
+}

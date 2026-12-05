@@ -1,0 +1,168 @@
+// Classical + Post-Quantum Bitcoin Bridge (`pq_bridge.coax`).
+//
+// Thin composition layer connecting the ECC-free `#authority` Post-Quantum Bitcoin
+// units (`p2mr.coax`, `pq_policy.coax`, `pq_script.coax`, `pq_wallet.coax`) with the
+// classical `#authority` Bitcoin units (`script.coax`, `taproot.coax`, `treasury.coax`):
+//   1. `pq_verify_spend_vartime`: unified spend verifier supporting BIP-360 `P2MR` (`bc1z`,
+//      both `0xc2` PQ tapscript and `0xc0` classical tapscript leaves), Hybrid `P2TR`
+//      (`bc1p` spending a `0xc2` PQ backup leaf), and full `script_verify_vartime` fallback.
+//   2. `pq_sighash_tapscript_vartime`: `ScriptSpend` adapter around `pq_tapscript_sighash_vartime`.
+//   3. `pq_treasury_hybrid_tr_vartime`: Corallo-style Hybrid `P2TR` (`bc1p`) agent treasury
+//      combining `MuSig2(Agent, Owner)` key path + `0xc0` classical leaves + `0xc2` PQ leaves.
+//   4. `pq_treasury_refill_admit_vartime`: `ScriptSpent` adapter around `pq_treasury_refill_admit_coins_vartime`.
+#run_steps 250000000;
+#load "pq_script.coax";
+#load "pq_wallet.coax";
+#load "treasury.coax";
+
+pq_spend_ctx_from_script :: (sp: ScriptSpend, coins_buf: [] PqSpentCoin) -> PqSpendCtx #effects(all) {
+  if sp.t.nin == 1 && sp.spent.count == 0 {
+    coins_buf[0] = PqSpentCoin.{ amount = sp.amount, spk = sp.spk };
+    return PqSpendCtx.{
+      tx_bytes = sp.b, t = sp.t, ins = sp.ins, outs = sp.outs, items = sp.items,
+      index = sp.index, spent = coins_buf[0..<1]
+    };
+  }
+  n := ifx sp.spent.count <= coins_buf.count then sp.spent.count else coins_buf.count;
+  for i: 0..<n {
+    coins_buf[i] = PqSpentCoin.{ amount = sp.spent[i].amount, spk = sp.spent[i].spk };
+  }
+  return PqSpendCtx.{
+    tx_bytes = sp.b, t = sp.t, ins = sp.ins, outs = sp.outs, items = sp.items,
+    index = sp.index, spent = coins_buf[0..<n]
+  };
+}
+
+pq_sighash_tapscript_vartime :: (sp: ScriptSpend, leaf_version: int, script: [] u8,
+                                 annex: [] u8, codesep: int, hashtype: int, out32: [] u8) -> bool #export_c #effects(all) {
+  coins: [128] PqSpentCoin;
+  sc := pq_spend_ctx_from_script(sp, coins[..]);
+  return pq_tapscript_sighash_vartime(sc, leaf_version, script, annex, codesep, hashtype, out32);
+}
+
+// Unified consensus/policy spend verifier across BIP-360 `P2MR` (`bc1z`), Hybrid `P2TR` (`bc1p`),
+// and all classical legacy, SegWit v0, and BIP-341/342 v1 scripts.
+pq_verify_spend_vartime :: (sp: ScriptSpend, flags: int, w: [] ScriptWork,
+                            slh_ws: [] SlhDsaWork, mldsa_ws: [] MlDsaWork) -> int #export_c #effects(all) {
+  if (flags & SCRIPT_VERIFY_WITNESS) != 0 && (flags & SCRIPT_VERIFY_P2SH) == 0 { return SCRIPT_BAD_FLAGS; }
+  if (flags & SCRIPT_VERIFY_CLEANSTACK) != 0 && (flags & SCRIPT_VERIFY_WITNESS) == 0 { return SCRIPT_BAD_FLAGS; }
+
+  coins: [128] PqSpentCoin;
+  pw: [1] PqScriptWork;
+
+  // 1. BIP-360 P2MR (`OP_2 <32B>`) when `SCRIPT_VERIFY_P2MR` is active.
+  if (flags & SCRIPT_VERIFY_WITNESS) != 0 && (flags & SCRIPT_VERIFY_P2MR) != 0 && p2mr_is_vartime(sp.spk) {
+    if sp.ins[sp.index].script_n != 0 { return SCRIPT_ERR_WITNESS_MALLEATED; }
+    count := sp.ins[sp.index].count;
+    if count >= 2 {
+      eff := count;
+      last := si_witness(sp, eff - 1);
+      if last.n > 0 && sp.b[last.at] == BT_ANNEX_TAG { eff -= 1; }
+      if eff >= 2 {
+        ctrl := si_witness(sp, eff - 1);
+        scr := si_witness(sp, eff - 2);
+        if ctrl.n >= 1 && sp.b[ctrl.at] == TR_LEAF_TAPSCRIPT {
+          si_reset(w);
+          if eff < count { w[0].annex = si_witness(sp, count - 1); }
+          control := si_bytes(sp, w, ctrl);
+          code := si_bytes(sp, w, scr);
+          chk := p2mr_commitment_vartime(control, code, sp.spk[2..<34]);
+          if chk == P2MR_BAD_CONTROL_SIZE { return SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE; }
+          if chk != P2MR_OK { return SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH; }
+          #assert taproot_leaf_hash_vartime(TR_LEAF_TAPSCRIPT, code, w[0].leaf[..]) == TR_OK;
+          w[0].weight = si_witness_size(sp) + SCRIPT_WEIGHT_OFFSET;
+          return si_execute_witness(sp, w, eff - 2, scr, flags, SCRIPT_TAPSCRIPT);
+        }
+      }
+    }
+    sc := pq_spend_ctx_from_script(sp, coins[..]);
+    return pq_verify_p2mr_spend_vartime(sc, flags, pw[..], slh_ws, mldsa_ws);
+  }
+
+  // 2. Hybrid P2TR (`OP_1 <32B>`) spending a `0xc2` PQ backup leaf when `TAPROOT | PQ_TAPSCRIPT` are active.
+  if (flags & SCRIPT_VERIFY_WITNESS) != 0 && (flags & SCRIPT_VERIFY_TAPROOT) != 0 &&
+     (flags & SCRIPT_VERIFY_PQ_TAPSCRIPT) != 0 && sp.spk.count == 34 && sp.spk[0] == OP_1 && sp.spk[1] == 32 {
+    if sp.ins[sp.index].script_n != 0 { return SCRIPT_ERR_WITNESS_MALLEATED; }
+    count := sp.ins[sp.index].count;
+    eff_count := count;
+    annex := sp.b[0..<0];
+    if eff_count >= 2 {
+      last := si_witness(sp, eff_count - 1);
+      if last.n > 0 && sp.b[last.at] == BT_ANNEX_TAG {
+        annex = sp.b[last.at ..< last.at + last.n];
+        eff_count -= 1;
+      }
+    }
+    if eff_count >= 2 {
+      ctrl := si_witness(sp, eff_count - 1);
+      if ctrl.n >= 33 && (sp.b[ctrl.at] & 0xfe) == PQ_LEAF_TAPSCRIPT {
+        si_reset(w);
+        control := si_bytes(sp, w, ctrl);
+        script := si_witness(sp, eff_count - 2);
+        code := si_bytes(sp, w, script);
+        chk := taproot_commitment_vartime(control, code, sp.spk[2..<34]);
+        if chk == TR_BAD_CONTROL_SIZE { return SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE; }
+        if chk != TR_OK { return SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH; }
+        sc := pq_spend_ctx_from_script(sp, coins[..]);
+        return pq_verify_tapscript_leaf_vartime(sc, eff_count - 2, code, annex, flags, pw[..], slh_ws, mldsa_ws);
+      }
+    }
+  }
+
+  // 3. All legacy, SegWit v0, P2TR key-path, P2TR 0xc0 script-path, and unactivated witness programs.
+  return script_verify_vartime(sp, flags, w);
+}
+
+// Hybrid Taproot (`bc1p`) "commit now, spend later" agent treasury:
+//   - Key path: MuSig2(`Agent_secp`, `Owner_secp`) — 64 B Schnorr spend today.
+//   - Leaf 0 & 1 (`0xc0`, depth 2): classical `multi_a(2, A, O, R)` & `CSV(delay) + R`.
+//   - Leaf 2 & 3 (`0xc2`, depth 2): post-quantum `multi_pq(2, A_pq, O_pq, R_pq)` & `CSV(delay) + R_pq`.
+PqTreasuryHybridTr :: struct {
+  classical: [1] TreasuryTr;
+  pq_multi: [PQW_MULTI_LEAF_MAX] u8;
+  pq_multi_n: int;
+  pq_late: [PQW_RECOV_LEAF_MAX] u8;
+  pq_late_n: int;
+  tree: [1] TrTree;
+  output: [32] u8;
+  parity: int;
+  spk: [34] u8;
+}
+
+pq_treasury_hybrid_tr_vartime :: (agent_secp33: [] u8, owner_secp33: [] u8, recov_secp33: [] u8,
+                                  agent_pq33: [] u8, owner_pq33: [] u8, recov_pq33: [] u8,
+                                  delay: int, out: [] PqTreasuryHybridTr) -> int #export_c #effects(all) {
+  if out.count != 1 { return PQW_CAPACITY; }
+  fresh: PqTreasuryHybridTr;
+  out[0] = fresh;
+  rc := treasury_tr_vartime(agent_secp33, owner_secp33, recov_secp33, delay, out[0].classical[..]);
+  if rc == TY_KEY { return PQW_BAD_KEY; }
+  if rc != TY_OK { return PQW_BAD_DELAY; }
+
+  built := pqw_build_pq_leaves(agent_pq33, owner_pq33, recov_pq33, delay, out[0].pq_multi[..], out[0].pq_late[..]);
+  if !built.ok { return built.err; }
+  out[0].pq_multi_n = built.raw_n;
+  out[0].pq_late_n = built.hashtype;
+
+  leaves: [4][32] u8;
+  depths := [4] int.[2, 2, 2, 2];
+  leaves[0] = out[0].classical[0].tree[0].leaf[0];
+  leaves[1] = out[0].classical[0].tree[0].leaf[1];
+  #assert taproot_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, out[0].pq_multi[0..<built.raw_n], leaves[2][..]) == TR_OK;
+  #assert taproot_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, out[0].pq_late[0..<built.hashtype], leaves[3][..]) == TR_OK;
+  #assert taproot_tree_vartime(depths[..], leaves[..], out[0].tree[..]) == TR_OK;
+  out[0].parity = taproot_output_key_vartime(out[0].classical[0].internal[..], out[0].tree[0].root[..], out[0].output[..]);
+  if out[0].parity < 0 { return PQW_BAD_KEY; }
+  #assert ad_witness_script(1, out[0].output[..], out[0].spk[..]) == 34;
+  return PQW_OK;
+}
+
+pq_treasury_refill_admit_vartime :: (tx_bytes: [] u8, spent: [] ScriptSpent, treasury_spk: [] u8, hot_spk: [] u8,
+                                     hot_balance: int, hot_ceiling: int, max_fee: int) -> int #export_c #effects(all) {
+  if spent.count > 64 { return PQW_CAPACITY; }
+  coins: [64] PqSpentCoin;
+  for i: 0..<spent.count {
+    coins[i] = PqSpentCoin.{ amount = spent[i].amount, spk = spent[i].spk };
+  }
+  return pq_treasury_refill_admit_coins_vartime(tx_bytes, coins[0..<spent.count], treasury_spk, hot_spk, hot_balance, hot_ceiling, max_fee);
+}
