@@ -1095,7 +1095,7 @@ static bool is_vec4_load_primitive(const ProcDecl *p) {
 }
 // Every device primitive: its Coax body is the CPU meaning; the device emitters lower calls to it.
 static bool is_device_primitive(const ProcDecl *p) {
-  return p && (is_cu_primitive(p) || str_eq(p->name, "am_load_u32x4") || str_eq(p->name, "am_sg_mma_64x32x32") || str_eq(p->name, "am_sg_mma_f16_64x32x32") || str_eq(p->name, "am_sg_spill_64x32") || str_eq(p->name, "am_sg_zero_64x32") || str_eq(p->name, "am_matmul_bf16") || str_eq(p->name, "am_matmul_bf16_x16") || str_eq(p->name, "am_matmul_iq4") || str_eq(p->name, "am_matmul_iq4_bf16") || str_eq(p->name, "am_matmul_iq4s_bf16") || str_eq(p->name, "am_matmul_q8s_bf16") || str_eq(p->name, "am_matmul_q4k_bf16") || str_eq(p->name, "am_matmul_q6k_bf16") || str_eq(p->name, "am_flash_attn_m4") || str_eq(p->name, "am_situ_batch_bf16") || str_eq(p->name, "am_moe_gather_bf16") || str_eq(p->name, "am_moe_sum_gather") || str_eq(p->name, "am_dot_f16_tg_write") || str_eq(p->name, "am_dot_f16_tg_write_rms") || str_eq(p->name, "am_rmsnorm_f32") || str_eq(p->name, "am_ctrl_up_apply_f16") || str_eq(p->name, "am_ctrl_up_apply_gf") || str_eq(p->name, "am_ctrl_up_apply_gf_norm") || str_eq(p->name, "am_ctrl_up_apply_gf_rm_norm") || str_eq(p->name, "am_ctrl_up_apply_gf_batch") || str_eq(p->name, "am_mix_fused") || str_eq(p->name, "am_mix_batch_f32") || str_eq(p->name, "am_router_top8") || str_eq(p->name, "am_conv_kv_both") || str_eq(p->name, "am_attn_gqa_1pass") || str_eq(p->name, "am_kv_attn_gqa_1pass") || str_eq(p->name, "am_attn_scores_m4") || str_eq(p->name, "am_attn_values_m4") || str_eq(p->name, "am_dot_q4_conv_2_write") || str_eq(p->name, "am_dot_q4_2_write_ex") || str_eq(p->name, "am_dot_q4s_2_write_ex") || str_eq(p->name, "am_dot_q4s_conv_2_write") || str_eq(p->name, "am_dot_q4s_1row_tg") || str_eq(p->name, "am_dot_q4s_qrgkv_sdyn") || str_eq(p->name, "am_moe_gu_iq4_tg") || str_eq(p->name, "am_moe_gu_q4_tg") || str_eq(p->name, "am_moe_down_iq4_tg") || str_eq(p->name, "am_moe_down_q4_tg") || str_eq(p->name, "am_moe_gu_q4s_tg") || str_eq(p->name, "am_moe_down_q4s_tg") || str_eq(p->name, "am_moe_gu_iq4s_tg") || str_eq(p->name, "am_moe_down_iq4s_tg") || str_eq(p->name, "am_dot_q4_qrgkv") || str_eq(p->name, "am_dot_q4s_2_write_nb") || str_eq(p->name, "am_dot_q4s_8row_nb") || str_eq(p->name, "am_dot_q4s_mma32_nb") || str_eq(p->name, "am_dot_q8_mma32_nb") || str_eq(p->name, "am_dot_q4s_qrgkv_sdyn_nb") || str_eq(p->name, "am_kv_attn_gqa_1pass_nb") || str_eq(p->name, "am_dot_q4s_conv_nb") || str_eq(p->name, "am_moe_plan_nb") || str_eq(p->name, "am_moe_gu_iq4_nb") || str_eq(p->name, "am_moe_gu_q4s_nb") || str_eq(p->name, "am_moe_gu_iq4s_nb") || str_eq(p->name, "am_moe_down_iq4_nb") || str_eq(p->name, "am_moe_down_q4s_nb") || str_eq(p->name, "am_moe_down_iq4s_nb") || str_eq(p->name, "am_moe_down_p1_iq4s_nb") || str_eq(p->name, "am_moe_down_p1_q4s_nb") || str_eq(p->name, "am_conv_commit_nb") || str_eq(p->name, "am_dot_q4s_small_nb") || str_eq(p->name, "am_mix_fused_nb") || str_eq(p->name, "am_ctrl_up_apply_gf_rm_nb") || str_eq(p->name, "am_dspark_fold_logits_s1") || str_eq(p->name, "am_dot_q8s_2_write_ex") || str_eq(p->name, "am_dot_q8s_conv_2_write") || str_eq(p->name, "am_dot_q8s_1row_tg") || str_eq(p->name, "am_dot_q8s_qrgkv_sdyn") || str_eq(p->name, "am_moe_gu_q8s_tg") || str_eq(p->name, "am_moe_down_q8s_tg") || str_eq(p->name, "am_dot_q8s_2_write_nb") || str_eq(p->name, "am_dot_q8s_qrgkv_sdyn_nb") || str_eq(p->name, "am_dot_q8s_conv_nb") || str_eq(p->name, "am_dot_q8s_small_nb") || str_eq(p->name, "am_moe_gu_q8s_nb") || str_eq(p->name, "am_moe_down_q8s_nb") || str_eq(p->name, "am_kv_attn_gqa3_split") || str_eq(p->name, "am_kv_attn_gqa3_split_nb") || str_eq(p->name, "am_topk64_s1") || str_eq(p->name, "am_topk64_s2"));
+  return p && (is_cu_primitive(p) || str_eq(p->name, "am_load_u32x4") || str_eq(p->name, "am_dot_s8x4") || str_eq(p->name, "am_simd_xor_f32") || str_eq(p->name, "am_simd_xor_s32") || str_eq(p->name, "am_sg_mma_64x32x32") || str_eq(p->name, "am_sg_mma_f16_64x32x32") || str_eq(p->name, "am_sg_spill_64x32") || str_eq(p->name, "am_sg_zero_64x32") || str_eq(p->name, "am_matmul_bf16") || str_eq(p->name, "am_matmul_bf16_x16") || str_eq(p->name, "am_matmul_iq4") || str_eq(p->name, "am_matmul_iq4_bf16") || str_eq(p->name, "am_matmul_iq4s_bf16") || str_eq(p->name, "am_matmul_q8s_bf16") || str_eq(p->name, "am_matmul_q4k_bf16") || str_eq(p->name, "am_matmul_q6k_bf16") || str_eq(p->name, "am_matmul_q4s4_bf16") || str_eq(p->name, "am_matmul_q6s4_bf16") || str_eq(p->name, "am_flash_attn_m4") || str_eq(p->name, "am_situ_batch_bf16") || str_eq(p->name, "am_moe_gather_bf16") || str_eq(p->name, "am_moe_sum_gather") || str_eq(p->name, "am_dot_f16_tg_write") || str_eq(p->name, "am_dot_f16_tg_write_rms") || str_eq(p->name, "am_rmsnorm_f32") || str_eq(p->name, "am_ctrl_up_apply_f16") || str_eq(p->name, "am_ctrl_up_apply_gf") || str_eq(p->name, "am_ctrl_up_apply_gf_norm") || str_eq(p->name, "am_ctrl_up_apply_gf_rm_norm") || str_eq(p->name, "am_ctrl_up_apply_gf_batch") || str_eq(p->name, "am_mix_fused") || str_eq(p->name, "am_mix_batch_f32") || str_eq(p->name, "am_router_top8") || str_eq(p->name, "am_conv_kv_both") || str_eq(p->name, "am_attn_gqa_1pass") || str_eq(p->name, "am_kv_attn_gqa_1pass") || str_eq(p->name, "am_attn_scores_m4") || str_eq(p->name, "am_attn_values_m4") || str_eq(p->name, "am_dot_q4_conv_2_write") || str_eq(p->name, "am_dot_q4_2_write_ex") || str_eq(p->name, "am_dot_q4s_2_write_ex") || str_eq(p->name, "am_dot_q4s_conv_2_write") || str_eq(p->name, "am_dot_q4s_1row_tg") || str_eq(p->name, "am_dot_q4s_qrgkv_sdyn") || str_eq(p->name, "am_moe_gu_iq4_tg") || str_eq(p->name, "am_moe_gu_q4_tg") || str_eq(p->name, "am_moe_down_iq4_tg") || str_eq(p->name, "am_moe_down_q4_tg") || str_eq(p->name, "am_moe_gu_q4s_tg") || str_eq(p->name, "am_moe_down_q4s_tg") || str_eq(p->name, "am_moe_gu_iq4s_tg") || str_eq(p->name, "am_moe_down_iq4s_tg") || str_eq(p->name, "am_dot_q4_qrgkv") || str_eq(p->name, "am_dot_q4s_2_write_nb") || str_eq(p->name, "am_dot_q4s_8row_nb") || str_eq(p->name, "am_dot_q4s_mma32_nb") || str_eq(p->name, "am_dot_q8_mma32_nb") || str_eq(p->name, "am_dot_q4s_qrgkv_sdyn_nb") || str_eq(p->name, "am_kv_attn_gqa_1pass_nb") || str_eq(p->name, "am_dot_q4s_conv_nb") || str_eq(p->name, "am_moe_plan_nb") || str_eq(p->name, "am_moe_gu_iq4_nb") || str_eq(p->name, "am_moe_gu_q4s_nb") || str_eq(p->name, "am_moe_gu_iq4s_nb") || str_eq(p->name, "am_moe_down_iq4_nb") || str_eq(p->name, "am_moe_down_q4s_nb") || str_eq(p->name, "am_moe_down_iq4s_nb") || str_eq(p->name, "am_moe_down_p1_iq4s_nb") || str_eq(p->name, "am_moe_down_p1_q4s_nb") || str_eq(p->name, "am_conv_commit_nb") || str_eq(p->name, "am_dot_q4s_small_nb") || str_eq(p->name, "am_mix_fused_nb") || str_eq(p->name, "am_ctrl_up_apply_gf_rm_nb") || str_eq(p->name, "am_dspark_fold_logits_s1") || str_eq(p->name, "am_dot_q8s_2_write_ex") || str_eq(p->name, "am_dot_q8s_conv_2_write") || str_eq(p->name, "am_dot_q8s_1row_tg") || str_eq(p->name, "am_dot_q8s_qrgkv_sdyn") || str_eq(p->name, "am_moe_gu_q8s_tg") || str_eq(p->name, "am_moe_down_q8s_tg") || str_eq(p->name, "am_dot_q8s_2_write_nb") || str_eq(p->name, "am_dot_q8s_qrgkv_sdyn_nb") || str_eq(p->name, "am_dot_q8s_conv_nb") || str_eq(p->name, "am_dot_q8s_small_nb") || str_eq(p->name, "am_moe_gu_q8s_nb") || str_eq(p->name, "am_moe_down_q8s_nb") || str_eq(p->name, "am_kv_attn_gqa3_split") || str_eq(p->name, "am_kv_attn_gqa3_split_nb") || str_eq(p->name, "am_topk64_s1") || str_eq(p->name, "am_topk64_s2"));
 }
 static int am_tg_prim_size(const ProcDecl *p) {
   if (!p) return 0;
@@ -2144,7 +2144,7 @@ struct Emitter {
       if (x->kind == ExprKind::call) {
         if (g_warp.apple_calls.count(x) || g_warp.mma_calls.count(x) || am_tg_prim_size(x->proc) > 0) return false;
         if (x->proc && !is_device_primitive(x->proc)) return false;
-        if (x->proc && is_device_primitive(x->proc) && !str_eq(x->proc->name, "cu_dp4a") && !str_eq(x->proc->name, "cu_f16_to_f32") &&
+        if (x->proc && is_device_primitive(x->proc) && !str_eq(x->proc->name, "cu_dp4a") && !str_eq(x->proc->name, "am_dot_s8x4") && !str_eq(x->proc->name, "cu_f16_to_f32") &&
             !str_eq(x->proc->name, "am_f16") && !str_eq(x->proc->name, "am_to_f16") && !str_eq(x->proc->name, "am_iq4_lut")) return false;
       }
       if (x->kind == ExprKind::index && x->lhs && x->lhs->kind == ExprKind::ident && is_current_shared_name(x->lhs->text))
@@ -2188,7 +2188,8 @@ struct Emitter {
     if (str_eq(p->name, "cu_ldg_u32x4") || str_eq(p->name, "am_load_u32x4")) return k == 0;
     if (str_eq(p->name, "cu_mma_bf16_16x8x16")) return k == 0 || k == 1;
     if (str_eq(p->name, "am_matmul_bf16") || str_eq(p->name, "am_matmul_bf16_x16") || str_eq(p->name, "am_matmul_iq4") ||
-        str_eq(p->name, "am_matmul_iq4_bf16") || str_eq(p->name, "am_matmul_q4k_bf16") || str_eq(p->name, "am_matmul_q6k_bf16"))
+        str_eq(p->name, "am_matmul_iq4_bf16") || str_eq(p->name, "am_matmul_q4k_bf16") || str_eq(p->name, "am_matmul_q6k_bf16") ||
+        str_eq(p->name, "am_matmul_q4s4_bf16") || str_eq(p->name, "am_matmul_q6s4_bf16"))
       return k == 8 || k == 9;
     if (str_eq(p->name, "am_matmul_iq4s_bf16") || str_eq(p->name, "am_matmul_q8s_bf16"))
       return k == 8 || k == 9 || k == 10;
@@ -2840,7 +2841,19 @@ struct Emitter {
           if (std::find(temps.begin(), temps.end(), cache) == temps.end()) temps.push_back(cache);
           return "coax_mma_bf16_16x8x16(" + a + ", " + b + ", " + c + ", coax_lane, coax_mc)";
         }
-        if (device() && e->proc && (is_cu_primitive(e->proc) || str_eq(e->proc->name, "am_load_u32x4"))) {
+        if (device() && e->proc && (is_cu_primitive(e->proc) || str_eq(e->proc->name, "am_load_u32x4") ||
+                                    str_eq(e->proc->name, "am_dot_s8x4") || str_eq(e->proc->name, "am_simd_xor_f32") ||
+                                    str_eq(e->proc->name, "am_simd_xor_s32"))) {
+          if (opts.metal_compute && str_eq(e->proc->name, "am_dot_s8x4") && e->args.count == 3) {
+            return ordered({{e->args[0], false}, {e->args[1], false}, {e->args[2], false}}, [&](const std::vector<std::string> &t) {
+              return "coax_am_dot_s8x4(" + t[0] + ", " + t[1] + ", " + t[2] + ")";
+            });
+          }
+          if (opts.metal_compute && (str_eq(e->proc->name, "am_simd_xor_f32") || str_eq(e->proc->name, "am_simd_xor_s32")) && e->args.count == 2) {
+            return ordered({{e->args[0], false}, {e->args[1], false}}, [&](const std::vector<std::string> &t) {
+              return "simd_shuffle_xor(" + t[0] + ", ushort(" + t[1] + "))";
+            });
+          }
           if (str_eq(e->proc->name, "cu_dp4a") && e->args.count == 3) {
             return ordered({{e->args[0], false}, {e->args[1], false}, {e->args[2], false}}, [&](const std::vector<std::string> &t) {
               return "coax_cu_dp4a(" + t[0] + ", " + t[1] + ", " + t[2] + ")";
@@ -2904,10 +2917,12 @@ struct Emitter {
           if (kind == 5) return "coax_am_sg_zero(" + whole(0) + ")";
           apple_tensor = true;
           auto value = [&](int i) { return std::to_string(constant_of_expr(e->args[i])); };
-          if (kind == 4 || kind == 7 || kind == 11 || kind == 12) {
+          if (kind == 4 || kind == 7 || kind >= 11) {
             std::string fn = (kind == 7) ? "coax_am_matmul_iq4_bf16<" :
                              (kind == 11) ? "coax_am_matmul_q4k_bf16<" :
-                             (kind == 12) ? "coax_am_matmul_q6k_bf16<" : "coax_am_matmul_iq4<";
+                             (kind == 12) ? "coax_am_matmul_q6k_bf16<" :
+                             (kind == 13) ? "coax_am_matmul_q4s4_bf16<" :
+                             (kind == 14) ? "coax_am_matmul_q6s4_bf16<" : "coax_am_matmul_iq4<";
             std::string s = fn + value(1) + ", " + value(2) + ", " + std::to_string(g_warp.group_kernels.at(current) / 32) + ">(";
             for (int i = 3; i < 11; i++) s += ex(e->args[i]) + ", ";
             return s + "(threadgroup bfloat *)" + whole(11) + ".e, coax_lane, " + line + ", coax_err)";
@@ -2920,7 +2935,7 @@ struct Emitter {
           }
           std::string s = std::string(kind == 8 ? "coax_am_matmul_x16<" : "coax_am_matmul<") + value(1) + ", " + value(2) + ", " + std::to_string(g_warp.group_kernels.at(current) / 32) + ">(";
           for (int i = 3; i < 11; i++) s += ex(e->args[i]) + ", ";
-          return s + line + ", coax_err)";
+          return s + "coax_lane, " + line + ", coax_err)";
         }
         if (opts.metal_compute && e->proc && e->args.count == 5) {
           if (str_eq(e->proc->name, "am_dot_iq4_lane") || str_eq(e->proc->name, "am_dot_q4_lane") ||
@@ -4477,6 +4492,7 @@ struct Emitter {
       if (e->kind == ExprKind::call) {
         if (g_warp.mma_calls.count(e) || g_warp.apple_calls.count(e) || am_tg_prim_size(e->proc) > 0) return true;
         if (e->proc && (str_eq(e->proc->name, "cu_shfl_xor_f32") || str_eq(e->proc->name, "cu_shfl_xor_s32") ||
+                        str_eq(e->proc->name, "am_simd_xor_f32") || str_eq(e->proc->name, "am_simd_xor_s32") ||
                         str_eq(e->proc->name, "am_simd_sum") || str_eq(e->proc->name, "am_simd_max") || is_mma_primitive(e->proc))) return true;
         if (e->proc && !is_device_primitive(e->proc) && has_device_collective(e->proc->body, depth + 1)) return true;
       }
@@ -5440,39 +5456,101 @@ COAX_DEV void coax_am_sg_mma_f16(thread simdgroup_float8x8 *acc, threadgroup con
 // for TM tokens from t0 and TN rows from r0, clipped to tokens and rows. The
 // whole group calls it with the same values; a failed check voids the launch.
 static const char *METAL_TENSOR_RUNTIME = R"COAXRT(
+#if __METAL_VERSION__ >= 400
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
+COAX_DEV bool coax_am_dims_bad(int64_t rows, int64_t cols, int64_t tokens) {
+  if (rows < 1 || cols < 2 || tokens < 1 || rows > 2147483647 || cols > 2147483647 || tokens > 2147483647) return true;
+  return (uint64_t)rows * (uint64_t)cols > 2147483647ull || (uint64_t)tokens * (uint64_t)cols > 2147483647ull || (uint64_t)tokens * (uint64_t)rows > 2147483647ull;
+}
+template <int TN, int SG, typename XT>
+COAX_DEV void coax_am_tg_chunk_m31(const device XT *xdata, const threadgroup bfloat *W_tg, device float *out, int64_t rows, int64_t cols, int64_t r0, int64_t t0, int nt, int nr, int k0, uint32_t tid) {
+  constexpr uint32_t TN_SH = (TN == 32) ? 5u : (TN == 64) ? 6u : 7u;
+  const uint32_t nthreads = (uint32_t)(SG * 32);
+  const uint32_t total = (uint32_t)nt << TN_SH;
+  for (uint32_t u = tid; u < total; u += nthreads) {
+    int dt = (int)(u >> TN_SH);
+    int dr = (int)(u & (uint32_t)(TN - 1));
+    if (dr < nr) {
+      const device XT *xp = xdata + (t0 + dt) * cols + k0;
+      const threadgroup bfloat *wp = W_tg + dr * 64;
+      float acc = (k0 == 0) ? 0.0f : out[(t0 + dt) * rows + r0 + dr];
+      for (int k = 0; k < 64; k++) acc += float(xp[k]) * float(wp[k]);
+      out[(t0 + dt) * rows + r0 + dr] = acc;
+    }
+  }
+}
 template <int TM, int TN, int SG>
-COAX_DEV void coax_am_matmul(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 w, coax_v_f32 x, coax_v_f32 out, int32_t line, COAX_ERR) {
-  using namespace mpp::tensor_ops;
-  if (rows < 1 || cols < 2 || cols % 2 != 0 || tokens < 1 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens || rows > 2147483647 / cols ||
-      tokens > 2147483647 / cols || tokens > 2147483647 / rows || w.count < rows * (cols / 2) || x.count < tokens * cols || out.count < tokens * rows) {
+COAX_DEV void coax_am_matmul(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 w, coax_v_f32 x, coax_v_f32 out, uint32_t tid, int32_t line, COAX_ERR) {
+  if (coax_am_dims_bad(rows, cols, tokens) || (cols & 1) != 0 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens ||
+      w.count < rows * (cols >> 1) || x.count < tokens * cols || out.count < tokens * rows) {
     coax_trap_(line, coax_err);
     return;
   }
   int c = (int)cols, nt = (int)min((int64_t)TM, tokens - t0), nr = (int)min((int64_t)TN, rows - r0);
+#if __METAL_VERSION__ >= 400
+  (void)tid;
+  using namespace mpp::tensor_ops;
   auto X = tensor<device float, dextents<int32_t, 2>, tensor_inline>(x.data + t0 * cols, dextents<int32_t, 2>(c, nt), array<int32_t, 2>({1, c}));
   auto W = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)w.data + r0 * cols, dextents<int32_t, 2>(c, nr), array<int32_t, 2>({1, c}));
   auto C = tensor<device float, dextents<int32_t, 2>, tensor_inline>(out.data + t0 * rows + r0, dextents<int32_t, 2>(nr, nt), array<int32_t, 2>({1, (int)rows}));
   constexpr auto d = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, false);
   matmul2d<d, execution_simdgroups<SG>> op;
   op.run(X, W, C);
+#else
+  constexpr uint32_t TN_SH = (TN == 32) ? 5u : (TN == 64) ? 6u : 7u;
+  const uint32_t nthreads = (uint32_t)(SG * 32);
+  const uint32_t total = (uint32_t)nt << TN_SH;
+  const device bfloat *wdata = (const device bfloat *)w.data;
+  for (uint32_t u = tid; u < total; u += nthreads) {
+    int dt = (int)(u >> TN_SH);
+    int dr = (int)(u & (uint32_t)(TN - 1));
+    if (dr < nr) {
+      const device float *xp = x.data + (t0 + dt) * cols;
+      const device bfloat *wp = wdata + (r0 + dr) * cols;
+      float acc = 0.0f;
+      for (int k = 0; k < c; k++) acc += xp[k] * float(wp[k]);
+      out.data[(t0 + dt) * rows + r0 + dr] = acc;
+    }
+  }
+#endif
 }
 template <int TM, int TN, int SG>
-COAX_DEV void coax_am_matmul_x16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 w, coax_v_u16 x, coax_v_f32 out, int32_t line, COAX_ERR) {
-  using namespace mpp::tensor_ops;
-  if (rows < 1 || cols < 2 || cols % 2 != 0 || tokens < 1 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens || rows > 2147483647 / cols ||
-      tokens > 2147483647 / cols || tokens > 2147483647 / rows || w.count < rows * (cols / 2) || x.count < tokens * cols || out.count < tokens * rows) {
+COAX_DEV void coax_am_matmul_x16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 w, coax_v_u16 x, coax_v_f32 out, uint32_t tid, int32_t line, COAX_ERR) {
+  if (coax_am_dims_bad(rows, cols, tokens) || (cols & 1) != 0 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens ||
+      w.count < rows * (cols >> 1) || x.count < tokens * cols || out.count < tokens * rows) {
     coax_trap_(line, coax_err);
     return;
   }
   int c = (int)cols, nt = (int)min((int64_t)TM, tokens - t0), nr = (int)min((int64_t)TN, rows - r0);
+#if __METAL_VERSION__ >= 400
+  (void)tid;
+  using namespace mpp::tensor_ops;
   auto X = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)x.data + t0 * cols, dextents<int32_t, 2>(c, nt), array<int32_t, 2>({1, c}));
   auto W = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)w.data + r0 * cols, dextents<int32_t, 2>(c, nr), array<int32_t, 2>({1, c}));
   auto C = tensor<device float, dextents<int32_t, 2>, tensor_inline>(out.data + t0 * rows + r0, dextents<int32_t, 2>(nr, nt), array<int32_t, 2>({1, (int)rows}));
   constexpr auto d = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, true);
   matmul2d<d, execution_simdgroups<SG>> op;
   op.run(X, W, C);
+#else
+  constexpr uint32_t TN_SH = (TN == 32) ? 5u : (TN == 64) ? 6u : 7u;
+  const uint32_t nthreads = (uint32_t)(SG * 32);
+  const uint32_t total = (uint32_t)nt << TN_SH;
+  const device bfloat *xdata = (const device bfloat *)x.data;
+  const device bfloat *wdata = (const device bfloat *)w.data;
+  for (uint32_t u = tid; u < total; u += nthreads) {
+    int dt = (int)(u >> TN_SH);
+    int dr = (int)(u & (uint32_t)(TN - 1));
+    if (dr < nr) {
+      const device bfloat *xp = xdata + (t0 + dt) * cols;
+      const device bfloat *wp = wdata + (r0 + dr) * cols;
+      float acc = 0.0f;
+      for (int k = 0; k < c; k++) acc += float(xp[k]) * float(wp[k]);
+      out.data[(t0 + dt) * rows + r0 + dr] = acc;
+    }
+  }
+#endif
 }
 static constant float coax_iq4_lut[16] = {-127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f, 1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f};
 COAX_DEV float coax_am_dot_iq4_lane(coax_v_u16 w, int64_t base, coax_v_f32 x, int64_t x_off, int64_t blocks, uint32_t tid, int32_t line, COAX_ERR) {
@@ -10151,16 +10229,17 @@ COAX_DEV void coax_am_ctrl_up_apply_gf_rm_nb(int64_t dim, int64_t rank, int64_t 
 }
 template <int TM, int TN, int SG, typename XT, typename XV>
 COAX_DEV void coax_am_matmul_iq4_impl(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u16 w, XV x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
-  using namespace mpp::tensor_ops;
   int64_t n_blocks = cols >> 5;
   int64_t row_words = n_blocks * 9;
-  if (rows < 1 || cols < 64 || (cols & 63) != 0 || tokens < 1 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens || rows > 2147483647 / cols ||
-      tokens > 2147483647 / cols || tokens > 2147483647 / rows || w.count < rows * row_words || x.count < tokens * cols || out.count < tokens * rows) {
+  if (coax_am_dims_bad(rows, cols, tokens) || cols < 64 || (cols & 63) != 0 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens ||
+      w.count < rows * row_words || x.count < tokens * cols || out.count < tokens * rows) {
     coax_trap_(line, coax_err);
     return;
   }
   const device XT *xdata = (const device XT *)x.data;
   int c = (int)cols, nt = (int)min((int64_t)TM, tokens - t0), nr = (int)min((int64_t)TN, rows - r0);
+#if __METAL_VERSION__ >= 400
+  using namespace mpp::tensor_ops;
   constexpr int SUB_M = (TM == 128 || TM == 256) ? 64 : TM;
   int nt0 = min(SUB_M, nt);
   int nt1 = (TM >= 128 && nt > 64) ? min(64, nt - 64) : 0;
@@ -10180,6 +10259,7 @@ COAX_DEV void coax_am_matmul_iq4_impl(int64_t rows, int64_t cols, int64_t tokens
     if constexpr (TM >= 128) ct1[i] = 0.0f;
     if constexpr (TM == 256) { ct2[i] = 0.0f; ct3[i] = 0.0f; }
   }
+#endif
   const uint32_t nthreads = (uint32_t)(SG * 32);
   const uint32_t total_blocks = (uint32_t)(TN * 2);
   for (int k0 = 0; k0 < c; k0 += 64) {
@@ -10204,6 +10284,7 @@ COAX_DEV void coax_am_matmul_iq4_impl(int64_t rows, int64_t cols, int64_t tokens
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#if __METAL_VERSION__ >= 400
     auto Xk0 = tensor<device XT, dextents<int32_t, 2>, tensor_inline>((device XT *)(xdata + t0 * cols + k0), dextents<int32_t, 2>(64, nt0), array<int32_t, 2>({1, c}));
     op.run(Xk0, W0, ct0);
     if constexpr (TM >= 128) {
@@ -10222,8 +10303,12 @@ COAX_DEV void coax_am_matmul_iq4_impl(int64_t rows, int64_t cols, int64_t tokens
         op.run(Xk3, W0, ct3);
       }
     }
+#else
+    coax_am_tg_chunk_m31<TN, SG, XT>(xdata, W_tg, out.data, rows, cols, r0, t0, nt, nr, k0, tid);
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+#if __METAL_VERSION__ >= 400
   ct0.store(C0);
   if constexpr (TM >= 128) {
     if (nt1 > 0) {
@@ -10241,6 +10326,7 @@ COAX_DEV void coax_am_matmul_iq4_impl(int64_t rows, int64_t cols, int64_t tokens
       ct3.store(C3);
     }
   }
+#endif
 }
 template <int TM, int TN, int SG>
 COAX_DEV void coax_am_matmul_iq4(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u16 w, coax_v_f32 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
@@ -10396,6 +10482,7 @@ static inline half4 coax_kv_load_q8_lane_h(const device uint16_t *src_u16, uint3
   return half4(qv) * sc;
 }
 COAX_DEV void coax_am_attn_scores_m4(int64_t item, uint32_t dims0, uint32_t dims1, uint32_t kv_info, int64_t pos0, int64_t n_tok, int64_t k_start, coax_v_f32 q, coax_v_f32 r, coax_v_f32 rel_bias, coax_v_f32 sinks, coax_v_u16 k_cache, coax_v_u16 scores, uint32_t tid, threadgroup float *tg, int32_t line, COAX_ERR) {
+#if __METAL_VERSION__ >= 400
   using namespace mpp::tensor_ops;
   int n_head = (int)(dims0 & 255u);
   int n_head_kv = (int)((dims0 >> 8u) & 255u);
@@ -10537,8 +10624,14 @@ COAX_DEV void coax_am_attn_scores_m4(int64_t item, uint32_t dims0, uint32_t dims
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+#else
+  (void)item; (void)dims0; (void)dims1; (void)kv_info; (void)pos0; (void)n_tok; (void)k_start;
+  (void)q; (void)r; (void)rel_bias; (void)sinks; (void)k_cache; (void)scores; (void)tid; (void)tg;
+  coax_trap_(line, coax_err);
+#endif
 }
 COAX_DEV void coax_am_attn_values_m4(int64_t item, uint32_t dims0, uint32_t dims1, uint32_t kv_info, int64_t pos0, int64_t n_tok, int64_t k_start, coax_v_u16 scores, coax_v_f32 inv_gsum, coax_v_u16 v_cache, coax_v_f32 gate, coax_v_f32 out, uint32_t tid, threadgroup float *tg, int32_t line, COAX_ERR) {
+#if __METAL_VERSION__ >= 400
   using namespace mpp::tensor_ops;
   int n_head = (int)(dims0 & 255u);
   int n_head_kv = (int)((dims0 >> 8u) & 255u);
@@ -10624,6 +10717,11 @@ COAX_DEV void coax_am_attn_values_m4(int64_t item, uint32_t dims0, uint32_t dims
     float4 gv = *(const device float4 *)(gate.data + oidx);
     *(device float4 *)(out.data + oidx) = (ov * ig) / (float4(1.0f) + exp(-gv));
   }
+#else
+  (void)item; (void)dims0; (void)dims1; (void)kv_info; (void)pos0; (void)n_tok; (void)k_start;
+  (void)scores; (void)inv_gsum; (void)v_cache; (void)gate; (void)out; (void)tid; (void)tg;
+  coax_trap_(line, coax_err);
+#endif
 }
 COAX_DEV void coax_am_kv_attn_gqa3_split(int64_t item, uint32_t dims0, uint32_t dims1, uint32_t kv_info, int64_t pos, int64_t slot_pos, float qk_clip, float rel_clip, float q_tau, float eps, coax_v_f32 k_raw, coax_v_f32 v_raw, coax_v_f32 kw, coax_v_f32 vw, coax_v_f32 dyn, coax_v_f32 k_hist, coax_v_f32 v_hist, coax_v_f32 q, coax_v_f32 q_scale, coax_v_f32 r, coax_v_f32 r_scale, coax_v_f32 rel_bias, coax_v_f32 sinks, coax_v_f32 gate, coax_v_u16 k_cache, coax_v_u16 v_cache, coax_v_f32 split_out, coax_v_f32 out, uint32_t tid, threadgroup float *tg, int32_t line, COAX_ERR) {
   int n_head = (int)(dims0 & 255u), n_head_kv = (int)((dims0 >> 8u) & 255u), head_dim = (int)((dims0 >> 16u) & 255u), n_rel = (int)((dims0 >> 24u) & 255u);
@@ -11086,16 +11184,17 @@ COAX_DEV void coax_am_topk64_s2(int64_t n_cand, coax_v_f32 in_vals, coax_v_u32 i
 }
 template <int TM, int TN, int SG, bool IS_Q8>
 COAX_DEV void coax_am_matmul_qs_bf16_impl(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 qs, coax_v_u16 ds, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
-  using namespace mpp::tensor_ops;
   int64_t n_blocks = cols >> 5;
   int64_t tot_blks = rows * n_blocks;
-  if (rows < 1 || cols < 64 || (cols & 63) != 0 || tokens < 1 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens || rows > 2147483647 / cols ||
-      tokens > 2147483647 / cols || tokens > 2147483647 / rows || qs.count < tot_blks * (IS_Q8 ? 8 : 4) || ds.count < tot_blks || x.count < tokens * cols || out.count < tokens * rows) {
+  if (coax_am_dims_bad(rows, cols, tokens) || cols < 64 || (cols & 63) != 0 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens ||
+      qs.count < tot_blks * (IS_Q8 ? 8 : 4) || ds.count < tot_blks || x.count < tokens * cols || out.count < tokens * rows) {
     coax_trap_(line, coax_err);
     return;
   }
   const device bfloat *xdata = (const device bfloat *)x.data;
   int c = (int)cols, nt = (int)min((int64_t)TM, tokens - t0), nr = (int)min((int64_t)TN, rows - r0);
+#if __METAL_VERSION__ >= 400
+  using namespace mpp::tensor_ops;
   constexpr int SUB_M = (TM == 128 || TM == 256) ? 64 : TM;
   int nt0 = min(SUB_M, nt);
   int nt1 = (TM >= 128 && nt > 64) ? min(64, nt - 64) : 0;
@@ -11115,6 +11214,7 @@ COAX_DEV void coax_am_matmul_qs_bf16_impl(int64_t rows, int64_t cols, int64_t to
     if constexpr (TM >= 128) ct1[i] = 0.0f;
     if constexpr (TM == 256) { ct2[i] = 0.0f; ct3[i] = 0.0f; }
   }
+#endif
   const uint32_t nthreads = (uint32_t)(SG * 32);
   const uint32_t total_blocks = (uint32_t)(TN * 2);
   for (int k0 = 0; k0 < c; k0 += 64) {
@@ -11126,7 +11226,7 @@ COAX_DEV void coax_am_matmul_qs_bf16_impl(int64_t rows, int64_t cols, int64_t to
       if (r < nr) {
         int64_t blk = (r0 + r) * n_blocks + (kb + b);
         float sc = float(as_type<half>(ds.data[blk]));
-        if constexpr (IS_Q8) {
+        if (IS_Q8) {
           const device char4 *qp = (const device char4 *)(qs.data + blk * 8);
           #pragma unroll
           for (int k = 0; k < 8; k++) {
@@ -11150,6 +11250,7 @@ COAX_DEV void coax_am_matmul_qs_bf16_impl(int64_t rows, int64_t cols, int64_t to
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#if __METAL_VERSION__ >= 400
     auto Xk0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + t0 * cols + k0), dextents<int32_t, 2>(64, nt0), array<int32_t, 2>({1, c}));
     op.run(Xk0, W0, ct0);
     if constexpr (TM >= 128) {
@@ -11168,8 +11269,12 @@ COAX_DEV void coax_am_matmul_qs_bf16_impl(int64_t rows, int64_t cols, int64_t to
         op.run(Xk3, W0, ct3);
       }
     }
+#else
+    coax_am_tg_chunk_m31<TN, SG, bfloat>(xdata, W_tg, out.data, rows, cols, r0, t0, nt, nr, k0, tid);
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+#if __METAL_VERSION__ >= 400
   ct0.store(C0);
   if constexpr (TM >= 128) {
     if (nt1 > 0) {
@@ -11187,6 +11292,7 @@ COAX_DEV void coax_am_matmul_qs_bf16_impl(int64_t rows, int64_t cols, int64_t to
       ct3.store(C3);
     }
   }
+#endif
 }
 template <int TM, int TN, int SG>
 COAX_DEV void coax_am_matmul_iq4s_bf16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 qs, coax_v_u16 ds, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
@@ -11198,16 +11304,17 @@ COAX_DEV void coax_am_matmul_q8s_bf16(int64_t rows, int64_t cols, int64_t tokens
 }
 template <int TM, int TN, int SG, bool IS_Q6>
 COAX_DEV void coax_am_matmul_qk_bf16_impl(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u16 w, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
-  using namespace mpp::tensor_ops;
   int64_t n_sb = cols >> 8;
   constexpr int64_t sb_u16 = IS_Q6 ? 105 : 72;
-  if (rows < 1 || cols < 256 || (cols & 255) != 0 || tokens < 1 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens || rows > 2147483647 / cols ||
-      tokens > 2147483647 / cols || tokens > 2147483647 / rows || w.count < rows * n_sb * sb_u16 || x.count < tokens * cols || out.count < tokens * rows) {
+  if (coax_am_dims_bad(rows, cols, tokens) || cols < 256 || (cols & 255) != 0 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens ||
+      w.count < rows * n_sb * sb_u16 || x.count < tokens * cols || out.count < tokens * rows) {
     coax_trap_(line, coax_err);
     return;
   }
   const device bfloat *xdata = (const device bfloat *)x.data;
   int c = (int)cols, nt = (int)min((int64_t)TM, tokens - t0), nr = (int)min((int64_t)TN, rows - r0);
+#if __METAL_VERSION__ >= 400
+  using namespace mpp::tensor_ops;
   constexpr int SUB_M = (TM == 128 || TM == 256) ? 64 : TM;
   int nt0 = min(SUB_M, nt);
   int nt1 = (TM >= 128 && nt > 64) ? min(64, nt - 64) : 0;
@@ -11227,6 +11334,7 @@ COAX_DEV void coax_am_matmul_qk_bf16_impl(int64_t rows, int64_t cols, int64_t to
     if constexpr (TM >= 128) ct1[i] = 0.0f;
     if constexpr (TM == 256) { ct2[i] = 0.0f; ct3[i] = 0.0f; }
   }
+#endif
   const uint32_t nthreads = (uint32_t)(SG * 32);
   const uint32_t total_vec4 = (uint32_t)(TN * 16);
   for (int k0 = 0; k0 < c; k0 += 64) {
@@ -11241,7 +11349,7 @@ COAX_DEV void coax_am_matmul_qk_bf16_impl(int64_t rows, int64_t cols, int64_t to
         int64_t sb_idx = (r0 + r) * n_sb + sb;
         const device uint16_t *wu16 = w.data + sb_idx * sb_u16;
         const device uint8_t *wb = (const device uint8_t *)wu16;
-        if constexpr (!IS_Q6) {
+        if (!IS_Q6) {
           float df = float(as_type<half>(wu16[0]));
           float dmf = float(as_type<half>(wu16[1]));
           int hi = s16 >> 3;
@@ -11276,6 +11384,7 @@ COAX_DEV void coax_am_matmul_qk_bf16_impl(int64_t rows, int64_t cols, int64_t to
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#if __METAL_VERSION__ >= 400
     auto Xk0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + t0 * cols + k0), dextents<int32_t, 2>(64, nt0), array<int32_t, 2>({1, c}));
     op.run(Xk0, W0, ct0);
     if constexpr (TM >= 128) {
@@ -11294,8 +11403,12 @@ COAX_DEV void coax_am_matmul_qk_bf16_impl(int64_t rows, int64_t cols, int64_t to
         op.run(Xk3, W0, ct3);
       }
     }
+#else
+    coax_am_tg_chunk_m31<TN, SG, bfloat>(xdata, W_tg, out.data, rows, cols, r0, t0, nt, nr, k0, tid);
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+#if __METAL_VERSION__ >= 400
   ct0.store(C0);
   if constexpr (TM >= 128) {
     if (nt1 > 0) {
@@ -11313,6 +11426,7 @@ COAX_DEV void coax_am_matmul_qk_bf16_impl(int64_t rows, int64_t cols, int64_t to
       ct3.store(C3);
     }
   }
+#endif
 }
 template <int TM, int TN, int SG>
 COAX_DEV void coax_am_matmul_q4k_bf16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u16 w, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
@@ -11322,7 +11436,149 @@ template <int TM, int TN, int SG>
 COAX_DEV void coax_am_matmul_q6k_bf16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u16 w, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
   coax_am_matmul_qk_bf16_impl<TM, TN, SG, true>(rows, cols, tokens, r0, t0, w, x, out, W_tg, tid, line, coax_err);
 }
+template <int TM, int TN, int SG, bool IS_Q6>
+COAX_DEV void coax_am_matmul_qs4_bf16_impl(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 w, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
+  int64_t n_sb = cols >> 8;
+  int64_t n_rg4 = (rows + 3) >> 2;
+  constexpr int64_t tile_u32 = IS_Q6 ? 212 : 148;
+  if (coax_am_dims_bad(rows, cols, tokens) || cols < 256 || (cols & 255) != 0 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens ||
+      w.count < n_rg4 * n_sb * tile_u32 || x.count < tokens * cols || out.count < tokens * rows) {
+    coax_trap_(line, coax_err);
+    return;
+  }
+  const device bfloat *xdata = (const device bfloat *)x.data;
+  int c = (int)cols, nt = (int)min((int64_t)TM, tokens - t0), nr = (int)min((int64_t)TN, rows - r0);
+#if __METAL_VERSION__ >= 400
+  using namespace mpp::tensor_ops;
+  constexpr int SUB_M = (TM == 128 || TM == 256) ? 64 : TM;
+  int nt0 = min(SUB_M, nt);
+  int nt1 = (TM >= 128 && nt > 64) ? min(64, nt - 64) : 0;
+  int nt2 = (TM == 256 && nt > 128) ? min(64, nt - 128) : 0;
+  int nt3 = (TM == 256 && nt > 192) ? min(64, nt - 192) : 0;
+  auto X0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + t0 * cols), dextents<int32_t, 2>(64, nt0), array<int32_t, 2>({1, c}));
+  auto W0 = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(W_tg, dextents<int32_t, 2>(64, nr), array<int32_t, 2>({1, 64}));
+  auto C0 = tensor<device float, dextents<int32_t, 2>, tensor_inline>(out.data + t0 * rows + r0, dextents<int32_t, 2>(nr, nt0), array<int32_t, 2>({1, (int)rows}));
+  constexpr auto d = matmul2d_descriptor(SUB_M, TN, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d, execution_simdgroups<SG>> op;
+  auto ct0 = op.template get_destination_cooperative_tensor<decltype(X0), decltype(W0), float>();
+  auto ct1 = op.template get_destination_cooperative_tensor<decltype(X0), decltype(W0), float>();
+  auto ct2 = op.template get_destination_cooperative_tensor<decltype(X0), decltype(W0), float>();
+  auto ct3 = op.template get_destination_cooperative_tensor<decltype(X0), decltype(W0), float>();
+  for (int i = 0; i < ct0.get_capacity(); i++) {
+    ct0[i] = 0.0f;
+    if constexpr (TM >= 128) ct1[i] = 0.0f;
+    if constexpr (TM == 256) { ct2[i] = 0.0f; ct3[i] = 0.0f; }
+  }
+#endif
+  const uint32_t nthreads = (uint32_t)(SG * 32);
+  const uint32_t total_lanes = (uint32_t)(TN * 8);
+  for (int k0 = 0; k0 < c; k0 += 64) {
+    int sb = k0 >> 8;
+    int sub64 = (k0 >> 6) & 3;
+    for (uint32_t u = tid; u < total_lanes; u += nthreads) {
+      int r = (int)(u >> 3);
+      int dlane = (int)(u & 7u);
+      threadgroup bfloat *dst = W_tg + r * 64 + (dlane << 3);
+      if (r < nr) {
+        int64_t gr = r0 + r;
+        int64_t rg4 = gr >> 2;
+        int dr = (int)(gr & 3);
+        int lane = (sub64 << 3) + dlane;
+        const device uint32_t *tp = w.data + (rg4 * n_sb + sb) * tile_u32;
+        uint32_t rsh = (uint32_t)(dr * 8);
+        if (!IS_Q6) {
+          half2 dmp = as_type<half2>(tp[144 + dr]);
+          float df = float(dmp.x), dmf = float(dmp.y);
+          int sub8 = lane >> 2;
+          uint32_t sc = (tp[128 + sub8] >> rsh) & 255u;
+          uint32_t mn = (tp[136 + sub8] >> rsh) & 255u;
+          float s_val = df * float(sc);
+          float m_val = dmf * float(mn);
+          uint32_t qw = tp[lane * 4 + dr];
+          float4 q03 = float4(float(qw & 15u), float((qw >> 8u) & 15u), float((qw >> 16u) & 15u), float((qw >> 24u) & 15u));
+          float4 q47 = float4(float((qw >> 4u) & 15u), float((qw >> 12u) & 15u), float((qw >> 20u) & 15u), float(qw >> 28u));
+          *(threadgroup bfloat4 *)(dst + 0) = bfloat4(q03 * s_val - m_val);
+          *(threadgroup bfloat4 *)(dst + 4) = bfloat4(q47 * s_val - m_val);
+        } else {
+          float df = as_type<float>(tp[208 + dr]);
+          int8_t sc_i8 = (int8_t)((tp[192 + (lane >> 1)] >> rsh) & 255u);
+          float dsc = df * float(sc_i8);
+          uint32_t ql = tp[lane * 4 + dr];
+          uint32_t hp = tp[128 + lane * 2 + (dr >> 1)];
+          uint32_t qh = ((dr & 1) != 0) ? (hp >> 16u) : (hp & 0xffffu);
+          float4 q03 = float4(
+            float((ql & 15u) | ((qh & 3u) << 4u)) - 32.0f,
+            float(((ql >> 4u) & 15u) | (((qh >> 2u) & 3u) << 4u)) - 32.0f,
+            float(((ql >> 8u) & 15u) | (((qh >> 4u) & 3u) << 4u)) - 32.0f,
+            float(((ql >> 12u) & 15u) | (((qh >> 6u) & 3u) << 4u)) - 32.0f);
+          float4 q47 = float4(
+            float(((ql >> 16u) & 15u) | (((qh >> 8u) & 3u) << 4u)) - 32.0f,
+            float(((ql >> 20u) & 15u) | (((qh >> 10u) & 3u) << 4u)) - 32.0f,
+            float(((ql >> 24u) & 15u) | (((qh >> 12u) & 3u) << 4u)) - 32.0f,
+            float(((ql >> 28u) & 15u) | (((qh >> 14u) & 3u) << 4u)) - 32.0f);
+          *(threadgroup bfloat4 *)(dst + 0) = bfloat4(q03 * dsc);
+          *(threadgroup bfloat4 *)(dst + 4) = bfloat4(q47 * dsc);
+        }
+      } else {
+        *(threadgroup bfloat4 *)(dst + 0) = bfloat4(bfloat(0.0f));
+        *(threadgroup bfloat4 *)(dst + 4) = bfloat4(bfloat(0.0f));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#if __METAL_VERSION__ >= 400
+    auto Xk0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + t0 * cols + k0), dextents<int32_t, 2>(64, nt0), array<int32_t, 2>({1, c}));
+    op.run(Xk0, W0, ct0);
+    if constexpr (TM >= 128) {
+      if (nt1 > 0) {
+        auto Xk1 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + (t0 + 64) * cols + k0), dextents<int32_t, 2>(64, nt1), array<int32_t, 2>({1, c}));
+        op.run(Xk1, W0, ct1);
+      }
+    }
+    if constexpr (TM == 256) {
+      if (nt2 > 0) {
+        auto Xk2 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + (t0 + 128) * cols + k0), dextents<int32_t, 2>(64, nt2), array<int32_t, 2>({1, c}));
+        op.run(Xk2, W0, ct2);
+      }
+      if (nt3 > 0) {
+        auto Xk3 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + (t0 + 192) * cols + k0), dextents<int32_t, 2>(64, nt3), array<int32_t, 2>({1, c}));
+        op.run(Xk3, W0, ct3);
+      }
+    }
+#else
+    coax_am_tg_chunk_m31<TN, SG, bfloat>(xdata, W_tg, out.data, rows, cols, r0, t0, nt, nr, k0, tid);
+#endif
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#if __METAL_VERSION__ >= 400
+  ct0.store(C0);
+  if constexpr (TM >= 128) {
+    if (nt1 > 0) {
+      auto C1 = tensor<device float, dextents<int32_t, 2>, tensor_inline>(out.data + (t0 + 64) * rows + r0, dextents<int32_t, 2>(nr, nt1), array<int32_t, 2>({1, (int)rows}));
+      ct1.store(C1);
+    }
+  }
+  if constexpr (TM == 256) {
+    if (nt2 > 0) {
+      auto C2 = tensor<device float, dextents<int32_t, 2>, tensor_inline>(out.data + (t0 + 128) * rows + r0, dextents<int32_t, 2>(nr, nt2), array<int32_t, 2>({1, (int)rows}));
+      ct2.store(C2);
+    }
+    if (nt3 > 0) {
+      auto C3 = tensor<device float, dextents<int32_t, 2>, tensor_inline>(out.data + (t0 + 192) * rows + r0, dextents<int32_t, 2>(nr, nt3), array<int32_t, 2>({1, (int)rows}));
+      ct3.store(C3);
+    }
+  }
+#endif
+}
+template <int TM, int TN, int SG>
+COAX_DEV void coax_am_matmul_q4s4_bf16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 w, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
+  coax_am_matmul_qs4_bf16_impl<TM, TN, SG, false>(rows, cols, tokens, r0, t0, w, x, out, W_tg, tid, line, coax_err);
+}
+template <int TM, int TN, int SG>
+COAX_DEV void coax_am_matmul_q6s4_bf16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 w, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
+  coax_am_matmul_qs4_bf16_impl<TM, TN, SG, true>(rows, cols, tokens, r0, t0, w, x, out, W_tg, tid, line, coax_err);
+}
 COAX_DEV void coax_am_flash_attn_m4(int64_t item, uint32_t dims0, uint32_t dims1, uint32_t kv_info, int64_t pos0, int64_t n_tok, int64_t k_start, coax_v_f32 q, coax_v_f32 r, coax_v_f32 rel_bias, coax_v_f32 sinks, coax_v_u16 k_cache, coax_v_u16 v_cache, coax_v_f32 gate, coax_v_f32 out, uint32_t tid, threadgroup float *tg, int32_t line, COAX_ERR) {
+#if __METAL_VERSION__ >= 400
   using namespace mpp::tensor_ops;
   int n_head = (int)(dims0 & 255u);
   int n_head_kv = (int)((dims0 >> 8u) & 255u);
@@ -11561,6 +11817,11 @@ COAX_DEV void coax_am_flash_attn_m4(int64_t item, uint32_t dims0, uint32_t dims1
     float4 gv = *(const device float4 *)(gate.data + oidx);
     *(device float4 *)(out.data + oidx) = (ov * ig) / (float4(1.0f) + exp(-gv));
   }
+#else
+  (void)item; (void)dims0; (void)dims1; (void)kv_info; (void)pos0; (void)n_tok; (void)k_start;
+  (void)q; (void)r; (void)rel_bias; (void)sinks; (void)k_cache; (void)v_cache; (void)gate; (void)out; (void)tid; (void)tg;
+  coax_trap_(line, coax_err);
+#endif
 }
 COAX_DEV void coax_am_situ_batch_bf16(int64_t row, int64_t n_ff, float beta, float lb, coax_v_f32 gu_out, coax_v_u16 hid, uint32_t tid, int32_t line, COAX_ERR) {
   int64_t base = row * 2 * n_ff, hbase = row * n_ff;
@@ -11958,9 +12219,14 @@ COAX_DEV uint64_t coax_sub_wrap_u64(uint64_t a,uint64_t b){return (uint64_t)(a-b
 COAX_DEV uint64_t coax_mul_wrap_u64(uint64_t a,uint64_t b){return (uint64_t)(a*b);}
 COAX_DEV uint64_t coax_rotl_u64(uint64_t a,uint64_t b){uint k=(uint)(b&63u);return (uint64_t)((a<<k)|(a>>((64u-k)&63u)));}
 COAX_DEV uint64_t coax_rotr_u64(uint64_t a,uint64_t b){uint k=(uint)(b&63u);return (uint64_t)((a>>k)|(a<<((64u-k)&63u)));}
+COAX_DEV int32_t coax_am_dot_s8x4(uint32_t a, uint32_t b, int32_t acc) {
+  char4 ca = as_type<char4>(a);
+  char4 cb = as_type<char4>(b);
+  short4 p = short4(ca) * short4(cb);
+  return int(uint(acc) + uint(int(p.x) + int(p.y) + int(p.z) + int(p.w)));
+}
 COAX_DEV int32_t coax_cu_dp4a(uint32_t a, uint32_t b, int32_t acc) {
-  char4 va = as_type<char4>(a), vb = as_type<char4>(b);
-  return acc + (int32_t)va.x * (int32_t)vb.x + (int32_t)va.y * (int32_t)vb.y + (int32_t)va.z * (int32_t)vb.z + (int32_t)va.w * (int32_t)vb.w;
+  return coax_am_dot_s8x4(a, b, acc);
 }
 template <typename P1, typename P2>
 COAX_DEV void coax_cu_f16_pair_to_f32(uint32_t h2, P1 lo, P2 hi) {

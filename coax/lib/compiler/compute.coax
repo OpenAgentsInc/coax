@@ -384,14 +384,14 @@ CU_apple_primitive :: (kind:u32,metal:bool,shared_code:bool,threads:int,acc:int,
 }
 // The tile of am_matmul_bf16: tm tokens by tn rows, constants the Metal 4
 // matrix descriptor accepts here.
-#forall "tensor-op tiles are 16, 32 or 64 tokens by 32, 64 or 128 rows" tm:0..<130, tn:0..<130, constant:bool {
+#forall "tensor-op tiles are 8, 16, 32 or 64 tokens by 32, 64 or 128 rows" tm:0..<130, tn:0..<130, constant:bool {
  expected:u32=41;
- if constant && (tm==16 || tm==32 || tm==64) && (tn==32 || tn==64 || tn==128) {expected=0;}
+ if constant && (tm==8 || tm==16 || tm==32 || tm==64) && (tn==32 || tn==64 || tn==128) {expected=0;}
  #assert CU_apple_tile(tm,tn,constant)==expected;
 }
 CU_apple_tile :: (tm:int,tn:int,constant:bool)->u32 #export_c #effects(all) {
  if !constant {return 41;}
- if tm!=16 && tm!=32 && tm!=64 {return 41;}
+ if tm!=8 && tm!=16 && tm!=32 && tm!=64 {return 41;}
  if tn!=32 && tn!=64 && tn!=128 {return 41;}
  return 0;
 }

@@ -260,6 +260,54 @@ qk_proj :: (item:int,rows:int,cols:int,tokens:int,wq4:[]u16,wq6:[]u16,x:[]u16,sr
                 p=Path(d)/'qk.metal';p.write_text(out)
                 c=subprocess.run(['xcrun','-sdk','macosx','metal','-std=metal4.0','-fno-fast-math','-Werror','-c',str(p),'-o',str(Path(d)/'qk.air')],capture_output=True,text=True)
                 self.assertEqual(c.returncode,0,c.stderr)
+    def test_phase6_dot_s8x4_simd_xor_tm8_and_qs4_matmul(self):
+        src='#load "'+APPLE+'";\n'+'''
+p6_k :: (item:int,rows:int,cols:int,tokens:int,wbf:[]u32,ws4:[]u32,ws6:[]u32,xf:[]f32,xb:[]u16,qa:[]u32,qb:[]u32,out:[]f32) #export_c #effects(all) {
+    tg:[2048]u16=---;
+    am_matmul_bf16(128,8,32,rows,cols,tokens,item*32,0,wbf,xf,out);
+    am_matmul_q4s4_bf16(128,8,32,rows,cols,tokens,item*32,0,ws4,xb,out,tg[..]);
+    am_matmul_q6s4_bf16(128,8,32,rows,cols,tokens,item*32,0,ws6,xb,out,tg[..]);
+    for thread:0..<128 {
+        q:[4]u32;
+        idx:=item*2+thread;
+        am_load_u32x4(ws4,idx,q[..]);
+        acc:=am_dot_s8x4(qa[idx],qb[idx],cast,trunc(s32)q[0]);
+        acc=am_simd_xor_s32(acc,1);
+        vf:=am_simd_xor_f32(f32(acc)+f32(ws6[idx]&15),2);
+        out[idx]+=vf;
+    }
+}
+'''
+        r=self.run_metal(src,'--release');self.assertEqual(r.returncode,0,r.stderr)
+        out=r.stdout
+        self.assertIn('coax_am_matmul<8, 32, 4>(',out)
+        self.assertIn('coax_am_matmul_q4s4_bf16<8, 32, 4>(',out)
+        self.assertIn('coax_am_matmul_q6s4_bf16<8, 32, 4>(',out)
+        self.assertIn('coax_am_dot_s8x4(',out)
+        self.assertIn('simd_shuffle_xor(',out)
+        self.assertNotIn('coax_p_am_',out)
+        p6at=out.rindex('static inline void coax_k_p6_k_n32(')
+        n32_body=out[p6at:out.index('\n}\n',p6at)]
+        self.assertIn('uint32_t l_idx = ',n32_body)
+        self.assertIn('coax_index32(',n32_body)
+        self.assertIn('coax_elem32_v_f32(l_out, ',n32_body)
+        self.assertIn('device const uint32_t * __restrict__ coax_ro_l_ws4 = l_ws4.data;',n32_body)
+        self.assertIn('device const uint32_t * __restrict__ coax_ro_l_ws6 = l_ws6.data;',n32_body)
+        self.assertIn('device const uint32_t * __restrict__ coax_ro_l_qa = l_qa.data;',n32_body)
+        if metal_toolchain():
+            with tempfile.TemporaryDirectory() as d:
+                p=Path(d)/'p6.metal';p.write_text(out)
+                for std in ('metal4.0','metal3.1'):
+                    cs=subprocess.run(['xcrun','-sdk','macosx','metal','-std='+std,'-fsyntax-only',str(p)],capture_output=True,text=True)
+                    self.assertEqual(cs.returncode,0,cs.stderr)
+                    cc=subprocess.run(['xcrun','-sdk','macosx','metal','-std='+std,'-fno-fast-math','-Werror','-c',str(p),'-o',str(Path(d)/(std+'.air'))],capture_output=True,text=True)
+                    self.assertEqual(cc.returncode,0,cc.stderr)
+                ir=subprocess.run(['xcrun','-sdk','macosx','metal','-std=metal4.0','-S','-emit-llvm',str(p),'-o','-'],capture_output=True,text=True)
+                self.assertEqual(ir.returncode,0,ir.stderr)
+                self.assertNotIn('sdiv i64',ir.stdout)
+                self.assertNotIn('udiv i64',ir.stdout)
+                self.assertNotIn('srem i64',ir.stdout)
+                self.assertNotIn('urem i64',ir.stdout)
     def test_generated_metal_compiles(self):
         if not metal_toolchain():self.skipTest('no Metal toolchain')
         for source,flags,std in ((KERNEL,[],'metal3.1'),(KERNEL,['--release'],'metal3.1'),(WARP,['--release'],'metal3.1'),(GROUP,[],'metal3.1'),

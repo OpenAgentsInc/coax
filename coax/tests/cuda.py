@@ -158,9 +158,19 @@ class Cuda(unittest.TestCase):
         self.assertGreaterEqual(out.count('__syncthreads();'),5)  # zeroing, then both sides of each thread loop
         self.assertIn('if (blockDim.x != 128u) __trap();\n  int64_t coax_item = (int64_t)blockIdx.x;',out)
     def test_apple_matrix_primitives_are_refused(self):
-        r=self.run_cuda('#load "'+APPLE+'";\nk :: (item:int,w:[]u32,x:[]f32,out:[]f32) #export_c #effects(all) {am_matmul_bf16(128,16,64,64,32,16,0,0,w,x,out);}')
-        self.assertNotEqual(r.returncode,0)
-        self.assertIn('an Apple matrix primitive in a CUDA kernel is outside the CUDA compute subset',r.stderr)
+        cases=[
+            '#load "'+APPLE+'";\nk :: (item:int,w:[]u32,x:[]f32,out:[]f32) #export_c #effects(all) {am_matmul_bf16(128,16,64,64,32,16,0,0,w,x,out);}',
+            '#load "'+APPLE+'";\nk :: (item:int,w:[]u32,x:[]u16,out:[]f32) #export_c #effects(all) {tg:[2048]u16=---;am_matmul_q4s4_bf16(128,8,32,64,256,8,0,0,w,x,out,tg[..]);}',
+            '#load "'+APPLE+'";\nk :: (item:int,w:[]u32,x:[]u16,out:[]f32) #export_c #effects(all) {tg:[2048]u16=---;am_matmul_q6s4_bf16(128,8,32,64,256,8,0,0,w,x,out,tg[..]);}',
+            '#load "'+APPLE+'";\nk :: (item:int,a:[]u32,b:[]u32,out:[]s32) #export_c #effects(all) {out[item]=am_dot_s8x4(a[item],b[item],0);}',
+            '#load "'+APPLE+'";\nk :: (item:int,out:[]f32) #export_c #effects(all) {for lane:0..<32 {out[lane]=am_simd_xor_f32(1.0f32,1);}}',
+            '#load "'+APPLE+'";\nk :: (item:int,out:[]s32) #export_c #effects(all) {for lane:0..<32 {out[lane]=am_simd_xor_s32(3,1);}}',
+            '#load "'+APPLE+'";\nk :: (item:int,src:[]u32,out:[]u32) #export_c #effects(all) {q:[4]u32;am_load_u32x4(src,item,q[..]);out[item]=q[0];}',
+        ]
+        for src in cases:
+            r=self.run_cuda(src)
+            self.assertNotEqual(r.returncode,0,src)
+            self.assertIn('an Apple matrix primitive in a CUDA kernel is outside the CUDA compute subset',r.stderr)
     def test_warp_kernels_keep_per_lane_values_and_emit_one_mma(self):
         r=self.run_cuda(WARP,'--release');self.assertEqual(r.returncode,0,r.stderr)
         out=r.stdout
