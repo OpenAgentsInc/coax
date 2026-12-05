@@ -1038,7 +1038,7 @@ COAX_DEV bool coax_iv_sub(coax_iv a, coax_iv b, coax_iv *r) {
 }
 COAX_DEV bool coax_iv_mul1(int64_t a, int64_t b, int64_t *out) {
   int64_t r = (int64_t)((uint64_t)a * (uint64_t)b);
-  if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN) || (a != 0 && r / a != b)) return false;
+  if (__mul64hi(a, b) != (r >> 63)) return false;
   *out = r; return true;
 }
 COAX_DEV bool coax_iv_mul(coax_iv a, coax_iv b, coax_iv *r) {
@@ -12136,7 +12136,7 @@ COAX_DEV bool coax_iv_sub(coax_iv a, coax_iv b, thread coax_iv *r) {
 }
 COAX_DEV bool coax_iv_mul1(int64_t a, int64_t b, thread int64_t *out) {
   int64_t r = (int64_t)((uint64_t)a * (uint64_t)b);
-  if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN) || (a != 0 && r / a != b)) return false;
+  if (mulhi(a, b) != (r >> 63)) return false;
   *out = r; return true;
 }
 COAX_DEV bool coax_iv_mul(coax_iv a, coax_iv b, thread coax_iv *r) {
