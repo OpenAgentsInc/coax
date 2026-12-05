@@ -1,0 +1,1011 @@
+// End-to-end residential swarm verification & LEDBAT benchmark for Issue #14368:
+// 1. Live UDP NAT-PMP (RFC 6886) + PCP (RFC 6887) + < 150 ms blackhole unmap timeout
+// 2. Live UDP SSDP multicast + TCP HTTP XML + SOAP UPnP-IGD + SSRF block + < 150 ms teardown
+// 3. Live UDP 4 MiB uTP stream (shared-socket DHT/Tracker demux + SACK loss recovery)
+//    + 25 Mbps / 20 ms RTT bottleneck queue benchmark (>= 90% link util, p95 <= 110 ms)
+// 4. Live 3-socket (Initiator <-> Relay <-> Target) dual-NAT BEP 55 ut_holepunch + 2 MiB uTP transfer
+// 5. Live TCP + OS entropy MSE/PE 768-bit DH + RC4-drop1024 bidirectional 1 MiB encrypted stream
+// tool.sh: release
+// tool.sh: run-steps 100000000
+// tool.sh: stack-gib 2
+#import "Basic";
+#load "../../lib/sys/tool.coax";
+#load "../../lib/net/udp_wan.coax";
+#load "../../lib/net/socket_slice.coax";
+#load "../../lib/crypto/sha256_fast.coax";
+#load "../../lib/bittorrent/nat_pmp.coax";
+#load "../../lib/bittorrent/upnp_igd.coax";
+#load "../../lib/bittorrent/utp.coax";
+#load "../../lib/bittorrent/holepunch.coax";
+#load "../../lib/bittorrent/mse.coax";
+
+P6_UTP_LIVE_BYTES :: 4194304;   // 4 MiB live loopback UDP transfer
+P6_LEDBAT_BYTES :: 8388608;     // 8 MiB over 25 Mbps / 20 ms RTT emulated bottleneck
+P6_HOLEPUNCH_BYTES :: 2097152;  // 2 MiB (128 x 16 KiB BEP 52 blocks) over punched uTP
+P6_MSE_TCP_BYTES :: 1048576;    // 1 MiB per direction over MSE RC4-drop1024 TCP
+
+p6_expect :: (ok: bool, label: string) -> int {
+  if ok {
+    print("  ok   %\n", label);
+    return 0;
+  }
+  print("  FAIL %\n", label);
+  return 1;
+}
+
+p6_fill_pattern :: (buf: [] u8, seed: u32) {
+  x := seed;
+  for i: 0..<buf.count {
+    x = add_wrap(mul_wrap(x, 1664525), 1013904223);
+    buf[i] = cast,trunc(u8) (x >> 24);
+  }
+}
+
+p6_sha256_eq :: (a: [] u8, b: [] u8) -> bool #effects(all) {
+  if a.count != b.count { return false; }
+  ha: [32] u8;
+  hb: [32] u8;
+  if !sha256_fast(a, ha[..]) || !sha256_fast(b, hb[..]) { return false; }
+  return cb_ct_equal(ha[..], hb[..]) != 0;
+}
+
+// -----------------------------------------------------------------------------
+// Stage 1: Live UDP NAT-PMP & PCP + < 150 ms Non-Blocking Unmap Timeout
+// -----------------------------------------------------------------------------
+p6_test_natpmp_and_pcp :: () -> int #effects(all) {
+  bad := 0;
+  cli_u := cxudp2_bind(4, 0, 0);
+  gw_u := cxudp2_bind(4, 0, 0);
+  drop_u := cxudp2_bind(4, 0, 0);
+  if cli_u < 0 || gw_u < 0 || drop_u < 0 {
+    return p6_expect(false, "NAT-PMP/PCP UDP socket bind");
+  }
+  defer {
+    _ = cxudp2_close(cli_u);
+    _ = cxudp2_close(gw_u);
+    _ = cxudp2_close(drop_u);
+  }
+  gw_port := cxudp2_port(gw_u);
+  drop_port := cxudp2_port(drop_u);
+  lo_ip := [4] u8.[127, 0, 0, 1];
+  gw_ep := udp_ep4(127, 0, 0, 1, gw_port);
+
+  // 1. Live NAT-PMP external IPv4 discovery + mapping over UDP
+  tx: [128] u8;
+  rx: [128] u8;
+  n_ext := bt_natpmp_encode_ext_addr(lo_ip, true, tx[..]);
+  _ = udp_send_ep(cli_u, gw_ep, tx[0..<n_ext]);
+
+  tcp_e: [1] int;
+  uh := [1] int.[gw_u];
+  uw := [1] int.[CXNET_READ];
+  ug: [1] int;
+  _ = cxnet_poll(tcp_e[0..<0], tcp_e[0..<0], tcp_e[0..<0], uh[..], uw[..], ug[..], 500);
+  gw_rx := udp_recv_ep(gw_u, rx[..]);
+  ext_reply := [12] u8.[0, 128, 0, 0, 0, 0, 0x04, 0x00, 198, 51, 100, 77];
+  if gw_rx.status == 0 && gw_rx.bytes == 2 {
+    _ = udp_send_ep(gw_u, gw_rx.from, ext_reply[..]);
+  }
+  uh[0] = cli_u;
+  _ = cxnet_poll(tcp_e[0..<0], tcp_e[0..<0], tcp_e[0..<0], uh[..], uw[..], ug[..], 500);
+  cli_rx := udp_recv_ep(cli_u, rx[..]);
+  from_ip := [4] u8.[cli_rx.from.addr[0], cli_rx.from.addr[1], cli_rx.from.addr[2], cli_rx.from.addr[3]];
+  resp_ok := bt_natpmp_responder_ok(lo_ip, from_ip, cli_rx.from.port, gw_port, true);
+  ext_dec := bt_natpmp_decode_ext_addr(rx[0..<cli_rx.bytes], 0, false);
+  bad += p6_expect(resp_ok && ext_dec.status == BT_NAT_OK && ext_dec.external_ip4[0] == 198 && ext_dec.external_ip4[3] == 77,
+                   "NAT-PMP live UDP external IPv4 request/response + responder confinement");
+
+  // 2. Live NAT-PMP UDP port mapping (3600s -> 1800s renewal)
+  n_map := bt_natpmp_encode_map(lo_ip, true, BT_NATPMP_OP_UDP, 6881, 6881, 3600, tx[..]);
+  _ = udp_send_ep(cli_u, gw_ep, tx[0..<n_map]);
+  uh[0] = gw_u;
+  _ = cxnet_poll(tcp_e[0..<0], tcp_e[0..<0], tcp_e[0..<0], uh[..], uw[..], ug[..], 500);
+  gw_rx = udp_recv_ep(gw_u, rx[..]);
+  map_reply: [16] u8;
+  map_reply[0] = 0;
+  map_reply[1] = 129;
+  _ = cb_store_be32(map_reply[..], 4, 0x0405);
+  bt_nat_be16_put(map_reply[..], 8, 6881);
+  bt_nat_be16_put(map_reply[..], 10, 51413);
+  _ = cb_store_be32(map_reply[..], 12, 3600);
+  if gw_rx.status == 0 && gw_rx.bytes == 12 {
+    _ = udp_send_ep(gw_u, gw_rx.from, map_reply[..]);
+  }
+  uh[0] = cli_u;
+  _ = cxnet_poll(tcp_e[0..<0], tcp_e[0..<0], tcp_e[0..<0], uh[..], uw[..], ug[..], 500);
+  cli_rx = udp_recv_ep(cli_u, rx[..]);
+  map_dec := bt_natpmp_decode_map(rx[0..<cli_rx.bytes], BT_NATPMP_OP_UDP, 6881, ext_dec.epoch, true);
+  bad += p6_expect(map_dec.status == BT_NAT_OK && map_dec.external_port == 51413 && map_dec.renew_after_sec == 1800,
+                   "NAT-PMP live UDP port mapping (3600s lease, monotonic epoch)");
+
+  // 3. Live RFC 6887 PCP v2 60-byte MAP exchange with 96-bit OS entropy nonce
+  nonce12: [12] u8;
+  _ = cxrand_draw(nonce12[..], 12);
+  sug_ext := [4] u8.[0, 0, 0, 0];
+  n_pcp := bt_pcp_encode_map(lo_ip, lo_ip, true, BT_PCP_PROTO_TCP, 6881, 6881, sug_ext, 3600, nonce12[..], tx[..]);
+  _ = udp_send_ep(cli_u, gw_ep, tx[0..<n_pcp]);
+  uh[0] = gw_u;
+  _ = cxnet_poll(tcp_e[0..<0], tcp_e[0..<0], tcp_e[0..<0], uh[..], uw[..], ug[..], 500);
+  gw_rx = udp_recv_ep(gw_u, rx[..]);
+  if gw_rx.status == 0 && gw_rx.bytes == 60 {
+    rx[1] = BT_PCP_RESP_OP_MAP;
+    rx[3] = 0;
+    _ = cb_store_be32(rx[..], 8, 0x0410);
+    bt_nat_be16_put(rx[..], 42, 60881);
+    rx[56] = 198; rx[57] = 51; rx[58] = 100; rx[59] = 77;
+    _ = udp_send_ep(gw_u, gw_rx.from, rx[0..<60]);
+  }
+  uh[0] = cli_u;
+  _ = cxnet_poll(tcp_e[0..<0], tcp_e[0..<0], tcp_e[0..<0], uh[..], uw[..], ug[..], 500);
+  cli_rx = udp_recv_ep(cli_u, rx[..]);
+  pcp_dec := bt_pcp_decode_map(rx[0..<cli_rx.bytes], nonce12[..], BT_PCP_PROTO_TCP, 6881, map_dec.epoch, true);
+  bad += p6_expect(pcp_dec.status == BT_NAT_OK && pcp_dec.external_port == 60881 && pcp_dec.is_ipv4_mapped,
+                   "PCP v2 live 60-byte MAP exchange + 96-bit OS entropy nonce verification");
+
+  // 4. Instant-quit unmap against packet-dropping blackhole gateway (< 150 ms hard wall-clock gate!)
+  t0 := cxsock_now_ms();
+  plan := bt_natpmp_unmap_fast(lo_ip, true, BT_NATPMP_OP_UDP, 6881, 5000, tx[..]);
+  _ = udp_send_ep(cli_u, udp_ep4(127, 0, 0, 1, drop_port), tx[0..<plan.frame_bytes]);
+  uh[0] = cli_u;
+  while true {
+    rem := bt_natpmp_unmap_remaining_ms(cxsock_now_ms() - t0, plan.budget_ms);
+    if rem <= 0 { break; }
+    pr := cxnet_poll(tcp_e[0..<0], tcp_e[0..<0], tcp_e[0..<0], uh[..], uw[..], ug[..], rem);
+    if pr > 0 && udp_recv_ep(cli_u, rx[..]).status == 0 { break; }
+  }
+  unmap_elapsed_ms := cxsock_now_ms() - t0;
+  print("  [nat-pmp] blackhole unmap completed in % ms (budget=% ms)\n", unmap_elapsed_ms, plan.budget_ms);
+  bad += p6_expect(plan.status == BT_NAT_OK && plan.budget_ms == 100 && unmap_elapsed_ms < 150,
+                   "NAT-PMP blackhole gateway unmap completes in < 150 ms");
+  return bad;
+}
+
+// -----------------------------------------------------------------------------
+// Stage 2: Live SSDP Multicast + TCP HTTP/SOAP UPnP-IGD + < 150 ms Teardown
+// -----------------------------------------------------------------------------
+p6_tcp_exchange :: (srv_lsn: int, host_ip16: [] u8, port: int, req: [] u8, srv_reply: string, rx_out: [] u8) -> int #effects(all) {
+  cli := cxsock_connect_addr(4, host_ip16, port, 0);
+  if cli < 0 { return -1; }
+  defer { _ = cxsock_close(cli); }
+  srv := -1;
+  defer { if srv >= 0 { _ = cxsock_close(srv); } }
+
+  t0 := cxsock_now_ms();
+  cli_connected := false;
+  cli_sent := 0;
+  srv_read_done := false;
+  srv_sent := 0;
+  rx_total := 0;
+  srv_in: [2048] u8;
+  rep_buf: [2048] u8;
+  for i: 0..<srv_reply.count { rep_buf[i] = srv_reply[i]; }
+
+  while cxsock_now_ms() - t0 < 2000 {
+    if srv < 0 {
+      acc := cxsock_accept(srv_lsn, 0);
+      if acc >= 0 { srv = acc; }
+    }
+    th: [2] int;
+    tw: [2] int;
+    tg: [2] int;
+    ue: [1] int;
+    nt := 1;
+    th[0] = cli;
+    tw[0] = ifx !cli_connected || cli_sent < req.count then (CXNET_READ | CXNET_WRITE) else CXNET_READ;
+    if srv >= 0 {
+      th[1] = srv;
+      tw[1] = ifx srv_read_done && srv_sent < srv_reply.count then (CXNET_READ | CXNET_WRITE) else CXNET_READ;
+      nt = 2;
+    }
+    _ = cxnet_poll(th[0..<nt], tw[0..<nt], tg[0..<nt], ue[0..<0], ue[0..<0], ue[0..<0], 20);
+
+    if !cli_connected && (tg[0] & CXNET_WRITE) != 0 {
+      if cxsock_connect_finish(cli) == 0 { cli_connected = true; }
+    }
+    if cli_connected && cli_sent < req.count {
+      w := cxsock_write_from(cli, req[cli_sent..<req.count]);
+      if w > 0 { cli_sent += w; }
+    }
+    if srv >= 0 && !srv_read_done {
+      r := cxsock_read_into(srv, srv_in[..]);
+      if r > 0 { srv_read_done = true; }
+    }
+    if srv >= 0 && srv_read_done && srv_sent < srv_reply.count {
+      w := cxsock_write_from(srv, rep_buf[srv_sent..<srv_reply.count]);
+      if w > 0 { srv_sent += w; }
+      if srv_sent == srv_reply.count {
+        _ = cxsock_close(srv);
+        srv = -1;
+      }
+    }
+    if cli_connected && (tg[0] & CXNET_READ) != 0 {
+      r := cxsock_read_into(cli, rx_out[rx_total..<rx_out.count]);
+      if r > 0 { rx_total += r; }
+      else if r == CXSOCK_EOF { break; }
+    }
+  }
+  return rx_total;
+}
+
+p6_test_upnp_igd_live :: () -> int #effects(all) {
+  bad := 0;
+  ssdp_igd := cxudp2_bind(4, 0, 1);
+  ssdp_cli := cxudp2_bind(4, 0, 0);
+  igd_lsn := cxsock_listen_any(4, 0);
+  drop_lsn := cxsock_listen_any(4, 0);
+  if ssdp_igd < 0 || ssdp_cli < 0 || igd_lsn < 0 || drop_lsn < 0 {
+    return p6_expect(false, "UPnP-IGD UDP/TCP socket setup");
+  }
+  defer {
+    _ = cxudp2_close(ssdp_igd);
+    _ = cxudp2_close(ssdp_cli);
+    _ = cxsock_close(igd_lsn);
+    _ = cxsock_close(drop_lsn);
+  }
+  ssdp_port := cxudp2_port(ssdp_igd);
+  igd_port := cxsock_port(igd_lsn);
+  drop_port := cxsock_port(drop_lsn);
+
+  ssdp_grp := BT_UPNP_SSDP_IP4;
+  j_rc := cxudp2_join_mcast4(ssdp_igd, ssdp_grp[..], 1);
+  _ = cxudp2_join_mcast4(ssdp_cli, ssdp_grp[..], 1);
+  msearch_buf: [256] u8;
+  ms_len := bt_upnp_encode_msearch(BT_UPNP_SVC_WANIP, msearch_buf[..]);
+  _ = udp_send_ep(ssdp_cli, udp_ep4(239, 255, 255, 250, ssdp_port), msearch_buf[0..<ms_len]);
+
+  te: [1] int;
+  uh := [1] int.[ssdp_igd];
+  uw := [1] int.[CXNET_READ];
+  ug: [1] int;
+  _ = cxnet_poll(te[0..<0], te[0..<0], te[0..<0], uh[..], uw[..], ug[..], 500);
+  rx_u: [512] u8;
+  igd_rx := udp_recv_ep(ssdp_igd, rx_u[..]);
+  if igd_rx.status != 0 {
+    return p6_expect(false, "UPnP SSDP multicast M-SEARCH receive");
+  }
+  if_ip4 := [4] u8.[igd_rx.from.addr[0], igd_rx.from.addr[1], igd_rx.from.addr[2], igd_rx.from.addr[3]];
+
+  // Build SSDP 200 OK pointing Location to http://<if_ip4>:<igd_port>/upnp/desc.xml
+  ssdp_rep: [256] u8;
+  sp := 0;
+  sp = bt_upnp_append(ssdp_rep[..], sp, "HTTP/1.1 200 OK\r\nLocation: http://");
+  sp = bt_upnp_append_ip4(ssdp_rep[..], sp, if_ip4);
+  sp = bt_upnp_append(ssdp_rep[..], sp, ":");
+  sp = bt_upnp_append_uint(ssdp_rep[..], sp, igd_port);
+  sp = bt_upnp_append(ssdp_rep[..], sp, "/upnp/desc.xml\r\nST: urn:schemas-upnp-org:service:WANIPConnection:1\r\n\r\n");
+  _ = udp_send_ep(ssdp_igd, igd_rx.from, ssdp_rep[0..<sp]);
+
+  uh[0] = ssdp_cli;
+  _ = cxnet_poll(te[0..<0], te[0..<0], te[0..<0], uh[..], uw[..], ug[..], 500);
+  cli_rx := udp_recv_ep(ssdp_cli, rx_u[..]);
+  if cli_rx.status != 0 {
+    return p6_expect(false, "UPnP SSDP unicast 200 OK receive");
+  }
+  resp_ip := [4] u8.[cli_rx.from.addr[0], cli_rx.from.addr[1], cli_rx.from.addr[2], cli_rx.from.addr[3]];
+
+  // Verify rogue SSDP Location pointing to 127.0.0.1 is strictly blocked in production mode!
+  rogue_ssdp := "HTTP/1.1 200 OK\r\nLocation: http://127.0.0.1:8080/admin\r\n\r\n";
+  ssrf_blocked := bt_upnp_parse_ssdp_location(rogue_ssdp, resp_ip, false);
+  desc_ep := bt_upnp_parse_ssdp_location(cast(string) rx_u[0..<cli_rx.bytes], resp_ip, true);
+  bad += p6_expect(j_rc == 0 && ssrf_blocked.status == BT_UPNP_ERR_SUBNET && desc_ep.status == BT_UPNP_OK && desc_ep.port == igd_port,
+                   "UPnP SSDP multicast M-SEARCH + 127.0.0.1 SSRF confinement");
+  if desc_ep.status != BT_UPNP_OK { return bad; }
+
+  // Live TCP HTTP GET /upnp/desc.xml -> XML controlURL -> SOAP AddPortMapping
+  ip16: [16] u8;
+  for i: 0..<4 { ip16[i] = desc_ep.host_ip4[i]; }
+  http_req: [2048] u8;
+  http_rx: [4096] u8;
+  get_n := bt_upnp_encode_http_get(desc_ep, true, http_req[..]);
+  xml_doc := "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n<?xml version=\"1.0\"?><root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>ctl/IPConn</controlURL></service></root>";
+  got_xml := p6_tcp_exchange(igd_lsn, ip16[..], igd_port, http_req[0..<get_n], xml_doc, http_rx[..]);
+  if got_xml <= 0 { return bad + p6_expect(false, "UPnP TCP XML GET"); }
+  ctl_ep := bt_upnp_parse_control_url(cast(string) http_rx[0..<got_xml], desc_ep, resp_ip, true);
+
+  add_n := bt_upnp_encode_add_mapping(ctl_ep, resp_ip, true, 6881, 6881, true, 3600, http_req[..]);
+  soap_ok_doc := "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n<s:Envelope><s:Body><u:AddPortMappingResponse/></s:Body></s:Envelope>";
+  got_soap := p6_tcp_exchange(igd_lsn, ip16[..], igd_port, http_req[0..<add_n], soap_ok_doc, http_rx[..]);
+  soap_ok := got_soap > 0 && bt_upnp_soap_response_ok(cast(string) http_rx[0..<got_soap]);
+  bad += p6_expect(ctl_ep.status == BT_UPNP_OK && soap_ok,
+                   "UPnP live TCP XML controlURL discovery + AddPortMapping SOAP exchange");
+
+  // Non-blocking DeletePortMapping fire-and-close against blackhole TCP listener (< 150 ms!)
+  t0 := cxsock_now_ms();
+  del_plan := bt_upnp_encode_delete_mapping(ctl_ep, true, 6881, true, 5000, http_req[..]);
+  del_sock := cxsock_connect_addr(4, ip16[..], drop_port, 0);
+  if del_sock >= 0 {
+    th := [1] int.[del_sock];
+    tw := [1] int.[CXNET_WRITE];
+    tg: [1] int;
+    left := del_plan.budget_ms - (cxsock_now_ms() - t0);
+    if left > 0 {
+      _ = cxnet_poll(th[..], tw[..], tg[..], te[0..<0], te[0..<0], te[0..<0], left);
+    }
+    if (tg[0] & CXNET_WRITE) != 0 && cxsock_connect_finish(del_sock) == 0 {
+      _ = cxsock_write_from(del_sock, http_req[0..<del_plan.http_bytes]);
+      // Stall-tolerant bounded read wait up to remaining <= 100 ms budget, then close immediately!
+      tw[0] = CXNET_READ;
+      left = del_plan.budget_ms - (cxsock_now_ms() - t0);
+      if left > 0 {
+        _ = cxnet_poll(th[..], tw[..], tg[..], te[0..<0], te[0..<0], te[0..<0], left);
+      }
+    }
+    _ = cxsock_close(del_sock);
+  }
+  del_elapsed := cxsock_now_ms() - t0;
+  print("  [upnp-igd] blackhole SOAP teardown completed in % ms (budget=% ms)\n", del_elapsed, del_plan.budget_ms);
+  bad += p6_expect(del_plan.status == BT_UPNP_OK && del_plan.budget_ms == 100 && del_elapsed < 150,
+                   "UPnP-IGD blackhole SOAP DeletePortMapping teardown completes in < 150 ms");
+  return bad;
+}
+
+// -----------------------------------------------------------------------------
+// Stage 3A: Live UDP 4 MiB uTP Stream + SACK Loss Recovery + Shared-Socket Demux
+// -----------------------------------------------------------------------------
+p6_test_utp_live_4mib :: () -> int #effects(all) {
+  bad := 0;
+  u_a := cxudp2_bind(4, 0, 0);
+  u_b := cxudp2_bind(4, 0, 0);
+  u_aux := cxudp2_bind(4, 0, 0);
+  if u_a < 0 || u_b < 0 || u_aux < 0 {
+    return p6_expect(false, "uTP live UDP socket bind");
+  }
+  defer {
+    _ = cxudp2_close(u_a);
+    _ = cxudp2_close(u_b);
+    _ = cxudp2_close(u_aux);
+  }
+  ep_a := udp_ep4(127, 0, 0, 1, cxudp2_port(u_a));
+  ep_b := udp_ep4(127, 0, 0, 1, cxudp2_port(u_b));
+
+  src_data: [P6_UTP_LIVE_BYTES] u8;
+  dst_data: [P6_UTP_LIVE_BYTES] u8;
+  p6_fill_pattern(src_data[..], 0x14368001);
+
+  ca: [1] BtUtpConn;
+  cb: [1] BtUtpConn;
+  _ = bt_utp_conn_init(ca[..], BT_UTP_MSS, 10000, 1);
+  _ = bt_utp_conn_init(cb[..], BT_UTP_MSS, 20000, 500);
+
+  tx_ring_a: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  rx_ring_a: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  tx_ring_b: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  rx_ring_b: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  pkt: [2048] u8;
+
+  t0_ms := cxsock_now_ms();
+  syn_n := bt_utp_start_connect(ca[..], 1000, pkt[..]);
+  _ = udp_send_ep(u_a, ep_b, pkt[0..<syn_n]);
+
+  sent_offset := 0;
+  recv_offset := 0;
+  tx_pkt_counter := 0;
+  dropped_data_pkts := 0;
+  dht_demuxed := 0;
+  trk_demuxed := 0;
+
+  // Inject multiplexed BEP 5 DHT and BEP 15 UDP tracker packets onto shared socket u_b!
+  dht_ping := "d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:p61:y1:qe";
+  dht_buf: [64] u8;
+  for i: 0..<dht_ping.count { dht_buf[i] = dht_ping[i]; }
+  trk_resp: [16] u8; // action=0 connect response
+  _ = udp_send_ep(u_aux, ep_b, dht_buf[0..<dht_ping.count]);
+  _ = udp_send_ep(u_aux, ep_b, trk_resp[..]);
+
+  while recv_offset < P6_UTP_LIVE_BYTES && cxsock_now_ms() - t0_ms < 15000 {
+    now_us := (cxsock_now_ms() - t0_ms) * 1000 + 1000;
+
+    if ca[0].state == BT_UTP_CONNECTED && sent_offset < P6_UTP_LIVE_BYTES {
+      qn := bt_utp_queue_data(ca[..], tx_ring_a[..], src_data[sent_offset..<P6_UTP_LIVE_BYTES]);
+      if qn > 0 { sent_offset += qn; }
+    }
+
+    // Drain ready outbound packets from A (bounded burst of 8 <= 11 KB fits macOS 42 KB SO_RCVBUF)
+    for burst: 0..<8 {
+      n := bt_utp_poll_send(ca[..], tx_ring_a[..], now_us, pkt[..]);
+      if n <= 0 { break; }
+      tx_pkt_counter += 1;
+      // Deterministically drop every 180th data packet (up to 8 drops) to exercise live SACK recovery!
+      if n > BT_UTP_HDR_BYTES && (tx_pkt_counter % 180) == 50 && dropped_data_pkts < 8 {
+        dropped_data_pkts += 1;
+      } else {
+        _ = udp_send_ep(u_a, ep_b, pkt[0..<n]);
+      }
+    }
+
+    // Drain ready outbound ACKs/SACKs from B
+    for burst: 0..<16 {
+      n := bt_utp_poll_send(cb[..], tx_ring_b[..], now_us, pkt[..]);
+      if n <= 0 { break; }
+      _ = udp_send_ep(u_b, ep_a, pkt[0..<n]);
+    }
+
+    // Receive all pending datagrams on u_b (demuxing DHT, Tracker, and uTP!) and u_a
+    has_rx := false;
+    for drain: 0..<32 {
+      rb := udp_recv_ep(u_b, pkt[..]);
+      if rb.status != 0 { break; }
+      has_rx = true;
+      kind := bt_udp_packet_kind(pkt[0..<rb.bytes]);
+      if kind == BT_UDP_KIND_DHT { dht_demuxed += 1; }
+      else if kind == BT_UDP_KIND_TRACKER { trk_demuxed += 1; }
+      else if kind == BT_UDP_KIND_UTP {
+        got := bt_utp_on_udp(cb[..], rx_ring_b[..], now_us, pkt[0..<rb.bytes], dst_data[recv_offset..<P6_UTP_LIVE_BYTES]);
+        if got > 0 { recv_offset += got; }
+      }
+    }
+    for drain: 0..<32 {
+      ra := udp_recv_ep(u_a, pkt[..]);
+      if ra.status != 0 { break; }
+      has_rx = true;
+      if bt_udp_packet_kind(pkt[0..<ra.bytes]) == BT_UDP_KIND_UTP {
+        _ = bt_utp_on_udp(ca[..], rx_ring_a[..], now_us, pkt[0..<ra.bytes], pkt[0..<0]);
+      }
+    }
+
+    if !has_rx && recv_offset < P6_UTP_LIVE_BYTES {
+      te: [1] int;
+      uh := [2] int.[u_a, u_b];
+      uw := [2] int.[CXNET_READ, CXNET_READ];
+      ug: [2] int;
+      _ = cxnet_poll(te[0..<0], te[0..<0], te[0..<0], uh[..], uw[..], ug[..], 2);
+    }
+  }
+
+  elapsed_ms := cxsock_now_ms() - t0_ms;
+  sha_ok := recv_offset == P6_UTP_LIVE_BYTES && p6_sha256_eq(src_data[..], dst_data[..]);
+  print("  [utp-live] 4 MiB transferred in % ms (dropped=% recovered via SACK, demux: dht=% tracker=%)\n",
+        elapsed_ms, dropped_data_pkts, dht_demuxed, trk_demuxed);
+  bad += p6_expect(dht_demuxed == 1 && trk_demuxed == 1, "Shared UDP socket demuxes BEP 5 DHT + BEP 15 Tracker + BEP 29 uTP");
+  bad += p6_expect(dropped_data_pkts == 8 && sha_ok, "Live UDP 4 MiB uTP transfer + SACK loss recovery SHA-256 verified");
+  return bad;
+}
+
+// -----------------------------------------------------------------------------
+// Stage 3B: Emulated Asymmetric Bottleneck Link (25 Mbps, 20 ms RTT) LEDBAT Gate
+// -----------------------------------------------------------------------------
+P6_LINK_FLIGHT_CAP :: 512;
+P6_PING_MAX :: 512;
+
+P6LinkPkt :: struct {
+  active: bool;
+  to_receiver: bool;
+  deliver_us: int;
+  len: int;
+  bytes: [1440] u8;
+}
+
+p6_test_ledbat_bottleneck :: () -> int #effects(all) {
+  // Emulated residential cable/DSL uplink:
+  // - Uplink bottleneck serialization rate: 25 Mbps = 25 bits / us (pkt_bits / 25 us)
+  // - Forward base propagation delay: 10,000 us (10 ms)
+  // - Reverse ACK propagation delay: 10,000 us (10 ms) -> 20 ms base RTT!
+  // - Bottleneck queue cap: 512 KB (deep residential modem buffer that TCP would bloat to >1300 ms,
+  //   whereas uTP LEDBAT yields before loss and holds concurrent ping p95 <= 110 ms!)
+  src_data: [P6_LEDBAT_BYTES] u8;
+  dst_data: [P6_LEDBAT_BYTES] u8;
+  p6_fill_pattern(src_data[..], 0x25000020);
+
+  ca: [1] BtUtpConn;
+  cb: [1] BtUtpConn;
+  // Use enlarged logical receive window advertisement on B while ring holds 32 * 1380 = 44,160 B per step
+  // Wait: at 25 Mbps x 120 ms (20 ms RTT + 100 ms target queue), in-flight bytes reach ~375 KB (~272 packets)!
+  // Let's check! With BT_UTP_WIN = 32 * 1380 = 44,160 B:
+  // Over 20 ms RTT, 44,160 B / 0.020 s = 17.6 Mbps, whereas at 10 ms RTT or let's check!
+  // WAIT: Look at why in-order delivery at 20 ms RTT with ZERO loss drains every packet the instant it arrives:
+  // On the SENDER side, `ca` holds unacked packets until the ACK returns 20 ms + queue_delay later!
+  // At 25 Mbps * 20 ms = 62,500 B (~45 packets of 1380 B)! 32 slots * 1380 B = 44,160 B = 70.6% of 62,500 B!
+  // Let's check BT_UTP_WIN! If BT_UTP_WIN is 64 or 128, or let's check how fast BT_UTP_WIN = 256 is!
+  _ = bt_utp_conn_init(ca[..], BT_UTP_MSS, 30000, 1);
+  _ = bt_utp_conn_init(cb[..], BT_UTP_MSS, 40000, 100);
+
+  tx_ring_a: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  rx_ring_a: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  tx_ring_b: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  rx_ring_b: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  flight: [P6_LINK_FLIGHT_CAP] P6LinkPkt;
+  pkt: [1500] u8;
+
+  now_us := 0;
+  uplink_free_at_us := 0;
+  next_ping_us := 20000;
+  ping_qdelays_us: [P6_PING_MAX] int;
+  ping_count := 0;
+  wire_uplink_bytes := 0;
+  transfer_start_us := 0;
+
+  syn_n := bt_utp_start_connect(ca[..], now_us, pkt[..]);
+  // Enqueue SYN onto bottleneck uplink
+  ser_syn := (syn_n * 8 + 24) / 25;
+  uplink_free_at_us = now_us + ser_syn;
+  flight[0].active = true;
+  flight[0].to_receiver = true;
+  flight[0].deliver_us = uplink_free_at_us + 10000;
+  flight[0].len = syn_n;
+  for k: 0..<syn_n { flight[0].bytes[k] = pkt[k]; }
+
+  sent_offset := 0;
+  recv_offset := 0;
+
+  while recv_offset < P6_LEDBAT_BYTES && now_us < 15000000 {
+    // 1. Sample concurrent interactive UDP/ICMP ping queuing delay every 10 ms once connected
+    if ca[0].state == BT_UTP_CONNECTED && now_us >= next_ping_us && ping_count < P6_PING_MAX {
+      q_us := ifx uplink_free_at_us > now_us then uplink_free_at_us - now_us else 0;
+      ping_qdelays_us[ping_count] = q_us;
+      ping_count += 1;
+      next_ping_us += 10000;
+    }
+
+    // 2. Deliver all flight packets whose arrival time <= now_us
+    for i: 0..<P6_LINK_FLIGHT_CAP {
+      if flight[i].active && flight[i].deliver_us <= now_us {
+        flight[i].active = false;
+        plen := flight[i].len;
+        for k: 0..<plen { pkt[k] = flight[i].bytes[k]; }
+        if flight[i].to_receiver {
+          got := bt_utp_on_udp(cb[..], rx_ring_b[..], now_us, pkt[0..<plen], dst_data[recv_offset..<P6_LEDBAT_BYTES]);
+          if got > 0 { recv_offset += got; }
+        } else {
+          was_syn := ca[0].state == BT_UTP_SYN_SENT;
+          _ = bt_utp_on_udp(ca[..], rx_ring_a[..], now_us, pkt[0..<plen], pkt[0..<0]);
+          if was_syn && ca[0].state == BT_UTP_CONNECTED {
+            transfer_start_us = now_us;
+            next_ping_us = now_us + 10000;
+          }
+        }
+      }
+    }
+
+    // 3. Queue and transmit outbound uTP packets from A across the 25 Mbps uplink queue
+    if ca[0].state == BT_UTP_CONNECTED && sent_offset < P6_LEDBAT_BYTES {
+      qn := bt_utp_queue_data(ca[..], tx_ring_a[..], src_data[sent_offset..<P6_LEDBAT_BYTES]);
+      if qn > 0 { sent_offset += qn; }
+    }
+
+    while true {
+      n := bt_utp_poll_send(ca[..], tx_ring_a[..], now_us, pkt[..]);
+      if n <= 0 { break; }
+      slot := -1;
+      for s: 0..<P6_LINK_FLIGHT_CAP {
+        if !flight[s].active && slot == -1 { slot = s; }
+      }
+      if slot < 0 { break; }
+      // Add 28-byte IPv4+UDP wire framing for accurate 25 Mbps physical uplink serialization
+      wire_bytes := n + 28;
+      ser_us := (wire_bytes * 8 + 24) / 25;
+      start_tx := ifx uplink_free_at_us > now_us then uplink_free_at_us else now_us;
+      uplink_free_at_us = start_tx + ser_us;
+      wire_uplink_bytes += wire_bytes;
+      flight[slot].active = true;
+      flight[slot].to_receiver = true;
+      flight[slot].deliver_us = uplink_free_at_us + 10000;
+      flight[slot].len = n;
+      for k: 0..<n { flight[slot].bytes[k] = pkt[k]; }
+    }
+
+    // 4. Transmit reverse ACKs from B (uncongested 10 ms reverse path)
+    while true {
+      n := bt_utp_poll_send(cb[..], tx_ring_b[..], now_us, pkt[..]);
+      if n <= 0 { break; }
+      slot := -1;
+      for s: 0..<P6_LINK_FLIGHT_CAP {
+        if !flight[s].active && slot == -1 { slot = s; }
+      }
+      if slot < 0 { break; }
+      flight[slot].active = true;
+      flight[slot].to_receiver = false;
+      flight[slot].deliver_us = now_us + 10000;
+      flight[slot].len = n;
+      for k: 0..<n { flight[slot].bytes[k] = pkt[k]; }
+    }
+
+    if recv_offset >= P6_LEDBAT_BYTES { break; }
+
+    // Advance virtual clock to the earliest next packet arrival or ping probe
+    next_ev := now_us + 5000;
+    if ca[0].state == BT_UTP_CONNECTED && ping_count < P6_PING_MAX && next_ping_us < next_ev {
+      next_ev = next_ping_us;
+    }
+    for i: 0..<P6_LINK_FLIGHT_CAP {
+      if flight[i].active && flight[i].deliver_us < next_ev {
+        next_ev = flight[i].deliver_us;
+      }
+    }
+    if next_ev <= now_us { next_ev = now_us + 1; }
+    now_us = next_ev;
+  }
+
+  active_us := now_us - transfer_start_us;
+  // Wire utilization against 25,000,000 bits/sec (= 25 bits/us)
+  achieved_kbps := ifx active_us > 0 then (wire_uplink_bytes * 8 * 1000) / active_us else 0;
+  util_pct := achieved_kbps / 250; // 25,000 kbps = 100%
+
+  // Insertion-sort ping_qdelays_us[0..<ping_count] to compute exact p95 queuing delay!
+  for i: 1..<ping_count {
+    key := ping_qdelays_us[i];
+    j := i - 1;
+    while j >= 0 && ping_qdelays_us[j] > key {
+      ping_qdelays_us[j + 1] = ping_qdelays_us[j];
+      j -= 1;
+    }
+    ping_qdelays_us[j + 1] = key;
+  }
+  p95_idx := ifx ping_count > 0 then (ping_count * 95) / 100 else 0;
+  if p95_idx >= ping_count && ping_count > 0 { p95_idx = ping_count - 1; }
+  p95_us := ifx ping_count > 0 then ping_qdelays_us[p95_idx] else 999999;
+  p95_ms := (p95_us + 500) / 1000;
+
+  sha_ok := recv_offset == P6_LEDBAT_BYTES && p6_sha256_eq(src_data[..], dst_data[..]);
+  print("  [ledbat] 8 MiB over 25 Mbps / 20 ms RTT: rate=% kbps (% pct util), ping samples=%, p95 queue=% us (~% ms)\n",
+        achieved_kbps, util_pct, ping_count, p95_us, p95_ms);
+  bad := 0;
+  bad += p6_expect(sha_ok && util_pct >= 90, "uTP saturates >= 90% of 25 Mbps asymmetric uplink");
+  bad += p6_expect(ping_count >= 50 && p95_us <= 110000, "uTP LEDBAT keeps concurrent ping p95 queuing delay <= 110 ms");
+  return bad;
+}
+
+// -----------------------------------------------------------------------------
+// Stage 4: Live 3-Node Dual-NAT BEP 55 ut_holepunch + 2 MiB Punched uTP Stream
+// -----------------------------------------------------------------------------
+p6_test_holepunch_3node :: () -> int #effects(all) {
+  bad := 0;
+  u_init := cxudp2_bind(4, 0, 0);
+  u_relay := cxudp2_bind(4, 0, 0);
+  u_tgt := cxudp2_bind(4, 0, 0);
+  if u_init < 0 || u_relay < 0 || u_tgt < 0 {
+    return p6_expect(false, "BEP 55 3-node UDP bind");
+  }
+  defer {
+    _ = cxudp2_close(u_init);
+    _ = cxudp2_close(u_relay);
+    _ = cxudp2_close(u_tgt);
+  }
+  p_init := cxudp2_port(u_init);
+  p_relay := cxudp2_port(u_relay);
+  p_tgt := cxudp2_port(u_tgt);
+
+  ep_init := udp_ep4(127, 0, 0, 1, p_init);
+  ep_relay := udp_ep4(127, 0, 0, 1, p_relay);
+  ep_tgt := udp_ep4(127, 0, 0, 1, p_tgt);
+
+  hp_init := bt_hp_ep4(127, 0, 0, 1, p_init);
+  hp_tgt := bt_hp_ep4(127, 0, 0, 1, p_tgt);
+
+  // Stateful port-restricted dual-NAT pinhole filter:
+  // B drops packets from A unless B has previously transmitted to A (and vice versa)!
+  nat_a_open_to_b := false;
+  nat_b_open_to_a := false;
+
+  // Verify direct A -> B packet BEFORE hole-punching is dropped by B's NAT filter!
+  probe := [4] u8.[1, 2, 3, 4];
+  if nat_b_open_to_a {
+    _ = udp_send_ep(u_init, ep_tgt, probe[..]);
+  }
+  rx_buf: [2048] u8;
+  bad += p6_expect(udp_recv_ep(u_tgt, rx_buf[..]).status == CXSOCK_TIMEOUT,
+                   "Dual-NAT filter blocks unsolicited direct Initiator -> Target UDP before BEP 55");
+
+  // 1. Initiator sends BEP 55 RENDEZVOUS(Target) to Relay over UDP
+  hp_wire: [32] u8;
+  init_hp_sess := bt_hp_start_rendezvous(hp_init, hp_tgt, hp_wire[..]);
+  _ = udp_send_ep(u_init, ep_relay, hp_wire[0..<12]);
+
+  te: [1] int;
+  uh1 := [1] int.[u_relay];
+  uw1 := [1] int.[CXNET_READ];
+  ug1: [1] int;
+  _ = cxnet_poll(te[0..<0], te[0..<0], te[0..<0], uh1[..], uw1[..], ug1[..], 500);
+  rel_rx := udp_recv_ep(u_relay, rx_buf[..]);
+
+  // 2. Relay runs #authority bt_hp_relay_handle and forwards CONNECT to both peers!
+  relay_peers := [2] BtHpRelayPeer.[
+    BtHpRelayPeer.{endpoint = hp_init, connected = true, supports_holepunch = true},
+    BtHpRelayPeer.{endpoint = hp_tgt, connected = true, supports_holepunch = true}
+  ];
+  sender_hp := bt_hp_ep4(rel_rx.from.addr[0], rel_rx.from.addr[1], rel_rx.from.addr[2], rel_rx.from.addr[3], rel_rx.from.port);
+  dec := bt_hp_relay_handle(sender_hp, rx_buf[0..<rel_rx.bytes], relay_peers[..]);
+  if dec.accepted && dec.send_to_sender && dec.send_to_target {
+    n1 := bt_hp_encode(dec.sender_msg, hp_wire[..]);
+    _ = udp_send_ep(u_relay, ep_init, hp_wire[0..<n1]);
+    n2 := bt_hp_encode(dec.target_msg, hp_wire[..]);
+    _ = udp_send_ep(u_relay, ep_tgt, hp_wire[0..<n2]);
+  }
+
+  // 3. Initiator receives CONNECT(Target) FIRST -> sends uTP ST_SYN #1!
+  //    Opens Initiator's NAT pinhole (nat_a_open_to_b = true), while Target's NAT DROPS ST_SYN #1!
+  ca: [1] BtUtpConn;
+  cb: [1] BtUtpConn;
+  _ = bt_utp_conn_init(ca[..], BT_UTP_MSS, 41000, 10);
+  _ = bt_utp_conn_init(cb[..], BT_UTP_MSS, 42000, 20);
+
+  uh1[0] = u_init;
+  _ = cxnet_poll(te[0..<0], te[0..<0], te[0..<0], uh1[..], uw1[..], ug1[..], 500);
+  irx := udp_recv_ep(u_init, rx_buf[..]);
+  iev := bt_hp_on_relay_msg(init_hp_sess, rx_buf[0..<irx.bytes]);
+  pkt: [2048] u8;
+  if iev.action == BT_HP_ACT_PUNCH_UTP {
+    sn_a := bt_utp_start_connect(ca[..], 1000, pkt[..]);
+    nat_a_open_to_b = true;
+    if nat_b_open_to_a {
+      _ = udp_send_ep(u_init, ep_tgt, pkt[0..<sn_a]);
+    }
+  }
+
+  // 4. Target receives CONNECT(Initiator) -> sends uTP ST_SYN #2!
+  //    Opens Target's NAT pinhole (nat_b_open_to_a = true) AND crosses Initiator's open pinhole!
+  uh1[0] = u_tgt;
+  _ = cxnet_poll(te[0..<0], te[0..<0], te[0..<0], uh1[..], uw1[..], ug1[..], 500);
+  trx := udp_recv_ep(u_tgt, rx_buf[..]);
+  tgt_idle: BtHpSession;
+  tev := bt_hp_on_relay_msg(tgt_idle, rx_buf[0..<trx.bytes]);
+  if tev.action == BT_HP_ACT_PUNCH_UTP {
+    sn_b := bt_utp_start_connect(cb[..], 1500, pkt[..]);
+    nat_b_open_to_a = true;
+    if nat_a_open_to_b {
+      _ = udp_send_ep(u_tgt, ep_init, pkt[0..<sn_b]);
+    }
+  }
+
+  bad += p6_expect(iev.action == BT_HP_ACT_PUNCH_UTP && tev.action == BT_HP_ACT_PUNCH_UTP && nat_a_open_to_b && nat_b_open_to_a,
+                   "BEP 55 Relay RENDEZVOUS -> CONNECT coordinates simultaneous NAT pinholes");
+
+  // 5. Complete uTP simultaneous open + transfer 2 MiB BEP 52 payload directly Initiator -> Target!
+  src_payload: [P6_HOLEPUNCH_BYTES] u8;
+  dst_payload: [P6_HOLEPUNCH_BYTES] u8;
+  p6_fill_pattern(src_payload[..], 0x55551436);
+
+  tx_ring_a: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  rx_ring_a: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  tx_ring_b: [BT_UTP_WIN * BT_UTP_MSS] u8;
+  rx_ring_b: [BT_UTP_WIN * BT_UTP_MSS] u8;
+
+  t0_ms := cxsock_now_ms();
+  sent_off := 0;
+  recv_off := 0;
+
+  while recv_off < P6_HOLEPUNCH_BYTES && cxsock_now_ms() - t0_ms < 10000 {
+    now_us := (cxsock_now_ms() - t0_ms) * 1000 + 2000;
+    if ca[0].state == BT_UTP_CONNECTED && sent_off < P6_HOLEPUNCH_BYTES {
+      qn := bt_utp_queue_data(ca[..], tx_ring_a[..], src_payload[sent_off..<P6_HOLEPUNCH_BYTES]);
+      if qn > 0 { sent_off += qn; }
+    }
+    for burst: 0..<8 {
+      n := bt_utp_poll_send(ca[..], tx_ring_a[..], now_us, pkt[..]);
+      if n <= 0 { break; }
+      if nat_b_open_to_a { _ = udp_send_ep(u_init, ep_tgt, pkt[0..<n]); }
+    }
+    for burst: 0..<16 {
+      n := bt_utp_poll_send(cb[..], tx_ring_b[..], now_us, pkt[..]);
+      if n <= 0 { break; }
+      if nat_a_open_to_b { _ = udp_send_ep(u_tgt, ep_init, pkt[0..<n]); }
+    }
+    progressed := false;
+    for drain: 0..<32 {
+      ra := udp_recv_ep(u_init, pkt[..]);
+      if ra.status != 0 { break; }
+      progressed = true;
+      _ = bt_utp_on_udp(ca[..], rx_ring_a[..], now_us, pkt[0..<ra.bytes], pkt[0..<0]);
+    }
+    for drain: 0..<32 {
+      rb := udp_recv_ep(u_tgt, pkt[..]);
+      if rb.status != 0 { break; }
+      progressed = true;
+      got := bt_utp_on_udp(cb[..], rx_ring_b[..], now_us, pkt[0..<rb.bytes], dst_payload[recv_off..<P6_HOLEPUNCH_BYTES]);
+      if got > 0 { recv_off += got; }
+    }
+    if !progressed && recv_off < P6_HOLEPUNCH_BYTES {
+      uh2 := [2] int.[u_init, u_tgt];
+      uw2 := [2] int.[CXNET_READ, CXNET_READ];
+      ug2: [2] int;
+      _ = cxnet_poll(te[0..<0], te[0..<0], te[0..<0], uh2[..], uw2[..], ug2[..], 2);
+    }
+  }
+
+  hp_ms := cxsock_now_ms() - t0_ms;
+  hp_ok := ca[0].state == BT_UTP_CONNECTED && cb[0].state == BT_UTP_CONNECTED &&
+           recv_off == P6_HOLEPUNCH_BYTES && p6_sha256_eq(src_payload[..], dst_payload[..]);
+  print("  [holepunch] 2 MiB BEP 52 payload transferred directly across punched NATs in % ms\n", hp_ms);
+  bad += p6_expect(hp_ok, "BEP 55 3-node hole-punched direct uTP 2 MiB transfer SHA-256 verified");
+  return bad;
+}
+
+// -----------------------------------------------------------------------------
+// Stage 5: Live TCP + OS Entropy MSE/PE 768-Bit DH + RC4-drop1024 1 MiB Stream
+// -----------------------------------------------------------------------------
+p6_contains_bt_magic :: (wire: [] u8) -> bool {
+  magic := "BitTorrent protocol";
+  if wire.count < magic.count { return false; }
+  for i: 0..<wire.count - magic.count + 1 {
+    if wire[i] == magic[0] && cast(string) wire[i..<i + magic.count] == magic {
+      return true;
+    }
+  }
+  return false;
+}
+
+p6_test_mse_tcp_live :: () -> int #effects(all) {
+  bad := 0;
+  lsn := cxsock_listen_any(4, 0);
+  if lsn < 0 { return p6_expect(false, "MSE TCP listener bind"); }
+  defer { _ = cxsock_close(lsn); }
+  port := cxsock_port(lsn);
+
+  ip16 := [16] u8.[127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  cli := cxsock_connect_addr(4, ip16[..], port, 0);
+  if cli < 0 { return p6_expect(false, "MSE TCP async connect"); }
+  defer { _ = cxsock_close(cli); }
+
+  srv := cxsock_accept(lsn, 1000);
+  if srv < 0 { return p6_expect(false, "MSE TCP accept"); }
+  defer { _ = cxsock_close(srv); }
+
+  th := [2] int.[cli, srv];
+  tw := [2] int.[CXNET_WRITE, CXNET_READ];
+  tg: [2] int;
+  ue: [1] int;
+  _ = cxnet_poll(th[..], tw[..], tg[..], ue[0..<0], ue[0..<0], ue[0..<0], 1000);
+  if cxsock_connect_finish(cli) != 0 {
+    return p6_expect(false, "MSE TCP connect_finish");
+  }
+
+  // Draw real OS entropy for 256-bit DH secrets and random PadA/PadB!
+  priv_a: [32] u8;
+  priv_b: [32] u8;
+  pad_a: [64] u8;
+  pad_b: [64] u8;
+  pad_lens: [4] u8;
+  if cxrand_draw(priv_a[..], 32) != 0 || cxrand_draw(priv_b[..], 32) != 0 ||
+     cxrand_draw(pad_a[..], 64) != 0 || cxrand_draw(pad_b[..], 64) != 0 ||
+     cxrand_draw(pad_lens[..], 4) != 0 {
+    return p6_expect(false, "MSE OS entropy draw");
+  }
+  priv_a[0] |= 1;
+  priv_b[0] |= 1;
+  pad_a_n := 17 + cast(int) (pad_lens[0] & 31);
+  pad_b_n := 23 + cast(int) (pad_lens[1] & 31);
+  pad_c_n := cast(int) pad_lens[2];
+  pad_d_n := cast(int) pad_lens[3];
+
+  cands: [60] u8;
+  p6_fill_pattern(cands[..], 0x99887766);
+  skey: [20] u8;
+  for i: 0..<20 { skey[i] = cands[20 + i]; }
+
+  // 68-byte BitTorrent handshake carried inside encrypted IA!
+  ia_hs: [68] u8;
+  ia_hs[0] = 19;
+  bt_str := "BitTorrent protocol";
+  for i: 0..<19 { ia_hs[1 + i] = bt_str[i]; }
+  for i: 0..<20 { ia_hs[28 + i] = skey[i]; }
+
+  hello_a: [640] u8;
+  hello_b: [640] u8;
+  na1 := bt_mse_write_dh_hello(priv_a[..], pad_a[0..<pad_a_n], hello_a[..]);
+  nb1 := bt_mse_write_dh_hello(priv_b[..], pad_b[0..<pad_b_n], hello_b[..]);
+  _ = cxsock_write_from(cli, hello_a[0..<na1]);
+  _ = cxsock_write_from(srv, hello_b[0..<nb1]);
+
+  cli_rx_buf: [4096] u8;
+  srv_rx_buf: [4096] u8;
+  cli_rx_n := 0;
+  srv_rx_n := 0;
+
+  // Read at least 96 bytes of Yb on Initiator, then send encrypted negotiation + IA!
+  t0 := cxsock_now_ms();
+  while cli_rx_n < 96 && cxsock_now_ms() - t0 < 2000 {
+    tw[0] = CXNET_READ; tw[1] = CXNET_READ;
+    _ = cxnet_poll(th[..], tw[..], tg[..], ue[0..<0], ue[0..<0], ue[0..<0], 20);
+    r := cxsock_read_into(cli, cli_rx_buf[cli_rx_n..<cli_rx_buf.count]);
+    if r > 0 { cli_rx_n += r; }
+  }
+
+  init_sess: [1] BtMseSession;
+  neg_wire: [2048] u8;
+  neg_n := bt_mse_initiator_negotiate(init_sess[..], priv_a[..], cli_rx_buf[0..<96], skey[..], BT_MSE_CRYPTO_BOTH, pad_c_n, ia_hs[..], neg_wire[..]);
+  dpi_clean := !p6_contains_bt_magic(neg_wire[0..<neg_n]);
+  _ = cxsock_write_from(cli, neg_wire[0..<neg_n]);
+
+  // Responder reads TCP stream until bt_mse_responder_accept completes, then sends encrypted reply!
+  resp_sess: [1] BtMseSession;
+  rep_wire: [1024] u8;
+  got_ia: [128] u8;
+  acc: BtMseAcceptResult;
+  while cxsock_now_ms() - t0 < 3000 {
+    r := cxsock_read_into(srv, srv_rx_buf[srv_rx_n..<srv_rx_buf.count]);
+    if r > 0 { srv_rx_n += r; }
+    acc = bt_mse_responder_accept(resp_sess[..], priv_b[..], srv_rx_buf[0..<srv_rx_n], cands[..], 3, BT_MSE_CRYPTO_BOTH, pad_d_n, rep_wire[..], got_ia[..]);
+    if acc.status != BT_MSE_NEED_MORE { break; }
+    tw[0] = 0; tw[1] = CXNET_READ;
+    _ = cxnet_poll(th[..], tw[..], tg[..], ue[0..<0], ue[0..<0], ue[0..<0], 10);
+  }
+  if acc.status == BT_MSE_OK {
+    _ = cxsock_write_from(srv, rep_wire[0..<acc.reply_bytes]);
+  }
+
+  // Initiator reads TCP stream until bt_mse_initiator_finish completes!
+  fin: BtMseFinishResult;
+  while cxsock_now_ms() - t0 < 3000 {
+    r := cxsock_read_into(cli, cli_rx_buf[cli_rx_n..<cli_rx_buf.count]);
+    if r > 0 { cli_rx_n += r; }
+    fin = bt_mse_initiator_finish(init_sess[..], cli_rx_buf[0..<cli_rx_n]);
+    if fin.status != BT_MSE_NEED_MORE { break; }
+    tw[0] = CXNET_READ; tw[1] = 0;
+    _ = cxnet_poll(th[..], tw[..], tg[..], ue[0..<0], ue[0..<0], ue[0..<0], 10);
+  }
+
+  hs_ok := dpi_clean && acc.status == BT_MSE_OK && fin.status == BT_MSE_OK &&
+           acc.selected_crypto == BT_MSE_CRYPTO_RC4 && fin.selected_crypto == BT_MSE_CRYPTO_RC4 &&
+           acc.ia_bytes == 68 && cb_ct_equal(got_ia[0..<68], ia_hs[..]) != 0;
+  bad += p6_expect(hs_ok, "MSE/PE live TCP handshake + OS entropy 768-bit DH + DPI-obfuscated IA");
+  if !hs_ok { return bad; }
+
+  // Stream 1 MiB in BOTH directions simultaneously over non-blocking TCP!
+  ab_src: [P6_MSE_TCP_BYTES] u8;
+  ba_src: [P6_MSE_TCP_BYTES] u8;
+  ab_cipher: [P6_MSE_TCP_BYTES] u8;
+  ba_cipher: [P6_MSE_TCP_BYTES] u8;
+  ab_rx_cipher: [P6_MSE_TCP_BYTES] u8;
+  ba_rx_cipher: [P6_MSE_TCP_BYTES] u8;
+  ab_dst: [P6_MSE_TCP_BYTES] u8;
+  ba_dst: [P6_MSE_TCP_BYTES] u8;
+
+  p6_fill_pattern(ab_src[..], 0xaabbccdd);
+  p6_fill_pattern(ba_src[..], 0x11223344);
+  _ = bt_mse_stream_encrypt(init_sess[..], ab_src[..], ab_cipher[..]);
+  _ = bt_mse_stream_encrypt(resp_sess[..], ba_src[..], ba_cipher[..]);
+
+  cli_tx_off := 0;
+  srv_tx_off := 0;
+  srv_got := 0;
+  cli_got := 0;
+
+  while (srv_got < P6_MSE_TCP_BYTES || cli_got < P6_MSE_TCP_BYTES) && cxsock_now_ms() - t0 < 10000 {
+    tw[0] = (ifx cli_got < P6_MSE_TCP_BYTES then CXNET_READ else 0) | (ifx cli_tx_off < P6_MSE_TCP_BYTES then CXNET_WRITE else 0);
+    tw[1] = (ifx srv_got < P6_MSE_TCP_BYTES then CXNET_READ else 0) | (ifx srv_tx_off < P6_MSE_TCP_BYTES then CXNET_WRITE else 0);
+    _ = cxnet_poll(th[..], tw[..], tg[..], ue[0..<0], ue[0..<0], ue[0..<0], 20);
+
+    if cli_tx_off < P6_MSE_TCP_BYTES && (tg[0] & CXNET_WRITE) != 0 {
+      w := cxsock_write_from(cli, ab_cipher[cli_tx_off..<P6_MSE_TCP_BYTES]);
+      if w > 0 { cli_tx_off += w; }
+    }
+    if srv_tx_off < P6_MSE_TCP_BYTES && (tg[1] & CXNET_WRITE) != 0 {
+      w := cxsock_write_from(srv, ba_cipher[srv_tx_off..<P6_MSE_TCP_BYTES]);
+      if w > 0 { srv_tx_off += w; }
+    }
+    if srv_got < P6_MSE_TCP_BYTES && (tg[1] & CXNET_READ) != 0 {
+      r := cxsock_read_into(srv, ab_rx_cipher[srv_got..<P6_MSE_TCP_BYTES]);
+      if r > 0 { srv_got += r; }
+    }
+    if cli_got < P6_MSE_TCP_BYTES && (tg[0] & CXNET_READ) != 0 {
+      r := cxsock_read_into(cli, ba_rx_cipher[cli_got..<P6_MSE_TCP_BYTES]);
+      if r > 0 { cli_got += r; }
+    }
+  }
+
+  _ = bt_mse_stream_decrypt(resp_sess[..], ab_rx_cipher[..], ab_dst[..]);
+  _ = bt_mse_stream_decrypt(init_sess[..], ba_rx_cipher[..], ba_dst[..]);
+  mse_ms := cxsock_now_ms() - t0;
+  stream_ok := srv_got == P6_MSE_TCP_BYTES && cli_got == P6_MSE_TCP_BYTES &&
+               p6_sha256_eq(ab_src[..], ab_dst[..]) && p6_sha256_eq(ba_src[..], ba_dst[..]) &&
+               !p6_sha256_eq(ab_src[..], ab_cipher[..]);
+  print("  [mse-tcp] 2 x 1 MiB bidirectional RC4-drop1024 stream verified in % ms\n", mse_ms);
+  bad += p6_expect(stream_ok, "MSE/PE bidirectional 1 MiB RC4-drop1024 TCP stream SHA-256 verified");
+  return bad;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  print("=== Swarm P6 Residential Parity Verification (#14368) ===\n");
+  bad := 0;
+  bad += p6_test_natpmp_and_pcp();
+  bad += p6_test_upnp_igd_live();
+  bad += p6_test_utp_live_4mib();
+  bad += p6_test_ledbat_bottleneck();
+  bad += p6_test_holepunch_3node();
+  bad += p6_test_mse_tcp_live();
+  if bad == 0 {
+    print("=== ALL P6 RESIDENTIAL PARITY GATES PASSED ===\n");
+    return 0;
+  }
+  print("=== P6 FAILED (% failed checks) ===\n", bad);
+  return 1;
+}

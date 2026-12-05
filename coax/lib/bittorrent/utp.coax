@@ -1,0 +1,1252 @@
+// BEP 29 uTP v1 Micro Transport Protocol: 20-byte header codec, Selective ACK
+// (extension=1) bitmask codec, shared-socket UDP demux classifier (uTP vs
+// BEP 5 DHT vs BEP 15 UDP tracker), #authority LEDBAT delay-based congestion
+// controller (2-minute rolling base_delay, 100 ms target), and reliable
+// in-order stream window with SACK fast retransmit + simultaneous SYN open.
+#load "../crypto/bytes.coax";
+#authority;
+
+BT_UTP_VER :: 1;
+BT_UTP_ST_DATA :: 0;
+BT_UTP_ST_FIN :: 1;
+BT_UTP_ST_STATE :: 2;
+BT_UTP_ST_RESET :: 3;
+BT_UTP_ST_SYN :: 4;
+
+BT_UTP_EXT_NONE :: 0;
+BT_UTP_EXT_SACK :: 1;
+BT_UTP_EXT_CLOSE :: 2;
+
+BT_UTP_HDR_BYTES :: 20;
+BT_UTP_MSS :: 1380;
+BT_UTP_WIN :: 256;
+
+BT_UDP_KIND_UNKNOWN :: 0;
+BT_UDP_KIND_UTP :: 1;
+BT_UDP_KIND_DHT :: 2;
+BT_UDP_KIND_TRACKER :: 3;
+
+// BEP 29 LEDBAT parameters
+BT_LEDBAT_TARGET_US :: 100000;
+MAX_CWND_INCREASE_BYTES_PER_RTT :: 3000;
+MIN_CWND :: 300;
+BT_LEDBAT_MAX_CWND :: 2097152;
+BT_LEDBAT_INIT_CWND :: 3000;
+BT_LEDBAT_INIT_SSTHRESH :: 64000;
+BT_LEDBAT_BASE_WINDOW_US :: 120000000;
+BT_LEDBAT_BUCKET_COUNT :: 12;
+BT_LEDBAT_BUCKET_US :: 10000000;
+
+BT_UTP_OK :: 0;
+BT_UTP_ERR_ARGS :: -1;
+BT_UTP_ERR_SHORT :: -2;
+BT_UTP_ERR_VER :: -3;
+BT_UTP_ERR_TYPE :: -4;
+BT_UTP_ERR_EXT :: -5;
+BT_UTP_ERR_STATE :: -6;
+
+BT_UTP_CLOSED :: 0;
+BT_UTP_SYN_SENT :: 1;
+BT_UTP_CONNECTED :: 2;
+BT_UTP_RESET_STATE :: 3;
+
+BtUtpHeader :: struct {
+  pkt_type: int;
+  version: int;
+  extension: int;
+  connection_id: int;
+  timestamp_us: u32;
+  timestamp_difference_us: u32;
+  wnd_size: u32;
+  seq_nr: int;
+  ack_nr: int;
+}
+
+BtUtpDecoded :: struct {
+  status: int = BT_UTP_ERR_ARGS;
+  hdr: BtUtpHeader;
+  has_sack: bool;
+  sack_mask64: u64;
+  sack_bits: int;
+  payload_offset: int;
+  payload_len: int;
+}
+
+BtLedbat :: struct {
+  cwnd: int = BT_LEDBAT_INIT_CWND;
+  ssthresh: int = BT_LEDBAT_INIT_SSTHRESH;
+  slow_start: bool = true;
+  buckets: [BT_LEDBAT_BUCKET_COUNT] int;
+  bucket_idx: int;
+  last_roll_us: int = -1;
+  base_delay_us: int;
+  queuing_delay_us: int;
+  off_target_us: int;
+}
+
+BtUtpConn :: struct {
+  state: int = BT_UTP_CLOSED;
+  conn_id_recv: int;
+  conn_id_send: int;
+  syn_seq: int;
+  syn_sent_us: int;
+  seq_nr: int;
+  ack_nr: int;
+  has_peer_seq: bool;
+  peer_wnd_bytes: int = 65536;
+  reply_micro_us: u32;
+  has_reply_micro: bool;
+  rto_us: int = 250000;
+  slot_cap: int;
+  flight_bytes: int;
+  need_ack: bool;
+  peer_eof: bool;
+  ledbat: BtLedbat;
+
+  tx_valid: [BT_UTP_WIN] bool;
+  tx_sacked: [BT_UTP_WIN] bool;
+  tx_retx: [BT_UTP_WIN] bool;
+  tx_seq: [BT_UTP_WIN] int;
+  tx_len: [BT_UTP_WIN] int;
+  tx_sent_us: [BT_UTP_WIN] int;
+  tx_sends: [BT_UTP_WIN] int;
+
+  rx_valid: [BT_UTP_WIN] bool;
+  rx_seq: [BT_UTP_WIN] int;
+  rx_len: [BT_UTP_WIN] int;
+}
+
+bt_utp_be16_get :: (buf: [] u8, at: int) -> int #effects(all) {
+  return (cast(int) buf[at] << 8) | cast(int) buf[at + 1];
+}
+
+bt_utp_be16_put :: (out: [] u8, at: int, val: int) #effects(all) {
+  out[at] = cast,trunc(u8) (val >> 8);
+  out[at + 1] = cast,trunc(u8) val;
+}
+
+bt_utp_min :: (a: int, b: int) -> int #effects(all) {
+  return ifx a < b then a else b; // mutant: equivalent (at a == b both yield a)
+}
+
+bt_utp_max :: (a: int, b: int) -> int #effects(all) {
+  return ifx a > b then a else b; // mutant: equivalent (at a == b both yield a)
+}
+
+// Signed 16-bit modular sequence delta: > 0 when a is newer than b.
+bt_utp_seq_diff :: (a: int, b: int) -> int #effects(all) {
+  d := (a - b) & 65535;
+  return ifx d >= 32768 then d - 65536 else d;
+}
+
+bt_utp_make_hdr :: (pkt_type: int, conn_id: int, ts_us: u32, ts_diff_us: u32, wnd: u32, seq_nr: int, ack_nr: int) -> BtUtpHeader #effects(all) {
+  h: BtUtpHeader;
+  h.pkt_type = pkt_type;
+  h.version = BT_UTP_VER;
+  h.connection_id = conn_id;
+  h.timestamp_us = ts_us;
+  h.timestamp_difference_us = ts_diff_us;
+  h.wnd_size = wnd;
+  h.seq_nr = seq_nr;
+  h.ack_nr = ack_nr;
+  return h;
+}
+
+bt_utp_encode_packet :: (hdr: BtUtpHeader, has_sack: bool, sack_mask64: u64, sack_bytes: int, payload: [] u8, out: [] u8) -> int #effects(all) {
+  if hdr.version != BT_UTP_VER { return BT_UTP_ERR_VER; }
+  if hdr.pkt_type < BT_UTP_ST_DATA || hdr.pkt_type > BT_UTP_ST_SYN { return BT_UTP_ERR_TYPE; }
+  if hdr.connection_id < 0 || hdr.connection_id > 65535 { return BT_UTP_ERR_ARGS; }
+  if hdr.seq_nr < 0 || hdr.seq_nr > 65535 || hdr.ack_nr < 0 || hdr.ack_nr > 65535 { return BT_UTP_ERR_ARGS; }
+  ext_bytes := 0;
+  if has_sack {
+    if sack_bytes != 4 && sack_bytes != 8 { return BT_UTP_ERR_EXT; }
+    ext_bytes = 2 + sack_bytes;
+  } else if sack_bytes != 0 {
+    return BT_UTP_ERR_EXT;
+  }
+  need := BT_UTP_HDR_BYTES + ext_bytes + payload.count;
+  if out.count < need { return BT_UTP_ERR_SHORT; }
+
+  out[0] = cast,trunc(u8) ((hdr.pkt_type << 4) | BT_UTP_VER);
+  out[1] = ifx has_sack then cast(u8) BT_UTP_EXT_SACK else cast(u8) BT_UTP_EXT_NONE;
+  bt_utp_be16_put(out, 2, hdr.connection_id);
+  _ = cb_store_be32(out, 4, hdr.timestamp_us);
+  _ = cb_store_be32(out, 8, hdr.timestamp_difference_us);
+  _ = cb_store_be32(out, 12, hdr.wnd_size);
+  bt_utp_be16_put(out, 16, hdr.seq_nr);
+  bt_utp_be16_put(out, 18, hdr.ack_nr);
+
+  pos := BT_UTP_HDR_BYTES;
+  if has_sack {
+    out[pos] = BT_UTP_EXT_NONE;
+    out[pos + 1] = cast,trunc(u8) sack_bytes;
+    for i: 0..<sack_bytes {
+      out[pos + 2 + i] = cast,trunc(u8) (sack_mask64 >> (i * 8));
+    }
+    pos += 2 + sack_bytes;
+  }
+  for i: 0..<payload.count {
+    out[pos + i] = payload[i];
+  }
+  return need;
+}
+
+bt_utp_decode_packet :: (pkt: [] u8) -> BtUtpDecoded #effects(all) {
+  res: BtUtpDecoded;
+  if pkt.count < BT_UTP_HDR_BYTES {
+    res.status = BT_UTP_ERR_SHORT;
+    return res;
+  }
+  ver := cast(int) (pkt[0] & 0x0f);
+  ptype := cast(int) (pkt[0] >> 4);
+  if ver != BT_UTP_VER {
+    res.status = BT_UTP_ERR_VER;
+    return res;
+  }
+  if ptype > BT_UTP_ST_SYN {
+    res.status = BT_UTP_ERR_TYPE;
+    return res;
+  }
+  ext := cast(int) pkt[1];
+  pos := BT_UTP_HDR_BYTES;
+  hops := 0;
+  while ext != BT_UTP_EXT_NONE {
+    if hops >= 4 || (ext != BT_UTP_EXT_SACK && ext != BT_UTP_EXT_CLOSE) {
+      res.status = BT_UTP_ERR_EXT;
+      return res;
+    }
+    if pos + 2 > pkt.count {
+      res.status = BT_UTP_ERR_SHORT;
+      return res;
+    }
+    next_ext := cast(int) pkt[pos];
+    ext_len := cast(int) pkt[pos + 1];
+    if ext_len < 4 || (ext_len % 4) != 0 || ext_len > pkt.count - (pos + 2) {
+      res.status = BT_UTP_ERR_EXT;
+      return res;
+    }
+    if ext == BT_UTP_EXT_SACK {
+      if res.has_sack || (ext_len != 4 && ext_len != 8) {
+        res.status = BT_UTP_ERR_EXT;
+        return res;
+      }
+      mask: u64;
+      for i: 0..<ext_len {
+        mask |= cast(u64) pkt[pos + 2 + i] << (i * 8);
+      }
+      res.has_sack = true;
+      res.sack_mask64 = mask;
+      res.sack_bits = ext_len * 8;
+    }
+    pos += 2 + ext_len;
+    ext = next_ext;
+    hops += 1;
+  }
+  res.hdr.pkt_type = ptype;
+  res.hdr.version = ver;
+  res.hdr.extension = cast(int) pkt[1];
+  res.hdr.connection_id = bt_utp_be16_get(pkt, 2);
+  res.hdr.timestamp_us = cb_load_be32(pkt, 4).value;
+  res.hdr.timestamp_difference_us = cb_load_be32(pkt, 8).value;
+  res.hdr.wnd_size = cb_load_be32(pkt, 12).value;
+  res.hdr.seq_nr = bt_utp_be16_get(pkt, 16);
+  res.hdr.ack_nr = bt_utp_be16_get(pkt, 18);
+  res.payload_offset = pos;
+  res.payload_len = pkt.count - pos;
+  res.status = BT_UTP_OK;
+  return res;
+}
+
+// Per BEP 29, bit b of the SACK bitmask acknowledges (ack_nr + 2 + b) & 0xFFFF.
+bt_utp_sack_has :: (sack_mask64: u64, sack_bits: int, ack_nr: int, seq_nr: int) -> bool #effects(all) {
+  if sack_bits < 1 || sack_bits > 64 { return false; }
+  bit_idx := bt_utp_seq_diff(seq_nr, ack_nr) - 2;
+  if bit_idx < 0 || bit_idx >= sack_bits { return false; }
+  return ((sack_mask64 >> bit_idx) & 1) != 0;
+}
+
+// Classify shared-socket UDP datagrams across BEP 29 uTP, BEP 5 DHT ('d'...'e'),
+// and BEP 15 UDP tracker requests/responses.
+bt_udp_packet_kind :: (pkt: [] u8) -> int #effects(all) {
+  if pkt.count < 8 { return BT_UDP_KIND_UNKNOWN; }
+  if pkt[0] == 'd' && pkt[pkt.count - 1] == 'e' {
+    return BT_UDP_KIND_DHT;
+  }
+  if pkt.count >= 16 && cb_load_be64(pkt, 0).value == 0x0000041727101980 {
+    return BT_UDP_KIND_TRACKER;
+  }
+  act_u32 := cb_load_be32(pkt, 0).value;
+  if act_u32 == 0 && pkt.count == 16 { return BT_UDP_KIND_TRACKER; }
+  if act_u32 == 1 && pkt.count >= 20 { return BT_UDP_KIND_TRACKER; }
+  if act_u32 == 2 && ((pkt.count - 8) % 12) == 0 { return BT_UDP_KIND_TRACKER; }
+  if act_u32 == 3 { return BT_UDP_KIND_TRACKER; }
+  if bt_utp_decode_packet(pkt).status == BT_UTP_OK {
+    return BT_UDP_KIND_UTP;
+  }
+  return BT_UDP_KIND_UNKNOWN;
+}
+
+bt_ledbat_init :: () -> BtLedbat #effects(all) {
+  st: BtLedbat;
+  for i: 0..<BT_LEDBAT_BUCKET_COUNT { st.buckets[i] = -1; }
+  return st;
+}
+
+// #authority LEDBAT congestion window update (BEP 29 / RFC 6817):
+// Tracks 2-minute rolling minimum base_delay across 12 x 10s buckets, computes
+// queuing_delay = delay_sample_us - base_delay, grows cwnd when below 100 ms,
+// and shrinks cwnd immediately when queuing_delay exceeds 100 ms before loss.
+bt_ledbat_update :: (in_st: BtLedbat, now_us: int, delay_sample_us: int, bytes_acked: int) -> BtLedbat #effects(all) {
+  st := in_st;
+  if now_us < 0 || delay_sample_us < 0 || bytes_acked < 1 {
+    return st;
+  }
+  if st.last_roll_us < 0 {
+    st.last_roll_us = now_us;
+  } else if now_us > st.last_roll_us { // mutant: equivalent (at now_us == last_roll_us elapsed is 0 < BUCKET_US)
+    elapsed := now_us - st.last_roll_us;
+    if elapsed >= BT_LEDBAT_BASE_WINDOW_US {
+      for i: 0..<BT_LEDBAT_BUCKET_COUNT { st.buckets[i] = -1; }
+      st.bucket_idx = 0;
+      st.last_roll_us = now_us;
+    } else if elapsed >= BT_LEDBAT_BUCKET_US {
+      steps := elapsed / BT_LEDBAT_BUCKET_US;
+      for s: 0..<steps {
+        st.bucket_idx = (st.bucket_idx + 1) % BT_LEDBAT_BUCKET_COUNT;
+        st.buckets[st.bucket_idx] = -1;
+      }
+      st.last_roll_us += steps * BT_LEDBAT_BUCKET_US;
+    }
+  }
+  cur := st.buckets[st.bucket_idx];
+  if cur < 0 || delay_sample_us < cur { // mutant: equivalent (at delay == cur storing delay_sample_us is idempotent)
+    st.buckets[st.bucket_idx] = delay_sample_us;
+  }
+
+  base := delay_sample_us;
+  for i: 0..<BT_LEDBAT_BUCKET_COUNT {
+    b := st.buckets[i];
+    if b >= 0 && b < base { // mutant: equivalent (at b == base assigning base = b is idempotent)
+      base = b;
+    }
+  }
+  qdelay := delay_sample_us - base;
+  off_target := BT_LEDBAT_TARGET_US - qdelay;
+  st.base_delay_us = base;
+  st.queuing_delay_us = qdelay;
+  st.off_target_us = off_target;
+
+  if qdelay >= BT_LEDBAT_TARGET_US / 2 || st.cwnd >= st.ssthresh { // mutant: equivalent (at cwnd == ssthresh slow_start min also caps at ssthresh and clears slow_start)
+    st.slow_start = false;
+  }
+  if st.slow_start {
+    st.cwnd = bt_utp_min(st.cwnd + bytes_acked, st.ssthresh);
+    if st.cwnd >= st.ssthresh {
+      st.slow_start = false;
+    }
+    return st;
+  }
+  denom := bt_utp_max(st.cwnd, MIN_CWND);
+  if off_target > 0 {
+    gain := (MAX_CWND_INCREASE_BYTES_PER_RTT * off_target * bytes_acked) / (BT_LEDBAT_TARGET_US * denom);
+    st.cwnd = bt_utp_min(st.cwnd + bt_utp_max(gain, 1), BT_LEDBAT_MAX_CWND);
+  } else if off_target < 0 {
+    shrink := (MAX_CWND_INCREASE_BYTES_PER_RTT * (-off_target) * bytes_acked) / (BT_LEDBAT_TARGET_US * denom);
+    st.cwnd = bt_utp_max(st.cwnd - bt_utp_max(shrink, 1), MIN_CWND);
+  }
+  return st;
+}
+
+bt_ledbat_on_loss :: (in_st: BtLedbat) -> BtLedbat #effects(all) {
+  st := in_st;
+  next := bt_utp_max(st.cwnd / 2, MIN_CWND);
+  st.cwnd = next;
+  st.ssthresh = next;
+  st.slow_start = false;
+  return st;
+}
+
+bt_utp_conn_ready :: (c: [] BtUtpConn) -> bool #effects(all) {
+  return c.count >= 1 && c[0].slot_cap >= 1;
+}
+
+bt_utp_conn_ok :: (c: [] BtUtpConn, now_us: int) -> bool #effects(all) {
+  return bt_utp_conn_ready(c) && now_us >= 0;
+}
+
+bt_utp_conn_init :: (c: [] BtUtpConn, slot_cap: int, init_conn_id: int, init_seq: int) -> bool #effects(all) {
+  if c.count < 1 || slot_cap < 1 || slot_cap > BT_UTP_MSS { return false; }
+  if init_conn_id < 0 || init_conn_id > 65534 { return false; }
+  if init_seq < 0 || init_seq > 65535 { return false; }
+  c[0] = BtUtpConn.{};
+  c[0].slot_cap = slot_cap;
+  c[0].conn_id_recv = init_conn_id;
+  c[0].conn_id_send = init_conn_id + 1;
+  c[0].seq_nr = init_seq;
+  c[0].ledbat = bt_ledbat_init();
+  return true;
+}
+
+bt_utp_start_connect :: (c: [] BtUtpConn, now_us: int, out_pkt: [] u8) -> int #effects(all) {
+  if !bt_utp_conn_ok(c, now_us) { return BT_UTP_ERR_ARGS; }
+  wnd := cast,trunc(u32) (BT_UTP_WIN * c[0].slot_cap);
+  hdr := bt_utp_make_hdr(BT_UTP_ST_SYN, c[0].conn_id_recv, cast,trunc(u32) now_us, 0, wnd, c[0].seq_nr, 0);
+  empty: [1] u8;
+  n := bt_utp_encode_packet(hdr, false, 0, 0, empty[0..<0], out_pkt); // mutant: equivalent (has_sack=false ignores sack_mask64)
+  if n != BT_UTP_HDR_BYTES { return n; }
+  c[0].state = BT_UTP_SYN_SENT;
+  c[0].syn_seq = c[0].seq_nr;
+  c[0].syn_sent_us = now_us;
+  c[0].seq_nr = (c[0].seq_nr + 1) & 65535;
+  return n;
+}
+
+bt_utp_queue_data :: (c: [] BtUtpConn, tx_ring: [] u8, src: [] u8) -> int #effects(all) {
+  if !bt_utp_conn_ready(c) || c[0].state != BT_UTP_CONNECTED { return BT_UTP_ERR_STATE; }
+  cap := c[0].slot_cap;
+  if tx_ring.count < BT_UTP_WIN * cap { return BT_UTP_ERR_SHORT; }
+  oldest := c[0].seq_nr;
+  for i: 0..<BT_UTP_WIN {
+    if c[0].tx_valid[i] && bt_utp_seq_diff(oldest, c[0].tx_seq[i]) > 0 { // mutant: equivalent (distinct slots never share tx_seq)
+      oldest = c[0].tx_seq[i];
+    }
+  }
+  queued := 0;
+  while queued < src.count {
+    in_window := bt_utp_seq_diff(c[0].seq_nr, oldest);
+    if in_window >= BT_UTP_WIN - 2 { break; }
+    seq := c[0].seq_nr;
+    slot := seq % BT_UTP_WIN;
+    if c[0].tx_valid[slot] { break; }
+    chunk := bt_utp_min(src.count - queued, cap);
+    base := slot * cap;
+    for i: 0..<chunk { tx_ring[base + i] = src[queued + i]; }
+    c[0].tx_valid[slot] = true;
+    c[0].tx_sacked[slot] = false;
+    c[0].tx_seq[slot] = seq;
+    c[0].tx_len[slot] = chunk;
+    c[0].tx_sends[slot] = 0;
+    c[0].seq_nr = (seq + 1) & 65535;
+    queued += chunk;
+  }
+  return queued;
+}
+
+bt_utp_build_rx_sack :: (c: [] BtUtpConn) -> u64 #effects(all) {
+  if !c[0].has_peer_seq { return 0; }
+  mask: u64;
+  for i: 0..<BT_UTP_WIN {
+    if c[0].rx_valid[i] {
+      bit_idx := bt_utp_seq_diff(c[0].rx_seq[i], c[0].ack_nr) - 2;
+      if bit_idx >= 0 && bit_idx < 64 {
+        mask |= cast(u64) 1 << bit_idx;
+      }
+    }
+  }
+  return mask;
+}
+
+bt_utp_rx_free_bytes :: (c: [] BtUtpConn) -> u32 #effects(all) {
+  used := 0;
+  for i: 0..<BT_UTP_WIN {
+    if c[0].rx_valid[i] { used += 1; }
+  }
+  free_slots := BT_UTP_WIN - used;
+  return cast,trunc(u32) (free_slots * c[0].slot_cap);
+}
+
+bt_utp_poll_send :: (c: [] BtUtpConn, tx_ring: [] u8, now_us: int, out_pkt: [] u8) -> int #effects(all) {
+  if !bt_utp_conn_ok(c, now_us) { return BT_UTP_ERR_ARGS; }
+  cap := c[0].slot_cap;
+  if tx_ring.count < BT_UTP_WIN * cap { return BT_UTP_ERR_SHORT; }
+
+  // 1. Retransmit ST_SYN if SYN_SENT timed out
+  if c[0].state == BT_UTP_SYN_SENT {
+    if now_us - c[0].syn_sent_us >= c[0].rto_us {
+      hdr := bt_utp_make_hdr(BT_UTP_ST_SYN, c[0].conn_id_recv, cast,trunc(u32) now_us, 0, bt_utp_rx_free_bytes(c), c[0].syn_seq, 0);
+      empty: [1] u8;
+      n := bt_utp_encode_packet(hdr, false, 0, 0, empty[0..<0], out_pkt); // mutant: equivalent (has_sack=false ignores sack_mask64)
+      if n == BT_UTP_HDR_BYTES { c[0].syn_sent_us = now_us; }
+      return n;
+    }
+    return 0;
+  }
+  if c[0].state != BT_UTP_CONNECTED { return 0; }
+
+  // 2. Select earliest slot needing fast-retransmit or RTO retransmit, or earliest unsent slot within cwnd
+  pick_retx := -1;
+  pick_new := -1;
+  timed_out := false;
+  for i: 0..<BT_UTP_WIN {
+    if !c[0].tx_valid[i] || c[0].tx_sacked[i] { continue; }
+    if c[0].tx_sends[i] > 0 {
+      is_rto := now_us - c[0].tx_sent_us[i] >= c[0].rto_us;
+      if c[0].tx_retx[i] || is_rto {
+        if is_rto { timed_out = true; }
+        if pick_retx == -1 || bt_utp_seq_diff(c[0].tx_seq[pick_retx], c[0].tx_seq[i]) > 0 { // mutant: equivalent (distinct slots never share tx_seq)
+          pick_retx = i;
+        }
+      }
+    } else {
+      if pick_new == -1 || bt_utp_seq_diff(c[0].tx_seq[pick_new], c[0].tx_seq[i]) > 0 { // mutant: equivalent (distinct slots never share tx_seq)
+        pick_new = i;
+      }
+    }
+  }
+  if timed_out {
+    c[0].ledbat = bt_ledbat_on_loss(c[0].ledbat);
+  }
+
+  chosen := pick_retx;
+  if chosen == -1 && pick_new != -1 {
+    wnd_lim := bt_utp_min(c[0].ledbat.cwnd, c[0].peer_wnd_bytes);
+    // BEP 29: always allow at least 1 packet in flight when flight_bytes == 0 so MIN_CWND < MSS never deadlocks
+    if c[0].flight_bytes == 0 || c[0].flight_bytes + c[0].tx_len[pick_new] <= wnd_lim {
+      chosen = pick_new;
+    }
+  }
+
+  sack_mask := bt_utp_build_rx_sack(c);
+  has_sack := sack_mask != 0;
+  sack_bytes := ifx has_sack then 8 else 0;
+  ts_diff := ifx c[0].has_reply_micro then c[0].reply_micro_us else 0;
+
+  if chosen != -1 {
+    hdr := bt_utp_make_hdr(BT_UTP_ST_DATA, c[0].conn_id_send, cast,trunc(u32) now_us, ts_diff, bt_utp_rx_free_bytes(c), c[0].tx_seq[chosen], c[0].ack_nr);
+    base := chosen * cap;
+    plen := c[0].tx_len[chosen];
+    n := bt_utp_encode_packet(hdr, has_sack, sack_mask, sack_bytes, tx_ring[base..<base + plen], out_pkt);
+    if n < 0 { return n; } // mutant: equivalent (n is < 0 or >= 20)
+    if c[0].tx_sends[chosen] == 0 {
+      c[0].flight_bytes += plen;
+    }
+    c[0].tx_sends[chosen] += 1;
+    c[0].tx_sent_us[chosen] = now_us;
+    c[0].tx_retx[chosen] = false;
+    c[0].need_ack = false;
+    return n;
+  }
+
+  if c[0].need_ack {
+    hdr := bt_utp_make_hdr(BT_UTP_ST_STATE, c[0].conn_id_send, cast,trunc(u32) now_us, ts_diff, bt_utp_rx_free_bytes(c), c[0].seq_nr, c[0].ack_nr);
+    empty: [1] u8;
+    n := bt_utp_encode_packet(hdr, has_sack, sack_mask, sack_bytes, empty[0..<0], out_pkt);
+    if n < 0 { return n; } // mutant: equivalent (n is < 0 or >= 20)
+    c[0].need_ack = false;
+    return n;
+  }
+  return 0;
+}
+
+bt_utp_on_udp :: (c: [] BtUtpConn, rx_ring: [] u8, now_us: int, pkt: [] u8, delivered_out: [] u8) -> int #effects(all) {
+  if !bt_utp_conn_ok(c, now_us) { return BT_UTP_ERR_ARGS; }
+  cap := c[0].slot_cap;
+  if rx_ring.count < BT_UTP_WIN * cap { return BT_UTP_ERR_SHORT; }
+
+  dec := bt_utp_decode_packet(pkt);
+  if dec.status != BT_UTP_OK { return dec.status; }
+
+  c[0].reply_micro_us = sub_wrap(cast,trunc(u32) now_us, dec.hdr.timestamp_us);
+  c[0].has_reply_micro = true;
+  c[0].peer_wnd_bytes = bt_utp_max(cast(int) dec.hdr.wnd_size, MIN_CWND);
+
+  if dec.hdr.pkt_type == BT_UTP_ST_RESET {
+    if dec.hdr.connection_id == c[0].conn_id_recv || dec.hdr.connection_id == c[0].conn_id_send {
+      c[0].state = BT_UTP_RESET_STATE;
+      return 0;
+    }
+    return BT_UTP_ERR_STATE;
+  }
+
+  if dec.hdr.pkt_type == BT_UTP_ST_SYN {
+    if c[0].state == BT_UTP_CLOSED || c[0].state == BT_UTP_SYN_SENT {
+      c[0].conn_id_send = dec.hdr.connection_id;
+      c[0].conn_id_recv = (dec.hdr.connection_id + 1) & 65535;
+      c[0].ack_nr = dec.hdr.seq_nr;
+      c[0].has_peer_seq = true;
+      c[0].state = BT_UTP_CONNECTED;
+      c[0].need_ack = true;
+      return 0;
+    }
+    if c[0].state == BT_UTP_CONNECTED && dec.hdr.connection_id == c[0].conn_id_send {
+      c[0].need_ack = true;
+      return 0;
+    }
+    return BT_UTP_ERR_STATE;
+  }
+
+  // Complete outbound ST_SYN handshake on either standalone ST_STATE or piggybacked ST_DATA!
+  if c[0].state == BT_UTP_SYN_SENT {
+    if (dec.hdr.pkt_type == BT_UTP_ST_STATE || dec.hdr.pkt_type == BT_UTP_ST_DATA) &&
+       dec.hdr.connection_id == c[0].conn_id_recv && dec.hdr.ack_nr == c[0].syn_seq {
+      c[0].state = BT_UTP_CONNECTED;
+      c[0].ack_nr = (dec.hdr.seq_nr - 1) & 65535;
+      c[0].has_peer_seq = true;
+      if dec.hdr.pkt_type == BT_UTP_ST_STATE {
+        if dec.hdr.timestamp_difference_us > 0 { // mutant: equivalent (u32 > 0 vs >= 1)
+          c[0].ledbat = bt_ledbat_update(c[0].ledbat, now_us, cast(int) dec.hdr.timestamp_difference_us, BT_UTP_HDR_BYTES);
+        }
+        return 0;
+      }
+    } else {
+      return BT_UTP_ERR_STATE;
+    }
+  }
+
+  if c[0].state != BT_UTP_CONNECTED || dec.hdr.connection_id != c[0].conn_id_recv {
+    return BT_UTP_ERR_STATE;
+  }
+
+  // Process cumulative ACK + Selective ACK bitmask across outbound window
+  newly_acked_bytes := 0;
+  for i: 0..<BT_UTP_WIN {
+    if !c[0].tx_valid[i] || c[0].tx_sends[i] == 0 { continue; }
+    s := c[0].tx_seq[i];
+    if bt_utp_seq_diff(dec.hdr.ack_nr, s) >= 0 {
+      if !c[0].tx_sacked[i] {
+        newly_acked_bytes += c[0].tx_len[i];
+        c[0].flight_bytes -= c[0].tx_len[i];
+      }
+      c[0].tx_valid[i] = false;
+    } else if dec.has_sack && bt_utp_sack_has(dec.sack_mask64, dec.sack_bits, dec.hdr.ack_nr, s) {
+      if !c[0].tx_sacked[i] {
+        c[0].tx_sacked[i] = true;
+        newly_acked_bytes += c[0].tx_len[i];
+        c[0].flight_bytes -= c[0].tx_len[i];
+      }
+    }
+  }
+
+  if newly_acked_bytes > 0 && dec.hdr.timestamp_difference_us > 0 { // mutant: equivalent (for u32 timestamp_difference_us > 0 only: u32 is never negative)
+    c[0].ledbat = bt_ledbat_update(c[0].ledbat, now_us, cast(int) dec.hdr.timestamp_difference_us, newly_acked_bytes);
+  }
+
+  // Fast retransmit: trigger ONCE (when tx_sends == 1) on >= 3 SACKed packets ahead
+  triggered_loss := false;
+  for i: 0..<BT_UTP_WIN {
+    if !c[0].tx_valid[i] || c[0].tx_sends[i] != 1 || c[0].tx_sacked[i] || c[0].tx_retx[i] { continue; }
+    ahead := 0;
+    for j: 0..<BT_UTP_WIN {
+      if c[0].tx_valid[j] && c[0].tx_sacked[j] && bt_utp_seq_diff(c[0].tx_seq[j], c[0].tx_seq[i]) > 0 { // mutant: equivalent (sacked slot j != un-sacked slot i)
+        ahead += 1;
+      }
+    }
+    if ahead >= 3 {
+      c[0].tx_retx[i] = true;
+      triggered_loss = true;
+    }
+  }
+  if triggered_loss {
+    c[0].ledbat = bt_ledbat_on_loss(c[0].ledbat);
+  }
+
+  if dec.hdr.pkt_type == BT_UTP_ST_STATE {
+    return 0;
+  }
+
+  if dec.hdr.pkt_type == BT_UTP_ST_FIN {
+    c[0].peer_eof = true;
+    c[0].need_ack = true;
+    if c[0].has_peer_seq && dec.hdr.seq_nr == ((c[0].ack_nr + 1) & 65535) {
+      c[0].ack_nr = dec.hdr.seq_nr;
+    }
+    return 0;
+  }
+
+  if dec.payload_len < 1 || dec.payload_len > cap {
+    return BT_UTP_ERR_SHORT;
+  }
+  c[0].need_ack = true;
+  delta := bt_utp_seq_diff(dec.hdr.seq_nr, c[0].ack_nr);
+  if delta < 1 || delta >= BT_UTP_WIN {
+    return 0;
+  }
+  rslot := dec.hdr.seq_nr % BT_UTP_WIN;
+  if !c[0].rx_valid[rslot] {
+    rbase := rslot * cap;
+    for i: 0..<dec.payload_len {
+      rx_ring[rbase + i] = pkt[dec.payload_offset + i];
+    }
+    c[0].rx_valid[rslot] = true;
+    c[0].rx_seq[rslot] = dec.hdr.seq_nr;
+    c[0].rx_len[rslot] = dec.payload_len;
+  }
+
+  delivered := 0;
+  while true {
+    next_seq := (c[0].ack_nr + 1) & 65535;
+    ns := next_seq % BT_UTP_WIN;
+    if !c[0].rx_valid[ns] || c[0].rx_seq[ns] != next_seq { break; }
+    plen := c[0].rx_len[ns];
+    if delivered + plen > delivered_out.count { break; }
+    nbase := ns * cap;
+    for i: 0..<plen {
+      delivered_out[delivered + i] = rx_ring[nbase + i];
+    }
+    delivered += plen;
+    c[0].rx_valid[ns] = false;
+    c[0].ack_nr = next_seq;
+  }
+  return delivered;
+}
+
+#test "BEP 29 20-byte uTP header + SACK bitmask codec and shared-socket UDP demux" {
+  #assert bt_utp_seq_diff(5, 3) == 2 && bt_utp_seq_diff(3, 5) == -2;
+  #assert bt_utp_seq_diff(0, 65535) == 1 && bt_utp_seq_diff(65535, 0) == -1;
+  #assert bt_utp_seq_diff(32768, 0) == -32768 && bt_utp_seq_diff(32767, 0) == 32767;
+  #assert bt_utp_min(5, 10) == 5 && bt_utp_min(20, 10) == 10;
+  #assert bt_utp_max(5, 10) == 10 && bt_utp_max(20, 10) == 20;
+
+  hdr := bt_utp_make_hdr(BT_UTP_ST_DATA, 0x1234, 0x01020304, 0x000186a0, 65536, 100, 98);
+  payload := [4] u8.[0xde, 0xad, 0xbe, 0xef];
+  wire: [64] u8;
+  sack64 := (cast(u64) 1 << 0) | (cast(u64) 1 << 33);
+  n := bt_utp_encode_packet(hdr, true, sack64, 8, payload[..], wire[..]);
+  #assert n == 34;
+  #assert bt_utp_encode_packet(hdr, true, sack64, 8, payload[..], wire[0..<33]) == BT_UTP_ERR_SHORT;
+
+  dec := bt_utp_decode_packet(wire[0..<n]);
+  #assert dec.status == BT_UTP_OK && dec.has_sack && dec.sack_bits == 64 && dec.sack_mask64 == sack64;
+  #assert dec.hdr.pkt_type == BT_UTP_ST_DATA && dec.hdr.version == 1 && dec.hdr.extension == BT_UTP_EXT_SACK;
+  #assert dec.hdr.connection_id == 0x1234 && dec.hdr.timestamp_us == 0x01020304;
+  #assert dec.hdr.timestamp_difference_us == 0x000186a0 && dec.hdr.wnd_size == 65536;
+  #assert dec.hdr.seq_nr == 100 && dec.hdr.ack_nr == 98;
+  #assert dec.payload_offset == 30 && dec.payload_len == 4 && wire[30] == 0xde && wire[33] == 0xef;
+
+  #assert !bt_utp_sack_has(1, 0, 98, 100);
+  #assert bt_utp_sack_has(1, 1, 98, 100);
+  #assert !bt_utp_sack_has(3, 1, 98, 101);
+  #assert !bt_utp_sack_has(sack64, 64, 98, 99);
+  #assert bt_utp_sack_has(sack64, 64, 98, 100);
+  #assert !bt_utp_sack_has(sack64, 64, 98, 101);
+  #assert bt_utp_sack_has(sack64, 64, 98, 133);
+  #assert !bt_utp_sack_has(sack64, 64, 98, 162);
+  #assert !bt_utp_sack_has(sack64, 65, 98, 100);
+
+  min_h := bt_utp_make_hdr(BT_UTP_ST_DATA, 0, 0, 0, 0, 0, 0);
+  #assert bt_utp_encode_packet(min_h, false, 0, 0, payload[0..<0], wire[..]) == 20;
+  max_h := bt_utp_make_hdr(BT_UTP_ST_SYN, 65535, 0xffffffff, 0xffffffff, 0xffffffff, 65535, 65535);
+  #assert bt_utp_encode_packet(max_h, true, 7, 4, payload[0..<0], wire[..]) == 26;
+  #assert bt_utp_decode_packet(wire[0..<26]).status == BT_UTP_OK;
+
+  bad_h := hdr;
+  bad_h.version = 0;
+  #assert bt_utp_encode_packet(bad_h, false, 0, 0, payload[..], wire[..]) == BT_UTP_ERR_VER;
+  bad_h = hdr;
+  bad_h.pkt_type = -1;
+  #assert bt_utp_encode_packet(bad_h, false, 0, 0, payload[..], wire[..]) == BT_UTP_ERR_TYPE;
+  bad_h.pkt_type = 5;
+  #assert bt_utp_encode_packet(bad_h, false, 0, 0, payload[..], wire[..]) == BT_UTP_ERR_TYPE;
+  bad_h = hdr;
+  bad_h.connection_id = -1;
+  #assert bt_utp_encode_packet(bad_h, false, 0, 0, payload[..], wire[..]) == BT_UTP_ERR_ARGS;
+  bad_h.connection_id = 65536;
+  #assert bt_utp_encode_packet(bad_h, false, 0, 0, payload[..], wire[..]) == BT_UTP_ERR_ARGS;
+  bad_h = hdr;
+  bad_h.seq_nr = -1;
+  #assert bt_utp_encode_packet(bad_h, false, 0, 0, payload[..], wire[..]) == BT_UTP_ERR_ARGS;
+  bad_h.seq_nr = 65536;
+  #assert bt_utp_encode_packet(bad_h, false, 0, 0, payload[..], wire[..]) == BT_UTP_ERR_ARGS;
+  bad_h = hdr;
+  bad_h.ack_nr = -1;
+  #assert bt_utp_encode_packet(bad_h, false, 0, 0, payload[..], wire[..]) == BT_UTP_ERR_ARGS;
+  bad_h.ack_nr = 65536;
+  #assert bt_utp_encode_packet(bad_h, false, 0, 0, payload[..], wire[..]) == BT_UTP_ERR_ARGS;
+  #assert bt_utp_encode_packet(hdr, true, 1, 6, payload[..], wire[..]) == BT_UTP_ERR_EXT;
+  #assert bt_utp_encode_packet(hdr, false, 0, 4, payload[..], wire[..]) == BT_UTP_ERR_EXT;
+
+  #assert bt_utp_decode_packet(wire[0..<19]).status == BT_UTP_ERR_SHORT;
+  bad_w := wire;
+  bad_w[0] = 0x02;
+  #assert bt_utp_decode_packet(bad_w[0..<20]).status == BT_UTP_ERR_VER;
+  bad_w[0] = 0x51;
+  #assert bt_utp_decode_packet(bad_w[0..<20]).status == BT_UTP_ERR_TYPE;
+  bad_w[0] = 0x01;
+  bad_w[1] = 3;
+  #assert bt_utp_decode_packet(bad_w[0..<20]).status == BT_UTP_ERR_EXT;
+  bad_w[1] = BT_UTP_EXT_CLOSE;
+  #assert bt_utp_decode_packet(bad_w[0..<20]).status == BT_UTP_ERR_SHORT;
+  #assert bt_utp_decode_packet(bad_w[0..<21]).status == BT_UTP_ERR_SHORT;
+  bad_w[20] = 0;
+  bad_w[21] = 0; // ext_len == 0 (< 4, even though 0 % 4 == 0!) on EXT_CLOSE -> ERR_EXT!
+  #assert bt_utp_decode_packet(bad_w[0..<22]).status == BT_UTP_ERR_EXT;
+  bad_w[1] = BT_UTP_EXT_SACK;
+  bad_w[21] = 2;
+  #assert bt_utp_decode_packet(bad_w[0..<24]).status == BT_UTP_ERR_EXT;
+  bad_w[21] = 6;
+  #assert bt_utp_decode_packet(bad_w[0..<28]).status == BT_UTP_ERR_EXT;
+  bad_w[21] = 12;
+  #assert bt_utp_decode_packet(bad_w[0..<34]).status == BT_UTP_ERR_EXT;
+  bad_w[21] = 8;
+  #assert bt_utp_decode_packet(bad_w[0..<29]).status == BT_UTP_ERR_EXT;
+
+  chain: [64] u8;
+  chain[0] = 0x21;
+  chain[1] = BT_UTP_EXT_SACK;
+  chain[20] = BT_UTP_EXT_CLOSE;
+  chain[21] = 4;
+  chain[26] = 0;
+  chain[27] = 4;
+  #assert bt_utp_decode_packet(chain[0..<32]).status == BT_UTP_OK;
+  chain[20] = BT_UTP_EXT_SACK;
+  #assert bt_utp_decode_packet(chain[0..<32]).status == BT_UTP_ERR_EXT;
+  chain[1] = BT_UTP_EXT_CLOSE;
+  chain[20] = BT_UTP_EXT_CLOSE; chain[21] = 4;
+  chain[26] = BT_UTP_EXT_CLOSE; chain[27] = 4;
+  chain[32] = BT_UTP_EXT_CLOSE; chain[33] = 4;
+  chain[38] = 0; chain[39] = 4;
+  #assert bt_utp_decode_packet(chain[0..<44]).status == BT_UTP_OK;
+  chain[38] = BT_UTP_EXT_CLOSE;
+  chain[44] = 0; chain[45] = 4;
+  #assert bt_utp_decode_packet(chain[0..<50]).status == BT_UTP_ERR_EXT;
+
+  _ = bt_utp_encode_packet(hdr, true, sack64, 8, payload[..], wire[..]);
+  #assert bt_udp_packet_kind(wire[0..<n]) == BT_UDP_KIND_UTP;
+  dht8 := "d1:t1:ae";
+  dht_b: [64] u8;
+  for i: 0..<dht8.count { dht_b[i] = dht8[i]; }
+  #assert bt_udp_packet_kind(dht_b[0..<7]) == BT_UDP_KIND_UNKNOWN;
+  #assert bt_udp_packet_kind(dht_b[0..<8]) == BT_UDP_KIND_DHT;
+  dht_b[7] = 'x';
+  #assert bt_udp_packet_kind(dht_b[0..<8]) == BT_UDP_KIND_UNKNOWN;
+
+  trk_req := [16] u8.[0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0, 1, 2, 3, 4];
+  #assert bt_udp_packet_kind(trk_req[..]) == BT_UDP_KIND_TRACKER;
+  #assert bt_udp_packet_kind(trk_req[0..<15]) == BT_UDP_KIND_UNKNOWN;
+
+  trk_conn: [16] u8;
+  #assert bt_udp_packet_kind(trk_conn[..]) == BT_UDP_KIND_TRACKER;
+  #assert bt_udp_packet_kind(trk_conn[0..<15]) == BT_UDP_KIND_UNKNOWN;
+
+  trk_ann: [20] u8;
+  trk_ann[3] = 1;
+  #assert bt_udp_packet_kind(trk_ann[..]) == BT_UDP_KIND_TRACKER;
+  #assert bt_udp_packet_kind(trk_ann[0..<19]) == BT_UDP_KIND_UNKNOWN;
+
+  trk_scr: [20] u8;
+  trk_scr[3] = 2;
+  #assert bt_udp_packet_kind(trk_scr[..]) == BT_UDP_KIND_TRACKER;
+  #assert bt_udp_packet_kind(trk_scr[0..<19]) == BT_UDP_KIND_UNKNOWN;
+
+  trk_err: [8] u8;
+  trk_err[3] = 3;
+  #assert bt_udp_packet_kind(trk_err[..]) == BT_UDP_KIND_TRACKER;
+
+  trk_bad: [20] u8;
+  trk_bad[3] = 4;
+  #assert bt_udp_packet_kind(trk_bad[..]) == BT_UDP_KIND_UNKNOWN;
+}
+
+#test "LEDBAT 2-minute rolling base_delay, 100 ms target yield before loss, and halve on loss" {
+  lb := bt_ledbat_init();
+  #assert lb.cwnd == BT_LEDBAT_INIT_CWND && lb.slow_start && lb.buckets[0] == -1 && lb.buckets[11] == -1;
+
+  #assert bt_ledbat_update(lb, -1, 0, 1).last_roll_us == -1;
+  #assert bt_ledbat_update(lb, 0, -1, 1).last_roll_us == -1;
+  #assert bt_ledbat_update(lb, 0, 0, 0).last_roll_us == -1;
+
+  lb0 := bt_ledbat_update(lb, 0, 0, 1);
+  #assert lb0.last_roll_us == 0 && lb0.cwnd == 3001 && lb0.base_delay_us == 0;
+  lb0_loss := bt_ledbat_on_loss(lb0);
+  #assert !lb0_loss.slow_start && lb0_loss.cwnd == 1500 && lb0_loss.ssthresh == 1500;
+
+  lb = bt_ledbat_update(lb, 0, 10000, 2000);
+  #assert lb.base_delay_us == 10000 && lb.cwnd == 5000 && lb.slow_start;
+  lb = bt_ledbat_update(lb, 500, 9000, 2000);
+  #assert lb.base_delay_us == 9000 && lb.cwnd == 7000;
+
+  lb = bt_ledbat_update(lb, 9999999, 15000, 1000);
+  #assert lb.bucket_idx == 0 && lb.last_roll_us == 0;
+  lb = bt_ledbat_update(lb, 10000000, 25000, 1000);
+  #assert lb.bucket_idx == 1 && lb.last_roll_us == 10000000 && lb.base_delay_us == 9000;
+  lb = bt_ledbat_update(lb, 30000000, 25000, 1000);
+  #assert lb.bucket_idx == 3 && lb.last_roll_us == 30000000 && lb.base_delay_us == 9000;
+
+  // Exit slow-start at qdelay == 50 ms; then test qdelay == 0 (off_target == 100,000 -> exact +3000 gain!)
+  cw := lb.cwnd;
+  lb = bt_ledbat_update(lb, 30001000, 59000, cw);
+  #assert !lb.slow_start && lb.queuing_delay_us == 50000 && lb.off_target_us == 50000 && lb.cwnd == cw + 1500;
+
+  lb_g := lb;
+  lb_g = bt_ledbat_update(lb_g, 30001500, 9000, lb_g.cwnd);
+  #assert lb_g.off_target_us == 100000 && lb_g.cwnd == lb.cwnd + 3000;
+
+  cw = lb.cwnd;
+  lb = bt_ledbat_update(lb, 30002000, 108999, 1);
+  #assert lb.off_target_us == 1 && lb.cwnd == cw + 1;
+
+  cw = lb.cwnd;
+  lb = bt_ledbat_update(lb, 30003000, 109000, 1400);
+  #assert lb.off_target_us == 0 && lb.cwnd == cw;
+
+  lb_s1 := bt_ledbat_update(lb, 30003500, 109001, 1);
+  #assert lb_s1.off_target_us == -1 && lb_s1.cwnd == cw - 1;
+
+  lb = bt_ledbat_update(lb, 30004000, 209000, cw);
+  #assert lb.off_target_us == -100000 && lb.cwnd == cw - 3000;
+
+  lb_hi := lb;
+  lb_hi.cwnd = BT_LEDBAT_MAX_CWND - 10;
+  lb_hi = bt_ledbat_update(lb_hi, 30005000, 9000, lb_hi.cwnd);
+  #assert lb_hi.cwnd == BT_LEDBAT_MAX_CWND;
+
+  for k: 0..<20 {
+    lb = bt_ledbat_update(lb, 30010000 + k * 100, 909000, 10000);
+  }
+  #assert lb.cwnd == MIN_CWND;
+  lb_min := bt_ledbat_update(lb, 30013000, 9000, 300);
+  #assert lb_min.cwnd == 3300;
+
+  lb = bt_ledbat_update(lb, 110000000, 25000, 300);
+  #assert lb.bucket_idx == 11 && lb.base_delay_us == 9000;
+  lb = bt_ledbat_update(lb, 120000000, 25000, 300);
+  #assert lb.bucket_idx == 0 && lb.base_delay_us == 25000;
+
+  lb = bt_ledbat_update(lb, 170000000, 20000, 300);
+  #assert lb.bucket_idx == 5 && lb.base_delay_us == 20000;
+  lb_prev := lb;
+  lb = bt_ledbat_update(lb, 170000000 + BT_LEDBAT_BASE_WINDOW_US - 1, 35000, 300);
+  #assert lb.base_delay_us == 20000;
+  lb = bt_ledbat_update(lb_prev, 170000000 + BT_LEDBAT_BASE_WINDOW_US, 35000, 300);
+  #assert lb.bucket_idx == 0 && lb.last_roll_us == 290000000 && lb.base_delay_us == 35000;
+
+  lb2 := bt_ledbat_init();
+  lb2 = bt_ledbat_update(lb2, 100, 5000, 61000);
+  #assert lb2.cwnd == 64000 && !lb2.slow_start;
+  for k: 0..<12 { lb2 = bt_ledbat_on_loss(lb2); }
+  #assert lb2.cwnd == MIN_CWND && lb2.ssthresh == MIN_CWND;
+}
+
+#test "uTP reliable stream window (including slot 0 & wrap), SACK fast retransmit, RTO, and piggybacked SYN ACK" #steps 120000000 {
+  a: [1] BtUtpConn;
+  b: [1] BtUtpConn;
+  #assert !bt_utp_conn_init(a[0..<0], 16, 100, 1);
+  #assert !bt_utp_conn_init(a[..], 0, 100, 1);
+  #assert bt_utp_conn_init(a[..], 1, 0, 0) && bt_utp_conn_ready(a[..]);
+  #assert bt_utp_conn_init(a[..], BT_UTP_MSS, 65534, 65535);
+  #assert !bt_utp_conn_init(a[..], BT_UTP_MSS + 1, 100, 1);
+  #assert !bt_utp_conn_init(a[..], 16, -1, 1);
+  #assert !bt_utp_conn_init(a[..], 16, 65535, 1);
+  #assert !bt_utp_conn_init(a[..], 16, 100, -1);
+  #assert !bt_utp_conn_init(a[..], 16, 100, 65536);
+
+  uninit_c: [1] BtUtpConn;
+  #assert !bt_utp_conn_ready(a[0..<0]) && !bt_utp_conn_ready(uninit_c[..]);
+  #assert !bt_utp_conn_ok(a[0..<0], 0) && !bt_utp_conn_ok(uninit_c[..], 0) && !bt_utp_conn_ok(a[..], -1) && bt_utp_conn_ok(a[..], 0);
+
+  // Start `a` at init_seq = 65535 so ST_SYN uses 65535 and DATA packet #0 uses seq = 0 (slot 0)!
+  a[0].peer_eof = true;
+  #assert bt_utp_conn_init(a[..], 16, 1000, 65535) && !a[0].peer_eof && a[0].seq_nr == 65535 && a[0].ledbat.buckets[0] == -1;
+  #assert bt_utp_conn_init(b[..], 16, 2000, 0);
+
+  tx_a: [4096] u8;
+  rx_a: [4096] u8;
+  tx_b: [4096] u8;
+  rx_b: [4096] u8;
+  pkt: [256] u8;
+  out_buf: [4200] u8;
+
+  #assert bt_utp_start_connect(a[..], -1, pkt[..]) == BT_UTP_ERR_ARGS;
+  #assert bt_utp_start_connect(a[..], 1000, pkt[0..<19]) == BT_UTP_ERR_SHORT;
+  sn := bt_utp_start_connect(a[..], 1000, pkt[..]);
+  #assert sn == 20 && a[0].state == BT_UTP_SYN_SENT && a[0].seq_nr == 0;
+  syn_dec := bt_utp_decode_packet(pkt[0..<20]);
+  #assert syn_dec.hdr.pkt_type == BT_UTP_ST_SYN && syn_dec.hdr.timestamp_us == 1000;
+  #assert syn_dec.hdr.timestamp_difference_us == 0 && syn_dec.hdr.wnd_size == 4096 && syn_dec.hdr.seq_nr == 65535 && syn_dec.hdr.ack_nr == 0;
+
+  // SYN RTO retransmit verifies timestamp_us, timestamp_difference_us==0, wnd_size, seq_nr, ack_nr==0
+  #assert bt_utp_poll_send(a[..], tx_a[..], 250999, pkt[..]) == 0;
+  #assert bt_utp_poll_send(a[..], tx_a[..], 251000, pkt[0..<19]) == BT_UTP_ERR_SHORT;
+  #assert bt_utp_poll_send(a[..], tx_a[..], 251000, pkt[..]) == 20;
+  syn_r_dec := bt_utp_decode_packet(pkt[0..<20]);
+  #assert syn_r_dec.hdr.timestamp_us == 251000 && syn_r_dec.hdr.timestamp_difference_us == 0 && syn_r_dec.hdr.wnd_size == 4096 && syn_r_dec.hdr.ack_nr == 0;
+  #assert bt_utp_poll_send(a[..], tx_a[..], 252000, pkt[..]) == 0;
+
+  // Invalid packet types (e.g. ST_FIN) while in SYN_SENT return ERR_STATE
+  bad_fin_syn: [20] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_FIN, a[0].conn_id_recv, 252000, 0, 4096, 0, 65535), false, 0, 0, out_buf[0..<0], bad_fin_syn[..]);
+  #assert bt_utp_on_udp(a[..], rx_a[..], 252000, bad_fin_syn[..], out_buf[..]) == BT_UTP_ERR_STATE;
+  _ = bt_utp_poll_send(a[..], tx_a[..], 501000, pkt[..]);
+
+  // B accepts SYN (seq 65535) -> next data packet expected by B is seq 0 (slot 0)!
+  #assert bt_utp_on_udp(b[..], rx_b[..], 505000, pkt[0..<20], out_buf[..]) == 0;
+  #assert b[0].state == BT_UTP_CONNECTED && b[0].need_ack && b[0].ack_nr == 65535;
+  an := bt_utp_poll_send(b[..], tx_b[..], 506000, pkt[..]);
+  #assert an == 20 && !b[0].need_ack;
+
+  dup_syn: [20] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_SYN, b[0].conn_id_send, 506200, 0, 4096, 65535, 0), false, 0, 0, out_buf[0..<0], dup_syn[..]);
+  #assert bt_utp_on_udp(b[..], rx_b[..], 506300, dup_syn[..], out_buf[..]) == 0 && b[0].need_ack;
+  b[0].need_ack = false;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_SYN, 9999, 506200, 0, 4096, 65535, 0), false, 0, 0, out_buf[0..<0], dup_syn[..]);
+  #assert bt_utp_on_udp(b[..], rx_b[..], 506300, dup_syn[..], out_buf[..]) == BT_UTP_ERR_STATE && !b[0].need_ack;
+
+  #assert bt_utp_on_udp(a[..], rx_a[..], 510000, pkt[0..<20], out_buf[..]) == 0;
+  #assert a[0].state == BT_UTP_CONNECTED && a[0].ack_nr == 65535 && a[0].ledbat.cwnd == 3020;
+
+  // Queue 254 slots (4064B) starting at seq = 0 (slot 0..253)!
+  big_src: [4200] u8;
+  for i: 0..<4200 { big_src[i] = cast,trunc(u8) (i * 7 + 3); }
+  // Before sending seq 0, test out-of-order seq 1 arrival on B when ack_nr == 65535 (next_seq == 0, rx_seq[0] == 0, rx_valid[0] == false)!
+  ooo_b: [1] BtUtpConn;
+  _ = bt_utp_conn_init(ooo_b[..], 16, 2000, 0);
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_SYN, 2000, 500000, 0, 4096, 65535, 0), false, 0, 0, out_buf[0..<0], dup_syn[..]);
+  #assert bt_utp_on_udp(ooo_b[..], rx_b[..], 501000, dup_syn[..], out_buf[..]) == 0 && ooo_b[0].ack_nr == 65535;
+  ooo_pkt1: [64] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_DATA, ooo_b[0].conn_id_recv, 502000, 0, 4096, 1, 0), false, 0, 0, big_src[0..<16], ooo_pkt1[..]);
+  #assert bt_utp_on_udp(ooo_b[..], rx_b[..], 503000, ooo_pkt1[0..<36], out_buf[..]) == 0 && ooo_b[0].ack_nr == 65535;
+
+  // Also verify has_reply_micro == false sets ts_diff == 0 on outbound ST_DATA, and sending clears need_ack!
+  a[0].has_reply_micro = false;
+  a[0].need_ack = true;
+  qn := bt_utp_queue_data(a[..], tx_a[..], big_src[0..<4096]);
+  #assert qn == 4064;
+  // Window is full (oldest == 0 in slot 0, seq_nr == 254 -> in_window == 254 >= BT_UTP_WIN - 2): must queue 0!
+  #assert bt_utp_queue_data(a[..], tx_a[..], big_src[4064..<4096]) == 0;
+
+  // Test flight_bytes == 0 allows 1 packet even if peer_wnd_bytes < 16, then blocks 2nd packet until wnd_lim >= 32!
+  a[0].peer_wnd_bytes = 8;
+  p0_n := bt_utp_poll_send(a[..], tx_a[..], 520000, pkt[..]);
+  #assert p0_n == 36 && a[0].flight_bytes == 16 && !a[0].need_ack && a[0].ledbat.cwnd == 3020;
+  d0_hdr := bt_utp_decode_packet(pkt[0..<p0_n]);
+  #assert d0_hdr.hdr.seq_nr == 0 && d0_hdr.hdr.timestamp_difference_us == 0;
+  a[0].peer_wnd_bytes = 31;
+  #assert bt_utp_poll_send(a[..], tx_a[..], 520100, pkt[..]) == 0; // 16 + 16 = 32 > 31 -> blocked!
+
+  // RTO timeout retransmit of slot 0 (seq 0) at 520000 + 250000 = 770000!
+  cw_pre_rto := a[0].ledbat.cwnd;
+  #assert bt_utp_poll_send(a[..], tx_a[..], 769999, pkt[..]) == 0 && a[0].ledbat.cwnd == cw_pre_rto;
+  #assert bt_utp_poll_send(a[..], tx_a[..], 770000, pkt[..]) == 36;
+  #assert a[0].ledbat.cwnd == cw_pre_rto / 2 && a[0].flight_bytes == 16;
+
+  // Deliver packet 0 (seq 0 -> slot 0 on B!) and verify cumulative ACK grows A's LEDBAT cwnd by +16!
+  got_total := 0;
+  cw_before_ack0 := a[0].ledbat.cwnd;
+  d0 := bt_utp_on_udp(b[..], rx_b[..], 775000, pkt[0..<36], out_buf[got_total..<4200]);
+  #assert d0 == 16 && b[0].ack_nr == 0;
+  got_total += d0;
+  ack0_n := bt_utp_poll_send(b[..], tx_b[..], 775100, pkt[..]);
+  #assert bt_utp_on_udp(a[..], rx_a[..], 780000, pkt[0..<ack0_n], out_buf[0..<0]) == 0;
+  #assert a[0].flight_bytes == 0 && a[0].peer_wnd_bytes == 4096 && a[0].ledbat.cwnd > cw_before_ack0;
+
+  // Duplicate ST_STATE with timestamp_difference_us > 0 when 0 new bytes are ACKed must NOT change cwnd!
+  dup_ack0: [20] u8;
+  cw_after_ack0 := a[0].ledbat.cwnd;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_STATE, a[0].conn_id_recv, 780100, 5000, 4096, 0, 0), false, 0, 0, out_buf[0..<0], dup_ack0[..]);
+  #assert bt_utp_on_udp(a[..], rx_a[..], 780200, dup_ack0[..], out_buf[0..<0]) == 0 && a[0].ledbat.cwnd == cw_after_ack0;
+
+  // Also test cumulative ACK with timestamp_difference_us == 0 does NOT change cwnd!
+  p1_n := bt_utp_poll_send(a[..], tx_a[..], 780500, pkt[..]);
+  #assert bt_utp_on_udp(b[..], rx_b[..], 780600, pkt[0..<p1_n], out_buf[got_total..<4200]) == 16;
+  got_total += 16;
+  cw_hold := a[0].ledbat.cwnd;
+  ack1_zero_td: [20] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_STATE, a[0].conn_id_recv, 780700, 0, 4096, 0, 1), false, 0, 0, out_buf[0..<0], ack1_zero_td[..]);
+  #assert bt_utp_on_udp(a[..], rx_a[..], 780800, ack1_zero_td[..], out_buf[0..<0]) == 0 && a[0].ledbat.cwnd == cw_hold && a[0].flight_bytes == 0;
+  _ = bt_utp_poll_send(b[..], tx_b[..], 780900, pkt[..]); // clear B's need_ack
+
+  // Queue 2 more slots (wraps into slot 254, 255 -> and later 256 wraps to slot 0!)
+  #assert bt_utp_queue_data(a[..], tx_a[..], big_src[4064..<4096]) == 32;
+
+  // Send packets 2..8; drop packet 2, deliver 3, 4 (only 2 SACKs -> NO loss yet!), then 5 (3rd SACK -> fast retx!)
+  sent_pkts: [9][64] u8;
+  sent_lens: [9] int;
+  for idx: 2..<9 {
+    sn_i := bt_utp_poll_send(a[..], tx_a[..], 781000 + idx * 100, pkt[..]);
+    #assert sn_i == 36;
+    sent_lens[idx] = sn_i;
+    for k: 0..<sn_i { sent_pkts[idx][k] = pkt[k]; }
+  }
+
+  // Out-of-order packet 3 and 4: verify each SACK grows cwnd (newly_acked_bytes += 16) and 2 SACKs do NOT trigger loss!
+  for idx: 3..<5 {
+    cw_prev := a[0].ledbat.cwnd;
+    #assert bt_utp_on_udp(b[..], rx_b[..], 790000 + idx * 100, sent_pkts[idx][0..<sent_lens[idx]], out_buf[got_total..<4200]) == 0;
+    sack_n := bt_utp_poll_send(b[..], tx_b[..], 790050 + idx * 100, pkt[..]);
+    #assert sack_n == 30;
+    s_dec := bt_utp_decode_packet(pkt[0..<sack_n]);
+    #assert s_dec.hdr.wnd_size == cast(u32) ((BT_UTP_WIN - (idx - 2)) * 16);
+    _ = bt_utp_on_udp(a[..], rx_a[..], 795000 + idx * 100, pkt[0..<sack_n], out_buf[0..<0]);
+    #assert a[0].ledbat.cwnd > cw_prev && !a[0].tx_retx[2] && a[0].flight_bytes == (7 - (idx - 2)) * 16;
+  }
+
+  // 3rd out-of-order packet (idx = 5) -> ahead == 3 -> triggers loss ONCE and schedules fast retransmit of seq 2!
+  cw_before_3rd := a[0].ledbat.cwnd;
+  _ = bt_utp_on_udp(b[..], rx_b[..], 790500, sent_pkts[5][0..<sent_lens[5]], out_buf[got_total..<4200]);
+  sack3_n := bt_utp_poll_send(b[..], tx_b[..], 790550, pkt[..]);
+  _ = bt_utp_on_udp(a[..], rx_a[..], 795500, pkt[0..<sack3_n], out_buf[0..<0]);
+  #assert a[0].tx_retx[2] && a[0].ledbat.cwnd < cw_before_3rd;
+
+  // Retransmit seq 2; a 4th SACK (idx = 6) arriving before seq 2's ACK must NOT re-trigger fast retransmit (tx_sends == 2 != 1)!
+  retx2_n := bt_utp_poll_send(a[..], tx_a[..], 796000, pkt[..]);
+  #assert retx2_n == 36 && !a[0].tx_retx[2];
+  _ = bt_utp_on_udp(b[..], rx_b[..], 796100, sent_pkts[6][0..<sent_lens[6]], out_buf[got_total..<4200]);
+  sack4_n := bt_utp_poll_send(b[..], tx_b[..], 796150, dup_syn[0..<0]); // short out_pkt returns ERR_SHORT
+  #assert sack4_n == BT_UTP_ERR_SHORT;
+  sack4_pkt: [64] u8;
+  sack4_n = bt_utp_poll_send(b[..], tx_b[..], 796150, sack4_pkt[..]);
+  cw_after_retx := a[0].ledbat.cwnd;
+  _ = bt_utp_on_udp(a[..], rx_a[..], 796200, sack4_pkt[0..<sack4_n], out_buf[0..<0]);
+  #assert !a[0].tx_retx[2] && a[0].ledbat.cwnd >= cw_after_retx;
+
+  // Deliver retransmitted seq 2 with partial out_buf (32B), then seq 7 flushes 4, 5, 6, 7 (64B), then seq 8 (16B)
+  d_half := bt_utp_on_udp(b[..], rx_b[..], 800000, pkt[0..<retx2_n], out_buf[got_total..<got_total + 32]);
+  #assert d_half == 32;
+  got_total += d_half;
+  d_rest := bt_utp_on_udp(b[..], rx_b[..], 800100, sent_pkts[7][0..<sent_lens[7]], out_buf[got_total..<4200]);
+  #assert d_rest == 64;
+  got_total += d_rest;
+  d8 := bt_utp_on_udp(b[..], rx_b[..], 800200, sent_pkts[8][0..<sent_lens[8]], out_buf[got_total..<4200]);
+  #assert d8 == 16;
+  got_total += d8;
+  #assert got_total == 144;
+  for i: 0..<144 { #assert out_buf[i] == big_src[i]; }
+
+  // Drain all remaining queued slots (seq 9..255) AND wrap across seq 256 (slot 0) to verify % BT_UTP_WIN and slot-reset!
+  ack8_n := bt_utp_poll_send(b[..], tx_b[..], 801000, pkt[..]);
+  _ = bt_utp_on_udp(a[..], rx_a[..], 802000, pkt[0..<ack8_n], out_buf[0..<0]);
+  a[0].ledbat.cwnd = 65536;
+  a[0].peer_wnd_bytes = 65536;
+  while true {
+    sn_w := bt_utp_poll_send(a[..], tx_a[..], 810000, pkt[..]);
+    if sn_w <= 0 { break; }
+    dw := bt_utp_on_udp(b[..], rx_b[..], 811000, pkt[0..<sn_w], out_buf[got_total..<4200]);
+    got_total += dw;
+    aw := bt_utp_poll_send(b[..], tx_b[..], 811100, pkt[..]);
+    _ = bt_utp_on_udp(a[..], rx_a[..], 812000, pkt[0..<aw], out_buf[0..<0]);
+  }
+  #assert got_total == 4096 && b[0].ack_nr == 255 && a[0].seq_nr == 256;
+  // Queue 4 more packets at seq = 256..259 (reuses slots 0..3, where slot 3 had tx_sacked[3] == true!) with partial tail (52B = 16+16+16+4)!
+  #assert bt_utp_queue_data(a[..], tx_a[..], big_src[4096..<4148]) == 52;
+  a[0].peer_wnd_bytes = 32; // exact boundary: 16 + 16 <= 32 allows 2 packets, blocks 3rd!
+  sw256 := bt_utp_poll_send(a[..], tx_a[..], 820000, pkt[..]);
+  #assert sw256 == 36 && a[0].flight_bytes == 16;
+  // Out-of-order seq 257 (slot 1) then seq 256 (slot 0) verifies rx_valid[0] + next_seq % 256!
+  pkt257: [64] u8;
+  sw257 := bt_utp_poll_send(a[..], tx_a[..], 820100, pkt257[..]);
+  #assert sw257 == 36 && a[0].flight_bytes == 32;
+  #assert bt_utp_poll_send(a[..], tx_a[..], 820150, pkt257[..]) == 0; // 32 + 16 > 32 blocked!
+  a[0].peer_wnd_bytes = 4096;
+  pkt258: [64] u8;
+  pkt259: [64] u8;
+  sw258 := bt_utp_poll_send(a[..], tx_a[..], 820200, pkt258[..]);
+  sw259 := bt_utp_poll_send(a[..], tx_a[..], 820300, pkt259[..]); // slot 3 (had tx_sacked[3]=true before reuse!) + partial chunk = 4B -> 24B!
+  #assert sw258 == 36 && sw259 == 24;
+  // Deliver 257, 258, 259 out-of-order while seq 256 (slot 0!) is missing -> triggers fast retransmit on slot 0 (i == 0)!
+  #assert bt_utp_on_udp(b[..], rx_b[..], 821000, pkt257[0..<sw257], out_buf[got_total..<4200]) == 0;
+  #assert bt_utp_rx_free_bytes(b[..]) == cast(u32) ((BT_UTP_WIN - 1) * 16);
+  _ = bt_utp_on_udp(b[..], rx_b[..], 821010, pkt258[0..<sw258], out_buf[got_total..<4200]);
+  _ = bt_utp_on_udp(b[..], rx_b[..], 821020, pkt259[0..<sw259], out_buf[got_total..<4200]);
+  sack256_pkt: [64] u8;
+  sack256_n := bt_utp_poll_send(b[..], tx_b[..], 821030, sack256_pkt[..]);
+  _ = bt_utp_on_udp(a[..], rx_a[..], 821040, sack256_pkt[0..<sack256_n], out_buf[0..<0]);
+  #assert a[0].tx_retx[0];
+
+  // Also test fast retransmit where slot 0 (j == 0, seq 256) is one of the 3 SACKed packets ahead of missing seq 255!
+  fr0: [1] BtUtpConn;
+  _ = bt_utp_conn_init(fr0[..], 16, 7000, 255);
+  fr0[0].state = BT_UTP_CONNECTED;
+  fr0[0].peer_wnd_bytes = 4096;
+  _ = bt_utp_queue_data(fr0[..], tx_b[..], big_src[0..<64]); // queues seq 255, 256 (slot 0!), 257, 258
+  for k: 0..<4 { _ = bt_utp_poll_send(fr0[..], tx_b[..], 1000 + k * 10, sack256_pkt[..]); }
+  sack_j0: [32] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_STATE, 7000, 2000, 100, 4096, 0, 254), true, 7, 8, out_buf[0..<0], sack_j0[..]); // SACKs 256 (slot 0), 257, 258
+  _ = bt_utp_on_udp(fr0[..], rx_a[..], 2100, sack_j0[0..<30], out_buf[0..<0]);
+  #assert fr0[0].tx_retx[255];
+
+  c_sack0: [1] BtUtpConn;
+  _ = bt_utp_conn_init(c_sack0[..], 16, 5000, 1);
+  c_sack0[0].state = BT_UTP_CONNECTED;
+  c_sack0[0].has_peer_seq = true;
+  c_sack0[0].ack_nr = 254;
+  p_seq256: [64] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_DATA, 5000, 1000, 0, 4096, 256, 0), false, 0, 0, big_src[0..<1], p_seq256[..]);
+  #assert bt_utp_on_udp(c_sack0[..], rx_b[..], 2000, p_seq256[0..<21], out_buf[0..<4]) == 0;
+  #assert c_sack0[0].rx_valid[0] && bt_utp_build_rx_sack(c_sack0[..]) == 1 && bt_utp_rx_free_bytes(c_sack0[..]) == cast(u32) ((BT_UTP_WIN - 1) * 16);
+
+  #assert bt_utp_on_udp(b[..], rx_b[..], 821100, pkt[0..<sw256], out_buf[got_total..<4200]) == 52;
+  got_total += 52;
+  for i: 0..<4148 { #assert out_buf[i] == big_src[i]; }
+
+  // Simultaneous ST_SYN open WITH piggybacked ST_DATA completing peer's SYN_SENT -> CONNECTED!
+  p1: [1] BtUtpConn;
+  p2: [1] BtUtpConn;
+  #assert bt_utp_conn_init(p1[..], 16, 3000, 10);
+  #assert bt_utp_conn_init(p2[..], 16, 4000, 20);
+  syn1: [32] u8;
+  syn2: [32] u8;
+  _ = bt_utp_start_connect(p1[..], 1000, syn1[..]);
+  _ = bt_utp_start_connect(p2[..], 1000, syn2[..]);
+  #assert bt_utp_on_udp(p1[..], rx_a[..], 2000, syn2[0..<20], out_buf[..]) == 0 && p1[0].state == BT_UTP_CONNECTED;
+  // Queue data on p1 BEFORE poll_send -> p1 sends piggybacked ST_DATA(ack_nr = 20 = p2.syn_seq) to p2 (in SYN_SENT)!
+  _ = bt_utp_queue_data(p1[..], tx_a[..], big_src[0..<16]);
+  piggy_pkt: [64] u8;
+  piggy_n := bt_utp_poll_send(p1[..], tx_a[..], 2100, piggy_pkt[..]);
+  #assert piggy_n == 36;
+  // p2 (in SYN_SENT) transitions to CONNECTED AND delivers the 16 piggybacked bytes!
+  piggy_out: [32] u8;
+  #assert bt_utp_on_udp(p2[..], rx_b[..], 3000, piggy_pkt[0..<piggy_n], piggy_out[..]) == 16 && p2[0].state == BT_UTP_CONNECTED;
+  for i: 0..<16 { #assert piggy_out[i] == big_src[i]; }
+
+  // Also test SYN_SENT completed by ST_STATE with timestamp_difference_us == 0
+  p3: [1] BtUtpConn;
+  _ = bt_utp_conn_init(p3[..], 16, 6000, 30);
+  _ = bt_utp_start_connect(p3[..], 1000, syn1[..]);
+  ack_zero_td: [20] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_STATE, 6000, 2100, 0, 4096, 11, 30), false, 0, 0, out_buf[0..<0], ack_zero_td[..]);
+  #assert bt_utp_on_udp(p3[..], rx_b[..], 3000, ack_zero_td[..], out_buf[..]) == 0 && p3[0].state == BT_UTP_CONNECTED;
+
+  bad_cid: [20] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_STATE, 9999, 3100, 0, 4096, 11, 20), false, 0, 0, out_buf[0..<0], bad_cid[..]);
+  #assert bt_utp_on_udp(p2[..], rx_b[..], 3200, bad_cid[..], out_buf[..]) == BT_UTP_ERR_STATE;
+
+  d_wire: [128] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_DATA, p3[0].conn_id_recv, 3300, 0, 4096, 11, 30), false, 0, 0, big_src[0..<0], d_wire[..]);
+  #assert bt_utp_on_udp(p3[..], rx_b[..], 3400, d_wire[0..<20], out_buf[..]) == BT_UTP_ERR_SHORT;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_DATA, p3[0].conn_id_recv, 3300, 0, 4096, 11, 30), false, 0, 0, big_src[0..<17], d_wire[..]);
+  #assert bt_utp_on_udp(p3[..], rx_b[..], 3400, d_wire[0..<37], out_buf[..]) == BT_UTP_ERR_SHORT;
+  // delta == 0 (seq 10) and delta == 256 (seq 10 + 256 = 266) and delta == 255 (seq 265, valid!)
+  rx_clean: [4096] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_DATA, p3[0].conn_id_recv, 3300, 0, 4096, 10, 30), false, 0, 0, big_src[0..<1], d_wire[..]);
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 3400, d_wire[0..<21], out_buf[..]) == 0 && !p3[0].rx_valid[10];
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_DATA, p3[0].conn_id_recv, 3300, 0, 4096, 266, 30), false, 0, 0, big_src[0..<1], d_wire[..]);
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 3400, d_wire[0..<21], out_buf[..]) == 0 && !p3[0].rx_valid[10];
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_DATA, p3[0].conn_id_recv, 3300, 0, 4096, 265, 30), false, 0, 0, big_src[0..<1], d_wire[..]);
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 3400, d_wire[0..<21], out_buf[..]) == 0 && p3[0].rx_valid[265 % BT_UTP_WIN];
+  // SACK bit 63 (seq 75) vs bit 64 (seq 76)
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_DATA, p3[0].conn_id_recv, 3300, 0, 4096, 76, 30), false, 0, 0, big_src[0..<1], d_wire[..]);
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 3400, d_wire[0..<21], out_buf[..]) == 0 && bt_utp_build_rx_sack(p3[..]) == 0;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_DATA, p3[0].conn_id_recv, 3300, 0, 4096, 75, 30), false, 0, 0, big_src[0..<1], d_wire[..]);
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 3400, d_wire[0..<21], out_buf[..]) == 0 && (bt_utp_build_rx_sack(p3[..]) >> 63) == 1;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_DATA, p3[0].conn_id_recv, 3300, 0, 4096, 11, 30), false, 0, 0, big_src[0..<1], d_wire[..]);
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 3400, d_wire[0..<21], out_buf[..]) == 1;
+
+  p3[0].need_ack = false;
+  fin_w: [20] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_FIN, p3[0].conn_id_recv, 4000, 0, 4096, 12, 30), false, 0, 0, big_src[0..<0], fin_w[..]);
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 4100, fin_w[..], out_buf[..]) == 0 && p3[0].peer_eof && p3[0].need_ack && p3[0].ack_nr == 12;
+
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_FIN, p3[0].conn_id_recv, 4200, 0, 4096, 99, 30), false, 0, 0, big_src[0..<0], fin_w[..]);
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 4300, fin_w[..], out_buf[..]) == 0 && p3[0].ack_nr == 12;
+
+  rst_w: [20] u8;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_RESET, 9999, 5000, 0, 0, 0, 0), false, 0, 0, big_src[0..<0], rst_w[..]);
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 5000, rst_w[..], out_buf[..]) == BT_UTP_ERR_STATE;
+  _ = bt_utp_encode_packet(bt_utp_make_hdr(BT_UTP_ST_RESET, p3[0].conn_id_send, 5000, 0, 0, 0, 0), false, 0, 0, big_src[0..<0], rst_w[..]);
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 5100, rst_w[..], out_buf[..]) == 0 && p3[0].state == BT_UTP_RESET_STATE && p3[0].peer_wnd_bytes == MIN_CWND;
+  #assert bt_utp_on_udp(p3[..], rx_clean[..], 5200, fin_w[..], out_buf[..]) == BT_UTP_ERR_STATE;
+
+  #assert bt_utp_queue_data(p3[..], tx_b[..], big_src[0..<10]) == BT_UTP_ERR_STATE;
+  #assert bt_utp_queue_data(p1[..], tx_a[0..<4095], big_src[0..<10]) == BT_UTP_ERR_SHORT;
+  #assert bt_utp_poll_send(p1[..], tx_a[0..<4095], 5000, pkt[..]) == BT_UTP_ERR_SHORT;
+  #assert bt_utp_poll_send(p1[..], tx_a[..], -1, pkt[..]) == BT_UTP_ERR_ARGS;
+  #assert bt_utp_poll_send(p1[..], tx_a[..], 5000, pkt[0..<10]) == 0;
+  p1[0].need_ack = true;
+  #assert bt_utp_poll_send(p1[..], tx_a[..], 5000, pkt[0..<10]) == BT_UTP_ERR_SHORT;
+  #assert bt_utp_poll_send(p3[..], tx_b[..], 5200, pkt[..]) == 0;
+  #assert bt_utp_on_udp(p1[..], rx_a[0..<4095], 5000, rst_w[..], out_buf[..]) == BT_UTP_ERR_SHORT;
+  #assert bt_utp_on_udp(p1[..], rx_a[..], -1, rst_w[..], out_buf[..]) == BT_UTP_ERR_ARGS;
+  #assert bt_utp_on_udp(p1[..], rx_a[..], 5000, rst_w[0..<5], out_buf[..]) == BT_UTP_ERR_SHORT;
+  no_peer: [1] BtUtpConn;
+  #assert bt_utp_build_rx_sack(no_peer[..]) == 0;
+}

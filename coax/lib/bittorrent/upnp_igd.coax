@@ -1,0 +1,1001 @@
+// UPnP-IGD SSDP M-SEARCH codec, #authority Location header & XML controlURL
+// parser with strict private-IPv4 + /24 responder subnet SSRF confinement,
+// AddPortMapping / DeletePortMapping SOAP envelope builders, and <= 100 ms
+// fire-and-close teardown planning. Pure #authority policy: zero OS effects.
+#authority;
+
+BT_UPNP_SSDP_PORT :: 1900;
+BT_UPNP_SSDP_IP4 :: [4] u8.[239, 255, 255, 250];
+
+BT_UPNP_SVC_WANIP :: 1;
+BT_UPNP_SVC_WANPPP :: 2;
+
+BT_UPNP_URN_WANIP :: "urn:schemas-upnp-org:service:WANIPConnection:1";
+BT_UPNP_URN_WANPPP :: "urn:schemas-upnp-org:service:WANPPPConnection:1";
+
+BT_UPNP_MAX_HEAD :: 8192;
+BT_UPNP_MAX_XML :: 65536;
+BT_UPNP_MAX_URL :: 512;
+BT_UPNP_MAX_PATH :: 256;
+BT_UPNP_MAX_LEASE_SEC :: 604800;
+BT_UPNP_UNMAP_MAX_MS :: 100;
+
+BT_UPNP_OK :: 0;
+BT_UPNP_ERR_ARGS :: -1;
+BT_UPNP_ERR_SHORT :: -2;
+BT_UPNP_ERR_STATUS :: -3;
+BT_UPNP_ERR_HEADER :: -4;
+BT_UPNP_ERR_SCHEME :: -5;
+BT_UPNP_ERR_URL :: -6;
+BT_UPNP_ERR_SUBNET :: -7;
+BT_UPNP_ERR_PORT :: -8;
+BT_UPNP_ERR_PATH :: -9;
+BT_UPNP_ERR_XML :: -10;
+
+BtUpnpEndpoint :: struct {
+  status: int = BT_UPNP_ERR_ARGS;
+  host_ip4: [4] u8;
+  port: int;
+  svc_kind: int;
+  path: [BT_UPNP_MAX_PATH] u8;
+  path_len: int;
+}
+
+BtUpnpUnmapPlan :: struct {
+  status: int = BT_UPNP_ERR_ARGS;
+  http_bytes: int;
+  budget_ms: int;
+}
+
+bt_upnp_lower :: (c: u8) -> u8 #effects(all) {
+  return ifx c >= 'A' && c <= 'Z' then c + 32 else c;
+}
+
+bt_upnp_eq_ci :: (a: string, b: string) -> bool #effects(all) {
+  if a.count != b.count { return false; }
+  for i: 0..<a.count {
+    if bt_upnp_lower(a[i]) != bt_upnp_lower(b[i]) { return false; }
+  }
+  return true;
+}
+
+bt_upnp_private_ipv4_ok :: (ip4: [4] u8, allow_loopback: bool) -> bool #effects(all) {
+  a := ip4[0];
+  b := ip4[1];
+  if a == 10 { return true; }
+  if a == 172 && b >= 16 && b <= 31 { return true; }
+  if a == 192 && b == 168 { return true; }
+  if a == 100 && b >= 64 && b <= 127 { return true; }
+  if allow_loopback && a == 127 { return true; }
+  return false;
+}
+
+// Both responder and target host must be confined private IPv4 AND share the
+// exact same /24 subnet (blocking SSRF to 127.0.0.1, other LAN VLANs, or WAN).
+bt_upnp_subnet24_ok :: (host_ip4: [4] u8, responder_ip4: [4] u8, allow_loopback: bool) -> bool #effects(all) {
+  if !bt_upnp_private_ipv4_ok(responder_ip4, allow_loopback) { return false; }
+  if !bt_upnp_private_ipv4_ok(host_ip4, allow_loopback) { return false; }
+  return host_ip4[0] == responder_ip4[0] &&
+         host_ip4[1] == responder_ip4[1] &&
+         host_ip4[2] == responder_ip4[2];
+}
+
+bt_upnp_svc_urn :: (svc_kind: int) -> string #effects(all) {
+  if svc_kind == BT_UPNP_SVC_WANIP { return BT_UPNP_URN_WANIP; }
+  if svc_kind == BT_UPNP_SVC_WANPPP { return BT_UPNP_URN_WANPPP; }
+  return "";
+}
+
+bt_upnp_append :: (out: [] u8, at: int, s: string) -> int #effects(all) {
+  if at < 0 || s.count > out.count - at { return -1; }
+  for i: 0..<s.count { out[at + i] = s[i]; }
+  return at + s.count;
+}
+
+bt_upnp_append_uint :: (out: [] u8, at: int, val: int) -> int #effects(all) {
+  if at < 0 || val < 0 { return -1; }
+  if val == 0 {
+    return bt_upnp_append(out, at, "0");
+  }
+  digits: [20] u8;
+  n := 0;
+  v := val;
+  while v > 0 {
+    digits[n] = cast,trunc(u8) ('0' + (v % 10));
+    v = v / 10;
+    n += 1;
+  }
+  if n > out.count - at { return -1; }
+  for i: 0..<n {
+    out[at + i] = digits[n - 1 - i];
+  }
+  return at + n;
+}
+
+bt_upnp_append_ip4 :: (out: [] u8, at: int, ip4: [4] u8) -> int #effects(all) {
+  p := at;
+  for i: 0..<4 {
+    if i > 0 { p = bt_upnp_append(out, p, "."); }
+    p = bt_upnp_append_uint(out, p, cast(int) ip4[i]);
+  }
+  return p;
+}
+
+bt_upnp_encode_msearch :: (svc_kind: int, out: [] u8) -> int #effects(all) {
+  urn := bt_upnp_svc_urn(svc_kind);
+  if urn.count == 0 { return BT_UPNP_ERR_ARGS; }
+  p := 0;
+  p = bt_upnp_append(out, p, "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ");
+  p = bt_upnp_append(out, p, urn);
+  p = bt_upnp_append(out, p, "\r\n\r\n");
+  return ifx p < 0 then BT_UPNP_ERR_SHORT else p; // mutant: equivalent (p is -1 or > 100, never 0)
+}
+
+// Strict path validation: must begin with '/', fit BT_UPNP_MAX_PATH, contain
+// only safe printable URL path characters (no spaces, control chars, '\', '@', '?', '#', '"', '<', '>'),
+// reject '//' scheme-relative segments, and reject '.' or '..' traversal segments.
+bt_upnp_path_clean_ok :: (path: string) -> bool #effects(all) {
+  if path.count < 1 || path.count > BT_UPNP_MAX_PATH || path[0] != '/' { return false; }
+  if path.count >= 2 && path[1] == '/' { return false; }
+  for i: 0..<path.count {
+    c := path[i];
+    if c <= 32 || c >= 127 || c == '\\' || c == '@' || c == '?' || c == '#' || c == '"' || c == '<' || c == '>' {
+      return false;
+    }
+    if c == '/' {
+      seg_start := i + 1;
+      seg_end := seg_start;
+      while seg_end < path.count && path[seg_end] != '/' { seg_end += 1; }
+      seg_len := seg_end - seg_start;
+      if seg_len == 1 && path[seg_start] == '.' { return false; }
+      if seg_len == 2 && path[seg_start] == '.' && path[seg_start + 1] == '.' { return false; }
+    }
+  }
+  return true;
+}
+
+// Parse strict decimal IPv4 a.b.c.d (no leading zeros like 010, no hex/octal).
+bt_upnp_parse_ipv4 :: (host: string, out_ip4: [] u8) -> bool #effects(all) {
+  if out_ip4.count < 4 { return false; }
+  idx := 0;
+  for part: 0..<4 {
+    val := 0;
+    digits := 0;
+    while idx < host.count && host[idx] >= '0' && host[idx] <= '9' {
+      if digits == 1 && val == 0 { return false; } // forbid leading zero
+      val = val * 10 + cast(int) (host[idx] - '0');
+      digits += 1;
+      if val > 255 { return false; }
+      idx += 1;
+    }
+    if digits == 0 { return false; }
+    if part < 3 {
+      if idx >= host.count || host[idx] != '.' { return false; } // mutant: equivalent (at idx == host.count loop cannot dereference)
+      idx += 1;
+    }
+    out_ip4[part] = cast,trunc(u8) val;
+  }
+  return idx == host.count;
+}
+
+bt_upnp_find_byte :: (s: string, ch: u8) -> int #effects(all) {
+  for i: 0..<s.count {
+    if s[i] == ch { return i; }
+  }
+  return -1;
+}
+
+bt_upnp_parse_http_url :: (url: string, responder_ip4: [4] u8, allow_loopback: bool) -> BtUpnpEndpoint #effects(all) {
+  ep: BtUpnpEndpoint;
+  if url.count < 7 || url.count > BT_UPNP_MAX_URL {
+    ep.status = BT_UPNP_ERR_URL;
+    return ep;
+  }
+  if !bt_upnp_eq_ci(url[0..<7], "http://") {
+    ep.status = BT_UPNP_ERR_SCHEME;
+    return ep;
+  }
+  rest := url[7..<url.count];
+  slash_pos := bt_upnp_find_byte(rest, '/');
+  slash := ifx slash_pos == -1 then rest.count else slash_pos;
+  authority := rest[0..<slash];
+  colon := bt_upnp_find_byte(authority, ':');
+  host_str := ifx colon == -1 then authority else authority[0..<colon];
+  ip4: [4] u8;
+  if !bt_upnp_parse_ipv4(host_str, ip4[..]) {
+    ep.status = BT_UPNP_ERR_URL;
+    return ep;
+  }
+  port := 80;
+  if colon != -1 {
+    pstr := authority[colon + 1..<authority.count];
+    if pstr.count == 0 {
+      ep.status = BT_UPNP_ERR_PORT;
+      return ep;
+    }
+    port = 0;
+    for i: 0..<pstr.count {
+      ch := pstr[i];
+      if ch < '0' || ch > '9' {
+        ep.status = BT_UPNP_ERR_PORT;
+        return ep;
+      }
+      if i == 0 && ch == '0' {
+        ep.status = BT_UPNP_ERR_PORT;
+        return ep;
+      }
+      port = port * 10 + cast(int) (ch - '0');
+      if port > 65535 {
+        ep.status = BT_UPNP_ERR_PORT;
+        return ep;
+      }
+    }
+  }
+  if !bt_upnp_subnet24_ok(ip4, responder_ip4, allow_loopback) {
+    ep.status = BT_UPNP_ERR_SUBNET;
+    return ep;
+  }
+  raw_path := ifx slash == rest.count then "/" else rest[slash..<rest.count];
+  if !bt_upnp_path_clean_ok(raw_path) {
+    ep.status = BT_UPNP_ERR_PATH;
+    return ep;
+  }
+  for i: 0..<raw_path.count { ep.path[i] = raw_path[i]; }
+  ep.path_len = raw_path.count;
+  ep.host_ip4 = ip4;
+  ep.port = port;
+  ep.status = BT_UPNP_OK;
+  return ep;
+}
+
+bt_upnp_http_200_ok :: (line: string) -> bool #effects(all) {
+  if line.count < 12 { return false; }
+  ver_ok := line[0..<9] == "HTTP/1.1 " || line[0..<9] == "HTTP/1.0 ";
+  if !ver_ok { return false; }
+  if line[9..<12] != "200" { return false; }
+  return line.count == 12 || line[12] == ' ';
+}
+
+bt_upnp_line_end :: (s: string, from: int) -> int #effects(all) {
+  if from < 0 { return -1; }
+  i := from;
+  while i < s.count - 1 {
+    if s[i] == '\r' && s[i + 1] == '\n' { return i; }
+    i += 1;
+  }
+  return -1;
+}
+
+bt_upnp_trim :: (s: string) -> string #effects(all) {
+  a := 0;
+  b := s.count;
+  while a < b && (s[a] == ' ' || s[a] == '\t') { a += 1; }
+  while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') { b -= 1; }
+  return s[a..<b];
+}
+
+bt_upnp_first_line_end :: (s: string) -> int #effects(all) {
+  return bt_upnp_line_end(s, 0);
+}
+// and strictly enforce /24 private subnet confinement against responder_ip4.
+bt_upnp_parse_ssdp_location :: (resp: string, responder_ip4: [4] u8, allow_loopback: bool) -> BtUpnpEndpoint #effects(all) {
+  ep: BtUpnpEndpoint;
+  if resp.count > BT_UPNP_MAX_HEAD {
+    ep.status = BT_UPNP_ERR_HEADER;
+    return ep;
+  }
+  line_end := bt_upnp_first_line_end(resp);
+  if line_end < 0 || !bt_upnp_http_200_ok(resp[0..<line_end]) { // mutant: equivalent (line_end == 0 yields "" which bt_upnp_http_200_ok also rejects)
+    ep.status = BT_UPNP_ERR_STATUS;
+    return ep;
+  }
+  loc_found := false;
+  loc_val := "";
+  svc_kind := 0;
+  pos := line_end + 2;
+  end_headers := false;
+  while pos < resp.count { // mutant: equivalent (at pos == resp.count bt_upnp_line_end returns -1 and breaks)
+    next_crlf := bt_upnp_line_end(resp, pos);
+    if next_crlf < 0 { break; } // mutant: equivalent (next_crlf is either -1 or >= pos >= 14, never 0)
+    if next_crlf == pos {
+      end_headers = true;
+      break;
+    }
+    hline := resp[pos..<next_crlf];
+    pos = next_crlf + 2;
+    colon := -1;
+    for k: 0..<hline.count {
+      if hline[k] == ':' && colon == -1 { colon = k; }
+    }
+    if colon <= 0 {
+      ep.status = BT_UPNP_ERR_HEADER;
+      return ep;
+    }
+    hname := bt_upnp_trim(hline[0..<colon]);
+    hval := bt_upnp_trim(hline[colon + 1..<hline.count]);
+    if bt_upnp_eq_ci(hname, "location") {
+      if loc_found {
+        ep.status = BT_UPNP_ERR_HEADER;
+        return ep;
+      }
+      loc_found = true;
+      loc_val = hval;
+    } else if bt_upnp_eq_ci(hname, "st") {
+      if hval == BT_UPNP_URN_WANIP { svc_kind = BT_UPNP_SVC_WANIP; }
+      else if hval == BT_UPNP_URN_WANPPP { svc_kind = BT_UPNP_SVC_WANPPP; }
+    }
+  }
+  if !end_headers || !loc_found {
+    ep.status = BT_UPNP_ERR_HEADER;
+    return ep;
+  }
+  ep = bt_upnp_parse_http_url(loc_val, responder_ip4, allow_loopback);
+  if ep.status == BT_UPNP_OK {
+    ep.svc_kind = svc_kind;
+  }
+  return ep;
+}
+
+bt_upnp_find_sub :: (hay: string, from: int, needle: string) -> int #effects(all) {
+  if from < 0 || needle.count == 0 { return -1; }
+  limit := hay.count - needle.count + 1;
+  for i: from..<limit {
+    if hay[i] == needle[0] && hay[i..<i + needle.count] == needle { return i; }
+  }
+  return -1;
+}
+
+bt_upnp_has_sub :: (hay: string, needle: string) -> bool #effects(all) {
+  return bt_upnp_find_sub(hay, 0, needle) != -1;
+}
+
+bt_upnp_trim_xml :: (s: string) -> string #effects(all) {
+  a := 0;
+  b := s.count;
+  while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n') { a += 1; }
+  while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n') { b -= 1; }
+  return s[a..<b];
+}
+
+bt_upnp_ep_valid :: (ep: BtUpnpEndpoint, allow_loopback: bool) -> int #effects(all) {
+  if ep.status != BT_UPNP_OK || ep.port < 1 || ep.port > 65535 { return BT_UPNP_ERR_ARGS; }
+  if !bt_upnp_private_ipv4_ok(ep.host_ip4, allow_loopback) { return BT_UPNP_ERR_SUBNET; }
+  if ep.path_len < 1 || ep.path_len > BT_UPNP_MAX_PATH { return BT_UPNP_ERR_PATH; }
+  pbuf := ep.path;
+  if !bt_upnp_path_clean_ok(cast(string) pbuf[0..<ep.path_len]) { return BT_UPNP_ERR_PATH; }
+  return BT_UPNP_OK;
+}
+
+// Parse bounded UPnP IGD XML device description (<service>...<serviceType>...</serviceType>
+// ...<controlURL>...</controlURL>...</service>) and resolve controlURL strictly inside
+// the Location endpoint's /24 private IPv4 confinement boundary.
+bt_upnp_parse_control_url :: (xml: string, desc_ep: BtUpnpEndpoint, responder_ip4: [4] u8, allow_loopback: bool) -> BtUpnpEndpoint #effects(all) {
+  out: BtUpnpEndpoint;
+  ep_chk := bt_upnp_ep_valid(desc_ep, allow_loopback);
+  if ep_chk != BT_UPNP_OK {
+    out.status = ep_chk;
+    return out;
+  }
+  if !bt_upnp_subnet24_ok(desc_ep.host_ip4, responder_ip4, allow_loopback) {
+    out.status = BT_UPNP_ERR_SUBNET;
+    return out;
+  }
+  if xml.count > BT_UPNP_MAX_XML {
+    out.status = BT_UPNP_ERR_XML;
+    return out;
+  }
+  cursor := 0;
+  while cursor < xml.count { // mutant: equivalent (at cursor == xml.count bt_upnp_find_sub returns -1 and breaks)
+    s_open := bt_upnp_find_sub(xml, cursor, "<service>");
+    if s_open == -1 { break; }
+    body_start := s_open + 9;
+    s_close := bt_upnp_find_sub(xml, body_start, "</service>");
+    if s_close == -1 {
+      out.status = BT_UPNP_ERR_XML;
+      return out;
+    }
+    svc_block := xml[body_start..<s_close];
+    cursor = s_close + 10;
+
+    st_open := bt_upnp_find_sub(svc_block, 0, "<serviceType>");
+    if st_open == -1 { continue; }
+    st_close := bt_upnp_find_sub(svc_block, st_open + 13, "</serviceType>"); // mutant: equivalent (13->14 only shifts empty <serviceType></serviceType>, which has matched_svc == 0 either way)
+    if st_close == -1 { continue; }
+    st_val := bt_upnp_trim_xml(svc_block[st_open + 13..<st_close]);
+    matched_svc := 0;
+    if st_val == BT_UPNP_URN_WANIP { matched_svc = BT_UPNP_SVC_WANIP; }
+    else if st_val == BT_UPNP_URN_WANPPP { matched_svc = BT_UPNP_SVC_WANPPP; }
+    if matched_svc == 0 { continue; }
+
+    cu_open := bt_upnp_find_sub(svc_block, 0, "<controlURL>");
+    if cu_open == -1 {
+      out.status = BT_UPNP_ERR_XML;
+      return out;
+    }
+    cu_close := bt_upnp_find_sub(svc_block, cu_open + 12, "</controlURL>");
+    if cu_close == -1 {
+      out.status = BT_UPNP_ERR_XML;
+      return out;
+    }
+    cu_val := bt_upnp_trim_xml(svc_block[cu_open + 12..<cu_close]);
+    if cu_val.count == 0 {
+      out.status = BT_UPNP_ERR_PATH;
+      return out;
+    }
+    if cu_val.count >= 7 && bt_upnp_eq_ci(cu_val[0..<7], "http://") { // mutant: equivalent (a 7-byte "http://" is rejected by parse_http_url as ERR_URL, and has "://")
+      abs_ep := bt_upnp_parse_http_url(cu_val, responder_ip4, allow_loopback);
+      if abs_ep.status == BT_UPNP_OK { abs_ep.svc_kind = matched_svc; }
+      return abs_ep;
+    }
+    if bt_upnp_has_sub(cu_val, "://") {
+      out.status = BT_UPNP_ERR_SCHEME;
+      return out;
+    }
+    resolved: [BT_UPNP_MAX_PATH] u8;
+    rlen: int = ---;
+    if cu_val[0] == '/' {
+      if cu_val.count > BT_UPNP_MAX_PATH {
+        out.status = BT_UPNP_ERR_PATH;
+        return out;
+      }
+      for i: 0..<cu_val.count { resolved[i] = cu_val[i]; }
+      rlen = cu_val.count;
+    } else {
+      pbuf := desc_ep.path;
+      base_path := cast(string) pbuf[0..<desc_ep.path_len];
+      last_slash := 0;
+      for i: 2..<base_path.count { // base_path[0] is '/' and base_path[1] != '/' by bt_upnp_path_clean_ok
+        if base_path[i] == '/' { last_slash = i; }
+      }
+      prefix_len := last_slash + 1;
+      if cu_val.count > BT_UPNP_MAX_PATH - prefix_len {
+        out.status = BT_UPNP_ERR_PATH;
+        return out;
+      }
+      for i: 0..<prefix_len { resolved[i] = base_path[i]; }
+      for i: 0..<cu_val.count { resolved[prefix_len + i] = cu_val[i]; }
+      rlen = prefix_len + cu_val.count;
+    }
+    if !bt_upnp_path_clean_ok(cast(string) resolved[0..<rlen]) {
+      out.status = BT_UPNP_ERR_PATH;
+      return out;
+    }
+    out.host_ip4 = desc_ep.host_ip4;
+    out.port = desc_ep.port;
+    out.svc_kind = matched_svc;
+    out.path = resolved;
+    out.path_len = rlen;
+    out.status = BT_UPNP_OK;
+    return out;
+  }
+  out.status = BT_UPNP_ERR_XML;
+  return out;
+}
+
+bt_upnp_encode_http_get :: (ep: BtUpnpEndpoint, allow_loopback: bool, out: [] u8) -> int #effects(all) {
+  chk := bt_upnp_ep_valid(ep, allow_loopback);
+  if chk != BT_UPNP_OK { return chk; }
+  pbuf := ep.path;
+  path := cast(string) pbuf[0..<ep.path_len];
+
+  p := 0;
+  p = bt_upnp_append(out, p, "GET ");
+  p = bt_upnp_append(out, p, path);
+  p = bt_upnp_append(out, p, " HTTP/1.1\r\nHost: ");
+  p = bt_upnp_append_ip4(out, p, ep.host_ip4);
+  p = bt_upnp_append(out, p, ":");
+  p = bt_upnp_append_uint(out, p, ep.port);
+  p = bt_upnp_append(out, p, "\r\nConnection: close\r\n\r\n");
+  return ifx p < 0 then BT_UPNP_ERR_SHORT else p; // mutant: equivalent (p is -1 or >= 40, never 0)
+}
+
+bt_upnp_encode_soap_post :: (ep: BtUpnpEndpoint, allow_loopback: bool, action: string, body: string, out: [] u8) -> int #effects(all) {
+  chk := bt_upnp_ep_valid(ep, allow_loopback);
+  if chk != BT_UPNP_OK { return chk; }
+  urn := bt_upnp_svc_urn(ep.svc_kind);
+  if urn == "" { return BT_UPNP_ERR_ARGS; }
+  pbuf := ep.path;
+  path := cast(string) pbuf[0..<ep.path_len];
+
+  p := 0;
+  p = bt_upnp_append(out, p, "POST ");
+  p = bt_upnp_append(out, p, path);
+  p = bt_upnp_append(out, p, " HTTP/1.1\r\nHost: ");
+  p = bt_upnp_append_ip4(out, p, ep.host_ip4);
+  p = bt_upnp_append(out, p, ":");
+  p = bt_upnp_append_uint(out, p, ep.port);
+  p = bt_upnp_append(out, p, "\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"");
+  p = bt_upnp_append(out, p, urn);
+  p = bt_upnp_append(out, p, "#");
+  p = bt_upnp_append(out, p, action);
+  p = bt_upnp_append(out, p, "\"\r\nContent-Length: ");
+  p = bt_upnp_append_uint(out, p, body.count);
+  p = bt_upnp_append(out, p, "\r\nConnection: close\r\n\r\n");
+  p = bt_upnp_append(out, p, body);
+  return ifx p < 0 then BT_UPNP_ERR_SHORT else p; // mutant: equivalent (p is -1 or >= 150, never 0)
+}
+
+bt_upnp_encode_add_mapping :: (ep: BtUpnpEndpoint, internal_client_ip4: [4] u8, allow_loopback: bool, external_port: int, internal_port: int, is_tcp: bool, lease_sec: int, out: [] u8) -> int #effects(all) {
+  if external_port < 1 || external_port > 65535 || internal_port < 1 || internal_port > 65535 {
+    return BT_UPNP_ERR_PORT;
+  }
+  if lease_sec < 0 || lease_sec > BT_UPNP_MAX_LEASE_SEC {
+    return BT_UPNP_ERR_ARGS;
+  }
+  if !bt_upnp_subnet24_ok(internal_client_ip4, ep.host_ip4, allow_loopback) {
+    return BT_UPNP_ERR_SUBNET;
+  }
+  urn := bt_upnp_svc_urn(ep.svc_kind);
+  if urn == "" { return BT_UPNP_ERR_ARGS; }
+  proto := ifx is_tcp then "TCP" else "UDP";
+
+  xml_buf: [1024] u8;
+  b := 0;
+  b = bt_upnp_append(xml_buf[..], b, "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:AddPortMapping xmlns:u=\"");
+  b = bt_upnp_append(xml_buf[..], b, urn);
+  b = bt_upnp_append(xml_buf[..], b, "\"><NewRemoteHost></NewRemoteHost><NewExternalPort>");
+  b = bt_upnp_append_uint(xml_buf[..], b, external_port);
+  b = bt_upnp_append(xml_buf[..], b, "</NewExternalPort><NewProtocol>");
+  b = bt_upnp_append(xml_buf[..], b, proto);
+  b = bt_upnp_append(xml_buf[..], b, "</NewProtocol><NewInternalPort>");
+  b = bt_upnp_append_uint(xml_buf[..], b, internal_port);
+  b = bt_upnp_append(xml_buf[..], b, "</NewInternalPort><NewInternalClient>");
+  b = bt_upnp_append_ip4(xml_buf[..], b, internal_client_ip4);
+  b = bt_upnp_append(xml_buf[..], b, "</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>OpenAgents</NewPortMappingDescription><NewLeaseDuration>");
+  b = bt_upnp_append_uint(xml_buf[..], b, lease_sec);
+  b = bt_upnp_append(xml_buf[..], b, "</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>");
+  return bt_upnp_encode_soap_post(ep, allow_loopback, "AddPortMapping", cast(string) xml_buf[0..<b], out);
+}
+
+bt_upnp_clamp_max :: (val: int, cap: int) -> int #effects(all) {
+  return ifx val > cap then cap else val; // mutant: equivalent (at val == cap both branches yield cap)
+}
+
+// Fire-and-close DeletePortMapping HTTP/SOAP builder + <= 100 ms quit budget.
+bt_upnp_encode_delete_mapping :: (ep: BtUpnpEndpoint, allow_loopback: bool, external_port: int, is_tcp: bool, requested_budget_ms: int, out: [] u8) -> BtUpnpUnmapPlan #effects(all) {
+  plan: BtUpnpUnmapPlan;
+  if requested_budget_ms < 0 {
+    return plan;
+  }
+  if external_port < 1 || external_port > 65535 {
+    plan.status = BT_UPNP_ERR_PORT;
+    return plan;
+  }
+  urn := bt_upnp_svc_urn(ep.svc_kind);
+  if urn == "" {
+    return plan;
+  }
+  proto := ifx is_tcp then "TCP" else "UDP";
+  xml_buf: [768] u8;
+  b := 0;
+  b = bt_upnp_append(xml_buf[..], b, "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:DeletePortMapping xmlns:u=\"");
+  b = bt_upnp_append(xml_buf[..], b, urn);
+  b = bt_upnp_append(xml_buf[..], b, "\"><NewRemoteHost></NewRemoteHost><NewExternalPort>");
+  b = bt_upnp_append_uint(xml_buf[..], b, external_port);
+  b = bt_upnp_append(xml_buf[..], b, "</NewExternalPort><NewProtocol>");
+  b = bt_upnp_append(xml_buf[..], b, proto);
+  b = bt_upnp_append(xml_buf[..], b, "</NewProtocol></u:DeletePortMapping></s:Body></s:Envelope>");
+  n := bt_upnp_encode_soap_post(ep, allow_loopback, "DeletePortMapping", cast(string) xml_buf[0..<b], out);
+  if n < 0 { // mutant: equivalent (n is negative error or > 200 SOAP bytes)
+    plan.status = n;
+    return plan;
+  }
+  plan.status = BT_UPNP_OK;
+  plan.http_bytes = n;
+  plan.budget_ms = bt_upnp_clamp_max(requested_budget_ms, BT_UPNP_UNMAP_MAX_MS);
+  return plan;
+}
+
+bt_upnp_soap_response_ok :: (http_resp: string) -> bool #effects(all) {
+  if http_resp.count > BT_UPNP_MAX_XML { return false; }
+  line_end := bt_upnp_first_line_end(http_resp);
+  if line_end < 0 || !bt_upnp_http_200_ok(http_resp[0..<line_end]) { // mutant: equivalent (line_end == 0 yields "" which http_200_ok rejects)
+    return false;
+  }
+  body := http_resp[line_end..<http_resp.count];
+  if bt_upnp_has_sub(body, "UPnPError") { return false; }
+  if bt_upnp_has_sub(body, ":Fault>") { return false; }
+  if bt_upnp_has_sub(body, "<Fault>") { return false; }
+  return true;
+}
+
+#test "SSDP M-SEARCH encoder, string/line primitives, and private /24 subnet confinement" {
+  #assert BT_UPNP_SSDP_PORT == 1900;
+  #assert BT_UPNP_SSDP_IP4[0] == 239 && BT_UPNP_SSDP_IP4[1] == 255 && BT_UPNP_SSDP_IP4[2] == 255 && BT_UPNP_SSDP_IP4[3] == 250;
+
+  // Case-folding boundary tests: '@' (64), 'A' (65), 'Z' (90), '[' (91), index 0 mismatch
+  #assert bt_upnp_eq_ci("Az@[", "aZ@[");
+  #assert !bt_upnp_eq_ci("A", "@") && !bt_upnp_eq_ci("a", "@");
+  #assert !bt_upnp_eq_ci("Z", "[") && !bt_upnp_eq_ci("z", "[") && !bt_upnp_eq_ci("[", "{");
+  #assert !bt_upnp_eq_ci("xa", "ya") && !bt_upnp_eq_ci("ab", "abc");
+
+  // Trim & line_end & find_sub & find_byte exact boundary tests
+  #assert bt_upnp_find_byte("/abc", '/') == 0 && bt_upnp_find_byte("a:b", ':') == 1 && bt_upnp_find_byte("abc", ':') == -1;
+  #assert bt_upnp_first_line_end("\r\nok") == 0 && bt_upnp_first_line_end("x\r\n") == 1;
+  #assert bt_upnp_trim("   ") == "" && bt_upnp_trim("\t\t") == "" && bt_upnp_trim(" a ") == "a";
+  #assert bt_upnp_trim_xml(" \r\n\t ") == "" && bt_upnp_trim_xml("\r\nx\r\n") == "x";
+  #assert bt_upnp_line_end("abc", -1) == -1;
+  #assert bt_upnp_line_end("", 0) == -1 && bt_upnp_line_end("\r", 0) == -1;
+  #assert bt_upnp_line_end("\r\n", 0) == 0;
+  #assert bt_upnp_line_end("a\rb\nx\r\n", 0) == 5;
+  #assert bt_upnp_find_sub("abc", -1, "a") == -1;
+  #assert bt_upnp_find_sub("abc", 0, "") == -1;
+  #assert bt_upnp_find_sub("abcd", 2, "cd") == 2;
+  #assert bt_upnp_find_sub("abcd", 2, "cde") == -1;
+  #assert bt_upnp_find_sub("abcd", 3, "cd") == -1;
+  #assert bt_upnp_has_sub("xyz", "x") && bt_upnp_has_sub("xyz", "z") && !bt_upnp_has_sub("xyz", "w");
+
+  buf: [256] u8;
+  n_ip := bt_upnp_encode_msearch(BT_UPNP_SVC_WANIP, buf[..]);
+  #assert n_ip > 0 && cast(string) buf[0..<n_ip] == "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:service:WANIPConnection:1\r\n\r\n";
+  #assert bt_upnp_encode_msearch(BT_UPNP_SVC_WANIP, buf[0..<n_ip]) == n_ip;
+  #assert bt_upnp_encode_msearch(BT_UPNP_SVC_WANIP, buf[0..<n_ip - 1]) == BT_UPNP_ERR_SHORT;
+
+  n_ppp := bt_upnp_encode_msearch(BT_UPNP_SVC_WANPPP, buf[..]);
+  #assert n_ppp > 0 && cast(string) buf[0..<n_ppp] == "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:service:WANPPPConnection:1\r\n\r\n";
+  #assert bt_upnp_encode_msearch(0, buf[..]) == BT_UPNP_ERR_ARGS;
+  #assert bt_upnp_encode_msearch(3, buf[..]) == BT_UPNP_ERR_ARGS;
+  #assert bt_upnp_append(buf[..], -1, "a") == -1;
+  #assert bt_upnp_append_uint(buf[..], -1, 5) == -1;
+  #assert bt_upnp_append_uint(buf[..], 0, -1) == -1;
+  #assert bt_upnp_append_uint(buf[0..<4], 2, 123) == -1;
+  #assert bt_upnp_append_uint(buf[0..<5], 2, 123) == 5 && cast(string) buf[2..<5] == "123";
+  #assert bt_upnp_append_uint(buf[0..<1], 0, 0) == 1 && buf[0] == '0';
+  #assert bt_upnp_append_uint(buf[0..<0], 0, 0) == -1;
+
+  // Private IPv4 and /24 subnet checks
+  #assert bt_upnp_private_ipv4_ok([4] u8.[10, 0, 0, 1], false);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[9, 0, 0, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[11, 0, 0, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[172, 15, 0, 1], true);
+  #assert bt_upnp_private_ipv4_ok([4] u8.[172, 16, 0, 1], false);
+  #assert bt_upnp_private_ipv4_ok([4] u8.[172, 31, 0, 1], false);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[172, 32, 0, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[171, 20, 0, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[173, 20, 0, 1], true);
+  #assert bt_upnp_private_ipv4_ok([4] u8.[192, 168, 1, 1], false);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[192, 167, 1, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[192, 169, 1, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[191, 168, 1, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[193, 168, 1, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[100, 63, 1, 1], true);
+  #assert bt_upnp_private_ipv4_ok([4] u8.[100, 64, 1, 1], false);
+  #assert bt_upnp_private_ipv4_ok([4] u8.[100, 127, 1, 1], false);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[100, 128, 1, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[99, 64, 1, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[101, 64, 1, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[127, 0, 0, 1], false);
+  #assert bt_upnp_private_ipv4_ok([4] u8.[127, 0, 0, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[126, 0, 0, 1], true);
+  #assert !bt_upnp_private_ipv4_ok([4] u8.[128, 0, 0, 1], true);
+
+  gw := [4] u8.[192, 168, 1, 1];
+  #assert bt_upnp_subnet24_ok([4] u8.[192, 168, 1, 254], gw, false);
+  #assert !bt_upnp_subnet24_ok([4] u8.[192, 168, 2, 1], gw, true);
+  #assert !bt_upnp_subnet24_ok([4] u8.[192, 167, 1, 1], gw, true);
+  #assert !bt_upnp_subnet24_ok([4] u8.[10, 168, 1, 1], gw, true);
+  #assert !bt_upnp_subnet24_ok([4] u8.[127, 0, 0, 1], gw, true);
+  #assert !bt_upnp_subnet24_ok([4] u8.[127, 0, 0, 1], [4] u8.[127, 0, 0, 1], false);
+  #assert bt_upnp_subnet24_ok([4] u8.[127, 0, 0, 1], [4] u8.[127, 0, 0, 1], true);
+  #assert !bt_upnp_subnet24_ok([4] u8.[8, 8, 8, 1], [4] u8.[8, 8, 8, 2], true);
+}
+
+#test "SSDP Location URL parser blocks SSRF, localhost, WAN, traversal, credentials, and bad schemes" {
+  gw := [4] u8.[192, 168, 1, 1];
+  ssdp_ok := "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLocation:  http://192.168.1.1:5000/root!Desc.xml \r\nST: urn:schemas-upnp-org:service:WANIPConnection:1\r\n\r\n";
+  ep := bt_upnp_parse_ssdp_location(ssdp_ok, gw, false);
+  #assert ep.status == BT_UPNP_OK && ep.port == 5000 && ep.svc_kind == BT_UPNP_SVC_WANIP;
+  #assert ep.host_ip4[0] == 192 && ep.host_ip4[1] == 168 && ep.host_ip4[2] == 1 && ep.host_ip4[3] == 1;
+  #assert cast(string) ep.path[0..<ep.path_len] == "/root!Desc.xml";
+
+  // HTTP/1.0 200 + default port 80 + empty path -> "/" + WANPPPConnection:1 + empty header value "X:"
+  ssdp_ppp := "HTTP/1.0 200\r\nX:\r\nLocation:\tHTTP://192.168.1.254\t\r\nst:\turn:schemas-upnp-org:service:WANPPPConnection:1\t\r\n\r\n";
+  ep_ppp := bt_upnp_parse_ssdp_location(ssdp_ppp, gw, false);
+  #assert ep_ppp.status == BT_UPNP_OK && ep_ppp.port == 80 && ep_ppp.svc_kind == BT_UPNP_SVC_WANPPP;
+  #assert cast(string) ep_ppp.path[0..<ep_ppp.path_len] == "/";
+
+  ssdp_other_st := "HTTP/1.1 200 OK\r\nLocation: http://192.168.1.1:9999/a\r\nST: upnp:rootdevice\r\n\r\n";
+  ep_ost := bt_upnp_parse_ssdp_location(ssdp_other_st, gw, false);
+  #assert ep_ost.status == BT_UPNP_OK && ep_ost.port == 9999 && ep_ost.svc_kind == 0;
+
+  ssdp_min_max := "HTTP/1.1 200 OK\r\nLocation: http://192.168.1.1:1/z\r\n\r\n";
+  #assert bt_upnp_parse_ssdp_location(ssdp_min_max, gw, false).port == 1;
+  ssdp_max_port := "HTTP/1.1 200 OK\r\nLocation: http://192.168.1.1:65535/z\r\n\r\n";
+  #assert bt_upnp_parse_ssdp_location(ssdp_max_port, gw, false).port == 65535;
+
+  // SSRF refusals: localhost, different /24, WAN IP, DNS hostname
+  #assert bt_upnp_parse_http_url("http://127.0.0.1:8080/desc.xml", gw, true).status == BT_UPNP_ERR_SUBNET;
+  #assert bt_upnp_parse_http_url("http://127.0.0.1:8080/desc.xml", [4] u8.[127, 0, 0, 1], false).status == BT_UPNP_ERR_SUBNET;
+  #assert bt_upnp_parse_http_url("http://192.168.2.1:80/desc.xml", gw, false).status == BT_UPNP_ERR_SUBNET;
+  #assert bt_upnp_parse_http_url("http://8.8.8.8:80/desc.xml", gw, false).status == BT_UPNP_ERR_SUBNET;
+  #assert bt_upnp_parse_http_url("http://router.local:80/desc.xml", gw, false).status == BT_UPNP_ERR_URL;
+
+  // Scheme, short URLs, credentials, query, fragment, backslash, traversal, double slash, port errors
+  #assert bt_upnp_parse_http_url("http:/", gw, false).status == BT_UPNP_ERR_URL;
+  #assert bt_upnp_parse_http_url("https:/", gw, false).status == BT_UPNP_ERR_SCHEME;
+  #assert bt_upnp_parse_http_url("http://", gw, false).status == BT_UPNP_ERR_URL;
+  #assert bt_upnp_parse_http_url("http:///a", gw, false).status == BT_UPNP_ERR_URL;
+  #assert bt_upnp_parse_http_url("http://:80/a", gw, false).status == BT_UPNP_ERR_URL;
+  #assert bt_upnp_parse_http_url("https://192.168.1.1/desc.xml", gw, false).status == BT_UPNP_ERR_SCHEME;
+  #assert bt_upnp_parse_http_url("file:///etc/passwd", gw, false).status == BT_UPNP_ERR_SCHEME;
+  #assert bt_upnp_parse_http_url("http://admin:pw@192.168.1.1/d.xml", gw, false).status == BT_UPNP_ERR_URL;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/d.xml?x=1", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/d.xml#frag", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/a\\b", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/a b", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/a@b", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/../etc/passwd", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/a/..", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/./a", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1//", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/..ok/a!~", gw, false).status == BT_UPNP_OK;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/a\"b", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/a<b", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/a>b", gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:0/d.xml", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:080/d.xml", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:65536/d.xml", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:100000/d.xml", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/d.xml", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:8/d.xml", gw, false).port == 8;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:8:/d.xml", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:8/a", gw, false).status == BT_UPNP_OK;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:8/a", gw, false).port == 8;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1/:bad", gw, false).status == BT_UPNP_OK;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/a", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:9a/d.xml", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/d", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/x", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/y", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/z", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/w", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/q", gw, false).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:/r", gw, false).status == BT_UPNP_ERR_PORT;
+  // Port char boundary '/' (47) and ':' (58) — note second ':' is caught as double colon, so test ';' (59) and '/' (47) and '0'..'9'
+  #assert bt_upnp_parse_http_url("http://192.168.1.1:1;/d.xml", gw, false).status == BT_UPNP_ERR_PORT;
+  p_colon_hack := "http://192.168.1.1:9X/d.xml";
+  p_cbuf: [27] u8;
+  for i: 0..<27 { p_cbuf[i] = p_colon_hack[i]; }
+  p_cbuf[20] = 58; // ':' -> caught by double-colon; test 59 (';') and 47 ('/')
+  p_cbuf[20] = 47; // '/' -> slash! So test 46 ('.') < '0' and 59 (';') > '9'!
+  p_cbuf[20] = '.';
+  #assert bt_upnp_parse_http_url(cast(string) p_cbuf[..], gw, false).status == BT_UPNP_ERR_PORT;
+  // Wait: to test ch > '9' (57 -> 58 ':'), ':' in authority is caught by colon scan, so ':' can never appear in pstr!
+  // Let's test ';' (59) and also verify IPv4 ':' (58):
+  ip4: [4] u8;
+  #assert bt_upnp_parse_ipv4("0.9.19.255", ip4[..]) && ip4[0] == 0 && ip4[1] == 9 && ip4[2] == 19 && ip4[3] == 255;
+  #assert !bt_upnp_parse_ipv4("", ip4[..]);
+  #assert !bt_upnp_parse_ipv4("256.0.0.1", ip4[..]);
+  #assert !bt_upnp_parse_ipv4("192.168.01.1", ip4[..]);
+  #assert !bt_upnp_parse_ipv4("192.168.00.1", ip4[..]);
+  #assert !bt_upnp_parse_ipv4("1.2.3", ip4[..]);
+  #assert !bt_upnp_parse_ipv4("1.2.3.", ip4[..]);
+  #assert !bt_upnp_parse_ipv4("1.2.3.4.5", ip4[..]);
+  #assert !bt_upnp_parse_ipv4("1.2.3.:", ip4[..]);
+  #assert !bt_upnp_parse_ipv4("1:.2.3.4", ip4[..]);
+  #assert !bt_upnp_parse_ipv4("1/.2.3.4", ip4[..]);
+  #assert !bt_upnp_parse_ipv4("10.0.0.1", ip4[0..<3]);
+
+  // URL / path length limits
+  url513: [513] u8;
+  pre := "http://10.0.0.1/";
+  for i: 0..<pre.count { url513[i] = pre[i]; }
+  for i: pre.count..<513 { url513[i] = 'a'; }
+  #assert bt_upnp_parse_http_url(cast(string) url513[..], [4] u8.[10, 0, 0, 1], false).status == BT_UPNP_ERR_URL;
+  #assert bt_upnp_parse_http_url(cast(string) url513[0..<512], [4] u8.[10, 0, 0, 1], false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_http_url(cast(string) url513[0..<15 + BT_UPNP_MAX_PATH], [4] u8.[10, 0, 0, 1], false).status == BT_UPNP_OK;
+  #assert bt_upnp_parse_http_url(cast(string) url513[0..<15 + BT_UPNP_MAX_PATH + 1], [4] u8.[10, 0, 0, 1], false).status == BT_UPNP_ERR_PATH;
+
+  #assert !bt_upnp_path_clean_ok("");
+  #assert !bt_upnp_path_clean_ok("abc");
+  #assert bt_upnp_path_clean_ok("/");
+  #assert !bt_upnp_path_clean_ok("//");
+  p_del: [2] u8 = [2] u8.['/', 127];
+  #assert !bt_upnp_path_clean_ok(cast(string) p_del[..]);
+
+  // SSDP header edge cases
+  #assert bt_upnp_parse_ssdp_location("short", gw, false).status == BT_UPNP_ERR_STATUS;
+  #assert bt_upnp_parse_ssdp_location("\r\nLocation: http://192.168.1.1/\r\n\r\n", gw, false).status == BT_UPNP_ERR_STATUS;
+  #assert bt_upnp_parse_ssdp_location("HTTP/1.1 200 OK\r\n", gw, false).status == BT_UPNP_ERR_HEADER;
+  #assert bt_upnp_parse_ssdp_location("HTTP/1.1 404 Not Found\r\nLocation: http://192.168.1.1/\r\n\r\n", gw, false).status == BT_UPNP_ERR_STATUS;
+  #assert bt_upnp_parse_ssdp_location("HTTP/2.0 200 OK\r\nLocation: http://192.168.1.1/\r\n\r\n", gw, false).status == BT_UPNP_ERR_STATUS;
+  #assert bt_upnp_parse_ssdp_location("HTTP/1.1 2000 OK\r\nLocation: http://192.168.1.1/\r\n\r\n", gw, false).status == BT_UPNP_ERR_STATUS;
+  #assert bt_upnp_parse_ssdp_location("HTTP/1.1 20\r\nLocation: http://192.168.1.1/\r\n\r\n", gw, false).status == BT_UPNP_ERR_STATUS;
+  #assert bt_upnp_parse_ssdp_location("HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\n\r\n", gw, false).status == BT_UPNP_ERR_HEADER;
+  #assert bt_upnp_parse_ssdp_location("HTTP/1.1 200 OK\r\nLocation: http://192.168.1.1/\r\nLocation: http://192.168.1.1/\r\n\r\n", gw, false).status == BT_UPNP_ERR_HEADER;
+  #assert bt_upnp_parse_ssdp_location("HTTP/1.1 200 OK\r\n: bad\r\n\r\n", gw, false).status == BT_UPNP_ERR_HEADER;
+  #assert bt_upnp_parse_ssdp_location("HTTP/1.1 200 OK\r\n::bad\r\nLocation: http://192.168.1.1/\r\n\r\n", gw, false).status == BT_UPNP_ERR_HEADER;
+  #assert bt_upnp_parse_ssdp_location("HTTP/1.1 200 OK\r\nbadheader\r\n\r\n", gw, false).status == BT_UPNP_ERR_HEADER;
+  #assert bt_upnp_parse_ssdp_location("HTTP/1.1 200 OK\r\nLocation: http://192.168.1.1/\r\n", gw, false).status == BT_UPNP_ERR_HEADER;
+  big_head: [BT_UPNP_MAX_HEAD + 1] u8;
+  for i: 0..<big_head.count { big_head[i] = 'a'; }
+  #assert bt_upnp_parse_ssdp_location(cast(string) big_head[..], gw, false).status == BT_UPNP_ERR_HEADER;
+  exact_head: [BT_UPNP_MAX_HEAD] u8;
+  h_pre := "HTTP/1.1 200 OK\r\nLocation: http://192.168.1.1/\r\nX-Pad: ";
+  h_suf := "\r\n\r\n";
+  for i: 0..<h_pre.count { exact_head[i] = h_pre[i]; }
+  for i: h_pre.count..<BT_UPNP_MAX_HEAD - h_suf.count { exact_head[i] = 'p'; }
+  for i: 0..<h_suf.count { exact_head[BT_UPNP_MAX_HEAD - h_suf.count + i] = h_suf[i]; }
+  #assert bt_upnp_parse_ssdp_location(cast(string) exact_head[..], gw, false).status == BT_UPNP_OK;
+}
+
+#test "UPnP XML service controlURL parser and exact SOAP AddPortMapping / DeletePortMapping envelopes" {
+  gw := [4] u8.[192, 168, 1, 1];
+  cli := [4] u8.[192, 168, 1, 55];
+  desc := bt_upnp_parse_http_url("http://192.168.1.1:5000/upnp/rootDesc.xml", gw, false);
+  #assert desc.status == BT_UPNP_OK;
+
+  // Also test relative resolution when desc path is "/" (path_len == 1, no second slash!)
+  desc_root := bt_upnp_parse_http_url("http://192.168.1.1:5000/", gw, false);
+  xml_root_rel := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>ctl</controlURL></service>";
+  ctl_root := bt_upnp_parse_control_url(xml_root_rel, desc_root, gw, false);
+  #assert ctl_root.status == BT_UPNP_OK && cast(string) ctl_root.path[0..<ctl_root.path_len] == "/ctl";
+
+  // Max-length desc_ep.path_len == 256 passes bt_upnp_ep_valid
+  desc_max := desc_root;
+  for i: 1..<BT_UPNP_MAX_PATH { desc_max.path[i] = 'm'; }
+  desc_max.path_len = BT_UPNP_MAX_PATH;
+  #assert bt_upnp_ep_valid(desc_max, false) == BT_UPNP_OK;
+
+  xml_rel := "<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType><controlURL>/ctl/Common</controlURL></service><service><serviceType>\r\n\t urn:schemas-upnp-org:service:WANIPConnection:1 \r\n\t</serviceType><controlURL> ctl/IPConn </controlURL></service></serviceList></device></root>";
+  ctl := bt_upnp_parse_control_url(xml_rel, desc, gw, false);
+  #assert ctl.status == BT_UPNP_OK && ctl.svc_kind == BT_UPNP_SVC_WANIP && ctl.port == 5000;
+  #assert cast(string) ctl.path[0..<ctl.path_len] == "/upnp/ctl/IPConn";
+
+  xml_abs_path := "<service><controlURL>/wan/ppp</controlURL><serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType></service>";
+  ctl_ppp := bt_upnp_parse_control_url(xml_abs_path, desc, gw, false);
+  #assert ctl_ppp.status == BT_UPNP_OK && ctl_ppp.svc_kind == BT_UPNP_SVC_WANPPP;
+  #assert cast(string) ctl_ppp.path[0..<ctl_ppp.path_len] == "/wan/ppp";
+
+  xml_full_url := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>http://192.168.1.1:5001/soap/wan</controlURL></service>";
+  ctl_full := bt_upnp_parse_control_url(xml_full_url, desc, gw, false);
+  #assert ctl_full.status == BT_UPNP_OK && ctl_full.port == 5001 && ctl_full.svc_kind == BT_UPNP_SVC_WANIP;
+  #assert cast(string) ctl_full.path[0..<ctl_full.path_len] == "/soap/wan";
+
+  // Exact 256-byte absolute and relative controlURLs succeed; 257-byte rejected
+  exact_abs_xml: [600] u8;
+  lp1 := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/";
+  lp2 := "</controlURL></service>";
+  p := bt_upnp_append(exact_abs_xml[..], 0, lp1);
+  for i: 0..<BT_UPNP_MAX_PATH - 1 { exact_abs_xml[p + i] = 'x'; }
+  p += BT_UPNP_MAX_PATH - 1;
+  p_end := bt_upnp_append(exact_abs_xml[..], p, lp2);
+  #assert bt_upnp_parse_control_url(cast(string) exact_abs_xml[0..<p_end], desc, gw, false).status == BT_UPNP_OK;
+  exact_abs_xml[p] = 'x';
+  p_end2 := bt_upnp_append(exact_abs_xml[..], p + 1, lp2);
+  #assert bt_upnp_parse_control_url(cast(string) exact_abs_xml[0..<p_end2], desc, gw, false).status == BT_UPNP_ERR_PATH;
+
+  exact_rel_xml: [600] u8;
+  lp1_rel := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>";
+  p = bt_upnp_append(exact_rel_xml[..], 0, lp1_rel);
+  // desc prefix "/upnp/" is 6 bytes -> 250 relative chars = exact 256; 251 = ERR_PATH
+  for i: 0..<250 { exact_rel_xml[p + i] = 'r'; }
+  p += 250;
+  p_end = bt_upnp_append(exact_rel_xml[..], p, lp2);
+  #assert bt_upnp_parse_control_url(cast(string) exact_rel_xml[0..<p_end], desc, gw, false).status == BT_UPNP_OK;
+  exact_rel_xml[p] = 'r';
+  p_end2 = bt_upnp_append(exact_rel_xml[..], p + 1, lp2);
+  #assert bt_upnp_parse_control_url(cast(string) exact_rel_xml[0..<p_end2], desc, gw, false).status == BT_UPNP_ERR_PATH;
+
+  // SSRF / malformed XML refusals
+  xml_ssrf := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>http://127.0.0.1:8080/admin</controlURL></service>";
+  #assert bt_upnp_parse_control_url(xml_ssrf, desc, gw, false).status == BT_UPNP_ERR_SUBNET;
+  xml_https := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>https://192.168.1.1/soap</controlURL></service>";
+  #assert bt_upnp_parse_control_url(xml_https, desc, gw, false).status == BT_UPNP_ERR_SCHEME;
+  xml_trav := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>../secret</controlURL></service>";
+  #assert bt_upnp_parse_control_url(xml_trav, desc, gw, false).status == BT_UPNP_ERR_PATH;
+  xml_empty_cu := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>   </controlURL></service>";
+  #assert bt_upnp_parse_control_url(xml_empty_cu, desc, gw, false).status == BT_UPNP_ERR_PATH;
+  xml_no_cu := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType></service>";
+  #assert bt_upnp_parse_control_url(xml_no_cu, desc, gw, false).status == BT_UPNP_ERR_XML;
+  xml_unclosed_cu := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/x</service>";
+  #assert bt_upnp_parse_control_url(xml_unclosed_cu, desc, gw, false).status == BT_UPNP_ERR_XML;
+  xml_no_st := "<service><foo>bar</foo></service><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ok</controlURL></service>";
+  #assert bt_upnp_parse_control_url(xml_no_st, desc, gw, false).status == BT_UPNP_OK;
+  xml_unclosed_st := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</service><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ok2</controlURL></service>";
+  #assert bt_upnp_parse_control_url(xml_unclosed_st, desc, gw, false).status == BT_UPNP_OK;
+  xml_unclosed_svc := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ok</controlURL>";
+  #assert bt_upnp_parse_control_url(xml_unclosed_svc, desc, gw, false).status == BT_UPNP_ERR_XML;
+  xml_other_only := "<root><service><serviceType>urn:other:1</serviceType><controlURL>/x</controlURL></service></root>";
+  #assert bt_upnp_parse_control_url(xml_other_only, desc, gw, false).status == BT_UPNP_ERR_XML;
+
+  // Test 2-char directory "/a/b.xml" (slash at index 2) and empty <service></service> before valid service
+  desc_a := bt_upnp_parse_http_url("http://192.168.1.1:5000/a/b.xml", gw, false);
+  ctl_a := bt_upnp_parse_control_url("<service></service><service><serviceType></serviceType></service><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>c</controlURL></service>", desc_a, gw, false);
+  #assert ctl_a.status == BT_UPNP_OK && cast(string) ctl_a.path[0..<ctl_a.path_len] == "/a/c";
+
+  xml_zero_cu := "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL></controlURL></service>";
+  #assert bt_upnp_parse_control_url(xml_zero_cu, desc, gw, false).status == BT_UPNP_ERR_PATH;
+
+  bad_desc_path := desc;
+  bad_desc_path.path_len = 0;
+  #assert bt_upnp_parse_control_url(xml_zero_cu, bad_desc_path, gw, false).status == BT_UPNP_ERR_PATH;
+  #assert bt_upnp_parse_control_url(xml_rel, desc, [4] u8.[192, 168, 9, 1], false).status == BT_UPNP_ERR_SUBNET;
+
+  big_xml: [BT_UPNP_MAX_XML + 1] u8;
+  for i: 0..<xml_abs_path.count { big_xml[i] = xml_abs_path[i]; }
+  for i: xml_abs_path.count..<big_xml.count { big_xml[i] = ' '; }
+  #assert bt_upnp_parse_control_url(cast(string) big_xml[0..<BT_UPNP_MAX_XML], desc, gw, false).status == BT_UPNP_OK;
+  #assert bt_upnp_parse_control_url(cast(string) big_xml[..], desc, gw, false).status == BT_UPNP_ERR_XML;
+
+  // Endpoint validator boundary checks (ports 0, 1, 65535, 65536; path_len 0, 1, 256, 257)
+  http_buf: [2048] u8;
+  ep_min := desc_root;
+  ep_min.port = 1;
+  #assert bt_upnp_ep_valid(ep_min, false) == BT_UPNP_OK;
+  ep_max_p := desc_root;
+  ep_max_p.port = 65535;
+  #assert bt_upnp_ep_valid(ep_max_p, false) == BT_UPNP_OK;
+  bad_ep := ctl;
+  bad_ep.port = 0;
+  #assert bt_upnp_encode_http_get(bad_ep, false, http_buf[..]) == BT_UPNP_ERR_ARGS;
+  bad_ep.port = 65536;
+  #assert bt_upnp_encode_http_get(bad_ep, false, http_buf[..]) == BT_UPNP_ERR_ARGS;
+  bad_ep = ctl;
+  bad_ep.host_ip4 = [4] u8.[8, 8, 8, 8];
+  #assert bt_upnp_encode_http_get(bad_ep, false, http_buf[..]) == BT_UPNP_ERR_SUBNET;
+  bad_ep = ctl;
+  bad_ep.path_len = 0;
+  #assert bt_upnp_encode_http_get(bad_ep, false, http_buf[..]) == BT_UPNP_ERR_PATH;
+  bad_ep.path_len = BT_UPNP_MAX_PATH + 1;
+  #assert bt_upnp_encode_http_get(bad_ep, false, http_buf[..]) == BT_UPNP_ERR_PATH;
+  bad_ep = ctl;
+  bad_ep.path[0] = 'x';
+  #assert bt_upnp_encode_http_get(bad_ep, false, http_buf[..]) == BT_UPNP_ERR_PATH;
+
+  gn := bt_upnp_encode_http_get(desc, false, http_buf[..]);
+  #assert gn > 0 && cast(string) http_buf[0..<gn] == "GET /upnp/rootDesc.xml HTTP/1.1\r\nHost: 192.168.1.1:5000\r\nConnection: close\r\n\r\n";
+  #assert bt_upnp_encode_http_get(desc, false, http_buf[0..<gn]) == gn;
+  #assert bt_upnp_encode_http_get(desc, false, http_buf[0..<gn - 1]) == BT_UPNP_ERR_SHORT;
+
+  #assert bt_upnp_encode_soap_post(bad_ep, false, "Act", "<x/>", http_buf[..]) == BT_UPNP_ERR_PATH;
+  no_svc := ctl;
+  no_svc.svc_kind = 0;
+  #assert bt_upnp_encode_soap_post(no_svc, false, "Act", "<x/>", http_buf[..]) == BT_UPNP_ERR_ARGS;
+
+  // Assert EXACT full HTTP + SOAP AddPortMapping & DeletePortMapping wire strings!
+  want_add := "POST /upnp/ctl/IPConn HTTP/1.1\r\nHost: 192.168.1.1:5000\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"\r\nContent-Length: 591\r\nConnection: close\r\n\r\n<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"><NewRemoteHost></NewRemoteHost><NewExternalPort>6881</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>6881</NewInternalPort><NewInternalClient>192.168.1.55</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>OpenAgents</NewPortMappingDescription><NewLeaseDuration>3600</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>";
+  add_n := bt_upnp_encode_add_mapping(ctl, cli, false, 6881, 6881, true, 3600, http_buf[..]);
+  #assert add_n == want_add.count && cast(string) http_buf[0..<add_n] == want_add;
+  #assert bt_upnp_encode_add_mapping(ctl, cli, false, 6881, 6881, true, 3600, http_buf[0..<add_n - 1]) == BT_UPNP_ERR_SHORT;
+  #assert bt_upnp_encode_add_mapping(ctl_ppp, cli, false, 1, 65535, false, 0, http_buf[..]) > 0;
+  #assert bt_upnp_encode_add_mapping(ctl, cli, false, 65535, 1, false, BT_UPNP_MAX_LEASE_SEC, http_buf[..]) > 0;
+  #assert bt_upnp_encode_add_mapping(ctl, cli, false, 0, 6881, true, 3600, http_buf[..]) == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_encode_add_mapping(ctl, cli, false, 65536, 6881, true, 3600, http_buf[..]) == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_encode_add_mapping(ctl, cli, false, 6881, 0, true, 3600, http_buf[..]) == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_encode_add_mapping(ctl, cli, false, 6881, 65536, true, 3600, http_buf[..]) == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_encode_add_mapping(ctl, cli, false, 6881, 6881, true, -1, http_buf[..]) == BT_UPNP_ERR_ARGS;
+  #assert bt_upnp_encode_add_mapping(ctl, cli, false, 6881, 6881, true, BT_UPNP_MAX_LEASE_SEC + 1, http_buf[..]) == BT_UPNP_ERR_ARGS;
+  #assert bt_upnp_encode_add_mapping(ctl, [4] u8.[192, 168, 2, 55], false, 6881, 6881, true, 3600, http_buf[..]) == BT_UPNP_ERR_SUBNET;
+  #assert bt_upnp_encode_add_mapping(no_svc, cli, false, 6881, 6881, true, 3600, http_buf[..]) == BT_UPNP_ERR_ARGS;
+
+  want_del := "POST /upnp/ctl/IPConn HTTP/1.1\r\nHost: 192.168.1.1:5000\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"urn:schemas-upnp-org:service:WANIPConnection:1#DeletePortMapping\"\r\nContent-Length: 372\r\nConnection: close\r\n\r\n<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:DeletePortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"><NewRemoteHost></NewRemoteHost><NewExternalPort>1</NewExternalPort><NewProtocol>TCP</NewProtocol></u:DeletePortMapping></s:Body></s:Envelope>";
+  del_tcp := bt_upnp_encode_delete_mapping(ctl, false, 1, true, 0, http_buf[..]);
+  #assert del_tcp.status == BT_UPNP_OK && del_tcp.budget_ms == 0 && del_tcp.http_bytes == want_del.count;
+  #assert cast(string) http_buf[0..<del_tcp.http_bytes] == want_del;
+  #assert bt_upnp_encode_delete_mapping(ctl, false, 1, true, 50, http_buf[0..<del_tcp.http_bytes - 1]).status == BT_UPNP_ERR_SHORT;
+  #assert bt_upnp_encode_delete_mapping(ctl, false, 6881, true, -1, http_buf[..]).status == BT_UPNP_ERR_ARGS;
+  #assert bt_upnp_encode_delete_mapping(ctl, false, 0, true, 50, http_buf[..]).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_encode_delete_mapping(ctl, false, 65536, true, 50, http_buf[..]).status == BT_UPNP_ERR_PORT;
+  #assert bt_upnp_encode_delete_mapping(no_svc, false, 6881, true, 50, http_buf[..]).status == BT_UPNP_ERR_ARGS;
+  #assert bt_upnp_encode_delete_mapping(ctl, false, 65535, false, 100, http_buf[..]).budget_ms == 100;
+  #assert bt_upnp_encode_delete_mapping(ctl, false, 65535, false, 99, http_buf[..]).budget_ms == 99;
+  #assert bt_upnp_encode_delete_mapping(ctl, false, 65535, false, 101, http_buf[..]).budget_ms == 100;
+
+  // SOAP HTTP response validation
+  #assert bt_upnp_soap_response_ok("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n<ok/>");
+  #assert !bt_upnp_soap_response_ok("short");
+  #assert !bt_upnp_soap_response_ok("\r\n<ok/>");
+  #assert !bt_upnp_soap_response_ok("HTTP/1.1 500 Internal Server Error\r\n\r\n<s:Fault></s:Fault>");
+  #assert !bt_upnp_soap_response_ok("HTTP/1.1 200 OK\r\n\r\n<s:Fault>err</s:Fault>");
+  #assert !bt_upnp_soap_response_ok("HTTP/1.1 200 OK\r\n\r\n<Fault>err</Fault>");
+  #assert !bt_upnp_soap_response_ok("HTTP/1.1 200 OK\r\n\r\n<UPnPError><errorCode>718</errorCode></UPnPError>");
+  ok_max: [BT_UPNP_MAX_XML + 1] u8;
+  ok_pre := "HTTP/1.1 200 OK\r\n\r\n";
+  for i: 0..<ok_pre.count { ok_max[i] = ok_pre[i]; }
+  for i: ok_pre.count..<ok_max.count { ok_max[i] = ' '; }
+  #assert bt_upnp_soap_response_ok(cast(string) ok_max[0..<BT_UPNP_MAX_XML]);
+  #assert !bt_upnp_soap_response_ok(cast(string) ok_max[..]);
+}

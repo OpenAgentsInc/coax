@@ -1,0 +1,1081 @@
+// BitTorrent Message Stream Encryption / Protocol Encryption (MSE/PE):
+// - 768-bit (96-byte / 24x32-bit Montgomery) Diffie-Hellman over MSE prime P, G=2
+// - 160..256-bit private exponent validation (sourced via @coax/crypto/rand_foreign.coax)
+// - SHA1("req1"||S) stream sync, SHA1("req2"||SKEY)^SHA1("req3"||S) infohash discovery
+// - SHA1("keyA"||S||SKEY) / SHA1("keyB"||S||SKEY) + RC4-drop1024 stream cipher
+// - Full bidirectional Initiator <-> Responder VC / crypto_provide / crypto_select / PadC / PadD / IA handshake
+#load "../crypto/bytes.coax";
+#load "../crypto/sha1.coax";
+#load "../crypto/rand_foreign.coax";
+#authority;
+
+BT_MSE_CRYPTO_PLAIN :: 1;
+BT_MSE_CRYPTO_RC4 :: 2;
+BT_MSE_CRYPTO_BOTH :: 3;
+
+BT_MSE_DH_BYTES :: 96;
+BT_MSE_LIMBS :: 24;
+BT_MSE_PRIV_MIN_BYTES :: 20;
+BT_MSE_PRIV_MAX_BYTES :: 32;
+BT_MSE_PAD_MAX :: 512;
+BT_MSE_RC4_DROP :: 1024;
+BT_MSE_IA_MAX :: 4096;
+
+BT_MSE_OK :: 0;
+BT_MSE_NEED_MORE :: 1;
+BT_MSE_ERR_ARGS :: -1;
+BT_MSE_ERR_SHORT :: -2;
+BT_MSE_ERR_KEY :: -3;
+BT_MSE_ERR_PUBKEY :: -4;
+BT_MSE_ERR_SYNC :: -5;
+BT_MSE_ERR_SKEY :: -6;
+BT_MSE_ERR_VC :: -7;
+BT_MSE_ERR_CRYPTO :: -8;
+BT_MSE_ERR_PAD :: -9;
+
+// 768-bit MSE prime P in 24 little-endian u32 limbs:
+// 0xFFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1
+//   29024E088A67CC74020BBEA63B139B22514A08798E3404DD
+//   EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245
+//   E485B576625E7EC6F44C42E9A63A36210000000000090563
+BT_MSE_P_LIMBS :: [24] u32.[
+  591203, 0, 2788832801, 4098638569, 1650360006, 3833967990,
+  1834074693, 1340159341, 4066317367, 808127085, 3443147547, 4019526067,
+  2385773789, 1363806329, 991140642, 34324134, 2322058356, 688016904,
+  2161908945, 3301335691, 560513588, 3373259426, 4294967295, 4294967295
+];
+
+// -P[0]^{-1} mod 2^32
+BT_MSE_MONT_N0 :: cast(u32) 2500287413;
+
+// R^2 mod P where R = 2^768, in 24 little-endian u32 limbs
+BT_MSE_R2_LIMBS :: [24] u32.[
+  1177033358, 2515540288, 3627600261, 4279018147, 2477747587, 1839142745,
+  2845472031, 3569897832, 769417560, 874769646, 3568101085, 3574968892,
+  2196051785, 288154978, 976609355, 862044147, 1424514787, 2948335669,
+  3311899238, 2841448139, 2356095175, 2365594809, 1423588691, 2786266269
+];
+
+BtMseBig768 :: struct {
+  limb: [BT_MSE_LIMBS] u32;
+}
+
+BtMseRc4 :: struct {
+  s: [256] u8;
+  i: u8;
+  j: u8;
+  ready: bool;
+}
+
+BtMseSession :: struct {
+  ready: bool;
+  is_initiator: bool;
+  offered_crypto: int;
+  selected_crypto: int;
+  matched_skey_idx: int = -1;
+  shared_secret: [BT_MSE_DH_BYTES] u8;
+  skey: [20] u8;
+  tx_rc4: BtMseRc4;
+  rx_rc4: BtMseRc4;
+}
+
+BtMseAcceptResult :: struct {
+  status: int = BT_MSE_ERR_ARGS;
+  consumed: int;
+  reply_bytes: int;
+  ia_bytes: int;
+  matched_skey_idx: int = -1;
+  selected_crypto: int;
+}
+
+BtMseFinishResult :: struct {
+  status: int = BT_MSE_ERR_ARGS;
+  consumed: int;
+  selected_crypto: int;
+}
+
+bt_mse_be16_get :: (buf: [] u8, at: int) -> int #effects(all) {
+  return (cast(int) buf[at] << 8) | cast(int) buf[at + 1];
+}
+
+bt_mse_be16_put :: (out: [] u8, at: int, val: int) #effects(all) {
+  out[at] = cast,trunc(u8) (val >> 8);
+  out[at + 1] = cast,trunc(u8) val;
+}
+
+bt_mse_big_from_be96 :: (be96: [] u8) -> BtMseBig768 #effects(all) {
+  r: BtMseBig768;
+  for i: 0..<BT_MSE_LIMBS {
+    at := (BT_MSE_LIMBS - 1 - i) * 4;
+    r.limb[i] = cb_load_be32(be96, at).value;
+  }
+  return r;
+}
+
+bt_mse_big_to_be96 :: (v: BtMseBig768, out96: [] u8) #effects(all) {
+  for i: 0..<BT_MSE_LIMBS {
+    at := (BT_MSE_LIMBS - 1 - i) * 4;
+    _ = cb_store_be32(out96, at, v.limb[i]);
+  }
+}
+
+// Strict peer public key validation: require 1 < Y < P - 1 to block small-subgroup
+// (0, 1, P-1, >= P) trivial shared secrets S = 0 or S = 1.
+bt_mse_pubkey_valid :: (v: BtMseBig768) -> bool #effects(all) {
+  // Check v > 1: either some upper limb != 0 or limb[0] > 1
+  upper_nz: u32 = 0;
+  for i: 1..<BT_MSE_LIMBS { upper_nz |= v.limb[i]; }
+  gt_one := upper_nz != 0 || v.limb[0] > 1;
+  if !gt_one { return false; }
+
+  // Check v < P - 1 via subtraction v - (P - 1): must borrow (borrow == 1)
+  p_limbs := BT_MSE_P_LIMBS;
+  p_limbs[0] -= 1; // P[0] is 591203, so P - 1 only decrements limb 0
+  borrow: u64 = 0;
+  for i: 0..<BT_MSE_LIMBS {
+    wide := (cast(u64) 1 << 32) + cast(u64) v.limb[i] - cast(u64) p_limbs[i] - borrow;
+    borrow = 1 - (wide >> 32);
+  }
+  return borrow == 1;
+}
+
+// 24x32-bit CIOS Montgomery multiplication: computes (a * b * R^{-1}) mod P.
+bt_mse_mont_mul :: (a: BtMseBig768, b: BtMseBig768) -> BtMseBig768 #effects(all) {
+  t: [26] u32;
+  p := BT_MSE_P_LIMBS;
+  for i: 0..<BT_MSE_LIMBS {
+    c: u64 = 0;
+    ai := cast(u64) a.limb[i];
+    for j: 0..<BT_MSE_LIMBS {
+      uv := cast(u64) t[j] + mul_wrap(ai, cast(u64) b.limb[j]) + c;
+      t[j] = cast,trunc(u32) uv;
+      c = uv >> 32;
+    }
+    uv_hi := cast(u64) t[24] + c;
+    t[24] = cast,trunc(u32) uv_hi;
+    t[25] = cast,trunc(u32) (uv_hi >> 32);
+
+    m := mul_wrap(t[0], BT_MSE_MONT_N0);
+    c = (cast(u64) t[0] + mul_wrap(cast(u64) m, cast(u64) p[0])) >> 32;
+    for j: 1..<BT_MSE_LIMBS {
+      uv := cast(u64) t[j] + mul_wrap(cast(u64) m, cast(u64) p[j]) + c;
+      t[j - 1] = cast,trunc(u32) uv;
+      c = uv >> 32;
+    }
+    uv_end := cast(u64) t[24] + c;
+    t[23] = cast,trunc(u32) uv_end;
+    t[24] = add_wrap(t[25], cast,trunc(u32) (uv_end >> 32));
+  }
+
+  sub: BtMseBig768;
+  borrow: u64 = 0;
+  for j: 0..<BT_MSE_LIMBS {
+    diff := (cast(u64) 1 << 32) + cast(u64) t[j] - cast(u64) p[j] - borrow;
+    sub.limb[j] = cast,trunc(u32) diff;
+    borrow = 1 - (diff >> 32);
+  }
+  need_sub_bit := cast(u64) (ifx t[24] != 0 || borrow == 0 then 1 else 0);
+  mask32 := cast,trunc(u32) cb_mask(need_sub_bit);
+  out: BtMseBig768;
+  for j: 0..<BT_MSE_LIMBS {
+    out.limb[j] = cb_ct_select32(mask32, sub.limb[j], t[j]);
+  }
+  return out;
+}
+
+// Constant-time square-and-multiply modular exponentiation base^exp mod P.
+bt_mse_mod_pow :: (base: BtMseBig768, exp_be: [] u8) -> BtMseBig768 #effects(all) {
+  r2 := BtMseBig768.{limb = BT_MSE_R2_LIMBS};
+  one: BtMseBig768;
+  one.limb[0] = 1;
+  acc := bt_mse_mont_mul(one, r2);
+  base_m := bt_mse_mont_mul(base, r2);
+
+  for bi: 0..<exp_be.count {
+    eb := exp_be[bi];
+    for k: 0..<8 {
+      shift := 7 - k;
+      bit := cast(u64) ((eb >> shift) & 1);
+      acc = bt_mse_mont_mul(acc, acc);
+      prod := bt_mse_mont_mul(acc, base_m);
+      mask32 := cast,trunc(u32) cb_mask(bit);
+      for j: 0..<BT_MSE_LIMBS {
+        acc.limb[j] = cb_ct_select32(mask32, prod.limb[j], acc.limb[j]);
+      }
+    }
+  }
+  return bt_mse_mont_mul(acc, one);
+}
+
+bt_mse_privkey_ok :: (priv_be: [] u8) -> bool #effects(all) {
+  if priv_be.count < BT_MSE_PRIV_MIN_BYTES || priv_be.count > BT_MSE_PRIV_MAX_BYTES {
+    return false;
+  }
+  nz: u8 = 0;
+  for i: 0..<priv_be.count { nz |= priv_be[i]; }
+  return nz != 0;
+}
+
+bt_mse_dh_pubkey :: (priv_be: [] u8, out_pub96: [] u8) -> int #effects(all) {
+  if !bt_mse_privkey_ok(priv_be) { return BT_MSE_ERR_KEY; }
+  if out_pub96.count < BT_MSE_DH_BYTES { return BT_MSE_ERR_SHORT; }
+  g: BtMseBig768;
+  g.limb[0] = 2;
+  pub := bt_mse_mod_pow(g, priv_be);
+  bt_mse_big_to_be96(pub, out_pub96);
+  return BT_MSE_OK;
+}
+
+bt_mse_dh_shared :: (priv_be: [] u8, peer_pub96: [] u8, out_shared96: [] u8) -> int #effects(all) {
+  if !bt_mse_privkey_ok(priv_be) { return BT_MSE_ERR_KEY; }
+  if peer_pub96.count != BT_MSE_DH_BYTES || out_shared96.count < BT_MSE_DH_BYTES {
+    return BT_MSE_ERR_SHORT;
+  }
+  peer := bt_mse_big_from_be96(peer_pub96);
+  if !bt_mse_pubkey_valid(peer) { return BT_MSE_ERR_PUBKEY; }
+  shared := bt_mse_mod_pow(peer, priv_be);
+  bt_mse_big_to_be96(shared, out_shared96);
+  return BT_MSE_OK;
+}
+
+// SHA1("req1" || S) -> 20-byte synchronization marker
+bt_mse_hash_req1 :: (shared96: [] u8, out20: [] u8) -> bool #effects(all) {
+  if shared96.count != BT_MSE_DH_BYTES || out20.count < 20 { return false; }
+  buf: [100] u8;
+  tag := "req1";
+  for i: 0..<4 { buf[i] = tag[i]; }
+  for i: 0..<BT_MSE_DH_BYTES { buf[4 + i] = shared96[i]; }
+  return sha1_hash(cast(string) buf[..], out20);
+}
+
+// SHA1("req2" || SKEY) xor SHA1("req3" || S) -> 20-byte obfuscated infohash proof
+bt_mse_hash_req23_xor :: (skey20: [] u8, shared96: [] u8, out20: [] u8) -> bool #effects(all) {
+  if skey20.count != 20 || shared96.count != BT_MSE_DH_BYTES || out20.count < 20 { return false; }
+  b2: [24] u8;
+  t2 := "req2";
+  for i: 0..<4 { b2[i] = t2[i]; }
+  for i: 0..<20 { b2[4 + i] = skey20[i]; }
+  h2: [20] u8;
+  _ = sha1_hash(cast(string) b2[..], h2[..]);
+
+  b3: [100] u8;
+  t3 := "req3";
+  for i: 0..<4 { b3[i] = t3[i]; }
+  for i: 0..<BT_MSE_DH_BYTES { b3[4 + i] = shared96[i]; }
+  h3: [20] u8;
+  _ = sha1_hash(cast(string) b3[..], h3[..]);
+
+  for i: 0..<20 { out20[i] = h2[i] ^ h3[i]; }
+  return true;
+}
+
+// Match incoming (SHA1("req2"||SKEY) ^ SHA1("req3"||S)) against packed 20-byte candidate infohashes.
+bt_mse_match_skey :: (wire_xor20: [] u8, shared96: [] u8, candidates_packed: [] u8, n_candidates: int) -> int #effects(all) {
+  if wire_xor20.count != 20 || shared96.count != BT_MSE_DH_BYTES || n_candidates < 1 { return -1; }
+  if candidates_packed.count < n_candidates * 20 { return -1; }
+  b3: [100] u8;
+  t3 := "req3";
+  for i: 0..<4 { b3[i] = t3[i]; }
+  for i: 0..<BT_MSE_DH_BYTES { b3[4 + i] = shared96[i]; }
+  h3: [20] u8;
+  _ = sha1_hash(cast(string) b3[..], h3[..]);
+
+  want_req2: [20] u8;
+  for i: 0..<20 { want_req2[i] = wire_xor20[i] ^ h3[i]; }
+
+  b2: [24] u8;
+  t2 := "req2";
+  for i: 0..<4 { b2[i] = t2[i]; }
+  h2: [20] u8;
+  found := -1;
+  for c: 0..<n_candidates {
+    base := c * 20;
+    for i: 0..<20 { b2[4 + i] = candidates_packed[base + i]; }
+    _ = sha1_hash(cast(string) b2[..], h2[..]);
+    if cb_ct_equal(h2[..], want_req2[..]) != 0 && found == -1 {
+      found = c;
+    }
+  }
+  return found;
+}
+
+// SHA1("keyA" || S || SKEY) or SHA1("keyB" || S || SKEY)
+bt_mse_derive_rc4_key :: (is_key_a: bool, shared96: [] u8, skey20: [] u8, out_key20: [] u8) -> bool #effects(all) {
+  if shared96.count != BT_MSE_DH_BYTES || skey20.count != 20 || out_key20.count < 20 { return false; }
+  buf: [120] u8;
+  tag := ifx is_key_a then "keyA" else "keyB";
+  for i: 0..<4 { buf[i] = tag[i]; }
+  for i: 0..<BT_MSE_DH_BYTES { buf[4 + i] = shared96[i]; }
+  for i: 0..<20 { buf[100 + i] = skey20[i]; }
+  return sha1_hash(cast(string) buf[..], out_key20);
+}
+
+// RC4 KSA + mandatory 1,024-byte initial keystream drop (MSE RC4-drop1024).
+bt_mse_rc4_init_drop1024 :: (st: [] BtMseRc4, key: [] u8) -> bool #effects(all) {
+  if st.count < 1 || key.count < 1 || key.count > 256 { return false; }
+  for idx: 0..<256 { st[0].s[idx] = cast,trunc(u8) idx; }
+  j: int = 0;
+  for idx: 0..<256 {
+    j = (j + cast(int) st[0].s[idx] + cast(int) key[idx % key.count]) & 255;
+    tmp := st[0].s[idx];
+    st[0].s[idx] = st[0].s[j];
+    st[0].s[j] = tmp;
+  }
+  si: int = 0;
+  sj: int = 0;
+  for drop: 0..<BT_MSE_RC4_DROP {
+    si = (si + 1) & 255;
+    sj = (sj + cast(int) st[0].s[si]) & 255;
+    tmp := st[0].s[si];
+    st[0].s[si] = st[0].s[sj];
+    st[0].s[sj] = tmp;
+  }
+  st[0].i = cast,trunc(u8) si;
+  st[0].j = cast,trunc(u8) sj;
+  st[0].ready = true;
+  return true;
+}
+
+bt_mse_rc4_xor :: (st: [] BtMseRc4, src: [] u8, dst: [] u8) -> bool #effects(all) {
+  if st.count < 1 || !st[0].ready || dst.count < src.count { return false; }
+  si := cast(int) st[0].i;
+  sj := cast(int) st[0].j;
+  for k: 0..<src.count {
+    si = (si + 1) & 255;
+    sj = (sj + cast(int) st[0].s[si]) & 255;
+    tmp := st[0].s[si];
+    st[0].s[si] = st[0].s[sj];
+    st[0].s[sj] = tmp;
+    ks_idx := (cast(int) st[0].s[si] + cast(int) st[0].s[sj]) & 255;
+    dst[k] = src[k] ^ st[0].s[ks_idx];
+  }
+  st[0].i = cast,trunc(u8) si;
+  st[0].j = cast,trunc(u8) sj;
+  return true;
+}
+
+// Step 1 (Initiator or Responder): write 96-byte DH public key + PadA/PadB (0..512 bytes).
+bt_mse_write_dh_hello :: (priv_be: [] u8, pad: [] u8, out: [] u8) -> int #effects(all) {
+  if pad.count > BT_MSE_PAD_MAX { return BT_MSE_ERR_PAD; }
+  need := BT_MSE_DH_BYTES + pad.count;
+  if out.count < need { return BT_MSE_ERR_SHORT; }
+  rc := bt_mse_dh_pubkey(priv_be, out);
+  if rc != BT_MSE_OK { return rc; }
+  for i: 0..<pad.count { out[BT_MSE_DH_BYTES + i] = pad[i]; }
+  return need;
+}
+
+// Initiator Step 2: after reading Responder's 96-byte Yb, compute shared secret S,
+// initialize keyA (tx) + keyB (rx) RC4-drop1024 streams, and emit:
+//   HASH("req1",S) || (HASH("req2",SKEY)^HASH("req3",S)) ||
+//   ENCRYPT_keyA(VC[8] || crypto_provide[4] || len(PadC)[2] || PadC[zeros] || len(IA)[2] || IA)
+bt_mse_initiator_negotiate :: (sess: [] BtMseSession, priv_a: [] u8, peer_yb96: [] u8, skey20: [] u8, crypto_provide: int, pad_c_len: int, ia: [] u8, out: [] u8) -> int #effects(all) {
+  if sess.count < 1 || skey20.count != 20 || ia.count > BT_MSE_IA_MAX { return BT_MSE_ERR_ARGS; }
+  if crypto_provide < BT_MSE_CRYPTO_PLAIN || crypto_provide > BT_MSE_CRYPTO_BOTH { return BT_MSE_ERR_CRYPTO; }
+  if pad_c_len < 0 || pad_c_len > BT_MSE_PAD_MAX { return BT_MSE_ERR_PAD; }
+
+  enc_len := 8 + 4 + 2 + pad_c_len + 2 + ia.count;
+  total_len := 40 + enc_len;
+  if out.count < total_len { return BT_MSE_ERR_SHORT; }
+
+  sess[0] = BtMseSession.{};
+  rc := bt_mse_dh_shared(priv_a, peer_yb96, sess[0].shared_secret[..]);
+  if rc != BT_MSE_OK { return rc; }
+  for i: 0..<20 { sess[0].skey[i] = skey20[i]; }
+  sess[0].is_initiator = true;
+  sess[0].offered_crypto = crypto_provide;
+
+  _ = bt_mse_hash_req1(sess[0].shared_secret[..], out);
+  _ = bt_mse_hash_req23_xor(skey20, sess[0].shared_secret[..], out[20..<total_len]);
+
+  key_a: [20] u8;
+  key_b: [20] u8;
+  _ = bt_mse_derive_rc4_key(true, sess[0].shared_secret[..], skey20, key_a[..]);
+  _ = bt_mse_derive_rc4_key(false, sess[0].shared_secret[..], skey20, key_b[..]);
+  tx_arr: [1] BtMseRc4;
+  rx_arr: [1] BtMseRc4;
+  _ = bt_mse_rc4_init_drop1024(tx_arr[..], key_a[..]);
+  _ = bt_mse_rc4_init_drop1024(rx_arr[..], key_b[..]);
+
+  plain: [4624] u8; // zero-initialized: VC[0..8] = 0, PadC[14..14+pad_c_len] = 0
+  _ = cb_store_be32(plain[..], 8, cast(u32) crypto_provide);
+  bt_mse_be16_put(plain[..], 12, pad_c_len);
+  ia_hdr := 14 + pad_c_len;
+  bt_mse_be16_put(plain[..], ia_hdr, ia.count);
+  for i: 0..<ia.count { plain[ia_hdr + 2 + i] = ia[i]; }
+
+  _ = bt_mse_rc4_xor(tx_arr[..], plain[0..<enc_len], out[40..<total_len]);
+  sess[0].tx_rc4 = tx_arr[0];
+  sess[0].rx_rc4 = rx_arr[0];
+  return total_len;
+}
+
+// Responder Step 2: synchronize on HASH("req1",S) after Ya[96] + PadA[0..512],
+// match SKEY, verify VC, select crypto (preferring RC4 over plaintext when allowed),
+// extract decrypted IA, and write ENCRYPT_keyB(VC[8] || crypto_select[4] || len(PadD)[2] || PadD).
+bt_mse_responder_accept :: (sess: [] BtMseSession, priv_b: [] u8, rx_stream: [] u8, candidates_packed: [] u8, n_candidates: int, allowed_crypto: int, pad_d_len: int, out_reply: [] u8, out_ia: [] u8) -> BtMseAcceptResult #effects(all) {
+  res: BtMseAcceptResult;
+  if sess.count < 1 || n_candidates < 1 || candidates_packed.count < n_candidates * 20 { return res; }
+  if allowed_crypto != BT_MSE_CRYPTO_PLAIN && allowed_crypto != BT_MSE_CRYPTO_RC4 && allowed_crypto != BT_MSE_CRYPTO_BOTH {
+    res.status = BT_MSE_ERR_CRYPTO;
+    return res;
+  }
+  if pad_d_len < 0 || pad_d_len > BT_MSE_PAD_MAX {
+    res.status = BT_MSE_ERR_PAD;
+    return res;
+  }
+  reply_need := 8 + 4 + 2 + pad_d_len;
+  if out_reply.count < reply_need {
+    res.status = BT_MSE_ERR_SHORT;
+    return res;
+  }
+  if rx_stream.count < BT_MSE_DH_BYTES + 20 { // mutant: equivalent (at count == 116 scan runs at pos=96 and <56 check below also returns NEED_MORE)
+    res.status = BT_MSE_NEED_MORE;
+    return res;
+  }
+
+  sess[0] = BtMseSession.{};
+  dh_rc := bt_mse_dh_shared(priv_b, rx_stream[0..<BT_MSE_DH_BYTES], sess[0].shared_secret[..]);
+  if dh_rc != BT_MSE_OK {
+    res.status = dh_rc;
+    return res;
+  }
+
+  req1: [20] u8;
+  _ = bt_mse_hash_req1(sess[0].shared_secret[..], req1[..]);
+
+  // Scan offsets 96 ..= min(96 + 512, rx_stream.count - 20) for req1
+  max_sync := BT_MSE_DH_BYTES + BT_MSE_PAD_MAX;
+  scan_end := rx_stream.count - 20;
+  if scan_end > max_sync { scan_end = max_sync; } // mutant: equivalent (equal at max_sync)
+  sync_at := -1;
+  pos := BT_MSE_DH_BYTES;
+  while pos <= scan_end {
+    if cb_ct_equal(rx_stream[pos..<pos + 20], req1[..]) != 0 {
+      sync_at = pos;
+      break;
+    }
+    pos += 1;
+  }
+  if sync_at == -1 {
+    res.status = ifx rx_stream.count >= max_sync + 20 then BT_MSE_ERR_SYNC else BT_MSE_NEED_MORE;
+    return res;
+  }
+
+  // Need req1(20) + req23(20) + VC(8) + crypto_provide(4) + len(PadC)(2) + len(IA)(2) = 56 bytes minimum
+  if rx_stream.count - sync_at < 56 {
+    res.status = BT_MSE_NEED_MORE;
+    return res;
+  }
+
+  skey_idx := bt_mse_match_skey(rx_stream[sync_at + 20..<sync_at + 40], sess[0].shared_secret[..], candidates_packed, n_candidates);
+  if skey_idx == -1 {
+    res.status = BT_MSE_ERR_SKEY;
+    return res;
+  }
+  for i: 0..<20 { sess[0].skey[i] = candidates_packed[skey_idx * 20 + i]; }
+
+  key_a: [20] u8;
+  key_b: [20] u8;
+  _ = bt_mse_derive_rc4_key(true, sess[0].shared_secret[..], sess[0].skey[..], key_a[..]);
+  _ = bt_mse_derive_rc4_key(false, sess[0].shared_secret[..], sess[0].skey[..], key_b[..]);
+
+  rx_arr: [1] BtMseRc4;
+  tx_arr: [1] BtMseRc4;
+  _ = bt_mse_rc4_init_drop1024(rx_arr[..], key_a[..]);
+  _ = bt_mse_rc4_init_drop1024(tx_arr[..], key_b[..]);
+
+  // Decrypt fixed 14-byte header: VC(8) + crypto_provide(4) + len(PadC)(2)
+  hdr14: [14] u8;
+  enc_start := sync_at + 40;
+  _ = bt_mse_rc4_xor(rx_arr[..], rx_stream[enc_start..<enc_start + 14], hdr14[..]);
+
+  zeros8: [8] u8;
+  if cb_ct_equal(hdr14[0..<8], zeros8[..]) == 0 {
+    res.status = BT_MSE_ERR_VC;
+    return res;
+  }
+  offered := cast(int) cb_load_be32(hdr14[..], 8).value;
+  pad_c := bt_mse_be16_get(hdr14[..], 12);
+  if pad_c > BT_MSE_PAD_MAX {
+    res.status = BT_MSE_ERR_PAD;
+    return res;
+  }
+  common := offered & allowed_crypto;
+  chosen := 0;
+  if (common & BT_MSE_CRYPTO_RC4) != 0 { chosen = BT_MSE_CRYPTO_RC4; }
+  else if (common & BT_MSE_CRYPTO_PLAIN) != 0 { chosen = BT_MSE_CRYPTO_PLAIN; }
+  if chosen == 0 {
+    res.status = BT_MSE_ERR_CRYPTO;
+    return res;
+  }
+
+  if rx_stream.count - enc_start < 14 + pad_c + 2 {
+    res.status = BT_MSE_NEED_MORE;
+    return res;
+  }
+  pad_and_len: [514] u8;
+  need_pl := pad_c + 2;
+  _ = bt_mse_rc4_xor(rx_arr[..], rx_stream[enc_start + 14..<enc_start + 14 + need_pl], pad_and_len[0..<need_pl]);
+  ia_len := bt_mse_be16_get(pad_and_len[..], pad_c);
+  if ia_len > BT_MSE_IA_MAX || ia_len > out_ia.count {
+    res.status = BT_MSE_ERR_SHORT;
+    return res;
+  }
+  total_consumed := enc_start + 14 + need_pl + ia_len;
+  if rx_stream.count < total_consumed {
+    res.status = BT_MSE_NEED_MORE;
+    return res;
+  }
+  _ = bt_mse_rc4_xor(rx_arr[..], rx_stream[total_consumed - ia_len..<total_consumed], out_ia[0..<ia_len]);
+
+  // Build Responder's encrypted reply under keyB RC4-drop1024 (zero-initialized VC[0..8]=0, PadD=0)
+  reply_plain: [526] u8;
+  _ = cb_store_be32(reply_plain[..], 8, cast(u32) chosen);
+  bt_mse_be16_put(reply_plain[..], 12, pad_d_len);
+  _ = bt_mse_rc4_xor(tx_arr[..], reply_plain[0..<reply_need], out_reply[0..<reply_need]);
+
+  sess[0].rx_rc4 = rx_arr[0];
+  sess[0].tx_rc4 = tx_arr[0];
+  sess[0].offered_crypto = offered;
+  sess[0].selected_crypto = chosen;
+  sess[0].matched_skey_idx = skey_idx;
+  sess[0].ready = true;
+
+  res.status = BT_MSE_OK;
+  res.consumed = total_consumed;
+  res.reply_bytes = reply_need;
+  res.ia_bytes = ia_len;
+  res.matched_skey_idx = skey_idx;
+  res.selected_crypto = chosen;
+  return res;
+}
+
+// Initiator Step 3: synchronize on ENCRYPT_keyB(VC[8]) after Yb[96] + PadB[0..512],
+// verify crypto_select + PadD, and transition session to ready.
+bt_mse_initiator_finish :: (sess: [] BtMseSession, rx_stream: [] u8) -> BtMseFinishResult #effects(all) {
+  res: BtMseFinishResult;
+  if sess.count < 1 || !sess[0].is_initiator || !sess[0].rx_rc4.ready { return res; }
+  if rx_stream.count < BT_MSE_DH_BYTES + 8 { // mutant: equivalent (at count == 104 scan runs at pos=96 and <14 check below also returns NEED_MORE)
+    res.status = BT_MSE_NEED_MORE;
+    return res;
+  }
+
+  // Preview the first 8 bytes of keyB's post-drop1024 stream (= ENCRYPT_keyB(0x00 * 8))
+  preview: [1] BtMseRc4;
+  preview[0] = sess[0].rx_rc4;
+  zeros8: [8] u8;
+  vc_wire: [8] u8;
+  _ = bt_mse_rc4_xor(preview[..], zeros8[..], vc_wire[..]);
+
+  max_sync := BT_MSE_DH_BYTES + BT_MSE_PAD_MAX;
+  scan_end := rx_stream.count - 8;
+  if scan_end > max_sync { scan_end = max_sync; } // mutant: equivalent (equal at max_sync)
+  sync_at := -1;
+  pos := BT_MSE_DH_BYTES;
+  while pos <= scan_end {
+    if cb_ct_equal(rx_stream[pos..<pos + 8], vc_wire[..]) != 0 {
+      sync_at = pos;
+      break;
+    }
+    pos += 1;
+  }
+  if sync_at == -1 {
+    res.status = ifx rx_stream.count >= max_sync + 8 then BT_MSE_ERR_SYNC else BT_MSE_NEED_MORE;
+    return res;
+  }
+  if rx_stream.count - sync_at < 14 {
+    res.status = BT_MSE_NEED_MORE;
+    return res;
+  }
+
+  // Decrypt crypto_select(4) + len(PadD)(2) using preview state before committing rx_rc4
+  sel6: [6] u8;
+  _ = bt_mse_rc4_xor(preview[..], rx_stream[sync_at + 8..<sync_at + 14], sel6[..]);
+  selected := cast(int) cb_load_be32(sel6[..], 0).value;
+  if selected != BT_MSE_CRYPTO_PLAIN && selected != BT_MSE_CRYPTO_RC4 {
+    res.status = BT_MSE_ERR_CRYPTO;
+    return res;
+  }
+  if (selected & sess[0].offered_crypto) == 0 {
+    res.status = BT_MSE_ERR_CRYPTO;
+    return res;
+  }
+  pad_d := bt_mse_be16_get(sel6[..], 4);
+  if pad_d > BT_MSE_PAD_MAX {
+    res.status = BT_MSE_ERR_PAD;
+    return res;
+  }
+  total_consumed := sync_at + 14 + pad_d;
+  if rx_stream.count < total_consumed {
+    res.status = BT_MSE_NEED_MORE;
+    return res;
+  }
+  pad_sink: [BT_MSE_PAD_MAX] u8;
+  _ = bt_mse_rc4_xor(preview[..], rx_stream[sync_at + 14..<total_consumed], pad_sink[0..<pad_d]);
+
+  sess[0].rx_rc4 = preview[0];
+  sess[0].selected_crypto = selected;
+  sess[0].ready = true;
+  res.status = BT_MSE_OK;
+  res.consumed = total_consumed;
+  res.selected_crypto = selected;
+  return res;
+}
+
+bt_mse_stream_encrypt :: (sess: [] BtMseSession, plain: [] u8, out: [] u8) -> int #effects(all) {
+  if sess.count < 1 || !sess[0].ready { return BT_MSE_ERR_ARGS; }
+  if out.count < plain.count { return BT_MSE_ERR_SHORT; }
+  if sess[0].selected_crypto == BT_MSE_CRYPTO_RC4 {
+    tx_arr: [1] BtMseRc4;
+    tx_arr[0] = sess[0].tx_rc4;
+    _ = bt_mse_rc4_xor(tx_arr[..], plain, out);
+    sess[0].tx_rc4 = tx_arr[0];
+    return plain.count;
+  }
+  for i: 0..<plain.count { out[i] = plain[i]; }
+  return plain.count;
+}
+
+bt_mse_stream_decrypt :: (sess: [] BtMseSession, cipher: [] u8, out: [] u8) -> int #effects(all) {
+  if sess.count < 1 || !sess[0].ready { return BT_MSE_ERR_ARGS; }
+  if out.count < cipher.count { return BT_MSE_ERR_SHORT; }
+  if sess[0].selected_crypto == BT_MSE_CRYPTO_RC4 {
+    rx_arr: [1] BtMseRc4;
+    rx_arr[0] = sess[0].rx_rc4;
+    _ = bt_mse_rc4_xor(rx_arr[..], cipher, out);
+    sess[0].rx_rc4 = rx_arr[0];
+    return cipher.count;
+  }
+  for i: 0..<cipher.count { out[i] = cipher[i]; }
+  return cipher.count;
+}
+
+#test "768-bit DH, SHA-1 req1/req2/req3/keyA/keyB, and RC4-drop1024 match independent Python vectors" #steps 150000000 {
+  priv_a: [32] u8;
+  for i: 0..<32 { priv_a[i] = cast(u8) (i + 1); }
+  priv_b: [20] u8; // 160-bit minimum private exponent
+  for i: 0..<20 { priv_b[i] = cast(u8) (i + 101); }
+
+  ya: [96] u8;
+  yb: [96] u8;
+  sa: [96] u8;
+  sb: [96] u8;
+  #assert bt_mse_dh_pubkey(priv_a[..], ya[..]) == BT_MSE_OK;
+  #assert bt_mse_dh_pubkey(priv_b[..], yb[..]) == BT_MSE_OK;
+  #assert bt_mse_dh_shared(priv_a[..], yb[..], sa[..]) == BT_MSE_OK;
+  #assert bt_mse_dh_shared(priv_b[..], ya[..], sb[..]) == BT_MSE_OK;
+  #assert cb_ct_equal(sa[..], sb[..]) != 0;
+
+  // Verify exact Python pow(2, xa, P) / pow(yb, xa, P) head & tail bytes
+  #assert ya[0] == 0xf8 && ya[1] == 0x74 && ya[2] == 0x8e && ya[3] == 0xa3;
+  #assert ya[92] == 0x9e && ya[93] == 0xc2 && ya[94] == 0x2d && ya[95] == 0x8a;
+  #assert yb[0] == 0xd3 && yb[1] == 0x2a && yb[2] == 0xe8 && yb[3] == 0xce;
+  #assert yb[92] == 0x9b && yb[93] == 0x6f && yb[94] == 0xa4 && yb[95] == 0x6e;
+  #assert sa[0] == 0x9e && sa[1] == 0x11 && sa[2] == 0xfa && sa[3] == 0x12;
+  #assert sa[92] == 0x52 && sa[93] == 0x96 && sa[94] == 0x45 && sa[95] == 0x53;
+
+  // Verify SHA1("req1"||S), SHA1("req2"||SKEY)^SHA1("req3"||S), keyA, keyB, and RC4-drop1024 VC vectors
+  skey: [20] u8;
+  for i: 0..<20 { skey[i] = cast(u8) (0x10 + i); }
+  req1: [20] u8;
+  req23: [20] u8;
+  key_a: [20] u8;
+  key_b: [20] u8;
+  hex40: [40] u8;
+
+  #assert bt_mse_hash_req1(sa[..], req1[..]) && sha1_hex(req1[..], hex40[..]);
+  #assert cast(string) hex40[..] == "54468225ebbf98db11065c1a4fb44b122a4853ea";
+  #assert bt_mse_hash_req23_xor(skey[..], sa[..], req23[..]) && sha1_hex(req23[..], hex40[..]);
+  #assert cast(string) hex40[..] == "44e72633fd38ac0b3b656d1d48dfe563105a8807";
+  #assert bt_mse_derive_rc4_key(true, sa[..], skey[..], key_a[..]) && sha1_hex(key_a[..], hex40[..]);
+  #assert cast(string) hex40[..] == "60088d3109bfc2a81eeea0ddadd658e82952c336";
+  #assert bt_mse_derive_rc4_key(false, sa[..], skey[..], key_b[..]) && sha1_hex(key_b[..], hex40[..]);
+  #assert cast(string) hex40[..] == "f9e18e4cb487ff68409e8c9a48ef85b99e75f71a";
+
+  rc4_a: [1] BtMseRc4;
+  rc4_b: [1] BtMseRc4;
+  #assert bt_mse_rc4_init_drop1024(rc4_a[..], key_a[..]);
+  #assert bt_mse_rc4_init_drop1024(rc4_b[..], key_b[..]);
+  z8: [8] u8;
+  vc_a: [8] u8;
+  vc_b: [8] u8;
+  #assert bt_mse_rc4_xor(rc4_a[..], z8[..], vc_a[..]);
+  #assert bt_mse_rc4_xor(rc4_b[..], z8[..], vc_b[..]);
+  #assert vc_a[0] == 0x77 && vc_a[1] == 0xf2 && vc_a[2] == 0xdc && vc_a[7] == 0x54;
+  #assert vc_b[0] == 0xa1 && vc_b[1] == 0x2d && vc_b[2] == 0x98 && vc_b[7] == 0x49;
+
+  // Key, pubkey, and buffer refusal guards (small-subgroup 0, 1, P-1, P, >P rejected!)
+  zero_priv: [20] u8;
+  #assert bt_mse_dh_pubkey(priv_a[0..<19], ya[..]) == BT_MSE_ERR_KEY;
+  priv33: [33] u8;
+  priv33[0] = 1;
+  #assert bt_mse_dh_pubkey(priv33[..], ya[..]) == BT_MSE_ERR_KEY;
+  #assert bt_mse_dh_pubkey(zero_priv[..], ya[..]) == BT_MSE_ERR_KEY;
+  #assert bt_mse_dh_pubkey(priv_b[..], ya[0..<95]) == BT_MSE_ERR_SHORT;
+  #assert bt_mse_dh_shared(zero_priv[..], yb[..], sa[..]) == BT_MSE_ERR_KEY;
+  #assert bt_mse_dh_shared(priv_b[..], yb[0..<95], sa[..]) == BT_MSE_ERR_SHORT;
+  #assert bt_mse_dh_shared(priv_b[..], yb[..], sa[0..<95]) == BT_MSE_ERR_SHORT;
+
+  bad_pub: [96] u8; // 0
+  #assert bt_mse_dh_shared(priv_b[..], bad_pub[..], sa[..]) == BT_MSE_ERR_PUBKEY;
+  bad_pub[95] = 1; // 1
+  #assert bt_mse_dh_shared(priv_b[..], bad_pub[..], sa[..]) == BT_MSE_ERR_PUBKEY;
+  bad_pub[95] = 2; // 2 -> valid!
+  #assert bt_mse_dh_shared(priv_b[..], bad_pub[..], sa[..]) == BT_MSE_OK;
+  // Upper limb non-zero while limb[0] == 0 -> valid!
+  upper_pub: [96] u8;
+  upper_pub[91] = 1; // limb[1] == 1, limb[0] == 0
+  #assert bt_mse_dh_shared(priv_b[..], upper_pub[..], sa[..]) == BT_MSE_OK;
+  // Private key with ONLY byte[0] non-zero -> valid!
+  msb_priv: [20] u8;
+  msb_priv[0] = 0x80;
+  #assert bt_mse_privkey_ok(msb_priv[..]);
+
+  // P - 1 and P rejected; P - 2 accepted and (P - 2)^2 mod P == 4!
+  p_be: [96] u8;
+  bt_mse_big_to_be96(BtMseBig768.{limb = BT_MSE_P_LIMBS}, p_be[..]);
+  #assert bt_mse_dh_shared(priv_b[..], p_be[..], sa[..]) == BT_MSE_ERR_PUBKEY;
+  p_minus_1 := p_be;
+  p_minus_1[95] -= 1;
+  #assert bt_mse_dh_shared(priv_b[..], p_minus_1[..], sa[..]) == BT_MSE_ERR_PUBKEY;
+  p_minus_2 := p_be;
+  p_minus_2[95] -= 2;
+  exp2: [20] u8;
+  exp2[19] = 2;
+  #assert bt_mse_dh_shared(exp2[..], p_minus_2[..], sa[..]) == BT_MSE_OK;
+  for i: 0..<95 { #assert sa[i] == 0; }
+  #assert sa[95] == 4;
+
+  // Hash & RC4 guard checks
+  #assert !bt_mse_hash_req1(sa[0..<95], req1[..]) && !bt_mse_hash_req1(sa[..], req1[0..<19]);
+  #assert !bt_mse_hash_req23_xor(skey[0..<19], sa[..], req23[..]);
+  #assert !bt_mse_hash_req23_xor(skey[..], sa[0..<95], req23[..]);
+  #assert !bt_mse_hash_req23_xor(skey[..], sa[..], req23[0..<19]);
+  #assert !bt_mse_derive_rc4_key(true, sa[0..<95], skey[..], key_a[..]);
+  #assert !bt_mse_derive_rc4_key(true, sa[..], skey[0..<19], key_a[..]);
+  #assert !bt_mse_derive_rc4_key(true, sa[..], skey[..], key_a[0..<19]);
+  #assert bt_mse_match_skey(req23[0..<19], sb[..], skey[..], 1) == -1;
+  #assert bt_mse_match_skey(req23[..], sb[0..<95], skey[..], 1) == -1;
+  #assert bt_mse_match_skey(req23[..], sb[..], skey[..], 0) == -1;
+  #assert bt_mse_match_skey(req23[..], sb[..], skey[0..<19], 1) == -1;
+  #assert bt_mse_match_skey(req23[..], sb[..], skey[..], 1) == 0;
+  skey2_buf: [39] u8;
+  #assert bt_mse_match_skey(req23[..], sb[..], skey2_buf[..], 2) == -1;
+  #assert !bt_mse_rc4_init_drop1024(rc4_a[0..<0], key_a[..]);
+  #assert !bt_mse_rc4_init_drop1024(rc4_a[..], key_a[0..<0]);
+  k1 := [1] u8.[0x42];
+  #assert bt_mse_rc4_init_drop1024(rc4_a[..], k1[..]);
+  k1_out: [4] u8;
+  #assert bt_mse_rc4_xor(rc4_a[..], z8[0..<4], k1_out[..]);
+  // Re-init with 0x42 must produce the exact same post-drop1024 bytes (verifies s[0], si, sj)
+  rc4_k1b: [1] BtMseRc4;
+  k1_out2: [4] u8;
+  #assert bt_mse_rc4_init_drop1024(rc4_k1b[..], k1[..]) && bt_mse_rc4_xor(rc4_k1b[..], k1_out[..], k1_out2[..]);
+  #assert k1_out2[0] == 0 && k1_out2[3] == 0 && k1_out[0] != 0;
+  // Different byte[0] of RC4 state/key changes output; 256-byte key succeeds, 257-byte fails
+  k256: [256] u8;
+  for i: 0..<256 { k256[i] = cast,trunc(u8) i; }
+  #assert bt_mse_rc4_init_drop1024(rc4_a[..], k256[..]);
+  big_k: [257] u8;
+  #assert !bt_mse_rc4_init_drop1024(rc4_a[..], big_k[..]);
+  unready_rc4: [1] BtMseRc4;
+  #assert !bt_mse_rc4_xor(rc4_a[0..<0], z8[..], vc_a[..]);
+  #assert !bt_mse_rc4_xor(unready_rc4[..], z8[..], vc_a[..]);
+  #assert !bt_mse_rc4_xor(rc4_a[..], z8[..], vc_a[0..<7]);
+}
+
+#test "MSE/PE full bidirectional Initiator <-> Responder RC4 handshake and encrypted stream" #steps 150000000 {
+  priv_a: [20] u8;
+  priv_b: [20] u8;
+  for i: 0..<20 {
+    priv_a[i] = cast,trunc(u8) (0x31 + i);
+    priv_b[i] = cast,trunc(u8) (0x71 + i);
+  }
+  pad_a: [37] u8;
+  pad_b: [53] u8;
+  for i: 0..<37 { pad_a[i] = cast,trunc(u8) (i * 5 + 1); }
+  for i: 0..<53 { pad_b[i] = cast,trunc(u8) (i * 9 + 2); }
+
+  cands: [60] u8;
+  for i: 0..<60 { cands[i] = cast,trunc(u8) (0xa0 + i); }
+  target_skey: [20] u8;
+  for i: 0..<20 { target_skey[i] = cands[20 + i]; }
+
+  ia_in: [68] u8;
+  ia_in[0] = 19;
+  proto := "BitTorrent protocol";
+  for i: 0..<19 { ia_in[1 + i] = proto[i]; }
+  for i: 0..<20 { ia_in[28 + i] = target_skey[i]; }
+
+  wire_a2b: [2048] u8;
+  wire_b2a: [2048] u8;
+
+  big_pad: [513] u8;
+  for i: 0..<513 { big_pad[i] = cast,trunc(u8) (i + 1); }
+  #assert bt_mse_write_dh_hello(priv_a[..], big_pad[..], wire_a2b[..]) == BT_MSE_ERR_PAD;
+  #assert bt_mse_write_dh_hello(priv_a[..], pad_a[..], wire_a2b[0..<96 + 36]) == BT_MSE_ERR_SHORT;
+  #assert bt_mse_write_dh_hello(priv_a[0..<5], pad_a[..], wire_a2b[..]) == BT_MSE_ERR_KEY;
+
+  // Use maximum 512-byte PadA and PadB to verify exact max_sync (96 + 512 = 608) boundary!
+  na1 := bt_mse_write_dh_hello(priv_a[..], big_pad[0..<512], wire_a2b[0..<608]);
+  nb1 := bt_mse_write_dh_hello(priv_b[..], big_pad[0..<512], wire_b2a[0..<608]);
+  #assert na1 == 608 && nb1 == 608;
+  #assert wire_a2b[96] == 1 && wire_a2b[607] == big_pad[511];
+
+  // Use PadC = 300 (>255, exercises be16 high byte!) and PadD = 512 (exact max PadD + high byte!)
+  init_sess: [1] BtMseSession;
+  init_sess[0].ready = true; // ensure negotiate resets sess[0]
+  need_neg := 40 + 8 + 4 + 2 + 300 + 2 + 68;
+  #assert bt_mse_initiator_negotiate(init_sess[..], priv_a[..], wire_b2a[0..<96], target_skey[..], BT_MSE_CRYPTO_BOTH, 300, ia_in[..], wire_a2b[na1..<na1 + need_neg - 1]) == BT_MSE_ERR_SHORT;
+  na2 := bt_mse_initiator_negotiate(init_sess[..], priv_a[..], wire_b2a[0..<96], target_skey[..], BT_MSE_CRYPTO_BOTH, 300, ia_in[..], wire_a2b[na1..<na1 + need_neg]);
+  #assert na2 == need_neg && !init_sess[0].ready && cb_ct_equal(init_sess[0].skey[..], target_skey[..]) != 0;
+  a2b_total := na1 + na2;
+
+  resp_sess: [1] BtMseSession;
+  resp_sess[0].is_initiator = true;
+  ia_out: [68] u8;
+  need_rep := 14 + 512;
+  #assert bt_mse_responder_accept(resp_sess[..], priv_b[..], wire_a2b[0..<a2b_total], cands[..], 3, BT_MSE_CRYPTO_BOTH, 512, wire_b2a[nb1..<nb1 + need_rep - 1], ia_out[..]).status == BT_MSE_ERR_SHORT;
+  #assert bt_mse_responder_accept(resp_sess[..], priv_b[..], wire_a2b[0..<120], cands[..], 3, BT_MSE_CRYPTO_BOTH, 512, wire_b2a[nb1..<nb1 + need_rep], ia_out[..]).status == BT_MSE_NEED_MORE;
+  // At 608 + 19 = 627 AND 608 + 20 = 628 bytes (exact req1 at max_sync=608, <56 bytes) -> NEED_MORE (kills scan_end 20->21!)
+  #assert bt_mse_responder_accept(resp_sess[..], priv_b[..], wire_a2b[0..<627], cands[..], 3, BT_MSE_CRYPTO_BOTH, 512, wire_b2a[nb1..<nb1 + need_rep], ia_out[..]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_responder_accept(resp_sess[..], priv_b[..], wire_a2b[0..<628], cands[..], 3, BT_MSE_CRYPTO_BOTH, 512, wire_b2a[nb1..<nb1 + need_rep], ia_out[..]).status == BT_MSE_NEED_MORE;
+
+  acc := bt_mse_responder_accept(resp_sess[..], priv_b[..], wire_a2b[0..<a2b_total], cands[..], 3, BT_MSE_CRYPTO_BOTH, 512, wire_b2a[nb1..<nb1 + need_rep], ia_out[..]);
+  #assert acc.status == BT_MSE_OK && acc.consumed == a2b_total && acc.matched_skey_idx == 1;
+  #assert acc.selected_crypto == BT_MSE_CRYPTO_RC4 && acc.ia_bytes == 68 && acc.reply_bytes == need_rep;
+  #assert !resp_sess[0].is_initiator && resp_sess[0].offered_crypto == BT_MSE_CRYPTO_BOTH && resp_sess[0].matched_skey_idx == 1;
+  #assert cb_ct_equal(ia_out[0..<68], ia_in[..]) != 0;
+  b2a_total := nb1 + acc.reply_bytes;
+
+  // Responder session cannot be passed to bt_mse_initiator_finish
+  #assert bt_mse_initiator_finish(resp_sess[..], wire_b2a[0..<b2a_total]).status == BT_MSE_ERR_ARGS;
+  // At 608 + 7 = 615 AND 608 + 8 = 616 bytes (exact VC at max_sync=608, <14 bytes) -> NEED_MORE (kills scan_end 8->9!)
+  #assert bt_mse_initiator_finish(init_sess[..], wire_b2a[0..<615]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_initiator_finish(init_sess[..], wire_b2a[0..<616]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_initiator_finish(init_sess[..], wire_b2a[0..<nb1 + 13]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_initiator_finish(init_sess[..], wire_b2a[0..<b2a_total - 1]).status == BT_MSE_NEED_MORE;
+
+  fin := bt_mse_initiator_finish(init_sess[..], wire_b2a[0..<b2a_total]);
+  #assert fin.status == BT_MSE_OK && fin.consumed == b2a_total && fin.selected_crypto == BT_MSE_CRYPTO_RC4;
+  #assert init_sess[0].ready && resp_sess[0].ready;
+
+  // Multi-chunk bidirectional encrypted stream (2 consecutive chunks each way verify RC4 state writeback!)
+  msg_ab := "piece-block-request-0001-encrypted-over-rc4-drop1024";
+  msg_ba := "piece-block-payload-0001-verified-bidirectional-mse";
+  ab_plain: [64] u8;
+  ab_cipher: [64] u8;
+  ab_dec: [64] u8;
+  for i: 0..<msg_ab.count { ab_plain[i] = msg_ab[i]; }
+  #assert bt_mse_stream_encrypt(init_sess[..], ab_plain[0..<20], ab_cipher[0..<20]) == 20;
+  #assert bt_mse_stream_encrypt(init_sess[..], ab_plain[20..<msg_ab.count], ab_cipher[20..<msg_ab.count]) == msg_ab.count - 20;
+  #assert cb_ct_equal(ab_cipher[0..<msg_ab.count], ab_plain[0..<msg_ab.count]) == 0;
+  #assert bt_mse_stream_decrypt(resp_sess[..], ab_cipher[0..<20], ab_dec[0..<20]) == 20;
+  #assert bt_mse_stream_decrypt(resp_sess[..], ab_cipher[20..<msg_ab.count], ab_dec[20..<msg_ab.count]) == msg_ab.count - 20;
+  #assert cast(string) ab_dec[0..<msg_ab.count] == msg_ab;
+
+  ba_plain: [64] u8;
+  ba_cipher: [64] u8;
+  ba_dec: [64] u8;
+  for i: 0..<msg_ba.count { ba_plain[i] = msg_ba[i]; }
+  #assert bt_mse_stream_encrypt(resp_sess[..], ba_plain[0..<15], ba_cipher[0..<15]) == 15;
+  #assert bt_mse_stream_encrypt(resp_sess[..], ba_plain[15..<msg_ba.count], ba_cipher[15..<msg_ba.count]) == msg_ba.count - 15;
+  #assert bt_mse_stream_decrypt(init_sess[..], ba_cipher[0..<15], ba_dec[0..<15]) == 15;
+  #assert bt_mse_stream_decrypt(init_sess[..], ba_cipher[15..<msg_ba.count], ba_dec[15..<msg_ba.count]) == msg_ba.count - 15;
+  #assert cast(string) ba_dec[0..<msg_ba.count] == msg_ba;
+
+  #assert bt_mse_stream_encrypt(init_sess[..], ab_plain[0..<10], ab_cipher[0..<9]) == BT_MSE_ERR_SHORT;
+  #assert bt_mse_stream_decrypt(resp_sess[..], ab_plain[0..<10], ab_cipher[0..<9]) == BT_MSE_ERR_SHORT;
+}
+
+#test "MSE/PE plaintext fallback, partial frames, and refusal paths" #steps 150000000 {
+  priv_a: [20] u8;
+  priv_b: [20] u8;
+  priv_a[19] = 5;
+  priv_b[19] = 7;
+  odd_pad := [1] u8.[0x7f]; // odd 1-byte PadA & PadB -> sync_at == 97 (kills pos += 1 -> 2!)
+
+  cands: [60] u8;
+  for i: 0..<60 { cands[i] = cast,trunc(u8) (0xb0 + i); }
+  target_skey: [20] u8;
+  for i: 0..<20 { target_skey[i] = cands[40 + i]; }
+
+  wire_a2b: [1024] u8;
+  wire_b2a: [1024] u8;
+  ia_in: [16] u8;
+  for i: 0..<16 { ia_in[i] = cast,trunc(u8) (0x40 + i); }
+  ia_out: [32] u8;
+
+  na1 := bt_mse_write_dh_hello(priv_a[..], odd_pad[..], wire_a2b[..]);
+  nb1 := bt_mse_write_dh_hello(priv_b[..], odd_pad[..], wire_b2a[..]);
+  #assert na1 == 97 && nb1 == 97;
+
+  init_p: [1] BtMseSession;
+  resp_p: [1] BtMseSession;
+  np2 := bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[..], BT_MSE_CRYPTO_PLAIN, 512, ia_in[0..<0], wire_a2b[na1..<1024]);
+  #assert np2 > 0;
+  // Stream < 96+20 (115 bytes) -> NEED_MORE; exact Ya+pad(1)+req1(20) = 117 bytes -> scans to 97 and hits <56 NEED_MORE!
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<115], cands[..], 3, BT_MSE_CRYPTO_PLAIN, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<117], cands[..], 3, BT_MSE_CRYPTO_PLAIN, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + 55], cands[..], 3, BT_MSE_CRYPTO_PLAIN, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_NEED_MORE;
+
+  // Also test 0-pad full responder accept (sync_at == 96 == BT_MSE_DH_BYTES -> kills pos := 96 -> 97!)
+  zero_a2b: [256] u8;
+  _ = bt_mse_write_dh_hello(priv_a[..], odd_pad[0..<0], zero_a2b[0..<96]);
+  nz_neg := bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[..], BT_MSE_CRYPTO_PLAIN, 0, ia_in[0..<0], zero_a2b[96..<256]);
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], zero_a2b[0..<19], cands[..], 3, BT_MSE_CRYPTO_PLAIN, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], zero_a2b[0..<96 + nz_neg], cands[..], 3, BT_MSE_CRYPTO_PLAIN, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_OK;
+  // allowed_crypto = 5 (0b101 > BT_MSE_CRYPTO_BOTH=3, with bit 0 set!) -> must reject with ERR_CRYPTO!
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], zero_a2b[0..<96 + nz_neg], cands[..], 3, 5, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_ERR_CRYPTO;
+
+  // Re-run init_p for the odd-padded wire_a2b stream and test n_candidates == 1 & allowed_crypto == 1!
+  _ = bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[..], BT_MSE_CRYPTO_PLAIN, 512, ia_in[0..<0], wire_a2b[na1..<1024]);
+  acc_p := bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + np2], cands[40..<60], 1, BT_MSE_CRYPTO_PLAIN, 0, wire_b2a[nb1..<1024], ia_out[..]);
+  #assert acc_p.status == BT_MSE_OK && acc_p.selected_crypto == BT_MSE_CRYPTO_PLAIN && acc_p.ia_bytes == 0 && acc_p.matched_skey_idx == 0;
+
+  // Stream < 96+8 (103 bytes) -> NEED_MORE; exact Yb+pad(1)+VC(8) = 105 bytes -> scans to 97 and hits <14 NEED_MORE!
+  #assert bt_mse_initiator_finish(init_p[..], wire_b2a[0..<103]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_initiator_finish(init_p[..], wire_b2a[0..<105]).status == BT_MSE_NEED_MORE;
+  // Also test 0-pad exact 104-byte scan_end = rx_stream.count - 8 = 96!
+  zero_b2a: [128] u8;
+  for i: 0..<96 { zero_b2a[i] = wire_b2a[i]; }
+  for i: 0..<8 { zero_b2a[96 + i] = wire_b2a[97 + i]; }
+  #assert bt_mse_initiator_finish(init_p[..], zero_b2a[0..<104]).status == BT_MSE_NEED_MORE;
+
+  fin_p := bt_mse_initiator_finish(init_p[..], wire_b2a[0..<nb1 + acc_p.reply_bytes]);
+  #assert fin_p.status == BT_MSE_OK && fin_p.selected_crypto == BT_MSE_CRYPTO_PLAIN;
+
+  plain10: [10] u8;
+  out10: [10] u8;
+  dec10: [10] u8;
+  for i: 0..<10 { plain10[i] = cast,trunc(u8) (i + 1); }
+  #assert bt_mse_stream_encrypt(init_p[..], plain10[..], out10[..]) == 10;
+  #assert cb_ct_equal(out10[..], plain10[..]) != 0;
+  #assert bt_mse_stream_decrypt(resp_p[..], out10[..], dec10[..]) == 10;
+  #assert cb_ct_equal(dec10[..], plain10[..]) != 0;
+
+  // Refusal paths: SKEY mismatch resets resp_p[0].ready = false!
+  #assert resp_p[0].ready;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + np2], cands[0..<40], 2, BT_MSE_CRYPTO_BOTH, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_ERR_SKEY;
+  #assert !resp_p[0].ready;
+
+  // Exact ia.count == 4096 boundary on bt_mse_initiator_negotiate!
+  max_ia_in: [4096] u8;
+  max_ia_wire: [4200] u8;
+  #assert bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[..], 3, 0, max_ia_in[..], max_ia_wire[..]) == 4152;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + np2], cands[..], 3, 0, 0, wire_b2a[..], ia_out[..]).status == BT_MSE_ERR_CRYPTO;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + np2], cands[..], 3, 4, 0, wire_b2a[..], ia_out[..]).status == BT_MSE_ERR_CRYPTO;
+
+  init_rc4_only: [1] BtMseSession;
+  nrc4 := bt_mse_initiator_negotiate(init_rc4_only[..], priv_a[..], wire_b2a[0..<96], target_skey[..], BT_MSE_CRYPTO_RC4, 4, ia_in[..], wire_a2b[na1..<1024]);
+  // Partial frame after sync_at: before pad_c+2, and before ia_len
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + 57], cands[..], 3, BT_MSE_CRYPTO_BOTH, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + nrc4 - 1], cands[..], 3, BT_MSE_CRYPTO_BOTH, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + nrc4], cands[..], 3, BT_MSE_CRYPTO_BOTH, 0, wire_b2a[nb1..<1024], ia_out[0..<15]).status == BT_MSE_ERR_SHORT;
+  // Also test allowed_crypto == BT_MSE_CRYPTO_RC4 (2) succeeds when RC4 is offered!
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + nrc4], cands[..], 3, BT_MSE_CRYPTO_RC4, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_OK;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + nrc4], cands[..], 3, BT_MSE_CRYPTO_PLAIN, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_ERR_CRYPTO;
+
+  bad_vc_stream: [512] u8;
+  for i: 0..<na1 + nrc4 { bad_vc_stream[i] = wire_a2b[i]; }
+  bad_vc_stream[na1 + 40] ^= 0xff;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], bad_vc_stream[0..<na1 + nrc4], cands[..], 3, BT_MSE_CRYPTO_BOTH, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_ERR_VC;
+
+  garbage: [700] u8;
+  for i: 0..<96 { garbage[i] = wire_a2b[i]; }
+  for i: 96..<700 { garbage[i] = 0x5a; }
+  // Exact boundary: 608 + 19 = 627 -> NEED_MORE, 608 + 20 = 628 -> ERR_SYNC!
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], garbage[0..<627], cands[..], 3, BT_MSE_CRYPTO_BOTH, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], garbage[0..<628], cands[..], 3, BT_MSE_CRYPTO_BOTH, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_ERR_SYNC;
+  // Exact boundary for initiator VC sync: 608 + 7 = 615 -> NEED_MORE, 608 + 8 = 616 -> ERR_SYNC!
+  #assert bt_mse_initiator_finish(init_rc4_only[..], garbage[0..<615]).status == BT_MSE_NEED_MORE;
+  #assert bt_mse_initiator_finish(init_rc4_only[..], garbage[0..<616]).status == BT_MSE_ERR_SYNC;
+
+  // Craft malicious encrypted initiator frames (pad_c = 513 -> ERR_PAD; ia_len = 4096 vs 4097)
+  mal_stream: [600] u8;
+  for i: 0..<na1 + 40 { mal_stream[i] = wire_a2b[i]; }
+  mal_ka: [20] u8;
+  _ = bt_mse_derive_rc4_key(true, init_rc4_only[0].shared_secret[..], target_skey[..], mal_ka[..]);
+  mal_rc4: [1] BtMseRc4;
+  _ = bt_mse_rc4_init_drop1024(mal_rc4[..], mal_ka[..]);
+  mal_plain: [32] u8;
+  _ = cb_store_be32(mal_plain[..], 8, BT_MSE_CRYPTO_RC4);
+  bt_mse_be16_put(mal_plain[..], 12, 513); // pad_c = 513 > 512!
+  _ = bt_mse_rc4_xor(mal_rc4[..], mal_plain[0..<20], mal_stream[na1 + 40..<na1 + 60]);
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], mal_stream[0..<na1 + 60], cands[..], 3, BT_MSE_CRYPTO_BOTH, 0, wire_b2a[nb1..<1024], ia_out[..]).status == BT_MSE_ERR_PAD;
+
+  // ia_len = 4097 (> BT_MSE_IA_MAX = 4096) -> ERR_SHORT even when out_ia is 4100 bytes!
+  big_ia_buf: [4100] u8;
+  _ = bt_mse_rc4_init_drop1024(mal_rc4[..], mal_ka[..]);
+  bt_mse_be16_put(mal_plain[..], 12, 0);
+  bt_mse_be16_put(mal_plain[..], 14, 4097);
+  _ = bt_mse_rc4_xor(mal_rc4[..], mal_plain[0..<16], mal_stream[na1 + 40..<na1 + 56]);
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], mal_stream[0..<na1 + 56], cands[..], 3, BT_MSE_CRYPTO_BOTH, 0, wire_b2a[nb1..<1024], big_ia_buf[..]).status == BT_MSE_ERR_SHORT;
+  // ia_len = 4096 passes max check and hits NEED_MORE on short stream!
+  _ = bt_mse_rc4_init_drop1024(mal_rc4[..], mal_ka[..]);
+  bt_mse_be16_put(mal_plain[..], 14, 4096);
+  _ = bt_mse_rc4_xor(mal_rc4[..], mal_plain[0..<16], mal_stream[na1 + 40..<na1 + 56]);
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], mal_stream[0..<na1 + 56], cands[..], 3, BT_MSE_CRYPTO_BOTH, 0, wire_b2a[nb1..<1024], big_ia_buf[..]).status == BT_MSE_NEED_MORE;
+
+  // Craft malicious responder frames to init_rc4_only (offered = RC4 = 2):
+  // 1) selected = 3 (invalid multi-bit) -> ERR_CRYPTO
+  // 2) selected = 1 (not in offered=2) -> ERR_CRYPTO
+  // 3) pad_d = 513 (> 512) -> ERR_PAD
+  mal_kb: [20] u8;
+  _ = bt_mse_derive_rc4_key(false, init_rc4_only[0].shared_secret[..], target_skey[..], mal_kb[..]);
+  mal_resp: [256] u8;
+  for i: 0..<96 { mal_resp[i] = wire_b2a[i]; }
+  rplain: [16] u8;
+
+  _ = bt_mse_rc4_init_drop1024(mal_rc4[..], mal_kb[..]);
+  _ = cb_store_be32(rplain[..], 8, 3);
+  bt_mse_be16_put(rplain[..], 12, 0);
+  _ = bt_mse_rc4_xor(mal_rc4[..], rplain[0..<14], mal_resp[96..<110]);
+  #assert bt_mse_initiator_finish(init_rc4_only[..], mal_resp[0..<110]).status == BT_MSE_ERR_CRYPTO;
+
+  _ = bt_mse_rc4_init_drop1024(mal_rc4[..], mal_kb[..]);
+  _ = cb_store_be32(rplain[..], 8, BT_MSE_CRYPTO_PLAIN);
+  _ = bt_mse_rc4_xor(mal_rc4[..], rplain[0..<14], mal_resp[96..<110]);
+  #assert bt_mse_initiator_finish(init_rc4_only[..], mal_resp[0..<110]).status == BT_MSE_ERR_CRYPTO;
+
+  _ = bt_mse_rc4_init_drop1024(mal_rc4[..], mal_kb[..]);
+  _ = cb_store_be32(rplain[..], 8, BT_MSE_CRYPTO_RC4);
+  bt_mse_be16_put(rplain[..], 12, 513);
+  _ = bt_mse_rc4_xor(mal_rc4[..], rplain[0..<14], mal_resp[96..<110]);
+  #assert bt_mse_initiator_finish(init_rc4_only[..], mal_resp[0..<110]).status == BT_MSE_ERR_PAD;
+
+  // Slice / argument guards
+  bad_pub0: [96] u8;
+  for i: 0..<96 { bad_pub0[i] = 0; }
+  for i: 96..<200 { mal_resp[i] = 0; }
+  for i: 0..<96 { mal_resp[i] = 0; }
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], mal_resp[0..<200], cands[..], 3, 3, 0, wire_b2a[..], ia_out[..]).status == BT_MSE_ERR_PUBKEY;
+  #assert bt_mse_initiator_negotiate(init_p[0..<0], priv_a[..], wire_b2a[0..<96], target_skey[..], 3, 0, ia_in[..], wire_a2b[..]) == BT_MSE_ERR_ARGS;
+  #assert bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[0..<19], 3, 0, ia_in[..], wire_a2b[..]) == BT_MSE_ERR_ARGS;
+  #assert bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[..], 3, 0, big_ia_buf[0..<4097], wire_a2b[..]) == BT_MSE_ERR_ARGS;
+  #assert bt_mse_responder_accept(resp_p[0..<0], priv_b[..], wire_a2b[..], cands[..], 3, 3, 0, wire_b2a[..], ia_out[..]).status == BT_MSE_ERR_ARGS;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[..], cands[..], 0, 3, 0, wire_b2a[..], ia_out[..]).status == BT_MSE_ERR_ARGS;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[..], cands[0..<39], 2, 3, 0, wire_b2a[..], ia_out[..]).status == BT_MSE_ERR_ARGS;
+  #assert bt_mse_initiator_finish(init_p[0..<0], wire_b2a[..]).status == BT_MSE_ERR_ARGS;
+  half_init: [1] BtMseSession;
+  half_init[0].is_initiator = true;
+  #assert bt_mse_initiator_finish(half_init[..], wire_b2a[..]).status == BT_MSE_ERR_ARGS;
+  #assert bt_mse_stream_encrypt(init_p[0..<0], plain10[..], out10[..]) == BT_MSE_ERR_ARGS;
+  #assert bt_mse_stream_decrypt(init_p[0..<0], plain10[..], out10[..]) == BT_MSE_ERR_ARGS;
+
+  unready_s: [1] BtMseSession;
+  #assert bt_mse_stream_encrypt(unready_s[..], plain10[..], out10[..]) == BT_MSE_ERR_ARGS;
+  #assert bt_mse_stream_decrypt(unready_s[..], plain10[..], out10[..]) == BT_MSE_ERR_ARGS;
+  #assert bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[..], 0, 0, ia_in[0..<0], wire_a2b[..]) == BT_MSE_ERR_CRYPTO;
+  #assert bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[..], 4, 0, ia_in[0..<0], wire_a2b[..]) == BT_MSE_ERR_CRYPTO;
+  #assert bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[..], 3, -1, ia_in[0..<0], wire_a2b[..]) == BT_MSE_ERR_PAD;
+  #assert bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[..], 3, 513, ia_in[0..<0], wire_a2b[..]) == BT_MSE_ERR_PAD;
+  #assert bt_mse_initiator_negotiate(init_p[..], priv_a[..], wire_b2a[0..<96], target_skey[..], 3, 0, ia_in[..], wire_a2b[0..<50]) == BT_MSE_ERR_SHORT;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + np2], cands[..], 3, 0, 0, wire_b2a[..], ia_out[..]).status == BT_MSE_ERR_CRYPTO;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + np2], cands[..], 3, 4, 0, wire_b2a[..], ia_out[..]).status == BT_MSE_ERR_CRYPTO;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + np2], cands[..], 3, 3, -1, wire_b2a[..], ia_out[..]).status == BT_MSE_ERR_PAD;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + np2], cands[..], 3, 3, 513, wire_b2a[..], ia_out[..]).status == BT_MSE_ERR_PAD;
+  #assert bt_mse_responder_accept(resp_p[..], priv_b[..], wire_a2b[0..<na1 + np2], cands[..], 3, 3, 10, wire_b2a[0..<20], ia_out[..]).status == BT_MSE_ERR_SHORT;
+  #assert bt_mse_initiator_finish(unready_s[..], wire_b2a[..]).status == BT_MSE_ERR_ARGS;
+}
