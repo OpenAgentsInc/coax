@@ -36,13 +36,53 @@ cu_mma_b :: (b:[]u32,k:int,n:int)->f32 #effects(all) {
 cu_mma_c :: (m:int,n:int)->int #effects(all) {return 4*((m%8)*4+n/2)+2*(m/8)+n%2;}
 
 cu_mma_bf16_16x8x16 :: (a:[]u32,b:[]u32,c:[]f32) #effects(all) {
-    for m:0..<16 {
-        for n:0..<8 {
-            sum:f64=0;
-            for k:0..<16 {sum+=f64(cu_mma_a(a,m,k))*f64(cu_mma_b(b,k,n));}
-            i:=cu_mma_c(m,n);c[i]=f32(f64(c[i])+sum);
+    warps:=a.count/128;
+    for w:0..<warps {
+        aw:=a[w*128..<w*128+128];bw:=b[w*64..<w*64+64];cw:=c[w*128..<w*128+128];
+        for m:0..<16 {
+            for n:0..<8 {
+                sum:f64=0;
+                for k:0..<16 {sum+=f64(cu_mma_a(aw,m,k))*f64(cu_mma_b(bw,k,n));}
+                i:=cu_mma_c(m,n);cw[i]=f32(f64(cw[i])+sum);
+            }
         }
     }
+}
+
+cu_dp4a :: (a:u32,b:u32,acc:s32)->s32 #effects(all) {
+    sum:u32=cast,trunc(u32)acc;
+    for k:0..<4 {
+        sh:=cast(u32)(8*k);
+        prod:=s32(cast,trunc(s8)(a>>sh))*s32(cast,trunc(s8)(b>>sh));
+        sum=add_wrap(sum,cast,trunc(u32)prod);
+    }
+    return cast,trunc(s32)sum;
+}
+
+cu_shfl_xor_f32 :: (v:f32,mask:u32)->f32 #effects(all) {_ = mask;return v;}
+cu_shfl_xor_s32 :: (v:s32,mask:u32)->s32 #effects(all) {_ = mask;return v;}
+
+cu_f16_to_f32 :: (h:u32)->f32 #effects(all) {
+    sign:=(h&0x8000)<<16;
+    e:=(h>>10)&31;
+    m:=h&1023;
+    if e==0 {return f32_from_bits(sign|f32_bits(f32(m)*f32_from_bits(0x33800000)));}
+    if e==31 {
+        if m==0 {return f32_from_bits(sign|0x7f800000);}
+        return f32_from_bits(sign|0x7fc00000|(m<<13));
+    }
+    return f32_from_bits(sign|((e+112)<<23)|(m<<13));
+}
+
+cu_f16_pair_to_f32 :: (h2:u32,lo:[]f32,hi:[]f32) #effects(all) {
+    lo[0]=cu_f16_to_f32(h2);
+    hi[0]=cu_f16_to_f32(h2>>16);
+}
+
+cu_ldg_u32x4 :: (src:[]u32,idx4:int,dst:[]u32) #effects(all) {
+    base:=idx4*4;
+    v0:=src[base];v1:=src[base+1];v2:=src[base+2];v3:=src[base+3];
+    dst[0]=v0;dst[1]=v1;dst[2]=v2;dst[3]=v3;
 }
 
 #test "BF16 halves decode exactly" {
@@ -95,4 +135,68 @@ cu_test_fill :: (a:[]u32,b:[]u32) #effects(all) {
     for i:0..<128 {c[i]=1;}
     cu_mma_bf16_16x8x16(a[..],b[..],c[..]);
     for i:0..<128 {#assert c[i]==1+16*f32_from_bits(0x33800000);}
+}
+#test "multi-warp MMA updates each warp slice independently" {
+    a:[256]u32;b:[128]u32;c:[256]f32;
+    cu_test_fill(a[0..<128],b[0..<64]);
+    for i:0..<128 {a[128+i]=0x40003f80;c[i]=1.0f32;c[128+i]=f32(i);}
+    for i:0..<64 {b[64+i]=0x40404000;}
+    cu_mma_bf16_16x8x16(a[..],b[..],c[..]);
+    for m:0..<16 {for n:0..<8 {
+        sum:=1;
+        for k:0..<16 {sum+=((m+2*k)%5-2)*((3*k+n)%7-3);}
+        #assert c[cu_mma_c(m,n)]==f32(sum);
+    }}
+    // Warp 1: each k pair contributes 1*2 + 2*3 = 8, 8 pairs -> 64 + i.
+    for i:0..<128 {#assert c[128+i]==f32(64+i);}
+}
+#forall "cu_dp4a matches 4-way signed int8 dot product plus accumulator" x:0..<64, y:0..<64 {
+    a:=(cast(u32)((x*37+3)&255))|((cast(u32)((x*73+129)&255))<<8)|((cast(u32)((x*19+200)&255))<<16)|((cast(u32)((x*53+255)&255))<<24);
+    b:=(cast(u32)((y*41+7)&255))|((cast(u32)((y*89+140)&255))<<8)|((cast(u32)((y*29+180)&255))<<16)|((cast(u32)((y*61+128)&255))<<24);
+    acc:=cast(s32)(x*100-y*77-500);
+    a0:=s32(cast,trunc(s8)a);a1:=s32(cast,trunc(s8)(a>>8));a2:=s32(cast,trunc(s8)(a>>16));a3:=s32(cast,trunc(s8)(a>>24));
+    b0:=s32(cast,trunc(s8)b);b1:=s32(cast,trunc(s8)(b>>8));b2:=s32(cast,trunc(s8)(b>>16));b3:=s32(cast,trunc(s8)(b>>24));
+    #assert cu_dp4a(a,b,acc)==acc+a0*b0+a1*b1+a2*b2+a3*b3;
+}
+#test "cu_dp4a handles sign extrema and wrapping accumulation" {
+    // 4 * (-128 * -128) = 65536; 4 * (-128 * 127) = -65024.
+    #assert cu_dp4a(0x80808080,0x80808080,10)==65546;
+    #assert cu_dp4a(0x80808080,0x7f7f7f7f,-6)==-65030;
+    #assert cu_dp4a(0x04030201,0x08070605,0)==1*5+2*6+3*7+4*8;
+    #assert cu_dp4a(0x01000000,0x01000000,2147483647)==-2147483648;
+}
+#forall "cu_shfl_xor CPU single-lane fallback returns the lane value" i:-8..<8, m:0..<6 {
+    mask:=cast(u32)(1<<m);
+    #assert cu_shfl_xor_f32(f32(i)*0.25f32,mask)==f32(i)*0.25f32;
+    #assert cu_shfl_xor_s32(cast(s32)(i*17),mask)==cast(s32)(i*17);
+}
+#test "cu_f16_to_f32 and cu_f16_pair_to_f32 decode IEEE-754 binary16 bit-exactly" {
+    #assert f32_bits(cu_f16_to_f32(0x0000))==0x00000000 && f32_bits(cu_f16_to_f32(0x8000))==0x80000000;
+    #assert f32_bits(cu_f16_to_f32(0xabcd0000))==0x00000000 && cu_f16_to_f32(0xabcd3c00)==1.0f32;
+    #assert cu_f16_to_f32(0x3c00)==1.0f32 && cu_f16_to_f32(0xc000)==-2.0f32 && cu_f16_to_f32(0x3800)==0.5f32;
+    #assert cu_f16_to_f32(0x0400)==f32_from_bits(0x38800000) && cu_f16_to_f32(0x7bff)==65504.0f32;
+    // Subnormals: 1 * 2^-24, 1023 * 2^-24, and -1 * 2^-24.
+    #assert cu_f16_to_f32(0x0001)==f32_from_bits(0x33800000);
+    #assert cu_f16_to_f32(0x03ff)==1023.0f32*f32_from_bits(0x33800000);
+    #assert cu_f16_to_f32(0x8001)==-f32_from_bits(0x33800000);
+    // Infinities and NaNs.
+    #assert f32_bits(cu_f16_to_f32(0x7c00))==0x7f800000 && f32_bits(cu_f16_to_f32(0xfc00))==0xff800000;
+    #assert f32_bits(cu_f16_to_f32(0x7c01))==0x7fc02000 && f32_bits(cu_f16_to_f32(0xfe05))==0xffc0a000;
+    lo:[1]f32;hi:[1]f32;
+    cu_f16_pair_to_f32(0xc0003c00,lo[..],hi[..]);
+    #assert lo[0]==1.0f32 && hi[0]==-2.0f32;
+    cu_f16_pair_to_f32(0x3800bc00,lo[..],hi[..]);
+    #assert lo[0]==-1.0f32 && hi[0]==0.5f32;
+}
+#forall "cu_f16_to_f32 matches normal IEEE-754 half values across sign, exponent and mantissa" s:0..<2, e:1..<31, m:0..<8 {
+    mant:=cast(u32)(m*137);
+    h:=(cast(u32)s<<15)|(cast(u32)e<<10)|mant;
+    want_bits:=(cast(u32)s<<31)|(cast(u32)(e+112)<<23)|(mant<<13);
+    #assert f32_bits(cu_f16_to_f32(h))==want_bits;
+}
+#forall "cu_ldg_u32x4 copies the exact aligned 4-word group" idx4:0..<3 {
+    src:[12]u32;dst:[4]u32;
+    for i:0..<12 {src[i]=0x10203040+cast(u32)(i*0x01020305);}
+    cu_ldg_u32x4(src[..],idx4,dst[..]);
+    for k:0..<4 {#assert dst[k]==src[idx4*4+k];}
 }

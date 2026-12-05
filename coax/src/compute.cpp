@@ -46,6 +46,18 @@ static bool is_lane_loop(const Stmt *s) {
   const Expr *lo = constant_of(s->expr), *hi = constant_of(s->expr2);
   return lo && hi && lo->int_value == 0 && hi->int_value == 32;
 }
+static bool is_shfl_primitive(const ProcDecl *p) {
+  return p && (str_eq(p->name, "cu_shfl_xor_f32") || str_eq(p->name, "cu_shfl_xor_s32"));
+}
+static bool is_warp_sync_primitive(const ProcDecl *p) {
+  return is_mma_primitive(p) || is_shfl_primitive(p);
+}
+static bool has_stmt_pred(const Stmt *s, bool (*pred)(const Stmt *)) {
+  if (!s) return false;
+  if (pred(s)) return true;
+  for (const Stmt *c : s->body) if (has_stmt_pred(c, pred)) return true;
+  return has_stmt_pred(s->then_, pred) || has_stmt_pred(s->else_, pred);
+}
 
 // One refusal, worded for the target: E0700 for CUDA, E0702 for Metal.
 static void compute_refuse(const File *file, Loc loc, uint32_t reason, bool metal) {
@@ -222,6 +234,9 @@ struct WarpAdmission {
   }
   void kernel(const ProcDecl *p) {
     arrays.clear(); lane_arrays.clear(); inner.clear(); ranges.clear();
+    if (!has_stmt_pred(p->body, is_lane_loop) && has_stmt_pred(p->body, [](const Stmt *s) {
+          return s->kind == StmtKind::for_range && str_eq(s->name, "thread") && constant_of(s->expr) && constant_of(s->expr2);
+        })) return;  // GroupAdmission checks multi-warp group kernels (including MMA inside thread loops).
     mark(p->body, false);
     size_t before = g_warp.lane_loops.size();
     check(p->body, false, false);
@@ -344,6 +359,8 @@ struct GroupAdmission {
     if (str_eq(p->name, "am_matmul_bf16_x16")) return 8;
     if (str_eq(p->name, "am_matmul_iq4s_bf16")) return 9;
     if (str_eq(p->name, "am_matmul_q8s_bf16")) return 10;
+    if (str_eq(p->name, "am_matmul_q4k_bf16")) return 11;
+    if (str_eq(p->name, "am_matmul_q6k_bf16")) return 12;
     return 0;
   }
   // Pass 1: arrays, their uses and the group size.
@@ -353,14 +370,29 @@ struct GroupAdmission {
   }
   void scan_expr(const Expr *e, bool in_thread, const Stmt *loop) {
     if (!e) return;
+    if (e->kind == ExprKind::call && is_mma_primitive(e->proc)) {
+      for (int32_t i = 0; i < e->args.count; i++) {
+        const Expr *a = e->args[i];
+        ArrayUse *u = a->kind == ExprKind::slice && !a->rhs ? array_of(a->lhs) : nullptr;
+        if (u) {
+          int64_t want_k = (i == 1) ? 2 : 4;
+          u->in_thread = true;
+          if ((u->k && u->k != want_k) || (size > 0 && u->decl->type->length != size * want_k)) u->own = false;
+          u->k = want_k;
+          continue;
+        }
+        scan_expr(a, in_thread, loop);
+      }
+      return;
+    }
     if (e->kind == ExprKind::call && apple_kind(e->proc)) {
       int kind = apple_kind(e->proc);
-      if (kind == 3 || kind == 4 || kind == 7 || kind == 8 || kind == 9 || kind == 10) { int64_t t = e->args.count ? value_of(e->args[0]) : -1; if (t > 0) name_size(e->loc, t); }
+      if (kind == 3 || kind == 4 || kind == 7 || kind == 8 || kind == 9 || kind == 10 || kind == 11 || kind == 12) { int64_t t = e->args.count ? value_of(e->args[0]) : -1; if (t > 0) name_size(e->loc, t); }
       else name_size(e->loc, 128);
       for (int32_t i = 0; i < e->args.count; i++) {
         const Expr *a = e->args[i];
         ArrayUse *u = a->kind == ExprKind::slice && !a->rhs ? array_of(a->lhs) : nullptr;
-        if (u && kind != 3 && kind != 4 && kind != 7 && kind != 8 && kind != 9 && kind != 10 && i == 0) { u->accumulator = true; continue; }
+        if (u && kind != 3 && kind != 4 && kind != 7 && kind != 8 && kind != 9 && kind != 10 && kind != 11 && kind != 12 && i == 0) { u->accumulator = true; continue; }
         if (u) { u->elsewhere = true; continue; }
         scan_expr(a, in_thread, loop);
       }
@@ -492,14 +524,44 @@ struct GroupAdmission {
     };
     return st(p->body);
   }
+  void check_group_mma(const Expr *e, bool in_thread) {
+    bool shaped = e->args.count == 3 && size >= 32 && size % 32 == 0;
+    int64_t warps = size / 32;
+    int64_t len[3] = {0, 0, 0};
+    uint32_t code[3] = {17, 17, 17};
+    for (int i = 0; shaped && i < 3; i++) {
+      const Expr *a = e->args[i];
+      if (a->kind != ExprKind::slice || a->rhs || !a->lhs || a->lhs->kind != ExprKind::ident || a->lhs->constant || a->lhs->type->kind != TypeKind::array) {
+        shaped = false;
+        break;
+      }
+      if (ArrayUse *u = array_of(a->lhs)) {
+        if (!g_warp.thread_arrays.count(u->decl) || u->decl->type->length % warps != 0) { shaped = false; break; }
+        len[i] = u->decl->type->length / warps;
+      } else if (in_thread) {
+        len[i] = a->lhs->type->length * 32;
+      } else {
+        shaped = false;
+        break;
+      }
+      code[i] = compute_code(a->lhs->type->elem);
+    }
+    uint32_t r = shaped ? CU_primitive_mma(len[0], len[1], len[2], code[0], code[1], code[2]) : 27;
+    if (r) { refuse(e->loc, r); return; }
+    g_warp.mma_calls.insert(e);
+  }
   void shared_expr(const Expr *e) {
     if (!e) return;
+    if (e->kind == ExprKind::call && is_mma_primitive(e->proc)) {
+      check_group_mma(e, false);
+      return;
+    }
     if (e->kind == ExprKind::call && e->proc && apple_kind(e->proc)) {
       int kind = apple_kind(e->proc);
       bool shaped = true;
       int64_t len[3] = {0, 0, 0}; bool tg[3] = {false, false, false};
-      if (kind == 3 || kind == 4 || kind == 7 || kind == 8 || kind == 9 || kind == 10) {
-        bool is_iq4 = (kind == 4 || kind == 7);
+      if (kind == 3 || kind == 4 || kind == 7 || kind == 8 || kind == 9 || kind == 10 || kind == 11 || kind == 12) {
+        bool is_iq4 = (kind == 4 || kind == 7 || kind == 11 || kind == 12);
         bool is_qs = (kind == 9 || kind == 10);
         shaped = e->args.count == (is_qs ? 13 : is_iq4 ? 12 : 11);
         int64_t tm = shaped ? value_of(e->args[1]) : -1, tn = shaped ? value_of(e->args[2]) : -1;
@@ -517,7 +579,7 @@ struct GroupAdmission {
         } else {
           for (int i = 8; shaped && i < 11; i++) if (e->args[i]->type->kind != TypeKind::view) shaped = false;
           uint32_t wcode = is_iq4 ? 9u : 10u;
-          uint32_t xcode = (kind == 7 || kind == 8) ? 9u : 2u;
+          uint32_t xcode = (kind == 7 || kind == 8 || kind == 11 || kind == 12) ? 9u : 2u;
           if (shaped && (compute_code(e->args[8]->type->elem) != wcode || compute_code(e->args[9]->type->elem) != xcode || compute_code(e->args[10]->type->elem) != 2)) shaped = false;
           if (shaped && is_iq4) {
             const Expr *a = e->args[11];
@@ -536,10 +598,10 @@ struct GroupAdmission {
           tg[i] = shared.count(to_std(a->lhs->text)) > 0;
         }
       }
-      uint32_t r = shaped ? CU_apple_primitive((uint32_t)((kind == 4 || kind == 7 || kind == 8 || kind == 9 || kind == 10) ? 3 : kind == 5 ? 2 : kind == 6 ? 1 : kind), metal, true, size, len[0], kind == 5 ? 2048 : len[1], len[2], kind == 5 ? true : tg[1], tg[2]) : (metal ? 41u : 42u);
+      uint32_t r = shaped ? CU_apple_primitive((uint32_t)((kind == 4 || kind == 7 || kind == 8 || kind == 9 || kind == 10 || kind == 11 || kind == 12) ? 3 : kind == 5 ? 2 : kind == 6 ? 1 : kind), metal, true, size, len[0], kind == 5 ? 2048 : len[1], len[2], kind == 5 ? true : tg[1], tg[2]) : (metal ? 41u : 42u);
       if (r) { refuse(e->loc, r); return; }
       g_warp.apple_calls[e] = kind;
-      if (kind == 3 || kind == 4 || kind == 7 || kind == 8 || kind == 9 || kind == 10) { int32_t n = (kind == 9 || kind == 10) ? 12 : (kind == 4 || kind == 7) ? 11 : e->args.count; for (int32_t i = 0; i < n; i++) shared_expr(e->args[i]); }
+      if (kind == 3 || kind == 4 || kind == 7 || kind == 8 || kind == 9 || kind == 10 || kind == 11 || kind == 12) { int32_t n = (kind == 9 || kind == 10) ? 12 : (kind == 4 || kind == 7 || kind == 11 || kind == 12) ? 11 : e->args.count; for (int32_t i = 0; i < n; i++) shared_expr(e->args[i]); }
       return;
     }
     if (e->kind == ExprKind::call && e->proc && !is_device_primitive(e->proc)) {
@@ -560,12 +622,17 @@ struct GroupAdmission {
       inner.clear();
       inner.insert("thread");
       phase(s->then_, written, true);
-      // Apple primitives inside a thread loop are refused.
+      // Apple primitives inside a thread loop are refused; MMA primitives are checked for multi-warp shape.
       std::function<void(const Stmt *)> no_apple = [&](const Stmt *x) {
         if (!x) return;
+        if (x->kind == StmtKind::var || x->kind == StmtKind::for_range || x->kind == StmtKind::for_each) {
+          inner.insert(to_std(x->name));
+          if (x->name2.count) inner.insert(to_std(x->name2));
+        }
         std::function<void(const Expr *)> ex = [&](const Expr *e) {
           if (!e) return;
           if (e->kind == ExprKind::call && apple_kind(e->proc)) { refuse(e->loc, metal ? 41 : 42); return; }
+          if (e->kind == ExprKind::call && is_mma_primitive(e->proc)) { check_group_mma(e, true); return; }
           ex(e->lhs); ex(e->rhs); ex(e->third);
           for (const Expr *a : e->args) ex(a);
         };
@@ -573,6 +640,7 @@ struct GroupAdmission {
         for (const Stmt *c : x->body) no_apple(c);
         no_apple(x->then_); no_apple(x->else_);
       };
+      inner.clear(); inner.insert("thread");
       no_apple(s->then_);
       inner = saved; ranges = saved_ranges;
       return;
@@ -675,6 +743,7 @@ struct GroupAdmission {
     std::function<void(const Expr *)> ex = [&](const Expr *e) {
       if (!e) return;
       if (e->kind == ExprKind::call && apple_kind(e->proc)) { refuse(e->loc, metal ? 41 : 42); return; }
+      if (e->kind == ExprKind::call && is_mma_primitive(e->proc)) { refuse(e->loc, 45); return; }
       ex(e->lhs); ex(e->rhs); ex(e->third);
       for (const Expr *a : e->args) ex(a);
     };
@@ -708,8 +777,25 @@ struct ComputeAdmission {
       uint32_t r = CU_call(e->builtin_print, e->proc && e->proc->foreign, is_active, (int64_t)active.size());
       if (r) { refuse(e->loc, r); return; }
       if (is_device_primitive(e->proc)) {  // a device primitive: its body is its CPU meaning, not device code
-        // Its arguments are whole register arrays (the warp check sizes them).
-        for (const Expr *a : e->args) expr(a->kind == ExprKind::slice && !a->rhs ? a->lhs : a);
+        if (!metal && str_eq(e->proc->name, "am_load_u32x4")) { refuse(e->loc, 42); return; }
+        if (str_eq(e->proc->name, "cu_ldg_u32x4") || str_eq(e->proc->name, "am_load_u32x4")) {
+          const Expr *dst = e->args.count == 3 ? e->args[2] : nullptr;
+          if (!dst || (dst->kind == ExprKind::slice && !dst->rhs && dst->lhs->type->kind == TypeKind::array && dst->lhs->type->length < 4)) {
+            refuse(e->loc, 27);
+            return;
+          }
+        }
+        if (str_eq(e->proc->name, "cu_f16_pair_to_f32")) {
+          for (int k = 1; k <= 2 && k < e->args.count; k++) {
+            const Expr *dst = e->args[k];
+            if (dst->kind == ExprKind::slice && !dst->rhs && dst->lhs->type->kind == TypeKind::array && dst->lhs->type->length < 1) {
+              refuse(e->loc, 27);
+              return;
+            }
+          }
+        }
+        // Register-array whole-slice arguments are checked on the underlying array.
+        for (const Expr *a : e->args) expr(a->kind == ExprKind::slice && !a->rhs && a->lhs->type->kind == TypeKind::array ? a->lhs : a);
         return;
       }
       if (e->byte_intrinsic != ByteIntrinsic::none) {
@@ -794,7 +880,150 @@ bool compute_admit(const File *file, bool metal) {
     group.admit(p);
   }
   for (const ProcDecl *p : a.done) if (!p->export_c) { warp.helper(p->body); group.helper(p->body); }
-  a.ok = a.ok && warp.ok && group.ok;
+  // Warp-synchronous primitives (MMA and warp shuffles): require a warp or
+  // 32-multiple group kernel and warp-uniform control flow (CU_warp_sync).
+  struct WarpSyncCheck {
+    const File *file;
+    bool metal = false, ok = true;
+    bool in_warp = false, in_group = false;
+    int64_t size = 0;
+    void refuse(Loc loc, uint32_t r) { compute_refuse(file, loc, r, metal); ok = false; }
+    bool uniform(const Expr *e, const std::set<std::string> &div, bool thread_scope) {
+      if (!e) return true;
+      if (e->kind == ExprKind::binary && thread_scope && e->lhs && e->lhs->kind == ExprKind::ident && !e->lhs->constant && str_eq(e->lhs->text, "thread") && !div.count("__shadow_thread")) {
+        const Expr *c = constant_of(e->rhs);
+        if (c && e->op == Tok::slash && (int64_t)c->int_value >= 32 && (int64_t)c->int_value % 32 == 0) return true;
+        if (c && e->op == Tok::shr && (int64_t)c->int_value >= 5) return true;
+      }
+      if (e->kind == ExprKind::cast && e->lhs) return uniform(e->lhs, div, thread_scope);
+      if (e->kind == ExprKind::ident && !e->constant) return div.count(to_std(e->text)) == 0;
+      if (!uniform(e->lhs, div, thread_scope) || !uniform(e->rhs, div, thread_scope) || !uniform(e->third, div, thread_scope)) return false;
+      for (const Expr *arg : e->args) if (!uniform(arg, div, thread_scope)) return false;
+      return true;
+    }
+    void expr(const Expr *e, bool divergent, bool in_lane_body, bool thread_scope, const std::set<std::string> &div, int depth) {
+      if (!e || depth > 64) return;
+      if (e->kind == ExprKind::ifx) {
+        expr(e->lhs, divergent, in_lane_body, thread_scope, div, depth);
+        bool d = divergent || !uniform(e->lhs, div, thread_scope);
+        expr(e->rhs, d, in_lane_body, thread_scope, div, depth);
+        expr(e->third, d, in_lane_body, thread_scope, div, depth);
+        return;
+      }
+      if (e->kind == ExprKind::binary && (e->op == Tok::andand || e->op == Tok::oror)) {
+        expr(e->lhs, divergent, in_lane_body, thread_scope, div, depth);
+        bool d = divergent || !uniform(e->lhs, div, thread_scope);
+        expr(e->rhs, d, in_lane_body, thread_scope, div, depth);
+        return;
+      }
+      if (e->kind == ExprKind::call && e->proc) {
+        for (const Expr *arg : e->args) expr(arg, divergent, in_lane_body, thread_scope, div, depth);
+        if (is_warp_sync_primitive(e->proc)) {
+          if (in_lane_body && is_mma_primitive(e->proc)) return;  // already reported as reason 28 by WarpAdmission
+          uint32_t r = CU_warp_sync(in_warp, in_group, size, divergent);
+          if (r) refuse(e->loc, r);
+          return;
+        }
+        if (!is_device_primitive(e->proc) && e->proc->body) {
+          std::set<std::string> sub_div;
+          for (int32_t i = 0; i < e->proc->params.count && i < e->args.count; i++)
+            if (divergent || !uniform(e->args[i], div, thread_scope)) sub_div.insert(to_std(e->proc->params[i].name));
+          stmt(e->proc->body, divergent, false, false, sub_div, depth + 1);
+        }
+        return;
+      }
+      expr(e->lhs, divergent, in_lane_body, thread_scope, div, depth);
+      expr(e->rhs, divergent, in_lane_body, thread_scope, div, depth);
+      expr(e->third, divergent, in_lane_body, thread_scope, div, depth);
+      for (const Expr *arg : e->args) expr(arg, divergent, in_lane_body, thread_scope, div, depth);
+    }
+    void stmt(const Stmt *s, bool divergent, bool in_lane_body, bool thread_scope, std::set<std::string> &div, int depth) {
+      if (!s || depth > 64) return;
+      if (depth == 0 && is_lane_loop(s)) {
+        std::set<std::string> sub = div;
+        sub.insert("lane");
+        stmt(s->then_, divergent, true, false, sub, depth);
+        return;
+      }
+      if (depth == 0 && is_thread_loop(s)) {
+        std::set<std::string> sub = div;
+        sub.insert("thread");
+        stmt(s->then_, divergent, false, true, sub, depth);
+        return;
+      }
+      switch (s->kind) {
+        case StmtKind::block: {
+          std::set<std::string> sub = div;
+          for (const Stmt *c : s->body) stmt(c, divergent, in_lane_body, thread_scope, sub, depth);
+          for (const std::string &nm : sub) if (div.count(nm) == 0) div.insert(nm);
+          return;
+        }
+        case StmtKind::var:
+          expr(s->expr, divergent, in_lane_body, thread_scope, div, depth);
+          if (thread_scope && str_eq(s->name, "thread")) div.insert("__shadow_thread");
+          if (divergent || (s->expr && !uniform(s->expr, div, thread_scope))) div.insert(to_std(s->name));
+          else div.erase(to_std(s->name));
+          return;
+        case StmtKind::assign:
+          expr(s->target, divergent, in_lane_body, thread_scope, div, depth);
+          expr(s->expr, divergent, in_lane_body, thread_scope, div, depth);
+          if (s->target && s->target->kind == ExprKind::ident && (divergent || !uniform(s->expr, div, thread_scope)))
+            div.insert(to_std(s->target->text));
+          return;
+        case StmtKind::if_: {
+          expr(s->expr, divergent, in_lane_body, thread_scope, div, depth);
+          bool d = divergent || !uniform(s->expr, div, thread_scope);
+          std::set<std::string> d1 = div, d2 = div;
+          stmt(s->then_, d, in_lane_body, thread_scope, d1, depth);
+          stmt(s->else_, d, in_lane_body, thread_scope, d2, depth);
+          for (const std::string &nm : d1) div.insert(nm);
+          for (const std::string &nm : d2) div.insert(nm);
+          return;
+        }
+        case StmtKind::for_range: {
+          expr(s->expr, divergent, in_lane_body, thread_scope, div, depth);
+          expr(s->expr2, divergent, in_lane_body, thread_scope, div, depth);
+          bool d = divergent || !uniform(s->expr, div, thread_scope) || !uniform(s->expr2, div, thread_scope);
+          std::set<std::string> sub = div;
+          if (thread_scope && str_eq(s->name, "thread")) sub.insert("__shadow_thread");
+          if (d) sub.insert(to_std(s->name));
+          else sub.erase(to_std(s->name));
+          stmt(s->then_, d, in_lane_body, thread_scope, sub, depth);
+          for (const std::string &nm : sub) if (nm != to_std(s->name)) div.insert(nm);
+          return;
+        }
+        case StmtKind::for_each: {
+          expr(s->expr, divergent, in_lane_body, thread_scope, div, depth);
+          bool d = divergent || !uniform(s->expr, div, thread_scope);
+          std::set<std::string> sub = div;
+          if (d) { sub.insert(to_std(s->name)); if (s->name2.count) sub.insert(to_std(s->name2)); }
+          stmt(s->then_, d, in_lane_body, thread_scope, sub, depth);
+          return;
+        }
+        default:
+          expr(s->expr, divergent, in_lane_body, thread_scope, div, depth);
+          expr(s->expr2, divergent, in_lane_body, thread_scope, div, depth);
+          expr(s->target, divergent, in_lane_body, thread_scope, div, depth);
+          stmt(s->then_, divergent, in_lane_body, thread_scope, div, depth);
+          stmt(s->else_, divergent, in_lane_body, thread_scope, div, depth);
+          return;
+      }
+    }
+  };
+  WarpSyncCheck wsync{file, metal};
+  if (a.ok && warp.ok && group.ok) {
+    for (const ProcDecl *p : file->procs) {
+      if (!p->export_c) continue;
+      wsync.in_warp = g_warp.warp_kernels.count(p) > 0;
+      wsync.in_group = g_warp.group_kernels.count(p) > 0;
+      wsync.size = wsync.in_group ? g_warp.group_kernels.at(p) : 0;
+      std::set<std::string> div;
+      if (wsync.in_warp == false && wsync.in_group == false && p->params.count > 0)
+        div.insert(to_std(p->params[0].name));
+      wsync.stmt(p->body, false, false, false, div, 0);
+    }
+  }
+  a.ok = a.ok && warp.ok && group.ok && wsync.ok;
   if (!any) {
     error_at(file->src, {1, 1, 0}, metal ? "E0703" : "E0701", metal ? "a Metal compute module needs at least one #export_c kernel" : "a CUDA module needs at least one #export_c kernel",
              "Mark each kernel #export_c; its first parameter is the int work item and it returns nothing.");

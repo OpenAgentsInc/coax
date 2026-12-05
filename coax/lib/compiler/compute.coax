@@ -48,11 +48,12 @@ CU_number :: (code:u32)->bool #export_c #effects(all) {return code>=2 && code<=1
  #assert CU_reason_text(42)=="an Apple matrix primitive in a CUDA kernel";
  #assert CU_reason_text(43)=="a matrix accumulator used other than by Apple matrix primitives";
  #assert CU_reason_text(44)=="a view written in a group kernel's shared code";
- #assert CU_reason_text(45)=="this reason" && CU_reason_text(4000000000)=="this reason";
+ #assert CU_reason_text(45)=="a warp primitive outside a warp or 32-multiple thread loop, or inside a divergent branch";
+ #assert CU_reason_text(46)=="this reason" && CU_reason_text(4000000000)=="this reason";
  #assert CU_fix()=="coax cuda accepts bool, f32, f64 and sized integers, fixed arrays of at most 4096 scalars, views of numbers, if/else, for loops, break/continue and acyclic calls; every #export_c procedure is a kernel with an int work item first and no result";
 }
 CU_reason_text :: (reason:u32)->string #export_c #effects(all) {
- texts:=[45] string.["","a string value","a struct value","an enum value","an array that is not a fixed array of at most 4096 scalars",
+ texts:=[46] string.["","a string value","a struct value","an enum value","an array that is not a fixed array of at most 4096 scalars",
   "a view of something other than numbers","a value of this type","a while loop","defer","#assert","print","a #foreign call",
   "a recursive call","this storage intrinsic","a compile-time aggregate","a kernel that returns a value",
   "a kernel whose first parameter is not its int work item","a call chain deeper than 64","a returned value that is not a scalar",
@@ -72,8 +73,9 @@ CU_reason_text :: (reason:u32)->string #export_c #effects(all) {
   "break, continue or return directly in a thread loop",
   "an Apple matrix primitive with the wrong arguments or outside a group kernel's shared code",
   "an Apple matrix primitive in a CUDA kernel","a matrix accumulator used other than by Apple matrix primitives",
-  "a view written in a group kernel's shared code"];
- if reason>=45 {return "this reason";}
+  "a view written in a group kernel's shared code",
+  "a warp primitive outside a warp or 32-multiple thread loop, or inside a divergent branch"];
+ if reason>=46 {return "this reason";}
  return texts[cast(int)reason];
 }
 CU_fix :: ()->string #export_c #effects(all) {
@@ -270,15 +272,25 @@ CU_thread_loop :: (kernel:bool,constant:bool,lo:int,hi:int,nested:bool)->u32 #ex
  return 0;
 }
 // A kernel's group size: every thread loop and group primitive names the
-// same T; lane loops and the warp MMA primitive belong to warp kernels.
-#forall "a group kernel has one size and no warp constructs" size:0..<70, other:0..<70, lane:bool, mma:bool {
+// same T; lane loops belong to warp kernels, while warp primitives are
+// admitted when T > 0 is a multiple of 32 outside divergent branches.
+#forall "a group kernel has one size, no lane loops, and warp primitives require a multiple of 32" size:-34..<70, other:0..<70, lane:bool, mma:bool {
  expected:u32=0;
- if lane || mma || (other!=0 && other!=size) {expected=34;}
+ if lane || (mma && (size<32 || size%32!=0)) || (other!=0 && other!=size) {expected=34;}
  #assert CU_group_size(size,other,lane,mma)==expected;
 }
 CU_group_size :: (size:int,other:int,lane:bool,mma:bool)->u32 #export_c #effects(all) {
- if lane || mma || (other!=0 && other!=size) {return 34;}
+ if lane || (mma && (size<32 || size%32!=0)) || (other!=0 && other!=size) {return 34;}
  return 0;
+}
+#forall "warp primitives require a warp or 32-multiple group and uniform control flow" in_warp:bool, in_group:bool, size:-34..<70, divergent:bool {
+ expected:u32=45;
+ if !divergent && (in_warp || (in_group && size>=32 && size%32==0)) {expected=0;}
+ #assert CU_warp_sync(in_warp,in_group,size,divergent)==expected;
+}
+CU_warp_sync :: (in_warp:bool,in_group:bool,size:int,divergent:bool)->u32 #export_c #effects(all) {
+ if !divergent && (in_warp || (in_group && size>=32 && size%32==0)) {return 0;}
+ return 45;
 }
 // Arrays of a group kernel indexed in thread loops: 1 per-thread registers
 // (every index there is thread*k+c into T*k values and nothing else uses

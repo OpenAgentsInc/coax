@@ -964,6 +964,11 @@ COAX_SHIFT_DIV_OPS(uint32_t, u32, 0, 0)
 COAX_SHIFT_DIV_OPS(uint64_t, u64, 0, 0)
 /* n is a count, never negative, so one unsigned comparison is the whole check. */
 COAX_DEV int64_t coax_index(int64_t i, int64_t n, int32_t l) { if ((uint64_t)i >= (uint64_t)n) coax_trap("index out of bounds", l); return i; }
+COAX_DEV int32_t coax_index32(uint32_t i, int32_t n, int32_t l) { if (i >= (uint32_t)n) coax_trap("index out of bounds", l); return (int32_t)i; }
+COAX_DEV int32_t coax_div32(int32_t a, int32_t b, int32_t l) { if (b == 0) coax_trap("division by zero", l); return a / b; }
+COAX_DEV int32_t coax_mod32(int32_t a, int32_t b, int32_t l) { if (b == 0) coax_trap("division by zero in '%'", l); if (b == -1) return 0; return a % b; }
+COAX_DEV uint32_t coax_udiv32(uint32_t a, uint32_t b, int32_t l) { if (b == 0) coax_trap("division by zero", l); return a / b; }
+COAX_DEV uint32_t coax_umod32(uint32_t a, uint32_t b, int32_t l) { if (b == 0) coax_trap("division by zero in '%'", l); return a % b; }
 COAX_DEV void coax_slice_check(int64_t lo, int64_t hi, int64_t n, int32_t l) { if ((uint64_t)hi > (uint64_t)n || (uint64_t)lo > (uint64_t)hi) coax_trap("slice out of bounds", l); }
 COAX_DEV int64_t coax_cast_ss(int64_t v, int64_t lo, int64_t hi, int32_t l) { if (v < lo || v > hi) coax_trap("cast out of range", l); return v; }
 COAX_DEV uint64_t coax_cast_su(int64_t v, uint64_t hi, int32_t l) { if (v < 0 || (uint64_t)v > hi) coax_trap("cast out of range", l); return (uint64_t)v; }
@@ -995,6 +1000,55 @@ COAX_DEV uint64_t coax_sub_wrap_u64(uint64_t a,uint64_t b){return (uint64_t)(a-b
 COAX_DEV uint64_t coax_mul_wrap_u64(uint64_t a,uint64_t b){return (uint64_t)(a*b);}
 COAX_DEV uint64_t coax_rotl_u64(uint64_t a,uint64_t b){unsigned k=(unsigned)(b&63u);return (uint64_t)((a<<k)|(a>>((64u-k)&63u)));}
 COAX_DEV uint64_t coax_rotr_u64(uint64_t a,uint64_t b){unsigned k=(unsigned)(b&63u);return (uint64_t)((a>>k)|(a<<((64u-k)&63u)));}
+COAX_DEV int32_t coax_cu_dp4a(uint32_t a, uint32_t b, int32_t acc) {
+  int32_t out;
+  asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(acc));
+  return out;
+}
+COAX_DEV float coax_cu_shfl_xor_f32(float v, uint32_t mask) { return __shfl_xor_sync(0xffffffffu, v, (int)mask, 32); }
+COAX_DEV int32_t coax_cu_shfl_xor_s32(int32_t v, uint32_t mask) { return __shfl_xor_sync(0xffffffffu, v, (int)mask, 32); }
+COAX_DEV float coax_cu_f16_to_f32(uint32_t h) {
+  float out; uint16_t u = (uint16_t)h;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(u));
+  return out;
+}
+COAX_DEV void coax_cu_f16_pair_to_f32(uint32_t h2, float *lo, float *hi) {
+  float f0, f1;
+  asm("{\n\t.reg .b16 h0, h1;\n\tmov.b32 {h0, h1}, %2;\n\tcvt.f32.f16 %0, h0;\n\tcvt.f32.f16 %1, h1;\n\t}"
+      : "=f"(f0), "=f"(f1) : "r"(h2));
+  *lo = f0; *hi = f1;
+}
+COAX_DEV void coax_cu_ldg_u32x4(const uint32_t *src, int64_t idx4, uint32_t *dst) {
+  uint4 v = __ldg(reinterpret_cast<const uint4 *>(src) + idx4);
+  dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+}
+)COAXRT";
+
+static const char *CUDA_IV_RUNTIME = R"COAXRT(
+typedef struct { int64_t lo, hi; } coax_iv;
+COAX_DEV bool coax_iv_add(coax_iv a, coax_iv b, coax_iv *r) {
+  int64_t lo = (int64_t)((uint64_t)a.lo + (uint64_t)b.lo), hi = (int64_t)((uint64_t)a.hi + (uint64_t)b.hi);
+  if ((((a.lo ^ lo) & (b.lo ^ lo)) | ((a.hi ^ hi) & (b.hi ^ hi))) < 0) return false;
+  r->lo = lo; r->hi = hi; return true;
+}
+COAX_DEV bool coax_iv_sub(coax_iv a, coax_iv b, coax_iv *r) {
+  int64_t lo = (int64_t)((uint64_t)a.lo - (uint64_t)b.hi), hi = (int64_t)((uint64_t)a.hi - (uint64_t)b.lo);
+  if ((((a.lo ^ b.hi) & (a.lo ^ lo)) | ((a.hi ^ b.lo) & (a.hi ^ hi))) < 0) return false;
+  r->lo = lo; r->hi = hi; return true;
+}
+COAX_DEV bool coax_iv_mul1(int64_t a, int64_t b, int64_t *out) {
+  int64_t r = (int64_t)((uint64_t)a * (uint64_t)b);
+  if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN) || (a != 0 && r / a != b)) return false;
+  *out = r; return true;
+}
+COAX_DEV bool coax_iv_mul(coax_iv a, coax_iv b, coax_iv *r) {
+  int64_t p[4];
+  if (!coax_iv_mul1(a.lo, b.lo, &p[0]) || !coax_iv_mul1(a.lo, b.hi, &p[1]) ||
+      !coax_iv_mul1(a.hi, b.lo, &p[2]) || !coax_iv_mul1(a.hi, b.hi, &p[3])) return false;
+  r->lo = p[0]; r->hi = p[0];
+  for (int i = 1; i < 4; i++) { if (p[i] < r->lo) r->lo = p[i]; if (p[i] > r->hi) r->hi = p[i]; }
+  return true;
+}
 )COAXRT";
 
 // Uses the named Coax record declared in Types; inserted only when used.
@@ -1032,9 +1086,16 @@ struct WarpInfo {
 };
 WarpInfo g_warp;
 static bool is_mma_primitive(const ProcDecl *p) { return p && str_eq(p->name, "cu_mma_bf16_16x8x16"); }
+static bool is_cu_primitive(const ProcDecl *p) {
+  return p && (is_mma_primitive(p) || str_eq(p->name, "cu_dp4a") || str_eq(p->name, "cu_shfl_xor_f32") || str_eq(p->name, "cu_shfl_xor_s32") ||
+               str_eq(p->name, "cu_f16_to_f32") || str_eq(p->name, "cu_f16_pair_to_f32") || str_eq(p->name, "cu_ldg_u32x4"));
+}
+static bool is_vec4_load_primitive(const ProcDecl *p) {
+  return p && (str_eq(p->name, "cu_ldg_u32x4") || str_eq(p->name, "am_load_u32x4"));
+}
 // Every device primitive: its Coax body is the CPU meaning; the device emitters lower calls to it.
 static bool is_device_primitive(const ProcDecl *p) {
-  return p && (is_mma_primitive(p) || str_eq(p->name, "am_sg_mma_64x32x32") || str_eq(p->name, "am_sg_mma_f16_64x32x32") || str_eq(p->name, "am_sg_spill_64x32") || str_eq(p->name, "am_sg_zero_64x32") || str_eq(p->name, "am_matmul_bf16") || str_eq(p->name, "am_matmul_bf16_x16") || str_eq(p->name, "am_matmul_iq4") || str_eq(p->name, "am_matmul_iq4_bf16") || str_eq(p->name, "am_matmul_iq4s_bf16") || str_eq(p->name, "am_matmul_q8s_bf16") || str_eq(p->name, "am_flash_attn_m4") || str_eq(p->name, "am_situ_batch_bf16") || str_eq(p->name, "am_moe_gather_bf16") || str_eq(p->name, "am_moe_sum_gather") || str_eq(p->name, "am_dot_f16_tg_write") || str_eq(p->name, "am_dot_f16_tg_write_rms") || str_eq(p->name, "am_rmsnorm_f32") || str_eq(p->name, "am_ctrl_up_apply_f16") || str_eq(p->name, "am_ctrl_up_apply_gf") || str_eq(p->name, "am_ctrl_up_apply_gf_norm") || str_eq(p->name, "am_ctrl_up_apply_gf_rm_norm") || str_eq(p->name, "am_ctrl_up_apply_gf_batch") || str_eq(p->name, "am_mix_fused") || str_eq(p->name, "am_mix_batch_f32") || str_eq(p->name, "am_router_top8") || str_eq(p->name, "am_conv_kv_both") || str_eq(p->name, "am_attn_gqa_1pass") || str_eq(p->name, "am_kv_attn_gqa_1pass") || str_eq(p->name, "am_attn_scores_m4") || str_eq(p->name, "am_attn_values_m4") || str_eq(p->name, "am_dot_q4_conv_2_write") || str_eq(p->name, "am_dot_q4_2_write_ex") || str_eq(p->name, "am_dot_q4s_2_write_ex") || str_eq(p->name, "am_dot_q4s_conv_2_write") || str_eq(p->name, "am_dot_q4s_1row_tg") || str_eq(p->name, "am_dot_q4s_qrgkv_sdyn") || str_eq(p->name, "am_moe_gu_iq4_tg") || str_eq(p->name, "am_moe_gu_q4_tg") || str_eq(p->name, "am_moe_down_iq4_tg") || str_eq(p->name, "am_moe_down_q4_tg") || str_eq(p->name, "am_moe_gu_q4s_tg") || str_eq(p->name, "am_moe_down_q4s_tg") || str_eq(p->name, "am_moe_gu_iq4s_tg") || str_eq(p->name, "am_moe_down_iq4s_tg") || str_eq(p->name, "am_dot_q4_qrgkv") || str_eq(p->name, "am_dot_q4s_2_write_nb") || str_eq(p->name, "am_dot_q4s_8row_nb") || str_eq(p->name, "am_dot_q4s_mma32_nb") || str_eq(p->name, "am_dot_q8_mma32_nb") || str_eq(p->name, "am_dot_q4s_qrgkv_sdyn_nb") || str_eq(p->name, "am_kv_attn_gqa_1pass_nb") || str_eq(p->name, "am_dot_q4s_conv_nb") || str_eq(p->name, "am_moe_plan_nb") || str_eq(p->name, "am_moe_gu_iq4_nb") || str_eq(p->name, "am_moe_gu_q4s_nb") || str_eq(p->name, "am_moe_gu_iq4s_nb") || str_eq(p->name, "am_moe_down_iq4_nb") || str_eq(p->name, "am_moe_down_q4s_nb") || str_eq(p->name, "am_moe_down_iq4s_nb") || str_eq(p->name, "am_moe_down_p1_iq4s_nb") || str_eq(p->name, "am_moe_down_p1_q4s_nb") || str_eq(p->name, "am_conv_commit_nb") || str_eq(p->name, "am_dot_q4s_small_nb") || str_eq(p->name, "am_mix_fused_nb") || str_eq(p->name, "am_ctrl_up_apply_gf_rm_nb") || str_eq(p->name, "am_dspark_fold_logits_s1") || str_eq(p->name, "am_dot_q8s_2_write_ex") || str_eq(p->name, "am_dot_q8s_conv_2_write") || str_eq(p->name, "am_dot_q8s_1row_tg") || str_eq(p->name, "am_dot_q8s_qrgkv_sdyn") || str_eq(p->name, "am_moe_gu_q8s_tg") || str_eq(p->name, "am_moe_down_q8s_tg") || str_eq(p->name, "am_dot_q8s_2_write_nb") || str_eq(p->name, "am_dot_q8s_qrgkv_sdyn_nb") || str_eq(p->name, "am_dot_q8s_conv_nb") || str_eq(p->name, "am_dot_q8s_small_nb") || str_eq(p->name, "am_moe_gu_q8s_nb") || str_eq(p->name, "am_moe_down_q8s_nb") || str_eq(p->name, "am_kv_attn_gqa3_split") || str_eq(p->name, "am_kv_attn_gqa3_split_nb") || str_eq(p->name, "am_topk64_s1") || str_eq(p->name, "am_topk64_s2"));
+  return p && (is_cu_primitive(p) || str_eq(p->name, "am_load_u32x4") || str_eq(p->name, "am_sg_mma_64x32x32") || str_eq(p->name, "am_sg_mma_f16_64x32x32") || str_eq(p->name, "am_sg_spill_64x32") || str_eq(p->name, "am_sg_zero_64x32") || str_eq(p->name, "am_matmul_bf16") || str_eq(p->name, "am_matmul_bf16_x16") || str_eq(p->name, "am_matmul_iq4") || str_eq(p->name, "am_matmul_iq4_bf16") || str_eq(p->name, "am_matmul_iq4s_bf16") || str_eq(p->name, "am_matmul_q8s_bf16") || str_eq(p->name, "am_matmul_q4k_bf16") || str_eq(p->name, "am_matmul_q6k_bf16") || str_eq(p->name, "am_flash_attn_m4") || str_eq(p->name, "am_situ_batch_bf16") || str_eq(p->name, "am_moe_gather_bf16") || str_eq(p->name, "am_moe_sum_gather") || str_eq(p->name, "am_dot_f16_tg_write") || str_eq(p->name, "am_dot_f16_tg_write_rms") || str_eq(p->name, "am_rmsnorm_f32") || str_eq(p->name, "am_ctrl_up_apply_f16") || str_eq(p->name, "am_ctrl_up_apply_gf") || str_eq(p->name, "am_ctrl_up_apply_gf_norm") || str_eq(p->name, "am_ctrl_up_apply_gf_rm_norm") || str_eq(p->name, "am_ctrl_up_apply_gf_batch") || str_eq(p->name, "am_mix_fused") || str_eq(p->name, "am_mix_batch_f32") || str_eq(p->name, "am_router_top8") || str_eq(p->name, "am_conv_kv_both") || str_eq(p->name, "am_attn_gqa_1pass") || str_eq(p->name, "am_kv_attn_gqa_1pass") || str_eq(p->name, "am_attn_scores_m4") || str_eq(p->name, "am_attn_values_m4") || str_eq(p->name, "am_dot_q4_conv_2_write") || str_eq(p->name, "am_dot_q4_2_write_ex") || str_eq(p->name, "am_dot_q4s_2_write_ex") || str_eq(p->name, "am_dot_q4s_conv_2_write") || str_eq(p->name, "am_dot_q4s_1row_tg") || str_eq(p->name, "am_dot_q4s_qrgkv_sdyn") || str_eq(p->name, "am_moe_gu_iq4_tg") || str_eq(p->name, "am_moe_gu_q4_tg") || str_eq(p->name, "am_moe_down_iq4_tg") || str_eq(p->name, "am_moe_down_q4_tg") || str_eq(p->name, "am_moe_gu_q4s_tg") || str_eq(p->name, "am_moe_down_q4s_tg") || str_eq(p->name, "am_moe_gu_iq4s_tg") || str_eq(p->name, "am_moe_down_iq4s_tg") || str_eq(p->name, "am_dot_q4_qrgkv") || str_eq(p->name, "am_dot_q4s_2_write_nb") || str_eq(p->name, "am_dot_q4s_8row_nb") || str_eq(p->name, "am_dot_q4s_mma32_nb") || str_eq(p->name, "am_dot_q8_mma32_nb") || str_eq(p->name, "am_dot_q4s_qrgkv_sdyn_nb") || str_eq(p->name, "am_kv_attn_gqa_1pass_nb") || str_eq(p->name, "am_dot_q4s_conv_nb") || str_eq(p->name, "am_moe_plan_nb") || str_eq(p->name, "am_moe_gu_iq4_nb") || str_eq(p->name, "am_moe_gu_q4s_nb") || str_eq(p->name, "am_moe_gu_iq4s_nb") || str_eq(p->name, "am_moe_down_iq4_nb") || str_eq(p->name, "am_moe_down_q4s_nb") || str_eq(p->name, "am_moe_down_iq4s_nb") || str_eq(p->name, "am_moe_down_p1_iq4s_nb") || str_eq(p->name, "am_moe_down_p1_q4s_nb") || str_eq(p->name, "am_conv_commit_nb") || str_eq(p->name, "am_dot_q4s_small_nb") || str_eq(p->name, "am_mix_fused_nb") || str_eq(p->name, "am_ctrl_up_apply_gf_rm_nb") || str_eq(p->name, "am_dspark_fold_logits_s1") || str_eq(p->name, "am_dot_q8s_2_write_ex") || str_eq(p->name, "am_dot_q8s_conv_2_write") || str_eq(p->name, "am_dot_q8s_1row_tg") || str_eq(p->name, "am_dot_q8s_qrgkv_sdyn") || str_eq(p->name, "am_moe_gu_q8s_tg") || str_eq(p->name, "am_moe_down_q8s_tg") || str_eq(p->name, "am_dot_q8s_2_write_nb") || str_eq(p->name, "am_dot_q8s_qrgkv_sdyn_nb") || str_eq(p->name, "am_dot_q8s_conv_nb") || str_eq(p->name, "am_dot_q8s_small_nb") || str_eq(p->name, "am_moe_gu_q8s_nb") || str_eq(p->name, "am_moe_down_q8s_nb") || str_eq(p->name, "am_kv_attn_gqa3_split") || str_eq(p->name, "am_kv_attn_gqa3_split_nb") || str_eq(p->name, "am_topk64_s1") || str_eq(p->name, "am_topk64_s2"));
 }
 static int am_tg_prim_size(const ProcDecl *p) {
   if (!p) return 0;
@@ -1100,12 +1161,14 @@ static int64_t constant_of_expr(const Expr *e) {
 // a thread loop's counter [0, T - 1]. An interval carries the parameters
 // it assumed (mask: bit 0 the item count, bit i parameter i, bit 63 the
 // view counts).
-static const int64_t NARROW_BOUND = (int64_t)1 << 20;
+static const int64_t NARROW_BOUND = (int64_t)1 << 30;
 struct NIv {
   int64_t lo = 1, hi = 0;  // empty until assigned
   uint64_t mask = 0;
   bool empty() const { return lo > hi; }
-  bool fits32() const { return !empty() && lo >= INT32_MIN && hi <= INT32_MAX; }
+  bool fits_s32() const { return !empty() && lo >= INT32_MIN && hi <= INT32_MAX; }
+  bool fits_u32() const { return !empty() && lo >= 0 && hi <= (int64_t)UINT32_MAX; }
+  bool fits32() const { return fits_s32() || fits_u32(); }
   bool operator==(const NIv &o) const { return lo == o.lo && hi == o.hi && mask == o.mask; }
 };
 static NIv niv_full() { return {INT64_MIN, INT64_MAX, 0}; }
@@ -1190,10 +1253,13 @@ struct Narrow {
   std::set<int32_t> assigned_params;
   std::map<const Stmt *, NIv> var;                 // each int local's interval
   std::map<const Expr *, NIv> iv;                  // each integer expression's (the last pass)
-  std::set<const Stmt *> narrow_vars;              // int locals and counters the 32-bit body declares int32_t
+  std::set<const Stmt *> narrow_vars;              // int locals and counters the 32-bit body narrows
+  std::set<const Stmt *> narrow_u32_vars;          // subset of narrow_vars that require unsigned uint32_t ([0, UINT32_MAX])
   uint64_t guard = 0;                              // what the 32-bit body assumed
   bool any = false;
   bool recording = false;
+
+  const char *var_type(const Stmt *s) const { return narrow_u32_vars.count(s) ? "uint32_t" : "int32_t"; }
 
   bool is_local(const Stmt *s) const { return (s->kind == StmtKind::var || s->kind == StmtKind::for_range) && s->type == T_INT; }
 
@@ -1498,9 +1564,17 @@ struct Narrow {
     recording = false;
     for (auto &[l, v] : var) {
       if (!v.fits32()) continue;
-      if (l->kind == StmtKind::for_range && !g_warp.thread_loops.count(l) && !g_warp.lane_loops.count(l) &&
-          !(iv.count(l->expr) && iv[l->expr].fits32() && iv.count(l->expr2) && iv[l->expr2].fits32())) continue;
+      bool use_u32 = !v.fits_s32();
+      if (l->kind == StmtKind::for_range && !g_warp.thread_loops.count(l) && !g_warp.lane_loops.count(l)) {
+        if (!(iv.count(l->expr) && iv.count(l->expr2))) continue;
+        const NIv &lo_iv = iv[l->expr], &hi_iv = iv[l->expr2];
+        if (!use_u32 && !(lo_iv.fits_s32() && hi_iv.fits_s32())) {
+          if (v.fits_u32() && lo_iv.fits_u32() && hi_iv.fits_u32()) use_u32 = true;
+          else continue;
+        } else if (use_u32 && !(lo_iv.fits_u32() && hi_iv.fits_u32())) continue;
+      }
       narrow_vars.insert(l);
+      if (use_u32) narrow_u32_vars.insert(l);
       guard |= v.mask;
       if (l->kind == StmtKind::for_range && iv.count(l->expr)) guard |= iv[l->expr].mask | iv[l->expr2].mask;
       any = true;
@@ -1509,17 +1583,24 @@ struct Narrow {
   }
   // e is computed in 32 bits: an int value whose interval fits.
   bool fits(const Expr *e) const { auto f = iv.find(e); return e && e->type == T_INT && f != iv.end() && f->second.fits32(); }
+  bool fits_s32(const Expr *e) const { auto f = iv.find(e); return e && e->type == T_INT && f != iv.end() && f->second.fits_s32(); }
+  bool fits_u32(const Expr *e) const { auto f = iv.find(e); return e && e->type == T_INT && f != iv.end() && f->second.fits_u32(); }
   uint64_t mask(const Expr *e) const { auto f = iv.find(e); return f == iv.end() ? 0 : f->second.mask; }
   static bool comparison(Tok op) { return op == Tok::eqeq || op == Tok::noteq || op == Tok::lt || op == Tok::le || op == Tok::gt || op == Tok::ge; }
-  // A binary operation the 32-bit body computes in 32 bits: + - * of values
-  // that fit with a result that fits, / and % by a positive divisor, or a
-  // comparison of two values that fit.
-  bool binary_site(const Expr *e) const {
-    if (!e || e->kind != ExprKind::binary || !fits(e->lhs) || !fits(e->rhs)) return false;
+  bool binary_s32(const Expr *e) const {
+    if (!e || e->kind != ExprKind::binary || !fits_s32(e->lhs) || !fits_s32(e->rhs)) return false;
     if (comparison(e->op)) return true;
     if (e->op != Tok::plus && e->op != Tok::minus && e->op != Tok::star && e->op != Tok::slash && e->op != Tok::percent) return false;
-    return fits(e);
+    return fits_s32(e);
   }
+  bool binary_u32(const Expr *e) const {
+    if (binary_s32(e) || !e || e->kind != ExprKind::binary || !fits_u32(e->lhs) || !fits_u32(e->rhs)) return false;
+    if (comparison(e->op)) return true;
+    if (e->op != Tok::plus && e->op != Tok::minus && e->op != Tok::star && e->op != Tok::slash && e->op != Tok::percent) return false;
+    return fits_u32(e);
+  }
+  // A binary operation the 32-bit body computes in 32 bits (signed int32_t or unsigned uint32_t).
+  bool binary_site(const Expr *e) const { return binary_s32(e) || binary_u32(e); }
   // A view parameter, or a view local declared as a slice of one and never
   // assigned: its count is at most the parameter's.
   bool view_param(const Expr *v, int depth = 0) const {
@@ -1543,6 +1624,10 @@ struct Narrow {
     if (!e) return;
     if (binary_site(e)) { guard |= mask(e->lhs) | mask(e->rhs) | mask(e); any = true; }
     if (index_site(e)) { guard |= mask(e->rhs) | (e->lhs->type->kind == TypeKind::view ? (uint64_t)1 << 63 : 0); any = true; }
+    if (e->kind == ExprKind::call && is_vec4_load_primitive(e->proc) && e->args.count == 3 && fits(e->args[1]) && view_param(e->args[0])) {
+      guard |= mask(e->args[1]) | ((uint64_t)1 << 63);
+      any = true;
+    }
     sites(e->lhs); sites(e->rhs); sites(e->third);
     for (int32_t k = 0; k < e->args.count; k++) sites(e->args[k]);
     for (int32_t k = 0; k < e->fields.count; k++) sites(e->fields[k].value);
@@ -1558,6 +1643,7 @@ std::map<const ProcDecl *, Narrow> g_narrow;
 
 // Set while `coax metal-compute` emits: f64 is the float-float pair coax_ff.
 static bool g_metal_compute = false;
+std::vector<const ProcDecl *> cuda_procs(const File *file);
 
 namespace {
 
@@ -1771,7 +1857,11 @@ struct Emitter {
   bool erasure = false;                // observable numeric-view stores are used
   int version_depth = 0;                // inside either copy of a versioned loop: no nested versioning
   std::set<const Expr *> unchecked;     // the fast copy's indexes, proven in range by its guard
-  const Narrow *n32 = nullptr;          // emitting a Metal kernel's 32-bit body (Narrow)
+  const Narrow *n32 = nullptr;          // emitting a device kernel's 32-bit body (Narrow)
+  bool barrier_synced = false;          // group barrier is currently synchronized with no intervening writes
+  std::set<std::string> shared_read_since_barrier;  // shared arrays read since the last group barrier
+  bool ro_views_ready = false;
+  std::map<const ProcDecl *, uint64_t> ro_view_masks;
   std::map<const ProcDecl *, std::string> verification_names;
   std::map<const Expr *, int32_t> verification_ct_ids;
   std::string out;          // the current function body
@@ -1986,6 +2076,236 @@ struct Emitter {
   std::string group_barrier() const {
     return opts.metal_compute ? "threadgroup_barrier(mem_flags::mem_threadgroup);" : "__syncthreads();";
   }
+  void emit_group_barrier(const std::set<std::string> &upcoming_shared_writes = {}) {
+    if (barrier_synced) {
+      bool war = false;
+      for (const std::string &w : upcoming_shared_writes)
+        if (shared_read_since_barrier.count(w)) { war = true; break; }
+      if (!war) return;
+    }
+    line(group_barrier());
+    barrier_synced = true;
+    shared_read_since_barrier.clear();
+  }
+  bool is_current_shared_name(Str nm) const {
+    if (!current || !g_warp.shared_arrays.count(current)) return false;
+    for (const Stmt *d : g_warp.shared_arrays.at(current)) if (str_eq(d->name, nm)) return true;
+    return false;
+  }
+  void collect_shared_writes(const Stmt *s, std::set<std::string> &out_w) const {
+    if (!s) return;
+    if (s->kind == StmtKind::assign && s->target && s->target->kind == ExprKind::index &&
+        s->target->lhs && s->target->lhs->kind == ExprKind::ident && is_current_shared_name(s->target->lhs->text))
+      out_w.insert(to_std(s->target->lhs->text));
+    for (const Stmt *c : s->body) collect_shared_writes(c, out_w);
+    collect_shared_writes(s->then_, out_w);
+    collect_shared_writes(s->else_, out_w);
+  }
+  // Observe an expression in group shared code: record shared-array reads, or
+  // invalidate barrier_synced when a call may execute barriers or write memory.
+  void observe_barrier_expr(const Expr *e) {
+    if (!e || !device()) return;
+    if (e->kind == ExprKind::call) {
+      if (g_warp.apple_calls.count(e) || g_warp.mma_calls.count(e) || am_tg_prim_size(e->proc) > 0) {
+        barrier_synced = false;
+        shared_read_since_barrier.clear();
+        return;
+      }
+      if (e->proc && !is_device_primitive(e->proc)) {
+        // Conservatively invalidate if callee writes views; shared arrays are kernel-local.
+        barrier_synced = false;
+        shared_read_since_barrier.clear();
+        return;
+      }
+      if (e->proc && (str_eq(e->proc->name, "cu_f16_pair_to_f32") || is_vec4_load_primitive(e->proc))) {
+        int dst_start = str_eq(e->proc->name, "cu_f16_pair_to_f32") ? 1 : 2;
+        for (int i = dst_start; i < e->args.count; i++) {
+          const Expr *a = e->args[i];
+          if (!(a->kind == ExprKind::slice && !a->rhs && a->lhs->type->kind == TypeKind::array && !is_current_shared_name(a->lhs->text))) {
+            barrier_synced = false;
+            shared_read_since_barrier.clear();
+          }
+        }
+      }
+    }
+    if (e->kind == ExprKind::index && e->lhs && e->lhs->kind == ExprKind::ident && is_current_shared_name(e->lhs->text))
+      shared_read_since_barrier.insert(to_std(e->lhs->text));
+    observe_barrier_expr(e->lhs);
+    observe_barrier_expr(e->rhs);
+    observe_barrier_expr(e->third);
+    for (const Expr *a : e->args) observe_barrier_expr(a);
+    for (const FieldInit &f : e->fields) observe_barrier_expr(f.value);
+  }
+  bool stmt_preserves_barrier(const Stmt *s, std::set<std::string> &reads) const {
+    if (!s) return true;
+    if (g_warp.thread_loops.count(s) || g_warp.lane_loops.count(s) || g_warp.shared_decls.count(s)) return false;
+    auto check_ex = [&](const Expr *x, auto &self) -> bool {
+      if (!x) return true;
+      if (x->kind == ExprKind::call) {
+        if (g_warp.apple_calls.count(x) || g_warp.mma_calls.count(x) || am_tg_prim_size(x->proc) > 0) return false;
+        if (x->proc && !is_device_primitive(x->proc)) return false;
+        if (x->proc && is_device_primitive(x->proc) && !str_eq(x->proc->name, "cu_dp4a") && !str_eq(x->proc->name, "cu_f16_to_f32") &&
+            !str_eq(x->proc->name, "am_f16") && !str_eq(x->proc->name, "am_to_f16") && !str_eq(x->proc->name, "am_iq4_lut")) return false;
+      }
+      if (x->kind == ExprKind::index && x->lhs && x->lhs->kind == ExprKind::ident && is_current_shared_name(x->lhs->text))
+        reads.insert(to_std(x->lhs->text));
+      if (!self(x->lhs, self) || !self(x->rhs, self) || !self(x->third, self)) return false;
+      for (const Expr *a : x->args) if (!self(a, self)) return false;
+      return true;
+    };
+    switch (s->kind) {
+      case StmtKind::block:
+        for (const Stmt *c : s->body) if (!stmt_preserves_barrier(c, reads)) return false;
+        return true;
+      case StmtKind::var:
+        return check_ex(s->expr, check_ex);
+      case StmtKind::assign: {
+        const Expr *t = s->target;
+        while (t && (t->kind == ExprKind::index || t->kind == ExprKind::field)) {
+          if (t->kind == ExprKind::index && t->lhs->type->kind == TypeKind::view) return false;
+          if (t->kind == ExprKind::index && t->lhs->kind == ExprKind::ident && is_current_shared_name(t->lhs->text)) return false;
+          t = t->lhs;
+        }
+        return check_ex(s->target, check_ex) && check_ex(s->expr, check_ex);
+      }
+      case StmtKind::expr:
+        return check_ex(s->expr, check_ex);
+      case StmtKind::if_:
+        return check_ex(s->expr, check_ex) && stmt_preserves_barrier(s->then_, reads) && stmt_preserves_barrier(s->else_, reads);
+      case StmtKind::for_range:
+        return check_ex(s->expr, check_ex) && check_ex(s->expr2, check_ex) && stmt_preserves_barrier(s->then_, reads);
+      case StmtKind::for_each:
+        return check_ex(s->expr, check_ex) && stmt_preserves_barrier(s->then_, reads);
+      case StmtKind::break_:
+      case StmtKind::continue_:
+        return true;
+      default:
+        return false;
+    }
+  }
+  static bool prim_view_arg_readonly(const ProcDecl *p, int32_t k) {
+    if (!p) return false;
+    if (str_eq(p->name, "cu_ldg_u32x4") || str_eq(p->name, "am_load_u32x4")) return k == 0;
+    if (str_eq(p->name, "cu_mma_bf16_16x8x16")) return k == 0 || k == 1;
+    if (str_eq(p->name, "am_matmul_bf16") || str_eq(p->name, "am_matmul_bf16_x16") || str_eq(p->name, "am_matmul_iq4") ||
+        str_eq(p->name, "am_matmul_iq4_bf16") || str_eq(p->name, "am_matmul_q4k_bf16") || str_eq(p->name, "am_matmul_q6k_bf16"))
+      return k == 8 || k == 9;
+    if (str_eq(p->name, "am_matmul_iq4s_bf16") || str_eq(p->name, "am_matmul_q8s_bf16"))
+      return k == 8 || k == 9 || k == 10;
+    return false;
+  }
+  void compute_ro_views() {
+    if (ro_views_ready) return;
+    ro_views_ready = true;
+    if (!device() || !file) return;
+    std::vector<const ProcDecl *> procs = cuda_procs(file);
+    for (const ProcDecl *p : procs) {
+      uint64_t m = 0;
+      for (int32_t i = 0; i < p->params.count && i < 64; i++)
+        if (p->params[i].type && p->params[i].type->kind == TypeKind::view) m |= (uint64_t)1 << i;
+      ro_view_masks[p] = m;
+    }
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (const ProcDecl *p : procs) {
+        uint64_t cur = ro_view_masks[p];
+        if (!cur || !p->body) continue;
+        std::map<std::string, int32_t> idx;
+        for (int32_t i = 0; i < p->params.count && i < 64; i++)
+          if ((cur >> i) & 1u) idx[to_std(p->params[i].name)] = i;
+        uint64_t bad = 0;
+        auto mark_bad_name = [&](Str nm) {
+          auto it = idx.find(to_std(nm));
+          if (it != idx.end()) bad |= (uint64_t)1 << it->second;
+        };
+        std::function<void(const Expr *, const Expr *, const Expr *)> walk_e = [&](const Expr *e, const Expr *parent, const Expr *write_root) {
+          if (!e) return;
+          if (e->kind == ExprKind::ident && !e->constant) {
+            auto it = idx.find(to_std(e->text));
+            if (it != idx.end()) {
+              bool ok_use = false;
+              if (e != write_root && parent) {
+                if (parent->kind == ExprKind::index && parent->lhs == e) ok_use = true;
+                else if (parent->kind == ExprKind::field && parent->field_index == -2 && parent->lhs == e) ok_use = true;
+              }
+              if (!ok_use) bad |= (uint64_t)1 << it->second;
+            }
+          }
+          if (e->kind == ExprKind::call) {
+            for (int32_t k = 0; k < e->args.count; k++) {
+              const Expr *a = e->args[k];
+              const Expr *base = (a->kind == ExprKind::slice && a->lhs && a->lhs->kind == ExprKind::ident && !a->lhs->constant) ? a->lhs :
+                                 (a->kind == ExprKind::ident && !a->constant) ? a : nullptr;
+              if (base && idx.count(to_std(base->text))) {
+                int32_t pi = idx[to_std(base->text)];
+                bool callee_ro = false;
+                if (is_device_primitive(e->proc)) callee_ro = prim_view_arg_readonly(e->proc, k);
+                else if (e->proc && ro_view_masks.count(e->proc) && k < 64) callee_ro = ((ro_view_masks[e->proc] >> k) & 1u) != 0;
+                if (!callee_ro) bad |= (uint64_t)1 << pi;
+                if (a->kind == ExprKind::slice) { walk_e(a->rhs, a, nullptr); walk_e(a->third, a, nullptr); }
+                continue;
+              }
+              walk_e(a, e, nullptr);
+            }
+            return;
+          }
+          walk_e(e->lhs, e, write_root);
+          walk_e(e->rhs, e, nullptr);
+          walk_e(e->third, e, nullptr);
+          for (const Expr *a : e->args) walk_e(a, e, nullptr);
+          for (const FieldInit &f : e->fields) walk_e(f.value, e, nullptr);
+        };
+        std::function<void(const Stmt *)> walk_s = [&](const Stmt *s) {
+          if (!s) return;
+          if (s->kind == StmtKind::var || s->kind == StmtKind::for_range || s->kind == StmtKind::for_each || s->kind == StmtKind::lease_) {
+            if (s->name.count) mark_bad_name(s->name);
+            if (s->name2.count) mark_bad_name(s->name2);
+          }
+          if (s->kind == StmtKind::assign) {
+            const Expr *r = s->target;
+            while (r && (r->kind == ExprKind::index || r->kind == ExprKind::field)) r = r->lhs;
+            if (r && r->kind == ExprKind::ident && !r->constant) mark_bad_name(r->text);
+            walk_e(s->target, nullptr, r);
+            walk_e(s->expr, nullptr, nullptr);
+            return;
+          }
+          if (s->kind == StmtKind::for_each && s->expr && s->expr->kind == ExprKind::ident && !s->expr->constant && idx.count(to_std(s->expr->text))) {
+            walk_s(s->then_);
+            return;
+          }
+          walk_e(s->expr, nullptr, nullptr);
+          walk_e(s->expr2, nullptr, nullptr);
+          walk_e(s->target, nullptr, nullptr);
+          for (const Stmt *c : s->body) walk_s(c);
+          walk_s(s->then_);
+          walk_s(s->else_);
+          for (const SwitchCase *arm : s->cases) {
+            if (arm->binding && arm->binding->name.count) mark_bad_name(arm->binding->name);
+            walk_s(arm->body);
+          }
+        };
+        walk_s(p->body);
+        uint64_t next = cur & ~bad;
+        if (next != cur) { ro_view_masks[p] = next; changed = true; }
+      }
+    }
+  }
+  std::string ro_view_ptr(const Expr *v) {
+    if (!device() || !current || !v || v->kind != ExprKind::ident || v->constant || v->type->kind != TypeKind::view) return "";
+    compute_ro_views();
+    auto it = ro_view_masks.find(current);
+    if (it == ro_view_masks.end() || !it->second) return "";
+    for (int32_t i = 0; i < current->params.count && i < 64; i++) {
+      if (((it->second >> i) & 1u) && str_eq(current->params[i].name, v->text)) {
+        std::string pname = local_name(v->text);
+        std::string ro = "coax_ro_" + pname;
+        std::string decl = std::string(opts.metal_compute ? "device const " : "const ") + c_type(v->type->elem) + " * __restrict__ " + ro + " = " + pname + ".data;";
+        if (std::find(temps.begin(), temps.end(), decl) == temps.end()) temps.push_back(decl);
+        return ro;
+      }
+    }
+    return "";
+  }
   bool apple_tensor = false;  // an am_matmul_bf16 call: the module needs Metal 4 tensor ops
   // The pointer type of a temporary holding the address of a place. Metal
   // pointers name their address space: a view's elements are device memory,
@@ -2022,6 +2342,7 @@ struct Emitter {
     if (opts.metal_compute) {
       if (e->type != &T_F32) return "coax_ff_" + to_std(e->text);  // exp, log, sqrt, floor, abs (admission)
       if (e->intrinsic == Intrinsic::abs || e->intrinsic == Intrinsic::floor) return name;
+      if ((e->intrinsic == Intrinsic::exp || e->intrinsic == Intrinsic::sqrt) && !(current && current->authority)) return name;
       return "precise::" + name;
     }
     if (opts.metal) return e->intrinsic == Intrinsic::abs ? "abs" : name;
@@ -2386,10 +2707,15 @@ struct Emitter {
       const char *op = e->op == Tok::plus ? " + " : e->op == Tok::minus ? " - " : e->op == Tok::star ? " * " : e->op == Tok::slash ? " / " :
                        e->op == Tok::percent ? " % " : e->op == Tok::eqeq ? " == " : e->op == Tok::noteq ? " != " : e->op == Tok::lt ? " < " :
                        e->op == Tok::le ? " <= " : e->op == Tok::gt ? " > " : " >= ";
-      // The intervals prove no 32-bit step overflows (so no INT32_MIN / -1);
+      // The intervals prove no 32-bit step overflows (signed int32_t or unsigned uint32_t);
       // a divisor that may be zero or negative keeps the checked helper.
       bool zero = (e->op == Tok::slash || e->op == Tok::percent) && n32->iv.at(e->rhs).lo <= 0;
+      bool u32 = n32->binary_u32(e);
       return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &x) {
+        if (u32) {
+          if (zero) return std::string(e->op == Tok::slash ? "coax_udiv32(" : "coax_umod32(") + "(uint32_t)(" + x[0] + "), (uint32_t)(" + x[1] + "), " + line + ")";
+          return "((uint32_t)(" + x[0] + ")" + op + "(uint32_t)(" + x[1] + "))";
+        }
         if (zero) return std::string(e->op == Tok::slash ? "coax_div32(" : "coax_mod32(") + "(int32_t)(" + x[0] + "), (int32_t)(" + x[1] + "), " + line + ")";
         return "((int32_t)(" + x[0] + ")" + op + "(int32_t)(" + x[1] + "))";
       });
@@ -2491,20 +2817,82 @@ struct Emitter {
             return std::string(e->type == &T_U32 ? "coax_value_barrier_u32(" : "coax_value_barrier_u64(") + ex(e->args[0]) + ")";
           return "coax_"+to_std(e->text)+"("+ex(e->args[0])+")";
         }
-        if (opts.cuda && g_warp.mma_calls.count(e)) {
-          // One warp-wide tensor-core multiply-add on the lanes' fragment registers.
-          std::string a = local_name(e->args[0]->lhs->text), b = local_name(e->args[1]->lhs->text), c = local_name(e->args[2]->lhs->text);
-          return "asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\" : \"+f\"(" +
-                 c + "[0]), \"+f\"(" + c + "[1]), \"+f\"(" + c + "[2]), \"+f\"(" + c + "[3]) : \"r\"(" + a + "[0]), \"r\"(" + a + "[1]), \"r\"(" + a +
-                 "[2]), \"r\"(" + a + "[3]), \"r\"(" + b + "[0]), \"r\"(" + b + "[1]))";
-        }
-        if (opts.metal_compute && g_warp.mma_calls.count(e)) {
+        if (device() && g_warp.mma_calls.count(e)) {
+          auto frag = [&](int i) {
+            const Expr *arr = e->args[i]->lhs;
+            std::string nm = local_name(arr->text);
+            bool raw = false;
+            if (current) {
+              for (const Stmt *d : g_warp.lane_arrays) if (str_eq(d->name, arr->text)) raw = true;
+              for (const auto &[d, sz] : g_warp.thread_arrays) if (str_eq(d->name, arr->text)) raw = true;
+            }
+            return raw ? nm : nm + ".e";
+          };
+          std::string a = frag(0), b = frag(1), c = frag(2);
+          if (opts.cuda) {
+            // One warp-wide tensor-core multiply-add on the lanes' fragment registers.
+            return "asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\" : \"+f\"(" +
+                   c + "[0]), \"+f\"(" + c + "[1]), \"+f\"(" + c + "[2]), \"+f\"(" + c + "[3]) : \"r\"(" + a + "[0]), \"r\"(" + a + "[1]), \"r\"(" + a +
+                   "[2]), \"r\"(" + a + "[3]), \"r\"(" + b + "[0]), \"r\"(" + b + "[1]))";
+          }
           // The simdgroup's 16x8x16 product, lane by lane (coax_mma_bf16_16x8x16 in the runtime).
-          // coax_mc keeps the A fragment's gathered rows between calls on the same A.
           static const std::string cache = "coax_mma_cache coax_mc = {};";
           if (std::find(temps.begin(), temps.end(), cache) == temps.end()) temps.push_back(cache);
-          return "coax_mma_bf16_16x8x16(" + local_name(e->args[0]->lhs->text) + ", " + local_name(e->args[1]->lhs->text) + ", " +
-                 local_name(e->args[2]->lhs->text) + ", coax_lane, coax_mc)";
+          return "coax_mma_bf16_16x8x16(" + a + ", " + b + ", " + c + ", coax_lane, coax_mc)";
+        }
+        if (device() && e->proc && (is_cu_primitive(e->proc) || str_eq(e->proc->name, "am_load_u32x4"))) {
+          if (str_eq(e->proc->name, "cu_dp4a") && e->args.count == 3) {
+            return ordered({{e->args[0], false}, {e->args[1], false}, {e->args[2], false}}, [&](const std::vector<std::string> &t) {
+              return "coax_cu_dp4a(" + t[0] + ", " + t[1] + ", " + t[2] + ")";
+            });
+          }
+          if ((str_eq(e->proc->name, "cu_shfl_xor_f32") || str_eq(e->proc->name, "cu_shfl_xor_s32")) && e->args.count == 2) {
+            bool is_f = str_eq(e->proc->name, "cu_shfl_xor_f32");
+            return ordered({{e->args[0], false}, {e->args[1], false}}, [&](const std::vector<std::string> &t) {
+              if (opts.metal_compute) return "simd_shuffle_xor(" + t[0] + ", (ushort)(" + t[1] + "))";
+              return std::string(is_f ? "coax_cu_shfl_xor_f32(" : "coax_cu_shfl_xor_s32(") + t[0] + ", " + t[1] + ")";
+            });
+          }
+          if (str_eq(e->proc->name, "cu_f16_to_f32") && e->args.count == 1) {
+            return ordered({{e->args[0], false}}, [&](const std::vector<std::string> &t) {
+              if (opts.metal_compute) return "((float)as_type<half>((ushort)(" + t[0] + ")))";
+              return "coax_cu_f16_to_f32(" + t[0] + ")";
+            });
+          }
+          if (str_eq(e->proc->name, "cu_f16_pair_to_f32") && e->args.count == 3) {
+            const Expr *lo_arg = e->args[1], *hi_arg = e->args[2];
+            bool lo_arr = lo_arg->kind == ExprKind::slice && !lo_arg->rhs && lo_arg->lhs->type->kind == TypeKind::array;
+            bool hi_arr = hi_arg->kind == ExprKind::slice && !hi_arg->rhs && hi_arg->lhs->type->kind == TypeKind::array;
+            const Expr *op1 = lo_arr ? lo_arg->lhs : lo_arg;
+            const Expr *op2 = hi_arr ? hi_arg->lhs : hi_arg;
+            return ordered({{e->args[0], false}, {op1, lo_arr && is_place(op1)}, {op2, hi_arr && is_place(op2)}}, [&](const std::vector<std::string> &t) {
+              std::string p_lo = lo_arr ? "&((" + t[1] + ").e[0])" : "coax_elem_" + tag(lo_arg->type) + "(" + t[1] + ", 0, " + line + ")";
+              std::string p_hi = hi_arr ? "&((" + t[2] + ").e[0])" : "coax_elem_" + tag(hi_arg->type) + "(" + t[2] + ", 0, " + line + ")";
+              return "coax_cu_f16_pair_to_f32(" + t[0] + ", " + p_lo + ", " + p_hi + ")";
+            });
+          }
+          if (is_vec4_load_primitive(e->proc) && e->args.count == 3) {
+            const Expr *src_arg = e->args[0], *idx_arg = e->args[1], *dst_arg = e->args[2];
+            std::string ro = ro_view_ptr(src_arg);
+            bool dst_arr = dst_arg->kind == ExprKind::slice && !dst_arg->rhs && dst_arg->lhs->type->kind == TypeKind::array;
+            const Expr *dst_op = dst_arr ? dst_arg->lhs : dst_arg;
+            bool is_unchk = !unchecked.empty() && unchecked.count(e);
+            if (is_unchk) {
+              std::string idx_txt = plain_index(idx_arg);
+              std::string src_ptr = !ro.empty() ? ro : "(" + ex(src_arg) + ").data";
+              std::string dst_txt = ex(dst_op);
+              std::string dst_ptr = dst_arr ? "&((" + dst_txt + ").e[0])" : "(" + dst_txt + ").data";
+              return std::string(opts.metal_compute ? "coax_am_load_u32x4(" : "coax_cu_ldg_u32x4(") + src_ptr + ", " + idx_txt + ", " + dst_ptr + ")";
+            }
+            bool idx32 = n32 && n32->fits(idx_arg) && src_arg->kind == ExprKind::ident && n32->view_param(src_arg);
+            return ordered({{src_arg, false}, {idx_arg, false}, {dst_op, dst_arr && is_place(dst_op)}}, [&](const std::vector<std::string> &t) {
+              std::string sp = !ro.empty() ? ro : "(" + t[0] + ").data";
+              std::string sc = "(" + t[0] + ").count >> 2";
+              std::string ix = idx32 ? "(int64_t)coax_index32((uint32_t)(" + t[1] + "), (int32_t)(" + sc + "), " + line + ")" : "coax_index(" + t[1] + ", " + sc + ", " + line + ")";
+              std::string dp = dst_arr ? "&((" + t[2] + ").e[0])" : "(&(" + t[2] + ").data[coax_index(3, (" + t[2] + ").count, " + line + ") - 3])";
+              return std::string(opts.metal_compute ? "coax_am_load_u32x4(" : "coax_cu_ldg_u32x4(") + sp + ", " + ix + ", " + dp + ")";
+            });
+          }
         }
         if (opts.metal_compute && g_warp.apple_calls.count(e)) {
           int kind = g_warp.apple_calls.at(e);
@@ -2516,8 +2904,10 @@ struct Emitter {
           if (kind == 5) return "coax_am_sg_zero(" + whole(0) + ")";
           apple_tensor = true;
           auto value = [&](int i) { return std::to_string(constant_of_expr(e->args[i])); };
-          if (kind == 4 || kind == 7) {
-            std::string fn = (kind == 7) ? "coax_am_matmul_iq4_bf16<" : "coax_am_matmul_iq4<";
+          if (kind == 4 || kind == 7 || kind == 11 || kind == 12) {
+            std::string fn = (kind == 7) ? "coax_am_matmul_iq4_bf16<" :
+                             (kind == 11) ? "coax_am_matmul_q4k_bf16<" :
+                             (kind == 12) ? "coax_am_matmul_q6k_bf16<" : "coax_am_matmul_iq4<";
             std::string s = fn + value(1) + ", " + value(2) + ", " + std::to_string(g_warp.group_kernels.at(current) / 32) + ">(";
             for (int i = 3; i < 11; i++) s += ex(e->args[i]) + ", ";
             return s + "(threadgroup bfloat *)" + whole(11) + ".e, coax_lane, " + line + ", coax_err)";
@@ -3103,19 +3493,28 @@ struct Emitter {
             return local_name(e->lhs->text) + "[(" + ex(e->rhs) + ") - l_lane * " + std::to_string(at->second) + "]";
         }
         Type lt = e->lhs->type;
-        if (n32 && n32->index_site(e)) {
-          if (lt->kind == TypeKind::view)
-            return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
-              return "(*coax_elem32_" + tag(lt) + "(" + t[0] + ", (int32_t)(" + t[1] + "), " + line + "))";
-            }, true);
-          return ordered({{e->lhs, is_place(e->lhs)}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
-            return "(" + t[0] + ").e[coax_index32((int32_t)(" + t[1] + "), " + std::to_string(lt->length) + ", " + line + ")]";
-          }, is_place(e));
-        }
         if (!unchecked.empty() && unchecked.count(e)) {
-          std::string object = ex(e->lhs);
+          std::string ro = ro_view_ptr(e->lhs);
           std::string at = plain_index(e->rhs);
+          if (!ro.empty()) return "(" + ro + "[" + at + "])";
+          std::string object = ex(e->lhs);
           return "(" + object + (lt->kind == TypeKind::view ? ").data[" : ").e[") + at + "]";
+        }
+        if (n32 && n32->index_site(e)) {
+          if (lt->kind == TypeKind::view) {
+            std::string ro = ro_view_ptr(e->lhs);
+            if (!ro.empty()) {
+              return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
+                return "(" + ro + "[coax_index32((uint32_t)(" + t[1] + "), (int32_t)(" + t[0] + ").count, " + line + ")])";
+              });
+            }
+            return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
+              return "(*coax_elem32_" + tag(lt) + "(" + t[0] + ", (uint32_t)(" + t[1] + "), " + line + "))";
+            }, true);
+          }
+          return ordered({{e->lhs, is_place(e->lhs)}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
+            return "(" + t[0] + ").e[coax_index32((uint32_t)(" + t[1] + "), " + std::to_string(lt->length) + ", " + line + ")]";
+          }, is_place(e));
         }
         if (lt == &T_STRING)
           return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
@@ -3132,6 +3531,12 @@ struct Emitter {
             this->line("if (!" + vt + ".data || " + it + " < 0 || " + it + " >= " + vt + ".count) { *coax_bpf_fault = 1; goto coax_bpf_fail; }");
             bpf_fail_used = true;
             return "(" + vt + ".data[" + it + "])";
+          }
+          std::string ro = ro_view_ptr(e->lhs);
+          if (!ro.empty()) {
+            return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
+              return "(" + ro + "[coax_index(" + t[1] + ", (" + t[0] + ").count, " + line + ")])";
+            });
           }
           return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
             return "(*coax_elem_" + tag(lt) + "(" + t[0] + ", " + t[1] + ", " + line + "))";
@@ -3481,11 +3886,16 @@ struct Emitter {
     // interval holds every value it stores, so the update fits as well.
     if (n32 && target->kind == ExprKind::ident && (s->op == Tok::plus_equal || s->op == Tok::minus_equal || s->op == Tok::star_equal)) {
       auto l = n32->local.find(target);
-      if (l != n32->local.end() && n32->narrow_vars.count(l->second) && n32->fits(s->expr)) {
-        std::string t = ex(target);
-        const char *op = s->op == Tok::plus_equal ? " + " : s->op == Tok::minus_equal ? " - " : " * ";
-        line(t + " = (int32_t)(" + t + ")" + op + "(int32_t)(" + ex(s->expr) + ");");
-        return;
+      if (l != n32->local.end() && n32->narrow_vars.count(l->second)) {
+        bool u32 = n32->narrow_u32_vars.count(l->second) > 0;
+        if (u32 ? n32->fits_u32(s->expr) : n32->fits_s32(s->expr)) {
+          std::string t = ex(target);
+          std::string rhs = ex(s->expr);
+          const char *op = s->op == Tok::plus_equal ? " + " : s->op == Tok::minus_equal ? " - " : " * ";
+          const char *ct = u32 ? "(uint32_t)" : "(int32_t)";
+          line(t + " = " + ct + "(" + t + ")" + op + ct + "(" + rhs + ");");
+          return;
+        }
       }
     }
     if (opts.bpf) {
@@ -3594,6 +4004,16 @@ struct Emitter {
       }
       case StmtKind::block: block_body(s); break;
       case StmtKind::expr:
+        if (opts.metal_compute && s->expr->kind == ExprKind::call && g_warp.apple_calls.count(s->expr) && g_warp.apple_calls.at(s->expr) == 2) {
+          std::set<std::string> wshared = {to_std(s->expr->args[1]->lhs->text)};
+          emit_group_barrier(wshared);
+          line("coax_am_sg_spill(" + local_name(s->expr->args[0]->lhs->text) + ", " + local_name(s->expr->args[1]->lhs->text) + ".e, coax_lane);");
+          barrier_synced = false;
+          shared_read_since_barrier.clear();
+          emit_group_barrier();
+          break;
+        }
+        if (device()) observe_barrier_expr(s->expr);
         if (s->expr->kind == ExprKind::call && s->expr->builtin_print && check_binary) line("coax_nc_refuse(\"output\");");
         else if (s->expr->kind == ExprKind::call && s->expr->builtin_print) print(s->expr);
         else if (s->uninit) line("(void)(" + ex(s->expr) + ");");  // _ = e; (parser: a stmt_expr with its flag set)
@@ -3616,14 +4036,17 @@ struct Emitter {
           // Threadgroup memory: the kernel entry owns it; zeroed by the whole group.
           std::string n = local_name(s->name), c = c_type(s->type), T = std::to_string(g_warp.group_kernels.at(current));
           if (opts.metal_compute) line("threadgroup " + c + " &" + n + " = *coax_tg_" + n + ";");
-          else { line("__shared__ " + c + " coax_tg_" + n + ";"); line(c + " &" + n + " = coax_tg_" + n + ";"); }
+          else line(c + " &" + n + " = coax_tg_" + n + ";");
           if (s->uninit) break;  // `---`: the kernel writes each element before it reads it
 
           // An f64 element on Metal is a float-float pair, which 0 does not convert to.
           std::string zero = opts.metal_compute && zero_value(s->type->elem) == "coax_ff_make(0.0f, 0.0f)" ? zero_value(s->type->elem) : "0";
-          line(std::string(n32 ? "for (int32_t coax_z = (int32_t)coax_lane" : opts.metal_compute ? "for (int64_t coax_z = (int64_t)coax_lane" : "for (int64_t coax_z = (int64_t)threadIdx.x") + "; coax_z < " +
-               std::to_string(s->type->length) + "; coax_z += " + T + ") " + n + ".e[coax_z] = " + zero + ";");
-          line(group_barrier());
+          std::string zinit = n32 ? (opts.metal_compute ? "for (int32_t coax_z = (int32_t)coax_lane" : "for (int32_t coax_z = (int32_t)threadIdx.x")
+                                  : (opts.metal_compute ? "for (int64_t coax_z = (int64_t)coax_lane" : "for (int64_t coax_z = (int64_t)threadIdx.x");
+          line(zinit + "; coax_z < " + std::to_string(s->type->length) + "; coax_z += " + T + ") " + n + ".e[coax_z] = " + zero + ";");
+          barrier_synced = false;
+          shared_read_since_barrier.clear();
+          emit_group_barrier();
           break;
         }
         if (device() && g_warp.accumulators.count(s)) {
@@ -3633,7 +4056,8 @@ struct Emitter {
           line("for (int coax_z = 0; coax_z < 8; coax_z++) " + n + "[coax_z] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);");
           break;
         }
-        std::string decl = (n32 && n32->narrow_vars.count(s) ? std::string("int32_t") : c_type(s->type)) + " " + local_name(s->name);
+        if (device() && s->expr) observe_barrier_expr(s->expr);
+        std::string decl = (n32 && n32->narrow_vars.count(s) ? std::string(n32->var_type(s)) : c_type(s->type)) + " " + local_name(s->name);
         // A large local is built in place, not copied from a temporary (#13735).
         if (s->expr ? in_place_lit(s->expr) : !s->uninit && in_place_type(s->type) && (opts.freestanding || needs_init(s->type))) {
           line(decl + ";");
@@ -3647,8 +4071,16 @@ struct Emitter {
         if (opts.bpf && s->expr) bpf_check_fault();
         break;
       }
-      case StmtKind::assign: assign(s); break;
+      case StmtKind::assign:
+        if (device()) {
+          std::set<std::string> rds = shared_read_since_barrier;
+          if (stmt_preserves_barrier(s, rds)) shared_read_since_barrier = rds;
+          else { barrier_synced = false; shared_read_since_barrier.clear(); }
+        }
+        assign(s);
+        break;
       case StmtKind::ret:
+        if (device()) { barrier_synced = false; shared_read_since_barrier.clear(); }
         if (opts.bpf) {
           if (s->expr) {
             std::string rv = ex(s->expr);
@@ -3673,6 +4105,7 @@ struct Emitter {
         break;
       case StmtKind::break_:
       case StmtKind::continue_:
+        if (device()) { barrier_synced = false; shared_read_since_barrier.clear(); }
         emit_defers_from(loop_scopes.back());
         line(s->kind == StmtKind::break_ ? "break;" : "continue;");
         break;
@@ -3687,7 +4120,14 @@ struct Emitter {
         }
         line("if (!" + condition(s->expr) + ") coax_trap(\"assertion failed\", " + std::to_string(s->loc.line) + ");");
         break;
-      case StmtKind::if_:
+      case StmtKind::if_: {
+        bool keep_b = false;
+        std::set<std::string> keep_r;
+        if (device() && barrier_synced) {
+          keep_r = shared_read_since_barrier;
+          keep_b = stmt_preserves_barrier(s, keep_r);
+          if (!keep_b) { barrier_synced = false; shared_read_since_barrier.clear(); }
+        }
         if (mutants) {
           // Sites inside a condition write statements before it, so an
           // `else if` gets its own block.
@@ -3708,10 +4148,16 @@ struct Emitter {
         }
         stmt(s->then_);
         if (s->else_) {
+          if (device()) { barrier_synced = false; shared_read_since_barrier.clear(); }
           line("else");
           stmt(s->else_);
         }
+        if (device()) {
+          if (keep_b) { barrier_synced = true; shared_read_since_barrier = keep_r; }
+          else { barrier_synced = false; shared_read_since_barrier.clear(); }
+        }
         break;
+      }
       case StmtKind::switch_: {
         std::string value=capture(s->expr);
         if (opts.bpf) bpf_check_fault();
@@ -3750,45 +4196,72 @@ struct Emitter {
       case StmtKind::for_range: {
         if (device() && g_warp.lane_loops.count(s)) {
           // Each lane runs the body once, as its own `lane`.
-          if (n32) loop(s->then_, {"const int32_t " + local_name(s->name) + " = (int32_t)coax_lane;"});
+          barrier_synced = false; shared_read_since_barrier.clear();
+          std::string linit = opts.metal_compute ? " = (int32_t)coax_lane;" : " = (int32_t)(threadIdx.x & 31u);";
+          if (n32) loop(s->then_, {"const int32_t " + local_name(s->name) + linit});
           else loop(s->then_, {"const int64_t " + local_name(s->name) + (opts.metal_compute ? " = (int64_t)coax_lane;" : " = (int64_t)(threadIdx.x & 31u);")});
+          barrier_synced = false; shared_read_since_barrier.clear();
           break;
         }
         if (device() && g_warp.thread_loops.count(s)) {
           // A phase: every thread of the group runs the body as its own
-          // `thread`, between two barriers.
-          line(group_barrier());
-          if (n32) block_body(s->then_, {"const int32_t " + local_name(s->name) + " = (int32_t)coax_lane;"});
+          // `thread`, between two barriers (eliding redundant back-to-back barriers).
+          std::set<std::string> wshared;
+          collect_shared_writes(s->then_, wshared);
+          emit_group_barrier(wshared);
+          barrier_synced = false; shared_read_since_barrier.clear();
+          std::string tinit = opts.metal_compute ? " = (int32_t)coax_lane;" : " = (int32_t)threadIdx.x;";
+          if (n32) block_body(s->then_, {"const int32_t " + local_name(s->name) + tinit});
           else block_body(s->then_, {"const int64_t " + local_name(s->name) + (opts.metal_compute ? " = (int64_t)coax_lane;" : " = (int64_t)threadIdx.x;")});
-          line(group_barrier());
+          barrier_synced = false; shared_read_since_barrier.clear();
+          emit_group_barrier();
           break;
         }
-        std::string t = n32 && n32->narrow_vars.count(s) ? "int32_t" : c_type(s->type), n = std::to_string(temp_count++);
+        bool keep_b = false;
+        std::set<std::string> keep_r;
+        if (device() && barrier_synced) {
+          keep_r = shared_read_since_barrier;
+          keep_b = stmt_preserves_barrier(s, keep_r);
+          if (!keep_b) { barrier_synced = false; shared_read_since_barrier.clear(); }
+        }
+        std::string t = n32 && n32->narrow_vars.count(s) ? n32->var_type(s) : c_type(s->type), n = std::to_string(temp_count++);
         std::string i = local_name(s->name);
         line("{");
         indent++;
         line(t + " coax_lo" + n + " = " + ex(s->expr) + ";");
         line(t + " coax_hi" + n + " = " + ex(s->expr2) + ";");
-        // CUDA: a loop over constant bounds with at most 128 steps is unrolled,
+        // CUDA/Metal: a loop over constant bounds with at most 128 steps is unrolled,
         // so fixed arrays indexed by its counter stay in registers.
         auto literal = [](const Expr *x) -> const Expr * {
           if (x->kind == ExprKind::ident && x->constant && x->constant->expr) x = x->constant->expr;
           return x->kind == ExprKind::int_lit ? x : nullptr;
         };
         const Expr *lo = literal(s->expr), *hi = literal(s->expr2);
-        if (device() && lo && hi && (int64_t)hi->int_value - (int64_t)lo->int_value <= 128) line("#pragma unroll");
+        bool unroll = device() && lo && hi && (int64_t)hi->int_value - (int64_t)lo->int_value <= 128;
         std::string head = "for (" + t + " " + i + " = coax_lo" + n + "; " + i + " < coax_hi" + n + "; " + i + "++)";
         const size_t local_mark=transaction_locals.size();transaction_locals.push_back({s->name,s->type,true,true});
-        if (!versioned_for(s, n, head)) {
+        if (!versioned_for(s, n, head, unroll)) {
+          if (unroll) line("#pragma unroll");
           line(head);
           loop(s->then_);
         }
         transaction_locals.resize(local_mark);
         indent--;
         line("}");
+        if (device()) {
+          if (keep_b) { barrier_synced = true; shared_read_since_barrier = keep_r; }
+          else { barrier_synced = false; shared_read_since_barrier.clear(); }
+        }
         break;
       }
       case StmtKind::for_each: {
+        bool keep_b = false;
+        std::set<std::string> keep_r;
+        if (device() && barrier_synced) {
+          keep_r = shared_read_since_barrier;
+          keep_b = stmt_preserves_barrier(s, keep_r);
+          if (!keep_b) { barrier_synced = false; shared_read_since_barrier.clear(); }
+        }
         Type ct = s->expr->type;
         std::string n = std::to_string(temp_count++);
         std::string c = "coax_c" + n, i = "coax_i" + n, count, element;
@@ -3817,6 +4290,10 @@ struct Emitter {
         transaction_locals.resize(local_mark);
         indent--;
         line("}");
+        if (device()) {
+          if (keep_b) { barrier_synced = true; shared_read_since_barrier = keep_r; }
+          else { barrier_synced = false; shared_read_since_barrier.clear(); }
+        }
         break;
       }
     }
@@ -3843,12 +4320,14 @@ struct Emitter {
     std::map<std::string, const Stmt *> counters;              // nested for loops, by counter name
     std::map<const Stmt *, std::vector<const Stmt *>> outer;  // a nested for loop: the nested for loops around it
     std::vector<std::pair<const Expr *, std::vector<const Stmt *>>> indexes;  // with the nested for loops around each
+    std::vector<std::pair<const Expr *, std::vector<const Stmt *>>> vec4_loads;
     std::vector<const Stmt *> stack;
   };
   static std::string name_of(Str n) { return std::string(n.data, (size_t)n.count); }
   void vscan_expr(const Expr *e, VScan &v) {
     if (!e) return;
     if (e->kind == ExprKind::index) v.indexes.push_back({e, v.stack});
+    if (e->kind == ExprKind::call && is_vec4_load_primitive(e->proc) && e->args.count == 3) v.vec4_loads.push_back({e, v.stack});
     vscan_expr(e->lhs, v); vscan_expr(e->rhs, v); vscan_expr(e->third, v);
     for (int32_t k = 0; k < e->args.count; k++) vscan_expr(e->args[k], v);
     for (int32_t k = 0; k < e->fields.count; k++) vscan_expr(e->fields[k].value, v);
@@ -3926,15 +4405,15 @@ struct Emitter {
     switch (e->kind) {
       case ExprKind::int_lit: case ExprKind::field: {
         std::string x = ex(e);
-        line("coax_iv " + t + " = {" + x + ", " + x + "};");
+        line("coax_iv " + t + " = {(int64_t)(" + x + "), (int64_t)(" + x + ")};");
         return t;
       }
       case ExprKind::ident: {
         std::string n = name_of(e->text);
         if (!e->constant && n == name_of(v.loop->name)) {
-          line("coax_iv " + t + " = {" + lo + ", " + lo + "};");
+          line("coax_iv " + t + " = {(int64_t)(" + lo + "), (int64_t)(" + lo + ")};");
           line(ok + " = " + ok + " && " + lo + " < " + hi + ";");
-          line("if (" + ok + ") " + t + ".hi = " + hi + " - 1;");
+          line("if (" + ok + ") " + t + ".hi = (int64_t)(" + hi + ") - 1;");
           return t;
         }
         if (const Stmt *c = e->constant ? nullptr : counter(n, v, around)) {
@@ -3949,7 +4428,7 @@ struct Emitter {
           return t;
         }
         std::string x = ex(e);
-        line("coax_iv " + t + " = {" + x + ", " + x + "};");
+        line("coax_iv " + t + " = {(int64_t)(" + x + "), (int64_t)(" + x + ")};");
         return t;
       }
       default: {
@@ -3966,24 +4445,59 @@ struct Emitter {
       }
     }
   }
+  bool plain_fits_s32(const Expr *e) const {
+    if (!n32 || !n32->fits_s32(e)) return false;
+    if (e->kind == ExprKind::binary) return n32->binary_s32(e) && plain_fits_s32(e->lhs) && plain_fits_s32(e->rhs);
+    return true;
+  }
+  bool plain_fits_u32(const Expr *e) const {
+    if (!n32 || !n32->fits_u32(e)) return false;
+    if (e->kind == ExprKind::binary) return n32->fits_u32(e) && plain_fits_u32(e->lhs) && plain_fits_u32(e->rhs);
+    return true;
+  }
   // An affine index in plain C: the guard has shown no step overflows.
-  std::string plain_index(const Expr *e) {
+  std::string plain_index_inner(const Expr *e, const char *cast_t) {
     if (e->kind == ExprKind::binary) {
-      std::string a = plain_index(e->lhs);
-      std::string b = plain_index(e->rhs);
+      std::string a = plain_index_inner(e->lhs, cast_t);
+      std::string b = plain_index_inner(e->rhs, cast_t);
       return "(" + a + (e->op == Tok::plus ? " + " : e->op == Tok::minus ? " - " : e->op == Tok::slash ? " / " : " * ") + b + ")";
     }
-    return "(int64_t)(" + ex(e) + ")";
+    return std::string(cast_t) + "(" + ex(e) + ")";
   }
-  bool versioned_for(const Stmt *s, const std::string &n, const std::string &head) {
-    if (opts.optimization < 1 || device() || opts.metal || verification || version_depth > 0 || s->type != T_INT) return false;
+  std::string plain_index(const Expr *e) {
+    if (plain_fits_s32(e)) return plain_index_inner(e, "(int32_t)");
+    if (plain_fits_u32(e)) return plain_index_inner(e, "(uint32_t)");
+    return plain_index_inner(e, "(int64_t)");
+  }
+  bool has_device_collective(const Stmt *st, int depth = 0) const {
+    if (!st || depth > 32) return false;
+    if (g_warp.thread_loops.count(st) || g_warp.lane_loops.count(st) || g_warp.shared_decls.count(st)) return true;
+    std::function<bool(const Expr *)> has_ex = [&](const Expr *e) -> bool {
+      if (!e) return false;
+      if (e->kind == ExprKind::call) {
+        if (g_warp.mma_calls.count(e) || g_warp.apple_calls.count(e) || am_tg_prim_size(e->proc) > 0) return true;
+        if (e->proc && (str_eq(e->proc->name, "cu_shfl_xor_f32") || str_eq(e->proc->name, "cu_shfl_xor_s32") ||
+                        str_eq(e->proc->name, "am_simd_sum") || str_eq(e->proc->name, "am_simd_max") || is_mma_primitive(e->proc))) return true;
+        if (e->proc && !is_device_primitive(e->proc) && has_device_collective(e->proc->body, depth + 1)) return true;
+      }
+      if (has_ex(e->lhs) || has_ex(e->rhs) || has_ex(e->third)) return true;
+      for (const Expr *a : e->args) if (has_ex(a)) return true;
+      return false;
+    };
+    if (has_ex(st->expr) || has_ex(st->expr2) || has_ex(st->target)) return true;
+    for (const Stmt *c : st->body) if (has_device_collective(c, depth)) return true;
+    return has_device_collective(st->then_, depth) || has_device_collective(st->else_, depth);
+  }
+  bool versioned_for(const Stmt *s, const std::string &n, const std::string &head, bool unroll = false) {
+    if (opts.optimization < 1 || opts.metal || verification || version_depth > 0 || s->type != T_INT) return false;
     VScan v;
     v.loop = s;
     vscan_stmt(s->then_, v);
     if (v.declared.count(name_of(s->name))) return false;  // L's counter shadowed inside L
-    std::vector<std::pair<const Expr *, std::vector<const Stmt *>>> picked;
+    std::vector<std::pair<const Expr *, std::vector<const Stmt *>>> picked, picked_vec4;
     for (auto &x : v.indexes) {
       const Expr *e = x.first;
+      if (device() && (g_warp.thread_index.count(e) || g_warp.lane_index.count(e))) continue;
       Type lt = e->lhs->type;
       if (lt == &T_STRING || (lt->kind != TypeKind::view && lt->kind != TypeKind::array)) continue;
       if (e->lhs->kind != ExprKind::ident || e->lhs->constant) continue;
@@ -3991,7 +4505,18 @@ struct Emitter {
       if (!affine(e->rhs, v, x.second)) continue;
       picked.push_back(x);
     }
-    if (picked.empty()) return false;
+    if (device()) {
+      for (auto &x : v.vec4_loads) {
+        const Expr *e = x.first;
+        const Expr *src_a = e->args[0], *idx_a = e->args[1], *dst_a = e->args[2];
+        if (src_a->kind != ExprKind::ident || src_a->constant || src_a->type->kind != TypeKind::view || !invariant(name_of(src_a->text), v)) continue;
+        bool dst_ok = (dst_a->kind == ExprKind::slice && !dst_a->rhs && dst_a->lhs->type->kind == TypeKind::array && dst_a->lhs->type->length >= 4) ||
+                      (dst_a->kind == ExprKind::ident && !dst_a->constant && dst_a->type->kind == TypeKind::view && invariant(name_of(dst_a->text), v));
+        if (!dst_ok || !affine(idx_a, v, x.second)) continue;
+        picked_vec4.push_back(x);
+      }
+    }
+    if (picked.empty() && picked_vec4.empty()) return false;
     // If the loop bounds are constant non-negative literals and every picked
     // index is a fixed array indexed directly by this loop's counter within
     // the array's length, bounds hold statically: emit the single unchecked
@@ -4001,7 +4526,7 @@ struct Emitter {
       return x && x->kind == ExprKind::int_lit ? x : nullptr;
     };
     const Expr *lo_lit = const_lit(s->expr), *hi_lit = const_lit(s->expr2);
-    if (lo_lit && hi_lit && (int64_t)lo_lit->int_value >= 0) {
+    if (picked_vec4.empty() && lo_lit && hi_lit && (int64_t)lo_lit->int_value >= 0) {
       const int64_t hi_v = (int64_t)hi_lit->int_value;
       const std::string cname = name_of(s->name);
       bool all_static = true;
@@ -4016,6 +4541,7 @@ struct Emitter {
       if (all_static) {
         version_depth++;
         for (auto &x : picked) unchecked.insert(x.first);
+        if (unroll) line("#pragma unroll");
         line(head);
         loop(s->then_);
         unchecked.clear();
@@ -4023,6 +4549,7 @@ struct Emitter {
         return true;
       }
     }
+    if (device() && has_device_collective(s->then_)) return false;
     std::string ok = "coax_ok" + n, lo = "coax_lo" + n, hi = "coax_hi" + n;
     line("int " + ok + " = 1;");
     std::map<const Stmt *, std::string> done;
@@ -4032,12 +4559,25 @@ struct Emitter {
       std::string count = e->lhs->type->kind == TypeKind::view ? "(" + ex(e->lhs) + ").count" : "INT64_C(" + std::to_string(e->lhs->type->length) + ")";
       line(ok + " = " + ok + " && " + iv + ".lo >= 0 && " + iv + ".hi < " + count + ";");
     }
+    for (auto &x : picked_vec4) {
+      const Expr *e = x.first;
+      std::string iv = interval(e->args[1], v, x.second, ok, lo, hi, done);
+      std::string src_e = ex(e->args[0]);
+      std::string extra;
+      if (!(e->args[2]->kind == ExprKind::slice && !e->args[2]->rhs && e->args[2]->lhs->type->kind == TypeKind::array)) {
+        std::string dst_e = ex(e->args[2]);
+        extra = " && (" + dst_e + ").count >= 4";
+      }
+      line(ok + " = " + ok + " && " + iv + ".lo >= 0 && " + iv + ".hi < ((" + src_e + ").count >> 2)" + extra + ";");
+    }
     versioned = true;
     version_depth++;
     line("if (" + ok + ")");
     line("{");
     indent++;
     for (auto &x : picked) unchecked.insert(x.first);
+    for (auto &x : picked_vec4) unchecked.insert(x.first);
+    if (unroll) line("#pragma unroll");
     line(head);
     loop(s->then_);
     unchecked.clear();
@@ -4046,6 +4586,7 @@ struct Emitter {
     line("else");
     line("{");
     indent++;
+    if (unroll) line("#pragma unroll");
     line(head);
     loop(s->then_);
     indent--;
@@ -4110,6 +4651,14 @@ struct Emitter {
     // A group kernel's threadgroup arrays live in its entry, which passes them in.
     if (opts.metal_compute && g_warp.shared_arrays.count(p))
       for (const Stmt *d : g_warp.shared_arrays.at(p)) s += ", threadgroup " + c_type(d->type) + " *coax_tg_" + local_name(d->name);
+    if (opts.cuda && g_warp.shared_arrays.count(p)) {
+      bool need_comma = p->params.count != 0;
+      for (const Stmt *d : g_warp.shared_arrays.at(p)) {
+        if (need_comma) s += ", ";
+        need_comma = true;
+        s += c_type(d->type) + " &coax_tg_" + local_name(d->name);
+      }
+    }
     if (opts.metal_compute && proc_uses_am_tg(p)) s += ", threadgroup float *coax_am_tg";
     return s + ")";
   }
@@ -4127,6 +4676,8 @@ struct Emitter {
     lowered.clear();
     ret_temp = false;
     bpf_fail_used = false;
+    barrier_synced = false;
+    shared_read_since_barrier.clear();
     indent = 1;
     std::string saved;
     // Emit the body's statements, then wrap them with the temporaries.
@@ -10645,6 +11196,132 @@ template <int TM, int TN, int SG>
 COAX_DEV void coax_am_matmul_q8s_bf16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 qs, coax_v_u16 ds, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
   coax_am_matmul_qs_bf16_impl<TM, TN, SG, true>(rows, cols, tokens, r0, t0, qs, ds, x, out, W_tg, tid, line, coax_err);
 }
+template <int TM, int TN, int SG, bool IS_Q6>
+COAX_DEV void coax_am_matmul_qk_bf16_impl(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u16 w, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
+  using namespace mpp::tensor_ops;
+  int64_t n_sb = cols >> 8;
+  constexpr int64_t sb_u16 = IS_Q6 ? 105 : 72;
+  if (rows < 1 || cols < 256 || (cols & 255) != 0 || tokens < 1 || r0 < 0 || r0 >= rows || t0 < 0 || t0 >= tokens || rows > 2147483647 / cols ||
+      tokens > 2147483647 / cols || tokens > 2147483647 / rows || w.count < rows * n_sb * sb_u16 || x.count < tokens * cols || out.count < tokens * rows) {
+    coax_trap_(line, coax_err);
+    return;
+  }
+  const device bfloat *xdata = (const device bfloat *)x.data;
+  int c = (int)cols, nt = (int)min((int64_t)TM, tokens - t0), nr = (int)min((int64_t)TN, rows - r0);
+  constexpr int SUB_M = (TM == 128 || TM == 256) ? 64 : TM;
+  int nt0 = min(SUB_M, nt);
+  int nt1 = (TM >= 128 && nt > 64) ? min(64, nt - 64) : 0;
+  int nt2 = (TM == 256 && nt > 128) ? min(64, nt - 128) : 0;
+  int nt3 = (TM == 256 && nt > 192) ? min(64, nt - 192) : 0;
+  auto X0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + t0 * cols), dextents<int32_t, 2>(64, nt0), array<int32_t, 2>({1, c}));
+  auto W0 = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(W_tg, dextents<int32_t, 2>(64, nr), array<int32_t, 2>({1, 64}));
+  auto C0 = tensor<device float, dextents<int32_t, 2>, tensor_inline>(out.data + t0 * rows + r0, dextents<int32_t, 2>(nr, nt0), array<int32_t, 2>({1, (int)rows}));
+  constexpr auto d = matmul2d_descriptor(SUB_M, TN, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d, execution_simdgroups<SG>> op;
+  auto ct0 = op.template get_destination_cooperative_tensor<decltype(X0), decltype(W0), float>();
+  auto ct1 = op.template get_destination_cooperative_tensor<decltype(X0), decltype(W0), float>();
+  auto ct2 = op.template get_destination_cooperative_tensor<decltype(X0), decltype(W0), float>();
+  auto ct3 = op.template get_destination_cooperative_tensor<decltype(X0), decltype(W0), float>();
+  for (int i = 0; i < ct0.get_capacity(); i++) {
+    ct0[i] = 0.0f;
+    if constexpr (TM >= 128) ct1[i] = 0.0f;
+    if constexpr (TM == 256) { ct2[i] = 0.0f; ct3[i] = 0.0f; }
+  }
+  const uint32_t nthreads = (uint32_t)(SG * 32);
+  const uint32_t total_vec4 = (uint32_t)(TN * 16);
+  for (int k0 = 0; k0 < c; k0 += 64) {
+    int sb = k0 >> 8;
+    int sub64 = (k0 >> 6) & 3;
+    for (uint32_t u = tid; u < total_vec4; u += nthreads) {
+      int r = (int)(u >> 4);
+      int s16 = (int)(u & 15u);
+      int l4 = (s16 & 7) << 2;
+      threadgroup bfloat *dst = W_tg + r * 64 + (s16 << 2);
+      if (r < nr) {
+        int64_t sb_idx = (r0 + r) * n_sb + sb;
+        const device uint16_t *wu16 = w.data + sb_idx * sb_u16;
+        const device uint8_t *wb = (const device uint8_t *)wu16;
+        if constexpr (!IS_Q6) {
+          float df = float(as_type<half>(wu16[0]));
+          float dmf = float(as_type<half>(wu16[1]));
+          int hi = s16 >> 3;
+          int is = sub64 * 2 + hi;
+          uint32_t sc = (is < 4) ? (wb[4 + is] & 63u) : ((wb[8 + is] & 15u) | ((wb[is] >> 6u) << 4u));
+          uint32_t mn = (is < 4) ? (wb[8 + is] & 63u) : ((wb[8 + is] >> 4u) | ((wb[4 + is] >> 6u) << 4u));
+          float s_val = df * float(sc);
+          float m_val = dmf * float(mn);
+          uint32_t sh = (uint32_t)(hi * 4);
+          const device uint16_t *qp = wu16 + 8 + sub64 * 16 + (l4 >> 1);
+          uint32_t w0 = qp[0], w1 = qp[1];
+          float4 qv = float4(float((w0 >> sh) & 15u), float(((w0 >> 8u) >> sh) & 15u), float((w1 >> sh) & 15u), float(((w1 >> 8u) >> sh) & 15u));
+          *(threadgroup bfloat4 *)dst = bfloat4(qv * s_val - m_val);
+        } else {
+          float df = float(as_type<half>(wu16[104]));
+          int half_idx = sub64 >> 1;
+          int qtr = ((sub64 & 1) << 1) | (s16 >> 3);
+          int8_t sc_i8 = ((const device int8_t *)(wb + 192))[half_idx * 8 + qtr * 2 + (l4 >> 4)];
+          float dsc = df * float(sc_i8);
+          const device uint8_t *qlp = wb + half_idx * 64 + (qtr & 1) * 32 + l4;
+          const device uint8_t *qhp = wb + 128 + half_idx * 32 + l4;
+          uint32_t ql_sh = (uint32_t)((qtr >> 1) * 4);
+          uint32_t qh_sh = (uint32_t)(qtr * 2);
+          float q0 = float(((uint32_t(qlp[0]) >> ql_sh) & 15u) | (((uint32_t(qhp[0]) >> qh_sh) & 3u) << 4u)) - 32.0f;
+          float q1 = float(((uint32_t(qlp[1]) >> ql_sh) & 15u) | (((uint32_t(qhp[1]) >> qh_sh) & 3u) << 4u)) - 32.0f;
+          float q2 = float(((uint32_t(qlp[2]) >> ql_sh) & 15u) | (((uint32_t(qhp[2]) >> qh_sh) & 3u) << 4u)) - 32.0f;
+          float q3 = float(((uint32_t(qlp[3]) >> ql_sh) & 15u) | (((uint32_t(qhp[3]) >> qh_sh) & 3u) << 4u)) - 32.0f;
+          *(threadgroup bfloat4 *)dst = bfloat4(float4(q0, q1, q2, q3) * dsc);
+        }
+      } else {
+        *(threadgroup bfloat4 *)dst = bfloat4(bfloat(0.0f));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto Xk0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + t0 * cols + k0), dextents<int32_t, 2>(64, nt0), array<int32_t, 2>({1, c}));
+    op.run(Xk0, W0, ct0);
+    if constexpr (TM >= 128) {
+      if (nt1 > 0) {
+        auto Xk1 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + (t0 + 64) * cols + k0), dextents<int32_t, 2>(64, nt1), array<int32_t, 2>({1, c}));
+        op.run(Xk1, W0, ct1);
+      }
+    }
+    if constexpr (TM == 256) {
+      if (nt2 > 0) {
+        auto Xk2 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + (t0 + 128) * cols + k0), dextents<int32_t, 2>(64, nt2), array<int32_t, 2>({1, c}));
+        op.run(Xk2, W0, ct2);
+      }
+      if (nt3 > 0) {
+        auto Xk3 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat *)(xdata + (t0 + 192) * cols + k0), dextents<int32_t, 2>(64, nt3), array<int32_t, 2>({1, c}));
+        op.run(Xk3, W0, ct3);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  ct0.store(C0);
+  if constexpr (TM >= 128) {
+    if (nt1 > 0) {
+      auto C1 = tensor<device float, dextents<int32_t, 2>, tensor_inline>(out.data + (t0 + 64) * rows + r0, dextents<int32_t, 2>(nr, nt1), array<int32_t, 2>({1, (int)rows}));
+      ct1.store(C1);
+    }
+  }
+  if constexpr (TM == 256) {
+    if (nt2 > 0) {
+      auto C2 = tensor<device float, dextents<int32_t, 2>, tensor_inline>(out.data + (t0 + 128) * rows + r0, dextents<int32_t, 2>(nr, nt2), array<int32_t, 2>({1, (int)rows}));
+      ct2.store(C2);
+    }
+    if (nt3 > 0) {
+      auto C3 = tensor<device float, dextents<int32_t, 2>, tensor_inline>(out.data + (t0 + 192) * rows + r0, dextents<int32_t, 2>(nr, nt3), array<int32_t, 2>({1, (int)rows}));
+      ct3.store(C3);
+    }
+  }
+}
+template <int TM, int TN, int SG>
+COAX_DEV void coax_am_matmul_q4k_bf16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u16 w, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
+  coax_am_matmul_qk_bf16_impl<TM, TN, SG, false>(rows, cols, tokens, r0, t0, w, x, out, W_tg, tid, line, coax_err);
+}
+template <int TM, int TN, int SG>
+COAX_DEV void coax_am_matmul_q6k_bf16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u16 w, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
+  coax_am_matmul_qk_bf16_impl<TM, TN, SG, true>(rows, cols, tokens, r0, t0, w, x, out, W_tg, tid, line, coax_err);
+}
 COAX_DEV void coax_am_flash_attn_m4(int64_t item, uint32_t dims0, uint32_t dims1, uint32_t kv_info, int64_t pos0, int64_t n_tok, int64_t k_start, coax_v_f32 q, coax_v_f32 r, coax_v_f32 rel_bias, coax_v_f32 sinks, coax_v_u16 k_cache, coax_v_u16 v_cache, coax_v_f32 gate, coax_v_f32 out, uint32_t tid, threadgroup float *tg, int32_t line, COAX_ERR) {
   using namespace mpp::tensor_ops;
   int n_head = (int)(dims0 & 255u);
@@ -10959,8 +11636,19 @@ COAX_DEV void coax_am_moe_sum_gather(int64_t item, int64_t dim, int64_t n_used, 
 static std::string emit_cuda(const File *file, const EmitOptions &opts) {
   Emitter em{file, opts};
   std::vector<const ProcDecl *> procs = cuda_procs(file);
-  std::string functions;
-  for (const ProcDecl *p : procs) functions += em.function(p);
+  std::string functions, narrow_prototypes;
+  g_narrow.clear();
+  for (const ProcDecl *p : procs) {
+    functions += em.function(p);
+    if (!p->export_c || !p->params.count || p->params[0].type != T_INT) continue;
+    Narrow &n = g_narrow[p];
+    n.analyze(p);
+    if (!n.any) { g_narrow.erase(p); continue; }
+    em.n32 = &n;
+    functions += em.function(p);
+    narrow_prototypes += em.prototype(p) + ";\n";
+    em.n32 = nullptr;
+  }
   // The array and view types those procedures use, in dependency order.
   std::vector<Type> used;
   auto add = [&](Type t) {
@@ -10996,6 +11684,7 @@ static std::string emit_cuda(const File *file, const EmitOptions &opts) {
     if (t->kind != TypeKind::view) continue;
     std::string c = c_type(t), e = c_type(t->elem), tg = tag(t);
     helpers += "COAX_DEV " + e + " *coax_elem_" + tg + "(" + c + " v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }\n";
+    helpers += "COAX_DEV " + e + " *coax_elem32_" + tg + "(" + c + " v, uint32_t i, int32_t l) { return &v.data[coax_index32(i, (int32_t)v.count, l)]; }\n";
     helpers += "COAX_DEV " + c + " coax_mkview_" + tg + "(" + e + " *data, int64_t n, int64_t lo, int64_t hi, int32_t l) {\n"
                "  coax_slice_check(lo, hi, n, l);\n  " + c + " r = {data + lo, hi - lo};\n  return r;\n}\n";
     helpers += "COAX_DEV " + c + " coax_reslice_" + tg + "(" + c + " v, int64_t lo, int64_t hi, int32_t l) {\n"
@@ -11003,8 +11692,10 @@ static std::string emit_cuda(const File *file, const EmitOptions &opts) {
   }
   std::string s = "/* Generated by coax0 from " + file->src->path + " (coax cuda). Do not edit: change the .coax file. */\n";
   s += CUDA_RUNTIME;
+  if (em.versioned) s += CUDA_IV_RUNTIME;
   s += "\n/* Types */\n" + types.out + helpers + "\n";
   for (const ProcDecl *p : procs) s += em.prototype(p) + ";\n";
+  s += narrow_prototypes;
   s += functions;
   // One entry per kernel: work item i of n runs the procedure once.
   s += "\n/* Kernels: launch with n items; item i calls the procedure with i. */\n";
@@ -11016,16 +11707,44 @@ static std::string emit_cuda(const File *file, const EmitOptions &opts) {
       w += ", " + c_type(p->params[i].type) + " " + em.local_name(p->params[i].name);
       call += ", " + em.local_name(p->params[i].name);
     }
+    std::string shared_decls;
+    if (g_warp.shared_arrays.count(p)) {
+      for (const Stmt *d : g_warp.shared_arrays.at(p)) {
+        std::string tg_nm = "coax_tg_" + em.local_name(d->name);
+        shared_decls += "  __shared__ " + c_type(d->type) + " " + tg_nm + ";\n";
+        call += ", " + tg_nm;
+      }
+    }
+    call += ");\n";
+    std::string invoke;
+    auto narrow = g_narrow.find(p);
+    if (narrow != g_narrow.end()) {
+      uint64_t g = narrow->second.guard;
+      std::string b = std::to_string(NARROW_BOUND), cond = "coax_items <= " + b;
+      for (int32_t i = 1; i < p->params.count && i < 63; i++)
+        if (g & ((uint64_t)1 << i)) {
+          std::string f = em.local_name(p->params[i].name);
+          cond += " && " + f + " >= 0 && " + f + " <= " + b;
+        }
+      if (g >> 63)
+        for (int32_t i = 1; i < p->params.count; i++)
+          if (p->params[i].type->kind == TypeKind::view) cond += " && " + em.local_name(p->params[i].name) + ".count <= 2147483647";
+      std::string ncall = call;
+      ncall.replace(0, em.proc_name(p).size(), em.proc_name(p) + "_n32");
+      invoke = "  if (" + cond + ") " + ncall + "  else " + call;
+    } else {
+      invoke = "  " + call;
+    }
     if (g_warp.group_kernels.count(p)) {  // one block of T threads per work item; launch with block = T
       std::string T = std::to_string(g_warp.group_kernels.at(p));
-      s += w + ") {\n  if (blockDim.x != " + T + "u) __trap();\n  int64_t coax_item = (int64_t)blockIdx.x;\n"
-           "  if (coax_item >= coax_items) return;\n  " + call + ");\n}\n";
+      s += w + ") {\n" + shared_decls + "  if (blockDim.x != " + T + "u) __trap();\n  int64_t coax_item = (int64_t)blockIdx.x;\n"
+           "  if (coax_item >= coax_items) return;\n" + invoke + "}\n";
     } else if (g_warp.warp_kernels.count(p))  // one warp per work item; launch 32 threads per item
       s += w + ") {\n  int64_t coax_item = ((int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x) >> 5;\n"
-           "  if (coax_item >= coax_items) return;\n  " + call + ");\n}\n";
+           "  if (coax_item >= coax_items) return;\n" + invoke + "}\n";
     else
       s += w + ") {\n  int64_t coax_item = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;\n"
-           "  if (coax_item >= coax_items) return;\n  " + call + ");\n}\n";
+           "  if (coax_item >= coax_items) return;\n" + invoke + "}\n";
   }
   for (size_t at = 0; (at = s.find("_Bool", at)) != std::string::npos;) s.replace(at, 5, "bool");
   return s;
@@ -11039,13 +11758,15 @@ static std::string emit_cuda(const File *file, const EmitOptions &opts) {
 // reads the words at completion and discards the launch's results. Each
 // trapping helper takes the error words as a hidden last argument through a
 // macro of the same name as its C counterpart.
-static const char *METAL_RUNTIME = R"COAXRT(/* Compile with fast math off (MTLMathModeSafe, precise functions): +, -, *, /
-   round once each and are never contracted or reassociated, so the
-   float-float sums below stay compensated. */
+static const char *METAL_RUNTIME = R"COAXRT(/* Compile with MTLMathModeSafe: non-#authority --release kernels enable
+   FMA contraction via COAX_METAL_FAST_MATH while keeping float-float sums
+   and #authority procedures under fp contract(off). */
 #include <metal_stdlib>
 using namespace metal;
-#ifndef COAX_METAL_FAST_MATH
 #pragma METAL fp math_mode(safe)
+#ifdef COAX_METAL_FAST_MATH
+#pragma METAL fp contract(fast)
+#else
 #pragma METAL fp contract(off)
 #endif
 #pragma clang diagnostic ignored "-Wunused-function"
@@ -11195,13 +11916,17 @@ COAX_SHIFT_DIV_OPS(uint64_t, u64, 0, 0)
 COAX_DEV int64_t coax_index_(int64_t i, int64_t n, int32_t l, COAX_ERR) { if ((uint64_t)i >= (uint64_t)n) { coax_trap_(l, coax_err); return 0; } return i; }
 #define coax_index(i, n, l) coax_index_(i, n, l, coax_err)
 /* The 32-bit body's check: n is below 2^31 (a fixed length, or a view count the entry checked). */
-COAX_DEV int32_t coax_index32_(int32_t i, int32_t n, int32_t l, COAX_ERR) { if ((uint32_t)i >= (uint32_t)n) { coax_trap_(l, coax_err); return 0; } return i; }
+COAX_DEV int32_t coax_index32_(uint32_t i, int32_t n, int32_t l, COAX_ERR) { if (i >= (uint32_t)n) { coax_trap_(l, coax_err); return 0; } return (int32_t)i; }
 #define coax_index32(i, n, l) coax_index32_(i, n, l, coax_err)
 /* As coax_div_s64 and coax_mod_s64 where the quotient fits: zero traps and yields 0, and x % -1 is 0. */
 COAX_DEV int32_t coax_div32_(int32_t a, int32_t b, int32_t l, COAX_ERR) { if (b == 0) { coax_trap_(l, coax_err); return 0; } return a / b; }
 COAX_DEV int32_t coax_mod32_(int32_t a, int32_t b, int32_t l, COAX_ERR) { if (b == 0) { coax_trap_(l, coax_err); return 0; } if (b == -1) return 0; return a % b; }
+COAX_DEV uint32_t coax_udiv32_(uint32_t a, uint32_t b, int32_t l, COAX_ERR) { if (b == 0) { coax_trap_(l, coax_err); return 0; } return a / b; }
+COAX_DEV uint32_t coax_umod32_(uint32_t a, uint32_t b, int32_t l, COAX_ERR) { if (b == 0) { coax_trap_(l, coax_err); return 0; } return a % b; }
 #define coax_div32(a, b, l) coax_div32_(a, b, l, coax_err)
 #define coax_mod32(a, b, l) coax_mod32_(a, b, l, coax_err)
+#define coax_udiv32(a, b, l) coax_udiv32_(a, b, l, coax_err)
+#define coax_umod32(a, b, l) coax_umod32_(a, b, l, coax_err)
 COAX_DEV bool coax_slice_ok_(int64_t lo, int64_t hi, int64_t n, int32_t l, COAX_ERR) { if ((uint64_t)hi > (uint64_t)n || (uint64_t)lo > (uint64_t)hi) { coax_trap_(l, coax_err); return false; } return true; }
 COAX_DEV int64_t coax_cast_ss_(int64_t v, int64_t lo, int64_t hi, int32_t l, COAX_ERR) { if (v < lo || v > hi) coax_trap_(l, coax_err); return v; }
 COAX_DEV uint64_t coax_cast_su_(int64_t v, uint64_t hi, int32_t l, COAX_ERR) { if (v < 0 || (uint64_t)v > hi) coax_trap_(l, coax_err); return (uint64_t)v; }
@@ -11233,10 +11958,25 @@ COAX_DEV uint64_t coax_sub_wrap_u64(uint64_t a,uint64_t b){return (uint64_t)(a-b
 COAX_DEV uint64_t coax_mul_wrap_u64(uint64_t a,uint64_t b){return (uint64_t)(a*b);}
 COAX_DEV uint64_t coax_rotl_u64(uint64_t a,uint64_t b){uint k=(uint)(b&63u);return (uint64_t)((a<<k)|(a>>((64u-k)&63u)));}
 COAX_DEV uint64_t coax_rotr_u64(uint64_t a,uint64_t b){uint k=(uint)(b&63u);return (uint64_t)((a>>k)|(a<<((64u-k)&63u)));}
+COAX_DEV int32_t coax_cu_dp4a(uint32_t a, uint32_t b, int32_t acc) {
+  char4 va = as_type<char4>(a), vb = as_type<char4>(b);
+  return acc + (int32_t)va.x * (int32_t)vb.x + (int32_t)va.y * (int32_t)vb.y + (int32_t)va.z * (int32_t)vb.z + (int32_t)va.w * (int32_t)vb.w;
+}
+template <typename P1, typename P2>
+COAX_DEV void coax_cu_f16_pair_to_f32(uint32_t h2, P1 lo, P2 hi) {
+  half2 hp = as_type<half2>(h2);
+  *lo = (float)hp.x; *hi = (float)hp.y;
+}
+template <typename DstP>
+COAX_DEV void coax_am_load_u32x4(device const uint32_t *src, int64_t idx4, DstP dst) {
+  uint4 v = *(reinterpret_cast<device const uint4 *>(src) + idx4);
+  dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+}
 
 /* APPLE-FF-v1: f64 is a float-float pair, value hi + lo with |lo| <= ulp(hi)/2
    (about 48 significant bits; the f32 exponent range, subnormals flushed).
    Sums use error-free two-sum, products the exact fma residual. */
+#pragma METAL fp contract(off)
 struct coax_ff { float hi; float lo; };
 COAX_DEV coax_ff coax_ff_make(float h, float l) { coax_ff r; r.hi = h; r.lo = l; return r; }
 COAX_DEV coax_ff coax_ff_two_sum(float a, float b) { float s = a + b; float bb = s - a; return coax_ff_make(s, (a - (s - bb)) + (b - bb)); }
@@ -11334,6 +12074,9 @@ COAX_DEV coax_ff coax_ff_log(coax_ff a) {
   y = coax_ff_make(2.0f * y.hi, 2.0f * y.lo);
   return ln2 * coax_ff_make((float)k, 0.0f) + y;
 }
+#ifdef COAX_METAL_FAST_MATH
+#pragma METAL fp contract(fast)
+#endif
 
 /* cu_mma_bf16_16x8x16 for one simdgroup, in the PTX fragment layout of
    lib/compute/mma.coax: each lane gathers rows g and g+8 of A and columns 2t
@@ -11347,6 +12090,7 @@ COAX_DEV float coax_bf16_hi(uint w) { return as_type<float>(w & 0xffff0000u); }
    A changed (simd_all keeps the branch uniform). */
 typedef struct { uint a[4]; uint x[16]; bool ok; } coax_mma_cache;
 COAX_DEV void coax_mma_bf16_16x8x16(thread uint *a, thread uint *b, thread float *c, uint lane, thread coax_mma_cache &mc) {
+  lane &= 31u;
   uint g = lane >> 2, t = lane & 3u;
   uint a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], b0 = b[0], b1 = b[1];
   bool same = mc.ok && a0 == mc.a[0] && a1 == mc.a[1] && a2 == mc.a[2] && a3 == mc.a[3];
@@ -11378,6 +12122,33 @@ COAX_DEV void coax_mma_bf16_16x8x16(thread uint *a, thread uint *b, thread float
 }
 )COAXRT";
 
+static const char *METAL_IV_RUNTIME = R"COAXRT(
+typedef struct { int64_t lo, hi; } coax_iv;
+COAX_DEV bool coax_iv_add(coax_iv a, coax_iv b, thread coax_iv *r) {
+  int64_t lo = (int64_t)((uint64_t)a.lo + (uint64_t)b.lo), hi = (int64_t)((uint64_t)a.hi + (uint64_t)b.hi);
+  if ((((a.lo ^ lo) & (b.lo ^ lo)) | ((a.hi ^ hi) & (b.hi ^ hi))) < 0) return false;
+  r->lo = lo; r->hi = hi; return true;
+}
+COAX_DEV bool coax_iv_sub(coax_iv a, coax_iv b, thread coax_iv *r) {
+  int64_t lo = (int64_t)((uint64_t)a.lo - (uint64_t)b.hi), hi = (int64_t)((uint64_t)a.hi - (uint64_t)b.lo);
+  if ((((a.lo ^ b.hi) & (a.lo ^ lo)) | ((a.hi ^ b.lo) & (a.hi ^ hi))) < 0) return false;
+  r->lo = lo; r->hi = hi; return true;
+}
+COAX_DEV bool coax_iv_mul1(int64_t a, int64_t b, thread int64_t *out) {
+  int64_t r = (int64_t)((uint64_t)a * (uint64_t)b);
+  if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN) || (a != 0 && r / a != b)) return false;
+  *out = r; return true;
+}
+COAX_DEV bool coax_iv_mul(coax_iv a, coax_iv b, thread coax_iv *r) {
+  int64_t p[4];
+  if (!coax_iv_mul1(a.lo, b.lo, &p[0]) || !coax_iv_mul1(a.lo, b.hi, &p[1]) ||
+      !coax_iv_mul1(a.hi, b.lo, &p[2]) || !coax_iv_mul1(a.hi, b.hi, &p[3])) return false;
+  r->lo = p[0]; r->hi = p[0];
+  for (int i = 1; i < 4; i++) { if (p[i] < r->lo) r->lo = p[i]; if (p[i] > r->hi) r->hi = p[i]; }
+  return true;
+}
+)COAXRT";
+
 // `coax metal-compute FILE`: the kernels of a file and what they call, as
 // Metal Shading Language. Each kernel takes one constant argument block at
 // buffer index 0 and the launch's two error words at buffer index 1. The
@@ -11390,15 +12161,22 @@ std::string emit_metal_compute(const File *file, const EmitOptions &opts) {
   Emitter em{file, opts};
   std::vector<const ProcDecl *> procs = cuda_procs(file);
   std::string functions, narrow_prototypes;
+  bool any_non_authority = false;
+  auto emit_fn = [&](const ProcDecl *p) {
+    std::string f = em.function(p);
+    if (!p->authority || f.empty()) return f;
+    return "\n#pragma METAL fp contract(off)" + f + "#ifdef COAX_METAL_FAST_MATH\n#pragma METAL fp contract(fast)\n#endif\n";
+  };
   g_narrow.clear();
   for (const ProcDecl *p : procs) {
-    functions += em.function(p);
+    if (!p->authority) any_non_authority = true;
+    functions += emit_fn(p);
     if (!p->export_c || !p->params.count || p->params[0].type != T_INT) continue;
     Narrow &n = g_narrow[p];
     n.analyze(p);
     if (!n.any) { g_narrow.erase(p); continue; }
     em.n32 = &n;
-    functions += em.function(p);
+    functions += emit_fn(p);
     narrow_prototypes += em.prototype(p) + ";\n";
     em.n32 = nullptr;
   }
@@ -11439,7 +12217,7 @@ std::string emit_metal_compute(const File *file, const EmitOptions &opts) {
     types += "typedef struct { device " + e + " *data; int64_t count; } " + c + ";\n";
     helpers += "COAX_DEV device " + e + " *coax_elem_" + tg + "_(" + c + " v, int64_t i, int32_t l, COAX_ERR) { return &v.data[coax_index(i, v.count, l)]; }\n";
     helpers += "#define coax_elem_" + tg + "(v, i, l) coax_elem_" + tg + "_(v, i, l, coax_err)\n";
-    helpers += "COAX_DEV device " + e + " *coax_elem32_" + tg + "_(" + c + " v, int32_t i, int32_t l, COAX_ERR) { return &v.data[coax_index32(i, (int32_t)v.count, l)]; }\n";
+    helpers += "COAX_DEV device " + e + " *coax_elem32_" + tg + "_(" + c + " v, uint32_t i, int32_t l, COAX_ERR) { return &v.data[coax_index32(i, (int32_t)v.count, l)]; }\n";
     helpers += "#define coax_elem32_" + tg + "(v, i, l) coax_elem32_" + tg + "_(v, i, l, coax_err)\n";
     helpers += "COAX_DEV " + c + " coax_reslice_" + tg + "_(" + c + " v, int64_t lo, int64_t hi, int32_t l, COAX_ERR) {\n"
                "  " + c + " r = {v.data, 0};\n  if (coax_slice_ok_(lo, hi, v.count, l, coax_err)) { r.data = v.data + lo; r.count = hi - lo; }\n  return r;\n}\n";
@@ -11451,7 +12229,10 @@ std::string emit_metal_compute(const File *file, const EmitOptions &opts) {
     if (!has_v_f32) types += "typedef struct { device float *data; int64_t count; } coax_v_f32;\n";
   }
   std::string s = "/* Generated by coax0 from " + file->src->path + " (coax metal-compute). Do not edit: change the .coax file. */\n";
+  if (opts.optimization >= 1 && any_non_authority)
+    s += "#ifndef COAX_METAL_FAST_MATH\n#define COAX_METAL_FAST_MATH 1\n#endif\n";
   s += METAL_RUNTIME;
+  if (em.versioned) s += METAL_IV_RUNTIME;
   s += "\n/* Types */\n" + types + helpers + "\n";
   bool simdgroups = false;
   for (const auto &[call, kind] : g_warp.apple_calls) simdgroups = simdgroups || kind != 3;

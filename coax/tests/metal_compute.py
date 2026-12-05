@@ -8,7 +8,7 @@ are psionic/tests/run_metal_kernels.sh."""
 import os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from cuda import APPLE, COMPILER, GROUP, GROUP_REFUSALS, KERNEL, REFUSALS, WARP, WARP_REFUSALS
+from cuda import APPLE, COMPILER, GROUP, GROUP_REFUSALS, KERNEL, MMA, REFUSALS, WARP, WARP_REFUSALS
 
 # The Apple matrix primitives in a group kernel of 128 threads: simdgroup
 # tiles through threadgroup memory, and a Metal 4 tensor-op tile.
@@ -168,7 +168,7 @@ class MetalCompute(unittest.TestCase):
             at=out.index('static inline void '+name+'(int64_t l_item, int64_t l_n, int64_t l_big, coax_v_f32 l_x, coax_v_f32 l_out, uint coax_lane, thread uint *coax_err) {')
             return out[at:out.index('\n}\n',at)]
         n32,wide=body('coax_k_nk_n32'),body('coax_k_nk')
-        self.assertIn('int32_t l_i = ',n32)  # item * 4 fits
+        self.assertIn('uint32_t l_i = ',n32)  # item * 4 fits unsigned 32-bit under NARROW_BOUND = 2^30
         self.assertIn('int32_t l_s = ',n32)  # four increments of 1 from 0
         self.assertIn('l_s = (int32_t)(l_s) + (int32_t)(',n32)  # and its update is 32-bit
         self.assertIn('int32_t l_q = coax_mod32(',n32)  # a divisor of either sign keeps its check
@@ -177,10 +177,89 @@ class MetalCompute(unittest.TestCase):
         self.assertIn('coax_elem32_v_f32(l_out, ',n32)
         self.assertNotIn('int32_t',wide)  # the 64-bit body stays as it was
         entry=out[out.index('kernel void nk('):]
-        self.assertIn('if (coax_a.coax_items <= 1048576 && coax_a.l_n >= 0 && coax_a.l_n <= 1048576',entry)
+        self.assertIn('if (coax_a.coax_items <= 1073741824 && coax_a.l_n >= 0 && coax_a.l_n <= 1073741824',entry)
         self.assertIn('coax_a.l_out.count <= 2147483647) coax_k_nk_n32(coax_item',entry)
         self.assertNotIn('coax_a.l_big >=',entry)  # nothing narrow relied on it
         self.assertIn('else coax_k_nk(coax_item',entry)
+    def test_fast_contract_math_profile_and_authority_exclusion(self):
+        fast_src='''k :: (item:int,a:f32,b:f32,x:[]f32,out:[]f32) #export_c #effects(all) {
+    v:=x[item];
+    out[item]=exp(v)+sqrt(v)*a+b;
+}
+'''
+        r_rel=self.run_metal(fast_src,'--release');self.assertEqual(r_rel.returncode,0,r_rel.stderr)
+        out=r_rel.stdout
+        self.assertIn('#define COAX_METAL_FAST_MATH 1',out)
+        self.assertIn('#ifdef COAX_METAL_FAST_MATH\n#pragma METAL fp contract(fast)\n#else\n#pragma METAL fp contract(off)\n#endif',out)
+        self.assertIn('#pragma METAL fp contract(off)\nstruct coax_ff {',out)
+        at=out.rindex('static inline void coax_k_k_n32(')
+        kbody=out[at:out.index('\n}\n',at)]
+        self.assertIn('exp(',kbody);self.assertIn('sqrt(',kbody)
+        self.assertNotIn('precise::exp',kbody);self.assertNotIn('precise::sqrt',kbody)
+        r_dbg=self.run_metal(fast_src);self.assertEqual(r_dbg.returncode,0,r_dbg.stderr)
+        self.assertNotIn('#define COAX_METAL_FAST_MATH 1',r_dbg.stdout)
+        auth_src='''#authority;
+ak :: (item:int,x:[]f32,out:[]f32) #export_c #effects(all) {
+    v:=x[item];
+    out[item]=exp(v)+sqrt(v);
+}
+#test "ak" {
+    x:=[1]f32.[1.0f32];o:[1]f32;
+    ak(0,x[..],o[..]);
+    #assert o[0]>3.7f32;
+}
+'''
+        r_auth=self.run_metal(auth_src,'--release');self.assertEqual(r_auth.returncode,0,r_auth.stderr)
+        aout=r_auth.stdout
+        self.assertNotIn('#define COAX_METAL_FAST_MATH 1',aout)
+        aat=aout.rindex('static inline void coax_k_ak_n32(')
+        abody=aout[aat:aout.index('\n}\n',aat)]
+        self.assertIn('precise::exp(',abody);self.assertIn('precise::sqrt(',abody)
+        self.assertIn('#pragma METAL fp contract(off)\nstatic inline void coax_k_ak(',aout)
+        if metal_toolchain():
+            for s_code in (out,r_dbg.stdout,aout):
+                with tempfile.TemporaryDirectory() as d:
+                    p=Path(d)/'m.metal';p.write_text(s_code)
+                    c=subprocess.run(['xcrun','-sdk','macosx','metal','-std=metal3.1','-fno-fast-math','-Werror','-c',str(p),'-o',str(Path(d)/'m.air')],capture_output=True,text=True)
+                    self.assertEqual(c.returncode,0,c.stderr)
+    def test_metal_intrinsics_restrict_versioned_for_and_qk_matmul(self):
+        src='#load "'+MMA+'";\n#load "'+APPLE+'";\n'+'''
+qk_proj :: (item:int,rows:int,cols:int,tokens:int,wq4:[]u16,wq6:[]u16,x:[]u16,src4:[]u32,out:[]f32) #export_c #effects(all) {
+    tg:[2048]u16=---;
+    am_matmul_q4k_bf16(128,16,32,rows,cols,tokens,item*32,0,wq4,x,out,tg[..]);
+    am_matmul_q6k_bf16(128,16,32,rows,cols,tokens,item*32,0,wq6,x,out,tg[..]);
+    fa:[512]u32;fb:[256]u32;fc:[512]f32;
+    for thread:0..<128 {
+        q:[4]u32;lo:[1]f32;hi:[1]f32;
+        for k:0..<2 {
+            am_load_u32x4(src4,item*256+thread*2+k,q[..]);
+            fa[thread*4+k*2]=q[0];fa[thread*4+k*2+1]=q[1];
+            fb[thread*2+k]=q[2];
+        }
+        for j:0..<4 {fc[thread*4+j]=0;}
+        cu_mma_bf16_16x8x16(fa[..],fb[..],fc[..]);
+        cu_f16_pair_to_f32(q[3],lo[..],hi[..]);
+        acc:=cu_dp4a(q[0],q[1],0);
+        v:=fc[thread*4]+cu_shfl_xor_f32(lo[0]+hi[0]+cu_f16_to_f32(q[2])+f32(acc),1);
+        out[item*128+thread]+=v;
+    }
+}
+'''
+        r=self.run_metal(src,'--release');self.assertEqual(r.returncode,0,r.stderr)
+        out=r.stdout
+        self.assertIn('coax_am_matmul_q4k_bf16<16, 32, 4>(',out)
+        self.assertIn('coax_am_matmul_q6k_bf16<16, 32, 4>(',out)
+        self.assertIn('device const uint32_t * __restrict__ coax_ro_l_src4 = l_src4.data;',out)
+        self.assertNotIn('coax_ro_l_out',out)
+        self.assertIn('typedef struct { int64_t lo, hi; } coax_iv;',out)
+        self.assertIn('coax_am_load_u32x4(coax_ro_l_src4, ',out)
+        qkat=out.rindex('static inline void coax_k_qk_proj_n32(')
+        self.assertEqual(out[qkat:out.index('\n}\n',qkat)].count('threadgroup_barrier(mem_flags::mem_threadgroup);'),2)
+        if metal_toolchain():
+            with tempfile.TemporaryDirectory() as d:
+                p=Path(d)/'qk.metal';p.write_text(out)
+                c=subprocess.run(['xcrun','-sdk','macosx','metal','-std=metal4.0','-fno-fast-math','-Werror','-c',str(p),'-o',str(Path(d)/'qk.air')],capture_output=True,text=True)
+                self.assertEqual(c.returncode,0,c.stderr)
     def test_generated_metal_compiles(self):
         if not metal_toolchain():self.skipTest('no Metal toolchain')
         for source,flags,std in ((KERNEL,[],'metal3.1'),(KERNEL,['--release'],'metal3.1'),(WARP,['--release'],'metal3.1'),(GROUP,[],'metal3.1'),

@@ -167,7 +167,11 @@ class Cuda(unittest.TestCase):
         self.assertIn('uint32_t l_fa[4] = {};',out);self.assertIn('uint32_t l_fb[2] = {};',out);self.assertIn('float l_fc[4] = {};',out)
         self.assertIn('const int64_t l_lane = (int64_t)(threadIdx.x & 31u);',out)
         self.assertIn('l_fa[(',out);self.assertIn(') - l_lane * 4] =',out);self.assertIn(') - l_lane * 2] =',out)
-        self.assertEqual(out.count('mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32'),1)
+        for fn in ('coax_k_tile(','coax_k_tile_n32('):
+            at=out.index('static __device__ void '+fn)
+            body=out[at:out.index('\n}\n',at)]
+            self.assertEqual(body.count('mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32'),1)
+        self.assertIn('if (coax_items <= 1073741824',out)
         self.assertIn('int64_t coax_item = ((int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x) >> 5;',out)
         self.assertNotIn('coax_p_cu_mma',out)  # the primitive's body is its CPU meaning only
         with tempfile.TemporaryDirectory() as d:
@@ -216,5 +220,182 @@ class Cuda(unittest.TestCase):
             self.assertEqual(rc,0,log.value.decode())
             self.assertNotIn(b'error',log.value)
             lib.nvrtcDestroyProgram(C.byref(prog))
+    def test_cuda_narrow_32bit_body_and_1b_bound(self):
+        src='''nk :: (item:int,n:int,big:int,x:[]f32,out:[]f32) #export_c #effects(all) {
+    i:=item*4;s:=0;
+    for j:0..<4 {s+=1;if i+j<n {out[i+j]=x[i+j]*2;}}
+    k:=big*big;w:=0;
+    for j:0..<n {w=w*2+1;}
+    d:=n-8;q:=item%d;
+    out[item]+=cast(f32) (s+w+q)+cast(f32) k;
+}
+'''
+        r=self.run_cuda(src,'--release');self.assertEqual(r.returncode,0,r.stderr)
+        out=r.stdout
+        at=out.index('static __device__ void coax_k_nk_n32(int64_t l_item, int64_t l_n, int64_t l_big, coax_v_f32 l_x, coax_v_f32 l_out) {')
+        n32=out[at:out.index('\n}\n',at)]
+        self.assertIn('uint32_t l_i = ',n32)
+        self.assertIn('int32_t l_s = ',n32)
+        self.assertIn('int32_t l_q = coax_mod32(',n32)
+        self.assertIn('int64_t l_k = ',n32)
+        self.assertIn('int64_t l_w = ',n32)
+        self.assertIn('coax_elem32_v_f32(l_out, ',n32)
+        entry=out[out.index('extern "C" __global__ void nk('):]
+        self.assertIn('if (coax_items <= 1073741824 && l_n >= 0 && l_n <= 1073741824',entry)
+        self.assertIn('l_out.count <= 2147483647) coax_k_nk_n32(coax_item',entry)
+        self.assertIn('else coax_k_nk(coax_item',entry)
+    def test_release_versioned_for_hoists_slice_and_vec4_bounds(self):
+        src='#load "'+MMA+'";\n'+'''
+dot_vec :: (item:int,cols4:int,w:[]u32,x:[]f32,out:[]f32) #export_c #effects(all) {
+    acc:s32=0;
+    buf:[4]u32;
+    for k:0..<cols4 {
+        cu_ldg_u32x4(w,item*cols4+k,buf[..]);
+        acc=cu_dp4a(buf[0],0x01010101,acc);
+        out[item]+=x[k]*f32(acc);
+    }
+}
+'''
+        r_dbg=self.run_cuda(src);self.assertEqual(r_dbg.returncode,0,r_dbg.stderr)
+        self.assertNotIn('typedef struct { int64_t lo, hi; } coax_iv;',r_dbg.stdout)
+        r_rel=self.run_cuda(src,'--release');self.assertEqual(r_rel.returncode,0,r_rel.stderr)
+        out=r_rel.stdout
+        self.assertIn('typedef struct { int64_t lo, hi; } coax_iv;',out)
+        self.assertIn('.hi < ((l_w).count >> 2);',out)
+        at=out.index('if (coax_ok')
+        fast=out[at:out.index('\n    else\n',at)]
+        self.assertIn('coax_cu_ldg_u32x4(coax_ro_l_w, ',fast)
+        self.assertIn('(coax_ro_l_x[',fast)
+        self.assertNotIn('coax_index',fast)
+        self.assertNotIn('coax_elem',fast)
+    def test_compute_intrinsics_lower_to_inline_ptx_and_ldg(self):
+        src='#load "'+MMA+'";\n'+'''
+intr_k :: (item:int,src:[]u32,out:[]f32) #export_c #effects(all) {
+    for lane:0..<32 {
+        q:[4]u32;lo:[1]f32;hi:[1]f32;
+        cu_ldg_u32x4(src,item*32+lane,q[..]);
+        acc:=cu_dp4a(q[0],q[1],0);
+        acc=cu_shfl_xor_s32(acc,1);
+        cu_f16_pair_to_f32(q[2],lo[..],hi[..]);
+        v:=cu_f16_to_f32(q[3])+lo[0]+hi[0]+f32(acc);
+        v=cu_shfl_xor_f32(v,2);
+        out[item*32+lane]=v;
+    }
+}
+#test "intr_k matches CPU semantics" {
+    src:[128]u32;out:[32]f32;
+    for i:0..<128 {src[i]=0;}
+    for lane:0..<32 {
+        src[lane*4+0]=0x0201fffe; // -2, -1, 1, 2
+        src[lane*4+1]=0x01010101; // sum = 0
+        src[lane*4+2]=0x40003c00; // lo=1.0, hi=2.0
+        src[lane*4+3]=0x3800;     // 0.5
+    }
+    intr_k(0,src[..],out[..]);
+    #assert out[0]==3.5f32;
+}
+'''
+        r=self.run_cuda(src,'--release');self.assertEqual(r.returncode,0,r.stderr)
+        out=r.stdout
+        self.assertIn('dp4a.s32.s32',out)
+        self.assertIn('__shfl_xor_sync(0xffffffffu,',out)
+        self.assertIn('cvt.f32.f16',out)
+        self.assertIn('__ldg(reinterpret_cast<const uint4 *>(src) + idx4)',out)
+        self.assertNotIn('coax_p_cu_',out)
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'i.coax';p.write_text(src)
+            self.assertEqual(subprocess.run([str(COMPILER),'test',str(p)],capture_output=True,text=True).returncode,0)
+    def test_multi_warp_group_admission_and_divergence_refusal(self):
+        mw='#load "'+MMA+'";\n'+'''
+mw_k :: (item:int,a:[]u32,b:[]u32,out:[]f32) #export_c #effects(all) {
+    fa:[512]u32;fb:[256]u32;fc:[512]f32;
+    for thread:0..<128 {
+        for j:0..<4 {fa[thread*4+j]=a[thread*4+j];fc[thread*4+j]=0;}
+        for j:0..<2 {fb[thread*2+j]=b[thread*2+j];}
+    }
+    cu_mma_bf16_16x8x16(fa[..],fb[..],fc[..]);
+    for thread:0..<128 {
+        v:=fc[thread*4];
+        if thread/32==1 {
+            v+=cu_shfl_xor_f32(1.0f32,1);
+        }
+        if (thread>>5)<2 {
+            v+=f32(cu_shfl_xor_s32(2,2));
+        }
+        out[item*128+thread]=v;
+    }
+}
+#test "multi-warp mma runs on CPU" {
+    a:[512]u32;b:[256]u32;out:[128]f32;
+    for i:0..<512 {a[i]=0x3f803f80;}
+    for i:0..<256 {b[i]=0x3f803f80;}
+    mw_k(0,a[..],b[..],out[..]);
+    #assert out[0]==18.0f32 && out[32]==19.0f32 && out[64]==16.0f32;
+}
+'''
+        r=self.run_cuda(mw,'--release');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn('mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32',r.stdout)
+        self.assertIn('coax_cu_shfl_xor_f32(',r.stdout)
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'mw.coax';p.write_text(mw)
+            self.assertEqual(subprocess.run([str(COMPILER),'test',str(p)],capture_output=True,text=True).returncode,0)
+        mw_in_thread='#load "'+MMA+'";\n'+'''
+mw_it :: (item:int,a:[]u32,b:[]u32,out:[]f32) #export_c #effects(all) {
+    fa:[512]u32;fb:[256]u32;fc:[512]f32;
+    for thread:0..<128 {
+        for j:0..<4 {fa[thread*4+j]=a[thread*4+j];fc[thread*4+j]=0;}
+        for j:0..<2 {fb[thread*2+j]=b[thread*2+j];}
+        cu_mma_bf16_16x8x16(fa[..],fb[..],fc[..]);
+        if thread/32==1 {
+            la:[4]u32;lb:[2]u32;lc:[4]f32;
+            cu_mma_bf16_16x8x16(la[..],lb[..],lc[..]);
+            out[item*128+thread]=fc[thread*4]+lc[0];
+        } else {
+            out[item*128+thread]=fc[thread*4];
+        }
+    }
+}
+'''
+        rit=self.run_cuda(mw_in_thread,'--release');self.assertEqual(rit.returncode,0,rit.stderr)
+        self.assertIn('mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32',rit.stdout)
+        bad_cases=[
+            '#load "'+MMA+'";\nk :: (item:int,out:[]f32) #export_c #effects(all) {out[item]=cu_shfl_xor_f32(1.0f32,1);}',
+            '#load "'+MMA+'";\nk :: (item:int,out:[]f32) #export_c #effects(all) {for thread:0..<128 {if thread<16 {out[thread]=cu_shfl_xor_f32(1.0f32,1);}}}',
+            '#load "'+MMA+'";\nk :: (item:int,out:[]f32) #export_c #effects(all) {fa:[512]u32;fb:[256]u32;fc:[512]f32;for thread:0..<128 {if thread%2==0 {cu_mma_bf16_16x8x16(fa[..],fb[..],fc[..]);}out[thread]=fc[thread*4];}}',
+            '#load "'+MMA+'";\nh :: (x:s32)->s32 {return cu_shfl_xor_s32(x,1);}\nk :: (item:int,out:[]f32) #export_c #effects(all) {for thread:0..<64 {if thread==0 {out[0]=f32(h(1));}}}',
+        ]
+        for bad in bad_cases:
+            rb=self.run_cuda(bad)
+            self.assertNotEqual(rb.returncode,0)
+            self.assertIn('error[E0700]',rb.stderr)
+            self.assertIn('a warp primitive outside a warp or 32-multiple thread loop, or inside a divergent branch is outside the CUDA compute subset',rb.stderr)
+    def test_readonly_restrict_and_adjacent_barrier_elision(self):
+        elide='''
+k :: (item:int,x:[]f32,out:[]f32) #export_c #effects(all) {
+    sh:[128]f32=---;
+    for thread:0..<128 {sh[thread]=x[item*128+thread];}
+    for thread:0..<128 {out[item*128+thread]=sh[127-thread];}
+}
+'''
+        r=self.run_cuda(elide,'--release');self.assertEqual(r.returncode,0,r.stderr)
+        out=r.stdout
+        at=out.index('static __device__ void coax_k_k_n32(int64_t l_item, coax_v_f32 l_x, coax_v_f32 l_out, coax_a128_f32 &coax_tg_l_sh) {')
+        body=out[at:out.index('\n}\n',at)]
+        self.assertIn('const float * __restrict__ coax_ro_l_x = l_x.data;',body)
+        self.assertNotIn('coax_ro_l_out',body)
+        self.assertEqual(body.count('__syncthreads();'),3)
+        war='''
+k :: (item:int,x:[]f32,out:[]f32) #export_c #effects(all) {
+    sh:[128]f32=---;
+    for thread:0..<128 {sh[thread]=x[item*128+thread];}
+    s:=sh[0];
+    for thread:0..<128 {sh[thread]=x[thread]+s;}
+    for thread:0..<128 {out[item*128+thread]=sh[127-thread];}
+}
+'''
+        rw=self.run_cuda(war,'--release');self.assertEqual(rw.returncode,0,rw.stderr)
+        atw=rw.stdout.index('static __device__ void coax_k_k_n32(int64_t l_item, coax_v_f32 l_x, coax_v_f32 l_out, coax_a128_f32 &coax_tg_l_sh) {')
+        bodyw=rw.stdout[atw:rw.stdout.index('\n}\n',atw)]
+        self.assertEqual(bodyw.count('__syncthreads();'),5)
 
 if __name__=='__main__':unittest.main()

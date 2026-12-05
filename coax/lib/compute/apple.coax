@@ -3794,6 +3794,94 @@ am_matmul_q8s_bf16 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0
     }
 }
 
+am_load_u32x4 :: (src:[]u32,idx4:int,dst:[]u32) #effects(all) {
+    base:=idx4*4;
+    v0:=src[base];v1:=src[base+1];v2:=src[base+2];v3:=src[base+3];
+    dst[0]=v0;dst[1]=v1;dst[2]=v2;dst[3]=v3;
+}
+
+am_u16_byte :: (w:[]u16,b:int)->u32 #effects(all) {
+    return (cast(u32)w[b>>1]>>cast(u32)((b&1)*8))&255;
+}
+
+am_matmul_qk_valid :: (rows:int,cols:int,tokens:int,r0:int,t0:int,tn:int,sb_words:int,w:int,x:int,out:int,tg:int)->bool #effects(all) {
+    if cols<256 || cols%256!=0 || r0<0 || r0>=rows || t0<0 || t0>=tokens || tg<tn*64 {return false;}
+    nsb:=rows*(cols/256);
+    return w>=nsb*sb_words && x>=tokens*cols && out>=tokens*rows;
+}
+
+am_matmul_q4k_bf16 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w:[]u16,x:[]u16,out:[]f32,tg:[]u16) #effects(all) {
+    #assert am_matmul_qk_valid(rows,cols,tokens,r0,t0,tn,72,w.count,x.count,out.count,tg.count);
+    #assert am_iq4_tile_valid(threads,tm,tn);
+    nsb:=cols/256;
+    for at:t0..<t0+tm {
+        if at>=tokens {break;}
+        for ar:r0..<r0+tn {
+            if ar>=rows {break;}
+            sum:f64=0;
+            for sb:0..<nsb {
+                wb:=(ar*nsb+sb)*72;
+                bb:=wb*2;
+                d:=f64(am_f16(cast(u32)w[wb]));
+                dmin:=f64(am_f16(cast(u32)w[wb+1]));
+                for is:0..<8 {
+                    sc:=ifx is<4 then am_u16_byte(w,bb+4+is)&63 else (am_u16_byte(w,bb+8+is)&15)|((am_u16_byte(w,bb+is)>>6)<<4);
+                    mn:=ifx is<4 then am_u16_byte(w,bb+8+is)&63 else (am_u16_byte(w,bb+8+is)>>4)|((am_u16_byte(w,bb+4+is)>>6)<<4);
+                    s_val:=d*f64(sc);
+                    m_val:=dmin*f64(mn);
+                    g:=is>>1;
+                    sh:=cast(u32)((is&1)*4);
+                    qbo:=bb+16+g*32;
+                    xbo:=at*cols+sb*256+is*32;
+                    for l:0..<32 {
+                        qv:=(am_u16_byte(w,qbo+l)>>sh)&15;
+                        sum+=(s_val*f64(qv)-m_val)*f64(am_bf16_u16(x[xbo+l]));
+                    }
+                }
+            }
+            out[at*rows+ar]=f32(sum);
+        }
+    }
+}
+
+am_matmul_q6k_bf16 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w:[]u16,x:[]u16,out:[]f32,tg:[]u16) #effects(all) {
+    #assert am_matmul_qk_valid(rows,cols,tokens,r0,t0,tn,105,w.count,x.count,out.count,tg.count);
+    #assert am_iq4_tile_valid(threads,tm,tn);
+    nsb:=cols/256;
+    for at:t0..<t0+tm {
+        if at>=tokens {break;}
+        for ar:r0..<r0+tn {
+            if ar>=rows {break;}
+            sum:f64=0;
+            for sb:0..<nsb {
+                wb:=(ar*nsb+sb)*105;
+                bb:=wb*2;
+                d:=f64(am_f16(cast(u32)w[wb+104]));
+                xbo:=at*cols+sb*256;
+                for half:0..<2 {
+                    for qtr:0..<4 {
+                        ql_off:=bb+half*64+(qtr&1)*32;
+                        ql_sh:=cast(u32)((qtr>>1)*4);
+                        qh_off:=bb+128+half*32;
+                        qh_sh:=cast(u32)(qtr*2);
+                        sc_off:=bb+192+half*8+qtr*2;
+                        x_sub:=xbo+half*128+qtr*32;
+                        for l:0..<32 {
+                            ql:=(am_u16_byte(w,ql_off+l)>>ql_sh)&15;
+                            qh:=(am_u16_byte(w,qh_off+l)>>qh_sh)&3;
+                            sc_b:=am_u16_byte(w,sc_off+(l>>4));
+                            sc:=ifx sc_b>=128 then f64(sc_b)-256.0 else f64(sc_b);
+                            qv:=f64(ql|(qh<<4))-32.0;
+                            sum+=d*sc*qv*f64(am_bf16_u16(x[x_sub+l]));
+                        }
+                    }
+                }
+            }
+            out[at*rows+ar]=f32(sum);
+        }
+    }
+}
+
 am_situ_batch_bf16 :: (row:int,n_ff:int,beta:f32,lb:f32,gu_out:[]f32,hid:[]u16) #effects(all) {
     base:=row*2*n_ff;
     hbase:=row*n_ff;
@@ -4331,4 +4419,85 @@ am_moe_sum_gather :: (item:int,dim:int,n_used:int,out_exp:[]f32,slot_row:[]u32,m
     sout[512]=-1.0f32;
     am_moe_sum_gather(1,512,2,oe[..],sr[..],mw[..],sout[..]); // d_tiles=1 -> item=1 is t=1, c0=0 -> writes sout[512]!
     #assert abs(sout[512]-(0.4f32*oe[1*512+0]+0.6f32*oe[2*512+0]))<0.0001f32;
+}
+
+#forall "am_load_u32x4 copies aligned 4-word groups" idx4:0..<3 {
+    src:[12]u32;dst:[4]u32;
+    for i:0..<12 {src[i]=0x21436587+cast(u32)(i*0x03050709);}
+    am_load_u32x4(src[..],idx4,dst[..]);
+    for k:0..<4 {#assert dst[k]==src[idx4*4+k];}
+}
+
+#test "am_matmul_q4k_bf16 and am_matmul_q6k_bf16 match GGUF superblock decoding" {
+    ub:=[2]u16.[0xabcd,0xef12];
+    #assert am_u16_byte(ub[..],0)==0xcd && am_u16_byte(ub[..],1)==0xab && am_u16_byte(ub[..],2)==0x12 && am_u16_byte(ub[..],3)==0xef;
+    #assert am_matmul_qk_valid(3,256,3,0,0,32,72,216,768,9,2048) && am_matmul_qk_valid(3,512,3,0,0,32,72,432,1536,9,2048);
+    #assert !am_matmul_qk_valid(3,0,3,0,0,32,72,432,1536,9,2048) && !am_matmul_qk_valid(3,255,3,0,0,32,72,432,1536,9,2048);
+    #assert !am_matmul_qk_valid(3,320,3,0,0,32,72,432,1536,9,2048);
+    #assert !am_matmul_qk_valid(3,256,3,-1,0,32,72,216,768,9,2048) && !am_matmul_qk_valid(3,256,3,3,0,32,72,216,768,9,2048);
+    #assert !am_matmul_qk_valid(3,256,3,0,-1,32,72,216,768,9,2048) && !am_matmul_qk_valid(3,256,3,0,3,32,72,216,768,9,2048);
+    #assert !am_matmul_qk_valid(3,256,3,0,0,32,72,216,768,9,2047);
+    #assert !am_matmul_qk_valid(3,256,3,0,0,32,72,215,768,9,2048) && !am_matmul_qk_valid(3,256,3,0,0,32,72,216,767,9,2048) && !am_matmul_qk_valid(3,256,3,0,0,32,72,216,768,8,2048);
+
+    // 3 rows x 512 cols (2 superblocks/row = 6 superblocks total) x 3 tokens.
+    wq4:[432]u16;wq6:[630]u16;xb:[1536]u16;xf:[1536]f32;oq4:[9]f32;oq6:[9]f32;tg:[2048]u16;
+    for b:0..<6 {
+        b4:=b*72;
+        wq4[b4]=ifx b%2==0 then 0x3800 else 0x3c00;     // d = 0.5 or 1.0
+        wq4[b4+1]=ifx b%3==0 then 0x3400 else 0x3800;   // dmin = 0.25 or 0.5
+        for k:0..<6 {wq4[b4+2+k]=cast,trunc(u16)(0xc3a5+b*0x1317+k*0x2529);} // exercises top 2 bits & low 6/4 bits
+        for k:0..<64 {wq4[b4+8+k]=cast,trunc(u16)(0x91e4+b*0x0711+k*0x1533);}
+
+        b6:=b*105;
+        for k:0..<96 {wq6[b6+k]=cast,trunc(u16)(0xa73c+b*0x0b13+k*0x1927);}
+        for k:0..<8 {wq6[b6+96+k]=cast,trunc(u16)(0x817e+b*0x0305+k*0x1107);}
+        if b==0 {wq6[96]=0x807f;} // exact +127 (0x7f) and -128 (0x80) scale boundary
+        wq6[b6+104]=ifx b%2==0 then 0x3400 else 0x3800; // d = 0.25 or 0.5
+    }
+    for i:0..<1536 {
+        v:=0.03125f32*f32((i%19)-9)+0.0625f32;
+        xb[i]=cast(u16)(f32_bits(v)>>16);
+        xf[i]=am_bf16_u16(xb[i]);
+    }
+    for i:0..<9 {oq4[i]=-77.0f32;oq6[i]=-88.0f32;}
+    // Partial tile at r0=1, t0=1 leaves row 0 and token 0 untouched (kills at>=tokens and ar>=rows breaks).
+    am_matmul_q4k_bf16(128,16,32,3,512,3,1,1,wq4[..],xb[..],oq4[..],tg[..]);
+    am_matmul_q6k_bf16(128,16,32,3,512,3,1,1,wq6[..],xb[..],oq6[..],tg[..]);
+    #assert oq4[0]==-77.0f32 && oq4[1]==-77.0f32 && oq4[3]==-77.0f32;
+    #assert oq6[0]==-88.0f32 && oq6[1]==-88.0f32 && oq6[3]==-88.0f32;
+
+    // Full tile from r0=0, t0=0 checked against per-column GGUF reference.
+    am_matmul_q4k_bf16(128,16,32,3,512,3,0,0,wq4[..],xb[..],oq4[..],tg[..]);
+    am_matmul_q6k_bf16(128,16,32,3,512,3,0,0,wq6[..],xb[..],oq6[..],tg[..]);
+    for t:0..<3 {
+        for r:0..<3 {
+            ref4:f64=0;ref6:f64=0;
+            for col:0..<512 {
+                sb:=col/256;j:=col&255;xv:=f64(xf[t*512+col]);
+                // Q4_K reference
+                bb4:=(r*2+sb)*144;
+                g4:=j>>6;rem4:=j&63;hi4:=rem4>>5;l4:=rem4&31;is4:=g4*2+hi4;
+                sc4:=ifx is4<4 then am_u16_byte(wq4[..],bb4+4+is4)&63 else (am_u16_byte(wq4[..],bb4+8+is4)&15)|((am_u16_byte(wq4[..],bb4+is4)>>6)<<4);
+                mn4:=ifx is4<4 then am_u16_byte(wq4[..],bb4+8+is4)&63 else (am_u16_byte(wq4[..],bb4+8+is4)>>4)|((am_u16_byte(wq4[..],bb4+4+is4)>>6)<<4);
+                qb4:=am_u16_byte(wq4[..],bb4+16+g4*32+l4);
+                qv4:=ifx hi4==0 then qb4&15 else qb4>>4;
+                d4:=f64(am_f16(cast(u32)wq4[(r*2+sb)*72]));
+                dm4:=f64(am_f16(cast(u32)wq4[(r*2+sb)*72+1]));
+                ref4+=(d4*f64(sc4)*f64(qv4)-dm4*f64(mn4))*xv;
+
+                // Q6_K reference
+                bb6:=(r*2+sb)*210;
+                h6:=j>>7;rem6:=j&127;qtr6:=rem6>>5;l6:=rem6&31;
+                qlb6:=am_u16_byte(wq6[..],bb6+h6*64+(ifx (qtr6&1)==0 then l6 else l6+32));
+                qln6:=ifx qtr6<2 then qlb6&15 else qlb6>>4;
+                qhn6:=(am_u16_byte(wq6[..],bb6+128+h6*32+l6)>>cast(u32)(qtr6*2))&3;
+                scb6:=am_u16_byte(wq6[..],bb6+192+h6*8+(l6>>4)+qtr6*2);
+                sc6:=ifx scb6>=128 then f64(scb6)-256.0 else f64(scb6);
+                d6:=f64(am_f16(cast(u32)wq6[(r*2+sb)*105+104]));
+                ref6+=d6*sc6*(f64(qln6|(qhn6<<4))-32.0)*xv;
+            }
+            #assert oq4[t*3+r]==f32(ref4);
+            #assert oq6[t*3+r]==f32(ref6);
+        }
+    }
 }
