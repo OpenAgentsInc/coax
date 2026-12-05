@@ -1022,6 +1022,26 @@ COAX_DEV void coax_cu_ldg_u32x4(const uint32_t *src, int64_t idx4, uint32_t *dst
   uint4 v = __ldg(reinterpret_cast<const uint4 *>(src) + idx4);
   dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
 }
+COAX_DEV void coax_cu_ldg_cs_u32x4(const uint32_t *src, int64_t idx4, uint32_t *dst) {
+  uint4 v = __ldcs(reinterpret_cast<const uint4 *>(src) + idx4);
+  dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+}
+COAX_DEV void coax_cu_ldg_last_u32x4(const uint32_t *src, int64_t idx4, uint32_t *dst) {
+  const uint4 *p = reinterpret_cast<const uint4 *>(src) + idx4;
+#if __CUDA_ARCH__ >= 800 && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+  uint32_t x, y, z, w;
+  asm("{\n\t"
+      ".reg .b64 pol;\n\t"
+      "createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n\t"
+      "ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], pol;\n\t"
+      "}"
+      : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "l"(p));
+  dst[0] = x; dst[1] = y; dst[2] = z; dst[3] = w;
+#else
+  uint4 v = __ldg(p);
+  dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+#endif
+}
 )COAXRT";
 
 static const char *CUDA_IV_RUNTIME = R"COAXRT(
@@ -1086,12 +1106,15 @@ struct WarpInfo {
 };
 WarpInfo g_warp;
 static bool is_mma_primitive(const ProcDecl *p) { return p && str_eq(p->name, "cu_mma_bf16_16x8x16"); }
+static bool is_cu_ldg_primitive(const ProcDecl *p) {
+  return p && (str_eq(p->name, "cu_ldg_u32x4") || str_eq(p->name, "cu_ldg_cs_u32x4") || str_eq(p->name, "cu_ldg_last_u32x4"));
+}
 static bool is_cu_primitive(const ProcDecl *p) {
   return p && (is_mma_primitive(p) || str_eq(p->name, "cu_dp4a") || str_eq(p->name, "cu_shfl_xor_f32") || str_eq(p->name, "cu_shfl_xor_s32") ||
-               str_eq(p->name, "cu_f16_to_f32") || str_eq(p->name, "cu_f16_pair_to_f32") || str_eq(p->name, "cu_ldg_u32x4"));
+               str_eq(p->name, "cu_f16_to_f32") || str_eq(p->name, "cu_f16_pair_to_f32") || is_cu_ldg_primitive(p));
 }
 static bool is_vec4_load_primitive(const ProcDecl *p) {
-  return p && (str_eq(p->name, "cu_ldg_u32x4") || str_eq(p->name, "am_load_u32x4"));
+  return is_cu_ldg_primitive(p) || (p && str_eq(p->name, "am_load_u32x4"));
 }
 // Every device primitive: its Coax body is the CPU meaning; the device emitters lower calls to it.
 static bool is_device_primitive(const ProcDecl *p) {
@@ -2185,7 +2208,7 @@ struct Emitter {
   }
   static bool prim_view_arg_readonly(const ProcDecl *p, int32_t k) {
     if (!p) return false;
-    if (str_eq(p->name, "cu_ldg_u32x4") || str_eq(p->name, "am_load_u32x4")) return k == 0;
+    if (is_vec4_load_primitive(p)) return k == 0;
     if (str_eq(p->name, "cu_mma_bf16_16x8x16")) return k == 0 || k == 1;
     if (str_eq(p->name, "am_matmul_bf16") || str_eq(p->name, "am_matmul_bf16_x16") || str_eq(p->name, "am_matmul_iq4") ||
         str_eq(p->name, "am_matmul_iq4_bf16") || str_eq(p->name, "am_matmul_q4k_bf16") || str_eq(p->name, "am_matmul_q6k_bf16") ||
@@ -2886,6 +2909,9 @@ struct Emitter {
           }
           if (is_vec4_load_primitive(e->proc) && e->args.count == 3) {
             const Expr *src_arg = e->args[0], *idx_arg = e->args[1], *dst_arg = e->args[2];
+            const char *fn = opts.metal_compute ? "coax_am_load_u32x4(" :
+                             str_eq(e->proc->name, "cu_ldg_cs_u32x4") ? "coax_cu_ldg_cs_u32x4(" :
+                             str_eq(e->proc->name, "cu_ldg_last_u32x4") ? "coax_cu_ldg_last_u32x4(" : "coax_cu_ldg_u32x4(";
             std::string ro = ro_view_ptr(src_arg);
             bool dst_arr = dst_arg->kind == ExprKind::slice && !dst_arg->rhs && dst_arg->lhs->type->kind == TypeKind::array;
             const Expr *dst_op = dst_arr ? dst_arg->lhs : dst_arg;
@@ -2895,7 +2921,7 @@ struct Emitter {
               std::string src_ptr = !ro.empty() ? ro : "(" + ex(src_arg) + ").data";
               std::string dst_txt = ex(dst_op);
               std::string dst_ptr = dst_arr ? "&((" + dst_txt + ").e[0])" : "(" + dst_txt + ").data";
-              return std::string(opts.metal_compute ? "coax_am_load_u32x4(" : "coax_cu_ldg_u32x4(") + src_ptr + ", " + idx_txt + ", " + dst_ptr + ")";
+              return std::string(fn) + src_ptr + ", " + idx_txt + ", " + dst_ptr + ")";
             }
             bool idx32 = n32 && n32->fits(idx_arg) && src_arg->kind == ExprKind::ident && n32->view_param(src_arg);
             return ordered({{src_arg, false}, {idx_arg, false}, {dst_op, dst_arr && is_place(dst_op)}}, [&](const std::vector<std::string> &t) {
@@ -2903,7 +2929,7 @@ struct Emitter {
               std::string sc = "(" + t[0] + ").count >> 2";
               std::string ix = idx32 ? "(int64_t)coax_index32((uint32_t)(" + t[1] + "), (int32_t)(" + sc + "), " + line + ")" : "coax_index(" + t[1] + ", " + sc + ", " + line + ")";
               std::string dp = dst_arr ? "&((" + t[2] + ").e[0])" : "(&(" + t[2] + ").data[coax_index(3, (" + t[2] + ").count, " + line + ") - 3])";
-              return std::string(opts.metal_compute ? "coax_am_load_u32x4(" : "coax_cu_ldg_u32x4(") + sp + ", " + ix + ", " + dp + ")";
+              return std::string(fn) + sp + ", " + ix + ", " + dp + ")";
             });
           }
         }

@@ -790,7 +790,7 @@ struct ComputeAdmission {
       }
       if (is_device_primitive(e->proc)) {  // a device primitive: its body is its CPU meaning, not device code
         if (!metal && !is_cu_primitive(e->proc)) { refuse(e->loc, 42); return; }
-        if (str_eq(e->proc->name, "cu_ldg_u32x4") || str_eq(e->proc->name, "am_load_u32x4")) {
+        if (is_vec4_load_primitive(e->proc)) {
           const Expr *dst = e->args.count == 3 ? e->args[2] : nullptr;
           if (!dst || (dst->kind == ExprKind::slice && !dst->rhs && dst->lhs->type->kind == TypeKind::array && dst->lhs->type->length < 4)) {
             refuse(e->loc, 27);

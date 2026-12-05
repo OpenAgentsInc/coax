@@ -236,10 +236,13 @@ qk_proj :: (item:int,rows:int,cols:int,tokens:int,wq4:[]u16,wq6:[]u16,x:[]u16,sr
             fa[thread*4+k*2]=q[0];fa[thread*4+k*2+1]=q[1];
             fb[thread*2+k]=q[2];
         }
+        q_cs:[4]u32;q_last:[4]u32;
+        cu_ldg_cs_u32x4(src4,item*256+thread*2,q_cs[..]);
+        cu_ldg_last_u32x4(src4,item*256+thread*2+1,q_last[..]);
         for j:0..<4 {fc[thread*4+j]=0;}
         cu_mma_bf16_16x8x16(fa[..],fb[..],fc[..]);
         cu_f16_pair_to_f32(q[3],lo[..],hi[..]);
-        acc:=cu_dp4a(q[0],q[1],0);
+        acc:=cu_dp4a(q[0],q[1],cast,trunc(s32)(q_cs[0]^q_last[0]));
         v:=fc[thread*4]+cu_shfl_xor_f32(lo[0]+hi[0]+cu_f16_to_f32(q[2])+f32(acc),1);
         out[item*128+thread]+=v;
     }
@@ -252,7 +255,8 @@ qk_proj :: (item:int,rows:int,cols:int,tokens:int,wq4:[]u16,wq6:[]u16,x:[]u16,sr
         self.assertIn('device const uint32_t * __restrict__ coax_ro_l_src4 = l_src4.data;',out)
         self.assertNotIn('coax_ro_l_out',out)
         self.assertIn('typedef struct { int64_t lo, hi; } coax_iv;',out)
-        self.assertIn('coax_am_load_u32x4(coax_ro_l_src4, ',out)
+        self.assertGreaterEqual(out.count('coax_am_load_u32x4(coax_ro_l_src4, '),4)
+        self.assertNotIn('coax_p_cu_ldg_',out)
         qkat=out.rindex('static inline void coax_k_qk_proj_n32(')
         self.assertEqual(out[qkat:out.index('\n}\n',qkat)].count('threadgroup_barrier(mem_flags::mem_threadgroup);'),2)
         if metal_toolchain():

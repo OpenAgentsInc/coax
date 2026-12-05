@@ -85,6 +85,18 @@ cu_ldg_u32x4 :: (src:[]u32,idx4:int,dst:[]u32) #effects(all) {
     dst[0]=v0;dst[1]=v1;dst[2]=v2;dst[3]=v3;
 }
 
+cu_ldg_cs_u32x4 :: (src:[]u32,idx4:int,dst:[]u32) #effects(all) {
+    base:=idx4*4;
+    v0:=src[base];v1:=src[base+1];v2:=src[base+2];v3:=src[base+3];
+    dst[0]=v0;dst[1]=v1;dst[2]=v2;dst[3]=v3;
+}
+
+cu_ldg_last_u32x4 :: (src:[]u32,idx4:int,dst:[]u32) #effects(all) {
+    base:=idx4*4;
+    v0:=src[base];v1:=src[base+1];v2:=src[base+2];v3:=src[base+3];
+    dst[0]=v0;dst[1]=v1;dst[2]=v2;dst[3]=v3;
+}
+
 #test "BF16 halves decode exactly" {
     #assert cu_bf16(0x40003f80,false)==1 && cu_bf16(0x40003f80,true)==2;
     #assert cu_bf16(0xc0400000,true)==-3 && cu_bf16(0x0000bf00,false)==-0.5;
@@ -199,4 +211,14 @@ cu_test_fill :: (a:[]u32,b:[]u32) #effects(all) {
     for i:0..<12 {src[i]=0x10203040+cast(u32)(i*0x01020305);}
     cu_ldg_u32x4(src[..],idx4,dst[..]);
     for k:0..<4 {#assert dst[k]==src[idx4*4+k];}
+}
+#forall "cu_ldg_cs_u32x4 and cu_ldg_last_u32x4 copy the exact aligned 4-word group" idx4:0..<3 {
+    src:[12]u32;dst_cs:[4]u32;dst_last:[4]u32;
+    for i:0..<12 {src[i]=0x20304050+cast(u32)(i*0x03050709);}
+    cu_ldg_cs_u32x4(src[..],idx4,dst_cs[..]);
+    cu_ldg_last_u32x4(src[..],idx4,dst_last[..]);
+    for k:0..<4 {
+        #assert dst_cs[k]==src[idx4*4+k];
+        #assert dst_last[k]==src[idx4*4+k];
+    }
 }

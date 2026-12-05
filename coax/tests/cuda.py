@@ -407,5 +407,50 @@ k :: (item:int,x:[]f32,out:[]f32) #export_c #effects(all) {
         atw=rw.stdout.index('static __device__ void coax_k_k_n32(int64_t l_item, coax_v_f32 l_x, coax_v_f32 l_out, coax_a128_f32 &coax_tg_l_sh) {')
         bodyw=rw.stdout[atw:rw.stdout.index('\n}\n',atw)]
         self.assertEqual(bodyw.count('__syncthreads();'),5)
+    def test_l2_cache_hint_loads_cs_and_last(self):
+        src='#load "'+MMA+'";\n'+'''
+l2_k :: (item:int,cols4:int,w_stream:[]u32,w_res:[]u32,out:[]u32) #export_c #effects(all) {
+    acc:u32=0;
+    q_cs:[4]u32;q_last:[4]u32;
+    for k:0..<cols4 {
+        cu_ldg_cs_u32x4(w_stream,item*cols4+k,q_cs[..]);
+        cu_ldg_last_u32x4(w_res,item*cols4+k,q_last[..]);
+        acc=add_wrap(acc,add_wrap(q_cs[0],q_last[3]));
+    }
+    out[item]=acc;
+}
+#test "l2_k matches CPU semantics" {
+    ws:[8]u32;wr:[8]u32;out:[1]u32;
+    for i:0..<8 {ws[i]=cast(u32)(10+i);wr[i]=cast(u32)(100+i);}
+    l2_k(0,2,ws[..],wr[..],out[..]);
+    #assert out[0]==(10+103)+(14+107);
+}
+'''
+        r=self.run_cuda(src,'--release');self.assertEqual(r.returncode,0,r.stderr)
+        out=r.stdout
+        self.assertIn('uint4 v = __ldcs(reinterpret_cast<const uint4 *>(src) + idx4);',out)
+        self.assertIn('createpolicy.fractional.L2::evict_last.b64 pol, 1.0;',out)
+        self.assertIn('ld.global.nc.L2::cache_hint.v4.u32',out)
+        self.assertNotIn('coax_p_cu_ldg_',out)
+        at=out.rindex('static __device__ void coax_k_l2_k_n32(')
+        n32=out[at:out.index('\n}\n',at)]
+        self.assertIn('const uint32_t * __restrict__ coax_ro_l_w_stream = l_w_stream.data;',n32)
+        self.assertIn('const uint32_t * __restrict__ coax_ro_l_w_res = l_w_res.data;',n32)
+        self.assertNotIn('coax_ro_l_out',n32)
+        fast_at=n32.index('if (coax_ok')
+        fast=n32[fast_at:n32.index('\n    else\n',fast_at)]
+        slow=n32[n32.index('\n    else\n',fast_at):]
+        self.assertIn('coax_cu_ldg_cs_u32x4(coax_ro_l_w_stream, ',fast)
+        self.assertIn('coax_cu_ldg_last_u32x4(coax_ro_l_w_res, ',fast)
+        self.assertNotIn('coax_index',fast)
+        self.assertIn('coax_index32(',slow)
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'l2.coax';p.write_text(src)
+            self.assertEqual(subprocess.run([str(COMPILER),'test',str(p)],capture_output=True,text=True).returncode,0)
+        for fn in ('cu_ldg_cs_u32x4','cu_ldg_last_u32x4'):
+            bad='#load "'+MMA+'";\nk :: (item:int,src:[]u32,out:[]u32) #export_c #effects(all) {q:[3]u32;'+fn+'(src,item,q[..]);out[item]=q[0];}'
+            rb=self.run_cuda(bad)
+            self.assertNotEqual(rb.returncode,0)
+            self.assertIn('a device primitive with the wrong arguments is outside the CUDA compute subset',rb.stderr)
 
 if __name__=='__main__':unittest.main()
