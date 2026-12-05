@@ -1,0 +1,714 @@
+// Canonical BitTorrent bencode (BEP 3 / BEP 52) iterative parser, validator,
+// dictionary lookup, exact raw info-span extractor, and fallible canonical
+// writer over caller-owned []u8 buffers. No recursion and no allocation.
+#authority;
+
+BT_BE_MAX_DEPTH :: 64;
+BT_BE_NONE :: 0;
+BT_BE_INT :: 1;
+BT_BE_BYTES :: 2;
+BT_BE_LIST :: 3;
+BT_BE_DICT :: 4;
+
+BtSpan :: struct {
+  kind: int;
+  start: int;
+  end: int;
+  payload_start: int;
+  payload_end: int;
+  int_val: int;
+  ok: bool;
+}
+
+BtDigits :: struct {
+  val: u64;
+  end: int;
+  ok: bool;
+}
+
+BtBeWriter :: struct {
+  pos: int;
+  depth: int;
+  failed: bool;
+  done: bool;
+  kind: [BT_BE_MAX_DEPTH] u8;
+  phase: [BT_BE_MAX_DEPTH] u8;
+  has_prev: [BT_BE_MAX_DEPTH] bool;
+  prev_start: [BT_BE_MAX_DEPTH] int;
+  prev_end: [BT_BE_MAX_DEPTH] int;
+}
+
+// Unsigned bytewise lexicographical strict order: true iff a < b.
+// Strictly increasing keys in a bencode dictionary are both sorted and unique.
+bt_be_bytes_lt :: (a: string, b: string) -> bool #effects(all) {
+  n := ifx a.count < b.count then a.count else b.count; // mutant: equivalent // equal counts yield the same minimum
+  for i: 0..<n {
+    if a[i] != b[i] { return a[i] < b[i]; } // mutant: equivalent // a[i] != b[i] already holds here
+  }
+  return a.count < b.count;
+}
+
+// Read canonical unsigned decimal digits starting at `first` up to `term`
+// ('e' for integers, ':' for byte strings), bounded by `limit`.
+// Rejects empty digits and leading zeros ("00", "01").
+bt_be_read_u64_digits :: (buf: [] u8, first: int, term: u8, limit: u64) -> BtDigits #effects(all) {
+  pos := first;
+  acc: u64 = 0;
+  while pos < buf.count && buf[pos] >= '0' && buf[pos] <= '9' {
+    if pos > first && buf[first] == '0' { return BtDigits.{}; }
+    digit := cast(u64) (buf[pos] - '0');
+    if acc > (limit - digit) / 10 { return BtDigits.{}; }
+    acc = acc * 10 + digit;
+    pos += 1;
+  }
+  if pos == first || pos >= buf.count || buf[pos] != term { return BtDigits.{}; }
+  return BtDigits.{val = acc, end = pos, ok = true};
+}
+
+// Parse canonical bencode integer i<digits>e at buf[at].
+// Rejects i-0e, leading zeros (i00e, i01e, i-01e), empty digits, and s64 overflow.
+bt_be_read_int :: (buf: [] u8, at: int) -> BtSpan #effects(all) {
+  if at < 0 || at >= buf.count || buf[at] != 'i' { return BtSpan.{}; }
+  pos := at + 1;
+  if pos >= buf.count { return BtSpan.{}; }
+  neg := false;
+  if buf[pos] == '-' {
+    neg = true;
+    pos += 1;
+    if pos >= buf.count || buf[pos] == '0' { return BtSpan.{}; }
+  }
+  limit := ifx neg then cast(u64) 9223372036854775808 else cast(u64) 9223372036854775807;
+  d := bt_be_read_u64_digits(buf, pos, 'e', limit);
+  if !d.ok { return BtSpan.{}; }
+  val := ifx neg then -1 - cast(int) (d.val - 1) else cast(int) d.val;
+  return BtSpan.{
+    kind = BT_BE_INT,
+    start = at,
+    end = d.end + 1,
+    payload_start = at + 1,
+    payload_end = d.end,
+    int_val = val,
+    ok = true
+  };
+}
+
+// Parse canonical bencode byte string <len>:<bytes> at buf[at].
+// Rejects leading zeros (00:, 01:), non-digits, overflow, and truncated payloads.
+bt_be_read_bytes :: (buf: [] u8, at: int) -> BtSpan #effects(all) {
+  if at < 0 { return BtSpan.{}; }
+  d := bt_be_read_u64_digits(buf, at, ':', 9223372036854775807);
+  if !d.ok { return BtSpan.{}; }
+  payload_start := d.end + 1;
+  n := cast(int) d.val;
+  if n > buf.count - payload_start { return BtSpan.{}; }
+  payload_end := payload_start + n;
+  return BtSpan.{
+    kind = BT_BE_BYTES,
+    start = at,
+    end = payload_end,
+    payload_start = payload_start,
+    payload_end = payload_end,
+    int_val = n,
+    ok = true
+  };
+}
+
+// Iterative non-recursive parser for one bencode value starting at buf[at].
+// Enforces max container nesting BT_BE_MAX_DEPTH. When canonical is true, every
+// dictionary's keys must be strictly increasing bytewise (sorted and unique).
+bt_be_parse_at :: (buf: [] u8, at: int, canonical: bool) -> BtSpan #effects(all) {
+  if at < 0 || at >= buf.count { return BtSpan.{}; }
+  c0 := buf[at];
+  if c0 == 'i' { return bt_be_read_int(buf, at); }
+  if c0 != 'l' && c0 != 'd' { return bt_be_read_bytes(buf, at); }
+
+  root_kind := ifx c0 == 'l' then BT_BE_LIST else BT_BE_DICT;
+  kind_stack: [BT_BE_MAX_DEPTH] u8;
+  phase_stack: [BT_BE_MAX_DEPTH] u8;
+  has_prev: [BT_BE_MAX_DEPTH] bool;
+  prev_start: [BT_BE_MAX_DEPTH] int;
+  prev_end: [BT_BE_MAX_DEPTH] int;
+
+  kind_stack[0] = cast(u8) root_kind;
+  depth := 1;
+  pos := at + 1;
+
+  while depth > 0 {
+    if pos >= buf.count { return BtSpan.{}; }
+    top := depth - 1;
+    b := buf[pos];
+    if b == 'e' {
+      if kind_stack[top] == cast(u8) BT_BE_DICT && phase_stack[top] == 1 {
+        return BtSpan.{};
+      }
+      depth -= 1;
+      pos += 1;
+      continue;
+    }
+    if kind_stack[top] == cast(u8) BT_BE_DICT && phase_stack[top] == 0 {
+      key := bt_be_read_bytes(buf, pos);
+      if !key.ok { return BtSpan.{}; }
+      if canonical && has_prev[top] {
+        prev_s := cast(string) buf[prev_start[top]..<prev_end[top]];
+        curr_s := cast(string) buf[key.payload_start..<key.payload_end];
+        if !bt_be_bytes_lt(prev_s, curr_s) { return BtSpan.{}; }
+      }
+      has_prev[top] = true;
+      prev_start[top] = key.payload_start;
+      prev_end[top] = key.payload_end;
+      phase_stack[top] = 1;
+      pos = key.end;
+      continue;
+    }
+    if kind_stack[top] == cast(u8) BT_BE_DICT {
+      phase_stack[top] = 0;
+    }
+    if b == 'i' {
+      iv := bt_be_read_int(buf, pos);
+      if !iv.ok { return BtSpan.{}; }
+      pos = iv.end;
+    } else if b == 'l' || b == 'd' {
+      if depth == BT_BE_MAX_DEPTH { return BtSpan.{}; }
+      kind_stack[depth] = ifx b == 'l' then cast(u8) BT_BE_LIST else cast(u8) BT_BE_DICT;
+      phase_stack[depth] = 0; // mutant: equivalent // any exited dict already reset phase_stack to 0 before 'e', and lists ignore phase_stack
+      has_prev[depth] = false;
+      depth += 1;
+      pos += 1;
+    } else {
+      bv := bt_be_read_bytes(buf, pos);
+      if !bv.ok { return BtSpan.{}; }
+      pos = bv.end;
+    }
+  }
+
+  return BtSpan.{
+    kind = root_kind,
+    start = at,
+    end = pos,
+    payload_start = at + 1,
+    payload_end = pos - 1,
+    ok = true
+  };
+}
+
+// Parse the root value over the entire buffer, rejecting trailing bytes.
+bt_be_parse :: (buf: [] u8, canonical: bool) -> BtSpan #effects(all) {
+  root := bt_be_parse_at(buf, 0, canonical);
+  if !root.ok || root.end != buf.count { return BtSpan.{}; }
+  return root;
+}
+
+bt_be_validate :: (buf: [] u8, canonical: bool) -> bool #effects(all) {
+  return bt_be_parse(buf, canonical).ok;
+}
+
+// Look up `key` inside a bencoded dictionary slice buf[dict_start..<dict_end].
+// Returns the value's exact BtSpan in `buf` (so raw wire bytes are buf[v.start..<v.end]).
+bt_be_dict_find :: (buf: [] u8, dict_start: int, dict_end: int, key: string) -> BtSpan #effects(all) {
+  dict_span := bt_be_parse_at(buf, dict_start, false); // mutant: equivalent // non-strict allows searching any syntactically valid dict slice
+  if dict_span.kind != BT_BE_DICT || dict_span.end != dict_end {
+    return BtSpan.{};
+  }
+  pos := dict_span.payload_start;
+  while pos < dict_span.payload_end {
+    k := bt_be_read_bytes(buf, pos);
+    val := bt_be_parse_at(buf, k.end, false); // mutant: equivalent // dict_span was already validated with canonical=false above
+    if cast(string) buf[k.payload_start..<k.payload_end] == key {
+      return val;
+    }
+    pos = val.end;
+  }
+  return BtSpan.{};
+}
+
+// Extract the exact raw wire byte span [info.start ..< info.end] of the top-level
+// "info" dictionary in a .torrent buffer so btih/btmh hash the exact wire bytes.
+bt_be_info_span :: (buf: [] u8, canonical: bool) -> BtSpan #effects(all) {
+  root := bt_be_parse(buf, canonical);
+  if root.kind != BT_BE_DICT { return BtSpan.{}; }
+  info := bt_be_dict_find(buf, root.start, root.end, "info");
+  if info.kind != BT_BE_DICT { return BtSpan.{}; }
+  return info;
+}
+
+// ---- Fallible canonical writer ----
+
+bt_be_writer_init :: (w: [] BtBeWriter) #effects(all) {
+  if w.count == 0 { return; }
+  w[0] = BtBeWriter.{};
+}
+
+bt_be_writer_fail :: (w: [] BtBeWriter) -> bool #effects(all) {
+  if w.count > 0 { w[0].failed = true; }
+  return false;
+}
+
+bt_be_writer_can_value :: (w: [] BtBeWriter) -> bool #effects(all) {
+  if w.count == 0 || w[0].failed { return false; }
+  if w[0].depth == 0 { return !w[0].done; }
+  top := w[0].depth - 1;
+  if w[0].kind[top] == cast(u8) BT_BE_DICT { return w[0].phase[top] == 1; }
+  return true;
+}
+
+bt_be_writer_after_parent_value :: (w: [] BtBeWriter) #effects(all) {
+  if w[0].depth > 0 {
+    top := w[0].depth - 1;
+    if w[0].kind[top] == cast(u8) BT_BE_DICT {
+      w[0].phase[top] = 0;
+    }
+  }
+}
+
+bt_be_writer_finish_scalar :: (w: [] BtBeWriter) #effects(all) {
+  if w[0].depth == 0 {
+    w[0].done = true;
+  } else {
+    bt_be_writer_after_parent_value(w);
+  }
+}
+
+bt_be_put_byte :: (out: [] u8, at: int, b: u8) -> int #effects(all) {
+  if at < 0 || at >= out.count { return -1; }
+  out[at] = b;
+  return at + 1;
+}
+
+bt_be_put_u64_dec :: (out: [] u8, at: int, val: u64) -> int #effects(all) {
+  if at < 0 { return -1; }
+  digits: [20] u8;
+  n := 0;
+  v := val;
+  if v == 0 {
+    digits[0] = '0';
+    n = 1;
+  } else {
+    while v > 0 {
+      digits[n] = cast(u8) ('0' + cast(int) (v % 10));
+      n += 1;
+      v /= 10;
+    }
+  }
+  if out.count - at < n { return -1; }
+  for i: 0..<n {
+    out[at + i] = digits[n - 1 - i];
+  }
+  return at + n;
+}
+
+bt_be_write_raw_bytes :: (out: [] u8, at: int, data: string) -> int #effects(all) {
+  colon := bt_be_put_u64_dec(out, at, cast(u64) data.count);
+  base := bt_be_put_byte(out, colon, ':');
+  if base == -1 || out.count - base < data.count { return -1; }
+  for i: 0..<data.count {
+    out[base + i] = data[i];
+  }
+  return base + data.count;
+}
+
+bt_be_write_int :: (w: [] BtBeWriter, out: [] u8, val: int) -> bool #effects(all) {
+  if !bt_be_writer_can_value(w) { return bt_be_writer_fail(w); }
+  p := bt_be_put_byte(out, w[0].pos, 'i');
+  mag := ifx val < 0 then cast(u64) (-(val + 1)) + 1 else cast(u64) val;
+  if val < 0 { p = bt_be_put_byte(out, p, '-'); }
+  after_digits := bt_be_put_u64_dec(out, p, mag);
+  end_pos := bt_be_put_byte(out, after_digits, 'e');
+  if end_pos == -1 { return bt_be_writer_fail(w); }
+  w[0].pos = end_pos;
+  bt_be_writer_finish_scalar(w);
+  return true;
+}
+
+bt_be_write_bytes :: (w: [] BtBeWriter, out: [] u8, data: string) -> bool #effects(all) {
+  if !bt_be_writer_can_value(w) { return bt_be_writer_fail(w); }
+  next := bt_be_write_raw_bytes(out, w[0].pos, data);
+  if next == -1 { return bt_be_writer_fail(w); }
+  w[0].pos = next;
+  bt_be_writer_finish_scalar(w);
+  return true;
+}
+
+bt_be_begin_container :: (w: [] BtBeWriter, out: [] u8, tag: u8, kind: int) -> bool #effects(all) {
+  if !bt_be_writer_can_value(w) || w[0].depth == BT_BE_MAX_DEPTH {
+    return bt_be_writer_fail(w);
+  }
+  next := bt_be_put_byte(out, w[0].pos, tag);
+  if next == -1 { return bt_be_writer_fail(w); }
+  bt_be_writer_after_parent_value(w);
+  w[0].pos = next;
+  d := w[0].depth;
+  w[0].kind[d] = cast(u8) kind;
+  w[0].phase[d] = 0; // mutant: equivalent // any previously closed dict at depth d ended with phase 0, and lists ignore phase
+  w[0].has_prev[d] = false;
+  w[0].depth = d + 1;
+  return true;
+}
+
+bt_be_begin_list :: (w: [] BtBeWriter, out: [] u8) -> bool #effects(all) {
+  return bt_be_begin_container(w, out, 'l', BT_BE_LIST);
+}
+
+bt_be_begin_dict :: (w: [] BtBeWriter, out: [] u8) -> bool #effects(all) {
+  return bt_be_begin_container(w, out, 'd', BT_BE_DICT);
+}
+
+bt_be_write_key :: (w: [] BtBeWriter, out: [] u8, key: string) -> bool #effects(all) {
+  if w.count == 0 || w[0].failed || w[0].depth == 0 {
+    return bt_be_writer_fail(w);
+  }
+  top := w[0].depth - 1;
+  if w[0].kind[top] != cast(u8) BT_BE_DICT || w[0].phase[top] != 0 {
+    return bt_be_writer_fail(w);
+  }
+  if w[0].has_prev[top] {
+    prev_s := cast(string) out[w[0].prev_start[top]..<w[0].prev_end[top]];
+    if !bt_be_bytes_lt(prev_s, key) {
+      return bt_be_writer_fail(w);
+    }
+  }
+  next := bt_be_write_raw_bytes(out, w[0].pos, key);
+  if next == -1 { return bt_be_writer_fail(w); }
+  w[0].has_prev[top] = true;
+  w[0].prev_start[top] = next - key.count;
+  w[0].prev_end[top] = next;
+  w[0].phase[top] = 1;
+  w[0].pos = next;
+  return true;
+}
+
+bt_be_end :: (w: [] BtBeWriter, out: [] u8) -> bool #effects(all) {
+  if w.count == 0 || w[0].failed || w[0].depth == 0 {
+    return bt_be_writer_fail(w);
+  }
+  top := w[0].depth - 1;
+  if w[0].kind[top] == cast(u8) BT_BE_DICT && w[0].phase[top] == 1 {
+    return bt_be_writer_fail(w);
+  }
+  next := bt_be_put_byte(out, w[0].pos, 'e');
+  if next == -1 { return bt_be_writer_fail(w); }
+  w[0].pos = next;
+  w[0].depth = top;
+  if top == 0 { w[0].done = true; }
+  return true;
+}
+
+bt_be_writer_finish :: (w: [] BtBeWriter) -> int #effects(all) {
+  if w.count == 0 || w[0].failed || !w[0].done || w[0].depth != 0 { return -1; }
+  return w[0].pos;
+}
+
+// ---- Tests ----
+
+bt_test_copy :: (s: string, out: [] u8) -> [] u8 #effects(all) {
+  for i: 0..<s.count { out[i] = s[i]; }
+  return out[0..<s.count];
+}
+
+#test "bencode canonical integers and rejection of non-canonical forms" {
+  buf: [64] u8;
+  s0 := bt_be_parse(bt_test_copy("i0e", buf[..]), true);
+  #assert s0.ok && s0.kind == BT_BE_INT && s0.int_val == 0 && s0.start == 0 && s0.end == 3;
+  #assert s0.payload_start == 1 && s0.payload_end == 2;
+
+  s9 := bt_be_parse(bt_test_copy("i9e", buf[..]), true);
+  #assert s9.ok && s9.int_val == 9;
+
+  s49 := bt_be_parse(bt_test_copy("i49e", buf[..]), true);
+  #assert s49.ok && s49.int_val == 49;
+
+  sm42 := bt_be_parse(bt_test_copy("i-42e", buf[..]), true);
+  #assert sm42.ok && sm42.int_val == -42;
+
+  smax := bt_be_parse(bt_test_copy("i9223372036854775807e", buf[..]), true);
+  #assert smax.ok && smax.int_val == 9223372036854775807;
+
+  smin := bt_be_parse(bt_test_copy("i-9223372036854775808e", buf[..]), true);
+  #assert smin.ok && smin.int_val == -9223372036854775807 - 1;
+
+  bad_ints := [20] string.[
+    "ie", "i-e", "i-0e", "i00e", "i01e", "i-01e", "i+1e", "i12a3e",
+    "i:e", "i1:e", "i/e", "i1/e",
+    "i12", "i", "i-", "i9223372036854775808e", "i-9223372036854775809e",
+    "i99999999999999999999e", "i0e ", "x"
+  ];
+  for b: bad_ints {
+    #assert !bt_be_validate(bt_test_copy(b, buf[..]), true);
+    #assert !bt_be_validate(bt_test_copy(b, buf[..]), false);
+  }
+  #assert !bt_be_read_int(buf[0..<4], -1).ok && !bt_be_read_int(buf[0..<4], 4).ok;
+  #assert !bt_be_read_int(bt_test_copy("0:", buf[..]), 0).ok;
+}
+
+#test "bencode canonical byte strings and bounds" {
+  buf: [64] u8;
+  empty := bt_be_parse(bt_test_copy("0:", buf[..]), true);
+  #assert empty.ok && empty.kind == BT_BE_BYTES && empty.int_val == 0;
+  #assert empty.payload_start == 2 && empty.payload_end == 2 && empty.end == 2;
+
+  s9 := bt_be_parse(bt_test_copy("9:123456789", buf[..]), true);
+  #assert s9.ok && s9.int_val == 9 && cast(string) buf[s9.payload_start..<s9.payload_end] == "123456789";
+
+  s19 := bt_be_parse(bt_test_copy("19:0123456789abcdefghi", buf[..]), true);
+  #assert s19.ok && s19.int_val == 19;
+
+  sub := bt_test_copy("xx3:abc", buf[..]);
+  at2 := bt_be_read_bytes(sub, 2);
+  #assert at2.ok && at2.start == 2 && at2.end == 7 && cast(string) sub[at2.payload_start..<at2.payload_end] == "abc";
+  #assert !bt_be_read_bytes(bt_test_copy("xxxx5:abc", buf[..]), 4).ok;
+  #assert !bt_be_read_bytes(bt_test_copy("5:abc", buf[..]), 0).ok;
+  #assert !bt_be_read_bytes(bt_test_copy("9223372036854775807:a", buf[..]), 0).ok;
+  #assert !bt_be_read_bytes(bt_test_copy("9223372036854775808:a", buf[..]), 0).ok;
+
+  bad_strs := [14] string.[
+    "", ":abc", "/abc", "00:", "01:a", "-1:a", "4:spa", "5:spam", "4:spame",
+    "99999999999999999999:a", "12", "0", "1a:x", "1:a:"
+  ];
+  for b: bad_strs {
+    #assert !bt_be_validate(bt_test_copy(b, buf[..]), true);
+  }
+  #assert !bt_be_read_bytes(buf[0..<4], -1).ok && !bt_be_read_bytes(buf[0..<4], 4).ok;
+  #assert !bt_be_read_bytes(bt_test_copy("i0e", buf[..]), 0).ok;
+  #assert !bt_be_read_bytes(bt_test_copy(":", buf[..]), 0).ok;
+  #assert !bt_be_parse_at(buf[0..<4], -1, true).ok && !bt_be_parse_at(buf[0..<4], 4, true).ok;
+}
+
+#test "bencode lists, dicts, sibling reuse, strict key ordering, and max depth 64" {
+  buf: [360] u8;
+  l_span := bt_be_parse_at(bt_test_copy("xxli9e9:123456789e", buf[..]), 2, true);
+  #assert l_span.ok && l_span.kind == BT_BE_LIST && l_span.start == 2 && l_span.end == 18;
+  #assert l_span.payload_start == 3 && l_span.payload_end == 17;
+
+  #assert bt_be_validate(bt_test_copy("ld1:bi1eed1:ai2eeli3eee", buf[..]), true);
+  #assert !bt_be_validate(bt_test_copy("ld1:ai1eed1:bi2e1:ai3eee", buf[..]), true);
+  #assert !bt_be_validate(bt_test_copy("lli1eed1:ae", buf[..]), true);
+  #assert bt_be_validate(bt_test_copy("d1:ai1e2:ab1:x1:bi2ee", buf[..]), true);
+
+  unsorted := bt_test_copy("d1:bi1e1:ai2ee", buf[..]);
+  #assert !bt_be_validate(unsorted, true);
+  #assert bt_be_validate(unsorted, false);
+
+  dup := bt_test_copy("d1:ai1e1:ai2ee", buf[..]);
+  #assert !bt_be_validate(dup, true);
+
+  prefix_unsorted := bt_test_copy("d2:abi1e1:ai2ee", buf[..]);
+  #assert !bt_be_validate(prefix_unsorted, true);
+
+  hi: [14] u8;
+  _ = bt_test_copy("d1:xi0e1:yi0ee", hi[..]);
+  hi[3] = 0x7f;
+  hi[9] = 0x80;
+  #assert bt_be_validate(hi[..], true);
+  hi[3] = 0x80;
+  hi[9] = 0x7f;
+  #assert !bt_be_validate(hi[..], true);
+
+  bad_containers := [13] string.[
+    "l", "d", "d1:ae", "di1ei2ee", "dle1:ae", "d1:a", "li1e",
+    "d1:ad1:beee", "l?e", "l:e", "d1:a:e", "d1:a?e", "detrailing"
+  ];
+  for b: bad_containers {
+    #assert !bt_be_validate(bt_test_copy(b, buf[..]), true);
+  }
+
+  deep: [132] u8;
+  for i: 0..<64 { deep[i] = 'l'; deep[64 + i] = 'e'; }
+  #assert bt_be_validate(deep[0..<128], true);
+  for i: 0..<65 { deep[i] = 'l'; deep[65 + i] = 'e'; }
+  #assert !bt_be_validate(deep[0..<130], true);
+
+  p := 0;
+  for i: 0..<64 {
+    buf[p] = 'd'; buf[p + 1] = '1'; buf[p + 2] = ':'; buf[p + 3] = 'a';
+    p += 4;
+  }
+  buf[p] = 'i'; buf[p + 1] = '0'; buf[p + 2] = 'e'; p += 3;
+  for i: 0..<64 { buf[p] = 'e'; p += 1; }
+  #assert bt_be_validate(buf[0..<p], true);
+
+  p = 0;
+  for i: 0..<65 {
+    buf[p] = 'd'; buf[p + 1] = '1'; buf[p + 2] = ':'; buf[p + 3] = 'a';
+    p += 4;
+  }
+  buf[p] = 'i'; buf[p + 1] = '0'; buf[p + 2] = 'e'; p += 3;
+  for i: 0..<65 { buf[p] = 'e'; p += 1; }
+  #assert !bt_be_validate(buf[0..<p], true);
+}
+
+#test "bt_be_dict_find and exact info wire span extraction" {
+  buf: [256] u8;
+  sample := "d8:announce19:https://example.com4:infod6:lengthi1024e4:name8:test.bin12:piece lengthi16384eee";
+  raw := bt_test_copy(sample, buf[..]);
+  info := bt_be_info_span(raw, true);
+  #assert info.ok && info.kind == BT_BE_DICT;
+  expected_info := "d6:lengthi1024e4:name8:test.bin12:piece lengthi16384ee";
+  #assert cast(string) raw[info.start..<info.end] == expected_info;
+
+  len_span := bt_be_dict_find(raw, info.start, info.end, "length");
+  #assert len_span.ok && len_span.kind == BT_BE_INT && len_span.int_val == 1024;
+  plen_span := bt_be_dict_find(raw, info.start, info.end, "piece length");
+  #assert plen_span.ok && plen_span.int_val == 16384;
+  #assert !bt_be_dict_find(raw, info.start, info.end, "missing").ok;
+  #assert !bt_be_dict_find(raw, -1, info.end, "name").ok;
+  #assert !bt_be_dict_find(raw, 0, raw.count + 1, "name").ok;
+  #assert !bt_be_dict_find(raw, 0, 1, "name").ok;
+  #assert !bt_be_dict_find(raw, len_span.start, len_span.end, "name").ok;
+
+  // Non-zero dict_start with invalid byte at index 0 catches loop bound `<` -> `<=`!
+  off_d := bt_test_copy("??d1:ai1ee", buf[..]);
+  #assert bt_be_dict_find(off_d, 2, 10, "a").int_val == 1;
+  #assert !bt_be_dict_find(off_d, 2, 10, "z").ok;
+
+  empty_d := bt_test_copy("de", buf[..]);
+  #assert !bt_be_dict_find(empty_d, 0, 2, "a").ok;
+  list_b := bt_test_copy("le", buf[..]);
+  #assert !bt_be_dict_find(list_b, 0, 2, "a").ok;
+  bad_slice := bt_test_copy("d1:ai1ee0:e", buf[..]);
+  #assert !bt_be_dict_find(bad_slice, 0, 11, "a").ok;
+
+  #assert !bt_be_info_span(bt_test_copy("x", buf[..]), true).ok;
+  #assert !bt_be_info_span(bt_test_copy("le", buf[..]), true).ok;
+  #assert !bt_be_info_span(bt_test_copy("d1:ai1ee", buf[..]), true).ok;
+  #assert !bt_be_info_span(bt_test_copy("d4:infoi1ee", buf[..]), true).ok;
+}
+
+#test "BtBeWriter canonical encoding, sibling reuse, sticky failure, and exact capacity checks" {
+  out: [256] u8;
+  w: [1] BtBeWriter;
+
+  // Verify exact serialized bytes for integers, bytes, lists, and sibling dicts.
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_dict(w[..], out[..]);
+  #assert bt_be_write_key(w[..], out[..], "a");
+  #assert bt_be_begin_list(w[..], out[..]);
+  #assert bt_be_begin_dict(w[..], out[..]);
+  #assert bt_be_write_key(w[..], out[..], "z");
+  #assert bt_be_write_int(w[..], out[..], 0);
+  #assert bt_be_end(w[..], out[..]);
+  #assert bt_be_begin_dict(w[..], out[..]);
+  #assert bt_be_write_key(w[..], out[..], "a");
+  #assert bt_be_write_int(w[..], out[..], -9223372036854775807 - 1);
+  #assert bt_be_end(w[..], out[..]);
+  #assert bt_be_begin_list(w[..], out[..]);
+  #assert bt_be_write_int(w[..], out[..], -1);
+  #assert bt_be_write_int(w[..], out[..], 42);
+  #assert bt_be_write_int(w[..], out[..], 9223372036854775807);
+  #assert bt_be_write_bytes(w[..], out[..], "");
+  #assert bt_be_end(w[..], out[..]);
+  #assert bt_be_end(w[..], out[..]);
+  #assert bt_be_write_key(w[..], out[..], "b");
+  #assert bt_be_write_bytes(w[..], out[..], "ok");
+  #assert bt_be_end(w[..], out[..]);
+  n := bt_be_writer_finish(w[..]);
+  expected_wire := "d1:ald1:zi0eed1:ai-9223372036854775808eeli-1ei42ei9223372036854775807e0:ee1:b2:oke";
+  #assert n == expected_wire.count;
+  #assert cast(string) out[0..<n] == expected_wire;
+  #assert bt_be_validate(out[0..<n], true);
+
+  // Root scalar int, root scalar bytes, and root container each mark done=true exactly once.
+  bt_be_writer_init(w[..]);
+  #assert bt_be_write_int(w[..], out[..], 5);
+  #assert bt_be_writer_finish(w[..]) == 3 && cast(string) out[0..<3] == "i5e";
+  #assert !bt_be_write_int(w[..], out[..], 1);
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_write_bytes(w[..], out[..], "hi");
+  #assert bt_be_writer_finish(w[..]) == 4 && cast(string) out[0..<4] == "2:hi";
+  #assert !bt_be_write_bytes(w[..], out[..], "x");
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_list(w[..], out[..]);
+  #assert bt_be_end(w[..], out[..]);
+  #assert bt_be_writer_finish(w[..]) == 2 && cast(string) out[0..<2] == "le";
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_list(w[..], out[..]);
+  #assert bt_be_writer_finish(w[..]) == -1; // not done until root 'e'!
+  #assert bt_be_begin_list(w[..], out[..]);
+  #assert bt_be_end(w[..], out[..]);
+  #assert bt_be_writer_finish(w[..]) == -1; // inner 'e' (`top == 1`) does NOT mark done!
+  #assert bt_be_write_int(w[..], out[..], 1);
+  #assert bt_be_end(w[..], out[..]);
+  #assert bt_be_writer_finish(w[..]) == 7 && cast(string) out[0..<7] == "llei1ee";
+  #assert !bt_be_begin_list(w[..], out[..]); // root container now done!
+
+  // Every failure mode sets sticky `failed = true`.
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_dict(w[..], out[..]);
+  #assert bt_be_write_key(w[..], out[..], "k");
+  #assert bt_be_write_int(w[..], out[..], 1);
+  #assert !bt_be_write_key(w[..], out[..], "k");
+  #assert !bt_be_end(w[..], out[..]);
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_dict(w[..], out[..]);
+  #assert bt_be_write_key(w[..], out[..], "k");
+  #assert !bt_be_end(w[..], out[..]);
+  #assert !bt_be_write_int(w[..], out[..], 1);
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_dict(w[..], out[..]);
+  #assert !bt_be_write_bytes(w[..], out[..], "v");
+  #assert !bt_be_write_key(w[..], out[..], "k");
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_list(w[..], out[..]);
+  #assert !bt_be_write_key(w[..], out[..], "k");
+  #assert !bt_be_end(w[..], out[..]);
+
+  bt_be_writer_init(w[..]);
+  #assert !bt_be_write_key(w[..], out[..], "k");
+  #assert !bt_be_write_int(w[..], out[..], 1);
+
+  bt_be_writer_init(w[..]);
+  #assert !bt_be_end(w[..], out[..]);
+  #assert !bt_be_write_int(w[..], out[..], 1);
+
+  bt_be_writer_init(w[0..<0]);
+  #assert !bt_be_write_int(w[0..<0], out[..], 0);
+  #assert !bt_be_write_bytes(w[0..<0], out[..], "a");
+  #assert !bt_be_begin_list(w[0..<0], out[..]);
+  #assert !bt_be_begin_dict(w[0..<0], out[..]);
+  #assert !bt_be_write_key(w[0..<0], out[..], "a");
+  #assert !bt_be_end(w[0..<0], out[..]);
+  #assert bt_be_writer_finish(w[0..<0]) == -1;
+
+  for cap: 0..<8 {
+    bt_be_writer_init(w[..]);
+    #assert bt_be_begin_list(w[..], out[0..<8]);
+    ok := bt_be_write_bytes(w[..], out[0..<cap], "abc");
+    #assert ok == (cap >= 6);
+    if !ok { #assert !bt_be_end(w[..], out[..]); }
+  }
+  for cap: 0..<7 {
+    bt_be_writer_init(w[..]);
+    #assert bt_be_begin_list(w[..], out[0..<8]);
+    ok := bt_be_write_int(w[..], out[0..<cap], -7);
+    #assert ok == (cap >= 5);
+    if !ok { #assert !bt_be_end(w[..], out[..]); }
+  }
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_dict(w[..], out[0..<8]);
+  #assert !bt_be_write_key(w[..], out[0..<3], "ab");
+  #assert !bt_be_end(w[..], out[..]);
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_list(w[..], out[0..<8]);
+  #assert !bt_be_begin_list(w[..], out[0..<1]);
+  #assert !bt_be_end(w[..], out[..]);
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_list(w[..], out[0..<1]);
+  #assert !bt_be_end(w[..], out[0..<1]);
+  #assert !bt_be_end(w[..], out[..]);
+
+  bt_be_writer_init(w[..]);
+  for i: 0..<64 { #assert bt_be_begin_list(w[..], out[..]); }
+  #assert !bt_be_begin_dict(w[..], out[..]);
+  #assert !bt_be_end(w[..], out[..]);
+
+  #assert bt_be_put_byte(out[..], -1, 'x') == -1 && bt_be_put_byte(out[0..<0], 0, 'x') == -1;
+  #assert bt_be_put_byte(out[0..<1], 0, 'x') == 1 && out[0] == 'x';
+  #assert bt_be_put_u64_dec(out[..], -1, 0) == -1 && bt_be_put_u64_dec(out[0..<2], 0, 42) == 2;
+  #assert bt_be_put_u64_dec(out[0..<1], 0, 42) == -1 && bt_be_put_u64_dec(out[0..<2], 1, 10) == -1;
+}

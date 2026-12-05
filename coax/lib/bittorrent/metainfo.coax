@@ -1,0 +1,1258 @@
+// BitTorrent v1, v2 (BEP 52), and hybrid v1+v2 (BEP 47 + BEP 52) .torrent
+// metainfo parser, piece-layer Merkle verifier, BEP 19 WebSeed & tracker
+// extractor, streaming SHA-1 (for arbitrary-size info dicts & pieces), and
+// Magnet URI (BEP 9 + BEP 52 btmh:1220) parser and formatter.
+#load "bencode.coax";
+#load "path_guard.coax";
+#load "merkle.coax";
+#load "../../tests/bittorrent/metainfo_checks.coax" #test;
+#authority;
+
+BT_EDITION_NONE :: 0;
+BT_EDITION_V1 :: 1;
+BT_EDITION_V2 :: 2;
+BT_EDITION_HYBRID :: 3;
+
+BT_FT_MAX_DEPTH :: 32;
+BT_META_MAX_URLS :: 16;
+BT_META_MAX_URL_LEN :: 512;
+
+BtSha1 :: struct {
+  h: [5] u32;
+  block: [64] u8;
+  used: int;
+  total: u64;
+}
+
+BtFileEntry :: struct {
+  path_off: int;
+  path_len: int;
+  length: int;
+  pieces_root: [32] u8;
+  has_pieces_root: bool;
+  layer_start: int;
+  layer_end: int;
+}
+
+BtUrlSlice :: struct {
+  start: int;
+  end: int;
+}
+
+BtMetainfo :: struct {
+  edition: int;
+  piece_length: int;
+  total_length: int;
+  file_count: int;
+  path_bytes_used: int;
+  info_start: int;
+  info_end: int;
+  pieces_v1_start: int;
+  pieces_v1_end: int;
+  has_v1: bool;
+  has_v2: bool;
+  has_piece_layers: bool;
+  infohash_v1: [20] u8;
+  infohash_v2: [32] u8;
+  name_buf: [BT_MAX_COMPONENT_BYTES] u8;
+  name_len: int;
+  trackers: [BT_META_MAX_URLS] BtUrlSlice;
+  tracker_count: int;
+  webseeds: [BT_META_MAX_URLS] BtUrlSlice;
+  webseed_count: int;
+  ok: bool;
+}
+
+BtMagnet :: struct {
+  has_v1: bool;
+  has_v2: bool;
+  infohash_v1: [20] u8;
+  infohash_v2: [32] u8;
+  dn_buf: [BT_MAX_COMPONENT_BYTES] u8;
+  dn_len: int;
+  trackers: [BT_META_MAX_URLS * BT_META_MAX_URL_LEN] u8;
+  tracker_lens: [BT_META_MAX_URLS] int;
+  tracker_count: int;
+  webseeds: [BT_META_MAX_URLS * BT_META_MAX_URL_LEN] u8;
+  webseed_lens: [BT_META_MAX_URLS] int;
+  webseed_count: int;
+  ok: bool;
+}
+
+// ---- Streaming RFC 3174 SHA-1 (unbounded length for v1 btih and v1 pieces) ----
+
+bt_sha1_init :: (s: [] BtSha1) #effects(all) {
+  if s.count == 0 { return; }
+  s[0] = BtSha1.{
+    h = [5] u32.[0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+  };
+}
+
+bt_sha1_compress :: (h: [] u32, blk: [] const u8) #effects(all) {
+  w: [80] u32;
+  for i: 0..<16 {
+    p := i * 4;
+    w[i] = (cast(u32) blk[p] << 24)
+         | (cast(u32) blk[p + 1] << 16)
+         | (cast(u32) blk[p + 2] << 8)
+         | cast(u32) blk[p + 3];
+  }
+  for i: 16..<80 {
+    w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+  }
+  a := h[0]; b := h[1]; c := h[2]; d := h[3]; e := h[4];
+  for i: 0..<80 {
+    f: u32 = 0; // mutant: equivalent // overwritten in all four branches below
+    k: u32 = 0; // mutant: equivalent // overwritten in all four branches below
+    if i < 20 {
+      f = (b & c) | ((b ^ 0xFFFFFFFF) & d);
+      k = 0x5A827999;
+    } else if i < 40 {
+      f = b ^ c ^ d;
+      k = 0x6ED9EBA1;
+    } else if i < 60 {
+      f = (b & c) | (b & d) | (c & d);
+      k = 0x8F1BBCDC;
+    } else {
+      f = b ^ c ^ d;
+      k = 0xCA62C1D6;
+    }
+    t := add_wrap(add_wrap(add_wrap(rotl(a, 5), f), add_wrap(e, k)), w[i]);
+    e = d; d = c; c = rotl(b, 30); b = a; a = t;
+  }
+  h[0] = add_wrap(h[0], a);
+  h[1] = add_wrap(h[1], b);
+  h[2] = add_wrap(h[2], c);
+  h[3] = add_wrap(h[3], d);
+  h[4] = add_wrap(h[4], e);
+}
+
+bt_sha1_update :: (s: [] BtSha1, data: [] const u8) #effects(all) {
+  if s.count == 0 { return; }
+  for byte: data {
+    s[0].block[s[0].used] = byte;
+    s[0].used += 1;
+    if s[0].used == 64 {
+      bt_sha1_compress(s[0].h[..], s[0].block[..]);
+      s[0].used = 0;
+    }
+  }
+  s[0].total += cast(u64) data.count;
+}
+
+bt_sha1_update_zeros :: (s: [] BtSha1, count: int) #effects(all) {
+  zeros: [64] u8;
+  rem := count;
+  while rem > 0 {
+    take := ifx rem < 64 then rem else 64; // mutant: equivalent // rem == 64 yields 64 either way
+    bt_sha1_update(s, zeros[0..<take]);
+    rem -= take;
+  }
+}
+
+bt_sha1_final :: (s: [] BtSha1, out20: [] u8) -> bool #effects(all) {
+  if s.count == 0 || out20.count < 20 { return false; }
+  used := s[0].used;
+  s[0].block[used] = 0x80;
+  for i: used + 1..<64 { s[0].block[i] = 0; }
+  if used >= 56 {
+    bt_sha1_compress(s[0].h[..], s[0].block[..]);
+    for i: 0..<56 { s[0].block[i] = 0; } // mutant: equivalent // bytes 56..63 are overwritten with bit length below
+  }
+  bits := s[0].total * 8;
+  for i: 0..<8 {
+    s[0].block[56 + i] = cast,trunc(u8) (bits >> cast(u64) ((7 - i) * 8));
+  }
+  bt_sha1_compress(s[0].h[..], s[0].block[..]);
+  for i: 0..<5 {
+    v := s[0].h[i];
+    out20[i * 4] = cast,trunc(u8) (v >> 24);
+    out20[i * 4 + 1] = cast,trunc(u8) (v >> 16);
+    out20[i * 4 + 2] = cast,trunc(u8) (v >> 8);
+    out20[i * 4 + 3] = cast,trunc(u8) v;
+  }
+  return true;
+}
+
+bt_sha1_bytes :: (data: [] const u8, out20: [] u8) -> bool #effects(all) {
+  if out20.count < 20 { return false; }
+  st: [1] BtSha1;
+  bt_sha1_init(st[..]);
+  bt_sha1_update(st[..], data);
+  return bt_sha1_final(st[..], out20);
+}
+
+// ---- Hex, Base32, and URL Percent-Encoding Helpers ----
+
+bt_hex_val :: (c: u8) -> int #effects(all) {
+  if c >= '0' && c <= '9' { return cast(int) (c - '0'); }
+  if c >= 'a' && c <= 'f' { return cast(int) (c - 'a') + 10; }
+  if c >= 'A' && c <= 'F' { return cast(int) (c - 'A') + 10; }
+  return -1;
+}
+
+bt_hex_decode_exact :: (hex: string, out: [] u8, want_bytes: int) -> bool #effects(all) {
+  if hex.count != want_bytes * 2 || out.count < want_bytes { return false; }
+  for i: 0..<want_bytes {
+    hi := bt_hex_val(hex[i * 2]);
+    lo := bt_hex_val(hex[i * 2 + 1]);
+    if hi < 0 || lo < 0 { return false; }
+    out[i] = cast(u8) (hi * 16 + lo);
+  }
+  return true;
+}
+
+bt_hex_encode_lower :: (raw: [] const u8, out: [] u8) -> int #effects(all) {
+  if out.count / 2 < raw.count { return -1; }
+  digits := "0123456789abcdef";
+  for i: 0..<raw.count {
+    b := cast(int) raw[i];
+    out[i * 2] = digits[b >> 4];
+    out[i * 2 + 1] = digits[b & 15];
+  }
+  return raw.count * 2;
+}
+
+// RFC 4648 Base32 alphabet: A-Z -> 0..25, 2-7 -> 26..31 (case-insensitive).
+bt_base32_val :: (c: u8) -> int #effects(all) {
+  lo := bt_ascii_lower(c);
+  if lo >= 'a' && lo <= 'z' { return cast(int) (lo - 'a'); }
+  if lo >= '2' && lo <= '7' { return cast(int) (lo - '2') + 26; }
+  return -1;
+}
+
+bt_base32_decode_20 :: (b32: string, out20: [] u8) -> bool #effects(all) {
+  if b32.count != 32 || out20.count < 20 { return false; }
+  for g: 0..<4 {
+    acc: u64 = 0; // mutant: equivalent // 8 * 5 = 40 shifts push initial bits above the 40 extracted bits
+    for k: 0..<8 {
+      v := bt_base32_val(b32[g * 8 + k]);
+      if v < 0 { return false; }
+      acc = (acc << 5) | cast(u64) v;
+    }
+    for j: 0..<5 {
+      out20[g * 5 + j] = cast,trunc(u8) (acc >> cast(u64) ((4 - j) * 8));
+    }
+  }
+  return true;
+}
+
+bt_url_unreserved :: (c: u8) -> bool #effects(all) {
+  if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { return true; }
+  return c == '-' || c == '.' || c == '_' || c == '~';
+}
+
+bt_percent_decode :: (enc: string, plus_space: bool, out: [] u8) -> int #effects(all) {
+  pos := 0;
+  w := 0;
+  while pos < enc.count {
+    c := enc[pos];
+    decoded := c;
+    if c == '%' {
+      if enc.count - pos < 3 { return -1; }
+      hi := bt_hex_val(enc[pos + 1]);
+      lo := bt_hex_val(enc[pos + 2]);
+      if hi == -1 || lo == -1 { return -1; }
+      decoded = cast(u8) (hi * 16 + lo);
+      pos += 3;
+    } else {
+      if plus_space && c == '+' { decoded = ' '; }
+      pos += 1;
+    }
+    if w >= out.count { return -1; }
+    out[w] = decoded;
+    w += 1;
+  }
+  return w;
+}
+
+bt_append_raw :: (out: [] u8, at: int, s: string) -> int #effects(all) {
+  if at < 0 || out.count - at < s.count { return -1; }
+  for i: 0..<s.count { out[at + i] = s[i]; }
+  return at + s.count;
+}
+
+bt_append_percent_encoded :: (out: [] u8, at: int, raw: [] const u8) -> int #effects(all) {
+  if at < 0 { return -1; }
+  hex_up := "0123456789ABCDEF";
+  p := at;
+  for i: 0..<raw.count {
+    c := raw[i];
+    if bt_url_unreserved(c) {
+      if p >= out.count { return -1; }
+      out[p] = c;
+      p += 1;
+    } else {
+      if out.count - p < 3 { return -1; }
+      out[p] = '%';
+      out[p + 1] = hex_up[cast(int) (c >> 4)];
+      out[p + 2] = hex_up[cast(int) (c & 15)];
+      p += 3;
+    }
+  }
+  return p;
+}
+
+// ---- Magnet URI Parser & Formatter ----
+
+bt_str_eq_ci :: (a: string, b: string) -> bool #effects(all) {
+  if a.count != b.count { return false; }
+  for i: 0..<a.count {
+    if bt_ascii_lower(a[i]) != bt_ascii_lower(b[i]) { return false; }
+  }
+  return true;
+}
+
+bt_bytes_eq :: (a: [] const u8, b: [] const u8) -> bool #effects(all) {
+  if a.count != b.count { return false; }
+  for i: 0..<a.count {
+    if a[i] != b[i] { return false; }
+  }
+  return true;
+}
+
+bt_magnet_push_url :: (
+  val: string,
+  buf: [] u8,
+  lens: [] int,
+  count_now: int
+) -> int #effects(all) {
+  if count_now >= BT_META_MAX_URLS { return -1; }
+  off := count_now * BT_META_MAX_URL_LEN;
+  n := bt_percent_decode(val, false, buf[off..<off + BT_META_MAX_URL_LEN]);
+  if n <= 0 || !bt_utf8_valid(cast(string) buf[off..<off + n]) { return -1; }
+  lens[count_now] = n;
+  return count_now + 1;
+}
+
+bt_magnet_parse :: (uri: string) -> BtMagnet #effects(all) {
+  m: BtMagnet;
+  if uri.count < 8 || !bt_str_eq_ci(uri[0..<8], "magnet:?") { return BtMagnet.{}; } // mutant: equivalent // any URI of length <= 8 has no xt= parameter and is refused below
+  pos := 8;
+  while pos < uri.count { // mutant: equivalent // after the last segment `pos` is `uri.count + 1`, and for `uri.count == 8` `amp == 8` fails `eq == 0`
+    amp := uri.count;
+    for i: pos..<uri.count {
+      if uri[i] == '&' { amp = i; break; }
+    }
+    if amp == uri.count - 1 { return BtMagnet.{}; }
+    seg := uri[pos..<amp];
+    pos = amp + 1;
+    eq := 0;
+    while eq < seg.count && seg[eq] != '=' { eq += 1; }
+    if eq == 0 || eq == seg.count { return BtMagnet.{}; }
+    key := seg[0..<eq];
+    val := seg[eq + 1..<seg.count];
+
+    if bt_str_eq_ci(key, "xt") {
+      if (val.count == 49 || val.count == 41) && bt_str_eq_ci(val[0..<9], "urn:btih:") {
+        body := val[9..<val.count];
+        h1: [20] u8;
+        ok1 := ifx body.count == 40 then bt_hex_decode_exact(body, h1[..], 20) else bt_base32_decode_20(body, h1[..]);
+        if !ok1 { return BtMagnet.{}; }
+        if m.has_v1 && !bt_bytes_eq(m.infohash_v1[..], h1[..]) { return BtMagnet.{}; }
+        m.infohash_v1 = h1;
+        m.has_v1 = true;
+      } else if val.count == 77 && bt_str_eq_ci(val[0..<13], "urn:btmh:1220") {
+        h2: [32] u8;
+        if !bt_hex_decode_exact(val[13..<77], h2[..], 32) { return BtMagnet.{}; }
+        if m.has_v2 && !bt_bytes_eq(m.infohash_v2[..], h2[..]) { return BtMagnet.{}; }
+        m.infohash_v2 = h2;
+        m.has_v2 = true;
+      } else {
+        return BtMagnet.{};
+      }
+    } else if bt_str_eq_ci(key, "dn") {
+      n := bt_percent_decode(val, true, m.dn_buf[..]);
+      if n == -1 || !bt_component_safe(cast(string) m.dn_buf[0..<n]) { return BtMagnet.{}; }
+      m.dn_len = n;
+    } else if bt_str_eq_ci(key, "tr") {
+      nc := bt_magnet_push_url(val, m.trackers[..], m.tracker_lens[..], m.tracker_count);
+      if nc == -1 { return BtMagnet.{}; }
+      m.tracker_count = nc;
+    } else if bt_str_eq_ci(key, "ws") {
+      nc := bt_magnet_push_url(val, m.webseeds[..], m.webseed_lens[..], m.webseed_count);
+      if nc == -1 { return BtMagnet.{}; }
+      m.webseed_count = nc;
+    }
+  }
+  if !m.has_v1 && !m.has_v2 { return BtMagnet.{}; }
+  m.ok = true;
+  return m;
+}
+
+bt_magnet_format :: (m: BtMagnet, out: [] u8) -> int #effects(all) {
+  if (!m.has_v1 && !m.has_v2) || m.dn_len < 0 || m.dn_len > BT_MAX_COMPONENT_BYTES { return -1; }
+  if m.tracker_count < 0 || m.tracker_count > BT_META_MAX_URLS { return -1; }
+  if m.webseed_count < 0 || m.webseed_count > BT_META_MAX_URLS { return -1; }
+
+  p := bt_append_raw(out, 0, "magnet:?");
+  has_param := false;
+  hex_buf: [64] u8;
+
+  if m.has_v1 {
+    p = bt_append_raw(out, p, "xt=urn:btih:");
+    _ = bt_hex_encode_lower(m.infohash_v1[..], hex_buf[..]);
+    p = bt_append_raw(out, p, cast(string) hex_buf[0..<40]);
+    has_param = true;
+  }
+  if m.has_v2 {
+    if has_param { p = bt_append_raw(out, p, "&"); }
+    p = bt_append_raw(out, p, "xt=urn:btmh:1220");
+    _ = bt_hex_encode_lower(m.infohash_v2[..], hex_buf[..]);
+    p = bt_append_raw(out, p, cast(string) hex_buf[0..<64]);
+  }
+  if m.dn_len > 0 {
+    p = bt_append_raw(out, p, "&dn=");
+    p = bt_append_percent_encoded(out, p, m.dn_buf[0..<m.dn_len]);
+  }
+  for i: 0..<m.tracker_count {
+    tlen := m.tracker_lens[i];
+    if tlen <= 0 || tlen > BT_META_MAX_URL_LEN { return -1; }
+    off := i * BT_META_MAX_URL_LEN;
+    p = bt_append_raw(out, p, "&tr=");
+    p = bt_append_percent_encoded(out, p, m.trackers[off..<off + tlen]);
+  }
+  for i: 0..<m.webseed_count {
+    wlen := m.webseed_lens[i];
+    if wlen <= 0 || wlen > BT_META_MAX_URL_LEN { return -1; }
+    off := i * BT_META_MAX_URL_LEN;
+    p = bt_append_raw(out, p, "&ws=");
+    p = bt_append_percent_encoded(out, p, m.webseeds[off..<off + wlen]);
+  }
+  return p;
+}
+
+// ---- .torrent Metainfo Parser ----
+
+bt_meta_add_unique_url :: (
+  raw: [] u8,
+  list_out: [] BtUrlSlice,
+  count_now: int,
+  s_start: int,
+  s_end: int
+) -> int #effects(all) {
+  n := s_end - s_start;
+  if n <= 0 || n > BT_META_MAX_URL_LEN || !bt_utf8_valid(cast(string) raw[s_start..<s_end]) {
+    return -1;
+  }
+  cand := cast(string) raw[s_start..<s_end];
+  for i: 0..<count_now {
+    existing := cast(string) raw[list_out[i].start..<list_out[i].end];
+    if existing == cand { return count_now; }
+  }
+  if count_now >= list_out.count { return -1; }
+  list_out[count_now] = BtUrlSlice.{start = s_start, end = s_end};
+  return count_now + 1;
+}
+
+bt_meta_extract_urls :: (raw: [] u8, root: BtSpan, meta: [] BtMetainfo) -> bool #effects(all) {
+  ann := bt_be_dict_find(raw, root.start, root.end, "announce");
+  if ann.ok {
+    if ann.kind != BT_BE_BYTES { return false; }
+    c := bt_meta_add_unique_url(raw, meta[0].trackers[..], meta[0].tracker_count, ann.payload_start, ann.payload_end);
+    if c == -1 { return false; }
+    meta[0].tracker_count = c;
+  }
+  ann_list := bt_be_dict_find(raw, root.start, root.end, "announce-list");
+  if ann_list.ok {
+    if ann_list.kind != BT_BE_LIST { return false; }
+    tpos := ann_list.payload_start;
+    while tpos < ann_list.payload_end {
+      tier := bt_be_parse_at(raw, tpos, false); // mutant: equivalent // root was already parsed canonically
+      if tier.kind != BT_BE_LIST { return false; }
+      upos := tier.payload_start;
+      while upos < tier.payload_end {
+        u := bt_be_parse_at(raw, upos, false); // mutant: equivalent // root was already parsed canonically
+        if u.kind != BT_BE_BYTES { return false; }
+        c := bt_meta_add_unique_url(raw, meta[0].trackers[..], meta[0].tracker_count, u.payload_start, u.payload_end);
+        if c == -1 { return false; }
+        meta[0].tracker_count = c;
+        upos = u.end;
+      }
+      tpos = tier.end;
+    }
+  }
+  ws := bt_be_dict_find(raw, root.start, root.end, "url-list");
+  if ws.ok {
+    if ws.kind == BT_BE_BYTES {
+      if ws.int_val > 0 {
+        c := bt_meta_add_unique_url(raw, meta[0].webseeds[..], meta[0].webseed_count, ws.payload_start, ws.payload_end);
+        if c == -1 { return false; }
+        meta[0].webseed_count = c;
+      }
+    } else if ws.kind == BT_BE_LIST {
+      upos := ws.payload_start;
+      while upos < ws.payload_end {
+        u := bt_be_parse_at(raw, upos, false); // mutant: equivalent // root was already parsed canonically
+        if u.kind != BT_BE_BYTES { return false; }
+        c := bt_meta_add_unique_url(raw, meta[0].webseeds[..], meta[0].webseed_count, u.payload_start, u.payload_end);
+        if c == -1 { return false; }
+        meta[0].webseed_count = c;
+        upos = u.end;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Check case-folded uniqueness across all entries stored in out_files[0..<count].
+bt_meta_files_distinct_ci :: (out_files: [] BtFileEntry, count: int, path_arena: [] u8) -> bool #effects(all) {
+  for i: 0..<count {
+    a := cast(string) path_arena[out_files[i].path_off..<out_files[i].path_off + out_files[i].path_len];
+    for j: i + 1..<count {
+      b := cast(string) path_arena[out_files[j].path_off..<out_files[j].path_off + out_files[j].path_len];
+      if bt_paths_conflict_ci(a, b) { return false; }
+    }
+  }
+  return true;
+}
+
+// Iterative bounded walk of BEP 52 `file tree` dictionary into `out_files` + `path_arena`.
+bt_meta_walk_file_tree :: (
+  raw: [] u8,
+  ft: BtSpan,
+  out_files: [] BtFileEntry,
+  path_arena: [] u8,
+  meta: [] BtMetainfo
+) -> bool #effects(all) {
+  if ft.kind != BT_BE_DICT || ft.payload_start == ft.payload_end { return false; }
+
+  pos_stack: [BT_FT_MAX_DEPTH] int;
+  end_stack: [BT_FT_MAX_DEPTH] int;
+  plen_stack: [BT_FT_MAX_DEPTH] int;
+  cur_path: [BT_MAX_PATH_BYTES] u8;
+
+  pos_stack[0] = ft.payload_start;
+  end_stack[0] = ft.payload_end;
+  depth := 1; // mutant: equivalent // zeroed slot 1 has pos == end == 0 and pops back to depth 1 immediately
+  arena_pos := 0;
+  fcount := 0;
+  total_len := 0;
+
+  while depth > 0 {
+    top := depth - 1;
+    if pos_stack[top] >= end_stack[top] {
+      depth -= 1;
+      continue;
+    }
+    k := bt_be_read_bytes(raw, pos_stack[top]);
+    v := bt_be_parse_at(raw, k.end, false); // mutant: equivalent // root was already parsed canonically
+    pos_stack[top] = v.end;
+    if v.kind != BT_BE_DICT || v.payload_start == v.payload_end { return false; }
+
+    comp := cast(string) raw[k.payload_start..<k.payload_end];
+    if !bt_component_safe(comp) { return false; }
+
+    base_len := plen_stack[top];
+    need_slash := ifx base_len > 0 then 1 else 0;
+    if BT_MAX_PATH_BYTES - base_len - need_slash < comp.count { return false; }
+    new_len := base_len;
+    if need_slash == 1 {
+      cur_path[new_len] = '/';
+      new_len += 1;
+    }
+    for i: 0..<comp.count { cur_path[new_len + i] = comp[i]; }
+    new_len += comp.count;
+
+    // Peek the first key inside `v`: in BEP 52, "" (0:) means `v` is a file node
+    // (and "" sorts first canonically, so if present it is at `v.payload_start`
+    // and must be the sole key in `v`).
+    first_k := bt_be_read_bytes(raw, v.payload_start);
+    if first_k.int_val == 0 {
+      meta_dict := bt_be_parse_at(raw, first_k.end, false); // mutant: equivalent // root was already parsed canonically
+      if meta_dict.kind != BT_BE_DICT || meta_dict.end != v.payload_end { return false; }
+
+      attr_sp := bt_be_dict_find(raw, meta_dict.start, meta_dict.end, "attr");
+      attr_str := "";
+      if attr_sp.ok {
+        if attr_sp.kind != BT_BE_BYTES { return false; }
+        attr_str = cast(string) raw[attr_sp.payload_start..<attr_sp.payload_end];
+        if bt_has_symlink_attr(attr_str) { return false; }
+      }
+      rel_s := cast(string) cur_path[0..<new_len];
+      if bt_is_pad_rel_path(attr_str, rel_s) { return false; }
+
+      len_sp := bt_be_dict_find(raw, meta_dict.start, meta_dict.end, "length");
+      if len_sp.kind != BT_BE_INT || len_sp.int_val < 0 { return false; }
+      flen := len_sp.int_val;
+      if flen > 9223372036854775807 - total_len { return false; }
+
+      root_sp := bt_be_dict_find(raw, meta_dict.start, meta_dict.end, "pieces root");
+      entry := BtFileEntry.{path_off = arena_pos, path_len = new_len, length = flen};
+      if flen == 0 {
+        if root_sp.ok { return false; }
+      } else {
+        if root_sp.kind != BT_BE_BYTES || root_sp.int_val != 32 { return false; }
+        for b: 0..<32 { entry.pieces_root[b] = raw[root_sp.payload_start + b]; }
+        entry.has_pieces_root = true;
+      }
+
+      if fcount >= out_files.count || path_arena.count - arena_pos < new_len { return false; }
+      for i: 0..<new_len { path_arena[arena_pos + i] = cur_path[i]; }
+      arena_pos += new_len;
+      out_files[fcount] = entry;
+      fcount += 1;
+      total_len += flen;
+    } else {
+      if depth == BT_FT_MAX_DEPTH { return false; }
+      pos_stack[depth] = v.payload_start;
+      end_stack[depth] = v.payload_end;
+      plen_stack[depth] = new_len;
+      depth += 1;
+    }
+  }
+
+  // non-empty valid `ft` always yields >= 1 file on exit, so check case-folded distinctness:
+  if !bt_meta_files_distinct_ci(out_files, fcount, path_arena) { return false; }
+  meta[0].file_count = fcount;
+  meta[0].path_bytes_used = arena_pos;
+  meta[0].total_length = total_len;
+  return true;
+}
+
+// Validate BEP 52 `piece layers` dictionary against all files in `out_files`.
+bt_meta_validate_piece_layers :: (
+  raw: [] u8,
+  root: BtSpan,
+  out_files: [] BtFileEntry,
+  meta: [] BtMetainfo,
+  require_piece_layers: bool
+) -> bool #effects(all) {
+  plen := meta[0].piece_length;
+  bpp := plen / BT_BLOCK_BYTES;
+  layers_sp := bt_be_dict_find(raw, root.start, root.end, "piece layers");
+  if !layers_sp.ok {
+    if require_piece_layers {
+      for i: 0..<meta[0].file_count {
+        if out_files[i].length > plen { return false; }
+      }
+    }
+    return true;
+  }
+  if layers_sp.kind != BT_BE_DICT { return false; }
+  meta[0].has_piece_layers = true;
+
+  // 1. Every entry in `piece layers` must have a 32-byte key, >= 64 bytes (multiple
+  //    of 32), and fold via `bt_merkle_file_root_from_pieces` to its exact 32-byte key.
+  pos := layers_sp.payload_start;
+  folded: [32] u8;
+  while pos < layers_sp.payload_end {
+    k := bt_be_read_bytes(raw, pos);
+    v := bt_be_parse_at(raw, k.end, false); // mutant: equivalent // root was already parsed canonically
+    if v.kind != BT_BE_BYTES || v.int_val < 64 || v.int_val % 32 != 0 {
+      return false;
+    }
+    pcount := v.int_val / 32;
+    _ = bt_merkle_file_root_from_pieces(raw[v.payload_start..<v.payload_end], pcount, bpp, folded[..]);
+    if !bt_bytes_eq(raw[k.payload_start..<k.payload_end], folded[..]) {
+      return false;
+    }
+    pos = v.end;
+  }
+
+  // 2. Every file with `length > piece_length` MUST have its matching layer in `piece layers`.
+  for i: 0..<meta[0].file_count {
+    flen := out_files[i].length;
+    if flen > plen {
+      want_pieces := (flen - 1) / plen + 1;
+      found := bt_be_dict_find(raw, layers_sp.start, layers_sp.end, cast(string) out_files[i].pieces_root[..]);
+      if found.kind != BT_BE_BYTES || found.int_val != want_pieces * 32 {
+        return false;
+      }
+      out_files[i].layer_start = found.payload_start;
+      out_files[i].layer_end = found.payload_end;
+    }
+  }
+  return true;
+}
+
+// Parse legacy v1 or hybrid v1 file listing (`length` or `files` + `pieces`)
+// and cross-verify against v2 `file tree` when `hybrid` is true.
+bt_meta_parse_v1_side :: (
+  raw: [] u8,
+  info: BtSpan,
+  pieces_sp: BtSpan,
+  hybrid: bool,
+  out_files: [] BtFileEntry,
+  path_arena: [] u8,
+  meta: [] BtMetainfo
+) -> bool #effects(all) {
+  if pieces_sp.kind != BT_BE_BYTES || pieces_sp.int_val % 20 != 0 { return false; }
+
+  files_sp := bt_be_dict_find(raw, info.start, info.end, "files");
+  len_sp := bt_be_dict_find(raw, info.start, info.end, "length");
+  if files_sp.ok && len_sp.ok { return false; }
+  if !files_sp.ok && !len_sp.ok { return false; }
+
+  v1_stream_bytes := 0;
+  name_str := cast(string) meta[0].name_buf[0..<meta[0].name_len];
+
+  if len_sp.ok {
+    if len_sp.kind != BT_BE_INT || len_sp.int_val < 0 { return false; }
+    attr_sp := bt_be_dict_find(raw, info.start, info.end, "attr");
+    if attr_sp.ok {
+      if attr_sp.kind != BT_BE_BYTES { return false; }
+      if bt_has_symlink_attr(cast(string) raw[attr_sp.payload_start..<attr_sp.payload_end]) { return false; }
+    }
+    v1_stream_bytes = len_sp.int_val;
+    if hybrid {
+      if meta[0].file_count != 1 { return false; }
+      f0_path := cast(string) path_arena[out_files[0].path_off..<out_files[0].path_off + out_files[0].path_len];
+      if f0_path != name_str || out_files[0].length != len_sp.int_val { return false; }
+    } else {
+      if out_files.count < 1 || path_arena.count < name_str.count { return false; }
+      for i: 0..<name_str.count { path_arena[i] = name_str[i]; }
+      out_files[0] = BtFileEntry.{path_off = 0, path_len = name_str.count, length = len_sp.int_val};
+      meta[0].file_count = 1;
+      meta[0].path_bytes_used = name_str.count;
+      meta[0].total_length = len_sp.int_val;
+    }
+  } else {
+    if files_sp.kind != BT_BE_LIST { return false; }
+    fpos := files_sp.payload_start;
+    real_idx := 0;
+    arena_pos := 0;
+    real_total := 0;
+    pbuf: [BT_MAX_PATH_BYTES] u8;
+
+    while fpos < files_sp.payload_end {
+      fdict := bt_be_parse_at(raw, fpos, false); // mutant: equivalent // root was already parsed canonically
+      if fdict.kind != BT_BE_DICT { return false; }
+      fpos = fdict.end;
+
+      flen_sp := bt_be_dict_find(raw, fdict.start, fdict.end, "length");
+      if flen_sp.kind != BT_BE_INT || flen_sp.int_val < 0 { return false; }
+      flen := flen_sp.int_val;
+      if flen > 9223372036854775807 - v1_stream_bytes { return false; }
+      v1_stream_bytes += flen;
+
+      attr_sp := bt_be_dict_find(raw, fdict.start, fdict.end, "attr");
+      attr_s := "";
+      if attr_sp.ok {
+        if attr_sp.kind != BT_BE_BYTES { return false; }
+        attr_s = cast(string) raw[attr_sp.payload_start..<attr_sp.payload_end];
+        if bt_has_symlink_attr(attr_s) { return false; }
+      }
+
+      path_sp := bt_be_dict_find(raw, fdict.start, fdict.end, "path");
+      if path_sp.kind != BT_BE_LIST { return false; }
+
+      ppos := path_sp.payload_start;
+      plen_bytes := 0;
+      while ppos < path_sp.payload_end {
+        c_sp := bt_be_parse_at(raw, ppos, false); // mutant: equivalent // root was already parsed canonically
+        if c_sp.kind != BT_BE_BYTES { return false; }
+        ppos = c_sp.end;
+        comp_s := cast(string) raw[c_sp.payload_start..<c_sp.payload_end];
+        if !bt_component_safe(comp_s) { return false; }
+        slash := ifx plen_bytes > 0 then 1 else 0;
+        if BT_MAX_PATH_BYTES - plen_bytes - slash < comp_s.count { return false; }
+        if slash == 1 {
+          pbuf[plen_bytes] = '/';
+          plen_bytes += 1;
+        }
+        for i: 0..<comp_s.count { pbuf[plen_bytes + i] = comp_s[i]; }
+        plen_bytes += comp_s.count;
+      }
+      if plen_bytes == 0 { return false; }
+
+      rel_s := cast(string) pbuf[0..<plen_bytes];
+      if bt_is_pad_rel_path(attr_s, rel_s) {
+        continue;
+      }
+      if hybrid {
+        if real_idx >= meta[0].file_count { return false; }
+        want_p := cast(string) path_arena[out_files[real_idx].path_off..<out_files[real_idx].path_off + out_files[real_idx].path_len];
+        if rel_s != want_p || flen != out_files[real_idx].length { return false; }
+        real_idx += 1;
+      } else {
+        if real_idx >= out_files.count || path_arena.count - arena_pos < plen_bytes { return false; }
+        for i: 0..<plen_bytes { path_arena[arena_pos + i] = pbuf[i]; }
+        out_files[real_idx] = BtFileEntry.{path_off = arena_pos, path_len = plen_bytes, length = flen};
+        arena_pos += plen_bytes;
+        real_idx += 1;
+        real_total += flen;
+      }
+    }
+
+    if hybrid {
+      if real_idx != meta[0].file_count { return false; }
+    } else {
+      if real_idx == 0 || !bt_meta_files_distinct_ci(out_files, real_idx, path_arena) { return false; }
+      meta[0].file_count = real_idx;
+      meta[0].path_bytes_used = arena_pos;
+      meta[0].total_length = real_total;
+    }
+  }
+
+  plen := meta[0].piece_length;
+  want_v1_pieces := ifx v1_stream_bytes == 0 then 0 else (v1_stream_bytes - 1) / plen + 1;
+  if pieces_sp.int_val != want_v1_pieces * 20 { return false; }
+  meta[0].pieces_v1_start = pieces_sp.payload_start;
+  meta[0].pieces_v1_end = pieces_sp.payload_end;
+  return true;
+}
+
+// Parse a canonical `.torrent` buffer (Pure v2, Hybrid v1+v2, or Legacy v1) into
+// caller-supplied `out_files` and `path_arena`. When `require_piece_layers` is
+// true, multi-piece v2/hybrid files must carry their `piece layers` in the torrent;
+// when false, `piece layers` is validated whenever present and allowed to be omitted
+// (matching BEP 52 / PirateFace stripped `.torrent` files).
+bt_metainfo_parse_ex :: (
+  raw: [] u8,
+  out_files: [] BtFileEntry,
+  path_arena: [] u8,
+  require_piece_layers: bool
+) -> BtMetainfo #effects(all) {
+  m: [1] BtMetainfo;
+  root := bt_be_parse(raw, true);
+  if root.kind != BT_BE_DICT { return BtMetainfo.{}; }
+  info := bt_be_dict_find(raw, root.start, root.end, "info");
+  if info.kind != BT_BE_DICT { return BtMetainfo.{}; }
+  m[0].info_start = info.start;
+  m[0].info_end = info.end;
+
+  name_sp := bt_be_dict_find(raw, info.start, info.end, "name");
+  if name_sp.kind != BT_BE_BYTES { return BtMetainfo.{}; }
+  name_s := cast(string) raw[name_sp.payload_start..<name_sp.payload_end];
+  if !bt_component_safe(name_s) { return BtMetainfo.{}; }
+  for i: 0..<name_s.count { m[0].name_buf[i] = name_s[i]; }
+  m[0].name_len = name_s.count;
+
+  plen_sp := bt_be_dict_find(raw, info.start, info.end, "piece length");
+  if plen_sp.kind != BT_BE_INT || plen_sp.int_val <= 0 { return BtMetainfo.{}; }
+  m[0].piece_length = plen_sp.int_val;
+
+  if !bt_meta_extract_urls(raw, root, m[..]) { return BtMetainfo.{}; }
+
+  mv_sp := bt_be_dict_find(raw, info.start, info.end, "meta version");
+  ft_sp := bt_be_dict_find(raw, info.start, info.end, "file tree");
+  pieces_sp := bt_be_dict_find(raw, info.start, info.end, "pieces");
+
+  if mv_sp.ok {
+    if mv_sp.kind != BT_BE_INT || mv_sp.int_val != 2 { return BtMetainfo.{}; }
+    plen_exp := bt_merkle_log2_exact(m[0].piece_length);
+    if plen_exp < 14 || plen_exp > 30 { return BtMetainfo.{}; } // 16 KiB .. 1 GiB power of two
+    if !bt_meta_walk_file_tree(raw, ft_sp, out_files, path_arena, m[..]) { return BtMetainfo.{}; }
+    if !bt_meta_validate_piece_layers(raw, root, out_files, m[..], require_piece_layers) { return BtMetainfo.{}; }
+
+    if pieces_sp.ok {
+      m[0].edition = BT_EDITION_HYBRID;
+      if !bt_meta_parse_v1_side(raw, info, pieces_sp, true, out_files, path_arena, m[..]) { return BtMetainfo.{}; }
+    } else {
+      if bt_be_dict_find(raw, info.start, info.end, "files").ok { return BtMetainfo.{}; }
+      if bt_be_dict_find(raw, info.start, info.end, "length").ok { return BtMetainfo.{}; }
+      m[0].edition = BT_EDITION_V2;
+    }
+  } else {
+    if ft_sp.ok || !pieces_sp.ok { return BtMetainfo.{}; }
+    if bt_be_dict_find(raw, root.start, root.end, "piece layers").ok { return BtMetainfo.{}; }
+    m[0].edition = BT_EDITION_V1;
+    if !bt_meta_parse_v1_side(raw, info, pieces_sp, false, out_files, path_arena, m[..]) { return BtMetainfo.{}; }
+  }
+
+  info_wire := raw[info.start..<info.end];
+  if m[0].edition == BT_EDITION_V1 || m[0].edition == BT_EDITION_HYBRID {
+    _ = bt_sha1_bytes(info_wire, m[0].infohash_v1[..]);
+    m[0].has_v1 = true;
+  }
+  if m[0].edition == BT_EDITION_V2 || m[0].edition == BT_EDITION_HYBRID {
+    _ = bt_sha256_bytes(info_wire, m[0].infohash_v2[..]);
+    m[0].has_v2 = true;
+  }
+  m[0].ok = true;
+  return m[0];
+}
+
+bt_metainfo_parse :: (
+  raw: [] u8,
+  out_files: [] BtFileEntry,
+  path_arena: [] u8
+) -> BtMetainfo #effects(all) {
+  return bt_metainfo_parse_ex(raw, out_files, path_arena, false);
+}
+
+// ---- Tests ----
+
+#test "streaming SHA-1 matches RFC 3174 vectors, chunk boundaries, and >4096B inputs" {
+  out: [20] u8;
+  hex: [40] u8;
+  empty_b: [1] u8;
+  #assert bt_sha1_bytes(empty_b[0..<0], out[..]);
+  #assert bt_hex_encode_lower(out[..], hex[..]) == 40;
+  #assert cast(string) hex[..] == "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+
+  abc := [3] u8.['a', 'b', 'c'];
+  #assert bt_sha1_bytes(abc[..], out[..]) && bt_hex_encode_lower(out[..], hex[..]) == 40;
+  #assert cast(string) hex[..] == "a9993e364706816aba3e25717850c26c9cd0d89d";
+  #assert !bt_sha1_bytes(abc[..], out[0..<19]);
+  #assert bt_hex_encode_lower(out[..], hex[0..<39]) == -1;
+
+  // Multi-chunk streaming across 55/56/63/64/65/119-byte padding boundaries:
+  lengths := [6] int.[55, 56, 63, 64, 65, 119];
+  expected := [6] string.[
+    "8ae2d46729cfe68ff927af5eec9c7d1b66d65ac2",
+    "636e2ec698dac903498e648bd2f3af641d3c88cb",
+    "6d942da0c4392b123528f2905c713a3ce28364bd",
+    "c6138d514ffa2135bfce0ed0b8fac65669917ec7",
+    "69bd728ad6e13cd76ff19751fde427b00e395746",
+    "41c89d06001bab4ab78736b44efe7ce18ce6ae08"
+  ];
+  seq: [119] u8;
+  for i: 0..<119 { seq[i] = cast(u8) i; }
+  st: [1] BtSha1;
+  for k: 0..<6 {
+    n := lengths[k];
+    bt_sha1_init(st[..]);
+    p := 0;
+    while p < n {
+      step := ifx n - p < 13 then n - p else 13;
+      bt_sha1_update(st[..], seq[p..<p + step]);
+      p += step;
+    }
+    #assert bt_sha1_final(st[..], out[..]) && bt_hex_encode_lower(out[..], hex[..]) == 40;
+    #assert cast(string) hex[..] == expected[k];
+  }
+
+  // > 4096 zero bytes via bt_sha1_update_zeros (5000 zero bytes):
+  // python3 -c 'import hashlib; print(hashlib.sha1(bytes(5000)).hexdigest())'
+  bt_sha1_init(st[..]);
+  bt_sha1_update_zeros(st[..], 5000);
+  bt_sha1_update_zeros(st[..], 0);
+  #assert bt_sha1_final(st[..], out[..]) && bt_hex_encode_lower(out[..], hex[..]) == 40;
+  #assert cast(string) hex[..] == "044ef48af264fd3e304ab9e64f9656f37af763a6";
+
+  // Empty state slice refusals.
+  bt_sha1_init(st[0..<0]);
+  bt_sha1_update(st[0..<0], abc[..]);
+  bt_sha1_update_zeros(st[0..<0], 10);
+  #assert !bt_sha1_final(st[0..<0], out[..]) && !bt_sha1_final(st[..], out[0..<19]);
+}
+
+#test "magnet:? URI parsing (40-hex btih, 32-base32 btih, 1220 btmh, dn, tr, ws) and formatting" {
+  // 1. Live PirateFace pure-v2 magnet vector (mtp.safetensors):
+  pf_mag := "magnet:?xt=urn:btmh:122070d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b&dn=mtp.safetensors&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2Fthinkingmachines%2FInkling-2-Mini%2F8ff1118af280688bd2542d9bafa8cabe0cae7e56%2FInkling-2-Mini%2F";
+  m := bt_magnet_parse(pf_mag);
+  #assert m.ok && !m.has_v1 && m.has_v2;
+  #assert cast(string) m.dn_buf[0..<m.dn_len] == "mtp.safetensors";
+  #assert m.tracker_count == 2 && m.webseed_count == 1;
+  #assert cast(string) m.trackers[0..<m.tracker_lens[0]] == "udp://tracker.pirateface.co:6969/announce";
+
+  fmt_buf: [512] u8;
+  fn := bt_magnet_format(m, fmt_buf[..]);
+  #assert fn == pf_mag.count && cast(string) fmt_buf[0..<fn] == pf_mag;
+
+  // 2. Hybrid magnet + RFC 4648 Base32 btih equivalence:
+  // hex: a9993e364706816aba3e25717850c26c9cd0d89d == base32: vgmt4nsha2awvor6evyxqugcnsonbwe5
+  m_hex := bt_magnet_parse("MAGNET:?XT=URN:BTIH:A9993E364706816ABA3E25717850C26C9CD0D89D&dn=my+file_1~a-b.bin&xl=123");
+  m_b32 := bt_magnet_parse("magnet:?xt=urn:btih:vgmt4nsha2awvor6evyxqugcnsonbwe5&xt=urn:btih:a9993e364706816aba3e25717850c26c9cd0d89d");
+  #assert m_hex.ok && m_b32.ok && m_hex.has_v1 && !m_hex.has_v2;
+  #assert bt_bytes_eq(m_hex.infohash_v1[..], m_b32.infohash_v1[..]);
+  #assert cast(string) m_hex.dn_buf[0..<m_hex.dn_len] == "my file_1~a-b.bin";
+
+  // Hybrid format test (has both v1 and v2):
+  m_hyb := m;
+  m_hyb.has_v1 = true;
+  m_hyb.infohash_v1 = m_hex.infohash_v1;
+  h_len := bt_magnet_format(m_hyb, fmt_buf[..]);
+  #assert h_len > 0;
+  m_hyb_rt := bt_magnet_parse(cast(string) fmt_buf[0..<h_len]);
+  #assert m_hyb_rt.ok && m_hyb_rt.has_v1 && m_hyb_rt.has_v2;
+  #assert bt_bytes_eq(m_hyb_rt.infohash_v1[..], m_hyb.infohash_v1[..]);
+  #assert bt_bytes_eq(m_hyb_rt.infohash_v2[..], m_hyb.infohash_v2[..]);
+
+  // Refusals on malformed magnet URIs and format buffer bounds.
+  bad_mags := [18] string.[
+    "", "http://x", "magnet:?dn=only", "magnet:?", "magnet:?&xt=urn:btih:a9993e364706816aba3e25717850c26c9cd0d89d",
+    "magnet:?=val", "magnet:?noeq",
+    "magnet:?xt=urn:sha1:1234", "magnet:?xt=urn:btih:short",
+    "magnet:?xt=urn:btih:gggggggggggggggggggggggggggggggggggggggg",
+    "magnet:?xt=urn:btih:11111111111111111111111111111111", // '1' invalid in RFC 4648 base32!
+    "magnet:?xt=urn:btih:88888888888888888888888888888888", // '8' invalid in RFC 4648 base32!
+    "magnet:?xt=urn:btmh:122170d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b",
+    "magnet:?xt=urn:btmh:1220short",
+    "magnet:?xt=urn:btmh:1220ggggf2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b",
+    "magnet:?xt=urn:btih:a9993e364706816aba3e25717850c26c9cd0d89d&dn=..",
+    "magnet:?xt=urn:btih:a9993e364706816aba3e25717850c26c9cd0d89d&tr=%2",
+    "magnet:?xt=urn:btih:a9993e364706816aba3e25717850c26c9cd0d89d&ws=%zz"
+  ];
+  for bm: bad_mags { #assert !bt_magnet_parse(bm).ok; }
+
+  // Conflicting duplicate btih / btmh rejected:
+  #assert !bt_magnet_parse("magnet:?xt=urn:btih:a9993e364706816aba3e25717850c26c9cd0d89d&xt=urn:btih:0000000000000000000000000000000000000000").ok;
+  #assert !bt_magnet_parse("magnet:?xt=urn:btmh:122070d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b&xt=urn:btmh:12200000000000000000000000000000000000000000000000000000000000000000").ok;
+
+  // Format capacity boundary & bad struct fields:
+  #assert bt_magnet_format(BtMagnet.{}, fmt_buf[..]) == -1;
+  for cap: 0..<fn {
+    #assert bt_magnet_format(m, fmt_buf[0..<cap]) == -1;
+  }
+}
+
+#test "live PirateFace pure-v2 vector (mtp.safetensors) and piece-layer Merkle verification" {
+  // Exact 479-byte live .torrent from https://pirateface.co/api/files/f8083d88c1a509c0a7b6b82a9d9a2ee90eec87eaba873fd53b8df4a8a929901b.torrent
+  // Build it via BtBeWriter to verify byte-for-byte identity AND metainfo parsing!
+  raw: [1024] u8;
+  w: [1] BtBeWriter;
+  root_bytes: [32] u8;
+  #assert bt_hex_decode_exact("f8083d88c1a509c0a7b6b82a9d9a2ee90eec87eaba873fd53b8df4a8a929901b", root_bytes[..], 32);
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "announce");
+  #assert bt_be_write_bytes(w[..], raw[..], "udp://tracker.pirateface.co:6969/announce");
+  #assert bt_be_write_key(w[..], raw[..], "announce-list");
+  #assert bt_be_begin_list(w[..], raw[..]);
+  #assert bt_be_begin_list(w[..], raw[..]);
+  #assert bt_be_write_bytes(w[..], raw[..], "udp://tracker.pirateface.co:6969/announce");
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_begin_list(w[..], raw[..]);
+  #assert bt_be_write_bytes(w[..], raw[..], "http://tracker.pirateface.co:6969/announce");
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "info");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "file tree");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "mtp.safetensors");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "length");
+  #assert bt_be_write_int(w[..], raw[..], 635801416);
+  #assert bt_be_write_key(w[..], raw[..], "pieces root");
+  #assert bt_be_write_bytes(w[..], raw[..], cast(string) root_bytes[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "meta version");
+  #assert bt_be_write_int(w[..], raw[..], 2);
+  #assert bt_be_write_key(w[..], raw[..], "name");
+  #assert bt_be_write_bytes(w[..], raw[..], "mtp.safetensors");
+  #assert bt_be_write_key(w[..], raw[..], "piece length");
+  #assert bt_be_write_int(w[..], raw[..], 1048576);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "url-list");
+  #assert bt_be_begin_list(w[..], raw[..]);
+  #assert bt_be_write_bytes(w[..], raw[..], "https://pirateface.co/api/ws/thinkingmachines/Inkling-2-Mini/8ff1118af280688bd2542d9bafa8cabe0cae7e56/Inkling-2-Mini/");
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  n := bt_be_writer_finish(w[..]);
+  #assert n == 479;
+
+  files: [4] BtFileEntry;
+  arena: [256] u8;
+  meta := bt_metainfo_parse(raw[0..<n], files[..], arena[..]);
+  #assert meta.ok && meta.edition == BT_EDITION_V2 && !meta.has_v1 && meta.has_v2 && !meta.has_piece_layers;
+  #assert meta.file_count == 1 && meta.total_length == 635801416 && meta.piece_length == 1048576;
+  #assert cast(string) arena[files[0].path_off..<files[0].path_off + files[0].path_len] == "mtp.safetensors";
+  #assert files[0].has_pieces_root && bt_bytes_eq(files[0].pieces_root[..], root_bytes[..]);
+  #assert meta.tracker_count == 2 && meta.webseed_count == 1;
+
+  ih2_hex: [64] u8;
+  #assert bt_hex_encode_lower(meta.infohash_v2[..], ih2_hex[..]) == 64;
+  #assert cast(string) ih2_hex[..] == "70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b";
+
+  // With require_piece_layers = true, stripped multi-piece v2 torrent is refused:
+  #assert !bt_metainfo_parse_ex(raw[0..<n], files[..], arena[..], true).ok;
+
+  // Now test a pure-v2 multi-piece file WITH `piece layers` (3 pieces, piece_length = 32768 = 2 blocks/piece):
+  leaves: [160] u8; // 5 blocks -> 3 pieces (2, 2, 1 blocks)
+  for i: 0..<5 {
+    msg := [2] u8.['x', cast(u8) i];
+    _ = bt_sha256_bytes(msg[..], leaves[i * 32 ..< (i + 1) * 32]);
+  }
+  layer: [96] u8; // 3 * 32
+  #assert bt_merkle_root_from_leaves(leaves[0..<64], 2, 2, layer[0..<32]);
+  #assert bt_merkle_root_from_leaves(leaves[64..<128], 2, 2, layer[32..<64]);
+  #assert bt_merkle_root_from_leaves(leaves[128..<160], 1, 2, layer[64..<96]);
+  froot: [32] u8;
+  #assert bt_merkle_file_root_from_pieces(layer[..], 3, 2, froot[..]);
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "info");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "file tree");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "sub");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "empty.txt");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "length");
+  #assert bt_be_write_int(w[..], raw[..], 0);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "weights.bin");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "length");
+  #assert bt_be_write_int(w[..], raw[..], 70000);
+  #assert bt_be_write_key(w[..], raw[..], "pieces root");
+  #assert bt_be_write_bytes(w[..], raw[..], cast(string) froot[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "meta version");
+  #assert bt_be_write_int(w[..], raw[..], 2);
+  #assert bt_be_write_key(w[..], raw[..], "name");
+  #assert bt_be_write_bytes(w[..], raw[..], "pkg");
+  #assert bt_be_write_key(w[..], raw[..], "piece length");
+  #assert bt_be_write_int(w[..], raw[..], 32768);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "piece layers");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], cast(string) froot[..]);
+  #assert bt_be_write_bytes(w[..], raw[..], cast(string) layer[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "url-list");
+  #assert bt_be_write_bytes(w[..], raw[..], "https://cdn.example.com/pkg/");
+  #assert bt_be_end(w[..], raw[..]);
+  n2 := bt_be_writer_finish(w[..]);
+  #assert n2 > 0;
+
+  m2 := bt_metainfo_parse_ex(raw[0..<n2], files[..], arena[..], true);
+  #assert m2.ok && m2.has_piece_layers && m2.file_count == 2 && m2.webseed_count == 1;
+  #assert cast(string) arena[files[0].path_off..<files[0].path_off + files[0].path_len] == "sub/empty.txt";
+  #assert !files[0].has_pieces_root && files[0].length == 0;
+  #assert cast(string) arena[files[1].path_off..<files[1].path_off + files[1].path_len] == "sub/weights.bin";
+  #assert files[1].layer_end - files[1].layer_start == 96;
+
+  // Flipping 1 bit inside `piece layers` MUST fail Merkle validation!
+  raw[files[1].layer_start + 10] ^= 1;
+  #assert !bt_metainfo_parse(raw[0..<n2], files[..], arena[..]).ok;
+}
+
+#test "hybrid v1+v2 (with BEP 47 .pad) and legacy v1 single/multi-file metainfo parsing" {
+  raw: [1024] u8;
+  w: [1] BtBeWriter;
+  files: [4] BtFileEntry;
+  arena: [256] u8;
+
+  // Legacy v1 single-file torrent:
+  p20: [20] u8;
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "info");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "length");
+  #assert bt_be_write_int(w[..], raw[..], 100);
+  #assert bt_be_write_key(w[..], raw[..], "name");
+  #assert bt_be_write_bytes(w[..], raw[..], "hello.txt");
+  #assert bt_be_write_key(w[..], raw[..], "piece length");
+  #assert bt_be_write_int(w[..], raw[..], 16384);
+  #assert bt_be_write_key(w[..], raw[..], "pieces");
+  #assert bt_be_write_bytes(w[..], raw[..], cast(string) p20[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  nv1 := bt_be_writer_finish(w[..]);
+  mv1 := bt_metainfo_parse(raw[0..<nv1], files[..], arena[..]);
+  #assert mv1.ok && mv1.edition == BT_EDITION_V1 && mv1.has_v1 && !mv1.has_v2;
+  #assert mv1.file_count == 1 && mv1.total_length == 100;
+
+  // Hybrid multi-file torrent with BEP 47 `.pad/1-16380` + `.pad/2-16379`:
+  r_a: [32] u8; r_a[0] = 0x11;
+  r_b: [32] u8; r_b[0] = 0x22;
+  p40: [40] u8;
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "info");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "file tree");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "a.txt");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "length");
+  #assert bt_be_write_int(w[..], raw[..], 4);
+  #assert bt_be_write_key(w[..], raw[..], "pieces root");
+  #assert bt_be_write_bytes(w[..], raw[..], cast(string) r_a[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "dir");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "b.txt");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "length");
+  #assert bt_be_write_int(w[..], raw[..], 5);
+  #assert bt_be_write_key(w[..], raw[..], "pieces root");
+  #assert bt_be_write_bytes(w[..], raw[..], cast(string) r_b[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "files");
+  #assert bt_be_begin_list(w[..], raw[..]);
+  // file 1: a.txt (4B) + pad 16380B
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "length");
+  #assert bt_be_write_int(w[..], raw[..], 4);
+  #assert bt_be_write_key(w[..], raw[..], "path");
+  #assert bt_be_begin_list(w[..], raw[..]);
+  #assert bt_be_write_bytes(w[..], raw[..], "a.txt");
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "attr");
+  #assert bt_be_write_bytes(w[..], raw[..], "p");
+  #assert bt_be_write_key(w[..], raw[..], "length");
+  #assert bt_be_write_int(w[..], raw[..], 16380);
+  #assert bt_be_write_key(w[..], raw[..], "path");
+  #assert bt_be_begin_list(w[..], raw[..]);
+  #assert bt_be_write_bytes(w[..], raw[..], ".pad");
+  #assert bt_be_write_bytes(w[..], raw[..], "1-16380");
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  // file 2: dir/b.txt (5B) + pad 16379B
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "length");
+  #assert bt_be_write_int(w[..], raw[..], 5);
+  #assert bt_be_write_key(w[..], raw[..], "path");
+  #assert bt_be_begin_list(w[..], raw[..]);
+  #assert bt_be_write_bytes(w[..], raw[..], "dir");
+  #assert bt_be_write_bytes(w[..], raw[..], "b.txt");
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "attr");
+  #assert bt_be_write_bytes(w[..], raw[..], "p");
+  #assert bt_be_write_key(w[..], raw[..], "length");
+  #assert bt_be_write_int(w[..], raw[..], 16379);
+  #assert bt_be_write_key(w[..], raw[..], "path");
+  #assert bt_be_begin_list(w[..], raw[..]);
+  #assert bt_be_write_bytes(w[..], raw[..], ".pad");
+  #assert bt_be_write_bytes(w[..], raw[..], "2-16379");
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "meta version");
+  #assert bt_be_write_int(w[..], raw[..], 2);
+  #assert bt_be_write_key(w[..], raw[..], "name");
+  #assert bt_be_write_bytes(w[..], raw[..], "bundle");
+  #assert bt_be_write_key(w[..], raw[..], "piece length");
+  #assert bt_be_write_int(w[..], raw[..], 16384);
+  #assert bt_be_write_key(w[..], raw[..], "pieces");
+  #assert bt_be_write_bytes(w[..], raw[..], cast(string) p40[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "piece layers");
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  nh := bt_be_writer_finish(w[..]);
+  #assert nh > 0;
+
+  mh := bt_metainfo_parse_ex(raw[0..<nh], files[..], arena[..], true);
+  #assert mh.ok && mh.edition == BT_EDITION_HYBRID && mh.has_v1 && mh.has_v2 && mh.has_piece_layers;
+  #assert mh.file_count == 2 && mh.total_length == 9;
+  #assert cast(string) arena[files[0].path_off..<files[0].path_off + files[0].path_len] == "a.txt";
+  #assert cast(string) arena[files[1].path_off..<files[1].path_off + files[1].path_len] == "dir/b.txt";
+}

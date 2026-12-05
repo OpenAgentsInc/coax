@@ -1,0 +1,361 @@
+// Comprehensive boundary, refusal, capacity, and PirateFace parity checks for
+// `hybrid_builder.coax` (`#authority;`), loaded via `#load ... #test;`.
+
+#test "bt_torrent_path_lt, bt_sources_total_bytes, and bt_hash_v2_blocks_range oracle" {
+  // Exact component-by-component ordering vs raw string ordering:
+  // '-' (45) < '/' (47), yet ["a", "z"] < ["a-b", "z"] because "a" < "a-b"!
+  #assert bt_torrent_path_lt("a/z", "a-b/z");
+  #assert !bt_torrent_path_lt("a-b/z", "a/z");
+  #assert bt_torrent_path_lt("a/b", "a/b/c");
+  #assert !bt_torrent_path_lt("a/b/c", "a/b");
+  #assert !bt_torrent_path_lt("same/path", "same/path");
+  #assert bt_torrent_path_lt("dir/a", "dir/b");
+
+  ts := [2] BtBuildSource.[
+    BtBuildSource.{rel_path = "a", data = "hello"},
+    BtBuildSource.{rel_path = "b", data = "world!"}
+  ];
+  #assert bt_sources_total_bytes(ts[0..<0]) == 0;
+  #assert bt_sources_total_bytes(ts[..]) == 11;
+
+  // Cross-check `bt_hash_v2_blocks_range` directly against `bt_merkle_root_from_leaves`
+  // at `tree_d = 2` (`width = 4`) for 1, 2, 3, and 4 blocks (hits all carry/zero/occupied branches):
+  buf4: [65536] u8;
+  for i: 0..<65536 { buf4[i] = cast,trunc(u8) (i * 17 + 11); }
+  leaves4: [128] u8;
+  for b: 0..<4 {
+    bt_sha256_emit32(S_hash(cast(string) buf4[b * 16384..<(b + 1) * 16384]), leaves4[b * 32..<(b + 1) * 32]);
+  }
+  got32: [32] u8;
+  exp32: [32] u8;
+
+  // 1 block (`occupied = 0b001`): hits `!has_carry` at lvl=0 and `else if has_carry` at lvl=1:
+  bt_hash_v2_blocks_range(cast(string) buf4[..], 0, 16384, 2, got32[..], 0);
+  #assert bt_merkle_root_from_leaves(leaves4[0..<32], 1, 4, exp32[..]);
+  #assert bt_bytes_eq(got32[..], exp32[..]);
+
+  // 2 blocks (`occupied = 0b010`): hits `!occupied && !has_carry` at lvl=0 and `!has_carry` at lvl=1:
+  bt_hash_v2_blocks_range(cast(string) buf4[..], 0, 32768, 2, got32[..], 0);
+  #assert bt_merkle_root_from_leaves(leaves4[0..<64], 2, 4, exp32[..]);
+  #assert bt_bytes_eq(got32[..], exp32[..]);
+
+  // 3 blocks (`occupied = 0b011`): hits `!has_carry` at lvl=0 and `else` (carry + stack) at lvl=1:
+  bt_hash_v2_blocks_range(cast(string) buf4[..], 0, 49152, 2, got32[..], 0);
+  #assert bt_merkle_root_from_leaves(leaves4[0..<96], 3, 4, exp32[..]);
+  #assert bt_bytes_eq(got32[..], exp32[..]);
+
+  // 4 blocks (`n_blocks == width == 4`): hits `while` merge at lvl=0 & lvl=1 and `stack[tree_d * 32]`:
+  bt_hash_v2_blocks_range(cast(string) buf4[..], 0, 65536, 2, got32[..], 0);
+  #assert bt_merkle_root_from_leaves(leaves4[0..<128], 4, 4, exp32[..]);
+  #assert bt_bytes_eq(got32[..], exp32[..]);
+}
+
+#test "bt_hash_v2_file refusals, exact multiples, and non-pow2 multi-piece bpp padding" {
+  root32: [32] u8;
+  layer: [128] u8;
+  #assert bt_hash_v2_file("abc", 8192, root32[..], layer[..]) == -1;
+  #assert bt_hash_v2_file("abc", 24576, root32[..], layer[..]) == -1;
+  #assert bt_hash_v2_file("abc", 2147483648, root32[..], layer[..]) == -1;
+  #assert bt_hash_v2_file("abc", 1073741824, root32[..], layer[0..<0]) == 0;
+  #assert bt_hash_v2_file("abc", 16384, root32[0..<31], layer[..]) == -1;
+
+  // Empty file zeroes root32 and returns 0; 1-byte file hashes to non-zero SHA-256("x"):
+  root32[0] = 0x77;
+  #assert bt_hash_v2_file("", 16384, root32[..], layer[0..<0]) == 0 && root32[0] == 0;
+  #assert bt_hash_v2_file("x", 16384, root32[..], layer[0..<0]) == 0 && root32[0] == 0x2d;
+
+  // 3-piece file with `plen = 32768` (`bpp = 2`, `65537` bytes -> 3 pieces, padded to 4 pieces using `zero_tree[1]`!)
+  // AND exact `2 * plen = 32768` (`plen = 16384` -> exact 2 pieces, `64` bytes):
+  b5: [65537] u8;
+  for i: 0..<65537 { b5[i] = cast,trunc(u8) (i * 5 + 3); }
+  #assert bt_hash_v2_file(cast(string) b5[0..<32768], 16384, root32[..], layer[0..<64]) == 64;
+
+  r_single5: [32] u8;
+  #assert bt_hash_v2_file(cast(string) b5[..], 131072, r_single5[..], layer[0..<0]) == 0;
+  #assert bt_hash_v2_file(cast(string) b5[..], 32768, root32[..], layer[0..<95]) == -1;
+  #assert bt_hash_v2_file(cast(string) b5[..], 32768, root32[..], layer[0..<96]) == 96;
+  #assert bt_bytes_eq(root32[..], r_single5[..]);
+}
+
+#test "bt_v1_stream partial fills, zero-padding boundaries, and exact capacities" {
+  vs: [1] BtV1PieceStream;
+  p20: [20] u8;
+  p40: [40] u8;
+  exp20: [20] u8;
+
+  // 1-byte stream finish (`filled == 1 > 0`) into exact 20-byte buffer:
+  bt_v1_stream_init(vs[..], 64);
+  #assert bt_v1_stream_add(vs[..], "x", p20[0..<0]);
+  #assert bt_v1_stream_finish(vs[..], p20[0..<19]) == -1;
+  bt_v1_stream_init(vs[..], 64);
+  #assert bt_v1_stream_add(vs[..], "x", p20[..]);
+  #assert bt_v1_stream_finish(vs[..], p20[..]) == 20;
+  xb := [1] u8.['x'];
+  _ = bt_sha1_bytes(xb[..], exp20[..]);
+  #assert bt_bytes_eq(p20[..], exp20[..]);
+
+  // Cross-boundary `bt_v1_stream_add` when `filled > 0` (`20` + `50` = `70` across `plen = 64`):
+  comb: [70] u8;
+  for i: 0..<70 { comb[i] = cast(u8) ('a' + (i % 26)); }
+  bt_v1_stream_init(vs[..], 64);
+  #assert bt_v1_stream_add(vs[..], cast(string) comb[0..<20], p40[..]);
+  #assert !bt_v1_stream_add(vs[..], cast(string) comb[20..<70], p40[0..<19]);
+  bt_v1_stream_init(vs[..], 64);
+  #assert bt_v1_stream_add(vs[..], cast(string) comb[0..<20], p40[..]);
+  #assert bt_v1_stream_add(vs[..], cast(string) comb[20..<70], p40[..]);
+  #assert bt_v1_stream_finish(vs[..], p40[..]) == 40;
+  _ = bt_sha1_bytes(comb[0..<64], exp20[..]);
+  #assert bt_bytes_eq(p40[0..<20], exp20[..]);
+  _ = bt_sha1_bytes(comb[64..<70], exp20[..]);
+  #assert bt_bytes_eq(p40[20..<40], exp20[..]);
+
+  // `bt_v1_stream_add_zeros`: 0 zeros no-op, partial zeros (`filled < plen`), exact 1-zero completion, and cross-piece zeros:
+  zpiece: [64] u8;
+  for i: 0..<63 { zpiece[i] = 'k'; }
+  zpiece[63] = 0;
+  bt_v1_stream_init(vs[..], 64);
+  #assert bt_v1_stream_add(vs[..], cast(string) zpiece[0..<63], p20[..]);
+  #assert bt_v1_stream_add_zeros(vs[..], 0, p20[..]) && vs[0].written == 0;
+  #assert !bt_v1_stream_add_zeros(vs[..], 1, p20[0..<19]);
+  bt_v1_stream_init(vs[..], 64);
+  #assert bt_v1_stream_add(vs[..], cast(string) zpiece[0..<50], p20[..]);
+  #assert bt_v1_stream_add_zeros(vs[..], 13, p20[..]) && vs[0].written == 0 && vs[0].filled == 63;
+  zpiece2: [64] u8;
+  for i: 0..<50 { zpiece2[i] = 'k'; }
+  #assert bt_v1_stream_add_zeros(vs[..], 1, p20[..]) && vs[0].written == 20 && vs[0].filled == 0;
+  _ = bt_sha1_bytes(zpiece2[..], exp20[..]);
+  #assert bt_bytes_eq(p20[..], exp20[..]);
+
+  // Cross-piece `bt_v1_stream_add_zeros` when `filled = 20` and `count = 50` (`plen = 64` -> emits at 44, leaves `filled = 6`):
+  bt_v1_stream_init(vs[..], 64);
+  #assert bt_v1_stream_add_zeros(vs[..], 20, p40[..]) && vs[0].written == 0;
+  #assert bt_v1_stream_add_zeros(vs[..], 50, p40[..]) && vs[0].written == 20 && vs[0].filled == 6;
+}
+
+#test "bt_build_pure_v2_single_from_hashes and bt_build_pure_v2_single refusals & exact capacities" {
+  trackers := [1] string.["u"];
+  bad_tr_empty := [1] string.[""];
+  bad_utf8_b := [1] u8.[0xff];
+  bad_tr_utf8 := [1] string.[cast(string) bad_utf8_b[..]];
+  out: [1024] u8;
+  root32: [32] u8;
+  layer96: [96] u8;
+  files: [2] BtFileEntry;
+  arena: [128] u8;
+
+  // Valid 3-piece layer folding to `root32` with `plen = 32768` (`bpp = 2`, non-pow2 piece count `3`!):
+  for p: 0..<3 {
+    msg := [1] u8.[cast(u8) (p + 1)];
+    _ = bt_sha256_bytes(msg[..], layer96[p * 32..<(p + 1) * 32]);
+  }
+  #assert bt_merkle_file_root_from_pieces(layer96[..], 3, 2, root32[..]);
+
+  // Parameter validation refusals & boundary accepts:
+  #assert !bt_build_pure_v2_single_from_hashes("..", 10, root32[..], layer96[0..<0], 16384, trackers[..], "", out[..]).ok;
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", -1, root32[..], layer96[0..<0], 16384, trackers[..], "", out[..]).ok;
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", 10, root32[..], layer96[0..<0], 8192, trackers[..], "", out[..]).ok;
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", 10, root32[..], layer96[0..<0], 2147483648, trackers[..], "", out[..]).ok;
+  #assert bt_build_pure_v2_single_from_hashes("a.bin", 10, root32[..], layer96[0..<0], 1073741824, trackers[..], "", out[..]).ok;
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", 10, root32[..], layer96[0..<0], 16384, bad_tr_empty[..], "", out[..]).ok;
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", 10, root32[..], layer96[0..<0], 16384, bad_tr_utf8[..], "", out[..]).ok;
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", 10, root32[..], layer96[0..<0], 16384, trackers[..], cast(string) bad_utf8_b[..], out[..]).ok;
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", 1, root32[0..<31], layer96[0..<0], 16384, trackers[..], "", out[..]).ok;
+
+  // Empty file (`file_length = 0`) succeeds with empty `pieces_root32[0..<0]`; `file_length = 1` emits `pieces root`:
+  #assert bt_build_pure_v2_single_from_hashes("empty.bin", 0, root32[0..<0], layer96[0..<0], 16384, trackers[0..<0], "", out[..]).ok;
+  r_one := bt_build_pure_v2_single_from_hashes("one.bin", 1, root32[..], layer96[0..<0], 16384, trackers[0..<0], "w", out[..]);
+  #assert r_one.ok;
+  m_one := bt_metainfo_parse_ex(out[0..<r_one.torrent_len], files[..], arena[..], true);
+  #assert m_one.ok && files[0].has_pieces_root && m_one.webseed_count == 1;
+
+  // Single-piece (`file_length == piece_length`) vs multi-piece (`65537` & `98304` with `plen = 32768`, `bpp = 2`):
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", 32768, root32[..], layer96[0..<32], 32768, trackers[..], "", out[..]).ok;
+  r_sp_exact := bt_build_pure_v2_single_from_hashes("a.bin", 32768, root32[..], layer96[0..<0], 32768, trackers[..], "", out[..]);
+  #assert r_sp_exact.ok && bt_metainfo_parse_ex(out[0..<r_sp_exact.torrent_len], files[..], arena[..], true).ok;
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", 65537, root32[..], layer96[0..<64], 32768, trackers[..], "", out[..]).ok;
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", 98305, root32[..], layer96[..], 32768, trackers[..], "", out[..]).ok;
+  bad_layer := layer96;
+  bad_layer[0] ^= 1;
+  #assert !bt_build_pure_v2_single_from_hashes("a.bin", 65537, root32[..], bad_layer[..], 32768, trackers[..], "", out[..]).ok;
+
+  ok_res := bt_build_pure_v2_single_from_hashes("a.bin", 98304, root32[..], layer96[..], 32768, trackers[..], "https://w/a.bin", out[..]);
+  #assert ok_res.ok && ok_res.info_end > ok_res.info_start;
+  #assert bt_metainfo_parse_ex(out[0..<ok_res.torrent_len], files[..], arena[..], true).ok;
+  for cap: 0..<ok_res.torrent_len {
+    #assert !bt_build_pure_v2_single_from_hashes("a.bin", 98304, root32[..], layer96[..], 32768, trackers[..], "https://w/a.bin", out[0..<cap]).ok;
+  }
+
+  #assert !bt_build_pure_v2_single("a.bin", "x", -1, trackers[..], "", layer96[..], out[..]).ok;
+  b_two: [16385] u8;
+  b_two[0] = 7;
+  #assert !bt_build_pure_v2_single("a.bin", cast(string) b_two[..], 16384, trackers[..], "", layer96[0..<63], out[..]).ok;
+}
+
+#test "bt_build_hybrid single-file, depth/file-count bounds, and writer truncation" {
+  trackers := [1] string.["udp://t:6969"];
+  bad_utf8_b := [1] u8.[0xff];
+  v1_buf: [256] u8;
+  v2_buf: [256] u8;
+  out: [2048] u8;
+  files: [4] BtFileEntry;
+  arena: [256] u8;
+
+  // 1. Single-file hybrid (`sources.count == 1`): NO `.pad` entry emitted (`files` list has 1 entry, exact len checked):
+  one_src := [1] BtBuildSource.[BtBuildSource.{rel_path = "sub/only.txt", data = "hello"}];
+  r1 := bt_build_hybrid("single-hyb", one_src[..], 0, trackers[0..<0], "w", v1_buf[..], v2_buf[..], out[..]);
+  #assert r1.ok && r1.has_v1 && r1.has_v2 && r1.info_end > r1.info_start;
+  files_sp := bt_be_dict_find(out[0..<r1.torrent_len], r1.info_start, r1.info_end, "files");
+  #assert files_sp.ok && cast(string) out[files_sp.start..<files_sp.end] == "ld6:lengthi5e4:pathl3:sub8:only.txteee";
+  m1 := bt_metainfo_parse_ex(out[0..<r1.torrent_len], files[..], arena[..], true);
+  #assert m1.ok && m1.edition == BT_EDITION_HYBRID && m1.piece_length == 262144 && m1.webseed_count == 1;
+
+  for cap: 0..<r1.torrent_len {
+    #assert !bt_build_hybrid("single-hyb", one_src[..], 16384, trackers[..], "w", v1_buf[..], v2_buf[..], out[0..<cap]).ok;
+  }
+
+  // `bt_write_file_tree_sorted` common-prefix boundary (`a/longdir/x.bin` -> `b/c` -> `b/d` catches `common <= min_d` OOB!)
+  // plus exact 32-component path accepted and 33-component path rejected:
+  d32 := "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a";
+  d33 := "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a";
+  s32 := [1] BtBuildSource.[BtBuildSource.{rel_path = d32, data = ""}];
+  s33 := [1] BtBuildSource.[BtBuildSource.{rel_path = d33, data = ""}];
+  #assert bt_build_hybrid("ok", s32[..], 16384, trackers[0..<0], "", v1_buf[..], v2_buf[..], out[..]).ok;
+  #assert !bt_build_hybrid("ok", s33[..], 16384, trackers[0..<0], "", v1_buf[..], v2_buf[..], out[..]).ok;
+
+  prefix_srcs := [6] BtBuildSource.[
+    BtBuildSource.{rel_path = "a/longdir/x.bin", data = ""},
+    BtBuildSource.{rel_path = "b/c", data = ""},
+    BtBuildSource.{rel_path = "b/d", data = ""},
+    BtBuildSource.{rel_path = "d1/d2/a.bin", data = ""},
+    BtBuildSource.{rel_path = "d1/d2/b.bin", data = ""},
+    BtBuildSource.{rel_path = "d1/d3/c.bin", data = ""}
+  ];
+  files8: [8] BtFileEntry;
+  rp := bt_build_hybrid("pref", prefix_srcs[..], 16384, trackers[0..<0], "", v1_buf[..], v2_buf[..], out[..]);
+  #assert rp.ok && bt_metainfo_parse_ex(out[0..<rp.torrent_len], files8[..], arena[..], true).ok;
+
+  // Input validation refusals & `plen = 1 << 30` accept:
+  #assert bt_build_hybrid("ok", one_src[..], 1073741824, trackers[0..<0], "", v1_buf[..], v2_buf[..], out[..]).ok;
+  #assert !bt_build_hybrid("single-hyb", one_src[..], 16384, trackers[..], "", v1_buf[0..<19], v2_buf[..], out[..]).ok;
+  #assert !bt_build_hybrid("..", one_src[..], 16384, trackers[..], "", v1_buf[..], v2_buf[..], out[..]).ok;
+  #assert !bt_build_hybrid("ok", one_src[0..<0], 16384, trackers[..], "", v1_buf[..], v2_buf[..], out[..]).ok;
+  #assert !bt_build_hybrid("ok", one_src[..], 8192, trackers[..], "", v1_buf[..], v2_buf[..], out[..]).ok;
+  #assert !bt_build_hybrid("ok", one_src[..], 2147483648, trackers[..], "", v1_buf[..], v2_buf[..], out[..]).ok;
+  #assert !bt_build_hybrid("ok", one_src[..], 16384, trackers[..], cast(string) bad_utf8_b[..], v1_buf[..], v2_buf[..], out[..]).ok;
+  bad_tr := [1] string.[""];
+  #assert !bt_build_hybrid("ok", one_src[..], 16384, bad_tr[..], "", v1_buf[..], v2_buf[..], out[..]).ok;
+  bad_path_src := [1] BtBuildSource.[BtBuildSource.{rel_path = "../escape", data = "x"}];
+  #assert !bt_build_hybrid("ok", bad_path_src[..], 16384, trackers[..], "", v1_buf[..], v2_buf[..], out[..]).ok;
+  pad_src := [1] BtBuildSource.[BtBuildSource.{rel_path = ".pad/1-10", data = "x"}];
+  #assert !bt_build_hybrid("ok", pad_src[..], 16384, trackers[..], "", v1_buf[..], v2_buf[..], out[..]).ok;
+  ci_src := [2] BtBuildSource.[
+    BtBuildSource.{rel_path = "Readme.md", data = "a"},
+    BtBuildSource.{rel_path = "readme.md", data = "b"}
+  ];
+  #assert !bt_build_hybrid("ok", ci_src[..], 16384, trackers[..], "", v1_buf[..], v2_buf[..], out[..]).ok;
+}
+
+#test "bt_build_hybrid exact BT_BUILD_MAX_FILES (256 accepted, 257 rejected)" {
+  names_buf: [771] u8;
+  many: [257] BtBuildSource;
+  hex_ch := "0123456789abcdef";
+  for i: 0..<257 {
+    off := i * 3;
+    names_buf[off] = cast(u8) ('a' + (i / 256));
+    names_buf[off + 1] = hex_ch[(i / 16) % 16];
+    names_buf[off + 2] = hex_ch[i % 16];
+    many[i] = BtBuildSource.{rel_path = cast(string) names_buf[off..<off + 3], data = ""};
+  }
+  v1_s: [64] u8;
+  v2_s: [64] u8;
+  out_big: [32768] u8;
+  trs: [1] string;
+  #assert bt_build_hybrid("max-ok", many[0..<256], 16384, trs[0..<0], "", v1_s[..], v2_s[..], out_big[..]).ok;
+  #assert !bt_build_hybrid("max-no", many[0..<257], 16384, trs[0..<0], "", v1_s[..], v2_s[..], out_big[..]).ok;
+}
+
+#test "bt_build_hybrid 2-file reverse sort, 1-byte pad, exact scratch, and 3-layer reverse root sort" {
+  trackers := [1] string.["udp://t:6969"];
+  v1_buf: [512] u8;
+  v2_buf: [512] u8;
+  out: [4096] u8;
+  files6: [6] BtFileEntry;
+  arena: [256] u8;
+
+  // 1. 2-file reversed input (`["z.bin", "a.bin"]`), 1-byte `"a.bin"` + 16385-byte `"z.bin"`,
+  //    exact `v2_buf[0..<64]` capacity (`layer_used == 0`), and `fcount == 2` padded check (`60` v1 piece bytes!):
+  mp_a: [16385] u8; mp_a[0] = 9;
+  two_rev := [2] BtBuildSource.[
+    BtBuildSource.{rel_path = "z.bin", data = cast(string) mp_a[..]},
+    BtBuildSource.{rel_path = "a.bin", data = "x"}
+  ];
+  #assert !bt_build_hybrid("cap-hyb", two_rev[..], 16384, trackers[..], "", v1_buf[0..<19], v2_buf[0..<64], out[..]).ok;
+  #assert !bt_build_hybrid("cap-hyb", two_rev[..], 16384, trackers[..], "", v1_buf[0..<39], v2_buf[0..<64], out[..]).ok;
+  #assert !bt_build_hybrid("cap-hyb", two_rev[..], 16384, trackers[..], "", v1_buf[..], v2_buf[0..<63], out[..]).ok;
+  ok_two := bt_build_hybrid("cap-hyb", two_rev[..], 16384, trackers[..], "", v1_buf[0..<60], v2_buf[0..<64], out[..]);
+  #assert ok_two.ok;
+  m_two := bt_metainfo_parse_ex(out[0..<ok_two.torrent_len], files6[..], arena[..], true);
+  #assert m_two.ok && m_two.file_count == 2 && m_two.pieces_v1_end - m_two.pieces_v1_start == 60;
+  #assert cast(string) arena[files6[0].path_off..<files6[0].path_off + files6[0].path_len] == "a.bin";
+  #assert cast(string) arena[files6[1].path_off..<files6[1].path_off + files6[1].path_len] == "z.bin";
+
+  // Multi-piece file at sorted `idx == 0` (`"a_mp.bin"` < `"z_sp.bin"`):
+  idx0_mp := [2] BtBuildSource.[
+    BtBuildSource.{rel_path = "a_mp.bin", data = cast(string) mp_a[..]},
+    BtBuildSource.{rel_path = "z_sp.bin", data = "x"}
+  ];
+  r_idx0 := bt_build_hybrid("idx0-mp", idx0_mp[..], 16384, trackers[0..<0], "", v1_buf[..], v2_buf[..], out[..]);
+  #assert r_idx0.ok && bt_metainfo_parse_ex(out[0..<r_idx0.torrent_len], files6[..], arena[..], true).ok;
+
+  // 2. Exact 1-byte pad (`16383` bytes + `1` pad zero = `16384` piece 0) AND exact `16384` aligned file (`0` pad):
+  f_16383: [16383] u8; f_16383[0] = 0x42;
+  f_16384: [16384] u8; f_16384[0] = 0x55;
+  pad1_srcs := [2] BtBuildSource.[
+    BtBuildSource.{rel_path = "p0.bin", data = cast(string) f_16383[..]},
+    BtBuildSource.{rel_path = "p1.bin", data = cast(string) f_16384[..]}
+  ];
+  r_pad1 := bt_build_hybrid("pad1", pad1_srcs[..], 16384, trackers[0..<0], "", v1_buf[..], v2_buf[0..<0], out[..]);
+  #assert r_pad1.ok;
+  m_pad1 := bt_metainfo_parse_ex(out[0..<r_pad1.torrent_len], files6[..], arena[..], true);
+  #assert m_pad1.ok && m_pad1.pieces_v1_end - m_pad1.pieces_v1_start == 40;
+  f_16383_padded: [16384] u8; f_16383_padded[0] = 0x42;
+  exp_p0: [20] u8;
+  _ = bt_sha1_bytes(f_16383_padded[..], exp_p0[..]);
+  #assert bt_bytes_eq(out[m_pad1.pieces_v1_start..<m_pad1.pieces_v1_start + 20], exp_p0[..]);
+
+  // 3. 3 distinct multi-piece files arranged in strictly DESCENDING `pieces_root` order
+  //    (so `layer_order` shifts by 1 on 2nd and by 2 on 3rd!) PLUS a duplicate of the smallest root (`k == 0`!):
+  c0: [16385] u8; c0[0] = 1;
+  c1: [16385] u8; c1[0] = 2;
+  c2: [16385] u8; c2[0] = 3;
+  rc0: [32] u8; rc1: [32] u8; rc2: [32] u8;
+  ltmp: [64] u8;
+  _ = bt_hash_v2_file(cast(string) c0[..], 16384, rc0[..], ltmp[..]);
+  _ = bt_hash_v2_file(cast(string) c1[..], 16384, rc1[..], ltmp[..]);
+  _ = bt_hash_v2_file(cast(string) c2[..], 16384, rc2[..], ltmp[..]);
+
+  // Sort the 3 payloads by `pieces_root` descending (`hi > mid > lo`):
+  d_arr := [3] string.[cast(string) c0[..], cast(string) c1[..], cast(string) c2[..]];
+  r_arr := [3] [32] u8.[rc0, rc1, rc2];
+  for a: 0..<3 {
+    for b: a + 1..<3 {
+      ra := r_arr[a];
+      rb := r_arr[b];
+      if bt_be_bytes_lt(cast(string) ra[..], cast(string) rb[..]) {
+        r_arr[a] = rb; r_arr[b] = ra;
+        td := d_arr[a]; d_arr[a] = d_arr[b]; d_arr[b] = td;
+      }
+    }
+  }
+  layer_srcs := [5] BtBuildSource.[
+    BtBuildSource.{rel_path = "0_empty.txt", data = ""},
+    BtBuildSource.{rel_path = "1_hi.bin", data = d_arr[0]},
+    BtBuildSource.{rel_path = "2_mid.bin", data = d_arr[1]},
+    BtBuildSource.{rel_path = "3_lo.bin", data = d_arr[2]},
+    BtBuildSource.{rel_path = "4_dup_lo.bin", data = d_arr[2]}
+  ];
+  rl := bt_build_hybrid("layers3", layer_srcs[..], 16384, trackers[..], "", v1_buf[..], v2_buf[..], out[..]);
+  #assert rl.ok;
+  ml := bt_metainfo_parse_ex(out[0..<rl.torrent_len], files6[..], arena[..], true);
+  #assert ml.ok && ml.file_count == 5 && ml.has_piece_layers;
+}

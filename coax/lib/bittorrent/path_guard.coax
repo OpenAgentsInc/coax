@@ -1,0 +1,347 @@
+// Strict BitTorrent path confinement, UTF-8 validation, Windows device-name
+// blocking, case-folded collision detection, and BEP 47 pad-file detection.
+// Matches and hardens pirateface_cli/src/pirateface/listing.py.
+#authority;
+
+BT_MAX_COMPONENT_BYTES :: 255;
+BT_MAX_PATH_BYTES :: 1024;
+
+// Strict RFC 3629 UTF-8 validation: rejects overlong encodings, UTF-16
+// surrogates (U+D800..U+DFFF), code points > U+10FFFF, and truncated sequences.
+bt_utf8_valid :: (s: string) -> bool #effects(all) {
+  i := 0;
+  while i < s.count {
+    c := s[i];
+    if c < 0x80 {
+      i += 1;
+      continue;
+    }
+    if c < 0xc2 || c > 0xf4 { return false; }
+    extra := ifx c >= 0xf0 then 3 else ifx c >= 0xe0 then 2 else 1;
+    if s.count - i <= extra { return false; }
+    low := ifx c == 0xe0 then cast(u8) 0xa0 else ifx c == 0xf0 then cast(u8) 0x90 else cast(u8) 0x80;
+    high := ifx c == 0xed then cast(u8) 0x9f else ifx c == 0xf4 then cast(u8) 0x8f else cast(u8) 0xbf;
+    b1 := s[i + 1];
+    if b1 < low || b1 > high { return false; }
+    for k: 2..<extra + 1 {
+      bk := s[i + k];
+      if bk < 0x80 || bk > 0xbf { return false; }
+    }
+    i += extra + 1;
+  }
+  return true;
+}
+
+bt_ascii_lower :: (c: u8) -> u8 #effects(all) {
+  if c >= 'A' && c <= 'Z' { return c + 32; }
+  return c;
+}
+
+// Caller guarantees `stem.count >= target.count` (`target` is lowercase ASCII).
+bt_stem_prefix_ci :: (stem: string, target: string) -> bool #effects(all) {
+  for i: 0..<target.count {
+    if bt_ascii_lower(stem[i]) != target[i] { return false; }
+  }
+  return true;
+}
+
+// True when stem (the part of a component before the first '.', or the whole
+// component) names a Windows reserved device: CON, PRN, AUX, NUL, CONIN$,
+// CONOUT$, COM0..COM9, LPT0..LPT9, or UTF-8 superscripts COM¹..³ / LPT¹..³.
+bt_is_windows_reserved_stem :: (stem: string) -> bool #effects(all) {
+  if stem.count == 3 {
+    return bt_stem_prefix_ci(stem, "con")
+        || bt_stem_prefix_ci(stem, "prn")
+        || bt_stem_prefix_ci(stem, "aux")
+        || bt_stem_prefix_ci(stem, "nul");
+  }
+  if stem.count == 4 {
+    if bt_stem_prefix_ci(stem, "com") || bt_stem_prefix_ci(stem, "lpt") {
+      d := stem[3];
+      return d >= '0' && d <= '9';
+    }
+    return false;
+  }
+  if stem.count == 5 {
+    if bt_stem_prefix_ci(stem, "com") || bt_stem_prefix_ci(stem, "lpt") {
+      // UTF-8 for U+00B2 ('²'), U+00B3 ('³'), U+00B9 ('¹')
+      return stem[3] == 0xc2 && (stem[4] == 0xb2 || stem[4] == 0xb3 || stem[4] == 0xb9);
+    }
+    return false;
+  }
+  if stem.count == 6 {
+    return bt_stem_prefix_ci(stem, "conin$");
+  }
+  if stem.count == 7 {
+    return bt_stem_prefix_ci(stem, "conout$");
+  }
+  return false;
+}
+
+bt_char_forbidden :: (c: u8) -> bool #effects(all) {
+  if c <= 0x1f || c == 0x7f { return true; }
+  return c == '/' || c == '\\' || c == '<' || c == '>'
+      || c == ':' || c == '"' || c == '|' || c == '?' || c == '*';
+}
+
+// Validate a single path component (torrent name or one element of file path).
+// Note: ".", "..", "...", and trailing dots/spaces are all rejected by `last == '.' || last == ' '`.
+bt_component_safe :: (comp: string) -> bool #effects(all) {
+  if comp.count == 0 || comp.count > BT_MAX_COMPONENT_BYTES { return false; }
+  if !bt_utf8_valid(comp) { return false; }
+  last := comp[comp.count - 1];
+  if last == '.' || last == ' ' { return false; }
+  dot := comp.count;
+  for i: 0..<comp.count {
+    c := comp[i];
+    if bt_char_forbidden(c) { return false; }
+    if c == '.' && dot == comp.count { dot = i; }
+  }
+  if bt_is_windows_reserved_stem(comp[0..<dot]) { return false; }
+  return true;
+}
+
+// Validate a '/'-separated relative path inside a torrent folder.
+// Rejects empty paths (via empty component), >1024 bytes, leading/trailing/empty
+// '/' segments, traversal segments, control/invalid bytes, and Windows device stems.
+bt_rel_path_safe :: (rel: string) -> bool #effects(all) {
+  if rel.count > BT_MAX_PATH_BYTES { return false; }
+  start := 0;
+  i := 0;
+  while i <= rel.count {
+    if i == rel.count || rel[i] == '/' {
+      if !bt_component_safe(rel[start..<i]) { return false; }
+      start = i + 1;
+    }
+    i += 1;
+  }
+  return true;
+}
+
+// True when two relative paths collide on a case-insensitive filesystem:
+// either they fold to the same path, or one names a file where the other
+// needs a directory prefix.
+bt_paths_conflict_ci :: (a: string, b: string) -> bool #effects(all) {
+  n := ifx a.count < b.count then a.count else b.count; // mutant: equivalent // equal counts yield the same minimum
+  for i: 0..<n {
+    if bt_ascii_lower(a[i]) != bt_ascii_lower(b[i]) { return false; }
+  }
+  if a.count == b.count { return true; }
+  if a.count < b.count { return b[a.count] == '/'; } // mutant: equivalent // a.count == b.count already returned above
+  return a[b.count] == '/';
+}
+
+// True when all relative paths in `paths` are distinct and non-conflicting
+// under ASCII case-folding (including file-vs-folder prefix collisions).
+bt_paths_distinct_ci :: (paths: [] string) -> bool #effects(all) {
+  for i: 0..<paths.count {
+    for j: i + 1..<paths.count {
+      if bt_paths_conflict_ci(paths[i], paths[j]) { return false; }
+    }
+  }
+  return true;
+}
+
+// BEP 47 pad file detection: true if `attr` contains 'p' or first component is ".pad".
+bt_is_pad_file :: (attr: string, first_comp: string) -> bool #effects(all) {
+  if first_comp == ".pad" { return true; }
+  for c: attr {
+    if c == 'p' { return true; }
+  }
+  return false;
+}
+
+// Convenience check on a '/'-joined relative path plus attr string.
+bt_is_pad_rel_path :: (attr: string, rel_path: string) -> bool #effects(all) {
+  if rel_path == ".pad" { return true; }
+  if rel_path.count >= 5 && rel_path[0..<5] == ".pad/" { return true; }
+  return bt_is_pad_file(attr, "");
+}
+
+// BEP 47 symlink attribute check ('l' in attr), which listings must refuse.
+bt_has_symlink_attr :: (attr: string) -> bool #effects(all) {
+  for c: attr {
+    if c == 'l' { return true; }
+  }
+  return false;
+}
+
+// ---- Tests ----
+
+bt_pg_hex_nibble :: (c: u8) -> u8 #effects(all) {
+  if c >= 'a' { return c - 'a' + 10; }
+  return c - '0';
+}
+
+bt_pg_hex_str :: (hex: string, out: [] u8) -> string #effects(all) {
+  n := hex.count / 2;
+  for i: 0..<n {
+    out[i] = bt_pg_hex_nibble(hex[2 * i]) * 16 + bt_pg_hex_nibble(hex[2 * i + 1]);
+  }
+  return cast(string) out[0..<n];
+}
+
+#test "strict UTF-8 validation rejects overlongs, surrogates, >U+10FFFF, and cuts" {
+  #assert bt_utf8_valid("") && bt_utf8_valid("model-00001-of-00004.safetensors");
+  hb: [16] u8;
+  valid := [9] string.[
+    "7f",
+    "c280",
+    "dfbf",
+    "e0a080",
+    "ed9fbf",
+    "ee8080",
+    "f0908080",
+    "f48fbfbf",
+    "c28041"
+  ];
+  for v: valid { #assert bt_utf8_valid(bt_pg_hex_str(v, hb[..])); }
+
+  b: [5] u8;
+  // Lone continuation, invalid byte immediately after valid multibyte, and invalid lead bytes.
+  b[0] = 0x80; #assert !bt_utf8_valid(cast(string) b[0..<1]);
+  b[0] = 0xc2; b[1] = 0x80; b[2] = 0x80; #assert !bt_utf8_valid(cast(string) b[0..<3]);
+  b[0] = 0xbf; #assert !bt_utf8_valid(cast(string) b[0..<1]);
+  b[0] = 0xc0; b[1] = 0xaf; #assert !bt_utf8_valid(cast(string) b[0..<2]);
+  b[0] = 0xc1; b[1] = 0xbf; #assert !bt_utf8_valid(cast(string) b[0..<2]);
+  b[0] = 0xf5; b[1] = 0x80; b[2] = 0x80; b[3] = 0x80; #assert !bt_utf8_valid(cast(string) b[0..<4]);
+  b[0] = 0xff; #assert !bt_utf8_valid(cast(string) b[0..<1]);
+
+  // Overlong 3-byte and 4-byte forms.
+  b[0] = 0xe0; b[1] = 0x9f; b[2] = 0xbf; #assert !bt_utf8_valid(cast(string) b[0..<3]);
+  b[0] = 0xf0; b[1] = 0x8f; b[2] = 0xbf; b[3] = 0xbf; #assert !bt_utf8_valid(cast(string) b[0..<4]);
+
+  // Surrogates U+D800..U+DFFF.
+  b[0] = 0xed; b[1] = 0xa0; b[2] = 0x80; #assert !bt_utf8_valid(cast(string) b[0..<3]);
+  b[0] = 0xed; b[1] = 0xbf; b[2] = 0xbf; #assert !bt_utf8_valid(cast(string) b[0..<3]);
+
+  // Above U+10FFFF (U+110000 = F4 90 80 80).
+  b[0] = 0xf4; b[1] = 0x90; b[2] = 0x80; b[3] = 0x80; #assert !bt_utf8_valid(cast(string) b[0..<4]);
+
+  // Truncated multi-byte sequences at offset 0 AND offset > 0, plus bad continuation bytes.
+  b[0] = 0xc2; #assert !bt_utf8_valid(cast(string) b[0..<1]);
+  b[0] = 'a'; b[1] = 0xe2; b[2] = 0x82; #assert !bt_utf8_valid(cast(string) b[0..<3]);
+  b[0] = 0xe2; b[1] = 0x82; #assert !bt_utf8_valid(cast(string) b[0..<2]);
+  b[0] = 0xf0; b[1] = 0x90; b[2] = 0x80; #assert !bt_utf8_valid(cast(string) b[0..<3]);
+  b[0] = 0xc2; b[1] = 0x7f; #assert !bt_utf8_valid(cast(string) b[0..<2]);
+  b[0] = 0xc2; b[1] = 0xc0; #assert !bt_utf8_valid(cast(string) b[0..<2]);
+  b[0] = 0xe2; b[1] = 0x82; b[2] = 0x7f; #assert !bt_utf8_valid(cast(string) b[0..<3]);
+  b[0] = 0xe2; b[1] = 0x82; b[2] = 0xc0; #assert !bt_utf8_valid(cast(string) b[0..<3]);
+  b[0] = 0xf0; b[1] = 0x90; b[2] = 0x80; b[3] = 0x7f; #assert !bt_utf8_valid(cast(string) b[0..<4]);
+  b[0] = 0xf0; b[1] = 0x90; b[2] = 0x80; b[3] = 0xc0; #assert !bt_utf8_valid(cast(string) b[0..<4]);
+}
+
+#test "component and relative path confinement rules" {
+  #assert bt_component_safe("README.md");
+  #assert bt_component_safe("x");
+  #assert bt_component_safe(".gitattributes");
+  #assert bt_component_safe("a.b.c");
+  #assert bt_component_safe("XON") && bt_component_safe("CON1") && bt_component_safe("COM10") && bt_component_safe("LPT10");
+  #assert bt_component_safe("NULL") && bt_component_safe("PRINTER") && bt_component_safe("AUXILIARY");
+  #assert bt_component_safe("COMA.txt") && bt_component_safe("LPTX.txt") && bt_component_safe("CONIN1") && bt_component_safe("CONOUT1");
+  #assert !bt_is_windows_reserved_stem("COM:") && !bt_is_windows_reserved_stem("COM/");
+  #assert bt_is_windows_reserved_stem("COM0") && bt_is_windows_reserved_stem("COM9");
+
+  // Traversal, empty, trailing dot/space, slashes at index 0 and middle, Windows punctuation, control chars.
+  bad_comps := [24] string.[
+    "", ".", "..", "foo.", "foo ", " ", "...",
+    "/ab", "\\ab", "a/b", "a\\b", "C:foo", "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b",
+    "con", "CON", "Prn.txt", "aux.tar.gz", "NUL.safetensors", "conin$.log"
+  ];
+  for bc: bad_comps { #assert !bt_component_safe(bc); }
+  #assert !bt_component_safe("CONOUT$") && !bt_component_safe("conout$.bin");
+
+  // COM0..COM9 and LPT0..LPT9 (bare and with extension), plus COM¹..³ / LPT¹..³.
+  for d: 0..<10 {
+    c_buf: [8] u8;
+    c_buf[0] = 'c'; c_buf[1] = 'o'; c_buf[2] = 'm'; c_buf[3] = cast(u8) ('0' + d);
+    #assert !bt_component_safe(cast(string) c_buf[0..<4]);
+    c_buf[4] = '.'; c_buf[5] = 'a';
+    #assert !bt_component_safe(cast(string) c_buf[0..<6]);
+    c_buf[0] = 'L'; c_buf[1] = 'P'; c_buf[2] = 'T';
+    #assert !bt_component_safe(cast(string) c_buf[0..<4]);
+    #assert !bt_component_safe(cast(string) c_buf[0..<6]);
+  }
+  hb: [16] u8;
+  sup_hex := [6] string.["434f4dc2b9", "434f4dc2b22e62696e", "434f4dc2b3", "6c7074c2b9", "6c7074c2b2", "4c5054c2b32e78"];
+  for sp: sup_hex { #assert !bt_component_safe(bt_pg_hex_str(sp, hb[..])); }
+  #assert bt_component_safe(bt_pg_hex_str("434f4dc2b5", hb[..]));
+  #assert bt_component_safe(bt_pg_hex_str("434f4dc380", hb[..]));
+  #assert bt_component_safe(bt_pg_hex_str("414243c2b9", hb[..]));
+
+  // Control bytes 0x00..0x1F and 0x7F rejected (at index 0 too!); 0x20 (' ') allowed in middle.
+  #assert bt_component_safe("hello world");
+  ctl: [3] u8; ctl[1] = 'a'; ctl[2] = 'b';
+  for c: 0..<32 {
+    ctl[0] = cast(u8) c;
+    #assert !bt_component_safe(cast(string) ctl[..]);
+  }
+  ctl[0] = 0x7f;
+  #assert !bt_component_safe(cast(string) ctl[..]);
+  ctl[0] = 0xff;
+  #assert !bt_component_safe(cast(string) ctl[..]);
+
+  // Exact 255-byte component boundary.
+  comp_buf: [256] u8;
+  for i: 0..<256 { comp_buf[i] = 'a'; }
+  #assert bt_component_safe(cast(string) comp_buf[0..<255]);
+  #assert !bt_component_safe(cast(string) comp_buf[0..<256]);
+
+  // Relative path checks, 1-char path ("a"), and exact 1024-byte path boundary.
+  #assert bt_rel_path_safe("a");
+  #assert bt_rel_path_safe("weights/model-00001.safetensors");
+  #assert bt_rel_path_safe("tokenizer.json");
+  bad_paths := [10] string.[
+    "", "/", "/a", "a/", "a//b", "../secret", "a/../b", "a/./b", "a/CON/b", "a\\b"
+  ];
+  for bp: bad_paths { #assert !bt_rel_path_safe(bp); }
+
+  path_buf: [1025] u8;
+  for i: 0..<1025 {
+    path_buf[i] = ifx (i + 1) % 65 == 0 then cast(u8) '/' else cast(u8) 'x';
+  }
+  #assert bt_rel_path_safe(cast(string) path_buf[0..<1024]);
+  #assert !bt_rel_path_safe(cast(string) path_buf[0..<1025]);
+}
+
+#test "case-folded collisions, ASCII case boundaries, and BEP 47 pad/symlink helpers" {
+  // Exact ASCII case-folding boundaries: '@' (64) != '`' (96), 'A' (65) == 'a' (97),
+  // 'Z' (90) == 'z' (122), '[' (91) != '{' (123).
+  #assert bt_ascii_lower('@') == '@' && bt_ascii_lower('A') == 'a';
+  #assert bt_ascii_lower('Z') == 'z' && bt_ascii_lower('[') == '[';
+
+  at_pair := [2] string.["@", "`"];
+  #assert bt_paths_distinct_ci(at_pair[..]);
+  br_pair := [2] string.["[", "{"];
+  #assert bt_paths_distinct_ci(br_pair[..]);
+  a_pair := [2] string.["A", "a"];
+  #assert !bt_paths_distinct_ci(a_pair[..]);
+  z_pair := [2] string.["Z", "z"];
+  #assert !bt_paths_distinct_ci(z_pair[..]);
+  first_diff := [2] string.["xbc", "ybc"];
+  #assert bt_paths_distinct_ci(first_diff[..]);
+
+  ok_list := [4] string.["README.md", "src/main.coax", "src/main_test.coax", "weights/model.bin"];
+  #assert bt_paths_distinct_ci(ok_list[..]);
+
+  ci_dup := [2] string.["Sub/Model.Bin", "sub/model.bin"];
+  #assert !bt_paths_distinct_ci(ci_dup[..]);
+
+  prefix_ab := [2] string.["weights", "WEIGHTS/shard.bin"];
+  #assert !bt_paths_distinct_ci(prefix_ab[..]);
+
+  prefix_ba := [2] string.["WEIGHTS/shard.bin", "weights"];
+  #assert !bt_paths_distinct_ci(prefix_ba[..]);
+
+  non_conflict := [2] string.["weight", "weights/a"];
+  #assert bt_paths_distinct_ci(non_conflict[..]);
+  non_conflict_rev := [2] string.["weights/a", "weight"];
+  #assert bt_paths_distinct_ci(non_conflict_rev[..]);
+
+  // BEP 47 pad and symlink attribute helpers (including slash at index 0).
+  #assert bt_is_pad_file("p", "anything") && bt_is_pad_file("xp", "anything");
+  #assert bt_is_pad_file("", ".pad") && !bt_is_pad_file("x", "pad") && !bt_is_pad_file("", ".padding");
+  #assert bt_is_pad_rel_path("", ".pad") && bt_is_pad_rel_path("", ".pad/") && bt_is_pad_rel_path("", ".pad/1-4096") && bt_is_pad_rel_path("p", "dummy");
+  #assert !bt_is_pad_rel_path("", ".padx") && !bt_is_pad_rel_path("", "/.pad") && !bt_is_pad_rel_path("", "weights/.pad") && !bt_is_pad_rel_path("", "normal.bin");
+  #assert bt_has_symlink_attr("l") && bt_has_symlink_attr("xl") && !bt_has_symlink_attr("px") && !bt_has_symlink_attr("");
+}

@@ -1,0 +1,143 @@
+// End-to-end BitTorrent v1 + v2 + hybrid verification tool and vector suite.
+// Run unit checks:
+//   ./coax/bin/coax test coax/tests/bittorrent/live_vectors.coax --library
+// Run against live downloaded PirateFace `.torrent` and payload files:
+//   ./coax/web/tool.sh coax/tests/bittorrent/live_vectors.coax <mtp.torrent> <tok.torrent> <lora26.torrent> <tokenizer.json>
+#import "Basic";
+#load "../../lib/sys/tool.coax";
+#load "../../lib/sys/fs.coax";
+#load "../../lib/bittorrent/hybrid_builder.coax";
+
+#test "end-to-end bencode + path_guard + merkle + metainfo + hybrid_builder integration" {
+  // Build a multi-file hybrid torrent, format a hybrid magnet URI from its parsed
+  // metainfo, parse the magnet back, and verify 16 KiB block sibling proofs!
+  f1: [16385] u8;
+  for i: 0..<16385 { f1[i] = cast,trunc(u8) (i * 19 + 5); }
+  srcs := [2] BtBuildSource.[
+    BtBuildSource.{rel_path = "weights/adapter.safetensors", data = cast(string) f1[..]},
+    BtBuildSource.{rel_path = "config.json", data = "{\"rank\":16}"}
+  ];
+  trs := [2] string.["udp://tracker.pirateface.co:6969/announce", "http://tracker.pirateface.co:6969/announce"];
+  v1_s: [128] u8;
+  v2_s: [128] u8;
+  tor: [2048] u8;
+  built := bt_build_hybrid(
+    "test-lora",
+    srcs[..],
+    16384,
+    trs[..],
+    "https://pirateface.co/api/ws/test-lora/",
+    v1_s[..],
+    v2_s[..],
+    tor[..]
+  );
+  #assert built.ok && built.has_v1 && built.has_v2;
+
+  files: [4] BtFileEntry;
+  arena: [256] u8;
+  meta := bt_metainfo_parse_ex(tor[0..<built.torrent_len], files[..], arena[..], true);
+  #assert meta.ok && meta.edition == BT_EDITION_HYBRID && meta.has_piece_layers && meta.file_count == 2;
+  #assert bt_bytes_eq(meta.infohash_v1[..], built.infohash_v1[..]);
+  #assert bt_bytes_eq(meta.infohash_v2[..], built.infohash_v2[..]);
+
+  // Verify 16 KiB block proof against the parsed `piece layers` for `weights/adapter.safetensors` (index 1):
+  #assert cast(string) arena[files[1].path_off..<files[1].path_off + files[1].path_len] == "weights/adapter.safetensors";
+  blk0_hash: [32] u8;
+  #assert bt_sha256_bytes(f1[0..<16384], blk0_hash[..]);
+  // With plen = 16384 (`bpp = 1`), piece 0's root in `piece layers` IS blk0_hash, and piece 1's hash is its uncle up to `pieces_root`!
+  layer_slice := tor[files[1].layer_start..<files[1].layer_end];
+  #assert layer_slice.count == 64;
+  sibs: [32] u8;
+  d := bt_merkle_siblings(layer_slice, 2, 2, 0, sibs[..]);
+  #assert d == 1;
+  #assert bt_merkle_verify_proof(blk0_hash[..], 0, sibs[..], 1, files[1].pieces_root[..]);
+
+  // Format and roundtrip hybrid magnet URI:
+  mag := BtMagnet.{
+    has_v1 = true,
+    has_v2 = true,
+    infohash_v1 = meta.infohash_v1,
+    infohash_v2 = meta.infohash_v2,
+    dn_buf = meta.name_buf,
+    dn_len = meta.name_len
+  };
+  mag_buf: [512] u8;
+  mlen := bt_magnet_format(mag, mag_buf[..]);
+  #assert mlen > 0;
+  mp := bt_magnet_parse(cast(string) mag_buf[0..<mlen]);
+  #assert mp.ok && mp.has_v1 && mp.has_v2;
+  #assert bt_bytes_eq(mp.infohash_v1[..], meta.infohash_v1[..]);
+  #assert bt_bytes_eq(mp.infohash_v2[..], meta.infohash_v2[..]);
+}
+
+lv_expect :: (cond: bool, msg: string) -> bool {
+  if !cond {
+    print("FAIL: %\n", msg);
+    return false;
+  }
+  print("ok:   %\n", msg);
+  return true;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) || a[0].n != 4 {
+    print("usage: live_vectors <mtp.torrent> <tok.torrent> <lora26.torrent> <tokenizer.json>\n");
+    return 2;
+  }
+
+  tbuf: [32768] u8;
+  files: [32] BtFileEntry;
+  arena: [4096] u8;
+  hex64: [64] u8;
+  hex40: [40] u8;
+
+  // 1. Live `mtp.safetensors` pure-v2 `.torrent` (635,801,416 B):
+  n_mtp := fs_read(args_at(a[..], 0), tbuf[..]);
+  if !lv_expect(n_mtp == 479, "read mtp.torrent (479 bytes)") { return 1; }
+  m_mtp := bt_metainfo_parse(tbuf[0..<n_mtp], files[..], arena[..]);
+  if !lv_expect(m_mtp.ok && m_mtp.edition == BT_EDITION_V2 && m_mtp.total_length == 635801416, "parse mtp.torrent pure-v2 metadata") { return 1; }
+  _ = bt_hex_encode_lower(files[0].pieces_root[..], hex64[..]);
+  if !lv_expect(cast(string) hex64[..] == "f8083d88c1a509c0a7b6b82a9d9a2ee90eec87eaba873fd53b8df4a8a929901b", "mtp.safetensors pieces root matches PirateFace") { return 1; }
+  _ = bt_hex_encode_lower(m_mtp.infohash_v2[..], hex64[..]);
+  if !lv_expect(cast(string) hex64[..] == "70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b", "mtp.safetensors infohashV2 matches PirateFace API") { return 1; }
+
+  // 2. Live `tokenizer.json` pure-v2 `.torrent` + full 4,732,773-byte payload rebuild & Merkle piece-layer check:
+  n_tok_t := fs_read(args_at(a[..], 1), tbuf[..]);
+  if !lv_expect(n_tok_t == 464, "read tok.torrent (464 bytes)") { return 1; }
+  m_tok := bt_metainfo_parse(tbuf[0..<n_tok_t], files[..], arena[..]);
+  _ = bt_hex_encode_lower(m_tok.infohash_v2[..], hex64[..]);
+  if !lv_expect(m_tok.ok && cast(string) hex64[..] == "9fff9ddeb1be3470904e52e4de6c44d7917f0085f767f1005bb6ab8e130bcd50", "tokenizer.json per-file infohashV2 matches PirateFace API") { return 1; }
+
+  payload: [5000000] u8;
+  n_pay := fs_read(args_at(a[..], 3), payload[..]);
+  if !lv_expect(n_pay == 4732773, "read live 4,732,773-byte tokenizer.json") { return 1; }
+  layer_scratch: [2048] u8;
+  rebuilt: [4096] u8;
+  trs := [2] string.["udp://tracker.pirateface.co:6969/announce", "http://tracker.pirateface.co:6969/announce"];
+  b_tok := bt_build_pure_v2_single(
+    "tokenizer.json",
+    cast(string) payload[0..<n_pay],
+    262144,
+    trs[..],
+    "",
+    layer_scratch[..],
+    rebuilt[..]
+  );
+  if !lv_expect(b_tok.ok, "bt_build_pure_v2_single built 19-piece v2 .torrent for tokenizer.json") { return 1; }
+  m_rebuilt := bt_metainfo_parse_ex(rebuilt[0..<b_tok.torrent_len], files[..], arena[..], true);
+  _ = bt_hex_encode_lower(files[0].pieces_root[..], hex64[..]);
+  if !lv_expect(m_rebuilt.ok && m_rebuilt.has_piece_layers && cast(string) hex64[..] == "b553582c6b8b78e1f9307895b680a79a4f9f98129c8cc95c19636a734af55cf0", "metainfo verified 19-piece layers fold to exact b553582c... pieces root") { return 1; }
+
+  // 3. Live 17-file hybrid v1+v2 LoRA `.torrent` (`efebaykara/GPT-X3-150M-Gundem-LoRA`, 5,972 bytes):
+  n_lora := fs_read(args_at(a[..], 2), tbuf[..]);
+  if !lv_expect(n_lora == 5972, "read 17-file hybrid lora26.torrent (5,972 bytes)") { return 1; }
+  m_lora := bt_metainfo_parse(tbuf[0..<n_lora], files[..], arena[..]);
+  _ = bt_hex_encode_lower(m_lora.infohash_v1[..], hex40[..]);
+  _ = bt_hex_encode_lower(m_lora.infohash_v2[..], hex64[..]);
+  if !lv_expect(m_lora.ok && m_lora.edition == BT_EDITION_HYBRID && m_lora.file_count == 17, "parse 17-file hybrid LoRA torrent skipping 17 BEP 47 .pad files") { return 1; }
+  if !lv_expect(cast(string) hex40[..] == "4c1dc132b9eb41473ef66e36735154c0fc654dea", "hybrid LoRA infohash_v1 matches PirateFace") { return 1; }
+  if !lv_expect(cast(string) hex64[..] == "5fda76754163d5cad403afee25e6dc4711430cead06a6605dc85d0d3cc180ca1", "hybrid LoRA infohash_v2 matches PirateFace") { return 1; }
+
+  return 0;
+}

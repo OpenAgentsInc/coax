@@ -1,0 +1,515 @@
+// BEP 52 BitTorrent v2 SHA-256 Merkle tree: O(1) precomputed zero-subtree
+// hashes, O(leaf_count + log2(width)) streaming root folding in 1.3 KiB stack,
+// piece-layer folding with full-piece zero-subtree roots, BEP 52 HASHES proof
+// verification, and PirateFace 16 KiB block-challenge sibling proof generation.
+#load "../crypto/sha256-kernel.coax";
+#authority;
+
+BT_BLOCK_BYTES :: 16384;
+BT_MERKLE_MAX_DEPTH :: 40;
+BT_ZERO_HASH :: [32] u8.[
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+];
+
+bt_sha256_emit32 :: (d: S_Digest, out32: [] u8) #effects(all) {
+  for i: 0..<8 {
+    w := d.words[i];
+    out32[i * 4] = cast,trunc(u8) (w >> 24);
+    out32[i * 4 + 1] = cast,trunc(u8) (w >> 16);
+    out32[i * 4 + 2] = cast,trunc(u8) (w >> 8);
+    out32[i * 4 + 3] = cast,trunc(u8) w;
+  }
+}
+
+bt_sha256_bytes :: (data: [] u8, out32: [] u8) -> bool #effects(all) {
+  if out32.count < 32 { return false; }
+  d := S_hash(cast(string) data);
+  bt_sha256_emit32(d, out32);
+  return true;
+}
+
+bt_sha256_pair_at :: (
+  left_buf: [] const u8,
+  left_off: int,
+  right_buf: [] const u8,
+  right_off: int,
+  out_buf: [] u8,
+  out_off: int
+) #effects(all) {
+  pair: [64] u8;
+  for i: 0..<32 {
+    pair[i] = left_buf[left_off + i];
+    pair[32 + i] = right_buf[right_off + i];
+  }
+  bt_sha256_emit32(S_hash(cast(string) pair[..]), out_buf[out_off..<out_off + 32]); // mutant: equivalent // bt_sha256_emit32 writes indices 0..<32 only
+}
+
+BT_ZERO_TREE :: [1312] u8.[
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // d=0
+  245, 165, 253, 66, 209, 106, 32, 48, 39, 152, 239, 110, 211, 9, 151, 155, 67, 0, 61, 35, 32, 217, 240, 232, 234, 152, 49, 169, 39, 89, 251, 75, // d=1
+  219, 86, 17, 78, 0, 253, 212, 193, 248, 92, 137, 43, 243, 90, 201, 168, 146, 137, 170, 236, 177, 235, 208, 169, 108, 222, 96, 106, 116, 139, 93, 113, // d=2
+  199, 128, 9, 253, 240, 127, 197, 106, 17, 241, 34, 55, 6, 88, 163, 83, 170, 165, 66, 237, 99, 228, 76, 75, 193, 95, 244, 205, 16, 90, 179, 60, // d=3
+  83, 109, 152, 131, 127, 45, 209, 101, 165, 93, 94, 234, 233, 20, 133, 149, 68, 114, 213, 111, 36, 109, 242, 86, 191, 60, 174, 25, 53, 42, 18, 60, // d=4
+  158, 253, 224, 82, 170, 21, 66, 159, 174, 5, 186, 212, 208, 177, 215, 198, 77, 166, 77, 3, 215, 161, 133, 74, 88, 140, 44, 184, 67, 12, 13, 48, // d=5
+  216, 141, 223, 238, 212, 0, 168, 117, 85, 150, 178, 25, 66, 193, 73, 126, 17, 76, 48, 46, 97, 24, 41, 15, 145, 230, 119, 41, 118, 4, 31, 161, // d=6
+  135, 235, 13, 219, 165, 126, 53, 246, 210, 134, 103, 56, 2, 164, 175, 89, 117, 226, 37, 6, 199, 207, 76, 100, 187, 107, 229, 238, 17, 82, 127, 44, // d=7
+  38, 132, 100, 118, 253, 95, 197, 74, 93, 67, 56, 81, 103, 201, 81, 68, 242, 100, 63, 83, 60, 200, 91, 185, 209, 107, 120, 47, 141, 125, 177, 147, // d=8
+  80, 109, 134, 88, 45, 37, 36, 5, 184, 64, 1, 135, 146, 202, 210, 191, 18, 89, 241, 239, 90, 165, 248, 135, 225, 60, 178, 240, 9, 79, 81, 225, // d=9
+  255, 255, 10, 215, 230, 89, 119, 47, 149, 52, 193, 149, 200, 21, 239, 196, 1, 78, 241, 225, 218, 237, 68, 4, 192, 99, 133, 209, 17, 146, 233, 43, // d=10
+  108, 240, 65, 39, 219, 5, 68, 28, 216, 51, 16, 122, 82, 190, 133, 40, 104, 137, 14, 67, 23, 230, 160, 42, 180, 118, 131, 170, 117, 150, 66, 32, // d=11
+  183, 208, 95, 135, 95, 20, 0, 39, 239, 81, 24, 162, 36, 123, 187, 132, 206, 143, 47, 15, 17, 35, 98, 48, 133, 218, 247, 150, 12, 50, 159, 95, // d=12
+  223, 106, 245, 245, 187, 219, 107, 233, 239, 138, 166, 24, 228, 191, 128, 115, 150, 8, 103, 23, 30, 41, 103, 111, 139, 40, 77, 234, 106, 8, 168, 94, // d=13
+  181, 141, 144, 15, 94, 24, 46, 60, 80, 239, 116, 150, 158, 161, 108, 119, 38, 197, 73, 117, 124, 194, 53, 35, 195, 105, 88, 125, 167, 41, 55, 132, // d=14
+  212, 154, 117, 2, 255, 207, 176, 52, 11, 29, 120, 133, 104, 133, 0, 202, 48, 129, 97, 167, 249, 107, 98, 223, 157, 8, 59, 113, 252, 200, 242, 187, // d=15
+  143, 230, 177, 104, 146, 86, 192, 211, 133, 244, 47, 91, 190, 32, 39, 162, 44, 25, 150, 225, 16, 186, 151, 193, 113, 211, 229, 148, 141, 233, 43, 235, // d=16
+  141, 13, 99, 195, 158, 186, 222, 133, 9, 224, 174, 60, 156, 56, 118, 251, 95, 161, 18, 190, 24, 249, 5, 236, 172, 254, 203, 146, 5, 118, 3, 171, // d=17
+  149, 238, 200, 178, 229, 65, 202, 212, 233, 29, 227, 131, 133, 242, 224, 70, 97, 159, 84, 73, 108, 35, 130, 203, 108, 172, 213, 185, 140, 38, 245, 164, // d=18
+  248, 147, 233, 8, 145, 119, 117, 182, 43, 255, 35, 41, 77, 187, 227, 161, 205, 142, 108, 193, 195, 91, 72, 1, 136, 123, 100, 106, 111, 129, 241, 127, // d=19
+  205, 219, 167, 181, 146, 227, 19, 51, 147, 193, 97, 148, 250, 199, 67, 26, 191, 47, 84, 133, 237, 113, 29, 178, 130, 24, 60, 129, 158, 8, 235, 170, // d=20
+  138, 141, 127, 227, 175, 140, 170, 8, 90, 118, 57, 168, 50, 0, 20, 87, 223, 185, 18, 138, 128, 97, 20, 42, 208, 51, 86, 41, 255, 35, 255, 156, // d=21
+  254, 179, 195, 55, 215, 165, 26, 111, 191, 0, 185, 227, 76, 82, 225, 201, 25, 92, 150, 155, 212, 231, 160, 191, 213, 29, 92, 91, 237, 156, 17, 103, // d=22
+  231, 31, 10, 168, 60, 195, 46, 223, 190, 250, 159, 77, 62, 1, 116, 202, 133, 24, 46, 236, 159, 58, 9, 246, 166, 192, 223, 99, 119, 165, 16, 215, // d=23
+  49, 32, 111, 168, 10, 80, 187, 106, 190, 41, 8, 80, 88, 241, 98, 18, 33, 42, 96, 238, 200, 240, 73, 254, 203, 146, 216, 200, 224, 168, 75, 192, // d=24
+  33, 53, 43, 254, 203, 237, 221, 233, 147, 131, 159, 97, 76, 61, 172, 10, 62, 227, 117, 67, 249, 180, 18, 177, 97, 153, 220, 21, 142, 35, 181, 68, // d=25
+  97, 158, 49, 39, 36, 187, 109, 124, 49, 83, 237, 157, 231, 145, 215, 100, 163, 102, 179, 137, 175, 19, 197, 139, 248, 168, 217, 4, 129, 164, 103, 101, // d=26
+  124, 221, 41, 134, 38, 130, 80, 98, 141, 12, 16, 227, 133, 197, 140, 97, 145, 230, 251, 224, 81, 145, 188, 192, 79, 19, 63, 44, 234, 114, 193, 196, // d=27
+  132, 137, 48, 189, 123, 168, 202, 197, 70, 97, 7, 33, 19, 251, 39, 136, 105, 224, 123, 184, 88, 127, 145, 57, 41, 51, 55, 77, 1, 123, 203, 225, // d=28
+  136, 105, 255, 44, 34, 178, 140, 193, 5, 16, 217, 133, 50, 146, 128, 51, 40, 190, 79, 176, 232, 4, 149, 232, 187, 141, 39, 31, 91, 136, 150, 54, // d=29
+  181, 254, 40, 231, 159, 27, 133, 15, 134, 88, 36, 108, 233, 182, 161, 231, 180, 159, 192, 109, 183, 20, 62, 143, 224, 180, 242, 176, 197, 82, 58, 92, // d=30
+  152, 94, 146, 159, 112, 175, 40, 208, 189, 209, 169, 10, 80 + 48, 143, 151, 127, 89, 124, 124, 119, 140, 72, 158, 152, 211, 189, 137, 16, 211, 26, 192, 247, // d=31
+  198, 246, 126, 2, 230, 228, 225, 189, 239, 185, 148, 198, 9, 137, 83, 243, 70, 54, 186, 43, 108, 162, 10, 71, 33, 210, 178, 106, 136, 103, 34, 255, // d=32
+  28, 154, 126, 95, 241, 207, 72, 180, 173, 21, 130, 211, 244, 228, 161, 0, 79, 59, 32, 216, 197, 162, 183, 19, 135, 164, 37, 74, 217, 51, 235, 197, // d=33
+  47, 7, 90, 226, 41, 100, 107, 111, 106, 237, 25, 165, 227, 114, 207, 41, 80, 129, 64, 30, 184, 147, 255, 89, 155, 63, 154, 204, 12, 13, 62, 125, // d=34
+  50, 137, 33, 222, 181, 150, 18, 7, 104, 1, 232, 205, 97, 89, 33, 7, 181, 198, 124, 121, 184, 70, 89, 92, 198, 50, 12, 57, 91, 70, 54, 44, // d=35
+  191, 185, 9, 253, 178, 54, 173, 36, 17, 180, 228, 136, 56, 16, 160, 116, 184, 64, 70, 70, 137, 152, 108, 63, 138, 128, 145, 130, 126, 23, 195, 39, // d=36
+  85, 216, 251, 54, 135, 186, 59, 164, 159, 52, 44, 119, 245, 161, 248, 155, 236, 131, 216, 17, 68, 110, 26, 70, 113, 57, 33, 61, 100, 11, 106, 116, // d=37
+  247, 33, 13, 79, 142, 126, 16, 57, 121, 14, 123, 244, 239, 162, 7, 85, 90, 16, 166, 219, 29, 212, 185, 93, 163, 19, 170, 168, 139, 136, 254, 118, // d=38
+  173, 33, 181, 22, 203, 198, 69, 255, 227, 74, 181, 222, 28, 138, 239, 140, 212, 231, 248, 210, 181, 30, 142, 20, 86, 173, 199, 86, 60, 218, 32, 111, // d=39
+  107, 254, 141, 43, 204, 66, 55, 183, 74, 80, 71, 5, 142, 244, 85, 51, 158, 205, 115, 96, 203, 99, 191, 187, 142, 229, 68, 142, 100, 48, 186, 4 // d=40
+];
+
+bt_merkle_zero_hash :: (depth: int, out32: [] u8) -> bool #effects(all) {
+  if depth < 0 || depth > BT_MERKLE_MAX_DEPTH || out32.count < 32 { return false; }
+  base := depth * 32;
+  for i: 0..<32 { out32[i] = BT_ZERO_TREE[base + i]; }
+  return true;
+}
+
+// Returns k >= 0 when n == (1 << k) and k <= BT_MERKLE_MAX_DEPTH, else -1.
+bt_merkle_log2_exact :: (n: int) -> int #effects(all) {
+  if n <= 0 { return -1; }
+  u := cast(u64) n;
+  if (u & (u - 1)) != 0 { return -1; }
+  k := 0;
+  while (u >> cast(u64) k) > 1 {
+    k += 1;
+  }
+  if k > BT_MERKLE_MAX_DEPTH { return -1; }
+  return k;
+}
+
+// Smallest power of two >= n (returns 1 for n == 1), or -1 if out of range.
+bt_merkle_next_pow2 :: (n: int) -> int #effects(all) {
+  if n <= 0 { return -1; }
+  limit := 1 << BT_MERKLE_MAX_DEPTH;
+  if n > limit { return -1; }
+  p := 1;
+  while p < n {
+    p = p << 1;
+  }
+  return p;
+}
+
+// Number of 16 KiB blocks in a non-empty file of `size` bytes: ceil(size / 16384).
+bt_merkle_ceil_blocks :: (size: int) -> int #effects(all) {
+  if size <= 0 { return 0; }
+  return (size - 1) / BT_BLOCK_BYTES + 1;
+}
+
+// Core O(count + tree_depth) streaming fold over `count` 32-byte nodes into a
+// tree of height `tree_depth` (`padded_width == 1 << tree_depth`), where missing
+// right-hand subtrees at level `lvl` use `BT_ZERO_TREE[base_depth + lvl]`.
+bt_merkle_fold_depth :: (
+  nodes32: [] u8,
+  count: int,
+  tree_depth: int,
+  base_depth: int,
+  out32: [] u8
+) -> bool #effects(all) {
+  if count <= 0 || tree_depth < 0 || base_depth < 0 { return false; }
+  if base_depth + tree_depth > BT_MERKLE_MAX_DEPTH || out32.count < 32 { return false; }
+  padded_width := 1 << tree_depth;
+  if count > padded_width || nodes32.count / 32 < count { return false; }
+
+  stack: [1312] u8;
+  occupied: u64 = 0;
+  cur: [32] u8;
+
+  for idx: 0..<count {
+    off := idx * 32;
+    for b: 0..<32 { cur[b] = nodes32[off + b]; }
+    lvl := 0;
+    while (occupied & (cast(u64) 1 << cast(u64) lvl)) != 0 {
+      s_off := lvl * 32;
+      bt_sha256_pair_at(stack[..], s_off, cur[..], 0, cur[..], 0);
+      occupied ^= cast(u64) 1 << cast(u64) lvl;
+      lvl += 1;
+    }
+    dst_off := lvl * 32;
+    for b: 0..<32 { stack[dst_off + b] = cur[b]; }
+    occupied |= cast(u64) 1 << cast(u64) lvl;
+  }
+
+  if count == padded_width {
+    root_off := tree_depth * 32;
+    for b: 0..<32 { out32[b] = stack[root_off + b]; }
+    return true;
+  }
+
+  has_carry := false;
+  for lvl: 0..<tree_depth {
+    bit := (occupied & (cast(u64) 1 << cast(u64) lvl)) != 0;
+    s_off := lvl * 32;
+    z_off := (base_depth + lvl) * 32;
+    if bit {
+      if !has_carry {
+        bt_sha256_pair_at(stack[..], s_off, BT_ZERO_TREE[..], z_off, cur[..], 0);
+        has_carry = true;
+      } else {
+        bt_sha256_pair_at(stack[..], s_off, cur[..], 0, cur[..], 0);
+      }
+    } else if has_carry {
+      bt_sha256_pair_at(cur[..], 0, BT_ZERO_TREE[..], z_off, cur[..], 0);
+    }
+  }
+  for b: 0..<32 { out32[b] = cur[b]; }
+  return true;
+}
+
+// Fold `leaf_count` 32-byte block hashes padded with zero-block subtrees up to
+// power-of-two `padded_width` into `out32[0..<32]`.
+bt_merkle_root_from_leaves :: (
+  leaves32: [] u8,
+  leaf_count: int,
+  padded_width: int,
+  out32: [] u8
+) -> bool #effects(all) {
+  d := bt_merkle_log2_exact(padded_width);
+  if d == -1 { return false; }
+  return bt_merkle_fold_depth(leaves32, leaf_count, d, 0, out32);
+}
+
+// Fold BEP 52 `piece layers` hashes of a file into its `pieces root`.
+// Missing piece slots up to `next_pow2(piece_count)` are padded with the
+// full-piece zero-subtree root `BT_ZERO_TREE[log2(blocks_per_piece)]` (NOT 32 zero bytes).
+bt_merkle_file_root_from_pieces :: (
+  piece_hashes32: [] u8,
+  piece_count: int,
+  blocks_per_piece: int,
+  out32: [] u8
+) -> bool #effects(all) {
+  base_depth := bt_merkle_log2_exact(blocks_per_piece);
+  if base_depth == -1 { return false; }
+  padded_pieces := bt_merkle_next_pow2(piece_count);
+  tree_depth := bt_merkle_log2_exact(padded_pieces);
+  return bt_merkle_fold_depth(piece_hashes32, piece_count, tree_depth, base_depth, out32);
+}
+
+// Verify a BEP 52 `HASHES` uncle/audit proof from `leaf_or_node32` at `index`
+// through `depth` 32-byte sibling hashes up to `expected_root32`.
+bt_merkle_verify_proof :: (
+  leaf_or_node32: [] u8,
+  index: int,
+  siblings32: [] u8,
+  depth: int,
+  expected_root32: [] u8
+) -> bool #effects(all) {
+  if leaf_or_node32.count < 32 || expected_root32.count < 32 { return false; }
+  if index < 0 || depth < 0 || depth > BT_MERKLE_MAX_DEPTH { return false; }
+  if (cast(u64) index >> cast(u64) depth) != 0 { return false; }
+  if siblings32.count / 32 < depth { return false; }
+
+  cur: [32] u8;
+  for i: 0..<32 { cur[i] = leaf_or_node32[i]; }
+  idx := index;
+  for lvl: 0..<depth {
+    s_off := lvl * 32;
+    if (idx & 1) == 0 {
+      bt_sha256_pair_at(cur[..], 0, siblings32, s_off, cur[..], 0);
+    } else {
+      bt_sha256_pair_at(siblings32, s_off, cur[..], 0, cur[..], 0);
+    }
+    idx = idx >> 1;
+  }
+  diff: u8 = 0;
+  for i: 0..<32 { diff |= cur[i] ^ expected_root32[i]; }
+  return diff == 0;
+}
+
+// Generate PirateFace's 16 KiB block-challenge sibling proof (leaf to tree root)
+// for `block_index` (`0 <= block_index < leaf_count <= padded_width`).
+// Writes `depth = log2(padded_width)` 32-byte sibling hashes into `out_siblings32`
+// and returns `depth`, or `-1` on invalid arguments / insufficient buffer capacity.
+bt_merkle_siblings :: (
+  leaves32: [] u8,
+  leaf_count: int,
+  padded_width: int,
+  block_index: int,
+  out_siblings32: [] u8
+) -> int #effects(all) {
+  depth := bt_merkle_log2_exact(padded_width);
+  if depth == -1 || leaf_count > padded_width { return -1; }
+  if block_index < 0 || block_index >= leaf_count { return -1; }
+  if leaves32.count / 32 < leaf_count || out_siblings32.count / 32 < depth { return -1; }
+
+  for lvl: 0..<depth {
+    sib_idx := (block_index >> lvl) ^ 1;
+    sib_span := 1 << lvl;
+    sib_start := sib_idx * sib_span;
+    dst_off := lvl * 32;
+    if sib_start >= leaf_count {
+      z_off := lvl * 32;
+      for b: 0..<32 { out_siblings32[dst_off + b] = BT_ZERO_TREE[z_off + b]; }
+    } else {
+      rem := leaf_count - sib_start;
+      sub_count := ifx rem < sib_span then rem else sib_span; // mutant: equivalent // equal counts yield the same count
+      in_off := sib_start * 32;
+      in_end := (sib_start + sub_count) * 32;
+      _ = bt_merkle_fold_depth(
+        leaves32[in_off..<in_end],
+        sub_count,
+        lvl,
+        0,
+        out_siblings32[dst_off..<dst_off + 32]
+      );
+    }
+  }
+  return depth;
+}
+
+// ---- Tests ----
+
+#test "zero-subtree precomputation and power-of-two helpers" {
+  #assert BT_BLOCK_BYTES == 16384;
+  for i: 0..<32 {
+    #assert BT_ZERO_HASH[i] == 0;
+    #assert BT_ZERO_TREE[i] == 0;
+  }
+  // Verify every single level d=1..40 of BT_ZERO_TREE equals SHA256(zero[d-1] || zero[d-1])!
+  chk: [32] u8;
+  for d: 1..<BT_MERKLE_MAX_DEPTH + 1 {
+    prev := (d - 1) * 32;
+    curr := d * 32;
+    bt_sha256_pair_at(BT_ZERO_TREE[..], prev, BT_ZERO_TREE[..], prev, chk[..], 0);
+    for b: 0..<32 { #assert chk[b] == BT_ZERO_TREE[curr + b]; }
+  }
+  // Depth 1 zero hash == SHA256(64 zero bytes) == f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b
+  z1: [32] u8;
+  hex: [64] u8;
+  #assert bt_merkle_zero_hash(1, z1[..]);
+  z64: [64] u8;
+  d1 := S_hash(cast(string) z64[..]);
+  #assert S_hex(d1, hex[..]);
+  #assert cast(string) hex[..] == "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b";
+  #assert z1[0] == 0xf5 && z1[1] == 0xa5 && z1[2] == 0xfd && z1[3] == 0x42 && z1[31] == 0x4b;
+
+  z0: [32] u8;
+  z0[0] = 99;
+  #assert bt_merkle_zero_hash(0, z0[..]) && z0[0] == 0;
+  #assert bt_merkle_zero_hash(BT_MERKLE_MAX_DEPTH, z1[..]);
+  #assert !bt_merkle_zero_hash(-1, z1[..]) && !bt_merkle_zero_hash(BT_MERKLE_MAX_DEPTH + 1, z1[..]);
+  #assert !bt_merkle_zero_hash(0, z1[0..<31]);
+
+  small_in := [3] u8.['a', 'b', 'c'];
+  #assert !bt_sha256_bytes(small_in[..], z1[0..<31]);
+  #assert bt_sha256_bytes(small_in[..], z1[..]) && z1[0] == 0xba && z1[31] == 0xad;
+
+  #assert bt_merkle_log2_exact(0) == -1 && bt_merkle_log2_exact(-4) == -1 && bt_merkle_log2_exact(3) == -1;
+  #assert bt_merkle_log2_exact(1) == 0 && bt_merkle_log2_exact(16) == 4;
+  #assert bt_merkle_log2_exact(1 << BT_MERKLE_MAX_DEPTH) == BT_MERKLE_MAX_DEPTH;
+  #assert bt_merkle_log2_exact(1 << (BT_MERKLE_MAX_DEPTH + 1)) == -1;
+
+  #assert bt_merkle_next_pow2(0) == -1 && bt_merkle_next_pow2(-1) == -1;
+  #assert bt_merkle_next_pow2(1) == 1 && bt_merkle_next_pow2(2) == 2 && bt_merkle_next_pow2(3) == 4 && bt_merkle_next_pow2(19) == 32;
+  #assert bt_merkle_next_pow2(1 << BT_MERKLE_MAX_DEPTH) == (1 << BT_MERKLE_MAX_DEPTH);
+  #assert bt_merkle_next_pow2((1 << BT_MERKLE_MAX_DEPTH) + 1) == -1;
+
+  #assert bt_merkle_ceil_blocks(-1) == 0 && bt_merkle_ceil_blocks(0) == 0;
+  #assert bt_merkle_ceil_blocks(1) == 1 && bt_merkle_ceil_blocks(16384) == 1 && bt_merkle_ceil_blocks(16385) == 2;
+}
+
+// Reference O(width) tree builder for small widths (<= 16) to cross-check
+// sparse O(leaf_count + log2(width)) streaming fold across every leaf count.
+bt_test_naive_root :: (leaves32: [] u8, leaf_count: int, width: int, pad32: [] const u8, out32: [] u8) #effects(all) {
+  buf: [512] u8; // up to 16 * 32
+  for i: 0..<width {
+    for b: 0..<32 {
+      buf[i * 32 + b] = ifx i < leaf_count then leaves32[i * 32 + b] else pad32[b];
+    }
+  }
+  w := width;
+  while w >= 2 {
+    for i: 0..<w / 2 {
+      bt_sha256_pair_at(buf[..], (2 * i) * 32, buf[..], (2 * i + 1) * 32, buf[..], i * 32);
+    }
+    w /= 2;
+  }
+  for b: 0..<32 { out32[b] = buf[b]; }
+}
+
+#test "sparse streaming Merkle fold agrees with naive full-width fold for all leaf counts 1..16" {
+  leaves: [512] u8;
+  for i: 0..<16 {
+    msg := [2] u8.[cast(u8) i, cast(u8) (i * 15 + 3)];
+    _ = bt_sha256_bytes(msg[..], leaves[i * 32 ..< (i + 1) * 32]);
+  }
+  got: [32] u8;
+  want: [32] u8;
+  widths := [5] int.[1, 2, 4, 8, 16];
+  for wi: 0..<5 {
+    w := widths[wi];
+    for lc: 1..<w + 1 {
+      #assert bt_merkle_root_from_leaves(leaves[0..<lc * 32], lc, w, got[..]);
+      bt_test_naive_root(leaves[0..<lc * 32], lc, w, BT_ZERO_TREE[0..<32], want[..]);
+      for b: 0..<32 { #assert got[b] == want[b]; }
+    }
+  }
+
+  // O(log N) verification: 1 leaf padded to 2^40 (16 PiB!) folds in 40 hashes!
+  huge_root: [32] u8;
+  #assert bt_merkle_root_from_leaves(leaves[0..<32], 1, 1 << BT_MERKLE_MAX_DEPTH, huge_root[..]);
+
+  // Refusals on bad counts, non-power-of-two width, short input/output, and depth overflow.
+  #assert !bt_merkle_root_from_leaves(leaves[..], 0, 4, got[..]);
+  #assert !bt_merkle_root_from_leaves(leaves[..], -1, 4, got[..]);
+  #assert !bt_merkle_root_from_leaves(leaves[..], 5, 4, got[..]);
+  #assert !bt_merkle_root_from_leaves(leaves[..], 2, 3, got[..]);
+  #assert !bt_merkle_root_from_leaves(leaves[0..<63], 2, 4, got[..]);
+  #assert !bt_merkle_root_from_leaves(leaves[..], 2, 4, got[0..<31]);
+  #assert !bt_merkle_fold_depth(leaves[..], 1, -1, 0, got[..]);
+  #assert !bt_merkle_fold_depth(leaves[..], 1, 0, -1, got[..]);
+  #assert !bt_merkle_fold_depth(leaves[..], 1, 21, 20, got[..]);
+}
+
+#test "BEP 52 piece-layer root invariance and full-piece zero-subtree padding" {
+  // 19 blocks across blocks_per_piece = 4 (5 pieces: 4 full + 1 partial with 3 blocks -> padded to 8 pieces!).
+  // Crucial BEP 52 theorem: folding 19 leaves directly to width 32 MUST equal folding the 5 piece hashes
+  // with blocks_per_piece = 4 (because missing piece slots 5..7 use BT_ZERO_TREE[2], NOT BT_ZERO_HASH!).
+  leaves: [608] u8; // 19 * 32
+  for i: 0..<19 {
+    msg := [3] u8.['b', cast(u8) i, cast(u8) (255 - i)];
+    _ = bt_sha256_bytes(msg[..], leaves[i * 32 ..< (i + 1) * 32]);
+  }
+  direct_root: [32] u8;
+  #assert bt_merkle_root_from_leaves(leaves[..], 19, 32, direct_root[..]);
+
+  // Piece layer for blocks_per_piece = 4 (5 pieces):
+  pieces4: [160] u8; // 5 * 32
+  for p: 0..<4 {
+    #assert bt_merkle_root_from_leaves(leaves[p * 128 ..< (p + 1) * 128], 4, 4, pieces4[p * 32 ..< (p + 1) * 32]);
+  }
+  // Last piece has 3 blocks, padded to 4 blocks:
+  #assert bt_merkle_root_from_leaves(leaves[4 * 128 ..< 608], 3, 4, pieces4[4 * 32 ..< 5 * 32]);
+
+  piece_root4: [32] u8;
+  #assert bt_merkle_file_root_from_pieces(pieces4[..], 5, 4, piece_root4[..]);
+  for b: 0..<32 { #assert piece_root4[b] == direct_root[b]; }
+
+  // Contrast: if someone mistakenly padded missing pieces with 32 zero bytes (`blocks_per_piece = 1`),
+  // the root would NOT match `direct_root`!
+  wrong_root: [32] u8;
+  #assert bt_merkle_file_root_from_pieces(pieces4[..], 5, 1, wrong_root[..]);
+  same := true;
+  for b: 0..<32 { if wrong_root[b] != direct_root[b] { same = false; } }
+  #assert !same;
+
+  // Also check blocks_per_piece = 8 (3 pieces -> padded to 4 pieces with BT_ZERO_TREE[3]):
+  pieces8: [96] u8;
+  #assert bt_merkle_root_from_leaves(leaves[0..<256], 8, 8, pieces8[0..<32]);
+  #assert bt_merkle_root_from_leaves(leaves[256..<512], 8, 8, pieces8[32..<64]);
+  #assert bt_merkle_root_from_leaves(leaves[512..<608], 3, 8, pieces8[64..<96]);
+  piece_root8: [32] u8;
+  #assert bt_merkle_file_root_from_pieces(pieces8[..], 3, 8, piece_root8[..]);
+  for b: 0..<32 { #assert piece_root8[b] == direct_root[b]; }
+
+  // Refusals on bt_merkle_file_root_from_pieces.
+  #assert !bt_merkle_file_root_from_pieces(pieces8[..], 3, 3, piece_root8[..]);
+  #assert !bt_merkle_file_root_from_pieces(pieces8[..], 0, 8, piece_root8[..]);
+  #assert !bt_merkle_file_root_from_pieces(pieces8[0..<95], 3, 8, piece_root8[..]);
+  #assert !bt_merkle_file_root_from_pieces(pieces8[..], 3, 8, piece_root8[0..<31]);
+  #assert !bt_merkle_file_root_from_pieces(pieces8[..], 2, 1 << BT_MERKLE_MAX_DEPTH, piece_root8[..]);
+}
+
+#test "bt_merkle_siblings and bt_merkle_verify_proof roundtrip and tampering rejection" {
+  leaves: [288] u8; // up to 9 leaves
+  for i: 0..<9 {
+    msg := [2] u8.['p', cast(u8) i];
+    _ = bt_sha256_bytes(msg[..], leaves[i * 32 ..< (i + 1) * 32]);
+  }
+  root: [32] u8;
+  sibs: [160] u8; // up to 5 * 32
+
+  // Depth 0 (single 16 KiB block, padded_width = 1):
+  #assert bt_merkle_root_from_leaves(leaves[0..<32], 1, 1, root[..]);
+  #assert bt_merkle_siblings(leaves[0..<32], 1, 1, 0, sibs[0..<0]) == 0;
+  #assert bt_merkle_verify_proof(leaves[0..<32], 0, sibs[0..<0], 0, root[..]);
+  #assert !bt_merkle_verify_proof(leaves[0..<32], 1, sibs[0..<0], 0, root[..]);
+
+  // Single leaf in width 2 (depth = 1, lvl = 0 takes zero-tree branch at end of 32-byte slice!):
+  #assert bt_merkle_siblings(leaves[0..<32], 1, 2, 0, sibs[0..<32]) == 1;
+
+  // Partial leaf_count = 5 in padded_width = 8 (depth = 3): verify every valid block 0..4!
+  #assert bt_merkle_root_from_leaves(leaves[0..<160], 5, 8, root[..]);
+  for blk: 0..<5 {
+    sibs[96] = 0xAA;
+    d := bt_merkle_siblings(leaves[0..<160], 5, 8, blk, sibs[0..<96]);
+    #assert d == 3 && sibs[96] == 0xAA;
+    leaf := leaves[blk * 32 ..< (blk + 1) * 32];
+    #assert bt_merkle_verify_proof(leaf, blk, sibs[0..<d * 32], d, root[..]);
+    // Wrong block index fails!
+    other_idx := (blk + 1) % 8;
+    #assert !bt_merkle_verify_proof(leaf, other_idx, sibs[0..<d * 32], d, root[..]);
+    // Flipping any bit in any sibling hash fails!
+    for lvl: 0..<d {
+      sibs[lvl * 32 + 7] ^= 1;
+      #assert !bt_merkle_verify_proof(leaf, blk, sibs[0..<d * 32], d, root[..]);
+      sibs[lvl * 32 + 7] ^= 1;
+    }
+  }
+  // Flipping byte 0 ONLY (using blk = 4, whose siblings are currently in sibs[0..<96]) fails!
+  bad_root := root;
+  bad_root[0] ^= 0x80;
+  #assert !bt_merkle_verify_proof(leaves[4 * 32 ..< 5 * 32], 4, sibs[0..<96], 3, bad_root[..]);
+  bad_root = root;
+  bad_root[31] ^= 0x80;
+  #assert !bt_merkle_verify_proof(leaves[4 * 32 ..< 5 * 32], 4, sibs[0..<96], 3, bad_root[..]);
+
+  // Refusals for bt_merkle_siblings and bt_merkle_verify_proof.
+  #assert bt_merkle_siblings(leaves[..], 5, 6, 0, sibs[..]) == -1;
+  #assert bt_merkle_siblings(leaves[..], 0, 8, 0, sibs[..]) == -1;
+  #assert bt_merkle_siblings(leaves[..], 9, 8, 0, sibs[..]) == -1;
+  #assert bt_merkle_siblings(leaves[..], 5, 8, -1, sibs[..]) == -1;
+  #assert bt_merkle_siblings(leaves[..], 5, 8, 5, sibs[..]) == -1;
+  #assert bt_merkle_siblings(leaves[0..<159], 5, 8, 0, sibs[..]) == -1;
+  #assert bt_merkle_siblings(leaves[0..<160], 5, 8, 0, sibs[0..<95]) == -1;
+  #assert bt_merkle_siblings(leaves[0..<160], 5, 8, 0, sibs[0..<96]) == 3;
+
+  #assert !bt_merkle_verify_proof(leaves[0..<31], 0, sibs[..], 3, root[..]);
+  #assert !bt_merkle_verify_proof(leaves[0..<32], 0, sibs[..], 3, root[0..<31]);
+  #assert !bt_merkle_verify_proof(leaves[0..<32], -1, sibs[..], 3, root[..]);
+  #assert !bt_merkle_verify_proof(leaves[0..<32], 8, sibs[..], 3, root[..]);
+  #assert !bt_merkle_verify_proof(leaves[0..<32], 0, sibs[..], -1, root[..]);
+  #assert !bt_merkle_verify_proof(leaves[0..<32], 0, sibs[..], BT_MERKLE_MAX_DEPTH + 1, root[..]);
+  #assert !bt_merkle_verify_proof(leaves[0..<32], 0, sibs[0..<95], 3, root[..]);
+  // Exact depth == BT_MERKLE_MAX_DEPTH (40) positive proof and 41 refusal with matching 41-level root!
+  z_leaf: [32] u8;
+  z_sibs41: [1312] u8;
+  z_root40: [32] u8;
+  z_root41: [32] u8;
+  for i: 0..<1312 { z_sibs41[i] = BT_ZERO_TREE[i]; }
+  for i: 0..<32 { z_root40[i] = BT_ZERO_TREE[1280 + i]; }
+  bt_sha256_pair_at(z_root40[..], 0, z_root40[..], 0, z_root41[..], 0);
+  #assert bt_merkle_verify_proof(z_leaf[..], 0, z_sibs41[0..<1280], BT_MERKLE_MAX_DEPTH, z_root40[..]);
+  #assert !bt_merkle_verify_proof(z_leaf[..], 0, z_sibs41[..], BT_MERKLE_MAX_DEPTH + 1, z_root41[..]);
+}
