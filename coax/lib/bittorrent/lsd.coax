@@ -1,0 +1,341 @@
+// BEP 14 Local Service Discovery (LSD) Multicast Formatter, Parser, Self-Cookie
+// Filter, and 60-Second Rate Limiter (#authority).
+// Multicast groups: 239.192.152.143:6771 (IPv4) and [ff15::efc0:988f]:6771 (IPv6).
+// Multicast UDP socket join/send/recv over udp_wan.coax lives in swarm_session.coax.
+#load "tracker_udp.coax";
+#authority;
+
+BT_LSD_HOST4 :: "239.192.152.143:6771";
+BT_LSD_HOST6 :: "[ff15::efc0:988f]:6771";
+BT_LSD_REQ_LINE :: "BT-SEARCH * HTTP/1.1\r\n";
+BT_LSD_MIN_INTERVAL_MS :: 60000;
+BT_LSD_MAX_INFOHASHES :: 8;
+BT_LSD_MAX_COOKIE_LEN :: 64;
+
+BtLsdPacket :: struct {
+  peer: UdpEndpoint;
+  infohashes: [BT_LSD_MAX_INFOHASHES] [20] u8;
+  infohash_count: int;
+  cookie_start: int;
+  cookie_end: int;
+  has_cookie: bool;
+  ignored_self: bool;
+  ok: bool;
+}
+
+BtLsdRate :: struct {
+  has_sent: bool;
+  last_sent_ms: int;
+}
+
+bt_lsd_cookie_valid :: (cookie: string) -> bool #effects(all) {
+  if cookie.count < 1 || cookie.count > BT_LSD_MAX_COOKIE_LEN { return false; }
+  for c: cookie {
+    is_tok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
+    if !is_tok { return false; }
+  }
+  return true;
+}
+
+bt_lsd_can_announce :: (rate: BtLsdRate, now_ms: int) -> bool #effects(all) {
+  if !rate.has_sent { return true; }
+  if now_ms < rate.last_sent_ms { return false; } // mutant: equivalent // when now_ms == rate.last_sent_ms, diff is 0 < 60000 so line below also returns false
+  return now_ms - rate.last_sent_ms >= BT_LSD_MIN_INTERVAL_MS;
+}
+
+bt_lsd_record_announce :: (rate: [] BtLsdRate, now_ms: int) -> bool #effects(all) {
+  if rate.count == 0 || !bt_lsd_can_announce(rate[0], now_ms) { return false; }
+  rate[0].has_sent = true;
+  rate[0].last_sent_ms = now_ms;
+  return true;
+}
+
+bt_lsd_format_announce :: (
+  ipv6: bool,
+  listen_port: int,
+  infohashes: [] const [20] u8,
+  cookie: string,
+  out: [] u8
+) -> int #effects(all) {
+  if listen_port < 1 || listen_port > 65535 { return -1; }
+  if infohashes.count < 1 || infohashes.count > BT_LSD_MAX_INFOHASHES { return -1; }
+  if !bt_lsd_cookie_valid(cookie) { return -1; }
+
+  host_hdr := ifx ipv6 then BT_LSD_HOST6 else BT_LSD_HOST4;
+  p := bt_append_raw(out, 0, BT_LSD_REQ_LINE);
+  p = bt_append_raw(out, p, "Host: ");
+  p = bt_append_raw(out, p, host_hdr);
+  p = bt_append_raw(out, p, "\r\nPort: ");
+  p = bt_be_put_u64_dec(out, p, cast(u64) listen_port);
+  p = bt_append_raw(out, p, "\r\n");
+
+  hex40: [40] u8;
+  for i: 0..<infohashes.count {
+    _ = bt_hex_encode_lower(infohashes[i][..], hex40[..]);
+    p = bt_append_raw(out, p, "Infohash: ");
+    p = bt_append_raw(out, p, cast(string) hex40[..]);
+    p = bt_append_raw(out, p, "\r\n");
+  }
+
+  p = bt_append_raw(out, p, "cookie: ");
+  p = bt_append_raw(out, p, cookie);
+  p = bt_append_raw(out, p, "\r\n\r\n");
+  return p;
+}
+
+bt_lsd_trim_ows :: (s: string) -> string #effects(all) {
+  a := 0;
+  b := s.count;
+  while a < b && (s[a] == ' ' || s[a] == '\t') { a += 1; } // mutant: equivalent // when a == b, loop exits and returns empty slice s[b..<b]
+  while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') { b -= 1; } // mutant: equivalent // a already skipped all leading OWS, so if b > a then s[a] is non-OWS and b never reaches a
+  return s[a..<b];
+}
+
+bt_lsd_find_crlf :: (text: string, from: int) -> int #effects(all) {
+  if from < 0 { return -1; }
+  for i: from..<text.count - 1 {
+    if text[i] == '\r' && text[i + 1] == '\n' { return i; }
+  }
+  return -1;
+}
+
+bt_lsd_find_colon :: (line: string) -> int #effects(all) {
+  for i: 0..<line.count {
+    if line[i] == ':' { return i; }
+  }
+  return -1;
+}
+
+bt_lsd_parse_packet :: (
+  raw: [] const u8,
+  sender: UdpEndpoint,
+  own_cookie: string
+) -> BtLsdPacket #effects(all) {
+  if sender.family != CXSOCK_IPV4 && sender.family != CXSOCK_IPV6 {
+    return BtLsdPacket.{};
+  }
+  req_line := BT_LSD_REQ_LINE;
+  if raw.count < req_line.count { return BtLsdPacket.{}; } // mutant: equivalent // when raw.count == req_line.count, header loop is empty and !terminated returns BtLsdPacket.{}
+  text := cast(string) raw;
+  if !bt_str_eq_ci(text[0..<req_line.count], req_line) { return BtLsdPacket.{}; }
+
+  res: BtLsdPacket;
+  port := -1;
+  has_host := false;
+  terminated := false;
+  pos := req_line.count;
+
+  while pos < text.count { // mutant: equivalent // at pos == text.count, bt_lsd_find_crlf returns -1 and rejects packet
+    cr := bt_lsd_find_crlf(text, pos);
+    if cr == -1 { return BtLsdPacket.{}; } // mutant: equivalent // cr is either -1 or >= pos (>= 22), never 0
+    if cr == pos {
+      terminated = true;
+      break;
+    }
+
+    line := text[pos..<cr];
+    line_start := pos;
+    pos = cr + 2;
+
+    colon := bt_lsd_find_colon(line);
+    if colon <= 0 { return BtLsdPacket.{}; }
+
+    key := bt_lsd_trim_ows(line[0..<colon]);
+    val_start_in_raw := line_start + colon + 1;
+    val_raw := text[val_start_in_raw..<cr];
+    a := 0;
+    while a < val_raw.count && (val_raw[a] == ' ' || val_raw[a] == '\t') { a += 1; } // mutant: equivalent // when a == val_raw.count, val is empty
+    b := val_raw.count;
+    while b > a && (val_raw[b - 1] == ' ' || val_raw[b - 1] == '\t') { b -= 1; } // mutant: equivalent // val_raw[a] is non-OWS whenever b > a
+    val := val_raw[a..<b];
+
+    if bt_str_eq_ci(key, "Host") {
+      if val.count == 0 { return BtLsdPacket.{}; }
+      has_host = true;
+    } else if bt_str_eq_ci(key, "Port") {
+      if port != -1 { return BtLsdPacket.{}; }
+      port = bt_parse_port_strict(val);
+      if port == -1 { return BtLsdPacket.{}; } // mutant: equivalent // bt_parse_port_strict returns -1 or 1..65535, never 0
+    } else if bt_str_eq_ci(key, "Infohash") {
+      if res.infohash_count >= BT_LSD_MAX_INFOHASHES { return BtLsdPacket.{}; }
+      ih: [20] u8;
+      if !bt_hex_decode_exact(val, ih[..], 20) { return BtLsdPacket.{}; }
+      dup := false;
+      for prev: 0..<res.infohash_count {
+        if bt_bytes_eq(res.infohashes[prev][..], ih[..]) { dup = true; break; }
+      }
+      if !dup {
+        res.infohashes[res.infohash_count] = ih;
+        res.infohash_count += 1;
+      }
+    } else if bt_str_eq_ci(key, "cookie") {
+      if !bt_lsd_cookie_valid(val) { return BtLsdPacket.{}; }
+      res.has_cookie = true;
+      res.cookie_start = val_start_in_raw + a;
+      res.cookie_end = val_start_in_raw + b;
+    }
+  }
+
+  if !terminated || !has_host || port == -1 || res.infohash_count == 0 {
+    return BtLsdPacket.{};
+  }
+
+  if res.has_cookie && text[res.cookie_start..<res.cookie_end] == own_cookie {
+    res.ignored_self = true;
+  }
+  res.peer = sender;
+  res.peer.port = port;
+  res.ok = true;
+  return res;
+}
+
+bt_lsd_matches_target :: (pkt: BtLsdPacket, target_ih: [] const u8) -> bool #effects(all) {
+  if !pkt.ok || pkt.ignored_self || target_ih.count != 20 { return false; }
+  for i: 0..<pkt.infohash_count {
+    if bt_bytes_eq(pkt.infohashes[i][..], target_ih) { return true; }
+  }
+  return false;
+}
+
+// ---- Tests ----
+
+#test "BEP 14 LSD helpers, cookie/OWS/CRLF/colon boundaries, own-cookie suppression, and 60s rate limit" {
+  // 1. Cookie ASCII character class & length boundaries (1..64):
+  #assert !bt_lsd_cookie_valid("");
+  #assert bt_lsd_cookie_valid("0") && bt_lsd_cookie_valid("9");
+  #assert bt_lsd_cookie_valid("a") && bt_lsd_cookie_valid("z");
+  #assert bt_lsd_cookie_valid("A") && bt_lsd_cookie_valid("Z");
+  #assert bt_lsd_cookie_valid("-") && bt_lsd_cookie_valid("_");
+  bad_chars := [8] string.["/", ":", "@", "[", "`", "{", ".", ","];
+  for bc: bad_chars { #assert !bt_lsd_cookie_valid(bc); }
+  long_cookie: [65] u8;
+  for i: 0..<65 { long_cookie[i] = 'a'; }
+  #assert bt_lsd_cookie_valid(cast(string) long_cookie[0..<64]);
+  #assert !bt_lsd_cookie_valid(cast(string) long_cookie[..]);
+
+  // 2. OWS, CRLF, and colon helpers:
+  #assert bt_lsd_trim_ows("") == "" && bt_lsd_trim_ows("  ") == "" && bt_lsd_trim_ows("\t\t") == "";
+  #assert bt_lsd_trim_ows("  ab  ") == "ab" && bt_lsd_trim_ows("\t\tab\t\t") == "ab";
+  #assert bt_lsd_trim_ows("!ab!") == "!ab!";
+  #assert bt_lsd_find_crlf("\r\n", 0) == 0 && bt_lsd_find_crlf("x\r\n", 0) == 1;
+  #assert bt_lsd_find_crlf("\r\n", -1) == -1 && bt_lsd_find_crlf("\r", 0) == -1 && bt_lsd_find_crlf("abc", 2) == -1;
+  #assert bt_lsd_find_crlf("a\rb", 0) == -1 && bt_lsd_find_crlf("a\nb", 0) == -1 && bt_lsd_find_crlf("ab\r", 0) == -1;
+  #assert bt_lsd_find_colon(":v") == 0 && bt_lsd_find_colon("k:v") == 1 && bt_lsd_find_colon("kv") == -1 && bt_lsd_find_colon("") == -1;
+
+  // 3. IPv4 & IPv6 format/parse roundtrip + boundary ports (1 and 65535) + 8-infohash cap:
+  ih1: [20] u8;
+  ih2: [20] u8;
+  #assert bt_hex_decode_exact("4c1dc132b9eb41473ef66e36735154c0fc654dea", ih1[..], 20);
+  #assert bt_hex_decode_exact("70d5f2014a192ce27f0a266f096401748d5407f8", ih2[..], 20);
+  hashes := [2] [20] u8.[ih1, ih2];
+
+  wire: [1024] u8;
+  n4 := bt_lsd_format_announce(false, 6881, hashes[..], "oa_cookie_01", wire[..]);
+  #assert n4 > 0;
+  want4 := "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 6881\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\nInfohash: 70d5f2014a192ce27f0a266f096401748d5407f8\r\ncookie: oa_cookie_01\r\n\r\n";
+  #assert n4 == want4.count && cast(string) wire[0..<n4] == want4;
+  #assert bt_lsd_format_announce(false, 6881, hashes[..], "oa_cookie_01", wire[0..<n4 - 1]) == -1;
+  #assert bt_lsd_format_announce(false, 6881, hashes[..], "oa_cookie_01", wire[0..<n4]) == n4;
+  #assert bt_lsd_format_announce(false, 1, hashes[0..<1], "x", wire[..]) > 0;
+  #assert bt_lsd_format_announce(false, 65535, hashes[0..<1], "x", wire[..]) > 0;
+
+  max8: [8] [20] u8;
+  for k: 0..<8 { max8[k] = ih1; max8[k][0] = cast(u8) k; }
+  n8 := bt_lsd_format_announce(false, 6881, max8[..], "x", wire[..]);
+  #assert n8 > 0;
+  sender4 := udp_ep4(192, 168, 1, 50, 54321);
+  #assert bt_lsd_parse_packet(wire[0..<n8], sender4, "y").infohash_count == 8;
+
+  // Re-encode 2-hash packet and test matching + self-cookie suppression:
+  _ = bt_lsd_format_announce(false, 6881, hashes[..], "oa_cookie_01", wire[..]);
+  p4 := bt_lsd_parse_packet(wire[0..<n4], sender4, "different_cookie");
+  #assert p4.ok && !p4.ignored_self && p4.has_cookie && p4.infohash_count == 2;
+  #assert p4.peer.family == CXSOCK_IPV4 && p4.peer.addr[3] == 50 && p4.peer.port == 6881;
+  #assert cast(string) wire[p4.cookie_start..<p4.cookie_end] == "oa_cookie_01";
+  #assert bt_lsd_matches_target(p4, ih1[..]) && bt_lsd_matches_target(p4, ih2[..]);
+  other_ih: [20] u8;
+  #assert !bt_lsd_matches_target(p4, other_ih[..]) && !bt_lsd_matches_target(p4, ih1[0..<19]);
+
+  p_self := bt_lsd_parse_packet(wire[0..<n4], sender4, "oa_cookie_01");
+  #assert p_self.ok && p_self.ignored_self && !bt_lsd_matches_target(p_self, ih1[..]);
+  p_empty_own := bt_lsd_parse_packet(wire[0..<n4], sender4, "");
+  #assert p_empty_own.ok && !p_empty_own.ignored_self;
+
+  // IPv6 + single-char header name + no-space value + whitespace-padded cookie + empty own_cookie without cookie header:
+  n6 := bt_lsd_format_announce(true, 51413, hashes[0..<1], "c", wire[..]);
+  #assert n6 > 0;
+  lsd6_addr := UDP_LSD_MCAST6;
+  sender6 := udp_ep6(lsd6_addr[..], 6771);
+  p6 := bt_lsd_parse_packet(wire[0..<n6], sender6, "");
+  #assert p6.ok && !p6.ignored_self && p6.peer.family == CXSOCK_IPV6 && p6.peer.port == 51413;
+
+  custom := "bt-search * http/1.1\r\nhost:239.192.152.143:6771\r\nPORT:7000\r\ninfohash:4C1DC132B9EB41473EF66E36735154C0FC654DEA\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\nx:y\r\n\r\n";
+  for i: 0..<custom.count { wire[i] = custom[i]; }
+  pc := bt_lsd_parse_packet(wire[0..<custom.count], sender4, "");
+  #assert pc.ok && !pc.has_cookie && !pc.ignored_self && pc.infohash_count == 1 && pc.peer.port == 7000;
+
+  custom_ck := "BT-SEARCH * HTTP/1.1\r\nHost: a\r\nPort: 1\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\ncookie:\t\tabc\t\t\r\n\r\n";
+  for i: 0..<custom_ck.count { wire[i] = custom_ck[i]; }
+  pck := bt_lsd_parse_packet(wire[0..<custom_ck.count], sender4, "abc");
+  #assert pck.ok && pck.ignored_self && cast(string) wire[pck.cookie_start..<pck.cookie_end] == "abc";
+
+  // Refusals:
+  #assert bt_lsd_format_announce(false, 0, hashes[..], "c1", wire[..]) == -1;
+  #assert bt_lsd_format_announce(false, 65536, hashes[..], "c1", wire[..]) == -1;
+  #assert bt_lsd_format_announce(false, 6881, hashes[0..<0], "c1", wire[..]) == -1;
+  too_many: [9] [20] u8;
+  #assert bt_lsd_format_announce(false, 6881, too_many[..], "c1", wire[..]) == -1;
+  #assert bt_lsd_format_announce(false, 6881, hashes[..], "", wire[..]) == -1;
+  #assert !bt_lsd_parse_packet(wire[0..<n4], UdpEndpoint.{}, "").ok;
+  // Exact length boundary < req_line.count (22):
+  short21 := "BT-SEARCH * HTTP/1.1\r";
+  for i: 0..<short21.count { wire[i] = short21[i]; }
+  #assert !bt_lsd_parse_packet(wire[0..<short21.count], sender4, "").ok;
+  short22 := "BT-SEARCH * HTTP/1.1\r\n";
+  for i: 0..<short22.count { wire[i] = short22[i]; }
+  #assert !bt_lsd_parse_packet(wire[0..<short22.count], sender4, "").ok;
+
+  bad_pkts := [13] string.[
+    "", "GET / HTTP/1.1\r\n\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 6881\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nPort: 6881\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\n\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nHost: \r\nPort: 6881\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\n\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nHost: a\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\n\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nHost: a\r\nPort: 0\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\n\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nHost: a\r\nPort: 6881\r\nPort: 6882\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\n\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nHost: a\r\nPort: 6881\r\n\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nHost: a\r\nPort: 6881\r\nInfohash: short\r\n\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nHost: a\r\nPort: 6881\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\ncookie: bad space\r\n\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nnocolon\r\n\r\n",
+    "BT-SEARCH * HTTP/1.1\r\nHost: a\r\nPort: 6881\r\nInfohash: 4c1dc132b9eb41473ef66e36735154c0fc654dea\r\n: val\r\n\r\n"
+  ];
+  for bp: bad_pkts {
+    for i: 0..<bp.count { wire[i] = bp[i]; }
+    #assert !bt_lsd_parse_packet(wire[0..<bp.count], sender4, "").ok;
+  }
+
+  p_ov := bt_append_raw(wire[..], 0, "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 6881\r\n");
+  hex_line: [40] u8;
+  for k: 0..<9 {
+    ih_k := ih1;
+    ih_k[0] = cast(u8) k;
+    _ = bt_hex_encode_lower(ih_k[..], hex_line[..]);
+    p_ov = bt_append_raw(wire[..], p_ov, "Infohash: ");
+    p_ov = bt_append_raw(wire[..], p_ov, cast(string) hex_line[..]);
+    p_ov = bt_append_raw(wire[..], p_ov, "\r\n");
+  }
+  p_ov = bt_append_raw(wire[..], p_ov, "\r\n");
+  #assert !bt_lsd_parse_packet(wire[0..<p_ov], sender4, "").ok;
+
+  // 4. 60-second rate limiter checks:
+  rate: [1] BtLsdRate;
+  #assert !bt_lsd_record_announce(rate[0..<0], 0);
+  #assert bt_lsd_can_announce(rate[0], 1000);
+  #assert bt_lsd_record_announce(rate[..], 1000);
+  #assert !bt_lsd_can_announce(rate[0], 999);
+  #assert !bt_lsd_can_announce(rate[0], 1000);
+  #assert !bt_lsd_can_announce(rate[0], 60999);
+  #assert !bt_lsd_record_announce(rate[..], 60999);
+  #assert bt_lsd_can_announce(rate[0], 61000);
+  #assert bt_lsd_record_announce(rate[..], 61000);
+}

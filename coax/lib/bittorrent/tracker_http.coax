@@ -1,0 +1,564 @@
+// HTTP/HTTPS BitTorrent Tracker Protocol (BEP 3, BEP 7, BEP 23, BEP 52) and
+// Multi-Tier Announce-All Planner (#authority).
+// Supports raw 20-byte percent-encoded info_hash & peer_id, query-preserving URL
+// construction for keyed seeding trackers (e.g. PirateFace), compact IPv4/IPv6 +
+// dictionary peer-list decoding, and multi-tier hybrid dual-infohash scheduling.
+// HTTP transport execution via coax/lib/net/http.coax lives in swarm_session.coax.
+#load "tracker_udp.coax";
+#authority;
+
+BT_HTTP_DEFAULT_NUMWANT :: 80;
+BT_TRACKER_MAX_SLOTS :: 32;
+
+BtHttpAnnounceReq :: struct {
+  info_hash: [20] u8;
+  peer_id: [20] u8;
+  port: int;
+  uploaded: int;
+  downloaded: int;
+  left: int;
+  num_want: int;
+  event: int;
+  has_key: bool;
+  key: u32;
+}
+
+BtHttpAnnounceResp :: struct {
+  interval_s: int;
+  min_interval_s: int;
+  complete: int;
+  incomplete: int;
+  peer_count: int;
+  has_failure: bool;
+  failure_start: int;
+  failure_end: int;
+  ok: bool;
+}
+
+BtAnnounceSlot :: struct {
+  url_index: int;
+  is_udp: bool;
+  info_hash: [20] u8;
+  next_announce_ms: int;
+  interval_s: int;
+  retry_n: int;
+  active: bool;
+}
+
+bt_http_url_admissible :: (url: string) -> bool #effects(all) {
+  scheme_len := ifx url.count >= 8 && bt_str_eq_ci(url[0..<7], "http://")
+    then 7
+    else ifx url.count >= 9 && bt_str_eq_ci(url[0..<8], "https://")
+    then 8
+    else -1;
+  if scheme_len < 0 { return false; } // mutant: equivalent // scheme_len is only -1, 7, or 8
+  first_after := url[scheme_len];
+  if first_after == '/' || first_after == '?' || first_after == ':' { return false; }
+  for i: scheme_len..<url.count {
+    c := url[i];
+    if c <= 32 || c >= 127 || c == '#' || c == '\\' { return false; }
+  }
+  return true;
+}
+
+bt_http_event_name :: (event: int) -> string #effects(all) {
+  if event == BT_TRACKER_EVENT_COMPLETED { return "completed"; }
+  if event == BT_TRACKER_EVENT_STARTED { return "started"; }
+  if event == BT_TRACKER_EVENT_STOPPED { return "stopped"; }
+  return "";
+}
+
+bt_append_u32_hex8 :: (out: [] u8, at: int, val: u32) -> int #effects(all) {
+  if at < 0 || out.count - at < 8 { return -1; }
+  digits := "0123456789abcdef";
+  for i: 0..<8 {
+    shift := cast(u32) ((7 - i) * 4);
+    nib := cast(int) ((val >> shift) & 15);
+    out[at + i] = digits[nib];
+  }
+  return at + 8;
+}
+
+bt_http_build_announce_url :: (
+  base_url: string,
+  req: BtHttpAnnounceReq,
+  out: [] u8
+) -> int #effects(all) {
+  if !bt_http_url_admissible(base_url) { return -1; }
+  if req.port < 1 || req.port > 65535 { return -1; }
+  if req.uploaded < 0 || req.downloaded < 0 || req.left < 0 { return -1; }
+  if req.event < BT_TRACKER_EVENT_NONE || req.event > BT_TRACKER_EVENT_STOPPED { return -1; }
+
+  has_q := false;
+  for c: base_url {
+    if c == '?' { has_q = true; break; }
+  }
+  p := bt_append_raw(out, 0, base_url);
+  if !has_q {
+    p = bt_append_raw(out, p, "?");
+  } else {
+    last := base_url[base_url.count - 1];
+    if last != '?' && last != '&' {
+      p = bt_append_raw(out, p, "&");
+    }
+  }
+
+  p = bt_append_raw(out, p, "info_hash=");
+  p = bt_append_percent_encoded(out, p, req.info_hash[..]);
+  p = bt_append_raw(out, p, "&peer_id=");
+  p = bt_append_percent_encoded(out, p, req.peer_id[..]);
+  p = bt_append_raw(out, p, "&port=");
+  p = bt_be_put_u64_dec(out, p, cast(u64) req.port);
+  p = bt_append_raw(out, p, "&uploaded=");
+  p = bt_be_put_u64_dec(out, p, cast(u64) req.uploaded);
+  p = bt_append_raw(out, p, "&downloaded=");
+  p = bt_be_put_u64_dec(out, p, cast(u64) req.downloaded);
+  p = bt_append_raw(out, p, "&left=");
+  p = bt_be_put_u64_dec(out, p, cast(u64) req.left);
+  p = bt_append_raw(out, p, "&compact=1&numwant=");
+
+  nw := req.num_want;
+  if nw < 0 || (nw == 0 && req.event != BT_TRACKER_EVENT_STOPPED) {
+    nw = BT_HTTP_DEFAULT_NUMWANT;
+  }
+  p = bt_be_put_u64_dec(out, p, cast(u64) nw);
+
+  if req.has_key {
+    p = bt_append_raw(out, p, "&key=");
+    p = bt_append_u32_hex8(out, p, req.key);
+  }
+  ev_s := bt_http_event_name(req.event);
+  if ev_s != "" {
+    p = bt_append_raw(out, p, "&event=");
+    p = bt_append_raw(out, p, ev_s);
+  }
+  return p;
+}
+
+// ---- Strict dotted IPv4 parser & BEP 3 dictionary peer-list decoder ----
+
+bt_parse_ipv4_literal :: (ip: string, out4: [] u8) -> bool #effects(all) {
+  if out4.count < 4 { return false; }
+  pos := 0;
+  for part: 0..<4 {
+    start := pos;
+    acc := 0;
+    while pos < ip.count && ip[pos] >= '0' && ip[pos] <= '9' {
+      if pos > start && ip[start] == '0' { return false; }
+      acc = acc * 10 + cast(int) (ip[pos] - '0');
+      if acc > 255 { return false; }
+      pos += 1;
+    }
+    if pos == start { return false; }
+    if part < 3 {
+      if pos >= ip.count || ip[pos] != '.' { return false; } // mutant: equivalent // when pos == ip.count, pos >= ip.count returns false immediately
+      pos += 1;
+    } else if pos != ip.count {
+      return false;
+    }
+    out4[part] = cast(u8) acc;
+  }
+  return true;
+}
+
+bt_http_parse_peer_dicts :: (
+  raw: [] u8,
+  list_span: BtSpan,
+  out_peers: [] UdpEndpoint,
+  start_count: int
+) -> int #effects(all) {
+  if start_count < 0 || start_count > out_peers.count || list_span.kind != BT_BE_LIST {
+    return -1;
+  }
+  count := start_count;
+  pos := list_span.payload_start;
+  ip4: [4] u8;
+  while pos < list_span.payload_end {
+    item := bt_be_parse_at(raw, pos, false);
+    if item.kind != BT_BE_DICT { return -1; }
+    ip_sp := bt_be_dict_find(raw, item.start, item.end, "ip");
+    port_sp := bt_be_dict_find(raw, item.start, item.end, "port");
+    if ip_sp.kind != BT_BE_BYTES || port_sp.kind != BT_BE_INT { return -1; }
+    if port_sp.int_val < 1 || port_sp.int_val > 65535 { return -1; }
+    ip_s := cast(string) raw[ip_sp.payload_start..<ip_sp.payload_end];
+    if bt_parse_ipv4_literal(ip_s, ip4[..]) {
+      if (ip4[0] | ip4[1] | ip4[2] | ip4[3]) != 0 {
+        count = bt_push_unique_peer(out_peers, count, udp_ep4(ip4[0], ip4[1], ip4[2], ip4[3], port_sp.int_val));
+      }
+    }
+    pos = item.end;
+  }
+  return count;
+}
+
+bt_http_parse_announce_response :: (
+  raw: [] u8,
+  out_peers: [] UdpEndpoint
+) -> BtHttpAnnounceResp #effects(all) {
+  root := bt_be_parse(raw, false);
+  if root.kind != BT_BE_DICT { return BtHttpAnnounceResp.{}; }
+
+  fail_sp := bt_be_dict_find(raw, root.start, root.end, "failure reason");
+  if fail_sp.ok {
+    if fail_sp.kind != BT_BE_BYTES { return BtHttpAnnounceResp.{}; }
+    return BtHttpAnnounceResp.{
+      has_failure = true,
+      failure_start = fail_sp.payload_start,
+      failure_end = fail_sp.payload_end
+    };
+  }
+
+  min_iv := BT_UDP_MIN_ANNOUNCE_S;
+  min_sp := bt_be_dict_find(raw, root.start, root.end, "min interval");
+  if min_sp.ok {
+    if min_sp.kind != BT_BE_INT || min_sp.int_val < 0 { return BtHttpAnnounceResp.{}; }
+    min_iv = ifx min_sp.int_val > BT_UDP_MIN_ANNOUNCE_S then min_sp.int_val else BT_UDP_MIN_ANNOUNCE_S; // mutant: equivalent // equal values yield 60
+  }
+
+  raw_iv := BT_UDP_DEFAULT_INTERVAL_S;
+  iv_sp := bt_be_dict_find(raw, root.start, root.end, "interval");
+  if iv_sp.ok {
+    if iv_sp.kind != BT_BE_INT || iv_sp.int_val <= 0 { return BtHttpAnnounceResp.{}; }
+    raw_iv = iv_sp.int_val;
+  }
+
+  complete := 0;
+  comp_sp := bt_be_dict_find(raw, root.start, root.end, "complete");
+  if comp_sp.ok {
+    if comp_sp.kind != BT_BE_INT || comp_sp.int_val < 0 { return BtHttpAnnounceResp.{}; }
+    complete = comp_sp.int_val;
+  }
+
+  incomplete := 0;
+  inc_sp := bt_be_dict_find(raw, root.start, root.end, "incomplete");
+  if inc_sp.ok {
+    if inc_sp.kind != BT_BE_INT || inc_sp.int_val < 0 { return BtHttpAnnounceResp.{}; }
+    incomplete = inc_sp.int_val;
+  }
+
+  peer_count := 0;
+  peers_sp := bt_be_dict_find(raw, root.start, root.end, "peers");
+  if peers_sp.ok {
+    if peers_sp.kind == BT_BE_BYTES {
+      peer_count = bt_decode_compact_peers4(raw[peers_sp.payload_start..<peers_sp.payload_end], out_peers, 0);
+    } else if peers_sp.kind == BT_BE_LIST {
+      peer_count = bt_http_parse_peer_dicts(raw, peers_sp, out_peers, 0);
+    } else {
+      return BtHttpAnnounceResp.{};
+    }
+    if peer_count < 0 { return BtHttpAnnounceResp.{}; } // mutant: equivalent // peer decoders return -1 on error or >= 0 on success
+  }
+
+  peers6_sp := bt_be_dict_find(raw, root.start, root.end, "peers6");
+  if peers6_sp.ok {
+    if peers6_sp.kind != BT_BE_BYTES { return BtHttpAnnounceResp.{}; }
+    peer_count = bt_decode_compact_peers6(raw[peers6_sp.payload_start..<peers6_sp.payload_end], out_peers, peer_count);
+    if peer_count < 0 { return BtHttpAnnounceResp.{}; } // mutant: equivalent // peer6 decoder returns -1 on error or >= 0 on success
+  }
+
+  return BtHttpAnnounceResp.{
+    interval_s = bt_tracker_clamp_interval(raw_iv, min_iv),
+    min_interval_s = ifx min_iv > BT_UDP_MAX_INTERVAL_S then BT_UDP_MAX_INTERVAL_S else min_iv, // mutant: equivalent // equal values yield BT_UDP_MAX_INTERVAL_S
+    complete = complete,
+    incomplete = incomplete,
+    peer_count = peer_count,
+    ok = true
+  };
+}
+
+// ---- Multi-Tier Announce-All Planner ----
+
+bt_tracker_plan_multi_tier :: (
+  urls: [] const string,
+  has_v1: bool,
+  infohash_v1: [] const u8,
+  has_v2: bool,
+  infohash_v2: [] const u8,
+  out_slots: [] BtAnnounceSlot
+) -> int #effects(all) {
+  hashes: [2] [20] u8;
+  nh := bt_announce_infohashes(has_v1, infohash_v1, has_v2, infohash_v2, hashes[..]);
+  if nh == 0 { return 0; }
+
+  n_slots := 0;
+  for u_idx: 0..<urls.count {
+    u := urls[u_idx];
+    is_dup := false;
+    for prev: 0..<u_idx {
+      if urls[prev] == u { is_dup = true; break; }
+    }
+    if is_dup { continue; }
+
+    is_udp := bt_udp_url_parse(u).ok;
+    is_http := !is_udp && bt_http_url_admissible(u);
+    if !is_udp && !is_http { continue; }
+
+    for h_idx: 0..<nh {
+      if n_slots >= out_slots.count { return n_slots; } // mutant: equivalent // n_slots <= out_slots.count on entry
+      out_slots[n_slots] = BtAnnounceSlot.{
+        url_index = u_idx,
+        is_udp = is_udp,
+        info_hash = hashes[h_idx],
+        interval_s = BT_UDP_DEFAULT_INTERVAL_S,
+        active = true
+      };
+      n_slots += 1;
+    }
+  }
+  return n_slots;
+}
+
+bt_tracker_slot_due :: (slot: BtAnnounceSlot, now_ms: int) -> bool #effects(all) {
+  return slot.active && now_ms >= slot.next_announce_ms;
+}
+
+bt_tracker_slot_record :: (
+  slots: [] BtAnnounceSlot,
+  idx: int,
+  ok: bool,
+  interval_s: int,
+  now_ms: int
+) -> bool #effects(all) {
+  if idx < 0 || idx >= slots.count || !slots[idx].active { return false; }
+  if ok {
+    clamped := bt_tracker_clamp_interval(interval_s, BT_UDP_MIN_ANNOUNCE_S);
+    slots[idx].retry_n = 0;
+    slots[idx].interval_s = clamped;
+    slots[idx].next_announce_ms = now_ms + clamped * 1000;
+  } else {
+    if slots[idx].retry_n < BT_UDP_MAX_BACKOFF_EXP {
+      slots[idx].retry_n += 1;
+    }
+    slots[idx].next_announce_ms = now_ms + bt_udp_backoff_seconds(slots[idx].retry_n) * 1000;
+  }
+  return true;
+}
+
+// ---- Tests ----
+
+#test "HTTP/HTTPS tracker URL builder percent-encoding, keyed query preservation, and edge refusals" {
+  #assert bt_http_url_admissible("http://a") && bt_http_url_admissible("https://a") && bt_http_url_admissible("http://a/!~");
+  del_u := [10] u8.['h', 't', 't', 'p', ':', '/', '/', 'a', '/', 127];
+  hi_u := [10] u8.['h', 't', 't', 'p', ':', '/', '/', 'a', '/', 128];
+  #assert !bt_http_url_admissible(cast(string) del_u[..]) && !bt_http_url_admissible(cast(string) hi_u[..]);
+
+  hex_b: [9] u8;
+  #assert bt_append_u32_hex8(hex_b[0..<8], 0, 0x01ab23cd) == 8 && cast(string) hex_b[0..<8] == "01ab23cd";
+  #assert bt_append_u32_hex8(hex_b[0..<7], 0, 1) == -1;
+  #assert bt_append_u32_hex8(hex_b[..], -1, 1) == -1;
+  #assert bt_append_u32_hex8(hex_b[..], 2, 1) == -1;
+
+  req: BtHttpAnnounceReq;
+  #assert bt_hex_decode_exact("70d5f2014a192ce27f0a266f096401748d5407f8", req.info_hash[..], 20);
+  nonce := [12] u8.['a', 'b', 'c', 'd', 'e', 'f', '0', '1', '2', '3', '4', '5'];
+  #assert bt_make_peer_id(nonce[..], req.peer_id[..]);
+  req.port = 1;
+  req.uploaded = 0;
+  req.downloaded = 0;
+  req.left = 0;
+  req.num_want = 0;
+  req.event = BT_TRACKER_EVENT_STARTED;
+  req.has_key = true;
+  req.key = 0x01ab23cd;
+
+  buf: [512] u8;
+  n := bt_http_build_announce_url("http://tracker.pirateface.co:6969/announce", req, buf[..]);
+  #assert n > 0;
+  expected := "http://tracker.pirateface.co:6969/announce?info_hash=p%D5%F2%01J%19%2C%E2%7F%0A%26o%09d%01t%8DT%07%F8&peer_id=-OA0100-abcdef012345&port=1&uploaded=0&downloaded=0&left=0&compact=1&numwant=80&key=01ab23cd&event=started";
+  #assert n == expected.count && cast(string) buf[0..<n] == expected;
+  #assert bt_http_build_announce_url("http://tracker.pirateface.co:6969/announce", req, buf[0..<n - 1]) == -1;
+  #assert bt_http_build_announce_url("http://tracker.pirateface.co:6969/announce", req, buf[0..<n]) == n;
+
+  req2 := req;
+  req2.port = 65535;
+  req2.uploaded = 16384;
+  req2.downloaded = 32768;
+  req2.left = 635801416;
+  req2.has_key = false;
+  req2.event = BT_TRACKER_EVENT_STOPPED;
+  req2.num_want = 0;
+  n2 := bt_http_build_announce_url("HTTPS://pirateface.co/tracker/announce?token=pf_secret", req2, buf[..]);
+  #assert n2 > 0;
+  s2 := cast(string) buf[0..<n2];
+  #assert s2[0..<55] == "HTTPS://pirateface.co/tracker/announce?token=pf_secret&";
+  #assert s2[n2 - 24..<n2] == "&numwant=0&event=stopped";
+
+  req3 := req2;
+  req3.event = BT_TRACKER_EVENT_COMPLETED;
+  req3.num_want = 50;
+  n3 := bt_http_build_announce_url("https://pirateface.co/announce?", req3, buf[..]);
+  #assert n3 > 0 && cast(string) buf[0..<41] == "https://pirateface.co/announce?info_hash=";
+  n4 := bt_http_build_announce_url("https://pirateface.co/announce?a=1&", req3, buf[..]);
+  #assert n4 > 0 && cast(string) buf[0..<45] == "https://pirateface.co/announce?a=1&info_hash=";
+  #assert cast(string) buf[n4 - 16..<n4] == "&event=completed";
+
+  req4 := req3;
+  req4.event = BT_TRACKER_EVENT_NONE;
+  n5 := bt_http_build_announce_url("http://127.0.0.1:6969/announce", req4, buf[..]);
+  #assert n5 > 0 && cast(string) buf[n5 - 11..<n5] == "&numwant=50";
+
+  bad_bases := [10] string.[
+    "", "http://", "https://", "udp://tracker.pirateface.co:6969/announce",
+    "http:///path", "https://?q=1", "http://:80/a", "http://a/#frag", "http://a/b c", "http://a/b\\c"
+  ];
+  for b: bad_bases {
+    #assert !bt_http_url_admissible(b);
+    #assert bt_http_build_announce_url(b, req, buf[..]) == -1;
+  }
+  bad := req; bad.port = 0; #assert bt_http_build_announce_url("http://a/announce", bad, buf[..]) == -1;
+  bad = req; bad.port = 65536; #assert bt_http_build_announce_url("http://a/announce", bad, buf[..]) == -1;
+  bad = req; bad.uploaded = -1; #assert bt_http_build_announce_url("http://a/announce", bad, buf[..]) == -1;
+  bad = req; bad.downloaded = -1; #assert bt_http_build_announce_url("http://a/announce", bad, buf[..]) == -1;
+  bad = req; bad.left = -1; #assert bt_http_build_announce_url("http://a/announce", bad, buf[..]) == -1;
+  bad = req; bad.event = -1; #assert bt_http_build_announce_url("http://a/announce", bad, buf[..]) == -1;
+  bad = req; bad.event = 4; #assert bt_http_build_announce_url("http://a/announce", bad, buf[..]) == -1;
+}
+
+#test "HTTP tracker bencode response parser (compact peers, dict peers, peers6, failure reason, intervals)" {
+  ip4: [4] u8;
+  #assert bt_parse_ipv4_literal("0.0.0.0", ip4[..]) && ip4[0] == 0;
+  #assert bt_parse_ipv4_literal("0.9.10.255", ip4[..]) && ip4[1] == 9 && ip4[2] == 10 && ip4[3] == 255;
+  #assert bt_parse_ipv4_literal("255.254.253.252", ip4[..]) && ip4[0] == 255 && ip4[3] == 252;
+  #assert !bt_parse_ipv4_literal("1.2.3.4", ip4[0..<3]);
+  bad_ips := [14] string.[
+    "", "1.", "1.2.", "1.2.3", "1.2.3.4.5", "256.0.0.1", "01.2.3.4", "1..2.3", "1.2.3.", ".1.2.3",
+    "1.2.3.a", "1.2.3.:", "1234.1.1.1", "111.111.111.1111"
+  ];
+  for bi: bad_ips { #assert !bt_parse_ipv4_literal(bi, ip4[..]); }
+
+  raw: [512] u8;
+  w: [1] BtBeWriter;
+  p4_bytes := [12] u8.[192, 0, 2, 10, 0x1A, 0xE1, 192, 0, 2, 11, 0x1A, 0xE2];
+  p6_bytes: [18] u8;
+  p6_bytes[0] = 0x20; p6_bytes[1] = 0x01; p6_bytes[15] = 0x42; p6_bytes[16] = 0x1A; p6_bytes[17] = 0xE9;
+
+  bt_be_writer_init(w[..]);
+  #assert bt_be_begin_dict(w[..], raw[..]);
+  #assert bt_be_write_key(w[..], raw[..], "complete");
+  #assert bt_be_write_int(w[..], raw[..], 12);
+  #assert bt_be_write_key(w[..], raw[..], "incomplete");
+  #assert bt_be_write_int(w[..], raw[..], 3);
+  #assert bt_be_write_key(w[..], raw[..], "interval");
+  #assert bt_be_write_int(w[..], raw[..], 45);
+  #assert bt_be_write_key(w[..], raw[..], "min interval");
+  #assert bt_be_write_int(w[..], raw[..], 90);
+  #assert bt_be_write_key(w[..], raw[..], "peers");
+  #assert bt_be_write_bytes(w[..], raw[..], cast(string) p4_bytes[..]);
+  #assert bt_be_write_key(w[..], raw[..], "peers6");
+  #assert bt_be_write_bytes(w[..], raw[..], cast(string) p6_bytes[..]);
+  #assert bt_be_end(w[..], raw[..]);
+  rn := bt_be_writer_finish(w[..]);
+  #assert rn > 0;
+
+  peers: [8] UdpEndpoint;
+  resp := bt_http_parse_announce_response(raw[0..<rn], peers[..]);
+  #assert resp.ok && !resp.has_failure && resp.complete == 12 && resp.incomplete == 3;
+  #assert resp.min_interval_s == 90 && resp.interval_s == 90 && resp.peer_count == 3;
+  #assert peers[0].family == CXSOCK_IPV4 && peers[0].addr[3] == 10 && peers[0].port == 6881;
+  #assert peers[1].family == CXSOCK_IPV4 && peers[1].addr[3] == 11 && peers[1].port == 6882;
+  #assert peers[2].family == CXSOCK_IPV6 && peers[2].addr[15] == 0x42 && peers[2].port == 6889;
+
+  // Empty dict defaults (interval=1800, complete=0, incomplete=0, peer_count=0):
+  empty_d := "de";
+  for i: 0..<empty_d.count { raw[i] = empty_d[i]; }
+  r_emp := bt_http_parse_announce_response(raw[0..<empty_d.count], peers[..]);
+  #assert r_emp.ok && r_emp.interval_s == 1800 && r_emp.min_interval_s == 60;
+  #assert r_emp.complete == 0 && r_emp.incomplete == 0 && r_emp.peer_count == 0;
+
+  // Non-canonical root key order + boundary integer values (interval=1, min interval=0, complete=0, incomplete=0):
+  noncanon := "d12:min intervali0e8:intervali1e10:incompletei0e8:completei0ee";
+  for i: 0..<noncanon.count { raw[i] = noncanon[i]; }
+  r_nc := bt_http_parse_announce_response(raw[0..<noncanon.count], peers[..]);
+  #assert r_nc.ok && r_nc.interval_s == 60 && r_nc.min_interval_s == 60 && r_nc.complete == 0 && r_nc.incomplete == 0;
+
+  // Dictionary-list `peers` (non-canonical peer dict key order, ports 1 & 65535, single-octet IPs, 0.0.0.0 skipped):
+  dict_resp := "d5:peersld4:porti1e2:ip7:1.0.0.0ed2:ip7:0.1.0.04:porti65535eed2:ip7:0.0.1.04:porti80eed2:ip7:0.0.0.14:porti80eed2:ip7:0.0.0.04:porti6881eed2:ip11:example.com4:porti6882eeee";
+  for i: 0..<dict_resp.count { raw[i] = dict_resp[i]; }
+  r_dict := bt_http_parse_announce_response(raw[0..<dict_resp.count], peers[..]);
+  #assert r_dict.ok && r_dict.peer_count == 4;
+  #assert peers[0].addr[0] == 1 && peers[0].addr[1] == 0 && peers[0].addr[2] == 0 && peers[0].addr[3] == 0 && peers[0].port == 1;
+  #assert peers[1].addr[1] == 1 && peers[1].port == 65535;
+  #assert peers[2].addr[2] == 1 && peers[3].addr[3] == 1;
+
+  // Tracker failure reason:
+  fail_s := "d14:failure reason17:unregistered infoe";
+  for i: 0..<fail_s.count { raw[i] = fail_s[i]; }
+  r_fail := bt_http_parse_announce_response(raw[0..<fail_s.count], peers[..]);
+  #assert !r_fail.ok && r_fail.has_failure;
+  #assert cast(string) raw[r_fail.failure_start..<r_fail.failure_end] == "unregistered info";
+
+  bad_resps := [13] string.[
+    "", "li1ee", "d14:failure reasoni1ee",
+    "d8:intervali0ee", "d8:intervali-5ee", "d12:min intervali-1ee",
+    "d8:completei-1ee", "d10:incompletei-1ee",
+    "d5:peersi1ee", "d5:peers5:abcdee", "d6:peers6i1ee", "d6:peers65:abcdee",
+    "d5:peersli1eee"
+  ];
+  for br: bad_resps {
+    for i: 0..<br.count { raw[i] = br[i]; }
+    #assert !bt_http_parse_announce_response(raw[0..<br.count], peers[..]).ok;
+  }
+  bad_dict_peers := [3] string.[
+    "d5:peersld2:ip9:127.0.0.14:porti0eeee",
+    "d5:peersld2:ip9:127.0.0.14:porti65536eeee",
+    "d5:peersld2:ipi1e4:porti6881eeee"
+  ];
+  for bp: bad_dict_peers {
+    for i: 0..<bp.count { raw[i] = bp[i]; }
+    #assert !bt_http_parse_announce_response(raw[0..<bp.count], peers[..]).ok;
+  }
+  empty_l := "le";
+  for i: 0..<2 { raw[i] = empty_l[i]; }
+  lsp := bt_be_parse(raw[0..<2], false);
+  #assert bt_http_parse_peer_dicts(raw[0..<2], lsp, peers[..], 8) == 8;
+  #assert bt_http_parse_peer_dicts(raw[..], BtSpan.{kind = BT_BE_INT}, peers[..], 0) == -1;
+  #assert bt_http_parse_peer_dicts(raw[..], BtSpan.{kind = BT_BE_LIST}, peers[..], -1) == -1;
+  #assert bt_http_parse_peer_dicts(raw[..], BtSpan.{kind = BT_BE_LIST}, peers[..], 9) == -1;
+}
+
+#test "Multi-tier announce-all planner schedules public UDP/HTTP + keyed tracker across hybrid and pure-v2 infohashes" {
+  v1: [20] u8;
+  v2: [32] u8;
+  #assert bt_hex_decode_exact("4c1dc132b9eb41473ef66e36735154c0fc654dea", v1[..], 20);
+  #assert bt_hex_decode_exact("5fda76754163d5cad403afee25e6dc4711430cead06a6605dc85d0d3cc180ca1", v2[..], 32);
+
+  urls := [5] string.[
+    "udp://tracker.pirateface.co:6969/announce",
+    "http://tracker.pirateface.co:6969/announce",
+    "udp://tracker.pirateface.co:6969/announce",
+    "ftp://bad.example.com/announce",
+    "https://pirateface.co/api/tracker/announce?key=seed_tok"
+  ];
+  slots: [8] BtAnnounceSlot;
+  // Pure-v2 single infohash -> 3 slots:
+  n_v2 := bt_tracker_plan_multi_tier(urls[..], false, v1[..], true, v2[..], slots[..]);
+  #assert n_v2 == 3 && slots[0].interval_s == 1800;
+
+  // Hybrid -> 6 slots:
+  n := bt_tracker_plan_multi_tier(urls[..], true, v1[..], true, v2[..], slots[..]);
+  #assert n == 6 && slots[0].interval_s == 1800;
+  #assert slots[0].is_udp && slots[0].url_index == 0 && bt_bytes_eq(slots[0].info_hash[..], v1[..]);
+  #assert slots[1].is_udp && slots[1].url_index == 0 && bt_bytes_eq(slots[1].info_hash[..], v2[0..<20]);
+  #assert !slots[2].is_udp && slots[2].url_index == 1 && bt_bytes_eq(slots[2].info_hash[..], v1[..]);
+  #assert !slots[4].is_udp && slots[4].url_index == 4 && bt_bytes_eq(slots[4].info_hash[..], v1[..]);
+  #assert !slots[5].is_udp && slots[5].url_index == 4 && bt_bytes_eq(slots[5].info_hash[..], v2[0..<20]);
+
+  small_slots: [3] BtAnnounceSlot;
+  #assert bt_tracker_plan_multi_tier(urls[..], true, v1[..], true, v2[..], small_slots[..]) == 3;
+  #assert bt_tracker_plan_multi_tier(urls[..], false, v1[..], false, v2[..], slots[..]) == 0;
+
+  #assert bt_tracker_slot_due(slots[0], 0);
+  #assert !bt_tracker_slot_due(BtAnnounceSlot.{}, 100);
+  #assert !bt_tracker_slot_record(slots[0..<n], -1, true, 120, 1000);
+  #assert !bt_tracker_slot_record(slots[0..<n], 6, true, 120, 1000);
+
+  #assert bt_tracker_slot_record(slots[0..<n], 0, false, 0, 1000);
+  #assert slots[0].retry_n == 1 && slots[0].next_announce_ms == 31000;
+  #assert !bt_tracker_slot_due(slots[0], 30999) && bt_tracker_slot_due(slots[0], 31000);
+
+  slots[0].retry_n = 8;
+  #assert bt_tracker_slot_record(slots[0..<n], 0, false, 0, 31000) && slots[0].retry_n == 8;
+
+  #assert bt_tracker_slot_record(slots[0..<n], 0, true, 30, 31000);
+  #assert slots[0].retry_n == 0 && slots[0].interval_s == 60 && slots[0].next_announce_ms == 91000;
+}

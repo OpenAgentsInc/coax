@@ -1,0 +1,932 @@
+// BEP 15 UDP Tracker Protocol, BEP 7 IPv6 compact peer lists, and BEP 52
+// truncated-v2 / hybrid dual-infohash announce scheduling (#authority).
+// Pure wire codec and connection/backoff state machine; non-blocking socket
+// execution over udp_wan.coax lives in swarm_session.coax.
+#load "../net/udp_wan.coax";
+#load "metainfo.coax";
+#authority;
+
+BT_UDP_PROTOCOL_ID :: 0x41727101980;
+BT_UDP_ACTION_CONNECT :: 0;
+BT_UDP_ACTION_ANNOUNCE :: 1;
+BT_UDP_ACTION_SCRAPE :: 2;
+BT_UDP_ACTION_ERROR :: 3;
+
+BT_TRACKER_EVENT_NONE :: 0;
+BT_TRACKER_EVENT_COMPLETED :: 1;
+BT_TRACKER_EVENT_STARTED :: 2;
+BT_TRACKER_EVENT_STOPPED :: 3;
+
+BT_UDP_CONN_TTL_MS :: 60000;
+BT_UDP_MIN_ANNOUNCE_S :: 60;
+BT_UDP_DEFAULT_INTERVAL_S :: 1800;
+BT_UDP_MAX_INTERVAL_S :: 86400;
+BT_UDP_MAX_BACKOFF_EXP :: 8;
+BT_UDP_ANNOUNCE_BYTES :: 98;
+BT_UDP_MAX_SCRAPE_HASHES :: 74;
+BT_PEER_ID_PREFIX :: "-OA0100-";
+
+BtUdpUrl :: struct {
+  host_start: int;
+  host_end: int;
+  port: int;
+  ipv6_literal: bool;
+  ok: bool;
+}
+
+BtUdpConnectResp :: struct {
+  conn_id: u64;
+  is_error: bool;
+  err_start: int;
+  err_end: int;
+  ok: bool;
+}
+
+BtUdpAnnounceReq :: struct {
+  conn_id: u64;
+  tx_id: u32;
+  info_hash: [20] u8;
+  peer_id: [20] u8;
+  downloaded: int;
+  left: int;
+  uploaded: int;
+  event: int;
+  ip_addr: u32;
+  key: u32;
+  num_want: int;
+  port: int;
+}
+
+BtUdpAnnounceResp :: struct {
+  interval_s: int;
+  leechers: int;
+  seeders: int;
+  peer_count: int;
+  is_error: bool;
+  err_start: int;
+  err_end: int;
+  ok: bool;
+}
+
+BtScrapeEntry :: struct {
+  seeders: int;
+  completed: int;
+  leechers: int;
+}
+
+BtUdpScrapeResp :: struct {
+  count: int;
+  is_error: bool;
+  err_start: int;
+  err_end: int;
+  ok: bool;
+}
+
+BtUdpClientState :: struct {
+  has_conn: bool;
+  conn_id: u64;
+  conn_obtained_ms: int;
+  pending_action: int;
+  pending_tx_id: u32;
+  retry_n: int;
+  deadline_ms: int;
+  next_announce_ms: int;
+  interval_s: int;
+}
+
+// ---- Big-endian wire primitives ----
+
+bt_put_u16_be :: (out: [] u8, at: int, v: int) #effects(all) {
+  out[at] = cast,trunc(u8) (v >> 8);
+  out[at + 1] = cast,trunc(u8) v;
+}
+
+bt_put_u32_be :: (out: [] u8, at: int, v: u32) #effects(all) {
+  out[at] = cast,trunc(u8) (v >> 24);
+  out[at + 1] = cast,trunc(u8) (v >> 16);
+  out[at + 2] = cast,trunc(u8) (v >> 8);
+  out[at + 3] = cast,trunc(u8) v;
+}
+
+bt_put_u64_be :: (out: [] u8, at: int, v: u64) #effects(all) {
+  bt_put_u32_be(out, at, cast,trunc(u32) (v >> 32));
+  bt_put_u32_be(out, at + 4, cast,trunc(u32) v);
+}
+
+bt_get_u16_be :: (buf: [] const u8, at: int) -> int #effects(all) {
+  return (cast(int) buf[at] << 8) | cast(int) buf[at + 1];
+}
+
+bt_get_u32_be :: (buf: [] const u8, at: int) -> u32 #effects(all) {
+  return (cast(u32) buf[at] << 24)
+       | (cast(u32) buf[at + 1] << 16)
+       | (cast(u32) buf[at + 2] << 8)
+       | cast(u32) buf[at + 3];
+}
+
+bt_get_u64_be :: (buf: [] const u8, at: int) -> u64 #effects(all) {
+  return (cast(u64) bt_get_u32_be(buf, at) << 32) | cast(u64) bt_get_u32_be(buf, at + 4);
+}
+
+// ---- BEP 20 OpenAgents peer_id & BEP 52 20-byte Infohash Truncation ----
+
+bt_make_peer_id :: (nonce12: [] const u8, out20: [] u8) -> bool #effects(all) {
+  if nonce12.count < 12 || out20.count < 20 { return false; }
+  pfx := BT_PEER_ID_PREFIX;
+  for i: 0..<8 { out20[i] = pfx[i]; }
+  for i: 0..<12 { out20[8 + i] = nonce12[i]; }
+  return true;
+}
+
+bt_announce_infohashes :: (
+  has_v1: bool,
+  infohash_v1: [] const u8,
+  has_v2: bool,
+  infohash_v2: [] const u8,
+  out_hashes: [] [20] u8
+) -> int #effects(all) {
+  if !has_v1 && !has_v2 { return 0; }
+  if has_v1 && infohash_v1.count < 20 { return 0; }
+  if has_v2 && infohash_v2.count < 32 { return 0; }
+
+  count := 0;
+  if has_v1 {
+    if out_hashes.count < 1 { return 0; }
+    for i: 0..<20 { out_hashes[0][i] = infohash_v1[i]; }
+    count = 1;
+  }
+  if has_v2 {
+    if count == 1 && bt_bytes_eq(infohash_v1[0..<20], infohash_v2[0..<20]) {
+      return 1;
+    }
+    if out_hashes.count < count + 1 { return 0; }
+    for i: 0..<20 { out_hashes[count][i] = infohash_v2[i]; }
+    count += 1;
+  }
+  return count;
+}
+
+// ---- Tracker timing & backoff rules ----
+
+bt_udp_backoff_seconds :: (attempt: int) -> int #effects(all) {
+  n := ifx attempt < 0 then 0 else ifx attempt > BT_UDP_MAX_BACKOFF_EXP then BT_UDP_MAX_BACKOFF_EXP else attempt; // mutant: equivalent // boundary values 0 and 8 evaluate identically in both branches
+  return 15 * (1 << n);
+}
+
+bt_tracker_clamp_interval :: (raw_interval_s: int, min_interval_s: int) -> int #effects(all) {
+  floor_s := ifx min_interval_s > BT_UDP_MIN_ANNOUNCE_S then min_interval_s else BT_UDP_MIN_ANNOUNCE_S; // mutant: equivalent // equal values yield 60 either way
+  if floor_s > BT_UDP_MAX_INTERVAL_S { floor_s = BT_UDP_MAX_INTERVAL_S; } // mutant: equivalent // equal values yield BT_UDP_MAX_INTERVAL_S
+  base := ifx raw_interval_s <= 0 then BT_UDP_DEFAULT_INTERVAL_S else raw_interval_s;
+  if base < floor_s { return floor_s; } // mutant: equivalent // equal values return floor_s
+  if base > BT_UDP_MAX_INTERVAL_S { return BT_UDP_MAX_INTERVAL_S; } // mutant: equivalent // equal values return BT_UDP_MAX_INTERVAL_S
+  return base;
+}
+
+bt_udp_conn_valid :: (has_conn: bool, conn_obtained_ms: int, now_ms: int) -> bool #effects(all) {
+  if !has_conn || now_ms < conn_obtained_ms { return false; }
+  return now_ms - conn_obtained_ms < BT_UDP_CONN_TTL_MS;
+}
+
+// ---- UDP tracker URL parser (udp://host:port[/announce]) ----
+
+bt_parse_port_strict :: (s: string) -> int #effects(all) {
+  if s.count < 1 || s[0] == '0' { return -1; }
+  acc := 0;
+  for c: s {
+    if c < '0' || c > '9' { return -1; }
+    acc = acc * 10 + cast(int) (c - '0');
+    if acc > 65535 { return -1; }
+  }
+  return acc;
+}
+
+bt_udp_url_parse :: (url: string) -> BtUdpUrl #effects(all) {
+  if url.count < 9 || !bt_str_eq_ci(url[0..<6], "udp://") { return BtUdpUrl.{}; } // mutant: equivalent // any "udp://" URL with host:port has length >= 9 ("udp://a:1")
+  pos := 6;
+  path_at := url.count;
+  for i: pos..<url.count {
+    c := url[i];
+    if c <= 32 || c == 127 || c == '#' || c == '\\' || c == '@' { return BtUdpUrl.{}; }
+    if (c == '/' || c == '?') && path_at == url.count {
+      path_at = i;
+    }
+  }
+  authority := url[pos..<path_at];
+  if authority.count < 3 { return BtUdpUrl.{}; } // mutant: equivalent // shortest valid authority "a:1" has length 3
+
+  host_start := pos;
+  host_end := pos;
+  port_str := "";
+  ipv6_lit := false;
+
+  if authority[0] == '[' {
+    close := -1; // mutant: equivalent // close searches 1..<authority.count so close is -1 or >= 1, never 0
+    for i: 1..<authority.count { // mutant: equivalent // authority[1] == ']' gives close == 1 < 3 which is also rejected
+      if authority[i] == ']' { close = i; break; }
+    }
+    if close < 3 || close + 1 >= authority.count || authority[close + 1] != ':' { // mutant: equivalent // valid port requires >=1 digit after ':', so close + 2 == authority.count has empty port_str
+      return BtUdpUrl.{};
+    }
+    host_start = pos + 1;
+    host_end = pos + close;
+    port_str = authority[close + 2..<authority.count];
+    ipv6_lit = true;
+  } else {
+    colon := -1;
+    for i: 0..<authority.count { // mutant: equivalent // authority[0] == ':' yields colon == 0 < 1, rejected identically to colon == -1
+      if authority[i] == ':' {
+        if colon != -1 { return BtUdpUrl.{}; }
+        colon = i;
+      }
+    }
+    if colon < 1 { return BtUdpUrl.{}; }
+    host_end = pos + colon;
+    port_str = authority[colon + 1..<authority.count];
+  }
+
+  host_len := host_end - host_start;
+  if host_len < 1 || host_len > CXSOCK_MAX_HOST { return BtUdpUrl.{}; } // mutant: equivalent // close >= 3 and colon >= 1 already guarantee host_len >= 1
+  if !ipv6_lit && (url[host_start] == '.' || url[host_start] == '-' || url[host_end - 1] == '.' || url[host_end - 1] == '-') {
+    return BtUdpUrl.{};
+  }
+  prev_dot := false; // mutant: equivalent // url[host_start] != '.' is enforced above so iteration 0 always sets prev_dot = false
+  for i: host_start..<host_end {
+    hc := url[i];
+    if ipv6_lit {
+      ok_v6 := (hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'f') || (hc >= 'A' && hc <= 'F') || hc == ':'; // mutant: equivalent // ASCII 58 is ':', already admitted by hc == ':'
+      if !ok_v6 { return BtUdpUrl.{}; }
+    } else {
+      ok_h := (hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'z') || (hc >= 'A' && hc <= 'Z') || hc == '.' || hc == '-'; // mutant: equivalent // ASCII 58 is ':', already rejected as duplicate colon in authority
+      if !ok_h { return BtUdpUrl.{}; }
+      if hc == '.' {
+        if prev_dot { return BtUdpUrl.{}; }
+        prev_dot = true;
+      } else {
+        prev_dot = false;
+      }
+    }
+  }
+
+  port := bt_parse_port_strict(port_str);
+  if port == -1 { return BtUdpUrl.{}; } // mutant: equivalent // bt_parse_port_strict returns -1 or 1..65535, never 0
+
+  return BtUdpUrl.{
+    host_start = host_start,
+    host_end = host_end,
+    port = port,
+    ipv6_literal = ipv6_lit,
+    ok = true
+  };
+}
+
+// ---- Compact IPv4 (6 B) & BEP 7 IPv6 (18 B) peer list codecs ----
+
+bt_endpoint_same :: (a: UdpEndpoint, b: UdpEndpoint) -> bool #effects(all) {
+  if a.family != b.family || a.port != b.port { return false; }
+  n := ifx a.family == CXSOCK_IPV4 then 4 else ifx a.family == CXSOCK_IPV6 then 16 else 0;
+  if n == 0 { return false; }
+  for i: 0..<n {
+    if a.addr[i] != b.addr[i] { return false; }
+  }
+  return true;
+}
+
+bt_push_unique_peer :: (out_peers: [] UdpEndpoint, cur_count: int, ep: UdpEndpoint) -> int #effects(all) {
+  for i: 0..<cur_count {
+    if bt_endpoint_same(out_peers[i], ep) { return cur_count; }
+  }
+  if cur_count >= out_peers.count { return cur_count; } // mutant: equivalent // cur_count <= out_peers.count on entry
+  out_peers[cur_count] = ep;
+  return cur_count + 1;
+}
+
+bt_decode_compact_peers4 :: (
+  raw: [] const u8,
+  out_peers: [] UdpEndpoint,
+  start_count: int
+) -> int #effects(all) {
+  if start_count < 0 || start_count > out_peers.count || raw.count % 6 != 0 { return -1; }
+  count := start_count;
+  entries := raw.count / 6;
+  for i: 0..<entries {
+    off := i * 6;
+    port := bt_get_u16_be(raw, off + 4);
+    a := raw[off]; b := raw[off + 1]; c := raw[off + 2]; d := raw[off + 3];
+    if port == 0 || (a == 0 && b == 0 && c == 0 && d == 0) { continue; }
+    count = bt_push_unique_peer(out_peers, count, udp_ep4(a, b, c, d, port));
+  }
+  return count;
+}
+
+bt_decode_compact_peers6 :: (
+  raw: [] const u8,
+  out_peers: [] UdpEndpoint,
+  start_count: int
+) -> int #effects(all) {
+  if start_count < 0 || start_count > out_peers.count || raw.count % 18 != 0 { return -1; }
+  count := start_count;
+  entries := raw.count / 18;
+  addr: [16] u8;
+  for i: 0..<entries {
+    off := i * 18;
+    port := bt_get_u16_be(raw, off + 16);
+    nonzero: u8 = 0;
+    for k: 0..<16 {
+      addr[k] = raw[off + k];
+      nonzero |= addr[k];
+    }
+    if port == 0 || nonzero == 0 { continue; }
+    count = bt_push_unique_peer(out_peers, count, udp_ep6(addr[..], port));
+  }
+  return count;
+}
+
+// ---- BEP 15 Packet Codec ----
+
+bt_udp_encode_connect :: (tx_id: u32, out: [] u8) -> int #effects(all) {
+  if out.count < 16 { return -1; }
+  bt_put_u64_be(out, 0, cast(u64) BT_UDP_PROTOCOL_ID);
+  bt_put_u32_be(out, 8, cast(u32) BT_UDP_ACTION_CONNECT);
+  bt_put_u32_be(out, 12, tx_id);
+  return 16;
+}
+
+bt_udp_decode_connect :: (pkt: [] const u8, expected_tx_id: u32) -> BtUdpConnectResp #effects(all) {
+  if pkt.count < 8 { return BtUdpConnectResp.{}; }
+  action := cast(int) bt_get_u32_be(pkt, 0);
+  tx_id := bt_get_u32_be(pkt, 4);
+  if tx_id != expected_tx_id { return BtUdpConnectResp.{}; }
+  if action == BT_UDP_ACTION_ERROR {
+    return BtUdpConnectResp.{is_error = true, err_start = 8, err_end = pkt.count};
+  }
+  if action != BT_UDP_ACTION_CONNECT || pkt.count < 16 { return BtUdpConnectResp.{}; }
+  return BtUdpConnectResp.{
+    conn_id = bt_get_u64_be(pkt, 8),
+    ok = true
+  };
+}
+
+bt_udp_encode_announce :: (req: BtUdpAnnounceReq, out: [] u8) -> int #effects(all) {
+  if out.count < BT_UDP_ANNOUNCE_BYTES { return -1; }
+  if req.downloaded < 0 || req.left < 0 || req.uploaded < 0 { return -1; }
+  if req.event < BT_TRACKER_EVENT_NONE || req.event > BT_TRACKER_EVENT_STOPPED { return -1; }
+  if req.port < 1 || req.port > 65535 { return -1; }
+
+  nw := ifx req.num_want <= 0 then cast(u32) 80 else cast,trunc(u32) req.num_want;
+  bt_put_u64_be(out, 0, req.conn_id);
+  bt_put_u32_be(out, 8, cast(u32) BT_UDP_ACTION_ANNOUNCE);
+  bt_put_u32_be(out, 12, req.tx_id);
+  for i: 0..<20 { out[16 + i] = req.info_hash[i]; }
+  for i: 0..<20 { out[36 + i] = req.peer_id[i]; }
+  bt_put_u64_be(out, 56, cast(u64) req.downloaded);
+  bt_put_u64_be(out, 64, cast(u64) req.left);
+  bt_put_u64_be(out, 72, cast(u64) req.uploaded);
+  bt_put_u32_be(out, 80, cast(u32) req.event);
+  bt_put_u32_be(out, 84, req.ip_addr);
+  bt_put_u32_be(out, 88, req.key);
+  bt_put_u32_be(out, 92, nw);
+  bt_put_u16_be(out, 96, req.port);
+  return BT_UDP_ANNOUNCE_BYTES;
+}
+
+bt_udp_decode_announce :: (
+  pkt: [] const u8,
+  expected_tx_id: u32,
+  family: int,
+  out_peers: [] UdpEndpoint
+) -> BtUdpAnnounceResp #effects(all) {
+  if pkt.count < 8 { return BtUdpAnnounceResp.{}; }
+  action := cast(int) bt_get_u32_be(pkt, 0);
+  tx_id := bt_get_u32_be(pkt, 4);
+  if tx_id != expected_tx_id { return BtUdpAnnounceResp.{}; }
+  if action == BT_UDP_ACTION_ERROR {
+    return BtUdpAnnounceResp.{is_error = true, err_start = 8, err_end = pkt.count};
+  }
+  if action != BT_UDP_ACTION_ANNOUNCE || pkt.count < 20 { return BtUdpAnnounceResp.{}; }
+  if family != CXSOCK_IPV4 && family != CXSOCK_IPV6 { return BtUdpAnnounceResp.{}; }
+
+  raw_iv := cast(int) bt_get_u32_be(pkt, 8);
+  leechers := cast(int) bt_get_u32_be(pkt, 12);
+  seeders := cast(int) bt_get_u32_be(pkt, 16);
+  peers_raw := pkt[20..<pkt.count];
+  n_peers := ifx family == CXSOCK_IPV4
+    then bt_decode_compact_peers4(peers_raw, out_peers, 0)
+    else bt_decode_compact_peers6(peers_raw, out_peers, 0);
+  if n_peers < 0 { return BtUdpAnnounceResp.{}; } // mutant: equivalent // n_peers is -1 on invalid stride or >= 0 on valid stride
+
+  return BtUdpAnnounceResp.{
+    interval_s = bt_tracker_clamp_interval(raw_iv, BT_UDP_MIN_ANNOUNCE_S),
+    leechers = leechers,
+    seeders = seeders,
+    peer_count = n_peers,
+    ok = true
+  };
+}
+
+bt_udp_encode_scrape :: (
+  conn_id: u64,
+  tx_id: u32,
+  hashes: [] const [20] u8,
+  out: [] u8
+) -> int #effects(all) {
+  if hashes.count < 1 || hashes.count > BT_UDP_MAX_SCRAPE_HASHES { return -1; }
+  need := 16 + hashes.count * 20;
+  if out.count < need { return -1; }
+  bt_put_u64_be(out, 0, conn_id);
+  bt_put_u32_be(out, 8, cast(u32) BT_UDP_ACTION_SCRAPE);
+  bt_put_u32_be(out, 12, tx_id);
+  for h_idx: 0..<hashes.count {
+    base := 16 + h_idx * 20;
+    for b: 0..<20 { out[base + b] = hashes[h_idx][b]; }
+  }
+  return need;
+}
+
+bt_udp_decode_scrape :: (
+  pkt: [] const u8,
+  expected_tx_id: u32,
+  expected_count: int,
+  out_entries: [] BtScrapeEntry
+) -> BtUdpScrapeResp #effects(all) {
+  if pkt.count < 8 || expected_count < 1 || out_entries.count < expected_count {
+    return BtUdpScrapeResp.{};
+  }
+  action := cast(int) bt_get_u32_be(pkt, 0);
+  tx_id := bt_get_u32_be(pkt, 4);
+  if tx_id != expected_tx_id { return BtUdpScrapeResp.{}; }
+  if action == BT_UDP_ACTION_ERROR {
+    return BtUdpScrapeResp.{is_error = true, err_start = 8, err_end = pkt.count};
+  }
+  if action != BT_UDP_ACTION_SCRAPE || pkt.count != 8 + expected_count * 12 {
+    return BtUdpScrapeResp.{};
+  }
+  for i: 0..<expected_count {
+    off := 8 + i * 12;
+    out_entries[i] = BtScrapeEntry.{
+      seeders = cast(int) bt_get_u32_be(pkt, off),
+      completed = cast(int) bt_get_u32_be(pkt, off + 4),
+      leechers = cast(int) bt_get_u32_be(pkt, off + 8)
+    };
+  }
+  return BtUdpScrapeResp.{count = expected_count, ok = true};
+}
+
+// ---- Non-blocking UDP Tracker Client State Machine ----
+
+bt_udp_client_init :: (st: [] BtUdpClientState) #effects(all) {
+  if st.count == 0 { return; }
+  st[0] = BtUdpClientState.{
+    pending_action = -1,
+    interval_s = BT_UDP_DEFAULT_INTERVAL_S
+  };
+}
+
+bt_udp_client_begin_announce :: (
+  st: [] BtUdpClientState,
+  now_ms: int,
+  tx_id: u32,
+  req: BtUdpAnnounceReq,
+  out_pkt: [] u8
+) -> int #effects(all) {
+  if st.count == 0 { return -1; }
+  timeout_ms := bt_udp_backoff_seconds(st[0].retry_n) * 1000;
+  if !bt_udp_conn_valid(st[0].has_conn, st[0].conn_obtained_ms, now_ms) {
+    st[0].has_conn = false;
+    n := bt_udp_encode_connect(tx_id, out_pkt);
+    if n < 0 { return -1; } // mutant: equivalent // bt_udp_encode_connect returns -1 or 16, never 0
+    st[0].pending_action = BT_UDP_ACTION_CONNECT;
+    st[0].pending_tx_id = tx_id;
+    st[0].deadline_ms = now_ms + timeout_ms;
+    return n;
+  }
+  areq := req;
+  areq.conn_id = st[0].conn_id;
+  areq.tx_id = tx_id;
+  n := bt_udp_encode_announce(areq, out_pkt);
+  if n < 0 { return -1; } // mutant: equivalent // bt_udp_encode_announce returns -1 or 98, never 0
+  st[0].pending_action = BT_UDP_ACTION_ANNOUNCE;
+  st[0].pending_tx_id = tx_id;
+  st[0].deadline_ms = now_ms + timeout_ms;
+  return n;
+}
+
+bt_udp_client_bump_backoff :: (st: [] BtUdpClientState, now_ms: int) #effects(all) {
+  if st[0].retry_n < BT_UDP_MAX_BACKOFF_EXP {
+    st[0].retry_n += 1;
+  }
+  st[0].pending_action = -1;
+  st[0].next_announce_ms = now_ms + bt_udp_backoff_seconds(st[0].retry_n) * 1000;
+}
+
+bt_udp_client_on_timeout :: (st: [] BtUdpClientState, now_ms: int) -> bool #effects(all) {
+  if st.count == 0 || st[0].pending_action < 0 || now_ms < st[0].deadline_ms { return false; }
+  bt_udp_client_bump_backoff(st, now_ms);
+  return true;
+}
+
+bt_udp_client_on_connect :: (
+  st: [] BtUdpClientState,
+  pkt: [] const u8,
+  now_ms: int
+) -> BtUdpConnectResp #effects(all) {
+  if st.count == 0 || st[0].pending_action != BT_UDP_ACTION_CONNECT {
+    return BtUdpConnectResp.{};
+  }
+  r := bt_udp_decode_connect(pkt, st[0].pending_tx_id);
+  if r.ok {
+    st[0].has_conn = true;
+    st[0].conn_id = r.conn_id;
+    st[0].conn_obtained_ms = now_ms;
+    st[0].pending_action = -1;
+    st[0].retry_n = 0;
+  } else if r.is_error {
+    bt_udp_client_bump_backoff(st, now_ms);
+  }
+  return r;
+}
+
+bt_udp_client_on_announce :: (
+  st: [] BtUdpClientState,
+  pkt: [] const u8,
+  family: int,
+  now_ms: int,
+  out_peers: [] UdpEndpoint
+) -> BtUdpAnnounceResp #effects(all) {
+  if st.count == 0 || st[0].pending_action != BT_UDP_ACTION_ANNOUNCE {
+    return BtUdpAnnounceResp.{};
+  }
+  r := bt_udp_decode_announce(pkt, st[0].pending_tx_id, family, out_peers);
+  if r.ok {
+    st[0].pending_action = -1;
+    st[0].retry_n = 0;
+    st[0].interval_s = r.interval_s;
+    st[0].next_announce_ms = now_ms + r.interval_s * 1000;
+  } else if r.is_error {
+    bt_udp_client_bump_backoff(st, now_ms);
+  }
+  return r;
+}
+
+// ---- Tests ----
+
+#test "BEP 52 infohash truncation (pure-v1, pure-v2 20-byte slice, hybrid dual-announce) and peer_id" {
+  v1: [20] u8;
+  v2: [32] u8;
+  #assert bt_hex_decode_exact("4c1dc132b9eb41473ef66e36735154c0fc654dea", v1[..], 20);
+  #assert bt_hex_decode_exact("70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b", v2[..], 32);
+
+  hashes: [2] [20] u8;
+  n_v2 := bt_announce_infohashes(false, v1[0..<0], true, v2[..], hashes[0..<1]);
+  #assert n_v2 == 1;
+  hex40: [40] u8;
+  #assert bt_hex_encode_lower(hashes[0][..], hex40[..]) == 40;
+  #assert cast(string) hex40[..] == "70d5f2014a192ce27f0a266f096401748d5407f8";
+
+  n_v1 := bt_announce_infohashes(true, v1[..], false, v2[0..<0], hashes[0..<1]);
+  #assert n_v1 == 1 && bt_bytes_eq(hashes[0][..], v1[..]);
+
+  n_hyb := bt_announce_infohashes(true, v1[..], true, v2[..], hashes[..]);
+  #assert n_hyb == 2 && bt_bytes_eq(hashes[0][..], v1[..]) && bt_bytes_eq(hashes[1][..], v2[0..<20]);
+
+  v2_same := v2;
+  for i: 0..<20 { v2_same[i] = v1[i]; }
+  #assert bt_announce_infohashes(true, v1[..], true, v2_same[..], hashes[0..<1]) == 1;
+
+  #assert bt_announce_infohashes(false, v1[..], false, v2[..], hashes[..]) == 0;
+  #assert bt_announce_infohashes(true, v1[0..<19], false, v2[..], hashes[..]) == 0;
+  #assert bt_announce_infohashes(false, v1[..], true, v2[0..<31], hashes[..]) == 0;
+  #assert bt_announce_infohashes(true, v1[..], false, v2[..], hashes[0..<0]) == 0;
+  #assert bt_announce_infohashes(false, v1[..], true, v2[..], hashes[0..<0]) == 0;
+  #assert bt_announce_infohashes(true, v1[..], true, v2[..], hashes[0..<1]) == 0;
+
+  pid: [20] u8;
+  nonce := [12] u8.['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b'];
+  #assert bt_make_peer_id(nonce[..], pid[..]);
+  #assert cast(string) pid[..] == "-OA0100-0123456789ab";
+  #assert !bt_make_peer_id(nonce[0..<11], pid[..]);
+  #assert !bt_make_peer_id(nonce[..], pid[0..<19]);
+}
+
+#test "BEP 15 UDP URL parser covers PirateFace IPv4/DNS, IPv6 literals, ASCII character boundaries, and rejections" {
+  #assert bt_parse_port_strict("1") == 1 && bt_parse_port_strict("9") == 9 && bt_parse_port_strict("65535") == 65535;
+  #assert bt_parse_port_strict("") == -1 && bt_parse_port_strict("0") == -1 && bt_parse_port_strict("9:") == -1;
+  #assert bt_parse_port_strict("1/") == -1 && bt_parse_port_strict("65536") == -1;
+
+  pf := "udp://tracker.pirateface.co:6969/announce";
+  u := bt_udp_url_parse(pf);
+  #assert u.ok && !u.ipv6_literal && u.port == 6969;
+  #assert pf[u.host_start..<u.host_end] == "tracker.pirateface.co";
+
+  // Allowed path punctuation boundaries (33 '!', 36 '$', 65 'A', 126 '~') and host boundary chars ('0','9','a','z','A','Z','-'):
+  u_punct := bt_udp_url_parse("UDP://09az-AZ.example:65535/!$A~?key=1");
+  #assert u_punct.ok && !u_punct.ipv6_literal && u_punct.port == 65535;
+  #assert "UDP://09az-AZ.example:65535/!$A~?key=1"[u_punct.host_start..<u_punct.host_end] == "09az-AZ.example";
+
+  u3 := bt_udp_url_parse("udp://a:1");
+  #assert u3.ok && u3.port == 1 && "udp://a:1"[u3.host_start..<u3.host_end] == "a";
+  uq := bt_udp_url_parse("udp://a:80?key=1");
+  #assert uq.ok && uq.port == 80 && "udp://a:80?key=1"[uq.host_start..<uq.host_end] == "a";
+
+  s6 := "udp://[09afAF::1]:6969/announce";
+  u6 := bt_udp_url_parse(s6);
+  #assert u6.ok && u6.ipv6_literal && u6.port == 6969 && s6[u6.host_start..<u6.host_end] == "09afAF::1";
+  #assert bt_udp_url_parse("udp://[::]:80").ok;
+
+  del_url := [12] u8.['u', 'd', 'p', ':', '/', '/', 'a', ':', '8', '0', '/', 127];
+  #assert !bt_udp_url_parse(cast(string) del_url[..]).ok;
+
+  bad_urls := [34] string.[
+    "", "udp://", "http://tracker.pirateface.co:6969/announce", "udp://tracker.pirateface.co/announce",
+    "udp://:6969", "udp://host:", "udp://host:0", "udp://host:06969", "udp://host:65536",
+    "udp://host:123456", "udp://host:69a9", "udp://host.:80", "udp://a..b:80", "udp://ab..c:80",
+    "udp://.host:80", "udp://-host:80", "udp://host-:80", "udp://ho_st:80",
+    "udp://ho/st", "udp://ho:80:80", "udp://ho@st:80", "udp://host:80#frag",
+    "udp://host:80/a b", "udp://host:80/a\\b",
+    "udp://[::1]/announce", "udp://[::]", "udp://[::]:", "udp://[::]x1", "udp://[a]:80",
+    "udp://[2001:db8::g]:6969", "udp://[2001:db8::G]:6969", "udp://[2001:db8::/]:6969",
+    "udp://[2001:db8::@]:6969", "udp://[2001:db8::`]:6969"
+  ];
+  for b: bad_urls { #assert !bt_udp_url_parse(b).ok; }
+
+  bad_host_chars := [6] string.[
+    "udp://a,b:80", "udp://a;b:80", "udp://a[b:80", "udp://a`b:80", "udp://a{b:80", "udp://a@b:80"
+  ];
+  for bh: bad_host_chars { #assert !bt_udp_url_parse(bh).ok; }
+
+  long_u: [270] u8;
+  pfx := "udp://";
+  for i: 0..<6 { long_u[i] = pfx[i]; }
+  for i: 0..<254 { long_u[6 + i] = 'a'; }
+  suf := ":80";
+  for i: 0..<3 { long_u[260 + i] = suf[i]; }
+  #assert !bt_udp_url_parse(cast(string) long_u[0..<263]).ok;
+  for i: 0..<3 { long_u[259 + i] = suf[i]; }
+  #assert bt_udp_url_parse(cast(string) long_u[0..<262]).ok;
+}
+
+#test "BEP 15 exponential backoff, 60s connection TTL, and 60s min interval floor" {
+  #assert bt_udp_backoff_seconds(-3) == 15;
+  #assert bt_udp_backoff_seconds(0) == 15;
+  #assert bt_udp_backoff_seconds(1) == 30;
+  #assert bt_udp_backoff_seconds(2) == 60;
+  #assert bt_udp_backoff_seconds(3) == 120;
+  #assert bt_udp_backoff_seconds(8) == 3840;
+  #assert bt_udp_backoff_seconds(9) == 3840;
+
+  #assert bt_tracker_clamp_interval(0, 0) == 1800;
+  #assert bt_tracker_clamp_interval(-5, 0) == 1800;
+  #assert bt_tracker_clamp_interval(1, 0) == 60;
+  #assert bt_tracker_clamp_interval(60, 60) == 60;
+  #assert bt_tracker_clamp_interval(90, 120) == 120;
+  #assert bt_tracker_clamp_interval(300, 60) == 300;
+  #assert bt_tracker_clamp_interval(999999, 60) == 86400;
+  #assert bt_tracker_clamp_interval(999999, 999999) == 86400;
+
+  #assert !bt_udp_conn_valid(false, 1000, 1000);
+  #assert !bt_udp_conn_valid(true, 1000, 999);
+  #assert bt_udp_conn_valid(true, 1000, 1000);
+  #assert bt_udp_conn_valid(true, 1000, 60999);
+  #assert !bt_udp_conn_valid(true, 1000, 61000);
+}
+
+#test "BEP 15 connect/announce/scrape/error codecs, compact IPv4+IPv6 peers, and client state machine" {
+  pkt: [1600] u8;
+  for i: 0..<24 { pkt[i] = 0xFF; }
+  #assert bt_udp_encode_connect(0xCAFEBABE, pkt[0..<15]) == -1;
+  #assert bt_udp_encode_connect(0xCAFEBABE, pkt[0..<16]) == 16;
+  #assert bt_get_u64_be(pkt[..], 0) == 0x41727101980;
+  #assert bt_get_u32_be(pkt[..], 8) == 0;
+  #assert bt_get_u32_be(pkt[..], 12) == 0xCAFEBABE;
+
+  cresp_wire: [16] u8;
+  bt_put_u32_be(cresp_wire[..], 0, 0);
+  bt_put_u32_be(cresp_wire[..], 4, 0xCAFEBABE);
+  bt_put_u64_be(cresp_wire[..], 8, 0x1122334455667788);
+  cr := bt_udp_decode_connect(cresp_wire[..], 0xCAFEBABE);
+  #assert cr.ok && !cr.is_error && cr.conn_id == 0x1122334455667788;
+  #assert !bt_udp_decode_connect(cresp_wire[0..<7], 0xCAFEBABE).ok;
+  #assert !bt_udp_decode_connect(cresp_wire[0..<8], 0xCAFEBABE).ok;
+  #assert !bt_udp_decode_connect(cresp_wire[0..<15], 0xCAFEBABE).ok;
+  #assert !bt_udp_decode_connect(cresp_wire[..], 0xCAFEBABF).ok;
+
+  err_wire: [14] u8;
+  bt_put_u32_be(err_wire[..], 0, 3);
+  bt_put_u32_be(err_wire[..], 4, 0xCAFEBABE);
+  msg := "denied";
+  for i: 0..<6 { err_wire[8 + i] = msg[i]; }
+  ce := bt_udp_decode_connect(err_wire[..], 0xCAFEBABE);
+  #assert !ce.ok && ce.is_error && cast(string) err_wire[ce.err_start..<ce.err_end] == "denied";
+  ce_empty := bt_udp_decode_connect(err_wire[0..<8], 0xCAFEBABE);
+  #assert !ce_empty.ok && ce_empty.is_error && ce_empty.err_start == 8 && ce_empty.err_end == 8;
+
+  // Announce request 98-byte layout & boundary checks:
+  req: BtUdpAnnounceReq;
+  req.conn_id = 0x1122334455667788;
+  req.tx_id = 0x10203040;
+  for i: 0..<20 {
+    req.info_hash[i] = cast(u8) (0x70 + i);
+    req.peer_id[i] = cast(u8) (0x30 + i);
+  }
+  req.downloaded = 0;
+  req.left = 0;
+  req.uploaded = 0;
+  req.event = BT_TRACKER_EVENT_NONE;
+  req.ip_addr = 0x01020304;
+  req.key = 0xAABBCCDD;
+  req.num_want = 0; // defaults to 80
+  req.port = 1;
+
+  for i: 0..<100 { pkt[i] = 0xEE; }
+  #assert bt_udp_encode_announce(req, pkt[0..<97]) == -1;
+  #assert bt_udp_encode_announce(req, pkt[0..<98]) == 98;
+  #assert bt_get_u64_be(pkt[..], 0) == 0x1122334455667788;
+  #assert bt_get_u32_be(pkt[..], 8) == 1 && bt_get_u32_be(pkt[..], 12) == 0x10203040;
+  #assert bt_bytes_eq(pkt[16..<36], req.info_hash[..]) && bt_bytes_eq(pkt[36..<56], req.peer_id[..]);
+  #assert bt_get_u64_be(pkt[..], 56) == 0 && bt_get_u64_be(pkt[..], 64) == 0 && bt_get_u64_be(pkt[..], 72) == 0;
+  #assert bt_get_u32_be(pkt[..], 80) == 0 && bt_get_u32_be(pkt[..], 84) == 0x01020304 && bt_get_u32_be(pkt[..], 88) == 0xAABBCCDD;
+  #assert bt_get_u32_be(pkt[..], 92) == 80 && bt_get_u16_be(pkt[..], 96) == 1;
+
+  req_max := req;
+  req_max.downloaded = 16384;
+  req_max.left = 635801416;
+  req_max.uploaded = 32768;
+  req_max.event = BT_TRACKER_EVENT_STOPPED;
+  req_max.num_want = 1;
+  req_max.port = 65535;
+  #assert bt_udp_encode_announce(req_max, pkt[0..<98]) == 98;
+  #assert bt_get_u64_be(pkt[..], 56) == 16384 && bt_get_u64_be(pkt[..], 64) == 635801416 && bt_get_u64_be(pkt[..], 72) == 32768;
+  #assert bt_get_u32_be(pkt[..], 80) == 3 && bt_get_u32_be(pkt[..], 92) == 1 && bt_get_u16_be(pkt[..], 96) == 65535;
+
+  bad_req := req; bad_req.downloaded = -1; #assert bt_udp_encode_announce(bad_req, pkt[..]) == -1;
+  bad_req = req; bad_req.left = -1; #assert bt_udp_encode_announce(bad_req, pkt[..]) == -1;
+  bad_req = req; bad_req.uploaded = -1; #assert bt_udp_encode_announce(bad_req, pkt[..]) == -1;
+  bad_req = req; bad_req.event = -1; #assert bt_udp_encode_announce(bad_req, pkt[..]) == -1;
+  bad_req = req; bad_req.event = 4; #assert bt_udp_encode_announce(bad_req, pkt[..]) == -1;
+  bad_req = req; bad_req.port = 0; #assert bt_udp_encode_announce(bad_req, pkt[..]) == -1;
+  bad_req = req; bad_req.port = 65536; #assert bt_udp_encode_announce(bad_req, pkt[..]) == -1;
+
+  // Endpoint equality + compact IPv4/IPv6 peer filtering:
+  ep4_base := udp_ep4(1, 2, 3, 4, 80);
+  ep4_dirty := ep4_base;
+  ep4_dirty.addr[4] = 99;
+  #assert bt_endpoint_same(ep4_base, ep4_base) && bt_endpoint_same(ep4_base, ep4_dirty);
+  #assert !bt_endpoint_same(ep4_base, udp_ep4(1, 2, 3, 4, 81));
+  #assert !bt_endpoint_same(ep4_base, udp_ep4(9, 2, 3, 4, 80));
+  #assert !bt_endpoint_same(ep4_base, udp_ep4(1, 9, 3, 4, 80));
+  #assert !bt_endpoint_same(ep4_base, udp_ep4(1, 2, 9, 4, 80));
+  #assert !bt_endpoint_same(ep4_base, udp_ep4(1, 2, 3, 9, 80));
+  a6_a: [16] u8; a6_a[0] = 0x20; a6_a[15] = 1;
+  a6_b := a6_a; a6_b[15] = 2;
+  a6_c := a6_a; a6_c[0] = 0x21;
+  #assert bt_endpoint_same(udp_ep6(a6_a[..], 80), udp_ep6(a6_a[..], 80));
+  #assert !bt_endpoint_same(ep4_base, udp_ep6(a6_a[..], 80));
+  #assert !bt_endpoint_same(udp_ep6(a6_a[..], 80), udp_ep6(a6_b[..], 80));
+  #assert !bt_endpoint_same(udp_ep6(a6_a[..], 80), udp_ep6(a6_c[..], 80));
+  #assert !bt_endpoint_same(UdpEndpoint.{}, UdpEndpoint.{});
+
+  // 7 IPv4 compact entries covering single-octet non-zero IPs, port=1, port=0, 0.0.0.0, and dedup:
+  aresp4: [62] u8; // 20 + 7 * 6
+  bt_put_u32_be(aresp4[..], 0, 1);
+  bt_put_u32_be(aresp4[..], 4, 0x10203040);
+  bt_put_u32_be(aresp4[..], 8, 15);
+  bt_put_u32_be(aresp4[..], 12, 3);
+  bt_put_u32_be(aresp4[..], 16, 9);
+  aresp4[20] = 1;   aresp4[21] = 0;  aresp4[22] = 0;   aresp4[23] = 0; bt_put_u16_be(aresp4[..], 24, 1);
+  aresp4[26] = 0;   aresp4[27] = 2;  aresp4[28] = 0;   aresp4[29] = 0; bt_put_u16_be(aresp4[..], 30, 6881);
+  aresp4[32] = 0;   aresp4[33] = 0;  aresp4[34] = 3;   aresp4[35] = 0; bt_put_u16_be(aresp4[..], 36, 6881);
+  aresp4[38] = 0;   aresp4[39] = 0;  aresp4[40] = 0;   aresp4[41] = 4; bt_put_u16_be(aresp4[..], 42, 6881);
+  aresp4[44] = 1;   aresp4[45] = 0;  aresp4[46] = 0;   aresp4[47] = 0; bt_put_u16_be(aresp4[..], 48, 1); // dup of [0]
+  aresp4[50] = 0;   aresp4[51] = 0;  aresp4[52] = 0;   aresp4[53] = 0; bt_put_u16_be(aresp4[..], 54, 6881); // 0.0.0.0
+  aresp4[56] = 127; aresp4[57] = 0;  aresp4[58] = 0;   aresp4[59] = 1; bt_put_u16_be(aresp4[..], 60, 0);    // port=0
+
+  peers: [8] UdpEndpoint;
+  ar4_empty := bt_udp_decode_announce(aresp4[0..<20], 0x10203040, CXSOCK_IPV4, peers[..]);
+  #assert ar4_empty.ok && ar4_empty.peer_count == 0;
+  ar4 := bt_udp_decode_announce(aresp4[..], 0x10203040, CXSOCK_IPV4, peers[..]);
+  #assert ar4.ok && ar4.interval_s == 60 && ar4.leechers == 3 && ar4.seeders == 9 && ar4.peer_count == 4;
+  #assert peers[0].addr[0] == 1 && peers[0].port == 1;
+  #assert peers[1].addr[1] == 2 && peers[2].addr[2] == 3 && peers[3].addr[3] == 4;
+  #assert !bt_udp_decode_announce(aresp4[0..<7], 0x10203040, CXSOCK_IPV4, peers[..]).ok;
+  #assert !bt_udp_decode_announce(aresp4[0..<8], 0x10203040, CXSOCK_IPV4, peers[..]).ok;
+  #assert !bt_udp_decode_announce(aresp4[0..<19], 0x10203040, CXSOCK_IPV4, peers[..]).ok;
+  #assert !bt_udp_decode_announce(aresp4[0..<61], 0x10203040, CXSOCK_IPV4, peers[..]).ok;
+  #assert !bt_udp_decode_announce(aresp4[..], 0x10203040, 99, peers[..]).ok;
+
+  aresp6: [74] u8; // 20 + 3 * 18
+  bt_put_u32_be(aresp6[..], 0, 1);
+  bt_put_u32_be(aresp6[..], 4, 0x10203040);
+  bt_put_u32_be(aresp6[..], 8, 900);
+  bt_put_u32_be(aresp6[..], 12, 1);
+  bt_put_u32_be(aresp6[..], 16, 2);
+  aresp6[20] = 0x20; aresp6[35] = 0x00; bt_put_u16_be(aresp6[..], 36, 1);    // valid port=1, only byte 0 non-zero
+  bt_put_u16_be(aresp6[..], 54, 6889);                                       // :: skipped
+  aresp6[56] = 0x20; aresp6[71] = 0x09; bt_put_u16_be(aresp6[..], 72, 0);    // port=0 skipped
+  ar6 := bt_udp_decode_announce(aresp6[..], 0x10203040, CXSOCK_IPV6, peers[..]);
+  #assert ar6.ok && ar6.interval_s == 900 && ar6.peer_count == 1 && peers[0].port == 1;
+  #assert !bt_udp_decode_announce(aresp6[0..<73], 0x10203040, CXSOCK_IPV6, peers[..]).ok;
+
+  ae := bt_udp_decode_announce(err_wire[..], 0xCAFEBABE, CXSOCK_IPV4, peers[..]);
+  #assert !ae.ok && ae.is_error && cast(string) err_wire[ae.err_start..<ae.err_end] == "denied";
+  #assert bt_udp_decode_announce(err_wire[0..<8], 0xCAFEBABE, CXSOCK_IPV4, peers[..]).is_error;
+
+  cap1: [1] UdpEndpoint;
+  #assert bt_decode_compact_peers4(aresp4[20..<26], cap1[..], 0) == 1;
+  #assert bt_decode_compact_peers4(aresp4[20..<62], cap1[..], 1) == 1;
+  #assert bt_decode_compact_peers4(aresp4[20..<62], cap1[..], -1) == -1;
+  #assert bt_decode_compact_peers4(aresp4[20..<62], cap1[..], 2) == -1;
+  #assert bt_decode_compact_peers6(aresp6[20..<38], cap1[..], 0) == 1;
+  #assert bt_decode_compact_peers6(aresp6[20..<74], cap1[..], 1) == 1;
+  #assert bt_decode_compact_peers6(aresp6[20..<74], cap1[..], -1) == -1;
+  #assert bt_decode_compact_peers6(aresp6[20..<74], cap1[..], 2) == -1;
+
+  // Scrape request & response (1, 2, 74, and 75 hashes):
+  sh75: [75] [20] u8;
+  sh75[0] = req.info_hash;
+  sh75[1] = req.peer_id;
+  for i: 0..<60 { pkt[i] = 0; }
+  #assert bt_udp_encode_scrape(req.conn_id, 0x55, sh75[0..<0], pkt[..]) == -1;
+  #assert bt_udp_encode_scrape(req.conn_id, 0x55, sh75[..], pkt[..]) == -1;
+  #assert bt_udp_encode_scrape(req.conn_id, 0x55, sh75[0..<1], pkt[0..<36]) == 36;
+  #assert bt_udp_encode_scrape(req.conn_id, 0x55, sh75[0..<74], pkt[0..<1496]) == 1496;
+  #assert bt_udp_encode_scrape(req.conn_id, 0x55, sh75[0..<2], pkt[0..<55]) == -1;
+  #assert bt_udp_encode_scrape(req.conn_id, 0x55, sh75[0..<2], pkt[0..<56]) == 56;
+  #assert bt_get_u64_be(pkt[..], 0) == req.conn_id;
+  #assert bt_get_u32_be(pkt[..], 8) == 2 && bt_get_u32_be(pkt[..], 12) == 0x55;
+  #assert bt_bytes_eq(pkt[16..<36], req.info_hash[..]) && bt_bytes_eq(pkt[36..<56], req.peer_id[..]);
+
+  sresp: [32] u8;
+  bt_put_u32_be(sresp[..], 0, 2);
+  bt_put_u32_be(sresp[..], 4, 0x55);
+  bt_put_u32_be(sresp[..], 8, 11);  bt_put_u32_be(sresp[..], 12, 100); bt_put_u32_be(sresp[..], 16, 4);
+  bt_put_u32_be(sresp[..], 20, 22); bt_put_u32_be(sresp[..], 24, 200); bt_put_u32_be(sresp[..], 28, 5);
+  sentries: [2] BtScrapeEntry;
+  sr := bt_udp_decode_scrape(sresp[..], 0x55, 2, sentries[..]);
+  #assert sr.ok && sr.count == 2;
+  #assert sentries[0].seeders == 11 && sentries[0].completed == 100 && sentries[0].leechers == 4;
+  #assert sentries[1].seeders == 22 && sentries[1].completed == 200 && sentries[1].leechers == 5;
+  #assert !bt_udp_decode_scrape(sresp[0..<7], 0x55, 1, sentries[..]).ok;
+  #assert !bt_udp_decode_scrape(sresp[0..<8], 0x55, 1, sentries[..]).ok;
+  #assert !bt_udp_decode_scrape(sresp[0..<31], 0x55, 2, sentries[..]).ok;
+  #assert !bt_udp_decode_scrape(sresp[..], 0x56, 2, sentries[..]).ok;
+  #assert !bt_udp_decode_scrape(sresp[..], 0x55, 0, sentries[..]).ok;
+  #assert !bt_udp_decode_scrape(sresp[..], 0x55, 2, sentries[0..<1]).ok;
+  se := bt_udp_decode_scrape(err_wire[..], 0xCAFEBABE, 1, sentries[..]);
+  #assert !se.ok && se.is_error && cast(string) err_wire[se.err_start..<se.err_end] == "denied";
+  #assert bt_udp_decode_scrape(err_wire[0..<8], 0xCAFEBABE, 1, sentries[..]).is_error;
+
+  // Client state machine:
+  st: [1] BtUdpClientState;
+  bt_udp_client_init(st[0..<0]);
+  bt_udp_client_init(st[..]);
+  #assert st[0].pending_action == -1 && st[0].interval_s == 1800;
+  #assert bt_udp_client_begin_announce(st[0..<0], 1000, 1, req, pkt[..]) == -1;
+  #assert bt_udp_client_begin_announce(st[..], 1000, 1, req, pkt[0..<15]) == -1;
+  #assert !bt_udp_client_on_timeout(st[0..<0], 99999);
+  #assert !bt_udp_client_on_timeout(st[..], 99999);
+  #assert !bt_udp_client_on_connect(st[0..<0], cresp_wire[..], 1000).ok;
+  #assert !bt_udp_client_on_connect(st[..], cresp_wire[..], 1000).ok;
+  #assert !bt_udp_client_on_announce(st[0..<0], aresp4[..], CXSOCK_IPV4, 1000, peers[..]).ok;
+  #assert !bt_udp_client_on_announce(st[..], aresp4[..], CXSOCK_IPV4, 1000, peers[..]).ok;
+
+  n1 := bt_udp_client_begin_announce(st[..], 1000, 0xCAFEBABE, req, pkt[..]);
+  #assert n1 == 16 && st[0].pending_action == BT_UDP_ACTION_CONNECT && st[0].deadline_ms == 16000;
+  #assert !bt_udp_client_on_timeout(st[..], 15999);
+  #assert bt_udp_client_on_timeout(st[..], 16000);
+  #assert st[0].retry_n == 1 && st[0].next_announce_ms == 46000 && st[0].pending_action == -1;
+
+  // Cap retry_n at 8:
+  st[0].retry_n = 8;
+  _ = bt_udp_client_begin_announce(st[..], 50000, 0xCAFEBABE, req, pkt[..]);
+  #assert bt_udp_client_on_timeout(st[..], 4000000) && st[0].retry_n == 8;
+  st[0].retry_n = 1;
+
+  n2 := bt_udp_client_begin_announce(st[..], 46000, 0xCAFEBABE, req, pkt[..]);
+  #assert n2 == 16 && st[0].deadline_ms == 76000;
+  #assert bt_udp_client_on_connect(st[..], cresp_wire[..], 46100).ok;
+  #assert st[0].has_conn && st[0].conn_id == 0x1122334455667788 && st[0].conn_obtained_ms == 46100;
+  #assert st[0].retry_n == 0 && st[0].pending_action == -1;
+
+  // Announce buffer check + wire conn_id/tx_id override + deadline + error + ok:
+  req_other := req;
+  req_other.conn_id = 999;
+  req_other.tx_id = 888;
+  #assert bt_udp_client_begin_announce(st[..], 46200, 0xCAFEBABE, req_other, pkt[0..<97]) == -1;
+  n3 := bt_udp_client_begin_announce(st[..], 46200, 0xCAFEBABE, req_other, pkt[..]);
+  #assert n3 == 98 && st[0].pending_action == BT_UDP_ACTION_ANNOUNCE && st[0].deadline_ms == 61200;
+  #assert bt_get_u64_be(pkt[..], 0) == 0x1122334455667788 && bt_get_u32_be(pkt[..], 12) == 0xCAFEBABE;
+
+  // Announce error bumps retry_n & clears pending_action:
+  #assert bt_udp_client_on_announce(st[..], err_wire[..], CXSOCK_IPV4, 46250, peers[..]).is_error;
+  #assert st[0].pending_action == -1 && st[0].retry_n == 1 && st[0].next_announce_ms == 76250;
+
+  // Re-issue announce with tx_id = 0x10203040 -> ok resets retry_n to 0!
+  _ = bt_udp_client_begin_announce(st[..], 76250, 0x10203040, req_other, pkt[..]);
+  ar_sm := bt_udp_client_on_announce(st[..], aresp4[..], CXSOCK_IPV4, 76300, peers[..]);
+  #assert ar_sm.ok && st[0].pending_action == -1 && st[0].retry_n == 0 && st[0].interval_s == 60 && st[0].next_announce_ms == 136300;
+
+  // At t = 106100 (exactly 60,000ms after conn_obtained_ms = 46100), conn_id expired -> emits CONNECT again!
+  n4 := bt_udp_client_begin_announce(st[..], 106100, 0xCAFEBABE, req, pkt[..]);
+  #assert n4 == 16 && !st[0].has_conn && st[0].pending_action == BT_UDP_ACTION_CONNECT;
+  #assert bt_udp_client_on_connect(st[..], err_wire[..], 106200).is_error;
+  #assert st[0].pending_action == -1 && st[0].retry_n == 1 && st[0].next_announce_ms == 136200;
+}

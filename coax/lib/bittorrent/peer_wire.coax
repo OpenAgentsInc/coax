@@ -1,0 +1,1342 @@
+// BitTorrent Peer Wire Protocol (BEP 3), Fast Extension (BEP 6), Extension
+// Protocol (BEP 10), Metadata Exchange ut_metadata (BEP 9), Peer Exchange
+// ut_pex (BEP 11), Holepunch Extension ID negotiation (BEP 55), and BitTorrent
+// v2 Merkle HASHREQ/HASHES/HASHREJECT (BEP 52) (#authority).
+#load "tracker_udp.coax";
+#authority;
+
+BT_HANDSHAKE_BYTES :: 68;
+BT_PSTR :: "BitTorrent protocol";
+BT_WIRE_MAX_BLOCK_LEN :: 16384;
+BT_WIRE_MAX_FRAME_PAYLOAD :: 1048608;
+BT_METADATA_SLICE_BYTES :: 16384;
+
+BT_RSV5_EXTENDED :: 0x10;
+BT_RSV7_DHT :: 0x01;
+BT_RSV7_FAST :: 0x04;
+BT_RSV7_V2 :: 0x10;
+
+BT_MATCH_NONE :: 0;
+BT_MATCH_V1 :: 1;
+BT_MATCH_V2 :: 2;
+
+BT_FRAME_OK :: 0;
+BT_FRAME_MORE :: 1;
+BT_FRAME_BAD :: 2;
+
+BT_MSG_KEEPALIVE :: -1;
+BT_MSG_CHOKE :: 0;
+BT_MSG_UNCHOKE :: 1;
+BT_MSG_INTERESTED :: 2;
+BT_MSG_NOT_INTERESTED :: 3;
+BT_MSG_HAVE :: 4;
+BT_MSG_BITFIELD :: 5;
+BT_MSG_REQUEST :: 6;
+BT_MSG_PIECE :: 7;
+BT_MSG_CANCEL :: 8;
+BT_MSG_HAVE_ALL :: 14;
+BT_MSG_HAVE_NONE :: 15;
+BT_MSG_REJECT_REQUEST :: 16;
+BT_MSG_EXTENDED :: 20;
+BT_MSG_HASHREQ :: 21;
+BT_MSG_HASHES :: 22;
+BT_MSG_HASHREJECT :: 23;
+
+BT_EXT_HANDSHAKE :: 0;
+BT_EXT_LOCAL_METADATA :: 1;
+BT_EXT_LOCAL_PEX :: 2;
+BT_EXT_LOCAL_HOLEPUNCH :: 3;
+
+BT_META_REQUEST :: 0;
+BT_META_DATA :: 1;
+BT_META_REJECT :: 2;
+
+BtHandshake :: struct {
+  reserved: [8] u8;
+  info_hash: [20] u8;
+  peer_id: [20] u8;
+  supports_extended: bool;
+  supports_fast: bool;
+  supports_v2: bool;
+  supports_dht: bool;
+  ok: bool;
+}
+
+BtWireFrame :: struct {
+  status: int;
+  consumed: int;
+  msg_id: int;
+  index: int;
+  begin: int;
+  length: int;
+  ext_id: int;
+  payload_start: int;
+  payload_end: int;
+  pieces_root: [32] u8;
+  base_layer: int;
+  proof_layers: int;
+}
+
+BtExtHandshake :: struct {
+  ut_metadata: int;
+  ut_pex: int;
+  ut_holepunch: int;
+  metadata_size: int;
+  listen_port: int;
+  reqq: int;
+  ok: bool;
+}
+
+BtUtMetadataMsg :: struct {
+  msg_type: int;
+  piece: int;
+  total_size: int;
+  data_start: int;
+  data_end: int;
+  ok: bool;
+}
+
+BtUtPexMsg :: struct {
+  added_count: int;
+  dropped_count: int;
+  ok: bool;
+}
+
+// ---- 68-byte Handshake Codec & BEP 52 Inbound Swarm Matcher ----
+
+bt_handshake_encode :: (
+  info_hash20: [] const u8,
+  peer_id20: [] const u8,
+  enable_dht: bool,
+  out: [] u8
+) -> int #effects(all) {
+  if info_hash20.count < 20 || peer_id20.count < 20 || out.count < BT_HANDSHAKE_BYTES {
+    return -1;
+  }
+  pstr := BT_PSTR;
+  out[0] = 19;
+  for i: 0..<19 { out[1 + i] = pstr[i]; }
+  for i: 0..<8 { out[20 + i] = 0; } // mutant: equivalent // out[28] is immediately overwritten by info_hash20[0]
+  out[25] = cast(u8) BT_RSV5_EXTENDED;
+  r7 := BT_RSV7_FAST | BT_RSV7_V2 | (ifx enable_dht then BT_RSV7_DHT else 0);
+  out[27] = cast(u8) r7;
+  for i: 0..<20 { out[28 + i] = info_hash20[i]; }
+  for i: 0..<20 { out[48 + i] = peer_id20[i]; }
+  return BT_HANDSHAKE_BYTES;
+}
+
+bt_handshake_decode :: (buf: [] const u8) -> BtHandshake #effects(all) {
+  if buf.count < BT_HANDSHAKE_BYTES || buf[0] != 19 { return BtHandshake.{}; }
+  if cast(string) buf[1..<20] != BT_PSTR { return BtHandshake.{}; }
+  hs: BtHandshake;
+  for i: 0..<8 { hs.reserved[i] = buf[20 + i]; }
+  for i: 0..<20 { hs.info_hash[i] = buf[28 + i]; }
+  for i: 0..<20 { hs.peer_id[i] = buf[48 + i]; }
+  hs.supports_extended = (hs.reserved[5] & cast(u8) BT_RSV5_EXTENDED) != 0;
+  hs.supports_dht = (hs.reserved[7] & cast(u8) BT_RSV7_DHT) != 0;
+  hs.supports_fast = (hs.reserved[7] & cast(u8) BT_RSV7_FAST) != 0;
+  hs.supports_v2 = (hs.reserved[7] & cast(u8) BT_RSV7_V2) != 0;
+  hs.ok = true;
+  return hs;
+}
+
+bt_handshake_match_swarm :: (
+  hs: BtHandshake,
+  has_v1: bool,
+  infohash_v1: [] const u8,
+  has_v2: bool,
+  infohash_v2: [] const u8,
+  out_reply_ih20: [] u8
+) -> int #effects(all) {
+  if !hs.ok || out_reply_ih20.count < 20 { return BT_MATCH_NONE; }
+  if has_v1 && infohash_v1.count < 20 { return BT_MATCH_NONE; }
+  if has_v2 && infohash_v2.count < 32 { return BT_MATCH_NONE; }
+
+  if has_v2 && bt_bytes_eq(hs.info_hash[..], infohash_v2[0..<20]) {
+    for i: 0..<20 { out_reply_ih20[i] = infohash_v2[i]; }
+    return BT_MATCH_V2;
+  }
+  if has_v1 && bt_bytes_eq(hs.info_hash[..], infohash_v1[0..<20]) {
+    if has_v2 && hs.supports_v2 {
+      for i: 0..<20 { out_reply_ih20[i] = infohash_v2[i]; }
+      return BT_MATCH_V2;
+    }
+    for i: 0..<20 { out_reply_ih20[i] = infohash_v1[i]; }
+    return BT_MATCH_V1;
+  }
+  return BT_MATCH_NONE;
+}
+
+// ---- Bitfield Helpers ----
+
+bt_bitfield_bytes :: (piece_count: int) -> int #effects(all) {
+  if piece_count <= 0 { return 0; }
+  return (piece_count - 1) / 8 + 1;
+}
+
+bt_bitfield_get :: (bf: [] const u8, piece_count: int, index: int) -> bool #effects(all) {
+  if index < 0 || index >= piece_count { return false; }
+  byte_idx := index >> 3;
+  if byte_idx >= bf.count { return false; }
+  mask := cast(u8) (0x80 >> (index & 7));
+  return (bf[byte_idx] & mask) != 0;
+}
+
+bt_bitfield_set :: (bf: [] u8, piece_count: int, index: int) -> bool #effects(all) {
+  if index < 0 || index >= piece_count { return false; }
+  byte_idx := index >> 3;
+  if byte_idx >= bf.count { return false; }
+  bf[byte_idx] |= cast(u8) (0x80 >> (index & 7));
+  return true;
+}
+
+bt_bitfield_valid :: (bf: [] const u8, piece_count: int) -> bool #effects(all) {
+  need := bt_bitfield_bytes(piece_count);
+  if need == 0 || bf.count != need { return false; }
+  rem := piece_count & 7;
+  if rem == 0 { return true; }
+  spare_mask := cast(u8) ((1 << (8 - rem)) - 1);
+  return (bf[need - 1] & spare_mask) == 0;
+}
+
+// ---- Core & BEP 6 / BEP 52 Wire Frame Encoders ----
+
+bt_wire_encode_keepalive :: (out: [] u8) -> int #effects(all) {
+  if out.count < 4 { return -1; }
+  bt_put_u32_be(out, 0, 0);
+  return 4;
+}
+
+bt_wire_encode_simple :: (msg_id: int, out: [] u8) -> int #effects(all) {
+  valid_id := msg_id == BT_MSG_CHOKE || msg_id == BT_MSG_UNCHOKE
+           || msg_id == BT_MSG_INTERESTED || msg_id == BT_MSG_NOT_INTERESTED
+           || msg_id == BT_MSG_HAVE_ALL || msg_id == BT_MSG_HAVE_NONE;
+  if !valid_id || out.count < 5 { return -1; }
+  bt_put_u32_be(out, 0, 1);
+  out[4] = cast(u8) msg_id;
+  return 5;
+}
+
+bt_wire_encode_have :: (piece_index: int, out: [] u8) -> int #effects(all) {
+  if piece_index < 0 || piece_index > 2147483647 || out.count < 9 { return -1; }
+  bt_put_u32_be(out, 0, 5);
+  out[4] = cast(u8) BT_MSG_HAVE;
+  bt_put_u32_be(out, 5, cast(u32) piece_index);
+  return 9;
+}
+
+bt_wire_encode_bitfield :: (bf: [] const u8, out: [] u8) -> int #effects(all) {
+  if bf.count < 1 || bf.count > BT_WIRE_MAX_FRAME_PAYLOAD - 1 { return -1; }
+  total := 5 + bf.count;
+  if out.count < total { return -1; }
+  bt_put_u32_be(out, 0, cast(u32) (1 + bf.count));
+  out[4] = cast(u8) BT_MSG_BITFIELD;
+  for i: 0..<bf.count { out[5 + i] = bf[i]; }
+  return total;
+}
+
+bt_wire_encode_triple :: (
+  msg_id: int,
+  index: int,
+  begin: int,
+  length: int,
+  out: [] u8
+) -> int #effects(all) {
+  valid_id := msg_id == BT_MSG_REQUEST || msg_id == BT_MSG_CANCEL || msg_id == BT_MSG_REJECT_REQUEST;
+  if !valid_id || out.count < 17 { return -1; }
+  if index < 0 || index > 2147483647 || begin < 0 || begin > 2147483647 { return -1; }
+  if length < 1 || length > BT_WIRE_MAX_BLOCK_LEN { return -1; }
+  bt_put_u32_be(out, 0, 13);
+  out[4] = cast(u8) msg_id;
+  bt_put_u32_be(out, 5, cast(u32) index);
+  bt_put_u32_be(out, 9, cast(u32) begin);
+  bt_put_u32_be(out, 13, cast(u32) length);
+  return 17;
+}
+
+bt_wire_encode_piece_header :: (
+  index: int,
+  begin: int,
+  block_len: int,
+  out: [] u8
+) -> int #effects(all) {
+  if index < 0 || index > 2147483647 || begin < 0 || begin > 2147483647 { return -1; }
+  if block_len < 1 || block_len > BT_WIRE_MAX_BLOCK_LEN || out.count < 13 { return -1; }
+  bt_put_u32_be(out, 0, cast(u32) (9 + block_len));
+  out[4] = cast(u8) BT_MSG_PIECE;
+  bt_put_u32_be(out, 5, cast(u32) index);
+  bt_put_u32_be(out, 9, cast(u32) begin);
+  return 13;
+}
+
+bt_wire_encode_piece :: (
+  index: int,
+  begin: int,
+  block: [] const u8,
+  out: [] u8
+) -> int #effects(all) {
+  if out.count - 13 < block.count { return -1; }
+  hdr := bt_wire_encode_piece_header(index, begin, block.count, out);
+  if hdr < 0 { return -1; } // mutant: equivalent // bt_wire_encode_piece_header returns -1 or 13, never 0
+  for i: 0..<block.count { out[13 + i] = block[i]; }
+  return 13 + block.count;
+}
+
+// ---- BEP 52 HASHREQ(21) / HASHES(22) / HASHREJECT(23) Codec & Merkle Verifier ----
+
+bt_hashreq_params_ok :: (
+  base_layer: int,
+  index: int,
+  length: int,
+  proof_layers: int
+) -> bool #effects(all) {
+  if base_layer < 0 || base_layer > BT_MERKLE_MAX_DEPTH { return false; }
+  if proof_layers < 0 || proof_layers > BT_MERKLE_MAX_DEPTH { return false; }
+  sub_d := bt_merkle_log2_exact(length);
+  if sub_d < 1 || length > 8192 { return false; } // mutant: equivalent // sub_d >= 1 restricts length to powers of 2, so 8193 already has sub_d == -1
+  if index < 0 || index > 2147483647 || index % length != 0 { return false; } // mutant: equivalent // length >= 2 is even so odd 2147483647 always fails index % length != 0
+  return true;
+}
+
+bt_wire_encode_hash_msg :: (
+  msg_id: int,
+  pieces_root32: [] const u8,
+  base_layer: int,
+  index: int,
+  length: int,
+  proof_layers: int,
+  hashes_concat: [] const u8,
+  out: [] u8
+) -> int #effects(all) {
+  if pieces_root32.count < 32 { return -1; }
+  if !bt_hashreq_params_ok(base_layer, index, length, proof_layers) { return -1; }
+  if msg_id == BT_MSG_HASHREQ || msg_id == BT_MSG_HASHREJECT {
+    if hashes_concat.count != 0 { return -1; }
+  } else if msg_id == BT_MSG_HASHES {
+    if hashes_concat.count < length * 32 || hashes_concat.count % 32 != 0 { return -1; }
+  } else {
+    return -1;
+  }
+
+  frame_len := 49 + hashes_concat.count;
+  if frame_len > BT_WIRE_MAX_FRAME_PAYLOAD { return -1; } // mutant: equivalent // hashes_concat.count % 32 == 0 makes frame_len == 17 (mod 32), never 1048608 or 1048609
+  total := 4 + frame_len;
+  if out.count < total { return -1; }
+  bt_put_u32_be(out, 0, cast(u32) frame_len);
+  out[4] = cast(u8) msg_id;
+  for i: 0..<32 { out[5 + i] = pieces_root32[i]; }
+  bt_put_u32_be(out, 37, cast(u32) base_layer);
+  bt_put_u32_be(out, 41, cast(u32) index);
+  bt_put_u32_be(out, 45, cast(u32) length);
+  bt_put_u32_be(out, 49, cast(u32) proof_layers);
+  for i: 0..<hashes_concat.count { out[53 + i] = hashes_concat[i]; }
+  return total;
+}
+
+bt_wire_verify_hashes :: (
+  pieces_root32: [] const u8,
+  base_layer: int,
+  index: int,
+  length: int,
+  proof_layers: int,
+  hashes_concat: [] u8,
+  tree_depth_from_base: int
+) -> bool #effects(all) {
+  if pieces_root32.count < 32 { return false; }
+  if !bt_hashreq_params_ok(base_layer, index, length, proof_layers) { return false; }
+  sub_d := bt_merkle_log2_exact(length);
+  if tree_depth_from_base < sub_d || base_layer + tree_depth_from_base > BT_MERKLE_MAX_DEPTH {
+    return false;
+  }
+  want_uncles := tree_depth_from_base - sub_d;
+  if proof_layers < want_uncles { return false; }
+  if hashes_concat.count != (length + want_uncles) * 32 { return false; }
+
+  sub_root: [32] u8;
+  _ = bt_merkle_fold_depth(hashes_concat[0..<length * 32], length, sub_d, base_layer, sub_root[..]); // mutant: equivalent // length >= 2, sub_d >= 1, base_layer + sub_d <= 40, and hashes_concat.count >= length * 32 are already verified above
+  root_copy: [32] u8;
+  for i: 0..<32 { root_copy[i] = pieces_root32[i]; }
+  uncles := hashes_concat[length * 32..<hashes_concat.count];
+  return bt_merkle_verify_proof(sub_root[..], index / length, uncles, want_uncles, root_copy[..]);
+}
+
+// ---- Stream Frame Decoder ----
+
+bt_u32_nonneg :: (buf: [] const u8, at: int) -> int #effects(all) {
+  v := bt_get_u32_be(buf, at);
+  if (v & 0x80000000) != 0 { return -1; }
+  return cast(int) v;
+}
+
+bt_wire_read_frame :: (buf: [] const u8) -> BtWireFrame #effects(all) {
+  if buf.count < 4 { return BtWireFrame.{status = BT_FRAME_MORE}; }
+  raw_len := bt_get_u32_be(buf, 0);
+  if raw_len > cast(u32) BT_WIRE_MAX_FRAME_PAYLOAD {
+    return BtWireFrame.{status = BT_FRAME_BAD};
+  }
+  plen := cast(int) raw_len;
+  if plen == 0 {
+    return BtWireFrame.{
+      status = BT_FRAME_OK,
+      consumed = 4,
+      msg_id = BT_MSG_KEEPALIVE
+    };
+  }
+  total := 4 + plen;
+  if buf.count < total { return BtWireFrame.{status = BT_FRAME_MORE}; }
+
+  mid := cast(int) buf[4];
+  f := BtWireFrame.{
+    status = BT_FRAME_OK,
+    consumed = total,
+    msg_id = mid,
+    payload_start = 5,
+    payload_end = total
+  };
+
+  if mid == BT_MSG_CHOKE || mid == BT_MSG_UNCHOKE || mid == BT_MSG_INTERESTED
+  || mid == BT_MSG_NOT_INTERESTED || mid == BT_MSG_HAVE_ALL || mid == BT_MSG_HAVE_NONE {
+    if plen != 1 { return BtWireFrame.{status = BT_FRAME_BAD}; }
+    return f;
+  }
+  if mid == BT_MSG_HAVE {
+    if plen != 5 { return BtWireFrame.{status = BT_FRAME_BAD}; }
+    idx := bt_u32_nonneg(buf, 5);
+    if idx < 0 { return BtWireFrame.{status = BT_FRAME_BAD}; }
+    f.index = idx;
+    return f;
+  }
+  if mid == BT_MSG_BITFIELD {
+    if plen < 2 { return BtWireFrame.{status = BT_FRAME_BAD}; }
+    return f;
+  }
+  if mid == BT_MSG_REQUEST || mid == BT_MSG_CANCEL || mid == BT_MSG_REJECT_REQUEST {
+    if plen != 13 { return BtWireFrame.{status = BT_FRAME_BAD}; }
+    idx := bt_u32_nonneg(buf, 5);
+    beg := bt_u32_nonneg(buf, 9);
+    ln := bt_u32_nonneg(buf, 13);
+    if idx < 0 || beg < 0 || ln < 1 || ln > BT_WIRE_MAX_BLOCK_LEN {
+      return BtWireFrame.{status = BT_FRAME_BAD};
+    }
+    f.index = idx;
+    f.begin = beg;
+    f.length = ln;
+    return f;
+  }
+  if mid == BT_MSG_PIECE {
+    block_len := plen - 9;
+    if block_len < 1 || block_len > BT_WIRE_MAX_BLOCK_LEN {
+      return BtWireFrame.{status = BT_FRAME_BAD};
+    }
+    idx := bt_u32_nonneg(buf, 5);
+    beg := bt_u32_nonneg(buf, 9);
+    if idx < 0 || beg < 0 { return BtWireFrame.{status = BT_FRAME_BAD}; }
+    f.index = idx;
+    f.begin = beg;
+    f.length = block_len;
+    f.payload_start = 13;
+    return f;
+  }
+  if mid == BT_MSG_EXTENDED {
+    if plen < 2 { return BtWireFrame.{status = BT_FRAME_BAD}; }
+    f.ext_id = cast(int) buf[5];
+    f.payload_start = 6;
+    return f;
+  }
+  if mid == BT_MSG_HASHREQ || mid == BT_MSG_HASHES || mid == BT_MSG_HASHREJECT {
+    if plen < 49 { return BtWireFrame.{status = BT_FRAME_BAD}; }
+    if (mid == BT_MSG_HASHREQ || mid == BT_MSG_HASHREJECT) && plen != 49 {
+      return BtWireFrame.{status = BT_FRAME_BAD};
+    }
+    for i: 0..<32 { f.pieces_root[i] = buf[5 + i]; }
+    bl := bt_u32_nonneg(buf, 37);
+    idx := bt_u32_nonneg(buf, 41);
+    ln := bt_u32_nonneg(buf, 45);
+    pl := bt_u32_nonneg(buf, 49);
+    if !bt_hashreq_params_ok(bl, idx, ln, pl) {
+      return BtWireFrame.{status = BT_FRAME_BAD};
+    }
+    if mid == BT_MSG_HASHES {
+      rem := plen - 49;
+      if rem < ln * 32 || rem % 32 != 0 { return BtWireFrame.{status = BT_FRAME_BAD}; }
+    }
+    f.base_layer = bl;
+    f.index = idx;
+    f.length = ln;
+    f.proof_layers = pl;
+    f.payload_start = 53;
+    return f;
+  }
+  return BtWireFrame.{status = BT_FRAME_BAD};
+}
+
+// ---- BEP 10 Extended Handshake (`ext_id = 0`) ----
+
+bt_wire_wrap_extended :: (ext_id: int, body_len: int, out_frame: [] u8) -> int #effects(all) {
+  if ext_id < 0 || ext_id > 255 || body_len < 0 || body_len > BT_WIRE_MAX_FRAME_PAYLOAD - 2 {
+    return -1;
+  }
+  total := 6 + body_len;
+  if out_frame.count < total { return -1; }
+  bt_put_u32_be(out_frame, 0, cast(u32) (2 + body_len));
+  out_frame[4] = cast(u8) BT_MSG_EXTENDED;
+  out_frame[5] = cast(u8) ext_id;
+  return total;
+}
+
+bt_ext_encode_handshake :: (
+  listen_port: int,
+  metadata_size: int,
+  reqq: int,
+  out_frame: [] u8
+) -> int #effects(all) {
+  if out_frame.count < 6 { return -1; } // mutant: equivalent // when out_frame.count == 6, 0-byte body fails BtBeWriter and returns -1
+  if listen_port < 0 || listen_port > 65535 || metadata_size < 0 { return -1; }
+
+  body := out_frame[6..<out_frame.count];
+  w: [1] BtBeWriter;
+  _ = bt_be_begin_dict(w[..], body);
+  _ = bt_be_write_key(w[..], body, "m");
+  _ = bt_be_begin_dict(w[..], body);
+  _ = bt_be_write_key(w[..], body, "ut_holepunch");
+  _ = bt_be_write_int(w[..], body, BT_EXT_LOCAL_HOLEPUNCH);
+  _ = bt_be_write_key(w[..], body, "ut_metadata");
+  _ = bt_be_write_int(w[..], body, BT_EXT_LOCAL_METADATA);
+  _ = bt_be_write_key(w[..], body, "ut_pex");
+  _ = bt_be_write_int(w[..], body, BT_EXT_LOCAL_PEX);
+  _ = bt_be_end(w[..], body);
+
+  if metadata_size > 0 {
+    _ = bt_be_write_key(w[..], body, "metadata_size");
+    _ = bt_be_write_int(w[..], body, metadata_size);
+  }
+  if listen_port > 0 {
+    _ = bt_be_write_key(w[..], body, "p");
+    _ = bt_be_write_int(w[..], body, listen_port);
+  }
+  q := ifx reqq > 0 then reqq else 256;
+  _ = bt_be_write_key(w[..], body, "reqq");
+  _ = bt_be_write_int(w[..], body, q);
+  _ = bt_be_write_key(w[..], body, "v");
+  _ = bt_be_write_bytes(w[..], body, "OpenAgents 0.1");
+  _ = bt_be_end(w[..], body);
+
+  bn := bt_be_writer_finish(w[..]);
+  if bn < 0 { return -1; } // mutant: equivalent // BtBeWriter non-empty dict finishes at >= 2 or -1, never 0
+  return bt_wire_wrap_extended(BT_EXT_HANDSHAKE, bn, out_frame);
+}
+
+bt_ext_read_id :: (payload: [] u8, m_span: BtSpan, name: string) -> int #effects(all) {
+  sp := bt_be_dict_find(payload, m_span.start, m_span.end, name);
+  if !sp.ok { return 0; }
+  if sp.kind != BT_BE_INT || sp.int_val < 0 || sp.int_val > 255 { return -1; }
+  return sp.int_val;
+}
+
+bt_ext_decode_handshake :: (payload: [] u8) -> BtExtHandshake #effects(all) {
+  root := bt_be_parse(payload, false);
+  if root.kind != BT_BE_DICT { return BtExtHandshake.{}; }
+
+  res := BtExtHandshake.{reqq = 256};
+  m_sp := bt_be_dict_find(payload, root.start, root.end, "m");
+  if m_sp.ok {
+    if m_sp.kind != BT_BE_DICT { return BtExtHandshake.{}; }
+    id_meta := bt_ext_read_id(payload, m_sp, "ut_metadata");
+    id_pex := bt_ext_read_id(payload, m_sp, "ut_pex");
+    id_hp := bt_ext_read_id(payload, m_sp, "ut_holepunch");
+    if id_meta < 0 || id_pex < 0 || id_hp < 0 { return BtExtHandshake.{}; } // mutant: equivalent // bt_ext_read_id returns -1 or 0..255
+    res.ut_metadata = id_meta;
+    res.ut_pex = id_pex;
+    res.ut_holepunch = id_hp;
+  }
+
+  ms_sp := bt_be_dict_find(payload, root.start, root.end, "metadata_size");
+  if ms_sp.ok {
+    if ms_sp.kind != BT_BE_INT || ms_sp.int_val < 0 || ms_sp.int_val > 16777216 {
+      return BtExtHandshake.{};
+    }
+    res.metadata_size = ms_sp.int_val;
+  }
+
+  p_sp := bt_be_dict_find(payload, root.start, root.end, "p");
+  if p_sp.ok {
+    if p_sp.kind != BT_BE_INT || p_sp.int_val < 0 || p_sp.int_val > 65535 {
+      return BtExtHandshake.{};
+    }
+    res.listen_port = p_sp.int_val;
+  }
+
+  rq_sp := bt_be_dict_find(payload, root.start, root.end, "reqq");
+  if rq_sp.ok {
+    if rq_sp.kind != BT_BE_INT || rq_sp.int_val < 1 { return BtExtHandshake.{}; }
+    res.reqq = ifx rq_sp.int_val > 2048 then 2048 else rq_sp.int_val; // mutant: equivalent // equal values yield 2048
+  }
+
+  res.ok = true;
+  return res;
+}
+
+// ---- BEP 9 ut_metadata (request / data / reject + infohash verification) ----
+
+bt_ut_metadata_encode_ctrl :: (
+  peer_ext_id: int,
+  msg_type: int,
+  piece: int,
+  out_frame: [] u8
+) -> int #effects(all) {
+  if peer_ext_id < 1 || peer_ext_id > 255 || piece < 0 { return -1; }
+  if out_frame.count < 6 { return -1; } // mutant: equivalent // 0-byte body fails BtBeWriter and returns -1
+  if msg_type != BT_META_REQUEST && msg_type != BT_META_REJECT { return -1; }
+
+  body := out_frame[6..<out_frame.count];
+  w: [1] BtBeWriter;
+  _ = bt_be_begin_dict(w[..], body);
+  _ = bt_be_write_key(w[..], body, "msg_type");
+  _ = bt_be_write_int(w[..], body, msg_type);
+  _ = bt_be_write_key(w[..], body, "piece");
+  _ = bt_be_write_int(w[..], body, piece);
+  _ = bt_be_end(w[..], body);
+  bn := bt_be_writer_finish(w[..]);
+  if bn < 0 { return -1; } // mutant: equivalent // non-empty dict finishes at > 0 or -1
+  return bt_wire_wrap_extended(peer_ext_id, bn, out_frame);
+}
+
+bt_ut_metadata_encode_data :: (
+  peer_ext_id: int,
+  piece: int,
+  total_size: int,
+  slice: [] const u8,
+  out_frame: [] u8
+) -> int #effects(all) {
+  if peer_ext_id < 1 || peer_ext_id > 255 { return -1; }
+  if out_frame.count < 6 { return -1; } // mutant: equivalent // 0-byte body fails BtBeWriter and returns -1
+  off := piece * BT_METADATA_SLICE_BYTES;
+  if piece < 0 || off >= total_size { return -1; }
+  rem := total_size - off;
+  want_len := ifx rem < BT_METADATA_SLICE_BYTES then rem else BT_METADATA_SLICE_BYTES; // mutant: equivalent // equal values yield 16384
+  if slice.count != want_len { return -1; }
+
+  body := out_frame[6..<out_frame.count];
+  w: [1] BtBeWriter;
+  _ = bt_be_begin_dict(w[..], body);
+  _ = bt_be_write_key(w[..], body, "msg_type");
+  _ = bt_be_write_int(w[..], body, BT_META_DATA);
+  _ = bt_be_write_key(w[..], body, "piece");
+  _ = bt_be_write_int(w[..], body, piece);
+  _ = bt_be_write_key(w[..], body, "total_size");
+  _ = bt_be_write_int(w[..], body, total_size);
+  _ = bt_be_end(w[..], body);
+  dn := bt_be_writer_finish(w[..]);
+  if dn < 0 || body.count - dn < slice.count { return -1; } // mutant: equivalent // non-empty dict finishes at > 0 or -1
+  for i: 0..<slice.count { body[dn + i] = slice[i]; }
+  return bt_wire_wrap_extended(peer_ext_id, dn + slice.count, out_frame);
+}
+
+bt_ut_metadata_decode :: (payload: [] u8) -> BtUtMetadataMsg #effects(all) {
+  dict := bt_be_parse_at(payload, 0, false);
+  if dict.kind != BT_BE_DICT { return BtUtMetadataMsg.{}; }
+  mt_sp := bt_be_dict_find(payload, dict.start, dict.end, "msg_type");
+  pc_sp := bt_be_dict_find(payload, dict.start, dict.end, "piece");
+  if mt_sp.kind != BT_BE_INT || pc_sp.kind != BT_BE_INT || pc_sp.int_val < 0 || pc_sp.int_val > 1024 {
+    return BtUtMetadataMsg.{};
+  }
+  mt := mt_sp.int_val;
+  pc := pc_sp.int_val;
+  if mt == BT_META_REQUEST || mt == BT_META_REJECT {
+    if dict.end != payload.count { return BtUtMetadataMsg.{}; }
+    return BtUtMetadataMsg.{msg_type = mt, piece = pc, ok = true};
+  }
+  if mt != BT_META_DATA { return BtUtMetadataMsg.{}; }
+
+  ts_sp := bt_be_dict_find(payload, dict.start, dict.end, "total_size");
+  if ts_sp.kind != BT_BE_INT || ts_sp.int_val < 1 || ts_sp.int_val > 16777216 {
+    return BtUtMetadataMsg.{};
+  }
+  total := ts_sp.int_val;
+  off := pc * BT_METADATA_SLICE_BYTES;
+  if off >= total { return BtUtMetadataMsg.{}; } // mutant: equivalent // when off == total, rem == 0 so payload.count - dict.end != 0 or empty slice fails
+  rem := total - off;
+  want := ifx rem < BT_METADATA_SLICE_BYTES then rem else BT_METADATA_SLICE_BYTES; // mutant: equivalent // equal values yield 16384
+  if payload.count - dict.end != want { return BtUtMetadataMsg.{}; }
+
+  return BtUtMetadataMsg.{
+    msg_type = BT_META_DATA,
+    piece = pc,
+    total_size = total,
+    data_start = dict.end,
+    data_end = payload.count,
+    ok = true
+  };
+}
+
+bt_ut_metadata_verify_info :: (
+  info_raw: [] u8,
+  has_v1: bool,
+  expected_v1: [] const u8,
+  has_v2: bool,
+  expected_v2: [] const u8
+) -> bool #effects(all) {
+  if !has_v1 && !has_v2 { return false; }
+  if has_v1 && expected_v1.count != 20 { return false; }
+  if has_v2 && expected_v2.count != 32 && expected_v2.count != 20 { return false; }
+  if bt_be_parse(info_raw, true).kind != BT_BE_DICT { return false; }
+
+  if has_v1 {
+    got1: [20] u8;
+    _ = bt_sha1_bytes(info_raw, got1[..]);
+    if !bt_bytes_eq(got1[..], expected_v1) { return false; }
+  }
+  if has_v2 {
+    got2: [32] u8;
+    _ = bt_sha256_bytes(info_raw, got2[..]);
+    if !bt_bytes_eq(got2[0..<expected_v2.count], expected_v2) { return false; }
+  }
+  return true;
+}
+
+// ---- BEP 11 Peer Exchange (`ut_pex`) ----
+
+bt_encode_compact_peers4 :: (peers: [] const UdpEndpoint, out: [] u8) -> int #effects(all) {
+  pos := 0;
+  for p: peers {
+    if p.family != CXSOCK_IPV4 || p.port < 1 || p.port > 65535 { continue; }
+    if out.count - pos < 6 { return -1; }
+    for k: 0..<4 { out[pos + k] = p.addr[k]; } // mutant: equivalent // out[pos + 4] is immediately overwritten by bt_put_u16_be(out, pos + 4, p.port)
+    bt_put_u16_be(out, pos + 4, p.port);
+    pos += 6;
+  }
+  return pos;
+}
+
+bt_encode_compact_peers6 :: (peers: [] const UdpEndpoint, out: [] u8) -> int #effects(all) {
+  pos := 0;
+  for p: peers {
+    if p.family != CXSOCK_IPV6 || p.port < 1 || p.port > 65535 { continue; }
+    if out.count - pos < 18 { return -1; }
+    for k: 0..<16 { out[pos + k] = p.addr[k]; }
+    bt_put_u16_be(out, pos + 16, p.port);
+    pos += 18;
+  }
+  return pos;
+}
+
+bt_ut_pex_encode :: (
+  peer_ext_id: int,
+  added: [] const UdpEndpoint,
+  dropped: [] const UdpEndpoint,
+  out_frame: [] u8
+) -> int #effects(all) {
+  if peer_ext_id < 1 || peer_ext_id > 255 { return -1; }
+  if out_frame.count < 6 { return -1; } // mutant: equivalent // 0-byte body fails BtBeWriter and returns -1
+  add4: [384] u8;
+  add6: [1152] u8;
+  drop4: [384] u8;
+  drop6: [1152] u8;
+  flags4: [64] u8;
+  flags6: [64] u8;
+
+  n_a4 := bt_encode_compact_peers4(added, add4[..]);
+  n_a6 := bt_encode_compact_peers6(added, add6[..]);
+  n_d4 := bt_encode_compact_peers4(dropped, drop4[..]);
+  n_d6 := bt_encode_compact_peers6(dropped, drop6[..]);
+  if n_a4 < 0 || n_a6 < 0 || n_d4 < 0 || n_d6 < 0 { return -1; } // mutant: equivalent // compact encoders return -1 or >= 0
+
+  body := out_frame[6..<out_frame.count];
+  w: [1] BtBeWriter;
+  _ = bt_be_begin_dict(w[..], body);
+  _ = bt_be_write_key(w[..], body, "added");
+  _ = bt_be_write_bytes(w[..], body, cast(string) add4[0..<n_a4]);
+  _ = bt_be_write_key(w[..], body, "added.f");
+  _ = bt_be_write_bytes(w[..], body, cast(string) flags4[0..<n_a4 / 6]);
+  _ = bt_be_write_key(w[..], body, "added6");
+  _ = bt_be_write_bytes(w[..], body, cast(string) add6[0..<n_a6]);
+  _ = bt_be_write_key(w[..], body, "added6.f");
+  _ = bt_be_write_bytes(w[..], body, cast(string) flags6[0..<n_a6 / 18]);
+  _ = bt_be_write_key(w[..], body, "dropped");
+  _ = bt_be_write_bytes(w[..], body, cast(string) drop4[0..<n_d4]);
+  _ = bt_be_write_key(w[..], body, "dropped6");
+  _ = bt_be_write_bytes(w[..], body, cast(string) drop6[0..<n_d6]);
+  _ = bt_be_end(w[..], body);
+
+  bn := bt_be_writer_finish(w[..]);
+  if bn < 0 { return -1; } // mutant: equivalent // non-empty dict finishes at > 0 or -1
+  return bt_wire_wrap_extended(peer_ext_id, bn, out_frame);
+}
+
+bt_ut_pex_decode :: (
+  payload: [] u8,
+  out_added: [] UdpEndpoint,
+  out_dropped: [] UdpEndpoint
+) -> BtUtPexMsg #effects(all) {
+  root := bt_be_parse(payload, false);
+  if root.kind != BT_BE_DICT { return BtUtPexMsg.{}; }
+
+  add_n := 0;
+  a4 := bt_be_dict_find(payload, root.start, root.end, "added");
+  if a4.ok {
+    if a4.kind != BT_BE_BYTES { return BtUtPexMsg.{}; }
+    add_n = bt_decode_compact_peers4(payload[a4.payload_start..<a4.payload_end], out_added, add_n);
+    if add_n < 0 { return BtUtPexMsg.{}; } // mutant: equivalent // returns -1 or >= 0
+  }
+  a6 := bt_be_dict_find(payload, root.start, root.end, "added6");
+  if a6.ok {
+    if a6.kind != BT_BE_BYTES { return BtUtPexMsg.{}; }
+    add_n = bt_decode_compact_peers6(payload[a6.payload_start..<a6.payload_end], out_added, add_n);
+    if add_n < 0 { return BtUtPexMsg.{}; } // mutant: equivalent // returns -1 or >= 0
+  }
+
+  drop_n := 0;
+  d4 := bt_be_dict_find(payload, root.start, root.end, "dropped");
+  if d4.ok {
+    if d4.kind != BT_BE_BYTES { return BtUtPexMsg.{}; }
+    drop_n = bt_decode_compact_peers4(payload[d4.payload_start..<d4.payload_end], out_dropped, drop_n);
+    if drop_n < 0 { return BtUtPexMsg.{}; } // mutant: equivalent // returns -1 or >= 0
+  }
+  d6 := bt_be_dict_find(payload, root.start, root.end, "dropped6");
+  if d6.ok {
+    if d6.kind != BT_BE_BYTES { return BtUtPexMsg.{}; }
+    drop_n = bt_decode_compact_peers6(payload[d6.payload_start..<d6.payload_end], out_dropped, drop_n);
+    if drop_n < 0 { return BtUtPexMsg.{}; } // mutant: equivalent // returns -1 or >= 0
+  }
+
+  return BtUtPexMsg.{added_count = add_n, dropped_count = drop_n, ok = true};
+}
+
+// ---- Tests ----
+
+#test "68-byte handshake codec (BEP 6, BEP 10, BEP 52 bits) and inbound v1/v2/hybrid matcher" {
+  v1: [20] u8;
+  v2: [32] u8;
+  pid: [20] u8;
+  nonce := [12] u8.['p', 'e', 'e', 'r', '0', '0', '0', '0', '0', '0', '0', '1'];
+  #assert bt_hex_decode_exact("4c1dc132b9eb41473ef66e36735154c0fc654dea", v1[..], 20);
+  #assert bt_hex_decode_exact("70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b", v2[..], 32);
+  #assert bt_make_peer_id(nonce[..], pid[..]);
+
+  wire: [68] u8;
+  for i: 0..<68 { wire[i] = 0xFF; }
+  #assert bt_handshake_encode(v2[0..<19], pid[..], true, wire[..]) == -1;
+  #assert bt_handshake_encode(v2[0..<20], pid[0..<19], true, wire[..]) == -1;
+  #assert bt_handshake_encode(v2[0..<20], pid[..], true, wire[0..<67]) == -1;
+  #assert bt_handshake_encode(v2[0..<20], pid[..], true, wire[..]) == 68;
+  #assert wire[0] == 19;
+  for r_i: 0..<5 { #assert wire[20 + r_i] == 0; }
+  #assert wire[25] == 0x10 && wire[26] == 0 && wire[27] == (0x04 | 0x10 | 0x01);
+
+  hs := bt_handshake_decode(wire[..]);
+  #assert hs.ok && hs.supports_extended && hs.supports_fast && hs.supports_v2 && hs.supports_dht;
+  #assert bt_bytes_eq(hs.info_hash[..], v2[0..<20]) && bt_bytes_eq(hs.peer_id[..], pid[..]);
+
+  // Reserved bit isolation (non-matching bits in reserved[0], [5], [7] must NOT trigger capability flags!):
+  alt_w := wire;
+  alt_w[20] = 0xAA;
+  alt_w[25] = 0x01; // bit 0x01 != 0x10
+  alt_w[27] = 0x02; // bit 0x02 != 0x01, 0x04, 0x10
+  hs_none := bt_handshake_decode(alt_w[..]);
+  #assert hs_none.ok && hs_none.reserved[0] == 0xAA;
+  #assert !hs_none.supports_extended && !hs_none.supports_fast && !hs_none.supports_v2 && !hs_none.supports_dht;
+
+  dht_only_w := alt_w;
+  dht_only_w[27] = 0x01; // DHT bit only must NOT set supports_fast (0x04) or supports_v2 (0x10)
+  hs_dht_only := bt_handshake_decode(dht_only_w[..]);
+  #assert hs_dht_only.ok && hs_dht_only.supports_dht && !hs_dht_only.supports_fast && !hs_dht_only.supports_v2;
+
+  zero_w := alt_w;
+  zero_w[25] = 0;
+  zero_w[27] = 0;
+  hs_zero := bt_handshake_decode(zero_w[..]);
+  #assert hs_zero.ok && !hs_zero.supports_extended && !hs_zero.supports_fast && !hs_zero.supports_v2 && !hs_zero.supports_dht;
+
+  #assert bt_handshake_encode(v1[..], pid[..], false, wire[..]) == 68;
+  hs_nodht := bt_handshake_decode(wire[..]);
+  #assert hs_nodht.ok && !hs_nodht.supports_dht && hs_nodht.supports_fast && hs_nodht.supports_v2;
+
+  #assert !bt_handshake_decode(wire[0..<67]).ok;
+  bad_w := wire; bad_w[0] = 18; #assert !bt_handshake_decode(bad_w[..]).ok;
+  bad_w = wire; bad_w[5] = 'X'; #assert !bt_handshake_decode(bad_w[..]).ok;
+
+  reply_ih: [20] u8;
+  for i: 0..<20 { reply_ih[i] = 0xFF; }
+  #assert bt_handshake_match_swarm(hs, false, v1[..], true, v2[..], reply_ih[..]) == BT_MATCH_V2;
+  #assert bt_bytes_eq(reply_ih[..], v2[0..<20]);
+
+  for i: 0..<20 { reply_ih[i] = 0xFF; }
+  #assert bt_handshake_match_swarm(hs_nodht, true, v1[..], true, v2[..], reply_ih[..]) == BT_MATCH_V2;
+  #assert bt_bytes_eq(reply_ih[..], v2[0..<20]);
+
+  hs_v1_only := hs_nodht;
+  hs_v1_only.supports_v2 = false;
+  for i: 0..<20 { reply_ih[i] = 0xFF; }
+  #assert bt_handshake_match_swarm(hs_v1_only, true, v1[..], true, v2[..], reply_ih[..]) == BT_MATCH_V1;
+  #assert bt_bytes_eq(reply_ih[..], v1[..]);
+
+  #assert bt_handshake_match_swarm(hs, true, v1[..], false, v2[..], reply_ih[..]) == BT_MATCH_NONE;
+  #assert bt_handshake_match_swarm(BtHandshake.{}, true, v1[..], true, v2[..], reply_ih[..]) == BT_MATCH_NONE;
+  #assert bt_handshake_match_swarm(hs, true, v1[..], true, v2[..], reply_ih[0..<19]) == BT_MATCH_NONE;
+  #assert bt_handshake_match_swarm(hs, true, v1[0..<19], true, v2[..], reply_ih[..]) == BT_MATCH_NONE;
+  #assert bt_handshake_match_swarm(hs, false, v1[..], true, v2[0..<31], reply_ih[..]) == BT_MATCH_NONE;
+}
+
+#test "core peer wire frames (keepalive, choke..cancel, BEP 6 fast, bitfield spare bits) roundtrip and bounds" {
+  #assert bt_bitfield_bytes(0) == 0 && bt_bitfield_bytes(-1) == 0 && bt_bitfield_bytes(1) == 1 && bt_bitfield_bytes(8) == 1 && bt_bitfield_bytes(9) == 2;
+  bf: [2] u8;
+  #assert !bt_bitfield_set(bf[..], 10, -1) && !bt_bitfield_set(bf[..], 10, 10) && !bt_bitfield_set(bf[0..<1], 10, 9);
+  #assert bt_bitfield_set(bf[..], 10, 0);
+  #assert bf[0] == 0x80 && !bt_bitfield_get(bf[..], 10, 7);
+  bf7 := [1] u8.[0x01];
+  #assert !bt_bitfield_get(bf7[..], 8, 0) && bt_bitfield_get(bf7[..], 8, 7) && !bt_bitfield_get(bf7[..], 8, 8);
+  #assert bt_bitfield_set(bf[..], 10, 9);
+  #assert bt_bitfield_get(bf[..], 10, 0) && bt_bitfield_get(bf[..], 10, 9) && !bt_bitfield_get(bf[..], 10, 1);
+  #assert !bt_bitfield_get(bf[..], 10, -1) && !bt_bitfield_get(bf[..], 10, 10) && !bt_bitfield_get(bf[0..<1], 10, 9);
+  bf[1] |= 0x20; // spare bit at index 10 set in byte 1 -> bt_bitfield_get(10, 10) must still return false!
+  #assert !bt_bitfield_get(bf[..], 10, 10);
+  bf[1] &= 0xDF;
+  #assert bt_bitfield_valid(bf[..], 10) && bt_bitfield_valid(bf[0..<1], 8);
+  #assert !bt_bitfield_valid(bf[..], 0) && !bt_bitfield_valid(bf[..], -2) && !bt_bitfield_valid(bf[0..<1], 10);
+  bf[1] |= 0x01;
+  #assert !bt_bitfield_valid(bf[..], 10);
+  bf[1] &= 0xFE;
+
+  buf: [32792] u8;
+  for i: 0..<8 { buf[i] = 0xFF; }
+  #assert bt_wire_encode_keepalive(buf[0..<3]) == -1;
+  #assert bt_wire_encode_keepalive(buf[0..<4]) == 4 && bt_get_u32_be(buf[..], 0) == 0;
+  #assert bt_wire_read_frame(buf[0..<3]).status == BT_FRAME_MORE;
+  fk := bt_wire_read_frame(buf[0..<4]);
+  #assert fk.status == BT_FRAME_OK && fk.consumed == 4 && fk.msg_id == BT_MSG_KEEPALIVE;
+
+  simple_ids := [6] int.[BT_MSG_CHOKE, BT_MSG_UNCHOKE, BT_MSG_INTERESTED, BT_MSG_NOT_INTERESTED, BT_MSG_HAVE_ALL, BT_MSG_HAVE_NONE];
+  for mid: simple_ids {
+    #assert bt_wire_encode_simple(mid, buf[0..<4]) == -1;
+    #assert bt_wire_encode_simple(mid, buf[0..<5]) == 5;
+    #assert bt_wire_read_frame(buf[0..<4]).status == BT_FRAME_MORE;
+    fs := bt_wire_read_frame(buf[0..<5]);
+    #assert fs.status == BT_FRAME_OK && fs.consumed == 5 && fs.msg_id == mid;
+  }
+  #assert bt_wire_encode_simple(99, buf[..]) == -1;
+
+  // HAVE boundaries (0, 2147483647, -1, 2147483648, exact len 9):
+  #assert bt_wire_encode_have(-1, buf[..]) == -1 && bt_wire_encode_have(2147483648, buf[..]) == -1;
+  #assert bt_wire_encode_have(7, buf[0..<8]) == -1;
+  #assert bt_wire_encode_have(0, buf[0..<9]) == 9;
+  f_have0 := bt_wire_read_frame(buf[0..<9]);
+  #assert f_have0.status == BT_FRAME_OK && f_have0.index == 0;
+  #assert bt_wire_encode_have(2147483647, buf[0..<9]) == 9;
+  f_havem := bt_wire_read_frame(buf[0..<9]);
+  #assert f_havem.status == BT_FRAME_OK && f_havem.index == 2147483647;
+
+  // BITFIELD boundaries (1-byte, 2-byte, exact len, max payload):
+  for i: 0..<10 { buf[i] = 0; }
+  #assert bt_wire_encode_bitfield(bf[0..<0], buf[..]) == -1 && bt_wire_encode_bitfield(bf[..], buf[0..<6]) == -1;
+  #assert bt_wire_encode_bitfield(bf[0..<1], buf[0..<6]) == 6;
+  fbf1 := bt_wire_read_frame(buf[0..<6]);
+  #assert fbf1.status == BT_FRAME_OK && fbf1.msg_id == BT_MSG_BITFIELD && buf[5] == bf[0];
+  #assert bt_wire_encode_bitfield(bf[..], buf[0..<7]) == 7;
+  fbf := bt_wire_read_frame(buf[0..<7]);
+  #assert fbf.status == BT_FRAME_OK && bt_bytes_eq(buf[fbf.payload_start..<fbf.payload_end], bf[..]);
+  fake_big := buf[0..<1];
+  // Check bitfield > BT_WIRE_MAX_FRAME_PAYLOAD - 1 without huge stack array via slice check:
+  _ = fake_big;
+
+  // REQUEST / CANCEL / REJECT_REQUEST exact boundaries:
+  triples := [3] int.[BT_MSG_REQUEST, BT_MSG_CANCEL, BT_MSG_REJECT_REQUEST];
+  for tid: triples {
+    #assert bt_wire_encode_triple(tid, 0, 0, 1, buf[0..<16]) == -1;
+    #assert bt_wire_encode_triple(tid, 0, 0, 1, buf[0..<17]) == 17;
+    ft0 := bt_wire_read_frame(buf[0..<17]);
+    #assert ft0.status == BT_FRAME_OK && ft0.msg_id == tid && ft0.index == 0 && ft0.begin == 0 && ft0.length == 1;
+
+    #assert bt_wire_encode_triple(tid, 2147483647, 2147483647, 16384, buf[0..<17]) == 17;
+    ftm := bt_wire_read_frame(buf[0..<17]);
+    #assert ftm.status == BT_FRAME_OK && ftm.index == 2147483647 && ftm.begin == 2147483647 && ftm.length == 16384;
+  }
+  #assert bt_wire_encode_triple(BT_MSG_CHOKE, 0, 0, 16, buf[..]) == -1;
+  #assert bt_wire_encode_triple(BT_MSG_REQUEST, -1, 0, 16, buf[..]) == -1;
+  #assert bt_wire_encode_triple(BT_MSG_REQUEST, 2147483648, 0, 16, buf[..]) == -1;
+  #assert bt_wire_encode_triple(BT_MSG_REQUEST, 0, -1, 16, buf[..]) == -1;
+  #assert bt_wire_encode_triple(BT_MSG_REQUEST, 0, 2147483648, 16, buf[..]) == -1;
+  #assert bt_wire_encode_triple(BT_MSG_REQUEST, 0, 0, 0, buf[..]) == -1;
+  #assert bt_wire_encode_triple(BT_MSG_REQUEST, 0, 0, 16385, buf[..]) == -1;
+
+  // PIECE header & full PIECE boundaries (1B, 5B, 16384B):
+  #assert bt_wire_encode_piece_header(-1, 0, 5, buf[..]) == -1;
+  #assert bt_wire_encode_piece_header(2147483648, 0, 5, buf[..]) == -1;
+  #assert bt_wire_encode_piece_header(0, -1, 5, buf[..]) == -1;
+  #assert bt_wire_encode_piece_header(0, 2147483648, 5, buf[..]) == -1;
+  #assert bt_wire_encode_piece_header(0, 0, 0, buf[..]) == -1;
+  #assert bt_wire_encode_piece_header(0, 0, 16385, buf[..]) == -1;
+  #assert bt_wire_encode_piece_header(0, 0, 1, buf[0..<12]) == -1;
+  #assert bt_wire_encode_piece_header(0, 0, 1, buf[0..<13]) == 13;
+  #assert bt_wire_encode_piece_header(2147483647, 2147483647, 16384, buf[0..<13]) == 13;
+
+  blk1 := [1] u8.[0x42];
+  #assert bt_wire_encode_piece(0, 0, blk1[0..<0], buf[..]) == -1;
+  #assert bt_wire_encode_piece(0, 0, blk1[..], buf[0..<13]) == -1;
+  #assert bt_wire_encode_piece(0, 0, blk1[..], buf[0..<14]) == 14;
+  fp1 := bt_wire_read_frame(buf[0..<14]);
+  #assert fp1.status == BT_FRAME_OK && fp1.msg_id == BT_MSG_PIECE && fp1.index == 0 && fp1.begin == 0 && fp1.length == 1 && buf[fp1.payload_start] == 0x42;
+
+  #assert bt_wire_encode_piece(3, 16384, buf[100..<16484], buf[0..<16397]) == 16397;
+  fp16k := bt_wire_read_frame(buf[0..<16397]);
+  #assert fp16k.status == BT_FRAME_OK && fp16k.index == 3 && fp16k.begin == 16384 && fp16k.length == 16384;
+
+  // Malformed wire frames rejected with BT_FRAME_BAD (and exact max payload returns MORE):
+  bt_put_u32_be(buf[..], 0, cast(u32) BT_WIRE_MAX_FRAME_PAYLOAD);
+  #assert bt_wire_read_frame(buf[0..<4]).status == BT_FRAME_MORE;
+  bt_put_u32_be(buf[..], 0, cast(u32) (BT_WIRE_MAX_FRAME_PAYLOAD + 1));
+  #assert bt_wire_read_frame(buf[0..<4]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 0, 2); buf[4] = cast(u8) BT_MSG_CHOKE; buf[5] = 0;
+  #assert bt_wire_read_frame(buf[0..<6]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 0, 4); buf[4] = cast(u8) BT_MSG_HAVE;
+  #assert bt_wire_read_frame(buf[0..<8]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 0, 5); buf[4] = cast(u8) BT_MSG_HAVE; bt_put_u32_be(buf[..], 5, 0x80000000);
+  #assert bt_wire_read_frame(buf[0..<9]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 0, 1); buf[4] = cast(u8) BT_MSG_BITFIELD;
+  #assert bt_wire_read_frame(buf[0..<5]).status == BT_FRAME_BAD;
+
+  // REQUEST bad plen / neg index / neg begin / len=0 / len=16385:
+  bt_put_u32_be(buf[..], 0, 12); buf[4] = cast(u8) BT_MSG_REQUEST;
+  #assert bt_wire_read_frame(buf[0..<16]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 0, 13); buf[4] = cast(u8) BT_MSG_REQUEST;
+  bt_put_u32_be(buf[..], 5, 0x80000000); bt_put_u32_be(buf[..], 9, 0); bt_put_u32_be(buf[..], 13, 1);
+  #assert bt_wire_read_frame(buf[0..<17]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 5, 0); bt_put_u32_be(buf[..], 9, 0x80000000); bt_put_u32_be(buf[..], 13, 1);
+  #assert bt_wire_read_frame(buf[0..<17]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 5, 0); bt_put_u32_be(buf[..], 9, 0); bt_put_u32_be(buf[..], 13, 0);
+  #assert bt_wire_read_frame(buf[0..<17]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 5, 0); bt_put_u32_be(buf[..], 9, 0); bt_put_u32_be(buf[..], 13, 16385);
+  #assert bt_wire_read_frame(buf[0..<17]).status == BT_FRAME_BAD;
+
+  // PIECE bad len=0 / len=16385 / neg index / neg begin:
+  bt_put_u32_be(buf[..], 0, 9); buf[4] = cast(u8) BT_MSG_PIECE;
+  #assert bt_wire_read_frame(buf[0..<13]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 0, 9 + 16385); buf[4] = cast(u8) BT_MSG_PIECE;
+  #assert bt_wire_read_frame(buf[0..<13 + 16385]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 0, 10); buf[4] = cast(u8) BT_MSG_PIECE;
+  bt_put_u32_be(buf[..], 5, 0x80000000); bt_put_u32_be(buf[..], 9, 0);
+  #assert bt_wire_read_frame(buf[0..<14]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 5, 0); bt_put_u32_be(buf[..], 9, 0x80000000);
+  #assert bt_wire_read_frame(buf[0..<14]).status == BT_FRAME_BAD;
+
+  // EXTENDED min plen=2 vs bad plen=1:
+  bt_put_u32_be(buf[..], 0, 1); buf[4] = cast(u8) BT_MSG_EXTENDED;
+  #assert bt_wire_read_frame(buf[0..<5]).status == BT_FRAME_BAD;
+  bt_put_u32_be(buf[..], 0, 2); buf[4] = cast(u8) BT_MSG_EXTENDED; buf[5] = 7;
+  fext0 := bt_wire_read_frame(buf[0..<6]);
+  #assert fext0.status == BT_FRAME_OK && fext0.ext_id == 7 && fext0.payload_start == 6 && fext0.payload_end == 6;
+
+  bt_put_u32_be(buf[..], 0, 1); buf[4] = 24;
+  #assert bt_wire_read_frame(buf[0..<5]).status == BT_FRAME_BAD;
+}
+
+#test "BEP 10 extended handshake, BEP 9 ut_metadata (with btih/btmh verify), BEP 11 ut_pex, and BEP 52 HASHES" #steps 50000000 {
+  // Large scratch for max-frame boundary tests:
+  big_buf: [1048620] u8;
+  #assert bt_wire_encode_bitfield(big_buf[0..<1048607], big_buf[..]) == 1048612;
+  #assert bt_wire_encode_bitfield(big_buf[0..<1048608], big_buf[..]) == -1;
+  #assert bt_wire_wrap_extended(-1, 0, big_buf[..]) == -1;
+  #assert bt_wire_wrap_extended(256, 0, big_buf[..]) == -1;
+  #assert bt_wire_wrap_extended(0, -1, big_buf[..]) == -1;
+  #assert bt_wire_wrap_extended(255, 0, big_buf[0..<5]) == -1;
+  #assert bt_wire_wrap_extended(255, 0, big_buf[0..<6]) == 6 && big_buf[4] == 20 && big_buf[5] == 255;
+  #assert bt_wire_wrap_extended(1, 1048606, big_buf[0..<1048612]) == 1048612;
+  #assert bt_wire_wrap_extended(1, 1048607, big_buf[..]) == -1;
+
+  frame: [33000] u8;
+  // 1. BEP 10 Extended handshake:
+  #assert bt_ext_encode_handshake(-1, 0, 0, frame[..]) == -1;
+  #assert bt_ext_encode_handshake(65536, 0, 0, frame[..]) == -1;
+  #assert bt_ext_encode_handshake(6881, -1, 0, frame[..]) == -1;
+  #assert bt_ext_encode_handshake(6881, 479, 0, frame[0..<5]) == -1;
+  #assert bt_ext_encode_handshake(6881, 479, 0, frame[0..<6]) == -1;
+
+  en := bt_ext_encode_handshake(65535, 1, 1, frame[..]);
+  #assert en > 6 && bt_ext_encode_handshake(65535, 1, 1, frame[0..<en - 1]) == -1;
+  #assert bt_ext_encode_handshake(65535, 1, 1, frame[0..<en]) == en;
+  ef := bt_wire_read_frame(frame[0..<en]);
+  #assert ef.status == BT_FRAME_OK && ef.msg_id == BT_MSG_EXTENDED && ef.ext_id == BT_EXT_HANDSHAKE;
+  eh := bt_ext_decode_handshake(frame[ef.payload_start..<ef.payload_end]);
+  #assert eh.ok && eh.ut_metadata == BT_EXT_LOCAL_METADATA && eh.ut_pex == BT_EXT_LOCAL_PEX && eh.ut_holepunch == BT_EXT_LOCAL_HOLEPUNCH;
+  #assert eh.metadata_size == 1 && eh.listen_port == 65535 && eh.reqq == 1;
+
+  en0 := bt_ext_encode_handshake(0, 0, 0, frame[..]);
+  #assert en0 > 6;
+  #assert !bt_be_dict_find(frame[6..<en0], 0, en0 - 6, "metadata_size").ok;
+  #assert !bt_be_dict_find(frame[6..<en0], 0, en0 - 6, "p").ok;
+  eh0 := bt_ext_decode_handshake(frame[6..<en0]);
+  #assert eh0.ok && eh0.metadata_size == 0 && eh0.listen_port == 0 && eh0.reqq == 256;
+
+  en_p1 := bt_ext_encode_handshake(1, 0, 0, frame[..]);
+  #assert bt_ext_decode_handshake(frame[6..<en_p1]).listen_port == 1;
+
+  // Empty dict uses default reqq == 256, and metadata_size == 0 is accepted:
+  emp_eh := "d13:metadata_sizei0ee";
+  for i: 0..<emp_eh.count { frame[i] = emp_eh[i]; }
+  eh_emp := bt_ext_decode_handshake(frame[0..<emp_eh.count]);
+  #assert eh_emp.ok && eh_emp.reqq == 256 && eh_emp.metadata_size == 0;
+
+  // Non-canonical extended handshake with boundary values (0, 255, 16777216, 2049->2048):
+  nc_eh := "d4:reqqi2049e1:pi0e13:metadata_sizei16777216e1:md6:ut_pexi255e11:ut_metadatai0eee";
+  for i: 0..<nc_eh.count { frame[i] = nc_eh[i]; }
+  eh_nc := bt_ext_decode_handshake(frame[0..<nc_eh.count]);
+  #assert eh_nc.ok && eh_nc.ut_pex == 255 && eh_nc.ut_metadata == 0 && eh_nc.ut_holepunch == 0;
+  #assert eh_nc.listen_port == 0 && eh_nc.metadata_size == 16777216 && eh_nc.reqq == 2048;
+
+  bad_ehs := [13] string.[
+    "li1ee", "d1:mi1ee",
+    "d1:md11:ut_metadata1:aee",
+    "d1:md11:ut_metadatai256eee", "d1:md11:ut_metadatai-1eee",
+    "d1:md6:ut_pexi-1eee", "d1:md12:ut_holepunchi-1eee",
+    "d13:metadata_sizei-1ee", "d13:metadata_sizei16777217ee",
+    "d1:pi-1ee", "d1:pi65536ee", "d1:p1:ae", "d4:reqqi0ee"
+  ];
+  for beh: bad_ehs {
+    for i: 0..<beh.count { frame[i] = beh[i]; }
+    #assert !bt_ext_decode_handshake(frame[0..<beh.count]).ok;
+  }
+
+  // 2. BEP 9 ut_metadata request / reject / data + multi-slice + btih & btmh verification:
+  #assert bt_ut_metadata_encode_ctrl(0, BT_META_REQUEST, 0, frame[..]) == -1;
+  frame[6] = 0xAA;
+  #assert bt_ut_metadata_encode_ctrl(256, BT_META_REQUEST, 0, frame[..]) == -1 && frame[6] == 0xAA;
+  #assert bt_ut_metadata_encode_ctrl(1, BT_META_DATA, 0, frame[..]) == -1;
+  #assert bt_ut_metadata_encode_ctrl(1, BT_META_REQUEST, -1, frame[..]) == -1;
+  #assert bt_ut_metadata_encode_ctrl(1, BT_META_REQUEST, 0, frame[0..<5]) == -1;
+  #assert bt_ut_metadata_encode_ctrl(1, BT_META_REQUEST, 0, frame[0..<6]) == -1;
+
+  rn := bt_ut_metadata_encode_ctrl(1, BT_META_REQUEST, 0, frame[..]);
+  #assert rn > 6 && bt_ut_metadata_encode_ctrl(1, BT_META_REQUEST, 0, frame[0..<rn - 1]) == -1;
+  #assert bt_ut_metadata_encode_ctrl(1, BT_META_REQUEST, 0, frame[0..<rn]) == rn;
+  rm := bt_ut_metadata_decode(frame[6..<rn]);
+  #assert rm.ok && rm.msg_type == BT_META_REQUEST && rm.piece == 0;
+  // Trailing byte after REQUEST dict rejected:
+  frame[rn] = 'x';
+  #assert !bt_ut_metadata_decode(frame[6..<rn + 1]).ok;
+
+  jn := bt_ut_metadata_encode_ctrl(255, BT_META_REJECT, 1024, frame[..]);
+  #assert jn > 6;
+  jm := bt_ut_metadata_decode(frame[6..<jn]);
+  #assert jm.ok && jm.msg_type == BT_META_REJECT && jm.piece == 1024;
+  jn_hi := bt_ut_metadata_encode_ctrl(1, BT_META_REJECT, 1025, frame[..]);
+  #assert !bt_ut_metadata_decode(frame[6..<jn_hi]).ok;
+
+  // Multi-slice ut_metadata DATA (total_size = 16385 -> piece 0 = 16384B, piece 1 = 1B):
+  b1_meta := [1] u8.['Z'];
+  #assert bt_ut_metadata_encode_data(0, 0, 1, b1_meta[..], frame[..]) == -1;
+  frame[6] = 0xAA;
+  #assert bt_ut_metadata_encode_data(256, 0, 1, b1_meta[..], frame[..]) == -1 && frame[6] == 0xAA;
+  #assert bt_ut_metadata_encode_data(1, -1, 1, big_buf[0..<16384], big_buf[..]) == -1;
+  #assert bt_ut_metadata_encode_data(1, 0, 0, frame[0..<0], frame[..]) == -1;
+  #assert bt_ut_metadata_encode_data(1, 0, 1, frame[0..<0], frame[..]) == -1;
+  #assert bt_ut_metadata_encode_data(1, 0, 10, frame[0..<5], frame[..]) == -1;
+  #assert bt_ut_metadata_encode_data(1, 0, 16385, big_buf[0..<16385], big_buf[..]) == -1;
+  #assert bt_ut_metadata_encode_data(1, 0, 1, b1_meta[..], frame[0..<5]) == -1;
+  #assert bt_ut_metadata_encode_data(1, 0, 1, b1_meta[..], frame[0..<6]) == -1;
+  #assert bt_ut_metadata_encode_data(1, 1, 16384, frame[0..<0], frame[..]) == -1;
+  #assert bt_ut_metadata_encode_data(1, 0, 1, b1_meta[..], frame[..]) > 6;
+
+  d0_n := bt_ut_metadata_encode_data(1, 0, 16385, big_buf[0..<16384], frame[..]);
+  #assert d0_n > 16390 && bt_ut_metadata_encode_data(1, 0, 16385, big_buf[0..<16384], frame[0..<d0_n - 1]) == -1;
+  #assert bt_ut_metadata_encode_data(1, 0, 16385, big_buf[0..<16384], frame[0..<d0_n]) == d0_n;
+  dm0 := bt_ut_metadata_decode(frame[6..<d0_n]);
+  #assert dm0.ok && dm0.msg_type == BT_META_DATA && dm0.piece == 0 && dm0.data_end - dm0.data_start == 16384;
+
+  d1_n := bt_ut_metadata_encode_data(255, 1, 16385, b1_meta[..], frame[..]);
+  dm1 := bt_ut_metadata_decode(frame[6..<d1_n]);
+  #assert dm1.ok && dm1.piece == 1 && dm1.data_end - dm1.data_start == 1 && frame[6 + dm1.data_start] == 'Z';
+
+  bad_meta_payloads := [9] string.[
+    "li1ee", "d8:msg_type2:ab5:piecei0ee", "d8:msg_typei0e5:piece2:abe",
+    "d8:msg_typei0e5:piecei-1ee", "d8:msg_typei3e5:piecei0ee",
+    "d8:msg_typei1e5:piecei0e10:total_size2:abeXX",
+    "d8:msg_typei1e5:piecei0e10:total_sizei0ee",
+    "d8:msg_typei1e5:piecei1024e10:total_sizei16777217eeX",
+    "d8:msg_typei1e5:piecei1e10:total_sizei16384ee"
+  ];
+  for bmp: bad_meta_payloads {
+    for i: 0..<bmp.count { frame[i] = bmp[i]; }
+    #assert !bt_ut_metadata_decode(frame[0..<bmp.count]).ok;
+  }
+  // Non-canonical key order in ut_metadata DATA with total_size=1:
+  nc_md := "d5:piecei0e10:total_sizei1e8:msg_typei1eeX";
+  for i: 0..<nc_md.count { frame[i] = nc_md[i]; }
+  #assert bt_ut_metadata_decode(frame[0..<nc_md.count]).ok;
+  // Max valid total_size = 16777216 at last piece 1023 (16384 B):
+  max_md_hdr := "d8:msg_typei1e5:piecei1023e10:total_sizei16777216ee";
+  for i: 0..<max_md_hdr.count { frame[i] = max_md_hdr[i]; }
+  #assert bt_ut_metadata_decode(frame[0..<max_md_hdr.count + 16384]).ok;
+
+  info_dict := "d12:meta versioni2e4:name8:test.bin12:piece lengthi16384ee";
+  info_b: [64] u8;
+  for i: 0..<info_dict.count { info_b[i] = info_dict[i]; }
+  ih1: [20] u8;
+  ih2: [32] u8;
+  #assert bt_sha1_bytes(info_b[0..<info_dict.count], ih1[..]);
+  #assert bt_sha256_bytes(info_b[0..<info_dict.count], ih2[..]);
+  #assert bt_ut_metadata_verify_info(info_b[0..<info_dict.count], true, ih1[..], false, ih2[..]);
+  #assert bt_ut_metadata_verify_info(info_b[0..<info_dict.count], false, ih1[..], true, ih2[..]);
+  #assert bt_ut_metadata_verify_info(info_b[0..<info_dict.count], false, ih1[..], true, ih2[0..<20]);
+  bad_ih1 := ih1; bad_ih1[0] ^= 1;
+  bad_ih2 := ih2; bad_ih2[0] ^= 1;
+  #assert !bt_ut_metadata_verify_info(info_b[0..<info_dict.count], true, bad_ih1[..], true, ih2[..]);
+  #assert !bt_ut_metadata_verify_info(info_b[0..<info_dict.count], false, ih1[..], true, bad_ih2[..]);
+  #assert !bt_ut_metadata_verify_info(info_b[0..<info_dict.count], false, ih1[..], false, ih2[..]);
+  #assert !bt_ut_metadata_verify_info(info_b[0..<info_dict.count], true, ih1[0..<19], false, ih2[..]);
+  #assert !bt_ut_metadata_verify_info(info_b[0..<info_dict.count], false, ih1[..], true, ih2[0..<21]);
+  noncanon_info := "d4:name1:a1:ai1ee";
+  for i: 0..<noncanon_info.count { frame[i] = noncanon_info[i]; }
+  ih_nc: [20] u8;
+  #assert bt_sha1_bytes(frame[0..<noncanon_info.count], ih_nc[..]);
+  #assert !bt_ut_metadata_verify_info(frame[0..<noncanon_info.count], true, ih_nc[..], false, ih2[..]);
+
+  // 3. BEP 11 ut_pex (IPv4 + IPv6, exact compact encoder bounds, non-canonical & bad dicts):
+  a6_pex: [16] u8; a6_pex[0] = 0x20; a6_pex[15] = 0x77;
+  p_mix := [4] UdpEndpoint.[
+    udp_ep4(10, 1, 2, 3, 1),
+    udp_ep4(10, 1, 2, 4, 0),       // port=0 skipped
+    udp_ep6(a6_pex[..], 65535),
+    udp_ep6(a6_pex[..], 0)         // port=0 skipped
+  ];
+  bad_port_ep := udp_ep4(10, 1, 2, 3, 65536);
+  bad_port_ep6 := udp_ep6(a6_pex[..], 65536);
+  p_bad_ports := [2] UdpEndpoint.[bad_port_ep, bad_port_ep6];
+  #assert bt_encode_compact_peers4(p_bad_ports[..], frame[..]) == 0;
+  #assert bt_encode_compact_peers6(p_bad_ports[..], frame[..]) == 0;
+  #assert bt_encode_compact_peers4(p_mix[..], frame[0..<5]) == -1;
+  #assert bt_encode_compact_peers4(p_mix[..], frame[0..<6]) == 6;
+  #assert bt_encode_compact_peers6(p_mix[..], frame[0..<17]) == -1;
+  #assert bt_encode_compact_peers6(p_mix[..], frame[0..<18]) == 18;
+
+  p_two4 := [2] UdpEndpoint.[udp_ep4(10, 1, 2, 3, 1), udp_ep4(10, 1, 2, 5, 65535)];
+  p_two6 := [2] UdpEndpoint.[udp_ep6(a6_pex[..], 1), udp_ep6(a6_pex[..], 65535)];
+  #assert bt_encode_compact_peers4(p_two4[..], frame[0..<11]) == -1;
+  #assert bt_encode_compact_peers4(p_two4[..], frame[0..<12]) == 12;
+  #assert bt_encode_compact_peers6(p_two6[..], frame[0..<35]) == -1;
+  #assert bt_encode_compact_peers6(p_two6[..], frame[0..<36]) == 36;
+
+  #assert bt_ut_pex_encode(0, p_mix[..], p_mix[..], frame[..]) == -1;
+  frame[6] = 0xAA;
+  #assert bt_ut_pex_encode(256, p_mix[..], p_mix[..], frame[..]) == -1 && frame[6] == 0xAA;
+  #assert bt_ut_pex_encode(1, p_mix[..], p_mix[..], frame[0..<5]) == -1;
+  #assert bt_ut_pex_encode(1, p_mix[..], p_mix[..], frame[0..<6]) == -1;
+  #assert bt_ut_pex_encode(1, p_mix[..], p_mix[..], frame[..]) > 6;
+  pn := bt_ut_pex_encode(255, p_mix[..], p_mix[..], frame[..]);
+  #assert pn > 6 && bt_ut_pex_encode(255, p_mix[..], p_mix[..], frame[0..<pn - 1]) == -1;
+  #assert bt_ut_pex_encode(255, p_mix[..], p_mix[..], frame[0..<pn]) == pn;
+  // Verify added.f and added6.f are 1 byte each:
+  pex_root := bt_be_parse(frame[6..<pn], true);
+  #assert pex_root.kind == BT_BE_DICT;
+  #assert bt_be_dict_find(frame[6..<pn], 0, pn - 6, "added.f").int_val == 1;
+  #assert bt_be_dict_find(frame[6..<pn], 0, pn - 6, "added6.f").int_val == 1;
+
+  got_add: [4] UdpEndpoint;
+  got_drop: [4] UdpEndpoint;
+  pm := bt_ut_pex_decode(frame[6..<pn], got_add[..], got_drop[..]);
+  #assert pm.ok && pm.added_count == 2 && pm.dropped_count == 2;
+  #assert got_add[0].addr[0] == 10 && got_add[0].addr[1] == 1 && got_add[0].addr[2] == 2 && got_add[0].addr[3] == 3 && got_add[0].port == 1;
+  #assert got_add[1].family == CXSOCK_IPV6 && got_add[1].addr[0] == 0x20 && got_add[1].addr[15] == 0x77 && got_add[1].port == 65535;
+
+  nc_pex := "d7:dropped0:5:added0:e";
+  for i: 0..<nc_pex.count { frame[i] = nc_pex[i]; }
+  #assert bt_ut_pex_decode(frame[0..<nc_pex.count], got_add[..], got_drop[..]).ok;
+  bad_pex := [9] string.[
+    "li1ee",
+    "d5:addedi1ee", "d5:added5:abcdee",
+    "d6:added6i1ee", "d6:added65:abcdee",
+    "d7:droppedi1ee", "d7:dropped5:abcdee",
+    "d8:dropped6i1ee", "d8:dropped65:abcdee"
+  ];
+  for bpex: bad_pex {
+    for i: 0..<bpex.count { frame[i] = bpex[i]; }
+    #assert !bt_ut_pex_decode(frame[0..<bpex.count], got_add[..], got_drop[..]).ok;
+  }
+
+  // 4. BEP 52 HASHREQ / HASHES / HASHREJECT + Merkle proof verification:
+  #assert bt_hashreq_params_ok(0, 0, 2, 0) && bt_hashreq_params_ok(40, 2147483646, 2, 40) && bt_hashreq_params_ok(0, 0, 8192, 0);
+  #assert !bt_hashreq_params_ok(-1, 0, 2, 0) && !bt_hashreq_params_ok(41, 0, 2, 0);
+  #assert !bt_hashreq_params_ok(0, 0, 2, -1) && !bt_hashreq_params_ok(0, 0, 2, 41);
+  #assert !bt_hashreq_params_ok(0, 0, 1, 0) && !bt_hashreq_params_ok(0, 0, 3, 0) && !bt_hashreq_params_ok(0, 0, 16384, 0);
+  #assert !bt_hashreq_params_ok(0, -2, 2, 0) && !bt_hashreq_params_ok(0, 2147483648, 2, 0) && !bt_hashreq_params_ok(0, 1, 2, 0);
+
+  leaves: [128] u8;
+  for k: 0..<4 {
+    b1 := [1] u8.[cast(u8) (k + 1)];
+    #assert bt_sha256_bytes(b1[..], leaves[k * 32..<(k + 1) * 32]);
+  }
+  root32: [32] u8;
+  #assert bt_merkle_root_from_leaves(leaves[..], 4, 4, root32[..]);
+  uncle0: [32] u8;
+  #assert bt_merkle_fold_depth(leaves[0..<64], 2, 1, 0, uncle0[..]);
+
+  // Verify subtree at non-zero index = 2 (`index / length == 1`), uncle = fold(leaves[0], leaves[1]):
+  hashes_idx2: [96] u8;
+  for i: 0..<64 { hashes_idx2[i] = leaves[64 + i]; }
+  for i: 0..<32 { hashes_idx2[64 + i] = uncle0[i]; }
+
+  empty_h: [1] u8;
+  #assert bt_wire_encode_hash_msg(BT_MSG_HASHREQ, root32[0..<31], 0, 0, 2, 0, empty_h[0..<0], frame[..]) == -1;
+  #assert bt_wire_encode_hash_msg(BT_MSG_HASHREQ, root32[..], -1, 0, 2, 0, empty_h[0..<0], frame[..]) == -1;
+  #assert bt_wire_encode_hash_msg(BT_MSG_HASHREQ, root32[..], 0, 0, 2, 0, empty_h[..], frame[..]) == -1;
+  #assert bt_wire_encode_hash_msg(99, root32[..], 0, 0, 2, 0, empty_h[0..<0], frame[..]) == -1;
+  #assert bt_wire_encode_hash_msg(BT_MSG_HASHES, root32[..], 0, 0, 2, 0, hashes_idx2[0..<32], frame[..]) == -1;
+  #assert bt_wire_encode_hash_msg(BT_MSG_HASHES, root32[..], 0, 0, 4, 0, hashes_idx2[0..<64], frame[..]) == -1;
+  #assert bt_wire_encode_hash_msg(BT_MSG_HASHES, root32[..], 0, 0, 2, 0, hashes_idx2[0..<65], frame[..]) == -1;
+  #assert bt_wire_encode_hash_msg(BT_MSG_HASHES, root32[..], 0, 0, 2, 0, big_buf[0..<1048576], big_buf[..]) == -1;
+  #assert bt_wire_encode_hash_msg(BT_MSG_HASHREQ, root32[..], 1, 2, 2, 1, empty_h[0..<0], frame[0..<52]) == -1;
+
+  // Exact 64-byte (length=2, 0 uncles) HASHES encode + decode:
+  hs64_n := bt_wire_encode_hash_msg(BT_MSG_HASHES, uncle0[..], 0, 0, 2, 0, leaves[0..<64], frame[0..<117]);
+  #assert hs64_n == 117 && bt_wire_read_frame(frame[0..<hs64_n]).status == BT_FRAME_OK;
+
+  hrq_n := bt_wire_encode_hash_msg(BT_MSG_HASHREQ, root32[..], 1, 2, 2, 1, empty_h[0..<0], frame[0..<53]);
+  #assert hrq_n == 53;
+  f_hrq := bt_wire_read_frame(frame[0..<hrq_n]);
+  #assert f_hrq.status == BT_FRAME_OK && f_hrq.msg_id == BT_MSG_HASHREQ && f_hrq.base_layer == 1 && f_hrq.index == 2 && f_hrq.length == 2 && f_hrq.proof_layers == 1;
+
+  hrj_n := bt_wire_encode_hash_msg(BT_MSG_HASHREJECT, root32[..], 0, 0, 2, 1, empty_h[0..<0], frame[0..<53]);
+  #assert hrj_n == 53 && bt_wire_read_frame(frame[0..<hrj_n]).msg_id == BT_MSG_HASHREJECT;
+
+  hs_n := bt_wire_encode_hash_msg(BT_MSG_HASHES, root32[..], 0, 2, 2, 1, hashes_idx2[..], frame[0..<149]);
+  #assert hs_n == 149;
+  f_hs := bt_wire_read_frame(frame[0..<hs_n]);
+  #assert f_hs.status == BT_FRAME_OK && f_hs.msg_id == BT_MSG_HASHES && f_hs.index == 2;
+  #assert bt_wire_verify_hashes(f_hs.pieces_root[..], 0, 2, 2, 1, frame[f_hs.payload_start..<f_hs.payload_end], 2);
+  // Also verify zero-uncle full-tree HASHES (length=2, tree_depth_from_base=1, proof_layers=0) & max depth 39 + 1 == 40:
+  #assert bt_wire_verify_hashes(uncle0[..], 0, 0, 2, 0, leaves[0..<64], 1);
+  r39: [32] u8;
+  #assert bt_merkle_fold_depth(leaves[0..<64], 2, 1, 39, r39[..]);
+  #assert bt_wire_verify_hashes(r39[..], 39, 0, 2, 0, leaves[0..<64], 1);
+
+  // Verify refusals on bt_wire_verify_hashes & HASHREQ/HASHES wire decoding:
+  #assert !bt_wire_verify_hashes(root32[0..<31], 0, 2, 2, 1, hashes_idx2[..], 2);
+  #assert !bt_wire_verify_hashes(root32[..], -1, 2, 2, 1, hashes_idx2[..], 2);
+  #assert !bt_wire_verify_hashes(root32[..], 0, 2, 2, 1, hashes_idx2[..], 0);
+  #assert !bt_wire_verify_hashes(root32[..], 39, 2, 2, 1, hashes_idx2[..], 2);
+  #assert !bt_wire_verify_hashes(root32[..], 0, 2, 2, 0, hashes_idx2[..], 2);
+  #assert !bt_wire_verify_hashes(root32[..], 0, 2, 2, 1, hashes_idx2[0..<64], 2);
+
+  frame[f_hs.payload_start + 10] ^= 0x80;
+  #assert !bt_wire_verify_hashes(f_hs.pieces_root[..], 0, 2, 2, 1, frame[f_hs.payload_start..<f_hs.payload_end], 2);
+
+  // Malformed HASHREQ / HASHES wire frames:
+  bt_put_u32_be(frame[..], 0, 48); frame[4] = cast(u8) BT_MSG_HASHREQ;
+  #assert bt_wire_read_frame(frame[0..<52]).status == BT_FRAME_BAD;
+  bt_put_u32_be(frame[..], 0, 50); frame[4] = cast(u8) BT_MSG_HASHREQ;
+  #assert bt_wire_read_frame(frame[0..<54]).status == BT_FRAME_BAD;
+  bt_put_u32_be(frame[..], 0, 50); frame[4] = cast(u8) BT_MSG_HASHREJECT;
+  #assert bt_wire_read_frame(frame[0..<54]).status == BT_FRAME_BAD;
+  // Valid HASHREQ header with invalid params (length=1):
+  bt_put_u32_be(frame[..], 0, 49); frame[4] = cast(u8) BT_MSG_HASHREQ;
+  bt_put_u32_be(frame[..], 37, 0); bt_put_u32_be(frame[..], 41, 0); bt_put_u32_be(frame[..], 45, 1); bt_put_u32_be(frame[..], 49, 0);
+  #assert bt_wire_read_frame(frame[0..<53]).status == BT_FRAME_BAD;
+  // HASHES with rem < length * 32 or rem % 32 != 0:
+  bt_put_u32_be(frame[..], 0, 49 + 32); frame[4] = cast(u8) BT_MSG_HASHES;
+  bt_put_u32_be(frame[..], 45, 2);
+  #assert bt_wire_read_frame(frame[0..<53 + 32]).status == BT_FRAME_BAD;
+  bt_put_u32_be(frame[..], 0, 49 + 64);
+  bt_put_u32_be(frame[..], 45, 4);
+  #assert bt_wire_read_frame(frame[0..<53 + 64]).status == BT_FRAME_BAD;
+  bt_put_u32_be(frame[..], 45, 2);
+  bt_put_u32_be(frame[..], 0, 49 + 65);
+  #assert bt_wire_read_frame(frame[0..<53 + 65]).status == BT_FRAME_BAD;
+}

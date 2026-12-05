@@ -1,0 +1,502 @@
+// End-to-End BitTorrent Swarm P3 Verification & Throughput Suite (#14365):
+// 1. Multi-peer local swarm (`1` open_ro seeder + `4` .part leechers + `1` deliberate
+//    poison-block peer) over `cxnet_poll` completing multi-file hybrid v1+v2 and pure-v2
+//    transfers, convicting/banning the poison peer on its first bad piece, exercising
+//    Endgame duplicate requests + immediate wire `CANCEL`, selective multi-file range,
+//    and matching exact whole-file hardware SHA-256!
+// 2. LAN LSD (`BEP 14` multicast `239.192.152.143:6771`) peer discovery with trackers
+//    disabled completing a 128 MiB transfer at `>= 500 MB/s` loopback!
+// 3. Live WAN UDP tracker `connect` + `scrape` + `announce` (`left > 0` + clean `stopped`)
+//    against `udp://tracker.pirateface.co:6969/announce` within a bounded `8s` timeout!
+// tool.sh: tls
+// tool.sh: release
+// tool.sh: stack-gib 2
+// tool.sh: run-steps 100000000
+#import "Basic";
+#load "../../lib/sys/tool.coax";
+#load "../../lib/bittorrent/swarm_session.coax";
+
+P3_BENCH_BYTES :: 134217728;
+P3_BENCH_PLEN :: 1048576;
+P3_BENCH_PIECES :: 128;
+P3_BENCH_BPP :: 64;
+
+#test "swarm_p3_check loads all P1 + P2 + P3 BitTorrent modules cleanly" {
+  v2: [32] u8;
+  #assert bt_hex_decode_exact("70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b", v2[..], 32);
+  out: [2] [20] u8;
+  #assert bt_announce_infohashes(false, v2[0..<0], true, v2[..], out[..]) == 1;
+}
+
+p3_expect :: (ok: bool, msg: string) -> int {
+  if ok {
+    print("  ok   %\n", msg);
+    return 0;
+  }
+  print("  FAIL %\n", msg);
+  return 1;
+}
+
+p3_write_raw_file :: (path: string, data: [] u8) -> bool #effects(all) {
+  if !fs_mkdir_all(fs_dir(path)) { return false; }
+  _ = fs_remove(path);
+  part_buf: [2048] u8;
+  p := bt_append_raw(part_buf[..], 0, path);
+  p = bt_append_raw(part_buf[..], p, ".init");
+  if p < 0 { return false; }
+  tmp_p := cast(string) part_buf[0..<p];
+  _ = fs_remove(tmp_p);
+  fh := file_open_part(tmp_p);
+  if fh < 0 { return false; }
+  w := file_pwrite(fh, 0, data[0..<data.count]);
+  _ = file_close(fh);
+  if w != data.count { return false; }
+  return fs_rename(tmp_p, path);
+}
+
+p3_file_sha256_matches :: (path: string, want_len: int, want_sha32: [] const u8, scratch: [] u8) -> bool #effects(all) {
+  if scratch.count < want_len { return false; }
+  fh := file_open_ro(path);
+  if fh < 0 { return false; }
+  sz := file_size(fh);
+  nr := ifx sz == want_len then file_pread(fh, 0, scratch[0..<want_len]) else -1;
+  _ = file_close(fh);
+  if sz != want_len || nr != want_len { return false; }
+  got32: [32] u8;
+  if !sha256_fast(scratch[0..<want_len], got32[..]) { return false; }
+  return bt_bytes_eq(got32[..], want_sha32);
+}
+
+// ---- 1. Multi-Peer Swarm (1 open_ro Seeder + 4 Leechers + 1 Poison Peer + Endgame CANCEL + Selective File) ----
+
+p3_test_multipeer_poison_and_endgame :: (work_dir: string) -> int #effects(all) {
+  print("\n[1/3] Multi-peer hybrid & v2 swarm (1 open_ro seeder + 4 leechers + 1 poison peer + Endgame CANCEL)\n");
+  bad := 0;
+
+  // Build 3-file hybrid v1+v2 torrent (piece_length = 65536 = 4 * 16 KiB blocks):
+  f_model: [700000] u8;   // 11 pieces (last piece 44,640 B)
+  f_vocab: [210000] u8;   // 4 pieces  (last piece 13,392 B)
+  f_cfg: [4096] u8;       // 1 piece   (4,096 B)
+  for i: 0..<f_model.count { f_model[i] = cast,trunc(u8) (i * 31 + 17); }
+  for i: 0..<f_vocab.count { f_vocab[i] = cast,trunc(u8) (i * 13 + 91); }
+  for i: 0..<f_cfg.count   { f_cfg[i]   = cast,trunc(u8) (i * 7 + 3); }
+
+  sha_model: [32] u8;
+  sha_vocab: [32] u8;
+  sha_cfg: [32] u8;
+  _ = sha256_fast(f_model[..], sha_model[..]);
+  _ = sha256_fast(f_vocab[..], sha_vocab[..]);
+  _ = sha256_fast(f_cfg[..], sha_cfg[..]);
+
+  srcs := [3] BtBuildSource.[
+    BtBuildSource.{rel_path = "weights/model.safetensors", data = cast(string) f_model[..]},
+    BtBuildSource.{rel_path = "tokenizer/vocab.bin", data = cast(string) f_vocab[..]},
+    BtBuildSource.{rel_path = "config.json", data = cast(string) f_cfg[..]}
+  ];
+  no_tr: [1] string;
+  v1_s: [4096] u8;
+  v2_s: [4096] u8;
+  tor_hyb: [16384] u8;
+  built := bt_build_hybrid("oa-hybrid-p3", srcs[..], 65536, no_tr[0..<0], "", v1_s[..], v2_s[..], tor_hyb[..]);
+  bad += p3_expect(built.ok && built.has_v1 && built.has_v2, "built 3-file BEP 47 + BEP 52 hybrid v1+v2 .torrent");
+  if bad != 0 { return bad; }
+
+  seed_dir_b: [1024] u8;
+  seed_dir := fs_join(work_dir, "hyb_seed", seed_dir_b[..]);
+  p_buf: [1024] u8;
+  ok_seed_files := p3_write_raw_file(fs_join(seed_dir, "weights/model.safetensors", p_buf[..]), f_model[..])
+                && p3_write_raw_file(fs_join(seed_dir, "tokenizer/vocab.bin", p_buf[..]), f_vocab[..])
+                && p3_write_raw_file(fs_join(seed_dir, "config.json", p_buf[..]), f_cfg[..]);
+  bad += p3_expect(ok_seed_files, "populated seeder directory for open_ro serving");
+  if bad != 0 { return bad; }
+
+  // 6 nodes: [0] = honest open_ro seeder, [1] = deliberate poison-block peer, [2..5] = 4 leechers!
+  nodes: [6] BtSwarmNode;
+  defer {
+    for i: 0..<6 { bt_swarm_node_close(nodes[i..<i + 1]); }
+  }
+
+  n0 := [12] u8.['s', 'e', 'e', 'd', 'e', 'r', '0', '0', '0', '0', '0', '0'];
+  np := [12] u8.['p', 'o', 'i', 's', 'o', 'n', '0', '0', '0', '0', '0', '1'];
+  ok_s := bt_swarm_node_init(nodes[0..<1], tor_hyb[0..<built.torrent_len], seed_dir, true, false, n0[..], false, 0, "", -1, -1, -1);
+  ok_p := bt_swarm_node_init(nodes[1..<2], tor_hyb[0..<built.torrent_len], seed_dir, true, true,  np[..], false, 0, "", -1, -1, -1);
+  bad += p3_expect(ok_s && ok_p, "initialized 1 open_ro seeder + 1 deliberate poison-block peer");
+  if bad != 0 { return bad; }
+
+  leech_dirs: [4] [1024] u8;
+  leech_lens: [4] int;
+  names := [4] string.["hyb_l0", "hyb_l1", "hyb_l2", "hyb_l3"];
+  for li: 0..<4 {
+    ld := fs_join(work_dir, names[li], leech_dirs[li][..]);
+    leech_lens[li] = ld.count;
+    nl := [12] u8.['l', 'e', 'e', 'c', 'h', 'e', 'r', '0', '0', '0', '0', cast(u8) ('0' + li)];
+    ok_l := bt_swarm_node_init(
+      nodes[2 + li..<3 + li],
+      tor_hyb[0..<built.torrent_len],
+      ld,
+      false,
+      false,
+      nl[..],
+      false,
+      0,
+      "",
+      -1,
+      -1,
+      -1
+    );
+    if !ok_l { return bad + p3_expect(false, "initialized 4 .part leechers"); }
+  }
+
+  // First connect all 4 leechers to the poison peer so every leecher receives a poisoned piece
+  // and convicts/bans the poison peer on its VERY FIRST bad piece, then also add honest seeder + peers!
+  ep_poison := udp_ep4(127, 0, 0, 1, nodes[1].listen_port);
+  ep_seeder := udp_ep4(127, 0, 0, 1, nodes[0].listen_port);
+  for li: 0..<4 {
+    _ = bt_swarm_add_peer(nodes[2 + li..<3 + li], ep_poison);
+  }
+
+  t0 := cxsock_now_ms();
+  added_honest := false;
+  all_done := false;
+  while !all_done && cxsock_now_ms() - t0 < 10000 {
+    bt_swarm_poll_step(nodes[..], 2);
+
+    // Once all 4 leechers have caught & banned the poison peer on its first bad piece, add honest seeder + mesh!
+    if !added_honest {
+      banned_all := true;
+      for li: 0..<4 {
+        if nodes[2 + li].stats.peers_banned < 1 { banned_all = false; }
+      }
+      if banned_all {
+        added_honest = true;
+        for li: 0..<4 {
+          _ = bt_swarm_add_peer(nodes[2 + li..<3 + li], ep_seeder);
+          for lj: 0..<4 {
+            if li != lj {
+              _ = bt_swarm_add_peer(nodes[2 + li..<3 + li], udp_ep4(127, 0, 0, 1, nodes[2 + lj].listen_port));
+            }
+          }
+        }
+      }
+    }
+
+    done_cnt := 0;
+    for li: 0..<4 {
+      if nodes[2 + li].complete { done_cnt += 1; }
+    }
+    all_done = done_cnt == 4;
+  }
+
+  bad += p3_expect(all_done, "all 4 leechers completed 3-file hybrid v1+v2 transfer over cxnet_poll");
+  first_piece_convictions := true;
+  for li: 0..<4 {
+    if nodes[2 + li].stats.corrupt_pieces_caught != 1 || nodes[2 + li].stats.peers_banned != 1 {
+      first_piece_convictions = false;
+    }
+  }
+  bad += p3_expect(
+    first_piece_convictions,
+    "all 4 leechers convicted & banned poison peer on its VERY FIRST bad piece (corrupt=1, banned=1)"
+  );
+
+  // Verify exact whole-file SHA-256 across all 4 leechers * 3 files (12 files total):
+  verify_scratch: [750000] u8;
+  all_sha_ok := true;
+  for li: 0..<4 {
+    ld := cast(string) leech_dirs[li][0..<leech_lens[li]];
+    if !p3_file_sha256_matches(fs_join(ld, "weights/model.safetensors", p_buf[..]), f_model.count, sha_model[..], verify_scratch[..]) { all_sha_ok = false; }
+    if !p3_file_sha256_matches(fs_join(ld, "tokenizer/vocab.bin", p_buf[..]), f_vocab.count, sha_vocab[..], verify_scratch[..]) { all_sha_ok = false; }
+    if !p3_file_sha256_matches(fs_join(ld, "config.json", p_buf[..]), f_cfg.count, sha_cfg[..], verify_scratch[..]) { all_sha_ok = false; }
+  }
+  bad += p3_expect(all_sha_ok, "exact whole-file hardware SHA-256 verified on all 12 downloaded hybrid files");
+
+  for i: 0..<6 { bt_swarm_node_close(nodes[i..<i + 1]); }
+
+  // Part 1b: Pure BEP 52 v2 Swarm + Endgame duplicate requests & immediate CANCEL + Selective File Range!
+  v2_payload: [524288] u8; // 512 KiB = 8 pieces of 65536 B = 32 blocks (triggers Endgame <= 32 blocks!)
+  for i: 0..<v2_payload.count { v2_payload[i] = cast,trunc(u8) (i * 29 + 5); }
+  sha_v2: [32] u8;
+  _ = sha256_fast(v2_payload[..], sha_v2[..]);
+
+  layer_v2: [512] u8;
+  tor_v2: [4096] u8;
+  b_v2 := bt_build_pure_v2_single("pure_v2.bin", cast(string) v2_payload[..], 65536, no_tr[0..<0], "", layer_v2[..], tor_v2[..]);
+  bad += p3_expect(b_v2.ok && !b_v2.has_v1 && b_v2.has_v2, "built 8-piece (32-block) pure BEP 52 v2 .torrent");
+
+  v2_seed_dir := fs_join(work_dir, "v2_seed", seed_dir_b[..]);
+  _ = p3_write_raw_file(fs_join(v2_seed_dir, "pure_v2.bin", p_buf[..]), v2_payload[..]);
+
+  // [0] = slow rate-capped seeder (upload token bucket = 16384 B/s), [1] = fast seeder, [2..5] = 4 leechers
+  eg_nodes: [6] BtSwarmNode;
+  defer {
+    for i: 0..<6 { bt_swarm_node_close(eg_nodes[i..<i + 1]); }
+  }
+  ns_slow := [12] u8.['s', 'l', 'o', 'w', 's', 'e', 'e', 'd', '0', '0', '0', '0'];
+  ns_fast := [12] u8.['f', 'a', 's', 't', 's', 'e', 'e', 'd', '0', '0', '0', '1'];
+  _ = bt_swarm_node_init(eg_nodes[0..<1], tor_v2[0..<b_v2.torrent_len], v2_seed_dir, true, false, ns_slow[..], false, 0, "", 16384, -1, -1);
+  // Drain initial burst on slow seeder so it holds incoming Endgame tail requests in its queue while fast seeder races ahead!
+  _ = bt_bucket_consume(eg_nodes[0].upload_bucket[..], 32768, cxsock_now_ms());
+  _ = bt_swarm_node_init(eg_nodes[1..<2], tor_v2[0..<b_v2.torrent_len], v2_seed_dir, true, false, ns_fast[..], false, 0, "", -1, -1, -1);
+
+  eg_names := [4] string.["v2_l0", "v2_l1", "v2_l2", "v2_l3"];
+  for li: 0..<4 {
+    ld := fs_join(work_dir, eg_names[li], leech_dirs[li][..]);
+    leech_lens[li] = ld.count;
+    nl := [12] u8.['v', '2', 'l', 'e', 'e', 'c', 'h', '0', '0', '0', '0', cast(u8) ('0' + li)];
+    _ = bt_swarm_node_init(eg_nodes[2 + li..<3 + li], tor_v2[0..<b_v2.torrent_len], ld, false, false, nl[..], false, 0, "", -1, -1, -1);
+    _ = bt_swarm_add_peer(eg_nodes[2 + li..<3 + li], udp_ep4(127, 0, 0, 1, eg_nodes[0].listen_port));
+  }
+
+  // Let leechers handshake + queue initial pipeline on slow seeder, then unleash fast seeder in Endgame!
+  t_eg := cxsock_now_ms();
+  unleashed_fast := false;
+  eg_done := false;
+  while !eg_done && cxsock_now_ms() - t_eg < 10000 {
+    bt_swarm_poll_step(eg_nodes[..], 2);
+    if !unleashed_fast && eg_nodes[0].conns[0].peer_req_count > 0 && eg_nodes[0].conns[3].peer_req_count > 0 {
+      unleashed_fast = true;
+      for li: 0..<4 {
+        _ = bt_swarm_add_peer(eg_nodes[2 + li..<3 + li], udp_ep4(127, 0, 0, 1, eg_nodes[1].listen_port));
+      }
+    }
+    dc := 0;
+    for li: 0..<4 {
+      if eg_nodes[2 + li].complete { dc += 1; }
+    }
+    eg_done = dc == 4;
+  }
+  // Drain any queued CANCEL frames on slow seeder's loopback receive socket:
+  bt_swarm_poll_step(eg_nodes[..], 5);
+
+  cancels_sent_total := 0;
+  dups_sent_total := 0;
+  v2_sha_ok := true;
+  for li: 0..<4 {
+    cancels_sent_total += eg_nodes[2 + li].stats.cancels_sent;
+    dups_sent_total += eg_nodes[2 + li].stats.endgame_duplicates_sent;
+    ld := cast(string) leech_dirs[li][0..<leech_lens[li]];
+    if !p3_file_sha256_matches(fs_join(ld, "pure_v2.bin", p_buf[..]), v2_payload.count, sha_v2[..], verify_scratch[..]) {
+      v2_sha_ok = false;
+    }
+  }
+  print("  info Endgame duplicates=% cancels_sent=% slow_seeder_cancels_rx=%\n",
+        dups_sent_total, cancels_sent_total, eg_nodes[0].stats.cancels_received);
+  bad += p3_expect(eg_done && v2_sha_ok, "pure BEP 52 v2 multi-leecher transfer completed with exact SHA-256");
+  bad += p3_expect(
+    dups_sent_total >= 4 && cancels_sent_total >= 4 && eg_nodes[0].stats.cancels_received >= 4,
+    "Endgame mode issued duplicate block requests and emitted wire CANCEL on block arrival"
+  );
+
+  // Selective multi-file download check (fetch ONLY tokenizer/vocab.bin from 3-file hybrid torrent):
+  sel_nodes: [2] BtSwarmNode;
+  defer {
+    bt_swarm_node_close(sel_nodes[0..<1]);
+    bt_swarm_node_close(sel_nodes[1..<2]);
+  }
+  hyb_seed_b: [1024] u8;
+  hyb_seed_dir := fs_join(work_dir, "hyb_seed", hyb_seed_b[..]);
+  _ = bt_swarm_node_init(sel_nodes[0..<1], tor_hyb[0..<built.torrent_len], hyb_seed_dir, true, false, n0[..], false, 0, "", -1, -1, -1);
+  // Find tokenizer/vocab.bin file index in sorted hybrid file tree:
+  vocab_fidx := -1;
+  for fi: 0..<sel_nodes[0].meta.file_count {
+    if bt_swarm_file_rel_path(sel_nodes[0..<1], fi) == "tokenizer/vocab.bin" {
+      vocab_fidx = fi;
+    }
+  }
+  sel_dir := fs_join(work_dir, "hyb_selective", leech_dirs[0][..]);
+  nsel := [12] u8.['s', 'e', 'l', 'e', 'c', 't', 'i', 'v', 'e', '0', '0', '1'];
+  vsp := sel_nodes[0].file_spans[vocab_fidx];
+  _ = bt_swarm_node_init(sel_nodes[1..<2], tor_hyb[0..<built.torrent_len], sel_dir, false, false, nsel[..], false, 0, "", -1, vsp.first_piece, vsp.end_piece);
+  _ = bt_swarm_add_peer(sel_nodes[1..<2], udp_ep4(127, 0, 0, 1, sel_nodes[0].listen_port));
+  t_sel := cxsock_now_ms();
+  while !sel_nodes[1].complete && cxsock_now_ms() - t_sel < 5000 {
+    bt_swarm_poll_step(sel_nodes[..], 2);
+  }
+  sel_ok := sel_nodes[1].complete
+         && sel_nodes[1].stats.pieces_verified == (vsp.end_piece - vsp.first_piece)
+         && p3_file_sha256_matches(fs_join(sel_dir, "tokenizer/vocab.bin", p_buf[..]), f_vocab.count, sha_vocab[..], verify_scratch[..])
+         && !fs_exists(fs_join(sel_dir, "weights/model.safetensors", seed_dir_b[..]));
+  bad += p3_expect(sel_ok, "selective file range [first_piece..<end_piece] fetched only tokenizer/vocab.bin");
+
+  return bad;
+}
+
+// ---- 2. LAN LSD (BEP 14 Multicast) Discovery + >= 500 MB/s Loopback Benchmark ----
+
+p3_test_lsd_discovery_and_500mbs :: (work_dir: string) -> int #effects(all) {
+  print("\n[2/3] BEP 14 LAN LSD multicast discovery (trackers disabled) + >= 500 MB/s loopback benchmark\n");
+  bad := 0;
+
+  // 128 MiB payload (`134,217,728` B = 256 pieces of 512 KiB = 8,192 blocks of 16 KiB):
+  payload: [P3_BENCH_BYTES] u8;
+  for i: 0..<P3_BENCH_BYTES {
+    payload[i] = cast,trunc(u8) (i * 17 + (i >> 14));
+  }
+  want_sha32: [32] u8;
+  _ = sha256_fast(payload[..], want_sha32[..]);
+
+  // Build canonical 256-piece BEP 52 .torrent using hardware sha256_blocks_16k + merkle.coax:
+  leaves: [P3_BENCH_BPP * 32] u8;
+  piece_layer: [P3_BENCH_PIECES * 32] u8;
+  for p: 0..<P3_BENCH_PIECES {
+    poff := p * P3_BENCH_PLEN;
+    _ = sha256_blocks_16k(payload[poff..<poff + P3_BENCH_PLEN], leaves[..]);
+    _ = bt_merkle_fold_depth(leaves[..], P3_BENCH_BPP, 6, 0, piece_layer[p * 32..<(p + 1) * 32]);
+  }
+  pieces_root: [32] u8;
+  _ = bt_merkle_file_root_from_pieces(piece_layer[..], P3_BENCH_PIECES, P3_BENCH_BPP, pieces_root[..]);
+
+  no_tr: [1] string;
+  tor_bench: [16384] u8;
+  built := bt_build_pure_v2_single_from_hashes(
+    "bench_128m.safetensors",
+    P3_BENCH_BYTES,
+    pieces_root[..],
+    piece_layer[..],
+    P3_BENCH_PLEN,
+    no_tr[0..<0],
+    "",
+    tor_bench[..]
+  );
+  bad += p3_expect(built.ok && built.has_v2, "built 128 MiB (128-piece) pure-v2 .torrent with zero trackers");
+  if bad != 0 { return bad; }
+
+  dir_a_b: [1024] u8;
+  dir_b_b: [1024] u8;
+  file_p_b: [1024] u8;
+  seed_dir := fs_join(work_dir, "lsd_seed", dir_a_b[..]);
+  leech_dir := fs_join(work_dir, "lsd_leech", dir_b_b[..]);
+  seed_file := fs_join(seed_dir, "bench_128m.safetensors", file_p_b[..]);
+  bad += p3_expect(p3_write_raw_file(seed_file, payload[..]), "wrote 128 MiB seed payload to disk");
+  if bad != 0 { return bad; }
+
+  nodes: [2] BtSwarmNode;
+  defer {
+    bt_swarm_node_close(nodes[0..<1]);
+    bt_swarm_node_close(nodes[1..<2]);
+  }
+
+  ns := [12] u8.['l', 's', 'd', 's', 'e', 'e', 'd', '0', '0', '0', '0', '1'];
+  nl := [12] u8.['l', 's', 'd', 'l', 'e', 'e', 'c', 'h', '0', '0', '0', '2'];
+  // Bind BEP 14 multicast 239.192.152.143:6771 on both nodes (falling back to ephemeral multicast port only if 6771 is held non-reusably):
+  lsd_port := UDP_LSD_PORT;
+  ok_s := bt_swarm_node_init(nodes[0..<1], tor_bench[0..<built.torrent_len], seed_dir, true, false, ns[..], true, lsd_port, "oa_cookie_seeder", -1, -1, -1);
+  if !ok_s {
+    probe := cxudp2_bind(CXSOCK_IPV4, 0, 1);
+    lsd_port = cxudp2_port(probe);
+    _ = cxudp2_close(probe);
+    ok_s = bt_swarm_node_init(nodes[0..<1], tor_bench[0..<built.torrent_len], seed_dir, true, false, ns[..], true, lsd_port, "oa_cookie_seeder", -1, -1, -1);
+  }
+  ok_l := bt_swarm_node_init(nodes[1..<2], tor_bench[0..<built.torrent_len], leech_dir, false, false, nl[..], true, lsd_port, "oa_cookie_leecher", -1, -1, -1);
+  bad += p3_expect(ok_s && ok_l, "bound BEP 14 LSD multicast sockets (239.192.152.143) with distinct cookies");
+  if bad != 0 { return bad; }
+
+  // Zero trackers and zero manual peer injection: discovery MUST happen via BEP 14 multicast!
+  t0 := cxsock_now_ms();
+  while !nodes[1].complete && cxsock_now_ms() - t0 < 15000 {
+    bt_swarm_poll_step(nodes[..], 1);
+  }
+  elapsed_ms := cxsock_now_ms() - t0;
+  if elapsed_ms < 1 { elapsed_ms = 1; }
+
+  mb_per_s := (P3_BENCH_BYTES / 1000) / elapsed_ms;       // decimal MB/s (10^6 B/s)
+  mib_per_s := (P3_BENCH_BYTES * 1000) / (elapsed_ms * 1048576); // binary MiB/s
+  print("  info BEP 14 LSD 128 MiB transfer: % ms -> % MB/s (% MiB/s), lsd_peers=% pieces=%\n",
+        elapsed_ms, mb_per_s, mib_per_s, nodes[1].stats.lsd_peers_discovered, nodes[1].stats.pieces_verified);
+
+  bad += p3_expect(
+    nodes[1].complete && nodes[1].stats.lsd_peers_discovered >= 1 && nodes[0].stats.lsd_announces_sent == 1 && nodes[1].stats.lsd_announces_sent == 1,
+    "discovered seeder purely via BEP 14 LSD multicast and honored 60s announce rate limit"
+  );
+  bad += p3_expect(mb_per_s >= 500, "LAN LSD loopback transfer sustained >= 500 MB/s (including SHA-256 + Merkle + pwrite + fsync)");
+
+  out_file := fs_join(leech_dir, "bench_128m.safetensors", file_p_b[..]);
+  // Reuse payload array as readback buffer after overwriting first byte to prove real file read!
+  payload[0] ^= 0xFF;
+  bad += p3_expect(
+    p3_file_sha256_matches(out_file, P3_BENCH_BYTES, want_sha32[..], payload[..]),
+    "128 MiB LSD-downloaded file matches exact whole-file SHA-256"
+  );
+  return bad;
+}
+
+// ---- 3. Live WAN UDP Tracker Announce & Scrape against udp://tracker.pirateface.co:6969/announce ----
+
+p3_test_live_pirateface_udp_tracker :: () -> int #effects(all) {
+  print("\n[3/3] Live WAN UDP tracker scrape + announce + stopped against udp://tracker.pirateface.co:6969/announce\n");
+  bad := 0;
+  url := "udp://tracker.pirateface.co:6969/announce";
+
+  // Live PirateFace `mtp.safetensors` btmh truncated-20-byte infohash:
+  // Full v2: 70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b
+  // Truncated 20B: 70d5f2014a192ce27f0a266f096401748d5407f8
+  v2_full: [32] u8;
+  _ = bt_hex_decode_exact("70d5f2014a192ce27f0a266f096401748d5407f856d2868e55dccaec59aa551b", v2_full[..], 32);
+  targets: [2] [20] u8;
+  nh := bt_announce_infohashes(false, v2_full[0..<0], true, v2_full[..], targets[..]);
+  bad += p3_expect(nh == 1, "truncated mtp.safetensors btmh to 20-byte BEP 52 announce infohash");
+
+  // 1. Live BEP 15 Scrape (bounded 8s timeout):
+  sentries: [1] BtScrapeEntry;
+  sr := bt_udp_tracker_scrape_live(url, targets[0..<1], 8000, sentries[..]);
+  if sr.ok {
+    print("  info scrape mtp.safetensors: seeders=% completed=% leechers=%\n",
+          sentries[0].seeders, sentries[0].completed, sentries[0].leechers);
+  }
+  bad += p3_expect(sr.ok && sr.count == 1 && sentries[0].seeders >= 0, "live BEP 15 UDP scrape succeeded against tracker.pirateface.co:6969");
+
+  // 2. Live BEP 15 Announce (`left = 635801416 > 0`, `event = started`, bounded 8s timeout):
+  nonce := [12] u8.['p', '3', 'c', 'h', 'e', 'c', 'k', '0', '0', '0', '0', '1'];
+  req: BtUdpAnnounceReq;
+  req.info_hash = targets[0];
+  _ = bt_make_peer_id(nonce[..], req.peer_id[..]);
+  req.downloaded = 0;
+  req.left = 635801416;
+  req.uploaded = 0;
+  req.event = BT_TRACKER_EVENT_STARTED;
+  req.key = 0x51A7EFAC;
+  req.num_want = 80;
+  req.port = 6881;
+
+  peers: [64] UdpEndpoint;
+  ar := bt_udp_tracker_announce_live(url, req, 8000, peers[..]);
+  if ar.ok {
+    print("  info announce (started, left=635801416): interval=%s seeders=% leechers=% peers=%\n",
+          ar.interval_s, ar.seeders, ar.leechers, ar.peer_count);
+  }
+  bad += p3_expect(
+    ar.ok && ar.interval_s >= BT_UDP_MIN_ANNOUNCE_S,
+    "live BEP 15 UDP announce (started, left > 0) succeeded with interval >= 60s"
+  );
+
+  // 3. Clean `stopped` announce (`num_want = 0`, `left = 635801416`) so zero ghost leecher remains on tracker:
+  req_stop := req;
+  req_stop.event = BT_TRACKER_EVENT_STOPPED;
+  req_stop.num_want = 0;
+  ar_stop := bt_udp_tracker_announce_live(url, req_stop, 8000, peers[..]);
+  bad += p3_expect(ar_stop.ok, "live BEP 15 UDP announce (stopped) cleaned up session cleanly");
+
+  return bad;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  tmp_buf: [1024] u8;
+  work_dir := fs_temp("coax-swarm-p3-", tmp_buf[..]);
+  if work_dir == "" {
+    print("FAIL: could not allocate temporary work directory\n");
+    return 1;
+  }
+  defer { _ = fs_remove(work_dir); }
+
+  failures := 0;
+  failures += p3_test_multipeer_poison_and_endgame(work_dir);
+  failures += p3_test_lsd_discovery_and_500mbs(work_dir);
+  failures += p3_test_live_pirateface_udp_tracker();
+
+  if failures == 0 {
+    print("\nALL SWARM P3 CHECKS PASSED (0 failures)\n");
+    return 0;
+  }
+  print("\nSWARM P3 FAILED (% failure(s))\n", failures);
+  return 1;
+}
