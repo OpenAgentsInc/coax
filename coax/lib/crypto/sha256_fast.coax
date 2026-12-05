@@ -1,0 +1,39 @@
+// Hardware-accelerated one-shot and BEP 52 16 KiB block-batch SHA-256
+// (coax/platform/sha256-fast.c: Apple CommonCrypto / ARMv8 FEAT_SHA256 /
+// x86_64 SHA-NI with runtime detection and scalar fallback).
+// Differentially verified against #authority sha256-kernel.coax.
+SHA256_FAST_BLOCK_16K :: 16384;
+SHA256_FAST_DIGEST_BYTES :: 32;
+
+cxsha256_fast :: (data: [] u8, out32: [] u8) -> int #foreign #effects(all);
+cxsha256_blocks_16k :: (data: [] u8, out_hashes: [] u8) -> int #foreign #effects(all);
+
+sha256_fast_blocks_count :: (byte_len: int) -> int {
+  if byte_len < 0 { return -1; }
+  if byte_len == 0 { return 0; }
+  return (byte_len - 1) / SHA256_FAST_BLOCK_16K + 1;
+}
+
+sha256_fast :: (data: [] u8, out32: [] u8) -> bool #effects(all) {
+  if out32.count < SHA256_FAST_DIGEST_BYTES { return false; }
+  return cxsha256_fast(data, out32[0..<SHA256_FAST_DIGEST_BYTES]) == 0;
+}
+
+sha256_blocks_16k :: (data: [] u8, out_hashes: [] u8) -> int #effects(all) {
+  need := sha256_fast_blocks_count(data.count);
+  if need < 0 || out_hashes.count / SHA256_FAST_DIGEST_BYTES < need { return -1; }
+  if need == 0 { return 0; }
+  return cxsha256_blocks_16k(data, out_hashes);
+}
+
+#test "sha256_fast_blocks_count computes exact BEP 52 16 KiB leaf counts" {
+  #assert sha256_fast_blocks_count(-1) == -1;
+  #assert sha256_fast_blocks_count(0) == 0;
+  #assert sha256_fast_blocks_count(1) == 1;
+  #assert sha256_fast_blocks_count(16383) == 1;
+  #assert sha256_fast_blocks_count(16384) == 1;
+  #assert sha256_fast_blocks_count(16385) == 2;
+  #assert sha256_fast_blocks_count(32768) == 2;
+  #assert sha256_fast_blocks_count(32769) == 3;
+  #assert sha256_fast_blocks_count(64424509440) == 3932160;
+}

@@ -21,8 +21,21 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <net/if.h>
+#include <limits.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+
+#ifndef IPV6_JOIN_GROUP
+#define IPV6_JOIN_GROUP IPV6_ADD_MEMBERSHIP
+#endif
+
+static int cxsock_span_ok(const void *data, int64_t count, size_t width) {
+  if (count < 0 || (uint64_t)count > SIZE_MAX / width) return 0;
+  size_t bytes = (size_t)count * width;
+  if (bytes == 0) return 1;
+  return data != NULL && (uintptr_t)data <= UINTPTR_MAX - (bytes - 1);
+}
 
 typedef struct {
   int fd;                 /* -1 when the slot is free */
@@ -31,6 +44,7 @@ typedef struct {
   int64_t out_count;
   unsigned char *out;     /* CXSOCK_MAX_OUT bytes, allocated on connect */
   int port;               /* a listener's bound port; 0 for a connection */
+  int connecting;         /* 1 while non-blocking connect handshake is pending */
   char peer_ip[64];
   int64_t peer_len;
 } cxsock_slot;
@@ -167,7 +181,7 @@ static int64_t cxsock_take(int fd, int port) {
   cxsock_slot *s = &cxsock_slots[slot];
   if (port == 0 && s->out == NULL) s->out = (unsigned char *)malloc(CXSOCK_MAX_OUT);
   if (port == 0 && s->out == NULL) { pthread_mutex_unlock(&cxsock_mu); close(fd); return CXSOCK_ERROR; }
-  s->fd = fd; s->in_count = 0; s->out_count = 0; s->port = port; s->peer_len = 0; s->peer_ip[0] = 0;
+  s->fd = fd; s->in_count = 0; s->out_count = 0; s->port = port; s->connecting = 0; s->peer_len = 0; s->peer_ip[0] = 0;
   pthread_mutex_unlock(&cxsock_mu);
   return slot;
 }
@@ -360,7 +374,7 @@ int64_t cxsock_close(int64_t h) {
   if (s == NULL) return CXSOCK_ERROR;
   pthread_mutex_lock(&cxsock_mu);
   int fd = s->fd;
-  s->fd = -1; s->in_count = 0; s->out_count = 0; s->port = 0;
+  s->fd = -1; s->in_count = 0; s->out_count = 0; s->port = 0; s->connecting = 0;
   pthread_mutex_unlock(&cxsock_mu);
   if (fd >= 0) close(fd);
   return 0;
@@ -446,4 +460,557 @@ int64_t cxudp_close(int64_t h) {
   close(s->fd);
   pthread_mutex_lock(&cxsock_mu); s->used = 0; s->fd = -1; pthread_mutex_unlock(&cxsock_mu);
   return 0;
+}
+
+/* Dual-stack WAN & multicast UDP (cxudp2_*) + multi-FD slice TCP/UDP. */
+typedef struct {
+  int used;
+  int fd;
+  int family;
+  int port;
+} cxudp2_slot;
+
+static cxudp2_slot cxudp2_slots[CXUDP2_MAX];
+
+static cxudp2_slot *cxudp2_get(int64_t h) {
+  cxsock_init();
+  if (h < 0 || h >= CXUDP2_MAX) return NULL;
+  pthread_mutex_lock(&cxsock_mu);
+  cxudp2_slot *s = (cxudp2_slots[h].used && cxudp2_slots[h].fd >= 0) ? &cxudp2_slots[h] : NULL;
+  pthread_mutex_unlock(&cxsock_mu);
+  return s;
+}
+
+int64_t cxudp2_bind(int64_t family, int64_t port, int64_t reuse) {
+  cxsock_init();
+  if ((family != 4 && family != 6) || port < 0 || port > 65535) return CXSOCK_ERROR;
+  pthread_mutex_lock(&cxsock_mu);
+  int h = -1;
+  for (int i = 0; i < CXUDP2_MAX; i++) {
+    if (!cxudp2_slots[i].used) { h = i; cxudp2_slots[i].used = 1; cxudp2_slots[i].fd = -1; break; }
+  }
+  pthread_mutex_unlock(&cxsock_mu);
+  if (h < 0) return CXSOCK_FULL;
+
+  int af = (family == 4) ? AF_INET : AF_INET6;
+  int fd = socket(af, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    pthread_mutex_lock(&cxsock_mu); cxudp2_slots[h].used = 0; pthread_mutex_unlock(&cxsock_mu);
+    return CXSOCK_ERROR;
+  }
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    close(fd);
+    pthread_mutex_lock(&cxsock_mu); cxudp2_slots[h].used = 0; pthread_mutex_unlock(&cxsock_mu);
+    return CXSOCK_ERROR;
+  }
+  if (family == 6) {
+    int v6only = 1;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof v6only);
+  }
+  if (reuse != 0) {
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+#endif
+  }
+  int big = 4 << 20;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+
+  int bound_port = 0;
+  if (family == 4) {
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+      close(fd);
+      pthread_mutex_lock(&cxsock_mu); cxudp2_slots[h].used = 0; pthread_mutex_unlock(&cxsock_mu);
+      return CXSOCK_REFUSED;
+    }
+    socklen_t alen = sizeof a;
+    if (getsockname(fd, (struct sockaddr *)&a, &alen) != 0) {
+      close(fd);
+      pthread_mutex_lock(&cxsock_mu); cxudp2_slots[h].used = 0; pthread_mutex_unlock(&cxsock_mu);
+      return CXSOCK_ERROR;
+    }
+    bound_port = ntohs(a.sin_port);
+  } else {
+    struct sockaddr_in6 a6;
+    memset(&a6, 0, sizeof a6);
+    a6.sin6_family = AF_INET6;
+    a6.sin6_port = htons((uint16_t)port);
+    a6.sin6_addr = in6addr_any;
+    if (bind(fd, (struct sockaddr *)&a6, sizeof a6) != 0) {
+      close(fd);
+      pthread_mutex_lock(&cxsock_mu); cxudp2_slots[h].used = 0; pthread_mutex_unlock(&cxsock_mu);
+      return CXSOCK_REFUSED;
+    }
+    socklen_t alen = sizeof a6;
+    if (getsockname(fd, (struct sockaddr *)&a6, &alen) != 0) {
+      close(fd);
+      pthread_mutex_lock(&cxsock_mu); cxudp2_slots[h].used = 0; pthread_mutex_unlock(&cxsock_mu);
+      return CXSOCK_ERROR;
+    }
+    bound_port = ntohs(a6.sin6_port);
+  }
+
+  pthread_mutex_lock(&cxsock_mu);
+  cxudp2_slots[h].fd = fd;
+  cxudp2_slots[h].family = (int)family;
+  cxudp2_slots[h].port = bound_port;
+  pthread_mutex_unlock(&cxsock_mu);
+  return h;
+}
+
+int64_t cxudp2_port(int64_t h) {
+  cxudp2_slot *s = cxudp2_get(h);
+  return s == NULL ? CXSOCK_ERROR : s->port;
+}
+
+int64_t cxudp2_join_mcast4(int64_t h, coax_v_u8 group4, int64_t loop_back) {
+  cxudp2_slot *s = cxudp2_get(h);
+  if (s == NULL || s->family != 4 || !cxsock_span_ok(group4.data, group4.count, 1) || group4.count != 4) return CXSOCK_ERROR;
+  if ((group4.data[0] & 0xF0u) != 0xE0u) return CXSOCK_ERROR;
+  unsigned char loop = loop_back ? 1u : 0u;
+  setsockopt(s->fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
+  unsigned char ttl = 1u;
+  setsockopt(s->fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
+  struct ip_mreq mreq;
+  memset(&mreq, 0, sizeof mreq);
+  memcpy(&mreq.imr_multiaddr, group4.data, 4);
+  mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+  if (setsockopt(s->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof mreq) != 0) {
+    if (!loop_back) return CXSOCK_ERROR;
+    mreq.imr_interface.s_addr = htonl(INADDR_LOOPBACK);
+    if (setsockopt(s->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof mreq) != 0) return CXSOCK_ERROR;
+    struct in_addr lo_if;
+    lo_if.s_addr = htonl(INADDR_LOOPBACK);
+    setsockopt(s->fd, IPPROTO_IP, IP_MULTICAST_IF, &lo_if, sizeof lo_if);
+  }
+  return 0;
+}
+
+int64_t cxudp2_join_mcast6(int64_t h, coax_v_u8 group16, int64_t loop_back) {
+  cxudp2_slot *s = cxudp2_get(h);
+  if (s == NULL || s->family != 6 || !cxsock_span_ok(group16.data, group16.count, 1) || group16.count != 16) return CXSOCK_ERROR;
+  if (group16.data[0] != 0xFFu) return CXSOCK_ERROR;
+  unsigned int loop = loop_back ? 1u : 0u;
+  setsockopt(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof loop);
+  unsigned int hops = 1u;
+  setsockopt(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof hops);
+  struct ipv6_mreq mreq;
+  memset(&mreq, 0, sizeof mreq);
+  memcpy(&mreq.ipv6mr_multiaddr, group16.data, 16);
+  mreq.ipv6mr_interface = 0;
+  /* Link/interface-local groups (ff01::, ff02::) require an explicit interface on BSD/macOS. */
+  int scope = group16.data[1] & 0x0Fu;
+  int joined = 0;
+  if (scope > 2 && setsockopt(s->fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq, sizeof mreq) == 0) {
+    joined = 1;
+  }
+  if (!joined) {
+    const char *ifnames[4];
+    if (loop_back) {
+      ifnames[0] = "lo0"; ifnames[1] = "lo"; ifnames[2] = "en0"; ifnames[3] = "eth0";
+    } else {
+      ifnames[0] = "en0"; ifnames[1] = "eth0"; ifnames[2] = "lo0"; ifnames[3] = "lo";
+    }
+    for (int i = 0; i < 4; i++) {
+      unsigned int idx = if_nametoindex(ifnames[i]);
+      if (idx == 0) continue;
+      mreq.ipv6mr_interface = idx;
+      if (setsockopt(s->fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq, sizeof mreq) == 0) {
+        setsockopt(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &idx, sizeof idx);
+        joined = 1;
+        break;
+      }
+    }
+  }
+  return joined ? 0 : CXSOCK_ERROR;
+}
+
+int64_t cxudp2_sendto(int64_t h, int64_t family, coax_v_u8 addr16, int64_t port, coax_v_u8 payload) {
+  cxudp2_slot *s = cxudp2_get(h);
+  if (s == NULL || s->family != family || port < 1 || port > 65535) return CXSOCK_ERROR;
+  if (!cxsock_span_ok(addr16.data, addr16.count, 1) || !cxsock_span_ok(payload.data, payload.count, 1)) return CXSOCK_ERROR;
+  if (payload.count > CXUDP_MAX_BYTES) return CXSOCK_ERROR;
+  static const uint8_t empty_byte = 0;
+  const void *buf = payload.count > 0 ? (const void *)payload.data : (const void *)&empty_byte;
+  ssize_t r;
+  if (family == 4) {
+    if (addr16.count < 4) return CXSOCK_ERROR;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    memcpy(&a.sin_addr, addr16.data, 4);
+    do {
+      r = sendto(s->fd, buf, (size_t)payload.count, 0, (struct sockaddr *)&a, sizeof a);
+    } while (r < 0 && errno == EINTR);
+  } else if (family == 6) {
+    if (addr16.count < 16) return CXSOCK_ERROR;
+    struct sockaddr_in6 a6;
+    memset(&a6, 0, sizeof a6);
+    a6.sin6_family = AF_INET6;
+    a6.sin6_port = htons((uint16_t)port);
+    memcpy(&a6.sin6_addr, addr16.data, 16);
+    do {
+      r = sendto(s->fd, buf, (size_t)payload.count, 0, (struct sockaddr *)&a6, sizeof a6);
+    } while (r < 0 && errno == EINTR);
+  } else {
+    return CXSOCK_ERROR;
+  }
+  if (r < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? CXSOCK_TIMEOUT : CXSOCK_ERROR;
+  return (int64_t)r;
+}
+
+int64_t cxudp2_recvfrom(int64_t h, coax_v_u8 addr16_out, coax_v_s64 meta_out, coax_v_u8 payload_out) {
+  cxudp2_slot *s = cxudp2_get(h);
+  if (s == NULL) return CXSOCK_ERROR;
+  if (!cxsock_span_ok(addr16_out.data, addr16_out.count, 1) || addr16_out.count < 16) return CXSOCK_ERROR;
+  if (!cxsock_span_ok(meta_out.data, meta_out.count, sizeof(int64_t)) || meta_out.count < 2) return CXSOCK_ERROR;
+  if (!cxsock_span_ok(payload_out.data, payload_out.count, 1)) return CXSOCK_ERROR;
+  uint8_t scratch = 0;
+  void *buf = payload_out.count > 0 ? (void *)payload_out.data : (void *)&scratch;
+  size_t cap = payload_out.count > CXUDP_MAX_BYTES ? (size_t)CXUDP_MAX_BYTES : (size_t)payload_out.count;
+  struct sockaddr_storage sa;
+  socklen_t salen = sizeof sa;
+  ssize_t r;
+  do {
+    salen = sizeof sa;
+    r = recvfrom(s->fd, buf, cap, 0, (struct sockaddr *)&sa, &salen);
+  } while (r < 0 && errno == EINTR);
+  if (r < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? CXSOCK_TIMEOUT : CXSOCK_ERROR;
+  memset(addr16_out.data, 0, 16);
+  if (sa.ss_family == AF_INET) {
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)&sa;
+    memcpy(addr16_out.data, &sin->sin_addr, 4);
+    meta_out.data[0] = 4;
+    meta_out.data[1] = ntohs(sin->sin_port);
+  } else if (sa.ss_family == AF_INET6) {
+    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&sa;
+    memcpy(addr16_out.data, &sin6->sin6_addr, 16);
+    meta_out.data[0] = 6;
+    meta_out.data[1] = ntohs(sin6->sin6_port);
+  } else {
+    return CXSOCK_ERROR;
+  }
+  return (int64_t)r;
+}
+
+int64_t cxudp2_close(int64_t h) {
+  cxsock_init();
+  if (h < 0 || h >= CXUDP2_MAX) return CXSOCK_ERROR;
+  pthread_mutex_lock(&cxsock_mu);
+  if (!cxudp2_slots[h].used) { pthread_mutex_unlock(&cxsock_mu); return CXSOCK_ERROR; }
+  int fd = cxudp2_slots[h].fd;
+  cxudp2_slots[h].used = 0;
+  cxudp2_slots[h].fd = -1;
+  cxudp2_slots[h].family = 0;
+  cxudp2_slots[h].port = 0;
+  pthread_mutex_unlock(&cxsock_mu);
+  if (fd >= 0) close(fd);
+  return 0;
+}
+
+int64_t cxsock_resolve(coax_v_u8 host, coax_v_u8 addrs_out, coax_v_s64 families_out, int64_t max_results) {
+  cxsock_init();
+  if (!cxsock_span_ok(host.data, host.count, 1) || host.count < 1 || host.count > CXSOCK_MAX_HOST) return CXSOCK_ERROR;
+  if (max_results < 1) return CXSOCK_ERROR;
+  if (!cxsock_span_ok(addrs_out.data, addrs_out.count, 1) || addrs_out.count / 16 < max_results) return CXSOCK_ERROR;
+  if (!cxsock_span_ok(families_out.data, families_out.count, sizeof(int64_t)) || families_out.count < max_results) return CXSOCK_ERROR;
+  char hbuf[CXSOCK_MAX_HOST + 1];
+  for (int64_t i = 0; i < host.count; i++) {
+    if (host.data[i] == 0) return CXSOCK_ERROR;
+    hbuf[i] = (char)host.data[i];
+  }
+  hbuf[host.count] = 0;
+
+  struct addrinfo hints, *list = NULL;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(hbuf, NULL, &hints, &list) != 0 || list == NULL) return CXSOCK_RESOLVE;
+
+  int64_t count = 0;
+  for (struct addrinfo *a = list; a != NULL && count < max_results; a = a->ai_next) {
+    uint8_t candidate[16];
+    int64_t fam = 0;
+    memset(candidate, 0, sizeof candidate);
+    if (a->ai_family == AF_INET && a->ai_addrlen >= sizeof(struct sockaddr_in)) {
+      memcpy(candidate, &((const struct sockaddr_in *)a->ai_addr)->sin_addr, 4);
+      fam = 4;
+    } else if (a->ai_family == AF_INET6 && a->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+      memcpy(candidate, &((const struct sockaddr_in6 *)a->ai_addr)->sin6_addr, 16);
+      fam = 6;
+    } else {
+      continue;
+    }
+    int dup = 0;
+    for (int64_t j = 0; j < count; j++) {
+      if (families_out.data[j] == fam && memcmp(addrs_out.data + j * 16, candidate, 16) == 0) {
+        dup = 1;
+        break;
+      }
+    }
+    if (dup) continue;
+    memcpy(addrs_out.data + count * 16, candidate, 16);
+    families_out.data[count] = fam;
+    count++;
+  }
+  freeaddrinfo(list);
+  return count > 0 ? count : CXSOCK_RESOLVE;
+}
+
+int64_t cxsock_connect_addr(int64_t family, coax_v_u8 addr16, int64_t port, int64_t timeout_ms) {
+  cxsock_init();
+  if ((family != 4 && family != 6) || port < 1 || port > 65535 || timeout_ms < 0) return CXSOCK_ERROR;
+  if (!cxsock_span_ok(addr16.data, addr16.count, 1)) return CXSOCK_ERROR;
+  if ((family == 4 && addr16.count < 4) || (family == 6 && addr16.count < 16)) return CXSOCK_ERROR;
+
+  struct sockaddr_storage ss;
+  socklen_t sslen = 0;
+  char pbuf[64];
+  pbuf[0] = 0;
+  memset(&ss, 0, sizeof ss);
+  if (family == 4) {
+    struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+    a->sin_family = AF_INET;
+    a->sin_port = htons((uint16_t)port);
+    memcpy(&a->sin_addr, addr16.data, 4);
+    sslen = sizeof *a;
+    inet_ntop(AF_INET, &a->sin_addr, pbuf, sizeof pbuf);
+  } else {
+    struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&ss;
+    a6->sin6_family = AF_INET6;
+    a6->sin6_port = htons((uint16_t)port);
+    memcpy(&a6->sin6_addr, addr16.data, 16);
+    sslen = sizeof *a6;
+    inet_ntop(AF_INET6, &a6->sin6_addr, pbuf, sizeof pbuf);
+  }
+
+  int fd = socket(family == 4 ? AF_INET : AF_INET6, SOCK_STREAM, 0);
+  if (fd < 0) return CXSOCK_ERROR;
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); return CXSOCK_ERROR; }
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+  int nodelay = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
+
+  int pending = 0;
+  if (connect(fd, (struct sockaddr *)&ss, sslen) != 0) {
+    if (errno != EINPROGRESS && errno != EALREADY) { close(fd); return CXSOCK_REFUSED; }
+    if (timeout_ms == 0) {
+      pending = 1;
+    } else {
+      int w = cxsock_wait(fd, POLLOUT, cxsock_now_ms() + timeout_ms);
+      if (w != 0) { close(fd); return w; }
+      int err = 0;
+      socklen_t len = sizeof err;
+      if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) { close(fd); return CXSOCK_REFUSED; }
+      struct sockaddr_storage peer;
+      socklen_t plen = sizeof peer;
+      if (getpeername(fd, (struct sockaddr *)&peer, &plen) != 0) { close(fd); return CXSOCK_REFUSED; }
+    }
+  }
+
+  int64_t slot = cxsock_take(fd, 0);
+  if (slot >= 0) {
+    cxsock_slot *cs = &cxsock_slots[slot];
+    cs->connecting = pending;
+    size_t k = strlen(pbuf);
+    if (k < sizeof cs->peer_ip) {
+      memcpy(cs->peer_ip, pbuf, k + 1);
+      cs->peer_len = (int64_t)k;
+    }
+  }
+  return slot;
+}
+
+int64_t cxsock_connect_finish(int64_t h) {
+  cxsock_slot *s = cxsock_get(h);
+  if (s == NULL || s->port != 0) return CXSOCK_ERROR;
+  if (!s->connecting) return 0;
+  struct pollfd p = { s->fd, POLLOUT, 0 };
+  int r;
+  do {
+    r = poll(&p, 1, 0);
+  } while (r < 0 && errno == EINTR);
+  if (r < 0) return CXSOCK_ERROR;
+  if (r == 0) return CXSOCK_TIMEOUT;
+  int err = 0;
+  socklen_t len = sizeof err;
+  if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) return CXSOCK_ERROR;
+  if (err == EINPROGRESS || err == EALREADY) return CXSOCK_TIMEOUT;
+  if (err != 0) return CXSOCK_REFUSED;
+  struct sockaddr_storage peer;
+  socklen_t plen = sizeof peer;
+  if (getpeername(s->fd, (struct sockaddr *)&peer, &plen) != 0) return CXSOCK_REFUSED;
+  s->connecting = 0;
+  return 0;
+}
+
+int64_t cxsock_listen_any(int64_t family, int64_t port) {
+  cxsock_init();
+  if ((family != 4 && family != 6) || port < 0 || port > 65535) return CXSOCK_ERROR;
+  int fd = socket(family == 4 ? AF_INET : AF_INET6, SOCK_STREAM, 0);
+  if (fd < 0) return CXSOCK_ERROR;
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  if (family == 6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); return CXSOCK_ERROR; }
+
+  int bound_port = 0;
+  if (family == 4) {
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 128) != 0) { close(fd); return CXSOCK_REFUSED; }
+    socklen_t len = sizeof a;
+    if (getsockname(fd, (struct sockaddr *)&a, &len) != 0) { close(fd); return CXSOCK_ERROR; }
+    bound_port = ntohs(a.sin_port);
+  } else {
+    struct sockaddr_in6 a6;
+    memset(&a6, 0, sizeof a6);
+    a6.sin6_family = AF_INET6;
+    a6.sin6_port = htons((uint16_t)port);
+    a6.sin6_addr = in6addr_any;
+    if (bind(fd, (struct sockaddr *)&a6, sizeof a6) != 0 || listen(fd, 128) != 0) { close(fd); return CXSOCK_REFUSED; }
+    socklen_t len = sizeof a6;
+    if (getsockname(fd, (struct sockaddr *)&a6, &len) != 0) { close(fd); return CXSOCK_ERROR; }
+    bound_port = ntohs(a6.sin6_port);
+  }
+  return cxsock_take(fd, bound_port);
+}
+
+int64_t cxsock_read_into(int64_t h, coax_v_u8 out) {
+  cxsock_slot *s = cxsock_get(h);
+  if (s == NULL || s->port != 0 || !cxsock_span_ok(out.data, out.count, 1)) return CXSOCK_ERROR;
+  if (out.count == 0) return 0;
+  size_t ask = out.count > (1 << 30) ? (size_t)(1 << 30) : (size_t)out.count;
+  for (;;) {
+    ssize_t n = recv(s->fd, out.data, ask, 0);
+    if (n > 0) return (int64_t)n;
+    if (n == 0) return CXSOCK_EOF;
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    return CXSOCK_ERROR;
+  }
+}
+
+int64_t cxsock_write_from(int64_t h, coax_v_u8 src) {
+  cxsock_slot *s = cxsock_get(h);
+  if (s == NULL || s->port != 0 || !cxsock_span_ok(src.data, src.count, 1)) return CXSOCK_ERROR;
+  if (src.count == 0) return 0;
+  size_t ask = src.count > (1 << 30) ? (size_t)(1 << 30) : (size_t)src.count;
+  for (;;) {
+#ifdef MSG_NOSIGNAL
+    ssize_t n = send(s->fd, src.data, ask, MSG_NOSIGNAL);
+#else
+    ssize_t n = send(s->fd, src.data, ask, 0);
+#endif
+    if (n > 0) { s->connecting = 0; return (int64_t)n; }
+    if (n == 0) return 0;
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    return CXSOCK_ERROR;
+  }
+}
+
+int64_t cxnet_poll(coax_v_s64 tcp_h, coax_v_s64 tcp_want, coax_v_s64 tcp_got,
+                   coax_v_s64 udp_h, coax_v_s64 udp_want, coax_v_s64 udp_got,
+                   int64_t timeout_ms) {
+  cxsock_init();
+  if (timeout_ms < 0) return CXSOCK_ERROR;
+  if (!cxsock_span_ok(tcp_h.data, tcp_h.count, sizeof(int64_t)) ||
+      !cxsock_span_ok(tcp_want.data, tcp_want.count, sizeof(int64_t)) ||
+      !cxsock_span_ok(tcp_got.data, tcp_got.count, sizeof(int64_t)) ||
+      !cxsock_span_ok(udp_h.data, udp_h.count, sizeof(int64_t)) ||
+      !cxsock_span_ok(udp_want.data, udp_want.count, sizeof(int64_t)) ||
+      !cxsock_span_ok(udp_got.data, udp_got.count, sizeof(int64_t))) return CXSOCK_ERROR;
+  int64_t n_tcp = tcp_h.count;
+  int64_t n_udp = udp_h.count;
+  if (tcp_want.count < n_tcp || tcp_got.count < n_tcp ||
+      udp_want.count < n_udp || udp_got.count < n_udp) return CXSOCK_ERROR;
+  if (n_tcp > CXNET_POLL_MAX || n_udp > CXNET_POLL_MAX || n_tcp + n_udp > CXNET_POLL_MAX) return CXSOCK_ERROR;
+
+  for (int64_t i = 0; i < n_tcp; i++) tcp_got.data[i] = 0;
+  for (int64_t i = 0; i < n_udp; i++) udp_got.data[i] = 0;
+
+  struct pollfd pfds[CXNET_POLL_MAX];
+  nfds_t total = (nfds_t)(n_tcp + n_udp);
+  pthread_mutex_lock(&cxsock_mu);
+  for (int64_t i = 0; i < n_tcp; i++) {
+    int64_t h = tcp_h.data[i];
+    if (h < 0 || h >= CXSOCK_MAX || cxsock_slots[h].fd < 0) {
+      pthread_mutex_unlock(&cxsock_mu);
+      return CXSOCK_ERROR;
+    }
+    short ev = 0;
+    if (tcp_want.data[i] & CXNET_READ) ev |= POLLIN;
+    if (tcp_want.data[i] & CXNET_WRITE) ev |= POLLOUT;
+    pfds[i].fd = cxsock_slots[h].fd;
+    pfds[i].events = ev;
+    pfds[i].revents = 0;
+  }
+  for (int64_t i = 0; i < n_udp; i++) {
+    int64_t h = udp_h.data[i];
+    if (h < 0 || h >= CXUDP2_MAX || !cxudp2_slots[h].used || cxudp2_slots[h].fd < 0) {
+      pthread_mutex_unlock(&cxsock_mu);
+      return CXSOCK_ERROR;
+    }
+    short ev = 0;
+    if (udp_want.data[i] & CXNET_READ) ev |= POLLIN;
+    if (udp_want.data[i] & CXNET_WRITE) ev |= POLLOUT;
+    pfds[n_tcp + i].fd = cxudp2_slots[h].fd;
+    pfds[n_tcp + i].events = ev;
+    pfds[n_tcp + i].revents = 0;
+  }
+  pthread_mutex_unlock(&cxsock_mu);
+
+  int64_t deadline = cxsock_now_ms() + timeout_ms;
+  int r;
+  for (;;) {
+    int64_t left = deadline - cxsock_now_ms();
+    if (left < 0) left = 0;
+    int wait_ms = left > 2147483647 ? 2147483647 : (int)left;
+    r = poll(total > 0 ? pfds : NULL, total, wait_ms);
+    if (r < 0 && errno == EINTR) continue;
+    break;
+  }
+  if (r < 0) return CXSOCK_ERROR;
+
+  int64_t ready = 0;
+  for (int64_t i = 0; i < n_tcp; i++) {
+    short rev = pfds[i].revents;
+    int64_t g = 0;
+    if (rev & POLLIN) g |= CXNET_READ;
+    if (rev & POLLOUT) g |= CXNET_WRITE;
+    if (rev & (POLLERR | POLLHUP | POLLNVAL)) g |= CXNET_ERR;
+    tcp_got.data[i] = g;
+    if (g != 0) ready++;
+  }
+  for (int64_t i = 0; i < n_udp; i++) {
+    short rev = pfds[n_tcp + i].revents;
+    int64_t g = 0;
+    if (rev & POLLIN) g |= CXNET_READ;
+    if (rev & POLLOUT) g |= CXNET_WRITE;
+    if (rev & (POLLERR | POLLHUP | POLLNVAL)) g |= CXNET_ERR;
+    udp_got.data[i] = g;
+    if (g != 0) ready++;
+  }
+  return ready;
 }

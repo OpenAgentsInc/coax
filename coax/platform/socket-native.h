@@ -1,6 +1,24 @@
 #ifndef COAX_SOCKET_NATIVE_H
 #define COAX_SOCKET_NATIVE_H
 #include <stdint.h>
+#ifdef COAX_coax_v_u8_DEFINED
+#ifndef COAX_SCHEMA_coax_v_u8_31343a636f61782d632d747970652d7631343a76696577393a636f61785f765f7538323a3136313a38373a75696e74385f74
+#error "incompatible Coax C type coax_v_u8"
+#endif
+#else
+#define COAX_coax_v_u8_DEFINED
+#define COAX_SCHEMA_coax_v_u8_31343a636f61782d632d747970652d7631343a76696577393a636f61785f765f7538323a3136313a38373a75696e74385f74
+typedef struct {uint8_t *data;int64_t count;} coax_v_u8;
+#endif
+#ifdef COAX_coax_v_s64_DEFINED
+#ifndef COAX_SCHEMA_coax_v_s64_31343a636f61782d632d747970652d7631343a7669657731303a636f61785f765f733634323a3136313a38373a696e7436345f74
+#error "incompatible Coax C type coax_v_s64"
+#endif
+#else
+#define COAX_coax_v_s64_DEFINED
+#define COAX_SCHEMA_coax_v_s64_31343a636f61782d632d747970652d7631343a7669657731303a636f61785f765f733634323a3136313a38373a696e7436345f74
+typedef struct {int64_t *data;int64_t count;} coax_v_s64;
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,7 +59,7 @@ extern "C" {
 #define CXSOCK_RESOLVE (-4)
 #define CXSOCK_REFUSED (-5)
 #define CXSOCK_FULL (-6)
-#define CXSOCK_MAX (32)
+#define CXSOCK_MAX (256)
 #define CXSOCK_MAX_HOST (253)
 #define CXSOCK_MAX_IN (65536)
 #define CXSOCK_MAX_OUT (1048576)
@@ -83,6 +101,31 @@ int64_t cxudp_from(int64_t h);
 int64_t cxudp_put(int64_t h, int64_t byte);
 int64_t cxudp_send(int64_t h, int64_t port);
 int64_t cxudp_close(int64_t h);
+/* Dual-stack WAN & multicast UDP (coax/lib/net/udp_wan.coax) + multi-FD slice
+   TCP/UDP readiness polling (coax/lib/net/socket_slice.coax).
+   family: 4 (IPv4, 4-byte address in bytes 0..3 of a 16-byte slot) or 6 (IPv6,
+   16-byte address). cxnet_poll want/got bitmask: 1 readable, 2 writable, 4 err/hup. */
+#define CXUDP2_MAX (64)
+#define CXNET_READ (1)
+#define CXNET_WRITE (2)
+#define CXNET_ERR (4)
+#define CXNET_POLL_MAX (512)
+int64_t cxudp2_bind(int64_t family, int64_t port, int64_t reuse);
+int64_t cxudp2_port(int64_t h);
+int64_t cxudp2_join_mcast4(int64_t h, coax_v_u8 group4, int64_t loop_back);
+int64_t cxudp2_join_mcast6(int64_t h, coax_v_u8 group16, int64_t loop_back);
+int64_t cxudp2_sendto(int64_t h, int64_t family, coax_v_u8 addr16, int64_t port, coax_v_u8 payload);
+int64_t cxudp2_recvfrom(int64_t h, coax_v_u8 addr16_out, coax_v_s64 meta_out, coax_v_u8 payload_out);
+int64_t cxudp2_close(int64_t h);
+int64_t cxsock_resolve(coax_v_u8 host, coax_v_u8 addrs_out, coax_v_s64 families_out, int64_t max_results);
+int64_t cxsock_connect_addr(int64_t family, coax_v_u8 addr16, int64_t port, int64_t timeout_ms);
+int64_t cxsock_connect_finish(int64_t h);
+int64_t cxsock_listen_any(int64_t family, int64_t port);
+int64_t cxsock_read_into(int64_t h, coax_v_u8 out);
+int64_t cxsock_write_from(int64_t h, coax_v_u8 src);
+int64_t cxnet_poll(coax_v_s64 tcp_h, coax_v_s64 tcp_want, coax_v_s64 tcp_got,
+                   coax_v_s64 udp_h, coax_v_s64 udp_want, coax_v_s64 udp_got,
+                   int64_t timeout_ms);
 /* For coax/platform/tls-native.c only (not a #foreign import): the handle's
    file descriptor, or -1. TLS reads and writes the descriptor directly and
    leaves these buffers unused; cxsock_close still releases it. */

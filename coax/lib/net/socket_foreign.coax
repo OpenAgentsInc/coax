@@ -1,6 +1,18 @@
 // The TCP effects (coax/platform/socket-native.c, its contract in
 // socket-native.h), declared once so that every client of them loads into
-// one program: transport.coax (relays, HTTP) and cdp.coax (headless Chrome).
+// one program: transport.coax (relays, HTTP), cdp.coax (headless Chrome),
+// udp_wan.coax, and socket_slice.coax.
+CXSOCK_EOF :: -1;
+CXSOCK_TIMEOUT :: -2;
+CXSOCK_ERROR :: -3;
+CXSOCK_RESOLVE :: -4;
+CXSOCK_REFUSED :: -5;
+CXSOCK_FULL :: -6;
+CXSOCK_IPV4 :: 4;
+CXSOCK_IPV6 :: 6;
+CXSOCK_MAX :: 256;
+CXSOCK_MAX_HOST :: 253;
+
 cxsock_host_push :: (byte: int) -> int #foreign #effects(all);
 cxsock_connect :: (port: int, timeout_ms: int) -> int #foreign #effects(all);
 cxsock_connect_unix :: (timeout_ms:int)->int #foreign #effects(all);

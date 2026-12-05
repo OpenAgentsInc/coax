@@ -1,0 +1,64 @@
+// Random-access 64-bit file handle effects (coax/platform/file-io-native.c)
+// gated by #authority admission and postcondition checks (file_io_policy.coax).
+#load "file_io_policy.coax";
+
+cxfile_open_part :: (path: [] u8) -> int #foreign #effects(all);
+cxfile_open_ro :: (path: [] u8) -> int #foreign #effects(all);
+cxfile_pread :: (h: int, offset: int, out: [] u8) -> int #foreign #effects(all);
+cxfile_pwrite :: (h: int, offset: int, src: [] u8) -> int #foreign #effects(all);
+cxfile_truncate :: (h: int, size: int) -> int #foreign #effects(all);
+cxfile_size :: (h: int) -> int #foreign #effects(all);
+cxfile_fsync :: (h: int) -> int #foreign #effects(all);
+cxfile_close :: (h: int) -> int #foreign #effects(all);
+
+file_open_part :: (path: string) -> int #effects(all) {
+  check := fio_path_ok(path);
+  if check != FIO_OK { return check; }
+  buf: [FIO_PATH_MAX] u8;
+  for i: 0..<path.count { buf[i] = path[i]; }
+  return fio_open_result(cxfile_open_part(buf[0..<path.count]));
+}
+
+file_open_ro :: (path: string) -> int #effects(all) {
+  check := fio_path_ok(path);
+  if check != FIO_OK { return check; }
+  buf: [FIO_PATH_MAX] u8;
+  for i: 0..<path.count { buf[i] = path[i]; }
+  return fio_open_result(cxfile_open_ro(buf[0..<path.count]));
+}
+
+file_pread :: (h: int, offset: int, out: [] u8) -> int #effects(all) {
+  if !fio_handle_ok(h) { return FIO_ERR_INVALID; }
+  check := fio_span_ok(offset, out.count);
+  if check != FIO_OK { return check; }
+  return fio_pread_result(cxfile_pread(h, offset, out), out.count);
+}
+
+file_pwrite :: (h: int, offset: int, src: [] u8) -> int #effects(all) {
+  if !fio_handle_ok(h) { return FIO_ERR_INVALID; }
+  check := fio_span_ok(offset, src.count);
+  if check != FIO_OK { return check; }
+  return fio_pwrite_result(cxfile_pwrite(h, offset, src), src.count);
+}
+
+file_truncate :: (h: int, size: int) -> int #effects(all) {
+  if !fio_handle_ok(h) { return FIO_ERR_INVALID; }
+  check := fio_size_ok(size);
+  if check != FIO_OK { return check; }
+  return fio_status_result(cxfile_truncate(h, size));
+}
+
+file_size :: (h: int) -> int #effects(all) {
+  if !fio_handle_ok(h) { return FIO_ERR_INVALID; }
+  return fio_size_result(cxfile_size(h));
+}
+
+file_fsync :: (h: int) -> int #effects(all) {
+  if !fio_handle_ok(h) { return FIO_ERR_INVALID; }
+  return fio_status_result(cxfile_fsync(h));
+}
+
+file_close :: (h: int) -> int #effects(all) {
+  if !fio_handle_ok(h) { return FIO_ERR_INVALID; }
+  return fio_status_result(cxfile_close(h));
+}

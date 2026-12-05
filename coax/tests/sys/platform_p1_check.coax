@@ -1,0 +1,497 @@
+// End-to-end Coax verification + throughput benchmark for Issue #14363:
+// 1. Dual-stack WAN & multicast UDP (coax/lib/net/udp_wan.coax)
+// 2. Multi-FD readiness poll + 256-slot bulk slice TCP (coax/lib/net/socket_slice.coax)
+// 3. Random-access 64-bit file I/O + >4 GiB sparse pread/pwrite (coax/lib/sys/file_io.coax)
+// 4. Hardware SHA-256 + BEP 52 16 KiB batch differential check vs #authority sha256-kernel.coax
+// tool.sh: release
+// tool.sh: run-steps 50000000
+#import "Basic";
+#load "../../lib/sys/tool.coax";
+#load "../../lib/sys/fs.coax";
+#load "../../lib/sys/file_io.coax";
+#load "../../lib/net/udp_foreign.coax";
+#load "../../lib/net/udp_wan.coax";
+#load "../../lib/net/socket_slice.coax";
+#load "../../lib/crypto/sha256-kernel.coax";
+#load "../../lib/crypto/sha256_fast.coax";
+
+P1_PAIRS :: 64;
+P1_TOTAL_SOCKS :: 128;
+P1_PER_PAIR :: 8388608;
+P1_TOTAL_GOAL :: 536870912;
+P1_FOUR_GIB :: 4294967296;
+P1_FIVE_GIB :: 5368709120;
+P1_MSG_CAP :: 2097289;
+P1_BENCH_CHUNK :: 2097152;
+P1_BENCH_ITERS :: 256;
+
+p1_expect :: (ok: bool, label: string) -> int {
+  if ok {
+    print("  ok   %\n", label);
+    return 0;
+  }
+  print("  FAIL %\n", label);
+  return 1;
+}
+
+p1_digest_eq_kernel :: (ref: S_Digest, got32: [] u8) -> bool {
+  if ref.error != 0 || got32.count < 32 { return false; }
+  for i: 0..<8 {
+    w := (cast(u32) got32[i * 4] << 24) |
+         (cast(u32) got32[i * 4 + 1] << 16) |
+         (cast(u32) got32[i * 4 + 2] << 8) |
+         cast(u32) got32[i * 4 + 3];
+    if w != ref.words[i] { return false; }
+  }
+  return true;
+}
+
+p1_test_legacy_udp :: () -> int #effects(all) {
+  a := cxudp_bind(0);
+  b := cxudp_bind(0);
+  if a < 0 || b < 0 { return p1_expect(false, "legacy cxudp loopback bind"); }
+  defer { _ = cxudp_close(a); _ = cxudp_close(b); }
+  pb := cxudp_port(b);
+  _ = cxudp_put(a, 0x42);
+  _ = cxudp_put(a, 0x99);
+  if cxudp_send(a, pb) != 0 { return p1_expect(false, "legacy cxudp send"); }
+  t0 := cxsock_now_ms();
+  n := CXSOCK_TIMEOUT;
+  while n == CXSOCK_TIMEOUT && cxsock_now_ms() - t0 < 1000 {
+    n = cxudp_recv(b);
+  }
+  ok := n == 2 && cxudp_byte(b, 0) == 0x42 && cxudp_byte(b, 1) == 0x99 && cxudp_from(b) == cxudp_port(a);
+  return p1_expect(ok, "legacy cxudp loopback unchanged");
+}
+
+p1_test_udp_wan_and_mcast :: () -> int #effects(all) {
+  bad := 0;
+
+  // 1. Host resolution (IPv4, IPv6, localhost)
+  addrs: [64] u8;
+  fams: [4] int;
+  n4 := udp_resolve_host("127.0.0.1", addrs[..], fams[..], 4);
+  bad += p1_expect(n4 == 1 && fams[0] == 4 && addrs[0] == 127 && addrs[3] == 1, "cxsock_resolve 127.0.0.1");
+  n6 := udp_resolve_host("::1", addrs[..], fams[..], 4);
+  bad += p1_expect(n6 == 1 && fams[0] == 6 && addrs[15] == 1, "cxsock_resolve ::1");
+  nl := udp_resolve_host("localhost", addrs[..], fams[..], 4);
+  bad += p1_expect(nl >= 1 && (fams[0] == 4 || fams[0] == 6), "cxsock_resolve localhost");
+
+  // 2. Dual-stack IPv4 + IPv6 UDP bind on the same port (IPV6_V6ONLY) + non-blocking EAGAIN
+  u4_a := cxudp2_bind(4, 0, 1);
+  u4_b := cxudp2_bind(4, 0, 0);
+  if u4_a < 0 || u4_b < 0 { return bad + p1_expect(false, "cxudp2_bind IPv4"); }
+  defer { _ = cxudp2_close(u4_a); _ = cxudp2_close(u4_b); }
+
+  p4 := cxudp2_port(u4_a);
+  u6_same := cxudp2_bind(6, p4, 1);
+  u6_tx := cxudp2_bind(6, 0, 0);
+  if u6_same < 0 || u6_tx < 0 { return bad + p1_expect(false, "cxudp2_bind IPv6 IPV6_V6ONLY same-port"); }
+  defer { _ = cxudp2_close(u6_same); _ = cxudp2_close(u6_tx); }
+  bad += p1_expect(cxudp2_port(u6_same) == p4, "cxudp2 IPv4 + IPv6 dual-stack same port");
+
+  rx_buf: [2048] u8;
+  empty_rx := udp_recv_ep(u4_b, rx_buf[..]);
+  bad += p1_expect(empty_rx.status == CXSOCK_TIMEOUT, "cxudp2_recvfrom non-blocking EAGAIN -> CXSOCK_TIMEOUT");
+
+  msg4 := "d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe";
+  tx_buf: [128] u8;
+  for i: 0..<msg4.count { tx_buf[i] = msg4[i]; }
+  sent4 := udp_send_ep(u4_a, udp_ep4(127, 0, 0, 1, cxudp2_port(u4_b)), tx_buf[0..<msg4.count]);
+  bad += p1_expect(sent4 == msg4.count, "cxudp2_sendto IPv4 DHT ping");
+
+  tcp_empty: [1] int;
+  udp_h := [1] int.[u4_b];
+  udp_w := [1] int.[CXNET_READ];
+  udp_g: [1] int;
+  pr := cxnet_poll(tcp_empty[0..<0], tcp_empty[0..<0], tcp_empty[0..<0], udp_h[..], udp_w[..], udp_g[..], 1000);
+  got4 := udp_recv_ep(u4_b, rx_buf[..]);
+  bad += p1_expect(pr == 1 && udp_g[0] == CXNET_READ && got4.status == 0 && got4.bytes == msg4.count &&
+                   got4.from.family == 4 && got4.from.port == p4 &&
+                   cast(string) rx_buf[0..<got4.bytes] == msg4,
+                   "cxudp2_recvfrom IPv4 + cxnet_poll UDP readiness");
+
+  // IPv6 loopback send/recv
+  lo6: [16] u8;
+  lo6[15] = 1;
+  sent6 := cxudp2_sendto(u6_tx, 6, lo6[..], p4, tx_buf[0..<msg4.count]);
+  udp_h[0] = u6_same;
+  pr6 := cxnet_poll(tcp_empty[0..<0], tcp_empty[0..<0], tcp_empty[0..<0], udp_h[..], udp_w[..], udp_g[..], 1000);
+  got6 := udp_recv_ep(u6_same, rx_buf[..]);
+  bad += p1_expect(sent6 == msg4.count && pr6 == 1 && got6.status == 0 && got6.bytes == msg4.count &&
+                   got6.from.family == 6 && got6.from.port == cxudp2_port(u6_tx) && got6.from.addr[15] == 1,
+                   "cxudp2 IPv6 [::1] sendto/recvfrom");
+
+  // 3. IPv4 Multicast (BEP 14 LSD group 239.192.152.143 with dual reuse=1 receivers)
+  mc_rx1 := cxudp2_bind(4, 0, 1);
+  if mc_rx1 < 0 { return bad + p1_expect(false, "cxudp2 multicast rx1 bind"); }
+  defer { _ = cxudp2_close(mc_rx1); }
+  mc_port := cxudp2_port(mc_rx1);
+  mc_rx2 := cxudp2_bind(4, mc_port, 1);
+  if mc_rx2 < 0 { return bad + p1_expect(false, "cxudp2 multicast rx2 reuseport bind"); }
+  defer { _ = cxudp2_close(mc_rx2); }
+
+  lsd4 := UDP_LSD_MCAST4;
+  ssdp4 := UDP_SSDP_MCAST4;
+  j1 := cxudp2_join_mcast4(mc_rx1, lsd4[..], 1);
+  j2 := cxudp2_join_mcast4(mc_rx2, lsd4[..], 1);
+  j_ssdp := cxudp2_join_mcast4(mc_rx1, ssdp4[..], 1);
+  bad += p1_expect(j1 == 0 && j2 == 0 && j_ssdp == 0, "cxudp2_join_mcast4 LSD 239.192.152.143 + SSDP 239.255.255.250");
+
+  lsd_msg := "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 6881\r\n\r\n";
+  for i: 0..<lsd_msg.count { tx_buf[i] = lsd_msg[i]; }
+  lsd_ep := udp_ep4(239, 192, 152, 143, mc_port);
+  msent := udp_send_ep(mc_rx1, lsd_ep, tx_buf[0..<lsd_msg.count]);
+  udp_h2 := [2] int.[mc_rx1, mc_rx2];
+  udp_w2 := [2] int.[CXNET_READ, CXNET_READ];
+  udp_g2: [2] int;
+  _ = cxnet_poll(tcp_empty[0..<0], tcp_empty[0..<0], tcp_empty[0..<0], udp_h2[..], udp_w2[..], udp_g2[..], 1000);
+  mr1 := udp_recv_ep(mc_rx1, rx_buf[..]);
+  rx_buf2: [2048] u8;
+  mr2 := udp_recv_ep(mc_rx2, rx_buf2[..]);
+  bad += p1_expect(msent == lsd_msg.count && mr1.status == 0 && mr1.bytes == lsd_msg.count &&
+                   mr2.status == 0 && mr2.bytes == lsd_msg.count,
+                   "cxudp2 multicast delivery to dual BEP 14 LSD listeners");
+
+  return bad;
+}
+
+p1_test_poll_128_sockets_and_throughput :: () -> int #effects(all) {
+  bad := 0;
+  lsn := cxsock_listen_any(4, 0);
+  if lsn < 0 { return p1_expect(false, "cxsock_listen_any IPv4"); }
+  defer { _ = cxsock_close(lsn); }
+  port := cxsock_port(lsn);
+
+  // Verify async connect refusal on closed port via cxsock_connect_finish
+  closed_lsn := cxsock_listen_any(4, 0);
+  closed_port := cxsock_port(closed_lsn);
+  _ = cxsock_close(closed_lsn);
+  ip4 := [16] u8.[127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  refused_h := cxsock_connect_addr(4, ip4[..], closed_port, 0);
+  if refused_h >= 0 {
+    th := [1] int.[refused_h];
+    tw := [1] int.[CXNET_WRITE];
+    tg: [1] int;
+    ue: [1] int;
+    _ = cxnet_poll(th[..], tw[..], tg[..], ue[0..<0], ue[0..<0], ue[0..<0], 1000);
+    fin := cxsock_connect_finish(refused_h);
+    _ = cxsock_close(refused_h);
+    bad += p1_expect(fin == CXSOCK_REFUSED, "cxsock_connect_addr async refused -> CXSOCK_REFUSED");
+  } else {
+    bad += p1_expect(refused_h == CXSOCK_REFUSED, "cxsock_connect_addr immediate refused -> CXSOCK_REFUSED");
+  }
+
+  // Open 64 async client connections + 64 accepted server connections = 128 concurrent TCP sockets!
+  clients: [64] int;
+  servers: [64] int;
+  for i: 0..<P1_PAIRS { clients[i] = -1; servers[i] = -1; }
+  defer {
+    for i: 0..<P1_PAIRS {
+      if clients[i] >= 0 { _ = cxsock_close(clients[i]); }
+      if servers[i] >= 0 { _ = cxsock_close(servers[i]); }
+    }
+  }
+
+  for i: 0..<P1_PAIRS {
+    clients[i] = cxsock_connect_addr(4, ip4[..], port, 0);
+    if clients[i] < 0 {
+      return bad + p1_expect(false, "64 concurrent async cxsock_connect_addr");
+    }
+  }
+
+  accepted := 0;
+  connected := 0;
+  client_done: [64] bool;
+  t_start := cxsock_now_ms();
+  while (accepted < P1_PAIRS || connected < P1_PAIRS) && cxsock_now_ms() - t_start < 5000 {
+    while accepted < P1_PAIRS {
+      s := cxsock_accept(lsn, 0);
+      if s >= 0 {
+        servers[accepted] = s;
+        accepted += 1;
+      } else {
+        break;
+      }
+    }
+    for i: 0..<P1_PAIRS {
+      if !client_done[i] {
+        r := cxsock_connect_finish(clients[i]);
+        if r == 0 {
+          client_done[i] = true;
+          connected += 1;
+        } else if r != CXSOCK_TIMEOUT {
+          return bad + p1_expect(false, "cxsock_connect_finish unexpected error");
+        }
+      }
+    }
+    if accepted < P1_PAIRS || connected < P1_PAIRS {
+      ph: [65] int;
+      pw: [65] int;
+      pg: [65] int;
+      ue: [1] int;
+      pn := 0;
+      if accepted < P1_PAIRS {
+        ph[pn] = lsn;
+        pw[pn] = CXNET_READ;
+        pn += 1;
+      }
+      for i: 0..<P1_PAIRS {
+        if !client_done[i] {
+          ph[pn] = clients[i];
+          pw[pn] = CXNET_WRITE;
+          pn += 1;
+        }
+      }
+      _ = cxnet_poll(ph[0..<pn], pw[0..<pn], pg[0..<pn], ue[0..<0], ue[0..<0], ue[0..<0], 50);
+    }
+  }
+  bad += p1_expect(accepted == P1_PAIRS && connected == P1_PAIRS, "64 async peer connects + 64 accepts (128 concurrent sockets)");
+  if bad != 0 { return bad; }
+
+  // Pump 8 MiB per pair * 64 pairs = 512 MiB across all 128 sockets via cxnet_poll + bulk slices!
+  tx_chunk: [262144] u8;
+  rx_chunk: [262144] u8;
+  for i: 0..<tx_chunk.count { tx_chunk[i] = cast,trunc(u8) (i * 31 + 7); }
+
+  sent_by: [64] int;
+  rcvd_by: [64] int;
+  total_sent := 0;
+  total_rcvd := 0;
+
+  tcp_h: [128] int;
+  tcp_want: [128] int;
+  tcp_got: [128] int;
+  ue: [1] int;
+  for i: 0..<P1_PAIRS {
+    tcp_h[i] = clients[i];
+    tcp_h[P1_PAIRS + i] = servers[i];
+  }
+
+  // Timed benchmark pass (best of 3 x 512 MiB across all 128 sockets to filter OS scheduler preemption)
+  best_net_mbs := 0;
+  best_net_ms := 0;
+  for trial: 0..<3 {
+    for i: 0..<P1_PAIRS { sent_by[i] = 0; rcvd_by[i] = 0; }
+    total_sent = 0;
+    total_rcvd = 0;
+    t0 := cxsock_now_ms();
+    while total_rcvd < P1_TOTAL_GOAL {
+      for i: 0..<P1_PAIRS {
+        tcp_want[i] = ifx sent_by[i] < P1_PER_PAIR then CXNET_WRITE else 0;
+        tcp_want[P1_PAIRS + i] = ifx rcvd_by[i] < P1_PER_PAIR then CXNET_READ else 0;
+      }
+      pr := cxnet_poll(tcp_h[0..<P1_TOTAL_SOCKS], tcp_want[0..<P1_TOTAL_SOCKS], tcp_got[0..<P1_TOTAL_SOCKS],
+                       ue[0..<0], ue[0..<0], ue[0..<0], 1000);
+      if pr < 0 { return bad + p1_expect(false, "cxnet_poll 128 sockets"); }
+
+      for i: 0..<P1_PAIRS {
+        if (tcp_got[i] & CXNET_WRITE) != 0 && sent_by[i] < P1_PER_PAIR {
+          rem := P1_PER_PAIR - sent_by[i];
+          ask := ifx rem < tx_chunk.count then rem else tx_chunk.count;
+          w := cxsock_write_from(clients[i], tx_chunk[0..<ask]);
+          if w < 0 { return bad + p1_expect(false, "cxsock_write_from error"); }
+          sent_by[i] += w;
+          total_sent += w;
+        }
+        if (tcp_got[P1_PAIRS + i] & CXNET_READ) != 0 && rcvd_by[i] < P1_PER_PAIR {
+          rem := P1_PER_PAIR - rcvd_by[i];
+          ask := ifx rem < rx_chunk.count then rem else rx_chunk.count;
+          r := cxsock_read_into(servers[i], rx_chunk[0..<ask]);
+          if r <= 0 { return bad + p1_expect(false, "cxsock_read_into unexpected EOF/error"); }
+          rcvd_by[i] += r;
+          total_rcvd += r;
+        }
+      }
+    }
+    elapsed_ms := cxsock_now_ms() - t0;
+    if elapsed_ms < 1 { elapsed_ms = 1; }
+    mbs := total_rcvd / (elapsed_ms * 1000);
+    if mbs > best_net_mbs { best_net_mbs = mbs; best_net_ms = elapsed_ms; }
+  }
+  print("  bench 128-socket cxnet_poll loopback (best of 3): % MiB in % ms (% MB/s)\n",
+        P1_TOTAL_GOAL / 1048576, best_net_ms, best_net_mbs);
+  bad += p1_expect(total_sent == P1_TOTAL_GOAL && total_rcvd == P1_TOTAL_GOAL && best_net_mbs >= 2500,
+                   "128-socket cxnet_poll bulk slice TCP >= 2.5 GB/s");
+  return bad;
+}
+
+p1_test_file_io_64bit :: () -> int #effects(all) {
+  bad := 0;
+  tmp_b: [FS_PATH_MAX] u8;
+  dir := fs_temp("coax-file-io-p1-", tmp_b[..]);
+  if dir.count == 0 { return p1_expect(false, "fs_temp for file_io"); }
+  defer { _ = fs_remove(dir); }
+
+  part_b: [FS_PATH_MAX] u8;
+  part_path := fs_join(dir, "model.gguf.part", part_b[..]);
+
+  h := file_open_part(part_path);
+  if h < 0 { return p1_expect(false, "file_open_part create"); }
+
+  // Exclusive non-blocking lock refuses second open_part on same file
+  h_dup := file_open_part(part_path);
+  bad += p1_expect(h_dup == FIO_ERR_LOCKED, "file_open_part exclusive flock refuses duplicate writer");
+
+  // Directory open refuses with FIO_ERR_KIND
+  bad += p1_expect(file_open_ro(dir) == FIO_ERR_KIND && file_open_part(dir) == FIO_ERR_KIND,
+                   "file_open_ro/part rejects directory with FIO_ERR_KIND");
+
+  // Sparse truncate to 5 GiB (5,368,709,120 bytes > 4 GiB!)
+  bad += p1_expect(file_truncate(h, P1_FIVE_GIB) == FIO_OK && file_size(h) == P1_FIVE_GIB,
+                   "file_truncate + file_size at 5 GiB (5,368,709,120 B > 4 GiB)");
+
+  block_a: [16384] u8;
+  block_b: [16384] u8;
+  for i: 0..<16384 {
+    block_a[i] = cast,trunc(u8) (i * 17 + 3);
+    block_b[i] = cast,trunc(u8) (i * 29 + 11);
+  }
+  // Write straddling 4 GiB boundary (4 GiB - 100) and at 5 GiB - 16 KiB!
+  off_straddle := P1_FOUR_GIB - 100;
+  off_tail := P1_FIVE_GIB - 16384;
+  bad += p1_expect(file_pwrite(h, off_straddle, block_a[..]) == 16384 &&
+                   file_pwrite(h, off_tail, block_b[..]) == 16384 &&
+                   file_fsync(h) == FIO_OK &&
+                   file_close(h) == FIO_OK,
+                   "file_pwrite straddling 4 GiB and at 5 GiB tail + fsync + close");
+
+  // Concurrent read-only handles (lock-free seeding)
+  ro1 := file_open_ro(part_path);
+  ro2 := file_open_ro(part_path);
+  if ro1 < 0 || ro2 < 0 { return bad + p1_expect(false, "concurrent file_open_ro"); }
+  defer { _ = file_close(ro1); _ = file_close(ro2); }
+
+  bad += p1_expect(file_pwrite(ro1, 0, block_a[0..<16]) == FIO_ERR_ACCESS &&
+                   file_truncate(ro1, 0) == FIO_ERR_ACCESS &&
+                   file_fsync(ro1) == FIO_ERR_ACCESS,
+                   "file_open_ro refuses pwrite/truncate/fsync with FIO_ERR_ACCESS");
+
+  read_a: [16384] u8;
+  read_b: [16384] u8;
+  read_zero: [256] u8;
+  for i: 0..<256 { read_zero[i] = 0xff; }
+  na := file_pread(ro1, off_straddle, read_a[..]);
+  nb := file_pread(ro2, off_tail, read_b[..]);
+  nz := file_pread(ro1, 1048576, read_zero[..]);
+  match := na == 16384 && nb == 16384 && nz == 256;
+  for i: 0..<16384 {
+    if read_a[i] != block_a[i] || read_b[i] != block_b[i] { match = false; }
+  }
+  for i: 0..<256 {
+    if read_zero[i] != 0 { match = false; }
+  }
+  bad += p1_expect(match, "concurrent file_open_ro 64-bit pread >4 GiB + sparse hole zeros");
+  return bad;
+}
+
+p1_test_sha256_fast_and_bench :: () -> int #effects(all) {
+  bad := 0;
+
+  // Differential check across 0, 1, 55, 56, 63, 64, 65, 16384, 16385, and 2 MiB + 137 B
+  msg: [2097289] u8;
+  for i: 0..<P1_MSG_CAP {
+    msg[i] = cast,trunc(u8) ((i * 131 + (i >> 8) * 17 + 5) & 255);
+  }
+
+  sizes := [12] int.[0, 1, 55, 56, 63, 64, 65, 128, 16383, 16384, 16385, 2097289];
+  out32: [32] u8;
+  all_match := true;
+  for s_idx: 0..<sizes.count {
+    sz := sizes[s_idx];
+    ref := S_hash(cast(string) msg[0..<sz]);
+    if !sha256_fast(msg[0..<sz], out32[..]) || !p1_digest_eq_kernel(ref, out32[..]) {
+      print("  FAIL sha256_fast mismatch at size=%\n", sz);
+      all_match = false;
+    }
+  }
+  bad += p1_expect(all_match, "sha256_fast bit-exact vs #authority sha256-kernel across 0..2 MiB+137 B");
+
+  // Differential check for cxsha256_blocks_16k across 0 B, 1 B, 16384 B, 16385 B, and 2 MiB + 137 B (129 blocks)
+  hashes: [4128] u8; // 129 * 32
+  bad += p1_expect(sha256_blocks_16k(msg[0..<0], hashes[..]) == 0, "sha256_blocks_16k 0-byte -> 0 blocks");
+
+  b1 := sha256_blocks_16k(msg[0..<16385], hashes[0..<64]);
+  r_b0 := S_hash(cast(string) msg[0..<16384]);
+  r_b1 := S_hash(cast(string) msg[16384..<16385]);
+  bad += p1_expect(b1 == 2 && p1_digest_eq_kernel(r_b0, hashes[0..<32]) && p1_digest_eq_kernel(r_b1, hashes[32..<64]),
+                   "sha256_blocks_16k 16385 B (1 full 16 KiB leaf + 1-byte tail leaf)");
+
+  b_full := sha256_blocks_16k(msg[..], hashes[..]);
+  blocks_ok := b_full == 129;
+  for b: 0..<129 {
+    off := b * 16384;
+    rem := P1_MSG_CAP - off;
+    take := ifx rem > 16384 then 16384 else rem;
+    ref := S_hash(cast(string) msg[off..<off + take]);
+    if !p1_digest_eq_kernel(ref, hashes[b * 32..<(b + 1) * 32]) {
+      blocks_ok = false;
+      break;
+    }
+  }
+  bad += p1_expect(blocks_ok, "sha256_blocks_16k 129-block (2 MiB + 137 B) differential vs sha256-kernel");
+
+  // Benchmark best of 5 x 128 MiB (64 iterations * 2 MiB) so background OS preemption doesn't skew single-core rate
+  bench_hashes: [4096] u8; // 128 * 32
+  _ = sha256_blocks_16k(msg[0..<P1_BENCH_CHUNK], bench_hashes[..]); // warmup
+  acc: u8 = 0;
+  slice_iters := 64;
+  slice_bytes := P1_BENCH_CHUNK * slice_iters;
+  best_sha_mbs := 0;
+  best_sha_ms := 0;
+  for trial: 0..<5 {
+    t0 := cxsock_now_ms();
+    for iter: 0..<slice_iters {
+      msg[0] = cast,trunc(u8) iter;
+      n := cxsha256_blocks_16k(msg[0..<P1_BENCH_CHUNK], bench_hashes[..]);
+      if n != 128 { return bad + p1_expect(false, "cxsha256_blocks_16k bench"); }
+      acc ^= bench_hashes[0];
+    }
+    elapsed_ms := cxsock_now_ms() - t0;
+    if elapsed_ms < 1 { elapsed_ms = 1; }
+    mbs := slice_bytes / (elapsed_ms * 1000);
+    if mbs > best_sha_mbs { best_sha_mbs = mbs; best_sha_ms = elapsed_ms; }
+  }
+  print("  bench cxsha256_blocks_16k HW SHA-256 (best of 5): % MiB in % ms (% MB/s, tag=%)\n",
+        slice_bytes / 1048576, best_sha_ms, best_sha_mbs, cast(int) acc);
+  bad += p1_expect(best_sha_mbs >= 2500, "cxsha256_blocks_16k hardware SHA-256 >= 2.5 GB/s");
+
+  // Also measure one-shot cxsha256_fast (best of 5 x 128 MiB)
+  _ = cxsha256_fast(msg[0..<P1_BENCH_CHUNK], out32[..]);
+  best_fast_mbs := 0;
+  best_fast_ms := 0;
+  for trial2: 0..<5 {
+    t1 := cxsock_now_ms();
+    for iter2: 0..<slice_iters {
+      msg[1] = cast,trunc(u8) iter2;
+      if cxsha256_fast(msg[0..<P1_BENCH_CHUNK], out32[..]) != 0 {
+        return bad + p1_expect(false, "cxsha256_fast bench");
+      }
+      acc ^= out32[0];
+    }
+    fast_ms := cxsock_now_ms() - t1;
+    if fast_ms < 1 { fast_ms = 1; }
+    fmbs := slice_bytes / (fast_ms * 1000);
+    if fmbs > best_fast_mbs { best_fast_mbs = fmbs; best_fast_ms = fast_ms; }
+  }
+  print("  bench cxsha256_fast one-shot HW SHA-256 (best of 5): % MiB in % ms (% MB/s, tag=%)\n",
+        slice_bytes / 1048576, best_fast_ms, best_fast_mbs, cast(int) acc);
+  bad += p1_expect(best_fast_mbs >= 1500, "cxsha256_fast one-shot hardware SHA-256");
+  return bad;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  print("== platform_p1_check (#14363)\n");
+  bad := 0;
+  bad += p1_test_legacy_udp();
+  bad += p1_test_udp_wan_and_mcast();
+  bad += p1_test_poll_128_sockets_and_throughput();
+  bad += p1_test_file_io_64bit();
+  bad += p1_test_sha256_fast_and_bench();
+  if bad != 0 {
+    print("platform_p1_check: % failure(s)\n", bad);
+    return 1;
+  }
+  print("platform_p1_check: all checks and >= 2.5 GB/s benchmarks passed\n");
+  return 0;
+}

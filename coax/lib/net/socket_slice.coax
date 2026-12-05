@@ -1,0 +1,43 @@
+// Multi-FD readiness polling and bulk slice TCP I/O (256 socket slots)
+// backed by poll() on POSIX (coax/platform/socket-native.c) and WSAPoll()
+// on Windows (coax/platform/socket-win32.c).
+#load "socket_foreign.coax";
+
+CXNET_READ :: 1;
+CXNET_WRITE :: 2;
+CXNET_ERR :: 4;
+CXNET_POLL_MAX :: 512;
+
+cxsock_connect_addr :: (family: int, addr16: [] u8, port: int, timeout_ms: int) -> int #foreign #effects(all);
+cxsock_connect_finish :: (h: int) -> int #foreign #effects(all);
+cxsock_listen_any :: (family: int, port: int) -> int #foreign #effects(all);
+cxsock_read_into :: (h: int, out: [] u8) -> int #foreign #effects(all);
+cxsock_write_from :: (h: int, src: [] u8) -> int #foreign #effects(all);
+cxnet_poll :: (tcp_h: [] int, tcp_want: [] int, tcp_got: [] int, udp_h: [] int, udp_want: [] int, udp_got: [] int, timeout_ms: int) -> int #foreign #effects(all);
+
+cxnet_has_read :: (events: int) -> bool { return (events & CXNET_READ) != 0; }
+cxnet_has_write :: (events: int) -> bool { return (events & CXNET_WRITE) != 0; }
+cxnet_has_err :: (events: int) -> bool { return (events & CXNET_ERR) != 0; }
+
+cxnet_poll_args_ok :: (n_tcp: int, tcp_want_n: int, tcp_got_n: int, n_udp: int, udp_want_n: int, udp_got_n: int, timeout_ms: int) -> bool {
+  if timeout_ms < 0 || n_tcp < 0 || n_udp < 0 { return false; }
+  if n_tcp > CXNET_POLL_MAX || n_udp > CXNET_POLL_MAX || n_tcp + n_udp > CXNET_POLL_MAX { return false; }
+  return tcp_want_n >= n_tcp && tcp_got_n >= n_tcp && udp_want_n >= n_udp && udp_got_n >= n_udp;
+}
+
+sock_connect_async :: (family: int, addr16: [] u8, port: int) -> int #effects(all) {
+  return cxsock_connect_addr(family, addr16, port, 0);
+}
+
+#test "cxnet readiness bitmask and poll bounds" {
+  #assert CXSOCK_MAX == 256 && CXNET_POLL_MAX == 512;
+  #assert cxnet_has_read(CXNET_READ) && !cxnet_has_write(CXNET_READ) && !cxnet_has_err(CXNET_READ);
+  #assert cxnet_has_write(CXNET_WRITE) && !cxnet_has_read(CXNET_WRITE);
+  #assert cxnet_has_err(CXNET_ERR) && cxnet_has_read(CXNET_READ | CXNET_ERR) && cxnet_has_write(CXNET_WRITE | CXNET_ERR);
+  #assert cxnet_poll_args_ok(128, 128, 128, 8, 8, 8, 0);
+  #assert cxnet_poll_args_ok(256, 256, 256, 64, 64, 64, 50);
+  #assert !cxnet_poll_args_ok(128, 127, 128, 0, 0, 0, 0);
+  #assert !cxnet_poll_args_ok(0, 0, 0, 8, 8, 7, 0);
+  #assert !cxnet_poll_args_ok(0, 0, 0, 0, 0, 0, -1);
+  #assert !cxnet_poll_args_ok(300, 300, 300, 213, 213, 213, 0);
+}

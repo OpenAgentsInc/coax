@@ -1,0 +1,166 @@
+// Admission policy for 64-bit random-access file handles (file_io.coax).
+// Pure checks over path bytes, handle bounds, 64-bit offset + slice extents,
+// and native status/count postconditions. No OS effects.
+#authority;
+
+FIO_PATH_MAX :: 4096;
+FIO_MAX_HANDLES :: 256;
+FIO_MAX_IO_BYTES :: 1073741824;
+FIO_MAX_OFFSET :: 9223372036854775807;
+
+FIO_OK :: 0;
+FIO_ERR_INVALID :: -1;
+FIO_ERR_NOT_FOUND :: -2;
+FIO_ERR_ACCESS :: -3;
+FIO_ERR_LOCKED :: -4;
+FIO_ERR_SYMLINK :: -5;
+FIO_ERR_KIND :: -6;
+FIO_ERR_FULL :: -7;
+FIO_ERR_IO :: -8;
+FIO_ERR_SHORT_WRITE :: -9;
+FIO_ERR_CONTRACT :: -10;
+
+#forall "file_io path admission rejects empty overlong and embedded NUL paths" mode: 0..<7 {
+  buf: [4097] u8;
+  for i: 0..<buf.count { buf[i] = 97; }
+  n := 1;
+  if mode == 0 { n = 0; }
+  if mode == 1 { buf[0] = 1; n = 1; }
+  if mode == 2 { n = 4096; }
+  if mode == 3 { n = 4097; }
+  if mode == 4 { buf[0] = 0; n = 1; }
+  if mode == 5 { buf[2] = 0; n = 3; }
+  if mode == 6 { buf[4095] = 0; n = 4096; }
+  got := fio_path_ok(cast(string) buf[0..<n]);
+  want := ifx (mode == 1 || mode == 2) then FIO_OK else FIO_ERR_INVALID;
+  #assert got == want;
+}
+
+#forall "file_io handle admission bounds table indices" mode: 0..<6 {
+  hs := [6] int.[-2, -1, 0, 127, 255, 256];
+  want := mode >= 2 && mode <= 4;
+  #assert fio_handle_ok(hs[mode]) == want;
+}
+
+#forall "file_io 64-bit offset and slice span admission checks overflow and >4 GiB" mode: 0..<11 {
+  offsets := [11] int.[
+    0,
+    -1,
+    0,
+    0,
+    0,
+    5368709120,
+    9223372036854759423,
+    9223372036854759424,
+    9223372036854775807,
+    9223372036854775807,
+    -9223372036854775807 - 1
+  ];
+  counts := [11] int.[
+    0,
+    0,
+    -1,
+    1073741824,
+    1073741825,
+    16384,
+    16384,
+    16384,
+    0,
+    1,
+    16
+  ];
+  got := fio_span_ok(offsets[mode], counts[mode]);
+  ok := mode == 0 || mode == 3 || mode == 5 || mode == 6 || mode == 8;
+  #assert got == (ifx ok then FIO_OK else FIO_ERR_INVALID);
+}
+
+#forall "file_io truncate size admission admits zero and >4 GiB and rejects negatives" mode: 0..<4 {
+  sizes := [4] int.[-100, -1, 0, 64424509440];
+  #assert fio_size_ok(sizes[mode]) == (ifx mode >= 2 then FIO_OK else FIO_ERR_INVALID);
+}
+
+#forall "file_io open status size and pread/pwrite postconditions enforce contract bounds" mode: 0..<10 {
+  raw_open := [10] int.[-9, -8, -5, -1, 0, 1, 255, 256, 1000, -100];
+  want_open := [10] int.[-10, -8, -5, -1, 0, 1, 255, -10, -10, -10];
+  #assert fio_open_result(raw_open[mode]) == want_open[mode];
+
+  want_status := [10] int.[-10, -8, -5, -1, 0, -10, -10, -10, -10, -10];
+  #assert fio_status_result(raw_open[mode]) == want_status[mode];
+
+  raw_sz := [10] int.[-9, -8, -4, -1, 0, 1, 5368709120, 9223372036854775807, -10, -99];
+  want_sz := [10] int.[-10, -8, -4, -1, 0, 1, 5368709120, 9223372036854775807, -10, -10];
+  #assert fio_size_result(raw_sz[mode]) == want_sz[mode];
+}
+
+#test "file_io pread and pwrite result postconditions cover exact short error and contract faults" {
+  #assert fio_pread_result(-2, -1) == FIO_ERR_INVALID;
+  #assert fio_pread_result(0, -1) == FIO_ERR_INVALID;
+  #assert fio_pread_result(-2, FIO_MAX_IO_BYTES + 1) == FIO_ERR_INVALID;
+  #assert fio_pread_result(0, 0) == 0;
+  #assert fio_pread_result(1, 0) == FIO_ERR_CONTRACT;
+  #assert fio_pread_result(FIO_MAX_IO_BYTES, FIO_MAX_IO_BYTES) == FIO_MAX_IO_BYTES;
+  #assert fio_pread_result(15, 16) == 15 && fio_pread_result(16, 16) == 16;
+  #assert fio_pread_result(17, 16) == FIO_ERR_CONTRACT;
+  #assert fio_pread_result(-1, 16) == -1 && fio_pread_result(-8, 16) == -8 && fio_pread_result(-9, 16) == FIO_ERR_CONTRACT;
+
+  #assert fio_pwrite_result(-2, -1) == FIO_ERR_INVALID;
+  #assert fio_pwrite_result(0, -1) == FIO_ERR_INVALID;
+  #assert fio_pwrite_result(-2, FIO_MAX_IO_BYTES + 1) == FIO_ERR_INVALID;
+  #assert fio_pwrite_result(0, 0) == 0;
+  #assert fio_pwrite_result(1, 0) == FIO_ERR_CONTRACT;
+  #assert fio_pwrite_result(FIO_MAX_IO_BYTES, FIO_MAX_IO_BYTES) == FIO_MAX_IO_BYTES;
+  #assert fio_pwrite_result(0, 16) == FIO_ERR_SHORT_WRITE;
+  #assert fio_pwrite_result(15, 16) == FIO_ERR_SHORT_WRITE;
+  #assert fio_pwrite_result(16, 16) == 16;
+  #assert fio_pwrite_result(17, 16) == FIO_ERR_CONTRACT;
+  #assert fio_pwrite_result(-1, 16) == -1 && fio_pwrite_result(-8, 16) == -8 && fio_pwrite_result(-9, 16) == FIO_ERR_CONTRACT;
+}
+
+fio_path_ok :: (path: string) -> int #effects(all) {
+  if path.count < 1 || path.count > FIO_PATH_MAX { return FIO_ERR_INVALID; }
+  for b: path { if b == 0 { return FIO_ERR_INVALID; } }
+  return FIO_OK;
+}
+
+fio_handle_ok :: (h: int) -> bool #effects(all) {
+  return h >= 0 && h < FIO_MAX_HANDLES;
+}
+
+fio_span_ok :: (offset: int, count: int) -> int #effects(all) {
+  if offset < 0 || count < 0 || count > FIO_MAX_IO_BYTES { return FIO_ERR_INVALID; }
+  if offset > FIO_MAX_OFFSET - count { return FIO_ERR_INVALID; }
+  return FIO_OK;
+}
+
+fio_size_ok :: (size: int) -> int #effects(all) {
+  if size < 0 { return FIO_ERR_INVALID; }
+  return FIO_OK;
+}
+
+fio_open_result :: (raw: int) -> int #effects(all) {
+  if raw >= FIO_ERR_IO && raw < FIO_MAX_HANDLES { return raw; }
+  return FIO_ERR_CONTRACT;
+}
+
+fio_pread_result :: (raw: int, requested: int) -> int #effects(all) {
+  if requested < 0 || requested > FIO_MAX_IO_BYTES { return FIO_ERR_INVALID; }
+  if raw >= FIO_ERR_IO && raw <= requested { return raw; }
+  return FIO_ERR_CONTRACT;
+}
+
+fio_pwrite_result :: (raw: int, requested: int) -> int #effects(all) {
+  if requested < 0 || requested > FIO_MAX_IO_BYTES { return FIO_ERR_INVALID; }
+  if raw < FIO_ERR_IO || raw > requested { return FIO_ERR_CONTRACT; }
+  if raw >= 0 && raw < requested { return FIO_ERR_SHORT_WRITE; }
+  return raw;
+}
+
+fio_status_result :: (raw: int) -> int #effects(all) {
+  if raw >= FIO_ERR_IO && raw <= FIO_OK { return raw; }
+  return FIO_ERR_CONTRACT;
+}
+
+fio_size_result :: (raw: int) -> int #effects(all) {
+  if raw >= FIO_ERR_IO { return raw; }
+  return FIO_ERR_CONTRACT;
+}

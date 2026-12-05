@@ -1,0 +1,125 @@
+// Dual-stack WAN & LAN multicast UDP sockets + getaddrinfo host resolution
+// (coax/platform/socket-native.c on POSIX, socket-win32.c on Windows).
+// Legacy loopback cxudp_* (udp_foreign.coax) stays unchanged for room tests.
+#load "socket_foreign.coax";
+
+CXUDP2_MAX :: 64;
+CXUDP2_MAX_BYTES :: 65536;
+
+// BEP 14 Local Service Discovery (239.192.152.143:6771 / [ff15::efc0:988f]:6771)
+// and SSDP / UPnP IGD discovery (239.255.255.250:1900).
+UDP_LSD_PORT :: 6771;
+UDP_LSD_MCAST4 :: [4] u8.[239, 192, 152, 143];
+UDP_LSD_MCAST6 :: [16] u8.[0xff, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xef, 0xc0, 0x98, 0x8f];
+UDP_SSDP_PORT :: 1900;
+UDP_SSDP_MCAST4 :: [4] u8.[239, 255, 255, 250];
+
+cxudp2_bind :: (family: int, port: int, reuse: int) -> int #foreign #effects(all);
+cxudp2_port :: (h: int) -> int #foreign #effects(all);
+cxudp2_join_mcast4 :: (h: int, group4: [] u8, loop_back: int) -> int #foreign #effects(all);
+cxudp2_join_mcast6 :: (h: int, group16: [] u8, loop_back: int) -> int #foreign #effects(all);
+cxudp2_sendto :: (h: int, family: int, addr16: [] u8, port: int, payload: [] u8) -> int #foreign #effects(all);
+cxudp2_recvfrom :: (h: int, addr16_out: [] u8, meta_out: [] int, payload_out: [] u8) -> int #foreign #effects(all);
+cxudp2_close :: (h: int) -> int #foreign #effects(all);
+cxsock_resolve :: (host: [] u8, addrs_out: [] u8, families_out: [] int, max_results: int) -> int #foreign #effects(all);
+
+UdpEndpoint :: struct {
+  family: int;
+  addr: [16] u8;
+  port: int;
+}
+
+UdpRecv :: struct {
+  status: int;
+  bytes: int;
+  from: UdpEndpoint;
+}
+
+udp_ep4 :: (a: u8, b: u8, c: u8, d: u8, port: int) -> UdpEndpoint {
+  ep: UdpEndpoint;
+  ep.family = CXSOCK_IPV4;
+  ep.addr[0] = a;
+  ep.addr[1] = b;
+  ep.addr[2] = c;
+  ep.addr[3] = d;
+  ep.port = port;
+  return ep;
+}
+
+udp_ep6 :: (addr16: [] u8, port: int) -> UdpEndpoint {
+  ep: UdpEndpoint;
+  if addr16.count < 16 { return ep; }
+  ep.family = CXSOCK_IPV6;
+  for i: 0..<16 { ep.addr[i] = addr16[i]; }
+  ep.port = port;
+  return ep;
+}
+
+udp_is_mcast4 :: (addr: [] u8) -> bool {
+  return addr.count >= 4 && (addr[0] & 0xf0) == 0xe0;
+}
+
+udp_is_mcast6 :: (addr: [] u8) -> bool {
+  return addr.count >= 16 && addr[0] == 0xff;
+}
+
+udp_host_valid :: (host: string) -> bool {
+  if host.count < 1 || host.count > CXSOCK_MAX_HOST { return false; }
+  for b: host { if b == 0 { return false; } }
+  return true;
+}
+
+udp_resolve_host :: (host: string, addrs_out: [] u8, families_out: [] int, max_results: int) -> int #effects(all) {
+  if !udp_host_valid(host) || max_results < 1 { return CXSOCK_ERROR; }
+  if addrs_out.count / 16 < max_results || families_out.count < max_results { return CXSOCK_ERROR; }
+  hbuf: [256] u8;
+  for i: 0..<host.count { hbuf[i] = host[i]; }
+  return cxsock_resolve(hbuf[0..<host.count], addrs_out, families_out, max_results);
+}
+
+udp_send_ep :: (h: int, ep: UdpEndpoint, payload: [] u8) -> int #effects(all) {
+  addr := ep.addr;
+  return cxudp2_sendto(h, ep.family, addr[..], ep.port, payload);
+}
+
+udp_recv_ep :: (h: int, payload_out: [] u8) -> UdpRecv #effects(all) {
+  res: UdpRecv;
+  addr: [16] u8;
+  meta: [2] int;
+  n := cxudp2_recvfrom(h, addr[..], meta[..], payload_out);
+  if n < 0 {
+    res.status = n;
+    return res;
+  }
+  res.status = 0;
+  res.bytes = n;
+  res.from.family = meta[0];
+  res.from.addr = addr;
+  res.from.port = meta[1];
+  return res;
+}
+
+#test "UDP endpoint and multicast classification cover BEP 14 LSD and SSDP" {
+  lsd4 := UDP_LSD_MCAST4;
+  ssdp4 := UDP_SSDP_MCAST4;
+  lsd6 := UDP_LSD_MCAST6;
+  #assert udp_is_mcast4(lsd4[..]) && udp_is_mcast4(ssdp4[..]);
+  #assert udp_is_mcast6(lsd6[..]);
+  ep := udp_ep4(127, 0, 0, 1, 6881);
+  #assert ep.family == CXSOCK_IPV4 && ep.port == 6881 && ep.addr[0] == 127 && ep.addr[3] == 1 && ep.addr[4] == 0;
+  #assert !udp_is_mcast4(ep.addr[..]) && !udp_is_mcast6(ep.addr[..]);
+  short: [15] u8;
+  short[0] = 0xff;
+  #assert udp_ep6(short[..], 6771).family == 0 && !udp_is_mcast6(short[..]);
+  ep6 := udp_ep6(lsd6[..], UDP_LSD_PORT);
+  #assert ep6.family == CXSOCK_IPV6 && ep6.port == 6771 && ep6.addr[0] == 0xff && ep6.addr[15] == 0x8f;
+}
+
+#test "UDP host validation bounds length and NUL bytes" {
+  #assert !udp_host_valid("") && udp_host_valid("localhost") && udp_host_valid("tracker.openagents.com");
+  bad := [4] u8.[97, 0, 98, 99];
+  #assert !udp_host_valid(cast(string) bad[..]);
+  max_h: [254] u8;
+  for i: 0..<254 { max_h[i] = 'a'; }
+  #assert udp_host_valid(cast(string) max_h[0..<253]) && !udp_host_valid(cast(string) max_h[..]);
+}
