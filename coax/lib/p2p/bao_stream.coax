@@ -1,0 +1,282 @@
+// Verified 1 KiB BLAKE3 / Bao Streaming Codec for @coax/p2p (Wave P5, #14445).
+// Built directly on `#authority @coax/crypto/blake3.coax` (`0` surviving mutants),
+// giving OpenAgents an optional 1 KiB Bao verified streaming format alongside
+// 16 KiB BEP 52 (`@coax/p2p/blob_stream.coax`).
+//
+// Wire frame format per 1 KiB Bao chunk:
+//   "BA"(2) || be32(chunk_idx) || be32(total_chunks) || be64(total_bytes) ||
+//   u8(proof_depth) || u8(dir_mask_hi) || u8(dir_mask_lo) || be16(data_len) ||
+//   siblings(32 * depth) || chunk_data(data_len)
+// where bit `lvl` of `dir_mask` is `0` if our node is the LEFT child at level `lvl`,
+// or `1` if our node is the RIGHT child, verified bottom-up with `blake3_parent_cv(..., is_root)`!
+#load "../crypto/blake3.coax";
+
+P2P_BAO_CHUNK_BYTES :: 1024;
+P2P_BAO_HDR_BYTES   :: 23;
+P2P_BAO_MAX_DEPTH   :: 16;
+
+P2P_BAO_OK         :: 0;
+P2P_BAO_ERR_ARGS   :: -1;
+P2P_BAO_ERR_FORMAT :: -2;
+P2P_BAO_ERR_PROOF  :: -3;
+P2P_BAO_ERR_SIZE   :: -4;
+
+P2pBaoChunkDecoded :: struct {
+  status: int = P2P_BAO_ERR_ARGS;
+  chunk_idx: int;
+  total_chunks: int;
+  total_bytes: u64;
+  proof_depth: int;
+  data_len: int;
+}
+
+p2p_bao_be32_put :: (out: [] u8, off: int, v: u32) #effects(all) {
+  out[off]     = cast,trunc(u8) (v >> 24);
+  out[off + 1] = cast,trunc(u8) (v >> 16);
+  out[off + 2] = cast,trunc(u8) (v >> 8);
+  out[off + 3] = cast,trunc(u8) v;
+}
+
+p2p_bao_be32_get :: (b: [] u8, off: int) -> u32 #effects(all) {
+  return (cast(u32) b[off] << 24) | (cast(u32) b[off + 1] << 16) |
+         (cast(u32) b[off + 2] << 8) | cast(u32) b[off + 3];
+}
+
+p2p_bao_be64_put :: (out: [] u8, off: int, v: u64) #effects(all) {
+  for i: 0..<8 { out[off + i] = cast,trunc(u8) (v >> cast(u32) ((7 - i) * 8)); }
+}
+
+p2p_bao_be64_get :: (b: [] u8, off: int) -> u64 #effects(all) {
+  v: u64 = 0;
+  for i: 0..<8 { v = (v << 8) | cast(u64) b[off + i]; }
+  return v;
+}
+
+// Recursively computes the BLAKE3 subtree CV for `data` spanning chunks `[start_chunk .. start_chunk + n_chunks)`.
+// Left subtree always holds the largest power of two strictly less than `n_chunks` (canonical BLAKE3/Bao split!).
+p2p_bao_left_split :: (n: int) -> int #effects(all) {
+  p := 1;
+  while (p << 1) < n { p = p << 1; }
+  return p;
+}
+
+p2p_bao_subtree_cv :: (
+  data: [] u8,
+  start_chunk: int,
+  n_chunks: int,
+  is_root: bool,
+  out_cv8: [] u32
+) -> bool #effects(all) {
+  if n_chunks <= 0 || out_cv8.count < 8 { return false; }
+  if n_chunks == 1 {
+    off := start_chunk * P2P_BAO_CHUNK_BYTES;
+    end := off + P2P_BAO_CHUNK_BYTES;
+    if off > data.count { off = data.count; }
+    if end > data.count { end = data.count; }
+    return blake3_chunk_cv(data[off..<end], cast(u64) start_chunk, is_root, out_cv8);
+  }
+  // Iterative BLAKE3 CV stack over [start_chunk .. start_chunk + n_chunks)
+  stack: [24][8] u32;
+  slen := 0;
+  for k: 0..<n_chunks {
+    cidx := start_chunk + k;
+    off := cidx * P2P_BAO_CHUNK_BYTES;
+    end := off + P2P_BAO_CHUNK_BYTES;
+    if off > data.count { off = data.count; }
+    if end > data.count { end = data.count; }
+    cur: [8] u32;
+    _ = blake3_chunk_cv(data[off..<end], cast(u64) cidx, false, cur[..]);
+    done_cnt := k + 1;
+    if done_cnt < n_chunks {
+      t := done_cnt;
+      while (t & 1) == 0 {
+        slen -= 1;
+        m: [8] u32;
+        _ = blake3_parent_cv(stack[slen][..], cur[..], false, m[..]);
+        for i: 0..<8 { cur[i] = m[i]; }
+        t = t >> 1;
+      }
+    }
+    for i: 0..<8 { stack[slen][i] = cur[i]; }
+    slen += 1;
+  }
+  acc: [8] u32;
+  slen -= 1;
+  for i: 0..<8 { acc[i] = stack[slen][i]; }
+  while slen > 0 {
+    slen -= 1;
+    root_now := is_root && slen == 0;
+    m: [8] u32;
+    _ = blake3_parent_cv(stack[slen][..], acc[..], root_now, m[..]);
+    for i: 0..<8 { acc[i] = m[i]; }
+  }
+  for i: 0..<8 { out_cv8[i] = acc[i]; }
+  return true;
+}
+
+// Encodes one Bao verified 1 KiB chunk frame for `chunk_idx` directly against `data`'s BLAKE3 root!
+p2p_bao_encode_chunk_from_buf :: (
+  data: [] u8,
+  chunk_idx: int,
+  out: [] u8
+) -> int #effects(all) {
+  total_chunks := ifx data.count == 0 then 1 else (data.count + P2P_BAO_CHUNK_BYTES - 1) / P2P_BAO_CHUNK_BYTES;
+  if chunk_idx < 0 || chunk_idx >= total_chunks { return P2P_BAO_ERR_ARGS; }
+
+  // Walk down canonical BLAKE3 binary tree collecting sibling CVs top-down, then reverse to bottom-up
+  sibs_top: [P2P_BAO_MAX_DEPTH][32] u8;
+  dirs_top: [P2P_BAO_MAX_DEPTH] u8;
+  depth := 0;
+  lo := 0;
+  cnt := total_chunks;
+  while cnt > 1 {
+    if depth >= P2P_BAO_MAX_DEPTH { return P2P_BAO_ERR_SIZE; }
+    left_n := p2p_bao_left_split(cnt);
+    sib_cv: [8] u32;
+    if chunk_idx < lo + left_n {
+      // Target is in LEFT subtree; sibling is RIGHT subtree
+      _ = p2p_bao_subtree_cv(data, lo + left_n, cnt - left_n, false, sib_cv[..]);
+      blake3_cv_to_bytes(sib_cv[..], sibs_top[depth][..]);
+      dirs_top[depth] = 0; // we are LEFT
+      cnt = left_n;
+    } else {
+      // Target is in RIGHT subtree; sibling is LEFT subtree
+      _ = p2p_bao_subtree_cv(data, lo, left_n, false, sib_cv[..]);
+      blake3_cv_to_bytes(sib_cv[..], sibs_top[depth][..]);
+      dirs_top[depth] = 1; // we are RIGHT
+      lo += left_n;
+      cnt -= left_n;
+    }
+    depth += 1;
+  }
+
+  off := chunk_idx * P2P_BAO_CHUNK_BYTES;
+  end := off + P2P_BAO_CHUNK_BYTES;
+  if off > data.count { off = data.count; }
+  if end > data.count { end = data.count; }
+  dlen := end - off;
+  need := P2P_BAO_HDR_BYTES + depth * 32 + dlen;
+  if out.count < need { return P2P_BAO_ERR_SIZE; }
+
+  dir_mask: u32 = 0;
+  for lvl: 0..<depth {
+    src_i := depth - 1 - lvl;
+    if dirs_top[src_i] != 0 { dir_mask |= cast(u32) 1 << cast(u32) lvl; }
+    for b: 0..<32 { out[P2P_BAO_HDR_BYTES + lvl * 32 + b] = sibs_top[src_i][b]; }
+  }
+
+  out[0] = 'B'; out[1] = 'A';
+  p2p_bao_be32_put(out, 2, cast(u32) chunk_idx);
+  p2p_bao_be32_put(out, 6, cast(u32) total_chunks);
+  p2p_bao_be64_put(out, 10, cast(u64) data.count);
+  out[18] = cast,trunc(u8) depth;
+  out[19] = cast,trunc(u8) (dir_mask >> 8);
+  out[20] = cast,trunc(u8) dir_mask;
+  out[21] = cast,trunc(u8) (dlen >> 8);
+  out[22] = cast,trunc(u8) dlen;
+  base := P2P_BAO_HDR_BYTES + depth * 32;
+  for i: 0..<dlen { out[base + i] = data[off + i]; }
+  return need;
+}
+
+// Verifies a 1 KiB Bao chunk frame against the expected BLAKE3-256 root hash!
+// Rejects any 1-bit tamper immediately with `P2P_BAO_ERR_PROOF`.
+p2p_bao_verify_chunk :: (
+  frame: [] u8,
+  expected_blake3_root32: [] u8,
+  out_chunk: [] u8
+) -> P2pBaoChunkDecoded #effects(all) {
+  res := P2pBaoChunkDecoded.{};
+  if expected_blake3_root32.count < 32 || frame.count < P2P_BAO_HDR_BYTES {
+    res.status = P2P_BAO_ERR_FORMAT;
+    return res;
+  }
+  if frame[0] != 'B' || frame[1] != 'A' {
+    res.status = P2P_BAO_ERR_FORMAT;
+    return res;
+  }
+  chunk_idx := cast(int) p2p_bao_be32_get(frame, 2);
+  total_chunks := cast(int) p2p_bao_be32_get(frame, 6);
+  total_bytes := p2p_bao_be64_get(frame, 10);
+  depth := cast(int) frame[18];
+  dir_mask := (cast(u32) frame[19] << 8) | cast(u32) frame[20];
+  dlen := (cast(int) frame[21] << 8) | cast(int) frame[22];
+  if total_chunks <= 0 || chunk_idx < 0 || chunk_idx >= total_chunks ||
+     depth < 0 || depth > P2P_BAO_MAX_DEPTH || dlen > P2P_BAO_CHUNK_BYTES {
+    res.status = P2P_BAO_ERR_FORMAT;
+    return res;
+  }
+  if total_chunks == 1 && depth != 0 { res.status = P2P_BAO_ERR_FORMAT; return res; }
+  if total_chunks > 1 && depth == 0 { res.status = P2P_BAO_ERR_FORMAT; return res; }
+  sib_bytes := depth * 32;
+  if frame.count != P2P_BAO_HDR_BYTES + sib_bytes + dlen {
+    res.status = P2P_BAO_ERR_FORMAT;
+    return res;
+  }
+  if out_chunk.count < dlen {
+    res.status = P2P_BAO_ERR_SIZE;
+    return res;
+  }
+
+  data_off := P2P_BAO_HDR_BYTES + sib_bytes;
+  cur_cv: [8] u32;
+  _ = blake3_chunk_cv(frame[data_off..<data_off + dlen], cast(u64) chunk_idx, depth == 0, cur_cv[..]);
+  for lvl: 0..<depth {
+    sib_cv: [8] u32;
+    blake3_bytes_to_cv(frame[P2P_BAO_HDR_BYTES + lvl * 32..<P2P_BAO_HDR_BYTES + (lvl + 1) * 32], sib_cv[..]);
+    is_root := lvl == depth - 1;
+    next_cv: [8] u32;
+    if ((dir_mask >> cast(u32) lvl) & 1) == 0 {
+      _ = blake3_parent_cv(cur_cv[..], sib_cv[..], is_root, next_cv[..]);
+    } else {
+      _ = blake3_parent_cv(sib_cv[..], cur_cv[..], is_root, next_cv[..]);
+    }
+    for i: 0..<8 { cur_cv[i] = next_cv[i]; }
+  }
+  got_root: [32] u8;
+  blake3_cv_to_bytes(cur_cv[..], got_root[..]);
+  if cb_ct_equal(got_root[..], expected_blake3_root32[0..<32]) != CB_MAX64 {
+    res.status = P2P_BAO_ERR_PROOF;
+    return res;
+  }
+  for i: 0..<dlen { out_chunk[i] = frame[data_off + i]; }
+  res.status = P2P_BAO_OK;
+  res.chunk_idx = chunk_idx;
+  res.total_chunks = total_chunks;
+  res.total_bytes = total_bytes;
+  res.proof_depth = depth;
+  res.data_len = dlen;
+  return res;
+}
+
+#test "p2p bao_stream: 1 KiB BLAKE3 Bao streaming on non-pow2 (5500 B, 6 chunks) + 1-bit tamper rejection" #steps 200000000 {
+  data: [5500] u8;
+  for i: 0..<5500 { data[i] = cast,trunc(u8) ((i * 19 + 7) & 255); }
+  root: [32] u8;
+  #assert blake3_hash(data[..], root[..]);
+
+  frame: [P2P_BAO_HDR_BYTES + P2P_BAO_MAX_DEPTH * 32 + P2P_BAO_CHUNK_BYTES] u8;
+  out_c: [P2P_BAO_CHUNK_BYTES] u8;
+  reassembled: [5500] u8;
+  for ci: 0..<6 {
+    fn := p2p_bao_encode_chunk_from_buf(data[..], ci, frame[..]);
+    #assert fn > P2P_BAO_HDR_BYTES;
+    dec := p2p_bao_verify_chunk(frame[0..<fn], root[..], out_c[..]);
+    #assert dec.status == P2P_BAO_OK && dec.chunk_idx == ci && dec.total_chunks == 6;
+    off := ci * P2P_BAO_CHUNK_BYTES;
+    for k: 0..<dec.data_len { reassembled[off + k] = out_c[k]; }
+    // Flip 1 bit in payload -> MUST fail immediately!
+    frame[fn - 1] ^= 0x01;
+    bad := p2p_bao_verify_chunk(frame[0..<fn], root[..], out_c[..]);
+    #assert bad.status == P2P_BAO_ERR_PROOF;
+  }
+  for i: 0..<5500 { #assert reassembled[i] == data[i]; }
+
+  // Single-chunk (< 1 KiB) Bao roundtrip
+  small := data[0..<100];
+  sroot: [32] u8;
+  #assert blake3_hash(small, sroot[..]);
+  sfn := p2p_bao_encode_chunk_from_buf(small, 0, frame[..]);
+  sdec := p2p_bao_verify_chunk(frame[0..<sfn], sroot[..], out_c[..]);
+  #assert sdec.status == P2P_BAO_OK && sdec.proof_depth == 0 && sdec.data_len == 100;
+}

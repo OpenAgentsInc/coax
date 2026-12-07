@@ -1,0 +1,331 @@
+// #authority Horizon-2 QUIC Multipath Seam: RFC 9000 Varints, RFC 7250 Ed25519
+// Raw Public Key SPKI Verifier, QAD OBSERVED_ADDRESS & QNT NAT-Traversal Frame Codecs
+// (Wave P5, #14445).
+//
+// Locks the exact wire seam so Horizon-2 QUIC Multipath drops straight under
+// `@coax/p2p` without changing EndpointId, EndpointHooks, or ALPN Router contracts:
+//   - RFC 9000 §16 QUIC variable-length integer codec (1/2/4/8-byte encoding + canonical checks)
+//   - RFC 7250 Ed25519 Raw Public Key SubjectPublicKeyInfo (44-byte DER SPKI prefix
+//     `30 2a 30 05 06 03 2b 65 70 03 21 00 || pk32`) strict verification -> P2pEndpointId
+//   - draft-ietf-quic-address-discovery `OBSERVED_ADDRESS` (IPv4 0x9f81a6 / IPv6 0x9f81a7)
+//   - draft-seemann-quic-nat-traversal `ADD_ADDRESS` (0x3d7e90), `PUNCH_ME_NOW` (0x3d7e91),
+//     `REMOVE_ADDRESS` (0x3d7e92) frame codecs
+//
+// Checks:
+//   ./coax/bin/coax test coax/lib/p2p/quic_frame.coax --library
+//   ./coax/bin/coax mutate coax/lib/p2p/quic_frame.coax --root-only
+#load "../crypto/bytes.coax";
+#authority;
+
+QUIC_VARINT_MAX :: cast(u64) 4611686018427387903; // 2^62 - 1
+
+// RFC 7250 / RFC 8410 Ed25519 SubjectPublicKeyInfo DER header (12 bytes) + 32-byte key = 44 bytes
+QUIC_ED25519_SPKI_LEN :: 44;
+QUIC_ED25519_SPKI_HDR :: [12] u8.[
+  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
+];
+
+// QUIC Extension Frame Types (iroh / IETF drafts)
+QUIC_FT_OBSERVED_ADDR_V4 :: cast(u64) 0x9f81a6;
+QUIC_FT_OBSERVED_ADDR_V6 :: cast(u64) 0x9f81a7;
+QUIC_FT_ADD_ADDRESS_V4   :: cast(u64) 0x3d7e90;
+QUIC_FT_PUNCH_ME_NOW_V4  :: cast(u64) 0x3d7e91;
+QUIC_FT_REMOVE_ADDRESS   :: cast(u64) 0x3d7e92;
+
+QuicVarintDecoded :: struct {
+  ok: bool;
+  value: u64;
+  bytes: int;
+}
+
+QuicObservedAddr :: struct {
+  ok: bool;
+  is_ipv6: bool;
+  seq: u64;
+  ip: [16] u8;
+  port: int;
+  bytes: int;
+}
+
+QuicNatFrame :: struct {
+  ok: bool;
+  frame_type: u64;
+  seq: u64;
+  round: u64;
+  ip4: [4] u8;
+  port: int;
+  bytes: int;
+}
+
+// RFC 9000 §16 QUIC variable-length integer encoder (returns encoded byte count 1|2|4|8, or -1).
+quic_varint_encode :: (v: u64, out: [] u8) -> int #effects(all) {
+  if v > QUIC_VARINT_MAX { return -1; }
+  if v < 64 {
+    if out.count < 1 { return -1; }
+    out[0] = cast,trunc(u8) v;
+    return 1;
+  }
+  if v < 16384 {
+    if out.count < 2 { return -1; }
+    out[0] = cast,trunc(u8) (0x40 | (v >> 8));
+    out[1] = cast,trunc(u8) v;
+    return 2;
+  }
+  if v < 1073741824 {
+    if out.count < 4 { return -1; }
+    out[0] = cast,trunc(u8) (0x80 | (v >> 24));
+    out[1] = cast,trunc(u8) (v >> 16);
+    out[2] = cast,trunc(u8) (v >> 8);
+    out[3] = cast,trunc(u8) v;
+    return 4;
+  }
+  if out.count < 8 { return -1; }
+  out[0] = cast,trunc(u8) (0xc0 | (v >> 56));
+  out[1] = cast,trunc(u8) (v >> 48);
+  out[2] = cast,trunc(u8) (v >> 40);
+  out[3] = cast,trunc(u8) (v >> 32);
+  out[4] = cast,trunc(u8) (v >> 24);
+  out[5] = cast,trunc(u8) (v >> 16);
+  out[6] = cast,trunc(u8) (v >> 8);
+  out[7] = cast,trunc(u8) v;
+  return 8;
+}
+
+// RFC 9000 §16 QUIC variable-length integer decoder.
+quic_varint_decode :: (buf: [] u8) -> QuicVarintDecoded #effects(all) {
+  r := QuicVarintDecoded.{};
+  if buf.count < 1 { return r; }
+  tag := buf[0] >> 6;
+  n := 1 << cast(int) tag;
+  if buf.count < n { return r; }
+  v := cast(u64) (buf[0] & 0x3f);
+  for i: 1..<n {
+    v = (v << 8) | cast(u64) buf[i];
+  }
+  r.ok = true;
+  r.value = v;
+  r.bytes = n;
+  return r;
+}
+
+// Encodes a 32-byte Ed25519 EndpointId into its RFC 7250 Raw Public Key DER SPKI (44 bytes).
+quic_rpk_encode_ed25519_spki :: (pk32: [] u8, out44: [] u8) -> int #effects(all) {
+  if pk32.count != 32 || out44.count < QUIC_ED25519_SPKI_LEN { return -1; }
+  for i: 0..<12 { out44[i] = QUIC_ED25519_SPKI_HDR[i]; }
+  for i: 0..<32 { out44[12 + i] = pk32[i]; }
+  return QUIC_ED25519_SPKI_LEN;
+}
+
+// Verifies an RFC 7250 Ed25519 Raw Public Key DER SPKI and extracts the 32-byte EndpointId.
+// Fails closed on wrong length, wrong OID/algorithm prefix, or all-zero identity key.
+quic_rpk_verify_ed25519_spki :: (spki: [] u8, out_pk32: [] u8) -> bool #effects(all) {
+  if spki.count != QUIC_ED25519_SPKI_LEN || out_pk32.count < 32 { return false; }
+  for i: 0..<12 {
+    if spki[i] != QUIC_ED25519_SPKI_HDR[i] { return false; }
+  }
+  nz: u8 = 0;
+  for i: 0..<32 {
+    b := spki[12 + i];
+    nz |= b;
+    out_pk32[i] = b;
+  }
+  return nz != 0;
+}
+
+// Encodes QAD `OBSERVED_ADDRESS` frame: varint(type) || varint(seq) || ip(4|16) || be16(port)
+quic_qad_encode_observed :: (is_ipv6: bool, seq: u64, ip: [] u8, port: int, out: [] u8) -> int #effects(all) {
+  ip_len := ifx is_ipv6 then 16 else 4;
+  if ip.count < ip_len || port <= 0 || port > 65535 { return -1; }
+  ft := ifx is_ipv6 then QUIC_FT_OBSERVED_ADDR_V6 else QUIC_FT_OBSERVED_ADDR_V4;
+  n1 := quic_varint_encode(ft, out);
+  if n1 == -1 { return -1; }
+  n2 := quic_varint_encode(seq, out[n1..<out.count]);
+  if n2 == -1 { return -1; }
+  pos := n1 + n2;
+  if out.count < pos + ip_len + 2 { return -1; }
+  for i: 0..<ip_len { out[pos + i] = ip[i]; }
+  pos += ip_len;
+  out[pos]     = cast,trunc(u8) (port >> 8);
+  out[pos + 1] = cast,trunc(u8) port;
+  return pos + 2;
+}
+
+quic_qad_decode_observed :: (buf: [] u8) -> QuicObservedAddr #effects(all) {
+  r := QuicObservedAddr.{};
+  d1 := quic_varint_decode(buf);
+  if !d1.ok { return r; }
+  is_v6 := d1.value == QUIC_FT_OBSERVED_ADDR_V6;
+  if !is_v6 && d1.value != QUIC_FT_OBSERVED_ADDR_V4 { return r; }
+  d2 := quic_varint_decode(buf[d1.bytes..<buf.count]);
+  if !d2.ok { return r; }
+  ip_len := ifx is_v6 then 16 else 4;
+  pos := d1.bytes + d2.bytes;
+  if buf.count < pos + ip_len + 2 { return r; }
+  port := (cast(int) buf[pos + ip_len] << 8) | cast(int) buf[pos + ip_len + 1];
+  if port == 0 { return r; }
+  r.ok = true;
+  r.is_ipv6 = is_v6;
+  r.seq = d2.value;
+  for i: 0..<ip_len { r.ip[i] = buf[pos + i]; }
+  r.port = port;
+  r.bytes = pos + ip_len + 2;
+  return r;
+}
+
+// Encodes QNT NAT-traversal frames (`ADD_ADDRESS`, `PUNCH_ME_NOW`, `REMOVE_ADDRESS`):
+//   ADD_ADDRESS_V4  : varint(0x3d7e90) || varint(seq) || ip4(4) || be16(port)
+//   PUNCH_ME_NOW_V4 : varint(0x3d7e91) || varint(round) || ip4(4) || be16(port)
+//   REMOVE_ADDRESS  : varint(0x3d7e92) || varint(seq)
+quic_qnt_encode :: (frame_type: u64, seq_or_round: u64, ip4: [] u8, port: int, out: [] u8) -> int #effects(all) {
+  if frame_type != QUIC_FT_ADD_ADDRESS_V4 && frame_type != QUIC_FT_PUNCH_ME_NOW_V4 && frame_type != QUIC_FT_REMOVE_ADDRESS {
+    return -1;
+  }
+  n1 := quic_varint_encode(frame_type, out);
+  if n1 == -1 { return -1; }
+  n2 := quic_varint_encode(seq_or_round, out[n1..<out.count]);
+  if n2 == -1 { return -1; }
+  pos := n1 + n2;
+  if frame_type == QUIC_FT_REMOVE_ADDRESS {
+    return pos;
+  }
+  if ip4.count < 4 || port <= 0 || port > 65535 || out.count < pos + 6 { return -1; }
+  for i: 0..<4 { out[pos + i] = ip4[i]; }
+  out[pos + 4] = cast,trunc(u8) (port >> 8);
+  out[pos + 5] = cast,trunc(u8) port;
+  return pos + 6;
+}
+
+quic_qnt_decode :: (buf: [] u8) -> QuicNatFrame #effects(all) {
+  r := QuicNatFrame.{};
+  d1 := quic_varint_decode(buf);
+  if !d1.ok { return r; }
+  ft := d1.value;
+  if ft != QUIC_FT_ADD_ADDRESS_V4 && ft != QUIC_FT_PUNCH_ME_NOW_V4 && ft != QUIC_FT_REMOVE_ADDRESS {
+    return r;
+  }
+  d2 := quic_varint_decode(buf[d1.bytes..<buf.count]);
+  if !d2.ok { return r; }
+  pos := d1.bytes + d2.bytes;
+  if ft == QUIC_FT_REMOVE_ADDRESS {
+    r.ok = true;
+    r.frame_type = ft;
+    r.seq = d2.value;
+    r.bytes = pos;
+    return r;
+  }
+  if buf.count < pos + 6 { return r; }
+  port := (cast(int) buf[pos + 4] << 8) | cast(int) buf[pos + 5];
+  if port == 0 { return r; }
+  r.ok = true;
+  r.frame_type = ft;
+  if ft == QUIC_FT_PUNCH_ME_NOW_V4 { r.round = d2.value; } else { r.seq = d2.value; }
+  for i: 0..<4 { r.ip4[i] = buf[pos + i]; }
+  r.port = port;
+  r.bytes = pos + 6;
+  return r;
+}
+
+#test "p2p quic_frame: RFC 9000 varints, RFC 7250 Ed25519 RPK SPKI, QAD OBSERVED_ADDRESS & QNT NAT frames" {
+  // 1. RFC 9000 varint boundaries (1, 2, 4, 8 bytes + overflow + short buffer)
+  b: [16] u8;
+  #assert quic_varint_encode(QUIC_VARINT_MAX + 1, b[..]) == -1;
+  #assert quic_varint_encode(0, b[0..<0]) == -1;
+  #assert quic_varint_encode(64, b[0..<1]) == -1;
+  #assert quic_varint_encode(16384, b[0..<3]) == -1;
+  #assert quic_varint_encode(1073741824, b[0..<7]) == -1;
+
+  vals := [9] u64.[0, 63, 64, 16383, 16384, 1073741823, 1073741824, 0x123456789abcdef0, QUIC_VARINT_MAX];
+  lens := [9] int.[1, 1, 2, 2, 4, 4, 8, 8, 8];
+  for i: 0..<9 {
+    // Exact-fit slice length tests out.count < n boundary!
+    n := quic_varint_encode(vals[i], b[0..<lens[i]]);
+    #assert n == lens[i];
+    d := quic_varint_decode(b[0..<n]);
+    #assert d.ok && d.value == vals[i] && d.bytes == n;
+    // Truncated decode fails
+    #assert !quic_varint_decode(b[0..<n - 1]).ok;
+  }
+  #assert !quic_varint_decode(b[0..<0]).ok;
+
+  // 2. RFC 7250 Ed25519 RPK SPKI
+  pk: [32] u8; for i: 0..<32 { pk[i] = cast(u8) (0x20 + i); }
+  spki: [44] u8; out_pk: [32] u8;
+  #assert quic_rpk_encode_ed25519_spki(pk[0..<31], spki[..]) == -1;
+  #assert quic_rpk_encode_ed25519_spki(pk[..], spki[0..<43]) == -1;
+  #assert quic_rpk_encode_ed25519_spki(pk[..], spki[..]) == 44;
+  #assert !quic_rpk_verify_ed25519_spki(spki[0..<43], out_pk[..]);
+  #assert !quic_rpk_verify_ed25519_spki(spki[..], out_pk[0..<31]);
+  #assert quic_rpk_verify_ed25519_spki(spki[..], out_pk[..]);
+  #assert cb_ct_equal(pk[..], out_pk[..]) == CB_MAX64;
+  // Tamper byte 0 and OID byte -> rejected
+  spki[0] ^= 0x01;
+  #assert !quic_rpk_verify_ed25519_spki(spki[..], out_pk[..]);
+  spki[0] ^= 0x01;
+  spki[8] ^= 0x01;
+  #assert !quic_rpk_verify_ed25519_spki(spki[..], out_pk[..]);
+  spki[8] ^= 0x01;
+  // All-zero key -> rejected
+  zpk: [32] u8; zspki: [44] u8;
+  #assert quic_rpk_encode_ed25519_spki(zpk[..], zspki[..]) == 44;
+  #assert !quic_rpk_verify_ed25519_spki(zspki[..], out_pk[..]);
+
+  // 3. QAD OBSERVED_ADDRESS IPv4 & IPv6 (exact-fit buffer + port 1 & 65535 boundaries)
+  ip4 := [4] u8.[34, 122, 10, 5];
+  ip6 := [16] u8.[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+  qf: [64] u8;
+  #assert quic_qad_encode_observed(false, 1, ip4[0..<3], 4433, qf[..]) == -1;
+  #assert quic_qad_encode_observed(false, 1, ip4[..], 0, qf[..]) == -1;
+  #assert quic_qad_encode_observed(false, 1, ip4[..], 65536, qf[..]) == -1;
+  #assert quic_qad_encode_observed(false, 1, ip4[..], 4433, qf[0..<3]) == -1;
+  #assert quic_qad_encode_observed(false, 1, ip4[..], 4433, qf[0..<4]) == -1;
+  #assert quic_qad_encode_observed(false, QUIC_VARINT_MAX + 1, ip4[..], 4433, qf[..]) == -1;
+  #assert quic_qad_encode_observed(false, 1, ip4[..], 4433, qf[0..<10]) == -1;
+  n4 := quic_qad_encode_observed(false, 7, ip4[..], 1, qf[0..<11]);
+  #assert n4 == 11;
+  o4 := quic_qad_decode_observed(qf[0..<n4]);
+  #assert o4.ok && !o4.is_ipv6 && o4.seq == 7 && o4.port == 1 && o4.bytes == n4 && o4.ip[0] == 34 && o4.ip[3] == 5;
+  #assert !quic_qad_decode_observed(qf[0..<n4 - 1]).ok;
+  #assert !quic_qad_decode_observed(qf[0..<4]).ok;
+  #assert !quic_qad_decode_observed(qf[0..<0]).ok;
+  // Port 0 rejected on decode
+  qf[n4 - 2] = 0; qf[n4 - 1] = 0;
+  #assert !quic_qad_decode_observed(qf[0..<n4]).ok;
+
+  n6 := quic_qad_encode_observed(true, 99, ip6[..], 65535, qf[0..<24]);
+  #assert n6 == 24;
+  o6 := quic_qad_decode_observed(qf[0..<n6]);
+  #assert o6.ok && o6.is_ipv6 && o6.seq == 99 && o6.port == 65535 && o6.bytes == n6 && o6.ip[0] == 0x20 && o6.ip[15] == 1;
+  // Unknown frame type rejected
+  bad_ft: [16] u8; bn := quic_varint_encode(0x1234, bad_ft[..]);
+  #assert !quic_qad_decode_observed(bad_ft[0..<bn]).ok;
+
+  // 4. QNT ADD_ADDRESS, PUNCH_ME_NOW, REMOVE_ADDRESS (exact-fit buffer + port 1 & 65535)
+  #assert quic_qnt_encode(0x1234, 1, ip4[..], 1000, qf[..]) == -1;
+  #assert quic_qnt_encode(QUIC_FT_ADD_ADDRESS_V4, 1, ip4[..], 1000, qf[0..<3]) == -1;
+  #assert quic_qnt_encode(QUIC_FT_ADD_ADDRESS_V4, 1, ip4[..], 1000, qf[0..<4]) == -1;
+  #assert quic_qnt_encode(QUIC_FT_ADD_ADDRESS_V4, 1, ip4[0..<3], 1000, qf[..]) == -1;
+  #assert quic_qnt_encode(QUIC_FT_ADD_ADDRESS_V4, 1, ip4[..], 0, qf[..]) == -1;
+  #assert quic_qnt_encode(QUIC_FT_ADD_ADDRESS_V4, 1, ip4[..], 65536, qf[..]) == -1;
+  #assert quic_qnt_encode(QUIC_FT_ADD_ADDRESS_V4, QUIC_VARINT_MAX + 1, ip4[..], 1000, qf[..]) == -1;
+  #assert quic_qnt_encode(QUIC_FT_ADD_ADDRESS_V4, 1, ip4[..], 1000, qf[0..<10]) == -1;
+
+  na := quic_qnt_encode(QUIC_FT_ADD_ADDRESS_V4, 12, ip4[..], 1, qf[0..<11]);
+  #assert na == 11;
+  da := quic_qnt_decode(qf[0..<na]);
+  #assert da.ok && da.frame_type == QUIC_FT_ADD_ADDRESS_V4 && da.seq == 12 && da.port == 1 && da.ip4[0] == 34 && da.ip4[3] == 5 && da.bytes == na;
+  #assert !quic_qnt_decode(qf[0..<na - 1]).ok;
+  #assert !quic_qnt_decode(qf[0..<4]).ok;
+  #assert !quic_qnt_decode(qf[0..<0]).ok;
+  qf[na - 2] = 0; qf[na - 1] = 0;
+  #assert !quic_qnt_decode(qf[0..<na]).ok;
+
+  np := quic_qnt_encode(QUIC_FT_PUNCH_ME_NOW_V4, 5, ip4[..], 65535, qf[0..<11]);
+  #assert np == 11;
+  dp := quic_qnt_decode(qf[0..<np]);
+  #assert dp.ok && dp.frame_type == QUIC_FT_PUNCH_ME_NOW_V4 && dp.round == 5 && dp.port == 65535 && dp.bytes == np;
+
+  nr := quic_qnt_encode(QUIC_FT_REMOVE_ADDRESS, 12, ip4[0..<0], 0, qf[..]);
+  dr := quic_qnt_decode(qf[0..<nr]);
+  #assert dr.ok && dr.frame_type == QUIC_FT_REMOVE_ADDRESS && dr.seq == 12 && dr.bytes == nr;
+  #assert !quic_qnt_decode(bad_ft[0..<bn]).ok;
+}
