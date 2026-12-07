@@ -1,0 +1,208 @@
+// #authority Reflexive UDP Address Discovery (QAD-lite) & NetReport Policy
+// Ported from n0-computer/iroh (iroh/src/net_report.rs & iroh-relay/src/quic.rs) (#14441 Wave P1).
+//
+// Wire format for reflexive UDP address probes:
+//   Request  (24 B): "QAD1" (4B) + tx_id (12B) + flags_be32 (4B) + reserved_be32 (4B)
+//   Response (35 B): "QAD2" (4B) + tx_id (12B) + family (1B: 4|6) + port_be16 (2B) + addr (16B)
+//
+// Checks:
+//   ./coax/bin/coax test coax/lib/p2p/net_report.coax --library
+//   ./coax/bin/coax mutate coax/lib/p2p/net_report.coax --root-only
+#load "../crypto/bytes.coax";
+#authority;
+
+P2P_QAD_REQ_BYTES  :: 24;
+P2P_QAD_RESP_BYTES :: 35;
+
+P2P_QAD_FAM_IPV4 :: cast(u8) 4;
+P2P_QAD_FAM_IPV6 :: cast(u8) 6;
+
+P2P_NAT_UNKNOWN              :: 0;
+P2P_NAT_UDP_BLOCKED          :: 1;
+P2P_NAT_ENDPOINT_INDEPENDENT :: 2; // Same external (ip, port) across relays -> holepunch-friendly
+P2P_NAT_MAPPING_VARIES       :: 3; // Symmetric NAT -> external port varies by destination
+
+P2pQadObserved :: struct {
+  ok: bool;
+  tx_id: [12] u8;
+  family: u8;
+  port: int;
+  addr: [16] u8;
+}
+
+p2p_qad_encode_req :: (tx_id12: [] u8, flags: u32, out: [] u8) -> int #effects(all) {
+  if tx_id12.count != 12 || out.count < P2P_QAD_REQ_BYTES { return -1; }
+  out[0] = 'Q'; out[1] = 'A'; out[2] = 'D'; out[3] = '1';
+  for i: 0..<12 { out[4 + i] = tx_id12[i]; }
+  _ = cb_store_be32(out, 16, flags);
+  _ = cb_store_be32(out, 20, 0);
+  return P2P_QAD_REQ_BYTES;
+}
+
+p2p_qad_decode_req_tx :: (pkt: [] u8, tx_out12: [] u8) -> bool #effects(all) {
+  if pkt.count != P2P_QAD_REQ_BYTES || tx_out12.count < 12 { return false; }
+  if pkt[0] != 'Q' || pkt[1] != 'A' || pkt[2] != 'D' || pkt[3] != '1' { return false; }
+  for i: 0..<12 { tx_out12[i] = pkt[4 + i]; }
+  return true;
+}
+
+p2p_qad_encode_resp :: (tx_id12: [] u8, family: u8, port: int, addr16: [] u8, out: [] u8) -> int #effects(all) {
+  if tx_id12.count != 12 || addr16.count < 16 || out.count < P2P_QAD_RESP_BYTES { return -1; }
+  if (family != P2P_QAD_FAM_IPV4 && family != P2P_QAD_FAM_IPV6) || port <= 0 || port > 65535 {
+    return -1;
+  }
+  out[0] = 'Q'; out[1] = 'A'; out[2] = 'D'; out[3] = '2';
+  for i: 0..<12 { out[4 + i] = tx_id12[i]; }
+  out[16] = family;
+  out[17] = cast,trunc(u8) (port >> 8);
+  out[18] = cast,trunc(u8) port;
+  for i: 0..<16 { out[19 + i] = addr16[i]; }
+  return P2P_QAD_RESP_BYTES;
+}
+
+p2p_qad_decode_resp :: (pkt: [] u8, expected_tx12: [] u8) -> P2pQadObserved #effects(all) {
+  r: P2pQadObserved;
+  if pkt.count != P2P_QAD_RESP_BYTES || expected_tx12.count != 12 { return r; }
+  if pkt[0] != 'Q' || pkt[1] != 'A' || pkt[2] != 'D' || pkt[3] != '2' { return r; }
+  if cb_ct_equal(pkt[4..<16], expected_tx12) != CB_MAX64 { return r; }
+  fam := pkt[16];
+  port := (cast(int) pkt[17] << 8) | cast(int) pkt[18];
+  if (fam != P2P_QAD_FAM_IPV4 && fam != P2P_QAD_FAM_IPV6) || port <= 0 {
+    return r;
+  }
+  r.ok = true;
+  for i: 0..<12 { r.tx_id[i] = pkt[4 + i]; }
+  r.family = fam;
+  r.port = port;
+  for i: 0..<16 { r.addr[i] = pkt[19 + i]; }
+  return r;
+}
+
+// Classifies NAT mapping behavior from two independent relay reflexive observations.
+p2p_classify_nat_mapping :: (
+  udp_probe_ok_a: bool,
+  udp_probe_ok_b: bool,
+  same_external_ip: bool,
+  same_external_port: bool
+) -> int #effects() {
+  if !udp_probe_ok_a && !udp_probe_ok_b {
+    return P2P_NAT_UDP_BLOCKED;
+  }
+  if !udp_probe_ok_a || !udp_probe_ok_b {
+    return P2P_NAT_UNKNOWN;
+  }
+  if same_external_ip && same_external_port {
+    return P2P_NAT_ENDPOINT_INDEPENDENT;
+  }
+  return P2P_NAT_MAPPING_VARIES;
+}
+
+// Captive portal probe check against relay `/generate_204`.
+p2p_is_captive_portal :: (http_status: int) -> bool #effects() {
+  return http_status != 204;
+}
+
+// Selects preferred home relay by lowest RTT (ms), keeping current home relay unless
+// the best alternative is at least 10% faster (prevents home-relay oscillation).
+p2p_select_home_relay :: (rtts_ms: [] int, current_idx: int) -> int #effects(all) {
+  best_idx := -1;
+  best_rtt: int;
+  for i: 0..<rtts_ms.count {
+    r := rtts_ms[i];
+    if r <= 0 { continue; }
+    if best_idx < 0 || r < best_rtt {
+      best_idx = i;
+      best_rtt = r;
+    }
+  }
+  if best_idx < 0 { return -1; }
+  if current_idx >= 0 && current_idx < rtts_ms.count {
+    cur := rtts_ms[current_idx];
+    if cur > 0 && best_rtt * 10 > cur * 9 {
+      return current_idx;
+    }
+  }
+  return best_idx;
+}
+
+#test "net_report: QAD-lite request/response codec, tx mismatch refusal, NAT & home relay selection" {
+  tx: [12] u8;
+  for i: 0..<12 { tx[i] = cast(u8) (0x30 + i); }
+  req: [24] u8;
+  for i: 0..<24 { req[i] = 0xff; }
+  #assert p2p_qad_encode_req(tx[..], 0x01020304, req[..]) == P2P_QAD_REQ_BYTES;
+  #assert req[16] == 1 && req[17] == 2 && req[18] == 3 && req[19] == 4;
+  #assert req[20] == 0 && req[21] == 0 && req[22] == 0 && req[23] == 0;
+  #assert p2p_qad_encode_req(tx[0..<11], 0, req[..]) == -1;
+  #assert p2p_qad_encode_req(tx[..], 0, req[0..<23]) == -1;
+
+  tx_rx: [12] u8;
+  #assert p2p_qad_decode_req_tx(req[0..<24], tx_rx[..]);
+  #assert cb_ct_equal(tx[..], tx_rx[..]) == CB_MAX64;
+  #assert !p2p_qad_decode_req_tx(req[0..<23], tx_rx[..]);
+  #assert !p2p_qad_decode_req_tx(req[0..<24], tx_rx[0..<11]);
+  req[0] = 'X'; #assert !p2p_qad_decode_req_tx(req[0..<24], tx_rx[..]); req[0] = 'Q';
+  req[1] = 'X'; #assert !p2p_qad_decode_req_tx(req[0..<24], tx_rx[..]); req[1] = 'A';
+  req[2] = 'X'; #assert !p2p_qad_decode_req_tx(req[0..<24], tx_rx[..]); req[2] = 'D';
+  req[3] = '2'; #assert !p2p_qad_decode_req_tx(req[0..<24], tx_rx[..]);
+
+  ip: [16] u8;
+  ip[0] = 34; ip[1] = 153; ip[2] = 29; ip[3] = 239;
+  resp: [35] u8;
+  #assert p2p_qad_encode_resp(tx[..], P2P_QAD_FAM_IPV4, 51457, ip[..], resp[..]) == P2P_QAD_RESP_BYTES;
+  obs := p2p_qad_decode_resp(resp[0..<35], tx[..]);
+  #assert obs.ok && obs.family == P2P_QAD_FAM_IPV4 && obs.port == 51457 && obs.addr[0] == 34 && obs.addr[3] == 239;
+  #assert obs.tx_id[0] == 0x30 && obs.tx_id[11] == 0x3b;
+
+  #assert p2p_qad_encode_resp(tx[..], P2P_QAD_FAM_IPV6, 1, ip[..], resp[..]) == P2P_QAD_RESP_BYTES;
+  obs1 := p2p_qad_decode_resp(resp[0..<35], tx[..]);
+  #assert obs1.ok && obs1.family == P2P_QAD_FAM_IPV6 && obs1.port == 1;
+
+  #assert p2p_qad_encode_resp(tx[..], P2P_QAD_FAM_IPV6, 65535, ip[..], resp[..]) == P2P_QAD_RESP_BYTES;
+  obs6 := p2p_qad_decode_resp(resp[0..<35], tx[..]);
+  #assert obs6.ok && obs6.family == P2P_QAD_FAM_IPV6 && obs6.port == 65535;
+
+  // Reject invalid resp encodes & decodes
+  #assert p2p_qad_encode_resp(tx[0..<11], P2P_QAD_FAM_IPV4, 1, ip[..], resp[..]) == -1;
+  #assert p2p_qad_encode_resp(tx[..], P2P_QAD_FAM_IPV4, 1, ip[0..<15], resp[..]) == -1;
+  #assert p2p_qad_encode_resp(tx[..], P2P_QAD_FAM_IPV4, 1, ip[..], resp[0..<34]) == -1;
+  #assert p2p_qad_encode_resp(tx[..], 5, 1, ip[..], resp[..]) == -1;
+  #assert p2p_qad_encode_resp(tx[..], P2P_QAD_FAM_IPV4, 0, ip[..], resp[..]) == -1;
+  #assert p2p_qad_encode_resp(tx[..], P2P_QAD_FAM_IPV4, 65536, ip[..], resp[..]) == -1;
+
+  bad_tx := tx; bad_tx[0] ^= 1;
+  #assert !p2p_qad_decode_resp(resp[0..<35], bad_tx[..]).ok;
+  #assert !p2p_qad_decode_resp(resp[0..<34], tx[..]).ok;
+  #assert !p2p_qad_decode_resp(resp[0..<35], tx[0..<11]).ok;
+  resp[0] = 'X'; #assert !p2p_qad_decode_resp(resp[0..<35], tx[..]).ok; resp[0] = 'Q';
+  resp[1] = 'X'; #assert !p2p_qad_decode_resp(resp[0..<35], tx[..]).ok; resp[1] = 'A';
+  resp[2] = 'X'; #assert !p2p_qad_decode_resp(resp[0..<35], tx[..]).ok; resp[2] = 'D';
+  resp[3] = '1'; #assert !p2p_qad_decode_resp(resp[0..<35], tx[..]).ok; resp[3] = '2';
+  resp[16] = 5;  #assert !p2p_qad_decode_resp(resp[0..<35], tx[..]).ok; resp[16] = 4;
+  resp[17] = 0; resp[18] = 0; #assert !p2p_qad_decode_resp(resp[0..<35], tx[..]).ok;
+
+  // NAT mapping classification & captive portal
+  #assert p2p_classify_nat_mapping(false, false, true, true) == P2P_NAT_UDP_BLOCKED;
+  #assert p2p_classify_nat_mapping(true, false, true, true) == P2P_NAT_UNKNOWN;
+  #assert p2p_classify_nat_mapping(false, true, true, true) == P2P_NAT_UNKNOWN;
+  #assert p2p_classify_nat_mapping(true, true, true, true) == P2P_NAT_ENDPOINT_INDEPENDENT;
+  #assert p2p_classify_nat_mapping(true, true, true, false) == P2P_NAT_MAPPING_VARIES;
+  #assert p2p_classify_nat_mapping(true, true, false, true) == P2P_NAT_MAPPING_VARIES;
+  #assert !p2p_is_captive_portal(204) && p2p_is_captive_portal(200) && p2p_is_captive_portal(302);
+
+  // Home relay selection with 10% stickiness & boundary checks (rtt == 1, index 0 wins, tie keeps first)
+  rtts := [3] int.[100, 91, 0];
+  #assert p2p_select_home_relay(rtts[..], 0) == 0; // 91 * 10 = 910 > 900 -> sticky
+  rtts[1] = 90;
+  #assert p2p_select_home_relay(rtts[..], 0) == 1; // 90 * 10 = 900 <= 900 -> switch
+  #assert p2p_select_home_relay(rtts[..], -1) == 1;
+  #assert p2p_select_home_relay(rtts[..], 2) == 1;  // cur RTT == 0 -> switch to valid best
+  #assert p2p_select_home_relay(rtts[..], 3) == 1;  // out-of-range cur -> switch to best
+  rtts_first := [3] int.[1, 1, 50];
+  #assert p2p_select_home_relay(rtts_first[..], -1) == 0;
+  #assert p2p_select_home_relay(rtts_first[..], 0) == 0;
+  rtts_cur1 := [2] int.[1, 1];
+  #assert p2p_select_home_relay(rtts_cur1[..], 1) == 1;
+  rtts_none := [2] int.[0, -5];
+  #assert p2p_select_home_relay(rtts_none[..], 0) == -1;
+}

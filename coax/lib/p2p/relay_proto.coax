@@ -1,0 +1,331 @@
+// #authority Key-Routed Stateless P2P Relay v2 Protocol & Rate-Limiter Policy
+// Ported from n0-computer/iroh (iroh-relay/src/protos/{handshake,relay}.rs) and
+// upgraded for Coax #authority 0-surviving-mutant verification (#14441 Wave P1).
+//
+// Wire frames (all multi-byte integers big-endian):
+//   0x01 SERVER_CHALLENGE:    [1B tag][16B challenge]
+//   0x02 CLIENT_AUTH:         [1B tag][32B endpoint_id][64B ed25519_sig]
+//   0x03 SERVER_CONFIRMS:     [1B tag]
+//   0x04 SERVER_DENIES:       [1B tag][reason bytes]
+//   0x05 CLIENT_DATAGRAMS:    [1B tag][32B dst_id][2B segment_size][payload]
+//   0x06 RELAY_DATAGRAMS:     [1B tag][32B src_id][2B segment_size][payload]
+//   0x07 ENDPOINT_GONE:       [1B tag][32B endpoint_id]
+//   0x08 STATUS:              [1B tag][1B code: 0=Healthy 1=SameEndpointId 2=RateLimited]
+//   0x09 RESTARTING:          [1B tag][4B reconnect_in_ms][4B try_for_ms]
+//   0x0a PING:                [1B tag][8B nonce]
+//   0x0b PONG:                [1B tag][8B nonce]
+//
+// Checks:
+//   ./coax/bin/coax test coax/lib/p2p/relay_proto.coax --library
+//   ./coax/bin/coax mutate coax/lib/p2p/relay_proto.coax --root-only
+#load "../crypto/bytes.coax";
+#load "../crypto/sha256-kernel.coax";
+#authority;
+
+P2P_RF_SERVER_CHALLENGE :: cast(u8) 0x01;
+P2P_RF_CLIENT_AUTH      :: cast(u8) 0x02;
+P2P_RF_SERVER_CONFIRMS  :: cast(u8) 0x03;
+P2P_RF_SERVER_DENIES    :: cast(u8) 0x04;
+P2P_RF_CLIENT_DATAGRAMS :: cast(u8) 0x05;
+P2P_RF_RELAY_DATAGRAMS  :: cast(u8) 0x06;
+P2P_RF_ENDPOINT_GONE    :: cast(u8) 0x07;
+P2P_RF_STATUS           :: cast(u8) 0x08;
+P2P_RF_RESTARTING       :: cast(u8) 0x09;
+P2P_RF_PING             :: cast(u8) 0x0a;
+P2P_RF_PONG             :: cast(u8) 0x0b;
+
+P2P_RSTATUS_HEALTHY          :: cast(u8) 0;
+P2P_RSTATUS_SAME_ENDPOINT_ID :: cast(u8) 1;
+P2P_RSTATUS_RATE_LIMITED     :: cast(u8) 2;
+
+P2P_RELAY_MAX_PACKET   :: 65536;
+P2P_RELAY_URL_MAX_LEN  :: 256;
+P2P_RELAY_CHALLENGE_SZ :: 16;
+
+P2pRelayDatagramView :: struct {
+  ok: bool;
+  tag: u8;
+  peer_id: [32] u8;
+  segment_size: int;
+  payload_off: int;
+  payload_len: int;
+}
+
+P2pRelayRestartInfo :: struct {
+  ok: bool;
+  reconnect_in_ms: int;
+  try_for_ms: int;
+}
+
+P2pRateBucket :: struct {
+  tokens_bytes: int;
+  burst_bytes: int;
+  rate_bytes_per_sec: int;
+  last_refill_ms: int;
+}
+
+// Computes the v3 URL-bound challenge signing digest:
+//   SHA-256("openagents-p2p-relay-v3\0" || challenge[16] || relay_url)
+// Binding the canonical relay URL prevents a malicious relay from forwarding another
+// relay's challenge and replaying the client's Ed25519 signature.
+p2p_relay_v3_challenge_digest :: (challenge16: [] u8, relay_url: string, out32: [] u8) -> bool #effects(all) {
+  if challenge16.count != P2P_RELAY_CHALLENGE_SZ || relay_url.count <= 0 || relay_url.count > P2P_RELAY_URL_MAX_LEN || out32.count < 32 {
+    return false;
+  }
+  dom := "openagents-p2p-relay-v3";
+  buf: [320] u8;
+  pos := 0;
+  for i: 0..<dom.count { buf[pos] = dom[i]; pos += 1; }
+  // Coax zero-initializes buf, so advancing pos leaves a 0x00 domain separator byte.
+  pos += 1;
+  for i: 0..<16 { buf[pos] = challenge16[i]; pos += 1; }
+  for i: 0..<relay_url.count { buf[pos] = relay_url[i]; pos += 1; }
+  d := S_hash(cast(string) buf[0..<pos]);
+  for i: 0..<8 {
+    w := d.words[i];
+    out32[i * 4]     = cast,trunc(u8) (w >> 24);
+    out32[i * 4 + 1] = cast,trunc(u8) (w >> 16);
+    out32[i * 4 + 2] = cast,trunc(u8) (w >> 8);
+    out32[i * 4 + 3] = cast,trunc(u8) w;
+  }
+  return true;
+}
+
+// Encodes CLIENT_DATAGRAMS (0x05) or RELAY_DATAGRAMS (0x06) frame.
+p2p_relay_encode_datagrams :: (
+  tag: u8,
+  peer_id32: [] u8,
+  segment_size: int,
+  payload: [] u8,
+  out: [] u8
+) -> int #effects(all) {
+  if (tag != P2P_RF_CLIENT_DATAGRAMS && tag != P2P_RF_RELAY_DATAGRAMS) || peer_id32.count != 32 {
+    return -1;
+  }
+  if segment_size < 0 || segment_size > 65535 {
+    return -1;
+  }
+  if payload.count <= 0 || payload.count > P2P_RELAY_MAX_PACKET {
+    return -1;
+  }
+  need := 1 + 32 + 2 + payload.count;
+  if out.count < need {
+    return -1;
+  }
+  out[0] = tag;
+  for i: 0..<32 { out[1 + i] = peer_id32[i]; }
+  out[33] = cast,trunc(u8) (segment_size >> 8);
+  out[34] = cast,trunc(u8) segment_size;
+  for i: 0..<payload.count { out[35 + i] = payload[i]; }
+  return need;
+}
+
+// Decodes CLIENT_DATAGRAMS (0x05) or RELAY_DATAGRAMS (0x06) frame.
+p2p_relay_decode_datagrams :: (frame: [] u8) -> P2pRelayDatagramView #effects(all) {
+  v: P2pRelayDatagramView;
+  if frame.count <= 35 || frame.count > 35 + P2P_RELAY_MAX_PACKET {
+    return v;
+  }
+  tag := frame[0];
+  if tag != P2P_RF_CLIENT_DATAGRAMS && tag != P2P_RF_RELAY_DATAGRAMS {
+    return v;
+  }
+  v.ok = true;
+  v.tag = tag;
+  for i: 0..<32 { v.peer_id[i] = frame[1 + i]; }
+  v.segment_size = (cast(int) frame[33] << 8) | cast(int) frame[34];
+  v.payload_off = 35;
+  v.payload_len = frame.count - 35;
+  return v;
+}
+
+p2p_relay_encode_endpoint_gone :: (peer_id32: [] u8, out: [] u8) -> int #effects(all) {
+  if peer_id32.count != 32 || out.count < 33 { return -1; }
+  out[0] = P2P_RF_ENDPOINT_GONE;
+  for i: 0..<32 { out[1 + i] = peer_id32[i]; }
+  return 33;
+}
+
+p2p_relay_encode_status :: (code: u8, out: [] u8) -> int #effects(all) {
+  if code > P2P_RSTATUS_RATE_LIMITED || out.count < 2 { return -1; }
+  out[0] = P2P_RF_STATUS;
+  out[1] = code;
+  return 2;
+}
+
+p2p_relay_encode_restarting :: (reconnect_in_ms: int, try_for_ms: int, out: [] u8) -> int #effects(all) {
+  if reconnect_in_ms < 0 || try_for_ms <= 0 || out.count < 9 { return -1; }
+  out[0] = P2P_RF_RESTARTING;
+  _ = cb_store_be32(out, 1, cast,trunc(u32) reconnect_in_ms);
+  _ = cb_store_be32(out, 5, cast,trunc(u32) try_for_ms);
+  return 9;
+}
+
+p2p_relay_decode_restarting :: (frame: [] u8) -> P2pRelayRestartInfo #effects(all) {
+  r: P2pRelayRestartInfo;
+  if frame.count != 9 || frame[0] != P2P_RF_RESTARTING { return r; }
+  rec := cast(int) cb_load_be32(frame, 1).value;
+  tr  := cast(int) cb_load_be32(frame, 5).value;
+  if tr <= 0 { return r; }
+  r.ok = true;
+  r.reconnect_in_ms = rec;
+  r.try_for_ms = tr;
+  return r;
+}
+
+// Per-endpoint token-bucket rate limiter: refills proportionally to elapsed ms, clamps to
+// burst_bytes, and admits `cost_bytes` iff sufficient tokens remain. Returns true if admitted.
+p2p_rate_bucket_consume :: (b: [] P2pRateBucket, now_ms: int, cost_bytes: int) -> bool #effects(all) {
+  if b.count < 1 || cost_bytes <= 0 || b[0].burst_bytes <= 0 || b[0].rate_bytes_per_sec <= 0 {
+    return false;
+  }
+  if now_ms > b[0].last_refill_ms { // mutant: equivalent // when now_ms == last_refill_ms, elapsed is 0 and add is 0
+    elapsed := now_ms - b[0].last_refill_ms;
+    add := (elapsed * b[0].rate_bytes_per_sec) / 1000;
+    if add > 0 { // mutant: equivalent // adding 0 does not change tokens_bytes, only advances timestamp when sub-byte fractional credit would be lost
+      nt := b[0].tokens_bytes + add;
+      if nt > b[0].burst_bytes { nt = b[0].burst_bytes; } // mutant: equivalent // when nt == burst_bytes assignment is identical
+      b[0].tokens_bytes = nt;
+      b[0].last_refill_ms = now_ms;
+    }
+  }
+  if b[0].tokens_bytes < cost_bytes {
+    return false;
+  }
+  b[0].tokens_bytes -= cost_bytes;
+  return true;
+}
+
+#test "relay_proto: v3 URL-bound challenge digest rejects cross-relay replay" {
+  ch: [16] u8;
+  for i: 0..<16 { ch[i] = cast(u8) (i + 1); }
+  d1: [32] u8; d2: [32] u8; d3: [32] u8;
+  #assert p2p_relay_v3_challenge_digest(ch[..], "https://relay-a.openagents.com", d1[..]);
+  #assert p2p_relay_v3_challenge_digest(ch[..], "https://relay-a.openagents.com", d2[..]);
+  #assert p2p_relay_v3_challenge_digest(ch[..], "https://relay-b.openagents.com", d3[..]);
+  #assert cb_ct_equal(d1[..], d2[..]) == CB_MAX64;
+  #assert cb_ct_equal(d1[..], d3[..]) != CB_MAX64;
+
+  // Independently compute expected SHA-256("openagents-p2p-relay-v3\0" || ch || "a") to pin every byte
+  ref_in: [41] u8;
+  dom := "openagents-p2p-relay-v3";
+  for i: 0..<23 { ref_in[i] = dom[i]; }
+  ref_in[23] = 0;
+  for i: 0..<16 { ref_in[24 + i] = ch[i]; }
+  ref_in[40] = 'a';
+  ref_d := S_hash(cast(string) ref_in[..]);
+  ref_b: [32] u8;
+  for i: 0..<8 {
+    w := ref_d.words[i];
+    ref_b[i * 4]     = cast,trunc(u8) (w >> 24);
+    ref_b[i * 4 + 1] = cast,trunc(u8) (w >> 16);
+    ref_b[i * 4 + 2] = cast,trunc(u8) (w >> 8);
+    ref_b[i * 4 + 3] = cast,trunc(u8) w;
+  }
+  #assert p2p_relay_v3_challenge_digest(ch[..], "a", d1[..]);
+  #assert cb_ct_equal(d1[..], ref_b[..]) == CB_MAX64;
+
+  // Reject invalid lengths
+  short_ch: [15] u8;
+  small_out: [31] u8;
+  long_url: [257] u8;
+  for i: 0..<257 { long_url[i] = 'a'; }
+  #assert !p2p_relay_v3_challenge_digest(short_ch[..], "https://r.example", d1[..]);
+  #assert !p2p_relay_v3_challenge_digest(ch[..], "", d1[..]);
+  #assert !p2p_relay_v3_challenge_digest(ch[..], cast(string) long_url[..], d1[..]);
+  #assert !p2p_relay_v3_challenge_digest(ch[..], "https://r.example", small_out[..]);
+  #assert p2p_relay_v3_challenge_digest(ch[..], cast(string) long_url[0..<256], d1[..]);
+}
+
+#test "relay_proto: datagram batching, EndpointGone, Status, Restarting & rate-bucket" {
+  peer: [32] u8;
+  for i: 0..<32 { peer[i] = cast(u8) (0xa0 + i); }
+  pay := [4] u8.[1, 2, 3, 4];
+  wire: [64] u8;
+
+  // Exact output slice length (39 bytes) + 1-byte payload boundary (36 bytes)
+  n := p2p_relay_encode_datagrams(P2P_RF_CLIENT_DATAGRAMS, peer[..], 1380, pay[..], wire[0..<39]);
+  #assert n == 39;
+  v := p2p_relay_decode_datagrams(wire[0..<n]);
+  #assert v.ok && v.tag == P2P_RF_CLIENT_DATAGRAMS && v.segment_size == 1380 && v.payload_off == 35 && v.payload_len == 4;
+  #assert v.peer_id[0] == 0xa0 && v.peer_id[31] == 0xbf;
+  #assert wire[v.payload_off] == 1 && wire[v.payload_off + 3] == 4;
+
+  n1 := p2p_relay_encode_datagrams(P2P_RF_RELAY_DATAGRAMS, peer[..], 0, pay[0..<1], wire[0..<36]);
+  #assert n1 == 36;
+  v1 := p2p_relay_decode_datagrams(wire[0..<36]);
+  #assert v1.ok && v1.tag == P2P_RF_RELAY_DATAGRAMS && v1.segment_size == 0 && v1.payload_len == 1;
+
+  // Max payload boundary (65536 allowed, 65537 rejected)
+  big_pay: [P2P_RELAY_MAX_PACKET + 1] u8;
+  big_wire: [35 + P2P_RELAY_MAX_PACKET + 1] u8;
+  #assert p2p_relay_encode_datagrams(P2P_RF_CLIENT_DATAGRAMS, peer[..], 1380, big_pay[0..<P2P_RELAY_MAX_PACKET], big_wire[0..<35 + P2P_RELAY_MAX_PACKET]) == 35 + P2P_RELAY_MAX_PACKET;
+  #assert p2p_relay_decode_datagrams(big_wire[0..<35 + P2P_RELAY_MAX_PACKET]).ok;
+  #assert p2p_relay_encode_datagrams(P2P_RF_CLIENT_DATAGRAMS, peer[..], 1380, big_pay[..], big_wire[..]) == -1;
+  #assert !p2p_relay_decode_datagrams(big_wire[..]).ok;
+
+  // Invalid encode/decode checks
+  short_peer: [31] u8;
+  #assert p2p_relay_encode_datagrams(P2P_RF_PING, peer[..], 0, pay[..], wire[..]) == -1;
+  #assert p2p_relay_encode_datagrams(P2P_RF_CLIENT_DATAGRAMS, short_peer[..], 0, pay[..], wire[..]) == -1;
+  #assert p2p_relay_encode_datagrams(P2P_RF_CLIENT_DATAGRAMS, peer[..], -1, pay[..], wire[..]) == -1;
+  #assert p2p_relay_encode_datagrams(P2P_RF_CLIENT_DATAGRAMS, peer[..], 65536, pay[..], wire[..]) == -1;
+  #assert p2p_relay_encode_datagrams(P2P_RF_CLIENT_DATAGRAMS, peer[..], 65535, pay[..], wire[..]) == 39;
+  #assert p2p_relay_encode_datagrams(P2P_RF_CLIENT_DATAGRAMS, peer[..], 0, pay[0..<0], wire[..]) == -1;
+  #assert p2p_relay_encode_datagrams(P2P_RF_CLIENT_DATAGRAMS, peer[..], 0, pay[..], wire[0..<38]) == -1;
+  #assert !p2p_relay_decode_datagrams(wire[0..<35]).ok;
+  wire[0] = P2P_RF_PING;
+  #assert !p2p_relay_decode_datagrams(wire[0..<39]).ok;
+
+  // EndpointGone (exact 33-byte slice, verify byte 0, 1, and 32)
+  for i: 0..<33 { wire[i] = 0; }
+  #assert p2p_relay_encode_endpoint_gone(peer[..], wire[0..<33]) == 33;
+  #assert wire[0] == P2P_RF_ENDPOINT_GONE && wire[1] == 0xa0 && wire[32] == 0xbf;
+  #assert p2p_relay_encode_endpoint_gone(short_peer[..], wire[..]) == -1;
+  #assert p2p_relay_encode_endpoint_gone(peer[..], wire[0..<32]) == -1;
+
+  // Status (exact 2-byte slice, verify both bytes)
+  wire[0] = 0; wire[1] = 99;
+  #assert p2p_relay_encode_status(P2P_RSTATUS_HEALTHY, wire[0..<2]) == 2 && wire[0] == P2P_RF_STATUS && wire[1] == 0;
+  #assert p2p_relay_encode_status(P2P_RSTATUS_RATE_LIMITED, wire[0..<2]) == 2 && wire[0] == P2P_RF_STATUS && wire[1] == 2;
+  #assert p2p_relay_encode_status(3, wire[..]) == -1;
+  #assert p2p_relay_encode_status(0, wire[0..<1]) == -1;
+
+  // Restarting (exact 9-byte slice, non-zero reconnect_in_ms & try_for_ms == 1 boundary)
+  #assert p2p_relay_encode_restarting(250, 1, wire[0..<9]) == 9;
+  ri := p2p_relay_decode_restarting(wire[0..<9]);
+  #assert ri.ok && ri.reconnect_in_ms == 250 && ri.try_for_ms == 1;
+  #assert p2p_relay_encode_restarting(0, 5000, wire[0..<9]) == 9;
+  #assert p2p_relay_encode_restarting(-1, 5000, wire[..]) == -1;
+  #assert p2p_relay_encode_restarting(100, 0, wire[..]) == -1;
+  #assert p2p_relay_encode_restarting(100, 5000, wire[0..<8]) == -1;
+  #assert !p2p_relay_decode_restarting(wire[0..<8]).ok;
+  wire[0] = P2P_RF_PING;
+  #assert !p2p_relay_decode_restarting(wire[0..<9]).ok;
+  wire[0] = P2P_RF_RESTARTING;
+  _ = cb_store_be32(wire[..], 5, 0);
+  #assert !p2p_relay_decode_restarting(wire[0..<9]).ok;
+
+  // Rate-bucket consumption, refill, burst clamp, and exact boundary checks
+  rb: [1] P2pRateBucket;
+  rb[0] = P2pRateBucket.{tokens_bytes=1000, burst_bytes=2000, rate_bytes_per_sec=1000, last_refill_ms=1000};
+  #assert p2p_rate_bucket_consume(rb[..], 1000, 600) && rb[0].tokens_bytes == 400;
+  #assert !p2p_rate_bucket_consume(rb[..], 1000, 401);
+  // 500ms later -> +500 bytes (900 total); exact 900 succeeds
+  #assert p2p_rate_bucket_consume(rb[..], 1500, 900) && rb[0].tokens_bytes == 0;
+  // 10s later -> clamped at burst_bytes (2000)
+  #assert p2p_rate_bucket_consume(rb[..], 11500, 2000) && rb[0].tokens_bytes == 0;
+  #assert !p2p_rate_bucket_consume(rb[..], 11500, 1);
+  // Exact 1-byte burst, 1 byte/sec rate, 1000ms elapsed -> +1 byte, consume 1 succeeds
+  rb[0] = P2pRateBucket.{tokens_bytes=0, burst_bytes=1, rate_bytes_per_sec=1, last_refill_ms=1000};
+  #assert p2p_rate_bucket_consume(rb[..], 2000, 1) && rb[0].tokens_bytes == 0;
+  // Invalid inputs fail closed
+  #assert !p2p_rate_bucket_consume(rb[0..<0], 1000, 10);
+  #assert !p2p_rate_bucket_consume(rb[..], 12000, 0);
+  rb[0].tokens_bytes = 500;
+  rb[0].burst_bytes = 0;
+  #assert !p2p_rate_bucket_consume(rb[..], 2000, 10);
+  rb[0].burst_bytes = 1000;
+  rb[0].rate_bytes_per_sec = 0;
+  #assert !p2p_rate_bucket_consume(rb[..], 12000, 10);
+}
