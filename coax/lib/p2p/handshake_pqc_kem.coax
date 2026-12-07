@@ -1,0 +1,58 @@
+// Hybrid X25519 + ML-KEM-768 Key Exchange Wrapper (Wave P2, #14442).
+// Connects `#authority` `handshake_pqc.coax` KDF & downgrade policy to
+// `@coax/crypto/x25519.coax` and `@coax/crypto/ml_kem.coax`.
+#load "./handshake_pqc.coax";
+#load "../crypto/x25519.coax";
+#load "../crypto/ml_kem.coax";
+
+p2p_hybrid_host_keygen :: (seed64: [] u8, ek: [] u8, dk: [] u8) -> bool #effects(all) {
+  if seed64.count != P2P_MLKEM768_SEED_LEN || ek.count != P2P_MLKEM768_EK_LEN || dk.count != P2P_MLKEM768_DK_LEN {
+    return false;
+  }
+  return mlkem768_keygen_internal(seed64, ek, dk);
+}
+
+p2p_hybrid_client_encaps :: (ek: [] u8, m32: [] u8, ct: [] u8, ss: [] u8) -> bool #effects(all) {
+  if ek.count != P2P_MLKEM768_EK_LEN || m32.count != 32 || ct.count != P2P_MLKEM768_CT_LEN || ss.count != P2P_MLKEM768_SS_LEN {
+    return false;
+  }
+  return mlkem768_encaps_internal(ek, m32, ct, ss);
+}
+
+p2p_hybrid_host_decaps :: (dk: [] u8, ct: [] u8, ss: [] u8) -> bool #effects(all) {
+  if dk.count != P2P_MLKEM768_DK_LEN || ct.count != P2P_MLKEM768_CT_LEN || ss.count != P2P_MLKEM768_SS_LEN {
+    return false;
+  }
+  return mlkem768_decaps_internal(dk, ct, ss);
+}
+
+#test "p2p handshake_pqc_kem: full X25519 + ML-KEM-768 end-to-end key agreement" {
+  seed64: [64] u8; for i: 0..<64 { seed64[i] = cast(u8) (i + 1); }
+  ek: [1184] u8; dk: [2400] u8;
+  m32: [32] u8; for i: 0..<32 { m32[i] = cast(u8) (0xa0 + i); }
+  ct: [1088] u8; cli_pq: [32] u8; host_pq: [32] u8;
+  #assert (p2p_hybrid_host_keygen(seed64[..], ek[..], dk[..]));
+  #assert (p2p_hybrid_client_encaps(ek[..], m32[..], ct[..], cli_pq[..]));
+  #assert (p2p_hybrid_host_decaps(dk[..], ct[..], host_pq[..]));
+  #assert (cb_ct_equal(cli_pq[..], host_pq[..]) == CB_MAX64);
+
+  claim_secret: [32] u8; host_sk: [32] u8; host_pk: [32] u8;
+  cli_eph_sk: [32] u8; cli_eph_pk: [32] u8; cli_pk: [32] u8; sid_hex: [32] u8;
+  for i: 0..<32 {
+    claim_secret[i] = cast(u8) (0x10 + i);
+    host_sk[i] = cast(u8) (0x30 + i);
+    cli_eph_sk[i] = cast(u8) (0x50 + i);
+    cli_pk[i] = cast(u8) (0x70 + i);
+    sid_hex[i] = 'a';
+  }
+  #assert (x25519_public_from_secret(host_sk[..], host_pk[..]));
+  #assert (x25519_public_from_secret(cli_eph_sk[..], cli_eph_pk[..]));
+  x_c: [32] u8; x_h: [32] u8;
+  #assert (x25519_ecdh(cli_eph_sk[..], host_pk[..], x_c[..]));
+  #assert (x25519_ecdh(host_sk[..], cli_eph_pk[..], x_h[..]));
+  c2h_c: [32] u8; h2c_c: [32] u8; c2h_h: [32] u8; h2c_h: [32] u8;
+  #assert (p2p_hybrid_derive_keys(claim_secret[..], x_c[..], cli_pq[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_c[..], h2c_c[..]));
+  #assert (p2p_hybrid_derive_keys(claim_secret[..], x_h[..], host_pq[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_h[..], h2c_h[..]));
+  #assert (cb_ct_equal(c2h_c[..], c2h_h[..]) == CB_MAX64);
+  #assert (cb_ct_equal(h2c_c[..], h2c_h[..]) == CB_MAX64);
+}

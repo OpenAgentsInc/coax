@@ -1,0 +1,220 @@
+// Reliable E2EE Frame Carrier over Coax #authority BEP 29 uTP + BiasedRttPathSelector
+// (Wave P2, #14442).
+//
+// Carries arbitrary-length AEAD wire frames (such as HTUN_MSG_DATA up to 32 KiB)
+// over Coax's #authority uTP reliable SACK + LEDBAT stream (`@coax/bittorrent/utp.coax`)
+// while delegating Relay <-> Direct-UDP selection and failover to `#authority`
+// `p2p_select_best_path` (`@coax/p2p/path_selector.coax`).
+//
+// Framing over the uTP byte stream:
+//   [u32_be(frame_len)][frame_bytes(frame_len)]
+#load "../bittorrent/utp.coax";
+#load "./path_selector.coax";
+
+P2P_UTP_SLOT_CAP  :: 1200;
+P2P_UTP_RING_LEN  :: BT_UTP_WIN * P2P_UTP_SLOT_CAP;
+P2P_UTP_MAX_FRAME :: 32768;
+P2P_UTP_RX_CAP    :: 65536;
+
+P2P_TX_NONE   :: 0;
+P2P_TX_RELAY  :: 1;
+P2P_TX_DIRECT :: 2;
+
+P2P_IDX_RELAY  :: 0;
+P2P_IDX_DIRECT :: 1;
+
+P2pUtpCarrier :: struct {
+  utp: [1] BtUtpConn;
+  paths: [2] P2pPathCandidate;
+  current_path_idx: int = -1;
+  direct_last_rx_us: int;
+  direct_fail_timeout_us: int = 2500000;
+  rx_buf: [P2P_UTP_RX_CAP] u8;
+  rx_len: int;
+  direct_packets_rx: int;
+  direct_packets_tx: int;
+  relay_frames_tx: int;
+  direct_frames_tx: int;
+}
+
+p2p_utp_carrier_init :: (
+  c: [] P2pUtpCarrier,
+  init_conn_id: int,
+  init_seq: int,
+  relay_rtt_us: int,
+  now_us: int
+) -> bool #effects(all) {
+  if c.count < 1 || relay_rtt_us < 0 || now_us < 0 { return false; }
+  c[0] = P2pUtpCarrier.{};
+  if !bt_utp_conn_init(c[0].utp[..], P2P_UTP_SLOT_CAP, init_conn_id, init_seq) {
+    return false;
+  }
+  c[0].paths[P2P_IDX_RELAY] = P2pPathCandidate.{ active = true, kind = P2P_PATH_KIND_RELAY, rtt_us = relay_rtt_us };
+  c[0].paths[P2P_IDX_DIRECT] = P2pPathCandidate.{ active = false, kind = P2P_PATH_KIND_IPV4, rtt_us = 0 };
+  c[0].current_path_idx = P2P_IDX_RELAY;
+  c[0].direct_last_rx_us = 0;
+  return true;
+}
+
+p2p_utp_mark_direct_alive :: (c: [] P2pUtpCarrier, rtt_us: int, now_us: int) #effects(all) {
+  if c.count < 1 || rtt_us < 0 { return; }
+  c[0].paths[P2P_IDX_DIRECT].active = true;
+  c[0].paths[P2P_IDX_DIRECT].rtt_us = rtt_us;
+  c[0].direct_last_rx_us = now_us;
+}
+
+p2p_utp_mark_relay_alive :: (c: [] P2pUtpCarrier, rtt_us: int) #effects(all) {
+  if c.count < 1 || rtt_us < 0 { return; }
+  c[0].paths[P2P_IDX_RELAY].active = true;
+  c[0].paths[P2P_IDX_RELAY].rtt_us = rtt_us;
+}
+
+p2p_utp_mark_direct_down :: (c: [] P2pUtpCarrier) #effects(all) {
+  if c.count < 1 { return; }
+  c[0].paths[P2P_IDX_DIRECT].active = false;
+}
+
+// Evaluates path liveness + #authority BiasedRttPathSelector to choose TX path.
+p2p_utp_choose_tx_path :: (c: [] P2pUtpCarrier, now_us: int) -> int #effects(all) {
+  if c.count < 1 { return P2P_TX_NONE; }
+  if c[0].paths[P2P_IDX_DIRECT].active &&
+     c[0].direct_fail_timeout_us > 0 &&
+     c[0].direct_last_rx_us > 0 &&
+     now_us - c[0].direct_last_rx_us >= c[0].direct_fail_timeout_us {
+    c[0].paths[P2P_IDX_DIRECT].active = false;
+  }
+  if c[0].utp[0].state != BT_UTP_CONNECTED {
+    c[0].paths[P2P_IDX_DIRECT].active = false;
+  }
+  best := p2p_select_best_path(c[0].paths[..], c[0].current_path_idx);
+  c[0].current_path_idx = best;
+  if best == P2P_IDX_DIRECT { return P2P_TX_DIRECT; }
+  if best == P2P_IDX_RELAY  { return P2P_TX_RELAY; }
+  return P2P_TX_NONE;
+}
+
+// Queues a length-prefixed encrypted wire frame into the uTP TX ring.
+// Returns total queued bytes (4 + wire.count) on success, or -1 if not connected / full / oversized.
+p2p_utp_enqueue_frame :: (c: [] P2pUtpCarrier, tx_ring: [] u8, wire: [] u8) -> int #effects(all) {
+  if c.count < 1 || wire.count <= 0 || wire.count > P2P_UTP_MAX_FRAME { return -1; }
+  if c[0].utp[0].state != BT_UTP_CONNECTED { return -1; }
+  hdr: [4] u8;
+  wl := cast(u32) wire.count;
+  hdr[0] = cast,trunc(u8) (wl >> 24);
+  hdr[1] = cast,trunc(u8) (wl >> 16);
+  hdr[2] = cast,trunc(u8) (wl >> 8);
+  hdr[3] = cast,trunc(u8) wl;
+  q1 := bt_utp_queue_data(c[0].utp[..], tx_ring, hdr[..]);
+  if q1 != 4 { return -1; }
+  q2 := bt_utp_queue_data(c[0].utp[..], tx_ring, wire);
+  if q2 != wire.count { return -1; }
+  c[0].direct_frames_tx += 1;
+  return 4 + wire.count;
+}
+
+// Feeds one incoming UDP datagram into the uTP engine and appends any newly in-order
+// delivered stream bytes into `c[0].rx_buf`. Returns number of bytes appended, or < 0 on error.
+p2p_utp_on_udp :: (
+  c: [] P2pUtpCarrier,
+  rx_ring: [] u8,
+  now_us: int,
+  udp_pkt: [] u8
+) -> int #effects(all) {
+  if c.count < 1 { return -1; }
+  avail := P2P_UTP_RX_CAP - c[0].rx_len;
+  if avail <= 0 { return -1; }
+  got := bt_utp_on_udp(c[0].utp[..], rx_ring, now_us, udp_pkt, c[0].rx_buf[c[0].rx_len..<P2P_UTP_RX_CAP]);
+  if got < 0 { return got; }
+  c[0].rx_len += got;
+  c[0].direct_packets_rx += 1;
+  rtt := cast(int) c[0].utp[0].reply_micro_us;
+  if rtt <= 0 || rtt > 2000000 { rtt = 2000; }
+  if c[0].utp[0].state == BT_UTP_CONNECTED {
+    p2p_utp_mark_direct_alive(c, rtt, now_us);
+  }
+  return got;
+}
+
+// Pops the next complete length-prefixed wire frame from `c[0].rx_buf` into `out_frame`.
+// Returns frame length (> 0), 0 if more bytes are needed, or -1 if malformed / out_frame too small.
+p2p_utp_pop_frame :: (c: [] P2pUtpCarrier, out_frame: [] u8) -> int #effects(all) {
+  if c.count < 1 || c[0].rx_len < 4 { return 0; }
+  flen := (cast(int) c[0].rx_buf[0] << 24) |
+          (cast(int) c[0].rx_buf[1] << 16) |
+          (cast(int) c[0].rx_buf[2] << 8) |
+          cast(int) c[0].rx_buf[3];
+  if flen <= 0 || flen > P2P_UTP_MAX_FRAME { return -1; }
+  need := 4 + flen;
+  if c[0].rx_len < need { return 0; }
+  if out_frame.count < flen { return -1; }
+  for i: 0..<flen { out_frame[i] = c[0].rx_buf[4 + i]; }
+  rem := c[0].rx_len - need;
+  for i: 0..<rem { c[0].rx_buf[i] = c[0].rx_buf[need + i]; }
+  c[0].rx_len = rem;
+  return flen;
+}
+
+#test "p2p transport_utp_e2ee: multi-chunk frame transfer with packet drop + PathSelector failover" {
+  a: [1] P2pUtpCarrier;
+  b: [1] P2pUtpCarrier;
+  a_tx: [P2P_UTP_RING_LEN] u8; a_rx: [P2P_UTP_RING_LEN] u8;
+  b_tx: [P2P_UTP_RING_LEN] u8; b_rx: [P2P_UTP_RING_LEN] u8;
+
+  now := 1000000;
+  #assert (p2p_utp_carrier_init(a[..], 1000, 1, 25000, now));
+  #assert (p2p_utp_carrier_init(b[..], 2000, 1, 25000, now));
+
+  // Before uTP handshake completes, PathSelector chooses Relay
+  #assert (p2p_utp_choose_tx_path(a[..], now) == P2P_TX_RELAY);
+
+  // SYN -> B -> STATE -> A
+  pkt: [2048] u8;
+  sn := bt_utp_start_connect(a[0].utp[..], now, pkt[..]);
+  #assert (sn == BT_UTP_HDR_BYTES);
+  #assert (p2p_utp_on_udp(b[..], b_rx[..], now + 2000, pkt[0..<sn]) == 0);
+  an := bt_utp_poll_send(b[0].utp[..], b_tx[..], now + 2000, pkt[..]);
+  #assert (an == BT_UTP_HDR_BYTES);
+  #assert (p2p_utp_on_udp(a[..], a_rx[..], now + 4000, pkt[0..<an]) == 0);
+  #assert (a[0].utp[0].state == BT_UTP_CONNECTED);
+  #assert (b[0].utp[0].state == BT_UTP_CONNECTED);
+
+  // Now Direct-UDP is selected over 25ms Relay!
+  #assert (p2p_utp_choose_tx_path(a[..], now + 5000) == P2P_TX_DIRECT);
+
+  // Enqueue a 5000-byte encrypted frame (spans 5 uTP MSS segments) and drop packet #2 once
+  frame_in: [5000] u8;
+  for i: 0..<5000 { frame_in[i] = cast,trunc(u8) ((i * 7 + 13) & 255); }
+  #assert (p2p_utp_enqueue_frame(a[..], a_tx[..], frame_in[..]) == 5004);
+
+  t := now + 10000;
+  sent_count := 0;
+  dropped_once := false;
+  frame_out: [5000] u8;
+  got_len := 0;
+  for step: 0..<80 {
+    pn := bt_utp_poll_send(a[0].utp[..], a_tx[..], t, pkt[..]);
+    if pn > 0 {
+      sent_count += 1;
+      if sent_count == 2 && !dropped_once {
+        dropped_once = true;
+      } else {
+        #assert (p2p_utp_on_udp(b[..], b_rx[..], t + 1000, pkt[0..<pn]) >= 0);
+      }
+    }
+    rn := bt_utp_poll_send(b[0].utp[..], b_tx[..], t + 1000, pkt[..]);
+    if rn > 0 {
+      #assert (p2p_utp_on_udp(a[..], a_rx[..], t + 2000, pkt[0..<rn]) >= 0);
+    }
+    if got_len == 0 {
+      got_len = p2p_utp_pop_frame(b[..], frame_out[..]);
+      if got_len > 0 { break; }
+    }
+    t += 40000;
+  }
+  #assert (dropped_once);
+  #assert (got_len == 5000);
+  for i: 0..<5000 { #assert (frame_out[i] == frame_in[i]); }
+
+  // Silence timeout (> 2.5s) automatically fails back to Relay!
+  #assert (p2p_utp_choose_tx_path(a[..], t + 3000000) == P2P_TX_RELAY);
+}

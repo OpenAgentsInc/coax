@@ -1,0 +1,288 @@
+// Hybrid Post-Quantum Key Exchange (X25519 + ML-KEM-768) KDF & Downgrade-Refusal Policy
+// for @coax/p2p and OpenAgents Cloud GPU E2EE Tunnels (Wave P2, #14442).
+//
+// Combines classical X25519 ECDH (32-byte shared secret) with FIPS 203 ML-KEM-768
+// (32-byte shared secret, 1184-byte ek, 2400-byte dk, 1088-byte ct) via RFC 5869
+// HKDF-SHA256:
+//   ikm = x25519_ss(32) || mlkem768_ss(32)
+//   prk = HKDF-Extract(salt = claim_secret(32), ikm = ikm(64))
+//   info = "oa-infer-tunnel-v2:hybrid-mlkem768:keys:" || sid_hex(32) || host_pk(32) || client_pk(32) || client_eph_pk(32)
+//   okm(64) = HKDF-Expand(prk, info, 64) -> c2h_key(32) || h2c_key(32)
+//
+// Phase-1 hybrid claim MAC binds SHA-256(mlkem768_ct) so a MITM cannot strip or swap
+// the post-quantum ciphertext without invalidating the claim authenticator.
+#load "../crypto/bytes.coax";
+#load "../crypto/sha256.coax";
+#load "../crypto/hmac.coax";
+#load "../crypto/hkdf.coax";
+#authority;
+
+P2P_KEX_MODE_X25519_V1          :: 1;
+P2P_KEX_MODE_HYBRID_MLKEM768_V2 :: 2;
+
+P2P_KEX_OK                 :: 0;
+P2P_KEX_DENY_UNKNOWN_MODE  :: -1;
+P2P_KEX_DENY_DOWNGRADE     :: -2;
+P2P_KEX_DENY_MISSING_CT    :: -3;
+P2P_KEX_DENY_UNEXPECTED_CT :: -4;
+
+P2P_MLKEM768_SEED_LEN :: 64;
+P2P_MLKEM768_EK_LEN   :: 1184;
+P2P_MLKEM768_DK_LEN   :: 2400;
+P2P_MLKEM768_CT_LEN   :: 1088;
+P2P_MLKEM768_SS_LEN   :: 32;
+
+// #authority admission check enforcing post-quantum downgrade refusal.
+p2p_kex_admit :: (require_pqc: bool, offered_mode: int, has_mlkem_ct: bool) -> int #effects(all) {
+  if offered_mode == P2P_KEX_MODE_X25519_V1 {
+    if require_pqc { return P2P_KEX_DENY_DOWNGRADE; }
+    if has_mlkem_ct { return P2P_KEX_DENY_UNEXPECTED_CT; }
+    return P2P_KEX_OK;
+  }
+  if offered_mode == P2P_KEX_MODE_HYBRID_MLKEM768_V2 {
+    if !has_mlkem_ct { return P2P_KEX_DENY_MISSING_CT; }
+    return P2P_KEX_OK;
+  }
+  return P2P_KEX_DENY_UNKNOWN_MODE;
+}
+
+p2p_hybrid_cat_str :: (dst: [] u8, off: int, s: string) -> int #effects(all) {
+  for i: 0..<s.count { dst[off + i] = s[i]; }
+  return off + s.count;
+}
+
+p2p_hybrid_cat_bytes :: (dst: [] u8, off: int, src: [] u8, n: int) -> int #effects(all) {
+  for i: 0..<n { dst[off + i] = src[i]; }
+  return off + n;
+}
+
+// Computes Phase-1 Hybrid Claim MAC:
+//   HMAC-SHA256(claim_secret32, "oa-infer-tunnel-v2:claim:" || sid_hex(32) || host_pk(32) || client_pk(32) || client_eph_pk(32) || SHA256(mlkem_ct)(32))
+p2p_hybrid_claim_mac :: (
+  claim_secret: [] u8,
+  sid_hex: [] u8,
+  host_pk: [] u8,
+  client_pk: [] u8,
+  client_eph_pk: [] u8,
+  mlkem_ct: [] u8,
+  out32: [] u8
+) -> bool #effects(all) {
+  if claim_secret.count < 32 || sid_hex.count != 32 || host_pk.count < 32 ||
+     client_pk.count < 32 || client_eph_pk.count < 32 ||
+     mlkem_ct.count != P2P_MLKEM768_CT_LEN || out32.count < 32 {
+    return false;
+  }
+  ct_hash: [32] u8;
+  _ = sha256_hash_checked(mlkem_ct, ct_hash[..], false);
+  msg: [185] u8;
+  n := p2p_hybrid_cat_str(msg[..], 0, "oa-infer-tunnel-v2:claim:");
+  n = p2p_hybrid_cat_bytes(msg[..], n, sid_hex, 32);
+  n = p2p_hybrid_cat_bytes(msg[..], n, host_pk, 32);
+  n = p2p_hybrid_cat_bytes(msg[..], n, client_pk, 32);
+  n = p2p_hybrid_cat_bytes(msg[..], n, client_eph_pk, 32);
+  n = p2p_hybrid_cat_bytes(msg[..], n, ct_hash[..], 32);
+  return hmac_sha256_checked(claim_secret[0..<32], msg[0..<n], out32[0..<32], false) == SHA_OK;
+}
+
+// Derives directional ChaCha20-Poly1305 session keys from hybrid X25519 + ML-KEM-768 secrets.
+p2p_hybrid_derive_keys :: (
+  claim_secret: [] u8,
+  x25519_ss: [] u8,
+  mlkem_ss: [] u8,
+  sid_hex: [] u8,
+  host_pk: [] u8,
+  client_pk: [] u8,
+  client_eph_pk: [] u8,
+  c2h_key: [] u8,
+  h2c_key: [] u8
+) -> bool #effects(all) {
+  if claim_secret.count < 32 || x25519_ss.count < 32 || mlkem_ss.count < 32 ||
+     sid_hex.count != 32 || host_pk.count < 32 || client_pk.count < 32 ||
+     client_eph_pk.count < 32 || c2h_key.count < 32 || h2c_key.count < 32 {
+    return false;
+  }
+  ikm: [64] u8;
+  defer { secure_zero(ikm[..]); } // mutant: equivalent // stack wipe on return not observable by caller
+  for i: 0..<32 {
+    ikm[i] = x25519_ss[i];
+    ikm[32 + i] = mlkem_ss[i];
+  }
+  prk: [32] u8;
+  defer { secure_zero(prk[..]); } // mutant: equivalent // stack wipe on return not observable by caller
+  _ = hkdf_extract_checked(claim_secret[0..<32], ikm[..], prk[..], false);
+
+  info: [168] u8;
+  n := p2p_hybrid_cat_str(info[..], 0, "oa-infer-tunnel-v2:hybrid-mlkem768:keys:");
+  n = p2p_hybrid_cat_bytes(info[..], n, sid_hex, 32);
+  n = p2p_hybrid_cat_bytes(info[..], n, host_pk, 32);
+  n = p2p_hybrid_cat_bytes(info[..], n, client_pk, 32);
+  n = p2p_hybrid_cat_bytes(info[..], n, client_eph_pk, 32);
+
+  okm: [64] u8;
+  defer { secure_zero(okm[..]); } // mutant: equivalent // stack wipe on return not observable by caller
+  _ = hkdf_expand_checked(prk[..], info[0..<n], okm[..], 64, false);
+  for i: 0..<32 {
+    c2h_key[i] = okm[i];
+    h2c_key[i] = okm[32 + i];
+  }
+  return true;
+}
+
+// Computes Phase-1 Hybrid Confirm MAC:
+//   HMAC-SHA256(h2c_key32, "oa-infer-tunnel-v2:confirm:" || sid_hex(32) || host_pk(32) || client_pk(32))
+p2p_hybrid_confirm_mac :: (
+  h2c_key: [] u8,
+  sid_hex: [] u8,
+  host_pk: [] u8,
+  client_pk: [] u8,
+  out32: [] u8
+) -> bool #effects(all) {
+  if h2c_key.count < 32 || sid_hex.count != 32 || host_pk.count < 32 ||
+     client_pk.count < 32 || out32.count < 32 {
+    return false;
+  }
+  msg: [123] u8;
+  n := p2p_hybrid_cat_str(msg[..], 0, "oa-infer-tunnel-v2:confirm:");
+  n = p2p_hybrid_cat_bytes(msg[..], n, sid_hex, 32);
+  n = p2p_hybrid_cat_bytes(msg[..], n, host_pk, 32);
+  n = p2p_hybrid_cat_bytes(msg[..], n, client_pk, 32);
+  return hmac_sha256_checked(h2c_key[0..<32], msg[0..<n], out32[0..<32], false) == SHA_OK;
+}
+
+#test "p2p handshake_pqc: admission and downgrade refusal" {
+  #assert (p2p_kex_admit(false, P2P_KEX_MODE_X25519_V1, false) == P2P_KEX_OK);
+  #assert (p2p_kex_admit(false, P2P_KEX_MODE_X25519_V1, true) == P2P_KEX_DENY_UNEXPECTED_CT);
+  #assert (p2p_kex_admit(true, P2P_KEX_MODE_X25519_V1, false) == P2P_KEX_DENY_DOWNGRADE);
+  #assert (p2p_kex_admit(true, P2P_KEX_MODE_X25519_V1, true) == P2P_KEX_DENY_DOWNGRADE);
+  #assert (p2p_kex_admit(true, P2P_KEX_MODE_HYBRID_MLKEM768_V2, true) == P2P_KEX_OK);
+  #assert (p2p_kex_admit(false, P2P_KEX_MODE_HYBRID_MLKEM768_V2, true) == P2P_KEX_OK);
+  #assert (p2p_kex_admit(true, P2P_KEX_MODE_HYBRID_MLKEM768_V2, false) == P2P_KEX_DENY_MISSING_CT);
+  #assert (p2p_kex_admit(false, P2P_KEX_MODE_HYBRID_MLKEM768_V2, false) == P2P_KEX_DENY_MISSING_CT);
+  #assert (p2p_kex_admit(false, 0, false) == P2P_KEX_DENY_UNKNOWN_MODE);
+  #assert (p2p_kex_admit(true, 3, true) == P2P_KEX_DENY_UNKNOWN_MODE);
+}
+
+#test "p2p handshake_pqc: hybrid KDF, claim MAC, confirm MAC bounds and domain separation" {
+  claim_secret: [32] u8;
+  x_ss: [32] u8;
+  pq_ss: [32] u8;
+  host_pk: [32] u8;
+  cli_pk: [32] u8;
+  cli_eph_pk: [32] u8;
+  sid_hex: [32] u8;
+  ct: [1088] u8;
+  for i: 0..<32 {
+    claim_secret[i] = cast(u8) (0x10 + i);
+    x_ss[i] = cast(u8) (0x20 + i);
+    pq_ss[i] = cast(u8) (0x40 + i);
+    host_pk[i] = cast(u8) (0x60 + i);
+    cli_pk[i] = cast(u8) (0x80 + i);
+    cli_eph_pk[i] = cast(u8) (0xa0 + i);
+    sid_hex[i] = cast(u8) ('0' + (i % 10));
+  }
+  for i: 0..<1088 { ct[i] = cast,trunc(u8) (i & 255); }
+
+  mac1: [32] u8; mac2: [32] u8;
+  #assert (!p2p_hybrid_claim_mac(claim_secret[0..<31], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct[..], mac1[..]));
+  #assert (!p2p_hybrid_claim_mac(claim_secret[..], sid_hex[0..<31], host_pk[..], cli_pk[..], cli_eph_pk[..], ct[..], mac1[..]));
+  #assert (!p2p_hybrid_claim_mac(claim_secret[..], sid_hex[..], host_pk[0..<31], cli_pk[..], cli_eph_pk[..], ct[..], mac1[..]));
+  #assert (!p2p_hybrid_claim_mac(claim_secret[..], sid_hex[..], host_pk[..], cli_pk[0..<31], cli_eph_pk[..], ct[..], mac1[..]));
+  #assert (!p2p_hybrid_claim_mac(claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[0..<31], ct[..], mac1[..]));
+  #assert (!p2p_hybrid_claim_mac(claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct[0..<1087], mac1[..]));
+  #assert (!p2p_hybrid_claim_mac(claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct[..], mac1[0..<31]));
+  #assert (p2p_hybrid_claim_mac(claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct[..], mac1[..]));
+  exp_claim := [32] u8.[
+    0x30, 0x7f, 0xd4, 0x4d, 0x97, 0x45, 0xbd, 0xca, 0x79, 0x68, 0x91, 0x52, 0xa8, 0xb4, 0xa4, 0x9f,
+    0x5e, 0xdf, 0x35, 0xdd, 0x6a, 0x2c, 0x87, 0xfd, 0x20, 0xa6, 0xe3, 0xd4, 0x6c, 0x00, 0x82, 0x20
+  ];
+  #assert (cb_ct_equal(mac1[..], exp_claim[..]) == CB_MAX64);
+
+  // Sensitivity to every field in claim MAC
+  ct_bad: [1088] u8; for i: 0..<1088 { ct_bad[i] = ct[i]; } ct_bad[1087] ^= 0x01;
+  #assert (p2p_hybrid_claim_mac(claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_bad[..], mac2[..]));
+  #assert (cb_ct_equal(mac1[..], mac2[..]) == 0);
+
+  sid_bad: [32] u8; for i: 0..<32 { sid_bad[i] = sid_hex[i]; } sid_bad[31] = 'z';
+  #assert (p2p_hybrid_claim_mac(claim_secret[..], sid_bad[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct[..], mac2[..]));
+  #assert (cb_ct_equal(mac1[..], mac2[..]) == 0);
+
+  hpk_bad: [32] u8; for i: 0..<32 { hpk_bad[i] = host_pk[i]; } hpk_bad[31] ^= 1;
+  #assert (p2p_hybrid_claim_mac(claim_secret[..], sid_hex[..], hpk_bad[..], cli_pk[..], cli_eph_pk[..], ct[..], mac2[..]));
+  #assert (cb_ct_equal(mac1[..], mac2[..]) == 0);
+
+  cpk_bad: [32] u8; for i: 0..<32 { cpk_bad[i] = cli_pk[i]; } cpk_bad[31] ^= 1;
+  #assert (p2p_hybrid_claim_mac(claim_secret[..], sid_hex[..], host_pk[..], cpk_bad[..], cli_eph_pk[..], ct[..], mac2[..]));
+  #assert (cb_ct_equal(mac1[..], mac2[..]) == 0);
+
+  epk_bad: [32] u8; for i: 0..<32 { epk_bad[i] = cli_eph_pk[i]; } epk_bad[31] ^= 1;
+  #assert (p2p_hybrid_claim_mac(claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], epk_bad[..], ct[..], mac2[..]));
+  #assert (cb_ct_equal(mac1[..], mac2[..]) == 0);
+
+  // Hybrid key derivation bounds and sensitivity
+  c2h_1: [32] u8; h2c_1: [32] u8;
+  c2h_2: [32] u8; h2c_2: [32] u8;
+  #assert (!p2p_hybrid_derive_keys(claim_secret[0..<31], x_ss[..], pq_ss[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]));
+  #assert (!p2p_hybrid_derive_keys(claim_secret[..], x_ss[0..<31], pq_ss[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]));
+  #assert (!p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[0..<31], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]));
+  #assert (!p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[0..<31], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]));
+  #assert (!p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[..], host_pk[0..<31], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]));
+  #assert (!p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[..], host_pk[..], cli_pk[0..<31], cli_eph_pk[..], c2h_1[..], h2c_1[..]));
+  #assert (!p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[0..<31], c2h_1[..], h2c_1[..]));
+  #assert (!p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[0..<31], h2c_1[..]));
+  #assert (!p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[0..<31]));
+
+  #assert (p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]));
+  exp_c2h := [32] u8.[
+    0xd3, 0x4f, 0x3d, 0xe6, 0x65, 0x53, 0x17, 0x70, 0xc8, 0xbc, 0xa5, 0x26, 0x0d, 0x75, 0xea, 0xce,
+    0x53, 0x2a, 0x8e, 0x23, 0x86, 0x84, 0x44, 0xf3, 0xcb, 0xfc, 0x3a, 0xaa, 0x69, 0x86, 0xf8, 0x0d
+  ];
+  exp_h2c := [32] u8.[
+    0xf5, 0x7c, 0x8b, 0x3a, 0x36, 0xad, 0x76, 0x41, 0xa4, 0x98, 0x16, 0x17, 0xea, 0xc4, 0xd0, 0x72,
+    0x19, 0xf8, 0x5e, 0xbc, 0x77, 0x95, 0x67, 0x5f, 0x61, 0x88, 0x02, 0x74, 0x38, 0x8f, 0x64, 0xf6
+  ];
+  #assert (cb_ct_equal(c2h_1[..], exp_c2h[..]) == CB_MAX64);
+  #assert (cb_ct_equal(h2c_1[..], exp_h2c[..]) == CB_MAX64);
+  #assert (cb_ct_equal(c2h_1[..], h2c_1[..]) == 0);
+
+  // Flip last byte of x_ss -> keys change
+  xss_bad: [32] u8; for i: 0..<32 { xss_bad[i] = x_ss[i]; } xss_bad[31] ^= 1;
+  #assert (p2p_hybrid_derive_keys(claim_secret[..], xss_bad[..], pq_ss[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]));
+  #assert (cb_ct_equal(c2h_1[..], c2h_2[..]) == 0);
+  #assert (cb_ct_equal(h2c_1[..], h2c_2[..]) == 0);
+
+  // Flip last byte of pq_ss -> keys change
+  pq_bad: [32] u8; for i: 0..<32 { pq_bad[i] = pq_ss[i]; } pq_bad[31] ^= 1;
+  #assert (p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_bad[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]));
+  #assert (cb_ct_equal(c2h_1[..], c2h_2[..]) == 0);
+  #assert (cb_ct_equal(h2c_1[..], h2c_2[..]) == 0);
+
+  // Flip sid / host_pk / cli_pk / cli_eph_pk -> keys change
+  #assert (p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_bad[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]));
+  #assert (cb_ct_equal(c2h_1[..], c2h_2[..]) == 0);
+  #assert (p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[..], hpk_bad[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]));
+  #assert (cb_ct_equal(c2h_1[..], c2h_2[..]) == 0);
+  #assert (p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[..], host_pk[..], cpk_bad[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]));
+  #assert (cb_ct_equal(c2h_1[..], c2h_2[..]) == 0);
+  #assert (p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[..], host_pk[..], cli_pk[..], epk_bad[..], c2h_2[..], h2c_2[..]));
+  #assert (cb_ct_equal(c2h_1[..], c2h_2[..]) == 0);
+
+  // Confirm MAC bounds & sensitivity
+  conf1: [32] u8; conf2: [32] u8;
+  #assert (!p2p_hybrid_confirm_mac(h2c_1[0..<31], sid_hex[..], host_pk[..], cli_pk[..], conf1[..]));
+  #assert (!p2p_hybrid_confirm_mac(h2c_1[..], sid_hex[0..<31], host_pk[..], cli_pk[..], conf1[..]));
+  #assert (!p2p_hybrid_confirm_mac(h2c_1[..], sid_hex[..], host_pk[0..<31], cli_pk[..], conf1[..]));
+  #assert (!p2p_hybrid_confirm_mac(h2c_1[..], sid_hex[..], host_pk[..], cli_pk[0..<31], conf1[..]));
+  #assert (!p2p_hybrid_confirm_mac(h2c_1[..], sid_hex[..], host_pk[..], cli_pk[..], conf1[0..<31]));
+  #assert (p2p_hybrid_confirm_mac(h2c_1[..], sid_hex[..], host_pk[..], cli_pk[..], conf1[..]));
+  exp_conf := [32] u8.[
+    0xe2, 0xf6, 0xfb, 0xe3, 0x37, 0x81, 0xb2, 0xf1, 0x26, 0x1e, 0xf2, 0x6a, 0x15, 0xbe, 0xe2, 0xb1,
+    0x37, 0x73, 0x0f, 0xb6, 0xa7, 0x53, 0x43, 0x1d, 0x84, 0x9e, 0xaf, 0x8b, 0xf8, 0x39, 0x76, 0x39
+  ];
+  #assert (cb_ct_equal(conf1[..], exp_conf[..]) == CB_MAX64);
+  #assert (p2p_hybrid_confirm_mac(h2c_1[..], sid_bad[..], host_pk[..], cli_pk[..], conf2[..]));
+  #assert (cb_ct_equal(conf1[..], conf2[..]) == 0);
+  #assert (p2p_hybrid_confirm_mac(h2c_1[..], sid_hex[..], hpk_bad[..], cli_pk[..], conf2[..]));
+  #assert (cb_ct_equal(conf1[..], conf2[..]) == 0);
+  #assert (p2p_hybrid_confirm_mac(h2c_1[..], sid_hex[..], host_pk[..], cpk_bad[..], conf2[..]));
+  #assert (cb_ct_equal(conf1[..], conf2[..]) == 0);
+}
