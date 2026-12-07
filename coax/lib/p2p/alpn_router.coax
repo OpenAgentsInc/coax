@@ -1,0 +1,165 @@
+// Unified ALPN Protocol Router integrated with #authority EndpointHooks (Wave P3, #14443).
+// Ported from n0-computer/iroh (iroh/src/protocol.rs Router) and bound to OpenAgents'
+// canonical `/openagents/<service>/1` ALPN suite.
+#load "./hooks_policy.coax";
+
+P2P_ALPN_STR_INFER        :: "/openagents/infer/1";
+P2P_ALPN_STR_BLOB         :: "/openagents/blob/1";
+P2P_ALPN_STR_WORKSPACE    :: "/openagents/workspace/1";
+P2P_ALPN_STR_ACP          :: "/openagents/acp/1";
+P2P_ALPN_STR_PYLON_DILOCO :: "/openagents/pylon-diloco/1";
+P2P_ALPN_STR_GIT_SYNC     :: "/openagents/git-sync/1";
+P2P_ALPN_STR_HOST_CTL     :: "/openagents/host-ctl/1";
+P2P_ALPN_STR_PSIONIC_BLOB :: "/openagents/psionic-blob/1";
+
+p2p_alpn_parse :: (alpn: string) -> int #effects(all) {
+  if alpn == P2P_ALPN_STR_INFER        { return P2P_ALPN_INFER; }
+  if alpn == P2P_ALPN_STR_BLOB         { return P2P_ALPN_BLOB; }
+  if alpn == P2P_ALPN_STR_WORKSPACE    { return P2P_ALPN_WORKSPACE; }
+  if alpn == P2P_ALPN_STR_ACP          { return P2P_ALPN_ACP; }
+  if alpn == P2P_ALPN_STR_PYLON_DILOCO { return P2P_ALPN_PYLON_DILOCO; }
+  if alpn == P2P_ALPN_STR_GIT_SYNC     { return P2P_ALPN_GIT_SYNC; }
+  if alpn == P2P_ALPN_STR_HOST_CTL     { return P2P_ALPN_HOST_CTL; }
+  if alpn == P2P_ALPN_STR_PSIONIC_BLOB { return P2P_ALPN_PSIONIC_BLOB; }
+  return P2P_ALPN_UNKNOWN;
+}
+
+p2p_alpn_name :: (alpn_id: int) -> string #effects() {
+  if alpn_id == P2P_ALPN_INFER        { return P2P_ALPN_STR_INFER; }
+  if alpn_id == P2P_ALPN_BLOB         { return P2P_ALPN_STR_BLOB; }
+  if alpn_id == P2P_ALPN_WORKSPACE    { return P2P_ALPN_STR_WORKSPACE; }
+  if alpn_id == P2P_ALPN_ACP          { return P2P_ALPN_STR_ACP; }
+  if alpn_id == P2P_ALPN_PYLON_DILOCO { return P2P_ALPN_STR_PYLON_DILOCO; }
+  if alpn_id == P2P_ALPN_GIT_SYNC     { return P2P_ALPN_STR_GIT_SYNC; }
+  if alpn_id == P2P_ALPN_HOST_CTL     { return P2P_ALPN_STR_HOST_CTL; }
+  if alpn_id == P2P_ALPN_PSIONIC_BLOB { return P2P_ALPN_STR_PSIONIC_BLOB; }
+  return "";
+}
+
+P2pAlpnRouter :: struct {
+  registered_mask: u32;
+  require_pq_mask: u32;
+  require_permit_mask: u32;
+  require_allowlist_mask: u32;
+  accepted: [10] int;
+  rejected: [10] int;
+}
+
+P2pRouteDecision :: struct {
+  accepted: bool;
+  alpn_id: int;
+  hook_verdict: int;
+}
+
+p2p_router_init :: () -> P2pAlpnRouter #effects() {
+  return P2pAlpnRouter.{};
+}
+
+p2p_router_register :: (
+  r: [] P2pAlpnRouter,
+  alpn_id: int,
+  require_pq: bool,
+  require_permit: bool,
+  require_allowlist: bool
+) -> bool #effects(all) {
+  if r.count < 1 || alpn_id < P2P_ALPN_INFER || alpn_id > P2P_ALPN_PSIONIC_BLOB {
+    return false;
+  }
+  bit := cast(u32) 1 << cast(u32) alpn_id;
+  r[0].registered_mask |= bit;
+  if require_pq        { r[0].require_pq_mask |= bit; }
+  else                 { r[0].require_pq_mask &= (bit ^ 0xFFFFFFFF); }
+  if require_permit    { r[0].require_permit_mask |= bit; }
+  else                 { r[0].require_permit_mask &= (bit ^ 0xFFFFFFFF); }
+  if require_allowlist { r[0].require_allowlist_mask |= bit; }
+  else                 { r[0].require_allowlist_mask &= (bit ^ 0xFFFFFFFF); }
+  return true;
+}
+
+p2p_router_supports :: (r: P2pAlpnRouter, alpn_id: int) -> bool #effects(all) {
+  if alpn_id < P2P_ALPN_INFER || alpn_id > P2P_ALPN_PSIONIC_BLOB { return false; }
+  bit := cast(u32) 1 << cast(u32) alpn_id;
+  return (r.registered_mask & bit) != 0;
+}
+
+p2p_router_admit_outbound :: (
+  r: P2pAlpnRouter,
+  alpn: string,
+  has_valid_remote_id: bool,
+  has_any_transport_addr: bool,
+  peer_in_allowlist: bool,
+  peer_blocklisted: bool
+) -> P2pRouteDecision #effects(all) {
+  dec := P2pRouteDecision.{ alpn_id = p2p_alpn_parse(alpn), hook_verdict = P2P_HOOK_REJECT };
+  if !p2p_router_supports(r, dec.alpn_id) { return dec; }
+  bit := cast(u32) 1 << cast(u32) dec.alpn_id;
+  req_allow := (r.require_allowlist_mask & bit) != 0;
+  v := p2p_before_connect_gate(
+    dec.alpn_id, has_valid_remote_id, has_any_transport_addr,
+    req_allow, peer_in_allowlist, peer_blocklisted
+  );
+  dec.hook_verdict = v;
+  dec.accepted = v == P2P_HOOK_ACCEPT;
+  return dec;
+}
+
+p2p_router_admit_inbound :: (
+  r: [] P2pAlpnRouter,
+  alpn: string,
+  remote_id_verified: bool,
+  peer_blocklisted: bool,
+  pq_kex_verified: bool,
+  bilateral_permit_valid: bool,
+  peer_in_allowlist: bool
+) -> P2pRouteDecision #effects(all) {
+  dec := P2pRouteDecision.{ alpn_id = p2p_alpn_parse(alpn), hook_verdict = P2P_HOOK_REJECT };
+  if r.count < 1 { return dec; }
+  supported := p2p_router_supports(r[0], dec.alpn_id);
+  bit := ifx supported then (cast(u32) 1 << cast(u32) dec.alpn_id) else cast(u32) 0;
+  req_pq     := (r[0].require_pq_mask & bit) != 0;
+  req_permit := (r[0].require_permit_mask & bit) != 0;
+  req_allow  := (r[0].require_allowlist_mask & bit) != 0;
+  v := p2p_after_handshake_gate(
+    dec.alpn_id, supported, remote_id_verified, peer_blocklisted,
+    req_pq, pq_kex_verified, req_permit, bilateral_permit_valid,
+    req_allow, peer_in_allowlist
+  );
+  dec.hook_verdict = v;
+  dec.accepted = v == P2P_HOOK_ACCEPT;
+  slot := ifx dec.alpn_id >= 0 && dec.alpn_id < 10 then dec.alpn_id else 0;
+  if dec.accepted { r[0].accepted[slot] += 1; }
+  else            { r[0].rejected[slot] += 1; }
+  return dec;
+}
+
+#test "p2p alpn_router: multi-ALPN registration, outbound/inbound EndpointHooks gating" {
+  rt: [1] P2pAlpnRouter;
+  rt[0] = p2p_router_init();
+  #assert (p2p_alpn_parse("/openagents/blob/1") == P2P_ALPN_BLOB);
+  #assert (p2p_alpn_parse("/openagents/pylon-diloco/1") == P2P_ALPN_PYLON_DILOCO);
+  #assert (p2p_alpn_parse("/openagents/unknown/1") == P2P_ALPN_UNKNOWN);
+  #assert (p2p_alpn_name(P2P_ALPN_GIT_SYNC) == "/openagents/git-sync/1");
+
+  // Register blob (requires bilateral permit + PQ) and infer (no bilateral permit, requires PQ)
+  #assert (p2p_router_register(rt[..], P2P_ALPN_BLOB, true, true, false));
+  #assert (p2p_router_register(rt[..], P2P_ALPN_INFER, true, false, true));
+  #assert (!p2p_router_register(rt[..], P2P_ALPN_UNKNOWN, false, false, false));
+
+  // Unregistered ALPN fails closed
+  d_unreg := p2p_router_admit_inbound(rt[..], "/openagents/acp/1", true, false, true, true, true);
+  #assert (!d_unreg.accepted && d_unreg.hook_verdict == P2P_HOOK_REJECT);
+
+  // Blob without valid bilateral permit fails closed!
+  d_no_perm := p2p_router_admit_inbound(rt[..], "/openagents/blob/1", true, false, true, false, false);
+  #assert (!d_no_perm.accepted);
+  // Blob with valid bilateral permit + PQ succeeds
+  d_blob_ok := p2p_router_admit_inbound(rt[..], "/openagents/blob/1", true, false, true, true, false);
+  #assert (d_blob_ok.accepted && d_blob_ok.alpn_id == P2P_ALPN_BLOB);
+
+  // Infer requires allowlist on both outbound and inbound
+  d_out_deny := p2p_router_admit_outbound(rt[0], "/openagents/infer/1", true, true, false, false);
+  #assert (!d_out_deny.accepted);
+  d_out_ok := p2p_router_admit_outbound(rt[0], "/openagents/infer/1", true, true, true, false);
+  #assert (d_out_ok.accepted);
+  #assert (rt[0].accepted[P2P_ALPN_BLOB] == 1 && rt[0].rejected[P2P_ALPN_BLOB] == 1);
+}

@@ -1,0 +1,211 @@
+// Verified 16 KiB BEP 52 SHA-256 Merkle Streaming Blob Codec for @coax/p2p (Wave P3, #14443).
+// Reuses Coax's #authority `coax/lib/bittorrent/merkle.coax` so every 16 KiB block is
+// cryptographically verified against `expected_merkle_root` BEFORE being persisted to disk.
+// Any 1-bit tampered chunk fails immediately with `P2P_BLOB_ERR_PROOF`.
+#load "../bittorrent/merkle.coax";
+
+P2P_BLOB_BLOCK_BYTES :: 16384;
+P2P_BLOB_HDR_BYTES   :: 21;
+P2P_BLOB_MAGIC0      :: cast(u8) 'B';
+P2P_BLOB_MAGIC1      :: cast(u8) '2';
+
+P2P_BLOB_OK          :: 0;
+P2P_BLOB_ERR_ARGS    :: -1;
+P2P_BLOB_ERR_FORMAT  :: -2;
+P2P_BLOB_ERR_PROOF   :: -3;
+P2P_BLOB_ERR_SIZE    :: -4;
+
+P2pBlobChunkDecoded :: struct {
+  status: int = P2P_BLOB_ERR_ARGS;
+  block_idx: int;
+  total_blocks: int;
+  total_bytes: u64;
+  proof_depth: int;
+  data_len: int;
+}
+
+p2p_blob_be32_put :: (out: [] u8, off: int, v: u32) #effects(all) {
+  out[off]     = cast,trunc(u8) (v >> 24);
+  out[off + 1] = cast,trunc(u8) (v >> 16);
+  out[off + 2] = cast,trunc(u8) (v >> 8);
+  out[off + 3] = cast,trunc(u8) v;
+}
+
+p2p_blob_be32_get :: (b: [] u8, off: int) -> u32 #effects(all) {
+  return (cast(u32) b[off] << 24) | (cast(u32) b[off + 1] << 16) |
+         (cast(u32) b[off + 2] << 8) | cast(u32) b[off + 3];
+}
+
+p2p_blob_be64_put :: (out: [] u8, off: int, v: u64) #effects(all) {
+  for i: 0..<8 {
+    out[off + i] = cast,trunc(u8) (v >> cast(u32) ((7 - i) * 8));
+  }
+}
+
+p2p_blob_be64_get :: (b: [] u8, off: int) -> u64 #effects(all) {
+  v: u64 = 0;
+  for i: 0..<8 { v = (v << 8) | cast(u64) b[off + i]; }
+  return v;
+}
+
+// Hashes `data` into 16 KiB BEP 52 leaf digests (`out_leaves32`) and computes the BEP 52
+// Merkle root (`out_root32`). Returns `leaf_count` (>= 1), or -1 on invalid arguments.
+p2p_blob_hash_leaves_and_root :: (
+  data: [] u8,
+  out_leaves32: [] u8,
+  out_root32: [] u8
+) -> int #effects(all) {
+  if out_root32.count < 32 { return -1; }
+  leaf_count := ifx data.count == 0 then 1 else bt_merkle_ceil_blocks(data.count);
+  if leaf_count <= 0 || out_leaves32.count < leaf_count * 32 { return -1; }
+  for i: 0..<leaf_count {
+    start := i * P2P_BLOB_BLOCK_BYTES;
+    end := start + P2P_BLOB_BLOCK_BYTES;
+    if end > data.count { end = data.count; }
+    if !bt_sha256_bytes(data[start..<end], out_leaves32[i * 32..<i * 32 + 32]) {
+      return -1;
+    }
+  }
+  padded := bt_merkle_next_pow2(leaf_count);
+  if !bt_merkle_root_from_leaves(out_leaves32[0..<leaf_count * 32], leaf_count, padded, out_root32[0..<32]) {
+    return -1;
+  }
+  return leaf_count;
+}
+
+// Encodes one verified 16 KiB chunk frame carrying its BEP 52 Merkle sibling proof:
+//   "B2"(2) || be32(block_idx) || be32(total_blocks) || be64(total_bytes) ||
+//   u8(proof_depth) || be16(data_len) || siblings(32*depth) || block_data(data_len)
+p2p_blob_encode_chunk :: (
+  block_idx: int,
+  total_blocks: int,
+  total_bytes: u64,
+  proof_depth: int,
+  siblings32: [] u8,
+  block_data: [] u8,
+  out: [] u8
+) -> int #effects(all) {
+  if total_blocks <= 0 || block_idx < 0 || block_idx >= total_blocks { return P2P_BLOB_ERR_ARGS; }
+  if proof_depth < 0 || proof_depth > BT_MERKLE_MAX_DEPTH { return P2P_BLOB_ERR_ARGS; }
+  if block_data.count < 0 || block_data.count > P2P_BLOB_BLOCK_BYTES { return P2P_BLOB_ERR_SIZE; }
+  sib_bytes := proof_depth * 32;
+  if siblings32.count < sib_bytes { return P2P_BLOB_ERR_ARGS; }
+  total_len := P2P_BLOB_HDR_BYTES + sib_bytes + block_data.count;
+  if out.count < total_len { return P2P_BLOB_ERR_SIZE; }
+
+  out[0] = P2P_BLOB_MAGIC0;
+  out[1] = P2P_BLOB_MAGIC1;
+  p2p_blob_be32_put(out, 2, cast(u32) block_idx);
+  p2p_blob_be32_put(out, 6, cast(u32) total_blocks);
+  p2p_blob_be64_put(out, 10, total_bytes);
+  out[18] = cast,trunc(u8) proof_depth;
+  out[19] = cast,trunc(u8) (block_data.count >> 8);
+  out[20] = cast,trunc(u8) block_data.count;
+  for i: 0..<sib_bytes { out[P2P_BLOB_HDR_BYTES + i] = siblings32[i]; }
+  base := P2P_BLOB_HDR_BYTES + sib_bytes;
+  for i: 0..<block_data.count { out[base + i] = block_data[i]; }
+  return total_len;
+}
+
+// Decodes and cryptographically verifies a chunk frame against `expected_root32`
+// using #authority `bt_merkle_verify_proof`. Copies verified bytes into `out_block`
+// ONLY if the BEP 52 SHA-256 Merkle proof passes!
+p2p_blob_verify_chunk :: (
+  frame: [] u8,
+  expected_root32: [] u8,
+  out_block: [] u8
+) -> P2pBlobChunkDecoded #effects(all) {
+  res := P2pBlobChunkDecoded.{};
+  if expected_root32.count < 32 || frame.count < P2P_BLOB_HDR_BYTES {
+    res.status = P2P_BLOB_ERR_FORMAT;
+    return res;
+  }
+  if frame[0] != P2P_BLOB_MAGIC0 || frame[1] != P2P_BLOB_MAGIC1 {
+    res.status = P2P_BLOB_ERR_FORMAT;
+    return res;
+  }
+  block_idx := cast(int) p2p_blob_be32_get(frame, 2);
+  total_blocks := cast(int) p2p_blob_be32_get(frame, 6);
+  total_bytes := p2p_blob_be64_get(frame, 10);
+  proof_depth := cast(int) frame[18];
+  data_len := (cast(int) frame[19] << 8) | cast(int) frame[20];
+  if total_blocks <= 0 || block_idx < 0 || block_idx >= total_blocks {
+    res.status = P2P_BLOB_ERR_FORMAT;
+    return res;
+  }
+  padded := bt_merkle_next_pow2(total_blocks);
+  exp_depth := bt_merkle_log2_exact(padded);
+  if exp_depth < 0 || proof_depth != exp_depth || data_len > P2P_BLOB_BLOCK_BYTES {
+    res.status = P2P_BLOB_ERR_FORMAT;
+    return res;
+  }
+  sib_bytes := proof_depth * 32;
+  if frame.count != P2P_BLOB_HDR_BYTES + sib_bytes + data_len {
+    res.status = P2P_BLOB_ERR_FORMAT;
+    return res;
+  }
+  if out_block.count < data_len {
+    res.status = P2P_BLOB_ERR_SIZE;
+    return res;
+  }
+  data_off := P2P_BLOB_HDR_BYTES + sib_bytes;
+  leaf32: [32] u8;
+  if !bt_sha256_bytes(frame[data_off..<data_off + data_len], leaf32[..]) {
+    res.status = P2P_BLOB_ERR_PROOF;
+    return res;
+  }
+  if !bt_merkle_verify_proof(
+    leaf32[..],
+    block_idx,
+    frame[P2P_BLOB_HDR_BYTES..<P2P_BLOB_HDR_BYTES + sib_bytes],
+    proof_depth,
+    expected_root32[0..<32]
+  ) {
+    res.status = P2P_BLOB_ERR_PROOF;
+    return res;
+  }
+  for i: 0..<data_len { out_block[i] = frame[data_off + i]; }
+  res.status = P2P_BLOB_OK;
+  res.block_idx = block_idx;
+  res.total_blocks = total_blocks;
+  res.total_bytes = total_bytes;
+  res.proof_depth = proof_depth;
+  res.data_len = data_len;
+  return res;
+}
+
+#test "p2p blob_stream: multi-block BEP 52 Merkle streaming + immediate 1-bit tamper rejection" #steps 100000000 {
+  // 40,000-byte blob -> 3 blocks (16384 + 16384 + 7232), padded_width = 4, depth = 2
+  blob: [40000] u8;
+  for i: 0..<40000 { blob[i] = cast,trunc(u8) ((i * 31 + 17) & 255); }
+  leaves: [4 * 32] u8;
+  root: [32] u8;
+  nblocks := p2p_blob_hash_leaves_and_root(blob[..], leaves[..], root[..]);
+  #assert (nblocks == 3);
+
+  padded := bt_merkle_next_pow2(nblocks);
+  #assert (padded == 4);
+  sibs: [16 * 32] u8;
+  frame: [P2P_BLOB_HDR_BYTES + 16 * 32 + P2P_BLOB_BLOCK_BYTES] u8;
+  out_blk: [P2P_BLOB_BLOCK_BYTES] u8;
+  reassembled: [40000] u8;
+
+  for bi: 0..<nblocks {
+    depth := bt_merkle_siblings(leaves[0..<nblocks * 32], nblocks, padded, bi, sibs[..]);
+    #assert (depth == 2);
+    start := bi * P2P_BLOB_BLOCK_BYTES;
+    end := start + P2P_BLOB_BLOCK_BYTES;
+    if end > blob.count { end = blob.count; }
+    fn := p2p_blob_encode_chunk(bi, nblocks, cast(u64) blob.count, depth, sibs[0..<depth * 32], blob[start..<end], frame[..]);
+    #assert (fn > P2P_BLOB_HDR_BYTES);
+    dec := p2p_blob_verify_chunk(frame[0..<fn], root[..], out_blk[..]);
+    #assert (dec.status == P2P_BLOB_OK && dec.block_idx == bi && dec.data_len == end - start);
+    for k: 0..<dec.data_len { reassembled[start + k] = out_blk[k]; }
+
+    // Flip 1 single bit in the chunk payload -> MUST be rejected immediately!
+    frame[fn - 1] ^= 0x01;
+    bad := p2p_blob_verify_chunk(frame[0..<fn], root[..], out_blk[..]);
+    #assert (bad.status == P2P_BLOB_ERR_PROOF);
+  }
+  for i: 0..<40000 { #assert (reassembled[i] == blob[i]); }
+}
