@@ -1,0 +1,260 @@
+// Composable AddressLookup Chain & AddrFilter for @coax/p2p (Wave P4, #14444).
+// Ported from n0-computer/iroh (iroh/src/address_lookup.rs) and unified with
+// Coax's #authority BEP 44 mutable Ed25519 DHT records (`@coax/bittorrent/dht_keep.coax`).
+//
+// Resolution precedence:
+//   1. MemoryLookup      (Brain-only private sandbox directory — zero public exposure)
+//   2. TailnetLookup     (Private Tailscale/Headscale LAN/overlay directory)
+//   3. NostrLookup       (Signed Nostr kind-30078 / NIP-HOST relay directory)
+//   4. PkarrBep44Lookup  (Signed BEP 44 mutable Mainline DHT records via dht_keep.coax)
+//
+// AddrFilter:
+//   - P2P_ADDR_FILTER_ALL         : return both direct UDP and relay addresses
+//   - P2P_ADDR_FILTER_RELAY_ONLY  : strip direct addresses (privacy / firewall testing)
+//   - P2P_ADDR_FILTER_DIRECT_ONLY : strip relay URL (LAN / airgapped / direct-only)
+#load "./endpoint_addr.coax";
+#load "../bittorrent/dht_keep.coax";
+
+P2P_LOOKUP_NONE        :: 0;
+P2P_LOOKUP_MEMORY      :: 1;
+P2P_LOOKUP_TAILNET     :: 2;
+P2P_LOOKUP_NOSTR       :: 3;
+P2P_LOOKUP_PKARR_BEP44 :: 4;
+
+P2P_LOOKUP_MASK_MEMORY      :: cast(u32) 1 << 1;
+P2P_LOOKUP_MASK_TAILNET     :: cast(u32) 1 << 2;
+P2P_LOOKUP_MASK_NOSTR       :: cast(u32) 1 << 3;
+P2P_LOOKUP_MASK_PKARR_BEP44 :: cast(u32) 1 << 4;
+P2P_LOOKUP_MASK_ALL         :: P2P_LOOKUP_MASK_MEMORY | P2P_LOOKUP_MASK_TAILNET | P2P_LOOKUP_MASK_NOSTR | P2P_LOOKUP_MASK_PKARR_BEP44;
+
+P2P_ADDR_FILTER_ALL         :: 0;
+P2P_ADDR_FILTER_RELAY_ONLY  :: 1;
+P2P_ADDR_FILTER_DIRECT_ONLY :: 2;
+
+P2P_LOOKUP_CAP :: 32;
+P2P_PKARR_SALT :: "oa-p2p-v1";
+
+P2pLookupEntry :: struct {
+  used: bool;
+  source: int;
+  id: P2pEndpointId;
+  has_relay: bool;
+  relay_url: [128] u8;
+  nrelay: int;
+  has_direct: bool;
+  direct_ip4: [4] u8;
+  direct_port: int;
+  bep44_seq: int;
+  updated_ms: int;
+}
+
+P2pLookupChain :: struct {
+  enabled_mask: u32;
+  entries: [P2P_LOOKUP_CAP] P2pLookupEntry;
+}
+
+p2p_lookup_init :: (enabled_mask: u32) -> P2pLookupChain #effects() {
+  return P2pLookupChain.{ enabled_mask = enabled_mask };
+}
+
+p2p_lookup_source_enabled :: (c: P2pLookupChain, source: int) -> bool #effects(all) {
+  if source < P2P_LOOKUP_MEMORY || source > P2P_LOOKUP_PKARR_BEP44 { return false; }
+  bit := cast(u32) 1 << cast(u32) source;
+  return (c.enabled_mask & bit) != 0;
+}
+
+// Publishes or updates an EndpointAddr entry in the given lookup source tier.
+p2p_lookup_publish :: (
+  c: [] P2pLookupChain,
+  source: int,
+  id: P2pEndpointId,
+  relay_url: string,
+  has_direct: bool,
+  ip4: [] u8,
+  port: int,
+  bep44_seq: int,
+  now_ms: int
+) -> bool #effects(all) {
+  if c.count < 1 || !p2p_lookup_source_enabled(c[0], source) { return false; }
+  if relay_url.count > 128 { return false; }
+  if has_direct && (ip4.count < 4 || port <= 0 || port > 65535) { return false; }
+  if relay_url.count == 0 && !has_direct { return false; }
+
+  slot := -1;
+  for i: 0..<P2P_LOOKUP_CAP {
+    if c[0].entries[i].used && c[0].entries[i].source == source && p2p_endpoint_id_equal(c[0].entries[i].id, id) {
+      if source == P2P_LOOKUP_PKARR_BEP44 && bep44_seq <= c[0].entries[i].bep44_seq {
+        return false; // BEP 44 strict monotonic seq defense
+      }
+      slot = i;
+      break;
+    }
+  }
+  if slot < 0 {
+    for i: 0..<P2P_LOOKUP_CAP {
+      if !c[0].entries[i].used { slot = i; break; }
+    }
+  }
+  if slot < 0 { return false; }
+  e := P2pLookupEntry.{
+    used = true,
+    source = source,
+    id = id,
+    has_relay = relay_url.count > 0,
+    nrelay = relay_url.count,
+    has_direct = has_direct,
+    direct_port = ifx has_direct then port else 0,
+    bep44_seq = bep44_seq,
+    updated_ms = now_ms
+  };
+  for i: 0..<relay_url.count { e.relay_url[i] = relay_url[i]; }
+  if has_direct {
+    for i: 0..<4 { e.direct_ip4[i] = ip4[i]; }
+  }
+  c[0].entries[slot] = e;
+  return true;
+}
+
+// Applies AddrFilter (All | RelayOnly | DirectOnly) to a resolved lookup entry.
+p2p_lookup_apply_filter :: (entry: P2pLookupEntry, filter: int) -> P2pLookupEntry #effects() {
+  r := entry;
+  if filter == P2P_ADDR_FILTER_RELAY_ONLY {
+    r.has_direct = false;
+    r.direct_port = 0;
+  } else if filter == P2P_ADDR_FILTER_DIRECT_ONLY {
+    r.has_relay = false;
+    r.nrelay = 0;
+  }
+  return r;
+}
+
+// Resolves `id` across enabled tiers in precedence order:
+//   MemoryLookup -> TailnetLookup -> NostrLookup -> PkarrBep44Lookup,
+// applying `filter` (`All | RelayOnly | DirectOnly`).
+p2p_lookup_resolve :: (c: P2pLookupChain, id: P2pEndpointId, filter: int) -> P2pLookupEntry #effects(all) {
+  best := P2pLookupEntry.{};
+  best_prio := 99;
+  for i: 0..<P2P_LOOKUP_CAP {
+    e := c.entries[i];
+    if !e.used || !p2p_lookup_source_enabled(c, e.source) { continue; }
+    if !p2p_endpoint_id_equal(e.id, id) { continue; }
+    f := p2p_lookup_apply_filter(e, filter);
+    if !f.has_relay && !f.has_direct { continue; }
+    if e.source < best_prio {
+      best = f;
+      best_prio = e.source;
+    }
+  }
+  return best;
+}
+
+// Signs a Pkarr-style BEP 44 mutable DHT endpoint payload using `coax/lib/bittorrent/dht_keep.coax`.
+// Encodes `v` as a valid BEP 44 bencoded byte string: `<dec_len>:<ip4(4) || port_be16(2) || relay_url>`.
+p2p_pkarr_bep44_sign :: (
+  expanded_sk64: [] u8,
+  pk32: [] u8,
+  seq: int,
+  ip4: [] u8,
+  port: int,
+  relay_url: string,
+  out_benc: [] u8,
+  out_sig64: [] u8
+) -> int #effects(all) {
+  if expanded_sk64.count != 64 || pk32.count != 32 || ip4.count < 4 || port < 0 || port > 65535 { return -1; }
+  raw_len := 6 + relay_url.count;
+  if raw_len > 134 || out_benc.count < raw_len + 8 || out_sig64.count < 64 { return -1; }
+  pos := bt_be_put_u64_dec(out_benc, 0, cast(u64) raw_len);
+  if pos < 0 { return -1; }
+  out_benc[pos] = ':'; pos += 1;
+  for i: 0..<4 { out_benc[pos + i] = ip4[i]; } pos += 4;
+  out_benc[pos] = cast,trunc(u8) (port >> 8);
+  out_benc[pos + 1] = cast,trunc(u8) port;
+  pos += 2;
+  for i: 0..<relay_url.count { out_benc[pos + i] = relay_url[i]; } pos += relay_url.count;
+  if !bt_bep44_sign_mutable(expanded_sk64, pk32, P2P_PKARR_SALT, seq, out_benc[0..<pos], out_sig64) {
+    return -1;
+  }
+  return pos;
+}
+
+// Verifies a Pkarr BEP 44 mutable DHT record via `#authority bt_bep44_verify_mutable`
+// and inserts it into the `P2P_LOOKUP_PKARR_BEP44` tier of the AddressLookup chain.
+p2p_pkarr_bep44_verify_and_publish :: (
+  c: [] P2pLookupChain,
+  pk32: [] u8,
+  seq: int,
+  benc_val: [] u8,
+  sig64: [] u8,
+  now_ms: int
+) -> bool #effects(all) {
+  if c.count < 1 || pk32.count != 32 || benc_val.count < 8 || benc_val.count > 160 || sig64.count != 64 {
+    return false;
+  }
+  if !bt_bep44_verify_mutable(pk32, P2P_PKARR_SALT, seq, benc_val, sig64) {
+    return false;
+  }
+  // Parse `<dec_len>:<raw>`
+  colon := -1;
+  raw_len := 0;
+  for i: 0..<benc_val.count {
+    if benc_val[i] == ':' { colon = i; break; }
+    if benc_val[i] < '0' || benc_val[i] > '9' { return false; }
+    raw_len = raw_len * 10 + cast(int) (benc_val[i] - '0');
+    if raw_len > 134 { return false; }
+  }
+  if colon <= 0 || colon + 1 + raw_len != benc_val.count || raw_len < 6 { return false; }
+  val := benc_val[colon + 1..<benc_val.count];
+  id := P2pEndpointId.{};
+  for i: 0..<32 { id.bytes[i] = pk32[i]; }
+  port := (cast(int) val[4] << 8) | cast(int) val[5];
+  has_direct := port > 0;
+  relay_s := cast(string) val[6..<val.count];
+  return p2p_lookup_publish(c, P2P_LOOKUP_PKARR_BEP44, id, relay_s, has_direct, val[0..<4], port, seq, now_ms);
+}
+
+#test "p2p addr_lookup: precedence chain, AddrFilter, and BEP 44 Pkarr Ed25519 verification" #steps 200000000 {
+  seed: [32] u8; sk64: [64] u8; pk32: [32] u8;
+  for i: 0..<32 { seed[i] = cast(u8) (0x20 + i); }
+  #assert bt_keep_keypair_from_seed(seed[..], sk64[..], pk32[..]);
+  id := P2pEndpointId.{};
+  for i: 0..<32 { id.bytes[i] = pk32[i]; }
+
+  chain: [1] P2pLookupChain;
+  chain[0] = p2p_lookup_init(P2P_LOOKUP_MASK_ALL);
+
+  // 1. Publish signed BEP 44 Pkarr record (seq=1)
+  ip_dht := [4] u8.[34, 122, 10, 5];
+  val: [160] u8; sig: [64] u8;
+  vn := p2p_pkarr_bep44_sign(sk64[..], pk32[..], 1, ip_dht[..], 41234, "https://relay.openagents.com", val[..], sig[..]);
+  #assert vn == 3 + 6 + 28; // "34:" + 6 + 28
+  // Forged signature rejected
+  sig[0] ^= 0x01;
+  #assert !p2p_pkarr_bep44_verify_and_publish(chain[..], pk32[..], 1, val[0..<vn], sig[..], 1000);
+  sig[0] ^= 0x01;
+  #assert p2p_pkarr_bep44_verify_and_publish(chain[..], pk32[..], 1, val[0..<vn], sig[..], 1000);
+  // Stale BEP 44 seq <= 1 rejected
+  #assert !p2p_pkarr_bep44_verify_and_publish(chain[..], pk32[..], 1, val[0..<vn], sig[..], 1001);
+
+  r_dht := p2p_lookup_resolve(chain[0], id, P2P_ADDR_FILTER_ALL);
+  #assert r_dht.used && r_dht.source == P2P_LOOKUP_PKARR_BEP44 && r_dht.direct_port == 41234 && r_dht.has_relay;
+
+  // 2. AddrFilter: RelayOnly strips direct, DirectOnly strips relay
+  r_rel := p2p_lookup_resolve(chain[0], id, P2P_ADDR_FILTER_RELAY_ONLY);
+  #assert r_rel.used && r_rel.has_relay && !r_rel.has_direct;
+  r_dir := p2p_lookup_resolve(chain[0], id, P2P_ADDR_FILTER_DIRECT_ONLY);
+  #assert r_dir.used && !r_dir.has_relay && r_dir.has_direct && r_dir.direct_port == 41234;
+
+  // 3. MemoryLookup outranks PkarrBep44Lookup
+  ip_mem := [4] u8.[10, 0, 0, 9];
+  #assert p2p_lookup_publish(chain[..], P2P_LOOKUP_MEMORY, id, "", true, ip_mem[..], 50000, 0, 2000);
+  r_mem := p2p_lookup_resolve(chain[0], id, P2P_ADDR_FILTER_ALL);
+  #assert r_mem.used && r_mem.source == P2P_LOOKUP_MEMORY && r_mem.direct_port == 50000;
+  // RelayOnly skips MemoryLookup (which has no relay) and falls back to PkarrBep44!
+  r_mem_rel := p2p_lookup_resolve(chain[0], id, P2P_ADDR_FILTER_RELAY_ONLY);
+  #assert r_mem_rel.used && r_mem_rel.source == P2P_LOOKUP_PKARR_BEP44 && r_mem_rel.has_relay;
+
+  // 4. Sandbox-private mode (MemoryLookup ONLY): public DHT records are invisible!
+  priv: [1] P2pLookupChain;
+  priv[0] = p2p_lookup_init(P2P_LOOKUP_MASK_MEMORY);
+  #assert !p2p_pkarr_bep44_verify_and_publish(priv[..], pk32[..], 2, val[0..<vn], sig[..], 3000);
+}
