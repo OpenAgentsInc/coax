@@ -1,0 +1,155 @@
+// #authority Bilateral EndpointHooks & Pre-Handshake IncomingFilter Admission Policy
+// Ported from n0-computer/iroh (iroh/src/endpoint/hooks.rs & iroh/src/protocol.rs)
+// and upgraded with OpenAgents hybrid Post-Quantum and fail-closed admission invariants.
+//
+// Checks:
+//   ./coax/bin/coax test coax/lib/p2p/hooks_policy.coax --library
+//   ./coax/bin/coax mutate coax/lib/p2p/hooks_policy.coax --changed origin/main
+#authority;
+
+// EndpointHooks verdicts
+P2P_HOOK_ACCEPT :: 0;
+P2P_HOOK_REJECT :: 1;
+
+// Pre-handshake IncomingFilter verdicts (matching iroh::protocol::IncomingFilterOutcome)
+P2P_FILTER_ACCEPT :: 0;
+P2P_FILTER_RETRY  :: 1; // Send source-validation / cost-imposition RETRY token
+P2P_FILTER_REJECT :: 2; // Active CONNECTION_REFUSED
+P2P_FILTER_IGNORE :: 3; // Silent drop (anti-amplification / blocklisted source)
+
+// Canonical OpenAgents ALPN protocol identifiers
+P2P_ALPN_UNKNOWN      :: 0;
+P2P_ALPN_INFER        :: 1; // /openagents/infer/1
+P2P_ALPN_BLOB         :: 2; // /openagents/blob/1
+P2P_ALPN_WORKSPACE    :: 3; // /openagents/workspace/1
+P2P_ALPN_ACP          :: 4; // /openagents/acp/1
+P2P_ALPN_PYLON_DILOCO :: 5; // /openagents/pylon-diloco/1
+P2P_ALPN_GIT_SYNC     :: 6; // /openagents/git-sync/1
+P2P_ALPN_HOST_CTL     :: 7; // /openagents/host-ctl/1
+P2P_ALPN_PSIONIC_BLOB :: 8; // /openagents/psionic-blob/1
+
+// Outbound pre-connect hook (`before_connect`): runs BEFORE any packet leaves the endpoint.
+// Fails closed if ALPN is unknown, target lacks a valid EndpointId or reachable transport,
+// peer allowlist is required but unsatisfied, or target is explicitly blocklisted.
+p2p_before_connect_gate :: (
+  alpn_id: int,
+  has_valid_remote_id: bool,
+  has_any_transport_addr: bool,
+  require_peer_allowlist: bool,
+  peer_in_allowlist: bool,
+  peer_blocklisted: bool
+) -> int #effects() {
+  if alpn_id < P2P_ALPN_INFER || alpn_id > P2P_ALPN_PSIONIC_BLOB {
+    return P2P_HOOK_REJECT;
+  }
+  if !has_valid_remote_id || !has_any_transport_addr || peer_blocklisted {
+    return P2P_HOOK_REJECT;
+  }
+  if require_peer_allowlist && !peer_in_allowlist {
+    return P2P_HOOK_REJECT;
+  }
+  return P2P_HOOK_ACCEPT;
+}
+
+// Bilateral post-handshake hook (`after_handshake`): runs on BOTH incoming and outgoing
+// connections immediately after cryptographic peer identity & ALPN are proven, before
+// any application stream bytes are delivered.
+p2p_after_handshake_gate :: (
+  alpn_id: int,
+  alpn_supported_by_router: bool,
+  remote_id_verified: bool,
+  peer_blocklisted: bool,
+  require_pq_kex: bool,
+  pq_kex_verified: bool,
+  require_bilateral_permit: bool,
+  bilateral_permit_valid: bool,
+  require_peer_allowlist: bool,
+  peer_in_allowlist: bool
+) -> int #effects() {
+  if alpn_id < P2P_ALPN_INFER || alpn_id > P2P_ALPN_PSIONIC_BLOB {
+    return P2P_HOOK_REJECT;
+  }
+  if !alpn_supported_by_router || !remote_id_verified || peer_blocklisted {
+    return P2P_HOOK_REJECT;
+  }
+  if require_pq_kex && !pq_kex_verified {
+    return P2P_HOOK_REJECT;
+  }
+  if require_bilateral_permit && !bilateral_permit_valid {
+    return P2P_HOOK_REJECT;
+  }
+  if require_peer_allowlist && !peer_in_allowlist {
+    return P2P_HOOK_REJECT;
+  }
+  return P2P_HOOK_ACCEPT;
+}
+
+// Pre-handshake IncomingFilter gate (runs on Initial packets before expensive crypto):
+//   - Blocklisted sources are silently dropped (IGNORE) to avoid amplification.
+//   - When active connections >= max_conns, actively reject (REJECT).
+//   - When under load pressure or requiring address validation and remote_addr_validated == false,
+//     emit a RETRY token (validates UDP source or imposes relay round-trip cost).
+p2p_incoming_filter_gate :: (
+  source_blocklisted: bool,
+  active_conns: int,
+  max_conns: int,
+  under_load_pressure: bool,
+  require_addr_validation: bool,
+  remote_addr_validated: bool
+) -> int #effects() {
+  if source_blocklisted {
+    return P2P_FILTER_IGNORE;
+  }
+  if active_conns < 0 || active_conns >= max_conns {
+    return P2P_FILTER_REJECT;
+  }
+  if (under_load_pressure || require_addr_validation) && !remote_addr_validated {
+    return P2P_FILTER_RETRY;
+  }
+  return P2P_FILTER_ACCEPT;
+}
+
+#test "hooks_policy: before_connect fails closed on invalid ALPN, blocklist, missing addr, or allowlist miss" {
+  #assert p2p_before_connect_gate(P2P_ALPN_BLOB, true, true, true, true, false) == P2P_HOOK_ACCEPT;
+  #assert p2p_before_connect_gate(P2P_ALPN_INFER, true, true, false, false, false) == P2P_HOOK_ACCEPT;
+  #assert p2p_before_connect_gate(P2P_ALPN_PSIONIC_BLOB, true, true, false, false, false) == P2P_HOOK_ACCEPT;
+
+  #assert p2p_before_connect_gate(P2P_ALPN_UNKNOWN, true, true, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_before_connect_gate(9, true, true, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_before_connect_gate(P2P_ALPN_BLOB, false, true, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_before_connect_gate(P2P_ALPN_BLOB, true, false, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_before_connect_gate(P2P_ALPN_BLOB, true, true, false, false, true) == P2P_HOOK_REJECT;
+  #assert p2p_before_connect_gate(P2P_ALPN_BLOB, true, true, true, false, false) == P2P_HOOK_REJECT;
+}
+
+#test "hooks_policy: after_handshake enforces bilateral permit, PQ KEX, router support, and allowlist" {
+  #assert p2p_after_handshake_gate(P2P_ALPN_BLOB, true, true, false, true, true, true, true, true, true) == P2P_HOOK_ACCEPT;
+  #assert p2p_after_handshake_gate(P2P_ALPN_INFER, true, true, false, false, false, false, false, false, false) == P2P_HOOK_ACCEPT;
+  #assert p2p_after_handshake_gate(P2P_ALPN_PSIONIC_BLOB, true, true, false, false, false, false, false, false, false) == P2P_HOOK_ACCEPT;
+
+  #assert p2p_after_handshake_gate(0, true, true, false, false, false, false, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_after_handshake_gate(9, true, true, false, false, false, false, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_after_handshake_gate(P2P_ALPN_BLOB, false, true, false, false, false, false, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_after_handshake_gate(P2P_ALPN_BLOB, true, false, false, false, false, false, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_after_handshake_gate(P2P_ALPN_BLOB, true, true, true, false, false, false, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_after_handshake_gate(P2P_ALPN_BLOB, true, true, false, true, false, false, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_after_handshake_gate(P2P_ALPN_BLOB, true, true, false, false, false, true, false, false, false) == P2P_HOOK_REJECT;
+  #assert p2p_after_handshake_gate(P2P_ALPN_BLOB, true, true, false, false, false, false, false, true, false) == P2P_HOOK_REJECT;
+}
+
+#test "hooks_policy: incoming_filter enforces blocklist IGNORE, capacity REJECT, and unvalidated RETRY" {
+  #assert p2p_incoming_filter_gate(true, 0, 64, false, false, true) == P2P_FILTER_IGNORE;
+  #assert p2p_incoming_filter_gate(false, 64, 64, false, false, true) == P2P_FILTER_REJECT;
+  #assert p2p_incoming_filter_gate(false, 0, 0, false, false, true) == P2P_FILTER_REJECT;
+  #assert p2p_incoming_filter_gate(false, -1, 64, false, false, true) == P2P_FILTER_REJECT;
+  #assert p2p_incoming_filter_gate(false, 10, 64, true, false, false) == P2P_FILTER_RETRY;
+  #assert p2p_incoming_filter_gate(false, 10, 64, false, true, false) == P2P_FILTER_RETRY;
+  #assert p2p_incoming_filter_gate(false, 10, 64, true, true, true) == P2P_FILTER_ACCEPT;
+  #assert p2p_incoming_filter_gate(false, 0, 1, false, false, false) == P2P_FILTER_ACCEPT;
+  #assert p2p_incoming_filter_gate(false, 63, 64, false, false, false) == P2P_FILTER_ACCEPT;
+}
+
+#forall "hooks_policy: blocklisted peer is never accepted in before_connect or after_handshake" alpn: 1..<9 {
+  #assert p2p_before_connect_gate(alpn, true, true, false, true, true) == P2P_HOOK_REJECT;
+  #assert p2p_after_handshake_gate(alpn, true, true, true, false, true, false, true, false, true) == P2P_HOOK_REJECT;
+}

@@ -1,0 +1,251 @@
+// #authority Biased RTT Multipath Selector & Holepunch Cadence Policy
+// Ported from n0-computer/iroh (iroh/src/socket/biased_rtt_path_selector.rs & remote_state.rs).
+//
+// Invariants:
+//   1. Primary paths (IPv4, IPv6, Custom) strictly outrank Backup paths (Relay).
+//   2. IPv6 carries a 3 ms (3,000 us) RTT advantage over IPv4 within the Primary tier.
+//   3. Switching within the same tier requires >= 5 ms (5,000 us) biased RTT improvement
+//      to prevent path flapping under jitter; across tiers (Backup -> Primary) is immediate.
+//   4. Holepunching is skipped when active Primary latency <= 10 ms (GOOD_ENOUGH_LATENCY)
+//      and rate-limited to 5 s (HOLEPUNCH_INTERVAL_MS) when candidates have not changed.
+//
+// Checks:
+//   ./coax/bin/coax test coax/lib/p2p/path_selector.coax --library
+//   ./coax/bin/coax mutate coax/lib/p2p/path_selector.coax --changed origin/main
+#authority;
+
+P2P_PATH_KIND_INVALID :: 0;
+P2P_PATH_KIND_IPV4    :: 1;
+P2P_PATH_KIND_IPV6    :: 2;
+P2P_PATH_KIND_RELAY   :: 3;
+P2P_PATH_KIND_CUSTOM  :: 4;
+
+P2P_TIER_PRIMARY :: 0;
+P2P_TIER_BACKUP  :: 1;
+P2P_TIER_INVALID :: 2;
+
+P2P_IPV6_RTT_ADVANTAGE_US :: 3000;  // 3 ms
+P2P_RTT_SWITCHING_MIN_US  :: 5000;  // 5 ms stickiness hysteresis
+P2P_GOOD_ENOUGH_RTT_US    :: 10000; // 10 ms skip-holepunch ceiling
+P2P_HOLEPUNCH_COOLDOWN_MS :: 5000;  // 5 s retry cooldown without new candidates
+
+P2pPathCandidate :: struct {
+  active: bool;
+  kind: int;
+  rtt_us: int;
+}
+
+// Classifies a transport kind into Primary (direct/custom) vs Backup (relay).
+p2p_path_tier :: (kind: int) -> int #effects() {
+  if kind == P2P_PATH_KIND_IPV4 || kind == P2P_PATH_KIND_IPV6 || kind == P2P_PATH_KIND_CUSTOM {
+    return P2P_TIER_PRIMARY;
+  }
+  if kind == P2P_PATH_KIND_RELAY {
+    return P2P_TIER_BACKUP;
+  }
+  return P2P_TIER_INVALID;
+}
+
+// Computes biased RTT in microseconds (lower is better). IPv6 gets a 3 ms advantage.
+p2p_path_biased_rtt_us :: (kind: int, rtt_us: int) -> int #effects(all) {
+  if kind == P2P_PATH_KIND_IPV6 {
+    return rtt_us - P2P_IPV6_RTT_ADVANTAGE_US;
+  }
+  return rtt_us;
+}
+
+// Returns true iff switching from current (cur_tier, cur_biased) to candidate (cand_tier, cand_biased)
+// is warranted by iroh's BiasedRttPathSelector law.
+p2p_path_should_switch :: (
+  has_current: bool,
+  cur_tier: int,
+  cur_biased_us: int,
+  cand_tier: int,
+  cand_biased_us: int
+) -> bool #effects(all) {
+  if cand_tier >= P2P_TIER_INVALID || cand_tier < P2P_TIER_PRIMARY {
+    return false;
+  }
+  if !has_current {
+    return true;
+  }
+  if cand_tier < cur_tier {
+    return true;
+  }
+  if cand_tier > cur_tier {
+    return false;
+  }
+  return cand_biased_us + P2P_RTT_SWITCHING_MIN_US <= cur_biased_us;
+}
+
+// Selects the winning candidate index from `paths`, or returns `current_idx` if the current
+// active path should be kept (or -1 if no valid active path exists).
+p2p_select_best_path :: (paths: [] P2pPathCandidate, current_idx: int) -> int #effects(all) {
+  best_idx := -1;
+  best_tier: int;
+  best_biased: int;
+
+  for i: 0..<paths.count {
+    p := paths[i];
+    if !p.active || p.rtt_us < 0 { continue; }
+    t := p2p_path_tier(p.kind);
+    if t == P2P_TIER_INVALID { continue; }
+    b := p2p_path_biased_rtt_us(p.kind, p.rtt_us);
+    if best_idx < 0 || t < best_tier || (t == best_tier && b < best_biased) {
+      best_idx = i;
+      best_tier = t;
+      best_biased = b;
+    }
+  }
+
+  if best_idx < 0 {
+    return -1;
+  }
+
+  has_cur: bool;
+  cur_tier: int;
+  cur_biased: int;
+  if current_idx >= 0 && current_idx < paths.count {
+    cp := paths[current_idx];
+    if cp.active && cp.rtt_us >= 0 {
+      has_cur = true;
+      cur_tier = p2p_path_tier(cp.kind);
+      cur_biased = p2p_path_biased_rtt_us(cp.kind, cp.rtt_us);
+    }
+  }
+
+  if !has_cur {
+    return best_idx;
+  }
+  if best_idx == current_idx {
+    return current_idx;
+  }
+  if p2p_path_should_switch(true, cur_tier, cur_biased, best_tier, best_biased) {
+    return best_idx;
+  }
+  return current_idx;
+}
+
+// Decides whether to trigger a holepunch round right now (porting RemoteStateActor::trigger_holepunching).
+p2p_should_trigger_holepunch :: (
+  has_selected_primary: bool,
+  selected_rtt_us: int,
+  candidates_changed: bool,
+  has_last_attempt: bool,
+  now_ms: int,
+  last_attempt_ms: int
+) -> bool #effects(all) {
+  if has_selected_primary && selected_rtt_us >= 0 && selected_rtt_us <= P2P_GOOD_ENOUGH_RTT_US {
+    return false;
+  }
+  if candidates_changed || !has_last_attempt {
+    return true;
+  }
+  return now_ms - last_attempt_ms >= P2P_HOLEPUNCH_COOLDOWN_MS;
+}
+
+#test "path_selector: Primary always beats Backup, IPv6 3ms advantage, and 5ms stickiness" {
+  // Primary (even with higher RTT) immediately beats Backup (Relay)
+  #assert p2p_path_tier(P2P_PATH_KIND_IPV4) == P2P_TIER_PRIMARY;
+  #assert p2p_path_tier(P2P_PATH_KIND_IPV6) == P2P_TIER_PRIMARY;
+  #assert p2p_path_tier(P2P_PATH_KIND_CUSTOM) == P2P_TIER_PRIMARY;
+  #assert p2p_path_tier(P2P_PATH_KIND_RELAY) == P2P_TIER_BACKUP;
+  #assert p2p_path_tier(P2P_PATH_KIND_INVALID) == P2P_TIER_INVALID;
+  #assert p2p_path_tier(99) == P2P_TIER_INVALID;
+
+  #assert p2p_path_biased_rtt_us(P2P_PATH_KIND_IPV4, 12000) == 12000;
+  #assert p2p_path_biased_rtt_us(P2P_PATH_KIND_IPV6, 12000) == 9000;
+
+  // Relay (10ms) -> IPv4 (40ms): switches immediately across tiers
+  ps: [3] P2pPathCandidate;
+  ps[0] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_RELAY, rtt_us=10000};
+  ps[1] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_IPV4, rtt_us=40000};
+  ps[2] = P2pPathCandidate.{active=false, kind=P2P_PATH_KIND_IPV6, rtt_us=5000};
+  #assert p2p_select_best_path(ps[..], 0) == 1;
+  // Never downgrades Primary -> Backup while Primary is active
+  #assert p2p_select_best_path(ps[..], 1) == 1;
+  // Falls back to Relay when Primary goes inactive
+  ps[1].active = false;
+  #assert p2p_select_best_path(ps[..], 1) == 0;
+
+  // Same-tier hysteresis: 4.9ms better stays sticky; 5.0ms better switches
+  ps2: [2] P2pPathCandidate;
+  ps2[0] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_IPV4, rtt_us=20000};
+  ps2[1] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_IPV4, rtt_us=15001};
+  #assert p2p_select_best_path(ps2[..], 0) == 0;
+  ps2[1].rtt_us = 15000;
+  #assert p2p_select_best_path(ps2[..], 0) == 1;
+
+  // IPv6 3ms advantage: IPv4 @ 20ms vs IPv6 @ 18ms -> biased 15ms (exact 5ms gain) -> switches!
+  ps3: [2] P2pPathCandidate;
+  ps3[0] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_IPV4, rtt_us=20000};
+  ps3[1] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_IPV6, rtt_us=18000};
+  #assert p2p_select_best_path(ps3[..], 0) == 1;
+  // IPv6 @ 18.001ms -> biased 15.001ms -> stays on IPv4
+  ps3[1].rtt_us = 18001;
+  #assert p2p_select_best_path(ps3[..], 0) == 0;
+
+  // No active or invalid paths -> -1
+  ps_bad: [2] P2pPathCandidate;
+  ps_bad[0] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_IPV4, rtt_us=-1};
+  ps_bad[1] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_INVALID, rtt_us=1000};
+  #assert p2p_select_best_path(ps_bad[..], -1) == -1;
+  #assert p2p_select_best_path(ps_bad[..], 0) == -1;
+  #assert p2p_select_best_path(ps_bad[..], 2) == -1;
+  // Current invalid, another valid with 0 us RTT -> selects valid
+  ps_bad[1].kind = P2P_PATH_KIND_CUSTOM;
+  ps_bad[1].rtt_us = 0;
+  #assert p2p_select_best_path(ps_bad[..], 0) == 1;
+  #assert p2p_select_best_path(ps_bad[..], 1) == 1;
+  #assert p2p_select_best_path(ps_bad[..], 2) == 1;
+
+  // Order & tie-breaking: index 0 Primary (40ms) beats index 1 Backup (5ms) and index 2 Primary (40ms)
+  ps_ord: [3] P2pPathCandidate;
+  ps_ord[0] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_IPV4, rtt_us=40000};
+  ps_ord[1] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_RELAY, rtt_us=5000};
+  ps_ord[2] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_IPV4, rtt_us=40000};
+  #assert p2p_select_best_path(ps_ord[..], -1) == 0;
+  // Current index points to invalid kind while valid path exists at 1
+  ps_inv_cur: [2] P2pPathCandidate;
+  ps_inv_cur[0] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_INVALID, rtt_us=100};
+  ps_inv_cur[1] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_RELAY, rtt_us=20000};
+  #assert p2p_select_best_path(ps_inv_cur[..], 0) == 1;
+  // Current index has 0 us IPv4 RTT, candidate has 0 us IPv6 RTT (biased -3ms, < 5ms gain) -> stays at 0
+  ps_zero: [2] P2pPathCandidate;
+  ps_zero[0] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_IPV4, rtt_us=0};
+  ps_zero[1] = P2pPathCandidate.{active=true, kind=P2P_PATH_KIND_IPV6, rtt_us=0};
+  #assert p2p_select_best_path(ps_zero[..], 0) == 0;
+  #assert p2p_select_best_path(ps_zero[..], -1) == 1;
+}
+
+#test "path_selector: should_switch edge cases & holepunch cadence law" {
+  #assert !p2p_path_should_switch(false, P2P_TIER_PRIMARY, 1000, P2P_TIER_INVALID, 1000);
+  #assert !p2p_path_should_switch(false, P2P_TIER_PRIMARY, 1000, -1, 1000);
+  #assert !p2p_path_should_switch(false, P2P_TIER_PRIMARY, 1000, 99, 1000);
+  #assert p2p_path_should_switch(false, P2P_TIER_PRIMARY, 1000, P2P_TIER_BACKUP, 50000);
+  #assert p2p_path_should_switch(true, P2P_TIER_INVALID, 1000, P2P_TIER_BACKUP, 50000);
+  #assert p2p_path_should_switch(true, P2P_TIER_BACKUP, 5000, P2P_TIER_PRIMARY, 90000);
+  #assert !p2p_path_should_switch(true, P2P_TIER_PRIMARY, 90000, P2P_TIER_BACKUP, 5000);
+
+  // Holepunch skipped when primary RTT <= 10ms
+  #assert !p2p_should_trigger_holepunch(true, 10000, true, false, 1000, 0);
+  #assert !p2p_should_trigger_holepunch(true, 0, true, false, 1000, 0);
+  // Primary RTT > 10ms or negative (unknown) allows holepunching
+  #assert p2p_should_trigger_holepunch(true, 10001, false, false, 1000, 0);
+  #assert p2p_should_trigger_holepunch(true, -1, false, false, 1000, 0);
+  // On relay: first attempt or changed candidates fires immediately
+  #assert p2p_should_trigger_holepunch(false, 5000, false, false, 1000, 0);
+  #assert p2p_should_trigger_holepunch(false, 5000, true, true, 1200, 1000);
+  // Unchanged candidates respect 5000ms cooldown
+  #assert !p2p_should_trigger_holepunch(false, 5000, false, true, 5999, 1000);
+  #assert p2p_should_trigger_holepunch(false, 5000, false, true, 6000, 1000);
+}
+
+#forall "path_selector: Primary always beats Backup regardless of RTT" k: 1..<5 {
+  t := p2p_path_tier(k);
+  if k == P2P_PATH_KIND_RELAY {
+    #assert t == P2P_TIER_BACKUP;
+  } else {
+    #assert t == P2P_TIER_PRIMARY;
+  }
+}
