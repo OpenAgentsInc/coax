@@ -1,0 +1,732 @@
+// Constant-time AES-128/192/256 block cipher & authenticated/utility modes:
+// - AES-128 / AES-192 / AES-256 bitsliced key expansion, encrypt, decrypt
+// - AES-128 / AES-192 / AES-256 GCM (NIST SP 800-38D, 96-bit nonce, 16-byte tag)
+// - AES-128 / AES-256 GCM-SIV (RFC 8452, nonce-misuse-resistant AEAD + POLYVAL)
+// - AES-128 / AES-192 / AES-256 CTR (NIST SP 800-38A, 128-bit big-endian counter)
+// - AES-KW (RFC 3394) and AES-KWP (RFC 5649) key wrap / unwrap
+// - AES-128 / AES-192 / AES-256 CMAC (RFC 4493 / NIST SP 800-38B)
+//
+// Zero secret-indexed lookup tables: reuses the Boyar-Peralta 64-bit bitsliced
+// AES S-box and BearSSL-style constant-time Karatsuba GF(2^128) multiply from
+// aes_gcm.coax.
+#load "aes_gcm.coax";
+#authority;
+
+AesKeySched :: struct { rk: [240] u8; nr: int; }
+
+aes_key_rounds :: (key_len: int) -> int #effects(all) {
+  if key_len == 16 { return 10; }
+  if key_len == 24 { return 12; }
+  if key_len == 32 { return 14; }
+  return 0;
+}
+
+// FIPS-197 key expansion for AES-128 (Nr=10), AES-192 (Nr=12), AES-256 (Nr=14).
+aes_expand_any :: (key: [] const u8) -> AesKeySched #effects(all) {
+  s: AesKeySched;
+  nr := aes_key_rounds(key.count);
+  if nr < 10 { return s; }
+  nk := key.count / 4;
+  s.nr = nr;
+  for i: 0..<key.count { s.rk[i] = key[i]; }
+  rcon := cast(u32) 1;
+  total_words := (nr + 1) * 4;
+  for i: nk..<total_words {
+    p := (i - 1) * 4;
+    t0 := s.rk[p]; t1 := s.rk[p + 1]; t2 := s.rk[p + 2]; t3 := s.rk[p + 3];
+    if i % nk == 0 {
+      sw := aes_bs_subword4(t1, t2, t3, t0);
+      t0 = cast,trunc(u8) (sw ^ rcon);
+      t1 = cast,trunc(u8) (sw >> 8);
+      t2 = cast,trunc(u8) (sw >> 16);
+      t3 = cast,trunc(u8) (sw >> 24);
+      rcon = aes_xtime(rcon);
+    } else if nk == 8 && i % 8 == 4 {
+      sw := aes_bs_subword4(t0, t1, t2, t3);
+      t0 = cast,trunc(u8) sw;
+      t1 = cast,trunc(u8) (sw >> 8);
+      t2 = cast,trunc(u8) (sw >> 16);
+      t3 = cast,trunc(u8) (sw >> 24);
+    }
+    q := (i - nk) * 4;
+    d := i * 4;
+    s.rk[d]     = s.rk[q]     ^ t0;
+    s.rk[d + 1] = s.rk[q + 1] ^ t1;
+    s.rk[d + 2] = s.rk[q + 2] ^ t2;
+    s.rk[d + 3] = s.rk[q + 3] ^ t3;
+  }
+  return s;
+}
+
+aes_bs_keys_any :: (s: AesKeySched) -> AesBsKeys #effects(all) {
+  bk: AesBsKeys;
+  for r: 0..<(s.nr + 1) { bk.rk[r] = aes_bs_pack_round_key(s.rk[..], r * 16); }
+  return bk;
+}
+
+// Encrypt 4 AES blocks simultaneously in constant time for Nr = 10, 12, or 14.
+aes_bs4_encrypt_nr :: (bk: AesBsKeys, nr: int, w_in: AesBsState) -> AesBsState #effects(all) {
+  q := aes_bs_ortho(w_in);
+  q0 := q.q[0] ^ bk.rk[0].q[0]; q1 := q.q[1] ^ bk.rk[0].q[1];
+  q2 := q.q[2] ^ bk.rk[0].q[2]; q3 := q.q[3] ^ bk.rk[0].q[3];
+  q4 := q.q[4] ^ bk.rk[0].q[4]; q5 := q.q[5] ^ bk.rk[0].q[5];
+  q6 := q.q[6] ^ bk.rk[0].q[6]; q7 := q.q[7] ^ bk.rk[0].q[7];
+  for round: 1..<(nr + 1) {
+    sb := aes_bs_sbox_u64(AesBsState.{q = [8] u64.[q0, q1, q2, q3, q4, q5, q6, q7]});
+    a0 := aes_bs_sr_lane(sb.q[0]); a1 := aes_bs_sr_lane(sb.q[1]);
+    a2 := aes_bs_sr_lane(sb.q[2]); a3 := aes_bs_sr_lane(sb.q[3]);
+    a4 := aes_bs_sr_lane(sb.q[4]); a5 := aes_bs_sr_lane(sb.q[5]);
+    a6 := aes_bs_sr_lane(sb.q[6]); a7 := aes_bs_sr_lane(sb.q[7]);
+    if round < nr {
+      d0 := a0 ^ rotr(a0, 16); d1 := a1 ^ rotr(a1, 16);
+      d2 := a2 ^ rotr(a2, 16); d3 := a3 ^ rotr(a3, 16);
+      d4 := a4 ^ rotr(a4, 16); d5 := a5 ^ rotr(a5, 16);
+      d6 := a6 ^ rotr(a6, 16); d7 := a7 ^ rotr(a7, 16);
+      q0 = d7      ^ rotr(a0, 16) ^ rotr(d0, 32) ^ bk.rk[round].q[0];
+      q1 = d0 ^ d7 ^ rotr(a1, 16) ^ rotr(d1, 32) ^ bk.rk[round].q[1];
+      q2 = d1      ^ rotr(a2, 16) ^ rotr(d2, 32) ^ bk.rk[round].q[2];
+      q3 = d2 ^ d7 ^ rotr(a3, 16) ^ rotr(d3, 32) ^ bk.rk[round].q[3];
+      q4 = d3 ^ d7 ^ rotr(a4, 16) ^ rotr(d4, 32) ^ bk.rk[round].q[4];
+      q5 = d4      ^ rotr(a5, 16) ^ rotr(d5, 32) ^ bk.rk[round].q[5];
+      q6 = d5      ^ rotr(a6, 16) ^ rotr(d6, 32) ^ bk.rk[round].q[6];
+      q7 = d6      ^ rotr(a7, 16) ^ rotr(d7, 32) ^ bk.rk[round].q[7];
+    } else {
+      q0 = a0 ^ bk.rk[nr].q[0]; q1 = a1 ^ bk.rk[nr].q[1];
+      q2 = a2 ^ bk.rk[nr].q[2]; q3 = a3 ^ bk.rk[nr].q[3];
+      q4 = a4 ^ bk.rk[nr].q[4]; q5 = a5 ^ bk.rk[nr].q[5];
+      q6 = a6 ^ bk.rk[nr].q[6]; q7 = a7 ^ bk.rk[nr].q[7];
+    }
+  }
+  return aes_bs_ortho(AesBsState.{q = [8] u64.[q0, q1, q2, q3, q4, q5, q6, q7]});
+}
+
+aes_enc1_bs :: (bk: AesBsKeys, nr: int, inp: [] u8, out: [] u8) #effects(all) {
+  w: AesBsState;
+  w.q[0] = aes_bs_pack_block_lo(inp);
+  w.q[4] = aes_bs_pack_block_hi(inp);
+  u := aes_bs4_encrypt_nr(bk, nr, w);
+  aes_bs_unpack_block_at(u.q[0], u.q[4], out, 0);
+}
+
+// Constant-time single-block AES-128/192/256 decryption (reusing aes.coax inverse steps).
+aes_dec1_any :: (s: AesKeySched, inp: [] u8, out: [] u8) #effects(all) {
+  st: AesBlock;
+  for i: 0..<16 { st.b[i] = inp[i] ^ s.rk[s.nr * 16 + i]; }
+  r := s.nr - 1;
+  while r > 0 {
+    st = aes_inv_sub_bytes(aes_inv_shift_rows(st));
+    for i: 0..<16 { st.b[i] ^= s.rk[r * 16 + i]; }
+    st = aes_inv_mix_columns(st);
+    r -= 1;
+  }
+  st = aes_inv_sub_bytes(aes_inv_shift_rows(st));
+  for i: 0..<16 { out[i] = st.b[i] ^ s.rk[i]; }
+}
+
+// --- AES-128/192/256-GCM (NIST SP 800-38D, 96-bit nonce, 16-byte tag) ---
+aes_gcm_admit :: (key_len: int, nonce_len: int, text_len: int, out_len: int, seal: bool) -> bool #effects(all) {
+  if aes_key_rounds(key_len) < 10 || nonce_len != GCM_NONCE { return false; }
+  if seal { return text_len >= 0 && text_len <= GCM_MAX && out_len >= text_len + GCM_TAG; }
+  n := text_len - GCM_TAG;
+  return n >= 0 && n <= GCM_MAX && out_len >= n;
+}
+
+aes_gcm_ctr_nr :: (bk: AesBsKeys, nr: int, nonce: [] u8, input: [] u8, out: [] u8) #effects(all) {
+  n_lo := cast(u64) nonce[0] | (cast(u64) nonce[8]  << 8)  | (cast(u64) nonce[1] << 16) | (cast(u64) nonce[9]  << 24) |
+         (cast(u64) nonce[2] << 32) | (cast(u64) nonce[10] << 40) | (cast(u64) nonce[3] << 48) | (cast(u64) nonce[11] << 56);
+  n_hi_base := cast(u64) nonce[4] | (cast(u64) nonce[5] << 16) | (cast(u64) nonce[6] << 32) | (cast(u64) nonce[7] << 48);
+  ctr := cast(u32) 2;
+  off := 0;
+  while off + 64 <= input.count { // mutant: equivalent // fast-path boundary; trailing block handles exact 64B tail identically
+    u := aes_bs4_encrypt_nr(bk, nr, AesBsState.{q = [8] u64.[n_lo, n_lo, n_lo, n_lo,
+      aes_bs_ctr_hi(n_hi_base, ctr), aes_bs_ctr_hi(n_hi_base, ctr + 1),
+      aes_bs_ctr_hi(n_hi_base, ctr + 2), aes_bs_ctr_hi(n_hi_base, ctr + 3)]});
+    aes_bs_xor_block_at(u.q[0], u.q[4], input, out, off);
+    aes_bs_xor_block_at(u.q[1], u.q[5], input, out, off + 16);
+    aes_bs_xor_block_at(u.q[2], u.q[6], input, out, off + 32);
+    aes_bs_xor_block_at(u.q[3], u.q[7], input, out, off + 48);
+    ctr += 4;
+    off += 64;
+  }
+  if off < input.count { // mutant: equivalent // fast-path skip; rem == 0 loop writes nothing when off == input.count
+    u := aes_bs4_encrypt_nr(bk, nr, AesBsState.{q = [8] u64.[n_lo, n_lo, n_lo, n_lo,
+      aes_bs_ctr_hi(n_hi_base, ctr), aes_bs_ctr_hi(n_hi_base, ctr + 1),
+      aes_bs_ctr_hi(n_hi_base, ctr + 2), aes_bs_ctr_hi(n_hi_base, ctr + 3)]});
+    ks: [64] u8; defer { secure_zero(ks[..]); #assert crypto_zeroed(ks[..]); }
+    aes_bs_unpack_block_at(u.q[0], u.q[4], ks[..], 0);
+    aes_bs_unpack_block_at(u.q[1], u.q[5], ks[..], 16);
+    aes_bs_unpack_block_at(u.q[2], u.q[6], ks[..], 32);
+    aes_bs_unpack_block_at(u.q[3], u.q[7], ks[..], 48);
+    rem := input.count - off;
+    for k: 0..<rem { out[off + k] = input[off + k] ^ ks[k]; }
+  }
+}
+
+aes_gcm_init_h_ej0 :: (bk: AesBsKeys, nr: int, nonce: [] u8, h_out: [] u8, ej0_out: [] u8) #effects(all) {
+  j0 := gcm_j0(nonce);
+  w: AesBsState;
+  w.q[1] = aes_bs_pack_block_lo(j0.b[..]);
+  w.q[5] = aes_bs_pack_block_hi(j0.b[..]);
+  u := aes_bs4_encrypt_nr(bk, nr, w);
+  aes_bs_unpack_block_at(u.q[0], u.q[4], h_out, 0);
+  aes_bs_unpack_block_at(u.q[1], u.q[5], ej0_out, 0);
+}
+
+aes_gcm_seal :: (key: [] u8, nonce: [] u8, aad: [] u8, plain: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if !aes_gcm_admit(key.count, nonce.count, plain.count, out.count, true) { return -1; }
+  s := aes_expand_any(key);
+  defer { secure_zero(s.rk[..]); #assert crypto_zeroed(s.rk[..]); }
+  bk := aes_bs_keys_any(s);
+  h: AesBlock; ej0: AesBlock;
+  aes_gcm_init_h_ej0(bk, s.nr, nonce, h.b[..], ej0.b[..]);
+  hr := GcmU128.{lo = gcm_bitrev64(gcm_load_be64(h.b[..], 0)), hi = gcm_bitrev64(gcm_load_be64(h.b[..], 8))};
+  aes_gcm_ctr_nr(bk, s.nr, nonce, plain, out);
+  t := gcm_tag_with_ej0(hr, ej0, aad, out[0..<plain.count]);
+  for k: 0..<16 { out[plain.count + k] = t.b[k]; }
+  return plain.count + GCM_TAG;
+}
+
+aes_gcm_open :: (key: [] u8, nonce: [] u8, aad: [] u8, sealed: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if !aes_gcm_admit(key.count, nonce.count, sealed.count, out.count, false) { return -1; }
+  n := sealed.count - GCM_TAG;
+  s := aes_expand_any(key);
+  defer { secure_zero(s.rk[..]); #assert crypto_zeroed(s.rk[..]); }
+  bk := aes_bs_keys_any(s);
+  h: AesBlock; ej0: AesBlock;
+  aes_gcm_init_h_ej0(bk, s.nr, nonce, h.b[..], ej0.b[..]);
+  hr := GcmU128.{lo = gcm_bitrev64(gcm_load_be64(h.b[..], 0)), hi = gcm_bitrev64(gcm_load_be64(h.b[..], 8))};
+  t := gcm_tag_with_ej0(hr, ej0, aad, sealed[0..<n]);
+  ok := cb_ct_equal(t.b[..], sealed[n..<sealed.count]) == CB_MAX64;
+  if ok { aes_gcm_ctr_nr(bk, s.nr, nonce, sealed[0..<n], out); }
+  return ifx ok then n else -1;
+}
+
+// --- NIST SP 800-38A AES-128/192/256-CTR (128-bit big-endian counter) ---
+aes_inc_be128 :: (ctr: [] u8) #effects(all) {
+  i := 15;
+  while i >= 0 {
+    v := add_wrap(ctr[i], cast(u8) 1);
+    ctr[i] = v;
+    if v != 0 { break; }
+    i -= 1;
+  }
+}
+
+aes_ctr_admit :: (key_len: int, iv_len: int, in_len: int, out_len: int) -> bool #effects(all) {
+  return aes_key_rounds(key_len) >= 10 && iv_len == 16 && in_len >= 0 && in_len <= GCM_MAX && out_len >= in_len;
+}
+
+aes_ctr_xor :: (key: [] u8, iv16: [] u8, input: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if !aes_ctr_admit(key.count, iv16.count, input.count, out.count) { return -1; }
+  s := aes_expand_any(key);
+  defer { secure_zero(s.rk[..]); #assert crypto_zeroed(s.rk[..]); }
+  bk := aes_bs_keys_any(s);
+  ctr: [16] u8;
+  for i: 0..<16 { ctr[i] = iv16[i]; }
+  ks: [16] u8; defer { secure_zero(ks[..]); #assert crypto_zeroed(ks[..]); }
+  off := 0;
+  while off < input.count {
+    aes_enc1_bs(bk, s.nr, ctr[..], ks[..]);
+    aes_inc_be128(ctr[..]);
+    take := input.count - off;
+    if take > 16 { take = 16; } // mutant: equivalent // at take == 16 both arms keep take == 16
+    for j: 0..<take { out[off + j] = input[off + j] ^ ks[j]; }
+    off += take;
+  }
+  return input.count;
+}
+
+// --- RFC 8452 POLYVAL & AES-128/256-GCM-SIV (nonce-misuse-resistant AEAD) ---
+polyval_mulx_rev :: (v: GcmU128) -> GcmU128 #effects(all) {
+  carry := v.hi >> 63;
+  hi := (v.hi << 1) | (v.lo >> 63);
+  lo := (v.lo << 1) ^ (carry * cast(u64) 0x87);
+  return GcmU128.{lo = lo, hi = hi};
+}
+
+polyval_rev_block :: (inp: [] const u8, at: int, out: [] u8) #effects(all) {
+  for i: 0..<16 { out[i] = inp[at + 15 - i]; }
+}
+
+polyval_absorb :: (y_in: GcmU128, hx_rev: GcmU128, data: [] u8) -> GcmU128 #effects(all) {
+  y := y_in;
+  blk: [16] u8;
+  off := 0;
+  while off < data.count {
+    take := data.count - off;
+    if take > 16 { take = 16; } // mutant: equivalent // at take == 16 both arms keep take == 16
+    for i: 0..<16 { blk[i] = 0; }
+    for i: 0..<take { blk[15 - i] = data[off + i]; }
+    y.lo ^= gcm_bitrev64(gcm_load_be64(blk[..], 0));
+    y.hi ^= gcm_bitrev64(gcm_load_be64(blk[..], 8));
+    y = gcm_mul_rev(y, hx_rev);
+    off += take;
+  }
+  return y;
+}
+
+// RFC 8452 §4 key derivation: derive 16-byte msg_auth_key and 16/32-byte msg_enc_key.
+gcm_siv_derive_keys :: (key: [] u8, nonce: [] u8, auth_key: [] u8, enc_key: [] u8) #effects(all) {
+  s := aes_expand_any(key);
+  defer { secure_zero(s.rk[..]); #assert crypto_zeroed(s.rk[..]); }
+  bk := aes_bs_keys_any(s);
+  blocks := ifx key.count == 16 then 4 else 6;
+  blk: [16] u8; out: [16] u8;
+  for i: 0..<12 { blk[4 + i] = nonce[i]; }
+  for ctr: 0..<blocks {
+    blk[0] = cast(u8) ctr;
+    aes_enc1_bs(bk, s.nr, blk[..], out[..]);
+    if ctr < 2 {
+      for j: 0..<8 { auth_key[ctr * 8 + j] = out[j]; }
+    } else {
+      for j: 0..<8 { enc_key[(ctr - 2) * 8 + j] = out[j]; }
+    }
+  }
+}
+
+gcm_siv_tag :: (enc_bk: AesBsKeys, enc_nr: int, auth_key: [] u8, nonce: [] u8, aad: [] u8, plain: [] u8, tag_out: [] u8) #effects(all) {
+  h_rev_b: [16] u8;
+  polyval_rev_block(auth_key, 0, h_rev_b[..]);
+  h_rev := GcmU128.{lo = gcm_bitrev64(gcm_load_be64(h_rev_b[..], 0)), hi = gcm_bitrev64(gcm_load_be64(h_rev_b[..], 8))};
+  hx := polyval_mulx_rev(h_rev);
+  y := polyval_absorb(GcmU128.{}, hx, aad);
+  y  = polyval_absorb(y, hx, plain);
+  len_blk: [16] u8;
+  _ = cb_store_le64(len_blk[..], 0, cast(u64) aad.count * 8);
+  _ = cb_store_le64(len_blk[..], 8, cast(u64) plain.count * 8);
+  y = polyval_absorb(y, hx, len_blk[..]);
+  s_rev: [16] u8; s_blk: [16] u8;
+  gcm_store_be64(s_rev[..], 0, gcm_bitrev64(y.lo));
+  gcm_store_be64(s_rev[..], 8, gcm_bitrev64(y.hi));
+  polyval_rev_block(s_rev[..], 0, s_blk[..]);
+  for i: 0..<12 { s_blk[i] ^= nonce[i]; }
+  s_blk[15] &= 0x7f;
+  aes_enc1_bs(enc_bk, enc_nr, s_blk[..], tag_out);
+}
+
+// RFC 8452 §4 CTR32 (little-endian 32-bit counter in bytes 0..3, bit 31 of byte 15 set).
+gcm_siv_ctr :: (enc_bk: AesBsKeys, enc_nr: int, tag16: [] u8, input: [] u8, out: [] u8) #effects(all) {
+  cb: [16] u8;
+  for i: 0..<16 { cb[i] = tag16[i]; }
+  cb[15] |= 0x80;
+  ctr := cb_load_le32(cb[..], 0).value;
+  ks: [16] u8; defer { secure_zero(ks[..]); #assert crypto_zeroed(ks[..]); }
+  off := 0;
+  while off < input.count {
+    _ = cb_store_le32(cb[..], 0, ctr);
+    aes_enc1_bs(enc_bk, enc_nr, cb[..], ks[..]);
+    take := input.count - off;
+    if take > 16 { take = 16; } // mutant: equivalent // at take == 16 both arms keep take == 16
+    for j: 0..<take { out[off + j] = input[off + j] ^ ks[j]; }
+    ctr = add_wrap(ctr, 1);
+    off += take;
+  }
+}
+
+aes_gcm_siv_admit :: (key_len: int, nonce_len: int, text_len: int, out_len: int, seal: bool) -> bool #effects(all) {
+  if (key_len != 16 && key_len != 32) || nonce_len != 12 { return false; }
+  if seal { return text_len >= 0 && text_len <= GCM_MAX && out_len >= text_len + 16; }
+  n := text_len - 16;
+  return n >= 0 && n <= GCM_MAX && out_len >= n;
+}
+
+aes_gcm_siv_seal :: (key: [] u8, nonce: [] u8, aad: [] u8, plain: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if !aes_gcm_siv_admit(key.count, nonce.count, plain.count, out.count, true) { return -1; }
+  auth_key: [16] u8; defer { secure_zero(auth_key[..]); #assert crypto_zeroed(auth_key[..]); }
+  enc_key: [32] u8; defer { secure_zero(enc_key[..]); #assert crypto_zeroed(enc_key[..]); }
+  gcm_siv_derive_keys(key, nonce, auth_key[..], enc_key[0..<key.count]);
+  es := aes_expand_any(enc_key[0..<key.count]);
+  defer { secure_zero(es.rk[..]); #assert crypto_zeroed(es.rk[..]); }
+  ebk := aes_bs_keys_any(es);
+  tag: [16] u8;
+  gcm_siv_tag(ebk, es.nr, auth_key[..], nonce, aad, plain, tag[..]);
+  gcm_siv_ctr(ebk, es.nr, tag[..], plain, out[0..<plain.count]);
+  for i: 0..<16 { out[plain.count + i] = tag[i]; }
+  return plain.count + 16;
+}
+
+aes_gcm_siv_open :: (key: [] u8, nonce: [] u8, aad: [] u8, sealed: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if !aes_gcm_siv_admit(key.count, nonce.count, sealed.count, out.count, false) { return -1; }
+  n := sealed.count - 16;
+  auth_key: [16] u8; defer { secure_zero(auth_key[..]); #assert crypto_zeroed(auth_key[..]); }
+  enc_key: [32] u8; defer { secure_zero(enc_key[..]); #assert crypto_zeroed(enc_key[..]); }
+  gcm_siv_derive_keys(key, nonce, auth_key[..], enc_key[0..<key.count]);
+  es := aes_expand_any(enc_key[0..<key.count]);
+  defer { secure_zero(es.rk[..]); #assert crypto_zeroed(es.rk[..]); }
+  ebk := aes_bs_keys_any(es);
+  gcm_siv_ctr(ebk, es.nr, sealed[n..<sealed.count], sealed[0..<n], out[0..<n]);
+  expected_tag: [16] u8;
+  gcm_siv_tag(ebk, es.nr, auth_key[..], nonce, aad, out[0..<n], expected_tag[..]);
+  ok := cb_ct_equal(expected_tag[..], sealed[n..<sealed.count]) == CB_MAX64;
+  if !ok { for i: 0..<n { out[i] = 0; } return -1; }
+  return n;
+}
+
+// --- RFC 3394 AES-KW & RFC 5649 AES-KWP ---
+AES_KW_MAX_BLOCKS :: 64; // up to 512-byte wrapped keys
+
+aes_kw_core_wrap :: (bk: AesBsKeys, nr: int, a_init: u64, nblocks: int, r: [] u8, out: [] u8) #effects(all) {
+  a := a_init;
+  buf: [16] u8; enc: [16] u8;
+  for j: 0..<6 {
+    for i: 0..<nblocks {
+      gcm_store_be64(buf[..], 0, a);
+      for k: 0..<8 { buf[8 + k] = r[i * 8 + k]; }
+      aes_enc1_bs(bk, nr, buf[..], enc[..]);
+      t := cast(u64) (nblocks * j + i + 1);
+      a = gcm_load_be64(enc[..], 0) ^ t;
+      for k: 0..<8 { r[i * 8 + k] = enc[8 + k]; }
+    }
+  }
+  gcm_store_be64(out, 0, a);
+  for i: 0..<(nblocks * 8) { out[8 + i] = r[i]; }
+}
+
+aes_kw_core_unwrap :: (s: AesKeySched, nblocks: int, inp: [] u8, r: [] u8) -> u64 #effects(all) {
+  a := gcm_load_be64(inp, 0);
+  for i: 0..<(nblocks * 8) { r[i] = inp[8 + i]; }
+  buf: [16] u8; dec: [16] u8;
+  j := 5;
+  while j >= 0 {
+    i := nblocks - 1;
+    while i >= 0 {
+      t := cast(u64) (nblocks * j + i + 1);
+      gcm_store_be64(buf[..], 0, a ^ t);
+      for k: 0..<8 { buf[8 + k] = r[i * 8 + k]; }
+      aes_dec1_any(s, buf[..], dec[..]);
+      a = gcm_load_be64(dec[..], 0);
+      for k: 0..<8 { r[i * 8 + k] = dec[8 + k]; }
+      i -= 1;
+    }
+    j -= 1;
+  }
+  return a;
+}
+
+aes_kw_admit :: (kek_len: int, in_len: int, out_len: int, wrap: bool) -> bool #effects(all) {
+  if aes_key_rounds(kek_len) < 10 || in_len % 8 != 0 { return false; }
+  blocks := in_len / 8;
+  if wrap { return blocks >= 2 && blocks <= AES_KW_MAX_BLOCKS && out_len >= in_len + 8; }
+  return blocks >= 3 && blocks <= AES_KW_MAX_BLOCKS + 1 && out_len >= in_len - 8;
+}
+
+aes_kwp_admit :: (kek_len: int, in_len: int, out_len: int, wrap: bool) -> bool #effects(all) {
+  if aes_key_rounds(kek_len) < 10 { return false; }
+  if wrap {
+    if in_len < 1 || in_len > AES_KW_MAX_BLOCKS * 8 { return false; }
+    return out_len >= ((in_len + 7) / 8) * 8 + 8;
+  }
+  return in_len >= 16 && in_len % 8 == 0 && in_len / 8 <= AES_KW_MAX_BLOCKS + 1 && out_len >= 1;
+}
+
+aes_kwp_mli_ok :: (mli: int, n: int, out_len: int) -> bool #effects(all) {
+  return mli >= 1 && mli <= n && n - mli < 8 && out_len >= mli;
+}
+
+aes_kw_wrap :: (kek: [] u8, plain: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if !aes_kw_admit(kek.count, plain.count, out.count, true) { return -1; }
+  s := aes_expand_any(kek);
+  defer { secure_zero(s.rk[..]); #assert crypto_zeroed(s.rk[..]); }
+  bk := aes_bs_keys_any(s);
+  r: [AES_KW_MAX_BLOCKS * 8] u8; defer { secure_zero(r[..]); #assert crypto_zeroed(r[..]); }
+  for i: 0..<plain.count { r[i] = plain[i]; }
+  aes_kw_core_wrap(bk, s.nr, cast(u64) 0xa6a6a6a6a6a6a6a6, plain.count / 8, r[0..<plain.count], out);
+  return plain.count + 8;
+}
+
+aes_kw_unwrap :: (kek: [] u8, wrapped: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if !aes_kw_admit(kek.count, wrapped.count, out.count, false) { return -1; }
+  s := aes_expand_any(kek);
+  defer { secure_zero(s.rk[..]); #assert crypto_zeroed(s.rk[..]); }
+  n := wrapped.count - 8;
+  r: [AES_KW_MAX_BLOCKS * 8] u8; defer { secure_zero(r[..]); #assert crypto_zeroed(r[..]); }
+  a := aes_kw_core_unwrap(s, n / 8, wrapped, r[0..<n]);
+  if a != cast(u64) 0xa6a6a6a6a6a6a6a6 { return -1; }
+  for i: 0..<n { out[i] = r[i]; }
+  return n;
+}
+
+aes_kwp_wrap :: (kek: [] u8, plain: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if !aes_kwp_admit(kek.count, plain.count, out.count, true) { return -1; }
+  padded := ((plain.count + 7) / 8) * 8;
+  s := aes_expand_any(kek);
+  defer { secure_zero(s.rk[..]); #assert crypto_zeroed(s.rk[..]); }
+  bk := aes_bs_keys_any(s);
+  aiv := (cast(u64) 0xa65959a6 << 32) | cast(u64) plain.count;
+  if padded == 8 {
+    blk: [16] u8; defer { secure_zero(blk[..]); #assert crypto_zeroed(blk[..]); }
+    gcm_store_be64(blk[..], 0, aiv);
+    for i: 0..<plain.count { blk[8 + i] = plain[i]; }
+    aes_enc1_bs(bk, s.nr, blk[..], out);
+    return 16;
+  }
+  r: [AES_KW_MAX_BLOCKS * 8] u8; defer { secure_zero(r[..]); #assert crypto_zeroed(r[..]); }
+  for i: 0..<plain.count { r[i] = plain[i]; }
+  aes_kw_core_wrap(bk, s.nr, aiv, padded / 8, r[0..<padded], out);
+  return padded + 8;
+}
+
+aes_kwp_unwrap :: (kek: [] u8, wrapped: [] u8, out: [] u8) -> int #export_c #effects(all) {
+  if !aes_kwp_admit(kek.count, wrapped.count, out.count, false) { return -1; }
+  s := aes_expand_any(kek);
+  defer { secure_zero(s.rk[..]); #assert crypto_zeroed(s.rk[..]); }
+  n := wrapped.count - 8;
+  r: [AES_KW_MAX_BLOCKS * 8] u8; defer { secure_zero(r[..]); #assert crypto_zeroed(r[..]); }
+  a: u64;
+  if wrapped.count == 16 {
+    dec: [16] u8; defer { secure_zero(dec[..]); #assert crypto_zeroed(dec[..]); }
+    aes_dec1_any(s, wrapped, dec[..]);
+    a = gcm_load_be64(dec[..], 0);
+    for i: 0..<8 { r[i] = dec[8 + i]; }
+  } else {
+    a = aes_kw_core_unwrap(s, n / 8, wrapped, r[0..<n]);
+  }
+  if (a >> 32) != cast(u64) 0xa65959a6 { return -1; }
+  mli := cast(int) (a & cast(u64) 0xffffffff);
+  if !aes_kwp_mli_ok(mli, n, out.count) { return -1; }
+  pad_bad: u8 = 0;
+  for i: mli..<n { pad_bad |= r[i]; }
+  if pad_bad != 0 { return -1; }
+  for i: 0..<mli { out[i] = r[i]; }
+  return mli;
+}
+
+// --- RFC 4493 / NIST SP 800-38B AES-128/192/256-CMAC ---
+aes_cmac_admit :: (key_len: int, msg_len: int, out_len: int) -> bool #effects(all) {
+  return aes_key_rounds(key_len) >= 10 && msg_len >= 0 && msg_len <= GCM_MAX && out_len >= 16;
+}
+
+aes_cmac_dbl :: (inp: [] const u8, out: [] u8) #effects(all) {
+  msb := inp[0] >> 7;
+  for i: 0..<15 { out[i] = cast,trunc(u8) ((inp[i] << 1) | (inp[i + 1] >> 7)); }
+  out[15] = cast,trunc(u8) ((inp[15] << 1) ^ (msb * 0x87));
+}
+
+aes_cmac :: (key: [] u8, msg: [] u8, out16: [] u8) -> bool #export_c #effects(all) {
+  if !aes_cmac_admit(key.count, msg.count, out16.count) { return false; }
+  s := aes_expand_any(key);
+  defer { secure_zero(s.rk[..]); #assert crypto_zeroed(s.rk[..]); }
+  bk := aes_bs_keys_any(s);
+  zero: [16] u8; l: [16] u8; k1: [16] u8; k2: [16] u8;
+  defer { secure_zero(l[..]); #assert crypto_zeroed(l[..]); }
+  defer { secure_zero(k1[..]); #assert crypto_zeroed(k1[..]); }
+  defer { secure_zero(k2[..]); #assert crypto_zeroed(k2[..]); }
+  aes_enc1_bs(bk, s.nr, zero[..], l[..]);
+  aes_cmac_dbl(l[..], k1[..]);
+  aes_cmac_dbl(k1[..], k2[..]);
+  nblocks := ifx msg.count == 0 then 1 else (msg.count + 15) / 16;
+  complete := msg.count > 0 && msg.count % 16 == 0; // mutant: equivalent // 1 % 16 != 0 so msg.count > 1 is identical
+  x: [16] u8; y: [16] u8;
+  for blk: 0..<(nblocks - 1) {
+    for j: 0..<16 { y[j] = x[j] ^ msg[blk * 16 + j]; }
+    aes_enc1_bs(bk, s.nr, y[..], x[..]);
+  }
+  last: [16] u8;
+  start := (nblocks - 1) * 16;
+  if complete {
+    for j: 0..<16 { last[j] = msg[start + j] ^ k1[j]; }
+  } else {
+    rem := msg.count - start;
+    for j: 0..<rem { last[j] = msg[start + j]; }
+    last[rem] = 0x80;
+    for j: 0..<16 { last[j] ^= k2[j]; }
+  }
+  for j: 0..<16 { y[j] = x[j] ^ last[j]; }
+  aes_enc1_bs(bk, s.nr, y[..], out16[0..<16]);
+  return true;
+}
+
+#test "Noble NIST SP 800-38D AES-128/192/256-GCM vectors and tamper refusal" {
+  k128: [16] u8; gcm_hex_test("feffe9928665731c6d6a8f9467308308", k128[..]);
+  k192: [24] u8; gcm_hex_test("feffe9928665731c6d6a8f9467308308feffe9928665731c", k192[..]);
+  k256: [32] u8; gcm_hex_test("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", k256[..]);
+  nonce: [12] u8; gcm_hex_test("cafebabefacedbaddecaf888", nonce[..]);
+  aad: [20] u8; gcm_hex_test("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad[..]);
+  pt: [32] u8; gcm_hex_test("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72", pt[..]);
+  out: [80] u8; back: [64] u8;
+  #assert aes_gcm_seal(k128[..], nonce[..], aad[..], pt[..], out[..]) == 48;
+  #assert gcm_hex_equals_test(out[0..<48], "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12ee13e1434285a9426addfbfc270d27f16");
+  #assert aes_gcm_open(k128[..], nonce[..], aad[..], out[0..<48], back[..]) == 32;
+  for i: 0..<32 { #assert back[i] == pt[i]; }
+  #assert aes_gcm_seal(k192[..], nonce[..], aad[..], pt[..], out[..]) == 48;
+  #assert gcm_hex_equals_test(out[0..<48], "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c9c953e3fdeb9df33e48ea6c9cc3c0c8e");
+  #assert aes_gcm_open(k192[..], nonce[..], aad[..], out[0..<48], back[..]) == 32;
+  for i: 0..<32 { #assert back[i] == pt[i]; }
+  // 180-byte payload exercises 2 full 64B chunks + 52B tail against aes256_gcm_seal
+  pt180: [180] u8; for i: 0..<180 { pt180[i] = cast(u8) ((i * 3 + 7) & 255); }
+  out196: [196] u8; ref196: [196] u8; back180: [180] u8;
+  #assert aes_gcm_seal(k256[..], nonce[..], aad[..], pt180[..], out196[..]) == 196;
+  #assert aes256_gcm_seal(k256[..], nonce[..], aad[..], pt180[..], ref196[..]) == 196;
+  for i: 0..<196 { #assert out196[i] == ref196[i]; }
+  #assert aes_gcm_open(k256[..], nonce[..], aad[..], out196[..], back180[..]) == 180;
+  for i: 0..<180 { #assert back180[i] == pt180[i]; }
+  out196[195] ^= 1;
+  #assert aes_gcm_open(k256[..], nonce[..], aad[..], out196[..], back180[..]) == -1;
+  // Admission boundary checks
+  #assert aes_gcm_admit(16, 12, 0, 16, true) && aes_gcm_admit(32, 12, GCM_MAX, GCM_MAX + 16, true);
+  #assert !aes_gcm_admit(32, 12, -1, 16, true) && !aes_gcm_admit(32, 12, GCM_MAX + 1, GCM_MAX + 17, true);
+  #assert aes_gcm_admit(16, 12, 16, 0, false) && aes_gcm_admit(32, 12, GCM_MAX + 16, GCM_MAX, false);
+  #assert !aes_gcm_admit(32, 12, 15, 0, false) && !aes_gcm_admit(32, 12, GCM_MAX + 17, GCM_MAX + 1, false);
+  #assert aes_gcm_seal(k128[0..<15], nonce[..], aad[..], pt[..], out[..]) == -1;
+  #assert aes_gcm_seal(k128[..], nonce[0..<11], aad[..], pt[..], out[..]) == -1;
+  #assert aes_gcm_seal(k128[..], nonce[..], aad[..], pt[..], out[0..<47]) == -1;
+  #assert aes_gcm_open(k128[0..<15], nonce[..], aad[..], out[0..<48], back[..]) == -1;
+  #assert aes_gcm_open(k128[..], nonce[0..<11], aad[..], out[0..<48], back[..]) == -1;
+  #assert aes_gcm_open(k128[..], nonce[..], aad[..], out[0..<15], back[..]) == -1;
+  #assert aes_gcm_open(k128[..], nonce[..], aad[..], out[0..<48], back[0..<31]) == -1;
+}
+
+#test "Noble RFC 8452 AES-128/256-GCM-SIV vectors and tamper wipe" {
+  k128: [16] u8; k128[0] = 1;
+  k256: [32] u8; k256[0] = 1;
+  n12: [12] u8; n12[0] = 3;
+  p16: [16] u8; p16[0] = 1;
+  aad := [5] u8.[1, 2, 3, 4, 5];
+  none: [1] u8; out: [64] u8; back: [64] u8;
+  #assert aes_gcm_siv_seal(k128[..], n12[..], none[0..<0], none[0..<0], out[..]) == 16;
+  #assert gcm_hex_equals_test(out[0..<16], "dc20e2d83f25705bb49e439eca56de25");
+  #assert aes_gcm_siv_seal(k256[..], n12[..], none[0..<0], none[0..<0], out[..]) == 16;
+  #assert gcm_hex_equals_test(out[0..<16], "07f5f4169bbf55a8400cd47ea6fd400f");
+  #assert aes_gcm_siv_seal(k128[..], n12[..], aad[..], p16[..], out[..]) == 32;
+  #assert gcm_hex_equals_test(out[0..<32], "be64941159ca99bb919e1997299c045b63fbad224c94f043a03c90d2796f28ac");
+  #assert aes_gcm_siv_open(k128[..], n12[..], aad[..], out[0..<32], back[..]) == 16;
+  for i: 0..<16 { #assert back[i] == p16[i]; }
+  #assert aes_gcm_siv_seal(k256[..], n12[..], aad[..], p16[..], out[..]) == 32;
+  #assert gcm_hex_equals_test(out[0..<32], "8c473e535cb88e662a9cf06c3a36492ddad35921f918ec4e3ee4156a2e1176df");
+  #assert aes_gcm_siv_open(k256[..], n12[..], aad[..], out[0..<32], back[..]) == 16;
+  for i: 0..<16 { #assert back[i] == p16[i]; }
+  // Tamper must fail and zero output buffer
+  out[31] ^= 1;
+  #assert aes_gcm_siv_open(k256[..], n12[..], aad[..], out[0..<32], back[..]) == -1;
+  for i: 0..<16 { #assert back[i] == 0; }
+  // Multi-block (20B AAD + 20B plaintext) verified against Noble RFC 8452 ciphertext + tag
+  p20: [20] u8; for i: 0..<20 { p20[i] = cast(u8) (i + 1); }
+  #assert aes_gcm_siv_seal(k128[..], n12[..], p20[..], p20[..], out[..]) == 36;
+  #assert gcm_hex_equals_test(out[0..<36], "b5392951fae2ab6dbf417b07ef6011a101590e3ad2c93a268fb172513d7b6dacf7fed041");
+  #assert aes_gcm_siv_open(k128[..], n12[..], p20[..], out[0..<36], back[..]) == 20;
+  for i: 0..<20 { #assert back[i] == p20[i]; }
+  // Admission boundary checks
+  #assert aes_gcm_siv_admit(16, 12, 0, 16, true) && aes_gcm_siv_admit(32, 12, GCM_MAX, GCM_MAX + 16, true);
+  #assert !aes_gcm_siv_admit(32, 12, -1, 16, true) && !aes_gcm_siv_admit(32, 12, GCM_MAX + 1, GCM_MAX + 17, true);
+  #assert aes_gcm_siv_admit(16, 12, 16, 0, false) && aes_gcm_siv_admit(32, 12, GCM_MAX + 16, GCM_MAX, false);
+  #assert !aes_gcm_siv_admit(32, 12, 15, 0, false) && !aes_gcm_siv_admit(32, 12, GCM_MAX + 17, GCM_MAX + 1, false);
+  #assert aes_gcm_siv_seal(k256[0..<24], n12[..], aad[..], p16[..], out[..]) == -1;
+  #assert aes_gcm_siv_seal(k128[..], n12[0..<11], aad[..], p16[..], out[..]) == -1;
+  #assert aes_gcm_siv_seal(k128[..], n12[..], aad[..], p16[..], out[0..<31]) == -1;
+  #assert aes_gcm_siv_open(k256[0..<24], n12[..], aad[..], out[0..<32], back[..]) == -1;
+  #assert aes_gcm_siv_open(k128[..], n12[0..<11], aad[..], out[0..<32], back[..]) == -1;
+  #assert aes_gcm_siv_open(k128[..], n12[..], aad[..], out[0..<15], back[..]) == -1;
+  #assert aes_gcm_siv_open(k128[..], n12[..], aad[..], out[0..<32], back[0..<15]) == -1;
+}
+
+#test "Noble NIST SP 800-38A AES-CTR, RFC 3394/5649 AES-KW/KWP and RFC 4493 AES-CMAC vectors" {
+  // AES-128-CTR (with carry across byte 15 -> byte 14 in 128-bit counter)
+  ctr_k: [16] u8; gcm_hex_test("2b7e151628aed2a6abf7158809cf4f3c", ctr_k[..]);
+  ctr_iv: [16] u8; gcm_hex_test("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", ctr_iv[..]);
+  ctr_p: [32] u8; gcm_hex_test("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51", ctr_p[..]);
+  ctr_c: [32] u8; ctr_back: [32] u8;
+  #assert aes_ctr_xor(ctr_k[..], ctr_iv[..], ctr_p[..], ctr_c[..]) == 32;
+  #assert gcm_hex_equals_test(ctr_c[..], "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff");
+  #assert aes_ctr_xor(ctr_k[..], ctr_iv[..], ctr_c[0..<19], ctr_back[..]) == 19;
+  for i: 0..<19 { #assert ctr_back[i] == ctr_p[i]; }
+  #assert aes_ctr_xor(ctr_k[0..<15], ctr_iv[..], ctr_p[..], ctr_c[..]) == -1;
+  #assert aes_ctr_xor(ctr_k[..], ctr_iv[0..<15], ctr_p[..], ctr_c[..]) == -1;
+  #assert aes_ctr_xor(ctr_k[..], ctr_iv[..], ctr_p[..], ctr_c[0..<31]) == -1;
+  // Counter carry all-0xff wraparound
+  ff16: [16] u8; for i: 0..<16 { ff16[i] = 0xff; }
+  aes_inc_be128(ff16[..]);
+  for i: 0..<16 { #assert ff16[i] == 0; }
+
+  // RFC 3394 AES-128-KW & RFC 5649 AES-128-KWP
+  kek: [16] u8; gcm_hex_test("000102030405060708090a0b0c0d0e0f", kek[..]);
+  kd: [16] u8; gcm_hex_test("00112233445566778899aabbccddeeff", kd[..]);
+  kw_out: [32] u8; kw_back: [32] u8;
+  #assert aes_kw_wrap(kek[..], kd[..], kw_out[..]) == 24;
+  #assert gcm_hex_equals_test(kw_out[0..<24], "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5");
+  #assert aes_kw_unwrap(kek[..], kw_out[0..<24], kw_back[..]) == 16;
+  for i: 0..<16 { #assert kw_back[i] == kd[i]; }
+  kw_out[0] ^= 1;
+  #assert aes_kw_unwrap(kek[..], kw_out[0..<24], kw_back[..]) == -1;
+  #assert aes_kw_wrap(kek[0..<15], kd[..], kw_out[..]) == -1;
+  #assert aes_kw_wrap(kek[..], kd[0..<15], kw_out[..]) == -1;
+  #assert aes_kw_wrap(kek[..], kd[..], kw_out[0..<23]) == -1;
+  #assert aes_kw_unwrap(kek[0..<15], kw_out[0..<24], kw_back[..]) == -1;
+  #assert aes_kw_unwrap(kek[..], kw_out[0..<23], kw_back[..]) == -1;
+  #assert aes_kw_unwrap(kek[..], kw_out[0..<24], kw_back[0..<15]) == -1;
+
+  // KWP 15 bytes (padded to 16) and 7 bytes (single block)
+  #assert aes_kwp_wrap(kek[..], kd[0..<15], kw_out[..]) == 24;
+  #assert gcm_hex_equals_test(kw_out[0..<24], "e582f853820e210f04b85f2fd85bc6c2c26b38ec79a7bb15");
+  #assert aes_kwp_unwrap(kek[..], kw_out[0..<24], kw_back[..]) == 15;
+  for i: 0..<15 { #assert kw_back[i] == kd[i]; }
+  kw_out[0] ^= 1;
+  #assert aes_kwp_unwrap(kek[..], kw_out[0..<24], kw_back[..]) == -1;
+  kdp7 := [7] u8.[1, 2, 3, 4, 5, 6, 7];
+  #assert aes_kwp_wrap(kek[..], kdp7[..], kw_out[..]) == 16;
+  #assert gcm_hex_equals_test(kw_out[0..<16], "70564bf7ddda810494ca98abc26b40ec");
+  #assert aes_kwp_unwrap(kek[..], kw_out[0..<16], kw_back[..]) == 7;
+  for i: 0..<7 { #assert kw_back[i] == kdp7[i]; }
+  // KWP non-zero padding byte rejection (construct forged AIV with valid header & non-zero pad)
+  bad_s := aes_expand_any(kek[..]);
+  bad_bk := aes_bs_keys_any(bad_s);
+  bad_blk: [16] u8; bad_ct: [16] u8;
+  gcm_store_be64(bad_blk[..], 0, (cast(u64) 0xa65959a6 << 32) | 7);
+  bad_blk[15] = 1; // non-zero padding byte!
+  aes_enc1_bs(bad_bk, bad_s.nr, bad_blk[..], bad_ct[..]);
+  #assert aes_kwp_unwrap(kek[..], bad_ct[..], kw_back[..]) == -1;
+  #assert aes_kwp_wrap(kek[0..<15], kdp7[..], kw_out[..]) == -1;
+  #assert aes_kwp_wrap(kek[..], kdp7[0..<0], kw_out[..]) == -1;
+  #assert aes_kwp_wrap(kek[..], kdp7[..], kw_out[0..<15]) == -1;
+  #assert aes_kwp_unwrap(kek[0..<15], kw_out[0..<16], kw_back[..]) == -1;
+  #assert aes_kwp_unwrap(kek[..], kw_out[0..<15], kw_back[..]) == -1;
+  #assert aes_kwp_unwrap(kek[..], kw_out[0..<16], kw_back[0..<6]) == -1;
+
+  // RFC 4493 / NIST SP 800-38B AES-128/192/256-CMAC
+  tag16: [16] u8;
+  m0: [1] u8;
+  m16: [16] u8; gcm_hex_test("6bc1bee22e409f96e93d7e117393172a", m16[..]);
+  m40: [40] u8; gcm_hex_test("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411", m40[..]);
+  m64: [64] u8; gcm_hex_test("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710", m64[..]);
+  #assert aes_cmac(ctr_k[..], m0[0..<0], tag16[..]) && gcm_hex_equals_test(tag16[..], "bb1d6929e95937287fa37d129b756746");
+  #assert aes_cmac(ctr_k[..], m16[..], tag16[..]) && gcm_hex_equals_test(tag16[..], "070a16b46b4d4144f79bdd9dd04a287c");
+  #assert aes_cmac(ctr_k[..], m40[..], tag16[..]) && gcm_hex_equals_test(tag16[..], "dfa66747de9ae63030ca32611497c827");
+  #assert aes_cmac(ctr_k[..], m64[..], tag16[..]) && gcm_hex_equals_test(tag16[..], "51f0bebf7e3b9d92fc49741779363cfe");
+  k192c: [24] u8; gcm_hex_test("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b", k192c[..]);
+  #assert aes_cmac(k192c[..], m64[..], tag16[..]) && gcm_hex_equals_test(tag16[..], "a1d5df0eed790f794d77589659f39a11");
+  k256c: [32] u8; gcm_hex_test("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4", k256c[..]);
+  #assert aes_cmac(k256c[..], m64[..], tag16[..]) && gcm_hex_equals_test(tag16[..], "e1992190549f6ed5696a2c056c315410");
+  #assert !aes_cmac(ctr_k[0..<15], m0[0..<0], tag16[..]) && !aes_cmac(ctr_k[..], m0[0..<0], tag16[0..<15]);
+  // Verify invalid key round refusal, non-zero byte-0 KW/KWP round-trip, and admission boundaries
+  #assert aes_key_rounds(15) == 0 && aes_expand_any(ctr_k[0..<15]).nr == 0;
+  nz16: [16] u8; for i: 0..<16 { nz16[i] = cast(u8) (i + 1); }
+  #assert aes_kw_wrap(kek[..], nz16[..], kw_out[..]) == 24;
+  for i: 0..<16 { kw_back[i] = 0; }
+  #assert aes_kw_unwrap(kek[..], kw_out[0..<24], kw_back[0..<16]) == 16;
+  for i: 0..<16 { #assert kw_back[i] == nz16[i]; }
+  #assert aes_kwp_wrap(kek[..], nz16[0..<8], kw_out[..]) == 16;
+  for i: 0..<8 { kw_back[i] = 0; }
+  #assert aes_kwp_unwrap(kek[..], kw_out[0..<16], kw_back[0..<8]) == 8;
+  for i: 0..<8 { #assert kw_back[i] == nz16[i]; }
+  #assert aes_kwp_wrap(kek[..], nz16[0..<9], kw_out[..]) == 24;
+  for i: 0..<9 { kw_back[i] = 0; }
+  #assert aes_kwp_unwrap(kek[..], kw_out[0..<24], kw_back[0..<9]) == 9;
+  for i: 0..<9 { #assert kw_back[i] == nz16[i]; }
+  // 17-byte CMAC checks (msg.count + 15) / 16 exact block count
+  #assert aes_cmac(ctr_k[..], m40[0..<17], tag16[..]);
+  tag17_check: [16] u8;
+  #assert aes_cmac(ctr_k[..], m40[0..<16], tag17_check[..]);
+  #assert cb_ct_equal(tag16[..], tag17_check[..]) != CB_MAX64;
+  #assert aes_ctr_admit(16, 16, 0, 0) && aes_ctr_admit(32, 16, GCM_MAX, GCM_MAX);
+  #assert !aes_ctr_admit(16, 16, -1, 0) && !aes_ctr_admit(16, 16, GCM_MAX + 1, GCM_MAX + 1);
+  #assert aes_kw_admit(16, 16, 24, true) && aes_kw_admit(16, 512, 520, true) && !aes_kw_admit(16, 520, 528, true);
+  #assert !aes_kw_admit(16, 17, 25, true) && !aes_kw_admit(16, 8, 16, true) && !aes_kw_admit(16, 16, 23, true);
+  #assert aes_kw_admit(16, 24, 16, false) && aes_kw_admit(16, 520, 512, false) && !aes_kw_admit(16, 528, 520, false);
+  #assert !aes_kw_admit(16, 16, 8, false) && !aes_kw_admit(16, 25, 17, false) && !aes_kw_admit(16, 24, 15, false);
+  #assert aes_kwp_admit(16, 1, 16, true) && aes_kwp_admit(16, 8, 16, true) && aes_kwp_admit(16, 9, 24, true) && aes_kwp_admit(16, 512, 520, true);
+  #assert !aes_kwp_admit(16, 0, 16, true) && !aes_kwp_admit(16, 513, 528, true) && !aes_kwp_admit(16, 9, 23, true);
+  #assert aes_kwp_admit(16, 16, 1, false) && aes_kwp_admit(16, 520, 1, false) && !aes_kwp_admit(16, 528, 1, false);
+  #assert !aes_kwp_admit(16, 8, 1, false) && !aes_kwp_admit(16, 17, 1, false) && !aes_kwp_admit(16, 16, 0, false);
+  #assert aes_kwp_mli_ok(1, 8, 1) && aes_kwp_mli_ok(8, 8, 8) && !aes_kwp_mli_ok(0, 8, 8) && !aes_kwp_mli_ok(9, 8, 9);
+  #assert !aes_kwp_mli_ok(1, 9, 1) && !aes_kwp_mli_ok(8, 8, 7);
+  #assert aes_cmac_admit(16, 0, 16) && aes_cmac_admit(32, GCM_MAX, 16) && !aes_cmac_admit(16, -1, 16) && !aes_cmac_admit(16, GCM_MAX + 1, 16);
+}

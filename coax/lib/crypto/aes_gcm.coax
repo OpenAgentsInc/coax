@@ -180,57 +180,414 @@ aes256_encrypt_block :: (s:AesSchedule,input:AesBlock)->AesBlock {
 // book:end aes_forward_steps
 
 // book:begin gcm_ghash
-// SP 800-38D algorithm 1: X * Y in GF(2^128), bits numbered from the most
-// significant bit of byte 0. Z gains V where X has a 1; V shifts right one
-// bit and folds R = e1 || 0^120 back in when a bit falls off the end.
+// Constant-time 64x64->64 (low half) carryless multiply in GF(2)[X].
+// With 4-bit spacing, every column k < 15 has weight <= 15 < 16 (zero carries
+// across nibbles), and any bit-64 carry from k = 15 truncates mod 2^64.
+gcm_bmul64_lo :: (x: u64, y: u64) -> u64 {
+  m0 := cast(u64) 0x1111111111111111; m1 := cast(u64) 0x2222222222222222;
+  m2 := cast(u64) 0x4444444444444444; m3 := cast(u64) 0x8888888888888888;
+  x0 := x & m0; x1 := x & m1; x2 := x & m2; x3 := x & m3;
+  y0 := y & m0; y1 := y & m1; y2 := y & m2; y3 := y & m3;
+  z0 := (mul_wrap(x0, y0) ^ mul_wrap(x1, y3) ^ mul_wrap(x2, y2) ^ mul_wrap(x3, y1)) & m0;
+  z1 := (mul_wrap(x0, y1) ^ mul_wrap(x1, y0) ^ mul_wrap(x2, y3) ^ mul_wrap(x3, y2)) & m1;
+  z2 := (mul_wrap(x0, y2) ^ mul_wrap(x1, y1) ^ mul_wrap(x2, y0) ^ mul_wrap(x3, y3)) & m2;
+  z3 := (mul_wrap(x0, y3) ^ mul_wrap(x1, y2) ^ mul_wrap(x2, y1) ^ mul_wrap(x3, y0)) & m3;
+  return z0 ^ z1 ^ z2 ^ z3;
+}
+GcmU128 :: struct { lo: u64; hi: u64; }
+gcm_bitrev64 :: (v: u64) -> u64 {
+  x := ((v & cast(u64) 0x5555555555555555) << 1) | ((v >> 1) & cast(u64) 0x5555555555555555);
+  x  = ((x & cast(u64) 0x3333333333333333) << 2) | ((x >> 2) & cast(u64) 0x3333333333333333);
+  x  = ((x & cast(u64) 0x0f0f0f0f0f0f0f0f) << 4) | ((x >> 4) & cast(u64) 0x0f0f0f0f0f0f0f0f);
+  x  = ((x & cast(u64) 0x00ff00ff00ff00ff) << 8) | ((x >> 8) & cast(u64) 0x00ff00ff00ff00ff);
+  x  = ((x & cast(u64) 0x0000ffff0000ffff) << 16) | ((x >> 16) & cast(u64) 0x0000ffff0000ffff);
+  return (x << 32) | (x >> 32);
+}
+// Constant-time 64x64->128 carryless multiply using 32 u64 multiplies (BearSSL ctmul64).
+gcm_bmul64 :: (u: u64, v: u64) -> GcmU128 {
+  lo := gcm_bmul64_lo(u, v);
+  hi := gcm_bitrev64(gcm_bmul64_lo(gcm_bitrev64(u), gcm_bitrev64(v))) >> 1;
+  return GcmU128.{lo = lo, hi = hi};
+}
+// Multiply two bit-reversed GF(2^128) elements modulo X^128 + X^7 + X^2 + X + 1.
+gcm_mul_rev :: (a: GcmU128, b: GcmU128) -> GcmU128 {
+  p0 := gcm_bmul64(a.lo, b.lo);
+  p2 := gcm_bmul64(a.hi, b.hi);
+  pm := gcm_bmul64(a.lo ^ a.hi, b.lo ^ b.hi);
+  m0 := pm.lo ^ p0.lo ^ p2.lo;
+  m1 := pm.hi ^ p0.hi ^ p2.hi;
+  z0 := p0.lo;
+  z1 := p0.hi ^ m0;
+  z2 := p2.lo ^ m1;
+  z3 := p2.hi;
+  z1 ^= z3 ^ (z3 << 1) ^ (z3 << 2) ^ (z3 << 7);
+  z2 ^= (z3 >> 63) ^ (z3 >> 62) ^ (z3 >> 57);
+  z0 ^= z2 ^ (z2 << 1) ^ (z2 << 2) ^ (z2 << 7);
+  z1 ^= (z2 >> 63) ^ (z2 >> 62) ^ (z2 >> 57);
+  return GcmU128.{lo = z0, hi = z1};
+}
+gcm_load_be64 :: (b: [] const u8, at: int) -> u64 {
+  return (cast(u64) b[at]     << 56) | (cast(u64) b[at + 1] << 48) |
+         (cast(u64) b[at + 2] << 40) | (cast(u64) b[at + 3] << 32) |
+         (cast(u64) b[at + 4] << 24) | (cast(u64) b[at + 5] << 16) |
+         (cast(u64) b[at + 6] << 8)  |  cast(u64) b[at + 7];
+}
+gcm_store_be64 :: (out: [] u8, at: int, x: u64) {
+  out[at]     = cast,trunc(u8) (x >> 56); out[at + 1] = cast,trunc(u8) (x >> 48);
+  out[at + 2] = cast,trunc(u8) (x >> 40); out[at + 3] = cast,trunc(u8) (x >> 32);
+  out[at + 4] = cast,trunc(u8) (x >> 24); out[at + 5] = cast,trunc(u8) (x >> 16);
+  out[at + 6] = cast,trunc(u8) (x >> 8);  out[at + 7] = cast,trunc(u8) x;
+}
+// SP 800-38D algorithm 1: X * Y in GF(2^128) via constant-time Karatsuba.
 gcm_mul :: (x:AesBlock,y:AesBlock)->AesBlock {
-  z:AesBlock;v:=y;
-  for i:0..<128 {
-    bit:=(cast(u32)x.b[i/8]>>(7-cast(u32)(i%8)))&1;
-    mask:=cast(u8)(bit*255);
-    for k:0..<16 {z.b[k]^=v.b[k]&mask;}
-    low:=cast(u8)((cast(u32)v.b[15]&1)*0xe1);
-    k:=15;
-    while k>0 {v.b[k]=cast(u8)((cast(u32)v.b[k]>>1)|((cast(u32)v.b[k-1]&1)<<7));k-=1;}
-    v.b[0]=cast(u8)(cast(u32)v.b[0]>>1);
-    v.b[0]^=low;
-  }
+  a := GcmU128.{lo = gcm_bitrev64(gcm_load_be64(x.b[..], 0)), hi = gcm_bitrev64(gcm_load_be64(x.b[..], 8))};
+  b := GcmU128.{lo = gcm_bitrev64(gcm_load_be64(y.b[..], 0)), hi = gcm_bitrev64(gcm_load_be64(y.b[..], 8))};
+  r := gcm_mul_rev(a, b);
+  z: AesBlock;
+  gcm_store_be64(z.b[..], 0, gcm_bitrev64(r.lo));
+  gcm_store_be64(z.b[..], 8, gcm_bitrev64(r.hi));
   return z;
+}
+// Fold data into a bit-reversed GHASH accumulator (zero table lookups).
+// Precomputes bit-reversed H halves once so each 16-byte block executes
+// 3 Karatsuba 64x64 carryless multiplies (96 u64 muls) + 1 reduction.
+gcm_absorb_rev :: (y_in: GcmU128, h_rev: GcmU128, data: [] u8) -> GcmU128 {
+  y := y_in;
+  hb0 := h_rev.lo; hb1 := h_rev.hi; hbm := hb0 ^ hb1;
+  rb0 := gcm_bitrev64(hb0); rb1 := gcm_bitrev64(hb1); rbm := rb0 ^ rb1;
+  off := 0;
+  while off + 16 <= data.count { // mutant: equivalent (exact 16B tail handled identically below)
+    blk := data[off..<off + 16];
+    a0 := y.lo ^ gcm_bitrev64(gcm_load_be64(blk, 0));
+    a1 := y.hi ^ gcm_bitrev64(gcm_load_be64(blk, 8));
+    am := a0 ^ a1;
+    ra0 := gcm_bitrev64(a0); ra1 := gcm_bitrev64(a1); ram := ra0 ^ ra1;
+    p0l := gcm_bmul64_lo(a0, hb0); p0h := gcm_bitrev64(gcm_bmul64_lo(ra0, rb0)) >> 1;
+    p2l := gcm_bmul64_lo(a1, hb1); p2h := gcm_bitrev64(gcm_bmul64_lo(ra1, rb1)) >> 1;
+    pml := gcm_bmul64_lo(am, hbm); pmh := gcm_bitrev64(gcm_bmul64_lo(ram, rbm)) >> 1;
+    m0 := pml ^ p0l ^ p2l;
+    m1 := pmh ^ p0h ^ p2h;
+    z0 := p0l;
+    z1 := p0h ^ m0;
+    z2 := p2l ^ m1;
+    z3 := p2h;
+    z1 ^= z3 ^ (z3 << 1) ^ (z3 << 2) ^ (z3 << 7);
+    z2 ^= (z3 >> 63) ^ (z3 >> 62) ^ (z3 >> 57);
+    z0 ^= z2 ^ (z2 << 1) ^ (z2 << 2) ^ (z2 << 7);
+    z1 ^= (z2 >> 63) ^ (z2 >> 62) ^ (z2 >> 57);
+    y.lo = z0; y.hi = z1;
+    off += 16;
+  }
+  if off < data.count {
+    tail: [16] u8;
+    rem := data.count - off;
+    for k: 0..<rem { tail[k] = data[off + k]; }
+    y.lo ^= gcm_bitrev64(gcm_load_be64(tail[..], 0));
+    y.hi ^= gcm_bitrev64(gcm_load_be64(tail[..], 8));
+    y = gcm_mul_rev(y, h_rev);
+  }
+  return y;
 }
 // Fold data into y, 16 bytes at a time; a short last block is zero-padded.
 gcm_absorb :: (y:AesBlock,h:AesBlock,data:[]u8)->AesBlock {
-  acc:=y;at:=0;
-  while at<data.count {
-    for k:0..<16 {if at+k<data.count {acc.b[k]^=data[at+k];}}
-    acc=gcm_mul(acc,h);at+=16;
+  yr := GcmU128.{lo = gcm_bitrev64(gcm_load_be64(y.b[..], 0)), hi = gcm_bitrev64(gcm_load_be64(y.b[..], 8))};
+  hr := GcmU128.{lo = gcm_bitrev64(gcm_load_be64(h.b[..], 0)), hi = gcm_bitrev64(gcm_load_be64(h.b[..], 8))};
+  r := gcm_absorb_rev(yr, hr, data);
+  out: AesBlock;
+  gcm_store_be64(out.b[..], 0, gcm_bitrev64(r.lo));
+  gcm_store_be64(out.b[..], 8, gcm_bitrev64(r.hi));
+  return out;
+}
+// 64-bit bitsliced constant-time AES (4 blocks in parallel in q0..q7).
+// Byte (row r, col c) of block p sits at bit (16*r + 4*c + p) of bit-plane q[k].
+// Zero secret-indexed table lookups.
+AesBsState :: struct { q: [8] u64; }
+AesBsKeys :: struct { rk: [15] AesBsState; }
+
+aes_bs_ortho :: (s: AesBsState) -> AesBsState {
+  q0 := s.q[0]; q1 := s.q[1]; q2 := s.q[2]; q3 := s.q[3];
+  q4 := s.q[4]; q5 := s.q[5]; q6 := s.q[6]; q7 := s.q[7];
+  m1 := cast(u64) 0x5555555555555555;
+  t := ((q0 >> 1) ^ q1) & m1; q0 ^= t << 1; q1 ^= t;
+  t  = ((q2 >> 1) ^ q3) & m1; q2 ^= t << 1; q3 ^= t;
+  t  = ((q4 >> 1) ^ q5) & m1; q4 ^= t << 1; q5 ^= t;
+  t  = ((q6 >> 1) ^ q7) & m1; q6 ^= t << 1; q7 ^= t;
+  m2 := cast(u64) 0x3333333333333333;
+  t  = ((q0 >> 2) ^ q2) & m2; q0 ^= t << 2; q2 ^= t;
+  t  = ((q1 >> 2) ^ q3) & m2; q1 ^= t << 2; q3 ^= t;
+  t  = ((q4 >> 2) ^ q6) & m2; q4 ^= t << 2; q6 ^= t;
+  t  = ((q5 >> 2) ^ q7) & m2; q5 ^= t << 2; q7 ^= t;
+  m4 := cast(u64) 0x0f0f0f0f0f0f0f0f;
+  t  = ((q0 >> 4) ^ q4) & m4; q0 ^= t << 4; q4 ^= t;
+  t  = ((q1 >> 4) ^ q5) & m4; q1 ^= t << 4; q5 ^= t;
+  t  = ((q2 >> 4) ^ q6) & m4; q2 ^= t << 4; q6 ^= t;
+  t  = ((q3 >> 4) ^ q7) & m4; q3 ^= t << 4; q7 ^= t;
+  return AesBsState.{q = [8] u64.[q0, q1, q2, q3, q4, q5, q6, q7]};
+}
+aes_bs_pack_round_key :: (src: [] const u8, at: int) -> AesBsState {
+  w0 := cast(u64) src[at]      | (cast(u64) src[at + 8]  << 8)  |
+       (cast(u64) src[at + 1]  << 16) | (cast(u64) src[at + 9]  << 24) |
+       (cast(u64) src[at + 2]  << 32) | (cast(u64) src[at + 10] << 40) |
+       (cast(u64) src[at + 3]  << 48) | (cast(u64) src[at + 11] << 56);
+  w4 := cast(u64) src[at + 4]  | (cast(u64) src[at + 12] << 8)  |
+       (cast(u64) src[at + 5]  << 16) | (cast(u64) src[at + 13] << 24) |
+       (cast(u64) src[at + 6]  << 32) | (cast(u64) src[at + 14] << 40) |
+       (cast(u64) src[at + 7]  << 48) | (cast(u64) src[at + 15] << 56);
+  return aes_bs_ortho(AesBsState.{q = [8] u64.[w0, w0, w0, w0, w4, w4, w4, w4]});
+}
+// Fast constant-time 4-byte Boyar-Peralta S-box (used for AES key schedule).
+aes_bs_sbox_u64 :: (q_in: AesBsState) -> AesBsState {
+  m64 := cast(u64) 0xffffffffffffffff;
+  x0 := q_in.q[7]; x1 := q_in.q[6]; x2 := q_in.q[5]; x3 := q_in.q[4];
+  x4 := q_in.q[3]; x5 := q_in.q[2]; x6 := q_in.q[1]; x7 := q_in.q[0];
+  y14 := x3 ^ x5; y13 := x0 ^ x6; y9 := x0 ^ x3; y8 := x0 ^ x5;
+  t0 := x1 ^ x2; y1 := t0 ^ x7; y4 := y1 ^ x3; y12 := y13 ^ y14;
+  y2 := y1 ^ x0; y5 := y1 ^ x6; y3 := y5 ^ y8; t1 := x4 ^ y12;
+  y15 := t1 ^ x5; y20 := t1 ^ x1; y6 := y15 ^ x7; y10 := y15 ^ t0;
+  y11 := y20 ^ y9; y7 := x7 ^ y11; y17 := y10 ^ y11; y19 := y10 ^ y8;
+  y16 := t0 ^ y11; y21 := y13 ^ y16; y18 := x0 ^ y16;
+
+  t2 := y12 & y15; t3 := y3 & y6; t4 := t3 ^ t2; t5 := y4 & x7;
+  t6 := t5 ^ t2; t7 := y13 & y16; t8 := y5 & y1; t9 := t8 ^ t7;
+  t10 := y2 & y7; t11 := t10 ^ t7; t12 := y9 & y11; t13 := y14 & y17;
+  t14 := t13 ^ t12; t15 := y8 & y10; t16 := t15 ^ t12; t17 := t4 ^ t14;
+  t18 := t6 ^ t16; t19 := t9 ^ t14; t20 := t11 ^ t16; t21 := t17 ^ y20;
+  t22 := t18 ^ y19; t23 := t19 ^ y21; t24 := t20 ^ y18;
+
+  t25 := t21 ^ t22; t26 := t21 & t23; t27 := t24 ^ t26; t28 := t25 & t27;
+  t29 := t28 ^ t22; t30 := t23 ^ t24; t31 := t22 ^ t26; t32 := t31 & t30;
+  t33 := t32 ^ t24; t34 := t23 ^ t33; t35 := t27 ^ t33; t36 := t24 & t35;
+  t37 := t36 ^ t34; t38 := t27 ^ t36; t39 := t29 & t38; t40 := t25 ^ t39;
+
+  t41 := t40 ^ t37; t42 := t29 ^ t33; t43 := t29 ^ t40; t44 := t33 ^ t37;
+  t45 := t42 ^ t41; z0 := t44 & y15; z1 := t37 & y6; z2 := t33 & x7;
+  z3 := t43 & y16; z4 := t40 & y1; z5 := t29 & y7; z6 := t42 & y11;
+  z7 := t45 & y17; z8 := t41 & y10; z9 := t44 & y12; z10 := t37 & y3;
+  z11 := t33 & y4; z12 := t43 & y13; z13 := t40 & y5; z14 := t29 & y2;
+  z15 := t42 & y9; z16 := t45 & y14; z17 := t41 & y8;
+
+  t46 := z15 ^ z16; t47 := z10 ^ z11; t48 := z5 ^ z13; t49 := z9 ^ z10;
+  t50 := z2 ^ z12; t51 := z2 ^ z5; t52 := z7 ^ z8; t53 := z0 ^ z3;
+  t54 := z6 ^ z7; t55 := z16 ^ z17; t56 := z12 ^ t48; t57 := t50 ^ t53;
+  t58 := z4 ^ t46; t59 := z3 ^ t54; t60 := t46 ^ t57; t61 := z14 ^ t57;
+  t62 := t52 ^ t58; t63 := t49 ^ t58; t64 := z4 ^ t59; t65 := t61 ^ t62;
+  t66 := z1 ^ t63; s0 := t59 ^ t63; s6 := t56 ^ (t62 ^ m64); s7 := t48 ^ (t60 ^ m64);
+  t67 := t64 ^ t65; s3 := t53 ^ t66; s4 := t51 ^ t66; s5 := t47 ^ t65;
+  s1 := t64 ^ (s3 ^ m64); s2 := t55 ^ (t67 ^ m64);
+  return AesBsState.{q = [8] u64.[s7, s6, s5, s4, s3, s2, s1, s0]};
+}
+aes_bs_subword4 :: (b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+  st: AesBsState;
+  st.q[0] = cast(u64) b0; st.q[1] = cast(u64) b1; st.q[2] = cast(u64) b2; st.q[3] = cast(u64) b3;
+  q := aes_bs_sbox_u64(aes_bs_ortho(st));
+  u := aes_bs_ortho(q);
+  return cast,trunc(u32) (u.q[0] & 255) | (cast,trunc(u32) (u.q[1] & 255) << 8) |
+        (cast,trunc(u32) (u.q[2] & 255) << 16) | (cast,trunc(u32) (u.q[3] & 255) << 24);
+}
+aes256_expand_fast :: (key: [] u8) -> AesSchedule {
+  s: AesSchedule;
+  for i: 0..<32 { s.b[i] = key[i]; }
+  rcon := cast(u32) 1;
+  for i: 8..<60 {
+    p := (i - 1) * 4;
+    t0 := s.b[p]; t1 := s.b[p + 1]; t2 := s.b[p + 2]; t3 := s.b[p + 3];
+    if i % 8 == 0 {
+      sw := aes_bs_subword4(t1, t2, t3, t0);
+      t0 = cast,trunc(u8) (sw ^ rcon);
+      t1 = cast,trunc(u8) (sw >> 8);
+      t2 = cast,trunc(u8) (sw >> 16);
+      t3 = cast,trunc(u8) (sw >> 24);
+      rcon = aes_xtime(rcon);
+    } else if i % 8 == 4 {
+      sw := aes_bs_subword4(t0, t1, t2, t3);
+      t0 = cast,trunc(u8) sw;
+      t1 = cast,trunc(u8) (sw >> 8);
+      t2 = cast,trunc(u8) (sw >> 16);
+      t3 = cast,trunc(u8) (sw >> 24);
+    }
+    q := (i - 8) * 4;
+    d := i * 4;
+    s.b[d]     = s.b[q]     ^ t0;
+    s.b[d + 1] = s.b[q + 1] ^ t1;
+    s.b[d + 2] = s.b[q + 2] ^ t2;
+    s.b[d + 3] = s.b[q + 3] ^ t3;
   }
-  return acc;
+  return s;
+}
+aes256_bs_keys :: (s: AesSchedule) -> AesBsKeys {
+  bk: AesBsKeys;
+  for r: 0..<15 { bk.rk[r] = aes_bs_pack_round_key(s.b[..], r * 16); }
+  return bk;
+}
+aes_bs_sr_lane :: (x: u64) -> u64 {
+  r0 := x & 0xffff;
+  w1 := (x >> 16) & 0xffff; r1 := ((w1 >> 4) | (w1 << 12)) & 0xffff;
+  w2 := (x >> 32) & 0xffff; r2 := ((w2 >> 8) | (w2 << 8)) & 0xffff;
+  w3 := x >> 48;            r3 := ((w3 >> 12) | (w3 << 4)) & 0xffff;
+  return r0 | (r1 << 16) | (r2 << 32) | (r3 << 48);
+}
+// Encrypt 4 AES-256 blocks simultaneously in constant time (in-place on ortho-packed w0..w7).
+// S-box is inlined in the round loop so all 8 bit-planes stay register-resident.
+aes256_bs4_encrypt_raw :: (bk: AesBsKeys, w_in: AesBsState) -> AesBsState {
+  q := aes_bs_ortho(w_in);
+  q0 := q.q[0] ^ bk.rk[0].q[0]; q1 := q.q[1] ^ bk.rk[0].q[1];
+  q2 := q.q[2] ^ bk.rk[0].q[2]; q3 := q.q[3] ^ bk.rk[0].q[3];
+  q4 := q.q[4] ^ bk.rk[0].q[4]; q5 := q.q[5] ^ bk.rk[0].q[5];
+  q6 := q.q[6] ^ bk.rk[0].q[6]; q7 := q.q[7] ^ bk.rk[0].q[7];
+  m64 := cast(u64) 0xffffffffffffffff;
+  for round: 1..<15 {
+    x0 := q7; x1 := q6; x2 := q5; x3 := q4;
+    x4 := q3; x5 := q2; x6 := q1; x7 := q0;
+    y14 := x3 ^ x5; y13 := x0 ^ x6; y9 := x0 ^ x3; y8 := x0 ^ x5;
+    t0 := x1 ^ x2; y1 := t0 ^ x7; y4 := y1 ^ x3; y12 := y13 ^ y14;
+    y2 := y1 ^ x0; y5 := y1 ^ x6; y3 := y5 ^ y8; t1 := x4 ^ y12;
+    y15 := t1 ^ x5; y20 := t1 ^ x1; y6 := y15 ^ x7; y10 := y15 ^ t0;
+    y11 := y20 ^ y9; y7 := x7 ^ y11; y17 := y10 ^ y11; y19 := y10 ^ y8;
+    y16 := t0 ^ y11; y21 := y13 ^ y16; y18 := x0 ^ y16;
+
+    t2 := y12 & y15; t3 := y3 & y6; t4 := t3 ^ t2; t5 := y4 & x7;
+    t6 := t5 ^ t2; t7 := y13 & y16; t8 := y5 & y1; t9 := t8 ^ t7;
+    t10 := y2 & y7; t11 := t10 ^ t7; t12 := y9 & y11; t13 := y14 & y17;
+    t14 := t13 ^ t12; t15 := y8 & y10; t16 := t15 ^ t12; t17 := t4 ^ t14;
+    t18 := t6 ^ t16; t19 := t9 ^ t14; t20 := t11 ^ t16; t21 := t17 ^ y20;
+    t22 := t18 ^ y19; t23 := t19 ^ y21; t24 := t20 ^ y18;
+
+    t25 := t21 ^ t22; t26 := t21 & t23; t27 := t24 ^ t26; t28 := t25 & t27;
+    t29 := t28 ^ t22; t30 := t23 ^ t24; t31 := t22 ^ t26; t32 := t31 & t30;
+    t33 := t32 ^ t24; t34 := t23 ^ t33; t35 := t27 ^ t33; t36 := t24 & t35;
+    t37 := t36 ^ t34; t38 := t27 ^ t36; t39 := t29 & t38; t40 := t25 ^ t39;
+
+    t41 := t40 ^ t37; t42 := t29 ^ t33; t43 := t29 ^ t40; t44 := t33 ^ t37;
+    t45 := t42 ^ t41; z0 := t44 & y15; z1 := t37 & y6; z2 := t33 & x7;
+    z3 := t43 & y16; z4 := t40 & y1; z5 := t29 & y7; z6 := t42 & y11;
+    z7 := t45 & y17; z8 := t41 & y10; z9 := t44 & y12; z10 := t37 & y3;
+    z11 := t33 & y4; z12 := t43 & y13; z13 := t40 & y5; z14 := t29 & y2;
+    z15 := t42 & y9; z16 := t45 & y14; z17 := t41 & y8;
+
+    t46 := z15 ^ z16; t47 := z10 ^ z11; t48 := z5 ^ z13; t49 := z9 ^ z10;
+    t50 := z2 ^ z12; t51 := z2 ^ z5; t52 := z7 ^ z8; t53 := z0 ^ z3;
+    t54 := z6 ^ z7; t55 := z16 ^ z17; t56 := z12 ^ t48; t57 := t50 ^ t53;
+    t58 := z4 ^ t46; t59 := z3 ^ t54; t60 := t46 ^ t57; t61 := z14 ^ t57;
+    t62 := t52 ^ t58; t63 := t49 ^ t58; t64 := z4 ^ t59; t65 := t61 ^ t62;
+    t66 := z1 ^ t63; s0 := t59 ^ t63; s6 := t56 ^ (t62 ^ m64); s7 := t48 ^ (t60 ^ m64);
+    t67 := t64 ^ t65; s3 := t53 ^ t66; s4 := t51 ^ t66; s5 := t47 ^ t65;
+    s1 := t64 ^ (s3 ^ m64); s2 := t55 ^ (t67 ^ m64);
+
+    a0 := aes_bs_sr_lane(s7); a1 := aes_bs_sr_lane(s6);
+    a2 := aes_bs_sr_lane(s5); a3 := aes_bs_sr_lane(s4);
+    a4 := aes_bs_sr_lane(s3); a5 := aes_bs_sr_lane(s2);
+    a6 := aes_bs_sr_lane(s1); a7 := aes_bs_sr_lane(s0);
+    if round < 14 {
+      d0 := a0 ^ rotr(a0, 16); d1 := a1 ^ rotr(a1, 16);
+      d2 := a2 ^ rotr(a2, 16); d3 := a3 ^ rotr(a3, 16);
+      d4 := a4 ^ rotr(a4, 16); d5 := a5 ^ rotr(a5, 16);
+      d6 := a6 ^ rotr(a6, 16); d7 := a7 ^ rotr(a7, 16);
+      q0 = d7      ^ rotr(a0, 16) ^ rotr(d0, 32) ^ bk.rk[round].q[0];
+      q1 = d0 ^ d7 ^ rotr(a1, 16) ^ rotr(d1, 32) ^ bk.rk[round].q[1];
+      q2 = d1      ^ rotr(a2, 16) ^ rotr(d2, 32) ^ bk.rk[round].q[2];
+      q3 = d2 ^ d7 ^ rotr(a3, 16) ^ rotr(d3, 32) ^ bk.rk[round].q[3];
+      q4 = d3 ^ d7 ^ rotr(a4, 16) ^ rotr(d4, 32) ^ bk.rk[round].q[4];
+      q5 = d4      ^ rotr(a5, 16) ^ rotr(d5, 32) ^ bk.rk[round].q[5];
+      q6 = d5      ^ rotr(a6, 16) ^ rotr(d6, 32) ^ bk.rk[round].q[6];
+      q7 = d6      ^ rotr(a7, 16) ^ rotr(d7, 32) ^ bk.rk[round].q[7];
+    } else {
+      q0 = a0 ^ bk.rk[14].q[0]; q1 = a1 ^ bk.rk[14].q[1];
+      q2 = a2 ^ bk.rk[14].q[2]; q3 = a3 ^ bk.rk[14].q[3];
+      q4 = a4 ^ bk.rk[14].q[4]; q5 = a5 ^ bk.rk[14].q[5];
+      q6 = a6 ^ bk.rk[14].q[6]; q7 = a7 ^ bk.rk[14].q[7];
+    }
+  }
+  return aes_bs_ortho(AesBsState.{q = [8] u64.[q0, q1, q2, q3, q4, q5, q6, q7]});
+}
+aes_bs_pack_block_lo :: (b: [] u8) -> u64 {
+  return cast(u64) b[0] | (cast(u64) b[8]  << 8)  | (cast(u64) b[1] << 16) | (cast(u64) b[9]  << 24) |
+        (cast(u64) b[2] << 32) | (cast(u64) b[10] << 40) | (cast(u64) b[3] << 48) | (cast(u64) b[11] << 56);
+}
+aes_bs_pack_block_hi :: (b: [] u8) -> u64 {
+  return cast(u64) b[4] | (cast(u64) b[12] << 8)  | (cast(u64) b[5] << 16) | (cast(u64) b[13] << 24) |
+        (cast(u64) b[6] << 32) | (cast(u64) b[14] << 40) | (cast(u64) b[7] << 48) | (cast(u64) b[15] << 56);
+}
+aes_bs_unpack_block_at :: (a: u64, c: u64, out: [] u8, at: int) {
+  out[at]      = cast,trunc(u8) a;         out[at + 8]  = cast,trunc(u8) (a >> 8);
+  out[at + 1]  = cast,trunc(u8) (a >> 16); out[at + 9]  = cast,trunc(u8) (a >> 24);
+  out[at + 2]  = cast,trunc(u8) (a >> 32); out[at + 10] = cast,trunc(u8) (a >> 40);
+  out[at + 3]  = cast,trunc(u8) (a >> 48); out[at + 11] = cast,trunc(u8) (a >> 56);
+  out[at + 4]  = cast,trunc(u8) c;         out[at + 12] = cast,trunc(u8) (c >> 8);
+  out[at + 5]  = cast,trunc(u8) (c >> 16); out[at + 13] = cast,trunc(u8) (c >> 24);
+  out[at + 6]  = cast,trunc(u8) (c >> 32); out[at + 14] = cast,trunc(u8) (c >> 40);
+  out[at + 7]  = cast,trunc(u8) (c >> 48); out[at + 15] = cast,trunc(u8) (c >> 56);
+}
+aes_bs_xor_block_at :: (a: u64, c: u64, inp: [] u8, out: [] u8, at: int) {
+  out[at]      = inp[at]      ^ cast,trunc(u8) a;         out[at + 8]  = inp[at + 8]  ^ cast,trunc(u8) (a >> 8);
+  out[at + 1]  = inp[at + 1]  ^ cast,trunc(u8) (a >> 16); out[at + 9]  = inp[at + 9]  ^ cast,trunc(u8) (a >> 24);
+  out[at + 2]  = inp[at + 2]  ^ cast,trunc(u8) (a >> 32); out[at + 10] = inp[at + 10] ^ cast,trunc(u8) (a >> 40);
+  out[at + 3]  = inp[at + 3]  ^ cast,trunc(u8) (a >> 48); out[at + 11] = inp[at + 11] ^ cast,trunc(u8) (a >> 56);
+  out[at + 4]  = inp[at + 4]  ^ cast,trunc(u8) c;         out[at + 12] = inp[at + 12] ^ cast,trunc(u8) (c >> 8);
+  out[at + 5]  = inp[at + 5]  ^ cast,trunc(u8) (c >> 16); out[at + 13] = inp[at + 13] ^ cast,trunc(u8) (c >> 24);
+  out[at + 6]  = inp[at + 6]  ^ cast,trunc(u8) (c >> 32); out[at + 14] = inp[at + 14] ^ cast,trunc(u8) (c >> 40);
+  out[at + 7]  = inp[at + 7]  ^ cast,trunc(u8) (c >> 48); out[at + 15] = inp[at + 15] ^ cast,trunc(u8) (c >> 56);
 }
 // The tag: GHASH(H, A, C) with the 64-bit bit lengths of A and C, then
 // exclusive-or with E(K, J0), where J0 = nonce || 00000001.
+gcm_tag_with_ej0 :: (h_rev: GcmU128, ej0: AesBlock, aad: [] u8, ct: [] u8) -> AesBlock {
+  y := gcm_absorb_rev(GcmU128.{}, h_rev, aad);
+  y  = gcm_absorb_rev(y, h_rev, ct);
+  y.lo ^= gcm_bitrev64(cast(u64) aad.count * 8);
+  y.hi ^= gcm_bitrev64(cast(u64) ct.count * 8);
+  y = gcm_mul_rev(y, h_rev);
+  out: AesBlock;
+  gcm_store_be64(out.b[..], 0, gcm_bitrev64(y.lo));
+  gcm_store_be64(out.b[..], 8, gcm_bitrev64(y.hi));
+  for k: 0..<16 { out.b[k] ^= ej0.b[k]; }
+  return out;
+}
 gcm_tag :: (s:AesSchedule,h:AesBlock,j0:AesBlock,aad:[]u8,ct:[]u8)->AesBlock {
-  y:=gcm_absorb(gcm_absorb(AesBlock.{},h,aad),h,ct);
-  lengths:AesBlock;
-  gcm_be(lengths.b[..],0,aad.count*8,8);gcm_be(lengths.b[..],8,ct.count*8,8);
-  y=gcm_absorb(y,h,lengths.b[..]);
-  e:=aes256_encrypt_block(s,j0);
-  for k:0..<16 {y.b[k]^=e.b[k];}
-  return y;
+  hr := GcmU128.{lo = gcm_bitrev64(gcm_load_be64(h.b[..], 0)), hi = gcm_bitrev64(gcm_load_be64(h.b[..], 8))};
+  return gcm_tag_with_ej0(hr, aes256_encrypt_block(s, j0), aad, ct);
 }
 // book:end gcm_ghash
 // book:begin gcm_ctr
+// Pack nonce[4..7] with 32-bit big-endian counter into the high 64-bit bitslice word.
+aes_bs_ctr_hi :: (n_hi_base: u64, c: u32) -> u64 {
+  return n_hi_base | (cast(u64) (c >> 24) << 8) | (cast(u64) ((c >> 16) & 255) << 24) |
+        (cast(u64) ((c >> 8) & 255) << 40) | (cast(u64) (c & 255) << 56);
+}
+gcm_ctr_bs :: (bk: AesBsKeys, nonce: [] u8, input: [] u8, out: [] u8) {
+  n_lo := cast(u64) nonce[0] | (cast(u64) nonce[8]  << 8)  | (cast(u64) nonce[1] << 16) | (cast(u64) nonce[9]  << 24) |
+         (cast(u64) nonce[2] << 32) | (cast(u64) nonce[10] << 40) | (cast(u64) nonce[3] << 48) | (cast(u64) nonce[11] << 56);
+  n_hi_base := cast(u64) nonce[4] | (cast(u64) nonce[5] << 16) | (cast(u64) nonce[6] << 32) | (cast(u64) nonce[7] << 48);
+  ctr := cast(u32) 2;
+  off := 0;
+  while off + 64 <= input.count { // mutant: equivalent // fast-path boundary; trailing block handles exact 64B tail identically
+    u := aes256_bs4_encrypt_raw(bk, AesBsState.{q = [8] u64.[n_lo, n_lo, n_lo, n_lo,
+      aes_bs_ctr_hi(n_hi_base, ctr), aes_bs_ctr_hi(n_hi_base, ctr + 1),
+      aes_bs_ctr_hi(n_hi_base, ctr + 2), aes_bs_ctr_hi(n_hi_base, ctr + 3)]});
+    aes_bs_xor_block_at(u.q[0], u.q[4], input, out, off);
+    aes_bs_xor_block_at(u.q[1], u.q[5], input, out, off + 16);
+    aes_bs_xor_block_at(u.q[2], u.q[6], input, out, off + 32);
+    aes_bs_xor_block_at(u.q[3], u.q[7], input, out, off + 48);
+    ctr += 4;
+    off += 64;
+  }
+  if off < input.count { // mutant: equivalent // fast-path skip; rem == 0 loop writes nothing when off == input.count
+    u := aes256_bs4_encrypt_raw(bk, AesBsState.{q = [8] u64.[n_lo, n_lo, n_lo, n_lo,
+      aes_bs_ctr_hi(n_hi_base, ctr), aes_bs_ctr_hi(n_hi_base, ctr + 1),
+      aes_bs_ctr_hi(n_hi_base, ctr + 2), aes_bs_ctr_hi(n_hi_base, ctr + 3)]});
+    ks: [64] u8; defer { secure_zero(ks[..]); #assert crypto_zeroed(ks[..]); }
+    aes_bs_unpack_block_at(u.q[0], u.q[4], ks[..], 0);
+    aes_bs_unpack_block_at(u.q[1], u.q[5], ks[..], 16);
+    aes_bs_unpack_block_at(u.q[2], u.q[6], ks[..], 32);
+    aes_bs_unpack_block_at(u.q[3], u.q[7], ks[..], 48);
+    rem := input.count - off;
+    for k: 0..<rem { out[off + k] = input[off + k] ^ ks[k]; }
+  }
+}
 // CTR from J0 + 1: byte at of the text is XORed with byte at % 16 of
 // E(K, nonce || be32(at / 16 + 2)), a new pad at each 16-byte boundary.
 gcm_ctr :: (s:AesSchedule,nonce:[]u8,input:[]u8,out:[]u8) {
-  pad:AesBlock;
-  for at:0..<input.count {
-    if at%16==0 {
-      counter:AesBlock;for k:0..<12 {counter.b[k]=nonce[k];}
-      gcm_be(counter.b[..],12,at/16+2,4);
-      pad=aes256_encrypt_block(s,counter);
-    }
-    out[at]=input[at]^pad.b[at%16];
-  }
+  bk := aes256_bs_keys(s);
+  gcm_ctr_bs(bk, nonce, input, out);
+  bk = AesBsKeys.{}; // mutant: equivalent (erases dead local; no result reads it)
 }
 // width big-endian bytes of v at out[at..].
 gcm_be :: (out:[]u8,at:int,v:int,width:int) {for k:0..<width {out[at+k]=cast(u8)((v>>(8*(width-1-k)))&255);}}
@@ -246,25 +603,105 @@ aes256_gcm_seal :: (key:[]u8,nonce:[]u8,aad:[]u8,plain:[]u8,out:[]u8)->int {
 aes256_gcm_open :: (key:[]u8,nonce:[]u8,aad:[]u8,sealed:[]u8,out:[]u8)->int {
   work:[1]AesSchedule;return gcm_open_work(key,nonce,aad,sealed,out,work[..]);
 }
+// Compute H = E(K, 0) and EJ0 = E(K, J0) together in one 4-block bitsliced call.
+gcm_init_h_ej0 :: (bk: AesBsKeys, nonce: [] u8, h_out: [] u8, ej0_out: [] u8) {
+  j0 := gcm_j0(nonce);
+  w: AesBsState;
+  w.q[1] = aes_bs_pack_block_lo(j0.b[..]);
+  w.q[5] = aes_bs_pack_block_hi(j0.b[..]);
+  u := aes256_bs4_encrypt_raw(bk, w);
+  aes_bs_unpack_block_at(u.q[0], u.q[4], h_out, 0);
+  aes_bs_unpack_block_at(u.q[1], u.q[5], ej0_out, 0);
+}
 // The expanded key lives in work[0], which is zero again on every return
 // (aes.coax's rule; the checks read it).
 gcm_seal_work :: (key:[]u8,nonce:[]u8,aad:[]u8,plain:[]u8,out:[]u8,work:[]AesSchedule)->int {
   if !gcm_sizes_ok(key.count,nonce.count,plain.count) || out.count<plain.count+GCM_TAG {return -1;}
-  work[0]=aes256_expand(key);h:=aes256_encrypt_block(work[0],AesBlock.{});
-  gcm_ctr(work[0],nonce,plain,out);
-  t:=gcm_tag(work[0],h,gcm_j0(nonce),aad,out[0..<plain.count]);
-  for k:0..<16 {out[plain.count+k]=t.b[k];}
-  work[0]=AesSchedule.{};
-  return plain.count+GCM_TAG;
+  work[0] = aes256_expand_fast(key);
+  bk := aes256_bs_keys(work[0]);
+  h: AesBlock; ej0: AesBlock;
+  gcm_init_h_ej0(bk, nonce, h.b[..], ej0.b[..]);
+  hr := GcmU128.{lo = gcm_bitrev64(gcm_load_be64(h.b[..], 0)), hi = gcm_bitrev64(gcm_load_be64(h.b[..], 8))};
+  gcm_ctr_bs(bk, nonce, plain, out);
+  t := gcm_tag_with_ej0(hr, ej0, aad, out[0..<plain.count]);
+  for k: 0..<16 { out[plain.count + k] = t.b[k]; }
+  bk = AesBsKeys.{}; // mutant: equivalent (erases dead local; no result reads it)
+  work[0] = AesSchedule.{};
+  return plain.count + GCM_TAG;
 }
 gcm_open_work :: (key:[]u8,nonce:[]u8,aad:[]u8,sealed:[]u8,out:[]u8,work:[]AesSchedule)->int {
-  n:=sealed.count-GCM_TAG;
+  n := sealed.count - GCM_TAG;
   if !gcm_sizes_ok(key.count,nonce.count,n) || out.count<n {return -1;}
-  work[0]=aes256_expand(key);h:=aes256_encrypt_block(work[0],AesBlock.{});
-  t:=gcm_tag(work[0],h,gcm_j0(nonce),aad,sealed[0..<n]);
-  ok:=cb_ct_equal(t.b[..],sealed[n..<sealed.count])==CB_MAX64;
-  if ok {gcm_ctr(work[0],nonce,sealed[0..<n],out);}
-  work[0]=AesSchedule.{};
+  work[0] = aes256_expand_fast(key);
+  bk := aes256_bs_keys(work[0]);
+  h: AesBlock; ej0: AesBlock;
+  gcm_init_h_ej0(bk, nonce, h.b[..], ej0.b[..]);
+  hr := GcmU128.{lo = gcm_bitrev64(gcm_load_be64(h.b[..], 0)), hi = gcm_bitrev64(gcm_load_be64(h.b[..], 8))};
+  t := gcm_tag_with_ej0(hr, ej0, aad, sealed[0..<n]);
+  ok := cb_ct_equal(t.b[..], sealed[n..<sealed.count]) == CB_MAX64;
+  if ok { gcm_ctr_bs(bk, nonce, sealed[0..<n], out); }
+  bk = AesBsKeys.{}; // mutant: equivalent (erases dead local; no result reads it)
+  work[0] = AesSchedule.{};
   return ifx ok then n else -1;
 }
 // book:end gcm_ctr
+
+#test "bitsliced AES-CTR 130B parity, ctr_hi packing and direct gcm_mul/absorb/tag" {
+  // Check gcm_bmul64_lo max-weight carryless property ((sum X^i)^2 mod X^64 = 0x5555...)
+  #assert gcm_bmul64_lo(0xffffffffffffffff, 0xffffffffffffffff) == 0x5555555555555555;
+  // Check aes_bs_ctr_hi and aes_bs_pack_block_hi pack all bytes without overlap
+  packed := aes_bs_ctr_hi(0x0011002200330044, 0xaabbccdd);
+  #assert packed == 0xdd11cc22bb33aa44;
+  bseq: [16] u8; for i: 0..<16 { bseq[i] = cast(u8) (i + 1); }
+  #assert aes_bs_pack_block_hi(bseq[..]) == 0x10080f070e060d05;
+  // Direct gcm_mul / gcm_absorb / gcm_tag agree with NIST SP 800-38D case 15
+  key: [32] u8; gcm_hex_test("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", key[..]);
+  nonce: [12] u8; gcm_hex_test("cafebabefacedbaddecaf888", nonce[..]);
+  s := aes256_expand_fast(key[..]);
+  // Distinct-halves key (rk[0] != rk[1]) exercises round-0 key whitening
+  key_d: [32] u8; for i: 0..<32 { key_d[i] = cast(u8) i; }
+  sd := aes256_expand_fast(key_d[..]);
+  bkd := aes256_bs_keys(sd);
+  pt_c3 := aes_block_hex_test("00112233445566778899aabbccddeeff");
+  wd: AesBsState; wd.q[0] = aes_bs_pack_block_lo(pt_c3.b[..]); wd.q[4] = aes_bs_pack_block_hi(pt_c3.b[..]);
+  ud := aes256_bs4_encrypt_raw(bkd, wd);
+  ct_c3: [16] u8; aes_bs_unpack_block_at(ud.q[0], ud.q[4], ct_c3[..], 0);
+  #assert gcm_hex_equals_test(ct_c3[..], "8ea2b7ca516745bfeafc49904b496089");
+  // Complementary halves (key_e[0..15] ^ key_e[16..31] == 0xff) differ in all 8 bit-planes
+  key_e: [32] u8;
+  for i: 0..<16 { key_e[i] = cast(u8) i; key_e[16 + i] = cast(u8) (255 - i); }
+  se := aes256_expand_fast(key_e[..]);
+  bke := aes256_bs_keys(se);
+  ue := aes256_bs4_encrypt_raw(bke, wd);
+  ct_e: [16] u8; aes_bs_unpack_block_at(ue.q[0], ue.q[4], ct_e[..], 0);
+  ref_e := aes256_encrypt_block(se, pt_c3);
+  for i: 0..<16 { #assert ct_e[i] == ref_e.b[i]; }
+  h := aes256_encrypt_block(s, AesBlock.{});
+  ct: [64] u8; gcm_hex_test(GCM_C15, ct[..]);
+  none: [1] u8;
+  tag := gcm_tag(s, h, gcm_j0(nonce[..]), none[0..<0], ct[..]);
+  #assert gcm_hex_equals_test(tag.b[..], "b094dac5d93471bdec1a502270e3cc6c");
+  // Check gcm_mul commutativity and identity, plus non-zero initial y in gcm_absorb
+  h2a := gcm_mul(h, tag); h2b := gcm_mul(tag, h);
+  for i: 0..<16 { #assert h2a.b[i] == h2b.b[i]; }
+  abs1 := gcm_absorb(AesBlock.{}, h, ct[0..<16]);
+  blk0: AesBlock; for i: 0..<16 { blk0.b[i] = ct[i]; }
+  abs2 := gcm_mul(blk0, h);
+  for i: 0..<16 { #assert abs1.b[i] == abs2.b[i]; }
+  abs_nz := gcm_absorb(blk0, h, ct[16..<32]);
+  blk1: AesBlock; for i: 0..<16 { blk1.b[i] = blk0.b[i] ^ ct[16 + i]; }
+  abs_nz2 := gcm_mul(blk1, h);
+  for i: 0..<16 { #assert abs_nz.b[i] == abs_nz2.b[i]; }
+  // 130-byte CTR matches block-by-block aes256_encrypt_block (tests 2 full 64B chunks + 2B tail)
+  msg130: [130] u8; out130: [130] u8;
+  for i: 0..<130 { msg130[i] = cast(u8) (i + 1); }
+  gcm_ctr(s, nonce[..], msg130[..], out130[..]);
+  for blk: 0..<9 {
+    cb: AesBlock; for k: 0..<12 { cb.b[k] = nonce[k]; } gcm_be(cb.b[..], 12, blk + 2, 4);
+    ks := aes256_encrypt_block(s, cb);
+    for j: 0..<16 {
+      pos := blk * 16 + j;
+      if pos < 130 { #assert out130[pos] == (msg130[pos] ^ ks.b[j]); }
+    }
+  }
+}

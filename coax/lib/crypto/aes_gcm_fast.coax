@@ -1,0 +1,33 @@
+// Hardware-accelerated AES-128/192/256-GCM (coax/platform/aes-gcm-fast.c:
+// ARMv8 FEAT_AES + FEAT_PMULL 4-way pipelined, with runtime detection and
+// constant-time fallback). Differentially verified against #authority
+// aes_gcm.coax / aes_modes.coax.
+AES_GCM_FAST_TAG :: 16;
+AES_GCM_FAST_NONCE :: 12;
+AES_GCM_FAST_MAX :: 1048576;
+
+cxaes_gcm_seal_fast :: (key: [] u8, nonce: [] u8, aad: [] u8, plain: [] u8, out: [] u8) -> int #foreign #effects(all);
+cxaes_gcm_open_fast :: (key: [] u8, nonce: [] u8, aad: [] u8, sealed: [] u8, out: [] u8) -> int #foreign #effects(all);
+
+aes_gcm_fast_key_ok :: (key_len: int) -> bool {
+  return key_len == 16 || key_len == 24 || key_len == 32;
+}
+
+aes_gcm_fast_seal :: (key: [] u8, nonce: [] u8, aad: [] u8, plain: [] u8, out: [] u8) -> int #effects(all) {
+  if !aes_gcm_fast_key_ok(key.count) || nonce.count != AES_GCM_FAST_NONCE { return -1; }
+  if plain.count < 0 || plain.count > AES_GCM_FAST_MAX || out.count < plain.count + AES_GCM_FAST_TAG { return -1; }
+  return cxaes_gcm_seal_fast(key, nonce, aad, plain, out);
+}
+
+aes_gcm_fast_open :: (key: [] u8, nonce: [] u8, aad: [] u8, sealed: [] u8, out: [] u8) -> int #effects(all) {
+  if !aes_gcm_fast_key_ok(key.count) || nonce.count != AES_GCM_FAST_NONCE { return -1; }
+  if sealed.count < AES_GCM_FAST_TAG || sealed.count - AES_GCM_FAST_TAG > AES_GCM_FAST_MAX { return -1; }
+  if out.count < sealed.count - AES_GCM_FAST_TAG { return -1; }
+  return cxaes_gcm_open_fast(key, nonce, aad, sealed, out);
+}
+
+#test "aes_gcm_fast_key_ok admits exactly 128, 192 and 256-bit AES keys" {
+  #assert aes_gcm_fast_key_ok(16) && aes_gcm_fast_key_ok(24) && aes_gcm_fast_key_ok(32);
+  #assert !aes_gcm_fast_key_ok(0) && !aes_gcm_fast_key_ok(15) && !aes_gcm_fast_key_ok(17);
+  #assert !aes_gcm_fast_key_ok(23) && !aes_gcm_fast_key_ok(25) && !aes_gcm_fast_key_ok(31) && !aes_gcm_fast_key_ok(33);
+}
