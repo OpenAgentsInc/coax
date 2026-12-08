@@ -42,6 +42,18 @@
   #assert !aw_start(state[..],scratch[..],key[..],nonce[..],aad[..],msg[..],true,false);
   #assert !aw_ack(state[..],AC_STAGE,true) && !aw_ack(state[..],0,true);
   #assert !aw_publish(state[..],out[..],true);
+  // Fixed workspace AAD (1024B) and text (4096B seal / 4112B open) limits
+  state[0]=AeadOperation.{};
+  big_aad:[1025]u8; big_box:[4113]u8;
+  #assert !aw_start(state[..],scratch[..],key[..],nonce[..],big_aad[..],msg[..],true,false);
+  #assert !aw_start(state[..],scratch[..],key[..],nonce[..],aad[..],big_box[0..<4097],true,false);
+  #assert !aw_start(state[..],scratch[..],key[..],nonce[..],aad[..],big_box[..],false,false);
+  #assert aw_start(state[..],scratch[..],key[..],nonce[..],big_aad[0..<1024],big_box[0..<4096],true,false);
+  #assert aw_ack(state[..],AC_WORK,true);
+  max_box:[4112]u8; #assert aw_publish(state[..],max_box[..],false);
+  state[0]=AeadOperation.{};
+  #assert aw_start(state[..],scratch[..],key[..],nonce[..],big_aad[0..<1024],max_box[..],false,false);
+  #assert aw_ack(state[..],AC_WORK,true);
 }
 
 
@@ -89,8 +101,10 @@ aw_tag :: (scratch:[]AeadScratch,key:[]u8,nonce:[]u8,aad:[]u8,cipher:[]u8)->bool
   ok:=poly_workspace(scratch[0].polykey[..],scratch[0].mac[0..<at],scratch[0].poly[..],scratch[0].tag[..],false);
   return stream.error==CC_OK && ok;
 }
+AW_MAX_AAD :: 1024; AW_MAX_TEXT :: 4096;
 aw_start :: (state:[]AeadOperation,scratch:[]AeadScratch,key:[]u8,nonce:[]u8,aad:[]u8,text:[]u8,seal:bool,overlap:bool)->bool #export_c #effects(all) {
   if state.count!=1 || scratch.count!=1 {return false;}
+  if aad.count > AW_MAX_AAD || text.count > AW_MAX_TEXT + 16 {return false;}
   if state[0].active || !xcp_admit(key.count,nonce.count,aad.count,text.count,state[0].staged[..].count,overlap,seal) {return false;}
   state[0]=AeadOperation.{policy=ac_begin(),active=true};scratch[0]=AeadScratch.{};
   ok:bool;
