@@ -1,0 +1,685 @@
+// NIST P-384 (secp384r1, FIPS 186-4 D.1.2.4, SEC 2 2.5.1):
+// 6x64-bit Montgomery field and scalar arithmetic, a = -3 Jacobian doubling
+// and complete constant-time addition, 6-block x 16-entry constant-time comb
+// table (p384_table.coax), width-7/5 Strauss wNAF verification, RFC 6979
+// deterministic ECDSA (SHA-384) and ECDH.
+#load "bytes.coax";
+#load "sha512.coax";
+#load "cbor.coax";
+#load "p384_table.coax";
+#authority;
+
+P384Num :: struct { l: [6] u64; }
+P384Mod :: struct { m: P384Num; n0: u64; one_m: P384Num; r2: P384Num; }
+P384Add :: struct { sum: u64; carry: u64; }
+P384Load :: struct { value: P384Num; ok: bool; }
+P384Jac :: struct { x: P384Num; y: P384Num; z: P384Num; }
+P384Decode :: struct { point: P384Jac; ok: bool; }
+
+P384_P :: P384Mod.{
+  m = P384Num.{l = [6] u64.[0xffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff]},
+  n0 = 0x100000001,
+  one_m = P384Num.{l = [6] u64.[0xffffffff00000001, 0xffffffff, 0x1, 0x0, 0x0, 0x0]},
+  r2 = P384Num.{l = [6] u64.[0xfffffffe00000001, 0x200000000, 0xfffffffe00000000, 0x200000000, 0x1, 0x0]}
+};
+
+P384_N :: P384Mod.{
+  m = P384Num.{l = [6] u64.[0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff]},
+  n0 = 0x6ed46089e88fdc45,
+  one_m = P384Num.{l = [6] u64.[0x1313e695333ad68d, 0xa7e5f24db74f5885, 0x389cb27e0bc8d220, 0x0, 0x0, 0x0]},
+  r2 = P384Num.{l = [6] u64.[0x2d319b2419b409a9, 0xff3d81e5df1aa419, 0xbc3e483afcb82947, 0xd40d49174aab1cc5, 0x3fb05b7a28266895, 0xc84ee012b39bf21]}
+};
+
+P384_B_M    :: P384Num.{l = [6] u64.[0x081188719d412dcc, 0xf729add87a4c32ec, 0x77f2209b1920022e, 0xe3374bee94938ae2, 0xb62b21f41f022094, 0xcd08114b604fbff9]};
+P384_GX_M   :: P384Num.{l = [6] u64.[0x3dd0756649c0b528, 0x20e378e2a0d6ce38, 0x879c3afc541b4d6e, 0x6454868459a30eff, 0x812ff723614ede2b, 0x4d3aadc2299e1513]};
+P384_GY_M   :: P384Num.{l = [6] u64.[0x23043dad4b03a4fe, 0xa1bfa8bf7bb4a9ac, 0x8bade7562e83b050, 0xc6c3521968f4ffd9, 0xdd8002263969a840, 0x2b78abc25a15c5e9]};
+P384_HALF_N :: P384Num.{l = [6] u64.[0x76760cb5666294b9, 0xac0d06d9245853bd, 0xe3b1a6c0fa1b96ef, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff]};
+P384_N_M2   :: P384Num.{l = [6] u64.[0xecec196accc52971, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff]};
+P384_SQRT_E :: P384Num.{l = [6] u64.[0x40000000, 0xbfffffffc0000000, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x3fffffffffffffff]};
+
+// ---- 6x64-bit modular arithmetic
+p384_adc :: (a: u64, b: u64, cin: u64) -> P384Add #inline #effects(all) {
+  s1 := add_wrap(a, b);
+  c1 := ((a & b) | ((a | b) & (s1 ^ CB_MAX64))) >> 63;
+  s2 := add_wrap(s1, cin);
+  c2 := (s1 & (s2 ^ CB_MAX64)) >> 63;
+  return P384Add.{sum = s2, carry = c1 + c2};
+}
+
+p384_sbb :: (a: u64, b: u64, bin: u64) -> P384Add #inline #effects(all) {
+  d1 := sub_wrap(a, b);
+  na := a ^ CB_MAX64;
+  b1 := ((na & b) | ((na | b) & d1)) >> 63;
+  d2 := sub_wrap(d1, bin);
+  b2 := ((d1 ^ CB_MAX64) & d2) >> 63;
+  return P384Add.{sum = d2, carry = b1 + b2};
+}
+
+p384_select :: (bit: u64, a: P384Num, b: P384Num) -> P384Num #inline #effects(all) {
+  m := cb_mask(bit);
+  r: P384Num;
+  for i: 0..<6 { r.l[i] = b.l[i] ^ (m & (a.l[i] ^ b.l[i])); }
+  return r;
+}
+
+p384_is_zero :: (a: P384Num) -> u64 #inline #effects(all) {
+  d := a.l[0] | a.l[1] | a.l[2] | a.l[3] | a.l[4] | a.l[5];
+  return ((d | sub_wrap(0, d)) >> 63) ^ 1;
+}
+
+p384_equal :: (a: P384Num, b: P384Num) -> u64 #inline #effects(all) {
+  d: u64 = 0;
+  for i: 0..<6 { d |= a.l[i] ^ b.l[i]; }
+  return ((d | sub_wrap(0, d)) >> 63) ^ 1;
+}
+
+p384_less :: (a: P384Num, m: P384Num) -> u64 #effects(all) {
+  borrow: u64 = 0;
+  for i: 0..<6 { borrow = p384_sbb(a.l[i], m.l[i], borrow).carry; }
+  return borrow;
+}
+
+p384_reduce7 :: (t: [] u64, hi: u64, mod: P384Mod) -> P384Num #inline #effects(all) {
+  d: P384Num;
+  borrow: u64 = 0;
+  for i: 0..<6 {
+    r := p384_sbb(t[i], mod.m.l[i], borrow);
+    d.l[i] = r.sum;
+    borrow = r.carry;
+  }
+  keep := p384_sbb(hi, 0, borrow).carry;
+  orig := P384Num.{l = [6] u64.[t[0], t[1], t[2], t[3], t[4], t[5]]};
+  return p384_select(keep, orig, d);
+}
+
+p384_add :: (a: P384Num, b: P384Num, mod: P384Mod) -> P384Num #inline #effects(all) {
+  s: [6] u64;
+  c: u64 = 0;
+  for i: 0..<6 {
+    r := p384_adc(a.l[i], b.l[i], c);
+    s[i] = r.sum;
+    c = r.carry;
+  }
+  return p384_reduce7(s[..], c, mod);
+}
+
+p384_sub :: (a: P384Num, b: P384Num, mod: P384Mod) -> P384Num #inline #effects(all) {
+  d: P384Num;
+  borrow: u64 = 0;
+  for i: 0..<6 {
+    r := p384_sbb(a.l[i], b.l[i], borrow);
+    d.l[i] = r.sum;
+    borrow = r.carry;
+  }
+  m := cb_mask(borrow);
+  c: u64 = 0;
+  for i: 0..<6 {
+    r := p384_adc(d.l[i], mod.m.l[i] & m, c);
+    d.l[i] = r.sum;
+    c = r.carry;
+  }
+  return d;
+}
+
+// 6x64-bit CIOS Montgomery multiplication: a * b * R^-1 mod m (R = 2^384).
+p384_mont :: (a: P384Num, b: P384Num, mod: P384Mod) -> P384Num #effects(all) {
+  t: [7] u64;
+  for i: 0..<6 {
+    ai := a.l[i];
+    hi: u64 = 0;
+    for j: 0..<6 {
+      p := mul_wide(ai, b.l[j]);
+      s1 := p384_adc(t[j], p.lo, 0);
+      s2 := p384_adc(s1.sum, hi, 0);
+      t[j] = s2.sum;
+      hi = p.hi + s1.carry + s2.carry;
+    }
+    s6 := p384_adc(t[6], hi, 0);
+    t[6] = s6.sum;
+    t7 := s6.carry;
+
+    mf := mul_wrap(t[0], mod.n0);
+    p0 := mul_wide(mf, mod.m.l[0]);
+    c0 := (t[0] | sub_wrap(0, t[0])) >> 63;
+    hi = p0.hi + c0;
+    for j: 1..<6 {
+      pm := mul_wide(mf, mod.m.l[j]);
+      r1 := p384_adc(t[j], pm.lo, 0);
+      r2 := p384_adc(r1.sum, hi, 0);
+      t[j - 1] = r2.sum;
+      hi = pm.hi + r1.carry + r2.carry;
+    }
+    r6 := p384_adc(t[6], hi, 0);
+    t[5] = r6.sum;
+    t[6] = t7 + r6.carry;
+  }
+  return p384_reduce7(t[..], t[6], mod);
+}
+
+p384_to :: (a: P384Num, mod: P384Mod) -> P384Num #effects(all) { return p384_mont(a, mod.r2, mod); }
+p384_from :: (a: P384Num, mod: P384Mod) -> P384Num #effects(all) {
+  one := P384Num.{l = [6] u64.[1, 0, 0, 0, 0, 0]};
+  return p384_mont(a, one, mod);
+}
+
+p384_fadd :: (a: P384Num, b: P384Num) -> P384Num #inline #effects(all) { return p384_add(a, b, P384_P); }
+p384_fsub :: (a: P384Num, b: P384Num) -> P384Num #inline #effects(all) { return p384_sub(a, b, P384_P); }
+p384_fdbl :: (a: P384Num) -> P384Num #inline #effects(all) { return p384_add(a, a, P384_P); }
+p384_fneg :: (a: P384Num) -> P384Num #inline #effects(all) { return p384_sub(P384Num.{}, a, P384_P); }
+p384_fmul :: (a: P384Num, b: P384Num) -> P384Num #inline #effects(all) { return p384_mont(a, b, P384_P); }
+p384_fsqr :: (a: P384Num) -> P384Num #inline #effects(all) { return p384_mont(a, a, P384_P); }
+p384_fsqr_n :: (a: P384Num, count: int) -> P384Num #effects(all) {
+  r := a;
+  for i: 0..<count { r = p384_fsqr(r); }
+  return r;
+}
+
+// Optimal Fermat inversion mod p384 (383S + 14M; 0 -> 0).
+p384_finv :: (a: P384Num) -> P384Num #effects(all) {
+  e2 := p384_fmul(p384_fsqr(a), a);
+  e4 := p384_fmul(p384_fsqr_n(e2, 2), e2);
+  e8 := p384_fmul(p384_fsqr_n(e4, 4), e4);
+  e16 := p384_fmul(p384_fsqr_n(e8, 8), e8);
+  e32 := p384_fmul(p384_fsqr_n(e16, 16), e16);
+  e64 := p384_fmul(p384_fsqr_n(e32, 32), e32);
+  e128 := p384_fmul(p384_fsqr_n(e64, 64), e64);
+  e30 := p384_fmul(p384_fsqr_n(e16, 8), e8);
+  e30 = p384_fmul(p384_fsqr_n(e30, 4), e4);
+  e30 = p384_fmul(p384_fsqr_n(e30, 2), e2);
+  // Top 255 ones = 128 + 64 + 32 + 30 + 1
+  r := p384_fmul(p384_fsqr_n(e128, 64), e64);
+  r = p384_fmul(p384_fsqr_n(r, 32), e32);
+  r = p384_fmul(p384_fsqr_n(r, 30), e30);
+  r = p384_fmul(p384_fsqr(r), a);
+  // ...0 (1 bit), 32 ones, 64 zeros, 30 ones, 0, 1
+  r = p384_fmul(p384_fsqr_n(r, 33), e32);
+  r = p384_fmul(p384_fsqr_n(r, 94), e30);
+  return p384_fmul(p384_fsqr_n(r, 2), a);
+}
+
+// 4-bit windowed modular exponentiation a^e mod m (in Montgomery form; public exponent e).
+p384_pow_mod :: (a: P384Num, e: P384Num, mod: P384Mod) -> P384Num #effects(all) {
+  tab: [16] P384Num;
+  tab[1] = a;
+  for j: 2..<16 { tab[j] = p384_mont(tab[j - 1], a, mod); }
+  acc := mod.one_m;
+  for round: 0..<96 {
+    nib := 95 - round;
+    acc = p384_mont(acc, acc, mod); acc = p384_mont(acc, acc, mod);
+    acc = p384_mont(acc, acc, mod); acc = p384_mont(acc, acc, mod);
+    d := cast(int) ((e.l[nib >> 4] >> cast(u32) ((nib & 15) * 4)) & 15);
+    if d != 0 { acc = p384_mont(acc, tab[d], mod); }
+  }
+  return acc;
+}
+
+p384_load_be :: (b: [] u8, mod: P384Mod) -> P384Load #effects(all) {
+  if b.count != 48 { return P384Load.{}; }
+  r: P384Num;
+  for i: 0..<6 { r.l[i] = cb_load_be64(b, (5 - i) * 8).value; }
+  return P384Load.{value = r, ok = p384_less(r, mod.m) == 1};
+}
+
+p384_reduce_bytes :: (b: [] u8, mod: P384Mod) -> P384Num #effects(all) {
+  r := p384_load_be(b, mod).value;
+  return p384_reduce7(r.l[..], 0, mod);
+}
+
+p384_store_be :: (a: P384Num, out: [] u8) #effects(all) {
+  for i: 0..<6 { _ = cb_store_be64(out, (5 - i) * 8, a.l[i]); }
+}
+
+// ---- Jacobian curve operations (a = -3)
+p384_jac_identity :: () -> P384Jac #inline #effects(all) {
+  return P384Jac.{x = P384_P.one_m, y = P384_P.one_m, z = P384Num.{}};
+}
+
+p384_jac_select :: (bit: u64, a: P384Jac, b: P384Jac) -> P384Jac #inline #effects(all) {
+  return P384Jac.{x = p384_select(bit, a.x, b.x), y = p384_select(bit, a.y, b.y), z = p384_select(bit, a.z, b.z)};
+}
+
+p384_jac_neg :: (a: P384Jac) -> P384Jac #inline #effects(all) {
+  return P384Jac.{x = a.x, y = p384_fneg(a.y), z = a.z};
+}
+
+p384_jac_dbl :: (p: P384Jac) -> P384Jac #inline #effects(all) {
+  delta := p384_fsqr(p.z);
+  gamma := p384_fsqr(p.y);
+  beta := p384_fmul(p.x, gamma);
+  t0 := p384_fmul(p384_fsub(p.x, delta), p384_fadd(p.x, delta));
+  alpha := p384_fadd(p384_fdbl(t0), t0);
+  b4 := p384_fdbl(p384_fdbl(beta));
+  b8 := p384_fdbl(b4);
+  x3 := p384_fsub(p384_fsqr(alpha), b8);
+  z3 := p384_fsub(p384_fsub(p384_fsqr(p384_fadd(p.y, p.z)), gamma), delta);
+  g8 := p384_fdbl(p384_fdbl(p384_fdbl(p384_fsqr(gamma))));
+  y3 := p384_fsub(p384_fmul(alpha, p384_fsub(b4, x3)), g8);
+  return P384Jac.{x = x3, y = y3, z = z3};
+}
+
+p384_jac_add_affine_ct :: (p: P384Jac, qx: P384Num, qy: P384Num, q_inf: u64) -> P384Jac #effects(all) {
+  p_inf := p384_is_zero(p.z);
+  z1z1 := p384_fsqr(p.z);
+  u2 := p384_fmul(qx, z1z1);
+  s2 := p384_fmul(qy, p384_fmul(p.z, z1z1));
+  h := p384_fsub(u2, p.x);
+  r := p384_fdbl(p384_fsub(s2, p.y));
+  h_zero := p384_is_zero(h);
+  r_zero := p384_is_zero(r);
+
+  hh := p384_fsqr(h);
+  i := p384_fdbl(p384_fdbl(hh));
+  j := p384_fmul(h, i);
+  v := p384_fmul(p.x, i);
+  x3 := p384_fsub(p384_fsub(p384_fsqr(r), j), p384_fdbl(v));
+  y3 := p384_fsub(p384_fmul(r, p384_fsub(v, x3)), p384_fdbl(p384_fmul(p.y, j)));
+  z3 := p384_fsub(p384_fsub(p384_fsqr(p384_fadd(p.z, h)), z1z1), hh);
+
+  sum := P384Jac.{x = x3, y = y3, z = z3};
+  is_dbl := h_zero & r_zero & (p_inf ^ 1) & (q_inf ^ 1);
+  sum = p384_jac_select(is_dbl, p384_jac_dbl(p), sum);
+  sum = p384_jac_select(p_inf, P384Jac.{x = qx, y = qy, z = P384_P.one_m}, sum);
+  return p384_jac_select(q_inf, p, sum);
+}
+
+p384_jac_add_ct :: (p: P384Jac, q: P384Jac) -> P384Jac #effects(all) {
+  p_inf := p384_is_zero(p.z);
+  q_inf := p384_is_zero(q.z);
+  z1z1 := p384_fsqr(p.z);
+  z2z2 := p384_fsqr(q.z);
+  u1 := p384_fmul(p.x, z2z2);
+  u2 := p384_fmul(q.x, z1z1);
+  s1 := p384_fmul(p.y, p384_fmul(q.z, z2z2));
+  s2 := p384_fmul(q.y, p384_fmul(p.z, z1z1));
+  h := p384_fsub(u2, u1);
+  r := p384_fdbl(p384_fsub(s2, s1));
+  h_zero := p384_is_zero(h);
+  r_zero := p384_is_zero(r);
+
+  i := p384_fsqr(p384_fdbl(h));
+  j := p384_fmul(h, i);
+  v := p384_fmul(u1, i);
+  x3 := p384_fsub(p384_fsub(p384_fsqr(r), j), p384_fdbl(v));
+  y3 := p384_fsub(p384_fmul(r, p384_fsub(v, x3)), p384_fdbl(p384_fmul(s1, j)));
+  z3 := p384_fmul(p384_fsub(p384_fsub(p384_fsqr(p384_fadd(p.z, q.z)), z1z1), z2z2), h);
+
+  sum := P384Jac.{x = x3, y = y3, z = z3};
+  is_dbl := h_zero & r_zero & (p_inf ^ 1) & (q_inf ^ 1);
+  sum = p384_jac_select(is_dbl, p384_jac_dbl(p), sum);
+  sum = p384_jac_select(p_inf, q, sum);
+  return p384_jac_select(q_inf, p, sum);
+}
+
+p384_load_affine :: (words: [] const u64, off: int) -> P384Jac #inline #effects(all) {
+  return P384Jac.{
+    x = P384Num.{l = [6] u64.[words[off], words[off+1], words[off+2], words[off+3], words[off+4], words[off+5]]},
+    y = P384Num.{l = [6] u64.[words[off+6], words[off+7], words[off+8], words[off+9], words[off+10], words[off+11]]},
+    z = P384_P.one_m
+  };
+}
+
+// Constant-time [k]G using 6-block x 16-entry comb table (16-bit spacing: 15 dbl + 96 mixed adds).
+p384_base_mul :: (k: P384Num) -> P384Jac #effects(all) {
+  acc := p384_jac_identity();
+  for round: 0..<16 {
+    step := 15 - round;
+    acc = p384_jac_dbl(acc);
+    for blk: 0..<6 {
+      w := k.l[blk];
+      b0 := (w >> cast(u32) step) & 1;
+      b1 := (w >> cast(u32) (16 + step)) & 1;
+      b2 := (w >> cast(u32) (32 + step)) & 1;
+      b3 := (w >> cast(u32) (48 + step)) & 1;
+      d := b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
+
+      qx: P384Num; qy: P384Num;
+      blk_off := blk * 192; // 16 entries * 12 u64
+      for j: 1..<16 {
+        diff := d ^ cast(u64) j;
+        eq := ((diff | sub_wrap(0, diff)) >> 63) ^ 1;
+        pt := p384_load_affine(P384_COMB_WORDS[..], blk_off + j * 12);
+        qx = p384_select(eq, pt.x, qx);
+        qy = p384_select(eq, pt.y, qy);
+      }
+      q_inf := ((d | sub_wrap(0, d)) >> 63) ^ 1;
+      acc = p384_jac_add_affine_ct(acc, qx, qy, q_inf);
+    }
+  }
+  return acc;
+}
+
+// Constant-time [k]Q using 4-bit fixed window (for ECDH).
+p384_mul :: (k: P384Num, q: P384Jac) -> P384Jac #effects(all) {
+  tab: [16] P384Jac;
+  tab[1] = q;
+  for j: 2..<16 { tab[j] = p384_jac_add_ct(tab[j - 1], q); }
+  acc := p384_jac_identity();
+  for round: 0..<96 {
+    nib := 95 - round;
+    acc = p384_jac_dbl(acc); acc = p384_jac_dbl(acc);
+    acc = p384_jac_dbl(acc); acc = p384_jac_dbl(acc);
+    d := (k.l[nib >> 4] >> cast(u32) ((nib & 15) * 4)) & 15;
+    picked := tab[0];
+    for j: 1..<16 {
+      diff := d ^ cast(u64) j;
+      eq := ((diff | sub_wrap(0, diff)) >> 63) ^ 1;
+      picked = p384_jac_select(eq, tab[j], picked);
+    }
+    acc = p384_jac_add_ct(acc, picked);
+  }
+  return acc;
+}
+
+p384_wnaf :: (k: P384Num, width: u32, digits: [] s32) #effects(all) {
+  w_mask := (cast(u64) 1 << width) - 1;
+  w_half := cast(s32) (cast(u64) 1 << (width - 1));
+  w_full := cast(s32) (cast(u64) 1 << width);
+  words: [7] u64;
+  for i: 0..<6 { words[i] = k.l[i]; }
+  bit := 0;
+  while bit < 385 { // mutant: equivalent (words[6] <= 1 so bit 385 is always 0)
+    w_idx := bit >> 6;
+    b_off := cast(u32) (bit & 63);
+    if ((words[w_idx] >> b_off) & 1) == 0 { bit += 1; continue; }
+    raw := (words[w_idx] >> b_off) & w_mask;
+    if b_off + width > 64 { // mutant: equivalent (at b_off + width == 64, shift by width clears all bits in w_mask)
+      raw |= (words[w_idx + 1] << (64 - b_off)) & w_mask;
+    }
+    d := cast(s32) raw;
+    if (d & w_half) != 0 {
+      d -= w_full;
+      cbit := bit + cast(int) width;
+      j := cbit >> 6;
+      carry: u64 = cast(u64) 1 << cast(u32) (cbit & 63);
+      while carry != 0 {
+        res := p384_adc(words[j], carry, 0);
+        words[j] = res.sum;
+        carry = res.carry;
+        j += 1;
+      }
+    }
+    digits[bit] = d;
+    bit += cast(int) width;
+  }
+}
+
+p384_double_mul :: (u1: P384Num, u2: P384Num, q: P384Jac) -> P384Jac #effects(all) {
+  w1: [385] s32; w2: [385] s32;
+  p384_wnaf(u1, 7, w1[..]);
+  p384_wnaf(u2, 5, w2[..]);
+  q_tab: [8] P384Jac;
+  q_tab[0] = q;
+  q2 := p384_jac_dbl(q);
+  for i: 1..<8 { q_tab[i] = p384_jac_add_ct(q_tab[i - 1], q2); }
+
+  acc := p384_jac_identity();
+  for step: 0..<385 {
+    i := 384 - step;
+    acc = p384_jac_dbl(acc);
+    d1 := w1[i];
+    if d1 > 0 {
+      pt := p384_load_affine(P384_WNAF_WORDS[..], cast(int) ((d1 - 1) >> 1) * 12);
+      acc = p384_jac_add_affine_ct(acc, pt.x, pt.y, 0);
+    } else if d1 < 0 {
+      pt := p384_load_affine(P384_WNAF_WORDS[..], cast(int) (((-d1) - 1) >> 1) * 12);
+      acc = p384_jac_add_affine_ct(acc, pt.x, p384_fneg(pt.y), 0);
+    }
+    d2 := w2[i];
+    if d2 > 0 {
+      acc = p384_jac_add_ct(acc, q_tab[(d2 - 1) >> 1]);
+    } else if d2 < 0 {
+      acc = p384_jac_add_ct(acc, p384_jac_neg(q_tab[((-d2) - 1) >> 1]));
+    }
+  }
+  return acc;
+}
+
+// ---- SEC 1 encoding / decoding
+p384_affine :: (p: P384Jac, out_xy96: [] u8) -> bool #effects(all) {
+  if out_xy96.count < 96 || p384_is_zero(p.z) == 1 { return false; }
+  zi := p384_finv(p.z);
+  zi2 := p384_fsqr(zi);
+  zi3 := p384_fmul(zi2, zi);
+  p384_store_be(p384_from(p384_fmul(p.x, zi2), P384_P), out_xy96);
+  p384_store_be(p384_from(p384_fmul(p.y, zi3), P384_P), out_xy96[48..<96]);
+  return true;
+}
+
+p384_decode :: (bytes: [] u8) -> P384Decode #effects(all) {
+  if bytes.count != 97 && bytes.count != 49 { return P384Decode.{}; }
+  if bytes.count == 97 && bytes[0] != 4 { return P384Decode.{}; }
+  if bytes.count == 49 && bytes[0] != 2 && bytes[0] != 3 { return P384Decode.{}; }
+  xl := p384_load_be(bytes[1..<49], P384_P);
+  if !xl.ok { return P384Decode.{}; }
+  xm := p384_to(xl.value, P384_P);
+  x2 := p384_fsqr(xm);
+  x3 := p384_fmul(x2, xm);
+  x_3 := p384_fadd(p384_fdbl(xm), xm);
+  rhs := p384_fadd(p384_fsub(x3, x_3), P384_B_M);
+  ym: P384Num;
+  if bytes.count == 97 {
+    yl := p384_load_be(bytes[49..<97], P384_P);
+    if !yl.ok { return P384Decode.{}; }
+    ym = p384_to(yl.value, P384_P);
+    if p384_equal(p384_fsqr(ym), rhs) != 1 { return P384Decode.{}; }
+  } else {
+    root := p384_pow_mod(rhs, P384_SQRT_E, P384_P);
+    if p384_equal(p384_fsqr(root), rhs) != 1 { return P384Decode.{}; }
+    plain := p384_from(root, P384_P);
+    odd := (plain.l[0] ^ cast(u64) bytes[0]) & 1;
+    ym = p384_select(odd, p384_fneg(root), root);
+  }
+  return P384Decode.{point = P384Jac.{x = xm, y = ym, z = P384_P.one_m}, ok = true};
+}
+
+// ---- RFC 6979 SHA-384 ECDSA and ECDH
+p384_valid_scalar :: (k: P384Num) -> u64 #effects(all) {
+  return p384_less(k, P384_N.m) & (p384_is_zero(k) ^ 1);
+}
+
+// HMAC-SHA384 for 48-byte keys and data <= 145 bytes (RFC 6979 P-384).
+p384_hmac_sha384 :: (key48: [] u8, data: [] u8, out48: [] u8) #effects(all) {
+  ibuf: [273] u8;
+  obuf: [176] u8;
+  defer { secure_zero(ibuf[..]); secure_zero(obuf[..]); #assert crypto_zeroed(ibuf[..]); #assert crypto_zeroed(obuf[..]); } // mutant: equivalent (erases dead stack-local HMAC pads)
+  for i: 0..<48 { ibuf[i] = key48[i] ^ 0x36; obuf[i] = key48[i] ^ 0x5c; }
+  for i: 48..<128 { ibuf[i] = 0x36; obuf[i] = 0x5c; } // mutant: equivalent (index 128 is immediately overwritten by data[0] and inner hash)
+  for i: 0..<data.count { ibuf[128 + i] = data[i]; }
+  _ = sha384(ibuf[0..<128 + data.count], obuf[128..<176]);
+  _ = sha384(obuf[..], out48);
+}
+
+p384_rfc6979_candidates :: (secret48: [] u8, hash48: [] u8, cand1: [] u8, cand2: [] u8) #effects(all) {
+  v: [48] u8; k: [48] u8; buf: [145] u8;
+  defer { secure_zero(v[..]); secure_zero(k[..]); secure_zero(buf[..]); } // mutant: equivalent (erases dead RFC 6979 state)
+  for i: 0..<48 { v[i] = 1; buf[49 + i] = secret48[i]; }
+  p384_store_be(p384_reduce_bytes(hash48, P384_N), buf[97..<145]);
+  for tag: 0..<2 {
+    for i: 0..<48 { buf[i] = v[i]; }
+    buf[48] = cast(u8) tag;
+    p384_hmac_sha384(k[..], buf[..], k[..]);
+    p384_hmac_sha384(k[..], v[..], v[..]);
+  }
+  p384_hmac_sha384(k[..], v[..], cand1);
+  for i: 0..<48 { buf[i] = cand1[i]; }
+  buf[48] = 0;
+  p384_hmac_sha384(k[..], buf[0..<49], k[..]);
+  p384_hmac_sha384(k[..], cand1, v[..]);
+  p384_hmac_sha384(k[..], v[..], cand2);
+}
+
+p384_rfc6979_nonce :: (secret48: [] u8, hash48: [] u8) -> P384Num #effects(all) {
+  cand1: [48] u8; cand2: [48] u8;
+  defer { secure_zero(cand1[..]); secure_zero(cand2[..]); } // mutant: equivalent (erases dead nonce candidates)
+  p384_rfc6979_candidates(secret48, hash48, cand1[..], cand2[..]);
+  a := p384_load_be(cand1[..], P384_N).value;
+  b := p384_load_be(cand2[..], P384_N).value;
+  return p384_select(p384_valid_scalar(a), a, b);
+}
+
+p384_public_key :: (secret48: [] u8, out_pk97: [] u8) -> bool #export_c #effects(all) {
+  if secret48.count != 48 || out_pk97.count < 97 { return false; }
+  d := p384_load_be(secret48, P384_N);
+  if p384_valid_scalar(d.value) != 1 { return false; }
+  out_pk97[0] = 4;
+  return p384_affine(p384_base_mul(d.value), out_pk97[1..<97]);
+}
+
+p384_sign :: (secret48: [] u8, hash48: [] u8, out_sig96: [] u8) -> bool #export_c #effects(all) {
+  if secret48.count != 48 || hash48.count != 48 || out_sig96.count < 96 { return false; }
+  d := p384_load_be(secret48, P384_N).value;
+  if p384_valid_scalar(d) != 1 { return false; }
+  k := p384_rfc6979_nonce(secret48, hash48);
+  xy: [96] u8;
+  defer { secure_zero(xy[..]); #assert crypto_zeroed(xy[..]); } // mutant: equivalent (erases dead nonce point)
+  if !p384_affine(p384_base_mul(k), xy[..]) { return false; } // mutant: equivalent (valid k in [1,n-1] never yields O)
+  r := p384_reduce_bytes(xy[0..<48], P384_N);
+  z := p384_reduce_bytes(hash48, P384_N);
+  kinv := p384_from(p384_pow_mod(p384_to(k, P384_N), P384_N_M2, P384_N), P384_N);
+  rd := p384_mont(p384_to(r, P384_N), d, P384_N);
+  s := p384_mont(p384_to(kinv, P384_N), p384_add(z, rd, P384_N), P384_N);
+  if (p384_is_zero(r) | p384_is_zero(s)) != 0 { return false; } // mutant: equivalent (probability < 2^-383)
+  p384_store_be(r, out_sig96);
+  p384_store_be(s, out_sig96[48..<96]);
+  return true;
+}
+
+p384_sig_scalars_ok :: (r: P384Load, s: P384Load) -> bool #effects(all) {
+  return r.ok && s.ok && p384_is_zero(r.value) == 0 && p384_is_zero(s.value) == 0;
+}
+
+p384_verify :: (hash48: [] u8, public_key: [] u8, sig96: [] u8, low_s: bool) -> bool #export_c #effects(all) {
+  if hash48.count != 48 || sig96.count != 96 { return false; }
+  key := p384_decode(public_key);
+  if !key.ok { return false; }
+  r := p384_load_be(sig96[0..<48], P384_N);
+  s := p384_load_be(sig96[48..<96], P384_N);
+  if !p384_sig_scalars_ok(r, s) { return false; }
+  if low_s && p384_less(P384_HALF_N, s.value) == 1 { return false; }
+  z := p384_reduce_bytes(hash48, P384_N);
+  w := p384_from(p384_pow_mod(p384_to(s.value, P384_N), P384_N_M2, P384_N), P384_N);
+  u1 := p384_mont(p384_to(z, P384_N), w, P384_N);
+  u2 := p384_mont(p384_to(r.value, P384_N), w, P384_N);
+  xy: [96] u8;
+  if !p384_affine(p384_double_mul(u1, u2, key.point), xy[..]) { return false; }
+  return p384_equal(p384_reduce_bytes(xy[0..<48], P384_N), r.value) == 1;
+}
+
+p384_ecdh :: (secret48: [] u8, peer_public: [] u8, out_shared48: [] u8) -> bool #export_c #effects(all) {
+  if secret48.count != 48 || out_shared48.count < 48 { return false; }
+  d := p384_load_be(secret48, P384_N);
+  if p384_valid_scalar(d.value) != 1 { return false; }
+  peer := p384_decode(peer_public);
+  if !peer.ok { return false; }
+  xy: [96] u8;
+  defer { secure_zero(xy[..]); #assert crypto_zeroed(xy[..]); } // mutant: equivalent (erases dead shared point)
+  if !p384_affine(p384_mul(d.value, peer.point), xy[..]) { return false; } // mutant: equivalent (prime-order P-384 group)
+  for i: 0..<48 { out_shared48[i] = xy[i]; }
+  return true;
+}
+
+// ---- checks
+#test "P-384 field arithmetic, finv, curve ops, and SEC 1 decode/encode" #steps 50000000 {
+  one := P384Num.{l = [6] u64.[1, 0, 0, 0, 0, 0]};
+  #assert p384_equal(p384_to(one, P384_P), P384_P.one_m) == 1;
+  #assert p384_equal(p384_from(P384_P.one_m, P384_P), one) == 1;
+  #assert p384_equal(p384_to(one, P384_N), P384_N.one_m) == 1;
+  #assert p384_equal(p384_from(P384_N.one_m, P384_N), one) == 1;
+  #assert p384_equal(p384_to(p384_from(one, P384_P), P384_P), one) == 1;
+  #assert p384_less(P384_N.m, P384_N.m) == 0 && p384_less(P384_P.m, P384_P.m) == 0;
+  #assert p384_sig_scalars_ok(P384Load.{value = one, ok = true}, P384Load.{value = one, ok = true});
+  #assert !p384_sig_scalars_ok(P384Load.{value = one, ok = false}, P384Load.{value = one, ok = true});
+  #assert !p384_sig_scalars_ok(P384Load.{value = one, ok = true}, P384Load.{value = one, ok = false});
+  #assert !p384_sig_scalars_ok(P384Load.{value = P384Num.{}, ok = true}, P384Load.{value = one, ok = true});
+  #assert !p384_sig_scalars_ok(P384Load.{value = one, ok = true}, P384Load.{value = P384Num.{}, ok = true});
+  #assert p384_equal(p384_fmul(P384_GX_M, p384_finv(P384_GX_M)), P384_P.one_m) == 1;
+  #assert p384_is_zero(p384_finv(P384Num.{})) == 1;
+  // Every limb affects p384_is_zero and p384_equal
+  for limb: 0..<6 {
+    v: P384Num; v.l[limb] = 1;
+    vh: P384Num; vh.l[limb] = cast(u64) 1 << 63;
+    #assert p384_is_zero(v) == 0 && p384_is_zero(vh) == 0 && p384_equal(v, P384Num.{}) == 0 && p384_equal(v, vh) == 0;
+  }
+  // Generator G on curve, doubling & opposite cancellation
+  g := P384Jac.{x = P384_GX_M, y = P384_GY_M, z = P384_P.one_m};
+  g2 := p384_jac_dbl(g);
+  xy1: [96] u8; xy2: [96] u8;
+  #assert !p384_affine(p384_jac_identity(), xy1[..]) && !p384_affine(g, xy1[0..<95]);
+  #assert p384_affine(g2, xy1[..]) && p384_affine(p384_jac_add_affine_ct(g, P384_GX_M, P384_GY_M, 0), xy2[..]);
+  #assert cb_ct_equal(xy1[..], xy2[..]) == CB_MAX64;
+  #assert p384_affine(p384_jac_add_ct(g, g), xy2[..]) && cb_ct_equal(xy1[..], xy2[..]) == CB_MAX64;
+  #assert p384_is_zero(p384_jac_add_ct(g, p384_jac_neg(g)).z) == 1;
+  #assert p384_is_zero(p384_jac_add_affine_ct(g, P384_GX_M, p384_fneg(P384_GY_M), 0).z) == 1;
+}
+
+#test "RFC 6979 A.2.6 P-384 keygen/sign/verify, Wycheproof ECDSA tcId 710 & ECDH tcId 379" #steps 500000000 {
+  sk: [48] u8; pk: [97] u8; want_ux: [48] u8; want_uy: [48] u8;
+  h: [48] u8; sig: [96] u8; want_r: [48] u8; want_s: [48] u8;
+  _ = cb_unhex("6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5", sk[..]);
+  _ = cb_unhex("ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc13", want_ux[..]);
+  _ = cb_unhex("8015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720", want_uy[..]);
+  _ = cb_unhex("9a9083505bc92276aec4be312696ef7bf3bf603f4bbd381196a029f340585312313bca4a9b5b890efee42c77b1ee25fe", h[..]);
+  _ = cb_unhex("94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe46", want_r[..]);
+  _ = cb_unhex("99ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8", want_s[..]);
+  #assert p384_public_key(sk[..], pk[..]) && pk[0] == 4;
+  #assert cb_ct_equal(pk[1..<49], want_ux[..]) == CB_MAX64 && cb_ct_equal(pk[49..<97], want_uy[..]) == CB_MAX64;
+  #assert p384_sign(sk[..], h[..], sig[..]);
+  #assert cb_ct_equal(sig[0..<48], want_r[..]) == CB_MAX64 && cb_ct_equal(sig[48..<96], want_s[..]) == CB_MAX64;
+  #assert p384_verify(h[..], pk[..], sig[..], false);
+  // Compressed public key decode + verify (both parities, plus invalid compressed prefix 4 and G odd-y)
+  pk_c: [49] u8; pk_c[0] = 2 | (pk[96] & 1); for i: 0..<48 { pk_c[1 + i] = pk[1 + i]; }
+  #assert p384_verify(h[..], pk_c[..], sig[..], false);
+  pk_c[0] ^= 1; #assert !p384_verify(h[..], pk_c[..], sig[..], false);
+  pk_c[0] = 4; #assert !p384_decode(pk_c[..]).ok;
+  one_sk: [48] u8; one_sk[47] = 1; g_pk: [97] u8; #assert p384_public_key(one_sk[..], g_pk[..]);
+  for mult: 1..<5 {
+    msk: [48] u8; msk[47] = cast(u8) mult; mpk: [97] u8; mc: [49] u8; mxy: [96] u8;
+    #assert p384_public_key(msk[..], mpk[..]);
+    mc[0] = 2 | (mpk[96] & 1); for i: 0..<48 { mc[1 + i] = mpk[1 + i]; }
+    mdec := p384_decode(mc[..]);
+    #assert mdec.ok && p384_affine(mdec.point, mxy[..]) && cb_ct_equal(mxy[..], mpk[1..<97]) == CB_MAX64;
+  }
+  // Verify both RFC 6979 candidates directly
+  c1: [48] u8; c2: [48] u8; want_c1: [48] u8; want_c2: [48] u8;
+  _ = cb_unhex("94ed910d1a099dad3254e9242ae85abde4ba15168eaf0ca87a555fd56d10fbca2907e3e83ba95368623b8c4686915cf9", want_c1[..]);
+  _ = cb_unhex("9d63ce4c96d070a67f7bee49e870b64838c0ac65bb7440cf46017dca69d35d236219aae5e00a9f01f13e7774be1339fc", want_c2[..]);
+  p384_rfc6979_candidates(sk[..], h[..], c1[..], c2[..]);
+  #assert cb_ct_equal(c1[..], want_c1[..]) == CB_MAX64 && cb_ct_equal(c2[..], want_c2[..]) == CB_MAX64;
+  // R = O refusal: Q = G, r = 1, s = 1, z = n - 1 -> (n - 1 + 1)G = O
+  inf_sig: [96] u8; inf_sig[47] = 1; inf_sig[95] = 1;
+  nm1_buf: [48] u8; p384_store_be(P384_N.m, nm1_buf[..]); nm1_buf[47] -= 1;
+  #assert !p384_verify(nm1_buf[..], g_pk[..], inf_sig[..], false);
+  // r = n and s = n refusals
+  bad_n_sig := sig; p384_store_be(P384_N.m, bad_n_sig[..]); #assert !p384_verify(h[..], pk[..], bad_n_sig[..], false);
+  bad_n_sig = sig; p384_store_be(P384_N.m, bad_n_sig[48..<96]); #assert !p384_verify(h[..], pk[..], bad_n_sig[..], false);
+  // High-S check: s > (n-1)/2 rejected when low_s=true, accepted when low_s=false
+  #assert !p384_verify(h[..], pk[..], sig[..], true);
+  // Tamper and boundary refusals
+  sig[0] ^= 1; #assert !p384_verify(h[..], pk[..], sig[..], false); sig[0] ^= 1;
+  #assert !p384_verify(h[0..<47], pk[..], sig[..], false) && !p384_verify(h[..], pk[..], sig[0..<95], false);
+  #assert !p384_verify(h[..], pk[0..<96], sig[..], false);
+  zero48: [48] u8; n_buf: [48] u8; p384_store_be(P384_N.m, n_buf[..]);
+  #assert !p384_public_key(zero48[..], pk[..]) && !p384_public_key(n_buf[..], pk[..]) && !p384_public_key(sk[0..<47], pk[..]) && !p384_public_key(sk[..], pk[0..<96]);
+  #assert !p384_sign(zero48[..], h[..], sig[..]) && !p384_sign(sk[0..<47], h[..], sig[..]) && !p384_sign(sk[..], h[0..<47], sig[..]) && !p384_sign(sk[..], h[..], sig[0..<95]);
+  // Bad r=0, s=0, bad prefix, off-curve key
+  bad_sig := sig; for i: 0..<48 { bad_sig[i] = 0; } #assert !p384_verify(h[..], pk[..], bad_sig[..], false);
+  bad_sig = sig; for i: 48..<96 { bad_sig[i] = 0; } #assert !p384_verify(h[..], pk[..], bad_sig[..], false);
+  bad_pk := pk; bad_pk[0] = 5; #assert !p384_verify(h[..], bad_pk[..], sig[..], false);
+  bad_pk = pk; bad_pk[96] ^= 1; #assert !p384_verify(h[..], bad_pk[..], sig[..], false);
+
+  // Wycheproof P-384 ECDH tcId 379
+  e_sk: [48] u8; e_pk: [97] u8; e_ss: [48] u8; e_want: [48] u8;
+  _ = cb_unhex("766e61425b2da9f846c09fc3564b93a6f8603b7392c785165bf20da948c49fd1fb1dee4edd64356b9f21c588b75dfd81", e_sk[..]);
+  _ = cb_unhex("04790a6e059ef9a5940163183d4a7809135d29791643fc43a2f17ee8bf677ab84f791b64a6be15969ffa012dd9185d8796d9b954baa8a75e82df711b3b56eadff6b0f668c3b26b4b1aeb308a1fcc1c680d329a6705025f1c98a0b5e5bfcb163caa", e_pk[..]);
+  _ = cb_unhex("6461defb95d996b24296f5a1832b34db05ed031114fbe7d98d098f93859866e4de1e229da71fef0c77fe49b249190135", e_want[..]);
+  #assert p384_ecdh(e_sk[..], e_pk[..], e_ss[..]) && cb_ct_equal(e_ss[..], e_want[..]) == CB_MAX64;
+  #assert !p384_ecdh(e_sk[0..<47], e_pk[..], e_ss[..]) && !p384_ecdh(e_sk[..], e_pk[..], e_ss[0..<47]);
+  #assert !p384_ecdh(zero48[..], e_pk[..], e_ss[..]) && !p384_ecdh(e_sk[..], bad_pk[..], e_ss[..]);
+
+  // Wycheproof P-384 ECDSA tcId 710 (msg = "123400", high-S valid without low_s)
+  w_h: [48] u8; w_pk: [97] u8; w_sig: [96] u8;
+  _ = cb_unhex("f9b127f0d81ebcd17b7ba0ea131c660d340b05ce557c82160e0f793de07d38179023942871acb7002dfafdfffc8deace", w_h[..]);
+  _ = cb_unhex("044bf4e52f958427ebb5915fb8c9595551b4d3a3fdab67badd9d6c3093f425ba43630df71f42f0eb7ceaa94d9f6448a85dd30331588249fd2fdc0b309ec7ed8481bc16f27800c13d7db700fc82e1b1c8545aa0c0d3b56e3bfe789fc18a916887c2", w_pk[..]);
+  _ = cb_unhex("000000000000000000000000000000000000000000000000389cb27e0bc8d21fa7e5f24cb74f58851313e696333ad68bffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52970", w_sig[..]);
+  #assert p384_verify(w_h[..], w_pk[..], w_sig[..], false) && !p384_verify(w_h[..], w_pk[..], w_sig[..], true);
+}

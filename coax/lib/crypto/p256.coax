@@ -24,6 +24,7 @@
 // Decoding branches on public key bytes; nothing that handles a secret
 // scalar branches on it or indexes memory with it.
 #load "bytes.coax";
+#load "p256_fast.coax";
 #authority;
 
 P2Num :: struct { limbs: [8] u32; }
@@ -197,6 +198,8 @@ P2_G_Y :: "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
   #assert p2_check_xy(p2_add_point(scaled, g), P2_2G_X, P2_2G_Y) && p2_equal_point(scaled, g) == 1;
   #assert p2_equal_point(two, g) == 0 && p2_equal_point(p2_identity(), p2_identity()) == 1 && p2_equal_point(g, p2_identity()) == 0;
   #assert p2_equal_point(neg, g) == 0;
+  #assert p2_equal_point(p2_select_point(1, g, two), g) == 1 && p2_equal_point(p2_select_point(0, g, two), two) == 1;
+  #assert p2_check_xy(p2_double_mul(p2_small(2), p2_small(1), g), P2_3G_X, P2_3G_Y);
   // The check helper itself refuses a wrong x, a wrong y and the identity.
   #assert !p2_check_xy(g, P2_G_X, P2_GY_NEG) && !p2_check_xy(g, P2_2G_X, P2_G_Y) && !p2_check_xy(p2_identity(), P2_G_X, P2_G_Y);
 }
@@ -375,7 +378,7 @@ p2_pow :: (a: P2Num, e: P2Num, mod: P2Mod) -> P2Num #effects(all) {
 p2_inverse :: (a: P2Num, mod: P2Mod) -> P2Num #effects(all) { return p2_pow(a, mod.e, mod); }
 // A square root of a (Montgomery form) when it has one; the caller squares
 // the result to see.
-p2_sqrt :: (a: P2Num) -> P2Num #effects(all) { return p2_pow(a, P2_SQRT_E, P2_P); }
+p2_sqrt :: (a: P2Num) -> P2Num #effects(all) { return p2_from_fe(p256_fe_sqrt(p2_to_fe(a))); }
 // 32 big-endian bytes, ok only when below m.
 p2_load :: (bytes: [] u8, mod: P2Mod) -> P2Load #effects(all) {
   if bytes.count != 32 { return P2Load.{}; }
@@ -427,22 +430,44 @@ p2_add_point :: (p: P2Point, q: P2Point) -> P2Point #effects(all) {
                   y=p2_fadd(p2_fmul(yy_plus, yy_minus), p2_fmul(x3_z3, bxz3)),
                   z=p2_fadd(p2_fmul(yy_minus, yz), p2_fmul(xy, x3_z3))};
 }
-// k P for any 256-bit k, by a Montgomery ladder: at each of the 256 bit
-// positions, from the top, the pair (R0, R1) with R1 - R0 = P becomes
-// (2 R0, R0 + R1) or (R0 + R1, 2 R1). The bit picks by masked swaps; both
-// additions run every time.
-p2_mul :: (k: P2Num, p: P2Point) -> P2Point #effects(all) {
-  r0 := p2_identity(); r1 := p;
-  for round: 0..<256 {
-    bit := 255 - round;
-    b := cast(u64) ((k.limbs[bit / 32] >> cast(u32) (bit % 32)) & 1);
-    a0 := p2_select_point(b, r1, r0); a1 := p2_select_point(b, r0, r1);   // swap when b is 1
-    a1 = p2_add_point(a0, a1); a0 = p2_add_point(a0, a0);
-    r0 = p2_select_point(b, a1, a0); r1 = p2_select_point(b, a0, a1);     // swap back
-  }
-  return r0;
+p2_to_fe :: (a: P2Num) -> P256Fe #inline #effects(all) {
+  return P256Fe.{l = [4] u64.[
+    cast(u64) a.limbs[0] | (cast(u64) a.limbs[1] << 32),
+    cast(u64) a.limbs[2] | (cast(u64) a.limbs[3] << 32),
+    cast(u64) a.limbs[4] | (cast(u64) a.limbs[5] << 32),
+    cast(u64) a.limbs[6] | (cast(u64) a.limbs[7] << 32)
+  ]};
 }
-p2_base_mul :: (k: P2Num) -> P2Point #effects(all) { return p2_mul(k, p2_generator()); }
+p2_from_fe :: (a: P256Fe) -> P2Num #inline #effects(all) {
+  return P2Num.{limbs = [8] u32.[
+    cast,trunc(u32) a.l[0], cast,trunc(u32) (a.l[0] >> 32),
+    cast,trunc(u32) a.l[1], cast,trunc(u32) (a.l[1] >> 32),
+    cast,trunc(u32) a.l[2], cast,trunc(u32) (a.l[2] >> 32),
+    cast,trunc(u32) a.l[3], cast,trunc(u32) (a.l[3] >> 32)
+  ]};
+}
+p2_point_to_jac :: (p: P2Point) -> P256Jac #effects(all) {
+  z := p2_to_fe(p.z);
+  z2 := p256_fe_sqr(z);
+  return P256Jac.{x = p256_fe_mul(p2_to_fe(p.x), z), y = p256_fe_mul(p2_to_fe(p.y), z2), z = z};
+}
+p2_jac_to_point :: (p: P256Jac) -> P2Point #effects(all) {
+  z2 := p256_fe_sqr(p.z);
+  z3 := p256_fe_mul(z2, p.z);
+  return P2Point.{x = p2_from_fe(p256_fe_mul(p.x, p.z)), y = p2_from_fe(p.y), z = p2_from_fe(z3)};
+}
+// k P for any 256-bit k using constant-time 4x64-bit 4-bit fixed-window multiplication.
+p2_mul :: (k: P2Num, p: P2Point) -> P2Point #effects(all) {
+  return p2_jac_to_point(p256_fast_mul(p2_to_fe(k).l, p2_point_to_jac(p)));
+}
+// k G for any 256-bit k using constant-time 8x16 precomputed comb table.
+p2_base_mul :: (k: P2Num) -> P2Point #effects(all) {
+  return p2_jac_to_point(p256_fast_base_mul(p2_to_fe(k).l));
+}
+// Public Strauss wNAF simultaneous multiplication: u1 G + u2 P (for ECDSA verify).
+p2_double_mul :: (u1: P2Num, u2: P2Num, p: P2Point) -> P2Point #effects(all) {
+  return p2_jac_to_point(p256_fast_double_mul(p2_to_fe(u1).l, p2_to_fe(u2).l, p2_point_to_jac(p)));
+}
 // 1 when Y^2 Z = X^3 - 3 X Z^2 + b Z^3, the projective curve equation
 // (true of the identity too, which callers refuse separately).
 p2_on_curve :: (a: P2Point) -> u64 #effects(all) {
@@ -455,8 +480,13 @@ p2_on_curve :: (a: P2Point) -> u64 #effects(all) {
 // out[32..<64]; false for the identity.
 p2_affine :: (a: P2Point, out: [] u8) -> bool #effects(all) {
   if out.count < 64 || p2_is_identity(a) == 1 { return false; }
-  zinv := p2_inverse(a.z, P2_P);
-  #assert p2_store(p2_from(p2_fmul(a.x, zinv), P2_P), out[0..<32]) && p2_store(p2_from(p2_fmul(a.y, zinv), P2_P), out[32..<64]);
+  zinv := p256_fe_inv(p2_to_fe(a.z));
+  ax := p256_fe_from_mont(p256_fe_mul(p2_to_fe(a.x), zinv));
+  ay := p256_fe_from_mont(p256_fe_mul(p2_to_fe(a.y), zinv));
+  for i: 0..<4 {
+    _ = cb_store_be64(out, (3 - i) * 8, ax.l[i]);
+    _ = cb_store_be64(out, 32 + (3 - i) * 8, ay.l[i]);
+  }
   return true;
 }
 // SEC 1 uncompressed, 04 || x || y, into out (65 bytes or more); false for

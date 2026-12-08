@@ -1,0 +1,540 @@
+// Fast constant-time NIST P-256 (secp256r1) field arithmetic and curve
+// operations in 4x64-bit Montgomery form (R = 2^256 mod p), with:
+//   - Special P-256 CIOS Montgomery reduction (-p^-1 mod 2^64 = 1, 2 muls/limb)
+//   - Optimal Fermat inversion (255S + 12M) and sqrt (253S + 7M) chains
+//   - Dedicated a = -3 Jacobian doubling (dbl-2001-b) and complete constant-time
+//     Jacobian + affine mixed addition
+//   - Constant-time 8-block x 16-entry base-point comb (7 dbl + 64 mixed adds)
+//   - Constant-time 4-bit fixed-window scalar multiplication (for ECDH)
+//   - Public width-7 / width-5 Strauss wNAF simultaneous multiplication (for ECDSA verify)
+#load "bytes.coax";
+#load "p256_table.coax";
+#authority;
+
+P256Fe :: struct { l: [4] u64; }
+P256Jac :: struct { x: P256Fe; y: P256Fe; z: P256Fe; }
+P256AddRes :: struct { sum: u64; carry: u64; }
+
+P256_P0 :: cast(u64) 0xffffffffffffffff;
+P256_P1 :: cast(u64) 0x00000000ffffffff;
+P256_P3 :: cast(u64) 0xffffffff00000001;
+
+P256_ONE_M :: P256Fe.{l = [4] u64.[0x1, 0xffffffff00000000, 0xffffffffffffffff, 0xfffffffe]};
+P256_R2_M  :: P256Fe.{l = [4] u64.[0x3, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x4fffffffd]};
+P256_B_M   :: P256Fe.{l = [4] u64.[0xd89cdf6229c4bddf, 0xacf005cd78843090, 0xe5a220abf7212ed6, 0xdc30061d04874834]};
+P256_GX_M  :: P256Fe.{l = [4] u64.[0x79e730d418a9143c, 0x75ba95fc5fedb601, 0x79fb732b77622510, 0x18905f76a53755c6]};
+P256_GY_M  :: P256Fe.{l = [4] u64.[0xddf25357ce95560a, 0x8b4ab8e4ba19e45c, 0xd2e88688dd21f325, 0x8571ff1825885d85]};
+
+p256_adc :: (a: u64, b: u64, cin: u64) -> P256AddRes #inline #effects(all) {
+  s1 := add_wrap(a, b);
+  c1 := ((a & b) | ((a | b) & (s1 ^ CB_MAX64))) >> 63;
+  s2 := add_wrap(s1, cin);
+  c2 := (s1 & (s2 ^ CB_MAX64)) >> 63;
+  return P256AddRes.{sum = s2, carry = c1 + c2};
+}
+
+p256_sbb :: (a: u64, b: u64, bin: u64) -> P256AddRes #inline #effects(all) {
+  d1 := sub_wrap(a, b);
+  na := a ^ CB_MAX64;
+  b1 := ((na & b) | ((na | b) & d1)) >> 63;
+  d2 := sub_wrap(d1, bin);
+  b2 := ((d1 ^ CB_MAX64) & d2) >> 63;
+  return P256AddRes.{sum = d2, carry = b1 + b2};
+}
+
+// Constant-time select: bit == 1 picks a, bit == 0 picks b.
+p256_fe_select :: (bit: u64, a: P256Fe, b: P256Fe) -> P256Fe #inline #effects(all) {
+  m := cb_mask(bit);
+  return P256Fe.{l = [4] u64.[
+    b.l[0] ^ (m & (a.l[0] ^ b.l[0])),
+    b.l[1] ^ (m & (a.l[1] ^ b.l[1])),
+    b.l[2] ^ (m & (a.l[2] ^ b.l[2])),
+    b.l[3] ^ (m & (a.l[3] ^ b.l[3]))
+  ]};
+}
+
+p256_fe_is_zero :: (a: P256Fe) -> u64 #inline #effects(all) {
+  d := a.l[0] | a.l[1] | a.l[2] | a.l[3];
+  return ((d | sub_wrap(0, d)) >> 63) ^ 1;
+}
+
+p256_fe_equal :: (a: P256Fe, b: P256Fe) -> u64 #inline #effects(all) {
+  d := (a.l[0] ^ b.l[0]) | (a.l[1] ^ b.l[1]) | (a.l[2] ^ b.l[2]) | (a.l[3] ^ b.l[3]);
+  return ((d | sub_wrap(0, d)) >> 63) ^ 1;
+}
+
+// Reduce (t4, t3, t2, t1, t0) < 2*p to [0, p - 1] in constant time.
+p256_fe_reduce5 :: (t0: u64, t1: u64, t2: u64, t3: u64, t4: u64) -> P256Fe #inline #effects(all) {
+  d0 := p256_sbb(t0, P256_P0, 0);
+  d1 := p256_sbb(t1, P256_P1, d0.carry);
+  d2 := p256_sbb(t2, 0, d1.carry);
+  d3 := p256_sbb(t3, P256_P3, d2.carry);
+  // Keep original if t < p, i.e., borrow out of (t4:t3:t2:t1:t0) - p is 1.
+  keep := p256_sbb(t4, 0, d3.carry).carry;
+  return p256_fe_select(keep,
+    P256Fe.{l = [4] u64.[t0, t1, t2, t3]},
+    P256Fe.{l = [4] u64.[d0.sum, d1.sum, d2.sum, d3.sum]});
+}
+
+p256_fe_add :: (a: P256Fe, b: P256Fe) -> P256Fe #inline #effects(all) {
+  s0 := p256_adc(a.l[0], b.l[0], 0);
+  s1 := p256_adc(a.l[1], b.l[1], s0.carry);
+  s2 := p256_adc(a.l[2], b.l[2], s1.carry);
+  s3 := p256_adc(a.l[3], b.l[3], s2.carry);
+  return p256_fe_reduce5(s0.sum, s1.sum, s2.sum, s3.sum, s3.carry);
+}
+
+p256_fe_sub :: (a: P256Fe, b: P256Fe) -> P256Fe #inline #effects(all) {
+  d0 := p256_sbb(a.l[0], b.l[0], 0);
+  d1 := p256_sbb(a.l[1], b.l[1], d0.carry);
+  d2 := p256_sbb(a.l[2], b.l[2], d1.carry);
+  d3 := p256_sbb(a.l[3], b.l[3], d2.carry);
+  m := cb_mask(d3.carry);
+  r0 := p256_adc(d0.sum, P256_P0 & m, 0);
+  r1 := p256_adc(d1.sum, P256_P1 & m, r0.carry);
+  r2 := p256_adc(d2.sum, 0, r1.carry);
+  r3 := add_wrap(add_wrap(d3.sum, P256_P3 & m), r2.carry);
+  return P256Fe.{l = [4] u64.[r0.sum, r1.sum, r2.sum, r3]};
+}
+
+p256_fe_neg :: (a: P256Fe) -> P256Fe #inline #effects(all) {
+  return p256_fe_sub(P256Fe.{}, a);
+}
+
+p256_fe_dbl :: (a: P256Fe) -> P256Fe #inline #effects(all) {
+  return p256_fe_add(a, a);
+}
+
+// One CIOS multiply-accumulate + P-256 Montgomery reduction step (4 calls per mul).
+// Adds ai * b into t[0..4] and reduces t[0] with m = t[0] (-p^-1 mod 2^64 = 1).
+p256_fe_mul :: (a: P256Fe, b: P256Fe) -> P256Fe #inline #effects(all) {
+  t0: u64 = 0; t1: u64 = 0; t2: u64 = 0; t3: u64 = 0; t4: u64 = 0;
+  b0 := b.l[0]; b1 := b.l[1]; b2 := b.l[2]; b3 := b.l[3];
+  for i: 0..<4 {
+    ai := a.l[i];
+    // Multiply-accumulate ai * b into (t4, t3, t2, t1, t0)
+    p0 := mul_wide(ai, b0);
+    s0 := p256_adc(t0, p0.lo, 0);
+    t0 = s0.sum;
+    hi := p0.hi + s0.carry;
+
+    p1 := mul_wide(ai, b1);
+    s1a := p256_adc(t1, p1.lo, 0);
+    s1b := p256_adc(s1a.sum, hi, 0);
+    t1 = s1b.sum;
+    hi = p1.hi + s1a.carry + s1b.carry;
+
+    p2 := mul_wide(ai, b2);
+    s2a := p256_adc(t2, p2.lo, 0);
+    s2b := p256_adc(s2a.sum, hi, 0);
+    t2 = s2b.sum;
+    hi = p2.hi + s2a.carry + s2b.carry;
+
+    p3 := mul_wide(ai, b3);
+    s3a := p256_adc(t3, p3.lo, 0);
+    s3b := p256_adc(s3a.sum, hi, 0);
+    t3 = s3b.sum;
+    hi = p3.hi + s3a.carry + s3b.carry;
+
+    s4 := p256_adc(t4, hi, 0);
+    t4 = s4.sum;
+    t5 := s4.carry;
+
+    // Montgomery reduction: m = t0, t0 + m * P256_P0 = m * 2^64 (carry m into t1)
+    m := t0;
+    q1 := mul_wide(m, P256_P1);
+    r1a := p256_adc(t1, q1.lo, 0);
+    r1b := p256_adc(r1a.sum, m, 0);
+    c1 := q1.hi + r1a.carry + r1b.carry;
+
+    r2 := p256_adc(t2, c1, 0);
+    c2 := r2.carry;
+
+    q3 := mul_wide(m, P256_P3);
+    r3a := p256_adc(t3, q3.lo, 0);
+    r3b := p256_adc(r3a.sum, c2, 0);
+    c3 := q3.hi + r3a.carry + r3b.carry;
+
+    r4 := p256_adc(t4, c3, 0);
+    t0 = r1b.sum;
+    t1 = r2.sum;
+    t2 = r3b.sum;
+    t3 = r4.sum;
+    t4 = t5 + r4.carry;
+  }
+  return p256_fe_reduce5(t0, t1, t2, t3, t4);
+}
+
+p256_fe_sqr :: (a: P256Fe) -> P256Fe #inline #effects(all) {
+  return p256_fe_mul(a, a);
+}
+
+p256_fe_sqr_n :: (a: P256Fe, count: int) -> P256Fe #effects(all) {
+  r := a;
+  for i: 0..<count { r = p256_fe_sqr(r); }
+  return r;
+}
+
+p256_fe_to_mont :: (a: P256Fe) -> P256Fe #effects(all) {
+  return p256_fe_mul(a, P256_R2_M);
+}
+
+p256_fe_from_mont :: (a: P256Fe) -> P256Fe #effects(all) {
+  return p256_fe_mul(a, P256Fe.{l = [4] u64.[1, 0, 0, 0]});
+}
+
+// Optimal Fermat inversion in Montgomery form: a^(p - 2) (255S + 12M; 0 -> 0).
+p256_fe_inv :: (a: P256Fe) -> P256Fe #effects(all) {
+  e2 := p256_fe_mul(p256_fe_sqr(a), a);
+  e4 := p256_fe_mul(p256_fe_sqr_n(e2, 2), e2);
+  e8 := p256_fe_mul(p256_fe_sqr_n(e4, 4), e4);
+  e16 := p256_fe_mul(p256_fe_sqr_n(e8, 8), e8);
+  e32 := p256_fe_mul(p256_fe_sqr_n(e16, 16), e16);
+  e30 := p256_fe_mul(p256_fe_sqr_n(e16, 8), e8);
+  e30 = p256_fe_mul(p256_fe_sqr_n(e30, 4), e4);
+  e30 = p256_fe_mul(p256_fe_sqr_n(e30, 2), e2);
+  r := p256_fe_mul(p256_fe_sqr_n(e32, 32), a);
+  r = p256_fe_sqr_n(r, 96);
+  r = p256_fe_mul(p256_fe_sqr_n(r, 32), e32);
+  r = p256_fe_mul(p256_fe_sqr_n(r, 32), e32);
+  r = p256_fe_mul(p256_fe_sqr_n(r, 30), e30);
+  return p256_fe_mul(p256_fe_sqr_n(r, 2), a);
+}
+
+// Optimal square root in Montgomery form: a^((p + 1) / 4) (253S + 7M).
+p256_fe_sqrt :: (a: P256Fe) -> P256Fe #effects(all) {
+  e2 := p256_fe_mul(p256_fe_sqr(a), a);
+  e4 := p256_fe_mul(p256_fe_sqr_n(e2, 2), e2);
+  e8 := p256_fe_mul(p256_fe_sqr_n(e4, 4), e4);
+  e16 := p256_fe_mul(p256_fe_sqr_n(e8, 8), e8);
+  e32 := p256_fe_mul(p256_fe_sqr_n(e16, 16), e16);
+  r := p256_fe_mul(p256_fe_sqr_n(e32, 32), a);
+  r = p256_fe_mul(p256_fe_sqr_n(r, 96), a);
+  return p256_fe_sqr_n(r, 94);
+}
+
+// ---- Jacobian curve operations (a = -3)
+p256_jac_identity :: () -> P256Jac #inline #effects(all) {
+  return P256Jac.{x = P256_ONE_M, y = P256_ONE_M, z = P256Fe.{}};
+}
+
+p256_jac_select :: (bit: u64, a: P256Jac, b: P256Jac) -> P256Jac #inline #effects(all) {
+  return P256Jac.{
+    x = p256_fe_select(bit, a.x, b.x),
+    y = p256_fe_select(bit, a.y, b.y),
+    z = p256_fe_select(bit, a.z, b.z)
+  };
+}
+
+p256_jac_neg :: (a: P256Jac) -> P256Jac #inline #effects(all) {
+  return P256Jac.{x = a.x, y = p256_fe_neg(a.y), z = a.z};
+}
+
+// Dedicated Jacobian doubling for a = -3 (dbl-2001-b): 3M + 5S.
+// Automatically maps identity (z = 0) to identity (z3 = 0).
+p256_jac_dbl :: (p: P256Jac) -> P256Jac #inline #effects(all) {
+  delta := p256_fe_sqr(p.z);
+  gamma := p256_fe_sqr(p.y);
+  beta := p256_fe_mul(p.x, gamma);
+  t0 := p256_fe_mul(p256_fe_sub(p.x, delta), p256_fe_add(p.x, delta));
+  alpha := p256_fe_add(p256_fe_dbl(t0), t0);
+  b4 := p256_fe_dbl(p256_fe_dbl(beta));
+  b8 := p256_fe_dbl(b4);
+  x3 := p256_fe_sub(p256_fe_sqr(alpha), b8);
+  z3 := p256_fe_sub(p256_fe_sub(p256_fe_sqr(p256_fe_add(p.y, p.z)), gamma), delta);
+  g2 := p256_fe_sqr(gamma);
+  g8 := p256_fe_dbl(p256_fe_dbl(p256_fe_dbl(g2)));
+  y3 := p256_fe_sub(p256_fe_mul(alpha, p256_fe_sub(b4, x3)), g8);
+  return P256Jac.{x = x3, y = y3, z = z3};
+}
+
+// Complete constant-time Jacobian + Affine mixed addition (madd-2007-bl).
+// Handles p == O, q == O (q_inf == 1), p == q, and p == -q without branches.
+p256_jac_add_affine_ct :: (p: P256Jac, qx: P256Fe, qy: P256Fe, q_inf: u64) -> P256Jac #effects(all) {
+  p_inf := p256_fe_is_zero(p.z);
+  z1z1 := p256_fe_sqr(p.z);
+  u2 := p256_fe_mul(qx, z1z1);
+  s2 := p256_fe_mul(qy, p256_fe_mul(p.z, z1z1));
+  h := p256_fe_sub(u2, p.x);
+  r := p256_fe_dbl(p256_fe_sub(s2, p.y));
+  h_zero := p256_fe_is_zero(h);
+  r_zero := p256_fe_is_zero(r);
+
+  hh := p256_fe_sqr(h);
+  i := p256_fe_dbl(p256_fe_dbl(hh));
+  j := p256_fe_mul(h, i);
+  v := p256_fe_mul(p.x, i);
+  x3 := p256_fe_sub(p256_fe_sub(p256_fe_sqr(r), j), p256_fe_dbl(v));
+  y3 := p256_fe_sub(p256_fe_mul(r, p256_fe_sub(v, x3)), p256_fe_dbl(p256_fe_mul(p.y, j)));
+  z3 := p256_fe_sub(p256_fe_sub(p256_fe_sqr(p256_fe_add(p.z, h)), z1z1), hh);
+
+  sum := P256Jac.{x = x3, y = y3, z = z3};
+  // Exceptional cases: h == 0 & r == 0 -> double(p); h == 0 & r != 0 already yields z3 == 0 (O).
+  is_dbl := h_zero & r_zero & (p_inf ^ 1) & (q_inf ^ 1);
+  sum = p256_jac_select(is_dbl, p256_jac_dbl(p), sum);
+  sum = p256_jac_select(p_inf, P256Jac.{x = qx, y = qy, z = P256_ONE_M}, sum);
+  return p256_jac_select(q_inf, p, sum);
+}
+
+// Complete constant-time Jacobian + Jacobian addition (add-2007-bl).
+p256_jac_add_ct :: (p: P256Jac, q: P256Jac) -> P256Jac #effects(all) {
+  p_inf := p256_fe_is_zero(p.z);
+  q_inf := p256_fe_is_zero(q.z);
+  z1z1 := p256_fe_sqr(p.z);
+  z2z2 := p256_fe_sqr(q.z);
+  u1 := p256_fe_mul(p.x, z2z2);
+  u2 := p256_fe_mul(q.x, z1z1);
+  s1 := p256_fe_mul(p.y, p256_fe_mul(q.z, z2z2));
+  s2 := p256_fe_mul(q.y, p256_fe_mul(p.z, z1z1));
+  h := p256_fe_sub(u2, u1);
+  r := p256_fe_dbl(p256_fe_sub(s2, s1));
+  h_zero := p256_fe_is_zero(h);
+  r_zero := p256_fe_is_zero(r);
+
+  i := p256_fe_sqr(p256_fe_dbl(h));
+  j := p256_fe_mul(h, i);
+  v := p256_fe_mul(u1, i);
+  x3 := p256_fe_sub(p256_fe_sub(p256_fe_sqr(r), j), p256_fe_dbl(v));
+  y3 := p256_fe_sub(p256_fe_mul(r, p256_fe_sub(v, x3)), p256_fe_dbl(p256_fe_mul(s1, j)));
+  z3 := p256_fe_mul(p256_fe_sub(p256_fe_sub(p256_fe_sqr(p256_fe_add(p.z, q.z)), z1z1), z2z2), h);
+
+  sum := P256Jac.{x = x3, y = y3, z = z3};
+  is_dbl := h_zero & r_zero & (p_inf ^ 1) & (q_inf ^ 1);
+  sum = p256_jac_select(is_dbl, p256_jac_dbl(p), sum);
+  sum = p256_jac_select(p_inf, q, sum);
+  return p256_jac_select(q_inf, p, sum);
+}
+
+p256_load_affine :: (words: [] const u64, off: int) -> P256Jac #inline #effects(all) {
+  return P256Jac.{
+    x = P256Fe.{l = [4] u64.[words[off], words[off + 1], words[off + 2], words[off + 3]]},
+    y = P256Fe.{l = [4] u64.[words[off + 4], words[off + 5], words[off + 6], words[off + 7]]},
+    z = P256_ONE_M
+  };
+}
+
+// Constant-time [k]G using 8-block x 16-entry comb table (7 doublings + 64 mixed adds).
+p256_fast_base_mul :: (k: [4] u64) -> P256Jac #effects(all) {
+  acc := p256_jac_identity();
+  for round: 0..<8 {
+    step := 7 - round;
+    acc = p256_jac_dbl(acc);
+    for blk: 0..<8 {
+      // Extract 4 teeth at bit positions 32*blk + {0, 8, 16, 24} + step
+      w := k[blk >> 1] >> cast(u32) ((blk & 1) * 32);
+      b0 := (w >> cast(u32) step) & 1;
+      b1 := (w >> cast(u32) (8 + step)) & 1;
+      b2 := (w >> cast(u32) (16 + step)) & 1;
+      b3 := (w >> cast(u32) (24 + step)) & 1;
+      d := b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
+
+      // Constant-time scan over entries 1..15 of block blk
+      qx: P256Fe; qy: P256Fe;
+      blk_off := blk * 128; // 16 entries * 8 u64
+      for j: 1..<16 {
+        diff := d ^ cast(u64) j;
+        eq := ((diff | sub_wrap(0, diff)) >> 63) ^ 1;
+        pt := p256_load_affine(P256_COMB_WORDS[..], blk_off + j * 8);
+        qx = p256_fe_select(eq, pt.x, qx);
+        qy = p256_fe_select(eq, pt.y, qy);
+      }
+      q_inf := ((d | sub_wrap(0, d)) >> 63) ^ 1;
+      acc = p256_jac_add_affine_ct(acc, qx, qy, q_inf);
+    }
+  }
+  return acc;
+}
+
+// Constant-time [k]Q using 4-bit fixed window (252 doublings + 64 adds; for ECDH).
+p256_fast_mul :: (k: [4] u64, q: P256Jac) -> P256Jac #effects(all) {
+  tab: [16] P256Jac;
+  tab[1] = q;
+  for j: 2..<16 { tab[j] = p256_jac_add_ct(tab[j - 1], q); }
+
+  acc := p256_jac_identity();
+  for round: 0..<64 {
+    nib_idx := 63 - round;
+    acc = p256_jac_dbl(acc); acc = p256_jac_dbl(acc);
+    acc = p256_jac_dbl(acc); acc = p256_jac_dbl(acc);
+    d := (k[nib_idx >> 4] >> cast(u32) ((nib_idx & 15) * 4)) & 15;
+    picked := tab[0];
+    for j: 1..<16 {
+      diff := d ^ cast(u64) j;
+      eq := ((diff | sub_wrap(0, diff)) >> 63) ^ 1;
+      picked = p256_jac_select(eq, tab[j], picked);
+    }
+    acc = p256_jac_add_ct(acc, picked);
+  }
+  return acc;
+}
+
+// Width-w NAF encoding of a 256-bit public scalar into zero-initialized digits[0..<257].
+p256_wnaf :: (k: [4] u64, width: u32, digits: [] s32) #effects(all) {
+  w_mask := (cast(u64) 1 << width) - 1;
+  w_half := cast(s32) (cast(u64) 1 << (width - 1));
+  w_full := cast(s32) (cast(u64) 1 << width);
+  words: [5] u64;
+  for i: 0..<4 { words[i] = k[i]; }
+  bit := 0;
+  while bit < 257 { // mutant: equivalent (words[4] <= 1 so bit 257 is always 0)
+    w_idx := bit >> 6;
+    b_off := cast(u32) (bit & 63);
+    if ((words[w_idx] >> b_off) & 1) == 0 {
+      bit += 1;
+      continue;
+    }
+    raw := (words[w_idx] >> b_off) & w_mask;
+    if b_off + width > 64 { // mutant: equivalent (at b_off + width == 64, shift by width clears all bits in w_mask)
+      raw |= (words[w_idx + 1] << (64 - b_off)) & w_mask;
+    }
+    d := cast(s32) raw;
+    if (d & w_half) != 0 {
+      d -= w_full;
+      cbit := bit + cast(int) width;
+      j := cbit >> 6;
+      carry: u64 = cast(u64) 1 << cast(u32) (cbit & 63);
+      while carry != 0 {
+        res := p256_adc(words[j], carry, 0);
+        words[j] = res.sum;
+        carry = res.carry;
+        j += 1;
+      }
+    }
+    digits[bit] = d;
+    bit += cast(int) width;
+  }
+}
+
+// Public Strauss wNAF simultaneous multiplication: [u1]G + [u2]Q (for ECDSA verify).
+// Uses width-7 precomputed P256_WNAF_WORDS for G and width-5 odd multiples for Q.
+p256_fast_double_mul :: (u1: [4] u64, u2: [4] u64, q: P256Jac) -> P256Jac #effects(all) {
+  w1: [257] s32;
+  w2: [257] s32;
+  p256_wnaf(u1, 7, w1[..]);
+  p256_wnaf(u2, 5, w2[..]);
+
+  q_tab: [8] P256Jac;
+  q_tab[0] = q;
+  q2 := p256_jac_dbl(q);
+  for i: 1..<8 { q_tab[i] = p256_jac_add_ct(q_tab[i - 1], q2); }
+
+  acc := p256_jac_identity();
+  for step: 0..<257 {
+    i := 256 - step;
+    acc = p256_jac_dbl(acc);
+    d1 := w1[i];
+    if d1 > 0 {
+      pt := p256_load_affine(P256_WNAF_WORDS[..], cast(int) ((d1 - 1) >> 1) * 8);
+      acc = p256_jac_add_affine_ct(acc, pt.x, pt.y, 0);
+    } else if d1 < 0 {
+      pt := p256_load_affine(P256_WNAF_WORDS[..], cast(int) (((-d1) - 1) >> 1) * 8);
+      acc = p256_jac_add_affine_ct(acc, pt.x, p256_fe_neg(pt.y), 0);
+    }
+    d2 := w2[i];
+    if d2 > 0 {
+      acc = p256_jac_add_ct(acc, q_tab[(d2 - 1) >> 1]);
+    } else if d2 < 0 {
+      acc = p256_jac_add_ct(acc, p256_jac_neg(q_tab[((-d2) - 1) >> 1]));
+    }
+  }
+  return acc;
+}
+
+// Convert Jacobian (X, Y, Z) to canonical big-endian affine x (32B) and y (32B); false if infinity.
+p256_jac_to_affine_bytes :: (p: P256Jac, out_xy64: [] u8) -> bool #effects(all) {
+  if out_xy64.count < 64 || p256_fe_is_zero(p.z) == 1 { return false; }
+  zi := p256_fe_inv(p.z);
+  zi2 := p256_fe_sqr(zi);
+  zi3 := p256_fe_mul(zi2, zi);
+  ax := p256_fe_from_mont(p256_fe_mul(p.x, zi2));
+  ay := p256_fe_from_mont(p256_fe_mul(p.y, zi3));
+  for i: 0..<4 {
+    _ = cb_store_be64(out_xy64, (3 - i) * 8, ax.l[i]);
+    _ = cb_store_be64(out_xy64, 32 + (3 - i) * 8, ay.l[i]);
+  }
+  return true;
+}
+
+// ---- checks
+#test "p256_fast 4x64 Montgomery field, inv/sqrt chains and Jacobian group law" {
+  // Field constants, to/from Montgomery, add/sub/neg/mul/inv/sqrt
+  one := P256Fe.{l = [4] u64.[1, 0, 0, 0]};
+  #assert p256_fe_equal(p256_fe_to_mont(one), P256_ONE_M) == 1;
+  #assert p256_fe_equal(p256_fe_from_mont(P256_ONE_M), one) == 1;
+  pm1 := P256Fe.{l = [4] u64.[P256_P0 - 1, P256_P1, 0, P256_P3]};
+  #assert p256_fe_is_zero(p256_fe_add(pm1, one)) == 1;
+  #assert p256_fe_equal(p256_fe_neg(one), pm1) == 1;
+  #assert p256_fe_equal(p256_fe_sub(P256Fe.{}, one), pm1) == 1;
+  #assert p256_fe_equal(p256_fe_sub(pm1, pm1), P256Fe.{}) == 1;
+  // Every limb affects p256_fe_is_zero and p256_fe_equal (both low bit and high bit)
+  for limb: 0..<4 {
+    v1: P256Fe; v1.l[limb] = 1;
+    vhi: P256Fe; vhi.l[limb] = cast(u64) 1 << 63;
+    #assert p256_fe_is_zero(v1) == 0 && p256_fe_is_zero(vhi) == 0;
+    #assert p256_fe_equal(v1, P256Fe.{}) == 0 && p256_fe_equal(vhi, P256Fe.{}) == 0;
+    #assert p256_fe_equal(v1, vhi) == 0 && p256_fe_equal(vhi, vhi) == 1;
+  }
+  // Multi-limb borrow/carry exercise
+  a := P256Fe.{l = [4] u64.[0x1122334455667788, 0x99aabbccddeeff00, 0xfedcba9876543210, 0x7777777777777777]};
+  b := P256Fe.{l = [4] u64.[0xfedcba9876543211, 0x8877665544332211, 0x1122334455667788, 0x8888888888888889]};
+  am := p256_fe_to_mont(a); bm := p256_fe_to_mont(b);
+  #assert p256_fe_equal(p256_fe_sub(p256_fe_add(am, bm), bm), am) == 1;
+  #assert p256_fe_equal(p256_fe_mul(am, p256_fe_inv(am)), P256_ONE_M) == 1;
+  #assert p256_fe_is_zero(p256_fe_inv(P256Fe.{})) == 1;
+  am2 := p256_fe_sqr(am);
+  rt := p256_fe_sqrt(am2);
+  #assert p256_fe_equal(p256_fe_sqr(rt), am2) == 1;
+
+  // Generator G on curve: y^2 == x^3 - 3x + b
+  g := P256Jac.{x = P256_GX_M, y = P256_GY_M, z = P256_ONE_M};
+  gx2 := p256_fe_sqr(P256_GX_M);
+  gx3 := p256_fe_mul(gx2, P256_GX_M);
+  gx_3 := p256_fe_add(p256_fe_dbl(P256_GX_M), P256_GX_M);
+  #assert p256_fe_equal(p256_fe_sqr(P256_GY_M), p256_fe_add(p256_fe_sub(gx3, gx_3), P256_B_M)) == 1;
+
+  // Exceptional cases of p256_jac_add_affine_ct and p256_jac_add_ct: O+G, G+O, G+G, G+(-G)
+  o := p256_jac_identity();
+  g2 := p256_jac_dbl(g);
+  #assert p256_fe_is_zero(p256_jac_add_affine_ct(g, P256_GX_M, p256_fe_neg(P256_GY_M), 0).z) == 1;
+  #assert p256_fe_is_zero(p256_jac_add_ct(g, p256_jac_neg(g)).z) == 1;
+  xy1: [64] u8; xy2: [64] u8; xy3: [64] u8;
+  #assert !p256_jac_to_affine_bytes(o, xy1[..]) && !p256_jac_to_affine_bytes(g, xy1[0..<63]);
+  #assert p256_jac_to_affine_bytes(g2, xy1[..]);
+  #assert p256_jac_to_affine_bytes(p256_jac_add_affine_ct(g, P256_GX_M, P256_GY_M, 0), xy2[..]);
+  #assert p256_jac_to_affine_bytes(p256_jac_add_ct(g, g), xy3[..]);
+  #assert cb_ct_equal(xy1[..], xy2[..]) == CB_MAX64 && cb_ct_equal(xy1[..], xy3[..]) == CB_MAX64;
+  #assert p256_jac_to_affine_bytes(p256_jac_add_ct(o, g), xy1[..]) && p256_jac_to_affine_bytes(p256_jac_add_ct(g, o), xy2[..]);
+  #assert cb_ct_equal(xy1[..], xy2[..]) == CB_MAX64;
+}
+
+#test "p256_fast comb, fixed-window and Strauss wNAF scalar multiplications" #steps 200000000 {
+  g := P256Jac.{x = P256_GX_M, y = P256_GY_M, z = P256_ONE_M};
+  xy1: [64] u8; xy2: [64] u8; xy3: [64] u8;
+  // Order n * G == O via comb, fixed-window, and Strauss wNAF
+  n_limbs := [4] u64.[0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000];
+  #assert p256_fe_is_zero(p256_fast_base_mul(n_limbs).z) == 1;
+  #assert p256_fe_is_zero(p256_fast_mul(n_limbs, g).z) == 1;
+  #assert p256_fe_is_zero(p256_fast_double_mul(n_limbs, [4] u64.[0, 0, 0, 0], g).z) == 1;
+  #assert p256_fe_is_zero(p256_fast_double_mul([4] u64.[0, 0, 0, 0], n_limbs, g).z) == 1;
+
+  // RFC 6979 A.2.5 public key x = c9afa9d8... gives published Ux, Uy via comb, fixed-window, and wNAF
+  k_rfc := [4] u64.[0x7b8a622b120f6721, 0x4e50c3db36e89b12, 0x6b5c215767b1d693, 0xc9afa9d845ba7516];
+  want_ux := [4] u64.[0xe669622e60f29fb6, 0xc049b8923b61fa6c, 0xc961eb74c6356d68, 0x60fed4ba255a9d31];
+  want_uy := [4] u64.[0x77a3c294d4462299, 0xf2f1b20c2d7e9f51, 0xa41ae9e95628bc64, 0x7903fe1008b8bc99];
+  want_xy: [64] u8;
+  for i: 0..<4 {
+    _ = cb_store_be64(want_xy[..], (3 - i) * 8, want_ux[i]);
+    _ = cb_store_be64(want_xy[..], 32 + (3 - i) * 8, want_uy[i]);
+  }
+  #assert p256_jac_to_affine_bytes(p256_fast_base_mul(k_rfc), xy1[..]) && cb_ct_equal(xy1[..], want_xy[..]) == CB_MAX64;
+  #assert p256_jac_to_affine_bytes(p256_fast_mul(k_rfc, g), xy2[..]) && cb_ct_equal(xy2[..], want_xy[..]) == CB_MAX64;
+  // Simultaneous multi-scalar: [k_rfc - 3]G + [3]G == [k_rfc]G
+  k_m3 := [4] u64.[k_rfc[0] - 3, k_rfc[1], k_rfc[2], k_rfc[3]];
+  #assert p256_jac_to_affine_bytes(p256_fast_double_mul(k_m3, [4] u64.[3, 0, 0, 0], g), xy3[..]) && cb_ct_equal(xy3[..], want_xy[..]) == CB_MAX64;
+  // Exercise negative wNAF digits & full-width carry on 2^256 - 1
+  all_f := [4] u64.[CB_MAX64, CB_MAX64, CB_MAX64, CB_MAX64];
+  #assert p256_jac_to_affine_bytes(p256_fast_base_mul(all_f), xy1[..]);
+  #assert p256_jac_to_affine_bytes(p256_fast_double_mul(all_f, [4] u64.[0, 0, 0, 0], g), xy2[..]);
+  #assert p256_jac_to_affine_bytes(p256_fast_double_mul([4] u64.[0, 0, 0, 0], all_f, g), xy3[..]);
+  #assert cb_ct_equal(xy1[..], xy2[..]) == CB_MAX64 && cb_ct_equal(xy1[..], xy3[..]) == CB_MAX64;
+}

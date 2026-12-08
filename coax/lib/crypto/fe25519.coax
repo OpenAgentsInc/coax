@@ -1,0 +1,399 @@
+// Field arithmetic modulo p = 2^255 - 19 in five little-endian 51-bit limbs
+// (shared by X25519 and Ed25519).
+//
+// Each limb holds 51 bits in canonical/reduced form ([0, 2^51)), with headroom
+// up to < 2^53 across lazy additions and subtractions before multiplication or
+// squaring. All operations are constant-time: carries use branchless masks and
+// conditional selection uses cb_mask.
+#load "bytes.coax";
+#authority;
+
+FE25519_M51 :: cast(u64) 0x7ffffffffffff;       // 2^51 - 1
+FE25519_P0  :: cast(u64) 0x7ffffffffffed;       // 2^51 - 19
+FE25519_4P0 :: cast(u64) 0x1fffffffffffb4;      // 4 * (2^51 - 19)
+FE25519_4PM :: cast(u64) 0x1ffffffffffffc;      // 4 * (2^51 - 1)
+
+Fe25519 :: struct { l: [5] u64; }
+
+fe25519_zero :: () -> Fe25519 #inline #effects(all) { return Fe25519.{}; }
+fe25519_one :: () -> Fe25519 #inline #effects(all) {
+  return Fe25519.{l = [5] u64.[1, 0, 0, 0, 0]};
+}
+
+fe25519_u128_mac :: (acc: CoaxU64Product, x: u64, y: u64) -> CoaxU64Product #inline #effects(all) {
+  p := mul_wide(x, y);
+  lo := add_wrap(acc.lo, p.lo);
+  carry := ((acc.lo & p.lo) | ((acc.lo | p.lo) & (lo ^ CB_MAX64))) >> 63;
+  return CoaxU64Product.{hi = acc.hi + p.hi + carry, lo = lo};
+}
+
+fe25519_u128_add_u64 :: (acc: CoaxU64Product, v: u64) -> CoaxU64Product #inline #effects(all) {
+  lo := add_wrap(acc.lo, v);
+  carry := ((acc.lo & v) | ((acc.lo | v) & (lo ^ CB_MAX64))) >> 63;
+  return CoaxU64Product.{hi = acc.hi + carry, lo = lo};
+}
+
+fe25519_shr51 :: (a: CoaxU64Product) -> u64 #inline #effects(all) {
+  return (a.lo >> 51) | (a.hi << 13);
+}
+
+fe25519_add :: (a: Fe25519, b: Fe25519) -> Fe25519 #inline #effects(all) {
+  return Fe25519.{l = [5] u64.[
+    a.l[0] + b.l[0], a.l[1] + b.l[1], a.l[2] + b.l[2], a.l[3] + b.l[3], a.l[4] + b.l[4]
+  ]};
+}
+
+// a - b mod p for b limbs < 4 * 2^51 (adds 4p so no limb underflows).
+fe25519_sub :: (a: Fe25519, b: Fe25519) -> Fe25519 #inline #effects(all) {
+  return Fe25519.{l = [5] u64.[
+    (a.l[0] + FE25519_4P0) - b.l[0],
+    (a.l[1] + FE25519_4PM) - b.l[1],
+    (a.l[2] + FE25519_4PM) - b.l[2],
+    (a.l[3] + FE25519_4PM) - b.l[3],
+    (a.l[4] + FE25519_4PM) - b.l[4]
+  ]};
+}
+
+// -a mod p for any valid Fe25519 (carries input and output so limbs are < 2^51).
+fe25519_neg :: (a: Fe25519) -> Fe25519 #inline #effects(all) {
+  r := fe25519_carry(a);
+  return fe25519_carry(fe25519_sub(fe25519_zero(), r));
+}
+
+// Constant-time select: bit == 1 picks a, bit == 0 picks b.
+fe25519_select :: (bit: u64, a: Fe25519, b: Fe25519) -> Fe25519 #inline #effects(all) {
+  m := cb_mask(bit);
+  return Fe25519.{l = [5] u64.[
+    b.l[0] ^ (m & (a.l[0] ^ b.l[0])),
+    b.l[1] ^ (m & (a.l[1] ^ b.l[1])),
+    b.l[2] ^ (m & (a.l[2] ^ b.l[2])),
+    b.l[3] ^ (m & (a.l[3] ^ b.l[3])),
+    b.l[4] ^ (m & (a.l[4] ^ b.l[4]))
+  ]};
+}
+
+// Carry-reduce limbs to [0, 2^51) with a small carry into l[1].
+fe25519_carry :: (a: Fe25519) -> Fe25519 #inline #effects(all) {
+  r0 := a.l[0]; r1 := a.l[1]; r2 := a.l[2]; r3 := a.l[3]; r4 := a.l[4];
+  r1 += r0 >> 51; r0 &= FE25519_M51;
+  r2 += r1 >> 51; r1 &= FE25519_M51;
+  r3 += r2 >> 51; r2 &= FE25519_M51;
+  r4 += r3 >> 51; r3 &= FE25519_M51;
+  r0 += (r4 >> 51) * 19; r4 &= FE25519_M51;
+  r1 += r0 >> 51; r0 &= FE25519_M51;
+  return Fe25519.{l = [5] u64.[r0, r1, r2, r3, r4]};
+}
+
+// a * b mod p (inputs with limbs < 2^53; output limbs < 2^51 except l[1] < 2^51 + 2^11).
+fe25519_mul :: (a: Fe25519, b: Fe25519) -> Fe25519 #inline #effects(all) {
+  a0 := a.l[0]; a1 := a.l[1]; a2 := a.l[2]; a3 := a.l[3]; a4 := a.l[4];
+  b0 := b.l[0]; b1 := b.l[1]; b2 := b.l[2]; b3 := b.l[3]; b4 := b.l[4];
+  b1_19 := b1 * 19; b2_19 := b2 * 19; b3_19 := b3 * 19; b4_19 := b4 * 19;
+
+  t0 := mul_wide(a0, b0);
+  t0 = fe25519_u128_mac(t0, a1, b4_19);
+  t0 = fe25519_u128_mac(t0, a2, b3_19);
+  t0 = fe25519_u128_mac(t0, a3, b2_19);
+  t0 = fe25519_u128_mac(t0, a4, b1_19);
+
+  t1 := mul_wide(a0, b1);
+  t1 = fe25519_u128_mac(t1, a1, b0);
+  t1 = fe25519_u128_mac(t1, a2, b4_19);
+  t1 = fe25519_u128_mac(t1, a3, b3_19);
+  t1 = fe25519_u128_mac(t1, a4, b2_19);
+
+  t2 := mul_wide(a0, b2);
+  t2 = fe25519_u128_mac(t2, a1, b1);
+  t2 = fe25519_u128_mac(t2, a2, b0);
+  t2 = fe25519_u128_mac(t2, a3, b4_19);
+  t2 = fe25519_u128_mac(t2, a4, b3_19);
+
+  t3 := mul_wide(a0, b3);
+  t3 = fe25519_u128_mac(t3, a1, b2);
+  t3 = fe25519_u128_mac(t3, a2, b1);
+  t3 = fe25519_u128_mac(t3, a3, b0);
+  t3 = fe25519_u128_mac(t3, a4, b4_19);
+
+  t4 := mul_wide(a0, b4);
+  t4 = fe25519_u128_mac(t4, a1, b3);
+  t4 = fe25519_u128_mac(t4, a2, b2);
+  t4 = fe25519_u128_mac(t4, a3, b1);
+  t4 = fe25519_u128_mac(t4, a4, b0);
+
+  r0 := t0.lo & FE25519_M51;
+  t1 = fe25519_u128_add_u64(t1, fe25519_shr51(t0));
+  r1 := t1.lo & FE25519_M51;
+  t2 = fe25519_u128_add_u64(t2, fe25519_shr51(t1));
+  r2 := t2.lo & FE25519_M51;
+  t3 = fe25519_u128_add_u64(t3, fe25519_shr51(t2));
+  r3 := t3.lo & FE25519_M51;
+  t4 = fe25519_u128_add_u64(t4, fe25519_shr51(t3));
+  r4 := t4.lo & FE25519_M51;
+  r0 += fe25519_shr51(t4) * 19;
+  r1 += r0 >> 51;
+  r0 &= FE25519_M51;
+  return Fe25519.{l = [5] u64.[r0, r1, r2, r3, r4]};
+}
+
+// a^2 mod p (15 wide multiplies vs 25 for general mul).
+fe25519_sqr :: (a: Fe25519) -> Fe25519 #inline #effects(all) {
+  a0 := a.l[0]; a1 := a.l[1]; a2 := a.l[2]; a3 := a.l[3]; a4 := a.l[4];
+  a0_2 := a0 * 2; a1_2 := a1 * 2;
+  a1_38 := a1 * 38; a2_38 := a2 * 38; a3_38 := a3 * 38; a3_19 := a3 * 19; a4_19 := a4 * 19;
+
+  t0 := mul_wide(a0, a0);
+  t0 = fe25519_u128_mac(t0, a1_38, a4);
+  t0 = fe25519_u128_mac(t0, a2_38, a3);
+
+  t1 := mul_wide(a0_2, a1);
+  t1 = fe25519_u128_mac(t1, a2_38, a4);
+  t1 = fe25519_u128_mac(t1, a3_19, a3);
+
+  t2 := mul_wide(a0_2, a2);
+  t2 = fe25519_u128_mac(t2, a1, a1);
+  t2 = fe25519_u128_mac(t2, a3_38, a4);
+
+  t3 := mul_wide(a0_2, a3);
+  t3 = fe25519_u128_mac(t3, a1_2, a2);
+  t3 = fe25519_u128_mac(t3, a4_19, a4);
+
+  t4 := mul_wide(a0_2, a4);
+  t4 = fe25519_u128_mac(t4, a1_2, a3);
+  t4 = fe25519_u128_mac(t4, a2, a2);
+
+  r0 := t0.lo & FE25519_M51;
+  t1 = fe25519_u128_add_u64(t1, fe25519_shr51(t0));
+  r1 := t1.lo & FE25519_M51;
+  t2 = fe25519_u128_add_u64(t2, fe25519_shr51(t1));
+  r2 := t2.lo & FE25519_M51;
+  t3 = fe25519_u128_add_u64(t3, fe25519_shr51(t2));
+  r3 := t3.lo & FE25519_M51;
+  t4 = fe25519_u128_add_u64(t4, fe25519_shr51(t3));
+  r4 := t4.lo & FE25519_M51;
+  r0 += fe25519_shr51(t4) * 19;
+  r1 += r0 >> 51;
+  r0 &= FE25519_M51;
+  return Fe25519.{l = [5] u64.[r0, r1, r2, r3, r4]};
+}
+
+// Multiply by small constant k <= 121666 (used for X25519 a24 = 121665).
+fe25519_mul_small :: (a: Fe25519, k: u64) -> Fe25519 #inline #effects(all) {
+  t0 := mul_wide(a.l[0], k);
+  t1 := mul_wide(a.l[1], k);
+  t2 := mul_wide(a.l[2], k);
+  t3 := mul_wide(a.l[3], k);
+  t4 := mul_wide(a.l[4], k);
+  r0 := t0.lo & FE25519_M51;
+  t1 = fe25519_u128_add_u64(t1, fe25519_shr51(t0));
+  r1 := t1.lo & FE25519_M51;
+  t2 = fe25519_u128_add_u64(t2, fe25519_shr51(t1));
+  r2 := t2.lo & FE25519_M51;
+  t3 = fe25519_u128_add_u64(t3, fe25519_shr51(t2));
+  r3 := t3.lo & FE25519_M51;
+  t4 = fe25519_u128_add_u64(t4, fe25519_shr51(t3));
+  r4 := t4.lo & FE25519_M51;
+  r0 += fe25519_shr51(t4) * 19;
+  r1 += r0 >> 51;
+  r0 &= FE25519_M51;
+  return Fe25519.{l = [5] u64.[r0, r1, r2, r3, r4]};
+}
+
+fe25519_sqr_n :: (a: Fe25519, count: int) -> Fe25519 #effects(all) {
+  r := a;
+  for i: 0..<count { r = fe25519_sqr(r); }
+  return r;
+}
+
+// Compute z^(2^250 - 1) and z^11 shared by fe25519_inv and fe25519_pow22523.
+Fe25519Chain :: struct { t250: Fe25519; t11: Fe25519; }
+
+fe25519_pow_chain :: (z: Fe25519) -> Fe25519Chain #effects(all) {
+  z2 := fe25519_sqr(z);
+  z9 := fe25519_mul(fe25519_sqr(fe25519_sqr(z2)), z);
+  z11 := fe25519_mul(z9, z2);
+  t0 := fe25519_mul(fe25519_sqr(z11), z9);              // 2^5 - 1
+  t1 := fe25519_mul(fe25519_sqr_n(t0, 5), t0);          // 2^10 - 1
+  t2 := fe25519_mul(fe25519_sqr_n(t1, 10), t1);         // 2^20 - 1
+  t3 := fe25519_mul(fe25519_sqr_n(t2, 20), t2);         // 2^40 - 1
+  t2 = fe25519_mul(fe25519_sqr_n(t3, 10), t1);          // 2^50 - 1
+  t3 = fe25519_mul(fe25519_sqr_n(t2, 50), t2);          // 2^100 - 1
+  t4 := fe25519_mul(fe25519_sqr_n(t3, 100), t3);        // 2^200 - 1
+  t5 := fe25519_mul(fe25519_sqr_n(t4, 50), t2);         // 2^250 - 1
+  return Fe25519Chain.{t250 = t5, t11 = z11};
+}
+
+// z^(p - 2) = z^(2^255 - 21) mod p (254 squarings, 11 multiplications; 0 -> 0).
+fe25519_inv :: (z: Fe25519) -> Fe25519 #effects(all) {
+  c := fe25519_pow_chain(z);
+  return fe25519_mul(fe25519_sqr_n(c.t250, 5), c.t11);
+}
+
+// z^((p - 5) / 8) = z^(2^252 - 3) mod p (used for Ed25519 square root).
+fe25519_pow22523 :: (z: Fe25519) -> Fe25519 #effects(all) {
+  c := fe25519_pow_chain(z);
+  return fe25519_mul(fe25519_sqr_n(c.t250, 2), z);
+}
+
+// Reduce fully to canonical [0, p - 1] in constant time.
+fe25519_reduce :: (a: Fe25519) -> Fe25519 #effects(all) {
+  r := fe25519_carry(fe25519_carry(a));
+  // Subtract p = [FE25519_P0, M51, M51, M51, M51] via adding 19 and testing carry past bit 255.
+  t0 := r.l[0] + 19;
+  c := t0 >> 51; t0 &= FE25519_M51;
+  t1 := r.l[1] + c; c = t1 >> 51; t1 &= FE25519_M51;
+  t2 := r.l[2] + c; c = t2 >> 51; t2 &= FE25519_M51;
+  t3 := r.l[3] + c; c = t3 >> 51; t3 &= FE25519_M51;
+  t4 := r.l[4] + c; c = t4 >> 51; t4 &= FE25519_M51;
+  return fe25519_select(c, Fe25519.{l = [5] u64.[t0, t1, t2, t3, t4]}, r);
+}
+
+// Load 32 little-endian bytes, masking off bit 255 (RFC 7748 / RFC 8032).
+fe25519_load_le :: (b: [] u8) -> Fe25519 #effects(all) {
+  #assert b.count == 32;
+  w0 := cb_load_le64(b, 0).value;
+  w1 := cb_load_le64(b, 8).value;
+  w2 := cb_load_le64(b, 16).value;
+  w3 := cb_load_le64(b, 24).value;
+  l0 := w0 & FE25519_M51;
+  l1 := ((w0 >> 51) | (w1 << 13)) & FE25519_M51;
+  l2 := ((w1 >> 38) | (w2 << 26)) & FE25519_M51;
+  l3 := ((w2 >> 25) | (w3 << 39)) & FE25519_M51;
+  l4 := (w3 >> 12) & FE25519_M51;
+  return Fe25519.{l = [5] u64.[l0, l1, l2, l3, l4]};
+}
+
+// True when 32 little-endian bytes (with bit 255 masked) represent a value strictly below p.
+fe25519_is_canonical_le :: (b: [] u8) -> bool #effects(all) {
+  #assert b.count == 32;
+  f := fe25519_load_le(b);
+  all_high := (f.l[1] & f.l[2] & f.l[3] & f.l[4]) == FE25519_M51;
+  return !(all_high && f.l[0] >= FE25519_P0);
+}
+
+// Store canonical 32 little-endian bytes into out[0..<32].
+fe25519_store_le :: (a: Fe25519, out: [] u8) #effects(all) {
+  #assert out.count >= 32;
+  r := fe25519_reduce(a);
+  w0 := r.l[0] | (r.l[1] << 51);
+  w1 := (r.l[1] >> 13) | (r.l[2] << 38);
+  w2 := (r.l[2] >> 26) | (r.l[3] << 25);
+  w3 := (r.l[3] >> 39) | (r.l[4] << 12);
+  _ = cb_store_le64(out, 0, w0);
+  _ = cb_store_le64(out, 8, w1);
+  _ = cb_store_le64(out, 16, w2);
+  _ = cb_store_le64(out, 24, w3);
+}
+
+// 1 when a == b mod p, 0 otherwise (constant time).
+fe25519_equal :: (a: Fe25519, b: Fe25519) -> u64 #effects(all) {
+  ra := fe25519_reduce(a);
+  rb := fe25519_reduce(b);
+  diff := (ra.l[0] ^ rb.l[0]) | (ra.l[1] ^ rb.l[1]) | (ra.l[2] ^ rb.l[2]) | (ra.l[3] ^ rb.l[3]) | (ra.l[4] ^ rb.l[4]);
+  nz := (diff | sub_wrap(0, diff)) >> 63;
+  return nz ^ 1;
+}
+
+// 1 when a == 0 mod p, 0 otherwise (constant time).
+fe25519_is_zero :: (a: Fe25519) -> u64 #effects(all) {
+  return fe25519_equal(a, fe25519_zero());
+}
+
+// ---- checks
+#test "fe25519 field arithmetic, canonical boundaries, mul/sqr/small, inv and pow22523" {
+  // 0, 1, p-1, p, 2^255-1 canonicalization and load/store round-trip
+  p_bytes: [32] u8;
+  for i: 0..<31 { p_bytes[i] = 0xff; }
+  p_bytes[0] = 0xed; p_bytes[31] = 0x7f;
+  #assert !fe25519_is_canonical_le(p_bytes[..]);
+  p_fe := fe25519_load_le(p_bytes[..]);
+  #assert fe25519_is_zero(p_fe) == 1;
+
+  pm1_bytes := p_bytes; pm1_bytes[0] = 0xec;
+  #assert fe25519_is_canonical_le(pm1_bytes[..]);
+  pm1 := fe25519_load_le(pm1_bytes[..]);
+  #assert fe25519_is_zero(pm1) == 0;
+  #assert fe25519_equal(fe25519_add(pm1, fe25519_one()), fe25519_zero()) == 1;
+  #assert fe25519_equal(fe25519_neg(fe25519_one()), pm1) == 1;
+  #assert fe25519_equal(fe25519_sub(fe25519_zero(), fe25519_one()), pm1) == 1;
+
+  // Test canonical check across each limb (l1..l4 < M51 must be canonical even when l0 >= P0)
+  for limb_bit: 1..<5 {
+    b := p_bytes;
+    b[limb_bit * 6] &= 0xfe;
+    #assert fe25519_is_canonical_le(b[..]);
+  }
+  max255: [32] u8; for i: 0..<32 { max255[i] = 0xff; }
+  #assert !fe25519_is_canonical_le(max255[..]);
+  #assert fe25519_equal(fe25519_load_le(max255[..]), Fe25519.{l = [5] u64.[18, 0, 0, 0, 0]}) == 1;
+
+  // Store round-trip on multi-limb value with bits across all 64-bit word boundaries
+  v_in: [32] u8; v_out: [32] u8;
+  for i: 0..<32 { v_in[i] = cast(u8) ((i * 37 + 13) & 0xff); }
+  v_in[31] &= 0x7f;
+  v_fe := fe25519_load_le(v_in[..]);
+  fe25519_store_le(v_fe, v_out[..]);
+  #assert cb_ct_equal(v_in[..], v_out[..]) == CB_MAX64;
+
+  // mul, sqr, mul_small, select, and equality on every limb
+  v2_mul := fe25519_mul(v_fe, v_fe);
+  v2_sqr := fe25519_sqr(v_fe);
+  #assert fe25519_equal(v2_mul, v2_sqr) == 1;
+
+  // Large limbs near 2^52 (after add/sub) to exercise 128-bit carries in mul, sqr and mul_small
+  w_in: [32] u8; for i: 0..<32 { w_in[i] = cast(u8) ((i * 73 + 91) & 0xff); } w_in[31] &= 0x7f;
+  w_fe := fe25519_load_le(w_in[..]);
+  sum_vw := fe25519_add(v_fe, w_fe);
+  #assert fe25519_equal(fe25519_sub(sum_vw, w_fe), v_fe) == 1;
+  #assert fe25519_equal(fe25519_sub(sum_vw, v_fe), w_fe) == 1;
+  #assert fe25519_equal(fe25519_select(0, v_fe, w_fe), w_fe) == 1;
+  #assert fe25519_equal(fe25519_select(1, v_fe, w_fe), v_fe) == 1;
+
+  // Carry wrap from l[4] -> l[0] >= 2^51 -> l[1] in fe25519_carry and fe25519_mul_small
+  wrap_fe := Fe25519.{l = [5] u64.[FE25519_M51, 0, 0, 0, FE25519_M51 * 2]};
+  carried := fe25519_carry(wrap_fe);
+  #assert carried.l[0] == 18 && carried.l[1] == 1;
+  sm_wrap := fe25519_mul_small(Fe25519.{l = [5] u64.[FE25519_M51, 0, 0, 0, FE25519_M51]}, 121665);
+  #assert sm_wrap.l[0] <= FE25519_M51 && fe25519_equal(sm_wrap, fe25519_mul(Fe25519.{l = [5] u64.[FE25519_M51, 0, 0, 0, FE25519_M51]}, Fe25519.{l = [5] u64.[121665, 0, 0, 0, 0]})) == 1;
+
+  // fe25519_reduce carry termination at each limb 1..4 (p - 2^(51*k) must NOT wrap to 0)
+  for k: 1..<5 {
+    almost_p := Fe25519.{l = [5] u64.[FE25519_P0, FE25519_M51, FE25519_M51, FE25519_M51, FE25519_M51]};
+    almost_p.l[k] -= 1;
+    red := fe25519_reduce(almost_p);
+    #assert red.l[0] == FE25519_P0 && red.l[k] == FE25519_M51 - 1;
+  }
+
+  big_a := fe25519_add(pm1, pm1);
+  big_b := fe25519_sub(pm1, v_fe);
+  #assert fe25519_equal(fe25519_mul(big_a, big_b), fe25519_mul(fe25519_reduce(big_a), fe25519_reduce(big_b))) == 1;
+  #assert fe25519_equal(fe25519_sqr(big_a), fe25519_mul(big_a, big_a)) == 1;
+  #assert fe25519_equal(fe25519_mul_small(v_fe, 121665), fe25519_mul(v_fe, Fe25519.{l = [5] u64.[121665, 0, 0, 0, 0]})) == 1;
+  #assert fe25519_equal(fe25519_mul_small(big_a, 121665), fe25519_mul(big_a, Fe25519.{l = [5] u64.[121665, 0, 0, 0, 0]})) == 1;
+
+  // Constant-time select on every limb
+  s0 := fe25519_select(0, v_fe, pm1);
+  s1 := fe25519_select(1, v_fe, pm1);
+  #assert fe25519_equal(s0, pm1) == 1 && fe25519_equal(s1, v_fe) == 1;
+  for limb: 0..<5 {
+    diff_fe := v_fe;
+    diff_fe.l[limb] ^= 1;
+    #assert fe25519_equal(v_fe, diff_fe) == 0;
+  }
+
+  // Fermat inverse: v * v^-1 == 1, 0^-1 == 0
+  v_inv := fe25519_inv(v_fe);
+  #assert fe25519_equal(fe25519_mul(v_fe, v_inv), fe25519_one()) == 1;
+  #assert fe25519_is_zero(fe25519_inv(fe25519_zero())) == 1;
+
+  // pow22523: for square w = v^2, (w^((p-5)/8))^8 * w^4 == w^((p-1)/2) ... and (w^((p-5)/8) * w)^2 == +-w
+  // Specifically, for x = 2: 2^((p-1)/4) = sqrt(-1) mod p, so (2^((p-5)/8))^2 * 2 == +-sqrt(-1).
+  two := Fe25519.{l = [5] u64.[2, 0, 0, 0, 0]};
+  r2 := fe25519_pow22523(two);
+  sq := fe25519_mul(fe25519_sqr(r2), two);
+  #assert fe25519_equal(fe25519_sqr(sq), pm1) == 1;
+  // And for u = v^2 (a square), x = u * (u^((p-5)/8))? No: u^((p+3)/8) = u * u^((p-5)/8) satisfies x^2 == +-u.
+  u := fe25519_sqr(v_fe);
+  x := fe25519_mul(u, fe25519_pow22523(u));
+  x2 := fe25519_sqr(x);
+  #assert fe25519_equal(x2, u) == 1 || fe25519_equal(x2, fe25519_neg(u)) == 1;
+}

@@ -250,7 +250,7 @@ p256_verify :: (hash: [] u8, public_key: [] u8, signature: [] u8, low_s: bool) -
   if !rs.ok || (low_s && pe_high(rs.s)) { return false; }
   z := p2_reduce_bytes(hash, P2_N);                                   // a hash at least n is reduced
   w := p2_from(p2_inverse(p2_to(rs.s, P2_N), P2_N), P2_N);            // s is nonzero, so w exists
-  sum := p2_add_point(p2_base_mul(p2_mul_mod(z, w, P2_N)), p2_mul(p2_mul_mod(rs.r, w, P2_N), key.point));
+  sum := p2_double_mul(p2_mul_mod(z, w, P2_N), p2_mul_mod(rs.r, w, P2_N), key.point);
   xy: [64] u8;
   if !p2_affine(sum, xy[..]) { return false; }                        // R is the identity
   return p2_equal(p2_reduce_bytes(xy[0..<32], P2_N), rs.r) == 1;     // x(R) mod n = r
@@ -365,4 +365,39 @@ pe_sign_k :: (d: P2Num, nonce: P2Nonce, hash: [] u8, out: [] u8) -> bool #effect
   if valid != 1 || !finite { return false; }                             // the one fact the signer reveals
   #assert p2_store(r, out[0..<32]) && p2_store(s, out[32..<64]);
   return true;
+}
+
+// ECDH on P-256 (SEC 1 / SP 800-56A): validates secret in [1, n-1] and peer SEC 1 key
+// (33 or 65 bytes on the curve), computes shared secret x([secret] * peer) in constant time.
+p256_ecdh :: (secret: [] u8, peer_public: [] u8, out_shared32: [] u8) -> bool #export_c #effects(all) {
+  if secret.count != 32 || out_shared32.count < 32 { return false; }
+  d := p2_load(secret, P2_N);
+  if pe_valid_scalar(d.value) != 1 { return false; }
+  peer := p2_decode(peer_public);
+  if !peer.ok { return false; }
+  xy: [64] u8;
+  defer { secure_zero(xy[..]); #assert crypto_zeroed(xy[..]); } // mutant: equivalent (erases dead stack-local shared point)
+  if !p256_jac_to_affine_bytes(p256_fast_mul(p2_to_fe(d.value).l, p2_point_to_jac(peer.point)), xy[..]) {
+    return false; // mutant: equivalent (prime-order P-256 group: [d]*Q != O for valid d in [1,n-1] and on-curve Q)
+  }
+  for i: 0..<32 { out_shared32[i] = xy[i]; }
+  return true;
+}
+
+#test "Wycheproof P-256 ECDH (tcId 130), symmetry and invalid key refusals" #steps 200000000 {
+  sk: [32] u8; pub: [65] u8; ss: [32] u8; want: [32] u8;
+  _ = pe_unhex("0612465c89a023ab17855b0a6bcebfd3febb53aef84138647b5352e02c10c346", sk[..]);
+  _ = pe_unhex("0462d5bd3372af75fe85a040715d0f502428e07046868b0bfdfa61d731afe44f26ac333a93a9e70a81cd5a95b5bf8d13990eb741c8c38872b4a07d275a014e30cf", pub[..]);
+  _ = pe_unhex("53020d908b0219328b658b525f26780e3ae12bcd952bb25a93bc0895e1714285", want[..]);
+  #assert p256_ecdh(sk[..], pub[..], ss[..]) && cb_ct_equal(ss[..], want[..]) == CB_MAX64;
+  // Compressed peer public key gives identical shared secret
+  pub_c: [33] u8;
+  #assert p2_encode_compressed(p2_decode(pub[..]).point, pub_c[..]);
+  #assert p256_ecdh(sk[..], pub_c[..], ss[..]) && cb_ct_equal(ss[..], want[..]) == CB_MAX64;
+  // Refusals: wrong lengths, secret 0 or n, off-curve peer key
+  zero: [32] u8; n_bytes: [32] u8; #assert p2_store(P2_N.m, n_bytes[..]);
+  #assert !p256_ecdh(sk[0..<31], pub[..], ss[..]) && !p256_ecdh(sk[..], pub[..], ss[0..<31]);
+  #assert !p256_ecdh(zero[..], pub[..], ss[..]) && !p256_ecdh(n_bytes[..], pub[..], ss[..]);
+  bad_pub := pub; bad_pub[64] ^= 1;
+  #assert !p256_ecdh(sk[..], bad_pub[..], ss[..]);
 }

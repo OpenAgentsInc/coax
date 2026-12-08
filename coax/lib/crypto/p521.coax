@@ -1,0 +1,743 @@
+// NIST P-521 (secp521r1, FIPS 186-4 D.1.2.5, SEC 2 2.6.1):
+// 9x64-bit Mersenne field arithmetic mod p = 2^521 - 1 (zero Montgomery
+// overhead for coordinates), 9x64-bit CIOS Montgomery scalar arithmetic mod n,
+// a = -3 Jacobian doubling and complete constant-time addition, 7-block x 16
+// comb table (p521_table.coax), width-7/5 Strauss wNAF verification, RFC 6979
+// deterministic ECDSA (SHA-512) and ECDH.
+#load "bytes.coax";
+#load "sha512.coax";
+#load "cbor.coax";
+#load "p521_table.coax";
+#authority;
+
+P521Num :: struct { l: [9] u64; }
+P521Add :: struct { sum: u64; carry: u64; }
+P521Load :: struct { value: P521Num; ok: bool; }
+P521Jac :: struct { x: P521Num; y: P521Num; z: P521Num; }
+P521Decode :: struct { point: P521Jac; ok: bool; }
+
+P521_M9 :: cast(u64) 0x1ff;
+P521_ONE :: P521Num.{l = [9] u64.[1, 0, 0, 0, 0, 0, 0, 0, 0]};
+P521_B   :: P521Num.{l = [9] u64.[0xef451fd46b503f00, 0x3573df883d2c34f1, 0x1652c0bd3bb1bf07, 0x56193951ec7e937b, 0xb8b489918ef109e1, 0xa2da725b99b315f3, 0x929a21a0b68540ee, 0x953eb9618e1c9a1f, 0x51]};
+P521_GX  :: P521Num.{l = [9] u64.[0xf97e7e31c2e5bd66, 0x3348b3c1856a429b, 0xfe1dc127a2ffa8de, 0xa14b5e77efe75928, 0xf828af606b4d3dba, 0x9c648139053fb521, 0x9e3ecb662395b442, 0x858e06b70404e9cd, 0xc6]};
+P521_GY  :: P521Num.{l = [9] u64.[0x88be94769fd16650, 0x353c7086a272c240, 0xc550b9013fad0761, 0x97ee72995ef42640, 0x17afbd17273e662c, 0x98f54449579b4468, 0x5c8a5fb42c7d1bd9, 0x39296a789a3bc004, 0x118]};
+
+P521_N       :: P521Num.{l = [9] u64.[0xbb6fb71e91386409, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b, 0xfffffffffffffffa, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x1ff]};
+P521_N_N0    :: cast(u64) 0x1d2f5ccd79a995c7;
+P521_N_ONE_M :: P521Num.{l = [9] u64.[0xfb80000000000000, 0x28a2482470b763cd, 0x17e2251b23bb31dc, 0xca4019ff5b847b2d, 0x2d73cbc3e206834, 0x0, 0x0, 0x0, 0x0]};
+P521_N_R2_M  :: P521Num.{l = [9] u64.[0x137cd04dcf15dd04, 0xf707badce5547ea3, 0x12a78d38794573ff, 0xd3721ef557f75e06, 0xdd6e23d82e49c7db, 0xcff3d142b7756e3e, 0x5bcc6d61a8e567bc, 0x2d8e03d1492d0d45, 0x3d]};
+P521_HALF_N  :: P521Num.{l = [9] u64.[0x5db7db8f489c3204, 0x1ddae4dc44ce23d7, 0xbfe600a47b84d2e8, 0x28c343c1df97cb35, 0xfffffffffffffffd, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xff]};
+P521_N_M2    :: P521Num.{l = [9] u64.[0xbb6fb71e91386407, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b, 0xfffffffffffffffa, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x1ff]};
+P521_P       :: P521Num.{l = [9] u64.[CB_MAX64, CB_MAX64, CB_MAX64, CB_MAX64, CB_MAX64, CB_MAX64, CB_MAX64, CB_MAX64, P521_M9]};
+
+// ---- 9x64-bit helpers
+p521_adc :: (a: u64, b: u64, cin: u64) -> P521Add #inline #effects(all) {
+  s1 := add_wrap(a, b);
+  c1 := ((a & b) | ((a | b) & (s1 ^ CB_MAX64))) >> 63;
+  s2 := add_wrap(s1, cin);
+  c2 := (s1 & (s2 ^ CB_MAX64)) >> 63;
+  return P521Add.{sum = s2, carry = c1 + c2};
+}
+
+p521_sbb :: (a: u64, b: u64, bin: u64) -> P521Add #inline #effects(all) {
+  d1 := sub_wrap(a, b);
+  na := a ^ CB_MAX64;
+  b1 := ((na & b) | ((na | b) & d1)) >> 63;
+  d2 := sub_wrap(d1, bin);
+  b2 := ((d1 ^ CB_MAX64) & d2) >> 63;
+  return P521Add.{sum = d2, carry = b1 + b2};
+}
+
+p521_select :: (bit: u64, a: P521Num, b: P521Num) -> P521Num #inline #effects(all) {
+  m := cb_mask(bit);
+  r: P521Num;
+  for i: 0..<9 { r.l[i] = b.l[i] ^ (m & (a.l[i] ^ b.l[i])); }
+  return r;
+}
+
+p521_is_zero :: (a: P521Num) -> u64 #inline #effects(all) {
+  d: u64 = 0;
+  for i: 0..<9 { d |= a.l[i]; }
+  return ((d | sub_wrap(0, d)) >> 63) ^ 1;
+}
+
+p521_equal :: (a: P521Num, b: P521Num) -> u64 #inline #effects(all) {
+  d: u64 = 0;
+  for i: 0..<9 { d |= a.l[i] ^ b.l[i]; }
+  return ((d | sub_wrap(0, d)) >> 63) ^ 1;
+}
+
+p521_less :: (a: P521Num, m: P521Num) -> u64 #effects(all) {
+  borrow: u64 = 0;
+  for i: 0..<9 { borrow = p521_sbb(a.l[i], m.l[i], borrow).carry; }
+  return borrow;
+}
+
+// ---- Mersenne field arithmetic mod p = 2^521 - 1
+// Map exact p (all 521 bits set) to 0 in constant time; expects l[8] <= 0x1ff.
+p521_canon_p :: (a: P521Num) -> P521Num #inline #effects(all) {
+  all_lo := a.l[0] & a.l[1] & a.l[2] & a.l[3] & a.l[4] & a.l[5] & a.l[6] & a.l[7];
+  diff := (all_lo ^ CB_MAX64) | (a.l[8] ^ P521_M9);
+  is_p := ((diff | sub_wrap(0, diff)) >> 63) ^ 1;
+  return p521_select(is_p, P521Num.{}, a);
+}
+
+// Fold carry bits above bit 521 (in a.l[8] >> 9) back into limb 0 and canonicalize mod 2^521 - 1.
+p521_fold :: (a: P521Num) -> P521Num #inline #effects(all) {
+  r := a;
+  c := r.l[8] >> 9;
+  r.l[8] &= P521_M9;
+  for i: 0..<9 {
+    res := p521_adc(r.l[i], c, 0);
+    r.l[i] = res.sum;
+    c = res.carry;
+  }
+  return p521_canon_p(r);
+}
+
+p521_fadd :: (a: P521Num, b: P521Num) -> P521Num #inline #effects(all) {
+  r: P521Num;
+  c: u64 = 0;
+  for i: 0..<9 {
+    res := p521_adc(a.l[i], b.l[i], c);
+    r.l[i] = res.sum;
+    c = res.carry;
+  }
+  return p521_fold(r);
+}
+
+p521_fdbl :: (a: P521Num) -> P521Num #inline #effects(all) {
+  return p521_fadd(a, a);
+}
+
+// -a mod (2^521 - 1) is bitwise NOT of the 521 bits (and ~0 == p == 0)!
+p521_fneg :: (a: P521Num) -> P521Num #inline #effects(all) {
+  r: P521Num;
+  for i: 0..<8 { r.l[i] = a.l[i] ^ CB_MAX64; } // mutant: equivalent (r.l[8] is overwritten on the next line)
+  r.l[8] = a.l[8] ^ P521_M9;
+  return p521_canon_p(r);
+}
+
+p521_fsub :: (a: P521Num, b: P521Num) -> P521Num #inline #effects(all) {
+  return p521_fadd(a, p521_fneg(b));
+}
+
+// Fast Mersenne multiplication mod 2^521 - 1: 9x9 schoolbook + single 521-bit fold.
+p521_fmul :: (a: P521Num, b: P521Num) -> P521Num #effects(all) {
+  prod: [18] u64;
+  for i: 0..<9 {
+    ai := a.l[i];
+    hi: u64 = 0;
+    for j: 0..<9 {
+      p := mul_wide(ai, b.l[j]);
+      s1 := p521_adc(prod[i + j], p.lo, 0);
+      s2 := p521_adc(s1.sum, hi, 0);
+      prod[i + j] = s2.sum;
+      hi = p.hi + s1.carry + s2.carry;
+    }
+    prod[i + 9] = hi;
+  }
+  // Split at bit 521: lo = prod mod 2^521, hi = prod >> 521
+  r: P521Num;
+  c: u64 = 0;
+  for k: 0..<8 {
+    hk := (prod[8 + k] >> 9) | (prod[9 + k] << 55);
+    res := p521_adc(prod[k], hk, c);
+    r.l[k] = res.sum;
+    c = res.carry;
+  }
+  r.l[8] = (prod[8] & P521_M9) + (prod[16] >> 9) + c;
+  return p521_fold(r);
+}
+
+p521_fsqr :: (a: P521Num) -> P521Num #inline #effects(all) { return p521_fmul(a, a); }
+p521_fsqr_n :: (a: P521Num, count: int) -> P521Num #effects(all) {
+  r := a;
+  for i: 0..<count { r = p521_fsqr(r); }
+  return r;
+}
+
+// Optimal Fermat inversion mod 2^521 - 1: a^(2^521 - 3) = a^((2^519 - 1)*4 + 1) (520S + 13M).
+p521_finv :: (a: P521Num) -> P521Num #effects(all) {
+  e2 := p521_fmul(p521_fsqr(a), a);
+  e4 := p521_fmul(p521_fsqr_n(e2, 2), e2);
+  e8 := p521_fmul(p521_fsqr_n(e4, 4), e4);
+  e16 := p521_fmul(p521_fsqr_n(e8, 8), e8);
+  e32 := p521_fmul(p521_fsqr_n(e16, 16), e16);
+  e64 := p521_fmul(p521_fsqr_n(e32, 32), e32);
+  e128 := p521_fmul(p521_fsqr_n(e64, 64), e64);
+  e256 := p521_fmul(p521_fsqr_n(e128, 128), e128);
+  // 519 = 256 + 128 + 64 + 32 + 32 + 4 + 2 + 1
+  r := p521_fmul(p521_fsqr_n(e256, 128), e128);
+  r = p521_fmul(p521_fsqr_n(r, 64), e64);
+  r = p521_fmul(p521_fsqr_n(r, 32), e32);
+  r = p521_fmul(p521_fsqr_n(r, 32), e32);
+  r = p521_fmul(p521_fsqr_n(r, 4), e4);
+  r = p521_fmul(p521_fsqr_n(r, 2), e2);
+  r = p521_fmul(p521_fsqr(r), a);
+  return p521_fmul(p521_fsqr_n(r, 2), a);
+}
+
+// ---- Scalar arithmetic mod n521 (9x64-bit CIOS Montgomery, R = 2^576)
+p521_n_reduce10 :: (t: [] u64, hi: u64) -> P521Num #effects(all) {
+  d: P521Num;
+  borrow: u64 = 0;
+  for i: 0..<9 {
+    res := p521_sbb(t[i], P521_N.l[i], borrow);
+    d.l[i] = res.sum;
+    borrow = res.carry;
+  }
+  keep := p521_sbb(hi, 0, borrow).carry;
+  orig: P521Num;
+  for i: 0..<9 { orig.l[i] = t[i]; }
+  return p521_select(keep, orig, d);
+}
+
+p521_n_add :: (a: P521Num, b: P521Num) -> P521Num #effects(all) {
+  s: [9] u64; c: u64 = 0;
+  for i: 0..<9 {
+    res := p521_adc(a.l[i], b.l[i], c);
+    s[i] = res.sum; c = res.carry;
+  }
+  return p521_n_reduce10(s[..], c);
+}
+
+p521_n_mont :: (a: P521Num, b: P521Num) -> P521Num #effects(all) {
+  t: [10] u64;
+  for i: 0..<9 {
+    ai := a.l[i];
+    hi: u64 = 0;
+    for j: 0..<9 {
+      p := mul_wide(ai, b.l[j]);
+      s1 := p521_adc(t[j], p.lo, 0);
+      s2 := p521_adc(s1.sum, hi, 0);
+      t[j] = s2.sum;
+      hi = p.hi + s1.carry + s2.carry;
+    }
+    s9 := p521_adc(t[9], hi, 0);
+    t[9] = s9.sum;
+
+    mf := mul_wrap(t[0], P521_N_N0);
+    p0 := mul_wide(mf, P521_N.l[0]);
+    c0 := (t[0] | sub_wrap(0, t[0])) >> 63;
+    hi = p0.hi + c0;
+    for j: 1..<9 {
+      pm := mul_wide(mf, P521_N.l[j]);
+      r1 := p521_adc(t[j], pm.lo, 0);
+      r2 := p521_adc(r1.sum, hi, 0);
+      t[j - 1] = r2.sum;
+      hi = pm.hi + r1.carry + r2.carry;
+    }
+    r9 := p521_adc(t[9], hi, 0);
+    t[8] = r9.sum;
+    t[9] = 0; // n521 < 2^521 << 2^576 so t[9] never carries past 2^576
+  }
+  return p521_n_reduce10(t[..], t[9]);
+}
+
+p521_n_mul :: (a: P521Num, b: P521Num) -> P521Num #effects(all) {
+  return p521_n_mont(p521_n_mont(a, P521_N_R2_M), b);
+}
+
+p521_n_inv :: (a: P521Num) -> P521Num #effects(all) {
+  am := p521_n_mont(a, P521_N_R2_M);
+  tab: [16] P521Num;
+  tab[1] = am;
+  for j: 2..<16 { tab[j] = p521_n_mont(tab[j - 1], am); }
+  acc := P521_N_ONE_M;
+  for round: 0..<131 {
+    nib := 130 - round;
+    acc = p521_n_mont(acc, acc); acc = p521_n_mont(acc, acc);
+    acc = p521_n_mont(acc, acc); acc = p521_n_mont(acc, acc);
+    d := cast(int) ((P521_N_M2.l[nib >> 4] >> cast(u32) ((nib & 15) * 4)) & 15);
+    if d != 0 { acc = p521_n_mont(acc, tab[d]); }
+  }
+  return p521_n_mont(acc, P521_ONE);
+}
+
+// Load 66 big-endian bytes into P521Num (top 2 bytes -> l[8], remaining 64 bytes -> l[7..0]).
+p521_load66 :: (b: [] u8, m: P521Num) -> P521Load #effects(all) {
+  if b.count != 66 { return P521Load.{}; }
+  r: P521Num;
+  r.l[8] = (cast(u64) b[0] << 8) | cast(u64) b[1];
+  for i: 0..<8 { r.l[i] = cb_load_be64(b, 2 + (7 - i) * 8).value; }
+  return P521Load.{value = r, ok = p521_less(r, m) == 1};
+}
+
+p521_store66 :: (a: P521Num, out: [] u8) #effects(all) {
+  out[0] = cast,trunc(u8) (a.l[8] >> 8);
+  out[1] = cast,trunc(u8) (a.l[8] & 0xff);
+  for i: 0..<8 { _ = cb_store_be64(out, 2 + i * 8, a.l[7 - i]); }
+}
+
+// Convert a 64-byte SHA-512 digest to scalar z mod n521 (512 < 521 -> zero-extended).
+p521_hash64_to_n :: (h64: [] u8) -> P521Num #effects(all) {
+  r: P521Num;
+  for i: 0..<8 { r.l[7 - i] = cb_load_be64(h64, i * 8).value; }
+  return r;
+}
+
+// ---- Jacobian curve operations (a = -3)
+p521_jac_identity :: () -> P521Jac #inline #effects(all) {
+  return P521Jac.{x = P521_ONE, y = P521_ONE, z = P521Num.{}};
+}
+
+p521_jac_select :: (bit: u64, a: P521Jac, b: P521Jac) -> P521Jac #inline #effects(all) {
+  return P521Jac.{x = p521_select(bit, a.x, b.x), y = p521_select(bit, a.y, b.y), z = p521_select(bit, a.z, b.z)};
+}
+
+p521_jac_neg :: (a: P521Jac) -> P521Jac #inline #effects(all) {
+  return P521Jac.{x = a.x, y = p521_fneg(a.y), z = a.z};
+}
+
+p521_jac_dbl :: (p: P521Jac) -> P521Jac #inline #effects(all) {
+  delta := p521_fsqr(p.z);
+  gamma := p521_fsqr(p.y);
+  beta := p521_fmul(p.x, gamma);
+  t0 := p521_fmul(p521_fsub(p.x, delta), p521_fadd(p.x, delta));
+  alpha := p521_fadd(p521_fdbl(t0), t0);
+  b4 := p521_fdbl(p521_fdbl(beta));
+  b8 := p521_fdbl(b4);
+  x3 := p521_fsub(p521_fsqr(alpha), b8);
+  z3 := p521_fsub(p521_fsub(p521_fsqr(p521_fadd(p.y, p.z)), gamma), delta);
+  g8 := p521_fdbl(p521_fdbl(p521_fdbl(p521_fsqr(gamma))));
+  y3 := p521_fsub(p521_fmul(alpha, p521_fsub(b4, x3)), g8);
+  return P521Jac.{x = x3, y = y3, z = z3};
+}
+
+p521_jac_add_affine_ct :: (p: P521Jac, qx: P521Num, qy: P521Num, q_inf: u64) -> P521Jac #effects(all) {
+  p_inf := p521_is_zero(p.z);
+  z1z1 := p521_fsqr(p.z);
+  u2 := p521_fmul(qx, z1z1);
+  s2 := p521_fmul(qy, p521_fmul(p.z, z1z1));
+  h := p521_fsub(u2, p.x);
+  r := p521_fdbl(p521_fsub(s2, p.y));
+  h_zero := p521_is_zero(h);
+  r_zero := p521_is_zero(r);
+
+  hh := p521_fsqr(h);
+  i := p521_fdbl(p521_fdbl(hh));
+  j := p521_fmul(h, i);
+  v := p521_fmul(p.x, i);
+  x3 := p521_fsub(p521_fsub(p521_fsqr(r), j), p521_fdbl(v));
+  y3 := p521_fsub(p521_fmul(r, p521_fsub(v, x3)), p521_fdbl(p521_fmul(p.y, j)));
+  z3 := p521_fsub(p521_fsub(p521_fsqr(p521_fadd(p.z, h)), z1z1), hh);
+
+  sum := P521Jac.{x = x3, y = y3, z = z3};
+  is_dbl := h_zero & r_zero & (p_inf ^ 1) & (q_inf ^ 1);
+  sum = p521_jac_select(is_dbl, p521_jac_dbl(p), sum);
+  sum = p521_jac_select(p_inf, P521Jac.{x = qx, y = qy, z = P521_ONE}, sum);
+  return p521_jac_select(q_inf, p, sum);
+}
+
+p521_jac_add_ct :: (p: P521Jac, q: P521Jac) -> P521Jac #effects(all) {
+  p_inf := p521_is_zero(p.z);
+  q_inf := p521_is_zero(q.z);
+  z1z1 := p521_fsqr(p.z);
+  z2z2 := p521_fsqr(q.z);
+  u1 := p521_fmul(p.x, z2z2);
+  u2 := p521_fmul(q.x, z1z1);
+  s1 := p521_fmul(p.y, p521_fmul(q.z, z2z2));
+  s2 := p521_fmul(q.y, p521_fmul(p.z, z1z1));
+  h := p521_fsub(u2, u1);
+  r := p521_fdbl(p521_fsub(s2, s1));
+  h_zero := p521_is_zero(h);
+  r_zero := p521_is_zero(r);
+
+  i := p521_fsqr(p521_fdbl(h));
+  j := p521_fmul(h, i);
+  v := p521_fmul(u1, i);
+  x3 := p521_fsub(p521_fsub(p521_fsqr(r), j), p521_fdbl(v));
+  y3 := p521_fsub(p521_fmul(r, p521_fsub(v, x3)), p521_fdbl(p521_fmul(s1, j)));
+  z3 := p521_fmul(p521_fsub(p521_fsub(p521_fsqr(p521_fadd(p.z, q.z)), z1z1), z2z2), h);
+
+  sum := P521Jac.{x = x3, y = y3, z = z3};
+  is_dbl := h_zero & r_zero & (p_inf ^ 1) & (q_inf ^ 1);
+  sum = p521_jac_select(is_dbl, p521_jac_dbl(p), sum);
+  sum = p521_jac_select(p_inf, q, sum);
+  return p521_jac_select(q_inf, p, sum);
+}
+
+p521_load_affine :: (words: [] const u64, off: int) -> P521Jac #inline #effects(all) {
+  px: P521Num; py: P521Num;
+  for i: 0..<9 { px.l[i] = words[off + i]; py.l[i] = words[off + 9 + i]; }
+  return P521Jac.{x = px, y = py, z = P521_ONE};
+}
+
+p521_bit :: (k: P521Num, pos: int) -> u64 #inline #effects(all) {
+  return (k.l[pos >> 6] >> cast(u32) (pos & 63)) & 1;
+}
+
+// Constant-time [k]G using 7-block x 16-entry comb table (19-bit spacing: 18 dbl + 133 mixed adds).
+p521_base_mul :: (k: P521Num) -> P521Jac #effects(all) {
+  acc := p521_jac_identity();
+  for round: 0..<19 {
+    step := 18 - round;
+    acc = p521_jac_dbl(acc);
+    for blk: 0..<7 {
+      base_bit := 76 * blk + step;
+      d := p521_bit(k, base_bit) | (p521_bit(k, base_bit + 19) << 1) | (p521_bit(k, base_bit + 38) << 2) | (p521_bit(k, base_bit + 57) << 3);
+      qx: P521Num; qy: P521Num;
+      blk_off := blk * 288; // 16 entries * 18 u64
+      for j: 1..<16 {
+        diff := d ^ cast(u64) j;
+        eq := ((diff | sub_wrap(0, diff)) >> 63) ^ 1;
+        pt := p521_load_affine(P521_COMB_WORDS[..], blk_off + j * 18);
+        qx = p521_select(eq, pt.x, qx);
+        qy = p521_select(eq, pt.y, qy);
+      }
+      q_inf := ((d | sub_wrap(0, d)) >> 63) ^ 1;
+      acc = p521_jac_add_affine_ct(acc, qx, qy, q_inf);
+    }
+  }
+  return acc;
+}
+
+// Constant-time [k]Q using 4-bit fixed window (for ECDH).
+p521_mul :: (k: P521Num, q: P521Jac) -> P521Jac #effects(all) {
+  tab: [16] P521Jac;
+  tab[1] = q;
+  for j: 2..<16 { tab[j] = p521_jac_add_ct(tab[j - 1], q); }
+  acc := p521_jac_identity();
+  for round: 0..<131 {
+    nib := 130 - round;
+    acc = p521_jac_dbl(acc); acc = p521_jac_dbl(acc);
+    acc = p521_jac_dbl(acc); acc = p521_jac_dbl(acc);
+    d := (k.l[nib >> 4] >> cast(u32) ((nib & 15) * 4)) & 15;
+    picked := tab[0];
+    for j: 1..<16 {
+      diff := d ^ cast(u64) j;
+      eq := ((diff | sub_wrap(0, diff)) >> 63) ^ 1;
+      picked = p521_jac_select(eq, tab[j], picked);
+    }
+    acc = p521_jac_add_ct(acc, picked);
+  }
+  return acc;
+}
+
+p521_wnaf :: (k: P521Num, width: u32, digits: [] s32) #effects(all) {
+  w_mask := (cast(u64) 1 << width) - 1;
+  w_half := cast(s32) (cast(u64) 1 << (width - 1));
+  w_full := cast(s32) (cast(u64) 1 << width);
+  words: [10] u64;
+  for i: 0..<9 { words[i] = k.l[i]; }
+  bit := 0;
+  while bit < 522 { // mutant: equivalent (scalars < n521 < 2^521 so bit 522 is always 0)
+    w_idx := bit >> 6;
+    b_off := cast(u32) (bit & 63);
+    if ((words[w_idx] >> b_off) & 1) == 0 { bit += 1; continue; }
+    raw := (words[w_idx] >> b_off) & w_mask;
+    if b_off + width > 64 { // mutant: equivalent (at b_off + width == 64, shift by width clears all bits in w_mask)
+      raw |= (words[w_idx + 1] << (64 - b_off)) & w_mask;
+    }
+    d := cast(s32) raw;
+    if (d & w_half) != 0 {
+      d -= w_full;
+      cbit := bit + cast(int) width;
+      j := cbit >> 6;
+      carry: u64 = cast(u64) 1 << cast(u32) (cbit & 63);
+      while carry != 0 {
+        res := p521_adc(words[j], carry, 0);
+        words[j] = res.sum;
+        carry = res.carry;
+        j += 1;
+      }
+    }
+    digits[bit] = d;
+    bit += cast(int) width;
+  }
+}
+
+p521_double_mul :: (u1: P521Num, u2: P521Num, q: P521Jac) -> P521Jac #effects(all) {
+  w1: [522] s32; w2: [522] s32;
+  p521_wnaf(u1, 7, w1[..]);
+  p521_wnaf(u2, 5, w2[..]);
+  q_tab: [8] P521Jac;
+  q_tab[0] = q;
+  q2 := p521_jac_dbl(q);
+  for i: 1..<8 { q_tab[i] = p521_jac_add_ct(q_tab[i - 1], q2); }
+
+  acc := p521_jac_identity();
+  for step: 0..<522 {
+    i := 521 - step;
+    acc = p521_jac_dbl(acc);
+    d1 := w1[i];
+    if d1 > 0 {
+      pt := p521_load_affine(P521_WNAF_WORDS[..], cast(int) ((d1 - 1) >> 1) * 18);
+      acc = p521_jac_add_affine_ct(acc, pt.x, pt.y, 0);
+    } else if d1 < 0 {
+      pt := p521_load_affine(P521_WNAF_WORDS[..], cast(int) (((-d1) - 1) >> 1) * 18);
+      acc = p521_jac_add_affine_ct(acc, pt.x, p521_fneg(pt.y), 0);
+    }
+    d2 := w2[i];
+    if d2 > 0 {
+      acc = p521_jac_add_ct(acc, q_tab[(d2 - 1) >> 1]);
+    } else if d2 < 0 {
+      acc = p521_jac_add_ct(acc, p521_jac_neg(q_tab[((-d2) - 1) >> 1]));
+    }
+  }
+  return acc;
+}
+
+// ---- SEC 1 encoding / decoding (67B compressed or 133B uncompressed)
+p521_affine :: (p: P521Jac, out_xy132: [] u8) -> bool #effects(all) {
+  if out_xy132.count < 132 || p521_is_zero(p.z) == 1 { return false; }
+  zi := p521_finv(p.z);
+  zi2 := p521_fsqr(zi);
+  zi3 := p521_fmul(zi2, zi);
+  p521_store66(p521_fmul(p.x, zi2), out_xy132);
+  p521_store66(p521_fmul(p.y, zi3), out_xy132[66..<132]);
+  return true;
+}
+
+p521_decode :: (bytes: [] u8) -> P521Decode #effects(all) {
+  if bytes.count != 133 && bytes.count != 67 { return P521Decode.{}; }
+  if bytes.count == 133 && bytes[0] != 4 { return P521Decode.{}; }
+  if bytes.count == 67 && bytes[0] != 2 && bytes[0] != 3 { return P521Decode.{}; }
+  xl := p521_load66(bytes[1..<67], P521_P);
+  if !xl.ok { return P521Decode.{}; }
+  xm := xl.value;
+  x2 := p521_fsqr(xm);
+  x3 := p521_fmul(x2, xm);
+  x_3 := p521_fadd(p521_fdbl(xm), xm);
+  rhs := p521_fadd(p521_fsub(x3, x_3), P521_B);
+  ym: P521Num;
+  if bytes.count == 133 {
+    yl := p521_load66(bytes[67..<133], P521_P);
+    if !yl.ok { return P521Decode.{}; }
+    ym = yl.value;
+    if p521_equal(p521_fsqr(ym), rhs) != 1 { return P521Decode.{}; }
+  } else {
+    // (p + 1) / 4 = 2^519: square root is simply 519 squarings!
+    root := p521_fsqr_n(rhs, 519);
+    if p521_equal(p521_fsqr(root), rhs) != 1 { return P521Decode.{}; }
+    odd := (root.l[0] ^ cast(u64) bytes[0]) & 1;
+    ym = p521_select(odd, p521_fneg(root), root);
+  }
+  return P521Decode.{point = P521Jac.{x = xm, y = ym, z = P521_ONE}, ok = true};
+}
+
+// ---- RFC 6979 SHA-512 ECDSA and ECDH
+p521_valid_scalar :: (k: P521Num) -> u64 #effects(all) {
+  return p521_less(k, P521_N) & (p521_is_zero(k) ^ 1);
+}
+
+// RFC 6979 bits2int(T[0..66]) = T >> 7 for qlen = 521, rlen = 66 (528 - 521 = 7 bits).
+p521_bits2int66 :: (t66: [] u8) -> P521Num #effects(all) {
+  raw := p521_load66(t66, P521_P).value;
+  r: P521Num;
+  for i: 0..<8 { r.l[i] = (raw.l[i] >> 7) | (raw.l[i + 1] << 57); }
+  r.l[8] = raw.l[8] >> 7;
+  return r;
+}
+
+p521_rfc6979_candidates :: (secret66: [] u8, hash64: [] u8, t1: [] u8, t2: [] u8) #effects(all) {
+  v: [64] u8; k: [64] u8; buf: [197] u8; vtmp: [64] u8;
+  defer { secure_zero(v[..]); secure_zero(k[..]); secure_zero(buf[..]); secure_zero(vtmp[..]); } // mutant: equivalent (erases dead RFC 6979 state)
+  for i: 0..<64 { v[i] = 1; }
+  for i: 0..<66 { buf[65 + i] = secret66[i]; }
+  p521_store66(p521_hash64_to_n(hash64), buf[131..<197]);
+  for tag: 0..<2 {
+    for i: 0..<64 { buf[i] = v[i]; }
+    buf[64] = cast(u8) tag;
+    _ = hmac_sha512(k[..], buf[..], k[..]);
+    _ = hmac_sha512(k[..], v[..], v[..]);
+  }
+  _ = hmac_sha512(k[..], v[..], v[..]);
+  for i: 0..<64 { t1[i] = v[i]; }
+  _ = hmac_sha512(k[..], v[..], v[..]);
+  t1[64] = v[0]; t1[65] = v[1];
+  for i: 0..<64 { buf[i] = v[i]; }
+  buf[64] = 0;
+  _ = hmac_sha512(k[..], buf[0..<65], k[..]);
+  _ = hmac_sha512(k[..], v[..], v[..]);
+  _ = hmac_sha512(k[..], v[..], vtmp[..]);
+  for i: 0..<64 { t2[i] = vtmp[i]; }
+  _ = hmac_sha512(k[..], vtmp[..], vtmp[..]);
+  t2[64] = vtmp[0]; t2[65] = vtmp[1];
+}
+
+p521_rfc6979_nonce :: (secret66: [] u8, hash64: [] u8) -> P521Num #effects(all) {
+  t1: [66] u8; t2: [66] u8;
+  defer { secure_zero(t1[..]); secure_zero(t2[..]); } // mutant: equivalent (erases dead nonce candidates)
+  p521_rfc6979_candidates(secret66, hash64, t1[..], t2[..]);
+  a := p521_bits2int66(t1[..]);
+  b := p521_bits2int66(t2[..]);
+  return p521_select(p521_valid_scalar(a), a, b);
+}
+
+p521_public_key :: (secret66: [] u8, out_pk133: [] u8) -> bool #export_c #effects(all) {
+  if secret66.count != 66 || out_pk133.count < 133 { return false; }
+  d := p521_load66(secret66, P521_N);
+  if p521_valid_scalar(d.value) != 1 { return false; }
+  out_pk133[0] = 4;
+  return p521_affine(p521_base_mul(d.value), out_pk133[1..<133]);
+}
+
+p521_sign :: (secret66: [] u8, hash64: [] u8, out_sig132: [] u8) -> bool #export_c #effects(all) {
+  if secret66.count != 66 || hash64.count != 64 || out_sig132.count < 132 { return false; }
+  d := p521_load66(secret66, P521_N).value;
+  if p521_valid_scalar(d) != 1 { return false; }
+  k := p521_rfc6979_nonce(secret66, hash64);
+  xy: [132] u8;
+  defer { secure_zero(xy[..]); #assert crypto_zeroed(xy[..]); } // mutant: equivalent (erases dead nonce point)
+  if !p521_affine(p521_base_mul(k), xy[..]) { return false; } // mutant: equivalent (valid k in [1,n-1] never yields O)
+  rx := p521_load66(xy[0..<66], P521_P).value;
+  r := p521_n_reduce10(rx.l[..], 0);
+  z := p521_hash64_to_n(hash64);
+  kinv := p521_n_inv(k);
+  s := p521_n_mul(kinv, p521_n_add(z, p521_n_mul(r, d)));
+  if (p521_is_zero(r) | p521_is_zero(s)) != 0 { return false; } // mutant: equivalent (probability < 2^-520)
+  p521_store66(r, out_sig132);
+  p521_store66(s, out_sig132[66..<132]);
+  return true;
+}
+
+p521_sig_scalars_ok :: (r: P521Load, s: P521Load) -> bool #effects(all) {
+  return r.ok && s.ok && p521_is_zero(r.value) == 0 && p521_is_zero(s.value) == 0;
+}
+
+p521_verify :: (hash64: [] u8, public_key: [] u8, sig132: [] u8, low_s: bool) -> bool #export_c #effects(all) {
+  if hash64.count != 64 || sig132.count != 132 { return false; }
+  key := p521_decode(public_key);
+  if !key.ok { return false; }
+  r := p521_load66(sig132[0..<66], P521_N);
+  s := p521_load66(sig132[66..<132], P521_N);
+  if !p521_sig_scalars_ok(r, s) { return false; }
+  if low_s && p521_less(P521_HALF_N, s.value) == 1 { return false; }
+  z := p521_hash64_to_n(hash64);
+  w := p521_n_inv(s.value);
+  u1 := p521_n_mul(z, w);
+  u2 := p521_n_mul(r.value, w);
+  xy: [132] u8;
+  if !p521_affine(p521_double_mul(u1, u2, key.point), xy[..]) { return false; }
+  rx := p521_load66(xy[0..<66], P521_P).value;
+  return p521_equal(p521_n_reduce10(rx.l[..], 0), r.value) == 1;
+}
+
+p521_ecdh :: (secret66: [] u8, peer_public: [] u8, out_shared66: [] u8) -> bool #export_c #effects(all) {
+  if secret66.count != 66 || out_shared66.count < 66 { return false; }
+  d := p521_load66(secret66, P521_N);
+  if p521_valid_scalar(d.value) != 1 { return false; }
+  peer := p521_decode(peer_public);
+  if !peer.ok { return false; }
+  xy: [132] u8;
+  defer { secure_zero(xy[..]); #assert crypto_zeroed(xy[..]); } // mutant: equivalent (erases dead shared point)
+  if !p521_affine(p521_mul(d.value, peer.point), xy[..]) { return false; } // mutant: equivalent (prime-order P-521 group)
+  for i: 0..<66 { out_shared66[i] = xy[i]; }
+  return true;
+}
+
+// ---- checks
+#test "P-521 Mersenne field, finv, curve ops, and SEC 1 decode/encode" #steps 100000000 {
+  #assert p521_is_zero(p521_canon_p(P521_P)) == 1;
+  for limb: 0..<8 {
+    almost := P521_P;
+    almost.l[limb] -= 1;
+    #assert p521_is_zero(p521_canon_p(almost)) == 0;
+  }
+  #assert p521_is_zero(p521_fadd(p521_fneg(P521_ONE), P521_ONE)) == 1;
+  #assert p521_equal(p521_fmul(P521_GX, p521_finv(P521_GX)), P521_ONE) == 1;
+  #assert p521_is_zero(p521_finv(P521Num.{})) == 1;
+  #assert p521_equal(p521_n_mul(P521_GX, p521_n_inv(P521_GX)), P521_ONE) == 1;
+  #assert p521_equal(p521_n_mont(p521_n_mont(P521_ONE, P521_ONE), P521_N_R2_M), P521_ONE) == 1;
+  #assert p521_less(P521_N, P521_N) == 0 && p521_less(P521_P, P521_P) == 0;
+  #assert p521_sig_scalars_ok(P521Load.{value = P521_ONE, ok = true}, P521Load.{value = P521_ONE, ok = true});
+  #assert !p521_sig_scalars_ok(P521Load.{value = P521_ONE, ok = false}, P521Load.{value = P521_ONE, ok = true});
+  #assert !p521_sig_scalars_ok(P521Load.{value = P521_ONE, ok = true}, P521Load.{value = P521_ONE, ok = false});
+  #assert !p521_sig_scalars_ok(P521Load.{value = P521Num.{}, ok = true}, P521Load.{value = P521_ONE, ok = true});
+  #assert !p521_sig_scalars_ok(P521Load.{value = P521_ONE, ok = true}, P521Load.{value = P521Num.{}, ok = true});
+  // Every limb affects p521_is_zero and p521_equal
+  for limb: 0..<9 {
+    v: P521Num; v.l[limb] = 1;
+    vh: P521Num; vh.l[limb] = ifx limb == 8 then cast(u64) 0x100 else (cast(u64) 1 << 63);
+    #assert p521_is_zero(v) == 0 && p521_is_zero(vh) == 0 && p521_equal(v, P521Num.{}) == 0 && p521_equal(v, vh) == 0;
+  }
+  g := P521Jac.{x = P521_GX, y = P521_GY, z = P521_ONE};
+  g2 := p521_jac_dbl(g);
+  xy1: [132] u8; xy2: [132] u8;
+  #assert !p521_affine(p521_jac_identity(), xy1[..]) && !p521_affine(g, xy1[0..<131]);
+  #assert p521_affine(g2, xy1[..]) && p521_affine(p521_jac_add_affine_ct(g, P521_GX, P521_GY, 0), xy2[..]);
+  #assert cb_ct_equal(xy1[..], xy2[..]) == CB_MAX64;
+  #assert p521_affine(p521_jac_add_ct(g, g), xy2[..]) && cb_ct_equal(xy1[..], xy2[..]) == CB_MAX64;
+  #assert p521_is_zero(p521_jac_add_ct(g, p521_jac_neg(g)).z) == 1;
+  #assert p521_is_zero(p521_jac_add_affine_ct(g, P521_GX, p521_fneg(P521_GY), 0).z) == 1;
+}
+
+#test "RFC 6979 P-521 keygen/sign/verify, Wycheproof ECDSA tcId 780 & ECDH tcId 595" #steps 1000000000 #traversal 268435456 {
+  sk: [66] u8; pk: [133] u8; want_ux: [66] u8; want_uy: [66] u8;
+  h: [64] u8; sig: [132] u8; want_r: [66] u8; want_s: [66] u8;
+  _ = cb_unhex("00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75cae896ec308a7e5b687e5e0c3f8a6e250595d6218a92b0c2e8291408444b7958742b", sk[..]);
+  _ = cb_unhex("008a258afe7efab0d4a6149b01d7bdae653dc4102747a10c38617a020f40f56a1971349ff1cd65a6d0987e929488a0b6e938584d73a864a8ff05b9c57dd2e8d31af8", want_ux[..]);
+  _ = cb_unhex("01a27c4da7d8d20d7982a6d2a4113c7f7f454b18c4accdfbf17e466f79d67940e0a7dfbcac6849db61a6187a2a9e10cb43b547243764503c01822bfb0edfaf7caad4", want_uy[..]);
+  _ = cb_unhex("39a5e04aaff7455d9850c605364f514c11324ce64016960d23d5dc57d3ffd8f49a739468ab8049bf18eef820cdb1ad6c9015f838556bc7fad4138b23fdf986c7", h[..]);
+  _ = cb_unhex("008df5371efad2336365b69287a0065aa67c16ae7bf1cffa1879334919799b44075e02d6cb9a80a284d313a5b11ac1c5e95e230cf9e158dace05c47626f144c08abc", want_r[..]);
+  _ = cb_unhex("01f7496add574c86547ce58d8a1ae70ce877d40f249553dac444e4f78f0876be4ffec6c5adf3b95f592b517cbc55cca78723a0ae40b982e19e17e3dbea9a46ab887e", want_s[..]);
+  #assert p521_public_key(sk[..], pk[..]) && pk[0] == 4;
+  #assert cb_ct_equal(pk[1..<67], want_ux[..]) == CB_MAX64 && cb_ct_equal(pk[67..<133], want_uy[..]) == CB_MAX64;
+  #assert p521_sign(sk[..], h[..], sig[..]);
+  #assert cb_ct_equal(sig[0..<66], want_r[..]) == CB_MAX64 && cb_ct_equal(sig[66..<132], want_s[..]) == CB_MAX64;
+  #assert p521_verify(h[..], pk[..], sig[..], false) && !p521_verify(h[..], pk[..], sig[..], true);
+  // Compressed public key decode + verify (both parities, invalid prefix 4, and odd-y G/2G)
+  pk_c: [67] u8; pk_c[0] = 2 | (pk[132] & 1); for i: 0..<66 { pk_c[1 + i] = pk[1 + i]; }
+  #assert p521_verify(h[..], pk_c[..], sig[..], false);
+  pk_c[0] ^= 1; #assert !p521_verify(h[..], pk_c[..], sig[..], false);
+  pk_c[0] = 4; #assert !p521_decode(pk_c[..]).ok;
+  one_sk: [66] u8; one_sk[65] = 1; g_pk: [133] u8; #assert p521_public_key(one_sk[..], g_pk[..]);
+  for mult: 1..<5 {
+    msk: [66] u8; msk[65] = cast(u8) mult; mpk: [133] u8; mc: [67] u8; mxy: [132] u8;
+    #assert p521_public_key(msk[..], mpk[..]);
+    mc[0] = 2 | (mpk[132] & 1); for i: 0..<66 { mc[1 + i] = mpk[1 + i]; }
+    mdec := p521_decode(mc[..]);
+    #assert mdec.ok && p521_affine(mdec.point, mxy[..]) && cb_ct_equal(mxy[..], mpk[1..<133]) == CB_MAX64;
+  }
+  // Verify both RFC 6979 candidates directly
+  t1: [66] u8; t2: [66] u8; want_t1: [66] u8; want_t2: [66] u8;
+  _ = cb_unhex("b855092bde3ff0841a9d8cbc1c0b7c77ebb98ce26815112d8cf2219fd5cb19149c9816f16798653cc33813137238d96d5076dcccd341dee25eef2a5b1a5846421f9e", want_t1[..]);
+  _ = cb_unhex("3234ec8d1383489b7af9e1d161c40e0ab5c3c57da259834bb28b009952aa6245bb1bee73e1d68d2e06780f9dbb4bf78f78fe3f6e352b0302c5b57904d78b28543996", want_t2[..]);
+  p521_rfc6979_candidates(sk[..], h[..], t1[..], t2[..]);
+  #assert cb_ct_equal(t1[..], want_t1[..]) == CB_MAX64 && cb_ct_equal(t2[..], want_t2[..]) == CB_MAX64;
+  // Changing byte 0 of secret66 MUST change RFC 6979 candidate
+  sk_hi := sk; sk_hi[0] = 1;
+  t1_hi: [66] u8; t2_hi: [66] u8;
+  p521_rfc6979_candidates(sk_hi[..], h[..], t1_hi[..], t2_hi[..]);
+  #assert cb_ct_equal(t1_hi[..], want_t1[..]) == 0;
+  // R = O refusal: Q = G, r = 1, s = 1, z = n - 1 -> (n - 1 + 1)G = O (via low_s=false)
+  inf_sig: [132] u8; inf_sig[65] = 1; inf_sig[131] = 1;
+  // r = n and s = n refusals
+  bad_n_sig := sig; p521_store66(P521_N, bad_n_sig[..]); #assert !p521_verify(h[..], pk[..], bad_n_sig[..], false);
+  bad_n_sig = sig; p521_store66(P521_N, bad_n_sig[66..<132]); #assert !p521_verify(h[..], pk[..], bad_n_sig[..], false);
+  // Check p521_verify refuses R = O when u1*G + u2*Q = O: pick Q = -G (negate y of G), z = 1, r = 1, s = 1 -> 1*G + 1*(-G) = O!
+  neg_g := g_pk;
+  neg_gy := p521_fneg(P521_GY);
+  p521_store66(neg_gy, neg_g[67..<133]);
+  z1: [64] u8; z1[63] = 1;
+  #assert !p521_verify(z1[..], neg_g[..], inf_sig[..], false);
+  // Tamper and boundary refusals
+  sig[0] ^= 1; #assert !p521_verify(h[..], pk[..], sig[..], false); sig[0] ^= 1;
+  #assert !p521_verify(h[0..<63], pk[..], sig[..], false) && !p521_verify(h[..], pk[..], sig[0..<131], false);
+  #assert !p521_verify(h[..], pk[0..<132], sig[..], false);
+  zero66: [66] u8; n_buf: [66] u8; p521_store66(P521_N, n_buf[..]);
+  #assert !p521_public_key(zero66[..], pk[..]) && !p521_public_key(n_buf[..], pk[..]) && !p521_public_key(sk[0..<65], pk[..]) && !p521_public_key(sk[..], pk[0..<132]);
+  #assert !p521_sign(zero66[..], h[..], sig[..]) && !p521_sign(sk[0..<65], h[..], sig[..]) && !p521_sign(sk[..], h[0..<63], sig[..]) && !p521_sign(sk[..], h[..], sig[0..<131]);
+  bad_sig := sig; for i: 0..<66 { bad_sig[i] = 0; } #assert !p521_verify(h[..], pk[..], bad_sig[..], false);
+  bad_sig = sig; for i: 66..<132 { bad_sig[i] = 0; } #assert !p521_verify(h[..], pk[..], bad_sig[..], false);
+  bad_pk := pk; bad_pk[0] = 5; #assert !p521_verify(h[..], bad_pk[..], sig[..], false);
+  bad_pk = pk; bad_pk[132] ^= 1; #assert !p521_verify(h[..], bad_pk[..], sig[..], false);
+
+  // Wycheproof P-521 ECDH tcId 595
+  e_sk: [66] u8; e_pk: [133] u8; e_ss: [66] u8; e_want: [66] u8;
+  _ = cb_unhex("01939982b529596ce77a94bc6efd03e92c21a849eb4f87b8f619d506efc9bb22e7c61640c90d598f795b64566dc6df43992ae34a1341d458574440a7371f611c7dcd", e_sk[..]);
+  _ = cb_unhex("040064da3e94733db536a74a0d8a5cb2265a31c54a1da6529a198377fbd38575d9d79769ca2bdf2d4c972642926d444891a652e7f492337251adf1613cf3077999b5ce00e04ad19cf9fd4722b0c824c069f70c3c0e7ebc5288940dfa92422152ae4a4f79183ced375afb54db1409ddf338b85bb6dbfc5950163346bb63a90a70c5aba098f7", e_pk[..]);
+  _ = cb_unhex("01f1e410f2c6262bce6879a3f46dfb7dd11d30eeee9ab49852102e1892201dd10f27266c2cf7cbccc7f6885099043dad80ff57f0df96acf283fb090de53df95f7d87", e_want[..]);
+  #assert p521_ecdh(e_sk[..], e_pk[..], e_ss[..]) && cb_ct_equal(e_ss[..], e_want[..]) == CB_MAX64;
+  #assert !p521_ecdh(e_sk[0..<65], e_pk[..], e_ss[..]) && !p521_ecdh(e_sk[..], e_pk[..], e_ss[0..<65]);
+  #assert !p521_ecdh(zero66[..], e_pk[..], e_ss[..]) && !p521_ecdh(e_sk[..], bad_pk[..], e_ss[..]);
+
+  // Wycheproof P-521 ECDSA tcId 780 (msg = "Test")
+  w_h: [64] u8; w_pk: [133] u8; w_sig: [132] u8;
+  _ = cb_unhex("c6ee9e33cf5c6715a1d148fd73f7318884b41adcb916021e2bc0e800a5c5dd97f5142178f6ae88c8fdd98e1afb0ce4c8d2c54b5f37b30b7da1997bb33b0b8a31", w_h[..]);
+  _ = cb_unhex("04011d2fc994df204b63f05ae8420ca390559b80c4988ef639b95c469e5cb24cf216540cbebc470bcaa0466612dbde6d03098c6996e0a05f02902183ceba4b530f4f3500a99e4cdc8a50c0d98d870944e56548dc4cf6bbbf3d6978efbc8fc8778b33e132d2c185c20844cf3df394d522259317e3931f0130f23f6500c880f3a8319ab44a0e", w_pk[..]);
+  _ = cb_unhex("00000000000000000000000000000000000000000000000000000000000000000005ae79787c40d069948033feb708f65a2fc44a36477663b851449048e16ec79bf501fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386406", w_sig[..]);
+  #assert p521_verify(w_h[..], w_pk[..], w_sig[..], false) && !p521_verify(w_h[..], w_pk[..], w_sig[..], true);
+}

@@ -1,27 +1,14 @@
-// X25519 Diffie-Hellman (RFC 7748 section 5 & 6.1) over p = 2^255 - 19,
-// reusing p256.coax's constant-time 8-limb Montgomery field arithmetic.
+// X25519 Diffie-Hellman (RFC 7748 sections 5 & 6.1) over p = 2^255 - 19,
+// using fe25519.coax's constant-time 5x51-bit field arithmetic and Montgomery ladder.
 // Rejects all-zero shared secrets from low-order points in constant time.
-#load "p256.coax";
+#load "fe25519.coax";
 #load "cbor.coax";
 #authority;
 
 X25519_BYTES :: 32;
-
-X25519_P :: P2Mod.{
-  m = P2Num.{limbs = [8] u32.[0xffffffed, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x7fffffff]},
-  n0 = 678152731,
-  r2 = P2Num.{limbs = [8] u32.[0x000005a4, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]},
-  e = P2Num.{limbs = [8] u32.[0xffffffeb, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x7fffffff]}
-};
-
-X25519_ONE_M :: P2Num.{limbs = [8] u32.[0x00000026, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]};
-// a24 = (486662 - 2) / 4 = 121665; 121665 * 2^256 mod p = 121665 * 38 = 0x00468ba6.
-X25519_A24_M :: P2Num.{limbs = [8] u32.[0x00468ba6, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]};
+X25519_A24 :: cast(u64) 121665;
 
 #test "RFC 7748 section 5.2 and 6.1 vectors, DH symmetry and low-order rejection" #steps 500000000 {
-  #assert p2_equal(p2_to(p2_small(1), X25519_P), X25519_ONE_M) == 1;
-  #assert p2_equal(p2_to(p2_small(121665), X25519_P), X25519_A24_M) == 1;
-
   // RFC 7748 section 5.2 test vector 1
   s1: [32] u8; u1: [32] u8; out: [32] u8; want: [32] u8;
   _ = cb_unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", s1[..]);
@@ -35,6 +22,13 @@ X25519_A24_M :: P2Num.{limbs = [8] u32.[0x00468ba6, 0x00000000, 0x00000000, 0x00
   _ = cb_unhex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493", u1[..]);
   _ = cb_unhex("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957", want[..]);
   #assert x25519_scalarmult(s1[..], u1[..], out[..]);
+  #assert cb_ct_equal(out[..], want[..]) == CB_MAX64;
+
+  // RFC 7748 section 5.2 iterated vector (1 iteration from k = u = 9)
+  k_it: [32] u8; u_it: [32] u8;
+  k_it[0] = 9; u_it[0] = 9;
+  _ = cb_unhex("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079", want[..]);
+  #assert x25519_scalarmult(k_it[..], u_it[..], out[..]);
   #assert cb_ct_equal(out[..], want[..]) == CB_MAX64;
 
   // RFC 7748 section 6.1 Alice <-> Bob key agreement
@@ -52,13 +46,27 @@ X25519_A24_M :: P2Num.{limbs = [8] u32.[0x00468ba6, 0x00000000, 0x00000000, 0x00
   #assert x25519_ecdh(a_sk[..], b_pk[..], ss_a[..]) && cb_ct_equal(ss_a[..], ss_want[..]) == CB_MAX64;
   #assert x25519_ecdh(b_sk[..], a_pk[..], ss_b[..]) && cb_ct_equal(ss_b[..], ss_want[..]) == CB_MAX64;
 
-  // Low-order point u = 0 produces all-zero output and is rejected by x25519_ecdh.
-  zero_u: [32] u8;
-  ss_a[0] = 0xaa;
-  #assert !x25519_ecdh(a_sk[..], zero_u[..], ss_a[..]);
-  #assert crypto_zeroed(ss_a[..]);
+  // Wycheproof low-order points (order 1, 2, 4, 8) produce all-zero and are rejected by x25519_ecdh.
+  low_order := [6] string.[
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  ];
+  for hex_u: low_order {
+    lo_u: [32] u8;
+    _ = cb_unhex(hex_u, lo_u[..]);
+    ss_a[0] = 0xaa;
+    #assert !x25519_ecdh(a_sk[..], lo_u[..], ss_a[..]);
+    #assert crypto_zeroed(ss_a[..]);
+  }
 
   // Invalid slice lengths refuse.
+  #assert !x25519_scalarmult(a_sk[0..<31], b_pk[..], ss_a[..]);
+  #assert !x25519_scalarmult(a_sk[..], b_pk[0..<31], ss_a[..]);
+  #assert !x25519_scalarmult(a_sk[..], b_pk[..], ss_a[0..<31]);
   #assert !x25519_public_from_secret(a_sk[0..<31], a_pk[..]);
   #assert !x25519_public_from_secret(a_sk[..], a_pk[0..<31]);
   #assert !x25519_ecdh(a_sk[0..<31], b_pk[..], ss_a[..]);
@@ -66,81 +74,66 @@ X25519_A24_M :: P2Num.{limbs = [8] u32.[0x00468ba6, 0x00000000, 0x00000000, 0x00
   #assert !x25519_ecdh(a_sk[..], b_pk[..], ss_a[0..<31]);
 }
 
-x25519_load_u :: (u: [] u8) -> P2Num #effects(all) {
-  masked: [32] u8;
-  for i: 0..<32 { masked[i] = u[i]; }
-  masked[31] &= 0x7f;
-  r: P2Num;
-  for i: 0..<8 { r.limbs[i] = cb_load_le32(masked[..], i * 4).value; }
-  return p2_reduce(r, X25519_P);
-}
-
-x25519_store_u :: (val: P2Num, out: [] u8) #effects(all) {
-  for i: 0..<8 { _ = cb_store_le32(out, i * 4, val.limbs[i]); }
-}
-
 x25519_scalarmult :: (scalar: [] u8, u: [] u8, out: [] u8) -> bool #export_c #effects(all) {
   if scalar.count != X25519_BYTES || u.count != X25519_BYTES || out.count < X25519_BYTES { return false; }
   sc: [32] u8;
-  defer { secure_zero(sc[..]); #assert crypto_zeroed(sc[..]); }
+  defer { secure_zero(sc[..]); #assert crypto_zeroed(sc[..]); } // mutant: equivalent (erases dead stack-local scalar copy)
   for i: 0..<32 { sc[i] = scalar[i]; }
   sc[0] &= 248;
-  sc[31] &= 127;
-  sc[31] |= 64;
+  sc[31] |= 64; // bit 255 is ignored by the 255-bit ladder below (bits 254..0)
 
-  x_1 := p2_to(x25519_load_u(u), X25519_P);
-  x_2 := X25519_ONE_M;
-  z_2 := P2Num.{};
+  x_1 := fe25519_load_le(u);
+  x_2 := fe25519_one();
+  z_2 := fe25519_zero();
   x_3 := x_1;
-  z_3 := X25519_ONE_M;
+  z_3 := fe25519_one();
   swap: u64 = 0;
 
   for step: 0..<255 {
     t := 254 - step;
-    k_t := cast(u64) ((sc[t / 8] >> cast(u32) (t % 8)) & 1);
+    k_t := cast(u64) ((sc[t >> 3] >> cast(u32) (t & 7)) & 1);
     swap ^= k_t;
-    nx2 := p2_select(swap, x_3, x_2);
-    rx3 := p2_select(swap, x_2, x_3);
-    nz2 := p2_select(swap, z_3, z_2);
-    rz3 := p2_select(swap, z_2, z_3);
+    nx2 := fe25519_select(swap, x_3, x_2);
+    rx3 := fe25519_select(swap, x_2, x_3);
+    nz2 := fe25519_select(swap, z_3, z_2);
+    rz3 := fe25519_select(swap, z_2, z_3);
     x_2 = nx2; x_3 = rx3; z_2 = nz2; z_3 = rz3;
     swap = k_t;
 
-    a := p2_add(x_2, z_2, X25519_P);
-    aa := p2_mont(a, a, X25519_P);
-    b := p2_sub(x_2, z_2, X25519_P);
-    bb := p2_mont(b, b, X25519_P);
-    e := p2_sub(aa, bb, X25519_P);
-    c := p2_add(x_3, z_3, X25519_P);
-    d := p2_sub(x_3, z_3, X25519_P);
-    da := p2_mont(d, a, X25519_P);
-    cb := p2_mont(c, b, X25519_P);
+    a := fe25519_add(x_2, z_2);
+    aa := fe25519_sqr(a);
+    b := fe25519_sub(x_2, z_2);
+    bb := fe25519_sqr(b);
+    e := fe25519_sub(aa, bb);
+    c := fe25519_add(x_3, z_3);
+    d := fe25519_sub(x_3, z_3);
+    da := fe25519_mul(d, a);
+    cb := fe25519_mul(c, b);
 
-    sum := p2_add(da, cb, X25519_P);
-    diff := p2_sub(da, cb, X25519_P);
-    x_3 = p2_mont(sum, sum, X25519_P);
-    z_3 = p2_mont(x_1, p2_mont(diff, diff, X25519_P), X25519_P);
-    x_2 = p2_mont(aa, bb, X25519_P);
-    z_2 = p2_mont(e, p2_add(aa, p2_mont(X25519_A24_M, e, X25519_P), X25519_P), X25519_P);
+    sum := fe25519_add(da, cb);
+    diff := fe25519_sub(da, cb);
+    x_3 = fe25519_sqr(sum);
+    z_3 = fe25519_mul(x_1, fe25519_sqr(diff));
+    x_2 = fe25519_mul(aa, bb);
+    z_2 = fe25519_mul(e, fe25519_add(aa, fe25519_mul_small(e, X25519_A24)));
   }
 
-  fx2 := p2_select(swap, x_3, x_2);
-  fz2 := p2_select(swap, z_3, z_2);
-  res_m := p2_mont(fx2, p2_inverse(fz2, X25519_P), X25519_P);
-  x25519_store_u(p2_from(res_m, X25519_P), out[0..<32]);
+  fx2 := fe25519_select(swap, x_3, x_2);
+  fz2 := fe25519_select(swap, z_3, z_2);
+  res := fe25519_mul(fx2, fe25519_inv(fz2));
+  fe25519_store_le(res, out[0..<32]);
   return true;
 }
 
 x25519_public_from_secret :: (scalar: [] u8, pub: [] u8) -> bool #export_c #effects(all) {
-  if scalar.count != X25519_BYTES || pub.count < X25519_BYTES { return false; }
   base: [32] u8; base[0] = 9;
   return x25519_scalarmult(scalar, base[..], pub);
 }
 
 x25519_ecdh :: (scalar: [] u8, peer_u: [] u8, shared: [] u8) -> bool #export_c #effects(all) {
-  if scalar.count != X25519_BYTES || peer_u.count != X25519_BYTES || shared.count < X25519_BYTES { return false; }
+  if shared.count < X25519_BYTES { return false; }
   tmp: [32] u8;
-  defer { secure_zero(tmp[..]); #assert crypto_zeroed(tmp[..]); }
+  defer { secure_zero(tmp[..]); #assert crypto_zeroed(tmp[..]); } // mutant: equivalent (erases dead stack-local shared secret)
   if !x25519_scalarmult(scalar, peer_u, tmp[..]) { return false; }
   zero: [32] u8;
   is_zero := cb_ct_equal(tmp[..], zero[..]);
