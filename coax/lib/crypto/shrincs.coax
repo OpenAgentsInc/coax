@@ -85,7 +85,7 @@ shrincs_dual_root :: (ws: [] SlhDsaWork, pk_seed16: [] u8, root_xmss16: [] u8, r
   adrs: [32] u8;
   slh_adrs_set_layer(adrs[..], SHRINCS_XMSS_LAYER);
   slh_adrs_set_type_clear(adrs[..], SHRINCS_ADRS_DUAL_ROOT);
-  slh_thash_wide(p, ws, adrs[..], root_xmss16, root_slh16, out16);
+  slh_thash_pair(p, ws, adrs[..], root_xmss16, root_slh16, out16);
 }
 
 shrincs_stateful_msg16 :: (r16: [] u8, pk32: [] u8, leaf_idx: u32, prefix: [] u8, msg: [] u8, out16: [] u8) #effects(all) {
@@ -325,13 +325,13 @@ shrincs_verify :: (ws: [] SlhDsaWork, pk32: [] u8, msg: [] u8, ctx: [] u8, sig: 
   pks: [16] u8; rx: [16] u8; rs: [16] u8; d1: [16] u8; d2: [16] u8;
   for i: 0..<16 { pks[i] = cast(u8) (i + 1); rx[i] = cast(u8) (i + 33); rs[i] = cast(u8) (i + 65); }
   shrincs_dual_root(ws[..], pks[..], rx[..], rs[..], d1[..]);
-  // Independent manual check of shrincs_dual_root via slh_thash_wide at layer=0x53485201, type=7
+  // Independent manual check of shrincs_dual_root via slh_thash_pair at layer=0x53485201, type=7
   adrs_ref: [32] u8; d_ref: [16] u8; ws_ref: [1] SlhDsaWork;
   for i: 0..<16 { ws_ref[0].pk_seed[i] = pks[i]; }
   slh_seed_hashes(px, ws_ref[..]);
   slh_adrs_set_layer(adrs_ref[..], SHRINCS_XMSS_LAYER);
   slh_adrs_set_type_clear(adrs_ref[..], SHRINCS_ADRS_DUAL_ROOT);
-  slh_thash_wide(px, ws_ref[..], adrs_ref[..], rx[..], rs[..], d_ref[..]);
+  slh_thash_pair(px, ws_ref[..], adrs_ref[..], rx[..], rs[..], d_ref[..]);
   #assert cb_ct_equal(d1[..], d_ref[..]) == CB_MAX64;
   pks[0] ^= 1; shrincs_dual_root(ws[..], pks[..], rx[..], rs[..], d2[..]); pks[0] ^= 1;
   #assert cb_ct_equal(d1[..], d2[..]) == 0;
@@ -491,7 +491,7 @@ shrincs_verify :: (ws: [] SlhDsaWork, pk32: [] u8, msg: [] u8, ctx: [] u8, sig: 
   for k: 0..<4 {
     slh_adrs_set_chain_or_height(tad16[..], cast(u32) (k + 1));
     slh_adrs_set_hash_or_index(tad16[..], cast(u32) (16 >> (k + 1)));
-    slh_thash_wide(px16, ws[..], tad16[..], node16[..], forged16[595 + k * 16 ..< 611 + k * 16], node16[..]);
+    slh_thash_pair(px16, ws[..], tad16[..], node16[..], forged16[595 + k * 16 ..< 611 + k * 16], node16[..]);
   }
   shrincs_dual_root(ws[..], pk16[0..<16], node16[..], forged16[19..<35], dual16[..]);
   for i: 0..<16 { pk16[16 + i] = dual16[i]; }

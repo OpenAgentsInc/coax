@@ -35,6 +35,37 @@ MLKEM_DIV_MUL :: cast(u64) 20642680;
 MLKEM_INTT_SCALE :: cast(u16) 3303;   // 128^-1 mod 3329
 
 MlKemPoly :: struct { c: [256] u16; }
+MlKemSPoly :: struct { c: [256] s32; }
+MlKemBG :: struct { g: [128] s32; }
+
+MLKEM_Q_S :: cast(s32) 3329;
+MLKEM_QINV_U :: cast(u32) 62209; // -3327 mod 2^16: 3329 * (-3327) = 1 (mod 2^16)
+MLKEM_F_MONT :: cast(s32) 512;   // 3303 * 2^16 mod+- 3329
+MLKEM_Z1F_MONT :: cast(s32) -266; // zetas[1] * 3303 * 2^16 mod+- 3329
+
+// Signed 16-bit Montgomery twiddles: 17^{BitRev_7(i)} * 2^16 mod+- 3329.
+MLKEM_ZETAS_MONT :: [128] s32.[
+  -1044, -758, -359, -1517, 1493, 1422, 287, 202, -171, 622, 1577, 182, 962, -1202, -1474, 1468,
+  573, -1325, 264, 383, -829, 1458, -1602, -130, -681, 1017, 732, 608, -1542, 411, -205, -1571,
+  1223, 652, -552, 1015, -1293, 1491, -282, -1544, 516, -8, -320, -666, -1618, -1162, 126, 1469,
+  -853, -90, -271, 830, 107, -1421, -247, -951, -398, 961, -1508, -725, 448, -1065, 677, -1275,
+  -1103, 430, 555, 843, -1251, 871, 1550, 105, 422, 587, 177, -235, -291, -460, 1574, 1653,
+  -246, 778, 1159, -147, -777, 1483, -602, 1119, -1590, 644, -872, 349, 418, 329, -156, -75,
+  817, 1097, 603, 610, 1322, -1285, -1465, 384, -1215, -136, 1218, -1335, -874, 220, -1187, -1659,
+  -1185, -1530, -1278, 794, -1510, -854, -870, 478, -108, -308, 996, 991, 958, -1460, 1522, 1628
+];
+
+// Signed Montgomery base-case gammas: +-MLKEM_ZETAS_MONT[64 + (i >> 1)].
+MLKEM_GAMMAS_MONT :: [128] s32.[
+  -1103, 1103, 430, -430, 555, -555, 843, -843, -1251, 1251, 871, -871, 1550, -1550, 105, -105,
+  422, -422, 587, -587, 177, -177, -235, 235, -291, 291, -460, 460, 1574, -1574, 1653, -1653,
+  -246, 246, 778, -778, 1159, -1159, -147, 147, -777, 777, 1483, -1483, -602, 602, 1119, -1119,
+  -1590, 1590, 644, -644, -872, 872, 349, -349, 418, -418, 329, -329, -156, 156, -75, 75,
+  817, -817, 1097, -1097, 603, -603, 610, -610, 1322, -1322, -1285, 1285, -1465, 1465, 384, -384,
+  -1215, 1215, -136, 136, 1218, -1218, -1335, 1335, -874, 874, 220, -220, -1187, 1187, -1659, 1659,
+  -1185, 1185, -1530, 1530, -1278, 1278, 794, -794, -1510, 1510, -854, 854, -870, 870, 478, -478,
+  -108, 108, -308, 308, 996, -996, 991, -991, 958, -958, -1460, 1460, 1522, -1522, 1628, -1628
+];
 
 // 17^{BitRev_7(i)} mod 3329 for i = 0..127 (FIPS 203 Appendix A).
 MLKEM_ZETAS :: [128] u16.[
@@ -256,6 +287,20 @@ mlkem_poly_wipe :: (p: [] MlKemPoly) #effects(all) {
   }
 }
 
+mlkem_spoly_wipe :: (p: [] MlKemSPoly) #effects(all) {
+  for idx: 0..<p.count {
+    secure_zero(p[idx].c[..]);
+    #assert crypto_zeroed(p[idx].c[..]);
+  }
+}
+
+mlkem_bg_wipe :: (p: [] MlKemBG) #effects(all) {
+  for idx: 0..<p.count {
+    secure_zero(p[idx].g[..]);
+    #assert crypto_zeroed(p[idx].g[..]);
+  }
+}
+
 // Constant-time exact reduction mod 3329 for 0 <= x < 2^27 (~1.34e8).
 mlkem_mod_q :: (x: u64) -> u16 #effects(all) {
   q_est := mul_wrap(x, MLKEM_BARRETT_MUL) >> 36;
@@ -263,20 +308,6 @@ mlkem_mod_q :: (x: u64) -> u16 #effects(all) {
   ge := sub_wrap(3328, r) >> 63;
   corr := cb_ct_select64(cb_mask(ge), MLKEM_Q, 0);
   return cast,trunc(u16) sub_wrap(r, corr);
-}
-
-mlkem_add_q :: (a: u16, b: u16) -> u16 #effects(all) {
-  s := cast(u64) a + cast(u64) b;
-  ge := sub_wrap(3328, s) >> 63;
-  return cast,trunc(u16) sub_wrap(s, cb_ct_select64(cb_mask(ge), MLKEM_Q, 0));
-}
-
-mlkem_sub_q :: (a: u16, b: u16) -> u16 #effects(all) {
-  return mlkem_add_q(a, cast,trunc(u16) (MLKEM_Q - cast(u64) b));
-}
-
-mlkem_mul_q :: (a: u16, b: u16) -> u16 #effects(all) {
-  return mlkem_mod_q(mul_wrap(cast(u64) a, cast(u64) b));
 }
 
 // Compress_d(x) = round((2^d / 3329) * x) mod 2^d without division.
@@ -293,81 +324,403 @@ mlkem_decompress :: (y: u16, d: int) -> u16 #effects(all) {
   return cast,trunc(u16) ((mul_wrap(cast(u64) y, MLKEM_Q) + half) >> cast(u32) d);
 }
 
-// FIPS 203 Algorithm 9: NTT.
-mlkem_ntt :: (f: MlKemPoly) -> MlKemPoly #effects(all) {
-  r := f;
-  idx := 1;
+// Signed 16-bit Montgomery reduction: a * 2^-16 mod+- 3329 for |a| < 2^15 * 3329.
+mlkem_mont16 :: (a: s32) -> s32 #effects(all) {
+  t := cast(s32) cast,trunc(s16) mul_wrap(cast,trunc(u32) a, MLKEM_QINV_U);
+  return (a - t * MLKEM_Q_S) >> 16;
+}
+
+// Signed 64-bit Barrett reduction: maps any |v| <= 1.5e9 to [-1696, 1696] congruent mod 3329.
+mlkem_reduce_s32 :: (v: s32) -> s32 #effects(all) {
+  q := (cast(s64) v * 20642679 + cast(s64) 34359738368) >> 36; // mutant: equivalent (+-1 in multiplier/bias shifts quotient by <=1; caller canon/INTT absorbs [-1696,1696])
+  return cast,trunc(s32) (cast(s64) v - q * 3329);
+}
+
+// Branchless canonicalizer: maps any |v| <= 1.5e9 strictly to [0, 3328].
+mlkem_canon_s32 :: (v: s32) -> u16 #effects(all) {
+  r := mlkem_reduce_s32(v);
+  return cast,trunc(u16) (r + ((r >> 31) & MLKEM_Q_S));
+}
+
+// Radix-4+2 lazy Mont16 forward NTT in place on a[0..<256].
+mlkem_ntt_s32 :: (a: [] s32) #effects(all) {
+  k := 0;
   span := 128;
-  while span >= 2 {
+  while span >= 8 {
+    half := span >> 1;
+    step := span << 1;
     start := 0;
     while start < 256 {
-      zeta := MLKEM_ZETAS[idx];
-      idx += 1;
-      for j: start..<start + span {
-        t := mlkem_mul_q(zeta, r.c[j + span]);
-        r.c[j + span] = mlkem_sub_q(r.c[j], t);
-        r.c[j] = mlkem_add_q(r.c[j], t);
+      k += 1;
+      z0 := MLKEM_ZETAS_MONT[k];
+      k1 := k << 1;
+      z1 := MLKEM_ZETAS_MONT[k1];
+      z2 := MLKEM_ZETAS_MONT[k1 + 1];
+      s0 := a[start ..< start + half];
+      s1 := a[start + half ..< start + span];
+      s2 := a[start + span ..< start + span + half];
+      s3 := a[start + span + half ..< start + step];
+      for j: 0..<half {
+        x0 := s0[j]; x1 := s1[j]; x2 := s2[j]; x3 := s3[j];
+        t2 := mlkem_mont16(x2 * z0);
+        t3 := mlkem_mont16(x3 * z0);
+        y0 := x0 + t2; y2 := x0 - t2; y1 := x1 + t3; y3 := x1 - t3;
+        u1 := mlkem_mont16(y1 * z1);
+        u3 := mlkem_mont16(y3 * z2);
+        s0[j] = y0 + u1; s1[j] = y0 - u1;
+        s2[j] = y2 + u3; s3[j] = y2 - u3;
       }
-      start += 2 * span;
+      start += step;
     }
-    span /= 2;
+    k += 256 / span; // mutant: equivalent (span in {128, 32, 8}, so 257/span == 256/span)
+    span >>= 2;
   }
+  // Final Radix-2 layer (len = 2, k = 64..127).
+  for g: 0..<64 {
+    k += 1;
+    z := MLKEM_ZETAS_MONT[k];
+    b := g << 2;
+    s := a[b ..< b + 4];
+    x0 := s[0]; x2 := s[2];
+    t0 := mlkem_mont16(x2 * z);
+    s[0] = x0 + t0; s[2] = x0 - t0;
+    x1 := s[1]; x3 := s[3];
+    t1 := mlkem_mont16(x3 * z);
+    s[1] = x1 + t1; s[3] = x1 - t1;
+  }
+}
+
+// Radix-2+4 lazy Mont16 inverse NTT in place on a[0..<256] with F = 128^-1 folded into the last layer.
+mlkem_intt_s32 :: (a: [] s32) #effects(all) {
+  // First Radix-2 layer (len = 2, k = 127..64).
+  k := 127;
+  for g: 0..<64 {
+    z := MLKEM_ZETAS_MONT[k];
+    k -= 1;
+    b := g << 2;
+    s := a[b ..< b + 4];
+    x0 := s[0]; x2 := s[2];
+    s[0] = x0 + x2;
+    s[2] = mlkem_mont16((x2 - x0) * z);
+    x1 := s[1]; x3 := s[3];
+    s[1] = x1 + x3;
+    s[3] = mlkem_mont16((x3 - x1) * z);
+  }
+  // Middle Radix-4 pairs: (len = 4, 8) and (len = 16, 32).
+  span := 4;
+  while span != 64 {
+    dbl := span << 1;
+    step := span << 2;
+    kp := 128 / span - 1; // mutant: equivalent (span in {4, 16}, so 129/span == 128/span)
+    st := 0;
+    while st < 256 {
+      kR := kp << 1; kL := kR + 1;
+      zL := MLKEM_ZETAS_MONT[kL]; zR := MLKEM_ZETAS_MONT[kR]; zP := MLKEM_ZETAS_MONT[kp];
+      s0 := a[st ..< st + span];
+      s1 := a[st + span ..< st + dbl];
+      s2 := a[st + dbl ..< st + dbl + span];
+      s3 := a[st + dbl + span ..< st + step];
+      for j: 0..<span {
+        x0 := s0[j]; x1 := s1[j]; x2 := s2[j]; x3 := s3[j];
+        y0 := x0 + x1; y1 := mlkem_mont16((x1 - x0) * zL);
+        y2 := x2 + x3; y3 := mlkem_mont16((x3 - x2) * zR);
+        s0[j] = y0 + y2;
+        s2[j] = mlkem_mont16((y2 - y0) * zP);
+        s1[j] = y1 + y3;
+        s3[j] = mlkem_mont16((y3 - y1) * zP);
+      }
+      st += step;
+      kp -= 1;
+    }
+    span <<= 2;
+  }
+  // Final fused pair (len = 64, 128) with F_MONT folded in.
+  zL := MLKEM_ZETAS_MONT[3]; zR := MLKEM_ZETAS_MONT[2];
+  for j: 0..<64 {
+    x0 := a[j]; x1 := a[j + 64]; x2 := a[j + 128]; x3 := a[j + 192];
+    y0 := x0 + x1; y1 := mlkem_mont16((x1 - x0) * zL);
+    y2 := x2 + x3; y3 := mlkem_mont16((x3 - x2) * zR);
+    a[j]       = mlkem_mont16((y0 + y2) * MLKEM_F_MONT);
+    a[j + 128] = mlkem_mont16((y2 - y0) * MLKEM_Z1F_MONT);
+    a[j + 64]  = mlkem_mont16((y1 + y3) * MLKEM_F_MONT);
+    a[j + 192] = mlkem_mont16((y3 - y1) * MLKEM_Z1F_MONT);
+  }
+}
+
+// Precompute bG[i] = mont16(b[2*i + 1] * gammasMont[i]) once per vector poly.
+mlkem_precompute_bg :: (b: [] s32, out_g: [] s32) #effects(all) {
+  for i: 0..<128 {
+    out_g[i] = mlkem_mont16(b[2 * i + 1] * MLKEM_GAMMAS_MONT[i]);
+  }
+}
+
+// Deferred-reduction base-case multiply-accumulate: acc += a o b (mod Q).
+mlkem_basemul_acc_g :: (acc: [] s32, a: [] s32, b: [] s32, bg: [] s32) #effects(all) {
+  for i: 0..<128 {
+    i2 := i << 1;
+    a0 := a[i2]; a1 := a[i2 + 1];
+    b0 := b[i2]; b1 := b[i2 + 1];
+    acc[i2]     += a0 * b0 + a1 * bg[i];
+    acc[i2 + 1] += a0 * b1 + a1 * b0;
+  }
+}
+
+// FIPS 203 Algorithm 9: NTT (canonical [0, 3328]).
+mlkem_ntt :: (f: MlKemPoly) -> MlKemPoly #effects(all) {
+  s: MlKemSPoly;
+  for i: 0..<256 { s.c[i] = cast(s32) f.c[i]; }
+  mlkem_ntt_s32(s.c[..]);
+  r: MlKemPoly;
+  for i: 0..<256 { r.c[i] = mlkem_canon_s32(s.c[i]); }
   return r;
 }
 
-// FIPS 203 Algorithm 10: NTT^-1.
+// FIPS 203 Algorithm 10: NTT^-1 (canonical [0, 3328]).
 mlkem_intt :: (f: MlKemPoly) -> MlKemPoly #effects(all) {
-  r := f;
-  idx := 127;
-  span := 2;
-  while span != 256 {
-    start := 0;
-    while start < 256 {
-      zeta := MLKEM_ZETAS[idx];
-      idx -= 1;
-      for j: start..<start + span {
-        t := r.c[j];
-        r.c[j] = mlkem_add_q(t, r.c[j + span]);
-        diff := mlkem_sub_q(r.c[j + span], t);
-        r.c[j + span] = mlkem_mul_q(zeta, diff);
-      }
-      start += 2 * span;
-    }
-    span *= 2;
-  }
-  for j: 0..<256 {
-    r.c[j] = mlkem_mul_q(r.c[j], MLKEM_INTT_SCALE);
-  }
+  s: MlKemSPoly;
+  for i: 0..<256 { s.c[i] = cast(s32) f.c[i]; }
+  mlkem_intt_s32(s.c[..]);
+  r: MlKemPoly;
+  for i: 0..<256 { r.c[i] = mlkem_canon_s32(s.c[i]); }
   return r;
 }
 
 // FIPS 203 Algorithm 11 & 12: MultiplyNTTs & BaseCaseMultiply.
 mlkem_ntt_mul :: (a: MlKemPoly, b: MlKemPoly) -> MlKemPoly #effects(all) {
+  sa: MlKemSPoly; sb: MlKemSPoly; bg: MlKemBG; acc: MlKemSPoly;
+  for i: 0..<256 { sa.c[i] = cast(s32) a.c[i]; sb.c[i] = cast(s32) b.c[i]; }
+  mlkem_precompute_bg(sb.c[..], bg.g[..]);
+  mlkem_basemul_acc_g(acc.c[..], sa.c[..], sb.c[..], bg.g[..]);
   h: MlKemPoly;
-  for i: 0..<128 {
-    z := MLKEM_ZETAS[64 + (i / 2)];
-    gamma := ifx (i & 1) == 0 then z else cast,trunc(u16) (MLKEM_Q - cast(u64) z);
-    a0 := cast(u64) a.c[2 * i];
-    a1 := cast(u64) a.c[2 * i + 1];
-    b0 := cast(u64) b.c[2 * i];
-    b1 := cast(u64) b.c[2 * i + 1];
-    a1b1g := cast(u64) mlkem_mod_q(mul_wrap(a1, b1)) * cast(u64) gamma;
-    h.c[2 * i] = mlkem_mod_q(mul_wrap(a0, b0) + a1b1g);
-    h.c[2 * i + 1] = mlkem_mod_q(mul_wrap(a0, b1) + mul_wrap(a1, b0));
-  }
+  for i: 0..<256 { h.c[i] = mlkem_canon_s32(acc.c[i]); }
   return h;
 }
 
-mlkem_poly_add :: (a: MlKemPoly, b: MlKemPoly) -> MlKemPoly #effects(all) {
-  r: MlKemPoly;
-  for i: 0..<256 { r.c[i] = mlkem_add_q(a.c[i], b.c[i]); }
-  return r;
+// Specialized FIPS 203 byte packers and fused Compress/Decompress codecs.
+mlkem_pack12_s32 :: (p: [] s32, out: [] u8, out_off: int) #effects(all) {
+  for i: 0..<128 {
+    t0 := cast(u32) mlkem_canon_s32(p[2 * i]);
+    t1 := cast(u32) mlkem_canon_s32(p[2 * i + 1]);
+    o := out_off + i * 3;
+    out[o]     = cast,trunc(u8) t0;
+    out[o + 1] = cast,trunc(u8) ((t0 >> 8) | (t1 << 4));
+    out[o + 2] = cast,trunc(u8) (t1 >> 4);
+  }
 }
 
-mlkem_poly_sub :: (a: MlKemPoly, b: MlKemPoly) -> MlKemPoly #effects(all) {
-  r: MlKemPoly;
-  for i: 0..<256 { r.c[i] = mlkem_sub_q(a.c[i], b.c[i]); }
-  return r;
+mlkem_unpack12_s32 :: (src: [] u8, src_off: int, out: [] s32) #effects(all) {
+  for i: 0..<128 {
+    o := src_off + i * 3;
+    b0 := cast(s32) src[o]; b1 := cast(s32) src[o + 1]; b2 := cast(s32) src[o + 2];
+    d0 := (b0 | ((b1 & 0x0f) << 8)) - MLKEM_Q_S;
+    d1 := ((b1 >> 4) | (b2 << 4)) - MLKEM_Q_S;
+    out[2 * i]     = d0 + ((d0 >> 31) & MLKEM_Q_S);
+    out[2 * i + 1] = d1 + ((d1 >> 31) & MLKEM_Q_S);
+  }
+}
+
+mlkem_decode12_checked_s32 :: (src: [] u8, src_off: int, out: [] s32) -> bool #effects(all) {
+  for i: 0..<128 {
+    o := src_off + i * 3;
+    b0 := cast(s32) src[o]; b1 := cast(s32) src[o + 1]; b2 := cast(s32) src[o + 2];
+    d0 := b0 | ((b1 & 0x0f) << 8);
+    d1 := (b1 >> 4) | (b2 << 4);
+    if d0 >= 3329 || d1 >= 3329 { return false; }
+    out[2 * i] = d0;
+    out[2 * i + 1] = d1;
+  }
+  return true;
+}
+
+mlkem_compress1_s32 :: (v: s32) -> u32 #effects(all) {
+  x := cast(s32) mlkem_canon_s32(v);
+  return cast,trunc(u32) ((x - 833) ^ (x - 2497)) >> 31;
+}
+
+mlkem_compress_pack1 :: (p: [] s32, out: [] u8, out_off: int) #effects(all) {
+  for i: 0..<32 {
+    j := i << 3;
+    b := mlkem_compress1_s32(p[j]) |
+         (mlkem_compress1_s32(p[j + 1]) << 1) |
+         (mlkem_compress1_s32(p[j + 2]) << 2) |
+         (mlkem_compress1_s32(p[j + 3]) << 3) |
+         (mlkem_compress1_s32(p[j + 4]) << 4) |
+         (mlkem_compress1_s32(p[j + 5]) << 5) |
+         (mlkem_compress1_s32(p[j + 6]) << 6) |
+         (mlkem_compress1_s32(p[j + 7]) << 7);
+    out[out_off + i] = cast,trunc(u8) b;
+  }
+}
+
+mlkem_unpack_decompress1 :: (src: [] u8, out: [] s32) #effects(all) {
+  for i: 0..<32 {
+    j := i << 3;
+    b := cast(s32) src[i];
+    out[j]     = -(b & 1) & 1665;
+    out[j + 1] = -((b >> 1) & 1) & 1665;
+    out[j + 2] = -((b >> 2) & 1) & 1665;
+    out[j + 3] = -((b >> 3) & 1) & 1665;
+    out[j + 4] = -((b >> 4) & 1) & 1665;
+    out[j + 5] = -((b >> 5) & 1) & 1665;
+    out[j + 6] = -((b >> 6) & 1) & 1665;
+    out[j + 7] = -(b >> 7) & 1665;
+  }
+}
+
+mlkem_compress4_s32 :: (v: s32) -> u32 #effects(all) {
+  x := cast(u32) mlkem_canon_s32(v);
+  return ((x * 1260 + 131068) >> 18) & 0x0f; // mutant: equivalent (x*1260 is divisible by 4, so +131068 and +131069 yield identical >>18)
+}
+
+mlkem_compress_pack4 :: (p: [] s32, out: [] u8, out_off: int) #effects(all) {
+  for i: 0..<128 {
+    j := i << 1;
+    out[out_off + i] = cast,trunc(u8) (mlkem_compress4_s32(p[j]) | (mlkem_compress4_s32(p[j + 1]) << 4));
+  }
+}
+
+mlkem_unpack_decompress4 :: (src: [] u8, src_off: int, out: [] s32) #effects(all) {
+  for i: 0..<128 {
+    j := i << 1;
+    b := cast(s32) src[src_off + i];
+    out[j]     = ((b & 0x0f) * 3329 + 8) >> 4;
+    out[j + 1] = ((b >> 4) * 3329 + 8) >> 4;
+  }
+}
+
+mlkem_compress5_s32 :: (v: s32) -> u32 #effects(all) {
+  x := cast(u32) mlkem_canon_s32(v);
+  return ((x * 2520 + 131068) >> 18) & 0x1f; // mutant: equivalent (x*2520 is divisible by 8, so +131068 and +131069 yield identical >>18)
+}
+
+mlkem_compress_pack5 :: (p: [] s32, out: [] u8, out_off: int) #effects(all) {
+  for i: 0..<32 {
+    j := i << 3; o := out_off + i * 5;
+    t0 := mlkem_compress5_s32(p[j]);     t1 := mlkem_compress5_s32(p[j + 1]);
+    t2 := mlkem_compress5_s32(p[j + 2]); t3 := mlkem_compress5_s32(p[j + 3]);
+    t4 := mlkem_compress5_s32(p[j + 4]); t5 := mlkem_compress5_s32(p[j + 5]);
+    t6 := mlkem_compress5_s32(p[j + 6]); t7 := mlkem_compress5_s32(p[j + 7]);
+    out[o]     = cast,trunc(u8) (t0 | (t1 << 5));
+    out[o + 1] = cast,trunc(u8) ((t1 >> 3) | (t2 << 2) | (t3 << 7));
+    out[o + 2] = cast,trunc(u8) ((t3 >> 1) | (t4 << 4));
+    out[o + 3] = cast,trunc(u8) ((t4 >> 4) | (t5 << 1) | (t6 << 6));
+    out[o + 4] = cast,trunc(u8) ((t6 >> 2) | (t7 << 3));
+  }
+}
+
+mlkem_unpack_decompress5 :: (src: [] u8, src_off: int, out: [] s32) #effects(all) {
+  for i: 0..<32 {
+    j := i << 3; o := src_off + i * 5;
+    b0 := cast(s32) src[o];     b1 := cast(s32) src[o + 1]; b2 := cast(s32) src[o + 2];
+    b3 := cast(s32) src[o + 3]; b4 := cast(s32) src[o + 4];
+    out[j]     = ((b0 & 0x1f) * 3329 + 16) >> 5;
+    out[j + 1] = (((b0 >> 5) | ((b1 & 0x03) << 3)) * 3329 + 16) >> 5;
+    out[j + 2] = (((b1 >> 2) & 0x1f) * 3329 + 16) >> 5;
+    out[j + 3] = (((b1 >> 7) | ((b2 & 0x0f) << 1)) * 3329 + 16) >> 5;
+    out[j + 4] = (((b2 >> 4) | ((b3 & 0x01) << 4)) * 3329 + 16) >> 5;
+    out[j + 5] = (((b3 >> 1) & 0x1f) * 3329 + 16) >> 5;
+    out[j + 6] = (((b3 >> 6) | ((b4 & 0x07) << 2)) * 3329 + 16) >> 5;
+    out[j + 7] = ((b4 >> 3) * 3329 + 16) >> 5;
+  }
+}
+
+mlkem_compress10_s32 :: (v: s32) -> u32 #effects(all) {
+  x := cast(u64) mlkem_canon_s32(v);
+  return cast,trunc(u32) ((mul_wrap((x << 10) + 1664, MLKEM_DIV_MUL) >> 36) & 0x3ff);
+}
+
+mlkem_compress_pack10 :: (p: [] s32, out: [] u8, out_off: int) #effects(all) {
+  for i: 0..<64 {
+    j := i << 2; o := out_off + i * 5;
+    t0 := mlkem_compress10_s32(p[j]);     t1 := mlkem_compress10_s32(p[j + 1]);
+    t2 := mlkem_compress10_s32(p[j + 2]); t3 := mlkem_compress10_s32(p[j + 3]);
+    out[o]     = cast,trunc(u8) t0;
+    out[o + 1] = cast,trunc(u8) ((t0 >> 8) | (t1 << 2));
+    out[o + 2] = cast,trunc(u8) ((t1 >> 6) | (t2 << 4));
+    out[o + 3] = cast,trunc(u8) ((t2 >> 4) | (t3 << 6));
+    out[o + 4] = cast,trunc(u8) (t3 >> 2);
+  }
+}
+
+mlkem_unpack_decompress10 :: (src: [] u8, src_off: int, out: [] s32) #effects(all) {
+  for i: 0..<64 {
+    j := i << 2; o := src_off + i * 5;
+    b0 := cast(s32) src[o];     b1 := cast(s32) src[o + 1]; b2 := cast(s32) src[o + 2];
+    b3 := cast(s32) src[o + 3]; b4 := cast(s32) src[o + 4];
+    out[j]     = ((b0 | ((b1 & 0x03) << 8)) * 3329 + 512) >> 10;
+    out[j + 1] = (((b1 >> 2) | ((b2 & 0x0f) << 6)) * 3329 + 512) >> 10;
+    out[j + 2] = (((b2 >> 4) | ((b3 & 0x3f) << 4)) * 3329 + 512) >> 10;
+    out[j + 3] = (((b3 >> 6) | (b4 << 2)) * 3329 + 512) >> 10;
+  }
+}
+
+mlkem_compress11_s32 :: (v: s32) -> u32 #effects(all) {
+  x := cast(u64) mlkem_canon_s32(v);
+  return cast,trunc(u32) ((mul_wrap((x << 11) + 1664, MLKEM_DIV_MUL) >> 36) & 0x7ff);
+}
+
+mlkem_compress_pack11 :: (p: [] s32, out: [] u8, out_off: int) #effects(all) {
+  for i: 0..<32 {
+    j := i << 3; o := out_off + i * 11;
+    t0 := mlkem_compress11_s32(p[j]);     t1 := mlkem_compress11_s32(p[j + 1]);
+    t2 := mlkem_compress11_s32(p[j + 2]); t3 := mlkem_compress11_s32(p[j + 3]);
+    t4 := mlkem_compress11_s32(p[j + 4]); t5 := mlkem_compress11_s32(p[j + 5]);
+    t6 := mlkem_compress11_s32(p[j + 6]); t7 := mlkem_compress11_s32(p[j + 7]);
+    out[o]      = cast,trunc(u8) t0;
+    out[o + 1]  = cast,trunc(u8) ((t0 >> 8) | (t1 << 3));
+    out[o + 2]  = cast,trunc(u8) ((t1 >> 5) | (t2 << 6));
+    out[o + 3]  = cast,trunc(u8) (t2 >> 2);
+    out[o + 4]  = cast,trunc(u8) ((t2 >> 10) | (t3 << 1));
+    out[o + 5]  = cast,trunc(u8) ((t3 >> 7) | (t4 << 4));
+    out[o + 6]  = cast,trunc(u8) ((t4 >> 4) | (t5 << 7));
+    out[o + 7]  = cast,trunc(u8) (t5 >> 1);
+    out[o + 8]  = cast,trunc(u8) ((t5 >> 9) | (t6 << 2));
+    out[o + 9]  = cast,trunc(u8) ((t6 >> 6) | (t7 << 5));
+    out[o + 10] = cast,trunc(u8) (t7 >> 3);
+  }
+}
+
+mlkem_unpack_decompress11 :: (src: [] u8, src_off: int, out: [] s32) #effects(all) {
+  for i: 0..<32 {
+    j := i << 3; o := src_off + i * 11;
+    b0 := cast(s32) src[o];     b1 := cast(s32) src[o + 1]; b2 := cast(s32) src[o + 2];
+    b3 := cast(s32) src[o + 3]; b4 := cast(s32) src[o + 4]; b5 := cast(s32) src[o + 5];
+    b6 := cast(s32) src[o + 6]; b7 := cast(s32) src[o + 7]; b8 := cast(s32) src[o + 8];
+    b9 := cast(s32) src[o + 9]; b10 := cast(s32) src[o + 10];
+    out[j]     = ((b0 | ((b1 & 0x07) << 8)) * 3329 + 1024) >> 11;
+    out[j + 1] = (((b1 >> 3) | ((b2 & 0x3f) << 5)) * 3329 + 1024) >> 11;
+    out[j + 2] = (((b2 >> 6) | (b3 << 2) | ((b4 & 0x01) << 10)) * 3329 + 1024) >> 11;
+    out[j + 3] = (((b4 >> 1) | ((b5 & 0x0f) << 7)) * 3329 + 1024) >> 11;
+    out[j + 4] = (((b5 >> 4) | ((b6 & 0x7f) << 4)) * 3329 + 1024) >> 11;
+    out[j + 5] = (((b6 >> 7) | (b7 << 1) | ((b8 & 0x03) << 9)) * 3329 + 1024) >> 11;
+    out[j + 6] = (((b8 >> 2) | ((b9 & 0x1f) << 6)) * 3329 + 1024) >> 11;
+    out[j + 7] = (((b9 >> 5) | (b10 << 3)) * 3329 + 1024) >> 11;
+  }
+}
+
+// Single-block G(seed32 || k) = SHA3-512(33 bytes) -> 64 bytes (rate = 72).
+mlkem_hash_g33 :: (seed32: [] u8, k: u8, out64: [] u8) #effects(all) {
+  lanes: [25] u64;
+  defer { secure_zero(lanes[..]); #assert crypto_zeroed(lanes[..]); } // mutant: equivalent (erases dead stack-local sponge)
+  lanes[0] = sha3_load_le64(seed32, 0);
+  lanes[1] = sha3_load_le64(seed32, 8);
+  lanes[2] = sha3_load_le64(seed32, 16);
+  lanes[3] = sha3_load_le64(seed32, 24);
+  lanes[4] = cast(u64) k | (cast(u64) 0x06 << 8);
+  lanes[8] = cast(u64) 0x80 << 56;
+  sha3_permute(lanes[..]);
+  for w: 0..<8 { sha3_store_le64(out64, w * 8, lanes[w]); }
+}
+
+// Single-block G(a32 || b32) = SHA3-512(64 bytes) -> 64 bytes (rate = 72).
+mlkem_hash_g64 :: (a32: [] u8, b32: [] u8, out64: [] u8) #effects(all) {
+  lanes: [25] u64;
+  defer { secure_zero(lanes[..]); #assert crypto_zeroed(lanes[..]); } // mutant: equivalent (erases dead stack-local sponge)
+  for w: 0..<4 { lanes[w] = sha3_load_le64(a32, w * 8); }
+  for w: 0..<4 { lanes[4 + w] = sha3_load_le64(b32, w * 8); }
+  lanes[8] = cast(u64) 0x06 | (cast(u64) 0x80 << 56);
+  sha3_permute(lanes[..]);
+  for w: 0..<8 { sha3_store_le64(out64, w * 8, lanes[w]); }
 }
 
 // FIPS 203 Algorithm 5: ByteEncode_d (1 <= d <= 12) into out[0..<32*d].
@@ -421,55 +774,70 @@ mlkem_decode12_checked :: (src: [] u8, out: [] MlKemPoly) -> bool #effects(all) 
   return true;
 }
 
-// FIPS 203 Algorithm 7: SampleNTT(XOF(rho, col, row)) using SHAKE128.
-mlkem_sample_ntt :: (rho: [] u8, col: u8, row: u8) -> MlKemPoly #effects(all) {
-  #assert rho.count == 32;
-  sp: [1] Sha3Sponge;
-  _ = shake128_init(sp[..]);
-  _ = sha3_absorb(sp[..], rho);
-  idx_bytes := [2] u8.[col, row];
-  _ = sha3_absorb(sp[..], idx_bytes[..]);
-
-  a: MlKemPoly;
+// FIPS 203 Algorithm 7: SampleNTT(XOF(rho, col, row)) using batched 168-byte SHAKE128 blocks
+// and branchless rejection into a 257-slot local buffer (slot 256 guards j == 255).
+mlkem_sample_ntt_s32 :: (rho: [] u8, col: u8, row: u8, out: [] s32) #effects(all) {
+  lanes: [25] u64;
+  for w: 0..<4 { lanes[w] = sha3_load_le64(rho, w * 8); }
+  lanes[4] = cast(u64) col | (cast(u64) row << 8) | (cast(u64) 0x1f << 16);
+  lanes[20] = cast(u64) 0x80 << 56;
+  buf: [168] u8;
+  tmp: [257] s32;
   j := 0;
-  buf: [3] u8;
   while j < 256 {
-    _ = sha3_squeeze(sp[..], buf[..]);
-    d1 := cast(u16) buf[0] | ((cast(u16) buf[1] & 0x0f) << 8);
-    d2 := (cast(u16) buf[1] >> 4) | (cast(u16) buf[2] << 4);
-    if d1 < 3329 { a.c[j] = d1; j += 1; }
-    if d2 < 3329 && j < 256 { a.c[j] = d2; j += 1; }
+    sha3_permute(lanes[..]);
+    for w: 0..<21 { sha3_store_le64(buf[..], w * 8, lanes[w]); }
+    i := 0;
+    while i < 168 && j < 256 {
+      b0 := cast(s32) buf[i]; b1 := cast(s32) buf[i + 1]; b2 := cast(s32) buf[i + 2];
+      d1 := b0 | ((b1 & 0x0f) << 8);
+      d2 := (b1 >> 4) | (b2 << 4);
+      tmp[j] = d1;
+      j += cast(int) (cast,trunc(u32) (d1 - 3329) >> 31);
+      tmp[j] = d2;
+      j += cast(int) (cast,trunc(u32) (d2 - 3329) >> 31);
+      i += 3;
+    }
   }
-  sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge before return)
-  return a;
+  for k: 0..<256 { out[k] = tmp[k]; }
 }
 
-// FIPS 203 Algorithm 8: SamplePolyCBD_eta(PRF_eta(sigma, nonce)) for eta in {2, 3}.
-mlkem_sample_cbd :: (sigma: [] u8, nonce: u8, eta: int) -> MlKemPoly #effects(all) {
-  prf_out: [192] u8;
-  defer { secure_zero(prf_out[..]); #assert crypto_zeroed(prf_out[..]); } // mutant: equivalent (erases dead stack-local PRF bytes before return)
-  sp: [1] Sha3Sponge;
-  defer sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge before return)
-  _ = shake256_init(sp[..]);
-  _ = sha3_absorb(sp[..], sigma[0..<32]);
-  nb := [1] u8.[nonce];
-  _ = sha3_absorb(sp[..], nb[..]);
-  _ = sha3_squeeze(sp[..], prf_out[0..<64 * eta]);
-
-  f: MlKemPoly;
-  for i: 0..<256 {
-    x: u64 = 0;
-    y: u64 = 0;
-    base := 2 * i * eta;
-    for j: 0..<eta {
-      bx := base + j;
-      by := base + eta + j;
-      x += cast(u64) ((prf_out[bx / 8] >> cast(u32) (bx % 8)) & 1);
-      y += cast(u64) ((prf_out[by / 8] >> cast(u32) (by % 8)) & 1);
+// FIPS 203 Algorithm 8: SWAR SamplePolyCBD_eta(PRF_eta(sigma, nonce)) for eta in {2, 3}.
+mlkem_sample_cbd_s32 :: (sigma: [] u8, nonce: u8, eta: int, out: [] s32) #effects(all) {
+  lanes: [25] u64;
+  defer { secure_zero(lanes[..]); #assert crypto_zeroed(lanes[..]); } // mutant: equivalent (erases dead stack-local sponge)
+  for w: 0..<4 { lanes[w] = sha3_load_le64(sigma, w * 8); }
+  lanes[4] = cast(u64) nonce | (cast(u64) 0x1f << 8);
+  lanes[16] = cast(u64) 0x80 << 56;
+  sha3_permute(lanes[..]);
+  if eta == 2 {
+    m5 := cast(u64) 0x5555555555555555;
+    for w: 0..<16 {
+      t := lanes[w];
+      d := (t & m5) + ((t >> 1) & m5);
+      base := w * 16;
+      for k: 0..<16 {
+        v := (d >> cast(u32) (k * 4)) & 15;
+        out[base + k] = cast(s32) (v & 3) - cast(s32) (v >> 2);
+      }
     }
-    f.c[i] = mlkem_mod_q(x + MLKEM_Q - y);
+    return;
   }
-  return f;
+  buf: [192] u8;
+  defer { secure_zero(buf[..]); #assert crypto_zeroed(buf[..]); } // mutant: equivalent (erases dead stack-local PRF bytes)
+  for w: 0..<17 { sha3_store_le64(buf[..], w * 8, lanes[w]); } // mutant: equivalent (w=17 writes buf[136..<144], immediately overwritten below)
+  sha3_permute(lanes[..]);
+  for w: 0..<7 { sha3_store_le64(buf[..], 136 + w * 8, lanes[w]); }
+  for i: 0..<64 {
+    o := i * 3;
+    t := cast(u32) buf[o] | (cast(u32) buf[o + 1] << 8) | (cast(u32) buf[o + 2] << 16);
+    d := (t & 0x00249249) + ((t >> 1) & 0x00249249) + ((t >> 2) & 0x00249249);
+    base := i * 4;
+    for k: 0..<4 {
+      v := (d >> cast(u32) (k * 6)) & 63;
+      out[base + k] = cast(s32) (v & 7) - cast(s32) (v >> 3);
+    }
+  }
 }
 
 MlKemParams :: struct { ok: bool; k: int; eta1: int; eta2: int; du: int; dv: int; ek_bytes: int; dk_bytes: int; ct_bytes: int; }
@@ -482,82 +850,97 @@ mlkem_params :: (k: int) -> MlKemParams #effects(all) {
 }
 
 // K-PKE.Encrypt (FIPS 203 Algorithm 14), assuming ek_pke already passed decode12_checked.
-mlkem_pke_encrypt :: (p: MlKemParams, t_hat: [] MlKemPoly, rho: [] u8, m32: [] u8, r32: [] u8, ct: [] u8) #effects(all) {
-  y_hat: [4] MlKemPoly;
-  e1: [4] MlKemPoly;
+mlkem_pke_encrypt :: (p: MlKemParams, t_hat: [] MlKemSPoly, rho: [] u8, m32: [] u8, r32: [] u8, ct: [] u8) #effects(all) {
+  y_hat: [4] MlKemSPoly;
+  y_bg: [4] MlKemBG;
+  e1: [4] MlKemSPoly;
   defer {
-    mlkem_poly_wipe(y_hat[..]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
-    mlkem_poly_wipe(e1[..]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
+    mlkem_spoly_wipe(y_hat[0..<p.k]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
+    mlkem_bg_wipe(y_bg[0..<p.k]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
+    mlkem_spoly_wipe(e1[0..<p.k]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
   }
 
   nonce: u8 = 0;
   for i: 0..<p.k {
-    y_hat[i] = mlkem_ntt(mlkem_sample_cbd(r32, nonce, p.eta1));
+    mlkem_sample_cbd_s32(r32, nonce, p.eta1, y_hat[i].c[..]);
+    mlkem_ntt_s32(y_hat[i].c[..]);
+    mlkem_precompute_bg(y_hat[i].c[..], y_bg[i].g[..]);
     nonce += 1;
   }
   for i: 0..<p.k {
-    e1[i] = mlkem_sample_cbd(r32, nonce, p.eta2);
+    mlkem_sample_cbd_s32(r32, nonce, p.eta2, e1[i].c[..]);
     nonce += 1;
   }
-  e2_arr: [1] MlKemPoly;
-  defer mlkem_poly_wipe(e2_arr[..]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
-  e2_arr[0] = mlkem_sample_cbd(r32, nonce, p.eta2);
+  e2_arr: [1] MlKemSPoly;
+  defer mlkem_spoly_wipe(e2_arr[..]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
+  mlkem_sample_cbd_s32(r32, nonce, p.eta2, e2_arr[0].c[..]);
 
-  // u = INTT(A^T o y_hat) + e1;note A^T[i, j] = A[j, i] = SampleNTT(rho, col = i, row = j)!
-  u_poly: MlKemPoly;
+  // u = INTT(A^T o y_hat) + e1; note A^T[i, j] = A[j, i] = SampleNTT(rho, col = i, row = j).
+  a_ji: MlKemSPoly;
   for i: 0..<p.k {
-    acc: MlKemPoly;
+    acc: MlKemSPoly;
     for j: 0..<p.k {
-      a_ji := mlkem_sample_ntt(rho, cast(u8) i, cast(u8) j);
-      acc = mlkem_poly_add(acc, mlkem_ntt_mul(a_ji, y_hat[j]));
+      mlkem_sample_ntt_s32(rho, cast(u8) i, cast(u8) j, a_ji.c[..]);
+      mlkem_basemul_acc_g(acc.c[..], a_ji.c[..], y_hat[j].c[..], y_bg[j].g[..]);
     }
-    u_i := mlkem_poly_add(mlkem_intt(acc), e1[i]);
-    for coeff: 0..<256 { u_poly.c[coeff] = mlkem_compress(u_i.c[coeff], p.du); }
-    mlkem_byte_encode(u_poly, p.du, ct[i * 32 * p.du ..< (i + 1) * 32 * p.du]);
+    for c: 0..<256 { acc.c[c] = mlkem_reduce_s32(acc.c[c]); }
+    mlkem_intt_s32(acc.c[..]);
+    for c: 0..<256 { acc.c[c] += e1[i].c[c]; }
+    if p.du == 10 { mlkem_compress_pack10(acc.c[..], ct, i * 320); }
+    else { mlkem_compress_pack11(acc.c[..], ct, i * 352); }
   }
 
   // mu = Decompress_1(ByteDecode_1(m))
-  mu_arr: [1] MlKemPoly;
-  defer mlkem_poly_wipe(mu_arr[..]); // mutant: equivalent (erases dead stack-local message polynomial before return)
-  mu_arr[0] = mlkem_byte_decode(m32[0..<32], 1);
-  for coeff: 0..<256 { mu_arr[0].c[coeff] = mlkem_decompress(mu_arr[0].c[coeff], 1); }
+  mu_arr: [1] MlKemSPoly;
+  defer mlkem_spoly_wipe(mu_arr[..]); // mutant: equivalent (erases dead stack-local message polynomial before return)
+  mlkem_unpack_decompress1(m32, mu_arr[0].c[..]);
 
   // v = INTT(t_hat^T o y_hat) + e2 + mu
-  v_acc: MlKemPoly;
+  v_acc: MlKemSPoly;
   for j: 0..<p.k {
-    v_acc = mlkem_poly_add(v_acc, mlkem_ntt_mul(t_hat[j], y_hat[j]));
+    mlkem_basemul_acc_g(v_acc.c[..], t_hat[j].c[..], y_hat[j].c[..], y_bg[j].g[..]);
   }
-  v := mlkem_poly_add(mlkem_poly_add(mlkem_intt(v_acc), e2_arr[0]), mu_arr[0]);
-  v_comp: MlKemPoly;
-  for coeff: 0..<256 { v_comp.c[coeff] = mlkem_compress(v.c[coeff], p.dv); }
+  for c: 0..<256 { v_acc.c[c] = mlkem_reduce_s32(v_acc.c[c]); }
+  mlkem_intt_s32(v_acc.c[..]);
+  for c: 0..<256 { v_acc.c[c] += e2_arr[0].c[c] + mu_arr[0].c[c]; }
   u_total := p.k * 32 * p.du;
-  mlkem_byte_encode(v_comp, p.dv, ct[u_total ..< u_total + 32 * p.dv]);
+  if p.dv == 4 { mlkem_compress_pack4(v_acc.c[..], ct, u_total); }
+  else { mlkem_compress_pack5(v_acc.c[..], ct, u_total); }
 }
 
 // K-PKE.Decrypt (FIPS 203 Algorithm 15).
 mlkem_pke_decrypt :: (p: MlKemParams, dk_pke: [] u8, ct: [] u8, m_out32: [] u8) #effects(all) {
-  s_hat: [4] MlKemPoly;
-  defer mlkem_poly_wipe(s_hat[..]); // mutant: equivalent (erases dead stack-local secret key polynomial before return)
+  s_hat: [4] MlKemSPoly;
+  s_bg: [4] MlKemBG;
+  defer {
+    mlkem_spoly_wipe(s_hat[0..<p.k]); // mutant: equivalent (erases dead stack-local secret key polynomial before return)
+    mlkem_bg_wipe(s_bg[0..<p.k]); // mutant: equivalent (erases dead stack-local secret key polynomial before return)
+  }
   for i: 0..<p.k {
-    s_hat[i] = mlkem_byte_decode(dk_pke[i * 384 ..< (i + 1) * 384], 12);
+    mlkem_unpack12_s32(dk_pke, i * 384, s_hat[i].c[..]);
+    mlkem_precompute_bg(s_hat[i].c[..], s_bg[i].g[..]);
   }
 
-  s_dot_u: MlKemPoly;
+  s_dot_u: MlKemSPoly;
+  u_i: MlKemSPoly;
   for i: 0..<p.k {
-    u_i := mlkem_byte_decode(ct[i * 32 * p.du ..< (i + 1) * 32 * p.du], p.du);
-    for coeff: 0..<256 { u_i.c[coeff] = mlkem_decompress(u_i.c[coeff], p.du); }
-    s_dot_u = mlkem_poly_add(s_dot_u, mlkem_ntt_mul(s_hat[i], mlkem_ntt(u_i)));
+    if p.du == 10 { mlkem_unpack_decompress10(ct, i * 320, u_i.c[..]); }
+    else { mlkem_unpack_decompress11(ct, i * 352, u_i.c[..]); }
+    mlkem_ntt_s32(u_i.c[..]);
+    mlkem_basemul_acc_g(s_dot_u.c[..], u_i.c[..], s_hat[i].c[..], s_bg[i].g[..]);
   }
+  for c: 0..<256 { s_dot_u.c[c] = mlkem_reduce_s32(s_dot_u.c[c]); }
+  mlkem_intt_s32(s_dot_u.c[..]);
 
   u_total := p.k * 32 * p.du;
-  v_prime := mlkem_byte_decode(ct[u_total ..< u_total + 32 * p.dv], p.dv);
-  for coeff: 0..<256 { v_prime.c[coeff] = mlkem_decompress(v_prime.c[coeff], p.dv); }
+  v_prime: MlKemSPoly;
+  if p.dv == 4 { mlkem_unpack_decompress4(ct, u_total, v_prime.c[..]); }
+  else { mlkem_unpack_decompress5(ct, u_total, v_prime.c[..]); }
 
-  w: [1] MlKemPoly;
-  defer mlkem_poly_wipe(w[..]); // mutant: equivalent (erases dead stack-local decrypted polynomial before return)
-  w[0] = mlkem_poly_sub(v_prime, mlkem_intt(s_dot_u));
-  for coeff: 0..<256 { w[0].c[coeff] = mlkem_compress(w[0].c[coeff], 1); }
-  mlkem_byte_encode(w[0], 1, m_out32[0..<32]);
+  w: [1] MlKemSPoly;
+  defer mlkem_spoly_wipe(w[..]); // mutant: equivalent (erases dead stack-local decrypted polynomial before return)
+  for c: 0..<256 { w[0].c[c] = v_prime.c[c] - s_dot_u.c[c]; }
+  mlkem_compress_pack1(w[0].c[..], m_out32, 0);
 }
 
 // FIPS 203 Algorithm 16: ML-KEM.KeyGen_internal(d, z).
@@ -566,42 +949,44 @@ mlkem_keygen_k :: (k: int, seed64: [] u8, ek: [] u8, dk: [] u8) -> bool #effects
   if !p.ok || seed64.count != MLKEM_SEED_BYTES || ek.count < p.ek_bytes || dk.count < p.dk_bytes { return false; }
 
   // (rho, sigma) <- G(d || k)
-  dk_in: [33] u8;
   rho_sigma: [64] u8;
   defer {
-    secure_zero(dk_in[..]); #assert crypto_zeroed(dk_in[..]); // mutant: equivalent (erases dead stack-local seed before return)
     secure_zero(rho_sigma[..]); #assert crypto_zeroed(rho_sigma[..]); // mutant: equivalent (erases dead stack-local derived secret before return)
   }
-  dk_in[32] = cast(u8) p.k;
-  for i: 0..<32 { dk_in[i] = seed64[i]; }
-  _ = sha3_512_bytes(dk_in[..], rho_sigma[..]);
+  mlkem_hash_g33(seed64, cast(u8) p.k, rho_sigma[..]);
 
-  s_hat: [4] MlKemPoly;
-  e_hat: [4] MlKemPoly;
+  s_hat: [4] MlKemSPoly;
+  s_bg: [4] MlKemBG;
+  e_hat: [4] MlKemSPoly;
   defer {
-    mlkem_poly_wipe(s_hat[..]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
-    mlkem_poly_wipe(e_hat[..]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
+    mlkem_spoly_wipe(s_hat[0..<p.k]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
+    mlkem_bg_wipe(s_bg[0..<p.k]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
+    mlkem_spoly_wipe(e_hat[0..<p.k]); // mutant: equivalent (erases dead stack-local secret polynomial before return)
   }
 
   nonce: u8 = 0;
   for i: 0..<p.k {
-    s_hat[i] = mlkem_ntt(mlkem_sample_cbd(rho_sigma[32..<64], nonce, p.eta1));
+    mlkem_sample_cbd_s32(rho_sigma[32..<64], nonce, p.eta1, s_hat[i].c[..]);
+    mlkem_ntt_s32(s_hat[i].c[..]);
+    mlkem_precompute_bg(s_hat[i].c[..], s_bg[i].g[..]);
     nonce += 1;
   }
   for i: 0..<p.k {
-    e_hat[i] = mlkem_ntt(mlkem_sample_cbd(rho_sigma[32..<64], nonce, p.eta1));
+    mlkem_sample_cbd_s32(rho_sigma[32..<64], nonce, p.eta1, e_hat[i].c[..]);
+    mlkem_ntt_s32(e_hat[i].c[..]);
     nonce += 1;
   }
 
+  a_ij: MlKemSPoly;
   for i: 0..<p.k {
-    acc: MlKemPoly;
+    acc: MlKemSPoly;
     for j: 0..<p.k {
-      a_ij := mlkem_sample_ntt(rho_sigma[0..<32], cast(u8) j, cast(u8) i);
-      acc = mlkem_poly_add(acc, mlkem_ntt_mul(a_ij, s_hat[j]));
+      mlkem_sample_ntt_s32(rho_sigma[..], cast(u8) j, cast(u8) i, a_ij.c[..]);
+      mlkem_basemul_acc_g(acc.c[..], a_ij.c[..], s_hat[j].c[..], s_bg[j].g[..]);
     }
-    t_i := mlkem_poly_add(acc, e_hat[i]);
-    mlkem_byte_encode(t_i, 12, ek[i * 384 ..< (i + 1) * 384]);
-    mlkem_byte_encode(s_hat[i], 12, dk[i * 384 ..< (i + 1) * 384]);
+    for c: 0..<256 { acc.c[c] = mlkem_reduce_s32(acc.c[c]) + e_hat[i].c[c]; }
+    mlkem_pack12_s32(acc.c[..], ek, i * 384);
+    mlkem_pack12_s32(s_hat[i].c[..], dk, i * 384);
   }
   for i: 0..<32 { ek[384 * p.k + i] = rho_sigma[i]; }
 
@@ -623,20 +1008,18 @@ mlkem_encaps_k :: (k: int, ek: [] u8, m32: [] u8, ct: [] u8, ss: [] u8) -> bool 
   if !p.ok || ek.count != p.ek_bytes || m32.count != MLKEM_SYM_BYTES || ct.count < p.ct_bytes || ss.count < MLKEM_SYM_BYTES {
     return false;
   }
-  t_hat: [4] MlKemPoly;
+  t_hat: [4] MlKemSPoly;
   for i: 0..<p.k {
-    if !mlkem_decode12_checked(ek[i * 384 ..< (i + 1) * 384], t_hat[i ..< i + 1]) { return false; }
+    if !mlkem_decode12_checked_s32(ek, i * 384, t_hat[i].c[..]) { return false; }
   }
 
-  g_in: [64] u8;
+  h_ek: [32] u8;
   kr: [64] u8;
   defer {
-    secure_zero(g_in[..]); #assert crypto_zeroed(g_in[..]); // mutant: equivalent (erases dead stack-local m||H(ek) before return)
     secure_zero(kr[..]); #assert crypto_zeroed(kr[..]); // mutant: equivalent (erases dead stack-local K||r before return)
   }
-  for i: 0..<32 { g_in[i] = m32[i]; }
-  _ = sha3_256_bytes(ek, g_in[32..<64]);
-  _ = sha3_512_bytes(g_in[..], kr[..]);
+  _ = sha3_256_bytes(ek, h_ek[..]);
+  mlkem_hash_g64(m32, h_ek[..], kr[..]);
 
   mlkem_pke_encrypt(p, t_hat[0..<p.k], ek[384 * p.k ..< 384 * p.k + 32], m32, kr[32..<64], ct[0..<p.ct_bytes]);
   for i: 0..<32 { ss[i] = kr[i]; }
@@ -654,33 +1037,27 @@ mlkem_decaps_k :: (k: int, dk: [] u8, ct: [] u8, ss: [] u8) -> bool #effects(all
   ek := dk[ek_off ..< h_off];
 
   // Validate encapsulated ek coefficients and H(ek) == h (FIPS 203 section 7.3).
-  t_hat: [4] MlKemPoly;
+  t_hat: [4] MlKemSPoly;
   for i: 0..<p.k {
-    if !mlkem_decode12_checked(ek[i * 384 ..< (i + 1) * 384], t_hat[i ..< i + 1]) { return false; }
+    if !mlkem_decode12_checked_s32(ek, i * 384, t_hat[i].c[..]) { return false; }
   }
   h_check: [32] u8;
   _ = sha3_256_bytes(ek, h_check[..]);
   if cb_ct_equal(h_check[..], dk[h_off ..< z_off]) != CB_MAX64 { return false; }
 
   m_prime: [32] u8;
-  g_in: [64] u8;
   kr_prime: [64] u8;
   k_bar: [32] u8;
   ct_prime: [MLKEM1024_CT_BYTES] u8;
   defer {
     secure_zero(m_prime[..]); #assert crypto_zeroed(m_prime[..]); // mutant: equivalent (erases dead stack-local m_prime before return)
-    secure_zero(g_in[..]); #assert crypto_zeroed(g_in[..]); // mutant: equivalent (erases dead stack-local g_in before return)
     secure_zero(kr_prime[..]); #assert crypto_zeroed(kr_prime[..]); // mutant: equivalent (erases dead stack-local kr_prime before return)
     secure_zero(k_bar[..]); #assert crypto_zeroed(k_bar[..]); // mutant: equivalent (erases dead stack-local k_bar before return)
-    secure_zero(ct_prime[..]); #assert crypto_zeroed(ct_prime[..]); // mutant: equivalent (erases dead stack-local ct_prime before return)
+    secure_zero(ct_prime[0..<p.ct_bytes]); #assert crypto_zeroed(ct_prime[0..<p.ct_bytes]); // mutant: equivalent (erases dead stack-local ct_prime before return)
   }
 
   mlkem_pke_decrypt(p, dk[0..<ek_off], ct, m_prime[..]);
-  for i: 0..<32 {
-    g_in[i] = m_prime[i];
-    g_in[32 + i] = dk[h_off + i];
-  }
-  _ = sha3_512_bytes(g_in[..], kr_prime[..]);
+  mlkem_hash_g64(m_prime[..], dk[h_off ..< z_off], kr_prime[..]);
 
   // k_bar <- J(z || c) = SHAKE256(z || c, 32)
   sp: [1] Sha3Sponge;
@@ -722,4 +1099,108 @@ mlkem1024_decaps_seed :: (seed64: [] u8, ct: [] u8, ss: [] u8) -> bool #export_c
   defer { secure_zero(dk[..]); #assert crypto_zeroed(dk[..]); } // mutant: equivalent (erases dead stack-local dk before return)
   if !mlkem1024_keygen_internal(seed64, ek[..], dk[..]) { return false; }
   return mlkem1024_decaps_internal(dk[..], ct, ss);
+}
+
+#test "Noble ML-KEM seam checks: reduce_s32, canon_s32, fused Compress/Decompress packers and pack12/unpack12" #steps 400000000 {
+  // Wipe checks
+  sp_w: [1] MlKemSPoly; bg_w: [1] MlKemBG;
+  sp_w[0].c[0] = 1234; bg_w[0].g[0] = -777;
+  mlkem_spoly_wipe(sp_w[..]);
+  mlkem_bg_wipe(bg_w[..]);
+  #assert crypto_zeroed(sp_w[0].c[..]) && crypto_zeroed(bg_w[0].g[..]);
+
+  // Extremal signed Barrett reduction and canonicalization
+  extremes := [14] s32.[-1500000000, -600000000, -50000, -3330, -3329, -1665, -1, 0, 1, 1664, 3328, 3329, 600000000, 1500000000];
+  for v: extremes {
+    r := mlkem_reduce_s32(v);
+    #assert r >= -1696 && r <= 1696;
+    c := mlkem_canon_s32(v);
+    want := cast(u16) (((cast(s64) v % 3329) + 3329) % 3329);
+    #assert c == want;
+  }
+
+  // Sweep all 3329 residues through Compress_d/Decompress_d fused packers vs FIPS 203 reference
+  for blk: 0..<14 {
+    p_ref: MlKemPoly; p_s: MlKemSPoly;
+    for i: 0..<256 {
+      v := (blk * 256 + i) % 3329;
+      p_ref.c[i] = cast(u16) v;
+      p_s.c[i] = cast(s32) v - (ifx (i & 1) == 1 then 3329 else 0);
+    }
+
+    // d = 12 pack/unpack
+    b12_a: [384] u8; b12_b: [384] u8; u12: MlKemSPoly;
+    mlkem_byte_encode(p_ref, 12, b12_a[..]);
+    mlkem_pack12_s32(p_s.c[0..<256], b12_b[..], 0);
+    #assert cb_ct_equal(b12_a[..], b12_b[..]) == CB_MAX64;
+    mlkem_unpack12_s32(b12_b[..], 0, u12.c[0..<256]);
+    for i: 0..<256 { #assert u12.c[i] == cast(s32) p_ref.c[i]; }
+
+    // d = 1
+    c1_ref: MlKemPoly; b1_a: [32] u8; b1_b: [32] u8; d1: MlKemSPoly;
+    for i: 0..<256 { c1_ref.c[i] = mlkem_compress(p_ref.c[i], 1); }
+    mlkem_byte_encode(c1_ref, 1, b1_a[..]);
+    mlkem_compress_pack1(p_s.c[0..<256], b1_b[..], 0);
+    #assert cb_ct_equal(b1_a[..], b1_b[..]) == CB_MAX64;
+    mlkem_unpack_decompress1(b1_b[..], d1.c[0..<256]);
+    for i: 0..<256 { #assert d1.c[i] == cast(s32) mlkem_decompress(c1_ref.c[i], 1); }
+
+    // d = 4
+    c4_ref: MlKemPoly; b4_a: [128] u8; b4_b: [128] u8; d4: MlKemSPoly;
+    for i: 0..<256 { c4_ref.c[i] = mlkem_compress(p_ref.c[i], 4); }
+    mlkem_byte_encode(c4_ref, 4, b4_a[..]);
+    mlkem_compress_pack4(p_s.c[0..<256], b4_b[..], 0);
+    #assert cb_ct_equal(b4_a[..], b4_b[..]) == CB_MAX64;
+    mlkem_unpack_decompress4(b4_b[..], 0, d4.c[0..<256]);
+    for i: 0..<256 { #assert d4.c[i] == cast(s32) mlkem_decompress(c4_ref.c[i], 4); }
+
+    // d = 5
+    c5_ref: MlKemPoly; b5_a: [160] u8; b5_b: [160] u8; d5: MlKemSPoly;
+    for i: 0..<256 { c5_ref.c[i] = mlkem_compress(p_ref.c[i], 5); }
+    mlkem_byte_encode(c5_ref, 5, b5_a[..]);
+    mlkem_compress_pack5(p_s.c[0..<256], b5_b[..], 0);
+    #assert cb_ct_equal(b5_a[..], b5_b[..]) == CB_MAX64;
+    mlkem_unpack_decompress5(b5_b[..], 0, d5.c[0..<256]);
+    for i: 0..<256 { #assert d5.c[i] == cast(s32) mlkem_decompress(c5_ref.c[i], 5); }
+
+    // d = 10
+    c10_ref: MlKemPoly; b10_a: [320] u8; b10_b: [320] u8; d10: MlKemSPoly;
+    for i: 0..<256 { c10_ref.c[i] = mlkem_compress(p_ref.c[i], 10); }
+    mlkem_byte_encode(c10_ref, 10, b10_a[..]);
+    mlkem_compress_pack10(p_s.c[0..<256], b10_b[..], 0);
+    #assert cb_ct_equal(b10_a[..], b10_b[..]) == CB_MAX64;
+    mlkem_unpack_decompress10(b10_b[..], 0, d10.c[0..<256]);
+    for i: 0..<256 { #assert d10.c[i] == cast(s32) mlkem_decompress(c10_ref.c[i], 10); }
+
+    // d = 11
+    c11_ref: MlKemPoly; b11_a: [352] u8; b11_b: [352] u8; d11: MlKemSPoly;
+    for i: 0..<256 { c11_ref.c[i] = mlkem_compress(p_ref.c[i], 11); }
+    mlkem_byte_encode(c11_ref, 11, b11_a[..]);
+    mlkem_compress_pack11(p_s.c[0..<256], b11_b[..], 0);
+    #assert cb_ct_equal(b11_a[..], b11_b[..]) == CB_MAX64;
+    mlkem_unpack_decompress11(b11_b[..], 0, d11.c[0..<256]);
+    for i: 0..<256 { #assert d11.c[i] == cast(s32) mlkem_decompress(c11_ref.c[i], 11); }
+  }
+
+  // Exhaustive Decompress_11 sweep across all 2048 11-bit values at every lane 0..7
+  for lane_shift: 0..<8 {
+    for blk: 0..<8 {
+      y11_p: MlKemPoly; b11_y: [352] u8; d11_y: MlKemSPoly;
+      for i: 0..<256 { y11_p.c[i] = cast(u16) ((blk * 256 + i + lane_shift) & 0x7ff); }
+      mlkem_byte_encode(y11_p, 11, b11_y[..]);
+      mlkem_unpack_decompress11(b11_y[..], 0, d11_y.c[..]);
+      for i: 0..<256 { #assert d11_y.c[i] == cast(s32) mlkem_decompress(y11_p.c[i], 11); }
+    }
+  }
+
+  // Non-canonical 12-bit input wraps mod 3329 in unpack12_s32 and refuses in decode12_checked_s32
+  nc12: [384] u8; nc_out: MlKemSPoly;
+  nc12[0] = 0xff; nc12[1] = 0xff; nc12[2] = 0xff; // 4095 -> 766
+  mlkem_unpack12_s32(nc12[..], 0, nc_out.c[..]);
+  #assert nc_out.c[0] == 766 && nc_out.c[1] == 766;
+  #assert !mlkem_decode12_checked_s32(nc12[..], 0, nc_out.c[..]);
+  nc12[0] = 0x00; nc12[1] = 0x0d; nc12[2] = 0xd0; // 3328, 3328 -> valid
+  #assert mlkem_decode12_checked_s32(nc12[..], 0, nc_out.c[..]) && nc_out.c[0] == 3328 && nc_out.c[1] == 3328;
+  nc12[1] = 0x1d; // 3328, 3329 -> invalid d1
+  #assert !mlkem_decode12_checked_s32(nc12[..], 0, nc_out.c[..]);
 }

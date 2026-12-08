@@ -1,10 +1,13 @@
 // NIST FIPS 205 Stateless Hash-Based Digital Signature Standard (`SLH-DSA`).
 //
-// Public `#export_c` C11 / `wasm32` / Coax entrypoints across six official NIST
-// FIPS 205 parameter sets (`OpenAgentsInc/coax#3`):
+// Public `#export_c` C11 / `wasm32` / Coax entrypoints across all twelve official NIST
+// FIPS 205 parameter sets:
 //   - `SLH-DSA-SHA2-128s`  (`0`), `SLH-DSA-SHAKE-128s` (`1`)
 //   - `SLH-DSA-SHA2-256s`  (`2`), `SLH-DSA-SHAKE-256s` (`3`)
 //   - `SLH-DSA-SHA2-128f`  (`4`), `SLH-DSA-SHAKE-128f` (`5`)
+//   - `SLH-DSA-SHA2-192s`  (`6`), `SLH-DSA-SHAKE-192s` (`7`)
+//   - `SLH-DSA-SHA2-192f`  (`8`), `SLH-DSA-SHAKE-192f` (`9`)
+//   - `SLH-DSA-SHA2-256f` (`10`), `SLH-DSA-SHAKE-256f` (`11`)
 #load "slh_dsa-kernel.coax";
 #authority;
 

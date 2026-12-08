@@ -1,0 +1,213 @@
+// IETF X-Wing (draft-connolly-cfrg-xwing-kem): Hybrid Post-Quantum / Classical
+// Key Encapsulation Mechanism combining ML-KEM-768 (FIPS 203) and X25519 (RFC 7748)
+// with domain-separated SHA3-256 combiner label `\.//^\`.
+#load "ml_kem.coax";
+#load "x25519.coax";
+#authority;
+
+XWING_SEED_BYTES :: 32;
+XWING_RAND_BYTES :: 64;
+XWING_PK_BYTES :: 1216;
+XWING_SK_BYTES :: 32;
+XWING_EXPANDED_SK_BYTES :: 2464;
+XWING_CT_BYTES :: 1120;
+XWING_SS_BYTES :: 32;
+
+// Domain-separation label `\.//^\` (6 bytes, draft-connolly-cfrg-xwing-kem).
+XWING_LABEL :: [6] u8.[0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c];
+// Packed lane 16: `\.//^\` || 0x06 (SHA3-256 pad) || 0x80 (final pad bit), little-endian.
+XWING_LANE16 :: cast(u64) 0x80065c5e2f2f2e5c;
+
+// Single-block SHA3-256 combiner:
+// SHA3-256(ss_M (32) || ss_X (32) || ct_X (32) || pk_X (32) || "\.//^\" (6)) (134 bytes < 136B rate).
+xwing_combiner :: (ss_m32: [] u8, ss_x32: [] u8, ct_x32: [] u8, pk_x32: [] u8, ss_out32: [] u8) #effects(all) {
+  lanes: [25] u64;
+  defer { secure_zero(lanes[..]); #assert crypto_zeroed(lanes[..]); } // mutant: equivalent (erases dead stack-local sponge)
+  for w: 0..<4 {
+    lanes[w]      = sha3_load_le64(ss_m32, w * 8);
+    lanes[4 + w]  = sha3_load_le64(ss_x32, w * 8);
+    lanes[8 + w]  = sha3_load_le64(ct_x32, w * 8);
+    lanes[12 + w] = sha3_load_le64(pk_x32, w * 8);
+  }
+  lanes[16] = XWING_LANE16;
+  sha3_permute(lanes[..]);
+  for w: 0..<4 { sha3_store_le64(ss_out32, w * 8, lanes[w]); }
+}
+
+// Expand 32-byte X-Wing seed into pk (1216 B) and expanded secret key (2464 B = dk_M || sk_X || pk_X).
+xwing_keygen_expanded :: (seed32: [] u8, pk1216: [] u8, sk_exp2464: [] u8) -> bool #export_c #effects(all) {
+  if seed32.count != XWING_SEED_BYTES || pk1216.count < XWING_PK_BYTES || sk_exp2464.count < XWING_EXPANDED_SK_BYTES {
+    return false;
+  }
+  expanded: [96] u8;
+  defer { secure_zero(expanded[..]); #assert crypto_zeroed(expanded[..]); } // mutant: equivalent (erases dead stack-local seed expansion)
+  _ = shake256_bytes(seed32, expanded[..]);
+
+  if !mlkem768_keygen_internal(expanded[0..<64], pk1216, sk_exp2464) {
+    return false; // mutant: equivalent (validated exact sizes above)
+  }
+  _ = x25519_public_from_secret(expanded[64..<96], pk1216[MLKEM768_EK_BYTES ..< XWING_PK_BYTES]);
+  for i: 0..<32 {
+    sk_exp2464[MLKEM768_DK_BYTES + i] = expanded[64 + i];
+    sk_exp2464[MLKEM768_DK_BYTES + 32 + i] = pk1216[MLKEM768_EK_BYTES + i];
+  }
+  return true;
+}
+
+// Generate X-Wing public key (1216 B) and compact secret key (32 B = seed) from 32-byte seed.
+xwing_keygen :: (seed32: [] u8, pk1216: [] u8, sk32: [] u8) -> bool #export_c #effects(all) {
+  if sk32.count < XWING_SK_BYTES { return false; }
+  sk_exp: [XWING_EXPANDED_SK_BYTES] u8;
+  defer { secure_zero(sk_exp[..]); #assert crypto_zeroed(sk_exp[..]); } // mutant: equivalent (erases dead stack-local expanded sk)
+  if !xwing_keygen_expanded(seed32, pk1216, sk_exp[..]) { return false; }
+  for i: 0..<32 { sk32[i] = seed32[i]; }
+  return true;
+}
+
+// Encapsulate to pk1216 using 64-byte randomness (m32 || ek_X32) -> ct1120, ss32.
+xwing_encaps :: (pk1216: [] u8, rand64: [] u8, ct1120: [] u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  if pk1216.count != XWING_PK_BYTES || rand64.count != XWING_RAND_BYTES || ct1120.count < XWING_CT_BYTES || ss32.count < XWING_SS_BYTES {
+    return false;
+  }
+  ss_m: [32] u8;
+  ss_x: [32] u8;
+  defer {
+    secure_zero(ss_m[..]); #assert crypto_zeroed(ss_m[..]); // mutant: equivalent (erases dead stack-local ML-KEM shared secret)
+    secure_zero(ss_x[..]); #assert crypto_zeroed(ss_x[..]); // mutant: equivalent (erases dead stack-local X25519 shared secret)
+  }
+  if !mlkem768_encaps_internal(pk1216[0..<MLKEM768_EK_BYTES], rand64[0..<32], ct1120, ss_m[..]) {
+    return false;
+  }
+  _ = x25519_public_from_secret(rand64[32..<64], ct1120[MLKEM768_CT_BYTES ..< XWING_CT_BYTES]);
+  _ = x25519_scalarmult(rand64[32..<64], pk1216[MLKEM768_EK_BYTES ..< XWING_PK_BYTES], ss_x[..]);
+  xwing_combiner(ss_m[..], ss_x[..], ct1120[MLKEM768_CT_BYTES ..< XWING_CT_BYTES], pk1216[MLKEM768_EK_BYTES ..< XWING_PK_BYTES], ss32[0..<32]);
+  return true;
+}
+
+// Decapsulate ct1120 using pre-expanded secret key (2464 B) -> ss32.
+xwing_decaps_expanded :: (sk_exp2464: [] u8, ct1120: [] u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  if sk_exp2464.count != XWING_EXPANDED_SK_BYTES || ct1120.count != XWING_CT_BYTES || ss32.count < XWING_SS_BYTES {
+    return false;
+  }
+  ss_m: [32] u8;
+  ss_x: [32] u8;
+  defer {
+    secure_zero(ss_m[..]); #assert crypto_zeroed(ss_m[..]); // mutant: equivalent (erases dead stack-local ML-KEM shared secret)
+    secure_zero(ss_x[..]); #assert crypto_zeroed(ss_x[..]); // mutant: equivalent (erases dead stack-local X25519 shared secret)
+  }
+  if !mlkem768_decaps_internal(sk_exp2464[0..<MLKEM768_DK_BYTES], ct1120[0..<MLKEM768_CT_BYTES], ss_m[..]) {
+    return false;
+  }
+  _ = x25519_scalarmult(sk_exp2464[MLKEM768_DK_BYTES ..< MLKEM768_DK_BYTES + 32], ct1120[MLKEM768_CT_BYTES ..< XWING_CT_BYTES], ss_x[..]);
+  xwing_combiner(ss_m[..], ss_x[..], ct1120[MLKEM768_CT_BYTES ..< XWING_CT_BYTES], sk_exp2464[MLKEM768_DK_BYTES + 32 ..< XWING_EXPANDED_SK_BYTES], ss32[0..<32]);
+  return true;
+}
+
+// Decapsulate ct1120 from compact 32-byte X-Wing secret key seed -> ss32.
+xwing_decaps :: (sk32: [] u8, ct1120: [] u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  if sk32.count != XWING_SK_BYTES || ct1120.count != XWING_CT_BYTES || ss32.count < XWING_SS_BYTES {
+    return false;
+  }
+  pk_tmp: [XWING_PK_BYTES] u8;
+  sk_exp: [XWING_EXPANDED_SK_BYTES] u8;
+  defer { secure_zero(sk_exp[..]); #assert crypto_zeroed(sk_exp[..]); } // mutant: equivalent (erases dead stack-local expanded sk)
+  if !xwing_keygen_expanded(sk32, pk_tmp[..], sk_exp[..]) { return false; } // mutant: equivalent (validated exact sizes above)
+  return xwing_decaps_expanded(sk_exp[..], ct1120, ss32);
+}
+
+#test "X-Wing combiner and boundary size refusals" {
+  pk: [XWING_PK_BYTES] u8; sk: [XWING_SK_BYTES] u8; sk_exp: [XWING_EXPANDED_SK_BYTES] u8;
+  ct: [XWING_CT_BYTES] u8; ss_e: [XWING_SS_BYTES] u8; ss_d: [XWING_SS_BYTES] u8; ss_dx: [XWING_SS_BYTES] u8;
+  seed: [32] u8; rand: [64] u8;
+  // Direct single-block combiner check against sha3_256_bytes reference
+  ss_m: [32] u8; ss_x: [32] u8; ct_x: [32] u8; pk_x: [32] u8;
+  comb_in: [134] u8; want: [32] u8; got: [32] u8;
+  for i: 0..<32 {
+    ss_m[i] = cast(u8) (i + 1); ss_x[i] = cast(u8) (i + 33);
+    ct_x[i] = cast(u8) (i + 65); pk_x[i] = cast(u8) (i + 97);
+    comb_in[i] = ss_m[i]; comb_in[32 + i] = ss_x[i];
+    comb_in[64 + i] = ct_x[i]; comb_in[96 + i] = pk_x[i];
+  }
+  for i: 0..<6 { comb_in[128 + i] = XWING_LABEL[i]; }
+  #assert sha3_256_bytes(comb_in[..], want[..]);
+  xwing_combiner(ss_m[..], ss_x[..], ct_x[..], pk_x[..], got[..]);
+  #assert cb_ct_equal(got[..], want[..]) == CB_MAX64;
+
+  // Non-canonical ML-KEM ek inside pk refuses encaps; corrupted dk inside sk_exp refuses decaps_expanded
+  bad_pk: [XWING_PK_BYTES] u8; bad_pk[0] = 0x01; bad_pk[1] = 0x0d;
+  #assert !xwing_encaps(bad_pk[..], rand[..], ct[..], ss_e[..]);
+  bad_sk_exp: [XWING_EXPANDED_SK_BYTES] u8; bad_sk_exp[MLKEM768_DK_BYTES - 64] = 0x01;
+  #assert !xwing_decaps_expanded(bad_sk_exp[..], ct[..], ss_dx[..]);
+
+  // Boundary size refusals
+  #assert !xwing_keygen_expanded(seed[0..<31], pk[..], sk_exp[..]);
+  #assert !xwing_keygen_expanded(seed[..], pk[0..<1215], sk_exp[..]);
+  #assert !xwing_keygen_expanded(seed[..], pk[..], sk_exp[0..<2463]);
+  #assert !xwing_keygen(seed[0..<31], pk[..], sk[..]);
+  #assert !xwing_keygen(seed[..], pk[0..<1215], sk[..]);
+  #assert !xwing_keygen(seed[..], pk[..], sk[0..<31]);
+  #assert !xwing_encaps(pk[0..<1215], rand[..], ct[..], ss_e[..]);
+  #assert !xwing_encaps(pk[..], rand[0..<63], ct[..], ss_e[..]);
+  #assert !xwing_encaps(pk[..], rand[..], ct[0..<1119], ss_e[..]);
+  #assert !xwing_encaps(pk[..], rand[..], ct[..], ss_e[0..<31]);
+  #assert !xwing_decaps_expanded(sk_exp[0..<2463], ct[..], ss_dx[..]);
+  #assert !xwing_decaps_expanded(sk_exp[..], ct[0..<1119], ss_dx[..]);
+  #assert !xwing_decaps_expanded(sk_exp[..], ct[..], ss_dx[0..<31]);
+  #assert !xwing_decaps(sk[0..<31], ct[..], ss_d[..]);
+  #assert !xwing_decaps(sk[..], ct[0..<1119], ss_d[..]);
+  #assert !xwing_decaps(sk[..], ct[..], ss_d[0..<31]);
+}
+
+#test "official IETF X-Wing vector 0 (keygen, encaps, decaps, expanded decaps)" #steps 800000000 {
+  pk: [XWING_PK_BYTES] u8; sk: [XWING_SK_BYTES] u8; sk_exp: [XWING_EXPANDED_SK_BYTES] u8;
+  ct: [XWING_CT_BYTES] u8; ss_e: [XWING_SS_BYTES] u8; ss_d: [XWING_SS_BYTES] u8; ss_dx: [XWING_SS_BYTES] u8;
+  digest: [32] u8; seed: [32] u8; rand: [64] u8;
+  for i: 0..<64 { rand[i] = 0x64; }
+  #assert xwing_keygen(seed[..], pk[..], sk[..]);
+  #assert cb_ct_equal(sk[..], seed[..]) == CB_MAX64;
+  #assert sha3_256_bytes(pk[..], digest[..]) && sha3_same(digest[..], "11da78b4461862f89e2c545304ac972ac55ff353c82fc0a63e980212caf65e8e");
+  #assert xwing_encaps(pk[..], rand[..], ct[..], ss_e[..]);
+  #assert sha3_256_bytes(ct[..], digest[..]) && sha3_same(digest[..], "a6c94289a7c98cf0f05f72acd506782b1a2561aa7102e8b9b4be270828abb0d7");
+  #assert sha3_same(ss_e[..], "e5ba94031ea6efd69c09c254f6d9783136ba6037e2d4c43bcccf19d6f3f4343a");
+  #assert xwing_decaps(sk[..], ct[..], ss_d[..]) && cb_ct_equal(ss_d[..], ss_e[..]) == CB_MAX64;
+  #assert xwing_keygen_expanded(seed[..], pk[..], sk_exp[..]);
+  #assert xwing_decaps_expanded(sk_exp[..], ct[..], ss_dx[..]) && cb_ct_equal(ss_dx[..], ss_e[..]) == CB_MAX64;
+  // Valid sk_exp with bad lengths must refuse in decaps_expanded
+  sk_exp_long: [XWING_EXPANDED_SK_BYTES + 1] u8;
+  for i: 0..<XWING_EXPANDED_SK_BYTES { sk_exp_long[i] = sk_exp[i]; }
+  ct_long: [XWING_CT_BYTES + 1] u8;
+  for i: 0..<XWING_CT_BYTES { ct_long[i] = ct[i]; }
+  #assert !xwing_decaps_expanded(sk_exp_long[..], ct[..], ss_dx[..]);
+  #assert !xwing_decaps_expanded(sk_exp[..], ct_long[..], ss_dx[..]);
+  #assert !xwing_decaps_expanded(sk_exp[..], ct[..], ss_dx[0..<31]);
+}
+
+#test "official IETF X-Wing vectors 1..2 and implicit rejection" #steps 800000000 {
+  pk: [XWING_PK_BYTES] u8; sk: [XWING_SK_BYTES] u8; ct: [XWING_CT_BYTES] u8;
+  ss_e: [XWING_SS_BYTES] u8; ss_d: [XWING_SS_BYTES] u8; digest: [32] u8;
+  seed: [32] u8; rand: [64] u8;
+
+  for i: 0..<32 { seed[i] = 0x01; }
+  for i: 0..<64 { rand[i] = 0x65; }
+  #assert xwing_keygen(seed[..], pk[..], sk[..]);
+  #assert sha3_256_bytes(pk[..], digest[..]) && sha3_same(digest[..], "60068c4c0bfc7421bb1cb4a4202bf0ef75ee27e61bf2f6b08780869485cc736a");
+  #assert xwing_encaps(pk[..], rand[..], ct[..], ss_e[..]);
+  #assert sha3_256_bytes(ct[..], digest[..]) && sha3_same(digest[..], "5554631fc4bcbef8bc8a4e93bb7f03557ca737ee0c3913ea05346309c693442d");
+  #assert sha3_same(ss_e[..], "750300db25bff9620e893c2c6fcab9bf04d7f2e543b5b39420485626fa274908");
+  #assert xwing_decaps(sk[..], ct[..], ss_d[..]) && cb_ct_equal(ss_d[..], ss_e[..]) == CB_MAX64;
+
+  for i: 0..<32 { seed[i] = 0x02; }
+  for i: 0..<64 { rand[i] = 0x66; }
+  #assert xwing_keygen(seed[..], pk[..], sk[..]);
+  #assert sha3_256_bytes(pk[..], digest[..]) && sha3_same(digest[..], "f8f2160a2a76ddb0a9adc6f681d5da40e9e2af6e6cee22088343fce189c162d0");
+  #assert xwing_encaps(pk[..], rand[..], ct[..], ss_e[..]);
+  #assert sha3_256_bytes(ct[..], digest[..]) && sha3_same(digest[..], "bc9b01021aca363b27d3ba6bb3569b01c3bfb95479991593499bc1890407b8bb");
+  #assert sha3_same(ss_e[..], "87292f18b2e7af74bb8839ddee15e832d2f4bfac14dc84f824906d951436aafa");
+  #assert xwing_decaps(sk[..], ct[..], ss_d[..]) && cb_ct_equal(ss_d[..], ss_e[..]) == CB_MAX64;
+
+  // Tampered ML-KEM or X25519 ciphertext yields a different shared secret (implicit rejection)
+  bad_ct := ct; bad_ct[10] ^= 0x80;
+  #assert xwing_decaps(sk[..], bad_ct[..], ss_d[..]) && cb_ct_equal(ss_d[..], ss_e[..]) == 0;
+  bad_ct = ct; bad_ct[XWING_CT_BYTES - 1] ^= 0x01;
+  #assert xwing_decaps(sk[..], bad_ct[..], ss_d[..]) && cb_ct_equal(ss_d[..], ss_e[..]) == 0;
+}
