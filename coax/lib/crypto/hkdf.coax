@@ -53,20 +53,34 @@ hkdf_extract_checked :: (salt:[]u8,ikm:[]u8,out:[]u8,overlap:bool)->u32 #effects
 hkdf_blocks :: (length:int)->int #effects(all) {return (length+31)/32;}
 hkdf_expand_checked :: (prk:[]u8,info:[]u8,out:[]u8,length:int,overlap:bool)->u32 #effects(all) {
   status:=hkdf_expand_request(prk.count,info.count,out.count,length,overlap);if status!=SHA_OK {return status;}
-  base:[224]u8;defer {secure_zero(base[..]);#assert crypto_zeroed(base[..]);}status=hmac_sha256_init_checked(base[..],prk,false);if status!=SHA_OK {return status;}
-  staged:[HKDF_MAX_OUTPUT]u8;defer {secure_zero(staged[..]);#assert crypto_zeroed(staged[..]);}previous:[32]u8;defer {secure_zero(previous[..]);#assert crypto_zeroed(previous[..]);}previous_count:=0;
-  // Complete blocks are staged, including a final partial block's unused
-  // suffix. Only the requested prefix is copied to caller output afterward.
-  for block:0..<hkdf_blocks(length) {
-    work:=base;
-    defer {secure_zero(work[..]);#assert crypto_zeroed(work[..]);}
-    status=hmac_sha256_update_checked(work[..],previous[0..<previous_count],false);if status!=SHA_OK {return status;}
-    status=hmac_sha256_update_checked(work[..],info,false);if status!=SHA_OK {return status;}
-    count:=[1]u8.[cast(u8)(block+1)];
-    status=hmac_sha256_update_checked(work[..],count[..],false);if status!=SHA_OK {return status;}
-    status=hmac_sha256_final_checked(work[..],previous[..],false);if status!=SHA_OK {return status;}
-    for i:0..<32 {staged[block*32+i]=previous[i];}
-    previous_count=32;
+  if length == 0 { return SHA_OK; }
+  inner_h: [8] u32; defer {secure_zero(inner_h[..]);#assert crypto_zeroed(inner_h[..]);}
+  outer_h: [8] u32; defer {secure_zero(outer_h[..]);#assert crypto_zeroed(outer_h[..]);}
+  unused: [1] u32;
+  hmac_sha256_midstates(prk, inner_h[..], outer_h[..], unused[..]);
+  msg: [32 + HKDF_MAX_INFO + 1] u8; defer {secure_zero(msg[..]);#assert crypto_zeroed(msg[..]);}
+  previous: [32] u8; defer {secure_zero(previous[..]);#assert crypto_zeroed(previous[..]);}
+  previous_count := 0;
+  blocks := hkdf_blocks(length);
+  for block: 0..<blocks {
+    for i: 0..<previous_count { msg[i] = previous[i]; }
+    for i: 0..<info.count { msg[previous_count + i] = info[i]; }
+    msg_len := previous_count + info.count;
+    msg[msg_len] = cast(u8) (block + 1);
+    hmac_sha256_from_midstates(inner_h[..], outer_h[..], msg[0..<(msg_len + 1)], previous[..], unused[..]);
+    take := length - block * 32;
+    if take > 32 { take = 32; } // mutant: equivalent // at take == 32 both branches keep take == 32
+    for i: 0..<take { out[block * 32 + i] = previous[i]; }
+    previous_count = 32;
   }
-  for i:0..<length {out[i]=staged[i];}return SHA_OK;
+  return SHA_OK;
+}
+#test "HKDF expand covers 1-byte and exact 32-byte boundaries" {
+  prk: [32] u8; info := [2] u8.[0xaa, 0xbb]; o1: [1] u8; o32: [32] u8; o33: [33] u8;
+  for i: 0..<32 { prk[i] = cast(u8) i; }
+  #assert hkdf_expand_checked(prk[..], info[..], o1[..], 1, false) == SHA_OK;
+  #assert hkdf_expand_checked(prk[..], info[..], o32[..], 32, false) == SHA_OK;
+  #assert hkdf_expand_checked(prk[..], info[..], o33[..], 33, false) == SHA_OK;
+  #assert o1[0] == o32[0];
+  for i: 0..<32 { #assert o32[i] == o33[i]; }
 }

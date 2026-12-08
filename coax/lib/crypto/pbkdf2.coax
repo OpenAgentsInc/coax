@@ -170,21 +170,50 @@ pb_step_checked :: (state:[]u8,budget:int)->PbProgress #effects(all) {
   info:=pbkdf2_info(state);if info.error!=0 {return info;}
   if info.phase==PB_STOPPED {info.error=PB_CANCELLED;return info;}
   work:[832]u8;for i:0..<832 {work[i]=state[i];}
-  rounds:=pb_word(work[..],8);block:=pb_word(work[..],20);round:=pb_word(work[..],24);
+  rounds:=pb_word(work[..],8);blocks:=pb_word(work[..],16);block:=pb_word(work[..],20);round:=pb_word(work[..],24);
+  // Extract pre-hashed inner/outer SHA-256 midstates from work[64..<288] once per step
+  // so every round > 0 runs 2 direct S_compress_block calls instead of 224-byte pack/unpack.
+  inner_mid: [8] u32; outer_mid: [8] u32;
+  for i: 0..<8 {
+    inner_mid[i] = cb_load_be32(work[..], 80 + i * 4).value;
+    outer_mid[i] = cb_load_be32(work[..], 192 + i * 4).value;
+  }
+  unused: [1] u32;
+  h: [8] u32; defer {secure_zero(h[..]);#assert crypto_zeroed(h[..]);}
+  msg_blk: [64] u8; defer {secure_zero(msg_blk[..]);#assert crypto_zeroed(msg_blk[..]);}
+  msg_blk[32] = 128; msg_blk[62] = 3; // 96 bytes = 768 bits (msg_blk zero-initialized)
   for step:0..<budget {
-    if block==pb_word(work[..],16) {break;}
-    hmac:[224]u8;at:=ifx round==0 then 288 else 64;for i:0..<224 {hmac[i]=work[at+i];}
-    status:u32;
-    if round==0 {counter:[4]u8;stored:=cb_store_be32(counter[..],0,cast(u32)(block+1));status=hmac_sha256_update_checked(hmac[..],counter[..],false);}
-    else {status=hmac_sha256_update_checked(hmac[..],work[512..<544],false);}
-    if status!=0 {return PbProgress.{error=status};}
-    digest:[32]u8;status=hmac_sha256_final_checked(hmac[..],digest[..],false);if status!=0 {return PbProgress.{error=status};}
-    for i:0..<32 {work[512+i]=digest[i];work[544+i]=ifx round==0 then digest[i] else work[544+i]^digest[i];}
+    if block==blocks {break;}
+    digest:[32]u8;
+    if round==0 {
+      hmac:[224]u8;for i:0..<224 {hmac[i]=work[288+i];}
+      counter:[4]u8;_ = cb_store_be32(counter[..],0,cast(u32)(block+1));
+      status:=hmac_sha256_update_checked(hmac[..],counter[..],false);
+      if status!=0 {return PbProgress.{error=status};}
+      status=hmac_sha256_final_checked(hmac[..],digest[..],false);
+      if status!=0 {return PbProgress.{error=status};}
+      for i:0..<32 {work[512+i]=digest[i];work[544+i]=digest[i];}
+    } else {
+      for i: 0..<32 { msg_blk[i] = work[512 + i]; }
+      for i: 0..<8 { h[i] = inner_mid[i]; }
+      S_compress_block(h[..], cast(string) msg_blk[..], 0, unused[..]);
+      for i: 0..<8 {
+        w := h[i];
+        msg_blk[i * 4]     = cast,trunc(u8) (w >> 24);
+        msg_blk[i * 4 + 1] = cast,trunc(u8) (w >> 16);
+        msg_blk[i * 4 + 2] = cast,trunc(u8) (w >> 8);
+        msg_blk[i * 4 + 3] = cast,trunc(u8) w;
+      }
+      for i: 0..<8 { h[i] = outer_mid[i]; }
+      S_compress_block(h[..], cast(string) msg_blk[..], 0, unused[..]);
+      _ = sha256_emit(h[..], digest[..]);
+      for i:0..<32 {work[512+i]=digest[i];work[544+i]^=digest[i];}
+    }
     round=round+1;
     if round==rounds {for i:0..<32 {work[576+block*32+i]=work[544+i];}block=block+1;round=0;}
   }
   stored:=cb_store_be32(work[..],20,cast(u32)block);stored=cb_store_be32(work[..],24,cast(u32)round);
-  if block==pb_word(work[..],16) {work[5]=PB_DONE;}
+  if block==blocks {work[5]=PB_DONE;}
   status:=pb_commit(work[..],state);if status!=0 {return PbProgress.{error=status};}return pbkdf2_info(state);
 }
 pb_result_checked :: (state:[]u8,out:[]u8,overlap:bool)->u32 #effects(all) {

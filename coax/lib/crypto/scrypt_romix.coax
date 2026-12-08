@@ -87,9 +87,15 @@ romix_params :: (r:int,n:int,memory:int)->bool #effects(all) {
 romix_output_admit :: (size:int,capacity:int,overlap:bool)->bool #effects(all) {
   return capacity>=size && capacity<=CB_MAX_BYTES && !overlap;
 }
+romix_copy :: (dst: [] u8, src: [] u8, n: int) #effects(all) {
+  for i: 0..<n { dst[i] = src[i]; }
+}
+romix_xor :: (dst: [] u8, src: [] u8, n: int) #effects(all) {
+  for i: 0..<n { dst[i] ^= src[i]; }
+}
 romix_complete_step :: (state:[]RomixState,next:[]u8,size:int,ok:bool)->bool #effects(all) {
   if !ok {state[0].phase=0;return false;}
-  for i:0..<size {state[0].x[i]=next[i];}
+  romix_copy(state[0].x[0..<size], next[0..<size], size);
   state[0].index+=1;
   if state[0].index==state[0].n {
     if state[0].phase==ROMIX_FILL {state[0].phase=ROMIX_MIX;state[0].index=0;}
@@ -121,13 +127,13 @@ romix_step :: (state:[]RomixState,memory:[]u8,budget:int,overlap:bool)->bool #ex
     if state[0].phase==ROMIX_DONE {break;}
     if state[0].phase==ROMIX_FILL {
       base:=state[0].index*size;
-      for i:0..<size {memory[base+i]=state[0].x[i];}
+      romix_copy(memory[base..<base+size], state[0].x[0..<size], size);
     } else {
       // RFC Integerify selects a password-derived memory address. This
       // construction is intentionally not presented as constant-time.
       word:=cb_load_le64(state[0].x[..],size-64).value;
       selected:=cast(int)(word & cast(u64)(state[0].n-1));base:=selected*size;
-      for i:0..<size {state[0].x[i]^=memory[base+i];}
+      romix_xor(state[0].x[0..<size], memory[base..<base+size], size);
     }
     ok:=blockmix_owned(state[0].x[0..<size],state[0].block[..],state[0].next[0..<size],state[0].r,false);
     success=romix_complete_step(state,state[0].next[..],size,ok);

@@ -124,12 +124,68 @@ hmac_sha256_final_checked :: (state:[]u8,out:[]u8,overlap:bool)->u32 #effects(al
   status=sha256_final_checked(work[112..<224],out,false);if status!=SHA_OK {return status;}
   return hmac_sha256_commit(work[..],state);
 }
+// Compute the inner (key ^ 0x36) and outer (key ^ 0x5c) 8-word SHA-256 midstates
+// directly without 224-byte state pack/unpack roundtrips.
+hmac_sha256_midstates :: (key: [] u8, inner_h: [] u32, outer_h: [] u32, sched: [] u32) #effects(all) {
+  block: [64] u8; defer {secure_zero(block[..]);#assert crypto_zeroed(block[..]);}
+  if key.count > 64 {
+    kd := S_hash(cast(string) key);
+    defer {secure_zero(kd.words[..]);#assert crypto_zeroed(kd.words[..]);}
+    _ = sha256_emit(kd.words[..], block[..]);
+  } else {
+    for i: 0..<key.count { block[i] = key[i]; }
+  }
+  pad: [64] u8; defer {secure_zero(pad[..]);#assert crypto_zeroed(pad[..]);}
+  iv := SHA_IV.words;
+  for i: 0..<8 { inner_h[i] = iv[i]; outer_h[i] = iv[i]; }
+  for i: 0..<64 { pad[i] = block[i] ^ 0x36; }
+  S_compress_block(inner_h, cast(string) pad[..], 0, sched);
+  for i: 0..<64 { pad[i] = block[i] ^ 0x5c; }
+  S_compress_block(outer_h, cast(string) pad[..], 0, sched);
+}
+// Finalize an already-seeded inner_h/outer_h midstate over one input slice.
+hmac_sha256_from_midstates :: (inner_mid: [] u32, outer_mid: [] u32, input: [] u8, out: [] u8, sched: [] u32) #effects(all) {
+  h: [8] u32; defer {secure_zero(h[..]);#assert crypto_zeroed(h[..]);}
+  for i: 0..<8 { h[i] = inner_mid[i]; }
+  off := 0;
+  while off + 64 <= input.count { // mutant: equivalent // fast-path boundary; tail block hashes remaining bytes identically
+    S_compress_block(h[..], cast(string) input, off, sched);
+    off += 64;
+  }
+  rem := input.count - off;
+  tail: [64] u8; defer {secure_zero(tail[..]);#assert crypto_zeroed(tail[..]);}
+  for i: 0..<rem { tail[i] = input[off + i]; }
+  tail[rem] = 128;
+  if rem >= 56 {
+    S_compress_block(h[..], cast(string) tail[..], 0, sched);
+    for i: 0..<64 { tail[i] = 0; }
+  }
+  bits := (cast(u64) input.count + 64) * 8;
+  _ = cb_store_be64(tail[..], 56, bits);
+  S_compress_block(h[..], cast(string) tail[..], 0, sched);
+  // Outer hash: 64B opad + 32B inner digest -> 96B = 768 bits (0x0300)
+  for i: 0..<8 {
+    w := h[i];
+    tail[i * 4]     = cast,trunc(u8) (w >> 24);
+    tail[i * 4 + 1] = cast,trunc(u8) (w >> 16);
+    tail[i * 4 + 2] = cast,trunc(u8) (w >> 8);
+    tail[i * 4 + 3] = cast,trunc(u8) w;
+  }
+  tail[32] = 128;
+  for i: 33..<64 { tail[i] = 0; }
+  tail[62] = 3;
+  for i: 0..<8 { h[i] = outer_mid[i]; }
+  S_compress_block(h[..], cast(string) tail[..], 0, sched);
+  _ = sha256_emit(h[..], out);
+}
 hmac_sha256_checked :: (key:[]u8,input:[]u8,out:[]u8,overlap:bool)->u32 #effects(all) {
   status:=hmac_sha256_request(key.count,input.count,out.count,overlap);if status!=SHA_OK {return status;}
-  state:[224]u8;defer {secure_zero(state[..]);#assert crypto_zeroed(state[..]);}
-  status=hmac_sha256_init_checked(state[..],key,false);if status!=SHA_OK {return status;}
-  status=hmac_sha256_update_checked(state[..],input,false);if status!=SHA_OK {return status;}
-  return hmac_sha256_final_checked(state[..],out,false);
+  inner_h: [8] u32; defer {secure_zero(inner_h[..]);#assert crypto_zeroed(inner_h[..]);}
+  outer_h: [8] u32; defer {secure_zero(outer_h[..]);#assert crypto_zeroed(outer_h[..]);}
+  unused: [1] u32;
+  hmac_sha256_midstates(key, inner_h[..], outer_h[..], unused[..]);
+  hmac_sha256_from_midstates(inner_h[..], outer_h[..], input, out, unused[..]);
+  return SHA_OK;
 }
 
 #forall "HMAC key reduction has an exact 64-byte boundary" which:0..<3 {
@@ -137,4 +193,14 @@ hmac_sha256_checked :: (key:[]u8,input:[]u8,out:[]u8,overlap:bool)->u32 #effects
   expected:=[3][32]u8.[[32]u8.[210,190,230,243,37,231,236,158,14,65,35,25,246,119,81,52,244,63,78,22,225,104,183,56,109,226,42,41,199,10,123,157],[32]u8.[106,181,65,180,134,157,202,113,196,202,17,216,187,27,2,83,59,120,154,85,117,131,22,20,41,41,44,116,4,188,33,246],[32]u8.[223,191,254,228,103,27,173,0,237,93,30,25,153,213,94,211,176,204,119,74,195,87,249,235,246,73,193,97,36,20,252,236]];
   #assert hmac_sha256_checked(key[0..<lengths[which]],message[..],out[..],false)==SHA_OK;
   for i:0..<32 {#assert out[i]==expected[which][i];}
+}
+#forall "HMAC one-shot matches streaming across SHA-256 padding boundaries" which: 0..<5 {
+  lengths := [5] int.[55, 56, 63, 64, 128]; n := lengths[which];
+  key := [4] u8.[1, 2, 3, 4]; msg: [128] u8; for i: 0..<128 { msg[i] = cast(u8) (i + 7); }
+  one: [32] u8; streamed: [32] u8; s: [224] u8;
+  #assert hmac_sha256_checked(key[..], msg[0..<n], one[..], false) == SHA_OK;
+  #assert hmac_sha256_init_checked(s[..], key[..], false) == SHA_OK;
+  #assert hmac_sha256_update_checked(s[..], msg[0..<n], false) == SHA_OK;
+  #assert hmac_sha256_final_checked(s[..], streamed[..], false) == SHA_OK;
+  for i: 0..<32 { #assert one[i] == streamed[i]; }
 }

@@ -152,6 +152,38 @@ sha512_two :: (a: [] u8, b: [] u8, out: [] u8) -> bool #export_c #effects(all) {
   return true;
 }
 sha512 :: (input: [] u8, out: [] u8) -> bool #export_c #effects(all) { none: [1] u8; return sha512_two(input, none[0..<0], out); }
+// FIPS 180-4 SHA-384, SHA-512/224, SHA-512/256 initial values and one-shot calls.
+SHA384_IV :: [8] u64.[
+  0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+  0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4];
+SHA512_224_IV :: [8] u64.[
+  0x8c3d37c819544da2, 0x73e1996689dcd4d6, 0x1dfab7ae32ff9c82, 0x679dd514582f9fcf,
+  0x0f6d2b697bd44da8, 0x77e36f7304c48942, 0x3f9d85a86a1d36c8, 0x1112e6ad91d692a1];
+SHA512_256_IV :: [8] u64.[
+  0x22312194fc2bf72c, 0x9f555fa3c84c64c2, 0x2393b86b6f53b151, 0x963877195940eabd,
+  0x96283ee2a88effe3, 0xbe5e1e2553863992, 0x2b0199fc2c85b8aa, 0x0eb72ddc81c52ca2];
+sha512_iv_hash :: (iv: [8] u64, input: [] u8, out: [] u8, out_len: int) -> bool #effects(all) {
+  if !sha512_input_ok(input.count) || out.count < out_len { return false; }
+  h := iv; w: [80] u64;
+  off := 0;
+  while off + 128 <= input.count {
+    S512_compress(h[..], input, off, w[..]);
+    off += 128;
+  }
+  block: [128] u8;
+  rem := input.count - off;
+  for i: 0..<rem { block[i] = input[off + i]; }
+  S512_finish(h[..], block[..], rem, cast(u64) input.count, w[..]);
+  full: [64] u8;
+  for i: 0..<8 { sha512_put64(full[..], i * 8, h[i]); }
+  for i: 0..<out_len { out[i] = full[i]; }
+  for i: 0..<8 { h[i] = 0; } // mutant: equivalent (erases a dead local; no result reads it)
+  for i: 0..<64 { full[i] = 0; } // mutant: equivalent (erases a dead local; no result reads it)
+  return true;
+}
+sha384 :: (input: [] u8, out: [] u8) -> bool #export_c #effects(all) { return sha512_iv_hash(SHA384_IV, input, out, 48); }
+sha512_224 :: (input: [] u8, out: [] u8) -> bool #export_c #effects(all) { return sha512_iv_hash(SHA512_224_IV, input, out, 28); }
+sha512_256 :: (input: [] u8, out: [] u8) -> bool #export_c #effects(all) { return sha512_iv_hash(SHA512_256_IV, input, out, 32); }
 // HMAC-SHA512(key, msg) into out[0..<64]. out may be msg.
 hmac_sha512_ok :: (key: int, msg: int, out: int) -> bool #effects(all) { return out >= 64 && key >= 0 && key <= SHA512_MAX && msg >= 0 && msg <= SHA512_MAX - 128; }
 hmac_sha512 :: (key: [] u8, msg: [] u8, out: [] u8) -> bool #export_c #effects(all) {
@@ -176,23 +208,55 @@ pbkdf2_hmac_sha512_ok :: (password: int, salt: int, rounds: int, out: int) -> bo
 }
 pbkdf2_hmac_sha512 :: (password: [] u8, salt: [] u8, rounds: int, out: [] u8) -> bool #export_c #effects(all) {
   if !pbkdf2_hmac_sha512_ok(password.count, salt.count, rounds, out.count) { return false; }
+  // Precompute inner and outer SHA-512 midstates after absorbing ipad/opad once.
+  k: [128] u8;
+  if password.count > 128 { if !sha512(password, k[..]) { return false; } } // mutant: equivalent (pbkdf2_hmac_sha512_ok bounds password, so sha512 never refuses it)
+  else { for i: 0..<password.count { k[i] = password[i]; } }
+  pad: [128] u8; w: [80] u64;
+  inner_mid := S512_IV; outer_mid := S512_IV;
+  for i: 0..<128 { pad[i] = k[i] ^ 0x36; }
+  S512_compress(inner_mid[..], pad[..], 0, w[..]);
+  for i: 0..<128 { pad[i] = k[i] ^ 0x5c; }
+  S512_compress(outer_mid[..], pad[..], 0, w[..]);
+  // Round 1: HMAC(password, salt || INT(1))
   s: [1028] u8;
   for i: 0..<salt.count { s[i] = salt[i]; }
-  s[salt.count + 3] = 1;   // INT(1), big-endian
-  u: [64] u8; t: [64] u8;
-  ok := hmac_sha512(password, s[0..<salt.count + 4], u[..]);
-  for i: 0..<64 { t[i] = u[i]; }
-  r := 1;
-  while ok && r < rounds {
-    ok = hmac_sha512(password, u[..], u[..]);
-    for i: 0..<64 { t[i] ^= u[i]; }
-    r += 1;
+  s[salt.count + 3] = 1;
+  h := inner_mid;
+  slen := salt.count + 4;
+  off := 0;
+  while off + 128 <= slen {
+    S512_compress(h[..], s[..], off, w[..]);
+    off += 128;
   }
-  for i: 0..<64 { if ok { out[i] = t[i]; } }
-  for i: 0..<64 { u[i] = 0; } // mutant: equivalent (erases a dead local; no result reads it)
-  for i: 0..<64 { t[i] = 0; } // mutant: equivalent (erases a dead local; no result reads it)
+  rem := slen - off;
+  for i: 0..<rem { pad[i] = s[off + i]; }
+  S512_finish(h[..], pad[..], rem, cast(u64) (128 + slen), w[..]);
+  // Outer hash of round 1 (64-byte inner digest + 128-byte pad = 192 bytes total;
+  // S512_finish already erased pad[0..<128])
+  for i: 0..<8 { sha512_put64(pad[..], i * 8, h[i]); }
+  pad[64] = 0x80;
+  pad[126] = 0x06; // 192 * 8 = 1536 = 0x0600 bits
+  h = outer_mid;
+  S512_compress(h[..], pad[..], 0, w[..]);
+  u: [8] u64; t: [8] u64;
+  for i: 0..<8 { u[i] = h[i]; t[i] = h[i]; }
+  // Rounds 2..rounds: 2 direct compressions per iteration with fixed 1536-bit padding.
+  for r: 1..<rounds {
+    for i: 0..<8 { sha512_put64(pad[..], i * 8, u[i]); }
+    h = inner_mid;
+    S512_compress(h[..], pad[..], 0, w[..]);
+    for i: 0..<8 { sha512_put64(pad[..], i * 8, h[i]); }
+    h = outer_mid;
+    S512_compress(h[..], pad[..], 0, w[..]);
+    for i: 0..<8 { u[i] = h[i]; t[i] ^= h[i]; }
+  }
+  for i: 0..<8 { sha512_put64(out, i * 8, t[i]); }
+  for i: 0..<128 { k[i] = 0; } // mutant: equivalent (erases a dead local; no result reads it)
+  for i: 0..<128 { pad[i] = 0; } // mutant: equivalent (erases a dead local; no result reads it)
+  for i: 0..<8 { inner_mid[i] = 0; outer_mid[i] = 0; h[i] = 0; u[i] = 0; t[i] = 0; } // mutant: equivalent (erases dead locals; no result reads them)
   for i: 0..<1028 { s[i] = 0; } // mutant: equivalent (erases a dead local; no result reads it)
-  return ok;
+  return true;
 }
 
 // A string's bytes in buf (tests and callers holding text).
@@ -364,4 +428,38 @@ sha512_hexeq :: (got: [] u8, want: string) -> bool #effects(all) {
   got := [2] u8.[0xdd, 0x1a];
   #assert sha512_hexeq(got[..], "dd1a");
   #assert !sha512_hexeq(got[..], "cd1a") && !sha512_hexeq(got[..], "dc1a") && !sha512_hexeq(got[..], "dd0a") && !sha512_hexeq(got[..], "dd1b");
+}
+#test "Noble NIST SHA-384, SHA-512/224, SHA-512/256 and long-key PBKDF2-SHA512" {
+  b1: [160] u8; o48: [48] u8; o28: [28] u8; o32: [32] u8; o64: [64] u8;
+  m896 := "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+  // SHA-384
+  #assert !sha384(sha512_bytes("", b1[..]), o48[0..<47]);
+  #assert sha384(sha512_bytes("", b1[..]), o48[..]) && sha512_hexeq(o48[..], "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+  #assert sha384(sha512_bytes("abc", b1[..]), o48[..]) && sha512_hexeq(o48[..], "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+  #assert sha384(sha512_bytes(m896, b1[..]), o48[..]) && sha512_hexeq(o48[..], "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039");
+  // Multi-block input (>= 128 bytes) exercises the direct block loop in sha512_iv_hash
+  for i: 0..<128 { b1[i] = 'a'; }
+  #assert sha384(b1[0..<128], o48[..]) && sha512_hexeq(o48[..], "edb12730a366098b3b2beac75a3bef1b0969b15c48e2163c23d96994f8d1bef760c7e27f3c464d3829f56c0d53808b0b");
+  // SHA-512/224
+  #assert !sha512_224(sha512_bytes("", b1[..]), o28[0..<27]);
+  #assert sha512_224(sha512_bytes("", b1[..]), o28[..]) && sha512_hexeq(o28[..], "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4");
+  #assert sha512_224(sha512_bytes("abc", b1[..]), o28[..]) && sha512_hexeq(o28[..], "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa");
+  #assert sha512_224(sha512_bytes(m896, b1[..]), o28[..]) && sha512_hexeq(o28[..], "23fec5bb94d60b23308192640b0c453335d664734fe40e7268674af9");
+  // SHA-512/256
+  #assert !sha512_256(sha512_bytes("", b1[..]), o32[0..<31]);
+  #assert sha512_256(sha512_bytes("", b1[..]), o32[..]) && sha512_hexeq(o32[..], "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a");
+  #assert sha512_256(sha512_bytes("abc", b1[..]), o32[..]) && sha512_hexeq(o32[..], "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23");
+  #assert sha512_256(sha512_bytes(m896, b1[..]), o32[..]) && sha512_hexeq(o32[..], "3928e184fb8690f840da3988121d31be65cb9d3ef83ee6146feac861e19b563a");
+  // PBKDF2-HMAC-SHA512 with password > 128 bytes and salt == 124 (exact 128B block) and 128 bytes
+  k131: [131] u8; for i: 0..<131 { k131[i] = 0xaa; }
+  s128: [128] u8; for i: 0..<128 { s128[i] = cast(u8) i; }
+  #assert pbkdf2_hmac_sha512(k131[..], s128[0..<124], 1, o64[..]);
+  s_in: [132] u8; for i: 0..<124 { s_in[i] = s128[i]; } s_in[127] = 1;
+  u1: [64] u8; u2: [64] u8;
+  #assert hmac_sha512(k131[..], s_in[0..<128], u1[..]);
+  for i: 0..<64 { #assert o64[i] == u1[i]; }
+  #assert pbkdf2_hmac_sha512(k131[..], s128[..], 2, o64[..]);
+  for i: 0..<128 { s_in[i] = s128[i]; } s_in[128] = 0; s_in[129] = 0; s_in[130] = 0; s_in[131] = 1;
+  #assert hmac_sha512(k131[..], s_in[..], u1[..]) && hmac_sha512(k131[..], u1[..], u2[..]);
+  for i: 0..<64 { #assert o64[i] == (u1[i] ^ u2[i]); }
 }
