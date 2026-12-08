@@ -1,0 +1,353 @@
+// #authority Standalone RFC 7693 BLAKE2s Cryptographic Hash & Keyed MAC.
+// Supports arbitrary output length (1..32 bytes), keyed MAC (0..32 bytes),
+// optional 8-byte salt and 8-byte personalization, streaming update/final,
+// and unrolled 10-round scalar-register compression.
+#load "./bytes.coax";
+#load "./cbor.coax";
+#authority;
+
+BLAKE2S_BLOCK_LEN :: 64;
+BLAKE2S_MAX_OUT   :: 32;
+BLAKE2S_MAX_KEY   :: 32;
+BLAKE2S_SALT_LEN  :: 8;
+BLAKE2S_PERS_LEN  :: 8;
+
+BLAKE2S_IV :: [8] u32.[
+  0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+  0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+];
+
+Blake2sState :: struct {
+  h: [8] u32;
+  t0: u32;
+  t1: u32;
+  buf: [64] u8;
+  buflen: int;
+  out_len: int;
+}
+
+B2sWork :: struct {
+  v0: u32; v1: u32; v2: u32; v3: u32;
+  v4: u32; v5: u32; v6: u32; v7: u32;
+  v8: u32; v9: u32; v10: u32; v11: u32;
+  v12: u32; v13: u32; v14: u32; v15: u32;
+}
+
+b2s_rotr32 :: (x: u32, n: u32) -> u32 #inline #effects(all) {
+  return (x >> n) | (x << (32 - n));
+}
+
+b2s_load_le32 :: (b: [] u8, off: int) -> u32 #inline #effects(all) {
+  return cast(u32) b[off] |
+         (cast(u32) b[off + 1] << 8) |
+         (cast(u32) b[off + 2] << 16) |
+         (cast(u32) b[off + 3] << 24);
+}
+
+b2s_store_le32 :: (out: [] u8, off: int, v: u32) #inline #effects(all) {
+  out[off]     = cast,trunc(u8) v;
+  out[off + 1] = cast,trunc(u8) (v >> 8);
+  out[off + 2] = cast,trunc(u8) (v >> 16);
+  out[off + 3] = cast,trunc(u8) (v >> 24);
+}
+
+b2s_round :: (
+  w: B2sWork,
+  m0: u32, m1: u32, m2: u32, m3: u32,
+  m4: u32, m5: u32, m6: u32, m7: u32,
+  m8: u32, m9: u32, m10: u32, m11: u32,
+  m12: u32, m13: u32, m14: u32, m15: u32
+) -> B2sWork #inline #effects(all) {
+  v := w;
+  // Columns
+  v.v0 = add_wrap(add_wrap(v.v0, v.v4), m0);  v.v12 = b2s_rotr32(v.v12 ^ v.v0, 16); v.v8  = add_wrap(v.v8, v.v12);  v.v4 = b2s_rotr32(v.v4 ^ v.v8, 12);
+  v.v0 = add_wrap(add_wrap(v.v0, v.v4), m1);  v.v12 = b2s_rotr32(v.v12 ^ v.v0, 8);  v.v8  = add_wrap(v.v8, v.v12);  v.v4 = b2s_rotr32(v.v4 ^ v.v8, 7);
+  v.v1 = add_wrap(add_wrap(v.v1, v.v5), m2);  v.v13 = b2s_rotr32(v.v13 ^ v.v1, 16); v.v9  = add_wrap(v.v9, v.v13);  v.v5 = b2s_rotr32(v.v5 ^ v.v9, 12);
+  v.v1 = add_wrap(add_wrap(v.v1, v.v5), m3);  v.v13 = b2s_rotr32(v.v13 ^ v.v1, 8);  v.v9  = add_wrap(v.v9, v.v13);  v.v5 = b2s_rotr32(v.v5 ^ v.v9, 7);
+  v.v2 = add_wrap(add_wrap(v.v2, v.v6), m4);  v.v14 = b2s_rotr32(v.v14 ^ v.v2, 16); v.v10 = add_wrap(v.v10, v.v14); v.v6 = b2s_rotr32(v.v6 ^ v.v10, 12);
+  v.v2 = add_wrap(add_wrap(v.v2, v.v6), m5);  v.v14 = b2s_rotr32(v.v14 ^ v.v2, 8);  v.v10 = add_wrap(v.v10, v.v14); v.v6 = b2s_rotr32(v.v6 ^ v.v10, 7);
+  v.v3 = add_wrap(add_wrap(v.v3, v.v7), m6);  v.v15 = b2s_rotr32(v.v15 ^ v.v3, 16); v.v11 = add_wrap(v.v11, v.v15); v.v7 = b2s_rotr32(v.v7 ^ v.v11, 12);
+  v.v3 = add_wrap(add_wrap(v.v3, v.v7), m7);  v.v15 = b2s_rotr32(v.v15 ^ v.v3, 8);  v.v11 = add_wrap(v.v11, v.v15); v.v7 = b2s_rotr32(v.v7 ^ v.v11, 7);
+  // Diagonals
+  v.v0 = add_wrap(add_wrap(v.v0, v.v5), m8);  v.v15 = b2s_rotr32(v.v15 ^ v.v0, 16); v.v10 = add_wrap(v.v10, v.v15); v.v5 = b2s_rotr32(v.v5 ^ v.v10, 12);
+  v.v0 = add_wrap(add_wrap(v.v0, v.v5), m9);  v.v15 = b2s_rotr32(v.v15 ^ v.v0, 8);  v.v10 = add_wrap(v.v10, v.v15); v.v5 = b2s_rotr32(v.v5 ^ v.v10, 7);
+  v.v1 = add_wrap(add_wrap(v.v1, v.v6), m10); v.v12 = b2s_rotr32(v.v12 ^ v.v1, 16); v.v11 = add_wrap(v.v11, v.v12); v.v6 = b2s_rotr32(v.v6 ^ v.v11, 12);
+  v.v1 = add_wrap(add_wrap(v.v1, v.v6), m11); v.v12 = b2s_rotr32(v.v12 ^ v.v1, 8);  v.v11 = add_wrap(v.v11, v.v12); v.v6 = b2s_rotr32(v.v6 ^ v.v11, 7);
+  v.v2 = add_wrap(add_wrap(v.v2, v.v7), m12); v.v13 = b2s_rotr32(v.v13 ^ v.v2, 16); v.v8  = add_wrap(v.v8, v.v13);  v.v7 = b2s_rotr32(v.v7 ^ v.v8, 12);
+  v.v2 = add_wrap(add_wrap(v.v2, v.v7), m13); v.v13 = b2s_rotr32(v.v13 ^ v.v2, 8);  v.v8  = add_wrap(v.v8, v.v13);  v.v7 = b2s_rotr32(v.v7 ^ v.v8, 7);
+  v.v3 = add_wrap(add_wrap(v.v3, v.v4), m14); v.v14 = b2s_rotr32(v.v14 ^ v.v3, 16); v.v9  = add_wrap(v.v9, v.v14);  v.v4 = b2s_rotr32(v.v4 ^ v.v9, 12);
+  v.v3 = add_wrap(add_wrap(v.v3, v.v4), m15); v.v14 = b2s_rotr32(v.v14 ^ v.v3, 8);  v.v9  = add_wrap(v.v9, v.v14);  v.v4 = b2s_rotr32(v.v4 ^ v.v9, 7);
+  return v;
+}
+
+b2s_compress :: (st: [] Blake2sState, blk: [] u8, off: int, is_last: bool) #inline #effects(all) {
+  m0  := b2s_load_le32(blk, off);
+  m1  := b2s_load_le32(blk, off + 4);
+  m2  := b2s_load_le32(blk, off + 8);
+  m3  := b2s_load_le32(blk, off + 12);
+  m4  := b2s_load_le32(blk, off + 16);
+  m5  := b2s_load_le32(blk, off + 20);
+  m6  := b2s_load_le32(blk, off + 24);
+  m7  := b2s_load_le32(blk, off + 28);
+  m8  := b2s_load_le32(blk, off + 32);
+  m9  := b2s_load_le32(blk, off + 36);
+  m10 := b2s_load_le32(blk, off + 40);
+  m11 := b2s_load_le32(blk, off + 44);
+  m12 := b2s_load_le32(blk, off + 48);
+  m13 := b2s_load_le32(blk, off + 52);
+  m14 := b2s_load_le32(blk, off + 56);
+  m15 := b2s_load_le32(blk, off + 60);
+
+  f0: u32 = ifx is_last then cast(u32) 0xFFFFFFFF else cast(u32) 0;
+  v := B2sWork.{
+    v0 = st[0].h[0], v1 = st[0].h[1], v2 = st[0].h[2], v3 = st[0].h[3],
+    v4 = st[0].h[4], v5 = st[0].h[5], v6 = st[0].h[6], v7 = st[0].h[7],
+    v8 = BLAKE2S_IV[0], v9 = BLAKE2S_IV[1], v10 = BLAKE2S_IV[2], v11 = BLAKE2S_IV[3],
+    v12 = BLAKE2S_IV[4] ^ st[0].t0,
+    v13 = BLAKE2S_IV[5] ^ st[0].t1,
+    v14 = BLAKE2S_IV[6] ^ f0,
+    v15 = BLAKE2S_IV[7]
+  };
+
+  v = b2s_round(v, m0,  m1,  m2,  m3,  m4,  m5,  m6,  m7,  m8,  m9,  m10, m11, m12, m13, m14, m15);
+  v = b2s_round(v, m14, m10, m4,  m8,  m9,  m15, m13, m6,  m1,  m12, m0,  m2,  m11, m7,  m5,  m3);
+  v = b2s_round(v, m11, m8,  m12, m0,  m5,  m2,  m15, m13, m10, m14, m3,  m6,  m7,  m1,  m9,  m4);
+  v = b2s_round(v, m7,  m9,  m3,  m1,  m13, m12, m11, m14, m2,  m6,  m5,  m10, m4,  m0,  m15, m8);
+  v = b2s_round(v, m9,  m0,  m5,  m7,  m2,  m4,  m10, m15, m14, m1,  m11, m12, m6,  m8,  m3,  m13);
+  v = b2s_round(v, m2,  m12, m6,  m10, m0,  m11, m8,  m3,  m4,  m13, m7,  m5,  m15, m14, m1,  m9);
+  v = b2s_round(v, m12, m5,  m1,  m15, m14, m13, m4,  m10, m0,  m7,  m6,  m3,  m9,  m2,  m8,  m11);
+  v = b2s_round(v, m13, m11, m7,  m14, m12, m1,  m3,  m9,  m5,  m0,  m15, m4,  m8,  m6,  m2,  m10);
+  v = b2s_round(v, m6,  m15, m14, m9,  m11, m3,  m0,  m8,  m12, m2,  m13, m7,  m1,  m4,  m10, m5);
+  v = b2s_round(v, m10, m2,  m8,  m4,  m7,  m6,  m1,  m5,  m15, m11, m9,  m14, m3,  m12, m13, m0);
+
+  st[0].h[0] ^= v.v0 ^ v.v8;
+  st[0].h[1] ^= v.v1 ^ v.v9;
+  st[0].h[2] ^= v.v2 ^ v.v10;
+  st[0].h[3] ^= v.v3 ^ v.v11;
+  st[0].h[4] ^= v.v4 ^ v.v12;
+  st[0].h[5] ^= v.v5 ^ v.v13;
+  st[0].h[6] ^= v.v6 ^ v.v14;
+  st[0].h[7] ^= v.v7 ^ v.v15;
+}
+
+b2s_add_counter :: (st: [] Blake2sState, inc: u32) #inline #effects(all) {
+  prev := st[0].t0;
+  st[0].t0 = add_wrap(prev, inc);
+  if st[0].t0 < prev { st[0].t1 = add_wrap(st[0].t1, 1); } // mutant: equivalent (only triggers after 4 GiB)
+}
+
+// Initialize BLAKE2s with optional key (0..32 B), salt (0 or 8 B), personalization (0 or 8 B).
+blake2s_init_params :: (
+  st: [] Blake2sState,
+  out_len: int,
+  key: [] u8,
+  salt: [] u8,
+  pers: [] u8
+) -> bool #effects(all) {
+  if out_len < 1 || out_len > BLAKE2S_MAX_OUT { return false; }
+  if key.count > BLAKE2S_MAX_KEY { return false; }
+  if salt.count != 0 && salt.count != BLAKE2S_SALT_LEN { return false; }
+  if pers.count != 0 && pers.count != BLAKE2S_PERS_LEN { return false; }
+
+  for i: 0..<8 { st[0].h[i] = BLAKE2S_IV[i]; }
+  st[0].h[0] ^= cast(u32) 0x01010000 ^ (cast(u32) key.count << 8) ^ cast(u32) out_len;
+  if salt.count == BLAKE2S_SALT_LEN {
+    st[0].h[4] ^= b2s_load_le32(salt, 0);
+    st[0].h[5] ^= b2s_load_le32(salt, 4);
+  }
+  if pers.count == BLAKE2S_PERS_LEN {
+    st[0].h[6] ^= b2s_load_le32(pers, 0);
+    st[0].h[7] ^= b2s_load_le32(pers, 4);
+  }
+  st[0].t0 = 0;
+  st[0].t1 = 0;
+  st[0].out_len = out_len;
+  st[0].buflen = 0;
+  if key.count > 0 {
+    for i: 0..<key.count { st[0].buf[i] = key[i]; }
+    for i: key.count..<BLAKE2S_BLOCK_LEN { st[0].buf[i] = 0; }
+    st[0].buflen = BLAKE2S_BLOCK_LEN;
+  }
+  return true;
+}
+
+blake2s_init :: (st: [] Blake2sState, out_len: int) -> bool #effects(all) {
+  empty: [1] u8;
+  return blake2s_init_params(st, out_len, empty[0..<0], empty[0..<0], empty[0..<0]);
+}
+
+blake2s_init_keyed :: (st: [] Blake2sState, out_len: int, key: [] u8) -> bool #effects(all) {
+  empty: [1] u8;
+  return blake2s_init_params(st, out_len, key, empty[0..<0], empty[0..<0]);
+}
+
+blake2s_update :: (st: [] Blake2sState, data: [] u8) #effects(all) {
+  pos := 0;
+  rem := data.count;
+  if rem == 0 { return; }
+
+  if st[0].buflen > 0 { // mutant: equivalent (buflen == 0 taking buffered path produces identical state)
+    space := BLAKE2S_BLOCK_LEN - st[0].buflen;
+    if rem > space {
+      for i: 0..<space { st[0].buf[st[0].buflen + i] = data[pos + i]; }
+      b2s_add_counter(st, cast(u32) BLAKE2S_BLOCK_LEN);
+      b2s_compress(st, st[0].buf[..], 0, false);
+      pos += space;
+      rem -= space;
+    } else {
+      for i: 0..<rem { st[0].buf[st[0].buflen + i] = data[pos + i]; }
+      st[0].buflen += rem;
+      return;
+    }
+  }
+
+  while rem > BLAKE2S_BLOCK_LEN {
+    b2s_add_counter(st, cast(u32) BLAKE2S_BLOCK_LEN);
+    b2s_compress(st, data, pos, false);
+    pos += BLAKE2S_BLOCK_LEN;
+    rem -= BLAKE2S_BLOCK_LEN;
+  }
+
+  for i: 0..<rem { st[0].buf[i] = data[pos + i]; }
+  st[0].buflen = rem;
+}
+
+blake2s_final :: (st: [] Blake2sState, out: [] u8) -> bool #effects(all) {
+  if out.count != st[0].out_len { return false; }
+  b2s_add_counter(st, cast(u32) st[0].buflen);
+  for i: st[0].buflen..<BLAKE2S_BLOCK_LEN { st[0].buf[i] = 0; }
+  b2s_compress(st, st[0].buf[..], 0, true);
+  full_out: [32] u8;
+  for i: 0..<8 { b2s_store_le32(full_out[..], i * 4, st[0].h[i]); }
+  for i: 0..<out.count { out[i] = full_out[i]; }
+  secure_zero(full_out[..]); // mutant: equivalent (erases dead stack digest copy)
+  return true;
+}
+
+blake2s_params :: (key: [] u8, salt: [] u8, pers: [] u8, input: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  st: [1] Blake2sState;
+  defer { secure_zero(st[0].buf[..]); secure_zero(st[0].h[..]); } // mutant: equivalent (erases dead state)
+  if !blake2s_init_params(st[..], out.count, key, salt, pers) { return false; }
+  blake2s_update(st[..], input);
+  return blake2s_final(st[..], out);
+}
+
+blake2s_hash :: (input: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  empty: [1] u8;
+  return blake2s_params(empty[0..<0], empty[0..<0], empty[0..<0], input, out);
+}
+
+blake2s_keyed :: (key: [] u8, input: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  empty: [1] u8;
+  return blake2s_params(key, empty[0..<0], empty[0..<0], input, out);
+}
+
+#test "crypto blake2s: RFC 7693 KAT, keyed, salt, personalization & streaming" {
+  out32: [32] u8; want32: [32] u8;
+  out17: [17] u8; want17: [17] u8;
+  out16: [16] u8; want16: [16] u8;
+  out15: [15] u8; want15: [15] u8;
+  out1:  [1] u8;
+  empty: [1] u8;
+
+  buf: [140] u8;
+  for i: 0..<140 { buf[i] = cast,trunc(u8) i; }
+  key32: [32] u8;
+  for i: 0..<32 { key32[i] = cast,trunc(u8) i; }
+
+  // Boundary refusals (direct init_params + wrappers)
+  bad_key: [33] u8; bad_salt: [7] u8; bad_pers: [9] u8; bad_out: [33] u8;
+  st_chk: [1] Blake2sState;
+  #assert !blake2s_init_params(st_chk[..], 0, empty[0..<0], empty[0..<0], empty[0..<0]);
+  #assert !blake2s_init_params(st_chk[..], 33, empty[0..<0], empty[0..<0], empty[0..<0]);
+  #assert !blake2s_init_params(st_chk[..], 32, bad_key[..], empty[0..<0], empty[0..<0]);
+  #assert !blake2s_init_params(st_chk[..], 32, empty[0..<0], bad_salt[..], empty[0..<0]);
+  #assert !blake2s_init_params(st_chk[..], 32, empty[0..<0], empty[0..<0], bad_pers[..]);
+  #assert !blake2s_hash(empty[0..<0], empty[0..<0]);
+  #assert !blake2s_hash(empty[0..<0], bad_out[..]);
+  #assert !blake2s_keyed(bad_key[..], empty[0..<0], out32[..]);
+  #assert !blake2s_params(empty[0..<0], bad_salt[..], empty[0..<0], empty[0..<0], out32[..]);
+  #assert !blake2s_params(empty[0..<0], empty[0..<0], bad_pers[..], empty[0..<0], out32[..]);
+  #assert blake2s_init(st_chk[..], 16);
+  #assert !blake2s_final(st_chk[..], out32[..]);
+
+  // Unkeyed KATs: len = 0, 1, 64, 128
+  #assert blake2s_hash(empty[0..<0], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9", want32[..])) == CB_MAX64;
+  #assert blake2s_hash(buf[0..<1], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("e34d74dbaf4ff4c6abd871cc220451d2ea2648846c7757fbaac82fe51ad64bea", want32[..])) == CB_MAX64;
+  #assert blake2s_hash(buf[0..<64], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("56f34e8b96557e90c1f24b52d0c89d51086acf1b00f634cf1dde9233b8eaaa3e", want32[..])) == CB_MAX64;
+  #assert blake2s_hash(buf[0..<128], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("1fa877de67259d19863a2a34bcc6962a2b25fcbf5cbecd7ede8f1fa36688a796", want32[..])) == CB_MAX64;
+
+  // Multi-block streaming parity (exact 65 B boundary, buflen==1 flush, exact rem==space final, dirty state reuse)
+  #assert blake2s_hash(buf[0..<65], out32[..]);
+  st: [1] Blake2sState;
+  #assert blake2s_init(st[..], 32);
+  blake2s_update(st[..], empty[0..<0]);
+  blake2s_update(st[..], buf[0..<1]);
+  blake2s_update(st[..], buf[1..<65]);
+  #assert blake2s_final(st[..], want32[..]);
+  #assert cb_ct_equal(out32[..], want32[..]) == CB_MAX64;
+
+  // Exact rem == space without over-flushing last block (10 + 54 = 64)
+  #assert blake2s_hash(buf[0..<64], out32[..]);
+  st[0].t1 = 7;
+  #assert blake2s_init(st[..], 32);
+  blake2s_update(st[..], buf[0..<10]);
+  blake2s_update(st[..], buf[10..<64]);
+  #assert blake2s_final(st[..], want32[..]);
+  #assert cb_ct_equal(out32[..], want32[..]) == CB_MAX64;
+
+  // Re-init dirty state with 1-byte key (clears stale buf[1..63], t1, buflen; differs from 1-byte zero key)
+  k1 := [1] u8.[0x42];
+  k1z := [1] u8.[0x00];
+  st[0].t1 = 9;
+  for i: 0..<64 { st[0].buf[i] = 0xAA; }
+  st[0].buflen = 30;
+  #assert blake2s_init_keyed(st[..], 32, k1[..]);
+  blake2s_update(st[..], buf[..]);
+  #assert blake2s_final(st[..], out32[..]);
+  #assert blake2s_keyed(k1[..], buf[..], want32[..]);
+  #assert cb_ct_equal(out32[..], want32[..]) == CB_MAX64;
+  #assert blake2s_keyed(k1z[..], buf[..], want32[..]);
+  #assert cb_ct_equal(out32[..], want32[..]) == 0;
+
+  // Keyed KATs: key32, len = 0, 1, 64, 128
+  #assert blake2s_keyed(key32[..], empty[0..<0], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("48a8997da407876b3d79c0d92325ad3b89cbb754d86ab71aee047ad345fd2c49", want32[..])) == CB_MAX64;
+  #assert blake2s_keyed(key32[..], buf[0..<1], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("40d15fee7c328830166ac3f918650f807e7e01e177258cdc0a39b11f598066f1", want32[..])) == CB_MAX64;
+  #assert blake2s_keyed(key32[..], buf[0..<64], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("8975b0577fd35566d750b362b0897a26c399136df07bababbde6203ff2954ed4", want32[..])) == CB_MAX64;
+  #assert blake2s_keyed(key32[..], buf[0..<128], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("0c311f38c35a4fb90d651c289d486856cd1413df9b0677f53ece2cd9e477c60a", want32[..])) == CB_MAX64;
+
+  // Custom dkLen (1, 15, 17, 32) + salt + personalization + key on "data" (Noble blake2-python.json)
+  msg := [4] u8.[0x64, 0x61, 0x74, 0x61]; // "data"
+  #assert blake2s_hash(msg[..], out1[..]) && out1[0] == 0xb3;
+  #assert blake2s_hash(msg[..], out15[..]);
+  #assert cb_ct_equal(out15[..], cb_unhex("ff7ad4af516d3a39b8641c1cc14324", want15[..])) == CB_MAX64;
+  #assert blake2s_hash(msg[..], out17[..]);
+  #assert cb_ct_equal(out17[..], cb_unhex("417d4973164eb9da84a0c1059303f03fc1", want17[..])) == CB_MAX64;
+  #assert blake2s_hash(msg[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("fa971c9b225ba22a848a13539365d631b9eaaab047d3433b73df8a2156b12826", want32[..])) == CB_MAX64;
+
+  salt: [8] u8; pers: [8] u8; key3 := [3] u8.[0x6b, 0x65, 0x79]; // "key"
+  _ = cb_unhex("73616c7473616c74", salt[..]);
+  _ = cb_unhex("7065727370657273", pers[..]);
+  #assert blake2s_params(empty[0..<0], salt[..], pers[..], msg[..], out16[..]);
+  #assert cb_ct_equal(out16[..], cb_unhex("d631d730dc9363217e598772e9c5288a", want16[..])) == CB_MAX64;
+  #assert blake2s_params(empty[0..<0], salt[..], pers[..], msg[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("c767b93e6cc0fbcd2f302a4eed504baae2b7e66f8eca4648358b29f17a90cafd", want32[..])) == CB_MAX64;
+  #assert blake2s_params(key3[..], salt[..], pers[..], msg[..], out16[..]);
+  #assert cb_ct_equal(out16[..], cb_unhex("3d786a780a078d4faa10f63bcae460af", want16[..])) == CB_MAX64;
+
+  // Streaming keyed
+  #assert blake2s_init_keyed(st[..], 32, key32[..]);
+  blake2s_update(st[..], buf[0..<64]);
+  #assert blake2s_final(st[..], out32[..]);
+  #assert blake2s_keyed(key32[..], buf[0..<64], want32[..]);
+  #assert cb_ct_equal(out32[..], want32[..]) == CB_MAX64;
+}

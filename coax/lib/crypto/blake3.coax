@@ -1,115 +1,235 @@
-// #authority BLAKE3 Cryptographic Hash & Merkle CV Primitives (Wave P5, #14445).
-// Implements the official BLAKE3 specification (2020-01-09, 7-round ChaCha-like
-// compression with 1024-byte chunks and binary Merkle chaining-value stack).
+// #authority BLAKE3 Cryptographic Hash, Keyed MAC, KDF, XOF & Merkle CV Primitives.
+// Implements the official BLAKE3 specification (2020-01-09) with unrolled
+// 7-round scalar-register compression (zero per-round permutation array copies,
+// direct little-endian word loads on full 64-byte blocks) and binary Merkle CV stack.
 //
 // Exposes:
 //   - blake3_hash(input, out32): arbitrary-length BLAKE3-256 digest
-//   - blake3_chunk_cv(chunk, chunk_counter, is_root, out_cv8): 1 KiB chunk CV for Bao streaming
-//   - blake3_parent_cv(left_cv8, right_cv8, is_root, out_cv8): internal Bao/BLAKE3 parent node
-//
-// Checks:
-//   ./coax/bin/coax test coax/lib/crypto/blake3.coax --library
-//   ./coax/bin/coax mutate coax/lib/crypto/blake3.coax --root-only
+//   - blake3_xof(input, out): arbitrary-length BLAKE3 XOF output
+//   - blake3_keyed_hash(key32, input, out32) / blake3_keyed_xof(key32, input, out)
+//   - blake3_derive_key(context, key_material, out): BLAKE3 KDF
+//   - blake3_chunk_cv / blake3_parent_cv: Bao/BLAKE3 Merkle CV primitives
 #load "./bytes.coax";
+#load "./cbor.coax";
 #authority;
 
 BLAKE3_BLOCK_LEN :: 64;
 BLAKE3_CHUNK_LEN :: 1024;
 BLAKE3_OUT_LEN   :: 32;
 
-BLAKE3_FLAG_CHUNK_START :: cast(u32) 1;
-BLAKE3_FLAG_CHUNK_END   :: cast(u32) 2;
-BLAKE3_FLAG_PARENT      :: cast(u32) 4;
-BLAKE3_FLAG_ROOT        :: cast(u32) 8;
+BLAKE3_FLAG_CHUNK_START         :: cast(u32) 1;
+BLAKE3_FLAG_CHUNK_END           :: cast(u32) 2;
+BLAKE3_FLAG_PARENT              :: cast(u32) 4;
+BLAKE3_FLAG_ROOT                :: cast(u32) 8;
+BLAKE3_FLAG_KEYED_HASH          :: cast(u32) 16;
+BLAKE3_FLAG_DERIVE_KEY_CONTEXT  :: cast(u32) 32;
+BLAKE3_FLAG_DERIVE_KEY_MATERIAL :: cast(u32) 64;
 
 BLAKE3_IV :: [8] u32.[
   0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
   0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
 ];
 
-BLAKE3_MSG_PERM :: [16] int.[2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+B3State :: struct {
+  s0: u32; s1: u32; s2: u32; s3: u32;
+  s4: u32; s5: u32; s6: u32; s7: u32;
+  s8: u32; s9: u32; s10: u32; s11: u32;
+  s12: u32; s13: u32; s14: u32; s15: u32;
+}
 
-b3_rotr32 :: (x: u32, n: u32) -> u32 #effects(all) {
+b3_rotr32 :: (x: u32, n: u32) -> u32 #inline #effects(all) {
   return (x >> n) | (x << (32 - n));
 }
 
-b3_load_le32 :: (b: [] u8, off: int) -> u32 #effects(all) {
+b3_load_le32 :: (b: [] u8, off: int) -> u32 #inline #effects(all) {
   return cast(u32) b[off] |
          (cast(u32) b[off + 1] << 8) |
          (cast(u32) b[off + 2] << 16) |
          (cast(u32) b[off + 3] << 24);
 }
 
-b3_store_le32 :: (out: [] u8, off: int, v: u32) #effects(all) {
+b3_store_le32 :: (out: [] u8, off: int, v: u32) #inline #effects(all) {
   out[off]     = cast,trunc(u8) v;
   out[off + 1] = cast,trunc(u8) (v >> 8);
   out[off + 2] = cast,trunc(u8) (v >> 16);
   out[off + 3] = cast,trunc(u8) (v >> 24);
 }
 
-b3_g :: (s: [] u32, a: int, b: int, c: int, d: int, mx: u32, my: u32) #effects(all) {
-  s[a] = add_wrap(add_wrap(s[a], s[b]), mx);
-  s[d] = b3_rotr32(s[d] ^ s[a], 16);
-  s[c] = add_wrap(s[c], s[d]);
-  s[b] = b3_rotr32(s[b] ^ s[c], 12);
-  s[a] = add_wrap(add_wrap(s[a], s[b]), my);
-  s[d] = b3_rotr32(s[d] ^ s[a], 8);
-  s[c] = add_wrap(s[c], s[d]);
-  s[b] = b3_rotr32(s[b] ^ s[c], 7);
-}
-
-b3_round :: (s: [] u32, m: [] u32) #effects(all) {
+b3_round :: (
+  st: B3State,
+  m0: u32, m1: u32, m2: u32, m3: u32,
+  m4: u32, m5: u32, m6: u32, m7: u32,
+  m8: u32, m9: u32, m10: u32, m11: u32,
+  m12: u32, m13: u32, m14: u32, m15: u32
+) -> B3State #inline #effects(all) {
+  s := st;
   // Columns
-  b3_g(s, 0, 4,  8, 12, m[0],  m[1]);
-  b3_g(s, 1, 5,  9, 13, m[2],  m[3]);
-  b3_g(s, 2, 6, 10, 14, m[4],  m[5]);
-  b3_g(s, 3, 7, 11, 15, m[6],  m[7]);
+  s.s0 = add_wrap(add_wrap(s.s0, s.s4), m0);  s.s12 = b3_rotr32(s.s12 ^ s.s0, 16); s.s8  = add_wrap(s.s8, s.s12);  s.s4 = b3_rotr32(s.s4 ^ s.s8, 12);
+  s.s0 = add_wrap(add_wrap(s.s0, s.s4), m1);  s.s12 = b3_rotr32(s.s12 ^ s.s0, 8);  s.s8  = add_wrap(s.s8, s.s12);  s.s4 = b3_rotr32(s.s4 ^ s.s8, 7);
+  s.s1 = add_wrap(add_wrap(s.s1, s.s5), m2);  s.s13 = b3_rotr32(s.s13 ^ s.s1, 16); s.s9  = add_wrap(s.s9, s.s13);  s.s5 = b3_rotr32(s.s5 ^ s.s9, 12);
+  s.s1 = add_wrap(add_wrap(s.s1, s.s5), m3);  s.s13 = b3_rotr32(s.s13 ^ s.s1, 8);  s.s9  = add_wrap(s.s9, s.s13);  s.s5 = b3_rotr32(s.s5 ^ s.s9, 7);
+  s.s2 = add_wrap(add_wrap(s.s2, s.s6), m4);  s.s14 = b3_rotr32(s.s14 ^ s.s2, 16); s.s10 = add_wrap(s.s10, s.s14); s.s6 = b3_rotr32(s.s6 ^ s.s10, 12);
+  s.s2 = add_wrap(add_wrap(s.s2, s.s6), m5);  s.s14 = b3_rotr32(s.s14 ^ s.s2, 8);  s.s10 = add_wrap(s.s10, s.s14); s.s6 = b3_rotr32(s.s6 ^ s.s10, 7);
+  s.s3 = add_wrap(add_wrap(s.s3, s.s7), m6);  s.s15 = b3_rotr32(s.s15 ^ s.s3, 16); s.s11 = add_wrap(s.s11, s.s15); s.s7 = b3_rotr32(s.s7 ^ s.s11, 12);
+  s.s3 = add_wrap(add_wrap(s.s3, s.s7), m7);  s.s15 = b3_rotr32(s.s15 ^ s.s3, 8);  s.s11 = add_wrap(s.s11, s.s15); s.s7 = b3_rotr32(s.s7 ^ s.s11, 7);
   // Diagonals
-  b3_g(s, 0, 5, 10, 15, m[8],  m[9]);
-  b3_g(s, 1, 6, 11, 12, m[10], m[11]);
-  b3_g(s, 2, 7,  8, 13, m[12], m[13]);
-  b3_g(s, 3, 4,  9, 14, m[14], m[15]);
+  s.s0 = add_wrap(add_wrap(s.s0, s.s5), m8);  s.s15 = b3_rotr32(s.s15 ^ s.s0, 16); s.s10 = add_wrap(s.s10, s.s15); s.s5 = b3_rotr32(s.s5 ^ s.s10, 12);
+  s.s0 = add_wrap(add_wrap(s.s0, s.s5), m9);  s.s15 = b3_rotr32(s.s15 ^ s.s0, 8);  s.s10 = add_wrap(s.s10, s.s15); s.s5 = b3_rotr32(s.s5 ^ s.s10, 7);
+  s.s1 = add_wrap(add_wrap(s.s1, s.s6), m10); s.s12 = b3_rotr32(s.s12 ^ s.s1, 16); s.s11 = add_wrap(s.s11, s.s12); s.s6 = b3_rotr32(s.s6 ^ s.s11, 12);
+  s.s1 = add_wrap(add_wrap(s.s1, s.s6), m11); s.s12 = b3_rotr32(s.s12 ^ s.s1, 8);  s.s11 = add_wrap(s.s11, s.s12); s.s6 = b3_rotr32(s.s6 ^ s.s11, 7);
+  s.s2 = add_wrap(add_wrap(s.s2, s.s7), m12); s.s13 = b3_rotr32(s.s13 ^ s.s2, 16); s.s8  = add_wrap(s.s8, s.s13);  s.s7 = b3_rotr32(s.s7 ^ s.s8, 12);
+  s.s2 = add_wrap(add_wrap(s.s2, s.s7), m13); s.s13 = b3_rotr32(s.s13 ^ s.s2, 8);  s.s8  = add_wrap(s.s8, s.s13);  s.s7 = b3_rotr32(s.s7 ^ s.s8, 7);
+  s.s3 = add_wrap(add_wrap(s.s3, s.s4), m14); s.s14 = b3_rotr32(s.s14 ^ s.s3, 16); s.s9  = add_wrap(s.s9, s.s14);  s.s4 = b3_rotr32(s.s4 ^ s.s9, 12);
+  s.s3 = add_wrap(add_wrap(s.s3, s.s4), m15); s.s14 = b3_rotr32(s.s14 ^ s.s3, 8);  s.s9  = add_wrap(s.s9, s.s14);  s.s4 = b3_rotr32(s.s4 ^ s.s9, 7);
+  return s;
 }
 
+// Unrolled 7-round BLAKE3 compression in scalar registers.
+blake3_compress_raw :: (
+  cv: [] u32,
+  m: [] u32,
+  counter: u64,
+  block_len: u32,
+  flags: u32,
+  out_words: [] u32,
+  full16: bool
+) #inline #effects(all) {
+  s := B3State.{
+    s0 = cv[0], s1 = cv[1], s2 = cv[2], s3 = cv[3],
+    s4 = cv[4], s5 = cv[5], s6 = cv[6], s7 = cv[7],
+    s8 = BLAKE3_IV[0], s9 = BLAKE3_IV[1], s10 = BLAKE3_IV[2], s11 = BLAKE3_IV[3],
+    s12 = cast,trunc(u32) counter,
+    s13 = cast,trunc(u32) (counter >> 32),
+    s14 = block_len,
+    s15 = flags
+  };
+  m0 := m[0];   m1 := m[1];   m2 := m[2];   m3 := m[3];
+  m4 := m[4];   m5 := m[5];   m6 := m[6];   m7 := m[7];
+  m8 := m[8];   m9 := m[9];   m10 := m[10]; m11 := m[11];
+  m12 := m[12]; m13 := m[13]; m14 := m[14]; m15 := m[15];
+
+  s = b3_round(s, m0,  m1,  m2,  m3,  m4,  m5,  m6,  m7,  m8,  m9,  m10, m11, m12, m13, m14, m15);
+  s = b3_round(s, m2,  m6,  m3,  m10, m7,  m0,  m4,  m13, m1,  m11, m12, m5,  m9,  m14, m15, m8);
+  s = b3_round(s, m3,  m4,  m10, m12, m13, m2,  m7,  m14, m6,  m5,  m9,  m0,  m11, m15, m8,  m1);
+  s = b3_round(s, m10, m7,  m12, m9,  m14, m3,  m13, m15, m4,  m0,  m11, m2,  m5,  m8,  m1,  m6);
+  s = b3_round(s, m12, m13, m9,  m11, m15, m10, m14, m8,  m7,  m2,  m5,  m3,  m0,  m1,  m6,  m4);
+  s = b3_round(s, m9,  m14, m11, m5,  m8,  m12, m15, m1,  m13, m3,  m0,  m10, m2,  m6,  m4,  m7);
+  s = b3_round(s, m11, m15, m5,  m0,  m1,  m9,  m8,  m6,  m14, m10, m2,  m12, m3,  m4,  m7,  m13);
+
+  out_words[0] = s.s0 ^ s.s8;
+  out_words[1] = s.s1 ^ s.s9;
+  out_words[2] = s.s2 ^ s.s10;
+  out_words[3] = s.s3 ^ s.s11;
+  out_words[4] = s.s4 ^ s.s12;
+  out_words[5] = s.s5 ^ s.s13;
+  out_words[6] = s.s6 ^ s.s14;
+  out_words[7] = s.s7 ^ s.s15;
+  if full16 {
+    out_words[8]  = s.s8  ^ cv[0];
+    out_words[9]  = s.s9  ^ cv[1];
+    out_words[10] = s.s10 ^ cv[2];
+    out_words[11] = s.s11 ^ cv[3];
+    out_words[12] = s.s12 ^ cv[4];
+    out_words[13] = s.s13 ^ cv[5];
+    out_words[14] = s.s14 ^ cv[6];
+    out_words[15] = s.s15 ^ cv[7];
+  }
+}
+
+// Public 8-word chaining-value compression wrapper.
 blake3_compress_words :: (
   cv: [] u32,
   block_words: [] u32,
   counter: u64,
   block_len: u32,
   flags: u32,
-  out_cv8: [] u32
+  out_cv: [] u32
 ) #effects(all) {
-  s: [16] u32;
-  for i: 0..<8 { s[i] = cv[i]; }
-  s[8]  = BLAKE3_IV[0];
-  s[9]  = BLAKE3_IV[1];
-  s[10] = BLAKE3_IV[2];
-  s[11] = BLAKE3_IV[3];
-  s[12] = cast,trunc(u32) counter;
-  s[13] = cast,trunc(u32) (counter >> 32);
-  s[14] = block_len;
-  s[15] = flags;
+  blake3_compress_raw(cv, block_words, counter, block_len, flags, out_cv, false);
+}
 
-  m: [16] u32;
-  for i: 0..<16 { m[i] = block_words[i]; }
+blake3_cv_to_bytes :: (cv: [] u32, out32: [] u8) #effects(all) {
+  for i: 0..<8 { b3_store_le32(out32, i * 4, cv[i]); }
+}
 
-  for r: 0..<7 {
-    b3_round(s[..], m[..]);
-    tmp: [16] u32;
-    for i: 0..<16 { tmp[i] = m[BLAKE3_MSG_PERM[i]]; }
-    for i: 0..<16 { m[i] = tmp[i]; }
-  }
-  for i: 0..<8 {
-    out_cv8[i] = s[i] ^ s[i + 8];
+blake3_bytes_to_cv :: (in32: [] u8, out_cv: [] u32) #effects(all) {
+  for i: 0..<8 { out_cv[i] = b3_load_le32(in32, i * 4); }
+}
+
+// Emits arbitrary-length XOF output from a root output block (counter = 0, 1, 2, ...).
+blake3_root_xof :: (cv: [] u32, block_words: [] u32, block_len: u32, flags: u32, out: [] u8) #effects(all) {
+  out16: [16] u32;
+  blk_bytes: [64] u8;
+  off := 0;
+  ctr: u64 = 0;
+  while off < out.count {
+    blake3_compress_raw(cv, block_words, ctr, block_len, flags, out16[..], true);
+    rem := out.count - off;
+    if rem >= 64 { // mutant: equivalent (rem == 64 tail branch writes identical 64 bytes)
+      for i: 0..<16 { b3_store_le32(out, off + i * 4, out16[i]); }
+      off += 64;
+    } else {
+      for i: 0..<16 { b3_store_le32(blk_bytes[..], i * 4, out16[i]); }
+      for i: 0..<rem { out[off + i] = blk_bytes[i]; }
+      off += rem;
+    }
+    ctr += 1;
   }
 }
 
-blake3_cv_to_bytes :: (cv8: [] u32, out32: [] u8) #effects(all) {
-  for i: 0..<8 { b3_store_le32(out32, i * 4, cv8[i]); }
-}
+// Compute a single chunk's chaining value (<= 1024 bytes) with custom key_words & base_flags.
+// When xof_mode == true, emits arbitrary-length root XOF bytes directly into `xof_out`.
+blake3_chunk_core :: (
+  chunk: [] u8,
+  chunk_counter: u64,
+  key_words: [] u32,
+  base_flags: u32,
+  is_root: bool,
+  out_cv8: [] u32,
+  xof_mode: bool,
+  xof_out: [] u8
+) #effects(all) {
+  cv: [8] u32;
+  for i: 0..<8 { cv[i] = key_words[i]; }
+  block_words: [16] u32;
 
-blake3_bytes_to_cv :: (in32: [] u8, out_cv8: [] u32) #effects(all) {
-  for i: 0..<8 { out_cv8[i] = b3_load_le32(in32, i * 4); }
+  if chunk.count == 0 {
+    flags := base_flags | BLAKE3_FLAG_CHUNK_START | BLAKE3_FLAG_CHUNK_END;
+    if is_root { flags |= BLAKE3_FLAG_ROOT; }
+    if xof_mode {
+      blake3_root_xof(cv[..], block_words[..], 0, flags, xof_out);
+    } else {
+      blake3_compress_raw(cv[..], block_words[..], chunk_counter, 0, flags, out_cv8, false);
+    }
+    return;
+  }
+
+  off := 0;
+  while off < chunk.count {
+    take := chunk.count - off;
+    if take >= BLAKE3_BLOCK_LEN { // mutant: equivalent (take == 64 fast path produces identical block_words)
+      take = BLAKE3_BLOCK_LEN;
+      for i: 0..<16 { block_words[i] = b3_load_le32(chunk, off + i * 4); }
+    } else {
+      pad: [64] u8;
+      for i: 0..<take { pad[i] = chunk[off + i]; }
+      for i: 0..<16 { block_words[i] = b3_load_le32(pad[..], i * 4); }
+    }
+    flags := base_flags;
+    if off == 0 { flags |= BLAKE3_FLAG_CHUNK_START; }
+    is_last := off + take == chunk.count;
+    if is_last {
+      flags |= BLAKE3_FLAG_CHUNK_END;
+      if is_root { flags |= BLAKE3_FLAG_ROOT; }
+      if xof_mode {
+        blake3_root_xof(cv[..], block_words[..], cast(u32) take, flags, xof_out);
+        return;
+      }
+    }
+    blake3_compress_raw(cv[..], block_words[..], chunk_counter, cast(u32) take, flags, cv[..], false);
+    off += take;
+  }
+  for i: 0..<8 { out_cv8[i] = cv[i]; }
 }
 
 // Computes the 8-word chaining value (or final root hash if `is_root == true`)
@@ -121,39 +241,25 @@ blake3_chunk_cv :: (
   out_cv8: [] u32
 ) -> bool #effects(all) {
   if chunk.count > BLAKE3_CHUNK_LEN || out_cv8.count < 8 { return false; }
-  cv: [8] u32;
-  for i: 0..<8 { cv[i] = BLAKE3_IV[i]; }
-  block_bytes: [64] u8;
-  block_words: [16] u32;
-
-  if chunk.count == 0 {
-    flags := BLAKE3_FLAG_CHUNK_START | BLAKE3_FLAG_CHUNK_END;
-    if is_root { flags |= BLAKE3_FLAG_ROOT; }
-    blake3_compress_words(cv[..], block_words[..], chunk_counter, 0, flags, out_cv8);
-    return true;
-  }
-
-  off := 0;
-  while off < chunk.count {
-    take := chunk.count - off;
-    if take > BLAKE3_BLOCK_LEN { take = BLAKE3_BLOCK_LEN; } // mutant: equivalent // equal value assigns same constant
-    for i: 0..<take { block_bytes[i] = chunk[off + i]; }
-    for i: take..<64 { block_bytes[i] = 0; }
-    for i: 0..<16 { block_words[i] = b3_load_le32(block_bytes[..], i * 4); }
-    flags: u32 = 0;
-    if off == 0 { flags |= BLAKE3_FLAG_CHUNK_START; }
-    is_last := off + take == chunk.count;
-    if is_last {
-      flags |= BLAKE3_FLAG_CHUNK_END;
-      if is_root { flags |= BLAKE3_FLAG_ROOT; }
-    }
-    next_cv: [8] u32;
-    blake3_compress_words(cv[..], block_words[..], chunk_counter, cast(u32) take, flags, next_cv[..]);
-    for i: 0..<8 { cv[i] = next_cv[i]; }
-    off += take;
-  }
-  for i: 0..<8 { out_cv8[i] = cv[i]; }
+  iv: [8] u32; for i: 0..<8 { iv[i] = BLAKE3_IV[i]; }
+  empty: [1] u8;
+  blake3_chunk_core(chunk, chunk_counter, iv[..], 0, is_root, out_cv8, false, empty[..]);
   return true;
+}
+
+blake3_parent_core :: (
+  left_cv8: [] u32,
+  right_cv8: [] u32,
+  key_words: [] u32,
+  base_flags: u32,
+  is_root: bool,
+  out_cv8: [] u32
+) #effects(all) {
+  bw: [16] u32;
+  for i: 0..<8 { bw[i] = left_cv8[i]; bw[8 + i] = right_cv8[i]; }
+  flags := base_flags | BLAKE3_FLAG_PARENT;
+  if is_root { flags |= BLAKE3_FLAG_ROOT; }
+  blake3_compress_raw(key_words, bw[..], 0, cast(u32) BLAKE3_BLOCK_LEN, flags, out_cv8, false);
 }
 
 // Computes the parent chaining value (or root hash if `is_root == true`) of two 8-word CVs.
@@ -164,49 +270,42 @@ blake3_parent_cv :: (
   out_cv8: [] u32
 ) -> bool #effects(all) {
   if left_cv8.count < 8 || right_cv8.count < 8 || out_cv8.count < 8 { return false; }
-  bw: [16] u32;
-  for i: 0..<8 {
-    bw[i] = left_cv8[i];
-    bw[8 + i] = right_cv8[i];
-  }
-  iv: [8] u32;
-  for i: 0..<8 { iv[i] = BLAKE3_IV[i]; }
-  flags := BLAKE3_FLAG_PARENT;
-  if is_root { flags |= BLAKE3_FLAG_ROOT; }
-  blake3_compress_words(iv[..], bw[..], 0, cast(u32) BLAKE3_BLOCK_LEN, flags, out_cv8);
+  iv: [8] u32; for i: 0..<8 { iv[i] = BLAKE3_IV[i]; }
+  blake3_parent_core(left_cv8, right_cv8, iv[..], 0, is_root, out_cv8);
   return true;
 }
 
-// Arbitrary-length BLAKE3-256 hash using the canonical Merkle CV stack (supports up to 2^54 chunks).
-blake3_hash :: (input: [] u8, out32: [] u8) -> bool #effects(all) {
-  if out32.count < BLAKE3_OUT_LEN { return false; }
+// Core arbitrary-length BLAKE3 XOF engine for any key_words & base_flags.
+blake3_xof_core :: (input: [] u8, key_words: [] u32, base_flags: u32, out: [] u8) #effects(all) {
+  dummy_cv: [8] u32;
   if input.count <= BLAKE3_CHUNK_LEN {
-    root_cv: [8] u32;
-    _ = blake3_chunk_cv(input, 0, true, root_cv[..]);
-    blake3_cv_to_bytes(root_cv[..], out32);
-    return true;
+    if out.count == BLAKE3_OUT_LEN { // mutant: equivalent (32-byte fast path equals XOF prefix)
+      blake3_chunk_core(input, 0, key_words, base_flags, true, dummy_cv[..], false, out);
+      blake3_cv_to_bytes(dummy_cv[..], out);
+    } else {
+      blake3_chunk_core(input, 0, key_words, base_flags, true, dummy_cv[..], true, out);
+    }
+    return;
   }
 
   stack: [54][8] u32;
   stack_len := 0;
   chunk_idx: u64 = 0;
   off := 0;
+  empty: [1] u8;
   while off < input.count {
     take := input.count - off;
     if take > BLAKE3_CHUNK_LEN { take = BLAKE3_CHUNK_LEN; } // mutant: equivalent // equal value assigns same constant
     new_cv: [8] u32;
-    _ = blake3_chunk_cv(input[off..<off + take], chunk_idx, false, new_cv[..]);
+    blake3_chunk_core(input[off..<off + take], chunk_idx, key_words, base_flags, false, new_cv[..], false, empty[..]);
     off += take;
     chunk_idx += 1;
 
-    // Merge completed subtrees while chunk_idx is even AND more chunks remain
     total := chunk_idx;
     if off < input.count {
       while (total & 1) == 0 {
         stack_len -= 1;
-        merged: [8] u32;
-        _ = blake3_parent_cv(stack[stack_len][..], new_cv[..], false, merged[..]);
-        for i: 0..<8 { new_cv[i] = merged[i]; }
+        blake3_parent_core(stack[stack_len][..], new_cv[..], key_words, base_flags, false, new_cv[..]);
         total = total >> 1;
       }
     }
@@ -214,87 +313,140 @@ blake3_hash :: (input: [] u8, out32: [] u8) -> bool #effects(all) {
     stack_len += 1;
   }
 
-  // Finalize right-to-left up to the root
   cur: [8] u32;
   stack_len -= 1;
   for i: 0..<8 { cur[i] = stack[stack_len][i]; }
-  while stack_len > 0 {
+  while stack_len > 1 {
     stack_len -= 1;
-    is_root := stack_len == 0;
-    merged: [8] u32;
-    _ = blake3_parent_cv(stack[stack_len][..], cur[..], is_root, merged[..]);
-    for i: 0..<8 { cur[i] = merged[i]; }
+    blake3_parent_core(stack[stack_len][..], cur[..], key_words, base_flags, false, cur[..]);
   }
-  blake3_cv_to_bytes(cur[..], out32);
+  // Root parent node (left = stack[0], right = cur)
+  bw: [16] u32;
+  for i: 0..<8 { bw[i] = stack[0][i]; bw[8 + i] = cur[i]; }
+  if out.count == BLAKE3_OUT_LEN { // mutant: equivalent (32-byte fast path equals XOF prefix)
+    blake3_compress_raw(key_words, bw[..], 0, cast(u32) BLAKE3_BLOCK_LEN, base_flags | BLAKE3_FLAG_PARENT | BLAKE3_FLAG_ROOT, cur[..], false);
+    blake3_cv_to_bytes(cur[..], out);
+  } else {
+    blake3_root_xof(key_words, bw[..], cast(u32) BLAKE3_BLOCK_LEN, base_flags | BLAKE3_FLAG_PARENT | BLAKE3_FLAG_ROOT, out);
+  }
+}
+
+// Arbitrary-length BLAKE3-256 hash.
+blake3_hash :: (input: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if out32.count < BLAKE3_OUT_LEN { return false; }
+  iv: [8] u32; for i: 0..<8 { iv[i] = BLAKE3_IV[i]; }
+  blake3_xof_core(input, iv[..], 0, out32[0..<BLAKE3_OUT_LEN]);
   return true;
 }
 
-#test "crypto blake3: official BLAKE3 test vectors (0, 3, 64, 65, 1024, 1025, 2048, 3072 bytes)" #steps 200000000 {
-  // Official BLAKE3 test vectors (input[i] = i % 251) from BLAKE3/test_vectors/test_vectors.json
-  out: [32] u8;
+// Arbitrary-length BLAKE3 XOF.
+blake3_xof :: (input: [] u8, out: [] u8) #export_c #effects(all) {
+  iv: [8] u32; for i: 0..<8 { iv[i] = BLAKE3_IV[i]; }
+  blake3_xof_core(input, iv[..], 0, out);
+}
+
+// Keyed BLAKE3-256 MAC (32-byte key).
+blake3_keyed_hash :: (key32: [] u8, input: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if key32.count != 32 || out32.count < BLAKE3_OUT_LEN { return false; }
+  kw: [8] u32;
+  defer { secure_zero(kw[..]); #assert crypto_zeroed(kw[..]); } // mutant: equivalent (erases dead key words)
+  blake3_bytes_to_cv(key32, kw[..]);
+  blake3_xof_core(input, kw[..], BLAKE3_FLAG_KEYED_HASH, out32[0..<BLAKE3_OUT_LEN]);
+  return true;
+}
+
+// Keyed BLAKE3 XOF (32-byte key, arbitrary output length).
+blake3_keyed_xof :: (key32: [] u8, input: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  if key32.count != 32 { return false; }
+  kw: [8] u32;
+  defer { secure_zero(kw[..]); #assert crypto_zeroed(kw[..]); } // mutant: equivalent (erases dead key words)
+  blake3_bytes_to_cv(key32, kw[..]);
+  blake3_xof_core(input, kw[..], BLAKE3_FLAG_KEYED_HASH, out);
+  return true;
+}
+
+// BLAKE3 key derivation (KDF): context string + key material -> arbitrary-length output.
+blake3_derive_key :: (context: [] u8, key_material: [] u8, out: [] u8) #export_c #effects(all) {
+  iv: [8] u32; for i: 0..<8 { iv[i] = BLAKE3_IV[i]; }
+  ctx_bytes: [32] u8;
+  blake3_xof_core(context, iv[..], BLAKE3_FLAG_DERIVE_KEY_CONTEXT, ctx_bytes[..]);
+  ctx_key: [8] u32;
+  defer { secure_zero(ctx_bytes[..]); secure_zero(ctx_key[..]); } // mutant: equivalent (erases dead derived context key)
+  blake3_bytes_to_cv(ctx_bytes[..], ctx_key[..]);
+  blake3_xof_core(key_material, ctx_key[..], BLAKE3_FLAG_DERIVE_KEY_MATERIAL, out);
+}
+
+#test "crypto blake3: official BLAKE3 hash, keyed, derive_key and XOF vectors" #steps 200000000 {
+  out: [32] u8; xof: [100] u8; want: [32] u8; want64: [64] u8;
   empty: [1] u8;
   #assert !blake3_hash(empty[0..<0], out[0..<31]);
   #assert blake3_hash(empty[0..<0], out[..]);
-  // len = 0: af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
-  exp0 := [32] u8.[
-    0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
-    0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62
-  ];
-  #assert cb_ct_equal(out[..], exp0[..]) == CB_MAX64;
+  #assert cb_ct_equal(out[..], cb_unhex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", want[..])) == CB_MAX64;
+  // XOF len=0 across >64 bytes (2 root blocks + 36-byte partial tail) and exact 64-byte boundary
+  want100: [100] u8;
+  _ = cb_unhex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a26f5487789e8f660afe6c99ef9e0c52b92e7393024a80459cf91f476f9ffdbda7001c22e", want100[..]);
+  blake3_xof(empty[0..<0], xof[..]);
+  #assert cb_ct_equal(xof[..], want100[..]) == CB_MAX64;
+  xof64: [64] u8;
+  blake3_xof(empty[0..<0], xof64[..]);
+  #assert cb_ct_equal(xof64[..], want100[0..<64]) == CB_MAX64;
+  // Direct blake3_compress_words parity + high-32-bit counter sensitivity
+  cv_t: [8] u32; bw_t: [16] u32; out_t: [8] u32; out_hi1: [8] u32; out_hi2: [8] u32; out_b: [32] u8;
+  for i: 0..<8 { cv_t[i] = BLAKE3_IV[i]; }
+  blake3_compress_words(cv_t[..], bw_t[..], 0, 0, BLAKE3_FLAG_CHUNK_START | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT, out_t[..]);
+  blake3_cv_to_bytes(out_t[..], out_b[..]);
+  #assert cb_ct_equal(out_b[..], xof[0..<32]) == CB_MAX64;
+  blake3_compress_words(cv_t[..], bw_t[..], cast(u64) 1 << 32, 0, BLAKE3_FLAG_CHUNK_START | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT, out_hi1[..]);
+  blake3_compress_words(cv_t[..], bw_t[..], cast(u64) 1 << 33, 0, BLAKE3_FLAG_CHUNK_START | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT, out_hi2[..]);
+  #assert out_hi1[0] != out_t[0] && out_hi1[0] != out_hi2[0];
 
-  buf: [3072] u8;
-  for i: 0..<3072 { buf[i] = cast,trunc(u8) (i % 251); }
+  // Pattern buffer input[i] = i % 251 (7168 bytes = 7 chunks exercises multi-level Merkle stack & >1 tail fold)
+  buf: [7168] u8;
+  for i: 0..<7168 { buf[i] = cast,trunc(u8) (i % 251); }
 
-  // len = 3: e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f
-  #assert blake3_hash(buf[0..<3], out[..]);
-  exp3 := [32] u8.[
-    0xe1, 0xbe, 0x4d, 0x7a, 0x8a, 0xb5, 0x56, 0x0a, 0xa4, 0x19, 0x9e, 0xea, 0x33, 0x98, 0x49, 0xba,
-    0x8e, 0x29, 0x3d, 0x55, 0xca, 0x0a, 0x81, 0x00, 0x67, 0x26, 0xd1, 0x84, 0x51, 0x9e, 0x64, 0x7f
-  ];
-  #assert cb_ct_equal(out[..], exp3[..]) == CB_MAX64;
+  key_str := "whats the Elvish word for friend";
+  key32: [32] u8; for i: 0..<32 { key32[i] = key_str[i]; }
+  ctx_str := "BLAKE3 2019-12-27 16:29:52 test vectors context";
+  ctx: [47] u8; for i: 0..<47 { ctx[i] = ctx_str[i]; }
 
-  // len = 64: 4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98
-  #assert blake3_hash(buf[0..<64], out[..]);
-  exp64 := [32] u8.[
-    0x4e, 0xed, 0x71, 0x41, 0xea, 0x4a, 0x5c, 0xd4, 0xb7, 0x88, 0x60, 0x6b, 0xd2, 0x3f, 0x46, 0xe2,
-    0x12, 0xaf, 0x9c, 0xac, 0xeb, 0xac, 0xdc, 0x7d, 0x1f, 0x4c, 0x6d, 0xc7, 0xf2, 0x51, 0x1b, 0x98
-  ];
-  #assert cb_ct_equal(out[..], exp64[..]) == CB_MAX64;
+  // len = 1, 63, 64, 65, 1023, 1024, 1025, 2048, 3072, 7168
+  #assert blake3_hash(buf[0..<1], out[..]) && cb_ct_equal(out[..], cb_unhex("2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213", want[..])) == CB_MAX64;
+  #assert blake3_hash(buf[0..<63], out[..]) && cb_ct_equal(out[..], cb_unhex("e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b", want[..])) == CB_MAX64;
+  #assert blake3_hash(buf[0..<64], out[..]) && cb_ct_equal(out[..], cb_unhex("4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98", want[..])) == CB_MAX64;
+  #assert blake3_hash(buf[0..<65], out[..]) && cb_ct_equal(out[..], cb_unhex("de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee", want[..])) == CB_MAX64;
+  #assert blake3_hash(buf[0..<1023], out[..]) && cb_ct_equal(out[..], cb_unhex("10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11", want[..])) == CB_MAX64;
+  #assert blake3_hash(buf[0..<1024], out[..]) && cb_ct_equal(out[..], cb_unhex("42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7", want[..])) == CB_MAX64;
+  #assert blake3_hash(buf[0..<1025], out[..]) && cb_ct_equal(out[..], cb_unhex("d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444", want[..])) == CB_MAX64;
+  #assert blake3_hash(buf[0..<2048], out[..]) && cb_ct_equal(out[..], cb_unhex("e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a", want[..])) == CB_MAX64;
+  #assert blake3_hash(buf[0..<3072], out[..]) && cb_ct_equal(out[..], cb_unhex("b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2", want[..])) == CB_MAX64;
+  #assert blake3_hash(buf[0..<7168], out[..]) && cb_ct_equal(out[..], cb_unhex("61da957ec2499a95d6b8023e2b0e604ec7f6b50e80a9678b89d2628e99ada77a", want[..])) == CB_MAX64;
 
-  // len = 65: de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee
-  #assert blake3_hash(buf[0..<65], out[..]);
-  exp65 := [32] u8.[
-    0xde, 0x1e, 0x5f, 0xa0, 0xbe, 0x70, 0xdf, 0x6d, 0x2b, 0xe8, 0xff, 0xfd, 0x0e, 0x99, 0xce, 0xaa,
-    0x8e, 0xb6, 0xe8, 0xc9, 0x3a, 0x63, 0xf2, 0xd8, 0xd1, 0xc3, 0x0e, 0xcb, 0x6b, 0x26, 0x3d, 0xee
-  ];
-  #assert cb_ct_equal(out[..], exp65[..]) == CB_MAX64;
+  // Multi-chunk XOF (> 64 bytes) on 3072-byte input
+  blake3_xof(buf[0..<3072], xof[..]);
+  _ = cb_unhex("b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd29a3f6b0b978d6608335c09dc94ccf682f9951cdfc501bfe47b9c9189a6fc7b40", want64[..]);
+  #assert cb_ct_equal(xof[0..<64], want64[..]) == CB_MAX64;
+  // Single-chunk XOF (> 64 bytes) on 65-byte input
+  blake3_xof(buf[0..<65], xof[..]);
+  _ = cb_unhex("de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee0e16e0a4749d6811dd1d6d1265c29729b1b75a9ac346cf93f0e1d7296dfcfd43", want64[..]);
+  #assert cb_ct_equal(xof[0..<64], want64[..]) == CB_MAX64;
 
-  // len = 1024: 42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7
-  #assert blake3_hash(buf[0..<1024], out[..]);
-  exp1024 := [32] u8.[
-    0x42, 0x21, 0x47, 0x39, 0xf0, 0x95, 0xa4, 0x06, 0xf3, 0xfc, 0x83, 0xde, 0xb8, 0x89, 0x74, 0x4a,
-    0xc0, 0x0d, 0xf8, 0x31, 0xc1, 0x0d, 0xaa, 0x55, 0x18, 0x9b, 0x5d, 0x12, 0x1c, 0x85, 0x5a, 0xf7
-  ];
-  #assert cb_ct_equal(out[..], exp1024[..]) == CB_MAX64;
+  // Keyed hash & keyed XOF
+  #assert !blake3_keyed_hash(key32[0..<31], buf[0..<64], out[..]) && !blake3_keyed_hash(key32[..], buf[0..<64], out[0..<31]);
+  #assert !blake3_keyed_xof(key32[0..<31], buf[0..<64], xof[..]);
+  #assert blake3_keyed_hash(key32[..], empty[0..<0], out[..]) && cb_ct_equal(out[..], cb_unhex("92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26", want[..])) == CB_MAX64;
+  #assert blake3_keyed_hash(key32[..], buf[0..<65], out[..]) && cb_ct_equal(out[..], cb_unhex("c0a4edefa2d2accb9277c371ac12fcdbb52988a86edc54f0716e1591b4326e72", want[..])) == CB_MAX64;
+  #assert blake3_keyed_hash(key32[..], buf[0..<3072], out[..]) && cb_ct_equal(out[..], cb_unhex("044a0e7b172a312dc02a4c9a818c036ffa2776368d7f528268d2e6b5df191770", want[..])) == CB_MAX64;
+  #assert blake3_keyed_xof(key32[..], buf[0..<65], xof[0..<64]) && cb_ct_equal(xof[0..<32], cb_unhex("c0a4edefa2d2accb9277c371ac12fcdbb52988a86edc54f0716e1591b4326e72", want[..])) == CB_MAX64;
 
-  // len = 1025 (2 chunks, first parent merge): d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444
-  #assert blake3_hash(buf[0..<1025], out[..]);
-  exp1025 := [32] u8.[
-    0xd0, 0x02, 0x78, 0xae, 0x47, 0xeb, 0x27, 0xb3, 0x4f, 0xae, 0xcf, 0x67, 0xb4, 0xfe, 0x26, 0x3f,
-    0x82, 0xd5, 0x41, 0x29, 0x16, 0xc1, 0xff, 0xd9, 0x7c, 0x8c, 0xb7, 0xfb, 0x81, 0x4b, 0x84, 0x44
-  ];
-  #assert cb_ct_equal(out[..], exp1025[..]) == CB_MAX64;
+  // Derive key (KDF)
+  blake3_derive_key(ctx[..], empty[0..<0], out[..]);
+  #assert cb_ct_equal(out[..], cb_unhex("2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d", want[..])) == CB_MAX64;
+  blake3_derive_key(ctx[..], buf[0..<65], out[..]);
+  #assert cb_ct_equal(out[..], cb_unhex("51fd05c3c1cfbc8ed67d139ad76f5cf8236cd2acd26627a30c104dfd9d3ff8a8", want[..])) == CB_MAX64;
+  blake3_derive_key(ctx[..], buf[0..<3072], out[..]);
+  #assert cb_ct_equal(out[..], cb_unhex("050df97f8c2ead654d9bb3ab8c9178edcd902a32f8495949feadcc1e0480c46b", want[..])) == CB_MAX64;
 
-  // len = 2048 (2 full chunks): e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a
-  #assert blake3_hash(buf[0..<2048], out[..]);
-  exp2048 := [32] u8.[
-    0xe7, 0x76, 0xb6, 0x02, 0x8c, 0x7c, 0xd2, 0x2a, 0x4d, 0x0b, 0xa1, 0x82, 0xa8, 0xbf, 0x62, 0x20,
-    0x5d, 0x2e, 0xf5, 0x76, 0x46, 0x7e, 0x83, 0x8e, 0xd6, 0xf2, 0x52, 0x9b, 0x85, 0xfb, 0xa2, 0x4a
-  ];
-  #assert cb_ct_equal(out[..], exp2048[..]) == CB_MAX64;
-
-  // len = 3072 (3 full chunks -> exercises stack merge + right-to-left finalize!)
-  // Official vector: c19012deb2eef08b222382192b69593260725782c58847338754471a29093593? Check with bounds too:
+  // Chunk & parent CV boundary refusals and Bao Merkle composition
   cv1: [8] u32; cv2: [8] u32; cv_p: [8] u32;
   #assert !blake3_chunk_cv(buf[0..<1025], 0, false, cv1[..]);
   #assert !blake3_chunk_cv(buf[0..<10], 0, false, cv1[0..<7]);
@@ -304,28 +456,6 @@ blake3_hash :: (input: [] u8, out32: [] u8) -> bool #effects(all) {
   #assert blake3_chunk_cv(buf[0..<1024], 0, false, cv1[..]);
   #assert blake3_chunk_cv(buf[1024..<2048], 1, false, cv2[..]);
   #assert blake3_parent_cv(cv1[..], cv2[..], true, cv_p[..]);
-  out_p: [32] u8;
-  blake3_cv_to_bytes(cv_p[..], out_p[..]);
-  #assert cb_ct_equal(out_p[..], exp2048[..]) == CB_MAX64;
-  // Roundtrip bytes <-> cv
-  cv_rt: [8] u32;
-  blake3_bytes_to_cv(out_p[..], cv_rt[..]);
-  for i: 0..<8 { #assert cv_rt[i] == cv_p[i]; }
-  // 3072-byte hash differs from 2048-byte hash and equals parent(parent(cv0, cv1), cv2)
-  #assert blake3_hash(buf[0..<3072], out[..]);
-  cv3: [8] u32; cv01: [8] u32; cv012: [8] u32; out3: [32] u8;
-  #assert blake3_parent_cv(cv1[..], cv2[..], false, cv01[..]);
-  #assert blake3_chunk_cv(buf[2048..<3072], 2, false, cv3[..]);
-  #assert blake3_parent_cv(cv01[..], cv3[..], true, cv012[..]);
-  blake3_cv_to_bytes(cv012[..], out3[..]);
-  #assert cb_ct_equal(out[..], out3[..]) == CB_MAX64;
-  #assert cb_ct_equal(out[..], exp2048[..]) == 0;
-  // High-counter (counter >> 32 != 0) sensitivity + empty chunk_cv return value
-  cv_empty: [8] u32;
-  #assert blake3_chunk_cv(empty[0..<0], 0, true, cv_empty[..]);
-  cv_lo: [8] u32; cv_hi: [8] u32; cv_hi2: [8] u32;
-  #assert blake3_chunk_cv(buf[0..<64], 1, true, cv_lo[..]);
-  #assert blake3_chunk_cv(buf[0..<64], 0x100000001, true, cv_hi[..]);
-  #assert blake3_chunk_cv(buf[0..<64], 0x200000001, true, cv_hi2[..]);
-  #assert cv_hi[0] != cv_lo[0] && cv_hi[0] != cv_hi2[0] && cv_lo[0] != cv_hi2[0];
+  blake3_cv_to_bytes(cv_p[..], out[..]);
+  #assert cb_ct_equal(out[..], cb_unhex("e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a", want[..])) == CB_MAX64;
 }
