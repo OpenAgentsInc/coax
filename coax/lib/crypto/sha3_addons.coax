@@ -1,0 +1,596 @@
+// #authority NIST SP 800-185 & RFC 9861 Keccak/SHA-3 Add-ons:
+//   - cSHAKE128 / cSHAKE256
+//   - KMAC128 / KMAC256 & KMAC128XOF / KMAC256XOF
+//   - TupleHash128 / TupleHash256 & TupleHash128XOF / TupleHash256XOF
+//   - TurboSHAKE128 / TurboSHAKE256 (12-round Keccak-p[1600, 12])
+//   - KangarooTwelve (KT128 / KT256) with full tree hashing (> 8192 B)
+#load "./sha3.coax";
+#load "./bytes.coax";
+#load "./cbor.coax";
+#authority;
+
+CSHAKE_DOMAIN :: cast(u8) 0x04;
+KT_CHUNK_LEN  :: 8192;
+
+// ------------------------------------------------ 12-Round Keccak-p[1600, 12]
+
+keccak_p12 :: (a: [] u64) #effects(all) {
+  a00 := a[0];  a01 := a[1];  a02 := a[2];  a03 := a[3];  a04 := a[4];
+  a05 := a[5];  a06 := a[6];  a07 := a[7];  a08 := a[8];  a09 := a[9];
+  a10 := a[10]; a11 := a[11]; a12 := a[12]; a13 := a[13]; a14 := a[14];
+  a15 := a[15]; a16 := a[16]; a17 := a[17]; a18 := a[18]; a19 := a[19];
+  a20 := a[20]; a21 := a[21]; a22 := a[22]; a23 := a[23]; a24 := a[24];
+  for round: 12..<24 {
+    c0 := a00 ^ a05 ^ a10 ^ a15 ^ a20;
+    c1 := a01 ^ a06 ^ a11 ^ a16 ^ a21;
+    c2 := a02 ^ a07 ^ a12 ^ a17 ^ a22;
+    c3 := a03 ^ a08 ^ a13 ^ a18 ^ a23;
+    c4 := a04 ^ a09 ^ a14 ^ a19 ^ a24;
+    d0 := c4 ^ ((c1 << 1) | (c1 >> 63));
+    d1 := c0 ^ ((c2 << 1) | (c2 >> 63));
+    d2 := c1 ^ ((c3 << 1) | (c3 >> 63));
+    d3 := c2 ^ ((c4 << 1) | (c4 >> 63));
+    d4 := c3 ^ ((c0 << 1) | (c0 >> 63));
+    a00 ^= d0; a01 ^= d1; a02 ^= d2; a03 ^= d3; a04 ^= d4;
+    a05 ^= d0; a06 ^= d1; a07 ^= d2; a08 ^= d3; a09 ^= d4;
+    a10 ^= d0; a11 ^= d1; a12 ^= d2; a13 ^= d3; a14 ^= d4;
+    a15 ^= d0; a16 ^= d1; a17 ^= d2; a18 ^= d3; a19 ^= d4;
+    a20 ^= d0; a21 ^= d1; a22 ^= d2; a23 ^= d3; a24 ^= d4;
+    b00 := a00;
+    b01 := (a06 << 44) | (a06 >> 20);
+    b02 := (a12 << 43) | (a12 >> 21);
+    b03 := (a18 << 21) | (a18 >> 43);
+    b04 := (a24 << 14) | (a24 >> 50);
+    b05 := (a03 << 28) | (a03 >> 36);
+    b06 := (a09 << 20) | (a09 >> 44);
+    b07 := (a10 << 3)  | (a10 >> 61);
+    b08 := (a16 << 45) | (a16 >> 19);
+    b09 := (a22 << 61) | (a22 >> 3);
+    b10 := (a01 << 1)  | (a01 >> 63);
+    b11 := (a07 << 6)  | (a07 >> 58);
+    b12 := (a13 << 25) | (a13 >> 39);
+    b13 := (a19 << 8)  | (a19 >> 56);
+    b14 := (a20 << 18) | (a20 >> 46);
+    b15 := (a04 << 27) | (a04 >> 37);
+    b16 := (a05 << 36) | (a05 >> 28);
+    b17 := (a11 << 10) | (a11 >> 54);
+    b18 := (a17 << 15) | (a17 >> 49);
+    b19 := (a23 << 56) | (a23 >> 8);
+    b20 := (a02 << 62) | (a02 >> 2);
+    b21 := (a08 << 55) | (a08 >> 9);
+    b22 := (a14 << 39) | (a14 >> 25);
+    b23 := (a15 << 41) | (a15 >> 23);
+    b24 := (a21 << 2)  | (a21 >> 62);
+    a00 = b00 ^ ((b01 ^ 0xffffffffffffffff) & b02) ^ SHA3_RC[round];
+    a01 = b01 ^ ((b02 ^ 0xffffffffffffffff) & b03);
+    a02 = b02 ^ ((b03 ^ 0xffffffffffffffff) & b04);
+    a03 = b03 ^ ((b04 ^ 0xffffffffffffffff) & b00);
+    a04 = b04 ^ ((b00 ^ 0xffffffffffffffff) & b01);
+    a05 = b05 ^ ((b06 ^ 0xffffffffffffffff) & b07);
+    a06 = b06 ^ ((b07 ^ 0xffffffffffffffff) & b08);
+    a07 = b07 ^ ((b08 ^ 0xffffffffffffffff) & b09);
+    a08 = b08 ^ ((b09 ^ 0xffffffffffffffff) & b05);
+    a09 = b09 ^ ((b05 ^ 0xffffffffffffffff) & b06);
+    a10 = b10 ^ ((b11 ^ 0xffffffffffffffff) & b12);
+    a11 = b11 ^ ((b12 ^ 0xffffffffffffffff) & b13);
+    a12 = b12 ^ ((b13 ^ 0xffffffffffffffff) & b14);
+    a13 = b13 ^ ((b14 ^ 0xffffffffffffffff) & b10);
+    a14 = b14 ^ ((b10 ^ 0xffffffffffffffff) & b11);
+    a15 = b15 ^ ((b16 ^ 0xffffffffffffffff) & b17);
+    a16 = b16 ^ ((b17 ^ 0xffffffffffffffff) & b18);
+    a17 = b17 ^ ((b18 ^ 0xffffffffffffffff) & b19);
+    a18 = b18 ^ ((b19 ^ 0xffffffffffffffff) & b15);
+    a19 = b19 ^ ((b15 ^ 0xffffffffffffffff) & b16);
+    a20 = b20 ^ ((b21 ^ 0xffffffffffffffff) & b22);
+    a21 = b21 ^ ((b22 ^ 0xffffffffffffffff) & b23);
+    a22 = b22 ^ ((b23 ^ 0xffffffffffffffff) & b24);
+    a23 = b23 ^ ((b24 ^ 0xffffffffffffffff) & b20);
+    a24 = b24 ^ ((b20 ^ 0xffffffffffffffff) & b21);
+  }
+  a[0]  = a00; a[1]  = a01; a[2]  = a02; a[3]  = a03; a[4]  = a04;
+  a[5]  = a05; a[6]  = a06; a[7]  = a07; a[8]  = a08; a[9]  = a09;
+  a[10] = a10; a[11] = a11; a[12] = a12; a[13] = a13; a[14] = a14;
+  a[15] = a15; a[16] = a16; a[17] = a17; a[18] = a18; a[19] = a19;
+  a[20] = a20; a[21] = a21; a[22] = a22; a[23] = a23; a[24] = a24;
+}
+
+// ------------------------------------------------ SP 800-185 Encodings
+
+// left_encode(x) when left == true, right_encode(x) when left == false.
+// Writes 2..9 bytes into out and returns the byte count.
+sp800_encode_int :: (x: u64, left: bool, out: [] u8) -> int #effects(all) {
+  tmp: [8] u8;
+  n := 0;
+  v := x;
+  if v == 0 {
+    n = 1;
+  } else {
+    while v > 0 {
+      tmp[n] = cast,trunc(u8) (v & 0xFF);
+      v = v >> 8;
+      n += 1;
+    }
+  }
+  if left {
+    out[0] = cast,trunc(u8) n;
+    for i: 0..<n { out[1 + i] = tmp[n - 1 - i]; }
+  } else {
+    for i: 0..<n { out[i] = tmp[n - 1 - i]; }
+    out[n] = cast,trunc(u8) n;
+  }
+  return n + 1;
+}
+
+sp800_absorb_left_encode :: (s: [] Sha3Sponge, x: u64) #effects(all) {
+  enc: [9] u8;
+  n := sp800_encode_int(x, true, enc[..]);
+  _ = sha3_absorb(s, enc[0..<n]);
+}
+
+sp800_absorb_right_encode :: (s: [] Sha3Sponge, x: u64) #effects(all) {
+  enc: [9] u8;
+  n := sp800_encode_int(x, false, enc[..]);
+  _ = sha3_absorb(s, enc[0..<n]);
+}
+
+sp800_absorb_encode_string :: (s: [] Sha3Sponge, data: [] u8) #effects(all) {
+  sp800_absorb_left_encode(s, cast(u64) data.count * 8);
+  _ = sha3_absorb(s, data);
+}
+
+sp800_align_block :: (s: [] Sha3Sponge) #effects(all) {
+  if s[0].pos != 0 {
+    sha3_permute(s[0].lanes[..]);
+    s[0].pos = 0;
+  }
+}
+
+// ------------------------------------------------ cSHAKE128 / cSHAKE256
+
+cshake_init :: (s: [] Sha3Sponge, rate: int, nist_fn: [] u8, custom: [] u8) -> bool #effects(all) {
+  if rate != SHAKE128_RATE && rate != SHAKE256_RATE { return false; }
+  _ = sha3_init_mode(s, rate, SHAKE_DOMAIN, 0);
+  if nist_fn.count == 0 && custom.count == 0 {
+    return true;
+  }
+  sp800_absorb_left_encode(s, cast(u64) rate);
+  sp800_absorb_encode_string(s, nist_fn);
+  sp800_absorb_encode_string(s, custom);
+  sp800_align_block(s);
+  return true;
+}
+
+cshake_finish :: (s: [] Sha3Sponge, domain: u8, out: [] u8) #effects(all) {
+  rate_lanes := s[0].rate >> 3;
+  s[0].lanes[s[0].pos >> 3] ^= cast(u64) domain << cast(u64) ((s[0].pos & 7) * 8);
+  s[0].lanes[rate_lanes - 1] ^= cast(u64) 0x80 << 56;
+  sha3_permute(s[0].lanes[..]);
+  s[0].pos = 0;
+  off := 0;
+  while off < out.count {
+    if s[0].pos == s[0].rate {
+      sha3_permute(s[0].lanes[..]);
+      s[0].pos = 0;
+    }
+    rem := out.count - off;
+    if s[0].pos == 0 && rem >= s[0].rate { // mutant: equivalent (rem == rate produces identical bytes in byte loop)
+      for i: 0..<rate_lanes { sha3_store_le64(out, off + i * 8, s[0].lanes[i]); }
+      off += s[0].rate;
+      s[0].pos = s[0].rate;
+    } else {
+      lane := s[0].lanes[s[0].pos >> 3];
+      out[off] = cast,trunc(u8) ((lane >> cast(u64) ((s[0].pos & 7) * 8)) & 0xff);
+      s[0].pos += 1;
+      off += 1;
+    }
+  }
+}
+
+cshake128 :: (nist_fn: [] u8, custom: [] u8, input: [] u8, out: [] u8) #export_c #effects(all) {
+  s: [1] Sha3Sponge;
+  defer { sha3_wipe(s[..]); } // mutant: equivalent (erases dead sponge)
+  _ = cshake_init(s[..], SHAKE128_RATE, nist_fn, custom);
+  _ = sha3_absorb(s[..], input);
+  dom: u8 = ifx (nist_fn.count == 0 && custom.count == 0) then SHAKE_DOMAIN else CSHAKE_DOMAIN;
+  cshake_finish(s[..], dom, out);
+}
+
+cshake256 :: (nist_fn: [] u8, custom: [] u8, input: [] u8, out: [] u8) #export_c #effects(all) {
+  s: [1] Sha3Sponge;
+  defer { sha3_wipe(s[..]); } // mutant: equivalent (erases dead sponge)
+  _ = cshake_init(s[..], SHAKE256_RATE, nist_fn, custom);
+  _ = sha3_absorb(s[..], input);
+  dom: u8 = ifx (nist_fn.count == 0 && custom.count == 0) then SHAKE_DOMAIN else CSHAKE_DOMAIN;
+  cshake_finish(s[..], dom, out);
+}
+
+// ------------------------------------------------ KMAC128 / KMAC256 (& XOF)
+
+kmac_core :: (rate: int, key: [] u8, custom: [] u8, input: [] u8, out: [] u8, is_xof: bool) #effects(all) {
+  s: [1] Sha3Sponge;
+  defer { sha3_wipe(s[..]); } // mutant: equivalent (erases dead keyed sponge)
+  kmac_tag := [4] u8.[0x4B, 0x4D, 0x41, 0x43]; // "KMAC"
+  _ = cshake_init(s[..], rate, kmac_tag[..], custom);
+  sp800_absorb_left_encode(s[..], cast(u64) rate);
+  sp800_absorb_encode_string(s[..], key);
+  sp800_align_block(s[..]);
+  _ = sha3_absorb(s[..], input);
+  bit_len: u64 = ifx is_xof then cast(u64) 0 else cast(u64) out.count * 8;
+  sp800_absorb_right_encode(s[..], bit_len);
+  cshake_finish(s[..], CSHAKE_DOMAIN, out);
+}
+
+kmac128 :: (key: [] u8, custom: [] u8, input: [] u8, out: [] u8) #export_c #effects(all) {
+  kmac_core(SHAKE128_RATE, key, custom, input, out, false);
+}
+
+kmac128_xof :: (key: [] u8, custom: [] u8, input: [] u8, out: [] u8) #export_c #effects(all) {
+  kmac_core(SHAKE128_RATE, key, custom, input, out, true);
+}
+
+kmac256 :: (key: [] u8, custom: [] u8, input: [] u8, out: [] u8) #export_c #effects(all) {
+  kmac_core(SHAKE256_RATE, key, custom, input, out, false);
+}
+
+kmac256_xof :: (key: [] u8, custom: [] u8, input: [] u8, out: [] u8) #export_c #effects(all) {
+  kmac_core(SHAKE256_RATE, key, custom, input, out, true);
+}
+
+// ------------------------------------------------ TupleHash128 / TupleHash256 (& XOF)
+
+tuplehash_init :: (s: [] Sha3Sponge, rate: int, custom: [] u8) -> bool #effects(all) {
+  tag := [9] u8.[0x54, 0x75, 0x70, 0x6C, 0x65, 0x48, 0x61, 0x73, 0x68]; // "TupleHash"
+  return cshake_init(s, rate, tag[..], custom);
+}
+
+tuplehash_absorb_item :: (s: [] Sha3Sponge, item: [] u8) #effects(all) {
+  sp800_absorb_encode_string(s, item);
+}
+
+tuplehash_final :: (s: [] Sha3Sponge, out: [] u8, is_xof: bool) #effects(all) {
+  bit_len: u64 = ifx is_xof then cast(u64) 0 else cast(u64) out.count * 8;
+  sp800_absorb_right_encode(s, bit_len);
+  cshake_finish(s, CSHAKE_DOMAIN, out);
+}
+
+// ------------------------------------------------ TurboSHAKE128 / TurboSHAKE256 (12 rounds)
+
+TurboSponge :: struct {
+  lanes: [25] u64;
+  rate: int;
+  pos: int;
+}
+
+turbo_absorb :: (s: [] TurboSponge, data: [] u8) #effects(all) {
+  off := 0;
+  rate := s[0].rate;
+  rate_lanes := rate >> 3;
+  if s[0].pos > 0 { // mutant: equivalent (pos == 0 taking byte path produces identical lanes)
+    while off < data.count && s[0].pos < rate {
+      s[0].lanes[s[0].pos >> 3] ^= cast(u64) data[off] << cast(u64) ((s[0].pos & 7) * 8);
+      s[0].pos += 1;
+      off += 1;
+    }
+    if s[0].pos == rate {
+      keccak_p12(s[0].lanes[..]);
+      s[0].pos = 0;
+    }
+  }
+  while data.count - off >= rate {
+    for i: 0..<rate_lanes { s[0].lanes[i] ^= sha3_load_le64(data, off + i * 8); }
+    keccak_p12(s[0].lanes[..]);
+    off += rate;
+  }
+  while off < data.count {
+    s[0].lanes[s[0].pos >> 3] ^= cast(u64) data[off] << cast(u64) ((s[0].pos & 7) * 8);
+    s[0].pos += 1;
+    off += 1;
+  }
+}
+
+turbo_finish :: (s: [] TurboSponge, domain: u8, out: [] u8) #effects(all) {
+  rate := s[0].rate;
+  rate_lanes := rate >> 3;
+  s[0].lanes[s[0].pos >> 3] ^= cast(u64) domain << cast(u64) ((s[0].pos & 7) * 8);
+  s[0].lanes[rate_lanes - 1] ^= cast(u64) 0x80 << 56;
+  keccak_p12(s[0].lanes[..]);
+  pos := 0;
+  off := 0;
+  while off < out.count {
+    if pos == rate {
+      keccak_p12(s[0].lanes[..]);
+      pos = 0;
+    }
+    rem := out.count - off;
+    if pos == 0 && rem >= rate { // mutant: equivalent (rem == rate produces identical bytes in byte loop)
+      for i: 0..<rate_lanes { sha3_store_le64(out, off + i * 8, s[0].lanes[i]); }
+      off += rate;
+      pos = rate;
+    } else {
+      lane := s[0].lanes[pos >> 3];
+      out[off] = cast,trunc(u8) ((lane >> cast(u64) ((pos & 7) * 8)) & 0xff);
+      pos += 1;
+      off += 1;
+    }
+  }
+}
+
+turboshake_core :: (rate: int, input: [] u8, domain: u8, out: [] u8) -> bool #effects(all) {
+  if domain < 0x01 || domain > 0x7F { return false; }
+  s: [1] TurboSponge;
+  s[0].rate = rate;
+  defer { secure_zero(s[0].lanes[..]); } // mutant: equivalent (erases dead sponge)
+  turbo_absorb(s[..], input);
+  turbo_finish(s[..], domain, out);
+  return true;
+}
+
+turboshake128 :: (input: [] u8, domain: u8, out: [] u8) -> bool #export_c #effects(all) {
+  return turboshake_core(SHAKE128_RATE, input, domain, out);
+}
+
+turboshake256 :: (input: [] u8, domain: u8, out: [] u8) -> bool #export_c #effects(all) {
+  return turboshake_core(SHAKE256_RATE, input, domain, out);
+}
+
+// ------------------------------------------------ KangarooTwelve (KT128 / KT256)
+
+// KangarooTwelve length_encode(x): 0 -> [0x00], x > 0 -> big-endian bytes || len.
+kt_length_encode :: (x: u64, out: [] u8) -> int #effects(all) {
+  tmp: [8] u8;
+  n := 0;
+  v := x;
+  while v > 0 {
+    tmp[n] = cast,trunc(u8) (v & 0xFF);
+    v = v >> 8;
+    n += 1;
+  }
+  for i: 0..<n { out[i] = tmp[n - 1 - i]; }
+  out[n] = cast,trunc(u8) n;
+  return n + 1;
+}
+
+// Streams bytes from logical concatenation S = input || custom || length_encode(|custom|)
+// into KangarooTwelve's 8192-byte chunk tree.
+kt_core :: (rate: int, cv_len: int, input: [] u8, custom: [] u8, out: [] u8) #effects(all) {
+  clen_enc: [9] u8;
+  clen_n := kt_length_encode(cast(u64) custom.count, clen_enc[..]);
+  total_len := input.count + custom.count + clen_n;
+
+  root: [1] TurboSponge;
+  root[0].rate = rate;
+  defer { secure_zero(root[0].lanes[..]); } // mutant: equivalent (erases dead root sponge)
+
+  if total_len <= KT_CHUNK_LEN {
+    turbo_absorb(root[..], input);
+    turbo_absorb(root[..], custom);
+    turbo_absorb(root[..], clen_enc[0..<clen_n]);
+    turbo_finish(root[..], 0x07, out);
+    return;
+  }
+
+  // Multi-chunk tree: absorb first 8192 bytes of S into root, then 0x03 || 0x00^7,
+  // then CV_i = TurboSHAKE(S_i, domain=0x0B, cv_len) for each subsequent 8192-byte chunk,
+  // then right_encode(num_cvs) || 0xFF || 0xFF, finalize with domain 0x06.
+  leaf: [1] TurboSponge;
+  cv: [64] u8;
+  defer {
+    secure_zero(leaf[0].lanes[..]); // mutant: equivalent (erases dead leaf sponge)
+    secure_zero(cv[..]);            // mutant: equivalent (erases dead CV)
+  }
+
+  // Feed 3 segments in order: seg0=input, seg1=custom, seg2=clen_enc[0..<clen_n]
+  in_root := true;
+  in_chunk := 0;
+  leaf_active := false;
+  num_cvs: u64 = 0;
+
+  for seg: 0..<3 {
+    src := ifx seg == 0 then input else ifx seg == 1 then custom else clen_enc[0..<clen_n];
+    off := 0;
+    while off < src.count {
+      take := KT_CHUNK_LEN - in_chunk;
+      rem := src.count - off;
+      if rem < take { take = rem; } // mutant: equivalent (rem == take assigns identical value)
+      part := src[off ..< off + take];
+      if in_root {
+        turbo_absorb(root[..], part);
+      } else {
+        if !leaf_active {
+          leaf[0] = TurboSponge.{ rate = rate, pos = 0 };
+          leaf_active = true;
+        }
+        turbo_absorb(leaf[..], part);
+      }
+      off += take;
+      in_chunk += take;
+      if in_chunk == KT_CHUNK_LEN {
+        if in_root {
+          sep := [8] u8.[0x03, 0, 0, 0, 0, 0, 0, 0];
+          turbo_absorb(root[..], sep[..]);
+          in_root = false;
+        } else {
+          turbo_finish(leaf[..], 0x0B, cv[0..<cv_len]);
+          turbo_absorb(root[..], cv[0..<cv_len]);
+          num_cvs += 1;
+          leaf_active = false;
+        }
+        in_chunk = 0;
+      }
+    }
+  }
+  if leaf_active {
+    turbo_finish(leaf[..], 0x0B, cv[0..<cv_len]);
+    turbo_absorb(root[..], cv[0..<cv_len]);
+    num_cvs += 1;
+  }
+  n_enc: [9] u8;
+  n_len := kt_length_encode(num_cvs, n_enc[..]);
+  turbo_absorb(root[..], n_enc[0..<n_len]);
+  tail := [2] u8.[0xFF, 0xFF];
+  turbo_absorb(root[..], tail[..]);
+  turbo_finish(root[..], 0x06, out);
+}
+
+kt128 :: (input: [] u8, custom: [] u8, out: [] u8) #export_c #effects(all) {
+  kt_core(SHAKE128_RATE, 32, input, custom, out);
+}
+
+kt256 :: (input: [] u8, custom: [] u8, out: [] u8) #export_c #effects(all) {
+  kt_core(SHAKE256_RATE, 64, input, custom, out);
+}
+
+#test "crypto sha3_addons: NIST SP 800-185 cSHAKE, KMAC, TupleHash & RFC 9861 TurboSHAKE/KT" #steps 200000000 {
+  empty: [1] u8;
+  out32: [32] u8; want32: [32] u8;
+  out64: [64] u8; want64: [64] u8;
+  msg4 := [4] u8.[0, 1, 2, 3];
+  msg200: [200] u8; for i: 0..<200 { msg200[i] = cast,trunc(u8) i; }
+  email_s := "Email Signature";
+  email: [15] u8; for i: 0..<15 { email[i] = email_s[i]; }
+
+  // cSHAKE invalid rate refusal, empty init return, sp800_encode_int multi-byte BE & align pos==1
+  bad_s: [1] Sha3Sponge;
+  #assert !cshake_init(bad_s[..], 100, empty[0..<0], empty[0..<0]);
+  #assert cshake_init(bad_s[..], SHAKE128_RATE, empty[0..<0], empty[0..<0]);
+  enc9: [9] u8;
+  #assert sp800_encode_int(0x0102, true, enc9[..]) == 3 && enc9[0] == 2 && enc9[1] == 1 && enc9[2] == 2;
+  #assert sp800_encode_int(0x0102, false, enc9[..]) == 3 && enc9[0] == 1 && enc9[1] == 2 && enc9[2] == 2;
+  #assert kt_length_encode(0x0102, enc9[..]) == 3 && enc9[0] == 1 && enc9[1] == 2 && enc9[2] == 2;
+  b_one := [1] u8.[0x55];
+  _ = sha3_absorb(bad_s[..], b_one[..]);
+  #assert bad_s[0].pos == 1;
+  sp800_align_block(bad_s[..]);
+  #assert bad_s[0].pos == 0;
+
+  // cSHAKE128: empty N & S (falls back to SHAKE128), plus NIST Email Signature 4 B & 200 B
+  cshake128(empty[0..<0], empty[0..<0], empty[0..<0], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26", want32[..])) == CB_MAX64;
+  cshake128(empty[0..<0], email[..], msg4[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("c1c36925b6409a04f1b504fcbca9d82b4017277cb5ed2b2065fc1d3814d5aaf5", want32[..])) == CB_MAX64;
+  cshake128(empty[0..<0], email[..], msg200[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("c5221d50e4f822d96a2e8881a961420f294b7b24fe3d2094baed2c6524cc166b", want32[..])) == CB_MAX64;
+
+  // cSHAKE256: empty + NIST Email Signature 4 B & 200 B (also tests multi-block squeeze > 136 B)
+  cshake256(empty[0..<0], empty[0..<0], empty[0..<0], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be", want64[..])) == CB_MAX64;
+  cshake256(empty[0..<0], email[..], msg4[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("d008828e2b80ac9d2218ffee1d070c48b8e4c87bff32c9699d5b6896eee0edd164020e2be0560858d9c00c037e34a96937c561a74c412bb4c746469527281c8c", want64[..])) == CB_MAX64;
+  cshake256(empty[0..<0], email[..], msg200[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("07dc27b11e51fbac75bc7b3c1d983e8b4b85fb1defaf218912ac86430273091727f42b17ed1df63e8ec118f04b23633c1dfb1574c8fb55cb45da8e25afb092bb", want64[..])) == CB_MAX64;
+  // cSHAKE multi-block squeeze (> 168 B): verify bytes past rate match SHAKE128 multi-block squeeze
+  out200: [200] u8; want200: [200] u8;
+  cshake128(empty[0..<0], empty[0..<0], msg4[..], out200[..]);
+  #assert shake128_bytes(msg4[..], want200[..]);
+  #assert cb_ct_equal(out200[..], want200[..]) == CB_MAX64;
+
+  // KMAC128, KMAC128XOF, KMAC256, KMAC256XOF (NIST KMAC_samples.pdf)
+  key32: [32] u8; for i: 0..<32 { key32[i] = cast,trunc(u8) (0x40 + i); }
+  mta_s := "My Tagged Application";
+  mta: [21] u8; for i: 0..<21 { mta[i] = mta_s[i]; }
+  kmac128(key32[..], empty[0..<0], msg4[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("e5780b0d3ea6f7d3a429c5706aa43a00fadbd7d49628839e3187243f456ee14e", want32[..])) == CB_MAX64;
+  kmac128(key32[..], mta[..], msg4[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("3b1fba963cd8b0b59e8c1a6d71888b7143651af8ba0a7070c0979e2811324aa5", want32[..])) == CB_MAX64;
+  kmac128(key32[..], mta[..], msg200[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("1f5b4e6cca02209e0dcb5ca635b89a15e271ecc760071dfd805faa38f9729230", want32[..])) == CB_MAX64;
+  kmac128_xof(key32[..], empty[0..<0], msg4[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("cd83740bbd92ccc8cf032b1481a0f4460e7ca9dd12b08a0c4031178bacd6ec35", want32[..])) == CB_MAX64;
+  kmac256(key32[..], mta[..], msg4[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("20c570c31346f703c9ac36c61c03cb64c3970d0cfc787e9b79599d273a68d2f7f69d4cc3de9d104a351689f27cf6f5951f0103f33f4f24871024d9c27773a8dd", want64[..])) == CB_MAX64;
+  kmac256(key32[..], empty[0..<0], msg200[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("75358cf39e41494e949707927cee0af20a3ff553904c86b08f21cc414bcfd691589d27cf5e15369cbbff8b9a4c2eb17800855d0235ff635da82533ec6b759b69", want64[..])) == CB_MAX64;
+  kmac256_xof(key32[..], mta[..], msg4[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("1755133f1534752aad0748f2c706fb5c784512cab835cd15676b16c0c6647fa96faa7af634a0bf8ff6df39374fa00fad9a39e322a7c92065a64eb1fb0801eb2b", want64[..])) == CB_MAX64;
+
+  // TupleHash128, TupleHash128XOF, TupleHash256 (NIST TupleHash_samples.pdf)
+  t1 := [3] u8.[0x00, 0x01, 0x02];
+  t2 := [6] u8.[0x10, 0x11, 0x12, 0x13, 0x14, 0x15];
+  t3 := [9] u8.[0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+  mta2_s := "My Tuple App";
+  mta2: [12] u8; for i: 0..<12 { mta2[i] = mta2_s[i]; }
+  ts: [1] Sha3Sponge;
+  #assert tuplehash_init(ts[..], SHAKE128_RATE, empty[0..<0]);
+  tuplehash_absorb_item(ts[..], t1[..]);
+  tuplehash_absorb_item(ts[..], t2[..]);
+  tuplehash_final(ts[..], out32[..], false);
+  #assert cb_ct_equal(out32[..], cb_unhex("c5d8786c1afb9b82111ab34b65b2c0048fa64e6d48e263264ce1707d3ffc8ed1", want32[..])) == CB_MAX64;
+  #assert tuplehash_init(ts[..], SHAKE128_RATE, empty[0..<0]);
+  tuplehash_absorb_item(ts[..], t1[..]);
+  tuplehash_absorb_item(ts[..], t2[..]);
+  tuplehash_final(ts[..], out32[..], true);
+  #assert cb_ct_equal(out32[..], cb_unhex("2f103cd7c32320353495c68de1a8129245c6325f6f2a3d608d92179c96e68488", want32[..])) == CB_MAX64;
+  #assert tuplehash_init(ts[..], SHAKE256_RATE, mta2[..]);
+  tuplehash_absorb_item(ts[..], t1[..]);
+  tuplehash_absorb_item(ts[..], t2[..]);
+  tuplehash_absorb_item(ts[..], t3[..]);
+  tuplehash_final(ts[..], out64[..], false);
+  #assert cb_ct_equal(out64[..], cb_unhex("45000be63f9b6bfd89f54717670f69a9bc763591a4f05c50d68891a744bcc6e7d6d5b5e82c018da999ed35b0bb49c9678e526abd8e85c13ed254021db9e790ce", want64[..])) == CB_MAX64;
+
+  // TurboSHAKE128 & TurboSHAKE256 (RFC 9861 / Noble TURBO_VECTORS + domain bounds 0x01 / 0x7F + exact rate=168 absorb + pos==1 + multi-block squeeze)
+  #assert !turboshake128(empty[0..<0], 0x00, out32[..]);
+  #assert !turboshake128(empty[0..<0], 0x80, out32[..]);
+  #assert turboshake128(empty[0..<0], 0x01, out32[..]);
+  #assert turboshake128(empty[0..<0], 0x7F, out32[..]);
+  #assert turboshake128(empty[0..<0], 0x07, out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("5a223ad30b3b8c66a243048cfced430f54e7529287d15150b973133adfac6a2ffe2708e73061e09a4000168ba9c8ca1813198f7bbed4984b4185f2c2580ee623", want64[..])) == CB_MAX64;
+  #assert turboshake128(empty[0..<0], 0x1F, out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("1e415f1c5983aff2169217277d17bb538cd945a397ddec541f1ce41af2c1b74c", want32[..])) == CB_MAX64;
+  #assert turboshake256(empty[0..<0], 0x07, out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("4a555b06ecf8f1538ccf5c9515d0d04970181563a62381c7f0c807a6d1bd9e8197804bfde2428bf72961eb52b4189c391cef6fee663a3c1ce78b88255bc1acc3", want64[..])) == CB_MAX64;
+  // Multi-block TurboSHAKE256: pattern(0xfa, 17^2 = 289) -> i % 251
+  p289: [289] u8; for i: 0..<289 { p289[i] = cast,trunc(u8) (i % 251); }
+  #assert turboshake256(p289[..], 0x07, out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("c52174abf28295e15dfb37b946ac36bd3a6bcc98c074fc25199e0530425cc5edd4dfd43dc3e7e6491a13179830c3c750c9237e83fd9a3fec4603ff57e4222ef2", want64[..])) == CB_MAX64;
+  // Exact rate=168 absorb parity (streaming 1+167 vs one-shot 168) + multi-block squeeze (10032 B last 32 B matches Noble)
+  ts1: [1] TurboSponge; ts1[0].rate = SHAKE128_RATE;
+  turbo_absorb(ts1[..], p289[0..<1]);
+  turbo_absorb(ts1[..], p289[1..<168]);
+  turbo_finish(ts1[..], 0x07, out32[..]);
+  #assert turboshake128(p289[0..<168], 0x07, want32[..]);
+  #assert cb_ct_equal(out32[..], want32[..]) == CB_MAX64;
+  ts_big: [10032] u8;
+  #assert turboshake256(empty[0..<0], 0x07, ts_big[..]);
+  #assert cb_ct_equal(ts_big[0..<64], cb_unhex("4a555b06ecf8f1538ccf5c9515d0d04970181563a62381c7f0c807a6d1bd9e8197804bfde2428bf72961eb52b4189c391cef6fee663a3c1ce78b88255bc1acc3", want64[..])) == CB_MAX64;
+  #assert cb_ct_equal(ts_big[10000..<10032], cb_unhex("40221ad734f3edc1b106bad50a72949315b352ba39ad98b5b3c2301163adaad0", want32[..])) == CB_MAX64;
+
+  // KangarooTwelve KT128 & KT256 (single-chunk, custom string, exact 8192/8193 boundary, multi-chunk with custom, and KT256 multi-chunk)
+  kt128(empty[0..<0], empty[0..<0], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("1ac2d450fc3b4205d19da7bfca1b37513c0803577ac7167f06fe2ce1f0ef39e54269c056b8c82e48276038b6d292966cc07a3d4645272e31ff38508139eb0a71", want64[..])) == CB_MAX64;
+  c_db := [1] u8.[0xdb];
+  kt128(empty[0..<0], c_db[..], out32[..]);
+  #assert cb_ct_equal(out32[0..<16], cb_unhex("3cbe19b5e30c2b6a814070024a7bc298", want32[0..<16])) == CB_MAX64;
+  kt128(p289[..], empty[0..<0], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("0c315ebcdedbf61426de7dcf8fb725d1e74675d7f5327a5067f367b108ecb67c", want32[..])) == CB_MAX64;
+  kt256(empty[0..<0], empty[0..<0], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("b23d2e9cea9f4904e02bec06817fc10ce38ce8e93ef4c89e6537076af8646404e3e8b68107b8833a5d30490aa33482353fd4adc7148ecb782855003aaebde4a9", want64[..])) == CB_MAX64;
+
+  // Multi-chunk KT128 (17^4 = 83521 bytes against Noble K12_VECTORS) + exact 8192/8193 & custom-spanning-chunk boundary + KT256 multi-chunk
+  p83521: [83521] u8;
+  for i: 0..<83521 { p83521[i] = cast,trunc(u8) (i % 251); }
+  kt128(p83521[..], empty[0..<0], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("8701045e22205345ff4dda05555cbb5c3af1a771c2b89baef37db43d9998b9fe", want32[..])) == CB_MAX64;
+  // Exact 8191 + 0 + 1 == 8192 (single-chunk) must equal TurboSHAKE128(input || 0x00, D=0x07), whereas 8192 + 0 + 1 == 8193 (multi-chunk) differs!
+  b8192: [8192] u8;
+  for i: 0..<8191 { b8192[i] = p83521[i]; }
+  b8192[8191] = 0;
+  kt128(b8192[0..<8191], empty[0..<0], out32[..]);
+  #assert turboshake128(b8192[..], 0x07, want32[..]);
+  #assert cb_ct_equal(out32[..], want32[..]) == CB_MAX64;
+  // 8192 + 0 + 1 == 8193 -> multi-chunk tree, differs from single-chunk TurboSHAKE128
+  kt128(b8192[..], empty[0..<0], out32[..]);
+  b8193: [8193] u8;
+  for i: 0..<8192 { b8193[i] = b8192[i]; }
+  #assert turboshake128(b8193[..], 0x07, want32[..]);
+  #assert cb_ct_equal(out32[..], want32[..]) == 0;
+  // Multi-chunk with large custom crossing chunk boundary (M=0xFF*7, C=ptn(41^3=68921), exact Noble K12_VECTORS)
+  m7 := [7] u8.[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+  kt128(m7[..], p83521[0..<68921], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("75d2f86a2e644566726b4fbcfc5657b9dbcf070c7b0dca06450ab291d7443bcf", want32[..])) == CB_MAX64;
+  // KT256 ptn(17^2 = 289 > rate 136) against Noble K12_VECTORS + KT256 multi-chunk (8193 B)
+  kt256(p289[..], empty[0..<0], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("de8ccbc63e0f133ebb4416814d4c66f691bbf8b6a61ec0a7700f836b086cb029d54f12ac7159472c72db118c35b4e6aa213c6562caaa9dcc518959e69b10f3ba", want64[..])) == CB_MAX64;
+  kt256(p83521[0..<8193], empty[0..<0], out64[..]);
+  #assert turboshake256(p83521[0..<8193], 0x07, want64[..]);
+  #assert cb_ct_equal(out64[..], want64[..]) == 0;
+}

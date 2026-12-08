@@ -1,0 +1,344 @@
+// #authority RFC 9496 Ristretto255 Prime-Order Group over 5x51-bit Curve25519.
+// Provides constant-time decode, canonical encode, equality, from-uniform-bytes
+// (Elligator2 map + addition), and prime-order group arithmetic over ed25519.coax.
+#load "./ed25519.coax";
+#authority;
+
+R255_INVSQRT_A_MINUS_D :: Fe25519.{ l = [5] u64.[0xfdaa805d40ea, 0x2eb482e57d339, 0x7610274bc58, 0x6510b613dc8ff, 0x786c8905cfaff] };
+R255_ONE_MINUS_D_SQ    :: Fe25519.{ l = [5] u64.[0x409c1945fc176, 0x719abc6a1fc4f, 0x1c37f90b20684, 0x6bccca55eedf, 0x29072a8b2b3e] };
+R255_D_MINUS_ONE_SQ    :: Fe25519.{ l = [5] u64.[0x55aaa44ed4d20, 0x59603c3332635, 0x26d3baf4a7928, 0x120a66e6997a9, 0x5968b37af66c2] };
+R255_SQRT_AD_MINUS_ONE :: Fe25519.{ l = [5] u64.[0x7f6a0497b2e1b, 0x1836f0a97afd2, 0x7d747f6be7638, 0x456079e7e6498, 0x376931bf2b834] };
+
+R255Point :: struct {
+  ep: EdPoint;
+}
+
+R255Decode :: struct {
+  ok: bool;
+  point: R255Point;
+}
+
+R255Sqrt :: struct {
+  was_square: u64;
+  value: Fe25519;
+}
+
+r255_is_neg :: (x: Fe25519) -> u64 #inline #effects(all) {
+  return fe25519_reduce(x).l[0] & 1;
+}
+
+r255_ct_abs :: (x: Fe25519) -> Fe25519 #inline #effects(all) {
+  return fe25519_select(r255_is_neg(x), fe25519_neg(x), x);
+}
+
+// RFC 9496 §4.2 constant-time SQRT_RATIO_M1(u, v).
+r255_sqrt_ratio_m1 :: (u: Fe25519, v: Fe25519) -> R255Sqrt #effects(all) {
+  v2 := fe25519_sqr(v);
+  v3 := fe25519_mul(v2, v);
+  v6 := fe25519_sqr(v3);
+  v7 := fe25519_mul(v6, v);
+  uv3 := fe25519_mul(u, v3);
+  uv7 := fe25519_mul(u, v7);
+  r := fe25519_mul(uv3, fe25519_pow22523(uv7));
+  check := fe25519_mul(v, fe25519_sqr(r));
+
+  neg_u := fe25519_neg(u);
+  correct_sign := fe25519_equal(check, u);
+  flipped_sign := fe25519_equal(check, neg_u);
+  flipped_sign_i := fe25519_equal(check, fe25519_mul(neg_u, ED_SQRTM1_FE));
+
+  r_prime := fe25519_mul(ED_SQRTM1_FE, r);
+  r = fe25519_select(flipped_sign | flipped_sign_i, r_prime, r);
+  r = r255_ct_abs(r);
+  return R255Sqrt.{ was_square = correct_sign | flipped_sign, value = r };
+}
+
+ristretto255_identity :: () -> R255Point #inline #effects(all) {
+  return R255Point.{ ep = ed_identity() };
+}
+
+ristretto255_base :: () -> R255Point #inline #effects(all) {
+  return R255Point.{ ep = ed_base() };
+}
+
+ristretto255_add :: (a: R255Point, b: R255Point) -> R255Point #inline #effects(all) {
+  return R255Point.{ ep = ed_add(a.ep, b.ep) };
+}
+
+ristretto255_neg :: (a: R255Point) -> R255Point #inline #effects(all) {
+  return R255Point.{ ep = ed_negate(a.ep) };
+}
+
+ristretto255_sub :: (a: R255Point, b: R255Point) -> R255Point #inline #effects(all) {
+  return R255Point.{ ep = ed_add(a.ep, ed_negate(b.ep)) };
+}
+
+ristretto255_equals :: (a: R255Point, b: R255Point) -> bool #effects(all) {
+  lhs1 := fe25519_mul(a.ep.x, b.ep.y);
+  rhs1 := fe25519_mul(a.ep.y, b.ep.x);
+  lhs2 := fe25519_mul(a.ep.y, b.ep.y);
+  rhs2 := fe25519_mul(a.ep.x, b.ep.x);
+  return (fe25519_equal(lhs1, rhs1) | fe25519_equal(lhs2, rhs2)) == 1;
+}
+
+// RFC 9496 §4.3.1 Decode 32-byte canonical Ristretto255 encoding.
+ristretto255_decode :: (bytes32: [] u8) -> R255Decode #effects(all) {
+  if bytes32.count != 32 { return R255Decode.{ ok = false, point = ristretto255_identity() }; }
+  if (bytes32[31] & 0x80) != 0 { return R255Decode.{ ok = false, point = ristretto255_identity() }; }
+  if !fe25519_is_canonical_le(bytes32) { return R255Decode.{ ok = false, point = ristretto255_identity() }; }
+  s := fe25519_load_le(bytes32);
+  if r255_is_neg(s) != 0 { return R255Decode.{ ok = false, point = ristretto255_identity() }; }
+
+  one := fe25519_one();
+  ss := fe25519_sqr(s);
+  u1 := fe25519_sub(one, ss);
+  u2 := fe25519_add(one, ss);
+  u2_sqr := fe25519_sqr(u2);
+  u1_sqr := fe25519_sqr(u1);
+
+  // v = -(D * u1^2) - u2^2
+  v := fe25519_sub(fe25519_neg(fe25519_mul(ED_D_FE, u1_sqr)), u2_sqr);
+  sr := r255_sqrt_ratio_m1(one, fe25519_mul(v, u2_sqr));
+  if sr.was_square == 0 { return R255Decode.{ ok = false, point = ristretto255_identity() }; }
+
+  invsqrt := sr.value;
+  den_x := fe25519_mul(invsqrt, u2);
+  den_y := fe25519_mul(invsqrt, fe25519_mul(den_x, v));
+
+  two_s := fe25519_add(s, s);
+  x := r255_ct_abs(fe25519_mul(two_s, den_x));
+  y := fe25519_mul(u1, den_y);
+  t := fe25519_mul(x, y);
+
+  if r255_is_neg(t) != 0 || fe25519_is_zero(y) != 0 {
+    return R255Decode.{ ok = false, point = ristretto255_identity() };
+  }
+  return R255Decode.{ ok = true, point = R255Point.{ ep = EdPoint.{ x = x, y = y, z = one, t = t } } };
+}
+
+// RFC 9496 §4.3.2 Encode Ristretto255 point to canonical 32 bytes.
+ristretto255_encode :: (p: R255Point, out32: [] u8) #effects(all) {
+  ep := p.ep;
+  u1 := fe25519_mul(fe25519_add(ep.z, ep.y), fe25519_sub(ep.z, ep.y));
+  u2 := fe25519_mul(ep.x, ep.y);
+  u2_sqr := fe25519_sqr(u2);
+  invsqrt := r255_sqrt_ratio_m1(fe25519_one(), fe25519_mul(u1, u2_sqr)).value;
+
+  den1 := fe25519_mul(invsqrt, u1);
+  den2 := fe25519_mul(invsqrt, u2);
+  z_inv := fe25519_mul(fe25519_mul(den1, den2), ep.t);
+
+  ix := fe25519_mul(ep.x, ED_SQRTM1_FE);
+  iy := fe25519_mul(ep.y, ED_SQRTM1_FE);
+  enchanted := fe25519_mul(den1, R255_INVSQRT_A_MINUS_D);
+
+  rotate := r255_is_neg(fe25519_mul(ep.t, z_inv));
+  x := fe25519_select(rotate, iy, ep.x);
+  y := fe25519_select(rotate, ix, ep.y);
+  den_inv := fe25519_select(rotate, enchanted, den2);
+
+  y = fe25519_select(r255_is_neg(fe25519_mul(x, z_inv)), fe25519_neg(y), y);
+  s := r255_ct_abs(fe25519_mul(fe25519_sub(ep.z, y), den_inv));
+  fe25519_store_le(s, out32);
+}
+
+// RFC 9496 §4.3.4 MAP(t) from field element t to Ristretto255 point.
+ristretto255_map :: (t: Fe25519) -> R255Point #effects(all) {
+  one := fe25519_one();
+  r := fe25519_mul(ED_SQRTM1_FE, fe25519_sqr(t));
+  u := fe25519_mul(fe25519_add(r, one), R255_ONE_MINUS_D_SQ);
+  neg_one := fe25519_neg(one);
+  v := fe25519_mul(fe25519_sub(neg_one, fe25519_mul(r, ED_D_FE)), fe25519_add(r, ED_D_FE));
+
+  sr := r255_sqrt_ratio_m1(u, v);
+  s_prime := fe25519_neg(r255_ct_abs(fe25519_mul(sr.value, t)));
+  s := fe25519_select(sr.was_square, sr.value, s_prime);
+  c := fe25519_select(sr.was_square, neg_one, r);
+
+  n := fe25519_sub(fe25519_mul(fe25519_mul(c, fe25519_sub(r, one)), R255_D_MINUS_ONE_SQ), v);
+  w0 := fe25519_mul(fe25519_add(s, s), v);
+  w1 := fe25519_mul(n, R255_SQRT_AD_MINUS_ONE);
+  ss := fe25519_sqr(s);
+  w2 := fe25519_sub(one, ss);
+  w3 := fe25519_add(one, ss);
+
+  return R255Point.{ ep = EdPoint.{
+    x = fe25519_mul(w0, w3),
+    y = fe25519_mul(w2, w1),
+    z = fe25519_mul(w1, w3),
+    t = fe25519_mul(w0, w2)
+  } };
+}
+
+// RFC 9496 §4.3.4 Element Derivation from 64 uniform bytes (masks bit 255 of each half).
+ristretto255_from_uniform_bytes :: (bytes64: [] u8) -> R255Point #effects(all) {
+  r0 := fe25519_load_le(bytes64[0..<32]);
+  r1 := fe25519_load_le(bytes64[32..<64]);
+  return ristretto255_add(ristretto255_map(r0), ristretto255_map(r1));
+}
+
+ristretto255_base_mul :: (scalar: P2Num) -> R255Point #effects(all) {
+  return R255Point.{ ep = ed_base_mul(scalar) };
+}
+
+// Constant-time fixed 4-bit window scalar multiplication on an arbitrary Ristretto255 point.
+ristretto255_mul :: (scalar: P2Num, p: R255Point) -> R255Point #effects(all) {
+  tbl: [16] EdPoint;
+  tbl[0] = ed_identity();
+  tbl[1] = p.ep;
+  for i: 2..<16 { tbl[i] = ed_add(tbl[i - 1], p.ep); }
+
+  acc := ed_identity();
+  for wi: 0..<64 {
+    idx := 63 - wi;
+    if wi > 0 { // mutant: equivalent (acc is identity at wi == 0, 16 * O == O)
+      acc = ed_dbl(acc);
+      acc = ed_dbl(acc);
+      acc = ed_dbl(acc);
+      acc = ed_dbl(acc);
+    }
+    limb := scalar.limbs[idx >> 3];
+    nib := cast(u64) ((limb >> cast(u32) ((idx & 7) * 4)) & 15);
+    picked := tbl[0];
+    for j: 1..<16 {
+      diff := nib ^ cast(u64) j;
+      eq := ((diff | sub_wrap(0, diff)) >> 63) ^ 1;
+      picked.x = fe25519_select(eq, tbl[j].x, picked.x);
+      picked.y = fe25519_select(eq, tbl[j].y, picked.y);
+      picked.z = fe25519_select(eq, tbl[j].z, picked.z);
+      picked.t = fe25519_select(eq, tbl[j].t, picked.t);
+    }
+    acc = ed_add(acc, picked);
+  }
+  return R255Point.{ ep = acc };
+}
+
+ristretto255_double_mul_vartime :: (s: P2Num, k: P2Num, p: R255Point) -> R255Point #effects(all) {
+  return R255Point.{ ep = ed_double_mul_vartime(s, k, p.ep) };
+}
+
+// C-exported byte-level APIs
+ristretto255_valid_bytes :: (bytes32: [] u8) -> bool #export_c #effects(all) {
+  return ristretto255_decode(bytes32).ok;
+}
+
+ristretto255_from_uniform :: (bytes64: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if bytes64.count != 64 || out32.count != 32 { return false; }
+  ristretto255_encode(ristretto255_from_uniform_bytes(bytes64), out32);
+  return true;
+}
+
+r255_reduce32 :: (scalar32: [] u8) -> P2Num #effects(all) {
+  b64: [64] u8;
+  for i: 0..<32 { b64[i] = scalar32[i]; }
+  return ed_reduce64(b64[..]);
+}
+
+ristretto255_scalarmult_base :: (scalar32: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if scalar32.count != 32 || out32.count != 32 { return false; }
+  s := r255_reduce32(scalar32);
+  ristretto255_encode(ristretto255_base_mul(s), out32);
+  return true;
+}
+
+ristretto255_scalarmult :: (scalar32: [] u8, point32: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if scalar32.count != 32 || point32.count != 32 || out32.count != 32 { return false; }
+  dec := ristretto255_decode(point32);
+  if !dec.ok { return false; }
+  s := r255_reduce32(scalar32);
+  ristretto255_encode(ristretto255_mul(s, dec.point), out32);
+  return true;
+}
+
+#test "crypto ristretto255: RFC 9496 small multiples, invalid encodings & from_uniform_bytes" #steps 200000000 {
+  small := [16] string.[
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "e2f2ae0a6abc4e71a884a961c500515f58e30b6aa582dd8db6a65945e08d2d76",
+    "6a493210f7499cd17fecb510ae0cea23a110e8d5b901f8acadd3095c73a3b919",
+    "94741f5d5d52755ece4f23f044ee27d5d1ea1e2bd196b462166b16152a9d0259",
+    "da80862773358b466ffadfe0b3293ab3d9fd53c5ea6c955358f568322daf6a57",
+    "e882b131016b52c1d3337080187cf768423efccbb517bb495ab812c4160ff44e",
+    "f64746d3c92b13050ed8d80236a7f0007c3b3f962f5ba793d19a601ebb1df403",
+    "44f53520926ec81fbd5a387845beb7df85a96a24ece18738bdcfa6a7822a176d",
+    "903293d8f2287ebe10e2374dc1a53e0bc887e592699f02d077d5263cdd55601c",
+    "02622ace8f7303a31cafc63f8fc48fdc16e1c8c8d234b2f0d6685282a9076031",
+    "20706fd788b2720a1ed2a5dad4952b01f413bcf0e7564de8cdc816689e2db95f",
+    "bce83f8ba5dd2fa572864c24ba1810f9522bc6004afe95877ac73241cafdab42",
+    "e4549ee16b9aa03099ca208c67adafcafa4c3f3e4e5303de6026e3ca8ff84460",
+    "aa52e000df2e16f55fb1032fc33bc42742dad6bd5a8fc0be0167436c5948501f",
+    "46376b80f409b29dc2b5f6f0c52591990896e5716f41477cd30085ab7f10301e",
+    "e0c418f7c8d9c4cdd7395b93ea124f3ad99021bb681dfc3302a9d99a2e53e64e"
+  ];
+  b := ristretto255_base();
+  p := ristretto255_identity();
+  out: [32] u8; want: [32] u8;
+  for i: 0..<16 {
+    ristretto255_encode(p, out[..]);
+    #assert cb_ct_equal(out[..], cb_unhex(small[i], want[..])) == CB_MAX64;
+    dec := ristretto255_decode(want[..]);
+    #assert dec.ok && ristretto255_equals(dec.point, p);
+    p = ristretto255_add(p, b);
+  }
+  // Subtraction, negation, non-equality, base_mul, arbitrary mul, double_mul_vartime
+  s5 := P2Num.{ limbs = [8] u32.[5, 0, 0, 0, 0, 0, 0, 0] };
+  s7 := P2Num.{ limbs = [8] u32.[7, 0, 0, 0, 0, 0, 0, 0] };
+  s19 := P2Num.{ limbs = [8] u32.[19, 0, 0, 0, 0, 0, 0, 0] };
+  p5 := ristretto255_base_mul(s5);
+  p7 := ristretto255_mul(s7, b);
+  #assert ristretto255_equals(ristretto255_sub(p7, p5), ristretto255_add(b, b));
+  #assert !ristretto255_equals(p5, p7);
+  #assert ristretto255_equals(ristretto255_add(p5, ristretto255_neg(p5)), ristretto255_identity());
+  // 5*B + 7*(2*B) = 19*B = (5+14)*B
+  p19 := ristretto255_double_mul_vartime(s5, s7, ristretto255_add(b, b));
+  #assert ristretto255_equals(p19, ristretto255_base_mul(s19));
+
+  // Full 253-bit scalar (top nibble wi==0 is 1, exercises all 64 nibbles, j==1, ed_dbl x4, picked.t)
+  s_big := P2Num.{ limbs = [8] u32.[0x12345678, 0x9abcdef0, 0x11223344, 0x55667788, 0xaabbccdd, 0xeeff0011, 0x22334455, 0x10000000] };
+  #assert ristretto255_equals(ristretto255_mul(s_big, b), ristretto255_base_mul(s_big));
+
+  // RFC 9496 bad encodings (non-canonical, negative s, nonsquare x^2, negative xy, y==0 (s=p-1), high bit set)
+  bad := [11] string.[
+    "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "ed57ffd8c914fb201471d1c3d245ce3c746fcbe63a3679d51b6a516ebebe0e20",
+    "26948d35ca62e643e26a83177332e6b6afeb9d08e4268b650f1f5bbd8d81d371",
+    "de6a7b00deadc788eb6b6c8d20c0ae96c2f2019078fa604fee5b87d6e989ad7b",
+    "3eb858e78f5a7254d8c9731174a94f76755fd3941c0ac93735c07ba14579630e",
+    "a45fdc55c76448c049a1ab33f17023edfb2be3581e9c7aade8a6125215e04220",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  ];
+  for i: 0..<11 {
+    #assert !ristretto255_valid_bytes(cb_unhex(bad[i], want[..]));
+  }
+  #assert !ristretto255_valid_bytes(want[0..<31]);
+
+  // RFC 9496 from_uniform_bytes vectors (from Noble rfc9496-ristretto-decaf.test.ts)
+  u64: [64] u8;
+  _ = cb_unhex("a836e6c9a9ca9f1e8d486273ad56a78c70cf18f0ce10abb1c7172ddd605d7fd2979854f47ae1ccf204a33102095b4200e5befc0465accc263175485f0e17ea5c", u64[..]);
+  #assert ristretto255_from_uniform(u64[..], out[..]);
+  #assert cb_ct_equal(out[..], cb_unhex("e2705652ff9f5e44d3e841bf1c251cf7dddb77d140870d1ab2ed64f1a9ce8628", want[..])) == CB_MAX64;
+
+  _ = cb_unhex("2cdc11eaeb95daf01189417cdddbf95952993aa9cb9c640eb5058d09702c74622c9965a697a3b345ec24ee56335b556e677b30e6f90ac77d781064f866a3c982", u64[..]);
+  #assert ristretto255_from_uniform(u64[..], out[..]);
+  #assert cb_ct_equal(out[..], cb_unhex("80bd07262511cdde4863f8a7434cef696750681cb9510eea557088f76d9e5065", want[..])) == CB_MAX64;
+
+  // High-bit-255 masking & modular wrap edge cases (all map to same canonical point)
+  _ = cb_unhex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1200000000000000000000000000000000000000000000000000000000000000", u64[..]);
+  #assert ristretto255_from_uniform(u64[..], out[..]);
+  #assert cb_ct_equal(out[..], cb_unhex("304282791023b73128d277bdcb5c7746ef2eac08dde9f2983379cb8e5ef0517f", want[..])) == CB_MAX64;
+
+  // Byte-level scalarmult & length guards
+  sc32: [32] u8; sc32[0] = 5;
+  #assert !ristretto255_from_uniform(u64[0..<63], out[..]) && !ristretto255_from_uniform(u64[..], out[0..<31]);
+  #assert !ristretto255_scalarmult_base(sc32[0..<31], out[..]) && !ristretto255_scalarmult_base(sc32[..], out[0..<31]);
+  #assert !ristretto255_scalarmult(sc32[0..<31], want[..], out[..]) && !ristretto255_scalarmult(sc32[..], want[0..<31], out[..]) && !ristretto255_scalarmult(sc32[..], want[..], out[0..<31]);
+  #assert !ristretto255_scalarmult(sc32[..], cb_unhex(bad[0], want[..]), out[..]);
+  #assert ristretto255_scalarmult_base(sc32[..], out[..]);
+  #assert cb_ct_equal(out[..], cb_unhex(small[5], want[..])) == CB_MAX64;
+  sc2: [32] u8; sc2[0] = 3;
+  #assert ristretto255_scalarmult(sc2[..], want[..], out[..]);
+  #assert cb_ct_equal(out[..], cb_unhex(small[15], want[..])) == CB_MAX64;
+}
