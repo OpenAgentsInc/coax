@@ -1,0 +1,1251 @@
+// NIST Round 4 Selected Code-Based KEM: HQC-192 (HQC-3) and HQC-256 (HQC-5).
+// Implements the official HQC v5.1.0 specification (https://pqc-hqc.org/doc/hqc_specifications_v5.1.pdf,
+// https://gitlab.com/pqc-hqc/hqc):
+// - Binary polynomial arithmetic in F_2[X] / (X^n - 1) via constant-time
+//   Karatsuba + 4-bit-spaced carryless multiplication.
+// - Concatenated error-correcting code: shortened Reed-Solomon outer code over
+//   GF(2^8) (mod 0x11B, alpha = 3) + 5x-duplicated Reed-Muller RM(1,7) inner code,
+//   with constant-time Hadamard transform, Berlekamp-Massey, Chien search, and
+//   Forney batch-inversion error correction.
+// - Constant-time fixed-weight vector sampling (Barrett rejection for KeyGen,
+//   Fisher-Yates Algorithm 5 for Encrypt) via SHAKE256 XOF (sha3.coax).
+// - Compressed 32-byte decapsulation key (seed_kem) and Fujisaki-Okamoto
+//   constant-time implicit rejection.
+// - Zero dynamic heap allocation via bounded HqcWorkspace struct + secure_zero.
+#load "bytes.coax";
+#load "sha3.coax";
+#authority;
+
+HQC_SEED_BYTES :: 32;
+HQC_SALT_BYTES :: 16;
+HQC_SS_BYTES :: 32;
+
+// HQC-192 (HQC-3, NIST Level 3, DFR <= 2^-192)
+HQC192_N :: 35851;
+HQC192_N1 :: 56;
+HQC192_N2 :: 640;
+HQC192_N1N2 :: 35840;
+HQC192_K :: 24;
+HQC192_T :: 16;
+HQC192_G :: 33;
+HQC192_OMEGA :: 101;
+HQC192_OMEGA_E :: 114;
+HQC192_OMEGA_R :: 114;
+HQC192_VEC_N_BYTES :: 4482;
+HQC192_VEC_N_64 :: 561;
+HQC192_VEC_N1N2_BYTES :: 4480;
+HQC192_VEC_N1N2_64 :: 560;
+HQC192_EK_BYTES :: 4514;
+HQC192_DK_BYTES :: 32;
+HQC192_CT_BYTES :: 8978;
+HQC192_RAND_BYTES :: 40; // m (24 B) || salt (16 B)
+
+// HQC-256 (HQC-5, NIST Level 5, DFR <= 2^-256)
+HQC256_N :: 57637;
+HQC256_N1 :: 90;
+HQC256_N2 :: 640;
+HQC256_N1N2 :: 57600;
+HQC256_K :: 32;
+HQC256_T :: 29;
+HQC256_G :: 59;
+HQC256_OMEGA :: 132;
+HQC256_OMEGA_E :: 150;
+HQC256_OMEGA_R :: 150;
+HQC256_VEC_N_BYTES :: 7205;
+HQC256_VEC_N_64 :: 901;
+HQC256_VEC_N1N2_BYTES :: 7200;
+HQC256_VEC_N1N2_64 :: 900;
+HQC256_EK_BYTES :: 7237;
+HQC256_DK_BYTES :: 32;
+HQC256_CT_BYTES :: 14421;
+HQC256_RAND_BYTES :: 48; // m (32 B) || salt (16 B)
+
+HQC_G_DOMAIN :: cast(u8) 0;
+HQC_H_DOMAIN :: cast(u8) 1;
+HQC_I_DOMAIN :: cast(u8) 2;
+HQC_J_DOMAIN :: cast(u8) 3;
+
+HQC_GF_ALPHA :: cast(u8) 3;     // primitive element of GF(2^8) mod 0x11B
+HQC_GF_ALPHA_INV :: cast(u8) 246; // 3^-1 mod 0x11B
+
+// Reed-Solomon generator polynomial coefficients over GF(2^8) mod 0x11B (HQC v5.1.0).
+HQC192_RS_POLY :: [33] u8.[
+  56, 180, 145, 30, 131, 105, 28, 60, 107, 33, 206, 184, 155, 249, 153, 231,
+  112, 11, 231, 1, 144, 201, 71, 62, 8, 150, 142, 246, 33, 214, 26, 150, 1
+];
+
+HQC256_RS_POLY :: [59] u8.[
+  35, 203, 35, 52, 165, 121, 125, 73, 136, 42, 235, 82, 232, 122, 67, 98,
+  51, 188, 230, 82, 164, 117, 103, 184, 209, 218, 244, 181, 122, 10, 25, 138,
+  216, 182, 225, 145, 100, 244, 5, 142, 213, 238, 15, 150, 59, 28, 244, 222,
+  252, 85, 125, 59, 52, 215, 180, 34, 173, 208, 1
+];
+
+HqcParams :: struct {
+  n: int;
+  n1: int;
+  k: int;
+  t: int;
+  omega: int;
+  omega_e: int;
+  omega_r: int;
+  vec_n_bytes: int;
+  vec_n_64: int;
+  vec_n1n2_bytes: int;
+  vec_n1n2_64: int;
+  ek_bytes: int;
+  ct_bytes: int;
+  rand_bytes: int;
+  n_mu: u64;
+  rej_thresh: u32;
+  beta0: u8;
+  is_256: bool;
+}
+
+HqcWorkspace :: struct {
+  karat: [5424] u64;
+  unred: [1802] u64;
+  a: [901] u64;
+  b: [901] u64;
+  c: [901] u64;
+  d: [901] u64;
+  t: [901] u64;
+  u: [901] u64;
+  v: [900] u64;
+  ek_pke: [7237] u8;
+  ct_p: [14421] u8;
+}
+
+hqc_params_192 :: () -> HqcParams #effects(all) {
+  return HqcParams.{
+    n = HQC192_N, n1 = HQC192_N1, k = HQC192_K, t = HQC192_T,
+    omega = HQC192_OMEGA, omega_e = HQC192_OMEGA_E, omega_r = HQC192_OMEGA_R,
+    vec_n_bytes = HQC192_VEC_N_BYTES, vec_n_64 = HQC192_VEC_N_64,
+    vec_n1n2_bytes = HQC192_VEC_N1N2_BYTES, vec_n1n2_64 = HQC192_VEC_N1N2_64,
+    ek_bytes = HQC192_EK_BYTES, ct_bytes = HQC192_CT_BYTES, rand_bytes = HQC192_RAND_BYTES,
+    n_mu = 119800, rej_thresh = 16742417, beta0 = 0x0e, is_256 = false
+  };
+}
+
+hqc_params_256 :: () -> HqcParams #effects(all) {
+  return HqcParams.{
+    n = HQC256_N, n1 = HQC256_N1, k = HQC256_K, t = HQC256_T,
+    omega = HQC256_OMEGA, omega_e = HQC256_OMEGA_E, omega_r = HQC256_OMEGA_R,
+    vec_n_bytes = HQC256_VEC_N_BYTES, vec_n_64 = HQC256_VEC_N_64,
+    vec_n1n2_bytes = HQC256_VEC_N1N2_BYTES, vec_n1n2_64 = HQC256_VEC_N1N2_64,
+    ek_bytes = HQC256_EK_BYTES, ct_bytes = HQC256_CT_BYTES, rand_bytes = HQC256_RAND_BYTES,
+    n_mu = 74517, rej_thresh = 16772367, beta0 = 0xf4, is_256 = true
+  };
+}
+
+hqc_workspace_wipe :: (ws: [] HqcWorkspace) #effects(all) {
+  if ws.count < 1 { return; }
+  secure_zero(ws[0].karat[..]);  #assert crypto_zeroed(ws[0].karat[..]);
+  secure_zero(ws[0].unred[..]);  #assert crypto_zeroed(ws[0].unred[..]);
+  secure_zero(ws[0].a[..]);      #assert crypto_zeroed(ws[0].a[..]);
+  secure_zero(ws[0].b[..]);      #assert crypto_zeroed(ws[0].b[..]);
+  secure_zero(ws[0].c[..]);      #assert crypto_zeroed(ws[0].c[..]);
+  secure_zero(ws[0].d[..]);      #assert crypto_zeroed(ws[0].d[..]);
+  secure_zero(ws[0].t[..]);      #assert crypto_zeroed(ws[0].t[..]);
+  secure_zero(ws[0].u[..]);      #assert crypto_zeroed(ws[0].u[..]);
+  secure_zero(ws[0].v[..]);      #assert crypto_zeroed(ws[0].v[..]);
+  secure_zero(ws[0].ek_pke[..]); #assert crypto_zeroed(ws[0].ek_pke[..]);
+  secure_zero(ws[0].ct_p[..]);   #assert crypto_zeroed(ws[0].ct_p[..]);
+}
+
+// Constant-time 32-bit predicates (returning 0 or 1, or full 32-bit masks).
+hqc_eq32 :: (a: u32, b: u32) -> u32 #effects(all) {
+  d := a ^ b;
+  return (((d | sub_wrap(cast(u32) 0, d)) >> 31) ^ 1);
+}
+
+hqc_lt32 :: (a: u32, b: u32) -> u32 #effects(all) {
+  // Valid for a, b < 2^31.
+  return sub_wrap(a, b) >> 31;
+}
+
+hqc_nz_mask32 :: (x: u32) -> u32 #effects(all) {
+  bit := (x | sub_wrap(cast(u32) 0, x)) >> 31;
+  return value_barrier(mul_wrap(bit, CB_MAX32));
+}
+
+hqc_bit0_mask32 :: (x: u32) -> u32 #effects(all) {
+  return value_barrier(mul_wrap(x & 1, CB_MAX32));
+}
+
+// Absorb a read-only byte slice into a SHA3/SHAKE sponge.
+hqc_absorb_const :: (sp: [] Sha3Sponge, data: [] const u8) #effects(all) {
+  for i: 0..<data.count {
+    sha3_absorb_byte(sp, data[i]);
+  }
+}
+
+hqc_xof_init :: (sp: [] Sha3Sponge, seed: [] const u8) #effects(all) {
+  _ = shake256_init(sp);
+  hqc_absorb_const(sp, seed);
+  _ = sha3_pad(sp);
+}
+
+hqc_xof_init_dom :: (sp: [] Sha3Sponge, seed: [] const u8, dom: u8) #effects(all) {
+  _ = shake256_init(sp);
+  hqc_absorb_const(sp, seed);
+  sha3_absorb_byte(sp, dom);
+  _ = sha3_pad(sp);
+}
+
+hqc_hash_h :: (ek: [] const u8, out32: [] u8) #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge)
+  _ = sha3_256_init(sp[..]);
+  hqc_absorb_const(sp[..], ek);
+  sha3_absorb_byte(sp[..], HQC_H_DOMAIN);
+  _ = sha3_final(sp[..], out32);
+}
+
+hqc_hash_i :: (seed32: [] const u8, out64: [] u8) #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge)
+  _ = sha3_512_init(sp[..]);
+  hqc_absorb_const(sp[..], seed32);
+  sha3_absorb_byte(sp[..], HQC_I_DOMAIN);
+  _ = sha3_final(sp[..], out64);
+}
+
+hqc_hash_g :: (h_ek32: [] const u8, m: [] const u8, salt16: [] const u8, out64: [] u8) #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge)
+  _ = sha3_512_init(sp[..]);
+  hqc_absorb_const(sp[..], h_ek32);
+  hqc_absorb_const(sp[..], m);
+  hqc_absorb_const(sp[..], salt16);
+  sha3_absorb_byte(sp[..], HQC_G_DOMAIN);
+  _ = sha3_final(sp[..], out64);
+}
+
+hqc_hash_j :: (h_ek32: [] const u8, sigma: [] const u8, ct: [] const u8, out32: [] u8) #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge)
+  _ = sha3_256_init(sp[..]);
+  hqc_absorb_const(sp[..], h_ek32);
+  hqc_absorb_const(sp[..], sigma);
+  hqc_absorb_const(sp[..], ct);
+  sha3_absorb_byte(sp[..], HQC_J_DOMAIN);
+  _ = sha3_final(sp[..], out32);
+}
+
+// Little-endian byte <-> u64 word packing (preserving exact byte length).
+hqc_bytes_to_u64 :: (src: [] const u8, dst: [] u64, nwords: int) #effects(all) {
+  for w: 0..<nwords { dst[w] = 0; }
+  full := src.count / 8;
+  for w: 0..<full {
+    off := w * 8;
+    dst[w] = cast(u64) src[off] |
+      (cast(u64) src[off + 1] << 8) |
+      (cast(u64) src[off + 2] << 16) |
+      (cast(u64) src[off + 3] << 24) |
+      (cast(u64) src[off + 4] << 32) |
+      (cast(u64) src[off + 5] << 40) |
+      (cast(u64) src[off + 6] << 48) |
+      (cast(u64) src[off + 7] << 56);
+  }
+  rem := src.count - full * 8;
+  if rem > 0 {
+    acc: u64 = 0;
+    for r: 0..<rem {
+      acc |= cast(u64) src[full * 8 + r] << cast(u32) (r * 8);
+    }
+    dst[full] = acc;
+  }
+}
+
+hqc_u64_to_bytes :: (src: [] u64, dst: [] u8, nbytes: int) #effects(all) {
+  full := nbytes / 8;
+  for w: 0..<full {
+    sha3_store_le64(dst, w * 8, src[w]);
+  }
+  rem := nbytes - full * 8;
+  if rem > 0 {
+    v := src[full];
+    for r: 0..<rem {
+      dst[full * 8 + r] = cast,trunc(u8) (v >> cast(u32) (r * 8));
+    }
+  }
+}
+
+// Constant-time GF(2^8) multiplication modulo 0x11B (x^8 + x^4 + x^3 + x + 1)
+// using 3-bit-spaced carryless multiplication (max overlap 3 < 2^3, zero carries).
+hqc_gf_mul :: (a_in: u8, b_in: u8) -> u8 #effects(all) {
+  a := cast(u32) a_in;
+  b := cast(u32) b_in;
+  m := cast(u32) 0x49;
+  mc := cast(u32) 0x1249;
+  a0 := a & m;        b0 := b & m;
+  a1 := (a >> 1) & m; b1 := (b >> 1) & m;
+  a2 := (a >> 2) & m; b2 := (b >> 2) & m;
+  c0 := (mul_wrap(a0, b0) ^ ((mul_wrap(a1, b2) ^ mul_wrap(a2, b1)) << 3)) & mc;
+  c1 := ((mul_wrap(a0, b1) ^ mul_wrap(a1, b0) ^ (mul_wrap(a2, b2) << 3)) & mc) << 1;
+  c2 := ((mul_wrap(a0, b2) ^ mul_wrap(a1, b1) ^ mul_wrap(a2, b0)) & mc) << 2;
+  prod := c0 | c1 | c2;
+  h1 := prod >> 8;
+  p1 := (prod & 0xff) ^ h1 ^ (h1 << 1) ^ (h1 << 3) ^ (h1 << 4);
+  h2 := p1 >> 8;
+  return cast,trunc(u8) ((p1 & 0xff) ^ h2 ^ (h2 << 1) ^ (h2 << 3) ^ (h2 << 4));
+}
+
+// Constant-time GF(2^8) inverse via addition chain for a^254 (0 -> 0).
+hqc_gf_inv :: (a: u8) -> u8 #effects(all) {
+  a2 := hqc_gf_mul(a, a);
+  a3 := hqc_gf_mul(a2, a);
+  a4 := hqc_gf_mul(a2, a2);
+  a7 := hqc_gf_mul(a4, a3);
+  a11 := hqc_gf_mul(a4, a7);
+  a15 := hqc_gf_mul(a11, a4);
+  a30 := hqc_gf_mul(a15, a15);
+  a60 := hqc_gf_mul(a30, a30);
+  a120 := hqc_gf_mul(a60, a60);
+  a127 := hqc_gf_mul(a120, a7);
+  return hqc_gf_mul(a127, a127);
+}
+
+// Constant-time 32x32 -> 64-bit carryless multiply using 4-bit spacing
+// (max overlap 8 < 2^4, zero carries across nibbles).
+hqc_clmul32 :: (a: u64, b: u64) -> u64 #effects(all) {
+  m := cast(u64) 0x11111111;
+  mc := cast(u64) 0x1111111111111111;
+  a0 := a & m;        b0 := b & m;
+  a1 := (a >> 1) & m; b1 := (b >> 1) & m;
+  a2 := (a >> 2) & m; b2 := (b >> 2) & m;
+  a3 := (a >> 3) & m; b3 := (b >> 3) & m;
+  c0 := (mul_wrap(a0, b0) ^ ((mul_wrap(a1, b3) ^ mul_wrap(a2, b2) ^ mul_wrap(a3, b1)) << 4)) & mc;
+  c1 := ((mul_wrap(a0, b1) ^ mul_wrap(a1, b0) ^ ((mul_wrap(a2, b3) ^ mul_wrap(a3, b2)) << 4)) & mc) << 1;
+  c2 := ((mul_wrap(a0, b2) ^ mul_wrap(a1, b1) ^ mul_wrap(a2, b0) ^ (mul_wrap(a3, b3) << 4)) & mc) << 2;
+  c3 := ((mul_wrap(a0, b3) ^ mul_wrap(a1, b2) ^ mul_wrap(a2, b1) ^ mul_wrap(a3, b0)) & mc) << 3;
+  return c0 | c1 | c2 | c3;
+}
+
+// Constant-time 64x64 -> 128-bit carryless multiply via 3 Karatsuba clmul32 calls.
+hqc_clmul64 :: (a: u64, b: u64, out: [] u64) #effects(all) {
+  al := a & 0xffffffff; ah := a >> 32;
+  bl := b & 0xffffffff; bh := b >> 32;
+  z0 := hqc_clmul32(al, bl);
+  z2 := hqc_clmul32(ah, bh);
+  z1 := hqc_clmul32(al ^ ah, bl ^ bh) ^ z0 ^ z2;
+  out[0] = z0 ^ (z1 << 32);
+  out[1] = z2 ^ (z1 >> 32);
+}
+
+// Recursive constant-time Karatsuba polynomial multiplication over GF(2).
+// Computes r[0..<2*n] = a[0..<n] * b[0..<n] using caller-owned tmp workspace.
+hqc_karatsuba_mul :: (r: [] u64, a: [] u64, b: [] u64, n: int, tmp: [] u64) #effects(all) {
+  if n == 1 {
+    hqc_clmul64(a[0], b[0], r);
+    return;
+  }
+  n0 := n >> 1;
+  n1 := n - n0;
+  z0_off := 0;
+  z2_off := n0 + n0;
+  ta_off := z2_off + n1 + n1;
+  tb_off := ta_off + n1;
+  child := tmp[tb_off + n1 ..< tmp.count];
+
+  hqc_karatsuba_mul(tmp[z0_off ..< tmp.count], a[0..<n0], b[0..<n0], n0, child);
+  hqc_karatsuba_mul(tmp[z2_off ..< tmp.count], a[n0 ..< n], b[n0 ..< n], n1, child);
+  for i: 0..<n1 {
+    loa := ifx i < n0 then a[i] else cast(u64) 0;
+    lob := ifx i < n0 then b[i] else cast(u64) 0;
+    tmp[ta_off + i] = loa ^ a[n0 + i];
+    tmp[tb_off + i] = lob ^ b[n0 + i];
+  }
+  // Safe in-place write into ta_off: child reads ta/tb before writing its output r.
+  hqc_karatsuba_mul(tmp[ta_off ..< tmp.count], tmp[ta_off ..< ta_off + n1], tmp[tb_off ..< tb_off + n1], n1, child);
+
+  for i: 0..<2 * n { r[i] = 0; }
+  for i: 0..<2 * n0 { r[i] ^= tmp[z0_off + i]; }
+  for i: 0..<2 * n1 { r[2 * n0 + i] ^= tmp[z2_off + i]; }
+  for i: 0..<2 * n1 {
+    z0i := ifx i < 2 * n0 then tmp[z0_off + i] else cast(u64) 0;
+    r[n0 + i] ^= tmp[ta_off + i] ^ z0i ^ tmp[z2_off + i];
+  }
+}
+
+// Multiply polynomials a1, a2 mod (X^n - 1) over GF(2).
+hqc_vect_mul :: (p: HqcParams, out: [] u64, a1: [] u64, a2: [] u64, ws: [] HqcWorkspace) #effects(all) {
+  nw := p.vec_n_64;
+  hqc_karatsuba_mul(ws[0].unred[0 ..< 2 * nw], a1[0..<nw], a2[0..<nw], nw, ws[0].karat[..]);
+  sh := cast(u32) (p.n & 63);
+  inv_sh := cast(u32) 64 - sh;
+  for i: 0..<nw {
+    lo := ws[0].unred[i + nw - 1] >> sh;
+    hi := ws[0].unred[i + nw] << inv_sh;
+    out[i] = ws[0].unred[i] ^ lo ^ hi;
+  }
+  mask := (cast(u64) 1 << sh) - 1;
+  out[nw - 1] &= mask;
+}
+
+hqc_vect_add :: (out: [] u64, v1: [] u64, v2: [] u64, nwords: int) #effects(all) {
+  for i: 0..<nwords { out[i] = v1[i] ^ v2[i]; }
+}
+
+// Constant-time Barrett reduction modulo p.n for x < 2^24.
+hqc_barrett_mod_n :: (x: u32, n: u32, n_mu: u64) -> u32 #effects(all) {
+  q := (cast(u64) x * n_mu) >> 32;
+  r := sub_wrap(x, cast,trunc(u32) (q * cast(u64) n));
+  red_bit := (sub_wrap(r, n) >> 31) ^ 1;
+  mask := value_barrier(mul_wrap(red_bit, CB_MAX32));
+  return sub_wrap(r, mask & n);
+}
+
+// Constant-time scatter of `weight` distinct bit positions into bit-vector `v`.
+hqc_write_support :: (v: [] u64, support: [] u32, weight: int, nwords: int) #effects(all) {
+  idx_tab: [HQC256_OMEGA_R] u32;
+  bit_tab: [HQC256_OMEGA_R] u64;
+  defer {
+    secure_zero(idx_tab[..]); #assert crypto_zeroed(idx_tab[..]); // mutant: equivalent (erases dead stack-local support indices)
+    secure_zero(bit_tab[..]); #assert crypto_zeroed(bit_tab[..]); // mutant: equivalent (erases dead stack-local support bits)
+  }
+  for i: 0..<weight {
+    idx_tab[i] = support[i] >> 6;
+    bit_tab[i] = cast(u64) 1 << cast(u32) (support[i] & 63);
+  }
+  for w: 0..<nwords {
+    val: u64 = 0;
+    wu := cast(u32) w;
+    for j: 0..<weight {
+      eq := cast(u64) hqc_eq32(wu, idx_tab[j]);
+      val |= bit_tab[j] & cb_mask(eq);
+    }
+    v[w] = val;
+  }
+}
+
+// KeyGen fixed-weight sampler (HQC v5.1.0 vect_sample_fixed_weight1).
+hqc_sample_fixed_weight1 :: (p: HqcParams, sp: [] Sha3Sponge, v: [] u64, weight: int) #effects(all) {
+  support: [HQC256_OMEGA_R] u32;
+  rb: [3] u8;
+  defer {
+    secure_zero(support[..]); #assert crypto_zeroed(support[..]); // mutant: equivalent (erases dead stack-local support)
+    secure_zero(rb[..]);      #assert crypto_zeroed(rb[..]);      // mutant: equivalent (erases dead stack-local XOF bytes)
+  }
+  i := 0;
+  nu := cast(u32) p.n;
+  while i < weight {
+    _ = sha3_squeeze(sp, rb[..]);
+    cand := cast(u32) rb[0] | (cast(u32) rb[1] << 8) | (cast(u32) rb[2] << 16);
+    accept := hqc_lt32(cand, p.rej_thresh);
+    cand = hqc_barrett_mod_n(cand, nu, p.n_mu);
+    found: u32 = 0;
+    for j: 0..<i { found |= hqc_eq32(support[j], cand); }
+    accept &= found ^ 1;
+    support[i] = cand;
+    i += cast(int) accept;
+  }
+  hqc_write_support(v, support[..], weight, p.vec_n_64);
+}
+
+// Encrypt fixed-weight sampler (HQC v5.1.0 vect_sample_fixed_weight2 / Algorithm 5).
+hqc_sample_fixed_weight2 :: (p: HqcParams, sp: [] Sha3Sponge, v: [] u64, weight: int) #effects(all) {
+  support: [HQC256_OMEGA_R] u32;
+  rbytes: [4 * HQC256_OMEGA_R] u8;
+  defer {
+    secure_zero(support[..]); #assert crypto_zeroed(support[..]); // mutant: equivalent (erases dead stack-local support)
+    secure_zero(rbytes[..]);  #assert crypto_zeroed(rbytes[..]);  // mutant: equivalent (erases dead stack-local XOF bytes)
+  }
+  _ = sha3_squeeze(sp, rbytes[0 ..< 4 * weight]);
+  for i: 0..<weight {
+    off := 4 * i;
+    ru := cast(u64) rbytes[off] |
+      (cast(u64) rbytes[off + 1] << 8) |
+      (cast(u64) rbytes[off + 2] << 16) |
+      (cast(u64) rbytes[off + 3] << 24);
+    support[i] = cast(u32) i + cast,trunc(u32) ((ru * cast(u64) (p.n - i)) >> 32);
+  }
+  for step: 0..<(weight - 1) {
+    i := (weight - 2) - step;
+    found: u32 = 0;
+    for j: (i + 1)..<weight { found |= hqc_eq32(support[j], support[i]); }
+    mask := value_barrier(mul_wrap(found, CB_MAX32));
+    support[i] = cb_ct_select32(mask, cast(u32) i, support[i]);
+  }
+  hqc_write_support(v, support[..], weight, p.vec_n_64);
+}
+
+hqc_vect_set_random :: (p: HqcParams, sp: [] Sha3Sponge, v: [] u64, tmp_bytes: [] u8) #effects(all) {
+  _ = sha3_squeeze(sp, tmp_bytes[0 ..< p.vec_n_bytes]);
+  hqc_bytes_to_u64(tmp_bytes[0 ..< p.vec_n_bytes], v, p.vec_n_64);
+  mask := (cast(u64) 1 << cast(u32) (p.n & 63)) - 1;
+  v[p.vec_n_64 - 1] &= mask;
+}
+
+// Duplicated Reed-Muller RM(1, 7) x 5 encoding (640 bits = 10 u64 words per byte).
+hqc_rm_encode :: (n1: int, cdw: [] u64, msg: [] const u8) #effects(all) {
+  for i: 0..<n1 {
+    m := cast(u32) msg[i];
+    fw := hqc_bit0_mask32(m >> 7);
+    fw ^= hqc_bit0_mask32(m)      & 0x55555555;
+    fw ^= hqc_bit0_mask32(m >> 1) & 0x33333333;
+    fw ^= hqc_bit0_mask32(m >> 2) & 0x0f0f0f0f;
+    fw ^= hqc_bit0_mask32(m >> 3) & 0xff00ff00;
+    fw ^= hqc_bit0_mask32(m >> 4) & 0xffff0000;
+    u0 := fw;
+    fw ^= hqc_bit0_mask32(m >> 5);
+    u1 := fw;
+    fw ^= hqc_bit0_mask32(m >> 6);
+    u3 := fw;
+    fw ^= hqc_bit0_mask32(m >> 5);
+    u2 := fw;
+    w0 := cast(u64) u0 | (cast(u64) u1 << 32);
+    w1 := cast(u64) u2 | (cast(u64) u3 << 32);
+    base := i * 10;
+    for copy: 0..<5 {
+      cdw[base + copy * 2] = w0;
+      cdw[base + copy * 2 + 1] = w1;
+    }
+  }
+}
+
+HqcRmMag :: struct { abs_val: u32; pos_bit: u32; }
+
+hqc_rm_mag :: (v: s32) -> HqcRmMag #effects(all) {
+  tu := cast,trunc(u32) v;
+  negu := sub_wrap(cast(u32) 0, tu);
+  nm := value_barrier(mul_wrap(tu >> 31, CB_MAX32));
+  return HqcRmMag.{ abs_val = cb_ct_select32(nm, negu, tu), pos_bit = negu >> 31 };
+}
+
+// Constant-time duplicated Reed-Muller RM(1, 7) x 5 decoding via Fast Hadamard Transform.
+hqc_rm_decode :: (n1: int, msg: [] u8, cdw: [] u64) #effects(all) {
+  exp_a: [128] s32;
+  exp_b: [128] s32;
+  defer {
+    secure_zero(exp_a[..]); #assert crypto_zeroed(exp_a[..]); // mutant: equivalent (erases dead stack-local RM transform)
+    secure_zero(exp_b[..]); #assert crypto_zeroed(exp_b[..]); // mutant: equivalent (erases dead stack-local RM transform)
+  }
+  for idx: 0..<n1 {
+    base := idx * 10;
+    for j: 0..<128 { exp_a[j] = 0; }
+    for copy: 0..<5 {
+      w0 := cdw[base + copy * 2];
+      w1 := cdw[base + copy * 2 + 1];
+      u := [4] u32.[
+        cast,trunc(u32) w0, cast,trunc(u32) (w0 >> 32),
+        cast,trunc(u32) w1, cast,trunc(u32) (w1 >> 32)
+      ];
+      for part: 0..<4 {
+        wp := u[part];
+        for bit: 0..<32 {
+          exp_a[part * 32 + bit] += cast(s32) ((wp >> cast(u32) (bit ^ 7)) & 1);
+        }
+      }
+    }
+    // 7 Hadamard passes: 3 pairs (exp_a -> exp_b -> exp_a) plus 1 final pass (exp_a -> exp_b).
+    for _: 0..<3 {
+      for j: 0..<64 {
+        exp_b[j]      = exp_a[2 * j] + exp_a[2 * j + 1];
+        exp_b[j + 64] = exp_a[2 * j] - exp_a[2 * j + 1];
+      }
+      for j: 0..<64 {
+        exp_a[j]      = exp_b[2 * j] + exp_b[2 * j + 1];
+        exp_a[j + 64] = exp_b[2 * j] - exp_b[2 * j + 1];
+      }
+    }
+    for j: 0..<64 {
+      exp_b[j]      = exp_a[2 * j] + exp_a[2 * j + 1];
+      exp_b[j + 64] = exp_a[2 * j] - exp_a[2 * j + 1];
+    }
+    exp_b[0] -= 320; // 64 * MULTIPLICITY (5)
+
+    // Constant-time peak search using two's-complement u32 magnitude and sign.
+    m0 := hqc_rm_mag(exp_b[0]);
+    peak_abs := m0.abs_val;
+    peak_pos_bit := m0.pos_bit;
+    peak_pos: u32 = 0;
+    for j: 1..<128 {
+      mj := hqc_rm_mag(exp_b[j]);
+      gt_bit := sub_wrap(peak_abs, mj.abs_val) >> 31;
+      gt_mask := value_barrier(mul_wrap(gt_bit, CB_MAX32));
+      peak_pos_bit = cb_ct_select32(gt_mask, mj.pos_bit, peak_pos_bit);
+      peak_pos = cb_ct_select32(gt_mask, cast(u32) j, peak_pos);
+      peak_abs = cb_ct_select32(gt_mask, mj.abs_val, peak_abs);
+    }
+    peak_pos |= peak_pos_bit << 7;
+    msg[idx] = cast,trunc(u8) peak_pos;
+  }
+}
+
+// Systematic Reed-Solomon encoding over GF(2^8) (parity in cdw[0..<n1-k], message in cdw[n1-k..<n1]).
+hqc_rs_encode :: (p: HqcParams, cdw: [] u8, msg: [] const u8) #effects(all) {
+  par := p.n1 - p.k;
+  for i: 0..<par { cdw[i] = 0; }
+  for i: 0..<p.k {
+    gate := msg[p.k - 1 - i] ^ cdw[par - 1];
+    for step: 0..<(par - 1) {
+      idx := (par - 1) - step;
+      gc := ifx p.is_256 then HQC256_RS_POLY[idx] else HQC192_RS_POLY[idx];
+      cdw[idx] = cdw[idx - 1] ^ hqc_gf_mul(gate, gc);
+    }
+    gc0 := ifx p.is_256 then HQC256_RS_POLY[0] else HQC192_RS_POLY[0];
+    cdw[0] = hqc_gf_mul(gate, gc0);
+  }
+  for i: 0..<p.k { cdw[par + i] = msg[i]; }
+}
+
+// Evaluate degree <= t polynomial poly[0..<=t] at beta in GF(2^8) via Horner's method.
+hqc_rs_eval_poly :: (poly: [] u8, t: int, beta: u8) -> u8 #effects(all) {
+  acc := poly[t];
+  for step: 1..<(t + 1) {
+    acc = hqc_gf_mul(acc, beta) ^ poly[t - step];
+  }
+  return acc;
+}
+
+// Constant-time Reed-Solomon decoding (Horner syndromes, CT Berlekamp-Massey,
+// CT Chien search, CT Forney with batch inversion, message-only correction).
+hqc_rs_decode :: (p: HqcParams, msg: [] u8, cdw: [] const u8) #effects(all) {
+  t := p.t;
+  two_t := 2 * t;
+  syn: [58] u8;
+  sigma: [30] u8;
+  sigma_mu: [30] u8;
+  x_sigma_rho: [30] u8;
+  z_poly: [30] u8;
+  sigma_odd: [30] u8;
+  err_pos: [32] u8;
+  num: [32] u8;
+  den: [32] u8;
+  inv_den: [32] u8;
+  prefix: [32] u8;
+  defer {
+    secure_zero(syn[..]);         #assert crypto_zeroed(syn[..]);         // mutant: equivalent (erases dead stack-local syndromes)
+    secure_zero(sigma[..]);       #assert crypto_zeroed(sigma[..]);       // mutant: equivalent (erases dead stack-local sigma)
+    secure_zero(sigma_mu[..]);    #assert crypto_zeroed(sigma_mu[..]);    // mutant: equivalent (erases dead stack-local sigma_mu)
+    secure_zero(x_sigma_rho[..]); #assert crypto_zeroed(x_sigma_rho[..]); // mutant: equivalent (erases dead stack-local x_sigma_rho)
+    secure_zero(z_poly[..]);      #assert crypto_zeroed(z_poly[..]);      // mutant: equivalent (erases dead stack-local z_poly)
+    secure_zero(sigma_odd[..]);   #assert crypto_zeroed(sigma_odd[..]);   // mutant: equivalent (erases dead stack-local sigma_odd)
+    secure_zero(err_pos[..]);     #assert crypto_zeroed(err_pos[..]);     // mutant: equivalent (erases dead stack-local err_pos)
+    secure_zero(num[..]);         #assert crypto_zeroed(num[..]);         // mutant: equivalent (erases dead stack-local num)
+    secure_zero(den[..]);         #assert crypto_zeroed(den[..]);         // mutant: equivalent (erases dead stack-local den)
+    secure_zero(inv_den[..]);     #assert crypto_zeroed(inv_den[..]);     // mutant: equivalent (erases dead stack-local inv_den)
+    secure_zero(prefix[..]);      #assert crypto_zeroed(prefix[..]);      // mutant: equivalent (erases dead stack-local prefix)
+  }
+
+  // 1) Syndromes: S_i = cdw(alpha^(i+1)) for i = 0 ..< 2t.
+  alpha_i := HQC_GF_ALPHA;
+  for i: 0..<two_t {
+    acc: u8 = 0;
+    for step: 0..<p.n1 {
+      acc = hqc_gf_mul(acc, alpha_i) ^ cdw[p.n1 - 1 - step];
+    }
+    syn[i] = acc;
+    alpha_i = hqc_gf_mul(alpha_i, HQC_GF_ALPHA);
+  }
+
+  // 2) Constant-time Berlekamp-Massey for error-locator polynomial sigma(X).
+  // x_sigma_rho starts all-zero; until first promotion (d_mu != 0), d_ratio * x_sigma_rho == 0
+  // for any d_rho, and promotion sets x_sigma_rho = X * sigma_mu = X and d_rho = S_k.
+  sigma[0] = 1;
+  deg_sigma: u32 = 0;
+  deg_sigma_rho: u32 = 0;
+  rho := sub_wrap(cast(u32) 0, 1);
+  d_rho: u8 = 0; // mutant: equivalent (x_sigma_rho is all-zero until first promotion assigns d_rho = d_mu)
+  d_mu := syn[0];
+
+  for mu: 0..<two_t {
+    d_nz := hqc_nz_mask32(cast(u32) d_mu);
+    for i: 0..<(t + 1) { sigma_mu[i] = sigma[i]; }
+    deg_sigma_mu := deg_sigma;
+
+    d_ratio := hqc_gf_mul(d_mu, hqc_gf_inv(d_rho));
+    lim := ifx mu + 1 < t then mu + 1 else t; // mutant: equivalent (min(a, b) agrees when a == b)
+    for i: 1..<(lim + 1) {
+      sigma[i] ^= hqc_gf_mul(d_ratio, x_sigma_rho[i]);
+    }
+
+    deg_x_sigma_rho := add_wrap(sub_wrap(cast(u32) mu, rho), deg_sigma_rho);
+    deg_grow := value_barrier(mul_wrap(hqc_lt32(deg_sigma_mu, deg_x_sigma_rho), CB_MAX32));
+    promote := value_barrier(d_nz & deg_grow);
+
+    deg_sigma = cb_ct_select32(promote, deg_x_sigma_rho, deg_sigma);
+    for step: 0..<t {
+      i := t - step;
+      x_sigma_rho[i] = cast,trunc(u8) cb_ct_select32(promote, cast(u32) sigma_mu[i - 1], cast(u32) x_sigma_rho[i - 1]);
+    }
+    deg_sigma_rho = cb_ct_select32(promote, deg_sigma_mu, deg_sigma_rho);
+    rho = cb_ct_select32(promote, cast(u32) mu, rho);
+    d_rho = cast,trunc(u8) cb_ct_select32(promote, cast(u32) d_mu, cast(u32) d_rho);
+
+    if mu + 1 < two_t {
+      d_mu = syn[mu + 1];
+      for i: 1..<(lim + 1) {
+        d_mu ^= hqc_gf_mul(sigma[i], syn[mu + 1 - i]);
+      }
+    }
+  }
+
+  // 3) Auxiliary polynomial Z(X) and odd part sigma_odd(X).
+  z_poly[0] = 1;
+  for i: 0..<t {
+    zi := syn[i] ^ sigma[i + 1];
+    for j: 0..<i {
+      zi ^= hqc_gf_mul(sigma[j + 1], syn[i - 1 - j]);
+    }
+    z_poly[i + 1] = zi;
+  }
+  odd_i := 1;
+  while odd_i <= t {
+    sigma_odd[odd_i] = sigma[odd_i];
+    odd_i += 2;
+  }
+
+  // 4) Chien search & Forney evaluations over message positions beta = alpha^-((n1-k)+i).
+  beta := p.beta0;
+  for i: 0..<p.k {
+    val := hqc_rs_eval_poly(sigma[..], t, beta);
+    err_pos[i] = cast,trunc(u8) hqc_eq32(cast(u32) val, 0);
+    num[i] = hqc_rs_eval_poly(z_poly[..], t, beta);
+    den[i] = hqc_rs_eval_poly(sigma_odd[..], t, beta);
+    beta = hqc_gf_mul(beta, HQC_GF_ALPHA_INV);
+  }
+
+  // 5) Constant-time batch inversion of denominators (mapping 0 -> 1).
+  acc: u8 = 1; // mutant: equivalent (any nonzero Montgomery batch-inversion seed cancels in inv_all)
+  for i: 0..<p.k {
+    safe_a := den[i] | cast,trunc(u8) hqc_eq32(cast(u32) den[i], 0);
+    prefix[i] = acc;
+    acc = hqc_gf_mul(acc, safe_a);
+  }
+  inv_all := hqc_gf_inv(acc);
+  suffix: u8 = 1;
+  for step: 0..<p.k {
+    i := p.k - 1 - step;
+    safe_a := den[i] | cast,trunc(u8) hqc_eq32(cast(u32) den[i], 0);
+    inv_den[i] = hqc_gf_mul(hqc_gf_mul(prefix[i], suffix), inv_all);
+    suffix = hqc_gf_mul(suffix, safe_a);
+  }
+
+  // 6) Apply Forney corrections to message bytes cdw[n1 - k ..< n1].
+  par := p.n1 - p.k;
+  for i: 0..<p.k {
+    valid := value_barrier(hqc_nz_mask32(cast(u32) err_pos[i]) & hqc_nz_mask32(cast(u32) den[i]));
+    mag := hqc_gf_mul(num[i], inv_den[i]);
+    msg[i] = cdw[par + i] ^ cast,trunc(u8) (valid & cast(u32) mag);
+  }
+}
+
+hqc_code_encode :: (p: HqcParams, em: [] u64, msg: [] const u8) #effects(all) {
+  rs_cdw: [HQC256_N1] u8;
+  defer { secure_zero(rs_cdw[..]); #assert crypto_zeroed(rs_cdw[..]); } // mutant: equivalent (erases dead stack-local RS codeword)
+  hqc_rs_encode(p, rs_cdw[0..<p.n1], msg);
+  hqc_rm_encode(p.n1, em, rs_cdw[0..<p.n1]);
+}
+
+hqc_code_decode :: (p: HqcParams, msg: [] u8, em: [] u64) #effects(all) {
+  rs_cdw: [HQC256_N1] u8;
+  defer { secure_zero(rs_cdw[..]); #assert crypto_zeroed(rs_cdw[..]); } // mutant: equivalent (erases dead stack-local RS codeword)
+  hqc_rm_decode(p.n1, rs_cdw[0..<p.n1], em);
+  hqc_rs_decode(p, msg, rs_cdw[0..<p.n1]);
+}
+
+// HQC-PKE KeyGen: seed_pke (32B) -> ek_pke (32 + vec_n_bytes), dk_pke (32B = seed_dk).
+hqc_pke_keygen :: (p: HqcParams, ek_pke: [] u8, dk_pke: [] u8, seed_pke: [] const u8, ws: [] HqcWorkspace) #effects(all) {
+  kp_seed: [64] u8;
+  sp: [1] Sha3Sponge;
+  defer {
+    secure_zero(kp_seed[..]); #assert crypto_zeroed(kp_seed[..]); // mutant: equivalent (erases dead stack-local keypair seed)
+    sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge)
+  }
+  hqc_hash_i(seed_pke, kp_seed[..]);
+
+  // Sample y (ws.b) then x (ws.a) from seed_dk.
+  hqc_xof_init(sp[..], kp_seed[0..<32]);
+  hqc_sample_fixed_weight1(p, sp[..], ws[0].b[..], p.omega);
+  hqc_sample_fixed_weight1(p, sp[..], ws[0].a[..], p.omega);
+
+  // Sample h (ws.c) from seed_ek, compute s = x + y * h (ws.t).
+  hqc_xof_init(sp[..], kp_seed[32..<64]);
+  hqc_vect_set_random(p, sp[..], ws[0].c[..], ws[0].ct_p[0..<p.vec_n_bytes]);
+  hqc_vect_mul(p, ws[0].t[..], ws[0].b[..], ws[0].c[..], ws);
+  hqc_vect_add(ws[0].t[..], ws[0].a[..], ws[0].t[..], p.vec_n_64);
+
+  for i: 0..<32 {
+    ek_pke[i] = kp_seed[32 + i];
+    dk_pke[i] = kp_seed[i];
+  }
+  hqc_u64_to_bytes(ws[0].t[..], ek_pke[32 ..< p.ek_bytes], p.vec_n_bytes);
+}
+
+// HQC-PKE Encrypt: (ek_pke, m, theta) -> (u, v) in ws.u, ws.v.
+hqc_pke_encrypt :: (p: HqcParams, ek_pke: [] const u8, m: [] const u8, theta32: [] const u8, ws: [] HqcWorkspace) #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge)
+
+  // Retrieve h (ws.a) and s (ws.b) from ek_pke.
+  hqc_xof_init(sp[..], ek_pke[0..<32]);
+  hqc_vect_set_random(p, sp[..], ws[0].a[..], ws[0].ct_p[0..<p.vec_n_bytes]);
+  hqc_bytes_to_u64(ek_pke[32 ..< p.ek_bytes], ws[0].b[..], p.vec_n_64);
+
+  // Sample r2 (ws.c), e (ws.d), r1 (ws.t) from theta.
+  hqc_xof_init(sp[..], theta32);
+  hqc_sample_fixed_weight2(p, sp[..], ws[0].c[..], p.omega_r);
+  hqc_sample_fixed_weight2(p, sp[..], ws[0].d[..], p.omega_e);
+  hqc_sample_fixed_weight2(p, sp[..], ws[0].t[..], p.omega_r);
+
+  // u = r1 + r2 * h
+  hqc_vect_mul(p, ws[0].u[..], ws[0].c[..], ws[0].a[..], ws);
+  hqc_vect_add(ws[0].u[..], ws[0].t[..], ws[0].u[..], p.vec_n_64);
+
+  // v = C.encode(m) + Truncate(r2 * s + e)
+  hqc_code_encode(p, ws[0].v[..], m);
+  hqc_vect_mul(p, ws[0].t[..], ws[0].c[..], ws[0].b[..], ws);
+  hqc_vect_add(ws[0].t[..], ws[0].d[..], ws[0].t[..], p.vec_n_64);
+  hqc_vect_add(ws[0].v[..], ws[0].v[..], ws[0].t[..], p.vec_n1n2_64);
+}
+
+// HQC-PKE Decrypt: (dk_pke, u in ws.u, v in ws.v) -> m.
+hqc_pke_decrypt :: (p: HqcParams, m_out: [] u8, dk_pke: [] const u8, ws: [] HqcWorkspace) #effects(all) {
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge)
+  hqc_xof_init(sp[..], dk_pke);
+  hqc_sample_fixed_weight1(p, sp[..], ws[0].a[..], p.omega);
+  hqc_vect_mul(p, ws[0].t[..], ws[0].a[..], ws[0].u[..], ws);
+  hqc_vect_add(ws[0].t[..], ws[0].v[..], ws[0].t[..], p.vec_n1n2_64);
+  hqc_code_decode(p, m_out, ws[0].t[..]);
+}
+
+hqc_keygen_p :: (p: HqcParams, seed32: [] const u8, ek: [] u8, dk: [] u8) -> bool #effects(all) {
+  if seed32.count != HQC_SEED_BYTES || ek.count < p.ek_bytes || dk.count < HQC_SEED_BYTES {
+    return false;
+  }
+  ws: [1] HqcWorkspace;
+  sp: [1] Sha3Sponge;
+  seed_pke: [HQC_SEED_BYTES] u8;
+  dk_pke: [HQC_SEED_BYTES] u8;
+  defer {
+    hqc_workspace_wipe(ws[..]); // mutant: equivalent (erases dead stack-local workspace)
+    sha3_wipe(sp[..]);          // mutant: equivalent (erases dead stack-local sponge)
+    secure_zero(seed_pke[..]);  #assert crypto_zeroed(seed_pke[..]); // mutant: equivalent (erases dead stack-local seed_pke)
+    secure_zero(dk_pke[..]);    #assert crypto_zeroed(dk_pke[..]);   // mutant: equivalent (erases dead stack-local dk_pke)
+  }
+  hqc_xof_init_dom(sp[..], seed32, cast(u8) p.k);
+  _ = sha3_squeeze(sp[..], seed_pke[..]);
+  hqc_pke_keygen(p, ek[0..<p.ek_bytes], dk_pke[..], seed_pke[..], ws[..]);
+  for i: 0..<HQC_SEED_BYTES { dk[i] = seed32[i]; }
+  return true;
+}
+
+hqc_encaps_p :: (p: HqcParams, ek: [] const u8, rand: [] const u8, ct: [] u8, ss32: [] u8) -> bool #effects(all) {
+  if ek.count != p.ek_bytes || rand.count != p.rand_bytes || ct.count < p.ct_bytes || ss32.count < HQC_SS_BYTES {
+    return false;
+  }
+  ws: [1] HqcWorkspace;
+  h_ek: [32] u8;
+  k_theta: [64] u8;
+  defer {
+    hqc_workspace_wipe(ws[..]); // mutant: equivalent (erases dead stack-local workspace)
+    secure_zero(k_theta[..]);   #assert crypto_zeroed(k_theta[..]); // mutant: equivalent (erases dead stack-local K||theta)
+  }
+  m := rand[0..<p.k];
+  salt := rand[p.k ..< p.rand_bytes];
+  hqc_hash_h(ek, h_ek[..]);
+  hqc_hash_g(h_ek[..], m, salt, k_theta[..]);
+  hqc_pke_encrypt(p, ek, m, k_theta[32..<64], ws[..]);
+
+  hqc_u64_to_bytes(ws[0].u[..], ct[0..<p.vec_n_bytes], p.vec_n_bytes);
+  hqc_u64_to_bytes(ws[0].v[..], ct[p.vec_n_bytes ..< p.vec_n_bytes + p.vec_n1n2_bytes], p.vec_n1n2_bytes);
+  salt_off := p.vec_n_bytes + p.vec_n1n2_bytes;
+  for i: 0..<HQC_SALT_BYTES { ct[salt_off + i] = salt[i]; }
+  for i: 0..<HQC_SS_BYTES { ss32[i] = k_theta[i]; }
+  return true;
+}
+
+hqc_decaps_p :: (p: HqcParams, dk32: [] const u8, ct: [] const u8, ss32: [] u8) -> bool #effects(all) {
+  if dk32.count != HQC_SEED_BYTES || ct.count != p.ct_bytes || ss32.count < HQC_SS_BYTES {
+    return false;
+  }
+  ws: [1] HqcWorkspace;
+  sp: [1] Sha3Sponge;
+  seed_pke: [HQC_SEED_BYTES] u8;
+  dk_pke: [HQC_SEED_BYTES] u8;
+  sigma: [HQC256_K] u8;
+  m_prime: [HQC256_K] u8;
+  h_ek: [32] u8;
+  k_theta: [64] u8;
+  k_bar: [32] u8;
+  defer {
+    hqc_workspace_wipe(ws[..]); // mutant: equivalent (erases dead stack-local workspace)
+    sha3_wipe(sp[..]);          // mutant: equivalent (erases dead stack-local sponge)
+    secure_zero(seed_pke[..]);  #assert crypto_zeroed(seed_pke[..]); // mutant: equivalent (erases dead stack-local seed_pke)
+    secure_zero(dk_pke[..]);    #assert crypto_zeroed(dk_pke[..]);   // mutant: equivalent (erases dead stack-local dk_pke)
+    secure_zero(sigma[..]);     #assert crypto_zeroed(sigma[..]);    // mutant: equivalent (erases dead stack-local sigma)
+    secure_zero(m_prime[..]);   #assert crypto_zeroed(m_prime[..]);  // mutant: equivalent (erases dead stack-local m_prime)
+    secure_zero(k_theta[..]);   #assert crypto_zeroed(k_theta[..]);  // mutant: equivalent (erases dead stack-local K'||theta')
+    secure_zero(k_bar[..]);     #assert crypto_zeroed(k_bar[..]);    // mutant: equivalent (erases dead stack-local K_bar)
+  }
+
+  // Re-derive (seed_pke, sigma) and PKE keypair from compressed dk_kem = seed_kem.
+  hqc_xof_init_dom(sp[..], dk32, cast(u8) p.k);
+  _ = sha3_squeeze(sp[..], seed_pke[..]);
+  _ = sha3_squeeze(sp[..], sigma[0..<p.k]);
+  hqc_pke_keygen(p, ws[0].ek_pke[0..<p.ek_bytes], dk_pke[..], seed_pke[..], ws[..]);
+
+  // Parse ct = u || v || salt and decrypt m'.
+  salt_off := p.vec_n_bytes + p.vec_n1n2_bytes;
+  hqc_bytes_to_u64(ct[0..<p.vec_n_bytes], ws[0].u[..], p.vec_n_64);
+  hqc_bytes_to_u64(ct[p.vec_n_bytes ..< salt_off], ws[0].v[..], p.vec_n1n2_64);
+  hqc_pke_decrypt(p, m_prime[0..<p.k], dk_pke[..], ws[..]);
+
+  // Re-encapsulate (K', theta') and ct' = u' || v' || salt, and compute K_bar.
+  hqc_hash_h(ws[0].ek_pke[0..<p.ek_bytes], h_ek[..]);
+  hqc_hash_g(h_ek[..], m_prime[0..<p.k], ct[salt_off ..< p.ct_bytes], k_theta[..]);
+  hqc_hash_j(h_ek[..], sigma[0..<p.k], ct, k_bar[..]);
+
+  hqc_pke_encrypt(p, ws[0].ek_pke[0..<p.ek_bytes], m_prime[0..<p.k], k_theta[32..<64], ws[..]);
+  hqc_u64_to_bytes(ws[0].u[..], ws[0].ct_p[0..<p.vec_n_bytes], p.vec_n_bytes);
+  hqc_u64_to_bytes(ws[0].v[..], ws[0].ct_p[p.vec_n_bytes ..< salt_off], p.vec_n1n2_bytes);
+  for i: 0..<HQC_SALT_BYTES { ws[0].ct_p[salt_off + i] = ct[salt_off + i]; }
+
+  // Constant-time full ciphertext comparison (u || v || salt) and implicit rejection select.
+  diff: u64 = 0;
+  for i: 0..<p.ct_bytes { diff |= cast(u64) (ct[i] ^ ws[0].ct_p[i]); }
+  eq_mask := cb_mask(((diff + 255) >> 8) ^ 1);
+  for i: 0..<HQC_SS_BYTES {
+    ss32[i] = cast,trunc(u8) cb_ct_select64(eq_mask, cast(u64) k_theta[i], cast(u64) k_bar[i]);
+  }
+  return true;
+}
+
+// Public C-ABI entrypoints for HQC-192 (HQC-3) and HQC-256 (HQC-5).
+hqc192_keygen_internal :: (seed32: [] const u8, ek: [] u8, dk: [] u8) -> bool #export_c #effects(all) {
+  return hqc_keygen_p(hqc_params_192(), seed32, ek, dk);
+}
+hqc192_encaps_internal :: (ek: [] const u8, rand40: [] const u8, ct: [] u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  return hqc_encaps_p(hqc_params_192(), ek, rand40, ct, ss32);
+}
+hqc192_decaps :: (dk32: [] const u8, ct: [] const u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  return hqc_decaps_p(hqc_params_192(), dk32, ct, ss32);
+}
+
+hqc256_keygen_internal :: (seed32: [] const u8, ek: [] u8, dk: [] u8) -> bool #export_c #effects(all) {
+  return hqc_keygen_p(hqc_params_256(), seed32, ek, dk);
+}
+hqc256_encaps_internal :: (ek: [] const u8, rand48: [] const u8, ct: [] u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  return hqc_encaps_p(hqc_params_256(), ek, rand48, ct, ss32);
+}
+hqc256_decaps :: (dk32: [] const u8, ct: [] const u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  return hqc_decaps_p(hqc_params_256(), dk32, ct, ss32);
+}
+
+// --- Tests & Official NIST Round 4 (HQC v5.1.0) KAT Verification ---
+
+hqc_test_hex_nib :: (c: u8) -> u8 #effects(all) {
+  if c >= 'a' { return c - 'a' + 10; }
+  return c - '0';
+}
+
+hqc_test_unhex :: (hex: string, out: [] u8) #effects(all) {
+  for i: 0..<out.count {
+    out[i] = (hqc_test_hex_nib(hex[2 * i]) << 4) | hqc_test_hex_nib(hex[2 * i + 1]);
+  }
+}
+
+#test "HQC primitives: GF(2^8), clmul32/64, Karatsuba, Barrett, RM(1,7)x5 and RS error correction" #steps 800000000 {
+  // Empty workspace wipe safety
+  ws: [1] HqcWorkspace;
+  hqc_workspace_wipe(ws[0..<0]);
+  ws[0].a[0] = 0xdeadbeef;
+  hqc_workspace_wipe(ws[..]);
+  #assert crypto_zeroed(ws[0].a[..]);
+
+  // Exhaustive GF(2^8) inverse + sampled multiply vs schoolbook Russian peasant
+  #assert hqc_gf_inv(0) == 0;
+  for a: 1..<256 {
+    inv := hqc_gf_inv(cast(u8) a);
+    #assert hqc_gf_mul(cast(u8) a, inv) == 1;
+  }
+  for ai: 0..<16 {
+    a := cast(u8) (ai * 17);
+    for bi: 0..<16 {
+      b := cast,trunc(u8) (bi * 17 + 3);
+      // Schoolbook GF(2^8) mod 0x11B
+      ref: u8 = 0;
+      xa := a; xb := b;
+      for _: 0..<8 {
+        if (xb & 1) != 0 { ref ^= xa; }
+        hi := (xa & 0x80) != 0;
+        xa = cast,trunc(u8) (xa << 1);
+        if hi { xa ^= 0x1b; }
+        xb >>= 1;
+      }
+      #assert hqc_gf_mul(a, b) == ref;
+    }
+  }
+
+  // clmul32 and clmul64 exactness against bit-by-bit carryless product
+  as32 := [5] u64.[0, 1, 0xffffffff, 0xaaaaaaaa, 0x12345678];
+  bs32 := [5] u64.[0, 1, 0xffffffff, 0x55555555, 0x9abcdef0];
+  for a: as32 {
+    for b: bs32 {
+      ref: u64 = 0;
+      for bit: 0..<32 { if ((a >> cast(u32) bit) & 1) != 0 { ref ^= b << cast(u32) bit; } }
+      #assert hqc_clmul32(a, b) == ref;
+    }
+  }
+  out128: [2] u64;
+  a64 := cast(u64) 0xfedcba9876543211;
+  b64 := cast(u64) 0x89abcdef01234567;
+  hqc_clmul64(a64, b64, out128[..]);
+  ref_lo: u64 = 0; ref_hi: u64 = 0;
+  for bit: 0..<64 {
+    if ((a64 >> cast(u32) bit) & 1) != 0 {
+      ref_lo ^= b64 << cast(u32) bit;
+      if bit > 0 { ref_hi ^= b64 >> cast(u32) (64 - bit); }
+    }
+  }
+  #assert out128[0] == ref_lo && out128[1] == ref_hi;
+
+  // Verify parameter derivations (vec_n1n2_64, n_mu, rej_thresh) and Barrett reduction at boundaries
+  p192 := hqc_params_192();
+  p256 := hqc_params_256();
+  #assert p192.vec_n1n2_64 * 8 == p192.vec_n1n2_bytes && p256.vec_n1n2_64 * 8 == p256.vec_n1n2_bytes;
+  #assert p192.n_mu == (cast(u64) 1 << 32) / cast(u64) p192.n && p256.n_mu == (cast(u64) 1 << 32) / cast(u64) p256.n;
+  #assert p192.rej_thresh == cast(u32) ((16777216 / p192.n) * p192.n);
+  #assert p256.rej_thresh == cast(u32) ((16777216 / p256.n) * p256.n);
+  spots := [7] u32.[0, 1, 35850, 35851, 35852, 71702, 16742416];
+  for x: spots {
+    #assert hqc_barrett_mod_n(x, cast(u32) p192.n, p192.n_mu) == x % cast(u32) p192.n;
+    #assert hqc_barrett_mod_n(x, cast(u32) p256.n, p256.n_mu) == x % cast(u32) p256.n;
+  }
+
+  // Dirty-buffer bytes <-> u64 round-trip with rem == 0 and rem == 1
+  raw9 := [9] u8.[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+  w_dirty := [3] u64.[CB_MAX64, CB_MAX64, CB_MAX64];
+  hqc_bytes_to_u64(raw9[0..<0], w_dirty[..], 3);
+  #assert w_dirty[0] == 0 && w_dirty[1] == 0 && w_dirty[2] == 0;
+  w_dirty[0] = CB_MAX64; w_dirty[1] = CB_MAX64; w_dirty[2] = CB_MAX64;
+  hqc_bytes_to_u64(raw9[..], w_dirty[..], 3);
+  #assert w_dirty[0] == 0x8877665544332211 && w_dirty[1] == 0x99 && w_dirty[2] == 0;
+  back9: [9] u8;
+  hqc_u64_to_bytes(w_dirty[..], back9[..], 9);
+  #assert cb_ct_equal(raw9[..], back9[..]) == CB_MAX64;
+
+  // High-collision fixed-weight sampling (n = 16, weight = 12) exercising every duplicate-check bound
+  p_small := HqcParams.{
+    n = 16, n1 = 56, k = 24, t = 16, omega = 12, omega_e = 12, omega_r = 12,
+    vec_n_bytes = 2, vec_n_64 = 1, vec_n1n2_bytes = 8, vec_n1n2_64 = 1,
+    ek_bytes = 34, ct_bytes = 26, rand_bytes = 40,
+    n_mu = 268435456, rej_thresh = 16777216, beta0 = 0x0e, is_256 = false
+  };
+  sp_s: [1] Sha3Sponge;
+  v_s: [1] u64;
+  for trial: 0..<8 {
+    s_seed := [1] u8.[cast(u8) trial];
+    hqc_xof_init(sp_s[..], s_seed[..]);
+    hqc_sample_fixed_weight1(p_small, sp_s[..], v_s[..], 12);
+    pop1 := 0;
+    for b: 0..<16 { pop1 += cast(int) ((v_s[0] >> cast(u32) b) & 1); }
+    #assert pop1 == 12 && (v_s[0] >> 16) == 0;
+
+    hqc_xof_init(sp_s[..], s_seed[..]);
+    hqc_sample_fixed_weight2(p_small, sp_s[..], v_s[..], 12);
+    pop2 := 0;
+    for b: 0..<16 { pop2 += cast(int) ((v_s[0] >> cast(u32) b) & 1); }
+    #assert pop2 == 12 && (v_s[0] >> 16) == 0;
+  }
+
+  // RM(1,7)x5 round-trip over all 256 byte values + heavy bit-flip error correction (140 flips < 160)
+  rm_msg: [56] u8; rm_dec: [56] u8; rm_cdw: [560] u64;
+  for blk: 0..<5 {
+    for i: 0..<56 { rm_msg[i] = cast,trunc(u8) (blk * 56 + i); }
+    hqc_rm_encode(56, rm_cdw[..], rm_msg[..]);
+    for copy: 0..<5 { rm_cdw[copy * 2] ^= 0x0fffffff; }
+    hqc_rm_decode(56, rm_dec[..], rm_cdw[..]);
+    for i: 0..<56 { #assert rm_dec[i] == rm_msg[i]; }
+  }
+
+  // RM(1,7)x5 exact Hadamard peak tie-breaks (+64/-64, -64/+64, bit-0 tie-break, and exp_b[0] == +1)
+  tie_cdw: [10] u64; tie_out: [1] u8;
+  // (+64 at j=0, -64 at j=1 and j=2): tie breaks to j=0 positive -> 128
+  tie_cdw[0] = CB_MAX64; tie_cdw[1] = CB_MAX64;
+  tie_cdw[2] = CB_MAX64; tie_cdw[3] = CB_MAX64;
+  tie_cdw[4] = 0x5555555555555555; tie_cdw[5] = 0x5555555555555555;
+  tie_cdw[6] = 0x3333333333333333; tie_cdw[7] = 0x3333333333333333;
+  tie_cdw[8] = 0; tie_cdw[9] = 0;
+  hqc_rm_decode(1, tie_out[..], tie_cdw[..]);
+  #assert tie_out[0] == 128;
+  // Flip bit 7 (= bit 0 ^ 7) in copy 0 -> exp_b[0]=+63, exp_b[1]=-65 -> j=1 wins -> 1
+  tie_cdw[0] ^= (cast(u64) 1 << 7);
+  hqc_rm_decode(1, tie_out[..], tie_cdw[..]);
+  #assert tie_out[0] == 1;
+  // (-64 at j=0, +64 at j=1 and j=2): tie breaks to j=0 negative -> 0
+  tie_cdw[0] = CB_MAX64; tie_cdw[1] = CB_MAX64;
+  tie_cdw[2] = 0xaaaaaaaaaaaaaaaa; tie_cdw[3] = 0xaaaaaaaaaaaaaaaa;
+  tie_cdw[4] = 0xcccccccccccccccc; tie_cdw[5] = 0xcccccccccccccccc;
+  for k: 6..<10 { tie_cdw[k] = 0; }
+  hqc_rm_decode(1, tie_out[..], tie_cdw[..]);
+  #assert tie_out[0] == 0;
+  // exp_b[0] == +1, exp_b[1] == -63 (exercises pos_bit at exact t == +1!)
+  tie_cdw[0] = CB_MAX64; tie_cdw[1] = CB_MAX64;
+  tie_cdw[2] = CB_MAX64; tie_cdw[3] = CB_MAX64;
+  tie_cdw[4] = 0x5555555555555555; tie_cdw[5] = 0x5555555555555555;
+  tie_cdw[6] = 1; tie_cdw[7] = 0;
+  tie_cdw[8] = 0; tie_cdw[9] = 0;
+  hqc_rm_decode(1, tie_out[..], tie_cdw[..]);
+  #assert tie_out[0] == 1;
+
+  // RS error correction for HQC-192 (dirty cdw, 0 errors, 1 error, 2 errors with S_0 == 0, full t=16 errors)
+  msg192: [24] u8; dec192: [24] u8; cdw192: [56] u8;
+  for i: 0..<24 { msg192[i] = cast,trunc(u8) (i * 11 + 5); }
+  for i: 0..<56 { cdw192[i] = 0xff; }
+  hqc_rs_encode(p192, cdw192[..], msg192[..]);
+  // 0 errors
+  hqc_rs_decode(p192, dec192[..], cdw192[..]);
+  #assert cb_ct_equal(msg192[..], dec192[..]) == CB_MAX64;
+  // 1 single message error (kills x_sigma_rho[1]=1, d_rho=1, rho, deg_sigma mutants)
+  cdw192[40] ^= 0x55;
+  hqc_rs_decode(p192, dec192[..], cdw192[..]);
+  #assert cb_ct_equal(msg192[..], dec192[..]) == CB_MAX64;
+  // 2 message errors with S_0 == 0 (e1*alpha^32 == e2*alpha^33 -> e1 == 3*e2, kills promote '&' -> '|')
+  hqc_rs_encode(p192, cdw192[..], msg192[..]);
+  cdw192[32] ^= hqc_gf_mul(0x37, HQC_GF_ALPHA);
+  cdw192[33] ^= 0x37;
+  hqc_rs_decode(p192, dec192[..], cdw192[..]);
+  #assert cb_ct_equal(msg192[..], dec192[..]) == CB_MAX64;
+  // 16 distinct byte errors across parity and message positions, plus 16 contiguous message errors
+  hqc_rs_encode(p192, cdw192[..], msg192[..]);
+  for e: 0..<16 { cdw192[e * 3 + 2] ^= cast,trunc(u8) (0x37 + e * 13); }
+  hqc_rs_decode(p192, dec192[..], cdw192[..]);
+  #assert cb_ct_equal(msg192[..], dec192[..]) == CB_MAX64;
+  hqc_rs_encode(p192, cdw192[..], msg192[..]);
+  for e: 0..<16 { cdw192[32 + e] ^= cast,trunc(u8) (0x37 + e * 13); }
+  hqc_rs_decode(p192, dec192[..], cdw192[..]);
+  #assert cb_ct_equal(msg192[..], dec192[..]) == CB_MAX64;
+
+  msg256: [32] u8; dec256: [32] u8; cdw256: [90] u8;
+  for i: 0..<32 { msg256[i] = cast,trunc(u8) (i * 19 + 7); }
+  hqc_rs_encode(p256, cdw256[..], msg256[..]);
+  // Full capacity t=29 non-zero byte errors across parity and message positions (exercises odd sigma[29])
+  for e: 0..<29 { cdw256[e * 3 + 1] ^= cast,trunc(u8) (0x51 + e); }
+  hqc_rs_decode(p256, dec256[..], cdw256[..]);
+  #assert cb_ct_equal(msg256[..], dec256[..]) == CB_MAX64;
+
+  // Uncorrectable >t error path completes without traps
+  for e: 0..<20 { cdw192[e] ^= 0xff; }
+  hqc_rs_decode(p192, dec192[..], cdw192[..]);
+}
+
+#test "official NIST Round 4 HQC-192 (HQC-3 v5.1.0) KAT parity, implicit rejection and boundary refusals" #steps 2000000000 {
+  seed: [32] u8; ek: [HQC192_EK_BYTES] u8; dk: [HQC192_DK_BYTES] u8;
+  rand: [HQC192_RAND_BYTES] u8; ct: [HQC192_CT_BYTES] u8;
+  ss_e: [32] u8; ss_d: [32] u8; digest: [32] u8;
+
+  // Official HQC v5.1.0 kats/ref/hqc-3/intermediates_values
+  hqc_test_unhex("061550234d158c5ec95595fe04ef7a25767f2e24cc2bc479d09d86dc9abcfde7", seed[..]);
+  hqc_test_unhex("1a9fbcbc8da36dff2abe203296170fdb97c3297f67fcb679b2f004f5435f10c4cd451148447afd9b", rand[..]);
+
+  #assert hqc192_keygen_internal(seed[..], ek[..], dk[..]);
+  #assert cb_ct_equal(dk[..], seed[..]) == CB_MAX64;
+  #assert sha3_256_bytes(ek[..], digest[..]) && sha3_same(digest[..], "13100a6b36089ab6675883898da22f48a9909e66469cabd16896a41ac6e74eb1");
+
+  #assert hqc192_encaps_internal(ek[..], rand[..], ct[..], ss_e[..]);
+  #assert sha3_256_bytes(ct[..], digest[..]) && sha3_same(digest[..], "be11e2b00372a00c49e521a7c8424025f141a9137f83c4e9a14b313407167c64");
+  #assert sha3_same(ss_e[..], "b7d552a5fe69158bb0ecd82f270afc5b911153871c5a7db4fa55985f1016ecae");
+
+  #assert hqc192_decaps(dk[..], ct[..], ss_d[..]);
+  #assert cb_ct_equal(ss_d[..], ss_e[..]) == CB_MAX64;
+
+  // Verify K_bar against official intermediates_values and implicit rejection on tampered u, v, salt
+  h_ek: [32] u8; sigma: [24] u8; k_bar_want: [32] u8;
+  hqc_hash_h(ek[..], h_ek[..]);
+  #assert sha3_same(h_ek[..], "f803e5c55f7111d250603f2d9d615c14ad8d09a28ee90956ada67283f622bd66");
+  hqc_test_unhex("7211bb85730fd1d9acb30e019f8468ccde2a5bb446d8fefc", sigma[..]);
+  hqc_hash_j(h_ek[..], sigma[..], ct[..], k_bar_want[..]);
+  #assert sha3_same(k_bar_want[..], "a75617c1ddb45620a8e57b485f9a6a25071445ac8f21040e305be231f51aac03");
+
+  bad_ct := ct;
+  bad_ct[0] ^= 0x01; // tamper u
+  #assert hqc192_decaps(dk[..], bad_ct[..], ss_d[..]);
+  hqc_hash_j(h_ek[..], sigma[..], bad_ct[..], k_bar_want[..]);
+  #assert cb_ct_equal(ss_d[..], k_bar_want[..]) == CB_MAX64 && cb_ct_equal(ss_d[..], ss_e[..]) == 0;
+
+  bad_ct = ct;
+  bad_ct[HQC192_VEC_N_BYTES + 17] ^= 0x80; // tamper v
+  #assert hqc192_decaps(dk[..], bad_ct[..], ss_d[..]);
+  hqc_hash_j(h_ek[..], sigma[..], bad_ct[..], k_bar_want[..]);
+  #assert cb_ct_equal(ss_d[..], k_bar_want[..]) == CB_MAX64 && cb_ct_equal(ss_d[..], ss_e[..]) == 0;
+
+  bad_ct = ct;
+  bad_ct[HQC192_CT_BYTES - 1] ^= 0x04; // tamper salt
+  #assert hqc192_decaps(dk[..], bad_ct[..], ss_d[..]);
+  hqc_hash_j(h_ek[..], sigma[..], bad_ct[..], k_bar_want[..]);
+  #assert cb_ct_equal(ss_d[..], k_bar_want[..]) == CB_MAX64 && cb_ct_equal(ss_d[..], ss_e[..]) == 0;
+
+  // Official HQC v5.1.0 PQCkemKAT_32.rsp count 0 KeyGen check
+  hqc_test_unhex("7c9935a0b07694aa0c6d10e4db6b1add2fd81a25ccb148032dcd739936737f2d", seed[..]);
+  #assert hqc192_keygen_internal(seed[..], ek[..], dk[..]);
+  #assert sha3_256_bytes(ek[..], digest[..]) && sha3_same(digest[..], "23b72cc20123d1a279cfa0df7b7b4f1a66c0d74d2a2ba1c2e88c39003fa6b9b4");
+
+  // Boundary length refusals for HQC-192
+  #assert !hqc192_keygen_internal(seed[0..<31], ek[..], dk[..]);
+  #assert !hqc192_keygen_internal(seed[..], ek[0..<HQC192_EK_BYTES - 1], dk[..]);
+  #assert !hqc192_keygen_internal(seed[..], ek[..], dk[0..<31]);
+  #assert !hqc192_encaps_internal(ek[0..<HQC192_EK_BYTES - 1], rand[..], ct[..], ss_e[..]);
+  #assert !hqc192_encaps_internal(ek[..], rand[0..<HQC192_RAND_BYTES - 1], ct[..], ss_e[..]);
+  #assert !hqc192_encaps_internal(ek[..], rand[..], ct[0..<HQC192_CT_BYTES - 1], ss_e[..]);
+  #assert !hqc192_encaps_internal(ek[..], rand[..], ct[..], ss_e[0..<31]);
+  #assert !hqc192_decaps(dk[0..<31], ct[..], ss_d[..]);
+  #assert !hqc192_decaps(dk[..], ct[0..<HQC192_CT_BYTES - 1], ss_d[..]);
+  #assert !hqc192_decaps(dk[..], ct[..], ss_d[0..<31]);
+}
+
+#test "official NIST Round 4 HQC-256 (HQC-5 v5.1.0) KAT parity, implicit rejection and boundary refusals" #steps 4000000000 {
+  seed: [32] u8; ek: [HQC256_EK_BYTES] u8; dk: [HQC256_DK_BYTES] u8;
+  rand: [HQC256_RAND_BYTES] u8; ct: [HQC256_CT_BYTES] u8;
+  ss_e: [32] u8; ss_d: [32] u8; digest: [32] u8;
+
+  // Official HQC v5.1.0 kats/ref/hqc-5/intermediates_values
+  hqc_test_unhex("061550234d158c5ec95595fe04ef7a25767f2e24cc2bc479d09d86dc9abcfde7", seed[..]);
+  hqc_test_unhex("1a9fbcbc8da36dff2abe203296170fdb97c3297f67fcb679ac719c9fd00253b0b2f004f5435f10c4cd451148447afd9b", rand[..]);
+
+  #assert hqc256_keygen_internal(seed[..], ek[..], dk[..]);
+  #assert cb_ct_equal(dk[..], seed[..]) == CB_MAX64;
+  #assert sha3_256_bytes(ek[..], digest[..]) && sha3_same(digest[..], "4386000257aea046a0549ccbd69b2c37d4e5bf2ae8c49d92f93e5cc482463458");
+
+  #assert hqc256_encaps_internal(ek[..], rand[..], ct[..], ss_e[..]);
+  #assert sha3_256_bytes(ct[..], digest[..]) && sha3_same(digest[..], "e7d8a88521536bc7801b94bf1d38f7c73621515c16612b23bfabf8617b8f30e1");
+  #assert sha3_same(ss_e[..], "4702776571dbda461db1aa8a527a297752d6b97d2daaaca7582686b9e8f5a290");
+
+  #assert hqc256_decaps(dk[..], ct[..], ss_d[..]);
+  #assert cb_ct_equal(ss_d[..], ss_e[..]) == CB_MAX64;
+
+  // Verify K_bar and implicit rejection on tampered ciphertext
+  h_ek: [32] u8; sigma: [32] u8; k_bar_want: [32] u8;
+  hqc_hash_h(ek[..], h_ek[..]);
+  #assert sha3_same(h_ek[..], "60789aaebec2ded374f4066418ea1291d8b4a0e4931b73eb586db41c2fb558b0");
+  hqc_test_unhex("13bb0451229fada2af8ef8011553945ce6e244e6e003e3fcf81924db611325f3", sigma[..]);
+  hqc_hash_j(h_ek[..], sigma[..], ct[..], k_bar_want[..]);
+  #assert sha3_same(k_bar_want[..], "303393ead5319dbbdd1ddad15cc1d20f74652c7a07432c1047db6067ac597ebb");
+
+  bad_ct := ct;
+  bad_ct[100] ^= 0x20;
+  #assert hqc256_decaps(dk[..], bad_ct[..], ss_d[..]);
+  hqc_hash_j(h_ek[..], sigma[..], bad_ct[..], k_bar_want[..]);
+  #assert cb_ct_equal(ss_d[..], k_bar_want[..]) == CB_MAX64 && cb_ct_equal(ss_d[..], ss_e[..]) == 0;
+
+  // Official HQC v5.1.0 PQCkemKAT_32.rsp count 0 KeyGen check
+  hqc_test_unhex("7c9935a0b07694aa0c6d10e4db6b1add2fd81a25ccb148032dcd739936737f2d", seed[..]);
+  #assert hqc256_keygen_internal(seed[..], ek[..], dk[..]);
+  #assert sha3_256_bytes(ek[..], digest[..]) && sha3_same(digest[..], "8a495e85f87f4069293acd7935eabec47ac6cdd691c5fa4773a007d67fd68796");
+
+  // Boundary length refusals for HQC-256
+  #assert !hqc256_keygen_internal(seed[0..<31], ek[..], dk[..]);
+  #assert !hqc256_keygen_internal(seed[..], ek[0..<HQC256_EK_BYTES - 1], dk[..]);
+  #assert !hqc256_keygen_internal(seed[..], ek[..], dk[0..<31]);
+  #assert !hqc256_encaps_internal(ek[0..<HQC256_EK_BYTES - 1], rand[..], ct[..], ss_e[..]);
+  #assert !hqc256_encaps_internal(ek[..], rand[0..<HQC256_RAND_BYTES - 1], ct[..], ss_e[..]);
+  #assert !hqc256_encaps_internal(ek[..], rand[..], ct[0..<HQC256_CT_BYTES - 1], ss_e[..]);
+  #assert !hqc256_encaps_internal(ek[..], rand[..], ct[..], ss_e[0..<31]);
+  #assert !hqc256_decaps(dk[0..<31], ct[..], ss_d[..]);
+  #assert !hqc256_decaps(dk[..], ct[0..<HQC256_CT_BYTES - 1], ss_d[..]);
+  #assert !hqc256_decaps(dk[..], ct[..], ss_d[0..<31]);
+}

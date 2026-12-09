@@ -1,0 +1,469 @@
+// Transcript-binding Multi-Family KEM + optional 32-byte PSK Combiner and
+// orthogonal-family admission policy (#authority).
+//
+// Generalizes X-Wing (xwing.coax) across classical ECC, structured lattices
+// (ML-KEM-1024), unstructured lattices (FrodoKEM-1344), error-correcting codes
+// (HQC-256), and out-of-band symmetric PSKs.
+//
+// Combiner formula:
+//   ss_combined = SHA3-256(
+//     "oa.multikem.v1" || be16(suite_id) || u8(ss_count) || u8(has_psk ? 1 : 0) ||
+//     ss_concat || (psk32 if has_psk) || transcript_hash32
+//   )
+// IND-CCA2 security holds as long as any one constituent KEM (or the PSK)
+// remains unbroken, and all ciphertexts/public keys are bound via transcript_hash32.
+#load "x25519.coax";
+#load "ml_kem.coax";
+#load "hqc.coax";
+#authority;
+
+MULTI_KEM_DOMAIN :: "oa.multikem.v1";
+MULTI_KEM_SS_BYTES :: 32;
+MULTI_KEM_PSK_BYTES :: 32;
+MULTI_KEM_MAX_KEMS :: 4;
+
+// Canonical multi-KEM suite identifiers.
+MULTI_KEM_SUITE_MLKEM1024_FRODO1344 :: cast(u16) 0x0101;      // X25519 + ML-KEM-1024 + FrodoKEM-1344
+MULTI_KEM_SUITE_MLKEM1024_HQC256 :: cast(u16) 0x0102;         // X25519 + ML-KEM-1024 + HQC-256
+MULTI_KEM_SUITE_ORTHOGONAL_FULL :: cast(u16) 0x0103;          // X25519 + ML-KEM-1024 + FrodoKEM-1344 + HQC-256 + optional PSK
+MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK :: cast(u16) 0x0104;    // X25519 + HQC-256 + PSK (emergency lattice-deprecation fallback)
+
+// Shared cryptographic family bitmask (Coax / Psionic / OpenAgents).
+CRYPTO_FAMILY_CLASSICAL_ECC :: cast(u32) 1;
+CRYPTO_FAMILY_STRUCTURED_LATTICE :: cast(u32) 2;
+CRYPTO_FAMILY_UNSTRUCTURED_LATTICE :: cast(u32) 4;
+CRYPTO_FAMILY_CODE_BASED :: cast(u32) 8;
+CRYPTO_FAMILY_HASH_SYMMETRIC :: cast(u32) 16;
+CRYPTO_FAMILY_PQ_MASK :: CRYPTO_FAMILY_STRUCTURED_LATTICE | CRYPTO_FAMILY_UNSTRUCTURED_LATTICE | CRYPTO_FAMILY_CODE_BASED;
+
+// Admission policy verdicts (0 = admitted, non-zero = fail-closed refusal reason).
+MULTI_KEM_ADMIT_OK :: 0;
+MULTI_KEM_ERR_UNKNOWN_SUITE :: 1;
+MULTI_KEM_ERR_PSK_REQUIRED :: 2;
+MULTI_KEM_ERR_NO_SURVIVING_PQ :: 3;
+MULTI_KEM_ERR_NOT_ORTHOGONAL :: 4;
+
+// Concrete sizes for the built-in X25519 + ML-KEM-1024 + HQC-256 hybrid wrapper (suite 0x0102).
+MULTI_KEM_XMH_PK_BYTES :: X25519_BYTES + MLKEM1024_EK_BYTES + HQC256_EK_BYTES;     // 8837
+MULTI_KEM_XMH_SK_BYTES :: X25519_BYTES + MLKEM_SEED_BYTES + HQC256_DK_BYTES;       // 128
+MULTI_KEM_XMH_CT_BYTES :: X25519_BYTES + MLKEM1024_CT_BYTES + HQC256_CT_BYTES;     // 16021
+MULTI_KEM_XMH_RAND_BYTES :: X25519_BYTES + MLKEM_SYM_BYTES + HQC256_RAND_BYTES;    // 112
+
+multi_kem_absorb_const :: (sp: [] Sha3Sponge, data: [] const u8) #effects(all) {
+  for i: 0..<data.count {
+    sha3_absorb_byte(sp, data[i]);
+  }
+}
+
+// Base family bitmask declared by a suite (0 for unknown suite).
+multi_kem_suite_families :: (suite_id: u16) -> u32 #export_c #effects(all) {
+  if suite_id == MULTI_KEM_SUITE_MLKEM1024_FRODO1344 {
+    return CRYPTO_FAMILY_CLASSICAL_ECC | CRYPTO_FAMILY_STRUCTURED_LATTICE | CRYPTO_FAMILY_UNSTRUCTURED_LATTICE;
+  }
+  if suite_id == MULTI_KEM_SUITE_MLKEM1024_HQC256 {
+    return CRYPTO_FAMILY_CLASSICAL_ECC | CRYPTO_FAMILY_STRUCTURED_LATTICE | CRYPTO_FAMILY_CODE_BASED;
+  }
+  if suite_id == MULTI_KEM_SUITE_ORTHOGONAL_FULL {
+    return CRYPTO_FAMILY_CLASSICAL_ECC | CRYPTO_FAMILY_STRUCTURED_LATTICE | CRYPTO_FAMILY_UNSTRUCTURED_LATTICE | CRYPTO_FAMILY_CODE_BASED;
+  }
+  if suite_id == MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK {
+    return CRYPTO_FAMILY_CLASSICAL_ECC | CRYPTO_FAMILY_CODE_BASED | CRYPTO_FAMILY_HASH_SYMMETRIC;
+  }
+  return 0;
+}
+
+// Active family bitmask for a suite given whether a 32-byte PSK is actually mixed in.
+multi_kem_suite_effective_families :: (suite_id: u16, has_psk: bool) -> u32 #export_c #effects(all) {
+  base := multi_kem_suite_families(suite_id);
+  if base == 0 { return 0; }
+  if has_psk { return base | CRYPTO_FAMILY_HASH_SYMMETRIC; }
+  return base & (CRYPTO_FAMILY_HASH_SYMMETRIC ^ CB_MAX32);
+}
+
+// Fail-closed #authority suite admission policy:
+//   1. Unknown suite_id -> MULTI_KEM_ERR_UNKNOWN_SUITE (1).
+//   2. Missing PSK when require_psk is true OR when the suite mandates PSK
+//      (MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK) -> MULTI_KEM_ERR_PSK_REQUIRED (2).
+//   3. Let surviving = multi_kem_suite_effective_families(suite_id, has_psk) & ~banned_family_mask.
+//      At least 1 PQ family (STRUCTURED_LATTICE | UNSTRUCTURED_LATTICE | CODE_BASED)
+//      must survive, OR (when require_psk is true) HASH_SYMMETRIC must survive;
+//      otherwise -> MULTI_KEM_ERR_NO_SURVIVING_PQ (3).
+//   4. When require_orthogonal is true, at least 2 distinct families must survive
+//      ~banned_family_mask; otherwise -> MULTI_KEM_ERR_NOT_ORTHOGONAL (4).
+//   5. Otherwise -> MULTI_KEM_ADMIT_OK (0).
+multi_kem_suite_admit :: (suite_id: u16, require_orthogonal: bool, banned_family_mask: u32, require_psk: bool, has_psk: bool) -> int #export_c #effects(all) {
+  base := multi_kem_suite_families(suite_id);
+  if base == 0 { return MULTI_KEM_ERR_UNKNOWN_SUITE; }
+  if (require_psk || (base & CRYPTO_FAMILY_HASH_SYMMETRIC) != 0) && !has_psk {
+    return MULTI_KEM_ERR_PSK_REQUIRED;
+  }
+  surviving := multi_kem_suite_effective_families(suite_id, has_psk) & (banned_family_mask ^ CB_MAX32);
+  has_pq := (surviving & CRYPTO_FAMILY_PQ_MASK) != 0;
+  has_sym_psk := require_psk && ((surviving & CRYPTO_FAMILY_HASH_SYMMETRIC) != 0);
+  if !has_pq && !has_sym_psk {
+    return MULTI_KEM_ERR_NO_SURVIVING_PQ;
+  }
+  if require_orthogonal {
+    fam_count := (surviving & 1) + ((surviving >> 1) & 1) + ((surviving >> 2) & 1) +
+      ((surviving >> 3) & 1) + ((surviving >> 4) & 1);
+    if fam_count < 2 { return MULTI_KEM_ERR_NOT_ORTHOGONAL; }
+  }
+  return MULTI_KEM_ADMIT_OK;
+}
+
+// Transcript-binding multi-KEM + optional PSK combiner:
+// SHA3-256("oa.multikem.v1" || be16(suite_id) || u8(ss_count) || u8(has_psk ? 1 : 0) ||
+//          ss_concat || (psk32 if has_psk) || transcript_hash32) -> out_ss32.
+multi_kem_combine :: (suite_id: u16, ss_count: int, ss_concat: [] const u8, has_psk: bool, psk32: [] const u8, transcript_hash32: [] const u8, out_ss32: [] u8) -> bool #export_c #effects(all) {
+  if multi_kem_suite_families(suite_id) == 0 { return false; }
+  if ss_count < 1 || ss_count > MULTI_KEM_MAX_KEMS { return false; }
+  if ss_concat.count != ss_count * MULTI_KEM_SS_BYTES { return false; }
+  if has_psk && psk32.count != MULTI_KEM_PSK_BYTES { return false; }
+  if transcript_hash32.count != MULTI_KEM_SS_BYTES || out_ss32.count < MULTI_KEM_SS_BYTES { return false; }
+
+  sp: [1] Sha3Sponge;
+  hdr: [4] u8;
+  defer {
+    sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local combiner sponge)
+    secure_zero(hdr[..]); #assert crypto_zeroed(hdr[..]); // mutant: equivalent (erases dead stack-local header)
+  }
+  hdr[0] = cast,trunc(u8) (suite_id >> 8);
+  hdr[1] = cast,trunc(u8) suite_id;
+  hdr[2] = cast,trunc(u8) ss_count;
+  hdr[3] = ifx has_psk then cast(u8) 1 else cast(u8) 0;
+
+  _ = sha3_256_init(sp[..]);
+  _ = sha3_absorb_str(sp[..], MULTI_KEM_DOMAIN);
+  _ = sha3_absorb(sp[..], hdr[..]);
+  multi_kem_absorb_const(sp[..], ss_concat);
+  if has_psk { multi_kem_absorb_const(sp[..], psk32); }
+  multi_kem_absorb_const(sp[..], transcript_hash32);
+  return sha3_final(sp[..], out_ss32[0..<MULTI_KEM_SS_BYTES]);
+}
+
+// Compute transcript_hash32 = SHA3-256(ct || pk).
+multi_kem_transcript_hash :: (ct: [] const u8, pk: [] const u8, out_hash32: [] u8) -> bool #export_c #effects(all) {
+  if out_hash32.count < MULTI_KEM_SS_BYTES { return false; }
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local transcript sponge)
+  _ = sha3_256_init(sp[..]);
+  multi_kem_absorb_const(sp[..], ct);
+  multi_kem_absorb_const(sp[..], pk);
+  return sha3_final(sp[..], out_hash32);
+}
+
+// --- High-level hybrid KEM: X25519 + ML-KEM-1024 + HQC-256 + optional PSK (suite 0x0102) ---
+
+// KeyGen: seed128 (x25519_sk32 || mlkem1024_seed64 || hqc256_seed32) -> pk (8837 B), sk (128 B).
+multi_kem_x25519_mlkem1024_hqc256_keygen :: (seed128: [] const u8, pk: [] u8, sk: [] u8) -> bool #export_c #effects(all) {
+  if seed128.count != MULTI_KEM_XMH_SK_BYTES || pk.count < MULTI_KEM_XMH_PK_BYTES || sk.count < MULTI_KEM_XMH_SK_BYTES {
+    return false;
+  }
+  x_sk: [X25519_BYTES] u8;
+  m_seed: [MLKEM_SEED_BYTES] u8;
+  m_dk: [MLKEM1024_DK_BYTES] u8;
+  defer {
+    secure_zero(x_sk[..]);   #assert crypto_zeroed(x_sk[..]);   // mutant: equivalent (erases dead stack-local X25519 sk)
+    secure_zero(m_seed[..]); #assert crypto_zeroed(m_seed[..]); // mutant: equivalent (erases dead stack-local ML-KEM seed)
+    secure_zero(m_dk[..]);   #assert crypto_zeroed(m_dk[..]);   // mutant: equivalent (erases dead stack-local ML-KEM dk)
+  }
+  for i: 0..<X25519_BYTES { x_sk[i] = seed128[i]; }
+  for i: 0..<MLKEM_SEED_BYTES { m_seed[i] = seed128[X25519_BYTES + i]; }
+
+  _ = x25519_public_from_secret(x_sk[..], pk);
+  _ = mlkem1024_keygen_internal(m_seed[..], pk[X25519_BYTES ..< pk.count], m_dk[..]);
+  _ = hqc256_keygen_internal(
+    seed128[X25519_BYTES + MLKEM_SEED_BYTES ..< MULTI_KEM_XMH_SK_BYTES],
+    pk[X25519_BYTES + MLKEM1024_EK_BYTES ..< pk.count],
+    sk[X25519_BYTES + MLKEM_SEED_BYTES ..< sk.count]
+  );
+  for i: 0..<MULTI_KEM_XMH_SK_BYTES { sk[i] = seed128[i]; }
+  return true;
+}
+
+// Encaps: pk (8837 B), rand112 (x_eph32 || mlkem_m32 || hqc_rand48), optional psk32 -> ct (16021 B), ss32.
+multi_kem_x25519_mlkem1024_hqc256_encaps :: (pk: [] const u8, rand112: [] const u8, has_psk: bool, psk32: [] const u8, ct: [] u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  if pk.count != MULTI_KEM_XMH_PK_BYTES || rand112.count != MULTI_KEM_XMH_RAND_BYTES { return false; }
+  if ct.count < MULTI_KEM_XMH_CT_BYTES || ss32.count < MULTI_KEM_SS_BYTES { return false; }
+  if has_psk && psk32.count != MULTI_KEM_PSK_BYTES { return false; }
+
+  x_eph: [X25519_BYTES] u8;
+  x_pk: [X25519_BYTES] u8;
+  m_ek: [MLKEM1024_EK_BYTES] u8;
+  m_rand: [MLKEM_SYM_BYTES] u8;
+  ss_all: [96] u8;
+  thash: [32] u8;
+  defer {
+    secure_zero(x_eph[..]);  #assert crypto_zeroed(x_eph[..]);  // mutant: equivalent (erases dead stack-local X25519 ephemeral)
+    secure_zero(m_rand[..]); #assert crypto_zeroed(m_rand[..]); // mutant: equivalent (erases dead stack-local ML-KEM randomness)
+    secure_zero(ss_all[..]); #assert crypto_zeroed(ss_all[..]); // mutant: equivalent (erases dead stack-local constituent secrets)
+    secure_zero(thash[..]);  #assert crypto_zeroed(thash[..]);  // mutant: equivalent (erases dead stack-local transcript hash)
+  }
+  for i: 0..<X25519_BYTES {
+    x_eph[i] = rand112[i];
+    x_pk[i] = pk[i];
+  }
+  for i: 0..<MLKEM1024_EK_BYTES { m_ek[i] = pk[X25519_BYTES + i]; }
+  for i: 0..<MLKEM_SYM_BYTES { m_rand[i] = rand112[X25519_BYTES + i]; }
+
+  // X25519 ECDH (rejects low-order peer points)
+  _ = x25519_public_from_secret(x_eph[..], ct);
+  if !x25519_ecdh(x_eph[..], x_pk[..], ss_all[..]) { return false; }
+
+  // ML-KEM-1024 (rejects non-canonical encapsulation key)
+  if !mlkem1024_encaps_internal(m_ek[..], m_rand[..], ct[X25519_BYTES ..< ct.count], ss_all[32..<ss_all.count]) {
+    return false;
+  }
+
+  // HQC-256
+  _ = hqc256_encaps_internal(
+    pk[X25519_BYTES + MLKEM1024_EK_BYTES ..< MULTI_KEM_XMH_PK_BYTES],
+    rand112[X25519_BYTES + MLKEM_SYM_BYTES ..< MULTI_KEM_XMH_RAND_BYTES],
+    ct[X25519_BYTES + MLKEM1024_CT_BYTES ..< ct.count],
+    ss_all[64..<ss_all.count]
+  );
+
+  _ = multi_kem_transcript_hash(ct[0..<MULTI_KEM_XMH_CT_BYTES], pk, thash[..]);
+  return multi_kem_combine(MULTI_KEM_SUITE_MLKEM1024_HQC256, 3, ss_all[..], has_psk, psk32, thash[..], ss32);
+}
+
+// Decaps: sk (128 B), ct (16021 B), optional psk32 -> ss32.
+multi_kem_x25519_mlkem1024_hqc256_decaps :: (sk: [] const u8, ct: [] const u8, has_psk: bool, psk32: [] const u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  if sk.count != MULTI_KEM_XMH_SK_BYTES || ct.count != MULTI_KEM_XMH_CT_BYTES || ss32.count < MULTI_KEM_SS_BYTES {
+    return false;
+  }
+  if has_psk && psk32.count != MULTI_KEM_PSK_BYTES { return false; }
+
+  pk: [MULTI_KEM_XMH_PK_BYTES] u8;
+  x_sk: [X25519_BYTES] u8;
+  x_ct: [X25519_BYTES] u8;
+  m_seed: [MLKEM_SEED_BYTES] u8;
+  m_dk: [MLKEM1024_DK_BYTES] u8;
+  m_ct: [MLKEM1024_CT_BYTES] u8;
+  ss_all: [96] u8;
+  thash: [32] u8;
+  defer {
+    secure_zero(x_sk[..]);   #assert crypto_zeroed(x_sk[..]);   // mutant: equivalent (erases dead stack-local X25519 sk)
+    secure_zero(m_seed[..]); #assert crypto_zeroed(m_seed[..]); // mutant: equivalent (erases dead stack-local ML-KEM seed)
+    secure_zero(m_dk[..]);   #assert crypto_zeroed(m_dk[..]);   // mutant: equivalent (erases dead stack-local ML-KEM dk)
+    secure_zero(ss_all[..]); #assert crypto_zeroed(ss_all[..]); // mutant: equivalent (erases dead stack-local constituent secrets)
+    secure_zero(thash[..]);  #assert crypto_zeroed(thash[..]);  // mutant: equivalent (erases dead stack-local transcript hash)
+  }
+  for i: 0..<X25519_BYTES {
+    x_sk[i] = sk[i];
+    x_ct[i] = ct[i];
+  }
+  for i: 0..<MLKEM_SEED_BYTES { m_seed[i] = sk[X25519_BYTES + i]; }
+  for i: 0..<MLKEM1024_CT_BYTES { m_ct[i] = ct[X25519_BYTES + i]; }
+
+  // Re-derive pk (for transcript binding) and decapsulate each constituent KEM.
+  _ = x25519_public_from_secret(x_sk[..], pk[..]);
+  if !x25519_ecdh(x_sk[..], x_ct[..], ss_all[..]) { return false; }
+
+  _ = mlkem1024_keygen_internal(m_seed[..], pk[X25519_BYTES ..< pk.count], m_dk[..]);
+  _ = mlkem1024_decaps_internal(m_dk[..], m_ct[..], ss_all[32..<ss_all.count]);
+
+  hqc_dk_tmp: [HQC256_DK_BYTES] u8;
+  defer { secure_zero(hqc_dk_tmp[..]); #assert crypto_zeroed(hqc_dk_tmp[..]); } // mutant: equivalent (erases dead stack-local hqc dk copy)
+  hqc_seed := sk[X25519_BYTES + MLKEM_SEED_BYTES ..< MULTI_KEM_XMH_SK_BYTES];
+  _ = hqc256_keygen_internal(hqc_seed, pk[X25519_BYTES + MLKEM1024_EK_BYTES ..< pk.count], hqc_dk_tmp[..]);
+  _ = hqc256_decaps(hqc_seed, ct[X25519_BYTES + MLKEM1024_CT_BYTES ..< MULTI_KEM_XMH_CT_BYTES], ss_all[64..<ss_all.count]);
+
+  _ = multi_kem_transcript_hash(ct, pk[..], thash[..]);
+  return multi_kem_combine(MULTI_KEM_SUITE_MLKEM1024_HQC256, 3, ss_all[..], has_psk, psk32, thash[..], ss32);
+}
+
+// --- #authority Tests ---
+
+#test "multi-KEM suite families and fail-closed admission policy" {
+  // Exact family bitmasks for all 4 suites + unknown refusal
+  #assert multi_kem_suite_families(MULTI_KEM_SUITE_MLKEM1024_FRODO1344) == 7;
+  #assert multi_kem_suite_families(MULTI_KEM_SUITE_MLKEM1024_HQC256) == 11;
+  #assert multi_kem_suite_families(MULTI_KEM_SUITE_ORTHOGONAL_FULL) == 15;
+  #assert multi_kem_suite_families(MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK) == 25;
+  #assert multi_kem_suite_families(0x0000) == 0 && multi_kem_suite_families(0x0105) == 0;
+
+  // Effective families add or strip HASH_SYMMETRIC based on has_psk
+  #assert multi_kem_suite_effective_families(0x9999, true) == 0;
+  #assert multi_kem_suite_effective_families(MULTI_KEM_SUITE_MLKEM1024_HQC256, false) == 11;
+  #assert multi_kem_suite_effective_families(MULTI_KEM_SUITE_MLKEM1024_HQC256, true) == 27;
+  #assert multi_kem_suite_effective_families(MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK, false) == 9;
+  #assert multi_kem_suite_effective_families(MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK, true) == 25;
+
+  // Unknown suite refuses
+  #assert multi_kem_suite_admit(0x0199, false, 0, false, false) == MULTI_KEM_ERR_UNKNOWN_SUITE;
+
+  // PSK enforcement: policy require_psk OR mandatory-PSK suite 0x0104
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_MLKEM1024_HQC256, false, 0, true, false) == MULTI_KEM_ERR_PSK_REQUIRED;
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK, false, 0, false, false) == MULTI_KEM_ERR_PSK_REQUIRED;
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK, true, 0, false, true) == MULTI_KEM_ADMIT_OK;
+
+  // Lattice-apocalypse ban (structured + unstructured lattices banned = 6):
+  all_lattices := CRYPTO_FAMILY_STRUCTURED_LATTICE | CRYPTO_FAMILY_UNSTRUCTURED_LATTICE;
+  // Lattice-only suite 0x0101 loses all PQ families -> refused!
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_MLKEM1024_FRODO1344, false, all_lattices, false, false) == MULTI_KEM_ERR_NO_SURVIVING_PQ;
+  // Code-based hybrid 0x0102 retains ECC + CODE -> admitted even with require_orthogonal!
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_MLKEM1024_HQC256, true, all_lattices, false, false) == MULTI_KEM_ADMIT_OK;
+  // Full orthogonal 0x0103 retains ECC + CODE -> admitted!
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_ORTHOGONAL_FULL, true, all_lattices, false, false) == MULTI_KEM_ADMIT_OK;
+  // Emergency non-lattice suite 0x0104 retains ECC + CODE + PSK -> admitted!
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK, true, all_lattices, true, true) == MULTI_KEM_ADMIT_OK;
+
+  // If ECC + all lattices are banned (7), only CODE survives in 0x0102 without PSK -> single family fails require_orthogonal, passes without it
+  ban_ecc_lat := CRYPTO_FAMILY_CLASSICAL_ECC | all_lattices;
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_MLKEM1024_HQC256, false, ban_ecc_lat, false, false) == MULTI_KEM_ADMIT_OK;
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_MLKEM1024_HQC256, true, ban_ecc_lat, false, false) == MULTI_KEM_ERR_NOT_ORTHOGONAL;
+  // Adding a PSK restores 2 surviving families (CODE + HASH_SYMMETRIC) -> passes require_orthogonal!
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_MLKEM1024_HQC256, true, ban_ecc_lat, false, true) == MULTI_KEM_ADMIT_OK;
+
+  // Exercise bits 1 (structured lattice) and 2 (unstructured lattice) as decisive orthogonal families
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_MLKEM1024_FRODO1344, true, CRYPTO_FAMILY_CLASSICAL_ECC, false, false) == MULTI_KEM_ADMIT_OK;
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_MLKEM1024_FRODO1344, true, CRYPTO_FAMILY_CLASSICAL_ECC | CRYPTO_FAMILY_UNSTRUCTURED_LATTICE, false, false) == MULTI_KEM_ERR_NOT_ORTHOGONAL;
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_MLKEM1024_FRODO1344, true, CRYPTO_FAMILY_CLASSICAL_ECC | CRYPTO_FAMILY_STRUCTURED_LATTICE, false, false) == MULTI_KEM_ERR_NOT_ORTHOGONAL;
+
+  // If ALL PQ families are banned (14):
+  // - Without require_psk, refused even if has_psk is true (no surviving PQ family)
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_ORTHOGONAL_FULL, false, CRYPTO_FAMILY_PQ_MASK, false, true) == MULTI_KEM_ERR_NO_SURVIVING_PQ;
+  // - With require_psk && has_psk (and HASH_SYMMETRIC unbanned), symmetric PSK survives!
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_ORTHOGONAL_FULL, true, CRYPTO_FAMILY_PQ_MASK, true, true) == MULTI_KEM_ADMIT_OK;
+  // - If HASH_SYMMETRIC is ALSO banned alongside all PQ -> refused!
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_ORTHOGONAL_FULL, false, CRYPTO_FAMILY_PQ_MASK | CRYPTO_FAMILY_HASH_SYMMETRIC, true, true) == MULTI_KEM_ERR_NO_SURVIVING_PQ;
+  // - If ECC is also banned so only HASH_SYMMETRIC survives -> fails require_orthogonal, passes without it
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_ORTHOGONAL_FULL, true, CRYPTO_FAMILY_CLASSICAL_ECC | CRYPTO_FAMILY_PQ_MASK, true, true) == MULTI_KEM_ERR_NOT_ORTHOGONAL;
+  #assert multi_kem_suite_admit(MULTI_KEM_SUITE_ORTHOGONAL_FULL, false, CRYPTO_FAMILY_CLASSICAL_ECC | CRYPTO_FAMILY_PQ_MASK, true, true) == MULTI_KEM_ADMIT_OK;
+}
+
+#test "multi_kem_combine exact SHA3-256 wire layout, domain separation and boundary refusals" {
+  ss128: [128] u8; psk: [32] u8; thash: [32] u8;
+  out1: [32] u8; out2: [32] u8; want: [32] u8;
+  for i: 0..<128 { ss128[i] = cast,trunc(u8) (i + 1); }
+  for i: 0..<32 { psk[i] = cast,trunc(u8) (0xa0 + i); thash[i] = cast,trunc(u8) (0x40 + i); }
+
+  // Direct byte-for-byte comparison against sha3_256_bytes (without PSK, ss_count = 2)
+  raw_no_psk: [114] u8; // 14 (domain) + 2 (suite) + 1 (count) + 1 (has_psk) + 64 (ss) + 32 (thash)
+  dom := MULTI_KEM_DOMAIN;
+  for i: 0..<14 { raw_no_psk[i] = dom[i]; }
+  raw_no_psk[14] = 0x01; raw_no_psk[15] = 0x02; raw_no_psk[16] = 2; raw_no_psk[17] = 0;
+  for i: 0..<64 { raw_no_psk[18 + i] = ss128[i]; }
+  for i: 0..<32 { raw_no_psk[82 + i] = thash[i]; }
+  #assert sha3_256_bytes(raw_no_psk[..], want[..]);
+  #assert multi_kem_combine(MULTI_KEM_SUITE_MLKEM1024_HQC256, 2, ss128[0..<64], false, psk[0..<0], thash[..], out1[..]);
+  #assert cb_ct_equal(out1[..], want[..]) == CB_MAX64;
+
+  // Direct byte-for-byte comparison WITH PSK (ss_count = 4)
+  raw_psk: [210] u8; // 14 + 4 + 128 + 32 + 32
+  for i: 0..<14 { raw_psk[i] = dom[i]; }
+  raw_psk[14] = 0x01; raw_psk[15] = 0x03; raw_psk[16] = 4; raw_psk[17] = 1;
+  for i: 0..<128 { raw_psk[18 + i] = ss128[i]; }
+  for i: 0..<32 { raw_psk[146 + i] = psk[i]; raw_psk[178 + i] = thash[i]; }
+  #assert sha3_256_bytes(raw_psk[..], want[..]);
+  #assert multi_kem_combine(MULTI_KEM_SUITE_ORTHOGONAL_FULL, 4, ss128[..], true, psk[..], thash[..], out2[..]);
+  #assert cb_ct_equal(out2[..], want[..]) == CB_MAX64;
+
+  // Domain separation: changing suite_id changes output
+  out_other: [32] u8;
+  #assert multi_kem_combine(MULTI_KEM_SUITE_MLKEM1024_FRODO1344, 2, ss128[0..<64], false, psk[0..<0], thash[..], out_other[..]);
+  #assert cb_ct_equal(out1[..], out_other[..]) == 0;
+
+  // Single-secret count = 1 allowed; 0 and 5 (with matching 160-byte slice) refused; mismatched lengths refused
+  ss160: [160] u8;
+  #assert multi_kem_combine(MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK, 1, ss128[0..<32], true, psk[..], thash[..], out1[..]);
+  #assert !multi_kem_combine(0x0000, 1, ss128[0..<32], false, psk[0..<0], thash[..], out1[..]);
+  #assert !multi_kem_combine(MULTI_KEM_SUITE_MLKEM1024_HQC256, 0, ss128[0..<0], false, psk[0..<0], thash[..], out1[..]);
+  #assert !multi_kem_combine(MULTI_KEM_SUITE_MLKEM1024_HQC256, 5, ss160[..], false, psk[0..<0], thash[..], out1[..]);
+  #assert !multi_kem_combine(MULTI_KEM_SUITE_MLKEM1024_HQC256, 2, ss128[0..<63], false, psk[0..<0], thash[..], out1[..]);
+  #assert !multi_kem_combine(MULTI_KEM_SUITE_MLKEM1024_HQC256, 2, ss128[0..<64], true, psk[0..<31], thash[..], out1[..]);
+  #assert !multi_kem_combine(MULTI_KEM_SUITE_MLKEM1024_HQC256, 2, ss128[0..<64], false, psk[0..<0], thash[0..<31], out1[..]);
+  #assert !multi_kem_combine(MULTI_KEM_SUITE_MLKEM1024_HQC256, 2, ss128[0..<64], false, psk[0..<0], thash[..], out1[0..<31]);
+
+  // Direct transcript hash verification against sha3_256_bytes(ct || pk) + short output refusal
+  cat64: [64] u8;
+  for i: 0..<32 { cat64[i] = psk[i]; cat64[32 + i] = thash[i]; }
+  #assert sha3_256_bytes(cat64[..], want[..]);
+  #assert multi_kem_transcript_hash(psk[..], thash[..], out1[..]);
+  #assert cb_ct_equal(out1[..], want[..]) == CB_MAX64;
+  #assert !multi_kem_transcript_hash(psk[..], thash[..], out1[0..<31]);
+}
+
+#test "X25519 + ML-KEM-1024 + HQC-256 + optional PSK end-to-end round-trip, tamper checks and refusals" #steps 4000000000 {
+  seed: [MULTI_KEM_XMH_SK_BYTES] u8;
+  rand: [MULTI_KEM_XMH_RAND_BYTES] u8;
+  psk: [32] u8;
+  pk: [MULTI_KEM_XMH_PK_BYTES] u8;
+  sk: [MULTI_KEM_XMH_SK_BYTES] u8;
+  ct: [MULTI_KEM_XMH_CT_BYTES] u8;
+  ss_e: [32] u8; ss_d: [32] u8; ss_psk_e: [32] u8; ss_psk_d: [32] u8;
+
+  for i: 0..<MULTI_KEM_XMH_SK_BYTES { seed[i] = cast,trunc(u8) (i * 13 + 0x58); }
+  for i: 0..<MULTI_KEM_XMH_RAND_BYTES { rand[i] = cast,trunc(u8) (i * 29 + 0x48); }
+  for i: 0..<32 { psk[i] = cast,trunc(u8) (i * 41 + 19); }
+
+  #assert multi_kem_x25519_mlkem1024_hqc256_keygen(seed[..], pk[..], sk[..]);
+  #assert cb_ct_equal(sk[..], seed[..]) == CB_MAX64;
+  // Direct X25519 pk check ensures seed[0] (above clamp bits) is used
+  x_pk_ref: [32] u8;
+  #assert x25519_public_from_secret(seed[0..<32], x_pk_ref[..]);
+  #assert cb_ct_equal(pk[0..<32], x_pk_ref[..]) == CB_MAX64;
+
+  // Round-trip WITHOUT PSK + constituent randomness sensitivity (X25519 eph & ML-KEM rand)
+  #assert multi_kem_x25519_mlkem1024_hqc256_encaps(pk[..], rand[..], false, psk[0..<0], ct[..], ss_e[..]);
+  #assert multi_kem_x25519_mlkem1024_hqc256_decaps(sk[..], ct[..], false, psk[0..<0], ss_d[..]);
+  #assert cb_ct_equal(ss_e[..], ss_d[..]) == CB_MAX64;
+
+  x_ct_ref: [32] u8;
+  #assert x25519_public_from_secret(rand[0..<32], x_ct_ref[..]);
+  #assert cb_ct_equal(ct[0..<32], x_ct_ref[..]) == CB_MAX64;
+  ml_ct_ref: [MLKEM1024_CT_BYTES] u8; ml_ss_ref: [32] u8;
+  #assert mlkem1024_encaps_internal(pk[X25519_BYTES ..< X25519_BYTES + MLKEM1024_EK_BYTES], rand[X25519_BYTES ..< X25519_BYTES + MLKEM_SYM_BYTES], ml_ct_ref[..], ml_ss_ref[..]);
+  #assert cb_ct_equal(ct[X25519_BYTES ..< X25519_BYTES + MLKEM1024_CT_BYTES], ml_ct_ref[..]) == CB_MAX64;
+
+  // Round-trip WITH PSK yields distinct shared secret
+  #assert multi_kem_x25519_mlkem1024_hqc256_encaps(pk[..], rand[..], true, psk[..], ct[..], ss_psk_e[..]);
+  #assert multi_kem_x25519_mlkem1024_hqc256_decaps(sk[..], ct[..], true, psk[..], ss_psk_d[..]);
+  #assert cb_ct_equal(ss_psk_e[..], ss_psk_d[..]) == CB_MAX64;
+  #assert cb_ct_equal(ss_psk_e[..], ss_e[..]) == 0;
+
+  // Tampering ANY constituent ciphertext (X25519, ML-KEM-1024, or HQC-256) changes decapsulated secret
+  bad_ct := ct;
+  bad_ct[5] ^= 0x10; // tamper X25519 ct
+  #assert multi_kem_x25519_mlkem1024_hqc256_decaps(sk[..], bad_ct[..], true, psk[..], ss_d[..]);
+  #assert cb_ct_equal(ss_d[..], ss_psk_e[..]) == 0;
+
+  bad_ct = ct;
+  bad_ct[X25519_BYTES + 10] ^= 0x80; // tamper ML-KEM-1024 ct
+  #assert multi_kem_x25519_mlkem1024_hqc256_decaps(sk[..], bad_ct[..], true, psk[..], ss_d[..]);
+  #assert cb_ct_equal(ss_d[..], ss_psk_e[..]) == 0;
+
+  bad_ct = ct;
+  bad_ct[MULTI_KEM_XMH_CT_BYTES - 5] ^= 0x01; // tamper HQC-256 ct
+  #assert multi_kem_x25519_mlkem1024_hqc256_decaps(sk[..], bad_ct[..], true, psk[..], ss_d[..]);
+  #assert cb_ct_equal(ss_d[..], ss_psk_e[..]) == 0;
+
+  // Low-order X25519 public key / ciphertext refuses cleanly
+  bad_pk := pk;
+  for i: 0..<32 { bad_pk[i] = 0; }
+  #assert !multi_kem_x25519_mlkem1024_hqc256_encaps(bad_pk[..], rand[..], false, psk[0..<0], ct[..], ss_e[..]);
+  bad_ct = ct;
+  for i: 0..<32 { bad_ct[i] = 0; }
+  #assert !multi_kem_x25519_mlkem1024_hqc256_decaps(sk[..], bad_ct[..], false, psk[0..<0], ss_d[..]);
+
+  // Non-canonical ML-KEM-1024 ek inside pk refuses encaps
+  bad_pk = pk;
+  bad_pk[X25519_BYTES] = 0x01;
+  bad_pk[X25519_BYTES + 1] = 0x0d;
+  #assert !multi_kem_x25519_mlkem1024_hqc256_encaps(bad_pk[..], rand[..], false, psk[0..<0], ct[..], ss_e[..]);
+
+  // Boundary length refusals
+  #assert !multi_kem_x25519_mlkem1024_hqc256_keygen(seed[0..<MULTI_KEM_XMH_SK_BYTES - 1], pk[..], sk[..]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_keygen(seed[..], pk[0..<MULTI_KEM_XMH_PK_BYTES - 1], sk[..]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_keygen(seed[..], pk[..], sk[0..<MULTI_KEM_XMH_SK_BYTES - 1]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_encaps(pk[0..<MULTI_KEM_XMH_PK_BYTES - 1], rand[..], false, psk[0..<0], ct[..], ss_e[..]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_encaps(pk[..], rand[0..<MULTI_KEM_XMH_RAND_BYTES - 1], false, psk[0..<0], ct[..], ss_e[..]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_encaps(pk[..], rand[..], false, psk[0..<0], ct[0..<MULTI_KEM_XMH_CT_BYTES - 1], ss_e[..]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_encaps(pk[..], rand[..], false, psk[0..<0], ct[..], ss_e[0..<31]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_encaps(pk[..], rand[..], true, psk[0..<31], ct[..], ss_e[..]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_decaps(sk[0..<MULTI_KEM_XMH_SK_BYTES - 1], ct[..], false, psk[0..<0], ss_d[..]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_decaps(sk[..], ct[0..<MULTI_KEM_XMH_CT_BYTES - 1], false, psk[0..<0], ss_d[..]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_decaps(sk[..], ct[..], false, psk[0..<0], ss_d[0..<31]);
+  #assert !multi_kem_x25519_mlkem1024_hqc256_decaps(sk[..], ct[..], true, psk[0..<31], ss_d[..]);
+}
