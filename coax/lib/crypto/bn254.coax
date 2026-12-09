@@ -1,0 +1,950 @@
+// #authority BN254 (alt_bn128 / EIP-196 / EIP-197) pairing-friendly curve over 254-bit prime field.
+// Implements:
+//   - 4x64 CIOS Montgomery Fp, Fp2 (u^2 + 1), Fp6 (v^3 - (9+u)), Fp12 (w^2 - v)
+//   - G1 (y^2 = x^3 + 3) & G2 (y^2 = x^3 + 3/(9+u)) Jacobian arithmetic + G2 r-subgroup check
+//   - Optimal Ate pairing (6x+2 signed NAF Miller loop + sparse 034 line mul + Frobenius + canonical final exp)
+//   - EIP-196 / EIP-197 C-ABI exports: bn254_g1_add, bn254_g1_mul, bn254_g2_mul, bn254_pairing_check
+#load "./cbor.coax";
+#authority;
+
+BnFp :: struct { l: [4] u64; }
+BnFp2 :: struct { c0: BnFp; c1: BnFp; }
+BnFp6 :: struct { c0: BnFp2; c1: BnFp2; c2: BnFp2; }
+BnFp12 :: struct { c0: BnFp6; c1: BnFp6; }
+
+BnG1 :: struct { x: BnFp; y: BnFp; z: BnFp; }
+BnG2 :: struct { x: BnFp2; y: BnFp2; z: BnFp2; }
+BnG1Aff :: struct { x: BnFp; y: BnFp; inf: bool; }
+BnG2Aff :: struct { x: BnFp2; y: BnFp2; inf: bool; }
+
+// BN254 prime p = 21888242871839275222246405745257275088696311157297823662689037894645226208583
+BN_P :: BnFp.{ l = [4] u64.[0x3c208c16d87cfd47, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029] };
+// p - 2 (for Fermat inversion)
+BN_PM2 :: BnFp.{ l = [4] u64.[0x3c208c16d87cfd45, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029] };
+// Curve scalar order r
+BN_R :: BnFp.{ l = [4] u64.[0x43e1f593f0000001, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029] };
+// Montgomery constants for R = 2^256 mod p
+BN_N0 :: cast(u64) 0x87d20782e4866389;
+BN_ONE_M :: BnFp.{ l = [4] u64.[0xd35d438dc58f0d9d, 0x0a78eb28f5c70b3d, 0x666ea36f7879462c, 0x0e0a77c19a07df2f] };
+BN_R2 :: BnFp.{ l = [4] u64.[0xf32cfc5b538afa89, 0xb5e71911d44501fb, 0x47ab1eff0a417ff6, 0x06d89f71cab8351f] };
+// G2 curve constant b' = 3 / (9 + u) in Montgomery form
+BN_B2_M :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0x3bf938e377b802a8, 0x020b1b273633535d, 0x26b7edf049755260, 0x2514c6324384a86d] },
+  c1 = BnFp.{ l = [4] u64.[0x38e7ecccd1dcff67, 0x65f0b37d93ce0d3e, 0xd749d0dd22ac00aa, 0x0141b9ce4a688d4d] }
+};
+// BN254 parameter x = 4965661367192848881
+BN_X :: cast(u64) 0x44e992b44a6909f1;
+
+// Signed NAF of 6*x + 2 (66 digits, MSB -> LSB; skip leading 1 in Miller loop)
+BN_ATE_NAF :: [66] s8.[
+  1, 0, -1, 0, 1, 0, 0, 0, -1, 0, -1, 0, 0, 0, -1, 0, 1, 0, -1, 0, 0, -1,
+  0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1, 0, 0, -1, 0, 0, 0, 0, -1, 0, 1, 0, 0,
+  0, -1, 0, -1, 0, 0, 1, 0, 0, 0, -1, 0, 0, -1, 0, 1, 0, 1, 0, 0, 0
+];
+
+// Frobenius constants xi^(j*(p^k - 1)/6) in Montgomery form
+BN_G1_1 :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0xaf9ba69633144907, 0xca6b1d7387afb78a, 0x11bded5ef08a2087, 0x02f34d751a1f3a7c] },
+  c1 = BnFp.{ l = [4] u64.[0xa222ae234c492d72, 0xd00f02a4565de15b, 0xdc2ff3a253dfc926, 0x10a75716b3899551] }
+};
+BN_G1_2 :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0xb5773b104563ab30, 0x347f91c8a9aa6454, 0x7a007127242e0991, 0x1956bcd8118214ec] },
+  c1 = BnFp.{ l = [4] u64.[0x6e849f1ea0aa4757, 0xaa1c7b6d89f89141, 0xb6e713cdfae0ca3a, 0x26694fbb4e82ebc3] }
+};
+BN_G1_3 :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0xe4bbdd0c2936b629, 0xbb30f162e133bacb, 0x31a9d1b6f9645366, 0x253570bea500f8dd] },
+  c1 = BnFp.{ l = [4] u64.[0xa1d77ce45ffe77c7, 0x07affd117826d1db, 0x6d16bd27bb7edc6b, 0x2c87200285defecc] }
+};
+BN_G1_4 :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0x7361d77f843abe92, 0xa5bb2bd3273411fb, 0x9c941f314b3e2399, 0x15df9cddbb9fd3ec] },
+  c1 = BnFp.{ l = [4] u64.[0x5dddfd154bd8c949, 0x62cb29a5a4445b60, 0x37bc870a0c7dd2b9, 0x24830a9d3171f0fd] }
+};
+BN_G1_5 :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0xc970692f41690fe7, 0xe240342127694b0b, 0x32bee66b83c459e8, 0x12aabced0ab08841] },
+  c1 = BnFp.{ l = [4] u64.[0x0d485d2340aebfa9, 0x05193418ab2fcc57, 0xd3b0a40b8a4910f5, 0x2f21ebb535d2925a] }
+};
+
+// Frobenius p^2 constants are purely real (c1 == 0)
+BN_G2_1 :: BnFp.{ l = [4] u64.[0xca8d800500fa1bf2, 0xf0c5d61468b39769, 0x0e201271ad0d4418, 0x04290f65bad856e6] };
+BN_G2_2 :: BnFp.{ l = [4] u64.[0x3350c88e13e80b9c, 0x7dce557cdb5e56b9, 0x6001b4b8b615564a, 0x2682e617020217e0] };
+BN_G2_3 :: BnFp.{ l = [4] u64.[0x68c3488912edefaa, 0x8d087f6872aabf4f, 0x51e1a24709081231, 0x2259d6b14729c0fa] };
+BN_G2_4 :: BnFp.{ l = [4] u64.[0x71930c11d782e155, 0xa6bb947cffbe3323, 0xaa303344d4741444, 0x2c3b3f0d26594943] };
+BN_G2_5 :: BnFp.{ l = [4] u64.[0x08cfc388c494f1ab, 0x19b315148d1373d4, 0x584e90fdcb6c0213, 0x09e1685bdf2f8849] };
+
+BN_G3_1 :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0x365316184e46d97d, 0x0af7129ed4c96d9f, 0x659da72fca1009b5, 0x08116d8983a20d23] },
+  c1 = BnFp.{ l = [4] u64.[0xb1df4af7c39c1939, 0x3d9f02878a73bf7f, 0x9b2220928caf0ae0, 0x26684515eff054a6] }
+};
+BN_G3_2 :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0xc9af22f716ad6bad, 0xb311782a4aa662b2, 0x19eeaf64e248c7f4, 0x20273e77e3439f82] },
+  c1 = BnFp.{ l = [4] u64.[0xacc02860f7ce93ac, 0x3933d5817ba76b4c, 0x69e6188b446c8467, 0x0a46036d4417cc55] }
+};
+BN_G3_3 :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0x5764af0aaf46471e, 0xdc50792e873e0fc1, 0x86a673ff881d04f6, 0x0b2eddb43c30a74c] },
+  c1 = BnFp.{ l = [4] u64.[0x9a490f32787e8580, 0x8fd16d7ff04af8b1, 0x4b39888ec6027bf2, 0x03dd2e705b52a15d] }
+};
+BN_G3_4 :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0x448a93a57b6762df, 0xbfd62df528fdeadf, 0xd858f5d00e9bd47a, 0x06b03d4d3476ec58] },
+  c1 = BnFp.{ l = [4] u64.[0x2b19daf4bcc936d1, 0xa1a54e7a56f4299f, 0xb533eee05adeaef1, 0x170c812b84dda0b2] }
+};
+BN_G3_5 :: BnFp2.{
+  c0 = BnFp.{ l = [4] u64.[0xe0bc4b2275cf559f, 0xc238b945c154e60f, 0x803982a5929a7d5e, 0x15ce052df7e4a37e] },
+  c1 = BnFp.{ l = [4] u64.[0x2d28efbdbf3799a7, 0x9b097e3c1ad60773, 0x982d4113af4a535b, 0x24e18991e3056063] }
+};
+
+// ------------------------------------------------ 4x64 CIOS Montgomery Fp
+
+BnAdc :: struct { sum: u64; carry: u64; }
+BnSbb :: struct { diff: u64; borrow: u64; }
+
+bn_adc :: (a: u64, b: u64, c: u64) -> BnAdc #inline #effects(all) {
+  s1 := add_wrap(a, b);
+  c1: u64 = ifx s1 < a then 1 else 0;
+  s2 := add_wrap(s1, c);
+  c2: u64 = ifx s2 < s1 then 1 else 0;
+  return BnAdc.{ sum = s2, carry = c1 + c2 };
+}
+
+bn_sbb :: (a: u64, b: u64, br: u64) -> BnSbb #inline #effects(all) {
+  d1 := sub_wrap(a, b);
+  b1: u64 = ifx a < b then 1 else 0;
+  d2 := sub_wrap(d1, br);
+  b2: u64 = ifx d1 < br then 1 else 0;
+  return BnSbb.{ diff = d2, borrow = b1 + b2 };
+}
+
+bn_is_zero64 :: (x: u64) -> u64 #inline #effects(all) {
+  return 1 ^ ((x | sub_wrap(0, x)) >> 63);
+}
+
+bn_fp_is_zero :: (a: BnFp) -> u64 #inline #effects(all) {
+  return bn_is_zero64(a.l[0] | a.l[1] | a.l[2] | a.l[3]);
+}
+
+bn_fp_eq :: (a: BnFp, b: BnFp) -> u64 #inline #effects(all) {
+  return bn_is_zero64((a.l[0] ^ b.l[0]) | (a.l[1] ^ b.l[1]) | (a.l[2] ^ b.l[2]) | (a.l[3] ^ b.l[3]));
+}
+
+bn_fp_select :: (bit: u64, a: BnFp, b: BnFp) -> BnFp #inline #effects(all) {
+  m := cb_mask(bit);
+  return BnFp.{ l = [4] u64.[
+    cb_ct_select64(m, a.l[0], b.l[0]),
+    cb_ct_select64(m, a.l[1], b.l[1]),
+    cb_ct_select64(m, a.l[2], b.l[2]),
+    cb_ct_select64(m, a.l[3], b.l[3])
+  ] };
+}
+
+// Returns 1 if a < p (canonical), 0 otherwise.
+bn_fp_lt_p :: (a: BnFp) -> u64 #inline #effects(all) {
+  d0 := bn_sbb(a.l[0], BN_P.l[0], 0);
+  d1 := bn_sbb(a.l[1], BN_P.l[1], d0.borrow);
+  d2 := bn_sbb(a.l[2], BN_P.l[2], d1.borrow);
+  d3 := bn_sbb(a.l[3], BN_P.l[3], d2.borrow);
+  return d3.borrow;
+}
+
+// Subtract p if a >= p (since p < 2^254, a < 2p fits cleanly in 4 limbs).
+bn_fp_cond_sub_p :: (a: BnFp) -> BnFp #inline #effects(all) {
+  d0 := bn_sbb(a.l[0], BN_P.l[0], 0);
+  d1 := bn_sbb(a.l[1], BN_P.l[1], d0.borrow);
+  d2 := bn_sbb(a.l[2], BN_P.l[2], d1.borrow);
+  d3 := bn_sbb(a.l[3], BN_P.l[3], d2.borrow);
+  return bn_fp_select(d3.borrow, a, BnFp.{ l = [4] u64.[d0.diff, d1.diff, d2.diff, d3.diff] });
+}
+
+bn_fp_add :: (a: BnFp, b: BnFp) -> BnFp #inline #effects(all) {
+  s0 := bn_adc(a.l[0], b.l[0], 0);
+  s1 := bn_adc(a.l[1], b.l[1], s0.carry);
+  s2 := bn_adc(a.l[2], b.l[2], s1.carry);
+  s3 := bn_adc(a.l[3], b.l[3], s2.carry);
+  return bn_fp_cond_sub_p(BnFp.{ l = [4] u64.[s0.sum, s1.sum, s2.sum, s3.sum] });
+}
+
+bn_fp_sub :: (a: BnFp, b: BnFp) -> BnFp #inline #effects(all) {
+  d0 := bn_sbb(a.l[0], b.l[0], 0);
+  d1 := bn_sbb(a.l[1], b.l[1], d0.borrow);
+  d2 := bn_sbb(a.l[2], b.l[2], d1.borrow);
+  d3 := bn_sbb(a.l[3], b.l[3], d2.borrow);
+  m := cb_mask(d3.borrow);
+  s0 := bn_adc(d0.diff, BN_P.l[0] & m, 0);
+  s1 := bn_adc(d1.diff, BN_P.l[1] & m, s0.carry);
+  s2 := bn_adc(d2.diff, BN_P.l[2] & m, s1.carry);
+  s3 := bn_adc(d3.diff, BN_P.l[3] & m, s2.carry);
+  return BnFp.{ l = [4] u64.[s0.sum, s1.sum, s2.sum, s3.sum] };
+}
+
+bn_fp_neg :: (a: BnFp) -> BnFp #inline #effects(all) {
+  return bn_fp_select(bn_fp_is_zero(a), BnFp.{}, bn_fp_sub(BN_P, a));
+}
+
+bn_fp_dbl :: (a: BnFp) -> BnFp #inline #effects(all) {
+  return bn_fp_add(a, a);
+}
+
+// 4x64 CIOS Montgomery multiplication: returns a * b * R^-1 mod p.
+// Because p < 2^254 (top 2 bits zero), intermediate accumulator never overflows 5 limbs.
+bn_fp_mul :: (a: BnFp, b: BnFp) -> BnFp #inline #effects(all) {
+  t0: u64 = 0; t1: u64 = 0; t2: u64 = 0; t3: u64 = 0; t4: u64;
+  for i: 0..<4 {
+    ai := a.l[i];
+    p0 := mul_wide(ai, b.l[0]);
+    s0 := bn_adc(t0, p0.lo, 0); t0 = s0.sum;
+    c := p0.hi + s0.carry;
+
+    p1 := mul_wide(ai, b.l[1]);
+    s1 := bn_adc(t1, p1.lo, c); t1 = s1.sum;
+    c = p1.hi + s1.carry;
+
+    p2 := mul_wide(ai, b.l[2]);
+    s2 := bn_adc(t2, p2.lo, c); t2 = s2.sum;
+    c = p2.hi + s2.carry;
+
+    p3 := mul_wide(ai, b.l[3]);
+    s3 := bn_adc(t3, p3.lo, c); t3 = s3.sum;
+    t4 = p3.hi + s3.carry;
+
+    // Montgomery reduction step: m = t0 * n0 mod 2^64 (t0 + m * p0 == 0 mod 2^64 -> carry = 1 iff t0 != 0)
+    m := mul_wrap(t0, BN_N0);
+    q0 := mul_wide(m, BN_P.l[0]);
+    c = q0.hi + (1 ^ bn_is_zero64(t0));
+
+    q1 := mul_wide(m, BN_P.l[1]);
+    r1 := bn_adc(t1, q1.lo, c); t0 = r1.sum;
+    c = q1.hi + r1.carry;
+
+    q2 := mul_wide(m, BN_P.l[2]);
+    r2 := bn_adc(t2, q2.lo, c); t1 = r2.sum;
+    c = q2.hi + r2.carry;
+
+    q3 := mul_wide(m, BN_P.l[3]);
+    r3 := bn_adc(t3, q3.lo, c); t2 = r3.sum;
+    c = q3.hi + r3.carry;
+
+    t3 = t4 + c;
+  }
+  return bn_fp_cond_sub_p(BnFp.{ l = [4] u64.[t0, t1, t2, t3] });
+}
+
+bn_fp_sqr :: (a: BnFp) -> BnFp #inline #effects(all) {
+  return bn_fp_mul(a, a);
+}
+
+bn_fp_to_mont :: (a: BnFp) -> BnFp #inline #effects(all) {
+  return bn_fp_mul(a, BN_R2);
+}
+
+bn_fp_from_mont :: (a: BnFp) -> BnFp #inline #effects(all) {
+  return bn_fp_mul(a, BnFp.{ l = [4] u64.[1, 0, 0, 0] });
+}
+
+// Fermat inversion a^(p - 2) mod p (0 -> 0).
+bn_fp_inv :: (a: BnFp) -> BnFp #effects(all) {
+  res := BN_ONE_M;
+  base := a;
+  for limb: 0..<4 {
+    w := BN_PM2.l[limb];
+    for b: 0..<64 {
+      if ((w >> cast(u64) b) & 1) != 0 { res = bn_fp_mul(res, base); }
+      base = bn_fp_sqr(base);
+    }
+  }
+  return bn_fp_select(bn_fp_is_zero(a), BnFp.{}, res);
+}
+
+BnFpLoad :: struct { ok: bool; value: BnFp; }
+
+bn_fp_load_be32 :: (b: [] u8, off: int) -> BnFpLoad #effects(all) {
+  v := BnFp.{ l = [4] u64.[
+    cb_load_be64(b, off + 24).value,
+    cb_load_be64(b, off + 16).value,
+    cb_load_be64(b, off + 8).value,
+    cb_load_be64(b, off).value
+  ] };
+  if bn_fp_lt_p(v) == 0 { return BnFpLoad.{ ok = false }; }
+  return BnFpLoad.{ ok = true, value = bn_fp_to_mont(v) };
+}
+
+bn_fp_store_be32 :: (a_m: BnFp, out: [] u8, off: int) #effects(all) {
+  v := bn_fp_from_mont(a_m);
+  _ = cb_store_be64(out, off, v.l[3]);
+  _ = cb_store_be64(out, off + 8, v.l[2]);
+  _ = cb_store_be64(out, off + 16, v.l[1]);
+  _ = cb_store_be64(out, off + 24, v.l[0]);
+}
+
+// ------------------------------------------------ Fp2 = Fp[u] / (u^2 + 1), xi = 9 + u
+
+bn_fp2_one :: () -> BnFp2 #inline #effects(all) { return BnFp2.{ c0 = BN_ONE_M }; }
+bn_fp2_is_zero :: (a: BnFp2) -> u64 #inline #effects(all) { return bn_fp_is_zero(a.c0) & bn_fp_is_zero(a.c1); }
+bn_fp2_eq :: (a: BnFp2, b: BnFp2) -> u64 #inline #effects(all) { return bn_fp_eq(a.c0, b.c0) & bn_fp_eq(a.c1, b.c1); }
+bn_fp2_add :: (a: BnFp2, b: BnFp2) -> BnFp2 #inline #effects(all) { return BnFp2.{ c0 = bn_fp_add(a.c0, b.c0), c1 = bn_fp_add(a.c1, b.c1) }; }
+bn_fp2_sub :: (a: BnFp2, b: BnFp2) -> BnFp2 #inline #effects(all) { return BnFp2.{ c0 = bn_fp_sub(a.c0, b.c0), c1 = bn_fp_sub(a.c1, b.c1) }; }
+bn_fp2_dbl :: (a: BnFp2) -> BnFp2 #inline #effects(all) { return BnFp2.{ c0 = bn_fp_dbl(a.c0), c1 = bn_fp_dbl(a.c1) }; }
+bn_fp2_neg :: (a: BnFp2) -> BnFp2 #inline #effects(all) { return BnFp2.{ c0 = bn_fp_neg(a.c0), c1 = bn_fp_neg(a.c1) }; }
+bn_fp2_conj :: (a: BnFp2) -> BnFp2 #inline #effects(all) { return BnFp2.{ c0 = a.c0, c1 = bn_fp_neg(a.c1) }; }
+bn_fp2_mul_fp :: (a: BnFp2, s: BnFp) -> BnFp2 #inline #effects(all) { return BnFp2.{ c0 = bn_fp_mul(a.c0, s), c1 = bn_fp_mul(a.c1, s) }; }
+
+// Karatsuba Fp2 multiplication (3 Fp muls)
+bn_fp2_mul :: (a: BnFp2, b: BnFp2) -> BnFp2 #inline #effects(all) {
+  v0 := bn_fp_mul(a.c0, b.c0);
+  v1 := bn_fp_mul(a.c1, b.c1);
+  return BnFp2.{
+    c0 = bn_fp_sub(v0, v1),
+    c1 = bn_fp_sub(bn_fp_sub(bn_fp_mul(bn_fp_add(a.c0, a.c1), bn_fp_add(b.c0, b.c1)), v0), v1)
+  };
+}
+
+// Complex Fp2 squaring (2 Fp muls)
+bn_fp2_sqr :: (a: BnFp2) -> BnFp2 #inline #effects(all) {
+  ab := bn_fp_mul(a.c0, a.c1);
+  return BnFp2.{
+    c0 = bn_fp_mul(bn_fp_add(a.c0, a.c1), bn_fp_sub(a.c0, a.c1)),
+    c1 = bn_fp_dbl(ab)
+  };
+}
+
+// Multiply by xi = 9 + u: (9*c0 - c1, c0 + 9*c1) using additions only (0 Fp muls!)
+bn_fp2_mul_xi :: (a: BnFp2) -> BnFp2 #inline #effects(all) {
+  a0_2 := bn_fp_dbl(a.c0); a0_4 := bn_fp_dbl(a0_2); a0_8 := bn_fp_dbl(a0_4); a0_9 := bn_fp_add(a0_8, a.c0);
+  a1_2 := bn_fp_dbl(a.c1); a1_4 := bn_fp_dbl(a1_2); a1_8 := bn_fp_dbl(a1_4); a1_9 := bn_fp_add(a1_8, a.c1);
+  return BnFp2.{ c0 = bn_fp_sub(a0_9, a.c1), c1 = bn_fp_add(a.c0, a1_9) };
+}
+
+bn_fp2_inv :: (a: BnFp2) -> BnFp2 #effects(all) {
+  t := bn_fp_inv(bn_fp_add(bn_fp_sqr(a.c0), bn_fp_sqr(a.c1)));
+  return BnFp2.{ c0 = bn_fp_mul(a.c0, t), c1 = bn_fp_neg(bn_fp_mul(a.c1, t)) };
+}
+
+// ------------------------------------------------ Fp6 = Fp2[v] / (v^3 - xi)
+
+bn_fp6_add :: (a: BnFp6, b: BnFp6) -> BnFp6 #inline #effects(all) {
+  return BnFp6.{ c0 = bn_fp2_add(a.c0, b.c0), c1 = bn_fp2_add(a.c1, b.c1), c2 = bn_fp2_add(a.c2, b.c2) };
+}
+bn_fp6_sub :: (a: BnFp6, b: BnFp6) -> BnFp6 #inline #effects(all) {
+  return BnFp6.{ c0 = bn_fp2_sub(a.c0, b.c0), c1 = bn_fp2_sub(a.c1, b.c1), c2 = bn_fp2_sub(a.c2, b.c2) };
+}
+bn_fp6_neg :: (a: BnFp6) -> BnFp6 #inline #effects(all) {
+  return BnFp6.{ c0 = bn_fp2_neg(a.c0), c1 = bn_fp2_neg(a.c1), c2 = bn_fp2_neg(a.c2) };
+}
+bn_fp6_mul_v :: (a: BnFp6) -> BnFp6 #inline #effects(all) {
+  return BnFp6.{ c0 = bn_fp2_mul_xi(a.c2), c1 = a.c0, c2 = a.c1 };
+}
+
+// Karatsuba Fp6 multiplication (6 Fp2 muls)
+bn_fp6_mul :: (a: BnFp6, b: BnFp6) -> BnFp6 #effects(all) {
+  t0 := bn_fp2_mul(a.c0, b.c0);
+  t1 := bn_fp2_mul(a.c1, b.c1);
+  t2 := bn_fp2_mul(a.c2, b.c2);
+  c0 := bn_fp2_add(t0, bn_fp2_mul_xi(bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(a.c1, a.c2), bn_fp2_add(b.c1, b.c2)), t1), t2)));
+  c1 := bn_fp2_add(bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(a.c0, a.c1), bn_fp2_add(b.c0, b.c1)), t0), t1), bn_fp2_mul_xi(t2));
+  c2 := bn_fp2_add(bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(a.c0, a.c2), bn_fp2_add(b.c0, b.c2)), t0), t2), t1);
+  return BnFp6.{ c0 = c0, c1 = c1, c2 = c2 };
+}
+
+// Sparse Fp6 multiply by (b0 + b1 * v) (5 Fp2 muls, used inside Fp12 mul_034)
+bn_fp6_mul_01 :: (a: BnFp6, b0: BnFp2, b1: BnFp2) -> BnFp6 #effects(all) {
+  t0 := bn_fp2_mul(a.c0, b0);
+  t1 := bn_fp2_mul(a.c1, b1);
+  c0 := bn_fp2_add(t0, bn_fp2_mul_xi(bn_fp2_mul(a.c2, b1)));
+  c1 := bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(a.c0, a.c1), bn_fp2_add(b0, b1)), t0), t1);
+  c2 := bn_fp2_add(bn_fp2_mul(a.c2, b0), t1);
+  return BnFp6.{ c0 = c0, c1 = c1, c2 = c2 };
+}
+
+bn_fp6_inv :: (a: BnFp6) -> BnFp6 #effects(all) {
+  t0 := bn_fp2_sub(bn_fp2_sqr(a.c0), bn_fp2_mul_xi(bn_fp2_mul(a.c1, a.c2)));
+  t1 := bn_fp2_sub(bn_fp2_mul_xi(bn_fp2_sqr(a.c2)), bn_fp2_mul(a.c0, a.c1));
+  t2 := bn_fp2_sub(bn_fp2_sqr(a.c1), bn_fp2_mul(a.c0, a.c2));
+  den := bn_fp2_add(bn_fp2_mul(a.c0, t0), bn_fp2_mul_xi(bn_fp2_add(bn_fp2_mul(a.c2, t1), bn_fp2_mul(a.c1, t2))));
+  inv_d := bn_fp2_inv(den);
+  return BnFp6.{ c0 = bn_fp2_mul(t0, inv_d), c1 = bn_fp2_mul(t1, inv_d), c2 = bn_fp2_mul(t2, inv_d) };
+}
+
+// ------------------------------------------------ Fp12 = Fp6[w] / (w^2 - v)
+
+bn_fp12_one :: () -> BnFp12 #inline #effects(all) { return BnFp12.{ c0 = BnFp6.{ c0 = bn_fp2_one() } }; }
+
+bn_fp12_is_one :: (a: BnFp12) -> bool #effects(all) {
+  ok := bn_fp2_eq(a.c0.c0, bn_fp2_one()) & bn_fp2_is_zero(a.c0.c1) & bn_fp2_is_zero(a.c0.c2) &
+        bn_fp2_is_zero(a.c1.c0) & bn_fp2_is_zero(a.c1.c1) & bn_fp2_is_zero(a.c1.c2);
+  return ok == 1;
+}
+
+bn_fp12_conj :: (a: BnFp12) -> BnFp12 #inline #effects(all) {
+  return BnFp12.{ c0 = a.c0, c1 = bn_fp6_neg(a.c1) };
+}
+
+// Karatsuba Fp12 multiplication (3 Fp6 muls = 18 Fp2 muls)
+bn_fp12_mul :: (a: BnFp12, b: BnFp12) -> BnFp12 #effects(all) {
+  t0 := bn_fp6_mul(a.c0, b.c0);
+  t1 := bn_fp6_mul(a.c1, b.c1);
+  c0 := bn_fp6_add(t0, bn_fp6_mul_v(t1));
+  c1 := bn_fp6_sub(bn_fp6_sub(bn_fp6_mul(bn_fp6_add(a.c0, a.c1), bn_fp6_add(b.c0, b.c1)), t0), t1);
+  return BnFp12.{ c0 = c0, c1 = c1 };
+}
+
+// Complex Fp12 squaring (2 Fp6 muls = 12 Fp2 muls)
+bn_fp12_sqr :: (a: BnFp12) -> BnFp12 #effects(all) {
+  ab := bn_fp6_mul(a.c0, a.c1);
+  c0 := bn_fp6_sub(bn_fp6_sub(bn_fp6_mul(bn_fp6_add(a.c0, a.c1), bn_fp6_add(a.c0, bn_fp6_mul_v(a.c1))), ab), bn_fp6_mul_v(ab));
+  c1 := bn_fp6_add(ab, ab);
+  return BnFp12.{ c0 = c0, c1 = c1 };
+}
+
+// Sparse Fp12 multiply by line evaluation (c0 + (c3 + c4*v)*w) (13 Fp2 muls)
+bn_fp12_mul_034 :: (a: BnFp12, l0: BnFp2, l3: BnFp2, l4: BnFp2) -> BnFp12 #effects(all) {
+  a0 := BnFp6.{ c0 = bn_fp2_mul(a.c0.c0, l0), c1 = bn_fp2_mul(a.c0.c1, l0), c2 = bn_fp2_mul(a.c0.c2, l0) };
+  a1 := bn_fp6_mul_01(a.c1, l3, l4);
+  c0 := bn_fp6_add(a0, bn_fp6_mul_v(a1));
+  c1 := bn_fp6_sub(bn_fp6_sub(bn_fp6_mul_01(bn_fp6_add(a.c0, a.c1), bn_fp2_add(l0, l3), l4), a0), a1);
+  return BnFp12.{ c0 = c0, c1 = c1 };
+}
+
+bn_fp12_inv :: (a: BnFp12) -> BnFp12 #effects(all) {
+  t := bn_fp6_inv(bn_fp6_sub(bn_fp6_mul(a.c0, a.c0), bn_fp6_mul_v(bn_fp6_mul(a.c1, a.c1))));
+  return BnFp12.{ c0 = bn_fp6_mul(a.c0, t), c1 = bn_fp6_neg(bn_fp6_mul(a.c1, t)) };
+}
+
+bn_fp12_frob_p :: (a: BnFp12) -> BnFp12 #effects(all) {
+  return BnFp12.{
+    c0 = BnFp6.{
+      c0 = bn_fp2_conj(a.c0.c0),
+      c1 = bn_fp2_mul(bn_fp2_conj(a.c0.c1), BN_G1_2),
+      c2 = bn_fp2_mul(bn_fp2_conj(a.c0.c2), BN_G1_4)
+    },
+    c1 = BnFp6.{
+      c0 = bn_fp2_mul(bn_fp2_conj(a.c1.c0), BN_G1_1),
+      c1 = bn_fp2_mul(bn_fp2_conj(a.c1.c1), BN_G1_3),
+      c2 = bn_fp2_mul(bn_fp2_conj(a.c1.c2), BN_G1_5)
+    }
+  };
+}
+
+bn_fp12_frob_p2 :: (a: BnFp12) -> BnFp12 #effects(all) {
+  return BnFp12.{
+    c0 = BnFp6.{
+      c0 = a.c0.c0,
+      c1 = bn_fp2_mul_fp(a.c0.c1, BN_G2_2),
+      c2 = bn_fp2_mul_fp(a.c0.c2, BN_G2_4)
+    },
+    c1 = BnFp6.{
+      c0 = bn_fp2_mul_fp(a.c1.c0, BN_G2_1),
+      c1 = bn_fp2_mul_fp(a.c1.c1, BN_G2_3),
+      c2 = bn_fp2_mul_fp(a.c1.c2, BN_G2_5)
+    }
+  };
+}
+
+bn_fp12_frob_p3 :: (a: BnFp12) -> BnFp12 #effects(all) {
+  return BnFp12.{
+    c0 = BnFp6.{
+      c0 = bn_fp2_conj(a.c0.c0),
+      c1 = bn_fp2_mul(bn_fp2_conj(a.c0.c1), BN_G3_2),
+      c2 = bn_fp2_mul(bn_fp2_conj(a.c0.c2), BN_G3_4)
+    },
+    c1 = BnFp6.{
+      c0 = bn_fp2_mul(bn_fp2_conj(a.c1.c0), BN_G3_1),
+      c1 = bn_fp2_mul(bn_fp2_conj(a.c1.c1), BN_G3_3),
+      c2 = bn_fp2_mul(bn_fp2_conj(a.c1.c2), BN_G3_5)
+    }
+  };
+}
+
+// Compute a^x where x = BN_X (63-bit BN254 parameter).
+bn_fp12_pow_x :: (a: BnFp12) -> BnFp12 #effects(all) {
+  res := a;
+  for i: 0..<62 {
+    res = bn_fp12_sqr(res);
+    bit := (BN_X >> cast(u64) (61 - i)) & 1;
+    if bit != 0 { res = bn_fp12_mul(res, a); }
+  }
+  return res;
+}
+
+// ------------------------------------------------ G1 (y^2 = x^3 + 3) Jacobian Arithmetic
+
+bn_g1_on_curve :: (x_m: BnFp, y_m: BnFp) -> bool #effects(all) {
+  b1 := bn_fp_add(bn_fp_dbl(BN_ONE_M), BN_ONE_M); // 3 in Montgomery form
+  lhs := bn_fp_sqr(y_m);
+  rhs := bn_fp_add(bn_fp_mul(bn_fp_sqr(x_m), x_m), b1);
+  return bn_fp_eq(lhs, rhs) == 1;
+}
+
+bn_g1_dbl :: (p: BnG1) -> BnG1 #effects(all) {
+  if bn_fp_is_zero(p.z) != 0 { return BnG1.{}; }
+  a := bn_fp_sqr(p.x);
+  b := bn_fp_sqr(p.y);
+  c := bn_fp_sqr(b);
+  d := bn_fp_dbl(bn_fp_sub(bn_fp_sub(bn_fp_sqr(bn_fp_add(p.x, b)), a), c));
+  e := bn_fp_add(bn_fp_dbl(a), a);
+  x3 := bn_fp_sub(bn_fp_sqr(e), bn_fp_dbl(d));
+  c8 := bn_fp_dbl(bn_fp_dbl(bn_fp_dbl(c)));
+  y3 := bn_fp_sub(bn_fp_mul(e, bn_fp_sub(d, x3)), c8);
+  z3 := bn_fp_mul(bn_fp_dbl(p.y), p.z);
+  return BnG1.{ x = x3, y = y3, z = z3 };
+}
+
+bn_g1_add_jac :: (p: BnG1, q: BnG1) -> BnG1 #effects(all) {
+  if bn_fp_is_zero(p.z) == 1 { return q; }
+  if bn_fp_is_zero(q.z) == 1 { return p; }
+  z1_2 := bn_fp_sqr(p.z);
+  z2_2 := bn_fp_sqr(q.z);
+  u1 := bn_fp_mul(p.x, z2_2);
+  u2 := bn_fp_mul(q.x, z1_2);
+  s1 := bn_fp_mul(p.y, bn_fp_mul(z2_2, q.z));
+  s2 := bn_fp_mul(q.y, bn_fp_mul(z1_2, p.z));
+  h := bn_fp_sub(u2, u1);
+  r := bn_fp_sub(s2, s1);
+  if bn_fp_is_zero(h) == 1 {
+    if bn_fp_is_zero(r) == 1 { return bn_g1_dbl(p); }
+    return BnG1.{};
+  }
+  h2 := bn_fp_sqr(h);
+  h3 := bn_fp_mul(h2, h);
+  u1h2 := bn_fp_mul(u1, h2);
+  x3 := bn_fp_sub(bn_fp_sub(bn_fp_sqr(r), h3), bn_fp_dbl(u1h2));
+  y3 := bn_fp_sub(bn_fp_mul(r, bn_fp_sub(u1h2, x3)), bn_fp_mul(s1, h3));
+  z3 := bn_fp_mul(bn_fp_mul(p.z, q.z), h);
+  return BnG1.{ x = x3, y = y3, z = z3 };
+}
+
+bn_g1_mul_limbs :: (p: BnG1, s: [4] u64) -> BnG1 #effects(all) {
+  acc := BnG1.{};
+  for wi: 0..<4 {
+    w := s[3 - wi];
+    for bi: 0..<64 {
+      acc = bn_g1_dbl(acc);
+      if ((w >> cast(u64) (63 - bi)) & 1) != 0 { acc = bn_g1_add_jac(acc, p); }
+    }
+  }
+  return acc;
+}
+
+BnG1Load :: struct { ok: bool; pt: BnG1Aff; }
+
+// EIP-196 G1 decode: 64 bytes BE (x || y); all zeros = point at infinity.
+bn_g1_decode :: (in64: [] u8) -> BnG1Load #effects(all) {
+  if in64.count != 64 { return BnG1Load.{ ok = false }; }
+  xl := bn_fp_load_be32(in64, 0);
+  yl := bn_fp_load_be32(in64, 32);
+  if !xl.ok || !yl.ok { return BnG1Load.{ ok = false }; }
+  if bn_fp_is_zero(xl.value) != 0 && bn_fp_is_zero(yl.value) != 0 {
+    return BnG1Load.{ ok = true, pt = BnG1Aff.{ inf = true } };
+  }
+  if !bn_g1_on_curve(xl.value, yl.value) { return BnG1Load.{ ok = false }; }
+  return BnG1Load.{ ok = true, pt = BnG1Aff.{ x = xl.value, y = yl.value } };
+}
+
+bn_g1_encode_jac :: (p: BnG1, out64: [] u8) #effects(all) {
+  if bn_fp_is_zero(p.z) != 0 {
+    for i: 0..<64 { out64[i] = 0; }
+    return;
+  }
+  zi := bn_fp_inv(p.z);
+  zi2 := bn_fp_sqr(zi);
+  bn_fp_store_be32(bn_fp_mul(p.x, zi2), out64, 0);
+  bn_fp_store_be32(bn_fp_mul(p.y, bn_fp_mul(zi2, zi)), out64, 32);
+}
+
+// ------------------------------------------------ G2 (y^2 = x^3 + 3/(9+u)) Jacobian Arithmetic
+
+bn_g2_on_curve :: (x: BnFp2, y: BnFp2) -> bool #effects(all) {
+  lhs := bn_fp2_sqr(y);
+  rhs := bn_fp2_add(bn_fp2_mul(bn_fp2_sqr(x), x), BN_B2_M);
+  return bn_fp2_eq(lhs, rhs) != 0;
+}
+
+bn_g2_dbl :: (p: BnG2) -> BnG2 #effects(all) {
+  if bn_fp2_is_zero(p.z) != 0 { return BnG2.{}; }
+  a := bn_fp2_sqr(p.x);
+  b := bn_fp2_sqr(p.y);
+  c := bn_fp2_sqr(b);
+  d := bn_fp2_dbl(bn_fp2_sub(bn_fp2_sub(bn_fp2_sqr(bn_fp2_add(p.x, b)), a), c));
+  e := bn_fp2_add(bn_fp2_dbl(a), a);
+  x3 := bn_fp2_sub(bn_fp2_sqr(e), bn_fp2_dbl(d));
+  c8 := bn_fp2_dbl(bn_fp2_dbl(bn_fp2_dbl(c)));
+  y3 := bn_fp2_sub(bn_fp2_mul(e, bn_fp2_sub(d, x3)), c8);
+  z3 := bn_fp2_mul(bn_fp2_dbl(p.y), p.z);
+  return BnG2.{ x = x3, y = y3, z = z3 };
+}
+
+bn_g2_add_jac :: (p: BnG2, q: BnG2) -> BnG2 #effects(all) {
+  if bn_fp2_is_zero(p.z) != 0 { return q; }
+  if bn_fp2_is_zero(q.z) != 0 { return p; }
+  z1_2 := bn_fp2_sqr(p.z);
+  z2_2 := bn_fp2_sqr(q.z);
+  u1 := bn_fp2_mul(p.x, z2_2);
+  u2 := bn_fp2_mul(q.x, z1_2);
+  s1 := bn_fp2_mul(p.y, bn_fp2_mul(z2_2, q.z));
+  s2 := bn_fp2_mul(q.y, bn_fp2_mul(z1_2, p.z));
+  h := bn_fp2_sub(u2, u1);
+  r := bn_fp2_sub(s2, s1);
+  if bn_fp2_is_zero(h) != 0 {
+    if bn_fp2_is_zero(r) != 0 { return bn_g2_dbl(p); }
+    return BnG2.{};
+  }
+  h2 := bn_fp2_sqr(h);
+  h3 := bn_fp2_mul(h2, h);
+  u1h2 := bn_fp2_mul(u1, h2);
+  x3 := bn_fp2_sub(bn_fp2_sub(bn_fp2_sqr(r), h3), bn_fp2_dbl(u1h2));
+  y3 := bn_fp2_sub(bn_fp2_mul(r, bn_fp2_sub(u1h2, x3)), bn_fp2_mul(s1, h3));
+  z3 := bn_fp2_mul(bn_fp2_mul(p.z, q.z), h);
+  return BnG2.{ x = x3, y = y3, z = z3 };
+}
+
+bn_g2_mul_limbs :: (p: BnG2, s: [4] u64) -> BnG2 #effects(all) {
+  acc := BnG2.{};
+  for wi: 0..<4 {
+    w := s[3 - wi];
+    for bi: 0..<64 {
+      acc = bn_g2_dbl(acc);
+      if ((w >> cast(u64) (63 - bi)) & 1) != 0 { acc = bn_g2_add_jac(acc, p); }
+    }
+  }
+  return acc;
+}
+
+BnG2Load :: struct { ok: bool; pt: BnG2Aff; }
+
+// EIP-197 G2 decode: 128 bytes BE (x_im || x_re || y_im || y_re); checks curve + r-torsion subgroup.
+bn_g2_decode :: (in128: [] u8) -> BnG2Load #effects(all) {
+  if in128.count != 128 { return BnG2Load.{ ok = false }; }
+  x1 := bn_fp_load_be32(in128, 0);
+  x0 := bn_fp_load_be32(in128, 32);
+  y1 := bn_fp_load_be32(in128, 64);
+  y0 := bn_fp_load_be32(in128, 96);
+  if !x1.ok || !x0.ok || !y1.ok || !y0.ok { return BnG2Load.{ ok = false }; }
+  x := BnFp2.{ c0 = x0.value, c1 = x1.value };
+  y := BnFp2.{ c0 = y0.value, c1 = y1.value };
+  if bn_fp2_is_zero(x) != 0 && bn_fp2_is_zero(y) != 0 {
+    return BnG2Load.{ ok = true, pt = BnG2Aff.{ inf = true } };
+  }
+  if !bn_g2_on_curve(x, y) { return BnG2Load.{ ok = false }; }
+  // Subgroup membership check: [r]Q == O
+  chk := bn_g2_mul_limbs(BnG2.{ x = x, y = y, z = bn_fp2_one() }, BN_R.l);
+  if bn_fp2_is_zero(chk.z) == 0 { return BnG2Load.{ ok = false }; }
+  return BnG2Load.{ ok = true, pt = BnG2Aff.{ x = x, y = y } };
+}
+
+bn_g2_encode_jac :: (p: BnG2, out128: [] u8) #effects(all) {
+  if bn_fp2_is_zero(p.z) != 0 {
+    for i: 0..<128 { out128[i] = 0; }
+    return;
+  }
+  zi := bn_fp2_inv(p.z);
+  zi2 := bn_fp2_sqr(zi);
+  ax := bn_fp2_mul(p.x, zi2);
+  ay := bn_fp2_mul(p.y, bn_fp2_mul(zi2, zi));
+  bn_fp_store_be32(ax.c1, out128, 0);
+  bn_fp_store_be32(ax.c0, out128, 32);
+  bn_fp_store_be32(ay.c1, out128, 64);
+  bn_fp_store_be32(ay.c0, out128, 96);
+}
+
+// ------------------------------------------------ Optimal Ate Pairing (Miller Loop + Final Exp)
+
+BnLineStep :: struct {
+  t: BnG2;
+  l0: BnFp2;
+  l3: BnFp2;
+  l4: BnFp2;
+}
+
+// Combined Jacobian G2 doubling + sparse 034 tangent line evaluation at affine P.
+bn_line_dbl :: (t: BnG2, p: BnG1Aff) -> BnLineStep #effects(all) {
+  a := bn_fp2_sqr(t.x);
+  b := bn_fp2_sqr(t.y);
+  c := bn_fp2_sqr(b);
+  d := bn_fp2_dbl(bn_fp2_sub(bn_fp2_sub(bn_fp2_sqr(bn_fp2_add(t.x, b)), a), c));
+  e := bn_fp2_add(bn_fp2_dbl(a), a);
+  x3 := bn_fp2_sub(bn_fp2_sqr(e), bn_fp2_dbl(d));
+  c8 := bn_fp2_dbl(bn_fp2_dbl(bn_fp2_dbl(c)));
+  y3 := bn_fp2_sub(bn_fp2_mul(e, bn_fp2_sub(d, x3)), c8);
+  z3 := bn_fp2_mul(bn_fp2_dbl(t.y), t.z);
+  z2 := bn_fp2_sqr(t.z);
+
+  l0 := bn_fp2_mul_fp(bn_fp2_mul(z3, z2), p.y);
+  l3 := bn_fp2_neg(bn_fp2_mul_fp(bn_fp2_mul(e, z2), p.x));
+  l4 := bn_fp2_sub(bn_fp2_mul(e, t.x), bn_fp2_dbl(b));
+  return BnLineStep.{ t = BnG2.{ x = x3, y = y3, z = z3 }, l0 = l0, l3 = l3, l4 = l4 };
+}
+
+// Combined mixed Jacobian-Affine G2 addition T + Q + sparse 034 secant line evaluation at P.
+bn_line_add :: (t: BnG2, q: BnG2Aff, p: BnG1Aff) -> BnLineStep #effects(all) {
+  z1_2 := bn_fp2_sqr(t.z);
+  u2 := bn_fp2_mul(q.x, z1_2);
+  s2 := bn_fp2_mul(q.y, bn_fp2_mul(z1_2, t.z));
+  h := bn_fp2_sub(u2, t.x);
+  r := bn_fp2_sub(s2, t.y);
+  h2 := bn_fp2_sqr(h);
+  h3 := bn_fp2_mul(h2, h);
+  u1h2 := bn_fp2_mul(t.x, h2);
+  x3 := bn_fp2_sub(bn_fp2_sub(bn_fp2_sqr(r), h3), bn_fp2_dbl(u1h2));
+  y3 := bn_fp2_sub(bn_fp2_mul(r, bn_fp2_sub(u1h2, x3)), bn_fp2_mul(t.y, h3));
+  z3 := bn_fp2_mul(t.z, h);
+
+  l0 := bn_fp2_mul_fp(z3, p.y);
+  l3 := bn_fp2_neg(bn_fp2_mul_fp(r, p.x));
+  l4 := bn_fp2_sub(bn_fp2_mul(r, q.x), bn_fp2_mul(z3, q.y));
+  return BnLineStep.{ t = BnG2.{ x = x3, y = y3, z = z3 }, l0 = l0, l3 = l3, l4 = l4 };
+}
+
+// Single-pair optimal Ate Miller loop for non-infinity affine (P, Q).
+bn_miller_loop :: (p: BnG1Aff, q: BnG2Aff) -> BnFp12 #effects(all) {
+  t := BnG2.{ x = q.x, y = q.y, z = bn_fp2_one() };
+  nq := BnG2Aff.{ x = q.x, y = bn_fp2_neg(q.y) };
+  f := bn_fp12_one();
+  for i: 1..<66 {
+    f = bn_fp12_sqr(f);
+    ds := bn_line_dbl(t, p);
+    t = ds.t;
+    f = bn_fp12_mul_034(f, ds.l0, ds.l3, ds.l4);
+    d := BN_ATE_NAF[i];
+    if d == 1 {
+      as := bn_line_add(t, q, p);
+      t = as.t;
+      f = bn_fp12_mul_034(f, as.l0, as.l3, as.l4);
+    } else if d == -1 {
+      as := bn_line_add(t, nq, p);
+      t = as.t;
+      f = bn_fp12_mul_034(f, as.l0, as.l3, as.l4);
+    }
+  }
+  // Final BN254 Frobenius additions: Q1 = pi_p(Q), Q2 = -pi_p^2(Q)
+  q1 := BnG2Aff.{ x = bn_fp2_mul(bn_fp2_conj(q.x), BN_G1_2), y = bn_fp2_mul(bn_fp2_conj(q.y), BN_G1_3) };
+  q2 := BnG2Aff.{ x = bn_fp2_mul_fp(q.x, BN_G2_2), y = bn_fp2_neg(bn_fp2_mul_fp(q.y, BN_G2_3)) };
+  a1 := bn_line_add(t, q1, p);
+  f = bn_fp12_mul_034(f, a1.l0, a1.l3, a1.l4);
+  a2 := bn_line_add(a1.t, q2, p);
+  f = bn_fp12_mul_034(f, a2.l0, a2.l3, a2.l4);
+  return f;
+}
+
+// Canonical BN254 final exponentiation f^((p^12 - 1) / r).
+bn_final_exp :: (f: BnFp12) -> BnFp12 #effects(all) {
+  // Easy part: f1 = f^(p^6 - 1), f2 = f1^(p^2 + 1)
+  f1 := bn_fp12_mul(bn_fp12_conj(f), bn_fp12_inv(f));
+  f2 := bn_fp12_mul(bn_fp12_frob_p2(f1), f1);
+
+  // Hard part: f2^((p^4 - p^2 + 1) / r) using 3 pow_x calls:
+  // = p^3 + (6x^2 + 1)*p^2 + (-36x^3 - 18x^2 - 12x + 1)*p + (-36x^3 - 30x^2 - 18x - 2)
+  fx := bn_fp12_pow_x(f2);
+  fx2 := bn_fp12_pow_x(fx);
+  fx3 := bn_fp12_pow_x(fx2);
+
+  f2_sq := bn_fp12_sqr(f2);
+  f2x := bn_fp12_sqr(fx);
+  f4x := bn_fp12_sqr(f2x);
+  f6x := bn_fp12_mul(f2x, f4x);
+  f12x := bn_fp12_sqr(f6x);
+  f18x := bn_fp12_mul(f12x, f6x);
+
+  f2x2 := bn_fp12_sqr(fx2);
+  f4x2 := bn_fp12_sqr(f2x2);
+  f6x2 := bn_fp12_mul(f2x2, f4x2);
+  f12x2 := bn_fp12_sqr(f6x2);
+  f18x2 := bn_fp12_mul(f12x2, f6x2);
+  f30x2 := bn_fp12_mul(f18x2, f12x2);
+
+  f2x3 := bn_fp12_sqr(fx3);
+  f4x3 := bn_fp12_sqr(f2x3);
+  f8x3 := bn_fp12_sqr(f4x3);
+  f9x3 := bn_fp12_mul(f8x3, fx3);
+  f18x3 := bn_fp12_sqr(f9x3);
+  f36x3 := bn_fp12_sqr(f18x3);
+
+  t0 := bn_fp12_conj(bn_fp12_mul(bn_fp12_mul(f36x3, f30x2), bn_fp12_mul(f18x, f2_sq)));
+  t1 := bn_fp12_mul(bn_fp12_conj(bn_fp12_mul(bn_fp12_mul(f36x3, f18x2), f12x)), f2);
+  t2 := bn_fp12_mul(f6x2, f2);
+  return bn_fp12_mul(bn_fp12_mul(t0, bn_fp12_frob_p(t1)), bn_fp12_mul(bn_fp12_frob_p2(t2), bn_fp12_frob_p3(f2)));
+}
+
+// ------------------------------------------------ Public EIP-196 / EIP-197 C-ABI Exports
+
+bn254_g1_add :: (p1_64: [] u8, p2_64: [] u8, out_64: [] u8) -> bool #export_c #effects(all) {
+  if out_64.count != 64 { return false; }
+  a := bn_g1_decode(p1_64);
+  b := bn_g1_decode(p2_64);
+  if !a.ok || !b.ok { return false; }
+  ja := ifx a.pt.inf then BnG1.{} else BnG1.{ x = a.pt.x, y = a.pt.y, z = BN_ONE_M };
+  jb := ifx b.pt.inf then BnG1.{} else BnG1.{ x = b.pt.x, y = b.pt.y, z = BN_ONE_M };
+  bn_g1_encode_jac(bn_g1_add_jac(ja, jb), out_64);
+  return true;
+}
+
+bn254_g1_mul :: (p_64: [] u8, scalar_32: [] u8, out_64: [] u8) -> bool #export_c #effects(all) {
+  if scalar_32.count != 32 || out_64.count != 64 { return false; }
+  a := bn_g1_decode(p_64);
+  if !a.ok { return false; }
+  s := [4] u64.[
+    cb_load_be64(scalar_32, 24).value,
+    cb_load_be64(scalar_32, 16).value,
+    cb_load_be64(scalar_32, 8).value,
+    cb_load_be64(scalar_32, 0).value
+  ];
+  ja := ifx a.pt.inf then BnG1.{} else BnG1.{ x = a.pt.x, y = a.pt.y, z = BN_ONE_M };
+  bn_g1_encode_jac(bn_g1_mul_limbs(ja, s), out_64);
+  return true;
+}
+
+bn254_g2_mul :: (q_128: [] u8, scalar_32: [] u8, out_128: [] u8) -> bool #export_c #effects(all) {
+  if scalar_32.count != 32 || out_128.count != 128 { return false; }
+  a := bn_g2_decode(q_128);
+  if !a.ok { return false; }
+  s := [4] u64.[
+    cb_load_be64(scalar_32, 24).value,
+    cb_load_be64(scalar_32, 16).value,
+    cb_load_be64(scalar_32, 8).value,
+    cb_load_be64(scalar_32, 0).value
+  ];
+  ja := ifx a.pt.inf then BnG2.{} else BnG2.{ x = a.pt.x, y = a.pt.y, z = bn_fp2_one() };
+  bn_g2_encode_jac(bn_g2_mul_limbs(ja, s), out_128);
+  return true;
+}
+
+// EIP-197 multi-pairing check: pairs is count * 192 bytes (64 B G1 || 128 B G2).
+// Returns 1 if prod e(P_i, Q_i) == 1, 0 if != 1, -1 on invalid input/point/subgroup.
+bn254_pairing_check :: (pairs: [] u8, count: int) -> int #export_c #effects(all) {
+  if count < 0 || pairs.count != count * 192 { return -1; }
+  if count == 0 { return 1; }
+  acc := bn_fp12_one();
+  for i: 0..<count {
+    off := i * 192;
+    p := bn_g1_decode(pairs[off ..< off + 64]);
+    q := bn_g2_decode(pairs[off + 64 ..< off + 192]);
+    if !p.ok || !q.ok { return -1; }
+    if !p.pt.inf && !q.pt.inf {
+      acc = bn_fp12_mul(acc, bn_miller_loop(p.pt, q.pt));
+    }
+  }
+  return ifx bn_fp12_is_one(bn_final_exp(acc)) then 1 else 0;
+}
+
+#test "crypto bn254: EIP-196 G1 add/mul, G2 mul & EIP-197 pairing bilinearity + subgroup checks" #steps 500000000 {
+  // 1. Official Noble seda.js EIP-196 G1 add & mul vectors
+  p1: [64] u8; p2: [64] u8; out64: [64] u8; want64: [64] u8;
+  _ = cb_unhex("18b18acfb4c2c30276db5411368e7185b311dd124691610c5d3b74034e093dc9063c909c4720840cb5134cb9f59fa749755796819658d32efc0d288198f37266", p1[..]);
+  _ = cb_unhex("07c2b7f58a84bd6145f00c9c2bc0bb1a187f20ff2c92963a88019e7c6a014eed06614e20c147e940f2d70da3f74c9a17df361706a4485c742bd6788478fa17d7", p2[..]);
+  #assert bn254_g1_add(p1[..], p2[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("2243525c5efd4b9c3d3c45ac0ca3fe4dd85e830a4ce6b65fa1eeaee202839703301d1d33be6da8e509df21cc35964723180eed7532537db9ae5e7d48f195c915", want64[..])) == CB_MAX64;
+
+  // Doubling G1 + G1 == 2*G1 and P + (-P) == O and O + G1 == G1
+  g1: [64] u8; g1[31] = 1; g1[63] = 2;
+  zero64: [64] u8;
+  #assert bn254_g1_add(g1[..], g1[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4", want64[..])) == CB_MAX64;
+  #assert bn254_g1_add(zero64[..], g1[..], out64[..]) && cb_ct_equal(out64[..], g1[..]) == CB_MAX64;
+  #assert bn254_g1_add(g1[..], zero64[..], out64[..]) && cb_ct_equal(out64[..], g1[..]) == CB_MAX64;
+
+  // Official seda.js G1 scalar mul vector (2*P + P) * 0x11138ce750fa15c2
+  pm: [64] u8; s32: [32] u8;
+  _ = cb_unhex("2bd3e6d0f3b142924f5ca7b49ce5b9d54c4703d7ae5648e61d02268b1a0a9fb721611ce0a6af85915e2f1d70300909ce2e49dfad4a4619c8390cae66cefdb204", pm[..]);
+  _ = cb_unhex("00000000000000000000000000000000000000000000000011138ce750fa15c2", s32[..]);
+  #assert bn254_g1_mul(pm[..], s32[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("070a8d6a982153cae4be29d434e8faef8a47b274a053f5a4ee2a6c9c13c31e5c031b8ce914eba3a9ffb989f9cdd5b0f01943074bf4f0f315690ec3cec6981afc", want64[..])) == CB_MAX64;
+
+  // G1 + (-G1) == O (using scalar r - 1)
+  neg_g1: [64] u8;
+  _ = cb_unhex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000", s32[..]);
+  #assert bn254_g1_mul(g1[..], s32[..], neg_g1[..]);
+  #assert bn254_g1_add(g1[..], neg_g1[..], out64[..]) && cb_ct_equal(out64[..], zero64[..]) == CB_MAX64;
+
+  // 2. Official BN254 G2 generator & EIP-197 pairing check: e(3*G1, 5*G2) * e(-15*G1, G2) == 1
+  g2: [128] u8;
+  _ = cb_unhex("198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa", g2[..]);
+  g1_3: [64] u8; g1_15: [64] u8; g1_n15: [64] u8; g2_5: [128] u8;
+  s3: [32] u8; s3[31] = 3;
+  s5: [32] u8; s5[31] = 5;
+  s15: [32] u8; s15[31] = 15;
+  #assert bn254_g1_mul(g1[..], s3[..], g1_3[..]);
+  #assert bn254_g1_mul(g1[..], s15[..], g1_15[..]);
+  #assert bn254_g1_mul(neg_g1[..], s15[..], g1_n15[..]);
+  #assert bn254_g2_mul(g2[..], s5[..], g2_5[..]);
+
+  pairs: [384] u8;
+  for i: 0..<64 { pairs[i] = g1_3[i]; pairs[192 + i] = g1_n15[i]; }
+  for i: 0..<128 { pairs[64 + i] = g2_5[i]; pairs[256 + i] = g2[i]; }
+  // Valid bilinearity pair -> 1
+  #assert bn254_pairing_check(pairs[..], 2) == 1;
+  // Non-trivial single pair e(G1, G2) != 1 -> 0
+  #assert bn254_pairing_check(pairs[0..<192], 1) == 0;
+  // Empty pairs -> 1; infinity pair -> 1
+  empty: [1] u8;
+  #assert bn254_pairing_check(empty[0..<0], 0) == 1;
+  inf_pair: [192] u8;
+  #assert bn254_pairing_check(inf_pair[..], 1) == 1;
+
+  // Reject invalid points (off-curve G1, non-canonical >= p, off-curve & off-subgroup G2, wrong lengths)
+  bad_g1: [64] u8; bad_g1[31] = 1; bad_g1[63] = 3; // 3^2 != 1^3 + 3
+  #assert !bn254_g1_add(bad_g1[..], g1[..], out64[..]);
+  #assert !bn254_g1_mul(bad_g1[..], s3[..], out64[..]);
+  #assert !bn254_g1_add(g1[..], g1[..], out64[0..<63]) && !bn254_g1_add(g1[0..<63], g1[..], out64[..]);
+  #assert !bn254_g1_mul(g1[..], s3[0..<31], out64[..]);
+  #assert !bn254_g2_mul(g2[..], s5[0..<31], g2_5[..]) && !bn254_g2_mul(g2[0..<127], s5[..], g2_5[..]);
+  #assert bn254_pairing_check(pairs[0..<191], 1) == -1;
+  bad_pair := pairs; bad_pair[63] ^= 1; // off-curve G1
+  #assert bn254_pairing_check(bad_pair[0..<192], 1) == -1;
+  bad_pair2 := pairs; bad_pair2[191] ^= 1; // off-curve G2
+  #assert bn254_pairing_check(bad_pair2[0..<192], 1) == -1;
+}
+
+#test "crypto bn254: subgroup rejection, non-canonical coordinates & limb boundary checks" #steps 500000000 {
+  g1: [64] u8; g1[31] = 1; g1[63] = 2;
+  g2: [128] u8; g2_5: [128] u8; s5: [32] u8; s5[31] = 5;
+  _ = cb_unhex("198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa", g2[..]);
+
+  // Off-subgroup G2 point (on E2(Fp2) but [r]Q != O) must be rejected
+  off_sub_g2: [128] u8;
+  _ = cb_unhex("000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000022b76c179599bb92a963dac85546a005a777f7c13f6a7b75d5918b6b5808f5fde101f7278419308b95099eca02dcee0c5381f4d26d1d62313f057167f064101ce", off_sub_g2[..]);
+  #assert !bn254_g2_mul(off_sub_g2[..], s5[..], g2_5[..]);
+
+  // Half-infinity pairs (G1, O) and (O, G2) must return 1; G2 mul by 0 -> 128 zero bytes; G2 mul by r -> O (exercises all 4 scalar limbs!)
+  half1: [192] u8; for i: 0..<64 { half1[i] = g1[i]; }
+  #assert bn254_pairing_check(half1[..], 1) == 1;
+  half2: [192] u8; for i: 0..<128 { half2[64 + i] = g2[i]; }
+  #assert bn254_pairing_check(half2[..], 1) == 1;
+  zero32: [32] u8; zero128: [128] u8;
+  for i: 0..<128 { g2_5[i] = 0xAA; }
+  #assert bn254_g2_mul(g2[..], zero32[..], g2_5[..]) && cb_ct_equal(g2_5[..], zero128[..]) == CB_MAX64;
+  r_be: [32] u8; _ = cb_unhex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001", r_be[..]);
+  #assert bn254_g2_mul(g2[..], r_be[..], g2_5[..]) && cb_ct_equal(g2_5[..], zero128[..]) == CB_MAX64;
+  g2_j := BnG2.{ x = bn_g2_decode(g2[..]).pt.x, y = bn_g2_decode(g2[..]).pt.y, z = bn_fp2_one() };
+  #assert bn_fp2_is_zero(bn_g2_add_jac(g2_j, BnG2.{}).z) == 0;
+  #assert bn_fp2_is_zero(bn_g2_add_jac(g2_j, g2_j).z) == 0;
+  #assert bn_fp2_is_zero(bn_g2_add_jac(g2_j, BnG2.{ x = g2_j.x, y = bn_fp2_neg(g2_j.y), z = g2_j.z }).z) != 0;
+
+  // Non-canonical >= p guards with remaining coords zero (kills || -> && and false -> true in load_be32)
+  p_be: [32] u8; _ = cb_unhex("30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47", p_be[..]);
+  #assert !bn_fp_load_be32(p_be[..], 0).ok;
+  for k: 0..<2 {
+    bg: [64] u8; for i: 0..<32 { bg[k * 32 + i] = p_be[i]; }
+    #assert !bn_g1_decode(bg[..]).ok;
+  }
+  zx_g1: [64] u8; zx_g1[63] = 2; #assert !bn_g1_decode(zx_g1[..]).ok;
+  for k: 0..<4 {
+    bg2: [128] u8; for i: 0..<32 { bg2[k * 32 + i] = p_be[i]; }
+    #assert !bn_g2_decode(bg2[..]).ok;
+  }
+  zx_g2: [128] u8; zx_g2[127] = 2; #assert !bn_g2_decode(zx_g2[..]).ok;
+
+  // Limb-level boundary checks for bn_is_zero64, bn_fp_is_zero, bn_fp_eq, bn_fp_lt_p, bn_fp2_eq, bn_fp12_is_one
+  #assert bn_is_zero64(0) == 1 && bn_is_zero64(1) == 0;
+  for li: 0..<4 {
+    a := BnFp.{}; a.l[li] = 1;
+    #assert bn_fp_is_zero(a) == 0 && bn_fp_eq(a, BnFp.{}) == 0;
+    pl := BN_P; pl.l[li] -= 1;
+    #assert bn_fp_lt_p(pl) == 1;
+  }
+  #assert bn_fp_lt_p(BN_P) == 0;
+  #assert bn_fp2_eq(BnFp2.{ c0 = BN_ONE_M }, BnFp2.{ c0 = BN_ONE_M, c1 = BN_ONE_M }) == 0;
+  #assert bn_fp2_eq(BnFp2.{ c1 = BN_ONE_M }, BnFp2.{ c0 = BN_ONE_M, c1 = BN_ONE_M }) == 0;
+  o12 := bn_fp12_one();
+  #assert bn_fp12_is_one(o12);
+  t12 := o12; t12.c0.c0 = BnFp2.{};          #assert !bn_fp12_is_one(t12);
+  t12 = o12;  t12.c0.c1 = bn_fp2_one();      #assert !bn_fp12_is_one(t12);
+  t12 = o12;  t12.c0.c2 = bn_fp2_one();      #assert !bn_fp12_is_one(t12);
+  t12 = o12;  t12.c1.c0 = bn_fp2_one();      #assert !bn_fp12_is_one(t12);
+  t12 = o12;  t12.c1.c1 = bn_fp2_one();      #assert !bn_fp12_is_one(t12);
+  t12 = o12;  t12.c1.c2 = bn_fp2_one();      #assert !bn_fp12_is_one(t12);
+}

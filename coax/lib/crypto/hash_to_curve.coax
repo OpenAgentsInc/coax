@@ -1,0 +1,628 @@
+// #authority RFC 9380 Hashing to Elliptic Curves.
+// Implements:
+//   - expand_message_xmd (SHA-256, SHA-384, SHA-512) with RFC 9380 §5.3.3 oversize DST
+//   - expand_message_xof (SHAKE128, SHAKE256) with RFC 9380 §5.3.3 oversize DST
+//   - Constant-time hash_to_curve & hash_to_scalar for:
+//       * Ristretto255 (ristretto255_XMD:SHA-512_R255MAP_RO_)
+//       * Ed25519      (edwards25519_XMD:SHA-512_ELL2_RO_, cofactor cleared)
+//       * NIST P-256   (P256_XMD:SHA-256_SSWU_RO_)
+//       * NIST P-384   (P384_XMD:SHA-384_SSWU_RO_)
+//       * secp256k1    (secp256k1_XMD:SHA-256_SSWU_RO_, 3-isogeny map)
+#load "./sha256.coax";
+#load "./sha3.coax";
+#load "./ristretto255.coax";
+#load "./p384.coax";
+#load "./secp_encode.coax";
+#load "./secp_scalar.coax";
+#authority;
+
+H2C_HASH_SHA256 :: 1;
+H2C_HASH_SHA384 :: 2;
+H2C_HASH_SHA512 :: 3;
+
+H2C_XOF_SHAKE128 :: 1;
+H2C_XOF_SHAKE256 :: 2;
+
+H2C_OVERSIZE_PREFIX :: [17] u8.[
+  'H', '2', 'C', '-', 'O', 'V', 'E', 'R', 'S', 'I', 'Z', 'E', '-', 'D', 'S', 'T', '-'
+];
+
+// Ed25519 RFC 9380 Appendix G.2 constants (p = 2^255 - 19)
+H2C_ELL2_J  :: Fe25519.{ l = [5] u64.[0x76d06, 0x0, 0x0, 0x0, 0x0] };
+H2C_ELL2_C1 :: Fe25519.{ l = [5] u64.[0x604aaff457e06, 0x2296fa350598d, 0x7f13dfb16874f, 0x35de93d846e01, 0xf26edf460a00] };
+H2C_ELL2_C2 :: Fe25519.{ l = [5] u64.[0x61b274a0ea0b1, 0xd5a5fc8f189d, 0x7ef5e9cbd0c60, 0x78595a6804c9e, 0x2b8324804fc1d] };
+
+// ------------------------------------------------ Streaming Hash Dispatch for XMD
+
+H2cHashState :: struct {
+  alg: int;
+  s256: [SHA_STATE_BYTES] u8;
+  s512: [SHA512_STATE_BYTES] u8;
+}
+
+h2c_hash_init :: (st: [] H2cHashState, alg: int) #effects(all) {
+  st[0].alg = alg;
+  if alg == H2C_HASH_SHA256 {
+    _ = sha256_init(st[0].s256[..]);
+  } else {
+    _ = sha512_init(st[0].s512[..]);
+    if alg == H2C_HASH_SHA384 {
+      iv := SHA384_IV;
+      for i: 0..<8 { sha512_put64(st[0].s512[..], 16 + i * 8, iv[i]); }
+    }
+  }
+}
+
+h2c_hash_update :: (st: [] H2cHashState, data: [] u8) #effects(all) {
+  if data.count == 0 { return; }
+  if st[0].alg == H2C_HASH_SHA256 {
+    _ = sha256_update_checked(st[0].s256[..], data, false);
+  } else {
+    _ = sha512_update_checked(st[0].s512[..], data, false);
+  }
+}
+
+h2c_hash_final :: (st: [] H2cHashState, out: [] u8) #effects(all) {
+  if st[0].alg == H2C_HASH_SHA256 {
+    _ = sha256_final_checked(st[0].s256[..], out[0..<32], false);
+  } else if st[0].alg == H2C_HASH_SHA384 {
+    full: [64] u8;
+    _ = sha512_final_checked(st[0].s512[..], full[..], false);
+    for i: 0..<48 { out[i] = full[i]; }
+  } else {
+    _ = sha512_final_checked(st[0].s512[..], out[0..<64], false);
+  }
+}
+
+// RFC 9380 §5.3.1 expand_message_xmd with §5.3.3 oversize DST compression.
+expand_message_xmd :: (alg: int, msg: [] u8, dst: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  if alg < H2C_HASH_SHA256 || alg > H2C_HASH_SHA512 { return false; }
+  if dst.count == 0 || out.count == 0 { return false; }
+  b_len := ifx alg == H2C_HASH_SHA256 then 32 else ifx alg == H2C_HASH_SHA384 then 48 else 64;
+  s_len := ifx alg == H2C_HASH_SHA256 then 64 else 128;
+  if out.count > 255 * b_len { return false; }
+
+  st: [1] H2cHashState;
+  dst_prime: [256] u8;
+  dst_len := dst.count;
+  if dst.count > 255 {
+    ov := H2C_OVERSIZE_PREFIX;
+    h2c_hash_init(st[..], alg);
+    h2c_hash_update(st[..], ov[..]);
+    h2c_hash_update(st[..], dst);
+    h2c_hash_final(st[..], dst_prime[0..<b_len]);
+    dst_len = b_len;
+  } else {
+    for i: 0..<dst.count { dst_prime[i] = dst[i]; }
+  }
+  dst_prime[dst_len] = cast,trunc(u8) dst_len;
+  dp := dst_prime[0 ..< dst_len + 1];
+
+  z_pad: [128] u8;
+  lib_zero := [3] u8.[cast,trunc(u8) (out.count >> 8), cast,trunc(u8) (out.count & 0xFF), 0];
+
+  b0: [64] u8;
+  h2c_hash_init(st[..], alg);
+  h2c_hash_update(st[..], z_pad[0..<s_len]);
+  h2c_hash_update(st[..], msg);
+  h2c_hash_update(st[..], lib_zero[..]);
+  h2c_hash_update(st[..], dp);
+  h2c_hash_final(st[..], b0[0..<b_len]);
+
+  b_prev: [64] u8;
+  b_cur:  [64] u8;
+  xored:  [64] u8;
+  ctr: [1] u8;
+  pos := 0;
+  i := 1;
+  while pos < out.count {
+    ctr[0] = cast,trunc(u8) i;
+    h2c_hash_init(st[..], alg);
+    if i == 1 {
+      h2c_hash_update(st[..], b0[0..<b_len]);
+    } else {
+      for j: 0..<b_len { xored[j] = b0[j] ^ b_prev[j]; }
+      h2c_hash_update(st[..], xored[0..<b_len]);
+    }
+    h2c_hash_update(st[..], ctr[..]);
+    h2c_hash_update(st[..], dp);
+    h2c_hash_final(st[..], b_cur[0..<b_len]);
+    take := out.count - pos;
+    if take > b_len { take = b_len; } // mutant: equivalent (equal assigns same value)
+    for j: 0..<take { out[pos + j] = b_cur[j]; }
+    for j: 0..<b_len { b_prev[j] = b_cur[j]; }
+    pos += take;
+    i += 1;
+  }
+  return true;
+}
+
+// RFC 9380 §5.3.2 expand_message_xof (SHAKE128 / SHAKE256) with §5.3.3 oversize DST.
+expand_message_xof :: (xof_alg: int, msg: [] u8, dst: [] u8, out: [] u8) -> bool #export_c #effects(all) {
+  if xof_alg != H2C_XOF_SHAKE128 && xof_alg != H2C_XOF_SHAKE256 { return false; }
+  if dst.count == 0 || out.count == 0 || out.count > 65535 { return false; }
+  s: [1] Sha3Sponge;
+  defer { sha3_wipe(s[..]); } // mutant: equivalent (erases dead sponge)
+  over_len := ifx xof_alg == H2C_XOF_SHAKE128 then 32 else 64;
+
+  dst_prime: [256] u8;
+  dst_len := dst.count;
+  if dst.count > 255 {
+    ov := H2C_OVERSIZE_PREFIX;
+    if xof_alg == H2C_XOF_SHAKE128 { _ = shake128_init(s[..]); } else { _ = shake256_init(s[..]); }
+    _ = sha3_absorb(s[..], ov[..]);
+    _ = sha3_absorb(s[..], dst);
+    _ = sha3_pad(s[..]);
+    _ = sha3_squeeze(s[..], dst_prime[0..<over_len]);
+    dst_len = over_len;
+  } else {
+    for i: 0..<dst.count { dst_prime[i] = dst[i]; }
+  }
+  dst_prime[dst_len] = cast,trunc(u8) dst_len;
+
+  if xof_alg == H2C_XOF_SHAKE128 { _ = shake128_init(s[..]); } else { _ = shake256_init(s[..]); }
+  lib := [2] u8.[cast,trunc(u8) (out.count >> 8), cast,trunc(u8) (out.count & 0xFF)];
+  _ = sha3_absorb(s[..], msg);
+  _ = sha3_absorb(s[..], lib[..]);
+  _ = sha3_absorb(s[..], dst_prime[0 ..< dst_len + 1]);
+  _ = sha3_pad(s[..]);
+  _ = sha3_squeeze(s[..], out);
+  return true;
+}
+
+// ------------------------------------------------ Ristretto255 Hash-to-Curve & Hash-to-Scalar
+
+hash_to_curve_ristretto255 :: (msg: [] u8, dst: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if out32.count != 32 { return false; }
+  u64: [64] u8;
+  if !expand_message_xmd(H2C_HASH_SHA512, msg, dst, u64[..]) { return false; }
+  ristretto255_encode(ristretto255_from_uniform_bytes(u64[..]), out32);
+  return true;
+}
+
+hash_to_scalar_ristretto255 :: (msg: [] u8, dst: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if out32.count != 32 { return false; }
+  u64: [64] u8;
+  if !expand_message_xmd(H2C_HASH_SHA512, msg, dst, u64[..]) { return false; }
+  ed_store(ed_reduce64(u64[..]), out32);
+  return true;
+}
+
+// ------------------------------------------------ Ed25519 Elligator2 Hash-to-Curve (RFC 9380 §8.5)
+
+// Reduce 48-byte big-endian integer starting at b[off] modulo p = 2^255 - 19.
+h2c_be48_mod_p255 :: (b: [] u8, off: int) -> Fe25519 #effects(all) {
+  lo_le: [32] u8;
+  for i: 0..<32 { lo_le[i] = b[off + 47 - i]; }
+  lo_top := cast(u64) (lo_le[31] >> 7); // bit 255 -> contributes 19 mod p
+  lo := fe25519_load_le(lo_le[..]); // masks bit 255 internally
+  lo = fe25519_add(lo, Fe25519.{ l = [5] u64.[lo_top * 19, 0, 0, 0, 0] });
+  hi_le: [32] u8;
+  for i: 0..<16 { hi_le[i] = b[off + 15 - i]; }
+  hi := fe25519_load_le(hi_le[..]);
+  return fe25519_reduce(fe25519_add(lo, fe25519_mul_small(hi, 38)));
+}
+
+// Constant-time RFC 9380 Appendix G.2.1 + G.2.2 Elligator2 map -> Extended Edwards25519 point.
+h2c_ell2_ed25519 :: (u: Fe25519) -> EdPoint #effects(all) {
+  one := fe25519_one();
+  u2 := fe25519_sqr(u);
+  tv1 := fe25519_add(u2, u2);                    // 2 * u^2
+  xd := fe25519_add(tv1, one);                   // 1 + 2 * u^2
+  x1n := fe25519_neg(H2C_ELL2_J);                // -J
+  tv2 := fe25519_sqr(xd);                        // xd^2
+  gxd := fe25519_mul(tv2, xd);                   // xd^3
+  gx1 := fe25519_mul(fe25519_mul(tv1, H2C_ELL2_J), x1n);
+  gx1 = fe25519_mul(fe25519_add(gx1, tv2), x1n); // x1n^3 + J*x1n^2*xd + x1n*xd^2
+
+  tv3 := fe25519_sqr(gxd);                       // gxd^2
+  tv2 = fe25519_sqr(tv3);                        // gxd^4
+  tv3 = fe25519_mul(fe25519_mul(tv3, gxd), gx1); // gx1 * gxd^3
+  tv2 = fe25519_mul(tv2, tv3);                   // gx1 * gxd^7
+  y11 := fe25519_mul(fe25519_pow22523(tv2), tv3);
+  y12 := fe25519_mul(y11, ED_SQRTM1_FE);
+  e1 := fe25519_equal(fe25519_mul(fe25519_sqr(y11), gxd), gx1);
+  y1 := fe25519_select(e1, y11, y12);
+
+  x2n := fe25519_mul(x1n, tv1);
+  y21 := fe25519_mul(fe25519_mul(y11, u), H2C_ELL2_C2);
+  y22 := fe25519_mul(y21, ED_SQRTM1_FE);
+  gx2 := fe25519_mul(gx1, tv1);
+  e2 := fe25519_equal(fe25519_mul(fe25519_sqr(y21), gxd), gx2);
+  y2 := fe25519_select(e2, y21, y22);
+
+  e3 := fe25519_equal(fe25519_mul(fe25519_sqr(y1), gxd), gx1);
+  xn := fe25519_select(e3, x1n, x2n);
+  ym := fe25519_select(e3, y1, y2);
+  e4 := r255_is_neg(ym);
+  ym = fe25519_select(e3 ^ e4, fe25519_neg(ym), ym);
+
+  // Birational map to Edwards25519 in rational form -> Extended coordinates (zero inversions!)
+  exn := fe25519_mul(xn, H2C_ELL2_C1);
+  exd := fe25519_mul(xd, ym);
+  eyn := fe25519_sub(xn, xd);
+  eyd := fe25519_add(xn, xd);
+  is_exc := fe25519_is_zero(fe25519_mul(exd, eyd));
+  exn = fe25519_select(is_exc, fe25519_zero(), exn); // mutant: equivalent (only u=0 hits is_exc where exn=0 already)
+  exd = fe25519_select(is_exc, one, exd);
+  eyn = fe25519_select(is_exc, one, eyn);
+  eyd = fe25519_select(is_exc, one, eyd); // mutant: equivalent (only u=0 hits is_exc where eyd=1 already)
+  return EdPoint.{
+    x = fe25519_mul(exn, eyd),
+    y = fe25519_mul(eyn, exd),
+    z = fe25519_mul(exd, eyd),
+    t = fe25519_mul(exn, eyn)
+  };
+}
+
+hash_to_curve_ed25519 :: (msg: [] u8, dst: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if out32.count != 32 { return false; }
+  u96: [96] u8;
+  if !expand_message_xmd(H2C_HASH_SHA512, msg, dst, u96[..]) { return false; }
+  p0 := h2c_ell2_ed25519(h2c_be48_mod_p255(u96[..], 0));
+  p1 := h2c_ell2_ed25519(h2c_be48_mod_p255(u96[..], 48));
+  // Clear cofactor h = 8 via 3 doublings
+  q := ed_dbl(ed_dbl(ed_dbl(ed_add(p0, p1))));
+  ed_encode(q, out32);
+  return true;
+}
+
+// ------------------------------------------------ NIST P-256 Simple SWU Hash-to-Curve (RFC 9380 §8.2)
+
+// Reduce 48-byte big-endian bytes modulo P-256 prime p (returns Montgomery P256Fe).
+h2c_be48_mod_p256 :: (b: [] u8, off: int) -> P256Fe #effects(all) {
+  lo: P256Fe;
+  lo.l[3] = cb_load_be64(b, off + 16).value;
+  lo.l[2] = cb_load_be64(b, off + 24).value;
+  lo.l[1] = cb_load_be64(b, off + 32).value;
+  lo.l[0] = cb_load_be64(b, off + 40).value;
+  lo_m := p256_fe_to_mont(p256_fe_reduce5(lo.l[0], lo.l[1], lo.l[2], lo.l[3], 0));
+  hi: P256Fe;
+  hi.l[1] = cb_load_be64(b, off).value;
+  hi.l[0] = cb_load_be64(b, off + 8).value;
+  hi_m := p256_fe_mul(p256_fe_to_mont(hi), P256_R2_M);
+  return p256_fe_add(hi_m, lo_m);
+}
+
+// Reduce 48-byte big-endian bytes modulo P-256 scalar order n (returns 32-byte BE scalar).
+hash_to_scalar_p256 :: (msg: [] u8, dst: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if out32.count != 32 { return false; }
+  u48: [48] u8;
+  if !expand_message_xmd(H2C_HASH_SHA256, msg, dst, u48[..]) { return false; }
+  // Use P2_N Montgomery reduction: hi * 2^256 + lo mod n
+  lo := p2_reduce_bytes(u48[16..<48], P2_N);
+  hi_b: [32] u8;
+  for i: 0..<16 { hi_b[16 + i] = u48[i]; }
+  hi := p2_reduce_bytes(hi_b[..], P2_N);
+  lo_m := p2_to(lo, P2_N);
+  hi_m := p2_mont(p2_to(hi, P2_N), P2_N.r2, P2_N);
+  res := p2_from(p2_add(hi_m, lo_m, P2_N), P2_N);
+  return p2_store(res, out32);
+}
+
+// Constant-time Simple SWU for P-256 (A = -3, B = P256_B_M, Z = -10) in Montgomery form.
+h2c_sswu_p256 :: (u_m: P256Fe) -> P256Jac #effects(all) {
+  one_m := P256_ONE_M;
+  a_m := p256_fe_neg(p256_fe_add(p256_fe_dbl(one_m), one_m)); // -3
+  b_m := P256_B_M;
+  z_m := p256_fe_neg(p256_fe_to_mont(P256Fe.{ l = [4] u64.[10, 0, 0, 0] })); // -10
+
+  tv1 := p256_fe_mul(z_m, p256_fe_sqr(u_m));        // Z * u^2
+  tv2 := p256_fe_add(p256_fe_sqr(tv1), tv1);        // tv1^2 + tv1
+  x1_num := p256_fe_mul(p256_fe_neg(b_m), p256_fe_add(tv2, one_m));
+  tv2_zero := p256_fe_is_zero(tv2);
+  x1_num = p256_fe_select(tv2_zero, b_m, x1_num);
+  x1_den := p256_fe_mul(a_m, p256_fe_select(tv2_zero, z_m, tv2));
+  x1 := p256_fe_mul(x1_num, p256_fe_inv(x1_den));
+
+  gx1 := p256_fe_add(p256_fe_mul(p256_fe_add(p256_fe_sqr(x1), a_m), x1), b_m);
+  x2 := p256_fe_mul(tv1, x1);
+  gx2 := p256_fe_add(p256_fe_mul(p256_fe_add(p256_fe_sqr(x2), a_m), x2), b_m);
+
+  y1 := p256_fe_sqrt(gx1);
+  y2 := p256_fe_sqrt(gx2);
+  is_gx1_sq := p256_fe_equal(p256_fe_sqr(y1), gx1);
+  x := p256_fe_select(is_gx1_sq, x1, x2);
+  y := p256_fe_select(is_gx1_sq, y1, y2);
+
+  u_odd := p256_fe_from_mont(u_m).l[0] & 1;
+  y_odd := p256_fe_from_mont(y).l[0] & 1;
+  y = p256_fe_select(u_odd ^ y_odd, p256_fe_neg(y), y);
+  return P256Jac.{ x = x, y = y, z = one_m };
+}
+
+hash_to_curve_p256 :: (msg: [] u8, dst: [] u8, out_xy64: [] u8) -> bool #export_c #effects(all) {
+  if out_xy64.count != 64 { return false; }
+  u96: [96] u8;
+  if !expand_message_xmd(H2C_HASH_SHA256, msg, dst, u96[..]) { return false; }
+  q := p256_jac_add_ct(h2c_sswu_p256(h2c_be48_mod_p256(u96[..], 0)), h2c_sswu_p256(h2c_be48_mod_p256(u96[..], 48)));
+  return p256_jac_to_affine_bytes(q, out_xy64);
+}
+
+// ------------------------------------------------ NIST P-384 Simple SWU Hash-to-Curve (RFC 9380 §8.3)
+
+// Reduce 72-byte big-endian bytes modulo P-384 prime p (returns Montgomery P384Num).
+h2c_be72_mod_p384 :: (b: [] u8, off: int) -> P384Num #effects(all) {
+  lo: P384Num;
+  for i: 0..<6 { lo.l[5 - i] = cb_load_be64(b, off + 24 + i * 8).value; }
+  lo_m := p384_to(p384_reduce7(lo.l[..], 0, P384_P), P384_P);
+  hi: P384Num;
+  hi.l[2] = cb_load_be64(b, off).value;
+  hi.l[1] = cb_load_be64(b, off + 8).value;
+  hi.l[0] = cb_load_be64(b, off + 16).value;
+  hi_m := p384_fmul(p384_to(hi, P384_P), P384_P.r2);
+  return p384_fadd(hi_m, lo_m);
+}
+
+// Constant-time Simple SWU for P-384 (A = -3, B = P384_B_M, Z = -12) in Montgomery form.
+h2c_sswu_p384 :: (u_m: P384Num) -> P384Jac #effects(all) {
+  one_m := P384_P.one_m;
+  a_m := p384_fneg(p384_fadd(p384_fdbl(one_m), one_m)); // -3
+  b_m := P384_B_M;
+  z_m := p384_fneg(p384_to(P384Num.{ l = [6] u64.[12, 0, 0, 0, 0, 0] }, P384_P)); // -12
+
+  tv1 := p384_fmul(z_m, p384_fsqr(u_m));
+  tv2 := p384_fadd(p384_fsqr(tv1), tv1);
+  x1_num := p384_fmul(p384_fneg(b_m), p384_fadd(tv2, one_m));
+  tv2_zero := p384_is_zero(tv2);
+  x1_num = p384_select(tv2_zero, b_m, x1_num);
+  x1_den := p384_fmul(a_m, p384_select(tv2_zero, z_m, tv2));
+  x1 := p384_fmul(x1_num, p384_finv(x1_den));
+
+  gx1 := p384_fadd(p384_fmul(p384_fadd(p384_fsqr(x1), a_m), x1), b_m);
+  x2 := p384_fmul(tv1, x1);
+  gx2 := p384_fadd(p384_fmul(p384_fadd(p384_fsqr(x2), a_m), x2), b_m);
+
+  // (p384 + 1) / 4 for square root
+  sqrt_exp := P384Num.{ l = [6] u64.[
+    0x0000000040000000, 0xbfffffffc0000000, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff, 0x3fffffffffffffff
+  ] };
+  y1 := p384_pow_mod(gx1, sqrt_exp, P384_P);
+  y2 := p384_pow_mod(gx2, sqrt_exp, P384_P);
+  is_gx1_sq := p384_equal(p384_fsqr(y1), gx1);
+  x := p384_select(is_gx1_sq, x1, x2);
+  y := p384_select(is_gx1_sq, y1, y2);
+
+  u_odd := p384_from(u_m, P384_P).l[0] & 1;
+  y_odd := p384_from(y, P384_P).l[0] & 1;
+  y = p384_select(u_odd ^ y_odd, p384_fneg(y), y);
+  return P384Jac.{ x = x, y = y, z = one_m };
+}
+
+hash_to_curve_p384 :: (msg: [] u8, dst: [] u8, out_xy96: [] u8) -> bool #export_c #effects(all) {
+  if out_xy96.count != 96 { return false; }
+  u144: [144] u8;
+  if !expand_message_xmd(H2C_HASH_SHA384, msg, dst, u144[..]) { return false; }
+  q := p384_jac_add_ct(h2c_sswu_p384(h2c_be72_mod_p384(u144[..], 0)), h2c_sswu_p384(h2c_be72_mod_p384(u144[..], 72)));
+  return p384_affine(q, out_xy96);
+}
+
+// ------------------------------------------------ secp256k1 Simple SWU + 3-Isogeny (RFC 9380 §8.7)
+
+h2c_sf_hex :: (hex: string) -> SecpField #effects(all) {
+  b: [32] u8;
+  return sf_load(cb_unhex(hex, b[..])).value;
+}
+
+h2c_sf_u64 :: (v: u64) -> SecpField #effects(all) {
+  b: [32] u8;
+  _ = cb_store_be64(b[..], 24, v);
+  return sf_load(b[..]).value;
+}
+
+// Reduce 48-byte big-endian bytes modulo secp256k1 p = 2^256 - 2^32 - 977.
+h2c_be48_mod_secp :: (b: [] u8, off: int) -> SecpField #effects(all) {
+  lo := sf_load(b[off + 16 ..< off + 48]).value;
+  hi_b: [32] u8;
+  for i: 0..<16 { hi_b[16 + i] = b[off + i]; }
+  hi := sf_load(hi_b[..]).value;
+  c256 := h2c_sf_u64((cast(u64) 1 << 32) + 977);
+  return sf_normalize(sf_add(lo, sf_multiply(hi, c256)));
+}
+
+// Reduce 48-byte big-endian bytes modulo secp256k1 order n (returns 32-byte BE scalar).
+hash_to_scalar_secp256k1 :: (msg: [] u8, dst: [] u8, out32: [] u8) -> bool #export_c #effects(all) {
+  if out32.count != 32 { return false; }
+  u48: [48] u8;
+  if !expand_message_xmd(H2C_HASH_SHA256, msg, dst, u48[..]) { return false; }
+  // val = hi * 2^256 + lo mod n; 2^256 mod n = 0x14551231950b75fc4402da1732fc9bebf
+  lo := sc_reduce_bytes(u48[16..<48]).value;
+  hi_b: [32] u8;
+  for i: 0..<16 { hi_b[16 + i] = u48[i]; }
+  hi := sc_reduce_bytes(hi_b[..]).value;
+  c256_b: [32] u8;
+  c256 := sc_reduce_bytes(cb_unhex("000000000000000000000000000000014551231950b75fc4402da1732fc9bebf", c256_b[..])).value;
+  res := sc_add(lo, sc_mul(hi, c256));
+  return sc_store(res, out32);
+}
+
+// RFC 9380 §8.7 + Appendix E.1 Simple SWU on E' + 3-isogeny map -> secp256k1 SgPoint.
+h2c_sswu_secp256k1 :: (u: SecpField) -> SgPoint #effects(all) {
+  one := h2c_sf_u64(1);
+  a_p := h2c_sf_hex("3f8731abdd661adca08a5558f0f5d272e953d363cb6f0e5d405447c01a444533");
+  b_p := h2c_sf_u64(1771);
+  z_p := sf_negate(h2c_sf_u64(11));
+
+  tv1 := sf_multiply(z_p, sf_square(u));
+  tv2 := sf_add(sf_square(tv1), tv1);
+  x1_num := sf_multiply(sf_negate(b_p), sf_add(tv2, one));
+  tv2_zero := sf_equal_mask(tv2, SecpField.{});
+  x1_num = sg_field_choose(tv2_zero, b_p, x1_num);
+  x1_den := sf_multiply(a_p, sg_field_choose(tv2_zero, z_p, tv2));
+  x1 := sf_multiply(x1_num, sf_inverse(x1_den).value);
+
+  gx1 := sf_add(sf_multiply(sf_add(sf_square(x1), a_p), x1), b_p);
+  x2 := sf_multiply(tv1, x1);
+  gx2 := sf_add(sf_multiply(sf_add(sf_square(x2), a_p), x2), b_p);
+
+  sr1 := sf_sqrt(gx1);
+  sr2 := sf_sqrt(gx2);
+  m1 := cb_mask(cast(u64) (ifx sr1.ok then 1 else 0));
+  x_p := sg_field_choose(m1, x1, x2);
+  y_p := sg_field_choose(m1, sr1.value, sr2.value);
+
+  ub: [32] u8; yb: [32] u8;
+  _ = sf_store(u, ub[..]);
+  _ = sf_store(y_p, yb[..]);
+  flip := cb_mask(cast(u64) (ub[31] ^ yb[31]));
+  y_p = sg_field_choose(flip, sf_negate(y_p), y_p);
+
+  // 3-isogeny map (RFC 9380 Appendix E.1)
+  xn0 := h2c_sf_hex("8e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38daaaaa8c7");
+  xn1 := h2c_sf_hex("07d3d4c80bc321d5b9f315cea7fd44c5d595d2fc0bf63b92dfff1044f17c6581");
+  xn2 := h2c_sf_hex("534c328d23f234e6e2a413deca25caece4506144037c40314ecbd0b53d9dd262");
+  xn3 := h2c_sf_hex("8e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38daaaaa88c");
+  xd0 := h2c_sf_hex("d35771193d94918a9ca34ccbb7b640dd86cd409542f8487d9fe6b745781eb49b");
+  xd1 := h2c_sf_hex("edadc6f64383dc1df7c4b2d51b54225406d36b641f5e41bbc52a56612a8c6d14");
+
+  yn0 := h2c_sf_hex("4bda12f684bda12f684bda12f684bda12f684bda12f684bda12f684b8e38e23c");
+  yn1 := h2c_sf_hex("c75e0c32d5cb7c0fa9d0a54b12a0a6d5647ab046d686da6fdffc90fc201d71a3");
+  yn2 := h2c_sf_hex("29a6194691f91a73715209ef6512e576722830a201be2018a765e85a9ecee931");
+  yn3 := h2c_sf_hex("2f684bda12f684bda12f684bda12f684bda12f684bda12f684bda12f38e38d84");
+  yd0 := h2c_sf_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffff93b");
+  yd1 := h2c_sf_hex("7a06534bb8bdb49fd5e9e6632722c2989467c1bfc8e8d978dfb425d2685c2573");
+  yd2 := h2c_sf_hex("6484aa716545ca2cf3a70c3fa8fe337e0a3d21162f0d6299a7bf8192bfd2a76f");
+
+  xnum := sf_add(sf_multiply(sf_add(sf_multiply(sf_add(sf_multiply(xn3, x_p), xn2), x_p), xn1), x_p), xn0);
+  xden := sf_add(sf_multiply(sf_add(x_p, xd1), x_p), xd0);
+  ynum := sf_add(sf_multiply(sf_add(sf_multiply(sf_add(sf_multiply(yn3, x_p), yn2), x_p), yn1), x_p), yn0);
+  yden := sf_add(sf_multiply(sf_add(sf_multiply(sf_add(x_p, yd2), x_p), yd1), x_p), yd0);
+
+  x := sf_multiply(xnum, sf_inverse(xden).value);
+  y := sf_multiply(y_p, sf_multiply(ynum, sf_inverse(yden).value));
+  return sg_from_affine_valid(SgAffine.{ x = sf_normalize(x), y = sf_normalize(y) });
+}
+
+hash_to_curve_secp256k1 :: (msg: [] u8, dst: [] u8, out_xy64: [] u8) -> bool #export_c #effects(all) {
+  if out_xy64.count != 64 { return false; }
+  u96: [96] u8;
+  if !expand_message_xmd(H2C_HASH_SHA256, msg, dst, u96[..]) { return false; }
+  q := sg_add(h2c_sswu_secp256k1(h2c_be48_mod_secp(u96[..], 0)), h2c_sswu_secp256k1(h2c_be48_mod_secp(u96[..], 48))).value;
+  enc65: [65] u8;
+  _ = se_encode(q, SE_UNCOMPRESSED, enc65[..]);
+  for i: 0..<64 { out_xy64[i] = enc65[1 + i]; }
+  return true;
+}
+
+#test "crypto hash_to_curve: RFC 9380 XMD/XOF, oversize DST & 5-curve hash_to_curve vectors" #steps 200000000 {
+  abc := [3] u8.['a', 'b', 'c'];
+  empty: [1] u8;
+  out32: [32] u8; want32: [32] u8;
+  out48: [48] u8; want48: [48] u8;
+  out64: [64] u8; want64: [64] u8;
+  out96: [96] u8; want96: [96] u8;
+
+  // Boundary refusals (alg, empty dst, empty out, ell > 255, XOF > 65535, > 256 B output)
+  #assert !expand_message_xmd(0, abc[..], abc[..], out32[..]);
+  #assert !expand_message_xmd(4, abc[..], abc[..], out32[..]);
+  #assert !expand_message_xmd(H2C_HASH_SHA256, abc[..], empty[0..<0], out32[..]);
+  #assert !expand_message_xmd(H2C_HASH_SHA256, abc[..], abc[..], empty[0..<0]);
+  big_xmd: [8161] u8;
+  #assert !expand_message_xmd(H2C_HASH_SHA256, abc[..], abc[..], big_xmd[..]);
+  #assert expand_message_xmd(H2C_HASH_SHA256, abc[..], abc[..], big_xmd[0..<8160]);
+  #assert !expand_message_xof(0, abc[..], abc[..], out32[..]);
+  #assert !expand_message_xof(H2C_XOF_SHAKE128, abc[..], empty[0..<0], out32[..]);
+  #assert !expand_message_xof(H2C_XOF_SHAKE128, abc[..], abc[..], empty[0..<0]);
+  big_xof: [65536] u8;
+  #assert !expand_message_xof(H2C_XOF_SHAKE128, abc[..], abc[..], big_xof[..]);
+  #assert expand_message_xof(H2C_XOF_SHAKE128, abc[..], abc[..], big_xof[0..<65535]);
+  out257: [257] u8; out257_b: [257] u8;
+  #assert expand_message_xmd(H2C_HASH_SHA256, abc[..], abc[..], out257[..]);
+  #assert expand_message_xmd(H2C_HASH_SHA256, abc[..], abc[..], out257_b[0..<1]);
+  #assert out257[0] != out257_b[0];
+  #assert expand_message_xof(H2C_XOF_SHAKE256, abc[..], abc[..], out257[..]);
+  #assert expand_message_xof(H2C_XOF_SHAKE256, abc[..], abc[..], out257_b[0..<1]);
+  #assert out257[0] != out257_b[0];
+
+  // RFC 9380 expand_message_xmd (SHA-256, SHA-384, SHA-512) & expand_message_xof (SHAKE128, SHAKE256)
+  d256_s := "QUUX-V01-CS02-with-expander-SHA256-128"; d256: [38] u8; for i: 0..<38 { d256[i] = d256_s[i]; }
+  d384_s := "QUUX-V01-CS02-with-expander-SHA384-192"; d384: [38] u8; for i: 0..<38 { d384[i] = d384_s[i]; }
+  d512_s := "QUUX-V01-CS02-with-expander-SHA512-256"; d512: [38] u8; for i: 0..<38 { d512[i] = d512_s[i]; }
+  dx128_s := "QUUX-V01-CS02-with-expander-SHAKE128";  dx128: [36] u8; for i: 0..<36 { dx128[i] = dx128_s[i]; }
+  dx256_s := "QUUX-V01-CS02-with-expander-SHAKE256";  dx256: [36] u8; for i: 0..<36 { dx256[i] = dx256_s[i]; }
+
+  #assert expand_message_xmd(H2C_HASH_SHA256, abc[..], d256[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("d8ccab23b5985ccea865c6c97b6e5b8350e794e603b4b97902f53a8a0d605615", want32[..])) == CB_MAX64;
+  #assert expand_message_xmd(H2C_HASH_SHA384, abc[..], d384[..], out48[..]);
+  #assert cb_ct_equal(out48[..], cb_unhex("c8602d10983b2c7693251b6393bc53a96b7d7dca8fdcb6a91dcb1c71f53a92ee42182899e06a5b11f62c0e7d4dbf1899", want48[..])) == CB_MAX64;
+  #assert expand_message_xmd(H2C_HASH_SHA512, abc[..], d512[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("4a05d1b49d7153fb512df83b8564fe1754c607e2fbbc3d97c591fa175b6fca1efb300462d96ed613f1534ecb260671eb8469a20071049dc8021b986828540592", want64[..])) == CB_MAX64;
+  #assert expand_message_xof(H2C_XOF_SHAKE128, abc[..], dx128[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("8696af52a4d862417c0763556073f47bc9b9ba43c99b505305cb1ec04a9ab468", want32[..])) == CB_MAX64;
+  #assert expand_message_xof(H2C_XOF_SHAKE256, abc[..], dx256[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("832f1b8a527b1c8f98cd658385e6f9830cba836a4f2dc9f9f6375e44c057486945be066d0055e88d9bee421cb77a6411c5ae3afd8095522ce5fa8a8f67a9220e", want64[..])) == CB_MAX64;
+
+  // Oversize DST (> 255 bytes) vs exact 255 bytes for XMD & XOF (SHAKE128 & SHAKE256)
+  big_dst: [256] u8; for i: 0..<256 { big_dst[i] = 'A'; }
+  #assert expand_message_xmd(H2C_HASH_SHA256, abc[..], big_dst[0..<255], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("e99e740f840f4a0db5f38dbbed916fed48b5a52a09e09cf193dd1da01cec1eab", want32[..])) == CB_MAX64;
+  #assert expand_message_xmd(H2C_HASH_SHA256, abc[..], big_dst[..], want32[..]);
+  #assert cb_ct_equal(want32[..], cb_unhex("b9194c7c6b1ae4a4f6f50c5a780804373e1ca23093db24caf9104ff77d7b06a0", out32[..])) == CB_MAX64;
+  #assert expand_message_xof(H2C_XOF_SHAKE128, abc[..], big_dst[..], want32[..]);
+  #assert cb_ct_equal(want32[..], cb_unhex("a8ae6972ae2f62a695fbfc38a823b6f59247e28e024f84a62f4bcf6d01c0c864", out32[..])) == CB_MAX64;
+  #assert expand_message_xof(H2C_XOF_SHAKE256, abc[..], big_dst[0..<255], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("97b80462930db35d65d5bcc4caeabaef7d55b756feb7deed63412d0a9cf16496", want32[..])) == CB_MAX64;
+  #assert expand_message_xof(H2C_XOF_SHAKE256, abc[..], big_dst[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("8dfa46e958857346eb80cb2b21496dbe30ff52a24b3849bd337693d0390d1ce5", want32[..])) == CB_MAX64;
+
+  // 1. Ristretto255 hash_to_curve & hash_to_scalar + error guards
+  m10: [10] u8; for i: 0..<10 { m10[i] = 5; }
+  r_dst_s := "ristretto255_XMD:SHA-512_R255MAP_RO_"; r_dst: [36] u8; for i: 0..<36 { r_dst[i] = r_dst_s[i]; }
+  #assert !hash_to_curve_ristretto255(m10[..], r_dst[..], out32[0..<31]) && !hash_to_curve_ristretto255(m10[..], empty[0..<0], out32[..]);
+  #assert !hash_to_scalar_ristretto255(m10[..], r_dst[..], out32[0..<31]) && !hash_to_scalar_ristretto255(m10[..], empty[0..<0], out32[..]);
+  #assert hash_to_curve_ristretto255(m10[..], r_dst[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("be2194e53cc014665821003f8ecf49e99b7cd16f5326e53f234ecd21c448ee6c", want32[..])) == CB_MAX64;
+  #assert hash_to_scalar_ristretto255(m10[..], r_dst[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("1bbfcfe713272c651f5427efafced6bbc127b782ca8be17e58d31807287c3908", want32[..])) == CB_MAX64;
+
+  // 2. P-256 hash_to_curve & hash_to_scalar + exceptional u==0 SSWU check + error guards
+  p2_dst_s := "P256_XMD:SHA-256_SSWU_RO_"; p2_dst: [25] u8; for i: 0..<25 { p2_dst[i] = p2_dst_s[i]; }
+  #assert !hash_to_curve_p256(abc[..], p2_dst[..], out64[0..<63]) && !hash_to_curve_p256(abc[..], empty[0..<0], out64[..]);
+  #assert !hash_to_scalar_p256(abc[..], p2_dst[..], out32[0..<31]) && !hash_to_scalar_p256(abc[..], empty[0..<0], out32[..]);
+  #assert hash_to_curve_p256(abc[..], p2_dst[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("caf6a25d6ef35978898e2e3e8ba602deac6ca818a1fc1c96976f87a6fe24e002c0ae4e1e7baa98bbd3fc7eaccd42e965920f58acda1f8152426ab501f72625d8", want64[..])) == CB_MAX64;
+  #assert hash_to_scalar_p256(abc[..], p2_dst[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("a9c116c8ec12c43020380c1fb94df0d230031a3eae63c91bee6bb0d99e5c7144", want32[..])) == CB_MAX64;
+  z_p2 := h2c_sswu_p256(P256Fe.{});
+  #assert p256_jac_to_affine_bytes(z_p2, out64[..]);
+  #assert cb_ct_equal(out64[0..<32], cb_unhex("a528bd8696bdaf996c65b982d94959d3146fe6a020693090bdba13132375f224", want32[..])) == CB_MAX64;
+  p2_u3 := h2c_sswu_p256(p256_fe_add(p256_fe_dbl(P256_ONE_M), P256_ONE_M));
+  #assert (p256_fe_from_mont(p2_u3.y).l[0] & 1) == 1 && (p256_fe_from_mont(z_p2.y).l[0] & 1) == 0;
+
+  // 3. P-384 hash_to_curve + exceptional u==0 SSWU check + error guards
+  p3_dst_s := "P384_XMD:SHA-384_SSWU_RO_"; p3_dst: [25] u8; for i: 0..<25 { p3_dst[i] = p3_dst_s[i]; }
+  #assert !hash_to_curve_p384(abc[..], p3_dst[..], out96[0..<95]) && !hash_to_curve_p384(abc[..], empty[0..<0], out96[..]);
+  #assert hash_to_curve_p384(abc[..], p3_dst[..], out96[..]);
+  #assert cb_ct_equal(out96[..], cb_unhex("be58511a7254050dee0d30a6a5221551e68a922ceb6d128edc42b92463a773c40b756301191920738fb5d9e1a604b6e17e01a959c6b944d0f1799dd6e99aacf61ed856ea26110c6f5c2e21ca2d642f2ab0ffafbd5346b53703c13571d8a5ccab", want96[..])) == CB_MAX64;
+  z_p3 := h2c_sswu_p384(P384Num.{});
+  #assert p384_affine(z_p3, out96[..]) && (p384_from(z_p3.y, P384_P).l[0] & 1) == 0;
+  #assert cb_ct_equal(out96[0..<48], cb_unhex("533324e11b9e311baee780268d718f799600d2914e2e41ceb8f97203fb1cfca5c58265272e814cef084ad3ce05e30131", want48[..])) == CB_MAX64;
+  p3_u1 := h2c_sswu_p384(P384_P.one_m);
+  #assert (p384_from(p3_u1.y, P384_P).l[0] & 1) == 1;
+
+  // 4. secp256k1 hash_to_curve & hash_to_scalar + exceptional u==0 & non-square u==1 SSWU checks + error guards
+  sk_dst_s := "secp256k1_XMD:SHA-256_SSWU_RO_"; sk_dst: [30] u8; for i: 0..<30 { sk_dst[i] = sk_dst_s[i]; }
+  #assert !hash_to_curve_secp256k1(abc[..], sk_dst[..], out64[0..<63]) && !hash_to_curve_secp256k1(abc[..], empty[0..<0], out64[..]);
+  #assert !hash_to_scalar_secp256k1(abc[..], sk_dst[..], out32[0..<31]) && !hash_to_scalar_secp256k1(abc[..], empty[0..<0], out32[..]);
+  #assert hash_to_curve_secp256k1(abc[..], sk_dst[..], out64[..]);
+  #assert cb_ct_equal(out64[..], cb_unhex("66268596ee1df812e0d11a20d83a621fad09161d4c1983145ba9bc3dfe9f1e643ae35822fcc6f2f62ad273c1e0add72dae76c4d21d8076278555f5f27c7bdbbf", want64[..])) == CB_MAX64;
+  #assert hash_to_scalar_secp256k1(abc[..], sk_dst[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("ab79e3e6d7469c881b900f68f22b2dbe000999a006a2ded54a1277f26ac20718", want32[..])) == CB_MAX64;
+  z_sk := h2c_sswu_secp256k1(SecpField.{});
+  #assert sg_valid_mask(z_sk) == CB_MAX64 && sf_store(z_sk.x, out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("bf6ce2abc92f03c7abfb18752134acc036b8e8ef46a7ed2634a86727c12d6ac1", want32[..])) == CB_MAX64;
+  #assert sg_valid_mask(h2c_sswu_secp256k1(h2c_sf_u64(1))) == CB_MAX64;
+
+  // 5. Ed25519 hash_to_curve exact RFC 9380 vector + exceptional u==0 Elligator2 check + error guards
+  ed_dst_s := "edwards25519_XMD:SHA-512_ELL2_RO_"; ed_dst: [33] u8; for i: 0..<33 { ed_dst[i] = ed_dst_s[i]; }
+  #assert !hash_to_curve_ed25519(abc[..], ed_dst[..], out32[0..<31]) && !hash_to_curve_ed25519(abc[..], empty[0..<0], out32[..]);
+  #assert hash_to_curve_ed25519(abc[..], ed_dst[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("5c4e7fc43f5c72119326d5d55eda014832287b6fb945dd706e050be1d83baafe", want32[..])) == CB_MAX64;
+  #assert ed25519_public_key_ok(out32[..]);
+  e_z := h2c_ell2_ed25519(fe25519_zero());
+  #assert ed_on_curve(e_z) == 1 && ed_is_identity(e_z) == 1 && fe25519_is_zero(e_z.z) == 0;
+  b48_t: [48] u8; b48_t[16] = 0x80;
+  f_19 := h2c_be48_mod_p255(b48_t[..], 0);
+  #assert f_19.l[0] == 19 && f_19.l[1] == 0 && f_19.l[2] == 0 && f_19.l[3] == 0 && f_19.l[4] == 0;
+}

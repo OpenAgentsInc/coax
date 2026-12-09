@@ -1,0 +1,253 @@
+// #authority BIP-324 ElligatorSwift (XSwiftEC / XSwiftECInv / x-only ECDH).
+// Encodes secp256k1 x-only public keys as 64 uniformly indistinguishable bytes,
+// decodes arbitrary 64-byte encodings to canonical x-only coordinates, and
+// computes BIP-324 tagged shared secrets over secp_field / secp_mult_const.
+#load "./sha256.coax";
+#load "./secp_encode.coax";
+#load "./secp_mult_const.coax";
+#load "./cbor.coax";
+#authority;
+
+// Precomputed BIP-324 constants mod p = 2^256 - 2^32 - 977:
+// c = sqrt(-3) mod p (chosen so c itself is a quadratic residue mod p), inv2 = (p + 1) / 2.
+ELLSWIFT_SQRT_M3_HEX :: "0a2d2ba93507f1df233770c2a797962cc61f6d15da14ecd47d8d27ae1cd5f852";
+ELLSWIFT_INV2_HEX    :: "7fffffffffffffffffffffffffffffffffffffffffffffffffffffff7ffffe18";
+
+ellswift_sf_u64 :: (v: u64) -> SecpField #effects(all) {
+  b: [32] u8;
+  _ = cb_store_be64(b[..], 24, v);
+  return sf_load(b[..]).value;
+}
+
+ellswift_sf_hex :: (hex: string) -> SecpField #effects(all) {
+  b: [32] u8;
+  return sf_load(cb_unhex(hex, b[..])).value;
+}
+
+ellswift_sqrt_m3 :: () -> SecpField #effects(all) {
+  return ellswift_sf_hex(ELLSWIFT_SQRT_M3_HEX);
+}
+
+ellswift_inv2 :: () -> SecpField #effects(all) {
+  return ellswift_sf_hex(ELLSWIFT_INV2_HEX);
+}
+
+ellswift_is_valid_x :: (x: SecpField) -> bool #effects(all) {
+  rhs := sf_add(sf_multiply(sf_square(x), x), ellswift_sf_u64(7));
+  return sf_sqrt(rhs).ok;
+}
+
+// BIP-324 XSwiftECInv(x, u, ell_case in 0..7): returns (ok, t) such that XSwiftEC(u, t) == x.
+EllSwiftInv :: struct {
+  ok: bool;
+  t: SecpField;
+}
+
+ellswift_xswiftec_inv :: (x: SecpField, u: SecpField, ell_case: int) -> EllSwiftInv #effects(all) {
+  if ell_case < 0 || ell_case > 7 { return EllSwiftInv.{ ok = false }; }
+  if sf_equal_mask(u, SecpField.{}) == CB_MAX64 { return EllSwiftInv.{ ok = false }; }
+
+  inv2 := ellswift_inv2();
+  u2 := sf_square(u);
+  u3 := sf_multiply(u2, u);
+  seven := ellswift_sf_u64(7);
+  v: SecpField;
+  s: SecpField;
+
+  if (ell_case & 2) == 0 {
+    if ellswift_is_valid_x(sf_subtract(sf_negate(x), u)) {
+      return EllSwiftInv.{ ok = false };
+    }
+    v = x;
+    num := sf_negate(sf_add(u3, seven));
+    // u^2 + u*x + x^2 == 0 implies (-x-u)^3 == x^3, which is already rejected above for valid x.
+    den := sf_add(sf_add(u2, sf_multiply(u, v)), sf_square(v));
+    s = sf_multiply(num, sf_inverse(den).value);
+  } else {
+    s = sf_subtract(x, u);
+    if sf_equal_mask(s, SecpField.{}) == CB_MAX64 { return EllSwiftInv.{ ok = false }; }
+    t0 := sf_add(u3, seven);
+    t1 := sf_multiply(sf_multiply(ellswift_sf_u64(3), s), u2);
+    rad := sf_multiply(sf_negate(s), sf_add(sf_multiply(ellswift_sf_u64(4), t0), t1));
+    sr := sf_sqrt(rad);
+    if !sr.ok { return EllSwiftInv.{ ok = false }; }
+    r := sr.value;
+    if (ell_case & 1) != 0 && sf_equal_mask(r, SecpField.{}) == CB_MAX64 {
+      return EllSwiftInv.{ ok = false };
+    }
+    inv_s := sf_inverse(s);
+    v = sf_multiply(sf_add(sf_negate(u), sf_multiply(r, inv_s.value)), inv2);
+  }
+
+  sw := sf_sqrt(s);
+  if !sw.ok { return EllSwiftInv.{ ok = false }; }
+  w := sw.value;
+  one := ellswift_sf_u64(1);
+  c := ellswift_sqrt_m3();
+  last := ell_case & 5;
+  t_fac := ifx (last & 1) != 0 then sf_add(one, c) else sf_subtract(one, c);
+  w0 := ifx (last == 0 || last == 5) then sf_negate(w) else w;
+  t := sf_multiply(w0, sf_add(sf_multiply(sf_multiply(u, t_fac), inv2), v));
+  return EllSwiftInv.{ ok = true, t = sf_normalize(t) };
+}
+
+// BIP-324 XSwiftEC(u, t): decodes arbitrary 64-byte ElligatorSwift encoding into 32-byte x-only coordinate.
+ellswift_decode :: (ell64: [] u8, out_x32: [] u8) -> bool #export_c #effects(all) {
+  if ell64.count != 64 || out_x32.count != 32 { return false; }
+  // Arbitrary 32-byte halves are reduced modulo p (sf_load reduces mod p).
+  u := sf_normalize(sf_load(ell64[0..<32]).value);
+  t := sf_normalize(sf_load(ell64[32..<64]).value);
+  one := ellswift_sf_u64(1);
+  if sf_equal_mask(u, SecpField.{}) == CB_MAX64 { u = one; }
+  if sf_equal_mask(t, SecpField.{}) == CB_MAX64 { t = one; }
+
+  u3 := sf_multiply(sf_square(u), u);
+  u3p7 := sf_add(u3, ellswift_sf_u64(7));
+  t2 := sf_square(t);
+  if sf_equal_mask(sf_add(u3p7, t2), SecpField.{}) == CB_MAX64 {
+    t = sf_add(t, t);
+    t2 = sf_square(t);
+  }
+  x := sf_multiply(sf_subtract(u3p7, t2), sf_inverse(sf_add(t, t)).value);
+  y := sf_multiply(sf_add(x, t), sf_inverse(sf_multiply(ellswift_sqrt_m3(), u)).value);
+
+  cand := sf_add(u, sf_multiply(sf_square(y), ellswift_sf_u64(4)));
+  if ellswift_is_valid_x(cand) {
+    return sf_store(sf_normalize(cand), out_x32);
+  }
+  inv2 := ellswift_inv2();
+  x_div_y := sf_multiply(x, sf_inverse(y).value);
+  cand = sf_multiply(sf_subtract(sf_negate(x_div_y), u), inv2);
+  if ellswift_is_valid_x(cand) {
+    return sf_store(sf_normalize(cand), out_x32);
+  }
+  cand = sf_multiply(sf_subtract(x_div_y, u), inv2);
+  return ellswift_is_valid_x(cand) && sf_store(sf_normalize(cand), out_x32);
+}
+
+// Deterministic BIP-324 ElligatorSwift encode of a valid x-only key using caller-supplied (u32, ell_case).
+// Callers iterate over fresh random (u32, ell_case) pairs until it returns true (~30% success rate per try).
+ellswift_encode_with_u :: (x32: [] u8, u32_bytes: [] u8, ell_case: int, out_ell64: [] u8) -> bool #export_c #effects(all) {
+  if u32_bytes.count != 32 || out_ell64.count != 64 { return false; }
+  x_ld := sf_load_strict(x32);
+  if !x_ld.ok { return false; }
+  if !ellswift_is_valid_x(x_ld.value) { return false; }
+  u := sf_normalize(sf_load(u32_bytes).value);
+  inv := ellswift_xswiftec_inv(x_ld.value, u, ell_case);
+  if !inv.ok { return false; }
+  return sf_store(u, out_ell64[0..<32]) && sf_store(inv.t, out_ell64[32..<64]);
+}
+
+// Raw x-only ECDH: x(priv * lift_x(decode(peer_ell64))).
+ellswift_ecdh_xonly :: (priv32: [] u8, peer_ell64: [] u8, out_x32: [] u8) -> bool #export_c #effects(all) {
+  if out_x32.count != 32 { return false; }
+  d := sc_load(priv32);
+  if !d.ok { return false; }
+  if sc_is_zero(d.value) { return false; }
+  peer_x: [32] u8;
+  if !ellswift_decode(peer_ell64, peer_x[..]) { return false; }
+  pt := se_decode_xonly(peer_x[..]); // always valid x from ellswift_decode
+  shared := smc_multiply(d.value, pt.value); // non-zero scalar * valid curve point
+  return se_encode(shared.value, SE_XONLY, out_x32) == 32;
+}
+
+// BIP-324 tagged ECDH shared secret:
+// SHA256_tagged("bip324_ellswift_xonly_ecdh", ell_initiator || ell_responder || x_shared).
+ellswift_ecdh_bip324 :: (
+  priv_ours32: [] u8,
+  ell_theirs64: [] u8,
+  ell_ours64: [] u8,
+  initiating: bool,
+  out_secret32: [] u8
+) -> bool #export_c #effects(all) {
+  if ell_ours64.count != 64 || out_secret32.count != 32 { return false; }
+  x_shared: [32] u8;
+  if !ellswift_ecdh_xonly(priv_ours32, ell_theirs64, x_shared[..]) { return false; }
+  buf: [160] u8;
+  if initiating {
+    for i: 0..<64 { buf[i] = ell_ours64[i]; buf[64 + i] = ell_theirs64[i]; }
+  } else {
+    for i: 0..<64 { buf[i] = ell_theirs64[i]; buf[64 + i] = ell_ours64[i]; }
+  }
+  for i: 0..<32 { buf[128 + i] = x_shared[i]; }
+  return sha256_tagged_checked("bip324_ellswift_xonly_ecdh", buf[..], out_secret32, false) == SHA_OK;
+}
+
+#test "crypto elligator_swift: official BIP-324 decode, x-only ECDH, tagged secret & encode round-trip" #steps 200000000 {
+  // BIP-324 packet_encoding_test_vectors.csv row 1 (initiating = 1)
+  priv1: [32] u8; ell_ours1: [64] u8; ell_theirs1: [64] u8; out32: [32] u8; want32: [32] u8;
+  _ = cb_unhex("61062ea5071d800bbfd59e2e8b53d47d194b095ae5a4df04936b49772ef0d4d7", priv1[..]);
+  _ = cb_unhex("ec0adff257bbfe500c188c80b4fdd640f6b45a482bbc15fc7cef5931deff0aa186f6eb9bba7b85dc4dcc28b28722de1e3d9108b985e2967045668f66098e475b", ell_ours1[..]);
+  _ = cb_unhex("a4a94dfce69b4a2a0a099313d10f9f7e7d649d60501c9e1d274c300e0d89aafaffffffffffffffffffffffffffffffffffffffffffffffffffffffff8faf88d5", ell_theirs1[..]);
+  #assert ellswift_decode(ell_ours1[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("19e965bc20fc40614e33f2f82d4eeff81b5e7516b12a5c6c0d6053527eba0923", want32[..])) == CB_MAX64;
+  #assert ellswift_decode(ell_theirs1[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("0c71defa3fafd74cb835102acd81490963f6b72d889495e06561375bd65f6ffc", want32[..])) == CB_MAX64;
+  #assert ellswift_ecdh_xonly(priv1[..], ell_theirs1[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("4eb2bf85bd00939468ea2abb25b63bc642e3d1eb8b967fb90caa2d89e716050e", want32[..])) == CB_MAX64;
+  #assert ellswift_ecdh_bip324(priv1[..], ell_theirs1[..], ell_ours1[..], true, out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("c6992a117f5edbea70c3f511d32d26b9798be4b81a62eaee1a5acaa8459a3592", want32[..])) == CB_MAX64;
+
+  // BIP-324 packet_encoding_test_vectors.csv row 999 (initiating = 0, u == p -> 0 remap, t == 0 remap!)
+  priv2: [32] u8; ell_ours2: [64] u8; ell_theirs2: [64] u8;
+  _ = cb_unhex("6f312890ec83bbb26798abaadd574684a53e74ccef7953b790fcc29409080246", priv2[..]);
+  _ = cb_unhex("a8785af31c029efc82fa9fc677d7118031358d7c6a25b5779a9b900e5ccd94aac97eb36a3c5dbcdb2ca5843cc4c2fe0aaa46d10eb3d233a81c3dde476da00eef", ell_ours2[..]);
+  _ = cb_unhex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f0000000000000000000000000000000000000000000000000000000000000000", ell_theirs2[..]);
+  #assert ellswift_decode(ell_theirs2[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("edd1fd3e327ce90cc7a3542614289aee9682003e9cf7dcc9cf2ca9743be5aa0c", want32[..])) == CB_MAX64;
+  #assert ellswift_ecdh_bip324(priv2[..], ell_theirs2[..], ell_ours2[..], false, out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("a6f79eb08243b6f65dbe42bfe4a6cf3f131d6963fa5d06c770a18f7b9c489b78", want32[..])) == CB_MAX64;
+
+  // Encode -> Decode round-trip across all 8 cases (0..7) with exact BIP-324 t byte checks
+  x_orig: [32] u8;
+  _ = cb_unhex("19e965bc20fc40614e33f2f82d4eeff81b5e7516b12a5c6c0d6053527eba0923", x_orig[..]);
+  ell_enc: [64] u8; u_try: [32] u8;
+  u_try[31] = 1;
+  want_t0 := [8] u8.[0x17, 0xa7, 0x4d, 0x7a, 0xe8, 0x58, 0xb2, 0x85];
+  for c: 0..<8 {
+    #assert ellswift_encode_with_u(x_orig[..], u_try[..], c, ell_enc[..]);
+    #assert ell_enc[32] == want_t0[c];
+    #assert ellswift_decode(ell_enc[..], out32[..]);
+    #assert cb_ct_equal(out32[..], x_orig[..]) == CB_MAX64;
+  }
+
+  // Decode exceptional case u^3 + 7 + t^2 == 0 (u=5, t=350ae3b4...)
+  ell_exc: [64] u8;
+  ell_exc[31] = 5;
+  _ = cb_unhex("350ae3b48047adacdeea49fb8a0b289a94f726801078408aba79631fa7a1b6ba", ell_exc[32..<64]);
+  #assert ellswift_decode(ell_exc[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("aaee74bef85ee588ed43aa2a45b30e457127b97a48a8cfdff4de85545d2f1ccf", want32[..])) == CB_MAX64;
+
+  // Error & rejection paths: bounds, invalid x, u==0, -x-u valid, s==0, rad non-sq, s non-sq, r==0 odd case, bad priv
+  #assert !ellswift_decode(ell_exc[0..<63], out32[..]) && !ellswift_decode(ell_exc[..], out32[0..<31]);
+  #assert !ellswift_encode_with_u(x_orig[0..<31], u_try[..], 0, ell_enc[..]);
+  #assert !ellswift_encode_with_u(x_orig[..], u_try[0..<31], 0, ell_enc[..]);
+  #assert !ellswift_encode_with_u(x_orig[..], u_try[..], 0, ell_enc[0..<63]);
+  #assert !ellswift_encode_with_u(x_orig[..], u_try[..], -1, ell_enc[..]);
+  #assert !ellswift_encode_with_u(x_orig[..], u_try[..], 8, ell_enc[..]);
+  bad_x: [32] u8; bad_x[31] = 5;
+  #assert !ellswift_encode_with_u(bad_x[..], u_try[..], 0, ell_enc[..]);
+  for j: 0..<32 { bad_x[j] = 0xFF; } // >= p -> sf_load_strict fails
+  #assert !ellswift_encode_with_u(bad_x[..], u_try[..], 0, ell_enc[..]);
+  u_zero: [32] u8;
+  #assert !ellswift_encode_with_u(x_orig[..], u_zero[..], 0, ell_enc[..]);
+  u_try[31] = 4;  #assert !ellswift_encode_with_u(x_orig[..], u_try[..], 0, ell_enc[..]); // -x-u valid
+  u_try[31] = 10; #assert !ellswift_encode_with_u(x_orig[..], u_try[..], 0, ell_enc[..]); // even s non-sq
+  #assert !ellswift_encode_with_u(x_orig[..], x_orig[..], 2, ell_enc[..]); // odd s == 0
+  u_try[31] = 2;  #assert !ellswift_encode_with_u(x_orig[..], u_try[..], 2, ell_enc[..]); // odd rad non-sq
+  u_try[31] = 3;  #assert !ellswift_encode_with_u(x_orig[..], u_try[..], 2, ell_enc[..]); // odd s non-sq
+  x_r0: [32] u8; _ = cb_unhex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa9fffffd6b", x_r0[..]);
+  u_try[31] = 1;
+  #assert ellswift_encode_with_u(x_r0[..], u_try[..], 2, ell_enc[..]);
+  #assert !ellswift_encode_with_u(x_r0[..], u_try[..], 3, ell_enc[..]); // r == 0 && (case & 1) != 0
+  #assert !ellswift_ecdh_xonly(priv1[0..<31], ell_theirs1[..], out32[..]);
+  #assert !ellswift_ecdh_xonly(priv1[..], ell_theirs1[0..<63], out32[..]);
+  #assert !ellswift_ecdh_xonly(priv1[..], ell_theirs1[..], out32[0..<31]);
+  #assert !ellswift_ecdh_xonly(u_zero[..], ell_theirs1[..], out32[..]); // zero priv
+  #assert !ellswift_ecdh_xonly(bad_x[..], ell_theirs1[..], out32[..]);  // >= n priv
+  #assert !ellswift_ecdh_bip324(priv1[0..<31], ell_theirs1[..], ell_ours1[..], true, out32[..]);
+  #assert !ellswift_ecdh_bip324(priv1[..], ell_theirs1[0..<63], ell_ours1[..], true, out32[..]);
+  #assert !ellswift_ecdh_bip324(priv1[..], ell_theirs1[..], ell_ours1[0..<63], true, out32[..]);
+  #assert !ellswift_ecdh_bip324(priv1[..], ell_theirs1[..], ell_ours1[..], true, out32[0..<31]);
+  #assert !ellswift_ecdh_bip324(u_zero[..], ell_theirs1[..], ell_ours1[..], true, out32[..]);
+}

@@ -1,0 +1,1186 @@
+// #authority BLS12-381 pairing-friendly curve & IETF BLS Signatures (MinPk, RFC 9380 + EIP-2537).
+// Implements:
+//   - 6x64 CIOS Montgomery Fp, Fp2 (u^2 + 1), Fp6 (v^3 - (1+u)), Fp12 (w^2 - v)
+//   - G1 (y^2 = x^3 + 4) & G2 (y^2 = x^3 + 4*(1+u)) Jacobian arithmetic
+//   - ZCash/IETF 48-byte G1 & 96-byte G2 compressed encoding + fast endomorphism subgroup checks
+//   - Optimal Ate pairing (sparse 6-bit |x| Miller loop + 014 sparse line mul + 5-pow_x final exp)
+//   - RFC 9380 hash_to_g2 (XMD:SHA-256 + SWU on E'_2 + 3-isogeny + fast cofactor clear)
+//   - Public C-ABI exports: bls12_381_pk_from_sk, bls12_381_sign, bls12_381_verify,
+//     bls12_381_aggregate_sigs, bls12_381_aggregate_pks, bls12_381_verify_aggregate, bls12_381_pairing_check
+#load "./sha256.coax";
+#load "./cbor.coax";
+#authority;
+
+BlsFp :: struct { l: [6] u64; }
+BlsFp2 :: struct { c0: BlsFp; c1: BlsFp; }
+BlsFp6 :: struct { c0: BlsFp2; c1: BlsFp2; c2: BlsFp2; }
+BlsFp12 :: struct { c0: BlsFp6; c1: BlsFp6; }
+BlsG1 :: struct { x: BlsFp; y: BlsFp; z: BlsFp; }
+BlsG2 :: struct { x: BlsFp2; y: BlsFp2; z: BlsFp2; }
+BlsG1Aff :: struct { x: BlsFp; y: BlsFp; inf: bool; }
+BlsG2Aff :: struct { x: BlsFp2; y: BlsFp2; inf: bool; }
+
+// BLS12-381 prime p (381 bits, top 3 bits zero) and Montgomery R = 2^384 constants
+BLS_P :: BlsFp.{ l = [6] u64.[0xb9feffffffffaaab, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a] };
+BLS_PM2 :: BlsFp.{ l = [6] u64.[0xb9feffffffffaaa9, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a] };
+BLS_P1D4 :: BlsFp.{ l = [6] u64.[0xee7fbfffffffeaab, 0x07aaffffac54ffff, 0xd9cc34a83dac3d89, 0xd91dd2e13ce144af, 0x92c6e9ed90d2eb35, 0x0680447a8e5ff9a6] };
+BLS_N0 :: cast(u64) 0x89f3fffcfffcfffd;
+BLS_ONE_M :: BlsFp.{ l = [6] u64.[0x760900000002fffd, 0xebf4000bc40c0002, 0x5f48985753c758ba, 0x77ce585370525745, 0x5c071a97a256ec6d, 0x15f65ec3fa80e493] };
+BLS_R2 :: BlsFp.{ l = [6] u64.[0xf4df1f341c341746, 0x0a76e6a609d104f1, 0x8de5476c4c95b6d5, 0x67eb88a9939d83c0, 0x9a793e85b519952d, 0x11988fe592cae3aa] };
+BLS_B1_M :: BlsFp.{ l = [6] u64.[0xaa270000000cfff3, 0x53cc0032fc34000a, 0x478fe97a6b0a807f, 0xb1d37ebee6ba24d7, 0x8ec9733bbf78ab2f, 0x09d645513d83de7e] };
+BLS_INV2_M :: BlsFp.{ l = [6] u64.[0x1804000000015554, 0x855000053ab00001, 0x633cb57c253c276f, 0x6e22d1ec31ebb502, 0xd3916126f2d14ca2, 0x17fbb8571a006596] };
+BLS_2_512_M :: BlsFp.{ l = [6] u64.[0x8a7ba1b15a97350a, 0x0c7e74327197dea9, 0xbf0ee5ad64fb514f, 0x8f272f5425d59a08, 0xe50279e5b0ead8e5, 0x0bedea03f4608a4a] };
+// Scalar order r (4x64) and seed |x| (x = -0xd201000000010000)
+BLS_R :: [4] u64.[0xffffffff00000001, 0x53bda402fffe5bfe, 0x3339d80809a1d805, 0x73eda753299d7d48];
+BLS_ABS_X :: cast(u64) 0xd201000000010000;
+
+// G1 generator (Montgomery) & G1 endomorphism cube root of unity beta (x^2 * P == (beta * x, -y))
+BLS_G1_X_M :: BlsFp.{ l = [6] u64.[0x5cb38790fd530c16, 0x7817fc679976fff5, 0x154f95c7143ba1c1, 0xf0ae6acdf3d0e747, 0xedce6ecc21dbf440, 0x120177419e0bfb75] };
+BLS_G1_Y_M :: BlsFp.{ l = [6] u64.[0xbaac93d50ce72271, 0x8c22631a7918fd8e, 0xdd595f13570725ce, 0x51ac582950405194, 0x0e1c8c3fad0059c0, 0x0bbc3efc5008a26a] };
+BLS_G1_BETA_M :: BlsFp.{ l = [6] u64.[0x30f1361b798a64e8, 0xf3b8ddab7ece5a2a, 0x16a8ca3ac61577f7, 0xc26a2ff874fd029b, 0x3636b76660701c6e, 0x051ba4ab241b6160] };
+
+// G2 endomorphism psi(x, y) = (conj(x) * psi_cx, conj(y) * psi_cy), psi2(x, y) = (x * psi2_cx, -y)
+BLS_PSI_CX_C1_M :: BlsFp.{ l = [6] u64.[0x890dc9e4867545c3, 0x2af322533285a5d5, 0x50880866309b7e2c, 0xa20d1b8c7e881024, 0x14e4f04fe2db9068, 0x14e56d3f1564853a] };
+BLS_PSI_CY_M :: BlsFp2.{
+  c0 = BlsFp.{ l = [6] u64.[0x3e2f585da55c9ad1, 0x4294213d86c18183, 0x382844c88b623732, 0x92ad2afd19103e18, 0x1d794e4fac7cf0b9, 0x0bd592fc7d825ec8] },
+  c1 = BlsFp.{ l = [6] u64.[0x7bcfa7a25aa30fda, 0xdc17dec12a927e7c, 0x2f088dd86b4ebef1, 0xd1ca2087da74d4a7, 0x2da2596696cebc1d, 0x0e2b7eedbbfd87d2] }
+};
+BLS_PSI2_CX_M :: BlsFp.{ l = [6] u64.[0xcd03c9e48671f071, 0x5dab22461fcda5d2, 0x587042afd3851b95, 0x8eb60ebe01bacb9e, 0x03f97d6e83d050d2, 0x18f0206554638741] };
+
+// Frobenius constants xi^(j*(p^k - 1)/6) for k = 1, 2 (Montgomery)
+BLS_F1_1 :: BlsFp2.{
+  c0 = BlsFp.{ l = [6] u64.[0x07089552b319d465, 0xc6695f92b50a8313, 0x97e83cccd117228f, 0xa35baecab2dc29ee, 0x1ce393ea5daace4d, 0x08f2220fb0fb66eb] },
+  c1 = BlsFp.{ l = [6] u64.[0xb2f66aad4ce5d646, 0x5842a06bfc497cec, 0xcf4895d42599d394, 0xc11b9cba40a8e8d0, 0x2e3813cbe5a0de89, 0x110eefda88847faf] }
+};
+BLS_F1_2 :: BlsFp2.{ c1 = BLS_PSI2_CX_M };
+BLS_F1_3 :: BlsFp2.{ c0 = BLS_PSI_CY_M.c1, c1 = BLS_PSI_CY_M.c1 };
+BLS_F1_4 :: BlsFp2.{ c0 = BLS_PSI_CX_C1_M };
+BLS_F1_5 :: BlsFp2.{
+  c0 = BlsFp.{ l = [6] u64.[0x82d83cf50dbce43f, 0xa2813e53df9d018f, 0xc6f0caa53c65e181, 0x7525cf528d50fe95, 0x4a85ed50f4798a6b, 0x171da0fd6cf8eebd] },
+  c1 = BlsFp.{ l = [6] u64.[0x3726c30af242c66c, 0x7c2ac1aad1b6fe70, 0xa04007fbba4b14a2, 0xef517c3266341429, 0x0095ba654ed2226b, 0x02e370eccc86f7dd] }
+};
+BLS_F2_1 :: BlsFp.{ l = [6] u64.[0xecfb361b798dba3a, 0xc100ddb891865a2c, 0x0ec08ff1232bda8e, 0xd5c13cc6f1ca4721, 0x47222a47bf7b5c04, 0x0110f184e51c5f59] };
+BLS_F2_2 :: BLS_G1_BETA_M;
+BLS_F2_3 :: BlsFp.{ l = [6] u64.[0x43f5fffffffcaaae, 0x32b7fff2ed47fffd, 0x07e83a49a2e99d69, 0xeca8f3318332bb7a, 0xef148d1ea0f4c069, 0x040ab3263eff0206] };
+BLS_F2_4 :: BLS_PSI2_CX_M;
+BLS_F2_5 :: BLS_PSI_CX_C1_M;
+
+// RFC 9380 Appendix E.3 G2 3-isogeny & SWU constants (Montgomery)
+BLS_SWU_240_M  :: BlsFp.{ l = [6] u64.[0xe53a000003135242, 0x01080c0fdef80285, 0xe7889edbe340f6bd, 0x0b51375126310601, 0x02d6985717c744ab, 0x1220b4e979ea5467] };
+BLS_SWU_1012_M :: BlsFp.{ l = [6] u64.[0x22ea00000cf89db2, 0x6ec832df71380aa4, 0x6e1b94403db5a66e, 0x75bf3c53a79473ba, 0x3dd3a569412c0a34, 0x125cdb5e74dc4fd1] };
+BLS_ISO_12_M   :: BlsFp.{ l = [6] u64.[0x447600000027552e, 0xdcb8009a43480020, 0x6f7ee9ce4a6e8b59, 0xb10330b7c0a95bc6, 0x6140b1fcfb1e54b7, 0x0381be097f0bb4e1] };
+BLS_ISO_18_M   :: BlsFp.{ l = [6] u64.[0x66b10000003affc5, 0xcb1400e764ec0030, 0xa73e5eb56fa5d106, 0x8984c913a0fe09a9, 0x11e10afb78ad7f13, 0x05429d0e3e918f52] };
+BLS_ISO_72_M   :: BlsFp.{ l = [6] u64.[0x9ac4000000ebff14, 0x2c50039d93b000c1, 0x9cf97ad5be97441b, 0x2613244e83f826a6, 0x47842bede2b5fc4e, 0x150a7438fa463d48] };
+BLS_ISO_216_M  :: BlsFp.{ l = [6] u64.[0x5c4e000002c4a7e6, 0x47980adb58680245, 0x088acb3f4e63e009, 0xa94ad5e1a4de4e75, 0x4055345d218a9b3b, 0x0b1d38d67bd2eaa4] };
+BLS_ISO_432_M  :: BlsFp.{ l = [6] u64.[0xb89c000005894fcc, 0x8f3015b6b0d0048a, 0x1115967e9cc7c012, 0x5295abc349bc9cea, 0x80aa68ba43153677, 0x163a71acf7a5d548] };
+BLS_ISO_XN0_M  :: BlsFp.{ l = [6] u64.[0x47f671c71ce05e62, 0x06dd57071206393e, 0x7c80cd2af3fd71a2, 0x048103ea9e6cd062, 0xc54516acc8d037f6, 0x13808f550920ea41] };
+BLS_ISO_XN1_M  :: BlsFp.{ l = [6] u64.[0x5fe55555554c71d0, 0x873fffdd236aaaa3, 0x6a6b4619b26ef918, 0x21c2888408874945, 0x2836cda7028cabc5, 0x0ac73310a7fd5abd] };
+BLS_ISO_XN2_C0 :: BlsFp.{ l = [6] u64.[0x0a0c5555555971c3, 0xdb0c00101f9eaaae, 0xb1fb2f941d797997, 0xd3960742ef416e1c, 0xb70040e2c20556f4, 0x149d7861e581393b] };
+BLS_ISO_XN2_C1 :: BlsFp.{ l = [6] u64.[0xaff2aaaaaaa638e8, 0x439fffee91b55551, 0xb535a30cd9377c8c, 0x90e144420443a4a2, 0x941b66d3814655e2, 0x0563998853fead5e] };
+BLS_ISO_XN3_M  :: BlsFp.{ l = [6] u64.[0x40aac71c71c725ed, 0x190955557a84e38e, 0xd817050a8f41abc3, 0xd86485d4c87f6fb1, 0x696eb479f885d059, 0x198e1a74328002d2] };
+BLS_ISO_YN0_M  :: BlsFp.{ l = [6] u64.[0x96d8f684bdfc77be, 0xb530e4f43b66d0e2, 0x184a88ff379652fd, 0x57cb23ecfae804e1, 0x0fd2e39eada3eba9, 0x08c8055e31c5d5c3] };
+BLS_ISO_YN1_M  :: BlsFp.{ l = [6] u64.[0xbf0a71c71c91b406, 0x4d6d55d28b7638fd, 0x9d82f98e5f205aee, 0xa27aa27b1d1a18d5, 0x02c3b2b2d2938e86, 0x0c7d13420b09807f] };
+BLS_ISO_YN2_C0 :: BlsFp.{ l = [6] u64.[0xd7f9555555531c74, 0x21cffff748daaaa8, 0x5a9ad1866c9bbe46, 0x4870a2210221d251, 0x4a0db369c0a32af1, 0x02b1ccc429ff56af] };
+BLS_ISO_YN2_C1 :: BlsFp.{ l = [6] u64.[0xe205aaaaaaac8e37, 0xfcdc000768795556, 0x0c96011a8a1537dd, 0x1c06a963f163406e, 0x010df44c82a881e6, 0x174f45260f808feb] };
+BLS_ISO_YN3_M  :: BlsFp.{ l = [6] u64.[0xa470bda12f67f35c, 0xc0fe38e23327b425, 0xc9d3d0f2c6f0678d, 0x1c55c9935b5a982e, 0x27f6c0e2f0746764, 0x117c5e6e28aa9054] };
+
+// ------------------------------------------------ 6x64 CIOS Montgomery Fp
+
+BlsAdc :: struct { sum: u64; carry: u64; }
+BlsSbb :: struct { diff: u64; borrow: u64; }
+
+bls_adc :: (a: u64, b: u64, c: u64) -> BlsAdc #inline #effects(all) {
+  s1 := add_wrap(a, b);
+  c1: u64 = ifx s1 < a then 1 else 0;
+  s2 := add_wrap(s1, c);
+  c2: u64 = ifx s2 < s1 then 1 else 0;
+  return BlsAdc.{ sum = s2, carry = c1 + c2 };
+}
+
+bls_sbb :: (a: u64, b: u64, br: u64) -> BlsSbb #inline #effects(all) {
+  d1 := sub_wrap(a, b);
+  b1: u64 = ifx a < b then 1 else 0;
+  d2 := sub_wrap(d1, br);
+  b2: u64 = ifx d1 < br then 1 else 0;
+  return BlsSbb.{ diff = d2, borrow = b1 + b2 };
+}
+
+bls_is_zero64 :: (x: u64) -> u64 #inline #effects(all) {
+  return 1 ^ ((x | sub_wrap(0, x)) >> 63);
+}
+
+bls_fp_is_zero :: (a: BlsFp) -> u64 #inline #effects(all) {
+  return bls_is_zero64(a.l[0] | a.l[1] | a.l[2] | a.l[3] | a.l[4] | a.l[5]);
+}
+
+bls_fp_eq :: (a: BlsFp, b: BlsFp) -> u64 #inline #effects(all) {
+  return bls_is_zero64(
+    (a.l[0] ^ b.l[0]) | (a.l[1] ^ b.l[1]) | (a.l[2] ^ b.l[2]) |
+    (a.l[3] ^ b.l[3]) | (a.l[4] ^ b.l[4]) | (a.l[5] ^ b.l[5])
+  );
+}
+
+bls_fp_select :: (bit: u64, a: BlsFp, b: BlsFp) -> BlsFp #inline #effects(all) {
+  m := cb_mask(bit);
+  return BlsFp.{ l = [6] u64.[
+    cb_ct_select64(m, a.l[0], b.l[0]), cb_ct_select64(m, a.l[1], b.l[1]),
+    cb_ct_select64(m, a.l[2], b.l[2]), cb_ct_select64(m, a.l[3], b.l[3]),
+    cb_ct_select64(m, a.l[4], b.l[4]), cb_ct_select64(m, a.l[5], b.l[5])
+  ] };
+}
+
+bls_fp_lt_p :: (a: BlsFp) -> u64 #inline #effects(all) {
+  d0 := bls_sbb(a.l[0], BLS_P.l[0], 0);
+  d1 := bls_sbb(a.l[1], BLS_P.l[1], d0.borrow);
+  d2 := bls_sbb(a.l[2], BLS_P.l[2], d1.borrow);
+  d3 := bls_sbb(a.l[3], BLS_P.l[3], d2.borrow);
+  d4 := bls_sbb(a.l[4], BLS_P.l[4], d3.borrow);
+  d5 := bls_sbb(a.l[5], BLS_P.l[5], d4.borrow);
+  return d5.borrow;
+}
+
+bls_fp_cond_sub_p :: (a: BlsFp) -> BlsFp #inline #effects(all) {
+  d0 := bls_sbb(a.l[0], BLS_P.l[0], 0);
+  d1 := bls_sbb(a.l[1], BLS_P.l[1], d0.borrow);
+  d2 := bls_sbb(a.l[2], BLS_P.l[2], d1.borrow);
+  d3 := bls_sbb(a.l[3], BLS_P.l[3], d2.borrow);
+  d4 := bls_sbb(a.l[4], BLS_P.l[4], d3.borrow);
+  d5 := bls_sbb(a.l[5], BLS_P.l[5], d4.borrow);
+  return bls_fp_select(d5.borrow, a, BlsFp.{ l = [6] u64.[d0.diff, d1.diff, d2.diff, d3.diff, d4.diff, d5.diff] });
+}
+
+bls_fp_add :: (a: BlsFp, b: BlsFp) -> BlsFp #inline #effects(all) {
+  s0 := bls_adc(a.l[0], b.l[0], 0);
+  s1 := bls_adc(a.l[1], b.l[1], s0.carry);
+  s2 := bls_adc(a.l[2], b.l[2], s1.carry);
+  s3 := bls_adc(a.l[3], b.l[3], s2.carry);
+  s4 := bls_adc(a.l[4], b.l[4], s3.carry);
+  s5 := bls_adc(a.l[5], b.l[5], s4.carry);
+  return bls_fp_cond_sub_p(BlsFp.{ l = [6] u64.[s0.sum, s1.sum, s2.sum, s3.sum, s4.sum, s5.sum] });
+}
+
+bls_fp_sub :: (a: BlsFp, b: BlsFp) -> BlsFp #inline #effects(all) {
+  d0 := bls_sbb(a.l[0], b.l[0], 0);
+  d1 := bls_sbb(a.l[1], b.l[1], d0.borrow);
+  d2 := bls_sbb(a.l[2], b.l[2], d1.borrow);
+  d3 := bls_sbb(a.l[3], b.l[3], d2.borrow);
+  d4 := bls_sbb(a.l[4], b.l[4], d3.borrow);
+  d5 := bls_sbb(a.l[5], b.l[5], d4.borrow);
+  m := cb_mask(d5.borrow);
+  s0 := bls_adc(d0.diff, BLS_P.l[0] & m, 0);
+  s1 := bls_adc(d1.diff, BLS_P.l[1] & m, s0.carry);
+  s2 := bls_adc(d2.diff, BLS_P.l[2] & m, s1.carry);
+  s3 := bls_adc(d3.diff, BLS_P.l[3] & m, s2.carry);
+  s4 := bls_adc(d4.diff, BLS_P.l[4] & m, s3.carry);
+  s5 := bls_adc(d5.diff, BLS_P.l[5] & m, s4.carry);
+  return BlsFp.{ l = [6] u64.[s0.sum, s1.sum, s2.sum, s3.sum, s4.sum, s5.sum] };
+}
+
+bls_fp_neg :: (a: BlsFp) -> BlsFp #inline #effects(all) {
+  return bls_fp_select(bls_fp_is_zero(a), BlsFp.{}, bls_fp_sub(BLS_P, a));
+}
+
+bls_fp_dbl :: (a: BlsFp) -> BlsFp #inline #effects(all) {
+  return bls_fp_add(a, a);
+}
+
+// 6x64 CIOS Montgomery multiplication (p < 2^381 -> zero overflow in 7-limb accumulator)
+bls_fp_mul :: (a: BlsFp, b: BlsFp) -> BlsFp #inline #effects(all) {
+  t: [7] u64;
+  for i: 0..<6 {
+    ai := a.l[i];
+    c: u64 = 0;
+    for j: 0..<6 {
+      p := mul_wide(ai, b.l[j]);
+      s := bls_adc(t[j], p.lo, c);
+      t[j] = s.sum;
+      c = p.hi + s.carry;
+    }
+    t[6] = c;
+
+    m := mul_wrap(t[0], BLS_N0);
+    q0 := mul_wide(m, BLS_P.l[0]);
+    c = q0.hi + (1 ^ bls_is_zero64(t[0]));
+    for j: 1..<6 {
+      q := mul_wide(m, BLS_P.l[j]);
+      r := bls_adc(t[j], q.lo, c);
+      t[j - 1] = r.sum;
+      c = q.hi + r.carry;
+    }
+    t[5] = t[6] + c;
+  }
+  return bls_fp_cond_sub_p(BlsFp.{ l = [6] u64.[t[0], t[1], t[2], t[3], t[4], t[5]] });
+}
+
+bls_fp_sqr :: (a: BlsFp) -> BlsFp #inline #effects(all) { return bls_fp_mul(a, a); }
+bls_fp_to_mont :: (a: BlsFp) -> BlsFp #inline #effects(all) { return bls_fp_mul(a, BLS_R2); }
+bls_fp_from_mont :: (a: BlsFp) -> BlsFp #inline #effects(all) { return bls_fp_mul(a, BlsFp.{ l = [6] u64.[1, 0, 0, 0, 0, 0] }); }
+
+bls_fp_pow :: (a: BlsFp, ex: BlsFp) -> BlsFp #effects(all) {
+  res := BLS_ONE_M;
+  base := a;
+  for limb: 0..<6 {
+    w := ex.l[limb];
+    for b: 0..<64 {
+      if ((w >> cast(u64) b) & 1) != 0 { res = bls_fp_mul(res, base); }
+      base = bls_fp_sqr(base);
+    }
+  }
+  return res;
+}
+
+bls_fp_inv :: (a: BlsFp) -> BlsFp #effects(all) {
+  return bls_fp_select(bls_fp_is_zero(a), BlsFp.{}, bls_fp_pow(a, BLS_PM2));
+}
+
+BlsFpRes :: struct { ok: bool; value: BlsFp; }
+
+// Fp square root (p == 3 mod 4 -> a^((p+1)/4))
+bls_fp_sqrt :: (a: BlsFp) -> BlsFpRes #effects(all) {
+  y := bls_fp_pow(a, BLS_P1D4);
+  return BlsFpRes.{ ok = bls_fp_eq(bls_fp_sqr(y), a) == 1, value = y };
+}
+
+// Lexicographically largest check for ZCash sort bit: 2 * a >= p (on canonical non-Montgomery a).
+bls_fp_is_largest :: (a_m: BlsFp) -> bool #effects(all) {
+  v := bls_fp_from_mont(a_m);
+  s0 := bls_adc(v.l[0], v.l[0], 0);
+  s1 := bls_adc(v.l[1], v.l[1], s0.carry);
+  s2 := bls_adc(v.l[2], v.l[2], s1.carry);
+  s3 := bls_adc(v.l[3], v.l[3], s2.carry);
+  s4 := bls_adc(v.l[4], v.l[4], s3.carry);
+  s5 := bls_adc(v.l[5], v.l[5], s4.carry);
+  return bls_fp_lt_p(BlsFp.{ l = [6] u64.[s0.sum, s1.sum, s2.sum, s3.sum, s4.sum, s5.sum] }) == 0;
+}
+
+bls_fp_load_be48 :: (b: [] u8, off: int) -> BlsFpRes #effects(all) {
+  v := BlsFp.{ l = [6] u64.[
+    cb_load_be64(b, off + 40).value, cb_load_be64(b, off + 32).value, cb_load_be64(b, off + 24).value,
+    cb_load_be64(b, off + 16).value, cb_load_be64(b, off + 8).value,  cb_load_be64(b, off).value
+  ] };
+  return BlsFpRes.{ ok = bls_fp_lt_p(v) != 0, value = bls_fp_to_mont(v) };
+}
+
+bls_fp_store_be48 :: (a_m: BlsFp, out: [] u8, off: int) #effects(all) {
+  v := bls_fp_from_mont(a_m);
+  _ = cb_store_be64(out, off,      v.l[5]); _ = cb_store_be64(out, off + 8,  v.l[4]);
+  _ = cb_store_be64(out, off + 16, v.l[3]); _ = cb_store_be64(out, off + 24, v.l[2]);
+  _ = cb_store_be64(out, off + 32, v.l[1]); _ = cb_store_be64(out, off + 40, v.l[0]);
+}
+
+// Reduce 64-byte big-endian integer modulo p -> Montgomery BlsFp (for RFC 9380 hash_to_field).
+bls_fp_from_be64_mod_p :: (b: [] u8, off: int) -> BlsFp #effects(all) {
+  // Split 64 bytes as hi (16 B = 2 limbs) * 2^384 + lo (48 B = 6 limbs).
+  // Reduce lo into [0, p) using cond_sub_p up to 5 times (since 2^384 / p < 6.16 -> wait: < 10!).
+  // Even simpler: split as top 32 B * 2^256 + bot 32 B (both < p strictly since 2^256 < p)!
+  lo := BlsFp.{ l = [6] u64.[
+    cb_load_be64(b, off + 56).value, cb_load_be64(b, off + 48).value,
+    cb_load_be64(b, off + 40).value, cb_load_be64(b, off + 32).value, 0, 0
+  ] };
+  hi := BlsFp.{ l = [6] u64.[
+    cb_load_be64(b, off + 24).value, cb_load_be64(b, off + 16).value,
+    cb_load_be64(b, off + 8).value,  cb_load_be64(b, off).value, 0, 0
+  ] };
+  // hi * 2^256 in Montgomery: hi_m * (2^256)_m; wait: bls_fp_mul(hi, BLS_2_512_M) = hi * 2^512 * 2^-384 = hi * 2^128!
+  // Better: hi_m = to_mont(hi), and (2^256)_m = to_mont(2^256) = mul(to_mont(1), ...) = bls_fp_to_mont(BlsFp{l[4]=1})!
+  p256_m := bls_fp_to_mont(BlsFp.{ l = [6] u64.[0, 0, 0, 0, 1, 0] });
+  return bls_fp_add(bls_fp_mul(bls_fp_to_mont(hi), p256_m), bls_fp_to_mont(lo));
+}
+
+// ------------------------------------------------ Fp2 = Fp[u] / (u^2 + 1), xi = 1 + u
+
+bls_fp2_one :: () -> BlsFp2 #inline #effects(all) { return BlsFp2.{ c0 = BLS_ONE_M }; }
+bls_fp2_is_zero :: (a: BlsFp2) -> u64 #inline #effects(all) { return bls_fp_is_zero(a.c0) & bls_fp_is_zero(a.c1); }
+bls_fp2_eq :: (a: BlsFp2, b: BlsFp2) -> u64 #inline #effects(all) { return bls_fp_eq(a.c0, b.c0) & bls_fp_eq(a.c1, b.c1); }
+bls_fp2_add :: (a: BlsFp2, b: BlsFp2) -> BlsFp2 #inline #effects(all) { return BlsFp2.{ c0 = bls_fp_add(a.c0, b.c0), c1 = bls_fp_add(a.c1, b.c1) }; }
+bls_fp2_sub :: (a: BlsFp2, b: BlsFp2) -> BlsFp2 #inline #effects(all) { return BlsFp2.{ c0 = bls_fp_sub(a.c0, b.c0), c1 = bls_fp_sub(a.c1, b.c1) }; }
+bls_fp2_dbl :: (a: BlsFp2) -> BlsFp2 #inline #effects(all) { return BlsFp2.{ c0 = bls_fp_dbl(a.c0), c1 = bls_fp_dbl(a.c1) }; }
+bls_fp2_neg :: (a: BlsFp2) -> BlsFp2 #inline #effects(all) { return BlsFp2.{ c0 = bls_fp_neg(a.c0), c1 = bls_fp_neg(a.c1) }; }
+bls_fp2_conj :: (a: BlsFp2) -> BlsFp2 #inline #effects(all) { return BlsFp2.{ c0 = a.c0, c1 = bls_fp_neg(a.c1) }; }
+bls_fp2_mul_fp :: (a: BlsFp2, s: BlsFp) -> BlsFp2 #inline #effects(all) { return BlsFp2.{ c0 = bls_fp_mul(a.c0, s), c1 = bls_fp_mul(a.c1, s) }; }
+bls_fp2_mul_xi :: (a: BlsFp2) -> BlsFp2 #inline #effects(all) { return BlsFp2.{ c0 = bls_fp_sub(a.c0, a.c1), c1 = bls_fp_add(a.c0, a.c1) }; }
+
+bls_fp2_mul :: (a: BlsFp2, b: BlsFp2) -> BlsFp2 #inline #effects(all) {
+  v0 := bls_fp_mul(a.c0, b.c0);
+  v1 := bls_fp_mul(a.c1, b.c1);
+  return BlsFp2.{
+    c0 = bls_fp_sub(v0, v1),
+    c1 = bls_fp_sub(bls_fp_sub(bls_fp_mul(bls_fp_add(a.c0, a.c1), bls_fp_add(b.c0, b.c1)), v0), v1)
+  };
+}
+
+bls_fp2_sqr :: (a: BlsFp2) -> BlsFp2 #inline #effects(all) {
+  ab := bls_fp_mul(a.c0, a.c1);
+  return BlsFp2.{
+    c0 = bls_fp_mul(bls_fp_add(a.c0, a.c1), bls_fp_sub(a.c0, a.c1)),
+    c1 = bls_fp_dbl(ab)
+  };
+}
+
+bls_fp2_inv :: (a: BlsFp2) -> BlsFp2 #effects(all) {
+  t := bls_fp_inv(bls_fp_add(bls_fp_sqr(a.c0), bls_fp_sqr(a.c1)));
+  return BlsFp2.{ c0 = bls_fp_mul(a.c0, t), c1 = bls_fp_neg(bls_fp_mul(a.c1, t)) };
+}
+
+BlsFp2Res :: struct { ok: bool; value: BlsFp2; }
+
+bls_fp2_sqrt :: (a: BlsFp2) -> BlsFp2Res #effects(all) {
+  if bls_fp2_is_zero(a) != 0 { return BlsFp2Res.{ ok = true }; }
+  norm := bls_fp_add(bls_fp_sqr(a.c0), bls_fp_sqr(a.c1));
+  dr := bls_fp_sqrt(norm);
+  if !dr.ok { return BlsFp2Res.{ ok = false }; }
+  // Since p == 3 mod 4 and a0^2 + a1^2 = delta^2, one of (a0 +- delta)/2 is always a square in Fp.
+  x0 := bls_fp_mul(bls_fp_add(a.c0, dr.value), BLS_INV2_M);
+  r0 := bls_fp_sqrt(x0);
+  if !r0.ok {
+    x0 = bls_fp_mul(bls_fp_sub(a.c0, dr.value), BLS_INV2_M);
+    r0 = bls_fp_sqrt(x0);
+  }
+  c0 := r0.value;
+  if bls_fp_is_zero(c0) != 0 {
+    r1 := bls_fp_sqrt(bls_fp_neg(a.c0));
+    return BlsFp2Res.{ ok = r1.ok, value = BlsFp2.{ c1 = r1.value } };
+  }
+  c1 := bls_fp_mul(a.c1, bls_fp_inv(bls_fp_dbl(c0)));
+  return BlsFp2Res.{ ok = true, value = BlsFp2.{ c0 = c0, c1 = c1 } };
+}
+
+bls_fp2_is_largest :: (a: BlsFp2) -> bool #effects(all) {
+  if bls_fp_is_zero(a.c1) == 0 { return bls_fp_is_largest(a.c1); }
+  return bls_fp_is_largest(a.c0);
+}
+
+bls_fp2_sgn0 :: (a: BlsFp2) -> u64 #effects(all) {
+  v0 := bls_fp_from_mont(a.c0);
+  if bls_fp_is_zero(v0) == 0 { return v0.l[0] & 1; }
+  return bls_fp_from_mont(a.c1).l[0] & 1;
+}
+
+// ------------------------------------------------ Fp6 & Fp12 Tower
+
+bls_fp6_add :: (a: BlsFp6, b: BlsFp6) -> BlsFp6 #inline #effects(all) {
+  return BlsFp6.{ c0 = bls_fp2_add(a.c0, b.c0), c1 = bls_fp2_add(a.c1, b.c1), c2 = bls_fp2_add(a.c2, b.c2) };
+}
+bls_fp6_sub :: (a: BlsFp6, b: BlsFp6) -> BlsFp6 #inline #effects(all) {
+  return BlsFp6.{ c0 = bls_fp2_sub(a.c0, b.c0), c1 = bls_fp2_sub(a.c1, b.c1), c2 = bls_fp2_sub(a.c2, b.c2) };
+}
+bls_fp6_neg :: (a: BlsFp6) -> BlsFp6 #inline #effects(all) {
+  return BlsFp6.{ c0 = bls_fp2_neg(a.c0), c1 = bls_fp2_neg(a.c1), c2 = bls_fp2_neg(a.c2) };
+}
+bls_fp6_mul_v :: (a: BlsFp6) -> BlsFp6 #inline #effects(all) {
+  return BlsFp6.{ c0 = bls_fp2_mul_xi(a.c2), c1 = a.c0, c2 = a.c1 };
+}
+
+bls_fp6_mul :: (a: BlsFp6, b: BlsFp6) -> BlsFp6 #effects(all) {
+  t0 := bls_fp2_mul(a.c0, b.c0);
+  t1 := bls_fp2_mul(a.c1, b.c1);
+  t2 := bls_fp2_mul(a.c2, b.c2);
+  c0 := bls_fp2_add(t0, bls_fp2_mul_xi(bls_fp2_sub(bls_fp2_sub(bls_fp2_mul(bls_fp2_add(a.c1, a.c2), bls_fp2_add(b.c1, b.c2)), t1), t2)));
+  c1 := bls_fp2_add(bls_fp2_sub(bls_fp2_sub(bls_fp2_mul(bls_fp2_add(a.c0, a.c1), bls_fp2_add(b.c0, b.c1)), t0), t1), bls_fp2_mul_xi(t2));
+  c2 := bls_fp2_add(bls_fp2_sub(bls_fp2_sub(bls_fp2_mul(bls_fp2_add(a.c0, a.c2), bls_fp2_add(b.c0, b.c2)), t0), t2), t1);
+  return BlsFp6.{ c0 = c0, c1 = c1, c2 = c2 };
+}
+
+bls_fp6_mul_01 :: (a: BlsFp6, b0: BlsFp2, b1: BlsFp2) -> BlsFp6 #effects(all) {
+  t0 := bls_fp2_mul(a.c0, b0);
+  t1 := bls_fp2_mul(a.c1, b1);
+  c0 := bls_fp2_add(t0, bls_fp2_mul_xi(bls_fp2_mul(a.c2, b1)));
+  c1 := bls_fp2_sub(bls_fp2_sub(bls_fp2_mul(bls_fp2_add(a.c0, a.c1), bls_fp2_add(b0, b1)), t0), t1);
+  c2 := bls_fp2_add(bls_fp2_mul(a.c2, b0), t1);
+  return BlsFp6.{ c0 = c0, c1 = c1, c2 = c2 };
+}
+
+bls_fp6_inv :: (a: BlsFp6) -> BlsFp6 #effects(all) {
+  t0 := bls_fp2_sub(bls_fp2_sqr(a.c0), bls_fp2_mul_xi(bls_fp2_mul(a.c1, a.c2)));
+  t1 := bls_fp2_sub(bls_fp2_mul_xi(bls_fp2_sqr(a.c2)), bls_fp2_mul(a.c0, a.c1));
+  t2 := bls_fp2_sub(bls_fp2_sqr(a.c1), bls_fp2_mul(a.c0, a.c2));
+  den := bls_fp2_add(bls_fp2_mul(a.c0, t0), bls_fp2_mul_xi(bls_fp2_add(bls_fp2_mul(a.c2, t1), bls_fp2_mul(a.c1, t2))));
+  inv_d := bls_fp2_inv(den);
+  return BlsFp6.{ c0 = bls_fp2_mul(t0, inv_d), c1 = bls_fp2_mul(t1, inv_d), c2 = bls_fp2_mul(t2, inv_d) };
+}
+
+bls_fp12_one :: () -> BlsFp12 #inline #effects(all) { return BlsFp12.{ c0 = BlsFp6.{ c0 = bls_fp2_one() } }; }
+bls_fp12_conj :: (a: BlsFp12) -> BlsFp12 #inline #effects(all) { return BlsFp12.{ c0 = a.c0, c1 = bls_fp6_neg(a.c1) }; }
+
+bls_fp12_is_one :: (a: BlsFp12) -> bool #effects(all) {
+  ok := bls_fp2_eq(a.c0.c0, bls_fp2_one()) & bls_fp2_is_zero(a.c0.c1) & bls_fp2_is_zero(a.c0.c2) &
+        bls_fp2_is_zero(a.c1.c0) & bls_fp2_is_zero(a.c1.c1) & bls_fp2_is_zero(a.c1.c2);
+  return ok == 1;
+}
+
+bls_fp12_mul :: (a: BlsFp12, b: BlsFp12) -> BlsFp12 #effects(all) {
+  t0 := bls_fp6_mul(a.c0, b.c0);
+  t1 := bls_fp6_mul(a.c1, b.c1);
+  c0 := bls_fp6_add(t0, bls_fp6_mul_v(t1));
+  c1 := bls_fp6_sub(bls_fp6_sub(bls_fp6_mul(bls_fp6_add(a.c0, a.c1), bls_fp6_add(b.c0, b.c1)), t0), t1);
+  return BlsFp12.{ c0 = c0, c1 = c1 };
+}
+
+bls_fp12_sqr :: (a: BlsFp12) -> BlsFp12 #effects(all) {
+  ab := bls_fp6_mul(a.c0, a.c1);
+  c0 := bls_fp6_sub(bls_fp6_sub(bls_fp6_mul(bls_fp6_add(a.c0, a.c1), bls_fp6_add(a.c0, bls_fp6_mul_v(a.c1))), ab), bls_fp6_mul_v(ab));
+  c1 := bls_fp6_add(ab, ab);
+  return BlsFp12.{ c0 = c0, c1 = c1 };
+}
+
+// Sparse M-type line evaluation multiply: a * ((l0 + l1*v) + (l4*v)*w) (13 Fp2 muls)
+bls_fp12_mul_014 :: (a: BlsFp12, l0: BlsFp2, l1: BlsFp2, l4: BlsFp2) -> BlsFp12 #effects(all) {
+  a0 := bls_fp6_mul_01(a.c0, l0, l1);
+  // a.c1 * (l4 * v) = (a1.c2 * l4 * xi, a1.c0 * l4, a1.c1 * l4)
+  a1 := BlsFp6.{ c0 = bls_fp2_mul_xi(bls_fp2_mul(a.c1.c2, l4)), c1 = bls_fp2_mul(a.c1.c0, l4), c2 = bls_fp2_mul(a.c1.c1, l4) };
+  c0 := bls_fp6_add(a0, bls_fp6_mul_v(a1));
+  c1 := bls_fp6_sub(bls_fp6_sub(bls_fp6_mul_01(bls_fp6_add(a.c0, a.c1), l0, bls_fp2_add(l1, l4)), a0), a1);
+  return BlsFp12.{ c0 = c0, c1 = c1 };
+}
+
+bls_fp12_inv :: (a: BlsFp12) -> BlsFp12 #effects(all) {
+  t := bls_fp6_inv(bls_fp6_sub(bls_fp6_mul(a.c0, a.c0), bls_fp6_mul_v(bls_fp6_mul(a.c1, a.c1))));
+  return BlsFp12.{ c0 = bls_fp6_mul(a.c0, t), c1 = bls_fp6_neg(bls_fp6_mul(a.c1, t)) };
+}
+
+bls_fp12_frob_p :: (a: BlsFp12) -> BlsFp12 #effects(all) {
+  return BlsFp12.{
+    c0 = BlsFp6.{
+      c0 = bls_fp2_conj(a.c0.c0),
+      c1 = bls_fp2_mul(bls_fp2_conj(a.c0.c1), BLS_F1_2),
+      c2 = bls_fp2_mul(bls_fp2_conj(a.c0.c2), BLS_F1_4)
+    },
+    c1 = BlsFp6.{
+      c0 = bls_fp2_mul(bls_fp2_conj(a.c1.c0), BLS_F1_1),
+      c1 = bls_fp2_mul(bls_fp2_conj(a.c1.c1), BLS_F1_3),
+      c2 = bls_fp2_mul(bls_fp2_conj(a.c1.c2), BLS_F1_5)
+    }
+  };
+}
+
+bls_fp12_frob_p2 :: (a: BlsFp12) -> BlsFp12 #effects(all) {
+  return BlsFp12.{
+    c0 = BlsFp6.{
+      c0 = a.c0.c0,
+      c1 = bls_fp2_mul_fp(a.c0.c1, BLS_F2_2),
+      c2 = bls_fp2_mul_fp(a.c0.c2, BLS_F2_4)
+    },
+    c1 = BlsFp6.{
+      c0 = bls_fp2_mul_fp(a.c1.c0, BLS_F2_1),
+      c1 = bls_fp2_mul_fp(a.c1.c1, BLS_F2_3),
+      c2 = bls_fp2_mul_fp(a.c1.c2, BLS_F2_5)
+    }
+  };
+}
+
+// Compute a^x where x = -BLS_ABS_X (in cyclotomic subgroup, a^(-|x|) = conj(a^|x|)).
+bls_fp12_pow_x :: (a: BlsFp12) -> BlsFp12 #effects(all) {
+  res := a;
+  for i: 0..<63 {
+    res = bls_fp12_sqr(res);
+    if ((BLS_ABS_X >> cast(u64) (62 - i)) & 1) != 0 { res = bls_fp12_mul(res, a); }
+  }
+  return bls_fp12_conj(res);
+}
+
+// ------------------------------------------------ G1 & G2 Jacobian Arithmetic & ZCash Compression
+
+bls_g1_dbl :: (p: BlsG1) -> BlsG1 #effects(all) {
+  if bls_fp_is_zero(p.z) != 0 { return BlsG1.{}; }
+  a := bls_fp_sqr(p.x);
+  b := bls_fp_sqr(p.y);
+  c := bls_fp_sqr(b);
+  d := bls_fp_dbl(bls_fp_sub(bls_fp_sub(bls_fp_sqr(bls_fp_add(p.x, b)), a), c));
+  e := bls_fp_add(bls_fp_dbl(a), a);
+  x3 := bls_fp_sub(bls_fp_sqr(e), bls_fp_dbl(d));
+  c8 := bls_fp_dbl(bls_fp_dbl(bls_fp_dbl(c)));
+  y3 := bls_fp_sub(bls_fp_mul(e, bls_fp_sub(d, x3)), c8);
+  z3 := bls_fp_mul(bls_fp_dbl(p.y), p.z);
+  return BlsG1.{ x = x3, y = y3, z = z3 };
+}
+
+bls_g1_add :: (p: BlsG1, q: BlsG1) -> BlsG1 #effects(all) {
+  if bls_fp_is_zero(p.z) != 0 { return q; }
+  if bls_fp_is_zero(q.z) != 0 { return p; }
+  z1_2 := bls_fp_sqr(p.z);
+  z2_2 := bls_fp_sqr(q.z);
+  u1 := bls_fp_mul(p.x, z2_2);
+  u2 := bls_fp_mul(q.x, z1_2);
+  s1 := bls_fp_mul(p.y, bls_fp_mul(z2_2, q.z));
+  s2 := bls_fp_mul(q.y, bls_fp_mul(z1_2, p.z));
+  h := bls_fp_sub(u2, u1);
+  r := bls_fp_sub(s2, s1);
+  if bls_fp_is_zero(h) != 0 {
+    if bls_fp_is_zero(r) != 0 { return bls_g1_dbl(p); }
+    return BlsG1.{};
+  }
+  h2 := bls_fp_sqr(h);
+  h3 := bls_fp_mul(h2, h);
+  u1h2 := bls_fp_mul(u1, h2);
+  x3 := bls_fp_sub(bls_fp_sub(bls_fp_sqr(r), h3), bls_fp_dbl(u1h2));
+  y3 := bls_fp_sub(bls_fp_mul(r, bls_fp_sub(u1h2, x3)), bls_fp_mul(s1, h3));
+  z3 := bls_fp_mul(bls_fp_mul(p.z, q.z), h);
+  return BlsG1.{ x = x3, y = y3, z = z3 };
+}
+
+bls_g1_mul_u64 :: (p: BlsG1, k: u64) -> BlsG1 #effects(all) {
+  acc := BlsG1.{};
+  for i: 0..<64 {
+    acc = bls_g1_dbl(acc);
+    if ((k >> cast(u64) (63 - i)) & 1) != 0 { acc = bls_g1_add(acc, p); }
+  }
+  return acc;
+}
+
+bls_g1_mul_limbs :: (p: BlsG1, s: [4] u64) -> BlsG1 #effects(all) {
+  acc := BlsG1.{};
+  for wi: 0..<4 {
+    w := s[3 - wi];
+    for bi: 0..<64 {
+      acc = bls_g1_dbl(acc);
+      if ((w >> cast(u64) (63 - bi)) & 1) != 0 { acc = bls_g1_add(acc, p); }
+    }
+  }
+  return acc;
+}
+
+bls_g1_encode_compressed :: (p: BlsG1, out48: [] u8) #effects(all) {
+  if bls_fp_is_zero(p.z) != 0 {
+    out48[0] = 0xC0;
+    for i: 1..<48 { out48[i] = 0; }
+    return;
+  }
+  zi := bls_fp_inv(p.z);
+  zi2 := bls_fp_sqr(zi);
+  ax := bls_fp_mul(p.x, zi2);
+  ay := bls_fp_mul(p.y, bls_fp_mul(zi2, zi));
+  bls_fp_store_be48(ax, out48, 0);
+  out48[0] |= 0x80;
+  if bls_fp_is_largest(ay) { out48[0] |= 0x20; }
+}
+
+BlsG1Load :: struct { ok: bool; pt: BlsG1Aff; }
+
+// Decode ZCash compressed 48-byte G1 point + fast endomorphism subgroup check ([x^2]P == (beta*x, -y)).
+bls_g1_decode_compressed :: (in48: [] u8, allow_inf: bool) -> BlsG1Load #effects(all) {
+  if in48.count != 48 { return BlsG1Load.{ ok = false }; }
+  top := in48[0];
+  if (top & 0x80) == 0 { return BlsG1Load.{ ok = false }; }
+  if (top & 0x40) != 0 {
+    if !allow_inf || top != 0xC0 { return BlsG1Load.{ ok = false }; }
+    for i: 1..<48 { if in48[i] != 0 { return BlsG1Load.{ ok = false }; } }
+    return BlsG1Load.{ ok = true, pt = BlsG1Aff.{ inf = true } };
+  }
+  buf: [48] u8;
+  for i: 0..<48 { buf[i] = in48[i]; }
+  buf[0] &= 0x1F;
+  xl := bls_fp_load_be48(buf[..], 0);
+  if !xl.ok { return BlsG1Load.{ ok = false }; }
+  rhs := bls_fp_add(bls_fp_mul(bls_fp_sqr(xl.value), xl.value), BLS_B1_M);
+  yr := bls_fp_sqrt(rhs);
+  if !yr.ok { return BlsG1Load.{ ok = false }; }
+  y := yr.value;
+  want_largest := (top & 0x20) != 0;
+  if bls_fp_is_largest(y) != want_largest { y = bls_fp_neg(y); }
+  // Fast G1 subgroup check: [x^2]P + (beta * x, y) == O
+  jp := BlsG1.{ x = xl.value, y = y, z = BLS_ONE_M };
+  px2 := bls_g1_mul_u64(bls_g1_mul_u64(jp, BLS_ABS_X), BLS_ABS_X);
+  sigma := BlsG1.{ x = bls_fp_mul(xl.value, BLS_G1_BETA_M), y = y, z = BLS_ONE_M };
+  if bls_fp_is_zero(bls_g1_add(px2, sigma).z) == 0 { return BlsG1Load.{ ok = false }; }
+  return BlsG1Load.{ ok = true, pt = BlsG1Aff.{ x = xl.value, y = y } };
+}
+
+bls_g2_dbl :: (p: BlsG2) -> BlsG2 #effects(all) {
+  if bls_fp2_is_zero(p.z) != 0 { return BlsG2.{}; }
+  a := bls_fp2_sqr(p.x);
+  b := bls_fp2_sqr(p.y);
+  c := bls_fp2_sqr(b);
+  d := bls_fp2_dbl(bls_fp2_sub(bls_fp2_sub(bls_fp2_sqr(bls_fp2_add(p.x, b)), a), c));
+  e := bls_fp2_add(bls_fp2_dbl(a), a);
+  x3 := bls_fp2_sub(bls_fp2_sqr(e), bls_fp2_dbl(d));
+  c8 := bls_fp2_dbl(bls_fp2_dbl(bls_fp2_dbl(c)));
+  y3 := bls_fp2_sub(bls_fp2_mul(e, bls_fp2_sub(d, x3)), c8);
+  z3 := bls_fp2_mul(bls_fp2_dbl(p.y), p.z);
+  return BlsG2.{ x = x3, y = y3, z = z3 };
+}
+
+bls_g2_add :: (p: BlsG2, q: BlsG2) -> BlsG2 #effects(all) {
+  if bls_fp2_is_zero(p.z) != 0 { return q; }
+  if bls_fp2_is_zero(q.z) != 0 { return p; }
+  z1_2 := bls_fp2_sqr(p.z);
+  z2_2 := bls_fp2_sqr(q.z);
+  u1 := bls_fp2_mul(p.x, z2_2);
+  u2 := bls_fp2_mul(q.x, z1_2);
+  s1 := bls_fp2_mul(p.y, bls_fp2_mul(z2_2, q.z));
+  s2 := bls_fp2_mul(q.y, bls_fp2_mul(z1_2, p.z));
+  h := bls_fp2_sub(u2, u1);
+  r := bls_fp2_sub(s2, s1);
+  if bls_fp2_is_zero(h) != 0 {
+    if bls_fp2_is_zero(r) != 0 { return bls_g2_dbl(p); }
+    return BlsG2.{};
+  }
+  h2 := bls_fp2_sqr(h);
+  h3 := bls_fp2_mul(h2, h);
+  u1h2 := bls_fp2_mul(u1, h2);
+  x3 := bls_fp2_sub(bls_fp2_sub(bls_fp2_sqr(r), h3), bls_fp2_dbl(u1h2));
+  y3 := bls_fp2_sub(bls_fp2_mul(r, bls_fp2_sub(u1h2, x3)), bls_fp2_mul(s1, h3));
+  z3 := bls_fp2_mul(bls_fp2_mul(p.z, q.z), h);
+  return BlsG2.{ x = x3, y = y3, z = z3 };
+}
+
+bls_g2_neg :: (p: BlsG2) -> BlsG2 #inline #effects(all) {
+  return BlsG2.{ x = p.x, y = bls_fp2_neg(p.y), z = p.z };
+}
+
+bls_g2_mul_u64 :: (p: BlsG2, k: u64) -> BlsG2 #effects(all) {
+  acc := BlsG2.{};
+  for i: 0..<64 {
+    acc = bls_g2_dbl(acc);
+    if ((k >> cast(u64) (63 - i)) & 1) != 0 { acc = bls_g2_add(acc, p); }
+  }
+  return acc;
+}
+
+bls_g2_mul_limbs :: (p: BlsG2, s: [4] u64) -> BlsG2 #effects(all) {
+  acc := BlsG2.{};
+  for wi: 0..<4 {
+    w := s[3 - wi];
+    for bi: 0..<64 {
+      acc = bls_g2_dbl(acc);
+      if ((w >> cast(u64) (63 - bi)) & 1) != 0 { acc = bls_g2_add(acc, p); }
+    }
+  }
+  return acc;
+}
+
+// Fast G2 Frobenius endomorphisms psi & psi^2 in Jacobian coordinates.
+bls_g2_psi :: (p: BlsG2) -> BlsG2 #effects(all) {
+  if bls_fp2_is_zero(p.z) != 0 { return BlsG2.{}; }
+  cx := bls_fp2_conj(p.x);
+  px := BlsFp2.{ c0 = bls_fp_neg(bls_fp_mul(cx.c1, BLS_PSI_CX_C1_M)), c1 = bls_fp_mul(cx.c0, BLS_PSI_CX_C1_M) };
+  py := bls_fp2_mul(bls_fp2_conj(p.y), BLS_PSI_CY_M);
+  pz := bls_fp2_conj(p.z);
+  return BlsG2.{ x = px, y = py, z = pz };
+}
+
+bls_g2_psi2 :: (p: BlsG2) -> BlsG2 #effects(all) {
+  if bls_fp2_is_zero(p.z) != 0 { return BlsG2.{}; }
+  return BlsG2.{ x = bls_fp2_mul_fp(p.x, BLS_PSI2_CX_M), y = bls_fp2_neg(p.y), z = p.z };
+}
+
+bls_g2_encode_compressed :: (p: BlsG2, out96: [] u8) #effects(all) {
+  if bls_fp2_is_zero(p.z) != 0 {
+    out96[0] = 0xC0;
+    for i: 1..<96 { out96[i] = 0; }
+    return;
+  }
+  zi := bls_fp2_inv(p.z);
+  zi2 := bls_fp2_sqr(zi);
+  ax := bls_fp2_mul(p.x, zi2);
+  ay := bls_fp2_mul(p.y, bls_fp2_mul(zi2, zi));
+  bls_fp_store_be48(ax.c1, out96, 0);
+  bls_fp_store_be48(ax.c0, out96, 48);
+  out96[0] |= 0x80;
+  if bls_fp2_is_largest(ay) { out96[0] |= 0x20; }
+}
+
+BlsG2Load :: struct { ok: bool; pt: BlsG2Aff; }
+
+// Decode ZCash compressed 96-byte G2 point + fast endomorphism subgroup check (psi(Q) + [|x|]Q == O).
+bls_g2_decode_compressed :: (in96: [] u8, allow_inf: bool) -> BlsG2Load #effects(all) {
+  if in96.count != 96 { return BlsG2Load.{ ok = false }; }
+  top := in96[0];
+  if (top >> 7) == 0 { return BlsG2Load.{ ok = false }; }
+  if (top & 0x40) != 0 {
+    if !allow_inf || top != 0xC0 { return BlsG2Load.{ ok = false }; }
+    for i: 1..<96 { if in96[i] != 0 { return BlsG2Load.{ ok = false }; } }
+    return BlsG2Load.{ ok = true, pt = BlsG2Aff.{ inf = true } };
+  }
+  b1: [48] u8;
+  for i: 0..<48 { b1[i] = in96[i]; }
+  b1[0] &= 0x1F;
+  x1 := bls_fp_load_be48(b1[..], 0);
+  x0 := bls_fp_load_be48(in96, 48);
+  if !x1.ok { return BlsG2Load.{ ok = false }; }
+  if !x0.ok { return BlsG2Load.{ ok = false }; }
+  x := BlsFp2.{ c0 = x0.value, c1 = x1.value };
+  b2 := BlsFp2.{ c0 = BLS_B1_M, c1 = BLS_B1_M };
+  rhs := bls_fp2_add(bls_fp2_mul(bls_fp2_sqr(x), x), b2);
+  yr := bls_fp2_sqrt(rhs);
+  if !yr.ok { return BlsG2Load.{ ok = false }; }
+  y := yr.value;
+  want_largest := (top & 0x20) != 0;
+  if bls_fp2_is_largest(y) != want_largest { y = bls_fp2_neg(y); }
+  // Fast G2 subgroup check: psi(Q) + [|x|]Q == O
+  jq := BlsG2.{ x = x, y = y, z = bls_fp2_one() };
+  if bls_fp2_is_zero(bls_g2_add(bls_g2_psi(jq), bls_g2_mul_u64(jq, BLS_ABS_X)).z) == 0 {
+    return BlsG2Load.{ ok = false };
+  }
+  return BlsG2Load.{ ok = true, pt = BlsG2Aff.{ x = x, y = y } };
+}
+
+// ------------------------------------------------ Optimal Ate M-Type Pairing
+
+BlsLineStep :: struct { t: BlsG2; l0: BlsFp2; l1: BlsFp2; l4: BlsFp2; }
+
+bls_line_dbl :: (t: BlsG2, p: BlsG1Aff) -> BlsLineStep #effects(all) {
+  a := bls_fp2_sqr(t.x);
+  b := bls_fp2_sqr(t.y);
+  c := bls_fp2_sqr(b);
+  d := bls_fp2_dbl(bls_fp2_sub(bls_fp2_sub(bls_fp2_sqr(bls_fp2_add(t.x, b)), a), c));
+  e := bls_fp2_add(bls_fp2_dbl(a), a);
+  x3 := bls_fp2_sub(bls_fp2_sqr(e), bls_fp2_dbl(d));
+  c8 := bls_fp2_dbl(bls_fp2_dbl(bls_fp2_dbl(c)));
+  y3 := bls_fp2_sub(bls_fp2_mul(e, bls_fp2_sub(d, x3)), c8);
+  z3 := bls_fp2_mul(bls_fp2_dbl(t.y), t.z);
+  z2 := bls_fp2_sqr(t.z);
+
+  l0 := bls_fp2_sub(bls_fp2_mul(e, t.x), bls_fp2_dbl(b));
+  l1 := bls_fp2_neg(bls_fp2_mul_fp(bls_fp2_mul(e, z2), p.x));
+  l4 := bls_fp2_mul_fp(bls_fp2_mul(z3, z2), p.y);
+  return BlsLineStep.{ t = BlsG2.{ x = x3, y = y3, z = z3 }, l0 = l0, l1 = l1, l4 = l4 };
+}
+
+bls_line_add :: (t: BlsG2, q: BlsG2Aff, p: BlsG1Aff) -> BlsLineStep #effects(all) {
+  z1_2 := bls_fp2_sqr(t.z);
+  u2 := bls_fp2_mul(q.x, z1_2);
+  s2 := bls_fp2_mul(q.y, bls_fp2_mul(z1_2, t.z));
+  h := bls_fp2_sub(u2, t.x);
+  r := bls_fp2_sub(s2, t.y);
+  h2 := bls_fp2_sqr(h);
+  h3 := bls_fp2_mul(h2, h);
+  u1h2 := bls_fp2_mul(t.x, h2);
+  x3 := bls_fp2_sub(bls_fp2_sub(bls_fp2_sqr(r), h3), bls_fp2_dbl(u1h2));
+  y3 := bls_fp2_sub(bls_fp2_mul(r, bls_fp2_sub(u1h2, x3)), bls_fp2_mul(t.y, h3));
+  z3 := bls_fp2_mul(t.z, h);
+
+  l0 := bls_fp2_sub(bls_fp2_mul(r, q.x), bls_fp2_mul(z3, q.y));
+  l1 := bls_fp2_neg(bls_fp2_mul_fp(r, p.x));
+  l4 := bls_fp2_mul_fp(z3, p.y);
+  return BlsLineStep.{ t = BlsG2.{ x = x3, y = y3, z = z3 }, l0 = l0, l1 = l1, l4 = l4 };
+}
+
+bls_miller_loop :: (p: BlsG1Aff, q: BlsG2Aff) -> BlsFp12 #effects(all) {
+  t := BlsG2.{ x = q.x, y = q.y, z = bls_fp2_one() };
+  f := bls_fp12_one();
+  for i: 0..<63 {
+    f = bls_fp12_sqr(f);
+    ds := bls_line_dbl(t, p);
+    t = ds.t;
+    f = bls_fp12_mul_014(f, ds.l0, ds.l1, ds.l4);
+    if ((BLS_ABS_X >> cast(u64) (62 - i)) & 1) != 0 {
+      as := bls_line_add(t, q, p);
+      t = as.t;
+      f = bls_fp12_mul_014(f, as.l0, as.l1, as.l4);
+    }
+  }
+  return bls_fp12_conj(f);
+}
+
+// Fast BLS12-381 final exponentiation: f^(3 * (p^12 - 1) / r) (5 pow_x calls; 3 coprime to r).
+bls_final_exp :: (f: BlsFp12) -> BlsFp12 #effects(all) {
+  f1 := bls_fp12_mul(bls_fp12_conj(f), bls_fp12_inv(f));
+  f2 := bls_fp12_mul(bls_fp12_frob_p2(f1), f1);
+  // Hard part: f2^((x - 1)^2 * (x + p) * (x^2 + p^2 - 1) + 3)
+  t0 := bls_fp12_sqr(f2);
+  t1 := bls_fp12_mul(bls_fp12_pow_x(f2), bls_fp12_conj(f2));          // f2^(x - 1)
+  t1 = bls_fp12_mul(bls_fp12_pow_x(t1), bls_fp12_conj(t1));           // f2^((x - 1)^2)
+  t2 := bls_fp12_mul(bls_fp12_pow_x(t1), bls_fp12_frob_p(t1));        // ^ (x + p)
+  t3 := bls_fp12_pow_x(bls_fp12_pow_x(t2));                           // ^ x^2
+  t2 = bls_fp12_mul(bls_fp12_mul(t3, bls_fp12_frob_p2(t2)), bls_fp12_conj(t2));
+  return bls_fp12_mul(t2, bls_fp12_mul(t0, f2));
+}
+
+// ------------------------------------------------ RFC 9380 Hash-to-G2 (XMD:SHA-256 + SWU + 3-Isogeny + Cofactor Clear)
+
+bls_expand_xmd_256 :: (msg: [] u8, dst: [] u8, out256: [] u8) -> bool #effects(all) {
+  if dst.count == 0 || dst.count > 255 || out256.count != 256 { return false; }
+  dp: [256] u8;
+  for i: 0..<dst.count { dp[i] = dst[i]; }
+  dp[dst.count] = cast,trunc(u8) dst.count;
+  dps := dp[0 ..< dst.count + 1];
+
+  st: [SHA_STATE_BYTES] u8;
+  z_pad: [64] u8;
+  lib0 := [3] u8.[1, 0, 0]; // I2OSP(256, 2) || 0x00
+  b0: [32] u8;
+  _ = sha256_init(st[..]);
+  _ = sha256_update_checked(st[..], z_pad[..], false);
+  _ = sha256_update_checked(st[..], msg, false);
+  _ = sha256_update_checked(st[..], lib0[..], false);
+  _ = sha256_update_checked(st[..], dps, false);
+  _ = sha256_final_checked(st[..], b0[..], false);
+
+  b_prev: [32] u8;
+  xored: [32] u8;
+  ctr: [1] u8;
+  for i: 1..<9 {
+    ctr[0] = cast(u8) i;
+    _ = sha256_init(st[..]);
+    if i == 1 {
+      _ = sha256_update_checked(st[..], b0[..], false);
+    } else {
+      for j: 0..<32 { xored[j] = b0[j] ^ b_prev[j]; }
+      _ = sha256_update_checked(st[..], xored[..], false);
+    }
+    _ = sha256_update_checked(st[..], ctr[..], false);
+    _ = sha256_update_checked(st[..], dps, false);
+    _ = sha256_final_checked(st[..], out256[(i - 1) * 32 ..< i * 32], false);
+    for j: 0..<32 { b_prev[j] = out256[(i - 1) * 32 + j]; }
+  }
+  return true;
+}
+
+bls_swu_isogeny_g2 :: (u: BlsFp2) -> BlsG2 #effects(all) {
+  a_p := BlsFp2.{ c1 = BLS_SWU_240_M };
+  b_p := BlsFp2.{ c0 = BLS_SWU_1012_M, c1 = BLS_SWU_1012_M };
+  z_p := BlsFp2.{ c0 = bls_fp_neg(bls_fp_dbl(BLS_ONE_M)), c1 = bls_fp_neg(BLS_ONE_M) };
+
+  tv1 := bls_fp2_mul(z_p, bls_fp2_sqr(u));
+  tv2 := bls_fp2_add(bls_fp2_sqr(tv1), tv1);
+  is_z := bls_fp2_is_zero(tv2) != 0;
+  x1_den := bls_fp2_mul(a_p, ifx is_z then z_p else tv2);
+  x1_num := ifx is_z then b_p else bls_fp2_mul(bls_fp2_neg(b_p), bls_fp2_add(tv2, bls_fp2_one()));
+  x1 := bls_fp2_mul(x1_num, bls_fp2_inv(x1_den));
+
+  gx1 := bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_sqr(x1), a_p), x1), b_p);
+  x2 := bls_fp2_mul(tv1, x1);
+  gx2 := bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_sqr(x2), a_p), x2), b_p);
+
+  r1 := bls_fp2_sqrt(gx1);
+  x: BlsFp2; y: BlsFp2;
+  if r1.ok {
+    x = x1; y = r1.value;
+  } else {
+    x = x2; y = bls_fp2_sqrt(gx2).value;
+  }
+  if bls_fp2_sgn0(u) != bls_fp2_sgn0(y) { y = bls_fp2_neg(y); }
+
+  // 3-isogeny map E'_2 -> E_2 (RFC 9380 Appendix E.3)
+  xn0 := BlsFp2.{ c0 = BLS_ISO_XN0_M, c1 = BLS_ISO_XN0_M };
+  xn1 := BlsFp2.{ c1 = BLS_ISO_XN1_M };
+  xn2 := BlsFp2.{ c0 = BLS_ISO_XN2_C0, c1 = BLS_ISO_XN2_C1 };
+  xn3 := BlsFp2.{ c0 = BLS_ISO_XN3_M };
+  xd0 := BlsFp2.{ c1 = bls_fp_neg(BLS_ISO_72_M) };
+  xd1 := BlsFp2.{ c0 = BLS_ISO_12_M, c1 = bls_fp_neg(BLS_ISO_12_M) };
+
+  yn0 := BlsFp2.{ c0 = BLS_ISO_YN0_M, c1 = BLS_ISO_YN0_M };
+  yn1 := BlsFp2.{ c1 = BLS_ISO_YN1_M };
+  yn2 := BlsFp2.{ c0 = BLS_ISO_YN2_C0, c1 = BLS_ISO_YN2_C1 };
+  yn3 := BlsFp2.{ c0 = BLS_ISO_YN3_M };
+  yd0 := BlsFp2.{ c0 = bls_fp_neg(BLS_ISO_432_M), c1 = bls_fp_neg(BLS_ISO_432_M) };
+  yd1 := BlsFp2.{ c1 = bls_fp_neg(BLS_ISO_216_M) };
+  yd2 := BlsFp2.{ c0 = BLS_ISO_18_M, c1 = bls_fp_neg(BLS_ISO_18_M) };
+
+  x_num := bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_mul(xn3, x), xn2), x), xn1), x), xn0);
+  x_den := bls_fp2_add(bls_fp2_mul(bls_fp2_add(x, xd1), x), xd0);
+  y_num := bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_mul(yn3, x), yn2), x), yn1), x), yn0);
+  y_den := bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_mul(bls_fp2_add(x, yd2), x), yd1), x), yd0);
+
+  return BlsG2.{
+    x = bls_fp2_mul(x_num, bls_fp2_inv(x_den)),
+    y = bls_fp2_mul(y, bls_fp2_mul(y_num, bls_fp2_inv(y_den))),
+    z = bls_fp2_one()
+  };
+}
+
+// Fast RFC 9380 G2 cofactor clearing (Budroni-Pintore): [x^2 - x - 1]P + [x - 1]psi(P) + psi^2(2P).
+bls_clear_cofactor_g2 :: (p: BlsG2) -> BlsG2 #effects(all) {
+  t1 := bls_g2_neg(bls_g2_mul_u64(p, BLS_ABS_X));
+  t2 := bls_g2_psi(p);
+  t3 := bls_g2_add(bls_g2_psi2(bls_g2_dbl(p)), bls_g2_neg(t2));
+  t2 = bls_g2_neg(bls_g2_mul_u64(bls_g2_add(t1, t2), BLS_ABS_X));
+  t3 = bls_g2_add(bls_g2_add(t3, t2), bls_g2_neg(t1));
+  return bls_g2_add(t3, bls_g2_neg(p));
+}
+
+BlsG2JacRes :: struct { ok: bool; pt: BlsG2; }
+
+bls_hash_to_g2 :: (msg: [] u8, dst: [] u8) -> BlsG2JacRes #effects(all) {
+  u256: [256] u8;
+  if !bls_expand_xmd_256(msg, dst, u256[..]) { return BlsG2JacRes.{ ok = false }; }
+  u0 := BlsFp2.{ c0 = bls_fp_from_be64_mod_p(u256[..], 0),   c1 = bls_fp_from_be64_mod_p(u256[..], 64) };
+  u1 := BlsFp2.{ c0 = bls_fp_from_be64_mod_p(u256[..], 128), c1 = bls_fp_from_be64_mod_p(u256[..], 192) };
+  q := bls_clear_cofactor_g2(bls_g2_add(bls_swu_isogeny_g2(u0), bls_swu_isogeny_g2(u1)));
+  return BlsG2JacRes.{ ok = true, pt = q };
+}
+
+bls_g2_to_aff :: (p: BlsG2) -> BlsG2Aff #effects(all) {
+  if bls_fp2_is_zero(p.z) != 0 { return BlsG2Aff.{ inf = true }; }
+  zi := bls_fp2_inv(p.z);
+  zi2 := bls_fp2_sqr(zi);
+  return BlsG2Aff.{ x = bls_fp2_mul(p.x, zi2), y = bls_fp2_mul(p.y, bls_fp2_mul(zi2, zi)) };
+}
+
+BlsScalarLoad :: struct { ok: bool; s: [4] u64; }
+
+bls_scalar_load_be32 :: (sk32: [] u8) -> BlsScalarLoad #effects(all) {
+  if sk32.count != 32 { return BlsScalarLoad.{ ok = false }; }
+  s := [4] u64.[
+    cb_load_be64(sk32, 24).value, cb_load_be64(sk32, 16).value,
+    cb_load_be64(sk32, 8).value,  cb_load_be64(sk32, 0).value
+  ];
+  // Reduce modulo r (2^256 / r < 2.21 -> at most 2 subtractions)
+  for k: 0..<2 { // mutant: equivalent (2^256 < 3*r so extra iterations are no-ops)
+    d0 := bls_sbb(s[0], BLS_R[0], 0);
+    d1 := bls_sbb(s[1], BLS_R[1], d0.borrow);
+    d2 := bls_sbb(s[2], BLS_R[2], d1.borrow);
+    d3 := bls_sbb(s[3], BLS_R[3], d2.borrow);
+    if d3.borrow == 0 {
+      s[0] = d0.diff; s[1] = d1.diff; s[2] = d2.diff; s[3] = d3.diff;
+    }
+  }
+  if (s[0] | s[1] | s[2] | s[3]) == 0 { return BlsScalarLoad.{ ok = false }; }
+  return BlsScalarLoad.{ ok = true, s = s };
+}
+
+// ------------------------------------------------ Public IETF BLS12-381 MinPk C-ABI Exports
+
+bls12_381_pk_from_sk :: (sk32: [] u8, out_pk48: [] u8) -> bool #export_c #effects(all) {
+  if out_pk48.count != 48 { return false; }
+  sl := bls_scalar_load_be32(sk32);
+  if !sl.ok { return false; }
+  g1 := BlsG1.{ x = BLS_G1_X_M, y = BLS_G1_Y_M, z = BLS_ONE_M };
+  bls_g1_encode_compressed(bls_g1_mul_limbs(g1, sl.s), out_pk48);
+  return true;
+}
+
+bls12_381_sign :: (sk32: [] u8, msg: [] u8, dst: [] u8, out_sig96: [] u8) -> bool #export_c #effects(all) {
+  if out_sig96.count != 96 { return false; }
+  sl := bls_scalar_load_be32(sk32);
+  if !sl.ok { return false; }
+  h := bls_hash_to_g2(msg, dst);
+  if !h.ok { return false; }
+  bls_g2_encode_compressed(bls_g2_mul_limbs(h.pt, sl.s), out_sig96);
+  return true;
+}
+
+bls12_381_verify :: (pk48: [] u8, msg: [] u8, dst: [] u8, sig96: [] u8) -> bool #export_c #effects(all) {
+  pk := bls_g1_decode_compressed(pk48, false); // mutant: equivalent (non-inf sig guarantees e(-G1, sig) != 1 so verify still returns false)
+  if !pk.ok { return false; }
+  sig := bls_g2_decode_compressed(sig96, false); // mutant: equivalent (inf sig gives non-one pairing so verify still returns false)
+  if !sig.ok { return false; }
+  h := bls_hash_to_g2(msg, dst);
+  if !h.ok { return false; }
+  h_aff := bls_g2_to_aff(h.pt);
+  // Check e(pk, H(m)) * e(-G1, sig) == 1
+  neg_g1 := BlsG1Aff.{ x = BLS_G1_X_M, y = bls_fp_neg(BLS_G1_Y_M) };
+  prod := bls_fp12_mul(bls_miller_loop(pk.pt, h_aff), bls_miller_loop(neg_g1, sig.pt));
+  return bls_fp12_is_one(bls_final_exp(prod));
+}
+
+bls12_381_aggregate_sigs :: (sigs: [] u8, count: int, out_sig96: [] u8) -> bool #export_c #effects(all) {
+  if count < 1 || sigs.count != count * 96 || out_sig96.count != 96 { return false; }
+  acc := BlsG2.{};
+  for i: 0..<count {
+    s := bls_g2_decode_compressed(sigs[i * 96 ..< (i + 1) * 96], true);
+    if !s.ok { return false; }
+    if !s.pt.inf { acc = bls_g2_add(acc, BlsG2.{ x = s.pt.x, y = s.pt.y, z = bls_fp2_one() }); }
+  }
+  bls_g2_encode_compressed(acc, out_sig96);
+  return true;
+}
+
+bls12_381_aggregate_pks :: (pks: [] u8, count: int, out_pk48: [] u8) -> bool #export_c #effects(all) {
+  if count < 1 || pks.count != count * 48 || out_pk48.count != 48 { return false; }
+  acc := BlsG1.{};
+  for i: 0..<count {
+    p := bls_g1_decode_compressed(pks[i * 48 ..< (i + 1) * 48], false);
+    if !p.ok { return false; }
+    acc = bls_g1_add(acc, BlsG1.{ x = p.pt.x, y = p.pt.y, z = BLS_ONE_M });
+  }
+  bls_g1_encode_compressed(acc, out_pk48);
+  return true;
+}
+
+bls12_381_verify_aggregate :: (pks: [] u8, count: int, msg: [] u8, dst: [] u8, sig96: [] u8) -> bool #export_c #effects(all) {
+  agg_pk: [48] u8;
+  if !bls12_381_aggregate_pks(pks, count, agg_pk[..]) { return false; }
+  return bls12_381_verify(agg_pk[..], msg, dst, sig96);
+}
+
+// Multi-pairing check: pairs is count * 144 bytes (48 B compressed G1 || 96 B compressed G2).
+// Returns 1 if prod e(P_i, Q_i) == 1, 0 if != 1, -1 on invalid input/point/subgroup.
+bls12_381_pairing_check :: (pairs: [] u8, count: int) -> int #export_c #effects(all) {
+  if count < 0 || pairs.count != count * 144 { return -1; }
+  if count == 0 { return 1; }
+  acc := bls_fp12_one();
+  for i: 0..<count {
+    off := i * 144;
+    p := bls_g1_decode_compressed(pairs[off ..< off + 48], true);
+    q := bls_g2_decode_compressed(pairs[off + 48 ..< off + 144], true);
+    if !p.ok || !q.ok { return -1; }
+    if !p.pt.inf && !q.pt.inf {
+      acc = bls_fp12_mul(acc, bls_miller_loop(p.pt, q.pt));
+    }
+  }
+  return ifx bls_fp12_is_one(bls_final_exp(acc)) then 1 else 0;
+}
+
+#test "crypto bls12_381: official IETF MinPk sign/verify, aggregation, pairing & boundary checks" #steps 2000000000 {
+  dst_s := "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_";
+  dst: [43] u8; for i: 0..<43 { dst[i] = dst_s[i]; }
+
+  // 1. Official Noble bls12-381-g2-test-vectors.txt vector #1 (empty msg)
+  sk1: [32] u8; pk1: [48] u8; sig1: [96] u8; want96: [96] u8; empty: [1] u8;
+  _ = cb_unhex("db29a6e1db5d6dcb485f26c174d11dd0ab1ecc54125e31dde2949b03e925ef23", sk1[..]);
+  #assert bls12_381_pk_from_sk(sk1[..], pk1[..]);
+  #assert bls12_381_sign(sk1[..], empty[0..<0], dst[..], sig1[..]);
+  #assert cb_ct_equal(sig1[..], cb_unhex("8e49a02dc374bb1702ec4c8aa514c6d72e0884d3611334ae749462eb545a4d0a6086ef0a6b1bbc5db2934d297bf766c60dbe665dfc33d3aa765d071712075b4102a71f518e16376fc58c982d30a6196fdd8319090bcb2728c9bbbd8045fc7863", want96[..])) == CB_MAX64;
+  #assert bls12_381_verify(pk1[..], empty[0..<0], dst[..], sig1[..]);
+
+  // 2. Official Noble bls12-381-g2-test-vectors.txt vector #2 (msg = 0x09) + tamper reject
+  sk2: [32] u8; pk2: [48] u8; sig2: [96] u8;
+  msg2 := [1] u8.[0x09];
+  _ = cb_unhex("28b90deaf189015d3a325908c5e0e4bf00f84f7e639b056ff82d7e70b6eede4c", sk2[..]);
+  #assert bls12_381_pk_from_sk(sk2[..], pk2[..]);
+  #assert bls12_381_sign(sk2[..], msg2[..], dst[..], sig2[..]);
+  #assert cb_ct_equal(sig2[..], cb_unhex("8647aa9680cd0cdf065b94e818ff2bb948cc97838bcee987b9bc1b76d0a0a6e0d85db4e9d75aaedfc79d4ea2733a21ae0579014de7636dd2943d45b87c82b1c66a289006b0b9767921bb8edd3f6c5c5dec0d54cd65f61513113c50cc977849e5", want96[..])) == CB_MAX64;
+  #assert bls12_381_verify(pk2[..], msg2[..], dst[..], sig2[..]);
+  #assert !bls12_381_verify(pk1[..], msg2[..], dst[..], sig2[..]); // wrong pk
+
+  // 3. Aggregate 2-of-2 signatures on same message & verify_aggregate
+  sig1_m2: [96] u8;
+  #assert bls12_381_sign(sk1[..], msg2[..], dst[..], sig1_m2[..]);
+  both_sigs: [192] u8; both_pks: [96] u8; agg_sig: [96] u8;
+  for i: 0..<96 { both_sigs[i] = sig1_m2[i]; both_sigs[96 + i] = sig2[i]; }
+  for i: 0..<48 { both_pks[i] = pk1[i]; both_pks[48 + i] = pk2[i]; }
+  #assert bls12_381_aggregate_sigs(both_sigs[..], 2, agg_sig[..]);
+  #assert bls12_381_verify_aggregate(both_pks[..], 2, msg2[..], dst[..], agg_sig[..]);
+
+  // 4. Pairing check (2-pair == 1, non-trivial == 0, empty == 1, half/full infinity == 1) & comprehensive guards
+  pair: [144] u8;
+  for i: 0..<48 { pair[i] = pk1[i]; }
+  for i: 0..<96 { pair[48 + i] = sig1[i]; }
+  #assert bls12_381_pairing_check(pair[..], 1) == 0;
+  #assert bls12_381_pairing_check(empty[0..<0], 0) == 1;
+  inf_pair: [144] u8; inf_pair[0] = 0xC0; inf_pair[48] = 0xC0;
+  #assert bls12_381_pairing_check(inf_pair[..], 1) == 1;
+  half1 := pair; half1[48] = 0xC0; for i: 49..<144 { half1[i] = 0; }
+  #assert bls12_381_pairing_check(half1[..], 1) == 1;
+  half2 := pair; half2[0] = 0xC0; for i: 1..<48 { half2[i] = 0; }
+  #assert bls12_381_pairing_check(half2[..], 1) == 1;
+  // 2-pair bilinearity: e(pk1, sig1) * e(-pk1, sig1) == 1
+  pair2: [288] u8;
+  for i: 0..<144 { pair2[i] = pair[i]; pair2[144 + i] = pair[i]; }
+  pair2[144] ^= 0x20; // flip sort bit -> -pk1
+  #assert bls12_381_pairing_check(pair2[..], 2) == 1;
+
+  // ZCash infinity/flag/subgroup/non-curve decode & encode guards for G1 and G2
+  enc48: [48] u8; for i: 0..<48 { enc48[i] = 0xAA; }
+  bls_g1_encode_compressed(BlsG1.{}, enc48[..]);
+  #assert enc48[0] == 0xC0 && enc48[1] == 0 && enc48[47] == 0;
+  g1_gen := BlsG1.{ x = BLS_G1_X_M, y = BLS_G1_Y_M, z = BLS_ONE_M };
+  neg_g1_j := BlsG1.{ x = BLS_G1_X_M, y = bls_fp_neg(BLS_G1_Y_M), z = BLS_ONE_M };
+  bls_g1_encode_compressed(g1_gen, enc48[..]);
+  enc48_n: [48] u8; bls_g1_encode_compressed(neg_g1_j, enc48_n[..]);
+  #assert (enc48[0] ^ enc48_n[0]) == 0x20;
+  bls_g1_encode_compressed(BlsG1.{ y = bls_fp_neg(bls_fp_dbl(BLS_ONE_M)), z = BLS_ONE_M }, enc48[..]);
+  #assert enc48[0] == 0xA0;
+  #assert bls_fp_is_zero(bls_g1_add(g1_gen, BlsG1.{}).z) == 0;
+  #assert bls_fp_is_zero(bls_g1_add(g1_gen, g1_gen).z) == 0;
+  #assert bls_fp_is_zero(bls_g1_add(g1_gen, neg_g1_j).z) != 0;
+
+  enc96: [96] u8; for i: 0..<96 { enc96[i] = 0xAA; }
+  bls_g2_encode_compressed(BlsG2.{}, enc96[..]);
+  #assert enc96[0] == 0xC0 && enc96[1] == 0 && enc96[95] == 0;
+  g2_d := bls_g2_decode_compressed(sig1[..], false).pt;
+  g2_j := BlsG2.{ x = g2_d.x, y = g2_d.y, z = bls_fp2_one() };
+  neg_g2_j := bls_g2_neg(g2_j);
+  enc96_n: [96] u8; bls_g2_encode_compressed(neg_g2_j, enc96_n[..]);
+  #assert (sig1[0] ^ enc96_n[0]) == 0x20;
+  #assert bls_fp2_is_zero(bls_g2_add(g2_j, BlsG2.{}).z) == 0;
+  #assert bls_fp2_is_zero(bls_g2_add(g2_j, g2_j).z) == 0;
+  #assert bls_fp2_is_zero(bls_g2_add(g2_j, neg_g2_j).z) != 0;
+  #assert bls_fp2_is_zero(bls_g2_psi(BlsG2.{}).z) != 0 && bls_fp2_is_zero(bls_g2_psi2(BlsG2.{}).z) != 0;
+  #assert bls_g2_to_aff(BlsG2.{}).inf;
+
+  // Invalid G1 encodings: bad len, uncompressed (including valid pk with 0x80 cleared & 0x01), inf disallowed, bad inf flags/payload, >= p, non-curve, off-subgroup
+  #assert !bls_g1_decode_compressed(pk1[0..<47], true).ok;
+  uncomp_pk := pk1; uncomp_pk[0] &= 0x7F;
+  #assert !bls_g1_decode_compressed(uncomp_pk[..], true).ok;
+  bad_pk: [48] u8; bad_pk[0] = 0x01; #assert !bls_g1_decode_compressed(bad_pk[..], true).ok;
+  bad_pk[0] = 0x40; #assert !bls_g1_decode_compressed(bad_pk[..], true).ok;
+  bad_pk[0] = 0xC0;
+  #assert bls_g1_decode_compressed(bad_pk[..], true).pt.inf;
+  #assert !bls_g1_decode_compressed(bad_pk[..], false).ok; // inf disallowed
+  #assert !bls12_381_aggregate_pks(bad_pk[..], 1, enc48[..]); // inf pk disallowed in aggregate_pks
+  bad_pk[0] = 0xE0; #assert !bls_g1_decode_compressed(bad_pk[..], true).ok;  // sort+inf
+  bad_pk[0] = 0xC1; #assert !bls_g1_decode_compressed(bad_pk[..], true).ok;  // payload in byte 0
+  bad_pk[0] = 0xC0; bad_pk[1] = 1; #assert !bls_g1_decode_compressed(bad_pk[..], true).ok; // payload in byte 1
+  for i: 0..<48 { bad_pk[i] = 0xFF; } bad_pk[0] = 0x9F;
+  #assert !bls_fp_load_be48(bad_pk[..], 0).ok && !bls_g1_decode_compressed(bad_pk[..], true).ok; // >= p
+  for i: 0..<48 { bad_pk[i] = 0; } bad_pk[0] = 0x80; bad_pk[47] = 1; #assert !bls_g1_decode_compressed(bad_pk[..], true).ok; // non-curve x=1
+  bad_pk[47] = 0; #assert !bls_g1_decode_compressed(bad_pk[..], true).ok; // off-subgroup x=0,y=2
+
+  // Invalid G2 encodings: bad len, uncompressed (valid sig with 0x80 cleared & 0x01), inf disallowed, bad inf flags/payload, x1>=p, x0>=p, non-curve, off-subgroup
+  #assert !bls_g2_decode_compressed(sig1[0..<95], true).ok;
+  uncomp_sig := sig1; uncomp_sig[0] &= 0x7F;
+  #assert !bls_g2_decode_compressed(uncomp_sig[..], true).ok;
+  bad_sig: [96] u8; bad_sig[0] = 0x01; #assert !bls_g2_decode_compressed(bad_sig[..], true).ok;
+  bad_sig[0] = 0x40; #assert !bls_g2_decode_compressed(bad_sig[..], true).ok;
+  bad_sig[0] = 0xC0; #assert !bls_g2_decode_compressed(bad_sig[..], false).ok;
+  bad_sig[0] = 0xE0; #assert !bls_g2_decode_compressed(bad_sig[..], true).ok;
+  bad_sig[0] = 0xC1; #assert !bls_g2_decode_compressed(bad_sig[..], true).ok;
+  bad_sig[0] = 0xC0; bad_sig[1] = 1; #assert !bls_g2_decode_compressed(bad_sig[..], true).ok;
+  for i: 0..<96 { bad_sig[i] = 0; } bad_sig[0] = 0x9F; for i: 1..<48 { bad_sig[i] = 0xFF; }
+  #assert !bls_g2_decode_compressed(bad_sig[..], true).ok; // x1 >= p
+  for i: 0..<96 { bad_sig[i] = 0; } bad_sig[0] = 0x80; for i: 48..<96 { bad_sig[i] = 0xFF; }
+  #assert !bls_g2_decode_compressed(bad_sig[..], true).ok; // x0 >= p
+  for i: 0..<96 { bad_sig[i] = 0; } bad_sig[0] = 0x80; bad_sig[95] = 1;
+  #assert !bls_g2_decode_compressed(bad_sig[..], true).ok; // non-curve x=(1,0)
+  bad_sig[95] = 2; #assert !bls_g2_decode_compressed(bad_sig[..], true).ok; // off-subgroup x=(2,0)
+
+  // Public API guards: pk_from_sk, sign, verify, aggregate_sigs/pks, verify_aggregate, pairing_check, expand_xmd, scalar_load
+  zero32: [32] u8; r_sk: [32] u8; r2p1: [32] u8; big_dst: [256] u8; u256_t: [256] u8;
+  _ = cb_unhex("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001", r_sk[..]);
+  _ = cb_unhex("e7db4ea6533afa906673b0101343b00aa77b4805fffcb7fdfffffffe00000003", r2p1[..]); // 2*r + 1 -> needs 2 subtracts!
+  #assert !bls_scalar_load_be32(zero32[0..<31]).ok && !bls_scalar_load_be32(r_sk[..]).ok;
+  r2_ld := bls_scalar_load_be32(r2p1[..]);
+  #assert r2_ld.ok && r2_ld.s[0] == 1 && r2_ld.s[1] == 0 && r2_ld.s[2] == 0 && r2_ld.s[3] == 0;
+  for k: 0..<4 { sk_k: [32] u8; sk_k[31 - k * 8] = 1; #assert bls_scalar_load_be32(sk_k[..]).ok; }
+  #assert bls_expand_xmd_256(empty[0..<0], big_dst[0..<255], u256_t[..]);
+  #assert !bls_expand_xmd_256(empty[0..<0], empty[0..<0], u256_t[..]) && !bls_expand_xmd_256(empty[0..<0], big_dst[..], u256_t[..]) && !bls_expand_xmd_256(empty[0..<0], dst[..], u256_t[0..<255]);
+  #assert !bls12_381_pk_from_sk(zero32[..], pk1[..]) && !bls12_381_pk_from_sk(sk1[..], pk1[0..<47]);
+  #assert !bls12_381_sign(zero32[..], msg2[..], dst[..], sig1[..]) && !bls12_381_sign(sk1[..], msg2[..], dst[..], sig1[0..<95]) && !bls12_381_sign(sk1[..], msg2[..], empty[0..<0], sig1[..]);
+  inf_sig: [96] u8; inf_sig[0] = 0xC0;
+  #assert !bls12_381_verify(pk1[..], msg2[..], dst[..], inf_sig[..]);
+  #assert !bls12_381_verify(pk1[..], msg2[..], empty[0..<0], sig2[..]);
+  #assert !bls12_381_verify(bad_pk[..], msg2[..], dst[..], sig2[..]) && !bls12_381_verify(pk1[..], msg2[..], dst[..], bad_sig[..]);
+  #assert bls12_381_aggregate_sigs(inf_sig[..], 1, agg_sig[..]) && agg_sig[0] == 0xC0;
+  #assert !bls12_381_aggregate_sigs(both_sigs[..], 0, agg_sig[..]) && !bls12_381_aggregate_sigs(both_sigs[0..<95], 1, agg_sig[..]) && !bls12_381_aggregate_sigs(both_sigs[0..<96], 1, agg_sig[0..<95]) && !bls12_381_aggregate_sigs(bad_sig[..], 1, agg_sig[..]);
+  #assert bls12_381_aggregate_pks(pk1[..], 1, enc48[..]);
+  #assert !bls12_381_aggregate_pks(both_pks[..], 0, enc48[..]) && !bls12_381_aggregate_pks(both_pks[0..<47], 1, enc48[..]) && !bls12_381_aggregate_pks(both_pks[0..<48], 1, enc48[0..<47]) && !bls12_381_aggregate_pks(bad_pk[..], 1, enc48[..]);
+  #assert !bls12_381_verify_aggregate(bad_pk[..], 1, msg2[..], dst[..], sig2[..]);
+  #assert bls12_381_pairing_check(pair[0..<143], 1) == -1 && bls12_381_pairing_check(empty[0..<0], -1) == -1;
+  bp1 := pair; bp1[0] = 0; #assert bls12_381_pairing_check(bp1[..], 1) == -1;
+  bp2 := pair; bp2[48] = 0; #assert bls12_381_pairing_check(bp2[..], 1) == -1;
+
+  // Field/limb/SWU/sqrt boundary checks
+  #assert bls_sbb(0, 0, 1).borrow == 1 && bls_is_zero64(0) == 1 && bls_is_zero64(1) == 0;
+  for li: 0..<6 {
+    a := BlsFp.{}; a.l[li] = 1;
+    #assert bls_fp_is_zero(a) == 0 && bls_fp_eq(a, BlsFp.{}) == 0;
+    pl := BLS_P; pl.l[li] -= 1;
+    #assert bls_fp_lt_p(pl) == 1;
+  }
+  #assert bls_fp_lt_p(BLS_P) == 0;
+  // is_largest boundary around (p-1)/2 vs (p+1)/2 across limbs
+  half_p := BlsFp.{ l = [6] u64.[0xdcff7fffffffd555, 0x0f55ffff58a9ffff, 0xb39869507b587b12, 0xb23ba5c279c2895f, 0x258dd3db21a5d66b, 0x0d0088f51cbff34d] };
+  #assert !bls_fp_is_largest(bls_fp_to_mont(half_p));
+  for li: 0..<5 {
+    hi_p := half_p; hi_p.l[li] = add_wrap(hi_p.l[li], 1);
+    #assert bls_fp_is_largest(bls_fp_to_mont(hi_p));
+    lo_p := half_p; lo_p.l[li] = sub_wrap(lo_p.l[li], 1);
+    #assert !bls_fp_is_largest(bls_fp_to_mont(lo_p));
+  }
+  #assert bls_fp2_eq(BlsFp2.{ c0 = BLS_ONE_M }, BlsFp2.{ c0 = BLS_ONE_M, c1 = BLS_ONE_M }) == 0;
+  #assert bls_fp2_eq(BlsFp2.{ c1 = BLS_ONE_M }, BlsFp2.{ c0 = BLS_ONE_M, c1 = BLS_ONE_M }) == 0;
+  #assert bls_fp2_sqrt(BlsFp2.{}).ok && bls_fp2_sqrt(BlsFp2.{ c0 = bls_fp_neg(BLS_ONE_M) }).ok;
+  #assert bls_fp2_sgn0(BlsFp2.{ c1 = BLS_ONE_M }) == 1 && bls_fp2_sgn0(BlsFp2.{ c1 = bls_fp_dbl(BLS_ONE_M) }) == 0;
+  #assert bls_fp2_sgn0(BlsFp2.{ c1 = bls_fp_to_mont(BlsFp.{ l = [6] u64.[0, 1, 0, 0, 0, 0] }) }) == 0;
+  #assert bls_fp2_is_zero(bls_swu_isogeny_g2(BlsFp2.{}).z) == 0;
+  o12 := bls_fp12_one();
+  #assert bls_fp12_is_one(o12);
+  t12 := o12; t12.c0.c0 = BlsFp2.{};          #assert !bls_fp12_is_one(t12);
+  t12 = o12;  t12.c0.c1 = bls_fp2_one();      #assert !bls_fp12_is_one(t12);
+  t12 = o12;  t12.c0.c2 = bls_fp2_one();      #assert !bls_fp12_is_one(t12);
+  t12 = o12;  t12.c1.c0 = bls_fp2_one();      #assert !bls_fp12_is_one(t12);
+  t12 = o12;  t12.c1.c1 = bls_fp2_one();      #assert !bls_fp12_is_one(t12);
+  t12 = o12;  t12.c1.c2 = bls_fp2_one();      #assert !bls_fp12_is_one(t12);
+}
