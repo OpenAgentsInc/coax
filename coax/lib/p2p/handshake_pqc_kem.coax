@@ -1,29 +1,59 @@
-// Hybrid X25519 + ML-KEM-768 Key Exchange Wrapper (Wave P2, #14442).
-// Connects `#authority` `handshake_pqc.coax` KDF & downgrade policy to
-// `@coax/crypto/x25519.coax` and `@coax/crypto/ml_kem.coax`.
+// Hybrid & Orthogonal Post-Quantum Key Exchange Wrappers (V2 ML-KEM-768,
+// V3 ML-KEM-1024, V4 X25519 + ML-KEM-1024 + HQC-256 + optional PSK).
+// Connects `#authority` `handshake_pqc.coax` KDF & family-ban policy to
+// `@coax/crypto/x25519.coax`, `@coax/crypto/ml_kem.coax`, and `@coax/crypto/multi_kem.coax`.
 #load "./handshake_pqc.coax";
-#load "../crypto/x25519.coax";
-#load "../crypto/ml_kem.coax";
+#authority;
 
-p2p_hybrid_host_keygen :: (seed64: [] u8, ek: [] u8, dk: [] u8) -> bool #effects(all) {
-  if seed64.count != P2P_MLKEM768_SEED_LEN || ek.count != P2P_MLKEM768_EK_LEN || dk.count != P2P_MLKEM768_DK_LEN {
-    return false;
-  }
+// --- V2: Hybrid X25519 + ML-KEM-768 (preserved for backwards compatibility) ---
+
+p2p_hybrid_host_keygen :: (seed64: [] u8, ek: [] u8, dk: [] u8) -> bool #export_c #effects(all) {
+  if ek.count != P2P_MLKEM768_EK_LEN || dk.count != P2P_MLKEM768_DK_LEN { return false; }
   return mlkem768_keygen_internal(seed64, ek, dk);
 }
 
-p2p_hybrid_client_encaps :: (ek: [] u8, m32: [] u8, ct: [] u8, ss: [] u8) -> bool #effects(all) {
-  if ek.count != P2P_MLKEM768_EK_LEN || m32.count != 32 || ct.count != P2P_MLKEM768_CT_LEN || ss.count != P2P_MLKEM768_SS_LEN {
-    return false;
-  }
+p2p_hybrid_client_encaps :: (ek: [] u8, m32: [] u8, ct: [] u8, ss: [] u8) -> bool #export_c #effects(all) {
+  if ct.count != P2P_MLKEM768_CT_LEN || ss.count != P2P_MLKEM768_SS_LEN { return false; }
   return mlkem768_encaps_internal(ek, m32, ct, ss);
 }
 
-p2p_hybrid_host_decaps :: (dk: [] u8, ct: [] u8, ss: [] u8) -> bool #effects(all) {
-  if dk.count != P2P_MLKEM768_DK_LEN || ct.count != P2P_MLKEM768_CT_LEN || ss.count != P2P_MLKEM768_SS_LEN {
-    return false;
-  }
+p2p_hybrid_host_decaps :: (dk: [] u8, ct: [] u8, ss: [] u8) -> bool #export_c #effects(all) {
+  if ss.count != P2P_MLKEM768_SS_LEN { return false; }
   return mlkem768_decaps_internal(dk, ct, ss);
+}
+
+// --- V3: Hybrid X25519 + ML-KEM-1024 ---
+
+p2p_v3_host_keygen :: (seed64: [] u8, ek: [] u8, dk: [] u8) -> bool #export_c #effects(all) {
+  if ek.count != P2P_MLKEM1024_EK_LEN || dk.count != P2P_MLKEM1024_DK_LEN { return false; }
+  return mlkem1024_keygen_internal(seed64, ek, dk);
+}
+
+p2p_v3_client_encaps :: (ek: [] u8, m32: [] u8, ct: [] u8, ss: [] u8) -> bool #export_c #effects(all) {
+  if ct.count != P2P_MLKEM1024_CT_LEN || ss.count != P2P_MLKEM1024_SS_LEN { return false; }
+  return mlkem1024_encaps_internal(ek, m32, ct, ss);
+}
+
+p2p_v3_host_decaps :: (dk: [] u8, ct: [] u8, ss: [] u8) -> bool #export_c #effects(all) {
+  if ss.count != P2P_MLKEM1024_SS_LEN { return false; }
+  return mlkem1024_decaps_internal(dk, ct, ss);
+}
+
+// --- V4: Orthogonal Multi-KEM (X25519 + ML-KEM-1024 + HQC-256 + optional PSK) ---
+
+p2p_v4_xmh_host_keygen :: (seed128: [] const u8, pk: [] u8, sk: [] u8) -> bool #export_c #effects(all) {
+  if pk.count != P2P_V4_XMH_PK_LEN || sk.count != P2P_V4_XMH_SK_LEN { return false; }
+  return multi_kem_x25519_mlkem1024_hqc256_keygen(seed128, pk, sk);
+}
+
+p2p_v4_xmh_client_encaps :: (pk: [] const u8, rand112: [] const u8, has_psk: bool, psk32: [] const u8, ct: [] u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  if ct.count != P2P_V4_XMH_CT_LEN || ss32.count != P2P_V4_PSK_LEN { return false; }
+  return multi_kem_x25519_mlkem1024_hqc256_encaps(pk, rand112, has_psk, psk32, ct, ss32);
+}
+
+p2p_v4_xmh_host_decaps :: (sk: [] const u8, ct: [] const u8, has_psk: bool, psk32: [] const u8, ss32: [] u8) -> bool #export_c #effects(all) {
+  if ss32.count != P2P_V4_PSK_LEN { return false; }
+  return multi_kem_x25519_mlkem1024_hqc256_decaps(sk, ct, has_psk, psk32, ss32);
 }
 
 #test "p2p handshake_pqc_kem: full X25519 + ML-KEM-768 end-to-end key agreement" {
@@ -31,8 +61,27 @@ p2p_hybrid_host_decaps :: (dk: [] u8, ct: [] u8, ss: [] u8) -> bool #effects(all
   ek: [1184] u8; dk: [2400] u8;
   m32: [32] u8; for i: 0..<32 { m32[i] = cast(u8) (0xa0 + i); }
   ct: [1088] u8; cli_pq: [32] u8; host_pq: [32] u8;
+  ek_big: [1185] u8; dk_big: [2401] u8; ct_big: [1089] u8; ss_big: [33] u8;
+  // Boundary refusals for V2 wrappers (both short and oversized output slices)
+  #assert !p2p_hybrid_host_keygen(seed64[0..<63], ek[..], dk[..]);
+  #assert !p2p_hybrid_host_keygen(seed64[..], ek[0..<1183], dk[..]);
+  #assert !p2p_hybrid_host_keygen(seed64[..], ek_big[..], dk[..]);
+  #assert !p2p_hybrid_host_keygen(seed64[..], ek[..], dk[0..<2399]);
+  #assert !p2p_hybrid_host_keygen(seed64[..], ek[..], dk_big[..]);
   #assert (p2p_hybrid_host_keygen(seed64[..], ek[..], dk[..]));
+
+  #assert !p2p_hybrid_client_encaps(ek[0..<1183], m32[..], ct[..], cli_pq[..]);
+  #assert !p2p_hybrid_client_encaps(ek[..], m32[0..<31], ct[..], cli_pq[..]);
+  #assert !p2p_hybrid_client_encaps(ek[..], m32[..], ct[0..<1087], cli_pq[..]);
+  #assert !p2p_hybrid_client_encaps(ek[..], m32[..], ct_big[..], cli_pq[..]);
+  #assert !p2p_hybrid_client_encaps(ek[..], m32[..], ct[..], cli_pq[0..<31]);
+  #assert !p2p_hybrid_client_encaps(ek[..], m32[..], ct[..], ss_big[..]);
   #assert (p2p_hybrid_client_encaps(ek[..], m32[..], ct[..], cli_pq[..]));
+
+  #assert !p2p_hybrid_host_decaps(dk[0..<2399], ct[..], host_pq[..]);
+  #assert !p2p_hybrid_host_decaps(dk[..], ct[0..<1087], host_pq[..]);
+  #assert !p2p_hybrid_host_decaps(dk[..], ct[..], host_pq[0..<31]);
+  #assert !p2p_hybrid_host_decaps(dk[..], ct[..], ss_big[..]);
   #assert (p2p_hybrid_host_decaps(dk[..], ct[..], host_pq[..]));
   #assert (cb_ct_equal(cli_pq[..], host_pq[..]) == CB_MAX64);
 
@@ -55,4 +104,155 @@ p2p_hybrid_host_decaps :: (dk: [] u8, ct: [] u8, ss: [] u8) -> bool #effects(all
   #assert (p2p_hybrid_derive_keys(claim_secret[..], x_h[..], host_pq[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_h[..], h2c_h[..]));
   #assert (cb_ct_equal(c2h_c[..], c2h_h[..]) == CB_MAX64);
   #assert (cb_ct_equal(h2c_c[..], h2c_h[..]) == CB_MAX64);
+}
+
+#test "p2p handshake_pqc_kem: V3 X25519 + ML-KEM-1024 full end-to-end handshake" {
+  seed64: [64] u8; for i: 0..<64 { seed64[i] = cast(u8) (0x20 + i); }
+  ek: [P2P_MLKEM1024_EK_LEN] u8; dk: [P2P_MLKEM1024_DK_LEN] u8;
+  m32: [32] u8; for i: 0..<32 { m32[i] = cast(u8) (0xb0 + i); }
+  ct: [P2P_MLKEM1024_CT_LEN] u8; cli_pq: [32] u8; host_pq: [32] u8;
+
+  ek_big: [P2P_MLKEM1024_EK_LEN + 1] u8; dk_big: [P2P_MLKEM1024_DK_LEN + 1] u8;
+  ct_big: [P2P_MLKEM1024_CT_LEN + 1] u8; ss_big: [33] u8;
+  // Boundary checks for V3 wrappers (short & oversized output slices)
+  #assert !p2p_v3_host_keygen(seed64[0..<63], ek[..], dk[..]);
+  #assert !p2p_v3_host_keygen(seed64[..], ek[0..<P2P_MLKEM1024_EK_LEN - 1], dk[..]);
+  #assert !p2p_v3_host_keygen(seed64[..], ek_big[..], dk[..]);
+  #assert !p2p_v3_host_keygen(seed64[..], ek[..], dk[0..<P2P_MLKEM1024_DK_LEN - 1]);
+  #assert !p2p_v3_host_keygen(seed64[..], ek[..], dk_big[..]);
+  #assert p2p_v3_host_keygen(seed64[..], ek[..], dk[..]);
+
+  #assert !p2p_v3_client_encaps(ek[0..<P2P_MLKEM1024_EK_LEN - 1], m32[..], ct[..], cli_pq[..]);
+  #assert !p2p_v3_client_encaps(ek[..], m32[0..<31], ct[..], cli_pq[..]);
+  #assert !p2p_v3_client_encaps(ek[..], m32[..], ct[0..<P2P_MLKEM1024_CT_LEN - 1], cli_pq[..]);
+  #assert !p2p_v3_client_encaps(ek[..], m32[..], ct_big[..], cli_pq[..]);
+  #assert !p2p_v3_client_encaps(ek[..], m32[..], ct[..], cli_pq[0..<31]);
+  #assert !p2p_v3_client_encaps(ek[..], m32[..], ct[..], ss_big[..]);
+  #assert p2p_v3_client_encaps(ek[..], m32[..], ct[..], cli_pq[..]);
+
+  #assert !p2p_v3_host_decaps(dk[0..<P2P_MLKEM1024_DK_LEN - 1], ct[..], host_pq[..]);
+  #assert !p2p_v3_host_decaps(dk[..], ct[0..<P2P_MLKEM1024_CT_LEN - 1], host_pq[..]);
+  #assert !p2p_v3_host_decaps(dk[..], ct[..], host_pq[0..<31]);
+  #assert !p2p_v3_host_decaps(dk[..], ct[..], ss_big[..]);
+  #assert p2p_v3_host_decaps(dk[..], ct[..], host_pq[..]);
+  #assert cb_ct_equal(cli_pq[..], host_pq[..]) == CB_MAX64;
+
+  pol: P2pKexPolicy;
+  pol.require_pqc = true;
+  #assert p2p_kex_admit_v4(pol, P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, true, false) == P2P_KEX_OK;
+
+  claim_secret: [32] u8; host_sk: [32] u8; host_pk: [32] u8;
+  cli_eph_sk: [32] u8; cli_eph_pk: [32] u8; cli_pk: [32] u8; sid_hex: [32] u8;
+  for i: 0..<32 {
+    claim_secret[i] = cast(u8) (0x15 + i);
+    host_sk[i] = cast(u8) (0x35 + i);
+    cli_eph_sk[i] = cast(u8) (0x55 + i);
+    cli_pk[i] = cast(u8) (0x75 + i);
+    sid_hex[i] = 'b';
+  }
+  #assert x25519_public_from_secret(host_sk[..], host_pk[..]);
+  #assert x25519_public_from_secret(cli_eph_sk[..], cli_eph_pk[..]);
+  x_c: [32] u8; x_h: [32] u8;
+  #assert x25519_ecdh(cli_eph_sk[..], host_pk[..], x_c[..]);
+  #assert x25519_ecdh(host_sk[..], cli_eph_pk[..], x_h[..]);
+
+  claim_c: [32] u8; claim_h: [32] u8;
+  #assert p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct[..], claim_c[..]);
+  #assert p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct[..], claim_h[..]);
+  #assert cb_ct_equal(claim_c[..], claim_h[..]) == CB_MAX64;
+
+  c2h_c: [32] u8; h2c_c: [32] u8; c2h_h: [32] u8; h2c_h: [32] u8;
+  #assert p2p_kex_derive_keys_v3(claim_secret[..], x_c[..], cli_pq[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_c[..], h2c_c[..]);
+  #assert p2p_kex_derive_keys_v3(claim_secret[..], x_h[..], host_pq[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_h[..], h2c_h[..]);
+  #assert cb_ct_equal(c2h_c[..], c2h_h[..]) == CB_MAX64;
+  #assert cb_ct_equal(h2c_c[..], h2c_h[..]) == CB_MAX64;
+
+  conf_c: [32] u8; conf_h: [32] u8;
+  #assert p2p_kex_confirm_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, h2c_c[..], sid_hex[..], host_pk[..], cli_pk[..], conf_c[..]);
+  #assert p2p_kex_confirm_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, h2c_h[..], sid_hex[..], host_pk[..], cli_pk[..], conf_h[..]);
+  #assert cb_ct_equal(conf_c[..], conf_h[..]) == CB_MAX64;
+}
+
+#test "p2p handshake_pqc_kem: V4 orthogonal X25519 + ML-KEM-1024 + HQC-256 + PSK end-to-end handshake" #steps 4000000000 {
+  seed: [P2P_V4_XMH_SK_LEN] u8;
+  rand: [P2P_V4_XMH_RAND_LEN] u8;
+  psk: [P2P_V4_PSK_LEN] u8;
+  pk: [P2P_V4_XMH_PK_LEN] u8;
+  sk: [P2P_V4_XMH_SK_LEN] u8;
+  ct: [P2P_V4_XMH_CT_LEN] u8;
+  ss_c: [32] u8; ss_h: [32] u8;
+
+  for i: 0..<P2P_V4_XMH_SK_LEN { seed[i] = cast,trunc(u8) (i * 17 + 0x33); }
+  for i: 0..<P2P_V4_XMH_RAND_LEN { rand[i] = cast,trunc(u8) (i * 23 + 0x51); }
+  for i: 0..<P2P_V4_PSK_LEN { psk[i] = cast,trunc(u8) (i * 37 + 0x19); }
+
+  pk_big: [P2P_V4_XMH_PK_LEN + 1] u8; sk_big: [P2P_V4_XMH_SK_LEN + 1] u8;
+  ct_big: [P2P_V4_XMH_CT_LEN + 1] u8; ss_big: [33] u8;
+  // Boundary checks for V4 wrappers (short & oversized output slices)
+  #assert !p2p_v4_xmh_host_keygen(seed[0..<P2P_V4_XMH_SK_LEN - 1], pk[..], sk[..]);
+  #assert !p2p_v4_xmh_host_keygen(seed[..], pk[0..<P2P_V4_XMH_PK_LEN - 1], sk[..]);
+  #assert !p2p_v4_xmh_host_keygen(seed[..], pk_big[..], sk[..]);
+  #assert !p2p_v4_xmh_host_keygen(seed[..], pk[..], sk[0..<P2P_V4_XMH_SK_LEN - 1]);
+  #assert !p2p_v4_xmh_host_keygen(seed[..], pk[..], sk_big[..]);
+  #assert p2p_v4_xmh_host_keygen(seed[..], pk[..], sk[..]);
+
+  #assert !p2p_v4_xmh_client_encaps(pk[0..<P2P_V4_XMH_PK_LEN - 1], rand[..], true, psk[..], ct[..], ss_c[..]);
+  #assert !p2p_v4_xmh_client_encaps(pk[..], rand[0..<P2P_V4_XMH_RAND_LEN - 1], true, psk[..], ct[..], ss_c[..]);
+  #assert !p2p_v4_xmh_client_encaps(pk[..], rand[..], true, psk[0..<31], ct[..], ss_c[..]);
+  #assert !p2p_v4_xmh_client_encaps(pk[..], rand[..], true, psk[..], ct[0..<P2P_V4_XMH_CT_LEN - 1], ss_c[..]);
+  #assert !p2p_v4_xmh_client_encaps(pk[..], rand[..], true, psk[..], ct_big[..], ss_c[..]);
+  #assert !p2p_v4_xmh_client_encaps(pk[..], rand[..], true, psk[..], ct[..], ss_c[0..<31]);
+  #assert !p2p_v4_xmh_client_encaps(pk[..], rand[..], true, psk[..], ct[..], ss_big[..]);
+  #assert p2p_v4_xmh_client_encaps(pk[..], rand[..], true, psk[..], ct[..], ss_c[..]);
+
+  #assert !p2p_v4_xmh_host_decaps(sk[0..<P2P_V4_XMH_SK_LEN - 1], ct[..], true, psk[..], ss_h[..]);
+  #assert !p2p_v4_xmh_host_decaps(sk[..], ct[0..<P2P_V4_XMH_CT_LEN - 1], true, psk[..], ss_h[..]);
+  #assert !p2p_v4_xmh_host_decaps(sk[..], ct[..], true, psk[0..<31], ss_h[..]);
+  #assert !p2p_v4_xmh_host_decaps(sk[..], ct[..], true, psk[..], ss_h[0..<31]);
+  #assert !p2p_v4_xmh_host_decaps(sk[..], ct[..], true, psk[..], ss_big[..]);
+  #assert p2p_v4_xmh_host_decaps(sk[..], ct[..], true, psk[..], ss_h[..]);
+  #assert cb_ct_equal(ss_c[..], ss_h[..]) == CB_MAX64;
+
+  // Also verify without PSK produces a distinct shared secret
+  ss_nopsk_c: [32] u8; ss_nopsk_h: [32] u8;
+  #assert p2p_v4_xmh_client_encaps(pk[..], rand[..], false, psk[0..<0], ct[..], ss_nopsk_c[..]);
+  #assert p2p_v4_xmh_host_decaps(sk[..], ct[..], false, psk[0..<0], ss_nopsk_h[..]);
+  #assert cb_ct_equal(ss_nopsk_c[..], ss_nopsk_h[..]) == CB_MAX64;
+  #assert cb_ct_equal(ss_nopsk_c[..], ss_c[..]) == 0;
+
+  // Policy: ban structured lattices + require orthogonal family + require PSK
+  pol: P2pKexPolicy;
+  pol.require_pqc = true;
+  pol.require_orthogonal_family = true;
+  pol.ban_structured_lattice = true;
+  pol.require_psk = true;
+  #assert p2p_kex_admit_v4(pol, P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, true, true) == P2P_KEX_DENY_MISSING_PSK;
+  #assert p2p_kex_admit_v4(pol, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, true, true) == P2P_KEX_OK;
+
+  // Full Phase-1 Claim MAC + Directional Key Derivation + Confirm MAC
+  claim_secret: [32] u8; cli_pk: [32] u8; sid_hex: [32] u8;
+  for i: 0..<32 {
+    claim_secret[i] = cast(u8) (0x22 + i);
+    cli_pk[i] = cast(u8) (0x77 + i);
+    sid_hex[i] = 'c';
+  }
+  // Re-encapsulate with PSK so ct matches ss_c
+  #assert p2p_v4_xmh_client_encaps(pk[..], rand[..], true, psk[..], ct[..], ss_c[..]);
+  #assert p2p_v4_xmh_host_decaps(sk[..], ct[..], true, psk[..], ss_h[..]);
+
+  claim_c: [32] u8; claim_h: [32] u8;
+  #assert p2p_kex_claim_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, claim_secret[..], sid_hex[..], pk[0..<32], cli_pk[..], ct[0..<32], ct[..], claim_c[..]);
+  #assert p2p_kex_claim_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, claim_secret[..], sid_hex[..], pk[0..<32], cli_pk[..], ct[0..<32], ct[..], claim_h[..]);
+  #assert cb_ct_equal(claim_c[..], claim_h[..]) == CB_MAX64;
+
+  c2h_c: [32] u8; h2c_c: [32] u8; c2h_h: [32] u8; h2c_h: [32] u8;
+  #assert p2p_kex_derive_keys_v4(claim_secret[..], ss_c[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], pk[0..<32], cli_pk[..], ct[0..<32], c2h_c[..], h2c_c[..]);
+  #assert p2p_kex_derive_keys_v4(claim_secret[..], ss_h[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], pk[0..<32], cli_pk[..], ct[0..<32], c2h_h[..], h2c_h[..]);
+  #assert cb_ct_equal(c2h_c[..], c2h_h[..]) == CB_MAX64;
+  #assert cb_ct_equal(h2c_c[..], h2c_h[..]) == CB_MAX64;
+
+  conf_c: [32] u8; conf_h: [32] u8;
+  #assert p2p_kex_confirm_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, h2c_c[..], sid_hex[..], pk[0..<32], cli_pk[..], conf_c[..]);
+  #assert p2p_kex_confirm_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, h2c_h[..], sid_hex[..], pk[0..<32], cli_pk[..], conf_h[..]);
+  #assert cb_ct_equal(conf_c[..], conf_h[..]) == CB_MAX64;
 }

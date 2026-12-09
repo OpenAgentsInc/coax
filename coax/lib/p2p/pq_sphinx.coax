@@ -1,0 +1,1458 @@
+// #authority PQ-Sphinx Fixed-Size Mixnet Cell, Blinded Return Path (SURB) & Cover-Traffic Pacing
+// for @coax/p2p (RFC-003 §7.2, OpenAgentsInc/coax#16).
+//
+// Narrow-waist, underlay-agnostic authenticated onion cell transport:
+//   - Fixed canonical cell sizes: PQ_SPHINX_CELL_1024 (1024 B) and PQ_SPHINX_CELL_2048 (2048 B)
+//   - Exact constant cell size preserved at every hop (1..PQ_SPHINX_MAX_HOPS = 5 hops):
+//       [0..2)    ver_flags (v=1, bit0 = size_2048)
+//       [2..10)   hop_epoch_id (be64)
+//       [10..26)  hop_tag (16 B, re-derived per hop for bitwise unlinkability)
+//       [26..186) routing_hdr (160 B = 5 * 32 B slots: 16 B BLAKE3 MAC + 16 B routing cmd)
+//       [186..N)  encrypted_body (838 B or 1862 B: layered XChaCha20 + end-to-end XChaCha20-Poly1305)
+//   - Symmetric per-hop session ratchets via BLAKE3-DeriveKey (seeded from P2P_KEX_MODE_* handshakes)
+//   - Bounded constant-time replay cache (pq_sphinx_replay_tag / pq_sphinx_admit_replay)
+//   - Blinded return paths / SURBs (pq_sphinx_build_surb / pq_sphinx_reply_with_surb / pq_sphinx_open_surb_reply)
+//   - Deterministic integer-only constant-rate & bounded Poisson cover-traffic scheduler (pq_sphinx_pace_decision)
+#load "../crypto/bytes.coax";
+#load "../crypto/blake3.coax";
+#load "../crypto/xchacha20_poly1305.coax";
+#authority;
+
+PQ_SPHINX_VERSION        :: cast(u8) 1;
+PQ_SPHINX_FLAG_SIZE_2048 :: cast(u8) 0x01;
+
+PQ_SPHINX_CELL_1024        :: 1024;
+PQ_SPHINX_CELL_2048        :: 2048;
+PQ_SPHINX_MAX_HOPS         :: 5;
+PQ_SPHINX_HOP_ID_LEN       :: 8;
+PQ_SPHINX_EPOCH_LEN        :: 8;
+PQ_SPHINX_TAG_LEN          :: 16;
+PQ_SPHINX_MAC_LEN          :: 16;
+PQ_SPHINX_CMD_LEN          :: 16;
+PQ_SPHINX_SLOT_LEN         :: 32;
+PQ_SPHINX_ROUTING_HDR_LEN  :: 160; // PQ_SPHINX_MAX_HOPS * PQ_SPHINX_SLOT_LEN
+PQ_SPHINX_HDR_LEN          :: 186; // 2 + 8 + 16 + 160
+PQ_SPHINX_BODY_1024        :: 838; // 1024 - 186
+PQ_SPHINX_BODY_2048        :: 1862; // 2048 - 186
+PQ_SPHINX_AEAD_TAG_LEN     :: 16;
+PQ_SPHINX_BODY_HDR_LEN     :: 3;   // cell_type(1) || be16(payload_len)(2)
+PQ_SPHINX_MAX_PAYLOAD_1024 :: 819; // 838 - 16 - 3
+PQ_SPHINX_MAX_PAYLOAD_2048 :: 1843; // 1862 - 16 - 3
+PQ_SPHINX_KEY_LEN          :: 32;
+PQ_SPHINX_NONCE_LEN        :: 24;
+PQ_SPHINX_HDR_STREAM_LEN   :: 176; // 144 + 32
+PQ_SPHINX_SURB_WIRE_LEN    :: 226; // 2 + 8 + 8 + 16 + 160 + 32
+PQ_SPHINX_MAX_EPOCH        :: cast(u64) 281474976710655; // (1 << 48) - 1
+PQ_SPHINX_REPLAY_CACHE_CAP :: 64;
+PQ_SPHINX_PACE_MAX_MS      :: cast(u64) 3600000;
+
+// Canonical RFC-003 cell types
+CELL_TYPE_DATA    :: cast(u8) 0x01;
+CELL_TYPE_DECOY   :: cast(u8) 0x02;
+CELL_TYPE_RECEIPT :: cast(u8) 0x03;
+
+// Per-hop routing flags
+PQ_SPHINX_HOP_RELAY      :: cast(u8) 0x01;
+PQ_SPHINX_HOP_FINAL      :: cast(u8) 0x02;
+PQ_SPHINX_HOP_SURB_FINAL :: cast(u8) 0x04;
+
+// Status / refusal codes
+PQ_SPHINX_OK              :: 0;
+PQ_SPHINX_ERR_INVALID_ARG :: -1;
+PQ_SPHINX_ERR_BAD_VERSION :: -2;
+PQ_SPHINX_ERR_BAD_SIZE    :: -3;
+PQ_SPHINX_ERR_BAD_MAC     :: -4;
+PQ_SPHINX_ERR_BAD_AEAD    :: -5;
+PQ_SPHINX_ERR_REPLAY      :: -6;
+PQ_SPHINX_ERR_BAD_PAYLOAD :: -7;
+
+// Cover-traffic & pacing scheduler actions
+PQ_SPHINX_PACE_WAIT       :: 0;
+PQ_SPHINX_PACE_SEND_DATA  :: 1;
+PQ_SPHINX_PACE_SEND_DECOY :: 2;
+PQ_SPHINX_PACE_DENY       :: -1;
+
+// 16-bucket inverse-CDF exponential multipliers in Q8 fixed-point (256 = 1.0x mean):
+//   round(-256 * ln(1 - (k + 0.5) / 16)) for k = 0..15
+PQ_SPHINX_EXP_Q8 :: [16] u16.[
+  8, 25, 43, 63, 85, 108, 133, 162,
+  194, 231, 273, 325, 389, 475, 606, 887
+];
+
+PqSphinxRoute :: struct {
+  hop_count: int;
+  hop_secrets: [PQ_SPHINX_MAX_HOPS * PQ_SPHINX_KEY_LEN] u8;
+  hop_epochs: [PQ_SPHINX_MAX_HOPS] u64;
+  next_hop_ids: [PQ_SPHINX_MAX_HOPS * PQ_SPHINX_HOP_ID_LEN] u8;
+  epoch_hints: [PQ_SPHINX_MAX_HOPS] u8;
+}
+
+PqSphinxHopKeys :: struct {
+  hdr_stream_key: [PQ_SPHINX_KEY_LEN] u8;
+  mac_key: [PQ_SPHINX_KEY_LEN] u8;
+  body_key: [PQ_SPHINX_KEY_LEN] u8;
+  body_nonce: [PQ_SPHINX_NONCE_LEN] u8;
+  next_hop_tag: [PQ_SPHINX_TAG_LEN] u8;
+  e2e_key: [PQ_SPHINX_KEY_LEN] u8;
+  e2e_nonce: [PQ_SPHINX_NONCE_LEN] u8;
+}
+
+PqSphinxUnwrapResult :: struct {
+  status: int;
+  hop_flags: u8;
+  epoch_hint: u8;
+  cell_type: u8;
+  next_hop_id: [PQ_SPHINX_HOP_ID_LEN] u8;
+  next_epoch_id: u64;
+  replay_tag: [PQ_SPHINX_TAG_LEN] u8;
+  payload_len: int;
+}
+
+PqSphinxSurb :: struct {
+  ver_flags: [2] u8;
+  first_hop_id: [PQ_SPHINX_HOP_ID_LEN] u8;
+  first_hop_epoch: u64;
+  first_hop_tag: [PQ_SPHINX_TAG_LEN] u8;
+  routing_hdr: [PQ_SPHINX_ROUTING_HDR_LEN] u8;
+  reply_key: [PQ_SPHINX_KEY_LEN] u8;
+}
+
+PqSphinxSurbSecret :: struct {
+  ver_flags: [2] u8;
+  first_hop_id: [PQ_SPHINX_HOP_ID_LEN] u8;
+  first_hop_tag: [PQ_SPHINX_TAG_LEN] u8;
+  reply_key: [PQ_SPHINX_KEY_LEN] u8;
+  hop_count: int;
+  body_keys: [PQ_SPHINX_MAX_HOPS * PQ_SPHINX_KEY_LEN] u8;
+  body_nonces: [PQ_SPHINX_MAX_HOPS * PQ_SPHINX_NONCE_LEN] u8;
+}
+
+PqSphinxSurbOpenResult :: struct {
+  status: int;
+  cell_type: u8;
+  payload_len: int;
+}
+
+PqSphinxReplayCache :: struct {
+  tags: [PQ_SPHINX_REPLAY_CACHE_CAP * PQ_SPHINX_TAG_LEN] u8;
+  count: int;
+  cursor: int;
+}
+
+PqSphinxPacePolicy :: struct {
+  min_interval_ms: u64;
+  mean_interval_ms: u64;
+  max_interval_ms: u64;
+  cover_enabled: bool;
+  constant_rate: bool;
+}
+
+PqSphinxPaceResult :: struct {
+  action: int;
+  cell_type: u8;
+  next_delay_ms: u64;
+}
+
+// --- Internal Helpers ---
+
+pq_sphinx_cell_size_valid :: (cell_size: int) -> bool #export_c #effects(all) {
+  return cell_size == PQ_SPHINX_CELL_1024 || cell_size == PQ_SPHINX_CELL_2048;
+}
+
+pq_sphinx_cell_type_valid :: (cell_type: u8) -> bool #export_c #effects(all) {
+  return cell_type == CELL_TYPE_DATA || cell_type == CELL_TYPE_DECOY || cell_type == CELL_TYPE_RECEIPT;
+}
+
+pq_sphinx_route_valid :: (route: PqSphinxRoute) -> bool #effects(all) {
+  if route.hop_count < 1 || route.hop_count > PQ_SPHINX_MAX_HOPS { return false; }
+  for i: 0..<route.hop_count {
+    if route.hop_epochs[i] > PQ_SPHINX_MAX_EPOCH { return false; }
+  }
+  return true;
+}
+
+pq_sphinx_load_be64_const :: (src: [] const u8, off: int) -> u64 #effects(all) {
+  tmp: [8] u8;
+  for i: 0..<8 { tmp[i] = src[off + i]; }
+  return cb_load_be64(tmp[..], 0).value;
+}
+
+pq_sphinx_store_be48 :: (dst: [] u8, off: int, v: u64) #effects(all) {
+  dst[off]     = cast,trunc(u8) (v >> 40);
+  dst[off + 1] = cast,trunc(u8) (v >> 32);
+  dst[off + 2] = cast,trunc(u8) (v >> 24);
+  dst[off + 3] = cast,trunc(u8) (v >> 16);
+  dst[off + 4] = cast,trunc(u8) (v >> 8);
+  dst[off + 5] = cast,trunc(u8) v;
+}
+
+pq_sphinx_load_be48 :: (src: [] u8, off: int) -> u64 #effects(all) {
+  return (cast(u64) src[off] << 40) |
+         (cast(u64) src[off + 1] << 32) |
+         (cast(u64) src[off + 2] << 24) |
+         (cast(u64) src[off + 3] << 16) |
+         (cast(u64) src[off + 4] << 8) |
+         cast(u64) src[off + 5];
+}
+
+pq_sphinx_derive_ctx :: (ctx_str: string, km: [] u8, out: [] u8) #effects(all) {
+  ctx_buf: [32] u8;
+  for i: 0..<ctx_str.count { ctx_buf[i] = ctx_str[i]; }
+  blake3_derive_key(ctx_buf[0..<ctx_str.count], km, out);
+}
+
+pq_sphinx_derive_hop_keys :: (
+  hop_secret: [] const u8,
+  sec_off: int,
+  hop_epoch: u64,
+  hop_tag_buf: [] const u8,
+  tag_off: int,
+  out: [] PqSphinxHopKeys
+) #effects(all) {
+  km: [56] u8;
+  raw: [192] u8;
+  defer {
+    secure_zero(km[..]);  // mutant: equivalent (erases dead stack-local kdf input)
+    secure_zero(raw[..]); // mutant: equivalent (erases dead stack-local kdf output)
+  }
+  for i: 0..<PQ_SPHINX_KEY_LEN { km[i] = hop_secret[sec_off + i]; }
+  _ = cb_store_be64(km[..], PQ_SPHINX_KEY_LEN, hop_epoch);
+  for i: 0..<PQ_SPHINX_TAG_LEN { km[40 + i] = hop_tag_buf[tag_off + i]; }
+  pq_sphinx_derive_ctx("oa.pqsphinx.v1.hop", km[..], raw[..]);
+  for i: 0..<32 { out[0].hdr_stream_key[i] = raw[i]; }
+  for i: 0..<32 { out[0].mac_key[i] = raw[32 + i]; }
+  for i: 0..<32 { out[0].body_key[i] = raw[64 + i]; }
+  for i: 0..<24 { out[0].body_nonce[i] = raw[96 + i]; }
+  for i: 0..<16 { out[0].next_hop_tag[i] = raw[120 + i]; }
+  for i: 0..<32 { out[0].e2e_key[i] = raw[136 + i]; }
+  for i: 0..<24 { out[0].e2e_nonce[i] = raw[168 + i]; }
+}
+
+pq_sphinx_hop_keys_wipe :: (k: [] PqSphinxHopKeys) #effects(all) {
+  for i: 0..<k.count { // mutant: equivalent (erases dead stack-local hop keys)
+    secure_zero(k[i].hdr_stream_key[..]); // mutant: equivalent (stack wipe)
+    secure_zero(k[i].mac_key[..]);        // mutant: equivalent (stack wipe)
+    secure_zero(k[i].body_key[..]);       // mutant: equivalent (stack wipe)
+    secure_zero(k[i].body_nonce[..]);     // mutant: equivalent (stack wipe)
+    secure_zero(k[i].next_hop_tag[..]);   // mutant: equivalent (stack wipe)
+    secure_zero(k[i].e2e_key[..]);        // mutant: equivalent (stack wipe)
+    secure_zero(k[i].e2e_nonce[..]);      // mutant: equivalent (stack wipe)
+  }
+}
+
+pq_sphinx_hdr_stream :: (hdr_stream_key32: [] u8, out176: [] u8) #effects(all) {
+  lbl := [3] u8.['h', 'd', 'r'];
+  _ = blake3_keyed_xof(hdr_stream_key32, lbl[..], out176);
+}
+
+pq_sphinx_hdr_mac :: (
+  mac_key32: [] u8,
+  vf0: u8,
+  vf1: u8,
+  hop_epoch: u64,
+  hop_tag_buf: [] const u8,
+  tag_off: int,
+  enc_rest_buf: [] const u8,
+  rest_off: int,
+  out_mac16: [] u8
+) #effects(all) {
+  buf: [170] u8;
+  mac32: [32] u8;
+  defer { secure_zero(mac32[..]); } // mutant: equivalent (erases dead stack-local mac digest)
+  buf[0] = vf0;
+  buf[1] = vf1;
+  _ = cb_store_be64(buf[..], 2, hop_epoch);
+  for i: 0..<16 { buf[10 + i] = hop_tag_buf[tag_off + i]; }
+  for i: 0..<144 { buf[26 + i] = enc_rest_buf[rest_off + i]; }
+  _ = blake3_keyed_hash(mac_key32, buf[..], mac32[..]);
+  for i: 0..<16 { out_mac16[i] = mac32[i]; }
+}
+
+pq_sphinx_surb_nonce :: (first_hop_tag16: [] const u8, vf0: u8, vf1: u8, out24: [] u8) #effects(all) {
+  km: [18] u8;
+  for i: 0..<16 { km[i] = first_hop_tag16[i]; }
+  km[16] = vf0;
+  km[17] = vf1;
+  pq_sphinx_derive_ctx("oa.pqsphinx.v1.surb_nonce", km[..], out24);
+}
+
+pq_sphinx_build_routing_hdr :: (
+  route: PqSphinxRoute,
+  vf0: u8,
+  vf1: u8,
+  seed_mat: [] u8,
+  final_hop_flags: u8,
+  hdr_out: [] u8,
+  hdr_off: int,
+  hop_keys_out: [] PqSphinxHopKeys,
+  last_tag_out16: [] u8
+) #effects(all) {
+  L := route.hop_count;
+  streams: [PQ_SPHINX_MAX_HOPS * PQ_SPHINX_HDR_STREAM_LEN] u8;
+  hop_tags: [PQ_SPHINX_MAX_HOPS * PQ_SPHINX_TAG_LEN] u8;
+  phi: [PQ_SPHINX_MAX_HOPS * PQ_SPHINX_SLOT_LEN] u8;
+  pad: [128] u8;
+  defer {
+    secure_zero(streams[..]);  // mutant: equivalent (erases dead stack-local header streams)
+    secure_zero(hop_tags[..]); // mutant: equivalent (erases dead stack-local hop tags)
+    secure_zero(phi[..]);      // mutant: equivalent (erases dead stack-local filler)
+    secure_zero(pad[..]);      // mutant: equivalent (erases dead stack-local pad)
+  }
+
+  cur_tag: [PQ_SPHINX_TAG_LEN] u8;
+  defer { secure_zero(cur_tag[..]); } // mutant: equivalent (erases dead stack-local tag)
+  for i: 0..<PQ_SPHINX_TAG_LEN { cur_tag[i] = seed_mat[i]; }
+
+  // Forward pass: derive per-hop keys, unlinkable hop_tag chain, header streams, and Sphinx filler phi.
+  for i: 0..<L {
+    tag_off := i * PQ_SPHINX_TAG_LEN;
+    for j: 0..<PQ_SPHINX_TAG_LEN { hop_tags[tag_off + j] = cur_tag[j]; }
+    pq_sphinx_derive_hop_keys(
+      route.hop_secrets[..],
+      i * PQ_SPHINX_KEY_LEN,
+      route.hop_epochs[i],
+      hop_tags[..],
+      tag_off,
+      hop_keys_out[i ..< i + 1]
+    );
+    st_off := i * PQ_SPHINX_HDR_STREAM_LEN;
+    pq_sphinx_hdr_stream(hop_keys_out[i].hdr_stream_key[..], streams[st_off ..< st_off + PQ_SPHINX_HDR_STREAM_LEN]);
+
+    if i + 1 < L {
+      for j: 0..<PQ_SPHINX_TAG_LEN { cur_tag[j] = hop_keys_out[i].next_hop_tag[j]; }
+      phi_len := (i + 1) * PQ_SPHINX_SLOT_LEN;
+      start := PQ_SPHINX_HDR_STREAM_LEN - phi_len;
+      for j: 0..<phi_len {
+        phi[j] = phi[j] ^ streams[st_off + start + j];
+      }
+    }
+  }
+  for j: 0..<PQ_SPHINX_TAG_LEN { last_tag_out16[j] = cur_tag[j]; }
+
+  // Backward pass: wrap routing layers from hop L-1 down to hop 0.
+  cur_hdr: [PQ_SPHINX_ROUTING_HDR_LEN] u8;
+  beta: [144] u8;
+  cmd: [PQ_SPHINX_CMD_LEN] u8;
+  mac: [PQ_SPHINX_MAC_LEN] u8;
+  lbl_pad := [3] u8.['p', 'a', 'd'];
+  _ = blake3_keyed_xof(seed_mat[16..<48], lbl_pad[..], pad[..]);
+
+  for step: 0..<L {
+    i := L - 1 - step;
+    st_off := i * PQ_SPHINX_HDR_STREAM_LEN;
+    id_off := i * PQ_SPHINX_HOP_ID_LEN;
+    for j: 0..<PQ_SPHINX_HOP_ID_LEN { cmd[j] = route.next_hop_ids[id_off + j]; }
+    is_last := i == L - 1;
+    cmd[8] = ifx is_last then final_hop_flags else PQ_SPHINX_HOP_RELAY;
+    cmd[9] = route.epoch_hints[i];
+    next_ep := ifx is_last then cast(u64) 0 else route.hop_epochs[i + 1];
+    pq_sphinx_store_be48(cmd[..], 10, next_ep);
+
+    for j: 0..<PQ_SPHINX_CMD_LEN {
+      beta[j] = cmd[j] ^ streams[st_off + j];
+    }
+    if is_last {
+      pad_len := (PQ_SPHINX_MAX_HOPS - L) * PQ_SPHINX_SLOT_LEN;
+      for j: 0..<pad_len { beta[16 + j] = pad[j]; }
+      phi_len := (L - 1) * PQ_SPHINX_SLOT_LEN;
+      for j: 0..<phi_len { beta[16 + pad_len + j] = phi[j]; }
+    } else {
+      for j: 0..<128 {
+        beta[16 + j] = cur_hdr[j] ^ streams[st_off + 16 + j];
+      }
+    }
+
+    pq_sphinx_hdr_mac(
+      hop_keys_out[i].mac_key[..],
+      vf0,
+      vf1,
+      route.hop_epochs[i],
+      hop_tags[..],
+      i * PQ_SPHINX_TAG_LEN,
+      beta[..],
+      0,
+      mac[..]
+    );
+    for j: 0..<PQ_SPHINX_MAC_LEN { cur_hdr[j] = mac[j]; }
+    for j: 0..<144 { cur_hdr[16 + j] = beta[j]; }
+  }
+
+  for j: 0..<PQ_SPHINX_ROUTING_HDR_LEN { hdr_out[hdr_off + j] = cur_hdr[j]; }
+}
+
+// --- Public Replay Protection API ---
+
+// Computes a hop-scoped 16-byte replay tag from (hop_secret32, hop_epoch_id, hop_tag16).
+pq_sphinx_replay_tag :: (
+  hop_secret32: [] const u8,
+  hop_epoch_id: u64,
+  hop_tag16: [] const u8,
+  out_tag16: [] u8
+) -> bool #export_c #effects(all) {
+  if hop_secret32.count != PQ_SPHINX_KEY_LEN || hop_tag16.count != PQ_SPHINX_TAG_LEN ||
+     out_tag16.count < PQ_SPHINX_TAG_LEN {
+    return false;
+  }
+  km: [56] u8;
+  defer { secure_zero(km[..]); } // mutant: equivalent (erases dead stack-local replay kdf input)
+  for i: 0..<PQ_SPHINX_KEY_LEN { km[i] = hop_secret32[i]; }
+  _ = cb_store_be64(km[..], PQ_SPHINX_KEY_LEN, hop_epoch_id);
+  for i: 0..<PQ_SPHINX_TAG_LEN { km[40 + i] = hop_tag16[i]; }
+  pq_sphinx_derive_ctx("oa.pqsphinx.v1.replay", km[..], out_tag16[0..<PQ_SPHINX_TAG_LEN]);
+  return true;
+}
+
+// #authority bounded constant-time replay cache admission.
+// Scans all active entries without early exit; admits fresh tags into ring buffer,
+// refuses duplicates with PQ_SPHINX_ERR_REPLAY.
+pq_sphinx_admit_replay :: (cache: [] PqSphinxReplayCache, tag16: [] const u8) -> int #export_c #effects(all) {
+  if cache.count < 1 || tag16.count != PQ_SPHINX_TAG_LEN { return PQ_SPHINX_ERR_INVALID_ARG; }
+  c := cache[0];
+  if c.count < 0 || c.count > PQ_SPHINX_REPLAY_CACHE_CAP ||
+     c.cursor < 0 || c.cursor >= PQ_SPHINX_REPLAY_CACHE_CAP {
+    return PQ_SPHINX_ERR_INVALID_ARG;
+  }
+  tag_copy: [PQ_SPHINX_TAG_LEN] u8;
+  for i: 0..<PQ_SPHINX_TAG_LEN { tag_copy[i] = tag16[i]; }
+  found: u64 = 0;
+  for i: 0..<c.count {
+    off := i * PQ_SPHINX_TAG_LEN;
+    found = found | cb_ct_equal(cache[0].tags[off ..< off + PQ_SPHINX_TAG_LEN], tag_copy[..]);
+  }
+  if found != 0 { return PQ_SPHINX_ERR_REPLAY; }
+
+  ins_off := c.cursor * PQ_SPHINX_TAG_LEN;
+  for i: 0..<PQ_SPHINX_TAG_LEN { cache[0].tags[ins_off + i] = tag_copy[i]; }
+  next_cur := c.cursor + 1;
+  if next_cur == PQ_SPHINX_REPLAY_CACHE_CAP { next_cur = 0; }
+  cache[0].cursor = next_cur;
+  if c.count < PQ_SPHINX_REPLAY_CACHE_CAP { cache[0].count = c.count + 1; }
+  return PQ_SPHINX_OK;
+}
+
+// --- Public Forward Onion Wrap / Decoy / Hop Unwrap API ---
+
+// Wraps payload into a fixed-size (1024 B or 2048 B) multi-hop PQ-Sphinx cell.
+pq_sphinx_wrap :: (
+  route: PqSphinxRoute,
+  cell_size: int,
+  seed32: [] const u8,
+  cell_type: u8,
+  payload: [] const u8,
+  cell_out: [] u8
+) -> int #export_c #effects(all) {
+  if !pq_sphinx_route_valid(route) || !pq_sphinx_cell_type_valid(cell_type) || seed32.count != PQ_SPHINX_KEY_LEN {
+    return PQ_SPHINX_ERR_INVALID_ARG;
+  }
+  if !pq_sphinx_cell_size_valid(cell_size) || cell_out.count < cell_size {
+    return PQ_SPHINX_ERR_BAD_SIZE;
+  }
+  body_len := cell_size - PQ_SPHINX_HDR_LEN;
+  plain_len := body_len - PQ_SPHINX_AEAD_TAG_LEN;
+  max_payload := plain_len - PQ_SPHINX_BODY_HDR_LEN;
+  if payload.count > max_payload { return PQ_SPHINX_ERR_BAD_PAYLOAD; }
+
+  seed_buf: [PQ_SPHINX_KEY_LEN] u8;
+  seed_mat: [48] u8;
+  hop_keys: [PQ_SPHINX_MAX_HOPS] PqSphinxHopKeys;
+  last_tag: [PQ_SPHINX_TAG_LEN] u8;
+  plain_buf: [PQ_SPHINX_BODY_2048 - PQ_SPHINX_AEAD_TAG_LEN] u8;
+  body_a: [PQ_SPHINX_BODY_2048] u8;
+  body_b: [PQ_SPHINX_BODY_2048] u8;
+  defer {
+    secure_zero(seed_buf[..]);  // mutant: equivalent (erases dead stack-local seed)
+    secure_zero(seed_mat[..]);  // mutant: equivalent (erases dead stack-local derived seed material)
+    pq_sphinx_hop_keys_wipe(hop_keys[..]); // mutant: equivalent (erases dead stack-local hop keys)
+    secure_zero(last_tag[..]);  // mutant: equivalent (erases dead stack-local last hop tag)
+    secure_zero(plain_buf[..]); // mutant: equivalent (erases dead stack-local plaintext)
+    secure_zero(body_a[..]);    // mutant: equivalent (erases dead stack-local body buffer)
+    secure_zero(body_b[..]);    // mutant: equivalent (erases dead stack-local body buffer)
+  }
+
+  for i: 0..<PQ_SPHINX_KEY_LEN { seed_buf[i] = seed32[i]; }
+  pq_sphinx_derive_ctx("oa.pqsphinx.v1.wrap_seed", seed_buf[..], seed_mat[..]);
+
+  vf0 := PQ_SPHINX_VERSION;
+  vf1 := ifx cell_size == PQ_SPHINX_CELL_2048 then PQ_SPHINX_FLAG_SIZE_2048 else cast(u8) 0;
+
+  pq_sphinx_build_routing_hdr(
+    route,
+    vf0,
+    vf1,
+    seed_mat[..],
+    PQ_SPHINX_HOP_FINAL,
+    cell_out,
+    26,
+    hop_keys[..],
+    last_tag[..]
+  );
+
+  // Build padded plaintext body and seal end-to-end with final hop's e2e_key/e2e_nonce.
+  plain_buf[0] = cell_type;
+  plain_buf[1] = cast,trunc(u8) (payload.count >> 8);
+  plain_buf[2] = cast,trunc(u8) payload.count;
+  for i: 0..<payload.count { plain_buf[3 + i] = payload[i]; }
+
+  L := route.hop_count;
+  last := L - 1;
+  aad: [26] u8;
+  aad[0] = vf0;
+  aad[1] = vf1;
+  _ = cb_store_be64(aad[..], 2, route.hop_epochs[last]);
+  for i: 0..<PQ_SPHINX_TAG_LEN { aad[10 + i] = last_tag[i]; }
+
+  _ = xcp_seal(
+    hop_keys[last].e2e_key[..],
+    hop_keys[last].e2e_nonce[..],
+    aad[..],
+    plain_buf[0..<plain_len],
+    body_a[0..<body_len],
+    false
+  );
+
+  // Layer per-hop XChaCha20 stream encryption from hop L-1 down to hop 0.
+  for step: 0..<L {
+    i := L - 1 - step;
+    _ = xchacha20_xor_checked(
+      hop_keys[i].body_key[..],
+      hop_keys[i].body_nonce[..],
+      0,
+      body_a[0..<body_len],
+      body_b[0..<body_len],
+      false
+    );
+    for j: 0..<body_len { body_a[j] = body_b[j]; }
+  }
+
+  cell_out[0] = vf0;
+  cell_out[1] = vf1;
+  _ = cb_store_be64(cell_out, 2, route.hop_epochs[0]);
+  for i: 0..<PQ_SPHINX_TAG_LEN { cell_out[10 + i] = seed_mat[i]; }
+  for i: 0..<body_len { cell_out[PQ_SPHINX_HDR_LEN + i] = body_a[i]; }
+  return PQ_SPHINX_OK;
+}
+
+// Wraps an authenticated CELL_TYPE_DECOY chaff cell indistinguishable from real traffic.
+pq_sphinx_wrap_decoy :: (
+  route: PqSphinxRoute,
+  cell_size: int,
+  seed32: [] const u8,
+  cell_out: [] u8
+) -> int #export_c #effects(all) {
+  empty: [1] u8;
+  return pq_sphinx_wrap(route, cell_size, seed32, CELL_TYPE_DECOY, empty[0..<0], cell_out);
+}
+
+// Peels one PQ-Sphinx onion layer at a mix relay or final exit.
+// Preserves exact constant cell size (1024 B or 2048 B) when forwarding (RELAY / SURB_FINAL).
+pq_sphinx_unwrap_hop :: (
+  hop_secret32: [] const u8,
+  cell_in: [] const u8,
+  cell_out: [] u8,
+  payload_out: [] u8
+) -> PqSphinxUnwrapResult #export_c #effects(all) {
+  res: PqSphinxUnwrapResult;
+  res.status = PQ_SPHINX_ERR_INVALID_ARG;
+  if hop_secret32.count != PQ_SPHINX_KEY_LEN { return res; }
+  if !pq_sphinx_cell_size_valid(cell_in.count) {
+    res.status = PQ_SPHINX_ERR_BAD_SIZE;
+    return res;
+  }
+  if cell_in[0] != PQ_SPHINX_VERSION {
+    res.status = PQ_SPHINX_ERR_BAD_VERSION;
+    return res;
+  }
+  want_flag := ifx cell_in.count == PQ_SPHINX_CELL_2048 then PQ_SPHINX_FLAG_SIZE_2048 else cast(u8) 0;
+  if cell_in[1] != want_flag {
+    res.status = PQ_SPHINX_ERR_BAD_SIZE;
+    return res;
+  }
+
+  hop_epoch := pq_sphinx_load_be64_const(cell_in, 2);
+  hop_keys: [1] PqSphinxHopKeys;
+  hdr_stream: [PQ_SPHINX_HDR_STREAM_LEN] u8;
+  exp_mac: [PQ_SPHINX_MAC_LEN] u8;
+  in_mac: [PQ_SPHINX_MAC_LEN] u8;
+  cmd: [PQ_SPHINX_CMD_LEN] u8;
+  body_in_buf: [PQ_SPHINX_BODY_2048] u8;
+  body_out_buf: [PQ_SPHINX_BODY_2048] u8;
+  plain_buf: [PQ_SPHINX_BODY_2048 - PQ_SPHINX_AEAD_TAG_LEN] u8;
+  defer {
+    pq_sphinx_hop_keys_wipe(hop_keys[..]); // mutant: equivalent (erases dead stack-local hop keys)
+    secure_zero(hdr_stream[..]);   // mutant: equivalent (erases dead stack-local header stream)
+    secure_zero(cmd[..]);          // mutant: equivalent (erases dead stack-local cmd)
+    secure_zero(body_in_buf[..]);  // mutant: equivalent (erases dead stack-local body copy)
+    secure_zero(body_out_buf[..]); // mutant: equivalent (erases dead stack-local body out)
+    secure_zero(plain_buf[..]);    // mutant: equivalent (erases dead stack-local plaintext)
+  }
+
+  pq_sphinx_derive_hop_keys(hop_secret32, 0, hop_epoch, cell_in, 10, hop_keys[..]);
+  pq_sphinx_hdr_mac(hop_keys[0].mac_key[..], cell_in[0], cell_in[1], hop_epoch, cell_in, 10, cell_in, 42, exp_mac[..]);
+  for i: 0..<PQ_SPHINX_MAC_LEN { in_mac[i] = cell_in[26 + i]; }
+  if cb_ct_equal(in_mac[..], exp_mac[..]) != CB_MAX64 {
+    res.status = PQ_SPHINX_ERR_BAD_MAC;
+    return res;
+  }
+
+  _ = pq_sphinx_replay_tag(hop_secret32, hop_epoch, cell_in[10..<26], res.replay_tag[..]);
+
+  pq_sphinx_hdr_stream(hop_keys[0].hdr_stream_key[..], hdr_stream[..]);
+  for i: 0..<PQ_SPHINX_CMD_LEN { cmd[i] = cell_in[42 + i] ^ hdr_stream[i]; }
+
+  hop_flags := cmd[8];
+  if hop_flags != PQ_SPHINX_HOP_RELAY && hop_flags != PQ_SPHINX_HOP_FINAL && hop_flags != PQ_SPHINX_HOP_SURB_FINAL {
+    res.status = PQ_SPHINX_ERR_BAD_PAYLOAD;
+    return res;
+  }
+  for i: 0..<PQ_SPHINX_HOP_ID_LEN { res.next_hop_id[i] = cmd[i]; }
+  res.hop_flags = hop_flags;
+  res.epoch_hint = cmd[9];
+  res.next_epoch_id = pq_sphinx_load_be48(cmd[..], 10);
+
+  body_len := cell_in.count - PQ_SPHINX_HDR_LEN;
+  for i: 0..<body_len { body_in_buf[i] = cell_in[PQ_SPHINX_HDR_LEN + i]; }
+  _ = xchacha20_xor_checked(
+    hop_keys[0].body_key[..],
+    hop_keys[0].body_nonce[..],
+    0,
+    body_in_buf[0..<body_len],
+    body_out_buf[0..<body_len],
+    false
+  );
+
+  if hop_flags == PQ_SPHINX_HOP_RELAY || hop_flags == PQ_SPHINX_HOP_SURB_FINAL {
+    if cell_out.count < cell_in.count {
+      res.status = PQ_SPHINX_ERR_BAD_SIZE;
+      return res;
+    }
+    cell_out[0] = cell_in[0];
+    cell_out[1] = cell_in[1];
+    _ = cb_store_be64(cell_out, 2, res.next_epoch_id);
+    for i: 0..<PQ_SPHINX_TAG_LEN { cell_out[10 + i] = hop_keys[0].next_hop_tag[i]; }
+    for i: 0..<32 { cell_out[154 + i] = hdr_stream[144 + i]; }
+    for i: 0..<128 { cell_out[26 + i] = cell_in[58 + i] ^ hdr_stream[16 + i]; }
+    for i: 0..<body_len { cell_out[PQ_SPHINX_HDR_LEN + i] = body_out_buf[i]; }
+    res.status = PQ_SPHINX_OK;
+    return res;
+  }
+
+  // PQ_SPHINX_HOP_FINAL: verify end-to-end XChaCha20-Poly1305 AEAD and extract payload.
+  aad: [26] u8;
+  for i: 0..<26 { aad[i] = cell_in[i]; }
+  plain_len := body_len - PQ_SPHINX_AEAD_TAG_LEN;
+  if !xcp_open(hop_keys[0].e2e_key[..], hop_keys[0].e2e_nonce[..], aad[..], body_out_buf[0..<body_len], plain_buf[0..<plain_len], false) {
+    res.status = PQ_SPHINX_ERR_BAD_AEAD;
+    return res;
+  }
+  ctype := plain_buf[0];
+  plen := (cast(int) plain_buf[1] << 8) | cast(int) plain_buf[2];
+  max_payload := plain_len - PQ_SPHINX_BODY_HDR_LEN;
+  if !pq_sphinx_cell_type_valid(ctype) || plen > max_payload || payload_out.count < plen {
+    res.status = PQ_SPHINX_ERR_BAD_PAYLOAD;
+    return res;
+  }
+  for i: 0..<plen { payload_out[i] = plain_buf[3 + i]; }
+  res.cell_type = ctype;
+  res.payload_len = plen;
+  res.status = PQ_SPHINX_OK;
+  return res;
+}
+
+// --- Public Blinded Return Path / SURB API ---
+
+// Constructs a blinded Single-Use Reply Block (SURB) and the creator's decryption secret.
+pq_sphinx_build_surb :: (
+  route: PqSphinxRoute,
+  first_hop_id8: [] const u8,
+  cell_size: int,
+  seed32: [] const u8,
+  surb_out: [] PqSphinxSurb,
+  secret_out: [] PqSphinxSurbSecret
+) -> int #export_c #effects(all) {
+  if !pq_sphinx_route_valid(route) || first_hop_id8.count != PQ_SPHINX_HOP_ID_LEN ||
+     seed32.count != PQ_SPHINX_KEY_LEN || surb_out.count < 1 || secret_out.count < 1 {
+    return PQ_SPHINX_ERR_INVALID_ARG;
+  }
+  if !pq_sphinx_cell_size_valid(cell_size) { return PQ_SPHINX_ERR_BAD_SIZE; }
+
+  seed_buf: [PQ_SPHINX_KEY_LEN] u8;
+  seed_mat: [80] u8; // 16 first_hop_tag + 32 pad_seed + 32 reply_key
+  hop_keys: [PQ_SPHINX_MAX_HOPS] PqSphinxHopKeys;
+  last_tag: [PQ_SPHINX_TAG_LEN] u8;
+  defer {
+    secure_zero(seed_buf[..]); // mutant: equivalent (erases dead stack-local seed)
+    secure_zero(seed_mat[..]); // mutant: equivalent (erases dead stack-local derived surb seed)
+    pq_sphinx_hop_keys_wipe(hop_keys[..]); // mutant: equivalent (erases dead stack-local hop keys)
+    secure_zero(last_tag[..]); // mutant: equivalent (erases dead stack-local last hop tag)
+  }
+
+  for i: 0..<PQ_SPHINX_KEY_LEN { seed_buf[i] = seed32[i]; }
+  pq_sphinx_derive_ctx("oa.pqsphinx.v1.surb_seed", seed_buf[..], seed_mat[..]);
+
+  vf0 := PQ_SPHINX_VERSION;
+  vf1 := ifx cell_size == PQ_SPHINX_CELL_2048 then PQ_SPHINX_FLAG_SIZE_2048 else cast(u8) 0;
+
+  pq_sphinx_build_routing_hdr(
+    route,
+    vf0,
+    vf1,
+    seed_mat[..],
+    PQ_SPHINX_HOP_SURB_FINAL,
+    surb_out[0].routing_hdr[..],
+    0,
+    hop_keys[..],
+    last_tag[..]
+  );
+
+  surb_out[0].ver_flags[0] = vf0;
+  surb_out[0].ver_flags[1] = vf1;
+  for i: 0..<PQ_SPHINX_HOP_ID_LEN { surb_out[0].first_hop_id[i] = first_hop_id8[i]; }
+  surb_out[0].first_hop_epoch = route.hop_epochs[0];
+  for i: 0..<PQ_SPHINX_TAG_LEN { surb_out[0].first_hop_tag[i] = seed_mat[i]; }
+  for i: 0..<PQ_SPHINX_KEY_LEN { surb_out[0].reply_key[i] = seed_mat[48 + i]; }
+
+  secret_out[0].ver_flags[0] = vf0;
+  secret_out[0].ver_flags[1] = vf1;
+  for i: 0..<PQ_SPHINX_HOP_ID_LEN { secret_out[0].first_hop_id[i] = first_hop_id8[i]; }
+  for i: 0..<PQ_SPHINX_TAG_LEN { secret_out[0].first_hop_tag[i] = seed_mat[i]; }
+  for i: 0..<PQ_SPHINX_KEY_LEN { secret_out[0].reply_key[i] = seed_mat[48 + i]; }
+  secret_out[0].hop_count = route.hop_count;
+  for i: 0..<route.hop_count {
+    k_off := i * PQ_SPHINX_KEY_LEN;
+    n_off := i * PQ_SPHINX_NONCE_LEN;
+    for j: 0..<PQ_SPHINX_KEY_LEN { secret_out[0].body_keys[k_off + j] = hop_keys[i].body_key[j]; }
+    for j: 0..<PQ_SPHINX_NONCE_LEN { secret_out[0].body_nonces[n_off + j] = hop_keys[i].body_nonce[j]; }
+  }
+  return PQ_SPHINX_OK;
+}
+
+pq_sphinx_surb_encode :: (surb: PqSphinxSurb, out226: [] u8) -> bool #export_c #effects(all) {
+  if out226.count < PQ_SPHINX_SURB_WIRE_LEN { return false; }
+  out226[0] = surb.ver_flags[0];
+  out226[1] = surb.ver_flags[1];
+  for i: 0..<8 { out226[2 + i] = surb.first_hop_id[i]; }
+  _ = cb_store_be64(out226, 10, surb.first_hop_epoch);
+  for i: 0..<16 { out226[18 + i] = surb.first_hop_tag[i]; }
+  for i: 0..<160 { out226[34 + i] = surb.routing_hdr[i]; }
+  for i: 0..<32 { out226[194 + i] = surb.reply_key[i]; }
+  return true;
+}
+
+pq_sphinx_surb_decode :: (wire226: [] const u8, out: [] PqSphinxSurb) -> bool #export_c #effects(all) {
+  if wire226.count != PQ_SPHINX_SURB_WIRE_LEN || out.count < 1 { return false; }
+  if wire226[0] != PQ_SPHINX_VERSION { return false; }
+  if wire226[1] != 0 && wire226[1] != PQ_SPHINX_FLAG_SIZE_2048 { return false; }
+  ep := pq_sphinx_load_be64_const(wire226, 10);
+  if ep > PQ_SPHINX_MAX_EPOCH { return false; }
+  out[0].ver_flags[0] = wire226[0];
+  out[0].ver_flags[1] = wire226[1];
+  for i: 0..<8 { out[0].first_hop_id[i] = wire226[2 + i]; }
+  out[0].first_hop_epoch = ep;
+  for i: 0..<16 { out[0].first_hop_tag[i] = wire226[18 + i]; }
+  for i: 0..<160 { out[0].routing_hdr[i] = wire226[34 + i]; }
+  for i: 0..<32 { out[0].reply_key[i] = wire226[194 + i]; }
+  return true;
+}
+
+// Wraps a reply payload (CELL_TYPE_DATA, CELL_TYPE_RECEIPT, or CELL_TYPE_DECOY) into a
+// fixed-size cell addressed to surb.first_hop_id without learning the creator's locator.
+pq_sphinx_reply_with_surb :: (
+  surb: PqSphinxSurb,
+  cell_type: u8,
+  payload: [] const u8,
+  cell_out: [] u8
+) -> int #export_c #effects(all) {
+  if !pq_sphinx_cell_type_valid(cell_type) { return PQ_SPHINX_ERR_INVALID_ARG; }
+  if surb.ver_flags[0] != PQ_SPHINX_VERSION { return PQ_SPHINX_ERR_BAD_VERSION; }
+  if surb.ver_flags[1] != 0 && surb.ver_flags[1] != PQ_SPHINX_FLAG_SIZE_2048 { return PQ_SPHINX_ERR_BAD_SIZE; }
+  cell_size := ifx surb.ver_flags[1] == PQ_SPHINX_FLAG_SIZE_2048 then PQ_SPHINX_CELL_2048 else PQ_SPHINX_CELL_1024;
+  if cell_out.count < cell_size { return PQ_SPHINX_ERR_BAD_SIZE; }
+
+  body_len := cell_size - PQ_SPHINX_HDR_LEN;
+  plain_len := body_len - PQ_SPHINX_AEAD_TAG_LEN;
+  max_payload := plain_len - PQ_SPHINX_BODY_HDR_LEN;
+  if payload.count > max_payload { return PQ_SPHINX_ERR_BAD_PAYLOAD; }
+
+  plain_buf: [PQ_SPHINX_BODY_2048 - PQ_SPHINX_AEAD_TAG_LEN] u8;
+  nonce: [PQ_SPHINX_NONCE_LEN] u8;
+  key_buf: [PQ_SPHINX_KEY_LEN] u8;
+  aad: [10] u8;
+  defer {
+    secure_zero(plain_buf[..]); // mutant: equivalent (erases dead stack-local reply plaintext)
+    secure_zero(nonce[..]);     // mutant: equivalent (erases dead stack-local nonce)
+    secure_zero(key_buf[..]);   // mutant: equivalent (erases dead stack-local reply key)
+  }
+
+  plain_buf[0] = cell_type;
+  plain_buf[1] = cast,trunc(u8) (payload.count >> 8);
+  plain_buf[2] = cast,trunc(u8) payload.count;
+  for i: 0..<payload.count { plain_buf[3 + i] = payload[i]; }
+
+  pq_sphinx_surb_nonce(surb.first_hop_tag[..], surb.ver_flags[0], surb.ver_flags[1], nonce[..]);
+  for i: 0..<PQ_SPHINX_KEY_LEN { key_buf[i] = surb.reply_key[i]; }
+  aad[0] = surb.ver_flags[0];
+  aad[1] = surb.ver_flags[1];
+  for i: 0..<PQ_SPHINX_HOP_ID_LEN { aad[2 + i] = surb.first_hop_id[i]; }
+
+  _ = xcp_seal(key_buf[..], nonce[..], aad[..], plain_buf[0..<plain_len], cell_out[PQ_SPHINX_HDR_LEN ..< cell_size], false);
+
+  cell_out[0] = surb.ver_flags[0];
+  cell_out[1] = surb.ver_flags[1];
+  _ = cb_store_be64(cell_out, 2, surb.first_hop_epoch);
+  for i: 0..<PQ_SPHINX_TAG_LEN { cell_out[10 + i] = surb.first_hop_tag[i]; }
+  for i: 0..<PQ_SPHINX_ROUTING_HDR_LEN { cell_out[26 + i] = surb.routing_hdr[i]; }
+  return PQ_SPHINX_OK;
+}
+
+// Strips all return-hop XChaCha20 layers added during SURB transit and opens the reply AEAD.
+pq_sphinx_open_surb_reply :: (
+  secret: PqSphinxSurbSecret,
+  cell_in: [] const u8,
+  payload_out: [] u8
+) -> PqSphinxSurbOpenResult #export_c #effects(all) {
+  res: PqSphinxSurbOpenResult;
+  res.status = PQ_SPHINX_ERR_INVALID_ARG;
+  if secret.hop_count < 1 || secret.hop_count > PQ_SPHINX_MAX_HOPS { return res; }
+  if !pq_sphinx_cell_size_valid(cell_in.count) {
+    res.status = PQ_SPHINX_ERR_BAD_SIZE;
+    return res;
+  }
+  if cell_in[0] != secret.ver_flags[0] {
+    res.status = PQ_SPHINX_ERR_BAD_VERSION;
+    return res;
+  }
+  want_flag := ifx cell_in.count == PQ_SPHINX_CELL_2048 then PQ_SPHINX_FLAG_SIZE_2048 else cast(u8) 0;
+  if cell_in[1] != secret.ver_flags[1] || cell_in[1] != want_flag {
+    res.status = PQ_SPHINX_ERR_BAD_SIZE;
+    return res;
+  }
+
+  body_len := cell_in.count - PQ_SPHINX_HDR_LEN;
+  plain_len := body_len - PQ_SPHINX_AEAD_TAG_LEN;
+  body_a: [PQ_SPHINX_BODY_2048] u8;
+  body_b: [PQ_SPHINX_BODY_2048] u8;
+  plain_buf: [PQ_SPHINX_BODY_2048 - PQ_SPHINX_AEAD_TAG_LEN] u8;
+  nonce: [PQ_SPHINX_NONCE_LEN] u8;
+  key_buf: [PQ_SPHINX_KEY_LEN] u8;
+  hop_key: [PQ_SPHINX_KEY_LEN] u8;
+  hop_nonce: [PQ_SPHINX_NONCE_LEN] u8;
+  defer {
+    secure_zero(body_a[..]);    // mutant: equivalent (erases dead stack-local body buffer)
+    secure_zero(body_b[..]);    // mutant: equivalent (erases dead stack-local body buffer)
+    secure_zero(plain_buf[..]); // mutant: equivalent (erases dead stack-local reply plaintext)
+    secure_zero(nonce[..]);     // mutant: equivalent (erases dead stack-local nonce)
+    secure_zero(key_buf[..]);   // mutant: equivalent (erases dead stack-local reply key)
+    secure_zero(hop_key[..]);   // mutant: equivalent (erases dead stack-local hop key)
+    secure_zero(hop_nonce[..]); // mutant: equivalent (erases dead stack-local hop nonce)
+  }
+
+  for i: 0..<body_len { body_a[i] = cell_in[PQ_SPHINX_HDR_LEN + i]; }
+  for i: 0..<secret.hop_count {
+    k_off := i * PQ_SPHINX_KEY_LEN;
+    n_off := i * PQ_SPHINX_NONCE_LEN;
+    for j: 0..<PQ_SPHINX_KEY_LEN { hop_key[j] = secret.body_keys[k_off + j]; }
+    for j: 0..<PQ_SPHINX_NONCE_LEN { hop_nonce[j] = secret.body_nonces[n_off + j]; }
+    _ = xchacha20_xor_checked(hop_key[..], hop_nonce[..], 0, body_a[0..<body_len], body_b[0..<body_len], false);
+    for j: 0..<body_len { body_a[j] = body_b[j]; }
+  }
+
+  pq_sphinx_surb_nonce(secret.first_hop_tag[..], secret.ver_flags[0], secret.ver_flags[1], nonce[..]);
+  for i: 0..<PQ_SPHINX_KEY_LEN { key_buf[i] = secret.reply_key[i]; }
+  aad: [10] u8;
+  aad[0] = secret.ver_flags[0];
+  aad[1] = secret.ver_flags[1];
+  for i: 0..<PQ_SPHINX_HOP_ID_LEN { aad[2 + i] = secret.first_hop_id[i]; }
+
+  if !xcp_open(key_buf[..], nonce[..], aad[..], body_a[0..<body_len], plain_buf[0..<plain_len], false) {
+    res.status = PQ_SPHINX_ERR_BAD_AEAD;
+    return res;
+  }
+  ctype := plain_buf[0];
+  plen := (cast(int) plain_buf[1] << 8) | cast(int) plain_buf[2];
+  max_payload := plain_len - PQ_SPHINX_BODY_HDR_LEN;
+  if !pq_sphinx_cell_type_valid(ctype) || plen > max_payload || payload_out.count < plen {
+    res.status = PQ_SPHINX_ERR_BAD_PAYLOAD;
+    return res;
+  }
+  for i: 0..<plen { payload_out[i] = plain_buf[3 + i]; }
+  res.cell_type = ctype;
+  res.payload_len = plen;
+  res.status = PQ_SPHINX_OK;
+  return res;
+}
+
+pq_sphinx_surb_secret_wipe :: (secret: [] PqSphinxSurbSecret) #export_c #effects(all) {
+  for i: 0..<secret.count {
+    secure_zero(secret[i].first_hop_tag[..]);
+    secure_zero(secret[i].reply_key[..]);
+    secure_zero(secret[i].body_keys[..]);
+    secure_zero(secret[i].body_nonces[..]);
+    secret[i].hop_count = 0;
+  }
+}
+
+// --- Public #authority Cover-Traffic & Poisson Pacing Policy ---
+
+pq_sphinx_pace_policy_valid :: (policy: PqSphinxPacePolicy) -> bool #export_c #effects(all) {
+  if policy.min_interval_ms == 0 { return false; }
+  if policy.mean_interval_ms < policy.min_interval_ms { return false; }
+  if policy.max_interval_ms < policy.mean_interval_ms { return false; }
+  if policy.max_interval_ms > PQ_SPHINX_PACE_MAX_MS { return false; }
+  return true;
+}
+
+pq_sphinx_poisson_delay_ms :: (policy: PqSphinxPacePolicy, rand_u64: u64) -> u64 #export_c #effects(all) {
+  if !pq_sphinx_pace_policy_valid(policy) { return 0; }
+  if policy.constant_rate { return policy.mean_interval_ms; }
+  idx := cast(int) (rand_u64 & 15);
+  q8 := PQ_SPHINX_EXP_Q8[idx];
+  raw := (policy.mean_interval_ms * cast(u64) q8) >> 8;
+  if raw < policy.min_interval_ms { return policy.min_interval_ms; } // mutant: equivalent (when raw == min, both return min)
+  if raw > policy.max_interval_ms { return policy.max_interval_ms; } // mutant: equivalent (when raw == max, both return max)
+  return raw;
+}
+
+// #authority deterministic constant-rate / bounded Poisson cover-traffic decision.
+pq_sphinx_pace_decision :: (
+  policy: PqSphinxPacePolicy,
+  now_ms: u64,
+  next_due_ms: u64,
+  queued_data_cells: int,
+  rand_u64: u64
+) -> PqSphinxPaceResult #export_c #effects(all) {
+  res: PqSphinxPaceResult;
+  res.action = PQ_SPHINX_PACE_DENY;
+  if !pq_sphinx_pace_policy_valid(policy) || queued_data_cells < 0 { return res; }
+  if now_ms < next_due_ms {
+    res.action = PQ_SPHINX_PACE_WAIT;
+    res.next_delay_ms = next_due_ms - now_ms;
+    return res;
+  }
+  res.next_delay_ms = pq_sphinx_poisson_delay_ms(policy, rand_u64);
+  if queued_data_cells > 0 {
+    res.action = PQ_SPHINX_PACE_SEND_DATA;
+    res.cell_type = CELL_TYPE_DATA;
+    return res;
+  }
+  if policy.cover_enabled {
+    res.action = PQ_SPHINX_PACE_SEND_DECOY;
+    res.cell_type = CELL_TYPE_DECOY;
+    return res;
+  }
+  res.action = PQ_SPHINX_PACE_WAIT;
+  return res;
+}
+
+// --- #authority Tests ---
+
+#test "pq_sphinx: independent BLAKE3 KDF, stream, MAC, SURB nonce and pad KAT verification" {
+  sec: [32] u8; tag: [16] u8; rest: [144] u8;
+  for i: 0..<32 { sec[i] = cast(u8) (0x21 + i); }
+  for i: 0..<16 { tag[i] = cast(u8) (0x61 + i); }
+  for i: 0..<144 { rest[i] = cast,trunc(u8) (0xa1 + i); }
+  ep := cast(u64) 0x010203040506;
+
+  // Direct BLAKE3-DeriveKey reference for pq_sphinx_derive_hop_keys
+  km: [56] u8;
+  for i: 0..<32 { km[i] = sec[i]; }
+  #assert cb_store_be64(km[..], 32, ep);
+  for i: 0..<16 { km[40 + i] = tag[i]; }
+  ctx_hop_s := "oa.pqsphinx.v1.hop";
+  ctx_hop: [18] u8; for i: 0..<18 { ctx_hop[i] = ctx_hop_s[i]; }
+  raw: [192] u8;
+  blake3_derive_key(ctx_hop[..], km[..], raw[..]);
+  hk: [1] PqSphinxHopKeys;
+  pq_sphinx_derive_hop_keys(sec[..], 0, ep, tag[..], 0, hk[..]);
+  #assert cb_ct_equal(hk[0].hdr_stream_key[..], raw[0..<32]) == CB_MAX64;
+  #assert cb_ct_equal(hk[0].mac_key[..], raw[32..<64]) == CB_MAX64;
+  #assert cb_ct_equal(hk[0].body_key[..], raw[64..<96]) == CB_MAX64;
+  #assert cb_ct_equal(hk[0].body_nonce[..], raw[96..<120]) == CB_MAX64;
+  #assert cb_ct_equal(hk[0].next_hop_tag[..], raw[120..<136]) == CB_MAX64;
+  #assert cb_ct_equal(hk[0].e2e_key[..], raw[136..<168]) == CB_MAX64;
+  #assert cb_ct_equal(hk[0].e2e_nonce[..], raw[168..<192]) == CB_MAX64;
+
+  // Direct reference for pq_sphinx_hdr_stream
+  hs_got: [176] u8; hs_want: [176] u8;
+  lbl_hdr := [3] u8.['h', 'd', 'r'];
+  #assert blake3_keyed_xof(hk[0].hdr_stream_key[..], lbl_hdr[..], hs_want[..]);
+  pq_sphinx_hdr_stream(hk[0].hdr_stream_key[..], hs_got[..]);
+  #assert cb_ct_equal(hs_got[..], hs_want[..]) == CB_MAX64;
+
+  // Direct reference for pq_sphinx_hdr_mac (with non-zero vf1)
+  mac_in: [170] u8;
+  mac_in[0] = PQ_SPHINX_VERSION; mac_in[1] = PQ_SPHINX_FLAG_SIZE_2048;
+  #assert cb_store_be64(mac_in[..], 2, ep);
+  for i: 0..<16 { mac_in[10 + i] = tag[i]; }
+  for i: 0..<144 { mac_in[26 + i] = rest[i]; }
+  mac_want32: [32] u8; mac_got16: [16] u8;
+  #assert blake3_keyed_hash(hk[0].mac_key[..], mac_in[..], mac_want32[..]);
+  pq_sphinx_hdr_mac(hk[0].mac_key[..], PQ_SPHINX_VERSION, PQ_SPHINX_FLAG_SIZE_2048, ep, tag[..], 0, rest[..], 0, mac_got16[..]);
+  #assert cb_ct_equal(mac_got16[..], mac_want32[0..<16]) == CB_MAX64;
+
+  // Direct reference for pq_sphinx_surb_nonce (with non-zero vf1)
+  sn_km: [18] u8;
+  for i: 0..<16 { sn_km[i] = tag[i]; }
+  sn_km[16] = PQ_SPHINX_VERSION; sn_km[17] = PQ_SPHINX_FLAG_SIZE_2048;
+  ctx_sn_s := "oa.pqsphinx.v1.surb_nonce";
+  ctx_sn: [25] u8; for i: 0..<25 { ctx_sn[i] = ctx_sn_s[i]; }
+  sn_want: [24] u8; sn_got: [24] u8;
+  blake3_derive_key(ctx_sn[..], sn_km[..], sn_want[..]);
+  pq_sphinx_surb_nonce(tag[..], PQ_SPHINX_VERSION, PQ_SPHINX_FLAG_SIZE_2048, sn_got[..]);
+  #assert cb_ct_equal(sn_got[..], sn_want[..]) == CB_MAX64;
+
+  // Direct reference for pq_sphinx_replay_tag
+  ctx_rep_s := "oa.pqsphinx.v1.replay";
+  ctx_rep: [21] u8; for i: 0..<21 { ctx_rep[i] = ctx_rep_s[i]; }
+  rep_want: [16] u8; rep_got: [16] u8;
+  blake3_derive_key(ctx_rep[..], km[..], rep_want[..]);
+  #assert pq_sphinx_replay_tag(sec[..], ep, tag[..], rep_got[..]);
+  #assert cb_ct_equal(rep_got[..], rep_want[..]) == CB_MAX64;
+
+  // Direct reference for wrap_seed, surb_seed, and 1-hop routing header padding ("pad")
+  seed: [32] u8; for i: 0..<32 { seed[i] = cast(u8) (0x44 + i); }
+  ctx_ws_s := "oa.pqsphinx.v1.wrap_seed";
+  ctx_ws: [24] u8; for i: 0..<24 { ctx_ws[i] = ctx_ws_s[i]; }
+  ws_mat: [48] u8; blake3_derive_key(ctx_ws[..], seed[..], ws_mat[..]);
+  pad_want: [128] u8; lbl_pad := [3] u8.['p', 'a', 'd'];
+  #assert blake3_keyed_xof(ws_mat[16..<48], lbl_pad[..], pad_want[..]);
+
+  r1: PqSphinxRoute; r1.hop_count = 1;
+  for i: 0..<32 { r1.hop_secrets[i] = sec[i]; }
+  r1.hop_epochs[0] = ep;
+  cell: [PQ_SPHINX_CELL_1024] u8;
+  #assert pq_sphinx_wrap(r1, PQ_SPHINX_CELL_1024, seed[..], CELL_TYPE_DATA, seed[0..<8], cell[..]) == PQ_SPHINX_OK;
+  #assert cb_ct_equal(cell[10..<26], ws_mat[0..<16]) == CB_MAX64;
+  // For L=1, beta[16..<144] sits at cell[58..<186] and equals pad_want[0..<128]
+  #assert cb_ct_equal(cell[58..<186], pad_want[..]) == CB_MAX64;
+
+  // Direct reference for surb_seed (first_hop_tag + reply_key + L=1 pad)
+  ctx_ss_s := "oa.pqsphinx.v1.surb_seed";
+  ctx_ss: [24] u8; for i: 0..<24 { ctx_ss[i] = ctx_ss_s[i]; }
+  ss_mat: [80] u8; blake3_derive_key(ctx_ss[..], seed[..], ss_mat[..]);
+  #assert blake3_keyed_xof(ss_mat[16..<48], lbl_pad[..], pad_want[..]);
+  first_id := [8] u8.[0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4];
+  surb: [1] PqSphinxSurb; ssec: [1] PqSphinxSurbSecret;
+  #assert pq_sphinx_build_surb(r1, first_id[..], PQ_SPHINX_CELL_1024, seed[..], surb[..], ssec[..]) == PQ_SPHINX_OK;
+  #assert cb_ct_equal(surb[0].first_hop_tag[..], ss_mat[0..<16]) == CB_MAX64;
+  #assert cb_ct_equal(surb[0].reply_key[..], ss_mat[48..<80]) == CB_MAX64;
+  #assert cb_ct_equal(surb[0].routing_hdr[32..<160], pad_want[..]) == CB_MAX64;
+}
+
+#test "pq_sphinx: 1..5 hop forward wrap/unwrap, constant 1024 & 2048 B cells, exact max payload & tamper" {
+  seed: [32] u8;
+  for i: 0..<32 { seed[i] = cast(u8) (0x50 + i); }
+  max_msg: [PQ_SPHINX_MAX_PAYLOAD_1024] u8;
+  for i: 0..<PQ_SPHINX_MAX_PAYLOAD_1024 { max_msg[i] = cast,trunc(u8) (0x11 + i * 7); }
+
+  cell_a: [PQ_SPHINX_CELL_2048] u8;
+  cell_b: [PQ_SPHINX_CELL_2048] u8;
+  out_payload: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+
+  // Test all hop counts 1..5 at 1024 B (including exact max payload 819 > 255) and 5-hop at 2048 B
+  for hops: 1..<6 {
+    route: PqSphinxRoute;
+    route.hop_count = hops;
+    for h: 0..<hops {
+      for j: 0..<PQ_SPHINX_KEY_LEN { route.hop_secrets[h * 32 + j] = cast,trunc(u8) (0x20 + h * 37 + j); }
+      route.hop_epochs[h] = ifx hops == 1 then PQ_SPHINX_MAX_EPOCH else cast(u64) (0x010203040500 + h * 17 + 1);
+      for j: 0..<PQ_SPHINX_HOP_ID_LEN { route.next_hop_ids[h * 8 + j] = cast,trunc(u8) (0x80 + h * 11 + j); }
+      route.epoch_hints[h] = cast,trunc(u8) (0x40 + h);
+    }
+
+    csize := ifx hops == 5 then PQ_SPHINX_CELL_2048 else PQ_SPHINX_CELL_1024;
+    ctype := ifx hops == 3 then CELL_TYPE_RECEIPT else CELL_TYPE_DATA;
+    plen := ifx hops == 2 then PQ_SPHINX_MAX_PAYLOAD_1024 else 300;
+    #assert pq_sphinx_wrap(route, csize, seed[..], ctype, max_msg[0..<plen], cell_a[0..<csize]) == PQ_SPHINX_OK;
+    #assert cell_a[0] == PQ_SPHINX_VERSION;
+    #assert cell_a[1] == (ifx csize == PQ_SPHINX_CELL_2048 then PQ_SPHINX_FLAG_SIZE_2048 else cast(u8) 0);
+
+    for h: 0..<hops {
+      sec := route.hop_secrets[h * 32 ..< (h + 1) * 32];
+      exp_rtag: [16] u8;
+      ep := pq_sphinx_load_be64_const(cell_a[0..<csize], 2);
+      #assert ep == route.hop_epochs[h];
+      #assert pq_sphinx_replay_tag(sec, ep, cell_a[10..<26], exp_rtag[..]);
+
+      // Pass exact payload_out capacity on final hop to exercise boundary
+      u := pq_sphinx_unwrap_hop(sec, cell_a[0..<csize], cell_b[0..<csize], out_payload[0..<plen]);
+      #assert u.status == PQ_SPHINX_OK;
+      #assert cb_ct_equal(u.replay_tag[..], exp_rtag[..]) == CB_MAX64;
+      #assert u.epoch_hint == route.epoch_hints[h];
+      for j: 0..<8 { #assert u.next_hop_id[j] == route.next_hop_ids[h * 8 + j]; }
+
+      if h + 1 < hops {
+        #assert u.hop_flags == PQ_SPHINX_HOP_RELAY;
+        #assert u.next_epoch_id == route.hop_epochs[h + 1];
+        #assert cb_ct_equal(cell_a[10..<26], cell_b[10..<26]) == 0;
+        #assert cb_ct_equal(cell_a[26..<186], cell_b[26..<186]) == 0;
+        #assert cb_ct_equal(cell_a[186..<csize], cell_b[186..<csize]) == 0;
+        for j: 0..<csize { cell_a[j] = cell_b[j]; }
+      } else {
+        #assert u.hop_flags == PQ_SPHINX_HOP_FINAL;
+        #assert u.next_epoch_id == 0;
+        #assert u.cell_type == ctype;
+        #assert u.payload_len == plen;
+        #assert cb_ct_equal(out_payload[0..<plen], max_msg[0..<plen]) == CB_MAX64;
+      }
+    }
+  }
+
+  // Decoy cell round-trip (CELL_TYPE_DECOY, 0 payload)
+  r3: PqSphinxRoute; r3.hop_count = 3;
+  for h: 0..<3 {
+    for j: 0..<32 { r3.hop_secrets[h * 32 + j] = cast,trunc(u8) (0x31 + h * 19 + j); }
+    r3.hop_epochs[h] = cast(u64) (100 + h);
+  }
+  #assert pq_sphinx_wrap_decoy(r3, PQ_SPHINX_CELL_1024, seed[..], cell_a[0..<1024]) == PQ_SPHINX_OK;
+  for h: 0..<3 {
+    sec := r3.hop_secrets[h * 32 ..< (h + 1) * 32];
+    u := pq_sphinx_unwrap_hop(sec, cell_a[0..<1024], cell_b[0..<1024], out_payload[..]);
+    #assert u.status == PQ_SPHINX_OK;
+    if h < 2 {
+      for j: 0..<1024 { cell_a[j] = cell_b[j]; }
+    } else {
+      #assert u.hop_flags == PQ_SPHINX_HOP_FINAL && u.cell_type == CELL_TYPE_DECOY && u.payload_len == 0;
+    }
+  }
+
+  // Tamper checks: header MAC rejects at hop 0; body tamper rejects AEAD at final hop
+  #assert pq_sphinx_wrap(r3, PQ_SPHINX_CELL_1024, seed[..], CELL_TYPE_DATA, max_msg[0..<64], cell_a[0..<1024]) == PQ_SPHINX_OK;
+  bad_hdr: [1024] u8;
+  for i: 0..<1024 { bad_hdr[i] = cell_a[i]; }
+  bad_hdr[45] ^= 0x01;
+  #assert pq_sphinx_unwrap_hop(r3.hop_secrets[0..<32], bad_hdr[..], cell_b[0..<1024], out_payload[..]).status == PQ_SPHINX_ERR_BAD_MAC;
+
+  bad_body: [1024] u8;
+  for i: 0..<1024 { bad_body[i] = cell_a[i]; }
+  bad_body[500] ^= 0x80;
+  #assert pq_sphinx_unwrap_hop(r3.hop_secrets[0..<32], bad_body[..], cell_b[0..<1024], out_payload[..]).status == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r3.hop_secrets[32..<64], cell_b[0..<1024], cell_a[0..<1024], out_payload[..]).status == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r3.hop_secrets[64..<96], cell_a[0..<1024], cell_b[0..<1024], out_payload[..]).status == PQ_SPHINX_ERR_BAD_AEAD;
+}
+
+#test "pq_sphinx: SURB blinded return path (1, 4, 5 hops; 1024 & 2048 B; max payload; encode/decode & wipe)" {
+  first_id := [8] u8.[0xaa, 0xbb, 0xcc, 0xdd, 5, 6, 7, 8];
+  seed: [32] u8;
+  for i: 0..<32 { seed[i] = cast(u8) (0x90 + i); }
+
+  surb: [1] PqSphinxSurb;
+  secret: [1] PqSphinxSurbSecret;
+  wire: [PQ_SPHINX_SURB_WIRE_LEN] u8;
+  surb_dec: [1] PqSphinxSurb;
+  cell_a: [PQ_SPHINX_CELL_2048] u8;
+  cell_b: [PQ_SPHINX_CELL_2048] u8;
+  reply: [PQ_SPHINX_MAX_PAYLOAD_1024] u8;
+  for i: 0..<PQ_SPHINX_MAX_PAYLOAD_1024 { reply[i] = cast,trunc(u8) (0x33 + i * 5); }
+  out_payload: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+
+  // Test 3 cases: 1-hop 1024 B (max epoch & max payload 819), 4-hop 1024 B (RECEIPT), 5-hop 2048 B (DATA)
+  hop_counts := [3] int.[1, 4, 5];
+  for pass: 0..<3 {
+    hops := hop_counts[pass];
+    r: PqSphinxRoute; r.hop_count = hops;
+    for h: 0..<hops {
+      for j: 0..<32 { r.hop_secrets[h * 32 + j] = cast,trunc(u8) (0x17 + h * 41 + j); }
+      r.hop_epochs[h] = ifx pass == 0 then PQ_SPHINX_MAX_EPOCH else cast(u64) (0x010203040500 + h * 23 + 1);
+      for j: 0..<8 { r.next_hop_ids[h * 8 + j] = cast,trunc(u8) (0x70 + h * 13 + j); }
+      r.epoch_hints[h] = cast,trunc(u8) (0x50 + h);
+    }
+    csize := ifx pass == 2 then PQ_SPHINX_CELL_2048 else PQ_SPHINX_CELL_1024;
+    ctype := ifx pass == 1 then CELL_TYPE_RECEIPT else CELL_TYPE_DATA;
+    plen := ifx pass == 0 then PQ_SPHINX_MAX_PAYLOAD_1024 else 300;
+
+    #assert pq_sphinx_build_surb(r, first_id[..], csize, seed[..], surb[..], secret[..]) == PQ_SPHINX_OK;
+    #assert pq_sphinx_surb_encode(surb[0], wire[..]);
+    #assert pq_sphinx_surb_decode(wire[..], surb_dec[..]);
+    #assert surb_dec[0].first_hop_epoch == r.hop_epochs[0];
+    #assert cb_ct_equal(surb_dec[0].first_hop_id[..], first_id[..]) == CB_MAX64;
+    #assert cb_ct_equal(surb_dec[0].routing_hdr[..], surb[0].routing_hdr[..]) == CB_MAX64;
+    #assert cb_ct_equal(surb_dec[0].reply_key[..], surb[0].reply_key[..]) == CB_MAX64;
+
+    #assert pq_sphinx_reply_with_surb(surb_dec[0], ctype, reply[0..<plen], cell_a[0..<csize]) == PQ_SPHINX_OK;
+
+    for h: 0..<hops {
+      sec := r.hop_secrets[h * 32 ..< (h + 1) * 32];
+      u := pq_sphinx_unwrap_hop(sec, cell_a[0..<csize], cell_b[0..<csize], out_payload[..]);
+      #assert u.status == PQ_SPHINX_OK;
+      if h + 1 < hops {
+        #assert u.hop_flags == PQ_SPHINX_HOP_RELAY;
+        #assert u.next_epoch_id == r.hop_epochs[h + 1];
+      } else {
+        #assert u.hop_flags == PQ_SPHINX_HOP_SURB_FINAL;
+        #assert u.next_epoch_id == 0;
+      }
+      for j: 0..<8 { #assert u.next_hop_id[j] == r.next_hop_ids[h * 8 + j]; }
+      for j: 0..<csize { cell_a[j] = cell_b[j]; }
+    }
+
+    // Exact output slice capacity
+    op := pq_sphinx_open_surb_reply(secret[0], cell_a[0..<csize], out_payload[0..<plen]);
+    #assert op.status == PQ_SPHINX_OK;
+    #assert op.cell_type == ctype;
+    #assert op.payload_len == plen;
+    #assert cb_ct_equal(out_payload[0..<plen], reply[0..<plen]) == CB_MAX64;
+
+    // Tampering delivered cell fails AEAD
+    cell_a[csize - 1] ^= 0x04;
+    #assert pq_sphinx_open_surb_reply(secret[0], cell_a[0..<csize], out_payload[..]).status == PQ_SPHINX_ERR_BAD_AEAD;
+  }
+
+  pq_sphinx_surb_secret_wipe(secret[..]);
+  #assert secret[0].hop_count == 0;
+  #assert crypto_zeroed(secret[0].reply_key[..]);
+  #assert crypto_zeroed(secret[0].first_hop_tag[..]);
+  #assert crypto_zeroed(secret[0].body_keys[..]);
+  #assert crypto_zeroed(secret[0].body_nonces[..]);
+}
+
+#test "pq_sphinx: replay cache constant-time admission, byte-0 sensitivity & ring wraparound" {
+  sec: [32] u8; tag_a: [16] u8; tag_b: [16] u8;
+  r1: [16] u8; r2: [16] u8;
+  for i: 0..<32 { sec[i] = cast(u8) (0x33 + i); }
+  for i: 0..<16 { tag_a[i] = cast(u8) (0x70 + i); tag_b[i] = cast(u8) (0x70 + i); }
+  tag_b[0] ^= 1;
+
+  #assert !pq_sphinx_replay_tag(sec[0..<31], 1, tag_a[..], r1[..]);
+  #assert !pq_sphinx_replay_tag(sec[..], 1, tag_a[0..<15], r1[..]);
+  #assert !pq_sphinx_replay_tag(sec[..], 1, tag_a[..], r1[0..<15]);
+  #assert pq_sphinx_replay_tag(sec[..], 1, tag_a[..], r1[..]);
+  #assert pq_sphinx_replay_tag(sec[..], 2, tag_a[..], r2[..]);
+  #assert cb_ct_equal(r1[..], r2[..]) == 0;
+  #assert pq_sphinx_replay_tag(sec[..], 1, tag_b[..], r2[..]);
+  #assert cb_ct_equal(r1[..], r2[..]) == 0;
+
+  cache: [1] PqSphinxReplayCache;
+  empty_cache := cache[0..<0];
+  #assert pq_sphinx_admit_replay(empty_cache, r1[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert pq_sphinx_admit_replay(cache[..], r1[0..<15]) == PQ_SPHINX_ERR_INVALID_ARG;
+
+  cache[0].count = -1;
+  #assert pq_sphinx_admit_replay(cache[..], r1[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  cache[0].count = PQ_SPHINX_REPLAY_CACHE_CAP + 1;
+  #assert pq_sphinx_admit_replay(cache[..], r1[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  cache[0].count = 0; cache[0].cursor = -1;
+  #assert pq_sphinx_admit_replay(cache[..], r1[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  cache[0].cursor = PQ_SPHINX_REPLAY_CACHE_CAP;
+  #assert pq_sphinx_admit_replay(cache[..], r1[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  cache[0].cursor = 0;
+
+  // Test byte-0 sensitivity in replay cache and exact count == 1 after first insert
+  t0 := [16] u8.[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+  t0_flip := t0; t0_flip[0] ^= 0x80;
+  #assert pq_sphinx_admit_replay(cache[..], t0[..]) == PQ_SPHINX_OK;
+  #assert cache[0].count == 1 && cache[0].cursor == 1;
+  #assert pq_sphinx_admit_replay(cache[..], t0[..]) == PQ_SPHINX_ERR_REPLAY;
+  #assert pq_sphinx_admit_replay(cache[..], t0_flip[..]) == PQ_SPHINX_OK;
+  #assert cache[0].count == 2 && cache[0].cursor == 2;
+
+  // Fill remaining 62 slots to reach capacity 64 and test ring eviction
+  for k: 2..<PQ_SPHINX_REPLAY_CACHE_CAP {
+    t: [16] u8;
+    for j: 0..<16 { t[j] = cast,trunc(u8) (k + j * 3 + 0x20); }
+    #assert pq_sphinx_admit_replay(cache[..], t[..]) == PQ_SPHINX_OK;
+    #assert pq_sphinx_admit_replay(cache[..], t[..]) == PQ_SPHINX_ERR_REPLAY;
+  }
+  #assert cache[0].count == PQ_SPHINX_REPLAY_CACHE_CAP && cache[0].cursor == 0;
+  #assert pq_sphinx_admit_replay(cache[..], t0[..]) == PQ_SPHINX_ERR_REPLAY;
+
+  t65: [16] u8;
+  for j: 0..<16 { t65[j] = cast,trunc(u8) (0xe0 + j); }
+  #assert pq_sphinx_admit_replay(cache[..], t65[..]) == PQ_SPHINX_OK;
+  #assert cache[0].count == PQ_SPHINX_REPLAY_CACHE_CAP && cache[0].cursor == 1;
+  #assert pq_sphinx_admit_replay(cache[..], t65[..]) == PQ_SPHINX_ERR_REPLAY;
+  #assert pq_sphinx_admit_replay(cache[..], t0[..]) == PQ_SPHINX_OK;
+}
+
+#test "pq_sphinx: #authority cover-traffic & Poisson pacing policy decisions and exact bounds" {
+  pol: PqSphinxPacePolicy;
+  #assert !pq_sphinx_pace_policy_valid(pol);
+  #assert pq_sphinx_poisson_delay_ms(pol, 7) == 0;
+  #assert pq_sphinx_pace_decision(pol, 100, 100, 0, 7).action == PQ_SPHINX_PACE_DENY;
+
+  pol.min_interval_ms = 50; pol.mean_interval_ms = 40; pol.max_interval_ms = 200;
+  #assert !pq_sphinx_pace_policy_valid(pol);
+  pol.mean_interval_ms = 100; pol.max_interval_ms = 90;
+  #assert !pq_sphinx_pace_policy_valid(pol);
+  pol.max_interval_ms = PQ_SPHINX_PACE_MAX_MS + 1;
+  #assert !pq_sphinx_pace_policy_valid(pol);
+
+  // Tight equality boundaries: min == mean == max == PQ_SPHINX_PACE_MAX_MS is valid
+  pol_eq: PqSphinxPacePolicy;
+  pol_eq.min_interval_ms = PQ_SPHINX_PACE_MAX_MS;
+  pol_eq.mean_interval_ms = PQ_SPHINX_PACE_MAX_MS;
+  pol_eq.max_interval_ms = PQ_SPHINX_PACE_MAX_MS;
+  #assert pq_sphinx_pace_policy_valid(pol_eq);
+
+  pol.min_interval_ms = 20;
+  pol.mean_interval_ms = 100;
+  pol.max_interval_ms = 300;
+  pol.cover_enabled = true;
+  pol.constant_rate = false;
+  #assert pq_sphinx_pace_policy_valid(pol);
+
+  #assert pq_sphinx_pace_decision(pol, 1000, 1000, -1, 0).action == PQ_SPHINX_PACE_DENY;
+
+  w := pq_sphinx_pace_decision(pol, 920, 1000, 5, 0);
+  #assert w.action == PQ_SPHINX_PACE_WAIT && w.cell_type == 0 && w.next_delay_ms == 80;
+
+  #assert pq_sphinx_poisson_delay_ms(pol, 0) == 20;
+  #assert pq_sphinx_poisson_delay_ms(pol, 8) == 75;
+  #assert pq_sphinx_poisson_delay_ms(pol, 15) == 300;
+  prev_d: u64 = 0;
+  for k: 0..<16 {
+    d := pq_sphinx_poisson_delay_ms(pol, cast(u64) k);
+    #assert d >= pol.min_interval_ms && d <= pol.max_interval_ms && d >= prev_d;
+    prev_d = d;
+  }
+
+  // queued_data_cells == 1 exercises exact > 0 boundary
+  d_res := pq_sphinx_pace_decision(pol, 1000, 1000, 1, 8);
+  #assert d_res.action == PQ_SPHINX_PACE_SEND_DATA && d_res.cell_type == CELL_TYPE_DATA && d_res.next_delay_ms == 75;
+
+  c_res := pq_sphinx_pace_decision(pol, 1050, 1000, 0, 15);
+  #assert c_res.action == PQ_SPHINX_PACE_SEND_DECOY && c_res.cell_type == CELL_TYPE_DECOY && c_res.next_delay_ms == 300;
+
+  pol.cover_enabled = false;
+  pol.constant_rate = true;
+  cr := pq_sphinx_pace_decision(pol, 1000, 1000, 0, 15);
+  #assert cr.action == PQ_SPHINX_PACE_WAIT && cr.cell_type == 0 && cr.next_delay_ms == 100;
+}
+
+#test "pq_sphinx: boundary refusals and malformed-inner-frame defense in unwrap & SURB open" {
+  r: PqSphinxRoute; r.hop_count = 2;
+  for h: 0..<2 {
+    for j: 0..<32 { r.hop_secrets[h * 32 + j] = cast,trunc(u8) (0x22 + h * 29 + j); }
+    r.hop_epochs[h] = cast(u64) (50 + h);
+  }
+  seed: [32] u8; first_id := [8] u8.[0xaa, 0xbb, 1, 2, 3, 4, 5, 6];
+  cell: [PQ_SPHINX_CELL_2048] u8; cell2: [PQ_SPHINX_CELL_2048] u8;
+  payload: [PQ_SPHINX_MAX_PAYLOAD_1024 + 1] u8;
+  out_p: [PQ_SPHINX_MAX_PAYLOAD_2048] u8;
+
+  // Route validation boundaries (including hop 0 epoch overflow)
+  r_bad := r; r_bad.hop_count = 0;
+  #assert pq_sphinx_wrap(r_bad, PQ_SPHINX_CELL_1024, seed[..], CELL_TYPE_DATA, payload[0..<1], cell[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  r_bad.hop_count = PQ_SPHINX_MAX_HOPS + 1;
+  #assert pq_sphinx_wrap(r_bad, PQ_SPHINX_CELL_1024, seed[..], CELL_TYPE_DATA, payload[0..<1], cell[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  r_bad = r; r_bad.hop_epochs[0] = PQ_SPHINX_MAX_EPOCH + 1;
+  #assert pq_sphinx_wrap(r_bad, PQ_SPHINX_CELL_1024, seed[..], CELL_TYPE_DATA, payload[0..<1], cell[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+
+  // Wrap invalid cell_type, seed, size, buffer, payload too large
+  #assert pq_sphinx_wrap(r, PQ_SPHINX_CELL_1024, seed[..], 0x04, payload[0..<1], cell[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert pq_sphinx_wrap(r, PQ_SPHINX_CELL_1024, seed[0..<31], CELL_TYPE_DATA, payload[0..<1], cell[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert pq_sphinx_wrap(r, 512, seed[..], CELL_TYPE_DATA, payload[0..<1], cell[..]) == PQ_SPHINX_ERR_BAD_SIZE;
+  #assert pq_sphinx_wrap(r, PQ_SPHINX_CELL_1024, seed[..], CELL_TYPE_DATA, payload[0..<1], cell[0..<1023]) == PQ_SPHINX_ERR_BAD_SIZE;
+  #assert pq_sphinx_wrap(r, PQ_SPHINX_CELL_1024, seed[..], CELL_TYPE_DATA, payload[..], cell[..]) == PQ_SPHINX_ERR_BAD_PAYLOAD;
+
+  // Unwrap boundary checks
+  #assert pq_sphinx_wrap(r, PQ_SPHINX_CELL_1024, seed[..], CELL_TYPE_DATA, payload[0..<16], cell[0..<1024]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r.hop_secrets[0..<31], cell[0..<1024], cell2[..], out_p[..]).status == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert pq_sphinx_unwrap_hop(r.hop_secrets[0..<32], cell[0..<512], cell2[..], out_p[..]).status == PQ_SPHINX_ERR_BAD_SIZE;
+  bad_ver: [1024] u8; for i: 0..<1024 { bad_ver[i] = cell[i]; }
+  bad_ver[0] = 2;
+  #assert pq_sphinx_unwrap_hop(r.hop_secrets[0..<32], bad_ver[..], cell2[..], out_p[..]).status == PQ_SPHINX_ERR_BAD_VERSION;
+  bad_ver[0] = PQ_SPHINX_VERSION; bad_ver[1] = PQ_SPHINX_FLAG_SIZE_2048;
+  #assert pq_sphinx_unwrap_hop(r.hop_secrets[0..<32], bad_ver[..], cell2[..], out_p[..]).status == PQ_SPHINX_ERR_BAD_SIZE;
+  #assert pq_sphinx_unwrap_hop(r.hop_secrets[0..<32], cell[0..<1024], cell2[0..<1023], out_p[..]).status == PQ_SPHINX_ERR_BAD_SIZE;
+  #assert pq_sphinx_unwrap_hop(r.hop_secrets[0..<32], cell[0..<1024], cell2[0..<1024], out_p[..]).status == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r.hop_secrets[32..<64], cell2[0..<1024], cell[0..<1024], out_p[0..<15]).status == PQ_SPHINX_ERR_BAD_PAYLOAD;
+
+  // Craft valid MAC + invalid hop_flags (0x99) -> PQ_SPHINX_ERR_BAD_PAYLOAD
+  hk: [1] PqSphinxHopKeys; hs: [176] u8; forged: [1024] u8;
+  for i: 0..<1024 { forged[i] = cell[i]; }
+  pq_sphinx_derive_hop_keys(r.hop_secrets[..], 0, r.hop_epochs[0], forged[..], 10, hk[..]);
+  pq_sphinx_hdr_stream(hk[0].hdr_stream_key[..], hs[..]);
+  forged[42 + 8] = cast(u8) 0x99 ^ hs[8];
+  pq_sphinx_hdr_mac(hk[0].mac_key[..], forged[0], forged[1], r.hop_epochs[0], forged[..], 10, forged[..], 42, forged[26..<42]);
+  #assert pq_sphinx_unwrap_hop(r.hop_secrets[0..<32], forged[..], cell2[0..<1024], out_p[..]).status == PQ_SPHINX_ERR_BAD_PAYLOAD;
+
+  // Craft valid final-hop AEAD with invalid cell_type and with plen == max_payload + 1 -> PQ_SPHINX_ERR_BAD_PAYLOAD
+  r1: PqSphinxRoute; r1.hop_count = 1;
+  for j: 0..<32 { r1.hop_secrets[j] = r.hop_secrets[j]; }
+  r1.hop_epochs[0] = 77;
+  #assert pq_sphinx_wrap(r1, PQ_SPHINX_CELL_1024, seed[..], CELL_TYPE_DATA, payload[0..<8], forged[..]) == PQ_SPHINX_OK;
+  pq_sphinx_derive_hop_keys(r1.hop_secrets[..], 0, 77, forged[..], 10, hk[..]);
+  bad_plain: [PQ_SPHINX_BODY_1024 - PQ_SPHINX_AEAD_TAG_LEN] u8;
+  sealed_b: [PQ_SPHINX_BODY_1024] u8;
+  xored_b: [PQ_SPHINX_BODY_1024] u8;
+  aad26: [26] u8; for i: 0..<26 { aad26[i] = forged[i]; }
+  // Case A: invalid cell_type = 0x09, valid plen = 4
+  bad_plain[0] = 0x09; bad_plain[1] = 0; bad_plain[2] = 4;
+  #assert xcp_seal(hk[0].e2e_key[..], hk[0].e2e_nonce[..], aad26[..], bad_plain[..], sealed_b[..], false);
+  _ = xchacha20_xor_checked(hk[0].body_key[..], hk[0].body_nonce[..], 0, sealed_b[..], xored_b[..], false);
+  for i: 0..<PQ_SPHINX_BODY_1024 { forged[186 + i] = xored_b[i]; }
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], forged[..], cell2[0..<1024], out_p[..]).status == PQ_SPHINX_ERR_BAD_PAYLOAD;
+  // Case B: valid cell_type = CELL_TYPE_DATA, plen = PQ_SPHINX_MAX_PAYLOAD_1024 + 1 (820)
+  bad_plain[0] = CELL_TYPE_DATA; bad_plain[1] = cast,trunc(u8) (820 >> 8); bad_plain[2] = cast,trunc(u8) 820;
+  #assert xcp_seal(hk[0].e2e_key[..], hk[0].e2e_nonce[..], aad26[..], bad_plain[..], sealed_b[..], false);
+  _ = xchacha20_xor_checked(hk[0].body_key[..], hk[0].body_nonce[..], 0, sealed_b[..], xored_b[..], false);
+  for i: 0..<PQ_SPHINX_BODY_1024 { forged[186 + i] = xored_b[i]; }
+  #assert pq_sphinx_unwrap_hop(r1.hop_secrets[0..<32], forged[..], cell2[0..<1024], out_p[..]).status == PQ_SPHINX_ERR_BAD_PAYLOAD;
+
+  // SURB build/encode/decode/reply/open boundary checks
+  surb: [1] PqSphinxSurb; sec: [1] PqSphinxSurbSecret;
+  empty_surb := surb[0..<0]; empty_sec := sec[0..<0];
+  #assert pq_sphinx_build_surb(r_bad, first_id[..], PQ_SPHINX_CELL_1024, seed[..], surb[..], sec[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert pq_sphinx_build_surb(r, first_id[0..<7], PQ_SPHINX_CELL_1024, seed[..], surb[..], sec[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert pq_sphinx_build_surb(r, first_id[..], PQ_SPHINX_CELL_1024, seed[0..<31], surb[..], sec[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert pq_sphinx_build_surb(r, first_id[..], PQ_SPHINX_CELL_1024, seed[..], empty_surb, sec[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert pq_sphinx_build_surb(r, first_id[..], PQ_SPHINX_CELL_1024, seed[..], surb[..], empty_sec) == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert pq_sphinx_build_surb(r, first_id[..], 512, seed[..], surb[..], sec[..]) == PQ_SPHINX_ERR_BAD_SIZE;
+  #assert pq_sphinx_build_surb(r, first_id[..], PQ_SPHINX_CELL_1024, seed[..], surb[..], sec[..]) == PQ_SPHINX_OK;
+
+  wire: [PQ_SPHINX_SURB_WIRE_LEN] u8;
+  #assert !pq_sphinx_surb_encode(surb[0], wire[0..<PQ_SPHINX_SURB_WIRE_LEN - 1]);
+  #assert pq_sphinx_surb_encode(surb[0], wire[..]);
+  #assert !pq_sphinx_surb_decode(wire[0..<PQ_SPHINX_SURB_WIRE_LEN - 1], surb[..]);
+  #assert !pq_sphinx_surb_decode(wire[..], empty_surb);
+  wire[0] = 2; #assert !pq_sphinx_surb_decode(wire[..], surb[..]); wire[0] = PQ_SPHINX_VERSION;
+  wire[1] = 2; #assert !pq_sphinx_surb_decode(wire[..], surb[..]); wire[1] = 0;
+  #assert cb_store_be64(wire[..], 10, PQ_SPHINX_MAX_EPOCH + 1);
+  #assert !pq_sphinx_surb_decode(wire[..], surb[..]);
+  // High byte (byte 0 of be64 epoch) non-zero must also be rejected
+  #assert cb_store_be64(wire[..], 10, cast(u64) 1 << 56);
+  #assert !pq_sphinx_surb_decode(wire[..], surb[..]);
+
+  // Reply with SURB refusals
+  #assert pq_sphinx_reply_with_surb(surb[0], 0x09, payload[0..<10], cell[..]) == PQ_SPHINX_ERR_INVALID_ARG;
+  bad_s := surb[0]; bad_s.ver_flags[0] = 9;
+  #assert pq_sphinx_reply_with_surb(bad_s, CELL_TYPE_DATA, payload[0..<10], cell[..]) == PQ_SPHINX_ERR_BAD_VERSION;
+  bad_s = surb[0]; bad_s.ver_flags[1] = 2;
+  #assert pq_sphinx_reply_with_surb(bad_s, CELL_TYPE_DATA, payload[0..<10], cell[..]) == PQ_SPHINX_ERR_BAD_SIZE;
+  #assert pq_sphinx_reply_with_surb(surb[0], CELL_TYPE_DATA, payload[0..<10], cell[0..<1023]) == PQ_SPHINX_ERR_BAD_SIZE;
+  #assert pq_sphinx_reply_with_surb(surb[0], CELL_TYPE_DATA, payload[..], cell[..]) == PQ_SPHINX_ERR_BAD_PAYLOAD;
+
+  // Open SURB reply refusals (including secret flag mismatch & crafted invalid cell_type/plen)
+  #assert pq_sphinx_reply_with_surb(surb[0], CELL_TYPE_DATA, payload[0..<16], cell[0..<1024]) == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r.hop_secrets[0..<32], cell[0..<1024], cell2[0..<1024], out_p[..]).status == PQ_SPHINX_OK;
+  #assert pq_sphinx_unwrap_hop(r.hop_secrets[32..<64], cell2[0..<1024], cell[0..<1024], out_p[..]).status == PQ_SPHINX_OK;
+  bad_sec := sec[0]; bad_sec.hop_count = 0;
+  #assert pq_sphinx_open_surb_reply(bad_sec, cell[0..<1024], out_p[..]).status == PQ_SPHINX_ERR_INVALID_ARG;
+  bad_sec.hop_count = PQ_SPHINX_MAX_HOPS + 1;
+  #assert pq_sphinx_open_surb_reply(bad_sec, cell[0..<1024], out_p[..]).status == PQ_SPHINX_ERR_INVALID_ARG;
+  #assert pq_sphinx_open_surb_reply(sec[0], cell[0..<512], out_p[..]).status == PQ_SPHINX_ERR_BAD_SIZE;
+  cell[0] = 2; #assert pq_sphinx_open_surb_reply(sec[0], cell[0..<1024], out_p[..]).status == PQ_SPHINX_ERR_BAD_VERSION; cell[0] = PQ_SPHINX_VERSION;
+  cell[1] = PQ_SPHINX_FLAG_SIZE_2048; #assert pq_sphinx_open_surb_reply(sec[0], cell[0..<1024], out_p[..]).status == PQ_SPHINX_ERR_BAD_SIZE; cell[1] = 0;
+  bad_sec = sec[0]; bad_sec.ver_flags[1] = PQ_SPHINX_FLAG_SIZE_2048;
+  #assert pq_sphinx_open_surb_reply(bad_sec, cell[0..<1024], out_p[..]).status == PQ_SPHINX_ERR_BAD_SIZE;
+  #assert pq_sphinx_open_surb_reply(sec[0], cell[0..<1024], out_p[0..<15]).status == PQ_SPHINX_ERR_BAD_PAYLOAD;
+
+  // Crafted SURB reply AEAD with invalid cell_type and plen = 820 -> PQ_SPHINX_ERR_BAD_PAYLOAD
+  #assert pq_sphinx_build_surb(r1, first_id[..], PQ_SPHINX_CELL_1024, seed[..], surb[..], sec[..]) == PQ_SPHINX_OK;
+  s_nonce: [24] u8; s_aad: [10] u8; s_key: [32] u8;
+  pq_sphinx_surb_nonce(surb[0].first_hop_tag[..], surb[0].ver_flags[0], surb[0].ver_flags[1], s_nonce[..]);
+  s_aad[0] = surb[0].ver_flags[0]; s_aad[1] = surb[0].ver_flags[1];
+  for i: 0..<8 { s_aad[2 + i] = surb[0].first_hop_id[i]; }
+  for i: 0..<32 { s_key[i] = surb[0].reply_key[i]; }
+  forged[0] = PQ_SPHINX_VERSION; forged[1] = 0;
+  // Invalid cell_type
+  bad_plain[0] = 0x09; bad_plain[1] = 0; bad_plain[2] = 4;
+  #assert xcp_seal(s_key[..], s_nonce[..], s_aad[..], bad_plain[..], sealed_b[..], false);
+  _ = xchacha20_xor_checked(sec[0].body_keys[0..<32], sec[0].body_nonces[0..<24], 0, sealed_b[..], forged[186..<1024], false);
+  #assert pq_sphinx_open_surb_reply(sec[0], forged[..], out_p[..]).status == PQ_SPHINX_ERR_BAD_PAYLOAD;
+  // plen = 820 (> max_payload 819)
+  bad_plain[0] = CELL_TYPE_DATA; bad_plain[1] = cast,trunc(u8) (820 >> 8); bad_plain[2] = cast,trunc(u8) 820;
+  #assert xcp_seal(s_key[..], s_nonce[..], s_aad[..], bad_plain[..], sealed_b[..], false);
+  _ = xchacha20_xor_checked(sec[0].body_keys[0..<32], sec[0].body_nonces[0..<24], 0, sealed_b[..], forged[186..<1024], false);
+  #assert pq_sphinx_open_surb_reply(sec[0], forged[..], out_p[..]).status == PQ_SPHINX_ERR_BAD_PAYLOAD;
+}

@@ -1,36 +1,68 @@
-// Hybrid Post-Quantum Key Exchange (X25519 + ML-KEM-768) KDF & Downgrade-Refusal Policy
-// for @coax/p2p and OpenAgents Cloud GPU E2EE Tunnels (Wave P2, #14442).
+// Hybrid & Orthogonal Post-Quantum Key Exchange (V1 X25519, V2 X25519+ML-KEM-768,
+// V3 X25519+ML-KEM-1024, V4 Orthogonal Multi-KEM+PSK) KDF, Claim MAC & Family-Ban
+// Downgrade-Refusal Policy for @coax/p2p (Wave P2 #14442, RFC-003 coax#16).
 //
-// Combines classical X25519 ECDH (32-byte shared secret) with FIPS 203 ML-KEM-768
-// (32-byte shared secret, 1184-byte ek, 2400-byte dk, 1088-byte ct) via RFC 5869
-// HKDF-SHA256:
+// V2 (preserved 100% verbatim for backwards compatibility):
 //   ikm = x25519_ss(32) || mlkem768_ss(32)
 //   prk = HKDF-Extract(salt = claim_secret(32), ikm = ikm(64))
 //   info = "oa-infer-tunnel-v2:hybrid-mlkem768:keys:" || sid_hex(32) || host_pk(32) || client_pk(32) || client_eph_pk(32)
 //   okm(64) = HKDF-Expand(prk, info, 64) -> c2h_key(32) || h2c_key(32)
 //
-// Phase-1 hybrid claim MAC binds SHA-256(mlkem768_ct) so a MITM cannot strip or swap
-// the post-quantum ciphertext without invalidating the claim authenticator.
+// V3 (X25519 + ML-KEM-1024) & V4 (Orthogonal Multi-KEM + optional PSK via multi_kem.coax):
+//   - #authority p2p_kex_admit_v4 enforces P2pKexPolicy (require_pqc, require_orthogonal_family,
+//     ban_structured_lattice, require_psk, banned_family_mask) with fail-closed downgrade
+//     and math-family ban refusal.
+//   - Phase-1 Claim MAC binds SHA3-256 over mode, mk_suite_id, encoded policy bits,
+//     session/peer identities, and SHA3-256(all KEM ciphertexts).
 #load "../crypto/bytes.coax";
 #load "../crypto/sha256.coax";
 #load "../crypto/hmac.coax";
 #load "../crypto/hkdf.coax";
+#load "../crypto/multi_kem.coax";
 #authority;
 
-P2P_KEX_MODE_X25519_V1          :: 1;
-P2P_KEX_MODE_HYBRID_MLKEM768_V2 :: 2;
+P2P_KEX_MODE_X25519_V1           :: 1;
+P2P_KEX_MODE_HYBRID_MLKEM768_V2  :: 2;
+P2P_KEX_MODE_HYBRID_MLKEM1024_V3 :: 3;
+P2P_KEX_MODE_ORTHOGONAL_PQ_V4    :: 4;
 
-P2P_KEX_OK                 :: 0;
-P2P_KEX_DENY_UNKNOWN_MODE  :: -1;
-P2P_KEX_DENY_DOWNGRADE     :: -2;
-P2P_KEX_DENY_MISSING_CT    :: -3;
-P2P_KEX_DENY_UNEXPECTED_CT :: -4;
+P2P_KEX_OK                  :: 0;
+P2P_KEX_DENY_UNKNOWN_MODE   :: -1;
+P2P_KEX_DENY_DOWNGRADE      :: -2;
+P2P_KEX_DENY_MISSING_CT     :: -3;
+P2P_KEX_DENY_UNEXPECTED_CT  :: -4;
+P2P_KEX_DENY_BANNED_FAMILY  :: -5;
+P2P_KEX_DENY_NOT_ORTHOGONAL :: -6;
+P2P_KEX_DENY_MISSING_PSK    :: -7;
+P2P_KEX_DENY_UNKNOWN_SUITE  :: -8;
 
 P2P_MLKEM768_SEED_LEN :: 64;
 P2P_MLKEM768_EK_LEN   :: 1184;
 P2P_MLKEM768_DK_LEN   :: 2400;
 P2P_MLKEM768_CT_LEN   :: 1088;
 P2P_MLKEM768_SS_LEN   :: 32;
+
+P2P_MLKEM1024_SEED_LEN :: MLKEM_SEED_BYTES;
+P2P_MLKEM1024_EK_LEN   :: MLKEM1024_EK_BYTES;
+P2P_MLKEM1024_DK_LEN   :: MLKEM1024_DK_BYTES;
+P2P_MLKEM1024_CT_LEN   :: MLKEM1024_CT_BYTES;
+P2P_MLKEM1024_SS_LEN   :: MLKEM_SYM_BYTES;
+
+P2P_V4_XMH_PK_LEN   :: MULTI_KEM_XMH_PK_BYTES;
+P2P_V4_XMH_SK_LEN   :: MULTI_KEM_XMH_SK_BYTES;
+P2P_V4_XMH_CT_LEN   :: MULTI_KEM_XMH_CT_BYTES;
+P2P_V4_XMH_RAND_LEN :: MULTI_KEM_XMH_RAND_BYTES;
+P2P_V4_PSK_LEN      :: MULTI_KEM_PSK_BYTES;
+
+P2P_KEX_POLICY_ENC_LEN :: 5;
+
+P2pKexPolicy :: struct {
+  require_pqc: bool;
+  require_orthogonal_family: bool;
+  ban_structured_lattice: bool;
+  require_psk: bool;
+  banned_family_mask: u32;
+}
 
 // #authority admission check enforcing post-quantum downgrade refusal.
 p2p_kex_admit :: (require_pqc: bool, offered_mode: int, has_mlkem_ct: bool) -> int #effects(all) {
@@ -285,4 +317,594 @@ p2p_hybrid_confirm_mac :: (
   #assert (cb_ct_equal(conf1[..], conf2[..]) == 0);
   #assert (p2p_hybrid_confirm_mac(h2c_1[..], sid_hex[..], host_pk[..], cpk_bad[..], conf2[..]));
   #assert (cb_ct_equal(conf1[..], conf2[..]) == 0);
+}
+
+// --- V3 (ML-KEM-1024) & V4 (Orthogonal Multi-KEM + optional PSK) Policy & KDF ---
+
+p2p_kex_effective_banned_mask :: (policy: P2pKexPolicy) -> u32 #export_c #effects(all) {
+  mask := policy.banned_family_mask;
+  if policy.ban_structured_lattice {
+    mask = mask | CRYPTO_FAMILY_STRUCTURED_LATTICE;
+  }
+  return mask;
+}
+
+// Encodes P2pKexPolicy canonically into 5 bytes:
+//   [0]: flags (bit0=require_pqc, bit1=require_orthogonal_family, bit2=ban_structured_lattice, bit3=require_psk)
+//   [1..5]: big-endian effective banned_family_mask
+p2p_kex_policy_encode :: (policy: P2pKexPolicy, out5: [] u8) -> bool #export_c #effects(all) {
+  if out5.count < P2P_KEX_POLICY_ENC_LEN { return false; }
+  flags: u8 = 0;
+  if policy.require_pqc { flags = flags | cast(u8) 1; }
+  if policy.require_orthogonal_family { flags = flags | cast(u8) 2; }
+  if policy.ban_structured_lattice { flags = flags | cast(u8) 4; }
+  if policy.require_psk { flags = flags | cast(u8) 8; }
+  eff := p2p_kex_effective_banned_mask(policy);
+  out5[0] = flags;
+  out5[1] = cast,trunc(u8) (eff >> 24);
+  out5[2] = cast,trunc(u8) (eff >> 16);
+  out5[3] = cast,trunc(u8) (eff >> 8);
+  out5[4] = cast,trunc(u8) eff;
+  return true;
+}
+
+// #authority fail-closed admission check for V1..V4 enforcing PQC requirement,
+// orthogonal family diversity, math-family kill switch, and mandatory PSK.
+p2p_kex_admit_v4 :: (
+  policy: P2pKexPolicy,
+  offered_mode: int,
+  mk_suite_id: u16,
+  has_kem_ct: bool,
+  has_psk: bool
+) -> int #export_c #effects(all) {
+  eff_banned := p2p_kex_effective_banned_mask(policy);
+  if offered_mode == P2P_KEX_MODE_X25519_V1 {
+    if policy.require_pqc { return P2P_KEX_DENY_DOWNGRADE; }
+    if policy.require_orthogonal_family { return P2P_KEX_DENY_NOT_ORTHOGONAL; }
+    if policy.require_psk { return P2P_KEX_DENY_MISSING_PSK; }
+    if (eff_banned & CRYPTO_FAMILY_CLASSICAL_ECC) != 0 { return P2P_KEX_DENY_BANNED_FAMILY; }
+    if has_kem_ct { return P2P_KEX_DENY_UNEXPECTED_CT; }
+    if mk_suite_id != 0 { return P2P_KEX_DENY_UNKNOWN_SUITE; }
+    return P2P_KEX_OK;
+  }
+  if offered_mode == P2P_KEX_MODE_HYBRID_MLKEM768_V2 || offered_mode == P2P_KEX_MODE_HYBRID_MLKEM1024_V3 {
+    if !has_kem_ct { return P2P_KEX_DENY_MISSING_CT; }
+    if mk_suite_id != 0 { return P2P_KEX_DENY_UNKNOWN_SUITE; }
+    if policy.require_psk { return P2P_KEX_DENY_MISSING_PSK; }
+    if (eff_banned & CRYPTO_FAMILY_STRUCTURED_LATTICE) != 0 { return P2P_KEX_DENY_BANNED_FAMILY; }
+    if policy.require_orthogonal_family { return P2P_KEX_DENY_NOT_ORTHOGONAL; }
+    return P2P_KEX_OK;
+  }
+  if offered_mode == P2P_KEX_MODE_ORTHOGONAL_PQ_V4 {
+    if !has_kem_ct { return P2P_KEX_DENY_MISSING_CT; }
+    rc := multi_kem_suite_admit(mk_suite_id, policy.require_orthogonal_family, eff_banned, policy.require_psk, has_psk);
+    if rc == MULTI_KEM_ADMIT_OK { return P2P_KEX_OK; }
+    if rc == MULTI_KEM_ERR_UNKNOWN_SUITE { return P2P_KEX_DENY_UNKNOWN_SUITE; }
+    if rc == MULTI_KEM_ERR_PSK_REQUIRED { return P2P_KEX_DENY_MISSING_PSK; }
+    if rc == MULTI_KEM_ERR_NO_SURVIVING_PQ { return P2P_KEX_DENY_BANNED_FAMILY; }
+    return P2P_KEX_DENY_NOT_ORTHOGONAL;
+  }
+  return P2P_KEX_DENY_UNKNOWN_MODE;
+}
+
+p2p_cat_const_bytes :: (dst: [] u8, off: int, src: [] const u8, n: int) -> int #effects(all) {
+  for i: 0..<n { dst[off + i] = src[i]; }
+  return off + n;
+}
+
+// Phase-1 Claim MAC for V3 & V4 binding policy bits + all KEM ciphertexts via SHA3-256:
+//   ct_hash32 = SHA3-256(kem_ct)
+//   out32 = SHA3-256("oa-p2p-kex-v4:claim:" || claim_secret(32) || u8(mode) ||
+//                    be16(mk_suite_id) || policy_enc(5) || sid_hex(32) ||
+//                    host_pk(32) || client_pk(32) || client_eph_pk(32) || ct_hash32(32))
+p2p_kex_claim_mac_v4 :: (
+  mode: int,
+  mk_suite_id: u16,
+  policy: P2pKexPolicy,
+  claim_secret: [] const u8,
+  sid_hex: [] const u8,
+  host_pk: [] const u8,
+  client_pk: [] const u8,
+  client_eph_pk: [] const u8,
+  kem_ct: [] const u8,
+  out32: [] u8
+) -> bool #export_c #effects(all) {
+  if mode == P2P_KEX_MODE_HYBRID_MLKEM1024_V3 {
+    if mk_suite_id != 0 || kem_ct.count != P2P_MLKEM1024_CT_LEN { return false; }
+  } else if mode == P2P_KEX_MODE_ORTHOGONAL_PQ_V4 {
+    if multi_kem_suite_families(mk_suite_id) == 0 || kem_ct.count == 0 { return false; }
+  } else {
+    return false;
+  }
+  if claim_secret.count < 32 || sid_hex.count != 32 || host_pk.count < 32 ||
+     client_pk.count < 32 || client_eph_pk.count < 32 || out32.count < 32 {
+    return false;
+  }
+
+  sp_ct: [1] Sha3Sponge;
+  ct_hash: [32] u8;
+  sp: [1] Sha3Sponge;
+  meta: [8] u8;
+  defer {
+    sha3_wipe(sp_ct[..]); // mutant: equivalent (erases dead stack-local sponge)
+    secure_zero(ct_hash[..]); // mutant: equivalent (erases dead stack-local digest)
+    sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge)
+    secure_zero(meta[..]); // mutant: equivalent (erases dead stack-local meta)
+  }
+  _ = sha3_256_init(sp_ct[..]);
+  multi_kem_absorb_const(sp_ct[..], kem_ct);
+  _ = sha3_final(sp_ct[..], ct_hash[..]);
+
+  meta[0] = cast,trunc(u8) mode;
+  meta[1] = cast,trunc(u8) (mk_suite_id >> 8);
+  meta[2] = cast,trunc(u8) mk_suite_id;
+  _ = p2p_kex_policy_encode(policy, meta[3..<8]);
+
+  _ = sha3_256_init(sp[..]);
+  _ = sha3_absorb_str(sp[..], "oa-p2p-kex-v4:claim:");
+  multi_kem_absorb_const(sp[..], claim_secret[0..<32]);
+  _ = sha3_absorb(sp[..], meta[..]);
+  multi_kem_absorb_const(sp[..], sid_hex);
+  multi_kem_absorb_const(sp[..], host_pk[0..<32]);
+  multi_kem_absorb_const(sp[..], client_pk[0..<32]);
+  multi_kem_absorb_const(sp[..], client_eph_pk[0..<32]);
+  _ = sha3_absorb(sp[..], ct_hash[..]);
+  return sha3_final(sp[..], out32[0..<32]);
+}
+
+// Derives directional session keys (c2h_key(32) || h2c_key(32)) for V3 (X25519 + ML-KEM-1024).
+p2p_kex_derive_keys_v3 :: (
+  claim_secret: [] const u8,
+  x25519_ss: [] const u8,
+  mlkem1024_ss: [] const u8,
+  policy: P2pKexPolicy,
+  sid_hex: [] const u8,
+  host_pk: [] const u8,
+  client_pk: [] const u8,
+  client_eph_pk: [] const u8,
+  c2h_key: [] u8,
+  h2c_key: [] u8
+) -> bool #export_c #effects(all) {
+  if claim_secret.count < 32 || x25519_ss.count < 32 || mlkem1024_ss.count < 32 ||
+     sid_hex.count != 32 || host_pk.count < 32 || client_pk.count < 32 ||
+     client_eph_pk.count < 32 || c2h_key.count < 32 || h2c_key.count < 32 {
+    return false;
+  }
+  salt: [32] u8;
+  ikm: [64] u8;
+  prk: [32] u8;
+  okm: [64] u8;
+  defer {
+    secure_zero(salt[..]); // mutant: equivalent (erases dead stack-local salt)
+    secure_zero(ikm[..]);  // mutant: equivalent (erases dead stack-local ikm)
+    secure_zero(prk[..]);  // mutant: equivalent (erases dead stack-local prk)
+    secure_zero(okm[..]);  // mutant: equivalent (erases dead stack-local okm)
+  }
+  for i: 0..<32 {
+    salt[i] = claim_secret[i];
+    ikm[i] = x25519_ss[i];
+    ikm[32 + i] = mlkem1024_ss[i];
+  }
+  _ = hkdf_extract_checked(salt[..], ikm[..], prk[..], false);
+
+  pol_enc: [P2P_KEX_POLICY_ENC_LEN] u8;
+  _ = p2p_kex_policy_encode(policy, pol_enc[..]);
+  info: [174] u8;
+  n := p2p_hybrid_cat_str(info[..], 0, "oa-infer-tunnel-v3:hybrid-mlkem1024:keys:");
+  n = p2p_hybrid_cat_bytes(info[..], n, pol_enc[..], P2P_KEX_POLICY_ENC_LEN);
+  n = p2p_cat_const_bytes(info[..], n, sid_hex, 32);
+  n = p2p_cat_const_bytes(info[..], n, host_pk, 32);
+  n = p2p_cat_const_bytes(info[..], n, client_pk, 32);
+  n = p2p_cat_const_bytes(info[..], n, client_eph_pk, 32);
+
+  _ = hkdf_expand_checked(prk[..], info[0..<n], okm[..], 64, false);
+  for i: 0..<32 {
+    c2h_key[i] = okm[i];
+    h2c_key[i] = okm[32 + i];
+  }
+  return true;
+}
+
+// Derives directional session keys (c2h_key(32) || h2c_key(32)) for V4 (orthogonal multi_kem).
+p2p_kex_derive_keys_v4 :: (
+  claim_secret: [] const u8,
+  combined_ss32: [] const u8,
+  mk_suite_id: u16,
+  policy: P2pKexPolicy,
+  sid_hex: [] const u8,
+  host_pk: [] const u8,
+  client_pk: [] const u8,
+  client_eph_pk: [] const u8,
+  c2h_key: [] u8,
+  h2c_key: [] u8
+) -> bool #export_c #effects(all) {
+  if multi_kem_suite_families(mk_suite_id) == 0 { return false; }
+  if claim_secret.count < 32 || combined_ss32.count < 32 ||
+     sid_hex.count != 32 || host_pk.count < 32 || client_pk.count < 32 ||
+     client_eph_pk.count < 32 || c2h_key.count < 32 || h2c_key.count < 32 {
+    return false;
+  }
+  salt: [32] u8;
+  ikm: [32] u8;
+  prk: [32] u8;
+  okm: [64] u8;
+  defer {
+    secure_zero(salt[..]); // mutant: equivalent (erases dead stack-local salt)
+    secure_zero(ikm[..]);  // mutant: equivalent (erases dead stack-local ikm)
+    secure_zero(prk[..]);  // mutant: equivalent (erases dead stack-local prk)
+    secure_zero(okm[..]);  // mutant: equivalent (erases dead stack-local okm)
+  }
+  for i: 0..<32 {
+    salt[i] = claim_secret[i];
+    ikm[i] = combined_ss32[i];
+  }
+  _ = hkdf_extract_checked(salt[..], ikm[..], prk[..], false);
+
+  pol_enc: [P2P_KEX_POLICY_ENC_LEN] u8;
+  _ = p2p_kex_policy_encode(policy, pol_enc[..]);
+  info: [165] u8;
+  n := p2p_hybrid_cat_str(info[..], 0, "oa-p2p-kex-v4:orthogonal:keys:");
+  info[n] = cast,trunc(u8) (mk_suite_id >> 8);
+  info[n + 1] = cast,trunc(u8) mk_suite_id;
+  n += 2;
+  n = p2p_hybrid_cat_bytes(info[..], n, pol_enc[..], P2P_KEX_POLICY_ENC_LEN);
+  n = p2p_cat_const_bytes(info[..], n, sid_hex, 32);
+  n = p2p_cat_const_bytes(info[..], n, host_pk, 32);
+  n = p2p_cat_const_bytes(info[..], n, client_pk, 32);
+  n = p2p_cat_const_bytes(info[..], n, client_eph_pk, 32);
+
+  _ = hkdf_expand_checked(prk[..], info[0..<n], okm[..], 64, false);
+  for i: 0..<32 {
+    c2h_key[i] = okm[i];
+    h2c_key[i] = okm[32 + i];
+  }
+  return true;
+}
+
+// Computes Phase-1 Confirm MAC for V3 & V4 via SHA3-256:
+//   SHA3-256("oa-p2p-kex-v4:confirm:" || h2c_key(32) || u8(mode) || be16(mk_suite_id) ||
+//            policy_enc(5) || sid_hex(32) || host_pk(32) || client_pk(32))
+p2p_kex_confirm_mac_v4 :: (
+  mode: int,
+  mk_suite_id: u16,
+  policy: P2pKexPolicy,
+  h2c_key: [] const u8,
+  sid_hex: [] const u8,
+  host_pk: [] const u8,
+  client_pk: [] const u8,
+  out32: [] u8
+) -> bool #export_c #effects(all) {
+  if mode == P2P_KEX_MODE_HYBRID_MLKEM1024_V3 {
+    if mk_suite_id != 0 { return false; }
+  } else if mode == P2P_KEX_MODE_ORTHOGONAL_PQ_V4 {
+    if multi_kem_suite_families(mk_suite_id) == 0 { return false; }
+  } else {
+    return false;
+  }
+  if h2c_key.count < 32 || sid_hex.count != 32 || host_pk.count < 32 ||
+     client_pk.count < 32 || out32.count < 32 {
+    return false;
+  }
+  sp: [1] Sha3Sponge;
+  meta: [8] u8;
+  defer {
+    sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge)
+    secure_zero(meta[..]); // mutant: equivalent (erases dead stack-local meta)
+  }
+  meta[0] = cast,trunc(u8) mode;
+  meta[1] = cast,trunc(u8) (mk_suite_id >> 8);
+  meta[2] = cast,trunc(u8) mk_suite_id;
+  _ = p2p_kex_policy_encode(policy, meta[3..<8]);
+
+  _ = sha3_256_init(sp[..]);
+  _ = sha3_absorb_str(sp[..], "oa-p2p-kex-v4:confirm:");
+  multi_kem_absorb_const(sp[..], h2c_key[0..<32]);
+  _ = sha3_absorb(sp[..], meta[..]);
+  multi_kem_absorb_const(sp[..], sid_hex);
+  multi_kem_absorb_const(sp[..], host_pk[0..<32]);
+  multi_kem_absorb_const(sp[..], client_pk[0..<32]);
+  return sha3_final(sp[..], out32[0..<32]);
+}
+
+#test "p2p handshake_pqc: V1..V4 policy encoding, family-ban kill switch, and downgrade refusal" {
+  // Policy encoding exact byte layout
+  pol_all: P2pKexPolicy;
+  pol_all.require_pqc = true;
+  pol_all.require_orthogonal_family = true;
+  pol_all.ban_structured_lattice = true;
+  pol_all.require_psk = true;
+  pol_all.banned_family_mask = cast(u32) 0x12345600;
+  enc: [5] u8;
+  #assert !p2p_kex_policy_encode(pol_all, enc[0..<4]);
+  #assert p2p_kex_policy_encode(pol_all, enc[..]);
+  #assert enc[0] == 15;
+  #assert enc[1] == 0x12 && enc[2] == 0x34 && enc[3] == 0x56 && enc[4] == 0x02;
+  #assert p2p_kex_effective_banned_mask(pol_all) == cast(u32) 0x12345602;
+
+  pol_open: P2pKexPolicy;
+  #assert p2p_kex_policy_encode(pol_open, enc[..]);
+  #assert enc[0] == 0 && enc[1] == 0 && enc[2] == 0 && enc[3] == 0 && enc[4] == 0;
+  #assert p2p_kex_effective_banned_mask(pol_open) == 0;
+
+  // Individual policy flag bits (isolated so bit 0 cannot mask bit 1/2/3)
+  pol_f1: P2pKexPolicy; pol_f1.require_pqc = true;
+  #assert p2p_kex_policy_encode(pol_f1, enc[..]) && enc[0] == 1;
+  pol_f2: P2pKexPolicy; pol_f2.require_orthogonal_family = true;
+  #assert p2p_kex_policy_encode(pol_f2, enc[..]) && enc[0] == 2;
+  pol_f4: P2pKexPolicy; pol_f4.ban_structured_lattice = true;
+  #assert p2p_kex_policy_encode(pol_f4, enc[..]) && enc[0] == 4 && enc[4] == 2;
+  pol_f8: P2pKexPolicy; pol_f8.require_psk = true;
+  #assert p2p_kex_policy_encode(pol_f8, enc[..]) && enc[0] == 8;
+
+  // V1 admission & refusals
+  #assert p2p_kex_admit_v4(pol_open, P2P_KEX_MODE_X25519_V1, 0, false, false) == P2P_KEX_OK;
+  #assert p2p_kex_admit_v4(pol_open, P2P_KEX_MODE_X25519_V1, 0, true, false) == P2P_KEX_DENY_UNEXPECTED_CT;
+  #assert p2p_kex_admit_v4(pol_open, P2P_KEX_MODE_X25519_V1, MULTI_KEM_SUITE_MLKEM1024_HQC256, false, false) == P2P_KEX_DENY_UNKNOWN_SUITE;
+
+  pol_pqc := pol_open; pol_pqc.require_pqc = true;
+  #assert p2p_kex_admit_v4(pol_pqc, P2P_KEX_MODE_X25519_V1, 0, false, false) == P2P_KEX_DENY_DOWNGRADE;
+
+  pol_orth := pol_open; pol_orth.require_orthogonal_family = true;
+  #assert p2p_kex_admit_v4(pol_orth, P2P_KEX_MODE_X25519_V1, 0, false, false) == P2P_KEX_DENY_NOT_ORTHOGONAL;
+
+  pol_psk := pol_open; pol_psk.require_psk = true;
+  #assert p2p_kex_admit_v4(pol_psk, P2P_KEX_MODE_X25519_V1, 0, false, true) == P2P_KEX_DENY_MISSING_PSK;
+
+  pol_no_ecc := pol_open; pol_no_ecc.banned_family_mask = CRYPTO_FAMILY_CLASSICAL_ECC;
+  #assert p2p_kex_admit_v4(pol_no_ecc, P2P_KEX_MODE_X25519_V1, 0, false, false) == P2P_KEX_DENY_BANNED_FAMILY;
+
+  // V2 & V3 admission & refusals
+  #assert p2p_kex_admit_v4(pol_pqc, P2P_KEX_MODE_HYBRID_MLKEM768_V2, 0, true, false) == P2P_KEX_OK;
+  #assert p2p_kex_admit_v4(pol_pqc, P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, true, false) == P2P_KEX_OK;
+  #assert p2p_kex_admit_v4(pol_pqc, P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, false, false) == P2P_KEX_DENY_MISSING_CT;
+  #assert p2p_kex_admit_v4(pol_pqc, P2P_KEX_MODE_HYBRID_MLKEM1024_V3, MULTI_KEM_SUITE_MLKEM1024_HQC256, true, false) == P2P_KEX_DENY_UNKNOWN_SUITE;
+  #assert p2p_kex_admit_v4(pol_psk, P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, true, true) == P2P_KEX_DENY_MISSING_PSK;
+  #assert p2p_kex_admit_v4(pol_orth, P2P_KEX_MODE_HYBRID_MLKEM768_V2, 0, true, false) == P2P_KEX_DENY_NOT_ORTHOGONAL;
+  #assert p2p_kex_admit_v4(pol_orth, P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, true, false) == P2P_KEX_DENY_NOT_ORTHOGONAL;
+
+  // Structured lattice ban kills V2 and V3 (both via flag and via banned_family_mask)
+  pol_ban_sl := pol_pqc; pol_ban_sl.ban_structured_lattice = true;
+  #assert p2p_kex_admit_v4(pol_ban_sl, P2P_KEX_MODE_HYBRID_MLKEM768_V2, 0, true, false) == P2P_KEX_DENY_BANNED_FAMILY;
+  #assert p2p_kex_admit_v4(pol_ban_sl, P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, true, false) == P2P_KEX_DENY_BANNED_FAMILY;
+  pol_ban_sl_mask := pol_pqc; pol_ban_sl_mask.banned_family_mask = CRYPTO_FAMILY_STRUCTURED_LATTICE;
+  #assert p2p_kex_admit_v4(pol_ban_sl_mask, P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, true, false) == P2P_KEX_DENY_BANNED_FAMILY;
+
+  // V4 orthogonal suites admission & fail-closed kill switch
+  #assert p2p_kex_admit_v4(pol_pqc, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, false, false) == P2P_KEX_DENY_MISSING_CT;
+  #assert p2p_kex_admit_v4(pol_pqc, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, 0x0199, true, false) == P2P_KEX_DENY_UNKNOWN_SUITE;
+  #assert p2p_kex_admit_v4(pol_pqc, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK, true, false) == P2P_KEX_DENY_MISSING_PSK;
+  #assert p2p_kex_admit_v4(pol_psk, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, true, false) == P2P_KEX_DENY_MISSING_PSK;
+
+  // Under structured-lattice ban + orthogonal requirement, all 4 orthogonal suites survive (with PSK where required)
+  pol_ban_orth := pol_ban_sl; pol_ban_orth.require_orthogonal_family = true;
+  #assert p2p_kex_admit_v4(pol_ban_orth, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, true, false) == P2P_KEX_OK;
+  #assert p2p_kex_admit_v4(pol_ban_orth, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_FRODO1344, true, false) == P2P_KEX_OK;
+  #assert p2p_kex_admit_v4(pol_ban_orth, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_ORTHOGONAL_FULL, true, false) == P2P_KEX_OK;
+  #assert p2p_kex_admit_v4(pol_ban_orth, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_NONLATTICE_HQC256_PSK, true, true) == P2P_KEX_OK;
+
+  // Ban ALL lattices -> Frodo+ML-KEM suite denied (BANNED_FAMILY), HQC suites admitted
+  pol_no_lat := pol_orth;
+  pol_no_lat.banned_family_mask = CRYPTO_FAMILY_STRUCTURED_LATTICE | CRYPTO_FAMILY_UNSTRUCTURED_LATTICE;
+  #assert p2p_kex_admit_v4(pol_no_lat, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_FRODO1344, true, false) == P2P_KEX_DENY_BANNED_FAMILY;
+  #assert p2p_kex_admit_v4(pol_no_lat, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, true, false) == P2P_KEX_OK;
+
+  // Ban ECC + all lattices -> HQC without PSK fails orthogonal check, HQC with PSK passes!
+  pol_no_ecc_lat := pol_no_lat;
+  pol_no_ecc_lat.banned_family_mask = pol_no_ecc_lat.banned_family_mask | CRYPTO_FAMILY_CLASSICAL_ECC;
+  #assert p2p_kex_admit_v4(pol_no_ecc_lat, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, true, false) == P2P_KEX_DENY_NOT_ORTHOGONAL;
+  #assert p2p_kex_admit_v4(pol_no_ecc_lat, P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, true, true) == P2P_KEX_OK;
+
+  // Unknown modes
+  #assert p2p_kex_admit_v4(pol_open, 0, 0, false, false) == P2P_KEX_DENY_UNKNOWN_MODE;
+  #assert p2p_kex_admit_v4(pol_open, 5, 0, true, false) == P2P_KEX_DENY_UNKNOWN_MODE;
+}
+
+#test "p2p handshake_pqc: V3/V4 claim MAC, key derivation, confirm MAC binding and boundaries" {
+  claim_secret: [32] u8;
+  x_ss: [32] u8;
+  pq_ss: [32] u8;
+  host_pk: [32] u8;
+  cli_pk: [32] u8;
+  cli_eph_pk: [32] u8;
+  sid_hex: [32] u8;
+  ct_v3: [P2P_MLKEM1024_CT_LEN] u8;
+  ct_v4: [64] u8;
+  for i: 0..<32 {
+    claim_secret[i] = cast(u8) (0x11 + i);
+    x_ss[i] = cast(u8) (0x21 + i);
+    pq_ss[i] = cast(u8) (0x41 + i);
+    host_pk[i] = cast(u8) (0x61 + i);
+    cli_pk[i] = cast(u8) (0x81 + i);
+    cli_eph_pk[i] = cast(u8) (0xa1 + i);
+    sid_hex[i] = cast(u8) ('a' + (i % 16));
+  }
+  for i: 0..<P2P_MLKEM1024_CT_LEN { ct_v3[i] = cast,trunc(u8) (i * 3 + 7); }
+  for i: 0..<64 { ct_v4[i] = cast,trunc(u8) (i * 5 + 9); }
+
+  pol: P2pKexPolicy;
+  pol.require_pqc = true;
+  pol.require_orthogonal_family = true;
+  pol.ban_structured_lattice = false;
+  pol.require_psk = false;
+  pol.banned_family_mask = 0;
+
+  // Claim MAC V3 & V4 boundary refusals
+  m1: [32] u8; m2: [32] u8;
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM768_V2, 0, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v3[..], m1[..]);
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v3[..], m1[..]);
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v3[0..<P2P_MLKEM1024_CT_LEN - 1], m1[..]);
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, 0, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v4[..], m1[..]);
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v4[0..<0], m1[..]);
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, claim_secret[0..<31], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v3[..], m1[..]);
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, claim_secret[..], sid_hex[0..<31], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v3[..], m1[..]);
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, claim_secret[..], sid_hex[..], host_pk[0..<31], cli_pk[..], cli_eph_pk[..], ct_v3[..], m1[..]);
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[0..<31], cli_eph_pk[..], ct_v3[..], m1[..]);
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[0..<31], ct_v3[..], m1[..]);
+  #assert !p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v3[..], m1[0..<31]);
+
+  // Direct byte-for-byte SHA3-256 verification of V4 claim MAC
+  #assert p2p_kex_claim_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v4[..], m1[..]);
+  ct_h: [32] u8;
+  #assert sha3_256_bytes(ct_v4[..], ct_h[..]);
+  // 20 (dom) + 32 (claim_secret) + 8 (meta) + 32*5 = 220 bytes
+  raw_claim: [220] u8;
+  off := p2p_hybrid_cat_str(raw_claim[..], 0, "oa-p2p-kex-v4:claim:");
+  off = p2p_hybrid_cat_bytes(raw_claim[..], off, claim_secret[..], 32);
+  raw_claim[off] = cast(u8) P2P_KEX_MODE_ORTHOGONAL_PQ_V4;
+  raw_claim[off + 1] = 0x01;
+  raw_claim[off + 2] = 0x02;
+  #assert p2p_kex_policy_encode(pol, raw_claim[off + 3 ..< off + 8]);
+  off += 8;
+  off = p2p_hybrid_cat_bytes(raw_claim[..], off, sid_hex[..], 32);
+  off = p2p_hybrid_cat_bytes(raw_claim[..], off, host_pk[..], 32);
+  off = p2p_hybrid_cat_bytes(raw_claim[..], off, cli_pk[..], 32);
+  off = p2p_hybrid_cat_bytes(raw_claim[..], off, cli_eph_pk[..], 32);
+  off = p2p_hybrid_cat_bytes(raw_claim[..], off, ct_h[..], 32);
+  #assert off == 220;
+  want: [32] u8;
+  #assert sha3_256_bytes(raw_claim[..], want[..]);
+  #assert cb_ct_equal(m1[..], want[..]) == CB_MAX64;
+
+  // Sensitivity to mode, suite, policy, claim_secret, sid, pks, ct
+  #assert p2p_kex_claim_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v3[..], m2[..]);
+  #assert cb_ct_equal(m1[..], m2[..]) == 0;
+  #assert p2p_kex_claim_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_ORTHOGONAL_FULL, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v4[..], m2[..]);
+  #assert cb_ct_equal(m1[..], m2[..]) == 0;
+  pol2 := pol; pol2.ban_structured_lattice = true;
+  #assert p2p_kex_claim_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol2, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v4[..], m2[..]);
+  #assert cb_ct_equal(m1[..], m2[..]) == 0;
+  ct_v4_bad := ct_v4; ct_v4_bad[63] ^= 1;
+  #assert p2p_kex_claim_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, claim_secret[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], ct_v4_bad[..], m2[..]);
+  #assert cb_ct_equal(m1[..], m2[..]) == 0;
+
+  // V3 key derivation bounds & sensitivity
+  c2h_1: [32] u8; h2c_1: [32] u8; c2h_2: [32] u8; h2c_2: [32] u8;
+  #assert !p2p_kex_derive_keys_v3(claim_secret[0..<31], x_ss[..], pq_ss[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v3(claim_secret[..], x_ss[0..<31], pq_ss[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[0..<31], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_hex[0..<31], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_hex[..], host_pk[0..<31], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_hex[..], host_pk[..], cli_pk[0..<31], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[0..<31], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[0..<31], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[0..<31]);
+
+  #assert p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert cb_ct_equal(c2h_1[..], h2c_1[..]) == 0;
+  // Direct HKDF-SHA256 verification of V3 key derivation (exact byte parity on c2h & h2c)
+  v3_ikm: [64] u8; v3_prk: [32] u8; v3_okm: [64] u8;
+  for i: 0..<32 { v3_ikm[i] = x_ss[i]; v3_ikm[32 + i] = pq_ss[i]; }
+  #assert hkdf_extract_checked(claim_secret[..], v3_ikm[..], v3_prk[..], false) == SHA_OK;
+  v3_info: [174] u8;
+  v3_off := p2p_hybrid_cat_str(v3_info[..], 0, "oa-infer-tunnel-v3:hybrid-mlkem1024:keys:");
+  #assert p2p_kex_policy_encode(pol, v3_info[v3_off ..< v3_off + 5]); v3_off += 5;
+  v3_off = p2p_hybrid_cat_bytes(v3_info[..], v3_off, sid_hex[..], 32);
+  v3_off = p2p_hybrid_cat_bytes(v3_info[..], v3_off, host_pk[..], 32);
+  v3_off = p2p_hybrid_cat_bytes(v3_info[..], v3_off, cli_pk[..], 32);
+  v3_off = p2p_hybrid_cat_bytes(v3_info[..], v3_off, cli_eph_pk[..], 32);
+  #assert v3_off == 174;
+  #assert hkdf_expand_checked(v3_prk[..], v3_info[..], v3_okm[..], 64, false) == SHA_OK;
+  #assert cb_ct_equal(c2h_1[..], v3_okm[0..<32]) == CB_MAX64;
+  #assert cb_ct_equal(h2c_1[..], v3_okm[32..<64]) == CB_MAX64;
+  // Compare against V2 keys to verify strict domain separation
+  v2_c2h: [32] u8; v2_h2c: [32] u8;
+  #assert p2p_hybrid_derive_keys(claim_secret[..], x_ss[..], pq_ss[..], sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], v2_c2h[..], v2_h2c[..]);
+  #assert cb_ct_equal(c2h_1[..], v2_c2h[..]) == 0;
+
+  // Sensitivity of V3 keys to every input
+  cs_bad := claim_secret; cs_bad[31] ^= 1;
+  #assert p2p_kex_derive_keys_v3(cs_bad[..], x_ss[..], pq_ss[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0 && cb_ct_equal(h2c_1[..], h2c_2[..]) == 0;
+  x_bad := x_ss; x_bad[31] ^= 1;
+  #assert p2p_kex_derive_keys_v3(claim_secret[..], x_bad[..], pq_ss[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+  pq_bad := pq_ss; pq_bad[31] ^= 1;
+  #assert p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_bad[..], pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+  #assert p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol2, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+  sid_bad := sid_hex; sid_bad[31] ^= 1;
+  #assert p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_bad[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+  hpk_bad := host_pk; hpk_bad[31] ^= 1;
+  #assert p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_hex[..], hpk_bad[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+  cpk_bad := cli_pk; cpk_bad[31] ^= 1;
+  #assert p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_hex[..], host_pk[..], cpk_bad[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+  epk_bad := cli_eph_pk; epk_bad[31] ^= 1;
+  #assert p2p_kex_derive_keys_v3(claim_secret[..], x_ss[..], pq_ss[..], pol, sid_hex[..], host_pk[..], cli_pk[..], epk_bad[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+
+  // V4 key derivation bounds & sensitivity
+  #assert !p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[..], 0x0000, pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v4(claim_secret[0..<31], pq_ss[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[0..<31], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[0..<31], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], host_pk[0..<31], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], host_pk[..], cli_pk[0..<31], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[0..<31], c2h_1[..], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[0..<31], h2c_1[..]);
+  #assert !p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[0..<31]);
+
+  #assert p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_1[..], h2c_1[..]);
+  #assert cb_ct_equal(c2h_1[..], h2c_1[..]) == 0;
+  // Direct HKDF-SHA256 verification of V4 key derivation
+  v4_prk: [32] u8; v4_okm: [64] u8;
+  #assert hkdf_extract_checked(claim_secret[..], pq_ss[..], v4_prk[..], false) == SHA_OK;
+  v4_info: [165] u8;
+  ioff := p2p_hybrid_cat_str(v4_info[..], 0, "oa-p2p-kex-v4:orthogonal:keys:");
+  v4_info[ioff] = 0x01; v4_info[ioff + 1] = 0x02; ioff += 2;
+  #assert p2p_kex_policy_encode(pol, v4_info[ioff ..< ioff + 5]); ioff += 5;
+  ioff = p2p_hybrid_cat_bytes(v4_info[..], ioff, sid_hex[..], 32);
+  ioff = p2p_hybrid_cat_bytes(v4_info[..], ioff, host_pk[..], 32);
+  ioff = p2p_hybrid_cat_bytes(v4_info[..], ioff, cli_pk[..], 32);
+  ioff = p2p_hybrid_cat_bytes(v4_info[..], ioff, cli_eph_pk[..], 32);
+  #assert ioff == 165;
+  #assert hkdf_expand_checked(v4_prk[..], v4_info[..], v4_okm[..], 64, false) == SHA_OK;
+  #assert cb_ct_equal(c2h_1[..], v4_okm[0..<32]) == CB_MAX64;
+  #assert cb_ct_equal(h2c_1[..], v4_okm[32..<64]) == CB_MAX64;
+
+  // Sensitivity of V4 keys to suite, secret, policy, identities
+  #assert p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[..], MULTI_KEM_SUITE_ORTHOGONAL_FULL, pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+  #assert p2p_kex_derive_keys_v4(cs_bad[..], pq_ss[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+  #assert p2p_kex_derive_keys_v4(claim_secret[..], pq_bad[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+  #assert p2p_kex_derive_keys_v4(claim_secret[..], pq_ss[..], MULTI_KEM_SUITE_MLKEM1024_HQC256, pol2, sid_hex[..], host_pk[..], cli_pk[..], cli_eph_pk[..], c2h_2[..], h2c_2[..]);
+  #assert cb_ct_equal(c2h_1[..], c2h_2[..]) == 0;
+
+  // Confirm MAC V3/V4 bounds, direct SHA3-256 verification, and sensitivity
+  conf1: [32] u8; conf2: [32] u8;
+  #assert !p2p_kex_confirm_mac_v4(P2P_KEX_MODE_X25519_V1, 0, pol, h2c_1[..], sid_hex[..], host_pk[..], cli_pk[..], conf1[..]);
+  #assert !p2p_kex_confirm_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, h2c_1[..], sid_hex[..], host_pk[..], cli_pk[..], conf1[..]);
+  #assert !p2p_kex_confirm_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, 0, pol, h2c_1[..], sid_hex[..], host_pk[..], cli_pk[..], conf1[..]);
+  #assert !p2p_kex_confirm_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, h2c_1[0..<31], sid_hex[..], host_pk[..], cli_pk[..], conf1[..]);
+  #assert !p2p_kex_confirm_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, h2c_1[..], sid_hex[0..<31], host_pk[..], cli_pk[..], conf1[..]);
+  #assert !p2p_kex_confirm_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, h2c_1[..], sid_hex[..], host_pk[0..<31], cli_pk[..], conf1[..]);
+  #assert !p2p_kex_confirm_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, h2c_1[..], sid_hex[..], host_pk[..], cli_pk[0..<31], conf1[..]);
+  #assert !p2p_kex_confirm_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, h2c_1[..], sid_hex[..], host_pk[..], cli_pk[..], conf1[0..<31]);
+
+  #assert p2p_kex_confirm_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol, h2c_1[..], sid_hex[..], host_pk[..], cli_pk[..], conf1[..]);
+  // 22 (dom) + 32 (h2c_key) + 8 (meta) + 96 (sid+hpk+cpk) = 158 bytes
+  raw_conf: [158] u8;
+  coff := p2p_hybrid_cat_str(raw_conf[..], 0, "oa-p2p-kex-v4:confirm:");
+  coff = p2p_hybrid_cat_bytes(raw_conf[..], coff, h2c_1[..], 32);
+  raw_conf[coff] = cast(u8) P2P_KEX_MODE_ORTHOGONAL_PQ_V4;
+  raw_conf[coff + 1] = 0x01;
+  raw_conf[coff + 2] = 0x02;
+  #assert p2p_kex_policy_encode(pol, raw_conf[coff + 3 ..< coff + 8]);
+  coff += 8;
+  coff = p2p_hybrid_cat_bytes(raw_conf[..], coff, sid_hex[..], 32);
+  coff = p2p_hybrid_cat_bytes(raw_conf[..], coff, host_pk[..], 32);
+  coff = p2p_hybrid_cat_bytes(raw_conf[..], coff, cli_pk[..], 32);
+  #assert coff == 158;
+  #assert sha3_256_bytes(raw_conf[..], want[..]);
+  #assert cb_ct_equal(conf1[..], want[..]) == CB_MAX64;
+
+  #assert p2p_kex_confirm_mac_v4(P2P_KEX_MODE_HYBRID_MLKEM1024_V3, 0, pol, h2c_1[..], sid_hex[..], host_pk[..], cli_pk[..], conf2[..]);
+  #assert cb_ct_equal(conf1[..], conf2[..]) == 0;
+  #assert p2p_kex_confirm_mac_v4(P2P_KEX_MODE_ORTHOGONAL_PQ_V4, MULTI_KEM_SUITE_MLKEM1024_HQC256, pol2, h2c_1[..], sid_hex[..], host_pk[..], cli_pk[..], conf2[..]);
+  #assert cb_ct_equal(conf1[..], conf2[..]) == 0;
 }
