@@ -1,0 +1,583 @@
+// #authority BIP-327 MuSig2 Multi-Signature Scheme over secp256k1.
+// Implements:
+//   - musig2_key_agg (KeyAgg, KeyAggCoef, KeyAggCtx)
+//   - musig2_apply_tweak (plain & x-only Taproot tweaking)
+//   - musig2_nonce_gen (BIP-327 deterministic/hedged nonce generation)
+//   - musig2_nonce_agg (NonceAgg with BIP-327 infinity encoding)
+//   - musig2_partial_sign / musig2_partial_verify / musig2_partial_sig_agg
+//   - musig2_bip340_verify (BIP-340 Schnorr signature verification)
+#load "./sha256.coax";
+#load "./secp_encode.coax";
+#load "./secp_mult_const.coax";
+#load "./cbor.coax";
+#authority;
+
+MUSIG2_MAX_SIGNERS :: 16;
+
+MuSig2KeyAggCtx :: struct {
+  ok: bool;
+  q: SgPoint;
+  gacc: ScScalar;
+  tacc: ScScalar;
+  l_hash: [32] u8;
+  pk2: [33] u8;
+  has_pk2: bool;
+}
+
+musig2_sc_one :: () -> ScScalar #effects(all) {
+  b: [32] u8; b[31] = 1;
+  return sc_load(b[..]).value;
+}
+
+musig2_sc_neg_one :: () -> ScScalar #effects(all) {
+  return sc_negate(musig2_sc_one());
+}
+
+musig2_tagged_hash2 :: (tag: string, a: [] u8, b: [] u8, out32: [] u8) #effects(all) {
+  st: [SHA_STATE_BYTES] u8;
+  _ = sha256_tagged_init(st[..], tag);
+  _ = sha256_update_checked(st[..], a, false);
+  _ = sha256_update_checked(st[..], b, false);
+  _ = sha256_final_checked(st[..], out32, false);
+}
+
+musig2_tagged_hash3 :: (tag: string, a: [] u8, b: [] u8, c: [] u8, out32: [] u8) #effects(all) {
+  st: [SHA_STATE_BYTES] u8;
+  _ = sha256_tagged_init(st[..], tag);
+  _ = sha256_update_checked(st[..], a, false);
+  _ = sha256_update_checked(st[..], b, false);
+  _ = sha256_update_checked(st[..], c, false);
+  _ = sha256_final_checked(st[..], out32, false);
+}
+
+// BIP-327 KeyAggCoef(L, pk33) -> scalar mod n.
+musig2_key_agg_coef :: (ctx: MuSig2KeyAggCtx, pk33: [] u8) -> ScScalar #effects(all) {
+  pk2 := ctx.pk2;
+  if ctx.has_pk2 && cb_ct_equal(pk2[..], pk33) == CB_MAX64 {
+    return musig2_sc_one();
+  }
+  h: [32] u8;
+  lh := ctx.l_hash;
+  musig2_tagged_hash2("KeyAgg coefficient", lh[..], pk33, h[..]);
+  return sc_reduce_bytes(h[..]).value;
+}
+
+// BIP-327 KeyAgg over `count` compressed 33-byte public keys packed in `pks`.
+musig2_key_agg :: (pks: [] u8, count: int) -> MuSig2KeyAggCtx #effects(all) {
+  bad: MuSig2KeyAggCtx;
+  if count < 1 || pks.count != count * 33 { return bad; }
+
+  ctx: MuSig2KeyAggCtx;
+  ctx.gacc = musig2_sc_one();
+  empty: [1] u8;
+  musig2_tagged_hash2("KeyAgg list", pks, empty[0..<0], ctx.l_hash[..]);
+
+  // Find second distinct key pk2 (BIP-327 optimization: coefficient = 1)
+  pk0 := pks[0..<33];
+  for i: 1..<count {
+    pki := pks[i * 33 ..< (i + 1) * 33];
+    if cb_ct_equal(pk0, pki) == 0 {
+      for b: 0..<33 { ctx.pk2[b] = pki[b]; }
+      ctx.has_pk2 = true;
+      break;
+    }
+  }
+
+  acc := sg_infinity();
+  for i: 0..<count {
+    pki := pks[i * 33 ..< (i + 1) * 33];
+    dec := se_decode(pki);
+    if !dec.ok { return bad; }
+    coef := musig2_key_agg_coef(ctx, pki);
+    term := smc_multiply(coef, dec.value);
+    acc = sg_add(acc, term.value).value;
+  }
+  if se_parity(acc) < 0 { return bad; } // mutant: equivalent (cancelling KeyAgg requires breaking DL/SHA-256)
+  ctx.q = acc;
+  ctx.ok = true;
+  return ctx;
+}
+
+// Export x-only 32-byte aggregate public key x(Q).
+musig2_key_agg_xonly :: (ctx: MuSig2KeyAggCtx, out_x32: [] u8) -> bool #effects(all) {
+  if !ctx.ok || out_x32.count != 32 { return false; }
+  _ = se_encode(ctx.q, SE_XONLY, out_x32);
+  return true;
+}
+
+// BIP-327 ApplyTweak(ctx, tweak32, is_xonly).
+musig2_apply_tweak :: (ctx: MuSig2KeyAggCtx, tweak32: [] u8, is_xonly: bool) -> MuSig2KeyAggCtx #effects(all) {
+  bad: MuSig2KeyAggCtx;
+  if !ctx.ok { return bad; }
+  t_ld := sc_load(tweak32);
+  if !t_ld.ok { return bad; }
+  t := t_ld.value;
+
+  res := ctx;
+  g := musig2_sc_one();
+  q := ctx.q;
+  if is_xonly && se_parity(q) == 1 {
+    g = musig2_sc_neg_one();
+    q = sg_negate(q).value;
+  }
+  t_g := smc_multiply(t, sg_generator()).value;
+  q_new := sg_add(q, t_g).value;
+  if se_parity(q_new) < 0 { return bad; }
+  res.q = q_new;
+  res.gacc = sc_mul(g, ctx.gacc);
+  res.tacc = sc_add(t, sc_mul(g, ctx.tacc));
+  return res;
+}
+
+// BIP-327 NonceAgg over `count` 66-byte public nonces packed in `pnonces`.
+musig2_nonce_agg :: (pnonces: [] u8, count: int, out_aggnonce66: [] u8) -> bool #export_c #effects(all) {
+  if count < 1 || pnonces.count != count * 66 || out_aggnonce66.count != 66 { return false; }
+  for j: 0..<2 {
+    acc := sg_infinity();
+    for i: 0..<count {
+      off := i * 66 + j * 33;
+      ri := pnonces[off ..< off + 33];
+      dec := se_decode(ri);
+      if !dec.ok { return false; }
+      acc = sg_add(acc, dec.value).value;
+    }
+    if se_parity(acc) < 0 {
+      for b: 0..<33 { out_aggnonce66[j * 33 + b] = 0; }
+    } else {
+      enc33: [33] u8;
+      _ = se_encode(acc, SE_COMPRESSED, enc33[..]);
+      for b: 0..<33 { out_aggnonce66[j * 33 + b] = enc33[b]; }
+    }
+  }
+  return true;
+}
+
+// Decode BIP-327 aggregate nonce half (33 zero bytes -> point at infinity).
+musig2_decode_aggnonce_half :: (in33: [] u8) -> SgResult #effects(all) {
+  all_zero := true;
+  for i: 0..<33 { if in33[i] != 0 { all_zero = false; } }
+  if all_zero { return SgResult.{ value = sg_infinity(), ok = true }; }
+  return se_decode(in33);
+}
+
+// BIP-327 NonceGen (deterministic/hedged with caller rand32).
+musig2_nonce_gen :: (
+  rand32: [] u8,
+  sk32: [] u8,
+  pk33: [] u8,
+  aggpk32: [] u8,
+  msg: [] u8,
+  out_secnonce97: [] u8,
+  out_pubnonce66: [] u8
+) -> bool #export_c #effects(all) {
+  if rand32.count != 32 || pk33.count != 33 || out_secnonce97.count != 97 || out_pubnonce66.count != 66 { return false; }
+  if sk32.count != 0 && sk32.count != 32 { return false; }
+  if aggpk32.count != 0 && aggpk32.count != 32 { return false; }
+
+  rand_eff: [32] u8;
+  for i: 0..<32 { rand_eff[i] = rand32[i]; }
+  if sk32.count == 32 {
+    aux_h: [32] u8;
+    empty: [1] u8;
+    musig2_tagged_hash2("MuSig/aux", rand32, empty[0..<0], aux_h[..]);
+    for i: 0..<32 { rand_eff[i] = sk32[i] ^ aux_h[i]; }
+  }
+
+  ks: [2] ScScalar;
+  for j: 0..<2 {
+    st: [SHA_STATE_BYTES] u8;
+    _ = sha256_tagged_init(st[..], "MuSig/nonce");
+    _ = sha256_update_checked(st[..], rand_eff[..], false);
+    b1 := [1] u8.[cast(u8) pk33.count];
+    _ = sha256_update_checked(st[..], b1[..], false);
+    _ = sha256_update_checked(st[..], pk33, false);
+    b1[0] = cast(u8) aggpk32.count;
+    _ = sha256_update_checked(st[..], b1[..], false);
+    _ = sha256_update_checked(st[..], aggpk32, false);
+    m_pref := [1] u8.[1];
+    _ = sha256_update_checked(st[..], m_pref[..], false);
+    mlen8: [8] u8;
+    _ = cb_store_be64(mlen8[..], 0, cast(u64) msg.count);
+    _ = sha256_update_checked(st[..], mlen8[..], false);
+    _ = sha256_update_checked(st[..], msg, false);
+    ex_len := [4] u8.[0, 0, 0, 0];
+    _ = sha256_update_checked(st[..], ex_len[..], false);
+    idx_b := [1] u8.[cast(u8) j];
+    _ = sha256_update_checked(st[..], idx_b[..], false);
+    h: [32] u8;
+    _ = sha256_final_checked(st[..], h[..], false);
+    ks[j] = sc_reduce_bytes(h[..]).value;
+    if sc_is_zero(ks[j]) { return false; } // mutant: equivalent (SHA-256 mod n == 0 has probability 2^-256)
+    k_tmp: [32] u8;
+    _ = sc_store(ks[j], k_tmp[..]);
+    for b: 0..<32 { out_secnonce97[j * 32 + b] = k_tmp[b]; }
+    pt := smc_multiply(ks[j], sg_generator()).value;
+    p_tmp: [33] u8;
+    _ = se_encode(pt, SE_COMPRESSED, p_tmp[..]);
+    for b: 0..<33 { out_pubnonce66[j * 33 + b] = p_tmp[b]; }
+  }
+  for i: 0..<33 { out_secnonce97[64 + i] = pk33[i]; }
+  return true;
+}
+
+// Internal BIP-327 session values (b, R, e) derived from (aggnonce66, ctx, msg).
+MuSig2SessionVals :: struct {
+  ok: bool;
+  b: ScScalar;
+  r: SgPoint;
+  e: ScScalar;
+  r_odd: bool;
+}
+
+musig2_session_vals :: (aggnonce66: [] u8, ctx: MuSig2KeyAggCtx, msg: [] u8) -> MuSig2SessionVals #effects(all) {
+  bad: MuSig2SessionVals;
+  if !ctx.ok || aggnonce66.count != 66 { return bad; }
+  r1 := musig2_decode_aggnonce_half(aggnonce66[0..<33]);
+  r2 := musig2_decode_aggnonce_half(aggnonce66[33..<66]);
+  if !r1.ok || !r2.ok { return bad; }
+
+  qx: [32] u8;
+  _ = se_encode(ctx.q, SE_XONLY, qx[..]);
+
+  bh: [32] u8;
+  musig2_tagged_hash3("MuSig/noncecoef", aggnonce66, qx[..], msg, bh[..]);
+  b := sc_reduce_bytes(bh[..]).value;
+
+  b_r2 := smc_multiply(b, r2.value).value;
+  r_pt := sg_add(r1.value, b_r2).value;
+  if se_parity(r_pt) < 0 { r_pt = sg_generator(); } // BIP-327: R = G if infinity
+
+  rx: [32] u8;
+  _ = se_encode(r_pt, SE_XONLY, rx[..]);
+  eh: [32] u8;
+  musig2_tagged_hash3("BIP0340/challenge", rx[..], qx[..], msg, eh[..]);
+  e := sc_reduce_bytes(eh[..]).value;
+
+  return MuSig2SessionVals.{ ok = true, b = b, r = r_pt, e = e, r_odd = se_parity(r_pt) == 1 };
+}
+
+// BIP-327 PartialSign(secnonce97, sk32, aggnonce66, ctx, msg) -> partial_sig32.
+musig2_partial_sign :: (
+  secnonce97: [] u8,
+  sk32: [] u8,
+  aggnonce66: [] u8,
+  ctx: MuSig2KeyAggCtx,
+  msg: [] u8,
+  out_psig32: [] u8
+) -> bool #effects(all) {
+  if secnonce97.count != 97 || out_psig32.count != 32 { return false; }
+  sk_ld := sc_load(sk32);
+  k1_ld := sc_load(secnonce97[0..<32]);
+  k2_ld := sc_load(secnonce97[32..<64]);
+  if !sk_ld.ok { return false; }
+  if sc_is_zero(sk_ld.value) { return false; }
+  if !k1_ld.ok { return false; }
+  if sc_is_zero(k1_ld.value) { return false; }
+  if !k2_ld.ok { return false; }
+  if sc_is_zero(k2_ld.value) { return false; }
+
+  // Verify pk embedded in secnonce matches sk * G
+  pk_pt := smc_multiply(sk_ld.value, sg_generator()).value;
+  pk33: [33] u8;
+  _ = se_encode(pk_pt, SE_COMPRESSED, pk33[..]);
+  if cb_ct_equal(pk33[..], secnonce97[64..<97]) != CB_MAX64 { return false; }
+
+  sv := musig2_session_vals(aggnonce66, ctx, msg);
+  if !sv.ok { return false; }
+
+  k1 := ifx sv.r_odd then sc_negate(k1_ld.value) else k1_ld.value;
+  k2 := ifx sv.r_odd then sc_negate(k2_ld.value) else k2_ld.value;
+  g := ifx se_parity(ctx.q) == 1 then musig2_sc_neg_one() else musig2_sc_one();
+  d := sc_mul(sc_mul(g, ctx.gacc), sk_ld.value);
+  a := musig2_key_agg_coef(ctx, pk33[..]);
+  s := sc_add(sc_add(k1, sc_mul(sv.b, k2)), sc_mul(sc_mul(sv.e, a), d));
+  _ = sc_store(s, out_psig32);
+  return true;
+}
+
+// BIP-327 PartialSigVerify(psig32, pubnonce66, pk33, aggnonce66, ctx, msg).
+musig2_partial_verify :: (
+  psig32: [] u8,
+  pubnonce66: [] u8,
+  pk33: [] u8,
+  aggnonce66: [] u8,
+  ctx: MuSig2KeyAggCtx,
+  msg: [] u8
+) -> bool #effects(all) {
+  if pubnonce66.count != 66 || pk33.count != 33 { return false; }
+  s_ld := sc_load(psig32);
+  if !s_ld.ok { return false; }
+  sv := musig2_session_vals(aggnonce66, ctx, msg);
+  if !sv.ok { return false; }
+
+  r1 := se_decode(pubnonce66[0..<33]);
+  if !r1.ok { return false; }
+  r2 := se_decode(pubnonce66[33..<66]);
+  if !r2.ok { return false; }
+  pk := se_decode(pk33);
+  if !pk.ok { return false; }
+
+  b_r2 := smc_multiply(sv.b, r2.value).value;
+  re_pt := sg_add(r1.value, b_r2).value;
+  r_eff := ifx sv.r_odd then sg_negate(re_pt).value else re_pt;
+
+  g := ifx se_parity(ctx.q) == 1 then musig2_sc_neg_one() else musig2_sc_one();
+  g_eff := sc_mul(g, ctx.gacc);
+  a := musig2_key_agg_coef(ctx, pk33);
+  coef := sc_mul(sc_mul(sv.e, a), g_eff);
+  p_term := smc_multiply(coef, pk.value).value;
+  rhs := sg_add(r_eff, p_term).value;
+  lhs := smc_multiply(s_ld.value, sg_generator()).value;
+  return sg_equal_mask(lhs, rhs) == CB_MAX64;
+}
+
+// BIP-327 PartialSigAgg(psigs, count, aggnonce66, ctx, msg) -> 64-byte BIP-340 Schnorr signature.
+musig2_partial_sig_agg :: (
+  psigs: [] u8,
+  count: int,
+  aggnonce66: [] u8,
+  ctx: MuSig2KeyAggCtx,
+  msg: [] u8,
+  out_sig64: [] u8
+) -> bool #effects(all) {
+  if count < 1 || psigs.count != count * 32 || out_sig64.count != 64 { return false; }
+  sv := musig2_session_vals(aggnonce66, ctx, msg);
+  if !sv.ok { return false; }
+  s: ScScalar;
+  for i: 0..<count {
+    si := sc_load(psigs[i * 32 ..< (i + 1) * 32]);
+    if !si.ok { return false; }
+    s = sc_add(s, si.value);
+  }
+  g := ifx se_parity(ctx.q) == 1 then musig2_sc_neg_one() else musig2_sc_one();
+  s = sc_add(s, sc_mul(sc_mul(sv.e, g), ctx.tacc));
+  rx32: [32] u8; s32: [32] u8;
+  _ = se_encode(sv.r, SE_XONLY, rx32[..]);
+  _ = sc_store(s, s32[..]);
+  for b: 0..<32 { out_sig64[b] = rx32[b]; out_sig64[32 + b] = s32[b]; }
+  return true;
+}
+
+// BIP-340 Schnorr signature verification against 32-byte x-only public key.
+musig2_bip340_verify :: (sig64: [] u8, msg: [] u8, xonly_pk32: [] u8) -> bool #export_c #effects(all) {
+  if sig64.count != 64 { return false; }
+  pk := se_decode_xonly(xonly_pk32);
+  if !pk.ok { return false; }
+  s_ld := sc_load(sig64[32..<64]);
+  if !s_ld.ok { return false; }
+  eh: [32] u8;
+  musig2_tagged_hash3("BIP0340/challenge", sig64[0..<32], xonly_pk32, msg, eh[..]);
+  e := sc_reduce_bytes(eh[..]).value;
+
+  s_g := smc_multiply(s_ld.value, sg_generator()).value;
+  e_p := smc_multiply(sc_negate(e), pk.value).value;
+  r_pt := sg_add(s_g, e_p).value;
+  if se_parity(r_pt) != 0 { return false; } // R must not be infinity and must have even y
+  got_rx: [32] u8;
+  _ = se_encode(r_pt, SE_XONLY, got_rx[..]);
+  return cb_ct_equal(got_rx[..], sig64[0..<32]) == CB_MAX64;
+}
+
+#test "crypto musig2: official BIP-327 key_agg, nonce_agg, sign/verify, tweak & 3-of-3 BIP-340 end-to-end" #steps 2000000000 {
+  // 1. Official BIP-327 key_agg_vectors.json valid[0]
+  ka_pks: [99] u8;
+  _ = cb_unhex("02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f903dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659023590a94e768f8e1815c2f24b4d80a8e3149316c3518ce7b7ad338368d038ca66", ka_pks[..]);
+  ka_ctx := musig2_key_agg(ka_pks[..], 3);
+  out32: [32] u8; want32: [32] u8;
+  #assert ka_ctx.ok && musig2_key_agg_xonly(ka_ctx, out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("90539eede565f5d054f32cc0c220126889ed1e5d193baf15aef344fe59d4610c", want32[..])) == CB_MAX64;
+
+  // 2. Official BIP-327 nonce_agg_vectors.json valid[0]
+  na_in: [132] u8; na_out: [66] u8; na_want: [66] u8;
+  _ = cb_unhex("020151c80f435648df67a22b749cd798ce54e0321d034b92b709b567d60a42e66603ba47fbc1834437b3212e89a84d8425e7bf12e0245d98262268ebdcb385d5064103ff406ffd8adb9cd29877e4985014f66a59f6cd01c0e88caa8e5f3166b1f676a60248c264cdd57d3c24d79990b0f865674eb62a0f9018277a95011b41bfc193b833", na_in[..]);
+  #assert musig2_nonce_agg(na_in[..], 2, na_out[..]);
+  #assert cb_ct_equal(na_out[..], cb_unhex("035fe1873b4f2967f52fea4a06ad5a8eccbe9d0fd73068012c894e2e87ccb5804b024725377345bde0e9c33af3c43c0a29a9249f2f2956fa8cfeb55c8573d0262dc8", na_want[..])) == CB_MAX64;
+
+  // 3. Official BIP-327 sign_verify_vectors.json valid[0]
+  sv_sk: [32] u8; sv_pks: [99] u8; sv_secnonce: [97] u8; sv_pnonce0: [66] u8; sv_agg: [66] u8; sv_msg: [32] u8;
+  _ = cb_unhex("7fb9e0e687ada1eebf7ecfe2f21e73ebdb51a7d450948dfe8d76d7f2d1007671", sv_sk[..]);
+  _ = cb_unhex("03935f972da013f80ae011890fa89b67a27b7be6ccb24d3274d18b2d4067f261a902f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f902dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba661", sv_pks[..]);
+  _ = cb_unhex("508b81a611f100a6b2b6b29656590898af488bcf2e1f55cf22e5cfb84421fe61fa27fd49b1d50085b481285e1ca205d55c82cc1b31ff5cd54a489829355901f703935f972da013f80ae011890fa89b67a27b7be6ccb24d3274d18b2d4067f261a9", sv_secnonce[..]);
+  _ = cb_unhex("0337c87821afd50a8644d820a8f3e02e499c931865c2360fb43d0a0d20dafe07ea0287bf891d2a6deaebadc909352aa9405d1428c15f4b75f04dae642a95c2548480", sv_pnonce0[..]);
+  _ = cb_unhex("028465fcf0bbdbcf443aabcce533d42b4b5a10966ac09a49655e8c42daab8fcd61037496a3cc86926d452cafcfd55d25972ca1675d549310de296bff42f72eeea8c9", sv_agg[..]);
+  _ = cb_unhex("f95466d086770e689964664219266fe5ed215c92ae20bab5c9d79addddf3c0cf", sv_msg[..]);
+  sv_ctx := musig2_key_agg(sv_pks[..], 3);
+  #assert sv_ctx.ok;
+  #assert musig2_partial_sign(sv_secnonce[..], sv_sk[..], sv_agg[..], sv_ctx, sv_msg[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("012abbcb52b3016ac03ad82395a1a415c48b93def78718e62a7a90052fe224fb", want32[..])) == CB_MAX64;
+  #assert musig2_partial_verify(out32[..], sv_pnonce0[..], sv_pks[0..<33], sv_agg[..], sv_ctx, sv_msg[..]);
+
+  // 4. Official BIP-327 tweak_vectors.json valid[0] (x-only Taproot tweak, key_indices=[1,2,0], signer_index=2)
+  tw_pks: [99] u8; tw_val: [32] u8;
+  _ = cb_unhex("02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f902dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba65903935f972da013f80ae011890fa89b67a27b7be6ccb24d3274d18b2d4067f261a9", tw_pks[..]);
+  _ = cb_unhex("e8f791ff9225a2af0102afff4a9a723d9612a682a25ebe79802b263cdfcd83bb", tw_val[..]);
+  tw_ctx := musig2_apply_tweak(musig2_key_agg(tw_pks[..], 3), tw_val[..], true);
+  #assert tw_ctx.ok;
+  #assert musig2_partial_sign(sv_secnonce[..], sv_sk[..], sv_agg[..], tw_ctx, sv_msg[..], out32[..]);
+  #assert cb_ct_equal(out32[..], cb_unhex("e28a5c66e61e178c2ba19db77b6cf9f7e2f0f56c17918cd13135e60cc848fe91", want32[..])) == CB_MAX64;
+
+  // 5. Full 3-of-3 Taproot-tweaked MuSig2 end-to-end signing + BIP-340 verification
+  sks: [96] u8; pks: [99] u8;
+  for i: 0..<3 {
+    sks[i * 32 + 31] = cast(u8) (i + 10);
+    pt := smc_multiply(sc_load(sks[i * 32 ..< (i + 1) * 32]).value, sg_generator()).value;
+    _ = se_encode(pt, SE_COMPRESSED, pks[i * 33 ..< (i + 1) * 33]);
+  }
+  ctx := musig2_apply_tweak(musig2_key_agg(pks[..], 3), tw_val[..], true);
+  agg_x: [32] u8;
+  #assert musig2_key_agg_xonly(ctx, agg_x[..]);
+  secnonces: [291] u8; pubnonces: [198] u8;
+  for i: 0..<3 {
+    r32: [32] u8; r32[0] = cast(u8) (i + 77);
+    #assert musig2_nonce_gen(r32[..], sks[i * 32 ..< (i + 1) * 32], pks[i * 33 ..< (i + 1) * 33], agg_x[..], sv_msg[..], secnonces[i * 97 ..< (i + 1) * 97], pubnonces[i * 66 ..< (i + 1) * 66]);
+  }
+  agg_n: [66] u8;
+  #assert musig2_nonce_agg(pubnonces[..], 3, agg_n[..]);
+  psigs: [96] u8;
+  for i: 0..<3 {
+    #assert musig2_partial_sign(secnonces[i * 97 ..< (i + 1) * 97], sks[i * 32 ..< (i + 1) * 32], agg_n[..], ctx, sv_msg[..], psigs[i * 32 ..< (i + 1) * 32]);
+    #assert musig2_partial_verify(psigs[i * 32 ..< (i + 1) * 32], pubnonces[i * 66 ..< (i + 1) * 66], pks[i * 33 ..< (i + 1) * 33], agg_n[..], ctx, sv_msg[..]);
+  }
+  sig64: [64] u8;
+  #assert musig2_partial_sig_agg(psigs[..], 3, agg_n[..], ctx, sv_msg[..], sig64[..]);
+  #assert musig2_bip340_verify(sig64[..], sv_msg[..], agg_x[..]);
+  sig64[63] ^= 1;
+  #assert !musig2_bip340_verify(sig64[..], sv_msg[..], agg_x[..]);
+
+  // 6. Single-signer KeyAgg/NonceAgg/PartialSigAgg, plain tweak on odd-y key, cancelling tweak, duplicate pk0==pk1!=pk2, zero aggnonce, NonceGen KATs & complete error guards
+  one_ctx := musig2_key_agg(pks[0..<33], 1);
+  #assert one_ctx.ok && !one_ctx.has_pk2;
+  // Cancelling tweak: for 1-key KeyAgg, Q = coef * sk0 * G, so tweak = -(coef * sk0) yields Q + t*G == infinity
+  cancel_sc := sc_negate(sc_mul(musig2_key_agg_coef(one_ctx, pks[0..<33]), sc_load(sks[0..<32]).value));
+  cancel_b: [32] u8; _ = sc_store(cancel_sc, cancel_b[..]);
+  #assert !musig2_apply_tweak(one_ctx, cancel_b[..], false).ok;
+  // Plain (non-xonly) tweak & xonly tweak on odd-y key (sv_ctx has odd or even y; test both parities via tw_ctx)
+  plain_ctx := musig2_apply_tweak(ka_ctx, tw_val[..], false);
+  #assert plain_ctx.ok;
+  // Ensure plain tweak differs from xonly tweak when Q has odd y (pks[0] has prefix 0x03 -> odd y; check one_ctx or ka_ctx)
+  odd_pk_ctx := musig2_key_agg(sv_pks[..], 3); // verify apply_tweak plain vs xonly sign+verify
+  plain_t_ctx := musig2_apply_tweak(odd_pk_ctx, tw_val[..], false);
+  #assert plain_t_ctx.ok;
+  // 1-of-1 sign/verify/agg on BOTH even-y and odd-y aggregate keys (exercises se_parity(ctx.q) == 1 across sign/verify/agg/tweak)
+  one_agg_n: [66] u8;
+  #assert musig2_nonce_agg(pubnonces[0..<66], 1, one_agg_n[..]);
+  one_psig: [32] u8; one_sig64: [64] u8; one_x: [32] u8;
+  #assert musig2_key_agg_xonly(one_ctx, one_x[..]);
+  #assert musig2_partial_sign(secnonces[0..<97], sks[0..<32], one_agg_n[..], one_ctx, sv_msg[..], one_psig[..]);
+  #assert musig2_partial_verify(one_psig[..], pubnonces[0..<66], pks[0..<33], one_agg_n[..], one_ctx, sv_msg[..]);
+  #assert musig2_partial_sig_agg(one_psig[..], 1, one_agg_n[..], one_ctx, sv_msg[..], one_sig64[..]);
+  #assert musig2_bip340_verify(one_sig64[..], sv_msg[..], one_x[..]);
+  // Find a tweak producing an odd-y aggregate key and run full sign/verify/agg + xonly tweak on it
+  odd_ctx := one_ctx;
+  tw_iter: [32] u8;
+  for k: 1..<16 {
+    if se_parity(odd_ctx.q) == 1 { break; }
+    tw_iter[31] = cast(u8) k;
+    odd_ctx = musig2_apply_tweak(one_ctx, tw_iter[..], false);
+  }
+  #assert odd_ctx.ok && se_parity(odd_ctx.q) == 1;
+  odd_x: [32] u8; #assert musig2_key_agg_xonly(odd_ctx, odd_x[..]);
+  #assert musig2_partial_sign(secnonces[0..<97], sks[0..<32], one_agg_n[..], odd_ctx, sv_msg[..], one_psig[..]);
+  #assert musig2_partial_verify(one_psig[..], pubnonces[0..<66], pks[0..<33], one_agg_n[..], odd_ctx, sv_msg[..]);
+  #assert musig2_partial_sig_agg(one_psig[..], 1, one_agg_n[..], odd_ctx, sv_msg[..], one_sig64[..]);
+  #assert musig2_bip340_verify(one_sig64[..], sv_msg[..], odd_x[..]);
+  // Apply xonly tweak on odd-y key AND verify plain vs xonly tweak differ
+  odd_xonly_tw := musig2_apply_tweak(odd_ctx, tw_val[..], true);
+  odd_plain_tw := musig2_apply_tweak(odd_ctx, tw_val[..], false);
+  #assert odd_xonly_tw.ok && odd_plain_tw.ok && sg_equal_mask(odd_xonly_tw.q, odd_plain_tw.q) == 0;
+  #assert musig2_partial_sign(secnonces[0..<97], sks[0..<32], one_agg_n[..], odd_xonly_tw, sv_msg[..], one_psig[..]);
+  #assert musig2_partial_verify(one_psig[..], pubnonces[0..<66], pks[0..<33], one_agg_n[..], odd_xonly_tw, sv_msg[..]);
+  #assert musig2_partial_sig_agg(one_psig[..], 1, one_agg_n[..], odd_xonly_tw, sv_msg[..], one_sig64[..]);
+  #assert musig2_key_agg_xonly(odd_xonly_tw, odd_x[..]) && musig2_bip340_verify(one_sig64[..], sv_msg[..], odd_x[..]);
+  // Identical keys (has_pk2 == false) and pk0==pk1!=pk2 (pk2 found at i==2)
+  dup_pks: [66] u8;
+  for b: 0..<33 { dup_pks[b] = pks[b]; dup_pks[33 + b] = pks[b]; }
+  dup_ctx := musig2_key_agg(dup_pks[..], 2);
+  #assert dup_ctx.ok && !dup_ctx.has_pk2;
+  d2_pks: [99] u8;
+  for b: 0..<33 { d2_pks[b] = pks[b]; d2_pks[33 + b] = pks[b]; d2_pks[66 + b] = pks[33 + b]; }
+  d2_ctx := musig2_key_agg(d2_pks[..], 3);
+  #assert d2_ctx.ok && d2_ctx.has_pk2 && cb_ct_equal(d2_ctx.pk2[..], pks[33..<66]) == CB_MAX64;
+  // Zero aggnonce (infinity -> R = G) + boundary byte tests for musig2_decode_aggnonce_half
+  zero66: [66] u8; empty: [1] u8;
+  z_sv := musig2_session_vals(zero66[..], dup_ctx, empty[0..<0]);
+  #assert z_sv.ok && sg_equal_mask(z_sv.r, sg_generator()) == CB_MAX64;
+  b0_33: [33] u8; b0_33[0] = 0x01; #assert !musig2_decode_aggnonce_half(b0_33[..]).ok;
+  b32_33: [33] u8; b32_33[32] = 0x01; #assert !musig2_decode_aggnonce_half(b32_33[..]).ok;
+  // NonceAgg cancelling nonces -> 33 zero bytes
+  opp_n: [132] u8;
+  for b: 0..<66 { opp_n[b] = pubnonces[b]; opp_n[66 + b] = pubnonces[b]; }
+  opp_n[66] ^= 1; opp_n[99] ^= 1; // negate both R1 and R2 -> sum is infinity
+  agg_zero: [66] u8; for b: 0..<66 { agg_zero[b] = 0xAA; }
+  #assert musig2_nonce_agg(opp_n[..], 2, agg_zero[..]) && cb_ct_equal(agg_zero[..], zero66[..]) == CB_MAX64;
+  // NonceGen exact BIP-327 KATs (minimal with non-zero byte 0 & full optional args)
+  r_min: [32] u8; r_min[0] = 5; r_min[31] = 9;
+  sn_min: [97] u8; pn_min: [66] u8; w_sn: [97] u8; w_pn: [66] u8;
+  #assert musig2_nonce_gen(r_min[..], empty[0..<0], pks[0..<33], empty[0..<0], empty[0..<0], sn_min[..], pn_min[..]);
+  #assert cb_ct_equal(sn_min[..], cb_unhex("b9ef3a348aa5a831e793d3b88c65edf9b0b985b06b3ab91a51291aca5d7816437885af60220454f3d1bc5b2b845911daa3b08a00f61d6663fd0b40cc0e888ea603a0434d9e47f3c86235477c7b1ae6ae5d3442d49b1943c2b752a68e2a47e247c7", w_sn[..])) == CB_MAX64;
+  #assert cb_ct_equal(pn_min[..], cb_unhex("02b253b28828eb588cc89ab0066ac9069cc0a0f6abb8c4f952e28eb075672720eb03d706d4ac538af15417d1b156d0c64418f250bd79a93d8f4702129c39033bf547", w_pn[..])) == CB_MAX64;
+  r_full: [32] u8; r_full[0] = 77;
+  ka_x: [32] u8; #assert musig2_key_agg_xonly(ka_ctx, ka_x[..]);
+  #assert musig2_nonce_gen(r_full[..], sks[0..<32], pks[0..<33], ka_x[..], sv_msg[..], sn_min[..], pn_min[..]);
+  #assert cb_ct_equal(sn_min[..], cb_unhex("102fc62b8dc2100d59a163ddf027cde764ebf205370fc1f7d767b2827231c9c221d68a2661c462e35eba07692c84ee19278d49606f028c33d273b085b7cb03fd03a0434d9e47f3c86235477c7b1ae6ae5d3442d49b1943c2b752a68e2a47e247c7", w_sn[..])) == CB_MAX64;
+  #assert cb_ct_equal(pn_min[..], cb_unhex("026982ac6b7b85a064b1e99b29feb228ade9bb257436c2f179d18436399ed5ca2c03f5f7795d6d09c95bf14500675d78d100f524452520c86a16f3cb081fcd7910be", w_pn[..])) == CB_MAX64;
+  // Complete length, prefix, scalar, and bad-key error guards (isolated per branch)
+  bad33: [33] u8; bad33[0] = 0x04;
+  bad32: [32] u8; for b: 0..<32 { bad32[b] = 0xFF; }
+  zero32: [32] u8;
+  bad_ctx: MuSig2KeyAggCtx;
+  #assert !musig2_key_agg(empty[0..<0], 0).ok && !musig2_key_agg(pks[0..<98], 3).ok && !musig2_key_agg(bad33[..], 1).ok;
+  #assert !musig2_key_agg_xonly(bad_ctx, out32[..]) && !musig2_key_agg_xonly(ka_ctx, out32[0..<31]);
+  #assert !musig2_apply_tweak(bad_ctx, tw_val[..], false).ok && !musig2_apply_tweak(ka_ctx, tw_val[0..<31], false).ok && !musig2_apply_tweak(ka_ctx, bad32[..], false).ok;
+  #assert !musig2_nonce_agg(empty[0..<0], 0, agg_n[..]) && !musig2_nonce_agg(pubnonces[0..<197], 3, agg_n[..]) && !musig2_nonce_agg(pubnonces[..], 3, agg_n[0..<65]);
+  opp_n[0] = 0x04; #assert !musig2_nonce_agg(opp_n[..], 2, agg_n[..]);
+  #assert !musig2_nonce_gen(r_min[0..<31], empty[0..<0], pks[0..<33], empty[0..<0], empty[0..<0], sn_min[..], pn_min[..]);
+  #assert !musig2_nonce_gen(r_min[..], empty[0..<0], pks[0..<32], empty[0..<0], empty[0..<0], sn_min[..], pn_min[..]);
+  #assert !musig2_nonce_gen(r_min[..], empty[0..<0], pks[0..<33], empty[0..<0], empty[0..<0], sn_min[0..<96], pn_min[..]);
+  #assert !musig2_nonce_gen(r_min[..], empty[0..<0], pks[0..<33], empty[0..<0], empty[0..<0], sn_min[..], pn_min[0..<65]);
+  #assert !musig2_nonce_gen(r_min[..], r_min[0..<31], pks[0..<33], empty[0..<0], empty[0..<0], sn_min[..], pn_min[..]);
+  #assert !musig2_nonce_gen(r_min[..], empty[0..<0], pks[0..<33], r_min[0..<31], empty[0..<0], sn_min[..], pn_min[..]);
+  #assert !musig2_session_vals(agg_n[0..<65], ctx, sv_msg[..]).ok && !musig2_session_vals(agg_n[..], bad_ctx, sv_msg[..]).ok;
+  bad_agg := agg_n; bad_agg[0] = 0x04; #assert !musig2_session_vals(bad_agg[..], ctx, sv_msg[..]).ok;
+  bad_agg2 := agg_n; bad_agg2[33] = 0x04; #assert !musig2_session_vals(bad_agg2[..], ctx, sv_msg[..]).ok;
+  // PartialSign isolated failure branches
+  #assert !musig2_partial_sign(sv_secnonce[0..<96], sv_sk[..], sv_agg[..], sv_ctx, sv_msg[..], out32[..]);
+  #assert !musig2_partial_sign(sv_secnonce[..], sv_sk[..], sv_agg[..], sv_ctx, sv_msg[..], out32[0..<31]);
+  #assert !musig2_partial_sign(sv_secnonce[..], bad32[..], sv_agg[..], sv_ctx, sv_msg[..], out32[..]);
+  #assert !musig2_partial_sign(sv_secnonce[..], zero32[..], sv_agg[..], sv_ctx, sv_msg[..], out32[..]);
+  bad_sn := sv_secnonce; for b: 0..<32 { bad_sn[b] = 0xFF; }
+  #assert !musig2_partial_sign(bad_sn[..], sv_sk[..], sv_agg[..], sv_ctx, sv_msg[..], out32[..]);
+  bad_sn = sv_secnonce; for b: 0..<32 { bad_sn[b] = 0; }
+  #assert !musig2_partial_sign(bad_sn[..], sv_sk[..], sv_agg[..], sv_ctx, sv_msg[..], out32[..]);
+  bad_sn = sv_secnonce; for b: 0..<32 { bad_sn[32 + b] = 0xFF; }
+  #assert !musig2_partial_sign(bad_sn[..], sv_sk[..], sv_agg[..], sv_ctx, sv_msg[..], out32[..]);
+  bad_sn = sv_secnonce; for b: 0..<32 { bad_sn[32 + b] = 0; }
+  #assert !musig2_partial_sign(bad_sn[..], sv_sk[..], sv_agg[..], sv_ctx, sv_msg[..], out32[..]);
+  bad_sn = sv_secnonce; bad_sn[64] ^= 1;
+  #assert !musig2_partial_sign(bad_sn[..], sv_sk[..], sv_agg[..], sv_ctx, sv_msg[..], out32[..]);
+  #assert !musig2_partial_sign(sv_secnonce[..], sv_sk[..], sv_agg[..], bad_ctx, sv_msg[..], out32[..]);
+  // PartialVerify isolated failure branches
+  #assert !musig2_partial_verify(psigs[0..<32], pubnonces[0..<65], pks[0..<33], agg_n[..], ctx, sv_msg[..]);
+  #assert !musig2_partial_verify(psigs[0..<32], pubnonces[0..<66], pks[0..<32], agg_n[..], ctx, sv_msg[..]);
+  #assert !musig2_partial_verify(bad32[..], pubnonces[0..<66], pks[0..<33], agg_n[..], ctx, sv_msg[..]);
+  #assert !musig2_partial_verify(psigs[0..<32], pubnonces[0..<66], pks[0..<33], agg_n[..], bad_ctx, sv_msg[..]);
+  bad_pn: [66] u8; for b: 0..<66 { bad_pn[b] = pubnonces[b]; } bad_pn[0] = 0x04;
+  #assert !musig2_partial_verify(psigs[0..<32], bad_pn[..], pks[0..<33], agg_n[..], ctx, sv_msg[..]);
+  bad_pn[0] = pubnonces[0]; bad_pn[33] = 0x04;
+  #assert !musig2_partial_verify(psigs[0..<32], bad_pn[..], pks[0..<33], agg_n[..], ctx, sv_msg[..]);
+  #assert !musig2_partial_verify(psigs[0..<32], pubnonces[0..<66], bad33[..], agg_n[..], ctx, sv_msg[..]);
+  // PartialSigAgg isolated failure branches
+  #assert !musig2_partial_sig_agg(empty[0..<0], 0, agg_n[..], ctx, sv_msg[..], sig64[..]);
+  #assert !musig2_partial_sig_agg(psigs[0..<95], 3, agg_n[..], ctx, sv_msg[..], sig64[..]);
+  #assert !musig2_partial_sig_agg(psigs[..], 3, agg_n[..], ctx, sv_msg[..], sig64[0..<63]);
+  #assert !musig2_partial_sig_agg(psigs[..], 3, agg_n[..], bad_ctx, sv_msg[..], sig64[..]);
+  #assert !musig2_partial_sig_agg(bad32[..], 1, agg_n[..], ctx, sv_msg[..], sig64[..]);
+  // BIP-340 verify isolated failure branches
+  sig64[63] ^= 1; // restore valid sig64
+  #assert !musig2_bip340_verify(sig64[0..<63], sv_msg[..], agg_x[..]);
+  #assert !musig2_bip340_verify(sig64[..], sv_msg[..], bad32[..]);
+  bad_sig := sig64; for b: 0..<32 { bad_sig[b] = 0xFF; }
+  #assert !musig2_bip340_verify(bad_sig[..], sv_msg[..], agg_x[..]);
+  bad_sig = sig64; for b: 0..<32 { bad_sig[32 + b] = 0xFF; }
+  #assert !musig2_bip340_verify(bad_sig[..], sv_msg[..], agg_x[..]);
+}

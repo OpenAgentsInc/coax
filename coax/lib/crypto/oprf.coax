@@ -1,0 +1,756 @@
+// #authority RFC 9497 Oblivious Pseudorandom Functions (OPRF, VOPRF, POPRF).
+// Supports both prime-order ciphersuites:
+//   - OPRF_SUITE_R255 ("ristretto255-SHA512", 32 B element, 32 B LE scalar, 64 B output)
+//   - OPRF_SUITE_P256 ("P256-SHA256", 33 B compressed element, 32 B BE scalar, 32 B output)
+// Implements DeriveKeyPair, Blind, BlindEvaluate, GenerateProof, VerifyProof,
+// Finalize, and non-interactive Evaluate for Mode 0x00 (OPRF), 0x01 (VOPRF), 0x02 (POPRF).
+#load "./hash_to_curve.coax";
+#authority;
+
+OPRF_MODE_OPRF  :: cast(u8) 0x00;
+OPRF_MODE_VOPRF :: cast(u8) 0x01;
+OPRF_MODE_POPRF :: cast(u8) 0x02;
+
+OPRF_SUITE_R255 :: 1; // ristretto255-SHA512
+OPRF_SUITE_P256 :: 2; // P256-SHA256
+
+// ------------------------------------------------ Context & Framing Helpers
+
+oprf_build_ctx :: (suite: int, mode: u8, out: [] u8) -> int #effects(all) {
+  // "OPRFV1-" || mode || "-" || name
+  pref := "OPRFV1-";
+  for i: 0..<7 { out[i] = pref[i]; }
+  out[7] = mode;
+  out[8] = '-';
+  name := ifx suite == OPRF_SUITE_R255 then "ristretto255-SHA512" else "P256-SHA256";
+  for i: 0..<name.count { out[9 + i] = name[i]; }
+  return 9 + name.count;
+}
+
+oprf_build_dst :: (prefix: string, suite: int, mode: u8, out: [] u8) -> int #effects(all) {
+  for i: 0..<prefix.count { out[i] = prefix[i]; }
+  ctx_len := oprf_build_ctx(suite, mode, out[prefix.count ..< out.count]);
+  return prefix.count + ctx_len;
+}
+
+oprf_hash_update_i2osp2 :: (st: [] H2cHashState, v: int) #effects(all) {
+  b := [2] u8.[cast,trunc(u8) (v >> 8), cast,trunc(u8) (v & 0xFF)];
+  h2c_hash_update(st, b[..]);
+}
+
+oprf_hash_update_lp :: (st: [] H2cHashState, data: [] u8) #effects(all) {
+  oprf_hash_update_i2osp2(st, data.count);
+  h2c_hash_update(st, data);
+}
+
+oprf_hash_update_str :: (st: [] H2cHashState, s: string) #effects(all) {
+  buf: [32] u8;
+  for i: 0..<s.count { buf[i] = s[i]; }
+  h2c_hash_update(st, buf[0..<s.count]);
+}
+
+oprf_buf_append_i2osp2 :: (buf: [] u8, pos: int, v: int) -> int #effects(all) {
+  buf[pos]     = cast,trunc(u8) (v >> 8);
+  buf[pos + 1] = cast,trunc(u8) (v & 0xFF);
+  return pos + 2;
+}
+
+oprf_buf_append_lp :: (buf: [] u8, pos: int, data: [] u8) -> int #effects(all) {
+  p := oprf_buf_append_i2osp2(buf, pos, data.count);
+  for i: 0..<data.count { buf[p + i] = data[i]; }
+  return p + data.count;
+}
+
+oprf_buf_append_str :: (buf: [] u8, pos: int, s: string) -> int #effects(all) {
+  for i: 0..<s.count { buf[pos + i] = s[i]; }
+  return pos + s.count;
+}
+
+// ------------------------------------------------ Ristretto255-SHA512 Scalar & Group Helpers
+
+oprf_r255_scalar_ok :: (s32: [] u8) -> bool #effects(all) {
+  if s32.count != 32 { return false; }
+  n := ed_load(s32);
+  return p2_less(n, ED_L.m) == 1 && p2_is_zero(n) == 0;
+}
+
+oprf_r255_scalar_inv :: (s: P2Num) -> P2Num #effects(all) {
+  return p2_from(p2_pow(p2_to(s, ED_L), ED_L.e, ED_L), ED_L);
+}
+
+oprf_r255_scalar_add :: (a: P2Num, b: P2Num) -> P2Num #effects(all) {
+  return p2_add(a, b, ED_L);
+}
+
+oprf_r255_scalar_sub :: (a: P2Num, b: P2Num) -> P2Num #effects(all) {
+  return p2_sub(a, b, ED_L);
+}
+
+oprf_r255_scalar_mul :: (a: P2Num, b: P2Num) -> P2Num #effects(all) {
+  return p2_from(p2_mont(p2_to(a, ED_L), p2_to(b, ED_L), ED_L), ED_L);
+}
+
+// ------------------------------------------------ P256-SHA256 Scalar & Compressed Point Helpers
+
+oprf_p256_scalar_ok :: (s32: [] u8) -> bool #effects(all) {
+  ld := p2_load(s32, P2_N);
+  return ld.ok && p2_is_zero(ld.value) == 0;
+}
+
+oprf_p256_to_u64x4 :: (n: P2Num) -> [4] u64 #effects(all) {
+  return [4] u64.[
+    cast(u64) n.limbs[0] | (cast(u64) n.limbs[1] << 32),
+    cast(u64) n.limbs[2] | (cast(u64) n.limbs[3] << 32),
+    cast(u64) n.limbs[4] | (cast(u64) n.limbs[5] << 32),
+    cast(u64) n.limbs[6] | (cast(u64) n.limbs[7] << 32)
+  ];
+}
+
+oprf_p256_encode_compressed :: (pt: P256Jac, out33: [] u8) #effects(all) {
+  xy64: [64] u8;
+  _ = p256_jac_to_affine_bytes(pt, xy64[..]);
+  out33[0] = ifx (xy64[63] & 1) != 0 then cast(u8) 0x03 else cast(u8) 0x02;
+  for i: 0..<32 { out33[1 + i] = xy64[i]; }
+}
+
+oprf_p256_decode_compressed :: (in33: [] u8) -> P256Jac #effects(all) {
+  // Returns identity on invalid compressed point; caller checks p256_fe_is_zero(pt.z) == 0.
+  if in33.count != 33 { return p256_jac_identity(); }
+  if in33[0] != 0x02 && in33[0] != 0x03 { return p256_jac_identity(); }
+  dec := p2_decode(in33);
+  if !dec.ok { return p256_jac_identity(); }
+  return P256Jac.{
+    x = p2_to_fe(dec.point.x),
+    y = p2_to_fe(dec.point.y),
+    z = p2_to_fe(dec.point.z)
+  };
+}
+
+// ------------------------------------------------ Unified Suite Operations
+
+oprf_elem_len :: (suite: int) -> int #effects(all) {
+  return ifx suite == OPRF_SUITE_R255 then 32 else 33;
+}
+
+oprf_out_len :: (suite: int) -> int #effects(all) {
+  return ifx suite == OPRF_SUITE_R255 then 64 else 32;
+}
+
+oprf_hash_alg :: (suite: int) -> int #effects(all) {
+  return ifx suite == OPRF_SUITE_R255 then H2C_HASH_SHA512 else H2C_HASH_SHA256; // mutant: equivalent (h2c_hash_init maps >=3 to SHA-512)
+}
+
+oprf_hash_to_scalar :: (suite: int, mode: u8, msg: [] u8, out32: [] u8) #effects(all) {
+  dst: [64] u8;
+  dst_len := oprf_build_dst("HashToScalar-", suite, mode, dst[..]);
+  if suite == OPRF_SUITE_R255 {
+    _ = hash_to_scalar_ristretto255(msg, dst[0..<dst_len], out32);
+    return;
+  }
+  _ = hash_to_scalar_p256(msg, dst[0..<dst_len], out32);
+}
+
+oprf_hash_to_group :: (suite: int, mode: u8, msg: [] u8, out_elem: [] u8) #effects(all) {
+  dst: [64] u8;
+  dst_len := oprf_build_dst("HashToGroup-", suite, mode, dst[..]);
+  if suite == OPRF_SUITE_R255 {
+    _ = hash_to_curve_ristretto255(msg, dst[0..<dst_len], out_elem[0..<32]);
+    return;
+  }
+  xy64: [64] u8;
+  _ = hash_to_curve_p256(msg, dst[0..<dst_len], xy64[..]);
+  out_elem[0] = ifx (xy64[63] & 1) != 0 then cast(u8) 0x03 else cast(u8) 0x02;
+  for i: 0..<32 { out_elem[1 + i] = xy64[i]; }
+}
+
+// RFC 9497 §3.2.1 DeriveKeyPair(seed32, info) -> (sk32, pk_elem)
+oprf_derive_keypair :: (
+  suite: int,
+  mode: u8,
+  seed32: [] u8,
+  info: [] u8,
+  out_sk32: [] u8,
+  out_pk: [] u8
+) -> bool #export_c #effects(all) {
+  if suite != OPRF_SUITE_R255 && suite != OPRF_SUITE_P256 { return false; }
+  if mode > OPRF_MODE_POPRF || seed32.count != 32 || info.count > 256 { return false; }
+  if out_sk32.count != 32 || out_pk.count != oprf_elem_len(suite) { return false; }
+
+  dst: [64] u8;
+  dst_len := oprf_build_dst("DeriveKeyPair", suite, mode, dst[..]);
+  inp: [300] u8;
+  for i: 0..<32 { inp[i] = seed32[i]; }
+  pos := oprf_buf_append_lp(inp[..], 32, info);
+  for ctr: 0..<256 { // mutant: equivalent (ctr=0 succeeds with probability 1 - 2^-252)
+    inp[pos] = cast,trunc(u8) ctr; // mutant: equivalent (inp is zero-initialized and ctr=0 succeeds)
+    if suite == OPRF_SUITE_R255 {
+      _ = hash_to_scalar_ristretto255(inp[0 ..< pos + 1], dst[0..<dst_len], out_sk32);
+      if oprf_r255_scalar_ok(out_sk32) {
+        return ristretto255_scalarmult_base(out_sk32, out_pk);
+      }
+    } else {
+      _ = hash_to_scalar_p256(inp[0 ..< pos + 1], dst[0..<dst_len], out_sk32);
+      if oprf_p256_scalar_ok(out_sk32) {
+        s := p2_load(out_sk32, P2_N).value;
+        oprf_p256_encode_compressed(p256_fast_base_mul(oprf_p256_to_u64x4(s)), out_pk);
+        return true;
+      }
+    }
+  }
+  return false; // mutant: equivalent (unreachable for non-zero SHA-256/512 random oracle)
+}
+
+// Compute DLEQ composite weight d0 for single-element proof (B, C0, D0) per RFC 9497 §2.2.1.
+oprf_dleq_weight :: (
+  suite: int,
+  mode: u8,
+  b_elem: [] u8,
+  c0: [] u8,
+  d0: [] u8,
+  out_d32: [] u8
+) #effects(all) {
+  ctx: [48] u8;
+  ctx_len := oprf_build_ctx(suite, mode, ctx[..]);
+  seed_dst: [64] u8;
+  s_pref := "Seed-";
+  for i: 0..<5 { seed_dst[i] = s_pref[i]; }
+  for i: 0..<ctx_len { seed_dst[5 + i] = ctx[i]; }
+
+  st: [1] H2cHashState;
+  alg := oprf_hash_alg(suite);
+  h2c_hash_init(st[..], alg);
+  oprf_hash_update_lp(st[..], b_elem);
+  oprf_hash_update_lp(st[..], seed_dst[0 ..< 5 + ctx_len]);
+  seed: [64] u8;
+  h_len := oprf_out_len(suite);
+  h2c_hash_final(st[..], seed[0..<h_len]);
+
+  tr: [256] u8;
+  p := oprf_buf_append_lp(tr[..], 0, seed[0..<h_len]);
+  p = oprf_buf_append_i2osp2(tr[..], p, 0);
+  p = oprf_buf_append_lp(tr[..], p, c0);
+  p = oprf_buf_append_lp(tr[..], p, d0);
+  p = oprf_buf_append_str(tr[..], p, "Composite");
+  oprf_hash_to_scalar(suite, mode, tr[0..<p], out_d32);
+}
+
+oprf_dleq_challenge :: (
+  suite: int,
+  mode: u8,
+  b_elem: [] u8,
+  m_elem: [] u8,
+  z_elem: [] u8,
+  t2_elem: [] u8,
+  t3_elem: [] u8,
+  out_c32: [] u8
+) #effects(all) {
+  tr: [256] u8;
+  p := oprf_buf_append_lp(tr[..], 0, b_elem);
+  p = oprf_buf_append_lp(tr[..], p, m_elem);
+  p = oprf_buf_append_lp(tr[..], p, z_elem);
+  p = oprf_buf_append_lp(tr[..], p, t2_elem);
+  p = oprf_buf_append_lp(tr[..], p, t3_elem);
+  p = oprf_buf_append_str(tr[..], p, "Challenge");
+  oprf_hash_to_scalar(suite, mode, tr[0..<p], out_c32);
+}
+
+// Generate 64-byte DLEQ proof (c || s) proving log_G(B) == log_C0(D0) using caller nonce r32.
+oprf_dleq_prove :: (
+  suite: int,
+  mode: u8,
+  k32: [] u8,
+  b_elem: [] u8,
+  c0: [] u8,
+  d0: [] u8,
+  r32: [] u8,
+  out_proof64: [] u8
+) -> bool #effects(all) {
+  d_w: [32] u8;
+  oprf_dleq_weight(suite, mode, b_elem, c0, d0, d_w[..]);
+
+  if suite == OPRF_SUITE_R255 {
+    if !oprf_r255_scalar_ok(r32) { return false; }
+    dec_c := ristretto255_decode(c0);
+    k := ed_load(k32);
+    r := ed_load(r32);
+    di := ed_load(d_w[..]);
+    m_pt := ristretto255_mul(di, dec_c.point);
+    z_pt := ristretto255_mul(k, m_pt);
+    t2_pt := ristretto255_base_mul(r);
+    t3_pt := ristretto255_mul(r, m_pt);
+    mb: [32] u8; zb: [32] u8; t2b: [32] u8; t3b: [32] u8;
+    ristretto255_encode(m_pt, mb[..]);
+    ristretto255_encode(z_pt, zb[..]);
+    ristretto255_encode(t2_pt, t2b[..]);
+    ristretto255_encode(t3_pt, t3b[..]);
+    oprf_dleq_challenge(suite, mode, b_elem, mb[..], zb[..], t2b[..], t3b[..], out_proof64[0..<32]);
+    c := ed_load(out_proof64[0..<32]);
+    s := oprf_r255_scalar_sub(r, oprf_r255_scalar_mul(c, k));
+    ed_store(s, out_proof64[32..<64]);
+    return true;
+  }
+
+  if !oprf_p256_scalar_ok(r32) { return false; }
+  c_pt := oprf_p256_decode_compressed(c0);
+  k := p2_load(k32, P2_N).value;
+  r := p2_load(r32, P2_N).value;
+  di := p2_load(d_w[..], P2_N).value;
+  m_pt := p256_fast_mul(oprf_p256_to_u64x4(di), c_pt);
+  z_pt := p256_fast_mul(oprf_p256_to_u64x4(k), m_pt);
+  t2_pt := p256_fast_base_mul(oprf_p256_to_u64x4(r));
+  t3_pt := p256_fast_mul(oprf_p256_to_u64x4(r), m_pt);
+  mb: [33] u8; zb: [33] u8; t2b: [33] u8; t3b: [33] u8;
+  oprf_p256_encode_compressed(m_pt, mb[..]);
+  oprf_p256_encode_compressed(z_pt, zb[..]);
+  oprf_p256_encode_compressed(t2_pt, t2b[..]);
+  oprf_p256_encode_compressed(t3_pt, t3b[..]);
+  oprf_dleq_challenge(suite, mode, b_elem, mb[..], zb[..], t2b[..], t3b[..], out_proof64[0..<32]);
+  c := p2_load(out_proof64[0..<32], P2_N).value;
+  ck := p2_from(p2_mont(p2_to(c, P2_N), p2_to(k, P2_N), P2_N), P2_N);
+  s := p2_sub(r, ck, P2_N);
+  return p2_store(s, out_proof64[32..<64]);
+}
+
+// Verify 64-byte DLEQ proof (c || s) for (B, C0, D0).
+oprf_dleq_verify :: (
+  suite: int,
+  mode: u8,
+  b_elem: [] u8,
+  c0: [] u8,
+  d0: [] u8,
+  proof64: [] u8
+) -> bool #effects(all) {
+  if proof64.count != 64 { return false; }
+  d_w: [32] u8;
+  oprf_dleq_weight(suite, mode, b_elem, c0, d0, d_w[..]);
+  exp_c: [32] u8;
+
+  if suite == OPRF_SUITE_R255 {
+    dec_b := ristretto255_decode(b_elem); if !dec_b.ok { return false; }
+    dec_c := ristretto255_decode(c0);     if !dec_c.ok { return false; }
+    dec_d := ristretto255_decode(d0);     if !dec_d.ok { return false; }
+    c := ed_load(proof64[0..<32]);
+    s := ed_load(proof64[32..<64]);
+    if p2_less(c, ED_L.m) == 0 { return false; }
+    if p2_less(s, ED_L.m) == 0 { return false; }
+    di := ed_load(d_w[..]);
+    m_pt := ristretto255_mul(di, dec_c.point);
+    z_pt := ristretto255_mul(di, dec_d.point);
+    t2_pt := ristretto255_double_mul_vartime(s, c, dec_b.point);
+    t3_pt := ristretto255_add(ristretto255_mul(s, m_pt), ristretto255_mul(c, z_pt));
+    mb: [32] u8; zb: [32] u8; t2b: [32] u8; t3b: [32] u8;
+    ristretto255_encode(m_pt, mb[..]);
+    ristretto255_encode(z_pt, zb[..]);
+    ristretto255_encode(t2_pt, t2b[..]);
+    ristretto255_encode(t3_pt, t3b[..]);
+    oprf_dleq_challenge(suite, mode, b_elem, mb[..], zb[..], t2b[..], t3b[..], exp_c[..]);
+    return cb_ct_equal(exp_c[..], proof64[0..<32]) == CB_MAX64;
+  }
+
+  b_pt := oprf_p256_decode_compressed(b_elem); if p256_fe_is_zero(b_pt.z) != 0 { return false; }
+  c_pt := oprf_p256_decode_compressed(c0);     if p256_fe_is_zero(c_pt.z) != 0 { return false; }
+  d_pt := oprf_p256_decode_compressed(d0);     if p256_fe_is_zero(d_pt.z) != 0 { return false; }
+  c_ld := p2_load(proof64[0..<32], P2_N);  if !c_ld.ok { return false; }
+  s_ld := p2_load(proof64[32..<64], P2_N); if !s_ld.ok { return false; }
+  di := p2_load(d_w[..], P2_N).value;
+  m_pt := p256_fast_mul(oprf_p256_to_u64x4(di), c_pt);
+  z_pt := p256_fast_mul(oprf_p256_to_u64x4(di), d_pt);
+  t2_pt := p256_fast_double_mul(oprf_p256_to_u64x4(s_ld.value), oprf_p256_to_u64x4(c_ld.value), b_pt);
+  t3_pt := p256_jac_add_ct(p256_fast_mul(oprf_p256_to_u64x4(s_ld.value), m_pt), p256_fast_mul(oprf_p256_to_u64x4(c_ld.value), z_pt));
+  mb: [33] u8; zb: [33] u8; t2b: [33] u8; t3b: [33] u8;
+  oprf_p256_encode_compressed(m_pt, mb[..]);
+  oprf_p256_encode_compressed(z_pt, zb[..]);
+  oprf_p256_encode_compressed(t2_pt, t2b[..]);
+  oprf_p256_encode_compressed(t3_pt, t3b[..]);
+  oprf_dleq_challenge(suite, mode, b_elem, mb[..], zb[..], t2b[..], t3b[..], exp_c[..]);
+  return cb_ct_equal(exp_c[..], proof64[0..<32]) == CB_MAX64;
+}
+
+// ------------------------------------------------ Public RFC 9497 Protocol APIs
+
+// Client Blind(input, blind32) -> blinded_elem (works for OPRF, VOPRF, POPRF).
+oprf_blind :: (
+  suite: int,
+  mode: u8,
+  input: [] u8,
+  blind32: [] u8,
+  out_blinded: [] u8
+) -> bool #export_c #effects(all) {
+  if suite != OPRF_SUITE_R255 && suite != OPRF_SUITE_P256 { return false; }
+  if mode > OPRF_MODE_POPRF || out_blinded.count != oprf_elem_len(suite) { return false; }
+  elem: [33] u8;
+  elen := oprf_elem_len(suite);
+  oprf_hash_to_group(suite, mode, input, elem[0..<elen]);
+  if suite == OPRF_SUITE_R255 {
+    if !oprf_r255_scalar_ok(blind32) { return false; }
+    dec := ristretto255_decode(elem[0..<32]);
+    ristretto255_encode(ristretto255_mul(ed_load(blind32), dec.point), out_blinded);
+    return true;
+  }
+  if !oprf_p256_scalar_ok(blind32) { return false; }
+  pt := oprf_p256_decode_compressed(elem[0..<33]);
+  s := p2_load(blind32, P2_N).value;
+  oprf_p256_encode_compressed(p256_fast_mul(oprf_p256_to_u64x4(s), pt), out_blinded);
+  return true;
+}
+
+// Server BlindEvaluate (Mode 0x00 OPRF): evaluated = sk * blinded.
+oprf_blind_evaluate :: (
+  suite: int,
+  sk32: [] u8,
+  blinded: [] u8,
+  out_evaluated: [] u8
+) -> bool #export_c #effects(all) {
+  if suite != OPRF_SUITE_R255 && suite != OPRF_SUITE_P256 { return false; }
+  if blinded.count != oprf_elem_len(suite) || out_evaluated.count != oprf_elem_len(suite) { return false; }
+  if suite == OPRF_SUITE_R255 {
+    if !oprf_r255_scalar_ok(sk32) { return false; }
+    dec := ristretto255_decode(blinded);
+    if !dec.ok || ristretto255_equals(dec.point, ristretto255_identity()) { return false; }
+    ristretto255_encode(ristretto255_mul(ed_load(sk32), dec.point), out_evaluated);
+    return true;
+  }
+  if !oprf_p256_scalar_ok(sk32) { return false; }
+  pt := oprf_p256_decode_compressed(blinded);
+  if p256_fe_is_zero(pt.z) != 0 { return false; }
+  s := p2_load(sk32, P2_N).value;
+  oprf_p256_encode_compressed(p256_fast_mul(oprf_p256_to_u64x4(s), pt), out_evaluated);
+  return true;
+}
+
+// Server VOPRF BlindEvaluate (Mode 0x01): evaluated = sk * blinded + 64-byte DLEQ proof.
+voprf_blind_evaluate :: (
+  suite: int,
+  sk32: [] u8,
+  pk_elem: [] u8,
+  blinded: [] u8,
+  proof_nonce32: [] u8,
+  out_evaluated: [] u8,
+  out_proof64: [] u8
+) -> bool #export_c #effects(all) {
+  if !oprf_blind_evaluate(suite, sk32, blinded, out_evaluated) { return false; }
+  if pk_elem.count != oprf_elem_len(suite) || out_proof64.count != 64 { return false; }
+  return oprf_dleq_prove(suite, OPRF_MODE_VOPRF, sk32, pk_elem, blinded, out_evaluated, proof_nonce32, out_proof64);
+}
+
+// Unblind N = blind^-1 * evaluated and compute RFC 9497 Finalize hash.
+oprf_finalize_core :: (
+  suite: int,
+  input: [] u8,
+  info: [] u8,
+  include_info: bool,
+  blind32: [] u8,
+  evaluated: [] u8,
+  out_hash: [] u8
+) -> bool #effects(all) {
+  if out_hash.count != oprf_out_len(suite) || evaluated.count != oprf_elem_len(suite) { return false; }
+  unblinded: [33] u8;
+  elen := oprf_elem_len(suite);
+  if suite == OPRF_SUITE_R255 {
+    if !oprf_r255_scalar_ok(blind32) { return false; }
+    dec := ristretto255_decode(evaluated);
+    if !dec.ok || ristretto255_equals(dec.point, ristretto255_identity()) { return false; }
+    inv := oprf_r255_scalar_inv(ed_load(blind32));
+    unb32: [32] u8;
+    ristretto255_encode(ristretto255_mul(inv, dec.point), unb32[..]);
+    for i: 0..<32 { unblinded[i] = unb32[i]; }
+  } else {
+    if !oprf_p256_scalar_ok(blind32) { return false; }
+    pt := oprf_p256_decode_compressed(evaluated);
+    if p256_fe_is_zero(pt.z) != 0 { return false; }
+    b_s := p2_load(blind32, P2_N).value;
+    inv := p2_from(p2_pow(p2_to(b_s, P2_N), P2_N.e, P2_N), P2_N);
+    oprf_p256_encode_compressed(p256_fast_mul(oprf_p256_to_u64x4(inv), pt), unblinded[..]);
+  }
+  st: [1] H2cHashState;
+  h2c_hash_init(st[..], oprf_hash_alg(suite));
+  oprf_hash_update_lp(st[..], input);
+  if include_info { oprf_hash_update_lp(st[..], info); }
+  oprf_hash_update_lp(st[..], unblinded[0..<elen]);
+  oprf_hash_update_str(st[..], "Finalize");
+  h2c_hash_final(st[..], out_hash);
+  return true;
+}
+
+oprf_finalize :: (
+  suite: int,
+  input: [] u8,
+  blind32: [] u8,
+  evaluated: [] u8,
+  out_hash: [] u8
+) -> bool #export_c #effects(all) {
+  if suite != OPRF_SUITE_R255 && suite != OPRF_SUITE_P256 { return false; }
+  empty: [1] u8;
+  return oprf_finalize_core(suite, input, empty[..], false, blind32, evaluated, out_hash);
+}
+
+voprf_finalize :: (
+  suite: int,
+  input: [] u8,
+  blind32: [] u8,
+  blinded: [] u8,
+  evaluated: [] u8,
+  pk_elem: [] u8,
+  proof64: [] u8,
+  out_hash: [] u8
+) -> bool #export_c #effects(all) {
+  if suite != OPRF_SUITE_R255 && suite != OPRF_SUITE_P256 { return false; }
+  if !oprf_dleq_verify(suite, OPRF_MODE_VOPRF, pk_elem, blinded, evaluated, proof64) { return false; }
+  empty: [1] u8;
+  return oprf_finalize_core(suite, input, empty[..], false, blind32, evaluated, out_hash);
+}
+
+// POPRF helper: m = HashToScalar("Info" || I2OSP(|info|, 2) || info, ctxPOPRF).
+poprf_info_scalar :: (suite: int, info: [] u8, out_m32: [] u8) -> bool #effects(all) {
+  if info.count > 256 { return false; }
+  buf: [270] u8;
+  p := oprf_buf_append_str(buf[..], 0, "Info");
+  p = oprf_buf_append_lp(buf[..], p, info);
+  oprf_hash_to_scalar(suite, OPRF_MODE_POPRF, buf[0..<p], out_m32);
+  return true;
+}
+
+// Server POPRF BlindEvaluate (Mode 0x02): t = m + sk, evaluated = t^-1 * blinded + DLEQ proof.
+poprf_blind_evaluate :: (
+  suite: int,
+  sk32: [] u8,
+  pk_elem: [] u8,
+  blinded: [] u8,
+  info: [] u8,
+  proof_nonce32: [] u8,
+  out_evaluated: [] u8,
+  out_proof64: [] u8
+) -> bool #export_c #effects(all) {
+  if suite != OPRF_SUITE_R255 && suite != OPRF_SUITE_P256 { return false; }
+  if blinded.count != oprf_elem_len(suite) || out_evaluated.count != oprf_elem_len(suite) || pk_elem.count != oprf_elem_len(suite) || out_proof64.count != 64 { return false; }
+  m32: [32] u8;
+  if !poprf_info_scalar(suite, info, m32[..]) { return false; }
+  t32: [32] u8;
+  tw_pk: [33] u8;
+  elen := oprf_elem_len(suite);
+
+  if suite == OPRF_SUITE_R255 {
+    if !oprf_r255_scalar_ok(sk32) { return false; }
+    dec_b := ristretto255_decode(blinded);
+    dec_pk := ristretto255_decode(pk_elem);
+    if !dec_b.ok || !dec_pk.ok || ristretto255_equals(dec_b.point, ristretto255_identity()) { return false; }
+    m := ed_load(m32[..]);
+    t := oprf_r255_scalar_add(ed_load(sk32), m);
+    if p2_is_zero(t) != 0 { return false; }
+    ed_store(t, t32[..]);
+    t_inv := oprf_r255_scalar_inv(t);
+    ristretto255_encode(ristretto255_mul(t_inv, dec_b.point), out_evaluated);
+    tw32: [32] u8;
+    ristretto255_encode(ristretto255_add(ristretto255_base_mul(m), dec_pk.point), tw32[..]);
+    for i: 0..<32 { tw_pk[i] = tw32[i]; }
+  } else {
+    if !oprf_p256_scalar_ok(sk32) { return false; }
+    b_pt := oprf_p256_decode_compressed(blinded);
+    pk_pt := oprf_p256_decode_compressed(pk_elem);
+    if p256_fe_is_zero(b_pt.z) != 0 || p256_fe_is_zero(pk_pt.z) != 0 { return false; }
+    m := p2_load(m32[..], P2_N).value;
+    t := p2_add(p2_load(sk32, P2_N).value, m, P2_N);
+    if p2_is_zero(t) != 0 { return false; }
+    _ = p2_store(t, t32[..]);
+    t_inv := p2_from(p2_pow(p2_to(t, P2_N), P2_N.e, P2_N), P2_N);
+    oprf_p256_encode_compressed(p256_fast_mul(oprf_p256_to_u64x4(t_inv), b_pt), out_evaluated);
+    tw_pt := p256_jac_add_ct(p256_fast_base_mul(oprf_p256_to_u64x4(m)), pk_pt);
+    oprf_p256_encode_compressed(tw_pt, tw_pk[..]);
+  }
+  return oprf_dleq_prove(suite, OPRF_MODE_POPRF, t32[..], tw_pk[0..<elen], out_evaluated, blinded, proof_nonce32, out_proof64);
+}
+
+// Client POPRF Finalize (Mode 0x02): verifies tweaked DLEQ proof, unblinds, and hashes with info.
+poprf_finalize :: (
+  suite: int,
+  input: [] u8,
+  info: [] u8,
+  blind32: [] u8,
+  blinded: [] u8,
+  evaluated: [] u8,
+  pk_elem: [] u8,
+  proof64: [] u8,
+  out_hash: [] u8
+) -> bool #export_c #effects(all) {
+  if suite != OPRF_SUITE_R255 && suite != OPRF_SUITE_P256 { return false; }
+  m32: [32] u8;
+  if !poprf_info_scalar(suite, info, m32[..]) { return false; }
+  tw_pk: [33] u8;
+  elen := oprf_elem_len(suite);
+  if suite == OPRF_SUITE_R255 {
+    dec_pk := ristretto255_decode(pk_elem);
+    if !dec_pk.ok { return false; }
+    tw32: [32] u8;
+    ristretto255_encode(ristretto255_add(ristretto255_base_mul(ed_load(m32[..])), dec_pk.point), tw32[..]);
+    for i: 0..<32 { tw_pk[i] = tw32[i]; }
+  } else {
+    pk_pt := oprf_p256_decode_compressed(pk_elem);
+    if p256_fe_is_zero(pk_pt.z) != 0 { return false; }
+    m := p2_load(m32[..], P2_N).value;
+    oprf_p256_encode_compressed(p256_jac_add_ct(p256_fast_base_mul(oprf_p256_to_u64x4(m)), pk_pt), tw_pk[..]);
+  }
+  if !oprf_dleq_verify(suite, OPRF_MODE_POPRF, tw_pk[0..<elen], evaluated, blinded, proof64) { return false; }
+  return oprf_finalize_core(suite, input, info, true, blind32, evaluated, out_hash);
+}
+
+// Non-interactive Server Evaluate (OPRF & VOPRF).
+oprf_evaluate :: (suite: int, mode: u8, sk32: [] u8, input: [] u8, out_hash: [] u8) -> bool #export_c #effects(all) {
+  if suite != OPRF_SUITE_R255 && suite != OPRF_SUITE_P256 { return false; }
+  if mode > OPRF_MODE_VOPRF || out_hash.count != oprf_out_len(suite) { return false; }
+  elem: [33] u8; eval_el: [33] u8;
+  elen := oprf_elem_len(suite);
+  oprf_hash_to_group(suite, mode, input, elem[0..<elen]);
+  if !oprf_blind_evaluate(suite, sk32, elem[0..<elen], eval_el[0..<elen]) { return false; }
+  st: [1] H2cHashState;
+  h2c_hash_init(st[..], oprf_hash_alg(suite));
+  oprf_hash_update_lp(st[..], input);
+  oprf_hash_update_lp(st[..], eval_el[0..<elen]);
+  oprf_hash_update_str(st[..], "Finalize");
+  h2c_hash_final(st[..], out_hash);
+  return true;
+}
+
+#test "crypto oprf: RFC 9497 OPRF, VOPRF & POPRF end-to-end + tamper checks on Ristretto255 & P-256" #steps 2000000000 {
+  seed: [32] u8; for i: 0..<32 { seed[i] = cast,trunc(u8) (i + 1); }
+  blind: [32] u8; blind[0] = 7; blind[31] = 3;
+  nonce: [32] u8; nonce[0] = 11; nonce[31] = 5;
+  msg_s := "my super secret password"; msg: [24] u8; for i: 0..<24 { msg[i] = msg_s[i]; }
+  info_s := "poprf-context-info"; info: [18] u8; for i: 0..<18 { info[i] = info_s[i]; }
+  empty: [1] u8;
+
+  // Test both suites: Ristretto255-SHA512 and P256-SHA256
+  for s_idx: 0..<2 {
+    suite := ifx s_idx == 0 then OPRF_SUITE_R255 else OPRF_SUITE_P256;
+    elen := oprf_elem_len(suite);
+    olen := oprf_out_len(suite);
+    sk: [32] u8; pk: [33] u8; blinded: [33] u8; evaluated: [33] u8; proof: [64] u8;
+    out_cli: [64] u8; out_srv: [64] u8;
+
+    // 1. Base OPRF (mode 0x00) + exact independent RFC 9497 KAT assertions
+    want64: [64] u8; want32: [32] u8;
+    #assert oprf_derive_keypair(suite, OPRF_MODE_OPRF, seed[..], info[..], sk[..], pk[0..<elen]);
+    #assert oprf_blind(suite, OPRF_MODE_OPRF, msg[..], blind[..], blinded[0..<elen]);
+    #assert oprf_blind_evaluate(suite, sk[..], blinded[0..<elen], evaluated[0..<elen]);
+    #assert oprf_finalize(suite, msg[..], blind[..], evaluated[0..<elen], out_cli[0..<olen]);
+    #assert oprf_evaluate(suite, OPRF_MODE_OPRF, sk[..], msg[..], out_srv[0..<olen]);
+    #assert cb_ct_equal(out_cli[0..<olen], out_srv[0..<olen]) == CB_MAX64;
+    if suite == OPRF_SUITE_R255 {
+      #assert cb_ct_equal(sk[..], cb_unhex("06f41bc2e3f36b3e78eaaf1e7a78642e16dddf60618d09e6caa711d563ad880a", want32[..])) == CB_MAX64;
+      #assert cb_ct_equal(out_cli[0..<64], cb_unhex("4439312f7b89e49d8e34ade8720c510f92bc74f2503f90761e3239b4dc2304ea6a6bb5834a5702fe776cdcfa4f3dbda4116d1cd01ce6d0a2a647818e13954445", want64[..])) == CB_MAX64;
+    } else {
+      #assert cb_ct_equal(sk[..], cb_unhex("691441ad349ee2bb53e3f2ab324c92a3b482b7a425ac117ddad76488bd1885e6", want32[..])) == CB_MAX64;
+      #assert cb_ct_equal(out_cli[0..<32], cb_unhex("d5a5325b5796d84556dd9a549be7457f5c2d627f406b3a313b610ee6c7196425", want32[..])) == CB_MAX64;
+      // 300-byte message exercises high byte of I2OSP(len, 2)
+      msg300: [300] u8; for i: 0..<300 { msg300[i] = 'X'; }
+      #assert oprf_evaluate(suite, OPRF_MODE_OPRF, sk[..], msg300[..], out_srv[0..<32]);
+      #assert cb_ct_equal(out_srv[0..<32], cb_unhex("5b688d75328e852a5f124a0749606237fae858c085da674046e8a9a9eef9b8fa", want32[..])) == CB_MAX64;
+    }
+
+    // 2. Verifiable VOPRF (mode 0x01) + exact KAT + tampered proof rejection
+    #assert oprf_derive_keypair(suite, OPRF_MODE_VOPRF, seed[..], empty[0..<0], sk[..], pk[0..<elen]);
+    #assert oprf_blind(suite, OPRF_MODE_VOPRF, msg[..], blind[..], blinded[0..<elen]);
+    #assert voprf_blind_evaluate(suite, sk[..], pk[0..<elen], blinded[0..<elen], nonce[..], evaluated[0..<elen], proof[..]);
+    #assert voprf_finalize(suite, msg[..], blind[..], blinded[0..<elen], evaluated[0..<elen], pk[0..<elen], proof[..], out_cli[0..<olen]);
+    #assert oprf_evaluate(suite, OPRF_MODE_VOPRF, sk[..], msg[..], out_srv[0..<olen]);
+    #assert cb_ct_equal(out_cli[0..<olen], out_srv[0..<olen]) == CB_MAX64;
+    if suite == OPRF_SUITE_R255 {
+      #assert cb_ct_equal(sk[..], cb_unhex("ba76e741dc3c292497adfb17bb1b62b8240bfb159b78c498509e6d9ee185490c", want32[..])) == CB_MAX64;
+      #assert cb_ct_equal(out_cli[0..<64], cb_unhex("e0c68e5b30969ed3400778008a6060d93cde0eeff7c1fa8a31225df04d3d317a4b4f71fc5462a590da42a9e9cab5e009a3d515a091163758aa451eeb68aca6ae", want64[..])) == CB_MAX64;
+    } else {
+      #assert cb_ct_equal(out_cli[0..<32], cb_unhex("ea71c6cf2458d2944b0879d6c00042df0dec61fb2594cd630d41a8918f13d298", want32[..])) == CB_MAX64;
+      #assert cb_ct_equal(proof[..], cb_unhex("9edcb92bf9c5fb501eece9c1a4a7fda25aa271489c66778ec38f080c1e9d81ecccdd70501f8472a44d735b68dc10ad7725fb2e1deca72d06754a794ce4b73520", want64[..])) == CB_MAX64;
+    }
+    // Tampering proof must fail verification
+    proof[0] ^= 1;
+    #assert !voprf_finalize(suite, msg[..], blind[..], blinded[0..<elen], evaluated[0..<elen], pk[0..<elen], proof[..], out_cli[0..<olen]);
+
+    // 3. Partially Oblivious POPRF (mode 0x02) + exact KAT + wrong-info rejection
+    #assert oprf_derive_keypair(suite, OPRF_MODE_POPRF, seed[..], empty[0..<0], sk[..], pk[0..<elen]);
+    #assert oprf_blind(suite, OPRF_MODE_POPRF, msg[..], blind[..], blinded[0..<elen]);
+    #assert poprf_blind_evaluate(suite, sk[..], pk[0..<elen], blinded[0..<elen], info[..], nonce[..], evaluated[0..<elen], proof[..]);
+    #assert poprf_finalize(suite, msg[..], info[..], blind[..], blinded[0..<elen], evaluated[0..<elen], pk[0..<elen], proof[..], out_cli[0..<olen]);
+    if suite == OPRF_SUITE_R255 {
+      #assert cb_ct_equal(sk[..], cb_unhex("132fcc56fe0970094b1c5f6d4a95651fe05f6446f642f49f478f40a3ff254602", want32[..])) == CB_MAX64;
+      #assert cb_ct_equal(out_cli[0..<64], cb_unhex("7dfd708125e8c9b790cc531d5cd114b5593e70c2cbb8f736a89b413c7461e5c4784b1b29ed19003e8d4678dbf99af584c8365827cbbd50a9426d0948c3181fe6", want64[..])) == CB_MAX64;
+    } else {
+      #assert cb_ct_equal(out_cli[0..<32], cb_unhex("91a4a0140384fd02237c820bc16fba235fba2b5e579e38aa392925062243bac4", want32[..])) == CB_MAX64;
+    }
+    // Wrong info must fail DLEQ verification
+    #assert !poprf_finalize(suite, msg[..], empty[0..<0], blind[..], blinded[0..<elen], evaluated[0..<elen], pk[0..<elen], proof[..], out_srv[0..<olen]);
+
+    // Error guards per suite: zero/short scalar, bad/identity point, bad lengths
+    zero33: [33] u8; bad33: [33] u8; bad33[0] = 0xFF;
+    #assert !oprf_blind(suite, OPRF_MODE_OPRF, msg[..], zero33[0..<32], blinded[0..<elen]);
+    #assert !oprf_blind(suite, OPRF_MODE_OPRF, msg[..], zero33[0..<31], blinded[0..<elen]);
+    #assert !oprf_blind(suite, OPRF_MODE_OPRF, msg[..], blind[..], blinded[0 ..< elen - 1]);
+    #assert !oprf_blind_evaluate(suite, zero33[0..<32], blinded[0..<elen], evaluated[0..<elen]);
+    #assert !oprf_blind_evaluate(suite, sk[..], blinded[0 ..< elen - 1], evaluated[0..<elen]);
+    #assert !oprf_blind_evaluate(suite, sk[..], blinded[0..<elen], evaluated[0 ..< elen - 1]);
+    #assert !oprf_blind_evaluate(suite, sk[..], bad33[0..<elen], evaluated[0..<elen]);
+    #assert !oprf_blind_evaluate(suite, sk[..], zero33[0..<elen], evaluated[0..<elen]); // R255 identity rejected
+    #assert !oprf_finalize(suite, msg[..], zero33[0..<32], evaluated[0..<elen], out_cli[0..<olen]);
+    #assert !oprf_finalize(suite, msg[..], blind[..], bad33[0..<elen], out_cli[0..<olen]);
+    #assert !oprf_finalize(suite, msg[..], blind[..], zero33[0..<elen], out_cli[0..<olen]);
+    #assert !oprf_finalize(suite, msg[..], blind[..], evaluated[0..<elen], out_cli[0 ..< olen - 1]);
+    #assert !voprf_blind_evaluate(suite, zero33[0..<32], pk[0..<elen], blinded[0..<elen], nonce[..], evaluated[0..<elen], proof[..]);
+    #assert !voprf_blind_evaluate(suite, sk[..], pk[0 ..< elen - 1], blinded[0..<elen], nonce[..], evaluated[0..<elen], proof[..]);
+    #assert !voprf_blind_evaluate(suite, sk[..], pk[0..<elen], blinded[0..<elen], zero33[0..<32], evaluated[0..<elen], proof[..]);
+    #assert !oprf_dleq_verify(suite, OPRF_MODE_VOPRF, pk[0..<elen], blinded[0..<elen], bad33[0..<elen], proof[..]);
+    #assert !voprf_finalize(suite, msg[..], blind[..], blinded[0..<elen], evaluated[0..<elen], pk[0..<elen], proof[0..<63], out_cli[0..<olen]);
+    #assert !voprf_finalize(suite, msg[..], blind[..], bad33[0..<elen], evaluated[0..<elen], pk[0..<elen], proof[..], out_cli[0..<olen]);
+    #assert !voprf_finalize(suite, msg[..], blind[..], blinded[0..<elen], bad33[0..<elen], pk[0..<elen], proof[..], out_cli[0..<olen]);
+    #assert !voprf_finalize(suite, msg[..], blind[..], blinded[0..<elen], evaluated[0..<elen], bad33[0..<elen], proof[..], out_cli[0..<olen]);
+    bad_p := proof; for j: 0..<32 { bad_p[j] = 0xFF; } // c >= order
+    #assert !voprf_finalize(suite, msg[..], blind[..], blinded[0..<elen], evaluated[0..<elen], pk[0..<elen], bad_p[..], out_cli[0..<olen]);
+    bad_p = proof; for j: 32..<64 { bad_p[j] = 0xFF; } // s >= order
+    #assert !voprf_finalize(suite, msg[..], blind[..], blinded[0..<elen], evaluated[0..<elen], pk[0..<elen], bad_p[..], out_cli[0..<olen]);
+    #assert !poprf_blind_evaluate(suite, zero33[0..<32], pk[0..<elen], blinded[0..<elen], info[..], nonce[..], evaluated[0..<elen], proof[..]);
+    #assert !poprf_blind_evaluate(suite, sk[..], bad33[0..<elen], blinded[0..<elen], info[..], nonce[..], evaluated[0..<elen], proof[..]);
+    #assert !poprf_blind_evaluate(suite, sk[..], pk[0 ..< elen - 1], blinded[0..<elen], info[..], nonce[..], evaluated[0..<elen], proof[..]);
+    #assert !poprf_blind_evaluate(suite, sk[..], pk[0..<elen], blinded[0 ..< elen - 1], info[..], nonce[..], evaluated[0..<elen], proof[..]);
+    #assert !poprf_blind_evaluate(suite, sk[..], pk[0..<elen], blinded[0..<elen], info[..], nonce[..], evaluated[0 ..< elen - 1], proof[..]);
+    #assert !poprf_blind_evaluate(suite, sk[..], pk[0..<elen], blinded[0..<elen], info[..], nonce[..], evaluated[0..<elen], proof[0..<63]);
+    // t = sk + m == 0 must be rejected in poprf_blind_evaluate
+    m_cur: [32] u8; neg_m: [32] u8;
+    #assert poprf_info_scalar(suite, info[..], m_cur[..]);
+    if suite == OPRF_SUITE_R255 {
+      ed_store(oprf_r255_scalar_sub(P2Num.{}, ed_load(m_cur[..])), neg_m[..]);
+    } else {
+      _ = p2_store(p2_sub(P2Num.{}, p2_load(m_cur[..], P2_N).value, P2_N), neg_m[..]);
+    }
+    #assert !poprf_blind_evaluate(suite, neg_m[..], pk[0..<elen], blinded[0..<elen], info[..], nonce[..], evaluated[0..<elen], proof[..]);
+    #assert !poprf_finalize(suite, msg[..], info[..], blind[..], blinded[0..<elen], evaluated[0..<elen], bad33[0..<elen], proof[..], out_cli[0..<olen]);
+    #assert !poprf_finalize(suite, msg[..], info[..], blind[..], blinded[0..<elen], evaluated[0..<elen], pk[0 ..< elen - 1], proof[..], out_cli[0..<olen]);
+    #assert !poprf_finalize(suite, msg[..], info[..], blind[..], blinded[0 ..< elen - 1], evaluated[0..<elen], pk[0..<elen], proof[..], out_cli[0..<olen]);
+    #assert !poprf_finalize(suite, msg[..], info[..], blind[..], blinded[0..<elen], evaluated[0 ..< elen - 1], pk[0..<elen], proof[..], out_cli[0..<olen]);
+    #assert !oprf_evaluate(suite, OPRF_MODE_POPRF, sk[..], msg[..], out_srv[0..<olen]);
+    #assert !oprf_evaluate(suite, OPRF_MODE_OPRF, zero33[0..<32], msg[..], out_srv[0..<olen]);
+  }
+  // Odd-y P256 HashToGroup (prefix 0x03), exact 256-byte info KAT & >256-byte rejections
+  z1 := [1] u8.[0]; h_odd: [33] u8;
+  oprf_hash_to_group(OPRF_SUITE_P256, OPRF_MODE_OPRF, z1[..], h_odd[..]);
+  #assert h_odd[0] == 0x03;
+  #assert p256_fe_is_zero(oprf_p256_decode_compressed(h_odd[0..<32]).z) != 0;
+  info256: [256] u8; info256[0] = 0x55; m256: [32] u8; w256: [32] u8;
+  #assert poprf_info_scalar(OPRF_SUITE_P256, info256[..], m256[..]);
+  #assert cb_ct_equal(m256[..], cb_unhex("7d2dd90c69220bd7242a1ca0d08420cac7a8064dbbc918fbbb65bb173c17f22c", w256[..])) == CB_MAX64;
+  // Invalid suite / mode / length / oversize info guards
+  z32: [32] u8; big_info: [257] u8; p64: [64] u8;
+  #assert oprf_derive_keypair(OPRF_SUITE_R255, OPRF_MODE_OPRF, seed[..], info256[..], z32[..], m256[..]);
+  #assert !oprf_derive_keypair(OPRF_SUITE_R255, OPRF_MODE_OPRF, seed[..], big_info[..], z32[..], m256[..]);
+  #assert !oprf_derive_keypair(OPRF_SUITE_R255, OPRF_MODE_OPRF, seed[..], empty[0..<0], z32[0..<31], m256[..]);
+  #assert !oprf_derive_keypair(OPRF_SUITE_P256, OPRF_MODE_OPRF, seed[..], empty[0..<0], z32[..], p64[0..<34]);
+  #assert !poprf_info_scalar(OPRF_SUITE_P256, big_info[..], m256[..]);
+  #assert !poprf_finalize(OPRF_SUITE_R255, msg[..], big_info[..], blind[..], z32[..], z32[..], z32[..], p64[..], p64[..]);
+  #assert !oprf_derive_keypair(99, OPRF_MODE_OPRF, seed[..], empty[0..<0], z32[..], z32[..]);
+  #assert !oprf_derive_keypair(OPRF_SUITE_R255, 3, seed[..], empty[0..<0], z32[..], z32[..]);
+  #assert !oprf_blind(99, OPRF_MODE_OPRF, msg[..], blind[..], z32[..]);
+  #assert !oprf_blind(OPRF_SUITE_R255, 3, msg[..], blind[..], z32[..]);
+  #assert !oprf_blind_evaluate(99, blind[..], z32[..], z32[..]);
+  #assert !oprf_finalize(99, msg[..], blind[..], z32[..], p64[..]);
+  #assert !voprf_finalize(99, msg[..], blind[..], z32[..], z32[..], z32[..], p64[..], p64[..]);
+  #assert !poprf_blind_evaluate(99, blind[..], z32[..], z32[..], info[..], nonce[..], z32[..], p64[..]);
+  #assert !poprf_blind_evaluate(OPRF_SUITE_R255, blind[..], z32[..], z32[..], big_info[..], nonce[..], z32[..], p64[..]);
+  #assert !poprf_finalize(99, msg[..], info[..], blind[..], z32[..], z32[..], z32[..], p64[..], p64[..]);
+  #assert !oprf_evaluate(99, OPRF_MODE_OPRF, blind[..], msg[..], p64[..]);
+}

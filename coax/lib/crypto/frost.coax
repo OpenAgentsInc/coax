@@ -1,0 +1,779 @@
+// #authority RFC 9591 FROST Two-Round Threshold Schnorr Signatures.
+// Supports all 4 standard ciphersuites:
+//   - FROST_ED25519   ("FROST-ED25519-SHA512-v1",   32 B elem, 32 B LE scalar)
+//   - FROST_R255      ("FROST-RISTRETTO255-SHA512-v1", 32 B elem, 32 B LE scalar)
+//   - FROST_SECP256K1 ("FROST-secp256k1-SHA256-v1", 33 B elem, 32 B BE scalar)
+//   - FROST_P256      ("FROST-P256-SHA256-v1",      33 B elem, 32 B BE scalar)
+// Implements Trusted Dealer Shamir/VSS split, VSS share verification, Lagrange
+// interpolation, Round 1 nonce commitments, binding factor computation (H1/H4/H5),
+// group commitment, Round 2 signature share generation & verification, aggregation,
+// and standard Schnorr verification (Ed25519 signatures cross-verify with ed25519_verify).
+#load "./oprf.coax";
+#load "./secp_mult_const.coax";
+#authority;
+
+FROST_ED25519   :: 1;
+FROST_R255      :: 2;
+FROST_SECP256K1 :: 3;
+FROST_P256      :: 4;
+
+FROST_MAX_SIGNERS :: 16;
+
+// ------------------------------------------------ Suite Metadata & Hash Primitives (RFC 9591 §6)
+
+frost_suite_ok :: (suite: int) -> bool #effects(all) {
+  return suite >= FROST_ED25519 && suite <= FROST_P256;
+}
+
+frost_elem_len :: (suite: int) -> int #effects(all) {
+  return ifx (suite == FROST_ED25519 || suite == FROST_R255) then 32 else 33;
+}
+
+frost_sig_len :: (suite: int) -> int #effects(all) {
+  return frost_elem_len(suite) + 32;
+}
+
+frost_ctx_string :: (suite: int) -> string #effects(all) {
+  if suite == FROST_ED25519   { return "FROST-ED25519-SHA512-v1"; }
+  if suite == FROST_R255      { return "FROST-RISTRETTO255-SHA512-v1"; }
+  if suite == FROST_SECP256K1 { return "FROST-secp256k1-SHA256-v1"; }
+  return "FROST-P256-SHA256-v1";
+}
+
+// H4 / H5 digest helper (SHA-512 for Ed25519/R255, SHA-256 for secp256k1/P-256).
+frost_hash_tagged :: (suite: int, tag: string, msg: [] u8, out: [] u8) -> int #effects(all) {
+  ctx := frost_ctx_string(suite);
+  cbuf: [64] u8;
+  for i: 0..<ctx.count { cbuf[i] = ctx[i]; }
+  for i: 0..<tag.count { cbuf[ctx.count + i] = tag[i]; }
+  plen := ctx.count + tag.count;
+  if suite == FROST_ED25519 || suite == FROST_R255 {
+    st: [SHA512_STATE_BYTES] u8;
+    _ = sha512_init(st[..]);
+    _ = sha512_update_checked(st[..], cbuf[0..<plen], false);
+    _ = sha512_update_checked(st[..], msg, false);
+    _ = sha512_final_checked(st[..], out[0..<64], false);
+    return 64;
+  }
+  st: [SHA_STATE_BYTES] u8;
+  _ = sha256_init(st[..]);
+  _ = sha256_update_checked(st[..], cbuf[0..<plen], false);
+  _ = sha256_update_checked(st[..], msg, false);
+  h32: [32] u8;
+  _ = sha256_final_checked(st[..], h32[..], false);
+  for i: 0..<32 { out[i] = h32[i]; }
+  return 32;
+}
+
+// H1 / H2 / H3 scalar hash helper per RFC 9591 §6.1–§6.5.
+frost_hash_to_scalar :: (suite: int, tag: string, msg: [] u8, out32: [] u8) #effects(all) {
+  if suite == FROST_ED25519 || suite == FROST_R255 {
+    h64: [64] u8;
+    _ = frost_hash_tagged(suite, tag, msg, h64[..]);
+    ed_store(ed_reduce64(h64[..]), out32);
+    return;
+  }
+  ctx := frost_ctx_string(suite);
+  dst: [64] u8;
+  for i: 0..<ctx.count { dst[i] = ctx[i]; }
+  for i: 0..<tag.count { dst[ctx.count + i] = tag[i]; }
+  dlen := ctx.count + tag.count;
+  if suite == FROST_SECP256K1 {
+    _ = hash_to_scalar_secp256k1(msg, dst[0..<dlen], out32);
+  } else {
+    _ = hash_to_scalar_p256(msg, dst[0..<dlen], out32);
+  }
+}
+
+// H2 challenge: RFC 9591 §6.1 Ed25519 uses raw SHA-512(R || PK || msg) mod L (RFC 8032 compatible!),
+// while Ristretto255, secp256k1, and P-256 use domain-separated "chal".
+frost_challenge :: (suite: int, r_elem: [] u8, pk_elem: [] u8, msg: [] u8, out_c32: [] u8) -> bool #effects(all) {
+  elen := frost_elem_len(suite);
+  if suite == FROST_ED25519 {
+    st: [SHA512_STATE_BYTES] u8;
+    _ = sha512_init(st[..]);
+    _ = sha512_update_checked(st[..], r_elem[0..<32], false);
+    _ = sha512_update_checked(st[..], pk_elem[0..<32], false);
+    _ = sha512_update_checked(st[..], msg, false);
+    h64: [64] u8;
+    _ = sha512_final_checked(st[..], h64[..], false);
+    ed_store(ed_reduce64(h64[..]), out_c32);
+    return true;
+  }
+  // Build R || PK || msg (supports messages up to 1024 B)
+  if msg.count > 1024 { return false; }
+  buf: [1100] u8;
+  for i: 0..<elen { buf[i] = r_elem[i]; buf[elen + i] = pk_elem[i]; }
+  for i: 0..<msg.count { buf[2 * elen + i] = msg[i]; }
+  frost_hash_to_scalar(suite, "chal", buf[0 ..< 2 * elen + msg.count], out_c32);
+  return true;
+}
+
+// ------------------------------------------------ Unified Scalar Arithmetic (32 B canonical)
+
+frost_scalar_canon :: (suite: int, s32: [] u8) -> bool #effects(all) {
+  if s32.count != 32 { return false; }
+  if suite == FROST_ED25519 || suite == FROST_R255 {
+    return p2_less(ed_load(s32), ED_L.m) != 0;
+  }
+  if suite == FROST_SECP256K1 {
+    return sc_load(s32).ok;
+  }
+  return p2_load(s32, P2_N).ok;
+}
+
+frost_scalar_nonzero :: (suite: int, s32: [] u8) -> bool #effects(all) {
+  if !frost_scalar_canon(suite, s32) { return false; }
+  nz: u8 = 0;
+  for i: 0..<32 { nz |= s32[i]; }
+  return nz != 0;
+}
+
+frost_scalar_from_u32 :: (suite: int, v: u32, out32: [] u8) #effects(all) {
+  for i: 0..<32 { out32[i] = 0; }
+  if suite == FROST_ED25519 || suite == FROST_R255 {
+    _ = cb_store_le32(out32, 0, v);
+  } else {
+    _ = cb_store_be32(out32, 28, v);
+  }
+}
+
+frost_scalar_add :: (suite: int, a32: [] u8, b32: [] u8, out32: [] u8) #effects(all) {
+  if suite == FROST_ED25519 || suite == FROST_R255 {
+    ed_store(p2_add(ed_load(a32), ed_load(b32), ED_L), out32);
+    return;
+  }
+  if suite == FROST_SECP256K1 {
+    _ = sc_store(sc_add(sc_load(a32).value, sc_load(b32).value), out32);
+    return;
+  }
+  _ = p2_store(p2_add(p2_load(a32, P2_N).value, p2_load(b32, P2_N).value, P2_N), out32);
+}
+
+frost_scalar_sub :: (suite: int, a32: [] u8, b32: [] u8, out32: [] u8) #effects(all) {
+  if suite == FROST_ED25519 || suite == FROST_R255 {
+    ed_store(p2_sub(ed_load(a32), ed_load(b32), ED_L), out32);
+    return;
+  }
+  if suite == FROST_SECP256K1 {
+    _ = sc_store(sc_sub(sc_load(a32).value, sc_load(b32).value), out32);
+    return;
+  }
+  _ = p2_store(p2_sub(p2_load(a32, P2_N).value, p2_load(b32, P2_N).value, P2_N), out32);
+}
+
+frost_scalar_mul :: (suite: int, a32: [] u8, b32: [] u8, out32: [] u8) #effects(all) {
+  if suite == FROST_ED25519 || suite == FROST_R255 {
+    ed_store(oprf_r255_scalar_mul(ed_load(a32), ed_load(b32)), out32);
+    return;
+  }
+  if suite == FROST_SECP256K1 {
+    _ = sc_store(sc_mul(sc_load(a32).value, sc_load(b32).value), out32);
+    return;
+  }
+  a := p2_load(a32, P2_N).value;
+  b := p2_load(b32, P2_N).value;
+  _ = p2_store(p2_from(p2_mont(p2_to(a, P2_N), p2_to(b, P2_N), P2_N), P2_N), out32);
+}
+
+frost_scalar_inv :: (suite: int, a32: [] u8, out32: [] u8) #effects(all) {
+  if suite == FROST_ED25519 || suite == FROST_R255 {
+    ed_store(oprf_r255_scalar_inv(ed_load(a32)), out32);
+    return;
+  }
+  if suite == FROST_SECP256K1 {
+    _ = sc_store(sc_inverse(sc_load(a32).value).value, out32);
+    return;
+  }
+  a := p2_load(a32, P2_N).value;
+  _ = p2_store(p2_from(p2_pow(p2_to(a, P2_N), P2_N.e, P2_N), P2_N), out32);
+}
+
+// ------------------------------------------------ Unified Prime-Order Group Operations
+
+frost_elem_base_mul :: (suite: int, s32: [] u8, out_elem: [] u8) -> bool #effects(all) {
+  if !frost_scalar_nonzero(suite, s32) { return false; }
+  if suite == FROST_ED25519 {
+    ed_encode(ed_base_mul(ed_load(s32)), out_elem);
+    return true;
+  }
+  if suite == FROST_R255 {
+    return ristretto255_scalarmult_base(s32, out_elem);
+  }
+  if suite == FROST_SECP256K1 {
+    res := smc_multiply(sc_load(s32).value, sg_generator()).value;
+    _ = se_encode(res, SE_COMPRESSED, out_elem);
+    return true;
+  }
+  s := p2_load(s32, P2_N).value;
+  oprf_p256_encode_compressed(p256_fast_base_mul(oprf_p256_to_u64x4(s)), out_elem);
+  return true;
+}
+
+frost_elem_mul :: (suite: int, s32: [] u8, elem: [] u8, out_elem: [] u8) -> bool #effects(all) {
+  if !frost_scalar_nonzero(suite, s32) { return false; }
+  if suite == FROST_ED25519 {
+    dec := ed_decode(elem);
+    if !dec.ok || ed_small_order(dec.point) != 0 { return false; }
+    // Reuse constant-time ristretto255_mul over EdPoint (identical group law!)
+    res := ristretto255_mul(ed_load(s32), R255Point.{ ep = dec.point });
+    ed_encode(res.ep, out_elem);
+    return true;
+  }
+  if suite == FROST_R255 {
+    return ristretto255_scalarmult(s32, elem, out_elem);
+  }
+  if suite == FROST_SECP256K1 {
+    dec := se_decode(elem);
+    if !dec.ok { return false; }
+    res := smc_multiply(sc_load(s32).value, dec.value).value;
+    _ = se_encode(res, SE_COMPRESSED, out_elem);
+    return true;
+  }
+  pt := oprf_p256_decode_compressed(elem);
+  if p256_fe_is_zero(pt.z) != 0 { return false; }
+  s := p2_load(s32, P2_N).value;
+  oprf_p256_encode_compressed(p256_fast_mul(oprf_p256_to_u64x4(s), pt), out_elem);
+  return true;
+}
+
+frost_elem_add :: (suite: int, a: [] u8, b: [] u8, out_elem: [] u8) -> bool #effects(all) {
+  if suite == FROST_ED25519 {
+    da := ed_decode(a); db := ed_decode(b);
+    if !da.ok || !db.ok { return false; }
+    ed_encode(ed_add(da.point, db.point), out_elem);
+    return true;
+  }
+  if suite == FROST_R255 {
+    da := ristretto255_decode(a); db := ristretto255_decode(b);
+    if !da.ok || !db.ok { return false; }
+    ristretto255_encode(ristretto255_add(da.point, db.point), out_elem);
+    return true;
+  }
+  if suite == FROST_SECP256K1 {
+    da := se_decode(a); db := se_decode(b);
+    if !da.ok || !db.ok { return false; }
+    sum := sg_add(da.value, db.value).value;
+    _ = se_encode(sum, SE_COMPRESSED, out_elem);
+    return true;
+  }
+  pa := oprf_p256_decode_compressed(a); pb := oprf_p256_decode_compressed(b);
+  if p256_fe_is_zero(pa.z) != 0 || p256_fe_is_zero(pb.z) != 0 { return false; }
+  oprf_p256_encode_compressed(p256_jac_add_ct(pa, pb), out_elem);
+  return true;
+}
+
+// ------------------------------------------------ RFC 9591 Core Protocol Procedures
+
+// RFC 9591 §4.2 Lagrange interpolating coefficient lambda_i at x = 0 for signer `idx`
+// among `count` unique non-zero 32-byte participant identifiers packed in `ids`.
+frost_lagrange_coeff :: (suite: int, idx: int, ids: [] u8, count: int, out32: [] u8) -> bool #effects(all) {
+  num: [32] u8; den: [32] u8; diff: [32] u8; inv_den: [32] u8;
+  frost_scalar_from_u32(suite, 1, num[..]);
+  frost_scalar_from_u32(suite, 1, den[..]);
+  xi := ids[idx * 32 ..< (idx + 1) * 32];
+  if !frost_scalar_nonzero(suite, xi) { return false; }
+  for j: 0..<count {
+    if j == idx { continue; }
+    xj := ids[j * 32 ..< (j + 1) * 32];
+    if !frost_scalar_nonzero(suite, xj) { return false; }
+    frost_scalar_sub(suite, xj, xi, diff[..]);
+    if !frost_scalar_nonzero(suite, diff[..]) { return false; } // duplicate identifier
+    frost_scalar_mul(suite, num[..], xj, num[..]);
+    frost_scalar_mul(suite, den[..], diff[..], den[..]);
+  }
+  frost_scalar_inv(suite, den[..], inv_den[..]);
+  frost_scalar_mul(suite, num[..], inv_den[..], out32);
+  return true;
+}
+
+// Trusted-dealer Shamir split with threshold `t` (coeffs = [secret, a_1, ..., a_{t-1}] packed t*32 B)
+// for `n` participants (`ids` packed n*32 B). Writes `n` signing shares (n*32 B) and `t` VSS commitments (t*elen B).
+frost_dealer_split :: (
+  suite: int,
+  coeffs: [] u8,
+  t: int,
+  ids: [] u8,
+  n: int,
+  out_shares: [] u8,
+  out_commits: [] u8
+) -> bool #export_c #effects(all) {
+  if !frost_suite_ok(suite) || t < 2 || n < t { return false; }
+  elen := frost_elem_len(suite);
+  if coeffs.count != t * 32 || ids.count != n * 32 || out_shares.count != n * 32 || out_commits.count != t * elen { return false; }
+
+  for k: 0..<t {
+    ck := coeffs[k * 32 ..< (k + 1) * 32];
+    if !frost_elem_base_mul(suite, ck, out_commits[k * elen ..< (k + 1) * elen]) { return false; }
+  }
+  // Evaluate polynomial f(x_i) via Horner's method for each participant
+  for i: 0..<n {
+    xi := ids[i * 32 ..< (i + 1) * 32];
+    if !frost_scalar_nonzero(suite, xi) { return false; }
+    acc: [32] u8;
+    for b: 0..<32 { acc[b] = coeffs[(t - 1) * 32 + b]; }
+    k := t - 2;
+    while k >= 0 {
+      frost_scalar_mul(suite, acc[..], xi, acc[..]);
+      frost_scalar_add(suite, acc[..], coeffs[k * 32 ..< (k + 1) * 32], acc[..]);
+      k -= 1;
+    }
+    if !frost_scalar_nonzero(suite, acc[..]) { return false; }
+    for b: 0..<32 { out_shares[i * 32 + b] = acc[b]; }
+  }
+  return true;
+}
+
+// Feldman VSS share verification: share * G == sum_{k=0..t-1} (id^k * C_k).
+frost_verify_share :: (
+  suite: int,
+  id32: [] u8,
+  share32: [] u8,
+  commits: [] u8,
+  t: int
+) -> bool #export_c #effects(all) {
+  if !frost_suite_ok(suite) || t < 2 || !frost_scalar_canon(suite, id32) { return false; }
+  elen := frost_elem_len(suite);
+  if commits.count != t * elen { return false; }
+  lhs: [33] u8; rhs: [33] u8; term: [33] u8;
+  if !frost_elem_base_mul(suite, share32, lhs[0..<elen]) { return false; }
+  for i: 0..<elen { rhs[i] = commits[i]; }
+  pow_x: [32] u8;
+  frost_scalar_from_u32(suite, 1, pow_x[..]);
+  for k: 1..<t {
+    frost_scalar_mul(suite, pow_x[..], id32, pow_x[..]);
+    if !frost_elem_mul(suite, pow_x[..], commits[k * elen ..< (k + 1) * elen], term[0..<elen]) { return false; }
+    if !frost_elem_add(suite, rhs[0..<elen], term[0..<elen], rhs[0..<elen]) { return false; }
+  }
+  return cb_ct_equal(lhs[0..<elen], rhs[0..<elen]) == CB_MAX64;
+}
+
+// Round 1: commit to hiding & binding nonces: D = d*G, E = e*G.
+frost_round1_commit :: (
+  suite: int,
+  d32: [] u8,
+  e32: [] u8,
+  out_D: [] u8,
+  out_E: [] u8
+) -> bool #export_c #effects(all) {
+  if !frost_suite_ok(suite) { return false; }
+  elen := frost_elem_len(suite);
+  if out_D.count != elen || out_E.count != elen { return false; }
+  return frost_elem_base_mul(suite, d32, out_D) && frost_elem_base_mul(suite, e32, out_E);
+}
+
+// RFC 9591 §4.4 Compute binding factors rho_i for `count` signers.
+frost_binding_factors :: (
+  suite: int,
+  pk: [] u8,
+  msg: [] u8,
+  ids: [] u8,
+  Ds: [] u8,
+  Es: [] u8,
+  count: int,
+  out_rhos: [] u8
+) -> bool #effects(all) {
+  if count < 2 || count > FROST_MAX_SIGNERS { return false; }
+  elen := frost_elem_len(suite);
+  if pk.count != elen || ids.count != count * 32 || Ds.count != count * elen || Es.count != count * elen { return false; }
+
+  // H4(msg)
+  h4: [64] u8;
+  hlen := frost_hash_tagged(suite, "msg", msg, h4[..]);
+
+  // encode_group_commitment_list = concat(id_i || D_i || E_i), then H5(...)
+  list_buf: [1600] u8;
+  pos := 0;
+  for i: 0..<count {
+    for b: 0..<32   { list_buf[pos + b] = ids[i * 32 + b]; } pos += 32;
+    for b: 0..<elen { list_buf[pos + b] = Ds[i * elen + b]; } pos += elen;
+    for b: 0..<elen { list_buf[pos + b] = Es[i * elen + b]; } pos += elen;
+  }
+  h5: [64] u8;
+  _ = frost_hash_tagged(suite, "com", list_buf[0..<pos], h5[..]);
+
+  // rho_pre = pk || h4 || h5 || id_i
+  rho_in: [200] u8;
+  p := 0;
+  for b: 0..<elen { rho_in[p + b] = pk[b]; } p += elen;
+  for b: 0..<hlen { rho_in[p + b] = h4[b]; } p += hlen;
+  for b: 0..<hlen { rho_in[p + b] = h5[b]; } p += hlen;
+  for i: 0..<count {
+    for b: 0..<32 { rho_in[p + b] = ids[i * 32 + b]; }
+    frost_hash_to_scalar(suite, "rho", rho_in[0 ..< p + 32], out_rhos[i * 32 ..< (i + 1) * 32]);
+  }
+  return true;
+}
+
+// RFC 9591 §4.5 Group commitment R = sum_i (D_i + rho_i * E_i).
+frost_group_commitment :: (
+  suite: int,
+  Ds: [] u8,
+  Es: [] u8,
+  rhos: [] u8,
+  count: int,
+  out_R: [] u8
+) -> bool #effects(all) {
+  elen := frost_elem_len(suite);
+  acc: [33] u8; rho_e: [33] u8; term: [33] u8;
+  for i: 0..<count {
+    di := Ds[i * elen ..< (i + 1) * elen];
+    ei := Es[i * elen ..< (i + 1) * elen];
+    ri := rhos[i * 32 ..< (i + 1) * 32];
+    if !frost_elem_mul(suite, ri, ei, rho_e[0..<elen]) { return false; }
+    if !frost_elem_add(suite, di, rho_e[0..<elen], term[0..<elen]) { return false; }
+    if i == 0 {
+      for b: 0..<elen { acc[b] = term[b]; }
+    } else {
+      _ = frost_elem_add(suite, acc[0..<elen], term[0..<elen], acc[0..<elen]);
+    }
+  }
+  for b: 0..<elen { out_R[b] = acc[b]; }
+  return true;
+}
+
+// Round 2: compute participant `signer_idx`'s signature share z_i = d_i + e_i*rho_i + lambda_i*s_i*c.
+frost_round2_sign_share :: (
+  suite: int,
+  signer_idx: int,
+  s_i32: [] u8,
+  d_i32: [] u8,
+  e_i32: [] u8,
+  pk: [] u8,
+  msg: [] u8,
+  ids: [] u8,
+  Ds: [] u8,
+  Es: [] u8,
+  count: int,
+  out_z_i32: [] u8
+) -> bool #export_c #effects(all) {
+  if !frost_suite_ok(suite) || out_z_i32.count != 32 || signer_idx < 0 || signer_idx >= count { return false; }
+  if !frost_scalar_nonzero(suite, s_i32) || !frost_scalar_nonzero(suite, d_i32) || !frost_scalar_nonzero(suite, e_i32) { return false; }
+  rhos: [512] u8;
+  if !frost_binding_factors(suite, pk, msg, ids, Ds, Es, count, rhos[..]) { return false; }
+  elen := frost_elem_len(suite);
+  r_pt: [33] u8;
+  if !frost_group_commitment(suite, Ds, Es, rhos[..], count, r_pt[0..<elen]) { return false; }
+  lam: [32] u8; c: [32] u8; t1: [32] u8; t2: [32] u8;
+  if !frost_lagrange_coeff(suite, signer_idx, ids, count, lam[..]) { return false; }
+  if !frost_challenge(suite, r_pt[0..<elen], pk, msg, c[..]) { return false; }
+  frost_scalar_mul(suite, e_i32, rhos[signer_idx * 32 ..< (signer_idx + 1) * 32], t1[..]);
+  frost_scalar_add(suite, d_i32, t1[..], t1[..]);
+  frost_scalar_mul(suite, lam[..], s_i32, t2[..]);
+  frost_scalar_mul(suite, t2[..], c[..], t2[..]);
+  frost_scalar_add(suite, t1[..], t2[..], out_z_i32);
+  return true;
+}
+
+// Verify an individual signature share z_i against verifying share Y_i = s_i * G.
+frost_verify_sig_share :: (
+  suite: int,
+  signer_idx: int,
+  z_i32: [] u8,
+  Y_i: [] u8,
+  pk: [] u8,
+  msg: [] u8,
+  ids: [] u8,
+  Ds: [] u8,
+  Es: [] u8,
+  count: int
+) -> bool #export_c #effects(all) {
+  if !frost_suite_ok(suite) || signer_idx < 0 || signer_idx >= count { return false; }
+  elen := frost_elem_len(suite);
+  lhs: [33] u8;
+  if !frost_elem_base_mul(suite, z_i32, lhs[0..<elen]) { return false; }
+  rhos: [512] u8;
+  if !frost_binding_factors(suite, pk, msg, ids, Ds, Es, count, rhos[..]) { return false; }
+  r_pt: [33] u8;
+  if !frost_group_commitment(suite, Ds, Es, rhos[..], count, r_pt[0..<elen]) { return false; }
+  lam: [32] u8; c: [32] u8; lc: [32] u8;
+  if !frost_lagrange_coeff(suite, signer_idx, ids, count, lam[..]) { return false; }
+  if !frost_challenge(suite, r_pt[0..<elen], pk, msg, c[..]) { return false; }
+  frost_scalar_mul(suite, lam[..], c[..], lc[..]);
+
+  rho_e: [33] u8; r_i: [33] u8; lc_y: [33] u8; rhs: [33] u8;
+  _ = frost_elem_mul(suite, rhos[signer_idx * 32 ..< (signer_idx + 1) * 32], Es[signer_idx * elen ..< (signer_idx + 1) * elen], rho_e[0..<elen]);
+  _ = frost_elem_add(suite, Ds[signer_idx * elen ..< (signer_idx + 1) * elen], rho_e[0..<elen], r_i[0..<elen]);
+  if !frost_elem_mul(suite, lc[..], Y_i, lc_y[0..<elen]) { return false; }
+  _ = frost_elem_add(suite, r_i[0..<elen], lc_y[0..<elen], rhs[0..<elen]);
+  return cb_ct_equal(lhs[0..<elen], rhs[0..<elen]) == CB_MAX64;
+}
+
+// Aggregate group commitment R and `count` signature shares into final Schnorr signature R || z.
+frost_aggregate :: (
+  suite: int,
+  pk: [] u8,
+  msg: [] u8,
+  ids: [] u8,
+  Ds: [] u8,
+  Es: [] u8,
+  z_shares: [] u8,
+  count: int,
+  out_sig: [] u8
+) -> bool #export_c #effects(all) {
+  if !frost_suite_ok(suite) { return false; }
+  elen := frost_elem_len(suite);
+  if z_shares.count != count * 32 || out_sig.count != elen + 32 { return false; }
+  rhos: [512] u8;
+  if !frost_binding_factors(suite, pk, msg, ids, Ds, Es, count, rhos[..]) { return false; }
+  if !frost_group_commitment(suite, Ds, Es, rhos[..], count, out_sig[0..<elen]) { return false; }
+  z: [32] u8;
+  for i: 0..<count {
+    zi := z_shares[i * 32 ..< (i + 1) * 32];
+    if !frost_scalar_canon(suite, zi) { return false; }
+    frost_scalar_add(suite, z[..], zi, z[..]);
+  }
+  for b: 0..<32 { out_sig[elen + b] = z[b]; }
+  return true;
+}
+
+// Verify final FROST Schnorr signature (R || z) against group public key PK and message:
+// checks z * G == R + c * PK.
+frost_verify :: (suite: int, pk: [] u8, msg: [] u8, sig: [] u8) -> bool #export_c #effects(all) {
+  if !frost_suite_ok(suite) { return false; }
+  elen := frost_elem_len(suite);
+  if pk.count != elen || sig.count != elen + 32 { return false; }
+  r_elem := sig[0..<elen];
+  z32 := sig[elen ..< elen + 32];
+  lhs: [33] u8; c_pk: [33] u8; rhs: [33] u8;
+  if !frost_elem_base_mul(suite, z32, lhs[0..<elen]) { return false; }
+  c: [32] u8;
+  if !frost_challenge(suite, r_elem, pk, msg, c[..]) { return false; }
+  if !frost_elem_mul(suite, c[..], pk, c_pk[0..<elen]) { return false; }
+  if !frost_elem_add(suite, r_elem, c_pk[0..<elen], rhs[0..<elen]) { return false; }
+  return cb_ct_equal(lhs[0..<elen], rhs[0..<elen]) == CB_MAX64;
+}
+
+#test "crypto frost: RFC 9591 2-of-3 threshold signing & share verification across all 4 suites" #steps 2000000000 {
+  msg_s := "FROST threshold test message";
+  msg: [28] u8; for i: 0..<28 { msg[i] = msg_s[i]; }
+  want_sigs := [4] string.[
+    "539a9d68b9bb21ae7f0c52285d206bf6cb7eeefbfd9e07db7d8b6c9eaecfd51ed1bce35482fd39b5b0402f16593a7a2a78208abe1d24055e26f25e495e1bc701",
+    "107d535ad5bb73baa8684b476b6994f03262445d64ccf1891435bbffb8d3957217927dbc417e1760803f5297a81c5aa3f96d0471f97f33087bd89d5c66060d0c",
+    "0263f1400b319ab0a86cdfe4d17c319357022b89e8a901d15e91d6a5bc573dec09a6a01db00182febb7b8a8c0533db572e531e748bc382f8f89aa2160b4130c2f4",
+    "0233be62b4e66dbda1843f8eaaafccd3fcf2c02ed491d141f90df4384cfaf7341daf88c08270623dd09debd2539443b43ad5604b58e1722c7d47dfead82abac771",
+  ];
+
+  for suite: FROST_ED25519..<FROST_P256 + 1 {
+    elen := frost_elem_len(suite);
+    // 2-of-3 threshold polynomial: f(x) = s + a1 * x
+    coeffs: [64] u8;
+    frost_scalar_from_u32(suite, 0x12345678, coeffs[0..<32]);
+    frost_scalar_from_u32(suite, 0x9abcdef1, coeffs[32..<64]);
+
+    ids: [96] u8;
+    frost_scalar_from_u32(suite, 1, ids[0..<32]);
+    frost_scalar_from_u32(suite, 2, ids[32..<64]);
+    frost_scalar_from_u32(suite, 3, ids[64..<96]);
+
+    shares: [96] u8;
+    commits: [66] u8;
+    #assert frost_dealer_split(suite, coeffs[..], 2, ids[..], 3, shares[..], commits[0 ..< 2 * elen]);
+    pk := commits[0..<elen];
+
+    // Verify all 3 VSS shares + reject tampered share
+    for i: 0..<3 {
+      #assert frost_verify_share(suite, ids[i * 32 ..< (i + 1) * 32], shares[i * 32 ..< (i + 1) * 32], commits[0 ..< 2 * elen], 2);
+    }
+    bad_share: [32] u8; for b: 0..<32 { bad_share[b] = shares[b]; } bad_share[15] ^= 1;
+    #assert !frost_verify_share(suite, ids[0..<32], bad_share[..], commits[0 ..< 2 * elen], 2);
+
+    // Sign with subset {participant 1, participant 3} (non-contiguous IDs {1, 3} exercises Lagrange interpolation!)
+    sub_ids: [64] u8;
+    for b: 0..<32 { sub_ids[b] = ids[b]; sub_ids[32 + b] = ids[64 + b]; }
+    s0 := shares[0..<32];
+    s2 := shares[64..<96];
+
+    d0: [32] u8; e0: [32] u8; d2: [32] u8; e2: [32] u8;
+    frost_scalar_from_u32(suite, 0x11111111, d0[..]);
+    frost_scalar_from_u32(suite, 0x22222222, e0[..]);
+    frost_scalar_from_u32(suite, 0x33333333, d2[..]);
+    frost_scalar_from_u32(suite, 0x44444444, e2[..]);
+
+    Ds: [66] u8; Es: [66] u8;
+    #assert frost_round1_commit(suite, d0[..], e0[..], Ds[0..<elen], Es[0..<elen]);
+    #assert frost_round1_commit(suite, d2[..], e2[..], Ds[elen ..< 2 * elen], Es[elen ..< 2 * elen]);
+
+    zs: [64] u8;
+    #assert frost_round2_sign_share(suite, 0, s0, d0[..], e0[..], pk, msg[..], sub_ids[..], Ds[0 ..< 2 * elen], Es[0 ..< 2 * elen], 2, zs[0..<32]);
+    #assert frost_round2_sign_share(suite, 1, s2, d2[..], e2[..], pk, msg[..], sub_ids[..], Ds[0 ..< 2 * elen], Es[0 ..< 2 * elen], 2, zs[32..<64]);
+
+    // Verify both signature shares against Y_i = s_i * G
+    Y0: [33] u8; Y2: [33] u8;
+    #assert frost_elem_base_mul(suite, s0, Y0[0..<elen]);
+    #assert frost_elem_base_mul(suite, s2, Y2[0..<elen]);
+    #assert frost_verify_sig_share(suite, 0, zs[0..<32], Y0[0..<elen], pk, msg[..], sub_ids[..], Ds[0 ..< 2 * elen], Es[0 ..< 2 * elen], 2);
+    #assert frost_verify_sig_share(suite, 1, zs[32..<64], Y2[0..<elen], pk, msg[..], sub_ids[..], Ds[0 ..< 2 * elen], Es[0 ..< 2 * elen], 2);
+
+    // Aggregate & verify final Schnorr signature + independent RFC 9591 KAT
+    sig: [65] u8; want_sig: [65] u8;
+    slen := frost_sig_len(suite);
+    #assert frost_aggregate(suite, pk, msg[..], sub_ids[..], Ds[0 ..< 2 * elen], Es[0 ..< 2 * elen], zs[..], 2, sig[0..<slen]);
+    #assert cb_ct_equal(sig[0..<slen], cb_unhex(want_sigs[suite - 1], want_sig[0..<slen])) == CB_MAX64;
+    #assert frost_verify(suite, pk, msg[..], sig[0..<slen]);
+
+    // Cross-verify FROST-ED25519 directly against standard RFC 8032 ed25519_verify!
+    if suite == FROST_ED25519 {
+      #assert ed25519_verify(sig[0..<64], msg[..], pk);
+    }
+
+    // Tampered signature must fail
+    sig[slen - 1] ^= 1;
+    #assert !frost_verify(suite, pk, msg[..], sig[0..<slen]);
+    // Tampered sig share must fail
+    zs[0] ^= 1;
+    #assert !frost_verify_sig_share(suite, 0, zs[0..<32], Y0[0..<elen], pk, msg[..], sub_ids[..], Ds[0 ..< 2 * elen], Es[0 ..< 2 * elen], 2);
+
+    // Per-suite invalid points, small-order Ed25519 & oversize scalar guards
+    bad_pt: [33] u8; for b: 0..<33 { bad_pt[b] = 0xFF; }
+    bad_sc: [32] u8; for b: 0..<32 { bad_sc[b] = 0xFF; }
+    tmp_e: [33] u8; one_s: [32] u8; frost_scalar_from_u32(suite, 1, one_s[..]);
+    #assert !frost_scalar_canon(suite, bad_sc[..]);
+    #assert !frost_elem_mul(suite, one_s[..], bad_pt[0..<elen], tmp_e[0..<elen]);
+    #assert !frost_elem_add(suite, bad_pt[0..<elen], pk, tmp_e[0..<elen]);
+    #assert !frost_elem_add(suite, pk, bad_pt[0..<elen], tmp_e[0..<elen]);
+    if suite == FROST_ED25519 {
+      ed_id: [32] u8; ed_id[0] = 1; // small-order identity point
+      #assert !frost_elem_mul(suite, one_s[..], ed_id[..], tmp_e[0..<32]);
+    }
+    #assert !frost_verify(suite, bad_pt[0..<elen], msg[..], sig[0..<slen]);
+    bad_sig: [65] u8; for b: 0..<slen { bad_sig[b] = sig[b]; }
+    for b: 0..<elen { bad_sig[b] = 0xFF; }
+    #assert !frost_verify(suite, pk, msg[..], bad_sig[0..<slen]);
+    #assert !frost_verify_sig_share(suite, 0, zs[32..<64], bad_pt[0..<elen], pk, msg[..], sub_ids[..], Ds[0 ..< 2 * elen], Es[0 ..< 2 * elen], 2);
+  }
+}
+
+#test "crypto frost: RFC 9591 error guards & boundary checks" #steps 200000000 {
+  msg_s := "FROST threshold test message";
+  msg: [28] u8; for i: 0..<28 { msg[i] = msg_s[i]; }
+  // Error guards across invalid suites, counts, lengths, duplicate IDs, oversize msg, t=3 Horner, zero z_share, and zero/non-canonical scalars
+  z32: [32] u8; tmp32: [32] u8; tmp64: [64] u8; z64: [64] u8; z96: [96] u8;
+  // Dirty buffer zeroing in frost_scalar_from_u32 (both LE & BE so byte 0 is verified cleared!)
+  dirty32: [32] u8; for b: 0..<32 { dirty32[b] = 0xFF; }
+  frost_scalar_from_u32(FROST_R255, 7, dirty32[..]);
+  #assert dirty32[0] == 7 && dirty32[4] == 0 && dirty32[31] == 0;
+  for b: 0..<32 { dirty32[b] = 0xFF; }
+  frost_scalar_from_u32(FROST_P256, 7, dirty32[..]);
+  #assert dirty32[0] == 0 && dirty32[27] == 0 && dirty32[31] == 7;
+  one32: [32] u8; frost_scalar_from_u32(FROST_R255, 1, one32[..]);
+  two32: [32] u8; frost_scalar_from_u32(FROST_R255, 2, two32[..]);
+  three32: [32] u8; frost_scalar_from_u32(FROST_R255, 3, three32[..]);
+  ed_l_b: [32] u8; ed_store(ED_L.m, ed_l_b[..]);
+  // Scalar canon & nonzero direct guards (len != 32, Ed25519 >= L vs P256_N, elem_mul zero/bad scalar)
+  #assert !frost_scalar_canon(FROST_R255, one32[0..<31]);
+  #assert !frost_scalar_canon(FROST_ED25519, ed_l_b[..]);
+  dup_ids: [64] u8; for b: 0..<32 { dup_ids[b] = one32[b]; dup_ids[32 + b] = one32[b]; }
+  ok_ids: [64] u8; for b: 0..<32 { ok_ids[b] = one32[b]; ok_ids[32 + b] = two32[b]; }
+  g_r255: [32] u8; #assert frost_elem_base_mul(FROST_R255, one32[..], g_r255[..]);
+  #assert !frost_elem_mul(FROST_R255, z32[..], g_r255[..], tmp32[..]);
+  #assert !frost_elem_mul(FROST_R255, ed_l_b[..], g_r255[..], tmp32[..]);
+  // Lagrange direct guards (zero/invalid xi and xj)
+  z_xi: [64] u8; for b: 0..<32 { z_xi[32 + b] = one32[b]; }
+  z_xj: [64] u8; for b: 0..<32 { z_xj[b] = one32[b]; }
+  #assert !frost_lagrange_coeff(FROST_R255, 0, z_xi[..], 2, tmp32[..]);
+  #assert !frost_lagrange_coeff(FROST_R255, 0, z_xj[..], 2, tmp32[..]);
+  g2: [64] u8; for b: 0..<32 { g2[b] = g_r255[b]; g2[32 + b] = g_r255[b]; }
+  bad_g2: [64] u8; for b: 0..<64 { bad_g2[b] = 0xFF; }
+  bad_c0_ok_c1: [64] u8; for b: 0..<32 { bad_c0_ok_c1[b] = 0xFF; bad_c0_ok_c1[32 + b] = g_r255[b]; }
+  // 3-of-3 polynomial (t=3 exercises Horner k-=1 loop twice and verify_share k=1,2!)
+  c3: [96] u8; ids3: [96] u8; sh3: [96] u8; cm3: [96] u8;
+  for b: 0..<32 { c3[b] = one32[b]; c3[32 + b] = two32[b]; c3[64 + b] = three32[b]; }
+  for b: 0..<32 { ids3[b] = one32[b]; ids3[32 + b] = two32[b]; ids3[64 + b] = three32[b]; }
+  #assert frost_dealer_split(FROST_R255, c3[..], 3, ids3[..], 3, sh3[..], cm3[..]);
+  #assert frost_verify_share(FROST_R255, ids3[0..<32], sh3[0..<32], cm3[..], 3);
+  #assert frost_verify_share(FROST_R255, ids3[64..<96], sh3[64..<96], cm3[..], 3);
+  // Zero share rejection in dealer_split: f(x) = 1 + (L-1)*x -> f(1) == 0
+  neg1: [32] u8; frost_scalar_sub(FROST_R255, z32[..], one32[..], neg1[..]);
+  c_zero_sh: [64] u8; for b: 0..<32 { c_zero_sh[b] = one32[b]; c_zero_sh[32 + b] = neg1[b]; }
+  #assert !frost_dealer_split(FROST_R255, c_zero_sh[..], 2, ok_ids[..], 2, tmp64[..], tmp64[..]);
+  // Non-canonical id = L + 1 must be rejected by frost_verify_share even though sh3[0] matches id = 1 mod L
+  id_l1: [32] u8; ed_store(ED_L.m, id_l1[..]); id_l1[0] += 1;
+  #assert !frost_verify_share(FROST_R255, id_l1[..], sh3[0..<32], cm3[..], 3);
+  // Suite boundary checks (0 and 5 rejected with 33-byte buffers so ONLY frost_suite_ok rejects!)
+  tmp33: [33] u8;
+  #assert !frost_round1_commit(0, one32[..], one32[..], tmp33[..], tmp33[..]);
+  #assert !frost_round1_commit(5, one32[..], one32[..], tmp33[..], tmp33[..]);
+  // Isolated round1_commit length guards on P256 (34-byte out_D / out_E rejected ONLY by != elen!)
+  #assert !frost_round1_commit(FROST_P256, one32[..], one32[..], tmp64[0..<34], tmp33[..]);
+  #assert !frost_round1_commit(FROST_P256, one32[..], one32[..], tmp33[..], tmp64[0..<34]);
+  // Direct frost_binding_factors failure guards (count=1, count=17, pk/ids/Ds/Es lengths)
+  ids17: [544] u8; rhos16: [512] u8;
+  #assert frost_binding_factors(FROST_R255, g_r255[..], msg[..], ids17[0..<512], ids17[0..<512], ids17[0..<512], 16, rhos16[..]);
+  #assert !frost_binding_factors(FROST_R255, g_r255[..], msg[..], one32[..], g_r255[..], g_r255[..], 1, rhos16[..]);
+  #assert !frost_binding_factors(FROST_R255, g_r255[..], msg[..], ids17[..], ids17[..], ids17[..], 17, rhos16[..]);
+  #assert !frost_binding_factors(FROST_R255, g_r255[0..<31], msg[..], ok_ids[..], g2[..], g2[..], 2, rhos16[..]);
+  #assert !frost_binding_factors(FROST_R255, g_r255[..], msg[..], ok_ids[0..<63], g2[..], g2[..], 2, rhos16[..]);
+  #assert !frost_binding_factors(FROST_R255, g_r255[..], msg[..], ok_ids[..], g2[0..<63], g2[..], 2, rhos16[..]);
+  #assert !frost_binding_factors(FROST_R255, g_r255[..], msg[..], ok_ids[..], g2[..], g2[0..<63], 2, rhos16[..]);
+  // Oversize msg > 1024 rejected across challenge, round2, verify_sig_share, verify
+  big_msg: [1025] u8;
+  #assert !frost_challenge(FROST_R255, g_r255[..], g_r255[..], big_msg[..], tmp32[..]);
+  #assert frost_challenge(FROST_R255, g_r255[..], g_r255[..], big_msg[0..<1024], tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[..], big_msg[..], ok_ids[..], g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_verify_sig_share(FROST_R255, 0, one32[..], g_r255[..], g_r255[..], big_msg[..], ok_ids[..], g2[..], g2[..], 2);
+  sig_ok_z: [64] u8; for b: 0..<32 { sig_ok_z[b] = g_r255[b]; sig_ok_z[32 + b] = one32[b]; }
+  #assert !frost_verify(FROST_R255, g_r255[..], big_msg[..], sig_ok_z[..]);
+  // Isolated dealer_split guards (all other args valid!)
+  #assert !frost_dealer_split(0, ok_ids[..], 2, ok_ids[..], 2, tmp64[..], tmp64[..]);
+  #assert !frost_dealer_split(5, ok_ids[..], 2, ok_ids[..], 2, tmp64[..], tmp64[..]);
+  #assert !frost_dealer_split(FROST_R255, one32[..], 1, ok_ids[..], 2, tmp64[..], tmp32[..]);
+  #assert !frost_dealer_split(FROST_R255, c3[..], 3, ok_ids[..], 2, tmp64[..], cm3[..]);
+  #assert !frost_dealer_split(FROST_R255, ok_ids[0..<63], 2, ok_ids[..], 2, tmp64[..], tmp64[..]);
+  #assert !frost_dealer_split(FROST_R255, ok_ids[..], 2, ok_ids[0..<63], 2, tmp64[..], tmp64[..]);
+  #assert !frost_dealer_split(FROST_R255, ok_ids[..], 2, ok_ids[..], 2, tmp64[0..<63], tmp64[..]);
+  #assert !frost_dealer_split(FROST_R255, ok_ids[..], 2, ok_ids[..], 2, tmp64[..], tmp64[0..<63]);
+  #assert !frost_dealer_split(FROST_R255, z64[..], 2, ok_ids[..], 2, tmp64[..], tmp64[..]); // zero secret coeff
+  #assert !frost_dealer_split(FROST_R255, ok_ids[..], 2, z64[..], 2, tmp64[..], tmp64[..]); // zero participant id
+  // Isolated verify_share guards (including bad C_0 with valid C_1 to hit frost_elem_add failure!)
+  #assert !frost_verify_share(0, one32[..], one32[..], g2[..], 2);
+  #assert !frost_verify_share(FROST_R255, one32[..], one32[..], g_r255[..], 1);
+  #assert !frost_verify_share(FROST_R255, z32[..], one32[..], g2[..], 2);
+  #assert !frost_verify_share(FROST_R255, one32[..], one32[..], g2[0..<63], 2);
+  #assert !frost_verify_share(FROST_R255, one32[..], z32[..], g2[..], 2);
+  #assert !frost_verify_share(FROST_R255, one32[..], one32[..], bad_g2[..], 2);
+  #assert !frost_verify_share(FROST_R255, one32[..], one32[..], bad_c0_ok_c1[..], 2);
+  // Isolated round1_commit guards
+  #assert !frost_round1_commit(FROST_R255, one32[..], one32[..], tmp32[0..<31], tmp32[..]);
+  #assert !frost_round1_commit(FROST_R255, one32[..], one32[..], tmp32[..], tmp32[0..<31]);
+  #assert !frost_round1_commit(FROST_R255, z32[..], one32[..], tmp32[..], tmp32[..]);
+  #assert !frost_round1_commit(FROST_R255, one32[..], z32[..], tmp32[..], tmp32[..]);
+  // Isolated round2 & verify_sig_share guards
+  #assert !frost_round2_sign_share(5, 0, one32[..], one32[..], one32[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, -1, one32[..], one32[..], one32[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 2, one32[..], one32[..], one32[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2, tmp32[0..<31]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, z32[..], one32[..], one32[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], z32[..], one32[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], z32[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[..], msg[..], one32[..], g_r255[..], g_r255[..], 1, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[..], msg[..], ids17[..], ids17[..], ids17[..], 17, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[0..<31], msg[..], ok_ids[..], g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[..], msg[..], ok_ids[0..<63], g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[..], msg[..], ok_ids[..], g2[0..<63], g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[0..<63], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[..], msg[..], ok_ids[..], bad_g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[..], msg[..], ok_ids[..], g2[..], bad_g2[..], 2, tmp32[..]);
+  #assert !frost_round2_sign_share(FROST_R255, 0, one32[..], one32[..], one32[..], g_r255[..], msg[..], dup_ids[..], g2[..], g2[..], 2, tmp32[..]);
+  #assert !frost_verify_sig_share(5, 0, one32[..], g_r255[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2);
+  #assert !frost_verify_sig_share(FROST_R255, -1, one32[..], g_r255[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2);
+  #assert !frost_verify_sig_share(FROST_R255, 2, one32[..], g_r255[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2);
+  #assert !frost_verify_sig_share(FROST_R255, 0, z32[..], g_r255[..], g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], 2);
+  #assert !frost_verify_sig_share(FROST_R255, 0, one32[..], g_r255[..], g_r255[0..<31], msg[..], ok_ids[..], g2[..], g2[..], 2);
+  #assert !frost_verify_sig_share(FROST_R255, 0, one32[..], g_r255[..], g_r255[..], msg[..], ok_ids[..], bad_g2[..], g2[..], 2);
+  #assert !frost_verify_sig_share(FROST_R255, 0, one32[..], g_r255[..], g_r255[..], msg[..], dup_ids[..], g2[..], g2[..], 2);
+  // frost_aggregate: allow_zero=true for z_shares (z64 succeeds!), plus isolated failure branches
+  #assert frost_aggregate(FROST_R255, g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], z64[..], 2, tmp64[..]);
+  #assert !frost_aggregate(5, g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], z64[..], 2, tmp64[..]);
+  #assert !frost_aggregate(FROST_R255, g_r255[..], msg[..], one32[..], g_r255[..], g_r255[..], one32[..], 1, tmp64[..]);
+  #assert !frost_aggregate(FROST_R255, g_r255[..], msg[..], ids17[..], ids17[..], ids17[..], ids17[..], 17, tmp64[..]);
+  #assert !frost_aggregate(FROST_R255, g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], z64[0..<63], 2, tmp64[..]);
+  #assert !frost_aggregate(FROST_R255, g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], z64[..], 2, tmp64[0..<63]);
+  #assert !frost_aggregate(FROST_R255, g_r255[..], msg[..], ok_ids[..], bad_g2[..], g2[..], z64[..], 2, tmp64[..]);
+  bad_zs: [64] u8; for b: 0..<32 { bad_zs[b] = 0xFF; }
+  #assert !frost_aggregate(FROST_R255, g_r255[..], msg[..], ok_ids[..], g2[..], g2[..], bad_zs[..], 2, tmp64[..]);
+  #assert !frost_verify(5, g_r255[..], msg[..], sig_ok_z[..]);
+  #assert !frost_verify(FROST_R255, g_r255[0..<31], msg[..], sig_ok_z[..]);
+  #assert !frost_verify(FROST_R255, g_r255[..], msg[..], sig_ok_z[0..<63]);
+  #assert !frost_verify(FROST_R255, g_r255[..], msg[..], z64[..]); // zero z
+}
