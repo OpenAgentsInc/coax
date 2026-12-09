@@ -1,0 +1,503 @@
+// Reproducible Coax Cryptography Benchmark Suite (Hashes, MAC/KDF, Ciphers/AEAD,
+// Curves, Pairings/Protocols, Post-Quantum).
+//
+// Build & run natively (Apple Silicon / x86_64):
+//   ./coax/bin/coax c --release coax/perf/crypto-bench.coax -o /tmp/crypto-bench.c
+//   clang -O3 -mcpu=native -Wl,-stack_size,0x4000000 -I coax/platform /tmp/crypto-bench.c \
+//     coax/platform/process-native.c coax/platform/sha256-fast.c coax/platform/aes-gcm-fast.c \
+//     -o /tmp/crypto-bench
+//   /tmp/crypto-bench
+//
+// Emits machine-parseable rows:
+//   BENCH|<category>|<name>|<ns_per_op>|<bytes>|<iters>|<check_hex>
+#import "Basic";
+#run_steps 250000000;
+#load "../lib/sys/proc.coax";
+#load "../lib/crypto/sha256.coax";
+#load "../lib/crypto/sha512.coax";
+#load "../lib/crypto/sha3.coax";
+#load "../lib/crypto/sha3_addons.coax";
+#load "../lib/crypto/blake3.coax";
+#load "../lib/crypto/blake2b.coax";
+#load "../lib/crypto/blake2s.coax";
+#load "../lib/crypto/ripemd160.coax";
+#load "../lib/crypto/hkdf.coax";
+#load "../lib/crypto/pbkdf2.coax";
+#load "../lib/crypto/scrypt_nip49.coax";
+#load "../lib/crypto/argon2.coax";
+#load "../lib/crypto/chacha20.coax";
+#load "../lib/crypto/poly1305.coax";
+#load "../lib/crypto/chacha20_poly1305.coax";
+#load "../lib/crypto/xchacha20_poly1305.coax";
+#load "../lib/crypto/aes_gcm.coax";
+#load "../lib/crypto/aes_gcm_fast.coax";
+#load "../lib/crypto/aes_modes.coax";
+#load "../lib/crypto/secp_mult_base_native.coax";
+#load "../lib/crypto/ecdsa_sign.coax";
+#load "../lib/crypto/ecdsa_verify.coax";
+#load "../lib/crypto/ecdh.coax";
+#load "../lib/crypto/schnorr_sign.coax";
+#load "../lib/crypto/schnorr_fast.coax";
+#load "../lib/crypto/x25519.coax";
+#load "../lib/crypto/ed25519.coax";
+#load "../lib/crypto/p256_ecdsa.coax";
+#load "../lib/crypto/p384.coax";
+#load "../lib/crypto/p521.coax";
+#load "../lib/crypto/ristretto255.coax";
+#load "../lib/crypto/hash_to_curve.coax";
+#load "../lib/crypto/elligator_swift.coax";
+#load "../lib/crypto/bn254.coax";
+#load "../lib/crypto/bls12_381.coax";
+#load "../lib/crypto/oprf.coax";
+#load "../lib/crypto/musig2.coax";
+#load "../lib/crypto/frost.coax";
+#load "../lib/crypto/ml_kem.coax";
+#load "../lib/crypto/ml_dsa.coax";
+#load "../lib/crypto/slh_dsa.coax";
+#load "../lib/crypto/xwing.coax";
+
+cb_fill :: (buf: [] u8, seed: int) {
+  for i: 0..<buf.count { buf[i] = cast,trunc(u8) ((i * 31 + seed) & 255); }
+}
+
+cb_hex_digit :: (v: u8) -> u8 {
+  if v < 10 { return cast(u8) (48 + cast(int) v); }
+  return cast(u8) (87 + cast(int) v);
+}
+
+cb_median3 :: (a: int, b: int, c: int) -> int {
+  if a <= b {
+    if b <= c { return b; }
+    if a <= c { return c; }
+    return a;
+  }
+  if a <= c { return a; }
+  if b <= c { return c; }
+  return b;
+}
+
+cb_emit :: (cat: string, name: string, ns_op: int, bytes: int, iters: int, check: [] u8) {
+  hex: [32] u8;
+  n := ifx check.count < 16 then check.count else 16;
+  for i: 0..<n {
+    hex[i * 2] = cb_hex_digit(check[i] >> 4);
+    hex[i * 2 + 1] = cb_hex_digit(check[i] & 15);
+  }
+  print("BENCH|%|%|%|%|%|%\n", cat, name, ns_op, bytes, iters, cast(string) hex[0..<(n * 2)]);
+}
+
+cb_pbkdf2_256 :: (pass16: [] u8, salt16: [] u8, out: [] u8) #effects(all) {
+  state: [832] u8;
+  _ = pb_init_checked(state[..], pass16, salt16, 10000, 32, false);
+  while true {
+    prog := pb_step_checked(state[..], 1024);
+    if prog.phase == PB_DONE || prog.error != 0 { break; }
+  }
+  _ = pb_result_checked(state[..], out, false);
+}
+
+cb_schnorr_sign_all :: (key: [] u8, aux: [] u8, msg: [] u8, work: [] SignWork, out: [] u8) -> int #effects(all) {
+  work[0] = SignWork.{};
+  while true {
+    st := schnorr_sign_step(key, aux, msg, work, out, false);
+    if st != SIGN_MORE { return st; }
+  }
+  return SIGN_REFUSED;
+}
+
+#test "crypto-bench helper smoke" {
+  #assert cb_median3(3, 1, 2) == 2 && cb_median3(1, 3, 2) == 2 && cb_median3(5, 5, 1) == 5;
+  b: [4] u8; cb_fill(b[..], 1);
+  #assert b[0] == 1 && b[1] == 32;
+}
+
+cb_bench_scrypt :: (pass16: [] u8, salt16: [] u8) -> u64 #effects(all) {
+  scrypt_mem: [16777216] u8;
+  sc_st: [1] Nip49Scrypt;
+  out32: [32] u8;
+  sink: u64 = 0;
+  t0 := proc_now_ns();
+  for _: 0..<15 {
+    _ = nip49_scrypt_start(sc_st[..], pass16, salt16, scrypt_mem[..], 14, false);
+    while sc_st[0].romix[0].phase != ROMIX_DONE {
+      if !nip49_scrypt_step(sc_st[..], scrypt_mem[..], 64, false) { break; }
+    }
+    _ = nip49_scrypt_finish(sc_st[..], out32[..], false);
+    sink = sink * 31 + cast(u64) out32[0];
+  }
+  cb_emit("mac_kdf", "scrypt_N16384_r8_p1", (proc_now_ns() - t0) / 15, 0, 15, out32[..]);
+  return sink;
+}
+
+cb_bench_argon2 :: (pass16: [] u8, salt16: [] u8) -> u64 #effects(all) {
+  argon_mem: [2097152] u64;
+  out32: [32] u8;
+  empty_b: [1] u8; empty := empty_b[0..<0];
+  sink: u64 = 0;
+  _ = argon2id_hash_raw(pass16, salt16, empty, empty, 1, 16384, 1, argon_mem[..], out32[..]);
+  t0 := proc_now_ns();
+  for _: 0..<20 {
+    _ = argon2id_hash_raw(pass16, salt16, empty, empty, 1, 16384, 1, argon_mem[..], out32[..]);
+    sink = sink * 31 + cast(u64) out32[0];
+  }
+  cb_emit("mac_kdf", "argon2id_t1_16MiB_p1", (proc_now_ns() - t0) / 20, 0, 20, out32[..]);
+  return sink;
+}
+
+main :: () #effects(all) {
+  msg32: [32] u8; msg64: [64] u8; msg1k: [1024] u8; msg64k: [65536] u8; g_msg1m: [1048576] u8;
+  g_out_c: [1048592] u8;
+  key32: [32] u8; nonce12: [12] u8; nonce24: [24] u8; aad16: [16] u8;
+  pass16: [16] u8; salt16: [16] u8; aux32: [32] u8;
+  out32: [32] u8; out64: [64] u8; out20: [20] u8; out16: [16] u8;
+  empty_b: [1] u8; empty := empty_b[0..<0];
+  sink: u64 = 0;
+
+  cb_fill(msg32[..], 1); cb_fill(msg64[..], 2); cb_fill(msg1k[..], 3);
+  cb_fill(msg64k[..], 4); cb_fill(g_msg1m[..], 5);
+  cb_fill(key32[..], 0x11); cb_fill(nonce12[..], 0x22); cb_fill(nonce24[..], 0x33);
+  cb_fill(aad16[..], 0x44); cb_fill(pass16[..], 0x55); cb_fill(salt16[..], 0x66);
+  cb_fill(aux32[..], 0x77);
+
+  // ========================== 1. HASHES (32B & 1MB) ==========================
+  {
+    n32 := 400000; n1m := 300;
+    t0 := proc_now_ns(); for _: 0..<n32 { _ = sha256_hash_checked(msg32[..], out32[..], false); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "sha256_32B", (proc_now_ns() - t0) / n32, 32, n32, out32[..]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = sha256_hash_checked(g_msg1m[..], out32[..], false); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "sha256_1MB", (proc_now_ns() - t0) / n1m, 1048576, n1m, out32[..]);
+
+    t0 = proc_now_ns(); for _: 0..<n32 { _ = sha512_hash_checked(msg32[..], out64[..], false); sink = sink * 31 + cast(u64) out64[0]; }
+    cb_emit("hash", "sha512_32B", (proc_now_ns() - t0) / n32, 32, n32, out64[..]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = sha512_hash_checked(g_msg1m[..], out64[..], false); sink = sink * 31 + cast(u64) out64[0]; }
+    cb_emit("hash", "sha512_1MB", (proc_now_ns() - t0) / n1m, 1048576, n1m, out64[..]);
+
+    t0 = proc_now_ns(); for _: 0..<n32 { _ = sha3_256_bytes(msg32[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "sha3_256_32B", (proc_now_ns() - t0) / n32, 32, n32, out32[..]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = sha3_256_bytes(g_msg1m[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "sha3_256_1MB", (proc_now_ns() - t0) / n1m, 1048576, n1m, out32[..]);
+
+    t0 = proc_now_ns(); for _: 0..<n32 { _ = shake256_bytes(msg32[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "shake256_32_32B", (proc_now_ns() - t0) / n32, 32, n32, out32[..]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = shake256_bytes(g_msg1m[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "shake256_32_1MB", (proc_now_ns() - t0) / n1m, 1048576, n1m, out32[..]);
+
+    t0 = proc_now_ns(); for _: 0..<n32 { _ = blake3_hash(msg32[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "blake3_32B", (proc_now_ns() - t0) / n32, 32, n32, out32[..]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = blake3_hash(g_msg1m[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "blake3_1MB", (proc_now_ns() - t0) / n1m, 1048576, n1m, out32[..]);
+
+    t0 = proc_now_ns(); for _: 0..<n32 { _ = blake2b_hash(msg32[..], out64[..]); sink = sink * 31 + cast(u64) out64[0]; }
+    cb_emit("hash", "blake2b_512_32B", (proc_now_ns() - t0) / n32, 32, n32, out64[..]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = blake2b_hash(g_msg1m[..], out64[..]); sink = sink * 31 + cast(u64) out64[0]; }
+    cb_emit("hash", "blake2b_512_1MB", (proc_now_ns() - t0) / n1m, 1048576, n1m, out64[..]);
+
+    t0 = proc_now_ns(); for _: 0..<n32 { _ = blake2s_hash(msg32[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "blake2s_256_32B", (proc_now_ns() - t0) / n32, 32, n32, out32[..]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = blake2s_hash(g_msg1m[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "blake2s_256_1MB", (proc_now_ns() - t0) / n1m, 1048576, n1m, out32[..]);
+
+    t0 = proc_now_ns(); for _: 0..<n32 { _ = ripemd160_hash_checked(msg32[..], out20[..], false); sink = sink * 31 + cast(u64) out20[0]; }
+    cb_emit("hash", "ripemd160_32B", (proc_now_ns() - t0) / n32, 32, n32, out20[..]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = ripemd160_hash_checked(g_msg1m[..], out20[..], false); sink = sink * 31 + cast(u64) out20[0]; }
+    cb_emit("hash", "ripemd160_1MB", (proc_now_ns() - t0) / n1m, 1048576, n1m, out20[..]);
+
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = turboshake128(g_msg1m[..], 0x1F, out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "turboshake128_1MB", (proc_now_ns() - t0) / n1m, 1048576, n1m, out32[..]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = kt128(g_msg1m[..], empty, out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("hash", "kt128_1MB", (proc_now_ns() - t0) / n1m, 1048576, n1m, out32[..]);
+  }
+
+  // ========================== 2. MAC & KDF ==========================
+  {
+    t0 := proc_now_ns(); for _: 0..<200000 { _ = hmac_sha256_checked(key32[..], msg32[..], out32[..], false); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("mac_kdf", "hmac_sha256_32B", (proc_now_ns() - t0) / 200000, 32, 200000, out32[..]);
+    t0 = proc_now_ns(); for _: 0..<100000 { _ = hmac_sha256_checked(key32[..], msg1k[..], out32[..], false); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("mac_kdf", "hmac_sha256_1KB", (proc_now_ns() - t0) / 100000, 1024, 100000, out32[..]);
+
+    prk: [32] u8;
+    t0 = proc_now_ns();
+    for _: 0..<100000 {
+      _ = hkdf_extract_checked(salt16[..], key32[..], prk[..], false);
+      _ = hkdf_expand_checked(prk[..], aad16[..], out32[..], 32, false);
+      sink = sink * 31 + cast(u64) out32[0];
+    }
+    cb_emit("mac_kdf", "hkdf_sha256_32B", (proc_now_ns() - t0) / 100000, 32, 100000, out32[..]);
+
+    cb_pbkdf2_256(pass16[..], salt16[..], out32[..]);
+    t0 = proc_now_ns(); for _: 0..<40 { cb_pbkdf2_256(pass16[..], salt16[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("mac_kdf", "pbkdf2_sha256_10k", (proc_now_ns() - t0) / 40, 0, 40, out32[..]);
+
+    _ = pbkdf2_hmac_sha512(pass16[..], salt16[..], 10000, out64[..]);
+    t0 = proc_now_ns(); for _: 0..<40 { _ = pbkdf2_hmac_sha512(pass16[..], salt16[..], 10000, out64[..]); sink = sink * 31 + cast(u64) out64[0]; }
+    cb_emit("mac_kdf", "pbkdf2_sha512_10k", (proc_now_ns() - t0) / 40, 0, 40, out64[..]);
+
+    sink ^= cb_bench_scrypt(pass16[..], salt16[..]);
+    sink ^= cb_bench_argon2(pass16[..], salt16[..]);
+  }
+
+  // ========================== 3. CIPHERS & AEAD ==========================
+  {
+    p1m := g_msg1m[0..<1048560];
+    n64 := 200000; n1m := 300;
+    t0 := proc_now_ns(); for _: 0..<n64 { _ = chacha20_xor_checked(key32[..], nonce12[..], 0, msg64[..], g_out_c[0..<64], false); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "chacha20_64B", (proc_now_ns() - t0) / n64, 64, n64, g_out_c[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = chacha20_xor_checked(key32[..], nonce12[..], 0, p1m, g_out_c[0..<1048560], false); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "chacha20_1MB", (proc_now_ns() - t0) / n1m, 1048560, n1m, g_out_c[0..<16]);
+
+    t0 = proc_now_ns(); for _: 0..<n64 { _ = poly1305_checked(key32[..], msg64[..], out16[..], false); sink = sink * 31 + cast(u64) out16[0]; }
+    cb_emit("cipher", "poly1305_64B", (proc_now_ns() - t0) / n64, 64, n64, out16[..]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = poly1305_checked(key32[..], p1m, out16[..], false); sink = sink * 31 + cast(u64) out16[0]; }
+    cb_emit("cipher", "poly1305_1MB", (proc_now_ns() - t0) / n1m, 1048560, n1m, out16[..]);
+
+    t0 = proc_now_ns(); for _: 0..<n64 { _ = chacha20_poly1305_seal(key32[..], nonce12[..], aad16[..], msg64[..], g_out_c[0..<80], false); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "chacha20poly1305_seal_64B", (proc_now_ns() - t0) / n64, 64, n64, g_out_c[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = chacha20_poly1305_seal(key32[..], nonce12[..], aad16[..], p1m, g_out_c[0..<1048576], false); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "chacha20poly1305_seal_1MB", (proc_now_ns() - t0) / n1m, 1048560, n1m, g_out_c[0..<16]);
+
+    t0 = proc_now_ns(); for _: 0..<n64 { _ = xcp_seal(key32[..], nonce24[..], aad16[..], msg64[..], g_out_c[0..<80], false); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "xchacha20poly1305_seal_64B", (proc_now_ns() - t0) / n64, 64, n64, g_out_c[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<n1m { _ = xcp_seal(key32[..], nonce24[..], aad16[..], p1m, g_out_c[0..<1048576], false); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "xchacha20poly1305_seal_1MB", (proc_now_ns() - t0) / n1m, 1048560, n1m, g_out_c[0..<16]);
+
+    t0 = proc_now_ns(); for _: 0..<n64 { _ = aes_gcm_fast_seal(key32[..], nonce12[..], aad16[..], msg64[..], g_out_c[0..<80]); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "aes256_gcm_seal_64B", (proc_now_ns() - t0) / n64, 64, n64, g_out_c[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<500 { _ = aes_gcm_fast_seal(key32[..], nonce12[..], aad16[..], p1m, g_out_c[0..<1048576]); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "aes256_gcm_seal_1MB", (proc_now_ns() - t0) / 500, 1048560, 500, g_out_c[0..<16]);
+
+    t0 = proc_now_ns(); for _: 0..<50 { _ = aes256_gcm_seal(key32[..], nonce12[..], aad16[..], p1m, g_out_c[0..<1048576]); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "aes256_gcm_ct_seal_1MB", (proc_now_ns() - t0) / 50, 1048560, 50, g_out_c[0..<16]);
+
+    t0 = proc_now_ns(); for _: 0..<10000 { _ = aes_gcm_siv_seal(key32[..], nonce12[..], aad16[..], msg64[..], g_out_c[0..<80]); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "aes256_gcmsiv_seal_64B", (proc_now_ns() - t0) / 10000, 64, 10000, g_out_c[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<200 { _ = aes_gcm_siv_seal(key32[..], nonce12[..], aad16[..], msg64k[..], g_out_c[0..<65552]); sink = sink * 31 + cast(u64) g_out_c[0]; }
+    cb_emit("cipher", "aes256_gcmsiv_seal_64KB", (proc_now_ns() - t0) / 200, 65536, 200, g_out_c[0..<16]);
+  }
+
+  // ========================== 4. ELLIPTIC CURVES ==========================
+  {
+    hash32: [32] u8; _ = sha256_hash_checked(msg32[..], hash32[..], false);
+    sk32: [32] u8; sk32[0] = 0x12; sk32[31] = 7;
+    sk32b: [32] u8; sk32b[0] = 0x34; sk32b[31] = 11;
+    secp_pub: [33] u8; secp_xonly: [32] u8; secp_xonly_b: [32] u8;
+    _ = se_encode(smb_multiply_native(sc_load(sk32[..]).value), SE_COMPRESSED, secp_pub[..]);
+    _ = se_encode(smb_multiply_native(sc_load(sk32[..]).value), SE_XONLY, secp_xonly[..]);
+    _ = se_encode(smb_multiply_native(sc_load(sk32b[..]).value), SE_XONLY, secp_xonly_b[..]);
+
+    t0 := proc_now_ns();
+    for _: 0..<4000 { _ = se_encode(smb_multiply_native(sc_load(sk32[..]).value), SE_COMPRESSED, secp_pub[..]); sink = sink * 31 + cast(u64) secp_pub[1]; }
+    cb_emit("curve", "secp256k1_pubkey", (proc_now_ns() - t0) / 4000, 0, 4000, secp_pub[..]);
+
+    ecdsa_sig: [64] u8; ec_work: [1] EcdsaWork;
+    _ = ecdsa_sign(sk32[..], hash32[..], ec_work[..], ecdsa_sig[..], false);
+    t0 = proc_now_ns(); for _: 0..<3000 { _ = ecdsa_sign(sk32[..], hash32[..], ec_work[..], ecdsa_sig[..], false); sink = sink * 31 + cast(u64) ecdsa_sig[0]; }
+    cb_emit("curve", "secp256k1_ecdsa_sign", (proc_now_ns() - t0) / 3000, 0, 3000, ecdsa_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { if ecdsa_verify_vartime(hash32[..], secp_pub[..], ecdsa_sig[..], true) { sink += 1; } }
+    cb_emit("curve", "secp256k1_ecdsa_verify", (proc_now_ns() - t0) / 2000, 0, 2000, empty);
+
+    ecdh_work: [1] EcdhScratch;
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = ecdh_stage(sk32[..], secp_xonly_b[..], ecdh_work[..]); sink = sink * 31 + cast(u64) ecdh_work[0].staged[0]; }
+    cb_emit("curve", "secp256k1_ecdh", (proc_now_ns() - t0) / 2000, 0, 2000, ecdh_work[0].staged[..]);
+
+    schnorr_sig: [64] u8; sch_work: [1] SignWork;
+    _ = cb_schnorr_sign_all(sk32[..], aux32[..], msg32[..], sch_work[..], schnorr_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = cb_schnorr_sign_all(sk32[..], aux32[..], msg32[..], sch_work[..], schnorr_sig[..]); sink = sink * 31 + cast(u64) schnorr_sig[0]; }
+    cb_emit("curve", "secp256k1_schnorr_sign", (proc_now_ns() - t0) / 2000, 0, 2000, schnorr_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { if schnorr_fast_verify_vartime(msg32[..], secp_xonly[..], schnorr_sig[..]) { sink += 1; } }
+    cb_emit("curve", "secp256k1_schnorr_verify", (proc_now_ns() - t0) / 2000, 0, 2000, empty);
+
+    xsk: [32] u8; xpk: [32] u8; xss: [32] u8; cb_fill(xsk[..], 7);
+    _ = x25519_public_from_secret(xsk[..], xpk[..]);
+    t0 = proc_now_ns(); for _: 0..<4000 { _ = x25519_ecdh(xsk[..], xpk[..], xss[..]); sink = sink * 31 + cast(u64) xss[0]; }
+    cb_emit("curve", "x25519_ecdh", (proc_now_ns() - t0) / 4000, 0, 4000, xss[..]);
+
+    ed_seed: [32] u8; ed_pk: [32] u8; ed_sig: [64] u8; cb_fill(ed_seed[..], 11);
+    _ = ed25519_public_key(ed_seed[..], ed_pk[..]);
+    _ = ed25519_sign(ed_seed[..], msg32[..], ed_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<4000 { _ = ed25519_sign(ed_seed[..], msg32[..], ed_sig[..]); sink = sink * 31 + cast(u64) ed_sig[0]; }
+    cb_emit("curve", "ed25519_sign", (proc_now_ns() - t0) / 4000, 0, 4000, ed_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { if ed25519_verify(ed_sig[..], msg32[..], ed_pk[..]) { sink += 1; } }
+    cb_emit("curve", "ed25519_verify", (proc_now_ns() - t0) / 2000, 0, 2000, empty);
+
+    p2_sk: [32] u8; p2_pk: [65] u8; p2_sig: [64] u8; cb_fill(p2_sk[..], 31); p2_sk[0] = 0x11;
+    _ = p256_public_key(p2_sk[..], p2_pk[..]);
+    _ = p256_sign(p2_sk[..], msg32[..], p2_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<3000 { _ = p256_sign(p2_sk[..], msg32[..], p2_sig[..]); sink = sink * 31 + cast(u64) p2_sig[0]; }
+    cb_emit("curve", "p256_ecdsa_sign", (proc_now_ns() - t0) / 3000, 0, 3000, p2_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { if p256_verify(msg32[..], p2_pk[..], p2_sig[..], false) { sink += 1; } }
+    cb_emit("curve", "p256_ecdsa_verify", (proc_now_ns() - t0) / 2000, 0, 2000, empty);
+
+    p3_sk: [48] u8; p3_pk: [97] u8; p3_h: [48] u8; p3_sig: [96] u8;
+    cb_fill(p3_sk[..], 41); p3_sk[0] = 0x11; cb_fill(p3_h[..], 43);
+    _ = p384_public_key(p3_sk[..], p3_pk[..]);
+    _ = p384_sign(p3_sk[..], p3_h[..], p3_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<1000 { _ = p384_sign(p3_sk[..], p3_h[..], p3_sig[..]); sink = sink * 31 + cast(u64) p3_sig[0]; }
+    cb_emit("curve", "p384_ecdsa_sign", (proc_now_ns() - t0) / 1000, 0, 1000, p3_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<500 { if p384_verify(p3_h[..], p3_pk[..], p3_sig[..], false) { sink += 1; } }
+    cb_emit("curve", "p384_ecdsa_verify", (proc_now_ns() - t0) / 500, 0, 500, empty);
+
+    p5_sk: [66] u8; p5_pk: [133] u8; p5_h: [64] u8; p5_sig: [132] u8;
+    cb_fill(p5_sk[..], 51); p5_sk[0] = 0x00; p5_sk[1] = 0x11; cb_fill(p5_h[..], 53);
+    _ = p521_public_key(p5_sk[..], p5_pk[..]);
+    _ = p521_sign(p5_sk[..], p5_h[..], p5_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<500 { _ = p521_sign(p5_sk[..], p5_h[..], p5_sig[..]); sink = sink * 31 + cast(u64) p5_sig[0]; }
+    cb_emit("curve", "p521_ecdsa_sign", (proc_now_ns() - t0) / 500, 0, 500, p5_sig[..]);
+    t0 = proc_now_ns(); for _: 0..<300 { if p521_verify(p5_h[..], p5_pk[..], p5_sig[..], false) { sink += 1; } }
+    cb_emit("curve", "p521_ecdsa_verify", (proc_now_ns() - t0) / 300, 0, 300, empty);
+  }
+
+  // ========================== 5. PAIRINGS & PROTOCOLS ==========================
+  {
+    sc: [32] u8; sc[0] = 0x42; sc[15] = 0x99; sc[30] = 0x11;
+    s_ed := ed_load(sc[..]);
+    t0 := proc_now_ns(); for _: 0..<5000 { ristretto255_encode(ristretto255_base_mul(s_ed), out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("protocol", "ristretto255_base_mul", (proc_now_ns() - t0) / 5000, 0, 5000, out32[..]);
+
+    abc := [3] u8.['a', 'b', 'c'];
+    p2_dst_s := "P256_XMD:SHA-256_SSWU_RO_"; p2_dst: [25] u8; for i: 0..<25 { p2_dst[i] = p2_dst_s[i]; }
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = hash_to_curve_p256(abc[..], p2_dst[..], out64[..]); sink = sink * 31 + cast(u64) out64[0]; }
+    cb_emit("protocol", "hash_to_curve_p256", (proc_now_ns() - t0) / 2000, 0, 2000, out64[..]);
+
+    priv1: [32] u8; ell_theirs: [64] u8;
+    _ = cb_unhex("61062ea5071d800bbfd59e2e8b53d47d194b095ae5a4df04936b49772ef0d4d7", priv1[..]);
+    _ = cb_unhex("a4a94dfce69b4a2a0a099313d10f9f7e7d649d60501c9e1d274c300e0d89aafaffffffffffffffffffffffffffffffffffffffffffffffffffffffff8faf88d5", ell_theirs[..]);
+    t0 = proc_now_ns(); for _: 0..<5000 { _ = ellswift_decode(ell_theirs[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("protocol", "ellswift_decode", (proc_now_ns() - t0) / 5000, 0, 5000, out32[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = ellswift_ecdh_xonly(priv1[..], ell_theirs[..], out32[..]); sink = sink * 31 + cast(u64) out32[0]; }
+    cb_emit("protocol", "ellswift_ecdh_xonly", (proc_now_ns() - t0) / 2000, 0, 2000, out32[..]);
+
+    g1: [64] u8; g1[31] = 1; g1[63] = 2;
+    g2: [128] u8; g2_out: [128] u8;
+    _ = cb_unhex("198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa", g2[..]);
+    s_bn: [32] u8; _ = cb_unhex("183227397098d014dc2822db40c0ac2ecbc0b548b438e5469e10460b6c3e7ea3", s_bn[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = bn254_g1_mul(g1[..], s_bn[..], out64[..]); sink = sink * 31 + cast(u64) out64[0]; }
+    cb_emit("curve_extra", "bn254_g1_mul", (proc_now_ns() - t0) / 2000, 0, 2000, out64[..]);
+    t0 = proc_now_ns(); for _: 0..<500 { _ = bn254_g2_mul(g2[..], s_bn[..], g2_out[..]); sink = sink * 31 + cast(u64) g2_out[0]; }
+    cb_emit("curve_extra", "bn254_g2_mul", (proc_now_ns() - t0) / 500, 0, 500, g2_out[0..<16]);
+    pair_bn: [192] u8;
+    for i: 0..<64 { pair_bn[i] = g1[i]; }
+    for i: 0..<128 { pair_bn[64 + i] = g2[i]; }
+    t0 = proc_now_ns(); for _: 0..<500 { if bn254_pairing_check(pair_bn[..], 1) == 1 { sink += 1; } }
+    cb_emit("curve_extra", "bn254_pairing", (proc_now_ns() - t0) / 500, 0, 500, empty);
+
+    dst_s := "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_";
+    dst: [43] u8; for i: 0..<43 { dst[i] = dst_s[i]; }
+    sk_bls: [32] u8; pk_bls: [48] u8; sig_bls: [96] u8;
+    _ = cb_unhex("28b90deaf189015d3a325908c5e0e4bf00f84f7e639b056ff82d7e70b6eede4c", sk_bls[..]);
+    _ = bls12_381_pk_from_sk(sk_bls[..], pk_bls[..]);
+    _ = bls12_381_sign(sk_bls[..], abc[..], dst[..], sig_bls[..]);
+    t0 = proc_now_ns(); for _: 0..<500 { _ = bls12_381_pk_from_sk(sk_bls[..], pk_bls[..]); sink = sink * 31 + cast(u64) pk_bls[0]; }
+    cb_emit("curve_extra", "bls12_381_pk_from_sk", (proc_now_ns() - t0) / 500, 0, 500, pk_bls[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<250 { _ = bls12_381_sign(sk_bls[..], abc[..], dst[..], sig_bls[..]); sink = sink * 31 + cast(u64) sig_bls[0]; }
+    cb_emit("curve_extra", "bls12_381_sign", (proc_now_ns() - t0) / 250, 0, 250, sig_bls[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<250 { if bls12_381_verify(pk_bls[..], abc[..], dst[..], sig_bls[..]) { sink += 1; } }
+    cb_emit("curve_extra", "bls12_381_verify", (proc_now_ns() - t0) / 250, 0, 250, empty);
+
+    oprf_sk: [32] u8; oprf_pk: [32] u8; oprf_out: [64] u8;
+    _ = oprf_derive_keypair(OPRF_SUITE_R255, OPRF_MODE_OPRF, msg32[..], empty, oprf_sk[..], oprf_pk[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = oprf_evaluate(OPRF_SUITE_R255, OPRF_MODE_OPRF, oprf_sk[..], abc[..], oprf_out[..]); sink = sink * 31 + cast(u64) oprf_out[0]; }
+    cb_emit("protocol", "oprf_r255_evaluate", (proc_now_ns() - t0) / 2000, 0, 2000, oprf_out[..]);
+  }
+
+  // ========================== 6. POST-QUANTUM (PQC) ==========================
+  {
+    seed64: [64] u8; m32: [32] u8; cb_fill(seed64[..], 7); cb_fill(m32[..], 19);
+    ek512: [MLKEM512_EK_BYTES] u8; dk512: [MLKEM512_DK_BYTES] u8; ct512: [MLKEM512_CT_BYTES] u8; ss: [32] u8;
+    ek768: [MLKEM768_EK_BYTES] u8; dk768: [MLKEM768_DK_BYTES] u8; ct768: [MLKEM768_CT_BYTES] u8;
+    ek1024: [MLKEM1024_EK_BYTES] u8; dk1024: [MLKEM1024_DK_BYTES] u8; ct1024: [MLKEM1024_CT_BYTES] u8;
+    _ = mlkem512_keygen_internal(seed64[..], ek512[..], dk512[..]);
+    _ = mlkem512_encaps_internal(ek512[..], m32[..], ct512[..], ss[..]);
+    _ = mlkem768_keygen_internal(seed64[..], ek768[..], dk768[..]);
+    _ = mlkem768_encaps_internal(ek768[..], m32[..], ct768[..], ss[..]);
+    _ = mlkem1024_keygen_internal(seed64[..], ek1024[..], dk1024[..]);
+    _ = mlkem1024_encaps_internal(ek1024[..], m32[..], ct1024[..], ss[..]);
+
+    t0 := proc_now_ns(); for _: 0..<4000 { _ = mlkem512_keygen_internal(seed64[..], ek512[..], dk512[..]); sink = sink * 31 + cast(u64) ek512[0]; }
+    cb_emit("pqc", "ml_kem512_keygen", (proc_now_ns() - t0) / 4000, 0, 4000, ek512[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<4000 { _ = mlkem512_encaps_internal(ek512[..], m32[..], ct512[..], ss[..]); sink = sink * 31 + cast(u64) ss[0]; }
+    cb_emit("pqc", "ml_kem512_encaps", (proc_now_ns() - t0) / 4000, 0, 4000, ss[..]);
+    t0 = proc_now_ns(); for _: 0..<4000 { _ = mlkem512_decaps_internal(dk512[..], ct512[..], ss[..]); sink = sink * 31 + cast(u64) ss[0]; }
+    cb_emit("pqc", "ml_kem512_decaps", (proc_now_ns() - t0) / 4000, 0, 4000, ss[..]);
+
+    t0 = proc_now_ns(); for _: 0..<3000 { _ = mlkem768_keygen_internal(seed64[..], ek768[..], dk768[..]); sink = sink * 31 + cast(u64) ek768[0]; }
+    cb_emit("pqc", "ml_kem768_keygen", (proc_now_ns() - t0) / 3000, 0, 3000, ek768[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<3000 { _ = mlkem768_encaps_internal(ek768[..], m32[..], ct768[..], ss[..]); sink = sink * 31 + cast(u64) ss[0]; }
+    cb_emit("pqc", "ml_kem768_encaps", (proc_now_ns() - t0) / 3000, 0, 3000, ss[..]);
+    t0 = proc_now_ns(); for _: 0..<3000 { _ = mlkem768_decaps_internal(dk768[..], ct768[..], ss[..]); sink = sink * 31 + cast(u64) ss[0]; }
+    cb_emit("pqc", "ml_kem768_decaps", (proc_now_ns() - t0) / 3000, 0, 3000, ss[..]);
+
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = mlkem1024_keygen_internal(seed64[..], ek1024[..], dk1024[..]); sink = sink * 31 + cast(u64) ek1024[0]; }
+    cb_emit("pqc", "ml_kem1024_keygen", (proc_now_ns() - t0) / 2000, 0, 2000, ek1024[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = mlkem1024_encaps_internal(ek1024[..], m32[..], ct1024[..], ss[..]); sink = sink * 31 + cast(u64) ss[0]; }
+    cb_emit("pqc", "ml_kem1024_encaps", (proc_now_ns() - t0) / 2000, 0, 2000, ss[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = mlkem1024_decaps_internal(dk1024[..], ct1024[..], ss[..]); sink = sink * 31 + cast(u64) ss[0]; }
+    cb_emit("pqc", "ml_kem1024_decaps", (proc_now_ns() - t0) / 2000, 0, 2000, ss[..]);
+
+    ws: [1] MlDsaWork;
+    seed32: [32] u8; cb_fill(seed32[..], 13);
+    pk44: [MLDSA44_PK_BYTES] u8; sk44: [MLDSA44_SK_BYTES] u8; sig44: [MLDSA44_SIG_BYTES] u8;
+    pk65: [MLDSA65_PK_BYTES] u8; sk65: [MLDSA65_SK_BYTES] u8; sig65: [MLDSA65_SIG_BYTES] u8;
+    pk87: [MLDSA87_PK_BYTES] u8; sk87: [MLDSA87_SK_BYTES] u8; sig87: [MLDSA87_SIG_BYTES] u8;
+    _ = mldsa44_keygen(ws[..], seed32[..], pk44[..], sk44[..]);
+    _ = mldsa44_sign_det(ws[..], sk44[..], msg32[..], empty, sig44[..]);
+    _ = mldsa65_keygen(ws[..], seed32[..], pk65[..], sk65[..]);
+    _ = mldsa65_sign_det(ws[..], sk65[..], msg32[..], empty, sig65[..]);
+    _ = mldsa87_keygen(ws[..], seed32[..], pk87[..], sk87[..]);
+    _ = mldsa87_sign_det(ws[..], sk87[..], msg32[..], empty, sig87[..]);
+
+    t0 = proc_now_ns(); for _: 0..<1000 { _ = mldsa44_keygen(ws[..], seed32[..], pk44[..], sk44[..]); sink = sink * 31 + cast(u64) pk44[0]; }
+    cb_emit("pqc", "ml_dsa44_keygen", (proc_now_ns() - t0) / 1000, 0, 1000, pk44[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<500 { _ = mldsa44_sign_det(ws[..], sk44[..], msg32[..], empty, sig44[..]); sink = sink * 31 + cast(u64) sig44[0]; }
+    cb_emit("pqc", "ml_dsa44_sign", (proc_now_ns() - t0) / 500, 0, 500, sig44[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<1000 { if mldsa44_verify(ws[..], pk44[..], msg32[..], empty, sig44[..]) { sink += 1; } }
+    cb_emit("pqc", "ml_dsa44_verify", (proc_now_ns() - t0) / 1000, 0, 1000, empty);
+
+    t0 = proc_now_ns(); for _: 0..<600 { _ = mldsa65_keygen(ws[..], seed32[..], pk65[..], sk65[..]); sink = sink * 31 + cast(u64) pk65[0]; }
+    cb_emit("pqc", "ml_dsa65_keygen", (proc_now_ns() - t0) / 600, 0, 600, pk65[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<300 { _ = mldsa65_sign_det(ws[..], sk65[..], msg32[..], empty, sig65[..]); sink = sink * 31 + cast(u64) sig65[0]; }
+    cb_emit("pqc", "ml_dsa65_sign", (proc_now_ns() - t0) / 300, 0, 300, sig65[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<600 { if mldsa65_verify(ws[..], pk65[..], msg32[..], empty, sig65[..]) { sink += 1; } }
+    cb_emit("pqc", "ml_dsa65_verify", (proc_now_ns() - t0) / 600, 0, 600, empty);
+
+    t0 = proc_now_ns(); for _: 0..<500 { _ = mldsa87_keygen(ws[..], seed32[..], pk87[..], sk87[..]); sink = sink * 31 + cast(u64) pk87[0]; }
+    cb_emit("pqc", "ml_dsa87_keygen", (proc_now_ns() - t0) / 500, 0, 500, pk87[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<300 { _ = mldsa87_sign_det(ws[..], sk87[..], msg32[..], empty, sig87[..]); sink = sink * 31 + cast(u64) sig87[0]; }
+    cb_emit("pqc", "ml_dsa87_sign", (proc_now_ns() - t0) / 300, 0, 300, sig87[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<500 { if mldsa87_verify(ws[..], pk87[..], msg32[..], empty, sig87[..]) { sink += 1; } }
+    cb_emit("pqc", "ml_dsa87_verify", (proc_now_ns() - t0) / 500, 0, 500, empty);
+
+    sws: [1] SlhDsaWork;
+    s48: [48] u8; cb_fill(s48[..], 3);
+    spk: [32] u8; ssk: [64] u8; ssig: [17088] u8;
+    _ = slh_keygen(SLH_ALG_SHA2_128F, sws[..], s48[..], spk[..], ssk[..]);
+    _ = slh_sign_det(SLH_ALG_SHA2_128F, sws[..], ssk[..], msg32[..], empty, ssig[..]);
+    t0 = proc_now_ns(); for _: 0..<200 { _ = slh_keygen(SLH_ALG_SHA2_128F, sws[..], s48[..], spk[..], ssk[..]); sink = sink * 31 + cast(u64) spk[0]; }
+    cb_emit("pqc", "slh_dsa_sha2_128f_keygen", (proc_now_ns() - t0) / 200, 0, 200, spk[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<10 { _ = slh_sign_det(SLH_ALG_SHA2_128F, sws[..], ssk[..], msg32[..], empty, ssig[..]); sink = sink * 31 + cast(u64) ssig[0]; }
+    cb_emit("pqc", "slh_dsa_sha2_128f_sign", (proc_now_ns() - t0) / 10, 0, 10, ssig[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<100 { if slh_verify(SLH_ALG_SHA2_128F, sws[..], spk[..], msg32[..], empty, ssig[..]) { sink += 1; } }
+    cb_emit("pqc", "slh_dsa_sha2_128f_verify", (proc_now_ns() - t0) / 100, 0, 100, empty);
+
+    _ = slh_keygen(SLH_ALG_SHAKE_128F, sws[..], s48[..], spk[..], ssk[..]);
+    _ = slh_sign_det(SLH_ALG_SHAKE_128F, sws[..], ssk[..], msg32[..], empty, ssig[..]);
+    t0 = proc_now_ns(); for _: 0..<200 { _ = slh_keygen(SLH_ALG_SHAKE_128F, sws[..], s48[..], spk[..], ssk[..]); sink = sink * 31 + cast(u64) spk[0]; }
+    cb_emit("pqc", "slh_dsa_shake_128f_keygen", (proc_now_ns() - t0) / 200, 0, 200, spk[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<10 { _ = slh_sign_det(SLH_ALG_SHAKE_128F, sws[..], ssk[..], msg32[..], empty, ssig[..]); sink = sink * 31 + cast(u64) ssig[0]; }
+    cb_emit("pqc", "slh_dsa_shake_128f_sign", (proc_now_ns() - t0) / 10, 0, 10, ssig[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<100 { if slh_verify(SLH_ALG_SHAKE_128F, sws[..], spk[..], msg32[..], empty, ssig[..]) { sink += 1; } }
+    cb_emit("pqc", "slh_dsa_shake_128f_verify", (proc_now_ns() - t0) / 100, 0, 100, empty);
+
+    xpk: [XWING_PK_BYTES] u8; xsk_e: [XWING_EXPANDED_SK_BYTES] u8;
+    xct: [XWING_CT_BYTES] u8; xss: [XWING_SS_BYTES] u8;
+    _ = xwing_keygen_expanded(seed32[..], xpk[..], xsk_e[..]);
+    _ = xwing_encaps(xpk[..], seed64[..], xct[..], xss[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = xwing_keygen_expanded(seed32[..], xpk[..], xsk_e[..]); sink = sink * 31 + cast(u64) xpk[0]; }
+    cb_emit("pqc_extra", "xwing_mlkem768_x25519_keygen", (proc_now_ns() - t0) / 2000, 0, 2000, xpk[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = xwing_encaps(xpk[..], seed64[..], xct[..], xss[..]); sink = sink * 31 + cast(u64) xss[0]; }
+    cb_emit("pqc_extra", "xwing_mlkem768_x25519_encaps", (proc_now_ns() - t0) / 2000, 0, 2000, xss[..]);
+    t0 = proc_now_ns(); for _: 0..<2000 { _ = xwing_decaps_expanded(xsk_e[..], xct[..], xss[..]); sink = sink * 31 + cast(u64) xss[0]; }
+    cb_emit("pqc_extra", "xwing_mlkem768_x25519_decaps", (proc_now_ns() - t0) / 2000, 0, 2000, xss[..]);
+  }
+
+  print("SINK|%\n", sink);
+}
