@@ -55,6 +55,7 @@
 #load "../lib/crypto/ml_dsa.coax";
 #load "../lib/crypto/slh_dsa.coax";
 #load "../lib/crypto/xwing.coax";
+#load "../lib/crypto/frodokem.coax";
 
 cb_fill :: (buf: [] u8, seed: int) {
   for i: 0..<buf.count { buf[i] = cast,trunc(u8) ((i * 31 + seed) & 255); }
@@ -141,6 +142,41 @@ cb_bench_argon2 :: (pass16: [] u8, salt16: [] u8) -> u64 #effects(all) {
     sink = sink * 31 + cast(u64) out32[0];
   }
   cb_emit("mac_kdf", "argon2id_t1_16MiB_p1", (proc_now_ns() - t0) / 20, 0, 20, out32[..]);
+  return sink;
+}
+
+cb_bench_frodokem :: () -> u64 #effects(all) {
+  sink: u64 = 0;
+  {
+    ws9: [1] Frodo976Workspace;
+    kg9: [FRODO976_KEYGEN_SEED_BYTES] u8; enc9: [FRODO976_ENCAPS_SEED_BYTES] u8;
+    pk9: [FRODO976_PK_BYTES] u8; sk9: [FRODO976_SK_BYTES] u8;
+    ct9: [FRODO976_CT_BYTES] u8; ss9: [FRODO976_SS_BYTES] u8;
+    cb_fill(kg9[..], 23); cb_fill(enc9[..], 29);
+    _ = frodokem976_keygen_internal(ws9[..], kg9[..], pk9[..], sk9[..]);
+    _ = frodokem976_encaps_internal(ws9[..], pk9[..], enc9[..], ct9[..], ss9[..]);
+    t0 := proc_now_ns(); for _: 0..<50 { _ = frodokem976_keygen_internal(ws9[..], kg9[..], pk9[..], sk9[..]); sink = sink * 31 + cast(u64) pk9[0]; }
+    cb_emit("pqc", "frodokem976_shake_keygen", (proc_now_ns() - t0) / 50, 0, 50, pk9[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<50 { _ = frodokem976_encaps_internal(ws9[..], pk9[..], enc9[..], ct9[..], ss9[..]); sink = sink * 31 + cast(u64) ss9[0]; }
+    cb_emit("pqc", "frodokem976_shake_encaps", (proc_now_ns() - t0) / 50, 0, 50, ss9[..]);
+    t0 = proc_now_ns(); for _: 0..<50 { _ = frodokem976_decaps(ws9[..], sk9[..], ct9[..], ss9[..]); sink = sink * 31 + cast(u64) ss9[0]; }
+    cb_emit("pqc", "frodokem976_shake_decaps", (proc_now_ns() - t0) / 50, 0, 50, ss9[..]);
+  }
+  {
+    ws13: [1] Frodo1344Workspace;
+    kg13: [FRODO1344_KEYGEN_SEED_BYTES] u8; enc13: [FRODO1344_ENCAPS_SEED_BYTES] u8;
+    pk13: [FRODO1344_PK_BYTES] u8; sk13: [FRODO1344_SK_BYTES] u8;
+    ct13: [FRODO1344_CT_BYTES] u8; ss13: [FRODO1344_SS_BYTES] u8;
+    cb_fill(kg13[..], 31); cb_fill(enc13[..], 37);
+    _ = frodokem1344_keygen_internal(ws13[..], kg13[..], pk13[..], sk13[..]);
+    _ = frodokem1344_encaps_internal(ws13[..], pk13[..], enc13[..], ct13[..], ss13[..]);
+    t0 := proc_now_ns(); for _: 0..<30 { _ = frodokem1344_keygen_internal(ws13[..], kg13[..], pk13[..], sk13[..]); sink = sink * 31 + cast(u64) pk13[0]; }
+    cb_emit("pqc", "frodokem1344_shake_keygen", (proc_now_ns() - t0) / 30, 0, 30, pk13[0..<16]);
+    t0 = proc_now_ns(); for _: 0..<30 { _ = frodokem1344_encaps_internal(ws13[..], pk13[..], enc13[..], ct13[..], ss13[..]); sink = sink * 31 + cast(u64) ss13[0]; }
+    cb_emit("pqc", "frodokem1344_shake_encaps", (proc_now_ns() - t0) / 30, 0, 30, ss13[..]);
+    t0 = proc_now_ns(); for _: 0..<30 { _ = frodokem1344_decaps(ws13[..], sk13[..], ct13[..], ss13[..]); sink = sink * 31 + cast(u64) ss13[0]; }
+    cb_emit("pqc", "frodokem1344_shake_decaps", (proc_now_ns() - t0) / 30, 0, 30, ss13[..]);
+  }
   return sink;
 }
 
@@ -497,6 +533,8 @@ main :: () #effects(all) {
     cb_emit("pqc_extra", "xwing_mlkem768_x25519_encaps", (proc_now_ns() - t0) / 2000, 0, 2000, xss[..]);
     t0 = proc_now_ns(); for _: 0..<2000 { _ = xwing_decaps_expanded(xsk_e[..], xct[..], xss[..]); sink = sink * 31 + cast(u64) xss[0]; }
     cb_emit("pqc_extra", "xwing_mlkem768_x25519_decaps", (proc_now_ns() - t0) / 2000, 0, 2000, xss[..]);
+
+    sink ^= cb_bench_frodokem();
   }
 
   print("SINK|%\n", sink);

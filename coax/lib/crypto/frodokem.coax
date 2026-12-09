@@ -1,0 +1,799 @@
+// ISO/IEC 18033-2 / NIST PQC FrodoKEM-976-SHAKE (Level 3) and FrodoKEM-1344-SHAKE (Level 5):
+// Unstructured plain Learning-With-Errors (LWE) Key Encapsulation Mechanism.
+//
+// Matrix A generated on the fly per row via SHAKE128(le16(i) || seedA), symmetric
+// discrete-Gaussian CDT noise sampling (`frodo_sample_n`), big-endian 16-bit matrix
+// packing (`q = 2^16`), Fujisaki-Okamoto transform with ISO salt and constant-time
+// implicit rejection, caller-owned workspaces (zero heap), and `defer` secret erasure.
+#load "bytes.coax";
+#load "sha3.coax";
+#authority;
+
+FRODO_NBAR :: 8;
+FRODO_LOGQ :: 16;
+FRODO_BYTES_SEED_A :: 16;
+FRODO_BYTES_Z :: 16;
+FRODO_MAT_SMALL_ELEMS :: 64; // FRODO_NBAR * FRODO_NBAR
+
+// FrodoKEM-976-SHAKE (NIST Level 3, ISO/IEC 18033-2)
+FRODO976_N :: 976;
+FRODO976_B :: 3;
+FRODO976_CRYPTO_BYTES :: 24;
+FRODO976_BYTES_S :: 24;
+FRODO976_BYTES_SEED_SE :: 48;
+FRODO976_BYTES_MU :: 24;
+FRODO976_BYTES_SALT :: 48;
+FRODO976_BYTES_PKHASH :: 24;
+FRODO976_KEYGEN_SEED_BYTES :: 88;  // s (24) || seedSE (48) || z (16)
+FRODO976_ENCAPS_SEED_BYTES :: 72;  // mu (24) || salt (48)
+FRODO976_PK_BYTES :: 15632;        // seedA (16) || pack(B) (15616)
+FRODO976_SK_BYTES :: 31296;        // s (24) || pk (15632) || S^T_le16 (15616) || pkh (24)
+FRODO976_CT_BYTES :: 15792;        // c1 (15616) || c2 (128) || salt (48)
+FRODO976_SS_BYTES :: 24;
+FRODO976_MAT_ELEMS :: 7808;        // 976 * 8
+
+// FrodoKEM-1344-SHAKE (NIST Level 5, ISO/IEC 18033-2)
+FRODO1344_N :: 1344;
+FRODO1344_B :: 4;
+FRODO1344_CRYPTO_BYTES :: 32;
+FRODO1344_BYTES_S :: 32;
+FRODO1344_BYTES_SEED_SE :: 64;
+FRODO1344_BYTES_MU :: 32;
+FRODO1344_BYTES_SALT :: 64;
+FRODO1344_BYTES_PKHASH :: 32;
+FRODO1344_KEYGEN_SEED_BYTES :: 112; // s (32) || seedSE (64) || z (16)
+FRODO1344_ENCAPS_SEED_BYTES :: 96;  // mu (32) || salt (64)
+FRODO1344_PK_BYTES :: 21520;        // seedA (16) || pack(B) (21504)
+FRODO1344_SK_BYTES :: 43088;        // s (32) || pk (21520) || S^T_le16 (21504) || pkh (32)
+FRODO1344_CT_BYTES :: 21696;        // c1 (21504) || c2 (128) || salt (64)
+FRODO1344_SS_BYTES :: 32;
+FRODO1344_MAT_ELEMS :: 10752;       // 1344 * 8
+
+// Zero-centred symmetric CDT thresholds (excluding the redundant final 32767 entry).
+FRODO976_CDF :: [10] u16.[5638, 15915, 23689, 28571, 31116, 32217, 32613, 32731, 32760, 32766];
+FRODO1344_CDF :: [6] u16.[9142, 23462, 30338, 32361, 32725, 32765];
+
+// Caller-owned workspaces keeping ~33–45 KiB off wasm32 / tight native stacks.
+Frodo976Workspace :: struct {
+  m0: [FRODO976_MAT_ELEMS] u16;
+  m1: [FRODO976_MAT_ELEMS] u16;
+  a_row: [FRODO976_N] u16;
+}
+
+Frodo1344Workspace :: struct {
+  m0: [FRODO1344_MAT_ELEMS] u16;
+  m1: [FRODO1344_MAT_ELEMS] u16;
+  a_row: [FRODO1344_N] u16;
+}
+
+FrodoParams :: struct {
+  n: int;
+  b_bits: int;
+  crypto_bytes: int;
+  seed_se_bytes: int;
+  salt_bytes: int;
+  keygen_seed_bytes: int;
+  encaps_seed_bytes: int;
+  pk_bytes: int;
+  sk_bytes: int;
+  ct_bytes: int;
+}
+
+frodo976_params :: () -> FrodoParams #effects(all) {
+  return FrodoParams.{
+    n = FRODO976_N,
+    b_bits = FRODO976_B,
+    crypto_bytes = FRODO976_CRYPTO_BYTES,
+    seed_se_bytes = FRODO976_BYTES_SEED_SE,
+    salt_bytes = FRODO976_BYTES_SALT,
+    keygen_seed_bytes = FRODO976_KEYGEN_SEED_BYTES,
+    encaps_seed_bytes = FRODO976_ENCAPS_SEED_BYTES,
+    pk_bytes = FRODO976_PK_BYTES,
+    sk_bytes = FRODO976_SK_BYTES,
+    ct_bytes = FRODO976_CT_BYTES,
+  };
+}
+
+frodo1344_params :: () -> FrodoParams #effects(all) {
+  return FrodoParams.{
+    n = FRODO1344_N,
+    b_bits = FRODO1344_B,
+    crypto_bytes = FRODO1344_CRYPTO_BYTES,
+    seed_se_bytes = FRODO1344_BYTES_SEED_SE,
+    salt_bytes = FRODO1344_BYTES_SALT,
+    keygen_seed_bytes = FRODO1344_KEYGEN_SEED_BYTES,
+    encaps_seed_bytes = FRODO1344_ENCAPS_SEED_BYTES,
+    pk_bytes = FRODO1344_PK_BYTES,
+    sk_bytes = FRODO1344_SK_BYTES,
+    ct_bytes = FRODO1344_CT_BYTES,
+  };
+}
+
+frodo976_workspace_wipe :: (ws: [] Frodo976Workspace) #export_c #effects(all) {
+  if ws.count < 1 { return; }
+  secure_zero(ws[0].m0[..]); #assert crypto_zeroed(ws[0].m0[..]);
+  secure_zero(ws[0].m1[..]); #assert crypto_zeroed(ws[0].m1[..]);
+  secure_zero(ws[0].a_row[..]); #assert crypto_zeroed(ws[0].a_row[..]);
+}
+
+frodo1344_workspace_wipe :: (ws: [] Frodo1344Workspace) #export_c #effects(all) {
+  if ws.count < 1 { return; }
+  secure_zero(ws[0].m0[..]); #assert crypto_zeroed(ws[0].m0[..]);
+  secure_zero(ws[0].m1[..]); #assert crypto_zeroed(ws[0].m1[..]);
+  secure_zero(ws[0].a_row[..]); #assert crypto_zeroed(ws[0].a_row[..]);
+}
+
+// Constant-time CDT discrete-Gaussian sampler (FrodoKEM Algorithm 5 / noise.c).
+// Maps uniform 16-bit values in `s` in place to signed mod-2^16 error samples.
+frodo_sample_n :: (s: [] u16, cdf: [] u16) #effects(all) {
+  for i: 0..<s.count {
+    prnd := s[i] >> 1;
+    sign := s[i] & 1;
+    sample: u16 = 0;
+    for j: 0..<cdf.count {
+      // Bit 15 of (cdf[j] - prnd) mod 2^16 is 1 iff cdf[j] < prnd (both <= 32767).
+      sample += sub_wrap(cdf[j], prnd) >> 15;
+    }
+    neg_mask := cast,trunc(u16) value_barrier(sub_wrap(cast(u32) 0, cast(u32) sign));
+    s[i] = add_wrap(neg_mask ^ sample, sign);
+  }
+}
+
+// Big-endian 16-bit packing/unpacking (FrodoKEM Algorithms 3 & 4 for D = 16).
+frodo_pack16 :: (src: [] u16, out: [] u8) #effects(all) {
+  for i: 0..<src.count {
+    v := src[i];
+    out[2 * i] = cast,trunc(u8) (v >> 8);
+    out[2 * i + 1] = cast,trunc(u8) v;
+  }
+}
+
+frodo_unpack16 :: (src: [] u8, out: [] u16) #effects(all) {
+  for i: 0..<out.count {
+    out[i] = (cast(u16) src[2 * i] << 8) | cast(u16) src[2 * i + 1];
+  }
+}
+
+// Little-endian 16-bit codecs for sk_S and SHAKE PRG output.
+frodo_store_le16 :: (src: [] u16, out: [] u8) #effects(all) {
+  for i: 0..<src.count {
+    v := src[i];
+    out[2 * i] = cast,trunc(u8) v;
+    out[2 * i + 1] = cast,trunc(u8) (v >> 8);
+  }
+}
+
+frodo_load_le16 :: (src: [] u8, out: [] u16) #effects(all) {
+  for i: 0..<out.count {
+    out[i] = cast(u16) src[2 * i] | (cast(u16) src[2 * i + 1] << 8);
+  }
+}
+
+// Constant-time Frodo.Encode (Algorithm 1): packs 8*b_bits bytes into 64 u16s.
+frodo_key_encode :: (mu: [] u8, b_bits: int, out64: [] u16) #effects(all) {
+  shift := cast(u32) (FRODO_LOGQ - b_bits);
+  pos := 0;
+  for i: 0..<FRODO_NBAR {
+    temp: u64 = 0;
+    for j: 0..<b_bits {
+      temp |= cast(u64) mu[i * b_bits + j] << cast(u32) (8 * j);
+    }
+    for _: 0..<FRODO_NBAR {
+      out64[pos] = cast,trunc(u16) (temp << shift);
+      temp >>= cast(u32) b_bits;
+      pos += 1;
+    }
+  }
+}
+
+// Constant-time Frodo.Decode (Algorithm 2): rounds 64 mod-2^16 entries into 8*b_bits bytes.
+frodo_key_decode :: (in64: [] u16, b_bits: int, mu_out: [] u8) #effects(all) {
+  shift := cast(u32) (FRODO_LOGQ - b_bits);
+  half := cast(u32) 1 << (shift - 1);
+  mask := (cast(u32) 1 << cast(u32) b_bits) - 1;
+  pos := 0;
+  for i: 0..<FRODO_NBAR {
+    templong: u64 = 0;
+    for j: 0..<FRODO_NBAR {
+      val := ((cast(u32) in64[pos] + half) >> shift) & mask;
+      templong |= cast(u64) val << cast(u32) (b_bits * j);
+      pos += 1;
+    }
+    for j: 0..<b_bits {
+      mu_out[i * b_bits + j] = cast,trunc(u8) (templong >> cast(u32) (8 * j));
+    }
+  }
+}
+
+// Generate one row `row_idx` of A via SHAKE128(le16(row_idx) || seedA[0..<16], 2*n).
+// Input is always 18 bytes (< 168B SHAKE128 rate), and n is a multiple of 4 (976, 1344, 16).
+frodo_gen_a_row :: (seed_a: [] u8, row_idx: int, a_row: [] u16) #effects(all) {
+  lanes: [25] u64;
+  lanes[0] = cast(u64) (row_idx & 0xffff) |
+    (cast(u64) seed_a[0] << 16) |
+    (cast(u64) seed_a[1] << 24) |
+    (cast(u64) seed_a[2] << 32) |
+    (cast(u64) seed_a[3] << 40) |
+    (cast(u64) seed_a[4] << 48) |
+    (cast(u64) seed_a[5] << 56);
+  lanes[1] = sha3_load_le64(seed_a, 6);
+  lanes[2] = cast(u64) seed_a[14] | (cast(u64) seed_a[15] << 8) | (cast(u64) SHAKE_DOMAIN << 16);
+  lanes[20] = cast(u64) 0x8000000000000000;
+
+  out_idx := 0;
+  n := a_row.count;
+  while out_idx < n {
+    sha3_permute(lanes[..]);
+    for w: 0..<21 {
+      if out_idx >= n { break; }
+      v := lanes[w];
+      a_row[out_idx]     = cast,trunc(u16) v;
+      a_row[out_idx + 1] = cast,trunc(u16) (v >> 16);
+      a_row[out_idx + 2] = cast,trunc(u16) (v >> 32);
+      a_row[out_idx + 3] = cast,trunc(u16) (v >> 48);
+      out_idx += 4;
+    }
+  }
+}
+
+// Stream-squeeze LE16 noise samples from an active SHAKE256 sponge into `dst` (multiple of 64).
+frodo_squeeze_sample :: (sp: [] Sha3Sponge, cdf: [] u16, dst: [] u16) #effects(all) {
+  buf: [128] u8;
+  defer { secure_zero(buf[..]); #assert crypto_zeroed(buf[..]); } // mutant: equivalent (erases dead stack-local PRG chunk before return)
+  at := 0;
+  while at < dst.count {
+    _ = sha3_squeeze(sp, buf[..]);
+    frodo_load_le16(buf[..], dst[at ..< at + 64]);
+    frodo_sample_n(dst[at ..< at + 64], cdf);
+    at += 64;
+  }
+}
+
+// B = A * S + E (mod 2^16) in place: `b` enters holding E (n x 8), `st` holds S^T (8 x n).
+frodo_mul_add_as_plus_e :: (n: int, st: [] u16, b: [] u16, seed_a: [] u8, a_row: [] u16) #effects(all) {
+  for i: 0..<n {
+    frodo_gen_a_row(seed_a, i, a_row);
+    base_b := i * FRODO_NBAR;
+    for k: 0..<FRODO_NBAR {
+      sum := b[base_b + k];
+      base_s := k * n;
+      for j: 0..<n {
+        sum = add_wrap(sum, mul_wrap(a_row[j], st[base_s + j]));
+      }
+      b[base_b + k] = sum;
+    }
+  }
+}
+
+// B' = S' * A + E' (mod 2^16) in place: `bp` enters holding E' (8 x n), `sp` holds S' (8 x n).
+frodo_mul_add_sa_plus_e :: (n: int, sp: [] u16, bp: [] u16, seed_a: [] u8, a_row: [] u16) #effects(all) {
+  for i: 0..<n {
+    frodo_gen_a_row(seed_a, i, a_row);
+    for k: 0..<FRODO_NBAR {
+      s_ki := sp[k * n + i];
+      row_off := k * n;
+      for j: 0..<n {
+        bp[row_off + j] = add_wrap(bp[row_off + j], mul_wrap(s_ki, a_row[j]));
+      }
+    }
+  }
+}
+
+// V = S' * B + E'' (mod 2^16): `sp` (8 x n), `b` (n x 8), `epp` (8 x 8), `out64` (8 x 8).
+frodo_mul_add_sb_plus_e :: (n: int, b: [] u16, sp: [] u16, epp: [] u16, out64: [] u16) #effects(all) {
+  for k: 0..<FRODO_NBAR {
+    base_s := k * n;
+    for i: 0..<FRODO_NBAR {
+      sum := epp[k * FRODO_NBAR + i];
+      for j: 0..<n {
+        sum = add_wrap(sum, mul_wrap(sp[base_s + j], b[j * FRODO_NBAR + i]));
+      }
+      out64[k * FRODO_NBAR + i] = sum;
+    }
+  }
+}
+
+// W = C - B' * S (mod 2^16): `bp` (8 x n), `st` = S^T (8 x n), `c64` (8 x 8), `out64` (8 x 8).
+frodo_sub_mul_bs :: (n: int, c64: [] u16, bp: [] u16, st: [] u16, out64: [] u16) #effects(all) {
+  for i: 0..<FRODO_NBAR {
+    base_bp := i * n;
+    for j: 0..<FRODO_NBAR {
+      sum: u16 = 0;
+      base_st := j * n;
+      for k: 0..<n {
+        sum = add_wrap(sum, mul_wrap(bp[base_bp + k], st[base_st + k]));
+      }
+      out64[i * FRODO_NBAR + j] = sub_wrap(c64[i * FRODO_NBAR + j], sum);
+    }
+  }
+}
+
+// Constant-time diff accumulator: returns OR of `mat[i] ^ be16(packed, i)` over `mat.count`.
+frodo_ct_diff_packed16 :: (mat: [] u16, packed: [] u8) -> u64 #effects(all) {
+  diff: u64 = 0;
+  for i: 0..<mat.count {
+    want := (cast(u16) packed[2 * i] << 8) | cast(u16) packed[2 * i + 1];
+    diff |= cast(u64) (mat[i] ^ want);
+  }
+  return diff;
+}
+
+// Constant-time diff accumulator between two u16 slices of equal length.
+frodo_ct_diff_u16 :: (a: [] u16, b: [] u16) -> u64 #effects(all) {
+  diff: u64 = 0;
+  for i: 0..<a.count {
+    diff |= cast(u64) (a[i] ^ b[i]);
+  }
+  return diff;
+}
+
+// Core KeyGen (FrodoKEM Algorithm 12): seed = s || seedSE || z.
+frodo_keygen_core :: (p: FrodoParams, cdf: [] u16, m0: [] u16, m1: [] u16, a_row: [] u16, seed: [] u8, pk: [] u8, sk: [] u8) -> bool #effects(all) {
+  if seed.count != p.keygen_seed_bytes || pk.count < p.pk_bytes || sk.count < p.sk_bytes {
+    return false;
+  }
+  defer {
+    secure_zero(m0); #assert crypto_zeroed(m0);
+    secure_zero(m1); #assert crypto_zeroed(m1);
+    secure_zero(a_row); #assert crypto_zeroed(a_row);
+  }
+
+  seed_se_off := p.crypto_bytes;
+  z_off := seed_se_off + p.seed_se_bytes;
+
+  // seedA = SHAKE256(z, 16)
+  seed_a: [FRODO_BYTES_SEED_A] u8;
+  _ = shake256_bytes(seed[z_off ..< z_off + FRODO_BYTES_Z], seed_a[..]);
+  for i: 0..<seed_a.count { pk[i] = seed_a[i]; }
+
+  // Sample S^T -> m0 and E -> m1 from SHAKE256(0x5F || seedSE)
+  sp: [1] Sha3Sponge;
+  defer sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge before return)
+  dom := [1] u8.[0x5f];
+  _ = shake256_init(sp[..]);
+  _ = sha3_absorb(sp[..], dom[..]);
+  _ = sha3_absorb(sp[..], seed[seed_se_off ..< z_off]);
+  frodo_squeeze_sample(sp[..], cdf, m0);
+  frodo_squeeze_sample(sp[..], cdf, m1);
+
+  // B = A * S + E (computed in place in m1), pack B -> pk[16..]
+  frodo_mul_add_as_plus_e(p.n, m0, m1, seed_a[..], a_row);
+  frodo_pack16(m1, pk[FRODO_BYTES_SEED_A ..< p.pk_bytes]);
+
+  // sk = s || pk || LE16(S^T) || SHAKE256(pk, crypto_bytes)
+  for i: 0..<p.crypto_bytes { sk[i] = seed[i]; }
+  pk_off := p.crypto_bytes;
+  for i: 0..<p.pk_bytes { sk[pk_off + i] = pk[i]; }
+  st_off := pk_off + p.pk_bytes;
+  st_bytes := p.n * FRODO_NBAR * 2;
+  frodo_store_le16(m0, sk[st_off ..< st_off + st_bytes]);
+  pkh_off := st_off + st_bytes;
+  _ = shake256_bytes(pk[0..<p.pk_bytes], sk[pkh_off ..< pkh_off + p.crypto_bytes]);
+  return true;
+}
+
+// Core Encaps (FrodoKEM Algorithm 13): seed = mu || salt.
+frodo_encaps_core :: (p: FrodoParams, cdf: [] u16, m0: [] u16, m1: [] u16, a_row: [] u16, pk: [] u8, seed: [] u8, ct: [] u8, ss: [] u8) -> bool #effects(all) {
+  if pk.count != p.pk_bytes || seed.count != p.encaps_seed_bytes || ct.count < p.ct_bytes || ss.count < p.crypto_bytes {
+    return false;
+  }
+  pkh: [FRODO1344_BYTES_PKHASH] u8;
+  g2_out: [FRODO1344_BYTES_SEED_SE + FRODO1344_CRYPTO_BYTES] u8;
+  epp: [FRODO_MAT_SMALL_ELEMS] u16;
+  v: [FRODO_MAT_SMALL_ELEMS] u16;
+  c_mat: [FRODO_MAT_SMALL_ELEMS] u16;
+  sp: [1] Sha3Sponge;
+  defer {
+    secure_zero(m0); #assert crypto_zeroed(m0);
+    secure_zero(m1); #assert crypto_zeroed(m1);
+    secure_zero(a_row); #assert crypto_zeroed(a_row);
+    secure_zero(g2_out[..]); #assert crypto_zeroed(g2_out[..]); // mutant: equivalent (erases dead stack-local seedSE||k before return)
+    secure_zero(epp[..]); #assert crypto_zeroed(epp[..]); // mutant: equivalent (erases dead stack-local E'' before return)
+    secure_zero(v[..]); #assert crypto_zeroed(v[..]); // mutant: equivalent (erases dead stack-local V before return)
+    secure_zero(c_mat[..]); #assert crypto_zeroed(c_mat[..]); // mutant: equivalent (erases dead stack-local C before return)
+    sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge before return)
+  }
+
+  mu := seed[0..<p.crypto_bytes];
+  salt := seed[p.crypto_bytes ..< p.encaps_seed_bytes];
+
+  // pkh = SHAKE256(pk), (seedSE || k) = SHAKE256(pkh || mu || salt)
+  _ = shake256_bytes(pk, pkh[0..<p.crypto_bytes]);
+  _ = shake256_init(sp[..]);
+  _ = sha3_absorb(sp[..], pkh[0..<p.crypto_bytes]);
+  _ = sha3_absorb(sp[..], mu);
+  _ = sha3_absorb(sp[..], salt);
+  _ = sha3_squeeze(sp[..], g2_out[0 ..< p.seed_se_bytes + p.crypto_bytes]);
+
+  // Sample S' -> m0, E' -> m1, E'' -> epp from SHAKE256(0x96 || seedSE)
+  dom := [1] u8.[0x96];
+  _ = shake256_init(sp[..]);
+  _ = sha3_absorb(sp[..], dom[..]);
+  _ = sha3_absorb(sp[..], g2_out[0..<p.seed_se_bytes]);
+  frodo_squeeze_sample(sp[..], cdf, m0);
+  frodo_squeeze_sample(sp[..], cdf, m1);
+  frodo_squeeze_sample(sp[..], cdf, epp[..]);
+
+  // B' = S' * A + E' -> c1
+  frodo_mul_add_sa_plus_e(p.n, m0, m1, pk, a_row);
+  c1_bytes := p.n * FRODO_NBAR * 2;
+  frodo_pack16(m1, ct[0..<c1_bytes]);
+
+  // Unpack B into m1, compute V = S' * B + E'', C = V + Encode(mu) -> c2
+  frodo_unpack16(pk[FRODO_BYTES_SEED_A ..< p.pk_bytes], m1);
+  frodo_mul_add_sb_plus_e(p.n, m1, m0, epp[..], v[..]);
+  frodo_key_encode(mu, p.b_bits, c_mat[..]);
+  for i: 0..<FRODO_MAT_SMALL_ELEMS { c_mat[i] = add_wrap(v[i], c_mat[i]); }
+  c2_off := c1_bytes;
+  c2_bytes := FRODO_MAT_SMALL_ELEMS * 2;
+  frodo_pack16(c_mat[..], ct[c2_off ..< c2_off + c2_bytes]);
+
+  // Append salt to ct and compute ss = SHAKE256(ct || k)
+  salt_off := c2_off + c2_bytes;
+  for i: 0..<p.salt_bytes { ct[salt_off + i] = salt[i]; }
+  _ = shake256_init(sp[..]);
+  _ = sha3_absorb(sp[..], ct[0..<p.ct_bytes]);
+  _ = sha3_absorb(sp[..], g2_out[p.seed_se_bytes ..< p.seed_se_bytes + p.crypto_bytes]);
+  _ = sha3_squeeze(sp[..], ss[0..<p.crypto_bytes]);
+  return true;
+}
+
+// Core Decaps (FrodoKEM Algorithm 14) with constant-time Fujisaki-Okamoto implicit rejection.
+frodo_decaps_core :: (p: FrodoParams, cdf: [] u16, m0: [] u16, m1: [] u16, a_row: [] u16, sk: [] u8, ct: [] u8, ss: [] u8) -> bool #effects(all) {
+  if sk.count != p.sk_bytes || ct.count != p.ct_bytes || ss.count < p.crypto_bytes {
+    return false;
+  }
+  c_mat: [FRODO_MAT_SMALL_ELEMS] u16;
+  w_mat: [FRODO_MAT_SMALL_ELEMS] u16;
+  cc_mat: [FRODO_MAT_SMALL_ELEMS] u16;
+  epp: [FRODO_MAT_SMALL_ELEMS] u16;
+  mu_prime: [FRODO1344_BYTES_MU] u8;
+  g2_out: [FRODO1344_BYTES_SEED_SE + FRODO1344_CRYPTO_BYTES] u8;
+  k_bar: [FRODO1344_CRYPTO_BYTES] u8;
+  sp: [1] Sha3Sponge;
+  defer {
+    secure_zero(m0); #assert crypto_zeroed(m0);
+    secure_zero(m1); #assert crypto_zeroed(m1);
+    secure_zero(a_row); #assert crypto_zeroed(a_row);
+    secure_zero(w_mat[..]); #assert crypto_zeroed(w_mat[..]); // mutant: equivalent (erases dead stack-local W before return)
+    secure_zero(cc_mat[..]); #assert crypto_zeroed(cc_mat[..]); // mutant: equivalent (erases dead stack-local CC before return)
+    secure_zero(epp[..]); #assert crypto_zeroed(epp[..]); // mutant: equivalent (erases dead stack-local E'' before return)
+    secure_zero(mu_prime[..]); #assert crypto_zeroed(mu_prime[..]); // mutant: equivalent (erases dead stack-local mu' before return)
+    secure_zero(g2_out[..]); #assert crypto_zeroed(g2_out[..]); // mutant: equivalent (erases dead stack-local seedSE'||k' before return)
+    secure_zero(k_bar[..]); #assert crypto_zeroed(k_bar[..]); // mutant: equivalent (erases dead stack-local k_bar before return)
+    sha3_wipe(sp[..]); // mutant: equivalent (erases dead stack-local sponge before return)
+  }
+
+  c1_bytes := p.n * FRODO_NBAR * 2;
+  c2_bytes := FRODO_MAT_SMALL_ELEMS * 2;
+  c2_off := c1_bytes;
+  salt_off := c2_off + c2_bytes;
+
+  pk_off := p.crypto_bytes;
+  st_off := pk_off + p.pk_bytes;
+  pkh_off := st_off + c1_bytes;
+
+  // 1. Unpack c1 -> Bp (m0), c2 -> C, LE16(sk_S) -> S^T (m1)
+  frodo_unpack16(ct[0..<c1_bytes], m0);
+  frodo_unpack16(ct[c2_off ..< salt_off], c_mat[..]);
+  frodo_load_le16(sk[st_off ..< pkh_off], m1);
+
+  // 2. W = C - Bp * S, mu' = Decode(W)
+  frodo_sub_mul_bs(p.n, c_mat[..], m0, m1, w_mat[..]);
+  frodo_key_decode(w_mat[..], p.b_bits, mu_prime[0..<p.crypto_bytes]);
+
+  // 3. (seedSE' || k') = SHAKE256(pkh || mu' || salt)
+  _ = shake256_init(sp[..]);
+  _ = sha3_absorb(sp[..], sk[pkh_off ..< pkh_off + p.crypto_bytes]);
+  _ = sha3_absorb(sp[..], mu_prime[0..<p.crypto_bytes]);
+  _ = sha3_absorb(sp[..], ct[salt_off ..< p.ct_bytes]);
+  _ = sha3_squeeze(sp[..], g2_out[0 ..< p.seed_se_bytes + p.crypto_bytes]);
+
+  // 4. Re-sample S' -> m0, E' -> m1, E'' -> epp from SHAKE256(0x96 || seedSE')
+  dom := [1] u8.[0x96];
+  _ = shake256_init(sp[..]);
+  _ = sha3_absorb(sp[..], dom[..]);
+  _ = sha3_absorb(sp[..], g2_out[0..<p.seed_se_bytes]);
+  frodo_squeeze_sample(sp[..], cdf, m0);
+  frodo_squeeze_sample(sp[..], cdf, m1);
+  frodo_squeeze_sample(sp[..], cdf, epp[..]);
+
+  // 5. BBp = S' * A + E' (in m1); constant-time compare against packed c1
+  frodo_mul_add_sa_plus_e(p.n, m0, m1, sk[pk_off ..< st_off], a_row);
+  diff := frodo_ct_diff_packed16(m1, ct[0..<c1_bytes]);
+
+  // 6. Unpack B into m1, compute W = S' * B + E'', CC = W + Encode(mu')
+  frodo_unpack16(sk[pk_off + FRODO_BYTES_SEED_A ..< st_off], m1);
+  frodo_mul_add_sb_plus_e(p.n, m1, m0, epp[..], w_mat[..]);
+  frodo_key_encode(mu_prime[0..<p.crypto_bytes], p.b_bits, cc_mat[..]);
+  for i: 0..<FRODO_MAT_SMALL_ELEMS { cc_mat[i] = add_wrap(w_mat[i], cc_mat[i]); }
+  diff |= frodo_ct_diff_u16(c_mat[..], cc_mat[..]);
+
+  // 7. Constant-time select: eq_mask = CB_MAX64 iff diff == 0 (0 <= diff <= 65535), else 0
+  eq_mask := cb_mask(((diff + 65535) >> 16) ^ 1);
+  _ = cb_select_checked(eq_mask, g2_out[p.seed_se_bytes ..< p.seed_se_bytes + p.crypto_bytes], sk[0..<p.crypto_bytes], k_bar[0..<p.crypto_bytes], false, false);
+
+  // 8. ss = SHAKE256(ct || k_bar)
+  _ = shake256_init(sp[..]);
+  _ = sha3_absorb(sp[..], ct);
+  _ = sha3_absorb(sp[..], k_bar[0..<p.crypto_bytes]);
+  _ = sha3_squeeze(sp[..], ss[0..<p.crypto_bytes]);
+  return true;
+}
+
+// Public #export_c FrodoKEM-976-SHAKE entrypoints
+frodokem976_keygen_internal :: (ws: [] Frodo976Workspace, seed88: [] u8, pk: [] u8, sk: [] u8) -> bool #export_c #effects(all) {
+  if ws.count < 1 { return false; }
+  cdf := FRODO976_CDF;
+  return frodo_keygen_core(frodo976_params(), cdf[..], ws[0].m0[..], ws[0].m1[..], ws[0].a_row[..], seed88, pk, sk);
+}
+
+frodokem976_encaps_internal :: (ws: [] Frodo976Workspace, pk: [] u8, seed72: [] u8, ct: [] u8, ss: [] u8) -> bool #export_c #effects(all) {
+  if ws.count < 1 { return false; }
+  cdf := FRODO976_CDF;
+  return frodo_encaps_core(frodo976_params(), cdf[..], ws[0].m0[..], ws[0].m1[..], ws[0].a_row[..], pk, seed72, ct, ss);
+}
+
+frodokem976_decaps :: (ws: [] Frodo976Workspace, sk: [] u8, ct: [] u8, ss: [] u8) -> bool #export_c #effects(all) {
+  if ws.count < 1 { return false; }
+  cdf := FRODO976_CDF;
+  return frodo_decaps_core(frodo976_params(), cdf[..], ws[0].m0[..], ws[0].m1[..], ws[0].a_row[..], sk, ct, ss);
+}
+
+// Public #export_c FrodoKEM-1344-SHAKE entrypoints
+frodokem1344_keygen_internal :: (ws: [] Frodo1344Workspace, seed112: [] u8, pk: [] u8, sk: [] u8) -> bool #export_c #effects(all) {
+  if ws.count < 1 { return false; }
+  cdf := FRODO1344_CDF;
+  return frodo_keygen_core(frodo1344_params(), cdf[..], ws[0].m0[..], ws[0].m1[..], ws[0].a_row[..], seed112, pk, sk);
+}
+
+frodokem1344_encaps_internal :: (ws: [] Frodo1344Workspace, pk: [] u8, seed96: [] u8, ct: [] u8, ss: [] u8) -> bool #export_c #effects(all) {
+  if ws.count < 1 { return false; }
+  cdf := FRODO1344_CDF;
+  return frodo_encaps_core(frodo1344_params(), cdf[..], ws[0].m0[..], ws[0].m1[..], ws[0].a_row[..], pk, seed96, ct, ss);
+}
+
+frodokem1344_decaps :: (ws: [] Frodo1344Workspace, sk: [] u8, ct: [] u8, ss: [] u8) -> bool #export_c #effects(all) {
+  if ws.count < 1 { return false; }
+  cdf := FRODO1344_CDF;
+  return frodo_decaps_core(frodo1344_params(), cdf[..], ws[0].m0[..], ws[0].m1[..], ws[0].a_row[..], sk, ct, ss);
+}
+
+frodo_nibble :: (c: u8) -> u8 #effects(all) {
+  if c >= 'A' { return c - 'A' + 10; }
+  return c - '0';
+}
+
+frodo_unhex :: (hex: string, out: [] u8) #effects(all) {
+  for i: 0..<out.count {
+    out[i] = (frodo_nibble(hex[2 * i]) << 4) | frodo_nibble(hex[2 * i + 1]);
+  }
+}
+
+#test "FrodoKEM CDT sampler, pack/unpack, encode/decode, gen_a_row and matrix ops" #steps 50000000 {
+  #assert frodo_nibble('0') == 0 && frodo_nibble('9') == 9 && frodo_nibble('A') == 10 && frodo_nibble('F') == 15;
+
+  // Verify FrodoKEM-976 and 1344 parameter structs
+  p9 := frodo976_params();
+  #assert p9.n == 976 && p9.b_bits == 3 && p9.crypto_bytes == 24 && p9.seed_se_bytes == 48 && p9.salt_bytes == 48;
+  #assert p9.keygen_seed_bytes == 88 && p9.encaps_seed_bytes == 72 && p9.pk_bytes == 15632 && p9.sk_bytes == 31296 && p9.ct_bytes == 15792;
+  p13 := frodo1344_params();
+  #assert p13.n == 1344 && p13.b_bits == 4 && p13.crypto_bytes == 32 && p13.seed_se_bytes == 64 && p13.salt_bytes == 64;
+  #assert p13.keygen_seed_bytes == 112 && p13.encaps_seed_bytes == 96 && p13.pk_bytes == 21520 && p13.sk_bytes == 43088 && p13.ct_bytes == 21696;
+
+  // Exact CDT boundary checks for every threshold in 976 and 1344, both signs
+  cdf9 := FRODO976_CDF;
+  for j: 0..<10 {
+    th := cdf9[j];
+    pair := [4] u16.[cast(u16) (th << 1), cast(u16) ((th << 1) | 1), cast(u16) ((th + 1) << 1), cast(u16) (((th + 1) << 1) | 1)];
+    frodo_sample_n(pair[..], cdf9[..]);
+    #assert pair[0] == cast(u16) j;
+    #assert pair[1] == sub_wrap(cast(u16) 0, cast(u16) j);
+    #assert pair[2] == cast(u16) (j + 1);
+    #assert pair[3] == sub_wrap(cast(u16) 0, cast(u16) (j + 1));
+  }
+  cdf13 := FRODO1344_CDF;
+  for j: 0..<6 {
+    th := cdf13[j];
+    pair := [4] u16.[cast(u16) (th << 1), cast(u16) ((th << 1) | 1), cast(u16) ((th + 1) << 1), cast(u16) (((th + 1) << 1) | 1)];
+    frodo_sample_n(pair[..], cdf13[..]);
+    #assert pair[0] == cast(u16) j && pair[1] == sub_wrap(cast(u16) 0, cast(u16) j);
+    #assert pair[2] == cast(u16) (j + 1) && pair[3] == sub_wrap(cast(u16) 0, cast(u16) (j + 1));
+  }
+  max_s := [2] u16.[0xfffe, 0xffff]; // prnd = 32767 -> sample = 10 / -10
+  frodo_sample_n(max_s[..], cdf9[..]);
+  #assert max_s[0] == 10 && max_s[1] == cast(u16) 65526;
+
+  // Pack16 (BE) and LE16 round-trips
+  u4 := [4] u16.[0x1234, 0xabcd, 0x00ff, 0xff00];
+  b8: [8] u8; u4_out: [4] u16;
+  frodo_pack16(u4[..], b8[..]);
+  #assert b8[0] == 0x12 && b8[1] == 0x34 && b8[2] == 0xab && b8[3] == 0xcd;
+  frodo_unpack16(b8[..], u4_out[..]);
+  #assert frodo_ct_diff_u16(u4[..], u4_out[..]) == 0;
+  #assert frodo_ct_diff_packed16(u4[..], b8[..]) == 0;
+  b8[7] ^= 0x01;
+  #assert frodo_ct_diff_packed16(u4[..], b8[..]) == 1;
+  frodo_store_le16(u4[..], b8[..]);
+  #assert b8[0] == 0x34 && b8[1] == 0x12 && b8[2] == 0xcd && b8[3] == 0xab;
+  frodo_load_le16(b8[..], u4_out[..]);
+  #assert frodo_ct_diff_u16(u4[..], u4_out[..]) == 0;
+  u4_out[3] ^= 0x0004;
+  #assert frodo_ct_diff_u16(u4[..], u4_out[..]) == 4;
+
+  // Encode/Decode round-trip + rounding boundary checks for B=3 and B=4
+  mu24: [24] u8; mu24_dec: [24] u8; m64: [64] u16;
+  for i: 0..<24 { mu24[i] = cast,trunc(u8) (i * 43 + 17); }
+  frodo_key_encode(mu24[..], 3, m64[..]);
+  frodo_key_decode(m64[..], 3, mu24_dec[..]);
+  #assert cb_ct_equal(mu24[..], mu24_dec[..]) == CB_MAX64;
+  // Perturb by +4095 (just below half-step 4096) -> still decodes identically
+  for i: 0..<64 { m64[i] = add_wrap(m64[i], 4095); }
+  frodo_key_decode(m64[..], 3, mu24_dec[..]);
+  #assert cb_ct_equal(mu24[..], mu24_dec[..]) == CB_MAX64;
+  // Perturb entry 0 by +1 more (hits exact half-step 4096) -> rounds up by 1
+  m64[0] = add_wrap(m64[0], 1);
+  frodo_key_decode(m64[..], 3, mu24_dec[..]);
+  #assert mu24_dec[0] != mu24[0];
+
+  mu32: [32] u8; mu32_dec: [32] u8;
+  for i: 0..<32 { mu32[i] = cast,trunc(u8) (i * 71 + 9); }
+  frodo_key_encode(mu32[..], 4, m64[..]);
+  frodo_key_decode(m64[..], 4, mu32_dec[..]);
+  #assert cb_ct_equal(mu32[..], mu32_dec[..]) == CB_MAX64;
+  // Boundary wrap: 63488 rounds to 0 mod 16; 63487 rounds to 15
+  for i: 0..<64 { m64[i] = 0; }
+  m64[0] = 63487; m64[1] = 63488;
+  frodo_key_decode(m64[..], 4, mu32_dec[..]);
+  #assert mu32_dec[0] == 0x0f;
+
+  // Verify frodo_gen_a_row matches shake128_bytes(le16(row) || seedA) across multi-block boundary (n=92 -> > 84 u16)
+  seed_a: [16] u8; for i: 0..<16 { seed_a[i] = cast,trunc(u8) (i * 19 + 5); }
+  row_in: [18] u8; row_in[0] = 0x34; row_in[1] = 0x05; // row_idx = 0x0534 = 1332
+  for i: 0..<16 { row_in[2 + i] = seed_a[i]; }
+  want_bytes: [184] u8; want_u16: [92] u16; got_u16: [92] u16;
+  #assert shake128_bytes(row_in[..], want_bytes[..]);
+  frodo_load_le16(want_bytes[..], want_u16[..]);
+  frodo_gen_a_row(seed_a[..], 0x0534, got_u16[..]);
+  #assert frodo_ct_diff_u16(got_u16[..], want_u16[..]) == 0;
+
+  // Direct exact check of frodo_sub_mul_bs (kills accumulator init/offset mutants)
+  c_t: [64] u16; bp_t: [16] u16; st_t: [16] u16; w_t: [64] u16;
+  for i: 0..<64 { c_t[i] = cast(u16) (i * 100 + 7); }
+  bp_t[0] = 3; bp_t[1] = 5; st_t[0] = 11; st_t[1] = 13; // dot = 3*11 + 5*13 = 98
+  frodo_sub_mul_bs(2, c_t[..], bp_t[..], st_t[..], w_t[..]);
+  #assert w_t[0] == sub_wrap(cast(u16) 7, cast(u16) 98) && w_t[1] == 107;
+}
+
+#test "FrodoKEM core round-trip, implicit rejection and boundary refusals on tiny n=16 params" #steps 50000000 {
+  // Tiny n=16 parameter set exercises every single line of keygen/encaps/decaps in milliseconds.
+  pt := FrodoParams.{
+    n = 16, b_bits = 3, crypto_bytes = 24, seed_se_bytes = 48, salt_bytes = 48,
+    keygen_seed_bytes = 88, encaps_seed_bytes = 72,
+    pk_bytes = 16 + 16 * 8 * 2,
+    sk_bytes = 24 + (16 + 256) + 256 + 24,
+    ct_bytes = 256 + 128 + 48,
+  };
+  cdf := FRODO976_CDF;
+  m0: [128] u16; m1: [128] u16; a_row: [16] u16;
+  kg_seed: [88] u8; enc_seed: [72] u8;
+  for i: 0..<88 { kg_seed[i] = cast,trunc(u8) (i * 13 + 7); }
+  for i: 0..<72 { enc_seed[i] = cast,trunc(u8) (i * 29 + 3); }
+  pk: [272] u8; sk: [576] u8; ct: [432] u8; ss_e: [24] u8; ss_d: [24] u8; ss_bad: [24] u8;
+
+  #assert frodo_keygen_core(pt, cdf[..], m0[..], m1[..], a_row[..], kg_seed[..], pk[..], sk[..]);
+  #assert crypto_zeroed(m0[..]) && crypto_zeroed(m1[..]) && crypto_zeroed(a_row[..]);
+  #assert frodo_encaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], pk[..], enc_seed[..], ct[..], ss_e[..]);
+  #assert crypto_zeroed(m0[..]) && crypto_zeroed(m1[..]) && crypto_zeroed(a_row[..]);
+  #assert frodo_decaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], sk[..], ct[..], ss_d[..]);
+  #assert crypto_zeroed(m0[..]) && crypto_zeroed(m1[..]) && crypto_zeroed(a_row[..]);
+  #assert cb_ct_equal(ss_e[..], ss_d[..]) == CB_MAX64;
+
+  // Implicit rejection on tampered c1 (bit 0) AND tampered c2 (bit 0) AND tampered salt
+  bad_ct := ct; bad_ct[0] ^= 0x01;
+  #assert frodo_decaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], sk[..], bad_ct[..], ss_bad[..]);
+  want_rej: [24] u8; sp: [1] Sha3Sponge;
+  #assert shake256_init(sp[..]) && sha3_absorb(sp[..], bad_ct[..]) && sha3_absorb(sp[..], sk[0..<24]) && sha3_squeeze(sp[..], want_rej[..]);
+  #assert cb_ct_equal(ss_bad[..], want_rej[..]) == CB_MAX64 && cb_ct_equal(ss_bad[..], ss_e[..]) == 0;
+
+  // Tamper c2 only (keeps Bp == BBp, fails C == CC)
+  bad_c2 := ct; bad_c2[256] ^= 0x01;
+  #assert frodo_decaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], sk[..], bad_c2[..], ss_bad[..]);
+  #assert shake256_init(sp[..]) && sha3_absorb(sp[..], bad_c2[..]) && sha3_absorb(sp[..], sk[0..<24]) && sha3_squeeze(sp[..], want_rej[..]);
+  #assert cb_ct_equal(ss_bad[..], want_rej[..]) == CB_MAX64;
+
+  // Core length boundary refusals
+  #assert !frodo_keygen_core(pt, cdf[..], m0[..], m1[..], a_row[..], kg_seed[0..<87], pk[..], sk[..]);
+  #assert !frodo_keygen_core(pt, cdf[..], m0[..], m1[..], a_row[..], kg_seed[..], pk[0..<271], sk[..]);
+  #assert !frodo_keygen_core(pt, cdf[..], m0[..], m1[..], a_row[..], kg_seed[..], pk[..], sk[0..<575]);
+  #assert !frodo_encaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], pk[0..<271], enc_seed[..], ct[..], ss_e[..]);
+  #assert !frodo_encaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], pk[..], enc_seed[0..<71], ct[..], ss_e[..]);
+  #assert !frodo_encaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], pk[..], enc_seed[..], ct[0..<431], ss_e[..]);
+  #assert !frodo_encaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], pk[..], enc_seed[..], ct[..], ss_e[0..<23]);
+  #assert !frodo_decaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], sk[0..<575], ct[..], ss_d[..]);
+  #assert !frodo_decaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], sk[..], ct[0..<431], ss_d[..]);
+  #assert !frodo_decaps_core(pt, cdf[..], m0[..], m1[..], a_row[..], sk[..], ct[..], ss_d[0..<23]);
+
+  // Public wrapper workspace-empty & wipe checks (zero heavy work)
+  ws9: [1] Frodo976Workspace; empty9 := ws9[0..<0];
+  ws9[0].m0[0] = 7; ws9[0].m1[0] = 8; ws9[0].a_row[0] = 9;
+  frodo976_workspace_wipe(ws9[..]);
+  #assert crypto_zeroed(ws9[0].m0[..]) && crypto_zeroed(ws9[0].m1[..]) && crypto_zeroed(ws9[0].a_row[..]);
+  frodo976_workspace_wipe(empty9);
+  #assert !frodokem976_keygen_internal(empty9, kg_seed[..], pk[..], sk[..]);
+  #assert !frodokem976_encaps_internal(empty9, pk[..], enc_seed[..], ct[..], ss_e[..]);
+  #assert !frodokem976_decaps(empty9, sk[..], ct[..], ss_d[..]);
+
+  ws13: [1] Frodo1344Workspace; empty13 := ws13[0..<0];
+  ws13[0].m0[0] = 7; ws13[0].m1[0] = 8; ws13[0].a_row[0] = 9;
+  frodo1344_workspace_wipe(ws13[..]);
+  #assert crypto_zeroed(ws13[0].m0[..]) && crypto_zeroed(ws13[0].m1[..]) && crypto_zeroed(ws13[0].a_row[..]);
+  frodo1344_workspace_wipe(empty13);
+  #assert !frodokem1344_keygen_internal(empty13, kg_seed[..], pk[..], sk[..]);
+  #assert !frodokem1344_encaps_internal(empty13, pk[..], enc_seed[..], ct[..], ss_e[..]);
+  #assert !frodokem1344_decaps(empty13, sk[..], ct[..], ss_d[..]);
+}
+
+#test "official FrodoKEM-976-SHAKE KAT count=0 (PQCkemKAT_31296_shake.rsp) and implicit rejection" #steps 3000000000 {
+  ws: [1] Frodo976Workspace;
+  kg_seed: [FRODO976_KEYGEN_SEED_BYTES] u8;
+  enc_seed: [FRODO976_ENCAPS_SEED_BYTES] u8;
+  pk: [FRODO976_PK_BYTES] u8;
+  sk: [FRODO976_SK_BYTES] u8;
+  ct: [FRODO976_CT_BYTES] u8;
+  ss_enc: [FRODO976_SS_BYTES] u8;
+  ss_dec: [FRODO976_SS_BYTES] u8;
+  digest: [32] u8;
+
+  frodo_unhex("7C9935A0B07694AA0C6D10E4DB6B1ADD2FD81A25CCB148032DCD739936737F2DB505D7CFAD1B497499323C8686325E4792F267AAFA3F87CA60D01CB54F29202A3E784CCB7EBCDCFD45542B7F6AF778742E0F4479175084AA", kg_seed[..]);
+  frodo_unhex("EE716762C15E3B72AA7650A63B9A510040B03C0FE70475C0463BBC45A0BA5B7980DD46EEF82FB062035077D042F306BB6391040E0DD965F1FDA9D183CA9FCCB48FC010B184AB0033", enc_seed[..]);
+
+  #assert frodokem976_keygen_internal(ws[..], kg_seed[..], pk[..], sk[..]);
+  #assert sha3_256_bytes(pk[..], digest[..]) && sha3_same(digest[..], "b840b456da2a322437eb3617afe268907e5333a1d931394e9b2a1cd5100c6e98");
+  #assert sha3_256_bytes(sk[..], digest[..]) && sha3_same(digest[..], "f769d770f29bd47038b0e49f02f3dd9170a066ed86a47fd5d14aa60c5071a021");
+
+  #assert frodokem976_encaps_internal(ws[..], pk[..], enc_seed[..], ct[..], ss_enc[..]);
+  #assert sha3_256_bytes(ct[..], digest[..]) && sha3_same(digest[..], "2ce3555822a5873835ab3de2a434919cb43cb5693e3b7cd04492ebbd4420745c");
+  #assert sha3_same(ss_enc[..], "5b6e5a69a3d5f8e75eea3a6e95595ed0278da55b8b373142");
+
+  #assert frodokem976_decaps(ws[..], sk[..], ct[..], ss_dec[..]);
+  #assert cb_ct_equal(ss_enc[..], ss_dec[..]) == CB_MAX64;
+
+  // Tampered ciphertext triggers implicit rejection to SHAKE256(bad_ct || s)
+  ct[0] ^= 0x01;
+  #assert frodokem976_decaps(ws[..], sk[..], ct[..], ss_dec[..]);
+  #assert sha3_same(ss_dec[..], "f700689d252f6921329c34404dcf6c0781eed718150eea3a");
+  #assert cb_ct_equal(ss_enc[..], ss_dec[..]) == 0;
+}
+
+#test "official FrodoKEM-1344-SHAKE KAT count=0 (PQCkemKAT_43088_shake.rsp) and implicit rejection" #steps 5000000000 {
+  ws: [1] Frodo1344Workspace;
+  kg_seed: [FRODO1344_KEYGEN_SEED_BYTES] u8;
+  enc_seed: [FRODO1344_ENCAPS_SEED_BYTES] u8;
+  pk: [FRODO1344_PK_BYTES] u8;
+  sk: [FRODO1344_SK_BYTES] u8;
+  ct: [FRODO1344_CT_BYTES] u8;
+  ss_enc: [FRODO1344_SS_BYTES] u8;
+  ss_dec: [FRODO1344_SS_BYTES] u8;
+  digest: [32] u8;
+
+  frodo_unhex("7C9935A0B07694AA0C6D10E4DB6B1ADD2FD81A25CCB148032DCD739936737F2DB505D7CFAD1B497499323C8686325E4792F267AAFA3F87CA60D01CB54F29202A3E784CCB7EBCDCFD45542B7F6AF778742E0F4479175084AA488B3B74340678AA38E22E9628B0A161FDEB0BD252173B9C", kg_seed[..]);
+  frodo_unhex("9F08587687FF66765C671DE73E918D2823CA573FF4E7A31A9160324026E540EACB3A04E0D54C75DEB9705BFDFBDF935A7528802EE6E5B0C6A73B2B761D9BD0848A6E4CF3FC4CA84F14E0331AF35BFEF41E42B13A6DAE6DF937F738C1857BA1CA", enc_seed[..]);
+
+  #assert frodokem1344_keygen_internal(ws[..], kg_seed[..], pk[..], sk[..]);
+  #assert sha3_256_bytes(pk[..], digest[..]) && sha3_same(digest[..], "175957d69bcf3068773e934c4c8914668b4b1cf3c3508d1baa8e5e95736240e3");
+  #assert sha3_256_bytes(sk[..], digest[..]) && sha3_same(digest[..], "c8f5d03fbb9d37312339bb91c4154118cbfb1cb2ab946ecf213ca6f8d8992913");
+
+  #assert frodokem1344_encaps_internal(ws[..], pk[..], enc_seed[..], ct[..], ss_enc[..]);
+  #assert sha3_256_bytes(ct[..], digest[..]) && sha3_same(digest[..], "6ccac52f8e98cb981641f219333017244886e21dac684846b9ca377161068a40");
+  #assert sha3_same(ss_enc[..], "8d20f971464df19e0561bdd385afd0e2ef0ce212efd45a632f5d2c64f3d66aac");
+
+  #assert frodokem1344_decaps(ws[..], sk[..], ct[..], ss_dec[..]);
+  #assert cb_ct_equal(ss_enc[..], ss_dec[..]) == CB_MAX64;
+
+  // Tampered ciphertext triggers implicit rejection to SHAKE256(bad_ct || s)
+  ct[0] ^= 0x01;
+  #assert frodokem1344_decaps(ws[..], sk[..], ct[..], ss_dec[..]);
+  #assert sha3_same(ss_dec[..], "e7381d6ac45b12a0dab64e53df3a984b26b18e88dfce4310395074f36c71403e");
+  #assert cb_ct_equal(ss_enc[..], ss_dec[..]) == 0;
+}
