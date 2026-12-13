@@ -359,3 +359,53 @@
   ml := bt_metainfo_parse_ex(out[0..<rl.torrent_len], files6[..], arena[..], true);
   #assert ml.ok && ml.file_count == 5 && ml.has_piece_layers;
 }
+
+#test "bt_build_hybrid_styled bare .pad/<len> vs indexed .pad/<n>-<len> (PACKING_SPEC §5)" {
+  srcs := [2] BtBuildSource.[
+    BtBuildSource.{rel_path = "a.bin", data = "hello"},
+    BtBuildSource.{rel_path = "b.bin", data = "world!"}
+  ];
+  trs: [1] string;
+  v1_buf: [128] u8;
+  v2_buf: [128] u8;
+  out_idx: [2048] u8;
+  out_bare: [2048] u8;
+  files: [4] BtFileEntry;
+  arena: [256] u8;
+
+  // Invalid pad_style rejected:
+  #assert !bt_build_hybrid_styled("m", srcs[..], 16384, -1, trs[0..<0], "", v1_buf[..], v2_buf[..], out_bare[..]).ok;
+  #assert !bt_build_hybrid_styled("m", srcs[..], 16384, 2, trs[0..<0], "", v1_buf[..], v2_buf[..], out_bare[..]).ok;
+
+  r_idx := bt_build_hybrid_styled("m", srcs[..], 16384, BT_PAD_INDEXED, trs[0..<0], "", v1_buf[..], v2_buf[..], out_idx[..]);
+  r_bare := bt_build_hybrid_styled("m", srcs[..], 16384, BT_PAD_BARE, trs[0..<0], "", v1_buf[..], v2_buf[..], out_bare[..]);
+  #assert r_idx.ok && r_bare.ok;
+  #assert !bt_bytes_eq(r_idx.infohash_v1[..], r_bare.infohash_v1[..]);
+  #assert !bt_bytes_eq(r_idx.infohash_v2[..], r_bare.infohash_v2[..]);
+
+  f_idx := bt_be_dict_find(out_idx[0..<r_idx.torrent_len], r_idx.info_start, r_idx.info_end, "files");
+  f_bare := bt_be_dict_find(out_bare[0..<r_bare.torrent_len], r_bare.info_start, r_bare.info_end, "files");
+  #assert f_idx.ok && f_bare.ok;
+  #assert cast(string) out_idx[f_idx.start..<f_idx.end] == "ld6:lengthi5e4:pathl5:a.bineed4:attr1:p6:lengthi16379e4:pathl4:.pad7:1-16379eed6:lengthi6e4:pathl5:b.bineed4:attr1:p6:lengthi16378e4:pathl4:.pad7:2-16378eee";
+  #assert cast(string) out_bare[f_bare.start..<f_bare.end] == "ld6:lengthi5e4:pathl5:a.bineed4:attr1:p6:lengthi16379e4:pathl4:.pad5:16379eed6:lengthi6e4:pathl5:b.bineed4:attr1:p6:lengthi16378e4:pathl4:.pad5:16378eee";
+
+  m_bare := bt_metainfo_parse_ex(out_bare[0..<r_bare.torrent_len], files[..], arena[..], true);
+  #assert m_bare.ok && m_bare.edition == BT_EDITION_HYBRID && m_bare.file_count == 2;
+  #assert bt_bytes_eq(m_bare.infohash_v1[..], r_bare.infohash_v1[..]);
+  #assert bt_bytes_eq(m_bare.infohash_v2[..], r_bare.infohash_v2[..]);
+
+  // Exercise backwards-compatible `bt_write_v1_files_list` wrapper directly:
+  h2 := [2] BtHashedFile.[
+    BtHashedFile.{src_idx = 0, length = 5},
+    BtHashedFile.{src_idx = 1, length = 6}
+  ];
+  w_direct: [1] BtBeWriter;
+  out_direct: [512] u8;
+  _ = bt_be_begin_dict(w_direct[..], out_direct[..]);
+  bt_write_v1_files_list(w_direct[..], out_direct[..], srcs[..], h2[..], 2, 16384);
+  _ = bt_be_end(w_direct[..], out_direct[..]);
+  dn := bt_be_writer_finish(w_direct[..]);
+  #assert dn > 0;
+  f_dir := bt_be_dict_find(out_direct[0..<dn], 0, dn, "files");
+  #assert f_dir.ok && cast(string) out_direct[f_dir.start..<f_dir.end] == cast(string) out_idx[f_idx.start..<f_idx.end];
+}

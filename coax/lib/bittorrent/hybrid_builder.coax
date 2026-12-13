@@ -12,6 +12,8 @@ BT_MAX_PIECE_EXP :: 26; // 64 MiB (+2 steps: 128 MiB, 256 MiB)
 BT_TARGET_PIECES :: 2000;
 BT_MAX_PIECES :: 57000;
 BT_BUILD_MAX_FILES :: 256;
+BT_PAD_INDEXED :: 0; // PirateFace hybrid.py: `[".pad", "<n>-<len>"]`
+BT_PAD_BARE :: 1;    // BEP 47 / libtorrent:  `[".pad", "<len>"]`
 
 BtBuildSource :: struct {
   rel_path: string;
@@ -45,10 +47,10 @@ BtV1PieceStream :: struct {
   sha: [1] BtSha1;
 }
 
-// Exact PirateFace piece_length formula:
+// Exact PirateFace PACKING_SPEC.md §4 piece_length formula:
 // - 256 KiB .. 64 MiB targeting <= 2000 pieces;
-// - steps to 128 MiB and 256 MiB when `total_bytes / plen > 57,000`;
-// - returns -1 when `total_bytes < 0` or even 256 MiB exceeds 57,000 pieces.
+// - steps to 128 MiB and 256 MiB when `total_bytes / plen > 57,000` (256 MiB unbounded above);
+// - returns -1 only when `total_bytes < 0`.
 bt_piece_length :: (total_bytes: int) -> int #effects(all) {
   if total_bytes < 0 { return -1; }
   shift := BT_MIN_PIECE_EXP;
@@ -58,9 +60,7 @@ bt_piece_length :: (total_bytes: int) -> int #effects(all) {
   while shift < BT_MAX_PIECE_EXP + 2 && total_bytes > BT_MAX_PIECES * (1 << shift) {
     shift += 1;
   }
-  plen := 1 << shift;
-  if total_bytes > BT_MAX_PIECES * plen { return -1; }
-  return plen;
+  return 1 << shift;
 }
 
 // Component-by-component bytewise comparison on '/'-separated relative paths
@@ -282,6 +282,13 @@ bt_format_pad_name :: (pad_index: int, pad_len: int, buf: [] u8) -> int #effects
   return bt_be_put_u64_dec(buf, p, cast(u64) pad_len);
 }
 
+bt_format_pad_name_style :: (pad_style: int, pad_index: int, pad_len: int, buf: [] u8) -> int #effects(all) {
+  if pad_style == BT_PAD_BARE {
+    return bt_be_put_u64_dec(buf, 0, cast(u64) pad_len);
+  }
+  return bt_format_pad_name(pad_index, pad_len, buf);
+}
+
 // ---- 1. Single-File Pure-v2 `.torrent` Builder ----
 
 bt_build_pure_v2_single_from_hashes :: (
@@ -481,13 +488,14 @@ bt_write_file_tree_sorted :: (
   _ = bt_be_end(w, out);
 }
 
-bt_write_v1_files_list :: (
+bt_write_v1_files_list_styled :: (
   w: [] BtBeWriter,
   out: [] u8,
   sources: [] BtBuildSource,
   hashed: [] BtHashedFile,
   fcount: int,
-  plen: int
+  plen: int,
+  pad_style: int
 ) #effects(all) {
   _ = bt_be_write_key(w, out, "files");
   _ = bt_be_begin_list(w, out);
@@ -519,7 +527,7 @@ bt_write_v1_files_list :: (
     if padded && rem != 0 {
       pad := plen - rem;
       pad_index += 1;
-      pn_len := bt_format_pad_name(pad_index, pad, pad_name_buf[..]);
+      pn_len := bt_format_pad_name_style(pad_style, pad_index, pad, pad_name_buf[..]);
       _ = bt_be_begin_dict(w, out);
       _ = bt_be_write_key(w, out, "attr");
       _ = bt_be_write_bytes(w, out, "p");
@@ -536,18 +544,33 @@ bt_write_v1_files_list :: (
   _ = bt_be_end(w, out);
 }
 
+bt_write_v1_files_list :: (
+  w: [] BtBeWriter,
+  out: [] u8,
+  sources: [] BtBuildSource,
+  hashed: [] BtHashedFile,
+  fcount: int,
+  plen: int
+) #effects(all) {
+  bt_write_v1_files_list_styled(w, out, sources, hashed, fcount, plen, BT_PAD_INDEXED);
+}
+
 // Build canonical multi-file (or 1-file) hybrid v1+v2 `.torrent` matching PirateFace's
-// `hybrid.build_from` bit-for-bit. Pass `piece_length = 0` to auto-select via `bt_piece_length`.
-bt_build_hybrid :: (
+// `PACKING_SPEC.md` (`BT_PAD_INDEXED` for `hybrid.py`, `BT_PAD_BARE` for BEP 47/libtorrent).
+bt_build_hybrid_styled :: (
   name: string,
   sources: [] BtBuildSource,
   piece_length: int,
+  pad_style: int,
   trackers: [] string,
   webseed: string,
   v1_pieces_scratch: [] u8,
   v2_layers_scratch: [] u8,
   out: [] u8
 ) -> BtBuildResult #effects(all) {
+  if pad_style != BT_PAD_INDEXED && pad_style != BT_PAD_BARE {
+    return BtBuildResult.{};
+  }
   fcount := sources.count;
   if !bt_component_safe(name) || fcount == 0 || fcount > BT_BUILD_MAX_FILES {
     return BtBuildResult.{};
@@ -642,7 +665,7 @@ bt_build_hybrid :: (
   _ = bt_be_begin_dict(w[..], out);
 
   bt_write_file_tree_sorted(w[..], out, sources, hashed[..], fcount);
-  bt_write_v1_files_list(w[..], out, sources, hashed[..], fcount, plen);
+  bt_write_v1_files_list_styled(w[..], out, sources, hashed[..], fcount, plen, pad_style);
 
   _ = bt_be_write_key(w[..], out, "meta version");
   _ = bt_be_write_int(w[..], out, 2);
@@ -683,9 +706,34 @@ bt_build_hybrid :: (
   return res;
 }
 
+// Build canonical multi-file (or 1-file) hybrid v1+v2 `.torrent` matching PirateFace's
+// `hybrid.build_from` bit-for-bit (indexed `.pad/<n>-<len>`).
+bt_build_hybrid :: (
+  name: string,
+  sources: [] BtBuildSource,
+  piece_length: int,
+  trackers: [] string,
+  webseed: string,
+  v1_pieces_scratch: [] u8,
+  v2_layers_scratch: [] u8,
+  out: [] u8
+) -> BtBuildResult #effects(all) {
+  return bt_build_hybrid_styled(
+    name,
+    sources,
+    piece_length,
+    BT_PAD_INDEXED,
+    trackers,
+    webseed,
+    v1_pieces_scratch,
+    v2_layers_scratch,
+    out
+  );
+}
+
 // ---- Tests ----
 
-#test "bt_piece_length exact PirateFace step boundaries and 57,000-piece refusal" {
+#test "bt_piece_length exact PirateFace PACKING_SPEC §4 boundaries (256 MiB unbounded)" {
   #assert bt_piece_length(-1) == -1;
   #assert bt_piece_length(0) == 262144;
   #assert bt_piece_length(524288000) == 262144;
@@ -697,7 +745,7 @@ bt_build_hybrid :: (
   #assert bt_piece_length(7650410496000) == 134217728;
   #assert bt_piece_length(7650410496001) == 268435456;
   #assert bt_piece_length(15300820992000) == 268435456;
-  #assert bt_piece_length(15300820992001) == -1;
+  #assert bt_piece_length(15300820992001) == 268435456;
 }
 
 #test "single-file pure-v2 builder (empty, single-piece, multi-piece) roundtrips through metainfo" {
