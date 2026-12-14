@@ -365,9 +365,19 @@ k_moe_ui4 :: (item:int,rows:int,cols:int,exp_id:int,exp_cnt:int,exp_off:int,has_
     if t0<exp_cnt && r0<rows { am_moe_matmul_i8_ui4(128,64,64,128,rows,cols,exp_id,exp_cnt,exp_off,r0,t0,wq,wd,wm,xq,xd,xs,has_dmin,out); }
 }
 k_rect_f16 :: (item:int,m:int,n:int,k:int,flags:int,a:[]u16,b:[]u16,out_64:[]f32,out_32:[]f32,out_128:[]f32) #export_c #effects(all) {
+    a_tg:[4096]u16 = ---;
+    b_tg:[2048]u16 = ---;
+    c_tg:[2048]f32 = ---;
     if item==0 {
         am_matmul_f16_tile(128,64,64,m,64,k,0,k,0,64,0,64,flags,a,b,out_64);
-        am_matmul_f16_tile(128,64,32,m,32,k,0,k,0,32,0,32,flags,a,b,out_32);
+        for thread:0..<128 {
+            for u:0..<32 { a_tg[u*128+thread]=a[u*128+thread]; }
+            for u:0..<16 { b_tg[u*128+thread]=b[u*128+thread]; }
+        }
+        am_matmul_f16_tile(128,64,32,m,32,k,0,k,0,32,0,32,flags,a_tg[..],b_tg[..],c_tg[..]);
+        for thread:0..<128 {
+            for u:0..<16 { out_32[u*128+thread]=c_tg[u*128+thread]; }
+        }
         am_matmul_bf16_tile(128,64,128,m,n,k,0,k,0,n,0,n,flags,a,b,out_128);
     }
 }

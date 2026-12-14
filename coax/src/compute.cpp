@@ -610,8 +610,13 @@ struct GroupAdmission {
           } else {
             const int vidx[3] = {13, 14, 15};
             const uint32_t vcode[3] = {9u, 9u, 2u};
-            for (int j = 0; shaped && j < 3; j++)
-              if (e->args[vidx[j]]->type->kind != TypeKind::view || compute_code(e->args[vidx[j]]->type->elem) != vcode[j]) shaped = false;
+            for (int j = 0; shaped && j < 3; j++) {
+              const Expr *a = e->args[vidx[j]];
+              if (a->type->kind != TypeKind::view || compute_code(a->type->elem) != vcode[j]) shaped = false;
+              else if (a->kind == ExprKind::slice && a->lhs && array_of(a->lhs)) {
+                if (a->rhs || !shared.count(to_std(a->lhs->text))) shaped = false;
+              }
+            }
           }
         } else {
           bool is_iq4 = (kind == 4 || kind == 7 || kind == 11 || kind == 12);
@@ -765,7 +770,7 @@ struct GroupAdmission {
         if (!x) return;
         std::function<void(const Expr *)> ex = [&](const Expr *e) {
           if (!e) return;
-          if (e->kind == ExprKind::call && apple_kind(e->proc) && apple_kind(e->proc) != 3 && apple_kind(e->proc) != 8 && apple_kind(e->proc) < 15)
+          if (e->kind == ExprKind::call && apple_kind(e->proc) && apple_kind(e->proc) != 3 && apple_kind(e->proc) != 8 && (apple_kind(e->proc) < 15 || apple_kind(e->proc) == 23 || apple_kind(e->proc) == 24))
             for (const Expr *a : e->args) if (a->kind == ExprKind::slice && a->lhs->kind == ExprKind::ident && str_eq(a->lhs->text, name.c_str())) operand = true;
           ex(e->lhs); ex(e->rhs); ex(e->third);
           for (const Expr *a : e->args) ex(a);
