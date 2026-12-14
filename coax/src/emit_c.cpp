@@ -11664,6 +11664,203 @@ template <int TM, int TN, int SG>
 COAX_DEV void coax_am_matmul_q6s4_bf16(int64_t rows, int64_t cols, int64_t tokens, int64_t r0, int64_t t0, coax_v_u32 w, coax_v_u16 x, coax_v_f32 out, threadgroup bfloat *W_tg, uint32_t tid, int32_t line, COAX_ERR) {
   coax_am_matmul_qs4_bf16_impl<TM, TN, SG, true>(rows, cols, tokens, r0, t0, w, x, out, W_tg, tid, line, coax_err);
 }
+#if __METAL_VERSION__ >= 400
+template <bool B, typename T, typename F> struct coax_am_cond { using type = T; };
+template <typename T, typename F> struct coax_am_cond<false, T, F> { using type = F; };
+template <int GK, int SUB_M, int MODE, typename Op, typename CT>
+COAX_DEV void coax_am_op_i8_i4(thread Op &op, const device int8_t *xb, const device uchar *wb, int c, int nt, int nr, thread CT &ct) {
+  using namespace mpp::tensor_ops;
+  if constexpr (MODE == 2) {
+    int32_t xst = (nt == 1) ? 0 : c;
+    tensor<device int8_t, extents<int32_t, GK, SUB_M>, tensor_inline> X((device int8_t *)xb, extents<int32_t, GK, SUB_M>(), array<int32_t, 2>({1, xst}));
+    tensor<device int4b_format, extents<int32_t, GK, 64>, tensor_inline> W((device uchar *)wb, extents<int32_t, GK, 64>(), array<int32_t, 2>({1, c}));
+    op.run(X, W, ct);
+  } else if constexpr (MODE == 1) {
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> X((device int8_t *)xb, dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
+    tensor<device int4b_format, extents<int32_t, GK, 64>, tensor_inline> W((device uchar *)wb, extents<int32_t, GK, 64>(), array<int32_t, 2>({1, c}));
+    op.run(X, W, ct);
+  } else {
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> X((device int8_t *)xb, dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
+    tensor<device int4b_format, dextents<int32_t, 2>, tensor_inline> W((device uchar *)wb, dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
+    op.run(X, W, ct);
+  }
+}
+template <int SUB_M, int GK, int MODE>
+COAX_DEV void coax_am_sub_i8_i4_m(int64_t rows, int64_t cols, int64_t r0, int64_t t0, int nt, int nr, int has_dmin, const device uint8_t *wq, const device uint16_t *wd, const device uint16_t *wm, const device int8_t *xq, const device uint16_t *xd, const device float *xs, device float *out, uint32_t tid) {
+  using namespace mpp::tensor_ops;
+  const int c = (int)cols, n_grp = c / GK, rb = c >> 1;
+  constexpr auto d = matmul2d_descriptor(SUB_M, 64, GK, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<d, execution_simdgroups<4>> op;
+  using TX = typename coax_am_cond<MODE == 2, tensor<device int8_t, extents<int32_t, GK, SUB_M>, tensor_inline>, tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>>::type;
+  using TW = typename coax_am_cond<MODE >= 1, tensor<device int4b_format, extents<int32_t, GK, 64>, tensor_inline>, tensor<device int4b_format, dextents<int32_t, 2>, tensor_inline>>::type;
+  auto fsum = op.template get_destination_cooperative_tensor<TX, TW, float>();
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < fsum.get_capacity(); ++i) fsum[i] = 0.0f;
+  uint32_t sg = tid >> 5u, lane = tid & 31u;
+  int dr_base = int(((lane & 1u) | ((lane >> 2u) & 2u)) << 2u);
+  int dt_base = int(((lane >> 1u) & 3u) | ((lane >> 4u) << 2u));
+  if constexpr (SUB_M == 8) {
+    int dr0 = int(sg * 16u) + dr_base, dt0 = dt_base, dtc = min(dt0, nt - 1);
+    if ((n_grp & 3) == 0) {
+      for (int g = 0; g < n_grp; g += 4) {
+        auto ct0 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        auto ct1 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        auto ct2 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        auto ct3 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        int k0 = g * GK;
+        const device uchar *wb = (const device uchar *)(wq + r0 * rb + (k0 >> 1));
+        const device int8_t *xb = xq + t0 * cols + k0;
+        coax_am_op_i8_i4<GK, 8, MODE>(op, xb, wb, c, nt, nr, ct0);
+        coax_am_op_i8_i4<GK, 8, MODE>(op, xb + GK, wb + (GK >> 1), c, nt, nr, ct1);
+        coax_am_op_i8_i4<GK, 8, MODE>(op, xb + 2 * GK, wb + GK, c, nt, nr, ct2);
+        coax_am_op_i8_i4<GK, 8, MODE>(op, xb + 3 * GK, wb + 3 * (GK >> 1), c, nt, nr, ct3);
+        float4 dx4 = float4(*(const device packed_half4 *)(xd + (t0 + dtc) * n_grp + g));
+        float4 xs4 = has_dmin ? float4(*(const device packed_float4 *)(xs + (t0 + dtc) * n_grp + g)) : float4(0.0f);
+        #pragma clang loop unroll(full)
+        for (int col = 0; col < 4; ++col) {
+          int rcl = (MODE >= 1) ? (dr0 + col) : min(dr0 + col, nr - 1);
+          float4 dw4 = float4(*(const device packed_half4 *)(wd + (r0 + rcl) * n_grp + g));
+          float4 wm4 = has_dmin ? float4(*(const device packed_half4 *)(wm + (r0 + rcl) * n_grp + g)) : float4(0.0f);
+          float s = fsum[col];
+          s = fma(float(ct0[col]), dx4.x * dw4.x, s); if (has_dmin) s = fma(-xs4.x, wm4.x, s);
+          s = fma(float(ct1[col]), dx4.y * dw4.y, s); if (has_dmin) s = fma(-xs4.y, wm4.y, s);
+          s = fma(float(ct2[col]), dx4.z * dw4.z, s); if (has_dmin) s = fma(-xs4.z, wm4.z, s);
+          s = fma(float(ct3[col]), dx4.w * dw4.w, s); if (has_dmin) s = fma(-xs4.w, wm4.w, s);
+          fsum[col] = s;
+        }
+      }
+    } else {
+      auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+      for (int g = 0; g < n_grp; ++g) {
+        int k0 = g * GK;
+        coax_am_op_i8_i4<GK, 8, MODE>(op, xq + t0 * cols + k0, (const device uchar *)(wq + r0 * rb + (k0 >> 1)), c, nt, nr, ct);
+        float dx = float(as_type<half>(xd[(t0 + dtc) * n_grp + g]));
+        float xs_v = has_dmin ? xs[(t0 + dtc) * n_grp + g] : 0.0f;
+        #pragma clang loop unroll(full)
+        for (int col = 0; col < 4; ++col) {
+          int rcl = (MODE >= 1) ? (dr0 + col) : min(dr0 + col, nr - 1);
+          float dw = float(as_type<half>(wd[(r0 + rcl) * n_grp + g]));
+          float prod = fma(float(ct[col]), dx * dw, fsum[col]);
+          if (has_dmin) prod = fma(-xs_v, float(as_type<half>(wm[(r0 + rcl) * n_grp + g])), prod);
+          fsum[col] = prod;
+        }
+      }
+    }
+    if (dt0 < nt) {
+      #pragma clang loop unroll(full)
+      for (int col = 0; col < 4; ++col) if (MODE >= 1 || dr0 + col < nr) out[(t0 + dt0) * rows + r0 + dr0 + col] = fsum[col];
+    }
+  } else if constexpr (SUB_M == 16) {
+    int dr0 = int(sg * 16u) + dr_base;
+    auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+    for (int g = 0; g < n_grp; ++g) {
+      int k0 = g * GK;
+      coax_am_op_i8_i4<GK, 16, MODE>(op, xq + t0 * cols + k0, (const device uchar *)(wq + r0 * rb + (k0 >> 1)), c, nt, nr, ct);
+      float dw_v[4], wm_v[4];
+      #pragma clang loop unroll(full)
+      for (int col = 0; col < 4; ++col) {
+        int rcl = (MODE >= 1) ? (dr0 + col) : min(dr0 + col, nr - 1);
+        dw_v[col] = float(as_type<half>(wd[(r0 + rcl) * n_grp + g]));
+        wm_v[col] = has_dmin ? float(as_type<half>(wm[(r0 + rcl) * n_grp + g])) : 0.0f;
+      }
+      #pragma clang loop unroll(full)
+      for (int b = 0; b < 2; ++b) {
+        int dtc = min(dt_base + b * 8, nt - 1);
+        float dx = float(as_type<half>(xd[(t0 + dtc) * n_grp + g]));
+        float xs_v = has_dmin ? xs[(t0 + dtc) * n_grp + g] : 0.0f;
+        #pragma clang loop unroll(full)
+        for (int col = 0; col < 4; ++col) {
+          float prod = fma(float(ct[b * 4 + col]), dx * dw_v[col], fsum[b * 4 + col]);
+          if (has_dmin) prod = fma(-xs_v, wm_v[col], prod);
+          fsum[b * 4 + col] = prod;
+        }
+      }
+    }
+    if (MODE == 2 && nt == 16) {
+      tensor<device float, extents<int32_t, 64, 16>, tensor_inline> tC(out + t0 * rows + r0, extents<int32_t, 64, 16>(), array<int32_t, 2>({1, (int)rows}));
+      fsum.store(tC);
+    } else {
+      for (int b = 0; b < 2; ++b) {
+        int dt = dt_base + b * 8;
+        if (dt < nt) for (int col = 0; col < 4; ++col) if (MODE >= 1 || dr0 + col < nr) out[(t0 + dt) * rows + r0 + dr0 + col] = fsum[b * 4 + col];
+      }
+    }
+  } else {
+    int sg_r = int((sg & 1u) * 16u) + dr_base, sg_t = int((sg >> 1u) * 16u) + dt_base;
+    if (GK >= 128 && (n_grp & 1) == 0) {
+      for (int g = 0; g < n_grp; g += 2) {
+        auto ct0 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        auto ct1 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        int k0 = g * GK;
+        coax_am_op_i8_i4<GK, 64, MODE>(op, xq + t0 * cols + k0, (const device uchar *)(wq + r0 * rb + (k0 >> 1)), c, nt, nr, ct0);
+        coax_am_op_i8_i4<GK, 64, MODE>(op, xq + t0 * cols + k0 + GK, (const device uchar *)(wq + r0 * rb + (k0 >> 1) + (GK >> 1)), c, nt, nr, ct1);
+        float2 dw0[4], dw1[4], wm0[4], wm1[4];
+        #pragma clang loop unroll(full)
+        for (int col = 0; col < 4; ++col) {
+          int r0c = (MODE >= 1) ? (sg_r + col) : min(sg_r + col, nr - 1), r1c = (MODE >= 1) ? (sg_r + 32 + col) : min(sg_r + 32 + col, nr - 1);
+          dw0[col] = float2(*(const device packed_half2 *)(wd + (r0 + r0c) * n_grp + g));
+          dw1[col] = float2(*(const device packed_half2 *)(wd + (r0 + r1c) * n_grp + g));
+          wm0[col] = has_dmin ? float2(*(const device packed_half2 *)(wm + (r0 + r0c) * n_grp + g)) : float2(0.0f);
+          wm1[col] = has_dmin ? float2(*(const device packed_half2 *)(wm + (r0 + r1c) * n_grp + g)) : float2(0.0f);
+        }
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < 8; ++b) {
+          int dtc = min(sg_t + ((b & 1) * 8) + ((b >> 2) * 32), nt - 1);
+          float2 dx2 = float2(*(const device packed_half2 *)(xd + (t0 + dtc) * n_grp + g));
+          float2 xs2 = has_dmin ? float2(*(const device packed_float2 *)(xs + (t0 + dtc) * n_grp + g)) : float2(0.0f);
+          bool hi_r = ((b >> 1) & 1) != 0;
+          #pragma clang loop unroll(full)
+          for (int col = 0; col < 4; ++col) {
+            float2 dw = hi_r ? dw1[col] : dw0[col], wmv = hi_r ? wm1[col] : wm0[col];
+            float prod = fma(float(ct0[b * 4 + col]), dx2.x * dw.x, fsum[b * 4 + col]);
+            if (has_dmin) prod = fma(-xs2.x, wmv.x, prod);
+            prod = fma(float(ct1[b * 4 + col]), dx2.y * dw.y, prod);
+            if (has_dmin) prod = fma(-xs2.y, wmv.y, prod);
+            fsum[b * 4 + col] = prod;
+          }
+        }
+      }
+    } else {
+      auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+      for (int g = 0; g < n_grp; ++g) {
+        int k0 = g * GK;
+        coax_am_op_i8_i4<GK, 64, MODE>(op, xq + t0 * cols + k0, (const device uchar *)(wq + r0 * rb + (k0 >> 1)), c, nt, nr, ct);
+        float dw0[4], dw1[4], wm0[4], wm1[4];
+        #pragma clang loop unroll(full)
+        for (int col = 0; col < 4; ++col) {
+          int r0c = (MODE >= 1) ? (sg_r + col) : min(sg_r + col, nr - 1), r1c = (MODE >= 1) ? (sg_r + 32 + col) : min(sg_r + 32 + col, nr - 1);
+          dw0[col] = float(as_type<half>(wd[(r0 + r0c) * n_grp + g]));
+          dw1[col] = float(as_type<half>(wd[(r0 + r1c) * n_grp + g]));
+          wm0[col] = has_dmin ? float(as_type<half>(wm[(r0 + r0c) * n_grp + g])) : 0.0f;
+          wm1[col] = has_dmin ? float(as_type<half>(wm[(r0 + r1c) * n_grp + g])) : 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < 8; ++b) {
+          int dtc = min(sg_t + ((b & 1) * 8) + ((b >> 2) * 32), nt - 1);
+          float dx = float(as_type<half>(xd[(t0 + dtc) * n_grp + g]));
+          float xs_v = has_dmin ? xs[(t0 + dtc) * n_grp + g] : 0.0f;
+          bool hi_r = ((b >> 1) & 1) != 0;
+          #pragma clang loop unroll(full)
+          for (int col = 0; col < 4; ++col) {
+            float prod = fma(float(ct[b * 4 + col]), dx * (hi_r ? dw1[col] : dw0[col]), fsum[b * 4 + col]);
+            if (has_dmin) prod = fma(-xs_v, hi_r ? wm1[col] : wm0[col], prod);
+            fsum[b * 4 + col] = prod;
+          }
+        }
+      }
+    }
+    if (MODE == 2 && nt == 64) {
+      tensor<device float, extents<int32_t, 64, 64>, tensor_inline> tC(out + t0 * rows + r0, extents<int32_t, 64, 64>(), array<int32_t, 2>({1, (int)rows}));
+      fsum.store(tC);
+    } else {
+      for (int b = 0; b < 8; ++b) {
+        int dt = sg_t + ((b & 1) * 8) + ((b >> 2) * 32), dr = sg_r + (((b >> 1) & 1) * 32);
+        if (dt < nt) for (int col = 0; col < 4; ++col) if (MODE >= 1 || dr + col < nr) out[(t0 + dt) * rows + r0 + dr + col] = fsum[b * 4 + col];
+      }
+    }
+  }
+}
+#endif
 template <int SUB_M, int TN, int SG, int GK>
 COAX_DEV void coax_am_sub_i8_i4(int64_t rows, int64_t cols, int64_t r0, int64_t t0, int nt, int nr, int has_dmin, const device uint8_t *wq, const device uint16_t *wd, const device uint16_t *wm, const device int8_t *xq, const device uint16_t *xd, const device float *xs, device float *out, uint32_t tid) {
   (void)tid;
@@ -11671,195 +11868,9 @@ COAX_DEV void coax_am_sub_i8_i4(int64_t rows, int64_t cols, int64_t r0, int64_t 
 #if __METAL_VERSION__ >= 400
   using namespace mpp::tensor_ops;
   if constexpr (SG == 4 && TN == 64 && (SUB_M == 8 || SUB_M == 16 || SUB_M == 64)) {
-    if (nr >= 1 && nr <= 64 && nt >= 1 && nt <= SUB_M) {
-      constexpr auto d = matmul2d_descriptor(SUB_M, 64, GK, false, true, false, matmul2d_descriptor::mode::multiply);
-      matmul2d<d, execution_simdgroups<4>> op;
-      using TX = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
-      using TW = tensor<device int4b_format, dextents<int32_t, 2>, tensor_inline>;
-      auto fsum = op.template get_destination_cooperative_tensor<TX, TW, float>();
-      #pragma clang loop unroll(full)
-      for (uint16_t i = 0; i < fsum.get_capacity(); ++i) fsum[i] = 0.0f;
-      uint32_t sg = tid >> 5u, lane = tid & 31u;
-      int dr_base = int(((lane & 1u) | ((lane >> 2u) & 2u)) << 2u);
-      int dt_base = int(((lane >> 1u) & 3u) | ((lane >> 4u) << 2u));
-      if constexpr (SUB_M == 8) {
-        int dr0 = int(sg * 16u) + dr_base, dt0 = dt_base, dtc = min(dt0, nt - 1);
-        if ((n_grp & 3) == 0) {
-          for (int g = 0; g < n_grp; g += 4) {
-            auto ct0 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            auto ct1 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            auto ct2 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            auto ct3 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            int k0 = g * GK;
-            const device uchar *wb = (const device uchar *)(wq + r0 * rb + (k0 >> 1));
-            const device int8_t *xb = xq + t0 * cols + k0;
-            TX X0((device int8_t *)(xb),            dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W0((device uchar *)(wb),             dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            TX X1((device int8_t *)(xb + GK),       dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W1((device uchar *)(wb + (GK >> 1)), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            TX X2((device int8_t *)(xb + 2 * GK),   dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W2((device uchar *)(wb + GK),        dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            TX X3((device int8_t *)(xb + 3 * GK),   dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W3((device uchar *)(wb + 3 * (GK >> 1)), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            op.run(X0, W0, ct0); op.run(X1, W1, ct1); op.run(X2, W2, ct2); op.run(X3, W3, ct3);
-            float4 dx4 = float4(*(const device packed_half4 *)(xd + (t0 + dtc) * n_grp + g));
-            float4 xs4 = has_dmin ? float4(*(const device packed_float4 *)(xs + (t0 + dtc) * n_grp + g)) : float4(0.0f);
-            #pragma clang loop unroll(full)
-            for (int col = 0; col < 4; ++col) {
-              int rcl = min(dr0 + col, nr - 1);
-              float4 dw4 = float4(*(const device packed_half4 *)(wd + (r0 + rcl) * n_grp + g));
-              float4 wm4 = has_dmin ? float4(*(const device packed_half4 *)(wm + (r0 + rcl) * n_grp + g)) : float4(0.0f);
-              float s = fsum[col];
-              s = fma(float(ct0[col]), dx4.x * dw4.x, s); if (has_dmin) s = fma(-xs4.x, wm4.x, s);
-              s = fma(float(ct1[col]), dx4.y * dw4.y, s); if (has_dmin) s = fma(-xs4.y, wm4.y, s);
-              s = fma(float(ct2[col]), dx4.z * dw4.z, s); if (has_dmin) s = fma(-xs4.z, wm4.z, s);
-              s = fma(float(ct3[col]), dx4.w * dw4.w, s); if (has_dmin) s = fma(-xs4.w, wm4.w, s);
-              fsum[col] = s;
-            }
-          }
-        } else {
-          auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-          for (int g = 0; g < n_grp; ++g) {
-            int k0 = g * GK;
-            TX Xk((device int8_t *)(xq + t0 * cols + k0), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW Wk((device uchar *)(wq + r0 * rb + (k0 >> 1)), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            op.run(Xk, Wk, ct);
-            float dx = float(as_type<half>(xd[(t0 + dtc) * n_grp + g]));
-            float xs_v = has_dmin ? xs[(t0 + dtc) * n_grp + g] : 0.0f;
-            #pragma clang loop unroll(full)
-            for (int col = 0; col < 4; ++col) {
-              int rcl = min(dr0 + col, nr - 1);
-              float dw = float(as_type<half>(wd[(r0 + rcl) * n_grp + g]));
-              float prod = fma(float(ct[col]), dx * dw, fsum[col]);
-              if (has_dmin) prod = fma(-xs_v, float(as_type<half>(wm[(r0 + rcl) * n_grp + g])), prod);
-              fsum[col] = prod;
-            }
-          }
-        }
-        if (dt0 < nt) {
-          #pragma clang loop unroll(full)
-          for (int col = 0; col < 4; ++col) if (dr0 + col < nr) out[(t0 + dt0) * rows + r0 + dr0 + col] = fsum[col];
-        }
-        return;
-      } else if constexpr (SUB_M == 16) {
-        int dr0 = int(sg * 16u) + dr_base;
-        auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-        for (int g = 0; g < n_grp; ++g) {
-          int k0 = g * GK;
-          TX Xk((device int8_t *)(xq + t0 * cols + k0), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-          TW Wk((device uchar *)(wq + r0 * rb + (k0 >> 1)), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-          op.run(Xk, Wk, ct);
-          float dw_v[4], wm_v[4];
-          #pragma clang loop unroll(full)
-          for (int col = 0; col < 4; ++col) {
-            int rcl = min(dr0 + col, nr - 1);
-            dw_v[col] = float(as_type<half>(wd[(r0 + rcl) * n_grp + g]));
-            wm_v[col] = has_dmin ? float(as_type<half>(wm[(r0 + rcl) * n_grp + g])) : 0.0f;
-          }
-          #pragma clang loop unroll(full)
-          for (int b = 0; b < 2; ++b) {
-            int dtc = min(dt_base + b * 8, nt - 1);
-            float dx = float(as_type<half>(xd[(t0 + dtc) * n_grp + g]));
-            float xs_v = has_dmin ? xs[(t0 + dtc) * n_grp + g] : 0.0f;
-            #pragma clang loop unroll(full)
-            for (int col = 0; col < 4; ++col) {
-              float prod = fma(float(ct[b * 4 + col]), dx * dw_v[col], fsum[b * 4 + col]);
-              if (has_dmin) prod = fma(-xs_v, wm_v[col], prod);
-              fsum[b * 4 + col] = prod;
-            }
-          }
-        }
-        if (nt == 16 && nr == 64) {
-          tensor<device float, extents<int32_t, 64, 16>, tensor_inline> tC(out + t0 * rows + r0, extents<int32_t, 64, 16>(), array<int32_t, 2>({1, (int)rows}));
-          fsum.store(tC);
-        } else {
-          for (int b = 0; b < 2; ++b) {
-            int dt = dt_base + b * 8;
-            if (dt < nt) for (int col = 0; col < 4; ++col) if (dr0 + col < nr) out[(t0 + dt) * rows + r0 + dr0 + col] = fsum[b * 4 + col];
-          }
-        }
-        return;
-      } else {
-        int sg_r = int((sg & 1u) * 16u) + dr_base, sg_t = int((sg >> 1u) * 16u) + dt_base;
-        if (GK >= 128 && (n_grp & 1) == 0) {
-          for (int g = 0; g < n_grp; g += 2) {
-            auto ct0 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            auto ct1 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            int k0 = g * GK;
-            TX X0((device int8_t *)(xq + t0 * cols + k0), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W0((device uchar *)(wq + r0 * rb + (k0 >> 1)), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            TX X1((device int8_t *)(xq + t0 * cols + k0 + GK), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W1((device uchar *)(wq + r0 * rb + (k0 >> 1) + (GK >> 1)), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            op.run(X0, W0, ct0); op.run(X1, W1, ct1);
-            float2 dw0[4], dw1[4], wm0[4], wm1[4];
-            #pragma clang loop unroll(full)
-            for (int col = 0; col < 4; ++col) {
-              int r0c = min(sg_r + col, nr - 1), r1c = min(sg_r + 32 + col, nr - 1);
-              dw0[col] = float2(*(const device packed_half2 *)(wd + (r0 + r0c) * n_grp + g));
-              dw1[col] = float2(*(const device packed_half2 *)(wd + (r0 + r1c) * n_grp + g));
-              wm0[col] = has_dmin ? float2(*(const device packed_half2 *)(wm + (r0 + r0c) * n_grp + g)) : float2(0.0f);
-              wm1[col] = has_dmin ? float2(*(const device packed_half2 *)(wm + (r0 + r1c) * n_grp + g)) : float2(0.0f);
-            }
-            #pragma clang loop unroll(full)
-            for (int b = 0; b < 8; ++b) {
-              int dtc = min(sg_t + ((b & 1) * 8) + ((b >> 2) * 32), nt - 1);
-              float2 dx2 = float2(*(const device packed_half2 *)(xd + (t0 + dtc) * n_grp + g));
-              float2 xs2 = has_dmin ? float2(*(const device packed_float2 *)(xs + (t0 + dtc) * n_grp + g)) : float2(0.0f);
-              bool hi_r = ((b >> 1) & 1) != 0;
-              #pragma clang loop unroll(full)
-              for (int col = 0; col < 4; ++col) {
-                float2 dw = hi_r ? dw1[col] : dw0[col], wmv = hi_r ? wm1[col] : wm0[col];
-                float prod = fma(float(ct0[b * 4 + col]), dx2.x * dw.x, fsum[b * 4 + col]);
-                if (has_dmin) prod = fma(-xs2.x, wmv.x, prod);
-                prod = fma(float(ct1[b * 4 + col]), dx2.y * dw.y, prod);
-                if (has_dmin) prod = fma(-xs2.y, wmv.y, prod);
-                fsum[b * 4 + col] = prod;
-              }
-            }
-          }
-        } else {
-          auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-          for (int g = 0; g < n_grp; ++g) {
-            int k0 = g * GK;
-            TX Xk((device int8_t *)(xq + t0 * cols + k0), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW Wk((device uchar *)(wq + r0 * rb + (k0 >> 1)), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            op.run(Xk, Wk, ct);
-            float dw0[4], dw1[4], wm0[4], wm1[4];
-            #pragma clang loop unroll(full)
-            for (int col = 0; col < 4; ++col) {
-              int r0c = min(sg_r + col, nr - 1), r1c = min(sg_r + 32 + col, nr - 1);
-              dw0[col] = float(as_type<half>(wd[(r0 + r0c) * n_grp + g]));
-              dw1[col] = float(as_type<half>(wd[(r0 + r1c) * n_grp + g]));
-              wm0[col] = has_dmin ? float(as_type<half>(wm[(r0 + r0c) * n_grp + g])) : 0.0f;
-              wm1[col] = has_dmin ? float(as_type<half>(wm[(r0 + r1c) * n_grp + g])) : 0.0f;
-            }
-            #pragma clang loop unroll(full)
-            for (int b = 0; b < 8; ++b) {
-              int dtc = min(sg_t + ((b & 1) * 8) + ((b >> 2) * 32), nt - 1);
-              float dx = float(as_type<half>(xd[(t0 + dtc) * n_grp + g]));
-              float xs_v = has_dmin ? xs[(t0 + dtc) * n_grp + g] : 0.0f;
-              bool hi_r = ((b >> 1) & 1) != 0;
-              #pragma clang loop unroll(full)
-              for (int col = 0; col < 4; ++col) {
-                float prod = fma(float(ct[b * 4 + col]), dx * (hi_r ? dw1[col] : dw0[col]), fsum[b * 4 + col]);
-                if (has_dmin) prod = fma(-xs_v, hi_r ? wm1[col] : wm0[col], prod);
-                fsum[b * 4 + col] = prod;
-              }
-            }
-          }
-        }
-        if (nt == 64 && nr == 64) {
-          tensor<device float, extents<int32_t, 64, 64>, tensor_inline> tC(out + t0 * rows + r0, extents<int32_t, 64, 64>(), array<int32_t, 2>({1, (int)rows}));
-          fsum.store(tC);
-        } else {
-          for (int b = 0; b < 8; ++b) {
-            int dt = sg_t + ((b & 1) * 8) + ((b >> 2) * 32), dr = sg_r + (((b >> 1) & 1) * 32);
-            if (dt < nt) for (int col = 0; col < 4; ++col) if (dr + col < nr) out[(t0 + dt) * rows + r0 + dr + col] = fsum[b * 4 + col];
-          }
-        }
-        return;
-      }
-    }
+    if (nr == 64 && (nt == SUB_M || nt == 1)) { coax_am_sub_i8_i4_m<SUB_M, GK, 2>(rows, cols, r0, t0, nt, nr, has_dmin, wq, wd, wm, xq, xd, xs, out, tid); return; }
+    if (nr == 64 && nt >= 1 && nt <= SUB_M) { coax_am_sub_i8_i4_m<SUB_M, GK, 1>(rows, cols, r0, t0, nt, nr, has_dmin, wq, wd, wm, xq, xd, xs, out, tid); return; }
+    if (nr >= 1 && nr < 64 && nt >= 1 && nt <= SUB_M) { coax_am_sub_i8_i4_m<SUB_M, GK, 0>(rows, cols, r0, t0, nt, nr, has_dmin, wq, wd, wm, xq, xd, xs, out, tid); return; }
   }
   constexpr auto d = matmul2d_descriptor(SUB_M, TN, GK, false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<d, execution_simdgroups<SG>> op;
@@ -12085,6 +12096,166 @@ COAX_DEV void coax_am_moe_matmul_i8_ui4_impl(int64_t rows, int64_t cols, int64_t
     if (nt > 64) coax_am_sub_i8_ui4<64, TN, SG, GK>(rows, cols, r0, t0 + 64, nt - 64, nr, (int)(has_dmin != 0), wq, wd, wm, xq, xd, xs, op, tid);
   }
 }
+#if __METAL_VERSION__ >= 400
+template <int GK, int SUB_M, int MODE, typename Op, typename CT>
+COAX_DEV void coax_am_op_i8_i8(thread Op &op, const device int8_t *xb, const device int8_t *wb, int c, int nt, int nr, thread CT &ct) {
+  using namespace mpp::tensor_ops;
+  if constexpr (MODE == 2) {
+    int32_t xst = (nt == 1) ? 0 : c;
+    tensor<device int8_t, extents<int32_t, GK, SUB_M>, tensor_inline> X((device int8_t *)xb, extents<int32_t, GK, SUB_M>(), array<int32_t, 2>({1, xst}));
+    tensor<device int8_t, extents<int32_t, GK, 64>, tensor_inline> W((device int8_t *)wb, extents<int32_t, GK, 64>(), array<int32_t, 2>({1, c}));
+    op.run(X, W, ct);
+  } else if constexpr (MODE == 1) {
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> X((device int8_t *)xb, dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
+    tensor<device int8_t, extents<int32_t, GK, 64>, tensor_inline> W((device int8_t *)wb, extents<int32_t, GK, 64>(), array<int32_t, 2>({1, c}));
+    op.run(X, W, ct);
+  } else {
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> X((device int8_t *)xb, dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> W((device int8_t *)wb, dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
+    op.run(X, W, ct);
+  }
+}
+template <int SUB_M, int GK, int MODE>
+COAX_DEV void coax_am_sub_i8_i8_m(int64_t rows, int64_t cols, int64_t r0, int64_t t0, int nt, int nr, const device int8_t *wq, const device uint16_t *wd, const device int8_t *xq, const device uint16_t *xd, device float *out, uint32_t tid) {
+  using namespace mpp::tensor_ops;
+  const int c = (int)cols, n_grp = c / GK;
+  constexpr auto d = matmul2d_descriptor(SUB_M, 64, GK, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<d, execution_simdgroups<4>> op;
+  using TX = typename coax_am_cond<MODE == 2, tensor<device int8_t, extents<int32_t, GK, SUB_M>, tensor_inline>, tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>>::type;
+  using TW = typename coax_am_cond<MODE >= 1, tensor<device int8_t, extents<int32_t, GK, 64>, tensor_inline>, tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>>::type;
+  auto fsum = op.template get_destination_cooperative_tensor<TX, TW, float>();
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < fsum.get_capacity(); ++i) fsum[i] = 0.0f;
+  uint32_t sg = tid >> 5u, lane = tid & 31u;
+  int dr_base = int(((lane & 1u) | ((lane >> 2u) & 2u)) << 2u);
+  int dt_base = int(((lane >> 1u) & 3u) | ((lane >> 4u) << 2u));
+  if constexpr (SUB_M == 8) {
+    int dr0 = int(sg * 16u) + dr_base, dt0 = dt_base, dtc = min(dt0, nt - 1);
+    if ((n_grp & 3) == 0) {
+      for (int g = 0; g < n_grp; g += 4) {
+        auto ct0 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        auto ct1 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        auto ct2 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        auto ct3 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        int k0 = g * GK;
+        const device int8_t *wb = wq + r0 * cols + k0, *xb = xq + t0 * cols + k0;
+        coax_am_op_i8_i8<GK, 8, MODE>(op, xb, wb, c, nt, nr, ct0);
+        coax_am_op_i8_i8<GK, 8, MODE>(op, xb + GK, wb + GK, c, nt, nr, ct1);
+        coax_am_op_i8_i8<GK, 8, MODE>(op, xb + 2 * GK, wb + 2 * GK, c, nt, nr, ct2);
+        coax_am_op_i8_i8<GK, 8, MODE>(op, xb + 3 * GK, wb + 3 * GK, c, nt, nr, ct3);
+        float4 dx4 = float4(*(const device packed_half4 *)(xd + (t0 + dtc) * n_grp + g));
+        #pragma clang loop unroll(full)
+        for (int col = 0; col < 4; ++col) {
+          int rcl = (MODE >= 1) ? (dr0 + col) : min(dr0 + col, nr - 1);
+          float4 dw4 = float4(*(const device packed_half4 *)(wd + (r0 + rcl) * n_grp + g));
+          float s = fsum[col];
+          s = fma(float(ct0[col]), dx4.x * dw4.x, s); s = fma(float(ct1[col]), dx4.y * dw4.y, s);
+          s = fma(float(ct2[col]), dx4.z * dw4.z, s); s = fma(float(ct3[col]), dx4.w * dw4.w, s);
+          fsum[col] = s;
+        }
+      }
+    } else {
+      auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+      for (int g = 0; g < n_grp; ++g) {
+        int k0 = g * GK;
+        coax_am_op_i8_i8<GK, 8, MODE>(op, xq + t0 * cols + k0, wq + r0 * cols + k0, c, nt, nr, ct);
+        float dx = float(as_type<half>(xd[(t0 + dtc) * n_grp + g]));
+        #pragma clang loop unroll(full)
+        for (int col = 0; col < 4; ++col) {
+          int rcl = (MODE >= 1) ? (dr0 + col) : min(dr0 + col, nr - 1);
+          fsum[col] = fma(float(ct[col]), dx * float(as_type<half>(wd[(r0 + rcl) * n_grp + g])), fsum[col]);
+        }
+      }
+    }
+    if (dt0 < nt) {
+      #pragma clang loop unroll(full)
+      for (int col = 0; col < 4; ++col) if (MODE >= 1 || dr0 + col < nr) out[(t0 + dt0) * rows + r0 + dr0 + col] = fsum[col];
+    }
+  } else if constexpr (SUB_M == 16) {
+    int dr0 = int(sg * 16u) + dr_base;
+    auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+    for (int g = 0; g < n_grp; ++g) {
+      int k0 = g * GK;
+      coax_am_op_i8_i8<GK, 16, MODE>(op, xq + t0 * cols + k0, wq + r0 * cols + k0, c, nt, nr, ct);
+      float dw_v[4];
+      #pragma clang loop unroll(full)
+      for (int col = 0; col < 4; ++col) dw_v[col] = float(as_type<half>(wd[(r0 + ((MODE >= 1) ? (dr0 + col) : min(dr0 + col, nr - 1))) * n_grp + g]));
+      #pragma clang loop unroll(full)
+      for (int b = 0; b < 2; ++b) {
+        float dx = float(as_type<half>(xd[(t0 + min(dt_base + b * 8, nt - 1)) * n_grp + g]));
+        #pragma clang loop unroll(full)
+        for (int col = 0; col < 4; ++col) fsum[b * 4 + col] = fma(float(ct[b * 4 + col]), dx * dw_v[col], fsum[b * 4 + col]);
+      }
+    }
+    if (MODE == 2 && nt == 16) {
+      tensor<device float, extents<int32_t, 64, 16>, tensor_inline> tC(out + t0 * rows + r0, extents<int32_t, 64, 16>(), array<int32_t, 2>({1, (int)rows}));
+      fsum.store(tC);
+    } else {
+      for (int b = 0; b < 2; ++b) {
+        int dt = dt_base + b * 8;
+        if (dt < nt) for (int col = 0; col < 4; ++col) if (MODE >= 1 || dr0 + col < nr) out[(t0 + dt) * rows + r0 + dr0 + col] = fsum[b * 4 + col];
+      }
+    }
+  } else {
+    int sg_r = int((sg & 1u) * 16u) + dr_base, sg_t = int((sg >> 1u) * 16u) + dt_base;
+    if (GK >= 128 && (n_grp & 1) == 0) {
+      for (int g = 0; g < n_grp; g += 2) {
+        auto ct0 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        auto ct1 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+        int k0 = g * GK;
+        coax_am_op_i8_i8<GK, 64, MODE>(op, xq + t0 * cols + k0, wq + r0 * cols + k0, c, nt, nr, ct0);
+        coax_am_op_i8_i8<GK, 64, MODE>(op, xq + t0 * cols + k0 + GK, wq + r0 * cols + k0 + GK, c, nt, nr, ct1);
+        float2 dw0[4], dw1[4];
+        #pragma clang loop unroll(full)
+        for (int col = 0; col < 4; ++col) {
+          dw0[col] = float2(*(const device packed_half2 *)(wd + (r0 + ((MODE >= 1) ? (sg_r + col) : min(sg_r + col, nr - 1))) * n_grp + g));
+          dw1[col] = float2(*(const device packed_half2 *)(wd + (r0 + ((MODE >= 1) ? (sg_r + 32 + col) : min(sg_r + 32 + col, nr - 1))) * n_grp + g));
+        }
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < 8; ++b) {
+          int dtc = min(sg_t + ((b & 1) * 8) + ((b >> 2) * 32), nt - 1);
+          float2 dx2 = float2(*(const device packed_half2 *)(xd + (t0 + dtc) * n_grp + g));
+          bool hi_r = ((b >> 1) & 1) != 0;
+          #pragma clang loop unroll(full)
+          for (int col = 0; col < 4; ++col) {
+            float2 dw = hi_r ? dw1[col] : dw0[col];
+            fsum[b * 4 + col] = fma(float(ct1[b * 4 + col]), dx2.y * dw.y, fma(float(ct0[b * 4 + col]), dx2.x * dw.x, fsum[b * 4 + col]));
+          }
+        }
+      }
+    } else {
+      auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
+      for (int g = 0; g < n_grp; ++g) {
+        int k0 = g * GK;
+        coax_am_op_i8_i8<GK, 64, MODE>(op, xq + t0 * cols + k0, wq + r0 * cols + k0, c, nt, nr, ct);
+        float dw0[4], dw1[4];
+        #pragma clang loop unroll(full)
+        for (int col = 0; col < 4; ++col) {
+          dw0[col] = float(as_type<half>(wd[(r0 + ((MODE >= 1) ? (sg_r + col) : min(sg_r + col, nr - 1))) * n_grp + g]));
+          dw1[col] = float(as_type<half>(wd[(r0 + ((MODE >= 1) ? (sg_r + 32 + col) : min(sg_r + 32 + col, nr - 1))) * n_grp + g]));
+        }
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < 8; ++b) {
+          int dtc = min(sg_t + ((b & 1) * 8) + ((b >> 2) * 32), nt - 1);
+          float dx = float(as_type<half>(xd[(t0 + dtc) * n_grp + g]));
+          bool hi_r = ((b >> 1) & 1) != 0;
+          #pragma clang loop unroll(full)
+          for (int col = 0; col < 4; ++col) fsum[b * 4 + col] = fma(float(ct[b * 4 + col]), dx * (hi_r ? dw1[col] : dw0[col]), fsum[b * 4 + col]);
+        }
+      }
+    }
+    if (MODE == 2 && nt == 64) {
+      tensor<device float, extents<int32_t, 64, 64>, tensor_inline> tC(out + t0 * rows + r0, extents<int32_t, 64, 64>(), array<int32_t, 2>({1, (int)rows}));
+      fsum.store(tC);
+    } else {
+      for (int b = 0; b < 8; ++b) {
+        int dt = sg_t + ((b & 1) * 8) + ((b >> 2) * 32), dr = sg_r + (((b >> 1) & 1) * 32);
+        if (dt < nt) for (int col = 0; col < 4; ++col) if (MODE >= 1 || dr + col < nr) out[(t0 + dt) * rows + r0 + dr + col] = fsum[b * 4 + col];
+      }
+    }
+  }
+}
+#endif
 template <int SUB_M, int TN, int SG, int GK>
 COAX_DEV void coax_am_sub_i8_i8(int64_t rows, int64_t cols, int64_t r0, int64_t t0, int nt, int nr, const device int8_t *wq, const device uint16_t *wd, const device int8_t *xq, const device uint16_t *xd, device float *out, uint32_t tid) {
   (void)tid;
@@ -12092,160 +12263,9 @@ COAX_DEV void coax_am_sub_i8_i8(int64_t rows, int64_t cols, int64_t r0, int64_t 
 #if __METAL_VERSION__ >= 400
   using namespace mpp::tensor_ops;
   if constexpr (SG == 4 && TN == 64 && (SUB_M == 8 || SUB_M == 16 || SUB_M == 64)) {
-    if (nr >= 1 && nr <= 64 && nt >= 1 && nt <= SUB_M) {
-      constexpr auto d = matmul2d_descriptor(SUB_M, 64, GK, false, true, false, matmul2d_descriptor::mode::multiply);
-      matmul2d<d, execution_simdgroups<4>> op;
-      using TX = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
-      using TW = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
-      auto fsum = op.template get_destination_cooperative_tensor<TX, TW, float>();
-      #pragma clang loop unroll(full)
-      for (uint16_t i = 0; i < fsum.get_capacity(); ++i) fsum[i] = 0.0f;
-      uint32_t sg = tid >> 5u, lane = tid & 31u;
-      int dr_base = int(((lane & 1u) | ((lane >> 2u) & 2u)) << 2u);
-      int dt_base = int(((lane >> 1u) & 3u) | ((lane >> 4u) << 2u));
-      if constexpr (SUB_M == 8) {
-        int dr0 = int(sg * 16u) + dr_base, dt0 = dt_base, dtc = min(dt0, nt - 1);
-        if ((n_grp & 3) == 0) {
-          for (int g = 0; g < n_grp; g += 4) {
-            auto ct0 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            auto ct1 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            auto ct2 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            auto ct3 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            int k0 = g * GK;
-            const device int8_t *wb = wq + r0 * cols + k0, *xb = xq + t0 * cols + k0;
-            TX X0((device int8_t *)(xb),          dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W0((device int8_t *)(wb),          dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            TX X1((device int8_t *)(xb + GK),     dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W1((device int8_t *)(wb + GK),     dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            TX X2((device int8_t *)(xb + 2 * GK), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W2((device int8_t *)(wb + 2 * GK), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            TX X3((device int8_t *)(xb + 3 * GK), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W3((device int8_t *)(wb + 3 * GK), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            op.run(X0, W0, ct0); op.run(X1, W1, ct1); op.run(X2, W2, ct2); op.run(X3, W3, ct3);
-            float4 dx4 = float4(*(const device packed_half4 *)(xd + (t0 + dtc) * n_grp + g));
-            #pragma clang loop unroll(full)
-            for (int col = 0; col < 4; ++col) {
-              int rcl = min(dr0 + col, nr - 1);
-              float4 dw4 = float4(*(const device packed_half4 *)(wd + (r0 + rcl) * n_grp + g));
-              float s = fsum[col];
-              s = fma(float(ct0[col]), dx4.x * dw4.x, s); s = fma(float(ct1[col]), dx4.y * dw4.y, s);
-              s = fma(float(ct2[col]), dx4.z * dw4.z, s); s = fma(float(ct3[col]), dx4.w * dw4.w, s);
-              fsum[col] = s;
-            }
-          }
-        } else {
-          auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-          for (int g = 0; g < n_grp; ++g) {
-            int k0 = g * GK;
-            TX Xk((device int8_t *)(xq + t0 * cols + k0), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW Wk((device int8_t *)(wq + r0 * cols + k0), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            op.run(Xk, Wk, ct);
-            float dx = float(as_type<half>(xd[(t0 + dtc) * n_grp + g]));
-            #pragma clang loop unroll(full)
-            for (int col = 0; col < 4; ++col) {
-              int rcl = min(dr0 + col, nr - 1);
-              fsum[col] = fma(float(ct[col]), dx * float(as_type<half>(wd[(r0 + rcl) * n_grp + g])), fsum[col]);
-            }
-          }
-        }
-        if (dt0 < nt) {
-          #pragma clang loop unroll(full)
-          for (int col = 0; col < 4; ++col) if (dr0 + col < nr) out[(t0 + dt0) * rows + r0 + dr0 + col] = fsum[col];
-        }
-        return;
-      } else if constexpr (SUB_M == 16) {
-        int dr0 = int(sg * 16u) + dr_base;
-        auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-        for (int g = 0; g < n_grp; ++g) {
-          int k0 = g * GK;
-          TX Xk((device int8_t *)(xq + t0 * cols + k0), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-          TW Wk((device int8_t *)(wq + r0 * cols + k0), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-          op.run(Xk, Wk, ct);
-          float dw_v[4];
-          #pragma clang loop unroll(full)
-          for (int col = 0; col < 4; ++col) dw_v[col] = float(as_type<half>(wd[(r0 + min(dr0 + col, nr - 1)) * n_grp + g]));
-          #pragma clang loop unroll(full)
-          for (int b = 0; b < 2; ++b) {
-            float dx = float(as_type<half>(xd[(t0 + min(dt_base + b * 8, nt - 1)) * n_grp + g]));
-            #pragma clang loop unroll(full)
-            for (int col = 0; col < 4; ++col) fsum[b * 4 + col] = fma(float(ct[b * 4 + col]), dx * dw_v[col], fsum[b * 4 + col]);
-          }
-        }
-        if (nt == 16 && nr == 64) {
-          tensor<device float, extents<int32_t, 64, 16>, tensor_inline> tC(out + t0 * rows + r0, extents<int32_t, 64, 16>(), array<int32_t, 2>({1, (int)rows}));
-          fsum.store(tC);
-        } else {
-          for (int b = 0; b < 2; ++b) {
-            int dt = dt_base + b * 8;
-            if (dt < nt) for (int col = 0; col < 4; ++col) if (dr0 + col < nr) out[(t0 + dt) * rows + r0 + dr0 + col] = fsum[b * 4 + col];
-          }
-        }
-        return;
-      } else {
-        int sg_r = int((sg & 1u) * 16u) + dr_base, sg_t = int((sg >> 1u) * 16u) + dt_base;
-        if (GK >= 128 && (n_grp & 1) == 0) {
-          for (int g = 0; g < n_grp; g += 2) {
-            auto ct0 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            auto ct1 = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-            int k0 = g * GK;
-            TX X0((device int8_t *)(xq + t0 * cols + k0), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W0((device int8_t *)(wq + r0 * cols + k0), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            TX X1((device int8_t *)(xq + t0 * cols + k0 + GK), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW W1((device int8_t *)(wq + r0 * cols + k0 + GK), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            op.run(X0, W0, ct0); op.run(X1, W1, ct1);
-            float2 dw0[4], dw1[4];
-            #pragma clang loop unroll(full)
-            for (int col = 0; col < 4; ++col) {
-              dw0[col] = float2(*(const device packed_half2 *)(wd + (r0 + min(sg_r + col, nr - 1)) * n_grp + g));
-              dw1[col] = float2(*(const device packed_half2 *)(wd + (r0 + min(sg_r + 32 + col, nr - 1)) * n_grp + g));
-            }
-            #pragma clang loop unroll(full)
-            for (int b = 0; b < 8; ++b) {
-              int dtc = min(sg_t + ((b & 1) * 8) + ((b >> 2) * 32), nt - 1);
-              float2 dx2 = float2(*(const device packed_half2 *)(xd + (t0 + dtc) * n_grp + g));
-              bool hi_r = ((b >> 1) & 1) != 0;
-              #pragma clang loop unroll(full)
-              for (int col = 0; col < 4; ++col) {
-                float2 dw = hi_r ? dw1[col] : dw0[col];
-                fsum[b * 4 + col] = fma(float(ct1[b * 4 + col]), dx2.y * dw.y, fma(float(ct0[b * 4 + col]), dx2.x * dw.x, fsum[b * 4 + col]));
-              }
-            }
-          }
-        } else {
-          auto ct = op.template get_destination_cooperative_tensor<TX, TW, int32_t>();
-          for (int g = 0; g < n_grp; ++g) {
-            int k0 = g * GK;
-            TX Xk((device int8_t *)(xq + t0 * cols + k0), dextents<int32_t, 2>(GK, nt), array<int32_t, 2>({1, c}));
-            TW Wk((device int8_t *)(wq + r0 * cols + k0), dextents<int32_t, 2>(GK, nr), array<int32_t, 2>({1, c}));
-            op.run(Xk, Wk, ct);
-            float dw0[4], dw1[4];
-            #pragma clang loop unroll(full)
-            for (int col = 0; col < 4; ++col) {
-              dw0[col] = float(as_type<half>(wd[(r0 + min(sg_r + col, nr - 1)) * n_grp + g]));
-              dw1[col] = float(as_type<half>(wd[(r0 + min(sg_r + 32 + col, nr - 1)) * n_grp + g]));
-            }
-            #pragma clang loop unroll(full)
-            for (int b = 0; b < 8; ++b) {
-              int dtc = min(sg_t + ((b & 1) * 8) + ((b >> 2) * 32), nt - 1);
-              float dx = float(as_type<half>(xd[(t0 + dtc) * n_grp + g]));
-              bool hi_r = ((b >> 1) & 1) != 0;
-              #pragma clang loop unroll(full)
-              for (int col = 0; col < 4; ++col) fsum[b * 4 + col] = fma(float(ct[b * 4 + col]), dx * (hi_r ? dw1[col] : dw0[col]), fsum[b * 4 + col]);
-            }
-          }
-        }
-        if (nt == 64 && nr == 64) {
-          tensor<device float, extents<int32_t, 64, 64>, tensor_inline> tC(out + t0 * rows + r0, extents<int32_t, 64, 64>(), array<int32_t, 2>({1, (int)rows}));
-          fsum.store(tC);
-        } else {
-          for (int b = 0; b < 8; ++b) {
-            int dt = sg_t + ((b & 1) * 8) + ((b >> 2) * 32), dr = sg_r + (((b >> 1) & 1) * 32);
-            if (dt < nt) for (int col = 0; col < 4; ++col) if (dr + col < nr) out[(t0 + dt) * rows + r0 + dr + col] = fsum[b * 4 + col];
-          }
-        }
-        return;
-      }
-    }
+    if (nr == 64 && (nt == SUB_M || nt == 1)) { coax_am_sub_i8_i8_m<SUB_M, GK, 2>(rows, cols, r0, t0, nt, nr, wq, wd, xq, xd, out, tid); return; }
+    if (nr == 64 && nt >= 1 && nt <= SUB_M) { coax_am_sub_i8_i8_m<SUB_M, GK, 1>(rows, cols, r0, t0, nt, nr, wq, wd, xq, xd, out, tid); return; }
+    if (nr >= 1 && nr < 64 && nt >= 1 && nt <= SUB_M) { coax_am_sub_i8_i8_m<SUB_M, GK, 0>(rows, cols, r0, t0, nt, nr, wq, wd, xq, xd, out, tid); return; }
   }
   constexpr auto d = matmul2d_descriptor(SUB_M, TN, GK, false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<d, execution_simdgroups<SG>> op;
