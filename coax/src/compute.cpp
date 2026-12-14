@@ -363,6 +363,16 @@ struct GroupAdmission {
     if (str_eq(p->name, "am_matmul_q6k_bf16")) return 12;
     if (str_eq(p->name, "am_matmul_q4s4_bf16")) return 13;
     if (str_eq(p->name, "am_matmul_q6s4_bf16")) return 14;
+    if (str_eq(p->name, "am_matmul_i8_i4_gk32")) return 15;
+    if (str_eq(p->name, "am_matmul_i8_ui4_gk32")) return 16;
+    if (str_eq(p->name, "am_matmul_i8_i4_gk128")) return 17;
+    if (str_eq(p->name, "am_matmul_i8_ui4_gk128")) return 18;
+    if (str_eq(p->name, "am_matmul_i8_i8_gk32")) return 19;
+    if (str_eq(p->name, "am_matmul_i8_i8_gk128")) return 20;
+    if (str_eq(p->name, "am_moe_matmul_i8_i4")) return 21;
+    if (str_eq(p->name, "am_moe_matmul_i8_ui4")) return 22;
+    if (str_eq(p->name, "am_matmul_f16_tile")) return 23;
+    if (str_eq(p->name, "am_matmul_bf16_tile")) return 24;
     return 0;
   }
   static bool is_apple_matmul_kind(int kind) {
@@ -567,32 +577,66 @@ struct GroupAdmission {
       bool shaped = true;
       int64_t len[3] = {0, 0, 0}; bool tg[3] = {false, false, false};
       if (is_apple_matmul_kind(kind)) {
-        bool is_iq4 = (kind == 4 || kind == 7 || kind == 11 || kind == 12);
-        bool is_qs4 = (kind == 13 || kind == 14);
-        bool is_qs = (kind == 9 || kind == 10);
-        bool has_tg = (is_iq4 || is_qs4 || is_qs);
-        shaped = e->args.count == (is_qs ? 13 : has_tg ? 12 : 11);
-        int64_t tm = shaped ? value_of(e->args[1]) : -1, tn = shaped ? value_of(e->args[2]) : -1;
-        int64_t tm_chk = (has_tg && (tm == 128 || tm == 256)) ? 64 : tm;
-        uint32_t r = CU_apple_tile(tm_chk, tn, shaped && constant_of(e->args[1]) && constant_of(e->args[2]));
-        if (r) { refuse(e->loc, r); return; }
-        if (is_qs) {
-          for (int i = 8; shaped && i < 12; i++) if (e->args[i]->type->kind != TypeKind::view) shaped = false;
-          if (shaped && (compute_code(e->args[8]->type->elem) != 10u || compute_code(e->args[9]->type->elem) != 9u || compute_code(e->args[10]->type->elem) != 9u || compute_code(e->args[11]->type->elem) != 2u)) shaped = false;
-          if (shaped) {
-            const Expr *a = e->args[12];
-            ArrayUse *u = a->kind == ExprKind::slice && !a->rhs ? array_of(a->lhs) : nullptr;
-            if (!u || compute_code(u->decl->type->elem) != 9 || u->decl->type->length < tn * 64 || !shared.count(to_std(a->lhs->text))) shaped = false;
+        if (kind >= 15 && kind <= 24) {
+          bool is_i4 = (kind >= 15 && kind <= 18);
+          bool is_i8 = (kind == 19 || kind == 20);
+          bool is_moe = (kind == 21 || kind == 22);
+          shaped = e->args.count == (is_i4 ? 16 : is_i8 ? 13 : is_moe ? 19 : 16);
+          int64_t tm = shaped ? value_of(e->args[1]) : -1, tn = shaped ? value_of(e->args[2]) : -1;
+          int64_t tm_chk = (tm == 128) ? 64 : tm;
+          uint32_t r = CU_apple_tile(tm_chk, tn, shaped && constant_of(e->args[1]) && constant_of(e->args[2]));
+          if (r) { refuse(e->loc, r); return; }
+          if (is_i4) {
+            const int vidx[7] = {8, 9, 10, 11, 12, 13, 15};
+            const uint32_t vcode[7] = {8u, 9u, 9u, 4u, 9u, 2u, 2u};
+            for (int j = 0; shaped && j < 7; j++)
+              if (e->args[vidx[j]]->type->kind != TypeKind::view || compute_code(e->args[vidx[j]]->type->elem) != vcode[j]) shaped = false;
+          } else if (is_i8) {
+            const int vidx[5] = {8, 9, 10, 11, 12};
+            const uint32_t vcode[5] = {4u, 9u, 4u, 9u, 2u};
+            for (int j = 0; shaped && j < 5; j++)
+              if (e->args[vidx[j]]->type->kind != TypeKind::view || compute_code(e->args[vidx[j]]->type->elem) != vcode[j]) shaped = false;
+          } else if (is_moe) {
+            int64_t gk = shaped ? value_of(e->args[3]) : -1;
+            if (!constant_of(e->args[3]) || (gk != 32 && gk != 128)) shaped = false;
+            const int vidx[7] = {11, 12, 13, 14, 15, 16, 18};
+            const uint32_t vcode[7] = {8u, 9u, 9u, 4u, 9u, 2u, 2u};
+            for (int j = 0; shaped && j < 7; j++)
+              if (e->args[vidx[j]]->type->kind != TypeKind::view || compute_code(e->args[vidx[j]]->type->elem) != vcode[j]) shaped = false;
+          } else {
+            const int vidx[3] = {13, 14, 15};
+            const uint32_t vcode[3] = {9u, 9u, 2u};
+            for (int j = 0; shaped && j < 3; j++)
+              if (e->args[vidx[j]]->type->kind != TypeKind::view || compute_code(e->args[vidx[j]]->type->elem) != vcode[j]) shaped = false;
           }
         } else {
-          for (int i = 8; shaped && i < 11; i++) if (e->args[i]->type->kind != TypeKind::view) shaped = false;
-          uint32_t wcode = is_iq4 ? 9u : 10u;
-          uint32_t xcode = (kind == 7 || kind == 8 || kind == 11 || kind == 12 || is_qs4) ? 9u : 2u;
-          if (shaped && (compute_code(e->args[8]->type->elem) != wcode || compute_code(e->args[9]->type->elem) != xcode || compute_code(e->args[10]->type->elem) != 2)) shaped = false;
-          if (shaped && (is_iq4 || is_qs4)) {
-            const Expr *a = e->args[11];
-            ArrayUse *u = a->kind == ExprKind::slice && !a->rhs ? array_of(a->lhs) : nullptr;
-            if (!u || compute_code(u->decl->type->elem) != 9 || u->decl->type->length < tn * 64 || !shared.count(to_std(a->lhs->text))) shaped = false;
+          bool is_iq4 = (kind == 4 || kind == 7 || kind == 11 || kind == 12);
+          bool is_qs4 = (kind == 13 || kind == 14);
+          bool is_qs = (kind == 9 || kind == 10);
+          bool has_tg = (is_iq4 || is_qs4 || is_qs);
+          shaped = e->args.count == (is_qs ? 13 : has_tg ? 12 : 11);
+          int64_t tm = shaped ? value_of(e->args[1]) : -1, tn = shaped ? value_of(e->args[2]) : -1;
+          int64_t tm_chk = (has_tg && (tm == 128 || tm == 256)) ? 64 : tm;
+          uint32_t r = CU_apple_tile(tm_chk, tn, shaped && constant_of(e->args[1]) && constant_of(e->args[2]));
+          if (r) { refuse(e->loc, r); return; }
+          if (is_qs) {
+            for (int i = 8; shaped && i < 12; i++) if (e->args[i]->type->kind != TypeKind::view) shaped = false;
+            if (shaped && (compute_code(e->args[8]->type->elem) != 10u || compute_code(e->args[9]->type->elem) != 9u || compute_code(e->args[10]->type->elem) != 9u || compute_code(e->args[11]->type->elem) != 2u)) shaped = false;
+            if (shaped) {
+              const Expr *a = e->args[12];
+              ArrayUse *u = a->kind == ExprKind::slice && !a->rhs ? array_of(a->lhs) : nullptr;
+              if (!u || compute_code(u->decl->type->elem) != 9 || u->decl->type->length < tn * 64 || !shared.count(to_std(a->lhs->text))) shaped = false;
+            }
+          } else {
+            for (int i = 8; shaped && i < 11; i++) if (e->args[i]->type->kind != TypeKind::view) shaped = false;
+            uint32_t wcode = is_iq4 ? 9u : 10u;
+            uint32_t xcode = (kind == 7 || kind == 8 || kind == 11 || kind == 12 || is_qs4) ? 9u : 2u;
+            if (shaped && (compute_code(e->args[8]->type->elem) != wcode || compute_code(e->args[9]->type->elem) != xcode || compute_code(e->args[10]->type->elem) != 2)) shaped = false;
+            if (shaped && (is_iq4 || is_qs4)) {
+              const Expr *a = e->args[11];
+              ArrayUse *u = a->kind == ExprKind::slice && !a->rhs ? array_of(a->lhs) : nullptr;
+              if (!u || compute_code(u->decl->type->elem) != 9 || u->decl->type->length < tn * 64 || !shared.count(to_std(a->lhs->text))) shaped = false;
+            }
           }
         }
       } else {
@@ -609,7 +653,7 @@ struct GroupAdmission {
       uint32_t r = shaped ? CU_apple_primitive((uint32_t)((kind == 4 || kind >= 7) ? 3 : kind == 5 ? 2 : kind == 6 ? 1 : kind), metal, true, size, len[0], kind == 5 ? 2048 : len[1], len[2], kind == 5 ? true : tg[1], tg[2]) : (metal ? 41u : 42u);
       if (r) { refuse(e->loc, r); return; }
       g_warp.apple_calls[e] = kind;
-      if (is_apple_matmul_kind(kind)) { int32_t n = (kind == 9 || kind == 10) ? 12 : (kind == 4 || kind == 7 || kind >= 11) ? 11 : e->args.count; for (int32_t i = 0; i < n; i++) shared_expr(e->args[i]); }
+      if (is_apple_matmul_kind(kind)) { int32_t n = (kind == 9 || kind == 10) ? 12 : (kind == 4 || kind == 7 || (kind >= 11 && kind <= 14)) ? 11 : e->args.count; for (int32_t i = 0; i < n; i++) shared_expr(e->args[i]); }
       return;
     }
     if (e->kind == ExprKind::call && e->proc && !is_device_primitive(e->proc)) {
@@ -717,7 +761,7 @@ struct GroupAdmission {
         if (!x) return;
         std::function<void(const Expr *)> ex = [&](const Expr *e) {
           if (!e) return;
-          if (e->kind == ExprKind::call && apple_kind(e->proc) && apple_kind(e->proc) != 3)
+          if (e->kind == ExprKind::call && apple_kind(e->proc) && apple_kind(e->proc) != 3 && apple_kind(e->proc) != 8 && apple_kind(e->proc) < 15)
             for (const Expr *a : e->args) if (a->kind == ExprKind::slice && a->lhs->kind == ExprKind::ident && str_eq(a->lhs->text, name.c_str())) operand = true;
           ex(e->lhs); ex(e->rhs); ex(e->third);
           for (const Expr *a : e->args) ex(a);

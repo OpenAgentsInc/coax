@@ -321,5 +321,403 @@ p6_k :: (item:int,rows:int,cols:int,tokens:int,wbf:[]u32,ws4:[]u32,ws6:[]u32,xf:
                 p=Path(d)/'k.metal';p.write_text(r.stdout)
                 c=subprocess.run(['xcrun','-sdk','macosx','metal','-std='+std,'-fno-fast-math','-Werror','-c',str(p),'-o',str(Path(d)/'k.air')],capture_output=True,text=True)
                 self.assertEqual(c.returncode,0,c.stderr)
+    def test_m5_native_int4b_uint4b_int8_and_rect_tensorops(self):
+        src='#load "'+APPLE+'";\n'+'''
+k_i4_32_m8 :: (item:int,rows:int,cols:int,tokens:int,has_dmin:int,wq:[]u8,wd:[]u16,wm:[]u16,xq:[]s8,xd:[]u16,xs:[]f32,out:[]f32) #export_c #effects(all) {
+    rt:=(rows+63)/64; r0:=(item%rt)*64; t0:=(item/rt)*8;
+    if t0<tokens && r0<rows { am_matmul_i8_i4_gk32(128,8,64,rows,cols,tokens,r0,t0,wq,wd,wm,xq,xd,xs,has_dmin,out); }
+}
+k_i4_32_m16 :: (item:int,rows:int,cols:int,tokens:int,has_dmin:int,wq:[]u8,wd:[]u16,wm:[]u16,xq:[]s8,xd:[]u16,xs:[]f32,out:[]f32) #export_c #effects(all) {
+    for thread:0..<128 { if item<0 && thread==0 { out[0]=f32(wq[0])+f32(xq[0]); } }
+    rt:=(rows+63)/64; r0:=(item%rt)*64; t0:=(item/rt)*16;
+    if t0<tokens && r0<rows { am_matmul_i8_i4_gk32(128,16,64,rows,cols,tokens,r0,t0,wq,wd,wm,xq,xd,xs,has_dmin,out); }
+}
+k_i4_128_m64 :: (item:int,rows:int,cols:int,tokens:int,has_dmin:int,wq:[]u8,wd:[]u16,wm:[]u16,xq:[]s8,xd:[]u16,xs:[]f32,out:[]f32) #export_c #effects(all) {
+    rt:=(rows+63)/64; r0:=(item%rt)*64; t0:=(item/rt)*64;
+    if t0<tokens && r0<rows { am_matmul_i8_i4_gk128(128,64,64,rows,cols,tokens,r0,t0,wq,wd,wm,xq,xd,xs,has_dmin,out); }
+}
+k_i4_128_m128 :: (item:int,rows:int,cols:int,tokens:int,has_dmin:int,wq:[]u8,wd:[]u16,wm:[]u16,xq:[]s8,xd:[]u16,xs:[]f32,out:[]f32) #export_c #effects(all) {
+    rt:=(rows+63)/64; r0:=(item%rt)*64; t0:=(item/rt)*128;
+    if t0<tokens && r0<rows { am_matmul_i8_i4_gk128(128,128,64,rows,cols,tokens,r0,t0,wq,wd,wm,xq,xd,xs,has_dmin,out); }
+}
+k_ui4_32_m8 :: (item:int,rows:int,cols:int,tokens:int,has_dmin:int,wq:[]u8,wd:[]u16,wm:[]u16,xq:[]s8,xd:[]u16,xs:[]f32,out:[]f32) #export_c #effects(all) {
+    rt:=(rows+63)/64; r0:=(item%rt)*64; t0:=(item/rt)*8;
+    if t0<tokens && r0<rows { am_matmul_i8_ui4_gk32(128,8,64,rows,cols,tokens,r0,t0,wq,wd,wm,xq,xd,xs,has_dmin,out); }
+}
+k_ui4_128_m128 :: (item:int,rows:int,cols:int,tokens:int,has_dmin:int,wq:[]u8,wd:[]u16,wm:[]u16,xq:[]s8,xd:[]u16,xs:[]f32,out:[]f32) #export_c #effects(all) {
+    rt:=(rows+63)/64; r0:=(item%rt)*64; t0:=(item/rt)*128;
+    if t0<tokens && r0<rows { am_matmul_i8_ui4_gk128(128,128,64,rows,cols,tokens,r0,t0,wq,wd,wm,xq,xd,xs,has_dmin,out); }
+}
+k_i8_32_m8 :: (item:int,rows:int,cols:int,tokens:int,wq:[]s8,wd:[]u16,xq:[]s8,xd:[]u16,out:[]f32) #export_c #effects(all) {
+    rt:=(rows+63)/64; r0:=(item%rt)*64; t0:=(item/rt)*8;
+    if t0<tokens && r0<rows { am_matmul_i8_i8_gk32(128,8,64,rows,cols,tokens,r0,t0,wq,wd,xq,xd,out); }
+}
+k_i8_128_m64 :: (item:int,rows:int,cols:int,tokens:int,wq:[]s8,wd:[]u16,xq:[]s8,xd:[]u16,out:[]f32) #export_c #effects(all) {
+    rt:=(rows+63)/64; r0:=(item%rt)*64; t0:=(item/rt)*64;
+    if t0<tokens && r0<rows { am_matmul_i8_i8_gk128(128,64,64,rows,cols,tokens,r0,t0,wq,wd,xq,xd,out); }
+}
+k_moe_i4 :: (item:int,rows:int,cols:int,exp_id:int,exp_cnt:int,exp_off:int,has_dmin:int,wq:[]u8,wd:[]u16,wm:[]u16,xq:[]s8,xd:[]u16,xs:[]f32,out:[]f32) #export_c #effects(all) {
+    rt:=(rows+63)/64; r0:=(item%rt)*64; t0:=(item/rt)*8;
+    if t0<exp_cnt && r0<rows { am_moe_matmul_i8_i4(128,8,64,32,rows,cols,exp_id,exp_cnt,exp_off,r0,t0,wq,wd,wm,xq,xd,xs,has_dmin,out); }
+}
+k_moe_ui4 :: (item:int,rows:int,cols:int,exp_id:int,exp_cnt:int,exp_off:int,has_dmin:int,wq:[]u8,wd:[]u16,wm:[]u16,xq:[]s8,xd:[]u16,xs:[]f32,out:[]f32) #export_c #effects(all) {
+    rt:=(rows+63)/64; r0:=(item%rt)*64; t0:=(item/rt)*64;
+    if t0<exp_cnt && r0<rows { am_moe_matmul_i8_ui4(128,64,64,128,rows,cols,exp_id,exp_cnt,exp_off,r0,t0,wq,wd,wm,xq,xd,xs,has_dmin,out); }
+}
+k_rect_f16 :: (item:int,m:int,n:int,k:int,flags:int,a:[]u16,b:[]u16,out_64:[]f32,out_32:[]f32,out_128:[]f32) #export_c #effects(all) {
+    if item==0 {
+        am_matmul_f16_tile(128,64,64,m,64,k,0,k,0,64,0,64,flags,a,b,out_64);
+        am_matmul_f16_tile(128,64,32,m,32,k,0,k,0,32,0,32,flags,a,b,out_32);
+        am_matmul_bf16_tile(128,64,128,m,n,k,0,k,0,n,0,n,flags,a,b,out_128);
+    }
+}
+k_dot_pair :: (item:int,w:[]u32,xl:[]u32,xh:[]u32,out_u:[]s32,out_i:[]s32) #export_c #effects(all) {
+    out_u[item]=am_dot_s8x4_u4_pair(w[item],xl[item],xh[item],17);
+    out_i[item]=am_dot_s8x4_i4_pair(w[item],xl[item],xh[item],-23);
+}
+'''
+        r=self.run_metal(src,'--release');self.assertEqual(r.returncode,0,r.stderr)
+        out=r.stdout
+        for sig in ('coax_am_matmul_i8_i4_impl<8, 64, 4, 32>(','coax_am_matmul_i8_i4_impl<16, 64, 4, 32>(',
+                    'coax_am_matmul_i8_i4_impl<64, 64, 4, 128>(','coax_am_matmul_i8_i4_impl<128, 64, 4, 128>(',
+                    'coax_am_matmul_i8_ui4_impl<8, 64, 4, 32>(','coax_am_matmul_i8_ui4_impl<128, 64, 4, 128>(',
+                    'coax_am_matmul_i8_i8_impl<8, 64, 4, 32>(','coax_am_matmul_i8_i8_impl<64, 64, 4, 128>(',
+                    'coax_am_moe_matmul_i8_i4_impl<8, 64, 4, 32>(','coax_am_moe_matmul_i8_ui4_impl<64, 64, 4, 128>(',
+                    'coax_am_matmul_fp16_tile_impl<64, 64, 4, half>(','coax_am_matmul_fp16_tile_impl<64, 32, 4, half>(',
+                    'coax_am_matmul_fp16_tile_impl<64, 128, 4, bfloat>(',
+                    'coax_am_dot_s8x4_u4_pair(','coax_am_dot_s8x4_i4_pair('):
+            self.assertIn(sig,out)
+        self.assertNotIn('coax_p_am_',out)
+        self.assertIn('device const uint8_t * __restrict__ coax_ro_l_wq = l_wq.data;',out)
+        self.assertIn('device const int8_t * __restrict__ coax_ro_l_xq = l_xq.data;',out)
+        at_m8=out.rindex('static inline void coax_k_k_i4_32_m8_n32(')
+        self.assertEqual(out[at_m8:out.index('\n}\n',at_m8)].count('threadgroup_barrier'),0)
+        if not metal_toolchain():return
+        with tempfile.TemporaryDirectory() as d:
+            pm=Path(d)/'m5.metal';pm.write_text(out)
+            for std in ('metal4.0','metal3.1'):
+                cc=subprocess.run(['xcrun','-sdk','macosx','metal','-std='+std,'-fno-fast-math','-Wall','-Werror','-c',str(pm),'-o',str(Path(d)/(std+'.air'))],capture_output=True,text=True)
+                self.assertEqual(cc.returncode,0,cc.stderr)
+            pc=Path(d)/'m5.coax';pc.write_text(src)
+            rc=subprocess.run([str(COMPILER),'c',str(pc),'--library','--header',str(Path(d)/'m5_ref.h')],capture_output=True,text=True)
+            self.assertEqual(rc.returncode,0,rc.stderr)
+            (Path(d)/'m5_ref.c').write_text(rc.stdout)
+            drv=Path(d)/'drv.m'
+            drv.write_text(r'''
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include "m5_ref.h"
+
+typedef struct { uint64_t data; int64_t count; } mv_t;
+typedef struct {
+    int64_t items, rows, cols, tokens, has_dmin;
+    mv_t wq, wd, wm, xq, xd, xs, out;
+} args_i4_t;
+typedef struct {
+    int64_t items, rows, cols, tokens;
+    mv_t wq, wd, xq, xd, out;
+} args_i8_t;
+typedef struct {
+    int64_t items, rows, cols, exp_id, exp_cnt, exp_off, has_dmin;
+    mv_t wq, wd, wm, xq, xd, xs, out;
+} args_moe_t;
+typedef struct {
+    int64_t items, m, n, k, flags;
+    mv_t a, b, o64, o32, o128;
+} args_rect_t;
+typedef struct {
+    int64_t items;
+    mv_t w, xl, xh, ou, oi;
+} args_dot_t;
+
+static uint16_t f32_to_f16(float x) {
+    _Float16 h = (_Float16)x;
+    uint16_t u; memcpy(&u, &h, 2); return u;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (argc < 2) return 2;
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return 0;
+        NSString *msl = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:argv[1]] encoding:NSUTF8StringEncoding error:nil];
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        opts.languageVersion = (MTLLanguageVersion)((4 << 16) | 0);
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:opts error:&err];
+        if (!lib) {
+            // Skip live M5 execution if host OS/GPU predates Metal 4.0 runtime shader support
+            return 0;
+        }
+        __auto_type mk_pso = ^id<MTLComputePipelineState>(NSString *nm) {
+            NSError *e = nil;
+            id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:nm] error:&e];
+            if (!p) { fprintf(stderr, "PSO %s failed: %s\n", [nm UTF8String], [[e description] UTF8String]); exit(1); }
+            return p;
+        };
+        id<MTLComputePipelineState> p_i4_m8 = mk_pso(@"k_i4_32_m8");
+        id<MTLComputePipelineState> p_i4_m16 = mk_pso(@"k_i4_32_m16");
+        id<MTLComputePipelineState> p_i4_m64 = mk_pso(@"k_i4_128_m64");
+        id<MTLComputePipelineState> p_i4_m128 = mk_pso(@"k_i4_128_m128");
+        id<MTLComputePipelineState> p_ui4_m8 = mk_pso(@"k_ui4_32_m8");
+        id<MTLComputePipelineState> p_ui4_m128 = mk_pso(@"k_ui4_128_m128");
+        id<MTLComputePipelineState> p_i8_m8 = mk_pso(@"k_i8_32_m8");
+        id<MTLComputePipelineState> p_i8_m64 = mk_pso(@"k_i8_128_m64");
+        id<MTLComputePipelineState> p_moe_i4 = mk_pso(@"k_moe_i4");
+        id<MTLComputePipelineState> p_moe_ui4 = mk_pso(@"k_moe_ui4");
+        id<MTLComputePipelineState> p_rect = mk_pso(@"k_rect_f16");
+        id<MTLComputePipelineState> p_dot = mk_pso(@"k_dot_pair");
+
+        const int MAX_M = 195, ROWS = 132, COLS = 256;
+        id<MTLBuffer> b_wq = [dev newBufferWithLength:2*ROWS*(COLS/2) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_wq8 = [dev newBufferWithLength:ROWS*COLS options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_wd = [dev newBufferWithLength:2*ROWS*(COLS/32)*2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_wm = [dev newBufferWithLength:2*ROWS*(COLS/32)*2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_xq = [dev newBufferWithLength:MAX_M*COLS options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_xd = [dev newBufferWithLength:MAX_M*(COLS/32)*2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_xs = [dev newBufferWithLength:MAX_M*(COLS/32)*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_out = [dev newBufferWithLength:MAX_M*ROWS*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_err = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        float *ref = (float *)calloc(MAX_M * ROWS, sizeof(float));
+
+        uint8_t *wq = (uint8_t *)[b_wq contents];
+        int8_t *wq8 = (int8_t *)[b_wq8 contents];
+        uint16_t *wd = (uint16_t *)[b_wd contents], *wm = (uint16_t *)[b_wm contents];
+        int8_t *xq = (int8_t *)[b_xq contents];
+        uint16_t *xd = (uint16_t *)[b_xd contents];
+        float *xs = (float *)[b_xs contents];
+        float *gpu_out = (float *)[b_out contents];
+
+        for (int i = 0; i < 2*ROWS*(COLS/2); i++) wq[i] = (uint8_t)((i * 73 + 19) & 0xff);
+        for (int i = 0; i < ROWS*COLS; i++) wq8[i] = (int8_t)(((i * 41 + 11) % 255) - 127);
+        for (int i = 0; i < MAX_M*COLS; i++) xq[i] = (int8_t)(((i * 29 + 7) % 127) - 63);
+        xq[0] = -128; xq[1] = 127;
+
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        memset([b_err contents], 0, 16);
+
+        __auto_type use_all = ^(id<MTLComputeCommandEncoder> enc) {
+            id<MTLBuffer> ro[] = {b_wq, b_wq8, b_wd, b_wm, b_xq, b_xd, b_xs};
+            for (int i = 0; i < 7; i++) [enc useResource:ro[i] usage:MTLResourceUsageRead];
+            [enc useResource:b_out usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        };
+        // 1) Unit-scale exact int32 inner-product verification (0.0f bit-exact!)
+        for (int i = 0; i < 2*ROWS*(COLS/32); i++) wd[i] = f32_to_f16(1.0f);
+        for (int i = 0; i < MAX_M*(COLS/32); i++) xd[i] = f32_to_f16(1.0f);
+        {
+            int M = 64, N = 128, rt = N / 64, items = (M / 8) * rt;
+            args_i4_t a = {items, N, COLS, M, 0,
+                {[b_wq gpuAddress], N*(COLS/2)}, {[b_wd gpuAddress], N*(COLS/32)}, {[b_wm gpuAddress], 0},
+                {[b_xq gpuAddress], M*COLS}, {[b_xd gpuAddress], M*(COLS/32)}, {[b_xs gpuAddress], 0},
+                {[b_out gpuAddress], M*N}};
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            use_all(enc);
+            [enc setComputePipelineState:p_i4_m8];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_err offset:0 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(items, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            for (int it = 0; it < items; it++)
+                k_i4_32_m8(it, N, COLS, M, 0, (coax_v_u8){wq, N*(COLS/2)}, (coax_v_u16){wd, N*(COLS/32)}, (coax_v_u16){wm, 0},
+                    (coax_v_s8){xq, M*COLS}, (coax_v_u16){xd, M*(COLS/32)}, (coax_v_f32){xs, 0}, (coax_v_f32){ref, M*N});
+            for (int i = 0; i < M*N; i++) {
+                if (gpu_out[i] != ref[i]) { fprintf(stderr, "Exact int32 mismatch at %d: %f vs %f\n", i, gpu_out[i], ref[i]); return 1; }
+            }
+        }
+
+        // 2) Scaled float + dmin parity across M in {1, 8, 16, 64, 128, 195}, GK in {32, 128}, i4, ui4, i8!
+        for (int i = 0; i < 2*ROWS*(COLS/32); i++) {
+            wd[i] = f32_to_f16(0.03125f + 0.0078125f * (i % 7));
+            wm[i] = f32_to_f16(0.015625f * ((i % 5) + 1));
+        }
+        for (int i = 0; i < MAX_M*(COLS/32); i++) {
+            xd[i] = f32_to_f16(0.0625f + 0.0078125f * (i % 9));
+            xs[i] = 0.25f * ((i % 11) - 5);
+        }
+        int M_list[6] = {1, 8, 16, 64, 128, 195};
+        for (int mi = 0; mi < 6; mi++) {
+            int M = M_list[mi];
+            int N_list[2] = {128, ROWS}; // test exact multiple of 64 (fast extents path) AND non-multiple 132 (clipped dextents path)
+            for (int ni = 0; ni < 2; ni++) {
+                int N = N_list[ni], rt = (N + 63) / 64;
+                for (int mode = 0; mode < 8; mode++) {
+                    int gk = (mode == 2 || mode == 3 || mode == 5 || mode == 7) ? 128 : 32;
+                    int tm = (mode == 0 || mode == 4 || mode == 6) ? 8 : (mode == 1) ? 16 : (mode == 2 || mode == 7) ? 64 : 128;
+                    int ng = COLS / gk;
+                    int items = ((M + tm - 1) / tm) * rt;
+                    memset(gpu_out, 0, M * N * 4);
+                    memset(ref, 0, M * N * 4);
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    use_all(enc);
+                    if (mode < 6) {
+                        int dmin = (mode == 4 || mode == 5 || (mi & 1)) ? 1 : 0;
+                        id<MTLComputePipelineState> pso = (mode==0)?p_i4_m8:(mode==1)?p_i4_m16:(mode==2)?p_i4_m64:(mode==3)?p_i4_m128:(mode==4)?p_ui4_m8:p_ui4_m128;
+                        args_i4_t a = {items, N, COLS, M, dmin,
+                            {[b_wq gpuAddress], N*(COLS/2)}, {[b_wd gpuAddress], N*ng}, {[b_wm gpuAddress], N*ng},
+                            {[b_xq gpuAddress], M*COLS}, {[b_xd gpuAddress], M*ng}, {[b_xs gpuAddress], M*ng},
+                            {[b_out gpuAddress], M*N}};
+                        [enc setComputePipelineState:pso];
+                        [enc setBytes:&a length:sizeof(a) atIndex:0];
+                        [enc setBuffer:b_err offset:0 atIndex:1];
+                        [enc dispatchThreadgroups:MTLSizeMake(items, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        for (int it = 0; it < items; it++) {
+                            if (mode==0) k_i4_32_m8(it,N,COLS,M,dmin,(coax_v_u8){wq,N*(COLS/2)},(coax_v_u16){wd,N*ng},(coax_v_u16){wm,N*ng},(coax_v_s8){xq,M*COLS},(coax_v_u16){xd,M*ng},(coax_v_f32){xs,M*ng},(coax_v_f32){ref,M*N});
+                            else if (mode==1) k_i4_32_m16(it,N,COLS,M,dmin,(coax_v_u8){wq,N*(COLS/2)},(coax_v_u16){wd,N*ng},(coax_v_u16){wm,N*ng},(coax_v_s8){xq,M*COLS},(coax_v_u16){xd,M*ng},(coax_v_f32){xs,M*ng},(coax_v_f32){ref,M*N});
+                            else if (mode==2) k_i4_128_m64(it,N,COLS,M,dmin,(coax_v_u8){wq,N*(COLS/2)},(coax_v_u16){wd,N*ng},(coax_v_u16){wm,N*ng},(coax_v_s8){xq,M*COLS},(coax_v_u16){xd,M*ng},(coax_v_f32){xs,M*ng},(coax_v_f32){ref,M*N});
+                            else if (mode==3) k_i4_128_m128(it,N,COLS,M,dmin,(coax_v_u8){wq,N*(COLS/2)},(coax_v_u16){wd,N*ng},(coax_v_u16){wm,N*ng},(coax_v_s8){xq,M*COLS},(coax_v_u16){xd,M*ng},(coax_v_f32){xs,M*ng},(coax_v_f32){ref,M*N});
+                            else if (mode==4) k_ui4_32_m8(it,N,COLS,M,dmin,(coax_v_u8){wq,N*(COLS/2)},(coax_v_u16){wd,N*ng},(coax_v_u16){wm,N*ng},(coax_v_s8){xq,M*COLS},(coax_v_u16){xd,M*ng},(coax_v_f32){xs,M*ng},(coax_v_f32){ref,M*N});
+                            else k_ui4_128_m128(it,N,COLS,M,dmin,(coax_v_u8){wq,N*(COLS/2)},(coax_v_u16){wd,N*ng},(coax_v_u16){wm,N*ng},(coax_v_s8){xq,M*COLS},(coax_v_u16){xd,M*ng},(coax_v_f32){xs,M*ng},(coax_v_f32){ref,M*N});
+                        }
+                    } else {
+                        id<MTLComputePipelineState> pso = (mode==6) ? p_i8_m8 : p_i8_m64;
+                        args_i8_t a = {items, N, COLS, M,
+                            {[b_wq8 gpuAddress], N*COLS}, {[b_wd gpuAddress], N*ng},
+                            {[b_xq gpuAddress], M*COLS}, {[b_xd gpuAddress], M*ng},
+                            {[b_out gpuAddress], M*N}};
+                        [enc setComputePipelineState:pso];
+                        [enc setBytes:&a length:sizeof(a) atIndex:0];
+                        [enc setBuffer:b_err offset:0 atIndex:1];
+                        [enc dispatchThreadgroups:MTLSizeMake(items, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        for (int it = 0; it < items; it++) {
+                            if (mode==6) k_i8_32_m8(it,N,COLS,M,(coax_v_s8){wq8,N*COLS},(coax_v_u16){wd,N*ng},(coax_v_s8){xq,M*COLS},(coax_v_u16){xd,M*ng},(coax_v_f32){ref,M*N});
+                            else k_i8_128_m64(it,N,COLS,M,(coax_v_s8){wq8,N*COLS},(coax_v_u16){wd,N*ng},(coax_v_s8){xq,M*COLS},(coax_v_u16){xd,M*ng},(coax_v_f32){ref,M*N});
+                        }
+                    }
+                    for (int i = 0; i < M * N; i++) {
+                        float diff = fabsf(gpu_out[i] - ref[i]);
+                        float tol = 1e-5f * fmaxf(1.0f, fabsf(ref[i]));
+                        if (diff > tol) {
+                            fprintf(stderr, "Mismatch M=%d N=%d mode=%d i=%d: gpu=%f ref=%f diff=%e\n", M, N, mode, i, gpu_out[i], ref[i], diff);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3) Grouped MoE + Rectangular 64x64/64x32/64x128 + am_dot_s8x4_{u4,i4}_pair
+        {
+            int N = 128, exp_id = 1, exp_cnt = 19, exp_off = 5, items = ((exp_cnt + 7) / 8) * 2;
+            memset(gpu_out, 0, MAX_M * N * 4);
+            memset(ref, 0, MAX_M * N * 4);
+            args_moe_t am = {items, N, COLS, exp_id, exp_cnt, exp_off, 1,
+                {[b_wq gpuAddress], 2*N*(COLS/2)}, {[b_wd gpuAddress], 2*N*(COLS/32)}, {[b_wm gpuAddress], 2*N*(COLS/32)},
+                {[b_xq gpuAddress], 32*COLS}, {[b_xd gpuAddress], 32*(COLS/32)}, {[b_xs gpuAddress], 32*(COLS/32)},
+                {[b_out gpuAddress], 32*N}};
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            use_all(enc);
+            [enc setComputePipelineState:p_moe_i4];
+            [enc setBytes:&am length:sizeof(am) atIndex:0];
+            [enc setBuffer:b_err offset:0 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(items, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            for (int it = 0; it < items; it++)
+                k_moe_i4(it, N, COLS, exp_id, exp_cnt, exp_off, 1,
+                    (coax_v_u8){wq, 2*N*(COLS/2)}, (coax_v_u16){wd, 2*N*(COLS/32)}, (coax_v_u16){wm, 2*N*(COLS/32)},
+                    (coax_v_s8){xq, 32*COLS}, (coax_v_u16){xd, 32*(COLS/32)}, (coax_v_f32){xs, 32*(COLS/32)}, (coax_v_f32){ref, 32*N});
+            for (int i = 0; i < 32 * N; i++) {
+                if (fabsf(gpu_out[i] - ref[i]) > 1e-5f * fmaxf(1.0f, fabsf(ref[i]))) return 1;
+            }
+            int items_u = ((exp_cnt + 63) / 64) * 2;
+            memset(gpu_out, 0, MAX_M * N * 4);
+            memset(ref, 0, MAX_M * N * 4);
+            args_moe_t amu = {items_u, N, COLS, exp_id, exp_cnt, exp_off, 1,
+                {[b_wq gpuAddress], 2*N*(COLS/2)}, {[b_wd gpuAddress], 2*N*(COLS/128)}, {[b_wm gpuAddress], 2*N*(COLS/128)},
+                {[b_xq gpuAddress], 32*COLS}, {[b_xd gpuAddress], 32*(COLS/128)}, {[b_xs gpuAddress], 32*(COLS/128)},
+                {[b_out gpuAddress], 32*N}};
+            id<MTLCommandBuffer> cbu = [q commandBuffer];
+            id<MTLComputeCommandEncoder> encu = [cbu computeCommandEncoder];
+            use_all(encu);
+            [encu setComputePipelineState:p_moe_ui4];
+            [encu setBytes:&amu length:sizeof(amu) atIndex:0];
+            [encu setBuffer:b_err offset:0 atIndex:1];
+            [encu dispatchThreadgroups:MTLSizeMake(items_u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encu endEncoding]; [cbu commit]; [cbu waitUntilCompleted];
+            for (int it = 0; it < items_u; it++)
+                k_moe_ui4(it, N, COLS, exp_id, exp_cnt, exp_off, 1,
+                    (coax_v_u8){wq, 2*N*(COLS/2)}, (coax_v_u16){wd, 2*N*(COLS/128)}, (coax_v_u16){wm, 2*N*(COLS/128)},
+                    (coax_v_s8){xq, 32*COLS}, (coax_v_u16){xd, 32*(COLS/128)}, (coax_v_f32){xs, 32*(COLS/128)}, (coax_v_f32){ref, 32*N});
+            for (int i = 0; i < 32 * N; i++) {
+                if (fabsf(gpu_out[i] - ref[i]) > 1e-5f * fmaxf(1.0f, fabsf(ref[i]))) return 1;
+            }
+        }
+        {
+            id<MTLBuffer> ba = [dev newBufferWithLength:64*128*2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bb = [dev newBufferWithLength:128*128*2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bo64 = [dev newBufferWithLength:64*64*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bo32 = [dev newBufferWithLength:64*32*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bo128 = [dev newBufferWithLength:64*128*4 options:MTLResourceStorageModeShared];
+            uint16_t *ap = (uint16_t *)[ba contents], *bp = (uint16_t *)[bb contents];
+            for (int i = 0; i < 64*128; i++) ap[i] = f32_to_f16(0.125f * ((i % 9) - 4));
+            for (int i = 0; i < 128*128; i++) bp[i] = f32_to_f16(0.25f * ((i % 7) - 3));
+            args_rect_t ar = {1, 64, 128, 64, 0,
+                {[ba gpuAddress], 64*128}, {[bb gpuAddress], 128*128},
+                {[bo64 gpuAddress], 64*64}, {[bo32 gpuAddress], 64*32}, {[bo128 gpuAddress], 64*128}};
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc useResource:ba usage:MTLResourceUsageRead];
+            [enc useResource:bb usage:MTLResourceUsageRead];
+            [enc useResource:bo64 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:bo32 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:bo128 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc setComputePipelineState:p_rect];
+            [enc setBytes:&ar length:sizeof(ar) atIndex:0];
+            [enc setBuffer:b_err offset:0 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            float r64[4096] = {0}, r32[2048] = {0}, r128[8192] = {0};
+            k_rect_f16(0, 64, 128, 64, 0, (coax_v_u16){ap, 64*128}, (coax_v_u16){bp, 128*128},
+                (coax_v_f32){r64, 4096}, (coax_v_f32){r32, 2048}, (coax_v_f32){r128, 8192});
+            float *g64 = (float *)[bo64 contents], *g32 = (float *)[bo32 contents], *g128 = (float *)[bo128 contents];
+            for (int i = 0; i < 4096; i++) if (fabsf(g64[i] - r64[i]) > 1e-4f) return 1;
+            for (int i = 0; i < 2048; i++) if (fabsf(g32[i] - r32[i]) > 1e-4f) return 1;
+            for (int i = 0; i < 8192; i++) if (fabsf(g128[i] - r128[i]) > 1e-3f * fmaxf(1.0f, fabsf(r128[i]))) return 1;
+        }
+        {
+            id<MTLBuffer> b_ou = [dev newBufferWithLength:64*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_oi = [dev newBufferWithLength:64*4 options:MTLResourceStorageModeShared];
+            args_dot_t ad = {64, {[b_wq gpuAddress], 64}, {[b_xq gpuAddress], 64}, {[b_wq8 gpuAddress], 64}, {[b_ou gpuAddress], 64}, {[b_oi gpuAddress], 64}};
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            use_all(enc);
+            [enc useResource:b_ou usage:MTLResourceUsageWrite];
+            [enc useResource:b_oi usage:MTLResourceUsageWrite];
+            [enc setComputePipelineState:p_dot];
+            [enc setBytes:&ad length:sizeof(ad) atIndex:0];
+            [enc setBuffer:b_err offset:0 atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            int32_t ru[64], ri[64];
+            for (int it = 0; it < 64; it++)
+                k_dot_pair(it, (coax_v_u32){(uint32_t *)wq, 64}, (coax_v_u32){(uint32_t *)xq, 64}, (coax_v_u32){(uint32_t *)wq8, 64},
+                    (coax_v_s32){ru, 64}, (coax_v_s32){ri, 64});
+            int32_t *gu = (int32_t *)[b_ou contents], *gi = (int32_t *)[b_oi contents];
+            for (int i = 0; i < 64; i++) if (gu[i] != ru[i] || gi[i] != ri[i]) return 1;
+        }
+
+        uint32_t *errs = (uint32_t *)[b_err contents];
+        if (errs[0] != 0) { fprintf(stderr, "coax_errors=%u at line %u\n", errs[0], errs[1]); return 1; }
+        size_t alloc_b = (size_t)[dev currentAllocatedSize];
+        if (alloc_b > 128ull * 1024ull * 1024ull) { fprintf(stderr, "Alloc %zu > 128 MiB\n", alloc_b); return 1; }
+        free(ref);
+    }
+    return 0;
+}
+''')
+            binp=Path(d)/'drv_bin'
+            cb=subprocess.run(['clang','-O2','-fobjc-arc','-framework','Foundation','-framework','Metal',str(drv),str(Path(d)/'m5_ref.c'),'-o',str(binp)],capture_output=True,text=True)
+            self.assertEqual(cb.returncode,0,cb.stderr)
+            env=dict(os.environ,MTL_DEBUG_LAYER='1')
+            rr=subprocess.run([str(binp),str(pm)],capture_output=True,text=True,env=env,timeout=60)
+            self.assertEqual(rr.returncode,0,rr.stderr+rr.stdout)
 
 if __name__=='__main__':unittest.main()
