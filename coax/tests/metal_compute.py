@@ -375,6 +375,17 @@ k_dot_pair :: (item:int,w:[]u32,xl:[]u32,xh:[]u32,out_u:[]s32,out_i:[]s32) #expo
     out_u[item]=am_dot_s8x4_u4_pair(w[item],xl[item],xh[item],17);
     out_i[item]=am_dot_s8x4_i4_pair(w[item],xl[item],xh[item],-23);
 }
+k_grid_bar :: (item:int,n_tgs:int,buf:[]f32,sync:[]u32,out:[]f32) #export_c #effects(all) {
+    for thread:0..<128 { buf[item*128+thread]=f32(item*128+thread+1); }
+    am_grid_barrier(128,sync,0,n_tgs);
+    for thread:0..<128 {
+        if thread==0 {
+            s:f32=0.0f32;
+            for i:0..<n_tgs*128 { s+=buf[i]; }
+            out[item]=s;
+        }
+    }
+}
 '''
         r=self.run_metal(src,'--release');self.assertEqual(r.returncode,0,r.stderr)
         out=r.stdout
@@ -385,7 +396,7 @@ k_dot_pair :: (item:int,w:[]u32,xl:[]u32,xh:[]u32,out_u:[]s32,out_i:[]s32) #expo
                     'coax_am_moe_matmul_i8_i4_impl<8, 64, 4, 32>(','coax_am_moe_matmul_i8_ui4_impl<64, 64, 4, 128>(',
                     'coax_am_matmul_fp16_tile_impl<64, 64, 4, half>(','coax_am_matmul_fp16_tile_impl<64, 32, 4, half>(',
                     'coax_am_matmul_fp16_tile_impl<64, 128, 4, bfloat>(',
-                    'coax_am_dot_s8x4_u4_pair(','coax_am_dot_s8x4_i4_pair('):
+                    'coax_am_dot_s8x4_u4_pair(','coax_am_dot_s8x4_i4_pair(','coax_am_grid_barrier_impl('):
             self.assertIn(sig,out)
         self.assertNotIn('coax_p_am_',out)
         self.assertIn('device const uint8_t * __restrict__ coax_ro_l_wq = l_wq.data;',out)
@@ -433,6 +444,10 @@ typedef struct {
     int64_t items;
     mv_t w, xl, xh, ou, oi;
 } args_dot_t;
+typedef struct {
+    int64_t items, n_tgs;
+    mv_t buf, sync, out;
+} args_gb_t;
 
 static uint16_t f32_to_f16(float x) {
     _Float16 h = (_Float16)x;
@@ -471,6 +486,7 @@ int main(int argc, char **argv) {
         id<MTLComputePipelineState> p_moe_ui4 = mk_pso(@"k_moe_ui4");
         id<MTLComputePipelineState> p_rect = mk_pso(@"k_rect_f16");
         id<MTLComputePipelineState> p_dot = mk_pso(@"k_dot_pair");
+        id<MTLComputePipelineState> p_gb = mk_pso(@"k_grid_bar");
 
         const int MAX_M = 195, ROWS = 132, COLS = 256;
         id<MTLBuffer> b_wq = [dev newBufferWithLength:2*ROWS*(COLS/2) options:MTLResourceStorageModeShared];
@@ -702,6 +718,26 @@ int main(int argc, char **argv) {
                     (coax_v_s32){ru, 64}, (coax_v_s32){ri, 64});
             int32_t *gu = (int32_t *)[b_ou contents], *gi = (int32_t *)[b_oi contents];
             for (int i = 0; i < 64; i++) if (gu[i] != ru[i] || gi[i] != ri[i]) return 1;
+        }
+        {
+            id<MTLBuffer> b_gb = [dev newBufferWithLength:32*128*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_gs = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_go = [dev newBufferWithLength:32*4 options:MTLResourceStorageModeShared];
+            memset([b_gs contents], 0, 16);
+            args_gb_t ag = {32, 32, {[b_gb gpuAddress], 32*128}, {[b_gs gpuAddress], 4}, {[b_go gpuAddress], 32}};
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc useResource:b_gb usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:b_gs usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:b_go usage:MTLResourceUsageWrite];
+            [enc setComputePipelineState:p_gb];
+            [enc setBytes:&ag length:sizeof(ag) atIndex:0];
+            [enc setBuffer:b_err offset:0 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            float *gop = (float *)[b_go contents];
+            float want = 4096.0f * 4097.0f * 0.5f;
+            for (int i = 0; i < 32; i++) if (gop[i] != want) return 1;
         }
 
         uint32_t *errs = (uint32_t *)[b_err contents];

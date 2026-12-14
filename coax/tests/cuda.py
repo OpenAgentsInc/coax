@@ -167,6 +167,7 @@ class Cuda(unittest.TestCase):
             '#load "'+APPLE+'";\nk :: (item:int,wq:[]s8,wd:[]u16,xq:[]s8,xd:[]u16,out:[]f32) #export_c #effects(all) {am_matmul_i8_i8_gk128(128,64,64,64,128,64,0,0,wq,wd,xq,xd,out);}',
             '#load "'+APPLE+'";\nk :: (item:int,wq:[]u8,wd:[]u16,wm:[]u16,xq:[]s8,xd:[]u16,xs:[]f32,out:[]f32) #export_c #effects(all) {am_moe_matmul_i8_i4(128,8,64,32,64,128,0,8,0,0,0,wq,wd,wm,xq,xd,xs,0,out);}',
             '#load "'+APPLE+'";\nk :: (item:int,a:[]u16,b:[]u16,out:[]f32) #export_c #effects(all) {am_matmul_f16_tile(128,64,64,64,64,64,0,64,0,64,0,64,0,a,b,out);}',
+            '#load "'+APPLE+'";\nk :: (item:int,sync:[]u32) #export_c #effects(all) {am_grid_barrier(128,sync,0,4);}',
             '#load "'+APPLE+'";\nk :: (item:int,a:[]u32,b:[]u32,out:[]s32) #export_c #effects(all) {out[item]=am_dot_s8x4_u4_pair(a[item],b[item],b[item],0);}',
             '#load "'+APPLE+'";\nk :: (item:int,a:[]u32,b:[]u32,out:[]s32) #export_c #effects(all) {out[item]=am_dot_s8x4_i4_pair(a[item],b[item],b[item],0);}',
             '#load "'+APPLE+'";\nk :: (item:int,a:[]u32,b:[]u32,out:[]s32) #export_c #effects(all) {out[item]=am_dot_s8x4(a[item],b[item],0);}',

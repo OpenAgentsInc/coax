@@ -373,6 +373,7 @@ struct GroupAdmission {
     if (str_eq(p->name, "am_moe_matmul_i8_ui4")) return 22;
     if (str_eq(p->name, "am_matmul_f16_tile")) return 23;
     if (str_eq(p->name, "am_matmul_bf16_tile")) return 24;
+    if (str_eq(p->name, "am_grid_barrier")) return 25;
     return 0;
   }
   static bool is_apple_matmul_kind(int kind) {
@@ -577,7 +578,10 @@ struct GroupAdmission {
       bool shaped = true;
       int64_t len[3] = {0, 0, 0}; bool tg[3] = {false, false, false};
       if (is_apple_matmul_kind(kind)) {
-        if (kind >= 15 && kind <= 24) {
+        if (kind == 25) {
+          shaped = e->args.count == 4 && constant_of(e->args[0]) &&
+                   e->args[1]->type->kind == TypeKind::view && compute_code(e->args[1]->type->elem) == 10u;
+        } else if (kind >= 15 && kind <= 24) {
           bool is_i4 = (kind >= 15 && kind <= 18);
           bool is_i8 = (kind == 19 || kind == 20);
           bool is_moe = (kind == 21 || kind == 22);
