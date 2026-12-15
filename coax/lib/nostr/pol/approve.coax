@@ -55,6 +55,49 @@ pol_admit :: (q:PolRequest,recognized:[]string,decisions:[]PolDecision,consumed:
 }
 // book:end approve
 
+// ---- Confidential scavenging min_tier non-downgrade & RSI dead-end admission
+
+POL_TIER_MISMATCH :: cast(u32)6;
+POL_DEAD_END      :: cast(u32)7;
+POL_MALFORMED     :: cast(u32)8;
+
+POL_TIER_OPEN        :: 0;
+POL_TIER_HARDENED_OS :: 1;
+POL_TIER_BARE_METAL  :: 2;
+POL_TIER_TEE         :: 3;
+POL_TIER_TEE_GPU     :: 4;
+POL_TIER_TEE_CLOUD   :: 5;
+POL_TIER_LOCAL_ONLY  :: 6;
+
+POL_PRIO_P0_INTERACTIVE :: 0;
+POL_PRIO_P1_FOREGROUND  :: 1;
+POL_PRIO_P2_WORKFLOW    :: 2;
+POL_PRIO_P3_EVAL_RSI    :: 3;
+
+// Admits a route candidate across priority classes (including P3_offline_eval_rsi
+// idle scavenging) only when candidate_tier meets or exceeds min_tier; local-only
+// (6) satisfies all remote tiers (0..5) and requires exact local-only when min_tier == 6.
+pol_route_tier_admit :: (min_tier:int,candidate_tier:int,priority_class:int)->u32 #effects(all) {
+  if min_tier<POL_TIER_OPEN || candidate_tier<POL_TIER_OPEN || candidate_tier>POL_TIER_LOCAL_ONLY {
+    return POL_MALFORMED;
+  }
+  if priority_class<POL_PRIO_P0_INTERACTIVE || priority_class>POL_PRIO_P3_EVAL_RSI {
+    return POL_MALFORMED;
+  }
+  if candidate_tier<min_tier {return POL_TIER_MISMATCH;}
+  return POL_OK;
+}
+
+PolDeadEnd :: struct {signature:string;suite_rev:string;}
+
+pol_dead_end_admit :: (signature:string,suite_rev:string,falsified:[]PolDeadEnd)->u32 #effects(all) {
+  if signature=="" || suite_rev=="" {return POL_MALFORMED;}
+  for f:falsified {
+    if f.signature==signature && f.suite_rev==suite_rev {return POL_DEAD_END;}
+  }
+  return POL_OK;
+}
+
 PT_ALICE :: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
 PT_MALLORY :: "5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc";
 pt_request :: ()->PolRequest #effects(all) {
@@ -107,4 +150,25 @@ pt_one :: (d:PolDecision,now:int,spent:int)->u32 #effects(all) {
   // An expired deny no longer counts; the approve still stands.
   ds[0].expires_at=50;#assert pol_admit(pt_request(),who[..],ds[..],none[0..<0],100)==POL_OK;
   ds[0].expires_at=101;#assert pol_admit(pt_request(),who[..],ds[..],none[0..<0],100)==POL_DENIED;
+}
+#test "scavenged P3 RSI routing never downgrades min_tier and dead-end memory blocks duplicate claims" {
+  #assert POL_TIER_MISMATCH==6 && POL_DEAD_END==7 && POL_MALFORMED==8;
+  // P3_offline_eval_rsi requiring tee-gpu (4) refuses non-TEE TPU/open (0..3) and admits tee-gpu (4), tee-cloud (5), or local-only (6).
+  #assert pol_route_tier_admit(POL_TIER_TEE_GPU,POL_TIER_TEE,POL_PRIO_P3_EVAL_RSI)==POL_TIER_MISMATCH;
+  #assert pol_route_tier_admit(POL_TIER_TEE_GPU,POL_TIER_TEE_GPU,POL_PRIO_P3_EVAL_RSI)==POL_OK;
+  #assert pol_route_tier_admit(POL_TIER_TEE_GPU,POL_TIER_TEE_CLOUD,POL_PRIO_P3_EVAL_RSI)==POL_OK;
+  #assert pol_route_tier_admit(POL_TIER_TEE_GPU,POL_TIER_LOCAL_ONLY,POL_PRIO_P0_INTERACTIVE)==POL_OK;
+  #assert pol_route_tier_admit(POL_TIER_OPEN,POL_TIER_OPEN,POL_PRIO_P0_INTERACTIVE)==POL_OK;
+  // Local-only workloads refuse even tee-cloud (5) and admit only local-only (6).
+  #assert pol_route_tier_admit(POL_TIER_LOCAL_ONLY,POL_TIER_TEE_CLOUD,POL_PRIO_P3_EVAL_RSI)==POL_TIER_MISMATCH;
+  #assert pol_route_tier_admit(POL_TIER_LOCAL_ONLY,POL_TIER_LOCAL_ONLY,POL_PRIO_P3_EVAL_RSI)==POL_OK;
+  #assert pol_route_tier_admit(7,POL_TIER_LOCAL_ONLY,POL_PRIO_P0_INTERACTIVE)==POL_TIER_MISMATCH;
+  #assert pol_route_tier_admit(-1,0,0)==POL_MALFORMED && pol_route_tier_admit(0,-1,0)==POL_MALFORMED;
+  #assert pol_route_tier_admit(0,7,0)==POL_MALFORMED && pol_route_tier_admit(0,0,-1)==POL_MALFORMED && pol_route_tier_admit(0,0,4)==POL_MALFORMED;
+  // Dead-end lineage blocks duplicate hypothesis on same suite_rev, permits retry on a new suite_rev.
+  de:=[2]PolDeadEnd.[PolDeadEnd.{signature="F2:patch-a",suite_rev="s1"},PolDeadEnd.{signature="F7:loop-b",suite_rev="s2"}];
+  #assert pol_dead_end_admit("F2:patch-a","s1",de[..])==POL_DEAD_END;
+  #assert pol_dead_end_admit("F2:patch-a","s2",de[..])==POL_OK;
+  #assert pol_dead_end_admit("F9:skill-c","s1",de[..])==POL_OK;
+  #assert pol_dead_end_admit("","s1",de[..])==POL_MALFORMED && pol_dead_end_admit("F2:patch-a","",de[..])==POL_MALFORMED;
 }

@@ -1,0 +1,500 @@
+// NIP-SOV profile lineage, fenced two-host transfer, governed RSI promotion,
+// and sovereign LoRA closure admission (NIP-SOV "Immutable agent profile",
+// "Bounded activation and persistent state", "Governed recursive
+// self-improvement and sovereign weights", and "Lifecycle and RSI profile
+// schemas").
+//
+//   coax/bin/coax test coax/lib/nostr/sov/lifecycle.coax --library
+//   coax/bin/coax mutate coax/lib/nostr/sov/lifecycle.coax --root-only --library
+#load "../../../tests/nostr/sov_fixtures.coax";
+#authority;
+
+SL_OK                   :: cast(u32)0;
+SL_MALFORMED            :: cast(u32)1;
+SL_NOT_ADMITTED         :: cast(u32)2;
+SL_IDENTITY_MISMATCH    :: cast(u32)3;
+SL_CONFLICT             :: cast(u32)4;
+SL_EXPIRED              :: cast(u32)5;
+SL_IDEMPOTENCY_CONFLICT :: cast(u32)6;
+SL_UNFENCED             :: cast(u32)7;
+SL_COLLUDING_PRINCIPALS :: cast(u32)8;
+SL_FORBIDDEN_PATH       :: cast(u32)9;
+SL_SAME_FAMILY          :: cast(u32)10;
+SL_OVERFIT_FROZEN       :: cast(u32)11;
+SL_GUARDIAN_REQUIRED    :: cast(u32)12;
+SL_LORA_INVALID         :: cast(u32)13;
+SL_CONSERVATION_BLOCKED :: cast(u32)14;
+
+SL_FENCED      :: 1;
+SL_UNREACHABLE :: 2;
+
+SL_LEVER_LA :: 1;
+SL_LEVER_LB :: 2;
+SL_LEVER_LC :: 3;
+SL_LEVER_LD :: 4;
+SL_LEVER_LE :: 5;
+SL_LEVER_LF :: 6;
+
+SL_PROMOTE_GUARDIAN   :: 1;
+SL_PROMOTE_DRAFT_PR   :: 2;
+SL_PROMOTE_REFINERY   :: 3;
+SL_PROMOTE_AUTO_ACT   :: 4;
+
+SovProfileCheck :: struct {
+  agent: string;
+  authority: string;
+  revision: int;
+  previous_digest: string;
+  custody_agent: string;
+  guardian_agent: string;
+  treasury_agent: string;
+  requires_guardian: bool;
+}
+
+SovFencingRecord :: struct {
+  activation: string;
+  generation: int;
+  dispatcher: string;
+  status: int;
+}
+
+SovTransferCheck :: struct {
+  agent: string;
+  from_activation: string;
+  from_generation: int;
+  to_activation: string;
+  to_agent: string;
+  authority_signed: bool;
+  target_accepted: bool;
+  dispatchers: []string;
+  fencing: []SovFencingRecord;
+  lease_expires_at: int;
+  target_expires_at: int;
+  materialized_at: int;
+}
+
+SovRsiPolicy :: struct {
+  agent: string;
+  allowed_levers: []int;
+  promotion_mode: int;
+  guardian_levers: []int;
+  explorer: string;
+  proposer: string;
+  judge: string;
+  refinery: string;
+  require_cross_family_judge: bool;
+  require_cross_family_refinery: bool;
+  vault_max_gen_gap_bps: int;
+  vault_freeze_streak: int;
+  starts_at: int;
+  expires_at: int;
+}
+
+SovLoraBinding :: struct {
+  agent: string;
+  base_model_sha256: string;
+  adapter_sha256: string;
+  exposure_ledger_clean: bool;
+  surgery_gates_passed: bool;
+  counterparty_consent_ok: bool;
+}
+
+SovRsiCandidate :: struct {
+  lever: int;
+  conserving_85: bool;
+  touched_forbidden_path: bool;
+  authority_widened: bool;
+  student_family: string;
+  judge_family: string;
+  proposer_principal: string;
+  reviewer_principal: string;
+  proposer_family: string;
+  reviewer_family: string;
+  dev_gain_bps: int;
+  vault_gain_bps: int;
+  prior_high_gap_streak: int;
+  guardian_quorum_ok: bool;
+  confirm_eval_passed: bool;
+}
+
+sl_hex64 :: (s: string) -> bool #effects(all) {
+  if s.count != 64 { return false; }
+  for c: s {
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false; }
+  }
+  return true;
+}
+
+sl_int_in :: (v: int, xs: []int) -> bool #effects(all) {
+  for x: xs { if x == v { return true; } }
+  return false;
+}
+
+sl_str_in :: (s: string, xs: []string) -> bool #effects(all) {
+  for x: xs { if x == s { return true; } }
+  return false;
+}
+
+sov_profile_admit :: (
+  p: SovProfileCheck,
+  has_prev: bool,
+  prev_agent: string,
+  prev_authority: string,
+  prev_revision: int,
+  prev_digest: string,
+  host_recognizes_initial_auth: bool,
+  existing_auth_signed: bool,
+  new_auth_accepted: bool
+) -> u32 #effects(all) {
+  if !sl_hex64(p.agent) || !sl_hex64(p.authority) || p.revision < 0 || !sl_hex64(p.custody_agent) {
+    return SL_MALFORMED;
+  }
+  if p.custody_agent != p.agent { return SL_IDENTITY_MISMATCH; }
+  if p.requires_guardian && p.guardian_agent == "" { return SL_NOT_ADMITTED; }
+  if p.guardian_agent != "" && p.guardian_agent != p.agent { return SL_IDENTITY_MISMATCH; }
+  if p.treasury_agent != "" && p.treasury_agent != p.agent { return SL_IDENTITY_MISMATCH; }
+  if !has_prev {
+    if p.revision != 0 || p.previous_digest != "" { return SL_CONFLICT; }
+    if !host_recognizes_initial_auth || !existing_auth_signed { return SL_NOT_ADMITTED; }
+    return SL_OK;
+  }
+  if p.agent != prev_agent { return SL_IDENTITY_MISMATCH; }
+  if p.revision != prev_revision + 1 || p.previous_digest == "" || p.previous_digest != prev_digest {
+    return SL_CONFLICT;
+  }
+  if !existing_auth_signed { return SL_NOT_ADMITTED; }
+  if p.authority != prev_authority && !new_auth_accepted { return SL_NOT_ADMITTED; }
+  return SL_OK;
+}
+
+sov_transfer_admit :: (
+  t: SovTransferCheck,
+  known_activations: []string,
+  now: int
+) -> u32 #effects(all) {
+  if !sl_hex64(t.agent) || !sl_hex64(t.to_agent) || t.from_activation == "" || t.to_activation == "" || t.from_generation < 0 {
+    return SL_MALFORMED;
+  }
+  if t.dispatchers.count < 1 || t.dispatchers.count > 32 { return SL_MALFORMED; }
+  for i: 0..<t.dispatchers.count {
+    if !sl_hex64(t.dispatchers[i]) || sl_str_in(t.dispatchers[i], t.dispatchers[0..<i]) { return SL_MALFORMED; }
+  }
+  if t.agent != t.to_agent { return SL_IDENTITY_MISMATCH; }
+  if t.to_activation == t.from_activation || sl_str_in(t.to_activation, known_activations) {
+    return SL_IDEMPOTENCY_CONFLICT;
+  }
+  if !t.authority_signed || !t.target_accepted { return SL_NOT_ADMITTED; }
+  if t.materialized_at > now { return SL_MALFORMED; }
+  if now >= t.target_expires_at || t.target_expires_at > t.lease_expires_at {
+    return SL_EXPIRED;
+  }
+  for d: t.dispatchers {
+    fenced := false;
+    for f: t.fencing {
+      if f.activation == t.from_activation && f.generation == t.from_generation && f.dispatcher == d {
+        if f.status != SL_FENCED { return SL_UNFENCED; }
+        fenced = true;
+      }
+    }
+    if !fenced { return SL_UNFENCED; }
+  }
+  return SL_OK;
+}
+
+sov_rsi_principals_distinct :: (p: SovRsiPolicy) -> bool #effects(all) {
+  if !sl_hex64(p.explorer) || !sl_hex64(p.proposer) || !sl_hex64(p.judge) || !sl_hex64(p.refinery) {
+    return false;
+  }
+  if p.explorer == p.proposer || p.explorer == p.judge || p.explorer == p.refinery { return false; }
+  if p.proposer == p.judge || p.proposer == p.refinery || p.judge == p.refinery { return false; }
+  return true;
+}
+
+sov_rsi_admit :: (
+  p: SovRsiPolicy,
+  c: SovRsiCandidate,
+  lora: SovLoraBinding,
+  now: int
+) -> u32 #effects(all) {
+  if !sl_hex64(p.agent) || p.allowed_levers.count < 1 || p.allowed_levers.count > 6 { return SL_MALFORMED; }
+  if p.promotion_mode < SL_PROMOTE_GUARDIAN || p.promotion_mode > SL_PROMOTE_AUTO_ACT { return SL_MALFORMED; }
+  if p.vault_max_gen_gap_bps < 1 || p.vault_max_gen_gap_bps > 10000 || p.vault_freeze_streak < 1 || p.vault_freeze_streak > 16 {
+    return SL_MALFORMED;
+  }
+  if p.starts_at < 0 || p.starts_at >= p.expires_at { return SL_MALFORMED; }
+  if c.lever < SL_LEVER_LA || c.lever > SL_LEVER_LF || c.prior_high_gap_streak < 0 { return SL_MALFORMED; }
+  if !sov_rsi_principals_distinct(p) { return SL_COLLUDING_PRINCIPALS; }
+  if now < p.starts_at || now >= p.expires_at { return SL_EXPIRED; }
+  if c.touched_forbidden_path || c.authority_widened { return SL_FORBIDDEN_PATH; }
+  if !sl_int_in(c.lever, p.allowed_levers) { return SL_NOT_ADMITTED; }
+  if c.conserving_85 && c.lever == SL_LEVER_LF { return SL_CONSERVATION_BLOCKED; }
+  if c.proposer_principal != p.proposer || c.reviewer_principal == c.proposer_principal { return SL_COLLUDING_PRINCIPALS; }
+  if p.require_cross_family_judge && (c.student_family == "" || c.judge_family == "" || c.judge_family == c.student_family) {
+    return SL_SAME_FAMILY;
+  }
+  if p.require_cross_family_refinery && (c.proposer_family == "" || c.reviewer_family == "" || c.reviewer_family == c.proposer_family) {
+    return SL_SAME_FAMILY;
+  }
+  gap := c.dev_gain_bps - c.vault_gain_bps;
+  if gap > p.vault_max_gen_gap_bps && c.prior_high_gap_streak + 1 >= p.vault_freeze_streak {
+    return SL_OVERFIT_FROZEN;
+  }
+  if !c.confirm_eval_passed { return SL_NOT_ADMITTED; }
+  needs_guardian := p.promotion_mode == SL_PROMOTE_GUARDIAN || sl_int_in(c.lever, p.guardian_levers);
+  if needs_guardian && !c.guardian_quorum_ok { return SL_GUARDIAN_REQUIRED; }
+  if c.lever == SL_LEVER_LF {
+    if lora.agent != p.agent || !sl_hex64(lora.base_model_sha256) || !sl_hex64(lora.adapter_sha256) {
+      return SL_LORA_INVALID;
+    }
+    if !lora.exposure_ledger_clean || !lora.surgery_gates_passed || !lora.counterparty_consent_ok {
+      return SL_LORA_INVALID;
+    }
+  }
+  return SL_OK;
+}
+
+// ---- checks
+
+#test "lifecycle and RSI status codes are distinct" {
+  #assert SL_OK == 0 && SL_MALFORMED == 1 && SL_NOT_ADMITTED == 2 && SL_IDENTITY_MISMATCH == 3 && SL_CONFLICT == 4;
+  #assert SL_EXPIRED == 5 && SL_IDEMPOTENCY_CONFLICT == 6 && SL_UNFENCED == 7 && SL_COLLUDING_PRINCIPALS == 8;
+  #assert SL_FORBIDDEN_PATH == 9 && SL_SAME_FAMILY == 10 && SL_OVERFIT_FROZEN == 11 && SL_GUARDIAN_REQUIRED == 12;
+  #assert SL_LORA_INVALID == 13 && SL_CONSERVATION_BLOCKED == 14;
+}
+
+#test "profile lineage enforces revision zero, monotonic successor, agent match, and authority acceptance" {
+  p0 := SovProfileCheck.{
+    agent=SV_AGENT, authority=SV_AUTH1, revision=0, previous_digest="",
+    custody_agent=SV_AGENT, guardian_agent=SV_AGENT, treasury_agent="", requires_guardian=true
+  };
+  #assert sov_profile_admit(p0, false, "", "", 0, "", true, true, false) == SL_OK;
+  #assert sov_profile_admit(p0, false, "", "", 0, "", false, true, false) == SL_NOT_ADMITTED;
+  #assert sov_profile_admit(p0, false, "", "", 0, "", true, false, false) == SL_NOT_ADMITTED;
+  bad := p0; bad.revision = 1;
+  #assert sov_profile_admit(bad, false, "", "", 0, "", true, true, false) == SL_CONFLICT;
+  bad = p0; bad.previous_digest = "sha256:prev";
+  #assert sov_profile_admit(bad, false, "", "", 0, "", true, true, false) == SL_CONFLICT;
+  bad = p0; bad.guardian_agent = "";
+  #assert sov_profile_admit(bad, false, "", "", 0, "", true, true, false) == SL_NOT_ADMITTED;
+  bad.requires_guardian = false;
+  #assert sov_profile_admit(bad, false, "", "", 0, "", true, true, false) == SL_OK;
+  bad = p0; bad.custody_agent = SV_AUTH1;
+  #assert sov_profile_admit(bad, false, "", "", 0, "", true, true, false) == SL_IDENTITY_MISMATCH;
+  bad = p0; bad.guardian_agent = SV_AUTH1;
+  #assert sov_profile_admit(bad, false, "", "", 0, "", true, true, false) == SL_IDENTITY_MISMATCH;
+  bad = p0; bad.treasury_agent = SV_AUTH1;
+  #assert sov_profile_admit(bad, false, "", "", 0, "", true, true, false) == SL_IDENTITY_MISMATCH;
+  bad = p0; bad.treasury_agent = SV_AGENT;
+  #assert sov_profile_admit(bad, false, "", "", 0, "", true, true, false) == SL_OK;
+  // Successor revision 1 and authority handoff.
+  p1 := p0; p1.revision = 1; p1.previous_digest = "sha256:rev0"; p1.authority = SV_AUTH2;
+  #assert sov_profile_admit(p1, true, SV_AGENT, SV_AUTH1, 0, "sha256:rev0", false, true, true) == SL_OK;
+  #assert sov_profile_admit(p1, true, SV_AGENT, SV_AUTH1, 0, "sha256:rev0", false, true, false) == SL_NOT_ADMITTED;
+  #assert sov_profile_admit(p1, true, SV_AGENT, SV_AUTH1, 0, "sha256:rev0", false, false, true) == SL_NOT_ADMITTED;
+  p1_same := p1; p1_same.authority = SV_AUTH1;
+  #assert sov_profile_admit(p1_same, true, SV_AGENT, SV_AUTH1, 0, "sha256:rev0", false, true, false) == SL_OK;
+  #assert sov_profile_admit(p1, true, SV_AUTH2, SV_AUTH1, 0, "sha256:rev0", false, true, true) == SL_IDENTITY_MISMATCH;
+  #assert sov_profile_admit(p1, true, SV_AGENT, SV_AUTH1, 1, "sha256:rev0", false, true, true) == SL_CONFLICT;
+  #assert sov_profile_admit(p1, true, SV_AGENT, SV_AUTH1, 0, "sha256:other", false, true, true) == SL_CONFLICT;
+  p1_empty := p1; p1_empty.previous_digest = "";
+  #assert sov_profile_admit(p1_empty, true, SV_AGENT, SV_AUTH1, 0, "", false, true, true) == SL_CONFLICT;
+  // Malformed checks.
+  m := p0; m.agent = "x"; #assert sov_profile_admit(m, false, "", "", 0, "", true, true, false) == SL_MALFORMED;
+  m = p0; m.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179g"; #assert sov_profile_admit(m, false, "", "", 0, "", true, true, false) == SL_MALFORMED;
+  m = p0; m.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179A"; #assert sov_profile_admit(m, false, "", "", 0, "", true, true, false) == SL_MALFORMED;
+  m = p0; m.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179/"; #assert sov_profile_admit(m, false, "", "", 0, "", true, true, false) == SL_MALFORMED;
+  m = p0; m.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179:"; #assert sov_profile_admit(m, false, "", "", 0, "", true, true, false) == SL_MALFORMED;
+  m = p0; m.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179`"; #assert sov_profile_admit(m, false, "", "", 0, "", true, true, false) == SL_MALFORMED;
+  m = p0; m.authority = "x"; #assert sov_profile_admit(m, false, "", "", 0, "", true, true, false) == SL_MALFORMED;
+  m = p0; m.revision = -1; #assert sov_profile_admit(m, false, "", "", 0, "", true, true, false) == SL_MALFORMED;
+  m = p0; m.custody_agent = "x"; #assert sov_profile_admit(m, false, "", "", 0, "", true, true, false) == SL_MALFORMED;
+}
+
+#test "fenced two-host transfer requires authority, acceptance, valid lease, and every dispatcher fenced" {
+  ds := [2]string.[SV_CTRL1, SV_CTRL2];
+  fs := [2]SovFencingRecord.[
+    SovFencingRecord.{activation="act-old", generation=3, dispatcher=SV_CTRL1, status=SL_FENCED},
+    SovFencingRecord.{activation="act-old", generation=3, dispatcher=SV_CTRL2, status=SL_FENCED}
+  ];
+  known := [1]string.["act-prior"];
+  t := SovTransferCheck.{
+    agent=SV_AGENT, from_activation="act-old", from_generation=3, to_activation="act-new", to_agent=SV_AGENT,
+    authority_signed=true, target_accepted=true, dispatchers=ds[..], fencing=fs[..],
+    lease_expires_at=SV_T0+600, target_expires_at=SV_T0+600, materialized_at=SV_T0
+  };
+  #assert sov_transfer_admit(t, known[..], SV_T0) == SL_OK;
+  // Unreachable or missing dispatcher refuses takeover.
+  fs_unreach := fs; fs_unreach[1].status = SL_UNREACHABLE;
+  t_bad := t; t_bad.fencing = fs_unreach[..];
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_UNFENCED;
+  t_bad = t; t_bad.fencing = fs[0..<1];
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_UNFENCED;
+  fs_wrong := fs; fs_wrong[1].generation = 2;
+  t_bad = t; t_bad.fencing = fs_wrong[..];
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_UNFENCED;
+  fs_wrong = fs; fs_wrong[1].activation = "act-other";
+  t_bad = t; t_bad.fencing = fs_wrong[..];
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_UNFENCED;
+  // Activation ID reuse, authority/acceptance, lease/expiry, and future materialization checks.
+  t_bad = t; t_bad.to_activation = "act-prior";
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_IDEMPOTENCY_CONFLICT;
+  t_bad = t; t_bad.to_activation = "act-old";
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_IDEMPOTENCY_CONFLICT;
+  t_bad = t; t_bad.authority_signed = false;
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_NOT_ADMITTED;
+  t_bad = t; t_bad.target_accepted = false;
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_NOT_ADMITTED;
+  t_bad = t; t_bad.to_agent = SV_AUTH1;
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_IDENTITY_MISMATCH;
+  t_bad = t; t_bad.materialized_at = SV_T0 + 1;
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_MALFORMED;
+  #assert sov_transfer_admit(t, known[..], SV_T0+600) == SL_EXPIRED;
+  t_bad = t; t_bad.target_expires_at = SV_T0 + 300;
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0+300) == SL_EXPIRED;
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0+299) == SL_OK;
+  t_bad = t; t_bad.target_expires_at = SV_T0 + 601;
+  #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_EXPIRED;
+  // Malformed transfer edges.
+  t_bad = t; t_bad.agent = "x"; #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_MALFORMED;
+  t_bad = t; t_bad.to_agent = "x"; #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_MALFORMED;
+  t_bad = t; t_bad.from_activation = ""; #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_MALFORMED;
+  t_bad = t; t_bad.to_activation = ""; #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_MALFORMED;
+  t_bad = t; t_bad.from_generation = -1; #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_MALFORMED;
+  t_bad = t; t_bad.dispatchers = ds[0..<0]; #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_MALFORMED;
+  dup_d := [2]string.[SV_CTRL1, SV_CTRL1];
+  t_bad = t; t_bad.dispatchers = dup_d[..]; #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_MALFORMED;
+  bad_d := [1]string.["bad"];
+  t_bad = t; t_bad.dispatchers = bad_d[..]; #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_MALFORMED;
+  t_g0 := t; t_g0.from_generation = 0; t_g0.dispatchers = ds[0..<1];
+  fs0 := [1]SovFencingRecord.[SovFencingRecord.{activation="act-old", generation=0, dispatcher=SV_CTRL1, status=SL_FENCED}];
+  t_g0.fencing = fs0[..];
+  #assert sov_transfer_admit(t_g0, known[..], SV_T0) == SL_OK;
+  // Exact 32 distinct dispatchers pass; 33 fail.
+  hex_digits := "0123456789abcdef";
+  d33: [33]string; d_buf: [2112]u8; f32: [32]SovFencingRecord;
+  for i: 0..<33 {
+    base := i * 64;
+    for k: 0..<62 { d_buf[base + k] = 'b'; }
+    d_buf[base + 62] = hex_digits[(i / 16) % 16];
+    d_buf[base + 63] = hex_digits[i % 16];
+    d33[i] = cast(string) d_buf[base..<base + 64];
+    if i < 32 { f32[i] = SovFencingRecord.{activation="act-old", generation=3, dispatcher=d33[i], status=SL_FENCED}; }
+  }
+  t_32 := t; t_32.dispatchers = d33[0..<32]; t_32.fencing = f32[..];
+  #assert sov_transfer_admit(t_32, known[..], SV_T0) == SL_OK;
+  t_bad = t; t_bad.dispatchers = d33[..]; #assert sov_transfer_admit(t_bad, known[..], SV_T0) == SL_MALFORMED;
+}
+
+#test "governed RSI enforces 4 non-colluding principals, cross-family review, overfit freeze, guardian gates, and LoRA checks" {
+  levers := [4]int.[SL_LEVER_LA, SL_LEVER_LC, SL_LEVER_LE, SL_LEVER_LF];
+  g_levers := [2]int.[SL_LEVER_LE, SL_LEVER_LF];
+  p := SovRsiPolicy.{
+    agent=SV_AGENT, allowed_levers=levers[..], promotion_mode=SL_PROMOTE_REFINERY, guardian_levers=g_levers[..],
+    explorer=SV_P1_EX, proposer=SV_P2_PR, judge=SV_P3_JD, refinery=SV_P4_RF,
+    require_cross_family_judge=true, require_cross_family_refinery=true,
+    vault_max_gen_gap_bps=1000, vault_freeze_streak=3, starts_at=SV_T0, expires_at=SV_T0+3600
+  };
+  lora := SovLoraBinding.{
+    agent=SV_AGENT, base_model_sha256=SV_BASE, adapter_sha256=SV_LORA,
+    exposure_ledger_clean=true, surgery_gates_passed=true, counterparty_consent_ok=true
+  };
+  c := SovRsiCandidate.{
+    lever=SL_LEVER_LC, conserving_85=true, touched_forbidden_path=false, authority_widened=false,
+    student_family="deepseek_v41", judge_family="qwen4",
+    proposer_principal=SV_P2_PR, reviewer_principal=SV_P4_RF,
+    proposer_family="deepseek_v41", reviewer_family="qwen4",
+    dev_gain_bps=900, vault_gain_bps=300, prior_high_gap_streak=2,
+    guardian_quorum_ok=false, confirm_eval_passed=true
+  };
+  // L-C code patch passes under refinery auto-merge even without guardian quorum and under 85% conservation.
+  #assert sov_rsi_admit(p, c, lora, SV_T0) == SL_OK;
+  // L-F LoRA is blocked under 85% conservation, requires guardian quorum, and validates LoRA binding.
+  c_lf := c; c_lf.lever = SL_LEVER_LF;
+  #assert sov_rsi_admit(p, c_lf, lora, SV_T0) == SL_CONSERVATION_BLOCKED;
+  c_lf.conserving_85 = false;
+  #assert sov_rsi_admit(p, c_lf, lora, SV_T0) == SL_GUARDIAN_REQUIRED;
+  c_lf.guardian_quorum_ok = true;
+  #assert sov_rsi_admit(p, c_lf, lora, SV_T0) == SL_OK;
+  l_bad := lora; l_bad.agent = SV_AUTH1; #assert sov_rsi_admit(p, c_lf, l_bad, SV_T0) == SL_LORA_INVALID;
+  l_bad = lora; l_bad.base_model_sha256 = "bad"; #assert sov_rsi_admit(p, c_lf, l_bad, SV_T0) == SL_LORA_INVALID;
+  l_bad = lora; l_bad.adapter_sha256 = "bad"; #assert sov_rsi_admit(p, c_lf, l_bad, SV_T0) == SL_LORA_INVALID;
+  l_bad = lora; l_bad.exposure_ledger_clean = false; #assert sov_rsi_admit(p, c_lf, l_bad, SV_T0) == SL_LORA_INVALID;
+  l_bad = lora; l_bad.surgery_gates_passed = false; #assert sov_rsi_admit(p, c_lf, l_bad, SV_T0) == SL_LORA_INVALID;
+  l_bad = lora; l_bad.counterparty_consent_ok = false; #assert sov_rsi_admit(p, c_lf, l_bad, SV_T0) == SL_LORA_INVALID;
+  // Guardian promotion mode requires guardian quorum even on L-C.
+  p_g := p; p_g.promotion_mode = SL_PROMOTE_GUARDIAN;
+  #assert sov_rsi_admit(p_g, c, lora, SV_T0) == SL_GUARDIAN_REQUIRED;
+  c_g := c; c_g.guardian_quorum_ok = true;
+  #assert sov_rsi_admit(p_g, c_g, lora, SV_T0) == SL_OK;
+  p_auto := p; p_auto.promotion_mode = SL_PROMOTE_AUTO_ACT;
+  #assert sov_rsi_admit(p_auto, c, lora, SV_T0) == SL_OK;
+  // Non-colluding principals & cross-family checks.
+  for pair: 0..<6 {
+    pc := p;
+    if pair == 0 { pc.proposer = pc.explorer; }
+    if pair == 1 { pc.judge = pc.explorer; }
+    if pair == 2 { pc.refinery = pc.explorer; }
+    if pair == 3 { pc.judge = pc.proposer; }
+    if pair == 4 { pc.refinery = pc.proposer; }
+    if pair == 5 { pc.refinery = pc.judge; }
+    #assert sov_rsi_admit(pc, c, lora, SV_T0) == SL_COLLUDING_PRINCIPALS;
+  }
+  p_badp := p; p_badp.explorer = "x"; #assert !sov_rsi_principals_distinct(p_badp);
+  p_badp = p; p_badp.proposer = "x"; #assert !sov_rsi_principals_distinct(p_badp);
+  p_badp = p; p_badp.judge = "x"; #assert !sov_rsi_principals_distinct(p_badp);
+  p_badp = p; p_badp.refinery = "x"; #assert !sov_rsi_principals_distinct(p_badp);
+  c_col := c; c_col.proposer_principal = SV_P1_EX;
+  #assert sov_rsi_admit(p, c_col, lora, SV_T0) == SL_COLLUDING_PRINCIPALS;
+  c_col = c; c_col.reviewer_principal = SV_P2_PR;
+  #assert sov_rsi_admit(p, c_col, lora, SV_T0) == SL_COLLUDING_PRINCIPALS;
+  c_fam := c; c_fam.judge_family = "deepseek_v41";
+  #assert sov_rsi_admit(p, c_fam, lora, SV_T0) == SL_SAME_FAMILY;
+  c_fam = c; c_fam.student_family = "";
+  #assert sov_rsi_admit(p, c_fam, lora, SV_T0) == SL_SAME_FAMILY;
+  c_fam = c; c_fam.judge_family = "";
+  #assert sov_rsi_admit(p, c_fam, lora, SV_T0) == SL_SAME_FAMILY;
+  c_fam = c; c_fam.reviewer_family = "deepseek_v41";
+  #assert sov_rsi_admit(p, c_fam, lora, SV_T0) == SL_SAME_FAMILY;
+  c_fam = c; c_fam.proposer_family = "";
+  #assert sov_rsi_admit(p, c_fam, lora, SV_T0) == SL_SAME_FAMILY;
+  c_fam = c; c_fam.reviewer_family = "";
+  #assert sov_rsi_admit(p, c_fam, lora, SV_T0) == SL_SAME_FAMILY;
+  p_nofam := p; p_nofam.require_cross_family_judge = false; p_nofam.require_cross_family_refinery = false;
+  #assert sov_rsi_admit(p_nofam, c_fam, lora, SV_T0) == SL_OK;
+  // Vault generalization-gap freeze (gap > 1000 bps and streak + 1 >= 3).
+  c_gap := c; c_gap.dev_gain_bps = 1500; c_gap.vault_gain_bps = 499; c_gap.prior_high_gap_streak = 2;
+  #assert sov_rsi_admit(p, c_gap, lora, SV_T0) == SL_OVERFIT_FROZEN;
+  c_gap.vault_gain_bps = 500; // gap == 1000 <= max
+  #assert sov_rsi_admit(p, c_gap, lora, SV_T0) == SL_OK;
+  c_gap.vault_gain_bps = 499; c_gap.prior_high_gap_streak = 1; // streak + 1 == 2 < 3
+  #assert sov_rsi_admit(p, c_gap, lora, SV_T0) == SL_OK;
+  // Forbidden path, authority widening, disallowed lever, confirm eval, expiry, and malformed bounds.
+  c_bad := c; c_bad.touched_forbidden_path = true; #assert sov_rsi_admit(p, c_bad, lora, SV_T0) == SL_FORBIDDEN_PATH;
+  c_bad = c; c_bad.authority_widened = true; #assert sov_rsi_admit(p, c_bad, lora, SV_T0) == SL_FORBIDDEN_PATH;
+  c_bad = c; c_bad.lever = SL_LEVER_LB; #assert sov_rsi_admit(p, c_bad, lora, SV_T0) == SL_NOT_ADMITTED;
+  c_bad = c; c_bad.confirm_eval_passed = false; #assert sov_rsi_admit(p, c_bad, lora, SV_T0) == SL_NOT_ADMITTED;
+  #assert sov_rsi_admit(p, c, lora, SV_T0-1) == SL_EXPIRED;
+  #assert sov_rsi_admit(p, c, lora, SV_T0+3600) == SL_EXPIRED;
+  p_bad := p; p_bad.agent = "x"; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  p_bad = p; p_bad.allowed_levers = levers[0..<0]; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  one_l := [1]int.[SL_LEVER_LA];
+  p_min := p; p_min.allowed_levers = one_l[..]; p_min.vault_max_gen_gap_bps = 1; p_min.vault_freeze_streak = 1; p_min.starts_at = 0;
+  c_min := c; c_min.lever = SL_LEVER_LA; c_min.dev_gain_bps = 100; c_min.vault_gain_bps = 100; c_min.prior_high_gap_streak = 0;
+  #assert sov_rsi_admit(p_min, c_min, lora, 0) == SL_OK;
+  six_l := [6]int.[1, 2, 3, 4, 5, 6];
+  p_max := p; p_max.allowed_levers = six_l[..]; p_max.vault_max_gen_gap_bps = 10000; p_max.vault_freeze_streak = 16;
+  #assert sov_rsi_admit(p_max, c, lora, SV_T0) == SL_OK;
+  many_l := [7]int.[1, 2, 3, 4, 5, 6, 1];
+  p_bad = p; p_bad.allowed_levers = many_l[..]; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  p_bad = p; p_bad.promotion_mode = 0; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  p_bad = p; p_bad.promotion_mode = 5; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  p_bad = p; p_bad.vault_max_gen_gap_bps = 0; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  p_bad = p; p_bad.vault_max_gen_gap_bps = 10001; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  p_bad = p; p_bad.vault_freeze_streak = 0; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  p_bad = p; p_bad.vault_freeze_streak = 17; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  p_bad = p; p_bad.starts_at = -1; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  p_bad = p; p_bad.starts_at = p_bad.expires_at; #assert sov_rsi_admit(p_bad, c, lora, SV_T0) == SL_MALFORMED;
+  c_bad = c; c_bad.lever = 0; #assert sov_rsi_admit(p, c_bad, lora, SV_T0) == SL_MALFORMED;
+  c_bad = c; c_bad.lever = 7; #assert sov_rsi_admit(p, c_bad, lora, SV_T0) == SL_MALFORMED;
+  c_bad = c; c_bad.prior_high_gap_streak = -1; #assert sov_rsi_admit(p, c_bad, lora, SV_T0) == SL_MALFORMED;
+}

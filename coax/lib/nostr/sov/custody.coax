@@ -1,0 +1,494 @@
+// NIP-SOV custody, role-separated RSI holdout isolation, and guardian quorum
+// admission (NIP-SOV "Custody, signing, and decryption", "Guardians and
+// exact-action approval", and "Custody profile schemas").
+//
+// sov_guardian_admit validates a guardian policy (1..32 distinct 64-hex members,
+// threshold 1..members, 1..64 operations, starts_at < expires_at), enforces
+// single-use (action, policy) consumption even after expiry, blocks on any
+// authenticated unexpired member denial (including approve + deny from the same
+// member), and admits when distinct unexpired member approvals reach threshold.
+//
+// sov_custody_admit validates a v1/v2 custody request against its policy:
+// mechanism support, nonexportable assurance, active window, deadline, agent
+// and controller generation binding, (agent, requester, nonce) idempotency with
+// digest conflict detection, role-caller membership, 4-principal RSI holdout
+// decryption isolation (explorer and proposer are refused on confirm/vault
+// holdouts when holdout_protected is true), and minimum NIP-ATT tier checks on
+// confidential LoRA / OA3E operations.
+//
+//   coax/bin/coax test coax/lib/nostr/sov/custody.coax --library
+//   coax/bin/coax mutate coax/lib/nostr/sov/custody.coax --root-only --library
+#load "../../../tests/nostr/sov_fixtures.coax";
+#authority;
+
+SOV_OK                   :: cast(u32)0;
+SOV_REPLAY               :: cast(u32)1;
+SOV_PENDING              :: cast(u32)2;
+SOV_DENIED               :: cast(u32)3;
+SOV_EXPIRED              :: cast(u32)4;
+SOV_MALFORMED            :: cast(u32)5;
+SOV_NOT_ADMITTED         :: cast(u32)6;
+SOV_IDENTITY_MISMATCH    :: cast(u32)7;
+SOV_STALE_GENERATION     :: cast(u32)8;
+SOV_CANNOT_ENFORCE       :: cast(u32)9;
+SOV_IDEMPOTENCY_CONFLICT :: cast(u32)10;
+SOV_HOLDOUT_FORBIDDEN    :: cast(u32)11;
+SOV_TIER_MISMATCH        :: cast(u32)12;
+
+SOV_MECH_NIP46     :: 1;
+SOV_MECH_LOCAL     :: 2;
+SOV_MECH_TPM2      :: 3;
+SOV_MECH_SEL4      :: 4;
+SOV_MECH_PQ_MLS    :: 5;
+SOV_MECH_THRESHOLD :: 6;
+
+SOV_PURPOSE_SIGN          :: 1;
+SOV_PURPOSE_NIP44_ENCRYPT :: 2;
+SOV_PURPOSE_NIP44_DECRYPT :: 3;
+SOV_PURPOSE_OA3E_SEAL     :: 4;
+SOV_PURPOSE_OA3E_OPEN     :: 5;
+SOV_PURPOSE_LORA_UNWRAP   :: 6;
+
+SOV_ROLE_CONTROLLER :: 1;
+SOV_ROLE_EXPLORER   :: 2;
+SOV_ROLE_PROPOSER   :: 3;
+SOV_ROLE_JUDGE      :: 4;
+SOV_ROLE_REFINERY   :: 5;
+
+SOV_CLASS_GENERAL         :: 0;
+SOV_CLASS_DEV_SPLIT       :: 1;
+SOV_CLASS_CONFIRM_HOLDOUT :: 2;
+SOV_CLASS_VAULT_HOLDOUT   :: 3;
+SOV_CLASS_LORA_ADAPTER    :: 4;
+
+SOV_TIER_OPEN        :: 0;
+SOV_TIER_HARDENED_OS :: 1;
+SOV_TIER_BARE_METAL  :: 2;
+SOV_TIER_TEE         :: 3;
+SOV_TIER_TEE_GPU     :: 4;
+SOV_TIER_TEE_CLOUD   :: 5;
+SOV_TIER_LOCAL_ONLY  :: 6;
+
+SovGuardianPolicy :: struct {
+  policy_id: string;
+  agent: string;
+  members: []string;
+  threshold: int;
+  operations: []string;
+  starts_at: int;
+  expires_at: int;
+}
+
+SovGuardianDecision :: struct {
+  action: string;
+  policy_id: string;
+  approver: string;
+  generation: int;
+  approve: bool;
+  expires_at: int;
+}
+
+SovConsumedQuorum :: struct {
+  action: string;
+  policy_id: string;
+}
+
+SovRoleCaller :: struct {
+  principal: string;
+  role: int;
+}
+
+SovCustodyPolicy :: struct {
+  agent: string;
+  mechanism: int;
+  purposes: []int;
+  callers: []SovRoleCaller;
+  holdout_protected: bool;
+  exportable: bool;
+  starts_at: int;
+  expires_at: int;
+}
+
+SovCustodyRequest :: struct {
+  agent: string;
+  requester: string;
+  caller_role: int;
+  generation: int;
+  purpose: int;
+  target_class: int;
+  min_tier: int;
+  nonce: string;
+  request_digest: string;
+  deadline: int;
+}
+
+SovCustodySeen :: struct {
+  agent: string;
+  requester: string;
+  nonce: string;
+  request_digest: string;
+}
+
+sov_hex64 :: (s: string) -> bool #effects(all) {
+  if s.count != 64 { return false; }
+  for c: s {
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false; }
+  }
+  return true;
+}
+
+sov_str_in :: (s: string, xs: []string) -> bool #effects(all) {
+  for x: xs { if x == s { return true; } }
+  return false;
+}
+
+sov_int_in :: (v: int, xs: []int) -> bool #effects(all) {
+  for x: xs { if x == v { return true; } }
+  return false;
+}
+
+sov_tier_satisfies :: (min_tier: int, actual_tier: int) -> bool #effects(all) {
+  if min_tier < SOV_TIER_OPEN || actual_tier < SOV_TIER_OPEN || actual_tier > SOV_TIER_LOCAL_ONLY { return false; }
+  return actual_tier >= min_tier;
+}
+
+sov_guardian_policy_ok :: (p: SovGuardianPolicy) -> bool #effects(all) {
+  if p.policy_id == "" || !sov_hex64(p.agent) { return false; }
+  if p.members.count < 1 || p.members.count > 32 { return false; }
+  if p.threshold < 1 || p.threshold > p.members.count { return false; }
+  if p.operations.count < 1 || p.operations.count > 64 { return false; }
+  if p.starts_at < 0 || p.starts_at >= p.expires_at { return false; }
+  for i: 0..<p.members.count {
+    if !sov_hex64(p.members[i]) || sov_str_in(p.members[i], p.members[0..<i]) { return false; }
+  }
+  for i: 0..<p.operations.count {
+    if p.operations[i] == "" || sov_str_in(p.operations[i], p.operations[0..<i]) { return false; }
+  }
+  return true;
+}
+
+sov_guardian_admit :: (
+  p: SovGuardianPolicy,
+  action: string,
+  operation: string,
+  expected_generation: int,
+  decisions: []SovGuardianDecision,
+  consumed: []SovConsumedQuorum,
+  now: int
+) -> u32 #effects(all) {
+  if !sov_guardian_policy_ok(p) || action == "" || expected_generation < 0 { return SOV_MALFORMED; }
+  for c: consumed {
+    if c.action == action && c.policy_id == p.policy_id { return SOV_REPLAY; }
+  }
+  if !sov_str_in(operation, p.operations) { return SOV_NOT_ADMITTED; }
+  if now < p.starts_at || now >= p.expires_at { return SOV_EXPIRED; }
+  approved := 0;
+  for i: 0..<p.members.count {
+    member := p.members[i];
+    member_approved := false;
+    for d: decisions {
+      if d.action == action && d.policy_id == p.policy_id && d.approver == member && now < d.expires_at {
+        if !d.approve { return SOV_DENIED; }
+        if d.generation == expected_generation { member_approved = true; }
+      }
+    }
+    if member_approved { approved += 1; }
+  }
+  if approved >= p.threshold { return SOV_OK; }
+  return SOV_PENDING;
+}
+
+sov_custody_admit :: (
+  p: SovCustodyPolicy,
+  q: SovCustodyRequest,
+  active_generation: int,
+  require_nonexportable: bool,
+  actual_tier: int,
+  seen: []SovCustodySeen,
+  now: int
+) -> u32 #effects(all) {
+  if !sov_hex64(p.agent) || !sov_hex64(q.agent) || !sov_hex64(q.requester) || !sov_hex64(q.nonce) || q.request_digest == "" {
+    return SOV_MALFORMED;
+  }
+  if p.mechanism < SOV_MECH_NIP46 || p.mechanism > SOV_MECH_THRESHOLD { return SOV_CANNOT_ENFORCE; }
+  if p.purposes.count < 1 || p.purposes.count > 6 || p.callers.count < 1 || p.callers.count > 32 { return SOV_MALFORMED; }
+  if p.starts_at < 0 || p.starts_at >= p.expires_at { return SOV_MALFORMED; }
+  if q.purpose < SOV_PURPOSE_SIGN || q.purpose > SOV_PURPOSE_LORA_UNWRAP { return SOV_MALFORMED; }
+  if q.caller_role < SOV_ROLE_CONTROLLER || q.caller_role > SOV_ROLE_REFINERY { return SOV_MALFORMED; }
+  if q.target_class < SOV_CLASS_GENERAL || q.target_class > SOV_CLASS_LORA_ADAPTER { return SOV_MALFORMED; }
+  if q.agent != p.agent { return SOV_IDENTITY_MISMATCH; }
+  for s: seen {
+    if s.agent == q.agent && s.requester == q.requester && s.nonce == q.nonce {
+      if s.request_digest == q.request_digest { return SOV_REPLAY; }
+      return SOV_IDEMPOTENCY_CONFLICT;
+    }
+  }
+  if require_nonexportable && p.exportable { return SOV_CANNOT_ENFORCE; }
+  if now < p.starts_at || now >= q.deadline || q.deadline > p.expires_at { return SOV_EXPIRED; }
+  if q.generation != active_generation { return SOV_STALE_GENERATION; }
+  if !sov_int_in(q.purpose, p.purposes) { return SOV_NOT_ADMITTED; }
+  caller_ok := false;
+  for c: p.callers {
+    if c.principal == q.requester && c.role == q.caller_role { caller_ok = true; }
+  }
+  if !caller_ok { return SOV_NOT_ADMITTED; }
+  is_decrypt := q.purpose == SOV_PURPOSE_NIP44_DECRYPT || q.purpose == SOV_PURPOSE_OA3E_OPEN;
+  is_holdout := q.target_class == SOV_CLASS_CONFIRM_HOLDOUT || q.target_class == SOV_CLASS_VAULT_HOLDOUT;
+  is_unprivileged_rsi := q.caller_role == SOV_ROLE_EXPLORER || q.caller_role == SOV_ROLE_PROPOSER;
+  if p.holdout_protected && is_decrypt && is_holdout && is_unprivileged_rsi {
+    return SOV_HOLDOUT_FORBIDDEN;
+  }
+  if !sov_tier_satisfies(q.min_tier, actual_tier) { return SOV_TIER_MISMATCH; }
+  return SOV_OK;
+}
+
+sov_can_redisclose :: (
+  same_profile_rev: bool,
+  same_policy_rev: bool,
+  same_generation: bool,
+  recipient_still_permitted: bool
+) -> bool #effects(all) {
+  return same_profile_rev && same_policy_rev && same_generation && recipient_still_permitted;
+}
+
+// ---- checks
+
+#test "custody and guardian status codes are distinct" {
+  #assert SOV_OK == 0 && SOV_REPLAY == 1 && SOV_PENDING == 2 && SOV_DENIED == 3 && SOV_EXPIRED == 4;
+  #assert SOV_MALFORMED == 5 && SOV_NOT_ADMITTED == 6 && SOV_IDENTITY_MISMATCH == 7 && SOV_STALE_GENERATION == 8;
+  #assert SOV_CANNOT_ENFORCE == 9 && SOV_IDEMPOTENCY_CONFLICT == 10 && SOV_HOLDOUT_FORBIDDEN == 11 && SOV_TIER_MISMATCH == 12;
+}
+
+#test "guardian quorum enforces distinct members, threshold, denials, generation, and single-use replay" {
+  members := [3]string.[SV_G1, SV_G2, SV_G3];
+  ops := [2]string.["cap:spend", "cap:lora-promote"];
+  p := SovGuardianPolicy.{policy_id="gp-1", agent=SV_AGENT, members=members[..], threshold=2, operations=ops[..], starts_at=SV_T0, expires_at=SV_T0+600};
+  ds: [3]SovGuardianDecision;
+  ds[0] = SovGuardianDecision.{action="act-1", policy_id="gp-1", approver=SV_G1, generation=4, approve=true, expires_at=SV_T0+300};
+  ds[1] = SovGuardianDecision.{action="act-1", policy_id="gp-1", approver=SV_G1, generation=4, approve=true, expires_at=SV_T0+300};
+  ds[2] = SovGuardianDecision.{action="act-1", policy_id="gp-1", approver=SV_G2, generation=4, approve=true, expires_at=SV_T0+300};
+  used: [1]SovConsumedQuorum;
+  // Duplicate approval from G1 alone does not reach threshold 2.
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[0..<2], used[0..<0], SV_T0+10) == SOV_PENDING;
+  // G1 + G2 distinct approvals reach threshold 2.
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[0..<0], SV_T0+10) == SOV_OK;
+  #assert sov_guardian_admit(p, "act-1", "cap:lora-promote", 4, ds[..], used[0..<0], SV_T0+10) == SOV_OK;
+  // Unlisted operation refuses; wrong generation does not count.
+  #assert sov_guardian_admit(p, "act-1", "cap:other", 4, ds[..], used[0..<0], SV_T0+10) == SOV_NOT_ADMITTED;
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 5, ds[..], used[0..<0], SV_T0+10) == SOV_PENDING;
+  // Active window edges and decision expiry.
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[0..<0], SV_T0) == SOV_OK;
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[0..<0], SV_T0-1) == SOV_EXPIRED;
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[0..<0], SV_T0+600) == SOV_EXPIRED;
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[0..<0], SV_T0+300) == SOV_PENDING;
+  // Any member denial (even from G3 or conflicting G1) blocks admission before consumption.
+  ds[1] = SovGuardianDecision.{action="act-1", policy_id="gp-1", approver=SV_G3, generation=99, approve=false, expires_at=SV_T0+300};
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[0..<0], SV_T0+10) == SOV_DENIED;
+  // An expired denial no longer blocks.
+  ds[1].expires_at = SV_T0 + 10;
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[0..<0], SV_T0+10) == SOV_OK;
+  // Stranger denial does not block; consumed quorum returns SOV_REPLAY even after expiry.
+  ds[1] = SovGuardianDecision.{action="act-1", policy_id="gp-1", approver=SV_AUTH1, generation=4, approve=false, expires_at=SV_T0+300};
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[0..<0], SV_T0+10) == SOV_OK;
+  used[0] = SovConsumedQuorum.{action="act-1", policy_id="gp-1"};
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[..], SV_T0+900) == SOV_REPLAY;
+  used[0] = SovConsumedQuorum.{action="act-2", policy_id="gp-1"};
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[..], SV_T0+10) == SOV_OK;
+  used[0] = SovConsumedQuorum.{action="act-1", policy_id="gp-2"};
+  #assert sov_guardian_admit(p, "act-1", "cap:spend", 4, ds[..], used[..], SV_T0+10) == SOV_OK;
+}
+
+#test "guardian policy shape bounds" {
+  members := [2]string.[SV_G1, SV_G2];
+  ops := [1]string.["cap:spend"];
+  p := SovGuardianPolicy.{policy_id="gp-1", agent=SV_AGENT, members=members[..], threshold=1, operations=ops[..], starts_at=0, expires_at=10};
+  ds: [1]SovGuardianDecision; used: [1]SovConsumedQuorum;
+  #assert sov_guardian_policy_ok(p);
+  bad := p; bad.policy_id = ""; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.agent = "short"; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179g"; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179A"; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179/"; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179:"; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179`"; #assert !sov_guardian_policy_ok(bad);
+  one_m := [1]string.[SV_G1];
+  ok1 := p; ok1.members = one_m[..]; ok1.threshold = 1; #assert sov_guardian_policy_ok(ok1);
+  ok2 := p; ok2.threshold = 2; #assert sov_guardian_policy_ok(ok2);
+  bad = p; bad.members = members[0..<0]; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.threshold = 0; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.threshold = 3; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.operations = ops[0..<0]; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.starts_at = -1; #assert !sov_guardian_policy_ok(bad);
+  bad = p; bad.starts_at = 10; #assert !sov_guardian_policy_ok(bad);
+  dup_m := [2]string.[SV_G1, SV_G1];
+  bad = p; bad.members = dup_m[..]; #assert !sov_guardian_policy_ok(bad);
+  bad_m0 := [1]string.["bad"];
+  bad = p; bad.members = bad_m0[..]; #assert !sov_guardian_policy_ok(bad);
+  bad_m := [2]string.[SV_G1, "bad"];
+  bad = p; bad.members = bad_m[..]; #assert !sov_guardian_policy_ok(bad);
+  dup_o := [2]string.["cap:spend", "cap:spend"];
+  bad = p; bad.operations = dup_o[..]; #assert !sov_guardian_policy_ok(bad);
+  empty_o := [1]string.[""];
+  bad = p; bad.operations = empty_o[..]; #assert !sov_guardian_policy_ok(bad);
+  // Exact 32 distinct members and 64 distinct operations pass; 33 and 65 fail.
+  hex_digits := "0123456789abcdef";
+  m33: [33]string; m_buf: [2112]u8;
+  for i: 0..<33 {
+    base := i * 64;
+    for k: 0..<62 { m_buf[base + k] = 'a'; }
+    m_buf[base + 62] = hex_digits[(i / 16) % 16];
+    m_buf[base + 63] = hex_digits[i % 16];
+    m33[i] = cast(string) m_buf[base..<base + 64];
+  }
+  ok32 := p; ok32.members = m33[0..<32]; ok32.threshold = 32; #assert sov_guardian_policy_ok(ok32);
+  bad = p; bad.members = m33[..]; #assert !sov_guardian_policy_ok(bad);
+  o65: [65]string; o_buf: [260]u8;
+  for i: 0..<65 {
+    base := i * 4;
+    o_buf[base] = 'o'; o_buf[base + 1] = 'p';
+    o_buf[base + 2] = hex_digits[(i / 16) % 16];
+    o_buf[base + 3] = hex_digits[i % 16];
+    o65[i] = cast(string) o_buf[base..<base + 4];
+  }
+  ok64 := p; ok64.operations = o65[0..<64]; #assert sov_guardian_policy_ok(ok64);
+  bad = p; bad.operations = o65[..]; #assert !sov_guardian_policy_ok(bad);
+  ds[0] = SovGuardianDecision.{action="act", policy_id="gp-1", approver=SV_G1, generation=0, approve=true, expires_at=10};
+  #assert sov_guardian_admit(p, "act", "cap:spend", 0, ds[..], used[0..<0], 5) == SOV_OK;
+  ds_other := ds; ds_other[0].action = "other";
+  #assert sov_guardian_admit(p, "act", "cap:spend", 0, ds_other[..], used[0..<0], 5) == SOV_PENDING;
+  ds_other = ds; ds_other[0].policy_id = "other";
+  #assert sov_guardian_admit(p, "act", "cap:spend", 0, ds_other[..], used[0..<0], 5) == SOV_PENDING;
+  #assert sov_guardian_admit(p, "", "cap:spend", 0, ds[0..<0], used[0..<0], 5) == SOV_MALFORMED;
+  #assert sov_guardian_admit(p, "act", "cap:spend", -1, ds[0..<0], used[0..<0], 5) == SOV_MALFORMED;
+  #assert sov_guardian_admit(bad, "act", "cap:spend", 0, ds[0..<0], used[0..<0], 5) == SOV_MALFORMED;
+}
+
+#test "custody v2 enforces RSI holdout decryption forbid on explorer/proposer and admits judge" {
+  purposes := [4]int.[SOV_PURPOSE_SIGN, SOV_PURPOSE_NIP44_DECRYPT, SOV_PURPOSE_OA3E_OPEN, SOV_PURPOSE_LORA_UNWRAP];
+  callers := [4]SovRoleCaller.[
+    SovRoleCaller.{principal=SV_P1_EX, role=SOV_ROLE_EXPLORER},
+    SovRoleCaller.{principal=SV_P2_PR, role=SOV_ROLE_PROPOSER},
+    SovRoleCaller.{principal=SV_P3_JD, role=SOV_ROLE_JUDGE},
+    SovRoleCaller.{principal=SV_P4_RF, role=SOV_ROLE_REFINERY}
+  ];
+  p := SovCustodyPolicy.{
+    agent=SV_AGENT, mechanism=SOV_MECH_SEL4, purposes=purposes[..], callers=callers[..],
+    holdout_protected=true, exportable=false, starts_at=SV_T0, expires_at=SV_T0+1000
+  };
+  seen: [1]SovCustodySeen;
+  q := SovCustodyRequest.{
+    agent=SV_AGENT, requester=SV_P2_PR, caller_role=SOV_ROLE_PROPOSER, generation=7,
+    purpose=SOV_PURPOSE_OA3E_OPEN, target_class=SOV_CLASS_DEV_SPLIT, min_tier=SOV_TIER_TEE_GPU,
+    nonce=SV_BASE, request_digest="sha256:req1", deadline=SV_T0+500
+  };
+  // Proposer can open dev_split on tee-gpu or local-only, but is forbidden from confirm/vault holdouts!
+  #assert sov_custody_admit(p, q, 7, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_OK;
+  #assert sov_custody_admit(p, q, 7, true, SOV_TIER_LOCAL_ONLY, seen[0..<0], SV_T0+10) == SOV_OK;
+  q.target_class = SOV_CLASS_CONFIRM_HOLDOUT;
+  #assert sov_custody_admit(p, q, 7, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_HOLDOUT_FORBIDDEN;
+  q.target_class = SOV_CLASS_VAULT_HOLDOUT;
+  q.purpose = SOV_PURPOSE_NIP44_DECRYPT;
+  #assert sov_custody_admit(p, q, 7, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_HOLDOUT_FORBIDDEN;
+  // Explorer is also forbidden on confirm/vault holdouts.
+  q.requester = SV_P1_EX; q.caller_role = SOV_ROLE_EXPLORER;
+  #assert sov_custody_admit(p, q, 7, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_HOLDOUT_FORBIDDEN;
+  // Blind Judge is admitted on confirm and vault holdouts!
+  q.requester = SV_P3_JD; q.caller_role = SOV_ROLE_JUDGE;
+  #assert sov_custody_admit(p, q, 7, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_OK;
+  // Proposer signing a candidate commit (not decrypting) is not holdout decryption.
+  q.requester = SV_P2_PR; q.caller_role = SOV_ROLE_PROPOSER; q.purpose = SOV_PURPOSE_SIGN;
+  #assert sov_custody_admit(p, q, 7, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_OK;
+  // If holdout_protected is false on a non-RSI policy, decryption is governed by normal caller role.
+  p_unprot := p; p_unprot.holdout_protected = false; q.purpose = SOV_PURPOSE_OA3E_OPEN;
+  #assert sov_custody_admit(p_unprot, q, 7, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_OK;
+}
+
+#test "custody enforces tier, idempotency, exportability, expiry, generation, and bounds" {
+  purposes := [2]int.[SOV_PURPOSE_SIGN, SOV_PURPOSE_LORA_UNWRAP];
+  callers := [1]SovRoleCaller.[SovRoleCaller.{principal=SV_CTRL1, role=SOV_ROLE_CONTROLLER}];
+  p := SovCustodyPolicy.{
+    agent=SV_AGENT, mechanism=SOV_MECH_NIP46, purposes=purposes[..], callers=callers[..],
+    holdout_protected=true, exportable=false, starts_at=SV_T0, expires_at=SV_T0+1000
+  };
+  q := SovCustodyRequest.{
+    agent=SV_AGENT, requester=SV_CTRL1, caller_role=SOV_ROLE_CONTROLLER, generation=2,
+    purpose=SOV_PURPOSE_LORA_UNWRAP, target_class=SOV_CLASS_LORA_ADAPTER, min_tier=SOV_TIER_TEE_GPU,
+    nonce=SV_LORA, request_digest="sha256:lora1", deadline=SV_T0+1000
+  };
+  seen := [1]SovCustodySeen.[SovCustodySeen.{agent=SV_AGENT, requester=SV_CTRL1, nonce=SV_LORA, request_digest="sha256:lora1"}];
+  // Tier checks: tee (3) < tee-gpu (4) refuses; tee-cloud (5) >= tee-gpu (4) admits; local-only requires local-only.
+  #assert sov_custody_admit(p, q, 2, true, SOV_TIER_TEE, seen[0..<0], SV_T0) == SOV_TIER_MISMATCH;
+  #assert sov_custody_admit(p, q, 2, true, SOV_TIER_TEE_CLOUD, seen[0..<0], SV_T0) == SOV_OK;
+  q_loc := q; q_loc.min_tier = SOV_TIER_LOCAL_ONLY;
+  #assert sov_custody_admit(p, q_loc, 2, true, SOV_TIER_TEE_CLOUD, seen[0..<0], SV_T0) == SOV_TIER_MISMATCH;
+  #assert sov_custody_admit(p, q_loc, 2, true, SOV_TIER_LOCAL_ONLY, seen[0..<0], SV_T0) == SOV_OK;
+  #assert sov_tier_satisfies(0, 0) && sov_tier_satisfies(0, 6) && sov_tier_satisfies(6, 6) && !sov_tier_satisfies(6, 5) && !sov_tier_satisfies(1, 0);
+  #assert !sov_tier_satisfies(-1, 0) && !sov_tier_satisfies(7, 7) && !sov_tier_satisfies(0, -1) && !sov_tier_satisfies(0, 7);
+  // Idempotency: exact retry returns SOV_REPLAY (even past expiry); changed digest refuses as conflict.
+  #assert sov_custody_admit(p, q, 2, true, SOV_TIER_TEE_GPU, seen[..], SV_T0+5000) == SOV_REPLAY;
+  q_diff := q; q_diff.request_digest = "sha256:lora2";
+  #assert sov_custody_admit(p, q_diff, 2, true, SOV_TIER_TEE_GPU, seen[..], SV_T0+10) == SOV_IDEMPOTENCY_CONFLICT;
+  seen_other := seen; seen_other[0].nonce = SV_BASE;
+  #assert sov_custody_admit(p, q, 2, true, SOV_TIER_TEE_GPU, seen_other[..], SV_T0+10) == SOV_OK;
+  seen_other = seen; seen_other[0].requester = SV_CTRL2;
+  #assert sov_custody_admit(p, q, 2, true, SOV_TIER_TEE_GPU, seen_other[..], SV_T0+10) == SOV_OK;
+  seen_other = seen; seen_other[0].agent = SV_AUTH1;
+  #assert sov_custody_admit(p, q, 2, true, SOV_TIER_TEE_GPU, seen_other[..], SV_T0+10) == SOV_OK;
+  // Exportable policy refused when nonexportable required; allowed when not required.
+  p_exp := p; p_exp.exportable = true;
+  #assert sov_custody_admit(p_exp, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_CANNOT_ENFORCE;
+  #assert sov_custody_admit(p_exp, q, 2, false, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_OK;
+  // Mechanism bounds (1..6 supported).
+  p_m := p; p_m.mechanism = SOV_MECH_THRESHOLD;
+  #assert sov_custody_admit(p_m, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_OK;
+  p_m.mechanism = 0; #assert sov_custody_admit(p_m, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_CANNOT_ENFORCE;
+  p_m.mechanism = 7; #assert sov_custody_admit(p_m, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_CANNOT_ENFORCE;
+  // Identity, generation, purpose, caller role, and time bounds.
+  q_bad := q; q_bad.agent = SV_AUTH1;
+  #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_IDENTITY_MISMATCH;
+  #assert sov_custody_admit(p, q, 3, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_STALE_GENERATION;
+  q_bad = q; q_bad.purpose = SOV_PURPOSE_OA3E_OPEN;
+  #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_NOT_ADMITTED;
+  q_bad = q; q_bad.caller_role = SOV_ROLE_REFINERY;
+  #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_NOT_ADMITTED;
+  q_bad = q; q_bad.requester = SV_CTRL2;
+  #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_NOT_ADMITTED;
+  #assert sov_custody_admit(p, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0-1) == SOV_EXPIRED;
+  #assert sov_custody_admit(p, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+1000) == SOV_EXPIRED;
+  q_dl := q; q_dl.deadline = SV_T0 + 50;
+  #assert sov_custody_admit(p, q_dl, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+50) == SOV_EXPIRED;
+  #assert sov_custody_admit(p, q_dl, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+49) == SOV_OK;
+  q_dl.deadline = SV_T0 + 1001;
+  #assert sov_custody_admit(p, q_dl, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0+10) == SOV_EXPIRED;
+  // Malformed edges and redisclosure helper.
+  p_bad := p; p_bad.agent = "x"; #assert sov_custody_admit(p_bad, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  q_bad = q; q_bad.agent = "x"; #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  q_bad = q; q_bad.requester = "x"; #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  q_bad = q; q_bad.nonce = "x"; #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  q_bad = q; q_bad.request_digest = ""; #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  p_bad = p; p_bad.purposes = purposes[0..<0]; #assert sov_custody_admit(p_bad, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  one_p := [1]int.[SOV_PURPOSE_LORA_UNWRAP];
+  p_ok1 := p; p_ok1.purposes = one_p[..]; #assert sov_custody_admit(p_ok1, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_OK;
+  six_p := [6]int.[1, 2, 3, 4, 5, 6];
+  p_ok6 := p; p_ok6.purposes = six_p[..]; #assert sov_custody_admit(p_ok6, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_OK;
+  many_p := [7]int.[1, 2, 3, 4, 5, 6, 1];
+  p_bad = p; p_bad.purposes = many_p[..]; #assert sov_custody_admit(p_bad, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  p_bad = p; p_bad.callers = callers[0..<0]; #assert sov_custody_admit(p_bad, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  many_c: [33]SovRoleCaller;
+  for i: 0..<33 { many_c[i] = callers[0]; }
+  p_ok32 := p; p_ok32.callers = many_c[0..<32]; #assert sov_custody_admit(p_ok32, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_OK;
+  p_bad = p; p_bad.callers = many_c[..]; #assert sov_custody_admit(p_bad, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  p_z := p; p_z.starts_at = 0; p_z.expires_at = 10; q_z := q; q_z.deadline = 10; q_z.target_class = SOV_CLASS_GENERAL;
+  #assert sov_custody_admit(p_z, q_z, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], 0) == SOV_OK;
+  p_bad = p; p_bad.starts_at = -1; #assert sov_custody_admit(p_bad, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  p_bad = p; p_bad.starts_at = p_bad.expires_at; #assert sov_custody_admit(p_bad, q, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  q_bad = q; q_bad.purpose = 0; #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  q_bad = q; q_bad.purpose = 7; #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  q_bad = q; q_bad.caller_role = 0; #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  q_bad = q; q_bad.caller_role = 6; #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  q_bad = q; q_bad.target_class = -1; #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  q_bad = q; q_bad.target_class = 5; #assert sov_custody_admit(p, q_bad, 2, true, SOV_TIER_TEE_GPU, seen[0..<0], SV_T0) == SOV_MALFORMED;
+  #assert sov_can_redisclose(true, true, true, true);
+  #assert !sov_can_redisclose(false, true, true, true) && !sov_can_redisclose(true, false, true, true);
+  #assert !sov_can_redisclose(true, true, false, true) && !sov_can_redisclose(true, true, true, false);
+}

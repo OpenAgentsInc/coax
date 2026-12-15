@@ -196,6 +196,75 @@ auto_control :: (s:[]AutoState,action:int,expected_revision:int,authority:u32)->
 }
 // book:end settle
 
+// ---- v2 budget-adaptive conserve_double & zero-compute paused_cutoff top-up wait
+
+AUS_CONSERVING_85 :: 7;
+AUS_PAUSED_CUTOFF :: 8;
+AUR_CUTOFF        :: 5;
+
+AU_CONSERVE_DOUBLE :: 3;
+AU_CUTOFF_PAUSE    :: 4;
+AU_TOPUP_RESUME    :: 5;
+
+auto_plan_v2 :: (p:AutoPlan,conserving:bool)->AutoPlan #effects(all) {
+  q:=p;
+  if conserving && q.trigger==AU_INTERVAL {
+    q.every=ifx q.every>AU_MAX_SAFE/2 then -1 else q.every*2;
+  }
+  return q;
+}
+
+auto_due_v2 :: (p:AutoPlan,slot:int,conserving:bool)->int #effects(all) {
+  return auto_due(auto_plan_v2(p,conserving),slot);
+}
+
+auto_slot_at_v2 :: (p:AutoPlan,t:int,conserving:bool)->int #effects(all) {
+  return auto_slot_at(auto_plan_v2(p,conserving),t);
+}
+
+auto_tick_v2 :: (p:AutoPlan,s:[]AutoState,skips:[]AutoSkip,occ:[]AutoOccurrence,now:int,authority:u32)->AutoResult #effects(all) {
+  orig:=s[0].status;
+  old_skips:=s[0].skips;
+  if orig==AUS_PAUSED_CUTOFF {s[0].status=AUS_PAUSED;}
+  r:=auto_tick(auto_plan_v2(p,orig==AUS_CONSERVING_85),s,skips,occ,now,authority);
+  if orig==AUS_PAUSED_CUTOFF {
+    if s[0].status==AUS_PAUSED {s[0].status=AUS_PAUSED_CUTOFF;}
+    if r.code==AU_SKIPPED {skips[old_skips].reason=AUR_CUTOFF;}
+  }
+  return r;
+}
+
+auto_control_v2 :: (
+  s:[]AutoState,
+  action:int,
+  expected_revision:int,
+  authority:u32,
+  auto_resume_allowed:bool,
+  budget_above_floor:bool
+)->u32 #effects(all) {
+  if expected_revision!=s[0].revision {return AU_CONFLICT;}
+  if action>=AU_PAUSE && action<=AU_CANCEL {
+    if action==AU_PAUSE && s[0].status==AUS_CONSERVING_85 {
+      s[0].status=AUS_PAUSED;s[0].revision+=1;return AU_OK;
+    }
+    return auto_control(s,action,expected_revision,authority);
+  }
+  status:=s[0].status;
+  if action==AU_CONSERVE_DOUBLE {
+    if status!=AUS_ACTIVE {return AU_CLOSED;}
+    s[0].status=AUS_CONSERVING_85;
+  } else if action==AU_CUTOFF_PAUSE {
+    if status!=AUS_ACTIVE && status!=AUS_CONSERVING_85 {return AU_CLOSED;}
+    s[0].status=AUS_PAUSED_CUTOFF;
+  } else if action==AU_TOPUP_RESUME {
+    if status!=AUS_PAUSED_CUTOFF {return AU_CLOSED;}
+    if !auto_resume_allowed || !budget_above_floor || authority!=AU_OK {return AU_BLOCKED;}
+    if s[0].active!=0 {return AU_BUSY;}
+    s[0].status=AUS_ACTIVE;
+  } else {return AU_MALFORMED;}
+  s[0].revision+=1;return AU_OK;
+}
+
 #test "the codes, statuses and reasons are distinct" {
   #assert AU_OK==0 && AU_IDLE==1 && AU_BUSY==2 && AU_SKIPPED==3 && AU_BLOCKED==4 && AU_EXPIRED==5 && AU_EXHAUSTED==6;
   #assert AU_CLOSED==7 && AU_DUPLICATE==8 && AU_STALE==9 && AU_UNAVAILABLE==10 && AU_MALFORMED==11 && AU_LIMIT==12 && AU_CONFLICT==13;
@@ -444,4 +513,101 @@ auto_control :: (s:[]AutoState,action:int,expected_revision:int,authority:u32)->
   b:=p;b.max_occurrences=1;t:[1]AutoState;t[0].occurrences=1;r=auto_tick(b,t[..],k[0..<0],o[..],AT_T0,AU_OK);#assert r.code==AU_LIMIT && r.skipped==0;
   u:[1]AutoState;r=auto_tick(p,u[..],k[0..<0],o[..],AT_T0+AT_HOUR,AU_OK);#assert r.code==AU_LIMIT && r.ordinal==0;
   l:=at_interval(AU_LATEST);v:[1]AutoState;v[0].active=4;r=auto_tick(l,v[..],k[..],o[..],AT_T0,AU_OK);#assert r.code==AU_BUSY && r.ordinal==4 && r.skipped==0;
+}
+#test "v2 conserve_double doubles interval cadence and paused_cutoff waits and resumes on top-up without replaying skips" {
+  #assert AUS_CONSERVING_85==7 && AUS_PAUSED_CUTOFF==8 && AUR_CUTOFF==5;
+  #assert AU_CONSERVE_DOUBLE==3 && AU_CUTOFF_PAUSE==4 && AU_TOPUP_RESUME==5;
+  p:=at_interval(AU_SKIP);s:[1]AutoState;k:[6]AutoSkip;o:[6]AutoOccurrence;
+  // Transition to AUS_CONSERVING_85: effective interval doubles from 1h to 2h!
+  #assert auto_control_v2(s[..],AU_CONSERVE_DOUBLE,0,AU_OK,true,true)==AU_OK && s[0].status==AUS_CONSERVING_85 && s[0].revision==1;
+  #assert auto_control_v2(s[..],AU_CONSERVE_DOUBLE,1,AU_OK,true,true)==AU_CLOSED;
+  #assert auto_due_v2(p,0,true)==AT_T0 && auto_due_v2(p,1,true)==AT_T0+2*AT_HOUR && auto_due_v2(p,-1,true)==-1;
+  #assert auto_due_v2(p,1,false)==AT_T0+AT_HOUR;
+  r:=auto_tick_v2(p,s[..],k[..],o[..],AT_T0,AU_OK);
+  #assert r.code==AU_OK && r.ordinal==1 && o[0].due_at==AT_T0 && s[0].next_slot==1;
+  #assert auto_settle(p,s[..],o[..],1)==AU_OK;
+  // At T0 + 1h, conserving_85 is NOT due yet (next due is T0 + 2h); at T0 + 2h, slot 1 runs!
+  #assert auto_tick_v2(p,s[..],k[..],o[..],AT_T0+AT_HOUR,AU_OK).code==AU_IDLE;
+  r=auto_tick_v2(p,s[..],k[..],o[..],AT_T0+2*AT_HOUR,AU_OK);
+  #assert r.code==AU_OK && r.ordinal==2 && o[1].slot==1 && o[1].due_at==AT_T0+2*AT_HOUR;
+  #assert auto_settle(p,s[..],o[..],2)==AU_OK;
+  // Cutoff pause from conserving_85 records due slots with AUR_CUTOFF and dispatches nothing!
+  #assert auto_control_v2(s[..],AU_CUTOFF_PAUSE,s[0].revision,AU_OK,true,false)==AU_OK && s[0].status==AUS_PAUSED_CUTOFF;
+  r=auto_tick_v2(p,s[..],k[..],o[..],AT_T0+3*AT_HOUR,AU_OK); // Under non-conserving 1h step, slots 2..3 are due!
+  #assert r.code==AU_SKIPPED && r.skipped==1 && k[0].first_slot==2 && k[0].last_slot==3 && k[0].reason==AUR_CUTOFF && s[0].next_slot==4;
+  // Top-up resume checks auto_resume_allowed, budget_above_floor, authority, and active == 0, then resumes active without replaying 2..3!
+  #assert auto_control_v2(s[..],AU_TOPUP_RESUME,s[0].revision,AU_OK,false,true)==AU_BLOCKED;
+  #assert auto_control_v2(s[..],AU_TOPUP_RESUME,s[0].revision,AU_OK,true,false)==AU_BLOCKED;
+  #assert auto_control_v2(s[..],AU_TOPUP_RESUME,s[0].revision,2,true,true)==AU_BLOCKED;
+  s[0].active=1;
+  #assert auto_control_v2(s[..],AU_TOPUP_RESUME,s[0].revision,AU_OK,true,true)==AU_BUSY;
+  s[0].active=0;
+  #assert auto_control_v2(s[..],AU_TOPUP_RESUME,s[0].revision,AU_OK,true,true)==AU_OK && s[0].status==AUS_ACTIVE;
+  #assert auto_tick_v2(p,s[..],k[..],o[..],AT_T0+3*AT_HOUR+10,AU_OK).code==AU_IDLE;
+  r=auto_tick_v2(p,s[..],k[..],o[..],AT_T0+4*AT_HOUR,AU_OK);
+  #assert r.code==AU_OK && r.ordinal==3 && o[2].slot==4 && s[0].occurrences==3;
+  // Remaining edges on v2 controls, overflow, once/source, busy/paused/occupied/missed/exhausted/expired/limit.
+  #assert auto_control_v2(s[..],AU_CONSERVE_DOUBLE,s[0].revision,AU_OK,true,true)==AU_OK;
+  #assert auto_control_v2(s[..],AU_PAUSE,s[0].revision-1,AU_OK,true,true)==AU_CONFLICT;
+  rev_before:=s[0].revision;
+  #assert auto_control_v2(s[..],AU_PAUSE,rev_before,AU_OK,true,true)==AU_OK && s[0].status==AUS_PAUSED && s[0].revision==rev_before+1;
+  #assert auto_control_v2(s[..],AU_PAUSE,s[0].revision,AU_OK,true,true)==AU_CLOSED;
+  #assert auto_control_v2(s[..],AU_CUTOFF_PAUSE,s[0].revision,AU_OK,true,true)==AU_CLOSED;
+  #assert auto_control_v2(s[..],AU_TOPUP_RESUME,s[0].revision,AU_OK,true,true)==AU_CLOSED;
+  #assert auto_control_v2(s[..],AU_RESUME,s[0].revision,AU_OK,true,true)==AU_BUSY;
+  #assert auto_settle(p,s[..],o[..],3)==AU_OK;
+  #assert auto_control_v2(s[..],AU_RESUME,s[0].revision,AU_OK,true,true)==AU_OK && s[0].status==AUS_ACTIVE;
+  #assert auto_control_v2(s[..],AU_CUTOFF_PAUSE,s[0].revision,AU_OK,true,true)==AU_OK && s[0].status==AUS_PAUSED_CUTOFF;
+  #assert auto_control_v2(s[..],AU_CANCEL,s[0].revision,AU_OK,true,true)==AU_OK && s[0].status==AUS_CANCELLED;
+  #assert auto_control_v2(s[..],99,s[0].revision,AU_OK,true,true)==AU_MALFORMED;
+  #assert auto_control_v2(s[..],99,s[0].revision-1,AU_OK,true,true)==AU_CONFLICT;
+  // Overflow & malformed edges on auto_plan_v2 / auto_due_v2 / auto_tick_v2.
+  big:=p;big.first_at=0;big.every=AU_MAX_SAFE/2;
+  #assert auto_plan_v2(big,true).every==(AU_MAX_SAFE/2)*2 && auto_plan_v2(big,false).every==AU_MAX_SAFE/2;
+  big.every=AU_MAX_SAFE/2+1;
+  #assert auto_plan_v2(big,true).every==-1 && auto_due_v2(big,0,true)==-1;
+  ts:[1]AutoState;ts[0].status=AUS_CONSERVING_85;
+  #assert auto_tick_v2(big,ts[..],k[..],o[..],0,AU_OK).code==AU_MALFORMED && ts[0].status==AUS_CONSERVING_85;
+  ts2:[1]AutoState;ts2[0].status=AUS_CONSERVING_85;
+  #assert auto_tick_v2(p,ts2[..],k[..],o[..],p.expires_at,AU_OK).code==AU_EXPIRED && ts2[0].status==AUS_EXPIRED;
+  ts3:[1]AutoState;ts3[0].status=AUS_PAUSED_CUTOFF;
+  #assert auto_tick_v2(p,ts3[..],k[..],o[..],p.expires_at,AU_OK).code==AU_EXPIRED && ts3[0].status==AUS_EXPIRED && k[0].reason==AUR_EXPIRED;
+  ts4:[1]AutoState;ts4[0].status=AUS_PAUSED_CUTOFF;
+  #assert auto_tick_v2(p,ts4[..],k[..],o[..],AT_T0-1,AU_OK).code==AU_IDLE && ts4[0].status==AUS_PAUSED_CUTOFF;
+  big2:=p;big2.first_at=10;big2.every=AU_MAX_SAFE/2;
+  #assert auto_due_v2(big2,0,true)==10 && auto_due_v2(big2,1,true)==-1;
+  neg_f:=p;neg_f.first_at=-1;#assert auto_due_v2(neg_f,0,false)==-1;
+  zero_e:=p;zero_e.every=0;#assert auto_due_v2(zero_e,0,false)==-1;
+  once:=at_once();#assert auto_due_v2(once,0,true)==AT_T0+600 && auto_due_v2(once,1,true)==-1 && auto_slot_at_v2(once,AT_T0+900,true)==0;
+  u:[1]AutoState;
+  #assert auto_tick_v2(once,u[..],k[..],o[..],AT_T0+599,AU_OK).code==AU_IDLE;
+  #assert auto_tick_v2(once,u[..],k[..],o[..],AT_T0+600,AU_OK).code==AU_OK;
+  #assert auto_tick_v2(at_source(),u[..],k[..],o[..],AT_T0,AU_OK).code==AU_MALFORMED;
+  bad_p:=p;bad_p.max_occurrences=0;#assert auto_tick_v2(bad_p,u[..],k[..],o[..],AT_T0,AU_OK).code==AU_MALFORMED;
+  // Closed, paused, occupied, busy, authority-blocked, missed, exhausted, expired, and room limits in auto_tick_v2.
+  w:[1]AutoState;w[0].status=AUS_BLOCKED;#assert auto_tick_v2(p,w[..],k[..],o[..],AT_T0,AU_OK).code==AU_CLOSED;
+  w[0]=AutoState.{status=AUS_PAUSED};
+  #assert auto_tick_v2(p,w[..],k[0..<0],o[..],AT_T0,AU_OK).code==AU_LIMIT;
+  #assert auto_tick_v2(p,w[..],k[..],o[..],AT_T0,AU_OK).code==AU_SKIPPED && k[0].reason==AUR_PAUSED;
+  w[0]=AutoState.{active=1};
+  #assert auto_tick_v2(p,w[..],k[..],o[..],AT_T0,AU_OK).code==AU_SKIPPED && k[0].reason==AUR_OCCUPIED;
+  lat:=at_interval(AU_LATEST);w[0]=AutoState.{active=2};
+  #assert auto_tick_v2(lat,w[..],k[..],o[..],AT_T0,AU_OK).code==AU_BUSY;
+  w[0]=AutoState.{};
+  #assert auto_tick_v2(p,w[..],k[..],o[..],AT_T0,5).code==AU_BLOCKED && w[0].status==AUS_BLOCKED;
+  p_max1:=p;p_max1.max_occurrences=1;w[0]=AutoState.{occurrences=1};
+  #assert auto_tick_v2(p_max1,w[..],k[0..<0],o[..],AT_T0,AU_OK).code==AU_LIMIT;
+  #assert auto_tick_v2(p_max1,w[..],k[..],o[..],AT_T0,AU_OK).code==AU_EXHAUSTED && k[0].reason==AUR_BOUND;
+  w[0]=AutoState.{};
+  #assert auto_tick_v2(p,w[..],k[0..<0],o[..],AT_T0+2*AT_HOUR,AU_OK).code==AU_LIMIT;
+  #assert auto_tick_v2(p,w[..],k[..],o[0..<0],AT_T0,AU_OK).code==AU_LIMIT;
+  r=auto_tick_v2(p,w[..],k[..],o[..],AT_T0+2*AT_HOUR,AU_OK);
+  #assert r.code==AU_OK && r.skipped==1 && k[0].first_slot==0 && k[0].last_slot==1 && k[0].reason==AUR_MISSED && o[0].slot==2;
+  w[0]=AutoState.{};
+  #assert auto_tick_v2(p,w[..],k[0..<0],o[..],p.expires_at,AU_OK).code==AU_LIMIT;
+  r=auto_tick_v2(p,w[..],k[..],o[..],p.expires_at,AU_OK);
+  #assert r.code==AU_EXPIRED && r.skipped==1 && k[0].reason==AUR_EXPIRED && w[0].status==AUS_EXPIRED;
+  w[0]=AutoState.{next_slot=24};
+  r=auto_tick_v2(p,w[..],k[0..<0],o[..],p.expires_at,AU_OK);
+  #assert r.code==AU_EXPIRED && r.skipped==0;
 }

@@ -1,0 +1,514 @@
+// NIP-SOV multi-unit treasury policy (usd_micros | msat), 4-tripwire spend
+// conservation, pre-dispatch holds, SPRT partial-run settlement, once-only
+// payout replenishment, and reactive top-up resume (NIP-SOV "Treasury,
+// earnings, and purchases" and "Treasury profile schemas").
+//
+//   coax/bin/coax test coax/lib/nostr/sov/treasury.coax --library
+//   coax/bin/coax mutate coax/lib/nostr/sov/treasury.coax --root-only --library
+#load "../../../tests/nostr/sov_fixtures.coax";
+#authority;
+
+ST_OK                    :: cast(u32)0;
+ST_MALFORMED             :: cast(u32)1;
+ST_CANNOT_ENFORCE        :: cast(u32)2;
+ST_EXPIRED               :: cast(u32)3;
+ST_NOT_ADMITTED          :: cast(u32)4;
+ST_LIMIT_EXCEEDED        :: cast(u32)5;
+ST_CUTOFF_CREDIT         :: cast(u32)6;
+ST_CUTOFF_RESERVE_FLOOR  :: cast(u32)7;
+ST_CUTOFF_ALLOWANCE_CAP  :: cast(u32)8;
+ST_CUTOFF_FAILURE_STREAK :: cast(u32)9;
+ST_DUPLICATE             :: cast(u32)10;
+
+ST_CUT_OK             :: 0;
+ST_CUT_SOFT_70_WARN   :: 1;
+ST_CUT_SOFT_85_CONSV  :: 2;
+ST_CUT_CREDIT         :: 3;
+ST_CUT_RESERVE_FLOOR  :: 4;
+ST_CUT_ALLOWANCE_CAP  :: 5;
+ST_CUT_FAILURE_STREAK :: 6;
+
+ST_UNIT_USD_MICROS :: 1;
+ST_UNIT_MSAT       :: 2;
+
+ST_PROF_CLOUD_USD   :: 1;
+ST_PROF_EARN_OFFSET :: 2;
+ST_PROF_X402_LN     :: 3;
+ST_PROF_MKT_LAB_LN  :: 4;
+
+ST_NET_CLOUD   :: 1;
+ST_NET_MAINNET :: 2;
+ST_NET_TESTNET :: 3;
+ST_NET_REGTEST :: 4;
+
+ST_INCOME_NONE      :: 0;
+ST_INCOME_REPLENISH :: 1;
+
+ST_STATUS_COMPLETED :: 1;
+ST_STATUS_REFUSED   :: 2;
+ST_STATUS_UNKNOWN   :: 3;
+
+ST_MAX_SAFE :: 9007199254740991;
+
+SovSpenderCap :: struct {
+  principal: string;
+  cap_microunits: int;
+  spent_microunits: int;
+}
+
+SovTreasuryPolicy :: struct {
+  agent: string;
+  profile: int;
+  network: int;
+  unit: int;
+  per_operation_microunits: int;
+  fee_ceiling_microunits: int;
+  allowance_microunits: int;
+  period_seconds: int;
+  reserve_floor_microunits: int;
+  warn_at_bps: int;
+  conserve_at_bps: int;
+  max_consecutive_failures: int;
+  auto_resume_on_topup: bool;
+  income_mode: int;
+  income_max_microunits: int;
+  spenders: []SovSpenderCap;
+  starts_at: int;
+  expires_at: int;
+}
+
+SovTreasuryState :: struct {
+  replenished_microunits: int;
+  settled_microunits: int;
+  held_microunits: int;
+  unknown_microunits: int;
+  consecutive_failures: int;
+  paused_cutoff: bool;
+}
+
+SovSettleOutcome :: struct {
+  code: u32;
+  released_microunits: int;
+}
+
+st_hex64 :: (s: string) -> bool #effects(all) {
+  if s.count != 64 { return false; }
+  for c: s {
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false; }
+  }
+  return true;
+}
+
+st_str_in :: (s: string, xs: []string) -> bool #effects(all) {
+  for x: xs { if x == s { return true; } }
+  return false;
+}
+
+sov_treasury_policy_ok :: (p: SovTreasuryPolicy) -> bool #effects(all) {
+  if !st_hex64(p.agent) { return false; }
+  is_usd_prof := p.profile == ST_PROF_CLOUD_USD || p.profile == ST_PROF_EARN_OFFSET;
+  is_ln_prof := p.profile == ST_PROF_X402_LN || p.profile == ST_PROF_MKT_LAB_LN;
+  if !is_usd_prof && !is_ln_prof { return false; }
+  if is_usd_prof && (p.unit != ST_UNIT_USD_MICROS || p.network != ST_NET_CLOUD) { return false; }
+  if is_ln_prof && (p.unit != ST_UNIT_MSAT || (p.network != ST_NET_MAINNET && p.network != ST_NET_TESTNET)) { return false; }
+  if p.per_operation_microunits < 1 || p.per_operation_microunits > ST_MAX_SAFE { return false; }
+  if p.fee_ceiling_microunits < 0 || p.fee_ceiling_microunits > ST_MAX_SAFE { return false; }
+  if p.allowance_microunits < 0 || p.allowance_microunits > ST_MAX_SAFE { return false; }
+  if p.period_seconds < 1 || p.reserve_floor_microunits < 0 || p.reserve_floor_microunits > ST_MAX_SAFE { return false; }
+  if p.warn_at_bps < 1 || p.warn_at_bps >= p.conserve_at_bps || p.conserve_at_bps > 10000 { return false; }
+  if p.max_consecutive_failures < 1 || p.max_consecutive_failures > 32 { return false; }
+  if p.income_mode != ST_INCOME_NONE && p.income_mode != ST_INCOME_REPLENISH { return false; }
+  if p.income_max_microunits < 0 || p.income_max_microunits > ST_MAX_SAFE { return false; }
+  if p.spenders.count < 1 || p.spenders.count > 32 { return false; }
+  if p.starts_at < 0 || p.starts_at >= p.expires_at { return false; }
+  for i: 0..<p.spenders.count {
+    sp := p.spenders[i];
+    if !st_hex64(sp.principal) || sp.cap_microunits < 0 || sp.spent_microunits < 0 { return false; }
+    for j: 0..<i { if p.spenders[j].principal == sp.principal { return false; } }
+  }
+  return true;
+}
+
+st_bps_ceil :: (effective: int, bps: int) -> int #effects(all) {
+  q := effective / 10000;
+  r := effective % 10000;
+  return q * bps + (r * bps + 9999) / 10000;
+}
+
+sov_treasury_cutoff :: (p: SovTreasuryPolicy, s: SovTreasuryState, balance_microunits: int) -> int #effects(all) {
+  if balance_microunits <= 0 { return ST_CUT_CREDIT; }
+  if balance_microunits <= p.reserve_floor_microunits { return ST_CUT_RESERVE_FLOOR; }
+  effective := p.allowance_microunits + s.replenished_microunits;
+  committed := s.settled_microunits + s.held_microunits + s.unknown_microunits;
+  if committed >= effective { return ST_CUT_ALLOWANCE_CAP; }
+  if s.consecutive_failures >= p.max_consecutive_failures { return ST_CUT_FAILURE_STREAK; }
+  if committed >= st_bps_ceil(effective, p.conserve_at_bps) { return ST_CUT_SOFT_85_CONSV; }
+  if committed >= st_bps_ceil(effective, p.warn_at_bps) { return ST_CUT_SOFT_70_WARN; }
+  return ST_CUT_OK;
+}
+
+sov_treasury_reserve :: (
+  p: SovTreasuryPolicy,
+  s: []SovTreasuryState,
+  spender: string,
+  amount_microunits: int,
+  fee_microunits: int,
+  balance_microunits: int,
+  now: int
+) -> u32 #effects(all) {
+  if !sov_treasury_policy_ok(p) { return ST_CANNOT_ENFORCE; }
+  if amount_microunits < 1 || fee_microunits < 0 || amount_microunits > ST_MAX_SAFE - fee_microunits {
+    return ST_MALFORMED;
+  }
+  if now < p.starts_at || now >= p.expires_at { return ST_EXPIRED; }
+  cut := sov_treasury_cutoff(p, s[0], balance_microunits);
+  if cut == ST_CUT_CREDIT { s[0].paused_cutoff = true; return ST_CUTOFF_CREDIT; }
+  if cut == ST_CUT_RESERVE_FLOOR { s[0].paused_cutoff = true; return ST_CUTOFF_RESERVE_FLOOR; }
+  if cut == ST_CUT_ALLOWANCE_CAP { s[0].paused_cutoff = true; return ST_CUTOFF_ALLOWANCE_CAP; }
+  if cut == ST_CUT_FAILURE_STREAK { s[0].paused_cutoff = true; return ST_CUTOFF_FAILURE_STREAK; }
+  if fee_microunits > p.fee_ceiling_microunits { return ST_LIMIT_EXCEEDED; }
+  hold := amount_microunits + fee_microunits;
+  if hold > p.per_operation_microunits { return ST_LIMIT_EXCEEDED; }
+  found := -1;
+  for i: 0..<p.spenders.count {
+    if p.spenders[i].principal == spender { found = i; }
+  }
+  if found < 0 { return ST_NOT_ADMITTED; }
+  if p.spenders[found].spent_microunits + hold > p.spenders[found].cap_microunits {
+    return ST_LIMIT_EXCEEDED;
+  }
+  effective := p.allowance_microunits + s[0].replenished_microunits;
+  committed := s[0].settled_microunits + s[0].held_microunits + s[0].unknown_microunits;
+  if committed + hold > effective { return ST_LIMIT_EXCEEDED; }
+  if balance_microunits - hold < p.reserve_floor_microunits { return ST_CUTOFF_RESERVE_FLOOR; }
+  s[0].held_microunits += hold;
+  return ST_OK;
+}
+
+sov_treasury_settle :: (
+  s: []SovTreasuryState,
+  held_for_op: int,
+  status: int,
+  settled_amount: int,
+  settled_fee: int,
+  has_payment_and_credit_evidence: bool
+) -> SovSettleOutcome #effects(all) {
+  out: SovSettleOutcome;
+  out.code = ST_MALFORMED;
+  if held_for_op < 1 || s[0].held_microunits < held_for_op { return out; }
+  if status == ST_STATUS_COMPLETED {
+    if !has_payment_and_credit_evidence || settled_amount < 0 || settled_fee < 0 { return out; }
+    total := settled_amount + settled_fee;
+    if total > held_for_op { out.code = ST_LIMIT_EXCEEDED; return out; }
+    s[0].held_microunits -= held_for_op;
+    s[0].settled_microunits += total;
+    s[0].consecutive_failures = 0;
+    out.code = ST_OK;
+    out.released_microunits = held_for_op - total;
+    return out;
+  }
+  if status == ST_STATUS_REFUSED {
+    s[0].held_microunits -= held_for_op;
+    s[0].consecutive_failures += 1;
+    out.code = ST_OK;
+    out.released_microunits = held_for_op;
+    return out;
+  }
+  if status == ST_STATUS_UNKNOWN {
+    s[0].held_microunits -= held_for_op;
+    s[0].unknown_microunits += held_for_op;
+    s[0].consecutive_failures += 1;
+    out.code = ST_OK;
+    return out;
+  }
+  return out;
+}
+
+// Period rollover resets settled and replenished counters for the new period,
+// while strictly retaining held and unknown liabilities from earlier periods.
+sov_treasury_rollover :: (s: []SovTreasuryState) #effects(all) {
+  s[0].replenished_microunits = 0;
+  s[0].settled_microunits = 0;
+}
+
+sov_treasury_replenish :: (
+  p: SovTreasuryPolicy,
+  s: []SovTreasuryState,
+  payout_id: string,
+  seen_payouts: []string,
+  amount_microunits: int,
+  payout_sent_and_received: bool
+) -> u32 #effects(all) {
+  if !sov_treasury_policy_ok(p) { return ST_CANNOT_ENFORCE; }
+  if payout_id == "" || amount_microunits < 1 { return ST_MALFORMED; }
+  if st_str_in(payout_id, seen_payouts) { return ST_DUPLICATE; }
+  if !payout_sent_and_received || p.income_mode != ST_INCOME_REPLENISH { return ST_NOT_ADMITTED; }
+  room := p.income_max_microunits - s[0].replenished_microunits;
+  if room <= 0 { return ST_LIMIT_EXCEEDED; }
+  added := ifx amount_microunits <= room then amount_microunits else room; // mutant: equivalent (when amount_microunits == room, both branches evaluate to room)
+  s[0].replenished_microunits += added;
+  return ST_OK;
+}
+
+sov_treasury_topup_resume :: (
+  p: SovTreasuryPolicy,
+  s: []SovTreasuryState,
+  balance_microunits: int,
+  now: int
+) -> u32 #effects(all) {
+  if !sov_treasury_policy_ok(p) { return ST_CANNOT_ENFORCE; }
+  if !s[0].paused_cutoff || !p.auto_resume_on_topup { return ST_NOT_ADMITTED; }
+  if now < p.starts_at || now >= p.expires_at { return ST_EXPIRED; }
+  cut := sov_treasury_cutoff(p, s[0], balance_microunits);
+  if cut == ST_CUT_CREDIT { return ST_CUTOFF_CREDIT; }
+  if cut == ST_CUT_RESERVE_FLOOR { return ST_CUTOFF_RESERVE_FLOOR; }
+  if cut == ST_CUT_ALLOWANCE_CAP { return ST_CUTOFF_ALLOWANCE_CAP; }
+  if cut == ST_CUT_FAILURE_STREAK { return ST_CUTOFF_FAILURE_STREAK; }
+  s[0].paused_cutoff = false;
+  return ST_OK;
+}
+
+// ---- checks
+
+#test "treasury codes and cutoff tiers are distinct" {
+  #assert ST_OK == 0 && ST_MALFORMED == 1 && ST_CANNOT_ENFORCE == 2 && ST_EXPIRED == 3 && ST_NOT_ADMITTED == 4;
+  #assert ST_LIMIT_EXCEEDED == 5 && ST_CUTOFF_CREDIT == 6 && ST_CUTOFF_RESERVE_FLOOR == 7;
+  #assert ST_CUTOFF_ALLOWANCE_CAP == 8 && ST_CUTOFF_FAILURE_STREAK == 9 && ST_DUPLICATE == 10;
+  #assert ST_CUT_OK == 0 && ST_CUT_SOFT_70_WARN == 1 && ST_CUT_SOFT_85_CONSV == 2;
+  #assert ST_CUT_CREDIT == 3 && ST_CUT_RESERVE_FLOOR == 4 && ST_CUT_ALLOWANCE_CAP == 5 && ST_CUT_FAILURE_STREAK == 6;
+}
+
+#test "multi-unit policy validates usd_micros cloud vs msat lightning and rejects regtest or unit mismatch" {
+  sp := [2]SovSpenderCap.[
+    SovSpenderCap.{principal=SV_P2_PR, cap_microunits=15_000_000, spent_microunits=0},
+    SovSpenderCap.{principal=SV_P3_JD, cap_microunits=15_000_000, spent_microunits=0}
+  ];
+  usd := SovTreasuryPolicy.{
+    agent=SV_AGENT, profile=ST_PROF_CLOUD_USD, network=ST_NET_CLOUD, unit=ST_UNIT_USD_MICROS,
+    per_operation_microunits=5_000_000, fee_ceiling_microunits=200_000, allowance_microunits=20_000_000,
+    period_seconds=2592000, reserve_floor_microunits=5_000_000, warn_at_bps=7000, conserve_at_bps=8500,
+    max_consecutive_failures=3, auto_resume_on_topup=true, income_mode=ST_INCOME_REPLENISH,
+    income_max_microunits=10_000_000, spenders=sp[..], starts_at=SV_T0, expires_at=SV_T0+86400
+  };
+  #assert sov_treasury_policy_ok(usd);
+  earn := usd; earn.profile = ST_PROF_EARN_OFFSET;
+  #assert sov_treasury_policy_ok(earn);
+  ln := usd; ln.profile = ST_PROF_X402_LN; ln.network = ST_NET_MAINNET; ln.unit = ST_UNIT_MSAT;
+  #assert sov_treasury_policy_ok(ln);
+  ln.profile = ST_PROF_MKT_LAB_LN; ln.network = ST_NET_TESTNET;
+  #assert sov_treasury_policy_ok(ln);
+  // Regtest and mismatched unit/network/profile combinations refuse.
+  bad := ln; bad.network = ST_NET_REGTEST; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.unit = ST_UNIT_MSAT; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.network = ST_NET_MAINNET; #assert !sov_treasury_policy_ok(bad);
+  bad = ln; bad.unit = ST_UNIT_USD_MICROS; #assert !sov_treasury_policy_ok(bad);
+  bad = ln; bad.network = ST_NET_CLOUD; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.profile = 0; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.profile = 5; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.unit = 0; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.agent = "x"; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179g"; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179A"; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179/"; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179:"; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.agent = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179`"; #assert !sov_treasury_policy_ok(bad);
+  // Exact min and max edge values on valid policies.
+  sp_min := [1]SovSpenderCap.[SovSpenderCap.{principal=SV_P2_PR, cap_microunits=0, spent_microunits=0}];
+  edge_min := usd;
+  edge_min.per_operation_microunits = 1; edge_min.fee_ceiling_microunits = 0; edge_min.allowance_microunits = 0;
+  edge_min.period_seconds = 1; edge_min.reserve_floor_microunits = 0; edge_min.warn_at_bps = 1; edge_min.conserve_at_bps = 2;
+  edge_min.max_consecutive_failures = 1; edge_min.income_max_microunits = 0; edge_min.spenders = sp_min[..];
+  edge_min.starts_at = 0; edge_min.expires_at = 1;
+  #assert sov_treasury_policy_ok(edge_min);
+  hex_digits := "0123456789abcdef";
+  sp33: [33]SovSpenderCap; sp_buf: [2112]u8;
+  for i: 0..<33 {
+    base := i * 64;
+    for k: 0..<62 { sp_buf[base + k] = 'c'; }
+    sp_buf[base + 62] = hex_digits[(i / 16) % 16];
+    sp_buf[base + 63] = hex_digits[i % 16];
+    sp33[i] = SovSpenderCap.{principal=cast(string) sp_buf[base..<base + 64], cap_microunits=ST_MAX_SAFE, spent_microunits=0};
+  }
+  edge_max := usd;
+  edge_max.per_operation_microunits = ST_MAX_SAFE; edge_max.fee_ceiling_microunits = ST_MAX_SAFE;
+  edge_max.allowance_microunits = ST_MAX_SAFE; edge_max.reserve_floor_microunits = ST_MAX_SAFE;
+  edge_max.conserve_at_bps = 10000; edge_max.max_consecutive_failures = 32;
+  edge_max.income_max_microunits = ST_MAX_SAFE; edge_max.spenders = sp33[0..<32];
+  #assert sov_treasury_policy_ok(edge_max);
+  bad = usd; bad.spenders = sp33[..]; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.per_operation_microunits = 0; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.per_operation_microunits = ST_MAX_SAFE + 1; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.fee_ceiling_microunits = -1; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.fee_ceiling_microunits = ST_MAX_SAFE + 1; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.allowance_microunits = -1; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.allowance_microunits = ST_MAX_SAFE + 1; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.period_seconds = 0; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.reserve_floor_microunits = -1; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.reserve_floor_microunits = ST_MAX_SAFE + 1; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.warn_at_bps = 0; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.warn_at_bps = 8500; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.conserve_at_bps = 10001; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.max_consecutive_failures = 0; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.max_consecutive_failures = 33; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.income_mode = 2; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.income_max_microunits = -1; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.income_max_microunits = ST_MAX_SAFE + 1; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.spenders = sp[0..<0]; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.starts_at = -1; #assert !sov_treasury_policy_ok(bad);
+  bad = usd; bad.starts_at = bad.expires_at; #assert !sov_treasury_policy_ok(bad);
+  dup_s := [2]SovSpenderCap.[sp[0], sp[0]];
+  bad = usd; bad.spenders = dup_s[..]; #assert !sov_treasury_policy_ok(bad);
+  bad_s := [1]SovSpenderCap.[SovSpenderCap.{principal="x", cap_microunits=1, spent_microunits=0}];
+  bad = usd; bad.spenders = bad_s[..]; #assert !sov_treasury_policy_ok(bad);
+  bad_s[0] = SovSpenderCap.{principal=SV_P2_PR, cap_microunits=-1, spent_microunits=0};
+  bad = usd; bad.spenders = bad_s[..]; #assert !sov_treasury_policy_ok(bad);
+  bad_s[0] = SovSpenderCap.{principal=SV_P2_PR, cap_microunits=1, spent_microunits=-1};
+  bad = usd; bad.spenders = bad_s[..]; #assert !sov_treasury_policy_ok(bad);
+  many_s: [33]SovSpenderCap;
+  for i: 0..<33 { many_s[i] = sp[0]; }
+  bad = usd; bad.spenders = many_s[..]; #assert !sov_treasury_policy_ok(bad);
+}
+
+#test "4-tripwire cutoffs, pre-dispatch holds, SPRT partial settlement, rollover unknowns, and top-up auto-resume" {
+  sp := [2]SovSpenderCap.[
+    SovSpenderCap.{principal=SV_P2_PR, cap_microunits=8_000_000, spent_microunits=6_000_000},
+    SovSpenderCap.{principal=SV_P3_JD, cap_microunits=15_000_000, spent_microunits=0}
+  ];
+  p := SovTreasuryPolicy.{
+    agent=SV_AGENT, profile=ST_PROF_CLOUD_USD, network=ST_NET_CLOUD, unit=ST_UNIT_USD_MICROS,
+    per_operation_microunits=5_000_000, fee_ceiling_microunits=200_000, allowance_microunits=10_000_000,
+    period_seconds=2592000, reserve_floor_microunits=5_000_000, warn_at_bps=7000, conserve_at_bps=8500,
+    max_consecutive_failures=3, auto_resume_on_topup=true, income_mode=ST_INCOME_REPLENISH,
+    income_max_microunits=5_000_000, spenders=sp[..], starts_at=SV_T0, expires_at=SV_T0+86400
+  };
+  s: [1]SovTreasuryState;
+  // Soft 70% and 85% thresholds.
+  s[0].settled_microunits = 6_999_999;
+  #assert sov_treasury_cutoff(p, s[0], 25_000_000) == ST_CUT_OK;
+  s[0].settled_microunits = 7_000_000;
+  #assert sov_treasury_cutoff(p, s[0], 25_000_000) == ST_CUT_SOFT_70_WARN;
+  s[0].settled_microunits = 8_499_999;
+  #assert sov_treasury_cutoff(p, s[0], 25_000_000) == ST_CUT_SOFT_70_WARN;
+  s[0].settled_microunits = 8_500_000;
+  #assert sov_treasury_cutoff(p, s[0], 25_000_000) == ST_CUT_SOFT_85_CONSV;
+  // Exact rounding edges on st_bps_ceil (r * bps == 1 and r * bps == 10000).
+  #assert st_bps_ceil(1, 1) == 1 && st_bps_ceil(10000, 1) == 1 && st_bps_ceil(10001, 1) == 2;
+  p_tiny := p; p_tiny.allowance_microunits = 2; p_tiny.warn_at_bps = 1; p_tiny.conserve_at_bps = 5001;
+  s_tiny: SovTreasuryState;
+  #assert sov_treasury_cutoff(p_tiny, s_tiny, 25_000_000) == ST_CUT_OK;
+  s_tiny.settled_microunits = 1;
+  #assert sov_treasury_cutoff(p_tiny, s_tiny, 25_000_000) == ST_CUT_SOFT_70_WARN;
+  // Zero allowance edge.
+  p_zero := p; p_zero.allowance_microunits = 0; s_zero: SovTreasuryState;
+  #assert sov_treasury_cutoff(p_zero, s_zero, 25_000_000) == ST_CUT_ALLOWANCE_CAP;
+  // Pre-dispatch reservation checks spender cap, fee ceiling, op ceiling, parent allowance, and reserve floor.
+  s[0] = SovTreasuryState.{};
+  // P2 already spent 6M of 8M cap: 2.1M exceeds spender cap; 2.0M succeeds!
+  #assert sov_treasury_reserve(p, s[..], SV_P2_PR, 2_000_001, 0, 25_000_000, SV_T0) == ST_LIMIT_EXCEEDED;
+  #assert sov_treasury_reserve(p, s[..], SV_P2_PR, 1_900_000, 100_000, 25_000_000, SV_T0) == ST_OK;
+  #assert s[0].held_microunits == 2_000_000;
+  // SPRT early futility bailout settles only $0.85 (850_000) + $0.05 (50_000) = 900_000 and releases 1_100_000!
+  res := sov_treasury_settle(s[..], 2_000_000, ST_STATUS_COMPLETED, 850_000, 50_000, true);
+  #assert res.code == ST_OK && res.released_microunits == 1_100_000 && s[0].held_microunits == 0 && s[0].settled_microunits == 900_000;
+  // Unknown outcome moves hold into unknown_microunits, which survives period rollover!
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 3_000_000, 0, 25_000_000, SV_T0) == ST_OK;
+  res = sov_treasury_settle(s[..], 3_000_000, ST_STATUS_UNKNOWN, 0, 0, false);
+  #assert res.code == ST_OK && res.released_microunits == 0 && s[0].unknown_microunits == 3_000_000 && s[0].consecutive_failures == 1;
+  sov_treasury_rollover(s[..]);
+  #assert s[0].settled_microunits == 0 && s[0].unknown_microunits == 3_000_000;
+  // Because 3M unknown survives rollover, trying to reserve 7.1M against 10M allowance exceeds parent allowance!
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 4_900_000, 200_000, 25_000_000, SV_T0) == ST_LIMIT_EXCEEDED; // 5.1M > 5M per-op
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 5_000_000, 0, 25_000_000, SV_T0) == ST_OK;
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 2_000_001, 0, 25_000_000, SV_T0) == ST_LIMIT_EXCEEDED;
+  // Reserve floor protection: balance 6.5M minus 2M hold would breach $5.00 (5M) floor.
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 2_000_000, 0, 6_999_999, SV_T0) == ST_CUTOFF_RESERVE_FLOOR;
+  // Balance at or below $5.00 floor trips cutoff and sets paused_cutoff = true; top-up above floor auto-resumes!
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 100_000, 0, 5_000_000, SV_T0) == ST_CUTOFF_RESERVE_FLOOR && s[0].paused_cutoff;
+  #assert sov_treasury_topup_resume(p, s[..], 5_000_000, SV_T0) == ST_CUTOFF_RESERVE_FLOOR && s[0].paused_cutoff;
+  #assert sov_treasury_topup_resume(p, s[..], 12_000_000, SV_T0) == ST_OK && !s[0].paused_cutoff;
+  // Other hard cutoffs, settlement edges, and once-only income replenishment.
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 100_000, 0, 0, SV_T0) == ST_CUTOFF_CREDIT && s[0].paused_cutoff;
+  s[0].paused_cutoff = false; s[0].consecutive_failures = 3;
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 100_000, 0, 25_000_000, SV_T0) == ST_CUTOFF_FAILURE_STREAK && s[0].paused_cutoff;
+  s[0].consecutive_failures = 0; s[0].paused_cutoff = false; s[0].settled_microunits = 2_000_000; // 2M + 5M held + 3M unknown == 10M allowance
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 1, 0, 25_000_000, SV_T0) == ST_CUTOFF_ALLOWANCE_CAP && s[0].paused_cutoff;
+  // Verified payout replenishes allowance up to income_max_microunits once per payout_id!
+  seen_pay := [1]string.["pay-1"];
+  #assert sov_treasury_replenish(p, s[..], "pay-1", seen_pay[..], 4_000_000, true) == ST_DUPLICATE;
+  #assert sov_treasury_replenish(p, s[..], "pay-2", seen_pay[..], 4_000_000, false) == ST_NOT_ADMITTED;
+  #assert sov_treasury_replenish(p, s[..], "pay-2", seen_pay[..], 4_000_000, true) == ST_OK && s[0].replenished_microunits == 4_000_000;
+  #assert sov_treasury_replenish(p, s[..], "pay-3", seen_pay[..], 3_000_000, true) == ST_OK && s[0].replenished_microunits == 5_000_000;
+  #assert sov_treasury_replenish(p, s[..], "pay-4", seen_pay[..], 1, true) == ST_LIMIT_EXCEEDED;
+  // With +5M replenished, top-up resume now clears paused_cutoff!
+  #assert sov_treasury_topup_resume(p, s[..], 25_000_000, SV_T0) == ST_OK && !s[0].paused_cutoff;
+  // Refused settlement releases hold and increments consecutive_failures.
+  res = sov_treasury_settle(s[..], 5_000_000, ST_STATUS_REFUSED, 0, 0, false);
+  #assert res.code == ST_OK && res.released_microunits == 5_000_000 && s[0].held_microunits == 0 && s[0].consecutive_failures == 1;
+  // Remaining validation/edge cases.
+  #assert sov_treasury_reserve(p, s[..], SV_AUTH1, 100, 0, 25_000_000, SV_T0) == ST_NOT_ADMITTED;
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 100, 200_001, 25_000_000, SV_T0) == ST_LIMIT_EXCEEDED;
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 0, 0, 25_000_000, SV_T0) == ST_MALFORMED;
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 100, -1, 25_000_000, SV_T0) == ST_MALFORMED;
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, ST_MAX_SAFE, 1, 25_000_000, SV_T0) == ST_MALFORMED;
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 100, 0, 25_000_000, SV_T0-1) == ST_EXPIRED;
+  #assert sov_treasury_reserve(p, s[..], SV_P3_JD, 100, 0, 25_000_000, SV_T0+86400) == ST_EXPIRED;
+  p_bad := p; p_bad.network = ST_NET_REGTEST;
+  #assert sov_treasury_reserve(p_bad, s[..], SV_P3_JD, 100, 0, 25_000_000, SV_T0) == ST_CANNOT_ENFORCE;
+  #assert sov_treasury_replenish(p_bad, s[..], "p", seen_pay[0..<0], 100, true) == ST_CANNOT_ENFORCE;
+  #assert sov_treasury_replenish(p, s[..], "", seen_pay[0..<0], 100, true) == ST_MALFORMED;
+  #assert sov_treasury_replenish(p, s[..], "p", seen_pay[0..<0], 0, true) == ST_MALFORMED;
+  p_noinc := p; p_noinc.income_mode = ST_INCOME_NONE;
+  #assert sov_treasury_replenish(p_noinc, s[..], "p", seen_pay[0..<0], 100, true) == ST_NOT_ADMITTED;
+  #assert sov_treasury_topup_resume(p_bad, s[..], 25_000_000, SV_T0) == ST_CANNOT_ENFORCE;
+  #assert sov_treasury_topup_resume(p, s[..], 25_000_000, SV_T0) == ST_NOT_ADMITTED; // not paused_cutoff
+  s[0].paused_cutoff = true;
+  p_nores := p; p_nores.auto_resume_on_topup = false;
+  #assert sov_treasury_topup_resume(p_nores, s[..], 25_000_000, SV_T0) == ST_NOT_ADMITTED;
+  #assert sov_treasury_topup_resume(p, s[..], 25_000_000, SV_T0-1) == ST_EXPIRED;
+  #assert sov_treasury_topup_resume(p, s[..], 25_000_000, SV_T0+86400) == ST_EXPIRED;
+  p_nof := p; p_nof.reserve_floor_microunits = 0; s_clean: SovTreasuryState;
+  #assert sov_treasury_cutoff(p_nof, s_clean, 1) == ST_CUT_OK;
+  #assert sov_treasury_cutoff(p_nof, s_clean, 0) == ST_CUT_CREDIT;
+  p_f1 := p; p_f1.reserve_floor_microunits = 1;
+  #assert sov_treasury_cutoff(p_f1, s_clean, 1) == ST_CUT_RESERVE_FLOOR && sov_treasury_cutoff(p_f1, s_clean, 2) == ST_CUT_OK;
+  // Exact boundary tests for reserve, settle, rollover, replenish, and topup_resume.
+  st2: [1]SovTreasuryState;
+  st2[0].replenished_microunits = 2_000_000; st2[0].settled_microunits = 9_000_000;
+  // With 10M allowance + 2M replenished = 12M effective, reserving 3M succeeds (would fail if + became -)!
+  #assert sov_treasury_reserve(p, st2[..], SV_P3_JD, 2_800_000, 200_000, 8_000_000, SV_T0) == ST_OK; // balance 8M - 3M == 5M reserve_floor!
+  // Rollover resets BOTH replenished and settled to 0 while keeping held/unknown.
+  sov_treasury_rollover(st2[..]);
+  #assert st2[0].replenished_microunits == 0 && st2[0].settled_microunits == 0 && st2[0].held_microunits == 3_000_000;
+  // Completed settlement resets consecutive_failures to 0 and admits exact total == held_for_op as well as 0 settled/fee and held_for_op == 1.
+  st2[0].consecutive_failures = 2;
+  res_exact := sov_treasury_settle(st2[..], 3_000_000, ST_STATUS_COMPLETED, 3_000_000, 0, true);
+  #assert res_exact.code == ST_OK && res_exact.released_microunits == 0 && st2[0].consecutive_failures == 0;
+  st2[0].held_microunits = 1;
+  res_min := sov_treasury_settle(st2[..], 1, ST_STATUS_COMPLETED, 0, 0, true);
+  #assert res_min.code == ST_OK && res_min.released_microunits == 1;
+  // Max safe overflow edge on amount + fee.
+  sp_big := [1]SovSpenderCap.[SovSpenderCap.{principal=SV_P3_JD, cap_microunits=ST_MAX_SAFE, spent_microunits=0}];
+  p_big := p; p_big.per_operation_microunits = ST_MAX_SAFE; p_big.fee_ceiling_microunits = ST_MAX_SAFE;
+  p_big.allowance_microunits = ST_MAX_SAFE; p_big.reserve_floor_microunits = 0; p_big.spenders = sp_big[..];
+  st_big: [1]SovTreasuryState;
+  #assert sov_treasury_reserve(p_big, st_big[..], SV_P3_JD, ST_MAX_SAFE - 1, 1, ST_MAX_SAFE, SV_T0) == ST_OK;
+  // Replenish when room == 1 vs 0, and topup_resume distinct cutoff refusals.
+  st_rep: [1]SovTreasuryState; st_rep[0].replenished_microunits = 4_999_999;
+  #assert sov_treasury_replenish(p, st_rep[..], "pay-last", seen_pay[..], 1, true) == ST_OK && st_rep[0].replenished_microunits == 5_000_000;
+  #assert sov_treasury_replenish(p, st_rep[..], "pay-over", seen_pay[..], 1, true) == ST_LIMIT_EXCEEDED;
+  st_res: [1]SovTreasuryState; st_res[0].paused_cutoff = true;
+  #assert sov_treasury_topup_resume(p, st_res[..], 0, SV_T0) == ST_CUTOFF_CREDIT;
+  st_res[0].settled_microunits = 10_000_000;
+  #assert sov_treasury_topup_resume(p, st_res[..], 25_000_000, SV_T0) == ST_CUTOFF_ALLOWANCE_CAP;
+  st_res[0].settled_microunits = 0; st_res[0].consecutive_failures = 3;
+  #assert sov_treasury_topup_resume(p, st_res[..], 25_000_000, SV_T0) == ST_CUTOFF_FAILURE_STREAK;
+  // Settle malformed / limit edges.
+  s[0].held_microunits = 1000;
+  #assert sov_treasury_settle(s[..], 0, ST_STATUS_COMPLETED, 0, 0, true).code == ST_MALFORMED;
+  #assert sov_treasury_settle(s[..], 1001, ST_STATUS_COMPLETED, 0, 0, true).code == ST_MALFORMED;
+  #assert sov_treasury_settle(s[..], 1000, ST_STATUS_COMPLETED, 500, 0, false).code == ST_MALFORMED;
+  #assert sov_treasury_settle(s[..], 1000, ST_STATUS_COMPLETED, -1, 0, true).code == ST_MALFORMED;
+  #assert sov_treasury_settle(s[..], 1000, ST_STATUS_COMPLETED, 0, -1, true).code == ST_MALFORMED;
+  #assert sov_treasury_settle(s[..], 1000, ST_STATUS_COMPLETED, 800, 201, true).code == ST_LIMIT_EXCEEDED;
+  #assert sov_treasury_settle(s[..], 1000, 99, 0, 0, true).code == ST_MALFORMED;
+}

@@ -80,6 +80,110 @@ opt_trial :: (plan:OptPlan,phase:string,case_id:string)->u32 #effects(all) {
 }
 // book:end plan
 
+// ---- v2 RSI 4-way splits (Canary ⊂ Dev, Confirm, Vault), cross-family roles & DSE 6 invariants
+
+OP_CANARY            :: cast(u32)6;  // canary ID duplicated, empty when required, or outside search ∪ selection
+OP_SAME_FAMILY       :: cast(u32)7;  // judge/reviewer family matches student/proposer family
+OP_DSE_COMPILED_ID   :: cast(u32)8;
+OP_DSE_HOLDOUT       :: cast(u32)9;
+OP_DSE_TRAIN_REUSE   :: cast(u32)10;
+OP_DSE_OPTIMIZER     :: cast(u32)11;
+OP_DSE_DATASET_REV   :: cast(u32)12;
+OP_DSE_COST_EVIDENCE :: cast(u32)13;
+OP_DSE_LOSS_REGRESS  :: cast(u32)14;
+
+OP_OPT_REANCHOR   :: 1;
+OP_OPT_REFLECTION :: 2;
+OP_OPT_CODE_PATCH :: 3;
+OP_OPT_CLASSE     :: 4;
+OP_OPT_LORA       :: 5;
+
+OptPartitionV2 :: struct {development:[]string;held_out:[]string;vault:[]string;excluded:[]string;}
+OptPlanV2 :: struct {canary:[]string;search:[]string;selection:[]string;confirmation:[]string;vault:[]string;excluded:[]string;}
+
+opt_partition_v2 :: (p:OptPartitionV2,cases:[]string)->u32 #effects(all) {
+  arrays:=[4][]string.[p.development,p.held_out,p.vault,p.excluded];
+  for k:0..<4 {
+    code:=op_fresh(arrays[k],arrays[0..<k],cases);
+    if code!=OP_OK {return code;}
+  }
+  return OP_OK;
+}
+
+opt_plan_v2 :: (plan:OptPlanV2,p:OptPartitionV2,cases:[]string)->u32 #effects(all) {
+  code:=opt_partition_v2(p,cases);
+  if code!=OP_OK {return code;}
+  arrays:=[5][]string.[plan.search,plan.selection,plan.confirmation,plan.vault,plan.excluded];
+  total:=0;
+  for k:0..<5 {
+    code=op_fresh(arrays[k],arrays[0..<k],cases);
+    if code!=OP_OK {return code;}
+    total+=arrays[k].count;
+  }
+  if total!=cases.count {return OP_MISSING;}
+  if !op_subset(plan.search,p.development) || !op_subset(plan.selection,p.development) {return OP_PARTITION;}
+  if !op_subset(plan.confirmation,p.held_out) || !op_subset(plan.vault,p.vault) || !op_subset(plan.excluded,p.excluded) {
+    return OP_PARTITION;
+  }
+  for i:0..<plan.canary.count {
+    c:=plan.canary[i];
+    if op_in(c,plan.canary[0..<i]) {return OP_CANARY;}
+    if !op_in(c,plan.search) && !op_in(c,plan.selection) {return OP_CANARY;}
+  }
+  return OP_OK;
+}
+
+opt_trial_v2 :: (plan:OptPlanV2,phase:string,case_id:string)->u32 #effects(all) {
+  if phase=="canary" && op_in(case_id,plan.canary) {return OP_OK;}
+  if phase=="search" && op_in(case_id,plan.search) {return OP_OK;}
+  if phase=="selection" && op_in(case_id,plan.selection) {return OP_OK;}
+  if phase=="confirmation" && op_in(case_id,plan.confirmation) {return OP_OK;}
+  if phase=="vault" && op_in(case_id,plan.vault) {return OP_OK;}
+  return OP_PHASE;
+}
+
+opt_cross_family :: (
+  require_judge_distinct:bool,
+  student_family:string,
+  judge_family:string,
+  require_reviewer_distinct:bool,
+  proposer_family:string,
+  reviewer_family:string
+)->u32 #effects(all) {
+  if require_judge_distinct && (student_family=="" || judge_family=="" || student_family==judge_family) {
+    return OP_SAME_FAMILY;
+  }
+  if require_reviewer_distinct && (proposer_family=="" || reviewer_family=="" || proposer_family==reviewer_family) {
+    return OP_SAME_FAMILY;
+  }
+  return OP_OK;
+}
+
+opt_dse_admit :: (
+  compiled_id:string,
+  covers_full_artifact:bool,
+  has_sealed_holdout:bool,
+  train_split_sha256:string,
+  holdout_split_sha256:string,
+  holdout_reused_in_train:bool,
+  optimizer_kind:int,
+  dataset_rev:string,
+  has_cost_evidence:bool,
+  candidate_loss_micros:int,
+  champion_loss_micros:int
+)->u32 #effects(all) {
+  if compiled_id=="" || !covers_full_artifact {return OP_DSE_COMPILED_ID;}
+  if !has_sealed_holdout || train_split_sha256=="" || holdout_split_sha256=="" || train_split_sha256==holdout_split_sha256 {
+    return OP_DSE_HOLDOUT;
+  }
+  if holdout_reused_in_train {return OP_DSE_TRAIN_REUSE;}
+  if optimizer_kind<OP_OPT_REANCHOR || optimizer_kind>OP_OPT_LORA {return OP_DSE_OPTIMIZER;}
+  if dataset_rev=="" {return OP_DSE_DATASET_REV;}
+  if !has_cost_evidence {return OP_DSE_COST_EVIDENCE;}
+  if candidate_loss_micros>champion_loss_micros {return OP_DSE_LOSS_REGRESS;}
+  return OP_OK;
+}
+
 // ---- checks
 
 #test "the codes are distinct" {
@@ -146,4 +250,72 @@ opt_trial :: (plan:OptPlan,phase:string,case_id:string)->u32 #effects(all) {
   // The partition itself may leave a case out; the plan may not.
   #assert opt_partition(OptPartition.{development=dev[..],held_out=held[..],excluded=ex[0..<0]},cases[..])==OP_OK;
   #assert opt_plan(OptPlan.{search=s[..],selection=l[..],confirmation=held[..],excluded=ex[0..<0]},OptPartition.{development=dev[..],held_out=held[..],excluded=ex[0..<0]},cases[..])==OP_MISSING;
+}
+
+#test "v2 RSI partition, canary subset, vault holdout, cross-family roles, and DSE 6 invariants" {
+  #assert OP_CANARY==6 && OP_SAME_FAMILY==7 && OP_DSE_COMPILED_ID==8 && OP_DSE_HOLDOUT==9 && OP_DSE_TRAIN_REUSE==10;
+  #assert OP_DSE_OPTIMIZER==11 && OP_DSE_DATASET_REV==12 && OP_DSE_COST_EVIDENCE==13 && OP_DSE_LOSS_REGRESS==14;
+  cases:=[7]string.["c1","c2","c3","c4","c5","c6","c7"];
+  dev:=[3]string.["c1","c2","c3"];held:=[2]string.["c4","c5"];vault:=[1]string.["c6"];ex:=[1]string.["c7"];
+  p:=OptPartitionV2.{development=dev[..],held_out=held[..],vault=vault[..],excluded=ex[..]};
+  #assert opt_partition_v2(p,cases[..])==OP_OK;
+  dup_dev:=[3]string.["c1","c2","c1"];unk_dev:=[1]string.["c9"];dup_v:=[1]string.["c4"];
+  #assert opt_partition_v2(OptPartitionV2.{development=dup_dev[..],held_out=held[..],vault=vault[..],excluded=ex[..]},cases[..])==OP_DUPLICATE;
+  #assert opt_partition_v2(OptPartitionV2.{development=unk_dev[..],held_out=held[..],vault=vault[..],excluded=ex[..]},cases[..])==OP_UNKNOWN;
+  #assert opt_partition_v2(OptPartitionV2.{development=dev[..],held_out=held[..],vault=dup_v[..],excluded=ex[..]},cases[..])==OP_DUPLICATE;
+  can:=[2]string.["c1","c3"];s:=[2]string.["c1","c2"];l:=[1]string.["c3"];
+  pl:=OptPlanV2.{canary=can[..],search=s[..],selection=l[..],confirmation=held[..],vault=vault[..],excluded=ex[..]};
+  #assert opt_plan_v2(pl,p,cases[..])==OP_OK;
+  #assert opt_trial_v2(pl,"canary","c1")==OP_OK && opt_trial_v2(pl,"canary","c2")==OP_PHASE;
+  #assert opt_trial_v2(pl,"search","c2")==OP_OK && opt_trial_v2(pl,"search","c4")==OP_PHASE;
+  #assert opt_trial_v2(pl,"selection","c3")==OP_OK && opt_trial_v2(pl,"selection","c1")==OP_PHASE;
+  #assert opt_trial_v2(pl,"confirmation","c4")==OP_OK && opt_trial_v2(pl,"confirmation","c1")==OP_PHASE;
+  #assert opt_trial_v2(pl,"vault","c6")==OP_OK && opt_trial_v2(pl,"vault","c1")==OP_PHASE && opt_trial_v2(pl,"excluded","c7")==OP_PHASE;
+  // Canary duplicate or canary case from held_out/vault (including at index 0) refuses.
+  can_dup:=[2]string.["c1","c1"];
+  bad_pl:=pl;bad_pl.canary=can_dup[..];#assert opt_plan_v2(bad_pl,p,cases[..])==OP_CANARY;
+  can_leak0:=[1]string.["c4"];
+  bad_pl=pl;bad_pl.canary=can_leak0[..];#assert opt_plan_v2(bad_pl,p,cases[..])==OP_CANARY;
+  can_leak:=[2]string.["c1","c4"];
+  bad_pl=pl;bad_pl.canary=can_leak[..];#assert opt_plan_v2(bad_pl,p,cases[..])==OP_CANARY;
+  // Isolated subset violations against a partition that left c7 unassigned.
+  p0:=OptPartitionV2.{development=dev[..],held_out=held[..],vault=vault[..],excluded=ex[0..<0]};
+  s7:=[3]string.["c1","c2","c7"];l7:=[2]string.["c3","c7"];h7:=[3]string.["c4","c5","c7"];v7:=[2]string.["c6","c7"];
+  #assert opt_plan_v2(OptPlanV2.{canary=can[..],search=s7[..],selection=l[..],confirmation=held[..],vault=vault[..],excluded=ex[0..<0]},p0,cases[..])==OP_PARTITION;
+  #assert opt_plan_v2(OptPlanV2.{canary=can[..],search=s[..],selection=l7[..],confirmation=held[..],vault=vault[..],excluded=ex[0..<0]},p0,cases[..])==OP_PARTITION;
+  #assert opt_plan_v2(OptPlanV2.{canary=can[..],search=s[..],selection=l[..],confirmation=h7[..],vault=vault[..],excluded=ex[0..<0]},p0,cases[..])==OP_PARTITION;
+  #assert opt_plan_v2(OptPlanV2.{canary=can[..],search=s[..],selection=l[..],confirmation=held[..],vault=v7[..],excluded=ex[0..<0]},p0,cases[..])==OP_PARTITION;
+  #assert opt_plan_v2(pl,p0,cases[..])==OP_PARTITION;
+  // Swapping vault and excluded or missing a case refuses.
+  bad_pl=pl;bad_pl.vault=ex[..];bad_pl.excluded=vault[..];#assert opt_plan_v2(bad_pl,p,cases[..])==OP_PARTITION;
+  bad_pl=pl;bad_pl.confirmation=vault[..];bad_pl.vault=held[..];#assert opt_plan_v2(bad_pl,p,cases[..])==OP_PARTITION;
+  bad_pl=pl;bad_pl.search=held[..];bad_pl.confirmation=s[..];#assert opt_plan_v2(bad_pl,p,cases[..])==OP_PARTITION;
+  bad_pl=pl;bad_pl.selection=vault[..];bad_pl.vault=l[..];#assert opt_plan_v2(bad_pl,p,cases[..])==OP_PARTITION;
+  bad_pl=pl;bad_pl.excluded=ex[0..<0];#assert opt_plan_v2(bad_pl,p,cases[..])==OP_MISSING;
+  bad_pl=pl;bad_pl.search=can_dup[..];#assert opt_plan_v2(bad_pl,p,cases[..])==OP_DUPLICATE;
+  #assert opt_plan_v2(pl,OptPartitionV2.{development=dev[..],held_out=held[..],vault=dup_v[..],excluded=ex[..]},cases[..])==OP_DUPLICATE;
+  // Cross-family judge and reviewer checks.
+  #assert opt_cross_family(true,"qwen4","deepseek_v41",true,"deepseek_v41","qwen4")==OP_OK;
+  #assert opt_cross_family(false,"qwen4","qwen4",false,"","")==OP_OK;
+  #assert opt_cross_family(true,"qwen4","qwen4",false,"x","y")==OP_SAME_FAMILY;
+  #assert opt_cross_family(true,"","deepseek_v41",false,"x","y")==OP_SAME_FAMILY;
+  #assert opt_cross_family(true,"qwen4","",false,"x","y")==OP_SAME_FAMILY;
+  #assert opt_cross_family(false,"x","y",true,"qwen4","qwen4")==OP_SAME_FAMILY;
+  #assert opt_cross_family(false,"x","y",true,"","qwen4")==OP_SAME_FAMILY;
+  #assert opt_cross_family(false,"x","y",true,"qwen4","")==OP_SAME_FAMILY;
+  // DSE 6 honesty & acceptance invariants.
+  #assert opt_dse_admit("art-1",true,true,"sha-dev","sha-conf",false,OP_OPT_REANCHOR,"rev-1",true,100,100)==OP_OK;
+  #assert opt_dse_admit("art-1",true,true,"sha-dev","sha-conf",false,OP_OPT_LORA,"rev-1",true,90,100)==OP_OK;
+  #assert opt_dse_admit("",true,true,"sha-dev","sha-conf",false,OP_OPT_REANCHOR,"rev-1",true,100,100)==OP_DSE_COMPILED_ID;
+  #assert opt_dse_admit("art-1",false,true,"sha-dev","sha-conf",false,OP_OPT_REANCHOR,"rev-1",true,100,100)==OP_DSE_COMPILED_ID;
+  #assert opt_dse_admit("art-1",true,false,"sha-dev","sha-conf",false,OP_OPT_REANCHOR,"rev-1",true,100,100)==OP_DSE_HOLDOUT;
+  #assert opt_dse_admit("art-1",true,true,"","sha-conf",false,OP_OPT_REANCHOR,"rev-1",true,100,100)==OP_DSE_HOLDOUT;
+  #assert opt_dse_admit("art-1",true,true,"sha-dev","",false,OP_OPT_REANCHOR,"rev-1",true,100,100)==OP_DSE_HOLDOUT;
+  #assert opt_dse_admit("art-1",true,true,"same","same",false,OP_OPT_REANCHOR,"rev-1",true,100,100)==OP_DSE_HOLDOUT;
+  #assert opt_dse_admit("art-1",true,true,"sha-dev","sha-conf",true,OP_OPT_REANCHOR,"rev-1",true,100,100)==OP_DSE_TRAIN_REUSE;
+  #assert opt_dse_admit("art-1",true,true,"sha-dev","sha-conf",false,0,"rev-1",true,100,100)==OP_DSE_OPTIMIZER;
+  #assert opt_dse_admit("art-1",true,true,"sha-dev","sha-conf",false,6,"rev-1",true,100,100)==OP_DSE_OPTIMIZER;
+  #assert opt_dse_admit("art-1",true,true,"sha-dev","sha-conf",false,OP_OPT_REANCHOR,"",true,100,100)==OP_DSE_DATASET_REV;
+  #assert opt_dse_admit("art-1",true,true,"sha-dev","sha-conf",false,OP_OPT_REANCHOR,"rev-1",false,100,100)==OP_DSE_COST_EVIDENCE;
+  #assert opt_dse_admit("art-1",true,true,"sha-dev","sha-conf",false,OP_OPT_REANCHOR,"rev-1",true,101,100)==OP_DSE_LOSS_REGRESS;
 }
