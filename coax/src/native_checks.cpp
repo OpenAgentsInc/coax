@@ -107,6 +107,7 @@ struct NativeCheckFacts {
       case ExprKind::call:
         if (expr->builtin_print) hazard(1, expr->loc);
         if (expr->byte_intrinsic == ByteIntrinsic::bytes_overlap) hazard(1, expr->loc);
+        if (expr->byte_intrinsic == ByteIntrinsic::is_ok || expr->byte_intrinsic == ByteIntrinsic::is_err) hazard(8, expr->loc);
         if (expr->proc) {
           auto target = ids.find(expr->proc);
           call_edges.emplace(current, target == ids.end() ? -1 : target->second);
@@ -118,6 +119,10 @@ struct NativeCheckFacts {
       case ExprKind::cast:
         if (expr->type == &T_STRING && expr->lhs && expr->lhs->type && expr->lhs->type->kind == TypeKind::view)
           hazard(2, expr->loc);
+        expression(expr->lhs);
+        return;
+      case ExprKind::old_:
+        defaults(expr->type);
         expression(expr->lhs);
         return;
       case ExprKind::field: case ExprKind::unary:
@@ -183,6 +188,7 @@ struct NativeCheckFacts {
       seen_expressions.clear(); seen_defaults.clear();
       if (nc_borrowed_type(procedure->ret)) hazard(4, procedure->loc);
       if (!procedure->ret || procedure->ret->kind == TypeKind::invalid) hazard(8, procedure->loc);
+      for (const ContractClause &c : procedure->contracts) expression(c.expr);
       statement(procedure->body);
     }
     for (const CheckDecl *check : file->checks) {

@@ -74,10 +74,18 @@ CK_expr_inner :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
   if kind==CK_Tag.expr_int {t:=c.nodes[id].type;if t==0 {return 4;}return t;}
   if kind==CK_Tag.expr_float {t:=c.nodes[id].type;if t==0 {return 5;}return t;}
   if kind==CK_Tag.expr_bool {return 2;}if kind==CK_Tag.expr_string {return 3;}
-  if kind==CK_Tag.expr_enum || kind==CK_Tag.expr_ct {return c.nodes[id].type;}
+  if kind==CK_Tag.expr_enum || kind==CK_Tag.expr_ct || kind==CK_Tag.expr_old {return c.nodes[id].type;}
   if kind==CK_Tag.expr_binary {return CK_binary(c,id,want);}if kind==CK_Tag.expr_field {return CK_field(c,id);}
   if kind==CK_Tag.expr_call {t:=CK_call(c,id,want);CK_borrow_call(c,id);return t;}
-  if kind==CK_Tag.expr_ident {if c.nodes[id].name2.count==0 {local:=CK_local(c,c.nodes[id].name);if local>=0 {c.nodes[id].borrow_binding=c.locals[local].decl;return c.locals[local].type;}}}
+  if kind==CK_Tag.expr_ident {if c.nodes[id].name2.count==0 {
+    if c.state[0].contract_mode==2 && c.nodes[id].name=="result" {
+      if c.state[0].old_depth!=0 {CK_error(c,c.nodes[id].loc,"E0945","'result' cannot be referenced inside old(...)","old(...) captures entry state before returning");return CK_NONE;}
+      rt:=c.nodes[c.state[0].current].type;
+      if rt==1 {CK_error(c,c.nodes[id].loc,"E0945","'result' is unavailable in #ensures of a void procedure","remove 'result' or return a value");return CK_NONE;}
+      return rt;
+    }
+    local:=CK_local(c,c.nodes[id].name);if local>=0 {c.nodes[id].borrow_binding=c.locals[local].decl;return c.locals[local].type;}
+  }}
   e:=c.nodes[id];
   if e.kind==CK_Tag.expr_run {t:=CK_value(c,e.a,want);if t==1 {CK_error(c,e.loc,"E0341","#run must produce a value","");}return t;}
   if e.kind==CK_Tag.expr_ident {
@@ -87,6 +95,7 @@ CK_expr_inner :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
     if CK_lookup(c,CK_Tag.proc,id)!=0 {call:=e.name;if e.name2.count!=0 {call=CK_join3(c,e.name2,".",e.name);}CK_error(c,e.loc,"E0305","procedures are not values in coax0",CK_join3(c,"call it: ",call,"(); or, to pick a procedure at run time, pass an enum and branch on it"));return CK_NONE;}
     st:=CK_lookup(c,CK_Tag.struct_,id);en:=CK_lookup(c,CK_Tag.enum_,id);
     if st!=0 || en!=0 || CK_lookup(c,CK_Tag.union_,id)!=0 {fix:=CK_join3(c,"name a member: ",e.name,".member");if st!=0 {fix=CK_join3(c,"make one: ",e.name,".{}");}CK_error(c,e.loc,"E0354",CK_join3(c,"'",e.name,"' is a type, not a value"),fix);return CK_NONE;}
+    if c.state[0].contract_mode==1 && e.name=="result" {CK_error(c,e.loc,"E0945","'result' is only bound in #ensures, not #requires","move this postcondition to #ensures(...)");return CK_NONE;}
     CK_error(c,e.loc,"E0306",CK_join3(c,"'",e.name,"' is not declared"),"");return CK_NONE;
   }
   if e.kind==CK_Tag.expr_unary {
@@ -462,6 +471,8 @@ CK_call :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
     return CK_call_cast(c,id,e.name,e.head);
   }
   proc:=CK_lookup(c,CK_Tag.proc,id);
+  if e.name=="old" && (c.state[0].contract_mode!=0 || proc==CK_NONE) {return CK_old(c,id,want);}
+  if (e.name=="is_ok" || e.name=="is_err") && proc==CK_NONE {return CK_result_query(c,id);}
   if e.name=="some" && proc==0 && CK_local(c,e.name)<0 && CK_lookup(c,CK_Tag.constant,id)==0 {return CK_some(c,id,want);}
   if e.name=="len" && proc==CK_NONE {
     if count!=1 {CK_error(c,e.loc,"E0375",CK_join2(c,"len takes one value, given ",CK_count(c,count)),"");return CK_NONE;}
@@ -548,4 +559,72 @@ CK_mismatch :: (c:CK_Context,proc:int,a:int,formal:int,t:int,i:int) #effects(all
   if formal!=CK_NONE && t!=CK_NONE && t!=formal {fix:="";if c.types[t].kind==CK_Kind.array && c.types[formal].kind==CK_Kind.view {fix="pass a view of it: name[..]";}
     parts:=[7] string.["argument ",CK_count(c,i+1)," of '",c.nodes[proc].name,"' is ",c.types[formal].name,CK_join2(c,", given ",c.types[t].name)];CK_error(c,c.nodes[a].loc,"E0317",CK_text(c,parts[..]),fix);
   }
+}
+CK_old :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
+  e:=c.nodes[id];
+  if c.state[0].contract_mode!=2 || c.state[0].old_depth!=0 || CK_list_count(c,e.head)!=1 {
+    CK_error(c,e.loc,"E0945","old(expr) is valid only directly inside #ensures(...)","");return CK_NONE;
+  }
+  c.state[0].old_depth+=1;t:=CK_value(c,e.head,want);c.state[0].old_depth-=1;
+  if t==CK_NONE {return CK_NONE;}
+  if t==1 {CK_error(c,e.loc,"E0946","old(expr) requires a value, not void","");return CK_NONE;}
+  c.nodes[id].kind=CK_Tag.expr_old;c.nodes[id].a=e.head;c.nodes[id].head=0;c.nodes[id].tail=0;return t;
+}
+CK_result_query :: (c:CK_Context,id:int)->int #effects(all) {
+  e:=c.nodes[id];if CK_list_count(c,e.head)!=1 {CK_error(c,e.loc,"E0375",CK_join2(c,e.name," takes one Result value"),"");return CK_NONE;}
+  t:=CK_value(c,e.head,CK_Hint.{});if t==CK_NONE {return CK_NONE;}
+  if c.types[t].kind!=CK_Kind.result {CK_error(c,c.nodes[e.head].loc,"E0905",CK_join2(c,e.name," requires a Result value"),"");return CK_NONE;}
+  c.nodes[id].byte_intrinsic=ifx e.name=="is_ok" then 20 else 21;return 2;
+}
+#test "old, result, is_ok and is_err check contract contexts and Result discriminants" {
+  nodes:[16]CK_Node;types:[24]CK_Type;locals:[4]CK_Local;errors:[16]CK_Error;bytes:[2048]u8;state:[1]CK_State;
+  c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],state=state[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  types[16]=CK_Type.{kind=CK_Kind.result,name="Result(int, u8)",elem=11,sum_error=12};
+  nodes[1]=CK_Node.{kind=CK_Tag.file,head=2};
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="noop",type=1,next=12};
+  nodes[12]=CK_Node.{kind=CK_Tag.proc,name="old",type=11};
+  state[0]=CK_State.{used=12,type_count=17,current=3,contract_mode=2};
+  CK_declare(c,"flag",2,CK_Loc.{},"parameter");CK_declare(c,"res",16,CK_Loc.{},"parameter");
+  nodes[3]=CK_Node.{kind=CK_Tag.proc,name="pred",type=2};
+  nodes[4]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=5,tail=5};nodes[5]=CK_Node.{kind=CK_Tag.expr_ident,name="flag"};
+  nodes[6]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=7,tail=7};nodes[7]=CK_Node.{kind=CK_Tag.expr_ident,name="result"};
+  nodes[8]=CK_Node.{kind=CK_Tag.expr_binary,op=44,a=4,b=9};nodes[9]=CK_Node.{kind=CK_Tag.expr_ident,name="result"};
+  #assert CK_value(c,8,CK_Hint.{})==2 && state[0].error_count==0 && state[0].old_depth==0;
+  #assert nodes[4].kind==CK_Tag.expr_old && nodes[4].a==5 && nodes[4].head==0 && nodes[4].tail==0 && CK_expr(c,4,CK_Hint.{})==2;
+  #assert CK_value(c,6,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
+  nodes[3].type=1;state[0].error_count=0;
+  #assert CK_value(c,9,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
+  state[0].contract_mode=1;state[0].error_count=0;
+  #assert CK_value(c,9,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=5,tail=5};state[0].error_count=0;
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
+  state[0].contract_mode=0;state[0].error_count=0;
+  #assert CK_value(c,9,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0306";
+  nodes[12]=CK_Node.{};state[0].error_count=0;
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=5,tail=5};
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
+  state[0].contract_mode=2;state[0].error_count=0;
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="old"};
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
+  nodes[5].next=7;nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=5};state[0].error_count=0;
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
+  nodes[5].next=0;
+  nodes[11]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=5};nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=11};state[0].error_count=0;
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
+  nodes[11]=CK_Node.{kind=CK_Tag.expr_ident,name="missing"};nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=11};state[0].error_count=0;
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0306" && nodes[10].kind==CK_Tag.expr_call;
+  nodes[11]=CK_Node.{kind=CK_Tag.expr_call,name="noop"};nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=11};state[0].error_count=0;
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0946";
+  nodes[11]=CK_Node.{kind=CK_Tag.expr_ident,name="res"};
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="is_ok",head=11};state[0].error_count=0;
+  #assert CK_value(c,10,CK_Hint.{})==2 && nodes[10].byte_intrinsic==20 && state[0].error_count==0;
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="is_err",head=11};
+  #assert CK_value(c,10,CK_Hint.{})==2 && nodes[10].byte_intrinsic==21 && state[0].error_count==0;
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="is_ok"};
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0375";
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="is_err",head=5};state[0].error_count=0;
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0905";
+  nodes[11]=CK_Node.{kind=CK_Tag.expr_ident,name="missing"};nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="is_ok",head=11};state[0].error_count=0;
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0306";
 }

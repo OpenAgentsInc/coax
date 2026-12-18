@@ -1846,6 +1846,7 @@ bool lowering_compound_staged(const Expr *target, const Expr *value, LoweringPol
 bool is_place(const Expr *e) {
   switch (e->kind) {
     case ExprKind::ident: return !e->constant;
+    case ExprKind::old_: return true;
     case ExprKind::field: return e->field_index >= 0 && is_place(e->lhs);
     case ExprKind::index: return e->lhs->type->kind == TypeKind::view || (e->lhs->type->kind == TypeKind::array && is_place(e->lhs));
     default: return false;
@@ -1925,6 +1926,7 @@ struct Emitter {
   std::vector<size_t> loop_scopes;          // defers.size() when each open loop began
   const ProcDecl *current = nullptr;
   bool ret_temp = false;
+  std::string ensures_result_expr;
   Loc debug_location{};
   bool mapping_active=false;
 
@@ -2058,6 +2060,7 @@ struct Emitter {
         walk_s(arm->body);
       }
     };
+    for (const ContractClause &c : p->contracts) walk_e(c.expr);
     walk_s(p->body);
     uint64_t mask = 0;
     if (!has_tx) {
@@ -2331,6 +2334,7 @@ struct Emitter {
             walk_s(arm->body);
           }
         };
+        for (const ContractClause &c : p->contracts) walk_e(c.expr, nullptr, nullptr);
         walk_s(p->body);
         uint64_t next = cur & ~bad;
         if (next != cur) { ro_view_masks[p] = next; changed = true; }
@@ -2639,7 +2643,9 @@ struct Emitter {
         std::string error=sum_payload(e->lhs->type,1-success)==&T_VOID ? "" : "("+value+").payload."+sum_member(1-success);
         std::string returned=new_temp(c_type(e->propagate_type));
         line(returned+" = "+sum_construct(e->propagate_type,e->sum_variant,error)+";");
-        emit_defers_from(0,transaction_failure(e->propagate_type,returned));line("return "+returned+";");indent--;line("}");
+        emit_defers_from(0,transaction_failure(e->propagate_type,returned));
+        if(current)emit_ensures_contracts(current,returned);
+        line("return "+returned+";");indent--;line("}");
         return e->type==&T_VOID ? "((void)0)" : payload;
       }
       std::string result=e->type==&T_VOID ? "" : new_temp(c_type(e->type));
@@ -2806,8 +2812,10 @@ struct Emitter {
       case ExprKind::bool_lit: return e->int_value ? "1" : "0";
       case ExprKind::string_lit: return "COAX_STR(" + c_string_text(e->text) + ", " + std::to_string(e->text.count) + ")";
       case ExprKind::ct_value: return ct_name(e);
+      case ExprKind::old_: return "coax_old_" + std::to_string(e->old_index);
       case ExprKind::ident:
         if (e->constant) return ex(e->constant->expr);
+        if (!ensures_result_expr.empty() && str_eq(e->text, "result")) return ensures_result_expr;
         return is_current_ref_param(e->text) ? "(*" + local_name(e->text) + ")" : local_name(e->text);
       case ExprKind::run:
         // Evaluation must replace every #run with a target-independent literal.
@@ -2831,6 +2839,10 @@ struct Emitter {
             std::string a=new_temp("uint64_t"),b=new_temp("uint64_t");
             std::string x=ex(e->args[0]); std::string y=ex(e->args[1]);
             return "("+a+" = "+x+", "+b+" = "+y+", coax_mul_wide("+a+", "+b+"))";
+          }
+          if (e->byte_intrinsic == ByteIntrinsic::is_ok || e->byte_intrinsic == ByteIntrinsic::is_err) {
+            std::string v = ex(e->args[0]);
+            return "((" + v + ").tag == " + std::string(e->byte_intrinsic == ByteIntrinsic::is_ok ? "0u" : "1u") + ")";
           }
           if (e->byte_intrinsic >= ByteIntrinsic::add_checked) {
             // add_checked..mul_sat (spec section 9): operands once, left to right, then one helper
@@ -3568,7 +3580,11 @@ struct Emitter {
           op_slot[(size_t)i] = (int)ops.size();
           ops.push_back({a, false});
         }
-        std::string name = e->intrinsic != Intrinsic::none ? math_name(e) : (rmask ? ref_proc_name(e->proc) : proc_name(e->proc));
+        const bool foreign_wrapped = e->intrinsic == Intrinsic::none && e->proc && e->proc->foreign &&
+                                     e->proc->contracts.count > 0 && !verification && !opts.bpf;
+        std::string name = e->intrinsic != Intrinsic::none ? math_name(e)
+                         : foreign_wrapped ? foreign_contract_name(e->proc)
+                         : (rmask ? ref_proc_name(e->proc) : proc_name(e->proc));
         bool hidden = opts.metal_compute && e->intrinsic == Intrinsic::none;  // the lane and the error word
         bool bpf_hidden = opts.bpf && e->intrinsic == Intrinsic::none && e->proc &&
                           !e->proc->foreign && !e->proc->export_c && e->proc->bpf_sec.count == 0;
@@ -4233,17 +4249,25 @@ struct Emitter {
             bpf_check_fault();
           }
           if (any_defers_from(0)) emit_defers_from(0, "0");
+          if (current) emit_ensures_contracts(current, s->expr ? "coax_ret" : "");
           line(s->expr ? "return coax_ret;" : "return;");
           break;
         }
-        if (!any_defers_from(0)) {
+        if (!any_defers_from(0) && !check_binary && !has_ensures(current)) {
           line(s->expr ? "return " + ex(s->expr) + ";" : "return;");
           break;
         }
-        // The value first, then cleanup, then the return.
-        if (s->expr) line("coax_ret = " + ex(s->expr) + ";");
+        // The value first, then cleanup, #ensures, commit mark, then the return.
+        if (s->expr) {
+          std::string rv = ex(s->expr);
+          line("coax_ret = " + rv + ";");
+        }
         ret_temp = ret_temp || s->expr;
-        emit_defers_from(0,s->expr?transaction_failure(current->ret,"coax_ret"):"0");
+        if (any_defers_from(0)) emit_defers_from(0,s->expr?transaction_failure(current->ret,"coax_ret"):"0");
+        if (current) {
+          emit_ensures_contracts(current, s->expr ? "coax_ret" : "");
+          emit_commit_mark(current, s->expr ? "coax_ret" : "");
+        }
         if (opts.debug_info) out+=debug_line(file,s->loc);
         line(s->expr ? "return coax_ret;" : "return;");
         break;
@@ -4808,9 +4832,146 @@ struct Emitter {
     return s + ")";
   }
 
+  static bool has_ensures(const ProcDecl *p) {
+    if (!p) return false;
+    for (const ContractClause &c : p->contracts) if (c.ensures) return true;
+    return false;
+  }
+
+  std::string foreign_contract_name(const ProcDecl *p) {
+    return "coax_fcontract_" + proc_name(p);
+  }
+
+  std::string foreign_contract_prototype(const ProcDecl *p) {
+    std::string s = std::string(split ? "" : "static ") + c_type(p->ret) + " " + foreign_contract_name(p) + "(";
+    if (p->params.count == 0) s += "void";
+    for (int32_t i = 0; i < p->params.count; i++) {
+      if (i) s += ", ";
+      s += c_type(p->params[i].type) + " " + local_name(p->params[i].name);
+    }
+    return s + ")";
+  }
+
+  void emit_contract_trap(const ProcDecl *p, const ContractClause &c) {
+    std::string cond = condition(c.expr);
+    const std::string what = std::string(c.ensures ? "#ensures" : "#requires") + " contract failed in '" + escape_path(to_std(p->name)) + "'";
+    if (opts.bpf) {
+      bpf_check_fault();
+      line("if (!" + cond + ") { *coax_bpf_fault = 1; goto coax_bpf_fail; }");
+      bpf_fail_used = true;
+      return;
+    }
+    line("if (!" + cond + ") coax_trap(\"" + what + "\", " + std::to_string(c.loc.line) + ");");
+  }
+
+  void emit_entry_contracts(const ProcDecl *p) {
+    if (!p || p->contracts.count == 0) return;
+    for (const ContractClause &c : p->contracts) {
+      if (c.ensures) continue;
+      debug_location = c.loc;
+      emit_contract_trap(p, c);
+    }
+    if (p->old_count > 0) {
+      std::function<void(const Expr *)> capture_old = [&](const Expr *node) {
+        if (!node) return;
+        if (node->kind == ExprKind::old_) {
+          const std::string slot = "coax_old_" + std::to_string(node->old_index);
+          temps.push_back(c_type(node->type) + " " + slot + ";");
+          debug_location = node->loc;
+          std::string val = ex(node->lhs);
+          line(slot + " = " + val + ";");
+          if (opts.bpf) bpf_check_fault();
+          return;
+        }
+        capture_old(node->lhs);
+        capture_old(node->rhs);
+        capture_old(node->third);
+        for (const Expr *a : node->args) capture_old(a);
+        for (const FieldInit &f : node->fields) capture_old(f.value);
+      };
+      for (const ContractClause &c : p->contracts) {
+        if (c.ensures) capture_old(c.expr);
+      }
+    }
+  }
+
+  void emit_ensures_contracts(const ProcDecl *p, const std::string &res_expr) {
+    if (!has_ensures(p)) return;
+    const std::string prev_res = ensures_result_expr;
+    ensures_result_expr = res_expr;
+    for (const ContractClause &c : p->contracts) {
+      if (!c.ensures) continue;
+      debug_location = c.loc;
+      emit_contract_trap(p, c);
+    }
+    ensures_result_expr = prev_res;
+  }
+
+  void emit_commit_mark(const ProcDecl *p, const std::string &res_expr) {
+    if (!check_binary || !p || p->foreign) return;
+    auto id = coverage_ids.find(p);
+    if (id == coverage_ids.end()) return;
+    const std::string slot = "coax_nc_com[" + std::to_string(id->second) + "] = 1;";
+    if (p->ret && p->ret->kind == TypeKind::result) {
+      line("if ((" + res_expr + ").tag == 0u) " + slot);
+    } else if (p->ret && p->ret->kind == TypeKind::optional) {
+      line("if ((" + res_expr + ").tag == 1u) " + slot);
+    } else {
+      line(slot);
+    }
+  }
+
   std::string function(const ProcDecl *p) {
-    if (p->foreign && check_binary) return "\n" + prototype(p) + " {\n  coax_nc_refuse(\"a host procedure\");\n}\n";
-    if (p->foreign) return "";
+    if (p->foreign && check_binary) {
+      if (p->contracts.count == 0) return "\n" + prototype(p) + " {\n  coax_nc_refuse(\"a host procedure\");\n}\n";
+      current = p;
+      current_ref_mask = 0;
+      mapping_active = true; debug_location = p->loc;
+      out.clear(); temps.clear(); lowered.clear();
+      ret_temp = false; bpf_fail_used = false; indent = 1;
+      for (const ContractClause &c : p->contracts) {
+        if (c.ensures) continue;
+        debug_location = c.loc;
+        emit_contract_trap(p, c);
+      }
+      line("coax_nc_refuse(\"a host procedure\");");
+      mapping_active = false;
+      std::string s = "\n" + prototype(p) + " {\n";
+      for (const std::string &t : temps) s += "  " + t + "\n";
+      s += out + "}\n";
+      return s;
+    }
+    if (p->foreign) {
+      if (p->contracts.count == 0 || verification || opts.bpf) return "";
+      current = p;
+      current_ref_mask = 0;
+      mapping_active = true; debug_location = p->loc;
+      out.clear(); temps.clear(); lowered.clear();
+      ret_temp = false; bpf_fail_used = false; indent = 1;
+      emit_entry_contracts(p);
+      std::string call = proc_name(p) + "(";
+      for (int32_t i = 0; i < p->params.count; i++) {
+        if (i) call += ", ";
+        call += local_name(p->params[i].name);
+      }
+      call += ")";
+      if (p->ret != &T_VOID) {
+        ret_temp = true;
+        line("coax_ret = " + call + ";");
+        emit_ensures_contracts(p, "coax_ret");
+        line("return coax_ret;");
+      } else {
+        line(call + ";");
+        emit_ensures_contracts(p, "");
+      }
+      mapping_active = false;
+      std::string s = "\n" + (opts.debug_info ? debug_line(file, p->loc) : "") + foreign_contract_prototype(p) + " {\n";
+      if (ret_temp) s += "  " + c_type(p->ret) + " coax_ret;\n";
+      for (const std::string &t : temps) s += "  " + t + "\n";
+      s += out + "}\n";
+      if (opts.debug_info) s += "#line 1 \"<coax-generated>\"\n";
+      return s;
+    }
     current = p;
     current_ref_mask = by_ref_mask(p);
     transaction_locals.clear();
@@ -4827,6 +4988,7 @@ struct Emitter {
     std::string saved;
     // Emit the body's statements, then wrap them with the temporaries.
     defers.push_back({});
+    emit_entry_contracts(p);
     for (const Stmt *c : p->body->body) {
       if (c->kind == StmtKind::defer) defers.back().push_back(c->then_);
       else stmt(c);
@@ -4834,6 +4996,13 @@ struct Emitter {
     std::vector<const Stmt *> mine = defers.back();
     defers.pop_back();
     for (size_t i = mine.size(); i-- > 0;) stmt(mine[i]);
+    if (p->ret == &T_VOID && (has_ensures(p) || check_binary)) {
+      const bool ended_ret = p->body->body.count > 0 && p->body->body[p->body->body.count - 1]->kind == StmtKind::ret;
+      if (!ended_ret) {
+        emit_ensures_contracts(p, "");
+        emit_commit_mark(p, "");
+      }
+    }
     std::string body = out;mapping_active=false;
     const bool bpf_top = opts.bpf && (p->bpf_sec.count != 0 || p->export_c);
     std::string s = "\n" + (opts.debug_info ? debug_line(file,p->loc) : "") + prototype(p) + " {\n";
@@ -13514,10 +13683,14 @@ static std::set<const ProcDecl *> called_instances(const File *file) {
     stmt(st->then_); stmt(st->else_);
     for(const SwitchCase *arm:st->cases)stmt(arm->body);
   };
-  for (const ProcDecl *p : file->procs) if (!p->origin && !p->check_unit) stmt(p->body);
+  for (const ProcDecl *p : file->procs) if (!p->origin && !p->check_unit) {
+    for (const ContractClause &c : p->contracts) expr(c.expr);
+    stmt(p->body);
+  }
   while (!work.empty()) {
     const ProcDecl *p = work.back();
     work.pop_back();
+    for (const ContractClause &c : p->contracts) expr(c.expr);
     stmt(p->body);
   }
   return reached;
@@ -13591,6 +13764,7 @@ static std::unordered_set<const ProcDecl *> reachable_procs(const File *file, co
     work.pop_back();
     visit_type(p->ret);
     for (const Param &prm : p->params) visit_type(prm.type);
+    for (const ContractClause &c : p->contracts) visit_expr(c.expr);
     if (p->body) visit_stmt(p->body);
   }
   return reached;
@@ -13624,6 +13798,7 @@ bool inline_notes(File *file) {
   reach = [&](const ProcDecl *p) {
     for (const ProcDecl *q : seen) if (q == p) return;
     seen.push_back(p);
+    for (const ContractClause &c : p->contracts) expr(c.expr);
     stmt(p->body);
   };
   bool ok = true;
@@ -13633,6 +13808,7 @@ bool inline_notes(File *file) {
     if (str_eq(p->name, "main")) why = "main";
     else {
       seen.clear();
+      for (const ContractClause &c : p->contracts) expr(c.expr);
       stmt(p->body);
       for (const ProcDecl *q : seen) if (q == p) why = "a procedure that calls itself, directly or through others";
     }
@@ -13677,6 +13853,7 @@ bool check_unit_calls(File *file) {
   for (ProcDecl *p : file->procs) {
     if (p->check_unit || p->foreign) continue;
     into = &calls[p];
+    for (const ContractClause &c : p->contracts) expr(c.expr);
     stmt(p->body);
   }
   // To a fixed point: a caller of check code is check code. why: the call that made it so.
@@ -13836,7 +14013,10 @@ static std::string emit_c_split(const File *file, const EmitOptions &opts, uint6
   s += view_helpers(&view_uses);
   if (em.transactions) s += transaction_captures(types.done);
   s += "\n" + init_protos + show_protos + "\n";
-  for (const ProcDecl *p : file->procs) if (emitted(p)) s += em.prototype(p) + ";\n";
+  for (const ProcDecl *p : file->procs) if (emitted(p)) {
+    s += em.prototype(p) + ";\n";
+    if (p->foreign && !opts.bpf && p->contracts.count > 0) s += em.foreign_contract_prototype(p) + ";\n";
+  }
   for (uint64_t u = 0; u <= units; u++) {
     Part &part = parts[u];
     if (part.text.empty() || part.text == "\n\n") continue;
@@ -13957,6 +14137,7 @@ bool freestanding_admit(const File *file, const EmitOptions &opts) {
     if (prune_active ? reached.count(p) == 0 : (p->origin && !called.count(p))) continue;
     check_float_type(p->ret, p->loc, "procedure return");
     for (const Param &prm : p->params) check_float_type(prm.type, p->loc, "procedure parameter");
+    for (const ContractClause &c : p->contracts) walk_expr(c.expr);
     walk_stmt(p->body);
   }
   return ok;
@@ -14271,7 +14452,21 @@ bool bpf_admit(const File *file, const EmitOptions &opts) {
       }
     };
 
+    for (const ContractClause &c : p->contracts) walk_expr(c.expr);
     walk_stmt(p->body);
+    for (int32_t oi = 0; oi < p->old_count; ++oi) {
+      (void)oi;
+    }
+    if (p->old_count > 0) {
+      std::function<void(const Expr *)> old_stack = [&](const Expr *node) {
+        if (!node) return;
+        if (node->kind == ExprKind::old_) { stack += slot_bytes(node->type); return; }
+        old_stack(node->lhs); old_stack(node->rhs); old_stack(node->third);
+        for (const Expr *a : node->args) old_stack(a);
+        for (const FieldInit &fi : node->fields) old_stack(fi.value);
+      };
+      for (const ContractClause &c : p->contracts) if (c.ensures) old_stack(c.expr);
+    }
     own_stack[p] = stack;
     if (stack > 512) {
       error_at(file->src, p->loc, "E0712",
@@ -14381,7 +14576,10 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
     // Scalar f32/bool functions only (the checker enforced it): no runtime.
     std::string s = "/* Generated by coax0 from " + file->src->path + ". Do not edit: change the .coax file. */\n";
     s += "#include <metal_stdlib>\nusing namespace metal;\n\n";
-    for (const ProcDecl *p : file->procs) if (emitted(p)) s += em.prototype(p) + ";\n";
+    for (const ProcDecl *p : file->procs) if (emitted(p)) {
+    s += em.prototype(p) + ";\n";
+    if (p->foreign && !opts.bpf && p->contracts.count > 0) s += em.foreign_contract_prototype(p) + ";\n";
+  }
     s += functions;
     for (size_t at = 0; (at = s.find("_Bool", at)) != std::string::npos;) s.replace(at, 5, "bool");
     return s;
@@ -14432,7 +14630,10 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
   }
   laps.lap("emit.values");
   s += "\n" + inits + shows + "\n";
-  for (const ProcDecl *p : file->procs) if (emitted(p)) s += em.prototype(p) + ";\n";
+  for (const ProcDecl *p : file->procs) if (emitted(p)) {
+    s += em.prototype(p) + ";\n";
+    if (p->foreign && !opts.bpf && p->contracts.count > 0) s += em.foreign_contract_prototype(p) + ";\n";
+  }
   s += functions;
   s += hosted;
   if (opts.bpf) {
@@ -14685,6 +14886,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
     walk_p = [&](const ProcDecl *p) {
       if (!p || !visited.insert(p).second) return;
       priority_hot.insert(p);
+      for (const ContractClause &c : p->contracts) walk_e(c.expr);
       if (p->body) walk_s(p->body);
     };
     for (const auto &ce : plan.checks) {
@@ -14776,6 +14978,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
   prelude += "static const char *coax_source_path = \"" + escape_path(file->src->path) + "\";\n";
   prelude += runtime;
   prelude += "extern unsigned char coax_nc_cov[" + std::to_string(plan.procedures.size() + 1) + "];\n"
+       "extern unsigned char coax_nc_com[" + std::to_string(plan.procedures.size() + 1) + "];\n"
        "static void coax_nc_write(const char *at, size_t n) {\n"
        "  while (n) { ssize_t w = write(3, at, n); if (w < 0 && errno == EINTR) continue; if (w <= 0) _exit(97); at += w; n -= (size_t)w; }\n"
        "}\n"
@@ -14810,6 +15013,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
   for (const ProcDecl *p : plan.procedures) prelude += em.prototype(p) + ";\n";
 
   std::string shared_body = "\n" + layout_checks + "\nunsigned char coax_nc_cov[" + std::to_string(plan.procedures.size() + 1) + "];\n"
+                       "unsigned char coax_nc_com[" + std::to_string(plan.procedures.size() + 1) + "];\n"
                        "Coax_VerificationTrapHandler_v1 coax_verification_trap_handler_v1;\n" +
                        (mutants ? "int64_t coax_nm_mutant;\nuint64_t coax_nm_ticks, coax_nm_limit = UINT64_MAX;\n" : "") + values + "\n" + inits + shows + table;
   shared_body += "\n/* The driver. */\n"
@@ -14854,6 +15058,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
        "    const Coax_VerificationCheck_v2 *c = &table[i];\n"
        "    int n = snprintf(text, sizeof text, \"B %lld\\n\", (long long)i); coax_nc_write(text, (size_t)n);\n"
        "    memset(coax_nc_cov, 0, sizeof coax_nc_cov);\n"
+       "    memset(coax_nc_com, 0, sizeof coax_nc_com);\n"
        + std::string(mutants ? "    coax_nm_ticks = 0;\n" : "") +
        (mutants ?
        "    for (uint64_t k = 0; k < c->case_count; k++) {\n"
@@ -14899,6 +15104,8 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
        std::string(mutants ? "    n = snprintf(text, sizeof text, \"K %lld %llu\\n\", (long long)i, (unsigned long long)coax_nm_ticks); coax_nc_write(text, (size_t)n);\n" : "") +
        "    n = snprintf(text, sizeof text, \"E %lld %llu\", (long long)i, (unsigned long long)c->case_count); coax_nc_write(text, (size_t)n);\n"
        "    for (size_t p = 0; p < sizeof coax_nc_cov; p++) if (coax_nc_cov[p]) { n = snprintf(text, sizeof text, \" %zu\", p); coax_nc_write(text, (size_t)n); }\n"
+       "    coax_nc_write(\" |\", 2);\n"
+       "    for (size_t p = 0; p < sizeof coax_nc_com; p++) if (coax_nc_com[p]) { n = snprintf(text, sizeof text, \" %zu\", p); coax_nc_write(text, (size_t)n); }\n"
        "    coax_nc_write(\"\\n\", 1);\n"
        "  }\n"
        "  return 0;\n"

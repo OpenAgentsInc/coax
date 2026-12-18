@@ -183,12 +183,63 @@ candidate's rooms seat production's page. Only that one default row is then
 taken from the candidate; every other row, including new frame fields, is
 compared as before. New persisted fields still need an explicit default.
 
+## Procedure contracts and commit-path non-vacuity
+
+```coax
+transfer :: (acct: []Account, amount: s64) -> Result(void, TransferErr)
+  #effects(reads, writes, traps)
+  #requires(acct.count == 2 && amount >= 0)
+  #ensures(is_err(result) || acct[0].bal + acct[1].bal == old(acct[0].bal + acct[1].bal))
+{
+  if acct[0].bal < amount { return Result(void, TransferErr).{err = TransferErr.Insufficient}; }
+  acct[0].bal -= amount;
+  acct[1].bal += amount;
+  return Result(void, TransferErr).{ok};
+}
+```
+
+Repeatable `#requires(expr)` and `#ensures(expr)` clauses attach pre- and
+postconditions directly to ordinary, generic, `#export_c`, and `#foreign`
+procedure declarations in the same Coax expression language as the body. Every
+clause must have type `bool` (`E0944`) and transitive effects bounded by
+`#effects(computes, reads, traps)` (`E0947`): state writes, source I/O,
+`#foreign` calls, `clock`, `unsafe`, `#transaction`, and `#lease` are refused.
+
+Inside `#ensures(...)`, `result` names the immutable return value on non-`void`
+procedures (`E0945` on `void` or outside `#ensures`; `E0303` if a parameter is
+named `result`), and `old(subexpr)` snapshots an owned entry value (`E0946` if
+the snapshot type holds a borrowed `[]T` view or `string`). `is_ok(r)` and
+`is_err(r)` inspect `Result` tags purely without consuming borrow scopes.
+
+Contracts remain active in compile-time evaluation, native checks, mutation
+testing, debug builds, and `--release` builds:
+
+- On entry, `#requires` clauses run left-to-right before `old(...)` snapshots
+  are captured.
+- On every normal return (including early `try` propagation), the return value
+  is evaluated once, lexical `defer` blocks run so caller-visible post-state is
+  finalized, `#ensures` clauses run left-to-right, and a `false` clause traps
+  with a source-mapped diagnostic naming the contract kind and procedure.
+- On `#foreign` declarations with contracts, C emission wraps calls so
+  `#requires` and `old(...)` run before the native symbol and `#ensures` runs
+  immediately after.
+- `coax mutate` never mutates `#requires` or `#ensures` specifications, while
+  mutating procedure bodies allows `#ensures` traps to kill defective mutants.
+
+In `#authority` units, verification tracks two coverage bits per procedure
+across `#test` and `#forall` runs (in both the evaluator and native check
+binaries): `entered` (`E0380`) and `committed` (`E0948`). A call marks a
+procedure `committed` when it returns normally without trapping and, for
+`Result(T, E)` or `T?`, returns `ok(...)` or `some(...)`. Dedicated
+error-constructor or abort helpers that intentionally never commit opt out
+explicitly with `#refusal_only`.
+
 ## Verification
 
 The component mutations, native/evaluator regressions, production-surface
 comparison and Everglade qualification are recorded in
 [`docs/verification/coax-checked-state-2026-11-06`](../docs/verification/coax-checked-state-2026-11-06/README.md).
-`coax/tests/run.sh --only handles effect_contracts transactions compat` runs the
+`coax/tests/run.sh --only handles effect_contracts transactions compat contracts` runs the
 focused language/library gates. For tick qualification, `everglade-drift
 --tick-us 600` computes the nearest-rank p95 from every completed worker cost
 batch collected during the script. It retains the raw samples, rounds each

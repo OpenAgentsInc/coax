@@ -155,6 +155,7 @@ template <class F> static void burst(size_t count, size_t grain, F &&work) {
 #include "native_checks.cpp"
 #include "effects.cpp"
 #include "lease.cpp"
+#include "contracts.cpp"
 #include "compute.cpp"
 #include "spirv.cpp"
 #include "shader.cpp"
@@ -1241,6 +1242,7 @@ static std::string lowering_report(const Source *src, const File *file, const Em
     else {
       LoweringReport r{src, policy};
       if (legacy_sum_procedure(p)) r.unsupported = "tagged values and exhaustive switch require a sum-capable lowering profile";
+      else if (p->contracts.count > 0) r.unsupported = "procedure contracts are not in the lowering subset";
       else r.stmt(p->body);
       if (r.unsupported.size()) row += ",\"eligible\":false,\"reason\":" + json_string(r.unsupported) + "}";
       else row += ",\"eligible\":true,\"operations\":[" + r.ops + "]}";
@@ -1808,12 +1810,13 @@ static bool run_compilation_checks(File *file) {
         passed[i].cases = r.cases;
         passed[i].budget = true_limit;
         for (const ProcDecl *p : r.executed) if (proc_set.count(p)) passed[i].executed.push_back(p);
+        for (const ProcDecl *p : r.committed) if (proc_set.count(p)) passed[i].committed.push_back(p);
         if (i < cache_keys.size() && !cache_keys[i].empty() && memory.slots == slots0 && memory.containers == cont0 &&
             memory.string_bytes == str0 && file->frozen_values.size() == frozen0 && defaults_pending(file) == pend0 && r.near.empty()) {
           const uint64_t d_sl = memory.peak_slots > slots0 ? memory.peak_slots - slots0 : 0;
           const uint64_t d_co = memory.peak_containers > cont0 ? memory.peak_containers - cont0 : 0;
           const uint64_t d_st = memory.string_peak_bytes > str0 ? memory.string_peak_bytes - str0 : 0;
-          cutoff_save_check_verdict(file, cache_keys[i], r.cases, r.steps, true_limit, false, d_sl, d_co, d_st, passed[i].executed);
+          cutoff_save_check_verdict(file, cache_keys[i], r.cases, r.steps, true_limit, false, d_sl, d_co, d_st, passed[i].executed, passed[i].committed);
         }
         continue;
       }
@@ -1831,8 +1834,9 @@ static bool run_compilation_checks(File *file) {
         passed[i].cases = nr.cases;
         passed[i].seconds = nr.seconds;
         for (const ProcDecl *p : nr.executed) if (proc_set.count(p)) passed[i].executed.push_back(p);
+        for (const ProcDecl *p : nr.committed) if (proc_set.count(p)) passed[i].committed.push_back(p);
         if (i < cache_keys.size() && !cache_keys[i].empty() && (i >= g_native.near_wall.size() || !g_native.near_wall[i])) {
-          cutoff_save_check_verdict(file, cache_keys[i], nr.cases, 0, 0, true, 0, 0, 0, passed[i].executed);
+          cutoff_save_check_verdict(file, cache_keys[i], nr.cases, 0, 0, true, 0, 0, 0, passed[i].executed, passed[i].committed);
         }
       }
     }
@@ -1854,6 +1858,7 @@ static bool run_compilation_checks(File *file) {
     }
   std::vector<PassedCheck> passed;
   const bool parallel = parallel_checks(file, TEST_STEPS, &passed, &times);
+  if (!parallel) passed.clear();
   // Native checks for a sequential run (native_run.cpp): those parallel_checks
   // ran, or all of them when it ran none.
   std::vector<std::string> seq_cache_keys;
@@ -1883,8 +1888,10 @@ static bool run_compilation_checks(File *file) {
           passed[i].seconds = nr.seconds;
           for (const ProcDecl *p : nr.executed)
             if (std::find(file->procs.begin(), file->procs.end(), p) != file->procs.end()) passed[i].executed.push_back(p);
+          for (const ProcDecl *p : nr.committed)
+            if (std::find(file->procs.begin(), file->procs.end(), p) != file->procs.end()) passed[i].committed.push_back(p);
           if (i < seq_cache_keys.size() && !seq_cache_keys[i].empty() && (i >= g_native.near_wall.size() || !g_native.near_wall[i])) {
-            cutoff_save_check_verdict(file, seq_cache_keys[i], nr.cases, 0, 0, true, 0, 0, 0, passed[i].executed);
+            cutoff_save_check_verdict(file, seq_cache_keys[i], nr.cases, 0, 0, true, 0, 0, 0, passed[i].executed, passed[i].committed);
           }
         }
       }
@@ -2320,6 +2327,7 @@ struct LegacySumInventory {
   void proc(const ProcDecl *p) {
     type(p->ret, p->loc); syntax(p->ret_expr);
     for (const Param &a : p->params) { type(a.type, a.loc); syntax(a.type_expr); }
+    for (const ContractClause &c : p->contracts) expr(c.expr);
     stmt(p->body);
   }
   bool file(const File *f) {
@@ -2504,6 +2512,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     if(ok)ok=script_profile(file);
     if(ok)ok=lease_admit(file);
     if(ok){TimedPhase phase{"effect contracts"};ok=effect_contracts(file,opts);}
+    if(ok)ok=contract_admit(file,opts);
     if(ok)record_tree_costs(file);
     // --run-steps overrides the entry file's #run_steps; either replaces the default.
     if(opts.run_steps_given || !file->run_steps) file->run_steps=opts.run_steps;

@@ -184,6 +184,7 @@ bool emit_spirv(const File *file, const std::string &kernel, const std::string &
     for (const Param &prm : p->params) t.words.push_back(SpirvTree::type_code(prm.type));
   }
   for (const ProcDecl *p : file->procs) {
+    if (p->contracts.count > 0 || p->refusal_only) t.refuse(p->contracts.count > 0 ? p->contracts[0].loc : p->loc, "a procedure contract");
     t.scope.clear(); t.locals = 0; t.local_types.clear();
     for (const Param &prm : p->params) t.declare(prm.name, prm.type);
     std::vector<uint32_t> body;

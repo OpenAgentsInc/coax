@@ -49,6 +49,7 @@ static_assert((uint32_t)ExprKind::null_ == COAX_PS_Tag_expr_null-16, "expression
 static_assert((uint32_t)ExprKind::some == COAX_PS_Tag_expr_some-16, "expression AST ABI: some");
 static_assert((uint32_t)ExprKind::try_ == COAX_PS_Tag_expr_try-16, "expression AST ABI: try");
 static_assert((uint32_t)ExprKind::or_else == COAX_PS_Tag_expr_or_else-16, "expression AST ABI: or_else");
+static_assert((uint32_t)ExprKind::old_ == COAX_PS_Tag_expr_old-16, "expression AST ABI: old");
 static_assert((uint32_t)StmtKind::switch_ == COAX_PS_Tag_stmt_switch-40, "statement AST ABI: switch");
 static_assert((uint32_t)StmtKind::transaction_ == COAX_PS_Tag_stmt_transaction-40, "statement AST ABI: transaction");
 static_assert((uint32_t)StmtKind::lease_ == COAX_PS_Tag_stmt_lease-40, "statement AST ABI: lease");
@@ -57,7 +58,7 @@ bool parser_type_tag(uint32_t kind) { switch(kind) {
   default:return false;
 }}
 bool parser_expr_tag(uint32_t kind) { switch(kind) {
-  case COAX_PS_Tag_expr_int_lit:case COAX_PS_Tag_expr_float_lit:case COAX_PS_Tag_expr_bool_lit:case COAX_PS_Tag_expr_string_lit:case COAX_PS_Tag_expr_ident:case COAX_PS_Tag_expr_call:case COAX_PS_Tag_expr_unary:case COAX_PS_Tag_expr_binary:case COAX_PS_Tag_expr_run:case COAX_PS_Tag_expr_field:case COAX_PS_Tag_expr_index:case COAX_PS_Tag_expr_slice:case COAX_PS_Tag_expr_struct_lit:case COAX_PS_Tag_expr_array_lit:case COAX_PS_Tag_expr_cast:case COAX_PS_Tag_expr_ifx:case COAX_PS_Tag_expr_sum:case COAX_PS_Tag_expr_null:case COAX_PS_Tag_expr_some:case COAX_PS_Tag_expr_try:case COAX_PS_Tag_expr_or_else:return true;
+  case COAX_PS_Tag_expr_int_lit:case COAX_PS_Tag_expr_float_lit:case COAX_PS_Tag_expr_bool_lit:case COAX_PS_Tag_expr_string_lit:case COAX_PS_Tag_expr_ident:case COAX_PS_Tag_expr_call:case COAX_PS_Tag_expr_unary:case COAX_PS_Tag_expr_binary:case COAX_PS_Tag_expr_run:case COAX_PS_Tag_expr_field:case COAX_PS_Tag_expr_index:case COAX_PS_Tag_expr_slice:case COAX_PS_Tag_expr_struct_lit:case COAX_PS_Tag_expr_array_lit:case COAX_PS_Tag_expr_cast:case COAX_PS_Tag_expr_ifx:case COAX_PS_Tag_expr_sum:case COAX_PS_Tag_expr_null:case COAX_PS_Tag_expr_some:case COAX_PS_Tag_expr_try:case COAX_PS_Tag_expr_or_else:case COAX_PS_Tag_expr_old:return true;
   default:return false;
 }}
 bool parser_stmt_tag(uint32_t kind) { switch(kind) {
@@ -185,7 +186,7 @@ bool parse(Arena *arena,const Source *src,const std::vector<Token> &all_tokens,F
       case COAX_PS_Tag_decl_import_:COAX_OBJECT(Import);case COAX_PS_Tag_decl_check:COAX_OBJECT(CheckDecl);
       case COAX_PS_Tag_decl_union:COAX_OBJECT(UnionDecl);case COAX_PS_Tag_decl_variant:COAX_OBJECT(UnionVariant);
       case COAX_PS_Tag_switch_case:COAX_OBJECT(SwitchCase);case COAX_PS_Tag_case_binding:COAX_OBJECT(CaseBinding);
-      case COAX_PS_Tag_effect_name:COAX_OBJECT(EffectName);
+      case COAX_PS_Tag_effect_name:COAX_OBJECT(EffectName);case COAX_PS_Tag_contract_clause:COAX_OBJECT(ContractClause);
     }
 #undef COAX_OBJECT
     return 0;
@@ -228,7 +229,7 @@ bool parse(Arena *arena,const Source *src,const std::vector<Token> &all_tokens,F
       else {p->then_=parser_ref<Stmt>(objects,v.c);p->else_=parser_ref<Stmt>(objects,v.d);}
       if(v.kind==43) {p->target=parser_ref<Expr>(objects,v.c);p->then_=nullptr;p->op=(Tok)v.op;}
     }else switch(v.kind) {
-      case COAX_PS_Tag_decl_proc:{auto *p=parser_ref<ProcDecl>(objects,id);p->loc=loc;p->end=(int32_t)v.end;p->name=name;p->ret_expr=parser_ref<TypeExpr>(objects,v.a);p->body=parser_ref<Stmt>(objects,v.b);p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=parser_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=parser_loc(v.effect_loc);break;}
+      case COAX_PS_Tag_decl_proc:{auto *p=parser_ref<ProcDecl>(objects,id);p->loc=loc;p->end=(int32_t)v.end;p->name=name;p->ret_expr=parser_ref<TypeExpr>(objects,v.a);p->body=parser_ref<Stmt>(objects,v.b);p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=parser_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=parser_loc(v.effect_loc);p->refusal_only=v.refusal_only;break;}
       case COAX_PS_Tag_decl_constant:{auto *p=parser_ref<ConstDecl>(objects,id);p->loc=loc;p->end=(int32_t)v.end;p->name=name;p->expr=parser_ref<Expr>(objects,v.a);break;}
       case COAX_PS_Tag_decl_struct_:{auto *p=parser_ref<StructDecl>(objects,id);p->persisted=v.flag;p->loc=loc;p->end=(int32_t)v.end;p->name=name;break;}
       case COAX_PS_Tag_decl_enum_:{auto *p=parser_ref<EnumDecl>(objects,id);p->loc=loc;p->end=(int32_t)v.end;p->name=name;p->base_expr=parser_ref<TypeExpr>(objects,v.a);break;}
@@ -241,6 +242,7 @@ bool parse(Arena *arena,const Source *src,const std::vector<Token> &all_tokens,F
       case COAX_PS_Tag_switch_case:{auto *p=parser_ref<SwitchCase>(objects,id);p->loc=loc;p->name=name;p->enum_pattern=parser_ref<Expr>(objects,v.d);p->binding=parser_ref<CaseBinding>(objects,v.a);p->body=parser_ref<Stmt>(objects,v.b);break;}
       case COAX_PS_Tag_case_binding:{auto *p=parser_ref<CaseBinding>(objects,id);p->name=name;p->loc=loc;break;}
       case COAX_PS_Tag_effect_name:{auto *p=parser_ref<EffectName>(objects,id);p->name=name;p->loc=loc;break;}
+      case COAX_PS_Tag_contract_clause:{auto *p=parser_ref<ContractClause>(objects,id);p->ensures=v.flag;p->loc=loc;p->expr=parser_ref<Expr>(objects,v.a);break;}
       case COAX_PS_Tag_decl_import_:{auto *p=parser_ref<Import>(objects,id);p->loc=loc;p->module=name;break;}
       case COAX_PS_Tag_decl_check:{auto *p=parser_ref<CheckDecl>(objects,id);p->loc=loc;p->name=name;p->forall=v.flag;p->steps=v.value;p->traversal=(uint64_t)v.width;p->proc=parser_ref<ProcDecl>(objects,v.a);break;}
     }
@@ -270,7 +272,8 @@ bool parse(Arena *arena,const Source *src,const std::vector<Token> &all_tokens,F
       case COAX_PS_Tag_stmt_block:return pointers(v.head,&parser_ref<Stmt>(objects,id)->body);
       case COAX_PS_Tag_decl_proc:{
         auto *p=parser_ref<ProcDecl>(objects,id);const size_t params=values(v.head,&p->params);
-        uint8_t *first=at;if(at)at+=params;const size_t names=values(v.effect_head,&p->effect_names);at=first;return params+names;}
+        uint8_t *first=at;if(at)at+=params;const size_t names=values(v.effect_head,&p->effect_names);
+        if(at)at+=names;const size_t contracts=values(v.contract_head,&p->contracts);at=first;return params+names+contracts;}
       case COAX_PS_Tag_stmt_switch:return pointers(v.head,&parser_ref<Stmt>(objects,id)->cases);
       case COAX_PS_Tag_decl_union:return values(v.head,&parser_ref<UnionDecl>(objects,id)->variants);
       case COAX_PS_Tag_type_named:return list(v.head,&parser_ref<TypeExpr>(objects,id)->args,[&](int64_t node) {
@@ -307,7 +310,7 @@ bool parse(Arena *arena,const Source *src,const std::vector<Token> &all_tokens,F
   if(nodes[(size_t)result.root].name2.count) out->bpf_license=parser_str(nodes[(size_t)result.root].name2);
   out->src=src;out->authority=nodes[(size_t)result.root].flag;out->imports=to_slice(arena,imports);out->procs=to_slice(arena,procs);
   out->constants=to_slice(arena,constants);out->structs=to_slice(arena,structs);out->enums=to_slice(arena,enums);out->unions=to_slice(arena,unions);out->assertions=to_slice(arena,assertions);out->checks=to_slice(arena,checks);
-  for(int64_t id=1;id<=state.used;id++){if(nodes[(size_t)id].kind==COAX_PS_Tag_stmt_transaction)out->has_transactions=true;if(nodes[(size_t)id].kind==COAX_PS_Tag_stmt_lease)out->has_leases=true;}
+  for(int64_t id=1;id<=state.used;id++){if(nodes[(size_t)id].kind==COAX_PS_Tag_stmt_transaction)out->has_transactions=true;if(nodes[(size_t)id].kind==COAX_PS_Tag_stmt_lease)out->has_leases=true;if(nodes[(size_t)id].kind==COAX_PS_Tag_contract_clause||(nodes[(size_t)id].kind==COAX_PS_Tag_decl_proc&&nodes[(size_t)id].refusal_only))out->has_contracts=true;}
   laps.lap("parse.tree");
   attach_check_input(out,std::move(nodes),objects,state.used,development);
   laps.lap("parse.input");

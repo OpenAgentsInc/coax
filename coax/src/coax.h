@@ -535,14 +535,14 @@ struct TypeExpr {
 enum class ExprKind : uint8_t {
   int_lit, float_lit, bool_lit, string_lit, ident, call, unary, binary, run,
   field, index, slice, struct_lit, array_lit, cast, ifx, enum_value, ct_value,
-  sum, null_, some, try_, or_else,
+  sum, null_, some, try_, or_else, old_,
 };
 
 // Built-in math, the same in C, Metal and compile-time evaluation.
 enum class Intrinsic : uint8_t { none, sin, cos, tan, exp, log, sqrt, floor, abs, pow, fma };
 Intrinsic find_intrinsic(Str name);
 
-enum class ByteIntrinsic : uint8_t { none, bytes_overlap, f32_from_bits, f64_from_bits, f32_bits, f64_bits, value_barrier, add_wrap, sub_wrap, mul_wrap, rotl, rotr, mul_wide, secure_zero, add_checked, sub_checked, mul_checked, add_sat, sub_sat, mul_sat };
+enum class ByteIntrinsic : uint8_t { none, bytes_overlap, f32_from_bits, f64_from_bits, f32_bits, f64_bits, value_barrier, add_wrap, sub_wrap, mul_wrap, rotl, rotr, mul_wide, secure_zero, add_checked, sub_checked, mul_checked, add_sat, sub_sat, mul_sat, is_ok, is_err };
 ByteIntrinsic find_byte_intrinsic(Str name);
 
 struct FieldInit {
@@ -585,6 +585,7 @@ struct Expr {
   int32_t ct_id = -1;         // ct_value: emitted as a static constant
   int32_t sum_variant = -1;
   int32_t ct_slot = -1;       // evaluator: pre-resolved frame.locals index for local ident
+  int32_t old_index = -1;     // old(expr): 0-based entry snapshot slot on enclosing ProcDecl
   Type propagate_type = nullptr; // exact admitted enclosing return type on try
 };
 
@@ -632,9 +633,15 @@ struct SwitchCase {
   uint64_t tag_value = 0;
 };
 struct EffectName { Str name; Loc loc; };
+struct ContractClause {
+  bool ensures = false;
+  Loc loc;
+  Expr *expr = nullptr;
+};
 
 struct ProcDecl {
   uint64_t ct_executed_mark = 0;  // the evaluator that last recorded entering it (Evaluator::executed)
+  uint64_t ct_committed_mark = 0; // the evaluator that last recorded a normal commit return (Evaluator::committed)
   uint64_t ct_cost_mark = 0;      // the evaluator whose cost row ct_cost_row is (Evaluator::costs, #12926)
   uint32_t ct_cost_row = 0;
   // The evaluator whose answer ct_lend is: bit i, parameter i may be passed
@@ -665,6 +672,9 @@ struct ProcDecl {
   bool effect_present = false, pure_decl = false;
   Loc effect_loc;
   Slice<EffectName> effect_names;
+  bool refusal_only = false;  // #refusal_only: dedicated error/abort helper exempt from E0948
+  int32_t old_count = 0;      // number of old(...) snapshots across #ensures
+  Slice<ContractClause> contracts;
 };
 
 struct Field {
@@ -768,6 +778,7 @@ struct CheckInput;
 struct File {
   bool has_transactions = false;
   bool has_leases = false;
+  bool has_contracts = false;
   Str bpf_license;       // #bpf_license "..."; (defaults to "GPL" under --bpf)
   ~File();
   std::shared_ptr<CtMemory> ct_memory = std::make_shared<CtMemory>();
@@ -826,6 +837,7 @@ struct EmitOptions {
   uint64_t split_unit = 512 << 10;  // --split-unit BYTES: one translation unit per this many bytes of procedures' C
 };
 bool lease_admit(const File *file);
+bool contract_admit(File *file, const EmitOptions &opts);
 bool freestanding_admit(const File *file, const EmitOptions &opts);
 bool bpf_admit(const File *file, const EmitOptions &opts);
 std::string emit_c(const File *file, const EmitOptions &opts);
@@ -916,6 +928,7 @@ struct CheckOutcome {
   std::string code, message;   // the failure's error code and message
   std::string counterexample;  // #forall: "a = 3, b = true"
   std::vector<const ProcDecl *> executed; // procedures actually entered by this check
+  std::vector<const ProcDecl *> committed; // procedures completing a non-refusal normal return in this check
   // A capacity the check exhausted (#12926): resource, limit, use, consumers, fix.
   std::shared_ptr<CapacityRefusal> capacity;
   // The check's use of its steps, traversal and value slots, with their consumers,

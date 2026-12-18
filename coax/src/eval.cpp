@@ -223,6 +223,7 @@ struct CtLocal {
 struct CtFrame {
   const ProcDecl *procedure = nullptr;
   std::vector<CtLocal> locals;
+  std::vector<Value> old_values;
 
   // The same answer as str_eq, without a memcmp call for the short, often
   // one-letter names most lookups compare.
@@ -314,6 +315,7 @@ struct Evaluator {
   std::string fail_code, fail_message;
   std::vector<Loc> calls;
   std::vector<const ProcDecl *> executed;      // in the order first entered
+  std::vector<const ProcDecl *> committed;     // in the order first committed
   // A procedure is in executed when its ct_executed_mark is this evaluator's.
   const uint64_t executed_mark = ++executed_marks;
   static inline uint64_t executed_marks = 0;
@@ -869,7 +871,10 @@ struct Evaluator {
       if (writable(p->params[i].type)) { bits = 0; break; }
       if (i < 64 && is_aggregate(p->params[i].type) && !small(p->params[i].type)) bits |= UINT64_C(1) << i;
     }
-    if (bits) lend_scan(p->body, p, &bits);
+    if (bits) {
+      for (const ContractClause &c : p->contracts) if (bits) lend_scan(c.expr, p, &bits);
+      if (bits) lend_scan(p->body, p, &bits);
+    }
     return p->ct_lend = bits;
   }
   // What clone() of a value would charge and hold: the visits, the storages
@@ -1284,12 +1289,19 @@ struct Evaluator {
     }
   }
   static void ensure_slots(ProcDecl *p) {
-    if (!p || p->ct_slot_mark || !p->body) return;
+    if (!p || p->ct_slot_mark || (!p->body && p->contracts.count == 0)) return;
     p->ct_slot_mark = 1;
     std::vector<Str> env;
     env.reserve((size_t)p->params.count + 16);
     for (int32_t i = 0; i < p->params.count; i++) env.push_back(p->params[i].name);
-    resolve_slots_stmt(p->body, env, false);
+    for (const ContractClause &c : p->contracts) if (!c.ensures) resolve_slots_expr(c.expr, env, false);
+    if (p->contracts.count > 0) {
+      const size_t mark = env.size();
+      if (p->ret != &T_VOID) env.push_back(Str{"result", 6});
+      for (const ContractClause &c : p->contracts) if (c.ensures) resolve_slots_expr(c.expr, env, false);
+      env.resize(mark);
+    }
+    if (p->body) resolve_slots_stmt(p->body, env, false);
   }
   static __attribute__((always_inline)) CtLocal *find_local(CtFrame &frame, const Expr *e) {
     const int32_t slot = e->ct_slot;
@@ -1547,6 +1559,7 @@ struct Evaluator {
         return &local->value;
       }
       case ExprKind::ct_value: return e->ct;
+      case ExprKind::old_: return &frame.old_values[(size_t)e->old_index];
       case ExprKind::field: {
         if (e->field_index < 0) break;
         auto located=place(e->lhs,frame,h,allow_calls,root);if(located.returning)return ExprOutcome::returned(std::move(located.returned_value));Value *base=located.value;
@@ -1659,6 +1672,14 @@ struct Evaluator {
         if (!tick(e->loc)) return SC_STOP;
         out = {e->type, 0, e->type == &T_F32 ? (double)(float)e->float_value : e->float_value};
         return SC_OK;
+      case ExprKind::old_:
+        if (scalar_type(e->type)) {
+          if (!tick(e->loc)) return SC_STOP;
+          const Value &v = frame.old_values[(size_t)e->old_index];
+          out = {v.type, v.bits, v.f};
+          return SC_OK;
+        }
+        break;
       case ExprKind::ident:
         if (!e->constant) {
           if (!tick(e->loc)) return SC_STOP;
@@ -2018,6 +2039,8 @@ struct Evaluator {
       case ExprKind::int_lit: case ExprKind::bool_lit: case ExprKind::enum_value:
       case ExprKind::float_lit: case ExprKind::string_lit: case ExprKind::ct_value:
         return literal(e);
+      case ExprKind::old_:
+        return clone(frame.old_values[(size_t)e->old_index]);
       case ExprKind::ident:
       case ExprKind::field:
       case ExprKind::index: {
@@ -2078,6 +2101,10 @@ struct Evaluator {
             return r;
           }
           if(e->byte_intrinsic == ByteIntrinsic::value_barrier){r.bits=a.bits;return r;}
+          if(e->byte_intrinsic == ByteIntrinsic::is_ok || e->byte_intrinsic == ByteIntrinsic::is_err) {
+            if(!valid_sum(a,e->loc))return {};
+            return scalar(&T_BOOL, a.sum_tag == (e->byte_intrinsic == ByteIntrinsic::is_ok ? 0u : 1u));
+          }
           if(e->byte_intrinsic == ByteIntrinsic::mul_wide) {
             CT_EVAL(b,e->args[1]);
             unsigned __int128 product=(unsigned __int128)a.bits*b.bits;
@@ -2130,7 +2157,7 @@ struct Evaluator {
           err(e->loc, "E0404", "compile-time execution cannot perform output or host I/O");
           return {};
         }
-        if (e->proc->foreign) {
+        if (e->proc->foreign && e->proc->contracts.count == 0) {
           err(e->loc, "E0404", "compile-time execution cannot call the host procedure '" + to_std(e->proc->name) + "'");
           return {};
         }
@@ -2197,7 +2224,7 @@ struct Evaluator {
           callee.locals.push_back({e->proc->params[i].name, std::move(value), true});
         }
         args_cost.finish();
-        if (quiet && e->proc->ct_executed_mark != executed_mark) { e->proc->ct_executed_mark = executed_mark; executed.push_back(e->proc); }
+        if (!e->proc->foreign && quiet && e->proc->ct_executed_mark != executed_mark) { e->proc->ct_executed_mark = executed_mark; executed.push_back(e->proc); }
         calls.push_back(e->loc);
         peak_calls = std::max(peak_calls, calls.size());
         Value result;
@@ -2206,7 +2233,59 @@ struct Evaluator {
         const bool recursive = profile && std::find(frames.begin(), frames.end(), e->proc) != frames.end();
         if (profile) frames.push_back(e->proc);
         ensure_slots(e->proc);
-        stmt(e->proc->body, callee, &result);
+        if (e->proc->contracts.count > 0) {
+          for (const ContractClause &c : e->proc->contracts) {
+            if (c.ensures || failed) continue;
+            Value cond = expr(c.expr, callee, true);
+            if (!failed && !cond.bits) err(c.loc, "E0406", "#requires contract failed in '" + to_std(e->proc->name) + "'");
+          }
+          if (!failed && e->proc->old_count > 0) {
+            callee.old_values.resize((size_t)e->proc->old_count);
+            std::function<void(Expr *)> capture_old = [&](Expr *node) {
+              if (!node || failed) return;
+              if (node->kind == ExprKind::old_) {
+                callee.old_values[(size_t)node->old_index] = expr(node->lhs, callee, true);
+                return;
+              }
+              capture_old(node->lhs);
+              capture_old(node->rhs);
+              capture_old(node->third);
+              for (Expr *a : node->args) capture_old(a);
+              for (FieldInit &f : node->fields) capture_old(f.value);
+            };
+            for (const ContractClause &c : e->proc->contracts) {
+              if (c.ensures) capture_old(c.expr);
+            }
+          }
+        }
+        if (!failed && e->proc->foreign) {
+          err(e->loc, "E0404", "compile-time execution cannot call the host procedure '" + to_std(e->proc->name) + "'");
+        }
+        if (!failed && !e->proc->foreign) {
+          stmt(e->proc->body, callee, &result);
+        }
+        if (!failed && !e->proc->foreign && e->proc->contracts.count > 0) {
+          bool any_ensures = false;
+          for (const ContractClause &c : e->proc->contracts) if (c.ensures) { any_ensures = true; break; }
+          if (any_ensures) {
+            callee.locals.resize((size_t)e->proc->params.count);
+            if (e->proc->ret != &T_VOID) callee.locals.push_back({Str{"result", 6}, clone(result), true});
+            for (const ContractClause &c : e->proc->contracts) {
+              if (!c.ensures || failed) continue;
+              Value cond = expr(c.expr, callee, true);
+              if (!failed && !cond.bits) err(c.loc, "E0406", "#ensures contract failed in '" + to_std(e->proc->name) + "'");
+            }
+          }
+        }
+        if (!failed && !e->proc->foreign && quiet && e->proc->ct_committed_mark != executed_mark) {
+          const bool commit = e->proc->ret->kind == TypeKind::result ? result.sum_tag == 0
+                            : e->proc->ret->kind == TypeKind::optional ? result.sum_tag == 1
+                            : true;
+          if (commit) {
+            e->proc->ct_committed_mark = executed_mark;
+            committed.push_back(e->proc);
+          }
+        }
         if (profile) {
           frames.pop_back();
           StepProfileRow &row = profiled[e->proc];
@@ -2795,6 +2874,7 @@ struct Evaluator {
       add_span(src_p->loc, src_p->end);
       walk_t(p->ret);
       for (const Param &prm : p->params) walk_t(prm.type);
+      for (const ContractClause &c : p->contracts) walk_e(c.expr);
       walk_s(p->body);
     };
     walk_e = [&](const Expr *e) {
@@ -3203,6 +3283,7 @@ struct Evaluator {
       if (cursor.reason) err(c->loc, "E0400", "invalid finite-domain cursor");
     }
     out.executed = std::move(executed);
+    out.committed = std::move(committed);
     out.passed = !failed;
     out.steps = steps;
     out.budget = max_steps;

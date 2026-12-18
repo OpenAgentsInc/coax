@@ -899,6 +899,14 @@ struct ComputeAdmission {
   void proc(const ProcDecl *p) {
     for (const ProcDecl *q : done) if (q == p) return;
     done.push_back(p);
+    if (p->contracts.count > 0 || p->refusal_only) {
+      const Loc loc = p->contracts.count > 0 ? p->contracts[0].loc : p->loc;
+      error_at(file->src, loc, metal ? "E0702" : "E0700",
+               std::string("procedure contracts are outside the ") + (metal ? "Metal" : "CUDA") + " compute subset",
+               std::string(metal ? MT_fix().data : CU_fix().data, (size_t)(metal ? MT_fix().count : CU_fix().count)));
+      ok = false;
+      return;
+    }
     uint32_t r = CU_procedure(p->foreign);
     if (r) { refuse(p->loc, r); return; }
     if (p->export_c) {

@@ -519,9 +519,17 @@ CK_borrow_returns :: (c:CK_Context) #effects(all) {
 // These indexes are recorded by existing typed binding/traversal only.
 CK_declare_id :: (c:CK_Context,name:string,ty:int,loc:CK_Loc,immutable:string,decl:int) #effects(all) {before:=c.state[0].local_count;CK_declare(c,name,ty,loc,immutable);if c.state[0].local_count==before+1 {c.locals[before].decl=decl;c.nodes[decl].borrow_owner=c.state[0].current;}}
 CK_borrow_root :: (c:CK_Context,id:int)->int #effects(all) {if id<2 {return 0;}e:=c.nodes[id];if e.kind==CK_Tag.expr_ident {return e.borrow_binding;}if e.kind==CK_Tag.expr_field || e.kind==CK_Tag.expr_index || e.kind==CK_Tag.expr_slice || e.kind==CK_Tag.expr_cast {return CK_borrow_root(c,e.a);}return 0;}
-CK_borrow_call :: (c:CK_Context,id:int) #effects(all) {owner:=c.state[0].current;if owner<2 || c.nodes[id].borrow_owner!=0 || c.nodes[id].kind!=CK_Tag.expr_call {return;}c.nodes[id].borrow_owner=owner;c.nodes[id].borrow_next=c.nodes[owner].borrow_calls;if c.nodes[id].borrow_next!=0 {c.nodes[c.nodes[id].borrow_next].borrow_previous=id;}c.nodes[id].borrow_previous=0;c.nodes[owner].borrow_calls=id;}
+CK_borrow_call :: (c:CK_Context,id:int) #effects(all) {owner:=c.state[0].current;if owner<2 || c.state[0].contract_mode!=0 || c.nodes[id].borrow_owner!=0 || c.nodes[id].kind!=CK_Tag.expr_call {return;}c.nodes[id].borrow_owner=owner;c.nodes[id].borrow_next=c.nodes[owner].borrow_calls;if c.nodes[id].borrow_next!=0 {c.nodes[c.nodes[id].borrow_next].borrow_previous=id;}c.nodes[id].borrow_previous=0;c.nodes[owner].borrow_calls=id;}
 CK_borrow_write :: (c:CK_Context,id:int) #effects(all) {if c.nodes[id].borrow_owner!=0 {return;}owner:=c.state[0].current;if owner<2 {return;}c.nodes[id].borrow_owner=owner;c.nodes[id].borrow_writes=c.nodes[owner].borrow_writes;c.nodes[owner].borrow_writes=id;decl:=CK_borrow_root(c,c.nodes[id].c);if decl!=0 {c.nodes[id].borrow_next=c.nodes[decl].borrow_writes;c.nodes[decl].borrow_writes=id;}}
-CK_borrow_return :: (c:CK_Context,id:int) #effects(all) {if c.nodes[id].borrow_owner!=0 {return;}owner:=c.state[0].current;if owner<2 {return;}c.nodes[id].borrow_owner=owner;c.nodes[id].borrow_next=c.nodes[owner].borrow_returns;c.nodes[owner].borrow_returns=id;}
+CK_borrow_return :: (c:CK_Context,id:int) #effects(all) {if c.nodes[id].borrow_owner!=0 || c.state[0].contract_mode!=0 {return;}owner:=c.state[0].current;if owner<2 {return;}c.nodes[id].borrow_owner=owner;c.nodes[id].borrow_next=c.nodes[owner].borrow_returns;c.nodes[owner].borrow_returns=id;}
+#test "contract expressions do not record borrow call or return edges on their owning procedure" {
+  nodes:[8]CK_Node;state:=[1]CK_State.[CK_State.{current=2,contract_mode=1}];c:=CK_Context.{nodes=nodes[..],state=state[..]};
+  nodes[2]=CK_Node.{kind=CK_Tag.proc};nodes[3]=CK_Node.{kind=CK_Tag.expr_call};nodes[4]=CK_Node.{kind=CK_Tag.stmt_return};
+  CK_borrow_call(c,3);CK_borrow_return(c,4);
+  #assert nodes[2].borrow_calls==0 && nodes[2].borrow_returns==0 && nodes[3].borrow_owner==0 && nodes[4].borrow_owner==0;
+  state[0].contract_mode=0;CK_borrow_call(c,3);CK_borrow_return(c,4);
+  #assert nodes[2].borrow_calls==3 && nodes[2].borrow_returns==4 && nodes[3].borrow_owner==2 && nodes[4].borrow_owner==2;
+}
 
 
 

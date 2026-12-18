@@ -589,6 +589,7 @@ struct DeclHashTable {
       b.u8(0);
     }
     if (e->kind == ExprKind::ct_value) encode_ct_value(b, e->ct);
+    if (e->kind == ExprKind::old_) b.i32(e->old_index);
     encode_type_expr(b, e->type_expr);
     encode_expr(b, e->lhs);
     encode_expr(b, e->rhs);
@@ -686,6 +687,7 @@ struct DeclHashTable {
   void collect_ct_callees_proc(const ProcDecl *p, std::unordered_set<const void *> &seen, std::vector<std::string> *deps) {
     if (!p || !seen.insert(p).second) return;
     deps->push_back("P:" + get_proc_key(p) + ":" + get_proc_body(p));
+    for (const ContractClause &c : p->contracts) collect_ct_callees_expr(c.expr, seen, deps);
     collect_ct_callees_stmt(p->body, seen, deps);
   }
 
@@ -885,6 +887,8 @@ struct DeclHashTable {
     b.b(p->bpf_helper_has_id);
     b.u64(p->bpf_helper_id);
     b.b(p->generic);
+    b.b(p->refusal_only);
+    b.i32(p->old_count);
     b.b(p->effect_present);
     b.b(p->pure_decl);
     b.i32(p->effect_names.count);
@@ -897,6 +901,11 @@ struct DeclHashTable {
     }
     b.str_view(hash_type(p->ret));
     encode_type_expr(b, p->ret_expr);
+    b.i32(p->contracts.count);
+    for (int32_t i = 0; i < p->contracts.count; i++) {
+      b.b(p->contracts[i].ensures);
+      encode_expr(b, p->contracts[i].expr);
+    }
     visiting_iface.erase(p);
     std::string h = b.finish();
     proc_iface.emplace(p, h);
@@ -916,6 +925,7 @@ struct DeclHashTable {
     std::vector<std::string> run_deps;
     for (int32_t i = 0; i < p->params.count; i++) find_run_sites_type_expr(p->params[i].type_expr, seen, &run_deps);
     find_run_sites_type_expr(p->ret_expr, seen, &run_deps);
+    for (const ContractClause &c : p->contracts) find_run_sites_expr(c.expr, seen, &run_deps);
     find_run_sites_stmt(p->body, seen, &run_deps);
     std::sort(run_deps.begin(), run_deps.end());
     run_deps.erase(std::unique(run_deps.begin(), run_deps.end()), run_deps.end());
@@ -1051,6 +1061,7 @@ struct DeclHashTable {
           walk_t(prm.type);
           walk_te(prm.type_expr);
         }
+        for (const ContractClause &c : p->contracts) walk_e(c.expr);
         walk_s(p->body);
       };
 
@@ -1175,6 +1186,7 @@ struct CachedCheckVerdict {
   bool was_native = false;
   uint64_t delta_slots = 0, delta_containers = 0, delta_strings = 0;
   std::vector<const ProcDecl *> executed;
+  std::vector<const ProcDecl *> committed;
 };
 
 static bool load_check_verdict(const std::string &dir, const std::string &key, const File *file,
@@ -1202,13 +1214,13 @@ static bool load_check_verdict(const std::string &dir, const std::string &key, c
         return false;
       rec.was_native = (nat == 1);
       got_meta = true;
-    } else if (fields[0] == "exec") {
+    } else if (fields[0] == "exec" || fields[0] == "commit") {
       if (fields.size() != 2) return false;
       std::string pk;
       if (!unescape_field(fields[1], &pk)) return false;
       auto it = tbl.proc_by_key.find(pk);
       if (it == tbl.proc_by_key.end() || !it->second) return false;
-      rec.executed.push_back(it->second);
+      (fields[0] == "commit" ? rec.committed : rec.executed).push_back(it->second);
     } else {
       return false;
     }
@@ -1233,19 +1245,29 @@ static bool load_check_verdict(const std::string &dir, const std::string &key, c
 static void store_check_verdict(const std::string &dir, const std::string &key, const DeclHashTable &tbl,
                                 uint64_t cases, uint64_t steps, uint64_t budget, bool was_native,
                                 uint64_t delta_slots, uint64_t delta_containers, uint64_t delta_strings,
-                                const std::vector<const ProcDecl *> &executed) {
+                                const std::vector<const ProcDecl *> &executed,
+                                const std::vector<const ProcDecl *> &committed) {
   if (dir.empty() || key.empty() || check_cache_disabled()) return;
   if (budget > 0 && capacity_near(steps, budget)) return;
-  std::vector<std::string> proc_keys;
+  std::vector<std::string> proc_keys, com_keys;
   proc_keys.reserve(executed.size());
+  com_keys.reserve(committed.size());
   for (const ProcDecl *p : executed) {
     if (!p) continue;
     auto it = tbl.proc_key.find(p);
     if (it == tbl.proc_key.end()) return;
     proc_keys.push_back(it->second);
   }
+  for (const ProcDecl *p : committed) {
+    if (!p) continue;
+    auto it = tbl.proc_key.find(p);
+    if (it == tbl.proc_key.end()) return;
+    com_keys.push_back(it->second);
+  }
   std::sort(proc_keys.begin(), proc_keys.end());
   proc_keys.erase(std::unique(proc_keys.begin(), proc_keys.end()), proc_keys.end());
+  std::sort(com_keys.begin(), com_keys.end());
+  com_keys.erase(std::unique(com_keys.begin(), com_keys.end()), com_keys.end());
 
   std::string body = "meta\t" + std::to_string(cases) + "\t" + std::to_string(steps) + "\t" +
                      std::to_string(budget) + "\t" + (was_native ? "1" : "0") + "\t" +
@@ -1253,6 +1275,9 @@ static void store_check_verdict(const std::string &dir, const std::string &key, 
                      std::to_string(delta_strings) + "\n";
   for (const std::string &pk : proc_keys) {
     body += "exec\t" + escape_field(pk) + "\n";
+  }
+  for (const std::string &ck : com_keys) {
+    body += "commit\t" + escape_field(ck) + "\n";
   }
   write_signed_record(dir, key, "coax.check-verdict.v1", body);
 }
@@ -1486,7 +1511,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
     return fast_lexically_relative(src->units[(size_t)u]->canonical, base);
   };
 
-  bool unit0_checks_effects = file->has_transactions;
+  bool unit0_checks_effects = file->has_transactions || file->has_contracts;
   for (const ProcDecl *p : file->procs) {
     const ProcDecl *bp = p->origin ? p->origin : p;
     if (source_unit_index(src, bp->loc) == 0 && (p->effect_present || p->pure_decl)) {
@@ -1596,6 +1621,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
           walk_t(prm.type, exec_ctx);
           walk_te(prm.type_expr, exec_ctx);
         }
+        for (const ContractClause &c : p->contracts) walk_e(c.expr, exec_ctx);
         walk_s(p->body, exec_ctx);
       }
       return;
@@ -1615,7 +1641,10 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
     }
     if (ou == 0 || body_influences_caller) {
       auto &vis = body_influences_caller ? visited_exec : visited_sig;
-      if (vis.insert(p).second) walk_s(p->body, body_influences_caller);
+      if (vis.insert(p).second) {
+        for (const ContractClause &c : p->contracts) walk_e(c.expr, body_influences_caller);
+        walk_s(p->body, body_influences_caller);
+      }
     }
   };
 
@@ -1953,6 +1982,9 @@ static void cutoff_prefill_checks(File *file, uint64_t max_steps, const std::vec
     for (const ProcDecl *p : rec.executed) {
       if (proc_set.count(p)) pc.executed.push_back(p);
     }
+    for (const ProcDecl *p : rec.committed) {
+      if (proc_set.count(p)) pc.committed.push_back(p);
+    }
     g_check_reuse.reused++;
   }
 #else
@@ -1985,7 +2017,7 @@ static void cutoff_parallel_lookup(File *file, uint64_t max_steps, uint64_t star
           start_strings + rec.delta_strings > CB_string_live_limit() || capacity_near(start_strings + rec.delta_strings, CB_string_live_limit()))
         continue;
     }
-    std::vector<uint64_t> rep(report_fields + rec.executed.size(), 0);
+    std::vector<uint64_t> rep(report_fields + rec.executed.size() + rec.committed.size(), 0);
     rep[0] = report_magic;
     rep[1] = 1;  // PASSED
     rep[2] = rec.steps;
@@ -1999,7 +2031,9 @@ static void cutoff_parallel_lookup(File *file, uint64_t max_steps, uint64_t star
     rep[10] = start_containers;
     rep[11] = start_strings;
     rep[15] = rec.executed.size();
+    rep[16] = rec.committed.size();
     for (size_t k = 0; k < rec.executed.size(); k++) rep[report_fields + k] = (uint64_t)(uintptr_t)rec.executed[k];
+    for (size_t k = 0; k < rec.committed.size(); k++) rep[report_fields + rec.executed.size() + k] = (uint64_t)(uintptr_t)rec.committed[k];
     (*reports)[i] = std::move(rep);
     (*prefilled)[i] = true;
     g_check_reuse.reused++;
@@ -2012,17 +2046,18 @@ static void cutoff_parallel_lookup(File *file, uint64_t max_steps, uint64_t star
 
 static void cutoff_save_check_verdict(const File *file, const std::string &key, uint64_t cases, uint64_t steps,
                                       uint64_t budget, bool was_native, uint64_t delta_slots, uint64_t delta_containers,
-                                      uint64_t delta_strings, const std::vector<const ProcDecl *> &executed) {
+                                      uint64_t delta_strings, const std::vector<const ProcDecl *> &executed,
+                                      const std::vector<const ProcDecl *> &committed) {
 #ifndef COAX_BOOTSTRAP_IMPORTER
   if (check_cache_disabled() || key.empty() || !g_evidence.path.empty() || native_mode() == NativeMode::compare) return;
   const std::string dir = library_cache_dir();
   if (dir.empty()) return;
   auto tbl = cutoff_detail::ensure_decl_table(file);
   cutoff_detail::store_check_verdict(dir, key, *tbl, cases, steps, budget, was_native,
-                                     delta_slots, delta_containers, delta_strings, executed);
+                                     delta_slots, delta_containers, delta_strings, executed, committed);
 #else
   (void)file; (void)key; (void)cases; (void)steps; (void)budget; (void)was_native;
-  (void)delta_slots; (void)delta_containers; (void)delta_strings; (void)executed;
+  (void)delta_slots; (void)delta_containers; (void)delta_strings; (void)executed; (void)committed;
 #endif
 }
 

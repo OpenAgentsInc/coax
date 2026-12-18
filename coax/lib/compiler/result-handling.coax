@@ -150,6 +150,7 @@ CF_expr :: (f:CF_Context,id:int,consume:bool) #effects(all) {
  if e.kind==CK_Tag.expr_or_else {CF_expr(f,e.a,true);if CF_ok(f) {CF_choice(f,0,e.b,CF_Mode.read,e.loc);}return;}
  if e.kind==CK_Tag.expr_ifx {CF_read(f,e.a);if CF_ok(f) {CF_choice(f,e.b,e.c,ifx consume then CF_Mode.transfer else CF_Mode.read,e.loc);}return;}
  if e.kind==CK_Tag.expr_binary && (e.op==50 || e.op==51) {CF_read(f,e.a);if CF_ok(f) {CF_choice(f,0,e.b,CF_Mode.read,e.loc);}return;}
+ if e.kind==CK_Tag.expr_call && e.byte_intrinsic>=20 {CF_expr(f,e.head,true);return;}
  if e.kind==CK_Tag.expr_call {
   saved:=f.state[0].arguments;defer f.state[0].arguments=saved;
   // Node zero is the canonical null procedure, with no formal parameters.
@@ -329,4 +330,12 @@ CK_results :: (c:CK_Context) #effects(all) {
  c:=CK_Context.{nodes=nodes[..],types=types[..],errors=errors[..],state=ck[..]};f:=CF_Context.{c=c,flow=RF_Context.{words=words[..],count=0,state=rs[..]},state=cs[..]};
  #assert RF_init(f.flow);nodes[2]=CK_Node.{kind=CK_Tag.stmt_transaction,c=3};nodes[3]=CK_Node.{kind=CK_Tag.stmt_return};
  CF_stmt(f,2);#assert CF_ok(f) && !cs[0].alive && ck[0].depth==0;
+}
+#forall "is_ok and is_err intrinsics consume their Result argument while lower intrinsics read" op:19..<22 {
+ nodes:[8]CK_Node;types:[17]CK_Type;errors:[4]CK_Error;ck:=[1]CK_State.[CK_State.{used=7,type_count=17}];words:[8]int;rs:[1]RF_State;cs:[1]CF_State;
+ for i:0..<16 {types[i]=CK_builtin(i);}types[16]=CK_Type.{kind=CK_Kind.result,elem=11,sum_error=12};
+ c:=CK_Context.{nodes=nodes[..],types=types[..],errors=errors[..],state=ck[..]};f:=CF_Context.{c=c,flow=RF_Context.{words=words[..],count=1,state=rs[..]},state=cs[..]};
+ #assert RF_init(f.flow) && RF_register(f.flow,0,3,0) && RF_set(f.flow,0,1);
+ nodes[3]=CK_Node.{kind=CK_Tag.param,type=16};nodes[5]=CK_Node.{kind=CK_Tag.expr_call,type=2,byte_intrinsic=cast(u32)op,head=6};nodes[6]=CK_Node.{kind=CK_Tag.expr_ident,type=16,borrow_binding=3};
+ CF_read(f,5);if op>=20 {#assert CF_ok(f) && RF_get(f.flow,0)==2;}else {#assert ck[0].error_count==1 && errors[0].code=="E0907";}
 }

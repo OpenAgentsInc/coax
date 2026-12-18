@@ -59,6 +59,7 @@ struct NativeResult {
   int64_t line = 0;
   std::string what, path;
   std::vector<const ProcDecl *> executed;
+  std::vector<const ProcDecl *> committed;
 };
 // The check cache keys' mark of native checks ("" when off), so a verdict
 // native code gave is never taken by an evaluator-only compile, or back.
@@ -99,6 +100,7 @@ struct NativeWalk {
   void proc(const ProcDecl *p) {
     if (!p || have->count(p) || !seen.insert(p).second) return;
     added.push_back(p);
+    for (const ContractClause &c : p->contracts) expr(c.expr);
     if (p->body) stmt(p->body);
   }
   void expr(const Expr *e) {
@@ -429,12 +431,15 @@ static void native_run(File *file, const std::vector<bool> &want, uint64_t steps
       char *end;
       strtoll(at, &end, 10);
       out.cases = strtoull(end, &end, 10);
+      bool in_committed = false;
       for (;;) {
         while (*end == ' ') end++;
         if (!*end) break;
+        if (*end == '|') { in_committed = true; end++; continue; }
         const size_t id = strtoull(end, &end, 10);
         // A check's own body is no procedure the check ran (the evaluator names only what a call entered).
-        if (id < plan.procedures.size() && !check_bodies.count(plan.procedures[id])) out.executed.push_back(plan.procedures[id]);
+        if (id < plan.procedures.size() && !check_bodies.count(plan.procedures[id]))
+          (in_committed ? out.committed : out.executed).push_back(plan.procedures[id]);
       }
       g_native.passed++;
       k.start = (size_t)k.current + jobs;
@@ -560,6 +565,11 @@ static void native_compare(const File *file, size_t i, const CheckDecl *c, const
   if (nr.state == NativeResult::not_run) verdict = "evaluator-only";
   else if (nr.state == NativeResult::passed && !r.passed) verdict = r.code == "E0400" ? "native-only-budget" : "disagree";
   else if (nr.state == NativeResult::trapped && r.passed) verdict = "disagree";
+  else if (nr.state == NativeResult::passed && r.passed) {
+    std::set<const ProcDecl *> ne(nr.executed.begin(), nr.executed.end()), ee(r.executed.begin(), r.executed.end());
+    std::set<const ProcDecl *> nc(nr.committed.begin(), nr.committed.end()), ec(r.committed.begin(), r.committed.end());
+    if (ne != ee || nc != ec) verdict = "disagree";
+  }
   else if (nr.state != NativeResult::passed && nr.state != NativeResult::trapped) verdict = "fallback";
   if (verdict == "disagree")
     fprintf(stderr, "coax: native check disagrees: %s %s: native %s%s%s, evaluator %s%s\n", c->forall ? "#forall" : "#test", to_std(c->name).c_str(),

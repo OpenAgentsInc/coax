@@ -98,7 +98,7 @@ struct EffectFacts {
         if(e->builtin_print)site(1,e->loc);
         if(e->byte_intrinsic==ByteIntrinsic::secure_zero)site(2,e->loc);
         if(e->byte_intrinsic==ByteIntrinsic::bytes_overlap)site(9,e->loc);
-        if(e->byte_intrinsic!=ByteIntrinsic::none)site(12,e->loc);
+        if(e->byte_intrinsic!=ByteIntrinsic::none && e->byte_intrinsic!=ByteIntrinsic::is_ok && e->byte_intrinsic!=ByteIntrinsic::is_err)site(12,e->loc);
         if(e->intrinsic!=Intrinsic::none)site(7,e->loc);
         if(e->proc){auto it=ids.find(e->proc);edges.push_back({current,it==ids.end()?-1:it->second});edge_locations.push_back(e->loc);}
         else if(!e->builtin_print && e->byte_intrinsic==ByteIntrinsic::none && e->intrinsic==Intrinsic::none)site(3,e->loc);
@@ -123,6 +123,8 @@ struct EffectFacts {
       case ExprKind::null_:if(!language)site(3,e->loc);return;
       case ExprKind::or_else:
         if(!language)site(3,e->loc);expression(e->lhs);expression(e->rhs);return;
+      case ExprKind::old_:
+        expression(e->lhs);return;
     }
     site(3,e->loc);
   }
