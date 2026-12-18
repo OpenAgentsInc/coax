@@ -1,0 +1,418 @@
+// Adversarial shape, poisoned canary, IEEE-754 ULP, and quantization corner
+// helpers for #ref_of scalar-reference twin differential verification (#22).
+#authority;
+
+RT_ULP_INF :: cast(u64)0xffffffffffffffff;
+RT_CANARY_F32_BITS :: cast(u32)0xce5a5a5a;
+RT_CANARY_S32 :: cast(s32)-1515870811;
+
+RtDiffF32 :: struct {
+    ok: bool;
+    index: int;
+    actual: f32;
+    expected: f32;
+    abs_err: f32;
+    ulp_err: u64;
+}
+
+rt_order_f32_bits :: (u: u32) -> u32 #effects(reads, writes, traps) {
+    if (u & 0x80000000) != 0 {
+        return add_wrap(u ^ 0xffffffff, 1);
+    }
+    return u | 0x80000000;
+}
+
+rt_order_f64_bits :: (u: u64) -> u64 #effects(reads, writes, traps) {
+    if (u & 0x8000000000000000) != 0 {
+        return add_wrap(u ^ 0xffffffffffffffff, 1);
+    }
+    return u | 0x8000000000000000;
+}
+
+rt_is_nan_f32_bits :: (u: u32) -> bool #effects(reads, writes, traps) {
+    return (u & 0x7f800000) == 0x7f800000 && (u & 0x007fffff) != 0;
+}
+
+rt_is_inf_f32_bits :: (u: u32) -> bool #effects(reads, writes, traps) {
+    return (u & 0x7fffffff) == 0x7f800000;
+}
+
+rt_is_nan_f64_bits :: (u: u64) -> bool #effects(reads, writes, traps) {
+    return (u & 0x7ff0000000000000) == 0x7ff0000000000000 && (u & 0x000fffffffffffff) != 0;
+}
+
+rt_is_inf_f64_bits :: (u: u64) -> bool #effects(reads, writes, traps) {
+    return (u & 0x7fffffffffffffff) == 0x7ff0000000000000;
+}
+
+rt_ulp_diff_f32_bits :: (ua: u32, ub: u32) -> u64 #effects(reads, writes, traps) {
+    na := rt_is_nan_f32_bits(ua);
+    nb := rt_is_nan_f32_bits(ub);
+    if na && nb { return 0; }
+    if na || nb { return RT_ULP_INF; }
+    if rt_is_inf_f32_bits(ua) || rt_is_inf_f32_bits(ub) {
+        if ua == ub { return 0; }
+        return RT_ULP_INF;
+    }
+    oa := rt_order_f32_bits(ua);
+    ob := rt_order_f32_bits(ub);
+    if oa >= ob { // mutant: equivalent (at oa == ob the difference is 0 in both branches)
+        return cast(u64)(oa - ob);
+    }
+    return cast(u64)(ob - oa);
+}
+
+rt_ulp_diff_f64_bits :: (ua: u64, ub: u64) -> u64 #effects(reads, writes, traps) {
+    na := rt_is_nan_f64_bits(ua);
+    nb := rt_is_nan_f64_bits(ub);
+    if na && nb { return 0; }
+    if na || nb { return RT_ULP_INF; }
+    if rt_is_inf_f64_bits(ua) || rt_is_inf_f64_bits(ub) {
+        if ua == ub { return 0; }
+        return RT_ULP_INF;
+    }
+    oa := rt_order_f64_bits(ua);
+    ob := rt_order_f64_bits(ub);
+    if oa >= ob { // mutant: equivalent (at oa == ob the difference is 0 in both branches)
+        return oa - ob;
+    }
+    return ob - oa;
+}
+
+rt_ulp_diff_f32 :: (a: f32, b: f32) -> u64 #effects(reads, writes, traps) {
+    return rt_ulp_diff_f32_bits(f32_bits(a), f32_bits(b));
+}
+
+rt_ulp_diff_f64 :: (a: f64, b: f64) -> u64 #effects(reads, writes, traps) {
+    return rt_ulp_diff_f64_bits(f64_bits(a), f64_bits(b));
+}
+
+rt_abs_f32 :: (x: f32) -> f32 #effects(reads, writes, traps) {
+    return f32_from_bits(f32_bits(x) & 0x7fffffff);
+}
+
+rt_abs_f64 :: (x: f64) -> f64 #effects(reads, writes, traps) {
+    return f64_from_bits(f64_bits(x) & 0x7fffffffffffffff);
+}
+
+rt_close_f32 :: (actual: f32, expected: f32, max_ulp: u64, abs_tol: f32, rel_tol: f32) -> bool #effects(reads, writes, traps) {
+    u := rt_ulp_diff_f32(actual, expected);
+    if u <= max_ulp { return true; }
+    err := rt_abs_f32(actual - expected);
+    return err <= abs_tol || err <= rel_tol * rt_abs_f32(expected);
+}
+
+rt_close_f64 :: (actual: f64, expected: f64, max_ulp: u64, abs_tol: f64, rel_tol: f64) -> bool #effects(reads, writes, traps) {
+    u := rt_ulp_diff_f64(actual, expected);
+    if u <= max_ulp { return true; }
+    err := rt_abs_f64(actual - expected);
+    return err <= abs_tol || err <= rel_tol * rt_abs_f64(expected);
+}
+
+rt_diff_f32 :: (actual: []f32, expected: []f32, max_ulp: u64, abs_tol: f32, rel_tol: f32) -> RtDiffF32 #effects(reads, writes, traps) {
+    if actual.count != expected.count {
+        return RtDiffF32.{ok = false, index = -1, actual = 0.0f32, expected = 0.0f32, abs_err = 0.0f32, ulp_err = RT_ULP_INF};
+    }
+    for i: 0..<actual.count {
+        a := actual[i];
+        b := expected[i];
+        if !rt_close_f32(a, b, max_ulp, abs_tol, rel_tol) {
+            return RtDiffF32.{ok = false, index = i, actual = a, expected = b, abs_err = rt_abs_f32(a - b), ulp_err = rt_ulp_diff_f32(a, b)};
+        }
+    }
+    return RtDiffF32.{ok = true, index = -1, actual = 0.0f32, expected = 0.0f32, abs_err = 0.0f32, ulp_err = 0};
+}
+
+rt_canary_word_f32 :: (idx: int) -> f32 #effects(reads, writes, traps) {
+    tag := cast(u32)(idx & 255);
+    return f32_from_bits(RT_CANARY_F32_BITS ^ tag);
+}
+
+rt_canary_fill_f32 :: (buf: []f32) #effects(reads, writes, traps) {
+    for i: 0..<buf.count {
+        buf[i] = rt_canary_word_f32(i);
+    }
+}
+
+rt_canary_check_f32 :: (buf: []f32, active_off: int, active_len: int) -> int #effects(reads, writes, traps) {
+    if active_off < 0 || active_len < 0 || active_off > buf.count || active_len > buf.count - active_off {
+        return -2;
+    }
+    for i: 0..<active_off {
+        if f32_bits(buf[i]) != f32_bits(rt_canary_word_f32(i)) {
+            return i;
+        }
+    }
+    tail_start := active_off + active_len;
+    for i: tail_start..<buf.count {
+        if f32_bits(buf[i]) != f32_bits(rt_canary_word_f32(i)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+rt_canary_word_s32 :: (idx: int) -> s32 #effects(reads, writes, traps) {
+    return RT_CANARY_S32 ^ cast(s32)(idx & 255);
+}
+
+rt_canary_fill_s32 :: (buf: []s32) #effects(reads, writes, traps) {
+    for i: 0..<buf.count {
+        buf[i] = rt_canary_word_s32(i);
+    }
+}
+
+rt_canary_check_s32 :: (buf: []s32, active_off: int, active_len: int) -> int #effects(reads, writes, traps) {
+    if active_off < 0 || active_len < 0 || active_off > buf.count || active_len > buf.count - active_off {
+        return -2;
+    }
+    for i: 0..<active_off {
+        if buf[i] != rt_canary_word_s32(i) {
+            return i;
+        }
+    }
+    tail_start := active_off + active_len;
+    for i: tail_start..<buf.count {
+        if buf[i] != rt_canary_word_s32(i) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Canonical tail/tile boundary dimensions covering remainder paths (1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 195).
+rt_tail_dim :: (idx: int) -> int #effects(reads, writes, traps) {
+    dims := [16]int.[1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 195];
+    return dims[idx & 15];
+}
+
+rt_prng_mix :: (seed: u64, idx: int) -> u64 #effects(reads, writes, traps) {
+    z := add_wrap(seed, mul_wrap(add_wrap(cast,trunc(u64)idx, 1), 0x9e3779b97f4a7c15));
+    z = mul_wrap(z ^ (z >> 30), 0xbf58476d1ce4e5b9);
+    z = mul_wrap(z ^ (z >> 27), 0x94d049bb133111eb);
+    return z ^ (z >> 31);
+}
+
+rt_adv_s8 :: (seed: u64, idx: int) -> s8 #effects(reads, writes, traps) {
+    corners := [8]s8.[-128, 127, 0, -1, 1, -64, 64, -7];
+    if idx >= 0 && idx < 8 {
+        return corners[idx];
+    }
+    r := rt_prng_mix(seed, idx);
+    return cast,trunc(s8)(r & 255);
+}
+
+rt_adv_u4_pair :: (seed: u64, idx: int) -> u8 #effects(reads, writes, traps) {
+    corners := [8]u8.[0x00, 0xff, 0x87, 0x78, 0x0f, 0xf0, 0x88, 0x77];
+    if idx >= 0 && idx < 8 {
+        return corners[idx];
+    }
+    r := rt_prng_mix(seed, idx);
+    return cast,trunc(u8)(r & 255);
+}
+
+rt_adv_f16_scale :: (seed: u64, idx: int) -> u16 #effects(reads, writes, traps) {
+    corners := [8]u16.[0x0000, 0x8000, 0x0001, 0x0400, 0x3c00, 0xbc00, 0x3555, 0x4c00];
+    if idx >= 0 && idx < 8 {
+        return corners[idx];
+    }
+    r := rt_prng_mix(seed, idx);
+    sign := cast(u16)((r & 1) << 15);
+    exp_bits := cast(u16)((10 + cast(int)((r >> 1) % 9)) << 10);
+    mant := cast(u16)((r >> 8) & 1023);
+    return sign | exp_bits | mant;
+}
+
+rt_adv_f32 :: (seed: u64, idx: int) -> f32 #effects(reads, writes, traps) {
+    if idx == 0 { return 0.0f32; }
+    if idx == 1 { return f32_from_bits(0x80000000); }
+    if idx == 2 { return f32_from_bits(0x00000001); }
+    if idx == 3 { return -128.0f32; }
+    if idx == 4 { return 127.0f32; }
+    r := rt_prng_mix(seed, idx);
+    centered := cast(int)(r % 2049) - 1024;
+    return f32(centered) * 0.0625f32;
+}
+
+#test "IEEE-754 f32 and f64 ULP distance handles signed zero, subnormals, NaNs and infinities" {
+    #assert rt_ulp_diff_f32_bits(0x00000000, 0x80000000) == 0;
+    #assert rt_ulp_diff_f32_bits(0x80000000, 0x00000000) == 0;
+    #assert rt_ulp_diff_f32_bits(0x00000000, 0x00000001) == 1;
+    #assert rt_ulp_diff_f32_bits(0x80000000, 0x80000001) == 1;
+    #assert rt_ulp_diff_f32_bits(0x80000001, 0x00000001) == 2;
+    #assert rt_ulp_diff_f32_bits(0x00000001, 0x80000001) == 2;
+    #assert rt_ulp_diff_f32(1.0f32, f32_from_bits(0x3f800003)) == 3;
+    #assert rt_ulp_diff_f32(f32_from_bits(0x3f800003), 1.0f32) == 3;
+    #assert rt_ulp_diff_f32(-1.0f32, f32_from_bits(0xbf800004)) == 4;
+    #assert rt_ulp_diff_f32_bits(0x7fc00001, 0xffc00020) == 0;
+    #assert rt_ulp_diff_f32_bits(0x7fc00001, 0x3f800000) == RT_ULP_INF;
+    #assert rt_ulp_diff_f32_bits(0x3f800000, 0x7fc00001) == RT_ULP_INF;
+    #assert rt_ulp_diff_f32_bits(0x7f800000, 0x7f800000) == 0;
+    #assert rt_ulp_diff_f32_bits(0xff800000, 0xff800000) == 0;
+    #assert rt_ulp_diff_f32_bits(0x7f800000, 0xff800000) == RT_ULP_INF;
+    #assert rt_ulp_diff_f32_bits(0x7f800000, 0x7f7fffff) == RT_ULP_INF;
+    #assert rt_ulp_diff_f32_bits(0x7f7fffff, 0x7f800000) == RT_ULP_INF;
+    #assert !rt_is_nan_f32_bits(0x7f800000) && !rt_is_nan_f32_bits(0x3f800001) && rt_is_inf_f32_bits(0x7f800000) && rt_is_inf_f32_bits(0xff800000);
+    #assert !rt_is_inf_f32_bits(0x7f800001) && rt_is_nan_f32_bits(0x7f800001) && rt_is_nan_f32_bits(0x7f800002);
+
+    #assert rt_ulp_diff_f64_bits(0x0000000000000000, 0x8000000000000000) == 0;
+    #assert rt_ulp_diff_f64_bits(0x8000000000000000, 0x0000000000000000) == 0;
+    #assert rt_ulp_diff_f64_bits(0x0000000000000000, 0x0000000000000001) == 1;
+    #assert rt_ulp_diff_f64_bits(0x8000000000000000, 0x8000000000000001) == 1;
+    #assert rt_ulp_diff_f64_bits(0x8000000000000001, 0x0000000000000001) == 2;
+    #assert rt_ulp_diff_f64_bits(0x0000000000000001, 0x8000000000000001) == 2;
+    #assert rt_ulp_diff_f64(1.0, f64_from_bits(0x3ff0000000000005)) == 5;
+    #assert rt_ulp_diff_f64(f64_from_bits(0x3ff0000000000005), 1.0) == 5;
+    #assert rt_ulp_diff_f64(-2.0, f64_from_bits(0xc000000000000003)) == 3;
+    #assert rt_ulp_diff_f64_bits(0x7ff8000000000001, 0xfff8000000000009) == 0;
+    #assert rt_ulp_diff_f64_bits(0x7ff8000000000001, 0x3ff0000000000000) == RT_ULP_INF;
+    #assert rt_ulp_diff_f64_bits(0x3ff0000000000000, 0x7ff8000000000001) == RT_ULP_INF;
+    #assert rt_ulp_diff_f64_bits(0x7ff0000000000000, 0x7ff0000000000000) == 0;
+    #assert rt_ulp_diff_f64_bits(0xfff0000000000000, 0xfff0000000000000) == 0;
+    #assert rt_ulp_diff_f64_bits(0x7ff0000000000000, 0xfff0000000000000) == RT_ULP_INF;
+    #assert rt_ulp_diff_f64_bits(0x7ff0000000000000, 0x7fefffffffffffff) == RT_ULP_INF;
+    #assert rt_ulp_diff_f64_bits(0x7fefffffffffffff, 0x7ff0000000000000) == RT_ULP_INF;
+    #assert !rt_is_nan_f64_bits(0x7ff0000000000000) && !rt_is_nan_f64_bits(0x3ff0000000000001) && rt_is_inf_f64_bits(0x7ff0000000000000) && rt_is_inf_f64_bits(0xfff0000000000000);
+    #assert !rt_is_inf_f64_bits(0x7ff0000000000001) && rt_is_nan_f64_bits(0x7ff0000000000001) && rt_is_nan_f64_bits(0x7ff0000000000002);
+}
+
+#test "rt_close and rt_diff_f32 combine ULP, absolute, and relative tolerances and report exact mismatch coordinates" {
+    #assert rt_abs_f32(-3.5f32) == 3.5f32 && rt_abs_f32(3.5f32) == 3.5f32;
+    #assert rt_abs_f64(-7.25) == 7.25 && rt_abs_f64(7.25) == 7.25;
+    a4 := f32_from_bits(0x3f800004);
+    #assert rt_close_f32(a4, 1.0f32, 4, 0.0f32, 0.0f32);
+    #assert !rt_close_f32(a4, 1.0f32, 3, 0.0f32, 0.0f32);
+    #assert rt_close_f32(1.0625f32, 1.0f32, 0, 0.0625f32, 0.0f32);
+    #assert !rt_close_f32(1.125f32, 1.0f32, 0, 0.0625f32, 0.0f32);
+    #assert rt_close_f32(-128.5f32, -128.0f32, 0, 0.0f32, 0.00390625f32);
+    #assert !rt_close_f32(-129.0f32, -128.0f32, 0, 0.0f32, 0.00390625f32);
+    d4 := f64_from_bits(0x3ff0000000000004);
+    #assert rt_close_f64(d4, 1.0, 4, 0.0, 0.0);
+    #assert !rt_close_f64(d4, 1.0, 3, 0.0, 0.0);
+    #assert rt_close_f64(2.0625, 2.0, 0, 0.0625, 0.0);
+    #assert !rt_close_f64(2.125, 2.0, 0, 0.0625, 0.0);
+    #assert rt_close_f64(-256.5, -256.0, 0, 0.0, 0.001953125);
+    #assert !rt_close_f64(-257.0, -256.0, 0, 0.0, 0.001953125);
+
+    actual := [4]f32.[1.0f32, -0.0f32, 2.5f32, 9.0f32];
+    expect := [4]f32.[1.0f32, 0.0f32, 2.0f32, 9.0f32];
+    bad := rt_diff_f32(actual[..], expect[..], 2, 0.1f32, 0.0f32);
+    #assert !bad.ok && bad.index == 2 && bad.actual == 2.5f32 && bad.expected == 2.0f32 && bad.abs_err == 0.5f32 && bad.ulp_err == 2097152;
+    actual0 := [2]f32.[5.0f32, 1.0f32];
+    expect0 := [2]f32.[4.0f32, 1.0f32];
+    bad0 := rt_diff_f32(actual0[..], expect0[..], 0, 0.0f32, 0.0f32);
+    #assert !bad0.ok && bad0.index == 0 && bad0.actual == 5.0f32 && bad0.expected == 4.0f32 && bad0.abs_err == 1.0f32;
+    good := rt_diff_f32(actual[..], expect[..], 2, 0.5f32, 0.0f32);
+    #assert good.ok && good.index == -1 && good.actual == 0.0f32 && good.expected == 0.0f32 && good.abs_err == 0.0f32 && good.ulp_err == 0;
+    short := [3]f32.[1.0f32, 0.0f32, 2.0f32];
+    len_mismatch := rt_diff_f32(actual[..], short[..], 0, 0.0f32, 0.0f32);
+    #assert !len_mismatch.ok && len_mismatch.index == -1 && len_mismatch.ulp_err == RT_ULP_INF;
+}
+
+#test "poisoned head and tail canary guards catch 1-element underwrites and overwrites" {
+    #assert f32_bits(rt_canary_word_f32(256)) == RT_CANARY_F32_BITS;
+    #assert f32_bits(rt_canary_word_f32(257)) == (RT_CANARY_F32_BITS ^ 1);
+    #assert rt_canary_word_s32(256) == RT_CANARY_S32;
+    #assert rt_canary_word_s32(257) == (RT_CANARY_S32 ^ 1);
+    fb:[12]f32;
+    rt_canary_fill_f32(fb[..]);
+    #assert f32_bits(fb[0]) == RT_CANARY_F32_BITS;
+    for i: 0..<5 { fb[4 + i] = f32(i + 10); }
+    #assert rt_canary_check_f32(fb[..], 4, 5) == -1;
+    fb[0] = 1.0f32;
+    #assert rt_canary_check_f32(fb[..], 4, 5) == 0;
+    fb[0] = rt_canary_word_f32(0);
+    fb[3] = 0.0f32;
+    #assert rt_canary_check_f32(fb[..], 4, 5) == 3;
+    fb[3] = rt_canary_word_f32(3);
+    #assert rt_canary_check_f32(fb[..], 4, 5) == -1;
+    fb[9] = -0.0f32;
+    #assert rt_canary_check_f32(fb[..], 4, 5) == 9;
+    fb[9] = rt_canary_word_f32(9);
+    fb[11] = fb[10];
+    #assert rt_canary_check_f32(fb[..], 4, 5) == 11;
+    rt_canary_fill_f32(fb[..]);
+    #assert rt_canary_check_f32(fb[..], 0, 12) == -1;
+    #assert rt_canary_check_f32(fb[..], 12, 0) == -1;
+    #assert rt_canary_check_f32(fb[..], -1, 0) == -2;
+    #assert rt_canary_check_f32(fb[..], 0, -1) == -2;
+    #assert rt_canary_check_f32(fb[..], 13, 0) == -2;
+    #assert rt_canary_check_f32(fb[..], 4, 9) == -2;
+
+    sb:[10]s32;
+    rt_canary_fill_s32(sb[..]);
+    #assert sb[0] == RT_CANARY_S32;
+    for i: 0..<4 { sb[3 + i] = cast(s32)(i * 7); }
+    #assert rt_canary_check_s32(sb[..], 3, 4) == -1;
+    sb[0] = 42;
+    #assert rt_canary_check_s32(sb[..], 3, 4) == 0;
+    sb[0] = rt_canary_word_s32(0);
+    sb[2] = 99;
+    #assert rt_canary_check_s32(sb[..], 3, 4) == 2;
+    sb[2] = rt_canary_word_s32(2);
+    sb[7] = sb[8];
+    #assert rt_canary_check_s32(sb[..], 3, 4) == 7;
+    rt_canary_fill_s32(sb[..]);
+    #assert rt_canary_check_s32(sb[..], 0, 10) == -1;
+    #assert rt_canary_check_s32(sb[..], 10, 0) == -1;
+    #assert rt_canary_check_s32(sb[..], -1, 0) == -2;
+    #assert rt_canary_check_s32(sb[..], 0, -1) == -2;
+    #assert rt_canary_check_s32(sb[..], 11, 0) == -2;
+    #assert rt_canary_check_s32(sb[..], 3, 8) == -2;
+}
+
+#test "adversarial tail dimensions and quantization corner generators cover extremes deterministically" {
+    expected_dims := [16]int.[1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 195];
+    for i: 0..<16 {
+        #assert rt_tail_dim(i) == expected_dims[i];
+        #assert rt_tail_dim(i + 16) == expected_dims[i];
+    }
+    // SplitMix64 exact reference vectors for seed=0, idx=0 and seed=1, idx=2.
+    // idx=0, seed=0 -> z0 = 0x9e3779b97f4a7c15 -> SplitMix64 = 0xe220a8397b1dcdaf.
+    #assert rt_prng_mix(0, 0) == 0xe220a8397b1dcdaf;
+    #assert rt_prng_mix(1, 0) != 0xe220a8397b1dcdaf;
+
+    exp_s8 := [8]s8.[-128, 127, 0, -1, 1, -64, 64, -7];
+    exp_u4 := [8]u8.[0x00, 0xff, 0x87, 0x78, 0x0f, 0xf0, 0x88, 0x77];
+    exp_f16 := [8]u16.[0x0000, 0x8000, 0x0001, 0x0400, 0x3c00, 0xbc00, 0x3555, 0x4c00];
+    for i: 0..<8 {
+        #assert rt_adv_s8(7, i) == exp_s8[i];
+        #assert rt_adv_u4_pair(7, i) == exp_u4[i];
+        #assert rt_adv_f16_scale(7, i) == exp_f16[i];
+    }
+    r8 := rt_prng_mix(7, 8);
+    #assert rt_adv_s8(7, 8) == cast,trunc(s8)(r8 & 255);
+    #assert rt_adv_u4_pair(7, 8) == cast,trunc(u8)(r8 & 255);
+    rm1 := rt_prng_mix(7, -1);
+    #assert rt_adv_s8(7, -1) == cast,trunc(s8)(rm1 & 255);
+    #assert rt_adv_u4_pair(7, -1) == cast,trunc(u8)(rm1 & 255);
+    want_scm1 := cast(u16)((rm1 & 1) << 15) | cast(u16)((10 + cast(int)((rm1 >> 1) % 9)) << 10) | cast(u16)((rm1 >> 8) & 1023);
+    #assert rt_adv_f16_scale(7, -1) == want_scm1;
+    want_sc8 := cast(u16)((r8 & 1) << 15) | cast(u16)((10 + cast(int)((r8 >> 1) % 9)) << 10) | cast(u16)((r8 >> 8) & 1023);
+    #assert rt_adv_f16_scale(7, 8) == want_sc8;
+    r9 := rt_prng_mix(7, 9);
+    want_sc9 := cast(u16)((r9 & 1) << 15) | cast(u16)((10 + cast(int)((r9 >> 1) % 9)) << 10) | cast(u16)((r9 >> 8) & 1023);
+    #assert rt_adv_f16_scale(7, 9) == want_sc9;
+
+    #assert f32_bits(rt_adv_f32(7, 0)) == 0x00000000;
+    #assert f32_bits(rt_adv_f32(7, 1)) == 0x80000000;
+    #assert f32_bits(rt_adv_f32(7, 2)) == 0x00000001;
+    #assert rt_adv_f32(7, 3) == -128.0f32;
+    #assert rt_adv_f32(7, 4) == 127.0f32;
+    r5 := rt_prng_mix(7, 5);
+    #assert rt_adv_f32(7, 5) == f32(cast(int)(r5 % 2049) - 1024) * 0.0625f32;
+    // Also verify negative & max-exp branches of rt_adv_f16_scale and rt_adv_f32 across 32 indices.
+    saw_neg_sc := false;
+    saw_exp18 := false;
+    saw_neg_f32 := false;
+    saw_pos_f32 := false;
+    for i: 8..<64 {
+        sc := rt_adv_f16_scale(99, i);
+        if (sc & 0x8000) != 0 { saw_neg_sc = true; }
+        if ((sc >> 10) & 31) == 18 { saw_exp18 = true; }
+        fv := rt_adv_f32(99, i);
+        if fv < 0.0f32 { saw_neg_f32 = true; }
+        if fv > 0.0f32 { saw_pos_f32 = true; }
+    }
+    #assert saw_neg_sc && saw_exp18 && saw_neg_f32 && saw_pos_f32;
+}

@@ -93,6 +93,7 @@ static_assert(COAX_CK_Tag_case_binding == COAX_PS_Tag_case_binding, "checker/par
 static_assert(COAX_CK_Tag_effect_name == COAX_PS_Tag_effect_name, "checker/parser ABI: effect_name");
 static_assert(COAX_CK_Tag_expr_old == COAX_PS_Tag_expr_old, "checker/parser ABI: expr_old");
 static_assert(COAX_CK_Tag_contract_clause == COAX_PS_Tag_contract_clause, "checker/parser ABI: contract_clause");
+static_assert(COAX_CK_Tag_ref_of_spec == COAX_PS_Tag_ref_of_spec, "checker/parser ABI: ref_of_spec");
 static bool checked_type_tag(uint32_t kind) { switch(kind) {
   case COAX_CK_Tag_type_named:case COAX_CK_Tag_type_array:case COAX_CK_Tag_type_view:case COAX_CK_Tag_type_dynamic:case COAX_CK_Tag_type_param:case COAX_CK_Tag_type_optional:return true;
   default:return false;
@@ -169,7 +170,7 @@ static void check_input_nodes(const File *file,CheckInput *input,bool release_pa
     n.quantity=v.quantity;n.unit={v.unit.e[0],v.unit.e[1],v.unit.e[2],v.unit.e[3],v.unit.e[4],v.unit.e[5]};
     n.frame_decl=v.frame_decl;n.frame={v.frame.e[0],(uint8_t)v.frame.e[1],(uint8_t)v.frame.e[2],v.frame.e[3]};
     n.effect_present=v.effect_present;n.pure_decl=v.pure_decl;n.effect_head=v.effect_head;n.effect_loc=checked_loc(v.effect_loc);
-    n.contract_head=v.contract_head;n.refusal_only=v.refusal_only;
+    n.contract_head=v.contract_head;n.refusal_only=v.refusal_only;n.ref_of=v.ref_of;
     n.scope=unit?input->scopes[(size_t)at]:0;
     // The physical unit, 1-based (0: none), so a local may share the name of a
     // procedure another unit declares (#12675, CK_unit_proc).
@@ -345,7 +346,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
     error_at(file->src,checked_loc(d.loc),code.c_str(),checked_text(d.message),checked_text(d.fix));}
   if(!ok){if(!state.error_count)error_at(file->src,{1,1,0},"E0381","type checker storage budget rejected");return false;}
   auto &nodes=input->nodes;auto &objects=input->objects;const size_t old_size=objects.size();objects.resize((size_t)state.used+1,nullptr);
-  for(size_t id=old_size;id<objects.size();id++){const auto k=nodes[id].kind;if(checked_type_tag(k))objects[id]=make<TypeExpr>(arena);else if(checked_expr_tag(k))objects[id]=make<Expr>(arena);else if(checked_stmt_tag(k))objects[id]=make<Stmt>(arena);else if(k==COAX_CK_Tag_proc)objects[id]=make<ProcDecl>(arena);else if(k==COAX_CK_Tag_param)objects[id]=make<Param>(arena);else if(k==COAX_CK_Tag_struct_)objects[id]=make<StructDecl>(arena);else if(k==COAX_CK_Tag_field)objects[id]=make<Field>(arena);else if(k==COAX_CK_Tag_field_init)objects[id]=make<FieldInit>(arena);else if(k==COAX_CK_Tag_union_)objects[id]=make<UnionDecl>(arena);else if(k==COAX_CK_Tag_variant)objects[id]=make<UnionVariant>(arena);else if(k==COAX_CK_Tag_switch_case)objects[id]=make<SwitchCase>(arena);else if(k==COAX_CK_Tag_case_binding)objects[id]=make<CaseBinding>(arena);else if(k==COAX_CK_Tag_effect_name)objects[id]=make<EffectName>(arena);else if(k==COAX_CK_Tag_contract_clause)objects[id]=make<ContractClause>(arena);}
+  for(size_t id=old_size;id<objects.size();id++){const auto k=nodes[id].kind;if(checked_type_tag(k))objects[id]=make<TypeExpr>(arena);else if(checked_expr_tag(k))objects[id]=make<Expr>(arena);else if(checked_stmt_tag(k))objects[id]=make<Stmt>(arena);else if(k==COAX_CK_Tag_proc)objects[id]=make<ProcDecl>(arena);else if(k==COAX_CK_Tag_param)objects[id]=make<Param>(arena);else if(k==COAX_CK_Tag_struct_)objects[id]=make<StructDecl>(arena);else if(k==COAX_CK_Tag_field)objects[id]=make<Field>(arena);else if(k==COAX_CK_Tag_field_init)objects[id]=make<FieldInit>(arena);else if(k==COAX_CK_Tag_union_)objects[id]=make<UnionDecl>(arena);else if(k==COAX_CK_Tag_variant)objects[id]=make<UnionVariant>(arena);else if(k==COAX_CK_Tag_switch_case)objects[id]=make<SwitchCase>(arena);else if(k==COAX_CK_Tag_case_binding)objects[id]=make<CaseBinding>(arena);else if(k==COAX_CK_Tag_effect_name)objects[id]=make<EffectName>(arena);else if(k==COAX_CK_Tag_contract_clause)objects[id]=make<ContractClause>(arena);else if(k==COAX_CK_Tag_ref_of_spec)objects[id]=make<RefOfSpec>(arena);}
   std::vector<TypeInfo*> types={&T_INVALID,&T_VOID,&T_BOOL,&T_STRING,&T_UNTYPED_INT,&T_UNTYPED_FLOAT,&T_F32,&T_F64,&T_S8,&T_S16,&T_S32,&T_S64,&T_U8,&T_U16,&T_U32,&T_U64};
   for(int64_t i=16;i<state.type_count;i++)types.push_back(make<TypeInfo>(arena));
   g_composite_list.clear();
@@ -395,7 +396,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
       else if(v.kind==COAX_CK_Tag_stmt_assign){p->target=checked_ref<Expr>(objects,v.c);p->op=(Tok)v.op;}
       else {p->then_=checked_ref<Stmt>(objects,v.c);p->else_=checked_ref<Stmt>(objects,v.d);}}
     else switch(v.kind){
-      case COAX_CK_Tag_proc:{auto *p=checked_ref<ProcDecl>(objects,id);p->loc=loc;p->name=name;p->ret_expr=checked_ref<TypeExpr>(objects,v.a);p->body=checked_ref<Stmt>(objects,v.b);p->ret=ty;p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=fast_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->generic=v.generic;p->scope=v.collides?(int32_t)v.scope:0;p->key=fast_str(v.key);p->origin=checked_ref<ProcDecl>(objects,v.origin);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);p->refusal_only=v.refusal_only;break;}
+      case COAX_CK_Tag_proc:{auto *p=checked_ref<ProcDecl>(objects,id);p->loc=loc;p->name=name;p->ret_expr=checked_ref<TypeExpr>(objects,v.a);p->body=checked_ref<Stmt>(objects,v.b);p->ret=ty;p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=fast_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->generic=v.generic;p->scope=v.collides?(int32_t)v.scope:0;p->key=fast_str(v.key);p->origin=checked_ref<ProcDecl>(objects,v.origin);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);p->refusal_only=v.refusal_only;p->ref_of=checked_ref<RefOfSpec>(objects,v.ref_of);break;}
       case COAX_CK_Tag_constant:{auto *p=checked_ref<ConstDecl>(objects,id);p->loc=loc;p->name=name;p->expr=checked_ref<Expr>(objects,v.a);p->type=ty;p->checked=(uint8_t)v.mark;break;}
       case COAX_CK_Tag_struct_:{auto *p=checked_ref<StructDecl>(objects,id);p->identity=v.quantity==3?1:v.quantity==4?2:0;p->loc=loc;p->persisted=v.flag;
         p->name=name;p->type=types[(size_t)v.type];p->state=(uint8_t)v.mark;p->generic=v.generic;p->key=fast_str(v.key);p->origin=checked_ref<StructDecl>(objects,v.origin);break;}
@@ -410,6 +411,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
       case COAX_CK_Tag_case_binding:{auto *p=checked_ref<CaseBinding>(objects,id);p->name=name;p->loc=loc;p->type=ty;break;}
       case COAX_CK_Tag_effect_name:{auto *p=checked_ref<EffectName>(objects,id);p->name=name;p->loc=loc;break;}
       case COAX_CK_Tag_contract_clause:{auto *p=checked_ref<ContractClause>(objects,id);p->ensures=v.flag;p->loc=loc;p->expr=checked_ref<Expr>(objects,v.a);break;}
+      case COAX_CK_Tag_ref_of_spec:{auto *p=checked_ref<RefOfSpec>(objects,id);p->name=name;p->module_alias=fast_str(v.name2);p->target=checked_ref<ProcDecl>(objects,v.proc);break;}
       case COAX_CK_Tag_import_:{auto *p=checked_ref<Import>(objects,id);p->loc=loc;p->module=name;break;}
       case COAX_CK_Tag_check:{auto *p=checked_ref<CheckDecl>(objects,id);p->loc=loc;p->name=name;p->forall=v.flag;p->proc=checked_ref<ProcDecl>(objects,v.a);break;}
     }
@@ -480,7 +482,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
   std::vector<StructDecl*> structs,templates;for(auto *d:file->structs)(d->generic?templates:structs).push_back(d);
   for(int64_t id=state.instances;id;id=nodes[(size_t)id].chain){
     if(nodes[(size_t)id].kind==COAX_CK_Tag_struct_){auto *d=checked_ref<StructDecl>(objects,id);d->end=d->origin->end;if(!d->generic)structs.push_back(d);continue;}
-    auto *p=checked_ref<ProcDecl>(objects,id);const auto *o=p->origin;p->end=o->end;p->inline_c=o->inline_c;p->authority=nodes[(size_t)id].origin==id?false:o->authority;p->root_source=nodes[(size_t)id].origin==id?false:o->root_source;p->check_unit=nodes[(size_t)id].origin==id?false:o->check_unit;concrete.push_back(p);}
+    auto *p=checked_ref<ProcDecl>(objects,id);const auto *o=p->origin;p->end=o->end;p->inline_c=o->inline_c;p->authority=nodes[(size_t)id].origin==id?false:o->authority;p->root_source=nodes[(size_t)id].origin==id?false:o->root_source;p->check_unit=nodes[(size_t)id].origin==id?false:o->check_unit;if(!p->ref_of&&o->ref_of)p->ref_of=o->ref_of;concrete.push_back(p);}
   file->procs=to_slice(arena,concrete);file->generics=to_slice(arena,generic);file->structs=to_slice(arena,structs);file->generic_structs=to_slice(arena,templates);
   file->check_input.reset();laps.lap("check.transfer");return true;
 }

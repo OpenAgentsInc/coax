@@ -19,15 +19,24 @@
 //
 // Checks: coax test coax/lib/compute/apple.coax --library (no main of its own).
 #authority;
+#load "ref_twin.coax";
 
 am_bf16 :: (word:u32,high:bool)->f32 #effects(all) {
     if high {return f32_from_bits((word>>16)<<16);}
     return f32_from_bits(word<<16);
 }
 
+am_sg_mma_64x32x32_ref :: (acc:[]f32,a:[]f32,b:[]f32) #effects(reads, writes, traps) {
+    for idx:0..<2048 {
+        ar:=idx/32;ac:=idx%32;
+        sum:f64=0;
+        for ak:0..<32 {sum+=f64(a[ar*32+ak])*f64(b[ac*32+ak]);}
+        acc[idx]=f32(f64(acc[idx])+sum);
+    }
+}
 // acc[r][c] += sum over k of a[r][k] b[c][k]: the 32 products add in f64 and
 // round once into acc.
-am_sg_mma_64x32x32 :: (acc:[]f32,a:[]f32,b:[]f32) #effects(all) {
+am_sg_mma_64x32x32 :: (acc:[]f32,a:[]f32,b:[]f32) #effects(all) #ref_of(am_sg_mma_64x32x32_ref, ulp = 8, abs_tol = 1e-4, rel_tol = 1e-4) {
     for ar:0..<64 {
         for ac:0..<32 {
             sum:f64=0;
@@ -69,7 +78,23 @@ am_matmul_valid :: (rows:int,cols:int,tokens:int,r0:int,t0:int,w:int,x:int,out:i
 am_tile_valid :: (threads:int,tm:int,tn:int)->bool #effects(all) {
     return (threads==64 || threads==128 || threads==256) && (tm==8 || tm==16 || tm==32 || tm==64) && (tn==32 || tn==64 || tn==128);
 }
-am_matmul_bf16 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w:[]u32,x:[]f32,out:[]f32) #effects(all) {
+am_matmul_bf16_ref :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w:[]u32,x:[]f32,out:[]f32) #effects(reads, writes, traps) {
+    _ = threads;
+    t_end:=ifx t0+tm<tokens then t0+tm else tokens; // mutant: equivalent (at t0+tm==tokens both branches yield tokens)
+    r_end:=ifx r0+tn<rows then r0+tn else rows; // mutant: equivalent (at r0+tn==rows both branches yield rows)
+    half:=cols/2;
+    for at:t0..<t_end {
+        for ar:r0..<r_end {
+            sum:f64=0;
+            for k:0..<cols {
+                wv:=am_bf16(w[ar*half+k/2],(k&1)!=0);
+                sum+=f64(x[at*cols+k])*f64(wv);
+            }
+            out[at*rows+ar]=f32(sum);
+        }
+    }
+}
+am_matmul_bf16 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w:[]u32,x:[]f32,out:[]f32) #effects(all) #ref_of(am_matmul_bf16_ref, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     #assert am_matmul_valid(rows,cols,tokens,r0,t0,w.count,x.count,out.count);
     #assert am_tile_valid(threads,tm,tn);
     half:=cols/2;
@@ -123,7 +148,16 @@ am_simd_sum :: (x:f32)->f32 #effects(all) { return x; }
 am_simd_max :: (x:f32)->f32 #effects(all) { return x; }
 am_simd_xor_f32 :: (v:f32,mask:u32)->f32 #effects(all) {_ = mask;return v;}
 am_simd_xor_s32 :: (v:s32,mask:u32)->s32 #effects(all) {_ = mask;return v;}
-am_dot_s8x4 :: (a:u32,b:u32,acc:s32)->s32 #effects(all) {
+am_dot_s8x4_ref :: (a:u32,b:u32,acc:s32)->s32 #effects(reads, writes, traps) {
+    p0:=s32(cast,trunc(s8)a)*s32(cast,trunc(s8)b);
+    p1:=s32(cast,trunc(s8)(a>>8))*s32(cast,trunc(s8)(b>>8));
+    p2:=s32(cast,trunc(s8)(a>>16))*s32(cast,trunc(s8)(b>>16));
+    p3:=s32(cast,trunc(s8)(a>>24))*s32(cast,trunc(s8)(b>>24));
+    s01:=add_wrap(cast,trunc(u32)p0,cast,trunc(u32)p1);
+    s23:=add_wrap(cast,trunc(u32)p2,cast,trunc(u32)p3);
+    return cast,trunc(s32)add_wrap(cast,trunc(u32)acc,add_wrap(s01,s23));
+}
+am_dot_s8x4 :: (a:u32,b:u32,acc:s32)->s32 #effects(all) #ref_of(am_dot_s8x4_ref) {
     sum:u32=cast,trunc(u32)acc;
     for k:0..<4 {
         sh:=cast(u32)(8*k);
@@ -132,14 +166,40 @@ am_dot_s8x4 :: (a:u32,b:u32,acc:s32)->s32 #effects(all) {
     }
     return cast,trunc(s32)sum;
 }
-am_dot_s8x4_u4_pair :: (w8:u32,x_lo:u32,x_hi:u32,acc:s32)->s32 #effects(all) {
+am_dot_s8x4_u4_pair_ref :: (w8:u32,x_lo:u32,x_hi:u32,acc:s32)->s32 #effects(reads, writes, traps) {
+    sum:u32=cast,trunc(u32)acc;
+    for k:0..<4 {
+        sh:=cast(u32)(8*k);
+        xl:=s32(cast,trunc(s8)(x_lo>>sh));
+        xh:=s32(cast,trunc(s8)(x_hi>>sh));
+        w_lo:=s32((w8>>sh)&15);
+        w_hi:=s32((w8>>(sh+4))&15);
+        sum=add_wrap(sum,cast,trunc(u32)(w_lo*xl+w_hi*xh));
+    }
+    return cast,trunc(s32)sum;
+}
+am_dot_s8x4_u4_pair :: (w8:u32,x_lo:u32,x_hi:u32,acc:s32)->s32 #effects(all) #ref_of(am_dot_s8x4_u4_pair_ref) {
     return am_dot_s8x4((w8>>4)&0x0f0f0f0f,x_hi,am_dot_s8x4(w8&0x0f0f0f0f,x_lo,acc));
 }
 am_s4_pack4 :: (n4:u32)->u32 #effects(all) {
     u:=n4&0x0f0f0f0f;
     return add_wrap(u,(u&0x08080808)*cast(u32)30);
 }
-am_dot_s8x4_i4_pair :: (w8:u32,x_lo:u32,x_hi:u32,acc:s32)->s32 #effects(all) {
+am_dot_s8x4_i4_pair_ref :: (w8:u32,x_lo:u32,x_hi:u32,acc:s32)->s32 #effects(reads, writes, traps) {
+    sum:u32=cast,trunc(u32)acc;
+    for k:0..<4 {
+        sh:=cast(u32)(8*k);
+        xl:=s32(cast,trunc(s8)(x_lo>>sh));
+        xh:=s32(cast,trunc(s8)(x_hi>>sh));
+        ulo:=s32((w8>>sh)&15);
+        uhi:=s32((w8>>(sh+4))&15);
+        w_lo:=ifx ulo>=8 then ulo-16 else ulo;
+        w_hi:=ifx uhi>=8 then uhi-16 else uhi;
+        sum=add_wrap(sum,cast,trunc(u32)(w_lo*xl+w_hi*xh));
+    }
+    return cast,trunc(s32)sum;
+}
+am_dot_s8x4_i4_pair :: (w8:u32,x_lo:u32,x_hi:u32,acc:s32)->s32 #effects(all) #ref_of(am_dot_s8x4_i4_pair_ref) {
     return am_dot_s8x4(am_s4_pack4(w8>>4),x_hi,am_dot_s8x4(am_s4_pack4(w8),x_lo,acc));
 }
 am_to_f16 :: (x:f32)->u16 #effects(all) {
@@ -4800,10 +4860,45 @@ am_matmul_i8_q4_core :: (threads:int,tm:int,tn:int,gk:int,signed_w:bool,rows:int
     }
 }
 
-am_matmul_i8_i4_gk32 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]u8,w_ds:[]u16,w_mn:[]u16,x_qs:[]s8,x_ds:[]u16,x_sum:[]f32,has_dmin:int,out:[]f32) #effects(all) {
+am_matmul_i8_q4_gk32_scalar_ref :: (tm:int,tn:int,signed_w:bool,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]u8,w_ds:[]u16,w_mn:[]u16,x_qs:[]s8,x_ds:[]u16,x_sum:[]f32,has_dmin:int,out:[]f32) #effects(reads, writes, traps) {
+    ng:=cols/32;
+    rb:=cols/2;
+    t_end:=ifx t0+tm<tokens then t0+tm else tokens; // mutant: equivalent (at t0+tm==tokens both branches yield tokens)
+    r_end:=ifx r0+tn<rows then r0+tn else rows; // mutant: equivalent (at r0+tn==rows both branches yield rows)
+    for at:t0..<t_end {
+        for ar:r0..<r_end {
+            fsum:f32=0.0f32;
+            for g:0..<ng {
+                dot:s32=0;
+                for k:0..<32 {
+                    col:=g*32+k;
+                    raw:=cast(int)(w_qs[ar*rb+col/2]>>cast(u32)((k&1)*4))&15;
+                    wv:=ifx (signed_w && raw>=8) then raw-16 else raw;
+                    dot+=s32(x_qs[at*cols+col])*s32(wv);
+                }
+                scale:=am_f16(cast(u32)x_ds[at*ng+g])*am_f16(cast(u32)w_ds[ar*ng+g]);
+                fsum+=f32(dot)*scale;
+                if has_dmin!=0 {
+                    fsum-=x_sum[at*ng+g]*am_f16(cast(u32)w_mn[ar*ng+g]);
+                }
+            }
+            out[at*rows+ar]=fsum;
+        }
+    }
+}
+am_matmul_i8_i4_gk32_ref :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]u8,w_ds:[]u16,w_mn:[]u16,x_qs:[]s8,x_ds:[]u16,x_sum:[]f32,has_dmin:int,out:[]f32) #effects(reads, writes, traps) {
+    _ = threads;
+    am_matmul_i8_q4_gk32_scalar_ref(tm,tn,true,rows,cols,tokens,r0,t0,w_qs,w_ds,w_mn,x_qs,x_ds,x_sum,has_dmin,out);
+}
+am_matmul_i8_ui4_gk32_ref :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]u8,w_ds:[]u16,w_mn:[]u16,x_qs:[]s8,x_ds:[]u16,x_sum:[]f32,has_dmin:int,out:[]f32) #effects(reads, writes, traps) {
+    _ = threads;
+    am_matmul_i8_q4_gk32_scalar_ref(tm,tn,false,rows,cols,tokens,r0,t0,w_qs,w_ds,w_mn,x_qs,x_ds,x_sum,has_dmin,out);
+}
+
+am_matmul_i8_i4_gk32 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]u8,w_ds:[]u16,w_mn:[]u16,x_qs:[]s8,x_ds:[]u16,x_sum:[]f32,has_dmin:int,out:[]f32) #effects(all) #ref_of(am_matmul_i8_i4_gk32_ref, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     am_matmul_i8_q4_core(threads,tm,tn,32,true,rows,cols,tokens,r0,t0,w_qs,w_ds,w_mn,x_qs,x_ds,x_sum,has_dmin,out);
 }
-am_matmul_i8_ui4_gk32 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]u8,w_ds:[]u16,w_mn:[]u16,x_qs:[]s8,x_ds:[]u16,x_sum:[]f32,has_dmin:int,out:[]f32) #effects(all) {
+am_matmul_i8_ui4_gk32 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]u8,w_ds:[]u16,w_mn:[]u16,x_qs:[]s8,x_ds:[]u16,x_sum:[]f32,has_dmin:int,out:[]f32) #effects(all) #ref_of(am_matmul_i8_ui4_gk32_ref, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     am_matmul_i8_q4_core(threads,tm,tn,32,false,rows,cols,tokens,r0,t0,w_qs,w_ds,w_mn,x_qs,x_ds,x_sum,has_dmin,out);
 }
 am_matmul_i8_i4_gk128 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]u8,w_ds:[]u16,w_mn:[]u16,x_qs:[]s8,x_ds:[]u16,x_sum:[]f32,has_dmin:int,out:[]f32) #effects(all) {
@@ -4876,7 +4971,27 @@ am_matmul_i8_i8_core :: (threads:int,tm:int,tn:int,gk:int,rows:int,cols:int,toke
     }
 }
 
-am_matmul_i8_i8_gk32 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]s8,w_ds:[]u16,x_qs:[]s8,x_ds:[]u16,out:[]f32) #effects(all) {
+am_matmul_i8_i8_gk32_ref :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]s8,w_ds:[]u16,x_qs:[]s8,x_ds:[]u16,out:[]f32) #effects(reads, writes, traps) {
+    _ = threads;
+    ng:=cols/32;
+    t_end:=ifx t0+tm<tokens then t0+tm else tokens; // mutant: equivalent (at t0+tm==tokens both branches yield tokens)
+    r_end:=ifx r0+tn<rows then r0+tn else rows; // mutant: equivalent (at r0+tn==rows both branches yield rows)
+    for at:t0..<t_end {
+        for ar:r0..<r_end {
+            fsum:f32=0.0f32;
+            for g:0..<ng {
+                dot:s32=0;
+                for k:0..<32 {
+                    col:=g*32+k;
+                    dot+=s32(x_qs[at*cols+col])*s32(w_qs[ar*cols+col]);
+                }
+                fsum+=f32(dot)*(am_f16(cast(u32)x_ds[at*ng+g])*am_f16(cast(u32)w_ds[ar*ng+g]));
+            }
+            out[at*rows+ar]=fsum;
+        }
+    }
+}
+am_matmul_i8_i8_gk32 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]s8,w_ds:[]u16,x_qs:[]s8,x_ds:[]u16,out:[]f32) #effects(all) #ref_of(am_matmul_i8_i8_gk32_ref, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     am_matmul_i8_i8_core(threads,tm,tn,32,rows,cols,tokens,r0,t0,w_qs,w_ds,x_qs,x_ds,out);
 }
 am_matmul_i8_i8_gk128 :: (threads:int,tm:int,tn:int,rows:int,cols:int,tokens:int,r0:int,t0:int,w_qs:[]s8,w_ds:[]u16,x_qs:[]s8,x_ds:[]u16,out:[]f32) #effects(all) {
@@ -4918,7 +5033,26 @@ am_matmul_fp16_tile_core :: (threads:int,tm:int,tn:int,is_bf16:bool,m:int,n:int,
     }
 }
 
-am_matmul_f16_tile :: (threads:int,tm:int,tn:int,m:int,n:int,k:int,a_off:int,lda:int,b_off:int,ldb:int,c_off:int,ldc:int,flags:int,a:[]u16,b:[]u16,out:[]f32) #effects(all) {
+am_matmul_f16_tile_ref :: (threads:int,tm:int,tn:int,m:int,n:int,k:int,a_off:int,lda:int,b_off:int,ldb:int,c_off:int,ldc:int,flags:int,a:[]u16,b:[]u16,out:[]f32) #effects(reads, writes, traps) {
+    _ = threads;
+    ta:=(flags&1)!=0;
+    tb:=(flags&2)!=0;
+    accum:=(flags&4)!=0;
+    m_end:=ifx tm<m then tm else m; // mutant: equivalent (at tm==m both branches yield m)
+    n_end:=ifx tn<n then tn else n; // mutant: equivalent (at tn==n both branches yield n)
+    for im:0..<m_end {
+        for jn:0..<n_end {
+            sum:f64=ifx accum then f64(out[c_off+im*ldc+jn]) else 0.0;
+            for ik:0..<k {
+                ai:=a_off+(ifx ta then ik*lda+im else im*lda+ik);
+                bi:=b_off+(ifx tb then jn*ldb+ik else ik*ldb+jn);
+                sum+=f64(am_f16(cast(u32)a[ai]))*f64(am_f16(cast(u32)b[bi]));
+            }
+            out[c_off+im*ldc+jn]=f32(sum);
+        }
+    }
+}
+am_matmul_f16_tile :: (threads:int,tm:int,tn:int,m:int,n:int,k:int,a_off:int,lda:int,b_off:int,ldb:int,c_off:int,ldc:int,flags:int,a:[]u16,b:[]u16,out:[]f32) #effects(all) #ref_of(am_matmul_f16_tile_ref, ulp = 16, abs_tol = 1e-3, rel_tol = 1e-3) {
     am_matmul_fp16_tile_core(threads,tm,tn,false,m,n,k,a_off,lda,b_off,ldb,c_off,ldc,flags,a,b,out);
 }
 am_matmul_bf16_tile :: (threads:int,tm:int,tn:int,m:int,n:int,k:int,a_off:int,lda:int,b_off:int,ldb:int,c_off:int,ldc:int,flags:int,a:[]u16,b:[]u16,out:[]f32) #effects(all) {
@@ -5173,6 +5307,7 @@ am_grid_barrier :: (threads:int,sync:[]u32,slot:int,n_tgs:int) #effects(all) {
     }
     // Test flags=1 (TA only) and flags=2 (TB only) separately to kill 1->2 and 2->3 bitmask mutants!
     oc_ta:[6]f32; oc_tb:[6]f32;
+    for i:0..<6 { oc_ta[i]=-7.0f32; }
     am_matmul_f16_tile(128,8,32,2,3,2,0,2,0,3,0,3,1,af16[..],bf16_b[..],oc_ta[..]);
     am_matmul_f16_tile(128,8,32,2,3,2,0,2,0,2,0,3,2,af16[..],bf16_b[..],oc_tb[..]);
     for im:0..<2 {
@@ -5200,4 +5335,90 @@ am_grid_barrier :: (threads:int,sync:[]u32,slot:int,n_tgs:int) #effects(all) {
     am_grid_barrier(128,gs[..],0,32);
     am_grid_barrier(128,gs[..],1,1);
     #assert gs[0]==0 && gs[1]==8;
+}
+
+#test "#ref_of Apple tensor and quantized twins match across tail shapes 1, 7, 8, 17, 65, 195, T=1 broadcast, saturation corners and poisoned canaries" #steps 80000000 {
+    tail_rows := [6]int.[1, 7, 8, 17, 65, 195];
+    // 195 rows * 32 cols -> w_qs up to 3120 bytes, w_ds/w_mn up to 195, out up to 3*195 + 8 canary pad = 593.
+    w_qs:[3120]u8; w_s8:[6240]s8; w_ds:[195]u16; w_mn:[195]u16;
+    x_qs:[96]s8; x_ds:[3]u16; x_sum:[3]f32;
+    w_bf:[3120]u32; x_f32:[96]f32;
+    out_pad:[600]f32; out_ref:[585]f32;
+    for i:0..<3120 {
+        w_qs[i]=rt_adv_u4_pair(77,i);
+        lo_f:=rt_adv_f32(88,2*i);
+        hi_f:=rt_adv_f32(88,2*i+1);
+        w_bf[i]=(f32_bits(lo_f)>>16)|((f32_bits(hi_f)>>16)<<16);
+    }
+    for i:0..<6240 { w_s8[i]=rt_adv_s8(66,i); }
+    for i:0..<195 {
+        w_ds[i]=rt_adv_f16_scale(55,i);
+        w_mn[i]=rt_adv_f16_scale(44,i+8);
+    }
+    for t:0..<3 {
+        sacc:s32=0;
+        for k:0..<32 {
+            q:=rt_adv_s8(33,t*32+k);
+            x_qs[t*32+k]=q;
+            x_f32[t*32+k]=rt_adv_f32(22,t*32+k);
+            sacc+=s32(q);
+        }
+        x_ds[t]=rt_adv_f16_scale(11,t+4);
+        x_sum[t]=f32(sacc)*am_f16(cast(u32)x_ds[t]);
+    }
+
+    for si:0..<6 {
+        rows:=tail_rows[si];
+        // Exercise both T=1 (stride-0 broadcast token path) and T=3 (multi-token batch).
+        for ti:0..<2 {
+            tokens:=ifx ti==0 then 1 else 3;
+            active:=tokens*rows;
+            // Tiled loop stepping r0 by 32 across arbitrary tail rows (1, 7, 8, 17, 65, 195).
+            rt_canary_fill_f32(out_pad[..]);
+            r0:=0;
+            while r0<rows {
+                am_matmul_i8_i4_gk32(128,8,32,rows,32,tokens,r0,0,
+                    w_qs[0..<rows*16],w_ds[0..<rows],w_mn[0..<rows],
+                    x_qs[0..<tokens*32],x_ds[0..<tokens],x_sum[0..<tokens],1,
+                    out_pad[4..<4+active]);
+                am_matmul_i8_i4_gk32_ref(128,8,32,rows,32,tokens,r0,0,
+                    w_qs[0..<rows*16],w_ds[0..<rows],w_mn[0..<rows],
+                    x_qs[0..<tokens*32],x_ds[0..<tokens],x_sum[0..<tokens],1,
+                    out_ref[0..<active]);
+                r0+=32;
+            }
+            #assert rt_canary_check_f32(out_pad[..],4,active)==-1;
+            d_i4:=rt_diff_f32(out_pad[4..<4+active],out_ref[0..<active],0,0.0f32,0.0f32);
+            #assert d_i4.ok;
+
+            // Also verify BF16 matmul and i8xi8 across tail rows with canary guards.
+            rt_canary_fill_f32(out_pad[..]);
+            r0=0;
+            while r0<rows {
+                am_matmul_bf16(128,8,32,rows,32,tokens,r0,0,
+                    w_bf[0..<rows*16],x_f32[0..<tokens*32],out_pad[4..<4+active]);
+                am_matmul_bf16_ref(128,8,32,rows,32,tokens,r0,0,
+                    w_bf[0..<rows*16],x_f32[0..<tokens*32],out_ref[0..<active]);
+                r0+=32;
+            }
+            #assert rt_canary_check_f32(out_pad[..],4,active)==-1;
+            d_bf:=rt_diff_f32(out_pad[4..<4+active],out_ref[0..<active],0,0.0f32,0.0f32);
+            #assert d_bf.ok;
+
+            rt_canary_fill_f32(out_pad[..]);
+            r0=0;
+            while r0<rows {
+                am_matmul_i8_i8_gk32(128,8,32,rows,32,tokens,r0,0,
+                    w_s8[0..<rows*32],w_ds[0..<rows],x_qs[0..<tokens*32],x_ds[0..<tokens],
+                    out_pad[4..<4+active]);
+                am_matmul_i8_i8_gk32_ref(128,8,32,rows,32,tokens,r0,0,
+                    w_s8[0..<rows*32],w_ds[0..<rows],x_qs[0..<tokens*32],x_ds[0..<tokens],
+                    out_ref[0..<active]);
+                r0+=32;
+            }
+            #assert rt_canary_check_f32(out_pad[..],4,active)==-1;
+            d_i8:=rt_diff_f32(out_pad[4..<4+active],out_ref[0..<active],0,0.0f32,0.0f32);
+            #assert d_i8.ok;
+        }
+    }
 }

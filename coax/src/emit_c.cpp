@@ -1093,6 +1093,84 @@ static inline coax_t_CoaxU64Product coax_mul_wide(uint64_t a,uint64_t b) {
 }
 )COAXRT";
 
+static const char *REF_OF_VERIFY_RUNTIME = R"COAXRT(
+static inline uint64_t coax_rv_ulp_f32(float a, float b) {
+  if (isnan(a) && isnan(b)) return 0;
+  if (isnan(a) || isnan(b)) return UINT64_MAX;
+  if (a == b) return 0;
+  if (isinf(a) || isinf(b)) return UINT64_MAX;
+  uint32_t ua = 0, ub = 0;
+  memcpy(&ua, &a, 4);
+  memcpy(&ub, &b, 4);
+  uint32_t oa = (ua & 0x80000000u) ? (~ua + 1u) : (ua | 0x80000000u);
+  uint32_t ob = (ub & 0x80000000u) ? (~ub + 1u) : (ub | 0x80000000u);
+  return (uint64_t)(oa > ob ? oa - ob : ob - oa);
+}
+static inline uint64_t coax_rv_ulp_f64(double a, double b) {
+  if (isnan(a) && isnan(b)) return 0;
+  if (isnan(a) || isnan(b)) return UINT64_MAX;
+  if (a == b) return 0;
+  if (isinf(a) || isinf(b)) return UINT64_MAX;
+  uint64_t ua = 0, ub = 0;
+  memcpy(&ua, &a, 8);
+  memcpy(&ub, &b, 8);
+  uint64_t oa = (ua & UINT64_C(0x8000000000000000)) ? (~ua + UINT64_C(1)) : (ua | UINT64_C(0x8000000000000000));
+  uint64_t ob = (ub & UINT64_C(0x8000000000000000)) ? (~ub + UINT64_C(1)) : (ub | UINT64_C(0x8000000000000000));
+  return oa > ob ? oa - ob : ob - oa;
+}
+static inline _Bool coax_rv_fp_ok(double a, double b, uint64_t ulp_err, _Bool has_ulp, uint64_t ulp,
+                                  _Bool has_abs, double abs_tol, _Bool has_rel, double rel_tol) {
+  if (ulp_err == 0) return 1;
+  if (isnan(a) || isnan(b) || isinf(a) || isinf(b)) return 0;
+  double abs_err = fabs(a - b);
+  if (has_ulp && ulp_err <= ulp) return 1;
+  if (has_abs && abs_err <= abs_tol) return 1;
+  if (has_rel && abs_err <= rel_tol * fabs(b)) return 1;
+  return 0;
+}
+static inline void coax_rv_fail_fp(const char *proc, const char *ref, const char *where, int64_t idx,
+                            double a, double b, uint64_t ulp_err, const char *tol, int32_t line) {
+  char loc[128], msg[512];
+  if (idx >= 0) snprintf(loc, sizeof loc, "%s[%lld]", where, (long long)idx);
+  else snprintf(loc, sizeof loc, "%s", where);
+  double abs_err = (isnan(a) || isnan(b)) ? (double)NAN : fabs(a - b);
+  if (ulp_err == UINT64_MAX)
+    snprintf(msg, sizeof msg, "#ref_of mismatch in '%s' against '%s' at %s: actual = %.9g, expected_ref = %.9g, abs_err = %.9g, ulp_err = inf (%s)",
+             proc, ref, loc, a, b, abs_err, tol);
+  else
+    snprintf(msg, sizeof msg, "#ref_of mismatch in '%s' against '%s' at %s: actual = %.9g, expected_ref = %.9g, abs_err = %.9g, ulp_err = %llu (%s)",
+             proc, ref, loc, a, b, abs_err, (unsigned long long)ulp_err, tol);
+  coax_trap(msg, line);
+}
+static inline void coax_rv_fail_i64(const char *proc, const char *ref, const char *where, int64_t idx,
+                             int64_t a, int64_t b, int32_t line) {
+  char loc[128], msg[512];
+  if (idx >= 0) snprintf(loc, sizeof loc, "%s[%lld]", where, (long long)idx);
+  else snprintf(loc, sizeof loc, "%s", where);
+  snprintf(msg, sizeof msg, "#ref_of mismatch in '%s' against '%s' at %s: actual = %lld, expected_ref = %lld",
+           proc, ref, loc, (long long)a, (long long)b);
+  coax_trap(msg, line);
+}
+static inline void coax_rv_fail_u64(const char *proc, const char *ref, const char *where, int64_t idx,
+                             uint64_t a, uint64_t b, int32_t line) {
+  char loc[128], msg[512];
+  if (idx >= 0) snprintf(loc, sizeof loc, "%s[%lld]", where, (long long)idx);
+  else snprintf(loc, sizeof loc, "%s", where);
+  snprintf(msg, sizeof msg, "#ref_of mismatch in '%s' against '%s' at %s: actual = %llu, expected_ref = %llu",
+           proc, ref, loc, (unsigned long long)a, (unsigned long long)b);
+  coax_trap(msg, line);
+}
+static inline void coax_rv_fail_bool(const char *proc, const char *ref, const char *where, int64_t idx,
+                              _Bool a, _Bool b, int32_t line) {
+  char loc[128], msg[512];
+  if (idx >= 0) snprintf(loc, sizeof loc, "%s[%lld]", where, (long long)idx);
+  else snprintf(loc, sizeof loc, "%s", where);
+  snprintf(msg, sizeof msg, "#ref_of mismatch in '%s' against '%s' at %s: actual = %s, expected_ref = %s",
+           proc, ref, loc, a ? "true" : "false", b ? "true" : "false");
+  coax_trap(msg, line);
+}
+)COAXRT";
+
 // Warp kernels (compute.cpp fills this before emission): lane loops,
 // per-lane arrays and their element offsets, and the MMA primitive's calls.
 struct WarpInfo {
@@ -1917,6 +1995,7 @@ struct Emitter {
   bool inlined = false;                       // an #inline procedure is emitted: define COAX_INLINE
   bool strict_math = false;
   bool transactions = false;
+  bool ref_of_verify = false;
   std::map<size_t,std::string> transaction_scopes;
   std::map<size_t,const Expr *> lease_releases;
   bool bpf_fail_used = false;
@@ -3555,7 +3634,10 @@ struct Emitter {
           }
           if (str_eq(e->proc->name, "am_f16")) return "((float)as_type<half>((ushort)(" + ex(e->args[0]) + ")))";
         }
-        const uint64_t rmask = e->intrinsic == Intrinsic::none ? by_ref_mask(e->proc) : 0;
+        const bool ref_of_wrapped = verification && e->intrinsic == Intrinsic::none &&
+                                    e->proc && ref_of_wrapper_supported(e->proc);
+        if (ref_of_wrapped) ref_of_verify = true;
+        const uint64_t rmask = (e->intrinsic == Intrinsic::none && !ref_of_wrapped) ? by_ref_mask(e->proc) : 0;
         std::vector<Operand> ops;
         std::vector<std::string> direct_ptr((size_t)e->args.count);
         std::vector<int> op_slot((size_t)e->args.count, -1);
@@ -3583,6 +3665,7 @@ struct Emitter {
         const bool foreign_wrapped = e->intrinsic == Intrinsic::none && e->proc && e->proc->foreign &&
                                      e->proc->contracts.count > 0 && !verification && !opts.bpf;
         std::string name = e->intrinsic != Intrinsic::none ? math_name(e)
+                         : ref_of_wrapped ? ref_of_verify_name(e->proc)
                          : foreign_wrapped ? foreign_contract_name(e->proc)
                          : (rmask ? ref_proc_name(e->proc) : proc_name(e->proc));
         bool hidden = opts.metal_compute && e->intrinsic == Intrinsic::none;  // the lane and the error word
@@ -3608,6 +3691,7 @@ struct Emitter {
               }
             }
           }
+          if (ref_of_wrapped) s += std::string(e->args.count ? ", " : "") + std::to_string(e->loc.line);
           if (hidden) s += std::string(e->args.count ? ", " : "") + "coax_lane, coax_err";
           if (bpf_hidden) s += std::string(e->args.count ? ", " : "") + "coax_bpf_fault";
           return s + ")";
@@ -4838,6 +4922,163 @@ struct Emitter {
     return false;
   }
 
+  static bool ref_of_scalar_elem(Type t) {
+    return t && (t->kind == TypeKind::integer || t->kind == TypeKind::floating || t->kind == TypeKind::bool_ || t->kind == TypeKind::enum_);
+  }
+  static bool ref_of_wrapper_supported(const ProcDecl *p) {
+    if (!p || p->foreign || !p->ref_of || !p->ref_of->target) return false;
+    if (p->ret != &T_VOID && !ref_of_scalar_elem(p->ret)) return false;
+    for (const Param &prm : p->params) {
+      if (prm.type && prm.type->kind == TypeKind::view && !ref_of_scalar_elem(prm.type->elem)) return false;
+    }
+    return true;
+  }
+  std::string ref_of_verify_name(const ProcDecl *p) {
+    return "coax_rv_" + proc_name(p);
+  }
+  std::string ref_of_verify_prototype(const ProcDecl *p) {
+    std::string s = std::string(split ? "" : "static ") + c_type(p->ret) + " " + ref_of_verify_name(p) + "(";
+    for (int32_t i = 0; i < p->params.count; i++) {
+      if (i) s += ", ";
+      s += c_type(p->params[i].type) + " " + local_name(p->params[i].name);
+    }
+    if (p->params.count) s += ", ";
+    s += "int32_t coax_rv_line)";
+    return s;
+  }
+  static std::string ref_of_c_double(double v) {
+    char buf[64];
+    snprintf(buf, sizeof buf, "%.17g", v);
+    std::string s = buf;
+    if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) s += ".0";
+    return s;
+  }
+  static std::string ref_of_c_tol_desc(const RefOfSpec *spec) {
+    if (!spec || (!spec->has_ulp && !spec->has_abs_tol && !spec->has_rel_tol)) return "ulp = 0 (bit-exact)";
+    std::string s;
+    char buf[64];
+    if (spec->has_ulp) s += "ulp = " + std::to_string(spec->ulp);
+    if (spec->has_abs_tol) {
+      if (!s.empty()) s += ", ";
+      snprintf(buf, sizeof buf, "abs_tol = %.9g", spec->abs_tol);
+      s += buf;
+    }
+    if (spec->has_rel_tol) {
+      if (!s.empty()) s += ", ";
+      snprintf(buf, sizeof buf, "rel_tol = %.9g", spec->rel_tol);
+      s += buf;
+    }
+    return s;
+  }
+  std::string emit_ref_of_scalar_cmp(Type t, const std::string &a, const std::string &b, const ProcDecl *p,
+                                     const std::string &where_cstr, const std::string &idx_expr, const std::string &cleanup) {
+    const RefOfSpec *spec = p->ref_of;
+    const std::string pc = c_string_text(p->name);
+    const std::string rc = c_string_text(spec->target->name);
+    const std::string tc = "\"" + escape_path(ref_of_c_tol_desc(spec)) + "\"";
+    if (t->kind == TypeKind::floating) {
+      const std::string ulp_fn = t->bits == 32 ? "coax_rv_ulp_f32((float)(" + a + "), (float)(" + b + "))"
+                                               : "coax_rv_ulp_f64((double)(" + a + "), (double)(" + b + "))";
+      const std::string has_ulp = spec->has_ulp ? "1" : "0";
+      const std::string ulp_val = "UINT64_C(" + std::to_string(spec->ulp) + ")";
+      const std::string has_abs = spec->has_abs_tol ? "1" : "0";
+      const std::string abs_val = ref_of_c_double(spec->abs_tol);
+      const std::string has_rel = spec->has_rel_tol ? "1" : "0";
+      const std::string rel_val = ref_of_c_double(spec->rel_tol);
+      return "{ uint64_t coax_rv_u = " + ulp_fn + "; if (!coax_rv_fp_ok((double)(" + a + "), (double)(" + b + "), coax_rv_u, " +
+             has_ulp + ", " + ulp_val + ", " + has_abs + ", " + abs_val + ", " + has_rel + ", " + rel_val + ")) { " +
+             cleanup + "coax_rv_fail_fp(" + pc + ", " + rc + ", " + where_cstr + ", " + idx_expr + ", (double)(" + a +
+             "), (double)(" + b + "), coax_rv_u, " + tc + ", coax_rv_line); } }";
+    }
+    if (t->kind == TypeKind::bool_) {
+      return "if ((_Bool)(" + a + ") != (_Bool)(" + b + ")) { " + cleanup + "coax_rv_fail_bool(" + pc + ", " + rc + ", " +
+             where_cstr + ", " + idx_expr + ", (_Bool)(" + a + "), (_Bool)(" + b + "), coax_rv_line); }";
+    }
+    const bool is_signed = t->kind == TypeKind::enum_ ? t->elem->is_signed : t->is_signed;
+    if (is_signed) {
+      return "if ((int64_t)(" + a + ") != (int64_t)(" + b + ")) { " + cleanup + "coax_rv_fail_i64(" + pc + ", " + rc + ", " +
+             where_cstr + ", " + idx_expr + ", (int64_t)(" + a + "), (int64_t)(" + b + "), coax_rv_line); }";
+    }
+    return "if ((uint64_t)(" + a + ") != (uint64_t)(" + b + ")) { " + cleanup + "coax_rv_fail_u64(" + pc + ", " + rc + ", " +
+           where_cstr + ", " + idx_expr + ", (uint64_t)(" + a + "), (uint64_t)(" + b + "), coax_rv_line); }";
+  }
+  std::string emit_ref_of_wrapper(const ProcDecl *p) {
+    if (!verification || !ref_of_wrapper_supported(p)) return "";
+    ref_of_verify = true;
+    const ProcDecl *target = p->ref_of->target;
+    const uint64_t pm = by_ref_mask(p);
+    const uint64_t tm = by_ref_mask(target);
+    std::string s = "\n" + ref_of_verify_prototype(p) + " {\n";
+    std::string cleanup;
+    for (int32_t i = 0; i < p->params.count; i++) {
+      const Param &prm = p->params[i];
+      if (!prm.type || prm.type->kind != TypeKind::view) continue;
+      const std::string vn = local_name(prm.name);
+      const std::string vt = c_type(prm.type);
+      const std::string et = c_type(prm.type->elem);
+      const std::string an = "coax_rv_arg_" + std::to_string(i);
+      const std::string mn = "coax_rv_mem_" + std::to_string(i);
+      cleanup += "free(" + mn + "); ";
+      s += "  void *" + mn + " = NULL;\n";
+      s += "  " + vt + " " + an + " = {0, 0};\n";
+      std::string alias_cond;
+      for (int32_t j = 0; j < i; j++) {
+        if (p->params[j].type == prm.type) {
+          const std::string pv = local_name(p->params[j].name);
+          const std::string pa = "coax_rv_arg_" + std::to_string(j);
+          s += "  " + std::string(alias_cond.empty() ? "if" : "else if") + " (" + vn + ".data == " + pv + ".data && " +
+               vn + ".count == " + pv + ".count) { " + an + " = " + pa + "; }\n";
+          alias_cond = "else ";
+        }
+      }
+      s += "  " + alias_cond + "if (" + vn + ".count > 0) {\n";
+      s += "    " + mn + " = malloc((size_t)" + vn + ".count * sizeof(" + et + "));\n";
+      s += "    if (!" + mn + ") abort();\n";
+      s += "    memcpy(" + mn + ", " + vn + ".data, (size_t)" + vn + ".count * sizeof(" + et + "));\n";
+      s += "    " + an + " = (" + vt + "){(" + et + " *)" + mn + ", " + vn + ".count};\n";
+      s += "  }\n";
+    }
+    std::string pcall = (pm ? ref_proc_name(p) : proc_name(p)) + "(";
+    for (int32_t i = 0; i < p->params.count; i++) {
+      if (i) pcall += ", ";
+      const std::string vn = local_name(p->params[i].name);
+      pcall += (i < 64 && ((pm >> i) & 1u)) ? ("&" + vn) : vn;
+    }
+    pcall += ")";
+    std::string tcall = (tm ? ref_proc_name(target) : proc_name(target)) + "(";
+    for (int32_t i = 0; i < p->params.count; i++) {
+      if (i) tcall += ", ";
+      const bool is_v = p->params[i].type && p->params[i].type->kind == TypeKind::view;
+      const std::string vn = is_v ? ("coax_rv_arg_" + std::to_string(i)) : local_name(p->params[i].name);
+      tcall += (i < 64 && ((tm >> i) & 1u)) ? ("&" + vn) : vn;
+    }
+    tcall += ")";
+    if (p->ret != &T_VOID) {
+      s += "  " + c_type(p->ret) + " coax_rv_actual = " + pcall + ";\n";
+      s += "  " + c_type(p->ret) + " coax_rv_expected = " + tcall + ";\n";
+    } else {
+      s += "  " + pcall + ";\n";
+      s += "  " + tcall + ";\n";
+    }
+    for (int32_t i = 0; i < p->params.count; i++) {
+      const Param &prm = p->params[i];
+      if (!prm.type || prm.type->kind != TypeKind::view) continue;
+      const std::string vn = local_name(prm.name);
+      const std::string an = "coax_rv_arg_" + std::to_string(i);
+      const std::string w = c_string_text(prm.name);
+      s += "  for (int64_t coax_rv_i = 0; coax_rv_i < " + vn + ".count; coax_rv_i++) {\n";
+      s += "    " + emit_ref_of_scalar_cmp(prm.type->elem, vn + ".data[coax_rv_i]", an + ".data[coax_rv_i]", p, w, "coax_rv_i", cleanup) + "\n";
+      s += "  }\n";
+    }
+    if (p->ret != &T_VOID) {
+      s += "  " + emit_ref_of_scalar_cmp(p->ret, "coax_rv_actual", "coax_rv_expected", p, "\"return\"", "-1", cleanup) + "\n";
+    }
+    if (!cleanup.empty()) s += "  " + cleanup + "\n";
+    if (p->ret != &T_VOID) s += "  return coax_rv_actual;\n";
+    s += "}\n";
+    return s;
+  }
+
   std::string foreign_contract_name(const ProcDecl *p) {
     return "coax_fcontract_" + proc_name(p);
   }
@@ -5033,6 +5274,7 @@ struct Emitter {
       }
       s += "); }\n";
     }
+    if (verification && ref_of_wrapper_supported(p)) s += emit_ref_of_wrapper(p);
     if (opts.debug_info) s+="#line 1 \"<coax-generated>\"\n";
     return s;
   }
@@ -14765,6 +15007,7 @@ std::string emit_native_checks_c_plan(const File *file, const EmitOptions &opts,
   s += "#define COAX_LAYOUT(c, m) _Static_assert(c, m)\n";
   s += "\n/* Types */\n" + types.out;
   if (em.wide) s += WIDE_RUNTIME;
+  if (em.ref_of_verify) s += REF_OF_VERIFY_RUNTIME;
   s += view_helpers();
   if (em.transactions) s += transaction_captures(types.done);
   if (!em.ct_values.empty()) {
@@ -14775,7 +15018,10 @@ std::string emit_native_checks_c_plan(const File *file, const EmitOptions &opts,
     }
   }
   s += "\n" + inits + shows + "\n";
-  for (const ProcDecl *p : plan.procedures) s += em.prototype(p) + ";\n";
+  for (const ProcDecl *p : plan.procedures) {
+    s += em.prototype(p) + ";\n";
+    if (em.ref_of_wrapper_supported(p)) s += em.ref_of_verify_prototype(p) + ";\n";
+  }
   s += functions;
   if (plan.verification_abi == 2) return s + native_check_table_v2(file, em, plan);
   s += "\n/* Verification-only ABI v1: display strings are byte spans, not C identifiers. */\n"
@@ -14886,6 +15132,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
     walk_p = [&](const ProcDecl *p) {
       if (!p || !visited.insert(p).second) return;
       priority_hot.insert(p);
+      if (p->ref_of && p->ref_of->target) walk_p(p->ref_of->target);
       for (const ContractClause &c : p->contracts) walk_e(c.expr);
       if (p->body) walk_s(p->body);
     };
@@ -15001,6 +15248,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
   prelude += "#define COAX_LAYOUT(c, m) _Static_assert(c, m)\n";
   prelude += "\n/* Types */\n" + types.out;
   if (em.wide) prelude += WIDE_RUNTIME;
+  if (em.ref_of_verify) prelude += REF_OF_VERIFY_RUNTIME;
   prelude += view_helpers(&view_uses);
   if (em.transactions) prelude += transaction_captures(types.done);
   std::string values;
@@ -15010,7 +15258,10 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
     values += "const " + c_type(e->type) + " coax_k" + std::to_string(i) + " = " + em.init_list(*e->ct) + ";\n";
   }
   prelude += "\n" + init_protos + show_protos + "\n";
-  for (const ProcDecl *p : plan.procedures) prelude += em.prototype(p) + ";\n";
+  for (const ProcDecl *p : plan.procedures) {
+    prelude += em.prototype(p) + ";\n";
+    if (em.ref_of_wrapper_supported(p)) prelude += em.ref_of_verify_prototype(p) + ";\n";
+  }
 
   std::string shared_body = "\n" + layout_checks + "\nunsigned char coax_nc_cov[" + std::to_string(plan.procedures.size() + 1) + "];\n"
                        "unsigned char coax_nc_com[" + std::to_string(plan.procedures.size() + 1) + "];\n"

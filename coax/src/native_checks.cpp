@@ -188,6 +188,17 @@ struct NativeCheckFacts {
       seen_expressions.clear(); seen_defaults.clear();
       if (nc_borrowed_type(procedure->ret)) hazard(4, procedure->loc);
       if (!procedure->ret || procedure->ret->kind == TypeKind::invalid) hazard(8, procedure->loc);
+      if (procedure->ref_of && procedure->ref_of->target) {
+        auto target = ids.find(procedure->ref_of->target);
+        call_edges.emplace(current, target == ids.end() ? -1 : target->second);
+        auto scalar_elem = [](Type t) {
+          return t && (t->kind == TypeKind::integer || t->kind == TypeKind::floating || t->kind == TypeKind::bool_ || t->kind == TypeKind::enum_);
+        };
+        if (procedure->ret != &T_VOID && !scalar_elem(procedure->ret)) hazard(8, procedure->loc);
+        for (const Param &prm : procedure->params) {
+          if (prm.type && prm.type->kind == TypeKind::view && !scalar_elem(prm.type->elem)) hazard(8, procedure->loc);
+        }
+      }
       for (const ContractClause &c : procedure->contracts) expression(c.expr);
       statement(procedure->body);
     }

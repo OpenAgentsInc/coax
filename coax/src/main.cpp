@@ -156,6 +156,7 @@ template <class F> static void burst(size_t count, size_t grain, F &&work) {
 #include "effects.cpp"
 #include "lease.cpp"
 #include "contracts.cpp"
+#include "ref_of.cpp"
 #include "compute.cpp"
 #include "spirv.cpp"
 #include "shader.cpp"
@@ -1294,6 +1295,8 @@ static std::string declarations_report(const Source *src, const File *file) {
     std::string from = refs.id_json(0, d->name, d->loc);
     for (const Param &p : d->params) refs.type(from, p.type, p.loc);
     refs.type(from, d->ret, d->loc);
+    if (d->ref_of && d->ref_of->target) refs.reference(from, 0, d->ref_of->target->name, d->ref_of->target->loc, d->ref_of->target_loc);
+    for (const ContractClause &c : d->contracts) refs.expr(from, c.expr);
     refs.stmt(from, d->body);
   }
   return out + "],\"references\":[" + refs.text + "]," + target_json() + "}\n";
@@ -2513,6 +2516,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     if(ok)ok=lease_admit(file);
     if(ok){TimedPhase phase{"effect contracts"};ok=effect_contracts(file,opts);}
     if(ok)ok=contract_admit(file,opts);
+    if(ok)ok=ref_of_admit(file,opts);
     if(ok)record_tree_costs(file);
     // --run-steps overrides the entry file's #run_steps; either replaces the default.
     if(opts.run_steps_given || !file->run_steps) file->run_steps=opts.run_steps;

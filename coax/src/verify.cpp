@@ -525,6 +525,7 @@ struct Mutator {
     for (const ProcDecl *q : reached)
       if (q == p) return;
     reached.push_back(p);
+    if (p->ref_of && p->ref_of->target) reach(p->ref_of->target);
     for (const ContractClause &c : p->contracts) calls(c.expr);
     calls(p->body);
   }

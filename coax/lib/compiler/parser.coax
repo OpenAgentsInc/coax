@@ -65,10 +65,11 @@ PS_Tag :: enum u32 {
   effect_name = 80;
   case_binding = 81;
   contract_clause = 82;
+  ref_of_spec = 83;
 }
 PS_Loc :: struct {line:int;column:int;offset:int;}
 PS_Token :: struct {kind:u32;text:string;loc:PS_Loc;value:u64;floating:f64;width:int;raw_count:int;}
-PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;}
+PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;}
 // peak: the deepest nesting entered, so a build near PS_DEPTH_LIMIT is reported before it fails.
 PS_State :: struct {pos:int;used:int;depth:int;code:string;loc:PS_Loc;fix:string;length:int;development:bool;peak:int;}
 PS_Result :: struct {ok:bool;root:int;}
@@ -528,21 +529,22 @@ PS_switch :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8)->int #effects(all)
  #assert id!=0 && state[0].code=="" && nodes[id].kind==PS_Tag.stmt_transaction && cast(u32)nodes[id].kind==54;
  #assert nodes[id].loc.line==7 && nodes[id].loc.column==3 && nodes[nodes[id].c].kind==PS_Tag.stmt_block && state[0].pos==3;
 }
-#forall "lease syntax parses read and write blocks and rejects bad mode or missing release" mode:0..<4 {
+#forall "lease syntax parses read and write blocks and rejects bad mode or missing release" mode:0..<10 {
  tokens:=[10]PS_Token.[
    PS_Token.{kind=6,text="lease",loc=PS_Loc.{line=4,column=2}},
-   PS_Token.{kind=1,text="v",loc=PS_Loc.{line=4,column=9}},
-   PS_Token.{kind=1,text=ifx mode==1 then "write" else ifx mode==2 then "rw" else "read",loc=PS_Loc.{line=4,column=11}},
-   PS_Token.{kind=23},
-   PS_Token.{kind=1,text="a"},
-   PS_Token.{kind=1,text=ifx mode==3 then "drop" else "release",loc=PS_Loc.{line=4,column=20}},
-   PS_Token.{kind=1,text="r"},
+   ifx mode==4 then PS_Token.{kind=3,text="1"} else PS_Token.{kind=1,text="v",loc=PS_Loc.{line=4,column=9}},
+   ifx mode==5 then PS_Token.{kind=3,text="1"} else PS_Token.{kind=1,text=ifx mode==1 then "write" else ifx mode==2 then "rw" else "read",loc=PS_Loc.{line=4,column=11}},
+   ifx mode==6 then PS_Token.{kind=14} else PS_Token.{kind=23},
+   ifx mode==7 then PS_Token.{kind=11} else PS_Token.{kind=1,text="a"},
+   ifx mode==8 then PS_Token.{kind=3,text="1"} else PS_Token.{kind=1,text=ifx mode==3 then "drop" else "release",loc=PS_Loc.{line=4,column=20}},
+   ifx mode==9 then PS_Token.{kind=11} else PS_Token.{kind=1,text="r"},
    PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}
  ];
  nodes:[16]PS_Node;state:[1]PS_State;message:[256]u8;
  id:=PS_stmt(tokens[..],nodes[..],state[..],message[..]);
- if mode<2 {#assert id!=0 && state[0].code=="" && nodes[id].kind==PS_Tag.stmt_lease && cast(u32)nodes[id].kind==55 && nodes[id].name=="v" && nodes[id].flag==(mode==1) && nodes[id].a!=0 && nodes[id].b!=0 && nodes[nodes[id].c].kind==PS_Tag.stmt_block;}
- else {#assert id==0 && state[0].code=="E0990";}
+ if mode<2 {#assert id!=0 && state[0].code=="" && nodes[id].kind==PS_Tag.stmt_lease && cast(u32)nodes[id].kind==55 && nodes[id].name=="v" && nodes[id].loc2.line==4 && nodes[id].loc2.column==9 && nodes[id].flag==(mode==1) && nodes[id].a!=0 && nodes[id].b!=0 && nodes[nodes[id].c].kind==PS_Tag.stmt_block;}
+ else if mode<4 {#assert id==0 && state[0].code=="E0990";}
+ else {#assert id==0 && state[0].code!="";}
 }
 PS_starts_proc :: (t:[] PS_Token,s:[] PS_State)->bool #effects(all) {
   if !PS_at(t,s,8) {return false;}depth:=0;i:=0;
@@ -561,6 +563,7 @@ PS_proc :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,name:PS_Token)->i
     d:=PS_take(t,s);if d.text=="pure" || d.text=="effects" {PS_effect_decl(t,n,s,out,id,d);}
     else if d.text=="requires" || d.text=="ensures" {PS_contract_decl(t,n,s,out,id,d);}
     else if d.text=="refusal_only" {if n[id].refusal_only {PS_fail(s,out,d.loc,"E0210","#refusal_only is repeated","");return 0;}n[id].refusal_only=true;}
+    else if d.text=="ref_of" {PS_ref_of_decl(t,n,s,out,id,d);}
     else if d.text=="export_c" {n[id].flag=true;}
     else if d.text=="inline" {if n[id].op==2 || n[id].op==3 {PS_fail(s,out,d.loc,"E0210","#inline cannot be combined with #bpf_helper","");return 0;}n[id].op=1;}  // #inline: the C lowering copies the body into each caller (op 1)
     else if d.text=="bpf_sec" {
@@ -609,6 +612,36 @@ PS_contract_decl :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,id:int,d:PS_
   c:=PS_new(n,s,out,PS_Tag.contract_clause,d.loc);n[c].flag=d.text=="ensures";n[c].a=expr;
   if n[id].contract_head==0 {n[id].contract_head=c;return;}
   at:=n[id].contract_head;while n[at].next!=0 {at=n[at].next;}n[at].next=c;
+}
+PS_ref_of_decl :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,id:int,d:PS_Token) #effects(all) {
+  if n[id].ref_of!=0 {PS_fail(s,out,d.loc,"E0210","#ref_of is repeated","");return;}
+  PS_expect(t,s,out,8,"after #ref_of");
+  target:=PS_ident(t,s,out,"a scalar reference procedure name");
+  r:=PS_new(n,s,out,PS_Tag.ref_of_spec,d.loc);n[r].loc2=target.loc;n[r].name=target.text;
+  if PS_at(t,s,20) && PS_peek(t,s,1).kind==1 {PS_skip(t,s);n[r].name2=n[r].name;n[r].name=PS_take(t,s).text;}
+  n[id].ref_of=r;
+  while PS_at(t,s,14) {
+    PS_skip(t,s);
+    key:=PS_ident(t,s,out,"a #ref_of tolerance name (ulp, abs_tol or rel_tol)");
+    is_ulp:=key.text=="ulp";is_abs:=key.text=="abs_tol";
+    if is_ulp {if n[r].flag {PS_fail(s,out,key.loc,"E0714","duplicate #ref_of tolerance key","");return;}n[r].flag=true;}
+    else if is_abs {if n[r].flag2 {PS_fail(s,out,key.loc,"E0714","duplicate #ref_of tolerance key","");return;}n[r].flag2=true;}
+    else if key.text=="rel_tol" {if n[r].a!=0 {PS_fail(s,out,key.loc,"E0714","duplicate #ref_of tolerance key","");return;}}
+    else {PS_fail(s,out,key.loc,"E0714","unknown #ref_of tolerance key; expected ulp, abs_tol or rel_tol","");return;}
+    PS_expect(t,s,out,23,"after #ref_of tolerance key");
+    val:=PS_peek(t,s,0);
+    if is_ulp {
+      if val.kind!=3 {PS_fail(s,out,val.loc,"E0714","#ref_of ulp tolerance requires a non-negative integer literal","");return;}
+      PS_skip(t,s);n[r].value=val.value;
+    }else {
+      if val.kind!=3 && val.kind!=4 {PS_fail(s,out,val.loc,"E0714","#ref_of tolerance requires a non-negative number literal","");return;}
+      PS_skip(t,s);
+      fv:=ifx val.kind==4 then val.floating else cast(f64)val.value;
+      if is_abs {n[r].floating=fv;}
+      else {ext:=PS_new(n,s,out,PS_Tag.ref_of_spec,val.loc);n[ext].floating=fv;n[r].a=ext;}
+    }
+  }
+  PS_expect(t,s,out,9,"after #ref_of arguments");
 }
 PS_union :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,name:PS_Token)->int #effects(all) {
   id:=PS_new(n,s,out,PS_Tag.decl_union,name.loc);n[id].name=name.text;PS_skip(t,s);PS_expect(t,s,out,10,"to start the union alternatives");
@@ -5709,4 +5742,77 @@ PS_frame_test_tokens :: ()->[19]PS_Token #effects(all) {
   bad_close:=[8] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ensures"},PS_Token.{kind=8},PS_Token.{kind=2,text="true"},PS_Token.{kind=10,loc=PS_Loc.{column=22}},PS_Token.{kind=11},PS_Token.{}];
   state[0]=PS_State.{};id=PS_proc(bad_close[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="bad2"});
   #assert id==0 && state[0].code=="E0201" && state[0].loc.column==22;
+}
+#test "procedure #ref_of directive parses target, module alias and tolerances and refuses syntax errors" {
+  #assert cast(u32)PS_Tag.ref_of_spec==83;
+  nodes:[32] PS_Node;state:[1] PS_State;message:[512] u8;
+  ok_full:=[22] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="ref_of",loc=PS_Loc.{line=1,column=7}},PS_Token.{kind=8},
+    PS_Token.{kind=1,text="mod",loc=PS_Loc.{line=1,column=15}},PS_Token.{kind=20},PS_Token.{kind=1,text="scalar_ref"},
+    PS_Token.{kind=14},PS_Token.{kind=1,text="ulp"},PS_Token.{kind=23},PS_Token.{kind=3,value=4},
+    PS_Token.{kind=14},PS_Token.{kind=1,text="abs_tol"},PS_Token.{kind=23},PS_Token.{kind=4,floating=0.125},
+    PS_Token.{kind=14},PS_Token.{kind=1,text="rel_tol"},PS_Token.{kind=23},PS_Token.{kind=3,value=2,loc=PS_Loc.{line=1,column=60}},
+    PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11}];
+  tok23:[23] PS_Token;for v,i:ok_full {tok23[i]=v;}
+  id:=PS_proc(tok23[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="fast"});
+  #assert id!=0 && state[0].code=="" && nodes[id].ref_of!=0;
+  r:=nodes[id].ref_of;
+  #assert nodes[r].kind==PS_Tag.ref_of_spec && nodes[r].loc.column==7 && nodes[r].loc2.column==15;
+  #assert nodes[r].name2=="mod" && nodes[r].name=="scalar_ref";
+  #assert nodes[r].flag && nodes[r].value==4 && nodes[r].flag2 && nodes[r].floating==0.125;
+  #assert nodes[r].a!=0 && nodes[nodes[r].a].kind==PS_Tag.ref_of_spec && nodes[nodes[r].a].loc.column==60 && nodes[nodes[r].a].floating==2.0;
+
+  // Plain target without tolerances + int abs_tol + float rel_tol
+  ok_plain:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="plain_ref",loc=PS_Loc.{column=12}},
+    PS_Token.{kind=14},PS_Token.{kind=1,text="abs_tol"},PS_Token.{kind=23},PS_Token.{kind=3,value=3},
+    PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};id=PS_proc(ok_plain[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="fast2"});
+  #assert id!=0 && state[0].code=="" && nodes[nodes[id].ref_of].name2=="" && nodes[nodes[id].ref_of].name=="plain_ref";
+  #assert !nodes[nodes[id].ref_of].flag && nodes[nodes[id].ref_of].flag2 && nodes[nodes[id].ref_of].floating==3.0 && nodes[nodes[id].ref_of].a==0;
+
+  ok_frel:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="plain_ref"},
+    PS_Token.{kind=14},PS_Token.{kind=1,text="rel_tol"},PS_Token.{kind=23},PS_Token.{kind=4,floating=0.5},
+    PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};id=PS_proc(ok_frel[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="fast3"});
+  #assert id!=0 && state[0].code=="" && nodes[nodes[id].ref_of].a!=0 && nodes[nodes[nodes[id].ref_of].a].floating==0.5;
+
+  // Duplicate #ref_of
+  dup_dir:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="a"},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="ref_of",loc=PS_Loc.{line=2,column=5}},PS_Token.{kind=8},PS_Token.{kind=1,text="b"},PS_Token.{kind=9},
+    PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(dup_dir[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0210" && state[0].loc.line==2;
+
+  // Missing '(', non-ident target, dot followed by non-ident, missing ')'
+  no_lparen:=[7] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=1,text="a",loc=PS_Loc.{column=14}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(no_lparen[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0201" && state[0].loc.column==14;
+  bad_tgt:=[9] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=3,value=1,loc=PS_Loc.{column=15}},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(bad_tgt[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0208" && state[0].loc.column==15;
+  bad_dot:=[11] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="m"},PS_Token.{kind=20,loc=PS_Loc.{column=17}},PS_Token.{kind=3,value=1},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(bad_dot[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0201" && state[0].loc.column==17;
+  no_rparen:=[8] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="a"},PS_Token.{kind=10,loc=PS_Loc.{column=19}},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(no_rparen[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0201" && state[0].loc.column==19;
+
+  // Unknown key, missing key after ',', missing '=', duplicate keys, negative / non-int / non-number values
+  unk_key:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="a"},PS_Token.{kind=14},PS_Token.{kind=1,text="eps",loc=PS_Loc.{column=20}},PS_Token.{kind=23},PS_Token.{kind=3,value=1},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(unk_key[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0714" && state[0].loc.column==20;
+  trail_comma:=[10] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="a"},PS_Token.{kind=14},PS_Token.{kind=9,loc=PS_Loc.{column=18}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(trail_comma[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0208" && state[0].loc.column==18;
+  no_eq:=[12] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="a"},PS_Token.{kind=14},PS_Token.{kind=1,text="ulp"},PS_Token.{kind=3,value=1,loc=PS_Loc.{column=24}},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(no_eq[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0201" && state[0].loc.column==24;
+  for kname:[3]string.["ulp","abs_tol","rel_tol"] {
+    dup_k:=[17] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="a"},
+      PS_Token.{kind=14},PS_Token.{kind=1,text=kname},PS_Token.{kind=23},PS_Token.{kind=3,value=1},
+      PS_Token.{kind=14},PS_Token.{kind=1,text=kname,loc=PS_Loc.{column=33}},PS_Token.{kind=23},PS_Token.{kind=3,value=2},
+      PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+    state[0]=PS_State.{};#assert PS_proc(dup_k[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0714" && state[0].loc.column==33;
+  }
+  neg_ulp:=[14] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="a"},PS_Token.{kind=14},PS_Token.{kind=1,text="ulp"},PS_Token.{kind=23},PS_Token.{kind=35,loc=PS_Loc.{column=25}},PS_Token.{kind=3,value=1},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(neg_ulp[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0714" && state[0].loc.column==25;
+  flt_ulp:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="a"},PS_Token.{kind=14},PS_Token.{kind=1,text="ulp"},PS_Token.{kind=23},PS_Token.{kind=4,floating=1.5,loc=PS_Loc.{column=25}},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(flt_ulp[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0714" && state[0].loc.column==25;
+  bad_tol:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="a"},PS_Token.{kind=14},PS_Token.{kind=1,text="abs_tol"},PS_Token.{kind=23},PS_Token.{kind=1,text="x",loc=PS_Loc.{column=29}},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(bad_tol[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0714" && state[0].loc.column==29;
 }

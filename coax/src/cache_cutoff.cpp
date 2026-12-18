@@ -687,6 +687,7 @@ struct DeclHashTable {
   void collect_ct_callees_proc(const ProcDecl *p, std::unordered_set<const void *> &seen, std::vector<std::string> *deps) {
     if (!p || !seen.insert(p).second) return;
     deps->push_back("P:" + get_proc_key(p) + ":" + get_proc_body(p));
+    if (p->ref_of && p->ref_of->target) collect_ct_callees_proc(p->ref_of->target, seen, deps);
     for (const ContractClause &c : p->contracts) collect_ct_callees_expr(c.expr, seen, deps);
     collect_ct_callees_stmt(p->body, seen, deps);
   }
@@ -906,6 +907,18 @@ struct DeclHashTable {
       b.b(p->contracts[i].ensures);
       encode_expr(b, p->contracts[i].expr);
     }
+    b.b(p->ref_of != nullptr);
+    if (p->ref_of) {
+      b.str(p->ref_of->module_alias);
+      b.str(p->ref_of->name);
+      b.b(p->ref_of->has_ulp);
+      b.u64(p->ref_of->ulp);
+      b.b(p->ref_of->has_abs_tol);
+      b.f64(p->ref_of->abs_tol);
+      b.b(p->ref_of->has_rel_tol);
+      b.f64(p->ref_of->rel_tol);
+      b.str_view(p->ref_of->target ? get_proc_key(p->ref_of->target) : "");
+    }
     visiting_iface.erase(p);
     std::string h = b.finish();
     proc_iface.emplace(p, h);
@@ -920,12 +933,15 @@ struct DeclHashTable {
     CanonBuf b("coax.body.proc.v1");
     b.str_view(iface);
     encode_stmt(b, p->body);
+    b.b(p->ref_of && p->ref_of->target);
+    if (p->ref_of && p->ref_of->target) b.str_view(get_proc_body(p->ref_of->target));
     std::unordered_set<const void *> seen;
     seen.insert(p);
     std::vector<std::string> run_deps;
     for (int32_t i = 0; i < p->params.count; i++) find_run_sites_type_expr(p->params[i].type_expr, seen, &run_deps);
     find_run_sites_type_expr(p->ret_expr, seen, &run_deps);
     for (const ContractClause &c : p->contracts) find_run_sites_expr(c.expr, seen, &run_deps);
+    if (p->ref_of && p->ref_of->target) collect_ct_callees_proc(p->ref_of->target, seen, &run_deps);
     find_run_sites_stmt(p->body, seen, &run_deps);
     std::sort(run_deps.begin(), run_deps.end());
     run_deps.erase(std::unique(run_deps.begin(), run_deps.end()), run_deps.end());
@@ -1062,6 +1078,7 @@ struct DeclHashTable {
           walk_te(prm.type_expr);
         }
         for (const ContractClause &c : p->contracts) walk_e(c.expr);
+        if (p->ref_of && p->ref_of->target) walk_p(p->ref_of->target);
         walk_s(p->body);
       };
 
@@ -1514,7 +1531,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
   bool unit0_checks_effects = file->has_transactions || file->has_contracts;
   for (const ProcDecl *p : file->procs) {
     const ProcDecl *bp = p->origin ? p->origin : p;
-    if (source_unit_index(src, bp->loc) == 0 && (p->effect_present || p->pure_decl)) {
+    if (source_unit_index(src, bp->loc) == 0 && (p->effect_present || p->pure_decl || p->ref_of != nullptr)) {
       unit0_checks_effects = true;
       break;
     }
@@ -1639,6 +1656,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
       walk_t(prm.type, exec_ctx);
       walk_te(prm.type_expr, exec_ctx);
     }
+    if (p->ref_of && p->ref_of->target) touch_proc(p->ref_of->target, true);
     if (ou == 0 || body_influences_caller) {
       auto &vis = body_influences_caller ? visited_exec : visited_sig;
       if (vis.insert(p).second) {

@@ -18,30 +18,6 @@ E0303: name already declared; no shadowing
 Codes are stable: a code keeps its meaning, and a retired code is never
 reused, so the tables include the retired ones too.
 
-The `E0413` description below refers to the default `checks-c` ABI1.
-Explicit `checks-c --verification-abi 2` supports admitted finite `#forall`
-properties. Unsupported bodies still refuse, and both ABIs retain authority
-checks.
-
-The first two digits after the `E` give the stage that reports the error:
-
-| Prefix | Stage | Where to read more |
-| --- | --- | --- |
-| `E01` | Lexer | Chapter 4 |
-| `E02` | Parser | Chapter 4 |
-| `E03` | Checker | Chapter 4 |
-| `E04` | Compile-time evaluation and checks | Chapters 9 and 11 |
-| `E05` | Protobuf descriptor imports | Chapter 18 |
-| `E06` | Source-unit composition | Chapter 10 |
-| `E07` | Device code (`coax cuda`, `coax metal-compute`, `coax spirv`) | Chapter 17 |
-| `E08` | Generic structs | Chapter 8 |
-| `E09` | Tagged values and effect declarations | Chapters 7 and 14 |
-
-Chapter 4 explains how to read a diagnostic, and Chapter 27 shows which
-part of the compiler produces each stage's errors. With `--diagnostics json`,
-each diagnostic is one JSON object per line on stderr. It carries a schema,
-severity, code, message, source span, notes and proposed fixes.
-
 
 ## E01xx: lexer
 
@@ -286,6 +262,9 @@ severity, code, message, source span, notes and proposed fixes.
 | `E0711` | heap allocation or dynamic memory is not allowed under --bpf | coax c --bpf forbids dynamic memory, #transaction, print(...), #effects(allocates), and runtime string operations. Use fixed-size stack arrays within the 512-byte budget or BPF maps via #bpf_helper. |
 | `E0712` | stack frame exceeds BPF 512-byte limit | Each eBPF function frame (including inlined helpers) is limited to 512 bytes of stack. Reduce local array/struct sizes or move state into BPF maps. |
 | `E0713` | effect or foreign call is not allowed under --bpf | coax c --bpf admits only #effects(reads, writes, traps) (or #pure) on BPF procedures and #foreign #bpf_helper declarations whose effects stay within foreign, reads, writes and traps. Arbitrary #foreign, io, unsafe, clock, suspends, allocates, and all effects are refused. |
+| `E0714` | invalid #ref_of reference twin signature or target | Write #ref_of(scalar_proc [, ulp = U] [, abs_tol = A] [, rel_tol = R]) on a concrete non-#foreign Coax procedure. The named scalar_proc must exist, be distinct from the specialized procedure, not itself declare #ref_of, and match parameter count, parameter types and mutability, and return type identically. Tolerances (ulp, abs_tol, rel_tol) must be unique, non-negative, and used only when the procedure returns or writes floating-point values. |
+| `E0715` | #ref_of reference twin is not a pure portable procedure | A #ref_of scalar reference twin must be a portable Coax procedure bounded by #effects(computes, reads, writes, traps) with no #foreign declarations, host I/O or print, clock, unsafe '= ---', #transaction, #lease, or target-only device primitives. |
+| `E0716` | floating-point #ref_of kernel under relaxed GPU fast-math requires explicit tolerance | Default #ref_of equivalence is bit-exact (ulp = 0). When compiling a floating-point #ref_of procedure for relaxed GPU fast-math (--release on coax metal-compute or coax cuda) or calling non-IEEE-ordered tensor/MMA primitives, state at least one explicit tolerance (ulp, abs_tol, or rel_tol). |
 
 ## E08xx: generic structs
 

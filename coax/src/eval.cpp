@@ -930,6 +930,149 @@ struct Evaluator {
     }
     return true;
   }
+  static uint64_t ref_of_ulp_f32(float a, float b) {
+    if (std::isnan(a) && std::isnan(b)) return 0;
+    if (std::isnan(a) || std::isnan(b)) return UINT64_MAX;
+    if (a == b) return 0;
+    if (std::isinf(a) || std::isinf(b)) return UINT64_MAX;
+    uint32_t ua = 0, ub = 0;
+    memcpy(&ua, &a, 4);
+    memcpy(&ub, &b, 4);
+    auto ord = [](uint32_t u) -> uint32_t { return (u & 0x80000000u) ? (~u + 1u) : (u | 0x80000000u); };
+    const uint32_t oa = ord(ua), ob = ord(ub);
+    return (uint64_t)(oa > ob ? oa - ob : ob - oa);
+  }
+  static uint64_t ref_of_ulp_f64(double a, double b) {
+    if (std::isnan(a) && std::isnan(b)) return 0;
+    if (std::isnan(a) || std::isnan(b)) return UINT64_MAX;
+    if (a == b) return 0;
+    if (std::isinf(a) || std::isinf(b)) return UINT64_MAX;
+    uint64_t ua = 0, ub = 0;
+    memcpy(&ua, &a, 8);
+    memcpy(&ub, &b, 8);
+    auto ord = [](uint64_t u) -> uint64_t {
+      return (u & UINT64_C(0x8000000000000000)) ? (~u + UINT64_C(1)) : (u | UINT64_C(0x8000000000000000));
+    };
+    const uint64_t oa = ord(ua), ob = ord(ub);
+    return oa > ob ? oa - ob : ob - oa;
+  }
+  static bool ref_of_fp_ok(double actual, double expected, uint64_t ulp_err, const RefOfSpec *spec) {
+    if (ulp_err == 0) return true;
+    if (std::isnan(actual) || std::isnan(expected) || std::isinf(actual) || std::isinf(expected)) return false;
+    const double abs_err = std::fabs(actual - expected);
+    if (spec->has_ulp && ulp_err <= spec->ulp) return true;
+    if (spec->has_abs_tol && abs_err <= spec->abs_tol) return true;
+    if (spec->has_rel_tol && abs_err <= spec->rel_tol * std::fabs(expected)) return true;
+    return false;
+  }
+  static std::string ref_of_tol_desc(const RefOfSpec *spec) {
+    if (!spec || (!spec->has_ulp && !spec->has_abs_tol && !spec->has_rel_tol)) return "ulp = 0 (bit-exact)";
+    std::string s;
+    char buf[64];
+    if (spec->has_ulp) { s += "ulp = " + std::to_string(spec->ulp); }
+    if (spec->has_abs_tol) {
+      if (!s.empty()) s += ", ";
+      snprintf(buf, sizeof buf, "abs_tol = %.9g", spec->abs_tol);
+      s += buf;
+    }
+    if (spec->has_rel_tol) {
+      if (!s.empty()) s += ", ";
+      snprintf(buf, sizeof buf, "rel_tol = %.9g", spec->rel_tol);
+      s += buf;
+    }
+    return s;
+  }
+  bool ref_of_verify_value(Loc call_loc, const ProcDecl *proc, const Value &actual, const Value &expected, const std::string &where) {
+    if (failed) return false;
+    const RefOfSpec *spec = proc->ref_of;
+    const std::string pname = to_std(proc->name);
+    const std::string rname = to_std(spec->target->name);
+    Type t = actual.type;
+    if (!t || t == &T_VOID) return true;
+    if (t->kind == TypeKind::floating) {
+      const bool is32 = t->bits == 32;
+      const double a = is32 ? (double)(float)actual.f : actual.f;
+      const double b = is32 ? (double)(float)expected.f : expected.f;
+      const uint64_t ulp_err = is32 ? ref_of_ulp_f32((float)actual.f, (float)expected.f) : ref_of_ulp_f64(actual.f, expected.f);
+      if (!ref_of_fp_ok(a, b, ulp_err, spec)) {
+        const double abs_err = (std::isnan(a) || std::isnan(b)) ? std::numeric_limits<double>::quiet_NaN() : std::fabs(a - b);
+        char buf[384];
+        if (ulp_err == UINT64_MAX)
+          snprintf(buf, sizeof buf, "actual = %.9g, expected_ref = %.9g, abs_err = %.9g, ulp_err = inf", a, b, abs_err);
+        else
+          snprintf(buf, sizeof buf, "actual = %.9g, expected_ref = %.9g, abs_err = %.9g, ulp_err = %llu", a, b, abs_err, (unsigned long long)ulp_err);
+        err(call_loc, "E0406", "#ref_of mismatch in '" + pname + "' against '" + rname + "' at " + where + ": " + buf +
+                                   " (" + ref_of_tol_desc(spec) + ")");
+        return false;
+      }
+      return true;
+    }
+    if (t->kind == TypeKind::integer || t->kind == TypeKind::enum_) {
+      if (canon_bits(t, actual.bits) != canon_bits(t, expected.bits)) {
+        std::string av = t->is_signed ? std::to_string((long long)as_int128(t, actual.bits)) : std::to_string((unsigned long long)canon_bits(t, actual.bits));
+        std::string bv = t->is_signed ? std::to_string((long long)as_int128(t, expected.bits)) : std::to_string((unsigned long long)canon_bits(t, expected.bits));
+        err(call_loc, "E0406", "#ref_of mismatch in '" + pname + "' against '" + rname + "' at " + where +
+                                   ": actual = " + av + ", expected_ref = " + bv);
+        return false;
+      }
+      return true;
+    }
+    if (t->kind == TypeKind::bool_) {
+      if ((actual.bits != 0) != (expected.bits != 0)) {
+        err(call_loc, "E0406", "#ref_of mismatch in '" + pname + "' against '" + rname + "' at " + where +
+                                   ": actual = " + (actual.bits ? "true" : "false") +
+                                   ", expected_ref = " + (expected.bits ? "true" : "false"));
+        return false;
+      }
+      return true;
+    }
+    if (t == &T_STRING) {
+      if (!text_equal(actual, expected)) {
+        err(call_loc, "E0406", "#ref_of mismatch in '" + pname + "' against '" + rname + "' at " + where + ": string output differs");
+        return false;
+      }
+      return true;
+    }
+    if (t->kind == TypeKind::view) {
+      if (actual.count != expected.count) {
+        err(call_loc, "E0406", "#ref_of mismatch in '" + pname + "' against '" + rname + "' at " + where + ".count: actual = " +
+                                   std::to_string((long long)actual.count) + ", expected_ref = " + std::to_string((long long)expected.count));
+        return false;
+      }
+      for (int64_t i = 0; i < actual.count; i++) {
+        const Value &av = (*actual.agg)[(size_t)(actual.offset + i)];
+        const Value &bv = (*expected.agg)[(size_t)(expected.offset + i)];
+        if (!ref_of_verify_value(call_loc, proc, av, bv, where + "[" + std::to_string((long long)i) + "]")) return false;
+      }
+      return true;
+    }
+    if (t->kind == TypeKind::array) {
+      const size_t n = actual.agg ? actual.agg->size() : 0;
+      for (size_t i = 0; i < n; i++) {
+        if (!ref_of_verify_value(call_loc, proc, (*actual.agg)[i], (*expected.agg)[i], where + "[" + std::to_string(i) + "]")) return false;
+      }
+      return true;
+    }
+    if (t->kind == TypeKind::struct_ && t->struct_decl) {
+      for (int32_t i = 0; i < t->struct_decl->fields.count; i++) {
+        const std::string fname = to_std(t->struct_decl->fields[i].name);
+        if (!ref_of_verify_value(call_loc, proc, (*actual.agg)[(size_t)i], (*expected.agg)[(size_t)i], where + "." + fname)) return false;
+      }
+      return true;
+    }
+    if (is_sum(t)) {
+      if (actual.sum_tag != expected.sum_tag) {
+        err(call_loc, "E0406", "#ref_of mismatch in '" + pname + "' against '" + rname + "' at " + where +
+                                   ".tag: actual = " + std::to_string(actual.sum_tag) + ", expected_ref = " + std::to_string(expected.sum_tag));
+        return false;
+      }
+      if (actual.agg && !actual.agg->empty()) {
+        return ref_of_verify_value(call_loc, proc, (*actual.agg)[0], (*expected.agg)[0], where + ".payload");
+      }
+      return true;
+    }
+    return true;
+  }
   // COAX_LEND_ARGS=check: whether two values are the same, storage by storage.
   static bool same_value(const Value &a, const Value &b) {
     if (a.type != b.type || a.bits != b.bits || memcmp(&a.f, &b.f, sizeof a.f) != 0 || a.sum_tag != b.sum_tag ||
@@ -2157,15 +2300,19 @@ struct Evaluator {
           err(e->loc, "E0404", "compile-time execution cannot perform output or host I/O");
           return {};
         }
-        if (e->proc->foreign && e->proc->contracts.count == 0) {
-          err(e->loc, "E0404", "compile-time execution cannot call the host procedure '" + to_std(e->proc->name) + "'");
+        ProcDecl *called = (compile_time_phase && e->proc && e->proc->ref_of && e->proc->ref_of->target)
+                           ? e->proc->ref_of->target
+                           : e->proc;
+        const bool shadow_ref = !compile_time_phase && called && called->ref_of && called->ref_of->target;
+        if (called->foreign && called->contracts.count == 0) {
+          err(e->loc, "E0404", "compile-time execution cannot call the host procedure '" + to_std(called->name) + "'");
           return {};
         }
         if (calls.size() >= MAX_DEPTH) {
           err(e->loc, "E0403", "compile-time call depth exceeds 64");
           return {};
         }
-        CtFrame callee;callee.procedure=e->proc;
+        CtFrame callee;callee.procedure=called;
         const size_t depth = calls.size();
         if (local_pool.size() <= depth) local_pool.resize(depth + 1);
         callee.locals.swap(local_pool[depth]);
@@ -2178,7 +2325,7 @@ struct Evaluator {
         } return_locals{local_pool, depth, callee.locals};
         // Aggregate arguments this callee can take without a copy (#13609).
         // Nothing is set up for a callee that can take none: most calls.
-        const uint64_t lendable_bits = lend_mode() && e->args.count ? lendable(e->proc) : 0;
+        const uint64_t lendable_bits = (!shadow_ref && lend_mode() && e->args.count) ? lendable(called) : 0;
         int32_t lend_after = 0;
         std::optional<Lent> lent;
         if (lendable_bits) { lend_after = lend_from(e); lent.emplace(*this); }
@@ -2209,38 +2356,76 @@ struct Evaluator {
             const int sc = scalar_eval(e->args[i], frame, allow_calls, v, sc_ret);
             if (sc == SC_RETURN) return std::move(*sc_ret);
             if (sc == SC_STOP || failed) return {};
-            callee.locals.push_back({e->proc->params[i].name, scalar_value(v), true});
+            callee.locals.push_back({called->params[i].name, scalar_value(v), true});
             continue;
           }
           Expr *arg = e->args[i];
           if (i < 64 && ((lendable_bits >> i) & 1) && i >= lend_after && is_aggregate(arg->type) &&
               (arg->kind == ExprKind::ident || arg->kind == ExprKind::index || (arg->kind == ExprKind::field && arg->field_index >= 0))) {
-            std::optional<ExprOutcome> early = lend_argument(arg, e->proc->params[i].name, frame, callee, allow_calls, *lent);
+            std::optional<ExprOutcome> early = lend_argument(arg, called->params[i].name, frame, callee, allow_calls, *lent);
             if (early) return std::move(*early);
             continue;
           }
           CT_EVAL(value,arg);
           if (failed) return {};
-          callee.locals.push_back({e->proc->params[i].name, std::move(value), true});
+          callee.locals.push_back({called->params[i].name, std::move(value), true});
         }
         args_cost.finish();
-        if (!e->proc->foreign && quiet && e->proc->ct_executed_mark != executed_mark) { e->proc->ct_executed_mark = executed_mark; executed.push_back(e->proc); }
+        std::vector<Value> shadow_orig_views, shadow_ref_views;
+        std::vector<CtLocal> shadow_ref_locals;
+        if (shadow_ref) {
+          ProcDecl *ref_proc = called->ref_of->target;
+          shadow_orig_views.resize((size_t)called->params.count);
+          shadow_ref_views.resize((size_t)called->params.count);
+          shadow_ref_locals.reserve((size_t)called->params.count);
+          std::map<std::tuple<CtStorage *, int64_t, int64_t>, std::shared_ptr<CtStorage>> cloned_views;
+          for (int32_t i = 0; i < called->params.count; i++) {
+            const Value &v = callee.locals[(size_t)i].value;
+            if (v.type && v.type->kind == TypeKind::view) {
+              shadow_orig_views[(size_t)i] = v;
+              Value cv;
+              cv.type = v.type;
+              cv.offset = 0;
+              cv.count = v.count;
+              if (v.count > 0 && v.agg) {
+                auto key = std::make_tuple(v.agg.get(), v.offset, v.count);
+                auto it = cloned_views.find(key);
+                if (it != cloned_views.end()) {
+                  cv.agg = it->second;
+                } else {
+                  auto st = storage(e->loc);
+                  st->reserve((size_t)v.count);
+                  for (int64_t k = 0; k < v.count; k++) {
+                    st->push_back(clone((*v.agg)[(size_t)(v.offset + k)]));
+                  }
+                  cloned_views.emplace(key, st);
+                  cv.agg = std::move(st);
+                }
+              }
+              shadow_ref_views[(size_t)i] = cv;
+              shadow_ref_locals.push_back({ref_proc->params[i].name, std::move(cv), true});
+            } else {
+              shadow_ref_locals.push_back({ref_proc->params[i].name, clone(v), true});
+            }
+          }
+        }
+        if (!called->foreign && quiet && called->ct_executed_mark != executed_mark) { called->ct_executed_mark = executed_mark; executed.push_back(called); }
         calls.push_back(e->loc);
         peak_calls = std::max(peak_calls, calls.size());
         Value result;
-        CallCost call_cost{*this, e->proc};
+        CallCost call_cost{*this, called};
         const uint64_t before = steps;
-        const bool recursive = profile && std::find(frames.begin(), frames.end(), e->proc) != frames.end();
-        if (profile) frames.push_back(e->proc);
-        ensure_slots(e->proc);
-        if (e->proc->contracts.count > 0) {
-          for (const ContractClause &c : e->proc->contracts) {
+        const bool recursive = profile && std::find(frames.begin(), frames.end(), called) != frames.end();
+        if (profile) frames.push_back(called);
+        ensure_slots(called);
+        if (called->contracts.count > 0) {
+          for (const ContractClause &c : called->contracts) {
             if (c.ensures || failed) continue;
             Value cond = expr(c.expr, callee, true);
-            if (!failed && !cond.bits) err(c.loc, "E0406", "#requires contract failed in '" + to_std(e->proc->name) + "'");
+            if (!failed && !cond.bits) err(c.loc, "E0406", "#requires contract failed in '" + to_std(called->name) + "'");
           }
-          if (!failed && e->proc->old_count > 0) {
-            callee.old_values.resize((size_t)e->proc->old_count);
+          if (!failed && called->old_count > 0) {
+            callee.old_values.resize((size_t)called->old_count);
             std::function<void(Expr *)> capture_old = [&](Expr *node) {
               if (!node || failed) return;
               if (node->kind == ExprKind::old_) {
@@ -2253,46 +2438,119 @@ struct Evaluator {
               for (Expr *a : node->args) capture_old(a);
               for (FieldInit &f : node->fields) capture_old(f.value);
             };
-            for (const ContractClause &c : e->proc->contracts) {
+            for (const ContractClause &c : called->contracts) {
               if (c.ensures) capture_old(c.expr);
             }
           }
         }
-        if (!failed && e->proc->foreign) {
-          err(e->loc, "E0404", "compile-time execution cannot call the host procedure '" + to_std(e->proc->name) + "'");
+        if (!failed && called->foreign) {
+          err(e->loc, "E0404", "compile-time execution cannot call the host procedure '" + to_std(called->name) + "'");
         }
-        if (!failed && !e->proc->foreign) {
-          stmt(e->proc->body, callee, &result);
+        if (!failed && !called->foreign) {
+          stmt(called->body, callee, &result);
         }
-        if (!failed && !e->proc->foreign && e->proc->contracts.count > 0) {
+        if (!failed && !called->foreign && called->contracts.count > 0) {
           bool any_ensures = false;
-          for (const ContractClause &c : e->proc->contracts) if (c.ensures) { any_ensures = true; break; }
+          for (const ContractClause &c : called->contracts) if (c.ensures) { any_ensures = true; break; }
           if (any_ensures) {
-            callee.locals.resize((size_t)e->proc->params.count);
-            if (e->proc->ret != &T_VOID) callee.locals.push_back({Str{"result", 6}, clone(result), true});
-            for (const ContractClause &c : e->proc->contracts) {
+            callee.locals.resize((size_t)called->params.count);
+            if (called->ret != &T_VOID) callee.locals.push_back({Str{"result", 6}, clone(result), true});
+            for (const ContractClause &c : called->contracts) {
               if (!c.ensures || failed) continue;
               Value cond = expr(c.expr, callee, true);
-              if (!failed && !cond.bits) err(c.loc, "E0406", "#ensures contract failed in '" + to_std(e->proc->name) + "'");
+              if (!failed && !cond.bits) err(c.loc, "E0406", "#ensures contract failed in '" + to_std(called->name) + "'");
             }
           }
         }
-        if (!failed && !e->proc->foreign && quiet && e->proc->ct_committed_mark != executed_mark) {
-          const bool commit = e->proc->ret->kind == TypeKind::result ? result.sum_tag == 0
-                            : e->proc->ret->kind == TypeKind::optional ? result.sum_tag == 1
+        if (!failed && !called->foreign && quiet && called->ct_committed_mark != executed_mark) {
+          const bool commit = called->ret->kind == TypeKind::result ? result.sum_tag == 0
+                            : called->ret->kind == TypeKind::optional ? result.sum_tag == 1
                             : true;
           if (commit) {
-            e->proc->ct_committed_mark = executed_mark;
-            committed.push_back(e->proc);
+            called->ct_committed_mark = executed_mark;
+            committed.push_back(called);
           }
         }
         if (profile) {
           frames.pop_back();
-          StepProfileRow &row = profiled[e->proc];
+          StepProfileRow &row = profiled[called];
           row.calls++;
           if (!recursive) row.total += steps - before;
         }
         calls.pop_back();
+        if (!failed && shadow_ref) {
+          ProcDecl *ref_proc = called->ref_of->target;
+          CtFrame ref_callee;
+          ref_callee.procedure = ref_proc;
+          ref_callee.locals = std::move(shadow_ref_locals);
+          if (!ref_proc->foreign && quiet && ref_proc->ct_executed_mark != executed_mark) {
+            ref_proc->ct_executed_mark = executed_mark;
+            executed.push_back(ref_proc);
+          }
+          calls.push_back(e->loc);
+          peak_calls = std::max(peak_calls, calls.size());
+          Value ref_result;
+          ensure_slots(ref_proc);
+          if (ref_proc->contracts.count > 0) {
+            for (const ContractClause &c : ref_proc->contracts) {
+              if (c.ensures || failed) continue;
+              Value cond = expr(c.expr, ref_callee, true);
+              if (!failed && !cond.bits) err(c.loc, "E0406", "#requires contract failed in '" + to_std(ref_proc->name) + "'");
+            }
+            if (!failed && ref_proc->old_count > 0) {
+              ref_callee.old_values.resize((size_t)ref_proc->old_count);
+              std::function<void(Expr *)> capture_old = [&](Expr *node) {
+                if (!node || failed) return;
+                if (node->kind == ExprKind::old_) {
+                  ref_callee.old_values[(size_t)node->old_index] = expr(node->lhs, ref_callee, true);
+                  return;
+                }
+                capture_old(node->lhs);
+                capture_old(node->rhs);
+                capture_old(node->third);
+                for (Expr *a : node->args) capture_old(a);
+                for (FieldInit &f : node->fields) capture_old(f.value);
+              };
+              for (const ContractClause &c : ref_proc->contracts) {
+                if (c.ensures) capture_old(c.expr);
+              }
+            }
+          }
+          if (!failed) stmt(ref_proc->body, ref_callee, &ref_result);
+          if (!failed && ref_proc->contracts.count > 0) {
+            bool any_ensures = false;
+            for (const ContractClause &c : ref_proc->contracts) if (c.ensures) { any_ensures = true; break; }
+            if (any_ensures) {
+              ref_callee.locals.resize((size_t)ref_proc->params.count);
+              if (ref_proc->ret != &T_VOID) ref_callee.locals.push_back({Str{"result", 6}, clone(ref_result), true});
+              for (const ContractClause &c : ref_proc->contracts) {
+                if (!c.ensures || failed) continue;
+                Value cond = expr(c.expr, ref_callee, true);
+                if (!failed && !cond.bits) err(c.loc, "E0406", "#ensures contract failed in '" + to_std(ref_proc->name) + "'");
+              }
+            }
+          }
+          if (!failed && !ref_proc->foreign && quiet && ref_proc->ct_committed_mark != executed_mark) {
+            const bool commit = ref_proc->ret->kind == TypeKind::result ? ref_result.sum_tag == 0
+                              : ref_proc->ret->kind == TypeKind::optional ? ref_result.sum_tag == 1
+                              : true;
+            if (commit) {
+              ref_proc->ct_committed_mark = executed_mark;
+              committed.push_back(ref_proc);
+            }
+          }
+          calls.pop_back();
+          if (!failed) {
+            for (int32_t i = 0; i < called->params.count && !failed; i++) {
+              if (called->params[i].type && called->params[i].type->kind == TypeKind::view) {
+                ref_of_verify_value(e->loc, called, shadow_orig_views[(size_t)i], shadow_ref_views[(size_t)i], to_std(called->params[i].name));
+              }
+            }
+            if (!failed && called->ret != &T_VOID) {
+              ref_of_verify_value(e->loc, called, result, ref_result, "return");
+            }
+          }
+        }
         return result;
       }
       case ExprKind::sum:
@@ -2874,6 +3132,7 @@ struct Evaluator {
       add_span(src_p->loc, src_p->end);
       walk_t(p->ret);
       for (const Param &prm : p->params) walk_t(prm.type);
+      if (p->ref_of && p->ref_of->target) walk_p(p->ref_of->target);
       for (const ContractClause &c : p->contracts) walk_e(c.expr);
       walk_s(p->body);
     };
@@ -3106,7 +3365,9 @@ struct Evaluator {
   }
 
   const ProcDecl *fold_owner = nullptr;  // the procedure whose #run sites are being folded
+  bool compile_time_phase = false;
   bool run() {
+    compile_time_phase = true;
     // --timings: each declaration's evaluation seconds and steps (g_decl_costs).
     auto charge = [&](const void *decl, const char *kind, Str name, Loc loc, auto &&work) {
       DeclCost *cost = g_decl_costs.at(file, decl, kind, name, loc);

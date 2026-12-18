@@ -67,14 +67,49 @@ Run `struct Narrow` on `emit_cuda` alongside `emit_metal`, and raise `NARROW_BOU
 
 Extend `METAL_TENSOR_RUNTIME` (`tensor_inline::matmul2d` with `relaxed_precision = true`) with `am_matmul_q4k_bf16` and `am_matmul_q6k_bf16` matching `am_matmul_q8s_bf16`'s cooperative threadgroup tile interface and CPU `#test` reference checks.
 
+### 8. `#ref_of(...)` Scalar-Reference Twins & Differential Boundary Harness (`coax/src/ref_of.cpp`, `coax/lib/compute/ref_twin.coax`, `#22`)
+
+Specialized Metal 4, CUDA, and SIMD kernels pair directly with a pure, portable scalar Coax specification via `#ref_of`:
+
+```jai
+tiled_i8xi4_gpu :: (
+    item: int, rows: int, cols: int, tokens: int, has_dmin: int,
+    w_qs: []u8, w_ds: []u16, w_mn: []u16,
+    x_qs: []s8, x_ds: []u16, x_sum: []f32,
+    out: []f32
+)
+    #export_c
+    #effects(reads, writes, traps)
+    #ref_of(tiled_i8xi4_scalar_ref, ulp = 8, abs_tol = 1e-4, rel_tol = 1e-4)
+{
+    // Tiled cooperative shared-memory / tensor-op GPU kernel body
+}
+```
+
+- **Static signature, purity & fast-math admission (`E0714`–`E0716`):**
+  - `E0714` enforces exact parameter count, types, slice mutability (`[]T` vs `[] const T`), and return type parity between the specialized procedure and `scalar_proc`, rejects unknown/self/chained `#ref_of`, and rejects floating-point tolerances on integer/boolean-only procedures.
+  - `E0715` requires `scalar_proc` to remain transitively pure and portable within `#effects(computes, reads, writes, traps)` (refusing `#foreign`, `print` I/O, `clock`, `= ---`, `#transaction`, `#lease`, and target device primitives).
+  - `E0716` defaults equivalence to **bit-exact** (`ulp = 0, abs_tol = 0, rel_tol = 0`), and requires an explicit tolerance (`ulp`, `abs_tol`, and/or `rel_tol`) whenever a floating-point `#ref_of` procedure compiles under a relaxed `--release` GPU profile (`coax cuda --release` / `coax metal-compute --release`) or transitively invokes non-IEEE-ordered tensor/MMA accumulation primitives.
+- **Evaluator `#run` delegation & automatic `#test`/`#forall` shadow verification:**
+  - Compile-time `#run` constant evaluation delegates `#ref_of` calls to `scalar_proc` (tracked in `DeclHashTable` interface/body hashes and cutoff manifests).
+  - During `coax test` and `#authority` checks (both evaluator and native C check binaries), every call to a `#ref_of` procedure automatically shadow-executes `scalar_proc` on cloned `[]T` slices and traps (`E0406`) with exact `(param[index] | return, actual, expected_ref, abs_err, ulp_err)` coordinates on divergence.
+  - Device targets (`coax metal-compute`, `coax cuda`, `coax spirv`, `coax wgsl`) emit the specialized kernel body without constraining `scalar_proc` to the GPU subset.
+- **Adversarial shape, ULP & poisoned canary library (`coax/lib/compute/ref_twin.coax`):**
+  - `rt_ulp_diff_f32` / `rt_ulp_diff_f64`, `rt_close_f32` / `rt_close_f64`, and `rt_diff_f32` implement signed-zero-equivalent (`-0.0 == +0.0`), NaN-parity IEEE-754 ULP distance and first-mismatch coordinates.
+  - `rt_canary_fill_f32` / `rt_canary_check_f32` and `rt_canary_fill_s32` / `rt_canary_check_s32` surround active slices with position-tagged poison words (`0xce5a5a5a ^ (idx & 255)`) to catch 1-element head underwrites and tail overwrites on both CPU and GPU buffers.
+  - `rt_tail_dim` (`1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 195`) and `rt_adv_{s8,u4_pair,f16_scale,f32}` exercise tail-tile remainders, `T = 1` broadcast vs `T > 1`, and quantization corners (`-128`/`127`, `0`/`15`, `-8`/`7`, subnormals, signed zero).
+
 ---
 
 ## Verification Gate
 
 ```sh
 ./build.sh
+./coax/bin/coax test coax/lib/compute/ref_twin.coax --library
+./coax/bin/coax mutate coax/lib/compute/ref_twin.coax --library
 ./coax/bin/coax test coax/lib/compute/mma.coax --library
 ./coax/bin/coax test coax/lib/compute/apple.coax --library
+python3 coax/tests/ref_of.py -v
 ./coax/tests/run.sh --only packages sources serve provenance release
 bash books/coax/check-examples.sh
 python3 books/coax/check-structure.py

@@ -100,6 +100,16 @@ struct NativeWalk {
   void proc(const ProcDecl *p) {
     if (!p || have->count(p) || !seen.insert(p).second) return;
     added.push_back(p);
+    if (p->ref_of && p->ref_of->target) {
+      auto scalar_elem = [](Type t) {
+        return t && (t->kind == TypeKind::integer || t->kind == TypeKind::floating || t->kind == TypeKind::bool_ || t->kind == TypeKind::enum_);
+      };
+      if (p->ret != &T_VOID && !scalar_elem(p->ret)) { bad = true; return; }
+      for (const Param &prm : p->params) {
+        if (prm.type && prm.type->kind == TypeKind::view && !scalar_elem(prm.type->elem)) { bad = true; return; }
+      }
+      proc(p->ref_of->target);
+    }
     for (const ContractClause &c : p->contracts) expr(c.expr);
     if (p->body) stmt(p->body);
   }

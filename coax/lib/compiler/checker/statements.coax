@@ -360,7 +360,7 @@ CK_reach :: (c:CK_Context,id:int) #effects(all) {
   if !CK_has(id) {return;}if !CK_enter(c,c.nodes[id].loc) {return;}defer CK_leave(c);
   p:=c.nodes[id].proc;a:=c.nodes[id].a;b:=c.nodes[id].b;x:=c.nodes[id].c;d:=c.nodes[id].d;child:=c.nodes[id].head;
   if CK_has(p) {
-    if !c.nodes[p].flag2 && !c.nodes[p].reached {c.nodes[p].reached=true;o:=c.nodes[p].origin;if CK_has(o) {c.nodes[o].reached=true;}CK_reach_list(c,c.nodes[p].contract_head);CK_reach(c,c.nodes[p].b);}
+    if !c.nodes[p].flag2 && !c.nodes[p].reached {c.nodes[p].reached=true;o:=c.nodes[p].origin;if CK_has(o) {c.nodes[o].reached=true;}CK_reach(c,c.nodes[p].ref_of);CK_reach_list(c,c.nodes[p].contract_head);CK_reach(c,c.nodes[p].b);}
     else if c.nodes[p].flag2 {CK_reach_list(c,c.nodes[p].contract_head);}
   }
   if CK_has(a) {CK_reach(c,a);}
@@ -482,6 +482,7 @@ CK_run :: (c:CK_Context,used:int,options:CK_Options)->bool #export_c #effects(al
       if p.flag || p.name2.count!=0 {any_export=true;if p.name=="main" {CK_error(c,p.loc,"E0369","'main' cannot be exported; it is the program's entry point","");}else if p.name.count>=5 && p.name[0..<5]=="coax_" {CK_error(c,p.loc,"E0369","exported names cannot start with 'coax_', which the runtime uses","");}}
     }id=p.next;
   }
+  id=c.nodes[1].head;while id!=CK_NONE {if c.nodes[id].kind==CK_Tag.proc {CK_ref_of(c,id);}id=c.nodes[id].next;}
   id=c.nodes[1].head;while id!=CK_NONE {n:=c.nodes[id];if n.kind==CK_Tag.constant {
     prior:=CK_first(c,n.name);while prior!=id {old:=c.nodes[prior];if old.kind==CK_Tag.constant && old.name==n.name && old.scope==n.scope {CK_error(c,n.loc,"E0345",CK_join3(c,"duplicate constant '",n.name,"'"),"");}prior=CK_after(c,prior);}
     if CK_scan(c,CK_Tag.proc,n.name,n.scope,true)!=0 || CK_builtin_name(c,n.name) {CK_error(c,n.loc,"E0345",CK_join3(c,"constant '",n.name,"' conflicts with a procedure or intrinsic"),"");}
@@ -512,6 +513,47 @@ CK_run :: (c:CK_Context,used:int,options:CK_Options)->bool #export_c #effects(al
   if options.metal && c.state[0].error_count==0 {CK_metal(c);}
   // Later phases may change the graph, so they walk the list itself.
   c.state[0].names=0;return c.state[0].error_count==0 && !c.state[0].fatal;
+}
+CK_ref_of :: (c:CK_Context,id:int) #effects(all) {
+  r:=c.nodes[id].ref_of;if !CK_has(r) {return;}
+  target:=CK_lookup(c,CK_Tag.proc,r);if CK_has(target) && CK_visible(c,r,c.nodes[target].scope) {c.nodes[r].proc=target;}
+}
+#test "ref_of resolves visible scalar twins, skips absent or missing specs and propagates check reachability" {
+  #assert cast(u32)CK_Tag.ref_of_spec==83;
+  nodes:[24]CK_Node;types:[20]CK_Type;locals:[8]CK_Local;errors:[8]CK_Error;bytes:[1024]u8;names:[96]int;state:[1]CK_State;
+  modules:=[2]string.["","priv"];exports:=[1]CK_Export.[CK_Export.{scope=1,name="pub_fn"}];
+  c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],names=names[..],state=state[..],modules=modules[..],exports=exports[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  // Direct unit check on CK_ref_of: r==0 leaves nodes[0] untouched; missing leaves proc==0; private target emits E0389.
+  nodes[0]=CK_Node.{name="twin",scope=1};
+  nodes[1]=CK_Node.{kind=CK_Tag.file,head=2};
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="twin",next=3};
+  nodes[3]=CK_Node.{kind=CK_Tag.proc,name="secret",scope=1,next=4};
+  nodes[4]=CK_Node.{kind=CK_Tag.proc,name="fast",ref_of=0};
+  nodes[5]=CK_Node.{kind=CK_Tag.ref_of_spec,name="missing",loc=CK_Loc.{line=3,column=4}};
+  nodes[6]=CK_Node.{kind=CK_Tag.ref_of_spec,name="secret",loc=CK_Loc.{line=4,column=4}};
+  CK_ref_of(c,4);
+  #assert nodes[0].proc==0 && state[0].error_count==0;
+  nodes[4].ref_of=5;CK_ref_of(c,4);
+  #assert nodes[5].proc==0 && state[0].error_count==0;
+  nodes[4].ref_of=6;CK_ref_of(c,4);
+  #assert nodes[6].proc==0 && state[0].error_count==1 && errors[0].code=="E0389";
+  // Full CK_run with authority=true: calling fast reaches twin through ref_of without calling twin directly.
+  for i:0..<24 {nodes[i]=CK_Node.{};}
+  state[0]=CK_State.{};
+  c2:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],names=names[..],state=state[..]};
+  nodes[1]=CK_Node.{kind=CK_Tag.file,head=2};
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="twin",b=3,next=4};
+  nodes[3]=CK_Node.{kind=CK_Tag.stmt_block};
+  nodes[4]=CK_Node.{kind=CK_Tag.proc,name="fast",b=5,ref_of=6,next=7};
+  nodes[5]=CK_Node.{kind=CK_Tag.stmt_block};
+  nodes[6]=CK_Node.{kind=CK_Tag.ref_of_spec,name="twin"};
+  nodes[7]=CK_Node.{kind=CK_Tag.check,name="t",a=8};
+  nodes[8]=CK_Node.{kind=CK_Tag.proc,name="t",b=9};
+  nodes[9]=CK_Node.{kind=CK_Tag.stmt_block,head=10};
+  nodes[10]=CK_Node.{kind=CK_Tag.stmt_expr,a=11};
+  nodes[11]=CK_Node.{kind=CK_Tag.expr_call,name="fast"};
+  #assert CK_run(c2,11,CK_Options.{library=true,authority=true}) && state[0].error_count==0 && nodes[6].proc==2 && nodes[4].reached && nodes[2].reached;
 }
 #test "contracts check bool clauses, reject parameter result shadowing once, restore mode, reach helpers and type foreign contracts" {
   nodes:[32]CK_Node;types:[24]CK_Type;locals:[8]CK_Local;errors:[8]CK_Error;bytes:[2048]u8;names:[96]int;state:[1]CK_State;
