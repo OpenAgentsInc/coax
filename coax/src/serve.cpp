@@ -54,7 +54,7 @@ constexpr uint32_t SERVE_MAGIC = 0x53584f43;  // "COXS"
 constexpr uint32_t SERVE_PROTOCOL = 1;
 enum : uint32_t { SERVE_RUN = 1, SERVE_STATUS = 2, SERVE_STOP = 3 };
 // A request's reports to its resident.
-enum : uint32_t { REPORT_RUNNING = 1, REPORT_REPLIED = 2, REPORT_UNIT = 3, REPORT_COMPILER = 4, REPORT_USED = 5, REPORT_END = 6, REPORT_PASSED = 7, REPORT_ANSWERED = 8, REPORT_CONST = 9, REPORT_COMPILE = 10 };
+enum : uint32_t { REPORT_RUNNING = 1, REPORT_REPLIED = 2, REPORT_UNIT = 3, REPORT_COMPILER = 4, REPORT_USED = 5, REPORT_END = 6, REPORT_PASSED = 7, REPORT_ANSWERED = 8, REPORT_CONST = 9, REPORT_COMPILE = 10, REPORT_CUTOFF = 11 };
 
 struct WatchedFile {
   std::string path;
@@ -90,6 +90,9 @@ struct ServeState {
   std::unordered_map<std::string, std::string> ct_blobs;  // pure #run constant cache in RAM
   uint64_t ct_bytes = 0;
   std::vector<std::pair<std::string, std::string>> ct_fresh;
+  std::unordered_map<std::string, std::string> cutoff_memo;  // stat-verified toolchain/cutoff hashes in RAM
+  uint64_t cutoff_bytes = 0;
+  std::vector<std::pair<std::string, std::string>> cutoff_fresh;
   std::unordered_map<std::string, std::shared_ptr<CompiledResult>> compiles;  // bounded whole-compile cache in RAM
   uint64_t compile_bytes = 0;
   std::vector<WatchedFile> watched;
@@ -372,6 +375,7 @@ void request_finish(int status) {
   for (const auto &unit : s.fresh) report_send(REPORT_UNIT, unit_record(*unit));
   for (const auto &[entry, passed] : s.passed_fresh) report_send(REPORT_PASSED, passed_record(entry, *passed));
   for (const auto &[k, blob] : s.ct_fresh) { std::string p; put_str(p, k); put_str(p, blob); report_send(REPORT_CONST, p); }
+  for (const auto &[k, val] : s.cutoff_fresh) { std::string p; put_str(p, k); put_str(p, val); report_send(REPORT_CUTOFF, p); }
   if (s.compile_fresh) report_send(REPORT_COMPILE, compile_record(*s.compile_fresh));
   if (s.answered) report_send(REPORT_ANSWERED, "");
   std::string used;
@@ -461,7 +465,10 @@ bool parse_run(const std::string &payload, RunRequest *out) {
   };
   auto check_cache_dir_now = []() -> std::string {
     const char *env = getenv("COAX_CHECK_CACHE"), *home = getenv("HOME");
-    if (env) return *env ? std::string(env) : std::string();
+    if (env) {
+      if (!*env || !strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "false")) return std::string();
+      return std::string(env);
+    }
     return home && *home ? std::string(home) + "/.cache/coax-check" : std::string();
   };
   auto compile_cache_key = [&](std::string *header_path_out) -> std::string {
@@ -474,7 +481,7 @@ bool parse_run(const std::string &payload, RunRequest *out) {
       const std::string &a = run.args[i];
       if (a == "--timings" || a == "--timings-json" || a == "--timings-table" || a == "--source-map" ||
           a == "--evidence" || a == "--profile" || a == "--split" || a == "--split-unit" || a == "-o" ||
-          a == "--profile-report") return "";
+          a == "--profile-report" || a == "--no-check-cache") return "";
       if (a == "--header" && i + 1 < run.args.size()) {
         *header_path_out = run.args[++i];
         key += "--header\x01\n";
@@ -491,6 +498,7 @@ bool parse_run(const std::string &payload, RunRequest *out) {
     std::vector<std::string> env_keys;
     for (const std::string &e : run.env) {
       if (e.rfind("COAX_", 0) != 0) continue;
+      if (e == "COAX_CHECK_CACHE=0" || e == "COAX_CHECK_CACHE=off" || e == "COAX_CHECK_CACHE=false") return "";
       if (e.rfind("COAX_SERVE_TEST_HOLD_MS=", 0) == 0 || e.rfind("COAX_SERVE_JOBS=", 0) == 0 ||
           e.rfind("COAX_SERVE_TIMEOUT=", 0) == 0 || e.rfind("COAX_SERVE_IDLE=", 0) == 0 ||
           e.rfind("COAX_SERVE_WAIT=", 0) == 0) continue;
@@ -840,6 +848,20 @@ void resident_report(Resident &r, Resident::Live &live, uint32_t kind, const std
         if (s.ct_blobs.size() >= 64 || s.ct_bytes + blob.size() > (64u << 20)) { s.ct_blobs.clear(); s.ct_bytes = 0; }
         s.ct_bytes += blob.size();
         s.ct_blobs.emplace(std::move(k), std::move(blob));
+      }
+      break;
+    }
+    case REPORT_CUTOFF: {
+      Reader in{payload.data(), payload.data() + payload.size()};
+      std::string k = in.str(), val = in.str();
+      if (!in.ok || k.empty() || k.size() > 4096 || val.size() > (1u << 20)) break;
+      if (!s.cutoff_memo.count(k)) {
+        if (s.cutoff_memo.size() >= 256 || s.cutoff_bytes + k.size() + val.size() > (8u << 20)) {
+          s.cutoff_memo.clear();
+          s.cutoff_bytes = 0;
+        }
+        s.cutoff_bytes += k.size() + val.size();
+        s.cutoff_memo.emplace(std::move(k), std::move(val));
       }
       break;
     }
@@ -1433,6 +1455,19 @@ void serve_keep_const(const std::string &key, const std::string &blob) {
   ServeState &s = serve_state();
   if (s.request && !key.empty() && blob.size() <= (16u << 20) && !s.ct_blobs.count(key))
     s.ct_fresh.emplace_back(key, blob);
+}
+static bool serve_find_cutoff(const std::string &key, std::string *out) {
+  ServeState &s = serve_state();
+  if (!s.request) return false;
+  auto it = s.cutoff_memo.find(key);
+  if (it == s.cutoff_memo.end()) return false;
+  *out = it->second;
+  return true;
+}
+static void serve_keep_cutoff(const std::string &key, const std::string &val) {
+  ServeState &s = serve_state();
+  if (s.request && !key.empty() && key.size() <= 4096 && val.size() <= (1u << 20) && !s.cutoff_memo.count(key))
+    s.cutoff_fresh.emplace_back(key, val);
 }
 void serve_watch_file(const std::string &canonical, const std::string &bytes, bool is_unit) {
   ServeState &s = serve_state();

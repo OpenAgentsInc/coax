@@ -1320,8 +1320,12 @@ static std::string declarations_report(const Source *src, const File *file) {
 // can't hash, so it keeps verdicts only while it runs. Either way the verdict is
 // the same, so the emitted C is the same with and without the cache.
 static bool g_library_checks = false;     // set by compile() for C, header and check output
+static bool g_no_check_cache = false;     // --no-check-cache: bypass check-cache reads and writes
 static std::map<std::string, bool> g_library_verdicts;  // canonical unit -> checks standalone (this process)
 static std::string executable_path();
+static bool check_cache_disabled();
+static bool serve_find_cutoff(const std::string &key, std::string *out);
+static void serve_keep_cutoff(const std::string &key, const std::string &val);
 // The resident compiler (serve.cpp): a request's path to the binary and the
 // binary's SHA-256 when the resident knows it.
 static const std::string &serve_executable();
@@ -1331,6 +1335,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
                       bool run_checks, bool mutation_lowering, struct QueryParsed *parsed);
 
 static std::string library_cache_dir() {
+  if (check_cache_disabled()) return "";
   const char *env = getenv("COAX_CHECK_CACHE");
   const char *home = getenv("HOME");
   return env && *env ? env : std::string(home && *home ? home : "/tmp") + "/.cache/coax-check";
@@ -1656,19 +1661,20 @@ static std::string compiler_hash() {
 // it or nothing.
 static void cache_record(const std::string &dir, const std::string &key, const std::string &record) {
   std::error_code ec;
-  if (key.empty() || !(std::filesystem::create_directories(dir, ec), !ec || std::filesystem::is_directory(dir, ec))) return;
+  if (dir.empty() || key.empty() || check_cache_disabled() || !(std::filesystem::create_directories(dir, ec), !ec || std::filesystem::is_directory(dir, ec))) return;
   const std::string temp = dir + "/." + key + "." + std::to_string(getpid());
   if (write_file(temp, record)) check_cache_put(dir, temp, dir + "/" + key, record.size());
 }
 
 std::string const_cache_compiler_hash() {
+  if (check_cache_disabled()) return "";
   const char *off = getenv("COAX_CONST_CACHE");
   if (off && (!strcmp(off, "0") || !strcmp(off, "off"))) return "";
   const std::string h = compiler_hash();
   return h.empty() ? "" : h + ":dev=" + std::to_string(g_native_opts.development);
 }
 bool const_cache_read(const std::string &key, std::string *out) {
-  if (key.empty()) return false;
+  if (key.empty() || check_cache_disabled()) return false;
   if (serve_find_const(key, out)) return true;
   const std::string dir = library_cache_dir();
   if (dir.empty()) return false;
@@ -1679,7 +1685,7 @@ bool const_cache_read(const std::string &key, std::string *out) {
   return true;
 }
 void const_cache_write(const std::string &key, const std::string &data) {
-  if (key.empty() || data.empty()) return;
+  if (key.empty() || data.empty() || check_cache_disabled()) return;
   serve_keep_const(key, data);
   const std::string dir = library_cache_dir();
   if (!dir.empty()) cache_record(dir, "ct-" + key, data);
@@ -1748,6 +1754,10 @@ static std::string library_key(const Source *src, int32_t at, const EmitOptions 
   return debug_source_hash(text);
 }
 
+}  // namespace coax
+#include "cache_cutoff.cpp"
+namespace coax {
+
 // Checks unit `at` on its own in a child process: true when it checks (and,
 // with run, when its checks pass).
 static bool run_compilation_checks(File *file) {
@@ -1774,15 +1784,21 @@ static bool run_compilation_checks(File *file) {
   if (g_in_library_child && native_mode() == NativeMode::on && native_least() > 0 && g_evidence.path.empty() && file->checks.count > 0) {
     const size_t n = (size_t)file->checks.count;
     std::vector<PassedCheck> passed(n);
+    std::vector<std::string> cache_keys;
+    cutoff_prefill_checks(file, TEST_STEPS, std::vector<bool>(n, true), &passed, &cache_keys);
     std::unordered_set<const ProcDecl *> proc_set(file->procs.begin(), file->procs.end());
     uint64_t budget_left = 25000000;
     bool escalated = false;
     for (size_t i = 0; i < n; i++) {
+      if (passed[i].passed) continue;
       CheckDecl *c = file->checks[(int32_t)i];
       const uint64_t true_limit = c->steps ? c->steps : TEST_STEPS;
       const uint64_t per_cap = true_limit > TEST_STEPS ? (uint64_t)2000000 : true_limit;
       const uint64_t probe_limit = std::min<uint64_t>(per_cap, budget_left);
       if (probe_limit == 0) { escalated = true; break; }
+      const auto slots0 = memory.slots, cont0 = memory.containers, str0 = memory.string_bytes;
+      const size_t frozen0 = file->frozen_values.size();
+      const int64_t pend0 = defaults_pending(file);
       memory.reset_peaks();
       CheckOutcome r = run_check(file, c, probe_limit, false);
       budget_left = r.steps >= budget_left ? 0 : budget_left - r.steps;
@@ -1792,6 +1808,13 @@ static bool run_compilation_checks(File *file) {
         passed[i].cases = r.cases;
         passed[i].budget = true_limit;
         for (const ProcDecl *p : r.executed) if (proc_set.count(p)) passed[i].executed.push_back(p);
+        if (i < cache_keys.size() && !cache_keys[i].empty() && memory.slots == slots0 && memory.containers == cont0 &&
+            memory.string_bytes == str0 && file->frozen_values.size() == frozen0 && defaults_pending(file) == pend0 && r.near.empty()) {
+          const uint64_t d_sl = memory.peak_slots > slots0 ? memory.peak_slots - slots0 : 0;
+          const uint64_t d_co = memory.peak_containers > cont0 ? memory.peak_containers - cont0 : 0;
+          const uint64_t d_st = memory.string_peak_bytes > str0 ? memory.string_peak_bytes - str0 : 0;
+          cutoff_save_check_verdict(file, cache_keys[i], r.cases, r.steps, true_limit, false, d_sl, d_co, d_st, passed[i].executed);
+        }
         continue;
       }
       if (r.over_budget && probe_limit < true_limit) { escalated = true; break; }
@@ -1800,7 +1823,7 @@ static bool run_compilation_checks(File *file) {
     if (escalated) {
       std::vector<bool> want(n, false);
       for (size_t i = 0; i < n; i++) want[i] = !passed[i].passed;
-      native_run(file, want, TEST_STEPS);
+      native_run(file, want, TEST_STEPS, n >= native_least());
       for (size_t i = 0; i < n; i++) {
         if (passed[i].passed || !native_passed(file, i)) continue;
         const NativeResult &nr = g_native.results[i];
@@ -1808,15 +1831,19 @@ static bool run_compilation_checks(File *file) {
         passed[i].cases = nr.cases;
         passed[i].seconds = nr.seconds;
         for (const ProcDecl *p : nr.executed) if (proc_set.count(p)) passed[i].executed.push_back(p);
+        if (i < cache_keys.size() && !cache_keys[i].empty() && (i >= g_native.near_wall.size() || !g_native.near_wall[i])) {
+          cutoff_save_check_verdict(file, cache_keys[i], nr.cases, 0, 0, true, 0, 0, 0, passed[i].executed);
+        }
       }
     }
-    return run_all_checks(file, TEST_STEPS, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false, &passed);
+    return run_all_checks(file, TEST_STEPS, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false, &passed,
+                          nullptr, nullptr, cache_keys.empty() ? nullptr : &cache_keys, n >= native_least());
   }
   // Each check's time in the last parallel run, beside the check cache
   // ("seconds<TAB>name" lines), so the next run starts the slowest first.
   std::map<std::string, double> times;
   const std::string sha = debug_source_hash("coax.check-times.v2\n" + tree_path(file->src->units[0]->canonical));
-  const std::string dir = library_cache_dir(), path = sha.empty() ? "" : dir + "/" + sha;
+  const std::string dir = library_cache_dir(), path = sha.empty() || dir.empty() ? "" : dir + "/" + sha;
   std::string text;
   if (!path.empty() && read_record(path, &text))
     for (size_t at = 0; at < text.size();) {
@@ -1829,23 +1856,42 @@ static bool run_compilation_checks(File *file) {
   const bool parallel = parallel_checks(file, TEST_STEPS, &passed, &times);
   // Native checks for a sequential run (native_run.cpp): those parallel_checks
   // ran, or all of them when it ran none.
-  if (!parallel && native_mode() != NativeMode::off && g_evidence.path.empty()) {
-    if (g_native.file != file) native_run(file, std::vector<bool>((size_t)file->checks.count, true), TEST_STEPS);
-    if (native_mode() == NativeMode::on) {
-      passed.assign((size_t)file->checks.count, PassedCheck{});
-      for (size_t i = 0; i < passed.size(); i++) {
-        if (!native_passed(file, i)) continue;
-        const NativeResult &nr = g_native.results[i];
-        passed[i].passed = passed[i].native = true;
-        passed[i].cases = nr.cases;
-        passed[i].seconds = nr.seconds;
-        for (const ProcDecl *p : nr.executed)
-          if (std::find(file->procs.begin(), file->procs.end(), p) != file->procs.end()) passed[i].executed.push_back(p);
+  std::vector<std::string> seq_cache_keys;
+  bool seq_native_shrunk = false;
+  if (!parallel && g_evidence.path.empty()) {
+    const size_t n = (size_t)file->checks.count;
+    if (!check_cache_disabled() && native_mode() != NativeMode::compare && n > 0) {
+      cutoff_prefill_checks(file, TEST_STEPS, std::vector<bool>(n, true), &passed, &seq_cache_keys);
+    }
+    size_t want_count = 0;
+    std::vector<bool> want(n, false);
+    for (size_t i = 0; i < n; i++) {
+      want[i] = passed.empty() || !passed[i].passed;
+      if (want[i]) want_count++;
+    }
+    if (g_check_reuse.on) g_check_reuse.ran += want_count;
+    seq_native_shrunk = native_mode() == NativeMode::on && native_least() > 0 && n >= native_least() && want_count > 0 && want_count < native_least();
+    if (native_mode() != NativeMode::off && (want_count > 0 || native_mode() == NativeMode::compare)) {
+      if (g_native.file != file) native_run(file, want, TEST_STEPS);
+      if (native_mode() == NativeMode::on) {
+        if (passed.size() != n) passed.assign(n, PassedCheck{});
+        for (size_t i = 0; i < n; i++) {
+          if (!want[i] || !native_passed(file, i)) continue;
+          const NativeResult &nr = g_native.results[i];
+          passed[i].passed = passed[i].native = true;
+          passed[i].cases = nr.cases;
+          passed[i].seconds = nr.seconds;
+          for (const ProcDecl *p : nr.executed)
+            if (std::find(file->procs.begin(), file->procs.end(), p) != file->procs.end()) passed[i].executed.push_back(p);
+          if (i < seq_cache_keys.size() && !seq_cache_keys[i].empty() && (i >= g_native.near_wall.size() || !g_native.near_wall[i])) {
+            cutoff_save_check_verdict(file, seq_cache_keys[i], nr.cases, 0, 0, true, 0, 0, 0, passed[i].executed);
+          }
+        }
       }
     }
   }
-  const bool native_prefilled = !parallel && native_mode() == NativeMode::on && !passed.empty();
-  if (!path.empty() && !times.empty()) {
+  const bool has_prefilled = !parallel && !passed.empty();
+  if (!dir.empty() && !path.empty() && !times.empty()) {
     std::string record;
     char seconds[64];
     for (const auto &[name, value] : times)
@@ -1853,14 +1899,18 @@ static bool run_compilation_checks(File *file) {
     cache_record(dir, sha, record);
   }
   TimedLaps laps;  // --timings: authority.verdicts, the checks' results in order (and any check run here)
-  const bool ok = parallel || native_prefilled ? run_all_checks(file, TEST_STEPS, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false, &passed)
-                           : run_all_checks(file, TEST_STEPS, false);
+  const bool ok = parallel || has_prefilled
+                      ? run_all_checks(file, TEST_STEPS, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false,
+                                       &passed, nullptr, nullptr, seq_cache_keys.empty() ? nullptr : &seq_cache_keys, seq_native_shrunk)
+                      : run_all_checks(file, TEST_STEPS, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false,
+                                       nullptr, nullptr, nullptr, seq_cache_keys.empty() ? nullptr : &seq_cache_keys, seq_native_shrunk);
   laps.lap(parallel ? "authority.verdicts" : "authority.sequential");
   return ok;
 }
 
 // Starts unit `at`'s standalone check in a forked child, which exits 0 when
-// the unit checks. *done gets the read end of a pipe only the child holds:
+// the unit checks (or 2 if any file mutated on disk relative to parent `src`).
+// *done gets the read end of a pipe only the child holds:
 // it reads end-of-file when the child is gone. -1 when no child started.
 static pid_t library_check_start(const Source *src, int32_t at, const EmitOptions &opts, bool run, int *done) {
   int fds[2];
@@ -1890,18 +1940,34 @@ static pid_t library_check_start(const Source *src, int32_t at, const EmitOption
     Arena arena;
     File file;
     bool ok = front_end(src->units[(size_t)at]->canonical.c_str(), &s, &arena, &file, opts, 1, false, false, nullptr);
+    // Single-snapshot consistency: if any loaded unit's bytes changed on disk
+    // since the parent read its snapshot, refuse to poison the cache under the
+    // parent's keys.
+    std::unordered_map<std::string, const std::string *> parent_units;
+    for (const auto &pu : src->units) if (pu) parent_units.emplace(pu->canonical, &pu->text);
+    for (const auto &cu : s.units) {
+      if (!cu) continue;
+      auto pit = parent_units.find(cu->canonical);
+      if (pit == parent_units.end() || cu->text != *pit->second) _exit(2);
+    }
     if (ok && run) ok = run_compilation_checks(&file);
-    _exit(ok && g_error_count == 0 ? 0 : 1);
+    if (ok && g_error_count == 0) {
+      cutoff_record_standalone_unit(&file, opts, run);
+      _exit(0);
+    }
+    _exit(1);
   }
   close(fds[1]);
   *done = fds[0];
   return pid;
 }
 
-static bool library_check_finish(pid_t pid) {
+static int library_check_finish(pid_t pid) {
   int status = 0;
-  while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return false;
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return 2;
+  if (!WIFEXITED(status)) return 2;
+  const int code = WEXITSTATUS(status);
+  return (code == 0 || code == 1) ? code : 2;
 }
 
 // #authority check verdicts (ax-authority-check-cache). A compile of a
@@ -1952,16 +2018,16 @@ static std::string authority_key(const Source *src, const File *file, const Emit
 // its keys start with the compiler, the options and the left-out units.
 static bool authority_checks(const Source *src, File *file, const EmitOptions &opts, const std::vector<bool> &dropped, bool mutation_lowering,
                              const std::vector<Token> &tokens) {
-  const std::string key = mutation_lowering || !g_evidence.path.empty() ? "" : authority_key(src, file, opts, dropped);
+  const std::string key = mutation_lowering || !g_evidence.path.empty() || check_cache_disabled() ? "" : authority_key(src, file, opts, dropped);
   const std::string dir = library_cache_dir();
   std::string record;
-  if (!key.empty() && read_record(dir + "/" + key, &record) && authority_restore_capacity(record)) {
+  if (!dir.empty() && !key.empty() && read_record(dir + "/" + key, &record) && authority_restore_capacity(record)) {
     cache_touch(dir + "/" + key);
     g_authority_cached++;
     return true;
   }
   const int errors = g_error_count;
-  if (!key.empty()) {
+  if (!dir.empty() && !key.empty()) {
     std::string prefix = authority_options(file, opts);
     for (size_t u = 0; u < dropped.size(); u++) if (dropped[u]) prefix += "library\t" + tree_path(src->units[u]->canonical) + "\n";
     g_check_reuse.on = true;
@@ -1976,7 +2042,7 @@ static bool authority_checks(const Source *src, File *file, const EmitOptions &o
   g_check_reuse.on = false;
   g_check_reuse.tokens = nullptr;
   g_authority_checked++;
-  if (ok && g_error_count == errors) cache_record(dir, key, authority_capacity_record());
+  if (!dir.empty() && ok && g_error_count == errors) cache_record(dir, key, authority_capacity_record());
   return ok;
 }
 
@@ -1992,7 +2058,7 @@ static std::vector<bool> library_units(const Source *src, const std::vector<Toke
     if (t.kind == Tok::directive && str_eq(t.text, "import_proto"))
       if (const SourceUnit *u = source_unit_at(src, t.loc))
         for (size_t i = 0; i < n; i++) if (src->units[i].get() == u) proto[i] = true;
-  const std::string compiler = compiler_hash();
+  const std::string compiler = check_cache_disabled() ? std::string() : compiler_hash();
   const std::string dir = library_cache_dir();
   // Each unit's tokens' SHA-256 (library_key).
   std::vector<std::string> sums(n);
@@ -2069,13 +2135,20 @@ static std::vector<bool> library_units(const Source *src, const std::vector<Toke
     const auto began = std::chrono::steady_clock::now();
     const std::string key = library_key(src, u, opts, compiler, run, sums, &closures[(size_t)u]);
     std::string record;
-    if (!key.empty() && read_record(dir + "/" + key, &record) && (record == "checks\n" || record == "does not check alone\n")) {
+    if (!dir.empty() && !key.empty() && read_record(dir + "/" + key, &record) && (record == "checks\n" || record == "does not check alone\n")) {
       cache_touch(dir + "/" + key);
       const bool verdict = record == "checks\n";
       g_library_cached++;
       if (g_timings.on()) timed[(size_t)u] = {canonical, seconds_since(began), true, verdict};
       g_library_verdicts[canonical + (run ? "\nrun" : "")] = verdict;
       out[(size_t)u] = SU_library_checks(false, authority, imports, verdict);
+      continue;
+    }
+    if (!dir.empty() && !key.empty() && cutoff_try_library_reads(src, u, opts, compiler, run, dir, sums, closures[(size_t)u], key, g_library_verdicts)) {
+      g_library_cached++;
+      if (g_timings.on()) timed[(size_t)u] = {canonical, seconds_since(began), true, true};
+      g_library_verdicts[canonical + (run ? "\nrun" : "")] = true;
+      out[(size_t)u] = SU_library_checks(false, authority, imports, true);
       continue;
     }
     tasks.push_back({u, key, authority, imports});
@@ -2100,11 +2173,12 @@ static std::vector<bool> library_units(const Source *src, const std::vector<Toke
   std::vector<bool> started(tasks.size(), false);
   const uint64_t jobs = check_jobs();
   JobSlots workers(jobs);  // each child is one worker from the machine-wide pool
-  auto decide = [&](size_t i, bool verdict, double seconds) {
+  auto decide = [&](size_t i, int rc, double seconds) {
     const Task &t = tasks[i];
+    const bool verdict = rc == 0;
     const std::string &canonical = src->units[(size_t)t.unit]->canonical;
     g_library_checked++;
-    cache_record(dir, t.key, verdict ? "checks\n" : "does not check alone\n");
+    if (!dir.empty() && (rc == 0 || rc == 1)) cache_record(dir, t.key, verdict ? "checks\n" : "does not check alone\n");
     if (g_timings.on()) timed[(size_t)t.unit] = {canonical, seconds, false, verdict};
     g_library_verdicts[canonical + (run ? "\nrun" : "")] = verdict;
     waiting.erase(t.unit);
@@ -2117,6 +2191,20 @@ static std::vector<bool> library_units(const Source *src, const std::vector<Toke
       bool ready = true;
       for (int32_t c : needs[i]) ready = ready && !waiting.count(c);
       if (!ready) continue;
+      if (!dir.empty() && !tasks[i].key.empty()) {
+        const auto check_began = std::chrono::steady_clock::now();
+        if (cutoff_try_library_reads(src, tasks[i].unit, opts, compiler, run, dir, sums, closures[(size_t)tasks[i].unit], tasks[i].key, g_library_verdicts)) {
+          const std::string &canonical = src->units[(size_t)tasks[i].unit]->canonical;
+          started[i] = true;
+          g_library_cached++;
+          if (g_timings.on()) timed[(size_t)tasks[i].unit] = {canonical, seconds_since(check_began), true, true};
+          g_library_verdicts[canonical + (run ? "\nrun" : "")] = true;
+          waiting.erase(tasks[i].unit);
+          out[(size_t)tasks[i].unit] = SU_library_checks(false, tasks[i].authority, tasks[i].imports, true);
+          finished++;
+          continue;
+        }
+      }
       if (!workers.start()) { ready_left = true; break; }
       const auto began = std::chrono::steady_clock::now();
       int fd = -1;
@@ -2124,7 +2212,7 @@ static std::vector<bool> library_units(const Source *src, const std::vector<Toke
       if (pid < 0) workers.stop();
       if (pid < 0 && !running.empty()) break;  // no process to spare: wait for one to end
       started[i] = true;
-      if (pid < 0) { decide(i, false, seconds_since(began)); finished++; continue; }  // as a sequential run decides it
+      if (pid < 0) { decide(i, 2, seconds_since(began)); finished++; continue; }  // as a sequential run decides it
       running.push_back({pid, fd, i, began});
     }
     if (running.empty()) continue;
@@ -2140,8 +2228,8 @@ static std::vector<bool> library_units(const Source *src, const std::vector<Toke
       close(r.fd);
       running.erase(running.begin() + (std::ptrdiff_t)k);
       workers.stop();
-      const bool verdict = library_check_finish(r.pid);
-      decide(r.task, verdict, seconds_since(r.began));
+      const int rc = library_check_finish(r.pid);
+      decide(r.task, rc, seconds_since(r.began));
       finished++;
     }
   }
@@ -2364,7 +2452,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
   // alone when only bodies changed since a compile that passed (skeleton.cpp).
   SkeletonNow skeleton;
   SkeletonJob changed_bodies;
-  if (ok && serve_request() && !parsed && !mutation_lowering && !g_timings.on() && g_semantic.path.empty() && g_evidence.path.empty() && !skeleton_off()) {
+  if (ok && serve_request() && !check_cache_disabled() && !parsed && !mutation_lowering && !g_timings.on() && g_semantic.path.empty() && g_evidence.path.empty() && !skeleton_off()) {
     const std::string options = "library=" + std::to_string(library) + " metal=" + std::to_string(opts.metal) + " quantity_device=" + std::to_string(opts.quantity_device) +
                                 " freestanding=" + std::to_string(opts.freestanding) + " no_float=" + std::to_string(opts.no_float) +
                                 " bpf=" + std::to_string(opts.bpf) +
@@ -2419,6 +2507,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     if(ok)record_tree_costs(file);
     // --run-steps overrides the entry file's #run_steps; either replaces the default.
     if(opts.run_steps_given || !file->run_steps) file->run_steps=opts.run_steps;
+    if(ok && !parsed && !mutation_lowering) cutoff_snapshot_file(file);
     if(ok && !parsed) {TimedPhase phase{"evaluate"};g_timings.run_steps=file->run_steps;ok=evaluate(file,file->run_steps,&g_timings.evaluated_steps,&g_timings.traversal_work);g_timings.peak_slots=file->ct_memory->peak_slots;g_timings.peak_containers=file->ct_memory->peak_containers;g_timings.peak_string_bytes=file->ct_memory->string_peak_bytes;}
   }
   if (ok && !parsed) {TimedPhase phase{"authority"};if(run_checks && file->authority)ok=authority_checks(src,file,opts,dropped,mutation_lowering,tokens);}
@@ -2432,7 +2521,7 @@ static bool compile(const char *path, const EmitOptions &opts, Output what, std:
   Arena arena;
   File file;
   g_library_checks = what == Output::c || what == Output::header || what == Output::none;
-  if (g_library_checks) compiler_hash_start();
+  if (g_library_checks && !check_cache_disabled()) compiler_hash_start();
   if (!front_end(path, &src, &arena, &file, opts, library)) return false;
   if (what == Output::declarations || what == Output::modules) {
     LegacySumInventory inventory;
@@ -2585,7 +2674,7 @@ static int usage() {
           "       coax status [--json] | --jobs [--json]   (the build-worker budget: on stderr, or alone with --jobs)\n"
           "       coax check-cache [evict] [DIR]   (the check cache's records and bytes; evict: down to 7/8 of its limits if over one)\n"
           "       coax serve [status|start|stop]   (the resident compiler that c, check, test, lib, header, build and deps use; COAX_SERVE=0 turns it off)\n"
-          "options: --arithmetic checked|wrapping selects runtime integer arithmetic\n       --target native-lp64 names the layout target for layout/deps (others: E0612)\n       --opt 0|1|2|3 selects native optimization for run/build/lib\n       --build-profile development|release selects BUILD_DEBUG source/layout\n       --release retains the legacy wrapping/O2/release/no-debug bundle\n       --profile-report FILE records the resolved profile and source/artifact hashes\n       --run-steps N sets the bounded aggregate compile-time work limit\n       --traversal N sets the aggregate traversal limit of the compilation and of each check without #traversal\n       --json prints diagnostics as JSON lines\n       --near-limit P notes each limit used above P percent (1 to 100; default 75, or COAX_NEAR_LIMIT)\n       --diagnostics json prints coax.diagnostic.v1 lines: spans, notes and fixes\n       --debug-info maps native code to original Coax source\n       --no-debug-info omits native source debugging independently\n       --source-map FILE writes debugger names/locations (implies --debug-info)\n       --timings FILE writes phase wall times and generated byte count (JSON; --timings-json FILE is the same)\n       --timings-table prints phase, check, library and declaration times on stderr\n       --timings-top N lists the N costliest declarations in those reports (default 20)\n       --pkg NAME=DIR maps #load \"@NAME/...\" to DIR (repeatable; overrides [packages] in coax.toml)\n       --jobs N runs at most N parallel check workers; every coax process shares one build-worker budget (coax status --jobs)\n");
+          "options: --arithmetic checked|wrapping selects runtime integer arithmetic\n       --target native-lp64 names the layout target for layout/deps (others: E0612)\n       --opt 0|1|2|3 selects native optimization for run/build/lib\n       --build-profile development|release selects BUILD_DEBUG source/layout\n       --release retains the legacy wrapping/O2/release/no-debug bundle\n       --profile-report FILE records the resolved profile and source/artifact hashes\n       --run-steps N sets the bounded aggregate compile-time work limit\n       --traversal N sets the aggregate traversal limit of the compilation and of each check without #traversal\n       --no-check-cache bypasses reads and writes in $COAX_CHECK_CACHE (same as COAX_CHECK_CACHE=0)\n       --json prints diagnostics as JSON lines\n       --near-limit P notes each limit used above P percent (1 to 100; default 75, or COAX_NEAR_LIMIT)\n       --diagnostics json prints coax.diagnostic.v1 lines: spans, notes and fixes\n       --debug-info maps native code to original Coax source\n       --no-debug-info omits native source debugging independently\n       --source-map FILE writes debugger names/locations (implies --debug-info)\n       --timings FILE writes phase wall times and generated byte count (JSON; --timings-json FILE is the same)\n       --timings-table prints phase, check, library and declaration times on stderr\n       --timings-top N lists the N costliest declarations in those reports (default 20)\n       --pkg NAME=DIR maps #load \"@NAME/...\" to DIR (repeatable; overrides [packages] in coax.toml)\n       --jobs N runs at most N parallel check workers; every coax process shares one build-worker budget (coax status --jobs)\n");
   return 2;
 }
 
@@ -2787,6 +2876,7 @@ static void report_stale_compiler() {
 
 static int main_impl(int argc, char **argv) {
   g_cli_packages.clear();
+  g_no_check_cache = false;
   if (argc < 2) return usage();
   std::string cmd = argv[1];
   // What `coax status` shows for the build-worker tokens this process holds.
@@ -2911,6 +3001,11 @@ static int main_impl(int argc, char **argv) {
         fprintf(stderr, "coax: --steps requires a positive uint64 integer\n");
         return 1;
       }
+    }
+    else if (a == "--no-check-cache" && (cmd == "test" || cmd == "check" || cmd == "c" || cmd == "build" || cmd == "lib" ||
+                                         cmd == "run" || cmd == "header" || cmd == "metal" || cmd == "metal-compute" ||
+                                         cmd == "cuda" || cmd == "spirv" || cmd == "wgsl" || cmd == "checks-c" || cmd == "mutate")) {
+      g_no_check_cache = true;
     }
     else if (a == "--prefix" && i + 1 < argc && cmd == "proto") proto_prefix = argv[++i];
     else if (a == "--kernel" && i + 1 < argc && cmd == "spirv" && kernel.empty() && fill.empty() && stroke.empty()) kernel = argv[++i];
@@ -3235,6 +3330,7 @@ static int main_impl(int argc, char **argv) {
     auto record = [&](int status, bool checked) {
       return write_evidence(cmd, input, &src, opts, checked, status, steps, slots, only, list, mutation);
     };
+    if (cmd == "test" && !check_cache_disabled()) compiler_hash_start();
     if (!front_end(input, &src, &arena, &file, opts, opts.library ? 1 : 2, false, cmd == "mutate")) return record(1, false);
     // Checks get their own, larger storage limits (budget.coax): a test may hold a whole world.
     file.ct_memory->slot_limit = slots;

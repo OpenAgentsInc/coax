@@ -151,20 +151,46 @@ row on the whole tree.
 
 ## The check cache
 
-The whole-unit verdict keys (`authority_options`, `library_key`) hold
-` native=1` (or ` native=compare`) when native checks are on, so a verdict
-native code gave is never taken by an evaluator-only compile, or the other
-way.
+The whole-unit verdict keys (`authority_options`, `library_key`) and per-check
+verdict keys (`coax.check-verdict.v1` in `coax/src/cache_cutoff.cpp`) bind the
+compiler binary SHA-256, `$COAX_CC` and resolved C toolchain identity,
+`native_key()` (` native=1` or ` native=compare`), arithmetic/build-profile
+flags, step/traversal/slot limits, and near-limit thresholds, so a verdict
+native code gave is never taken by an evaluator-only compile, or across
+incompatible budgets or toolchains.
 
-A check that passes natively in an `#authority` compile is written to the
-per-check reuse record (ax-check-reuse), under the key an evaluator pass
-gets: the check's tokens, the tokens of every procedure it ran, the
-signatures and declarations those name, and the compile's options (#13123,
-#13131). The binary's coverage array says which procedures the check ran.
-The record holds 0 steps and the storage the checks start with, since
-native code uses none of the evaluator's. After an edit, the compile takes
-every check the edit doesn't reach from the record and runs only the others,
-natively. `--timings` counts both under `check_reuse` (`reused`, `run`).
+Before constant evaluation folds AST nodes, `cutoff_snapshot_file` computes
+deterministic, comment- and line-independent SHA-256 `interface_hash` and
+`body_hash` digests per concrete `StructDecl`, `UnionDecl`, `EnumDecl`,
+`ConstDecl`, and `ProcDecl` (plus generic templates):
+
+1. **Per-symbol library read-set early cutoff (`coax.unit-reads.v1` /
+   `coax.unit-decls.v1`).** When a standalone library unit passes its check in
+   `library_check_start`, it atomically records its exported declaration table
+   (`ud-*`) and its external symbol read-set manifest (`ur-*`: each referenced
+   external declaration's owner unit, kind, qualified key, `interface_hash`,
+   and `body_hash` when reached by `#run`, constant/default initializers,
+   `#inline`, return-borrow provenance, unannotated effect inference, generic
+   instantiation, or `#authority` check closures). When an imported unit edits
+   comments or adds/modifies an unreferenced declaration, downstream units'
+   read-set manifests still match and hit cache without re-checking.
+2. **Per-check transitive call-closure verdicts (`coax.check-verdict.v1`).**
+   Each `#test` and `#forall` check in `coax test` and `#authority` compiles
+   computes its exact transitive closure over procedures (concrete generic
+   instances included), struct field-default initializers, constants, and
+   union/enum layouts, keyed as `cv-<sha256>`. Every self-authenticating cache
+   record is written atomically via `check_cache_put` under the `.account`
+   flock with an embedded key and trailing SHA-256 checksum, and stores the
+   exact entered procedures (from the native coverage array or evaluator run)
+   so `#authority` execution coverage (`E0380`) replays identically on warm and
+   cold runs. `--timings` reports hits and executions under `check_reuse`
+   (`reused`, `run`).
+3. **Bypassing the check cache (`--no-check-cache`, `COAX_CHECK_CACHE=0`).**
+   Passing `--no-check-cache` (supported on `test`, `check`, `c`, `build`,
+   `lib`, `run`, `header`, `metal`, `metal-compute`, `cuda`, `spirv`, `wgsl`,
+   `checks-c`, and `mutate`) or setting `COAX_CHECK_CACHE=0` completely
+   bypasses reads and writes in `$COAX_CHECK_CACHE` while producing identical
+   exit codes, diagnostics, and emitted C.
 
 ## Time limits instead of step budgets
 

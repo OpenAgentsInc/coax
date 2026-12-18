@@ -74,6 +74,7 @@ static const char *native_state_name(NativeResult::State s) {
 struct NativeRun {
   const File *file = nullptr;
   std::vector<NativeResult> results;  // by check index
+  std::vector<bool> near_wall;        // by check index: wall time was near or at COAX_CHECK_SECONDS
   size_t eligible = 0, passed = 0;
   double emit = 0, compile = 0, run = 0;
   double limit = 120;  // one check's wall-time limit in this run (COAX_CHECK_SECONDS)
@@ -282,11 +283,12 @@ static bool native_compile(const std::vector<std::string> &units, const std::str
 
 // Runs the checks whose want[i] is set natively; fills g_native. Prints only
 // when the C compiler fails on the binary (a coax bug, #13570).
-static void native_run(File *file, const std::vector<bool> &want, uint64_t steps) {
+static void native_run(File *file, const std::vector<bool> &want, uint64_t steps, bool ignore_least = false) {
   g_native = NativeRun{};
   g_native.file = file;
   const size_t n = (size_t)file->checks.count;
   g_native.results.assign(n, NativeResult{});
+  g_native.near_wall.assign(n, false);
   const auto began = std::chrono::steady_clock::now();
   TimedLaps laps;  // --timings: native.plan, native.emit, native.compile, native.run
   // COAX_NATIVE_CHECKS_TRACE: one line per run on stderr (counts, times, why).
@@ -314,7 +316,7 @@ static void native_run(File *file, const std::vector<bool> &want, uint64_t steps
   // spend less than compiling a binary costs; a run of two or three can be
   // the heaviest a compile has (#13143: in Character Create's compile,
   // loaded units of two or three checks took most of a minute there).
-  if (const size_t least = native_least()) {
+  if (!ignore_least) if (const size_t least = native_least()) {
     size_t wanted = 0;
     bool heavy = false;
     for (size_t i = 0; i < n; i++) {
@@ -523,6 +525,7 @@ static void native_run(File *file, const std::vector<bool> &want, uint64_t steps
     const uint64_t limit_ms = (uint64_t)(limit * 1000);
     const uint64_t used_ms = nr.state == NativeResult::timed_out ? limit_ms : std::min<uint64_t>((uint64_t)(nr.seconds * 1000), limit_ms);
     if (!capacity_near(used_ms, limit_ms)) continue;
+    g_native.near_wall[i] = true;
     const CheckDecl *c = file->checks[(int32_t)i];
     CapacityDetail d;
     d.src = file->src;

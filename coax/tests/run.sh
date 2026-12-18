@@ -114,7 +114,7 @@ unit_steps() { COAX_NATIVE_CHECKS=0 web/tool.sh tests/steps.coax "$COAX_ABS"; }
 unit_eval_lend() { web/tool.sh tests/eval-lend.coax "$COAX_ABS"; }
 unit_library_checks() { web/tool.sh tests/library-checks.coax "$COAX_ABS"; }
 unit_authority_cache() { web/tool.sh tests/authority-cache.coax "$COAX_ABS"; }
-unit_check_reuse() { web/tool.sh tests/check-reuse.coax "$COAX_ABS"; }
+unit_check_reuse() { web/tool.sh tests/check-reuse.coax "$COAX_ABS" && python3 tests/check_cache_cutoff.py; }
 unit_serve() { web/tool.sh tests/serve.coax "$COAX_ABS"; }
 unit_parallel_checks() { COAX_NATIVE_CHECKS=0 web/tool.sh tests/parallel-checks.coax "$COAX_ABS"; }
 unit_job_budget() { COAX_NATIVE_CHECKS=0 web/tool.sh tests/job_budget.coax "$COAX_ABS"; }

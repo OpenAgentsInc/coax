@@ -117,13 +117,35 @@ struct PassedCheck {
   std::vector<std::pair<std::string, CapacityRefusal>> near;
 };
 
+struct CheckReuse {
+  bool on = false;
+  std::string dir, prefix;  // prefix: the compiler, the options and the left-out units, as a key's first lines
+  const Source *src = nullptr;
+  const std::vector<Token> *tokens = nullptr;
+  size_t reused = 0, ran = 0;
+};
+static CheckReuse g_check_reuse;
+
+static int64_t defaults_pending(const File *file);
+static bool check_cache_disabled();
+static void cutoff_prefill_checks(File *file, uint64_t max_steps, const std::vector<bool> &selected,
+                                  std::vector<PassedCheck> *passed_out, std::vector<std::string> *keys_out);
+static void cutoff_parallel_lookup(File *file, uint64_t max_steps, uint64_t start_slots, uint64_t start_containers,
+                                   uint64_t start_strings, uint64_t report_magic, size_t report_fields,
+                                   std::vector<bool> *prefilled, std::vector<std::vector<uint64_t>> *reports,
+                                   std::vector<std::string> *keys_out);
+static void cutoff_save_check_verdict(const File *file, const std::string &key, uint64_t cases, uint64_t steps,
+                                      uint64_t budget, bool was_native, uint64_t delta_slots, uint64_t delta_containers,
+                                      uint64_t delta_strings, const std::vector<const ProcDecl *> &executed);
+
 // passed: the checks that already passed in a child process (parallel_checks);
 // each is taken as its child reported it, and every other check runs here.
 static bool run_all_checks(File *file, uint64_t max_steps, bool verbose, std::vector<uint64_t> *steps = nullptr, int32_t *failures = nullptr,
                            std::vector<std::vector<const ProcDecl *>> *paths = nullptr, bool *unstable = nullptr,
                            const std::string *only = nullptr, int32_t *ran = nullptr, bool profile = false,
                            const std::vector<PassedCheck> *passed = nullptr, const std::vector<uint64_t> *budgets = nullptr,
-                           std::vector<std::string> *cannot = nullptr) {
+                           std::vector<std::string> *cannot = nullptr, const std::vector<std::string> *cache_keys = nullptr,
+                           bool native_shrunk = false) {
   bool ok = true;
   // cannot (coax mutate's baseline, #13605): a check the evaluator fails and
   // native code passed is not a failure; its entry says why the evaluator
@@ -141,11 +163,17 @@ static bool run_all_checks(File *file, uint64_t max_steps, bool verbose, std::ve
       continue;
     }
     if (ran) ++*ran;
-    const auto slots = file->ct_memory->slots, containers = file->ct_memory->containers;
+    const auto slots = file->ct_memory->slots, containers = file->ct_memory->containers, strings = file->ct_memory->string_bytes;
+    const auto psl0 = file->ct_memory->peak_slots, pco0 = file->ct_memory->peak_containers, pst0 = file->ct_memory->string_peak_bytes;
+    const bool measure_peaks = file->ct_memory->at_peak_slots == 0 && !capacity_near(psl0, file->ct_memory->slot_limit);
+    const size_t frozen0 = file->frozen_values.size();
+    const int64_t pend0 = defaults_pending(file);
     const auto began = std::chrono::steady_clock::now();
     // A check's own #steps budget replaces the file's.
     const PassedCheck *child = passed && (size_t)index < passed->size() && (*passed)[(size_t)index].passed ? &(*passed)[(size_t)index] : nullptr;
     CheckOutcome r;
+    bool escalated_native = false;
+    uint64_t d_slots = 0, d_cont = 0, d_str = 0;
     if (child) {
       r.passed = true;
       r.steps = child->steps;
@@ -153,7 +181,36 @@ static bool run_all_checks(File *file, uint64_t max_steps, bool verbose, std::ve
       r.budget = child->budget;
       r.executed = child->executed;
       r.near = child->near;
-    } else r = run_check(file, c, budgets ? (*budgets)[(size_t)index] : c->steps ? c->steps : max_steps, profile);
+    } else {
+      if (measure_peaks) {
+        file->ct_memory->peak_slots = slots;
+        file->ct_memory->peak_containers = containers;
+        file->ct_memory->string_peak_bytes = strings;
+      }
+      r = run_check(file, c, budgets ? (*budgets)[(size_t)index] : c->steps ? c->steps : max_steps, profile);
+      if (measure_peaks) {
+        d_slots = file->ct_memory->peak_slots > slots ? file->ct_memory->peak_slots - slots : 0;
+        d_cont = file->ct_memory->peak_containers > containers ? file->ct_memory->peak_containers - containers : 0;
+        d_str = file->ct_memory->string_peak_bytes > strings ? file->ct_memory->string_peak_bytes - strings : 0;
+        file->ct_memory->peak_slots = std::max(psl0, file->ct_memory->peak_slots);
+        file->ct_memory->peak_containers = std::max(pco0, file->ct_memory->peak_containers);
+        file->ct_memory->string_peak_bytes = std::max(pst0, file->ct_memory->string_peak_bytes);
+      }
+      if (!r.passed && native_shrunk && native_mode() == NativeMode::on && !profile && g_evidence.path.empty()) {
+        std::vector<bool> one_want((size_t)file->checks.count, false);
+        one_want[(size_t)index] = true;
+        native_run(file, one_want, max_steps, true);
+        if (native_passed(file, (size_t)index)) {
+          const NativeResult &nr = g_native.results[(size_t)index];
+          r = CheckOutcome{};
+          r.passed = true;
+          r.cases = nr.cases;
+          escalated_native = true;
+          const std::set<const ProcDecl *> proc_set(file->procs.begin(), file->procs.end());
+          for (const ProcDecl *p : nr.executed) if (proc_set.count(p)) r.executed.push_back(p);
+        }
+      }
+    }
     native_compare(file, (size_t)index, c, r);
     const double seconds = child ? child->seconds : seconds_since(began);
     const long long ms = (long long)(seconds * 1000);
@@ -197,8 +254,22 @@ static bool run_all_checks(File *file, uint64_t max_steps, bool verbose, std::ve
       continue;
     }
     if (r.passed) {
+      if (!child && cache_keys && (size_t)index < cache_keys->size() && !(*cache_keys)[(size_t)index].empty() && !profile && g_evidence.path.empty()) {
+        if (escalated_native) {
+          if ((size_t)index >= g_native.near_wall.size() || !g_native.near_wall[(size_t)index])
+            cutoff_save_check_verdict(file, (*cache_keys)[(size_t)index], r.cases, 0, 0, true, 0, 0, 0, r.executed);
+        } else if (measure_peaks && file->ct_memory->slots == slots && file->ct_memory->containers == containers &&
+                   file->ct_memory->string_bytes == strings && file->frozen_values.size() == frozen0 &&
+                   defaults_pending(file) == pend0 && r.near.empty()) {
+          const std::set<const ProcDecl *> proc_set(file->procs.begin(), file->procs.end());
+          std::vector<const ProcDecl *> clean_exec;
+          for (const ProcDecl *p : r.executed) if (proc_set.count(p)) clean_exec.push_back(p);
+          cutoff_save_check_verdict(file, (*cache_keys)[(size_t)index], r.cases, r.steps, r.budget, false,
+                                    d_slots, d_cont, d_str, clean_exec);
+        }
+      }
       if (verbose) {
-        if (child && child->native)
+        if ((child && child->native) || escalated_native)
           printf("ok   %s %s (%llu case%s, native, %lld ms)\n", kind, name.c_str(), (unsigned long long)r.cases, r.cases == 1 ? "" : "s", ms);
         else
           printf("ok   %s %s (%llu case%s, %llu steps, %lld ms)\n", kind, name.c_str(), (unsigned long long)r.cases,
@@ -296,27 +367,49 @@ static int test_command(File *file, uint64_t max_steps, const char *only, bool l
     return 0;
   }
   int32_t failed = 0, ran = 0;
+  const size_t n_checks = (size_t)file->checks.count;
+  std::vector<bool> selected(n_checks, false);
+  size_t total_selected = 0;
+  for (size_t i = 0; i < n_checks; i++) {
+    selected[i] = !only || to_std(file->checks[(int32_t)i]->name).find(filter) != std::string::npos;
+    if (selected[i]) total_selected++;
+  }
+  std::vector<PassedCheck> prefilled;
+  std::vector<std::string> cache_keys;
+  if (!profile && g_evidence.path.empty() && !check_cache_disabled() && native_mode() != NativeMode::compare && total_selected > 0) {
+    cutoff_prefill_checks(file, max_steps, selected, &prefilled, &cache_keys);
+  }
+  std::vector<bool> want(n_checks, false);
+  size_t want_count = 0;
+  for (size_t i = 0; i < n_checks; i++) {
+    want[i] = selected[i] && (prefilled.empty() || !prefilled[i].passed);
+    if (want[i]) want_count++;
+  }
+  g_check_reuse.ran += want_count;
+  const bool native_shrunk = native_mode() == NativeMode::on && native_least() > 0 &&
+                             total_selected >= native_least() && want_count > 0 && want_count < native_least();
   // Native checks first (native_run.cpp); the evaluator runs the rest.
-  std::vector<PassedCheck> native;
-  if (native_mode() != NativeMode::off && g_evidence.path.empty() && !profile) {
-    std::vector<bool> want((size_t)file->checks.count);
-    for (int32_t i = 0; i < file->checks.count; i++) want[(size_t)i] = !only || to_std(file->checks[i]->name).find(filter) != std::string::npos;
+  if (native_mode() != NativeMode::off && g_evidence.path.empty() && !profile && (want_count > 0 || native_mode() == NativeMode::compare)) {
     native_run(file, want, max_steps);
     if (native_mode() == NativeMode::on) {
-      native.assign(want.size(), PassedCheck{});
+      if (prefilled.size() != n_checks) prefilled.assign(n_checks, PassedCheck{});
       std::set<const ProcDecl *> procedures(file->procs.begin(), file->procs.end());
-      for (size_t i = 0; i < native.size(); i++) {
-        if (!native_passed(file, i)) continue;
+      for (size_t i = 0; i < n_checks; i++) {
+        if (!want[i] || !native_passed(file, i)) continue;
         const NativeResult &nr = g_native.results[i];
-        native[i].passed = native[i].native = true;
-        native[i].cases = nr.cases;
-        native[i].seconds = nr.seconds;
-        for (const ProcDecl *p : nr.executed) if (procedures.count(p)) native[i].executed.push_back(p);
+        prefilled[i].passed = prefilled[i].native = true;
+        prefilled[i].cases = nr.cases;
+        prefilled[i].seconds = nr.seconds;
+        for (const ProcDecl *p : nr.executed) if (procedures.count(p)) prefilled[i].executed.push_back(p);
+        if (i < cache_keys.size() && !cache_keys[i].empty() && (i >= g_native.near_wall.size() || !g_native.near_wall[i])) {
+          cutoff_save_check_verdict(file, cache_keys[i], nr.cases, 0, 0, true, 0, 0, 0, prefilled[i].executed);
+        }
       }
     }
     if (!g_native.why.empty() && !g_native.said) fprintf(stderr, "coax: native checks: %s; the evaluator runs every check\n", g_native.why.c_str());
   }
-  bool ok = run_all_checks(file, max_steps, true, nullptr, &failed, nullptr, nullptr, only ? &filter : nullptr, &ran, profile, native.empty() ? nullptr : &native);
+  bool ok = run_all_checks(file, max_steps, true, nullptr, &failed, nullptr, nullptr, only ? &filter : nullptr, &ran, profile,
+                           prefilled.empty() ? nullptr : &prefilled, nullptr, nullptr, cache_keys.empty() ? nullptr : &cache_keys, native_shrunk);
   int32_t total = file->checks.count;
   if (only) {
     if (!ran) {
@@ -814,14 +907,6 @@ static uint64_t check_jobs() { return job_cap("COAX_CHECK_JOBS", available_cores
 // isn't, or a procedure a check ran can't be named, nothing is reused or
 // recorded for that check (or that program).
 static bool read_record(const std::string &path, std::string *out);
-struct CheckReuse {
-  bool on = false;
-  std::string dir, prefix;  // prefix: the compiler, the options and the left-out units, as a key's first lines
-  const Source *src = nullptr;
-  const std::vector<Token> *tokens = nullptr;
-  size_t reused = 0, ran = 0;
-};
-static CheckReuse g_check_reuse;
 
 // Marks a cache record as just used, so the cache evicts the least recently used first.
 static void cache_touch(const std::string &path) { utimensat(AT_FDCWD, path.c_str(), nullptr, 0); }
@@ -1505,6 +1590,10 @@ static bool parallel_checks(File *file, uint64_t max_steps, std::vector<PassedCh
       g_check_reuse.reused++;
     }
   }
+  std::vector<bool> from_reuse_record = prefilled;
+  std::vector<std::string> cutoff_keys;
+  cutoff_parallel_lookup(file, max_steps, slots, containers, strings, REPORT, FIELDS, &prefilled, &reports, &cutoff_keys);
+  std::vector<bool> was_cached = prefilled;
   laps.lap("authority.reuse");
   // Native checks (native_run.cpp): each check not reused that passes as
   // native code stands in for a child's report, with no steps or storage.
@@ -1514,28 +1603,31 @@ static bool parallel_checks(File *file, uint64_t max_steps, std::vector<PassedCh
   const uint64_t start_slots = slots, start_containers = containers, start_strings = strings;
   if (native_mode() != NativeMode::off) {
     std::vector<bool> want(n);
-    for (size_t i = 0; i < n; i++) want[i] = !prefilled[i];
-    native_run(file, want, max_steps);
-    // A #forall's bounds, evaluated for the binary, may evaluate struct
-    // defaults or freeze values; the children start from that state.
-    frozen = file->frozen_values.size();
-    pending = defaults_pending(file);
-    slots = memory.slots; containers = memory.containers; strings = memory.string_bytes;
-    for (size_t i = 0; native_mode() == NativeMode::on && i < n; i++) {
-      if (!native_passed(file, i)) continue;
-      const NativeResult &nr = g_native.results[i];
-      std::vector<uint64_t> report(FIELDS + nr.executed.size(), 0);
-      report[MAGIC] = REPORT;
-      report[PASSED] = 1;
-      report[CASES] = nr.cases;
-      memcpy(&report[SECONDS], &nr.seconds, sizeof nr.seconds);
-      report[PEAK_SLOTS] = report[END_SLOTS] = slots;
-      report[PEAK_CONTAINERS] = report[END_CONTAINERS] = containers;
-      report[PEAK_STRINGS] = report[END_STRINGS] = strings;
-      report[EXECUTED] = nr.executed.size();
-      for (size_t k = 0; k < nr.executed.size(); k++) report[FIELDS + k] = (uint64_t)(uintptr_t)nr.executed[k];
-      reports[i] = std::move(report);
-      prefilled[i] = native[i] = true;
+    size_t want_count = 0;
+    for (size_t i = 0; i < n; i++) { want[i] = !prefilled[i]; if (want[i]) want_count++; }
+    if (want_count > 0 || native_mode() == NativeMode::compare) {
+      native_run(file, want, max_steps);
+      // A #forall's bounds, evaluated for the binary, may evaluate struct
+      // defaults or freeze values; the children start from that state.
+      frozen = file->frozen_values.size();
+      pending = defaults_pending(file);
+      slots = memory.slots; containers = memory.containers; strings = memory.string_bytes;
+      for (size_t i = 0; native_mode() == NativeMode::on && i < n; i++) {
+        if (!native_passed(file, i)) continue;
+        const NativeResult &nr = g_native.results[i];
+        std::vector<uint64_t> report(FIELDS + nr.executed.size(), 0);
+        report[MAGIC] = REPORT;
+        report[PASSED] = 1;
+        report[CASES] = nr.cases;
+        memcpy(&report[SECONDS], &nr.seconds, sizeof nr.seconds);
+        report[PEAK_SLOTS] = report[END_SLOTS] = slots;
+        report[PEAK_CONTAINERS] = report[END_CONTAINERS] = containers;
+        report[PEAK_STRINGS] = report[END_STRINGS] = strings;
+        report[EXECUTED] = nr.executed.size();
+        for (size_t k = 0; k < nr.executed.size(); k++) report[FIELDS + k] = (uint64_t)(uintptr_t)nr.executed[k];
+        reports[i] = std::move(report);
+        prefilled[i] = native[i] = true;
+      }
     }
     laps.lap("authority.native");
   }
@@ -1651,6 +1743,39 @@ static bool parallel_checks(File *file, uint64_t max_steps, std::vector<PassedCh
     return sequential("a child process could not start");
   }
   laps.lap("authority.run");
+  if (native_mode() == NativeMode::on && native_least() > 0 && n >= native_least()) {
+    std::vector<bool> retry_want(n, false);
+    bool any_retry = false;
+    for (size_t i = 0; i < n; i++) {
+      if (!was_cached[i] && !native[i] && !reports[i].empty() && !reports[i][PASSED]) {
+        retry_want[i] = true;
+        any_retry = true;
+      }
+    }
+    if (any_retry) {
+      native_run(file, retry_want, max_steps, true);
+      frozen = file->frozen_values.size();
+      pending = defaults_pending(file);
+      slots = memory.slots; containers = memory.containers; strings = memory.string_bytes;
+      for (size_t i = 0; i < n; i++) {
+        if (!retry_want[i] || !native_passed(file, i)) continue;
+        const NativeResult &nr = g_native.results[i];
+        std::vector<uint64_t> report(FIELDS + nr.executed.size(), 0);
+        report[MAGIC] = REPORT;
+        report[PASSED] = 1;
+        report[CASES] = nr.cases;
+        memcpy(&report[SECONDS], &nr.seconds, sizeof nr.seconds);
+        report[PEAK_SLOTS] = report[END_SLOTS] = slots;
+        report[PEAK_CONTAINERS] = report[END_CONTAINERS] = containers;
+        report[PEAK_STRINGS] = report[END_STRINGS] = strings;
+        report[EXECUTED] = nr.executed.size();
+        for (size_t k = 0; k < nr.executed.size(); k++) report[FIELDS + k] = (uint64_t)(uintptr_t)nr.executed[k];
+        reports[i] = std::move(report);
+        nears[i].clear();
+        native[i] = true;
+      }
+    }
+  }
   // Record each check that passed in a child, and every procedure it ran, for
   // the next compile; drop the records of checks this program no longer has.
   if (reuse) {
@@ -1671,7 +1796,7 @@ static bool parallel_checks(File *file, uint64_t max_steps, std::vector<PassedCh
       const std::vector<uint64_t> &report = reports[i];
       // A check reused from the record keeps its entry; one that passed in a
       // child or as native code (its steps and storage peaks are 0) gets one.
-      if ((prefilled[i] && !native[i]) || report.empty() || !report[PASSED] || report[SHARED] || report[DIAGNOSTICS]) {
+      if (from_reuse_record[i] || report.empty() || !report[PASSED] || report[SHARED] || report[DIAGNOSTICS]) {
         if (old != record.entries.end()) kept.entries[check_ids[i]] = old->second;
         continue;
       }
@@ -1723,6 +1848,26 @@ static bool parallel_checks(File *file, uint64_t max_steps, std::vector<PassedCh
     }
     if (changed || kept.entries.size() != record.entries.size()) kept.save(g_check_reuse.dir, record_path);
   }
+  {
+    const std::set<const ProcDecl *> proc_set(file->procs.begin(), file->procs.end());
+    for (size_t i = 0; i < n; i++) {
+      if (was_cached[i] || i >= cutoff_keys.size() || cutoff_keys[i].empty()) continue;
+      const std::vector<uint64_t> &rep = reports[i];
+      if (rep.empty() || !rep[PASSED] || rep[SHARED] || rep[DIAGNOSTICS] || !nears[i].empty()) continue;
+      if (native[i] && i < g_native.near_wall.size() && g_native.near_wall[i]) continue;
+      if (!native[i] && (rep[END_SLOTS] != slots || rep[END_CONTAINERS] != containers || rep[END_STRINGS] != strings)) continue;
+      const uint64_t d_slots = native[i] ? 0 : (rep[PEAK_SLOTS] > slots ? rep[PEAK_SLOTS] - slots : 0);
+      const uint64_t d_cont = native[i] ? 0 : (rep[PEAK_CONTAINERS] > containers ? rep[PEAK_CONTAINERS] - containers : 0);
+      const uint64_t d_str = native[i] ? 0 : (rep[PEAK_STRINGS] > strings ? rep[PEAK_STRINGS] - strings : 0);
+      std::vector<const ProcDecl *> exec_procs;
+      for (size_t k = FIELDS; k < rep.size(); k++) {
+        const ProcDecl *p = (const ProcDecl *)(uintptr_t)rep[k];
+        if (proc_set.count(p)) exec_procs.push_back(p);
+      }
+      cutoff_save_check_verdict(file, cutoff_keys[i], rep[CASES], rep[STEPS], rep[BUDGET], native[i],
+                                d_slots, d_cont, d_str, exec_procs);
+    }
+  }
   laps.lap("authority.record");
   times->clear();
   for (size_t i = 0; i < n; i++)
@@ -1742,12 +1887,16 @@ static bool parallel_checks(File *file, uint64_t max_steps, std::vector<PassedCh
     // A child that crashed or wrote no whole report: run them all here.
     if (report.empty()) return sequential("a child crashed or wrote no whole report");
     if (report[SHARED]) return sequential("a check changed the evaluator's shared state");
-    if ((int64_t)report[PEAK_SLOTS] + extra_slots > (int64_t)memory.slot_limit ||
-        (int64_t)report[PEAK_CONTAINERS] + extra_containers > (int64_t)memory.container_limit ||
-        (int64_t)report[PEAK_STRINGS] + extra_strings > (int64_t)CB_string_live_limit())
+    const int64_t base_shift_slots = was_cached[i] ? (int64_t)slots - (int64_t)start_slots : 0;
+    const int64_t base_shift_containers = was_cached[i] ? (int64_t)containers - (int64_t)start_containers : 0;
+    const int64_t base_shift_strings = was_cached[i] ? (int64_t)strings - (int64_t)start_strings : 0;
+    if ((int64_t)report[PEAK_SLOTS] + base_shift_slots + extra_slots > (int64_t)memory.slot_limit ||
+        (int64_t)report[PEAK_CONTAINERS] + base_shift_containers + extra_containers > (int64_t)memory.container_limit ||
+        (int64_t)report[PEAK_STRINGS] + base_shift_strings + extra_strings > (int64_t)CB_string_live_limit())
       return sequential("a check would pass a storage limit after the storage earlier checks left behind");
-    const int64_t ds = (int64_t)report[END_SLOTS] - (int64_t)slots, dc = (int64_t)report[END_CONTAINERS] - (int64_t)containers,
-                  db = (int64_t)report[END_STRINGS] - (int64_t)strings;
+    const int64_t ds = (int64_t)report[END_SLOTS] + base_shift_slots - (int64_t)slots,
+                  dc = (int64_t)report[END_CONTAINERS] + base_shift_containers - (int64_t)containers,
+                  db = (int64_t)report[END_STRINGS] + base_shift_strings - (int64_t)strings;
     left = left || ds || dc || db;
     extra_slots += ds;
     extra_containers += dc;
