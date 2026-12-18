@@ -46,9 +46,6 @@ static bool is_lane_loop(const Stmt *s) {
   const Expr *lo = constant_of(s->expr), *hi = constant_of(s->expr2);
   return lo && hi && lo->int_value == 0 && hi->int_value == 32;
 }
-static bool is_shfl_primitive(const ProcDecl *p) {
-  return p && (str_eq(p->name, "cu_shfl_xor_f32") || str_eq(p->name, "cu_shfl_xor_s32"));
-}
 static bool is_warp_sync_primitive(const ProcDecl *p) {
   return is_mma_primitive(p) || is_shfl_primitive(p);
 }
@@ -962,6 +959,12 @@ bool compute_admit(const File *file, bool metal) {
       }
       if (e->kind == ExprKind::cast && e->lhs) return uniform(e->lhs, div, thread_scope);
       if (e->kind == ExprKind::ident && !e->constant) return div.count(to_std(e->text)) == 0;
+      if (e->kind == ExprKind::call && e->proc) {
+        if (str_eq(e->proc->name, "cu_match_any_sync")) return false;
+        if (str_eq(e->proc->name, "cu_ballot_sync")) return true;
+        if ((str_eq(e->proc->name, "cu_shfl_sync_f32") || str_eq(e->proc->name, "cu_shfl_sync_s32")) && e->args.count == 2)
+          return uniform(e->args[1], div, thread_scope);
+      }
       if (!uniform(e->lhs, div, thread_scope) || !uniform(e->rhs, div, thread_scope) || !uniform(e->third, div, thread_scope)) return false;
       for (const Expr *arg : e->args) if (!uniform(arg, div, thread_scope)) return false;
       return true;

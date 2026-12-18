@@ -460,5 +460,73 @@ l2_k :: (item:int,cols4:int,w_stream:[]u32,w_res:[]u32,out:[]u32) #export_c #eff
             rb=self.run_cuda(bad)
             self.assertNotEqual(rb.returncode,0)
             self.assertIn('a device primitive with the wrong arguments is outside the CUDA compute subset',rb.stderr)
+    def test_warp_match_ballot_shfl_sync_ffs_and_popc_uniformity(self):
+        src='#load "'+MMA+'";\n'+'''
+warp_moe_k :: (item:int,ids:[]s32,weights:[]f32,ranks:[]s32,out:[]f32) #export_c #effects(all) {
+    for thread:0..<256 {
+        lane:=thread%32;
+        tok:=item*8+thread/32;
+        pid:s32=-1;
+        w:f32=0;
+        if lane<8 {
+            pid=ids[tok*8+lane];
+            w=weights[tok*8+lane];
+        }
+        same:=cu_match_any_sync(cast,trunc(u32)pid);
+        ranks[tok*32+lane]=cu_popc(same&((cast(u32)1<<cast(u32)lane)-1));
+        local_mask:=cu_ballot_sync(pid!=-1);
+        active_cnt:=cast(int)cu_popc(local_mask);
+        mask:=local_mask;
+        acc:f32=0;
+        for step:0..<active_cnt {
+            k:=cast(int)cu_ffs(mask)-1;
+            row:=cu_shfl_sync_s32(pid,k);
+            wk:=cu_shfl_sync_f32(w,k);
+            if row>=0 {
+                acc+=wk*f32(row+1);
+            }
+            mask=mask&sub_wrap(mask,1);
+        }
+        if lane==0 {
+            out[tok]=acc;
+        }
+    }
+}
+#test "warp_moe_k matches single-lane CPU fallback" {
+    ids:[256]s32;weights:[256]f32;ranks:[256]s32;out:[8]f32;
+    for i:0..<256 {ids[i]=-1;weights[i]=0;ranks[i]=-1;}
+    ids[0]=3;weights[0]=0.5f32;
+    warp_moe_k(0,ids[..],weights[..],ranks[..],out[..]);
+    #assert ranks[0]==0 && out[0]==2.0f32 && out[1]==0.0f32;
+}
+'''
+        r=self.run_cuda(src,'--release');self.assertEqual(r.returncode,0,r.stderr)
+        out=r.stdout
+        self.assertIn('__match_any_sync(0xffffffffu, v)',out)
+        self.assertIn('__ballot_sync(0xffffffffu, pred ? 1 : 0)',out)
+        self.assertIn('__shfl_sync(0xffffffffu, v, (int)(src_lane & 31), 32)',out)
+        self.assertIn('__ffs((int)x)',out)
+        self.assertIn('__popc(x)',out)
+        self.assertNotIn('coax_p_cu_',out)
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'wm.coax';p.write_text(src)
+            self.assertEqual(subprocess.run([str(COMPILER),'test',str(p)],capture_output=True,text=True).returncode,0)
+        bad_cases=[
+            # warp-sync primitives outside warp/group kernel
+            '#load "'+MMA+'";\nk :: (item:int,out:[]u32) #export_c #effects(all) {out[item]=cu_match_any_sync(cast(u32)item);}',
+            '#load "'+MMA+'";\nk :: (item:int,out:[]u32) #export_c #effects(all) {out[item]=cu_ballot_sync(item==0);}',
+            '#load "'+MMA+'";\nk :: (item:int,out:[]f32) #export_c #effects(all) {out[item]=cu_shfl_sync_f32(1.0f32,0);}',
+            # cu_match_any_sync inside divergent branch
+            '#load "'+MMA+'";\nk :: (item:int,out:[]u32) #export_c #effects(all) {for thread:0..<64 {if thread<16 {out[thread]=cu_match_any_sync(1);}}}',
+            # cu_match_any_sync result is non-uniform, so branching on it makes inner warp-sync divergent
+            '#load "'+MMA+'";\nk :: (item:int,out:[]u32) #export_c #effects(all) {for thread:0..<64 {m:=cu_match_any_sync(cast(u32)thread);if m==1 {out[thread]=cu_ballot_sync(true);}}}',
+            # cu_shfl_sync with non-uniform src_lane produces a non-uniform result
+            '#load "'+MMA+'";\nk :: (item:int,out:[]u32) #export_c #effects(all) {for thread:0..<64 {s:=cu_shfl_sync_s32(1,thread%32);if s==0 {out[thread]=cu_ballot_sync(true);}}}',
+        ]
+        for bad in bad_cases:
+            rb=self.run_cuda(bad)
+            self.assertNotEqual(rb.returncode,0,bad)
+            self.assertIn('error[E0700]',rb.stderr)
+            self.assertIn('a warp primitive outside a warp or 32-multiple thread loop, or inside a divergent branch is outside the CUDA compute subset',rb.stderr)
 
 if __name__=='__main__':unittest.main()

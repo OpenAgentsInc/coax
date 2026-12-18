@@ -2807,8 +2807,16 @@ kernel's shared arrays fit in 32 KiB; anything else is E0700/E0702 with its
 own reason. A launch with the wrong group size traps (CUDA) or fails with
 `PM_CHECK` (Metal), never computes. The Apple matrix primitives
 (`coax/lib/compute/apple.coax`) are Metal-only, group-kernel-only, and keep
-the CPU meaning written next to them. On the CPU a thread loop is an
-ordinary loop, so the C build is the oracle the device must match bit for bit.
+the CPU meaning written next to them. Warp-synchronous CUDA/Metal compute
+primitives (`cu_mma_bf16_16x8x16`, `cu_shfl_xor_{f32,s32}`,
+`cu_shfl_sync_{f32,s32}`, `cu_match_any_sync`, `cu_ballot_sync`) require a
+warp or 32-multiple group kernel and warp-uniform control flow (`CU_warp_sync`):
+`cu_match_any_sync` produces a non-uniform per-lane mask, `cu_ballot_sync`
+produces a warp-uniform mask even from a per-lane predicate, `cu_shfl_sync_*`
+preserves uniformity of `src_lane` independently of `v`, and scalar bit
+primitives (`cu_ffs`, `cu_popc`) preserve operand uniformity. On the CPU a
+thread loop is an ordinary loop, so the C build is the oracle the device must
+match bit for bit.
 
 Check: `coax/lib/compiler/compute.coax` (`coax test`, zero-survivor
 `coax mutate`), `coax/tests/cuda.py`, `coax/tests/metal_compute.py`,

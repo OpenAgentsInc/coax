@@ -1007,6 +1007,12 @@ COAX_DEV int32_t coax_cu_dp4a(uint32_t a, uint32_t b, int32_t acc) {
 }
 COAX_DEV float coax_cu_shfl_xor_f32(float v, uint32_t mask) { return __shfl_xor_sync(0xffffffffu, v, (int)mask, 32); }
 COAX_DEV int32_t coax_cu_shfl_xor_s32(int32_t v, uint32_t mask) { return __shfl_xor_sync(0xffffffffu, v, (int)mask, 32); }
+COAX_DEV float coax_cu_shfl_sync_f32(float v, int64_t src_lane) { return __shfl_sync(0xffffffffu, v, (int)(src_lane & 31), 32); }
+COAX_DEV int32_t coax_cu_shfl_sync_s32(int32_t v, int64_t src_lane) { return __shfl_sync(0xffffffffu, v, (int)(src_lane & 31), 32); }
+COAX_DEV uint32_t coax_cu_match_any_sync(uint32_t v) { return __match_any_sync(0xffffffffu, v); }
+COAX_DEV uint32_t coax_cu_ballot_sync(bool pred) { return __ballot_sync(0xffffffffu, pred ? 1 : 0); }
+COAX_DEV int32_t coax_cu_ffs(uint32_t x) { return __ffs((int)x); }
+COAX_DEV int32_t coax_cu_popc(uint32_t x) { return __popc(x); }
 COAX_DEV float coax_cu_f16_to_f32(uint32_t h) {
   float out; uint16_t u = (uint16_t)h;
   asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(u));
@@ -1106,11 +1112,17 @@ struct WarpInfo {
 };
 WarpInfo g_warp;
 static bool is_mma_primitive(const ProcDecl *p) { return p && str_eq(p->name, "cu_mma_bf16_16x8x16"); }
+static bool is_shfl_primitive(const ProcDecl *p) {
+  return p && (str_eq(p->name, "cu_shfl_xor_f32") || str_eq(p->name, "cu_shfl_xor_s32") ||
+               str_eq(p->name, "cu_shfl_sync_f32") || str_eq(p->name, "cu_shfl_sync_s32") ||
+               str_eq(p->name, "cu_match_any_sync") || str_eq(p->name, "cu_ballot_sync"));
+}
 static bool is_cu_ldg_primitive(const ProcDecl *p) {
   return p && (str_eq(p->name, "cu_ldg_u32x4") || str_eq(p->name, "cu_ldg_cs_u32x4") || str_eq(p->name, "cu_ldg_last_u32x4"));
 }
 static bool is_cu_primitive(const ProcDecl *p) {
-  return p && (is_mma_primitive(p) || str_eq(p->name, "cu_dp4a") || str_eq(p->name, "cu_shfl_xor_f32") || str_eq(p->name, "cu_shfl_xor_s32") ||
+  return p && (is_mma_primitive(p) || is_shfl_primitive(p) || str_eq(p->name, "cu_dp4a") ||
+               str_eq(p->name, "cu_ffs") || str_eq(p->name, "cu_popc") ||
                str_eq(p->name, "cu_f16_to_f32") || str_eq(p->name, "cu_f16_pair_to_f32") || is_cu_ldg_primitive(p));
 }
 static bool is_vec4_load_primitive(const ProcDecl *p) {
@@ -2169,6 +2181,7 @@ struct Emitter {
         if (x->proc && !is_device_primitive(x->proc)) return false;
         if (x->proc && is_device_primitive(x->proc) && !str_eq(x->proc->name, "cu_dp4a") && !str_eq(x->proc->name, "am_dot_s8x4") &&
             !str_eq(x->proc->name, "am_dot_s8x4_u4_pair") && !str_eq(x->proc->name, "am_dot_s8x4_i4_pair") && !str_eq(x->proc->name, "cu_f16_to_f32") &&
+            !str_eq(x->proc->name, "cu_ffs") && !str_eq(x->proc->name, "cu_popc") &&
             !str_eq(x->proc->name, "am_f16") && !str_eq(x->proc->name, "am_to_f16") && !str_eq(x->proc->name, "am_iq4_lut")) return false;
       }
       if (x->kind == ExprKind::index && x->lhs && x->lhs->kind == ExprKind::ident && is_current_shared_name(x->lhs->text))
@@ -2904,6 +2917,35 @@ struct Emitter {
             return ordered({{e->args[0], false}, {e->args[1], false}}, [&](const std::vector<std::string> &t) {
               if (opts.metal_compute) return "simd_shuffle_xor(" + t[0] + ", (ushort)(" + t[1] + "))";
               return std::string(is_f ? "coax_cu_shfl_xor_f32(" : "coax_cu_shfl_xor_s32(") + t[0] + ", " + t[1] + ")";
+            });
+          }
+          if ((str_eq(e->proc->name, "cu_shfl_sync_f32") || str_eq(e->proc->name, "cu_shfl_sync_s32")) && e->args.count == 2) {
+            bool is_f = str_eq(e->proc->name, "cu_shfl_sync_f32");
+            return ordered({{e->args[0], false}, {e->args[1], false}}, [&](const std::vector<std::string> &t) {
+              if (opts.metal_compute) return "simd_shuffle(" + t[0] + ", (ushort)((" + t[1] + ") & 31))";
+              return std::string(is_f ? "coax_cu_shfl_sync_f32(" : "coax_cu_shfl_sync_s32(") + t[0] + ", " + t[1] + ")";
+            });
+          }
+          if (str_eq(e->proc->name, "cu_match_any_sync") && e->args.count == 1) {
+            return ordered({{e->args[0], false}}, [&](const std::vector<std::string> &t) {
+              return "coax_cu_match_any_sync(" + t[0] + ")";
+            });
+          }
+          if (str_eq(e->proc->name, "cu_ballot_sync") && e->args.count == 1) {
+            return ordered({{e->args[0], false}}, [&](const std::vector<std::string> &t) {
+              if (opts.metal_compute) return "((uint32_t)(simd_vote::vote_t)simd_ballot(" + t[0] + "))";
+              return "coax_cu_ballot_sync(" + t[0] + ")";
+            });
+          }
+          if (str_eq(e->proc->name, "cu_ffs") && e->args.count == 1) {
+            return ordered({{e->args[0], false}}, [&](const std::vector<std::string> &t) {
+              return "coax_cu_ffs(" + t[0] + ")";
+            });
+          }
+          if (str_eq(e->proc->name, "cu_popc") && e->args.count == 1) {
+            return ordered({{e->args[0], false}}, [&](const std::vector<std::string> &t) {
+              if (opts.metal_compute) return "((int32_t)popcount((uint32_t)(" + t[0] + ")))";
+              return "coax_cu_popc(" + t[0] + ")";
             });
           }
           if (str_eq(e->proc->name, "cu_f16_to_f32") && e->args.count == 1) {
@@ -4578,7 +4620,7 @@ struct Emitter {
       if (!e) return false;
       if (e->kind == ExprKind::call) {
         if (g_warp.mma_calls.count(e) || g_warp.apple_calls.count(e) || am_tg_prim_size(e->proc) > 0) return true;
-        if (e->proc && (str_eq(e->proc->name, "cu_shfl_xor_f32") || str_eq(e->proc->name, "cu_shfl_xor_s32") ||
+        if (e->proc && (is_shfl_primitive(e->proc) ||
                         str_eq(e->proc->name, "am_simd_xor_f32") || str_eq(e->proc->name, "am_simd_xor_s32") ||
                         str_eq(e->proc->name, "am_simd_sum") || str_eq(e->proc->name, "am_simd_max") || is_mma_primitive(e->proc))) return true;
         if (e->proc && !is_device_primitive(e->proc) && has_device_collective(e->proc->body, depth + 1)) return true;
@@ -13064,6 +13106,12 @@ COAX_DEV int32_t coax_am_dot_s8x4_i4_pair(uint32_t w8, uint32_t x_lo, uint32_t x
 }
 COAX_DEV int32_t coax_cu_dp4a(uint32_t a, uint32_t b, int32_t acc) {
   return coax_am_dot_s8x4(a, b, acc);
+}
+COAX_DEV int32_t coax_cu_ffs(uint32_t x) { return x == 0u ? 0 : (int32_t)(ctz(x) + 1u); }
+COAX_DEV uint32_t coax_cu_match_any_sync(uint32_t v) {
+  uint32_t m = 0u;
+  for (ushort l = 0; l < 32; ++l) { if (simd_shuffle(v, l) == v) m |= (1u << l); }
+  return m;
 }
 template <typename P1, typename P2>
 COAX_DEV void coax_cu_f16_pair_to_f32(uint32_t h2, P1 lo, P2 hi) {

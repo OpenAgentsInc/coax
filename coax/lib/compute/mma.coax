@@ -61,6 +61,23 @@ cu_dp4a :: (a:u32,b:u32,acc:s32)->s32 #effects(all) {
 
 cu_shfl_xor_f32 :: (v:f32,mask:u32)->f32 #effects(all) {_ = mask;return v;}
 cu_shfl_xor_s32 :: (v:s32,mask:u32)->s32 #effects(all) {_ = mask;return v;}
+cu_shfl_sync_f32 :: (v:f32,src_lane:int)->f32 #effects(all) {_ = src_lane;return v;}
+cu_shfl_sync_s32 :: (v:s32,src_lane:int)->s32 #effects(all) {_ = src_lane;return v;}
+cu_match_any_sync :: (v:u32)->u32 #effects(all) {_ = v;return 1;}
+cu_ballot_sync :: (pred:bool)->u32 #effects(all) {return ifx pred then cast(u32)1 else cast(u32)0;}
+
+cu_ffs :: (x:u32)->s32 #effects(all) {
+    for b:0..<32 {
+        if ((x>>cast(u32)b)&1)==1 {return cast(s32)(b+1);}
+    }
+    return 0;
+}
+
+cu_popc :: (x:u32)->s32 #effects(all) {
+    cnt:s32=0;
+    for b:0..<32 {cnt+=cast(s32)((x>>cast(u32)b)&1);}
+    return cnt;
+}
 
 cu_f16_to_f32 :: (h:u32)->f32 #effects(all) {
     sign:=(h&0x8000)<<16;
@@ -181,6 +198,28 @@ cu_test_fill :: (a:[]u32,b:[]u32) #effects(all) {
     mask:=cast(u32)(1<<m);
     #assert cu_shfl_xor_f32(f32(i)*0.25f32,mask)==f32(i)*0.25f32;
     #assert cu_shfl_xor_s32(cast(s32)(i*17),mask)==cast(s32)(i*17);
+}
+#forall "cu_shfl_sync, cu_match_any_sync and cu_ballot_sync CPU single-lane fallbacks" i:-8..<8, l:0..<32, pred:bool {
+    #assert cu_shfl_sync_f32(f32(i)*0.25f32,l)==f32(i)*0.25f32;
+    #assert cu_shfl_sync_s32(cast(s32)(i*17),l)==cast(s32)(i*17);
+    #assert cu_match_any_sync(cast(u32)(l*37+19))==1;
+    #assert cu_ballot_sync(pred)==(ifx pred then cast(u32)1 else cast(u32)0);
+}
+#forall "cu_ffs and cu_popc match exact 1-based LSB index and bit count across single and paired bits" b0:0..<32, b1:0..<32 {
+    m0:=cast(u32)1<<cast(u32)b0;
+    m1:=cast(u32)1<<cast(u32)b1;
+    lo:=ifx b0<b1 then b0 else b1;
+    #assert cu_ffs(m0)==cast(s32)(b0+1);
+    #assert cu_ffs(m0|m1)==cast(s32)(lo+1);
+    #assert cu_popc(m0)==1;
+    #assert cu_popc(m0|m1)==(ifx b0==b1 then cast(s32)1 else cast(s32)2);
+}
+#test "cu_ffs and cu_popc handle zero, all-ones and alternating bit masks" {
+    #assert cu_ffs(0)==0 && cu_popc(0)==0;
+    #assert cu_ffs(0xffffffff)==1 && cu_popc(0xffffffff)==32;
+    #assert cu_ffs(0x80000000)==32 && cu_popc(0x80000000)==1;
+    #assert cu_ffs(0xaaaaaaaa)==2 && cu_popc(0xaaaaaaaa)==16;
+    #assert cu_ffs(0x55555555)==1 && cu_popc(0x55555555)==16;
 }
 #test "cu_f16_to_f32 and cu_f16_pair_to_f32 decode IEEE-754 binary16 bit-exactly" {
     #assert f32_bits(cu_f16_to_f32(0x0000))==0x00000000 && f32_bits(cu_f16_to_f32(0x8000))==0x80000000;
