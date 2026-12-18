@@ -1,13 +1,9 @@
 # The Coax Programming Language
 
-*A draft book, begun October 2026.*
+*A draft book, begun October 2026 (updated December 2026).*
 
 This is a book about Coax, the language OpenAgents uses for code that has
-to be fast and has to be right: the Metaverse Engine and the world it runs, the
-iPhone app's home screen and Grid, and the money rules in its bitcoin
-wallet. Coax descends from Jonathan Blow's Jai. It compiles to plain C you
-can read, it checks arithmetic and array bounds while you develop, and it
-lets you write checks that the compiler runs for you.
+to be fast and has to be right: **[Psionic](https://github.com/OpenAgentsInc/psionic)** (our custom ML inference, training, and GPU tensor framework across Apple Silicon Metal 4, NVIDIA CUDA, CPU, and WebGPU, written directly in Coax with zero Python or PyTorch), BEP-52 model distribution, and `#authority`-verified protocol, P2P, Nostr, and post-quantum cryptography modules *(earlier 3D world/Verse surfaces referenced in some historical examples have been retired, and Bitcoin Core / wallet tracks are postponed)*. Coax descends from Jonathan Blow's Jai. It compiles to plain C11 and native GPU shaders you can read, checks arithmetic and array bounds in debug and release, and runs compile-time and mutation-tested checks directly in the toolchain.
 
 The [Introduction](introduction.md) explains why Coax exists. If you'd
 rather start typing, go straight to [Chapter 1](ch01-getting-started.md).

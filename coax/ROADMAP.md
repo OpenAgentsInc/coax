@@ -16,10 +16,9 @@ parity with [Genesis World](../docs/research/genesis/genesis.md) needs from the
 language, and numbers every phase with a single integer;
 [section 34](#34-earlier-phase-labels) maps the earlier labels.
 
-The goal is a systems language in which OpenAgents and the OpenAgents Metaverse can express
-their computation, data, protocols, tools and build policy in Coax. Runtime
+The goal is a systems and GPU-compute language in which **[Psionic](https://github.com/OpenAgentsInc/psionic)** (OpenAgents' custom ML inference, training, and quantized Metal 4 / CUDA tensor framework) and OpenAgents' protocol, cryptography, and tooling stacks express their computation, data, wire codecs, and build policy directly in Coax *(earlier 3D world/Verse surfaces referenced in historical sections below have been retired, and Bitcoin Core / wallet tracks are postponed)*. Runtime
 costs, ownership and generated behavior must remain visible. Native adapters
-continue to own platform effects, storage, graphics resources and foreign SDKs.
+continue to own platform effects, storage, graphics/GPU driver handles and foreign SDKs.
 Checks should produce inspectable evidence for humans and agents without
 pretending that a successful build grants authority or proves arbitrary code.
 

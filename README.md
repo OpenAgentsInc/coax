@@ -1,8 +1,8 @@
 # Coax
 
-The **Coax** programming language, self-hosted compiler (`coax0`), standard library, generic Web/WebGPU runtime, and the Coax Book.
+The **Coax** programming language, self-hosted compiler (`coax0`), standard library, GPU compute intrinsics, generic Web/WebGPU runtime, and the Coax Book.
 
-Coax is a statically typed systems, GPU, and verified-protocol language with built-in compile-time checks (`#test`, `#forall`), `#authority` mutation-tested policy modules, explicit `#effects(...)`, deterministic math/spatial types, and native C11 / Metal / CUDA / WGSL / WebAssembly code generation.
+Coax is a statically typed ML, GPU compute, and verified-systems language built for agent-authored performance code. OpenAgents wrote its custom ML inference and training framework, **[Psionic](https://github.com/OpenAgentsInc/psionic)**, directly in Coax (zero Python, zero PyTorch — compiling quantized tensor kernels to Apple Silicon Metal 4 `MPPTensorOpsMatMul2d`, NVIDIA CUDA PTX/MMA, CPU C11, SPIR-V, and WebGPU WGSL from one checked language), alongside `#authority` mutation-tested protocol, P2P, BEP-52 model-swarm, Nostr, and post-quantum cryptography libraries. Built-in compile-time checks (`#test`, `#forall`), `#authority` zero-survivor mutation gates, transitive `#effects(...)`, recoverable `#transaction` blocks, and deterministic math/spatial types ship in the compiler itself with zero external proof or solver dependencies.
 
 ## Quick Start
 

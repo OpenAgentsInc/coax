@@ -1,75 +1,38 @@
 # Start here
 
-This is the one page you read before you build a Coax Native Web page (formerly Coaxial) or a realm in
-Coax. Everything else is lookup: `coax vocab NAME` for a name, `coax explain
-CODE` for a diagnostic, [LIBRARIES.md](LIBRARIES.md) for shared code, and the
-[book](book/README.md) and [spec](spec.md) when you need the whole story.
+This is the one page to read before writing Coax — whether you are working on GPU/ML compute kernels (such as **[Psionic](https://github.com/OpenAgentsInc/psionic)** and `coax/lib/compute/`), `#authority`-verified protocol and cryptography modules (`coax/lib/`), the compiler itself (`coax/lib/compiler/`), or a Coax Native Web page (`coax/web/`). Everything else is lookup: `./coax/bin/coax vocab NAME` for a name, `./coax/bin/coax explain CODE` for a diagnostic, [LIBRARIES.md](LIBRARIES.md) for shared code, and the [book](../books/coax/README.md) and [spec](spec.md) when you need the whole story.
 
 ## The workflow
 
-1. **Make a worktree from `main`.** Never edit the main checkout.
+1. **Make a worktree from `origin/main`.** Never edit the main checkout.
 
    ```sh
-   cd /Users/christopherdavid/work/openagents && git fetch origin
-   git worktree add ../oa-TOPIC origin/main && cd ../oa-TOPIC
+   git fetch origin main
+   git worktree add ../coax-TOPIC origin/main && cd ../coax-TOPIC
    ```
 
-2. **Get the compiler.** `coax/build.sh` installs the published build for
-   your tree in seconds. If it says the build is "missing", see pitfall 2.
-3. **Write the checks first.** `#test` and `#forall` blocks go next to the
-   code they check. A file that decides money, admission or policy is
-   `#authority;`.
-4. **Build and test on a remote host,** not the Mac. Run every heavy command
-   from the worktree root through `coax/remote/remote.sh run --`:
+2. **Get the compiler.** `./build.sh` (or `coax/build.sh`) installs the published checked build for your tree in seconds from `~/.cache/coax-release` or GitHub Releases, or bootstraps from C11/C++20 seeds when compiler inputs changed.
+3. **Write the checks first.** `#test` and `#forall` blocks go next to the code they check. Any module that decides custody, admission, cryptographic, or protocol policy is marked `#authority;`.
+4. **Test and compile for your target.** Run fast targeted checks locally (checks compile natively to C11 in milliseconds via `native-checks`):
 
    ```sh
-   coax/remote/remote.sh run -- coax/bin/coax test metaverse/web/everglade.coax --only "the bar"
-   coax/remote/remote.sh run -- coax/web/wasm.sh ...      # a page or realm module
-   coax/remote/remote.sh status                           # hosts and free slots
+   ./coax/bin/coax test coax/lib/compute/apple.coax --library
+   ./coax/bin/coax test coax/lib/compute/mma.coax --library
+   ./coax/bin/coax metal-compute FILE.coax --release    # Apple Silicon Metal / Metal 4 compute
+   ./coax/bin/coax cuda FILE.coax --release             # NVIDIA CUDA compute (PTX / NVRTC)
    ```
 
-   A small tool file (`coax/bin/coax test coax/web/vocab.coax`) is fine on
-   the Mac. See [remote builds](../docs/metaverse/remote-builds.md).
-5. **Get the built pages, then serve.** `coax/remote/pages.sh origin/main`
-   puts main's built pages (every module and render package) into your
-   worktree in about 10 seconds; a fresh worktree has none, and a page without
-   them never draws a frame. Then rebuild only the module you changed with
-   `wasm.sh`. Don't run a full `metaverse/web/build.sh` for this.
-   `coax/web/serve.sh metaverse/web --listen 127.0.0.1:9123`
-   serves the site with hot reload. Pick a port above 9000 that no one else
-   uses.
-6. **Test the page the way a player uses it.** Drive it (next section), and
-   take screenshots in headless Chrome:
-   `coax/web/tool.sh shot URL OUT.png [WxH] [WAIT_MS] [--eval JS] [--keep]`.
-   Pass `--keep` on every shot of a build after the first: the page stays
-   loaded in the checkout's resident browser, and a shot takes about a second
-   ([fast shots](../docs/metaverse/fast-shots.md)). Never open a visible
-   browser; set `BROWSER=/usr/bin/true` for anything that might.
-7. **Mutate what decides.** `coax/remote/remote.sh run -- coax/bin/coax
-   mutate FILE` on every `#authority` file you changed, with zero survivors.
-8. **Push.** Run the tests for the units you touched and
-   `coax/web/tool.sh tools-check`, then `git fetch origin && git rebase
-   origin/main` and `git push origin HEAD:main`. Remove the worktree.
+5. **Mutate what decides.** Run `./coax/bin/coax mutate FILE --changed origin/main` on every `#authority` file you changed, with zero surviving mutants (mark true equivalents `// mutant: equivalent` with a checkable reason).
+6. **Verify Web/Wasm pages headlessly (when touching `coax/web/`).** Build Wasm modules with `coax/web/wasm.sh`, serve locally with `coax/web/serve.sh`, and inspect or capture screenshots in headless Chrome via `coax/web/tool.sh shot URL OUT.png [WxH] [WAIT_MS] [--eval JS] [--keep]` (pass `--keep` after the first shot; never open a visible browser).
+7. **Push.** Run the tests for the units you touched and `coax/web/tool.sh tools-check`, then `git fetch origin main && git rebase origin/main` and `git push origin HEAD:main`. Remove the worktree.
 
 New tools are Coax too ([tools-in-coax.md](tools-in-coax.md)): write
 `coax/web/NAME.coax` with `#test` checks and run it with
 `coax/web/tool.sh NAME`.
 
-## A realm's reference for agents
+## Browser host & WebGPU page driver (`coax/web/`)
 
-Each realm with a row in the authority table has a generated reference,
-`metaverse/web/realms/PAGE/llms.txt`, served at `/worlds/PAGE/llms.txt`:
-its wire version and pins, content tables, the shapes its contexts own, who
-decides each kind of state, its limits, the driver's operations and the
-diagnostic codes. Read it before you write against a realm; it describes the
-build it is served beside, not `main`.
-
-It is generated, never edited. When you change a pin, a limit it lists, a
-content table, a registry row or a diagnostic code, run
-`coax/web/tool.sh agent-reference --write` and commit the files. The pre-push
-check runs `--check` and refuses a stale one. To add a realm, add its
-`ar_realm` entry in `coax/web/agent-reference.coax` and its row in
-`metaverse/engine/editor/authority.coax`.
+*(Historical note: standalone 3D world/Verse realms have been retired; the generic DOM/WebGPU driver below remains available for `coax/web/` browser apps and tools.)*
 
 ## Drive a page or realm
 

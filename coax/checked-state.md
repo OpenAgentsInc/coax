@@ -1,8 +1,10 @@
 # Checked state changes
 
 Coax 0.52 adds typed handles, enforced procedure effects, recoverable in-memory
-transactions and published-surface compatibility. Everglade uses them for
-references that survive a tick, shared page/room rules and character checkpoints.
+transactions and published-surface compatibility — used across model/session/resource
+registries (such as **[Psionic](https://github.com/OpenAgentsInc/psionic)** serving state),
+`#authority` policy/custody modules (`coax/lib/nostr/sov/`), and deterministic host boundaries
+*(earlier 3D world/Everglade consumers referenced below are retired historical provenance)*.
 These mechanisms do not establish general memory safety: view regions, a checked
 native boundary and concurrency remain separate work.
 

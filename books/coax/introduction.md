@@ -8,83 +8,90 @@ needs the compiler, so if you'd rather start typing, skip to
 
 ## What Coax is for
 
-OpenAgents builds a 3D world called the OpenAgents Metaverse, and the engine that runs
-it carries the same name. On an iPhone, a frame of the Metaverse goes like this:
-Swift owns the window and the Metal layer, a display link fires every
-frame, and Swift calls into the engine through a C interface. The engine
-updates the scene, builds draw data, and hands it back to a thin Metal
-layer that talks to the GPU. Three frames can be in flight at once, so
-the engine has a few milliseconds to do its work before it falls behind.
+OpenAgents built its custom machine-learning inference and training framework,
+**[Psionic](https://github.com/OpenAgentsInc/psionic)**, directly in Coax — with
+zero Python and zero PyTorch. During a single token decode or training step on
+Apple Silicon or an NVIDIA Confidential H100 GPU, host code dispatches quantized
+matrix-multiply, attention, and state-space kernels compiled from checked Coax
+directly into Metal 4 (`MPPTensorOpsMatMul2d` cooperative tensor ops) or CUDA
+PTX/MMA, while CPU C11 code compiled from the *same* language manages KV-cache
+pages, tokenizer tables, HTTP/Nostr transports, and BEP-52 model swarm pieces.
 
-That's the kind of code Coax is for. It needs to be fast, which means
-you control exactly how data is laid out and nothing allocates behind
-your back. It needs to be quick to change, because a game is tuned by
-editing, rebuilding and looking, hundreds of times a day. And it needs to
-be right in ways that are easy to get wrong: arithmetic that doesn't
-silently overflow, arrays that aren't read past their end, simulations
-that replay the same way every time.
+That's the kind of code Coax is for. It needs to be fast, which means you
+control exact memory layout, nothing allocates behind your back, and the same
+checked subset lowers to C11, Metal, CUDA, SPIR-V, WGSL, and WebAssembly. It
+needs to be quick for humans and coding agents to iterate on, with sub-second
+checks and zero header/preprocessor tax. And it needs to be right in ways that
+C++ and Python make easy to get wrong: arithmetic that doesn't silently
+overflow, slices that can't read past their end in debug or release, explicit
+transitive `#effects(...)`, and `#authority` policy modules where every mutant
+must be killed by a check.
 
-This isn't hypothetical. The OpenAgents iPhone app already runs Coax.
-The files are in [`metaverse/`](https://github.com/OpenAgentsInc/openagents/tree/main/metaverse/) at the root of the
-repository:
+This isn't hypothetical. Across [`OpenAgentsInc/psionic`](https://github.com/OpenAgentsInc/psionic)
+and `coax/lib/` in this repository, Coax runs in production today:
 
-- `home.coax` owns home configuration and HUD admission through generated
-  protobuf codecs. The current home shows an overview of the Grid with Start;
-  the earlier flat-storage graph remains in the module.
-- `grid.coax`, `player.coax` and `camera.coax` run the Grid: walking,
-  running and jumping, bumping into robots, and the camera that circles
-  above the spawn and swoops down when you press Start.
-- `cast.coax` poses your character and the robots from packed animation
-  data.
-- `light.coax` holds shader math that compiles to both C and Metal.
-- `haunt.coax`, `haunt-buffer.coax`, `haunt-light.coax` and `hud.coax` run
-  the local Haunted House, its editor/documents, GPU span admission, shader
-  math and reusable hotbar layout.
-- `wallet.coax` decides the rules for the bitcoin wallet: whether a
-  quote may be paid, how a payment's state moves, what the keypad holds.
+- `coax/lib/compute/apple.coax` and `coax/lib/compute/mma.coax` provide typed
+  Apple Metal 4 (`int8_t × int4b_format` / `uint4b_format` / `bf16` TensorOps)
+  and NVIDIA CUDA (`cu_mma_bf16_16x8x16`, `cu_dp4a`, warp shuffles) compute
+  primitives with CPU reference checks that Psionic's LLM, MoE, and voice
+  kernels build on.
+- `coax/lib/bittorrent/` implements BEP-52 v2 Merkle piece verification and
+  swarm transport for model weight distribution.
+- `coax/lib/crypto/`, `coax/lib/p2p/`, and `coax/lib/nostr/` implement constant-time
+  hashes, AEADs, post-quantum KEMs (`ML-KEM`, `HQC`) and Sphinx mixnet cells,
+  plus sovereign `#authority` custody, lifecycle, and quota policy gates
+  (`coax/lib/nostr/sov/`).
+- `coax/lib/compiler/` implements `coax0`'s own lexer, parser, type checker,
+  borrow-origin kernel, and effect-contract solver in Coax itself.
 
-Here's a small piece of `camera.coax`, the procedure that works out how
-far through its swoop the camera is:
+*(Historical note: a few chapters and examples in this book still draw small
+pedagogical snippets from OpenAgents' earlier 3D world/Verse prototypes, which
+have since been retired, or from postponed Bitcoin wallet exercises; the
+language rules they teach apply identically to Psionic and systems code.)*
+
+Here's a small piece of Coax compute-schedule math — a procedure that works out
+normalized progress `[0, 1]` across a warmup window:
 
 ```jai
-// How far through the dolly `now` is, 0 to 1.
-progress :: (d: Dolly, now: f64) -> f32 {
-  if !(d.length > 0) { return 1; }
-  return clamp01(f32((now - d.start) / f64(d.length)));
+// How far through the schedule `step` is, clamped to 0..1.
+progress :: (w: Window, step: f64) -> f32 {
+  if !(w.length > 0) { return 1; }
+  return clamp01(f32((step - w.start) / f64(w.length)));
 }
 ```
 
-You can probably read most of it already. `progress` takes a `Dolly`
-struct and a time, and returns a 32-bit float. The conversions between
+You can probably read most of it already. `progress` takes a `Window`
+struct and a step position, and returns a 32-bit float. The conversions between
 `f64` and `f32` are written out, because Coax never converts between
-number types on its own. The Swift app calls code like this every frame
-through a C function that `coax0` generates.
+number types on its own. Native C, C++, or Swift hosts call exported Coax
+procedures like this directly through a C header that `coax0` generates.
 
-The wallet shows a different side of the language. It starts like this:
+Policy modules show the verification side of the language:
 
 ```jai
 #import "Basic";
 #authority;
 
-// All the bitcoin there will ever be, in satoshis.
-MAX_SAT :: 2_100_000_000_000_000;
+// Hard per-session compute credit ceiling in micro-USD ($10,000.00).
+MAX_BUDGET_MICROS :: 10_000_000_000;
 
-// The SDK counts satoshis; payment.v1 counts millisatoshis.
-metaverse_wallet_sat_to_msat :: (sat: int) -> int #export_c {
-  if sat < 0 || sat > MAX_SAT { return -1; }
-  return sat * 1000;
+// Convert whole cents to micro-USD; refuse negative or out-of-range inputs.
+budget_cents_to_micros :: (cents: int) -> int #export_c #effects(computes) {
+  if cents < 0 || cents > MAX_BUDGET_MICROS / 10_000 { return -1; }
+  return cents * 10_000;
 }
 ```
 
 The `#authority` line tells the compiler that this file makes decisions
-that matter, so every procedure in it must be exercised by a check, and
-the checks run on every build. We'll write checks of our own in
-Chapter 2 and cover them fully in [Chapter 11](ch11-writing-checks.md).
+that matter, so every procedure in it must be exercised by a check, checks
+run on every build, and `coax mutate` verifies that changing any operator,
+boundary, or constant causes a check to fail. We'll write checks of our own in
+Chapter 2 and cover them fully in [Chapter 11](ch11-writing-checks.md) and
+[Chapter 22](ch22-agents.md).
 
-Coax is meant to grow beyond the engine. OpenAgents' web, mobile,
-desktop and cloud code share one public protocol, and Coax types are
-designed to carry that protocol's field numbers and limits
-([Chapter 18](ch18-protocol.md)). Most of that is still design work.
+Beyond GPU compute and policy kernels, OpenAgents' cloud, desktop, and CLI
+runtimes share wire schemas, and Coax generates bounded borrowed protobuf
+codecs directly from descriptors ([Chapter 18](ch18-protocol.md)).
 
 ## How Coax compares
 

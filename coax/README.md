@@ -3,12 +3,11 @@
 <!-- coax-release:current:start -->
 Current compiler: **coax0 0.53.0**. Status inventory schema: **1**.
 <!-- coax-release:current:end -->
-Everything Coax lives in this folder, at the root of the openagents repo.
-Building a Coax Native Web page or a realm? Read [start-here.md](start-here.md) first.
+The `coax/` tree holds the self-hosted compiler (`coax0`), GPU/CPU compute intrinsics (`lib/compute/`), verified standard libraries (`lib/`), and browser/tool runners (`web/`). Coax powers **[Psionic](https://github.com/OpenAgentsInc/psionic)** (OpenAgents' custom ML inference, training, and quantized Metal 4 / CUDA tensor framework written directly in Coax without Python or PyTorch) alongside `#authority`-checked systems, protocol, and cryptography modules. New to working in Coax? Read [start-here.md](start-here.md) first.
 
 | Path | What |
 | --- | --- |
-| [`start-here.md`](start-here.md) | The one page to read before building a Coax Native Web page or realm: workflow, drive commands, costliest pitfalls |
+| [`start-here.md`](start-here.md) | The one page to read first: compiler setup, check-first `#authority` & GPU compute workflow, tool runner, and common pitfalls |
 | [`spec.md`](spec.md) | The language specification and implementation plan |
 | [`ROADMAP.md`](ROADMAP.md) | What to build next, dependencies, real consumers and completion gates for the full language |
 | [`STATUS.md`](STATUS.md), [`RELEASE.md`](RELEASE.md) | Generated current status and the single-source release/drift workflow |

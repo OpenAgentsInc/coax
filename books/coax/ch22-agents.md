@@ -1,9 +1,10 @@
 # 22. Built for agents
 
 Most of the code in the OpenAgents repositories is written by coding
-agents and reviewed by people. That includes most of the Coax in
-`metaverse/`: the camera from Chapter 20, the wallet's payment rules, the
-compiler's own lexer, parser and type checker. An agent's working loop is simple. It
+agents and reviewed by people. That includes **[Psionic](https://github.com/OpenAgentsInc/psionic)**
+(our custom ML inference, training, and Metal 4 / CUDA GPU tensor framework),
+sovereign `#authority` policy and cryptography modules (`coax/lib/nostr/sov/`,
+`coax/lib/crypto/`), and `coax0`'s own lexer, parser and type checker. An agent's working loop is simple. It
 edits a file, runs a tool, reads what the tool printed, and decides what
 to do next. Whatever the compiler prints is, in effect, the agent's whole
 view of whether the code is right.

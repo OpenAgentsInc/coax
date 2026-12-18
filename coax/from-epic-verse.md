@@ -1,9 +1,6 @@
 # What Coax takes from Epic's Verse (proposal)
 
-Written 2026-11-05. The roadmap remains a proposal. Coax 0.52 implements the
-initial handle, effect, transaction and compatibility slices used by Everglade;
-[`checked-state.md`](checked-state.md) records their accepted syntax and limits.
-Other syntax here remains proposed.
+Written 2026-11-05. **2026-12 Status Note:** OpenAgents' own 3D world / Verse surfaces have been retired and Bitcoin Core / wallet tracks are postponed; **[Psionic](https://github.com/OpenAgentsInc/psionic)** (our custom ML inference, training, and Metal 4 / CUDA GPU tensor framework written directly in Coax) and `#authority` systems/protocol libraries are Coax's primary production workloads. This historical note is retained solely to record the design provenance of the Coax 0.52 checked-state slice (`Handle(T)`, `#effects`, `#transaction`, and `coax compat`), whose normative specification lives in [`checked-state.md`](checked-state.md). Other syntax below remains proposed.
 
 "Verse" in this doc means **Epic's Verse language** for Unreal Engine 6 and
 UEFN, not our Verse world. Sources: the

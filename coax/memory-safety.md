@@ -1,31 +1,24 @@
 # Memory safety in Coax (proposal)
 
-Written 2026-11-05. The general guarantee remains a proposal, and the
+Written 2026-11-05 (updated 2026-12-18). The general guarantee remains a proposal, and the
 spec's current rule still holds: "Do not promise general memory safety"
 ([spec.md](spec.md) §3). This doc says why we should change that rule, which
 approach to take, what the guarantee would cover, and what stays trusted.
 
-The mechanisms borrowed from Epic's Verse language are specified in
-[from-epic-verse.md](from-epic-verse.md), along with the issue roadmap.
-The host-buffer question is decided below (2026-11-05): each host buffer
+The checked-state primitives shipped in Coax 0.52 (`Handle(T)`, `#effects`, `#transaction`, `coax compat`) are documented in [checked-state.md](checked-state.md) (with historical design comparison notes in [from-epic-verse.md](from-epic-verse.md)).
+The host-buffer question is decided below (2026-11-05): each host or GPU/DLPack buffer
 gets a region tied to one lease, starting with scoped `#lease` blocks.
 Enforcement is still proposed.
 
 ## Why
 
-- **Agents write almost all Coax.** Coax is the implementation target for
-  every OpenAgents surface: Metaverse realms, the OpenAgents Metaverse Engine, the Metaverse OS
-  session, the CLI, Psionic. Agents write most of it. A memory bug an agent
-  writes is a bug nobody reviewed line by line.
+- **Agents write almost all Coax.** Coax is the implementation language for
+  **[Psionic](https://github.com/OpenAgentsInc/psionic)** (our custom ML inference, training, and Metal 4 / CUDA GPU tensor framework), BEP-52 model distribution, cryptographic & P2P transports, sovereign `#authority` policy modules, and the compiler itself. *(Earlier 3D world/Verse surfaces have been retired and Bitcoin Core / wallet tracks are postponed.)* Agents write most of it; a memory bug an agent writes is a bug nobody reviewed line by line.
 - **Finding bugs got cheap.** On 2026-11-04 OpenAI reported about 1,000
   validated Linux local privilege escalations from an automated pipeline.
   Most were memory-safety bugs. Attackers can buy the same capability, and
   memory bugs are what it finds first.
-- **The isolation plan depends on it.** The
-  [Metaverse OS isolation proposal](../docs/os/2026-11-05-verse-os-isolation.md)
-  puts the identity and wallet in a Coax signer and proposes Coax virtio
-  device models. Both parse attacker-controlled bytes. "Small and checked"
-  has to include "no memory corruption" for that plan to hold.
+- **Confidential inference & signers depend on it.** Psionic confidential serving hosts, BEP-52 swarm parsers, and sovereign custody signers parse untrusted network and tensor container bytes. "Small and checked" has to include "no memory corruption" for those boundaries to hold.
 - **Checks need it.** `#forall`, `#authority` and the mutation gate check
   logic. A program that can corrupt its own memory can break that logic
   without any checked line being wrong.
