@@ -133,6 +133,46 @@ reduction path; it is not a defect in the shipped compiler. Python is needed
 only for this optional verification tool. The [verification note](https://github.com/OpenAgentsInc/openagents/blob/main/coax/verification-differential.md)
 records the exact subset, results and untested behavior.
 
+## Splitting untrusted heuristics from `#authority` gatekeepers (and Reference-Twin codecs)
+
+Compression, routing, scheduling, bin-packing and quantization search mix two
+different jobs: *finding a fast or compact plan* and *emitting valid output*.
+When an author puts `#authority;` on the whole subsystem, `coax mutate` mutates
+heuristic scoring weights, cost-table constants, lazy-match margins and
+chain-walk budgets. Because changing a heuristic weight by `1` still produces a
+valid (merely slightly larger or slower) stream, dozens of mutants survive.
+Authors then face a bad choice: write brittle weight-pinning tests that freeze
+tuning constants, or drop `#authority;` from the module altogether.
+
+Draw the `#authority;` boundary between the heuristic proposer and a narrow
+token gatekeeper paired with a compact **Reference-Twin** decoder
+(`coax/lib/encoding/lz_planner.coax` and `coax/lib/encoding/lz_gatekeeper.coax`):
+
+| Unit | Role and annotations | Verification obligation |
+| --- | --- | --- |
+| Heuristic proposer (`lz_planner.coax`) | Ordinary `.coax` unit with `#effects(reads, writes, traps)`; owns hash chains, lookahead and `LzWeights` scoring knobs; never writes to `out` directly | Round-trip parity `#test` and sabotaged-weight `#forall`; free to tune weights without breaking mutation gates |
+| `#authority;` gatekeeper (`lz_gatekeeper.coax`) | `#authority;` with minimal `#effects(...)` on every procedure (`lz_valid_match`, `lz_emit_literal`, `lz_emit_match`, `lz_finish`) | `0` surviving mutants (`233/233` killed under `./coax/bin/coax mutate coax/lib/encoding/lz_gatekeeper.coax --root-only --library`) |
+| `#authority;` Reference-Twin (`lz_decode_ref`) | Minimal ~35-line RFC-style decoder living alongside the gatekeeper | Bounded `#forall` round-trip, adversarial-hint fallback, short-buffer (`LZ_ERR_CAPACITY`) and malformed-prefix (`LZ_ERR_CORRUPT`) checks |
+
+Every proposed backreference `(dist, length)` enters the output buffer
+exclusively through `lz_emit_match`. Before writing the two-byte match token,
+`lz_valid_match` verifies `1 <= dist <= LZ_MAX_DIST`, `dist <= pos`,
+`LZ_MIN_MATCH <= length <= LZ_MAX_MATCH`, `length <= src.count - pos`, and
+byte-for-byte equality `src[pos + k] == src[pos - dist + k]` across all `k` in
+`0..<length`. When a hint fails any check, `lz_emit_match` falls back safely to
+`lz_emit_literal`, advancing `pos` by one verified source byte.
+
+That split turns a heuristic failure from a correctness bug into a bounded
+performance regression: even an inverted weight table or a corrupted match
+finder that proposes out-of-window distances on every step can only hurt
+compression ratio, never emit an undecodable or wrong stream. Meanwhile, the
+gatekeeper and reference twin have crisp, invariant-driven branches with no
+arbitrary tuning constants, so `coax mutate` reaches zero survivors cleanly —
+exposing real edge cases such as dirty caller output buffers (`0xa5` prefill)
+and exact two-byte match capacity limits instead of noisy weight mutants.
+[Chapter 24](ch24-a-complete-boundary.md) walks through a runnable version of
+this codec boundary.
+
 ## Policy observations are not authenticated effects
 
 The Nostr FI candidate library is a concrete example. Coax checks the exact

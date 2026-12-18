@@ -1,0 +1,203 @@
+// Heuristic LZ77 match planner (intentionally outside `#authority;`).
+//
+// Scoring constants, chain-walk budgets, and lazy-match margins are performance
+// heuristics: changing a weight alters compression ratio or speed without
+// making the stream wrong. Placing `#authority;` here would force brittle
+// weight-pinning tests to kill benign heuristic mutants. Instead, this planner
+// emits every byte exclusively through `lz_gatekeeper.coax`, so even a corrupted
+// weight table or broken match finder produces only valid streams.
+#load "lz_gatekeeper.coax";
+
+LZ_HASH_BUCKETS :: 256;
+LZ_WINDOW_MASK :: 255;
+
+LzWeights :: struct {
+  literal_cost: int = 9;
+  match_base_cost: int = 18;
+  dist_penalty: int = 1;
+  lazy_margin: int = 2;
+  max_chain: int = 16;
+}
+
+LzProposal :: struct {
+  dist: int;
+  length: int;
+  score: int;
+}
+
+lz_hash3 :: (src: [] const u8, pos: int) -> int #effects(reads, traps) {
+  h := (cast(int) src[pos] * 33 + cast(int) src[pos + 1] * 17 + cast(int) src[pos + 2]) & 255;
+  return h;
+}
+
+lz_match_len :: (src: [] const u8, cand: int, pos: int) -> int #effects(reads, traps) {
+  limit := src.count - pos;
+  if limit > LZ_MAX_MATCH { limit = LZ_MAX_MATCH; }
+  n := 0;
+  while n < limit && src[cand + n] == src[pos + n] {
+    n += 1;
+  }
+  return n;
+}
+
+lz_score_candidate :: (dist: int, length: int, weights: LzWeights) -> int #effects(traps) {
+  return length * weights.literal_cost - weights.match_base_cost - (dist / 64) * weights.dist_penalty;
+}
+
+lz_best_match :: (src: [] const u8, pos: int, head: [] const int, prev: [] const int, weights: LzWeights) -> LzProposal #effects(reads, traps) {
+  best := LzProposal.{};
+  if pos < 1 || pos + LZ_MIN_MATCH > src.count || weights.max_chain <= 0 {
+    return best;
+  }
+  cand := head[lz_hash3(src, pos)];
+  steps := 0;
+  while cand >= 0 && pos - cand <= LZ_MAX_DIST && steps < weights.max_chain {
+    dist := pos - cand;
+    length := lz_match_len(src, cand, pos);
+    if length >= LZ_MIN_MATCH {
+      score := lz_score_candidate(dist, length, weights);
+      if score > best.score {
+        best = LzProposal.{dist = dist, length = length, score = score};
+      }
+    }
+    next := prev[cand & LZ_WINDOW_MASK];
+    if next >= cand { break; }
+    cand = next;
+    steps += 1;
+  }
+  return best;
+}
+
+lz_record_pos :: (src: [] const u8, pos: int, head: [] int, prev: [] int) #effects(reads, writes, traps) {
+  if pos + LZ_MIN_MATCH <= src.count {
+    h := lz_hash3(src, pos);
+    prev[pos & LZ_WINDOW_MASK] = head[h];
+    head[h] = pos;
+  }
+}
+
+lz_compress :: (src: [] const u8, weights: LzWeights, out: [] u8) -> LzResult #effects(reads, writes, traps) {
+  head: [LZ_HASH_BUCKETS] int;
+  prev: [LZ_HASH_BUCKETS] int;
+  for i: 0..<LZ_HASH_BUCKETS {
+    head[i] = -1;
+    prev[i] = -1;
+  }
+  w: [1] LzWriter;
+  while !w[0].failed && w[0].pos + LZ_MIN_MATCH <= src.count {
+    pos := w[0].pos;
+    best := lz_best_match(src, pos, head[..], prev[..], weights);
+    if best.length >= LZ_MIN_MATCH && pos + 1 + LZ_MIN_MATCH <= src.count {
+      lz_record_pos(src, pos, head[..], prev[..]);
+      lazy := lz_best_match(src, pos + 1, head[..], prev[..], weights);
+      if lazy.length >= LZ_MIN_MATCH && lazy.score > best.score + weights.lazy_margin {
+        _ = lz_emit_literal(w[..], src, out);
+      } else {
+        _ = lz_emit_match(w[..], src, out, best.dist, best.length);
+        for k: 1..<w[0].pos - pos {
+          lz_record_pos(src, pos + k, head[..], prev[..]);
+        }
+      }
+    } else if best.length >= LZ_MIN_MATCH {
+      lz_record_pos(src, pos, head[..], prev[..]);
+      _ = lz_emit_match(w[..], src, out, best.dist, best.length);
+      for k: 1..<w[0].pos - pos {
+        lz_record_pos(src, pos + k, head[..], prev[..]);
+      }
+    } else {
+      lz_record_pos(src, pos, head[..], prev[..]);
+      _ = lz_emit_literal(w[..], src, out);
+    }
+  }
+  return lz_finish(w[..], src, out);
+}
+
+#test "default heuristic planner compresses repetitive input, exercises lazy lookahead, and handles edge sizes" {
+  phrase := "gatekeeper verifies every match; planner only proposes hints. ";
+  src: [248] u8;
+  for i: 0..<4 {
+    for j: 0..<phrase.count {
+      src[i * phrase.count + j] = phrase[j];
+    }
+  }
+  out: [300] u8;
+  back: [248] u8;
+  enc := lz_compress(src[..], LzWeights.{}, out[..]);
+  #assert enc.error == LZ_OK && enc.written < src.count;
+  dec := lz_decode_ref(out[0..<enc.written], back[..]);
+  #assert dec.error == LZ_OK && dec.written == src.count;
+  for i: 0..<src.count { #assert back[i] == src[i]; }
+
+  // Short output buffer refuses cleanly with LZ_ERR_CAPACITY.
+  #assert lz_compress(src[..], LzWeights.{}, out[0..<4]).error == LZ_ERR_CAPACITY;
+
+  // Empty, 1-byte, and 2-byte inputs flush cleanly through lz_finish.
+  for n: 0..<3 {
+    tiny_enc := lz_compress(src[0..<n], LzWeights.{}, out[..]);
+    #assert tiny_enc.error == LZ_OK;
+    tiny_dec := lz_decode_ref(out[0..<tiny_enc.written], back[0..<n]);
+    #assert tiny_dec.error == LZ_OK && tiny_dec.written == n;
+    for i: 0..<n { #assert back[i] == src[i]; }
+  }
+
+  // Lazy lookahead: at second "abcdefgh", pos ('a') has a 4-byte match ("abcd")
+  // while pos + 1 ('b') has a 7-byte match ("bcdefgh") that beats lazy_margin.
+  lazy_text := "abcd_bcdefgh_abcdefgh";
+  lazy_src: [21] u8;
+  for i: 0..<21 { lazy_src[i] = lazy_text[i]; }
+  lazy_enc := lz_compress(lazy_src[..], LzWeights.{}, out[..]);
+  greedy_enc := lz_compress(lazy_src[..], LzWeights.{lazy_margin = 1000}, out[..]);
+  #assert lazy_enc.error == LZ_OK && greedy_enc.error == LZ_OK;
+  #assert lazy_enc.written <= greedy_enc.written;
+  lazy_dec := lz_decode_ref(out[0..<greedy_enc.written], back[..]);
+  #assert lazy_dec.error == LZ_OK && lazy_dec.written == 21;
+  for i: 0..<21 { #assert back[i] == lazy_src[i]; }
+}
+
+#forall "sabotaged heuristic weight tables still emit 100% valid decodable streams" lit_c: -2..<3, base_c: -2..<3, lazy_m: -2..<3, chain: 0..<3 {
+  text := "abcabcabcdefabcabcabcdefxxxxxxabcabc";
+  raw: [36] u8;
+  for i: 0..<36 { raw[i] = text[i]; }
+  weights := LzWeights.{
+    literal_cost = lit_c * 15,
+    match_base_cost = base_c * 20,
+    dist_penalty = lit_c - base_c,
+    lazy_margin = lazy_m * 10,
+    max_chain = chain * 4,
+  };
+  out: [80] u8;
+  back: [36] u8;
+  enc := lz_compress(raw[..], weights, out[..]);
+  #assert enc.error == LZ_OK;
+  dec := lz_decode_ref(out[0..<enc.written], back[..]);
+  #assert dec.error == LZ_OK && dec.written == 36;
+  for i: 0..<36 { #assert back[i] == raw[i]; }
+}
+
+#test "corrupted planner proposing bogus distances and lengths still decodes cleanly via gatekeeper" {
+  text := "frame_header:42;frame_header:42;tail";
+  src: [36] u8;
+  for i: 0..<36 { src[i] = text[i]; }
+  out: [80] u8;
+  back: [36] u8;
+  w: [1] LzWriter;
+  step := 0;
+  while !w[0].failed && w[0].pos < src.count {
+    // Alternate wild out-of-window, mismatching, too-short, and valid proposals.
+    if step % 4 == 0 {
+      _ = lz_emit_match(w[..], src[..], out[..], 999, 50);
+    } else if step % 4 == 1 {
+      _ = lz_emit_match(w[..], src[..], out[..], 1, 8);
+    } else if step % 4 == 2 {
+      _ = lz_emit_match(w[..], src[..], out[..], 0, 2);
+    } else {
+      _ = lz_emit_match(w[..], src[..], out[..], 16, 16);
+    }
+    step += 1;
+  }
+  enc := lz_finish(w[..], src[..], out[..]);
+  #assert enc.error == LZ_OK;
+  dec := lz_decode_ref(out[0..<enc.written], back[..]);
+  #assert dec.error == LZ_OK && dec.written == 36;
+  for i: 0..<36 { #assert back[i] == src[i]; }
+}

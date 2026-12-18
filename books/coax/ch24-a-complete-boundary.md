@@ -154,6 +154,96 @@ Everything is built in a fresh temporary directory and removed when the
 script exits. The shared book check command also runs this example;
 `PROTOC` and `BOOK_SANITIZE` can be supplied there too.
 
+## Worked codec boundary: untrusted planner, `#authority` gatekeeper and reference twin
+
+The same source-unit split solves the heuristic-mutation problem introduced in
+[Chapter 23](ch23-verification-boundaries.md). In `coax/lib/encoding/`, LZ77
+compression is divided across two files:
+
+1. **Unmarked heuristic proposer (`coax/lib/encoding/lz_planner.coax`):** holds
+   the 256-bucket hash chain, lazy-match lookahead, and tunable `LzWeights`
+   (`literal_cost`, `match_base_cost`, `dist_penalty`, `lazy_margin`,
+   `max_chain`). Every procedure declares `#effects(reads, writes, traps)` (or
+   `#effects(reads, traps)` / `#effects(traps)`), and none touches the output
+   slice directly.
+2. **Narrow `#authority;` gatekeeper (`coax/lib/encoding/lz_gatekeeper.coax`):**
+   owns `LzWriter`, `lz_valid_match`, `lz_emit_literal`, `lz_emit_match`, and
+   `lz_finish`. `lz_emit_match` checks window bounds and exact byte equality
+   against `src` before emitting a match token, falling back to
+   `lz_emit_literal` whenever a hint is out of range or mismatches `src`.
+3. **Compact `#authority;` Reference-Twin (`lz_decode_ref`):** a ~35-line
+   RFC-style token decoder in `lz_gatekeeper.coax` that defines wire validity
+   (`LZ_OK`, `LZ_ERR_CORRUPT`, `LZ_ERR_CAPACITY`) for `#forall` round-trip and
+   malformed-prefix properties.
+
+[The runnable boundary example](examples/ch24_lz_gatekeeper.coax) exercises all
+three pieces together — default compression, inverted heuristic weights paired
+with lying `(dist, length)` proposals, and malformed wire prefixes:
+
+<!-- checked-source: examples/ch24_lz_gatekeeper.coax -->
+```jai
+main :: () {
+  msg := "frame:ok;route:alpha;frame:ok;route:alpha;frame:ok;route:alpha!!";
+  src: [64] u8;
+  for i: 0..<64 { src[i] = msg[i]; }
+  wire: [96] u8;
+  back: [64] u8;
+
+  // 1. Default heuristic planner emits tokens exclusively through lz_gatekeeper.
+  enc := lz_compress(src[..], LzWeights.{}, wire[..]);
+  dec := lz_decode_ref(wire[0..<enc.written], back[..]);
+  same := dec.error == LZ_OK && dec.written == 64;
+  for i: 0..<64 { if back[i] != src[i] { same = false; } }
+  print("compressed: % -> % bytes; decoded %\n", src.count, enc.written, same);
+
+  // 2. Deliberately sabotaged weights and lying match hints still decode cleanly.
+  bad_weights := LzWeights.{literal_cost = -20, match_base_cost = -50, dist_penalty = -5, lazy_margin = -10, max_chain = 2};
+  sab_enc := lz_compress(src[..], bad_weights, wire[..]);
+  sab_dec := lz_decode_ref(wire[0..<sab_enc.written], back[..]);
+  sab_ok := sab_dec.error == LZ_OK && sab_dec.written == 64;
+  for i: 0..<64 { if back[i] != src[i] { sab_ok = false; } }
+
+  w: [1] LzWriter;
+  while !w[0].failed && w[0].pos < src.count {
+    // Propose out-of-window and mismatching backreferences on every step.
+    _ = lz_emit_match(w[..], src[..], wire[..], 999, 50);
+    if w[0].pos < src.count { _ = lz_emit_match(w[..], src[..], wire[..], 1, 8); }
+  }
+  lie_enc := lz_finish(w[..], src[..], wire[..]);
+  lie_dec := lz_decode_ref(wire[0..<lie_enc.written], back[..]);
+  lie_ok := lie_dec.error == LZ_OK && lie_dec.written == 64;
+  for i: 0..<64 { if back[i] != src[i] { lie_ok = false; } }
+  print("sabotaged weights and hints decoded: %\n", sab_ok && lie_ok);
+
+  // 3. Malformed wire bytes are classified explicitly by the reference twin.
+  trunc_lit := [2] u8.[2, 'A'];
+  zero_dist := [4] u8.[0, 'A', 128, 0];
+  refused := lz_decode_ref(trunc_lit[..], back[..]).error == LZ_ERR_CORRUPT &&
+             lz_decode_ref(zero_dist[..], back[..]).error == LZ_ERR_CORRUPT;
+  print("malformed streams refused: %\n", refused);
+}
+```
+
+<!-- checked-source: examples/ch24_lz_gatekeeper.out -->
+```text
+compressed: 64 -> 27 bytes; decoded true
+sabotaged weights and hints decoded: true
+malformed streams refused: true
+```
+
+Run the gatekeeper checks, planner checks and zero-survivor mutation pass from
+the repository root:
+
+```shell
+./coax/bin/coax test coax/lib/encoding/lz_gatekeeper.coax --library
+./coax/bin/coax test coax/lib/encoding/lz_planner.coax --library
+./coax/bin/coax mutate coax/lib/encoding/lz_gatekeeper.coax --root-only --library --jobs 4
+```
+
+`--root-only` mutates only the entry `#authority;` gatekeeper and reference
+twin (`233/233` mutants killed, `0` survived), leaving `LzWeights` free to
+evolve without brittle constant-pinning assertions.
+
 ## Continue into a real fallible request
 
 The protobuf exercise remains a small independently checkable boundary. The

@@ -1,0 +1,60 @@
+// Worked heuristic / #authority gatekeeper + reference-twin codec boundary.
+#load "../../../coax/lib/encoding/lz_planner.coax";
+#import "Basic";
+
+#test "book boundary checks normal compression, sabotaged hints, and malformed wire" {
+  msg := "frame:ok;route:alpha;frame:ok;route:alpha;frame:ok;route:alpha!!";
+  src: [64] u8;
+  for i: 0..<64 { src[i] = msg[i]; }
+  wire: [96] u8;
+  back: [64] u8;
+
+  enc := lz_compress(src[..], LzWeights.{}, wire[..]);
+  #assert enc.error == LZ_OK && enc.written < 64;
+  dec := lz_decode_ref(wire[0..<enc.written], back[..]);
+  #assert dec.error == LZ_OK && dec.written == 64;
+  for i: 0..<64 { #assert back[i] == src[i]; }
+}
+
+// book:begin lz_gatekeeper
+main :: () {
+  msg := "frame:ok;route:alpha;frame:ok;route:alpha;frame:ok;route:alpha!!";
+  src: [64] u8;
+  for i: 0..<64 { src[i] = msg[i]; }
+  wire: [96] u8;
+  back: [64] u8;
+
+  // 1. Default heuristic planner emits tokens exclusively through lz_gatekeeper.
+  enc := lz_compress(src[..], LzWeights.{}, wire[..]);
+  dec := lz_decode_ref(wire[0..<enc.written], back[..]);
+  same := dec.error == LZ_OK && dec.written == 64;
+  for i: 0..<64 { if back[i] != src[i] { same = false; } }
+  print("compressed: % -> % bytes; decoded %\n", src.count, enc.written, same);
+
+  // 2. Deliberately sabotaged weights and lying match hints still decode cleanly.
+  bad_weights := LzWeights.{literal_cost = -20, match_base_cost = -50, dist_penalty = -5, lazy_margin = -10, max_chain = 2};
+  sab_enc := lz_compress(src[..], bad_weights, wire[..]);
+  sab_dec := lz_decode_ref(wire[0..<sab_enc.written], back[..]);
+  sab_ok := sab_dec.error == LZ_OK && sab_dec.written == 64;
+  for i: 0..<64 { if back[i] != src[i] { sab_ok = false; } }
+
+  w: [1] LzWriter;
+  while !w[0].failed && w[0].pos < src.count {
+    // Propose out-of-window and mismatching backreferences on every step.
+    _ = lz_emit_match(w[..], src[..], wire[..], 999, 50);
+    if w[0].pos < src.count { _ = lz_emit_match(w[..], src[..], wire[..], 1, 8); }
+  }
+  lie_enc := lz_finish(w[..], src[..], wire[..]);
+  lie_dec := lz_decode_ref(wire[0..<lie_enc.written], back[..]);
+  lie_ok := lie_dec.error == LZ_OK && lie_dec.written == 64;
+  for i: 0..<64 { if back[i] != src[i] { lie_ok = false; } }
+  print("sabotaged weights and hints decoded: %\n", sab_ok && lie_ok);
+
+  // 3. Malformed wire bytes are classified explicitly by the reference twin.
+  trunc_lit := [2] u8.[2, 'A'];
+  zero_dist := [4] u8.[0, 'A', 128, 0];
+  refused := lz_decode_ref(trunc_lit[..], back[..]).error == LZ_ERR_CORRUPT &&
+             lz_decode_ref(zero_dist[..], back[..]).error == LZ_ERR_CORRUPT;
+  print("malformed streams refused: %\n", refused);
+}
+// book:end lz_gatekeeper

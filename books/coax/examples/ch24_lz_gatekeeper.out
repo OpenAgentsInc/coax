@@ -1,0 +1,3 @@
+compressed: 64 -> 27 bytes; decoded true
+sabotaged weights and hints decoded: true
+malformed streams refused: true

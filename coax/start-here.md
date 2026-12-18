@@ -30,6 +30,16 @@ New tools are Coax too ([tools-in-coax.md](tools-in-coax.md)): write
 `coax/web/NAME.coax` with `#test` checks and run it with
 `coax/web/tool.sh NAME`.
 
+## Simple Reference -> `#authority` Gatekeeper -> Fast Heuristic Implementation
+
+When building codecs, schedulers, routers, or search-heavy algorithms, never put tunable heuristic weights inside `#authority;` where `coax mutate` will force brittle weight-pinning tests. Follow this 5-step loop (exemplar: `coax/lib/encoding/lz_gatekeeper.coax` + `coax/lib/encoding/lz_planner.coax`, [Chapter 22](../books/coax/ch22-agents.md) & [Chapter 23](../books/coax/ch23-verification-boundaries.md)):
+
+1. **Settle the contract and rule out vacuous implementations.** Ask what a trivial implementation (e.g., always returning `err` / `none`, or never taking the fast path) could do to satisfy weak checks, and include non-vacuous positive and boundary assertions.
+2. **Write the compact `#authority;` gatekeeper and Reference-Twin with `#forall` checks first.** Place invariant-checked emitters (`lz_emit_literal`, `lz_emit_match`, `lz_finish`) and a minimal RFC-style reference decoder (`lz_decode_ref`) in a narrow `#authority;` unit with `#effects(...)` on every procedure, falling back safely when an untrusted hint is invalid.
+3. **Mutate the `#authority;` unit to `0` survivors.** Run `./coax/bin/coax mutate FILE --root-only --library --jobs 4` until zero mutants survive.
+4. **Optimize heuristics and layout outside `#authority;` behind the gatekeeper.** Keep scoring tables, beam/chain limits, and lazy-match margins in an ordinary `.coax` unit that emits output strictly through the gatekeeper, plus `#forall` checks proving even sabotaged weights produce valid decodable output.
+5. **Plant a deliberate bug and confirm `#test` / `#forall` fails.** Inject a real defect, observe the failing assertion or counterexample, and revert it before committing.
+
 ## Browser host & WebGPU page driver (`coax/web/`)
 
 *(Historical note: standalone 3D world/Verse realms have been retired; the generic DOM/WebGPU driver below remains available for `coax/web/` browser apps and tools.)*

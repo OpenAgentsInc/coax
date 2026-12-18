@@ -77,5 +77,10 @@ declare exactly what it changes.
   ([chapter 29](ch29-units-and-frames.md)) and R16 recorded inventories
   ([chapter 33](ch33-replay-and-snapshots.md)).
 - R11 effect summaries, for rule modules.
+- For codecs, planners and schedulers that separate untrusted heuristic knobs
+  from verified state transitions in `coax0` today (before R20 rule modules),
+  see the `#authority` gatekeeper and Reference-Twin split in
+  [chapter 23](ch23-verification-boundaries.md) and the runnable LZ77 boundary
+  in [chapter 24](ch24-a-complete-boundary.md).
 - Used by the OpenAgents Metaverse Engine
   [chapter 48](https://github.com/OpenAgentsInc/openagents/blob/main/books/metaverse-engine/ch048-one-world-at-three-fidelities.md).

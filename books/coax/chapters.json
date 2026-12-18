@@ -437,7 +437,10 @@
       "status": "implemented",
       "profile": "coax0, native C",
       "depends_on": [],
-      "source": [],
+      "source": [
+        "coax/lib/encoding/lz_gatekeeper.coax",
+        "coax/lib/encoding/lz_planner.coax"
+      ],
       "qualified_targets": [
         "cpu"
       ],
@@ -451,6 +454,10 @@
       "profile": "Native C protobuf boundary plus actual System One/Lab consumer checks; whole-desktop/device readiness separate",
       "depends_on": [],
       "source": [
+        "books/coax/examples/ch24_lz_gatekeeper.coax",
+        "books/coax/examples/ch24_lz_gatekeeper.out",
+        "coax/lib/encoding/lz_gatekeeper.coax",
+        "coax/lib/encoding/lz_planner.coax",
         "coax/lib/systemone/outcomes.coax",
         "coax/tests/systemone-outcomes.coax"
       ],

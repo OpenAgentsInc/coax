@@ -636,6 +636,43 @@ The test runner checks that compiling it fails with `error[E0406]`. A
 change that makes a diagnostic disappear, or turns it into a different
 one, breaks the suite.
 
+## The five-step reference, gatekeeper and heuristic loop
+
+When an agent builds a codec, scheduler, allocator, router or kernel that mixes
+strict validity invariants with search or scoring heuristics, putting
+`#authority;` on one monolithic file makes `coax mutate` flag every heuristic
+weight. Use this five-step loop instead (`coax/lib/encoding/lz_gatekeeper.coax`
+and `coax/lib/encoding/lz_planner.coax`):
+
+1. **Settle the contract and ask how a lazy implementation could pass vacuously.**
+   Before writing code, ask what a trivial implementation — always returning an
+   error, always returning `none`, or emitting only uncompressed literals —
+   would satisfy if the checks only asserted "if `ok`, output decodes". Add
+   positive cases and exact capacity/error boundaries that rule out vacuous
+   passes.
+2. **Write the compact `#authority;` gatekeeper and Reference-Twin with `#forall` first.**
+   Put the token/certificate emitter (`lz_emit_literal`, `lz_emit_match`,
+   `lz_finish`) and a minimal RFC-style reference decoder (`lz_decode_ref`) in
+   a small `#authority;` unit with explicit `#effects(...)` bounds. Validate
+   every proposed step against source invariants before writing, falling back
+   safely on invalid hints, and state round-trip and malformed-prefix rules
+   with `#forall`.
+3. **Mutate the `#authority;` unit to zero survivors.**
+   Run `./coax/bin/coax mutate FILE --root-only --library` until `0` mutants
+   survive. Treat each survivor as a missing boundary check (for example,
+   pre-filling caller output buffers with `0xa5` to catch a deleted header
+   write, or checking exact two-byte capacity).
+4. **Optimize heuristics and layout outside `#authority;` behind the gatekeeper.**
+   Build hash chains, pricing tables, lazy lookahead and fast data layouts in
+   an ordinary `.coax` unit that emits output exclusively through the
+   gatekeeper. Check both normal round-trip compression and deliberately
+   sabotaged heuristic weights so tuning knobs stay unpinned while output
+   validity remains guaranteed.
+5. **Plant a deliberate bug and confirm `#test` or `#forall` fails.**
+   Introduce a concrete defect in the implementation (such as dropping the
+   final byte or emitting an unchecked offset), verify that `coax test` fails
+   with a counterexample, and revert the defect before committing.
+
 ## Writing Coax well, as an agent
 
 Here are the habits this chapter has been building, short enough to keep
