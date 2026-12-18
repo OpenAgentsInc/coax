@@ -58,7 +58,7 @@ trap obligations. The current native trap helper flushes/prints before aborting;
 those paths cannot be silently called nonblocking. No foreign-effect declarations
 or trusted resource exemptions are introduced by this pass.
 
-The report modes `--effects`, `--lowering`, `--declarations` and `--modules`
+The report modes `--effects`, `--trust`, `--lowering`, `--declarations` and `--modules`
 are mutually exclusive. `--proc` selects all concrete instances with that authored
 name; their instance keys and physical declarations distinguish them. Missing
 names and malformed/oversized graphs fail without publishing a partial JSON
@@ -102,3 +102,64 @@ separate from the conservative resource inventory above, whose v1 schema remains
 unchanged. Unknown source operations require every capability; foreign summaries
 remain trusted. [checked-state.md](checked-state.md#effects) specifies admission,
 capabilities, witnesses, transaction restrictions and the initial migration.
+
+## Trusted computing base & axiom manifest (`coax.trust.v1`)
+
+`coax deps FILE --trust [--proc NAME]` emits `coax.trust.v1`: a deterministic,
+sorted JSON manifest of the Trusted Computing Base (TCB) and opted-in assumptions
+transitively reachable from the selected concrete root procedure(s).
+
+```shell
+coax/bin/coax deps coax/lib/nostr/sov/custody.coax --library --trust
+coax/bin/coax deps coax/lib/nostr/sov/custody.coax --library --trust --proc sov_custody_admit
+```
+
+`--trust` reuses `EffectFacts` and `EF_trace` (`lib/compiler/effects.coax`) over
+the resolved concrete call graph, including concrete generic instances and
+`defer` cleanup bodies, while excluding uninstantiated generic templates,
+compile-time `#run` constants and unreachable `#foreign` declarations in loaded
+libraries. It is mutually exclusive with `--effects`, `--lowering`,
+`--declarations` and `--modules`; missing `--proc` targets and malformed or
+oversized graphs fail with a non-zero exit status and zero partial `stdout`.
+
+When `--proc NAME` is given, `roots` selects every concrete procedure (and
+concrete generic instance) matching `NAME`. Otherwise, `roots` selects `main`
+(when not `--library`) and entry-unit `#export_c` / `#bpf_sec` procedures,
+falling back to all concrete non-`#foreign`, non-check procedures in the entry
+unit for pure Coax libraries (or loaded exports/procedures for `#load`-only
+facade units).
+
+Each `coax.trust.v1` document contains:
+
+- `schema`: `"coax.trust.v1"`.
+- `compiler`: `{ "version": "coax0 ...", "sha256": "<64-hex>|null" }`, binding
+  the manifest to the exact `coax0` release and executable SHA-256.
+- `profile`: `{ "arithmetic": "checked" | "wrapping" }`.
+- `roots`: sorted concrete root descriptors (`name`, `instance_key`,
+  `declaration` `{unit, line, column}`, `generic_instance`, `export_c`,
+  `authority`, declared `effects`, `reachable_procedures`,
+  `reachable_recursion`).
+- `sources`: loaded physical units sorted by canonical `path`, with `sha256`,
+  `authority`, `module` owner (`null` when unowned) and `arithmetic` mode.
+- `foreign_assumptions`: sorted unique `#foreign` declarations transitively
+  reachable from `roots`, each recording `name`, `declaration`
+  `{unit, line, column}`, resolved Coax `signature`, declared `effects`, and
+  shortest breadth-first `witness_path` (`[root_name, ..., foreign_name]`).
+- `unsafe_blocks`: `[]` (reserved in schema v1 for reachable `#unsafe` blocks).
+- `arithmetic_exemptions`: reachable physical units operating under
+  `--arithmetic wrapping` (`unit`, `arithmetic`, sorted reachable `procedures`,
+  and suppressed conditional `overflow_sites` count; `[]` under `checked`).
+- `equivalent_mutants`: physical `// mutant: equivalent` line comments within the
+  authored `[loc..end]` span of reachable `#authority` procedures (ignoring
+  string literals and block comments), sorted by `(unit, line)` with `unit`,
+  `line`, `procedure`, trimmed `reason` and `has_reason` (`false` when the
+  exemption gives no explanation).
+- `summary`: `{ "root_count", "reachable_procedures", "authority_procedures",
+  "foreign_count", "unsafe_count", "wrapping_units",
+  "equivalent_mutant_count" }`.
+
+For pure `#authority` policy modules (such as `coax/lib/nostr/sov/custody.coax`),
+verifying `foreign_count == 0`, `unsafe_count == 0` and `wrapping_units == 0`
+confirms in a single deterministic check that the reachable closure links zero
+foreign C symbols and suppresses zero checked-arithmetic traps. Focused tests
+live in `coax/tests/trust.py`.

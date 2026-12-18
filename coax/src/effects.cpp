@@ -1,8 +1,10 @@
 // Resolved checked-tree observations and JSON transport. Effect classification,
 // reachability, cycle detection and witness selection belong to effects.coax.
 #include "coax.h"
+#include <cctype>
 #include <map>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
@@ -457,6 +459,251 @@ static bool effects_report(const Source *,const File *file,const EmitOptions &op
     out+="]}";
   }
   out+="]}\n";*text=std::move(out);return true;
+#endif
+}
+
+static bool trust_report(const Source *,const File *file,const EmitOptions &opts,const std::string &selected,const std::string &compiler_sha,std::string *text) {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)file;(void)opts;(void)selected;(void)compiler_sha;(void)text;
+  fprintf(stderr,"coax: trust manifest is unavailable in the bootstrap compiler\n");return false;
+#else
+  EffectFacts f{file};f.collect();const size_t n=f.procedures.size();
+  std::vector<coax_t_EF_Edge> edges;edges.reserve(f.edges.size());
+  for(const auto &e:f.edges)edges.push_back({e.from,e.to});
+  std::vector<coax_t_EF_Site> sites;sites.reserve(f.sites.size());
+  for(const auto &s:f.sites)sites.push_back({s.procedure,s.kind});
+  std::unordered_set<const ProcDecl *> check_procs;
+  check_procs.reserve((size_t)file->checks.count*2+8);
+  for(const auto *c:file->checks)if(c->proc)check_procs.insert(c->proc);
+
+  auto proc_unit=[&](const ProcDecl *p)->std::string{
+    const auto *u=source_unit_at(file->src,p->loc);return u?u->canonical:std::string();
+  };
+  auto proc_less=[&](size_t a,size_t b){
+    const auto *pa=f.procedures[a],*pb=f.procedures[b];
+    const std::string na=to_std(pa->name),nb=to_std(pb->name);
+    if(na!=nb)return na<nb;
+    const std::string ka=to_std(pa->key),kb=to_std(pb->key);
+    if(ka!=kb)return ka<kb;
+    const std::string ua=proc_unit(pa),ub=proc_unit(pb);
+    if(ua!=ub)return ua<ub;
+    const auto la=source_point(file->src,pa->loc).loc,lb=source_point(file->src,pb->loc).loc;
+    if(la.line!=lb.line)return la.line<lb.line;
+    if(la.col!=lb.col)return la.col<lb.col;
+    return a<b;
+  };
+  auto is_product_proc=[&](const ProcDecl *p){
+    return !p->foreign&&!p->check_unit&&!check_procs.count(p)&&!f.transaction_roots.count(p);
+  };
+
+  std::vector<size_t> roots;
+  if(!selected.empty()){
+    for(size_t i=0;i<n;i++)if(to_std(f.procedures[i]->name)==selected)roots.push_back(i);
+    if(roots.empty()){fprintf(stderr,"coax: trust procedure '%s' was not found\n",selected.c_str());return false;}
+  }else{
+    for(size_t i=0;i<n;i++){
+      const auto *p=f.procedures[i];if(!is_product_proc(p))continue;
+      if((!opts.library&&str_eq(p->name,"main"))||(p->root_source&&(p->export_c||p->bpf_sec.count!=0)))roots.push_back(i);
+    }
+    if(roots.empty())for(size_t i=0;i<n;i++)if(is_product_proc(f.procedures[i])&&f.procedures[i]->root_source)roots.push_back(i);
+    if(roots.empty())for(size_t i=0;i<n;i++){const auto *p=f.procedures[i];if(is_product_proc(p)&&(p->export_c||p->bpf_sec.count!=0))roots.push_back(i);}
+    if(roots.empty())for(size_t i=0;i<n;i++)if(is_product_proc(f.procedures[i]))roots.push_back(i);
+  }
+  std::sort(roots.begin(),roots.end(),proc_less);
+
+  std::vector<int64_t> parent(n),via(n),queue(n),degree(n),witness(9);
+  std::vector<uint8_t> reached(n,0);
+  struct RootSummary { size_t index; int64_t reached; bool recursive; };
+  std::vector<RootSummary> root_rows;root_rows.reserve(roots.size());
+  std::map<size_t,std::vector<std::string>> foreign_witness;
+
+  for(size_t root:roots){
+    auto r=EF_trace((int64_t)n,{edges.data(),(int64_t)edges.size()},{sites.data(),(int64_t)sites.size()},(int64_t)root,
+      {parent.data(),(int64_t)n},{via.data(),(int64_t)n},{queue.data(),(int64_t)n},{degree.data(),(int64_t)n},{witness.data(),9},opts.wrapping,f.aliases(parent,via,queue,degree,witness));
+    if(r.status){fprintf(stderr,"coax: trust manifest refused graph/capacity status %u\n",r.status);return false;}
+    root_rows.push_back({root,r.reached,r.recursive});
+    for(size_t node=0;node<n;node++){
+      if(parent[node]==-2)continue;
+      reached[node]=1;
+      if(!f.procedures[node]->foreign)continue;
+      std::vector<int64_t> chain;
+      for(int64_t at=(int64_t)node;at!=-1;at=parent.at((size_t)at))chain.push_back(at);
+      std::reverse(chain.begin(),chain.end());
+      std::vector<std::string> names;names.reserve(chain.size());
+      for(int64_t at:chain)names.push_back(to_std(f.procedures[(size_t)at]->name));
+      auto it=foreign_witness.find(node);
+      if(it==foreign_witness.end()||std::make_pair(names.size(),names)<std::make_pair(it->second.size(),it->second))
+        foreign_witness[node]=std::move(names);
+    }
+  }
+
+  auto declared_effects_json=[](const ProcDecl *p){
+    std::vector<std::string> names;
+    for(const auto &e:p->effect_names)names.push_back(to_std(e.name));
+    std::sort(names.begin(),names.end());
+    names.erase(std::unique(names.begin(),names.end()),names.end());
+    std::string out="[";
+    for(size_t i=0;i<names.size();i++)out+=(i?",":"")+json_string(names[i]);
+    return out+"]";
+  };
+  auto signature_text=[](const ProcDecl *p){
+    std::string sig="(";
+    for(int32_t k=0;k<p->params.count;k++){
+      if(k)sig+=", ";
+      sig+=to_std(p->params[k].name)+": "+type_name(p->params[k].type);
+    }
+    sig+=")";
+    if(p->ret&&p->ret!=&T_VOID)sig+=std::string(" -> ")+type_name(p->ret);
+    return sig;
+  };
+
+  std::vector<const SourceUnit *> sorted_units;sorted_units.reserve(file->src->units.size());
+  for(const auto &u:file->src->units)sorted_units.push_back(u.get());
+  std::sort(sorted_units.begin(),sorted_units.end(),[](const SourceUnit *a,const SourceUnit *b){return a->canonical<b->canonical;});
+
+  std::vector<size_t> foreign_nodes;foreign_nodes.reserve(foreign_witness.size());
+  for(const auto &[node,_]:foreign_witness)foreign_nodes.push_back(node);
+  std::sort(foreign_nodes.begin(),foreign_nodes.end(),proc_less);
+
+  struct WrappingUnit { std::set<std::string> procs; size_t overflow_sites = 0; };
+  std::map<std::string,WrappingUnit> wrapping_by_unit;
+  if(opts.wrapping){
+    for(size_t i=0;i<n;i++){
+      if(!reached[i]||f.procedures[i]->foreign)continue;
+      const auto *u=source_unit_at(file->src,f.procedures[i]->loc);
+      if(u)wrapping_by_unit[u->canonical].procs.insert(to_std(f.procedures[i]->name));
+    }
+    for(const auto &s:f.sites){
+      if(s.kind!=10||s.procedure<0||(size_t)s.procedure>=n||!reached[(size_t)s.procedure])continue;
+      const auto *u=source_unit_at(file->src,f.procedures[(size_t)s.procedure]->loc);
+      if(u)wrapping_by_unit[u->canonical].overflow_sites++;
+    }
+  }
+
+  struct EquivalentMutant { std::string unit; int32_t line=0; std::string procedure,reason; bool has_reason=false; };
+  std::vector<EquivalentMutant> eq_mutants;
+  std::set<std::tuple<std::string,int32_t,int32_t>> scanned_spans;
+  for(size_t i=0;i<n;i++){
+    if(!reached[i])continue;
+    const auto *p=f.procedures[i];
+    if(!p->authority||p->foreign||p->check_unit||check_procs.count(p)||f.transaction_roots.count(p))continue;
+    bool generated=false;
+    for(const GeneratedRegion &region:file->src->generated)if(p->loc.offset>=region.start&&p->loc.offset<region.end){generated=true;break;}
+    if(generated)continue;
+    const SourceUnit *u=source_unit_at(file->src,p->loc);
+    if(!u||p->end<=p->loc.offset||p->loc.offset<u->begin||p->end>u->end||(size_t)(p->end-u->begin)>u->text.size())continue;
+    const int32_t start=p->loc.offset-u->begin;
+    int32_t stop=p->end-u->begin;
+    size_t tail=(size_t)stop;
+    while(tail<u->text.size()&&(u->text[tail]==' '||u->text[tail]=='\t'))tail++;
+    if(tail+1<u->text.size()&&u->text[tail]=='/'&&u->text[tail+1]=='/'){
+      while(tail<u->text.size()&&u->text[tail]!='\n')tail++;
+      stop=(int32_t)tail;
+    }
+    if(!scanned_spans.emplace(u->canonical,start,stop).second)continue;
+    const std::string proc_name=to_std(p->origin?p->origin->name:p->name);
+    int32_t line=1;
+    for(int32_t k=0;k<start;k++)if(u->text[(size_t)k]=='\n')line++;
+    const std::string &t=u->text;
+    size_t at=(size_t)start,end=(size_t)stop;
+    int block=0;
+    while(at<end){
+      if(t[at]=='\n'){line++;at++;continue;}
+      if(block){
+        if(at+1<end&&t[at]=='/'&&t[at+1]=='*'){block++;at+=2;}
+        else if(at+1<end&&t[at]=='*'&&t[at+1]=='/'){block--;at+=2;}
+        else at++;
+        continue;
+      }
+      if(t[at]=='"'||t[at]=='\''){
+        const char quote=t[at++];
+        while(at<end){
+          if(t[at]=='\n'){line++;at++;break;}
+          if(t[at]=='\\'){at++;if(at<end){if(t[at]=='\n')line++;at++;}}
+          else if(t[at++]==quote)break;
+        }
+        continue;
+      }
+      if(at+1<end&&t[at]=='/'&&t[at+1]=='*'){block++;at+=2;continue;}
+      if(at+1<end&&t[at]=='/'&&t[at+1]=='/'){
+        size_t line_end=at;
+        while(line_end<t.size()&&t[line_end]!='\n')line_end++;
+        static constexpr const char MARKER[]="// mutant: equivalent";
+        constexpr size_t MARKER_LEN=sizeof(MARKER)-1;
+        if(line_end-at>=MARKER_LEN&&t.compare(at,MARKER_LEN,MARKER)==0){
+          const size_t after=at+MARKER_LEN;
+          if(after==line_end||t[after]==' '||t[after]=='\t'||t[after]=='\r'||t[after]==':'){
+            size_t r0=after;
+            if(r0<line_end&&t[r0]==':')r0++;
+            while(r0<line_end&&(t[r0]==' '||t[r0]=='\t'||t[r0]=='\r'))r0++;
+            size_t r1=line_end;
+            while(r1>r0&&(t[r1-1]==' '||t[r1-1]=='\t'||t[r1-1]=='\r'))r1--;
+            std::string reason=t.substr(r0,r1-r0);
+            bool has_alnum=false;
+            for(unsigned char ch:reason)if(std::isalnum(ch)){has_alnum=true;break;}
+            eq_mutants.push_back({u->canonical,line,proc_name,std::move(reason),has_alnum});
+          }
+        }
+        at=line_end<end?line_end:end;
+        continue;
+      }
+      at++;
+    }
+  }
+  std::sort(eq_mutants.begin(),eq_mutants.end(),[](const EquivalentMutant &a,const EquivalentMutant &b){
+    if(a.unit!=b.unit)return a.unit<b.unit;
+    if(a.line!=b.line)return a.line<b.line;
+    if(a.procedure!=b.procedure)return a.procedure<b.procedure;
+    return a.reason<b.reason;
+  });
+
+  size_t reachable_count=0,authority_count=0;
+  for(size_t i=0;i<n;i++){
+    if(!reached[i])continue;
+    reachable_count++;
+    if(f.procedures[i]->authority&&!f.procedures[i]->foreign)authority_count++;
+  }
+
+  std::string out="{\"schema\":\"coax.trust.v1\",\"compiler\":{\"version\":"+json_string(COAX_RELEASE_VERSION)+",\"sha256\":"+(compiler_sha.empty()?std::string("null"):json_string(compiler_sha))+"},\"profile\":{\"arithmetic\":"+json_string(opts.wrapping?"wrapping":"checked")+"},\"roots\":[";
+  bool comma=false;
+  for(const auto &row:root_rows){
+    const auto *p=f.procedures[row.index];
+    out+=(comma?",":"")+std::string("{\"name\":")+json_string(to_std(p->name))+",\"instance_key\":"+json_string(to_std(p->key))+",\"declaration\":"+f.location(p->loc)+",\"generic_instance\":"+(p->origin?"true":"false")+",\"export_c\":"+(p->export_c?"true":"false")+",\"authority\":"+(p->authority?"true":"false")+",\"effects\":"+declared_effects_json(p)+",\"reachable_procedures\":"+std::to_string(row.reached)+",\"reachable_recursion\":"+(row.recursive?"true":"false")+"}";
+    comma=true;
+  }
+  out+="],\"sources\":[";
+  comma=false;
+  for(const auto *u:sorted_units){
+    out+=(comma?",":"")+std::string("{\"path\":")+json_string(u->canonical)+",\"sha256\":"+json_string(unit_text_sha(*u))+",\"authority\":"+(u->authority?"true":"false")+",\"module\":"+(u->module.empty()?std::string("null"):json_string(u->module))+",\"arithmetic\":"+json_string(opts.wrapping?"wrapping":"checked")+"}";
+    comma=true;
+  }
+  out+="],\"foreign_assumptions\":[";
+  comma=false;
+  for(size_t node:foreign_nodes){
+    const auto *p=f.procedures[node];
+    const auto &wpath=foreign_witness.at(node);
+    out+=(comma?",":"")+std::string("{\"name\":")+json_string(to_std(p->name))+",\"declaration\":"+f.location(p->loc)+",\"signature\":"+json_string(signature_text(p))+",\"effects\":"+declared_effects_json(p)+",\"witness_path\":[";
+    for(size_t k=0;k<wpath.size();k++)out+=(k?",":"")+json_string(wpath[k]);
+    out+="]}";
+    comma=true;
+  }
+  out+="],\"unsafe_blocks\":[],\"arithmetic_exemptions\":[";
+  comma=false;
+  for(const auto &[unit,info]:wrapping_by_unit){
+    out+=(comma?",":"")+std::string("{\"unit\":")+json_string(unit)+",\"arithmetic\":\"wrapping\",\"procedures\":[";
+    bool pcomma=false;
+    for(const auto &pname:info.procs){out+=(pcomma?",":"")+json_string(pname);pcomma=true;}
+    out+="],\"overflow_sites\":"+std::to_string(info.overflow_sites)+"}";
+    comma=true;
+  }
+  out+="],\"equivalent_mutants\":[";
+  comma=false;
+  for(const auto &m:eq_mutants){
+    out+=(comma?",":"")+std::string("{\"unit\":")+json_string(m.unit)+",\"line\":"+std::to_string(m.line)+",\"procedure\":"+json_string(m.procedure)+",\"reason\":"+json_string(m.reason)+",\"has_reason\":"+(m.has_reason?"true":"false")+"}";
+    comma=true;
+  }
+  out+="],\"summary\":{\"root_count\":"+std::to_string(root_rows.size())+",\"reachable_procedures\":"+std::to_string(reachable_count)+",\"authority_procedures\":"+std::to_string(authority_count)+",\"foreign_count\":"+std::to_string(foreign_nodes.size())+",\"unsafe_count\":0,\"wrapping_units\":"+std::to_string(wrapping_by_unit.size())+",\"equivalent_mutant_count\":"+std::to_string(eq_mutants.size())+"}}\n";
+  *text=std::move(out);return true;
 #endif
 }
 } // namespace coax
