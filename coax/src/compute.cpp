@@ -893,6 +893,7 @@ struct ComputeAdmission {
     if (r) { refuse(s->loc, r); return; }
     if ((s->kind == StmtKind::var || s->kind == StmtKind::for_range || s->kind == StmtKind::for_each) && !type(s->loc, s->type)) return;
     expr(s->expr); expr(s->expr2); expr(s->target);
+    for (const Expr *d : s->decreases) expr(d);
     for (const Stmt *c : s->body) stmt(c);
     stmt(s->then_); stmt(s->else_);
   }
@@ -923,6 +924,7 @@ struct ComputeAdmission {
       for (const Param &prm : p->params) type(prm.loc, prm.type);
     }
     active.push_back(p);
+    for (const Expr *d : p->decreases) expr(d);
     stmt(p->body);
     active.pop_back();
   }

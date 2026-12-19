@@ -224,6 +224,7 @@ struct CtFrame {
   const ProcDecl *procedure = nullptr;
   std::vector<CtLocal> locals;
   std::vector<Value> old_values;
+  std::vector<__int128> decreases_values;
 
   // The same answer as str_eq, without a memcmp call for the short, often
   // one-letter names most lookups compare.
@@ -842,6 +843,7 @@ struct Evaluator {
     lend_scan(s->expr, p, bits);
     lend_scan(s->expr2, p, bits);
     lend_scan(s->target, p, bits);
+    for (const Expr *dec : s->decreases) lend_scan(dec, p, bits);
     for (const Stmt *child : s->body) lend_scan(child, p, bits);
     lend_scan(s->then_, p, bits);
     lend_scan(s->else_, p, bits);
@@ -873,6 +875,7 @@ struct Evaluator {
     }
     if (bits) {
       for (const ContractClause &c : p->contracts) if (bits) lend_scan(c.expr, p, &bits);
+      for (const Expr *dec : p->decreases) if (bits) lend_scan(dec, p, &bits);
       if (bits) lend_scan(p->body, p, &bits);
     }
     return p->ct_lend = bits;
@@ -1426,18 +1429,20 @@ struct Evaluator {
         resolve_slots_expr(s->target, env, in_defer);
         resolve_slots_expr(s->expr, env, in_defer);
         resolve_slots_expr(s->expr2, env, in_defer);
+        for (Expr *dec : s->decreases) resolve_slots_expr(dec, env, in_defer);
         resolve_slots_stmt(s->then_, env, in_defer);
         resolve_slots_stmt(s->else_, env, in_defer);
         break;
     }
   }
   static void ensure_slots(ProcDecl *p) {
-    if (!p || p->ct_slot_mark || (!p->body && p->contracts.count == 0)) return;
+    if (!p || p->ct_slot_mark || (!p->body && p->contracts.count == 0 && p->decreases.count == 0)) return;
     p->ct_slot_mark = 1;
     std::vector<Str> env;
     env.reserve((size_t)p->params.count + 16);
     for (int32_t i = 0; i < p->params.count; i++) env.push_back(p->params[i].name);
     for (const ContractClause &c : p->contracts) if (!c.ensures) resolve_slots_expr(c.expr, env, false);
+    for (Expr *dec : p->decreases) resolve_slots_expr(dec, env, false);
     if (p->contracts.count > 0) {
       const size_t mark = env.size();
       if (p->ret != &T_VOID) env.push_back(Str{"result", 6});
@@ -2449,6 +2454,32 @@ struct Evaluator {
             }
           }
         }
+        if (!failed && called->decreases.count > 0) {
+          callee.decreases_values.resize((size_t)called->decreases.count);
+          for (int32_t di = 0; di < called->decreases.count && !failed; ++di) {
+            Expr *de = called->decreases[di];
+            Value dv = expr(de, callee, true);
+            if (failed) break;
+            __int128 mv = as_int128(de->type, dv.bits);
+            if (mv < 0) {
+              err(de->loc, "E0406", "decreases measure negative in '" + to_std(called->name) + "'");
+              break;
+            }
+            callee.decreases_values[(size_t)di] = mv;
+          }
+          if (!failed && frame.procedure && !frame.decreases_values.empty() &&
+              frame.decreases_values.size() == callee.decreases_values.size()) {
+            bool same_scc = (frame.procedure == called);
+            if (!same_scc && file && file->trap_elide) {
+              auto a = file->trap_elide->scc_rep.find(frame.procedure);
+              auto b = file->trap_elide->scc_rep.find(called);
+              same_scc = (a != file->trap_elide->scc_rep.end() && b != file->trap_elide->scc_rep.end() && a->second == b->second);
+            }
+            if (same_scc && !(callee.decreases_values < frame.decreases_values)) {
+              err(e->loc, "E0406", "decreases measure did not decrease on recursive call to '" + to_std(called->name) + "'");
+            }
+          }
+        }
         if (!failed && called->foreign) {
           err(e->loc, "E0404", "compile-time execution cannot call the host procedure '" + to_std(called->name) + "'");
         }
@@ -2962,15 +2993,39 @@ struct Evaluator {
         }
         err(s->loc,"E0401","invalid checked switch tag");return Flow::normal;
       }
-      case StmtKind::while_:
+      case StmtKind::while_: {
+        bool has_prev_dec = false;
+        std::vector<__int128> prev_dec;
         while (!failed) {
           CT_STMT_SCALAR(c,s->expr);
           if (failed || !c.bits) break;
+          if (s->decreases.count > 0) {
+            std::vector<__int128> cur_dec((size_t)s->decreases.count);
+            for (int32_t di = 0; di < s->decreases.count && !failed; ++di) {
+              Expr *de = s->decreases[di];
+              Value dv = expr(de, frame, true);
+              if (failed) break;
+              __int128 mv = as_int128(de->type, dv.bits);
+              if (mv < 0) {
+                err(de->loc, "E0406", "decreases measure negative");
+                break;
+              }
+              cur_dec[(size_t)di] = mv;
+            }
+            if (failed) break;
+            if (has_prev_dec && !(cur_dec < prev_dec)) {
+              err(s->decreases_loc.line ? s->decreases_loc : s->loc, "E0406", "decreases measure did not decrease");
+              break;
+            }
+            prev_dec = std::move(cur_dec);
+            has_prev_dec = true;
+          }
           Flow f = stmt(s->then_, frame, returned);
           if (f == Flow::ret) return f;
           if (f == Flow::brk) break;
         }
         return Flow::normal;
+      }
       case StmtKind::for_range: {
         CT_STMT_SCALAR(lo,s->expr);
         if (failed) return Flow::normal;
@@ -3140,6 +3195,7 @@ struct Evaluator {
       for (const Param &prm : p->params) walk_t(prm.type);
       if (p->ref_of && p->ref_of->target) walk_p(p->ref_of->target);
       for (const ContractClause &c : p->contracts) walk_e(c.expr);
+      for (const Expr *dec : p->decreases) walk_e(dec);
       walk_s(p->body);
     };
     walk_e = [&](const Expr *e) {
@@ -3163,6 +3219,7 @@ struct Evaluator {
       if (!s || !ok) return;
       walk_t(s->type);
       walk_e(s->expr); walk_e(s->expr2); walk_e(s->target);
+      for (const Expr *dec : s->decreases) walk_e(dec);
       for (const Stmt *ch : s->body) walk_s(ch);
       walk_s(s->then_); walk_s(s->else_);
       for (const SwitchCase *arm : s->cases) { walk_e(arm->enum_pattern); walk_s(arm->body); }

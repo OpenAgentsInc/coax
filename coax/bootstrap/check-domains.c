@@ -221,7 +221,6 @@ COAX_LAYOUT(offsetof(coax_t_FD_Cursor, index) == 8, "offset of FD_Cursor.index")
 COAX_LAYOUT(offsetof(coax_t_FD_Cursor, total) == 16, "offset of FD_Cursor.total");
 COAX_LAYOUT(offsetof(coax_t_FD_Cursor, ready) == 24, "offset of FD_Cursor.ready");
 static inline uint64_t *coax_elem_v_u64(coax_v_u64 v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }
-static inline coax_t_FD_Domain *coax_elem_v_t_FD_Domain(coax_v_t_FD_Domain v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }
 
 
 uint64_t FD_limit(void);
@@ -258,10 +257,10 @@ coax_t_FD_Result FD_domain(uint32_t l_kind, uint32_t l_bits, _Bool l_is_signed, 
     {
       return ((coax_t_FD_Result){.reason = ((uint32_t)UINT64_C(1))});
     }
-    (l_d).count = coax_shl_u64(UINT64_C(1), (int64_t)(((int64_t)(l_bits))), 138);
+    (l_d).count = ((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((int64_t)(l_bits)))));
     if (l_is_signed)
     {
-      (l_d).first = coax_neg_s64(coax_shl_s64(INT64_C(1), (int64_t)(coax_sub_s64(((int64_t)(l_bits)), INT64_C(1), 139)), 139), 139);
+      (l_d).first = coax_neg_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((int64_t)((uint64_t)(((int64_t)(l_bits))) - (uint64_t)(INT64_C(1))))))), 139);
     }
     return ((coax_t_FD_Result){.domain = l_d});
   }
@@ -275,7 +274,7 @@ coax_t_FD_Result FD_domain(uint32_t l_kind, uint32_t l_bits, _Bool l_is_signed, 
     {
       return ((coax_t_FD_Result){.reason = ((uint32_t)UINT64_C(1))});
     }
-    (l_d).count = ((uint64_t)coax_cast_su((int64_t)(l_enum_count), UINT64_C(18446744073709551615), 145));
+    (l_d).count = ((uint64_t)(l_enum_count));
     return ((coax_t_FD_Result){.domain = l_d});
   }
   if (l_kind == ((uint32_t)UINT64_C(5)))
@@ -344,8 +343,8 @@ uint32_t FD_tuple(coax_v_t_FD_Domain l_domains, uint64_t l_ordinal, coax_v_u64 l
     int64_t coax_hi3 = (l_domains).count;
     for (int64_t l_j = coax_lo3; l_j < coax_hi3; l_j++)
     {
-      int64_t l_i = coax_sub_s64(coax_sub_s64((l_domains).count, INT64_C(1), 167), l_j, 167);
-      coax_t_FD_Domain l_d = (*coax_elem_v_t_FD_Domain(l_domains, l_i, 167));
+      int64_t l_i = ((int64_t)((uint64_t)(((int64_t)((uint64_t)((l_domains).count) - (uint64_t)(INT64_C(1))))) - (uint64_t)(l_j)));
+      coax_t_FD_Domain l_d = ((l_domains).data[(int64_t)(l_i)]);
       uint64_t l_at = coax_mod_u64(l_rest, (l_d).count, 167);
       l_rest = coax_div_u64(l_rest, (l_d).count, 167);
       if (((l_d).kind == ((uint32_t)UINT64_C(4))) && (!coax_p_fd_canonical((*coax_elem_v_u64((l_d).values, ((int64_t)coax_cast_us((uint64_t)(l_at), INT64_C(9223372036854775807), 168)), 168)), (l_d).bits, (l_d).is_signed)))
@@ -360,11 +359,11 @@ uint32_t FD_tuple(coax_v_t_FD_Domain l_domains, uint64_t l_ordinal, coax_v_u64 l
     int64_t coax_hi4 = (l_domains).count;
     for (int64_t l_j = coax_lo4; l_j < coax_hi4; l_j++)
     {
-      int64_t l_i = coax_sub_s64(coax_sub_s64((l_domains).count, INT64_C(1), 171), l_j, 171);
-      coax_t_FD_Domain l_d = (*coax_elem_v_t_FD_Domain(l_domains, l_i, 171));
+      int64_t l_i = ((int64_t)((uint64_t)(((int64_t)((uint64_t)((l_domains).count) - (uint64_t)(INT64_C(1))))) - (uint64_t)(l_j)));
+      coax_t_FD_Domain l_d = ((l_domains).data[(int64_t)(l_i)]);
       uint64_t l_at = coax_mod_u64(l_rest, (l_d).count, 171);
       l_rest = coax_div_u64(l_rest, (l_d).count, 171);
-      coax_t5 = &((*coax_elem_v_u64(l_out, l_i, 171)));
+      coax_t5 = &(((l_out).data[(int64_t)(l_i)]));
       *coax_t5 = coax_p_fd_word(l_d, l_at);
     }
   }
@@ -403,7 +402,7 @@ static uint64_t coax_p_fd_rank(int64_t l_value) {
 static _Bool coax_p_fd_shape(coax_t_FD_Domain l_d) {
   if ((l_d).kind == ((uint32_t)UINT64_C(4)))
   {
-    return ((coax_p_fd_width((l_d).bits) && ((l_d).first == INT64_C(0))) && (((uint64_t)coax_cast_su((int64_t)(((l_d).values).count), UINT64_C(18446744073709551615), 187)) == (l_d).count));
+    return ((coax_p_fd_width((l_d).bits) && ((l_d).first == INT64_C(0))) && (((uint64_t)(((l_d).values).count)) == (l_d).count));
   }
   if (((l_d).values).count != INT64_C(0))
   {
@@ -411,7 +410,7 @@ static _Bool coax_p_fd_shape(coax_t_FD_Domain l_d) {
   }
   if ((l_d).kind == ((uint32_t)UINT64_C(5)))
   {
-    return ((((l_d).bits == ((uint32_t)UINT64_C(64))) && (l_d).is_signed) && ((l_d).count <= coax_sub_u64(UINT64_C(18446744073709551615), coax_p_fd_rank((l_d).first), 189)));
+    return ((((l_d).bits == ((uint32_t)UINT64_C(64))) && (l_d).is_signed) && ((l_d).count <= ((uint64_t)((uint64_t)(UINT64_C(18446744073709551615)) - (uint64_t)(coax_p_fd_rank((l_d).first))))));
   }
   coax_t_FD_Result l_normal = FD_domain((l_d).kind, (l_d).bits, (l_d).is_signed, (l_d).first, (l_d).first, ((int64_t)coax_cast_us((uint64_t)((l_d).count), INT64_C(9223372036854775807), 190)));
   return ((((((l_normal).reason == ((uint32_t)UINT64_C(0))) && (((l_normal).domain).first == (l_d).first)) && (((l_normal).domain).count == (l_d).count)) && (((l_normal).domain).bits == (l_d).bits)) && (((l_normal).domain).is_signed == (l_d).is_signed));
@@ -436,7 +435,7 @@ static _Bool coax_p_fd_canonical(uint64_t l_word, uint32_t l_bits, _Bool l_is_si
   }
   uint64_t l_mask = coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(((int64_t)(l_bits))), 200), UINT64_C(1), 200);
   uint64_t l_expected = ((uint64_t)(l_word & l_mask));
-  if (l_is_signed && (((uint64_t)(l_expected & coax_shl_u64(UINT64_C(1), (int64_t)(coax_sub_s64(((int64_t)(l_bits)), INT64_C(1), 201)), 201))) != UINT64_C(0)))
+  if (l_is_signed && (((uint64_t)(l_expected & coax_shl_u64(UINT64_C(1), (int64_t)(((int64_t)((uint64_t)(((int64_t)(l_bits))) - (uint64_t)(INT64_C(1))))), 201))) != UINT64_C(0)))
   {
     l_expected = ((uint64_t)(l_expected | ((uint64_t)(UINT64_C(18446744073709551615) ^ l_mask))));
   }

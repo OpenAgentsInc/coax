@@ -451,7 +451,7 @@ l2_k :: (item:int,cols4:int,w_stream:[]u32,w_res:[]u32,out:[]u32) #export_c #eff
         self.assertIn('coax_cu_ldg_cs_u32x4(coax_ro_l_w_stream, ',fast)
         self.assertIn('coax_cu_ldg_last_u32x4(coax_ro_l_w_res, ',fast)
         self.assertNotIn('coax_index',fast)
-        self.assertIn('coax_index32(',slow)
+        self.assertIn('coax_index(',slow)
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'l2.coax';p.write_text(src)
             self.assertEqual(subprocess.run([str(COMPILER),'test',str(p)],capture_output=True,text=True).returncode,0)

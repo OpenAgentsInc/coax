@@ -98,8 +98,10 @@ struct EffectFacts {
     if(!e)return;
     if(!e->type || e->type->kind==TypeKind::invalid){site(3,e->loc);return;}
     if(e->kind==ExprKind::ct_value)return; // Former compile-time calls are not runtime edges.
-    if(e->own_effects&2)site(4,e->loc);
-    if(e->own_effects&4)site(10,e->loc); // Conditional overflow; Coax applies arithmetic profile.
+    const ProcDecl *cur_p = (current >= 0 && (size_t)current < procedures.size()) ? procedures[(size_t)current] : nullptr;
+    const bool elide_trap_effect = cur_p && (cur_p->no_traps || cur_p->total) && file->trap_elide && file->trap_elide->expr_cannot_trap(e);
+    if((e->own_effects&2) && !elide_trap_effect)site(4,e->loc);
+    if((e->own_effects&4) && !elide_trap_effect)site(10,e->loc); // Conditional overflow; Coax applies arithmetic profile.
     switch(e->kind) {
       case ExprKind::int_lit:case ExprKind::float_lit:case ExprKind::bool_lit:
       case ExprKind::string_lit:case ExprKind::enum_value:return;
@@ -156,13 +158,18 @@ struct EffectFacts {
         break;
       default:site(3,s->loc);break;
     }
-    if(s->kind==StmtKind::assert_)site(4,s->loc);
+    const ProcDecl *cur_p = (current >= 0 && (size_t)current < procedures.size()) ? procedures[(size_t)current] : nullptr;
+    const bool cur_nt = cur_p && (cur_p->no_traps || cur_p->total);
+    if(s->kind==StmtKind::assert_ && !(cur_nt && file->trap_elide && file->trap_elide->assert_cannot_trap(s)))site(4,s->loc);
+    if(s->kind==StmtKind::while_ && s->decreases.count>0 && !(cur_nt && file->trap_elide && file->trap_elide->proved_while_decreases.count(s)))site(4,s->decreases_loc.line?s->decreases_loc:s->loc);
     if(s->kind==StmtKind::for_each && s->expr && s->expr->type && (s->expr->type->kind==TypeKind::view || s->expr->type->kind==TypeKind::string_))site(5,s->loc);
-    if(s->own_effects&2)site(4,s->loc);
-    if(s->own_effects&4)site(10,s->loc);
+    const bool elide_assign_trap = cur_nt && file->trap_elide && file->trap_elide->assign_cannot_trap(s);
+    if((s->own_effects&2) && !elide_assign_trap)site(4,s->loc);
+    if((s->own_effects&4) && !elide_assign_trap)site(10,s->loc);
     if(s->kind==StmtKind::var){defaults(s->type);if(s->uninit)site(8,s->loc);}
     if(s->kind==StmtKind::assign && borrowed_place(s->target))site(6,s->loc);
     expression(s->expr);expression(s->expr2);
+    for(const Expr *dec:s->decreases)expression(dec);
     expression(s->target,s->kind==StmtKind::assign && s->op==Tok::equal);
     for(const Stmt *child:s->body)statement(child);
     for(const SwitchCase *c:s->cases){expression(c->enum_pattern);statement(c->body);}
@@ -180,6 +187,10 @@ struct EffectFacts {
       if(language&&has_tx&&transaction_roots.count(p)){site(5,p->loc);site(4,p->loc);}
       if(language&&has_tx&&transaction_unsafe_roots.count(p))site(8,p->loc);
       if(borrowed_type_cached(p->ret))site(11,p->loc);
+      if(!p->foreign && p->decreases.count>0){
+        for(const Expr *dec:p->decreases)expression(dec);
+        if(!(p->no_traps||p->total))site(4,p->decreases_loc.line?p->decreases_loc:p->loc);
+      }
       if(p->foreign)site(2,p->loc);else if(!p->body)site(3,p->loc);else statement(p->body);
     }
   }

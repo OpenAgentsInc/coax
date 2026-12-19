@@ -161,6 +161,7 @@ struct NativeCheckFacts {
       if (stmt->uninit) hazard(8, stmt->loc);
     }
     expression(stmt->expr); expression(stmt->expr2); expression(stmt->target);
+    for (const Expr *dec : stmt->decreases) expression(dec);
     for (const Stmt *child : stmt->body) statement(child);
     for (const SwitchCase *c : stmt->cases) { expression(c->enum_pattern); statement(c->body); }
     statement(stmt->then_); statement(stmt->else_);
@@ -200,6 +201,7 @@ struct NativeCheckFacts {
         }
       }
       for (const ContractClause &c : procedure->contracts) expression(c.expr);
+      for (const Expr *dec : procedure->decreases) expression(dec);
       statement(procedure->body);
     }
     for (const CheckDecl *check : file->checks) {

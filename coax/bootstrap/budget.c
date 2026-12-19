@@ -207,19 +207,19 @@ uint64_t CB_parse_steps(coax_string l_text) {
       {
         return UINT64_C(0);
       }
-      uint64_t l_digit = ((uint64_t)(coax_sub_u8(l_c, ((uint8_t)UINT64_C(48)), 85)));
+      uint64_t l_digit = ((uint64_t)(((uint8_t)((uint8_t)(l_c) - (uint8_t)(((uint8_t)UINT64_C(48)))))));
       if ((l_value > UINT64_C(25000000)) || ((l_value == UINT64_C(25000000)) && (l_digit > UINT64_C(0))))
       {
         return UINT64_C(0);
       }
-      l_value = coax_add_u64(coax_mul_u64(l_value, UINT64_C(10), 87), l_digit, 87);
+      l_value = ((uint64_t)((uint64_t)(((uint64_t)((uint64_t)(l_value) * (uint64_t)(UINT64_C(10))))) + (uint64_t)(l_digit)));
     }
   }
   return l_value;
 }
 
 _Bool CB_admit(uint64_t l_current, uint64_t l_extra, uint64_t l_maximum) {
-  return ((l_current <= l_maximum) && (l_extra <= coax_sub_u64(l_maximum, l_current, 92)));
+  return ((l_current <= l_maximum) && (l_extra <= ((uint64_t)((uint64_t)(l_maximum) - (uint64_t)(l_current)))));
 }
 
 uint64_t CB_default_steps(void) {
@@ -257,5 +257,5 @@ uint64_t CB_traversal_limit(void) {
 _Bool CB_near(uint64_t l_used, uint64_t l_limit) {
   uint64_t coax_t1;
   uint64_t coax_t2;
-  return (l_used > (coax_t1 = coax_mul_u64(coax_div_u64(l_limit, UINT64_C(4), 108), UINT64_C(3), 108), coax_t2 = coax_div_u64(coax_mul_u64(coax_mod_u64(l_limit, UINT64_C(4), 108), UINT64_C(3), 108), UINT64_C(4), 108), coax_add_u64(coax_t1, coax_t2, 108)));
+  return (l_used > (coax_t1 = ((uint64_t)((uint64_t)(((uint64_t)((uint64_t)(l_limit) / (uint64_t)(UINT64_C(4))))) * (uint64_t)(UINT64_C(3)))), coax_t2 = ((uint64_t)((uint64_t)(((uint64_t)((uint64_t)(((uint64_t)((uint64_t)(l_limit) % (uint64_t)(UINT64_C(4))))) * (uint64_t)(UINT64_C(3))))) / (uint64_t)(UINT64_C(4)))), ((uint64_t)((uint64_t)(coax_t1) + (uint64_t)(coax_t2)))));
 }

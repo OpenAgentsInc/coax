@@ -537,12 +537,14 @@ struct Mutator {
     reached.push_back(p);
     if (p->ref_of && p->ref_of->target) reach(p->ref_of->target);
     for (const ContractClause &c : p->contracts) calls(c.expr);
+    for (const Expr *dec : p->decreases) calls(dec);
     calls(p->body);
   }
 
   void calls(const Stmt *s) {
     if (!s) return;
     for (const Expr *e : {s->expr, s->expr2, s->target}) calls(e);
+    for (const Expr *dec : s->decreases) calls(dec);
     for (const Stmt *c : s->body) calls(c);
     for (const SwitchCase *c : s->cases) { calls(c->enum_pattern); calls(c->body); }
     calls(s->then_);
@@ -721,6 +723,7 @@ static bool mutation_allocates_string(const Expr *e) {
 static bool mutation_allocates_string(const Stmt *s) {
   if (!s) return false;
   if (mutation_allocates_string(s->expr) || mutation_allocates_string(s->expr2) || mutation_allocates_string(s->target)) return true;
+  for (const Expr *dec : s->decreases) if (mutation_allocates_string(dec)) return true;
   for (const Stmt *child : s->body) if (mutation_allocates_string(child)) return true;
   for (const SwitchCase *c : s->cases)
     if (mutation_allocates_string(c->enum_pattern) || mutation_allocates_string(c->body)) return true;
@@ -729,6 +732,7 @@ static bool mutation_allocates_string(const Stmt *s) {
 static bool mutation_allocates_string(const File *file) {
   for (const ProcDecl *p : file->procs) {
     for (const ContractClause &c : p->contracts) if (mutation_allocates_string(c.expr)) return true;
+    for (const Expr *dec : p->decreases) if (mutation_allocates_string(dec)) return true;
     if (mutation_allocates_string(p->body)) return true;
   }
   for (const CheckDecl *c : file->checks) {

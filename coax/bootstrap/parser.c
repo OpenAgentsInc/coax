@@ -257,7 +257,7 @@ typedef uint32_t coax_t_PS_Tag;
 #define COAX_PS_Tag_ref_of_spec ((coax_t_PS_Tag)UINT64_C(83))
 typedef struct { int64_t e[6]; } coax_a6_s64;
 typedef struct { int64_t e[4]; } coax_a4_s64;
-struct coax_t_PS_Node { coax_t_PS_Tag kind; coax_t_PS_Loc loc; coax_string name; coax_string name2; coax_t_PS_Loc loc2; int64_t a; int64_t b; int64_t c; int64_t d; int64_t head; int64_t tail; int64_t next; uint32_t op; _Bool flag; _Bool flag2; uint64_t value; double floating; int64_t width; int64_t end; uint8_t quantity; coax_a6_s64 unit; _Bool frame_decl; coax_a4_s64 frame; _Bool effect_present; _Bool pure_decl; int64_t effect_head; coax_t_PS_Loc effect_loc; int64_t contract_head; _Bool refusal_only; int64_t ref_of; _Bool has_stack_bound; int64_t stack_bound; coax_t_PS_Loc stack_bound_loc; };
+struct coax_t_PS_Node { coax_t_PS_Tag kind; coax_t_PS_Loc loc; coax_string name; coax_string name2; coax_t_PS_Loc loc2; int64_t a; int64_t b; int64_t c; int64_t d; int64_t head; int64_t tail; int64_t next; uint32_t op; _Bool flag; _Bool flag2; uint64_t value; double floating; int64_t width; int64_t end; uint8_t quantity; coax_a6_s64 unit; _Bool frame_decl; coax_a4_s64 frame; _Bool effect_present; _Bool pure_decl; int64_t effect_head; coax_t_PS_Loc effect_loc; int64_t contract_head; _Bool refusal_only; int64_t ref_of; _Bool has_stack_bound; int64_t stack_bound; coax_t_PS_Loc stack_bound_loc; _Bool no_traps; coax_t_PS_Loc no_traps_loc; _Bool total_decl; coax_t_PS_Loc total_loc; int64_t decreases_head; coax_t_PS_Loc decreases_loc; };
 struct coax_t_PS_State { int64_t pos; int64_t used; int64_t depth; coax_string code; coax_t_PS_Loc loc; coax_string fix; int64_t length; _Bool development; int64_t peak; };
 struct coax_t_PS_Result { _Bool ok; int64_t root; };
 struct coax_t_PS_Caps { int64_t nodes; int64_t message; int64_t imports; };
@@ -382,7 +382,7 @@ COAX_LAYOUT(offsetof(coax_t_PS_Token, value) == 48, "offset of PS_Token.value");
 COAX_LAYOUT(offsetof(coax_t_PS_Token, floating) == 56, "offset of PS_Token.floating");
 COAX_LAYOUT(offsetof(coax_t_PS_Token, width) == 64, "offset of PS_Token.width");
 COAX_LAYOUT(offsetof(coax_t_PS_Token, raw_count) == 72, "offset of PS_Token.raw_count");
-COAX_LAYOUT(sizeof(coax_t_PS_Node) == 384 && _Alignof(coax_t_PS_Node) == 8, "layout of PS_Node");
+COAX_LAYOUT(sizeof(coax_t_PS_Node) == 480 && _Alignof(coax_t_PS_Node) == 8, "layout of PS_Node");
 COAX_LAYOUT(offsetof(coax_t_PS_Node, kind) == 0, "offset of PS_Node.kind");
 COAX_LAYOUT(offsetof(coax_t_PS_Node, loc) == 8, "offset of PS_Node.loc");
 COAX_LAYOUT(offsetof(coax_t_PS_Node, name) == 32, "offset of PS_Node.name");
@@ -416,6 +416,12 @@ COAX_LAYOUT(offsetof(coax_t_PS_Node, ref_of) == 336, "offset of PS_Node.ref_of")
 COAX_LAYOUT(offsetof(coax_t_PS_Node, has_stack_bound) == 344, "offset of PS_Node.has_stack_bound");
 COAX_LAYOUT(offsetof(coax_t_PS_Node, stack_bound) == 352, "offset of PS_Node.stack_bound");
 COAX_LAYOUT(offsetof(coax_t_PS_Node, stack_bound_loc) == 360, "offset of PS_Node.stack_bound_loc");
+COAX_LAYOUT(offsetof(coax_t_PS_Node, no_traps) == 384, "offset of PS_Node.no_traps");
+COAX_LAYOUT(offsetof(coax_t_PS_Node, no_traps_loc) == 392, "offset of PS_Node.no_traps_loc");
+COAX_LAYOUT(offsetof(coax_t_PS_Node, total_decl) == 416, "offset of PS_Node.total_decl");
+COAX_LAYOUT(offsetof(coax_t_PS_Node, total_loc) == 424, "offset of PS_Node.total_loc");
+COAX_LAYOUT(offsetof(coax_t_PS_Node, decreases_head) == 448, "offset of PS_Node.decreases_head");
+COAX_LAYOUT(offsetof(coax_t_PS_Node, decreases_loc) == 456, "offset of PS_Node.decreases_loc");
 COAX_LAYOUT(sizeof(coax_t_PS_State) == 104 && _Alignof(coax_t_PS_State) == 8, "layout of PS_State");
 COAX_LAYOUT(offsetof(coax_t_PS_State, pos) == 0, "offset of PS_State.pos");
 COAX_LAYOUT(offsetof(coax_t_PS_State, used) == 8, "offset of PS_State.used");
@@ -463,7 +469,6 @@ static inline coax_v_string coax_mkview_v_string(coax_string *data, int64_t n, i
   return r;
 }
 static inline coax_t_PS_Node *coax_elem_v_t_PS_Node(coax_v_t_PS_Node v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }
-static inline int64_t *coax_elem_v_s64(coax_v_s64 v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }
 static inline coax_t_PS_Import *coax_elem_v_t_PS_Import(coax_v_t_PS_Import v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }
 
 
@@ -520,6 +525,7 @@ static void coax_p_PS_effect_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, c
 static void coax_p_PS_contract_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id, coax_t_PS_Token l_d);
 static void coax_p_PS_ref_of_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id, coax_t_PS_Token l_d);
 static void coax_p_PS_stack_bound_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id, coax_t_PS_Token l_d);
+static void coax_p_PS_decreases_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id, coax_t_PS_Token l_d);
 static int64_t coax_p_PS_union(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, coax_t_PS_Token l_name);
 static int64_t coax_p_PS_struct(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, coax_t_PS_Token l_name);
 static void coax_p_PS_physical(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id);
@@ -557,14 +563,14 @@ coax_t_PS_Caps PS_caps(int64_t l_tokens, int64_t l_source) {
   {
     return ((coax_t_PS_Caps){0});
   }
-  return (coax_t0 = coax_add_s64(coax_mul_s64(l_tokens, INT64_C(3), 79), INT64_C(97), 79), coax_t1 = coax_add_s64(l_source, INT64_C(512), 79), coax_t2 = coax_div_s64(l_tokens, INT64_C(5), 79), ((coax_t_PS_Caps){.nodes = coax_t0, .message = coax_t1, .imports = coax_t2}));
+  return (coax_t0 = ((int64_t)((uint64_t)(((int64_t)((uint64_t)(l_tokens) * (uint64_t)(INT64_C(3))))) + (uint64_t)(INT64_C(97)))), coax_t1 = ((int64_t)((uint64_t)(l_source) + (uint64_t)(INT64_C(512)))), coax_t2 = ((int64_t)((int64_t)(l_tokens) / (int64_t)(INT64_C(5)))), ((coax_t_PS_Caps){.nodes = coax_t0, .message = coax_t1, .imports = coax_t2}));
 }
 
 static coax_t_PS_Token coax_p_PS_peek(coax_v_t_PS_Token l_t, coax_v_t_PS_State l_s, int64_t l_ahead) {
   int64_t l_at = coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 81))).pos, l_ahead, 81);
   if (l_at >= (l_t).count)
   {
-    return (*coax_elem_v_t_PS_Token(l_t, coax_sub_s64((l_t).count, INT64_C(1), 81), 81));
+    return (*coax_elem_v_t_PS_Token(l_t, ((int64_t)((uint64_t)((l_t).count) - (uint64_t)(INT64_C(1)))), 81));
   }
   return (*coax_elem_v_t_PS_Token(l_t, l_at, 81));
 }
@@ -581,7 +587,7 @@ static _Bool coax_p_PS_kw(coax_v_t_PS_Token l_t, coax_v_t_PS_State l_s, coax_str
 static void coax_p_PS_skip(coax_v_t_PS_Token l_t, coax_v_t_PS_State l_s) {
   int64_t coax_t3;
   int64_t coax_t4;
-  if ((coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 84))).code, COAX_STR("", 0))) && (coax_t3 = ((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 84))).pos, coax_t4 = coax_sub_s64((l_t).count, INT64_C(1), 84), (coax_t3 < coax_t4)))
+  if ((coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 84))).code, COAX_STR("", 0))) && (coax_t3 = ((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 84))).pos, coax_t4 = ((int64_t)((uint64_t)((l_t).count) - (uint64_t)(INT64_C(1)))), (coax_t3 < coax_t4)))
   {
     ((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 84))).pos = coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 84))).pos, INT64_C(1), 84);
   }
@@ -1114,7 +1120,7 @@ static void coax_p_PS_meta_record(coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, c
     {
       int64_t l_f = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(69)), l_loc);
       coax_t21 = &(((*coax_elem_v_t_PS_Node(l_n, l_f, 310))).name);
-      *coax_t21 = (*coax_elem_v_string(l_names, l_i, 310));
+      *coax_t21 = ((l_names).data[(int64_t)(l_i)]);
       int64_t l_t = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(1)), l_loc);
       coax_t22 = &(((*coax_elem_v_t_PS_Node(l_n, l_t, 311))).name);
       *coax_t22 = (*coax_elem_v_string(l_types, l_i, 311));
@@ -1327,9 +1333,9 @@ static int64_t coax_p_PS_primary(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, co
 
 static _Bool coax_p_PS_typed_literal(coax_v_t_PS_Token l_t, coax_v_t_PS_State l_s) {
   int64_t l_at = INT64_C(1);
-  if (((coax_p_PS_peek(l_t, l_s, l_at)).kind == ((uint32_t)UINT64_C(20))) && ((coax_p_PS_peek(l_t, l_s, coax_add_s64(l_at, INT64_C(1), 380))).kind == ((uint32_t)UINT64_C(1))))
+  if (((coax_p_PS_peek(l_t, l_s, l_at)).kind == ((uint32_t)UINT64_C(20))) && ((coax_p_PS_peek(l_t, l_s, ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(1)))))).kind == ((uint32_t)UINT64_C(1))))
   {
-    l_at = coax_add_s64(l_at, INT64_C(2), 380);
+    l_at = ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(2))));
   }
   if ((coax_p_PS_peek(l_t, l_s, l_at)).kind != ((uint32_t)UINT64_C(8)))
   {
@@ -1598,7 +1604,12 @@ static int64_t coax_p_PS_for(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v
     coax_p_PS_fail(l_s, l_out, (coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc, COAX_STR("E0216", 5), COAX_STR("ranges are half-open: write '..<'", 33), COAX_STR("for i: 0..<n { }", 16));
     return INT64_C(0);
   }
-  coax_t57 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 445))).c);
+  if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(6))) && (coax_string_eq((coax_p_PS_peek(l_t, l_s, INT64_C(0))).text, COAX_STR("decreases", 9))))
+  {
+    coax_p_PS_fail(l_s, l_out, (coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc, COAX_STR("E0921", 5), COAX_STR("#decreases is only valid on 'while' loops and procedure declarations", 68), COAX_STR("", 0));
+    return INT64_C(0);
+  }
+  coax_t57 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 446))).c);
   *coax_t57 = coax_p_PS_block(l_t, l_n, l_s, l_out);
   return coax_p_PS_valid(l_s, l_id);
 }
@@ -1609,21 +1620,21 @@ static int64_t coax_p_PS_simple(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coa
   coax_t_PS_Token l_v = coax_p_PS_peek(l_t, l_s, INT64_C(0));
   if (coax_p_PS_assign((l_v).kind))
   {
-    if (((((*coax_elem_v_t_PS_Node(l_n, l_e, 450))).kind != ((coax_t_PS_Tag)UINT64_C(20))) && (((*coax_elem_v_t_PS_Node(l_n, l_e, 450))).kind != ((coax_t_PS_Tag)UINT64_C(25)))) && (((*coax_elem_v_t_PS_Node(l_n, l_e, 450))).kind != ((coax_t_PS_Tag)UINT64_C(26))))
+    if (((((*coax_elem_v_t_PS_Node(l_n, l_e, 451))).kind != ((coax_t_PS_Tag)UINT64_C(20))) && (((*coax_elem_v_t_PS_Node(l_n, l_e, 451))).kind != ((coax_t_PS_Tag)UINT64_C(25)))) && (((*coax_elem_v_t_PS_Node(l_n, l_e, 451))).kind != ((coax_t_PS_Tag)UINT64_C(26))))
     {
-      coax_p_PS_fail(l_s, l_out, ((*coax_elem_v_t_PS_Node(l_n, l_e, 450))).loc, COAX_STR("E0207", 5), COAX_STR("only a variable, a field or an element can be assigned to", 57), COAX_STR("", 0));
+      coax_p_PS_fail(l_s, l_out, ((*coax_elem_v_t_PS_Node(l_n, l_e, 451))).loc, COAX_STR("E0207", 5), COAX_STR("only a variable, a field or an element can be assigned to", 57), COAX_STR("", 0));
       return INT64_C(0);
     }
     coax_p_PS_skip(l_t, l_s);
     int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(43)), (l_v).loc);
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 451))).op = (l_v).kind;
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 451))).c = l_e;
-    coax_t58 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 451))).a);
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 452))).op = (l_v).kind;
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 452))).c = l_e;
+    coax_t58 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 452))).a);
     *coax_t58 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
     return coax_p_PS_valid(l_s, l_id);
   }
-  int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(41)), ((*coax_elem_v_t_PS_Node(l_n, l_e, 452))).loc);
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 452))).a = l_e;
+  int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(41)), ((*coax_elem_v_t_PS_Node(l_n, l_e, 453))).loc);
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 453))).a = l_e;
   return coax_p_PS_valid(l_s, l_id);
 }
 
@@ -1664,7 +1675,7 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
   {
     coax_p_PS_skip(l_t, l_s);
     int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(54)), (l_v).loc);
-    coax_t60 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 457))).c);
+    coax_t60 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 458))).c);
     *coax_t60 = coax_p_PS_block(l_t, l_n, l_s, l_out);
     return coax_p_PS_valid(l_s, l_id);
   }
@@ -1672,12 +1683,12 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
   {
     coax_p_PS_skip(l_t, l_s);
     coax_t_PS_Token l_binding = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("a lease view binding name", 25));
-    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 460))).code, COAX_STR("", 0)))
+    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 461))).code, COAX_STR("", 0)))
     {
       return INT64_C(0);
     }
     coax_t_PS_Token l_mode = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("'read' or 'write' after the lease binding", 41));
-    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 461))).code, COAX_STR("", 0)))
+    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 462))).code, COAX_STR("", 0)))
     {
       return INT64_C(0);
     }
@@ -1693,17 +1704,17 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
       return INT64_C(0);
     }
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(23)), COAX_STR("after the #lease mode", 21));
-    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 465))).code, COAX_STR("", 0)))
-    {
-      return INT64_C(0);
-    }
-    int64_t l_acq = coax_p_PS_expression(l_t, l_n, l_s, l_out);
     if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 466))).code, COAX_STR("", 0)))
     {
       return INT64_C(0);
     }
-    coax_t_PS_Token l_rel_kw = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("'release' after the #lease acquire expression", 45));
+    int64_t l_acq = coax_p_PS_expression(l_t, l_n, l_s, l_out);
     if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 467))).code, COAX_STR("", 0)))
+    {
+      return INT64_C(0);
+    }
+    coax_t_PS_Token l_rel_kw = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("'release' after the #lease acquire expression", 45));
+    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 468))).code, COAX_STR("", 0)))
     {
       return INT64_C(0);
     }
@@ -1713,17 +1724,17 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
       return INT64_C(0);
     }
     int64_t l_rel = coax_p_PS_expression(l_t, l_n, l_s, l_out);
-    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 469))).code, COAX_STR("", 0)))
+    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 470))).code, COAX_STR("", 0)))
     {
       return INT64_C(0);
     }
     int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(55)), (l_v).loc);
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 471))).name = (l_binding).text;
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 471))).loc2 = (l_binding).loc;
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 471))).flag = l_is_write;
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 471))).a = l_acq;
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 471))).b = l_rel;
-    coax_t61 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 472))).c);
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 472))).name = (l_binding).text;
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 472))).loc2 = (l_binding).loc;
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 472))).flag = l_is_write;
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 472))).a = l_acq;
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 472))).b = l_rel;
+    coax_t61 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 473))).c);
     *coax_t61 = coax_p_PS_block(l_t, l_n, l_s, l_out);
     return coax_p_PS_valid(l_s, l_id);
   }
@@ -1731,11 +1742,16 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
   {
     return coax_p_PS_profile_stmt(l_t, l_n, l_s, l_out);
   }
+  if (((l_v).kind == ((uint32_t)UINT64_C(6))) && (coax_string_eq((l_v).text, COAX_STR("decreases", 9))))
+  {
+    coax_p_PS_fail(l_s, l_out, (l_v).loc, COAX_STR("E0921", 5), COAX_STR("#decreases is only valid on 'while' loops and procedure declarations", 68), COAX_STR("", 0));
+    return INT64_C(0);
+  }
   if (((l_v).kind == ((uint32_t)UINT64_C(6))) && (coax_string_eq((l_v).text, COAX_STR("assert", 6))))
   {
     coax_p_PS_skip(l_t, l_s);
     int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(52)), (l_v).loc);
-    coax_t62 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 475))).a);
+    coax_t62 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 477))).a);
     *coax_t62 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after #assert", 13));
     return coax_p_PS_valid(l_s, l_id);
@@ -1758,9 +1774,14 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
     {
       coax_p_PS_skip(l_t, l_s);
       int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(46)), (l_v).loc);
-      coax_t63 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 478))).a);
+      coax_t63 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 480))).a);
       *coax_t63 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
-      coax_t64 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 478))).c);
+      while (((coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 480))).code, COAX_STR("", 0))) && coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(6)))) && (coax_string_eq((coax_p_PS_peek(l_t, l_s, INT64_C(0))).text, COAX_STR("decreases", 9))))
+      {
+        coax_t_PS_Token l_d = coax_p_PS_take(l_t, l_s);
+        coax_p_PS_decreases_decl(l_t, l_n, l_s, l_out, l_id, l_d);
+      }
+      coax_t64 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 480))).c);
       *coax_t64 = coax_p_PS_block(l_t, l_n, l_s, l_out);
       return coax_p_PS_valid(l_s, l_id);
     }
@@ -1770,7 +1791,7 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
       int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(44)), (l_v).loc);
       if (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(15))))
       {
-        coax_t65 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 479))).a);
+        coax_t65 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 481))).a);
         *coax_t65 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
       }
       coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after the return", 16));
@@ -1796,12 +1817,12 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
       int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(51)), (l_v).loc);
       if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(10))))
       {
-        coax_t66 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 482))).c);
+        coax_t66 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 484))).c);
         *coax_t66 = coax_p_PS_block(l_t, l_n, l_s, l_out);
       }
       else
       {
-        coax_t67 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 483))).c);
+        coax_t67 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 485))).c);
         *coax_t67 = coax_p_PS_simple(l_t, l_n, l_s, l_out);
         coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after the deferred statement", 28));
       }
@@ -1814,8 +1835,8 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
     coax_p_PS_skip(l_t, l_s);
     coax_p_PS_skip(l_t, l_s);
     int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(41)), (l_v).loc);
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 490))).flag = 1;
-    coax_t68 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 490))).a);
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 492))).flag = 1;
+    coax_t68 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 492))).a);
     *coax_t68 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after the discarded value", 25));
     return coax_p_PS_valid(l_s, l_id);
@@ -1823,12 +1844,12 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
   if (((l_v).kind == ((uint32_t)UINT64_C(1))) && (((l_after).kind == ((uint32_t)UINT64_C(18))) || ((l_after).kind == ((uint32_t)UINT64_C(16)))))
   {
     int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(42)), (l_v).loc);
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 494))).name = (l_v).text;
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 496))).name = (l_v).text;
     coax_p_PS_skip(l_t, l_s);
     coax_t_PS_Token l_op = coax_p_PS_take(l_t, l_s);
     if ((l_op).kind == ((uint32_t)UINT64_C(16)))
     {
-      coax_t69 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 496))).d);
+      coax_t69 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 498))).d);
       *coax_t69 = coax_p_PS_type(l_t, l_n, l_s, l_out);
       if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(23))))
       {
@@ -1838,18 +1859,18 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
           coax_p_PS_skip(l_t, l_s);
           coax_p_PS_skip(l_t, l_s);
           coax_p_PS_skip(l_t, l_s);
-          ((*coax_elem_v_t_PS_Node(l_n, l_id, 498))).flag = 1;
+          ((*coax_elem_v_t_PS_Node(l_n, l_id, 500))).flag = 1;
         }
         else
         {
-          coax_t70 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 499))).a);
+          coax_t70 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 501))).a);
           *coax_t70 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
         }
       }
     }
     else
     {
-      coax_t71 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 501))).a);
+      coax_t71 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 503))).a);
       *coax_t71 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
     }
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after the declaration", 21));
@@ -1862,7 +1883,7 @@ static int64_t coax_p_PS_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
   }
   int64_t l_id = coax_p_PS_simple(l_t, l_n, l_s, l_out);
   coax_string l_what = COAX_STR("after the statement", 19);
-  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 505))).kind == ((coax_t_PS_Tag)UINT64_C(43)))
+  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 507))).kind == ((coax_t_PS_Tag)UINT64_C(43)))
   {
     l_what = COAX_STR("after the assignment", 20);
   }
@@ -1880,10 +1901,10 @@ static int64_t coax_p_PS_switch(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coa
     return INT64_C(0);
   }
   int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(53)), (l_token).loc);
-  coax_t72 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 510))).a);
+  coax_t72 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 512))).a);
   *coax_t72 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(10)), COAX_STR("to start the switch cases", 25));
-  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(11)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 511))).code, COAX_STR("", 0))))
+  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(11)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 513))).code, COAX_STR("", 0))))
   {
     coax_p_PS_expect_kw(l_t, l_s, l_out, COAX_STR("case", 4), COAX_STR("in a switch", 11));
     coax_t_PS_Token l_name = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("a case alternative or enum member", 33));
@@ -1891,17 +1912,17 @@ static int64_t coax_p_PS_switch(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coa
     if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(20))))
     {
       int64_t l_e = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(20)), (l_name).loc);
-      ((*coax_elem_v_t_PS_Node(l_n, l_e, 514))).name = (l_name).text;
+      ((*coax_elem_v_t_PS_Node(l_n, l_e, 516))).name = (l_name).text;
       int64_t l_parts = INT64_C(0);
-      while (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(20))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 515))).code, COAX_STR("", 0))))
+      while (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(20))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 517))).code, COAX_STR("", 0))))
       {
         coax_t_PS_Token l_dot = coax_p_PS_take(l_t, l_s);
         coax_t_PS_Token l_word = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("an enum member or qualified enum name", 37));
         int64_t l_f = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(25)), (l_dot).loc);
-        ((*coax_elem_v_t_PS_Node(l_n, l_f, 515))).a = l_e;
-        ((*coax_elem_v_t_PS_Node(l_n, l_f, 515))).name = (l_word).text;
+        ((*coax_elem_v_t_PS_Node(l_n, l_f, 517))).a = l_e;
+        ((*coax_elem_v_t_PS_Node(l_n, l_f, 517))).name = (l_word).text;
         l_e = l_f;
-        l_parts = coax_add_s64(l_parts, INT64_C(1), 515);
+        l_parts = coax_add_s64(l_parts, INT64_C(1), 517);
         if (l_parts > INT64_C(2))
         {
           coax_p_PS_reexport(l_s, l_out, (l_name).loc);
@@ -1910,23 +1931,23 @@ static int64_t coax_p_PS_switch(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coa
           return coax_ret;
         }
       }
-      ((*coax_elem_v_t_PS_Node(l_n, l_c, 516))).d = l_e;
+      ((*coax_elem_v_t_PS_Node(l_n, l_c, 518))).d = l_e;
     }
     else
     {
-      ((*coax_elem_v_t_PS_Node(l_n, l_c, 518))).name = (l_name).text;
+      ((*coax_elem_v_t_PS_Node(l_n, l_c, 520))).name = (l_name).text;
       if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(8))))
       {
         coax_p_PS_skip(l_t, l_s);
         coax_t_PS_Token l_binding = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("one case payload binding", 24));
         int64_t l_b = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(81)), (l_binding).loc);
-        ((*coax_elem_v_t_PS_Node(l_n, l_b, 519))).name = (l_binding).text;
-        ((*coax_elem_v_t_PS_Node(l_n, l_c, 519))).a = l_b;
-        ((*coax_elem_v_t_PS_Node(l_n, l_c, 519))).loc2 = (l_binding).loc;
+        ((*coax_elem_v_t_PS_Node(l_n, l_b, 521))).name = (l_binding).text;
+        ((*coax_elem_v_t_PS_Node(l_n, l_c, 521))).a = l_b;
+        ((*coax_elem_v_t_PS_Node(l_n, l_c, 521))).loc2 = (l_binding).loc;
         coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(9)), COAX_STR("after the case payload binding", 30));
       }
     }
-    coax_t73 = &(((*coax_elem_v_t_PS_Node(l_n, l_c, 521))).b);
+    coax_t73 = &(((*coax_elem_v_t_PS_Node(l_n, l_c, 523))).b);
     *coax_t73 = coax_p_PS_block(l_t, l_n, l_s, l_out);
     coax_p_PS_link(l_n, l_id, l_c);
   }
@@ -1949,18 +1970,18 @@ static _Bool coax_p_PS_starts_proc(coax_v_t_PS_Token l_t, coax_v_t_PS_State l_s)
     uint32_t l_k = (coax_p_PS_peek(l_t, l_s, l_i)).kind;
     if (l_k == ((uint32_t)UINT64_C(8)))
     {
-      l_depth = coax_add_s64(l_depth, INT64_C(1), 551);
+      l_depth = coax_add_s64(l_depth, INT64_C(1), 553);
     }
     if (l_k == ((uint32_t)UINT64_C(9)))
     {
-      l_depth = coax_sub_s64(l_depth, INT64_C(1), 551);
+      l_depth = coax_sub_s64(l_depth, INT64_C(1), 553);
       if (l_depth == INT64_C(0))
       {
-        uint32_t l_after = (coax_p_PS_peek(l_t, l_s, coax_add_s64(l_i, INT64_C(1), 551))).kind;
+        uint32_t l_after = (coax_p_PS_peek(l_t, l_s, coax_add_s64(l_i, INT64_C(1), 553))).kind;
         return (((l_after == ((uint32_t)UINT64_C(10))) || (l_after == ((uint32_t)UINT64_C(19)))) || (l_after == ((uint32_t)UINT64_C(6))));
       }
     }
-    l_i = coax_add_s64(l_i, INT64_C(1), 551);
+    l_i = coax_add_s64(l_i, INT64_C(1), 553);
   }
   return 0;
 }
@@ -1970,15 +1991,15 @@ static int64_t coax_p_PS_proc(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
   int64_t * coax_t75;
   int64_t * coax_t76;
   int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(64)), (l_name).loc);
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 554))).name = (l_name).text;
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 556))).name = (l_name).text;
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(8)), COAX_STR("to start the parameter list", 27));
-  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(9)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 555))).code, COAX_STR("", 0))))
+  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(9)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 557))).code, COAX_STR("", 0))))
   {
     coax_t_PS_Token l_v = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("a parameter name", 16));
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(16)), COAX_STR("after the parameter name", 24));
     int64_t l_p = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(68)), (l_v).loc);
-    ((*coax_elem_v_t_PS_Node(l_n, l_p, 557))).name = (l_v).text;
-    coax_t74 = &(((*coax_elem_v_t_PS_Node(l_n, l_p, 557))).a);
+    ((*coax_elem_v_t_PS_Node(l_n, l_p, 559))).name = (l_v).text;
+    coax_t74 = &(((*coax_elem_v_t_PS_Node(l_n, l_p, 559))).a);
     *coax_t74 = coax_p_PS_type(l_t, l_n, l_s, l_out);
     coax_p_PS_link(l_n, l_id, l_p);
     if (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(14))))
@@ -1991,10 +2012,10 @@ static int64_t coax_p_PS_proc(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
   if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(19))))
   {
     coax_p_PS_skip(l_t, l_s);
-    coax_t75 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 561))).a);
+    coax_t75 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 563))).a);
     *coax_t75 = coax_p_PS_type(l_t, l_n, l_s, l_out);
   }
-  while (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(6))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 562))).code, COAX_STR("", 0))))
+  while (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(6))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 564))).code, COAX_STR("", 0))))
   {
     coax_t_PS_Token l_d = coax_p_PS_take(l_t, l_s);
     if ((coax_string_eq((l_d).text, COAX_STR("pure", 4))) || (coax_string_eq((l_d).text, COAX_STR("effects", 7))))
@@ -2009,12 +2030,12 @@ static int64_t coax_p_PS_proc(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
     else
     if (coax_string_eq((l_d).text, COAX_STR("refusal_only", 12)))
     {
-      if (((*coax_elem_v_t_PS_Node(l_n, l_id, 565))).refusal_only)
+      if (((*coax_elem_v_t_PS_Node(l_n, l_id, 567))).refusal_only)
       {
         coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("#refusal_only is repeated", 25), COAX_STR("", 0));
         return INT64_C(0);
       }
-      ((*coax_elem_v_t_PS_Node(l_n, l_id, 565))).refusal_only = 1;
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 567))).refusal_only = 1;
     }
     else
     if (coax_string_eq((l_d).text, COAX_STR("ref_of", 6)))
@@ -2027,30 +2048,57 @@ static int64_t coax_p_PS_proc(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
       coax_p_PS_stack_bound_decl(l_t, l_n, l_s, l_out, l_id, l_d);
     }
     else
+    if (coax_string_eq((l_d).text, COAX_STR("no_traps", 8)))
+    {
+      if (((*coax_elem_v_t_PS_Node(l_n, l_id, 570))).no_traps)
+      {
+        coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("#no_traps is repeated", 21), COAX_STR("", 0));
+        return INT64_C(0);
+      }
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 570))).no_traps = 1;
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 570))).no_traps_loc = (l_d).loc;
+    }
+    else
+    if (coax_string_eq((l_d).text, COAX_STR("total", 5)))
+    {
+      if (((*coax_elem_v_t_PS_Node(l_n, l_id, 571))).total_decl)
+      {
+        coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("#total is repeated", 18), COAX_STR("", 0));
+        return INT64_C(0);
+      }
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 571))).total_decl = 1;
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 571))).total_loc = (l_d).loc;
+    }
+    else
+    if (coax_string_eq((l_d).text, COAX_STR("decreases", 9)))
+    {
+      coax_p_PS_decreases_decl(l_t, l_n, l_s, l_out, l_id, l_d);
+    }
+    else
     if (coax_string_eq((l_d).text, COAX_STR("export_c", 8)))
     {
-      ((*coax_elem_v_t_PS_Node(l_n, l_id, 568))).flag = 1;
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 573))).flag = 1;
     }
     else
     if (coax_string_eq((l_d).text, COAX_STR("inline", 6)))
     {
-      if ((((*coax_elem_v_t_PS_Node(l_n, l_id, 569))).op == ((uint32_t)UINT64_C(2))) || (((*coax_elem_v_t_PS_Node(l_n, l_id, 569))).op == ((uint32_t)UINT64_C(3))))
+      if ((((*coax_elem_v_t_PS_Node(l_n, l_id, 574))).op == ((uint32_t)UINT64_C(2))) || (((*coax_elem_v_t_PS_Node(l_n, l_id, 574))).op == ((uint32_t)UINT64_C(3))))
       {
         coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("#inline cannot be combined with #bpf_helper", 43), COAX_STR("", 0));
         return INT64_C(0);
       }
-      ((*coax_elem_v_t_PS_Node(l_n, l_id, 569))).op = ((uint32_t)UINT64_C(1));
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 574))).op = ((uint32_t)UINT64_C(1));
     }
     else
     if (coax_string_eq((l_d).text, COAX_STR("bpf_sec", 7)))
     {
-      if ((((*coax_elem_v_t_PS_Node(l_n, l_id, 571))).name2).count != INT64_C(0))
+      if ((((*coax_elem_v_t_PS_Node(l_n, l_id, 576))).name2).count != INT64_C(0))
       {
         coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("#bpf_sec is repeated", 20), COAX_STR("", 0));
         return INT64_C(0);
       }
       coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(8)), COAX_STR("after #bpf_sec", 14));
-      if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 572))).code, COAX_STR("", 0)))
+      if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 577))).code, COAX_STR("", 0)))
       {
         return INT64_C(0);
       }
@@ -2061,18 +2109,18 @@ static int64_t coax_p_PS_proc(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
         return INT64_C(0);
       }
       coax_p_PS_skip(l_t, l_s);
-      ((*coax_elem_v_t_PS_Node(l_n, l_id, 575))).name2 = (l_sec).text;
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 580))).name2 = (l_sec).text;
       coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(9)), COAX_STR("after the #bpf_sec section name", 31));
     }
     else
     if (coax_string_eq((l_d).text, COAX_STR("bpf_helper", 10)))
     {
-      if ((((*coax_elem_v_t_PS_Node(l_n, l_id, 577))).op == ((uint32_t)UINT64_C(2))) || (((*coax_elem_v_t_PS_Node(l_n, l_id, 577))).op == ((uint32_t)UINT64_C(3))))
+      if ((((*coax_elem_v_t_PS_Node(l_n, l_id, 582))).op == ((uint32_t)UINT64_C(2))) || (((*coax_elem_v_t_PS_Node(l_n, l_id, 582))).op == ((uint32_t)UINT64_C(3))))
       {
         coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("#bpf_helper is repeated", 23), COAX_STR("", 0));
         return INT64_C(0);
       }
-      if (((*coax_elem_v_t_PS_Node(l_n, l_id, 578))).op == ((uint32_t)UINT64_C(1)))
+      if (((*coax_elem_v_t_PS_Node(l_n, l_id, 583))).op == ((uint32_t)UINT64_C(1)))
       {
         coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("#bpf_helper cannot be combined with #inline", 43), COAX_STR("", 0));
         return INT64_C(0);
@@ -2084,14 +2132,14 @@ static int64_t coax_p_PS_proc(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
         if ((((l_arg).kind == ((uint32_t)UINT64_C(3))) && ((l_arg).value >= UINT64_C(1))) && ((l_arg).value <= UINT64_C(1024)))
         {
           coax_p_PS_skip(l_t, l_s);
-          ((*coax_elem_v_t_PS_Node(l_n, l_id, 581))).op = ((uint32_t)UINT64_C(3));
-          ((*coax_elem_v_t_PS_Node(l_n, l_id, 581))).value = (l_arg).value;
+          ((*coax_elem_v_t_PS_Node(l_n, l_id, 586))).op = ((uint32_t)UINT64_C(3));
+          ((*coax_elem_v_t_PS_Node(l_n, l_id, 586))).value = (l_arg).value;
         }
         else
         if (((l_arg).kind == ((uint32_t)UINT64_C(5))) && (coax_string_eq((l_arg).text, COAX_STR("kfunc", 5))))
         {
           coax_p_PS_skip(l_t, l_s);
-          ((*coax_elem_v_t_PS_Node(l_n, l_id, 582))).op = ((uint32_t)UINT64_C(2));
+          ((*coax_elem_v_t_PS_Node(l_n, l_id, 587))).op = ((uint32_t)UINT64_C(2));
         }
         else
         {
@@ -2102,19 +2150,19 @@ static int64_t coax_p_PS_proc(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
       }
       else
       {
-        ((*coax_elem_v_t_PS_Node(l_n, l_id, 585))).op = ((uint32_t)UINT64_C(2));
+        ((*coax_elem_v_t_PS_Node(l_n, l_id, 590))).op = ((uint32_t)UINT64_C(2));
       }
     }
     else
     if (coax_string_eq((l_d).text, COAX_STR("foreign", 7)))
     {
-      if (((*coax_elem_v_t_PS_Node(l_n, l_id, 586))).flag2)
+      if (((*coax_elem_v_t_PS_Node(l_n, l_id, 591))).flag2)
       {
         coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("#foreign is repeated", 20), COAX_STR("", 0));
         return INT64_C(0);
       }
-      ((*coax_elem_v_t_PS_Node(l_n, l_id, 586))).flag2 = 1;
-      if (((*coax_elem_v_t_PS_Node(l_n, l_id, 586))).flag)
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 591))).flag2 = 1;
+      if (((*coax_elem_v_t_PS_Node(l_n, l_id, 591))).flag)
       {
         coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("a procedure is either #foreign or #export_c, not both", 53), COAX_STR("", 0));
         return INT64_C(0);
@@ -2123,28 +2171,28 @@ static int64_t coax_p_PS_proc(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
     else
     {
       coax_a3_string l_parts = ((coax_a3_string){{COAX_STR("#", 1), (l_d).text, COAX_STR(" is not supported on procedures by coax0 yet", 44)}});
-      coax_p_PS_error(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("", 0), coax_mkview_v_string((l_parts).e, 3, 0, 3, 587));
+      coax_p_PS_error(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("", 0), coax_mkview_v_string((l_parts).e, 3, 0, 3, 592));
       return INT64_C(0);
     }
   }
-  if ((((*coax_elem_v_t_PS_Node(l_n, l_id, 590))).op == ((uint32_t)UINT64_C(1))) && (((*coax_elem_v_t_PS_Node(l_n, l_id, 590))).flag || ((*coax_elem_v_t_PS_Node(l_n, l_id, 590))).flag2))
+  if ((((*coax_elem_v_t_PS_Node(l_n, l_id, 595))).op == ((uint32_t)UINT64_C(1))) && (((*coax_elem_v_t_PS_Node(l_n, l_id, 595))).flag || ((*coax_elem_v_t_PS_Node(l_n, l_id, 595))).flag2))
   {
     coax_p_PS_fail(l_s, l_out, (l_name).loc, COAX_STR("E0210", 5), COAX_STR("#inline is for a procedure only this program calls, not #export_c or #foreign", 77), COAX_STR("", 0));
     return INT64_C(0);
   }
-  if (((((*coax_elem_v_t_PS_Node(l_n, l_id, 591))).name2).count != INT64_C(0)) && (((((*coax_elem_v_t_PS_Node(l_n, l_id, 591))).flag2 || (((*coax_elem_v_t_PS_Node(l_n, l_id, 591))).op == ((uint32_t)UINT64_C(1)))) || (((*coax_elem_v_t_PS_Node(l_n, l_id, 591))).op == ((uint32_t)UINT64_C(2)))) || (((*coax_elem_v_t_PS_Node(l_n, l_id, 591))).op == ((uint32_t)UINT64_C(3)))))
+  if (((((*coax_elem_v_t_PS_Node(l_n, l_id, 596))).name2).count != INT64_C(0)) && (((((*coax_elem_v_t_PS_Node(l_n, l_id, 596))).flag2 || (((*coax_elem_v_t_PS_Node(l_n, l_id, 596))).op == ((uint32_t)UINT64_C(1)))) || (((*coax_elem_v_t_PS_Node(l_n, l_id, 596))).op == ((uint32_t)UINT64_C(2)))) || (((*coax_elem_v_t_PS_Node(l_n, l_id, 596))).op == ((uint32_t)UINT64_C(3)))))
   {
     coax_p_PS_fail(l_s, l_out, (l_name).loc, COAX_STR("E0210", 5), COAX_STR("#bpf_sec cannot be combined with #foreign, #inline or #bpf_helper", 65), COAX_STR("", 0));
     return INT64_C(0);
   }
-  if (((((*coax_elem_v_t_PS_Node(l_n, l_id, 592))).op == ((uint32_t)UINT64_C(2))) || (((*coax_elem_v_t_PS_Node(l_n, l_id, 592))).op == ((uint32_t)UINT64_C(3)))) && (!((*coax_elem_v_t_PS_Node(l_n, l_id, 592))).flag2))
+  if (((((*coax_elem_v_t_PS_Node(l_n, l_id, 597))).op == ((uint32_t)UINT64_C(2))) || (((*coax_elem_v_t_PS_Node(l_n, l_id, 597))).op == ((uint32_t)UINT64_C(3)))) && (!((*coax_elem_v_t_PS_Node(l_n, l_id, 597))).flag2))
   {
     coax_p_PS_fail(l_s, l_out, (l_name).loc, COAX_STR("E0210", 5), COAX_STR("#bpf_helper requires #foreign", 29), COAX_STR("", 0));
     return INT64_C(0);
   }
-  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 593))).flag2)
+  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 598))).flag2)
   {
-    if (((*coax_elem_v_t_PS_Node(l_n, l_id, 594))).flag)
+    if (((*coax_elem_v_t_PS_Node(l_n, l_id, 599))).flag)
     {
       coax_p_PS_fail(l_s, l_out, (l_name).loc, COAX_STR("E0210", 5), COAX_STR("a procedure is either #foreign or #export_c, not both", 53), COAX_STR("", 0));
       return INT64_C(0);
@@ -2152,48 +2200,48 @@ static int64_t coax_p_PS_proc(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after #foreign; a foreign procedure has no body", 47));
     return coax_p_PS_valid(l_s, l_id);
   }
-  coax_t76 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 597))).b);
+  coax_t76 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 602))).b);
   *coax_t76 = coax_p_PS_block(l_t, l_n, l_s, l_out);
   return coax_p_PS_valid(l_s, l_id);
 }
 
 static void coax_p_PS_effect_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id, coax_t_PS_Token l_d) {
-  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 600))).effect_present)
+  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 605))).effect_present)
   {
     coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0940", 5), COAX_STR("a procedure has one effect declaration", 38), COAX_STR("", 0));
     return;
   }
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 601))).effect_present = 1;
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 601))).pure_decl = (coax_string_eq((l_d).text, COAX_STR("pure", 4)));
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 601))).effect_loc = (l_d).loc;
-  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 601))).pure_decl)
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 606))).effect_present = 1;
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 606))).pure_decl = (coax_string_eq((l_d).text, COAX_STR("pure", 4)));
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 606))).effect_loc = (l_d).loc;
+  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 606))).pure_decl)
   {
     return;
   }
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(8)), COAX_STR("after #effects", 14));
   int64_t l_last = INT64_C(0);
-  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(9)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 603))).code, COAX_STR("", 0))))
+  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(9)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 608))).code, COAX_STR("", 0))))
   {
     coax_t_PS_Token l_word = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("an effect capability name", 25));
-    int64_t l_q = ((*coax_elem_v_t_PS_Node(l_n, l_id, 604))).effect_head;
+    int64_t l_q = ((*coax_elem_v_t_PS_Node(l_n, l_id, 609))).effect_head;
     while (l_q != INT64_C(0))
     {
-      if (coax_string_eq(((*coax_elem_v_t_PS_Node(l_n, l_q, 605))).name, (l_word).text))
+      if (coax_string_eq(((*coax_elem_v_t_PS_Node(l_n, l_q, 610))).name, (l_word).text))
       {
         coax_p_PS_fail(l_s, l_out, (l_word).loc, COAX_STR("E0940", 5), COAX_STR("an effect capability is listed twice", 36), COAX_STR("", 0));
         return;
       }
-      l_q = ((*coax_elem_v_t_PS_Node(l_n, l_q, 605))).next;
+      l_q = ((*coax_elem_v_t_PS_Node(l_n, l_q, 610))).next;
     }
     int64_t l_e = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(80)), (l_word).loc);
-    ((*coax_elem_v_t_PS_Node(l_n, l_e, 606))).name = (l_word).text;
+    ((*coax_elem_v_t_PS_Node(l_n, l_e, 611))).name = (l_word).text;
     if (l_last == INT64_C(0))
     {
-      ((*coax_elem_v_t_PS_Node(l_n, l_id, 606))).effect_head = l_e;
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 611))).effect_head = l_e;
     }
     else
     {
-      ((*coax_elem_v_t_PS_Node(l_n, l_last, 606))).next = l_e;
+      ((*coax_elem_v_t_PS_Node(l_n, l_last, 611))).next = l_e;
     }
     l_last = l_e;
     if (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(14))))
@@ -2215,25 +2263,25 @@ static void coax_p_PS_contract_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n,
   int64_t l_expr = coax_p_PS_expression(l_t, l_n, l_s, l_out);
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(9)), COAX_STR("after contract expression", 25));
   int64_t l_c = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(82)), (l_d).loc);
-  ((*coax_elem_v_t_PS_Node(l_n, l_c, 613))).flag = (coax_string_eq((l_d).text, COAX_STR("ensures", 7)));
-  ((*coax_elem_v_t_PS_Node(l_n, l_c, 613))).a = l_expr;
-  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 614))).contract_head == INT64_C(0))
+  ((*coax_elem_v_t_PS_Node(l_n, l_c, 618))).flag = (coax_string_eq((l_d).text, COAX_STR("ensures", 7)));
+  ((*coax_elem_v_t_PS_Node(l_n, l_c, 618))).a = l_expr;
+  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 619))).contract_head == INT64_C(0))
   {
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 614))).contract_head = l_c;
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 619))).contract_head = l_c;
     return;
   }
-  int64_t l_at = ((*coax_elem_v_t_PS_Node(l_n, l_id, 615))).contract_head;
-  while (((*coax_elem_v_t_PS_Node(l_n, l_at, 615))).next != INT64_C(0))
+  int64_t l_at = ((*coax_elem_v_t_PS_Node(l_n, l_id, 620))).contract_head;
+  while (((*coax_elem_v_t_PS_Node(l_n, l_at, 620))).next != INT64_C(0))
   {
-    l_at = ((*coax_elem_v_t_PS_Node(l_n, l_at, 615))).next;
+    l_at = ((*coax_elem_v_t_PS_Node(l_n, l_at, 620))).next;
   }
-  ((*coax_elem_v_t_PS_Node(l_n, l_at, 615))).next = l_c;
+  ((*coax_elem_v_t_PS_Node(l_n, l_at, 620))).next = l_c;
 }
 
 static void coax_p_PS_ref_of_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id, coax_t_PS_Token l_d) {
   coax_string * coax_t77;
   coax_string * coax_t78;
-  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 618))).ref_of != INT64_C(0))
+  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 623))).ref_of != INT64_C(0))
   {
     coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("#ref_of is repeated", 19), COAX_STR("", 0));
     return;
@@ -2241,17 +2289,17 @@ static void coax_p_PS_ref_of_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, c
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(8)), COAX_STR("after #ref_of", 13));
   coax_t_PS_Token l_target = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("a scalar reference procedure name", 33));
   int64_t l_r = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(83)), (l_d).loc);
-  ((*coax_elem_v_t_PS_Node(l_n, l_r, 621))).loc2 = (l_target).loc;
-  ((*coax_elem_v_t_PS_Node(l_n, l_r, 621))).name = (l_target).text;
+  ((*coax_elem_v_t_PS_Node(l_n, l_r, 626))).loc2 = (l_target).loc;
+  ((*coax_elem_v_t_PS_Node(l_n, l_r, 626))).name = (l_target).text;
   if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(20))) && ((coax_p_PS_peek(l_t, l_s, INT64_C(1))).kind == ((uint32_t)UINT64_C(1))))
   {
     coax_p_PS_skip(l_t, l_s);
-    coax_t77 = &(((*coax_elem_v_t_PS_Node(l_n, l_r, 622))).name2);
-    *coax_t77 = ((*coax_elem_v_t_PS_Node(l_n, l_r, 622))).name;
-    coax_t78 = &(((*coax_elem_v_t_PS_Node(l_n, l_r, 622))).name);
+    coax_t77 = &(((*coax_elem_v_t_PS_Node(l_n, l_r, 627))).name2);
+    *coax_t77 = ((*coax_elem_v_t_PS_Node(l_n, l_r, 627))).name;
+    coax_t78 = &(((*coax_elem_v_t_PS_Node(l_n, l_r, 627))).name);
     *coax_t78 = (coax_p_PS_take(l_t, l_s)).text;
   }
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 623))).ref_of = l_r;
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 628))).ref_of = l_r;
   while (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(14))))
   {
     coax_p_PS_skip(l_t, l_s);
@@ -2260,27 +2308,27 @@ static void coax_p_PS_ref_of_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, c
     _Bool l_is_abs = (coax_string_eq((l_key).text, COAX_STR("abs_tol", 7)));
     if (l_is_ulp)
     {
-      if (((*coax_elem_v_t_PS_Node(l_n, l_r, 628))).flag)
+      if (((*coax_elem_v_t_PS_Node(l_n, l_r, 633))).flag)
       {
         coax_p_PS_fail(l_s, l_out, (l_key).loc, COAX_STR("E0714", 5), COAX_STR("duplicate #ref_of tolerance key", 31), COAX_STR("", 0));
         return;
       }
-      ((*coax_elem_v_t_PS_Node(l_n, l_r, 628))).flag = 1;
+      ((*coax_elem_v_t_PS_Node(l_n, l_r, 633))).flag = 1;
     }
     else
     if (l_is_abs)
     {
-      if (((*coax_elem_v_t_PS_Node(l_n, l_r, 629))).flag2)
+      if (((*coax_elem_v_t_PS_Node(l_n, l_r, 634))).flag2)
       {
         coax_p_PS_fail(l_s, l_out, (l_key).loc, COAX_STR("E0714", 5), COAX_STR("duplicate #ref_of tolerance key", 31), COAX_STR("", 0));
         return;
       }
-      ((*coax_elem_v_t_PS_Node(l_n, l_r, 629))).flag2 = 1;
+      ((*coax_elem_v_t_PS_Node(l_n, l_r, 634))).flag2 = 1;
     }
     else
     if (coax_string_eq((l_key).text, COAX_STR("rel_tol", 7)))
     {
-      if (((*coax_elem_v_t_PS_Node(l_n, l_r, 630))).a != INT64_C(0))
+      if (((*coax_elem_v_t_PS_Node(l_n, l_r, 635))).a != INT64_C(0))
       {
         coax_p_PS_fail(l_s, l_out, (l_key).loc, COAX_STR("E0714", 5), COAX_STR("duplicate #ref_of tolerance key", 31), COAX_STR("", 0));
         return;
@@ -2301,7 +2349,7 @@ static void coax_p_PS_ref_of_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, c
         return;
       }
       coax_p_PS_skip(l_t, l_s);
-      ((*coax_elem_v_t_PS_Node(l_n, l_r, 636))).value = (l_val).value;
+      ((*coax_elem_v_t_PS_Node(l_n, l_r, 641))).value = (l_val).value;
     }
     else
     {
@@ -2314,13 +2362,13 @@ static void coax_p_PS_ref_of_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, c
       double l_fv = (((l_val).kind == ((uint32_t)UINT64_C(4))) ? (l_val).floating : ((double)((l_val).value)));
       if (l_is_abs)
       {
-        ((*coax_elem_v_t_PS_Node(l_n, l_r, 641))).floating = l_fv;
+        ((*coax_elem_v_t_PS_Node(l_n, l_r, 646))).floating = l_fv;
       }
       else
       {
         int64_t l_ext = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(83)), (l_val).loc);
-        ((*coax_elem_v_t_PS_Node(l_n, l_ext, 642))).floating = l_fv;
-        ((*coax_elem_v_t_PS_Node(l_n, l_r, 642))).a = l_ext;
+        ((*coax_elem_v_t_PS_Node(l_n, l_ext, 647))).floating = l_fv;
+        ((*coax_elem_v_t_PS_Node(l_n, l_r, 647))).a = l_ext;
       }
     }
   }
@@ -2329,7 +2377,7 @@ static void coax_p_PS_ref_of_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, c
 
 static void coax_p_PS_stack_bound_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id, coax_t_PS_Token l_d) {
   int64_t * coax_t79;
-  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 649))).has_stack_bound)
+  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 654))).has_stack_bound)
   {
     coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0949", 5), COAX_STR("#stack_bound is repeated", 24), COAX_STR("", 0));
   }
@@ -2356,30 +2404,84 @@ static void coax_p_PS_stack_bound_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l
       else
       {
         coax_p_PS_skip(l_t, l_s);
-        ((*coax_elem_v_t_PS_Node(l_n, l_id, 657))).has_stack_bound = 1;
-        coax_t79 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 657))).stack_bound);
-        *coax_t79 = ((int64_t)coax_cast_us((uint64_t)((l_arg).value), INT64_C(9223372036854775807), 657));
-        ((*coax_elem_v_t_PS_Node(l_n, l_id, 657))).stack_bound_loc = (l_d).loc;
+        ((*coax_elem_v_t_PS_Node(l_n, l_id, 662))).has_stack_bound = 1;
+        coax_t79 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 662))).stack_bound);
+        *coax_t79 = ((int64_t)coax_cast_us((uint64_t)((l_arg).value), INT64_C(9223372036854775807), 662));
+        ((*coax_elem_v_t_PS_Node(l_n, l_id, 662))).stack_bound_loc = (l_d).loc;
       }
     }
   }
 }
 
+static void coax_p_PS_decreases_decl(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id, coax_t_PS_Token l_d) {
+  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 667))).decreases_head != INT64_C(0))
+  {
+    coax_p_PS_fail(l_s, l_out, (l_d).loc, COAX_STR("E0921", 5), COAX_STR("#decreases is repeated", 22), COAX_STR("", 0));
+    return;
+  }
+  if (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(8))))
+  {
+    coax_p_PS_fail(l_s, l_out, (coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc, COAX_STR("E0921", 5), COAX_STR("expected '(' after #decreases", 29), COAX_STR("", 0));
+    return;
+  }
+  coax_p_PS_skip(l_t, l_s);
+  if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(9))))
+  {
+    coax_p_PS_fail(l_s, l_out, (coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc, COAX_STR("E0921", 5), COAX_STR("#decreases requires at least one integer termination measure", 60), COAX_STR("", 0));
+    return;
+  }
+  int64_t l_last = INT64_C(0);
+  while (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 672))).code, COAX_STR("", 0)))
+  {
+    int64_t l_e = coax_p_PS_expression(l_t, l_n, l_s, l_out);
+    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 673))).code, COAX_STR("", 0)))
+    {
+      return;
+    }
+    if (l_last == INT64_C(0))
+    {
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 674))).decreases_head = l_e;
+    }
+    else
+    {
+      ((*coax_elem_v_t_PS_Node(l_n, l_last, 674))).next = l_e;
+    }
+    l_last = l_e;
+    if (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(14))))
+    {
+      break;
+    }
+    coax_p_PS_skip(l_t, l_s);
+    if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(9))))
+    {
+      coax_p_PS_fail(l_s, l_out, (coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc, COAX_STR("E0921", 5), COAX_STR("expected expression after ',' in #decreases", 43), COAX_STR("", 0));
+      return;
+    }
+  }
+  if (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(9))))
+  {
+    coax_p_PS_fail(l_s, l_out, (coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc, COAX_STR("E0921", 5), COAX_STR("expected ')' after #decreases", 29), COAX_STR("", 0));
+    return;
+  }
+  coax_p_PS_skip(l_t, l_s);
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 679))).decreases_loc = (l_d).loc;
+}
+
 static int64_t coax_p_PS_union(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, coax_t_PS_Token l_name) {
   int64_t * coax_t80;
   int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(77)), (l_name).loc);
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 662))).name = (l_name).text;
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 682))).name = (l_name).text;
   coax_p_PS_skip(l_t, l_s);
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(10)), COAX_STR("to start the union alternatives", 31));
-  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(11)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 663))).code, COAX_STR("", 0))))
+  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(11)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 683))).code, COAX_STR("", 0))))
   {
     coax_t_PS_Token l_word = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("a union alternative name", 24));
     int64_t l_v = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(78)), (l_word).loc);
-    ((*coax_elem_v_t_PS_Node(l_n, l_v, 664))).name = (l_word).text;
+    ((*coax_elem_v_t_PS_Node(l_n, l_v, 684))).name = (l_word).text;
     if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(16))))
     {
       coax_p_PS_skip(l_t, l_s);
-      coax_t80 = &(((*coax_elem_v_t_PS_Node(l_n, l_v, 665))).a);
+      coax_t80 = &(((*coax_elem_v_t_PS_Node(l_n, l_v, 685))).a);
       *coax_t80 = coax_p_PS_type(l_t, l_n, l_s, l_out);
     }
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after the union alternative", 27));
@@ -2391,18 +2493,18 @@ static int64_t coax_p_PS_union(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax
 
 static int64_t coax_p_PS_struct(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, coax_t_PS_Token l_name) {
   int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(66)), (l_name).loc);
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 684))).name = (l_name).text;
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 704))).name = (l_name).text;
   coax_p_PS_skip(l_t, l_s);
   if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(6))) && (coax_string_eq((coax_p_PS_peek(l_t, l_s, INT64_C(0))).text, COAX_STR("persisted", 9))))
   {
     coax_p_PS_skip(l_t, l_s);
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 685))).flag = 1;
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 705))).flag = 1;
   }
   if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(6))))
   {
     coax_t_PS_Token l_d = coax_p_PS_peek(l_t, l_s, INT64_C(0));
     coax_a3_string l_parts = ((coax_a3_string){{COAX_STR("#", 1), (l_d).text, COAX_STR(" on structs is not supported by coax0 yet", 41)}});
-    coax_p_PS_error(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("", 0), coax_mkview_v_string((l_parts).e, 3, 0, 3, 686));
+    coax_p_PS_error(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("", 0), coax_mkview_v_string((l_parts).e, 3, 0, 3, 706));
     return INT64_C(0);
   }
   if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(8))))
@@ -2411,13 +2513,13 @@ static int64_t coax_p_PS_struct(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coa
   }
   if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(6))) && (coax_string_eq((coax_p_PS_peek(l_t, l_s, INT64_C(0))).text, COAX_STR("persisted", 9))))
   {
-    if (((*coax_elem_v_t_PS_Node(l_n, l_id, 688))).flag)
+    if (((*coax_elem_v_t_PS_Node(l_n, l_id, 708))).flag)
     {
       coax_p_PS_fail(l_s, l_out, (coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc, COAX_STR("E0210", 5), COAX_STR("#persisted is repeated", 22), COAX_STR("", 0));
       return INT64_C(0);
     }
     coax_p_PS_skip(l_t, l_s);
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 688))).flag = 1;
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 708))).flag = 1;
   }
   if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(7))))
   {
@@ -2441,7 +2543,7 @@ static void coax_p_PS_physical(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax
   {
     coax_p_PS_quantity(l_t, l_n, l_s, l_out, l_id);
   }
-  if ((coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 702))).code, COAX_STR("", 0))) && coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(7))))
+  if ((coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 722))).code, COAX_STR("", 0))) && coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(7))))
   {
     coax_t_PS_Token l_a = coax_p_PS_peek(l_t, l_s, INT64_C(0));
     coax_p_PS_fail(l_s, l_out, (l_a).loc, COAX_STR("E0832", 5), COAX_STR("a struct has at most one physical annotation", 44), COAX_STR("", 0));
@@ -2505,7 +2607,7 @@ static void coax_p_PS_frame(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(8)), COAX_STR("after @frame", 12));
   uint64_t l_seen = UINT64_C(0);
   coax_a4_s64 l_frame = ((coax_a4_s64){0});
-  while (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 713))).code, COAX_STR("", 0)))
+  while (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 733))).code, COAX_STR("", 0)))
   {
     coax_t_PS_Token l_name = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("a frame metadata name", 21));
     coax_a4_string l_names = ((coax_a4_string){{COAX_STR("handedness", 10), COAX_STR("convention", 10), COAX_STR("continuity", 10), COAX_STR("min_precision", 13)}});
@@ -2515,7 +2617,7 @@ static void coax_p_PS_frame(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_
       int64_t coax_hi81 = INT64_C(4);
       for (int64_t l_i = coax_lo81; l_i < coax_hi81; l_i++)
       {
-        if (coax_string_eq((l_name).text, (l_names).e[coax_index(l_i, 4, 715)]))
+        if (coax_string_eq((l_name).text, (l_names).e[(int64_t)(l_i)]))
         {
           l_at = l_i;
         }
@@ -2526,7 +2628,7 @@ static void coax_p_PS_frame(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_
       coax_p_PS_fail(l_s, l_out, (l_name).loc, COAX_STR("E0832", 5), COAX_STR("unknown frame metadata name", 27), COAX_STR("handedness, convention, continuity and min_precision are required", 65));
       return;
     }
-    uint64_t l_bit = coax_shl_u64(UINT64_C(1), (int64_t)(l_at), 717);
+    uint64_t l_bit = coax_shl_u64(UINT64_C(1), (int64_t)(l_at), 737);
     if (((uint64_t)(l_seen & l_bit)) != UINT64_C(0))
     {
       coax_p_PS_fail(l_s, l_out, (l_name).loc, COAX_STR("E0832", 5), COAX_STR("frame metadata is repeated", 26), COAX_STR("", 0));
@@ -2546,7 +2648,7 @@ static void coax_p_PS_frame(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_
       coax_p_PS_fail(l_s, l_out, (l_value).loc, COAX_STR("E0832", 5), COAX_STR("unsupported frame metadata value", 32), COAX_STR("", 0));
       return;
     }
-    (l_frame).e[coax_index(l_at, 4, 720)] = l_word;
+    (l_frame).e[coax_index(l_at, 4, 740)] = l_word;
     if (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(14))))
     {
       break;
@@ -2554,7 +2656,7 @@ static void coax_p_PS_frame(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_
     coax_p_PS_skip(l_t, l_s);
   }
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(9)), COAX_STR("after the frame metadata", 24));
-  if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 723))).code, COAX_STR("", 0)))
+  if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 743))).code, COAX_STR("", 0)))
   {
     return;
   }
@@ -2563,13 +2665,13 @@ static void coax_p_PS_frame(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_
     coax_p_PS_fail(l_s, l_out, (l_a).loc, COAX_STR("E0832", 5), COAX_STR("incomplete frame metadata", 25), COAX_STR("all four literal metadata names are required", 44));
     return;
   }
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 725))).frame_decl = 1;
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 725))).frame = l_frame;
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 745))).frame_decl = 1;
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 745))).frame = l_frame;
 }
 
 static void coax_p_PS_id(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id) {
   coax_p_PS_skip(l_t, l_s);
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 729))).quantity = ((uint8_t)UINT64_C(3));
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 749))).quantity = ((uint8_t)UINT64_C(3));
   if (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(8))))
   {
     return;
@@ -2583,14 +2685,14 @@ static void coax_p_PS_id(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_P
   }
   coax_p_PS_skip(l_t, l_s);
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(9)), COAX_STR("after @id(ordered)", 18));
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 733))).quantity = ((uint8_t)UINT64_C(4));
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 753))).quantity = ((uint8_t)UINT64_C(4));
 }
 
 static void coax_p_PS_quantity(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id) {
   coax_t_PS_Token l_a = coax_p_PS_take(l_t, l_s);
   if (coax_string_eq((l_a).text, COAX_STR("builtin_quantity", 16)))
   {
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 736))).quantity = ((uint8_t)UINT64_C(2));
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 756))).quantity = ((uint8_t)UINT64_C(2));
     return;
   }
   if (!coax_string_eq((l_a).text, COAX_STR("unit", 4)))
@@ -2598,11 +2700,11 @@ static void coax_p_PS_quantity(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax
     coax_p_PS_fail(l_s, l_out, (l_a).loc, COAX_STR("E0820", 5), COAX_STR("unsupported physical annotation", 31), COAX_STR("use @unit or @builtin_quantity", 30));
     return;
   }
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 738))).quantity = ((uint8_t)UINT64_C(1));
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 758))).quantity = ((uint8_t)UINT64_C(1));
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(8)), COAX_STR("after @unit", 11));
   uint64_t l_seen = UINT64_C(0);
   coax_a6_s64 l_u = ((coax_a6_s64){0});
-  while (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 739))).code, COAX_STR("", 0)))
+  while (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 759))).code, COAX_STR("", 0)))
   {
     coax_t_PS_Token l_name = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("a unit metadata name", 20));
     coax_a6_string l_names = ((coax_a6_string){{COAX_STR("mass", 4), COAX_STR("length", 6), COAX_STR("time", 4), COAX_STR("angle", 5), COAX_STR("numerator", 9), COAX_STR("denominator", 11)}});
@@ -2612,7 +2714,7 @@ static void coax_p_PS_quantity(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax
       int64_t coax_hi82 = INT64_C(6);
       for (int64_t l_i = coax_lo82; l_i < coax_hi82; l_i++)
       {
-        if (coax_string_eq((l_name).text, (l_names).e[coax_index(l_i, 6, 741)]))
+        if (coax_string_eq((l_name).text, (l_names).e[(int64_t)(l_i)]))
         {
           l_at = l_i;
         }
@@ -2623,7 +2725,7 @@ static void coax_p_PS_quantity(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax
       coax_p_PS_fail(l_s, l_out, (l_name).loc, COAX_STR("E0820", 5), COAX_STR("unknown unit metadata name", 26), COAX_STR("mass, length, time, angle, numerator and denominator are required", 65));
       return;
     }
-    uint64_t l_bit = coax_shl_u64(UINT64_C(1), (int64_t)(l_at), 743);
+    uint64_t l_bit = coax_shl_u64(UINT64_C(1), (int64_t)(l_at), 763);
     if (((uint64_t)(l_seen & l_bit)) != UINT64_C(0))
     {
       coax_p_PS_fail(l_s, l_out, (l_name).loc, COAX_STR("E0820", 5), COAX_STR("unit metadata is repeated", 25), COAX_STR("", 0));
@@ -2643,12 +2745,12 @@ static void coax_p_PS_quantity(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax
       coax_p_PS_fail(l_s, l_out, (l_value).loc, COAX_STR("E0820", 5), COAX_STR("unit metadata requires a bounded integer literal", 48), COAX_STR("", 0));
       return;
     }
-    int64_t l_number = ((int64_t)coax_cast_us((uint64_t)((l_value).value), INT64_C(9223372036854775807), 746));
+    int64_t l_number = ((int64_t)coax_cast_us((uint64_t)((l_value).value), INT64_C(9223372036854775807), 766));
     if (l_negative)
     {
-      l_number = coax_neg_s64(l_number, 746);
+      l_number = ((int64_t)((uint64_t)0 - (uint64_t)(l_number)));
     }
-    (l_u).e[coax_index(l_at, 6, 747)] = l_number;
+    (l_u).e[coax_index(l_at, 6, 767)] = l_number;
     if (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(14))))
     {
       break;
@@ -2661,7 +2763,7 @@ static void coax_p_PS_quantity(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax
     coax_p_PS_fail(l_s, l_out, (l_a).loc, COAX_STR("E0820", 5), COAX_STR("invalid or incomplete unit metadata", 35), COAX_STR("exponents \342\210\2228..8; positive scale 1..1048576; all six names required", 68));
     return;
   }
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 750))).unit = l_u;
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 770))).unit = l_u;
 }
 
 static void coax_p_PS_struct_params(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id) {
@@ -2670,7 +2772,7 @@ static void coax_p_PS_struct_params(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n,
   coax_string coax_t85;
   coax_p_PS_skip(l_t, l_s);
   int64_t l_last = INT64_C(0);
-  while (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 756))).code, COAX_STR("", 0)))
+  while (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 776))).code, COAX_STR("", 0)))
   {
     coax_t_PS_Token l_v = coax_p_PS_peek(l_t, l_s, INT64_C(0));
     if ((l_v).kind != ((uint32_t)UINT64_C(53)))
@@ -2679,27 +2781,27 @@ static void coax_p_PS_struct_params(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n,
       return;
     }
     int64_t l_p = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(5)), (l_v).loc);
-    coax_t83 = &(((*coax_elem_v_t_PS_Node(l_n, l_p, 759))).name);
+    coax_t83 = &(((*coax_elem_v_t_PS_Node(l_n, l_p, 779))).name);
     *coax_t83 = (coax_p_PS_take(l_t, l_s)).text;
     coax_p_PS_constraint(l_t, l_n, l_s, l_p);
-    int64_t l_q = ((*coax_elem_v_t_PS_Node(l_n, l_id, 760))).d;
+    int64_t l_q = ((*coax_elem_v_t_PS_Node(l_n, l_id, 780))).d;
     while (l_q != INT64_C(0))
     {
-      if (coax_t84 = ((*coax_elem_v_t_PS_Node(l_n, l_q, 760))).name, coax_t85 = ((*coax_elem_v_t_PS_Node(l_n, l_p, 760))).name, (coax_string_eq(coax_t84, coax_t85)))
+      if (coax_t84 = ((*coax_elem_v_t_PS_Node(l_n, l_q, 780))).name, coax_t85 = ((*coax_elem_v_t_PS_Node(l_n, l_p, 780))).name, (coax_string_eq(coax_t84, coax_t85)))
       {
         coax_a3_string l_parts = ((coax_a3_string){{COAX_STR("struct parameter '$", 19), (l_v).text, COAX_STR("' is listed twice", 17)}});
-        coax_p_PS_error(l_s, l_out, (l_v).loc, COAX_STR("E0223", 5), COAX_STR("give each parameter its own name", 32), coax_mkview_v_string((l_parts).e, 3, 0, 3, 760));
+        coax_p_PS_error(l_s, l_out, (l_v).loc, COAX_STR("E0223", 5), COAX_STR("give each parameter its own name", 32), coax_mkview_v_string((l_parts).e, 3, 0, 3, 780));
         return;
       }
-      l_q = ((*coax_elem_v_t_PS_Node(l_n, l_q, 760))).next;
+      l_q = ((*coax_elem_v_t_PS_Node(l_n, l_q, 780))).next;
     }
     if (l_last == INT64_C(0))
     {
-      ((*coax_elem_v_t_PS_Node(l_n, l_id, 761))).d = l_p;
+      ((*coax_elem_v_t_PS_Node(l_n, l_id, 781))).d = l_p;
     }
     else
     {
-      ((*coax_elem_v_t_PS_Node(l_n, l_last, 761))).next = l_p;
+      ((*coax_elem_v_t_PS_Node(l_n, l_last, 781))).next = l_p;
     }
     l_last = l_p;
     if (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(14))))
@@ -2727,16 +2829,16 @@ static void coax_p_PS_discard_range(coax_v_t_PS_Node l_n, int64_t l_first, int64
     int64_t coax_hi86 = l_end;
     for (int64_t l_i = coax_lo86; l_i < coax_hi86; l_i++)
     {
-      (*coax_elem_v_t_PS_Node(l_n, l_i, 777)) = ((coax_t_PS_Node){0});
+      (*coax_elem_v_t_PS_Node(l_n, l_i, 797)) = ((coax_t_PS_Node){0});
     }
   }
 }
 
 static int64_t coax_p_PS_profile_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out) {
   coax_t_PS_Loc l_loc = coax_p_PS_debug_condition(l_t, l_s, l_out);
-  int64_t l_yes_from = coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 779))).used, INT64_C(1), 779);
+  int64_t l_yes_from = coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 799))).used, INT64_C(1), 799);
   int64_t l_yes = coax_p_PS_block(l_t, l_n, l_s, l_out);
-  int64_t l_yes_end = coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 779))).used, INT64_C(1), 779);
+  int64_t l_yes_end = coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 799))).used, INT64_C(1), 799);
   int64_t l_no = ((int64_t)0);
   if (coax_p_PS_kw(l_t, l_s, COAX_STR("else", 4)))
   {
@@ -2747,9 +2849,9 @@ static int64_t coax_p_PS_profile_stmt(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_
   {
     l_no = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(40)), l_loc);
   }
-  if (((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 782))).development)
+  if (((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 802))).development)
   {
-    coax_p_PS_discard_range(l_n, l_yes_end, coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 782))).used, INT64_C(1), 782));
+    coax_p_PS_discard_range(l_n, l_yes_end, coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 802))).used, INT64_C(1), 802));
     return coax_p_PS_valid(l_s, l_yes);
   }
   coax_p_PS_discard_range(l_n, l_yes_from, l_yes_end);
@@ -2760,7 +2862,7 @@ static void coax_p_PS_field_block(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, c
   int64_t * coax_t87;
   int64_t * coax_t88;
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(10)), COAX_STR("to start the struct's fields", 28));
-  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(11)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 787))).code, COAX_STR("", 0))))
+  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(11)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 807))).code, COAX_STR("", 0))))
   {
     coax_t_PS_Token l_token = coax_p_PS_peek(l_t, l_s, INT64_C(0));
     if (((l_token).kind == ((uint32_t)UINT64_C(6))) && (coax_string_eq((l_token).text, COAX_STR("if", 2))))
@@ -2776,37 +2878,37 @@ static void coax_p_PS_field_block(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, c
     coax_t_PS_Token l_f = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("a field name", 12));
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(16)), COAX_STR("after the field name", 20));
     int64_t l_field = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(69)), (l_f).loc);
-    ((*coax_elem_v_t_PS_Node(l_n, l_field, 792))).name = (l_f).text;
-    coax_t87 = &(((*coax_elem_v_t_PS_Node(l_n, l_field, 792))).a);
+    ((*coax_elem_v_t_PS_Node(l_n, l_field, 812))).name = (l_f).text;
+    coax_t87 = &(((*coax_elem_v_t_PS_Node(l_n, l_field, 812))).a);
     *coax_t87 = coax_p_PS_type(l_t, l_n, l_s, l_out);
     if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(6))))
     {
       coax_t_PS_Token l_d = coax_p_PS_take(l_t, l_s);
       if (coax_string_eq((l_d).text, COAX_STR("flat", 4)))
       {
-        ((*coax_elem_v_t_PS_Node(l_n, l_field, 798))).flag = 1;
+        ((*coax_elem_v_t_PS_Node(l_n, l_field, 818))).flag = 1;
       }
       else
       if (coax_string_eq((l_d).text, COAX_STR("depth", 5)))
       {
-        ((*coax_elem_v_t_PS_Node(l_n, l_field, 799))).flag2 = 1;
+        ((*coax_elem_v_t_PS_Node(l_n, l_field, 819))).flag2 = 1;
       }
       else
       if (coax_string_eq((l_d).text, COAX_STR("counter", 7)))
       {
-        ((*coax_elem_v_t_PS_Node(l_n, l_field, 800))).op = ((uint32_t)UINT64_C(1));
+        ((*coax_elem_v_t_PS_Node(l_n, l_field, 820))).op = ((uint32_t)UINT64_C(1));
       }
       else
       {
         coax_a3_string l_parts = ((coax_a3_string){{COAX_STR("#", 1), (l_d).text, COAX_STR(" is not supported on fields", 27)}});
-        coax_p_PS_error(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("", 0), coax_mkview_v_string((l_parts).e, 3, 0, 3, 801));
+        coax_p_PS_error(l_s, l_out, (l_d).loc, COAX_STR("E0210", 5), COAX_STR("", 0), coax_mkview_v_string((l_parts).e, 3, 0, 3, 821));
         return;
       }
     }
     if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(23))))
     {
       coax_p_PS_skip(l_t, l_s);
-      coax_t88 = &(((*coax_elem_v_t_PS_Node(l_n, l_field, 803))).b);
+      coax_t88 = &(((*coax_elem_v_t_PS_Node(l_n, l_field, 823))).b);
       *coax_t88 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
     }
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after the field", 15));
@@ -2820,7 +2922,7 @@ static void coax_p_PS_profile_fields(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n
   int64_t * coax_t90;
   int64_t * coax_t91;
   coax_t_PS_Loc l_loc = coax_p_PS_debug_condition(l_t, l_s, l_out);
-  if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 809))).code, COAX_STR("", 0)))
+  if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 829))).code, COAX_STR("", 0)))
   {
     return;
   }
@@ -2828,41 +2930,41 @@ static void coax_p_PS_profile_fields(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n
   {
     return;
   }
-  int64_t l_yes_from = coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 813))).used, INT64_C(1), 813);
+  int64_t l_yes_from = coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 833))).used, INT64_C(1), 833);
   int64_t l_yes = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(66)), l_loc);
   coax_p_PS_field_block(l_t, l_n, l_s, l_out, l_yes);
-  int64_t l_yes_end = coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 813))).used, INT64_C(1), 813);
+  int64_t l_yes_end = coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 833))).used, INT64_C(1), 833);
   int64_t l_no = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(66)), ((coax_t_PS_Loc){0}));
   if (coax_p_PS_kw(l_t, l_s, COAX_STR("else", 4)))
   {
     coax_p_PS_skip(l_t, l_s);
     coax_p_PS_field_block(l_t, l_n, l_s, l_out, l_no);
   }
-  int64_t l_selected = (((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 816))).development ? l_yes : l_no);
-  if (((*coax_elem_v_t_PS_Node(l_n, l_selected, 817))).head != INT64_C(0))
+  int64_t l_selected = (((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 836))).development ? l_yes : l_no);
+  if (((*coax_elem_v_t_PS_Node(l_n, l_selected, 837))).head != INT64_C(0))
   {
-    if (((*coax_elem_v_t_PS_Node(l_n, l_parent, 818))).head == INT64_C(0))
+    if (((*coax_elem_v_t_PS_Node(l_n, l_parent, 838))).head == INT64_C(0))
     {
-      coax_t89 = &(((*coax_elem_v_t_PS_Node(l_n, l_parent, 818))).head);
-      *coax_t89 = ((*coax_elem_v_t_PS_Node(l_n, l_selected, 818))).head;
+      coax_t89 = &(((*coax_elem_v_t_PS_Node(l_n, l_parent, 838))).head);
+      *coax_t89 = ((*coax_elem_v_t_PS_Node(l_n, l_selected, 838))).head;
     }
     else
     {
-      coax_t90 = &(((*coax_elem_v_t_PS_Node(l_n, ((*coax_elem_v_t_PS_Node(l_n, l_parent, 819))).tail, 819))).next);
-      *coax_t90 = ((*coax_elem_v_t_PS_Node(l_n, l_selected, 819))).head;
+      coax_t90 = &(((*coax_elem_v_t_PS_Node(l_n, ((*coax_elem_v_t_PS_Node(l_n, l_parent, 839))).tail, 839))).next);
+      *coax_t90 = ((*coax_elem_v_t_PS_Node(l_n, l_selected, 839))).head;
     }
-    coax_t91 = &(((*coax_elem_v_t_PS_Node(l_n, l_parent, 820))).tail);
-    *coax_t91 = ((*coax_elem_v_t_PS_Node(l_n, l_selected, 820))).tail;
+    coax_t91 = &(((*coax_elem_v_t_PS_Node(l_n, l_parent, 840))).tail);
+    *coax_t91 = ((*coax_elem_v_t_PS_Node(l_n, l_selected, 840))).tail;
   }
-  if (((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 822))).development)
+  if (((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 842))).development)
   {
-    coax_p_PS_discard_range(l_n, l_yes_end, coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 822))).used, INT64_C(1), 822));
+    coax_p_PS_discard_range(l_n, l_yes_end, coax_add_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 842))).used, INT64_C(1), 842));
   }
   else
   {
     coax_p_PS_discard_range(l_n, l_yes_from, l_yes_end);
   }
-  (*coax_elem_v_t_PS_Node(l_n, l_selected, 823)) = ((coax_t_PS_Node){0});
+  (*coax_elem_v_t_PS_Node(l_n, l_selected, 843)) = ((coax_t_PS_Node){0});
   coax_p_PS_leave(l_s);
 }
 
@@ -2870,29 +2972,29 @@ static int64_t coax_p_PS_enum(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
   int64_t * coax_t92;
   int64_t * coax_t93;
   int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(67)), (l_name).loc);
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 827))).name = (l_name).text;
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 847))).name = (l_name).text;
   coax_p_PS_skip(l_t, l_s);
   if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(10))))
   {
     coax_p_PS_fail(l_s, l_out, (coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc, COAX_STR("E0219", 5), COAX_STR("an enum names its underlying integer type", 41), COAX_STR("Outcome :: enum u8 { ... }", 26));
     return INT64_C(0);
   }
-  coax_t92 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 829))).a);
+  coax_t92 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 849))).a);
   *coax_t92 = coax_p_PS_type(l_t, l_n, l_s, l_out);
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(10)), COAX_STR("to start the enum's members", 27));
-  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(11)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 830))).code, COAX_STR("", 0))))
+  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(11)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 850))).code, COAX_STR("", 0))))
   {
     coax_t_PS_Token l_v = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("an enum member name", 19));
-    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 831))).code, COAX_STR("", 0)))
+    if (!coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 851))).code, COAX_STR("", 0)))
     {
       return INT64_C(0);
     }
     int64_t l_m = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(70)), (l_v).loc);
-    ((*coax_elem_v_t_PS_Node(l_n, l_m, 831))).name = (l_v).text;
+    ((*coax_elem_v_t_PS_Node(l_n, l_m, 851))).name = (l_v).text;
     if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(23))))
     {
       coax_p_PS_skip(l_t, l_s);
-      coax_t93 = &(((*coax_elem_v_t_PS_Node(l_n, l_m, 832))).a);
+      coax_t93 = &(((*coax_elem_v_t_PS_Node(l_n, l_m, 852))).a);
       *coax_t93 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
     }
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after the enum member", 21));
@@ -2904,11 +3006,11 @@ static int64_t coax_p_PS_enum(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_
 
 static coax_string coax_p_PS_trim_name(coax_string l_source, int64_t l_start, int64_t l_stop) {
   int64_t l_end = l_stop;
-  while ((l_end > l_start) && ((coax_byte(l_source, coax_sub_s64(l_end, INT64_C(1), 837), 837) == ((uint8_t)UINT64_C(32))) || (coax_byte(l_source, coax_sub_s64(l_end, INT64_C(1), 837), 837) == ((uint8_t)UINT64_C(10)))))
+  while ((l_end > l_start) && ((coax_byte(l_source, ((int64_t)((uint64_t)(l_end) - (uint64_t)(INT64_C(1)))), 857) == ((uint8_t)UINT64_C(32))) || (coax_byte(l_source, ((int64_t)((uint64_t)(l_end) - (uint64_t)(INT64_C(1)))), 857) == ((uint8_t)UINT64_C(10)))))
   {
-    l_end = coax_sub_s64(l_end, INT64_C(1), 837);
+    l_end = ((int64_t)((uint64_t)(l_end) - (uint64_t)(INT64_C(1))));
   }
-  return coax_substr(l_source, (int64_t)(l_start), (int64_t)(l_end), 837);
+  return coax_substr(l_source, (int64_t)(l_start), (int64_t)(l_end), 857);
 }
 
 static void coax_p_PS_check_budget(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_id) {
@@ -2918,7 +3020,7 @@ static void coax_p_PS_check_budget(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, 
   {
     return;
   }
-  if ((coax_string_eq((l_at).text, COAX_STR("steps", 5))) && (((*coax_elem_v_t_PS_Node(l_n, l_id, 843))).value == UINT64_C(0)))
+  if ((coax_string_eq((l_at).text, COAX_STR("steps", 5))) && (((*coax_elem_v_t_PS_Node(l_n, l_id, 863))).value == UINT64_C(0)))
   {
     coax_p_PS_skip(l_t, l_s);
     coax_t_PS_Token l_v = coax_p_PS_peek(l_t, l_s, INT64_C(0));
@@ -2928,10 +3030,10 @@ static void coax_p_PS_check_budget(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, 
       return;
     }
     coax_p_PS_skip(l_t, l_s);
-    ((*coax_elem_v_t_PS_Node(l_n, l_id, 846))).value = (l_v).value;
+    ((*coax_elem_v_t_PS_Node(l_n, l_id, 866))).value = (l_v).value;
   }
   else
-  if ((coax_string_eq((l_at).text, COAX_STR("traversal", 9))) && (((*coax_elem_v_t_PS_Node(l_n, l_id, 848))).width == INT64_C(0)))
+  if ((coax_string_eq((l_at).text, COAX_STR("traversal", 9))) && (((*coax_elem_v_t_PS_Node(l_n, l_id, 868))).width == INT64_C(0)))
   {
     coax_p_PS_skip(l_t, l_s);
     coax_t_PS_Token l_v = coax_p_PS_peek(l_t, l_s, INT64_C(0));
@@ -2941,8 +3043,8 @@ static void coax_p_PS_check_budget(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, 
       return;
     }
     coax_p_PS_skip(l_t, l_s);
-    coax_t94 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 851))).width);
-    *coax_t94 = ((int64_t)coax_cast_us((uint64_t)((l_v).value), INT64_C(9223372036854775807), 851));
+    coax_t94 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 871))).width);
+    *coax_t94 = ((int64_t)coax_cast_us((uint64_t)((l_v).value), INT64_C(9223372036854775807), 871));
   }
 }
 
@@ -2955,39 +3057,39 @@ static int64_t coax_p_PS_check(coax_string l_source, coax_v_t_PS_Token l_t, coax
   coax_string * coax_t100;
   int64_t * coax_t101;
   int64_t l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(73)), (l_d).loc);
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 855))).flag = (coax_string_eq((l_d).text, COAX_STR("forall", 6)));
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 875))).flag = (coax_string_eq((l_d).text, COAX_STR("forall", 6)));
   int64_t l_p = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(64)), (l_d).loc);
-  ((*coax_elem_v_t_PS_Node(l_n, l_id, 855))).a = l_p;
+  ((*coax_elem_v_t_PS_Node(l_n, l_id, 875))).a = l_p;
   if (coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(5))))
   {
-    coax_t95 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 856))).name);
+    coax_t95 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 876))).name);
     *coax_t95 = (coax_p_PS_take(l_t, l_s)).text;
   }
   else
-  if (!((*coax_elem_v_t_PS_Node(l_n, l_id, 857))).flag)
+  if (!((*coax_elem_v_t_PS_Node(l_n, l_id, 877))).flag)
   {
     coax_p_PS_fail(l_s, l_out, (coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc, COAX_STR("E0220", 5), COAX_STR("#test needs a name string", 25), COAX_STR("#test \"refunds never exceed payment\" { ... }", 44));
     return INT64_C(0);
   }
   int64_t l_start = ((coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc).offset;
-  while ((((*coax_elem_v_t_PS_Node(l_n, l_id, 859))).flag && (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(10))))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 859))).code, COAX_STR("", 0))))
+  while ((((*coax_elem_v_t_PS_Node(l_n, l_id, 879))).flag && (!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(10))))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 879))).code, COAX_STR("", 0))))
   {
     coax_t_PS_Token l_v = coax_p_PS_ident(l_t, l_s, l_out, COAX_STR("a binding name", 14));
     coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(16)), COAX_STR("after the binding name", 22));
     int64_t l_b = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(68)), (l_v).loc);
-    ((*coax_elem_v_t_PS_Node(l_n, l_b, 861))).name = (l_v).text;
+    ((*coax_elem_v_t_PS_Node(l_n, l_b, 881))).name = (l_v).text;
     uint32_t l_k = (coax_p_PS_peek(l_t, l_s, INT64_C(1))).kind;
     if ((l_k == ((uint32_t)UINT64_C(14))) || (l_k == ((uint32_t)UINT64_C(10))))
     {
-      coax_t96 = &(((*coax_elem_v_t_PS_Node(l_n, l_b, 862))).a);
+      coax_t96 = &(((*coax_elem_v_t_PS_Node(l_n, l_b, 882))).a);
       *coax_t96 = coax_p_PS_type(l_t, l_n, l_s, l_out);
     }
     else
     {
-      coax_t97 = &(((*coax_elem_v_t_PS_Node(l_n, l_b, 863))).b);
+      coax_t97 = &(((*coax_elem_v_t_PS_Node(l_n, l_b, 883))).b);
       *coax_t97 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
       coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(22)), COAX_STR("in the range; a #forall binding is a type or lo..<hi", 52));
-      coax_t98 = &(((*coax_elem_v_t_PS_Node(l_n, l_b, 863))).c);
+      coax_t98 = &(((*coax_elem_v_t_PS_Node(l_n, l_b, 883))).c);
       *coax_t98 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
     }
     coax_p_PS_link(l_n, l_p, l_b);
@@ -2997,21 +3099,21 @@ static int64_t coax_p_PS_check(coax_string l_source, coax_v_t_PS_Token l_t, coax
     }
     coax_p_PS_skip(l_t, l_s);
   }
-  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 866))).flag && (((*coax_elem_v_t_PS_Node(l_n, l_p, 866))).head == INT64_C(0)))
+  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 886))).flag && (((*coax_elem_v_t_PS_Node(l_n, l_p, 886))).head == INT64_C(0)))
   {
     coax_p_PS_fail(l_s, l_out, (coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc, COAX_STR("E0220", 5), COAX_STR("#forall needs at least one binding", 34), COAX_STR("#forall a: u8, b: bool { ... }", 30));
     return INT64_C(0);
   }
-  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 867))).flag && ((((*coax_elem_v_t_PS_Node(l_n, l_id, 867))).name).count == INT64_C(0)))
+  if (((*coax_elem_v_t_PS_Node(l_n, l_id, 887))).flag && ((((*coax_elem_v_t_PS_Node(l_n, l_id, 887))).name).count == INT64_C(0)))
   {
-    coax_t99 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 868))).name);
+    coax_t99 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 888))).name);
     *coax_t99 = coax_p_PS_trim_name(l_source, l_start, ((coax_p_PS_peek(l_t, l_s, INT64_C(0))).loc).offset);
   }
   coax_p_PS_check_budget(l_t, l_n, l_s, l_out, l_id);
   coax_p_PS_check_budget(l_t, l_n, l_s, l_out, l_id);
-  coax_t100 = &(((*coax_elem_v_t_PS_Node(l_n, l_p, 872))).name);
-  *coax_t100 = ((*coax_elem_v_t_PS_Node(l_n, l_id, 872))).name;
-  coax_t101 = &(((*coax_elem_v_t_PS_Node(l_n, l_p, 872))).b);
+  coax_t100 = &(((*coax_elem_v_t_PS_Node(l_n, l_p, 892))).name);
+  *coax_t100 = ((*coax_elem_v_t_PS_Node(l_n, l_id, 892))).name;
+  coax_t101 = &(((*coax_elem_v_t_PS_Node(l_n, l_p, 892))).b);
   *coax_t101 = coax_p_PS_block(l_t, l_n, l_s, l_out);
   return coax_p_PS_valid(l_s, l_id);
 }
@@ -3021,7 +3123,7 @@ static coax_a7_t_PS_Token coax_p_PS_steps_tokens(uint32_t l_kind, uint64_t l_val
 }
 
 static void coax_p_PS_run_steps(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coax_v_t_PS_State l_s, coax_v_u8 l_out, int64_t l_root, coax_t_PS_Token l_at) {
-  if (((*coax_elem_v_t_PS_Node(l_n, l_root, 935))).value != UINT64_C(0))
+  if (((*coax_elem_v_t_PS_Node(l_n, l_root, 955))).value != UINT64_C(0))
   {
     coax_p_PS_fail(l_s, l_out, (l_at).loc, COAX_STR("E0224", 5), COAX_STR("#run_steps is declared more than once", 37), COAX_STR("declare one #run_steps N; in the entry file", 43));
     return;
@@ -3033,8 +3135,8 @@ static void coax_p_PS_run_steps(coax_v_t_PS_Token l_t, coax_v_t_PS_Node l_n, coa
     return;
   }
   coax_p_PS_skip(l_t, l_s);
-  ((*coax_elem_v_t_PS_Node(l_n, l_root, 938))).value = (l_v).value;
-  ((*coax_elem_v_t_PS_Node(l_n, l_root, 938))).loc2 = (l_at).loc;
+  ((*coax_elem_v_t_PS_Node(l_n, l_root, 958))).value = (l_v).value;
+  ((*coax_elem_v_t_PS_Node(l_n, l_root, 958))).loc2 = (l_at).loc;
   coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after #run_steps N", 18));
 }
 
@@ -3050,20 +3152,20 @@ coax_t_PS_Result PS_parse_build(coax_string l_source, coax_v_t_PS_Token l_t, coa
   int64_t * coax_t102;
   int64_t * coax_t103;
   int64_t * coax_t104;
-  (*coax_elem_v_t_PS_State(l_s, INT64_C(0), 976)) = ((coax_t_PS_State){0});
+  (*coax_elem_v_t_PS_State(l_s, INT64_C(0), 996)) = ((coax_t_PS_State){0});
   if ((l_t).count == INT64_C(0))
   {
     coax_p_PS_fail(l_s, l_out, ((coax_t_PS_Loc){0}), COAX_STR("E0221", 5), COAX_STR("parser needs an EOF-terminated token stream", 43), COAX_STR("", 0));
     return ((coax_t_PS_Result){0});
   }
-  if (((*coax_elem_v_t_PS_Token(l_t, coax_sub_s64((l_t).count, INT64_C(1), 978), 978))).kind != ((uint32_t)UINT64_C(0)))
+  if ((((l_t).data[(int64_t)(((int64_t)((uint64_t)((l_t).count) - (uint64_t)(INT64_C(1)))))])).kind != ((uint32_t)UINT64_C(0)))
   {
-    coax_p_PS_fail(l_s, l_out, ((*coax_elem_v_t_PS_Token(l_t, coax_sub_s64((l_t).count, INT64_C(1), 978), 978))).loc, COAX_STR("E0221", 5), COAX_STR("parser needs an EOF-terminated token stream", 43), COAX_STR("", 0));
+    coax_p_PS_fail(l_s, l_out, (((l_t).data[(int64_t)(((int64_t)((uint64_t)((l_t).count) - (uint64_t)(INT64_C(1)))))])).loc, COAX_STR("E0221", 5), COAX_STR("parser needs an EOF-terminated token stream", 43), COAX_STR("", 0));
     return ((coax_t_PS_Result){0});
   }
   int64_t l_root = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(74)), ((coax_t_PS_Loc){0}));
-  ((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 979))).development = l_development;
-  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(0)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 980))).code, COAX_STR("", 0))))
+  ((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 999))).development = l_development;
+  while ((!coax_p_PS_at(l_t, l_s, ((uint32_t)UINT64_C(0)))) && (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 1000))).code, COAX_STR("", 0))))
   {
     coax_t_PS_Token l_v = coax_p_PS_peek(l_t, l_s, INT64_C(0));
     int64_t l_id = ((int64_t)0);
@@ -3080,14 +3182,14 @@ coax_t_PS_Result PS_parse_build(coax_string l_source, coax_v_t_PS_Token l_t, coa
         }
         coax_p_PS_skip(l_t, l_s);
         l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(72)), (l_m).loc);
-        ((*coax_elem_v_t_PS_Node(l_n, l_id, 985))).name = (l_m).text;
+        ((*coax_elem_v_t_PS_Node(l_n, l_id, 1005))).name = (l_m).text;
         coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after the import", 16));
       }
       else
       if (coax_string_eq((l_v).text, COAX_STR("assert", 6)))
       {
         l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(75)), (l_v).loc);
-        coax_t102 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 986))).a);
+        coax_t102 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 1006))).a);
         *coax_t102 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
         coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after #assert", 13));
       }
@@ -3099,7 +3201,7 @@ coax_t_PS_Result PS_parse_build(coax_string l_source, coax_v_t_PS_Token l_t, coa
       else
       if (coax_string_eq((l_v).text, COAX_STR("authority", 9)))
       {
-        ((*coax_elem_v_t_PS_Node(l_n, l_root, 988))).flag = 1;
+        ((*coax_elem_v_t_PS_Node(l_n, l_root, 1008))).flag = 1;
         coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after #authority", 16));
         continue;
       }
@@ -3112,13 +3214,13 @@ coax_t_PS_Result PS_parse_build(coax_string l_source, coax_v_t_PS_Token l_t, coa
           coax_p_PS_fail(l_s, l_out, (l_m).loc, COAX_STR("E0210", 5), COAX_STR("expected a non-empty license string after #bpf_license", 54), COAX_STR("write #bpf_license \"GPL\";", 25));
           break;
         }
-        if (((((*coax_elem_v_t_PS_Node(l_n, l_root, 992))).name2).count != INT64_C(0)) && (!coax_string_eq(((*coax_elem_v_t_PS_Node(l_n, l_root, 992))).name2, (l_m).text)))
+        if (((((*coax_elem_v_t_PS_Node(l_n, l_root, 1012))).name2).count != INT64_C(0)) && (!coax_string_eq(((*coax_elem_v_t_PS_Node(l_n, l_root, 1012))).name2, (l_m).text)))
         {
           coax_p_PS_fail(l_s, l_out, (l_v).loc, COAX_STR("E0210", 5), COAX_STR("#bpf_license is declared with a conflicting license", 51), COAX_STR("", 0));
           break;
         }
         coax_p_PS_skip(l_t, l_s);
-        ((*coax_elem_v_t_PS_Node(l_n, l_root, 993))).name2 = (l_m).text;
+        ((*coax_elem_v_t_PS_Node(l_n, l_root, 1013))).name2 = (l_m).text;
         coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after #bpf_license", 18));
         continue;
       }
@@ -3129,9 +3231,15 @@ coax_t_PS_Result PS_parse_build(coax_string l_source, coax_v_t_PS_Token l_t, coa
         continue;
       }
       else
+      if (coax_string_eq((l_v).text, COAX_STR("decreases", 9)))
+      {
+        coax_p_PS_fail(l_s, l_out, (l_v).loc, COAX_STR("E0921", 5), COAX_STR("#decreases is only valid on 'while' loops and procedure declarations", 68), COAX_STR("", 0));
+        break;
+      }
+      else
       {
         coax_a3_string l_parts = ((coax_a3_string){{COAX_STR("#", 1), (l_v).text, COAX_STR(" is not supported by coax0 yet", 30)}});
-        coax_p_PS_error(l_s, l_out, (l_v).loc, COAX_STR("E0210", 5), COAX_STR("", 0), coax_mkview_v_string((l_parts).e, 3, 0, 3, 996));
+        coax_p_PS_error(l_s, l_out, (l_v).loc, COAX_STR("E0210", 5), COAX_STR("", 0), coax_mkview_v_string((l_parts).e, 3, 0, 3, 1017));
         break;
       }
     }
@@ -3162,8 +3270,8 @@ coax_t_PS_Result PS_parse_build(coax_string l_source, coax_v_t_PS_Token l_t, coa
       else
       {
         l_id = coax_p_PS_new(l_n, l_s, l_out, ((coax_t_PS_Tag)UINT64_C(65)), (l_v).loc);
-        ((*coax_elem_v_t_PS_Node(l_n, l_id, 1003))).name = (l_v).text;
-        coax_t103 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 1003))).a);
+        ((*coax_elem_v_t_PS_Node(l_n, l_id, 1024))).name = (l_v).text;
+        coax_t103 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 1024))).a);
         *coax_t103 = coax_p_PS_expression(l_t, l_n, l_s, l_out);
         coax_p_PS_expect(l_t, l_s, l_out, ((uint32_t)UINT64_C(15)), COAX_STR("after the constant", 18));
       }
@@ -3179,17 +3287,17 @@ coax_t_PS_Result PS_parse_build(coax_string l_source, coax_v_t_PS_Token l_t, coa
       coax_p_PS_fail(l_s, l_out, (l_v).loc, COAX_STR("E0213", 5), COAX_STR("expected '#import' or a declaration 'name :: ...' at the top level", 66), COAX_STR("", 0));
       break;
     }
-    coax_t_PS_Token l_last = (*coax_elem_v_t_PS_Token(l_t, coax_sub_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 1008))).pos, INT64_C(1), 1008), 1008));
-    coax_t104 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 1008))).end);
-    *coax_t104 = coax_add_s64(((l_last).loc).offset, (l_last).raw_count, 1008);
+    coax_t_PS_Token l_last = (*coax_elem_v_t_PS_Token(l_t, coax_sub_s64(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 1029))).pos, INT64_C(1), 1029), 1029));
+    coax_t104 = &(((*coax_elem_v_t_PS_Node(l_n, l_id, 1029))).end);
+    *coax_t104 = coax_add_s64(((l_last).loc).offset, (l_last).raw_count, 1029);
     coax_p_PS_link(l_n, l_root, l_id);
   }
-  if (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 1011))).code, COAX_STR("", 0)))
+  if (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 1032))).code, COAX_STR("", 0)))
   {
     coax_p_PS_meta_types(l_n, l_s, l_out, l_root);
     coax_p_PS_wide_type(l_n, l_s, l_out, l_root);
   }
-  return ((coax_t_PS_Result){.ok = (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 1012))).code, COAX_STR("", 0))), .root = l_root});
+  return ((coax_t_PS_Result){.ok = (coax_string_eq(((*coax_elem_v_t_PS_State(l_s, INT64_C(0), 1033))).code, COAX_STR("", 0))), .root = l_root});
 }
 
 int64_t PS_report_limit(void) {
@@ -3197,14 +3305,14 @@ int64_t PS_report_limit(void) {
 }
 
 static _Bool coax_p_PS_top(coax_v_t_PS_Token l_t, int64_t l_i) {
-  coax_t_PS_Token l_v = (*coax_elem_v_t_PS_Token(l_t, l_i, 1028));
+  coax_t_PS_Token l_v = (*coax_elem_v_t_PS_Token(l_t, l_i, 1049));
   if (((l_v).loc).column != INT64_C(1))
   {
     return 0;
   }
   if ((l_v).kind == ((uint32_t)UINT64_C(1)))
   {
-    return (((*coax_elem_v_t_PS_Token(l_t, coax_add_s64(l_i, INT64_C(1), 1029), 1029))).kind == ((uint32_t)UINT64_C(17)));
+    return (((*coax_elem_v_t_PS_Token(l_t, coax_add_s64(l_i, INT64_C(1), 1050), 1050))).kind == ((uint32_t)UINT64_C(17)));
   }
   if ((l_v).kind != ((uint32_t)UINT64_C(6)))
   {
@@ -3214,7 +3322,7 @@ static _Bool coax_p_PS_top(coax_v_t_PS_Token l_t, int64_t l_i) {
 }
 
 coax_t_PS_Recovery PS_recover(coax_v_t_PS_Token l_t, int64_t l_from, int64_t l_failed, coax_v_s64 l_lexed, _Bool l_guessed) {
-  int64_t l_last = coax_sub_s64((l_t).count, INT64_C(1), 1040);
+  int64_t l_last = ((int64_t)((uint64_t)((l_t).count) - (uint64_t)(INT64_C(1))));
   coax_t_PS_Recovery l_r = ((coax_t_PS_Recovery){.start = l_from, .next = l_last, .balanced = 1, .cause = INT64_C(-1)});
   if ((l_from < INT64_C(0)) || (l_from >= l_last))
   {
@@ -3235,11 +3343,11 @@ coax_t_PS_Recovery PS_recover(coax_v_t_PS_Token l_t, int64_t l_from, int64_t l_f
   int64_t l_i = l_at;
   if (l_i == l_from)
   {
-    l_i = coax_add_s64(l_i, INT64_C(1), 1044);
+    l_i = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1))));
   }
   while ((l_i < l_last) && (!coax_p_PS_top(l_t, l_i)))
   {
-    l_i = coax_add_s64(l_i, INT64_C(1), 1045);
+    l_i = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1))));
   }
   (l_r).next = l_i;
   int64_t l_depth = INT64_C(0);
@@ -3248,27 +3356,27 @@ coax_t_PS_Recovery PS_recover(coax_v_t_PS_Token l_t, int64_t l_from, int64_t l_f
     int64_t coax_hi106 = (l_r).next;
     for (int64_t l_j = coax_lo106; l_j < coax_hi106; l_j++)
     {
-      uint32_t l_k = ((*coax_elem_v_t_PS_Token(l_t, l_j, 1047))).kind;
+      uint32_t l_k = ((*coax_elem_v_t_PS_Token(l_t, l_j, 1068))).kind;
       if (((l_k == ((uint32_t)UINT64_C(8))) || (l_k == ((uint32_t)UINT64_C(10)))) || (l_k == ((uint32_t)UINT64_C(12))))
       {
-        l_depth = coax_add_s64(l_depth, INT64_C(1), 1047);
+        l_depth = coax_add_s64(l_depth, INT64_C(1), 1068);
       }
       if (((l_k == ((uint32_t)UINT64_C(9))) || (l_k == ((uint32_t)UINT64_C(11)))) || (l_k == ((uint32_t)UINT64_C(13))))
       {
-        l_depth = coax_sub_s64(l_depth, INT64_C(1), 1047);
+        l_depth = coax_sub_s64(l_depth, INT64_C(1), 1068);
       }
     }
   }
   (l_r).balanced = (l_depth == INT64_C(0));
   (l_r).follows = (l_guessed && ((l_r).start == l_from));
-  int64_t l_begin = (((*coax_elem_v_t_PS_Token(l_t, (l_r).start, 1049))).loc).offset;
-  int64_t l_stop = (((*coax_elem_v_t_PS_Token(l_t, l_at, 1049))).loc).offset;
+  int64_t l_begin = (((*coax_elem_v_t_PS_Token(l_t, (l_r).start, 1070))).loc).offset;
+  int64_t l_stop = (((*coax_elem_v_t_PS_Token(l_t, l_at, 1070))).loc).offset;
   {
     int64_t coax_lo107 = INT64_C(0);
     int64_t coax_hi107 = (l_lexed).count;
     for (int64_t l_j = coax_lo107; l_j < coax_hi107; l_j++)
     {
-      if (((*coax_elem_v_s64(l_lexed, l_j, 1050)) >= l_begin) && ((*coax_elem_v_s64(l_lexed, l_j, 1050)) <= l_stop))
+      if ((((l_lexed).data[(int64_t)(l_j)]) >= l_begin) && (((l_lexed).data[(int64_t)(l_j)]) <= l_stop))
       {
         (l_r).cause = l_j;
       }
@@ -3288,25 +3396,25 @@ coax_t_PS_Imports PS_imports(coax_v_t_PS_Token l_t, coax_v_t_PS_Import l_out, _B
   coax_t_PS_Imports l_r = ((coax_t_PS_Imports){0});
   while (l_i < (l_t).count)
   {
-    coax_t_PS_Token l_v = (*coax_elem_v_t_PS_Token(l_t, l_i, 1146));
+    coax_t_PS_Token l_v = ((l_t).data[(int64_t)(l_i)]);
     if ((l_v).kind == ((uint32_t)UINT64_C(10)))
     {
-      l_depth = coax_add_s64(l_depth, INT64_C(1), 1146);
+      l_depth = coax_add_s64(l_depth, INT64_C(1), 1167);
     }
     if ((l_v).kind == ((uint32_t)UINT64_C(11)))
     {
-      l_depth = coax_sub_s64(l_depth, INT64_C(1), 1146);
+      l_depth = coax_sub_s64(l_depth, INT64_C(1), 1167);
     }
     if (((l_v).kind != ((uint32_t)UINT64_C(6))) || (!coax_string_eq((l_v).text, COAX_STR("import_proto", 12))))
     {
-      l_i = coax_add_s64(l_i, INT64_C(1), 1147);
+      l_i = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1))));
       continue;
     }
-    if ((l_depth != INT64_C(0)) || (coax_add_s64(l_i, INT64_C(4), 1148) >= (l_t).count))
+    if ((l_depth != INT64_C(0)) || (coax_add_s64(l_i, INT64_C(4), 1169) >= (l_t).count))
     {
       return ((coax_t_PS_Imports){.code = COAX_STR("E0501", 5), .message = COAX_STR("expected #import_proto \"profile.pb\" as Prefix; at top level", 59), .loc = (l_v).loc});
     }
-    if ((((((*coax_elem_v_t_PS_Token(l_t, coax_add_s64(l_i, INT64_C(1), 1149), 1149))).kind != ((uint32_t)UINT64_C(5))) || (!coax_string_eq(((*coax_elem_v_t_PS_Token(l_t, coax_add_s64(l_i, INT64_C(2), 1149), 1149))).text, COAX_STR("as", 2)))) || (((*coax_elem_v_t_PS_Token(l_t, coax_add_s64(l_i, INT64_C(3), 1149), 1149))).kind != ((uint32_t)UINT64_C(1)))) || (((*coax_elem_v_t_PS_Token(l_t, coax_add_s64(l_i, INT64_C(4), 1149), 1149))).kind != ((uint32_t)UINT64_C(15))))
+    if (((((((l_t).data[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1)))))])).kind != ((uint32_t)UINT64_C(5))) || (!coax_string_eq((((l_t).data[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(2)))))])).text, COAX_STR("as", 2)))) || ((((l_t).data[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(3)))))])).kind != ((uint32_t)UINT64_C(1)))) || ((((l_t).data[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(4)))))])).kind != ((uint32_t)UINT64_C(15))))
     {
       return ((coax_t_PS_Imports){.code = COAX_STR("E0501", 5), .message = COAX_STR("expected #import_proto \"profile.pb\" as Prefix; at top level", 59), .loc = (l_v).loc});
     }
@@ -3314,8 +3422,8 @@ coax_t_PS_Imports PS_imports(coax_v_t_PS_Token l_t, coax_v_t_PS_Import l_out, _B
     {
       return ((coax_t_PS_Imports){.code = COAX_STR("E0504", 5), .message = COAX_STR("proto codecs cannot be compiled as Metal", 40), .loc = (l_v).loc});
     }
-    coax_string l_path = ((*coax_elem_v_t_PS_Token(l_t, coax_add_s64(l_i, INT64_C(1), 1151), 1151))).text;
-    coax_string l_prefix = ((*coax_elem_v_t_PS_Token(l_t, coax_add_s64(l_i, INT64_C(3), 1151), 1151))).text;
+    coax_string l_path = (((l_t).data[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1)))))])).text;
+    coax_string l_prefix = (((l_t).data[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(3)))))])).text;
     {
       coax_string coax_c108 = l_path;
       for (int64_t coax_i108 = 0; coax_i108 < coax_c108.count; coax_i108++)
@@ -3332,7 +3440,7 @@ coax_t_PS_Imports PS_imports(coax_v_t_PS_Token l_t, coax_v_t_PS_Import l_out, _B
       int64_t coax_hi109 = (l_r).count;
       for (int64_t l_j = coax_lo109; l_j < coax_hi109; l_j++)
       {
-        if (coax_string_eq(((*coax_elem_v_t_PS_Import(l_out, l_j, 1153))).prefix, l_prefix))
+        if (coax_string_eq(((*coax_elem_v_t_PS_Import(l_out, l_j, 1174))).prefix, l_prefix))
         {
           return ((coax_t_PS_Imports){.code = COAX_STR("E0501", 5), .message = COAX_STR("NUL path or duplicate proto prefix", 34), .loc = (l_v).loc});
         }
@@ -3342,14 +3450,14 @@ coax_t_PS_Imports PS_imports(coax_v_t_PS_Token l_t, coax_v_t_PS_Import l_out, _B
     {
       return ((coax_t_PS_Imports){.code = COAX_STR("E0502", 5), .message = COAX_STR("proto request storage budget exceeded", 37), .loc = (l_v).loc});
     }
-    coax_t110 = &((*coax_elem_v_t_PS_Import(l_out, (l_r).count, 1155)));
-    *coax_t110 = ((coax_t_PS_Import){.path = l_path, .prefix = l_prefix, .loc = (l_v).loc, .end = coax_add_s64((((*coax_elem_v_t_PS_Token(l_t, coax_add_s64(l_i, INT64_C(4), 1155), 1155))).loc).offset, INT64_C(1), 1155)});
-    (l_r).count = coax_add_s64((l_r).count, INT64_C(1), 1155);
-    l_i = coax_add_s64(l_i, INT64_C(5), 1155);
+    coax_t110 = &((*coax_elem_v_t_PS_Import(l_out, (l_r).count, 1176)));
+    *coax_t110 = ((coax_t_PS_Import){.path = l_path, .prefix = l_prefix, .loc = (l_v).loc, .end = coax_add_s64(((((l_t).data[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(4)))))])).loc).offset, INT64_C(1), 1176)});
+    (l_r).count = coax_add_s64((l_r).count, INT64_C(1), 1176);
+    l_i = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(5))));
   }
   if ((l_r).count > INT64_C(8))
   {
-    return ((coax_t_PS_Imports){.code = COAX_STR("E0502", 5), .message = COAX_STR("at most eight descriptor imports per source", 43), .loc = ((*coax_elem_v_t_PS_Import(l_out, INT64_C(0), 1157))).loc});
+    return ((coax_t_PS_Imports){.code = COAX_STR("E0502", 5), .message = COAX_STR("at most eight descriptor imports per source", 43), .loc = ((*coax_elem_v_t_PS_Import(l_out, INT64_C(0), 1178))).loc});
   }
   return l_r;
 }
@@ -3361,25 +3469,25 @@ static coax_a19_t_PS_Token coax_p_PS_frame_test_tokens(void) {
   int64_t coax_t116;
   int64_t coax_t117;
   coax_a19_t_PS_Token l_tokens = ((coax_a19_t_PS_Token){0});
-  (l_tokens).e[coax_index(INT64_C(0), 19, 5361)] = ((coax_t_PS_Token){.kind = ((uint32_t)UINT64_C(7)), .text = COAX_STR("frame", 5)});
-  ((l_tokens).e[coax_index(INT64_C(1), 19, 5361)]).kind = ((uint32_t)UINT64_C(8));
+  (l_tokens).e[(int64_t)(INT64_C(0))] = ((coax_t_PS_Token){.kind = ((uint32_t)UINT64_C(7)), .text = COAX_STR("frame", 5)});
+  ((l_tokens).e[(int64_t)(INT64_C(1))]).kind = ((uint32_t)UINT64_C(8));
   coax_a4_string l_names = ((coax_a4_string){{COAX_STR("handedness", 10), COAX_STR("convention", 10), COAX_STR("continuity", 10), COAX_STR("min_precision", 13)}});
   coax_a4_string l_words = ((coax_a4_string){{COAX_STR("right", 5), COAX_STR("cartesian", 9), COAX_STR("continuous", 10), COAX_STR("f32", 3)}});
-  ((l_tokens).e[coax_index(INT64_C(17), 19, 5363)]).kind = ((uint32_t)UINT64_C(9));
+  ((l_tokens).e[(int64_t)(INT64_C(17))]).kind = ((uint32_t)UINT64_C(9));
   {
     int64_t coax_lo111 = INT64_C(0);
     int64_t coax_hi111 = INT64_C(4);
     for (int64_t l_i = coax_lo111; l_i < coax_hi111; l_i++)
     {
-      int64_t l_at = coax_add_s64(INT64_C(2), coax_mul_s64(INT64_C(4), l_i, 5364), 5364);
-      coax_t112 = &((l_tokens).e[coax_index(l_at, 19, 5364)]);
-      *coax_t112 = ((coax_t_PS_Token){.kind = ((uint32_t)UINT64_C(1)), .text = (l_names).e[coax_index(l_i, 4, 5364)]});
-      ((l_tokens).e[coax_index(coax_add_s64(l_at, INT64_C(1), 5364), 19, 5364)]).kind = ((uint32_t)UINT64_C(23));
-      coax_t113 = &((l_tokens).e[coax_index(coax_add_s64(l_at, INT64_C(2), 5364), 19, 5364)]);
-      *coax_t113 = ((coax_t_PS_Token){.kind = ((uint32_t)UINT64_C(1)), .text = (l_words).e[coax_index(l_i, 4, 5364)]});
+      int64_t l_at = ((int64_t)((uint64_t)(INT64_C(2)) + (uint64_t)(((int64_t)((uint64_t)(INT64_C(4)) * (uint64_t)(l_i))))));
+      coax_t112 = &((l_tokens).e[(int64_t)(l_at)]);
+      *coax_t112 = ((coax_t_PS_Token){.kind = ((uint32_t)UINT64_C(1)), .text = (l_names).e[(int64_t)(l_i)]});
+      ((l_tokens).e[(int64_t)(((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(1)))))]).kind = ((uint32_t)UINT64_C(23));
+      coax_t113 = &((l_tokens).e[(int64_t)(((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(2)))))]);
+      *coax_t113 = ((coax_t_PS_Token){.kind = ((uint32_t)UINT64_C(1)), .text = (l_words).e[(int64_t)(l_i)]});
       if (l_i != INT64_C(3))
       {
-        ((l_tokens).e[coax_index(coax_add_s64(l_at, INT64_C(3), 5364), 19, 5364)]).kind = ((uint32_t)UINT64_C(14));
+        ((l_tokens).e[(int64_t)(((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(3)))))]).kind = ((uint32_t)UINT64_C(14));
       }
     }
   }
@@ -3388,8 +3496,8 @@ static coax_a19_t_PS_Token coax_p_PS_frame_test_tokens(void) {
     int64_t coax_hi114 = INT64_C(19);
     for (int64_t l_i = coax_lo114; l_i < coax_hi114; l_i++)
     {
-      coax_t115 = &(((l_tokens).e[coax_index(l_i, 19, 5365)]).loc);
-      *coax_t115 = (coax_t116 = coax_add_s64(l_i, INT64_C(1), 5365), coax_t117 = coax_add_s64(INT64_C(200), l_i, 5365), ((coax_t_PS_Loc){.line = INT64_C(17), .column = coax_t116, .offset = coax_t117}));
+      coax_t115 = &(((l_tokens).e[(int64_t)(l_i)]).loc);
+      *coax_t115 = (coax_t116 = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1)))), coax_t117 = ((int64_t)((uint64_t)(INT64_C(200)) + (uint64_t)(l_i))), ((coax_t_PS_Loc){.line = INT64_C(17), .column = coax_t116, .offset = coax_t117}));
     }
   }
   return l_tokens;

@@ -178,7 +178,7 @@ CF_stmt :: (f:CF_Context,id:int) #effects(all) {
   f.state[0].alive=joined>=0;if joined>=0 {ignored:=RF_restore(f.flow,joined);}ignored:=RF_drop(f.flow,base);return;
  }
  if n.kind==CK_Tag.stmt_while || n.kind==CK_Tag.stmt_range || n.kind==CK_Tag.stmt_each {
-  saved:=f.state[0].loop_scope;if n.kind==CK_Tag.stmt_while {f.state[0].loop_scope=f.state[0].depth+1;}CF_read(f,n.a);CF_read(f,n.b);if n.kind==CK_Tag.stmt_while {f.state[0].loop_scope=saved;}
+  saved:=f.state[0].loop_scope;if n.kind==CK_Tag.stmt_while {f.state[0].loop_scope=f.state[0].depth+1;}CF_read(f,n.a);CF_read(f,n.b);dec:=n.decreases_head;while dec!=0 {CF_read(f,dec);dec=f.c.nodes[dec].next;}if n.kind==CK_Tag.stmt_while {f.state[0].loop_scope=saved;}
   if !CF_ok(f) {return;}base:=RF_save(f.flow);f.state[0].loop_scope=f.state[0].depth+1;CF_stmt(f,n.c);f.state[0].loop_scope=saved;
   ignored:=RF_restore(f.flow,base);ignored=RF_drop(f.flow,base);f.state[0].alive=true;return;
  }
@@ -338,4 +338,9 @@ CK_results :: (c:CK_Context) #effects(all) {
  #assert RF_init(f.flow) && RF_register(f.flow,0,3,0) && RF_set(f.flow,0,1);
  nodes[3]=CK_Node.{kind=CK_Tag.param,type=16};nodes[5]=CK_Node.{kind=CK_Tag.expr_call,type=2,byte_intrinsic=cast(u32)op,head=6};nodes[6]=CK_Node.{kind=CK_Tag.expr_ident,type=16,borrow_binding=3};
  CF_read(f,5);if op>=20 {#assert CF_ok(f) && RF_get(f.flow,0)==2;}else {#assert ck[0].error_count==1 && errors[0].code=="E0907";}
+}
+#test "while decreases measures cannot consume an outer Result across iterations" {
+ nodes:[24]CK_Node;types:[24]CK_Type;errors:[8]CK_Error;bytes:[512]u8;work:[128]int;state:=[1]CK_State.[CK_State.{used=20,type_count=17}];c:=CK_Context.{nodes=nodes[..],types=types[..],errors=errors[..],bytes=bytes[..],state=state[..],result_work=work[..]};for i:0..<16 {types[i]=CK_builtin(i);}types[16]=CK_Type.{kind=CK_Kind.result,elem=11,sum_error=12};
+ nodes[2]=CK_Node.{kind=CK_Tag.proc,type=1,head=3,b=4};nodes[3]=CK_Node.{kind=CK_Tag.param,type=16};nodes[4]=CK_Node.{kind=CK_Tag.stmt_block,head=5};nodes[5]=CK_Node.{kind=CK_Tag.stmt_while,a=6,c=11,decreases_head=10,next=12};nodes[6]=CK_Node.{kind=CK_Tag.expr_bool,type=2};nodes[10]=CK_Node.{kind=CK_Tag.expr_int,type=11,next=7};nodes[7]=CK_Node.{kind=CK_Tag.expr_or_else,type=11,a=8,b=9};nodes[8]=CK_Node.{kind=CK_Tag.expr_ident,type=16,borrow_binding=3,loc=CK_Loc.{line=52,column=9}};nodes[9]=CK_Node.{kind=CK_Tag.expr_int,type=11};nodes[11]=CK_Node.{kind=CK_Tag.stmt_block};nodes[12]=CK_Node.{kind=CK_Tag.stmt_return};
+ CK_result_proc(c,2);#assert state[0].error_count==1 && errors[0].code=="E0909" && errors[0].loc.line==52;
 }

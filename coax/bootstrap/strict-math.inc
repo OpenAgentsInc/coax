@@ -245,13 +245,13 @@ static coax_t_SmTurn coax_p_sm_small_turn(double l_x) {
 }
 
 static double coax_p_sm_two(int64_t l_e) {
-  return coax_f64_from_bits(coax_shl_u64(((uint64_t)coax_cast_su((int64_t)(coax_add_s64(l_e, INT64_C(1023), 113)), UINT64_C(18446744073709551615), 113)), (int64_t)(UINT64_C(52)), 113));
+  return coax_f64_from_bits(((uint64_t)((uint64_t)(((uint64_t)coax_cast_su((int64_t)(coax_add_s64(l_e, INT64_C(1023), 113)), UINT64_C(18446744073709551615), 113))) << (int64_t)(UINT64_C(52)))));
 }
 
 static uint64_t coax_p_sm_bit(coax_v_u64 l_p, int64_t l_i) {
   uint64_t coax_t0;
   int64_t coax_t1;
-  return ((uint64_t)((coax_t0 = (*coax_elem_v_u64(l_p, coax_div_s64(l_i, INT64_C(24), 114), 114)), coax_t1 = coax_mod_s64(l_i, INT64_C(24), 114), coax_shr_u64(coax_t0, (int64_t)(coax_t1), 114)) & UINT64_C(1)));
+  return ((uint64_t)((coax_t0 = (*coax_elem_v_u64(l_p, ((int64_t)((int64_t)(l_i) / (int64_t)(INT64_C(24)))), 114)), coax_t1 = ((int64_t)((int64_t)(l_i) % (int64_t)(INT64_C(24)))), coax_shr_u64(coax_t0, (int64_t)(coax_t1), 114)) & UINT64_C(1)));
 }
 
 static coax_t_SmTurn coax_p_sm_large_turn(double l_x) {
@@ -284,49 +284,49 @@ static coax_t_SmTurn coax_p_sm_large_turn(double l_x) {
     int64_t coax_hi2 = INT64_C(3);
     for (int64_t l_j = coax_lo2; l_j < coax_hi2; l_j++)
     {
-      uint64_t l_digit = ((uint64_t)(coax_shr_u64(l_m, (int64_t)(coax_mul_s64(INT64_C(24), l_j, 120)), 120) & UINT64_C(16777215)));
+      uint64_t l_digit = ((uint64_t)(((uint64_t)((uint64_t)(l_m) >> (int64_t)(((int64_t)((uint64_t)(INT64_C(24)) * (uint64_t)(l_j)))))) & UINT64_C(16777215)));
       uint64_t l_carry = UINT64_C(0);
       {
         int64_t coax_lo3 = INT64_C(0);
         int64_t coax_hi3 = INT64_C(66);
         for (int64_t l_i = coax_lo3; l_i < coax_hi3; l_i++)
         {
-          uint64_t l_v = coax_add_u64((coax_t4 = (l_p).e[coax_index(coax_add_s64(l_i, l_j, 121), 69, 121)], coax_t5 = coax_mul_u64((coax_k0).e[coax_index(coax_sub_s64(INT64_C(65), l_i, 121), 66, 121)], l_digit, 121), coax_add_u64(coax_t4, coax_t5, 121)), l_carry, 121);
-          (l_p).e[coax_index(coax_add_s64(l_i, l_j, 121), 69, 121)] = ((uint64_t)(l_v & UINT64_C(16777215)));
-          l_carry = coax_shr_u64(l_v, (int64_t)(UINT64_C(24)), 121);
+          uint64_t l_v = coax_add_u64((coax_t4 = (l_p).e[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(l_j))))], coax_t5 = coax_mul_u64((coax_k0).e[(int64_t)(((int64_t)((uint64_t)(INT64_C(65)) - (uint64_t)(l_i))))], l_digit, 121), coax_add_u64(coax_t4, coax_t5, 121)), l_carry, 121);
+          (l_p).e[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(l_j))))] = ((uint64_t)(l_v & UINT64_C(16777215)));
+          l_carry = ((uint64_t)((uint64_t)(l_v) >> (int64_t)(UINT64_C(24))));
         }
       }
-      (l_p).e[coax_index(coax_add_s64(INT64_C(66), l_j, 122), 69, 122)] = l_carry;
+      (l_p).e[(int64_t)(((int64_t)((uint64_t)(INT64_C(66)) + (uint64_t)(l_j))))] = l_carry;
     }
   }
-  int64_t l_d = coax_sub_s64(INT64_C(1636), coax_sub_s64(((int64_t)coax_cast_us((uint64_t)(coax_shr_u64(l_b, (int64_t)(UINT64_C(52)), 124)), INT64_C(9223372036854775807), 124)), INT64_C(1023), 124), 124);
-  int64_t l_n = ((int64_t)coax_cast_us((uint64_t)((coax_t6 = coax_p_sm_bit(coax_mkview_v_u64((l_p).e, 69, 0, 69, 125), l_d), coax_t7 = coax_mul_u64(UINT64_C(2), (coax_t8 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 125), coax_t9 = coax_add_s64(l_d, INT64_C(1), 125), coax_p_sm_bit(coax_t8, coax_t9)), 125), coax_add_u64(coax_t6, coax_t7, 125))), INT64_C(9223372036854775807), 125));
-  _Bool l_up = ((coax_t10 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 126), coax_t11 = coax_sub_s64(l_d, INT64_C(1), 126), coax_p_sm_bit(coax_t10, coax_t11)) == UINT64_C(1));
+  int64_t l_d = ((int64_t)((uint64_t)(INT64_C(1636)) - (uint64_t)(((int64_t)((uint64_t)(((int64_t)(((uint64_t)((uint64_t)(l_b) >> (int64_t)(UINT64_C(52))))))) - (uint64_t)(INT64_C(1023)))))));
+  int64_t l_n = ((int64_t)coax_cast_us((uint64_t)((coax_t6 = coax_p_sm_bit(coax_mkview_v_u64((l_p).e, 69, 0, 69, 125), l_d), coax_t7 = coax_mul_u64(UINT64_C(2), (coax_t8 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 125), coax_t9 = ((int64_t)((uint64_t)(l_d) + (uint64_t)(INT64_C(1)))), coax_p_sm_bit(coax_t8, coax_t9)), 125), coax_add_u64(coax_t6, coax_t7, 125))), INT64_C(9223372036854775807), 125));
+  _Bool l_up = ((coax_t10 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 126), coax_t11 = ((int64_t)((uint64_t)(l_d) - (uint64_t)(INT64_C(1)))), coax_p_sm_bit(coax_t10, coax_t11)) == UINT64_C(1));
   if (l_up)
   {
     l_n = ((int64_t)(coax_add_s64(l_n, INT64_C(1), 128) & INT64_C(3)));
     uint64_t l_carry = UINT64_C(1);
     {
       int64_t coax_lo12 = INT64_C(0);
-      int64_t coax_hi12 = coax_div_s64(coax_add_s64(l_d, INT64_C(23), 131), INT64_C(24), 131);
+      int64_t coax_hi12 = ((int64_t)((int64_t)(((int64_t)((uint64_t)(l_d) + (uint64_t)(INT64_C(23))))) / (int64_t)(INT64_C(24))));
       for (int64_t l_i = coax_lo12; l_i < coax_hi12; l_i++)
       {
         uint64_t l_v = coax_add_u64(((uint64_t)((l_p).e[coax_index(l_i, 69, 131)] ^ UINT64_C(16777215))), l_carry, 131);
         (l_p).e[coax_index(l_i, 69, 131)] = ((uint64_t)(l_v & UINT64_C(16777215)));
-        l_carry = coax_shr_u64(l_v, (int64_t)(UINT64_C(24)), 131);
+        l_carry = ((uint64_t)((uint64_t)(l_v) >> (int64_t)(UINT64_C(24))));
       }
     }
-    if (coax_mod_s64(l_d, INT64_C(24), 132) != INT64_C(0))
+    if (((int64_t)((int64_t)(l_d) % (int64_t)(INT64_C(24)))) != INT64_C(0))
     {
-      coax_t13 = &((l_p).e[coax_index(coax_div_s64(l_d, INT64_C(24), 132), 69, 132)]);
-      coax_t14 = coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(coax_mod_s64(l_d, INT64_C(24), 132)), 132), UINT64_C(1), 132);
+      coax_t13 = &((l_p).e[coax_index(((int64_t)((int64_t)(l_d) / (int64_t)(INT64_C(24)))), 69, 132)]);
+      coax_t14 = coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(((int64_t)((int64_t)(l_d) % (int64_t)(INT64_C(24))))), 132), UINT64_C(1), 132);
       (*coax_t13) = ((uint64_t)((*coax_t13) & coax_t14));
     }
   }
-  int64_t l_top = coax_sub_s64(l_d, INT64_C(1), 134);
+  int64_t l_top = ((int64_t)((uint64_t)(l_d) - (uint64_t)(INT64_C(1))));
   while ((l_top > INT64_C(0)) && (coax_p_sm_bit(coax_mkview_v_u64((l_p).e, 69, 0, 69, 134), l_top) == UINT64_C(0)))
   {
-    l_top = coax_sub_s64(l_top, INT64_C(1), 134);
+    l_top = ((int64_t)((uint64_t)(l_top) - (uint64_t)(INT64_C(1))));
   }
   coax_a3_f64 l_f = ((coax_a3_f64){0});
   {
@@ -340,14 +340,14 @@ static coax_t_SmTurn coax_p_sm_large_turn(double l_x) {
         int64_t coax_hi16 = INT64_C(53);
         for (int64_t l_i = coax_lo16; l_i < coax_hi16; l_i++)
         {
-          l_v = (coax_t17 = coax_shl_u64(l_v, (int64_t)(UINT64_C(1)), 138), coax_t18 = (coax_t19 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 138), coax_t20 = coax_sub_s64(coax_sub_s64(l_top, coax_mul_s64(INT64_C(53), l_j, 138), 138), l_i, 138), coax_p_sm_bit(coax_t19, coax_t20)), ((uint64_t)(coax_t17 | coax_t18)));
+          l_v = (coax_t17 = ((uint64_t)((uint64_t)(l_v) << (int64_t)(UINT64_C(1)))), coax_t18 = (coax_t19 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 138), coax_t20 = coax_sub_s64(coax_sub_s64(l_top, ((int64_t)((uint64_t)(INT64_C(53)) * (uint64_t)(l_j))), 138), l_i, 138), coax_p_sm_bit(coax_t19, coax_t20)), ((uint64_t)(coax_t17 | coax_t18)));
         }
       }
-      coax_t21 = &((l_f).e[coax_index(l_j, 3, 139)]);
-      *coax_t21 = (coax_t22 = ((double)(l_v)), coax_t23 = coax_p_sm_two((coax_t24 = coax_sub_s64(coax_sub_s64(l_top, l_d, 139), INT64_C(52), 139), coax_t25 = coax_mul_s64(INT64_C(53), l_j, 139), coax_sub_s64(coax_t24, coax_t25, 139))), (coax_t22 * coax_t23));
+      coax_t21 = &((l_f).e[(int64_t)(l_j)]);
+      *coax_t21 = (coax_t22 = ((double)(l_v)), coax_t23 = coax_p_sm_two((coax_t24 = coax_sub_s64(coax_sub_s64(l_top, l_d, 139), INT64_C(52), 139), coax_t25 = ((int64_t)((uint64_t)(INT64_C(53)) * (uint64_t)(l_j))), coax_sub_s64(coax_t24, coax_t25, 139))), (coax_t22 * coax_t23));
     }
   }
-  double l_a = (l_f).e[coax_index(INT64_C(0), 3, 142)];
+  double l_a = (l_f).e[(int64_t)(INT64_C(0))];
   double l_pi2 = 0x1.921fb54442d18p+0;
   double l_c = (0x1.0000002p+27 * l_a);
   double l_ah = (l_c - (l_c - l_a));
@@ -356,7 +356,7 @@ static coax_t_SmTurn coax_p_sm_large_turn(double l_x) {
   double l_pl = -0x1.dde974p-27;
   double l_r = (l_a * l_pi2);
   double l_tail = (((((l_ah * l_ph) - l_r) + (l_ah * l_pl)) + (l_al * l_ph)) + (l_al * l_pl));
-  l_tail = (l_tail + (coax_t26 = ((l_a * 0x1.1a62633145c07p-54) + ((l_f).e[coax_index(INT64_C(1), 3, 147)] * l_pi2)), coax_t27 = ((l_f).e[coax_index(INT64_C(2), 3, 147)] * l_pi2), (coax_t26 + coax_t27)));
+  l_tail = (l_tail + (coax_t26 = ((l_a * 0x1.1a62633145c07p-54) + ((l_f).e[(int64_t)(INT64_C(1))] * l_pi2)), coax_t27 = ((l_f).e[(int64_t)(INT64_C(2))] * l_pi2), (coax_t26 + coax_t27)));
   double l_y0 = (l_r + l_tail);
   double l_y1 = ((l_r - l_y0) + l_tail);
   if (l_up)
@@ -366,7 +366,7 @@ static coax_t_SmTurn coax_p_sm_large_turn(double l_x) {
   }
   if (l_x < 0x0p+0)
   {
-    l_n = coax_neg_s64(l_n, 150);
+    l_n = ((int64_t)((uint64_t)0 - (uint64_t)(l_n)));
     l_y0 = (-l_y0);
     l_y1 = (-l_y1);
   }
@@ -468,7 +468,7 @@ double SM_exp(double l_x) {
   }
   if (l_n < INT64_C(-1022))
   {
-    return (coax_t30 = (l_y * coax_p_sm_two(coax_add_s64(l_n, INT64_C(1000), 185))), coax_t31 = coax_p_sm_two(INT64_C(-1000)), (coax_t30 * coax_t31));
+    return (coax_t30 = (l_y * coax_p_sm_two(((int64_t)((uint64_t)(l_n) + (uint64_t)(INT64_C(1000)))))), coax_t31 = coax_p_sm_two(INT64_C(-1000)), (coax_t30 * coax_t31));
   }
   return (l_y * coax_p_sm_two(l_n));
 }
@@ -491,17 +491,17 @@ double SM_log(double l_x) {
     return l_x;
   }
   uint64_t l_bits = coax_f64_bits(l_x);
-  int64_t l_e = ((int64_t)coax_cast_us((uint64_t)(coax_shr_u64(l_bits, (int64_t)(UINT64_C(52)), 196)), INT64_C(9223372036854775807), 196));
+  int64_t l_e = ((int64_t)(((uint64_t)((uint64_t)(l_bits) >> (int64_t)(UINT64_C(52))))));
   if (l_e == INT64_C(0))
   {
     l_bits = coax_f64_bits((l_x * 0x1p+54));
-    l_e = coax_sub_s64(((int64_t)coax_cast_us((uint64_t)(coax_shr_u64(l_bits, (int64_t)(UINT64_C(52)), 197)), INT64_C(9223372036854775807), 197)), INT64_C(54), 197);
+    l_e = ((int64_t)((uint64_t)(((int64_t)(((uint64_t)((uint64_t)(l_bits) >> (int64_t)(UINT64_C(52))))))) - (uint64_t)(INT64_C(54))));
   }
-  int64_t l_k = coax_sub_s64(l_e, INT64_C(1023), 198);
-  int64_t l_hx = ((int64_t)coax_cast_us((uint64_t)(((uint64_t)(coax_shr_u64(l_bits, (int64_t)(UINT64_C(32)), 199) & UINT64_C(1048575)))), INT64_C(9223372036854775807), 199));
-  int64_t l_i = ((int64_t)(coax_add_s64(l_hx, INT64_C(614244), 200) & INT64_C(1048576)));
-  double l_m = coax_f64_from_bits(coax_add_u64(coax_shl_u64(((uint64_t)coax_cast_su((int64_t)(coax_add_s64(l_hx, ((int64_t)(l_i ^ INT64_C(1072693248))), 201)), UINT64_C(18446744073709551615), 201)), (int64_t)(UINT64_C(32)), 201), ((uint64_t)(l_bits & UINT64_C(4294967295))), 201));
-  l_k = coax_add_s64(l_k, coax_shr_s64(l_i, (int64_t)(INT64_C(20)), 202), 202);
+  int64_t l_k = ((int64_t)((uint64_t)(l_e) - (uint64_t)(INT64_C(1023))));
+  int64_t l_hx = ((int64_t)(((uint64_t)(((uint64_t)((uint64_t)(l_bits) >> (int64_t)(UINT64_C(32)))) & UINT64_C(1048575)))));
+  int64_t l_i = ((int64_t)(((int64_t)((uint64_t)(l_hx) + (uint64_t)(INT64_C(614244)))) & INT64_C(1048576)));
+  double l_m = coax_f64_from_bits(((uint64_t)((uint64_t)(((uint64_t)((uint64_t)(((uint64_t)(((int64_t)((uint64_t)(l_hx) + (uint64_t)(((int64_t)(l_i ^ INT64_C(1072693248))))))))) << (int64_t)(UINT64_C(32))))) + (uint64_t)(((uint64_t)(l_bits & UINT64_C(4294967295)))))));
+  l_k = ((int64_t)((uint64_t)(l_k) + (uint64_t)(((int64_t)((int64_t)(l_i) >> (int64_t)(INT64_C(20)))))));
   double l_f = (l_m - 0x1p+0);
   double l_dk = ((double)(l_k));
   double l_s = (l_f / (0x1p+1 + l_f));

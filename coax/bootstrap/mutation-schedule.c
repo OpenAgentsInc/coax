@@ -447,8 +447,8 @@ uint64_t MS_chunk_target(uint64_t l_heaviest, uint64_t l_total, uint64_t l_worke
   uint64_t coax_t4;
   uint64_t coax_t5;
   uint64_t l_w = ((l_workers == UINT64_C(0)) ? UINT64_C(1) : l_workers);
-  uint64_t l_each = (coax_t2 = coax_div_u64(l_total, l_w, 339), coax_t3 = ((coax_mod_u64(l_total, l_w, 339) == UINT64_C(0)) ? UINT64_C(0) : UINT64_C(1)), coax_add_u64(coax_t2, coax_t3, 339));
-  uint64_t l_share = (coax_t4 = coax_div_u64(l_each, UINT64_C(4), 340), coax_t5 = ((coax_mod_u64(l_each, UINT64_C(4), 340) == UINT64_C(0)) ? UINT64_C(0) : UINT64_C(1)), coax_add_u64(coax_t4, coax_t5, 340));
+  uint64_t l_each = (coax_t2 = ((uint64_t)((uint64_t)(l_total) / (uint64_t)(l_w))), coax_t3 = ((((uint64_t)((uint64_t)(l_total) % (uint64_t)(l_w))) == UINT64_C(0)) ? UINT64_C(0) : UINT64_C(1)), coax_add_u64(coax_t2, coax_t3, 339));
+  uint64_t l_share = (coax_t4 = ((uint64_t)((uint64_t)(l_each) / (uint64_t)(UINT64_C(4)))), coax_t5 = ((((uint64_t)((uint64_t)(l_each) % (uint64_t)(UINT64_C(4)))) == UINT64_C(0)) ? UINT64_C(0) : UINT64_C(1)), ((uint64_t)((uint64_t)(coax_t4) + (uint64_t)(coax_t5))));
   uint64_t l_t = ((l_heaviest > l_share) ? l_heaviest : l_share);
   return ((l_t == UINT64_C(0)) ? UINT64_C(1) : l_t);
 }
@@ -462,5 +462,5 @@ _Bool MS_chunk_cut(uint64_t l_held, uint64_t l_checks, uint64_t l_next, uint64_t
   {
     return (l_checks >= l_fixed);
   }
-  return ((l_next > l_target) || (l_held > coax_sub_u64(l_target, l_next, 355)));
+  return ((l_next > l_target) || (l_held > ((uint64_t)((uint64_t)(l_target) - (uint64_t)(l_next)))));
 }

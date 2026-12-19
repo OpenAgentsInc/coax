@@ -171,6 +171,9 @@ static void check_input_nodes(const File *file,CheckInput *input,bool release_pa
     n.frame_decl=v.frame_decl;n.frame={v.frame.e[0],(uint8_t)v.frame.e[1],(uint8_t)v.frame.e[2],v.frame.e[3]};
     n.effect_present=v.effect_present;n.pure_decl=v.pure_decl;n.effect_head=v.effect_head;n.effect_loc=checked_loc(v.effect_loc);
     n.contract_head=v.contract_head;n.refusal_only=v.refusal_only;n.ref_of=v.ref_of;
+    n.no_traps=v.no_traps;n.no_traps_loc=checked_loc(v.no_traps_loc);
+    n.total_decl=v.total_decl;n.total_loc=checked_loc(v.total_loc);
+    n.decreases_head=v.decreases_head;n.decreases_loc=checked_loc(v.decreases_loc);
     n.scope=unit?input->scopes[(size_t)at]:0;
     // The physical unit, 1-based (0: none), so a local may share the name of a
     // procedure another unit declares (#12675, CK_unit_proc).
@@ -391,12 +394,12 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
     if(checked_type_tag(v.kind)){auto *p=checked_ref<TypeExpr>(objects,id);p->kind=(TypeExpr::Kind)(v.kind-1);p->loc=loc;p->name=name;p->read_only=v.flag;p->length=v.a && nodes[(size_t)v.a].kind==COAX_CK_Tag_type_param?nullptr:checked_ref<Expr>(objects,v.a);p->elem=checked_ref<TypeExpr>(objects,v.b);}
     else if(checked_expr_tag(v.kind)){auto *p=checked_ref<Expr>(objects,id);p->kind=(ExprKind)(v.kind-16);p->loc=loc;p->text=name;p->type=ty;p->int_value=v.value;memcpy(&p->float_value,&v.floating,8);p->op=(Tok)v.op;
       p->effects=v.effects;p->own_effects=v.own_effects;p->lhs=checked_ref<Expr>(objects,v.a);p->rhs=checked_ref<Expr>(objects,v.b);p->third=checked_ref<Expr>(objects,v.c);p->type_expr=checked_ref<TypeExpr>(objects,v.d);p->trunc=v.flag;p->negative=v.negative;p->folded=v.folded;p->compiler_generated=CK_generated(v.mark);p->lowering=v.lowering;p->mutation_status=v.mutation_status;p->mutation_op=(Tok)v.mutation_op;p->mutation_proc=checked_ref<ProcDecl>(objects,v.mutation_proc);p->field_index=(int32_t)v.field_index;p->proc=checked_ref<ProcDecl>(objects,v.proc);p->constant=checked_ref<ConstDecl>(objects,v.constant);p->builtin_print=v.builtin_print;p->byte_intrinsic=(ByteIntrinsic)v.byte_intrinsic;p->intrinsic=(Intrinsic)v.intrinsic;p->args={};p->fields={};p->sum_variant=(int32_t)v.sum_variant;p->propagate_type=v.propagate_type?types[(size_t)v.propagate_type]:nullptr;}
-    else if(checked_stmt_tag(v.kind)){auto *p=checked_ref<Stmt>(objects,id);p->kind=(StmtKind)(v.kind-40);p->own_effects=v.own_effects;p->loc=loc;p->name=name;p->name2=fast_str(v.name2);p->name2_loc=checked_loc(v.loc2);p->type=ty;p->expr=checked_ref<Expr>(objects,v.a);p->expr2=checked_ref<Expr>(objects,v.b);p->target=nullptr;p->type_expr=nullptr;p->then_=nullptr;p->else_=nullptr;p->uninit=v.kind==COAX_CK_Tag_stmt_lease?false:v.flag;p->lease_write=v.kind==COAX_CK_Tag_stmt_lease?v.flag:false;
+    else if(checked_stmt_tag(v.kind)){auto *p=checked_ref<Stmt>(objects,id);p->kind=(StmtKind)(v.kind-40);p->own_effects=v.own_effects;p->loc=loc;p->name=name;p->name2=fast_str(v.name2);p->name2_loc=checked_loc(v.loc2);p->decreases_loc=checked_loc(v.decreases_loc);p->type=ty;p->expr=checked_ref<Expr>(objects,v.a);p->expr2=checked_ref<Expr>(objects,v.b);p->target=nullptr;p->type_expr=nullptr;p->then_=nullptr;p->else_=nullptr;p->uninit=v.kind==COAX_CK_Tag_stmt_lease?false:v.flag;p->lease_write=v.kind==COAX_CK_Tag_stmt_lease?v.flag:false;
       if(v.kind==COAX_CK_Tag_stmt_var)p->type_expr=checked_ref<TypeExpr>(objects,v.d);
       else if(v.kind==COAX_CK_Tag_stmt_assign){p->target=checked_ref<Expr>(objects,v.c);p->op=(Tok)v.op;}
       else {p->then_=checked_ref<Stmt>(objects,v.c);p->else_=checked_ref<Stmt>(objects,v.d);}}
     else switch(v.kind){
-      case COAX_CK_Tag_proc:{auto *p=checked_ref<ProcDecl>(objects,id);p->loc=loc;p->name=name;p->ret_expr=checked_ref<TypeExpr>(objects,v.a);p->body=checked_ref<Stmt>(objects,v.b);p->ret=ty;p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=fast_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->generic=v.generic;p->scope=v.collides?(int32_t)v.scope:0;p->key=fast_str(v.key);p->origin=checked_ref<ProcDecl>(objects,v.origin);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);p->refusal_only=v.refusal_only;p->ref_of=checked_ref<RefOfSpec>(objects,v.ref_of);break;}
+      case COAX_CK_Tag_proc:{auto *p=checked_ref<ProcDecl>(objects,id);p->loc=loc;p->name=name;p->ret_expr=checked_ref<TypeExpr>(objects,v.a);p->body=checked_ref<Stmt>(objects,v.b);p->ret=ty;p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=fast_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->generic=v.generic;p->scope=v.collides?(int32_t)v.scope:0;p->key=fast_str(v.key);p->origin=checked_ref<ProcDecl>(objects,v.origin);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);p->refusal_only=v.refusal_only;p->ref_of=checked_ref<RefOfSpec>(objects,v.ref_of);p->no_traps=v.no_traps;p->no_traps_loc=checked_loc(v.no_traps_loc);p->total=v.total_decl;p->total_loc=checked_loc(v.total_loc);p->decreases_loc=checked_loc(v.decreases_loc);break;}
       case COAX_CK_Tag_constant:{auto *p=checked_ref<ConstDecl>(objects,id);p->loc=loc;p->name=name;p->expr=checked_ref<Expr>(objects,v.a);p->type=ty;p->checked=(uint8_t)v.mark;break;}
       case COAX_CK_Tag_struct_:{auto *p=checked_ref<StructDecl>(objects,id);p->identity=v.quantity==3?1:v.quantity==4?2:0;p->loc=loc;p->persisted=v.flag;
         p->name=name;p->type=types[(size_t)v.type];p->state=(uint8_t)v.mark;p->generic=v.generic;p->key=fast_str(v.key);p->origin=checked_ref<StructDecl>(objects,v.origin);break;}
@@ -451,9 +454,11 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
       case COAX_CK_Tag_expr_call:case COAX_CK_Tag_expr_array:return pointers(v.head,&checked_ref<Expr>(objects,id)->args);
       case COAX_CK_Tag_expr_struct:return values(v.head,&checked_ref<Expr>(objects,id)->fields);
       case COAX_CK_Tag_stmt_block:return pointers(v.head,&checked_ref<Stmt>(objects,id)->body);
+      case COAX_CK_Tag_stmt_while:return pointers(v.decreases_head,&checked_ref<Stmt>(objects,id)->decreases);
       case COAX_CK_Tag_proc:{auto *p=checked_ref<ProcDecl>(objects,id);const size_t params=values(v.head,&p->params);
         uint8_t *first=at;if(at)at+=params;const size_t enames=values(v.effect_head,&p->effect_names);
-        if(at)at+=enames;const size_t contracts=values(v.contract_head,&p->contracts);at=first;return params+enames+contracts;}
+        if(at)at+=enames;const size_t contracts=values(v.contract_head,&p->contracts);
+        if(at)at+=contracts;const size_t decs=pointers(v.decreases_head,&p->decreases);at=first;return params+enames+contracts+decs;}
       case COAX_CK_Tag_stmt_switch:return pointers(v.head,&checked_ref<Stmt>(objects,id)->cases);
       case COAX_CK_Tag_union_:return values(v.head,&checked_ref<UnionDecl>(objects,id)->variants);
       case COAX_CK_Tag_type_named:return list(v.head,&checked_ref<TypeExpr>(objects,id)->args,[&](int64_t node){
@@ -482,7 +487,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
   std::vector<StructDecl*> structs,templates;for(auto *d:file->structs)(d->generic?templates:structs).push_back(d);
   for(int64_t id=state.instances;id;id=nodes[(size_t)id].chain){
     if(nodes[(size_t)id].kind==COAX_CK_Tag_struct_){auto *d=checked_ref<StructDecl>(objects,id);d->end=d->origin->end;if(!d->generic)structs.push_back(d);continue;}
-    auto *p=checked_ref<ProcDecl>(objects,id);const auto *o=p->origin;p->end=o->end;p->inline_c=o->inline_c;p->authority=nodes[(size_t)id].origin==id?false:o->authority;p->root_source=nodes[(size_t)id].origin==id?false:o->root_source;p->check_unit=nodes[(size_t)id].origin==id?false:o->check_unit;if(!p->ref_of&&o->ref_of)p->ref_of=o->ref_of;const auto *so=o;while(so&&so->origin&&so->origin!=so)so=so->origin;if(nodes[(size_t)id].origin!=id&&!p->has_stack_bound&&so&&so->has_stack_bound){p->has_stack_bound=true;p->stack_bound=so->stack_bound;p->stack_bound_loc=so->stack_bound_loc;file->has_stack_bounds=true;}concrete.push_back(p);}
+    auto *p=checked_ref<ProcDecl>(objects,id);const auto *o=p->origin;p->end=o->end;p->inline_c=o->inline_c;p->authority=nodes[(size_t)id].origin==id?false:o->authority;p->root_source=nodes[(size_t)id].origin==id?false:o->root_source;p->check_unit=nodes[(size_t)id].origin==id?false:o->check_unit;if(!p->ref_of&&o->ref_of)p->ref_of=o->ref_of;const auto *so=o;while(so&&so->origin&&so->origin!=so)so=so->origin;if(nodes[(size_t)id].origin!=id&&!p->has_stack_bound&&so&&so->has_stack_bound){p->has_stack_bound=true;p->stack_bound=so->stack_bound;p->stack_bound_loc=so->stack_bound_loc;file->has_stack_bounds=true;}if(p->no_traps||p->total||p->decreases.count>0)file->has_verification_contracts=true;concrete.push_back(p);}
   file->procs=to_slice(arena,concrete);file->generics=to_slice(arena,generic);file->structs=to_slice(arena,structs);file->generic_structs=to_slice(arena,templates);
   file->check_input.reset();laps.lap("check.transfer");return true;
 }

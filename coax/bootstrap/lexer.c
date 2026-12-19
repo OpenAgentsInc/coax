@@ -356,11 +356,6 @@ static inline coax_v_u32 coax_mkview_v_u32(uint32_t *data, int64_t n, int64_t lo
 static inline coax_t_LX_State *coax_elem_v_t_LX_State(coax_v_t_LX_State v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }
 static inline coax_string coax_string_of_bytes(coax_v_u8 v) { coax_string s = {(const char *)v.data, v.count}; return s; }
 static inline uint8_t *coax_elem_v_u8(coax_v_u8 v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }
-static inline coax_v_u8 coax_reslice_v_u8(coax_v_u8 v, int64_t lo, int64_t hi, int32_t l) {
-  coax_slice_check(lo, hi, v.count, l);
-  coax_v_u8 r = {v.data + lo, hi - lo};
-  return r;
-}
 
 
 static coax_t_LX_Mul coax_p_LX_mul(uint64_t l_value, uint64_t l_digit, uint64_t l_base);
@@ -421,8 +416,8 @@ static coax_t_LX_Mul coax_p_LX_mul(uint64_t l_value, uint64_t l_digit, uint64_t 
   uint64_t coax_t2;
   uint64_t coax_t3;
   uint64_t l_lo = coax_add_u64(coax_mul_u64(((uint64_t)(((uint32_t)(l_value)))), l_base, 7), l_digit, 7);
-  uint64_t l_hi = (coax_t0 = coax_mul_u64(coax_shr_u64(l_value, (int64_t)(UINT64_C(32)), 8), l_base, 8), coax_t1 = coax_shr_u64(l_lo, (int64_t)(UINT64_C(32)), 8), coax_add_u64(coax_t0, coax_t1, 8));
-  return ((coax_t_LX_Mul){.value = (coax_t2 = coax_shl_u64(((uint64_t)(((uint32_t)(l_hi)))), (int64_t)(UINT64_C(32)), 9), coax_t3 = ((uint64_t)(((uint32_t)(l_lo)))), ((uint64_t)(coax_t2 | coax_t3))), .overflow = (l_hi > UINT64_C(4294967295))});
+  uint64_t l_hi = (coax_t0 = coax_mul_u64(((uint64_t)((uint64_t)(l_value) >> (int64_t)(UINT64_C(32)))), l_base, 8), coax_t1 = ((uint64_t)((uint64_t)(l_lo) >> (int64_t)(UINT64_C(32)))), coax_add_u64(coax_t0, coax_t1, 8));
+  return ((coax_t_LX_Mul){.value = (coax_t2 = ((uint64_t)((uint64_t)(((uint64_t)(((uint32_t)(l_hi))))) << (int64_t)(UINT64_C(32)))), coax_t3 = ((uint64_t)(((uint32_t)(l_lo)))), ((uint64_t)(coax_t2 | coax_t3))), .overflow = (l_hi > UINT64_C(4294967295))});
 }
 
 static void coax_p_LX_big_mul(coax_v_u32 l_a, uint32_t l_digit) {
@@ -432,9 +427,9 @@ static void coax_p_LX_big_mul(coax_v_u32 l_a, uint32_t l_digit) {
     int64_t coax_hi4 = (l_a).count;
     for (int64_t l_i = coax_lo4; l_i < coax_hi4; l_i++)
     {
-      uint64_t l_v = coax_add_u64(coax_mul_u64(((uint64_t)((*coax_elem_v_u32(l_a, l_i, 14)))), UINT64_C(10), 14), l_carry, 14);
-      (*coax_elem_v_u32(l_a, l_i, 14)) = ((uint32_t)(l_v));
-      l_carry = coax_shr_u64(l_v, (int64_t)(UINT64_C(32)), 14);
+      uint64_t l_v = coax_add_u64(((uint64_t)((uint64_t)(((uint64_t)(((l_a).data[(int64_t)(l_i)])))) * (uint64_t)(UINT64_C(10)))), l_carry, 14);
+      ((l_a).data[(int64_t)(l_i)]) = ((uint32_t)(l_v));
+      l_carry = ((uint64_t)((uint64_t)(l_v) >> (int64_t)(UINT64_C(32))));
     }
   }
 }
@@ -443,7 +438,7 @@ static int64_t coax_p_LX_big_bits(coax_v_u32 l_a) {
   int64_t l_n = (l_a).count;
   while (l_n > INT64_C(0))
   {
-    l_n = coax_sub_s64(l_n, INT64_C(1), 17);
+    l_n = ((int64_t)((uint64_t)(l_n) - (uint64_t)(INT64_C(1))));
     if ((*coax_elem_v_u32(l_a, l_n, 17)) != ((uint32_t)UINT64_C(0)))
     {
       uint32_t l_v = (*coax_elem_v_u32(l_a, l_n, 17));
@@ -451,7 +446,7 @@ static int64_t coax_p_LX_big_bits(coax_v_u32 l_a) {
       while (l_v != ((uint32_t)UINT64_C(0)))
       {
         l_bits = coax_add_s64(l_bits, INT64_C(1), 17);
-        l_v = coax_shr_u32(l_v, (int64_t)(((uint32_t)UINT64_C(1))), 17);
+        l_v = ((uint32_t)((uint32_t)(l_v) >> (int64_t)(((uint32_t)UINT64_C(1)))));
       }
       return coax_add_s64(coax_mul_s64(l_n, INT64_C(32), 17), l_bits, 17);
     }
@@ -462,17 +457,17 @@ static int64_t coax_p_LX_big_bits(coax_v_u32 l_a) {
 static uint32_t coax_p_LX_limb(coax_v_u32 l_a, int64_t l_index, int64_t l_shift) {
   uint32_t coax_t5;
   int64_t coax_t6;
-  int64_t l_word = coax_div_s64(l_shift, INT64_C(32), 20);
-  int64_t l_bit = coax_mod_s64(l_shift, INT64_C(32), 20);
+  int64_t l_word = ((int64_t)((int64_t)(l_shift) / (int64_t)(INT64_C(32))));
+  int64_t l_bit = ((int64_t)((int64_t)(l_shift) % (int64_t)(INT64_C(32))));
   int64_t l_at = coax_sub_s64(l_index, l_word, 20);
   uint32_t l_v = ((uint32_t)UINT64_C(0));
   if ((l_at >= INT64_C(0)) && (l_at < (l_a).count))
   {
-    l_v = coax_shl_u32((*coax_elem_v_u32(l_a, l_at, 21)), (int64_t)(l_bit), 21);
+    l_v = coax_shl_u32(((l_a).data[(int64_t)(l_at)]), (int64_t)(l_bit), 21);
   }
-  if (((l_bit != INT64_C(0)) && (l_at > INT64_C(0))) && (coax_sub_s64(l_at, INT64_C(1), 22) < (l_a).count))
+  if (((l_bit != INT64_C(0)) && (l_at > INT64_C(0))) && (((int64_t)((uint64_t)(l_at) - (uint64_t)(INT64_C(1)))) < (l_a).count))
   {
-    l_v = ((uint32_t)(l_v | (coax_t5 = (*coax_elem_v_u32(l_a, coax_sub_s64(l_at, INT64_C(1), 22), 22)), coax_t6 = coax_sub_s64(INT64_C(32), l_bit, 22), coax_shr_u32(coax_t5, (int64_t)(coax_t6), 22))));
+    l_v = ((uint32_t)(l_v | (coax_t5 = ((l_a).data[(int64_t)(((int64_t)((uint64_t)(l_at) - (uint64_t)(INT64_C(1)))))]), coax_t6 = ((int64_t)((uint64_t)(INT64_C(32)) - (uint64_t)(l_bit))), coax_shr_u32(coax_t5, (int64_t)(coax_t6), 22))));
   }
   return l_v;
 }
@@ -482,14 +477,14 @@ static void coax_p_LX_big_shift(coax_v_u32 l_a, int64_t l_shift) {
   int64_t l_i = (l_a).count;
   while (l_i > INT64_C(0))
   {
-    l_i = coax_sub_s64(l_i, INT64_C(1), 24);
+    l_i = ((int64_t)((uint64_t)(l_i) - (uint64_t)(INT64_C(1))));
     coax_t7 = &((*coax_elem_v_u32(l_a, l_i, 24)));
     *coax_t7 = coax_p_LX_limb(l_a, l_i, l_shift);
   }
 }
 
 static int64_t coax_p_LX_words(int64_t l_bits) {
-  return coax_div_s64(coax_add_s64(l_bits, INT64_C(31), 25), INT64_C(32), 25);
+  return ((int64_t)((int64_t)(coax_add_s64(l_bits, INT64_C(31), 25)) / (int64_t)(INT64_C(32))));
 }
 
 static int64_t coax_p_LX_compare_scaled(coax_v_u32 l_a, int64_t l_left, coax_v_u32 l_b, int64_t l_right) {
@@ -517,7 +512,7 @@ static int64_t coax_p_LX_compare_scaled(coax_v_u32 l_a, int64_t l_left, coax_v_u
     int64_t coax_hi8 = l_words;
     for (int64_t l_j = coax_lo8; l_j < coax_hi8; l_j++)
     {
-      int64_t l_i = coax_sub_s64(coax_sub_s64(l_words, INT64_C(1), 29), l_j, 29);
+      int64_t l_i = ((int64_t)((uint64_t)(((int64_t)((uint64_t)(l_words) - (uint64_t)(INT64_C(1))))) - (uint64_t)(l_j)));
       uint32_t l_x = coax_p_LX_limb(l_a, l_i, l_left);
       uint32_t l_y = coax_p_LX_limb(l_b, l_i, l_right);
       if (l_x < l_y)
@@ -538,7 +533,7 @@ static int64_t coax_p_LX_big_cmp(coax_v_u32 l_a, coax_v_u32 l_b, int64_t l_shift
 }
 
 static coax_t_LX_Shifts coax_p_LX_signed_shift(int64_t l_n) {
-  int64_t l_mask = coax_shr_s64(l_n, (int64_t)(INT64_C(63)), 35);
+  int64_t l_mask = ((int64_t)((int64_t)(l_n) >> (int64_t)(INT64_C(63))));
   return ((coax_t_LX_Shifts){.positive = ((int64_t)(l_n & ((int64_t)(l_mask ^ INT64_C(-1))))), .negative = ((int64_t)(coax_neg_s64(l_n, 35) & l_mask))});
 }
 
@@ -559,7 +554,7 @@ static coax_t_LX_Format coax_p_LX_format(int64_t l_exponent) {
   {
     return ((coax_t_LX_Format){.scale = INT64_C(1074), .subnormal = 1});
   }
-  return ((coax_t_LX_Format){.scale = coax_sub_s64(INT64_C(52), l_exponent, 44)});
+  return ((coax_t_LX_Format){.scale = ((int64_t)((uint64_t)(INT64_C(52)) - (uint64_t)(l_exponent)))});
 }
 
 static void coax_p_LX_big_sub(coax_v_u32 l_a, coax_v_u32 l_b, int64_t l_shift) {
@@ -571,18 +566,18 @@ static void coax_p_LX_big_sub(coax_v_u32 l_a, coax_v_u32 l_b, int64_t l_shift) {
     int64_t coax_hi11 = (l_a).count;
     for (int64_t l_i = coax_lo11; l_i < coax_hi11; l_i++)
     {
-      uint64_t l_v = ((uint64_t)((*coax_elem_v_u32(l_a, l_i, 48))));
+      uint64_t l_v = ((uint64_t)(((l_a).data[(int64_t)(l_i)])));
       uint64_t l_need = coax_add_u64(((uint64_t)(coax_p_LX_limb(l_b, l_i, l_shift))), l_borrow, 48);
       if (l_v < l_need)
       {
-        coax_t12 = &((*coax_elem_v_u32(l_a, l_i, 49)));
-        *coax_t12 = ((uint32_t)coax_cast_uu((uint64_t)(coax_sub_u64(coax_add_u64(UINT64_C(4294967296), l_v, 49), l_need, 49)), UINT64_C(4294967295), 49));
+        coax_t12 = &(((l_a).data[(int64_t)(l_i)]));
+        *coax_t12 = ((uint32_t)(coax_sub_u64(((uint64_t)((uint64_t)(UINT64_C(4294967296)) + (uint64_t)(l_v))), l_need, 49)));
         l_borrow = UINT64_C(1);
       }
       else
       {
-        coax_t13 = &((*coax_elem_v_u32(l_a, l_i, 49)));
-        *coax_t13 = ((uint32_t)coax_cast_uu((uint64_t)(coax_sub_u64(l_v, l_need, 49)), UINT64_C(4294967295), 49));
+        coax_t13 = &(((l_a).data[(int64_t)(l_i)]));
+        *coax_t13 = ((uint32_t)(((uint64_t)((uint64_t)(l_v) - (uint64_t)(l_need)))));
         l_borrow = UINT64_C(0);
       }
     }
@@ -590,7 +585,7 @@ static void coax_p_LX_big_sub(coax_v_u32 l_a, coax_v_u32 l_b, int64_t l_shift) {
 }
 
 static int64_t coax_p_LX_exp(int64_t l_value, int64_t l_digit, int64_t l_limit) {
-  if (l_value > coax_div_s64(coax_sub_s64(l_limit, l_digit, 51), INT64_C(10), 51))
+  if (l_value > ((int64_t)((int64_t)(coax_sub_s64(l_limit, l_digit, 51)) / (int64_t)(INT64_C(10)))))
   {
     return l_limit;
   }
@@ -612,12 +607,12 @@ static coax_t_LX_Decimal coax_p_LX_read_decimal(coax_string l_text, coax_v_u32 l
   int64_t l_at = INT64_C(0);
   while (l_at < (l_text).count)
   {
-    uint8_t l_c = coax_byte(l_text, l_at, 57);
+    uint8_t l_c = ((uint8_t)((l_text).data[(int64_t)(l_at)]));
     if ((l_c == ((uint8_t)UINT64_C(101))) || (l_c == ((uint8_t)UINT64_C(69))))
     {
       break;
     }
-    l_at = coax_add_s64(l_at, INT64_C(1), 57);
+    l_at = ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(1))));
     if (l_c == ((uint8_t)UINT64_C(46)))
     {
       l_after_dot = 1;
@@ -627,7 +622,7 @@ static coax_t_LX_Decimal coax_p_LX_read_decimal(coax_string l_text, coax_v_u32 l
     {
       continue;
     }
-    int64_t l_digit = coax_sub_s64(((int64_t)(l_c)), INT64_C(48), 59);
+    int64_t l_digit = ((int64_t)((uint64_t)(((int64_t)(l_c))) - (uint64_t)(INT64_C(48))));
     if (l_after_dot)
     {
       l_fraction = coax_add_s64(l_fraction, INT64_C(1), 59);
@@ -640,7 +635,7 @@ static coax_t_LX_Decimal coax_p_LX_read_decimal(coax_string l_text, coax_v_u32 l
     if (l_kept < INT64_C(800))
     {
       coax_p_LX_big_mul(l_numerator, ((uint32_t)coax_cast_su((int64_t)(l_digit), UINT64_C(4294967295), 61)));
-      l_kept = coax_add_s64(l_kept, INT64_C(1), 61);
+      l_kept = ((int64_t)((uint64_t)(l_kept) + (uint64_t)(INT64_C(1))));
     }
     else
     if (l_digit != INT64_C(0))
@@ -651,15 +646,15 @@ static coax_t_LX_Decimal coax_p_LX_read_decimal(coax_string l_text, coax_v_u32 l
   int64_t l_exponent = INT64_C(0);
   _Bool l_negative = 0;
   l_at = coax_add_s64(l_at, INT64_C(1), 64);
-  if ((l_at < (l_text).count) && ((coax_byte(l_text, l_at, 64) == ((uint8_t)UINT64_C(43))) || (coax_byte(l_text, l_at, 64) == ((uint8_t)UINT64_C(45)))))
+  if ((l_at < (l_text).count) && ((((uint8_t)((l_text).data[(int64_t)(l_at)])) == ((uint8_t)UINT64_C(43))) || (((uint8_t)((l_text).data[(int64_t)(l_at)])) == ((uint8_t)UINT64_C(45)))))
   {
-    l_negative = (coax_byte(l_text, l_at, 64) == ((uint8_t)UINT64_C(45)));
-    l_at = coax_add_s64(l_at, INT64_C(1), 64);
+    l_negative = (((uint8_t)((l_text).data[(int64_t)(l_at)])) == ((uint8_t)UINT64_C(45)));
+    l_at = ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(1))));
   }
   while (l_at < (l_text).count)
   {
-    l_exponent = (coax_t14 = coax_sub_s64(((int64_t)(coax_byte(l_text, l_at, 65))), INT64_C(48), 65), coax_t15 = coax_p_LX_exp_limit((l_text).count), coax_p_LX_exp(l_exponent, coax_t14, coax_t15));
-    l_at = coax_add_s64(l_at, INT64_C(1), 65);
+    l_exponent = (coax_t14 = ((int64_t)((uint64_t)(((int64_t)(((uint8_t)((l_text).data[(int64_t)(l_at)]))))) - (uint64_t)(INT64_C(48)))), coax_t15 = coax_p_LX_exp_limit((l_text).count), coax_p_LX_exp(l_exponent, coax_t14, coax_t15));
+    l_at = ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(1))));
   }
   if (l_negative)
   {
@@ -675,11 +670,11 @@ static uint64_t coax_p_LX_divide53(coax_v_u32 l_numerator, coax_v_u32 l_denomina
     int64_t coax_hi16 = INT64_C(53);
     for (int64_t l_j = coax_lo16; l_j < coax_hi16; l_j++)
     {
-      int64_t l_bit = coax_sub_s64(INT64_C(52), l_j, 71);
+      int64_t l_bit = ((int64_t)((uint64_t)(INT64_C(52)) - (uint64_t)(l_j)));
       if (coax_p_LX_big_cmp(l_numerator, l_denominator, l_bit) >= INT64_C(0))
       {
         coax_p_LX_big_sub(l_numerator, l_denominator, l_bit);
-        l_quotient = ((uint64_t)(l_quotient | coax_shl_u64(UINT64_C(1), (int64_t)(l_bit), 71)));
+        l_quotient = ((uint64_t)(l_quotient | ((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(l_bit)))));
       }
     }
   }
@@ -749,9 +744,9 @@ static uint64_t coax_pr_LX_convert(const coax_t_LX_Decimal * const l_parsed, coa
   }
   if (l_quotient == UINT64_C(9007199254740992))
   {
-    l_binary_exp = coax_add_s64(l_binary_exp, INT64_C(1), 92);
+    l_binary_exp = ((int64_t)((uint64_t)(l_binary_exp) + (uint64_t)(INT64_C(1))));
   }
-  return ((uint64_t)(coax_shl_u64(((uint64_t)coax_cast_su((int64_t)(coax_add_s64(l_binary_exp, INT64_C(1023), 93)), UINT64_C(18446744073709551615), 93)), (int64_t)(UINT64_C(52)), 93) | ((uint64_t)(l_quotient & UINT64_C(4503599627370495)))));
+  return ((uint64_t)(((uint64_t)((uint64_t)(((uint64_t)coax_cast_su((int64_t)(((int64_t)((uint64_t)(l_binary_exp) + (uint64_t)(INT64_C(1023))))), UINT64_C(18446744073709551615), 93))) << (int64_t)(UINT64_C(52)))) | ((uint64_t)(l_quotient & UINT64_C(4503599627370495)))));
 }
 static uint64_t coax_p_LX_convert(coax_t_LX_Decimal l_parsed, coax_v_u32 l_numerator, coax_v_u32 l_denominator) { return coax_pr_LX_convert(&l_parsed, l_numerator, l_denominator); }
 
@@ -761,7 +756,7 @@ static uint64_t coax_p_LX_decimal_big(coax_string l_text) {
   coax_v_u32 coax_t27;
   coax_a128_u32 l_numerator = ((coax_a128_u32){0});
   coax_a128_u32 l_denominator = ((coax_a128_u32){0});
-  (l_denominator).e[coax_index(INT64_C(0), 128, 97)] = ((uint32_t)UINT64_C(1));
+  (l_denominator).e[(int64_t)(INT64_C(0))] = ((uint32_t)UINT64_C(1));
   return (coax_t25 = coax_p_LX_read_decimal(l_text, coax_mkview_v_u32((l_numerator).e, 128, 0, 128, 98)), coax_t26 = coax_mkview_v_u32((l_numerator).e, 128, 0, 128, 98), coax_t27 = coax_mkview_v_u32((l_denominator).e, 128, 0, 128, 98), coax_pr_LX_convert((&coax_t25), coax_t26, coax_t27));
 }
 
@@ -776,7 +771,7 @@ static coax_t_LX_Converted coax_p_LX_convert_text(coax_string l_text) {
   coax_v_u32 coax_t29;
   coax_a8_u32 l_numerator = ((coax_a8_u32){0});
   coax_a8_u32 l_denominator = ((coax_a8_u32){0});
-  (l_denominator).e[coax_index(INT64_C(0), 8, 114)] = ((uint32_t)UINT64_C(1));
+  (l_denominator).e[(int64_t)(INT64_C(0))] = ((uint32_t)UINT64_C(1));
   coax_t_LX_Decimal l_parsed = coax_p_LX_read_decimal(l_text, coax_mkview_v_u32((l_numerator).e, 8, 0, 8, 115));
   if (coax_pr_LX_fast((&l_parsed)))
   {
@@ -812,7 +807,7 @@ coax_string LX_name(uint32_t l_kind) {
   {
     return COAX_STR("\077", 1);
   }
-  return (l_words).e[coax_index(l_index, 55, 190)];
+  return (l_words).e[(int64_t)(l_index)];
 }
 
 static _Bool coax_p_LX_source(int64_t l_count) {
@@ -880,18 +875,21 @@ static uint8_t coax_p_LX_at(coax_string l_text, int64_t l_at) {
   {
     return ((uint8_t)UINT64_C(0));
   }
-  return coax_byte(l_text, l_at, 201);
+  return ((uint8_t)((l_text).data[(int64_t)(l_at)]));
 }
 
 static _Bool coax_p_LX_has(coax_string l_text, int64_t l_at, coax_string l_pattern) {
-  return ((((l_at >= INT64_C(0)) && (l_at <= (l_text).count)) && ((l_pattern).count <= coax_sub_s64((l_text).count, l_at, 202))) && (coax_string_eq(coax_substr(l_text, (int64_t)(l_at), (int64_t)(coax_add_s64(l_at, (l_pattern).count, 202)), 202), l_pattern)));
+  int64_t coax_t41;
+  int64_t coax_t42;
+  coax_string coax_t43;
+  return ((((l_at >= INT64_C(0)) && (l_at <= (l_text).count)) && ((l_pattern).count <= ((int64_t)((uint64_t)((l_text).count) - (uint64_t)(l_at))))) && (coax_string_eq((coax_t43 = l_text, coax_t41 = (int64_t)(l_at), coax_t42 = (int64_t)(((int64_t)((uint64_t)(l_at) + (uint64_t)((l_pattern).count)))), ((coax_string){coax_t43.data + coax_t41, coax_t42 - coax_t41})), l_pattern)));
 }
 
 static void coax_p_LX_newline(coax_v_t_LX_State l_s) {
-  int64_t * coax_t41;
+  int64_t * coax_t44;
   ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 203))).line = coax_add_s64(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 203))).line, INT64_C(1), 203);
-  coax_t41 = &(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 203))).line_start);
-  *coax_t41 = coax_add_s64(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 203))).pos, INT64_C(1), 203);
+  coax_t44 = &(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 203))).line_start);
+  *coax_t44 = coax_add_s64(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 203))).pos, INT64_C(1), 203);
 }
 
 static int64_t coax_p_LX_escape(uint8_t l_c, _Bool l_character) {
@@ -929,15 +927,15 @@ static int64_t coax_p_LX_escape(uint8_t l_c, _Bool l_character) {
 static int64_t coax_p_LX_value_digit(uint8_t l_c, int64_t l_base) {
   if (coax_p_LX_digit(l_c))
   {
-    return coax_sub_s64(((int64_t)(l_c)), INT64_C(48), 209);
+    return ((int64_t)((uint64_t)(((int64_t)(l_c))) - (uint64_t)(INT64_C(48))));
   }
   if (((l_base == INT64_C(16)) && (l_c >= ((uint8_t)UINT64_C(97)))) && (l_c <= ((uint8_t)UINT64_C(102))))
   {
-    return coax_add_s64(coax_sub_s64(((int64_t)(l_c)), INT64_C(97), 210), INT64_C(10), 210);
+    return ((int64_t)((uint64_t)(((int64_t)((uint64_t)(((int64_t)(l_c))) - (uint64_t)(INT64_C(97))))) + (uint64_t)(INT64_C(10))));
   }
   if (((l_base == INT64_C(16)) && (l_c >= ((uint8_t)UINT64_C(65)))) && (l_c <= ((uint8_t)UINT64_C(70))))
   {
-    return coax_add_s64(coax_sub_s64(((int64_t)(l_c)), INT64_C(65), 211), INT64_C(10), 211);
+    return ((int64_t)((uint64_t)(((int64_t)((uint64_t)(((int64_t)(l_c))) - (uint64_t)(INT64_C(65))))) + (uint64_t)(INT64_C(10))));
   }
   return INT64_C(-1);
 }
@@ -1044,6 +1042,9 @@ static coax_t_LX_Diagnostic coax_pr_LX_static(int64_t l_tag, const coax_t_LX_Loc
 static coax_t_LX_Diagnostic coax_p_LX_static(int64_t l_tag, coax_t_LX_Loc l_loc) { return coax_pr_LX_static(l_tag, &l_loc); }
 
 static coax_t_LX_Diagnostic coax_pr_LX_dynamic(_Bool l_escape, uint8_t l_byte, const coax_t_LX_Loc * const l_loc, coax_v_u8 l_out) {
+  int64_t coax_t46;
+  int64_t coax_t47;
+  coax_v_u8 coax_t48;
   coax_string l_prefix = COAX_STR("unexpected character '", 22);
   coax_t_LX_Diagnostic l_d = ((coax_t_LX_Diagnostic){.code = COAX_STR("E0108", 5), .loc = (*l_loc)});
   if (l_escape)
@@ -1057,26 +1058,26 @@ static coax_t_LX_Diagnostic coax_pr_LX_dynamic(_Bool l_escape, uint8_t l_byte, c
     return coax_pr_LX_static(INT64_C(11), l_loc);
   }
   {
-    coax_string coax_c42 = l_prefix;
-    for (int64_t coax_i42 = 0; coax_i42 < coax_c42.count; coax_i42++)
+    coax_string coax_c45 = l_prefix;
+    for (int64_t coax_i45 = 0; coax_i45 < coax_c45.count; coax_i45++)
     {
-      uint8_t l_c = (uint8_t)coax_c42.data[coax_i42];
-      int64_t l_i = coax_i42;
-      (*coax_elem_v_u8(l_out, l_i, 241)) = l_c;
+      uint8_t l_c = (uint8_t)coax_c45.data[coax_i45];
+      int64_t l_i = coax_i45;
+      ((l_out).data[(int64_t)(l_i)]) = l_c;
     }
   }
-  (*coax_elem_v_u8(l_out, (l_prefix).count, 241)) = l_byte;
-  (*coax_elem_v_u8(l_out, coax_add_s64((l_prefix).count, INT64_C(1), 241), 241)) = ((uint8_t)UINT64_C(39));
-  (l_d).message = coax_string_of_bytes(coax_reslice_v_u8(l_out, (int64_t)(INT64_C(0)), (int64_t)(coax_add_s64((l_prefix).count, INT64_C(2), 241)), 241));
+  ((l_out).data[(int64_t)((l_prefix).count)]) = l_byte;
+  ((l_out).data[(int64_t)(((int64_t)((uint64_t)((l_prefix).count) + (uint64_t)(INT64_C(1)))))]) = ((uint8_t)UINT64_C(39));
+  (l_d).message = coax_string_of_bytes((coax_t48 = l_out, coax_t46 = (int64_t)(INT64_C(0)), coax_t47 = (int64_t)(((int64_t)((uint64_t)((l_prefix).count) + (uint64_t)(INT64_C(2))))), ((coax_v_u8){coax_t48.data + coax_t46, coax_t47 - coax_t46})));
   return l_d;
 }
 static coax_t_LX_Diagnostic coax_p_LX_dynamic(_Bool l_escape, uint8_t l_byte, coax_t_LX_Loc l_loc, coax_v_u8 l_out) { return coax_pr_LX_dynamic(l_escape, l_byte, &l_loc, l_out); }
 
 static coax_t_LX_Item coax_p_LX_item(coax_v_t_LX_State l_s, coax_t_LX_Kind l_kind) {
-  int64_t coax_t43;
-  int64_t coax_t44;
-  coax_t_LX_Loc coax_t45;
-  return ((coax_t_LX_Item){.has_token = 1, .token = (coax_t43 = ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 244))).start, coax_t44 = ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 244))).pos, coax_t45 = coax_p_LX_saved(l_s), ((coax_t_LX_Token){.kind = l_kind, .text_begin = coax_t43, .text_end = coax_t44, .loc = coax_t45}))});
+  int64_t coax_t49;
+  int64_t coax_t50;
+  coax_t_LX_Loc coax_t51;
+  return ((coax_t_LX_Item){.has_token = 1, .token = (coax_t49 = ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 244))).start, coax_t50 = ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 244))).pos, coax_t51 = coax_p_LX_saved(l_s), ((coax_t_LX_Token){.kind = l_kind, .text_begin = coax_t49, .text_end = coax_t50, .loc = coax_t51}))});
 }
 
 static coax_t_LX_Item coax_p_LX_error(coax_v_t_LX_State l_s, int64_t l_tag) {
@@ -1099,9 +1100,9 @@ static _Bool coax_p_LX_store(coax_v_t_LX_State l_s, coax_v_u8 l_out, uint8_t l_b
 }
 
 static coax_t_LX_Item coax_p_LX_string(coax_string l_text, coax_v_t_LX_State l_s, coax_v_u8 l_out, coax_v_u8 l_message) {
-  int64_t * coax_t46;
-  int64_t * coax_t47;
-  int64_t * coax_t48;
+  int64_t * coax_t52;
+  int64_t * coax_t53;
+  int64_t * coax_t54;
   _Bool l_closed = 0;
   while (((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 250))).pos < (l_text).count)
   {
@@ -1126,20 +1127,20 @@ static coax_t_LX_Item coax_p_LX_string(coax_string l_text, coax_v_t_LX_State l_s
         int64_t l_lo = coax_p_LX_value_digit(coax_p_LX_at(l_text, coax_add_s64(l_esc, INT64_C(3), 255)), INT64_C(16));
         if ((l_hi < INT64_C(0)) || (l_lo < INT64_C(0)))
         {
-          coax_t46 = &(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 257))).pos);
-          *coax_t46 = ((l_hi >= INT64_C(0)) ? coax_add_s64(l_esc, INT64_C(3), 257) : coax_add_s64(l_esc, INT64_C(2), 257));
+          coax_t52 = &(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 257))).pos);
+          *coax_t52 = ((l_hi >= INT64_C(0)) ? coax_add_s64(l_esc, INT64_C(3), 257) : coax_add_s64(l_esc, INT64_C(2), 257));
           return ((coax_t_LX_Item){.diagnostic = coax_pr_LX_static(INT64_C(5), ((const coax_t_LX_Loc[1]){coax_p_LX_location(l_s, l_esc)}))});
         }
-        coax_t47 = &(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 260))).pos);
-        *coax_t47 = coax_add_s64(l_esc, INT64_C(4), 260);
+        coax_t53 = &(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 260))).pos);
+        *coax_t53 = coax_add_s64(l_esc, INT64_C(4), 260);
         if (!coax_p_LX_store(l_s, l_out, ((uint8_t)coax_cast_su((int64_t)(coax_add_s64(coax_mul_s64(l_hi, INT64_C(16), 261), l_lo, 261)), UINT64_C(255), 261))))
         {
           return coax_p_LX_error(l_s, INT64_C(11));
         }
         continue;
       }
-      coax_t48 = &(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 263))).pos);
-      *coax_t48 = coax_add_s64(l_esc, INT64_C(2), 263);
+      coax_t54 = &(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 263))).pos);
+      *coax_t54 = coax_add_s64(l_esc, INT64_C(2), 263);
       int64_t l_value = coax_p_LX_escape(l_byte, 0);
       if (l_value < INT64_C(0))
       {
@@ -1199,15 +1200,15 @@ static coax_t_LX_Item coax_p_LX_character_recover(coax_string l_text, coax_v_t_L
 static coax_t_LX_Item coax_p_LX_character(coax_string l_text, coax_v_t_LX_State l_s) {
   int64_t l_at = ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 283))).pos;
   int64_t l_value = INT64_C(-1);
-  if (((((coax_add_s64(l_at, INT64_C(2), 284) < (l_text).count) && (coax_byte(l_text, coax_add_s64(l_at, INT64_C(1), 284), 284) != ((uint8_t)UINT64_C(92)))) && (coax_byte(l_text, coax_add_s64(l_at, INT64_C(1), 284), 284) != ((uint8_t)UINT64_C(39)))) && (coax_byte(l_text, coax_add_s64(l_at, INT64_C(2), 284), 284) == ((uint8_t)UINT64_C(39)))) && (coax_byte(l_text, coax_add_s64(l_at, INT64_C(1), 284), 284) < ((uint8_t)UINT64_C(128))))
+  if (((((coax_add_s64(l_at, INT64_C(2), 284) < (l_text).count) && (coax_byte(l_text, ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(1)))), 284) != ((uint8_t)UINT64_C(92)))) && (coax_byte(l_text, ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(1)))), 284) != ((uint8_t)UINT64_C(39)))) && (coax_byte(l_text, ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(2)))), 284) == ((uint8_t)UINT64_C(39)))) && (coax_byte(l_text, ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(1)))), 284) < ((uint8_t)UINT64_C(128))))
   {
-    l_value = ((int64_t)(coax_byte(l_text, coax_add_s64(l_at, INT64_C(1), 284), 284)));
+    l_value = ((int64_t)(coax_byte(l_text, ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(1)))), 284)));
     ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 284))).pos = coax_add_s64(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 284))).pos, INT64_C(3), 284);
   }
   else
-  if (((coax_add_s64(l_at, INT64_C(3), 285) < (l_text).count) && (coax_byte(l_text, coax_add_s64(l_at, INT64_C(1), 285), 285) == ((uint8_t)UINT64_C(92)))) && (coax_byte(l_text, coax_add_s64(l_at, INT64_C(3), 285), 285) == ((uint8_t)UINT64_C(39))))
+  if (((coax_add_s64(l_at, INT64_C(3), 285) < (l_text).count) && (coax_byte(l_text, ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(1)))), 285) == ((uint8_t)UINT64_C(92)))) && (coax_byte(l_text, ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(3)))), 285) == ((uint8_t)UINT64_C(39))))
   {
-    l_value = coax_p_LX_escape(coax_byte(l_text, coax_add_s64(l_at, INT64_C(2), 285), 285), 1);
+    l_value = coax_p_LX_escape(coax_byte(l_text, ((int64_t)((uint64_t)(l_at) + (uint64_t)(INT64_C(2)))), 285), 1);
     ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 285))).pos = coax_add_s64(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 285))).pos, INT64_C(4), 285);
   }
   if (l_value < INT64_C(0))
@@ -1216,7 +1217,7 @@ static coax_t_LX_Item coax_p_LX_character(coax_string l_text, coax_v_t_LX_State 
     return coax_p_LX_character_recover(l_text, l_s);
   }
   coax_t_LX_Item l_r = coax_p_LX_item(l_s, ((coax_t_LX_Kind)UINT64_C(3)));
-  ((l_r).token).int_value = ((uint64_t)coax_cast_su((int64_t)(l_value), UINT64_C(18446744073709551615), 287));
+  ((l_r).token).int_value = ((uint64_t)(l_value));
   return l_r;
 }
 
@@ -1229,10 +1230,10 @@ static _Bool coax_p_LX_exponent(coax_string l_text, int64_t l_at) {
 }
 
 static coax_t_LX_Item coax_p_LX_number(coax_string l_text, coax_v_t_LX_State l_s) {
-  uint64_t coax_t49;
-  uint64_t coax_t50;
-  int64_t coax_t51;
-  int64_t coax_t52;
+  uint64_t coax_t55;
+  uint64_t coax_t56;
+  int64_t coax_t57;
+  int64_t coax_t58;
   int64_t l_base = INT64_C(10);
   uint64_t l_value = UINT64_C(0);
   _Bool l_overflow = 0;
@@ -1261,7 +1262,7 @@ static coax_t_LX_Item coax_p_LX_number(coax_string l_text, coax_v_t_LX_State l_s
     {
       break;
     }
-    coax_t_LX_Mul l_acc = (coax_t49 = ((uint64_t)coax_cast_su((int64_t)(l_d), UINT64_C(18446744073709551615), 299)), coax_t50 = ((uint64_t)coax_cast_su((int64_t)(l_base), UINT64_C(18446744073709551615), 299)), coax_p_LX_mul(l_value, coax_t49, coax_t50));
+    coax_t_LX_Mul l_acc = (coax_t55 = ((uint64_t)(l_d)), coax_t56 = ((uint64_t)(l_base)), coax_p_LX_mul(l_value, coax_t55, coax_t56));
     l_value = (l_acc).value;
     l_overflow = (l_overflow || (l_acc).overflow);
     l_have_digits = 1;
@@ -1291,7 +1292,7 @@ static coax_t_LX_Item coax_p_LX_number(coax_string l_text, coax_v_t_LX_State l_s
         ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 307))).pos = coax_add_s64(((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 307))).pos, INT64_C(1), 307);
       }
     }
-    uint64_t l_bits = LX_decimal((coax_t51 = ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 309))).start, coax_t52 = ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 309))).pos, coax_substr(l_text, (int64_t)(coax_t51), (int64_t)(coax_t52), 309)));
+    uint64_t l_bits = LX_decimal((coax_t57 = ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 309))).start, coax_t58 = ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 309))).pos, coax_substr(l_text, (int64_t)(coax_t57), (int64_t)(coax_t58), 309)));
     int64_t l_typed = INT64_C(0);
     if (coax_p_LX_has(l_text, ((*coax_elem_v_t_LX_State(l_s, INT64_C(0), 310))).pos, COAX_STR("f32", 3)))
     {
@@ -1350,28 +1351,28 @@ static coax_t_LX_Token coax_p_LX_punctuation(coax_string l_text, int64_t l_at) {
   coax_a3_string l_three = ((coax_a3_string){{COAX_STR("..<", 3), COAX_STR("<<=", 3), COAX_STR(">>=", 3)}});
   coax_a3_t_LX_Kind l_tk = ((coax_a3_t_LX_Kind){{((coax_t_LX_Kind)UINT64_C(22)), ((coax_t_LX_Kind)UINT64_C(32)), ((coax_t_LX_Kind)UINT64_C(33))}});
   {
-    const coax_a3_string *coax_c53 = &(l_three);
-    for (int64_t coax_i53 = 0; coax_i53 < 3; coax_i53++)
+    const coax_a3_string *coax_c59 = &(l_three);
+    for (int64_t coax_i59 = 0; coax_i59 < 3; coax_i59++)
     {
-      coax_string l_p = coax_c53->e[coax_i53];
-      int64_t l_i = coax_i53;
+      coax_string l_p = coax_c59->e[coax_i59];
+      int64_t l_i = coax_i59;
       if (coax_p_LX_has(l_text, l_at, l_p))
       {
-        return ((coax_t_LX_Token){.kind = (l_tk).e[coax_index(l_i, 3, 323)], .text_end = INT64_C(3)});
+        return ((coax_t_LX_Token){.kind = (l_tk).e[(int64_t)(l_i)], .text_end = INT64_C(3)});
       }
     }
   }
   coax_a20_string l_two = ((coax_a20_string){{COAX_STR("<<", 2), COAX_STR(">>", 2), COAX_STR("&=", 2), COAX_STR("|=", 2), COAX_STR("^=", 2), COAX_STR("::", 2), COAX_STR(":=", 2), COAX_STR("->", 2), COAX_STR("..", 2), COAX_STR("==", 2), COAX_STR("!=", 2), COAX_STR("<=", 2), COAX_STR(">=", 2), COAX_STR("&&", 2), COAX_STR("||", 2), COAX_STR("+=", 2), COAX_STR("-=", 2), COAX_STR("*=", 2), COAX_STR("/=", 2), COAX_STR("%=", 2)}});
   coax_a20_t_LX_Kind l_kinds = ((coax_a20_t_LX_Kind){{((coax_t_LX_Kind)UINT64_C(42)), ((coax_t_LX_Kind)UINT64_C(43)), ((coax_t_LX_Kind)UINT64_C(29)), ((coax_t_LX_Kind)UINT64_C(30)), ((coax_t_LX_Kind)UINT64_C(31)), ((coax_t_LX_Kind)UINT64_C(17)), ((coax_t_LX_Kind)UINT64_C(18)), ((coax_t_LX_Kind)UINT64_C(19)), ((coax_t_LX_Kind)UINT64_C(21)), ((coax_t_LX_Kind)UINT64_C(44)), ((coax_t_LX_Kind)UINT64_C(45)), ((coax_t_LX_Kind)UINT64_C(47)), ((coax_t_LX_Kind)UINT64_C(49)), ((coax_t_LX_Kind)UINT64_C(50)), ((coax_t_LX_Kind)UINT64_C(51)), ((coax_t_LX_Kind)UINT64_C(24)), ((coax_t_LX_Kind)UINT64_C(25)), ((coax_t_LX_Kind)UINT64_C(26)), ((coax_t_LX_Kind)UINT64_C(27)), ((coax_t_LX_Kind)UINT64_C(28))}});
   {
-    const coax_a20_string *coax_c54 = &(l_two);
-    for (int64_t coax_i54 = 0; coax_i54 < 20; coax_i54++)
+    const coax_a20_string *coax_c60 = &(l_two);
+    for (int64_t coax_i60 = 0; coax_i60 < 20; coax_i60++)
     {
-      coax_string l_p = coax_c54->e[coax_i54];
-      int64_t l_i = coax_i54;
+      coax_string l_p = coax_c60->e[coax_i60];
+      int64_t l_i = coax_i60;
       if (coax_p_LX_has(l_text, l_at, l_p))
       {
-        return ((coax_t_LX_Token){.kind = (l_kinds).e[coax_index(l_i, 20, 326)], .text_end = INT64_C(2)});
+        return ((coax_t_LX_Token){.kind = (l_kinds).e[(int64_t)(l_i)], .text_end = INT64_C(2)});
       }
     }
   }
@@ -1379,11 +1380,11 @@ static coax_t_LX_Token coax_p_LX_punctuation(coax_string l_text, int64_t l_at) {
   coax_a23_t_LX_Kind l_single = ((coax_a23_t_LX_Kind){{((coax_t_LX_Kind)UINT64_C(8)), ((coax_t_LX_Kind)UINT64_C(9)), ((coax_t_LX_Kind)UINT64_C(10)), ((coax_t_LX_Kind)UINT64_C(11)), ((coax_t_LX_Kind)UINT64_C(12)), ((coax_t_LX_Kind)UINT64_C(13)), ((coax_t_LX_Kind)UINT64_C(14)), ((coax_t_LX_Kind)UINT64_C(15)), ((coax_t_LX_Kind)UINT64_C(16)), ((coax_t_LX_Kind)UINT64_C(20)), ((coax_t_LX_Kind)UINT64_C(23)), ((coax_t_LX_Kind)UINT64_C(34)), ((coax_t_LX_Kind)UINT64_C(35)), ((coax_t_LX_Kind)UINT64_C(36)), ((coax_t_LX_Kind)UINT64_C(37)), ((coax_t_LX_Kind)UINT64_C(38)), ((coax_t_LX_Kind)UINT64_C(46)), ((coax_t_LX_Kind)UINT64_C(48)), ((coax_t_LX_Kind)UINT64_C(52)), ((coax_t_LX_Kind)UINT64_C(39)), ((coax_t_LX_Kind)UINT64_C(40)), ((coax_t_LX_Kind)UINT64_C(41)), ((coax_t_LX_Kind)UINT64_C(54))}});
   uint8_t l_c = coax_p_LX_at(l_text, l_at);
   {
-    coax_string coax_c55 = l_one;
-    for (int64_t coax_i55 = 0; coax_i55 < coax_c55.count; coax_i55++)
+    coax_string coax_c61 = l_one;
+    for (int64_t coax_i61 = 0; coax_i61 < coax_c61.count; coax_i61++)
     {
-      uint8_t l_b = (uint8_t)coax_c55.data[coax_i55];
-      int64_t l_i = coax_i55;
+      uint8_t l_b = (uint8_t)coax_c61.data[coax_i61];
+      int64_t l_i = coax_i61;
       if (l_c == l_b)
       {
         return ((coax_t_LX_Token){.kind = (l_single).e[coax_index(l_i, 23, 329)], .text_end = INT64_C(1)});

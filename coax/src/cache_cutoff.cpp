@@ -221,6 +221,7 @@ static std::string cc_toolchain_identity() {
                         "\nsdk=" + env_or("SDKROOT") + "\ndev=" + env_or("DEVELOPER_DIR") +
                         "\nmac=" + env_or("MACOSX_DEPLOYMENT_TARGET") + "\ncpath=" + env_or("CPATH") +
                         "\ncinc=" + env_or("C_INCLUDE_PATH") + "\nlib=" + env_or("LIBRARY_PATH") +
+                        "\nno_elide=" + env_or("COAX_NO_TRAP_ELIDE") +
                         "\nmode=" + native_key();
   {
     std::lock_guard<std::mutex> lock(mu);
@@ -619,6 +620,8 @@ struct DeclHashTable {
     encode_expr(b, s->expr);
     encode_expr(b, s->expr2);
     encode_expr(b, s->target);
+    b.i32(s->decreases.count);
+    for (int32_t i = 0; i < s->decreases.count; i++) encode_expr(b, s->decreases[i]);
     b.i32(s->body.count);
     for (int32_t i = 0; i < s->body.count; i++) encode_stmt(b, s->body[i]);
     encode_stmt(b, s->then_);
@@ -674,6 +677,7 @@ struct DeclHashTable {
     collect_ct_callees_expr(s->expr, seen, deps);
     collect_ct_callees_expr(s->expr2, seen, deps);
     collect_ct_callees_expr(s->target, seen, deps);
+    for (const Expr *d : s->decreases) collect_ct_callees_expr(d, seen, deps);
     for (const Stmt *ch : s->body) collect_ct_callees_stmt(ch, seen, deps);
     collect_ct_callees_stmt(s->then_, seen, deps);
     collect_ct_callees_stmt(s->else_, seen, deps);
@@ -689,6 +693,7 @@ struct DeclHashTable {
     deps->push_back("P:" + get_proc_key(p) + ":" + get_proc_body(p));
     if (p->ref_of && p->ref_of->target) collect_ct_callees_proc(p->ref_of->target, seen, deps);
     for (const ContractClause &c : p->contracts) collect_ct_callees_expr(c.expr, seen, deps);
+    for (const Expr *d : p->decreases) collect_ct_callees_expr(d, seen, deps);
     collect_ct_callees_stmt(p->body, seen, deps);
   }
 
@@ -716,6 +721,7 @@ struct DeclHashTable {
     find_run_sites_expr(s->expr, seen, deps);
     find_run_sites_expr(s->expr2, seen, deps);
     find_run_sites_expr(s->target, seen, deps);
+    for (const Expr *d : s->decreases) find_run_sites_expr(d, seen, deps);
     for (const Stmt *ch : s->body) find_run_sites_stmt(ch, seen, deps);
     find_run_sites_stmt(s->then_, seen, deps);
     find_run_sites_stmt(s->else_, seen, deps);
@@ -921,6 +927,10 @@ struct DeclHashTable {
     }
     b.b(p->has_stack_bound);
     if (p->has_stack_bound) b.i64(p->stack_bound);
+    b.b(p->no_traps);
+    b.b(p->total);
+    b.i32(p->decreases.count);
+    for (int32_t i = 0; i < p->decreases.count; i++) encode_expr(b, p->decreases[i]);
     visiting_iface.erase(p);
     std::string h = b.finish();
     proc_iface.emplace(p, h);
@@ -943,6 +953,7 @@ struct DeclHashTable {
     for (int32_t i = 0; i < p->params.count; i++) find_run_sites_type_expr(p->params[i].type_expr, seen, &run_deps);
     find_run_sites_type_expr(p->ret_expr, seen, &run_deps);
     for (const ContractClause &c : p->contracts) find_run_sites_expr(c.expr, seen, &run_deps);
+    for (const Expr *d : p->decreases) find_run_sites_expr(d, seen, &run_deps);
     if (p->ref_of && p->ref_of->target) collect_ct_callees_proc(p->ref_of->target, seen, &run_deps);
     find_run_sites_stmt(p->body, seen, &run_deps);
     std::sort(run_deps.begin(), run_deps.end());
@@ -1059,6 +1070,7 @@ struct DeclHashTable {
         walk_e(s->expr);
         walk_e(s->expr2);
         walk_e(s->target);
+        for (const Expr *d : s->decreases) walk_e(d);
         for (const Stmt *ch : s->body) walk_s(ch);
         walk_s(s->then_);
         walk_s(s->else_);
@@ -1080,6 +1092,7 @@ struct DeclHashTable {
           walk_te(prm.type_expr);
         }
         for (const ContractClause &c : p->contracts) walk_e(c.expr);
+        for (const Expr *d : p->decreases) walk_e(d);
         if (p->ref_of && p->ref_of->target) walk_p(p->ref_of->target);
         walk_s(p->body);
       };
@@ -1327,7 +1340,8 @@ static std::string library_options_tag(const EmitOptions &opts, bool include_run
   std::string s = "run_steps=" + std::to_string(opts.run_steps) + " development=" + std::to_string(opts.development) +
                   " wrapping=" + std::to_string(opts.wrapping) + " profile=" + std::to_string(opts.profile_identity) +
                   " metal=" + std::to_string(opts.metal) + " cuda=" + std::to_string(opts.cuda) +
-                  " metal_compute=" + std::to_string(opts.metal_compute) + " quantity_device=" + std::to_string(opts.quantity_device);
+                  " metal_compute=" + std::to_string(opts.metal_compute) + " quantity_device=" + std::to_string(opts.quantity_device) +
+                  " no_elide=" + std::to_string(trap_elide_disabled());
   if (include_run) {
     s += std::string(run ? " mode=run" : " mode=check") + native_key() +
          (g_check_slots ? " check_slots=" + std::to_string(g_check_slots) : std::string()) +
@@ -1530,8 +1544,8 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
     return fast_lexically_relative(src->units[(size_t)u]->canonical, base);
   };
 
-  bool unit0_checks_effects = file->has_transactions || file->has_contracts;
-  bool unit0_checks_stack = false;
+  bool unit0_checks_effects = file->has_transactions || file->has_contracts || file->has_verification_contracts;
+  bool unit0_checks_stack = file->has_verification_contracts;
   for (const ProcDecl *p : file->procs) {
     const ProcDecl *bp = p->origin ? p->origin : p;
     if (source_unit_index(src, bp->loc) == 0) {
@@ -1642,6 +1656,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
           walk_te(prm.type_expr, exec_ctx);
         }
         for (const ContractClause &c : p->contracts) walk_e(c.expr, exec_ctx);
+        for (const Expr *d : p->decreases) walk_e(d, exec_ctx);
         walk_s(p->body, exec_ctx);
       }
       return;
@@ -1665,6 +1680,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
       auto &vis = body_influences_caller ? visited_exec : visited_sig;
       if (vis.insert(p).second) {
         for (const ContractClause &c : p->contracts) walk_e(c.expr, body_influences_caller);
+        for (const Expr *d : p->decreases) walk_e(d, body_influences_caller);
         walk_s(p->body, body_influences_caller);
       }
     }
@@ -1706,6 +1722,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
     walk_e(s->expr, exec_ctx);
     walk_e(s->expr2, exec_ctx);
     walk_e(s->target, exec_ctx);
+    for (const Expr *d : s->decreases) walk_e(d, exec_ctx);
     for (const Stmt *ch : s->body) walk_s(ch, exec_ctx);
     walk_s(s->then_, exec_ctx);
     walk_s(s->else_, exec_ctx);

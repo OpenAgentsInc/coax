@@ -1989,6 +1989,8 @@ struct Emitter {
   bool erasure = false;                // observable numeric-view stores are used
   int version_depth = 0;                // inside either copy of a versioned loop: no nested versioning
   std::set<const Expr *> unchecked;     // the fast copy's indexes, proven in range by its guard
+  bool force_elide_bin = false;         // compound assignment whose arithmetic trap is statically proved
+  bool suppress_by_ref = false;         // inside coax_dc_* helper where parameters are passed by value
   const Narrow *n32 = nullptr;          // emitting a device kernel's 32-bit body (Narrow)
   bool barrier_synced = false;          // group barrier is currently synchronized with no intervening writes
   std::set<std::string> shared_read_since_barrier;  // shared arrays read since the last group barrier
@@ -2149,6 +2151,7 @@ struct Emitter {
         if (s->name2.count) shadowed.insert(to_std(s->name2));
       }
       walk_e(s->expr); walk_e(s->expr2); walk_e(s->target);
+      for (const Expr *dec : s->decreases) walk_e(dec);
       for (const Stmt *ch : s->body) walk_s(ch);
       walk_s(s->then_); walk_s(s->else_);
       for (const SwitchCase *arm : s->cases) {
@@ -2158,6 +2161,7 @@ struct Emitter {
       }
     };
     for (const ContractClause &c : p->contracts) walk_e(c.expr);
+    for (const Expr *dec : p->decreases) walk_e(dec);
     walk_s(p->body);
     uint64_t mask = 0;
     if (!has_tx) {
@@ -2423,6 +2427,7 @@ struct Emitter {
           walk_e(s->expr, nullptr, nullptr);
           walk_e(s->expr2, nullptr, nullptr);
           walk_e(s->target, nullptr, nullptr);
+          for (const Expr *dec : s->decreases) walk_e(dec, nullptr, nullptr);
           for (const Stmt *c : s->body) walk_s(c);
           walk_s(s->then_);
           walk_s(s->else_);
@@ -2432,6 +2437,7 @@ struct Emitter {
           }
         };
         for (const ContractClause &c : p->contracts) walk_e(c.expr, nullptr, nullptr);
+        for (const Expr *dec : p->decreases) walk_e(dec, nullptr, nullptr);
         walk_s(p->body);
         uint64_t next = cur & ~bad;
         if (next != cur) { ro_view_masks[p] = next; changed = true; }
@@ -2665,7 +2671,48 @@ struct Emitter {
 
   // ---- expressions ----
 
+  bool can_elide_expr(const Expr *e) const {
+    return !mutants && !opts.bpf && file && file->trap_elide && file->trap_elide->codegen_elides_expr(e);
+  }
+  bool can_elide_assign(const Stmt *s) const {
+    return !mutants && !opts.bpf && file && file->trap_elide && file->trap_elide->codegen_elides_assign(s);
+  }
+  bool can_elide_assert(const Stmt *s) const {
+    return !mutants && !opts.bpf && file && file->trap_elide && file->trap_elide->codegen_elides_assert(s);
+  }
+  bool can_elide_while_decreases(const Stmt *s) const {
+    return !mutants && file && file->trap_elide && file->trap_elide->codegen_elides_while_decreases(s);
+  }
+  bool can_elide_call_decreases(const Expr *e) const {
+    return !mutants && file && file->trap_elide && file->trap_elide->codegen_elides_call_decreases(e);
+  }
+  static std::string unsigned_int_c_type(Type t) {
+    if (t && t->physical) t = t->physical;
+    if (t && t->kind == TypeKind::enum_) t = t->elem;
+    const int bits = t ? t->bits : 64;
+    if (bits <= 8) return "uint8_t";
+    if (bits <= 16) return "uint16_t";
+    if (bits <= 32) return "uint32_t";
+    return "uint64_t";
+  }
+
   std::string arith(const char *name, const Expr *e) {
+    if (force_elide_bin || can_elide_expr(e)) {
+      std::string ct = c_type(e->type);
+      std::string ut = unsigned_int_c_type(e->type);
+      if (strcmp(name, "add") == 0 || strcmp(name, "sub") == 0 || strcmp(name, "mul") == 0) {
+        const char *op = strcmp(name, "add") == 0 ? " + " : strcmp(name, "sub") == 0 ? " - " : " * ";
+        return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
+          return "((" + ct + ")((" + ut + ")(" + t[0] + ")" + op + "(" + ut + ")(" + t[1] + ")))";
+        });
+      }
+      if (strcmp(name, "div") == 0 || strcmp(name, "mod") == 0) {
+        const char *op = strcmp(name, "div") == 0 ? " / " : " % ";
+        return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
+          return "((" + ct + ")((" + ct + ")(" + t[0] + ")" + op + "(" + ct + ")(" + t[1] + ")))";
+        });
+      }
+    }
     std::string fn = std::string("coax_") + (opts.wrapping && (strcmp(name, "add") == 0 || strcmp(name, "sub") == 0 || strcmp(name, "mul") == 0) ? "w" : "") +
                      name + "_" + int_tag(e->type);
     bool wrapping = fn.compare(0, 6, "coax_w") == 0;
@@ -2719,7 +2766,7 @@ struct Emitter {
     if (e->trunc) return "((" + ct + ")(" + x + "))";
     Type fb = from->kind == TypeKind::enum_ ? from->elem : from;
     if ((fb->is_signed == tb->is_signed && fb->bits <= tb->bits) ||
-        (!fb->is_signed && tb->is_signed && fb->bits < tb->bits))
+        (!fb->is_signed && tb->is_signed && fb->bits < tb->bits) || can_elide_expr(e))
       return "((" + ct + ")(" + x + "))";
     std::string fn;
     if (fb->is_signed) fn = tb->is_signed ? "coax_cast_ss((int64_t)(" + x + "), " + lo + ", " + hi_s
@@ -3704,13 +3751,16 @@ struct Emitter {
         const bool ref_of_wrapped = verification && e->intrinsic == Intrinsic::none &&
                                     e->proc && ref_of_wrapper_supported(e->proc);
         if (ref_of_wrapped) ref_of_verify = true;
+        const bool rec_dec_check = !suppress_by_ref && current && e->intrinsic == Intrinsic::none && e->proc &&
+                                   needs_decreases_helper(e->proc) && current->decreases.count == e->proc->decreases.count &&
+                                   is_same_scc(current, e->proc) && !can_elide_call_decreases(e);
         const uint64_t rmask = (e->intrinsic == Intrinsic::none && !ref_of_wrapped) ? by_ref_mask(e->proc) : 0;
         std::vector<Operand> ops;
         std::vector<std::string> direct_ptr((size_t)e->args.count);
         std::vector<int> op_slot((size_t)e->args.count, -1);
         for (int32_t i = 0; i < e->args.count; i++) {
           const Expr *a = e->args[i];
-          if (i < 64 && ((rmask >> i) & 1u) && a->kind == ExprKind::ident && !a->constant && !lowered.count(a) && !mutant_exprs.count(a)) {
+          if (!rec_dec_check && i < 64 && ((rmask >> i) & 1u) && a->kind == ExprKind::ident && !a->constant && !lowered.count(a) && !mutant_exprs.count(a)) {
             if (is_current_ref_param(a->text)) {
               direct_ptr[(size_t)i] = local_name(a->text);
               continue;
@@ -3739,13 +3789,39 @@ struct Emitter {
         bool bpf_hidden = opts.bpf && e->intrinsic == Intrinsic::none && e->proc &&
                           !e->proc->foreign && !e->proc->export_c && e->proc->bpf_sec.count == 0;
         return ordered(ops, [&](const std::vector<std::string> &t) {
+          std::string pre_comma;
+          std::vector<std::string> staged_vals((size_t)e->args.count);
+          if (rec_dec_check) {
+            for (int32_t i = 0; i < e->args.count; i++) {
+              const std::string &raw = t[(size_t)op_slot[(size_t)i]];
+              const bool is_temp = raw.size() > 6 && raw.compare(0, 6, "coax_t") == 0 &&
+                                   raw.find_first_not_of("0123456789", 6) == std::string::npos;
+              if (is_temp || trivial(e->args[i])) {
+                staged_vals[(size_t)i] = raw;
+              } else {
+                std::string st = new_temp(c_type(e->args[i]->type));
+                pre_comma += st + " = " + raw + ", ";
+                staged_vals[(size_t)i] = st;
+              }
+            }
+            pre_comma += decreases_check_name(e->proc) + "(";
+            for (int32_t i = 0; i < e->args.count; i++) {
+              if (i) pre_comma += ", ";
+              pre_comma += staged_vals[(size_t)i];
+            }
+            for (int32_t di = 0; di < current->decreases.count; di++) {
+              if (e->args.count || di) pre_comma += ", ";
+              pre_comma += "coax_pdec_" + std::to_string(di);
+            }
+            pre_comma += ", " + std::to_string(e->loc.line) + "), ";
+          }
           std::string s = name + "(";
           for (int32_t i = 0; i < e->args.count; i++) {
             if (i) s += ", ";
             if (!direct_ptr[(size_t)i].empty()) {
               s += direct_ptr[(size_t)i];
             } else {
-              const std::string &v = t[(size_t)op_slot[(size_t)i]];
+              const std::string &v = rec_dec_check ? staged_vals[(size_t)i] : t[(size_t)op_slot[(size_t)i]];
               if (i < 64 && ((rmask >> i) & 1u)) {
                 const bool is_temp = v.size() > 6 && v.compare(0, 6, "coax_t") == 0 &&
                                      v.find_first_not_of("0123456789", 6) == std::string::npos;
@@ -3761,7 +3837,7 @@ struct Emitter {
           if (ref_of_wrapped) s += std::string(e->args.count ? ", " : "") + std::to_string(e->loc.line);
           if (hidden) s += std::string(e->args.count ? ", " : "") + "coax_lane, coax_err";
           if (bpf_hidden) s += std::string(e->args.count ? ", " : "") + "coax_bpf_fault";
-          return s + ")";
+          return pre_comma.empty() ? (s + ")") : ("(" + pre_comma + s + "))");
         });
       }
       case ExprKind::sum: case ExprKind::some:
@@ -3777,6 +3853,11 @@ struct Emitter {
           return (!x.empty() && x[0] == '-' ? "(- " : "(-") + x + ")";
         }
         if (opts.wrapping) return "coax_wneg_" + int_tag(e->type) + "(" + ex(e->lhs) + ")";
+        if (can_elide_expr(e)) {
+          std::string ux = ex(e->lhs);
+          std::string ct = c_type(e->type), ut = unsigned_int_c_type(e->type);
+          return "((" + ct + ")((" + ut + ")0 - (" + ut + ")(" + ux + ")))";
+        }
         return "coax_neg_" + int_tag(e->type) + "(" + ex(e->lhs) + ", " + line + ")";
       case ExprKind::binary: return binary(e);
       case ExprKind::field:
@@ -3789,7 +3870,7 @@ struct Emitter {
           }
           return "(" + ex(e->lhs) + ").count";
         }
-        if (e->lhs->kind == ExprKind::ident && !e->lhs->constant && is_current_ref_param(e->lhs->text) && !lowered.count(e->lhs) && !mutant_exprs.count(e->lhs))
+        if (!suppress_by_ref && e->lhs->kind == ExprKind::ident && !e->lhs->constant && is_current_ref_param(e->lhs->text) && !lowered.count(e->lhs) && !mutant_exprs.count(e->lhs))
           return local_name(e->lhs->text) + "->" + to_std(e->text);
         return "(" + ex(e->lhs) + ")." + to_std(e->text);
       case ExprKind::index: {
@@ -3810,6 +3891,28 @@ struct Emitter {
           if (!ro.empty()) return "(" + ro + "[" + at + "])";
           std::string object = ex(e->lhs);
           return "(" + object + (lt->kind == TypeKind::view ? ").data[" : ").e[") + at + "]";
+        }
+        if (can_elide_expr(e)) {
+          if (lt == &T_STRING) {
+            return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
+              return "((uint8_t)((" + t[0] + ").data[(int64_t)(" + t[1] + ")]))";
+            });
+          }
+          if (lt->kind == TypeKind::view) {
+            std::string ro = ro_view_ptr(e->lhs);
+            if (!ro.empty()) {
+              return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
+                (void)t[0];
+                return "(" + ro + "[(int64_t)(" + t[1] + ")])";
+              });
+            }
+            return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
+              return "((" + t[0] + ").data[(int64_t)(" + t[1] + ")])";
+            }, is_place(e));
+          }
+          return ordered({{e->lhs, is_place(e->lhs)}, {e->rhs, false}}, [&](const std::vector<std::string> &t) {
+            return "(" + t[0] + ").e[(int64_t)(" + t[1] + ")]";
+          }, is_place(e));
         }
         if (n32 && n32->index_site(e)) {
           if (lt->kind == TypeKind::view) {
@@ -3863,6 +3966,22 @@ struct Emitter {
         if (e->rhs) { ops.push_back({e->rhs, false}); ops.push_back({e->third, false}); }
         return ordered(ops, [&](const std::vector<std::string> &t) {
           std::string lo = e->rhs ? "(int64_t)(" + t[1] + ")" : "0", hi;
+          if (e->rhs && can_elide_expr(e)) {
+            std::string lo_t = new_temp("int64_t"), hi_t = new_temp("int64_t");
+            std::string hi_v = "(int64_t)(" + t[2] + ")";
+            if (lt == &T_STRING) {
+              std::string sv = new_temp("coax_string");
+              return "(" + sv + " = " + t[0] + ", " + lo_t + " = " + lo + ", " + hi_t + " = " + hi_v +
+                     ", ((coax_string){" + sv + ".data + " + lo_t + ", " + hi_t + " - " + lo_t + "}))";
+            }
+            if (lt->kind == TypeKind::view) {
+              std::string sv = new_temp(c_type(lt));
+              return "(" + sv + " = " + t[0] + ", " + lo_t + " = " + lo + ", " + hi_t + " = " + hi_v +
+                     ", ((" + c_type(lt) + "){" + sv + ".data + " + lo_t + ", " + hi_t + " - " + lo_t + "}))";
+            }
+            return "(" + lo_t + " = " + lo + ", " + hi_t + " = " + hi_v +
+                   ", ((" + c_type(e->type) + "){(" + t[0] + ").e + " + lo_t + ", " + hi_t + " - " + lo_t + "}))";
+          }
           if (lt == &T_STRING) {
             hi = e->rhs ? "(int64_t)(" + t[2] + ")" : "-1";
             return e->rhs ? "coax_substr(" + t[0] + ", " + lo + ", " + hi + ", " + line + ")" : t[0];
@@ -3938,6 +4057,13 @@ struct Emitter {
         case Tok::slash: return arith("div", e);
         case Tok::percent: return arith("mod", e);
         case Tok::shl: case Tok::shr: {
+          if (force_elide_bin || can_elide_expr(e)) {
+            std::string ct = c_type(t);
+            return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &x) {
+              if (e->op == Tok::shl) return "((" + ct + ")((uint64_t)(" + x[0] + ") << (int64_t)(" + x[1] + ")))";
+              return "((" + ct + ")((" + ct + ")(" + x[0] + ") >> (int64_t)(" + x[1] + ")))";
+            });
+          }
           std::string fn = std::string(e->op == Tok::shl ? "coax_shl_" : "coax_shr_") + int_tag(t);
           return ordered({{e->lhs, false}, {e->rhs, false}}, [&](const std::vector<std::string> &x) {
             return fn + "(" + x[0] + ", (int64_t)(" + x[1] + "), " + line + ")";
@@ -4260,7 +4386,10 @@ struct Emitter {
     value.text = Str{marker_b.c_str(), 1};
     bin.lhs = &place;
     bin.rhs = direct ? s->expr : &value;
+    const bool prev_force_elide = force_elide_bin;
+    force_elide_bin = can_elide_assign(s);
     std::string text = binary(&bin);
+    force_elide_bin = prev_force_elide;
     // Replace the stand-ins with the real C text.
     std::string a = local_name(place.text), b = local_name(value.text);
     for (size_t at; (at = text.find(a)) != std::string::npos;) text.replace(at, a.size(), target_text);
@@ -4448,6 +4577,13 @@ struct Emitter {
         break;
       case StmtKind::defer: break;  // registered by the enclosing block
       case StmtKind::assert_:  // checked in every build, like bounds and casts
+        if (can_elide_assert(s)) {
+          if (has_call(s->expr)) {
+            std::string side = ex(s->expr);
+            line("(void)(" + side + ");");
+          }
+          break;
+        }
         if (opts.bpf) {
           std::string cond = condition(s->expr);
           bpf_check_fault();
@@ -4520,6 +4656,51 @@ struct Emitter {
         indent--;line("}");break;
       }
       case StmtKind::while_:
+        if (s->decreases.count > 0 && !can_elide_while_decreases(s)) {
+          std::string has_t = new_temp("int");
+          line(has_t + " = 0;");
+          std::vector<std::string> prev_t((size_t)s->decreases.count);
+          for (int32_t di = 0; di < s->decreases.count; ++di) {
+            prev_t[(size_t)di] = new_temp(c_type(s->decreases[di]->type));
+          }
+          line("while (1) {");
+          indent++;
+          std::string test = ex(s->expr);
+          if (mutants) line("if (!" + mutant_condition(s, "(" + test + ")") + ") break;");
+          else line("if (!(" + test + ")) break;");
+          const int32_t dline = s->decreases_loc.line ? s->decreases_loc.line : s->loc.line;
+          std::vector<std::string> cur_t((size_t)s->decreases.count);
+          for (int32_t di = 0; di < s->decreases.count; ++di) {
+            const Expr *de = s->decreases[di];
+            cur_t[(size_t)di] = new_temp(c_type(de->type));
+            std::string dv = ex(de);
+            line(cur_t[(size_t)di] + " = " + dv + ";");
+            Type db = de->type && de->type->physical ? de->type->physical : de->type;
+            if (db && db->is_signed) {
+              if (opts.bpf) {
+                line("if (" + cur_t[(size_t)di] + " < 0) { *coax_bpf_fault = 1; goto coax_bpf_fail; }");
+                bpf_fail_used = true;
+              } else {
+                line("if (" + cur_t[(size_t)di] + " < 0) coax_trap(\"decreases measure negative\", " + std::to_string(de->loc.line ? de->loc.line : dline) + ");");
+              }
+            }
+          }
+          std::string lt_cond = build_lex_lt_cond(cur_t, prev_t);
+          if (opts.bpf) {
+            line("if (" + has_t + " && !(" + lt_cond + ")) { *coax_bpf_fault = 1; goto coax_bpf_fail; }");
+            bpf_fail_used = true;
+          } else {
+            line("if (" + has_t + " && !(" + lt_cond + ")) coax_trap(\"decreases measure did not decrease\", " + std::to_string(dline) + ");");
+          }
+          for (int32_t di = 0; di < s->decreases.count; ++di) {
+            line(prev_t[(size_t)di] + " = " + cur_t[(size_t)di] + ";");
+          }
+          line(has_t + " = 1;");
+          loop(s->then_);
+          indent--;
+          line("}");
+          break;
+        }
         if(mutants){
           line("while (1) {");indent++;
           std::string test=ex(s->expr);line("if (!"+mutant_condition(s,"("+test+")")+") break;");
@@ -5040,6 +5221,97 @@ struct Emitter {
     return s + ")";
   }
 
+  static std::string build_lex_lt_cond(const std::vector<std::string> &cur, const std::vector<std::string> &prev) {
+    if (cur.empty()) return "0";
+    std::string cond;
+    std::string eq_prefix;
+    for (size_t i = 0; i < cur.size(); ++i) {
+      std::string term = "(" + cur[i] + " < " + prev[i] + ")";
+      if (!eq_prefix.empty()) term = "(" + eq_prefix + " && " + term + ")";
+      if (cond.empty()) cond = term;
+      else cond += " || " + term;
+      std::string eq = "(" + cur[i] + " == " + prev[i] + ")";
+      if (eq_prefix.empty()) eq_prefix = eq;
+      else eq_prefix += " && " + eq;
+    }
+    return cond;
+  }
+
+  bool is_same_scc(const ProcDecl *a, const ProcDecl *b) const {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    if (!file || !file->trap_elide) return false;
+    auto ia = file->trap_elide->scc_rep.find(a);
+    auto ib = file->trap_elide->scc_rep.find(b);
+    return ia != file->trap_elide->scc_rep.end() && ib != file->trap_elide->scc_rep.end() && ia->second == ib->second;
+  }
+
+  bool needs_decreases_helper(const ProcDecl *p) const {
+    return p && !p->foreign && p->decreases.count > 0 && !opts.bpf && !device();
+  }
+
+  std::string decreases_check_name(const ProcDecl *p) {
+    return "coax_dc_" + proc_name(p);
+  }
+
+  std::string decreases_check_prototype(const ProcDecl *p) {
+    std::string s = std::string(split ? "" : "static ") + "void " + decreases_check_name(p) + "(";
+    bool comma = false;
+    for (int32_t i = 0; i < p->params.count; i++) {
+      if (comma) s += ", ";
+      s += c_type(p->params[i].type) + " " + local_name(p->params[i].name);
+      comma = true;
+    }
+    for (int32_t di = 0; di < p->decreases.count; di++) {
+      if (comma) s += ", ";
+      s += c_type(p->decreases[di]->type) + " coax_dc_prev_" + std::to_string(di);
+      comma = true;
+    }
+    if (comma) s += ", ";
+    s += "int32_t coax_dc_line)";
+    return s;
+  }
+
+  std::string decreases_check_function(const ProcDecl *p) {
+    if (!needs_decreases_helper(p)) return "";
+    const ProcDecl *prev_cur = current;
+    const uint64_t prev_rmask = current_ref_mask;
+    const bool prev_sup = suppress_by_ref;
+    current = p;
+    current_ref_mask = 0;
+    suppress_by_ref = true;
+    mapping_active = false;
+    out.clear();
+    temps.clear();
+    lowered.clear();
+    indent = 1;
+    std::vector<std::string> cur_v((size_t)p->decreases.count), prev_v((size_t)p->decreases.count);
+    for (int32_t di = 0; di < p->decreases.count; ++di) {
+      const Expr *de = p->decreases[di];
+      std::string cn = "coax_dc_cur_" + std::to_string(di);
+      temps.push_back(c_type(de->type) + " " + cn + ";");
+      std::string dv = ex(de);
+      line(cn + " = " + dv + ";");
+      Type db = de->type && de->type->physical ? de->type->physical : de->type;
+      if (db && db->is_signed) {
+        line("if (" + cn + " < 0) coax_trap(\"decreases measure negative\", coax_dc_line);");
+      }
+      cur_v[(size_t)di] = cn;
+      prev_v[(size_t)di] = "coax_dc_prev_" + std::to_string(di);
+    }
+    line("if (!(" + build_lex_lt_cond(cur_v, prev_v) + ")) coax_trap(\"decreases measure did not decrease\", coax_dc_line);");
+    std::string fn = "\n" + decreases_check_prototype(p) + " {\n";
+    for (const std::string &t : temps) fn += "  " + t + "\n";
+    fn += out + "}\n";
+    out.clear();
+    temps.clear();
+    lowered.clear();
+    suppress_by_ref = prev_sup;
+    current_ref_mask = prev_rmask;
+    current = prev_cur;
+    return fn;
+  }
+
   static bool has_ensures(const ProcDecl *p) {
     if (!p) return false;
     for (const ContractClause &c : p->contracts) if (c.ensures) return true;
@@ -5230,11 +5502,32 @@ struct Emitter {
   }
 
   void emit_entry_contracts(const ProcDecl *p) {
-    if (!p || p->contracts.count == 0) return;
+    if (!p || (p->contracts.count == 0 && p->decreases.count == 0)) return;
     for (const ContractClause &c : p->contracts) {
       if (c.ensures) continue;
       debug_location = c.loc;
       emit_contract_trap(p, c);
+    }
+    if (!p->foreign && p->decreases.count > 0) {
+      const bool elide_entry_dec = !mutants && (p->no_traps || p->total);
+      for (int32_t di = 0; di < p->decreases.count; ++di) {
+        const Expr *de = p->decreases[di];
+        std::string slot = "coax_pdec_" + std::to_string(di);
+        temps.push_back(c_type(de->type) + " " + slot + ";");
+        debug_location = de->loc;
+        std::string dv = ex(de);
+        line(slot + " = " + dv + ";");
+        if (opts.bpf) bpf_check_fault();
+        Type db = de->type && de->type->physical ? de->type->physical : de->type;
+        if (!elide_entry_dec && db && db->is_signed) {
+          if (opts.bpf) {
+            line("if (" + slot + " < 0) { *coax_bpf_fault = 1; goto coax_bpf_fail; }");
+            bpf_fail_used = true;
+          } else {
+            line("if (" + slot + " < 0) coax_trap(\"decreases measure negative\", " + std::to_string(de->loc.line ? de->loc.line : p->decreases_loc.line) + ");");
+          }
+        }
+      }
     }
     if (p->old_count > 0) {
       std::function<void(const Expr *)> capture_old = [&](const Expr *node) {
@@ -5339,6 +5632,27 @@ struct Emitter {
     }
     current = p;
     current_ref_mask = by_ref_mask(p);
+    if (opts.notes && !verification && !check_binary && !n32 && file && file->src && file->trap_elide && !p->check_unit &&
+        !file->trap_elide->codegen_disabled) {
+      auto sit = file->trap_elide->summaries.find(p);
+      if (sit != file->trap_elide->summaries.end()) {
+        const ProcTrapSummary &ts = sit->second;
+        if (ts.elided_count > 0) {
+          emit_opt_note(file->src, p->loc, "N0501", "trap-elided", to_std(p->name),
+                        "statically proved and elided " + std::to_string(ts.elided_count) + " runtime trap check(s)");
+        }
+        for (const TrapRetainedSite &rs : ts.retained) {
+          if (ts.elided_count > 0 || rs.in_hot_context) {
+            emit_opt_note(file->src, rs.loc, "N0502", "trap-retained", to_std(p->name),
+                          "retained " + rs.kind + ": prove " + rs.condition + " to elide");
+          }
+        }
+      }
+    }
+    std::string dec_helper_fn;
+    if (!n32 && needs_decreases_helper(p)) {
+      dec_helper_fn = decreases_check_function(p);
+    }
     if (!device() && opts.notes && opts.optimization >= 1 && !verification && !check_binary && !n32 && file && file->src) {
       for (int32_t i = 0; i < p->params.count; i++) {
         Type pt = p->params[i].type;
@@ -5386,7 +5700,7 @@ struct Emitter {
     }
     std::string body = out;mapping_active=false;
     const bool bpf_top = opts.bpf && (p->bpf_sec.count != 0 || p->export_c);
-    std::string s = "\n" + (opts.debug_info ? debug_line(file,p->loc) : "") + prototype(p) + " {\n";
+    std::string s = dec_helper_fn + "\n" + (opts.debug_info ? debug_line(file,p->loc) : "") + prototype(p) + " {\n";
     if (bpf_top) {
       s += "  int coax_bpf_fault_var = 0;\n  int *coax_bpf_fault = &coax_bpf_fault_var;\n";
     }
@@ -13351,6 +13665,7 @@ static std::string emit_cuda(const File *file, const EmitOptions &opts) {
     if (!st) return;
     add(st->type);
     types_expr(st->expr); types_expr(st->expr2); types_expr(st->target);
+    for (const Expr *dec : st->decreases) types_expr(dec);
     if (st->expr) add(st->expr->type);
     for (const Stmt *c : st->body) types_stmt(c);
     types_stmt(st->then_); types_stmt(st->else_);
@@ -13925,6 +14240,7 @@ std::string emit_metal_compute(const File *file, const EmitOptions &opts) {
     if (!st) return;
     add(st->type);
     types_expr(st->expr); types_expr(st->expr2); types_expr(st->target);
+    for (const Expr *dec : st->decreases) types_expr(dec);
     for (const Stmt *c : st->body) types_stmt(c);
     types_stmt(st->then_); types_stmt(st->else_);
     for(const SwitchCase *arm:st->cases)types_stmt(arm->body);
@@ -14065,18 +14381,21 @@ static std::set<const ProcDecl *> called_instances(const File *file) {
   std::function<void(const Stmt *)> stmt = [&](const Stmt *st) {
     if (!st) return;
     expr(st->expr); expr(st->expr2); expr(st->target);
+    for (const Expr *dec : st->decreases) expr(dec);
     for (const Stmt *c : st->body) stmt(c);
     stmt(st->then_); stmt(st->else_);
     for(const SwitchCase *arm:st->cases)stmt(arm->body);
   };
   for (const ProcDecl *p : file->procs) if (!p->origin && !p->check_unit) {
     for (const ContractClause &c : p->contracts) expr(c.expr);
+    for (const Expr *dec : p->decreases) expr(dec);
     stmt(p->body);
   }
   while (!work.empty()) {
     const ProcDecl *p = work.back();
     work.pop_back();
     for (const ContractClause &c : p->contracts) expr(c.expr);
+    for (const Expr *dec : p->decreases) expr(dec);
     stmt(p->body);
   }
   return reached;
@@ -14138,6 +14457,7 @@ static std::unordered_set<const ProcDecl *> reachable_procs(const File *file, co
     if (!st) return;
     visit_type(st->type);
     visit_expr(st->expr); visit_expr(st->expr2); visit_expr(st->target);
+    for (const Expr *dec : st->decreases) visit_expr(dec);
     for (const Stmt *c : st->body) visit_stmt(c);
     visit_stmt(st->then_); visit_stmt(st->else_);
     for (const SwitchCase *arm : st->cases) { visit_expr(arm->enum_pattern); visit_stmt(arm->body); }
@@ -14151,6 +14471,7 @@ static std::unordered_set<const ProcDecl *> reachable_procs(const File *file, co
     visit_type(p->ret);
     for (const Param &prm : p->params) visit_type(prm.type);
     for (const ContractClause &c : p->contracts) visit_expr(c.expr);
+    for (const Expr *dec : p->decreases) visit_expr(dec);
     if (p->body) visit_stmt(p->body);
   }
   return reached;
@@ -14232,6 +14553,7 @@ bool check_unit_calls(File *file) {
   std::function<void(const Stmt *)> stmt = [&](const Stmt *st) {
     if (!st) return;
     expr(st->expr); expr(st->expr2); expr(st->target);
+    for (const Expr *dec : st->decreases) expr(dec);
     for (const Stmt *c : st->body) stmt(c);
     stmt(st->then_); stmt(st->else_);
     for(const SwitchCase *arm:st->cases)stmt(arm->body);
@@ -14240,6 +14562,7 @@ bool check_unit_calls(File *file) {
     if (p->check_unit || p->foreign) continue;
     into = &calls[p];
     for (const ContractClause &c : p->contracts) expr(c.expr);
+    for (const Expr *dec : p->decreases) expr(dec);
     stmt(p->body);
   }
   // To a fixed point: a caller of check code is check code. why: the call that made it so.
@@ -14402,6 +14725,7 @@ static std::string emit_c_split(const File *file, const EmitOptions &opts, uint6
   for (const ProcDecl *p : file->procs) if (emitted(p)) {
     s += em.prototype(p) + ";\n";
     if (p->foreign && !opts.bpf && p->contracts.count > 0) s += em.foreign_contract_prototype(p) + ";\n";
+    if (em.needs_decreases_helper(p)) s += em.decreases_check_prototype(p) + ";\n";
   }
   for (uint64_t u = 0; u <= units; u++) {
     Part &part = parts[u];
@@ -15019,6 +15343,7 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
   for (const ProcDecl *p : file->procs) if (emitted(p)) {
     s += em.prototype(p) + ";\n";
     if (p->foreign && !opts.bpf && p->contracts.count > 0) s += em.foreign_contract_prototype(p) + ";\n";
+    if (em.needs_decreases_helper(p)) s += em.decreases_check_prototype(p) + ";\n";
   }
   s += functions;
   s += hosted;
@@ -15165,6 +15490,7 @@ std::string emit_native_checks_c_plan(const File *file, const EmitOptions &opts,
   for (const ProcDecl *p : plan.procedures) {
     s += em.prototype(p) + ";\n";
     if (em.ref_of_wrapper_supported(p)) s += em.ref_of_verify_prototype(p) + ";\n";
+    if (em.needs_decreases_helper(p)) s += em.decreases_check_prototype(p) + ";\n";
   }
   s += functions;
   if (plan.verification_abi == 2) return s + native_check_table_v2(file, em, plan);
@@ -15405,6 +15731,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
   for (const ProcDecl *p : plan.procedures) {
     prelude += em.prototype(p) + ";\n";
     if (em.ref_of_wrapper_supported(p)) prelude += em.ref_of_verify_prototype(p) + ";\n";
+    if (em.needs_decreases_helper(p)) prelude += em.decreases_check_prototype(p) + ";\n";
   }
 
   std::string shared_body = "\n" + layout_checks + "\nunsigned char coax_nc_cov[" + std::to_string(plan.procedures.size() + 1) + "];\n"
@@ -15947,6 +16274,7 @@ StackCPlan emit_c_for_stack(const File *file, const EmitOptions &in_opts, const 
     if (!emitted(p)) continue;
     proc_syms.insert(em.proc_name(p));
     if (!p->foreign) proc_syms.insert(em.ref_proc_name(p));
+    if (em.needs_decreases_helper(p)) proc_syms.insert(em.decreases_check_name(p));
     if (p->foreign && !opts.bpf && p->contracts.count > 0) proc_syms.insert(em.foreign_contract_name(p));
   }
 
@@ -16044,6 +16372,7 @@ StackCPlan emit_c_for_stack(const File *file, const EmitOptions &in_opts, const 
   for (const ProcDecl *p : file->procs) if (emitted(p)) {
     s += em.prototype(p) + ";\n";
     if (p->foreign && !opts.bpf && p->contracts.count > 0) s += em.foreign_contract_prototype(p) + ";\n";
+    if (em.needs_decreases_helper(p)) s += em.decreases_check_prototype(p) + ";\n";
   }
   s += functions;
   s += hosted;

@@ -272,7 +272,9 @@ struct ShaderTree {
         stmt(s->then_);
         if (s->else_) stmt(s->else_);
         return;
-      case StmtKind::while_: words.push_back(7); expr(s->expr); stmt(s->then_); return;
+      case StmtKind::while_:
+        if (s->decreases.count > 0) { refuse(s->decreases_loc, "#decreases"); return; }
+        words.push_back(7); expr(s->expr); stmt(s->then_); return;
       case StmtKind::for_range: {
         size_t depth = scope.size();
         words.push_back(8);
@@ -294,6 +296,7 @@ struct ShaderTree {
   // One procedure: its signature, its locals and its body.
   std::vector<uint32_t> procedure(const ProcDecl *p) {
     words.clear(); scope.clear(); local_types.clear(); local_names.clear(); locals = 0;
+    if (p->total || p->decreases.count > 0) refuse(p->total ? p->total_loc : p->decreases_loc, "a procedure termination contract");
     for (const Param &prm : p->params) declare(prm.name, prm.type, prm.loc);
     if (p->body) stmt(p->body);
     else refuse(p->loc, "a procedure without a body");

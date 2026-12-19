@@ -12,6 +12,8 @@
 #include <new>
 #include <functional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <sys/mman.h>
 
@@ -610,6 +612,8 @@ struct Stmt {
   uint8_t own_effects = 0;     // assign: the compound update's CK_effects bits
   Stmt *then_ = nullptr, *else_ = nullptr;  // if (then_ is a block), loops and defer (then_)
   Slice<SwitchCase *> cases;
+  Slice<Expr *> decreases;     // while ... #decreases(e1, ...)
+  Loc decreases_loc;
 };
 
 struct Param {
@@ -692,6 +696,12 @@ struct ProcDecl {
   bool has_stack_bound = false;
   int64_t stack_bound = 0;
   Loc stack_bound_loc;
+  bool no_traps = false;
+  Loc no_traps_loc;
+  bool total = false;
+  Loc total_loc;
+  Slice<Expr *> decreases;
+  Loc decreases_loc;
 };
 
 struct Field {
@@ -792,12 +802,50 @@ struct CheckDecl {
 };
 
 struct CheckInput;
+
+struct TrapRetainedSite {
+  Loc loc;
+  std::string kind;
+  std::string condition;
+  bool in_hot_context = false;
+};
+
+struct ProcTrapSummary {
+  int32_t elided_count = 0;
+  std::vector<TrapRetainedSite> retained;
+};
+
+struct TrapElidePlan {
+  bool codegen_disabled = false;
+  std::unordered_set<const Expr *> no_trap_exprs;
+  std::unordered_set<const Expr *> elided_exprs;
+  std::unordered_set<const Stmt *> no_trap_assigns;
+  std::unordered_set<const Stmt *> elided_assigns;
+  std::unordered_set<const Stmt *> proved_asserts;
+  std::unordered_set<const Stmt *> proved_while_decreases;
+  std::unordered_set<const Expr *> proved_call_decreases;
+  std::unordered_set<const ProcDecl *> recursive_procs;
+  std::unordered_map<const ProcDecl *, const ProcDecl *> scc_rep;
+  std::unordered_map<const ProcDecl *, ProcTrapSummary> summaries;
+
+  bool expr_cannot_trap(const Expr *e) const { return e && no_trap_exprs.count(e) != 0; }
+  bool assign_cannot_trap(const Stmt *s) const { return s && no_trap_assigns.count(s) != 0; }
+  bool assert_cannot_trap(const Stmt *s) const { return s && proved_asserts.count(s) != 0; }
+  bool codegen_elides_expr(const Expr *e) const { return !codegen_disabled && e && elided_exprs.count(e) != 0; }
+  bool codegen_elides_assign(const Stmt *s) const { return !codegen_disabled && s && elided_assigns.count(s) != 0; }
+  bool codegen_elides_assert(const Stmt *s) const { return !codegen_disabled && s && proved_asserts.count(s) != 0; }
+  bool codegen_elides_while_decreases(const Stmt *s) const { return !codegen_disabled && s && proved_while_decreases.count(s) != 0; }
+  bool codegen_elides_call_decreases(const Expr *e) const { return !codegen_disabled && e && proved_call_decreases.count(e) != 0; }
+};
+
 struct File {
   bool has_transactions = false;
   bool has_leases = false;
   bool has_contracts = false;
   bool has_ref_of = false;
   bool has_stack_bounds = false;
+  bool has_verification_contracts = false;
+  std::shared_ptr<struct TrapElidePlan> trap_elide;
   Str bpf_license;       // #bpf_license "..."; (defaults to "GPL" under --bpf)
   ~File();
   std::shared_ptr<CtMemory> ct_memory = std::make_shared<CtMemory>();
@@ -861,6 +909,9 @@ void emit_opt_note(const Source *src, Loc loc, const char *code, const char *pas
                    const std::string &proc, const std::string &reason);
 bool lease_admit(const File *file);
 bool contract_admit(File *file, const EmitOptions &opts);
+bool trap_elide_admit(File *file, const EmitOptions &opts);
+void trap_elide_refresh(File *file, const EmitOptions &opts);
+bool trap_elide_disabled();
 bool ref_of_admit(File *file, const EmitOptions &opts);
 bool stack_admit(const File *file, const EmitOptions &opts);
 bool freestanding_admit(const File *file, const EmitOptions &opts);

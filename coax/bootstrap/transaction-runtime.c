@@ -188,8 +188,6 @@ typedef struct { uint8_t *data; int64_t count; } coax_v_u8;
 #endif
 typedef struct { uint8_t e[8]; } coax_a8_u8;
 typedef struct { uint8_t e[9]; } coax_a9_u8;
-static inline const uint8_t *coax_elem_rv_u8(coax_rv_u8 v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }
-static inline uint8_t *coax_elem_v_u8(coax_v_u8 v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }
 
 
 _Bool TX_covers(uint64_t l_outer, int64_t l_bytes, uint64_t l_inner, int64_t l_count);
@@ -206,8 +204,8 @@ _Bool TX_covers(uint64_t l_outer, int64_t l_bytes, uint64_t l_inner, int64_t l_c
   {
     return 0;
   }
-  uint64_t l_delta = coax_sub_u64(l_inner, l_outer, 41);
-  return ((l_delta <= ((uint64_t)coax_cast_su((int64_t)(l_bytes), UINT64_C(18446744073709551615), 42))) && (coax_t0 = ((uint64_t)coax_cast_su((int64_t)(l_count), UINT64_C(18446744073709551615), 42)), coax_t1 = coax_sub_u64(((uint64_t)coax_cast_su((int64_t)(l_bytes), UINT64_C(18446744073709551615), 42)), l_delta, 42), (coax_t0 <= coax_t1)));
+  uint64_t l_delta = ((uint64_t)((uint64_t)(l_inner) - (uint64_t)(l_outer)));
+  return ((l_delta <= ((uint64_t)(l_bytes))) && (coax_t0 = ((uint64_t)(l_count)), coax_t1 = ((uint64_t)((uint64_t)(((uint64_t)(l_bytes))) - (uint64_t)(l_delta))), (coax_t0 <= coax_t1)));
 }
 
 _Bool TX_depth(int64_t l_depth) {
@@ -223,7 +221,7 @@ int64_t TX_bytes(int64_t l_count, int64_t l_width) {
   {
     return INT64_C(-1);
   }
-  if (l_count > coax_div_s64(INT64_C(9223372036854775807), l_width, 51))
+  if (l_count > ((int64_t)((int64_t)(INT64_C(9223372036854775807)) / (int64_t)(l_width))))
   {
     return INT64_C(-1);
   }
@@ -245,8 +243,8 @@ _Bool TX_copy(coax_rv_u8 l_from, coax_v_u8 l_to) {
     int64_t coax_hi2 = (l_from).count;
     for (int64_t l_i = coax_lo2; l_i < coax_hi2; l_i++)
     {
-      coax_t3 = &((*coax_elem_v_u8(l_to, l_i, 57)));
-      *coax_t3 = (*coax_elem_rv_u8(l_from, l_i, 57));
+      coax_t3 = &(((l_to).data[(int64_t)(l_i)]));
+      *coax_t3 = ((l_from).data[(int64_t)(l_i)]);
     }
   }
   return 1;

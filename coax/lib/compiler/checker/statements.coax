@@ -117,7 +117,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
   if kind==CK_Tag.stmt_assert {sa:=c.nodes[id].a;t:=CK_value(c,sa,CK_Hint.{});if t!=CK_NONE && t!=2 {CK_error(c,c.nodes[sa].loc,"E0346","#assert requires bool","");}return;}
   if kind==CK_Tag.stmt_if || kind==CK_Tag.stmt_while {
     sa:=c.nodes[id].a;t:=CK_value(c,sa,CK_Hint.{});if t!=CK_NONE && t!=2 {fix:="";if CK_numeric(c,t) {fix="compare it: x != 0";}CK_error(c,c.nodes[sa].loc,"E0331",CK_join2(c,"condition must be bool, found ",c.types[t].name),fix);}
-    if kind==CK_Tag.stmt_while {CK_loop(c,c.nodes[id].c);}else {CK_stmt(c,c.nodes[id].c);sd:=c.nodes[id].d;if CK_has(sd) {CK_stmt(c,sd);}}return;
+    if kind==CK_Tag.stmt_while {CK_decreases(c,id);CK_loop(c,c.nodes[id].c);}else {CK_stmt(c,c.nodes[id].c);sd:=c.nodes[id].d;if CK_has(sd) {CK_stmt(c,sd);}}return;
   }
   s:=c.nodes[id];
   if s.kind==CK_Tag.stmt_transaction {
@@ -360,13 +360,14 @@ CK_reach :: (c:CK_Context,id:int) #effects(all) {
   if !CK_has(id) {return;}if !CK_enter(c,c.nodes[id].loc) {return;}defer CK_leave(c);
   p:=c.nodes[id].proc;a:=c.nodes[id].a;b:=c.nodes[id].b;x:=c.nodes[id].c;d:=c.nodes[id].d;child:=c.nodes[id].head;
   if CK_has(p) {
-    if !c.nodes[p].flag2 && !c.nodes[p].reached {c.nodes[p].reached=true;o:=c.nodes[p].origin;if CK_has(o) {c.nodes[o].reached=true;}CK_reach(c,c.nodes[p].ref_of);CK_reach_list(c,c.nodes[p].contract_head);CK_reach(c,c.nodes[p].b);}
+    if !c.nodes[p].flag2 && !c.nodes[p].reached {c.nodes[p].reached=true;o:=c.nodes[p].origin;if CK_has(o) {c.nodes[o].reached=true;}CK_reach(c,c.nodes[p].ref_of);CK_reach_list(c,c.nodes[p].contract_head);CK_reach_list(c,c.nodes[p].decreases_head);CK_reach(c,c.nodes[p].b);}
     else if c.nodes[p].flag2 {CK_reach_list(c,c.nodes[p].contract_head);}
   }
   if CK_has(a) {CK_reach(c,a);}
   if CK_has(b) {CK_reach(c,b);}
   if CK_has(x) {CK_reach(c,x);}
   if CK_has(d) {CK_reach(c,d);}
+  CK_reach_list(c,c.nodes[id].decreases_head);
   CK_reach_list(c,child);
 }
 #forall "source-unit authority excludes only foreign, main, reached or unguarded procedures" kind:0..<3, foreign:bool, main_name:bool, reached:bool, skip:bool {
@@ -449,6 +450,18 @@ CK_contracts :: (c:CK_Context,proc:int) #effects(all) {
   }
   c.state[0].contract_mode=0;
 }
+CK_decreases :: (c:CK_Context,id:int) #effects(all) {
+  at:=c.nodes[id].decreases_head;
+  while at!=CK_NONE {
+    c.state[0].contract_mode=1;
+    t:=CK_value(c,at,CK_Hint.{});
+    if t!=CK_NONE && !CK_integer(c,t) && c.types[t].kind!=CK_Kind.param {
+      CK_error(c,c.nodes[at].loc,"E0921",CK_join2(c,"#decreases measure must have integer type, found ",c.types[t].name),"");
+    }
+    at=c.nodes[at].next;
+  }
+  c.state[0].contract_mode=0;
+}
 CK_run :: (c:CK_Context,used:int,options:CK_Options)->bool #export_c #effects(all) {
   if c.state.count!=1 {return false;}c.state[0]=CK_State.{used=used,type_count=16,quantity_device=options.quantity_device,instance_limit=CK_instance_limit(used)};
   defer {if c.state[0].fatal || c.state[0].error_count>0 {c.state[0].retain_report_count=0;}}
@@ -496,7 +509,7 @@ CK_run :: (c:CK_Context,used:int,options:CK_Options)->bool #export_c #effects(al
   id=c.nodes[1].head;while id!=CK_NONE && !c.state[0].fatal {p:=c.nodes[id];if p.kind==CK_Tag.proc && (!p.flag2 || p.contract_head!=CK_NONE) {
     c.state[0].current=id;c.state[0].generic=id;c.state[0].site=CK_Site.body;c.state[0].local_count=0;param:=p.head;
     while param!=CK_NONE {prm:=c.nodes[param];CK_declare_id(c,prm.name,prm.type,prm.loc,"parameter",param);param=prm.next;}
-    CK_contracts(c,id);
+    CK_contracts(c,id);CK_decreases(c,id);
     if !p.flag2 {
       CK_stmt(c,p.b);
       if p.type!=1 && p.type!=0 && !CK_always_returns(c,p.b) {parts:=[4] string.["'",p.name,"' can reach its end without returning ",c.types[p.type].name];CK_error(c,p.loc,"E0338",CK_text(c,parts[..]),"add a return at the end");}
@@ -615,5 +628,60 @@ CK_ref_of :: (c:CK_Context,id:int) #effects(all) {
   nodes[29]=CK_Node.{kind=CK_Tag.stmt_expr,a=30};
   nodes[30]=CK_Node.{kind=CK_Tag.expr_call,name="main"};
   #assert CK_run(c,30,CK_Options.{authority=true}) && state[0].error_count==0 && nodes[2].reached && nodes[6].reached && !nodes[10].reached;
+}
+#test "decreases checks integer measures on procedures and while loops, restores mode and reaches measure helpers" {
+  nodes:[36]CK_Node;types:[24]CK_Type;locals:[8]CK_Local;errors:[8]CK_Error;bytes:[2048]u8;names:[96]int;state:[1]CK_State;
+  c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],names=names[..],state=state[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  types[16]=CK_Type.{kind=CK_Kind.param,name="$T",decl=2};
+  state[0]=CK_State.{used=12,type_count=17,current=2,contract_mode=2};
+  CK_declare(c,"tp",16,CK_Loc.{},"parameter");
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="f",type=11,decreases_head=3};
+  nodes[3]=CK_Node.{kind=CK_Tag.expr_int,value=1,next=4};
+  nodes[4]=CK_Node.{kind=CK_Tag.expr_ident,name="tp",next=5};
+  nodes[5]=CK_Node.{kind=CK_Tag.expr_bool,next=6,loc=CK_Loc.{line=5,column=8}};
+  nodes[6]=CK_Node.{kind=CK_Tag.expr_ident,name="missing",next=7};
+  nodes[7]=CK_Node.{kind=CK_Tag.expr_ident,name="result"};
+  CK_decreases(c,2);
+  #assert state[0].contract_mode==0 && nodes[3].type==11 && nodes[4].type==16 && state[0].error_count==3;
+  #assert errors[0].code=="E0921" && errors[0].loc.line==5 && errors[0].message=="#decreases measure must have integer type, found bool";
+  #assert errors[1].code=="E0306" && errors[2].code=="E0945";
+  state[0].error_count=0;
+  nodes[8]=CK_Node.{kind=CK_Tag.stmt_while,a=9,c=10,decreases_head=11};
+  nodes[9]=CK_Node.{kind=CK_Tag.expr_bool};
+  nodes[10]=CK_Node.{kind=CK_Tag.stmt_block};
+  nodes[11]=CK_Node.{kind=CK_Tag.expr_bool,loc=CK_Loc.{line=9,column=4}};
+  CK_stmt(c,8);
+  #assert state[0].error_count==1 && errors[0].code=="E0921" && errors[0].loc.line==9;
+  for i:0..<36 {nodes[i]=CK_Node.{};}
+  state[0]=CK_State.{};
+  nodes[1]=CK_Node.{kind=CK_Tag.file,head=2};
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="mh1",a=3,b=4,next=6};
+  nodes[3]=CK_Node.{kind=CK_Tag.type_named,name="int"};
+  nodes[4]=CK_Node.{kind=CK_Tag.stmt_block,head=5};
+  nodes[5]=CK_Node.{kind=CK_Tag.stmt_return,a=20};
+  nodes[6]=CK_Node.{kind=CK_Tag.proc,name="mh2",a=7,b=8,next=10};
+  nodes[7]=CK_Node.{kind=CK_Tag.type_named,name="int"};
+  nodes[8]=CK_Node.{kind=CK_Tag.stmt_block,head=9};
+  nodes[9]=CK_Node.{kind=CK_Tag.stmt_return,a=21};
+  nodes[10]=CK_Node.{kind=CK_Tag.proc,name="rec",b=11,decreases_head=12,next=13};
+  nodes[11]=CK_Node.{kind=CK_Tag.stmt_block};
+  nodes[12]=CK_Node.{kind=CK_Tag.expr_call,name="mh1"};
+  nodes[13]=CK_Node.{kind=CK_Tag.proc,name="main",b=14,next=22};
+  nodes[14]=CK_Node.{kind=CK_Tag.stmt_block,head=15};
+  nodes[15]=CK_Node.{kind=CK_Tag.stmt_while,a=16,c=17,decreases_head=18,next=19};
+  nodes[16]=CK_Node.{kind=CK_Tag.expr_bool,value=0};
+  nodes[17]=CK_Node.{kind=CK_Tag.stmt_block};
+  nodes[18]=CK_Node.{kind=CK_Tag.expr_call,name="mh2"};
+  nodes[19]=CK_Node.{kind=CK_Tag.stmt_expr,a=26};
+  nodes[20]=CK_Node.{kind=CK_Tag.expr_int,value=1};
+  nodes[21]=CK_Node.{kind=CK_Tag.expr_int,value=2};
+  nodes[22]=CK_Node.{kind=CK_Tag.check,name="t",a=23};
+  nodes[23]=CK_Node.{kind=CK_Tag.proc,name="t",b=24};
+  nodes[24]=CK_Node.{kind=CK_Tag.stmt_block,head=25};
+  nodes[25]=CK_Node.{kind=CK_Tag.stmt_expr,a=27};
+  nodes[26]=CK_Node.{kind=CK_Tag.expr_call,name="rec"};
+  nodes[27]=CK_Node.{kind=CK_Tag.expr_call,name="main"};
+  #assert CK_run(c,27,CK_Options.{authority=true}) && state[0].error_count==0 && nodes[12].type==11 && nodes[18].type==11 && nodes[2].reached && nodes[6].reached;
 }
 

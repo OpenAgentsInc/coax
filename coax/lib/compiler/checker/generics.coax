@@ -72,7 +72,7 @@ CK_clone :: (c:CK_Context,id:int)->int #effects(all) {
   if id==CK_NONE {return CK_NONE;}
   copy:=CK_new(c,c.nodes[id].kind,c.nodes[id].loc);
   n:=c.nodes[id];if n.kind==CK_Tag.case_binding {n.a=0;}n.a=CK_clone(c,n.a);n.b=CK_clone(c,n.b);n.c=CK_clone(c,n.c);n.d=CK_clone(c,n.d);
-  n.head=CK_clone_list(c,n.head);n.contract_head=CK_clone_list(c,n.contract_head);
+  n.head=CK_clone_list(c,n.head);n.contract_head=CK_clone_list(c,n.contract_head);n.decreases_head=CK_clone_list(c,n.decreases_head);
   // Checked constructors may occur in generic field defaults. Rebuild their
   // syntax so each specialization re-admits the active type and payload.
   // Clear the generated marker: CK_prechecked must not reuse the old type.
@@ -176,6 +176,7 @@ CK_instance :: (c:CK_Context,id:int,proc:int)->int #effects(all) {
     a:=e.head;while a!=CK_NONE {ignored:=CK_value(c,a,CK_Hint.{});a=c.nodes[a].next;}return CK_NONE;}
   inst:=CK_new(c,CK_Tag.proc,t.loc);errors:=c.state[0].error_count;
   c.nodes[inst].effect_present=t.effect_present;c.nodes[inst].pure_decl=t.pure_decl;c.nodes[inst].effect_loc=t.effect_loc;c.nodes[inst].effect_head=CK_clone_list(c,t.effect_head);c.nodes[inst].refusal_only=t.refusal_only;
+  c.nodes[inst].no_traps=t.no_traps;c.nodes[inst].no_traps_loc=t.no_traps_loc;c.nodes[inst].total_decl=t.total_decl;c.nodes[inst].total_loc=t.total_loc;
   c.nodes[inst].name=t.name;c.nodes[inst].scope=t.scope;c.nodes[inst].source_unit=t.source_unit;c.nodes[inst].collides=t.collides;c.nodes[inst].origin=proc;
   // Typed arguments bind first, so an untyped literal for a bare $T takes the
   // type they bound, or its default, as a generic struct literal's fields do.
@@ -395,11 +396,11 @@ CK_key :: (c:CK_Context,inst:int)->string #effects(all) {
 // applies: each $T in the copy is found, never bound.
 CK_expand :: (c:CK_Context,inst:int) #effects(all) {
   s:=c.nodes[CK_clone(c,c.nodes[c.nodes[inst].origin].pristine)];
-  c.nodes[inst].head=s.head;c.nodes[inst].contract_head=s.contract_head;c.nodes[inst].b=s.b;c.nodes[inst].key=CK_key(c,inst);c.state[0].generic=inst;
+  c.nodes[inst].head=s.head;c.nodes[inst].contract_head=s.contract_head;c.nodes[inst].decreases_head=s.decreases_head;c.nodes[inst].decreases_loc=s.decreases_loc;c.nodes[inst].b=s.b;c.nodes[inst].key=CK_key(c,inst);c.state[0].generic=inst;
   param:=s.head;while param!=CK_NONE {c.nodes[param].type=CK_resolve(c,c.nodes[param].a,CK_Access.value);param=c.nodes[param].next;}
   c.state[0].current=inst;c.state[0].local_count=0;
   param=s.head;while param!=CK_NONE {prm:=c.nodes[param];CK_declare_id(c,prm.name,prm.type,prm.loc,"parameter",param);param=prm.next;}
-  CK_contracts(c,inst);CK_stmt(c,s.b);c.state[0].generic=CK_NONE;
+  CK_contracts(c,inst);CK_decreases(c,inst);CK_stmt(c,s.b);c.state[0].generic=CK_NONE;
 }
 CK_instantiate :: (c:CK_Context) #effects(all) {
   inst:=c.state[0].instances;
@@ -514,4 +515,39 @@ CK_call_bound :: (c:CK_Context,id:int,proc:int)->int #effects(all) {
   CK_expand(c,inst);
   cl:=nodes[inst].contract_head;eq:=nodes[cl].a;
   #assert state[0].error_count==0 && cl!=0 && nodes[eq].type==2 && nodes[nodes[eq].a].type==11 && nodes[nodes[eq].b].kind==CK_Tag.expr_old && nodes[nodes[eq].b].type==11;
+}
+#test "generic procedures clone and specialize no_traps, total and decreases measures" {
+  nodes:[64]CK_Node;types:[24]CK_Type;locals:[8]CK_Local;errors:[4]CK_Error;bytes:[1024]u8;state:=[1]CK_State.[CK_State.{used=16,type_count=17}];
+  c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],state=state[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  types[16]=CK_Type.{kind=CK_Kind.param,name="$T",decl=2};
+  nodes[1]=CK_Node.{kind=CK_Tag.file,head=2};
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="step",head=3,a=5,b=10,type=16,generic=true,no_traps=true,no_traps_loc=CK_Loc.{line=2,column=3},total_decl=true,total_loc=CK_Loc.{line=3,column=3},decreases_head=6,decreases_loc=CK_Loc.{line=4,column=3}};
+  nodes[3]=CK_Node.{kind=CK_Tag.param,name="x",a=4,type=16};
+  nodes[4]=CK_Node.{kind=CK_Tag.type_param,name="T"};
+  nodes[5]=CK_Node.{kind=CK_Tag.type_param,name="T"};
+  nodes[6]=CK_Node.{kind=CK_Tag.expr_ident,name="x"};
+  nodes[10]=CK_Node.{kind=CK_Tag.stmt_block,head=11};
+  nodes[11]=CK_Node.{kind=CK_Tag.stmt_while,a=12,c=13,decreases_head=14,decreases_loc=CK_Loc.{line=5,column=9},next=15};
+  nodes[12]=CK_Node.{kind=CK_Tag.expr_bool};
+  nodes[13]=CK_Node.{kind=CK_Tag.stmt_block};
+  nodes[14]=CK_Node.{kind=CK_Tag.expr_ident,name="x"};
+  nodes[15]=CK_Node.{kind=CK_Tag.stmt_return,a=16};
+  nodes[16]=CK_Node.{kind=CK_Tag.expr_ident,name="x"};
+  nodes[2].pristine=CK_clone(c,2);
+  #assert nodes[nodes[2].pristine].decreases_head!=0 && nodes[nodes[2].pristine].decreases_head!=6;
+  call_id:=CK_new(c,CK_Tag.expr_call,CK_Loc.{});arg_id:=CK_new(c,CK_Tag.expr_int,CK_Loc.{});
+  nodes[call_id].name="step";nodes[call_id].head=arg_id;nodes[arg_id].value=9;
+  #assert CK_instance(c,call_id,2)==11 && state[0].error_count==0;
+  inst:=nodes[call_id].proc;
+  #assert nodes[inst].no_traps && nodes[inst].no_traps_loc.line==2 && nodes[inst].total_decl && nodes[inst].total_loc.line==3;
+  CK_expand(c,inst);
+  dec:=nodes[inst].decreases_head;w:=nodes[nodes[inst].b].head;wdec:=nodes[w].decreases_head;
+  #assert state[0].error_count==0 && dec!=0 && dec!=6 && nodes[inst].decreases_loc.line==4 && nodes[dec].type==11 && wdec!=0 && wdec!=14 && nodes[wdec].type==11;
+  bad_call:=CK_new(c,CK_Tag.expr_call,CK_Loc.{line=9,column=3});bad_arg:=CK_new(c,CK_Tag.expr_bool,CK_Loc.{});
+  nodes[bad_call].name="step";nodes[bad_call].head=bad_arg;
+  #assert CK_instance(c,bad_call,2)==2 && state[0].error_count==0;
+  bad_inst:=nodes[bad_call].proc;
+  CK_expand(c,bad_inst);
+  #assert state[0].error_count==2 && errors[0].code=="E0921" && errors[1].code=="E0921";
 }

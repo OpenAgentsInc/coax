@@ -156,6 +156,7 @@ template <class F> static void burst(size_t count, size_t grain, F &&work) {
 #include "effects.cpp"
 #include "lease.cpp"
 #include "contracts.cpp"
+#include "trap_elide.cpp"
 #include "ref_of.cpp"
 #include "compute.cpp"
 #include "spirv.cpp"
@@ -2538,8 +2539,9 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     if(ok)ok=inline_notes(file);
     if(ok)ok=script_profile(file);
     if(ok)ok=lease_admit(file);
-    if(ok){TimedPhase phase{"effect contracts"};ok=effect_contracts(file,opts);}
     if(ok)ok=contract_admit(file,opts);
+    if(ok)ok=trap_elide_admit(file,opts);
+    if(ok){TimedPhase phase{"effect contracts"};ok=effect_contracts(file,opts);}
     if(ok)ok=ref_of_admit(file,opts);
     if(ok)ok=stack_admit(file,opts);
     if(ok)record_tree_costs(file);
