@@ -454,10 +454,13 @@
       "profile": "Native C protobuf boundary plus actual System One/Lab consumer checks; whole-desktop/device readiness separate",
       "depends_on": [],
       "source": [
+        "books/coax/examples/ch24_endpoint_ledger.coax",
+        "books/coax/examples/ch24_endpoint_ledger.out",
         "books/coax/examples/ch24_lz_gatekeeper.coax",
         "books/coax/examples/ch24_lz_gatekeeper.out",
         "coax/lib/encoding/lz_gatekeeper.coax",
         "coax/lib/encoding/lz_planner.coax",
+        "coax/lib/state/endpoint_ledger.coax",
         "coax/lib/systemone/outcomes.coax",
         "coax/tests/systemone-outcomes.coax"
       ],

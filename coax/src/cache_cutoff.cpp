@@ -655,6 +655,7 @@ struct DeclHashTable {
     if (e->type && e->type->kind == TypeKind::struct_ && e->type->struct_decl && seen.insert(e->type->struct_decl).second) {
       const StructDecl *sd = e->type->struct_decl;
       for (const Field &f : sd->fields) collect_ct_callees_expr(f.init, seen, deps);
+      for (const ContractClause &inv : sd->invariants) collect_ct_callees_expr(inv.expr, seen, deps);
     }
     if (e->type_expr) collect_ct_callees_type_expr(e->type_expr, seen, deps);
     collect_ct_callees_expr(e->lhs, seen, deps);
@@ -818,6 +819,10 @@ struct DeclHashTable {
       encode_type_expr(b, f.type_expr);
       encode_expr(b, f.init);
     }
+    b.i32(d->invariants.count);
+    for (int32_t i = 0; i < d->invariants.count; i++) {
+      encode_expr(b, d->invariants[i].expr);
+    }
     visiting_iface.erase(d);
     std::string h = b.finish();
     struct_iface.emplace(d, h);
@@ -832,6 +837,7 @@ struct DeclHashTable {
     std::unordered_set<const void *> seen;
     std::vector<std::string> deps;
     for (const Field &f : d->fields) collect_ct_callees_expr(f.init, seen, &deps);
+    for (const ContractClause &inv : d->invariants) collect_ct_callees_expr(inv.expr, seen, &deps);
     std::sort(deps.begin(), deps.end());
     deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
     CanonBuf b("coax.body.struct.v1");
@@ -1021,6 +1027,7 @@ struct DeclHashTable {
               walk_te(f.type_expr);
               walk_e(f.init);
             }
+            for (const ContractClause &inv : sd->invariants) walk_e(inv.expr);
           }
         } else if (t->kind == TypeKind::enum_ && t->enum_decl) {
           const EnumDecl *ed = t->enum_decl;
@@ -1602,10 +1609,11 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
           walk_te(f.type_expr, exec_ctx);
           walk_e(f.init, true);
         }
+        for (const ContractClause &inv : sd->invariants) walk_e(inv.expr, true);
       } else if (!is_builtin_meta_struct(sd)) {
         const int32_t ou = source_unit_index(src, sd->loc);
         if (ou > 0) {
-          bool init_has_calls = false;
+          bool init_has_calls = sd->invariants.count > 0;
           for (const Field &f : sd->fields) if (f.init) init_has_calls = true;
           record_ext(ou, "struct", to_std(sd->name), tbl->get_struct_key(sd),
                      tbl->get_struct_iface(sd), tbl->get_struct_body(sd), exec_ctx || init_has_calls);
@@ -1615,6 +1623,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
           walk_te(f.type_expr, exec_ctx);
           if (f.init) walk_e(f.init, true);
         }
+        for (const ContractClause &inv : sd->invariants) walk_e(inv.expr, true);
       }
     } else if (t->kind == TypeKind::enum_ && t->enum_decl) {
       const EnumDecl *ed = t->enum_decl;

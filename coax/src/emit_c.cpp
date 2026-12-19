@@ -4017,7 +4017,10 @@ struct Emitter {
             first = false;
           }
           if (first) s += "0";
-          return s + "})";
+          s += "})";
+          if (!device() && !opts.bpf && type_has_struct_invariant(e->type))
+            return "coax_inv_" + tag(e->type) + "(" + s + ")";
+          return s;
         });
       }
       case ExprKind::array_lit: {
@@ -4282,6 +4285,8 @@ struct Emitter {
     line(clear_in_place(e->type, ptr));
     for (size_t i = 0; i < values.size(); i++)
       line("(" + ptr + ")->" + to_std(d->fields[e->fields[(int32_t)i].field].name) + " = " + values[i] + ";");
+    if (!device() && !opts.bpf && type_has_struct_invariant(e->type))
+      line("(void)coax_inv_" + tag(e->type) + "(*(" + ptr + "));");
   }
 
   void assign(const Stmt *s) {
@@ -4517,14 +4522,25 @@ struct Emitter {
         if (device() && s->expr) observe_barrier_expr(s->expr);
         std::string decl = (n32 && n32->narrow_vars.count(s) ? std::string(n32->var_type(s)) : c_type(s->type)) + " " + local_name(s->name);
         // A large local is built in place, not copied from a temporary (#13735).
-        if (s->expr ? in_place_lit(s->expr) : !s->uninit && in_place_type(s->type) && (opts.freestanding || needs_init(s->type))) {
+        if (s->expr ? in_place_lit(s->expr) : !s->uninit && in_place_type(s->type) && (opts.freestanding || needs_init(s->type) || type_has_struct_invariant(s->type))) {
           line(decl + ";");
           if (s->expr) build_in_place("&" + local_name(s->name), s->expr);
-          else line(clear_in_place(s->type, "&" + local_name(s->name)));
+          else {
+            line(clear_in_place(s->type, "&" + local_name(s->name)));
+            if (!device() && !opts.bpf && type_has_struct_invariant(s->type))
+              line("(void)coax_inv_" + tag(s->type) + "(" + local_name(s->name) + ");");
+          }
           break;
         }
-        if (s->expr) decl += " = " + ex(s->expr);
-        else if (!s->uninit) decl += " = " + zero_value(s->type);  // zero or defaults, unless `---`
+        if (s->expr) {
+          std::string init_v = ex(s->expr);
+          decl += " = " + init_v;
+        } else if (!s->uninit) {
+          std::string zv = zero_value(s->type);
+          if (!device() && !opts.bpf && type_has_struct_invariant(s->type))
+            zv = "coax_inv_" + tag(s->type) + "(" + zv + ")";
+          decl += " = " + zv;
+        }
         line(decl + ";");
         if (opts.bpf && s->expr) bpf_check_fault();
         break;
@@ -4551,7 +4567,7 @@ struct Emitter {
           line(s->expr ? "return coax_ret;" : "return;");
           break;
         }
-        if (!any_defers_from(0) && !check_binary && !has_ensures(current)) {
+        if (!any_defers_from(0) && !check_binary && !has_exit_checks(current)) {
           line(s->expr ? "return " + ex(s->expr) + ";" : "return;");
           break;
         }
@@ -5312,9 +5328,14 @@ struct Emitter {
     return fn;
   }
 
-  static bool has_ensures(const ProcDecl *p) {
+  bool has_exit_checks(const ProcDecl *p) const {
     if (!p) return false;
     for (const ContractClause &c : p->contracts) if (c.ensures) return true;
+    if (!p->foreign && !device() && !opts.bpf) {
+      if (p->ret != &T_VOID && type_has_struct_invariant(p->ret)) return true;
+      for (int32_t i = 0; i < p->params.count; ++i)
+        if (proc_checks_view_param_invariants(p, i)) return true;
+    }
     return false;
   }
 
@@ -5502,7 +5523,19 @@ struct Emitter {
   }
 
   void emit_entry_contracts(const ProcDecl *p) {
-    if (!p || (p->contracts.count == 0 && p->decreases.count == 0)) return;
+    if (!p) return;
+    if (!device() && !opts.bpf && p->export_c && !p->foreign) {
+      for (int32_t pi = 0; pi < p->params.count; ++pi) {
+        Type pt = p->params[pi].type;
+        std::string vn = is_current_ref_param(p->params[pi].name) ? "(*" + local_name(p->params[pi].name) + ")" : local_name(p->params[pi].name);
+        if (pt && pt->kind == TypeKind::view && type_has_struct_invariant(pt->elem)) {
+          line("for (int64_t coax_ei = 0; coax_ei < " + vn + ".count; coax_ei++) (void)coax_inv_" + tag(pt->elem) + "(" + vn + ".data[coax_ei]);");
+        } else if (type_has_struct_invariant(pt)) {
+          line("(void)coax_inv_" + tag(pt) + "(" + vn + ");");
+        }
+      }
+    }
+    if (p->contracts.count == 0 && p->decreases.count == 0) return;
     for (const ContractClause &c : p->contracts) {
       if (c.ensures) continue;
       debug_location = c.loc;
@@ -5554,7 +5587,7 @@ struct Emitter {
   }
 
   void emit_ensures_contracts(const ProcDecl *p, const std::string &res_expr) {
-    if (!has_ensures(p)) return;
+    if (!has_exit_checks(p)) return;
     const std::string prev_res = ensures_result_expr;
     ensures_result_expr = res_expr;
     for (const ContractClause &c : p->contracts) {
@@ -5563,6 +5596,16 @@ struct Emitter {
       emit_contract_trap(p, c);
     }
     ensures_result_expr = prev_res;
+    if (!device() && !opts.bpf && !p->foreign) {
+      if (!res_expr.empty() && p->ret != &T_VOID && type_has_struct_invariant(p->ret)) {
+        line("(void)coax_inv_" + tag(p->ret) + "(" + res_expr + ");");
+      }
+      for (int32_t pi = 0; pi < p->params.count; ++pi) {
+        if (!proc_checks_view_param_invariants(p, pi)) continue;
+        std::string vn = is_current_ref_param(p->params[pi].name) ? "(*" + local_name(p->params[pi].name) + ")" : local_name(p->params[pi].name);
+        line("for (int64_t coax_vi = 0; coax_vi < " + vn + ".count; coax_vi++) (void)coax_inv_" + tag(p->params[pi].type->elem) + "(" + vn + ".data[coax_vi]);");
+      }
+    }
   }
 
   void emit_commit_mark(const ProcDecl *p, const std::string &res_expr) {
@@ -5691,7 +5734,7 @@ struct Emitter {
     std::vector<const Stmt *> mine = defers.back();
     defers.pop_back();
     for (size_t i = mine.size(); i-- > 0;) stmt(mine[i]);
-    if (p->ret == &T_VOID && (has_ensures(p) || check_binary)) {
+    if (p->ret == &T_VOID && (has_exit_checks(p) || check_binary)) {
       const bool ended_ret = p->body->body.count > 0 && p->body->body[p->body->body.count - 1]->kind == StmtKind::ret;
       if (!ended_ret) {
         emit_ensures_contracts(p, "");
@@ -6264,6 +6307,117 @@ std::string init_functions(const File *file, Emitter &em, std::string *protos_ou
       protos += local + c + " coax_init_" + tg + "(void);\n";
       bodies += local + c + " coax_init_" + tg + "(void) {\n  " + c + " v;\n  coax_initp_" + tg + "(&v);\n  return v;\n}\n";
     }
+  }
+  if (protos_out) { *protos_out = protos; return bodies; }
+  return protos + bodies;
+}
+
+std::string invariant_functions(const File *file, Emitter &em, std::string *protos_out, const std::vector<Type> *cached = nullptr,
+                                const std::string *uses = nullptr) {
+  if (protos_out) protos_out->clear();
+  if (em.device() || em.opts.bpf || !file || !file->has_contracts) return "";
+  std::vector<Type> owned;
+  if (!cached) { collect_types(file, &owned); cached = &owned; }
+  const std::vector<Type> &types = *cached;
+  const std::string local = em.split ? "" : "static ";
+  std::vector<Type> inv_types;
+  std::vector<std::string> inv_tags;
+  std::unordered_map<std::string, size_t> by_inv;
+  for (Type t : types) {
+    if (!t || t->physical || !type_has_struct_invariant(t)) continue;
+    size_t idx = inv_types.size();
+    std::string tg = tag(t);
+    by_inv.emplace("coax_inv_" + tg, idx);
+    inv_types.push_back(t);
+    inv_tags.push_back(std::move(tg));
+  }
+  const size_t m = inv_types.size();
+  if (m == 0) return "";
+  std::vector<bool> keep(m, !uses);
+  std::vector<std::string> body_inv(m);
+  auto emit_one = [&](size_t idx) -> const std::string & {
+    if (!body_inv[idx].empty()) return body_inv[idx];
+    Type t = inv_types[idx];
+    std::string c = c_type(t);
+    const std::string &tg = inv_tags[idx];
+    const ProcDecl *prev_cur = em.current;
+    const uint64_t prev_rmask = em.current_ref_mask;
+    const bool prev_map = em.mapping_active;
+    const Loc prev_loc = em.debug_location;
+    em.current = nullptr;
+    em.current_ref_mask = 0;
+    em.mapping_active = true;
+    em.out.clear();
+    em.temps.clear();
+    em.lowered.clear();
+    em.indent = 1;
+    if (t->kind == TypeKind::array) {
+      em.line("for (int64_t coax_ii = 0; coax_ii < " + std::to_string(t->length) + "; coax_ii++) (void)coax_inv_" + tag(t->elem) + "(l_self.e[coax_ii]);");
+    } else if (t->kind == TypeKind::optional) {
+      em.line("if (l_self.tag == 1u) (void)coax_inv_" + tag(t->elem) + "(l_self.payload.v1);");
+    } else if (t->kind == TypeKind::result) {
+      if (type_has_struct_invariant(t->elem))
+        em.line("if (l_self.tag == 0u) (void)coax_inv_" + tag(t->elem) + "(l_self.payload.v0);");
+      if (type_has_struct_invariant(t->sum_error))
+        em.line("if (l_self.tag == 1u) (void)coax_inv_" + tag(t->sum_error) + "(l_self.payload.v1);");
+    } else if (t->kind == TypeKind::union_ && t->union_decl) {
+      for (const UnionVariant &v : t->union_decl->variants) {
+        if (v.type && v.type != &T_VOID && type_has_struct_invariant(v.type))
+          em.line("if (l_self.tag == " + std::to_string(v.ordinal) + "u) (void)coax_inv_" + tag(v.type) + "(l_self.payload.v" + std::to_string(v.ordinal) + ");");
+      }
+    } else if (t->kind == TypeKind::struct_ && t->struct_decl) {
+      const StructDecl *d = t->struct_decl;
+      for (const Field &f : d->fields) {
+        if (type_has_struct_invariant(f.type))
+          em.line("(void)coax_inv_" + tag(f.type) + "(l_self." + to_std(f.name) + ");");
+      }
+      for (const ContractClause &cl : d->invariants) {
+        em.debug_location = cl.loc;
+        std::string cond = em.condition(cl.expr);
+        const std::string what = "struct #invariant failed in '" + escape_path(to_std(d->name)) + "'";
+        em.line("if (!" + cond + ") coax_trap(\"" + what + "\", " + std::to_string(cl.loc.line) + ");");
+      }
+    }
+    std::string fn = local + c + " coax_inv_" + tg + "(" + c + " l_self) {\n";
+    for (const std::string &tp : em.temps) fn += "  " + tp + "\n";
+    fn += em.out + "  return l_self;\n}\n";
+    em.current = prev_cur;
+    em.current_ref_mask = prev_rmask;
+    em.mapping_active = prev_map;
+    em.debug_location = prev_loc;
+    body_inv[idx] = std::move(fn);
+    return body_inv[idx];
+  };
+  if (uses) {
+    std::vector<size_t> queue;
+    std::unordered_map<std::string_view, size_t> sv_inv;
+    sv_inv.reserve(m + 8);
+    for (const auto &[k, idx] : by_inv) sv_inv.emplace(std::string_view(k), idx);
+    auto scan_text = [&](const std::string &text) {
+      scan_coax_calls(text, [&](std::string_view name) {
+        auto it = sv_inv.find(name);
+        if (it != sv_inv.end() && !keep[it->second]) {
+          keep[it->second] = true;
+          queue.push_back(it->second);
+        }
+      });
+    };
+    scan_text(*uses);
+    for (size_t head = 0; head < queue.size(); ++head) {
+      const std::string &b = emit_one(queue[head]);
+      scan_text(b);
+    }
+  } else {
+    for (size_t idx = 0; idx < m; ++idx) emit_one(idx);
+  }
+  std::string protos, bodies;
+  for (size_t idx = 0; idx < m; ++idx) {
+    if (!keep[idx]) continue;
+    Type t = inv_types[idx];
+    std::string c = c_type(t);
+    const std::string &tg = inv_tags[idx];
+    protos += local + c + " coax_inv_" + tg + "(" + c + " l_self);\n";
+    bodies += emit_one(idx);
   }
   if (protos_out) { *protos_out = protos; return bodies; }
   return protos + bodies;
@@ -14386,6 +14540,8 @@ static std::set<const ProcDecl *> called_instances(const File *file) {
     stmt(st->then_); stmt(st->else_);
     for(const SwitchCase *arm:st->cases)stmt(arm->body);
   };
+  for (const StructDecl *sd : file->structs)
+    for (const ContractClause &inv : sd->invariants) expr(inv.expr);
   for (const ProcDecl *p : file->procs) if (!p->origin && !p->check_unit) {
     for (const ContractClause &c : p->contracts) expr(c.expr);
     for (const Expr *dec : p->decreases) expr(dec);
@@ -14439,6 +14595,7 @@ static std::unordered_set<const ProcDecl *> reachable_procs(const File *file, co
         if (f.init) visit_expr(f.init);
         visit_type(f.type);
       }
+      for (const ContractClause &inv : t->struct_decl->invariants) visit_expr(inv.expr);
       return;
     }
     if (is_sum(t)) for (int32_t i = 0; i < sum_count(t); i++) visit_type(sum_payload(t, i));
@@ -14688,15 +14845,17 @@ static std::string emit_c_split(const File *file, const EmitOptions &opts, uint6
   std::vector<Type> all;
   collect_types(file, &all);
   std::string hosted = state_defaults(file, em);
-  const std::string init_uses = functions + hosted;
-  std::string init_protos, show_protos;
+  const std::string inv_uses = functions + hosted;
+  std::string inv_protos, init_protos, show_protos;
+  std::string invs = invariant_functions(file, em, &inv_protos, &all, &inv_uses);
+  const std::string init_uses = invs + inv_uses;
   std::string inits = init_functions(file, em, &init_protos, &all, &init_uses, true);
   laps.lap("emit.inits");
   const std::string uses = inits + init_uses;
   std::string shows = opts.freestanding ? std::string() : show_functions(file, em, &uses, &show_protos, &all);
   laps.lap("emit.shows");
   em.unit_ct_ids = nullptr; em.unit_ct_values = nullptr;
-  shared.text = "\n" + inits + shows + "\n" + hosted;
+  shared.text = "\n" + inits + shows + invs + "\n" + hosted;
 
   TypeWriter types;
   types.forward_structs(file);
@@ -14721,7 +14880,7 @@ static std::string emit_c_split(const File *file, const EmitOptions &opts, uint6
   if (em.wide) s += WIDE_RUNTIME;
   s += view_helpers(&view_uses);
   if (em.transactions) s += transaction_captures(types.done);
-  s += "\n" + init_protos + show_protos + "\n";
+  s += "\n" + init_protos + show_protos + inv_protos + "\n";
   for (const ProcDecl *p : file->procs) if (emitted(p)) {
     s += em.prototype(p) + ";\n";
     if (p->foreign && !opts.bpf && p->contracts.count > 0) s += em.foreign_contract_prototype(p) + ";\n";
@@ -15297,7 +15456,10 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
   std::vector<Type> all;
   collect_types(file, &all);
   std::string hosted = (opts.library && !opts.bpf) ? state_defaults(file, em) : std::string();
-  const std::string init_uses = functions + hosted;
+  const std::string inv_uses = functions + hosted;
+  std::string inv_protos;
+  std::string invs = invariant_functions(file, em, &inv_protos, &all, &inv_uses);
+  const std::string init_uses = invs + inv_uses;
   std::string inits = init_functions(file, em, nullptr, &all, &init_uses, opts.library && !opts.bpf);
   laps.lap("emit.inits");
   const std::string uses = inits + init_uses;
@@ -15339,12 +15501,13 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
     }
   }
   laps.lap("emit.values");
-  s += "\n" + inits + shows + "\n";
+  s += "\n" + inits + shows + inv_protos + "\n";
   for (const ProcDecl *p : file->procs) if (emitted(p)) {
     s += em.prototype(p) + ";\n";
     if (p->foreign && !opts.bpf && p->contracts.count > 0) s += em.foreign_contract_prototype(p) + ";\n";
     if (em.needs_decreases_helper(p)) s += em.decreases_check_prototype(p) + ";\n";
   }
+  s += invs;
   s += functions;
   s += hosted;
   if (opts.bpf) {
@@ -15456,6 +15619,8 @@ std::string emit_native_checks_c_plan(const File *file, const EmitOptions &opts,
   }
   std::vector<Type> all;
   collect_types(file, &all);
+  std::string inv_protos;
+  std::string invs = invariant_functions(file, em, &inv_protos, &all);
   std::string inits = init_functions(file, em, nullptr, &all);
   std::string shows = show_functions(file, em, nullptr, nullptr, &all);
   TypeWriter types;
@@ -15486,12 +15651,13 @@ std::string emit_native_checks_c_plan(const File *file, const EmitOptions &opts,
       s += "static const " + c_type(e->type) + " coax_k" + std::to_string(i) + " = " + em.init_list(*e->ct) + ";\n";
     }
   }
-  s += "\n" + inits + shows + "\n";
+  s += "\n" + inits + shows + inv_protos + "\n";
   for (const ProcDecl *p : plan.procedures) {
     s += em.prototype(p) + ";\n";
     if (em.ref_of_wrapper_supported(p)) s += em.ref_of_verify_prototype(p) + ";\n";
     if (em.needs_decreases_helper(p)) s += em.decreases_check_prototype(p) + ";\n";
   }
+  s += invs;
   s += functions;
   if (plan.verification_abi == 2) return s + native_check_table_v2(file, em, plan);
   s += "\n/* Verification-only ABI v1: display strings are byte spans, not C identifiers. */\n"
@@ -15666,9 +15832,11 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
   std::string all_functions;
   all_functions.reserve(total);
   for (const std::string &b : bodies) all_functions += b;
-  std::string init_protos, show_protos;
-  std::string inits = init_functions(file, em, &init_protos, &all, &all_functions, false);
-  const std::string uses = inits + all_functions;
+  std::string inv_protos, init_protos, show_protos;
+  std::string invs = invariant_functions(file, em, &inv_protos, &all, &all_functions);
+  const std::string init_uses = invs + all_functions;
+  std::string inits = init_functions(file, em, &init_protos, &all, &init_uses, false);
+  const std::string uses = inits + init_uses;
   std::string shows = show_functions(file, em, &uses, &show_protos, &all);
   std::string table = native_check_table_v2(file, em, plan);
   const std::string view_uses = uses + shows + table;
@@ -15727,7 +15895,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
     prelude += "extern const " + c_type(e->type) + " coax_k" + std::to_string(i) + ";\n";
     values += "const " + c_type(e->type) + " coax_k" + std::to_string(i) + " = " + em.init_list(*e->ct) + ";\n";
   }
-  prelude += "\n" + init_protos + show_protos + "\n";
+  prelude += "\n" + init_protos + show_protos + inv_protos + "\n";
   for (const ProcDecl *p : plan.procedures) {
     prelude += em.prototype(p) + ";\n";
     if (em.ref_of_wrapper_supported(p)) prelude += em.ref_of_verify_prototype(p) + ";\n";
@@ -15737,7 +15905,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
   std::string shared_body = "\n" + layout_checks + "\nunsigned char coax_nc_cov[" + std::to_string(plan.procedures.size() + 1) + "];\n"
                        "unsigned char coax_nc_com[" + std::to_string(plan.procedures.size() + 1) + "];\n"
                        "Coax_VerificationTrapHandler_v1 coax_verification_trap_handler_v1;\n" +
-                       (mutants ? "int64_t coax_nm_mutant;\nuint64_t coax_nm_ticks, coax_nm_limit = UINT64_MAX;\n" : "") + values + "\n" + inits + shows + table;
+                       (mutants ? "int64_t coax_nm_mutant;\nuint64_t coax_nm_ticks, coax_nm_limit = UINT64_MAX;\n" : "") + values + "\n" + inits + shows + invs + table;
   shared_body += "\n/* The driver. */\n"
        "static _Thread_local uint64_t coax_nc_case;\n"
        "static void coax_nc_trap(const char *what, int64_t what_count, const char *path, int64_t path_count, int64_t line) {\n"
@@ -16320,7 +16488,10 @@ StackCPlan emit_c_for_stack(const File *file, const EmitOptions &in_opts, const 
   std::vector<Type> all;
   collect_types(file, &all);
   std::string hosted = (opts.library && !opts.bpf) ? state_defaults(file, em) : std::string();
-  const std::string init_uses = functions + hosted;
+  const std::string inv_uses = functions + hosted;
+  std::string inv_protos;
+  std::string invs = invariant_functions(file, em, &inv_protos, &all, &inv_uses);
+  const std::string init_uses = invs + inv_uses;
   std::string inits = init_functions(file, em, nullptr, &all, &init_uses, opts.library && !opts.bpf);
   const std::string uses = inits + init_uses;
   std::string shows = opts.freestanding ? std::string() : show_functions(file, em, &uses, nullptr, &all);
@@ -16364,9 +16535,10 @@ StackCPlan emit_c_for_stack(const File *file, const EmitOptions &in_opts, const 
       s += "static const " + c_type(e->type) + " coax_k" + std::to_string(i) + " = " + em.init_list(*e->ct) + ";\n";
     }
   }
-  s += "\n" + inits + shows + "\n";
+  s += "\n" + inits + shows + inv_protos + "\n";
   runtime_helpers += inits;
   runtime_helpers += shows;
+  runtime_helpers += invs;
   runtime_helpers += hosted;
 
   for (const ProcDecl *p : file->procs) if (emitted(p)) {
@@ -16374,6 +16546,7 @@ StackCPlan emit_c_for_stack(const File *file, const EmitOptions &in_opts, const 
     if (p->foreign && !opts.bpf && p->contracts.count > 0) s += em.foreign_contract_prototype(p) + ";\n";
     if (em.needs_decreases_helper(p)) s += em.decreases_check_prototype(p) + ";\n";
   }
+  s += invs;
   s += functions;
   s += hosted;
   if (!keep_syms.empty()) {

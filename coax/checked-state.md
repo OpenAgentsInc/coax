@@ -234,6 +234,68 @@ procedure `committed` when it returns normally without trapping and, for
 error-constructor or abort helpers that intentionally never commit opt out
 explicitly with `#refusal_only`.
 
+### Zero-cost `struct #invariant(...)` data contracts (`E0930`–`E0931`)
+
+```coax
+CreditAccount :: struct {
+  balance_cents: s64;
+  reserved_cents: s64;
+  active: bool = true;
+
+  #invariant(self.balance_cents >= 0 && self.reserved_cents >= 0);
+  #invariant(self.reserved_cents <= self.balance_cents);
+}
+```
+
+Repeatable `#invariant(expr)` clauses inside ordinary and generic (`struct($T, $N)`)
+definitions bind read-only `self` of the enclosing struct type without adding
+any runtime bytes or altering `size_of(T)`, alignment, C struct layout, or
+reflection field tables:
+
+- **Purity and admission (`E0930`):** Each clause must have type `bool`, stay
+  within `#effects(computes, reads, traps)`, avoid shadowing an existing `self`
+  declaration in scope, and cannot use `result`, `old(...)`, `try`, `#run`, or
+  uninitialized `= ---` variable declarations of invariant-bearing types.
+- **Compile-time and boundary checking (`E0931` / `E0406`):** Default struct
+  definitions, default local initializations (`x: T;`), and compile-time
+  constants / `#run` values that violate `#invariant` fail compilation with
+  `E0931`. At runtime and in `#test` / `#forall` checks (both evaluator and
+  native check binaries, debug and `--release`), invariants run on explicit
+  `T.{ ... }` struct literals, `#export_c` boundary inputs, and normal procedure
+  exit (after `defer` and `#transaction` rollback, alongside `#ensures`) for
+  returned values (`T`, `Result(T, E)`, `T?`, unions, fixed arrays) and mutated
+  `[]T` slice elements — permitting temporary multi-field updates inside a
+  procedure or `#transaction` block as long as invariants hold at observable
+  boundaries.
+- **Cutoff cache and mutation:** Every `struct #invariant` clause is hashed into
+  `StructDecl`'s `interface_hash`, `body_hash`, and dependent check closures in
+  `cache_cutoff.cpp`, and remains unmutated during `coax mutate` so body mutants
+  that break a data invariant are killed automatically.
+
+### Verified stateful endpoints (`coax/lib/state/endpoint_ledger.coax`)
+
+`#load "coax/lib/state/endpoint_ledger.coax"` combines `#authority;`, `@id`
+nominal identifiers (`AccountId`, `CapToken`), repeatable `struct #invariant(...)`
+clauses on `CreditAccount` and `LedgerSummary`, plain transaction-safe
+`EndpointErr` refusals, `#transaction` rollback, and `#requires` / `#ensures` /
+`old(...)` conservation contracts on a multi-step authenticated credit-hold and
+settlement ledger (`183/183` mutants killed, `0` survived):
+
+- `endpoint_admit_request` validates account liveness, domain-separated
+  capability hashes (`endpoint_cap_hash`), strictly monotonic `nonce > last_nonce`,
+  and per-window `rate_used < rate_limit`, advancing `last_nonce` and `rate_used`
+  first inside the caller's `#transaction`.
+- `endpoint_reserve`, `endpoint_release_hold`, and `endpoint_settle_transfer`
+  perform downstream amount, hold, recipient-liveness, and ceiling checks after
+  mutating sender admission/balance fields; any mid-flight `EndpointErr` aborts
+  the `#transaction` and `#ensures` proves field-for-field `old(...)` restoration
+  alongside `total_balance_cents == old(total_balance_cents)` conservation on `ok`.
+- `CreditAccount` and `LedgerSummary` enforce repeatable zero-sizeof
+  `struct #invariant(...)` clauses (`0 <= reserved_cents <= balance_cents <= MAX_ACCOUNT_CENTS`,
+  `rate_used <= rate_limit`, `0 <= total_reserved_cents <= total_balance_cents <= MAX_LEDGER_CENTS`,
+  and `committed_ops <= MAX_COMMITTED_OPS`), leaving `ledger_valid` focused purely
+  on cross-record sum conservation.
+
 ## Verification
 
 The component mutations, native/evaluator regressions, production-surface

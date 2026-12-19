@@ -178,6 +178,9 @@ bool emit_spirv(const File *file, const std::string &kernel, const std::string &
     t.words.push_back((uint32_t)ps.size());
     t.words.insert(t.words.end(), ps.begin(), ps.end());
   }
+  for (const StructDecl *d : file->structs) {
+    if (d->invariants.count > 0) t.refuse(d->invariants[0].loc, "a struct #invariant");
+  }
   for (const ProcDecl *p : file->procs) {
     t.words.push_back(SpirvTree::type_code(p->ret));
     t.words.push_back((uint32_t)p->params.count);

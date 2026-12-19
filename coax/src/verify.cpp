@@ -526,6 +526,30 @@ struct Mutator {
   void at(const Expr *e) { mutants.back().site_expr = e; mutants.back().site = 1; }
   void at(const Stmt *s, uint8_t kind) { mutants.back().site_stmt = s; mutants.back().site = kind; }
 
+  std::set<Type> reached_types;
+  void type_calls(Type t) {
+    if (!t || !reached_types.insert(t).second) return;
+    if (t->physical) { type_calls(t->physical); return; }
+    if (t->kind == TypeKind::array || t->kind == TypeKind::view || t->kind == TypeKind::optional) {
+      type_calls(t->elem);
+      return;
+    }
+    if (t->kind == TypeKind::result) {
+      type_calls(t->elem);
+      type_calls(t->sum_error);
+      return;
+    }
+    if (t->kind == TypeKind::union_ && t->union_decl) {
+      for (const UnionVariant &v : t->union_decl->variants)
+        if (v.type && v.type != &T_VOID) type_calls(v.type);
+      return;
+    }
+    if (t->kind == TypeKind::struct_ && t->struct_decl) {
+      for (const Field &f : t->struct_decl->fields) type_calls(f.type);
+      for (const ContractClause &c : t->struct_decl->invariants) calls(c.expr);
+    }
+  }
+
   void reach(const ProcDecl *p) {
     if (!p) return;
     if (p->foreign) {
@@ -535,6 +559,8 @@ struct Mutator {
     for (const ProcDecl *q : reached)
       if (q == p) return;
     reached.push_back(p);
+    type_calls(p->ret);
+    for (const Param &prm : p->params) type_calls(prm.type);
     if (p->ref_of && p->ref_of->target) reach(p->ref_of->target);
     for (const ContractClause &c : p->contracts) calls(c.expr);
     for (const Expr *dec : p->decreases) calls(dec);
@@ -553,6 +579,7 @@ struct Mutator {
 
   void calls(const Expr *e) {
     if (!e) return;
+    type_calls(e->type);
     if (e->kind == ExprKind::call) reach(e->proc);
     calls(e->lhs);
     calls(e->rhs);
@@ -730,6 +757,9 @@ static bool mutation_allocates_string(const Stmt *s) {
   return mutation_allocates_string(s->then_) || mutation_allocates_string(s->else_);
 }
 static bool mutation_allocates_string(const File *file) {
+  for (const StructDecl *sd : file->structs) {
+    for (const ContractClause &c : sd->invariants) if (mutation_allocates_string(c.expr)) return true;
+  }
   for (const ProcDecl *p : file->procs) {
     for (const ContractClause &c : p->contracts) if (mutation_allocates_string(c.expr)) return true;
     for (const Expr *dec : p->decreases) if (mutation_allocates_string(dec)) return true;

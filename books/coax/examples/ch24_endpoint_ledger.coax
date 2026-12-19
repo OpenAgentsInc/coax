@@ -1,0 +1,69 @@
+// Worked stateful endpoint boundary: @id capabilities, #transaction rollback,
+// and #requires / #ensures conservation contracts.
+#load "../../../coax/lib/state/endpoint_ledger.coax";
+#import "Basic";
+
+#test "book endpoint example conserves balances across reserve, rollback, and settlement" {
+  accounts: [2] CreditAccount;
+  summary: [1] LedgerSummary;
+  alice := AccountId.{value = 0};
+  bob   := AccountId.{value = 1};
+  t_alice := CapToken.{value = 0x5150_cafe_0001};
+  t_bob   := CapToken.{value = 0x5150_cafe_0002};
+
+  #assert is_ok(endpoint_init_account(accounts[..], summary[..], alice, t_alice, 4));
+  #assert is_ok(endpoint_init_account(accounts[..], summary[..], bob, t_bob, 4));
+  #assert (endpoint_deposit(accounts[..], summary[..], alice, 2500) or_else -1) == 2500;
+  #assert (endpoint_deposit(accounts[..], summary[..], bob, 1000) or_else -1) == 1000;
+
+  #assert (endpoint_reserve(accounts[..], summary[..], HoldReq.{account = alice, token = t_alice, nonce = 1, amount_cents = 900}) or_else -1) == 1600;
+  #assert is_ok(endpoint_set_active(accounts[..], summary[..], bob, false));
+  aborted := endpoint_settle_transfer(accounts[..], summary[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 2, amount_cents = 600});
+  #assert is_err(aborted) && accounts[0].last_nonce == 1 && accounts[0].rate_used == 1 && accounts[0].reserved_cents == 900;
+
+  #assert is_ok(endpoint_set_active(accounts[..], summary[..], bob, true));
+  #assert (endpoint_settle_transfer(accounts[..], summary[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 2, amount_cents = 600}) or_else 0) == 4;
+  #assert (endpoint_release_hold(accounts[..], summary[..], HoldReq.{account = alice, token = t_alice, nonce = 3, amount_cents = 300}) or_else -1) == 1900;
+  #assert summary[0].total_balance_cents == 3500 && summary[0].total_reserved_cents == 0;
+}
+
+// book:begin endpoint_ledger
+main :: () {
+  accounts: [2] CreditAccount;
+  summary: [1] LedgerSummary;
+  alice := AccountId.{value = 0};
+  bob   := AccountId.{value = 1};
+  t_alice := CapToken.{value = 0x5150_cafe_0001};
+  t_bob   := CapToken.{value = 0x5150_cafe_0002};
+
+  #assert is_ok(endpoint_init_account(accounts[..], summary[..], alice, t_alice, 4));
+  #assert is_ok(endpoint_init_account(accounts[..], summary[..], bob, t_bob, 4));
+  #assert is_ok(endpoint_deposit(accounts[..], summary[..], alice, 2500));
+  #assert is_ok(endpoint_deposit(accounts[..], summary[..], bob, 1000));
+
+  // 1. Authenticated reserve holds 900 cents; replay of nonce 1 and over-hold refuse cleanly.
+  avail := endpoint_reserve(accounts[..], summary[..], HoldReq.{account = alice, token = t_alice, nonce = 1, amount_cents = 900}) or_else -1;
+  replay_refused := is_err(endpoint_reserve(accounts[..], summary[..], HoldReq.{account = alice, token = t_alice, nonce = 1, amount_cents = 100}));
+  over_hold_refused := is_err(endpoint_reserve(accounts[..], summary[..], HoldReq.{account = alice, token = t_alice, nonce = 2, amount_cents = 1700}));
+  print("reserve: available % cents; replay and over-hold refused: % (nonce %, rate %)\n",
+        avail, replay_refused && over_hold_refused, accounts[0].last_nonce, accounts[0].rate_used);
+
+  // 2. Freeze recipient mid-flight: sender debit, nonce, and rate counter roll back atomically.
+  #assert is_ok(endpoint_set_active(accounts[..], summary[..], bob, false));
+  aborted := endpoint_settle_transfer(accounts[..], summary[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 2, amount_cents = 600});
+  rolled_back := is_err(aborted) &&
+                 accounts[0].balance_cents == 2500 &&
+                 accounts[0].reserved_cents == 900 &&
+                 accounts[0].last_nonce == 1 &&
+                 accounts[0].rate_used == 1;
+  print("frozen-recipient settlement rolled back: %\n", rolled_back);
+
+  // 3. Re-enable recipient, settle 600 cents from hold, and release remaining 300-cent hold.
+  #assert is_ok(endpoint_set_active(accounts[..], summary[..], bob, true));
+  ops := endpoint_settle_transfer(accounts[..], summary[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 2, amount_cents = 600}) or_else 0;
+  final_avail := endpoint_release_hold(accounts[..], summary[..], HoldReq.{account = alice, token = t_alice, nonce = 3, amount_cents = 300}) or_else -1;
+  print("settled op %: alice % (avail %), bob %, total % reserved %\n",
+        ops, accounts[0].balance_cents, final_avail, accounts[1].balance_cents,
+        summary[0].total_balance_cents, summary[0].total_reserved_cents);
+}
+// book:end endpoint_ledger

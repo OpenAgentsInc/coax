@@ -96,6 +96,7 @@ CK_expr_inner :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
     st:=CK_lookup(c,CK_Tag.struct_,id);en:=CK_lookup(c,CK_Tag.enum_,id);
     if st!=0 || en!=0 || CK_lookup(c,CK_Tag.union_,id)!=0 {fix:=CK_join3(c,"name a member: ",e.name,".member");if st!=0 {fix=CK_join3(c,"make one: ",e.name,".{}");}CK_error(c,e.loc,"E0354",CK_join3(c,"'",e.name,"' is a type, not a value"),fix);return CK_NONE;}
     if c.state[0].contract_mode==1 && e.name=="result" {CK_error(c,e.loc,"E0945","'result' is only bound in #ensures, not #requires","move this postcondition to #ensures(...)");return CK_NONE;}
+    if c.state[0].contract_mode==3 && e.name=="result" {CK_error(c,e.loc,"E0930","'result' is not bound inside struct #invariant; inspect fields via 'self'","");return CK_NONE;}
     CK_error(c,e.loc,"E0306",CK_join3(c,"'",e.name,"' is not declared"),"");return CK_NONE;
   }
   if e.kind==CK_Tag.expr_unary {
@@ -562,6 +563,9 @@ CK_mismatch :: (c:CK_Context,proc:int,a:int,formal:int,t:int,i:int) #effects(all
 }
 CK_old :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
   e:=c.nodes[id];
+  if c.state[0].contract_mode==3 {
+    CK_error(c,e.loc,"E0930","old(expr) is not valid inside struct #invariant; inspect fields via 'self'","");return CK_NONE;
+  }
   if c.state[0].contract_mode!=2 || c.state[0].old_depth!=0 || CK_list_count(c,e.head)!=1 {
     CK_error(c,e.loc,"E0945","old(expr) is valid only directly inside #ensures(...)","");return CK_NONE;
   }
@@ -597,6 +601,18 @@ CK_result_query :: (c:CK_Context,id:int)->int #effects(all) {
   #assert CK_value(c,9,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
   state[0].contract_mode=1;state[0].error_count=0;
   #assert CK_value(c,9,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
+  state[0].contract_mode=3;state[0].error_count=0;
+  #assert CK_value(c,9,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0930";
+  state[0].error_count=0;
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_ident,name="missing"};
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0306";
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=5,tail=5};state[0].error_count=0;
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0930";
+  state[0].contract_mode=4;state[0].error_count=0;
+  #assert CK_value(c,9,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0306";
+  state[0].error_count=0;
+  #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
+  state[0].contract_mode=1;state[0].error_count=0;
   nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="old",head=5,tail=5};state[0].error_count=0;
   #assert CK_value(c,10,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0945";
   state[0].contract_mode=0;state[0].error_count=0;

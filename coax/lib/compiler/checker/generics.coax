@@ -341,8 +341,10 @@ CK_struct_intern :: (c:CK_Context,inst:int,loc:CK_Loc,by_value:CK_Access)->int #
   key:=CK_struct_key(c,inst);found:=c.state[0].instances;while found!=CK_NONE && !(c.nodes[found].origin==o && c.nodes[found].key==key) {found=c.nodes[found].chain;}
   if found!=CK_NONE {c.nodes[inst].kind=CK_Tag.invalid;if by_value==CK_Access.value {CK_layout(c,found);}return c.nodes[found].type;}
   if !CK_chain(c,inst,loc) {return CK_NONE;}
+  c.nodes[inst].loc2=loc;
   c.nodes[inst].generic=generic;c.nodes[inst].key=key;
   c.nodes[inst].head=CK_clone_list(c,c.nodes[o].head);
+  c.nodes[inst].contract_head=CK_clone_list(c,c.nodes[o].contract_head);
   ty:=CK_new_type(c,CK_Type.{kind=CK_Kind.struct_,name=CK_struct_name(c,inst,o),decl=inst,scope=c.types[c.nodes[o].type].scope});c.nodes[inst].type=ty;
   CK_layout(c,inst);if !generic {CK_defaults(c,inst);}return ty;
 }
@@ -415,7 +417,11 @@ CK_expand :: (c:CK_Context,inst:int) #effects(all) {
 }
 CK_instantiate :: (c:CK_Context) #effects(all) {
   inst:=c.state[0].instances;
-  while inst!=CK_NONE && c.state[0].error_count==0 && !c.state[0].fatal {if c.nodes[inst].kind==CK_Tag.proc && c.nodes[inst].origin!=inst {CK_expand(c,inst);if c.state[0].error_count!=0 {CK_trace(c,inst);}}inst=c.nodes[inst].chain;}
+  while inst!=CK_NONE && c.state[0].error_count==0 && !c.state[0].fatal {
+    if c.nodes[inst].kind==CK_Tag.proc && c.nodes[inst].origin!=inst {CK_expand(c,inst);if c.state[0].error_count!=0 {CK_trace(c,inst);}}
+    else if c.nodes[inst].kind==CK_Tag.struct_ && !c.nodes[inst].generic {CK_struct_invariants(c,inst);if c.state[0].error_count!=0 {CK_trace(c,inst);}}
+    inst=c.nodes[inst].chain;
+  }
 }
 #test "placeholder lengths name and size their arrays, and only negative lengths are bound" {
  nodes:[8]CK_Node;types:[24]CK_Type;locals:[2]CK_Local;errors:[2]CK_Error;bytes:[512]u8;state:=[1]CK_State.[CK_State.{type_count=18}];
@@ -613,4 +619,55 @@ CK_call_bound :: (c:CK_Context,id:int,proc:int)->int #effects(all) {
   c.types[25]=CK_Type.{kind=CK_Kind.param,name="$T",decl=11,need=1};
   CK_satisfies(c,12,"$T",16,CK_Loc.{line=12,column=5});
   #assert state[0].error_count==1 && errors[0].code=="E0806" && errors[0].fix=="move-only @linear types cannot be instantiated for a copyable parameter";
+}
+#test "generic struct instances clone #invariant clauses, check concrete specializations, and report instantiation traces" {
+  nodes:[64]CK_Node;types:[32]CK_Type;locals:[8]CK_Local;errors:[8]CK_Error;bytes:[2048]u8;names:[128]int;state:[1]CK_State;
+  // Template Box($T) { x: $T; #invariant(cast($T) self.x == self.x); }
+  c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],names=names[..],state=state[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  nodes[1]=CK_Node.{kind=CK_Tag.file,head=2};
+  nodes[2]=CK_Node.{kind=CK_Tag.struct_,name="Box",d=3,head=4,contract_head=6,loc=CK_Loc.{line=2}};
+  nodes[3]=CK_Node.{kind=CK_Tag.type_param,name="T"};
+  nodes[4]=CK_Node.{kind=CK_Tag.field,name="x",a=5};
+  nodes[5]=CK_Node.{kind=CK_Tag.type_param,name="T"};
+  nodes[6]=CK_Node.{kind=CK_Tag.contract_clause,a=7};
+  nodes[7]=CK_Node.{kind=CK_Tag.expr_binary,op=44,a=8,b=10};
+  nodes[8]=CK_Node.{kind=CK_Tag.expr_cast,d=17,a=18};
+  nodes[17]=CK_Node.{kind=CK_Tag.type_param,name="T"};
+  nodes[18]=CK_Node.{kind=CK_Tag.expr_field,name="x",a=9};
+  nodes[9]=CK_Node.{kind=CK_Tag.expr_ident,name="self"};
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_field,name="x",a=11};
+  nodes[11]=CK_Node.{kind=CK_Tag.expr_ident,name="self"};
+  nodes[2].type=CK_new_type(c,CK_Type.{kind=CK_Kind.struct_,name="Box",decl=2});
+  state[0]=CK_State.{used=20,type_count=17};
+  nodes[2].type=16;types[16]=CK_Type.{kind=CK_Kind.struct_,name="Box",decl=2};
+  CK_template(c,2);CK_layout(c,2);
+  ignored:=CK_index_names(c,20);
+
+  // Valid specialization Box(int) checks cleanly in CK_instantiate
+  nodes[12]=CK_Node.{kind=CK_Tag.type_named,name="Box",head=13,loc=CK_Loc.{line=9,column=4}};
+  nodes[13]=CK_Node.{kind=CK_Tag.type_named,name="int"};
+  ty_int:=CK_struct_type(c,12,2,CK_Access.value);
+  inst_int:=c.types[ty_int].decl;
+  #assert inst_int!=0 && nodes[inst_int].contract_head!=0 && nodes[inst_int].contract_head!=6 && nodes[inst_int].loc2.line==9;
+  // Also place a generic struct instance and a self-origin proc in chain with non-bool contract_head to exercise both halves of `kind==struct_ && !generic`
+  nodes[19]=CK_Node.{kind=CK_Tag.contract_clause,a=20};
+  nodes[20]=CK_Node.{kind=CK_Tag.expr_int,value=5};
+  gen_inst:=CK_struct_node(c,2);nodes[gen_inst].generic=true;nodes[gen_inst].contract_head=19;
+  #assert CK_chain(c,gen_inst,CK_Loc.{line=10});
+  self_proc:=state[0].used+1;state[0].used=self_proc;nodes[self_proc]=CK_Node.{kind=CK_Tag.proc,name="wide",origin=self_proc,contract_head=19};
+  #assert CK_chain(c,self_proc,CK_Loc.{line=11});
+  CK_instantiate(c);
+  #assert state[0].error_count==0 && state[0].generic==0 && nodes[nodes[nodes[inst_int].contract_head].a].type==2;
+
+  // Specialization Box(Plain) where Plain is a struct (not equatable -> E0351 in invariant -> E0807 trace at line 15!)
+  nodes[14]=CK_Node.{kind=CK_Tag.struct_,name="Plain",type=22};
+  c.types[22]=CK_Type.{kind=CK_Kind.struct_,name="Plain",decl=14,size=1,alignment=1};
+  if state[0].type_count<23 {state[0].type_count=23;}
+  bad_inst:=CK_struct_node(c,2);
+  ignored_t:=CK_new_type(c,CK_Type.{kind=CK_Kind.param,name="$T",decl=bad_inst,elem=22});
+  ty_bad:=CK_struct_intern(c,bad_inst,CK_Loc.{line=15,column=7},CK_Access.value);
+  #assert ty_bad!=0;
+  CK_instantiate(c);
+  #assert state[0].error_count==2 && errors[1].code=="E0807" && errors[1].loc.line==15 && errors[1].loc.column==7;
 }

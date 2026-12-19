@@ -1,0 +1,3 @@
+reserve: available 1600 cents; replay and over-hold refused: true (nonce 1, rate 1)
+frozen-recipient settlement rolled back: true
+settled op 4: alice 1900 (avail 1900), bob 1600, total 3500 reserved 0

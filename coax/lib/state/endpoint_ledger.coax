@@ -1,0 +1,918 @@
+// Verified stateful authenticated API/custody endpoint and credit-reservation ledger.
+//
+// Models multi-step request admission, capability-bound authentication, strictly
+// monotonic replay nonces, per-window rate limiting, credit holds, hold releases,
+// and two-account reserve-to-balance settlements inside recoverable `#transaction`
+// blocks paired with `#requires` / `#ensures` / `old(...)` contracts.
+//
+// Composes repeatable zero-sizeof `struct #invariant(...)` clauses on
+// `CreditAccount` and `LedgerSummary` with `#requires` / `#ensures` / `old(...)`
+// conservation laws and `#transaction` rollback: zero-initialized values
+// (`acct: CreditAccount;`, `sum: LedgerSummary;`) satisfy every invariant at rest.
+#authority;
+
+MAX_ACCOUNT_CENTS  :: 10_000_000_00; // $10,000,000.00 per account in cents
+MAX_LEDGER_CENTS   :: 25_000_000_00; // $25,000_000.00 across ledger in cents
+MAX_COMMITTED_OPS  :: 1_000_000_000;
+MAX_LEDGER_ACCOUNTS :: 64;
+
+AccountId :: struct @id { value: u32; }
+CapToken  :: struct @id { value: u64; }
+
+CreditAccount :: struct {
+  balance_cents: s64;
+  reserved_cents: s64;
+  last_nonce: u64;
+  rate_used: u32;
+  rate_limit: u32 = 8;
+  active: bool = true;
+  cap_hash: u64;
+
+  #invariant(self.balance_cents >= 0 && self.balance_cents <= MAX_ACCOUNT_CENTS);
+  #invariant(self.reserved_cents >= 0 && self.reserved_cents <= self.balance_cents);
+  #invariant(self.rate_used <= self.rate_limit);
+}
+
+LedgerSummary :: struct {
+  total_balance_cents: s64;
+  total_reserved_cents: s64;
+  committed_ops: u64;
+
+  #invariant(self.total_balance_cents >= 0 && self.total_balance_cents <= MAX_LEDGER_CENTS);
+  #invariant(self.total_reserved_cents >= 0 && self.total_reserved_cents <= self.total_balance_cents);
+  #invariant(self.committed_ops <= MAX_COMMITTED_OPS);
+}
+
+// Plain enum error payload (owns no views, strings, nominal IDs, or handles) so
+// every variant can abort and roll back `#transaction` scopes cleanly.
+EndpointErr :: enum u8 {
+  BadAccount;
+  Inactive;
+  Unauthorized;
+  ReplayNonce;
+  RateLimited;
+  InvalidAmount;
+  InsufficientAvailable;
+  InsufficientReserved;
+  Overflow;
+  SelfTransfer;
+}
+
+HoldReq :: struct {
+  account: AccountId;
+  token: CapToken;
+  nonce: u64;
+  amount_cents: s64;
+}
+
+TransferReq :: struct {
+  src: AccountId;
+  dst: AccountId;
+  token: CapToken;
+  nonce: u64;
+  amount_cents: s64;
+}
+
+endpoint_cap_hash :: (account: AccountId, token: CapToken) -> u64 #effects(traps) {
+  return token.value ^ ((cast(u64) account.value << 32) | 0x4f41_4341);
+}
+
+ledger_valid :: (accounts: [] const CreditAccount, summary: [] const LedgerSummary) -> bool #effects(reads, traps) {
+  if summary.count != 1 || accounts.count > MAX_LEDGER_ACCOUNTS {
+    return false;
+  }
+  bal_sum: s64 = 0;
+  res_sum: s64 = 0;
+  for i: 0..<accounts.count {
+    bal_sum += accounts[i].balance_cents;
+    res_sum += accounts[i].reserved_cents;
+  }
+  return bal_sum == summary[0].total_balance_cents &&
+         res_sum == summary[0].total_reserved_cents;
+}
+
+account_at :: (accounts: [] const CreditAccount, id: AccountId) -> CreditAccount #effects(reads, traps) {
+  idx := cast(int) id.value;
+  if idx >= accounts.count { return CreditAccount.{}; }
+  return accounts[idx];
+}
+
+endpoint_init_account :: (
+  accounts: [] CreditAccount,
+  summary: [] const LedgerSummary,
+  account: AccountId,
+  token: CapToken,
+  rate_limit: u32
+) -> Result(void, EndpointErr)
+  #effects(reads, writes, traps)
+  #requires(ledger_valid(accounts, summary))
+  #ensures(ledger_valid(accounts, summary))
+  #ensures(is_ok(result) || (
+    account_at(accounts, account).balance_cents == old(account_at(accounts, account)).balance_cents &&
+    account_at(accounts, account).reserved_cents == old(account_at(accounts, account)).reserved_cents &&
+    account_at(accounts, account).last_nonce == old(account_at(accounts, account)).last_nonce &&
+    account_at(accounts, account).rate_used == old(account_at(accounts, account)).rate_used &&
+    account_at(accounts, account).rate_limit == old(account_at(accounts, account)).rate_limit &&
+    account_at(accounts, account).active == old(account_at(accounts, account)).active &&
+    account_at(accounts, account).cap_hash == old(account_at(accounts, account)).cap_hash
+  ))
+  #ensures(is_err(result) || (
+    accounts[cast(int) account.value].balance_cents == old(account_at(accounts, account)).balance_cents &&
+    accounts[cast(int) account.value].reserved_cents == old(account_at(accounts, account)).reserved_cents &&
+    accounts[cast(int) account.value].last_nonce == old(account_at(accounts, account)).last_nonce &&
+    accounts[cast(int) account.value].cap_hash == endpoint_cap_hash(account, token) &&
+    accounts[cast(int) account.value].rate_limit == rate_limit &&
+    accounts[cast(int) account.value].rate_used == 0 &&
+    accounts[cast(int) account.value].active
+  ))
+{
+  idx := cast(int) account.value;
+  if idx >= accounts.count {
+    return Result(void, EndpointErr).{err = EndpointErr.BadAccount};
+  }
+  if token.value == 0 {
+    return Result(void, EndpointErr).{err = EndpointErr.Unauthorized};
+  }
+  if rate_limit == 0 {
+    return Result(void, EndpointErr).{err = EndpointErr.RateLimited};
+  }
+  accounts[idx].cap_hash = endpoint_cap_hash(account, token);
+  accounts[idx].rate_limit = rate_limit;
+  accounts[idx].rate_used = 0;
+  accounts[idx].active = true;
+  return Result(void, EndpointErr).{ok};
+}
+
+endpoint_set_active :: (
+  accounts: [] CreditAccount,
+  summary: [] const LedgerSummary,
+  account: AccountId,
+  active: bool
+) -> Result(void, EndpointErr)
+  #effects(reads, writes, traps)
+  #requires(ledger_valid(accounts, summary))
+  #ensures(ledger_valid(accounts, summary))
+  #ensures(is_ok(result) || (
+    account_at(accounts, account).active == old(account_at(accounts, account)).active &&
+    account_at(accounts, account).balance_cents == old(account_at(accounts, account)).balance_cents &&
+    account_at(accounts, account).reserved_cents == old(account_at(accounts, account)).reserved_cents
+  ))
+  #ensures(is_err(result) || (
+    accounts[cast(int) account.value].active == active &&
+    accounts[cast(int) account.value].balance_cents == old(account_at(accounts, account)).balance_cents &&
+    accounts[cast(int) account.value].reserved_cents == old(account_at(accounts, account)).reserved_cents &&
+    accounts[cast(int) account.value].last_nonce == old(account_at(accounts, account)).last_nonce &&
+    accounts[cast(int) account.value].rate_used == old(account_at(accounts, account)).rate_used &&
+    accounts[cast(int) account.value].rate_limit == old(account_at(accounts, account)).rate_limit &&
+    accounts[cast(int) account.value].cap_hash == old(account_at(accounts, account)).cap_hash
+  ))
+{
+  idx := cast(int) account.value;
+  if idx >= accounts.count {
+    return Result(void, EndpointErr).{err = EndpointErr.BadAccount};
+  }
+  accounts[idx].active = active;
+  return Result(void, EndpointErr).{ok};
+}
+
+endpoint_reset_rate_window :: (
+  accounts: [] CreditAccount,
+  summary: [] const LedgerSummary,
+  account: AccountId
+) -> Result(void, EndpointErr)
+  #effects(reads, writes, traps)
+  #requires(ledger_valid(accounts, summary))
+  #ensures(ledger_valid(accounts, summary))
+  #ensures(is_ok(result) || (
+    account_at(accounts, account).rate_used == old(account_at(accounts, account)).rate_used &&
+    account_at(accounts, account).balance_cents == old(account_at(accounts, account)).balance_cents
+  ))
+  #ensures(is_err(result) || (
+    accounts[cast(int) account.value].rate_used == 0 &&
+    accounts[cast(int) account.value].balance_cents == old(account_at(accounts, account)).balance_cents &&
+    accounts[cast(int) account.value].reserved_cents == old(account_at(accounts, account)).reserved_cents &&
+    accounts[cast(int) account.value].last_nonce == old(account_at(accounts, account)).last_nonce &&
+    accounts[cast(int) account.value].rate_limit == old(account_at(accounts, account)).rate_limit &&
+    accounts[cast(int) account.value].active == old(account_at(accounts, account)).active &&
+    accounts[cast(int) account.value].cap_hash == old(account_at(accounts, account)).cap_hash
+  ))
+{
+  idx := cast(int) account.value;
+  if idx >= accounts.count {
+    return Result(void, EndpointErr).{err = EndpointErr.BadAccount};
+  }
+  accounts[idx].rate_used = 0;
+  return Result(void, EndpointErr).{ok};
+}
+
+endpoint_deposit :: (
+  accounts: [] CreditAccount,
+  summary: [] LedgerSummary,
+  account: AccountId,
+  amount_cents: s64
+) -> Result(s64, EndpointErr)
+  #effects(reads, writes, traps)
+  #requires(ledger_valid(accounts, summary))
+  #ensures(ledger_valid(accounts, summary))
+  #ensures(is_ok(result) || (
+    account_at(accounts, account).balance_cents == old(account_at(accounts, account)).balance_cents &&
+    account_at(accounts, account).reserved_cents == old(account_at(accounts, account)).reserved_cents &&
+    account_at(accounts, account).last_nonce == old(account_at(accounts, account)).last_nonce &&
+    account_at(accounts, account).rate_used == old(account_at(accounts, account)).rate_used &&
+    account_at(accounts, account).rate_limit == old(account_at(accounts, account)).rate_limit &&
+    account_at(accounts, account).active == old(account_at(accounts, account)).active &&
+    account_at(accounts, account).cap_hash == old(account_at(accounts, account)).cap_hash &&
+    summary[0].total_balance_cents == old(summary[0].total_balance_cents) &&
+    summary[0].total_reserved_cents == old(summary[0].total_reserved_cents) &&
+    summary[0].committed_ops == old(summary[0].committed_ops)
+  ))
+  #ensures(is_err(result) || (
+    accounts[cast(int) account.value].balance_cents == old(account_at(accounts, account)).balance_cents + amount_cents &&
+    accounts[cast(int) account.value].reserved_cents == old(account_at(accounts, account)).reserved_cents &&
+    accounts[cast(int) account.value].last_nonce == old(account_at(accounts, account)).last_nonce &&
+    accounts[cast(int) account.value].rate_used == old(account_at(accounts, account)).rate_used &&
+    summary[0].total_balance_cents == old(summary[0].total_balance_cents) + amount_cents &&
+    summary[0].total_reserved_cents == old(summary[0].total_reserved_cents) &&
+    summary[0].committed_ops == old(summary[0].committed_ops) + 1 &&
+    (result or_else -1) == accounts[cast(int) account.value].balance_cents
+  ))
+{
+  idx := cast(int) account.value;
+  if idx >= accounts.count {
+    return Result(s64, EndpointErr).{err = EndpointErr.BadAccount};
+  }
+  #transaction {
+    if !accounts[idx].active {
+      return Result(s64, EndpointErr).{err = EndpointErr.Inactive};
+    }
+    if amount_cents <= 0 {
+      return Result(s64, EndpointErr).{err = EndpointErr.InvalidAmount};
+    }
+    if amount_cents > MAX_ACCOUNT_CENTS - accounts[idx].balance_cents ||
+       amount_cents > MAX_LEDGER_CENTS - summary[0].total_balance_cents ||
+       summary[0].committed_ops >= MAX_COMMITTED_OPS {
+      return Result(s64, EndpointErr).{err = EndpointErr.Overflow};
+    }
+    accounts[idx].balance_cents += amount_cents;
+    summary[0].total_balance_cents += amount_cents;
+    summary[0].committed_ops += 1;
+  }
+  return Result(s64, EndpointErr).{ok = accounts[idx].balance_cents};
+}
+
+endpoint_admit_request :: (
+  acct: [] CreditAccount,
+  account: AccountId,
+  token: CapToken,
+  nonce: u64
+) -> Result(void, EndpointErr)
+  #effects(reads, writes, traps)
+  #requires(acct.count == 1)
+  #ensures(is_ok(result) || (
+    acct[0].balance_cents == old(acct[0]).balance_cents &&
+    acct[0].reserved_cents == old(acct[0]).reserved_cents &&
+    acct[0].last_nonce == old(acct[0]).last_nonce &&
+    acct[0].rate_used == old(acct[0]).rate_used &&
+    acct[0].rate_limit == old(acct[0]).rate_limit &&
+    acct[0].active == old(acct[0]).active &&
+    acct[0].cap_hash == old(acct[0]).cap_hash
+  ))
+  #ensures(is_err(result) || (
+    acct[0].last_nonce == nonce &&
+    acct[0].last_nonce > old(acct[0]).last_nonce &&
+    acct[0].rate_used == old(acct[0]).rate_used + 1 &&
+    acct[0].balance_cents == old(acct[0]).balance_cents &&
+    acct[0].reserved_cents == old(acct[0]).reserved_cents &&
+    acct[0].rate_limit == old(acct[0]).rate_limit &&
+    acct[0].active == old(acct[0]).active &&
+    acct[0].cap_hash == old(acct[0]).cap_hash
+  ))
+{
+  if !acct[0].active {
+    return Result(void, EndpointErr).{err = EndpointErr.Inactive};
+  }
+  if acct[0].cap_hash == 0 || token.value == 0 || endpoint_cap_hash(account, token) != acct[0].cap_hash {
+    return Result(void, EndpointErr).{err = EndpointErr.Unauthorized};
+  }
+  if nonce <= acct[0].last_nonce {
+    return Result(void, EndpointErr).{err = EndpointErr.ReplayNonce};
+  }
+  if acct[0].rate_used >= acct[0].rate_limit {
+    return Result(void, EndpointErr).{err = EndpointErr.RateLimited};
+  }
+  acct[0].last_nonce = nonce;
+  acct[0].rate_used += 1;
+  return Result(void, EndpointErr).{ok};
+}
+
+endpoint_reserve :: (
+  accounts: [] CreditAccount,
+  summary: [] LedgerSummary,
+  req: HoldReq
+) -> Result(s64, EndpointErr)
+  #effects(reads, writes, traps)
+  #requires(ledger_valid(accounts, summary))
+  #ensures(ledger_valid(accounts, summary))
+  #ensures(is_ok(result) || (
+    account_at(accounts, req.account).balance_cents == old(account_at(accounts, req.account)).balance_cents &&
+    account_at(accounts, req.account).reserved_cents == old(account_at(accounts, req.account)).reserved_cents &&
+    account_at(accounts, req.account).last_nonce == old(account_at(accounts, req.account)).last_nonce &&
+    account_at(accounts, req.account).rate_used == old(account_at(accounts, req.account)).rate_used &&
+    account_at(accounts, req.account).rate_limit == old(account_at(accounts, req.account)).rate_limit &&
+    account_at(accounts, req.account).active == old(account_at(accounts, req.account)).active &&
+    account_at(accounts, req.account).cap_hash == old(account_at(accounts, req.account)).cap_hash &&
+    summary[0].total_balance_cents == old(summary[0].total_balance_cents) &&
+    summary[0].total_reserved_cents == old(summary[0].total_reserved_cents) &&
+    summary[0].committed_ops == old(summary[0].committed_ops)
+  ))
+  #ensures(is_err(result) || (
+    accounts[cast(int) req.account.value].balance_cents == old(account_at(accounts, req.account)).balance_cents &&
+    accounts[cast(int) req.account.value].reserved_cents == old(account_at(accounts, req.account)).reserved_cents + req.amount_cents &&
+    accounts[cast(int) req.account.value].last_nonce == req.nonce &&
+    accounts[cast(int) req.account.value].last_nonce > old(account_at(accounts, req.account)).last_nonce &&
+    accounts[cast(int) req.account.value].rate_used == old(account_at(accounts, req.account)).rate_used + 1 &&
+    summary[0].total_balance_cents == old(summary[0].total_balance_cents) &&
+    summary[0].total_reserved_cents == old(summary[0].total_reserved_cents) + req.amount_cents &&
+    summary[0].committed_ops == old(summary[0].committed_ops) + 1 &&
+    (result or_else -1) == accounts[cast(int) req.account.value].balance_cents - accounts[cast(int) req.account.value].reserved_cents
+  ))
+{
+  idx := cast(int) req.account.value;
+  if idx >= accounts.count {
+    return Result(s64, EndpointErr).{err = EndpointErr.BadAccount};
+  }
+  #transaction {
+    // Mutate nonce and rate_used first so any downstream refusal tests rollback.
+    try endpoint_admit_request(accounts[idx ..< idx + 1], req.account, req.token, req.nonce);
+    if req.amount_cents <= 0 {
+      return Result(s64, EndpointErr).{err = EndpointErr.InvalidAmount};
+    }
+    available := accounts[idx].balance_cents - accounts[idx].reserved_cents;
+    if available < req.amount_cents {
+      return Result(s64, EndpointErr).{err = EndpointErr.InsufficientAvailable};
+    }
+    if summary[0].committed_ops >= MAX_COMMITTED_OPS {
+      return Result(s64, EndpointErr).{err = EndpointErr.Overflow};
+    }
+    accounts[idx].reserved_cents += req.amount_cents;
+    summary[0].total_reserved_cents += req.amount_cents;
+    summary[0].committed_ops += 1;
+  }
+  return Result(s64, EndpointErr).{ok = accounts[idx].balance_cents - accounts[idx].reserved_cents};
+}
+
+endpoint_release_hold :: (
+  accounts: [] CreditAccount,
+  summary: [] LedgerSummary,
+  req: HoldReq
+) -> Result(s64, EndpointErr)
+  #effects(reads, writes, traps)
+  #requires(ledger_valid(accounts, summary))
+  #ensures(ledger_valid(accounts, summary))
+  #ensures(is_ok(result) || (
+    account_at(accounts, req.account).balance_cents == old(account_at(accounts, req.account)).balance_cents &&
+    account_at(accounts, req.account).reserved_cents == old(account_at(accounts, req.account)).reserved_cents &&
+    account_at(accounts, req.account).last_nonce == old(account_at(accounts, req.account)).last_nonce &&
+    account_at(accounts, req.account).rate_used == old(account_at(accounts, req.account)).rate_used &&
+    account_at(accounts, req.account).rate_limit == old(account_at(accounts, req.account)).rate_limit &&
+    account_at(accounts, req.account).active == old(account_at(accounts, req.account)).active &&
+    account_at(accounts, req.account).cap_hash == old(account_at(accounts, req.account)).cap_hash &&
+    summary[0].total_balance_cents == old(summary[0].total_balance_cents) &&
+    summary[0].total_reserved_cents == old(summary[0].total_reserved_cents) &&
+    summary[0].committed_ops == old(summary[0].committed_ops)
+  ))
+  #ensures(is_err(result) || (
+    accounts[cast(int) req.account.value].balance_cents == old(account_at(accounts, req.account)).balance_cents &&
+    accounts[cast(int) req.account.value].reserved_cents == old(account_at(accounts, req.account)).reserved_cents - req.amount_cents &&
+    accounts[cast(int) req.account.value].last_nonce == req.nonce &&
+    accounts[cast(int) req.account.value].last_nonce > old(account_at(accounts, req.account)).last_nonce &&
+    accounts[cast(int) req.account.value].rate_used == old(account_at(accounts, req.account)).rate_used + 1 &&
+    summary[0].total_balance_cents == old(summary[0].total_balance_cents) &&
+    summary[0].total_reserved_cents == old(summary[0].total_reserved_cents) - req.amount_cents &&
+    summary[0].committed_ops == old(summary[0].committed_ops) + 1 &&
+    (result or_else -1) == accounts[cast(int) req.account.value].balance_cents - accounts[cast(int) req.account.value].reserved_cents
+  ))
+{
+  idx := cast(int) req.account.value;
+  if idx >= accounts.count {
+    return Result(s64, EndpointErr).{err = EndpointErr.BadAccount};
+  }
+  #transaction {
+    try endpoint_admit_request(accounts[idx ..< idx + 1], req.account, req.token, req.nonce);
+    if req.amount_cents <= 0 {
+      return Result(s64, EndpointErr).{err = EndpointErr.InvalidAmount};
+    }
+    if accounts[idx].reserved_cents < req.amount_cents {
+      return Result(s64, EndpointErr).{err = EndpointErr.InsufficientReserved};
+    }
+    if summary[0].committed_ops >= MAX_COMMITTED_OPS {
+      return Result(s64, EndpointErr).{err = EndpointErr.Overflow};
+    }
+    accounts[idx].reserved_cents -= req.amount_cents;
+    summary[0].total_reserved_cents -= req.amount_cents;
+    summary[0].committed_ops += 1;
+  }
+  return Result(s64, EndpointErr).{ok = accounts[idx].balance_cents - accounts[idx].reserved_cents};
+}
+
+endpoint_settle_transfer :: (
+  accounts: [] CreditAccount,
+  summary: [] LedgerSummary,
+  req: TransferReq
+) -> Result(u64, EndpointErr)
+  #effects(reads, writes, traps)
+  #requires(ledger_valid(accounts, summary))
+  #ensures(ledger_valid(accounts, summary))
+  #ensures(is_ok(result) || (
+    account_at(accounts, req.src).balance_cents == old(account_at(accounts, req.src)).balance_cents &&
+    account_at(accounts, req.src).reserved_cents == old(account_at(accounts, req.src)).reserved_cents &&
+    account_at(accounts, req.src).last_nonce == old(account_at(accounts, req.src)).last_nonce &&
+    account_at(accounts, req.src).rate_used == old(account_at(accounts, req.src)).rate_used &&
+    account_at(accounts, req.src).rate_limit == old(account_at(accounts, req.src)).rate_limit &&
+    account_at(accounts, req.src).active == old(account_at(accounts, req.src)).active &&
+    account_at(accounts, req.src).cap_hash == old(account_at(accounts, req.src)).cap_hash &&
+    account_at(accounts, req.dst).balance_cents == old(account_at(accounts, req.dst)).balance_cents &&
+    account_at(accounts, req.dst).reserved_cents == old(account_at(accounts, req.dst)).reserved_cents &&
+    account_at(accounts, req.dst).last_nonce == old(account_at(accounts, req.dst)).last_nonce &&
+    account_at(accounts, req.dst).rate_used == old(account_at(accounts, req.dst)).rate_used &&
+    account_at(accounts, req.dst).rate_limit == old(account_at(accounts, req.dst)).rate_limit &&
+    account_at(accounts, req.dst).active == old(account_at(accounts, req.dst)).active &&
+    account_at(accounts, req.dst).cap_hash == old(account_at(accounts, req.dst)).cap_hash &&
+    summary[0].total_balance_cents == old(summary[0].total_balance_cents) &&
+    summary[0].total_reserved_cents == old(summary[0].total_reserved_cents) &&
+    summary[0].committed_ops == old(summary[0].committed_ops)
+  ))
+  #ensures(is_err(result) || (
+    accounts[cast(int) req.src.value].balance_cents == old(account_at(accounts, req.src)).balance_cents - req.amount_cents &&
+    accounts[cast(int) req.src.value].reserved_cents == old(account_at(accounts, req.src)).reserved_cents - req.amount_cents &&
+    accounts[cast(int) req.src.value].last_nonce == req.nonce &&
+    accounts[cast(int) req.src.value].last_nonce > old(account_at(accounts, req.src)).last_nonce &&
+    accounts[cast(int) req.src.value].rate_used == old(account_at(accounts, req.src)).rate_used + 1 &&
+    accounts[cast(int) req.dst.value].balance_cents == old(account_at(accounts, req.dst)).balance_cents + req.amount_cents &&
+    accounts[cast(int) req.dst.value].reserved_cents == old(account_at(accounts, req.dst)).reserved_cents &&
+    accounts[cast(int) req.dst.value].last_nonce == old(account_at(accounts, req.dst)).last_nonce &&
+    accounts[cast(int) req.dst.value].rate_used == old(account_at(accounts, req.dst)).rate_used &&
+    summary[0].total_balance_cents == old(summary[0].total_balance_cents) &&
+    summary[0].total_reserved_cents == old(summary[0].total_reserved_cents) - req.amount_cents &&
+    summary[0].committed_ops == old(summary[0].committed_ops) + 1 &&
+    (result or_else 0) == summary[0].committed_ops
+  ))
+{
+  src_i := cast(int) req.src.value;
+  dst_i := cast(int) req.dst.value;
+  if src_i >= accounts.count || dst_i >= accounts.count {
+    return Result(u64, EndpointErr).{err = EndpointErr.BadAccount};
+  }
+  #transaction {
+    // Step 1: Authenticate sender, advance replay nonce, and charge rate window.
+    try endpoint_admit_request(accounts[src_i ..< src_i + 1], req.src, req.token, req.nonce);
+    if req.src == req.dst {
+      return Result(u64, EndpointErr).{err = EndpointErr.SelfTransfer};
+    }
+    if req.amount_cents <= 0 {
+      return Result(u64, EndpointErr).{err = EndpointErr.InvalidAmount};
+    }
+    if accounts[src_i].reserved_cents < req.amount_cents {
+      return Result(u64, EndpointErr).{err = EndpointErr.InsufficientReserved};
+    }
+
+    // Step 2: Debit sender's reserved hold and balance, and release global reserve.
+    accounts[src_i].reserved_cents -= req.amount_cents;
+    accounts[src_i].balance_cents -= req.amount_cents;
+    summary[0].total_reserved_cents -= req.amount_cents;
+
+    // Step 3: Validate recipient liveness and balance/summary ceilings.
+    // Any refusal here aborts the #transaction and rolls back Steps 1 and 2.
+    if !accounts[dst_i].active {
+      return Result(u64, EndpointErr).{err = EndpointErr.Inactive};
+    }
+    if req.amount_cents > MAX_ACCOUNT_CENTS - accounts[dst_i].balance_cents ||
+       summary[0].committed_ops >= MAX_COMMITTED_OPS {
+      return Result(u64, EndpointErr).{err = EndpointErr.Overflow};
+    }
+
+    // Step 4: Credit recipient balance and record committed settlement.
+    accounts[dst_i].balance_cents += req.amount_cents;
+    summary[0].committed_ops += 1;
+  }
+  return Result(u64, EndpointErr).{ok = summary[0].committed_ops};
+}
+
+#test "default initialization and exact invariant boundaries" {
+  zero_acct: CreditAccount;
+  zero_sum: [1] LedgerSummary;
+  #assert zero_acct.rate_limit == 8 && zero_acct.active && zero_acct.cap_hash == 0;
+  #assert size_of(CreditAccount) == 48 && size_of(LedgerSummary) == 24;
+
+  max_acct := CreditAccount.{
+    balance_cents = MAX_ACCOUNT_CENTS,
+    reserved_cents = MAX_ACCOUNT_CENTS,
+    rate_used = 0,
+    rate_limit = 0
+  };
+  #assert max_acct.balance_cents == MAX_ACCOUNT_CENTS && max_acct.reserved_cents == MAX_ACCOUNT_CENTS;
+
+  max_sum := LedgerSummary.{
+    total_balance_cents = MAX_LEDGER_CENTS,
+    total_reserved_cents = MAX_LEDGER_CENTS,
+    committed_ops = MAX_COMMITTED_OPS
+  };
+  #assert max_sum.committed_ops == MAX_COMMITTED_OPS;
+
+  accts65: [65] CreditAccount;
+  two_sum: [2] LedgerSummary;
+  #assert ledger_valid(accts65[0..<0], zero_sum[..]);
+  #assert ledger_valid(accts65[0..<MAX_LEDGER_ACCOUNTS], zero_sum[..]);
+  #assert !ledger_valid(accts65[0..<MAX_LEDGER_ACCOUNTS + 1], zero_sum[..]);
+  #assert !ledger_valid(accts65[0..<1], two_sum[0..<0]);
+  #assert !ledger_valid(accts65[0..<1], two_sum[..]);
+
+  funded := [1] CreditAccount.[CreditAccount.{balance_cents = 100, reserved_cents = 40}];
+  s_ok := [1] LedgerSummary.[LedgerSummary.{total_balance_cents = 100, total_reserved_cents = 40}];
+  s_bad_bal := [1] LedgerSummary.[LedgerSummary.{total_balance_cents = 99, total_reserved_cents = 40}];
+  s_bad_res := [1] LedgerSummary.[LedgerSummary.{total_balance_cents = 100, total_reserved_cents = 39}];
+  #assert ledger_valid(funded[..], s_ok[..]);
+  #assert !ledger_valid(funded[..], s_bad_bal[..]);
+  #assert !ledger_valid(funded[..], s_bad_res[..]);
+
+  // Verify account_at bounds and domain-separated capability hashing.
+  #assert account_at(funded[..], AccountId.{value = 0}).balance_cents == 100;
+  #assert account_at(funded[..], AccountId.{value = 1}).balance_cents == 0;
+  h0 := endpoint_cap_hash(AccountId.{value = 0}, CapToken.{value = 0x1234_5678_9abc_def0});
+  h2 := endpoint_cap_hash(AccountId.{value = 2}, CapToken.{value = 0x1234_5678_9abc_def0});
+  #assert h0 == (0x1234_5678_9abc_def0 ^ 0x4f41_4341);
+  #assert h2 == (0x1234_5678_9abc_def0 ^ 0x0000_0002_4f41_4341);
+  #assert h0 != h2;
+}
+
+#test "account setup, deposits, rate-window reset, and exact overflow boundaries" {
+  accts: [3] CreditAccount;
+  sum: [1] LedgerSummary;
+  a0 := AccountId.{value = 0};
+  a1 := AccountId.{value = 1};
+  a2 := AccountId.{value = 2};
+  a_oob := AccountId.{value = 3};
+  t0 := CapToken.{value = 1};
+  t1 := CapToken.{value = 0xfeed_beef_cafe_0001};
+
+  // Setup errors: BadAccount, Unauthorized (zero token), RateLimited (zero rate_limit).
+  switch endpoint_init_account(accts[..], sum[..], a_oob, t0, 4) {
+    case ok { #assert false; }
+    case err(e) { #assert e == EndpointErr.BadAccount; }
+  }
+  switch endpoint_init_account(accts[..], sum[..], a2, CapToken.{value = 0}, 4) {
+    case ok { #assert false; }
+    case err(e) { #assert e == EndpointErr.Unauthorized; }
+  }
+  switch endpoint_init_account(accts[..], sum[..], a2, t0, 0) {
+    case ok { #assert false; }
+    case err(e) { #assert e == EndpointErr.RateLimited; }
+  }
+
+  // Re-initializing a dirtied/inactive slot restores active = true and rate_used = 0.
+  accts[0].rate_used = 3;
+  accts[0].active = false;
+  #assert is_ok(endpoint_init_account(accts[..], sum[..], a0, t0, 1));
+  #assert accts[0].active && accts[0].rate_used == 0 && accts[0].rate_limit == 1;
+  #assert is_ok(endpoint_init_account(accts[..], sum[..], a1, t1, 4));
+  #assert is_ok(endpoint_init_account(accts[..], sum[..], a2, CapToken.{value = 99}, 4));
+
+  // endpoint_set_active and endpoint_reset_rate_window BadAccount + state transitions.
+  switch endpoint_set_active(accts[..], sum[..], a_oob, false) {
+    case ok { #assert false; }
+    case err(e) { #assert e == EndpointErr.BadAccount; }
+  }
+  switch endpoint_reset_rate_window(accts[..], sum[..], a_oob) {
+    case ok { #assert false; }
+    case err(e) { #assert e == EndpointErr.BadAccount; }
+  }
+  #assert is_ok(endpoint_set_active(accts[..], sum[..], a2, false));
+  #assert !accts[2].active;
+
+  // Deposit errors: BadAccount, Inactive, InvalidAmount (0 and negative).
+  switch endpoint_deposit(accts[..], sum[..], a_oob, 100) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.BadAccount; }
+  }
+  switch endpoint_deposit(accts[..], sum[..], a2, 100) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Inactive; }
+  }
+  switch endpoint_deposit(accts[..], sum[..], a0, 0) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.InvalidAmount; }
+  }
+  switch endpoint_deposit(accts[..], sum[..], a0, -5) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.InvalidAmount; }
+  }
+  #assert is_ok(endpoint_set_active(accts[..], sum[..], a2, true));
+
+  // Exact per-account ceiling (MAX_ACCOUNT_CENTS) and global ledger ceiling (MAX_LEDGER_CENTS).
+  #assert (endpoint_deposit(accts[..], sum[..], a0, 1) or_else -1) == 1;
+  #assert (endpoint_deposit(accts[..], sum[..], a0, MAX_ACCOUNT_CENTS - 1) or_else -1) == MAX_ACCOUNT_CENTS;
+  switch endpoint_deposit(accts[..], sum[..], a0, 1) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Overflow; }
+  }
+  #assert (endpoint_deposit(accts[..], sum[..], a1, MAX_ACCOUNT_CENTS) or_else -1) == MAX_ACCOUNT_CENTS;
+  rem_ledger := MAX_LEDGER_CENTS - 2 * MAX_ACCOUNT_CENTS;
+  switch endpoint_deposit(accts[..], sum[..], a2, rem_ledger + 1) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Overflow; }
+  }
+  sum[0].committed_ops = MAX_COMMITTED_OPS - 1;
+  #assert (endpoint_deposit(accts[..], sum[..], a2, rem_ledger) or_else -1) == rem_ledger;
+  #assert sum[0].total_balance_cents == MAX_LEDGER_CENTS && sum[0].committed_ops == MAX_COMMITTED_OPS;
+  // Reset a2 balance room? Even if a2 had room, test committed_ops == MAX_COMMITTED_OPS refusal separately:
+  accts_ops: [1] CreditAccount;
+  sum_ops := [1] LedgerSummary.[LedgerSummary.{committed_ops = MAX_COMMITTED_OPS}];
+  switch endpoint_deposit(accts_ops[..], sum_ops[..], a0, 10) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Overflow; }
+  }
+}
+
+#test "authentication edge cases, replay nonces, rate limits, and mid-flight #transaction rollbacks" {
+  // 1. Direct capability edge cases: cap_hash == 0, cap_hash == 1, and token == 0.
+  raw_zero_tok := CapToken.{value = (cast(u64) 0 << 32) | 0x4f41_4341};
+  uninit_slot: [1] CreditAccount;
+  switch endpoint_admit_request(uninit_slot[..], AccountId.{value = 0}, raw_zero_tok, 1) {
+    case ok { #assert false; }
+    case err(e) { #assert e == EndpointErr.Unauthorized; }
+  }
+  hash_one_tok := CapToken.{value = 1 ^ 0x4f41_4341};
+  hash_one_slot := [1] CreditAccount.[CreditAccount.{cap_hash = 1, rate_limit = 2}];
+  #assert is_ok(endpoint_admit_request(hash_one_slot[..], AccountId.{value = 0}, hash_one_tok, 1));
+
+  zero_tok_slot := [1] CreditAccount.[CreditAccount.{cap_hash = 0x4f41_4341, rate_limit = 2}];
+  switch endpoint_admit_request(zero_tok_slot[..], AccountId.{value = 0}, CapToken.{value = 0}, 1) {
+    case ok { #assert false; }
+    case err(e) { #assert e == EndpointErr.Unauthorized; }
+  }
+
+  // 2. Full multi-account reserve / release / settle rollback verification.
+  accts: [2] CreditAccount;
+  sum: [1] LedgerSummary;
+  alice := AccountId.{value = 0};
+  bob   := AccountId.{value = 1};
+  bad   := AccountId.{value = 2};
+  t_alice := CapToken.{value = 0xaaaa_1111_2222_3333};
+  t_bob   := CapToken.{value = 0xbbbb_4444_5555_6666};
+
+  #assert is_ok(endpoint_init_account(accts[..], sum[..], alice, t_alice, 2));
+  #assert is_ok(endpoint_init_account(accts[..], sum[..], bob, t_bob, 2));
+  #assert (endpoint_deposit(accts[..], sum[..], alice, 1000) or_else -1) == 1000;
+  #assert (endpoint_deposit(accts[..], sum[..], bob, MAX_ACCOUNT_CENTS - 300) or_else -1) == MAX_ACCOUNT_CENTS - 300;
+
+  // Out-of-bounds accounts on reserve, release, and settle (both src and dst).
+  switch endpoint_reserve(accts[..], sum[..], HoldReq.{account = bad, token = t_alice, nonce = 1, amount_cents = 100}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.BadAccount; }
+  }
+  switch endpoint_release_hold(accts[..], sum[..], HoldReq.{account = bad, token = t_alice, nonce = 1, amount_cents = 100}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.BadAccount; }
+  }
+  switch endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = bad, dst = bob, token = t_alice, nonce = 1, amount_cents = 100}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.BadAccount; }
+  }
+  switch endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = alice, dst = bad, token = t_alice, nonce = 1, amount_cents = 100}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.BadAccount; }
+  }
+
+  // Inactive sender, wrong token, and nonce == 0 replay refusal.
+  #assert is_ok(endpoint_set_active(accts[..], sum[..], alice, false));
+  switch endpoint_reserve(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 1, amount_cents = 100}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Inactive; }
+  }
+  #assert is_ok(endpoint_set_active(accts[..], sum[..], alice, true));
+
+  switch endpoint_reserve(accts[..], sum[..], HoldReq.{account = alice, token = t_bob, nonce = 1, amount_cents = 100}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Unauthorized; }
+  }
+  switch endpoint_reserve(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 0, amount_cents = 100}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.ReplayNonce; }
+  }
+
+  // Mid-flight reserve refusals (InvalidAmount, InsufficientAvailable, Overflow) MUST roll back nonce & rate_used!
+  switch endpoint_reserve(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 5, amount_cents = 0}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.InvalidAmount; }
+  }
+  switch endpoint_reserve(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 5, amount_cents = 1001}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.InsufficientAvailable; }
+  }
+  #assert accts[0].last_nonce == 0 && accts[0].rate_used == 0;
+
+  saved_ops := sum[0].committed_ops;
+  sum[0].committed_ops = MAX_COMMITTED_OPS;
+  switch endpoint_reserve(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 5, amount_cents = 400}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Overflow; }
+  }
+  #assert accts[0].last_nonce == 0 && accts[0].rate_used == 0;
+  sum[0].committed_ops = saved_ops;
+
+  // Commit two reserves up to Alice's rate_limit == 2, then hit RateLimited, then reset window.
+  #assert (endpoint_reserve(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 1, amount_cents = 600}) or_else -1) == 400;
+  // Replay nonce == 1 refuses.
+  switch endpoint_reserve(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 1, amount_cents = 100}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.ReplayNonce; }
+  }
+  #assert (endpoint_reserve(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 2, amount_cents = 400}) or_else -1) == 0;
+  #assert accts[0].rate_used == 2 && accts[0].reserved_cents == 1000;
+
+  switch endpoint_release_hold(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 3, amount_cents = 100}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.RateLimited; }
+  }
+  #assert is_ok(endpoint_reset_rate_window(accts[..], sum[..], alice));
+  #assert accts[0].rate_used == 0;
+
+  // Mid-flight release refusals (InvalidAmount, InsufficientReserved, Overflow) roll back nonce & rate_used.
+  switch endpoint_release_hold(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 3, amount_cents = 0}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.InvalidAmount; }
+  }
+  switch endpoint_release_hold(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 3, amount_cents = 1001}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.InsufficientReserved; }
+  }
+  saved_ops = sum[0].committed_ops;
+  sum[0].committed_ops = MAX_COMMITTED_OPS;
+  switch endpoint_release_hold(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 3, amount_cents = 200}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Overflow; }
+  }
+  sum[0].committed_ops = saved_ops;
+  #assert accts[0].last_nonce == 2 && accts[0].rate_used == 0;
+
+  // Release 200 reserved cents -> 800 reserved, 200 available.
+  #assert (endpoint_release_hold(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 3, amount_cents = 200}) or_else -1) == 200;
+  #assert accts[0].reserved_cents == 800 && accts[0].last_nonce == 3 && accts[0].rate_used == 1;
+
+  // Mid-flight settlement refusals: SelfTransfer, InvalidAmount, InsufficientReserved,
+  // Step-3 Inactive recipient, Step-3 recipient Overflow, and Step-3 committed_ops Overflow!
+  switch endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = alice, dst = alice, token = t_alice, nonce = 4, amount_cents = 100}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.SelfTransfer; }
+  }
+  switch endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 4, amount_cents = 0}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.InvalidAmount; }
+  }
+  switch endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 4, amount_cents = 801}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.InsufficientReserved; }
+  }
+
+  // Freeze Bob -> Alice gets debited in Step 2, Step 3 aborts with Inactive, and Alice's nonce/rate/reserved/balance roll back!
+  #assert is_ok(endpoint_set_active(accts[..], sum[..], bob, false));
+  switch endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 4, amount_cents = 250}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Inactive; }
+  }
+  #assert accts[0].balance_cents == 1000 && accts[0].reserved_cents == 800 && accts[0].last_nonce == 3 && accts[0].rate_used == 1;
+  #assert is_ok(endpoint_set_active(accts[..], sum[..], bob, true));
+
+  // Bob has MAX_ACCOUNT_CENTS - 300: settling 301 cents overflows Bob in Step 3 and rolls back Alice!
+  switch endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 4, amount_cents = 301}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Overflow; }
+  }
+  #assert accts[0].balance_cents == 1000 && accts[0].reserved_cents == 800 && accts[0].last_nonce == 3 && accts[0].rate_used == 1;
+
+  // Summary committed_ops ceiling in Step 3 also rolls back Alice!
+  saved_ops = sum[0].committed_ops;
+  sum[0].committed_ops = MAX_COMMITTED_OPS;
+  switch endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 4, amount_cents = 300}) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == EndpointErr.Overflow; }
+  }
+  sum[0].committed_ops = saved_ops;
+  #assert accts[0].balance_cents == 1000 && accts[0].reserved_cents == 800 && accts[0].last_nonce == 3 && accts[0].rate_used == 1;
+
+  // Settling exact 300 cents to Bob hits Bob's exact MAX_ACCOUNT_CENTS ceiling and conserves total_balance_cents!
+  total_before := sum[0].total_balance_cents;
+  #assert (endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 4, amount_cents = 300}) or_else 0) == saved_ops + 1;
+  #assert accts[0].balance_cents == 700 && accts[0].reserved_cents == 500 && accts[0].last_nonce == 4 && accts[0].rate_used == 2;
+  #assert accts[1].balance_cents == MAX_ACCOUNT_CENTS && sum[0].total_balance_cents == total_before && sum[0].total_reserved_cents == 500;
+
+  // Reset Alice's rate window, release 1 cent (exact minimal positive release), then release remaining 499 cents to 0.
+  #assert is_ok(endpoint_reset_rate_window(accts[..], sum[..], alice));
+  #assert (endpoint_release_hold(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 5, amount_cents = 1}) or_else -1) == 201;
+  #assert (endpoint_release_hold(accts[..], sum[..], HoldReq.{account = alice, token = t_alice, nonce = 6, amount_cents = 499}) or_else -1) == 700;
+  #assert accts[0].reserved_cents == 0 && sum[0].total_reserved_cents == 0;
+}
+
+#forall "reserve, release, and settlement matrix preserves conservation and rollback" hold_amt: 0..<5, op_amt: 0..<5, dst_live: 0..<2 {
+  accts: [2] CreditAccount;
+  sum: [1] LedgerSummary;
+  src := AccountId.{value = 0};
+  dst := AccountId.{value = 1};
+  tok := CapToken.{value = 0x7777};
+
+  #assert is_ok(endpoint_init_account(accts[..], sum[..], src, tok, 4));
+  #assert is_ok(endpoint_init_account(accts[..], sum[..], dst, CapToken.{value = 0x8888}, 4));
+  #assert (endpoint_deposit(accts[..], sum[..], src, 3) or_else -1) == 3;
+  #assert (endpoint_deposit(accts[..], sum[..], dst, 2) or_else -1) == 2;
+  #assert is_ok(endpoint_set_active(accts[..], sum[..], dst, dst_live == 1));
+
+  r_hold := endpoint_reserve(accts[..], sum[..], HoldReq.{account = src, token = tok, nonce = 1, amount_cents = hold_amt});
+  if hold_amt >= 1 && hold_amt <= 3 {
+    #assert is_ok(r_hold) && accts[0].reserved_cents == hold_amt && accts[0].last_nonce == 1;
+  } else {
+    #assert is_err(r_hold) && accts[0].reserved_cents == 0 && accts[0].last_nonce == 0 && accts[0].rate_used == 0;
+  }
+
+  prev_nonce := accts[0].last_nonce;
+  prev_rate  := accts[0].rate_used;
+  prev_res   := accts[0].reserved_cents;
+  r_xfer := endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = src, dst = dst, token = tok, nonce = 2, amount_cents = op_amt});
+  if op_amt >= 1 && op_amt <= prev_res && dst_live == 1 {
+    #assert is_ok(r_xfer);
+    #assert accts[0].balance_cents == 3 - op_amt && accts[1].balance_cents == 2 + op_amt;
+    #assert accts[0].reserved_cents == prev_res - op_amt && accts[0].last_nonce == 2;
+  } else {
+    #assert is_err(r_xfer);
+    #assert accts[0].balance_cents == 3 && accts[1].balance_cents == 2;
+    #assert accts[0].reserved_cents == prev_res && accts[0].last_nonce == prev_nonce && accts[0].rate_used == prev_rate;
+  }
+  #assert sum[0].total_balance_cents == 5 && ledger_valid(accts[..], sum[..]);
+}
+
+#forall "adversarial multi-step request streams conserve funds across replays, bad tokens, rate limits, and frozen recipients" plan: 0..<12, fault_bits: 0..<8 {
+  accts: [3] CreditAccount;
+  sum: [1] LedgerSummary;
+  ids := [3] AccountId.[AccountId.{value = 0}, AccountId.{value = 1}, AccountId.{value = 2}];
+  toks := [3] CapToken.[CapToken.{value = 0x101}, CapToken.{value = 0x202}, CapToken.{value = 0x303}];
+
+  for i: 0..<3 {
+    #assert is_ok(endpoint_init_account(accts[..], sum[..], ids[i], toks[i], 2));
+    #assert (endpoint_deposit(accts[..], sum[..], ids[i], 400 + cast(s64) (i * 100)) or_else -1) > 0;
+  }
+  initial_total := sum[0].total_balance_cents;
+  #assert initial_total == 1500;
+
+  next_nonce: u64 = 1;
+  for step: 0..<6 {
+    actor := (plan + step) % 3;
+    peer  := (actor + 1 + (step % 2)) % 3;
+    amt   := cast(s64) (50 + ((plan * 3 + step * 7) % 5) * 60);
+    use_bad_tok := ((fault_bits >> (step % 3)) & 1) == 1 && step % 2 == 0;
+    use_replay  := ((fault_bits >> ((step + 1) % 3)) & 1) == 1 && step == 3;
+    freeze_peer := (fault_bits & 4) != 0 && step == 2;
+
+    if freeze_peer {
+      #assert is_ok(endpoint_set_active(accts[..], sum[..], ids[peer], false));
+    }
+
+    tok := ifx use_bad_tok then CapToken.{value = 0xdead} else toks[actor];
+    nonce := ifx use_replay then accts[actor].last_nonce else next_nonce;
+    next_nonce += 1;
+
+    snap_src := accts[actor];
+    snap_dst := accts[peer];
+    snap_sum := sum[0];
+
+    kind := (plan + step * 2) % 3;
+    if kind == 0 {
+      r := endpoint_reserve(accts[..], sum[..], HoldReq.{account = ids[actor], token = tok, nonce = nonce, amount_cents = amt});
+      if is_err(r) {
+        #assert accts[actor].last_nonce == snap_src.last_nonce && accts[actor].rate_used == snap_src.rate_used;
+        #assert accts[actor].reserved_cents == snap_src.reserved_cents && sum[0].committed_ops == snap_sum.committed_ops;
+      }
+    } else if kind == 1 {
+      r := endpoint_settle_transfer(accts[..], sum[..], TransferReq.{src = ids[actor], dst = ids[peer], token = tok, nonce = nonce, amount_cents = amt});
+      if is_err(r) {
+        #assert accts[actor].balance_cents == snap_src.balance_cents && accts[actor].reserved_cents == snap_src.reserved_cents;
+        #assert accts[actor].last_nonce == snap_src.last_nonce && accts[actor].rate_used == snap_src.rate_used;
+        #assert accts[peer].balance_cents == snap_dst.balance_cents && sum[0].committed_ops == snap_sum.committed_ops;
+      }
+    } else {
+      r := endpoint_release_hold(accts[..], sum[..], HoldReq.{account = ids[actor], token = tok, nonce = nonce, amount_cents = amt});
+      if is_err(r) {
+        #assert accts[actor].last_nonce == snap_src.last_nonce && accts[actor].rate_used == snap_src.rate_used;
+        #assert accts[actor].reserved_cents == snap_src.reserved_cents && sum[0].committed_ops == snap_sum.committed_ops;
+      }
+    }
+
+    if freeze_peer {
+      #assert is_ok(endpoint_set_active(accts[..], sum[..], ids[peer], true));
+    }
+    if step == 3 {
+      #assert is_ok(endpoint_reset_rate_window(accts[..], sum[..], ids[actor]));
+    }
+
+    #assert sum[0].total_balance_cents == initial_total;
+    #assert ledger_valid(accts[..], sum[..]);
+  }
+}

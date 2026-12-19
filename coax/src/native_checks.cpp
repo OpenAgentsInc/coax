@@ -56,6 +56,7 @@ struct NativeCheckFacts {
   std::set<std::pair<int64_t, int64_t>> call_edges;
   std::set<const Expr *> seen_expressions;
   std::set<Type> seen_defaults;
+  std::set<Type> seen_invariants;
   int64_t current = -1;
 
   int64_t add(const ProcDecl *procedure) {
@@ -74,8 +75,32 @@ struct NativeCheckFacts {
     hazard_sites[(size_t)current].push_back({bits, loc});
   }
 
+  void invariants(Type type) {
+    if (!type || !seen_invariants.insert(type).second) return;
+    if (type->physical) { invariants(type->physical); return; }
+    if (type->kind == TypeKind::array || type->kind == TypeKind::view || type->kind == TypeKind::optional) {
+      invariants(type->elem);
+      return;
+    }
+    if (type->kind == TypeKind::result) {
+      invariants(type->elem);
+      invariants(type->sum_error);
+      return;
+    }
+    if (type->kind == TypeKind::union_ && type->union_decl) {
+      for (const UnionVariant &v : type->union_decl->variants)
+        if (v.type && v.type != &T_VOID) invariants(v.type);
+      return;
+    }
+    if (type->kind == TypeKind::struct_ && type->struct_decl) {
+      for (const Field &field : type->struct_decl->fields) invariants(field.type);
+      for (const ContractClause &c : type->struct_decl->invariants) expression(c.expr);
+    }
+  }
+
   void defaults(Type type) {
     if (!type || !seen_defaults.insert(type).second) return;
+    invariants(type);
     // The published verification ABI has no active-payload observation
     // contract yet. In particular none never constructs its payload default.
     if (is_sum(type)) { hazard(8, procedures[(size_t)current]->loc); return; }
@@ -186,7 +211,9 @@ struct NativeCheckFacts {
       fact.product_main = std::find(file->procs.begin(), file->procs.end(), procedure) != file->procs.end() && str_eq(procedure->name, "main");
       hazard_locations[i] = procedure->loc;
       current = (int64_t)i;
-      seen_expressions.clear(); seen_defaults.clear();
+      seen_expressions.clear(); seen_defaults.clear(); seen_invariants.clear();
+      invariants(procedure->ret);
+      for (const Param &prm : procedure->params) invariants(prm.type);
       if (nc_borrowed_type(procedure->ret)) hazard(4, procedure->loc);
       if (!procedure->ret || procedure->ret->kind == TypeKind::invalid) hazard(8, procedure->loc);
       if (procedure->ref_of && procedure->ref_of->target) {

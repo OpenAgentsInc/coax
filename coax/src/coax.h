@@ -727,9 +727,11 @@ struct StructDecl {
   Loc loc;
   int32_t end = 0;  // offset just past the item's last authored token (0: unknown)
   Slice<Field> fields;
+  Slice<ContractClause> invariants;
   TypeInfo *type = nullptr;
   uint8_t state = 0;     // layout: 0 unseen, 1 visiting, 2 done
   uint8_t defaults = 0;  // default evaluation: 0 unseen, 1 visiting, 2 done
+  uint8_t inv_slot_mark = 0;
   bool generic = false;  // a template (Pair :: struct($T)) or an instance over placeholders
   Str key;               // an instance's bindings, for its C name (Pair__3int)
   const StructDecl *origin = nullptr;  // an instance's template
@@ -914,6 +916,8 @@ void emit_opt_note(const Source *src, Loc loc, const char *code, const char *pas
 bool lease_admit(const File *file);
 bool type_is_linear(Type t);
 bool linear_admit(const File *file);
+bool type_has_struct_invariant(Type t);
+bool proc_checks_view_param_invariants(const ProcDecl *p, int32_t param_idx);
 bool contract_admit(File *file, const EmitOptions &opts);
 bool trap_elide_admit(File *file, const EmitOptions &opts);
 void trap_elide_refresh(File *file, const EmitOptions &opts);

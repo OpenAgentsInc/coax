@@ -820,6 +820,11 @@ PS_field_block :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,parent:int) #e
  while !PS_at(t,s,11) && s[0].code=="" {
   token:=PS_peek(t,s,0);
   if token.kind==6 && token.text=="if" {PS_profile_fields(t,n,s,out,parent);continue;}
+  if token.kind==6 && token.text=="invariant" {
+   d:=PS_take(t,s);PS_contract_decl(t,n,s,out,parent,d);
+   if PS_at(t,s,15) {PS_skip(t,s);}
+   continue;
+  }
   if PS_kw(t,s,"using") {PS_reserved(s,out,token);return;}
   f:=PS_ident(t,s,out,"a field name");PS_expect(t,s,out,16,"after the field name");
   field:=PS_new(n,s,out,PS_Tag.decl_field,f.loc);n[field].name=f.text;n[field].a=PS_type(t,n,s,out);
@@ -852,6 +857,8 @@ PS_profile_fields :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,parent:int)
   else {n[n[parent].tail].next=n[selected].head;}
   n[parent].tail=n[selected].tail;
  }
+ if n[parent].contract_head==0 {n[parent].contract_head=n[selected].contract_head;}
+ else {at:=n[parent].contract_head;while n[at].next!=0 {at=n[at].next;}n[at].next=n[selected].contract_head;}
  if s[0].development {PS_discard_range(n,yes_end,s[0].used+1);}else {PS_discard_range(n,yes_from,yes_end);}
  n[selected]=PS_Node.{};
 }
@@ -6030,4 +6037,48 @@ PS_frame_test_tokens :: ()->[19]PS_Token #effects(all) {
   state[0]=PS_State.{};#assert PS_proc(bad_mod[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="fn2"})==0 && state[0].code=="E0201" && state[0].loc.column==8;
   str_mod:=[8] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=5,text="consume",loc=PS_Loc.{column=4}},PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="int"},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{}];
   state[0]=PS_State.{};#assert PS_proc(str_mod[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="fn3"})==0 && state[0].code=="E0208" && state[0].loc.column==4;
+}
+#test "struct #invariant clauses parse with or without semicolons, keep field lists pure, and reject unknown struct directives" {
+  nodes:[48] PS_Node;state:[1] PS_State;message:[512] u8;
+  // S :: struct { x: int; #invariant(true); #invariant(false) invariant: int; }
+  toks:=[22] PS_Token.[
+    PS_Token.{kind=2,text="struct"},PS_Token.{kind=10},
+    PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="int"},PS_Token.{kind=15},
+    PS_Token.{kind=6,text="invariant",loc=PS_Loc.{line=3,column=3}},PS_Token.{kind=8},PS_Token.{kind=2,text="true"},PS_Token.{kind=9},PS_Token.{kind=15},
+    PS_Token.{kind=6,text="invariant",loc=PS_Loc.{line=4,column=3}},PS_Token.{kind=8},PS_Token.{kind=2,text="false"},PS_Token.{kind=9},
+    PS_Token.{kind=1,text="invariant"},PS_Token.{kind=16},PS_Token.{kind=1,text="int"},PS_Token.{kind=15},
+    PS_Token.{kind=11},PS_Token.{},PS_Token.{}];
+  id:=PS_struct(toks[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="S"});
+  #assert id!=0 && state[0].code=="";
+  f1:=nodes[id].head;f2:=nodes[f1].next;
+  #assert f1!=0 && nodes[f1].name=="x" && f2!=0 && nodes[f2].name=="invariant" && nodes[f2].next==0;
+  c1:=nodes[id].contract_head;c2:=nodes[c1].next;
+  #assert c1!=0 && !nodes[c1].flag && nodes[c1].loc.line==3 && nodes[nodes[c1].a].kind==PS_Tag.expr_bool_lit && nodes[nodes[c1].a].value==1;
+  #assert c2!=0 && !nodes[c2].flag && nodes[c2].loc.line==4 && nodes[nodes[c2].a].kind==PS_Tag.expr_bool_lit && nodes[nodes[c2].a].value==0 && nodes[c2].next==0;
+
+  // #if BUILD_DEBUG { #invariant(true); } first and chained
+  prof1:=[11] PS_Token.[
+    PS_Token.{kind=2,text="struct"},PS_Token.{kind=10},
+    PS_Token.{kind=6,text="if"},PS_Token.{kind=1,text="BUILD_DEBUG"},PS_Token.{kind=10},
+    PS_Token.{kind=6,text="invariant",loc=PS_Loc.{line=6}},PS_Token.{kind=8},PS_Token.{kind=2,text="true"},PS_Token.{kind=9},
+    PS_Token.{kind=11},PS_Token.{kind=11}];
+  ext1:[12] PS_Token;for i:0..<11 {ext1[i]=prof1[i];}
+  state[0]=PS_State.{development=true};id_p1:=PS_struct(ext1[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="P1"});
+  #assert id_p1!=0 && state[0].code=="" && nodes[id_p1].head==0 && nodes[id_p1].contract_head!=0 && nodes[nodes[id_p1].contract_head].loc.line==6;
+
+  prof2:=[21] PS_Token.[
+    PS_Token.{kind=2,text="struct"},PS_Token.{kind=10},
+    PS_Token.{kind=6,text="invariant",loc=PS_Loc.{line=1}},PS_Token.{kind=8},PS_Token.{kind=2,text="true"},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="invariant",loc=PS_Loc.{line=2}},PS_Token.{kind=8},PS_Token.{kind=2,text="true"},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="if"},PS_Token.{kind=1,text="BUILD_DEBUG"},PS_Token.{kind=10},
+    PS_Token.{kind=6,text="invariant",loc=PS_Loc.{line=7}},PS_Token.{kind=8},PS_Token.{kind=2,text="false"},PS_Token.{kind=9},
+    PS_Token.{kind=11},PS_Token.{kind=11},PS_Token.{},PS_Token.{}];
+  state[0]=PS_State.{development=true};id_p2:=PS_struct(prof2[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="P2"});
+  #assert id_p2!=0 && state[0].code=="";
+  ic1:=nodes[id_p2].contract_head;ic2:=nodes[ic1].next;ic3:=nodes[ic2].next;
+  #assert ic1!=0 && nodes[ic1].loc.line==1 && ic2!=0 && nodes[ic2].loc.line==2 && ic3!=0 && nodes[ic3].loc.line==7 && nodes[ic3].next==0;
+
+  // Unknown directive inside struct body retains E0208 field-name refusal
+  bad_d:=[5] PS_Token.[PS_Token.{kind=2,text="struct"},PS_Token.{kind=10},PS_Token.{kind=6,text="requires",loc=PS_Loc.{line=8,column=5}},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_struct(bad_d[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="BadS"})==0 && state[0].code=="E0208" && state[0].loc.line==8 && state[0].loc.column==5;
 }

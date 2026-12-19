@@ -1339,6 +1339,7 @@ struct Evaluator {
     const uint64_t nested_s0 = steps, nested_t0 = traversal_work;
     c->evaluated = 1;
     Value result = expr(c->expr, empty, false);
+    if (!failed && !done && type_has_struct_invariant(c->type)) check_value_invariants(result, c->loc, true);
     if (!failed && !done) freeze(c->expr, result, c->loc);
     c->evaluated = 2;
     guard.finished = true;
@@ -1450,6 +1451,89 @@ struct Evaluator {
       env.resize(mark);
     }
     if (p->body) resolve_slots_stmt(p->body, env, false);
+  }
+  static void ensure_struct_slots(StructDecl *d) {
+    if (!d || d->inv_slot_mark || d->invariants.count == 0) return;
+    d->inv_slot_mark = 1;
+    std::vector<Str> env = {Str{"self", 4}};
+    for (const ContractClause &c : d->invariants) resolve_slots_expr(c.expr, env, false);
+  }
+  static bool has_explicit_field_default(const StructDecl *d, std::set<const StructDecl *> &seen) {
+    if (!d || !seen.insert(d).second) return false;
+    for (const Field &f : d->fields) {
+      if (f.init) return true;
+      if (f.type && f.type->kind == TypeKind::struct_ && f.type->struct_decl &&
+          has_explicit_field_default(f.type->struct_decl, seen))
+        return true;
+    }
+    return false;
+  }
+  static bool can_zero_type(Type t, std::set<Type> &seen) {
+    if (!t) return false;
+    if (t->physical) return can_zero_type(t->physical, seen);
+    if (type_is_linear(t)) return false;
+    if (is_sum(t)) return t->sum_default >= 0;
+    if (!seen.insert(t).second) return true;
+    if (t->kind == TypeKind::array) return can_zero_type(t->elem, seen);
+    if (t->kind == TypeKind::struct_ && t->struct_decl) {
+      for (const Field &f : t->struct_decl->fields)
+        if (!f.init && !can_zero_type(f.type, seen)) return false;
+    }
+    return true;
+  }
+  void check_value_invariants(const Value &v, Loc site_loc, bool use_e0931) {
+    if (failed || !v.type || !type_has_struct_invariant(v.type)) return;
+    Type t = v.type->physical ? v.type->physical : v.type;
+    if (t->kind == TypeKind::array) {
+      if (v.agg) {
+        for (const Value &el : *v.agg) {
+          if (failed) return;
+          check_value_invariants(el, site_loc, use_e0931);
+        }
+      }
+      return;
+    }
+    if (t->kind == TypeKind::optional) {
+      if (v.sum_tag == 1 && v.agg && !v.agg->empty()) check_value_invariants((*v.agg)[0], site_loc, use_e0931);
+      return;
+    }
+    if (t->kind == TypeKind::result) {
+      if (v.agg && !v.agg->empty()) {
+        if (v.sum_tag == 0 && type_has_struct_invariant(t->elem)) check_value_invariants((*v.agg)[0], site_loc, use_e0931);
+        else if (v.sum_tag == 1 && type_has_struct_invariant(t->sum_error)) check_value_invariants((*v.agg)[0], site_loc, use_e0931);
+      }
+      return;
+    }
+    if (t->kind == TypeKind::union_) {
+      if (t->union_decl && v.sum_tag < (uint32_t)t->union_decl->variants.count && v.agg && !v.agg->empty()) {
+        Type vt = t->union_decl->variants[(int32_t)v.sum_tag].type;
+        if (vt && vt != &T_VOID && type_has_struct_invariant(vt)) check_value_invariants((*v.agg)[0], site_loc, use_e0931);
+      }
+      return;
+    }
+    if (t->kind == TypeKind::struct_ && t->struct_decl) {
+      StructDecl *d = t->struct_decl;
+      if (v.agg) {
+        for (int32_t i = 0; i < d->fields.count && !failed; ++i) {
+          if ((size_t)i < v.agg->size() && type_has_struct_invariant(d->fields[i].type))
+            check_value_invariants((*v.agg)[(size_t)i], site_loc, use_e0931);
+        }
+      }
+      if (!failed && d->invariants.count > 0) {
+        ensure_struct_slots(d);
+        CtFrame inv_frame;
+        inv_frame.locals.push_back({Str{"self", 4}, clone(v), true});
+        for (const ContractClause &c : d->invariants) {
+          if (failed) break;
+          Value cond = expr(c.expr, inv_frame, true);
+          if (!failed && !cond.bits) {
+            err(c.loc.line ? c.loc : site_loc, use_e0931 ? "E0931" : "E0406",
+                "struct #invariant failed in '" + to_std(d->name) + "'");
+            break;
+          }
+        }
+      }
+    }
   }
   static __attribute__((always_inline)) CtLocal *find_local(CtFrame &frame, const Expr *e) {
     const int32_t slot = e->ct_slot;
@@ -2429,6 +2513,19 @@ struct Evaluator {
         const bool recursive = profile && std::find(frames.begin(), frames.end(), called) != frames.end();
         if (profile) frames.push_back(called);
         ensure_slots(called);
+        if (!failed && called->export_c) {
+          for (int32_t pi = 0; pi < called->params.count && !failed; ++pi) {
+            const Value &pv = callee.locals[(size_t)pi].value;
+            if (pv.type && pv.type->kind == TypeKind::view) {
+              if (type_has_struct_invariant(pv.type->elem) && pv.agg) {
+                for (int64_t k = 0; k < pv.count && !failed; ++k)
+                  check_value_invariants((*pv.agg)[(size_t)(pv.offset + k)], e->loc, compile_time_phase);
+              }
+            } else if (type_has_struct_invariant(pv.type)) {
+              check_value_invariants(pv, e->loc, compile_time_phase);
+            }
+          }
+        }
         if (called->contracts.count > 0) {
           for (const ContractClause &c : called->contracts) {
             if (c.ensures || failed) continue;
@@ -2499,6 +2596,18 @@ struct Evaluator {
             }
           }
         }
+        if (!failed && !called->foreign) {
+          if (called->ret != &T_VOID && type_has_struct_invariant(called->ret))
+            check_value_invariants(result, e->loc, compile_time_phase);
+          for (int32_t pi = 0; pi < called->params.count && !failed; ++pi) {
+            if (!proc_checks_view_param_invariants(called, pi)) continue;
+            const Value &vw = callee.locals[(size_t)pi].value;
+            if (vw.agg) {
+              for (int64_t k = 0; k < vw.count && !failed; ++k)
+                check_value_invariants((*vw.agg)[(size_t)(vw.offset + k)], e->loc, compile_time_phase);
+            }
+          }
+        }
         if (!failed && !called->foreign && quiet && called->ct_committed_mark != executed_mark) {
           const bool commit = called->ret->kind == TypeKind::result ? result.sum_tag == 0
                             : called->ret->kind == TypeKind::optional ? result.sum_tag == 1
@@ -2564,6 +2673,18 @@ struct Evaluator {
                 if (!c.ensures || failed) continue;
                 Value cond = expr(c.expr, ref_callee, true);
                 if (!failed && !cond.bits) err(c.loc, "E0406", "#ensures contract failed in '" + to_std(ref_proc->name) + "'");
+              }
+            }
+          }
+          if (!failed) {
+            if (ref_proc->ret != &T_VOID && type_has_struct_invariant(ref_proc->ret))
+              check_value_invariants(ref_result, e->loc, compile_time_phase);
+            for (int32_t pi = 0; pi < ref_proc->params.count && !failed; ++pi) {
+              if (!proc_checks_view_param_invariants(ref_proc, pi)) continue;
+              const Value &vw = ref_callee.locals[(size_t)pi].value;
+              if (vw.agg) {
+                for (int64_t k = 0; k < vw.count && !failed; ++k)
+                  check_value_invariants((*vw.agg)[(size_t)(vw.offset + k)], e->loc, compile_time_phase);
               }
             }
           }
@@ -2710,6 +2831,7 @@ struct Evaluator {
           traverse();
           CT_EVAL(value,fi.value);(*v.agg)[(size_t)fi.field]=std::move(value);
         }
+        if (!failed && type_has_struct_invariant(e->type)) check_value_invariants(v, e->loc, compile_time_phase);
         return v;
       }
       case ExprKind::array_lit: {
@@ -2863,7 +2985,11 @@ struct Evaluator {
         }
         Value value;
         if (s->expr) { CT_STMT_EVAL(initial,s->expr);value=std::move(initial); }
-        else value = zero(s->type, s->loc);
+        else {
+          value = zero(s->type, s->loc);
+          if (!failed && !s->uninit && type_has_struct_invariant(s->type))
+            check_value_invariants(value, s->loc, compile_time_phase);
+        }
         frame.locals.push_back({s->name, std::move(value), !s->uninit});
         return Flow::normal;
       }
@@ -3114,6 +3240,15 @@ struct Evaluator {
 
   void fold_stmt(Stmt *s) {
     if (!s || failed) return;
+    if (s->kind == StmtKind::var && !s->expr && !s->uninit && type_has_struct_invariant(s->type)) {
+      std::set<Type> seen_t;
+      if (can_zero_type(s->type, seen_t)) {
+        begin_site(s, "default initialization of '" + to_std(s->name) + "'", s->loc);
+        Value def = zero(s->type, s->loc);
+        if (!failed) check_value_invariants(def, s->loc, true);
+      }
+      return;
+    }
     fold(s->expr);
     fold(s->expr2);
     fold(s->target);
@@ -3167,6 +3302,7 @@ struct Evaluator {
             add_span(src_d->loc, src_d->end);
           }
           for (const Field &f : d->fields) { walk_t(f.type); walk_e(f.init); }
+          for (const ContractClause &inv : d->invariants) walk_e(inv.expr);
         }
         return;
       }
@@ -3443,6 +3579,16 @@ struct Evaluator {
       begin_site(d, "field defaults of '" + to_std(d->name) + "'", d->loc);
       charge(d->origin ? (const void *)d->origin : d, "struct", (d->origin ? d->origin : d)->name, (d->origin ? d->origin : d)->loc, [&] { field_defaults(d); });
     }
+    for (StructDecl *d : file->structs) {
+      if (failed) break;
+      if (!type_has_struct_invariant(d->type)) continue;
+      std::set<const StructDecl *> seen_sd;
+      std::set<Type> seen_t;
+      if (!has_explicit_field_default(d, seen_sd) || !can_zero_type(d->type, seen_t)) continue;
+      begin_site(d, "default struct #invariant of '" + to_std(d->name) + "'", d->loc);
+      Value def = zero(d->type, d->loc);
+      if (!failed) check_value_invariants(def, d->loc, true);
+    }
     for (ConstDecl *c : file->constants) {
       if (failed) break;
       begin_site(c, "constant '" + to_std(c->name) + "'", c->loc);
@@ -3476,6 +3622,7 @@ struct Evaluator {
         constant(c);
       });  // untyped constants were inlined as literals
     }
+    compile_time_phase = false;
     for (Expr *a : file->assertions) {
       if (failed) break;
       begin_site(a, "#assert", a->loc);
@@ -3483,6 +3630,7 @@ struct Evaluator {
       Value condition = expr(a, empty, false);
       if (!failed && !condition.bits) err(a->loc, "E0406", "compile-time assertion failed");
     }
+    compile_time_phase = true;
     for (ProcDecl *p : file->procs) {
       const ProcDecl *o = p->origin ? p->origin : p;
       fold_owner = p;

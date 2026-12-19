@@ -1,23 +1,8 @@
-# Appendix B. Error codes
 
+## E01xx: lexer
 <!-- coax-release:current:start -->
 Current compiler: **coax0 0.53.0**. Status inventory schema: **1**.
 <!-- coax-release:current:end -->
-This appendix lists every error code the current compiler can report. The tables
-below are the output of `coax explain --all --markdown`, which prints the
-compiler's own table from `coax/src/errors.cpp`; when that table changes,
-regenerate this appendix from it rather than editing the rows by hand. In
-a terminal, `coax explain CODE` prints one entry:
-
-```shell
-$ coax explain E0303
-E0303: name already declared; no shadowing
-  Every local name in a procedure is unique among the names in scope. Coax has no shadowing, so a name always means one thing.
-```
-
-Codes are stable: a code keeps its meaning, and a retired code is never
-reused, so the tables include the retired ones too.
-
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
@@ -307,6 +292,8 @@ reused, so the tables include the retired ones too.
 | `E0926` | unconsumed @linear value on control-flow exit | Every live @linear binding and temporary must be consumed exactly once on all reachable paths—moved into a consumer, returned, unpacked across every switch arm, or discharged across block/try/return/loop exits via defer. |
 | `E0927` | invalid @linear placement or capture | Move-only @linear types cannot be marked #persisted or @id, stored in global constants or copyable slice views ([] T), default-initialized (including omitted fields or array fills), captured or moved across a #transaction rollback boundary, or snapshotted as a whole value in old(expr) (inspect non-linear fields such as old(ticket.slot) instead). |
 | `E0928` | view-holding aggregate escapes shortest backing region | A view or aggregate (struct, union, Result, T?, or fixed array) holding [] T or string views inherits the shortest region of its constituent borrows and cannot escape an inner stack block or #lease block or survive an Arena rewind/reset. |
+| `E0930` | invalid struct #invariant(...) clause | Every #invariant(expr) inside a struct body binds read-only 'self' of that struct type (without conflicting with an existing 'self' declaration in scope), must have type bool, cannot use result, old(...), try, #run, or uninitialized '= ---' construction, and must stay within #effects(computes, reads, traps). |
+| `E0931` | struct #invariant(...) violated at compile time | A struct definition's field defaults, default initialization (x: T;), or compile-time constant / #run value violated a declared struct #invariant(...) clause. |
 | `E0940` | invalid effect declaration | Use one well-formed #pure or #effects declaration with unique known capability names. |
 | `E0941` | declared effect bound is exceeded | A concrete procedure's direct or transitive capability exceeds its declared upper bound. Inspect the original site and call path; include the capability or remove its effect. |
 | `E0942` | required effect declaration is missing | Exported procedures, authority procedures and foreign declarations require #effects. Unannotated foreign behavior remains unknown and cannot satisfy a restricted caller. |

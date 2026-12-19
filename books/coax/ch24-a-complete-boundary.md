@@ -244,6 +244,102 @@ the repository root:
 twin (`233/233` mutants killed, `0` survived), leaving `LzWeights` free to
 evolve without brittle constant-pinning assertions.
 
+## Worked stateful endpoint: `struct #invariant`, `@id` capabilities and `#transaction` rollback
+
+Codec gatekeepers guard a byte stream; custody and API endpoints guard mutable
+in-memory state across multi-step operations. `coax/lib/state/endpoint_ledger.coax`
+shows how `#authority;`, `@id` nominal identifiers (`AccountId`, `CapToken`),
+repeatable zero-sizeof `struct #invariant(...)` data contracts, recoverable
+`#transaction` blocks, and `#requires` / `#ensures` / `old(...)` contracts
+compose on an authenticated credit-hold and two-account settlement ledger:
+
+1. **Nominal identity and transaction-safe refusals:** `AccountId` (`u32`) and
+   `CapToken` (`u64`) prevent mixing slot indices, bearer tokens, and nonces,
+   while `EndpointErr` is a plain `enum u8` (owning no views, strings, nominal
+   IDs, or handles) so every refusal variant can abort `#transaction` scopes.
+2. **Multi-step rollback atomicity:** `endpoint_reserve`, `endpoint_release_hold`,
+   and `endpoint_settle_transfer` call `endpoint_admit_request` first inside
+   `#transaction` — mutating `last_nonce` and `rate_used` before checking hold
+   amounts, debiting sender reserves/balances, or validating recipient liveness
+   and balance ceilings. Any mid-flight refusal rolls back the earlier nonce,
+   rate-counter, and sender balance writes, and `#ensures` checks field-for-field
+   equality against `old(...)`.
+3. **Zero-cost `struct #invariant(...)` and cross-record conservation:**
+   `CreditAccount` and `LedgerSummary` attach repeatable `#invariant(self....)`
+   clauses directly inside their struct definitions (`0 <= self.reserved_cents <= self.balance_cents <= MAX_ACCOUNT_CENTS`,
+   `self.rate_used <= self.rate_limit`, `0 <= self.total_reserved_cents <= self.total_balance_cents <= MAX_LEDGER_CENTS`,
+   `self.committed_ops <= MAX_COMMITTED_OPS`) with zero `size_of` overhead, while
+   `ledger_valid` checks cross-record sum conservation (`bal_sum == summary[0].total_balance_cents`
+   and `res_sum == summary[0].total_reserved_cents`). Default-initialized values
+   satisfy every invariant at rest, and temporary multi-field updates inside
+   `#transaction` blocks are checked cleanly at procedure exit after rollback or
+   commit.
+
+[The runnable endpoint example](examples/ch24_endpoint_ledger.coax) exercises
+authenticated reservation, replay and over-hold refusal, mid-flight rollback on
+a frozen recipient, and final settlement conservation:
+
+<!-- checked-source: examples/ch24_endpoint_ledger.coax -->
+```jai
+main :: () {
+  accounts: [2] CreditAccount;
+  summary: [1] LedgerSummary;
+  alice := AccountId.{value = 0};
+  bob   := AccountId.{value = 1};
+  t_alice := CapToken.{value = 0x5150_cafe_0001};
+  t_bob   := CapToken.{value = 0x5150_cafe_0002};
+
+  #assert is_ok(endpoint_init_account(accounts[..], summary[..], alice, t_alice, 4));
+  #assert is_ok(endpoint_init_account(accounts[..], summary[..], bob, t_bob, 4));
+  #assert is_ok(endpoint_deposit(accounts[..], summary[..], alice, 2500));
+  #assert is_ok(endpoint_deposit(accounts[..], summary[..], bob, 1000));
+
+  // 1. Authenticated reserve holds 900 cents; replay of nonce 1 and over-hold refuse cleanly.
+  avail := endpoint_reserve(accounts[..], summary[..], HoldReq.{account = alice, token = t_alice, nonce = 1, amount_cents = 900}) or_else -1;
+  replay_refused := is_err(endpoint_reserve(accounts[..], summary[..], HoldReq.{account = alice, token = t_alice, nonce = 1, amount_cents = 100}));
+  over_hold_refused := is_err(endpoint_reserve(accounts[..], summary[..], HoldReq.{account = alice, token = t_alice, nonce = 2, amount_cents = 1700}));
+  print("reserve: available % cents; replay and over-hold refused: % (nonce %, rate %)\n",
+        avail, replay_refused && over_hold_refused, accounts[0].last_nonce, accounts[0].rate_used);
+
+  // 2. Freeze recipient mid-flight: sender debit, nonce, and rate counter roll back atomically.
+  #assert is_ok(endpoint_set_active(accounts[..], summary[..], bob, false));
+  aborted := endpoint_settle_transfer(accounts[..], summary[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 2, amount_cents = 600});
+  rolled_back := is_err(aborted) &&
+                 accounts[0].balance_cents == 2500 &&
+                 accounts[0].reserved_cents == 900 &&
+                 accounts[0].last_nonce == 1 &&
+                 accounts[0].rate_used == 1;
+  print("frozen-recipient settlement rolled back: %\n", rolled_back);
+
+  // 3. Re-enable recipient, settle 600 cents from hold, and release remaining 300-cent hold.
+  #assert is_ok(endpoint_set_active(accounts[..], summary[..], bob, true));
+  ops := endpoint_settle_transfer(accounts[..], summary[..], TransferReq.{src = alice, dst = bob, token = t_alice, nonce = 2, amount_cents = 600}) or_else 0;
+  final_avail := endpoint_release_hold(accounts[..], summary[..], HoldReq.{account = alice, token = t_alice, nonce = 3, amount_cents = 300}) or_else -1;
+  print("settled op %: alice % (avail %), bob %, total % reserved %\n",
+        ops, accounts[0].balance_cents, final_avail, accounts[1].balance_cents,
+        summary[0].total_balance_cents, summary[0].total_reserved_cents);
+}
+```
+
+<!-- checked-source: examples/ch24_endpoint_ledger.out -->
+```text
+reserve: available 1600 cents; replay and over-hold refused: true (nonce 1, rate 1)
+frozen-recipient settlement rolled back: true
+settled op 4: alice 1900 (avail 1900), bob 1600, total 3500 reserved 0
+```
+
+Run the evaluator/native differential checks and zero-survivor mutation pass
+from the repository root:
+
+```shell
+COAX_NATIVE_CHECKS=compare ./coax/bin/coax test coax/lib/state/endpoint_ledger.coax --library
+./coax/bin/coax mutate coax/lib/state/endpoint_ledger.coax --library --jobs 4
+```
+
+Every `#authority;` procedure satisfies both `entered` (`E0380`) and `committed`
+(`E0948`) non-vacuity bits across `#test` and `#forall` adversarial request
+streams, killing `183/183` mutants with `0` survivors.
+
 ## Continue into a real fallible request
 
 The protobuf exercise remains a small independently checkable boundary. The

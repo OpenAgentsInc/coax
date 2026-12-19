@@ -882,6 +882,13 @@ struct ComputeAdmission {
       if (r) { refuse(e->loc, r); return; }
     }
     if (e->type->kind != TypeKind::void_ && !type(e->loc, e->type)) return;
+    if (type_has_struct_invariant(e->type)) {
+      error_at(file->src, e->loc, metal ? "E0702" : "E0700",
+               std::string("struct #invariant clauses are outside the ") + (metal ? "Metal" : "CUDA") + " compute subset",
+               std::string(metal ? MT_fix().data : CU_fix().data, (size_t)(metal ? MT_fix().count : CU_fix().count)));
+      ok = false;
+      return;
+    }
     expr(e->lhs); expr(e->rhs); expr(e->third);
     for (const Expr *a : e->args) expr(a);
     for (const FieldInit &f : e->fields) expr(f.value);

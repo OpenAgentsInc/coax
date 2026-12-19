@@ -282,7 +282,8 @@ bool parse(Arena *arena,const Source *src,const std::vector<Token> &all_tokens,F
       case COAX_PS_Tag_decl_union:return values(v.head,&parser_ref<UnionDecl>(objects,id)->variants);
       case COAX_PS_Tag_type_named:return list(v.head,&parser_ref<TypeExpr>(objects,id)->args,[&](int64_t node) {
         TypeArgument a;if(parser_type_tag(nodes[(size_t)node].kind))a.type=parser_ref<TypeExpr>(objects,node);else a.length=parser_ref<Expr>(objects,node);return a;});
-      case COAX_PS_Tag_decl_struct_:return values(v.head,&parser_ref<StructDecl>(objects,id)->fields);
+      case COAX_PS_Tag_decl_struct_:{auto *p=parser_ref<StructDecl>(objects,id);const size_t fields=values(v.head,&p->fields);
+        uint8_t *first=at;if(at)at+=fields;const size_t invs=values(v.contract_head,&p->invariants);at=first;return fields+invs;}
       case COAX_PS_Tag_decl_enum_:return values(v.head,&parser_ref<EnumDecl>(objects,id)->members);
     }
     return 0;

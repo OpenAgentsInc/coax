@@ -1310,6 +1310,7 @@ static std::string declarations_report(const Source *src, const File *file) {
     if (d->origin) continue;  // an instance's uses are its template's
     std::string from = refs.id_json(1, d->name, d->loc);
     for (const Field &f : d->fields) { refs.type(from, f.type, f.loc); refs.expr(from, f.init); }
+    for (const ContractClause &c : d->invariants) refs.expr(from, c.expr);
   }
   for (const EnumDecl *d : file->enums) {
     std::string from = refs.id_json(2, d->name, d->loc);
@@ -2361,10 +2362,14 @@ struct LegacySumInventory {
   }
   bool file(const File *f) {
     for (const UnionDecl *d : f->unions) mark(d->loc);
-    for (const StructDecl *d : f->structs)
+    for (const StructDecl *d : f->structs) {
       for (const Field &a : d->fields) { type(a.type, a.loc); syntax(a.type_expr); expr(a.init); }
-    for (const StructDecl *d : f->generic_structs)
+      for (const ContractClause &c : d->invariants) expr(c.expr);
+    }
+    for (const StructDecl *d : f->generic_structs) {
       for (const Field &a : d->fields) { syntax(a.type_expr); expr(a.init); }
+      for (const ContractClause &c : d->invariants) expr(c.expr);
+    }
     for (const ConstDecl *d : f->constants) expr(d->expr);
     for (const ProcDecl *p : f->procs) proc(p);
     for (const ProcDecl *p : f->generics) proc(p);

@@ -73,6 +73,7 @@ uint32_t contract_declared_effects(const ProcDecl *p) {
 struct ContractEffectScan {
   const File *file;
   std::unordered_set<const ProcDecl *> visited_procs;
+  std::unordered_set<const StructDecl *> visited_structs;
   std::unordered_set<const Expr *> visited_consts;
   std::string reason;
   Loc witness;
@@ -124,6 +125,12 @@ struct ContractEffectScan {
         return;
       }
       if (e->proc) scan_proc(e->proc, at);
+    }
+    if (e->kind == ExprKind::struct_lit && e->type && e->type->kind == TypeKind::struct_ && e->type->struct_decl) {
+      const StructDecl *sd = e->type->struct_decl;
+      if (visited_structs.insert(sd).second) {
+        for (const ContractClause &inv : sd->invariants) scan_expr(inv.expr, at);
+      }
     }
     scan_expr(e->lhs, root_loc);
     scan_expr(e->rhs, root_loc);
@@ -180,8 +187,11 @@ bool proc_can_trap(const ProcDecl *root, bool wrapping) {
          (!wrapping && (e->op == Tok::plus || e->op == Tok::minus || e->op == Tok::star))))
       return true;
     if (e->kind == ExprKind::unary && e->op == Tok::minus && is_int(e->type) && !wrapping) return true;
+    if (e->kind == ExprKind::struct_lit && type_has_struct_invariant(e->type)) return true;
     if (e->kind == ExprKind::call && e->proc) {
-      if (e->proc->contracts.count > 0) return true;
+      if (e->proc->contracts.count > 0 || type_has_struct_invariant(e->proc->ret)) return true;
+      for (int32_t i = 0; i < e->proc->params.count; ++i)
+        if (proc_checks_view_param_invariants(e->proc, i)) return true;
       if (e->proc->foreign && (contract_declared_effects(e->proc) & 8u) != 0) return true;
       if (seen.insert(e->proc).second && stmt_traps(e->proc->body)) return true;
     }
@@ -196,6 +206,7 @@ bool proc_can_trap(const ProcDecl *root, bool wrapping) {
     if (!s) return false;
     if (s->kind == StmtKind::assert_ || s->kind == StmtKind::transaction_) return true;
     if ((s->own_effects & 2) != 0 || (!wrapping && (s->own_effects & 4) != 0)) return true;
+    if (s->kind == StmtKind::var && !s->expr && !s->uninit && type_has_struct_invariant(s->type)) return true;
     if (expr_traps(s->expr) || expr_traps(s->expr2) || expr_traps(s->target)) return true;
     for (const Stmt *c : s->body)
       if (stmt_traps(c)) return true;
@@ -204,6 +215,79 @@ bool proc_can_trap(const ProcDecl *root, bool wrapping) {
     return stmt_traps(s->then_) || stmt_traps(s->else_);
   };
   return stmt_traps(root->body);
+}
+
+bool validate_struct_invariants(const File *file, StructDecl *d, const EmitOptions &opts) {
+  if (!d || d->invariants.count == 0) return true;
+  bool ok = true;
+  const Loc loc = d->invariants[0].loc;
+  if (opts.metal) {
+    error_at(file->src, loc, "E0377", "struct #invariant clauses are outside the Metal scalar profile",
+             "Metal libraries use f32 and bool, if/else and calls; no loops, strings, integers or host calls");
+    return false;
+  }
+  if (opts.quantity_device) {
+    error_at(file->src, loc, "E0930", "struct #invariant clauses are not qualified for device output");
+    return false;
+  }
+  for (int32_t ci = 0; ci < d->invariants.count; ++ci) {
+    ContractClause &clause = d->invariants[ci];
+    if (!clause.expr || clause.expr->type != &T_BOOL) {
+      error_at(file->src, clause.expr ? clause.expr->loc : clause.loc, "E0930", "struct #invariant clause requires bool");
+      ok = false;
+      continue;
+    }
+    std::function<void(Expr *)> walk_clause = [&](Expr *e) {
+      if (!e) return;
+      if (e->kind == ExprKind::try_) {
+        error_at(file->src, e->loc, "E0930", "'try' is not allowed inside struct #invariant",
+                 "inspect Result/optional values with is_ok(...), is_err(...), 'or_else', or '== null'");
+        ok = false;
+      } else if (e->kind == ExprKind::run) {
+        error_at(file->src, e->loc, "E0930", "'#run' is not allowed inside struct #invariant");
+        ok = false;
+      } else if (e->kind == ExprKind::old_) {
+        error_at(file->src, e->loc, "E0930", "old(expr) is not valid inside struct #invariant; inspect fields via 'self'");
+        ok = false;
+      }
+      walk_clause(e->lhs);
+      walk_clause(e->rhs);
+      walk_clause(e->third);
+      for (Expr *a : e->args) walk_clause(a);
+      for (FieldInit &f : e->fields) walk_clause(f.value);
+    };
+    walk_clause(clause.expr);
+
+    ContractEffectScan scan{file};
+    scan.scan_expr(clause.expr, Loc{});
+    if (!scan.reason.empty()) {
+      error_at(file->src, scan.witness.line ? scan.witness : clause.loc, "E0930",
+               "struct #invariant on '" + to_std(d->name) +
+                   "' exceeds observer effect bound (#effects(computes, reads, traps)): " + scan.reason,
+               "keep struct #invariant expressions pure or read-only without state writes, I/O, #foreign, clock, unsafe, #transaction, or #lease");
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+bool validate_no_uninit_invariants(const File *file, const Stmt *s) {
+  if (!s) return true;
+  bool ok = true;
+  if (s->kind == StmtKind::var && s->uninit && type_has_struct_invariant(s->type)) {
+    error_at(file->src, s->loc, "E0930",
+             "cannot use uninitialized '= ---' for '" + to_std(s->name) + "' of type '" + std::string(type_name(s->type)) +
+                 "' because it enforces struct #invariant(...)",
+             "initialize '" + to_std(s->name) + "' with a checked struct literal or default value");
+    ok = false;
+  }
+  for (const Stmt *c : s->body)
+    if (!validate_no_uninit_invariants(file, c)) ok = false;
+  for (const SwitchCase *arm : s->cases)
+    if (arm && !validate_no_uninit_invariants(file, arm->body)) ok = false;
+  if (!validate_no_uninit_invariants(file, s->then_)) ok = false;
+  if (!validate_no_uninit_invariants(file, s->else_)) ok = false;
+  return ok;
 }
 
 bool validate_proc_contracts(const File *file, ProcDecl *p, const EmitOptions &opts, bool is_template) {
@@ -298,11 +382,55 @@ bool validate_proc_contracts(const File *file, ProcDecl *p, const EmitOptions &o
   return ok;
 }
 
+bool type_has_struct_invariant_impl(Type t, std::set<Type> &seen) {
+  if (!t) return false;
+  if (t->physical) return type_has_struct_invariant_impl(t->physical, seen);
+  if (!seen.insert(t).second) return false;
+  if (t->kind == TypeKind::struct_ && t->struct_decl) {
+    if (t->struct_decl->invariants.count > 0) return true;
+    for (const Field &f : t->struct_decl->fields)
+      if (type_has_struct_invariant_impl(f.type, seen)) return true;
+    return false;
+  }
+  if (t->kind == TypeKind::array || t->kind == TypeKind::optional)
+    return type_has_struct_invariant_impl(t->elem, seen);
+  if (t->kind == TypeKind::result)
+    return type_has_struct_invariant_impl(t->elem, seen) || type_has_struct_invariant_impl(t->sum_error, seen);
+  if (t->kind == TypeKind::union_ && t->union_decl) {
+    for (const UnionVariant &v : t->union_decl->variants)
+      if (v.type && v.type != &T_VOID && type_has_struct_invariant_impl(v.type, seen)) return true;
+  }
+  return false;
+}
+
 }  // namespace
+
+bool type_has_struct_invariant(Type t) {
+  if (!t || t->kind == TypeKind::param || t->kind == TypeKind::view) return false;
+  std::set<Type> seen;
+  return type_has_struct_invariant_impl(t, seen);
+}
+
+bool proc_checks_view_param_invariants(const ProcDecl *p, int32_t param_idx) {
+  if (!p || p->foreign || param_idx < 0 || param_idx >= p->params.count) return false;
+  Type pt = p->params[param_idx].type;
+  if (!pt || pt->kind != TypeKind::view || pt->length != 0) return false;  // length == 1 is `[] const T`
+  if (!type_has_struct_invariant(pt->elem)) return false;
+  if (p->effect_present && (p->pure_decl || (contract_declared_effects(p) & 32u) == 0)) return false;
+  return true;
+}
 
 bool contract_admit(File *file, const EmitOptions &opts) {
   if (!file->has_contracts) return true;
   bool ok = true;
+  std::unordered_set<const StructDecl *> failed_struct_origins;
+  for (StructDecl *d : file->structs) {
+    if (d->origin && failed_struct_origins.count(d->origin)) continue;
+    if (!validate_struct_invariants(file, d, opts)) {
+      ok = false;
+      if (d->origin) failed_struct_origins.insert(d->origin);
+    }
+  }
   std::unordered_set<const ProcDecl *> failed_origins;
   for (ProcDecl *p : file->procs) {
     if (p->origin && failed_origins.count(p->origin)) continue;
@@ -310,6 +438,13 @@ bool contract_admit(File *file, const EmitOptions &opts) {
       ok = false;
       if (p->origin) failed_origins.insert(p->origin);
     }
+    if (p->body && !validate_no_uninit_invariants(file, p->body)) {
+      ok = false;
+      if (p->origin) failed_origins.insert(p->origin);
+    }
+  }
+  for (CheckDecl *c : file->checks) {
+    if (c && c->proc && c->proc->body && !validate_no_uninit_invariants(file, c->proc->body)) ok = false;
   }
   return ok;
 }
