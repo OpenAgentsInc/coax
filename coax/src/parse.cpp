@@ -230,7 +230,7 @@ bool parse(Arena *arena,const Source *src,const std::vector<Token> &all_tokens,F
       else {p->then_=parser_ref<Stmt>(objects,v.c);p->else_=parser_ref<Stmt>(objects,v.d);}
       if(v.kind==43) {p->target=parser_ref<Expr>(objects,v.c);p->then_=nullptr;p->op=(Tok)v.op;}
     }else switch(v.kind) {
-      case COAX_PS_Tag_decl_proc:{auto *p=parser_ref<ProcDecl>(objects,id);p->loc=loc;p->end=(int32_t)v.end;p->name=name;p->ret_expr=parser_ref<TypeExpr>(objects,v.a);p->body=parser_ref<Stmt>(objects,id?v.b:0);p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=parser_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=parser_loc(v.effect_loc);p->syscalls_present=v.syscalls_present;p->syscalls_loc=parser_loc(v.syscalls_loc);p->refusal_only=v.refusal_only;p->ref_of=parser_ref<RefOfSpec>(objects,v.ref_of);p->has_stack_bound=v.has_stack_bound;p->stack_bound=v.stack_bound;p->stack_bound_loc=parser_loc(v.stack_bound_loc);p->no_traps=v.no_traps;p->no_traps_loc=parser_loc(v.no_traps_loc);p->total=v.total_decl;p->total_loc=parser_loc(v.total_loc);p->decreases_loc=parser_loc(v.decreases_loc);break;}
+      case COAX_PS_Tag_decl_proc:{auto *p=parser_ref<ProcDecl>(objects,id);p->loc=loc;p->end=(int32_t)v.end;p->name=name;p->ret_expr=parser_ref<TypeExpr>(objects,v.a);p->body=parser_ref<Stmt>(objects,id?v.b:0);p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=parser_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=parser_loc(v.effect_loc);p->syscalls_present=v.syscalls_present;p->syscalls_loc=parser_loc(v.syscalls_loc);p->refusal_only=v.refusal_only;p->ref_of=parser_ref<RefOfSpec>(objects,v.ref_of);p->has_stack_bound=v.has_stack_bound;p->stack_bound=v.stack_bound;p->stack_bound_loc=parser_loc(v.stack_bound_loc);p->no_traps=v.no_traps;p->no_traps_loc=parser_loc(v.no_traps_loc);p->total=v.total_decl;p->total_loc=parser_loc(v.total_loc);p->prove=v.prove_decl;p->prove_loc=parser_loc(v.prove_loc);p->decreases_loc=parser_loc(v.decreases_loc);break;}
       case COAX_PS_Tag_decl_constant:{auto *p=parser_ref<ConstDecl>(objects,id);p->loc=loc;p->end=(int32_t)v.end;p->name=name;p->expr=parser_ref<Expr>(objects,v.a);break;}
       case COAX_PS_Tag_decl_struct_:{auto *p=parser_ref<StructDecl>(objects,id);p->persisted=v.flag;p->linear=v.linear_decl;p->linear_loc=parser_loc(v.linear_loc);p->loc=loc;p->end=(int32_t)v.end;p->name=name;break;}
       case COAX_PS_Tag_decl_enum_:{auto *p=parser_ref<EnumDecl>(objects,id);p->loc=loc;p->end=(int32_t)v.end;p->name=name;p->base_expr=parser_ref<TypeExpr>(objects,v.a);break;}
@@ -273,7 +273,10 @@ bool parse(Arena *arena,const Source *src,const std::vector<Token> &all_tokens,F
       case COAX_PS_Tag_expr_call:case COAX_PS_Tag_expr_array_lit:return pointers(v.head,&parser_ref<Expr>(objects,id)->args);
       case COAX_PS_Tag_expr_struct_lit:return values(v.head,&parser_ref<Expr>(objects,id)->fields);
       case COAX_PS_Tag_stmt_block:return pointers(v.head,&parser_ref<Stmt>(objects,id)->body);
-      case COAX_PS_Tag_stmt_while_:return pointers(v.decreases_head,&parser_ref<Stmt>(objects,id)->decreases);
+      case COAX_PS_Tag_stmt_while_:{auto *s=parser_ref<Stmt>(objects,id);const size_t decs=pointers(v.decreases_head,&s->decreases);
+        uint8_t *first=at;if(at)at+=decs;const size_t invs=values(v.contract_head,&s->invariants);at=first;return decs+invs;}
+      case COAX_PS_Tag_stmt_for_range:case COAX_PS_Tag_stmt_for_each:
+        return values(v.contract_head,&parser_ref<Stmt>(objects,id)->invariants);
       case COAX_PS_Tag_decl_proc:{
         auto *p=parser_ref<ProcDecl>(objects,id);const size_t params=values(v.head,&p->params);
         uint8_t *first=at;if(at)at+=params;const size_t names=values(v.effect_head,&p->effect_names);
@@ -324,13 +327,14 @@ bool parse(Arena *arena,const Source *src,const std::vector<Token> &all_tokens,F
     if(k==COAX_PS_Tag_stmt_transaction)out->has_transactions=true;
     if(k==COAX_PS_Tag_stmt_lease)out->has_leases=true;
     if((k==COAX_PS_Tag_decl_struct_&&nodes[(size_t)id].linear_decl)||(k==COAX_PS_Tag_decl_param&&nodes[(size_t)id].op!=0))out->has_linear=true;
-    if(k==COAX_PS_Tag_contract_clause||(k==COAX_PS_Tag_decl_proc&&nodes[(size_t)id].refusal_only))out->has_contracts=true;
+    if(k==COAX_PS_Tag_contract_clause||(k==COAX_PS_Tag_decl_proc&&(nodes[(size_t)id].refusal_only||nodes[(size_t)id].prove_decl)))out->has_contracts=true;
+    if(k==COAX_PS_Tag_decl_proc&&nodes[(size_t)id].prove_decl)out->has_prove=true;
     if(k==COAX_PS_Tag_ref_of_spec)out->has_ref_of=true;
     if(k==COAX_PS_Tag_decl_proc&&nodes[(size_t)id].has_stack_bound)out->has_stack_bounds=true;
     if(k==COAX_PS_Tag_decl_proc&&nodes[(size_t)id].syscalls_present)out->has_syscalls=true;
     if(k==COAX_PS_Tag_decl_boundary){out->has_boundary=true;const int32_t u=source_unit_index(src,parser_loc(nodes[(size_t)id].loc));if(u>=0)out->unit_boundary[(size_t)u]=1;}
     if(k==COAX_PS_Tag_decl_sandbox_strict){out->has_sandbox_strict=true;const int32_t u=source_unit_index(src,parser_loc(nodes[(size_t)id].loc));if(u>=0)out->unit_sandbox_strict[(size_t)u]=1;}
-    if((k==COAX_PS_Tag_decl_proc&&(nodes[(size_t)id].no_traps||nodes[(size_t)id].total_decl||nodes[(size_t)id].decreases_head))||(k==COAX_PS_Tag_stmt_while_&&nodes[(size_t)id].decreases_head))out->has_verification_contracts=true;
+    if((k==COAX_PS_Tag_decl_proc&&(nodes[(size_t)id].no_traps||nodes[(size_t)id].total_decl||nodes[(size_t)id].prove_decl||nodes[(size_t)id].decreases_head))||(k==COAX_PS_Tag_stmt_while_&&(nodes[(size_t)id].decreases_head||nodes[(size_t)id].contract_head))||((k==COAX_PS_Tag_stmt_for_range||k==COAX_PS_Tag_stmt_for_each)&&nodes[(size_t)id].contract_head))out->has_verification_contracts=true;
   }
   laps.lap("parse.tree");
   attach_check_input(out,std::move(nodes),objects,state.used,development);

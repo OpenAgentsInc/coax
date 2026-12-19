@@ -1,0 +1,3011 @@
+// Verification Condition DAG validator, multi-engine solver (egraph -> omega -> bitblast+cdcl),
+// and independent semantic model verifier for `coax/src/prove.cpp`.
+#load "egraph.coax";
+#load "omega.coax";
+#load "bitblast.coax";
+#authority;
+
+PV_OP_NOP       :: 0;
+PV_OP_CONST     :: 1;
+PV_OP_VAR       :: 2;
+PV_OP_ARR_VAR   :: 3;
+PV_OP_NOT       :: 4;
+PV_OP_AND       :: 5;
+PV_OP_OR        :: 6;
+PV_OP_XOR       :: 7;
+PV_OP_IMP       :: 8;
+PV_OP_IFF       :: 9;
+PV_OP_ITE       :: 10;
+PV_OP_BV_NOT    :: 11;
+PV_OP_BV_NEG    :: 12;
+PV_OP_BV_ADD    :: 13;
+PV_OP_BV_SUB    :: 14;
+PV_OP_BV_MUL    :: 15;
+PV_OP_BV_UDIV   :: 16;
+PV_OP_BV_SDIV   :: 17;
+PV_OP_BV_UREM   :: 18;
+PV_OP_BV_SREM   :: 19;
+PV_OP_BV_AND    :: 20;
+PV_OP_BV_OR     :: 21;
+PV_OP_BV_XOR    :: 22;
+PV_OP_BV_SHL    :: 23;
+PV_OP_BV_LSHR   :: 24;
+PV_OP_BV_ASHR   :: 25;
+PV_OP_BV_ZEXT   :: 26;
+PV_OP_BV_SEXT   :: 27;
+PV_OP_BV_TRUNC  :: 28;
+PV_OP_EQ        :: 29;
+PV_OP_NE        :: 30;
+PV_OP_ULT       :: 31;
+PV_OP_ULE       :: 32;
+PV_OP_SLT       :: 33;
+PV_OP_SLE       :: 34;
+PV_OP_ADD_OVF_S :: 35;
+PV_OP_ADD_OVF_U :: 36;
+PV_OP_SUB_OVF_S :: 37;
+PV_OP_SUB_OVF_U :: 38;
+PV_OP_NEG_OVF_S :: 39;
+PV_OP_MUL_OVF_S :: 40;
+PV_OP_MUL_OVF_U :: 41;
+PV_OP_SELECT    :: 42;
+PV_OP_STORE     :: 43;
+PV_OP_UF_APP    :: 44;
+
+PV_STATUS_UNSAT   :: 0;
+PV_STATUS_SAT     :: 1;
+PV_STATUS_BUDGET  :: 2;
+PV_STATUS_INVALID :: 3;
+
+PV_ENGINE_NONE     :: cast(u32) 0;
+PV_ENGINE_EGRAPH   :: cast(u32) 1;
+PV_ENGINE_OMEGA    :: cast(u32) 2;
+PV_ENGINE_BITBLAST :: cast(u32) 3;
+
+PV_MAX_NODES     :: 512;
+PV_MAX_USER_VARS :: 256;
+PV_MAX_READS     :: 128;
+PV_MAX_ACK_PAIRS :: 512;
+
+PV_Node :: struct {
+  op: u32;
+  width: u32;
+  flags: u32;
+  a: int;
+  b: int;
+  c: int;
+  imm: u64;
+}
+
+PV_ReadWitness :: struct {
+  arr_id: int;
+  idx_bits: u64;
+  val_bits: u64;
+}
+
+PV_Result :: struct {
+  status: u32;
+  engine: u32;
+  steps_used: u64;
+  read_count: int;
+}
+
+PV_LitFact :: struct {
+  node: int;
+  pol: bool;
+}
+
+PV_mask :: (width: u32) -> u64 #effects(computes, traps) {
+  return ifx width == 64 then 18446744073709551615 else (cast(u64) 1 << cast(u64) width) - 1;
+}
+
+PV_sext_u64 :: (bits: u64, width: u32) -> u64 #effects(computes, traps) {
+  m := PV_mask(width);
+  xm := bits & m;
+  sign_bit := (xm >> cast(u64) (width - 1)) & 1;
+  return ifx sign_bit != 0 then xm | (18446744073709551615 ^ m) else xm;
+}
+
+PV_sext_s64 :: (bits: u64, width: u32) -> s64 #effects(computes, traps) {
+  return cast,trunc(s64) PV_sext_u64(bits, width);
+}
+
+PV_type_min_s :: (width: u32) -> s64 #effects(computes, traps) {
+  if width == 64 {
+    return -9223372036854775807 - 1;
+  }
+  return -(cast(s64) 1 << cast(s64) (width - 1));
+}
+
+PV_type_max_s :: (width: u32) -> s64 #effects(computes, traps) {
+  if width == 64 {
+    return 9223372036854775807;
+  }
+  return (cast(s64) 1 << cast(s64) (width - 1)) - 1;
+}
+
+// Leaf identifier extraction for PV_OP_VAR and PV_OP_ARR_VAR:
+// Supports passing ID via `imm` (with `a == 0` or `a == -1`) or via `a >= 0` (with `imm == 0`).
+PV_leaf_id :: (nd: PV_Node) -> int #effects(computes, traps) {
+  if nd.imm > 0 {
+    return ifx nd.imm <= cast(u64) 2147483647 then cast(int) nd.imm else -1;
+  }
+  return ifx nd.a == -1 then 0 else nd.a;
+}
+
+PV_uf_arity :: (nd: PV_Node) -> int #effects(computes) {
+  if nd.a == -1 {
+    return ifx nd.b == -1 && nd.c == -1 then 0 else -1;
+  }
+  if nd.b == -1 {
+    return ifx nd.c == -1 then 1 else -1;
+  }
+  return ifx nd.c == -1 then 2 else 3;
+}
+
+PV_valid_ref :: (sort_out: [] const u8, idx: int, limit: int, want_sort: u8) -> bool #effects(reads, traps) {
+  return idx >= 0 && idx < limit && sort_out[idx] == want_sort;
+}
+
+PV_check_arr_compat :: (
+  sort_out: [] const u8,
+  arr_base_out: [] const int,
+  arr_idx_w: [] u32,
+  arr_elem_w: [] u32,
+  limit: int,
+  aid: int,
+  iw: u32,
+  vw: u32
+) -> bool #effects(reads, writes, traps) {
+  for p: 0..<limit {
+    if sort_out[p] == 2 && arr_base_out[p] == aid {
+      if (arr_elem_w[p] != 0 && arr_elem_w[p] != vw) || (arr_idx_w[p] != 0 && arr_idx_w[p] != iw) {
+        return false;
+      }
+      arr_elem_w[p] = vw;
+      arr_idx_w[p] = iw;
+    }
+  }
+  return true;
+}
+
+PV_validate_dag :: (
+  nodes: [] const PV_Node,
+  root: int,
+  var_count: int,
+  var_model_out: [] u64,
+  sort_out: [] u8,
+  arr_base_out: [] int
+) -> bool #effects(reads, writes, traps) {
+  n := nodes.count;
+  if n < 1 || n > PV_MAX_NODES || root < 0 || root >= n {
+    return false;
+  }
+  if var_count < 0 || var_count > PV_MAX_USER_VARS || var_model_out.count < var_count {
+    return false;
+  }
+  var_widths: [PV_MAX_USER_VARS] u32;
+  arr_idx_w: [PV_MAX_NODES] u32;
+  arr_elem_w: [PV_MAX_NODES] u32;
+
+  for i: 0..<n {
+    nd := nodes[i];
+    op := nd.op;
+    if op == PV_OP_NOP {
+      sort_out[i] = 0;
+    } else if op == PV_OP_CONST {
+      if !BB_valid_width(nd.width) { return false; }
+      sort_out[i] = 1;
+    } else if op == PV_OP_VAR {
+      vid := PV_leaf_id(nd);
+      if !BB_valid_width(nd.width) || vid < 0 || vid >= var_count { return false; }
+      if var_widths[vid] != 0 && var_widths[vid] != nd.width { return false; }
+      var_widths[vid] = nd.width;
+      sort_out[i] = 1;
+    } else if op == PV_OP_ARR_VAR {
+      aid := PV_leaf_id(nd);
+      if aid < 0 || (nd.width != 0 && !BB_valid_width(nd.width)) { return false; }
+      sort_out[i] = 2;
+      arr_base_out[i] = aid;
+      arr_elem_w[i] = nd.width;
+    } else if op == PV_OP_NOT {
+      if nd.width != 1 || !PV_valid_ref(sort_out, nd.a, i, 1) || nodes[nd.a].width != 1 { return false; }
+      sort_out[i] = 1;
+    } else if op >= PV_OP_AND && op <= PV_OP_IFF {
+      if nd.width != 1 || !PV_valid_ref(sort_out, nd.a, i, 1) || !PV_valid_ref(sort_out, nd.b, i, 1) { return false; }
+      if nodes[nd.a].width != 1 || nodes[nd.b].width != 1 { return false; }
+      sort_out[i] = 1;
+    } else if op == PV_OP_ITE {
+      if !BB_valid_width(nd.width) || !PV_valid_ref(sort_out, nd.a, i, 1) || !PV_valid_ref(sort_out, nd.b, i, 1) || !PV_valid_ref(sort_out, nd.c, i, 1) { return false; }
+      if nodes[nd.a].width != 1 || nodes[nd.b].width != nd.width || nodes[nd.c].width != nd.width { return false; }
+      sort_out[i] = 1;
+    } else if op == PV_OP_BV_NOT || op == PV_OP_BV_NEG {
+      if !BB_valid_width(nd.width) || !PV_valid_ref(sort_out, nd.a, i, 1) || nodes[nd.a].width != nd.width { return false; }
+      sort_out[i] = 1;
+    } else if op >= PV_OP_BV_ADD && op <= PV_OP_BV_ASHR {
+      if !BB_valid_width(nd.width) || !PV_valid_ref(sort_out, nd.a, i, 1) || !PV_valid_ref(sort_out, nd.b, i, 1) { return false; }
+      if nodes[nd.a].width != nd.width || nodes[nd.b].width != nd.width { return false; }
+      sort_out[i] = 1;
+    } else if op == PV_OP_BV_ZEXT || op == PV_OP_BV_SEXT {
+      if !BB_valid_width(nd.width) || !PV_valid_ref(sort_out, nd.a, i, 1) || nd.width < nodes[nd.a].width { return false; }
+      sort_out[i] = 1;
+    } else if op == PV_OP_BV_TRUNC {
+      if !BB_valid_width(nd.width) || !PV_valid_ref(sort_out, nd.a, i, 1) || nd.width > nodes[nd.a].width { return false; }
+      sort_out[i] = 1;
+    } else if (op >= PV_OP_EQ && op <= PV_OP_SUB_OVF_U) || op == PV_OP_MUL_OVF_S || op == PV_OP_MUL_OVF_U {
+      if nd.width != 1 || !PV_valid_ref(sort_out, nd.a, i, 1) || !PV_valid_ref(sort_out, nd.b, i, 1) || nodes[nd.a].width != nodes[nd.b].width { return false; }
+      sort_out[i] = 1;
+    } else if op == PV_OP_NEG_OVF_S {
+      if nd.width != 1 || !PV_valid_ref(sort_out, nd.a, i, 1) { return false; }
+      sort_out[i] = 1;
+    } else if op == PV_OP_SELECT {
+      if !BB_valid_width(nd.width) || !PV_valid_ref(sort_out, nd.a, i, 2) || !PV_valid_ref(sort_out, nd.b, i, 1) { return false; }
+      if !PV_check_arr_compat(sort_out, arr_base_out, arr_idx_w[..], arr_elem_w[..], i, arr_base_out[nd.a], nodes[nd.b].width, nd.width) {
+        return false;
+      }
+      sort_out[i] = 1;
+    } else if op == PV_OP_STORE {
+      if !PV_valid_ref(sort_out, nd.a, i, 2) || !PV_valid_ref(sort_out, nd.b, i, 1) || !PV_valid_ref(sort_out, nd.c, i, 1) { return false; }
+      iw := nodes[nd.b].width;
+      vw := nodes[nd.c].width;
+      if nd.width != 0 && nd.width != vw { return false; }
+      aid := arr_base_out[nd.a];
+      if !PV_check_arr_compat(sort_out, arr_base_out, arr_idx_w[..], arr_elem_w[..], i, aid, iw, vw) {
+        return false;
+      }
+      sort_out[i] = 2;
+      arr_base_out[i] = aid;
+    } else if op == PV_OP_UF_APP {
+      ar := PV_uf_arity(nd);
+      if !BB_valid_width(nd.width) || ar < 0 { return false; }
+      args := [3] int.[nd.a, nd.b, nd.c];
+      for k: 0..<ar {
+        if !PV_valid_ref(sort_out, args[k], i, 1) { return false; }
+      }
+      for p: 0..<i {
+        if nodes[p].op == PV_OP_UF_APP && nodes[p].imm == nd.imm && nodes[p].flags == nd.flags {
+          if nodes[p].width != nd.width || PV_uf_arity(nodes[p]) != ar { return false; }
+          p_args := [3] int.[nodes[p].a, nodes[p].b, nodes[p].c];
+          for k: 0..<ar {
+            if nodes[p_args[k]].width != nodes[args[k]].width { return false; }
+          }
+        }
+      }
+      sort_out[i] = 1;
+    } else {
+      return false;
+    }
+  }
+  return sort_out[root] == 1 && nodes[root].width == 1;
+}
+
+PV_collect_conjuncts :: (nodes: [] const PV_Node, root: int, facts_out: [] PV_LitFact) -> int #effects(reads, writes, traps) {
+  // Topological invariant: 0 <= stack[k].node <= nodes.count - 1 - k, so sp <= nodes.count <= PV_MAX_NODES.
+  stack: [PV_MAX_NODES] PV_LitFact;
+  sp := 1;
+  stack[0] = PV_LitFact.{node = root, pol = true};
+  out_n := 0;
+
+  while sp > 0 {
+    sp -= 1;
+    cur := stack[sp];
+    nd := nodes[cur.node];
+    if nd.op == PV_OP_NOT {
+      stack[sp] = PV_LitFact.{node = nd.a, pol = !cur.pol};
+      sp += 1;
+    } else if (nd.op == PV_OP_AND && cur.pol) || ((nd.op == PV_OP_OR || nd.op == PV_OP_IMP) && !cur.pol) {
+      pol_a := nd.op != PV_OP_OR;
+      pol_b := nd.op == PV_OP_AND;
+      stack[sp] = PV_LitFact.{node = nd.b, pol = pol_b};
+      stack[sp + 1] = PV_LitFact.{node = nd.a, pol = pol_a};
+      sp += 2;
+    } else if out_n < facts_out.count {
+      facts_out[out_n] = cur;
+      out_n += 1;
+    }
+  }
+  return out_n;
+}
+
+PV_op_arity :: (nd: PV_Node) -> u32 #effects(computes, traps) {
+  op := nd.op;
+  if op == PV_OP_NOT || op == PV_OP_BV_NOT || op == PV_OP_BV_NEG || (op >= PV_OP_BV_ZEXT && op <= PV_OP_BV_TRUNC) || op == PV_OP_NEG_OVF_S {
+    return 1;
+  }
+  if op == PV_OP_ITE {
+    return 3;
+  }
+  return 2;
+}
+
+PV_eg_pack2 :: (op: u32, lo: u64) -> u64 #effects(computes, traps) {
+  return (cast(u64) op << 56) | lo;
+}
+
+PV_eg_op_tag :: (op: u32, w: u32, fl: u32) -> u64 #effects(computes, traps) {
+  return PV_eg_pack2(op, (cast(u64) w << 48) | cast(u64) fl);
+}
+
+PV_eg_tag :: (op: u32, w: u32, fl: u32, lo: u64) -> u64 #effects(computes, traps) {
+  return PV_eg_pack2(op, (cast(u64) w << 48) | (cast(u64) fl << 32) | lo);
+}
+
+// Engine 1: E-graph congruence closure + McCarthy array read-over-write refutation.
+PV_try_egraph :: (
+  nodes: [] const PV_Node,
+  facts: [] const PV_LitFact,
+  max_steps: u64
+) -> PV_Result #effects(reads, writes, traps) {
+  n := nodes.count;
+  total_n := n + 2; // mutant: equivalent (an extra trailing EG_TERM_LEAF node is inert in EG_check)
+  terms: [PV_MAX_NODES + 2] EG_Term;
+  parent: [PV_MAX_NODES + 2] int;
+  rank: [PV_MAX_NODES + 2] u8;
+  eqs: [PV_MAX_NODES * 6] EG_Pair;
+  diseqs: [PV_MAX_NODES * 4] EG_Pair;
+  eq_n := 0;
+  deq_n := 1;
+  diseqs[0] = EG_Pair.{a = n, b = n + 1};
+
+  for i: 0..<n {
+    nd := nodes[i];
+    if nd.op == PV_OP_CONST {
+      val := nd.imm & PV_mask(nd.width);
+      if nd.width == 1 {
+        eqs[eq_n] = EG_Pair.{a = i, b = ifx val != 0 then n else n + 1};
+        eq_n += 1;
+      }
+      matched_const := false;
+      for p: 0..<i {
+        if nodes[p].op == PV_OP_CONST && nodes[p].width == nd.width {
+          pval := nodes[p].imm & PV_mask(nd.width);
+          if pval == val {
+            eqs[eq_n] = EG_Pair.{a = p, b = i};
+            eq_n += 1;
+            matched_const = true;
+            break;
+          }
+        }
+      }
+      if !matched_const {
+        for p: 0..<i {
+          if nodes[p].op == PV_OP_CONST && nodes[p].width == nd.width {
+            if deq_n < diseqs.count { // mutant: equivalent (defensive cap on distinct-constant disequalities)
+              diseqs[deq_n] = EG_Pair.{a = p, b = i};
+              deq_n += 1;
+            }
+          }
+        }
+      }
+    } else if nd.op == PV_OP_VAR || nd.op == PV_OP_ARR_VAR {
+      lid := cast(u64) PV_leaf_id(nd);
+      terms[i] = EG_Term.{kind = EG_TERM_OP, tag = PV_eg_pack2(nd.op, lid)};
+    } else if nd.op == PV_OP_SELECT {
+      terms[i] = EG_Term.{kind = EG_TERM_SELECT, arity = 2, args = [3] int.[nd.a, nd.b, nd.c]};
+    } else if nd.op == PV_OP_STORE {
+      terms[i] = EG_Term.{kind = EG_TERM_STORE, arity = 3, args = [3] int.[nd.a, nd.b, nd.c]};
+    } else if nd.op == PV_OP_UF_APP && nd.imm <= 4294967295 && nd.flags <= 65535 {
+      ar := cast(u32) PV_uf_arity(nd);
+      terms[i] = EG_Term.{kind = EG_TERM_OP, tag = PV_eg_tag(nd.op, nd.width, nd.flags, nd.imm), arity = ar, args = [3] int.[nd.a, nd.b, nd.c]};
+    } else if nd.op != PV_OP_NOP && nd.op != PV_OP_UF_APP {
+      ar := PV_op_arity(nd);
+      terms[i] = EG_Term.{kind = EG_TERM_OP, tag = PV_eg_op_tag(nd.op, nd.width, nd.flags), arity = ar, args = [3] int.[nd.a, nd.b, nd.c]};
+    }
+  }
+
+  for f: facts {
+    nd := nodes[f.node];
+    eqs[eq_n] = EG_Pair.{a = f.node, b = ifx f.pol then n else n + 1};
+    eq_n += 1;
+    if (nd.op == PV_OP_EQ && f.pol) || (nd.op == PV_OP_NE && !f.pol) {
+      eqs[eq_n] = EG_Pair.{a = nd.a, b = nd.b};
+      eq_n += 1;
+    } else if (nd.op == PV_OP_EQ && !f.pol) || (nd.op == PV_OP_NE && f.pol) {
+      if deq_n < diseqs.count { // mutant: equivalent (defensive cap on disequalities)
+        diseqs[deq_n] = EG_Pair.{a = nd.a, b = nd.b};
+        deq_n += 1;
+      }
+    }
+  }
+
+  g := EG_init(parent[..], rank[..], total_n);
+  eg_res := EG_check(g, terms[0..<total_n], eqs[0..<eq_n], diseqs[0..<deq_n], max_steps);
+  if eg_res.status == EG_UNSAT {
+    return PV_Result.{status = PV_STATUS_UNSAT, engine = PV_ENGINE_EGRAPH, steps_used = eg_res.steps_used};
+  }
+  return PV_Result.{status = PV_STATUS_BUDGET, engine = PV_ENGINE_EGRAPH, steps_used = eg_res.steps_used};
+}
+
+PV_lin_neg :: (lin: OM_Ineq, nvars: int) -> OM_Ineq? #effects(reads, writes, traps) {
+  out := OM_Ineq.{};
+  nc := try sub_checked(cast(s64) 0, lin.c);
+  out.c = nc;
+  for j: 0..<nvars {
+    nj := try sub_checked(cast(s64) 0, lin.coeffs[j]);
+    out.coeffs[j] = nj;
+  }
+  return some(out);
+}
+
+PV_lin_add :: (a: OM_Ineq, b: OM_Ineq, nvars: int) -> OM_Ineq? #effects(reads, writes, traps) {
+  out := OM_Ineq.{};
+  sc := try add_checked(a.c, b.c);
+  out.c = sc;
+  for j: 0..<nvars {
+    sj := try add_checked(a.coeffs[j], b.coeffs[j]);
+    out.coeffs[j] = sj;
+  }
+  return some(out);
+}
+
+PV_emit_lin_diff :: (
+  ineqs: [] OM_Ineq,
+  count: int,
+  lhs: OM_Ineq,
+  rhs: OM_Ineq,
+  is_strict: bool,
+  nvars: int
+) -> int #effects(reads, writes, traps) {
+  if count >= ineqs.count { return count; }
+  nb := PV_lin_neg(rhs, nvars);
+  switch nb {
+    case some(neg_r) {
+      diff := PV_lin_add(lhs, neg_r, nvars);
+      switch diff {
+        case some(d) {
+          c_opt := ifx is_strict then add_checked(d.c, cast(s64) 1) else some(d.c);
+          switch c_opt {
+            case some(cv) {
+              row := d;
+              row.c = cv;
+              ineqs[count] = row;
+              return count + 1;
+            }
+            case none { return count; }
+          }
+        }
+        case none { return count; }
+      }
+    }
+    case none { return count; }
+  }
+}
+
+// Engine 2: Sound overflow-free Presburger / QF_LIA linear-inequality refutation.
+PV_try_omega :: (
+  nodes: [] const PV_Node,
+  sort: [] const u8,
+  facts: [] const PV_LitFact,
+  max_steps: u64
+) -> PV_Result #effects(reads, writes, traps) {
+  n := nodes.count;
+  lo_s: [PV_MAX_NODES] s64;
+  hi_s: [PV_MAX_NODES] s64;
+
+  for i: 0..<n {
+    if sort[i] == 1 {
+      nd := nodes[i];
+      if nd.op == PV_OP_CONST {
+        cv := PV_sext_s64(nd.imm, nd.width);
+        lo_s[i] = cv;
+        hi_s[i] = cv;
+      } else {
+        lo_s[i] = PV_type_min_s(nd.width);
+        hi_s[i] = PV_type_max_s(nd.width);
+      }
+    }
+  }
+
+  for f: facts {
+    nd := nodes[f.node];
+    if (nd.op == PV_OP_SLT && f.pol) || (nd.op == PV_OP_SLE && !f.pol) {
+      lhs := ifx f.pol then nd.a else nd.b;
+      rhs := ifx f.pol then nd.b else nd.a;
+      if hi_s[rhs] > PV_type_min_s(nodes[rhs].width) {
+        cand_hi := hi_s[rhs] - 1;
+        if cand_hi < hi_s[lhs] { // mutant: equivalent (< vs <= writes equal bound)
+          hi_s[lhs] = cand_hi;
+        }
+      }
+      if lo_s[lhs] < PV_type_max_s(nodes[lhs].width) {
+        cand_lo := lo_s[lhs] + 1;
+        if cand_lo > lo_s[rhs] { // mutant: equivalent (> vs >= writes equal bound)
+          lo_s[rhs] = cand_lo;
+        }
+      }
+    } else if (nd.op == PV_OP_SLE && f.pol) || (nd.op == PV_OP_SLT && !f.pol) {
+      lhs := ifx f.pol then nd.a else nd.b;
+      rhs := ifx f.pol then nd.b else nd.a;
+      if hi_s[rhs] < hi_s[lhs] { // mutant: equivalent (< vs <= writes equal bound)
+        hi_s[lhs] = hi_s[rhs];
+      }
+      if lo_s[lhs] > lo_s[rhs] { // mutant: equivalent (> vs >= writes equal bound)
+        lo_s[rhs] = lo_s[lhs];
+      }
+    }
+  }
+
+  lin: [PV_MAX_NODES] OM_Ineq;
+  has_lin: [PV_MAX_NODES] bool;
+  om_nvars := 0;
+  ineqs: [192] OM_Ineq;
+  ineq_n := 0;
+
+  for i: 0..<n {
+    if sort[i] != 1 {
+      continue;
+    }
+    nd := nodes[i];
+    tmin := PV_type_min_s(nd.width);
+    tmax := PV_type_max_s(nd.width);
+    built := false;
+
+    if nd.op == PV_OP_CONST {
+      lin[i] = OM_Ineq.{c = PV_sext_s64(nd.imm, nd.width)};
+      has_lin[i] = true;
+      built = true;
+    } else if nd.op == PV_OP_BV_SEXT && has_lin[nd.a] {
+      lin[i] = lin[nd.a];
+      lo_s[i] = lo_s[nd.a];
+      hi_s[i] = hi_s[nd.a];
+      has_lin[i] = true;
+      built = true;
+    } else if (nd.op == PV_OP_BV_ADD || nd.op == PV_OP_BV_SUB) && has_lin[nd.a] && has_lin[nd.b] {
+      is_sub := nd.op == PV_OP_BV_SUB;
+      ovf_op := ifx is_sub then cast(u32) PV_OP_SUB_OVF_S else cast(u32) PV_OP_ADD_OVF_S;
+      ovf_free := false;
+      for f: facts {
+        fnd := nodes[f.node];
+        if !f.pol && fnd.op == ovf_op && fnd.a == nd.a && fnd.b == nd.b {
+          ovf_free = true;
+        }
+      }
+      if !ovf_free {
+        lo_r := ifx is_sub then sub_checked(lo_s[nd.a], hi_s[nd.b]) else add_checked(lo_s[nd.a], lo_s[nd.b]);
+        hi_r := ifx is_sub then sub_checked(hi_s[nd.a], lo_s[nd.b]) else add_checked(hi_s[nd.a], hi_s[nd.b]);
+        switch lo_r {
+          case some(lv) {
+            switch hi_r {
+              case some(hv) {
+                if lv >= tmin && hv <= tmax {
+                  ovf_free = true;
+                  lo_s[i] = lv;
+                  hi_s[i] = hv;
+                }
+              }
+              case none {}
+            }
+          }
+          case none {}
+        }
+      }
+      if ovf_free {
+        rhs_opt := ifx is_sub then PV_lin_neg(lin[nd.b], om_nvars) else some(lin[nd.b]);
+        switch rhs_opt {
+          case some(rhs_l) {
+            comb := PV_lin_add(lin[nd.a], rhs_l, om_nvars);
+            switch comb {
+              case some(res_lin) {
+                lin[i] = res_lin;
+                has_lin[i] = true;
+                built = true;
+              }
+              case none {}
+            }
+          }
+          case none {}
+        }
+      }
+    }
+
+    if !built {
+      reused := false;
+      if nd.op == PV_OP_VAR {
+        vid := PV_leaf_id(nd);
+        for p: 0..<i {
+          if nodes[p].op == PV_OP_VAR && PV_leaf_id(nodes[p]) == vid && has_lin[p] {
+            lin[i] = lin[p];
+            has_lin[i] = true;
+            reused = true;
+            break;
+          }
+        }
+      }
+      if !reused && om_nvars < OM_MAX_VARS {
+        v_slot := om_nvars;
+        om_nvars += 1;
+        row_v := OM_Ineq.{};
+        row_v.coeffs[v_slot] = 1;
+        lin[i] = row_v;
+        has_lin[i] = true;
+      }
+    }
+  }
+
+  for f: facts {
+    nd := nodes[f.node];
+    if (nd.op == PV_OP_SLT && f.pol) || (nd.op == PV_OP_SLE && !f.pol) {
+      lhs := ifx f.pol then nd.a else nd.b;
+      rhs := ifx f.pol then nd.b else nd.a;
+      if has_lin[lhs] && has_lin[rhs] {
+        ineq_n = PV_emit_lin_diff(ineqs[..], ineq_n, lin[lhs], lin[rhs], true, om_nvars);
+      }
+    } else if (nd.op == PV_OP_SLE && f.pol) || (nd.op == PV_OP_SLT && !f.pol) {
+      lhs := ifx f.pol then nd.a else nd.b;
+      rhs := ifx f.pol then nd.b else nd.a;
+      if has_lin[lhs] && has_lin[rhs] {
+        ineq_n = PV_emit_lin_diff(ineqs[..], ineq_n, lin[lhs], lin[rhs], false, om_nvars);
+      }
+    } else if (nd.op == PV_OP_EQ && f.pol) || (nd.op == PV_OP_NE && !f.pol) {
+      if has_lin[nd.a] && has_lin[nd.b] {
+        ineq_n = PV_emit_lin_diff(ineqs[..], ineq_n, lin[nd.a], lin[nd.b], false, om_nvars);
+        ineq_n = PV_emit_lin_diff(ineqs[..], ineq_n, lin[nd.b], lin[nd.a], false, om_nvars);
+      }
+    }
+  }
+
+  work_a: [64] OM_Ineq;
+  work_b: [64] OM_Ineq;
+  om_res := OM_check(ineqs[0..<ineq_n], om_nvars, work_a[..], work_b[..], max_steps);
+  if om_res.status == OM_UNSAT {
+    return PV_Result.{status = PV_STATUS_UNSAT, engine = PV_ENGINE_OMEGA, steps_used = om_res.steps_used};
+  }
+  return PV_Result.{status = PV_STATUS_BUDGET, engine = PV_ENGINE_OMEGA, steps_used = om_res.steps_used};
+}
+
+// Independent concrete semantic evaluator for the entire 45-opcode QF_AUFBV DAG.
+// Invariant: every scalar slot `vals_scratch[k]` (`k < i`) is already masked to `PV_mask(nodes[k].width)`.
+PV_eval_dag :: (
+  nodes: [] const PV_Node,
+  root: int,
+  var_vals: [] const u64,
+  reads: [] const PV_ReadWitness,
+  uf_vals: [] const u64,
+  vals_scratch: [] u64
+) -> bool #effects(reads, writes, traps) {
+  n := nodes.count;
+  if root < 0 || root >= n || vals_scratch.count < n || uf_vals.count < n {
+    return false;
+  }
+  for p: 0..<reads.count {
+    for q: p + 1..<reads.count {
+      if reads[p].arr_id == reads[q].arr_id && reads[p].idx_bits == reads[q].idx_bits && reads[p].val_bits != reads[q].val_bits {
+        return false;
+      }
+    }
+  }
+
+  for i: 0..<n {
+    nd := nodes[i];
+    op := nd.op;
+    if op == PV_OP_NOP || op == PV_OP_ARR_VAR || op == PV_OP_STORE {
+      continue;
+    }
+    m := PV_mask(nd.width);
+    res: u64;
+
+    if op == PV_OP_CONST {
+      res = nd.imm & m;
+    } else if op == PV_OP_VAR {
+      vid := PV_leaf_id(nd);
+      if vid < 0 || vid >= var_vals.count { return false; }
+      res = var_vals[vid] & m;
+    } else if op == PV_OP_NOT {
+      res = vals_scratch[nd.a] ^ 1;
+    } else if op == PV_OP_AND || op == PV_OP_BV_AND {
+      res = vals_scratch[nd.a] & vals_scratch[nd.b];
+    } else if op == PV_OP_OR || op == PV_OP_BV_OR {
+      res = vals_scratch[nd.a] | vals_scratch[nd.b];
+    } else if op == PV_OP_XOR || op == PV_OP_BV_XOR {
+      res = vals_scratch[nd.a] ^ vals_scratch[nd.b];
+    } else if op == PV_OP_IMP {
+      res = (vals_scratch[nd.a] ^ 1) | vals_scratch[nd.b];
+    } else if op == PV_OP_IFF {
+      res = (vals_scratch[nd.a] ^ vals_scratch[nd.b]) ^ 1;
+    } else if op == PV_OP_ITE {
+      res = ifx vals_scratch[nd.a] != 0 then vals_scratch[nd.b] else vals_scratch[nd.c];
+    } else if op == PV_OP_BV_NOT {
+      res = vals_scratch[nd.a] ^ m;
+    } else if op == PV_OP_BV_NEG {
+      res = sub_wrap(cast(u64) 0, vals_scratch[nd.a]) & m;
+    } else if op == PV_OP_BV_ADD {
+      res = add_wrap(vals_scratch[nd.a], vals_scratch[nd.b]) & m;
+    } else if op == PV_OP_BV_SUB {
+      res = sub_wrap(vals_scratch[nd.a], vals_scratch[nd.b]) & m;
+    } else if op == PV_OP_BV_MUL {
+      res = mul_wrap(vals_scratch[nd.a], vals_scratch[nd.b]) & m;
+    } else if op == PV_OP_BV_UDIV || op == PV_OP_BV_UREM {
+      va := vals_scratch[nd.a];
+      vb := vals_scratch[nd.b];
+      if vb == 0 {
+        res = ifx op == PV_OP_BV_UDIV then m else va;
+      } else {
+        res = ifx op == PV_OP_BV_UDIV then va / vb else va % vb;
+      }
+    } else if op == PV_OP_BV_SDIV || op == PV_OP_BV_SREM {
+      sa := PV_sext_s64(vals_scratch[nd.a], nd.width);
+      sb := PV_sext_s64(vals_scratch[nd.b], nd.width);
+      tmin := PV_type_min_s(nd.width);
+      if sb == 0 {
+        res = ifx op == PV_OP_BV_SDIV then (ifx sa < 0 then cast(u64) 1 else m) else vals_scratch[nd.a];
+      } else if sa == tmin && sb == -1 {
+        res = ifx op == PV_OP_BV_SDIV then vals_scratch[nd.a] else cast(u64) 0;
+      } else {
+        sq := ifx op == PV_OP_BV_SDIV then sa / sb else sa % sb;
+        res = (cast,trunc(u64) sq) & m;
+      }
+    } else if op == PV_OP_BV_SHL || op == PV_OP_BV_LSHR {
+      va := vals_scratch[nd.a];
+      vb := vals_scratch[nd.b];
+      res = ifx vb >= cast(u64) nd.width then cast(u64) 0 else ifx op == PV_OP_BV_SHL then (va << vb) & m else va >> vb;
+    } else if op == PV_OP_BV_ASHR {
+      sa := PV_sext_s64(vals_scratch[nd.a], nd.width);
+      vb := vals_scratch[nd.b];
+      if vb >= cast(u64) nd.width {
+        res = ifx sa < 0 then m else cast(u64) 0;
+      } else {
+        res = (cast,trunc(u64) (sa >> cast(s64) vb)) & m;
+      }
+    } else if op == PV_OP_BV_ZEXT || op == PV_OP_BV_TRUNC {
+      res = vals_scratch[nd.a] & m;
+    } else if op == PV_OP_BV_SEXT {
+      res = PV_sext_u64(vals_scratch[nd.a], nodes[nd.a].width) & m;
+    } else if op >= PV_OP_EQ && op <= PV_OP_ULE {
+      va := vals_scratch[nd.a];
+      vb := vals_scratch[nd.b];
+      ok_cmp := ifx op == PV_OP_EQ then va == vb
+        else ifx op == PV_OP_NE then va != vb
+        else ifx op == PV_OP_ULT then va < vb
+        else va <= vb;
+      res = ifx ok_cmp then cast(u64) 1 else cast(u64) 0;
+    } else if op == PV_OP_SLT || op == PV_OP_SLE {
+      w := nodes[nd.a].width;
+      sa := PV_sext_s64(vals_scratch[nd.a], w);
+      sb := PV_sext_s64(vals_scratch[nd.b], w);
+      ok_scmp := ifx op == PV_OP_SLT then sa < sb else sa <= sb;
+      res = ifx ok_scmp then cast(u64) 1 else cast(u64) 0;
+    } else if op == PV_OP_ADD_OVF_S || op == PV_OP_SUB_OVF_S || op == PV_OP_MUL_OVF_S {
+      w := nodes[nd.a].width;
+      sa := PV_sext_s64(vals_scratch[nd.a], w);
+      sb := PV_sext_s64(vals_scratch[nd.b], w);
+      tmin := PV_type_min_s(w);
+      tmax := PV_type_max_s(w);
+      opt_r := ifx op == PV_OP_ADD_OVF_S then add_checked(sa, sb)
+        else ifx op == PV_OP_SUB_OVF_S then sub_checked(sa, sb)
+        else mul_checked(sa, sb);
+      ovf := true;
+      switch opt_r {
+        case some(rv) {
+          ovf = rv < tmin || rv > tmax;
+        }
+        case none {}
+      }
+      res = ifx ovf then cast(u64) 1 else cast(u64) 0;
+    } else if op == PV_OP_NEG_OVF_S {
+      w := nodes[nd.a].width;
+      res = ifx PV_sext_s64(vals_scratch[nd.a], w) == PV_type_min_s(w) then cast(u64) 1 else cast(u64) 0;
+    } else if op == PV_OP_ADD_OVF_U {
+      w := nodes[nd.a].width;
+      va := vals_scratch[nd.a];
+      vb := vals_scratch[nd.b];
+      ovf := ifx w == 64 then (add_checked(va, vb) == null) else ((va + vb) > PV_mask(w));
+      res = ifx ovf then cast(u64) 1 else cast(u64) 0;
+    } else if op == PV_OP_SUB_OVF_U {
+      res = ifx vals_scratch[nd.a] < vals_scratch[nd.b] then cast(u64) 1 else cast(u64) 0;
+    } else if op == PV_OP_MUL_OVF_U {
+      w := nodes[nd.a].width;
+      wide := mul_wide(vals_scratch[nd.a], vals_scratch[nd.b]);
+      ovf := wide.hi != 0 || wide.lo > PV_mask(w);
+      res = ifx ovf then cast(u64) 1 else cast(u64) 0;
+    } else if op == PV_OP_SELECT {
+      q_idx := vals_scratch[nd.b];
+      cur := nd.a;
+      found_store := false;
+      while nodes[cur].op == PV_OP_STORE {
+        st_node := nodes[cur];
+        if vals_scratch[st_node.b] == q_idx {
+          res = vals_scratch[st_node.c];
+          found_store = true;
+          break;
+        }
+        cur = st_node.a;
+      }
+      if !found_store {
+        aid := PV_leaf_id(nodes[cur]);
+        found_read := false;
+        for r: reads {
+          if r.arr_id == aid && r.idx_bits == q_idx {
+            res = r.val_bits & m;
+            found_read = true;
+            break;
+          }
+        }
+        if !found_read {
+          return false;
+        }
+      }
+    } else {
+      res = uf_vals[i] & m;
+      ar := PV_uf_arity(nd);
+      my_args := [3] int.[nd.a, nd.b, nd.c];
+      for p: 0..<i {
+        if nodes[p].op == PV_OP_UF_APP && nodes[p].imm == nd.imm && nodes[p].flags == nd.flags {
+          p_args := [3] int.[nodes[p].a, nodes[p].b, nodes[p].c];
+          same_args := true;
+          for k: 0..<ar {
+            if vals_scratch[p_args[k]] != vals_scratch[my_args[k]] {
+              same_args = false;
+              break;
+            }
+          }
+          if same_args && vals_scratch[p] != res {
+            return false;
+          }
+        }
+      }
+    }
+    vals_scratch[i] = res;
+  }
+  return vals_scratch[root] == 1;
+}
+
+PV_finish_sat :: (
+  nodes: [] const PV_Node,
+  root: int,
+  var_vals: [] const u64,
+  reads: [] const PV_ReadWitness,
+  uf_vals: [] const u64,
+  vals_scratch: [] u64,
+  steps_used: u64
+) -> PV_Result #effects(reads, writes, traps) {
+  if !PV_eval_dag(nodes, root, var_vals, reads, uf_vals, vals_scratch) {
+    return PV_Result.{status = PV_STATUS_BUDGET, engine = PV_ENGINE_BITBLAST, steps_used = steps_used};
+  }
+  return PV_Result.{status = PV_STATUS_SAT, engine = PV_ENGINE_BITBLAST, steps_used = steps_used, read_count = reads.count};
+}
+
+PV_bit1 :: (lit: s32) -> BB_Vec #effects(computes, traps) {
+  v := BB_Vec.{width = 1};
+  v.bits[0] = lit;
+  return v;
+}
+
+PV_bitblast_core :: (
+  nodes: [] const PV_Node,
+  root: int,
+  var_count: int,
+  prior_steps: u64,
+  rem_steps: u64,
+  var_model_out: [] u64,
+  read_model_out: [] PV_ReadWitness,
+  cnf: CNF_Formula,
+  ws: CDCL_Workspace,
+  arena_exhausted_out: [] bool
+) -> PV_Result #effects(reads, writes, traps) {
+  arena_exhausted_out[0] = false;
+  n := nodes.count;
+  node_bv: [PV_MAX_NODES] BB_Vec;
+  var_bvs: [PV_MAX_USER_VARS] BB_Vec;
+  var_alloc: [PV_MAX_USER_VARS] bool;
+
+  read_arr_ids: [PV_MAX_READS] int;
+  read_idx_nodes: [PV_MAX_READS] int;
+  read_val_bvs: [PV_MAX_READS] BB_Vec;
+  read_items: [PV_MAX_READS] EG_Term;
+  raw_read_n := 0;
+
+  uf_nodes: [PV_MAX_NODES] int;
+  uf_items: [PV_MAX_NODES] EG_Term;
+  uf_n := 0;
+
+  store_chain: [PV_MAX_NODES] int;
+
+  for i: 0..<n {
+    nd := nodes[i];
+    op := nd.op;
+    if op == PV_OP_NOP || op == PV_OP_ARR_VAR || op == PV_OP_STORE {
+      continue;
+    }
+    if op == PV_OP_CONST {
+      node_bv[i] = BB_const(cnf, nd.imm, nd.width);
+    } else if op == PV_OP_VAR {
+      vid := PV_leaf_id(nd);
+      if !var_alloc[vid] {
+        var_bvs[vid] = BB_var(cnf, nd.width);
+        var_alloc[vid] = true;
+      }
+      node_bv[i] = var_bvs[vid];
+    } else if op == PV_OP_NOT || op == PV_OP_BV_NOT {
+      node_bv[i] = BB_not(cnf, node_bv[nd.a]);
+    } else if op == PV_OP_AND || op == PV_OP_BV_AND {
+      node_bv[i] = BB_and(cnf, node_bv[nd.a], node_bv[nd.b]);
+    } else if op == PV_OP_OR || op == PV_OP_BV_OR {
+      node_bv[i] = BB_or(cnf, node_bv[nd.a], node_bv[nd.b]);
+    } else if op == PV_OP_XOR || op == PV_OP_BV_XOR {
+      node_bv[i] = BB_xor(cnf, node_bv[nd.a], node_bv[nd.b]);
+    } else if op == PV_OP_IMP {
+      node_bv[i] = PV_bit1(CNF_or(cnf, -node_bv[nd.a].bits[0], node_bv[nd.b].bits[0]));
+    } else if op == PV_OP_IFF {
+      node_bv[i] = PV_bit1(CNF_iff(cnf, node_bv[nd.a].bits[0], node_bv[nd.b].bits[0]));
+    } else if op == PV_OP_ITE {
+      node_bv[i] = BB_ite(cnf, node_bv[nd.a].bits[0], node_bv[nd.b], node_bv[nd.c]);
+    } else if op == PV_OP_BV_NEG {
+      node_bv[i] = BB_neg(cnf, node_bv[nd.a]).vec;
+    } else if op == PV_OP_BV_ADD {
+      node_bv[i] = BB_add(cnf, node_bv[nd.a], node_bv[nd.b]).vec;
+    } else if op == PV_OP_BV_SUB {
+      node_bv[i] = BB_sub(cnf, node_bv[nd.a], node_bv[nd.b]).vec;
+    } else if op == PV_OP_BV_MUL {
+      node_bv[i] = BB_mul(cnf, node_bv[nd.a], node_bv[nd.b]);
+    } else if op == PV_OP_BV_UDIV || op == PV_OP_BV_UREM {
+      dr := BB_udiv_urem(cnf, node_bv[nd.a], node_bv[nd.b]);
+      node_bv[i] = ifx op == PV_OP_BV_UDIV then dr.quot else dr.rem;
+    } else if op == PV_OP_BV_SDIV || op == PV_OP_BV_SREM {
+      dr := BB_sdiv_srem(cnf, node_bv[nd.a], node_bv[nd.b]);
+      node_bv[i] = ifx op == PV_OP_BV_SDIV then dr.quot else dr.rem;
+    } else if op == PV_OP_BV_SHL {
+      node_bv[i] = BB_shl(cnf, node_bv[nd.a], node_bv[nd.b]);
+    } else if op == PV_OP_BV_LSHR {
+      node_bv[i] = BB_lshr(cnf, node_bv[nd.a], node_bv[nd.b]);
+    } else if op == PV_OP_BV_ASHR {
+      node_bv[i] = BB_ashr(cnf, node_bv[nd.a], node_bv[nd.b]);
+    } else if op == PV_OP_BV_ZEXT {
+      node_bv[i] = BB_zext(cnf, node_bv[nd.a], nd.width);
+    } else if op == PV_OP_BV_SEXT {
+      node_bv[i] = BB_sext(cnf, node_bv[nd.a], nd.width);
+    } else if op == PV_OP_BV_TRUNC {
+      node_bv[i] = BB_trunc(cnf, node_bv[nd.a], nd.width);
+    } else if op == PV_OP_EQ {
+      node_bv[i] = PV_bit1(BB_eq(cnf, node_bv[nd.a], node_bv[nd.b]));
+    } else if op == PV_OP_NE {
+      node_bv[i] = PV_bit1(-BB_eq(cnf, node_bv[nd.a], node_bv[nd.b]));
+    } else if op == PV_OP_ULT {
+      node_bv[i] = PV_bit1(BB_ult(cnf, node_bv[nd.a], node_bv[nd.b]));
+    } else if op == PV_OP_ULE {
+      node_bv[i] = PV_bit1(BB_ule(cnf, node_bv[nd.a], node_bv[nd.b]));
+    } else if op == PV_OP_SLT {
+      node_bv[i] = PV_bit1(BB_slt(cnf, node_bv[nd.a], node_bv[nd.b]));
+    } else if op == PV_OP_SLE {
+      node_bv[i] = PV_bit1(BB_sle(cnf, node_bv[nd.a], node_bv[nd.b]));
+    } else if op == PV_OP_ADD_OVF_S || op == PV_OP_ADD_OVF_U {
+      ar := BB_add(cnf, node_bv[nd.a], node_bv[nd.b]);
+      node_bv[i] = PV_bit1(ifx op == PV_OP_ADD_OVF_S then ar.ovf_s else ar.ovf_u);
+    } else if op == PV_OP_SUB_OVF_S || op == PV_OP_SUB_OVF_U {
+      sr := BB_sub(cnf, node_bv[nd.a], node_bv[nd.b]);
+      node_bv[i] = PV_bit1(ifx op == PV_OP_SUB_OVF_S then sr.ovf_s else sr.ovf_u);
+    } else if op == PV_OP_NEG_OVF_S {
+      node_bv[i] = PV_bit1(BB_neg(cnf, node_bv[nd.a]).ovf_s);
+    } else if op == PV_OP_MUL_OVF_S {
+      node_bv[i] = PV_bit1(BB_mul_ovf_s(cnf, node_bv[nd.a], node_bv[nd.b]));
+    } else if op == PV_OP_MUL_OVF_U {
+      node_bv[i] = PV_bit1(BB_mul_ovf_u(cnf, node_bv[nd.a], node_bv[nd.b]));
+    } else if op == PV_OP_SELECT {
+      chain_len := 0;
+      cur := nd.a;
+      while nodes[cur].op == PV_OP_STORE {
+        store_chain[chain_len] = cur;
+        chain_len += 1;
+        cur = nodes[cur].a;
+      }
+      aid := PV_leaf_id(nodes[cur]);
+      if raw_read_n >= PV_MAX_READS {
+        return PV_Result.{status = PV_STATUS_BUDGET, engine = PV_ENGINE_BITBLAST, steps_used = prior_steps};
+      }
+      base_val := BB_var(cnf, nd.width);
+      read_arr_ids[raw_read_n] = aid;
+      read_idx_nodes[raw_read_n] = nd.b;
+      read_val_bvs[raw_read_n] = base_val;
+      read_items[raw_read_n] = EG_Term.{kind = EG_TERM_SELECT, tag = cast(u64) aid};
+      raw_read_n += 1;
+
+      cur_val := base_val;
+      for k: 0..<chain_len {
+        s_node := nodes[store_chain[chain_len - 1 - k]];
+        hit_cond := BB_eq(cnf, node_bv[s_node.b], node_bv[nd.b]);
+        cur_val = BB_ite(cnf, hit_cond, node_bv[s_node.c], cur_val);
+      }
+      node_bv[i] = cur_val;
+    } else {
+      node_bv[i] = BB_var(cnf, nd.width);
+      uf_nodes[uf_n] = i;
+      uf_items[uf_n] = EG_Term.{kind = EG_TERM_OP, tag = nd.imm, arity = nd.flags};
+      uf_n += 1;
+    }
+  }
+
+  CNF_add1(cnf, node_bv[root].bits[0]);
+
+  ack_pairs: [PV_MAX_ACK_PAIRS] EG_Pair;
+  r_pair_n := EG_emit_ackermann(read_items[0..<raw_read_n], ack_pairs[..]);
+  if r_pair_n < 0 {
+    return PV_Result.{status = PV_STATUS_BUDGET, engine = PV_ENGINE_BITBLAST, steps_used = prior_steps};
+  }
+  for k: 0..<r_pair_n {
+    pa := ack_pairs[k].a;
+    pb := ack_pairs[k].b;
+    eq_idx := BB_eq(cnf, node_bv[read_idx_nodes[pa]], node_bv[read_idx_nodes[pb]]);
+    eq_val := BB_eq(cnf, read_val_bvs[pa], read_val_bvs[pb]);
+    CNF_add2(cnf, -eq_idx, eq_val);
+  }
+
+  uf_pair_n := EG_emit_ackermann(uf_items[0..<uf_n], ack_pairs[..]);
+  if uf_pair_n < 0 {
+    return PV_Result.{status = PV_STATUS_BUDGET, engine = PV_ENGINE_BITBLAST, steps_used = prior_steps};
+  }
+  for k: 0..<uf_pair_n {
+    ua := uf_nodes[ack_pairs[k].a];
+    ub := uf_nodes[ack_pairs[k].b];
+    ar := PV_uf_arity(nodes[ua]);
+    a_args := [3] int.[nodes[ua].a, nodes[ua].b, nodes[ua].c];
+    b_args := [3] int.[nodes[ub].a, nodes[ub].b, nodes[ub].c];
+    same_in := CNF_TRUE;
+    for m_idx: 0..<ar {
+      same_in = CNF_and(cnf, same_in, BB_eq(cnf, node_bv[a_args[m_idx]], node_bv[b_args[m_idx]]));
+    }
+    same_out := BB_eq(cnf, node_bv[ua], node_bv[ub]);
+    CNF_add2(cnf, -same_in, same_out);
+  }
+
+  if cnf.state[0].overflow {
+    arena_exhausted_out[0] = true;
+    return PV_Result.{status = PV_STATUS_BUDGET, engine = PV_ENGINE_BITBLAST, steps_used = prior_steps};
+  }
+
+  cdcl_res := CDCL_solve(cnf, ws, rem_steps);
+  total_steps := prior_steps + cdcl_res.steps_used;
+  if cdcl_res.status == CDCL_UNSAT {
+    return PV_Result.{status = PV_STATUS_UNSAT, engine = PV_ENGINE_BITBLAST, steps_used = total_steps};
+  }
+  if cdcl_res.status == CDCL_BUDGET {
+    if !ws.state[0].budget_hit {
+      arena_exhausted_out[0] = true;
+    }
+    return PV_Result.{status = PV_STATUS_BUDGET, engine = PV_ENGINE_BITBLAST, steps_used = total_steps};
+  }
+
+  for vid: 0..<var_count {
+    var_model_out[vid] = ifx var_alloc[vid] then BB_extract_u64(ws.assign, var_bvs[vid]) else cast(u64) 0;
+  }
+
+  reads_concrete: [PV_MAX_READS] PV_ReadWitness;
+  dedup_rc := 0;
+  for r_idx: 0..<raw_read_n {
+    aid := read_arr_ids[r_idx];
+    ibits := BB_extract_u64(ws.assign, node_bv[read_idx_nodes[r_idx]]);
+    vbits := BB_extract_u64(ws.assign, read_val_bvs[r_idx]);
+    dup := false;
+    for prev: 0..<dedup_rc {
+      if reads_concrete[prev].arr_id == aid && reads_concrete[prev].idx_bits == ibits {
+        dup = true;
+        break;
+      }
+    }
+    if !dup {
+      reads_concrete[dedup_rc] = PV_ReadWitness.{arr_id = aid, idx_bits = ibits, val_bits = vbits};
+      dedup_rc += 1;
+    }
+  }
+  copy_rc := ifx dedup_rc < read_model_out.count then dedup_rc else read_model_out.count; // mutant: equivalent (equal length)
+  for r_idx: 0..<copy_rc {
+    read_model_out[r_idx] = reads_concrete[r_idx];
+  }
+
+  uf_vals: [PV_MAX_NODES] u64;
+  for k: 0..<uf_n {
+    unode := uf_nodes[k];
+    uf_vals[unode] = BB_extract_u64(ws.assign, node_bv[unode]);
+  }
+  vals_scratch: [PV_MAX_NODES] u64;
+  return PV_finish_sat(nodes, root, var_model_out[0..<var_count], reads_concrete[0..<dedup_rc], uf_vals[0..<n], vals_scratch[0..<n], total_steps);
+}
+
+PV_run_bitblast_compact :: (
+  nodes: [] const PV_Node,
+  root: int,
+  var_count: int,
+  prior_steps: u64,
+  rem_steps: u64,
+  var_model_out: [] u64,
+  read_model_out: [] PV_ReadWitness,
+  arena_exhausted_out: [] bool
+) -> PV_Result #effects(reads, writes, traps) {
+  clauses: [4096] CNF_Clause;
+  lits: [12288] s32;
+  st: [1] CNF_State;
+  assign: [1024] s8;
+  cnf := CNF_init(clauses[..], lits[..], st[..], assign.count - 1); // mutant: equivalent (1022 vs 1023 shifts Tier-1 threshold by 1 var)
+
+  phase: [1024] s8;
+  seen: [1024] bool;
+  level: [1024] int;
+  reason: [1024] int;
+  trail: [1024] s32;
+  trail_lim: [1024] int;
+  activity: [1024] u32;
+  watch_head: [2048] int;
+  watch_next: [8192] int;
+  learnt_buf: [1024] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = assign[..], phase = phase[..], seen = seen[..], level = level[..],
+    reason = reason[..], trail = trail[..], trail_lim = trail_lim[..], activity = activity[..],
+    watch_head = watch_head[..], watch_next = watch_next[..], learnt_buf = learnt_buf[..], state = cst[..],
+  };
+
+  return PV_bitblast_core(nodes, root, var_count, prior_steps, rem_steps, var_model_out, read_model_out, cnf, ws, arena_exhausted_out);
+}
+
+PV_run_bitblast_full :: (
+  nodes: [] const PV_Node,
+  root: int,
+  var_count: int,
+  prior_steps: u64,
+  rem_steps: u64,
+  var_model_out: [] u64,
+  read_model_out: [] PV_ReadWitness
+) -> PV_Result #effects(reads, writes, traps) {
+  clauses: [49152] CNF_Clause;
+  lits: [147456] s32;
+  st: [1] CNF_State;
+  assign: [16384] s8;
+  cnf := CNF_init(clauses[..], lits[..], st[..], assign.count - 1); // mutant: equivalent (16382 vs 16383 shifts Tier-2 cap by 1 var)
+
+  phase: [16384] s8;
+  seen: [16384] bool;
+  level: [16384] int;
+  reason: [16384] int;
+  trail: [16384] s32;
+  trail_lim: [16384] int;
+  activity: [16384] u32;
+  watch_head: [32768] int;
+  watch_next: [98304] int;
+  learnt_buf: [16384] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = assign[..], phase = phase[..], seen = seen[..], level = level[..],
+    reason = reason[..], trail = trail[..], trail_lim = trail_lim[..], activity = activity[..],
+    watch_head = watch_head[..], watch_next = watch_next[..], learnt_buf = learnt_buf[..], state = cst[..],
+  };
+
+  exhausted: [1] bool;
+  return PV_bitblast_core(nodes, root, var_count, prior_steps, rem_steps, var_model_out, read_model_out, cnf, ws, exhausted[..]);
+}
+
+PV_solve :: (
+  nodes: [] const PV_Node,
+  root: int,
+  var_count: int,
+  max_steps: u64,
+  var_model_out: [] u64,
+  read_model_out: [] PV_ReadWitness
+) -> PV_Result #export_c #effects(reads, writes, traps) {
+  sort: [PV_MAX_NODES] u8;
+  arr_base: [PV_MAX_NODES] int;
+  if !PV_validate_dag(nodes, root, var_count, var_model_out, sort[..], arr_base[..]) {
+    return PV_Result.{status = PV_STATUS_INVALID};
+  }
+  if max_steps == 0 {
+    return PV_Result.{status = PV_STATUS_BUDGET};
+  }
+
+  facts: [PV_MAX_NODES * 2] PV_LitFact;
+  fact_n := PV_collect_conjuncts(nodes, root, facts[..]);
+
+  eg_budget := ifx max_steps / 8 > 0 then max_steps / 8 else cast(u64) 1; // mutant: equivalent (at max_steps == 8 both yield 1)
+  eg_res := PV_try_egraph(nodes, facts[0..<fact_n], eg_budget);
+  if eg_res.status == PV_STATUS_UNSAT {
+    return eg_res;
+  }
+  steps_so_far := eg_res.steps_used;
+  if steps_so_far >= max_steps {
+    return PV_Result.{status = PV_STATUS_BUDGET, engine = PV_ENGINE_EGRAPH, steps_used = steps_so_far};
+  }
+
+  rem_after_eg := max_steps - steps_so_far;
+  om_budget := ifx rem_after_eg / 4 > 0 then rem_after_eg / 4 else cast(u64) 1; // mutant: equivalent (at rem_after_eg == 4 both yield 1)
+  om_res := PV_try_omega(nodes, sort[0..<nodes.count], facts[0..<fact_n], om_budget);
+  steps_so_far += om_res.steps_used;
+  if om_res.status == PV_STATUS_UNSAT {
+    return PV_Result.{status = PV_STATUS_UNSAT, engine = PV_ENGINE_OMEGA, steps_used = steps_so_far};
+  }
+  if steps_so_far >= max_steps {
+    return PV_Result.{status = PV_STATUS_BUDGET, engine = PV_ENGINE_OMEGA, steps_used = steps_so_far};
+  }
+
+  rem_for_bb := max_steps - steps_so_far;
+  exhausted: [1] bool;
+  res_c := PV_run_bitblast_compact(nodes, root, var_count, steps_so_far, rem_for_bb, var_model_out, read_model_out, exhausted[..]);
+  if exhausted[0] {
+    return PV_run_bitblast_full(nodes, root, var_count, steps_so_far, rem_for_bb, var_model_out, read_model_out);
+  }
+  return res_c;
+}
+
+#test "PV opcode constants and scalar/leaf/arity helpers" {
+  #assert PV_OP_NOP == 0 && PV_OP_CONST == 1 && PV_OP_VAR == 2 && PV_OP_ARR_VAR == 3;
+  #assert PV_OP_NOT == 4 && PV_OP_AND == 5 && PV_OP_OR == 6 && PV_OP_XOR == 7;
+  #assert PV_OP_IMP == 8 && PV_OP_IFF == 9 && PV_OP_ITE == 10;
+  #assert PV_OP_BV_NOT == 11 && PV_OP_BV_NEG == 12 && PV_OP_BV_ADD == 13 && PV_OP_BV_SUB == 14;
+  #assert PV_OP_BV_MUL == 15 && PV_OP_BV_UDIV == 16 && PV_OP_BV_SDIV == 17;
+  #assert PV_OP_BV_UREM == 18 && PV_OP_BV_SREM == 19 && PV_OP_BV_AND == 20;
+  #assert PV_OP_BV_OR == 21 && PV_OP_BV_XOR == 22 && PV_OP_BV_SHL == 23;
+  #assert PV_OP_BV_LSHR == 24 && PV_OP_BV_ASHR == 25 && PV_OP_BV_ZEXT == 26;
+  #assert PV_OP_BV_SEXT == 27 && PV_OP_BV_TRUNC == 28;
+  #assert PV_OP_EQ == 29 && PV_OP_NE == 30 && PV_OP_ULT == 31 && PV_OP_ULE == 32;
+  #assert PV_OP_SLT == 33 && PV_OP_SLE == 34;
+  #assert PV_OP_ADD_OVF_S == 35 && PV_OP_ADD_OVF_U == 36;
+  #assert PV_OP_SUB_OVF_S == 37 && PV_OP_SUB_OVF_U == 38;
+  #assert PV_OP_NEG_OVF_S == 39 && PV_OP_MUL_OVF_S == 40 && PV_OP_MUL_OVF_U == 41;
+  #assert PV_OP_SELECT == 42 && PV_OP_STORE == 43 && PV_OP_UF_APP == 44;
+  #assert PV_STATUS_UNSAT == 0 && PV_STATUS_SAT == 1 && PV_STATUS_BUDGET == 2 && PV_STATUS_INVALID == 3;
+
+  #assert PV_mask(1) == 1;
+  #assert PV_mask(8) == 255;
+  #assert PV_mask(16) == 65535;
+  #assert PV_mask(32) == 4294967295;
+  #assert PV_mask(64) == 18446744073709551615;
+
+  #assert PV_sext_u64(0, 1) == 0;
+  #assert PV_sext_u64(1, 1) == 18446744073709551615;
+  #assert PV_sext_u64(3, 1) == 18446744073709551615;
+  #assert PV_sext_u64(2, 1) == 0;
+  #assert PV_sext_u64(127, 8) == 127;
+  #assert PV_sext_u64(128, 8) == 18446744073709551488;
+  #assert PV_sext_s64(255, 8) == -1;
+  #assert PV_sext_s64(128, 8) == -128;
+  #assert PV_sext_s64(127, 8) == 127;
+  #assert PV_sext_s64(18446744073709551615, 64) == -1;
+  #assert PV_sext_s64(9223372036854775807, 64) == 9223372036854775807;
+
+  #assert PV_type_min_s(1) == -1 && PV_type_max_s(1) == 0;
+  #assert PV_type_min_s(8) == -128 && PV_type_max_s(8) == 127;
+  #assert PV_type_min_s(16) == -32768 && PV_type_max_s(16) == 32767;
+  #assert PV_type_min_s(32) == -2147483648 && PV_type_max_s(32) == 2147483647;
+  #assert PV_type_min_s(64) == -9223372036854775807 - 1 && PV_type_max_s(64) == 9223372036854775807;
+
+  #assert PV_leaf_id(PV_Node.{a = -1, imm = 0}) == 0;
+  #assert PV_leaf_id(PV_Node.{a = 0, imm = 0}) == 0;
+  #assert PV_leaf_id(PV_Node.{a = 7, imm = 0}) == 7;
+  #assert PV_leaf_id(PV_Node.{a = -2, imm = 0}) == -2;
+  #assert PV_leaf_id(PV_Node.{a = -1, imm = 1}) == 1;
+  #assert PV_leaf_id(PV_Node.{a = 9, imm = 2147483647}) == 2147483647;
+  #assert PV_leaf_id(PV_Node.{a = 0, imm = 2147483648}) == -1;
+
+  #assert PV_uf_arity(PV_Node.{a = -1, b = -1, c = -1}) == 0;
+  #assert PV_uf_arity(PV_Node.{a = -1, b = 0, c = -1}) == -1;
+  #assert PV_uf_arity(PV_Node.{a = -1, b = -1, c = 0}) == -1;
+  #assert PV_uf_arity(PV_Node.{a = 0, b = -1, c = -1}) == 1;
+  #assert PV_uf_arity(PV_Node.{a = 0, b = -1, c = 1}) == -1;
+  #assert PV_uf_arity(PV_Node.{a = 0, b = 1, c = -1}) == 2;
+  #assert PV_uf_arity(PV_Node.{a = 0, b = 1, c = 2}) == 3;
+
+  #assert PV_op_arity(PV_Node.{op = PV_OP_NOT}) == 1;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_AND}) == 2;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_IFF}) == 2;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_ITE}) == 3;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_BV_NOT}) == 1;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_BV_NEG}) == 1;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_BV_ADD}) == 2;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_BV_ASHR}) == 2;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_BV_ZEXT}) == 1;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_BV_SEXT}) == 1;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_BV_TRUNC}) == 1;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_EQ}) == 2;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_SUB_OVF_U}) == 2;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_NEG_OVF_S}) == 1;
+  #assert PV_op_arity(PV_Node.{op = PV_OP_MUL_OVF_S}) == 2;
+
+  sorts := [3] u8.[1, 2, 0];
+  #assert !PV_valid_ref(sorts[..], -1, 2, 1);
+  #assert PV_valid_ref(sorts[..], 0, 2, 1);
+  #assert !PV_valid_ref(sorts[..], 0, 2, 2);
+  #assert PV_valid_ref(sorts[..], 1, 2, 2);
+  #assert !PV_valid_ref(sorts[..], 1, 1, 2);
+
+  b1 := PV_bit1(-5);
+  #assert b1.width == 1 && b1.bits[0] == -5 && b1.bits[1] == 0;
+  #assert PV_eg_pack2(128, 7) == 0x8000000000000007;
+  #assert PV_eg_op_tag(128, 128, 5) == 0x8080000000000005;
+  #assert PV_eg_tag(1, 2, 3, 4) == 72620556876251140;
+  #assert PV_eg_tag(128, 128, 32768, 1) == 0x8080800000000001;
+}
+
+#test "PV_validate_dag global bounds, leaf widths, and scalar operator boundaries" {
+  sort_buf: [PV_MAX_NODES + 1] u8;
+  abase_buf: [PV_MAX_NODES + 1] int;
+  vm: [PV_MAX_USER_VARS + 1] u64;
+  max_dag: [PV_MAX_NODES + 1] PV_Node;
+  for k: 0..<max_dag.count {
+    max_dag[k] = PV_Node.{op = PV_OP_CONST, width = 1, imm = 1};
+  }
+  #assert !PV_validate_dag(max_dag[0..<0], 0, 0, vm[..], sort_buf[..], abase_buf[..]);
+  #assert PV_validate_dag(max_dag[0..<PV_MAX_NODES], PV_MAX_NODES - 1, PV_MAX_USER_VARS, vm[0..<PV_MAX_USER_VARS], sort_buf[..], abase_buf[..]);
+  #assert !PV_validate_dag(max_dag[..], 0, 0, vm[..], sort_buf[..], abase_buf[..]);
+  #assert !PV_validate_dag(max_dag[0..<2], -1, 0, vm[..], sort_buf[..], abase_buf[..]);
+  #assert !PV_validate_dag(max_dag[0..<2], 2, 0, vm[..], sort_buf[..], abase_buf[..]);
+  #assert !PV_validate_dag(max_dag[0..<1], 0, -1, vm[..], sort_buf[..], abase_buf[..]);
+  #assert !PV_validate_dag(max_dag[0..<1], 0, PV_MAX_USER_VARS + 1, vm[..], sort_buf[..], abase_buf[..]);
+  #assert !PV_validate_dag(max_dag[0..<1], 0, 2, vm[0..<1], sort_buf[..], abase_buf[..]);
+
+  // Dirty sort_out cleared on PV_OP_NOP, and referencing NOP fails
+  sort_buf[0] = 1;
+  nop_dag := [2] PV_Node.[
+    PV_Node.{op = PV_OP_NOP},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 0},
+  ];
+  #assert !PV_validate_dag(nop_dag[..], 1, 0, vm[..], sort_buf[..], abase_buf[..]);
+  #assert sort_buf[0] == 0;
+
+  // Invalid CONST width and VAR id/width mismatches
+  bad_c := [1] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 3}];
+  #assert !PV_validate_dag(bad_c[..], 0, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bad_v0 := [1] PV_Node.[PV_Node.{op = PV_OP_VAR, width = 3, a = 0}];
+  #assert !PV_validate_dag(bad_v0[..], 0, 1, vm[..], sort_buf[..], abase_buf[..]);
+  bad_v1 := [1] PV_Node.[PV_Node.{op = PV_OP_VAR, width = 1, a = -2}];
+  #assert !PV_validate_dag(bad_v1[..], 0, 1, vm[..], sort_buf[..], abase_buf[..]);
+  bad_v2 := [1] PV_Node.[PV_Node.{op = PV_OP_VAR, width = 1, a = 1}];
+  #assert !PV_validate_dag(bad_v2[..], 0, 1, vm[..], sort_buf[..], abase_buf[..]);
+  var_mismatch := [3] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 16, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+  ];
+  #assert !PV_validate_dag(var_mismatch[..], 2, 1, vm[..], sort_buf[..], abase_buf[..]);
+  var_same := [3] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 0, b = 1},
+  ];
+  #assert PV_validate_dag(var_same[..], 2, 1, vm[..], sort_buf[..], abase_buf[..]);
+
+  // NOT, AND..IFF, ITE validation boundaries
+  d_not_w := [2] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 1}, PV_Node.{op = PV_OP_NOT, width = 8, a = 0}];
+  #assert !PV_validate_dag(d_not_w[..], 1, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_not_aw := [2] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 8}, PV_Node.{op = PV_OP_NOT, width = 1, a = 0}];
+  #assert !PV_validate_dag(d_not_aw[..], 1, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_not_cyc := [1] PV_Node.[PV_Node.{op = PV_OP_NOT, width = 1, a = 0}];
+  #assert !PV_validate_dag(d_not_cyc[..], 0, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  d_and_w := [3] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 1}, PV_Node.{op = PV_OP_CONST, width = 1}, PV_Node.{op = PV_OP_AND, width = 8, a = 0, b = 1}];
+  #assert !PV_validate_dag(d_and_w[..], 2, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_and_bref := [3] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 1}, PV_Node.{op = PV_OP_NOP}, PV_Node.{op = PV_OP_IFF, width = 1, a = 0, b = 1}];
+  #assert !PV_validate_dag(d_and_bref[..], 2, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_and_bw := [3] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 1}, PV_Node.{op = PV_OP_CONST, width = 8}, PV_Node.{op = PV_OP_IFF, width = 1, a = 0, b = 1}];
+  #assert !PV_validate_dag(d_and_bw[..], 2, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_and_aw := [3] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 8}, PV_Node.{op = PV_OP_CONST, width = 1}, PV_Node.{op = PV_OP_AND, width = 1, a = 0, b = 1}];
+  #assert !PV_validate_dag(d_and_aw[..], 2, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  d_ite_bad := [5] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 1},
+    PV_Node.{op = PV_OP_CONST, width = 8},
+    PV_Node.{op = PV_OP_CONST, width = 16},
+    PV_Node.{op = PV_OP_ITE, width = 8, a = 0, b = 1, c = 2},
+    PV_Node.{op = PV_OP_CONST, width = 1},
+  ];
+  #assert !PV_validate_dag(d_ite_bad[..], 4, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_ite_bad[3] = PV_Node.{op = PV_OP_ITE, width = 8, a = 1, b = 1, c = 1};
+  #assert !PV_validate_dag(d_ite_bad[..], 4, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_ite_bad[3] = PV_Node.{op = PV_OP_ITE, width = 8, a = 0, b = 2, c = 1};
+  #assert !PV_validate_dag(d_ite_bad[..], 4, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_ite_bad[3] = PV_Node.{op = PV_OP_ITE, width = 3, a = 0, b = 1, c = 1};
+  #assert !PV_validate_dag(d_ite_bad[..], 4, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_ite_bad[3] = PV_Node.{op = PV_OP_ITE, width = 8, a = -1, b = 1, c = 1};
+  #assert !PV_validate_dag(d_ite_bad[..], 4, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_ite_bad[3] = PV_Node.{op = PV_OP_ITE, width = 8, a = 0, b = -1, c = 1};
+  #assert !PV_validate_dag(d_ite_bad[..], 4, 0, vm[..], sort_buf[..], abase_buf[..]);
+  d_ite_bad[3] = PV_Node.{op = PV_OP_ITE, width = 8, a = 0, b = 1, c = -1};
+  #assert !PV_validate_dag(d_ite_bad[..], 4, 0, vm[..], sort_buf[..], abase_buf[..]);
+}
+
+#test "PV_validate_dag bitvector, overflow, array, UF, and root checks" {
+  sort_buf: [32] u8;
+  abase_buf: [32] int;
+  vm: [8] u64;
+
+  // Unary/binary BV, ZEXT/SEXT/TRUNC, comparisons, overflow predicates
+  bv_dag := [4] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8},
+    PV_Node.{op = PV_OP_CONST, width = 16},
+    PV_Node.{op = PV_OP_BV_NOT, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 1},
+  ];
+  #assert PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_NEG, width = 16, a = 0};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_NOT, width = 3, a = 0};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_NEG, width = 8, a = -1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 0, b = 1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_ASHR, width = 16, a = 0, b = 1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_ADD, width = 3, a = 0, b = 0};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_ADD, width = 8, a = -1, b = 0};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_ASHR, width = 8, a = 0, b = -1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  // ZEXT/SEXT allow equal or wider, reject narrower; TRUNC allows equal or narrower, rejects wider
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_ZEXT, width = 8, a = 0};
+  #assert PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_SEXT, width = 8, a = 1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_ZEXT, width = 3, a = 0};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_SEXT, width = 16, a = -1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_TRUNC, width = 16, a = 1};
+  #assert PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_TRUNC, width = 16, a = 0};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_TRUNC, width = 3, a = 1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_BV_TRUNC, width = 8, a = -1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  // Predicates & overflow ops
+  bv_dag[2] = PV_Node.{op = PV_OP_EQ, width = 8, a = 0, b = 0};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_SUB_OVF_U, width = 1, a = 0, b = 1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_MUL_OVF_S, width = 1, a = -1, b = 0};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_MUL_OVF_U, width = 1, a = 0, b = -1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_NEG_OVF_S, width = 8, a = 0};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_NEG_OVF_S, width = 1, a = -1};
+  #assert !PV_validate_dag(bv_dag[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  bv_dag[2] = PV_Node.{op = PV_OP_NEG_OVF_S, width = 1, a = 0};
+  #assert PV_validate_dag(bv_dag[..], 2, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  // ARR_VAR, STORE, SELECT compatibility
+  arr_bad0 := [1] PV_Node.[PV_Node.{op = PV_OP_ARR_VAR, width = 0, a = -2}];
+  #assert !PV_validate_dag(arr_bad0[..], 0, 0, vm[..], sort_buf[..], abase_buf[..]);
+  arr_bad1 := [1] PV_Node.[PV_Node.{op = PV_OP_ARR_VAR, width = 7, a = 0}];
+  #assert !PV_validate_dag(arr_bad1[..], 0, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  arr_dag := [8] PV_Node.[
+    PV_Node.{op = PV_OP_ARR_VAR, width = 0, a = 0},
+    PV_Node.{op = PV_OP_ARR_VAR, width = 16, a = 1},
+    PV_Node.{op = PV_OP_CONST, width = 8},
+    PV_Node.{op = PV_OP_CONST, width = 16},
+    PV_Node.{op = PV_OP_STORE, width = 0, a = 0, b = 2, c = 2},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 4, b = 2},
+    PV_Node.{op = PV_OP_SELECT, width = 16, a = 1, b = 3},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+  ];
+  #assert PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  // Root cannot be array or wide scalar
+  #assert !PV_validate_dag(arr_dag[..], 4, 0, vm[..], sort_buf[..], abase_buf[..]);
+  #assert !PV_validate_dag(arr_dag[..], 5, 0, vm[..], sort_buf[..], abase_buf[..]);
+  // STORE width equal to value width is valid; mismatched non-zero width fails
+  arr_dag[4] = PV_Node.{op = PV_OP_STORE, width = 8, a = 0, b = 2, c = 2};
+  #assert PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  arr_dag[4] = PV_Node.{op = PV_OP_STORE, width = 16, a = 0, b = 2, c = 2};
+  #assert !PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  arr_dag[4] = PV_Node.{op = PV_OP_STORE, width = 0, a = 2, b = 2, c = 2};
+  #assert !PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  arr_dag[4] = PV_Node.{op = PV_OP_STORE, width = 0, a = 0, b = 0, c = 2};
+  #assert !PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  arr_dag[4] = PV_Node.{op = PV_OP_STORE, width = 0, a = 0, b = 2, c = 0};
+  #assert !PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  // Index width mismatch and element width mismatch across STORE/SELECT on aid 0
+  arr_dag[4] = PV_Node.{op = PV_OP_STORE, width = 0, a = 0, b = 2, c = 2};
+  arr_dag[5] = PV_Node.{op = PV_OP_SELECT, width = 8, a = 4, b = 3};
+  #assert !PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  arr_dag[5] = PV_Node.{op = PV_OP_SELECT, width = 16, a = 4, b = 2};
+  #assert !PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  arr_dag[5] = PV_Node.{op = PV_OP_SELECT, width = 3, a = 4, b = 2};
+  #assert !PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  arr_dag[5] = PV_Node.{op = PV_OP_SELECT, width = 8, a = 2, b = 2};
+  #assert !PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  arr_dag[5] = PV_Node.{op = PV_OP_SELECT, width = 8, a = 4, b = 0};
+  #assert !PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+  // STORE incompatible with pre-typed ARR_VAR(1) elem width 16
+  arr_dag[5] = PV_Node.{op = PV_OP_SELECT, width = 8, a = 0, b = 2};
+  arr_dag[6] = PV_Node.{op = PV_OP_STORE, width = 0, a = 1, b = 3, c = 2};
+  #assert !PV_validate_dag(arr_dag[..], 7, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  // UF_APP arity, arg sort, signature consistency, and unknown opcode 45
+  uf_dag := [7] PV_Node.[
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 2, a = -1, b = -1, c = -1, imm = 9},
+    PV_Node.{op = PV_OP_CONST, width = 8},
+    PV_Node.{op = PV_OP_CONST, width = 16},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 3, a = 1, b = 2, c = -1, imm = 9},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 2, a = -1, b = -1, c = -1, imm = 10},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 3, a = 1, b = 2, c = -1, imm = 9},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+  ];
+  #assert PV_validate_dag(uf_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+  // Same (imm=9, flags=2) at slot 0 with different return width or arity fails
+  uf_dag[4] = PV_Node.{op = PV_OP_UF_APP, width = 16, flags = 2, a = -1, b = -1, c = -1, imm = 9};
+  #assert !PV_validate_dag(uf_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+  uf_dag[4] = PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 2, a = 1, b = -1, c = -1, imm = 9};
+  #assert !PV_validate_dag(uf_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+  // Same (imm=9, flags=3) with different arg width fails
+  uf_dag[4] = PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 2, a = -1, b = -1, c = -1, imm = 9};
+  uf_dag[5] = PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 3, a = 1, b = 1, c = -1, imm = 9};
+  #assert !PV_validate_dag(uf_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+  // Invalid UF width, invalid arity, invalid arg ref, invalid opcode 45
+  uf_dag[5] = PV_Node.{op = PV_OP_UF_APP, width = 3, flags = 7, a = -1, b = -1, c = -1, imm = 1};
+  #assert !PV_validate_dag(uf_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+  uf_dag[5] = PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 7, a = -1, b = 1, c = -1, imm = 1};
+  #assert !PV_validate_dag(uf_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+  uf_dag[5] = PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 7, a = 5, b = -1, c = -1, imm = 1};
+  #assert !PV_validate_dag(uf_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+  uf_dag[5] = PV_Node.{op = 45, width = 1};
+  #assert !PV_validate_dag(uf_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+}
+
+#test "PV_collect_conjuncts and checked linear helpers" {
+  // !(a || b) && !(c => d) && !!e  ==>  !a, !b, c, !d, e
+  dag := [11] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 1},
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 2},
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 3},
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 4},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 5},
+    PV_Node.{op = PV_OP_IMP, width = 1, a = 2, b = 3},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 7},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 6, b = 8},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 9, b = 4},
+  ];
+  facts: [8] PV_LitFact;
+  fn := PV_collect_conjuncts(dag[..], 10, facts[..]);
+  #assert fn == 5;
+  #assert facts[0].node == 0 && !facts[0].pol;
+  #assert facts[1].node == 1 && !facts[1].pol;
+  #assert facts[2].node == 2 && facts[2].pol;
+  #assert facts[3].node == 3 && !facts[3].pol;
+  #assert facts[4].node == 4 && facts[4].pol;
+
+  // Bounded facts_out capacity truncates cleanly without trapping
+  small_facts: [2] PV_LitFact;
+  sfn := PV_collect_conjuncts(dag[..], 10, small_facts[..]);
+  #assert sfn == 2 && small_facts[0].node == 0 && small_facts[1].node == 1;
+
+  // Positive OR, positive IMP, and negated AND stay atomic
+  atom_dag := [5] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 1},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 2},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 3, b = 0},
+  ];
+  #assert PV_collect_conjuncts(atom_dag[..], 3, facts[..]) == 1 && facts[0].node == 2 && !facts[0].pol;
+  #assert PV_collect_conjuncts(atom_dag[..], 4, facts[..]) == 1 && facts[0].node == 4 && facts[0].pol;
+
+  // PV_lin_neg, PV_lin_add, PV_emit_lin_diff normal + overflow paths
+  i64_min := -9223372036854775807 - 1;
+  i64_max := cast(s64) 9223372036854775807;
+  r1 := OM_Ineq.{c = 5};
+  r1.coeffs[0] = -3;
+  r1.coeffs[1] = 7;
+  r1.coeffs[2] = 99;
+  neg1 := PV_lin_neg(r1, 2);
+  switch neg1 {
+    case some(nr) {
+      #assert nr.c == -5 && nr.coeffs[0] == 3 && nr.coeffs[1] == -7 && nr.coeffs[2] == 0;
+    }
+    case none { #assert false; }
+  }
+  #assert PV_lin_neg(OM_Ineq.{c = i64_min}, 1) == null;
+  bad_c_row := OM_Ineq.{};
+  bad_c_row.coeffs[1] = i64_min;
+  #assert PV_lin_neg(bad_c_row, 2) == null;
+
+  sum_ok := PV_lin_add(r1, OM_Ineq.{c = -2}, 2);
+  switch sum_ok {
+    case some(sr) { #assert sr.c == 3 && sr.coeffs[0] == -3 && sr.coeffs[1] == 7; }
+    case none { #assert false; }
+  }
+  #assert PV_lin_add(OM_Ineq.{c = i64_max}, OM_Ineq.{c = 1}, 1) == null;
+  ovf_row := OM_Ineq.{};
+  ovf_row.coeffs[0] = i64_max;
+  one_row := OM_Ineq.{};
+  one_row.coeffs[0] = 1;
+  #assert PV_lin_add(ovf_row, one_row, 1) == null;
+
+  ineq_buf: [2] OM_Ineq;
+  n0 := PV_emit_lin_diff(ineq_buf[..], 0, r1, one_row, false, 2);
+  #assert n0 == 1 && ineq_buf[0].c == 5 && ineq_buf[0].coeffs[0] == -4 && ineq_buf[0].coeffs[1] == 7;
+  n1 := PV_emit_lin_diff(ineq_buf[..], n0, r1, one_row, true, 2);
+  #assert n1 == 2 && ineq_buf[1].c == 6 && ineq_buf[1].coeffs[0] == -4;
+  // Capacity reached, rhs negate overflow, diff add overflow, strict +1 overflow
+  #assert PV_emit_lin_diff(ineq_buf[..], 2, r1, one_row, false, 2) == 2;
+  #assert PV_emit_lin_diff(ineq_buf[0..<2], 0, r1, OM_Ineq.{c = i64_min}, false, 2) == 0;
+  #assert PV_emit_lin_diff(ineq_buf[0..<2], 0, OM_Ineq.{c = i64_max}, OM_Ineq.{c = -1}, false, 2) == 0;
+  #assert PV_emit_lin_diff(ineq_buf[0..<2], 0, OM_Ineq.{c = i64_max}, OM_Ineq.{c = 0}, true, 2) == 0;
+}
+
+#test "PV_try_egraph congruence, constants, McCarthy arrays, and tag non-collision" {
+  // 1. UF congruence (arity 3) + !(a != b) equality + EQ disequality -> UNSAT
+  uf3 := [8] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 2},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 65535, a = 0, b = 2, c = 2, imm = 4294967295},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 65535, a = 1, b = 2, c = 2, imm = 4294967295},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 3, b = 4},
+    PV_Node.{op = PV_OP_NOP},
+  ];
+  f_uf3 := [2] PV_LitFact.[PV_LitFact.{node = 5, pol = false}, PV_LitFact.{node = 6, pol = false}];
+  r_uf3 := PV_try_egraph(uf3[..], f_uf3[..], 100);
+  #assert r_uf3.status == PV_STATUS_UNSAT && r_uf3.engine == PV_ENGINE_EGRAPH && r_uf3.steps_used > 0;
+
+  // Out-of-tag-range UF imm / flags are conservatively left uninterpreted in egraph (no false UNSAT)
+  uf3[3].imm = 4294967296;
+  uf3[4].imm = 4294967296;
+  #assert PV_try_egraph(uf3[..], f_uf3[..], 100).status == PV_STATUS_BUDGET;
+  uf3[3].imm = 1;
+  uf3[4].imm = 1;
+  uf3[3].flags = 65536;
+  uf3[4].flags = 65536;
+  #assert PV_try_egraph(uf3[..], f_uf3[..], 100).status == PV_STATUS_BUDGET;
+
+  // Distinct UF imm, flags, or return width must NOT falsely merge
+  uf3[3] = PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 1, a = -1, b = -1, c = -1, imm = 10};
+  uf3[4] = PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 1, a = -1, b = -1, c = -1, imm = 11};
+  f_deq := [1] PV_LitFact.[PV_LitFact.{node = 6, pol = false}];
+  #assert PV_try_egraph(uf3[..], f_deq[..], 100).status == PV_STATUS_BUDGET;
+  uf3[4].imm = 10;
+  uf3[4].flags = 2;
+  #assert PV_try_egraph(uf3[..], f_deq[..], 100).status == PV_STATUS_BUDGET;
+  uf3[4].flags = 1;
+  uf3[4].width = 16;
+  #assert PV_try_egraph(uf3[..], f_deq[..], 100).status == PV_STATUS_BUDGET;
+  uf3[4].width = 8;
+  #assert PV_try_egraph(uf3[..], f_deq[..], 100).status == PV_STATUS_UNSAT;
+
+  // 2. Operator congruence + tag separation (op, width, flags) and VAR vs ARR_VAR separation
+  op_dag := [7] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, flags = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, flags = 1, a = 1, b = 0},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 2, b = 3},
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 0, b = 5},
+  ];
+  f_op := [1] PV_LitFact.[PV_LitFact.{node = 4, pol = true}];
+  #assert PV_try_egraph(op_dag[..], f_op[..], 100).status == PV_STATUS_UNSAT;
+  // Different op, width, or flags must NOT merge
+  op_dag[3].op = PV_OP_BV_SUB;
+  #assert PV_try_egraph(op_dag[..], f_op[..], 100).status == PV_STATUS_BUDGET;
+  op_dag[3].op = PV_OP_BV_ADD;
+  op_dag[3].flags = 2;
+  #assert PV_try_egraph(op_dag[..], f_op[..], 100).status == PV_STATUS_BUDGET;
+  op_dag[3].flags = 1;
+  op_dag[3].width = 16;
+  #assert PV_try_egraph(op_dag[..], f_op[..], 100).status == PV_STATUS_BUDGET;
+  // VAR(0) vs ARR_VAR(0) have distinct tags (2<<56 vs 3<<56)
+  f_va := [1] PV_LitFact.[PV_LitFact.{node = 6, pol = false}];
+  #assert PV_try_egraph(op_dag[..], f_va[..], 100).status == PV_STATUS_BUDGET;
+
+  // 3. Masked constants (1-bit and 8-bit) equal/disequal + McCarthy store/select hit & miss
+  c_dag := [10] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 5},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 261},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 7},
+    PV_Node.{op = PV_OP_CONST, width = 16, imm = 5},
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_STORE, width = 8, a = 4, b = 0, c = 2},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 5, b = 1},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 6, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 2},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 0, b = 3},
+  ];
+  // 261 & 0xff == 5, so select(store(a, 5, 7), 261) == 7 -> NE is UNSAT!
+  f_mc := [1] PV_LitFact.[PV_LitFact.{node = 7, pol = true}];
+  #assert PV_try_egraph(c_dag[..], f_mc[..], 100).status == PV_STATUS_UNSAT;
+  // 1-bit CONST(2) masks to 0 (false), so asserting it true is UNSAT
+  f_c1 := [1] PV_LitFact.[PV_LitFact.{node = 8, pol = true}];
+  #assert PV_try_egraph(c_dag[..], f_c1[..], 100).status == PV_STATUS_UNSAT;
+  // Asserting 1-bit CONST(2) false is satisfiable (BUDGET)
+  f_c1_ok := [1] PV_LitFact.[PV_LitFact.{node = 8, pol = false}];
+  #assert PV_try_egraph(c_dag[..], f_c1_ok[..], 100).status == PV_STATUS_BUDGET;
+  // 1-bit CONST(3) masks to 1 (true), so asserting it false is UNSAT
+  c_dag[8].imm = 3;
+  #assert PV_try_egraph(c_dag[..], f_c1_ok[..], 100).status == PV_STATUS_UNSAT;
+  // Different-width constants (5:u8 vs 5:u16) do not falsely merge
+  f_cw := [1] PV_LitFact.[PV_LitFact.{node = 9, pol = false}];
+  #assert PV_try_egraph(c_dag[..], f_cw[..], 100).status == PV_STATUS_BUDGET;
+  // Distinct same-width constants (5:u8 == 7:u8) is UNSAT
+  c_dag[9] = PV_Node.{op = PV_OP_EQ, width = 1, a = 0, b = 2};
+  f_cd := [1] PV_LitFact.[PV_LitFact.{node = 9, pol = true}];
+  #assert PV_try_egraph(c_dag[..], f_cd[..], 100).status == PV_STATUS_UNSAT;
+}
+
+#test "PV_try_omega linear refutations, interval tightening, and wrapping soundness" {
+  sorts: [16] u8;
+  for k: 0..<16 { sorts[k] = 1; }
+
+  // 1. Slice/loop bound: 0 <=s i && i <s n && !(i + 1 <=s n) -> UNSAT (Engine 2)
+  loop_dag := [8] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 1},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 0, b = 2},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 2, b = 3},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 2, b = 1},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 6, b = 3},
+  ];
+  f_loop := [3] PV_LitFact.[
+    PV_LitFact.{node = 4, pol = true},
+    PV_LitFact.{node = 5, pol = true},
+    PV_LitFact.{node = 7, pol = false},
+  ];
+  r_om := PV_try_omega(loop_dag[..], sorts[0..<8], f_loop[..], 200);
+  #assert r_om.status == PV_STATUS_UNSAT && r_om.engine == PV_ENGINE_OMEGA && r_om.steps_used > 0;
+
+  // Without `i <s n`, `i = 127` wraps `i + 1 = -128` in s8: PV_try_omega MUST return BUDGET (sound!)
+  loop_wrap := [6] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 1},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 0, b = 2},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 2, b = 1},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 4, b = 2},
+  ];
+  f_wrap := [2] PV_LitFact.[PV_LitFact.{node = 3, pol = true}, PV_LitFact.{node = 5, pol = true}];
+  #assert PV_try_omega(loop_wrap[..], sorts[0..<6], f_wrap[..], 200).status == PV_STATUS_BUDGET;
+
+  // 2. Strict lower-bound tightening (-128 <s x => lo_s[x] = -127, so x - 1 >= -128 is overflow-free!)
+  lb_dag := [7] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 128},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 1},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 0, b = 3},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 3, b = 2},
+    PV_Node.{op = PV_OP_BV_SUB, width = 8, a = 3, b = 1},
+  ];
+  // Add !(x - 1 <s 0) as 8th node
+  lb_dag8 := [8] PV_Node.[
+    lb_dag[0], lb_dag[1], lb_dag[2], lb_dag[3], lb_dag[4], lb_dag[5], lb_dag[6],
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 6, b = 2},
+  ];
+  f_lb := [3] PV_LitFact.[
+    PV_LitFact.{node = 4, pol = true},
+    PV_LitFact.{node = 5, pol = true},
+    PV_LitFact.{node = 7, pol = false},
+  ];
+  #assert PV_try_omega(lb_dag8[..], sorts[0..<8], f_lb[..], 200).status == PV_STATUS_UNSAT;
+
+  // 3. 64-bit INT64_MIN / INT64_MAX strict comparisons do NOT trap in tightening, and chained (x+1)+1 works
+  i64_min_u := cast(u64) 9223372036854775808;
+  i64_max_u := cast(u64) 9223372036854775807;
+  ext_dag := [10] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 64, imm = i64_min_u},
+    PV_Node.{op = PV_OP_CONST, width = 64, imm = i64_max_u},
+    PV_Node.{op = PV_OP_VAR, width = 64, a = 0},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 2, b = 0},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 1, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 125},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 1},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 7, b = 6},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 8, b = 6},
+  ];
+  f_i64 := [1] PV_LitFact.[PV_LitFact.{node = 3, pol = true}];
+  #assert PV_try_omega(ext_dag[..], sorts[0..<10], f_i64[..], 200).status == PV_STATUS_BUDGET;
+  f_i64_hi := [1] PV_LitFact.[PV_LitFact.{node = 4, pol = true}];
+  #assert PV_try_omega(ext_dag[..], sorts[0..<10], f_i64_hi[..], 200).status == PV_STATUS_BUDGET;
+
+  // Chained (x + 1) + 1 <=s x with !(125 <s x) and !(-127 >s x)
+  ch_dag := [9] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 125},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 129},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 1},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 0, b = 3},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 3, b = 1},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 3, b = 2},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 6, b = 2},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 7, b = 3},
+  ];
+  f_ch := [3] PV_LitFact.[
+    PV_LitFact.{node = 4, pol = false},
+    PV_LitFact.{node = 5, pol = false},
+    PV_LitFact.{node = 8, pol = true},
+  ];
+  #assert PV_try_omega(ch_dag[..], sorts[0..<9], f_ch[..], 200).status == PV_STATUS_UNSAT;
+
+  // 4. Explicit !ADD_OVF_S / !SUB_OVF_S, BV_SEXT interval inheritance, duplicate VAR, EQ / !NE
+  ovf_dag := [8] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_ADD_OVF_S, width = 1, a = 1, b = 2},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 1, b = 2},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 0, b = 2},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 4, b = 0},
+  ];
+  f_no_ovf := [4] PV_LitFact.[
+    PV_LitFact.{node = 3, pol = false},
+    PV_LitFact.{node = 5, pol = true},
+    PV_LitFact.{node = 6, pol = true},
+    PV_LitFact.{node = 7, pol = true},
+  ];
+  #assert PV_try_omega(ovf_dag[..], sorts[0..<8], f_no_ovf[..], 200).status == PV_STATUS_UNSAT;
+  // Positive ADD_OVF_S or SUB_OVF_S mismatch must NOT mark BV_ADD overflow-free
+  f_no_ovf[0].pol = true;
+  #assert PV_try_omega(ovf_dag[..], sorts[0..<8], f_no_ovf[..], 200).status == PV_STATUS_BUDGET;
+  f_no_ovf[0].pol = false;
+  ovf_dag[3].op = PV_OP_SUB_OVF_S;
+  #assert PV_try_omega(ovf_dag[..], sorts[0..<8], f_no_ovf[..], 200).status == PV_STATUS_BUDGET;
+  // Matching !SUB_OVF_S on BV_SUB refutes x <s y && (x - y) >=s 0
+  ovf_dag[4].op = PV_OP_BV_SUB;
+  ovf_dag[5] = PV_Node.{op = PV_OP_SLT, width = 1, a = 1, b = 2};
+  ovf_dag[6] = PV_Node.{op = PV_OP_SLE, width = 1, a = 0, b = 4};
+  f_sub_ovf := [3] PV_LitFact.[
+    PV_LitFact.{node = 3, pol = false},
+    PV_LitFact.{node = 5, pol = true},
+    PV_LitFact.{node = 6, pol = true},
+  ];
+  #assert PV_try_omega(ovf_dag[0..<7], sorts[0..<7], f_sub_ovf[..], 200).status == PV_STATUS_UNSAT;
+
+  // BV_SEXT preserves 8-bit [-128, 127] bounds in 16-bit so both +1 and -1 are overflow-free, plus duplicate VAR + EQ/!NE
+  sext_dag := [10] PV_Node.[
+    PV_Node.{op = PV_OP_NOP},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_BV_SEXT, width = 16, a = 1},
+    PV_Node.{op = PV_OP_CONST, width = 16, imm = 1},
+    PV_Node.{op = PV_OP_BV_ADD, width = 16, a = 2, b = 3},
+    PV_Node.{op = PV_OP_BV_SUB, width = 16, a = 2, b = 3},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_BV_SEXT, width = 16, a = 6},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 4, b = 7},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 5, b = 7},
+  ];
+  sorts_sext := [10] u8.[0, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+  f_sext_add := [1] PV_LitFact.[PV_LitFact.{node = 8, pol = true}];
+  #assert PV_try_omega(sext_dag[..], sorts_sext[..], f_sext_add[..], 200).status == PV_STATUS_UNSAT;
+  f_sext_sub := [1] PV_LitFact.[PV_LitFact.{node = 9, pol = false}];
+  #assert PV_try_omega(sext_dag[..], sorts_sext[..], f_sext_sub[..], 200).status == PV_STATUS_UNSAT;
+
+  // More than OM_MAX_VARS (16) variables degrades gracefully to BUDGET without crashing
+  many_v: [18] PV_Node;
+  many_s: [18] u8;
+  for k: 0..<17 {
+    many_v[k] = PV_Node.{op = PV_OP_VAR, width = 8, a = k};
+    many_s[k] = 1;
+  }
+  many_v[17] = PV_Node.{op = PV_OP_SLT, width = 1, a = 16, b = 16};
+  many_s[17] = 1;
+  f_many := [1] PV_LitFact.[PV_LitFact.{node = 17, pol = true}];
+  #assert PV_try_omega(many_v[..], many_s[..], f_many[..], 200).status == PV_STATUS_BUDGET;
+}
+
+#test "PV_eval_dag and PV_finish_sat exhaustive opcode and consistency checks" {
+  vvals := [4] u64.[261, 3, 128, 18446744073709551615];
+  ufv: [64] u64;
+  scr: [64] u64;
+  rds: [4] PV_ReadWitness;
+  one_node := [1] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 1, imm = 1}];
+
+  // Entry bounds & PV_finish_sat false/true paths
+  #assert !PV_eval_dag(one_node[..], -1, vvals[..], rds[0..<0], ufv[..], scr[..]);
+  #assert !PV_eval_dag(one_node[..], 1, vvals[..], rds[0..<0], ufv[..], scr[..]);
+  #assert !PV_eval_dag(one_node[..], 0, vvals[..], rds[0..<0], ufv[..], scr[0..<0]);
+  #assert !PV_eval_dag(one_node[..], 0, vvals[..], rds[0..<0], ufv[0..<0], scr[..]);
+  fs_bad := PV_finish_sat(one_node[..], 1, vvals[..], rds[0..<0], ufv[..], scr[..], 42);
+  #assert fs_bad.status == PV_STATUS_BUDGET && fs_bad.engine == PV_ENGINE_BITBLAST && fs_bad.steps_used == 42 && fs_bad.read_count == 0;
+  fs_ok := PV_finish_sat(one_node[..], 0, vvals[..], rds[0..<2], ufv[..], scr[..], 77);
+  #assert fs_ok.status == PV_STATUS_SAT && fs_ok.engine == PV_ENGINE_BITBLAST && fs_ok.steps_used == 77 && fs_ok.read_count == 2;
+
+  // VAR out-of-range and read-witness consistency checks
+  bad_var := [1] PV_Node.[PV_Node.{op = PV_OP_VAR, width = 1, a = 4}];
+  #assert !PV_eval_dag(bad_var[..], 0, vvals[..], rds[0..<0], ufv[..], scr[..]);
+  bad_var[0].a = -2;
+  #assert !PV_eval_dag(bad_var[..], 0, vvals[..], rds[0..<0], ufv[..], scr[..]);
+
+  rds[0] = PV_ReadWitness.{arr_id = 1, idx_bits = 7, val_bits = 10};
+  rds[1] = PV_ReadWitness.{arr_id = 1, idx_bits = 7, val_bits = 11};
+  #assert !PV_eval_dag(one_node[..], 0, vvals[..], rds[0..<2], ufv[..], scr[..]);
+  rds[1].val_bits = 10;
+  rds[2] = PV_ReadWitness.{arr_id = 2, idx_bits = 7, val_bits = 99};
+  rds[3] = PV_ReadWitness.{arr_id = 1, idx_bits = 8, val_bits = 300};
+  #assert PV_eval_dag(one_node[..], 0, vvals[..], rds[0..<4], ufv[..], scr[..]);
+
+  // Multi-store chain newest-wins + base read witness mask + missing read witness
+  sel_dag := [8] PV_Node.[
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 5},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 8},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 11},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 22},
+    PV_Node.{op = PV_OP_STORE, width = 8, a = 0, b = 1, c = 3},
+    PV_Node.{op = PV_OP_STORE, width = 8, a = 5, b = 1, c = 4},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 6, b = 1},
+  ];
+  sel_eq := [9] PV_Node.[
+    sel_dag[0], sel_dag[1], sel_dag[2], sel_dag[3], sel_dag[4], sel_dag[5], sel_dag[6], sel_dag[7],
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 7, b = 4},
+  ];
+  #assert PV_eval_dag(sel_eq[..], 8, vvals[..], rds[0..<0], ufv[..], scr[..]);
+  // Read at index 8 misses store at index 5, hits rds[3] (300 & 255 == 44)
+  sel_eq[7] = PV_Node.{op = PV_OP_SELECT, width = 8, a = 6, b = 2};
+  sel_eq[4] = PV_Node.{op = PV_OP_CONST, width = 8, imm = 44};
+  #assert PV_eval_dag(sel_eq[..], 8, vvals[..], rds[0..<4], ufv[..], scr[..]);
+  // Missing read witness returns false
+  #assert !PV_eval_dag(sel_eq[..], 8, vvals[..], rds[0..<3], ufv[..], scr[..]);
+
+  // UF_APP functional consistency & masking
+  uf_chk := [6] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 9},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 10},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 3, a = 0, b = 1, c = -1, imm = 5},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 3, a = 0, b = 1, c = -1, imm = 5},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 4, a = 0, b = 1, c = -1, imm = 5},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 2, b = 3},
+  ];
+  ufv[2] = 263;
+  ufv[3] = 7;
+  ufv[4] = 99;
+  #assert PV_eval_dag(uf_chk[..], 5, vvals[..], rds[0..<0], ufv[..], scr[..]);
+  ufv[3] = 8;
+  #assert !PV_eval_dag(uf_chk[..], 5, vvals[..], rds[0..<0], ufv[..], scr[..]);
+  // Differing argument allows different UF output
+  uf_chk[3].b = 0;
+  uf_chk[5] = PV_Node.{op = PV_OP_NE, width = 1, a = 2, b = 3};
+  #assert PV_eval_dag(uf_chk[..], 5, vvals[..], rds[0..<0], ufv[..], scr[..]);
+}
+
+#test "PV_eval_dag truth tables and 8/64-bit arithmetic & overflow boundaries" {
+  vv := [1] u64.[0];
+  ufv: [64] u64;
+  scr: [64] u64;
+  rds: [1] PV_ReadWitness;
+
+  // Boolean truth tables (NOT, AND, OR, XOR, IMP, IFF, ITE) + bitwise/arith/shifts/div/ovf
+  d := [48] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 0},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 1, b = 0},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_XOR, width = 1, a = 1, b = 1},
+    PV_Node.{op = PV_OP_IMP, width = 1, a = 1, b = 0},
+    PV_Node.{op = PV_OP_IMP, width = 1, a = 0, b = 0},
+    PV_Node.{op = PV_OP_IFF, width = 1, a = 0, b = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 200},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 128},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 255},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 8},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 3},
+    PV_Node.{op = PV_OP_ITE, width = 8, a = 1, b = 9, c = 10},
+    PV_Node.{op = PV_OP_ITE, width = 8, a = 0, b = 9, c = 14},
+    PV_Node.{op = PV_OP_BV_NOT, width = 8, a = 10},
+    PV_Node.{op = PV_OP_BV_NEG, width = 8, a = 14},
+    PV_Node.{op = PV_OP_BV_UDIV, width = 8, a = 9, b = 10},
+    PV_Node.{op = PV_OP_BV_UREM, width = 8, a = 9, b = 10},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 8, a = 11, b = 10},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 8, a = 14, b = 10},
+    PV_Node.{op = PV_OP_BV_SREM, width = 8, a = 11, b = 10},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 8, a = 11, b = 12},
+    PV_Node.{op = PV_OP_BV_SREM, width = 8, a = 11, b = 12},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 8, a = 11, b = 14},
+    PV_Node.{op = PV_OP_BV_SREM, width = 8, a = 11, b = 14},
+    PV_Node.{op = PV_OP_BV_SHL, width = 8, a = 14, b = 13},
+    PV_Node.{op = PV_OP_BV_LSHR, width = 8, a = 9, b = 13},
+    PV_Node.{op = PV_OP_BV_ASHR, width = 8, a = 11, b = 13},
+    PV_Node.{op = PV_OP_BV_ASHR, width = 8, a = 14, b = 13},
+    PV_Node.{op = PV_OP_BV_ZEXT, width = 16, a = 12},
+    PV_Node.{op = PV_OP_BV_SEXT, width = 16, a = 12},
+    PV_Node.{op = PV_OP_BV_TRUNC, width = 8, a = 33},
+    PV_Node.{op = PV_OP_CONST, width = 64, imm = 18446744073709551615},
+    PV_Node.{op = PV_OP_CONST, width = 64, imm = 1},
+    PV_Node.{op = PV_OP_CONST, width = 64, imm = 9223372036854775807},
+    PV_Node.{op = PV_OP_ADD_OVF_U, width = 1, a = 35, b = 36},
+    PV_Node.{op = PV_OP_ADD_OVF_S, width = 1, a = 37, b = 36},
+    PV_Node.{op = PV_OP_MUL_OVF_U, width = 1, a = 35, b = 37},
+    PV_Node.{op = PV_OP_MUL_OVF_S, width = 1, a = 37, b = 37},
+    PV_Node.{op = PV_OP_NEG_OVF_S, width = 1, a = 11},
+    PV_Node.{op = PV_OP_NEG_OVF_S, width = 1, a = 12},
+    PV_Node.{op = PV_OP_SUB_OVF_U, width = 1, a = 14, b = 14},
+    PV_Node.{op = PV_OP_SUB_OVF_U, width = 1, a = 10, b = 14},
+    PV_Node.{op = PV_OP_ADD_OVF_U, width = 1, a = 12, b = 14},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+  ];
+  #assert PV_eval_dag(d[..], 47, vv[..], rds[0..<0], ufv[..], scr[..]);
+  #assert scr[2] == 1 && scr[3] == 0 && scr[4] == 1 && scr[5] == 0 && scr[6] == 0 && scr[7] == 1 && scr[8] == 1;
+  #assert scr[15] == 200 && scr[16] == 3 && scr[17] == 255 && scr[18] == 253;
+  #assert scr[19] == 255 && scr[20] == 200 && scr[21] == 1 && scr[22] == 255 && scr[23] == 128;
+  #assert scr[24] == 128 && scr[25] == 0 && scr[26] == 214 && scr[27] == 254;
+  #assert scr[28] == 0 && scr[29] == 0 && scr[30] == 255 && scr[31] == 0;
+  #assert scr[32] == 255 && scr[33] == 65535 && scr[34] == 255;
+  #assert scr[38] == 1 && scr[39] == 1 && scr[40] == 1 && scr[41] == 1;
+  #assert scr[42] == 1 && scr[43] == 0 && scr[44] == 0 && scr[45] == 1 && scr[46] == 1;
+}
+
+#test "PV_solve end-to-end Engine 3 across all bitvector, overflow, array, and UF opcodes" {
+  vm: [8] u64;
+  rm: [4] PV_ReadWitness;
+
+  // Rich SAT DAG exercising BV ops, shifts, div/rem, casts, comparisons, overflows, arrays, and UFs
+  sat_dag := [44] PV_Node.[
+    PV_Node.{op = PV_OP_NOP},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 13},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 3},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_SUB, width = 8, a = 4, b = 3},
+    PV_Node.{op = PV_OP_BV_MUL, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_UDIV, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_UREM, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_SREM, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_AND, width = 8, a = 1, b = 2},
+    PV_Node.{op = PV_OP_BV_OR, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_XOR, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_NOT, width = 8, a = 1},
+    PV_Node.{op = PV_OP_BV_NEG, width = 8, a = 1},
+    PV_Node.{op = PV_OP_BV_SHL, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_LSHR, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_ASHR, width = 8, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_ZEXT, width = 16, a = 1},
+    PV_Node.{op = PV_OP_BV_SEXT, width = 16, a = 1},
+    PV_Node.{op = PV_OP_BV_TRUNC, width = 8, a = 20},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 1, b = 2},
+    PV_Node.{op = PV_OP_ULT, width = 1, a = 3, b = 7},
+    PV_Node.{op = PV_OP_ULE, width = 1, a = 8, b = 3},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 3, b = 9},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 10, b = 3},
+    PV_Node.{op = PV_OP_ADD_OVF_S, width = 1, a = 1, b = 3},
+    PV_Node.{op = PV_OP_ADD_OVF_U, width = 1, a = 1, b = 3},
+    PV_Node.{op = PV_OP_SUB_OVF_S, width = 1, a = 1, b = 3},
+    PV_Node.{op = PV_OP_SUB_OVF_U, width = 1, a = 1, b = 3},
+    PV_Node.{op = PV_OP_NEG_OVF_S, width = 1, a = 1},
+    PV_Node.{op = PV_OP_MUL_OVF_S, width = 1, a = 1, b = 3},
+    PV_Node.{op = PV_OP_MUL_OVF_U, width = 1, a = 1, b = 3},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 27, b = 28},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 29, b = 30},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 31, b = 32},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 34, b = 35},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 36, b = 33},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 37, b = 38},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 39},
+    PV_Node.{op = PV_OP_ITE, width = 8, a = 22, b = 21, c = 3},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 41, b = 5},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 22, b = 40},
+  ];
+  vm[1] = 999;
+  res := PV_solve(sat_dag[..], 43, 2, 50000, vm[..], rm[..]);
+  #assert res.status == PV_STATUS_SAT && res.engine == PV_ENGINE_BITBLAST;
+  #assert vm[0] == 13 && vm[1] == 0 && res.read_count == 0 && res.steps_used > 0;
+
+  // IMP, IFF, XOR, NE, Ackermann array deduplication + read_model_out truncation + UF Ackermann
+  au_dag := [18] PV_Node.[
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 42},
+    PV_Node.{op = PV_OP_STORE, width = 8, a = 0, b = 1, c = 3},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 4, b = 2},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 0, b = 1},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 1, b = 2},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 5, b = 3},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 1, a = 5, b = -1, c = -1, imm = 7},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 1, a = 6, b = -1, c = -1, imm = 7},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 2, a = 6, b = -1, c = -1, imm = 7},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 10, b = 11},
+    PV_Node.{op = PV_OP_IMP, width = 1, a = 8, b = 9},
+    PV_Node.{op = PV_OP_IFF, width = 1, a = 14, b = 8},
+    PV_Node.{op = PV_OP_XOR, width = 1, a = 13, b = 8},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 15, b = 16},
+  ];
+  // Wait: if 8 is true (v0 != v1), 5 == 6 (miss store at v0), so f_1(5) == f_1(6) -> 13 is false, XOR(false, true) == true!
+  // Also test read_model_out of length 1 when dedup_rc == 2!
+  res_au := PV_solve(au_dag[..], 17, 2, 50000, vm[..], rm[0..<1]);
+  #assert res_au.status == PV_STATUS_SAT && res_au.engine == PV_ENGINE_BITBLAST;
+  #assert vm[0] != vm[1] && res_au.read_count == 2;
+
+  // Non-top-level UF Ackermann UNSAT (hidden under OR so Engine 1 skips, Engine 3 proves UNSAT!)
+  uf_unsat := [9] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 0, b = 1},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 5, a = 0, b = -1, c = -1, imm = 3},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 5, a = 2, b = -1, c = -1, imm = 3},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 3, b = 4},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 0},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 5, b = 6},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 7, b = 7},
+  ];
+  // In egraph, x + 0 is NOT congruent to x, so egraph & omega pass through, and Engine 3 Ackermann refutes!
+  res_ufu := PV_solve(uf_unsat[..], 8, 1, 50000, vm[..], rm[..]);
+  #assert res_ufu.status == PV_STATUS_UNSAT && res_ufu.engine == PV_ENGINE_BITBLAST;
+
+  // Non-top-level Array Ackermann UNSAT (a[x] != a[x + 0])
+  arr_unsat := [8] PV_Node.[
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 1, b = 2},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 0, b = 1},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 0, b = 3},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 4, b = 5},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 6, b = 6},
+  ];
+  res_arru := PV_solve(arr_unsat[..], 7, 1, 50000, vm[..], rm[..]);
+  #assert res_arru.status == PV_STATUS_UNSAT && res_arru.engine == PV_ENGINE_BITBLAST;
+}
+
+#test "PV_solve engine dispatch, budget handoffs, arena caps, and Tier-2 fallback" {
+  vm: [8] u64;
+  rm: [4] PV_ReadWitness;
+
+  // Invalid DAG & max_steps == 0
+  bad := [1] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 8}];
+  #assert PV_solve(bad[..], 0, 0, 100, vm[..], rm[..]).status == PV_STATUS_INVALID;
+  ok1 := [1] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 1, imm = 1}];
+  r_zero := PV_solve(ok1[..], 0, 0, 0, vm[..], rm[..]);
+  #assert r_zero.status == PV_STATUS_BUDGET && r_zero.engine == PV_ENGINE_NONE && r_zero.steps_used == 0;
+
+  // Engine 1 UNSAT via PV_solve (x == y && x != y)
+  eg_u := [5] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 2, b = 3},
+  ];
+  r_eg := PV_solve(eg_u[..], 4, 2, 100, vm[..], rm[..]);
+  #assert r_eg.status == PV_STATUS_UNSAT && r_eg.engine == PV_ENGINE_EGRAPH;
+
+  // Budget exhausted right after Engine 1 (max_steps == 1 consumes 1 eq step in egraph)
+  eg_sat := [1] PV_Node.[PV_Node.{op = PV_OP_VAR, width = 1, a = 0}];
+  r_eg_b := PV_solve(eg_sat[..], 0, 1, 1, vm[..], rm[..]);
+  #assert r_eg_b.status == PV_STATUS_BUDGET && r_eg_b.engine == PV_ENGINE_EGRAPH && r_eg_b.steps_used == 1;
+
+  // Engine 2 UNSAT via PV_solve (x <s y && y <s x) and budget exhausted right after Engine 2
+  om_u := [5] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 1, b = 0},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 2, b = 3},
+  ];
+  r_om := PV_solve(om_u[..], 4, 2, 200, vm[..], rm[..]);
+  #assert r_om.status == PV_STATUS_UNSAT && r_om.engine == PV_ENGINE_OMEGA;
+
+  // Satisfiable linear inequality uses 2 eq steps in egraph + >=1 step in omega -> max_steps == 3 stops at OMEGA BUDGET
+  om_sat := [3] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 0, b = 1},
+  ];
+  r_om_b := PV_solve(om_sat[..], 2, 2, 2, vm[..], rm[..]);
+  #assert r_om_b.status == PV_STATUS_BUDGET && r_om_b.engine == PV_ENGINE_OMEGA && r_om_b.steps_used == 2;
+
+  // Tier-1 compact arena overflow (>1023 CNF vars on 16-bit symbolic SDIV) falls back to Tier-2 full arena!
+  div16 := [8] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 16, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 16, a = 1},
+    PV_Node.{op = PV_OP_CONST, width = 16, imm = 7},
+    PV_Node.{op = PV_OP_CONST, width = 16, imm = 300},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 16, a = 0, b = 1},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 1, b = 2},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 4, b = 3},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 5, b = 6},
+  ];
+  r_t2 := PV_solve(div16[..], 7, 2, 200000, vm[..], rm[..]);
+  #assert r_t2.status == PV_STATUS_SAT && r_t2.engine == PV_ENGINE_BITBLAST;
+  #assert vm[1] == 7 && PV_sext_s64(vm[0], 16) / 7 == 300;
+}
+
+#test "PV_bitblast_core direct read/Ackermann/CDCL resource-cap paths" {
+  vm: [8] u64;
+  rm: [4] PV_ReadWitness;
+  exh := [1] bool.[true];
+
+  // 1. Pre-dirtied arena_exhausted_out[0] is cleared to false on normal run, and CDCL step budget vs clause-cap
+  cl_small: [24] CNF_Clause;
+  lt_small: [96] s32;
+  st_small: [1] CNF_State;
+  asgn: [32] s8;
+  ph: [32] s8;
+  sn: [32] bool;
+  lv: [32] int;
+  rsn: [32] int;
+  tr: [32] s32;
+  tlim: [32] int;
+  act: [32] u32;
+  wh: [64] int;
+  wn: [96] int;
+  lbuf: [32] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = asgn[..], phase = ph[..], seen = sn[..], level = lv[..],
+    reason = rsn[..], trail = tr[..], trail_lim = tlim[..], activity = act[..],
+    watch_head = wh[..], watch_next = wn[..], learnt_buf = lbuf[..], state = cst[..],
+  };
+
+  sat1 := [1] PV_Node.[PV_Node.{op = PV_OP_VAR, width = 1, a = 0}];
+  cnf1 := CNF_init(cl_small[..], lt_small[..], st_small[..], 31);
+  r_ok := PV_bitblast_core(sat1[..], 0, 1, 5, 100, vm[..], rm[..], cnf1, ws, exh[..]);
+  #assert r_ok.status == PV_STATUS_SAT && !exh[0] && r_ok.steps_used > 5;
+
+  // CDCL step budget hit (rem_steps == 0) leaves arena_exhausted_out[0] == false
+  cnf2 := CNF_init(cl_small[..], lt_small[..], st_small[..], 31);
+  exh[0] = true;
+  r_step_b := PV_bitblast_core(sat1[..], 0, 1, 9, 0, vm[..], rm[..], cnf2, ws, exh[..]);
+  #assert r_step_b.status == PV_STATUS_BUDGET && !exh[0] && r_step_b.steps_used == 9;
+
+  // CDCL clause/watch arena exhaustion without hitting rem_steps sets arena_exhausted_out[0] == true!
+  // Use watch_next of length 2 on a 2-literal clause so CDCL_init_watches hits arena overflow immediately.
+  wn_tiny: [1] int;
+  cst_tiny: [1] CDCL_State;
+  ws_tiny := ws;
+  ws_tiny.watch_next = wn_tiny[..];
+  ws_tiny.state = cst_tiny[..];
+  or_dag := [3] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 1},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 0, b = 1},
+  ];
+  cnf3 := CNF_init(cl_small[..], lt_small[..], st_small[..], 31);
+  r_ws_exh := PV_bitblast_core(or_dag[..], 2, 2, 11, 1000, vm[..], rm[..], cnf3, ws_tiny, exh[..]);
+  #assert r_ws_exh.status == PV_STATUS_BUDGET && exh[0] && r_ws_exh.steps_used == 11;
+
+  // 2. PV_MAX_READS (128): 128 distinct-array 1-bit selects succeed, 129th select returns PV_STATUS_BUDGET
+  many_rd: [261] PV_Node;
+  many_rd[0] = PV_Node.{op = PV_OP_CONST, width = 1, imm = 0};
+  for k: 0..<129 {
+    many_rd[1 + k * 2] = PV_Node.{op = PV_OP_ARR_VAR, width = 1, a = k};
+    many_rd[2 + k * 2] = PV_Node.{op = PV_OP_SELECT, width = 1, a = 1 + k * 2, b = 0};
+  }
+  many_rd[259] = PV_Node.{op = PV_OP_CONST, width = 1, imm = 1};
+  many_rd128: [258] PV_Node;
+  for k: 0..<257 { many_rd128[k] = many_rd[k]; }
+  many_rd128[257] = PV_Node.{op = PV_OP_CONST, width = 1, imm = 1};
+  r_128 := PV_run_bitblast_compact(many_rd128[..], 257, 0, 7, 50000, vm[..], rm[..], exh[..]);
+  #assert r_128.status == PV_STATUS_SAT && r_128.read_count == 128;
+  r_129 := PV_run_bitblast_compact(many_rd[0..<260], 259, 0, 7, 50000, vm[..], rm[..], exh[..]);
+  #assert r_129.status == PV_STATUS_BUDGET && r_129.steps_used == 7;
+
+  // 3. PV_MAX_ACK_PAIRS (512) on same-array reads: 32 selects = 496 pairs (SAT), 33 selects = 528 pairs (BUDGET)
+  ack_r33: [36] PV_Node;
+  ack_r33[0] = PV_Node.{op = PV_OP_ARR_VAR, width = 1, a = 0};
+  ack_r33[1] = PV_Node.{op = PV_OP_CONST, width = 1, imm = 0};
+  for k: 0..<33 {
+    ack_r33[2 + k] = PV_Node.{op = PV_OP_SELECT, width = 1, a = 0, b = 1};
+  }
+  ack_r33[35] = PV_Node.{op = PV_OP_CONST, width = 1, imm = 1};
+  ack_r32: [35] PV_Node;
+  for k: 0..<34 { ack_r32[k] = ack_r33[k]; }
+  ack_r32[34] = PV_Node.{op = PV_OP_CONST, width = 1, imm = 1};
+  #assert PV_run_bitblast_compact(ack_r32[..], 34, 0, 3, 50000, vm[..], rm[..], exh[..]).status == PV_STATUS_SAT;
+  r_ack_r33 := PV_run_bitblast_compact(ack_r33[..], 35, 0, 3, 50000, vm[..], rm[..], exh[..]);
+  #assert r_ack_r33.status == PV_STATUS_BUDGET && r_ack_r33.steps_used == 3;
+
+  // 4. PV_MAX_ACK_PAIRS (512) on same-UF calls: 32 UFs = 496 pairs (SAT), 33 UFs = 528 pairs (BUDGET)
+  ack_u33: [34] PV_Node;
+  for k: 0..<33 {
+    ack_u33[k] = PV_Node.{op = PV_OP_UF_APP, width = 1, flags = 1, a = -1, b = -1, c = -1, imm = 1};
+  }
+  ack_u33[33] = PV_Node.{op = PV_OP_CONST, width = 1, imm = 1};
+  ack_u32: [33] PV_Node;
+  for k: 0..<32 { ack_u32[k] = ack_u33[k]; }
+  ack_u32[32] = PV_Node.{op = PV_OP_CONST, width = 1, imm = 1};
+  #assert PV_run_bitblast_compact(ack_u32[..], 32, 0, 4, 50000, vm[..], rm[..], exh[..]).status == PV_STATUS_SAT;
+  r_ack_u33 := PV_run_bitblast_compact(ack_u33[..], 33, 0, 4, 50000, vm[..], rm[..], exh[..]);
+  #assert r_ack_u33.status == PV_STATUS_BUDGET && r_ack_u33.steps_used == 4;
+}
+
+#forall "PV_solve differential soundness across parametric 8-bit arithmetic and array VCs" i0: 0..<5, i1: 0..<5 {
+  c0_pool := [5] u8.[0, 3, 127, 128, 255];
+  c1_pool := [5] u8.[0, 1, 7, 127, 255];
+  c0 := c0_pool[i0];
+  c1 := c1_pool[i1];
+  vm: [2] u64;
+  rm: [2] PV_ReadWitness;
+
+  // VC1 (always UNSAT): !( (x ^ c0) ^ c0 == x )
+  vc_unsat := [5] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = cast(u64) c0},
+    PV_Node.{op = PV_OP_BV_XOR, width = 8, a = 0, b = 1},
+    PV_Node.{op = PV_OP_BV_XOR, width = 8, a = 2, b = 1},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 3, b = 0},
+  ];
+  ru := PV_solve(vc_unsat[..], 4, 1, 20000, vm[..], rm[..]);
+  #assert ru.status == PV_STATUS_UNSAT;
+
+  // VC2 (always SAT): x + c0 == c1 && select(store(a, x, c1), x) == c1
+  vc_sat := [9] PV_Node.[
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = cast(u64) c0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = cast(u64) c1},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 1, b = 2},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 4, b = 3},
+    PV_Node.{op = PV_OP_STORE, width = 8, a = 0, b = 1, c = 3},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 6, b = 1},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 5, b = 5},
+  ];
+  vc_sat[8] = PV_Node.{op = PV_OP_EQ, width = 1, a = 7, b = 3};
+  vc_both := [10] PV_Node.[
+    vc_sat[0], vc_sat[1], vc_sat[2], vc_sat[3], vc_sat[4], vc_sat[5], vc_sat[6], vc_sat[7], vc_sat[8],
+    PV_Node.{op = PV_OP_AND, width = 1, a = 5, b = 8},
+  ];
+  rs := PV_solve(vc_both[..], 9, 1, 20000, vm[..], rm[..]);
+  #assert rs.status == PV_STATUS_SAT;
+  #assert add_wrap(cast,trunc(u8) vm[0], c0) == c1;
+}
+
+#test "PV validation, egraph, omega, and eval_dag boundary pin-down" {
+  sort_buf: [32] u8;
+  abase_buf: [32] int;
+  vm: [20] u64;
+
+  // 1. PV_validate_dag: non-root ARR_VAR aid < 0, non-root AND..IFF width/refs, referenced BV_NOT, non-zero aid compat, UF p==0 & k==0
+  arr_neg := [2] PV_Node.[
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = -2},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+  ];
+  #assert !PV_validate_dag(arr_neg[..], 1, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  and_nr := [4] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 1},
+    PV_Node.{op = PV_OP_NOP},
+    PV_Node.{op = PV_OP_AND, width = 8, a = 0, b = 0},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+  ];
+  #assert !PV_validate_dag(and_nr[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  and_nr[2] = PV_Node.{op = PV_OP_AND, width = 1, a = 1, b = 0};
+  #assert !PV_validate_dag(and_nr[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+  and_nr[2] = PV_Node.{op = PV_OP_AND, width = 1, a = 0, b = 1};
+  #assert !PV_validate_dag(and_nr[..], 3, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  ref_bvnot := [3] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 5},
+    PV_Node.{op = PV_OP_BV_NOT, width = 8, a = 0},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 0, b = 1},
+  ];
+  #assert PV_validate_dag(ref_bvnot[..], 2, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  // ARR_VAR at p == 0 with non-zero aid = 3, untyped width = 0: first SELECT sets iw=8, vw=8; STORE propagates aid=3; second SELECT checks both!
+  aid3_dag := [7] PV_Node.[
+    PV_Node.{op = PV_OP_ARR_VAR, width = 0, a = 3},
+    PV_Node.{op = PV_OP_CONST, width = 8},
+    PV_Node.{op = PV_OP_CONST, width = 16},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 0, b = 1},
+    PV_Node.{op = PV_OP_STORE, width = 0, a = 0, b = 1, c = 1},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 4, b = 1},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+  ];
+  #assert PV_validate_dag(aid3_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+  aid3_dag[5] = PV_Node.{op = PV_OP_SELECT, width = 16, a = 4, b = 1};
+  #assert !PV_validate_dag(aid3_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+  aid3_dag[5] = PV_Node.{op = PV_OP_SELECT, width = 8, a = 4, b = 2};
+  #assert !PV_validate_dag(aid3_dag[..], 6, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  // UF_APP with earlier non-UF node sharing (imm, flags) but different width, plus k == 0 arg width mismatch
+  uf_k0 := [5] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 16, flags = 3, imm = 9},
+    PV_Node.{op = PV_OP_CONST, width = 8},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 3, a = 0, b = 1, c = -1, imm = 9},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 3, a = 0, b = 1, c = -1, imm = 9},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+  ];
+  #assert PV_validate_dag(uf_k0[..], 4, 0, vm[..], sort_buf[..], abase_buf[..]);
+  uf_k0[3] = PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 3, a = 1, b = 1, c = -1, imm = 9};
+  #assert !PV_validate_dag(uf_k0[..], 4, 0, vm[..], sort_buf[..], abase_buf[..]);
+
+  // 2. PV_try_egraph: exact steps_used, VAR/ARR_VAR imm leaf IDs (a == -1), NOP a == -1, 2-const diseq at p == 0, and bit-shift non-collisions
+  eg_exact := [6] PV_Node.[
+    PV_Node.{op = PV_OP_NOP, a = -1},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 5},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 5},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 2, b = 3},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = -1, imm = 5},
+  ];
+  // eqs emitted: node1==true (1), node2==node3 (1), fact node4==true (1), fact 2==3 (1) => exact 4 eq steps!
+  f_eg_ex := [1] PV_LitFact.[PV_LitFact.{node = 4, pol = true}];
+  r_eg_ex := PV_try_egraph(eg_exact[..], f_eg_ex[..], 100);
+  #assert r_eg_ex.status == PV_STATUS_BUDGET && r_eg_ex.steps_used == 4;
+
+  // VAR(vid=5) before CONST(5) must NOT merge with CONST(5); and 2 distinct constants at indices 0 and 1 must be disequal
+  two_c := [4] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 5},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 7},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = -1, imm = 5},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 0, b = 1},
+  ];
+  f_two_c := [1] PV_LitFact.[PV_LitFact.{node = 3, pol = true}];
+  #assert PV_try_egraph(two_c[..], f_two_c[..], 100).status == PV_STATUS_UNSAT;
+  two_c_var := [3] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = -1, imm = 5},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 5},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 0, b = 1},
+  ];
+  f_two_cv := [1] PV_LitFact.[PV_LitFact.{node = 2, pol = true}];
+  #assert PV_try_egraph(two_c_var[..], f_two_cv[..], 100).status == PV_STATUS_BUDGET;
+
+  // Two VARs with vid=1 (via a=1 vs a=-1,imm=1) merge; two ARR_VARs with aid=1 (via a=1 vs a=-1,imm=1) merge
+  va_merge := [8] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = -1, imm = 1},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = -1, imm = 1},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 3, b = 0},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 4, b = 1},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 5, b = 6},
+  ];
+  f_vm0 := [1] PV_LitFact.[PV_LitFact.{node = 2, pol = true}];
+  #assert PV_try_egraph(va_merge[..], f_vm0[..], 100).status == PV_STATUS_UNSAT;
+  f_vm1 := [1] PV_LitFact.[PV_LitFact.{node = 7, pol = true}];
+  #assert PV_try_egraph(va_merge[..], f_vm1[..], 100).status == PV_STATUS_UNSAT;
+
+  // Tag bit-shift non-collision probes on PV_try_egraph (56->57, 48->49, 32->33, << -> >>)
+  tag_probe := [4] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_UF_APP, width = 4, flags = 0, a = 0, b = -1, c = -1, imm = 0},
+    PV_Node.{op = PV_OP_NOT, width = 0, flags = 0, a = 0},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 1, b = 2},
+  ];
+  f_tp := [1] PV_LitFact.[PV_LitFact.{node = 3, pol = true}];
+  // UF_APP(width=4, flags=0, imm=0, ar=1) vs NOT(op=4, width=0, flags=0, ar=1): collides if 44 << 56 becomes 44 >> 56!
+  #assert PV_try_egraph(tag_probe[..], f_tp[..], 100).status == PV_STATUS_BUDGET;
+  // UF width=512 vs width=0: collides under (44 << 56) | (w << 49) since 512 << 49 == 4 << 56 and bit 2 of 44 is 1!
+  tag_probe[1] = PV_Node.{op = PV_OP_UF_APP, width = 512, flags = 0, a = 0, b = -1, c = -1, imm = 0};
+  tag_probe[2] = PV_Node.{op = PV_OP_UF_APP, width = 0, flags = 0, a = 0, b = -1, c = -1, imm = 0};
+  #assert PV_try_egraph(tag_probe[..], f_tp[..], 100).status == PV_STATUS_BUDGET;
+  // UF (width=1, flags=0) vs (width=0, flags=32768): collides if flags << 32 becomes flags << 33!
+  tag_probe[1] = PV_Node.{op = PV_OP_UF_APP, width = 1, flags = 0, a = 0, b = -1, c = -1, imm = 0};
+  tag_probe[2] = PV_Node.{op = PV_OP_UF_APP, width = 0, flags = 32768, a = 0, b = -1, c = -1, imm = 0};
+  #assert PV_try_egraph(tag_probe[..], f_tp[..], 100).status == PV_STATUS_BUDGET;
+  // op_tag vs uf_tag vs VAR tag separation via PV_eg_tag (non-zero op, width, flags, imm)
+  tag_probe[1] = PV_Node.{op = 7, width = 8, flags = 1, a = 0, b = 0};
+  tag_probe[2] = PV_Node.{op = 6, width = 8, flags = 1, a = 0, b = 0};
+  #assert PV_try_egraph(tag_probe[..], f_tp[..], 100).status == PV_STATUS_BUDGET;
+  tag_probe[2] = PV_Node.{op = 7, width = 16, flags = 1, a = 0, b = 0};
+  #assert PV_try_egraph(tag_probe[..], f_tp[..], 100).status == PV_STATUS_BUDGET;
+  tag_probe[2] = PV_Node.{op = 7, width = 8, flags = 2, a = 0, b = 0};
+  #assert PV_try_egraph(tag_probe[..], f_tp[..], 100).status == PV_STATUS_BUDGET;
+
+  // 3. PV_try_omega soundness & precision pin-down
+  s20: [24] u8;
+  for k: 0..<24 { s20[k] = 1; }
+
+  // x at node 0: x <=s 0 && (x - 1) >s 0 is SAT at x = -128 -> MUST return BUDGET (kills i:0..<n and lo_s[i]=tmin)
+  om_x0 := [5] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 1},
+    PV_Node.{op = PV_OP_BV_SUB, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 0, b = 1},
+  ];
+  om_x0_full := [6] PV_Node.[
+    om_x0[0], om_x0[1], om_x0[2], om_x0[3], om_x0[4],
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 1, b = 3},
+  ];
+  f_x0 := [2] PV_LitFact.[PV_LitFact.{node = 4, pol = true}, PV_LitFact.{node = 5, pol = true}];
+  #assert PV_try_omega(om_x0_full[..], s20[0..<6], f_x0[..], 200).status == PV_STATUS_BUDGET;
+
+  // CONST(-10) + x with -120 <=s x <=s 0 is SAT at x = -120 (-10 + -120 wraps to +126 > 0) -> MUST return BUDGET (kills lo_s[i] = cv)
+  om_cneg := [7] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 246},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 136},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 1, b = 3},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 0, b = 3},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 2, b = 5},
+  ];
+  f_cneg := [2] PV_LitFact.[PV_LitFact.{node = 4, pol = true}, PV_LitFact.{node = 6, pol = true}];
+  #assert PV_try_omega(om_cneg[..], s20[0..<7], f_cneg[..], 200).status == PV_STATUS_BUDGET;
+
+  // Unsigned ULT+, ULT-, and !ADD_OVF_S must NOT tighten signed bounds (x = 126, y = -1 (255): 0 <=s x && (x + 2) <s 0 is SAT!)
+  om_ult := [10] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 2},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 255},
+    PV_Node.{op = PV_OP_ULT, width = 1, a = 2, b = 3},
+    PV_Node.{op = PV_OP_ULT, width = 1, a = 3, b = 2},
+    PV_Node.{op = PV_OP_ADD_OVF_S, width = 1, a = 3, b = 2},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 0, b = 2},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 2, b = 1},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 8, b = 0},
+  ];
+  f_ult := [5] PV_LitFact.[
+    PV_LitFact.{node = 4, pol = true},
+    PV_LitFact.{node = 5, pol = false},
+    PV_LitFact.{node = 6, pol = false},
+    PV_LitFact.{node = 7, pol = true},
+    PV_LitFact.{node = 9, pol = true},
+  ];
+  #assert PV_try_omega(om_ult[..], s20[0..<10], f_ult[..], 200).status == PV_STATUS_BUDGET;
+
+  // cand_hi - 1 (x <s 127 && x >=s 0 && (x + 2) <s 0 is SAT at x = 126) & cand_lo + 1 (-128 <s x && x <=s 0 && (x - 2) >s 0 is SAT at x = -127)
+  om_cand := [9] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 127},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 2},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 0, b = 3},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 3, b = 1},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 3, b = 2},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 6, b = 0},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 1, b = 3},
+  ];
+  f_chi := [3] PV_LitFact.[PV_LitFact.{node = 4, pol = true}, PV_LitFact.{node = 5, pol = true}, PV_LitFact.{node = 7, pol = true}];
+  #assert PV_try_omega(om_cand[0..<8], s20[0..<8], f_chi[..], 200).status == PV_STATUS_BUDGET;
+  // Non-strict equality x <=s 127 && 127 <=s x is SAT at x = 127 -> MUST return BUDGET (kills SLE false -> true)
+  f_eq_sle := [2] PV_LitFact.[PV_LitFact.{node = 4, pol = true}, PV_LitFact.{node = 8, pol = true}];
+  om_cand[4] = PV_Node.{op = PV_OP_SLE, width = 1, a = 3, b = 1};
+  #assert PV_try_omega(om_cand[..], s20[0..<9], f_eq_sle[..], 200).status == PV_STATUS_BUDGET;
+
+  om_clo := [8] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 128},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 2},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 1, b = 3},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 3, b = 0},
+    PV_Node.{op = PV_OP_BV_SUB, width = 8, a = 3, b = 2},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 0, b = 6},
+  ];
+  f_clo := [3] PV_LitFact.[PV_LitFact.{node = 4, pol = true}, PV_LitFact.{node = 5, pol = true}, PV_LitFact.{node = 7, pol = true}];
+  #assert PV_try_omega(om_clo[..], s20[0..<8], f_clo[..], 200).status == PV_STATUS_BUDGET;
+
+  // SLE lower-bound tightening (-126 <=s x && x <=s 0) + chained (x - 1) - 1 >=s x -> UNSAT; plus SEXT16(x) <s 3 when x == 5 -> UNSAT; plus duplicate VAR at 0
+  om_sub2 := [8] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 130},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 1},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 1, b = 0},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 0, b = 2},
+    PV_Node.{op = PV_OP_BV_SUB, width = 8, a = 0, b = 3},
+    PV_Node.{op = PV_OP_BV_SUB, width = 8, a = 6, b = 3},
+  ];
+  om_sub2_9 := [9] PV_Node.[
+    om_sub2[0], om_sub2[1], om_sub2[2], om_sub2[3], om_sub2[4], om_sub2[5], om_sub2[6], om_sub2[7],
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 0, b = 7},
+  ];
+  f_sub2 := [3] PV_LitFact.[PV_LitFact.{node = 4, pol = true}, PV_LitFact.{node = 5, pol = true}, PV_LitFact.{node = 8, pol = true}];
+  r_sub2 := PV_try_omega(om_sub2_9[..], s20[0..<9], f_sub2[..], 200);
+  #assert r_sub2.status == PV_STATUS_UNSAT && r_sub2.steps_used == 3;
+
+  // Duplicate VAR at p == 0 + SEXT linear value check (v0 == 5 && sext16(v0_dup) <s 3 -> UNSAT)
+  om_sext_v := [7] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 5},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 0, b = 2},
+    PV_Node.{op = PV_OP_BV_SEXT, width = 16, a = 1},
+    PV_Node.{op = PV_OP_CONST, width = 16, imm = 3},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 4, b = 5},
+  ];
+  f_sv := [2] PV_LitFact.[PV_LitFact.{node = 3, pol = true}, PV_LitFact.{node = 6, pol = true}];
+  #assert PV_try_omega(om_sext_v[..], s20[0..<7], f_sv[..], 200).status == PV_STATUS_UNSAT;
+
+  // Exact 16-var cycle UNSAT (kills om_nvars := 0 and om_nvars += 1), plus 17th unlinearized var vs CONST(5) (kills has_lin && has_lin)
+  v17_dag: [22] PV_Node;
+  for k: 0..<17 {
+    v17_dag[k] = PV_Node.{op = PV_OP_VAR, width = 8, a = k};
+  }
+  v17_dag[17] = PV_Node.{op = PV_OP_CONST, width = 8, imm = 5};
+  v17_dag[18] = PV_Node.{op = PV_OP_SLT, width = 1, a = 17, b = 16};
+  v17_dag[19] = PV_Node.{op = PV_OP_SLE, width = 1, a = 17, b = 16};
+  v17_dag[20] = PV_Node.{op = PV_OP_EQ, width = 1, a = 17, b = 16};
+  v17_dag[21] = PV_Node.{op = PV_OP_SLT, width = 1, a = 15, b = 15};
+  f18 := [1] PV_LitFact.[PV_LitFact.{node = 18, pol = true}];
+  f19 := [1] PV_LitFact.[PV_LitFact.{node = 19, pol = true}];
+  f20 := [1] PV_LitFact.[PV_LitFact.{node = 20, pol = true}];
+  f21 := [1] PV_LitFact.[PV_LitFact.{node = 21, pol = true}];
+  #assert PV_try_omega(v17_dag[..], s20[0..<22], f18[..], 200).status == PV_STATUS_BUDGET;
+  #assert PV_try_omega(v17_dag[..], s20[0..<22], f19[..], 200).status == PV_STATUS_BUDGET;
+  #assert PV_try_omega(v17_dag[..], s20[0..<22], f20[..], 200).status == PV_STATUS_BUDGET;
+  #assert PV_try_omega(v17_dag[..], s20[0..<22], f21[..], 200).status == PV_STATUS_UNSAT;
+
+  // 4. PV_eval_dag remaining edge cases
+  vv := [1] u64.[0];
+  ufv: [64] u64;
+  scr: [64] u64;
+  rds: [1] PV_ReadWitness;
+  one_c := [1] PV_Node.[PV_Node.{op = PV_OP_CONST, width = 1, imm = 1}];
+  scr[1] = 1;
+  #assert !PV_eval_dag(one_c[..], 1, vv[..], rds[0..<0], ufv[..], scr[..]);
+
+  // Missing read witness when comparing SELECT == 0 must still return false
+  miss0 := [4] PV_Node.[
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 0, b = 1},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 2, b = 1},
+  ];
+  #assert !PV_eval_dag(miss0[..], 3, vv[..], rds[0..<0], ufv[..], scr[..]);
+
+  // UF_APP at p == 0, earlier UF with different imm & same flags, non-UF node sharing (imm, flags), and 2-arg UF differing at k == 0
+  uf_ed := [8] PV_Node.[
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 2, a = -1, b = -1, c = -1, imm = 7},
+    PV_Node.{op = PV_OP_CONST, width = 8, flags = 9, imm = 7},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 8},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 9, a = 1, b = 2, c = -1, imm = 99},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 9, a = 1, b = 2, c = -1, imm = 7},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 9, a = 2, b = 2, c = -1, imm = 7},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 2, a = -1, b = -1, c = -1, imm = 7},
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+  ];
+  ufv[0] = 11;
+  ufv[3] = 55;
+  ufv[4] = 22;
+  ufv[5] = 33;
+  ufv[6] = 11;
+  #assert PV_eval_dag(uf_ed[..], 7, vv[..], rds[0..<0], ufv[..], scr[..]);
+  ufv[6] = 12;
+  #assert !PV_eval_dag(uf_ed[..], 7, vv[..], rds[0..<0], ufv[..], scr[..]);
+  ufv[6] = 11;
+  uf_ed[5].a = 1;
+  #assert !PV_eval_dag(uf_ed[..], 7, vv[..], rds[0..<0], ufv[..], scr[..]);
+
+  // 64-bit shift == 64 boundaries and SUB_OVF_S(50, 50) == 0 vs mul(50, 50) overflow in PV_eval_dag
+  ev64 := [10] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 64, imm = 1},
+    PV_Node.{op = PV_OP_CONST, width = 64, imm = 64},
+    PV_Node.{op = PV_OP_BV_SHL, width = 64, a = 0, b = 1},
+    PV_Node.{op = PV_OP_BV_LSHR, width = 64, a = 0, b = 1},
+    PV_Node.{op = PV_OP_BV_ASHR, width = 64, a = 0, b = 1},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 50},
+    PV_Node.{op = PV_OP_SUB_OVF_S, width = 1, a = 5, b = 5},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 6},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 2, b = 3},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 7, b = 8},
+  ];
+  #assert PV_eval_dag(ev64[..], 9, vv[..], rds[0..<0], ufv[..], scr[..]);
+  #assert scr[2] == 0 && scr[3] == 0 && scr[4] == 0 && scr[6] == 0;
+
+  // NOP / ARR_VAR / STORE skipped before PV_mask + remaining arithmetic/shift/cmp/ovf boundaries in PV_eval_dag
+  ev_more := [45] PV_Node.[
+    PV_Node.{op = PV_OP_NOP, width = 70},
+    PV_Node.{op = PV_OP_ARR_VAR, width = 70, a = 0},
+    PV_Node.{op = PV_OP_STORE, width = 70, a = 1, b = 0, c = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 240},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 60},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 3},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 250},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 255},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 7},
+    PV_Node.{op = PV_OP_BV_AND, width = 8, a = 3, b = 4},
+    PV_Node.{op = PV_OP_BV_OR, width = 8, a = 3, b = 5},
+    PV_Node.{op = PV_OP_BV_SUB, width = 8, a = 5, b = 3},
+    PV_Node.{op = PV_OP_BV_MUL, width = 8, a = 3, b = 5},
+    PV_Node.{op = PV_OP_BV_UDIV, width = 8, a = 3, b = 5},
+    PV_Node.{op = PV_OP_BV_UREM, width = 8, a = 3, b = 9},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 8, a = 6, b = 6},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 8, a = 7, b = 8},
+    PV_Node.{op = PV_OP_CONST, width = 64, imm = 9223372036854775808},
+    PV_Node.{op = PV_OP_CONST, width = 64, imm = 18446744073709551615},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 64, a = 18, b = 19},
+    PV_Node.{op = PV_OP_BV_SHL, width = 8, a = 3, b = 5},
+    PV_Node.{op = PV_OP_BV_LSHR, width = 8, a = 3, b = 5},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 8},
+    PV_Node.{op = PV_OP_BV_ASHR, width = 8, a = 6, b = 23},
+    PV_Node.{op = PV_OP_BV_ASHR, width = 8, a = 7, b = 5},
+    PV_Node.{op = PV_OP_ULT, width = 1, a = 5, b = 5},
+    PV_Node.{op = PV_OP_ULT, width = 1, a = 5, b = 9},
+    PV_Node.{op = PV_OP_ULE, width = 1, a = 5, b = 5},
+    PV_Node.{op = PV_OP_ULE, width = 1, a = 9, b = 5},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 7, b = 7},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 7, b = 5},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 7, b = 7},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 5, b = 7},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 129},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 1},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 126},
+    PV_Node.{op = PV_OP_SUB_OVF_S, width = 1, a = 34, b = 35},
+    PV_Node.{op = PV_OP_SUB_OVF_S, width = 1, a = 34, b = 5},
+    PV_Node.{op = PV_OP_ADD_OVF_S, width = 1, a = 36, b = 35},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 254},
+    PV_Node.{op = PV_OP_ADD_OVF_U, width = 1, a = 40, b = 35},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 15},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 17},
+    PV_Node.{op = PV_OP_MUL_OVF_U, width = 1, a = 42, b = 43},
+  ];
+  ev_more46 := [46] PV_Node.[
+    ev_more[0], ev_more[1], ev_more[2], ev_more[3], ev_more[4], ev_more[5], ev_more[6], ev_more[7], ev_more[8],
+    ev_more[9], ev_more[10], ev_more[11], ev_more[12], ev_more[13], ev_more[14], ev_more[15], ev_more[16], ev_more[17],
+    ev_more[18], ev_more[19], ev_more[20], ev_more[21], ev_more[22], ev_more[23], ev_more[24], ev_more[25], ev_more[26],
+    ev_more[27], ev_more[28], ev_more[29], ev_more[30], ev_more[31], ev_more[32], ev_more[33], ev_more[34], ev_more[35],
+    ev_more[36], ev_more[37], ev_more[38], ev_more[39], ev_more[40], ev_more[41], ev_more[42], ev_more[43], ev_more[44],
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+  ];
+  #assert PV_eval_dag(ev_more46[..], 45, vv[..], rds[0..<0], ufv[..], scr[..]);
+  #assert scr[10] == 48 && scr[11] == 243 && scr[12] == 19 && scr[13] == 208;
+  #assert scr[14] == 80 && scr[15] == 2 && scr[16] == 255 && scr[17] == 6 && scr[20] == 9223372036854775808;
+  #assert scr[21] == 128 && scr[22] == 30 && scr[24] == 0 && scr[25] == 255;
+  #assert scr[26] == 0 && scr[27] == 1 && scr[28] == 1 && scr[29] == 0;
+  #assert scr[30] == 0 && scr[31] == 1 && scr[32] == 1 && scr[33] == 0;
+  #assert scr[37] == 0 && scr[38] == 1 && scr[39] == 0 && scr[41] == 0 && scr[44] == 0;
+}
+
+#test "PV_solve wired opcode outputs, store-chain ordering, UF/read extraction, and exact budget arithmetic" {
+  vm: [8] u64;
+  rm: [4] PV_ReadWitness;
+  exh := [1] bool.[false];
+
+  // 1. Wire every BV op, shift, cast, comparison, and positive overflow opcode into root via PV_solve!
+  // With x = 200 (-56 signed, 200 unsigned) and y = 3:
+  // ~x = 55, -x = 56, x - y = 197, x * y = 88, x /u y = 66, x %u y = 2, x /s y = 238 (-18), x %s y = 254 (-2),
+  // x & y = 0, x << y = 64, x >>u y = 25, x >>a y = 249, zext16(x) = 200
+  wired := [50] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 200},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 3},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_BV_NOT, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 55},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 4, b = 5},
+    PV_Node.{op = PV_OP_BV_NEG, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 56},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 7, b = 8},
+    PV_Node.{op = PV_OP_BV_SUB, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 197},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 10, b = 11},
+    PV_Node.{op = PV_OP_BV_MUL, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 88},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 13, b = 14},
+    PV_Node.{op = PV_OP_BV_UDIV, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 66},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 16, b = 17},
+    PV_Node.{op = PV_OP_BV_UREM, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 2},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 19, b = 20},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 238},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 22, b = 23},
+    PV_Node.{op = PV_OP_BV_SREM, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 254},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 25, b = 26},
+    PV_Node.{op = PV_OP_BV_AND, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 28, b = 29},
+    PV_Node.{op = PV_OP_BV_SHL, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 64},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 31, b = 32},
+    PV_Node.{op = PV_OP_BV_LSHR, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 25},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 34, b = 35},
+    PV_Node.{op = PV_OP_BV_ASHR, width = 8, a = 0, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 249},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 37, b = 38},
+    PV_Node.{op = PV_OP_BV_ZEXT, width = 16, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 16, imm = 200},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 40, b = 41},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 3, b = 6},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 43, b = 9},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 44, b = 12},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 45, b = 15},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 46, b = 18},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 47, b = 21},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 48, b = 24},
+  ];
+  wired56 := [56] PV_Node.[
+    wired[0], wired[1], wired[2], wired[3], wired[4], wired[5], wired[6], wired[7], wired[8], wired[9],
+    wired[10], wired[11], wired[12], wired[13], wired[14], wired[15], wired[16], wired[17], wired[18], wired[19],
+    wired[20], wired[21], wired[22], wired[23], wired[24], wired[25], wired[26], wired[27], wired[28], wired[29],
+    wired[30], wired[31], wired[32], wired[33], wired[34], wired[35], wired[36], wired[37], wired[38], wired[39],
+    wired[40], wired[41], wired[42], wired[43], wired[44], wired[45], wired[46], wired[47], wired[48], wired[49],
+    PV_Node.{op = PV_OP_AND, width = 1, a = 49, b = 27},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 50, b = 30},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 51, b = 33},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 52, b = 36},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 53, b = 39},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 54, b = 42},
+  ];
+  rw := PV_solve(wired56[..], 55, 1, 50000, vm[..], rm[..]);
+  #assert rw.status == PV_STATUS_SAT && vm[0] == 200;
+
+  // 2. Comparisons (ULT, ULE, SLT, SLE) and positive overflow predicates + ITE false branch in Engine 3
+  cmp_ovf := [33] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 128},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 100},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 200},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_ULT, width = 1, a = 2, b = 0},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 5},
+    PV_Node.{op = PV_OP_ITE, width = 8, a = 6, b = 2, c = 3},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 7, b = 3},
+    PV_Node.{op = PV_OP_ULT, width = 1, a = 0, b = 0},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 9},
+    PV_Node.{op = PV_OP_ULE, width = 1, a = 0, b = 0},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 0, b = 2},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 0, b = 0},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 13},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 0, b = 0},
+    PV_Node.{op = PV_OP_ADD_OVF_S, width = 1, a = 2, b = 2},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 16},
+    PV_Node.{op = PV_OP_ADD_OVF_U, width = 1, a = 2, b = 2},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 18},
+    PV_Node.{op = PV_OP_ADD_OVF_U, width = 1, a = 0, b = 3},
+    PV_Node.{op = PV_OP_SUB_OVF_S, width = 1, a = 0, b = 2},
+    PV_Node.{op = PV_OP_SUB_OVF_U, width = 1, a = 2, b = 0},
+    PV_Node.{op = PV_OP_NEG_OVF_S, width = 1, a = 0},
+    PV_Node.{op = PV_OP_MUL_OVF_S, width = 1, a = 2, b = 2},
+    PV_Node.{op = PV_OP_MUL_OVF_U, width = 1, a = 0, b = 2},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 4, b = 8},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 26, b = 10},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 27, b = 11},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 28, b = 12},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 29, b = 14},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 30, b = 15},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 31, b = 16},
+  ];
+  // Check 16 is true (100+100 overflows s8!), 18 is false (100+100=200 fits u8!), 20..25 are true!
+  cmp_ovf40 := [40] PV_Node.[
+    cmp_ovf[0], cmp_ovf[1], cmp_ovf[2], cmp_ovf[3], cmp_ovf[4], cmp_ovf[5], cmp_ovf[6], cmp_ovf[7], cmp_ovf[8], cmp_ovf[9],
+    cmp_ovf[10], cmp_ovf[11], cmp_ovf[12], cmp_ovf[13], cmp_ovf[14], cmp_ovf[15], cmp_ovf[16], cmp_ovf[17], cmp_ovf[18], cmp_ovf[19],
+    cmp_ovf[20], cmp_ovf[21], cmp_ovf[22], cmp_ovf[23], cmp_ovf[24], cmp_ovf[25], cmp_ovf[26], cmp_ovf[27], cmp_ovf[28], cmp_ovf[29],
+    cmp_ovf[30], cmp_ovf[31], cmp_ovf[32],
+    PV_Node.{op = PV_OP_AND, width = 1, a = 32, b = 19},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 33, b = 20},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 34, b = 21},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 35, b = 22},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 36, b = 23},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 37, b = 24},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 38, b = 25},
+  ];
+  rco := PV_solve(cmp_ovf40[..], 39, 1, 50000, vm[..], rm[..]);
+  #assert rco.status == PV_STATUS_SAT && vm[0] == 128;
+
+  // 3. Multi-store chain ordering in Engine 3 (newest store at i + 0 overrides older store at i) + concrete read_model_out check
+  st_chain := [11] PV_Node.[
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 3},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_BV_ADD, width = 8, a = 1, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 11},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 22},
+    PV_Node.{op = PV_OP_STORE, width = 8, a = 0, b = 1, c = 4},
+    PV_Node.{op = PV_OP_STORE, width = 8, a = 6, b = 3, c = 5},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 7, b = 1},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 8, b = 5},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 9, b = 9},
+  ];
+  r_stc := PV_solve(st_chain[..], 10, 1, 50000, vm[..], rm[..]);
+  #assert r_stc.status == PV_STATUS_UNSAT && r_stc.engine == PV_ENGINE_BITBLAST;
+
+  // Concrete read_model_out witness values + single UF non-zero value + 2-arg UF differing at m_idx == 0
+  uf_rd := [12] PV_Node.[
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 3},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 9},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 42},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 0, b = 1},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 3, b = 2},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 10},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 7, a = 1, b = 2, c = -1, imm = 5},
+    PV_Node.{op = PV_OP_UF_APP, width = 8, flags = 7, a = 5, b = 2, c = -1, imm = 5},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 6, b = 1},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 7, b = 5},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 4, b = 8},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 10, b = 9},
+  ];
+  r_ufrd := PV_solve(uf_rd[..], 11, 0, 50000, vm[..], rm[..]);
+  #assert r_ufrd.status == PV_STATUS_SAT && r_ufrd.read_count == 1;
+  #assert rm[0].arr_id == 3 && rm[0].idx_bits == 9 && rm[0].val_bits == 42;
+
+  // Direct Tier-1 cnf.state[0].overflow status check
+  div16 := [8] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 16, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 16, a = 1},
+    PV_Node.{op = PV_OP_CONST, width = 16, imm = 7},
+    PV_Node.{op = PV_OP_CONST, width = 16, imm = 300},
+    PV_Node.{op = PV_OP_BV_SDIV, width = 16, a = 0, b = 1},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 1, b = 2},
+    PV_Node.{op = PV_OP_EQ, width = 1, a = 4, b = 3},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 5, b = 6},
+  ];
+  r_c_ovf := PV_run_bitblast_compact(div16[..], 7, 2, 13, 50000, vm[..], rm[..], exh[..]);
+  #assert r_c_ovf.status == PV_STATUS_BUDGET && exh[0] && r_c_ovf.steps_used == 13;
+
+  // 4. Exact rem_after_eg and rem_for_bb subtraction checks in PV_solve!
+  // (a) rem_for_bb: x ^ y == 1 uses 1 step in egraph, 0 in omega, and 2 decision/prop steps in CDCL -> max_steps == 2 hits BUDGET, max_steps == 3 hits SAT!
+  bb_b := [4] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 8, a = 1},
+    PV_Node.{op = PV_OP_BV_XOR, width = 8, a = 0, b = 1},
+    PV_Node.{op = PV_OP_ULT, width = 1, a = 0, b = 2},
+  ];
+  // At max_steps == 2: steps_so_far = 1, rem_for_bb = 1 -> CDCL needs >= 2 steps so returns BUDGET! (With +, rem_for_bb = 3 -> SAT!)
+  r_rem_bb := PV_solve(bb_b[..], 3, 2, 2, vm[..], rm[..]);
+  #assert r_rem_bb.status == PV_STATUS_BUDGET && r_rem_bb.steps_used == 2;
+
+  // (b) rem_after_eg: 5-variable 1-bit cycle uses s = 4 steps in egraph at max_steps == 32 (32 / 8 == 4) and needs 9 steps in omega.
+  // With '-': (32 - 4) / 4 == 7 < 9 (omega hits budget, Engine 3 proves UNSAT in 1 step -> PV_ENGINE_BITBLAST).
+  // With '+': (32 + 4) / 4 == 9 >= 9 (omega proves UNSAT -> PV_ENGINE_OMEGA).
+  om_b5 := [14] PV_Node.[
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 0},
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 1},
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 2},
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 3},
+    PV_Node.{op = PV_OP_VAR, width = 1, a = 4},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 0, b = 1},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 1, b = 2},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 2, b = 3},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 3, b = 4},
+    PV_Node.{op = PV_OP_SLT, width = 1, a = 4, b = 0},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 5, b = 6},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 10, b = 7},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 11, b = 8},
+    PV_Node.{op = PV_OP_AND, width = 1, a = 12, b = 9},
+  ];
+  r_rem_eg := PV_solve(om_b5[..], 13, 5, 32, vm[..], rm[..]);
+  #assert r_rem_eg.status == PV_STATUS_BUDGET && r_rem_eg.engine == PV_ENGINE_BITBLAST && r_rem_eg.steps_used == 32;
+}
+
+#test "PV Engine 3 UNSAT opcode tautologies, older-store hit, and 512-UF capacity pin-down" {
+  vm: [2] u64;
+  rm: [2] PV_ReadWitness;
+  exh := [1] bool.[false];
+
+  // 1. Disjunctive Engine-3 UNSAT tautologies so no opcode can fall through to unconstrained UF BB_var!
+  // Assert OR_of_all_mismatch_predicates (0 in every real execution -> UNSAT in Engine 3!)
+  u_ops := [36] PV_Node.[
+    PV_Node.{op = PV_OP_CONST, width = 1, imm = 1},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 200},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 3},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 0},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 254},
+    PV_Node.{op = PV_OP_CONST, width = 16, imm = 200},
+    PV_Node.{op = PV_OP_CONST, width = 8, imm = 100},
+    PV_Node.{op = PV_OP_BV_AND, width = 8, a = 1, b = 2},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 7, b = 3},
+    PV_Node.{op = PV_OP_ITE, width = 8, a = 0, b = 1, c = 2},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 9, b = 1},
+    PV_Node.{op = PV_OP_BV_SREM, width = 8, a = 1, b = 2},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 11, b = 4},
+    PV_Node.{op = PV_OP_BV_ZEXT, width = 16, a = 1},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 13, b = 5},
+    PV_Node.{op = PV_OP_SLE, width = 1, a = 1, b = 2},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 15},
+    PV_Node.{op = PV_OP_ADD_OVF_S, width = 1, a = 6, b = 6},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 17},
+    PV_Node.{op = PV_OP_SUB_OVF_S, width = 1, a = 1, b = 6},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 19},
+    PV_Node.{op = PV_OP_MUL_OVF_S, width = 1, a = 6, b = 6},
+    PV_Node.{op = PV_OP_NOT, width = 1, a = 21},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 8, b = 10},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 23, b = 12},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 24, b = 14},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 25, b = 16},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 26, b = 18},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 27, b = 20},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 28, b = 22},
+    PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = 0},
+    PV_Node.{op = PV_OP_STORE, width = 8, a = 30, b = 2, c = 6},
+    PV_Node.{op = PV_OP_STORE, width = 8, a = 31, b = 1, c = 4},
+    PV_Node.{op = PV_OP_SELECT, width = 8, a = 32, b = 2},
+    PV_Node.{op = PV_OP_NE, width = 1, a = 33, b = 6},
+    PV_Node.{op = PV_OP_OR, width = 1, a = 29, b = 34},
+  ];
+  ru := PV_solve(u_ops[..], 35, 0, 50000, vm[..], rm[..]);
+  #assert ru.status == PV_STATUS_UNSAT && ru.engine == PV_ENGINE_BITBLAST;
+
+  // 2. 512 distinct 1-bit UF_APPs fill uf_nodes[0..<512] exactly (traps if uf_n := 0 -> 1 or uf_n += 1 -> 2!)
+  uf512: [PV_MAX_NODES] PV_Node;
+  for k: 0..<PV_MAX_NODES {
+    uf512[k] = PV_Node.{op = PV_OP_UF_APP, width = 1, flags = 1, a = -1, b = -1, c = -1, imm = cast(u64) k};
+  }
+  r512 := PV_run_bitblast_compact(uf512[..], PV_MAX_NODES - 1, 0, 0, 50000, vm[..], rm[..], exh[..]);
+  #assert r512.status == PV_STATUS_SAT;
+}

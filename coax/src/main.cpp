@@ -1792,7 +1792,12 @@ static std::string library_key(const Source *src, int32_t at, const EmitOptions 
 
 }  // namespace coax
 #include "cache_cutoff.cpp"
+#include "prove.cpp"
 namespace coax {
+
+static std::string g_prove_only;
+static bool g_prove_verbose = false;
+static bool g_prove_json = false;
 
 // Checks unit `at` on its own in a child process: true when it checks (and,
 // with run, when its checks pass).
@@ -2552,6 +2557,11 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     if(ok)ok=linear_admit(file);
     if(ok)ok=contract_admit(file,opts);
     if(ok)ok=trap_elide_admit(file,opts);
+    if(ok && !parsed && (file->has_prove || g_prove_verbose || g_prove_json || !g_prove_only.empty())){
+      if (!check_cache_disabled()) { compiler_hash_start(); (void)compiler_hash(); }
+      TimedPhase phase{"prove"};
+      ok=prove_admit(file,opts,g_prove_only,g_prove_verbose,g_prove_json);
+    }
     if(ok){TimedPhase phase{"effect contracts"};ok=effect_contracts(file,opts);}
     if(ok)ok=ref_of_admit(file,opts);
     if(ok)ok=stack_admit(file,opts);
@@ -2719,6 +2729,7 @@ static int usage() {
           "       coax spirv   file.coax [--kernel NAME | --fill A[,B,C,D] | --stroke NAME | --vertex V --fragment F [--tree]] [-o out.spv]\n"
           "       coax wgsl    file.coax (--functions A,B | --vertices A,B --fragments C,D [--computes E,F] --bindings F [--strip P]) [--tree] [-o out.wgsl]\n"
           "       coax check   file.coax [--slots N]  (--slots also on run, build, lib, header, c: a smaller slot limit for #authority checks)\n"
+          "       coax prove   file.coax [--only SUBSTR] [--prove-steps N] [--library] [--json]  unbounded symbolic verification (#prove)\n"
           "       coax proto   profile.pb --prefix Name [-o output.coax]\n"
           "       coax layout  file.coax\n"
           "       coax script  file.coax [--face] [-o out]         a realm script's manifest JSON, or its module's C face\n"
@@ -2966,6 +2977,9 @@ static int main_impl(int argc, char **argv) {
   g_cli_packages.clear();
   g_no_check_cache = false;
   g_opt_notes = false;
+  g_prove_only.clear();
+  g_prove_verbose = false;
+  g_prove_json = false;
   g_emitted_opt_notes.clear();
   if (argc < 2) return usage();
   std::string cmd = argv[1];
@@ -3004,7 +3018,7 @@ static int main_impl(int argc, char **argv) {
   if (cmd == "explain") return explain(argc, argv);
   if (cmd == "vocab") return vocab_command(argc, argv);
   if (cmd == "check-cache") return check_cache_command(argc, argv);
-  if (cmd != "run" && cmd != "build" && cmd != "c" && cmd != "checks-c" && cmd != "check" && cmd != "lib" && cmd != "header" &&
+  if (cmd != "run" && cmd != "build" && cmd != "c" && cmd != "checks-c" && cmd != "check" && cmd != "prove" && cmd != "lib" && cmd != "header" &&
       cmd != "layout" && cmd != "deps" && cmd != "metal" && cmd != "cuda" && cmd != "metal-compute" && cmd != "spirv" && cmd != "wgsl" && cmd != "test" && cmd != "mutate" && cmd != "proto" && cmd != "query" && cmd != "script")
     return usage();
 
@@ -3056,7 +3070,19 @@ static int main_impl(int argc, char **argv) {
       opts.run_steps_given = true;
       g_timings.run_steps = opts.run_steps;
     }
-    else if (a == "--only" && i + 1 < argc && (cmd == "test" || cmd == "checks-c") && !only) only = argv[++i];
+    else if (a == "--only" && i + 1 < argc && (cmd == "test" || cmd == "checks-c" || cmd == "prove") && !only) only = argv[++i];
+    else if (a == "--prove-steps" && i + 1 < argc && cmd != "proto") {
+      const char *value = argv[++i];
+      bool digits = *value != '\0';
+      for (const char *p = value; *p; p++) digits = digits && *p >= '0' && *p <= '9';
+      errno = 0;
+      const unsigned long long parsed_steps = digits ? strtoull(value, nullptr, 10) : 0;
+      if (!digits || errno == ERANGE || !parsed_steps || parsed_steps > 100000000ULL) {
+        fprintf(stderr, "coax: --prove-steps requires one positive integer at most 100000000\n");
+        return 1;
+      }
+      opts.prove_steps = (uint64_t)parsed_steps;
+    }
     else if (a == "--verification-abi" && cmd == "checks-c" && i + 1 < argc && !verification_abi_seen) {
       const char *value = argv[++i];
       uint64_t parsed = CB_parse_steps({value, (int64_t)strlen(value)});
@@ -3092,7 +3118,7 @@ static int main_impl(int argc, char **argv) {
         return 1;
       }
     }
-    else if (a == "--no-check-cache" && (cmd == "test" || cmd == "check" || cmd == "c" || cmd == "build" || cmd == "lib" ||
+    else if (a == "--no-check-cache" && (cmd == "test" || cmd == "check" || cmd == "prove" || cmd == "c" || cmd == "build" || cmd == "lib" ||
                                          cmd == "run" || cmd == "header" || cmd == "metal" || cmd == "metal-compute" ||
                                          cmd == "cuda" || cmd == "spirv" || cmd == "wgsl" || cmd == "checks-c" || cmd == "mutate")) {
       g_no_check_cache = true;
@@ -3292,7 +3318,7 @@ static int main_impl(int argc, char **argv) {
   // one of the source commands admitted by the checked Coax resolver.
   if(cmd!="proto" || request.arithmetic_count || request.optimization_count || request.build_profile_count || request.debug_count || request.source_map || !g_semantic.path.empty()) {
     // coax wgsl takes the shader subset's profile, spirv's (lib/compiler/wgsl.coax)
-    const std::string profile_cmd=cmd=="wgsl" || (cmd=="metal" && (!vertex.empty() || !fragment.empty()))?"spirv":cmd=="query" || cmd=="script"?"deps":cmd;
+    const std::string profile_cmd=cmd=="wgsl" || (cmd=="metal" && (!vertex.empty() || !fragment.empty()))?"spirv":cmd=="query" || cmd=="script"?"deps":cmd=="prove"?"check":cmd;
     auto profile=CP_resolve({profile_cmd.data(),(int64_t)profile_cmd.size()},request);
     if(profile.error!=COAX_CP_Error_none) {
       auto message=CP_message(profile.error);fprintf(stderr,"coax: %.*s\n",(int)message.count,message.data);return 1;
@@ -3453,6 +3479,17 @@ static int main_impl(int argc, char **argv) {
     return query_command(input, opts, query);
   }
   std::string text;
+  if (cmd == "prove") {
+    Source src;
+    Arena arena;
+    File file;
+    g_library_checks = true;
+    if (!check_cache_disabled()) compiler_hash_start();
+    g_prove_only = only ? std::string(only) : std::string();
+    g_prove_verbose = !g_json_errors;
+    g_prove_json = g_json_errors && !g_diagnostics_json;
+    return front_end(input, &src, &arena, &file, opts, opts.library ? 1 : 2, /*run_checks=*/false) ? 0 : 1;
+  }
   if (cmd == "check") return compile(input, opts, Output::none, &text, opts.library ? 1 : 2, nullptr, false, sandbox_stem_for(input, out)) ? 0 : 1;
   if (cmd == "script") {
     if (!compile(input, opts, script_face ? Output::script_face : Output::script, &text, 1)) return 1;

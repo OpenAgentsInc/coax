@@ -187,6 +187,7 @@ struct NativeCheckFacts {
     }
     expression(stmt->expr); expression(stmt->expr2); expression(stmt->target);
     for (const Expr *dec : stmt->decreases) expression(dec);
+    for (const ContractClause &inv : stmt->invariants) expression(inv.expr);
     for (const Stmt *child : stmt->body) statement(child);
     for (const SwitchCase *c : stmt->cases) { expression(c->enum_pattern); statement(c->body); }
     statement(stmt->then_); statement(stmt->else_);

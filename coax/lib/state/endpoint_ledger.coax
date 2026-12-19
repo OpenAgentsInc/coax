@@ -73,7 +73,7 @@ TransferReq :: struct {
   amount_cents: s64;
 }
 
-endpoint_cap_hash :: (account: AccountId, token: CapToken) -> u64 #effects(traps) {
+endpoint_cap_hash :: (account: AccountId, token: CapToken) -> u64 #effects(traps) #prove {
   return token.value ^ ((cast(u64) account.value << 32) | 0x4f41_4341);
 }
 
@@ -91,7 +91,7 @@ ledger_valid :: (accounts: [] const CreditAccount, summary: [] const LedgerSumma
          res_sum == summary[0].total_reserved_cents;
 }
 
-account_at :: (accounts: [] const CreditAccount, id: AccountId) -> CreditAccount #effects(reads, traps) {
+account_at :: (accounts: [] const CreditAccount, id: AccountId) -> CreditAccount #effects(reads, traps) #prove {
   idx := cast(int) id.value;
   if idx >= accounts.count { return CreditAccount.{}; }
   return accounts[idx];
@@ -105,6 +105,7 @@ endpoint_init_account :: (
   rate_limit: u32
 ) -> Result(void, EndpointErr)
   #effects(reads, writes, traps)
+  #prove
   #requires(ledger_valid(accounts, summary))
   #ensures(ledger_valid(accounts, summary))
   #ensures(is_ok(result) || (
@@ -150,6 +151,7 @@ endpoint_set_active :: (
   active: bool
 ) -> Result(void, EndpointErr)
   #effects(reads, writes, traps)
+  #prove
   #requires(ledger_valid(accounts, summary))
   #ensures(ledger_valid(accounts, summary))
   #ensures(is_ok(result) || (
@@ -181,6 +183,7 @@ endpoint_reset_rate_window :: (
   account: AccountId
 ) -> Result(void, EndpointErr)
   #effects(reads, writes, traps)
+  #prove
   #requires(ledger_valid(accounts, summary))
   #ensures(ledger_valid(accounts, summary))
   #ensures(is_ok(result) || (
@@ -212,6 +215,7 @@ endpoint_deposit :: (
   amount_cents: s64
 ) -> Result(s64, EndpointErr)
   #effects(reads, writes, traps)
+  #prove
   #requires(ledger_valid(accounts, summary))
   #ensures(ledger_valid(accounts, summary))
   #ensures(is_ok(result) || (
@@ -267,6 +271,7 @@ endpoint_admit_request :: (
   nonce: u64
 ) -> Result(void, EndpointErr)
   #effects(reads, writes, traps)
+  #prove
   #requires(acct.count == 1)
   #ensures(is_ok(result) || (
     acct[0].balance_cents == old(acct[0]).balance_cents &&
@@ -311,6 +316,7 @@ endpoint_reserve :: (
   req: HoldReq
 ) -> Result(s64, EndpointErr)
   #effects(reads, writes, traps)
+  #prove
   #requires(ledger_valid(accounts, summary))
   #ensures(ledger_valid(accounts, summary))
   #ensures(is_ok(result) || (
@@ -367,6 +373,7 @@ endpoint_release_hold :: (
   req: HoldReq
 ) -> Result(s64, EndpointErr)
   #effects(reads, writes, traps)
+  #prove
   #requires(ledger_valid(accounts, summary))
   #ensures(ledger_valid(accounts, summary))
   #ensures(is_ok(result) || (
@@ -421,6 +428,7 @@ endpoint_settle_transfer :: (
   req: TransferReq
 ) -> Result(u64, EndpointErr)
   #effects(reads, writes, traps)
+  #prove
   #requires(ledger_valid(accounts, summary))
   #ensures(ledger_valid(accounts, summary))
   #ensures(is_ok(result) || (

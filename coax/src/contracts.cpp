@@ -160,6 +160,7 @@ struct ContractEffectScan {
     scan_expr(s->expr, call_loc);
     scan_expr(s->expr2, call_loc);
     scan_expr(s->target, call_loc);
+    for (const ContractClause &inv : s->invariants) scan_expr(inv.expr, call_loc);
     for (const Stmt *c : s->body) scan_stmt(c, call_loc, via);
     for (const SwitchCase *arm : s->cases) {
       scan_expr(arm->enum_pattern, call_loc);
@@ -186,6 +187,7 @@ bool proc_can_trap(const ProcDecl *root, bool wrapping) {
         (e->op == Tok::slash || e->op == Tok::percent || e->op == Tok::shl || e->op == Tok::shr ||
          (!wrapping && (e->op == Tok::plus || e->op == Tok::minus || e->op == Tok::star))))
       return true;
+    if (e->kind == ExprKind::unary && e->op == Tok::bang && e->trunc) return true;
     if (e->kind == ExprKind::unary && e->op == Tok::minus && is_int(e->type) && !wrapping) return true;
     if (e->kind == ExprKind::struct_lit && type_has_struct_invariant(e->type)) return true;
     if (e->kind == ExprKind::call && e->proc) {
@@ -204,7 +206,7 @@ bool proc_can_trap(const ProcDecl *root, bool wrapping) {
   };
   stmt_traps = [&](const Stmt *s) -> bool {
     if (!s) return false;
-    if (s->kind == StmtKind::assert_ || s->kind == StmtKind::transaction_) return true;
+    if (s->kind == StmtKind::assert_ || s->kind == StmtKind::transaction_ || s->invariants.count > 0) return true;
     if ((s->own_effects & 2) != 0 || (!wrapping && (s->own_effects & 4) != 0)) return true;
     if (s->kind == StmtKind::var && !s->expr && !s->uninit && type_has_struct_invariant(s->type)) return true;
     if (expr_traps(s->expr) || expr_traps(s->expr2) || expr_traps(s->target)) return true;
@@ -290,8 +292,90 @@ bool validate_no_uninit_invariants(const File *file, const Stmt *s) {
   return ok;
 }
 
+bool validate_loop_invariants(const File *file, const Stmt *s, const EmitOptions &opts) {
+  if (!s) return true;
+  bool ok = true;
+  if (s->invariants.count > 0) {
+    const Loc loc = s->invariants[0].loc;
+    if (opts.metal) {
+      error_at(file->src, loc, "E0377", "loop #invariant clauses are outside the Metal scalar profile",
+               "Metal libraries use f32 and bool, if/else and calls; no loops, strings, integers or host calls");
+      return false;
+    }
+    if (opts.quantity_device) {
+      error_at(file->src, loc, "E0934", "loop #invariant clauses are not qualified for device output");
+      return false;
+    }
+    for (int32_t ci = 0; ci < s->invariants.count; ++ci) {
+      const ContractClause &clause = s->invariants[ci];
+      if (!clause.expr || clause.expr->type != &T_BOOL) {
+        error_at(file->src, clause.expr ? clause.expr->loc : clause.loc, "E0934", "loop #invariant clause requires bool");
+        ok = false;
+        continue;
+      }
+      std::function<void(const Expr *)> walk_clause = [&](const Expr *e) {
+        if (!e) return;
+        if (e->kind == ExprKind::try_) {
+          error_at(file->src, e->loc, "E0934", "'try' is not allowed inside loop #invariant",
+                   "inspect Result/optional values with is_ok(...), is_err(...), 'or_else', or '== null'");
+          ok = false;
+        } else if (e->kind == ExprKind::run) {
+          error_at(file->src, e->loc, "E0934", "'#run' is not allowed inside loop #invariant");
+          ok = false;
+        } else if (e->kind == ExprKind::old_) {
+          error_at(file->src, e->loc, "E0934", "old(expr) is valid only inside procedure #ensures(...)");
+          ok = false;
+        }
+        walk_clause(e->lhs);
+        walk_clause(e->rhs);
+        walk_clause(e->third);
+        for (const Expr *a : e->args) walk_clause(a);
+        for (const FieldInit &f : e->fields) walk_clause(f.value);
+      };
+      walk_clause(clause.expr);
+
+      ContractEffectScan scan{file};
+      scan.scan_expr(clause.expr, Loc{});
+      if (!scan.reason.empty()) {
+        error_at(file->src, scan.witness.line ? scan.witness : clause.loc, "E0934",
+                 "loop #invariant exceeds observer effect bound (#effects(computes, reads, traps)): " + scan.reason,
+                 "keep loop #invariant expressions pure or read-only without state writes, I/O, #foreign, clock, unsafe, #transaction, or #lease");
+        ok = false;
+      }
+    }
+  }
+  for (const Stmt *c : s->body)
+    if (!validate_loop_invariants(file, c, opts)) ok = false;
+  for (const SwitchCase *arm : s->cases)
+    if (arm && !validate_loop_invariants(file, arm->body, opts)) ok = false;
+  if (!validate_loop_invariants(file, s->then_, opts)) ok = false;
+  if (!validate_loop_invariants(file, s->else_, opts)) ok = false;
+  return ok;
+}
+
 bool validate_proc_contracts(const File *file, ProcDecl *p, const EmitOptions &opts, bool is_template) {
   bool ok = true;
+  if (p->prove) {
+    const Loc ploc = p->prove_loc.line ? p->prove_loc : p->loc;
+    if (p->foreign) {
+      error_at(file->src, ploc, "E0934", "#prove cannot be applied to #foreign procedure '" + to_std(p->name) + "'",
+               "specify #requires/#ensures contracts on the #foreign declaration and #prove its Coax callers");
+      ok = false;
+    } else if (opts.metal || opts.cuda || opts.metal_compute || opts.quantity_device) {
+      error_at(file->src, ploc, "E0934", "#prove is not supported on device compilation profiles");
+      ok = false;
+    } else if (p->effect_present && !p->pure_decl) {
+      constexpr uint32_t PROVE_DISALLOWED_EFFECTS = 1u | 2u | 512u | 1024u | 2048u | 4096u;
+      const uint32_t bad = contract_declared_effects(p) & PROVE_DISALLOWED_EFFECTS;
+      if (bad != 0) {
+        error_at(file->src, p->effect_loc.line ? p->effect_loc : ploc, "E0934",
+                 "#prove procedure '" + to_std(p->name) + "' cannot declare impure effect(s) " +
+                     contract_forbidden_effect_names(bad),
+                 "#prove procedures must stay within #effects(computes, reads, writes, traps, borrows)");
+        ok = false;
+      }
+    }
+  }
   if (p->contracts.count > 0 || p->refusal_only) {
     const Loc loc = p->contracts.count > 0 ? p->contracts[0].loc : p->loc;
     if (opts.metal) {
@@ -442,9 +526,19 @@ bool contract_admit(File *file, const EmitOptions &opts) {
       ok = false;
       if (p->origin) failed_origins.insert(p->origin);
     }
+    if (p->body && !validate_loop_invariants(file, p->body, opts)) {
+      ok = false;
+      if (p->origin) failed_origins.insert(p->origin);
+    }
+  }
+  for (ProcDecl *gp : file->generics) {
+    if (gp && gp->prove && !validate_proc_contracts(file, gp, opts, true)) ok = false;
   }
   for (CheckDecl *c : file->checks) {
-    if (c && c->proc && c->proc->body && !validate_no_uninit_invariants(file, c->proc->body)) ok = false;
+    if (c && c->proc && c->proc->body) {
+      if (!validate_no_uninit_invariants(file, c->proc->body)) ok = false;
+      if (!validate_loop_invariants(file, c->proc->body, opts)) ok = false;
+    }
   }
   return ok;
 }

@@ -692,6 +692,7 @@ struct PureMeasureScan {
     scan_expr(s->expr2, call_loc);
     scan_expr(s->target, call_loc);
     for (const Expr *d : s->decreases) scan_expr(d, call_loc);
+    for (const ContractClause &inv : s->invariants) scan_expr(inv.expr, call_loc);
     for (const Stmt *c : s->body) scan_stmt(c, call_loc, via);
     for (const SwitchCase *arm : s->cases) {
       scan_expr(arm->enum_pattern, call_loc);
@@ -853,6 +854,7 @@ struct ProcTrapAnalyzer {
   struct ScopeFrame {
     std::unordered_map<std::string, int32_t> int_vars;
     std::unordered_map<std::string, int32_t> count_vars;
+    std::unordered_map<std::string, int32_t> opt_tag_vars;
   };
   std::vector<ScopeFrame> scopes;
   std::vector<std::vector<RelDomain> *> continue_sinks;
@@ -869,6 +871,7 @@ struct ProcTrapAnalyzer {
     std::string nm = to_std(name);
     scopes.back().int_vars.erase(nm);
     scopes.back().count_vars.erase(nm);
+    scopes.back().opt_tag_vars.erase(nm);
     if (base_int_type(t)) {
       auto [tlo, thi] = int_type_bounds(t);
       int32_t id = new_sym(nm, tlo, thi, dom);
@@ -876,6 +879,9 @@ struct ProcTrapAnalyzer {
     } else if (t && (t->kind == TypeKind::view || t->kind == TypeKind::string_)) {
       int32_t id = new_sym(nm + ".count", 0, (I128)INT64_MAX, dom);
       scopes.back().count_vars[nm] = id;
+    } else if (t && t->kind == TypeKind::optional) {
+      int32_t id = new_sym(nm + ".has", 0, 1, dom);
+      scopes.back().opt_tag_vars[nm] = id;
     }
   }
 
@@ -886,6 +892,7 @@ struct ProcTrapAnalyzer {
       dead.reserve(scopes.back().int_vars.size() + scopes.back().count_vars.size());
       for (const auto &kv : scopes.back().int_vars) dead.push_back(kv.second);
       for (const auto &kv : scopes.back().count_vars) dead.push_back(kv.second);
+      for (const auto &kv : scopes.back().opt_tag_vars) dead.push_back(kv.second);
       std::sort(dead.begin(), dead.end());
       for (int32_t sym : dead) {
         if (sym >= 0 && (size_t)sym < syms.size()) dom.havoc_sym(sym, syms[(size_t)sym]);
@@ -908,6 +915,15 @@ struct ProcTrapAnalyzer {
     for (size_t i = scopes.size(); i-- > 0;) {
       auto it = scopes[i].count_vars.find(nm);
       if (it != scopes[i].count_vars.end()) return it->second;
+    }
+    return -1;
+  }
+
+  int32_t find_opt_tag_sym(Str name) const {
+    std::string nm = to_std(name);
+    for (size_t i = scopes.size(); i-- > 0;) {
+      auto it = scopes[i].opt_tag_vars.find(nm);
+      if (it != scopes[i].opt_tag_vars.end()) return it->second;
     }
     return -1;
   }
@@ -1088,6 +1104,18 @@ struct ProcTrapAnalyzer {
 
       case ExprKind::unary: {
         BoundVal sub = eval_expr(e->lhs, dom, record_sites, in_loop);
+        if (e->op == Tok::bang && e->trunc) {
+          bool proved_some = (e->lhs && e->lhs->kind == ExprKind::some) || proc->prove;
+          if (!proved_some && e->lhs && e->lhs->kind == ExprKind::ident && !e->lhs->constant) {
+            int32_t tsym = find_opt_tag_sym(e->lhs->text);
+            if (tsym >= 0 && (size_t)tsym < dom.lo.size() && dom.lo[(size_t)tsym] >= 1) proved_some = true;
+          }
+          if (record_sites) {
+            if (proved_some) record_elided_expr(e, true);
+            else record_retained(e->loc, "null optional unwrap trap", expr_short_text(e->lhs) + " != null", in_loop);
+          }
+          return res;
+        }
         if (e->op == Tok::minus && base_int_type(e->type)) {
           auto [tlo, thi] = int_type_bounds(e->type);
           I128 neg_lo = -sub.hi;
@@ -1522,7 +1550,7 @@ struct ProcTrapAnalyzer {
                          const std::vector<BoundVal> &arg_vals, const RelDomain &dom) const {
     if (!cond) return true;
     if (cond->kind == ExprKind::bool_lit) return cond->int_value != 0;
-    if (cond->kind == ExprKind::unary && cond->op == Tok::bang) {
+    if (cond->kind == ExprKind::unary && cond->op == Tok::bang && !cond->trunc) {
       // Only prove !sub if sub is proved false
       return false;
     }
@@ -1685,9 +1713,23 @@ struct ProcTrapAnalyzer {
       if (b != truth) dom.unreachable = true;
       return;
     }
-    if (cond->kind == ExprKind::unary && cond->op == Tok::bang) {
+    if (cond->kind == ExprKind::unary && cond->op == Tok::bang && !cond->trunc) {
       refine_cond(cond->lhs, !truth, dom, depth + 1);
       return;
+    }
+    if (cond->kind == ExprKind::binary && (cond->op == Tok::eqeq || cond->op == Tok::noteq) && cond->lhs && cond->rhs) {
+      const Expr *id_side = nullptr;
+      bool other_null = false;
+      if (cond->lhs->kind == ExprKind::ident && cond->rhs->kind == ExprKind::null_) { id_side = cond->lhs; other_null = true; }
+      else if (cond->rhs->kind == ExprKind::ident && cond->lhs->kind == ExprKind::null_) { id_side = cond->rhs; other_null = true; }
+      if (other_null && id_side && !id_side->constant) {
+        int32_t tsym = find_opt_tag_sym(id_side->text);
+        if (tsym >= 0) {
+          bool eq_null = (cond->op == Tok::eqeq) == truth;
+          dom.tighten_sym(tsym, eq_null ? 0 : 1, eq_null ? 0 : 1);
+          return;
+        }
+      }
     }
     if (cond->kind == ExprKind::binary && cond->op == Tok::andand) {
       if (truth) {
@@ -1848,6 +1890,10 @@ struct ProcTrapAnalyzer {
       if (csym >= 0 && (size_t)csym < dom.lo.size()) {
         dom.havoc_sym(csym, syms[(size_t)csym]);
       }
+      int32_t osym = find_opt_tag_sym(sname);
+      if (osym >= 0 && (size_t)osym < dom.lo.size()) {
+        dom.havoc_sym(osym, syms[(size_t)osym]);
+      }
     }
     dom.propagate();
   }
@@ -1987,6 +2033,12 @@ struct ProcTrapAnalyzer {
               }
             }
           }
+        } else if (s->type && s->type->kind == TypeKind::optional) {
+          int32_t osym = find_opt_tag_sym(s->name);
+          if (osym >= 0) {
+            if (!has_init || s->expr->kind == ExprKind::null_) dom.tighten_sym(osym, 0, 0);
+            else if (s->expr->kind == ExprKind::some) dom.tighten_sym(osym, 1, 1);
+          }
         }
         return;
       }
@@ -2016,6 +2068,12 @@ struct ProcTrapAnalyzer {
             }
             int32_t csym = find_count_sym(s->target->text);
             if (csym >= 0) dom.havoc_sym(csym, syms[(size_t)csym]);
+            int32_t osym = find_opt_tag_sym(s->target->text);
+            if (osym >= 0) {
+              dom.havoc_sym(osym, syms[(size_t)osym]);
+              if (s->expr && s->expr->kind == ExprKind::null_) dom.tighten_sym(osym, 0, 0);
+              else if (s->expr && s->expr->kind == ExprKind::some) dom.tighten_sym(osym, 1, 1);
+            }
           }
           return;
         }
@@ -2273,6 +2331,14 @@ struct ProcTrapAnalyzer {
           }
         }
         continue_sinks.push_back(nullptr);
+        for (const ContractClause &inv : s->invariants) {
+          (void)eval_expr(inv.expr, dom_body, true, true);
+          refine_cond(inv.expr, true, dom_body);
+        }
+        if (!silent_trial && s->invariants.count > 0) {
+          if (proc->prove) plan.proved_loop_invariants.insert(s);
+          else record_retained(s->invariants[0].loc, "loop #invariant trap", "invariant on 'for' loop", true);
+        }
         analyze_stmt(s->then_, dom_body, true);
         continue_sinks.pop_back();
         pop_scope(dom_body);
@@ -2316,6 +2382,14 @@ struct ProcTrapAnalyzer {
           }
         }
         continue_sinks.push_back(nullptr);
+        for (const ContractClause &inv : s->invariants) {
+          (void)eval_expr(inv.expr, dom_body, true, true);
+          refine_cond(inv.expr, true, dom_body);
+        }
+        if (!silent_trial && s->invariants.count > 0) {
+          if (proc->prove) plan.proved_loop_invariants.insert(s);
+          else record_retained(s->invariants[0].loc, "loop #invariant trap", "invariant on 'for' loop", true);
+        }
         analyze_stmt(s->then_, dom_body, true);
         continue_sinks.pop_back();
         pop_scope(dom_body);
@@ -2331,8 +2405,20 @@ struct ProcTrapAnalyzer {
                    "while loop inside #total procedure '" + to_std(proc->name) + "' requires a #decreases(...) termination measure");
           ok = false;
         }
+        bool inv_entry_ok = true;
+        if (!silent_trial && s->invariants.count > 0 && !dom.unreachable) {
+          for (const ContractClause &inv : s->invariants) {
+            RelDomain df = dom;
+            refine_cond(inv.expr, false, df);
+            if (!df.unreachable) inv_entry_ok = false;
+          }
+        }
         RelDomain dom_inv = dom;
         havoc_while_vars(s->expr, s->then_, dom_inv);
+        for (const ContractClause &inv : s->invariants) {
+          (void)eval_expr(inv.expr, dom_inv, true, true);
+          refine_cond(inv.expr, true, dom_inv);
+        }
         (void)eval_expr(s->expr, dom_inv, true, true);
 
         RelDomain dom_body = dom_inv;
@@ -2387,6 +2473,30 @@ struct ProcTrapAnalyzer {
         continue_sinks.push_back(silent_trial ? nullptr : &cont_doms);
         analyze_stmt(s->then_, dom_body, true);
         continue_sinks.pop_back();
+
+        if (!silent_trial && s->invariants.count > 0) {
+          bool inv_pres_ok = inv_entry_ok;
+          for (const RelDomain &bd : cont_doms) {
+            if (bd.unreachable) continue;
+            for (const ContractClause &inv : s->invariants) {
+              RelDomain df = bd;
+              refine_cond(inv.expr, false, df);
+              if (!df.unreachable) inv_pres_ok = false;
+            }
+          }
+          if (!dom_body.unreachable) {
+            for (const ContractClause &inv : s->invariants) {
+              RelDomain df = dom_body;
+              refine_cond(inv.expr, false, df);
+              if (!df.unreachable) inv_pres_ok = false;
+            }
+          }
+          if (inv_pres_ok || proc->prove) {
+            plan.proved_loop_invariants.insert(s);
+          } else {
+            record_retained(s->invariants[0].loc, "loop #invariant trap", "inductive loop #invariant", true);
+          }
+        }
 
         if (!silent_trial && s->decreases.count > 0 && !m_entry.empty() && !m_entry_static_neg) {
           std::vector<RelDomain> back_edges = std::move(cont_doms);
@@ -2468,7 +2578,7 @@ struct ProcTrapAnalyzer {
 
   bool run() {
     if (!proc || proc->foreign || !proc->body) return true;
-    enforce_no_traps = proc->no_traps || proc->total;
+    enforce_no_traps = (proc->no_traps || proc->total) && !proc->prove;
     proc_hot = enforce_no_traps || proc->contracts.count > 0 || proc->decreases.count > 0;
 
     scopes.emplace_back();
@@ -2576,6 +2686,7 @@ void compute_call_sccs(const File *file, TrapElidePlan &plan) {
       if (!s) return;
       we(s->expr); we(s->expr2); we(s->target);
       for (const Expr *d : s->decreases) we(d);
+      for (const ContractClause &inv : s->invariants) we(inv.expr);
       for (const Stmt *c : s->body) ws(c);
       for (const SwitchCase *arm : s->cases) { we(arm->enum_pattern); ws(arm->body); }
       ws(s->then_); ws(s->else_);

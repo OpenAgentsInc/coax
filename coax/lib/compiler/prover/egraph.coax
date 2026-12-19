@@ -1,0 +1,484 @@
+// Union-Find congruence closure, McCarthy array read-over-write reduction, and Ackermann pair generation.
+#authority;
+
+EG_UNSAT   :: cast(u32) 0;
+EG_UNKNOWN :: cast(u32) 1;
+
+EG_TERM_LEAF   :: cast(u32) 0;
+EG_TERM_OP     :: cast(u32) 1;
+EG_TERM_SELECT :: cast(u32) 2;
+EG_TERM_STORE  :: cast(u32) 3;
+
+EG_Term :: struct {
+  kind: u32;
+  tag: u64;
+  arity: u32;
+  args: [3] int;
+}
+
+EG_Pair :: struct {
+  a: int;
+  b: int;
+}
+
+EG_Graph :: struct {
+  parent: [] int;
+  rank: [] u8;
+  count: int;
+}
+
+EG_SelectRed :: struct {
+  hit: bool;
+  target: int;
+}
+
+EG_Result :: struct {
+  status: u32;
+  steps_used: u64;
+}
+
+EG_init :: (parent: [] int, rank: [] u8, count: int) -> EG_Graph #effects(reads, writes, traps) {
+  if count < 0 || parent.count < count || rank.count < count {
+    return EG_Graph.{count = -1};
+  }
+  for i: 0..<count {
+    parent[i] = i;
+    rank[i] = 0;
+  }
+  return EG_Graph.{parent = parent, rank = rank, count = count};
+}
+
+EG_find :: (g: EG_Graph, x: int) -> int #effects(reads, writes, traps) {
+  root := x;
+  while g.parent[root] != root {
+    root = g.parent[root];
+  }
+  cur := x;
+  while g.parent[cur] != root {
+    nxt := g.parent[cur];
+    g.parent[cur] = root;
+    cur = nxt;
+  }
+  return root;
+}
+
+EG_union :: (g: EG_Graph, a: int, b: int) -> bool #effects(reads, writes, traps) {
+  ra := EG_find(g, a);
+  rb := EG_find(g, b);
+  if ra == rb {
+    return false;
+  }
+  if g.rank[ra] < g.rank[rb] {
+    g.parent[ra] = rb;
+  } else if g.rank[ra] > g.rank[rb] {
+    g.parent[rb] = ra;
+  } else {
+    g.parent[rb] = ra;
+    g.rank[ra] += 1;
+  }
+  return true;
+}
+
+EG_are_disequal :: (g: EG_Graph, diseqs: [] const EG_Pair, x: int, y: int) -> bool #effects(reads, writes, traps) {
+  rx := EG_find(g, x);
+  ry := EG_find(g, y);
+  for d: diseqs {
+    da := EG_find(g, d.a);
+    db := EG_find(g, d.b);
+    if (da == rx && db == ry) || (da == ry && db == rx) {
+      return true;
+    }
+  }
+  return false;
+}
+
+EG_terms_congruent :: (g: EG_Graph, t1: EG_Term, t2: EG_Term) -> bool #effects(reads, writes, traps) {
+  if (t1.kind != EG_TERM_OP && t1.kind != EG_TERM_STORE) || t1.kind != t2.kind || t1.tag != t2.tag || t1.arity != t2.arity {
+    return false;
+  }
+  ar := cast(int) t1.arity;
+  for k: 0..<ar {
+    if EG_find(g, t1.args[k]) != EG_find(g, t2.args[k]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+EG_reduce_select :: (g: EG_Graph, terms: [] const EG_Term, diseqs: [] const EG_Pair, arr: int, q_idx: int) -> EG_SelectRed #effects(reads, writes, traps) {
+  cur_arr := arr;
+  rq := EG_find(g, q_idx);
+  n := terms.count;
+  for hop: 0..<n { // mutant: equivalent (an acyclic store chain over n terms has at most n - 1 store hops)
+    advanced := false; // mutant: equivalent (when no store matches, extra iterations also match no store)
+    rc := EG_find(g, cur_arr);
+    for s: 0..<n {
+      if terms[s].kind == EG_TERM_STORE && EG_find(g, s) == rc {
+        s_idx := terms[s].args[1];
+        if EG_find(g, s_idx) == rq {
+          return EG_SelectRed.{hit = true, target = terms[s].args[2]};
+        }
+        if EG_are_disequal(g, diseqs, s_idx, q_idx) {
+          cur_arr = terms[s].args[0];
+          advanced = true;
+          break;
+        }
+      }
+    }
+    if !advanced {
+      break;
+    }
+  }
+  return EG_SelectRed.{hit = false, target = cur_arr};
+}
+
+EG_valid_inputs :: (g: EG_Graph, terms: [] const EG_Term, eqs: [] const EG_Pair, diseqs: [] const EG_Pair) -> bool #effects(reads, traps) {
+  n := terms.count;
+  if g.count != n || g.parent.count < n || g.rank.count < n {
+    return false;
+  }
+  for t: terms {
+    if t.kind > EG_TERM_STORE || t.arity > 3 {
+      return false;
+    }
+    if t.kind == EG_TERM_SELECT && t.arity != 2 {
+      return false;
+    }
+    if t.kind == EG_TERM_STORE && t.arity != 3 {
+      return false;
+    }
+    ar := cast(int) t.arity;
+    for k: 0..<ar {
+      if t.args[k] < 0 || t.args[k] >= n {
+        return false;
+      }
+    }
+  }
+  for e: eqs {
+    if e.a < 0 || e.a >= n || e.b < 0 || e.b >= n {
+      return false;
+    }
+  }
+  for d: diseqs {
+    if d.a < 0 || d.a >= n || d.b < 0 || d.b >= n {
+      return false;
+    }
+  }
+  return true;
+}
+
+EG_check :: (
+  g: EG_Graph,
+  terms: [] const EG_Term,
+  eqs: [] const EG_Pair,
+  diseqs: [] const EG_Pair,
+  max_steps: u64
+) -> EG_Result #effects(reads, writes, traps) {
+  if !EG_valid_inputs(g, terms, eqs, diseqs) {
+    return EG_Result.{status = EG_UNKNOWN, steps_used = 0};
+  }
+  n := terms.count;
+  steps: u64 = 0;
+
+  for e: eqs {
+    if steps >= max_steps {
+      return EG_Result.{status = EG_UNKNOWN, steps_used = steps};
+    }
+    steps += 1;
+    _ = EG_union(g, e.a, e.b);
+  }
+
+  changed := true;
+  while changed {
+    changed = false;
+    for d: diseqs {
+      if EG_find(g, d.a) == EG_find(g, d.b) {
+        return EG_Result.{status = EG_UNSAT, steps_used = steps};
+      }
+    }
+
+    for i: 0..<n {
+      if terms[i].kind == EG_TERM_SELECT {
+        if steps >= max_steps {
+          return EG_Result.{status = EG_UNKNOWN, steps_used = steps};
+        }
+        steps += 1;
+        ri := EG_reduce_select(g, terms, diseqs, terms[i].args[0], terms[i].args[1]);
+        if ri.hit {
+          if EG_union(g, i, ri.target) {
+            changed = true;
+          }
+        } else {
+          for j: i + 1..<n {
+            if terms[j].kind == EG_TERM_SELECT && EG_find(g, i) != EG_find(g, j) {
+              rj := EG_reduce_select(g, terms, diseqs, terms[j].args[0], terms[j].args[1]);
+              if !rj.hit && EG_find(g, ri.target) == EG_find(g, rj.target) && EG_find(g, terms[i].args[1]) == EG_find(g, terms[j].args[1]) {
+                _ = EG_union(g, i, j);
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for i: 0..<n {
+      for j: i + 1..<n {
+        if EG_find(g, i) != EG_find(g, j) && EG_terms_congruent(g, terms[i], terms[j]) {
+          if steps >= max_steps {
+            return EG_Result.{status = EG_UNKNOWN, steps_used = steps};
+          }
+          steps += 1;
+          _ = EG_union(g, i, j);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  return EG_Result.{status = EG_UNKNOWN, steps_used = steps};
+}
+
+EG_emit_ackermann :: (items: [] const EG_Term, out_pairs: [] EG_Pair) -> int #effects(reads, writes, traps) {
+  written := 0;
+  n := items.count;
+  for i: 0..<n {
+    if items[i].kind != EG_TERM_OP && items[i].kind != EG_TERM_SELECT {
+      continue;
+    }
+    for j: i + 1..<n {
+      if items[i].kind == items[j].kind && items[i].tag == items[j].tag && items[i].arity == items[j].arity {
+        if written >= out_pairs.count {
+          return -1;
+        }
+        out_pairs[written] = EG_Pair.{a = i, b = j};
+        written += 1;
+      }
+    }
+  }
+  return written;
+}
+
+#test "EG union-find rank/path-compression, input validation, and Ackermann pair generation" {
+  parent: [8] int;
+  rank: [8] u8;
+
+  #assert EG_init(parent[..], rank[..], -1).count == -1;
+  #assert EG_init(parent[0..<3], rank[..], 4).count == -1;
+  #assert EG_init(parent[..], rank[0..<3], 4).count == -1;
+  #assert EG_init(parent[0..<0], rank[0..<0], 0).count == 0;
+
+  // Pre-dirty parent & rank, verify init resets them, then exercise all 3 union-by-rank branches + path compression
+  for k: 0..<6 { parent[k] = 99; rank[k] = 99; }
+  g := EG_init(parent[..], rank[..], 6);
+  #assert g.count == 6 && parent[0] == 0 && parent[5] == 5 && rank[0] == 0 && rank[5] == 0;
+
+  #assert EG_union(g, 0, 1);     // equal rank 0 -> parent[1] = 0, rank[0] = 1
+  #assert !EG_union(g, 0, 1);    // already in same class
+  #assert EG_union(g, 2, 0);     // rank[2]=0 < rank[0]=1 -> parent[2] = 0, rank[0] stays 1!
+  #assert rank[0] == 1 && parent[2] == 0;
+  #assert EG_union(g, 0, 3);     // rank[0]=1 > rank[3]=0 -> parent[3] = 0!
+  #assert parent[3] == 0 && rank[0] == 1;
+  #assert EG_union(g, 4, 5);     // rank[4] = 1
+  #assert EG_union(g, 0, 4);     // rank[0]=1 == rank[4]=1 -> parent[4] = 0, rank[0] = 2; now 5 -> 4 -> 0 (2 hops!)
+  // Build a 3-hop chain 3 -> 5 -> 4 -> 0 to test multi-node path compression (`cur = nxt`)!
+  parent[3] = 5;
+  #assert EG_find(g, 3) == 0 && parent[3] == 0 && parent[5] == 0;
+
+  // Direct EG_are_disequal tests covering partial matches (`da == rx && db != ry`, `db == ry && da != rx`)
+  d_pair := [1] EG_Pair.[EG_Pair.{a = 0, b = 1}];
+  g_deq := EG_init(parent[..], rank[..], 4);
+  #assert EG_are_disequal(g_deq, d_pair[..], 0, 1) && EG_are_disequal(g_deq, d_pair[..], 1, 0);
+  #assert !EG_are_disequal(g_deq, d_pair[..], 0, 2) && !EG_are_disequal(g_deq, d_pair[..], 2, 1);
+  #assert !EG_are_disequal(g_deq, d_pair[..], 1, 2) && !EG_are_disequal(g_deq, d_pair[..], 2, 0);
+
+  // Input validation boundaries on EG_check (exact length 4 slices for n = 4!)
+  terms: [4] EG_Term;
+  eqs: [2] EG_Pair;
+  diseqs := [1] EG_Pair.[EG_Pair.{a = 0, b = 0}]; // self-disequality so valid inputs return EG_UNSAT!
+  g4 := EG_init(parent[0..<4], rank[0..<4], 4);
+  #assert EG_check(g4, terms[..], eqs[0..<0], diseqs[..], 100).status == EG_UNSAT;
+
+  bad_g := g4; bad_g.count = 3;
+  r_bg := EG_check(bad_g, terms[..], eqs[0..<0], diseqs[..], 100);
+  #assert r_bg.status == EG_UNKNOWN && r_bg.steps_used == 0;
+  bad_g = g4; bad_g.parent = parent[0..<3];
+  #assert EG_check(bad_g, terms[..], eqs[0..<0], diseqs[..], 100).status == EG_UNKNOWN;
+  bad_g = g4; bad_g.rank = rank[0..<3];
+  #assert EG_check(bad_g, terms[..], eqs[0..<0], diseqs[..], 100).status == EG_UNKNOWN;
+
+  terms[1] = EG_Term.{kind = 9};
+  #assert EG_check(g4, terms[..], eqs[0..<0], diseqs[..], 100).status == EG_UNKNOWN;
+  terms[1] = EG_Term.{kind = EG_TERM_OP, arity = 4};
+  #assert EG_check(g4, terms[..], eqs[0..<0], diseqs[..], 100).status == EG_UNKNOWN;
+  terms[1] = EG_Term.{kind = EG_TERM_SELECT, arity = 1};
+  #assert EG_check(g4, terms[..], eqs[0..<0], diseqs[..], 100).status == EG_UNKNOWN;
+  terms[1] = EG_Term.{kind = EG_TERM_STORE, arity = 2};
+  #assert EG_check(g4, terms[..], eqs[0..<0], diseqs[..], 100).status == EG_UNKNOWN;
+  terms[1] = EG_Term.{kind = EG_TERM_OP, arity = 1, args = [3] int.[-1, 0, 0]};
+  #assert EG_check(g4, terms[..], eqs[0..<0], diseqs[..], 100).status == EG_UNKNOWN;
+  terms[1] = EG_Term.{kind = EG_TERM_OP, arity = 1, args = [3] int.[4, 0, 0]};
+  #assert EG_check(g4, terms[..], eqs[0..<0], diseqs[..], 100).status == EG_UNKNOWN;
+  terms[1] = EG_Term.{};
+
+  bad_eq := [1] EG_Pair.[EG_Pair.{a = -1, b = 0}];
+  #assert EG_check(g4, terms[..], bad_eq[..], diseqs[..], 100).status == EG_UNKNOWN;
+  bad_eq[0] = EG_Pair.{a = 4, b = 0};
+  #assert EG_check(g4, terms[..], bad_eq[..], diseqs[..], 100).status == EG_UNKNOWN;
+  bad_eq[0] = EG_Pair.{a = 0, b = -1};
+  #assert EG_check(g4, terms[..], bad_eq[..], diseqs[..], 100).status == EG_UNKNOWN;
+  bad_eq[0] = EG_Pair.{a = 0, b = 4};
+  #assert EG_check(g4, terms[..], bad_eq[..], diseqs[..], 100).status == EG_UNKNOWN;
+
+  bad_deq := [1] EG_Pair.[EG_Pair.{a = -1, b = 0}];
+  #assert EG_check(g4, terms[..], eqs[0..<0], bad_deq[..], 100).status == EG_UNKNOWN;
+  bad_deq[0] = EG_Pair.{a = 4, b = 0};
+  #assert EG_check(g4, terms[..], eqs[0..<0], bad_deq[..], 100).status == EG_UNKNOWN;
+  bad_deq[0] = EG_Pair.{a = 0, b = -1};
+  #assert EG_check(g4, terms[..], eqs[0..<0], bad_deq[..], 100).status == EG_UNKNOWN;
+  bad_deq[0] = EG_Pair.{a = 0, b = 4};
+  #assert EG_check(g4, terms[..], eqs[0..<0], bad_deq[..], 100).status == EG_UNKNOWN;
+
+  // Ackermann pair generation: OP at 0 & 1 (adjacent!), plus mismatches on kind-only, tag-only, and arity-only!
+  ack_items := [8] EG_Term.[
+    EG_Term.{kind = EG_TERM_OP, tag = 7, arity = 2},
+    EG_Term.{kind = EG_TERM_OP, tag = 7, arity = 2},
+    EG_Term.{kind = EG_TERM_OP, tag = 7, arity = 1},     // same kind + tag, different arity
+    EG_Term.{kind = EG_TERM_OP, tag = 8, arity = 2},     // same kind + arity, different tag
+    EG_Term.{kind = EG_TERM_SELECT, tag = 7, arity = 2}, // same tag + arity, different kind
+    EG_Term.{kind = EG_TERM_SELECT, tag = 9, arity = 1},
+    EG_Term.{kind = EG_TERM_STORE, tag = 9, arity = 3},
+    EG_Term.{kind = EG_TERM_SELECT, tag = 9, arity = 1},
+  ];
+  pairs: [2] EG_Pair;
+  #assert EG_emit_ackermann(ack_items[..], pairs[..]) == 2;
+  #assert pairs[0].a == 0 && pairs[0].b == 1 && pairs[1].a == 5 && pairs[1].b == 7;
+  #assert EG_emit_ackermann(ack_items[..], pairs[0..<1]) == -1;
+}
+
+#test "EG congruence closure, nested UF transitivity, McCarthy read-over-write hit/miss, and budgets" {
+  parent: [12] int;
+  rank: [12] u8;
+
+  // 1. Nested UF congruence with OP at index 0 and e.b == 0:
+  // Nodes: 0=g(a), 1=a, 2=b, 3=c, 4=g(c), 5=f(g(a), b), 6=f(g(c), a), 7=h(a)
+  t_uf: [8] EG_Term;
+  t_uf[0] = EG_Term.{kind = EG_TERM_OP, tag = 10, arity = 1, args = [3] int.[1, 0, 0]};
+  t_uf[4] = EG_Term.{kind = EG_TERM_OP, tag = 10, arity = 1, args = [3] int.[3, 0, 0]};
+  t_uf[5] = EG_Term.{kind = EG_TERM_OP, tag = 20, arity = 2, args = [3] int.[0, 2, 0]};
+  t_uf[6] = EG_Term.{kind = EG_TERM_OP, tag = 20, arity = 2, args = [3] int.[4, 1, 0]};
+  t_uf[7] = EG_Term.{kind = EG_TERM_OP, tag = 30, arity = 1, args = [3] int.[1, 0, 0]};
+
+  eq_uf := [3] EG_Pair.[EG_Pair.{a = 1, b = 2}, EG_Pair.{a = 2, b = 3}, EG_Pair.{a = 0, b = 0}];
+  deq_uf := [1] EG_Pair.[EG_Pair.{a = 5, b = 6}];
+
+  g_uf := EG_init(parent[..], rank[..], 8);
+  r_uf := EG_check(g_uf, t_uf[..], eq_uf[..], deq_uf[..], 5);
+  #assert r_uf.status == EG_UNSAT && r_uf.steps_used == 5;
+  // Budget cutoffs at step 0, step 2 (inside eqs loop: 2 < 3 eqs!), and step 4 (congruence loop)
+  g_b0 := EG_init(parent[..], rank[..], 8);
+  #assert EG_check(g_b0, t_uf[..], eq_uf[..], deq_uf[..], 0).status == EG_UNKNOWN;
+  g_b2 := EG_init(parent[..], rank[..], 8);
+  r_b2 := EG_check(g_b2, t_uf[..], eq_uf[..], deq_uf[..], 2);
+  #assert r_b2.status == EG_UNKNOWN && r_b2.steps_used == 2;
+  g_b4 := EG_init(parent[..], rank[..], 8);
+  r_b4 := EG_check(g_b4, t_uf[..], eq_uf[..], deq_uf[..], 4);
+  #assert r_b4.status == EG_UNKNOWN && r_b4.steps_used == 4;
+  // Non-congruent h(a) != g(a) stays UNKNOWN
+  deq_diff := [1] EG_Pair.[EG_Pair.{a = 0, b = 7}];
+  g_diff := EG_init(parent[..], rank[..], 8);
+  #assert EG_check(g_diff, t_uf[..], eq_uf[..], deq_diff[..], 100).status == EG_UNKNOWN;
+
+  // 2a. Standalone single-SELECT hit (STORE at index 0, SELECT at index 1 -> tests s=0 and isolated changed=true on hit!):
+  // 0: store(2, 3, 4), 1: select(0, 3), 2: arr0, 3: i, 4: v
+  t_hit1: [5] EG_Term;
+  t_hit1[0] = EG_Term.{kind = EG_TERM_STORE,  tag = 0, arity = 3, args = [3] int.[2, 3, 4]};
+  t_hit1[1] = EG_Term.{kind = EG_TERM_SELECT, tag = 0, arity = 2, args = [3] int.[0, 3, 0]};
+  deq_hit1 := [1] EG_Pair.[EG_Pair.{a = 1, b = 4}];
+  g_hit1 := EG_init(parent[..], rank[..], 5);
+  r_hit1 := EG_check(g_hit1, t_hit1[..], eq_uf[0..<0], deq_hit1[..], 1);
+  #assert r_hit1.status == EG_UNSAT && r_hit1.steps_used == 1;
+  g_hit1_b := EG_init(parent[..], rank[..], 5);
+  #assert EG_check(g_hit1_b, t_hit1[..], eq_uf[0..<0], deq_hit1[..], 0).status == EG_UNKNOWN;
+
+  // Direct EG_reduce_select miss check (verifying hit == false!)
+  g_red := EG_init(parent[..], rank[..], 5);
+  red_miss := EG_reduce_select(g_red, t_hit1[..], deq_hit1[..], 2, 3);
+  #assert !red_miss.hit && red_miss.target == 2;
+
+  // 2b. SELECTs at adjacent indices 0 & 1 + two-sided store-miss reduction + 2-hop store-miss-then-hit:
+  // 0: sel1 = select(6, 2), 1: sel2 = select(7, 2) (adjacent 0 & 1 -> tests j = i + 1!)
+  // 2: j, 3: i, 4: k, 5: v1, 6: store(9, 3, 5), 7: store(9, 4, 8), 8: v2, 9: arr0
+  t_arr: [10] EG_Term;
+  t_arr[0] = EG_Term.{kind = EG_TERM_SELECT, tag = 0, arity = 2, args = [3] int.[6, 2, 3]};
+  t_arr[1] = EG_Term.{kind = EG_TERM_SELECT, tag = 0, arity = 2, args = [3] int.[7, 2, 4]};
+  t_arr[6] = EG_Term.{kind = EG_TERM_STORE,  tag = 0, arity = 3, args = [3] int.[9, 3, 5]};
+  t_arr[7] = EG_Term.{kind = EG_TERM_STORE,  tag = 0, arity = 3, args = [3] int.[9, 4, 8]};
+
+  deq_miss := [3] EG_Pair.[EG_Pair.{a = 3, b = 2}, EG_Pair.{a = 4, b = 2}, EG_Pair.{a = 0, b = 1}];
+  g_miss := EG_init(parent[..], rank[..], 10);
+  #assert EG_check(g_miss, t_arr[..], eq_uf[0..<0], deq_miss[..], 100).status == EG_UNSAT;
+
+  // Without k != j, sel2 may hit store 7 (k == j), so sel1 != sel2 is SAT -> UNKNOWN!
+  deq_partial := [2] EG_Pair.[EG_Pair.{a = 3, b = 2}, EG_Pair.{a = 0, b = 1}];
+  g_sat := EG_init(parent[..], rank[..], 10);
+  #assert EG_check(g_sat, t_arr[..], eq_uf[0..<0], deq_partial[..], 100).status == EG_UNKNOWN;
+
+  // 2c. 2-hop store chain: s1 = store(arr0, i, v1), s2 = store(s1, j, v2), select(s2, i) with j != i -> hits v1 on hop 1!
+  t_2hop: [8] EG_Term;
+  t_2hop[5] = EG_Term.{kind = EG_TERM_STORE,  tag = 0, arity = 3, args = [3] int.[0, 1, 3]};
+  t_2hop[6] = EG_Term.{kind = EG_TERM_STORE,  tag = 0, arity = 3, args = [3] int.[5, 2, 4]};
+  t_2hop[7] = EG_Term.{kind = EG_TERM_SELECT, tag = 0, arity = 2, args = [3] int.[6, 1, 0]};
+  deq_2hop := [2] EG_Pair.[EG_Pair.{a = 2, b = 1}, EG_Pair.{a = 7, b = 3}];
+  g_2hop := EG_init(parent[..], rank[..], 8);
+  #assert EG_check(g_2hop, t_2hop[..], eq_uf[0..<0], deq_2hop[..], 100).status == EG_UNSAT;
+}
+
+#forall "EG_check is 100% sound against concrete UF + array model evaluation" v_i: 0..<3, v_j: 0..<3, eq_mask: 0..<8 {
+  // Concrete universe {0, 1, 2}, concrete array A = [1, 2, 0], concrete unary function f = [2, 0, 1]
+  // Terms:
+  // 0: x (= v_i), 1: y (= v_j), 2: v (= f(x)), 3: f(y),
+  // 4: s = store(A, x, v), 5: r1 = select(s, y), 6: r2 = select(A, y), 7: A (base array leaf)
+  terms: [8] EG_Term;
+  terms[2] = EG_Term.{kind = EG_TERM_OP,     tag = 1, arity = 1, args = [3] int.[0, 0, 0]};
+  terms[3] = EG_Term.{kind = EG_TERM_OP,     tag = 1, arity = 1, args = [3] int.[1, 0, 0]};
+  terms[4] = EG_Term.{kind = EG_TERM_STORE,  tag = 0, arity = 3, args = [3] int.[7, 0, 2]};
+  terms[5] = EG_Term.{kind = EG_TERM_SELECT, tag = 0, arity = 2, args = [3] int.[4, 1, 0]};
+  terms[6] = EG_Term.{kind = EG_TERM_SELECT, tag = 0, arity = 2, args = [3] int.[7, 1, 0]};
+
+  f_map := [3] int.[2, 0, 1];
+  a_base := [3] int.[1, 2, 0];
+  val_v := f_map[v_i];
+  val_fy := f_map[v_j];
+  val_r2 := a_base[v_j];
+  val_r1 := ifx v_i == v_j then val_v else val_r2;
+  vals := [7] int.[v_i, v_j, val_v, val_fy, -1, val_r1, val_r2];
+
+  // Build true equalities & disequalities from (v_i, v_j, eq_mask) that hold in this concrete model!
+  eqs: [4] EG_Pair;
+  diseqs: [4] EG_Pair;
+  eq_n := 0;
+  deq_n := 0;
+  cand_a := [3] int.[0, 2, 5];
+  cand_b := [3] int.[1, 3, 6];
+  for k: 0..<3 {
+    if ((eq_mask >> k) & 1) != 0 {
+      pa := cand_a[k];
+      pb := cand_b[k];
+      if vals[pa] == vals[pb] {
+        eqs[eq_n] = EG_Pair.{a = pa, b = pb};
+        eq_n += 1;
+      } else {
+        diseqs[deq_n] = EG_Pair.{a = pa, b = pb};
+        deq_n += 1;
+      }
+    }
+  }
+
+  parent: [8] int;
+  rank: [8] u8;
+  g := EG_init(parent[..], rank[..], 8);
+  res := EG_check(g, terms[..], eqs[0..<eq_n], diseqs[0..<deq_n], 200);
+  // Since `vals` is a genuine satisfying model of every asserted equality and disequality, EG_check MUST NEVER return EG_UNSAT!
+  #assert res.status == EG_UNKNOWN;
+}

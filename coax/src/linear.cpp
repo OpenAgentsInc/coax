@@ -74,7 +74,7 @@ bool type_contains_linear_view(Type t) {
 bool expr_is_const_false(const Expr *e) {
   if (!e) return false;
   if (e->kind == ExprKind::bool_lit) return e->int_value == 0;
-  if (e->kind == ExprKind::unary && e->op == Tok::bang && e->lhs && e->lhs->kind == ExprKind::bool_lit)
+  if (e->kind == ExprKind::unary && e->op == Tok::bang && !e->trunc && e->lhs && e->lhs->kind == ExprKind::bool_lit)
     return e->lhs->int_value != 0;
   return false;
 }
@@ -967,6 +967,7 @@ struct LinearChecker {
 
           eval_non_linear(s->expr, st);
           for (const Expr *d : s->decreases) eval_non_linear(d, st);
+          for (const ContractClause &inv : s->invariants) eval_non_linear(inv.expr, st);
           FlowState pre_loop = st;
 
           // Pass 1: check single-iteration body transitions.
@@ -978,6 +979,7 @@ struct LinearChecker {
             FlowState iter2 = iter1;
             eval_non_linear(s->expr, iter2);
             for (const Expr *d : s->decreases) eval_non_linear(d, iter2);
+            for (const ContractClause &inv : s->invariants) eval_non_linear(inv.expr, iter2);
             check_stmt(s->then_, iter2);
           }
 
@@ -1004,6 +1006,7 @@ struct LinearChecker {
           std::vector<int> loop_decls;
           int cid = declare(to_std(s->name), s->type, s->loc, pre_loop);
           loop_decls.push_back(cid);
+          for (const ContractClause &inv : s->invariants) eval_non_linear(inv.expr, pre_loop);
 
           FlowState iter1 = pre_loop;
           if (s->then_ && s->then_->kind == StmtKind::block) {
@@ -1045,6 +1048,7 @@ struct LinearChecker {
           std::vector<int> loop_decls;
           loop_decls.push_back(declare(to_std(s->name), s->type, s->loc, pre_loop));
           if (s->name2.count) loop_decls.push_back(declare(to_std(s->name2), &T_S64, s->name2_loc, pre_loop));
+          for (const ContractClause &inv : s->invariants) eval_non_linear(inv.expr, pre_loop);
 
           FlowState iter1 = pre_loop;
           if (s->then_ && s->then_->kind == StmtKind::block) {

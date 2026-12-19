@@ -285,6 +285,7 @@ unit_proto_policy() { python3 tests/proto/presence_policy.py; }
 unit_proto_message() { python3 tests/proto/message_limit.py; }
 unit_proto_json() { python3 tests/proto/json_map.py --sanitize && "$COAX" test lib/proto/json.coax && "$COAX" mutate lib/proto/json.coax --root-only; }
 unit_verify() { python3 tests/verify.py; }
+unit_prove() { COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/prove.py; }
 unit_wire_checks() { "$COAX" test tests/proto/runtime.coax; }
 unit_generated_checks() { python3 tests/nostr/proto_wire_parity.py && "$COAX" test tests/nostr/proto_event_validation.coax && "$COAX" test tests/nostr/proto_fi_validation.coax; }
 unit_wire_core() { "$COAX" test lib/proto/wire.coax && "$COAX" mutate lib/proto/wire.coax; }
@@ -330,7 +331,7 @@ UNITS=(pass fail examples pulse python native strict_math native_checks lexer pa
   build_profiles semantic_profiles freestanding lease contracts bpf checker systemone results book sources reflection library_tools
   sequence bounded kept clock debugging nostr constant_time wrapping inline integer_ops nominal_ids handles effect_contracts script_profile transactions compat mul_wide cuda ref_of proto_cap proto proto_policy
   proto_message verify wire_checks generated_checks wire_core importer_checks fingerprint_checks
-  unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend trap_elide linear struct_invariants sandbox redteam)
+  unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend trap_elide linear struct_invariants sandbox prove redteam)
 
 usage() { echo "usage: tests/run.sh [--list | --only UNIT... | --part I/N]" >&2; exit 2; }
 selected=()

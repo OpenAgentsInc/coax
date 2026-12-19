@@ -72,7 +72,7 @@ PS_Tag :: enum u32 {
 }
 PS_Loc :: struct {line:int;column:int;offset:int;}
 PS_Token :: struct {kind:u32;text:string;loc:PS_Loc;value:u64;floating:f64;width:int;raw_count:int;}
-PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;has_stack_bound:bool;stack_bound:int;stack_bound_loc:PS_Loc;no_traps:bool;no_traps_loc:PS_Loc;total_decl:bool;total_loc:PS_Loc;decreases_head:int;decreases_loc:PS_Loc;linear_decl:bool;linear_loc:PS_Loc;syscalls_present:bool;syscall_head:int;syscalls_loc:PS_Loc;}
+PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;has_stack_bound:bool;stack_bound:int;stack_bound_loc:PS_Loc;no_traps:bool;no_traps_loc:PS_Loc;total_decl:bool;total_loc:PS_Loc;decreases_head:int;decreases_loc:PS_Loc;linear_decl:bool;linear_loc:PS_Loc;syscalls_present:bool;syscall_head:int;syscalls_loc:PS_Loc;prove_decl:bool;prove_loc:PS_Loc;}
 // peak: the deepest nesting entered, so a build near PS_DEPTH_LIMIT is reported before it fails.
 PS_State :: struct {pos:int;used:int;depth:int;code:string;loc:PS_Loc;fix:string;length:int;development:bool;peak:int;}
 PS_Result :: struct {ok:bool;root:int;}
@@ -421,7 +421,8 @@ PS_postfix :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,first:int)->in
         if PS_at(t,s,21) {PS_fail(s,out,PS_peek(t,s,0).loc,"E0216","ranges are half-open: write '..<'","a[lo ..< hi]");return 0;}
         n[id].kind=PS_Tag.expr_index;PS_expect(t,s,out,13,"to close the index");
       }e=id;
-    }else {break;}
+    }else if v.kind==52 {PS_skip(t,s);u:=PS_new(n,s,out,PS_Tag.expr_unary,v.loc);n[u].op=52;n[u].flag=true;n[u].a=e;e=u;}
+    else {break;}
   }return PS_valid(s,e);
 }
 PS_block :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8)->int #effects(all) {
@@ -445,7 +446,12 @@ PS_for :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8)->int #effects(all
     PS_skip(t,s);n[id].kind=PS_Tag.stmt_for_range;if n[id].name2.count!=0 {PS_fail(s,out,n[id].loc2,"E0218","a range loop has one variable","for i: 0..<n { }");return 0;}
     n[id].b=PS_expression(t,n,s,out);
   }else if PS_at(t,s,21) {PS_fail(s,out,PS_peek(t,s,0).loc,"E0216","ranges are half-open: write '..<'","for i: 0..<n { }");return 0;}
-  if PS_at(t,s,6) && PS_peek(t,s,0).text=="decreases" {PS_fail(s,out,PS_peek(t,s,0).loc,"E0921","#decreases is only valid on 'while' loops and procedure declarations","");return 0;}
+  while s[0].code=="" && PS_at(t,s,6) {
+    df:=PS_peek(t,s,0);
+    if df.text=="decreases" {PS_fail(s,out,df.loc,"E0921","#decreases is only valid on 'while' loops and procedure declarations","");return 0;}
+    if df.text=="invariant" {PS_skip(t,s);PS_contract_decl(t,n,s,out,id,df);}
+    else {break;}
+  }
   n[id].c=PS_block(t,n,s,out);return PS_valid(s,id);
 }
 PS_simple :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8)->int #effects(all) {
@@ -477,10 +483,20 @@ PS_stmt :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8)->int #effects(al
   }
   if v.kind==6 && v.text=="if" {return PS_profile_stmt(t,n,s,out);}
   if v.kind==6 && v.text=="decreases" {PS_fail(s,out,v.loc,"E0921","#decreases is only valid on 'while' loops and procedure declarations","");return 0;}
+  if v.kind==6 && v.text=="invariant" {PS_fail(s,out,v.loc,"E0934","#invariant in a procedure body is only valid on 'while' and 'for' loops before '{'","");return 0;}
   if v.kind==6 && v.text=="assert" {PS_skip(t,s);id:=PS_new(n,s,out,PS_Tag.stmt_assert_,v.loc);n[id].a=PS_expression(t,n,s,out);PS_expect(t,s,out,15,"after #assert");return PS_valid(s,id);}
   if v.kind==2 {
     if v.text=="switch" {return PS_switch(t,n,s,out);}if v.text=="if" {return PS_if(t,n,s,out);}if v.text=="for" {return PS_for(t,n,s,out);}
-    if v.text=="while" {PS_skip(t,s);id:=PS_new(n,s,out,PS_Tag.stmt_while_,v.loc);n[id].a=PS_expression(t,n,s,out);while s[0].code=="" && PS_at(t,s,6) && PS_peek(t,s,0).text=="decreases" {d:=PS_take(t,s);PS_decreases_decl(t,n,s,out,id,d);}n[id].c=PS_block(t,n,s,out);return PS_valid(s,id);}
+    if v.text=="while" {
+      PS_skip(t,s);id:=PS_new(n,s,out,PS_Tag.stmt_while_,v.loc);n[id].a=PS_expression(t,n,s,out);
+      while s[0].code=="" && PS_at(t,s,6) {
+        dw:=PS_peek(t,s,0);
+        if dw.text=="decreases" {PS_skip(t,s);PS_decreases_decl(t,n,s,out,id,dw);}
+        else if dw.text=="invariant" {PS_skip(t,s);PS_contract_decl(t,n,s,out,id,dw);}
+        else {break;}
+      }
+      n[id].c=PS_block(t,n,s,out);return PS_valid(s,id);
+    }
     if v.text=="return" {PS_skip(t,s);id:=PS_new(n,s,out,PS_Tag.stmt_ret,v.loc);if !PS_at(t,s,15) {n[id].a=PS_expression(t,n,s,out);}PS_expect(t,s,out,15,"after the return");return PS_valid(s,id);}
     if v.text=="break" || v.text=="continue" {PS_skip(t,s);kind:PS_Tag=PS_Tag.stmt_break_;what:="after break";if v.text=="continue" {kind=PS_Tag.stmt_continue_;what="after continue";}id:=PS_new(n,s,out,kind,v.loc);PS_expect(t,s,out,15,what);return PS_valid(s,id);}
     if v.text=="defer" {PS_skip(t,s);id:=PS_new(n,s,out,PS_Tag.stmt_defer,v.loc);
@@ -578,6 +594,7 @@ PS_proc :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,name:PS_Token)->i
     else if d.text=="syscalls" {PS_syscalls_decl(t,n,s,out,id,d);}
     else if d.text=="no_traps" {if n[id].no_traps {PS_fail(s,out,d.loc,"E0210","#no_traps is repeated","");return 0;}n[id].no_traps=true;n[id].no_traps_loc=d.loc;}
     else if d.text=="total" {if n[id].total_decl {PS_fail(s,out,d.loc,"E0210","#total is repeated","");return 0;}n[id].total_decl=true;n[id].total_loc=d.loc;}
+    else if d.text=="prove" {if n[id].prove_decl {PS_fail(s,out,d.loc,"E0934","#prove is repeated","");return 0;}n[id].prove_decl=true;n[id].prove_loc=d.loc;}
     else if d.text=="decreases" {PS_decreases_decl(t,n,s,out,id,d);}
     else if d.text=="export_c" {n[id].flag=true;}
     else if d.text=="inline" {if n[id].op==2 || n[id].op==3 {PS_fail(s,out,d.loc,"E0210","#inline cannot be combined with #bpf_helper","");return 0;}n[id].op=1;}  // #inline: the C lowering copies the body into each caller (op 1)
@@ -607,6 +624,7 @@ PS_proc :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,name:PS_Token)->i
   if n[id].syscalls_present && !n[id].flag2 {PS_fail(s,out,n[id].syscalls_loc,"E0718","#syscalls is only valid on #foreign declarations","declare #syscalls(...) on #foreign boundaries");return 0;}
   if n[id].flag2 {
     if n[id].flag {PS_fail(s,out,name.loc,"E0210","a procedure is either #foreign or #export_c, not both","");return 0;}
+    if n[id].prove_decl {PS_fail(s,out,n[id].prove_loc,"E0934","#prove cannot be applied to a #foreign procedure","");return 0;}
     PS_expect(t,s,out,15,"after #foreign; a foreign procedure has no body");return PS_valid(s,id);
   }
   n[id].b=PS_block(t,n,s,out);return PS_valid(s,id);
@@ -6192,4 +6210,51 @@ PS_frame_test_tokens :: ()->[19]PS_Token #effects(all) {
   #assert !PS_parse("",bad_b[..],nodes[..],state[..],message[..]).ok && state[0].code=="E0201";
   bad_ss:=[2] PS_Token.[PS_Token.{kind=6,text="sandbox_strict"},PS_Token.{kind=0,loc=PS_Loc.{line=1,column=16}}];
   #assert !PS_parse("",bad_ss[..],nodes[..],state[..],message[..]).ok && state[0].code=="E0201";
+}
+
+#test "#prove procedure directive, while/for loop #invariant clauses, and postfix '!' optional unwrap parse and reject errors" {
+  nodes:[64] PS_Node;state:[1] PS_State;message:[512] u8;
+  // () #prove { while true #invariant(true) #decreases(1) #invariant(false) {} for i: 0..<2 #invariant(true) {} }
+  ptok:=[35] PS_Token.[
+    PS_Token.{kind=8},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="prove",loc=PS_Loc.{line=2,column=3}},
+    PS_Token.{kind=10},
+    PS_Token.{kind=2,text="while"},PS_Token.{kind=2,text="true"},
+    PS_Token.{kind=6,text="invariant",loc=PS_Loc.{line=3}},PS_Token.{kind=8},PS_Token.{kind=2,text="true"},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="decreases",loc=PS_Loc.{line=4}},PS_Token.{kind=8},PS_Token.{kind=3,value=1},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="invariant",loc=PS_Loc.{line=5}},PS_Token.{kind=8},PS_Token.{kind=2,text="false"},PS_Token.{kind=9},
+    PS_Token.{kind=10},PS_Token.{kind=11},
+    PS_Token.{kind=2,text="for"},PS_Token.{kind=1,text="i"},PS_Token.{kind=16},PS_Token.{kind=3,value=0},PS_Token.{kind=22},PS_Token.{kind=3,value=2},
+    PS_Token.{kind=6,text="invariant",loc=PS_Loc.{line=6}},PS_Token.{kind=8},PS_Token.{kind=2,text="true"},PS_Token.{kind=9},
+    PS_Token.{kind=10},PS_Token.{kind=11},
+    PS_Token.{kind=11},PS_Token.{},PS_Token.{}];
+  pid:=PS_proc(ptok[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="pf"});
+  #assert pid!=0 && state[0].code=="" && nodes[pid].prove_decl && nodes[pid].prove_loc.line==2 && nodes[pid].prove_loc.column==3;
+  blk:=nodes[pid].b;w:=nodes[blk].head;fr:=nodes[w].next;
+  wc1:=nodes[w].contract_head;wc2:=nodes[wc1].next;
+  #assert wc1!=0 && nodes[wc1].loc.line==3 && wc2!=0 && nodes[wc2].loc.line==5 && nodes[wc2].next==0 && nodes[w].decreases_head!=0;
+  #assert fr!=0 && nodes[fr].contract_head!=0 && nodes[nodes[fr].contract_head].loc.line==6;
+
+  // Duplicate #prove -> E0934; #prove + #foreign -> E0934
+  dup_p:=[7] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="prove"},PS_Token.{kind=6,text="prove",loc=PS_Loc.{line=7,column=9}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(dup_p[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="dp"})==0 && state[0].code=="E0934" && state[0].loc.line==7 && state[0].loc.column==9;
+  for_p:=[6] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="prove",loc=PS_Loc.{line=8,column=4}},PS_Token.{kind=6,text="foreign"},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(for_p[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="fp"})==0 && state[0].code=="E0934" && state[0].loc.line==8 && state[0].loc.column==4;
+
+  // Standalone #invariant inside block -> E0934; unknown directive after while/for -> E0201 ('{' expected)
+  bad_inv:=[4] PS_Token.[PS_Token.{kind=6,text="invariant",loc=PS_Loc.{line=9,column=2}},PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_stmt(bad_inv[..],nodes[..],state[..],message[..])==0 && state[0].code=="E0934" && state[0].loc.line==9 && state[0].loc.column==2;
+  bad_wdir:=[5] PS_Token.[PS_Token.{kind=2,text="while"},PS_Token.{kind=2,text="true"},PS_Token.{kind=6,text="requires",loc=PS_Loc.{line=10}},PS_Token.{kind=10},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_stmt(bad_wdir[..],nodes[..],state[..],message[..])==0 && state[0].code=="E0201";
+  bad_fdir:=[8] PS_Token.[PS_Token.{kind=2,text="for"},PS_Token.{kind=1,text="i"},PS_Token.{kind=16},PS_Token.{kind=3,value=0},PS_Token.{kind=22},PS_Token.{kind=3,value=2},PS_Token.{kind=6,text="requires"},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_for(bad_fdir[..],nodes[..],state[..],message[..])==0 && state[0].code=="E0201";
+  bad_fdec:=[12] PS_Token.[PS_Token.{kind=2,text="for"},PS_Token.{kind=1,text="i"},PS_Token.{kind=16},PS_Token.{kind=3,value=0},PS_Token.{kind=22},PS_Token.{kind=3,value=2},PS_Token.{kind=6,text="invariant"},PS_Token.{kind=8},PS_Token.{kind=2,text="true"},PS_Token.{kind=9},PS_Token.{kind=6,text="decreases",loc=PS_Loc.{line=11}},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_for(bad_fdec[..],nodes[..],state[..],message[..])==0 && state[0].code=="E0921" && state[0].loc.line==11;
+  bad_frhs:=[10] PS_Token.[PS_Token.{kind=2,text="for"},PS_Token.{kind=1,text="i"},PS_Token.{kind=16},PS_Token.{kind=3,value=0},PS_Token.{kind=22},PS_Token.{kind=6,text="invariant"},PS_Token.{kind=8},PS_Token.{kind=2,text="true"},PS_Token.{kind=9},PS_Token.{}];
+  for k:0..<8 {nodes[k]=PS_Node.{};}state[0]=PS_State.{};#assert PS_for(bad_frhs[..],nodes[..],state[..],message[..])==0 && nodes[1].contract_head==0;
+
+  // Postfix '!' optional unwrap: x! -> expr_unary(op=52, flag=true)
+  utok:=[4] PS_Token.[PS_Token.{kind=1,text="x"},PS_Token.{kind=52,text="!",loc=PS_Loc.{line=12,column=6}},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};uid:=PS_expression(utok[..],nodes[..],state[..],message[..]);
+  #assert uid!=0 && state[0].code=="" && nodes[uid].kind==PS_Tag.expr_unary && nodes[uid].op==52 && nodes[uid].flag && nodes[uid].loc.line==12 && nodes[uid].loc.column==6 && nodes[nodes[uid].a].kind==PS_Tag.expr_ident;
 }

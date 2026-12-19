@@ -2023,6 +2023,7 @@ struct Emitter {
   std::vector<TxLocal> transaction_locals;
   std::vector<std::vector<const Stmt *>> defers;  // per open block
   std::vector<size_t> loop_scopes;          // defers.size() when each open loop began
+  std::vector<const Stmt *> loop_post_inv_stmts; // post-body loop invariants for continue;
   const ProcDecl *current = nullptr;
   bool ret_temp = false;
   std::string ensures_result_expr;
@@ -2683,6 +2684,36 @@ struct Emitter {
   bool can_elide_while_decreases(const Stmt *s) const {
     return !mutants && file && file->trap_elide && file->trap_elide->codegen_elides_while_decreases(s);
   }
+  bool can_elide_loop_invariants(const Stmt *s) const {
+    return !mutants && file && file->trap_elide && file->trap_elide->codegen_elides_loop_invariants(s);
+  }
+  void emit_loop_invariants(const Stmt *s) {
+    if (!s || s->invariants.count == 0 || can_elide_loop_invariants(s)) return;
+    for (int32_t ci = 0; ci < s->invariants.count; ++ci) {
+      const ContractClause &inv = s->invariants[ci];
+      if (!inv.expr) continue;
+      std::string iv = ex(inv.expr);
+      const int32_t iline = inv.loc.line ? inv.loc.line : s->loc.line;
+      if (opts.bpf) {
+        line("if (!(" + iv + ")) { *coax_bpf_fault = 1; goto coax_bpf_fail; }");
+        bpf_fail_used = true;
+      } else {
+        line("if (!(" + iv + ")) coax_trap(\"loop invariant violated\", " + std::to_string(iline) + ");");
+      }
+    }
+  }
+  static bool expr_mentions_ident(const Expr *root, Str nm) {
+    bool hit = false;
+    std::function<void(const Expr *)> walk = [&](const Expr *x) {
+      if (!x || hit) return;
+      if (x->kind == ExprKind::ident && !x->constant && str_eq(x->text, nm)) { hit = true; return; }
+      walk(x->lhs); walk(x->rhs); walk(x->third);
+      for (const Expr *a : x->args) walk(a);
+      for (const FieldInit &fi : x->fields) walk(fi.value);
+    };
+    walk(root);
+    return hit;
+  }
   bool can_elide_call_decreases(const Expr *e) const {
     return !mutants && file && file->trap_elide && file->trap_elide->codegen_elides_call_decreases(e);
   }
@@ -2780,7 +2811,8 @@ struct Emitter {
     if(!e)return false;
     // A mutation site with operands: they are evaluated once, into temporaries, before either form.
     if(!mutant_exprs.empty() && (e->kind==ExprKind::binary || e->kind==ExprKind::call) && mutant_exprs.count(e))return true;
-    if((e->effects&8) || e->kind==ExprKind::try_ || e->kind==ExprKind::or_else)return true;
+    if((e->effects&8) || e->kind==ExprKind::try_ || e->kind==ExprKind::or_else ||
+       (e->kind==ExprKind::unary && e->op==Tok::bang && e->trunc))return true;
     for(const Expr *child:{e->lhs,e->rhs,e->third})if(control(child))return true;
     for(const Expr *child:e->args)if(control(child))return true;
     for(const FieldInit &field:e->fields)if(control(field.value))return true;
@@ -2794,6 +2826,18 @@ struct Emitter {
     return address ? "(*"+temp+")" : temp;
   }
   std::string lower_control(const Expr *e) {
+    if(e->kind==ExprKind::unary && e->op==Tok::bang && e->trunc){
+      std::string value=capture(e->lhs);
+      if(!can_elide_expr(e)){
+        if (opts.bpf) {
+          line("if ("+value+".tag != 1) { *coax_bpf_fault = 1; goto coax_bpf_fail; }");
+          bpf_fail_used = true;
+        } else {
+          line("if ("+value+".tag != 1) coax_trap(\"null optional unwrap\", "+std::to_string(e->loc.line)+");");
+        }
+      }
+      return e->type==&T_VOID ? "((void)0)" : "("+value+").payload."+sum_member(1);
+    }
     if(e->kind==ExprKind::try_ || e->kind==ExprKind::or_else){
       std::string value=capture(e->lhs);
       line("if ("+value+".tag >= "+std::to_string(sum_count(e->lhs->type))+") coax_trap(\"invalid sum tag\", "+std::to_string(e->loc.line)+");");
@@ -4589,6 +4633,8 @@ struct Emitter {
       case StmtKind::continue_:
         if (device()) { barrier_synced = false; shared_read_since_barrier.clear(); }
         emit_defers_from(loop_scopes.back());
+        if (s->kind == StmtKind::continue_ && !loop_post_inv_stmts.empty() && loop_post_inv_stmts.back())
+          emit_loop_invariants(loop_post_inv_stmts.back());
         line(s->kind == StmtKind::break_ ? "break;" : "continue;");
         break;
       case StmtKind::defer: break;  // registered by the enclosing block
@@ -4681,6 +4727,7 @@ struct Emitter {
           }
           line("while (1) {");
           indent++;
+          emit_loop_invariants(s);
           std::string test = ex(s->expr);
           if (mutants) line("if (!" + mutant_condition(s, "(" + test + ")") + ") break;");
           else line("if (!(" + test + ")) break;");
@@ -4712,6 +4759,18 @@ struct Emitter {
             line(prev_t[(size_t)di] + " = " + cur_t[(size_t)di] + ";");
           }
           line(has_t + " = 1;");
+          loop(s->then_);
+          indent--;
+          line("}");
+          break;
+        }
+        if (s->invariants.count > 0 && !can_elide_loop_invariants(s)) {
+          line("while (1) {");
+          indent++;
+          emit_loop_invariants(s);
+          std::string test = ex(s->expr);
+          if (mutants) line("if (!" + mutant_condition(s, "(" + test + ")") + ") break;");
+          else line("if (!(" + test + ")) break;");
           loop(s->then_);
           indent--;
           line("}");
@@ -4774,7 +4833,15 @@ struct Emitter {
         bool unroll = device() && lo && hi && (int64_t)hi->int_value - (int64_t)lo->int_value <= 128;
         std::string head = "for (" + t + " " + i + " = coax_lo" + n + "; " + i + " < coax_hi" + n + "; " + i + "++)";
         const size_t local_mark=transaction_locals.size();transaction_locals.push_back({s->name,s->type,true,true});
-        if (!versioned_for(s, n, head, unroll)) {
+        if (!device() && s->invariants.count > 0 && !can_elide_loop_invariants(s)) {
+          line("for (" + t + " " + i + " = coax_lo" + n + "; ; " + i + "++) {");
+          indent++;
+          emit_loop_invariants(s);
+          line("if (!(" + i + " < coax_hi" + n + ")) break;");
+          loop(s->then_);
+          indent--;
+          line("}");
+        } else if (!versioned_for(s, n, head, unroll)) {
           if (unroll) line("#pragma unroll");
           line(head);
           loop(s->then_);
@@ -4815,12 +4882,37 @@ struct Emitter {
           count = c + ".count";
           element = ct == &T_STRING ? "(uint8_t)" + c + ".data[" + i + "]" : c + ".data[" + i + "]";
         }
-        line("for (int64_t " + i + " = 0; " + i + " < " + count + "; " + i + "++)");
-        std::vector<std::string> prelude = {c_type(s->type) + " " + local_name(s->name) + " = " + element + ";"};
-        if (s->name2.count) prelude.push_back("int64_t " + local_name(s->name2) + " = " + i + ";");
         const size_t local_mark=transaction_locals.size();transaction_locals.push_back({s->name,s->type,true,true});
         if(s->name2.count)transaction_locals.push_back({s->name2,T_INT,true,true});
-        loop(s->then_, prelude);
+        std::vector<std::string> prelude = {c_type(s->type) + " " + local_name(s->name) + " = " + element + ";"};
+        if (s->name2.count) prelude.push_back("int64_t " + local_name(s->name2) + " = " + i + ";");
+        if (!device() && s->invariants.count > 0 && !can_elide_loop_invariants(s)) {
+          bool inv_uses_elem = false;
+          for (const ContractClause &inv : s->invariants)
+            if (expr_mentions_ident(inv.expr, s->name)) inv_uses_elem = true;
+          if (!inv_uses_elem) {
+            line("for (int64_t " + i + " = 0; ; " + i + "++) {");
+            indent++;
+            if (s->name2.count) line("int64_t " + local_name(s->name2) + " = " + i + ";");
+            emit_loop_invariants(s);
+            line("if (!(" + i + " < " + count + ")) break;");
+            loop(s->then_, {c_type(s->type) + " " + local_name(s->name) + " = " + element + ";"});
+            indent--;
+            line("}");
+          } else {
+            line("for (int64_t " + i + " = 0; " + i + " < " + count + "; " + i + "++) {");
+            indent++;
+            for (const std::string &pl : prelude) line(pl);
+            emit_loop_invariants(s);
+            loop(s->then_, {}, s);
+            emit_loop_invariants(s);
+            indent--;
+            line("}");
+          }
+        } else {
+          line("for (int64_t " + i + " = 0; " + i + " < " + count + "; " + i + "++)");
+          loop(s->then_, prelude);
+        }
         transaction_locals.resize(local_mark);
         indent--;
         line("}");
@@ -5169,14 +5261,16 @@ struct Emitter {
     return true;
   }
 
-  void loop(const Stmt *body, const std::vector<std::string> &prelude = {}) {
+  void loop(const Stmt *body, const std::vector<std::string> &prelude = {}, const Stmt *post_inv_stmt = nullptr) {
     loop_scopes.push_back(defers.size());
+    loop_post_inv_stmts.push_back(post_inv_stmt);
     if (mutants) {
       // One tick an iteration: a mutant's work is limited as the evaluator's steps limit it.
       std::vector<std::string> counted = prelude;
       counted.push_back("COAX_NM_TICK();");
       block_body(body, counted);
     } else block_body(body, prelude);
+    loop_post_inv_stmts.pop_back();
     loop_scopes.pop_back();
   }
 
@@ -13820,6 +13914,7 @@ static std::string emit_cuda(const File *file, const EmitOptions &opts) {
     add(st->type);
     types_expr(st->expr); types_expr(st->expr2); types_expr(st->target);
     for (const Expr *dec : st->decreases) types_expr(dec);
+    for (const ContractClause &inv : st->invariants) types_expr(inv.expr);
     if (st->expr) add(st->expr->type);
     for (const Stmt *c : st->body) types_stmt(c);
     types_stmt(st->then_); types_stmt(st->else_);
@@ -14395,6 +14490,7 @@ std::string emit_metal_compute(const File *file, const EmitOptions &opts) {
     add(st->type);
     types_expr(st->expr); types_expr(st->expr2); types_expr(st->target);
     for (const Expr *dec : st->decreases) types_expr(dec);
+    for (const ContractClause &inv : st->invariants) types_expr(inv.expr);
     for (const Stmt *c : st->body) types_stmt(c);
     types_stmt(st->then_); types_stmt(st->else_);
     for(const SwitchCase *arm:st->cases)types_stmt(arm->body);
@@ -14536,6 +14632,7 @@ static std::set<const ProcDecl *> called_instances(const File *file) {
     if (!st) return;
     expr(st->expr); expr(st->expr2); expr(st->target);
     for (const Expr *dec : st->decreases) expr(dec);
+    for (const ContractClause &inv : st->invariants) expr(inv.expr);
     for (const Stmt *c : st->body) stmt(c);
     stmt(st->then_); stmt(st->else_);
     for(const SwitchCase *arm:st->cases)stmt(arm->body);
@@ -14615,6 +14712,7 @@ static std::unordered_set<const ProcDecl *> reachable_procs(const File *file, co
     visit_type(st->type);
     visit_expr(st->expr); visit_expr(st->expr2); visit_expr(st->target);
     for (const Expr *dec : st->decreases) visit_expr(dec);
+    for (const ContractClause &inv : st->invariants) visit_expr(inv.expr);
     for (const Stmt *c : st->body) visit_stmt(c);
     visit_stmt(st->then_); visit_stmt(st->else_);
     for (const SwitchCase *arm : st->cases) { visit_expr(arm->enum_pattern); visit_stmt(arm->body); }
@@ -14655,6 +14753,7 @@ bool inline_notes(File *file) {
   std::function<void(const Stmt *)> stmt = [&](const Stmt *st) {
     if (!st) return;
     expr(st->expr); expr(st->expr2); expr(st->target);
+    for (const ContractClause &inv : st->invariants) expr(inv.expr);
     for (const Stmt *c : st->body) stmt(c);
     stmt(st->then_); stmt(st->else_);
     for (const SwitchCase *arm : st->cases) stmt(arm->body);
@@ -14711,6 +14810,7 @@ bool check_unit_calls(File *file) {
     if (!st) return;
     expr(st->expr); expr(st->expr2); expr(st->target);
     for (const Expr *dec : st->decreases) expr(dec);
+    for (const ContractClause &inv : st->invariants) expr(inv.expr);
     for (const Stmt *c : st->body) stmt(c);
     stmt(st->then_); stmt(st->else_);
     for(const SwitchCase *arm:st->cases)stmt(arm->body);
@@ -15776,6 +15876,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
     std::function<void(const Stmt *)> walk_s = [&](const Stmt *s) {
       if (!s) return;
       walk_e(s->expr); walk_e(s->expr2); walk_e(s->target);
+      for (const ContractClause &inv : s->invariants) walk_e(inv.expr);
       for (const Stmt *c : s->body) walk_s(c);
       walk_s(s->then_); walk_s(s->else_);
       for (const SwitchCase *arm : s->cases) { walk_e(arm->enum_pattern); walk_s(arm->body); }
@@ -16425,6 +16526,7 @@ StackCPlan emit_c_for_stack(const File *file, const EmitOptions &in_opts, const 
     std::function<void(const Stmt *)> walk_s = [&](const Stmt *st) {
       if (!st) return;
       walk_e(st->expr); walk_e(st->expr2); walk_e(st->target);
+      for (const ContractClause &inv : st->invariants) walk_e(inv.expr);
       for (const Stmt *c : st->body) walk_s(c);
       walk_s(st->then_); walk_s(st->else_);
       for (const SwitchCase *arm : st->cases) walk_s(arm->body);

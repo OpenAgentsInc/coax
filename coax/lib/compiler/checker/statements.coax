@@ -117,7 +117,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
   if kind==CK_Tag.stmt_assert {sa:=c.nodes[id].a;t:=CK_value(c,sa,CK_Hint.{});if t!=CK_NONE && t!=2 {CK_error(c,c.nodes[sa].loc,"E0346","#assert requires bool","");}return;}
   if kind==CK_Tag.stmt_if || kind==CK_Tag.stmt_while {
     sa:=c.nodes[id].a;t:=CK_value(c,sa,CK_Hint.{});if t!=CK_NONE && t!=2 {fix:="";if CK_numeric(c,t) {fix="compare it: x != 0";}CK_error(c,c.nodes[sa].loc,"E0331",CK_join2(c,"condition must be bool, found ",c.types[t].name),fix);}
-    if kind==CK_Tag.stmt_while {CK_decreases(c,id);CK_loop(c,c.nodes[id].c);}else {CK_stmt(c,c.nodes[id].c);sd:=c.nodes[id].d;if CK_has(sd) {CK_stmt(c,sd);}}return;
+    if kind==CK_Tag.stmt_while {CK_loop_invariants(c,id);CK_decreases(c,id);CK_loop(c,c.nodes[id].c);}else {CK_stmt(c,c.nodes[id].c);sd:=c.nodes[id].d;if CK_has(sd) {CK_stmt(c,sd);}}return;
   }
   s:=c.nodes[id];
   if s.kind==CK_Tag.stmt_transaction {
@@ -130,7 +130,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
   if s.kind==CK_Tag.stmt_lease {
     acq:=CK_value(c,s.a,CK_Hint.{});
     rel:=CK_value(c,s.b,CK_Hint.{});
-    if rel!=CK_NONE && c.types[rel].kind==CK_Kind.result {CK_error(c,c.nodes[s.b].loc,"E0990","#lease release expression cannot return an unhandled Result","handle errors inside the release adapter");}
+    if c.types[rel].kind==CK_Kind.result {CK_error(c,c.nodes[s.b].loc,"E0990","#lease release expression cannot return an unhandled Result","handle errors inside the release adapter");}
     view_ty:=CK_NONE;
     if acq!=CK_NONE {
       if c.types[acq].kind!=CK_Kind.view {
@@ -148,7 +148,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
     mark:=c.state[0].local_count;
     why:="read lease";if s.flag {why="write lease";}
     CK_declare_id(c,s.name,view_ty,s.loc2,why,id);
-    if !s.flag {at:=CK_local(c,s.name);if at>=0 {c.locals[at].read_lease=true;}}
+    if !s.flag {CK_mark_read_lease(c,s.name);}
     CK_stmt(c,s.c);
     c.state[0].local_count=mark;
     return;
@@ -164,7 +164,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
       parts:=[5] string.["'",s.name,"' is ",c.types[declared].name,CK_join2(c," but is initialized with ",c.types[init].name)];CK_error(c,c.nodes[s.a].loc,"E0325",CK_text(c,parts[..]),fix);
     }
     t:=init;if s.d!=CK_NONE {t=declared;}c.nodes[id].type=t;immutable:="";if c.types[t].kind==CK_Kind.result {immutable="Result binding";}CK_declare_id(c,s.name,t,s.loc,immutable,id);
-    CK_taint_borrow(c,s.name,s.a);if CK_read_leased(c,s.a) {at:=CK_local(c,s.name);if at>=0 {c.locals[at].read_lease=true;}}return;
+    CK_taint_borrow(c,s.name,s.a);if CK_read_leased(c,s.a) {CK_mark_read_lease(c,s.name);}return;
   }
   if s.kind==CK_Tag.stmt_assign {
     target_expr:=c.nodes[s.c];
@@ -177,7 +177,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
       else {mismatch:=t!=target;if shift {mismatch=!CK_integer(c,t);}if mismatch {parts:=[4] string.["the target is ",c.types[target].name,", given ",c.types[t].name];CK_error(c,c.nodes[s.a].loc,"E0327",CK_text(c,parts[..]),"");}
         else if CK_integer(c,target) {CK_counter_arithmetic(c,s.loc,op,s.c,CK_NONE);}}
     }else if t!=target {fix:="";if CK_numeric(c,target) && CK_numeric(c,t) {fix=CK_join3(c,"convert it: cast(",c.types[target].name,") x");}parts:=[4] string.["the target is ",c.types[target].name,", assigned ",c.types[t].name];CK_error(c,c.nodes[s.a].loc,"E0327",CK_text(c,parts[..]),fix);}
-    CK_borrow_write(c,id);if target_expr.kind==CK_Tag.expr_ident {CK_taint_borrow(c,target_expr.name,s.a);if CK_read_leased(c,s.a) {at:=CK_local(c,target_expr.name);if at>=0 {c.locals[at].read_lease=true;}}}return;
+    CK_borrow_write(c,id);if target_expr.kind==CK_Tag.expr_ident {CK_taint_borrow(c,target_expr.name,s.a);if CK_read_leased(c,s.a) {CK_mark_read_lease(c,target_expr.name);}}return;
   }
   if s.kind==CK_Tag.stmt_return {
     CK_borrow_return(c,id);if c.state[0].defer_depth!=0 {CK_error(c,s.loc,"E0361","a deferred statement cannot return","return after the defer runs instead");return;}
@@ -193,13 +193,13 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
     if CK_untyped(c,a) && !CK_untyped(c,b) {CK_coerce(c,s.a,b);}else if CK_untyped(c,b) && !CK_untyped(c,a) {CK_coerce(c,s.b,a);}else if CK_untyped(c,a) {CK_coerce(c,s.a,11);CK_coerce(c,s.b,11);}
     a=c.nodes[s.a].type;b=c.nodes[s.b].type;t:=0;
     if a!=CK_NONE && b!=CK_NONE {if a!=b || !CK_integer(c,a) {parts:=[4] string.["a range needs two integers of one type, found ",c.types[a].name," and ",c.types[b].name];CK_error(c,c.nodes[s.a].loc,"E0364",CK_text(c,parts[..]),"");}else {t=a;}}
-    mark:=c.state[0].local_count;c.nodes[id].type=t;CK_declare_id(c,s.name,t,s.loc,"loop variable",id);CK_loop(c,s.c);c.state[0].local_count=mark;return;
+    mark:=c.state[0].local_count;c.nodes[id].type=t;CK_declare_id(c,s.name,t,s.loc,"loop variable",id);CK_loop_invariants(c,id);CK_loop(c,s.c);c.state[0].local_count=mark;return;
   }
   if s.kind==CK_Tag.stmt_each {
     collection:=CK_value(c,s.a,CK_Hint.{});elem:=0;
     if c.types[collection].kind==CK_Kind.array || c.types[collection].kind==CK_Kind.view {elem=c.types[collection].elem;}else if collection==3 {elem=12;}
     else if collection!=CK_NONE {fix:="";if CK_integer(c,collection) {fix="count up to it: for i: 0..<n { }";}CK_error(c,c.nodes[s.a].loc,"E0364",CK_join2(c,"for needs a range, an array, a view or a string, found ",c.types[collection].name),fix);}
-    mark:=c.state[0].local_count;c.nodes[id].type=elem;CK_declare_id(c,s.name,elem,s.loc,"loop variable",id);if s.name2.count!=0 {CK_declare(c,s.name2,11,s.loc2,"loop variable");}CK_loop(c,s.c);c.state[0].local_count=mark;return;
+    mark:=c.state[0].local_count;c.nodes[id].type=elem;CK_declare_id(c,s.name,elem,s.loc,"loop variable",id);if s.name2.count!=0 {CK_declare(c,s.name2,11,s.loc2,"loop variable");}CK_loop_invariants(c,id);CK_loop(c,s.c);c.state[0].local_count=mark;return;
   }
   if s.kind==CK_Tag.stmt_break || s.kind==CK_Tag.stmt_continue {
     if c.state[0].loop_depth==0 {what:="break";if s.kind==CK_Tag.stmt_continue {what="continue";}
@@ -372,6 +372,8 @@ CK_reach :: (c:CK_Context,id:int) #effects(all) {
   if CK_has(x) {CK_reach(c,x);}
   if CK_has(d) {CK_reach(c,d);}
   CK_reach_list(c,c.nodes[id].decreases_head);
+  k:=c.nodes[id].kind;
+  if k==CK_Tag.stmt_while || k==CK_Tag.stmt_range || k==CK_Tag.stmt_each {CK_reach_list(c,c.nodes[id].contract_head);}
   CK_reach_list(c,child);
 }
 #forall "source-unit authority excludes only foreign, main, reached or unguarded procedures" kind:0..<3, foreign:bool, main_name:bool, reached:bool, skip:bool {
@@ -407,7 +409,10 @@ CK_own_effects :: (c:CK_Context,n:CK_Node)->u8 #effects(all) {
   if n.kind==CK_Tag.expr_call {if n.byte_intrinsic>=20 {return 0;}if n.byte_intrinsic!=0 {return CK_EFFECT_TRAP;}if n.intrinsic!=0 {return 0;}return CK_EFFECT_CALL;}
   if n.kind==CK_Tag.expr_cast {if CK_integer(c,n.type) && !n.flag {return CK_EFFECT_TRAP;}return 0;}
   if n.kind==CK_Tag.expr_binary {return CK_own_binary_effects(c,n.op,n.type);}
-  if n.kind==CK_Tag.expr_unary && n.op==35 && CK_integer(c,n.type) {return CK_EFFECT_OVERFLOW;}
+  if n.kind==CK_Tag.expr_unary {
+    if n.op==35 && CK_integer(c,n.type) {return CK_EFFECT_OVERFLOW;}
+    if n.op==52 && n.flag {return CK_EFFECT_TRAP;}
+  }
   return 0;
 }
 CK_effects :: (c:CK_Context,id:int)->u8 #effects(all) {
@@ -463,6 +468,19 @@ CK_decreases :: (c:CK_Context,id:int) #effects(all) {
       CK_error(c,c.nodes[at].loc,"E0921",CK_join2(c,"#decreases measure must have integer type, found ",c.types[t].name),"");
     }
     at=c.nodes[at].next;
+  }
+  c.state[0].contract_mode=0;
+}
+CK_mark_read_lease :: (c:CK_Context,name:string) #effects(all) {
+  at:=CK_local(c,name);if at>=0 {c.locals[at].read_lease=true;}
+}
+CK_loop_invariants :: (c:CK_Context,id:int) #effects(all) {
+  at:=c.nodes[id].contract_head;
+  while at!=CK_NONE {
+    cl:=c.nodes[at];c.state[0].contract_mode=5;
+    t:=CK_value(c,cl.a,CK_Hint.{});
+    if t!=CK_NONE && t!=2 {CK_error(c,c.nodes[cl.a].loc,"E0934","loop #invariant clause requires bool","");}
+    at=cl.next;
   }
   c.state[0].contract_mode=0;
 }
@@ -805,5 +823,187 @@ CK_ref_of :: (c:CK_Context,id:int) #effects(all) {
   nodes[0].contract_head=5;c.types[16].decl=0;nodes[24].type=16;
   CK_reach(c,24);#assert !nodes[5].reached;nodes[0]=CK_Node.{};c.types[16].decl=2;
   nodes[2].contract_head=0;nodes[0].reached=false;CK_reach(c,24);#assert !nodes[0].reached;
+}
+#test "loop #invariant checks bool on while/range/each, reaches helpers, and postfix '!' unwraps optionals with trap effect" {
+  nodes:[56]CK_Node;types:[24]CK_Type;locals:[8]CK_Local;errors:[8]CK_Error;bytes:[2048]u8;names:[96]int;state:[1]CK_State;
+  c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],names=names[..],state=state[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  types[16]=CK_Type.{kind=CK_Kind.optional,name="int?",elem=11};
+  types[17]=CK_Type.{kind=CK_Kind.array,name="[2] int",elem=11,length=2};
+  state[0]=CK_State.{used=25,type_count=18,current=2};
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="f",type=11};
+  CK_declare(c,"opt",16,CK_Loc.{},"parameter");
+  CK_declare(c,"arr",17,CK_Loc.{},"parameter");
+
+  // Postfix '!' on int? -> int (11) with CK_EFFECT_TRAP; on int -> E0308; on missing -> 0 without E0308
+  nodes[3]=CK_Node.{kind=CK_Tag.expr_ident,name="opt"};
+  nodes[4]=CK_Node.{kind=CK_Tag.expr_unary,op=52,flag=true,a=3};
+  #assert CK_value(c,4,CK_Hint.{})==11 && state[0].error_count==0 && CK_effects(c,4)==CK_EFFECT_TRAP;
+  nodes[5]=CK_Node.{kind=CK_Tag.expr_int,value=1};
+  nodes[6]=CK_Node.{kind=CK_Tag.expr_unary,op=52,flag=true,a=5,loc=CK_Loc.{line=3}};
+  #assert CK_value(c,6,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0308";
+  state[0].error_count=0;
+  nodes[7]=CK_Node.{kind=CK_Tag.expr_ident,name="missing"};
+  nodes[8]=CK_Node.{kind=CK_Tag.expr_unary,op=52,flag=true,a=7};
+  #assert CK_value(c,8,CK_Hint.{})==0 && state[0].error_count==1 && errors[0].code=="E0306";
+  state[0].error_count=0;
+
+  // Prefix '!' (flag=false) and non-unary op=52 have 0 own trap effect
+  nodes[9]=CK_Node.{kind=CK_Tag.expr_bool,value=1};
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_unary,op=52,flag=false,a=9};
+  #assert CK_value(c,10,CK_Hint.{})==2 && CK_effects(c,10)==0;
+  nodes[34]=CK_Node.{kind=CK_Tag.expr_bool,op=52,flag=true,value=1};
+  #assert CK_own_effects(c,nodes[34])==0;
+
+  // CK_loop_invariants: non-bool -> E0934, result -> E0934, missing -> E0306, restores contract_mode=0
+  nodes[11]=CK_Node.{kind=CK_Tag.stmt_while,a=9,c=12,contract_head=13};
+  nodes[12]=CK_Node.{kind=CK_Tag.stmt_block};
+  nodes[13]=CK_Node.{kind=CK_Tag.contract_clause,a=5,next=14};
+  nodes[14]=CK_Node.{kind=CK_Tag.contract_clause,a=15,next=16};
+  nodes[15]=CK_Node.{kind=CK_Tag.expr_ident,name="result",loc=CK_Loc.{line=5}};
+  nodes[16]=CK_Node.{kind=CK_Tag.contract_clause,a=7};
+  CK_stmt(c,11);
+  #assert state[0].contract_mode==0 && state[0].error_count==3 && errors[0].code=="E0934" && errors[1].code=="E0934" && errors[2].code=="E0306";
+  state[0].error_count=0;
+
+  // Range and each loops bind loop variable(s) before CK_loop_invariants and CK_reach marks invariant callees across while/range/each
+  nodes[17]=CK_Node.{kind=CK_Tag.proc,name="inv_ok",type=2,b=12};
+  nodes[18]=CK_Node.{kind=CK_Tag.expr_call,name="inv_ok",proc=17};
+  nodes[19]=CK_Node.{kind=CK_Tag.contract_clause,a=20};
+  nodes[20]=CK_Node.{kind=CK_Tag.expr_binary,op=49,a=21,b=22};
+  nodes[21]=CK_Node.{kind=CK_Tag.expr_ident,name="ri"};
+  nodes[22]=CK_Node.{kind=CK_Tag.expr_int,value=0};
+  nodes[23]=CK_Node.{kind=CK_Tag.expr_int,value=0};
+  nodes[24]=CK_Node.{kind=CK_Tag.expr_int,value=3};
+  nodes[25]=CK_Node.{kind=CK_Tag.stmt_range,name="ri",a=23,b=24,c=12,contract_head=19};
+  CK_stmt(c,25);
+  #assert state[0].contract_mode==0 && state[0].error_count==0 && nodes[20].type==2;
+
+  nodes[26]=CK_Node.{kind=CK_Tag.expr_ident,name="arr"};
+  nodes[27]=CK_Node.{kind=CK_Tag.contract_clause,a=28};
+  nodes[28]=CK_Node.{kind=CK_Tag.expr_binary,op=49,a=29,b=30};
+  nodes[29]=CK_Node.{kind=CK_Tag.expr_ident,name="ev"};
+  nodes[30]=CK_Node.{kind=CK_Tag.expr_ident,name="ei"};
+  nodes[31]=CK_Node.{kind=CK_Tag.stmt_each,name="ev",name2="ei",a=26,c=12,contract_head=27};
+  CK_stmt(c,31);
+  #assert state[0].contract_mode==0 && state[0].error_count==0 && nodes[28].type==2;
+
+  nodes[32]=CK_Node.{kind=CK_Tag.contract_clause,a=18};
+  for lk:0..<3 {
+    tags:=[3] CK_Tag.[CK_Tag.stmt_while,CK_Tag.stmt_range,CK_Tag.stmt_each];
+    nodes[17].reached=false;
+    nodes[33]=CK_Node.{kind=tags[lk],contract_head=32};
+    CK_reach(c,33);
+    #assert nodes[17].reached;
+  }
+  nodes[17].reached=false;nodes[33]=CK_Node.{kind=CK_Tag.stmt_block,contract_head=32};
+  CK_reach(c,33);#assert !nodes[17].reached;
+}
+
+#test "CK_stmt validates #lease read/write views, Result release refusal, and read_lease propagation" {
+  nodes:[64]CK_Node;types:[24]CK_Type;locals:[8]CK_Local;errors:[8]CK_Error;bytes:[2048]u8;names:[96]int;state:[1]CK_State;
+  c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],names=names[..],state=state[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  state[0]=CK_State.{used=48,type_count=16,current=2};
+  mut_view:=CK_intern(c,CK_Kind.view,12,0);
+  ro_view:=CK_intern(c,CK_Kind.view,12,1);
+  res_ty:=CK_new_type(c,CK_Type.{kind=CK_Kind.result,name="Result(int, int)",elem=11,sum_error=11});
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="f",type=1};
+
+  // Missing local no-op in CK_mark_read_lease (kills at>=0 negation)
+  CK_mark_read_lease(c,"missing");
+  #assert state[0].local_count==0 && !locals[0].read_lease;
+
+  // 1. Read lease at local slot 0 (kills at>=0 -> at>0) on writable view coerces s.a, propagates read_lease via var & assign, and restores mark=0
+  CK_declare(c,"mut_src",mut_view,CK_Loc.{},"parameter");
+  CK_declare(c,"ro_src",ro_view,CK_Loc.{},"parameter");
+  CK_declare(c,"res_v",res_ty,CK_Loc.{},"parameter");
+  // Reset local_count=0 first so leased 'rv' lands at slot 0, using a proc call for acquire/release!
+  state[0].local_count=0;
+  nodes[1]=CK_Node.{kind=CK_Tag.file,head=3};
+  nodes[3]=CK_Node.{kind=CK_Tag.proc,name="acq_mut",type=mut_view,next=4};
+  nodes[4]=CK_Node.{kind=CK_Tag.proc,name="acq_ro",type=ro_view,next=5};
+  nodes[5]=CK_Node.{kind=CK_Tag.proc,name="rel_ok",type=1,next=6};
+  nodes[6]=CK_Node.{kind=CK_Tag.proc,name="rel_res",type=res_ty,next=7};
+  nodes[7]=CK_Node.{kind=CK_Tag.proc,name="acq_int",type=11};
+  ignored_idx:=CK_index_names(c,36);
+
+  // Read lease at slot 0: coerces acq_mut() -> ro_view (LOWER_READONLY_VIEW=1), sets locals[0].read_lease=true, body aliases into var + assign
+  nodes[10]=CK_Node.{kind=CK_Tag.expr_call,name="acq_mut"};
+  nodes[11]=CK_Node.{kind=CK_Tag.expr_call,name="rel_ok"};
+  nodes[12]=CK_Node.{kind=CK_Tag.stmt_block,head=13};
+  nodes[13]=CK_Node.{kind=CK_Tag.stmt_var,name="alias",a=14,next=15};
+  nodes[14]=CK_Node.{kind=CK_Tag.expr_ident,name="rv"};
+  nodes[15]=CK_Node.{kind=CK_Tag.stmt_var,name="slot",a=16,next=17};
+  nodes[16]=CK_Node.{kind=CK_Tag.expr_call,name="acq_ro"};
+  nodes[17]=CK_Node.{kind=CK_Tag.stmt_assign,op=23,c=18,a=14,next=19};
+  nodes[18]=CK_Node.{kind=CK_Tag.expr_ident,name="slot"};
+  // Reassigning 'rv' fails with E0342 mentioning "read lease", and indexing 'alias[0] = 1' fails with E0380 mentioning "read lease"
+  nodes[19]=CK_Node.{kind=CK_Tag.stmt_assign,op=23,c=20,a=21,next=22};
+  nodes[20]=CK_Node.{kind=CK_Tag.expr_ident,name="rv"};
+  nodes[21]=CK_Node.{kind=CK_Tag.expr_call,name="acq_ro"};
+  nodes[22]=CK_Node.{kind=CK_Tag.stmt_assign,op=23,c=23,a=25};
+  nodes[23]=CK_Node.{kind=CK_Tag.expr_index,a=24,b=25};
+  nodes[24]=CK_Node.{kind=CK_Tag.expr_ident,name="slot"};
+  nodes[25]=CK_Node.{kind=CK_Tag.expr_int,value=0};
+  nodes[46]=CK_Node.{kind=CK_Tag.expr_int,value=1};
+  nodes[22]=CK_Node.{kind=CK_Tag.stmt_assign,op=23,c=23,a=46};
+  nodes[9]=CK_Node.{kind=CK_Tag.stmt_lease,flag=false,name="rv",loc2=CK_Loc.{line=9},a=10,b=11,c=12};
+  CK_stmt(c,9);
+  #assert nodes[9].type==ro_view && nodes[10].kind==CK_Tag.expr_cast && nodes[10].type==ro_view && state[0].local_count==0;
+  #assert locals[0].read_lease && locals[1].read_lease && locals[2].read_lease;
+  #assert state[0].error_count==2 && errors[0].code=="E0992" && errors[0].message=="cannot write through a read lease" && errors[1].code=="E0992" && errors[1].message=="cannot write through a read lease";
+  state[0].error_count=0;
+
+  // Read lease on already-readonly view does NOT wrap in expr_cast
+  nodes[26]=CK_Node.{kind=CK_Tag.expr_call,name="acq_ro"};
+  nodes[27]=CK_Node.{kind=CK_Tag.stmt_block};
+  nodes[28]=CK_Node.{kind=CK_Tag.stmt_lease,flag=false,name="rv2",a=26,b=11,c=27};
+  CK_stmt(c,28);
+  #assert nodes[28].type==ro_view && nodes[26].kind==CK_Tag.expr_call && state[0].error_count==0;
+
+  // Write lease on writable view: keeps mut_view, read_lease=false, immutable="write lease" (reassign -> E0992 "a lease view binding cannot be reassigned")
+  locals[0]=CK_Local.{};
+  nodes[29]=CK_Node.{kind=CK_Tag.expr_call,name="acq_mut"};
+  nodes[30]=CK_Node.{kind=CK_Tag.stmt_block,head=31};
+  nodes[31]=CK_Node.{kind=CK_Tag.stmt_assign,op=23,c=32,a=33};
+  nodes[32]=CK_Node.{kind=CK_Tag.expr_ident,name="wv"};
+  nodes[33]=CK_Node.{kind=CK_Tag.expr_call,name="acq_mut"};
+  nodes[34]=CK_Node.{kind=CK_Tag.stmt_lease,flag=true,name="wv",loc2=CK_Loc.{line=12},a=29,b=11,c=30};
+  CK_stmt(c,34);
+  #assert nodes[34].type==mut_view && !locals[0].read_lease && state[0].error_count==1 && errors[0].code=="E0992" && errors[0].message=="a lease view binding cannot be reassigned";
+  state[0].error_count=0;
+
+  // Write lease on read-only view -> E0992 and view_ty=0
+  nodes[35]=CK_Node.{kind=CK_Tag.expr_call,name="acq_ro"};
+  nodes[36]=CK_Node.{kind=CK_Tag.stmt_lease,flag=true,name="wv_bad",a=35,b=11,c=27};
+  CK_stmt(c,36);
+  #assert nodes[36].type==0 && state[0].error_count==1 && errors[0].code=="E0992";
+  state[0].error_count=0;
+
+  // Non-view acquire -> E0990 and Result release -> E0990
+  nodes[37]=CK_Node.{kind=CK_Tag.expr_call,name="acq_int",loc=CK_Loc.{line=20}};
+  nodes[38]=CK_Node.{kind=CK_Tag.expr_call,name="rel_res",loc=CK_Loc.{line=21}};
+  nodes[39]=CK_Node.{kind=CK_Tag.stmt_lease,flag=false,name="bad_lv",a=37,b=38,c=27};
+  CK_stmt(c,39);
+  #assert nodes[39].type==0 && state[0].error_count==2 && errors[0].code=="E0990" && errors[0].loc.line==21 && errors[1].code=="E0990" && errors[1].loc.line==20;
+  state[0].error_count=0;
+
+  // Unknown acquire/release (acq==0, rel==0) -> only E0315, no cascading E0990
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_call,name="no_acq"};
+  nodes[41]=CK_Node.{kind=CK_Tag.expr_call,name="no_rel"};
+  nodes[42]=CK_Node.{kind=CK_Tag.stmt_lease,flag=false,name="u_lv",a=40,b=41,c=27};
+  CK_stmt(c,42);
+  #assert nodes[42].type==0 && state[0].error_count==2 && errors[0].code=="E0315" && errors[1].code=="E0315";
+  state[0].error_count=0;
+
+  // Non-leased var & assign keep read_lease=false
+  CK_declare(c,"plain_slot",ro_view,CK_Loc.{},"");
+  nodes[43]=CK_Node.{kind=CK_Tag.stmt_var,name="plain_var",a=26};
+  CK_stmt(c,43);
+  nodes[44]=CK_Node.{kind=CK_Tag.stmt_assign,op=23,c=45,a=26};
+  nodes[45]=CK_Node.{kind=CK_Tag.expr_ident,name="plain_slot"};
+  CK_stmt(c,44);
+  #assert !locals[0].read_lease && !locals[1].read_lease && state[0].error_count==0;
 }
 

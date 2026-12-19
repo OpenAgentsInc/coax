@@ -571,6 +571,7 @@ struct Mutator {
     if (!s) return;
     for (const Expr *e : {s->expr, s->expr2, s->target}) calls(e);
     for (const Expr *dec : s->decreases) calls(dec);
+    for (const ContractClause &inv : s->invariants) calls(inv.expr);
     for (const Stmt *c : s->body) calls(c);
     for (const SwitchCase *c : s->cases) { calls(c->enum_pattern); calls(c->body); }
     calls(s->then_);
@@ -751,6 +752,7 @@ static bool mutation_allocates_string(const Stmt *s) {
   if (!s) return false;
   if (mutation_allocates_string(s->expr) || mutation_allocates_string(s->expr2) || mutation_allocates_string(s->target)) return true;
   for (const Expr *dec : s->decreases) if (mutation_allocates_string(dec)) return true;
+  for (const ContractClause &inv : s->invariants) if (mutation_allocates_string(inv.expr)) return true;
   for (const Stmt *child : s->body) if (mutation_allocates_string(child)) return true;
   for (const SwitchCase *c : s->cases)
     if (mutation_allocates_string(c->enum_pattern) || mutation_allocates_string(c->body)) return true;

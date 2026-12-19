@@ -1,0 +1,812 @@
+// Exact width-parametric (1, 8, 16, 32, 64-bit) two's-complement Tseitin bitblaster.
+#load "cdcl.coax";
+#authority;
+
+BB_Vec :: struct {
+  width: u32;
+  bits: [64] s32;
+}
+
+BB_ArithResult :: struct {
+  vec: BB_Vec;
+  ovf_u: s32;
+  ovf_s: s32;
+}
+
+BB_NegResult :: struct {
+  vec: BB_Vec;
+  ovf_s: s32;
+}
+
+BB_DivResult :: struct {
+  quot: BB_Vec;
+  rem: BB_Vec;
+}
+
+BB_valid_width :: (width: u32) -> bool #effects(computes) {
+  return width == 1 || width == 8 || width == 16 || width == 32 || width == 64;
+}
+
+BB_match_width :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> int #effects(reads, writes, traps) {
+  if !BB_valid_width(a.width) || a.width != b.width {
+    cnf.state[0].overflow = true;
+    return 0;
+  }
+  return cast(int) a.width;
+}
+
+BB_const :: (cnf: CNF_Formula, bits: u64, width: u32) -> BB_Vec #effects(reads, writes, traps) {
+  if !BB_valid_width(width) {
+    cnf.state[0].overflow = true;
+    return BB_Vec.{};
+  }
+  out := BB_Vec.{width = width};
+  w := cast(int) width;
+  for i: 0..<w {
+    out.bits[i] = ifx ((bits >> cast(u64) i) & 1) != 0 then CNF_TRUE else CNF_FALSE;
+  }
+  return out;
+}
+
+BB_var :: (cnf: CNF_Formula, width: u32) -> BB_Vec #effects(reads, writes, traps) {
+  if !BB_valid_width(width) {
+    cnf.state[0].overflow = true;
+    return BB_Vec.{};
+  }
+  out := BB_Vec.{width = width};
+  w := cast(int) width;
+  for i: 0..<w {
+    out.bits[i] = CNF_new_var(cnf);
+  }
+  return out;
+}
+
+BB_not :: (cnf: CNF_Formula, a: BB_Vec) -> BB_Vec #effects(reads, writes, traps) {
+  if !BB_valid_width(a.width) {
+    cnf.state[0].overflow = true;
+    return BB_Vec.{};
+  }
+  out := BB_Vec.{width = a.width};
+  w := cast(int) a.width;
+  for i: 0..<w {
+    out.bits[i] = -a.bits[i];
+  }
+  return out;
+}
+
+BB_and :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> BB_Vec #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, b);
+  if w == 0 {
+    return BB_Vec.{};
+  }
+  out := BB_Vec.{width = a.width};
+  for i: 0..<w {
+    out.bits[i] = CNF_and(cnf, a.bits[i], b.bits[i]);
+  }
+  return out;
+}
+
+BB_or :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> BB_Vec #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, b);
+  if w == 0 {
+    return BB_Vec.{};
+  }
+  out := BB_Vec.{width = a.width};
+  for i: 0..<w {
+    out.bits[i] = CNF_or(cnf, a.bits[i], b.bits[i]);
+  }
+  return out;
+}
+
+BB_xor :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> BB_Vec #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, b);
+  if w == 0 {
+    return BB_Vec.{};
+  }
+  out := BB_Vec.{width = a.width};
+  for i: 0..<w {
+    out.bits[i] = CNF_xor(cnf, a.bits[i], b.bits[i]);
+  }
+  return out;
+}
+
+BB_ite :: (cnf: CNF_Formula, cond: s32, t_vec: BB_Vec, e_vec: BB_Vec) -> BB_Vec #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, t_vec, e_vec);
+  if w == 0 || !CNF_valid_lit(cnf, cond) {
+    cnf.state[0].overflow = true;
+    return BB_Vec.{};
+  }
+  out := BB_Vec.{width = t_vec.width};
+  for i: 0..<w {
+    out.bits[i] = CNF_ite(cnf, cond, t_vec.bits[i], e_vec.bits[i]);
+  }
+  return out;
+}
+
+BB_add_cin :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec, cin_init: s32) -> BB_ArithResult #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, b);
+  if w == 0 {
+    return BB_ArithResult.{ovf_u = CNF_FALSE, ovf_s = CNF_FALSE};
+  }
+  out := BB_Vec.{width = a.width};
+  carry := cin_init;
+  ovf_s := CNF_FALSE;
+  for i: 0..<w {
+    cin := carry;
+    axb := CNF_xor(cnf, a.bits[i], b.bits[i]);
+    out.bits[i] = CNF_xor(cnf, axb, cin);
+    ab := CNF_and(cnf, a.bits[i], b.bits[i]);
+    c_axb := CNF_and(cnf, cin, axb);
+    carry = CNF_or(cnf, ab, c_axb);
+    if i == w - 1 {
+      ovf_s = CNF_xor(cnf, cin, carry);
+    }
+  }
+  return BB_ArithResult.{vec = out, ovf_u = carry, ovf_s = ovf_s};
+}
+
+BB_add :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> BB_ArithResult #effects(reads, writes, traps) {
+  return BB_add_cin(cnf, a, b, CNF_FALSE);
+}
+
+BB_sub :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> BB_ArithResult #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, b);
+  if w == 0 {
+    return BB_ArithResult.{ovf_u = CNF_FALSE, ovf_s = CNF_FALSE};
+  }
+  r := BB_add_cin(cnf, a, BB_not(cnf, b), CNF_TRUE);
+  return BB_ArithResult.{vec = r.vec, ovf_u = -r.ovf_u, ovf_s = r.ovf_s};
+}
+
+BB_neg :: (cnf: CNF_Formula, a: BB_Vec) -> BB_NegResult #effects(reads, writes, traps) {
+  if !BB_valid_width(a.width) {
+    cnf.state[0].overflow = true;
+    return BB_NegResult.{ovf_s = CNF_FALSE};
+  }
+  z := BB_const(cnf, 0, a.width);
+  r := BB_sub(cnf, z, a);
+  return BB_NegResult.{vec = r.vec, ovf_s = r.ovf_s};
+}
+
+BB_mul :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> BB_Vec #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, b);
+  if w == 0 {
+    return BB_Vec.{};
+  }
+  acc := BB_const(cnf, 0, a.width);
+  for j: 0..<w {
+    row := BB_const(cnf, 0, a.width);
+    for i: 0..<w - j {
+      row.bits[i + j] = CNF_and(cnf, a.bits[i], b.bits[j]);
+    }
+    acc = BB_add(cnf, acc, row).vec;
+  }
+  return acc;
+}
+
+BB_add_bits :: (cnf: CNF_Formula, acc: [] s32, row: [] const s32, start: int, nbits: int, subtract: bool) #effects(reads, writes, traps) {
+  carry := ifx subtract then CNF_TRUE else CNF_FALSE;
+  for i: start..<nbits {
+    rhs := ifx subtract then -row[i] else row[i];
+    axb := CNF_xor(cnf, acc[i], rhs);
+    sum := CNF_xor(cnf, axb, carry);
+    ab := CNF_and(cnf, acc[i], rhs);
+    c_axb := CNF_and(cnf, carry, axb);
+    carry = CNF_or(cnf, ab, c_axb);
+    acc[i] = sum;
+  }
+}
+
+BB_mul_ovf_u :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> s32 #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, b);
+  if w <= 1 { // mutant: equivalent (for w == 1, unsigned 0..1 * 0..1 <= 1 never overflows 2^1)
+    return CNF_FALSE;
+  }
+  dw := w * 2;
+  acc: [128] s32;
+  row: [128] s32;
+  for k: 0..<dw {
+    acc[k] = CNF_FALSE;
+  }
+  for j: 0..<w {
+    for k: j..<dw {
+      row[k] = CNF_FALSE;
+    }
+    for i: 0..<w {
+      row[i + j] = CNF_and(cnf, a.bits[i], b.bits[j]);
+    }
+    BB_add_bits(cnf, acc[..], row[..], j, dw, false);
+  }
+  ovf := CNF_FALSE;
+  for k: w..<dw {
+    ovf = CNF_or(cnf, ovf, acc[k]);
+  }
+  return ovf;
+}
+
+BB_mul_ovf_s :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> s32 #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, b);
+  if w == 0 {
+    return CNF_FALSE;
+  }
+  dw := w * 2;
+  acc: [128] s32;
+  row: [128] s32;
+  for k: 0..<dw {
+    acc[k] = CNF_FALSE;
+  }
+  sign_a := a.bits[w - 1];
+  for j: 0..<w {
+    for i: 0..<dw - j {
+      abit := ifx i < w then a.bits[i] else sign_a;
+      row[i + j] = CNF_and(cnf, abit, b.bits[j]);
+    }
+    BB_add_bits(cnf, acc[..], row[..], j, dw, j == w - 1);
+  }
+  ovf := CNF_FALSE;
+  sign_lo := acc[w - 1];
+  for k: w..<dw {
+    ovf = CNF_or(cnf, ovf, CNF_xor(cnf, acc[k], sign_lo));
+  }
+  return ovf;
+}
+
+BB_udiv_urem :: (cnf: CNF_Formula, num: BB_Vec, den: BB_Vec) -> BB_DivResult #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, num, den);
+  if w == 0 {
+    return BB_DivResult.{};
+  }
+  quot := BB_Vec.{width = num.width};
+  rem := BB_const(cnf, 0, num.width);
+  for step: 0..<w {
+    bit_idx := w - 1 - step;
+    shifted := BB_Vec.{width = num.width};
+    shifted.bits[0] = num.bits[bit_idx];
+    for k: 1..<w {
+      shifted.bits[k] = rem.bits[k - 1];
+    }
+    sub := BB_sub(cnf, shifted, den);
+    can_sub := -sub.ovf_u;
+    quot.bits[bit_idx] = can_sub;
+    rem = BB_ite(cnf, can_sub, sub.vec, shifted);
+  }
+  return BB_DivResult.{quot = quot, rem = rem};
+}
+
+BB_sdiv_srem :: (cnf: CNF_Formula, num: BB_Vec, den: BB_Vec) -> BB_DivResult #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, num, den);
+  if w == 0 {
+    return BB_DivResult.{};
+  }
+  num_neg := num.bits[w - 1];
+  den_neg := den.bits[w - 1];
+  abs_num := BB_ite(cnf, num_neg, BB_neg(cnf, num).vec, num);
+  abs_den := BB_ite(cnf, den_neg, BB_neg(cnf, den).vec, den);
+  u := BB_udiv_urem(cnf, abs_num, abs_den);
+  quot_neg := CNF_xor(cnf, num_neg, den_neg);
+  quot := BB_ite(cnf, quot_neg, BB_neg(cnf, u.quot).vec, u.quot);
+  rem := BB_ite(cnf, num_neg, BB_neg(cnf, u.rem).vec, u.rem);
+  return BB_DivResult.{quot = quot, rem = rem};
+}
+
+BB_log2_width :: (w: int) -> int #effects(computes, traps) {
+  lg := 0;
+  cur := w;
+  while cur > 1 {
+    cur = cur >> 1;
+    lg += 1;
+  }
+  return lg;
+}
+
+BB_shl :: (cnf: CNF_Formula, a: BB_Vec, amt: BB_Vec) -> BB_Vec #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, amt);
+  if w == 0 {
+    return BB_Vec.{};
+  }
+  lg := BB_log2_width(w);
+  cur := a;
+  for s: 0..<lg {
+    step := 1 << s;
+    nxt := BB_Vec.{width = a.width};
+    for i: 0..<w {
+      shifted_bit := ifx i >= step then cur.bits[i - step] else CNF_FALSE;
+      nxt.bits[i] = CNF_ite(cnf, amt.bits[s], shifted_bit, cur.bits[i]);
+    }
+    cur = nxt;
+  }
+  overshift := CNF_FALSE;
+  for j: lg..<w {
+    overshift = CNF_or(cnf, overshift, amt.bits[j]);
+  }
+  return BB_ite(cnf, overshift, BB_const(cnf, 0, a.width), cur);
+}
+
+BB_shr_inner :: (cnf: CNF_Formula, a: BB_Vec, amt: BB_Vec, arith: bool) -> BB_Vec #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, amt);
+  if w == 0 {
+    return BB_Vec.{};
+  }
+  fill := ifx arith then a.bits[w - 1] else CNF_FALSE;
+  lg := BB_log2_width(w);
+  cur := a;
+  for s: 0..<lg {
+    step := 1 << s;
+    nxt := BB_Vec.{width = a.width};
+    for i: 0..<w {
+      shifted_bit := ifx i + step < w then cur.bits[i + step] else fill;
+      nxt.bits[i] = CNF_ite(cnf, amt.bits[s], shifted_bit, cur.bits[i]);
+    }
+    cur = nxt;
+  }
+  overshift := CNF_FALSE;
+  for j: lg..<w {
+    overshift = CNF_or(cnf, overshift, amt.bits[j]);
+  }
+  over_vec := BB_Vec.{width = a.width};
+  for i: 0..<w {
+    over_vec.bits[i] = fill;
+  }
+  return BB_ite(cnf, overshift, over_vec, cur);
+}
+
+BB_lshr :: (cnf: CNF_Formula, a: BB_Vec, amt: BB_Vec) -> BB_Vec #effects(reads, writes, traps) {
+  return BB_shr_inner(cnf, a, amt, false);
+}
+
+BB_ashr :: (cnf: CNF_Formula, a: BB_Vec, amt: BB_Vec) -> BB_Vec #effects(reads, writes, traps) {
+  return BB_shr_inner(cnf, a, amt, true);
+}
+
+BB_zext :: (cnf: CNF_Formula, a: BB_Vec, dst_width: u32) -> BB_Vec #effects(reads, writes, traps) {
+  if !BB_valid_width(a.width) || !BB_valid_width(dst_width) || dst_width < a.width {
+    cnf.state[0].overflow = true;
+    return BB_Vec.{};
+  }
+  out := BB_Vec.{width = dst_width};
+  sw := cast(int) a.width;
+  dw := cast(int) dst_width;
+  for i: 0..<sw {
+    out.bits[i] = a.bits[i];
+  }
+  for i: sw..<dw {
+    out.bits[i] = CNF_FALSE;
+  }
+  return out;
+}
+
+BB_sext :: (cnf: CNF_Formula, a: BB_Vec, dst_width: u32) -> BB_Vec #effects(reads, writes, traps) {
+  if !BB_valid_width(a.width) || !BB_valid_width(dst_width) || dst_width < a.width {
+    cnf.state[0].overflow = true;
+    return BB_Vec.{};
+  }
+  out := BB_Vec.{width = dst_width};
+  sw := cast(int) a.width;
+  dw := cast(int) dst_width;
+  sign_bit := a.bits[sw - 1];
+  for i: 0..<sw {
+    out.bits[i] = a.bits[i];
+  }
+  for i: sw..<dw {
+    out.bits[i] = sign_bit;
+  }
+  return out;
+}
+
+BB_trunc :: (cnf: CNF_Formula, a: BB_Vec, dst_width: u32) -> BB_Vec #effects(reads, writes, traps) {
+  if !BB_valid_width(a.width) || !BB_valid_width(dst_width) || dst_width > a.width {
+    cnf.state[0].overflow = true;
+    return BB_Vec.{};
+  }
+  out := BB_Vec.{width = dst_width};
+  dw := cast(int) dst_width;
+  for i: 0..<dw {
+    out.bits[i] = a.bits[i];
+  }
+  return out;
+}
+
+BB_eq :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> s32 #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, b);
+  if w == 0 {
+    return CNF_FALSE;
+  }
+  eq := CNF_TRUE;
+  for i: 0..<w {
+    eq = CNF_and(cnf, eq, CNF_iff(cnf, a.bits[i], b.bits[i]));
+  }
+  return eq;
+}
+
+BB_ult :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> s32 #effects(reads, writes, traps) {
+  return BB_sub(cnf, a, b).ovf_u;
+}
+
+BB_ule :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> s32 #effects(reads, writes, traps) {
+  return -BB_ult(cnf, b, a);
+}
+
+BB_slt :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> s32 #effects(reads, writes, traps) {
+  w := BB_match_width(cnf, a, b);
+  if w == 0 {
+    return CNF_FALSE;
+  }
+  af := a;
+  bf := b;
+  af.bits[w - 1] = -af.bits[w - 1];
+  bf.bits[w - 1] = -bf.bits[w - 1];
+  return BB_ult(cnf, af, bf);
+}
+
+BB_sle :: (cnf: CNF_Formula, a: BB_Vec, b: BB_Vec) -> s32 #effects(reads, writes, traps) {
+  return -BB_slt(cnf, b, a);
+}
+
+BB_extract_u64 :: (assign: [] const s8, bv: BB_Vec) -> u64 #effects(reads, traps) {
+  if !BB_valid_width(bv.width) {
+    return 0;
+  }
+  val: u64 = 0;
+  w := cast(int) bv.width;
+  for i: 0..<w {
+    if CNF_lit_true(assign, bv.bits[i]) {
+      val = val | (cast(u64) 1 << cast(u64) i);
+    }
+  }
+  return val;
+}
+
+#test "BB width validation and invalid-width guards reject malformed vectors" {
+  #assert BB_valid_width(1) && BB_valid_width(8) && BB_valid_width(16) && BB_valid_width(32) && BB_valid_width(64);
+  #assert !BB_valid_width(0) && !BB_valid_width(2) && !BB_valid_width(7) && !BB_valid_width(65);
+  #assert BB_log2_width(1) == 0 && BB_log2_width(8) == 3 && BB_log2_width(16) == 4 && BB_log2_width(32) == 5 && BB_log2_width(64) == 6;
+
+  clauses: [64] CNF_Clause;
+  lits: [192] s32;
+  st: [1] CNF_State;
+
+  cnf := CNF_init(clauses[..], lits[..], st[..], 32);
+  v8 := BB_var(cnf, 8);
+  v16 := BB_var(cnf, 16);
+  #assert !cnf.state[0].overflow && v8.width == 8 && v16.width == 16;
+
+  // Mismatched widths and invalid widths set overflow cleanly across every entry point
+  #assert BB_match_width(cnf, v8, v16) == 0 && cnf.state[0].overflow;
+  st[0].overflow = false;
+  bad_v := BB_Vec.{width = 3};
+  #assert BB_match_width(cnf, bad_v, bad_v) == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_const(cnf, 5, 3).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_var(cnf, 3).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_not(cnf, bad_v).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_and(cnf, v8, v16).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_or(cnf, v8, v16).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_xor(cnf, v8, v16).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_ite(cnf, CNF_TRUE, v8, v16).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_ite(cnf, 0, v8, v8).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_add(cnf, v8, v16).ovf_u == CNF_FALSE && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_sub(cnf, v8, v16).ovf_u == CNF_FALSE && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_neg(cnf, bad_v).ovf_s == CNF_FALSE && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_mul(cnf, v8, v16).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_mul_ovf_u(cnf, v8, v16) == CNF_FALSE && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_mul_ovf_s(cnf, v8, v16) == CNF_FALSE && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_udiv_urem(cnf, v8, v16).quot.width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_sdiv_srem(cnf, v8, v16).quot.width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_shl(cnf, v8, v16).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_lshr(cnf, v8, v16).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_ashr(cnf, v8, v16).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_zext(cnf, bad_v, 8).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_zext(cnf, v8, 3).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_zext(cnf, v16, 8).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_sext(cnf, bad_v, 8).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_sext(cnf, v8, 3).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_sext(cnf, v16, 8).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_trunc(cnf, bad_v, 8).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_trunc(cnf, v8, 3).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_trunc(cnf, v8, 16).width == 0 && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_eq(cnf, v8, v16) == CNF_FALSE && cnf.state[0].overflow;
+  st[0].overflow = false; #assert BB_slt(cnf, v8, v16) == CNF_FALSE && cnf.state[0].overflow;
+  assign_dummy: [4] s8;
+  #assert BB_extract_u64(assign_dummy[..], bad_v) == 0;
+}
+
+#forall "BB 8-bit constant-propagated differential check across 8x8 boundary grid" ai: 0..<8, bi: 0..<8 {
+  samples := [8] u8.[0, 1, 2, 3, 7, 127, 128, 255];
+  au := samples[ai];
+  bu := samples[bi];
+  as_val := cast,trunc(s8) au;
+  bs_val := cast,trunc(s8) bu;
+
+  clauses: [64] CNF_Clause;
+  lits: [192] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 32);
+  assign := [4] s8.[0, 1, 0, 0];
+
+  va := BB_const(cnf, cast(u64) au, 8);
+  vb := BB_const(cnf, cast(u64) bu, 8);
+
+  #assert BB_extract_u64(assign[..], BB_not(cnf, va)) == cast(u64) (au ^ 255);
+  #assert BB_extract_u64(assign[..], BB_and(cnf, va, vb)) == cast(u64) (au & bu);
+  #assert BB_extract_u64(assign[..], BB_or(cnf, va, vb)) == cast(u64) (au | bu);
+  #assert BB_extract_u64(assign[..], BB_xor(cnf, va, vb)) == cast(u64) (au ^ bu);
+  #assert BB_extract_u64(assign[..], BB_ite(cnf, BB_ult(cnf, va, vb), va, vb)) == cast(u64) (ifx au < bu then au else bu);
+
+  r_add := BB_add(cnf, va, vb);
+  #assert BB_extract_u64(assign[..], r_add.vec) == cast(u64) add_wrap(au, bu);
+  #assert CNF_lit_true(assign[..], r_add.ovf_u) == (add_checked(au, bu) == null);
+  #assert CNF_lit_true(assign[..], r_add.ovf_s) == (add_checked(as_val, bs_val) == null);
+
+  r_sub := BB_sub(cnf, va, vb);
+  #assert BB_extract_u64(assign[..], r_sub.vec) == cast(u64) sub_wrap(au, bu);
+  #assert CNF_lit_true(assign[..], r_sub.ovf_u) == (sub_checked(au, bu) == null);
+  #assert CNF_lit_true(assign[..], r_sub.ovf_s) == (sub_checked(as_val, bs_val) == null);
+
+  r_neg := BB_neg(cnf, va);
+  #assert BB_extract_u64(assign[..], r_neg.vec) == cast(u64) sub_wrap(cast(u8) 0, au);
+  #assert CNF_lit_true(assign[..], r_neg.ovf_s) == (as_val == -128);
+
+  #assert BB_extract_u64(assign[..], BB_mul(cnf, va, vb)) == cast(u64) mul_wrap(au, bu);
+  #assert CNF_lit_true(assign[..], BB_mul_ovf_u(cnf, va, vb)) == (mul_checked(au, bu) == null);
+  #assert CNF_lit_true(assign[..], BB_mul_ovf_s(cnf, va, vb)) == (mul_checked(as_val, bs_val) == null);
+
+  exp_shl := ifx bu >= 8 then cast(u8) 0 else cast,trunc(u8) ((cast(u32) au) << cast(u32) bu);
+  exp_lshr := ifx bu >= 8 then cast(u8) 0 else au >> bu;
+  exp_ashr := ifx bu >= 8 then (ifx as_val < 0 then cast(u8) 255 else cast(u8) 0) else cast,trunc(u8) (as_val >> cast(s8) bu);
+  #assert BB_extract_u64(assign[..], BB_shl(cnf, va, vb)) == cast(u64) exp_shl;
+  #assert BB_extract_u64(assign[..], BB_lshr(cnf, va, vb)) == cast(u64) exp_lshr;
+  #assert BB_extract_u64(assign[..], BB_ashr(cnf, va, vb)) == cast(u64) exp_ashr;
+
+  ze := BB_zext(cnf, va, 16);
+  #assert BB_extract_u64(assign[..], ze) == cast(u64) au;
+  #assert BB_extract_u64(assign[..], BB_not(cnf, ze)) == cast(u64) (cast(u16) au ^ 65535);
+  se := BB_sext(cnf, va, 16);
+  #assert BB_extract_u64(assign[..], se) == cast(u64) cast,trunc(u16) cast(s16) as_val;
+  #assert BB_extract_u64(assign[..], BB_trunc(cnf, se, 8)) == cast(u64) au;
+  #assert BB_extract_u64(assign[..], BB_trunc(cnf, va, 8)) == cast(u64) au;
+  #assert BB_extract_u64(assign[..], BB_zext(cnf, va, 8)) == cast(u64) au;
+  #assert BB_extract_u64(assign[..], BB_sext(cnf, va, 8)) == cast(u64) au;
+
+  #assert CNF_lit_true(assign[..], BB_eq(cnf, va, vb)) == (au == bu);
+  #assert CNF_lit_true(assign[..], BB_ult(cnf, va, vb)) == (au < bu);
+  #assert CNF_lit_true(assign[..], BB_ule(cnf, va, vb)) == (au <= bu);
+  #assert CNF_lit_true(assign[..], BB_slt(cnf, va, vb)) == (as_val < bs_val);
+  #assert CNF_lit_true(assign[..], BB_sle(cnf, va, vb)) == (as_val <= bs_val);
+
+  ud := BB_udiv_urem(cnf, va, vb);
+  sd := BB_sdiv_srem(cnf, va, vb);
+  exp_uq := ifx bu == 0 then cast(u8) 255 else au / bu;
+  exp_ur := ifx bu == 0 then au else au % bu;
+  #assert BB_extract_u64(assign[..], ud.quot) == cast(u64) exp_uq;
+  #assert BB_extract_u64(assign[..], ud.rem) == cast(u64) exp_ur;
+  if bs_val == 0 {
+    exp_sq := ifx as_val < 0 then cast(u8) 1 else cast(u8) 255;
+    #assert BB_extract_u64(assign[..], sd.quot) == cast(u64) exp_sq;
+    #assert BB_extract_u64(assign[..], sd.rem) == cast(u64) au;
+  } else if as_val == -128 && bs_val == -1 {
+    #assert BB_extract_u64(assign[..], sd.quot) == 128;
+    #assert BB_extract_u64(assign[..], sd.rem) == 0;
+  } else {
+    #assert BB_extract_u64(assign[..], sd.quot) == cast(u64) cast,trunc(u8) (as_val / bs_val);
+    #assert BB_extract_u64(assign[..], sd.rem) == cast(u64) cast,trunc(u8) (as_val % bs_val);
+  }
+}
+
+#forall "BB symbolic 8-bit arithmetic, mul, shifts, casts, and comparisons via CDCL" pair: 0..<2 {
+  lhs_vals := [2] u8.[173, 128];
+  rhs_vals := [2] u8.[5, 255];
+  au := lhs_vals[pair];
+  bu := rhs_vals[pair];
+  as_val := cast,trunc(s8) au;
+  bs_val := cast,trunc(s8) bu;
+
+  clauses: [8192] CNF_Clause;
+  lits: [24576] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 2047);
+
+  va := BB_var(cnf, 8);
+  vb := BB_var(cnf, 8);
+  CNF_add1(cnf, BB_eq(cnf, va, BB_const(cnf, cast(u64) au, 8)));
+  CNF_add1(cnf, BB_eq(cnf, vb, BB_const(cnf, cast(u64) bu, 8)));
+
+  r_not := BB_not(cnf, va);
+  r_and := BB_and(cnf, va, vb);
+  r_or := BB_or(cnf, va, vb);
+  r_xor := BB_xor(cnf, va, vb);
+  r_ite := BB_ite(cnf, BB_ult(cnf, va, vb), va, vb);
+  r_add := BB_add(cnf, va, vb);
+  r_sub := BB_sub(cnf, va, vb);
+  r_neg := BB_neg(cnf, va);
+  r_mul := BB_mul(cnf, va, vb);
+  r_mul_ou := BB_mul_ovf_u(cnf, va, vb);
+  r_mul_os := BB_mul_ovf_s(cnf, va, vb);
+  r_shl := BB_shl(cnf, va, vb);
+  r_lshr := BB_lshr(cnf, va, vb);
+  r_ashr := BB_ashr(cnf, va, vb);
+  r_zext := BB_zext(cnf, va, 16);
+  r_sext := BB_sext(cnf, va, 16);
+  r_trunc := BB_trunc(cnf, r_sext, 8);
+  p_eq := BB_eq(cnf, va, vb);
+  p_ult := BB_ult(cnf, va, vb);
+  p_ule := BB_ule(cnf, va, vb);
+  p_slt := BB_slt(cnf, va, vb);
+  p_sle := BB_sle(cnf, va, vb);
+
+  assign: [2048] s8;
+  phase: [2048] s8;
+  seen: [2048] bool;
+  level: [2048] int;
+  reason: [2048] int;
+  trail: [2048] s32;
+  trail_lim: [2048] int;
+  activity: [2048] u32;
+  watch_head: [4096] int;
+  watch_next: [16384] int;
+  learnt_buf: [2048] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = assign[..], phase = phase[..], seen = seen[..], level = level[..],
+    reason = reason[..], trail = trail[..], trail_lim = trail_lim[..], activity = activity[..],
+    watch_head = watch_head[..], watch_next = watch_next[..], learnt_buf = learnt_buf[..], state = cst[..],
+  };
+
+  sat := CDCL_solve(cnf, ws, 10000);
+  #assert sat.status == CDCL_SAT;
+  #assert BB_extract_u64(assign[..], r_not) == cast(u64) (au ^ 255);
+  #assert BB_extract_u64(assign[..], r_and) == cast(u64) (au & bu);
+  #assert BB_extract_u64(assign[..], r_or) == cast(u64) (au | bu);
+  #assert BB_extract_u64(assign[..], r_xor) == cast(u64) (au ^ bu);
+  #assert BB_extract_u64(assign[..], r_ite) == cast(u64) (ifx au < bu then au else bu);
+  #assert BB_extract_u64(assign[..], r_add.vec) == cast(u64) add_wrap(au, bu);
+  #assert CNF_lit_true(assign[..], r_add.ovf_u) == (add_checked(au, bu) == null);
+  #assert CNF_lit_true(assign[..], r_add.ovf_s) == (add_checked(as_val, bs_val) == null);
+  #assert BB_extract_u64(assign[..], r_sub.vec) == cast(u64) sub_wrap(au, bu);
+  #assert CNF_lit_true(assign[..], r_sub.ovf_u) == (sub_checked(au, bu) == null);
+  #assert CNF_lit_true(assign[..], r_sub.ovf_s) == (sub_checked(as_val, bs_val) == null);
+  #assert BB_extract_u64(assign[..], r_neg.vec) == cast(u64) sub_wrap(cast(u8) 0, au);
+  #assert CNF_lit_true(assign[..], r_neg.ovf_s) == (as_val == -128);
+  #assert BB_extract_u64(assign[..], r_mul) == cast(u64) mul_wrap(au, bu);
+  #assert CNF_lit_true(assign[..], r_mul_ou) == (mul_checked(au, bu) == null);
+  #assert CNF_lit_true(assign[..], r_mul_os) == (mul_checked(as_val, bs_val) == null);
+  exp_shl := ifx bu >= 8 then cast(u8) 0 else cast,trunc(u8) ((cast(u32) au) << cast(u32) bu);
+  exp_lshr := ifx bu >= 8 then cast(u8) 0 else au >> bu;
+  exp_ashr := ifx bu >= 8 then (ifx as_val < 0 then cast(u8) 255 else cast(u8) 0) else cast,trunc(u8) (as_val >> cast(s8) bu);
+  #assert BB_extract_u64(assign[..], r_shl) == cast(u64) exp_shl;
+  #assert BB_extract_u64(assign[..], r_lshr) == cast(u64) exp_lshr;
+  #assert BB_extract_u64(assign[..], r_ashr) == cast(u64) exp_ashr;
+  #assert BB_extract_u64(assign[..], r_zext) == cast(u64) au;
+  #assert BB_extract_u64(assign[..], r_sext) == cast(u64) cast,trunc(u16) cast(s16) as_val;
+  #assert BB_extract_u64(assign[..], r_trunc) == cast(u64) au;
+  #assert CNF_lit_true(assign[..], p_eq) == (au == bu);
+  #assert CNF_lit_true(assign[..], p_ult) == (au < bu);
+  #assert CNF_lit_true(assign[..], p_ule) == (au <= bu);
+  #assert CNF_lit_true(assign[..], p_slt) == (as_val < bs_val);
+  #assert CNF_lit_true(assign[..], p_sle) == (as_val <= bs_val);
+}
+
+#forall "BB symbolic 8-bit unsigned and signed division & remainder via CDCL" pair: 0..<3 {
+  lhs_vals := [3] u8.[249, 128, 250];
+  rhs_vals := [3] u8.[253, 255, 0];
+  au := lhs_vals[pair];
+  bu := rhs_vals[pair];
+  as_val := cast,trunc(s8) au;
+  bs_val := cast,trunc(s8) bu;
+
+  clauses: [8192] CNF_Clause;
+  lits: [24576] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 2047);
+
+  va := BB_var(cnf, 8);
+  vb := BB_var(cnf, 8);
+  CNF_add1(cnf, BB_eq(cnf, va, BB_const(cnf, cast(u64) au, 8)));
+  CNF_add1(cnf, BB_eq(cnf, vb, BB_const(cnf, cast(u64) bu, 8)));
+
+  ud := BB_udiv_urem(cnf, va, vb);
+  sd := BB_sdiv_srem(cnf, va, vb);
+
+  assign: [2048] s8;
+  phase: [2048] s8;
+  seen: [2048] bool;
+  level: [2048] int;
+  reason: [2048] int;
+  trail: [2048] s32;
+  trail_lim: [2048] int;
+  activity: [2048] u32;
+  watch_head: [4096] int;
+  watch_next: [16384] int;
+  learnt_buf: [2048] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = assign[..], phase = phase[..], seen = seen[..], level = level[..],
+    reason = reason[..], trail = trail[..], trail_lim = trail_lim[..], activity = activity[..],
+    watch_head = watch_head[..], watch_next = watch_next[..], learnt_buf = learnt_buf[..], state = cst[..],
+  };
+
+  sat := CDCL_solve(cnf, ws, 10000);
+  #assert sat.status == CDCL_SAT;
+
+  exp_uq := ifx bu == 0 then cast(u8) 255 else au / bu;
+  exp_ur := ifx bu == 0 then au else au % bu;
+  #assert BB_extract_u64(assign[..], ud.quot) == cast(u64) exp_uq;
+  #assert BB_extract_u64(assign[..], ud.rem) == cast(u64) exp_ur;
+
+  if bs_val == 0 {
+    exp_sq := ifx as_val < 0 then cast(u8) 1 else cast(u8) 255;
+    #assert BB_extract_u64(assign[..], sd.quot) == cast(u64) exp_sq;
+    #assert BB_extract_u64(assign[..], sd.rem) == cast(u64) au;
+  } else if as_val == -128 && bs_val == -1 {
+    #assert BB_extract_u64(assign[..], sd.quot) == 128;
+    #assert BB_extract_u64(assign[..], sd.rem) == 0;
+  } else {
+    #assert BB_extract_u64(assign[..], sd.quot) == cast(u64) cast,trunc(u8) (as_val / bs_val);
+    #assert BB_extract_u64(assign[..], sd.rem) == cast(u64) cast,trunc(u8) (as_val % bs_val);
+  }
+}
+
+#test "BB 1-bit, 16-bit, 32-bit, and 64-bit operations + symbolic CDCL inversion" {
+  clauses: [8192] CNF_Clause;
+  lits: [24576] s32;
+  st: [1] CNF_State;
+  assign: [4096] s8;
+  phase: [4096] s8;
+  seen: [4096] bool;
+  level: [4096] int;
+  reason: [4096] int;
+  trail: [4096] s32;
+  trail_lim: [4096] int;
+  activity: [4096] u32;
+  watch_head: [8192] int;
+  watch_next: [16384] int;
+  learnt_buf: [4096] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = assign[..], phase = phase[..], seen = seen[..], level = level[..],
+    reason = reason[..], trail = trail[..], trail_lim = trail_lim[..], activity = activity[..],
+    watch_head = watch_head[..], watch_next = watch_next[..], learnt_buf = learnt_buf[..], state = cst[..],
+  };
+
+  // 1-bit edge cases (-1 + -1 and -1 * -1 overflow 1-bit signed [-1, 0], shift by 1 overshifts to 0 / sign-fill)
+  cnf1 := CNF_init(clauses[..], lits[..], st[..], 64);
+  one1 := BB_const(cnf1, 1, 1);
+  add1 := BB_add(cnf1, one1, one1);
+  #assert add1.vec.bits[0] == CNF_FALSE && add1.ovf_u == CNF_TRUE && add1.ovf_s == CNF_TRUE;
+  #assert BB_mul_ovf_s(cnf1, one1, one1) == CNF_TRUE;
+  #assert BB_mul_ovf_u(cnf1, one1, one1) == CNF_FALSE;
+  #assert BB_shl(cnf1, one1, one1).bits[0] == CNF_FALSE;
+  #assert BB_ashr(cnf1, one1, one1).bits[0] == CNF_TRUE;
+
+  // 64-bit full-width arithmetic + overflow + shift + symbolic inversion (`x * 7 + 3 == 101` with `x <u 100`)
+  cnf64 := CNF_init(clauses[..], lits[..], st[..], 4095);
+  vx := BB_var(cnf64, 64);
+  c7 := BB_const(cnf64, 7, 64);
+  c3 := BB_const(cnf64, 3, 64);
+  c100 := BB_const(cnf64, 100, 64);
+  c101 := BB_const(cnf64, 101, 64);
+  prod := BB_mul(cnf64, vx, c7);
+  expr := BB_add(cnf64, prod, c3);
+  CNF_add1(cnf64, BB_ult(cnf64, vx, c100));
+  CNF_add1(cnf64, BB_eq(cnf64, expr.vec, c101));
+  CNF_add1(cnf64, -BB_mul_ovf_u(cnf64, vx, c7));
+
+  // Also check 64-bit boundary constants (UINT64_MAX + 1 ovf_u, INT64_MIN * -1 ovf_s, 32->64 sext/trunc, 64-bit shift by 63 and 64)
+  u64_max := BB_const(cnf64, 18446744073709551615, 64);
+  i64_min := BB_const(cnf64, 9223372036854775808, 64);
+  c1_64 := BB_const(cnf64, 1, 64);
+  c63_64 := BB_const(cnf64, 63, 64);
+  c64_64 := BB_const(cnf64, 64, 64);
+  add_max := BB_add(cnf64, u64_max, c1_64);
+  #assert add_max.ovf_u == CNF_TRUE && add_max.ovf_s == CNF_FALSE;
+  #assert BB_mul_ovf_s(cnf64, i64_min, u64_max) == CNF_TRUE;
+  v32 := BB_const(cnf64, 4294967294, 32); // -2 in s32
+  se64 := BB_sext(cnf64, v32, 64);
+  sh63 := BB_ashr(cnf64, i64_min, c63_64);
+  sh64 := BB_shl(cnf64, u64_max, c64_64);
+
+  res := CDCL_solve(cnf64, ws, 20000);
+  #assert res.status == CDCL_SAT;
+  #assert BB_extract_u64(assign[..], vx) == 14;
+  #assert BB_extract_u64(assign[..], se64) == 18446744073709551614;
+  #assert BB_extract_u64(assign[..], sh63) == 18446744073709551615;
+  #assert BB_extract_u64(assign[..], sh64) == 0;
+}

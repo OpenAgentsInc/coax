@@ -1,0 +1,589 @@
+// Bounded CNF formula store and constant-propagating Tseitin gate encoders.
+#authority;
+
+CNF_TRUE :: cast(s32) 1;
+CNF_FALSE :: cast(s32) -1;
+CNF_MAX_VARS :: 1073741823;
+
+CNF_Clause :: struct {
+  offset: int;
+  len: int;
+}
+
+CNF_State :: struct {
+  max_vars: int;
+  num_vars: int;
+  orig_clauses: int;
+  num_clauses: int;
+  num_lits: int;
+  true_lit: s32;
+  false_lit: s32;
+  overflow: bool;
+}
+
+CNF_Formula :: struct {
+  clauses: [] CNF_Clause;
+  lits: [] s32;
+  state: [] CNF_State;
+}
+
+CNF_var :: (lit: s32) -> int #effects(computes, traps) {
+  v := cast(int) lit;
+  return ifx v < 0 then -v else v; // mutant: equivalent (at v == 0, -v equals v)
+}
+
+CNF_valid_lit :: (cnf: CNF_Formula, lit: s32) -> bool #effects(reads, traps) {
+  return lit != 0 && CNF_var(lit) <= cnf.state[0].num_vars;
+}
+
+CNF_init :: (clauses: [] CNF_Clause, lits: [] s32, state: [] CNF_State, max_vars: int) -> CNF_Formula #effects(reads, writes, traps) {
+  if max_vars < 1 || max_vars > CNF_MAX_VARS || clauses.count < 1 || lits.count < 1 {
+    state[0] = CNF_State.{overflow = true};
+    return CNF_Formula.{clauses = clauses, lits = lits, state = state};
+  }
+  lits[0] = CNF_TRUE;
+  clauses[0] = CNF_Clause.{offset = 0, len = 1};
+  state[0] = CNF_State.{
+    max_vars = max_vars,
+    num_vars = 1,
+    orig_clauses = 1,
+    num_clauses = 1,
+    num_lits = 1,
+    true_lit = CNF_TRUE,
+    false_lit = CNF_FALSE,
+    overflow = false,
+  };
+  return CNF_Formula.{clauses = clauses, lits = lits, state = state};
+}
+
+CNF_new_var :: (cnf: CNF_Formula) -> s32 #effects(reads, writes, traps) {
+  if cnf.state[0].overflow || cnf.state[0].num_vars >= cnf.state[0].max_vars {
+    cnf.state[0].overflow = true;
+    return CNF_TRUE;
+  }
+  cnf.state[0].num_vars += 1;
+  return cast(s32) cnf.state[0].num_vars;
+}
+
+CNF_add_clause :: (cnf: CNF_Formula, clause_lits: [] const s32) #effects(reads, writes, traps) {
+  if cnf.state[0].overflow || cnf.state[0].orig_clauses != cnf.state[0].num_clauses {
+    cnf.state[0].overflow = true;
+    return;
+  }
+  for i: 0..<clause_lits.count {
+    if !CNF_valid_lit(cnf, clause_lits[i]) {
+      cnf.state[0].overflow = true;
+      return;
+    }
+    for j: 0..<i {
+      if clause_lits[i] == -clause_lits[j] {
+        return;
+      }
+    }
+  }
+  if cnf.state[0].num_clauses >= cnf.clauses.count {
+    cnf.state[0].overflow = true;
+    return;
+  }
+  base := cnf.state[0].num_lits;
+  out_len := 0;
+  for i: 0..<clause_lits.count {
+    lit := clause_lits[i];
+    dup := false;
+    for j: 0..<out_len {
+      if cnf.lits[base + j] == lit {
+        dup = true;
+        break;
+      }
+    }
+    if !dup {
+      if base + out_len >= cnf.lits.count {
+        cnf.state[0].overflow = true;
+        return;
+      }
+      cnf.lits[base + out_len] = lit;
+      out_len += 1;
+    }
+  }
+  cid := cnf.state[0].num_clauses;
+  cnf.clauses[cid] = CNF_Clause.{offset = base, len = out_len};
+  cnf.state[0].num_clauses = cid + 1;
+  cnf.state[0].orig_clauses = cid + 1;
+  cnf.state[0].num_lits = base + out_len;
+}
+
+CNF_add1 :: (cnf: CNF_Formula, a: s32) #effects(reads, writes, traps) {
+  buf := [1] s32.[a];
+  CNF_add_clause(cnf, buf[..]);
+}
+
+CNF_add2 :: (cnf: CNF_Formula, a: s32, b: s32) #effects(reads, writes, traps) {
+  buf := [2] s32.[a, b];
+  CNF_add_clause(cnf, buf[..]);
+}
+
+CNF_add3 :: (cnf: CNF_Formula, a: s32, b: s32, c: s32) #effects(reads, writes, traps) {
+  buf := [3] s32.[a, b, c];
+  CNF_add_clause(cnf, buf[..]);
+}
+
+CNF_add_learned :: (cnf: CNF_Formula, clause_lits: [] const s32) -> int #effects(reads, writes, traps) {
+  if cnf.state[0].overflow || clause_lits.count < 1 || cnf.state[0].num_clauses >= cnf.clauses.count {
+    return -1;
+  }
+  if clause_lits.count > cnf.lits.count - cnf.state[0].num_lits {
+    return -1;
+  }
+  for i: 0..<clause_lits.count {
+    if !CNF_valid_lit(cnf, clause_lits[i]) {
+      return -1;
+    }
+  }
+  base := cnf.state[0].num_lits;
+  for i: 0..<clause_lits.count {
+    cnf.lits[base + i] = clause_lits[i];
+  }
+  cid := cnf.state[0].num_clauses;
+  cnf.clauses[cid] = CNF_Clause.{offset = base, len = clause_lits.count};
+  cnf.state[0].num_clauses = cid + 1;
+  cnf.state[0].num_lits = base + clause_lits.count;
+  return cid;
+}
+
+CNF_and :: (cnf: CNF_Formula, a: s32, b: s32) -> s32 #effects(reads, writes, traps) {
+  if a == CNF_FALSE || b == CNF_FALSE || a == -b {
+    return CNF_FALSE;
+  }
+  if a == CNF_TRUE || a == b {
+    return b;
+  }
+  if b == CNF_TRUE {
+    return a;
+  }
+  z := CNF_new_var(cnf);
+  CNF_add2(cnf, -z, a);
+  CNF_add2(cnf, -z, b);
+  CNF_add3(cnf, -a, -b, z);
+  return z;
+}
+
+CNF_or :: (cnf: CNF_Formula, a: s32, b: s32) -> s32 #effects(reads, writes, traps) {
+  return -CNF_and(cnf, -a, -b);
+}
+
+CNF_xor :: (cnf: CNF_Formula, a: s32, b: s32) -> s32 #effects(reads, writes, traps) {
+  if a == CNF_FALSE {
+    return b;
+  }
+  if a == CNF_TRUE {
+    return -b;
+  }
+  if b == CNF_FALSE {
+    return a;
+  }
+  if b == CNF_TRUE {
+    return -a;
+  }
+  if a == b {
+    return CNF_FALSE;
+  }
+  if a == -b {
+    return CNF_TRUE;
+  }
+  z := CNF_new_var(cnf);
+  CNF_add3(cnf, -a, -b, -z);
+  CNF_add3(cnf, -a, b, z);
+  CNF_add3(cnf, a, -b, z);
+  CNF_add3(cnf, a, b, -z);
+  return z;
+}
+
+CNF_iff :: (cnf: CNF_Formula, a: s32, b: s32) -> s32 #effects(reads, writes, traps) {
+  return -CNF_xor(cnf, a, b);
+}
+
+CNF_ite :: (cnf: CNF_Formula, cond: s32, t_lit: s32, e_lit: s32) -> s32 #effects(reads, writes, traps) {
+  if cond == CNF_TRUE || t_lit == e_lit {
+    return t_lit;
+  }
+  if cond == CNF_FALSE {
+    return e_lit;
+  }
+  if t_lit == CNF_TRUE {
+    return CNF_or(cnf, cond, e_lit);
+  }
+  if t_lit == CNF_FALSE {
+    return CNF_and(cnf, -cond, e_lit);
+  }
+  if e_lit == CNF_TRUE {
+    return CNF_or(cnf, -cond, t_lit);
+  }
+  if e_lit == CNF_FALSE {
+    return CNF_and(cnf, cond, t_lit);
+  }
+  if t_lit == -e_lit {
+    return CNF_iff(cnf, cond, t_lit);
+  }
+  z := CNF_new_var(cnf);
+  CNF_add3(cnf, -cond, -t_lit, z);
+  CNF_add3(cnf, -cond, t_lit, -z);
+  CNF_add3(cnf, cond, -e_lit, z);
+  CNF_add3(cnf, cond, e_lit, -z);
+  return z;
+}
+
+CNF_lit_true :: (assign: [] const s8, lit: s32) -> bool #effects(reads, traps) {
+  v := CNF_var(lit);
+  if lit == 0 || v >= assign.count {
+    return false;
+  }
+  val := assign[v];
+  return ifx lit > 0 then val == 1 else val == -1; // mutant: equivalent (lit != 0 here, so lit > 0 and lit >= 0 agree)
+}
+
+CNF_verify_model :: (cnf: CNF_Formula, assign: [] const s8) -> bool #effects(reads, traps) {
+  if cnf.state.count < 1 || cnf.state[0].overflow || assign.count <= cnf.state[0].num_vars {
+    return false;
+  }
+  orig := cnf.state[0].orig_clauses;
+  if orig < 1 || orig > cnf.clauses.count {
+    return false;
+  }
+  for c: 0..<orig {
+    off := cnf.clauses[c].offset;
+    clen := cnf.clauses[c].len;
+    if off < 0 || clen < 1 || off > cnf.lits.count - clen {
+      return false;
+    }
+    sat := false;
+    for k: 0..<clen {
+      lit := cnf.lits[off + k];
+      if CNF_valid_lit(cnf, lit) && CNF_lit_true(assign, lit) {
+        sat = true;
+        break;
+      }
+    }
+    if !sat {
+      return false;
+    }
+  }
+  return true;
+}
+
+#test "CNF init validates capacities and establishes unit true_lit" {
+  clauses: [8] CNF_Clause;
+  lits: [16] s32;
+  st: [1] CNF_State;
+
+  bad0 := CNF_init(clauses[..], lits[..], st[..], 0);
+  #assert bad0.state[0].overflow;
+  bad_max := CNF_init(clauses[..], lits[..], st[..], CNF_MAX_VARS + 1);
+  #assert bad_max.state[0].overflow;
+  bad_c := CNF_init(clauses[0..<0], lits[..], st[..], 4);
+  #assert bad_c.state[0].overflow;
+  bad_l := CNF_init(clauses[..], lits[0..<0], st[..], 4);
+  #assert bad_l.state[0].overflow;
+
+  ok_one := CNF_init(clauses[0..<1], lits[0..<1], st[..], 1);
+  #assert !ok_one.state[0].overflow && ok_one.state[0].max_vars == 1;
+
+  ok_min := CNF_init(clauses[0..<1], lits[0..<1], st[..], 2);
+  #assert !ok_min.state[0].overflow && ok_min.state[0].num_vars == 1;
+  min_assign := [3] s8.[0, 1, 1];
+  #assert CNF_verify_model(ok_min, min_assign[0..<2]);
+  #assert !CNF_verify_model(ok_min, min_assign[0..<1]);
+  _ = CNF_new_var(ok_min);
+  #assert !CNF_verify_model(ok_min, min_assign[0..<2]);
+  #assert CNF_verify_model(ok_min, min_assign[..]);
+
+  ok_max := CNF_init(clauses[..], lits[..], st[..], CNF_MAX_VARS);
+  #assert !ok_max.state[0].overflow && ok_max.state[0].max_vars == CNF_MAX_VARS;
+
+  cnf := CNF_init(clauses[..], lits[..], st[..], 3);
+  #assert !cnf.state[0].overflow;
+  #assert cnf.state[0].num_vars == 1 && cnf.state[0].orig_clauses == 1 && cnf.state[0].num_clauses == 1 && cnf.state[0].num_lits == 1;
+  #assert cnf.state[0].true_lit == CNF_TRUE && cnf.state[0].false_lit == CNF_FALSE;
+  v2 := CNF_new_var(cnf);
+  v3 := CNF_new_var(cnf);
+  #assert v2 == 2 && v3 == 3 && !cnf.state[0].overflow;
+  v_over := CNF_new_var(cnf);
+  #assert v_over == CNF_TRUE && cnf.state[0].overflow;
+  #assert CNF_new_var(cnf) == CNF_TRUE && cnf.state[0].num_vars == 3;
+}
+
+#test "CNF clause addition deduplicates, drops tautologies, and checks bounds" {
+  clauses: [4] CNF_Clause;
+  lits: [6] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 4);
+  x := CNF_new_var(cnf);
+  y := CNF_new_var(cnf);
+
+  // Tautology (x | -x) and (x | y | -x) are dropped without consuming slots.
+  CNF_add2(cnf, x, -x);
+  CNF_add3(cnf, x, y, -x);
+  #assert cnf.state[0].num_clauses == 1 && cnf.state[0].num_lits == 1 && !cnf.state[0].overflow;
+
+  // Duplicate literals collapse: (x | x | y) -> (x | y).
+  CNF_add3(cnf, x, x, y);
+  #assert cnf.state[0].num_clauses == 2 && cnf.state[0].orig_clauses == 2 && cnf.state[0].num_lits == 3;
+  #assert cnf.clauses[1].offset == 1 && cnf.clauses[1].len == 2;
+  #assert cnf.lits[1] == x && cnf.lits[2] == y;
+
+  // Empty clause records len == 0 and renders formula unsatisfiable under model check.
+  empty: [1] s32;
+  CNF_add_clause(cnf, empty[0..<0]);
+  #assert cnf.state[0].num_clauses == 3 && cnf.clauses[2].len == 0;
+  assign := [4] s8.[0, 1, 1, 1];
+  #assert !CNF_verify_model(cnf, assign[..]);
+
+  // Exact literal pool boundary: 3 of 6 used; adding 3 distinct fits, 1 more overflows.
+  z := CNF_new_var(cnf);
+  CNF_add3(cnf, -x, -y, z);
+  #assert !cnf.state[0].overflow && cnf.state[0].num_clauses == 4 && cnf.state[0].num_lits == 6;
+
+  // Clause capacity full (4 of 4).
+  CNF_add1(cnf, x);
+  #assert cnf.state[0].overflow;
+  // Once overflowed, subsequent calls do not mutate counts.
+  CNF_add1(cnf, y);
+  #assert cnf.state[0].num_clauses == 4 && cnf.state[0].num_lits == 6;
+
+  // Literal pool overflow on second literal of clause (out_len == 1, base == 2, lits.count == 3).
+  clauses2: [8] CNF_Clause;
+  lits2: [3] s32;
+  cnf2 := CNF_init(clauses2[..], lits2[..], st[..], 4);
+  a := CNF_new_var(cnf2);
+  b := CNF_new_var(cnf2);
+  c := CNF_new_var(cnf2);
+  CNF_add1(cnf2, a);
+  #assert !cnf2.state[0].overflow && cnf2.state[0].num_lits == 2;
+  CNF_add2(cnf2, b, c);
+  #assert cnf2.state[0].overflow && cnf2.state[0].num_clauses == 2;
+
+  // Clause pool overflow while literal pool still has ample room.
+  clauses_only2: [2] CNF_Clause;
+  lits_wide: [16] s32;
+  cnf_cfull := CNF_init(clauses_only2[..], lits_wide[..], st[..], 4);
+  va := CNF_new_var(cnf_cfull);
+  CNF_add1(cnf_cfull, va);
+  #assert !cnf_cfull.state[0].overflow && cnf_cfull.state[0].num_clauses == 2;
+  CNF_add1(cnf_cfull, va);
+  #assert cnf_cfull.state[0].overflow && cnf_cfull.state[0].num_clauses == 2;
+
+  // Invalid literal (0 or out-of-range var) sets overflow immediately.
+  cnf3 := CNF_init(clauses2[..], lits2[..], st[..], 4);
+  CNF_add1(cnf3, 0);
+  #assert cnf3.state[0].overflow;
+  cnf4 := CNF_init(clauses2[..], lits2[..], st[..], 4);
+  CNF_add1(cnf4, 2);
+  #assert cnf4.state[0].overflow;
+  cnf5 := CNF_init(clauses2[..], lits2[..], st[..], 4);
+  CNF_add1(cnf5, -2);
+  #assert cnf5.state[0].overflow;
+}
+
+#test "CNF learned clauses preserve orig_clauses and guard capacities" {
+  clauses: [4] CNF_Clause;
+  lits: [5] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 4);
+  x := CNF_new_var(cnf);
+  y := CNF_new_var(cnf);
+  CNF_add1(cnf, x);
+  #assert cnf.state[0].orig_clauses == 2 && cnf.state[0].num_clauses == 2 && cnf.state[0].num_lits == 2;
+
+  empty: [1] s32;
+  #assert CNF_add_learned(cnf, empty[0..<0]) == -1;
+  bad_lit := [1] s32.[9];
+  #assert CNF_add_learned(cnf, bad_lit[..]) == -1;
+  bad_zero := [1] s32.[0];
+  #assert CNF_add_learned(cnf, bad_zero[..]) == -1;
+  too_many_lits := [4] s32.[x, y, -x, -y];
+  #assert CNF_add_learned(cnf, too_many_lits[..]) == -1;
+
+  lr := [2] s32.[-x, y];
+  cid := CNF_add_learned(cnf, lr[..]);
+  #assert cid == 2 && cnf.state[0].orig_clauses == 2 && cnf.state[0].num_clauses == 3 && cnf.state[0].num_lits == 4;
+  #assert cnf.clauses[2].offset == 2 && cnf.clauses[2].len == 2 && cnf.lits[2] == -x && cnf.lits[3] == y;
+
+  // Model check inspects orig_clauses only: x=1, y=-1 satisfies [1] and [x] even though learned [-x, y] is false.
+  assign := [4] s8.[0, 1, 1, -1];
+  #assert CNF_verify_model(cnf, assign[..]);
+
+  // Exact literal-pool fill (4 -> 5 of 5), plus clause-cap exhaustion when lits still have room.
+  lr1 := [1] s32.[y];
+  #assert CNF_add_learned(cnf, lr1[..]) == 3;
+  #assert cnf.clauses[3].offset == 4 && cnf.clauses[3].len == 1 && cnf.lits[4] == y;
+  lits_big: [16] s32;
+  for k: 0..<5 { lits_big[k] = lits[k]; }
+  cnf_cap := CNF_Formula.{clauses = clauses[..], lits = lits_big[..], state = st[..]};
+  #assert CNF_add_learned(cnf_cap, lr1[..]) == -1;
+
+  // Adding an original clause after learned clauses have diverged sets overflow.
+  clauses_more: [6] CNF_Clause;
+  lits_more: [8] s32;
+  cnf_div := CNF_init(clauses_more[..], lits_more[..], st[..], 4);
+  vx := CNF_new_var(cnf_div);
+  _ = CNF_add_learned(cnf_div, lr1[0..<0]);
+  lv := [1] s32.[vx];
+  #assert CNF_add_learned(cnf_div, lv[..]) == 1;
+  CNF_add1(cnf_div, vx);
+  #assert cnf_div.state[0].overflow;
+  #assert CNF_add_learned(cnf_div, lv[..]) == -1;
+}
+
+#test "CNF constant short-circuits avoid allocating fresh variables" {
+  clauses: [32] CNF_Clause;
+  lits: [96] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 16);
+  x := CNF_new_var(cnf);
+  y := CNF_new_var(cnf);
+  v0 := cnf.state[0].num_vars;
+
+  // AND / OR short-circuits
+  #assert CNF_and(cnf, CNF_FALSE, x) == CNF_FALSE;
+  #assert CNF_and(cnf, x, CNF_FALSE) == CNF_FALSE;
+  #assert CNF_and(cnf, x, -x) == CNF_FALSE;
+  #assert CNF_and(cnf, CNF_TRUE, x) == x;
+  #assert CNF_and(cnf, x, CNF_TRUE) == x;
+  #assert CNF_and(cnf, x, x) == x;
+  #assert CNF_or(cnf, CNF_TRUE, x) == CNF_TRUE;
+  #assert CNF_or(cnf, x, CNF_TRUE) == CNF_TRUE;
+  #assert CNF_or(cnf, x, -x) == CNF_TRUE;
+  #assert CNF_or(cnf, CNF_FALSE, x) == x;
+  #assert CNF_or(cnf, x, CNF_FALSE) == x;
+  #assert CNF_or(cnf, x, x) == x;
+
+  // XOR / IFF short-circuits
+  #assert CNF_xor(cnf, CNF_FALSE, x) == x;
+  #assert CNF_xor(cnf, CNF_TRUE, x) == -x;
+  #assert CNF_xor(cnf, x, CNF_FALSE) == x;
+  #assert CNF_xor(cnf, x, CNF_TRUE) == -x;
+  #assert CNF_xor(cnf, x, x) == CNF_FALSE;
+  #assert CNF_xor(cnf, x, -x) == CNF_TRUE;
+  #assert CNF_iff(cnf, CNF_TRUE, x) == x;
+  #assert CNF_iff(cnf, CNF_FALSE, x) == -x;
+  #assert CNF_iff(cnf, x, x) == CNF_TRUE;
+  #assert CNF_iff(cnf, x, -x) == CNF_FALSE;
+
+  // Purely constant / alias ITE short-circuits allocate 0 vars
+  #assert CNF_ite(cnf, CNF_TRUE, x, y) == x;
+  #assert CNF_ite(cnf, CNF_FALSE, x, y) == y;
+  #assert CNF_ite(cnf, x, y, y) == y;
+  #assert cnf.state[0].num_vars == v0;
+
+  // 2-input ITE specializations allocate exactly 1 var (3 or 4 clauses instead of general 4)
+  c1 := cnf.state[0].num_clauses;
+  _ = CNF_ite(cnf, x, CNF_TRUE, y);
+  #assert cnf.state[0].num_vars == v0 + 1 && cnf.state[0].num_clauses == c1 + 3;
+  _ = CNF_ite(cnf, x, CNF_FALSE, y);
+  #assert cnf.state[0].num_vars == v0 + 2 && cnf.state[0].num_clauses == c1 + 6;
+  _ = CNF_ite(cnf, x, y, CNF_TRUE);
+  #assert cnf.state[0].num_vars == v0 + 3 && cnf.state[0].num_clauses == c1 + 9;
+  _ = CNF_ite(cnf, x, y, CNF_FALSE);
+  #assert cnf.state[0].num_vars == v0 + 4 && cnf.state[0].num_clauses == c1 + 12;
+  _ = CNF_ite(cnf, x, y, -y);
+  #assert cnf.state[0].num_vars == v0 + 5 && cnf.state[0].num_clauses == c1 + 16;
+}
+
+#forall "Tseitin binary gates match exact truth tables on all assignments" gate: 0..<4, va: bool, vb: bool, vz: bool {
+  clauses: [16] CNF_Clause;
+  lits: [48] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 8);
+  a := CNF_new_var(cnf);
+  b := CNF_new_var(cnf);
+  z := ifx gate == 0 then CNF_and(cnf, a, b)
+    else ifx gate == 1 then CNF_or(cnf, a, b)
+    else ifx gate == 2 then CNF_xor(cnf, a, b)
+    else CNF_iff(cnf, a, b);
+  #assert CNF_var(z) == 4;
+  expected := ifx gate == 0 then (va && vb)
+    else ifx gate == 1 then (va || vb)
+    else ifx gate == 2 then (va != vb)
+    else (va == vb);
+  assign := [5] s8.[
+    0,
+    1,
+    ifx va then cast(s8) 1 else cast(s8) -1,
+    ifx vb then cast(s8) 1 else cast(s8) -1,
+    ifx vz then cast(s8) 1 else cast(s8) -1,
+  ];
+  // For OR and IFF, z == -4 (negated inner var 4), so assign[4] must flip to test output z == vz!
+  if z < 0 {
+    assign[4] = -assign[4];
+  }
+  #assert CNF_lit_true(assign[..], z) == vz;
+  #assert CNF_verify_model(cnf, assign[..]) == (vz == expected);
+}
+
+#forall "Tseitin ITE gate and specializations match exact truth tables" mode: 0..<6, vc: bool, vt: bool, ve: bool, vz: bool {
+  clauses: [16] CNF_Clause;
+  lits: [48] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 8);
+  c := CNF_new_var(cnf);
+  t := CNF_new_var(cnf);
+  e := CNF_new_var(cnf);
+  t_in := ifx mode == 1 then CNF_TRUE else ifx mode == 2 then CNF_FALSE else t;
+  e_in := ifx mode == 3 then CNF_TRUE else ifx mode == 4 then CNF_FALSE else ifx mode == 5 then -t else e;
+  z := CNF_ite(cnf, c, t_in, e_in);
+  t_val := ifx mode == 1 then true else ifx mode == 2 then false else vt;
+  e_val := ifx mode == 3 then true else ifx mode == 4 then false else ifx mode == 5 then !vt else ve;
+  expected := ifx vc then t_val else e_val;
+  assign := [6] s8.[
+    0,
+    1,
+    ifx vc then cast(s8) 1 else cast(s8) -1,
+    ifx vt then cast(s8) 1 else cast(s8) -1,
+    ifx ve then cast(s8) 1 else cast(s8) -1,
+    ifx vz then cast(s8) 1 else cast(s8) -1,
+  ];
+  if z < 0 {
+    assign[5] = -assign[5];
+  }
+  #assert CNF_verify_model(cnf, assign[..]) == (vz == expected);
+}
+
+#test "CNF_verify_model and CNF_lit_true reject malformed formulas and assignments" {
+  clauses: [4] CNF_Clause;
+  lits: [8] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 4);
+  x := CNF_new_var(cnf);
+  CNF_add2(cnf, -x, x); // tautology ignored
+  CNF_add1(cnf, x);
+
+  good := [3] s8.[0, 1, 1];
+  #assert CNF_verify_model(cnf, good[..]);
+  #assert !CNF_verify_model(cnf, good[0..<2]); // assign too short
+  #assert !CNF_lit_true(good[..], 0) && !CNF_lit_true(good[..], 3) && !CNF_lit_true(good[..], -3);
+  unassigned := [3] s8.[0, 1, 0];
+  #assert !CNF_verify_model(cnf, unassigned[..]);
+  false_true_lit := [3] s8.[0, -1, 1];
+  #assert !CNF_verify_model(cnf, false_true_lit[..]);
+
+  empty_st: [1] CNF_State;
+  bad_cnf := CNF_Formula.{clauses = clauses[..], lits = lits[..], state = empty_st[0..<0]};
+  #assert !CNF_verify_model(bad_cnf, good[..]);
+
+  st[0].orig_clauses = 0;
+  #assert !CNF_verify_model(cnf, good[..]);
+  st[0].orig_clauses = 5;
+  #assert !CNF_verify_model(cnf, good[..]);
+  st[0].orig_clauses = 2;
+
+  // Corrupted clause header or literal rejected cleanly
+  clauses[1] = CNF_Clause.{offset = -1, len = 1};
+  #assert !CNF_verify_model(cnf, good[..]);
+  clauses[1] = CNF_Clause.{offset = 7, len = 2};
+  #assert !CNF_verify_model(cnf, good[..]);
+  clauses[1] = CNF_Clause.{offset = 1, len = 1};
+  lits[1] = 99;
+  #assert !CNF_verify_model(cnf, good[..]);
+  lits[1] = x;
+  st[0].overflow = true;
+  #assert !CNF_verify_model(cnf, good[..]);
+}

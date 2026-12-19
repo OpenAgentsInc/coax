@@ -38,7 +38,15 @@ LzWriter :: struct {
   failed: bool;
 }
 
-lz_valid_match :: (src: [] const u8, pos: int, dist: int, length: int) -> bool #effects(reads, traps) {
+lz_valid_match :: (src: [] const u8, pos: int, dist: int, length: int) -> bool
+  #effects(reads, traps)
+  #prove
+  #ensures(!result || (
+    dist >= 1 && dist <= LZ_MAX_DIST && dist <= pos &&
+    length >= LZ_MIN_MATCH && length <= LZ_MAX_MATCH &&
+    length <= src.count - pos
+  ))
+{
   if dist < 1 || dist > LZ_MAX_DIST || dist > pos { return false; }
   if length < LZ_MIN_MATCH || length > LZ_MAX_MATCH || length > src.count - pos { return false; }
   for k: 0..<length {
@@ -47,7 +55,23 @@ lz_valid_match :: (src: [] const u8, pos: int, dist: int, length: int) -> bool #
   return true;
 }
 
-lz_emit_literal :: (w: [] LzWriter, src: [] const u8, out: [] u8) -> bool #effects(reads, writes, traps) {
+lz_emit_literal :: (w: [] LzWriter, src: [] const u8, out: [] u8) -> bool
+  #effects(reads, writes, traps)
+  #prove
+  #requires(w.count == 1)
+  #ensures(result || w[0].failed)
+  #ensures(!result || (
+    !w[0].failed &&
+    w[0].pos == old(w[0].pos) + 1 &&
+    w[0].pos <= src.count &&
+    w[0].written >= 2 &&
+    w[0].written <= out.count &&
+    w[0].lit_run >= 1 &&
+    w[0].lit_run <= LZ_MAX_LIT &&
+    w[0].lit_hdr >= 0 &&
+    w[0].lit_hdr < w[0].written
+  ))
+{
   if w[0].failed || w[0].pos < 0 || w[0].pos >= src.count || w[0].written < 0 {
     w[0].failed = true;
     return false;
@@ -78,7 +102,18 @@ lz_emit_literal :: (w: [] LzWriter, src: [] const u8, out: [] u8) -> bool #effec
   return true;
 }
 
-lz_emit_match :: (w: [] LzWriter, src: [] const u8, out: [] u8, dist: int, length: int) -> bool #effects(reads, writes, traps) {
+lz_emit_match :: (w: [] LzWriter, src: [] const u8, out: [] u8, dist: int, length: int) -> bool
+  #effects(reads, writes, traps)
+  #prove
+  #requires(w.count == 1)
+  #ensures(result || w[0].failed)
+  #ensures(!result || (
+    !w[0].failed &&
+    w[0].pos <= src.count &&
+    w[0].written >= 2 &&
+    w[0].written <= out.count
+  ))
+{
   if !lz_valid_match(src, w[0].pos, dist, length) {
     return lz_emit_literal(w, src, out);
   }

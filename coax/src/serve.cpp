@@ -1327,7 +1327,7 @@ bool send_head(int fd, uint32_t kind, uint64_t length, bool streams) {
   return n == (ssize_t)head.size();
 }
 bool serve_command(const std::string &cmd) {
-  for (const char *name : {"c", "check", "test", "lib", "header", "build", "deps", "layout", "checks-c"}) if (cmd == name) return true;
+  for (const char *name : {"c", "check", "prove", "test", "lib", "header", "build", "deps", "layout", "checks-c"}) if (cmd == name) return true;
   return false;
 }
 // Runs the command in this binary's resident. False when it must run here

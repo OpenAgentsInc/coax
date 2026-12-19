@@ -622,6 +622,8 @@ struct DeclHashTable {
     encode_expr(b, s->target);
     b.i32(s->decreases.count);
     for (int32_t i = 0; i < s->decreases.count; i++) encode_expr(b, s->decreases[i]);
+    b.i32(s->invariants.count);
+    for (int32_t i = 0; i < s->invariants.count; i++) encode_expr(b, s->invariants[i].expr);
     b.i32(s->body.count);
     for (int32_t i = 0; i < s->body.count; i++) encode_stmt(b, s->body[i]);
     encode_stmt(b, s->then_);
@@ -679,6 +681,7 @@ struct DeclHashTable {
     collect_ct_callees_expr(s->expr2, seen, deps);
     collect_ct_callees_expr(s->target, seen, deps);
     for (const Expr *d : s->decreases) collect_ct_callees_expr(d, seen, deps);
+    for (const ContractClause &inv : s->invariants) collect_ct_callees_expr(inv.expr, seen, deps);
     for (const Stmt *ch : s->body) collect_ct_callees_stmt(ch, seen, deps);
     collect_ct_callees_stmt(s->then_, seen, deps);
     collect_ct_callees_stmt(s->else_, seen, deps);
@@ -723,6 +726,7 @@ struct DeclHashTable {
     find_run_sites_expr(s->expr2, seen, deps);
     find_run_sites_expr(s->target, seen, deps);
     for (const Expr *d : s->decreases) find_run_sites_expr(d, seen, deps);
+    for (const ContractClause &inv : s->invariants) find_run_sites_expr(inv.expr, seen, deps);
     for (const Stmt *ch : s->body) find_run_sites_stmt(ch, seen, deps);
     find_run_sites_stmt(s->then_, seen, deps);
     find_run_sites_stmt(s->else_, seen, deps);
@@ -940,6 +944,7 @@ struct DeclHashTable {
     for (int32_t i = 0; i < p->syscall_names.count; i++) b.str(p->syscall_names[i].name);
     b.b(p->no_traps);
     b.b(p->total);
+    b.b(p->prove);
     b.i32(p->decreases.count);
     for (int32_t i = 0; i < p->decreases.count; i++) encode_expr(b, p->decreases[i]);
     visiting_iface.erase(p);
@@ -1084,6 +1089,7 @@ struct DeclHashTable {
         walk_e(s->expr2);
         walk_e(s->target);
         for (const Expr *d : s->decreases) walk_e(d);
+        for (const ContractClause &inv : s->invariants) walk_e(inv.expr);
         for (const Stmt *ch : s->body) walk_s(ch);
         walk_s(s->then_);
         walk_s(s->else_);
@@ -1683,7 +1689,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
     }
     const int32_t ou = source_unit_index(src, p->loc);
     const bool body_influences_caller = exec_ctx || p->inline_c || has_borrowed_type(p->ret) ||
-                                        unit0_checks_stack ||
+                                        unit0_checks_stack || file->has_prove ||
                                         (unit0_checks_effects && !p->effect_present && !p->pure_decl);
     if (ou > 0) {
       record_ext(ou, "proc", to_std(p->name), tbl->get_proc_key(p),
@@ -1743,6 +1749,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
     walk_e(s->expr2, exec_ctx);
     walk_e(s->target, exec_ctx);
     for (const Expr *d : s->decreases) walk_e(d, exec_ctx);
+    for (const ContractClause &inv : s->invariants) walk_e(inv.expr, exec_ctx);
     for (const Stmt *ch : s->body) walk_s(ch, exec_ctx);
     walk_s(s->then_, exec_ctx);
     walk_s(s->else_, exec_ctx);
@@ -2138,6 +2145,205 @@ static bool cutoff_try_library_reads(const Source *src, int32_t at, const EmitOp
   (void)src; (void)at; (void)opts; (void)compiler; (void)run; (void)dir;
   (void)sums; (void)closure; (void)exact_lib_key; (void)verdicts;
   return false;
+#endif
+}
+
+static std::string cutoff_prove_verdict_key(const File *file, const ProcDecl *root_p, const EmitOptions &opts) {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  if (check_cache_disabled() || !file || !root_p || !file->src) return "";
+  if (compiler_hash().empty()) compiler_hash_start();
+  const std::string comp = compiler_hash();
+  if (comp.empty()) return "";
+  auto tbl = cutoff_detail::ensure_decl_table(file);
+  if (!tbl) return "";
+
+  std::unordered_set<const void *> visited;
+  std::vector<std::string> closure;
+  std::function<void(Type)> walk_t;
+  std::function<void(const TypeExpr *)> walk_te;
+  std::function<void(const Expr *)> walk_e;
+  std::function<void(const Stmt *)> walk_s;
+  std::function<void(const ProcDecl *, bool)> walk_p;
+
+  walk_t = [&](Type t) {
+    if (!t || !visited.insert(t).second) return;
+    if (t->physical) walk_t(t->physical);
+    if (t->kind == TypeKind::array || t->kind == TypeKind::view || t->kind == TypeKind::optional) {
+      walk_t(t->elem);
+      return;
+    }
+    if (t->kind == TypeKind::result) {
+      walk_t(t->elem);
+      walk_t(t->sum_error);
+      return;
+    }
+    if (t->kind == TypeKind::struct_ && t->struct_decl) {
+      const StructDecl *sd = t->struct_decl;
+      if (visited.insert(sd).second) {
+        closure.push_back("S\t" + tbl->get_struct_key(sd) + "\t" + tbl->get_struct_iface(sd) + "\t" + tbl->get_struct_body(sd));
+        for (const Field &f : sd->fields) {
+          walk_t(f.type);
+          walk_e(f.init);
+        }
+        for (const ContractClause &inv : sd->invariants) walk_e(inv.expr);
+      }
+      return;
+    }
+    if (t->kind == TypeKind::enum_ && t->enum_decl) {
+      const EnumDecl *ed = t->enum_decl;
+      if (visited.insert(ed).second) {
+        closure.push_back("E\t" + tbl->get_enum_key(ed) + "\t" + tbl->get_enum_iface(ed));
+        for (const EnumMember &m : ed->members) walk_e(m.value);
+      }
+      return;
+    }
+    if (t->kind == TypeKind::union_ && t->union_decl) {
+      const UnionDecl *ud = t->union_decl;
+      if (visited.insert(ud).second) {
+        closure.push_back("U\t" + tbl->get_union_key(ud) + "\t" + tbl->get_union_iface(ud));
+        for (const UnionVariant &v : ud->variants) walk_t(v.type);
+      }
+      return;
+    }
+  };
+
+  walk_te = [&](const TypeExpr *te) {
+    for (; te; te = te->elem) {
+      if (te->length) walk_e(te->length);
+      for (const TypeArgument &a : te->args) {
+        if (a.type) walk_te(a.type);
+        if (a.length) walk_e(a.length);
+      }
+    }
+  };
+
+  walk_e = [&](const Expr *e) {
+    if (!e) return;
+    walk_t(e->type);
+    walk_t(e->propagate_type);
+    walk_te(e->type_expr);
+    if (e->proc) walk_p(e->proc, false);
+    if (e->mutation_proc) walk_p(e->mutation_proc, false);
+    if (e->constant) {
+      const ConstDecl *cd = e->constant;
+      if (visited.insert(cd).second) {
+        closure.push_back("C\t" + tbl->get_const_key(cd) + "\t" + tbl->get_const_iface(cd) + "\t" + tbl->get_const_body(cd));
+        walk_t(cd->type);
+        walk_e(cd->expr);
+      }
+    }
+    walk_e(e->lhs);
+    walk_e(e->rhs);
+    walk_e(e->third);
+    for (const Expr *a : e->args) walk_e(a);
+    for (const FieldInit &fi : e->fields) walk_e(fi.value);
+  };
+
+  walk_s = [&](const Stmt *s) {
+    if (!s) return;
+    walk_t(s->type);
+    walk_te(s->type_expr);
+    walk_e(s->expr);
+    walk_e(s->expr2);
+    walk_e(s->target);
+    for (const Expr *d : s->decreases) walk_e(d);
+    for (const ContractClause &inv : s->invariants) walk_e(inv.expr);
+    for (const Stmt *ch : s->body) walk_s(ch);
+    walk_s(s->then_);
+    walk_s(s->else_);
+    for (const SwitchCase *arm : s->cases) {
+      if (!arm) continue;
+      if (arm->binding) walk_t(arm->binding->type);
+      walk_e(arm->enum_pattern);
+      walk_s(arm->body);
+    }
+  };
+
+  walk_p = [&](const ProcDecl *p, bool is_root) {
+    if (!p) return;
+    // Include body for the root #prove procedure and for any pure/observer helper that may unfold in contracts/VCs!
+    const bool include_body = is_root || (!p->foreign && p->body && (p->pure_decl || p->inline_c || p->contracts.count == 0 || p->ret != &T_VOID));
+    const uintptr_t tag = reinterpret_cast<uintptr_t>(p) ^ (include_body ? 1u : 0u);
+    if (!visited.insert(reinterpret_cast<const void *>(tag)).second) return;
+    if (include_body) {
+      closure.push_back("PB\t" + tbl->get_proc_key(p) + "\t" + tbl->get_proc_iface(p) + "\t" + tbl->get_proc_body(p));
+    } else {
+      closure.push_back("PI\t" + tbl->get_proc_key(p) + "\t" + tbl->get_proc_iface(p));
+    }
+    walk_t(p->ret);
+    walk_te(p->ret_expr);
+    for (const Param &prm : p->params) {
+      walk_t(prm.type);
+      walk_te(prm.type_expr);
+    }
+    for (const ContractClause &c : p->contracts) walk_e(c.expr);
+    for (const Expr *d : p->decreases) walk_e(d);
+    if (include_body) walk_s(p->body);
+  };
+
+  walk_p(root_p, true);
+  std::sort(closure.begin(), closure.end());
+  closure.erase(std::unique(closure.begin(), closure.end()), closure.end());
+
+  cutoff_detail::CanonBuf b("coax.prove-verdict.key.v1");
+  b.str_view(comp);
+  b.u64(opts.prove_steps);
+  b.b(opts.wrapping);
+  b.str_view(tbl->get_proc_key(root_p));
+  b.u32((uint32_t)closure.size());
+  for (const std::string &entry : closure) b.str_view(entry);
+  const std::string digest = b.finish();
+  return digest.size() == 64 ? ("pv1-" + digest) : "";
+#else
+  (void)file; (void)root_p; (void)opts;
+  return "";
+#endif
+}
+
+static bool cutoff_lookup_prove_verdict(const std::string &key, uint32_t *obligations_out, uint64_t *steps_out) {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  if (check_cache_disabled() || key.empty()) return false;
+  const std::string dir = library_cache_dir();
+  if (dir.empty()) return false;
+  std::string body;
+  if (!cutoff_detail::read_signed_record(dir, key, "coax.prove-verdict.v1", &body)) return false;
+  bool status_ok = false;
+  uint32_t obls = 0;
+  uint64_t stps = 0;
+  size_t pos = 0;
+  while (pos < body.size()) {
+    size_t nl = body.find('\n', pos);
+    if (nl == std::string::npos) break;
+    std::string_view line(body.data() + pos, nl - pos);
+    pos = nl + 1;
+    size_t tab = line.find('\t');
+    if (tab == std::string_view::npos) continue;
+    std::string_view k = line.substr(0, tab);
+    std::string_view v = line.substr(tab + 1);
+    if (k == "status" && v == "PROVED") status_ok = true;
+    else if (k == "obligations") obls = (uint32_t)strtoull(std::string(v).c_str(), nullptr, 10);
+    else if (k == "steps") stps = (uint64_t)strtoull(std::string(v).c_str(), nullptr, 10);
+  }
+  if (!status_ok) return false;
+  if (obligations_out) *obligations_out = obls;
+  if (steps_out) *steps_out = stps;
+  return true;
+#else
+  (void)key; (void)obligations_out; (void)steps_out;
+  return false;
+#endif
+}
+
+static void cutoff_save_prove_verdict(const std::string &key, uint32_t obligations, uint64_t steps) {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  if (check_cache_disabled() || key.empty()) return;
+  const std::string dir = library_cache_dir();
+  if (dir.empty()) return;
+  std::string body = "status\tPROVED\nobligations\t" + std::to_string(obligations) +
+                     "\nsteps\t" + std::to_string(steps) + "\n";
+  cutoff_detail::write_signed_record(dir, key, "coax.prove-verdict.v1", body);
+#else
+  (void)key; (void)obligations; (void)steps;
 #endif
 }
 

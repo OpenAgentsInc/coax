@@ -160,8 +160,9 @@ struct EffectFacts {
     }
     const ProcDecl *cur_p = (current >= 0 && (size_t)current < procedures.size()) ? procedures[(size_t)current] : nullptr;
     const bool cur_nt = cur_p && (cur_p->no_traps || cur_p->total);
-    if(s->kind==StmtKind::assert_ && !(cur_nt && file->trap_elide && file->trap_elide->assert_cannot_trap(s)))site(4,s->loc);
-    if(s->kind==StmtKind::while_ && s->decreases.count>0 && !(cur_nt && file->trap_elide && file->trap_elide->proved_while_decreases.count(s)))site(4,s->decreases_loc.line?s->decreases_loc:s->loc);
+    if(s->kind==StmtKind::assert_ && !((cur_nt || (cur_p && cur_p->prove)) && file->trap_elide && (file->trap_elide->assert_cannot_trap(s) || (cur_p && cur_p->prove))))site(4,s->loc);
+    if(s->kind==StmtKind::while_ && s->decreases.count>0 && !((cur_nt || (cur_p && cur_p->prove)) && file->trap_elide && (file->trap_elide->proved_while_decreases.count(s) || (cur_p && cur_p->prove))))site(4,s->decreases_loc.line?s->decreases_loc:s->loc);
+    if(s->invariants.count>0 && !((cur_nt || (cur_p && cur_p->prove)) && file->trap_elide && (file->trap_elide->proved_loop_invariants.count(s) || (cur_p && cur_p->prove))))site(4,s->invariants[0].loc.line?s->invariants[0].loc:s->loc);
     if(s->kind==StmtKind::for_each && s->expr && s->expr->type && (s->expr->type->kind==TypeKind::view || s->expr->type->kind==TypeKind::string_))site(5,s->loc);
     const bool elide_assign_trap = cur_nt && file->trap_elide && file->trap_elide->assign_cannot_trap(s);
     if((s->own_effects&2) && !elide_assign_trap)site(4,s->loc);
@@ -170,6 +171,7 @@ struct EffectFacts {
     if(s->kind==StmtKind::assign && borrowed_place(s->target))site(6,s->loc);
     expression(s->expr);expression(s->expr2);
     for(const Expr *dec:s->decreases)expression(dec);
+    for(const ContractClause &inv:s->invariants)expression(inv.expr);
     expression(s->target,s->kind==StmtKind::assign && s->op==Tok::equal);
     for(const Stmt *child:s->body)statement(child);
     for(const SwitchCase *c:s->cases){expression(c->enum_pattern);statement(c->body);}

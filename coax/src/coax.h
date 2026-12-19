@@ -595,6 +595,12 @@ struct Expr {
 struct SwitchCase;
 enum class StmtKind : uint8_t { block, expr, var, assign, ret, if_, while_, for_range, for_each, break_, continue_, defer, assert_, switch_, transaction_, lease_ };
 
+struct ContractClause {
+  bool ensures = false;
+  Loc loc;
+  Expr *expr = nullptr;
+};
+
 struct Stmt {
   StmtKind kind;
   Loc loc;
@@ -615,6 +621,7 @@ struct Stmt {
   Slice<SwitchCase *> cases;
   Slice<Expr *> decreases;     // while ... #decreases(e1, ...)
   Loc decreases_loc;
+  Slice<ContractClause> invariants; // while/for ... #invariant(e1) #invariant(e2)
 };
 
 struct Param {
@@ -640,11 +647,6 @@ struct SwitchCase {
 };
 struct EffectName { Str name; Loc loc; };
 struct SyscallName { Str name; Loc loc; };
-struct ContractClause {
-  bool ensures = false;
-  Loc loc;
-  Expr *expr = nullptr;
-};
 struct RefOfSpec {
   Loc loc;
   Loc target_loc;
@@ -706,6 +708,8 @@ struct ProcDecl {
   Loc no_traps_loc;
   bool total = false;
   Loc total_loc;
+  bool prove = false;
+  Loc prove_loc;
   Slice<Expr *> decreases;
   Loc decreases_loc;
 };
@@ -833,6 +837,7 @@ struct TrapElidePlan {
   std::unordered_set<const Stmt *> elided_assigns;
   std::unordered_set<const Stmt *> proved_asserts;
   std::unordered_set<const Stmt *> proved_while_decreases;
+  std::unordered_set<const Stmt *> proved_loop_invariants;
   std::unordered_set<const Expr *> proved_call_decreases;
   std::unordered_set<const ProcDecl *> recursive_procs;
   std::unordered_map<const ProcDecl *, const ProcDecl *> scc_rep;
@@ -845,6 +850,7 @@ struct TrapElidePlan {
   bool codegen_elides_assign(const Stmt *s) const { return !codegen_disabled && s && elided_assigns.count(s) != 0; }
   bool codegen_elides_assert(const Stmt *s) const { return !codegen_disabled && s && proved_asserts.count(s) != 0; }
   bool codegen_elides_while_decreases(const Stmt *s) const { return !codegen_disabled && s && proved_while_decreases.count(s) != 0; }
+  bool codegen_elides_loop_invariants(const Stmt *s) const { return !codegen_disabled && s && proved_loop_invariants.count(s) != 0; }
   bool codegen_elides_call_decreases(const Expr *e) const { return !codegen_disabled && e && proved_call_decreases.count(e) != 0; }
 };
 
@@ -861,6 +867,7 @@ struct File {
   bool has_sandbox_strict = false;
   std::vector<uint8_t> unit_boundary;
   std::vector<uint8_t> unit_sandbox_strict;
+  bool has_prove = false;
   std::shared_ptr<struct TrapElidePlan> trap_elide;
   Str bpf_license;       // #bpf_license "..."; (defaults to "GPL" under --bpf)
   ~File();
@@ -922,6 +929,7 @@ struct EmitOptions {
   bool notes = false;     // --notes: emit optimization and lowering fallback notes on stderr
   int32_t split = 0;  // --split N: a --library unit's C as N translation units and a shared one (#12938)
   uint64_t split_unit = 512 << 10;  // --split-unit BYTES: one translation unit per this many bytes of procedures' C
+  uint64_t prove_steps = 500000;  // --prove-steps N: deterministic solver budget per #prove procedure
 };
 extern bool g_opt_notes;
 void emit_opt_note(const Source *src, Loc loc, const char *code, const char *pass,
@@ -935,6 +943,8 @@ bool contract_admit(File *file, const EmitOptions &opts);
 bool trap_elide_admit(File *file, const EmitOptions &opts);
 void trap_elide_refresh(File *file, const EmitOptions &opts);
 bool trap_elide_disabled();
+bool prove_admit(File *file, const EmitOptions &opts, const std::string &only_proc = "",
+                 bool verbose_report = false, bool json_report = false);
 bool ref_of_admit(File *file, const EmitOptions &opts);
 bool stack_admit(const File *file, const EmitOptions &opts);
 bool sandbox_admit(const File *file, const EmitOptions &opts);

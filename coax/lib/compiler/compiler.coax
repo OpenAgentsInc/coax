@@ -21,3 +21,4 @@
 #load "shader.coax";
 #load "wgsl.coax";
 #load "metal-shader.coax";
+#load "prover/vcg.coax";

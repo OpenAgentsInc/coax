@@ -176,7 +176,7 @@ CK_instance :: (c:CK_Context,id:int,proc:int)->int #effects(all) {
     a:=e.head;while a!=CK_NONE {ignored:=CK_value(c,a,CK_Hint.{});a=c.nodes[a].next;}return CK_NONE;}
   inst:=CK_new(c,CK_Tag.proc,t.loc);errors:=c.state[0].error_count;
   c.nodes[inst].effect_present=t.effect_present;c.nodes[inst].pure_decl=t.pure_decl;c.nodes[inst].effect_loc=t.effect_loc;c.nodes[inst].effect_head=CK_clone_list(c,t.effect_head);c.nodes[inst].refusal_only=t.refusal_only;
-  c.nodes[inst].no_traps=t.no_traps;c.nodes[inst].no_traps_loc=t.no_traps_loc;c.nodes[inst].total_decl=t.total_decl;c.nodes[inst].total_loc=t.total_loc;
+  c.nodes[inst].no_traps=t.no_traps;c.nodes[inst].no_traps_loc=t.no_traps_loc;c.nodes[inst].total_decl=t.total_decl;c.nodes[inst].total_loc=t.total_loc;c.nodes[inst].prove_decl=t.prove_decl;c.nodes[inst].prove_loc=t.prove_loc;
   c.nodes[inst].name=t.name;c.nodes[inst].scope=t.scope;c.nodes[inst].source_unit=t.source_unit;c.nodes[inst].collides=t.collides;c.nodes[inst].origin=proc;
   // Typed arguments bind first, so an untyped literal for a bare $T takes the
   // type they bound, or its default, as a generic struct literal's fields do.
@@ -539,7 +539,7 @@ CK_call_bound :: (c:CK_Context,id:int,proc:int)->int #effects(all) {
   for i:0..<16 {types[i]=CK_builtin(i);}
   types[16]=CK_Type.{kind=CK_Kind.param,name="$T",decl=2};
   nodes[1]=CK_Node.{kind=CK_Tag.file,head=2};
-  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="step",head=3,a=5,b=10,type=16,generic=true,no_traps=true,no_traps_loc=CK_Loc.{line=2,column=3},total_decl=true,total_loc=CK_Loc.{line=3,column=3},decreases_head=6,decreases_loc=CK_Loc.{line=4,column=3}};
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="step",head=3,a=5,b=10,type=16,generic=true,no_traps=true,no_traps_loc=CK_Loc.{line=2,column=3},total_decl=true,total_loc=CK_Loc.{line=3,column=3},prove_decl=true,prove_loc=CK_Loc.{line=6,column=3},decreases_head=6,decreases_loc=CK_Loc.{line=4,column=3}};
   nodes[3]=CK_Node.{kind=CK_Tag.param,name="x",a=4,type=16};
   nodes[4]=CK_Node.{kind=CK_Tag.type_param,name="T"};
   nodes[5]=CK_Node.{kind=CK_Tag.type_param,name="T"};
@@ -558,6 +558,7 @@ CK_call_bound :: (c:CK_Context,id:int,proc:int)->int #effects(all) {
   #assert CK_instance(c,call_id,2)==11 && state[0].error_count==0;
   inst:=nodes[call_id].proc;
   #assert nodes[inst].no_traps && nodes[inst].no_traps_loc.line==2 && nodes[inst].total_decl && nodes[inst].total_loc.line==3;
+  #assert nodes[inst].prove_decl && nodes[inst].prove_loc.line==6;
   CK_expand(c,inst);
   dec:=nodes[inst].decreases_head;w:=nodes[nodes[inst].b].head;wdec:=nodes[w].decreases_head;
   #assert state[0].error_count==0 && dec!=0 && dec!=6 && nodes[inst].decreases_loc.line==4 && nodes[dec].type==11 && wdec!=0 && wdec!=14 && nodes[wdec].type==11;

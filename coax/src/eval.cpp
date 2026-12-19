@@ -844,6 +844,7 @@ struct Evaluator {
     lend_scan(s->expr2, p, bits);
     lend_scan(s->target, p, bits);
     for (const Expr *dec : s->decreases) lend_scan(dec, p, bits);
+    for (const ContractClause &inv : s->invariants) lend_scan(inv.expr, p, bits);
     for (const Stmt *child : s->body) lend_scan(child, p, bits);
     lend_scan(s->then_, p, bits);
     lend_scan(s->else_, p, bits);
@@ -1391,6 +1392,7 @@ struct Evaluator {
         resolve_slots_expr(s->expr2, env, in_defer);
         const size_t mark = env.size();
         env.push_back(s->name);
+        for (const ContractClause &inv : s->invariants) resolve_slots_expr(inv.expr, env, in_defer);
         resolve_slots_stmt(s->then_, env, in_defer);
         env.resize(mark);
         break;
@@ -1400,6 +1402,7 @@ struct Evaluator {
         const size_t mark = env.size();
         env.push_back(s->name);
         if (s->name2.count) env.push_back(s->name2);
+        for (const ContractClause &inv : s->invariants) resolve_slots_expr(inv.expr, env, in_defer);
         resolve_slots_stmt(s->then_, env, in_defer);
         env.resize(mark);
         break;
@@ -1431,6 +1434,7 @@ struct Evaluator {
         resolve_slots_expr(s->expr, env, in_defer);
         resolve_slots_expr(s->expr2, env, in_defer);
         for (Expr *dec : s->decreases) resolve_slots_expr(dec, env, in_defer);
+        for (const ContractClause &inv : s->invariants) resolve_slots_expr(inv.expr, env, in_defer);
         resolve_slots_stmt(s->then_, env, in_defer);
         resolve_slots_stmt(s->else_, env, in_defer);
         break;
@@ -2147,7 +2151,7 @@ struct Evaluator {
         int r = scalar_eval(e->lhs, frame, allow_calls, a, ret);
         if (r != SC_OK) return r;
         if (failed) return SC_STOP;
-        if (e->op == Tok::bang) { out = {&T_BOOL, (uint64_t)!a.bits, 0}; return SC_OK; }
+        if (e->op == Tok::bang && !e->trunc) { out = {&T_BOOL, (uint64_t)!a.bits, 0}; return SC_OK; }
         if (is_float(a.type)) { out = {a.type, 0, a.type == &T_F32 ? (double)(float)-a.f : -a.f}; return SC_OK; }
         uint64_t bits;
         if (!int_bits(Tok::minus, a.type, 0, a.bits, nullptr, e->loc, &bits)) return SC_STOP;
@@ -2736,7 +2740,17 @@ struct Evaluator {
       case ExprKind::unary: {
         CT_EVAL(a,e->lhs);
         if (failed) return {};
-        if (e->op == Tok::bang) return scalar(&T_BOOL, !a.bits);
+        if (e->op == Tok::bang) {
+          if (e->trunc) {
+            if (!valid_sum(a, e->loc)) return {};
+            if (a.sum_tag != 1) {
+              err(e->loc, "E0406", "null optional unwrap");
+              return {};
+            }
+            return a.agg ? clone((*a.agg)[0]) : Value{};
+          }
+          return scalar(&T_BOOL, !a.bits);
+        }
         if (is_float(a.type)) return floating(a.type, -a.f);
         return int_op(Tok::minus, a.type, 0, a.bits, nullptr, e->loc);
       }
@@ -3120,9 +3134,22 @@ struct Evaluator {
         err(s->loc,"E0401","invalid checked switch tag");return Flow::normal;
       }
       case StmtKind::while_: {
+        auto check_invs = [&]() -> bool {
+          for (int32_t ci = 0; ci < s->invariants.count && !failed; ++ci) {
+            const ContractClause &inv = s->invariants[ci];
+            Value iv = expr(inv.expr, frame, true);
+            if (failed) return false;
+            if (!iv.bits) {
+              err(inv.loc.line ? inv.loc : s->loc, "E0406", "loop invariant violated");
+              return false;
+            }
+          }
+          return !failed;
+        };
         bool has_prev_dec = false;
         std::vector<__int128> prev_dec;
         while (!failed) {
+          if (s->invariants.count > 0 && !check_invs()) break;
           CT_STMT_SCALAR(c,s->expr);
           if (failed || !c.bits) break;
           if (s->decreases.count > 0) {
@@ -3164,6 +3191,22 @@ struct Evaluator {
         frame.locals[mark].value.type = t;
         frame.locals[mark].value.bits = lo.bits;
         frame.locals[mark].initialized = true;
+        auto check_invs = [&]() -> bool {
+          for (int32_t ci = 0; ci < s->invariants.count && !failed; ++ci) {
+            const ContractClause &inv = s->invariants[ci];
+            Value iv = expr(inv.expr, frame, true);
+            if (failed) return false;
+            if (!iv.bits) {
+              err(inv.loc.line ? inv.loc : s->loc, "E0406", "loop invariant violated");
+              return false;
+            }
+          }
+          return !failed;
+        };
+        if (s->invariants.count > 0 && !check_invs()) {
+          frame.locals.resize(mark);
+          return Flow::normal;
+        }
         if (__builtin_expect(t == &T_S64, 1)) {
           const int64_t hi_v = (int64_t)hi.bits;
           for (int64_t i = (int64_t)lo.bits; i < hi_v && !failed; i++) {
@@ -3171,6 +3214,10 @@ struct Evaluator {
             Flow f = stmt(s->then_, frame, returned);
             if (f == Flow::ret) { frame.locals.resize(mark); return f; }
             if (f == Flow::brk) break;
+            if (s->invariants.count > 0 && !failed) {
+              frame.locals[mark].value.bits = (uint64_t)(i + 1);
+              if (!check_invs()) break;
+            }
           }
         } else {
           for (__int128 i = as_int128(t, lo.bits); i < as_int128(t, hi.bits) && !failed; i++) {
@@ -3178,6 +3225,10 @@ struct Evaluator {
             Flow f = stmt(s->then_, frame, returned);
             if (f == Flow::ret) { frame.locals.resize(mark); return f; }
             if (f == Flow::brk) break;
+            if (s->invariants.count > 0 && !failed) {
+              frame.locals[mark].value.bits = canon_bits(t, (uint64_t)(i + 1));
+              if (!check_invs()) break;
+            }
           }
         }
         frame.locals.resize(mark);
@@ -3206,13 +3257,49 @@ struct Evaluator {
         size_t mark = frame.locals.size();
         frame.locals.push_back({s->name, {}, true});
         if (s->name2.count) frame.locals.push_back({s->name2, {}, true});
+        auto expr_mentions = [&](const Expr *root, Str nm) -> bool {
+          bool hit = false;
+          std::function<void(const Expr *)> walk = [&](const Expr *x) {
+            if (!x || hit) return;
+            if (x->kind == ExprKind::ident && !x->constant && str_eq(x->text, nm)) { hit = true; return; }
+            walk(x->lhs); walk(x->rhs); walk(x->third);
+            for (const Expr *a : x->args) walk(a);
+            for (const FieldInit &fi : x->fields) walk(fi.value);
+          };
+          walk(root);
+          return hit;
+        };
+        bool inv_uses_elem = false;
+        for (const ContractClause &inv : s->invariants)
+          if (expr_mentions(inv.expr, s->name)) inv_uses_elem = true;
+        auto check_invs = [&]() -> bool {
+          for (int32_t ci = 0; ci < s->invariants.count && !failed; ++ci) {
+            const ContractClause &inv = s->invariants[ci];
+            Value iv = expr(inv.expr, frame, true);
+            if (failed) return false;
+            if (!iv.bits) {
+              err(inv.loc.line ? inv.loc : s->loc, "E0406", "loop invariant violated");
+              return false;
+            }
+          }
+          return !failed;
+        };
+        if (s->invariants.count > 0 && !inv_uses_elem) {
+          if (s->name2.count) frame.locals[mark + 1].value = scalar(T_INT, 0);
+          if (!check_invs()) { frame.locals.resize(mark); return Flow::normal; }
+        }
         for (int64_t i = 0; i < count && !failed; i++) {
           frame.locals[mark].value = ct == &T_STRING ? scalar(&T_U8, text_byte(collection, i))
                                                      : clone((*storage)[(size_t)(offset + i)], true);
           if (s->name2.count) frame.locals[mark + 1].value = scalar(T_INT, (uint64_t)i);
+          if (s->invariants.count > 0 && inv_uses_elem && !check_invs()) break;
           Flow f = stmt(s->then_, frame, returned);
           if (f == Flow::ret) { frame.locals.resize(mark); return f; }
           if (f == Flow::brk) break;
+          if (s->invariants.count > 0 && !failed) {
+            if (!inv_uses_elem && s->name2.count) frame.locals[mark + 1].value = scalar(T_INT, (uint64_t)(i + 1));
+            if (!check_invs()) break;
+          }
         }
         frame.locals.resize(mark);
         return Flow::normal;
@@ -3252,6 +3339,8 @@ struct Evaluator {
     fold(s->expr);
     fold(s->expr2);
     fold(s->target);
+    for (Expr *dec : s->decreases) fold(dec);
+    for (ContractClause &inv : s->invariants) fold(inv.expr);
     for (Stmt *child : s->body) fold_stmt(child);
     fold_stmt(s->then_);
     fold_stmt(s->else_);
@@ -3356,6 +3445,7 @@ struct Evaluator {
       walk_t(s->type);
       walk_e(s->expr); walk_e(s->expr2); walk_e(s->target);
       for (const Expr *dec : s->decreases) walk_e(dec);
+      for (const ContractClause &inv : s->invariants) walk_e(inv.expr);
       for (const Stmt *ch : s->body) walk_s(ch);
       walk_s(s->then_); walk_s(s->else_);
       for (const SwitchCase *arm : s->cases) { walk_e(arm->enum_pattern); walk_s(arm->body); }

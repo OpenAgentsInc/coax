@@ -15,9 +15,17 @@ makes the limits explicit so you can combine the evidence correctly.
 | May this operation be performed? | Actual authentication, grants, signatures and domain admission | Not answered by a passing codec or a test score |
 
 A `#forall` enumerates its finite domain. It is not a symbolic theorem
-prover. A 100% mutation score refers to the generated mutants, not every
-program an agent could write. Execution coverage means a procedure was
-reached, not that all of its outcomes were checked.
+prover. When a procedure stays inside Coax's decidable bitvector, Presburger
+linear-integer, congruence-closure, and read-over-write slice fragment,
+annotating it with `#prove` (and inductive loop `#invariant(...)` clauses on
+`while` and `for` loops) upgrades the same `#requires`, `#ensures`, `old(...)`,
+`#no_traps`, `#decreases`, and `struct #invariant` contracts to unbounded
+symbolic verification (`coax prove`, E0934–E0937) across all 8/16/32/64-bit
+inputs, emitting a concrete `#test` counterexample whenever an obligation is
+falsified and refusing honestly with E0937 outside that fragment rather than
+silently downgrading to `#forall`. A 100% mutation score refers to the
+generated mutants, not every program an agent could write. Execution coverage
+means a procedure was reached, not that all of its outcomes were checked.
 
 `#authority` requires executed check coverage and runs checks when the
 file compiles. It does not automatically run mutation testing on every

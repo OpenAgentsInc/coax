@@ -1,0 +1,799 @@
+// 2-watched-literal CDCL SAT solver with 1-UIP learning, backjumping, activity scores, and phase saving.
+#load "cnf.coax";
+#authority;
+
+CDCL_UNSAT  :: cast(u32) 0;
+CDCL_SAT    :: cast(u32) 1;
+CDCL_BUDGET :: cast(u32) 2;
+
+CDCL_DECISION :: -1;
+
+CDCL_State :: struct {
+  trail_len: int;
+  qhead: int;
+  dl: int;
+  steps_used: u64;
+  budget_hit: bool;
+}
+
+CDCL_Workspace :: struct {
+  assign: [] s8;
+  phase: [] s8;
+  seen: [] bool;
+  level: [] int;
+  reason: [] int;
+  trail: [] s32;
+  trail_lim: [] int;
+  activity: [] u32;
+  watch_head: [] int;
+  watch_next: [] int;
+  learnt_buf: [] s32;
+  state: [] CDCL_State;
+}
+
+CDCL_Result :: struct {
+  status: u32;
+  steps_used: u64;
+}
+
+CDCL_lit_idx :: (lit: s32) -> int #effects(computes, traps) {
+  v := CNF_var(lit);
+  return (v - 1) * 2 + (ifx lit < 0 then 1 else 0); // mutant: equivalent (valid literals are nonzero, so lit < 0 and lit <= 0 agree)
+}
+
+CDCL_val :: (assign: [] const s8, lit: s32) -> s8 #effects(reads, traps) {
+  raw := assign[CNF_var(lit)];
+  return ifx lit > 0 then raw else -raw; // mutant: equivalent (valid literals are nonzero, so lit > 0 and lit >= 0 agree)
+}
+
+CDCL_push_watch :: (ws: CDCL_Workspace, lit: s32, node: int) #effects(reads, writes, traps) {
+  idx := CDCL_lit_idx(lit);
+  ws.watch_next[node] = ws.watch_head[idx];
+  ws.watch_head[idx] = node;
+}
+
+CDCL_enqueue :: (ws: CDCL_Workspace, lit: s32, reason_cid: int) #effects(reads, writes, traps) {
+  v := CNF_var(lit);
+  ws.assign[v] = ifx lit > 0 then cast(s8) 1 else cast(s8) -1; // mutant: equivalent (valid literals are nonzero, so lit > 0 and lit >= 0 agree)
+  ws.level[v] = ws.state[0].dl;
+  ws.reason[v] = reason_cid;
+  ws.trail[ws.state[0].trail_len] = lit;
+  ws.state[0].trail_len += 1;
+}
+
+CDCL_backtrack :: (ws: CDCL_Workspace, target_dl: int) #effects(reads, writes, traps) {
+  limit := ws.trail_lim[target_dl];
+  while ws.state[0].trail_len > limit {
+    ws.state[0].trail_len -= 1;
+    lit := ws.trail[ws.state[0].trail_len];
+    v := CNF_var(lit);
+    ws.phase[v] = ws.assign[v];
+    ws.assign[v] = 0;
+  }
+  ws.state[0].qhead = limit;
+  ws.state[0].dl = target_dl;
+}
+
+CDCL_tick :: (ws: CDCL_Workspace, max_steps: u64) -> bool #effects(reads, writes, traps) {
+  if ws.state[0].steps_used >= max_steps {
+    ws.state[0].budget_hit = true;
+    return false;
+  }
+  ws.state[0].steps_used += 1;
+  return true;
+}
+
+CDCL_propagate :: (cnf: CNF_Formula, ws: CDCL_Workspace, max_steps: u64) -> int #effects(reads, writes, traps) {
+  while ws.state[0].qhead < ws.state[0].trail_len {
+    if !CDCL_tick(ws, max_steps) {
+      return -1;
+    }
+    p := ws.trail[ws.state[0].qhead];
+    ws.state[0].qhead += 1;
+    false_lit := -p;
+    idx := CDCL_lit_idx(false_lit);
+    prev := -1;
+    curr := ws.watch_head[idx];
+    while curr != -1 {
+      if !CDCL_tick(ws, max_steps) {
+        return -1;
+      }
+      next_node := ws.watch_next[curr];
+      cid := curr >> 1;
+      side := curr & 1;
+      off := cnf.clauses[cid].offset;
+      clen := cnf.clauses[cid].len;
+      other := cnf.lits[off + (1 - side)];
+      if CDCL_val(ws.assign, other) == 1 {
+        prev = curr;
+        curr = next_node;
+        continue;
+      }
+      moved := false;
+      for k: 2..<clen {
+        cand := cnf.lits[off + k];
+        if CDCL_val(ws.assign, cand) != -1 {
+          cnf.lits[off + k] = cnf.lits[off + side];
+          cnf.lits[off + side] = cand;
+          if prev == -1 {
+            ws.watch_head[idx] = next_node;
+          } else {
+            ws.watch_next[prev] = next_node;
+          }
+          CDCL_push_watch(ws, cand, curr);
+          moved = true;
+          break;
+        }
+      }
+      if !moved {
+        if CDCL_val(ws.assign, other) == -1 {
+          return cid;
+        }
+        CDCL_enqueue(ws, other, cid);
+        prev = curr;
+      }
+      curr = next_node;
+    }
+  }
+  return -1;
+}
+
+CDCL_analyze_conflict :: (cnf: CNF_Formula, ws: CDCL_Workspace, conflict_cid: int) -> int #effects(reads, writes, traps) {
+  dl := ws.state[0].dl;
+  learnt_len := 1;
+  path_c := 0;
+  p := cast(s32) 0;
+  cid := conflict_cid;
+  ti := ws.state[0].trail_len - 1;
+  bt_level := 0;
+  max_idx: int;
+
+  while true {
+    off := cnf.clauses[cid].offset;
+    clen := cnf.clauses[cid].len;
+    for k: 0..<clen {
+      q := cnf.lits[off + k];
+      if q == p {
+        continue;
+      }
+      qv := CNF_var(q);
+      if !ws.seen[qv] && ws.level[qv] > 0 {
+        ws.seen[qv] = true;
+        ws.activity[qv] = add_sat(ws.activity[qv], cast(u32) 1);
+        if ws.level[qv] == dl {
+          path_c += 1;
+        } else {
+          idx_put := learnt_len;
+          ws.learnt_buf[idx_put] = q;
+          learnt_len += 1;
+          if ws.level[qv] > bt_level { // mutant: equivalent (at equal level, any literal at bt_level is a valid second watch)
+            bt_level = ws.level[qv];
+            max_idx = idx_put;
+          }
+        }
+      }
+    }
+    while !ws.seen[CNF_var(ws.trail[ti])] {
+      ti -= 1;
+    }
+    p = ws.trail[ti];
+    pv := CNF_var(p);
+    ws.seen[pv] = false;
+    path_c -= 1;
+    if path_c == 0 {
+      break;
+    }
+    cid = ws.reason[pv];
+  }
+
+  ws.learnt_buf[0] = -p;
+  for k: 1..<learnt_len {
+    ws.seen[CNF_var(ws.learnt_buf[k])] = false;
+  }
+  if learnt_len >= 2 && max_idx != 1 { // mutant: equivalent (when max_idx == 1, swapping index 1 with itself is a no-op; when learnt_len == 1, max_idx is 1)
+    tmp := ws.learnt_buf[1];
+    ws.learnt_buf[1] = ws.learnt_buf[max_idx];
+    ws.learnt_buf[max_idx] = tmp;
+  }
+  CDCL_backtrack(ws, bt_level);
+  return learnt_len;
+}
+
+CDCL_pick_branch_lit :: (ws: CDCL_Workspace, nvars: int) -> s32 #effects(reads, traps) {
+  best_v := 0;
+  best_act: u32;
+  for v: 1..<nvars + 1 {
+    if ws.assign[v] == 0 {
+      if best_v == 0 || ws.activity[v] > best_act {
+        best_v = v;
+        best_act = ws.activity[v];
+      }
+    }
+  }
+  if best_v == 0 {
+    return 0;
+  }
+  return ifx ws.phase[best_v] > 0 then cast(s32) best_v else -cast(s32) best_v; // mutant: equivalent (phase[v] is 1 or -1, so > 0 and >= 0 agree)
+}
+
+CDCL_finish_sat :: (cnf: CNF_Formula, assign: [] const s8, steps: u64) -> CDCL_Result #effects(reads, traps) {
+  if !CNF_verify_model(cnf, assign) {
+    return CDCL_Result.{status = CDCL_BUDGET, steps_used = steps};
+  }
+  return CDCL_Result.{status = CDCL_SAT, steps_used = steps};
+}
+
+CDCL_ws_valid :: (cnf: CNF_Formula, ws: CDCL_Workspace) -> bool #effects(reads, traps) {
+  if cnf.state.count < 1 || cnf.state[0].overflow || ws.state.count < 1 {
+    return false;
+  }
+  nv := cnf.state[0].num_vars;
+  mc := cnf.clauses.count;
+  if nv < 1 || ws.assign.count <= nv || ws.phase.count <= nv || ws.seen.count <= nv {
+    return false;
+  }
+  if ws.level.count <= nv || ws.reason.count <= nv || ws.activity.count <= nv || ws.trail_lim.count <= nv {
+    return false;
+  }
+  if ws.trail.count < nv || ws.learnt_buf.count < nv || ws.watch_head.count < nv * 2 || ws.watch_next.count < mc * 2 {
+    return false;
+  }
+  return true;
+}
+
+CDCL_solve :: (cnf: CNF_Formula, ws: CDCL_Workspace, max_steps: u64) -> CDCL_Result #effects(reads, writes, traps) {
+  if !CDCL_ws_valid(cnf, ws) {
+    return CDCL_Result.{status = CDCL_BUDGET, steps_used = 0};
+  }
+  nv := cnf.state[0].num_vars;
+  orig := cnf.state[0].orig_clauses;
+  ws.state[0] = CDCL_State.{};
+  for v: 1..<nv + 1 {
+    ws.assign[v] = 0;
+    ws.phase[v] = -1;
+    ws.seen[v] = false;
+    ws.activity[v] = 0;
+  }
+  for w: 0..<nv * 2 {
+    ws.watch_head[w] = -1;
+  }
+  for c: 0..<orig {
+    clen := cnf.clauses[c].len;
+    off := cnf.clauses[c].offset;
+    if clen == 0 {
+      return CDCL_Result.{status = CDCL_UNSAT, steps_used = 0};
+    }
+    if clen == 1 {
+      u := cnf.lits[off];
+      cur := CDCL_val(ws.assign, u);
+      if cur == -1 {
+        return CDCL_Result.{status = CDCL_UNSAT, steps_used = 0};
+      }
+      if cur == 0 {
+        CDCL_enqueue(ws, u, c);
+      }
+    } else {
+      CDCL_push_watch(ws, cnf.lits[off], c * 2);
+      CDCL_push_watch(ws, cnf.lits[off + 1], c * 2 + 1);
+    }
+  }
+
+  while !ws.state[0].budget_hit {
+    conflict := CDCL_propagate(cnf, ws, max_steps);
+    if ws.state[0].budget_hit {
+      break;
+    }
+    if conflict != -1 {
+      if ws.state[0].dl == 0 {
+        return CDCL_Result.{status = CDCL_UNSAT, steps_used = ws.state[0].steps_used};
+      }
+      learnt_len := CDCL_analyze_conflict(cnf, ws, conflict);
+      asserting_lit := ws.learnt_buf[0];
+      new_cid := CNF_add_learned(cnf, ws.learnt_buf[0..<learnt_len]);
+      if new_cid < 0 { // mutant: equivalent (CNF_init occupies clause 0, so new_cid is -1 or >= 1)
+        break;
+      }
+      if learnt_len >= 2 {
+        CDCL_push_watch(ws, ws.learnt_buf[0], new_cid * 2);
+        CDCL_push_watch(ws, ws.learnt_buf[1], new_cid * 2 + 1);
+      }
+      CDCL_enqueue(ws, asserting_lit, new_cid);
+    } else {
+      branch := CDCL_pick_branch_lit(ws, nv);
+      if branch == 0 {
+        return CDCL_finish_sat(cnf, ws.assign, ws.state[0].steps_used);
+      }
+      dl := ws.state[0].dl;
+      ws.trail_lim[dl] = ws.state[0].trail_len;
+      ws.state[0].dl = dl + 1;
+      CDCL_enqueue(ws, branch, CDCL_DECISION);
+    }
+  }
+  return CDCL_Result.{status = CDCL_BUDGET, steps_used = ws.state[0].steps_used};
+}
+
+#test "CDCL workspace validation, dirty-buffer reset, and finish_sat guard every boundary" {
+  clauses: [8] CNF_Clause;
+  lits: [16] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 4);
+  x := CNF_new_var(cnf);
+  y := CNF_new_var(cnf); // nv == 3 (so nv * 2 == 6 != nv + 2 == 5!)
+  CNF_add2(cnf, -CNF_TRUE, x); // exercises watch on +1/-1 (watch_head[0..1]) and watch_head[5] via -y below
+  CNF_add2(cnf, -y, x);
+
+  assign := [4] s8.[9, 9, 9, 9];
+  phase := [4] s8.[1, 1, 1, 1];
+  seen := [4] bool.[true, true, true, true];
+  level := [4] int.[7, 7, 7, 7];
+  reason := [4] int.[7, 7, 7, 7];
+  trail: [3] s32;
+  trail_lim: [4] int;
+  activity := [4] u32.[9, 9, 9, 9];
+  watch_head := [6] int.[9, 9, 9, 9, 9, 9];
+  watch_next: [16] int;
+  learnt_buf: [3] s32;
+  cst: [1] CDCL_State;
+
+  ws := CDCL_Workspace.{
+    assign = assign[..],
+    phase = phase[..],
+    seen = seen[..],
+    level = level[..],
+    reason = reason[..],
+    trail = trail[..],
+    trail_lim = trail_lim[..],
+    activity = activity[..],
+    watch_head = watch_head[..],
+    watch_next = watch_next[..],
+    learnt_buf = learnt_buf[..],
+    state = cst[..],
+  };
+  #assert CDCL_ws_valid(cnf, ws);
+
+  bad := ws;
+  bad.assign = assign[0..<3]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.phase = phase[0..<3]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.seen = seen[0..<3]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.level = level[0..<3]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.reason = reason[0..<3]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.activity = activity[0..<3]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.trail_lim = trail_lim[0..<3]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.trail = trail[0..<2]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.learnt_buf = learnt_buf[0..<2]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.watch_head = watch_head[0..<5]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.watch_next = watch_next[0..<15]; #assert !CDCL_ws_valid(cnf, bad);
+  bad = ws; bad.state = cst[0..<0]; #assert !CDCL_ws_valid(cnf, bad);
+  r_inv := CDCL_solve(cnf, bad, 100);
+  #assert r_inv.status == CDCL_BUDGET && r_inv.steps_used == 0;
+
+  // Solving on dirty workspace resets phase to -1 (so unconstrained y decides -1!), seen to false, level/activity to 0, reason to CDCL_DECISION.
+  r_dirty := CDCL_solve(cnf, ws, 100);
+  #assert r_dirty.status == CDCL_SAT;
+  #assert watch_head[0] == -1;
+  #assert assign[1] == 1 && level[1] == 0 && reason[1] == 0 && !seen[1] && activity[1] == 0 && phase[1] == -1;
+  #assert assign[CNF_var(x)] == 1 && level[CNF_var(x)] == 0;
+  #assert assign[CNF_var(y)] == -1 && level[CNF_var(y)] == 1 && reason[CNF_var(y)] == CDCL_DECISION && !seen[CNF_var(y)] && activity[CNF_var(y)] == 0;
+
+  empty_st: [1] CNF_State;
+  #assert !CDCL_ws_valid(CNF_Formula.{clauses = clauses[..], lits = lits[..], state = empty_st[0..<0]}, ws);
+  st[0].num_vars = 0;
+  #assert !CDCL_ws_valid(cnf, ws);
+  st[0].num_vars = 3;
+  st[0].overflow = true;
+  #assert !CDCL_ws_valid(cnf, ws);
+  st[0].overflow = false;
+
+  // CDCL_finish_sat rejects corrupted assignments and accepts valid ones.
+  bad_assign := [4] s8.[0, 1, -1, -1];
+  f_bad := CDCL_finish_sat(cnf, bad_assign[..], 9);
+  #assert f_bad.status == CDCL_BUDGET && f_bad.steps_used == 9;
+  good_assign := [4] s8.[0, 1, 1, -1];
+  f_ok := CDCL_finish_sat(cnf, good_assign[..], 9);
+  #assert f_ok.status == CDCL_SAT && f_ok.steps_used == 9;
+}
+
+#test "CDCL_pick_branch_lit, CDCL_propagate watch list links, and CDCL_analyze_conflict invariants" {
+  clauses: [16] CNF_Clause;
+  lits: [64] s32;
+  st: [1] CNF_State;
+  assign: [10] s8;
+  phase: [10] s8;
+  seen: [10] bool;
+  level: [10] int;
+  reason: [10] int;
+  trail: [10] s32;
+  trail_lim: [10] int;
+  activity: [10] u32;
+  watch_head: [20] int;
+  watch_next: [32] int;
+  learnt_buf: [10] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = assign[..], phase = phase[..], seen = seen[..], level = level[..],
+    reason = reason[..], trail = trail[..], trail_lim = trail_lim[..], activity = activity[..],
+    watch_head = watch_head[..], watch_next = watch_next[..], learnt_buf = learnt_buf[..], state = cst[..],
+  };
+
+  // 1. Direct CDCL_pick_branch_lit test: variable 1 unassigned vs highest activity vs ties vs all assigned
+  for v: 1..<5 { assign[v] = 0; phase[v] = -1; activity[v] = 0; }
+  #assert CDCL_pick_branch_lit(ws, 4) == -1; // var 1 picked when unassigned with tie 0
+  assign[1] = 1;
+  activity[2] = 2; activity[3] = 5; activity[4] = 3; phase[3] = 1;
+  #assert CDCL_pick_branch_lit(ws, 4) == 3;
+  assign[3] = 1;
+  #assert CDCL_pick_branch_lit(ws, 4) == -4;
+  assign[2] = -1; assign[4] = -1;
+  #assert CDCL_pick_branch_lit(ws, 4) == 0;
+
+  // 2. Direct CDCL_propagate watch-list splicing test (satisfied-keep, unit-keep, middle-unlink, tail-visit)
+  cnf := CNF_init(clauses[..], lits[..], st[..], 8);
+  v2 := CNF_new_var(cnf);
+  v3 := CNF_new_var(cnf);
+  v4 := CNF_new_var(cnf);
+  v5 := CNF_new_var(cnf);
+  v6 := CNF_new_var(cnf);
+  v7 := CNF_new_var(cnf);
+  // Push 5 clauses onto -v2's watch list (pushed in reverse order so list order is c5 -> c4 -> c3 -> c2 -> c1):
+  // c1: (-v2 | v3 | v7) -> unlinks right after c2's unit implication (testing prev = curr on unit implication!)
+  // c2: (-v2 | v6) -> unit implication (sets v6 = +1, sets prev = curr!)
+  // c3: (-v2 | v4) -> unit implication (sets v4 = +1)
+  // c4: (-v2 | v3 | v5) -> middle unlink right after satisfied c5 (testing prev = curr on satisfied other == 1!)
+  // c5: (-v2 | CNF_TRUE) -> already satisfied (sets prev = curr!)
+  CNF_add3(cnf, -v2, v3, v7);
+  CNF_add2(cnf, -v2, v6);
+  CNF_add2(cnf, -v2, v4);
+  CNF_add3(cnf, -v2, v3, v5);
+  CNF_add2(cnf, -v2, CNF_TRUE);
+
+  ws.state[0] = CDCL_State.{};
+  for v: 1..<8 { assign[v] = 0; phase[v] = -1; seen[v] = false; level[v] = 0; reason[v] = CDCL_DECISION; activity[v] = 0; }
+  for w: 0..<16 { watch_head[w] = -1; }
+  for c: 1..<6 {
+    off := cnf.clauses[c].offset;
+    CDCL_push_watch(ws, cnf.lits[off], c * 2);
+    CDCL_push_watch(ws, cnf.lits[off + 1], c * 2 + 1);
+  }
+  CDCL_enqueue(ws, CNF_TRUE, 0);
+  #assert CDCL_propagate(cnf, ws, 0) == -1 && ws.state[0].budget_hit && ws.state[0].qhead == 0;
+  ws.state[0].budget_hit = false;
+  assign[CNF_var(v3)] = -1;
+  ws.state[0].qhead = 1;
+  CDCL_enqueue(ws, v2, CDCL_DECISION);
+  #assert CDCL_propagate(cnf, ws, 1) == -1 && ws.state[0].budget_hit && assign[CNF_var(v4)] == 0 && assign[CNF_var(v6)] == 0;
+  ws.state[0].budget_hit = false;
+  ws.state[0].qhead = 1;
+  ws.state[0].steps_used = 0;
+  conf := CDCL_propagate(cnf, ws, 100);
+  #assert conf == -1 && !ws.state[0].budget_hit;
+  #assert assign[CNF_var(v4)] == 1 && assign[CNF_var(v6)] == 1;
+  // Verify exact watch list on -v2 after unlinking c4 (node 8) and c1 (node 2): head is 10 -> 6 -> 4 -> -1
+  w_head := watch_head[CDCL_lit_idx(-v2)];
+  #assert w_head == 10 && watch_next[10] == 6 && watch_next[6] == 4 && watch_next[4] == -1;
+
+  // 3. Direct CDCL_analyze_conflict test: level-0 literal skipped, multi-step 1-UIP resolution, max_idx swap, exact activity == 1
+  // Setup:
+  // v1 = +1 at dl 0
+  // v2 = -1 at dl 1 (decision)
+  // v3 = -1 at dl 2 (decision)
+  // v4 = -1 at dl 3 (decision), implying v5 = +1 via c_r1: (v4 | v5), then v6 = +1 via c_r2: (v3 | -v5 | v6),
+  // conflicting on c_conf: (-CNF_TRUE | v2 | -v5 | -v6)!
+  clauses_a: [16] CNF_Clause;
+  lits_a: [64] s32;
+  st_a: [1] CNF_State;
+  cnf_a := CNF_init(clauses_a[..], lits_a[..], st_a[..], 8);
+  a2 := CNF_new_var(cnf_a);
+  a3 := CNF_new_var(cnf_a);
+  a4 := CNF_new_var(cnf_a);
+  a5 := CNF_new_var(cnf_a);
+  a6 := CNF_new_var(cnf_a);
+  CNF_add2(cnf_a, a4, a5);          // cid 1: reason for a5 (+1 at dl 3)
+  CNF_add3(cnf_a, a3, -a5, a6);     // cid 2: reason for a6 (+1 at dl 3; contains a3 at dl 2!)
+  c4_lits := [4] s32.[-CNF_TRUE, a2, -a5, -a6];
+  CNF_add_clause(cnf_a, c4_lits[..]); // cid 3: conflict! (-CNF_TRUE is dl 0, a2 is dl 1 -> learnt_buf[1]=a2, then resolving a6 adds a3 at dl 2 -> learnt_buf[2]=a3, max_idx=2 -> swaps to [ -a5, a3, a2 ]!)
+
+  ws.state[0] = CDCL_State.{};
+  for v: 1..<7 { assign[v] = 0; phase[v] = -1; seen[v] = false; level[v] = 0; reason[v] = CDCL_DECISION; activity[v] = 0; }
+  CDCL_enqueue(ws, CNF_TRUE, 0);
+  ws.trail_lim[0] = 1; ws.state[0].dl = 1;
+  CDCL_enqueue(ws, -a2, CDCL_DECISION);
+  ws.trail_lim[1] = 2; ws.state[0].dl = 2;
+  CDCL_enqueue(ws, -a3, CDCL_DECISION);
+  ws.trail_lim[2] = 3; ws.state[0].dl = 3;
+  CDCL_enqueue(ws, -a4, CDCL_DECISION);
+  CDCL_enqueue(ws, a5, 1);
+  // Put an unrelated dl=3 decision/implication? No: put an uninvolved trail literal between a5 and a6 to exercise `while !ws.seen[...] { ti -= 1; }`!
+  a7 := CNF_new_var(cnf_a);
+  assign[CNF_var(a7)] = 1; level[CNF_var(a7)] = 3; reason[CNF_var(a7)] = CDCL_DECISION; seen[CNF_var(a7)] = false; activity[CNF_var(a7)] = 0;
+  ws.trail[ws.state[0].trail_len] = a7; ws.state[0].trail_len += 1;
+  CDCL_enqueue(ws, a6, 2);
+
+  ws_tight_trail := ws;
+  ws_tight_trail.trail = trail[0..<ws.state[0].trail_len];
+  llen := CDCL_analyze_conflict(cnf_a, ws_tight_trail, 3);
+  // 1-UIP is a5 (so asserting lit is -a5), bt_level is 2 (from a3), and learnt_buf[1] MUST be a3 (swapped with a2 at index 2)!
+  #assert llen == 3;
+  #assert learnt_buf[0] == -a5 && learnt_buf[1] == a3 && learnt_buf[2] == a2;
+  #assert ws.state[0].dl == 2 && ws.state[0].trail_len == 3;
+  // Level-0 variable 1 was NOT added to learnt_buf and NOT activity-bumped!
+  #assert activity[1] == 0 && activity[CNF_var(a2)] == 1 && activity[CNF_var(a3)] == 1 && activity[CNF_var(a5)] == 1 && activity[CNF_var(a6)] == 1 && activity[CNF_var(a4)] == 0;
+  for v: 1..<8 { #assert !seen[v]; }
+
+  // Also test case where highest-level literal (dl 2) is seen FIRST (max_idx stays 1) AND var 1 has level > 0 so `p := 0` != 1 matters!
+  clauses_b: [16] CNF_Clause;
+  lits_b: [64] s32;
+  st_b: [1] CNF_State;
+  cnf_b2 := CNF_init(clauses_b[..], lits_b[..], st_b[..], 8);
+  b2 := CNF_new_var(cnf_b2);
+  b3 := CNF_new_var(cnf_b2);
+  b4 := CNF_new_var(cnf_b2);
+  CNF_add3(cnf_b2, CNF_TRUE, b2, -b4); // cid 1: CNF_TRUE at dl 2 (seen FIRST -> max_idx = 1!), b2 at dl 1, -b4 at dl 3!
+  ws.state[0] = CDCL_State.{};
+  for v: 1..<5 { assign[v] = 0; phase[v] = -1; seen[v] = false; level[v] = 0; reason[v] = CDCL_DECISION; activity[v] = 0; }
+  ws.trail_lim[0] = 0; ws.state[0].dl = 1;
+  CDCL_enqueue(ws, -b2, CDCL_DECISION);
+  ws.trail_lim[1] = 1; ws.state[0].dl = 2;
+  CDCL_enqueue(ws, -CNF_TRUE, CDCL_DECISION); // var 1 at dl 2!
+  ws.trail_lim[2] = 2; ws.state[0].dl = 3;
+  CDCL_enqueue(ws, b4, CDCL_DECISION);
+  ws_tight2 := ws;
+  ws_tight2.trail = trail[0..<ws.state[0].trail_len];
+  llen2 := CDCL_analyze_conflict(cnf_b2, ws_tight2, 1);
+  #assert llen2 == 3 && learnt_buf[0] == -b4 && learnt_buf[1] == CNF_TRUE && learnt_buf[2] == b2;
+}
+
+#test "CDCL unit chains, level-0 conflicts, empty clauses, and exact step budgets" {
+  clauses: [32] CNF_Clause;
+  lits: [96] s32;
+  st: [1] CNF_State;
+  assign: [16] s8;
+  phase: [16] s8;
+  seen: [16] bool;
+  level: [16] int;
+  reason: [16] int;
+  trail: [16] s32;
+  trail_lim: [16] int;
+  activity: [16] u32;
+  watch_head: [32] int;
+  watch_next: [64] int;
+  learnt_buf: [16] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = assign[..], phase = phase[..], seen = seen[..], level = level[..],
+    reason = reason[..], trail = trail[..], trail_lim = trail_lim[..], activity = activity[..],
+    watch_head = watch_head[..], watch_next = watch_next[..], learnt_buf = learnt_buf[..], state = cst[..],
+  };
+
+  // Empty clause -> immediate UNSAT
+  cnf_empty := CNF_init(clauses[..], lits[..], st[..], 4);
+  empty_c: [1] s32;
+  CNF_add_clause(cnf_empty, empty_c[0..<0]);
+  r_empty := CDCL_solve(cnf_empty, ws, 100);
+  #assert r_empty.status == CDCL_UNSAT && r_empty.steps_used == 0;
+
+  // Direct contradicting unit clauses [x], [x], [-x] -> immediate UNSAT
+  cnf_u := CNF_init(clauses[..], lits[..], st[..], 4);
+  ux := CNF_new_var(cnf_u);
+  CNF_add1(cnf_u, ux);
+  CNF_add1(cnf_u, ux);
+  CNF_add1(cnf_u, -ux);
+  r_u := CDCL_solve(cnf_u, ws, 100);
+  #assert r_u.status == CDCL_UNSAT && r_u.steps_used == 0;
+
+  // Level-0 unit chain x1 -> x2 -> x3 -> !x1 (UNSAT via level-0 BCP)
+  cnf_chain := CNF_init(clauses[..], lits[..], st[..], 6);
+  x1 := CNF_new_var(cnf_chain);
+  x2 := CNF_new_var(cnf_chain);
+  x3 := CNF_new_var(cnf_chain);
+  CNF_add1(cnf_chain, x1);
+  CNF_add2(cnf_chain, -x1, x2);
+  CNF_add2(cnf_chain, -x2, x3);
+  CNF_add2(cnf_chain, -x3, -x1);
+  r_chain := CDCL_solve(cnf_chain, ws, 100);
+  #assert r_chain.status == CDCL_UNSAT && r_chain.steps_used == 6;
+
+  // Budget exhaustion: 0 steps (outer tick), 2 steps (inner watch tick), and exact steps_used on SAT
+  cnf_b := CNF_init(clauses[..], lits[..], st[..], 6);
+  b1 := CNF_new_var(cnf_b);
+  b2 := CNF_new_var(cnf_b);
+  b3 := CNF_new_var(cnf_b);
+  CNF_add1(cnf_b, b1);
+  CNF_add2(cnf_b, -b1, b2);
+  CNF_add2(cnf_b, -b1, b3);
+  r_b0 := CDCL_solve(cnf_b, ws, 0);
+  #assert r_b0.status == CDCL_BUDGET && r_b0.steps_used == 0;
+  r_b1 := CDCL_solve(cnf_b, ws, 1);
+  #assert r_b1.status == CDCL_BUDGET && r_b1.steps_used == 1;
+  r_b2 := CDCL_solve(cnf_b, ws, 2);
+  #assert r_b2.status == CDCL_BUDGET && r_b2.steps_used == 2;
+  r_bok := CDCL_solve(cnf_b, ws, 6);
+  #assert r_bok.status == CDCL_SAT && r_bok.steps_used == 6 && assign[CNF_var(b2)] == 1 && assign[CNF_var(b3)] == 1;
+
+  // Budget exhaustion on a formula satisfied by default -1 phase (proving budget_hit prevents premature SAT!)
+  cnf_neg := CNF_init(clauses[..], lits[..], st[..], 4);
+  n1 := CNF_new_var(cnf_neg);
+  n2 := CNF_new_var(cnf_neg);
+  CNF_add2(cnf_neg, -n1, -n2);
+  #assert CDCL_solve(cnf_neg, ws, 0).status == CDCL_BUDGET;
+}
+
+#test "CDCL 1-UIP non-chronological backjumping, activity bumping, phase saving, and learned cap" {
+  clauses: [64] CNF_Clause;
+  lits: [256] s32;
+  st: [1] CNF_State;
+  assign: [16] s8;
+  phase: [16] s8;
+  seen: [16] bool;
+  level: [16] int;
+  reason: [16] int;
+  trail: [16] s32;
+  trail_lim: [16] int;
+  activity: [16] u32;
+  watch_head: [32] int;
+  watch_next: [128] int;
+  learnt_buf: [16] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = assign[..], phase = phase[..], seen = seen[..], level = level[..],
+    reason = reason[..], trail = trail[..], trail_lim = trail_lim[..], activity = activity[..],
+    watch_head = watch_head[..], watch_next = watch_next[..], learnt_buf = learnt_buf[..], state = cst[..],
+  };
+
+  cnf := CNF_init(clauses[..], lits[..], st[..], 8);
+  v2 := CNF_new_var(cnf);
+  v3 := CNF_new_var(cnf);
+  v4 := CNF_new_var(cnf);
+  v5 := CNF_new_var(cnf);
+  v6 := CNF_new_var(cnf);
+  CNF_add3(cnf, v2, v4, v5);
+  CNF_add3(cnf, v2, v4, -v5);
+  CNF_add3(cnf, v2, -v4, v6);
+  CNF_add3(cnf, v2, -v4, -v6);
+  CNF_add2(cnf, v2, v3);
+
+  res := CDCL_solve(cnf, ws, 500);
+  #assert res.status == CDCL_SAT;
+  #assert assign[CNF_var(v2)] == 1 && assign[CNF_var(v3)] == 1;
+  #assert activity[CNF_var(v4)] > 0 && activity[CNF_var(v3)] == 0;
+  // Learned binary clause cid == 6 registered watch nodes 12 and 13, and decision level 1 recorded trail_lim[0] == 2!
+  #assert cnf.state[0].num_clauses == 8 && cnf.clauses[6].len == 2 && cnf.clauses[7].len == 1;
+  #assert watch_head[CDCL_lit_idx(cnf.lits[cnf.clauses[6].offset])] == 12;
+  found13 := false;
+  cur13 := watch_head[CDCL_lit_idx(cnf.lits[cnf.clauses[6].offset + 1])];
+  while cur13 != -1 {
+    if cur13 == 13 { found13 = true; }
+    cur13 = watch_next[cur13];
+  }
+  #assert found13;
+  #assert trail_lim[0] == 2;
+
+  orig_n := cnf.state[0].orig_clauses;
+  clauses_tight: [6] CNF_Clause;
+  lits_tight: [32] s32;
+  st_tight: [1] CNF_State;
+  cnf_tight := CNF_init(clauses_tight[0..<orig_n], lits_tight[..], st_tight[..], 8);
+  t2 := CNF_new_var(cnf_tight);
+  t3 := CNF_new_var(cnf_tight);
+  t4 := CNF_new_var(cnf_tight);
+  t5 := CNF_new_var(cnf_tight);
+  CNF_add3(cnf_tight, t2, t4, t5);
+  CNF_add3(cnf_tight, t2, t4, -t5);
+  CNF_add3(cnf_tight, t2, -t4, t5);
+  CNF_add3(cnf_tight, t2, -t4, -t5);
+  CNF_add2(cnf_tight, -t2, t3);
+  r_tight := CDCL_solve(cnf_tight, ws, 500);
+  #assert r_tight.status == CDCL_BUDGET && r_tight.steps_used > 0;
+}
+
+#test "CDCL refutes Pigeonhole Principle PHP(4, 3) with exact learned-clause propagation steps" {
+  clauses: [128] CNF_Clause;
+  lits: [512] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 32);
+
+  p: [12] s32;
+  for idx: 0..<12 {
+    p[idx] = CNF_new_var(cnf);
+  }
+  for i: 0..<4 {
+    CNF_add3(cnf, p[i * 3 + 0], p[i * 3 + 1], p[i * 3 + 2]);
+  }
+  for h: 0..<3 {
+    for i: 0..<4 {
+      for j: i + 1..<4 {
+        CNF_add2(cnf, -p[i * 3 + h], -p[j * 3 + h]);
+      }
+    }
+  }
+
+  assign: [32] s8;
+  phase: [32] s8;
+  seen: [32] bool;
+  level: [32] int;
+  reason: [32] int;
+  trail: [32] s32;
+  trail_lim: [32] int;
+  activity: [32] u32;
+  watch_head: [64] int;
+  watch_next: [256] int;
+  learnt_buf: [32] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = assign[..], phase = phase[..], seen = seen[..], level = level[..],
+    reason = reason[..], trail = trail[..], trail_lim = trail_lim[..], activity = activity[..],
+    watch_head = watch_head[..], watch_next = watch_next[..], learnt_buf = learnt_buf[..], state = cst[..],
+  };
+
+  res := CDCL_solve(cnf, ws, 5000);
+  #assert res.status == CDCL_UNSAT && cnf.state[0].num_clauses > cnf.state[0].orig_clauses;
+}
+
+#forall "CDCL matches brute-force satisfiability on 3-variable clause families" c1: 0..<8, c2: 0..<8, extra_neg: 0..<4 {
+  clauses: [32] CNF_Clause;
+  lits: [96] s32;
+  st: [1] CNF_State;
+  cnf := CNF_init(clauses[..], lits[..], st[..], 8);
+  v1 := CNF_new_var(cnf);
+  v2 := CNF_new_var(cnf);
+  v3 := CNF_new_var(cnf);
+
+  c3 := (c1 * 3 + c2 * 5 + extra_neg) & 7;
+  masks := [3] int.[c1, c2, c3];
+  for m: masks {
+    l1 := ifx (m & 1) != 0 then v1 else -v1;
+    l2 := ifx (m & 2) != 0 then v2 else -v2;
+    l3 := ifx (m & 4) != 0 then v3 else -v3;
+    CNF_add3(cnf, l1, l2, l3);
+  }
+  if extra_neg == 1 {
+    CNF_add2(cnf, -v1, -v2);
+    CNF_add2(cnf, v1, -v3);
+  } else if extra_neg == 2 {
+    CNF_add2(cnf, v1, v2);
+    CNF_add2(cnf, -v1, v2);
+    CNF_add2(cnf, -v2, -v3);
+    CNF_add2(cnf, -v2, v3);
+  } else if extra_neg == 3 {
+    CNF_add1(cnf, -v1);
+    CNF_add2(cnf, v1, v2);
+    CNF_add2(cnf, -v2, v3);
+  }
+
+  brute_sat := false;
+  probe: [5] s8;
+  probe[1] = 1;
+  for aMask: 0..<8 {
+    probe[2] = ifx (aMask & 1) != 0 then cast(s8) 1 else cast(s8) -1;
+    probe[3] = ifx (aMask & 2) != 0 then cast(s8) 1 else cast(s8) -1;
+    probe[4] = ifx (aMask & 4) != 0 then cast(s8) 1 else cast(s8) -1;
+    if CNF_verify_model(cnf, probe[..]) {
+      brute_sat = true;
+      break;
+    }
+  }
+
+  assign: [8] s8;
+  phase: [8] s8;
+  seen: [8] bool;
+  level: [8] int;
+  reason: [8] int;
+  trail: [8] s32;
+  trail_lim: [8] int;
+  activity: [8] u32;
+  watch_head: [16] int;
+  watch_next: [64] int;
+  learnt_buf: [8] s32;
+  cst: [1] CDCL_State;
+  ws := CDCL_Workspace.{
+    assign = assign[..], phase = phase[..], seen = seen[..], level = level[..],
+    reason = reason[..], trail = trail[..], trail_lim = trail_lim[..], activity = activity[..],
+    watch_head = watch_head[..], watch_next = watch_next[..], learnt_buf = learnt_buf[..], state = cst[..],
+  };
+
+  res := CDCL_solve(cnf, ws, 500);
+  if brute_sat {
+    #assert res.status == CDCL_SAT && CNF_verify_model(cnf, assign[..]);
+  } else {
+    #assert res.status == CDCL_UNSAT;
+  }
+}
