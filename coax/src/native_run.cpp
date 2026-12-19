@@ -97,6 +97,7 @@ struct NativeWalk {
   std::set<const void *> seen;
   std::vector<const ProcDecl *> added;
   bool bad = false;
+  const char *bad_reason = nullptr;
   void proc(const ProcDecl *p) {
     if (!p || have->count(p) || !seen.insert(p).second) return;
     added.push_back(p);
@@ -104,9 +105,9 @@ struct NativeWalk {
       auto scalar_elem = [](Type t) {
         return t && (t->kind == TypeKind::integer || t->kind == TypeKind::floating || t->kind == TypeKind::bool_ || t->kind == TypeKind::enum_);
       };
-      if (p->ret != &T_VOID && !scalar_elem(p->ret)) { bad = true; return; }
+      if (p->ret != &T_VOID && !scalar_elem(p->ret)) { bad = true; bad_reason = "reaches #ref_of procedure with non-scalar return"; return; }
       for (const Param &prm : p->params) {
-        if (prm.type && prm.type->kind == TypeKind::view && !scalar_elem(prm.type->elem)) { bad = true; return; }
+        if (prm.type && prm.type->kind == TypeKind::view && !scalar_elem(prm.type->elem)) { bad = true; bad_reason = "reaches #ref_of procedure with non-scalar view element"; return; }
       }
       proc(p->ref_of->target);
     }
@@ -115,7 +116,7 @@ struct NativeWalk {
   }
   void expr(const Expr *e) {
     if (!e || bad || !seen.insert(e).second) return;
-    if (e->kind == ExprKind::run) { bad = true; return; }
+    if (e->kind == ExprKind::run) { bad = true; bad_reason = "reaches unevaluated #run expression"; return; }
     proc(e->proc);
     proc(e->mutation_proc);
     if (e->kind == ExprKind::ident && e->constant) expr(e->constant->expr);
@@ -200,6 +201,75 @@ static bool native_plan(File *file, const std::vector<bool> &want, uint64_t step
   }
   *out = std::move(plan);
   return true;
+}
+
+static void emit_native_check_notes(File *file, const std::vector<bool> &selected, uint64_t steps, bool ignore_least = false) {
+  if (!g_opt_notes || !file || !file->src || native_mode() == NativeMode::off) return;
+  const size_t n = (size_t)file->checks.count;
+  std::set<const ProcDecl *> have;
+  bool struct_default_bad = false;
+  {
+    NativeWalk walk{&have};
+    std::vector<Type> types;
+    collect_types(file, &types);
+    for (Type t : types)
+      if (t->kind == TypeKind::struct_ && t->struct_decl)
+        for (const Field &f : t->struct_decl->fields) walk.expr(f.init);
+    struct_default_bad = walk.bad;
+    if (!struct_default_bad)
+      for (const ProcDecl *p : walk.added) have.insert(p);
+  }
+  size_t selected_count = 0;
+  bool heavy = false;
+  std::vector<size_t> eligible;
+  for (size_t i = 0; i < n; i++) {
+    if (i >= selected.size() || !selected[i]) continue;
+    CheckDecl *c = file->checks[(int32_t)i];
+    if (!c || !c->proc || !c->proc->body) continue;
+    selected_count++;
+    heavy = heavy || c->steps || c->traversal;
+    const std::string cname = to_std(c->name);
+    if (struct_default_bad) {
+      emit_opt_note(file->src, c->loc, "N0101", "native-checks", cname,
+                    "check '" + cname + "' falls back to evaluator: struct field default holds unevaluated #run");
+      continue;
+    }
+    if (c->proc->params.count > 64) {
+      emit_opt_note(file->src, c->loc, "N0102", "native-checks", cname,
+                    "check '" + cname + "' falls back to evaluator: #forall has " +
+                        std::to_string(c->proc->params.count) + " bindings (> 64 native limit)");
+      continue;
+    }
+    NativeWalk walk{&have};
+    walk.proc(c->proc);
+    if (walk.bad) {
+      emit_opt_note(file->src, c->loc, "N0101", "native-checks", cname,
+                    "check '" + cname + "' falls back to evaluator: " + (walk.bad_reason ? walk.bad_reason : "unsupported construct"));
+      continue;
+    }
+    NativeCheckCEntry entry;
+    entry.declaration_index = (int64_t)i;
+    entry.check = c;
+    if (c->forall && !native_check_domains_quiet(file, &entry, steps)) {
+      emit_opt_note(file->src, c->loc, "N0103", "native-checks", cname,
+                    "check '" + cname + "' falls back to evaluator: #forall domain bounds are not natively evaluable");
+      continue;
+    }
+    for (const ProcDecl *p : walk.added) have.insert(p);
+    eligible.push_back(i);
+  }
+  if (!ignore_least && !eligible.empty()) {
+    const size_t least = native_least();
+    if (least > 0 && selected_count < least && !heavy) {
+      for (size_t idx : eligible) {
+        CheckDecl *c = file->checks[(int32_t)idx];
+        const std::string cname = to_std(c->name);
+        emit_opt_note(file->src, c->loc, "N0104", "native-checks", cname,
+                      "check '" + cname + "' runs in evaluator: active check count (" + std::to_string(selected_count) +
+                          ") is below native threshold (" + std::to_string(least) + ") without #steps or #traversal");
+      }
+    }
+  }
 }
 
 // Compiles a check binary's translation units, each in its own process, all
@@ -348,6 +418,7 @@ static void native_run(File *file, const std::vector<bool> &want, uint64_t steps
   opts.library = false;
   opts.split = 0;
   opts.debug_info = false;
+  opts.notes = false;
   opts.metal = opts.cuda = opts.metal_compute = false;
   auto t0 = std::chrono::steady_clock::now();
   const char *parts_env = getenv("COAX_NATIVE_CHECKS_PARTS");

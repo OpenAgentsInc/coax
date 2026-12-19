@@ -205,17 +205,32 @@ LX_escape :: (c:u8,character:bool)->int #effects(all) {
   if c==110 {return 10;}if c==116 {return 9;}if c==114 {return 13;}if c==48 {return 0;}if c==92 {return 92;}
   if character && c==39 {return 39;}if !character && c==34 {return 34;}return -1;
 }
+LX_value_digit :: (c:u8,base:int)->int #effects(all) {
+  if LX_digit(c) {return cast(int)c-48;}
+  if base==16 && c>=97 && c<=102 {return cast(int)c-97+10;}
+  if base==16 && c>=65 && c<=70 {return cast(int)c-65+10;}return -1;
+}
+LX_bidi :: (text:string,at:int)->int #effects(all) {
+  b0:=LX_at(text,at);b1:=LX_at(text,at+1);
+  if b0==216 && b1==156 {return 2;}
+  if b0!=226 {return 0;}
+  b2:=LX_at(text,at+2);
+  if (b1==128 && b2>=170 && b2<=174) || (b1==129 && b2>=166 && b2<=169) {return 3;}
+  return 0;
+}
 LX_static :: (tag:int,loc:LX_Loc)->LX_Diagnostic #effects(all) {
   d:=LX_Diagnostic.{loc=loc};
   if tag==1 {d.code="E0101";d.message="block comment is never closed";d.fix="add '*/'";}
   else if tag==3 {d.code="E0103";d.message="number has no digits after its base prefix";}
   else if tag==4 {d.code="E0104";d.message="integer literal does not fit in 64 bits";}
+  else if tag==5 {d.code="E0105";d.message="hexadecimal escape requires two hex digits";d.fix="write \\x00 through \\xff";}
   else if tag==6 {d.code="E0106";d.message="string is never closed";d.fix="add '\"' before the end of the line";}
   else if tag==7 {d.code="E0107";d.message="non-ASCII character outside a string or comment";d.fix="identifiers are ASCII only (spec §5)";}
   else if tag==9 {d.code="E0109";d.message="a floating-point literal can only be followed by f32 or f64";}
   else if tag==12 {d.code="E0109";d.message="floating-point literal is too large for f64";}
   else if tag==13 {d.code="E0109";d.message="floating-point literal is too large for f32";}
   else if tag==10 {d.code="E0110";d.message="a character literal is one ASCII character in single quotes";d.fix="write 'a', or an escape such as '\\n'; text belongs in \"strings\"";}
+  else if tag==14 {d.code="E0112";d.message="bidirectional Unicode control character in source";d.fix="remove bidirectional control bytes, or encode literal bytes with \\x.. escapes";}
   else {d.code="E0111";d.message="lexer storage budget exceeded";}
   return d;
 }
@@ -235,33 +250,45 @@ LX_string :: (text:string,s:[] LX_State,out:[] u8,message:[] u8)->LX_Item #effec
   while s[0].pos<text.count {
     c:=text[s[0].pos];if c==34 {closed=true;s[0].pos+=1;break;}if c==10 {break;}
     if c==92 && s[0].pos+1<text.count {
-      byte:=text[s[0].pos+1];s[0].pos+=2;value:=LX_escape(byte,false);
-      if value<0 {return LX_Item.{diagnostic=LX_dynamic(true,byte,LX_location(s,s[0].pos-2),message)};}
+      esc:=s[0].pos;byte:=text[esc+1];
+      if byte==120 {
+        hi:=LX_value_digit(LX_at(text,esc+2),16);lo:=LX_value_digit(LX_at(text,esc+3),16);
+        if hi<0 || lo<0 {
+          s[0].pos=ifx hi>=0 then esc+3 else esc+2;
+          return LX_Item.{diagnostic=LX_static(5,LX_location(s,esc))};
+        }
+        s[0].pos=esc+4;
+        if !LX_store(s,out,cast(u8)(hi*16+lo)) {return LX_error(s,11);}continue;
+      }
+      s[0].pos=esc+2;value:=LX_escape(byte,false);
+      if value<0 {return LX_Item.{diagnostic=LX_dynamic(true,byte,LX_location(s,esc),message)};}
       if !LX_store(s,out,cast(u8)value) {return LX_error(s,11);}continue;
     }
+    bidi:=LX_bidi(text,s[0].pos);
+    if bidi!=0 {loc:=LX_location(s,s[0].pos);s[0].pos+=bidi;return LX_Item.{diagnostic=LX_static(14,loc)};}
     if !LX_store(s,out,c) {return LX_error(s,11);}s[0].pos+=1;
   }
   s[0].mode=0;r:=LX_item(s,LX_Kind.k_string_lit);r.token.decoded=true;r.token.decoded_count=s[0].decoded_count;
   if !closed {r.diagnostic=LX_static(6,LX_saved(s));}return r;
 }
+LX_character_recover :: (text:string,s:[] LX_State)->LX_Item #effects(all) {
+  while s[0].pos<text.count && text[s[0].pos]!=39 && text[s[0].pos]!=10 {
+    bidi:=LX_bidi(text,s[0].pos);
+    if bidi!=0 {loc:=LX_location(s,s[0].pos);s[0].pos+=bidi;s[0].mode=5;return LX_Item.{diagnostic=LX_static(14,loc)};}
+    s[0].pos+=1;
+  }
+  s[0].mode=0;if s[0].pos<text.count && text[s[0].pos]==39 {s[0].pos+=1;}return LX_error(s,10);
+}
 LX_character :: (text:string,s:[] LX_State)->LX_Item #effects(all) {
   at:=s[0].pos;value:= -1;
   if at+2<text.count && text[at+1]!=92 && text[at+1]!=39 && text[at+2]==39 && text[at+1]<128 {value=cast(int)text[at+1];s[0].pos+=3;}
   else if at+3<text.count && text[at+1]==92 && text[at+3]==39 {value=LX_escape(text[at+2],true);s[0].pos+=4;}
-  if value<0 {
-    s[0].pos+=1;while s[0].pos<text.count && text[s[0].pos]!=39 && text[s[0].pos]!=10 {s[0].pos+=1;}
-    if s[0].pos<text.count && text[s[0].pos]==39 {s[0].pos+=1;}return LX_error(s,10);
-  }
+  if value<0 {s[0].pos+=1;return LX_character_recover(text,s);}
   r:=LX_item(s,LX_Kind.k_int_lit);r.token.int_value=cast(u64)value;return r;
 }
 LX_exponent :: (text:string,at:int)->bool #effects(all) {
   if LX_at(text,at)!=101 && LX_at(text,at)!=69 {return false;}
   return LX_digit(LX_at(text,at+1)) || ((LX_at(text,at+1)==43 || LX_at(text,at+1)==45) && LX_digit(LX_at(text,at+2)));
-}
-LX_value_digit :: (c:u8,base:int)->int #effects(all) {
-  if LX_digit(c) {return cast(int)c-48;}
-  if base==16 && c>=97 && c<=102 {return cast(int)c-97+10;}
-  if base==16 && c>=65 && c<=70 {return cast(int)c-65+10;}return -1;
 }
 LX_number :: (text:string,s:[] LX_State)->LX_Item #effects(all) {
   base:=10;value:u64=0;overflow:=false;have_digits:=false;
@@ -305,20 +332,32 @@ LX_next :: (text:string,s:[] LX_State,decoded:[] u8,message:[] u8)->LX_Item #exp
   if s[0].mode==2 {s[0].mode=3;return LX_Item.{diagnostic=LX_static(11,LX_location(s,0))};}
   if s[0].mode==3 {return LX_eof(text,s);}
   if s[0].mode==1 {return LX_string(text,s,decoded,message);}
-  while s[0].pos<text.count {
-    c:=text[s[0].pos];if c==10 {LX_newline(s);s[0].pos+=1;continue;}
-    if c==32 || c==9 || c==13 {s[0].pos+=1;continue;}
-    if LX_has(text,s[0].pos,"//") {while s[0].pos<text.count && text[s[0].pos]!=10 {s[0].pos+=1;}continue;}
-    LX_start(s);
-    if LX_has(text,s[0].pos,"/*") {
-      depth:=1;s[0].pos+=2;
-      while s[0].pos<text.count && depth>0 {
-        if LX_has(text,s[0].pos,"/*") {depth+=1;s[0].pos+=2;continue;}
-        if LX_has(text,s[0].pos,"*/") {depth-=1;s[0].pos+=2;continue;}
+  if s[0].mode==5 {return LX_character_recover(text,s);}
+  while s[0].pos<text.count || s[0].mode>=6 {
+    if s[0].mode==4 {
+      while s[0].pos<text.count && text[s[0].pos]!=10 {
+        bidi:=LX_bidi(text,s[0].pos);
+        if bidi!=0 {loc:=LX_location(s,s[0].pos);s[0].pos+=bidi;return LX_Item.{diagnostic=LX_static(14,loc)};}
+        s[0].pos+=1;
+      }
+      s[0].mode=0;continue;
+    }
+    if s[0].mode>=6 {
+      while s[0].pos<text.count && s[0].mode>=6 {
+        if LX_has(text,s[0].pos,"/*") {s[0].mode+=1;s[0].pos+=2;continue;}
+        if LX_has(text,s[0].pos,"*/") {s[0].mode-=1;s[0].pos+=2;continue;}
+        bidi:=LX_bidi(text,s[0].pos);
+        if bidi!=0 {loc:=LX_location(s,s[0].pos);s[0].pos+=bidi;return LX_Item.{diagnostic=LX_static(14,loc)};}
         if text[s[0].pos]==10 {LX_newline(s);}s[0].pos+=1;
       }
-      if depth>0 {return LX_error(s,1);}continue;
+      if s[0].mode>=6 {s[0].mode=0;return LX_error(s,1);}
+      s[0].mode=0;continue;
     }
+    c:=text[s[0].pos];if c==10 {LX_newline(s);s[0].pos+=1;continue;}
+    if c==32 || c==9 || c==13 {s[0].pos+=1;continue;}
+    if LX_has(text,s[0].pos,"//") {s[0].mode=4;continue;}
+    LX_start(s);
+    if LX_has(text,s[0].pos,"/*") {s[0].pos+=2;s[0].mode=6;continue;}
     if LX_alpha(c) {while s[0].pos<text.count && LX_ident(text[s[0].pos]) {s[0].pos+=1;}
       r:=LX_item(s,LX_Kind.k_ident);if LX_keyword(text[r.token.text_begin..<r.token.text_end]) {r.token.kind=LX_Kind.k_keyword;}return r;}
     // #directive, @annotation and $parameter: the token's text is the name after the sigil.
@@ -331,6 +370,8 @@ LX_next :: (text:string,s:[] LX_State,decoded:[] u8,message:[] u8)->LX_Item #exp
     if c==34 {s[0].pos+=1;s[0].mode=1;s[0].decoded_count=0;return LX_string(text,s,decoded,message);}
     p:=LX_punctuation(text,s[0].pos);
     if p.kind!=LX_Kind.k_eof {s[0].pos+=p.text_end;return LX_item(s,p.kind);}
+    bidi:=LX_bidi(text,s[0].pos);
+    if bidi!=0 {s[0].pos+=bidi;return LX_error(s,14);}
     s[0].pos+=1;if c>=128 {return LX_error(s,7);}return LX_Item.{diagnostic=LX_dynamic(false,c,LX_saved(s),message)};
   }return LX_eof(text,s);
 }
@@ -1165,4 +1206,152 @@ LX_next :: (text:string,s:[] LX_State,decoded:[] u8,message:[] u8)->LX_Item #exp
  r=LX_next(text,state[..],decoded[..],message[..]);#assert r.token.kind==LX_Kind.k_ident && text[r.token.text_begin..<r.token.text_end]=="Result";
  for word:[3]string.["try","or_else","null"] {r=LX_next(text,state[..],decoded[..],message[..]);#assert r.token.kind==LX_Kind.k_keyword && text[r.token.text_begin..<r.token.text_end]==word;}
  #assert LX_next(text,state[..],decoded[..],message[..]).token.kind==LX_Kind.k_eof;
+}
+
+#test "diagnostic contract 5" {d:=LX_static(5,LX_Loc.{line=3,column=4,offset=5});#assert d.code=="E0105" && d.message=="hexadecimal escape requires two hex digits" && d.fix=="write \\x00 through \\xff" && d.loc.line==3 && d.loc.column==4 && d.loc.offset==5;}
+
+#test "diagnostic contract 14" {d:=LX_static(14,LX_Loc.{line=3,column=4,offset=5});#assert d.code=="E0112" && d.message=="bidirectional Unicode control character in source" && d.fix=="remove bidirectional control bytes, or encode literal bytes with \\x.. escapes" && d.loc.line==3 && d.loc.column==4 && d.loc.offset==5;}
+
+#forall "bidirectional control byte boundaries" b0:215..<228, b1:127..<158 {
+  pair:=[2] u8.[cast(u8)b0,cast(u8)b1];
+  want2:=ifx b0==216 && b1==156 then 2 else 0;
+  #assert LX_bidi(cast(string)pair[..],0)==want2;
+  tri:=[3] u8.[cast(u8)b0,cast(u8)b1,170];
+  want3:=ifx b0==216 && b1==156 then 2 else ifx b0==226 && b1==128 then 3 else 0;
+  #assert LX_bidi(cast(string)tri[..],0)==want3;
+}
+
+#forall "bidirectional override and isolate third byte boundaries" b1:127..<131, b2:165..<176 {
+  tri:=[3] u8.[226,cast(u8)b1,cast(u8)b2];
+  want:=ifx (b1==128 && b2>=170 && b2<=174) || (b1==129 && b2>=166 && b2<=169) then 3 else 0;
+  #assert LX_bidi(cast(string)tri[..],0)==want;
+}
+
+#test "bidirectional truncated sequences and recovery across comments strings chars and code" {
+  trunc1:=[1] u8.[216];trunc2:=[1] u8.[226];trunc3:=[2] u8.[226,128];trunc4:=[2] u8.[226,129];
+  #assert LX_bidi(cast(string)trunc1[..],0)==0 && LX_bidi(cast(string)trunc2[..],0)==0;
+  #assert LX_bidi(cast(string)trunc3[..],0)==0 && LX_bidi(cast(string)trunc4[..],0)==0;
+  #assert LX_bidi("abc",-1)==0 && LX_bidi("abc",3)==0;
+  decoded:[64] u8;message:[64] u8;
+  // All 9 three-byte bidi codepoints (U+202A..U+202E, U+2066..U+2069) and 2-byte ALM (U+061C) at top level.
+  b1s:=[9] u8.[128,128,128,128,128,129,129,129,129];
+  b2s:=[9] u8.[170,171,172,173,174,166,167,168,169];
+  for i:0..<9 {
+    top:=[4] u8.[226,b1s[i],b2s[i],65];t:=cast(string)top[..];
+    state:=[1] LX_State.[LX_begin(t.count)];
+    r:=LX_next(t,state[..],decoded[..],message[..]);
+    #assert !r.has_token && r.diagnostic.code=="E0112" && r.diagnostic.loc.line==1 && r.diagnostic.loc.column==1 && r.diagnostic.loc.offset==0 && state[0].pos==3;
+    r=LX_next(t,state[..],decoded[..],message[..]);
+    #assert r.has_token && r.token.kind==LX_Kind.k_ident && r.token.loc.column==4 && r.token.loc.offset==3 && r.diagnostic.code=="";
+    r=LX_next(t,state[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof && r.diagnostic.code=="";
+  }
+  alm_top:=[3] u8.[216,156,66];at_str:=cast(string)alm_top[..];
+  st:=[1] LX_State.[LX_begin(at_str.count)];
+  r:=LX_next(at_str,st[..],decoded[..],message[..]);
+  #assert !r.has_token && r.diagnostic.code=="E0112" && r.diagnostic.loc.offset==0 && st[0].pos==2;
+  r=LX_next(at_str,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.kind==LX_Kind.k_ident && r.token.loc.offset==2;
+  r=LX_next(at_str,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof;
+
+  // Line comment with two bidi controls and smuggled keyword between them, plus EOF line comment.
+  // "//" + RLO + "return" + ALM + "z\nA"
+  lc:=[17] u8.[47,47,226,128,174,114,101,116,117,114,110,216,156,122,10,65,0];
+  lct:=cast(string)lc[0..<16];st[0]=LX_begin(lct.count);
+  r=LX_next(lct,st[..],decoded[..],message[..]);
+  #assert !r.has_token && r.diagnostic.code=="E0112" && r.diagnostic.loc.line==1 && r.diagnostic.loc.column==3 && r.diagnostic.loc.offset==2;
+  r=LX_next(lct,st[..],decoded[..],message[..]);
+  #assert !r.has_token && r.diagnostic.code=="E0112" && r.diagnostic.loc.line==1 && r.diagnostic.loc.column==12 && r.diagnostic.loc.offset==11;
+  r=LX_next(lct,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.kind==LX_Kind.k_ident && r.token.loc.line==2 && r.token.loc.column==1 && r.token.loc.offset==15 && r.diagnostic.code=="";
+  r=LX_next(lct,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof && r.diagnostic.code=="";
+
+  lc_eof:=[5] u8.[47,47,226,128,174];lc_eoft:=cast(string)lc_eof[..];st[0]=LX_begin(lc_eoft.count);
+  r=LX_next(lc_eoft,st[..],decoded[..],message[..]);#assert !r.has_token && r.diagnostic.code=="E0112" && r.diagnostic.loc.offset==2;
+  r=LX_next(lc_eoft,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof && r.diagnostic.code=="";
+
+  // Nested block comment with newline and bidi control, plus unclosed block comment after bidi at EOF.
+  // "/*\n/*" + LRI + "x*/y*/Z"
+  bc:=[16] u8.[47,42,10,47,42,226,129,166,120,42,47,121,42,47,90,0];
+  bct:=cast(string)bc[0..<15];st[0]=LX_begin(bct.count);
+  r=LX_next(bct,st[..],decoded[..],message[..]);
+  #assert !r.has_token && r.diagnostic.code=="E0112" && r.diagnostic.loc.line==2 && r.diagnostic.loc.column==3 && r.diagnostic.loc.offset==5;
+  r=LX_next(bct,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.kind==LX_Kind.k_ident && r.token.loc.line==2 && r.token.loc.column==12 && r.token.loc.offset==14 && r.diagnostic.code=="";
+  r=LX_next(bct,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof && r.diagnostic.code=="";
+
+  bc_unclosed:=[5] u8.[47,42,226,128,174];bcu:=cast(string)bc_unclosed[..];st[0]=LX_begin(bcu.count);
+  r=LX_next(bcu,st[..],decoded[..],message[..]);#assert !r.has_token && r.diagnostic.code=="E0112" && r.diagnostic.loc.offset==2;
+  r=LX_next(bcu,st[..],decoded[..],message[..]);#assert !r.has_token && r.diagnostic.code=="E0101" && r.diagnostic.loc.offset==0;
+  r=LX_next(bcu,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof && r.diagnostic.code=="";
+
+  // String literal with raw bidi bytes recovers the surrounding bytes.
+  sb:=[7] u8.[34,97,226,128,174,98,34];sbt:=cast(string)sb[..];st[0]=LX_begin(sbt.count);
+  r=LX_next(sbt,st[..],decoded[..],message[..]);
+  #assert !r.has_token && r.diagnostic.code=="E0112" && r.diagnostic.loc.offset==2 && r.diagnostic.loc.column==3;
+  r=LX_next(sbt,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.kind==LX_Kind.k_string_lit && r.token.decoded_count==2 && cast(string)decoded[0..<2]=="ab" && r.diagnostic.code=="";
+  r=LX_next(sbt,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof;
+
+  // Character literal recovery reports bidi control then E0110 and keeps following token.
+  cb:=[9] u8.[39,97,226,128,174,98,39,32,90];cbt:=cast(string)cb[..];st[0]=LX_begin(cbt.count);
+  r=LX_next(cbt,st[..],decoded[..],message[..]);
+  #assert !r.has_token && r.diagnostic.code=="E0112" && r.diagnostic.loc.offset==2 && r.diagnostic.loc.column==3;
+  r=LX_next(cbt,st[..],decoded[..],message[..]);
+  #assert !r.has_token && r.diagnostic.code=="E0110" && r.diagnostic.loc.offset==0 && r.diagnostic.loc.column==1;
+  r=LX_next(cbt,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.kind==LX_Kind.k_ident && r.token.loc.offset==8 && r.diagnostic.code=="";
+  r=LX_next(cbt,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof && r.diagnostic.code=="";
+}
+
+#test "hexadecimal byte escapes and malformed recovery in strings" {
+  decoded:[64] u8;message:[64] u8;
+  valid:="\"\\x00\\x0f\\xf0\\x7f\\xff\\xAB\\xab\\xe2\\x80\\xae\"";
+  st:=[1] LX_State.[LX_begin(valid.count)];
+  r:=LX_next(valid,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.kind==LX_Kind.k_string_lit && r.diagnostic.code=="" && r.token.decoded && r.token.decoded_count==10;
+  expect:=[10] u8.[0,15,240,127,255,171,171,226,128,174];
+  for b,i:expect {#assert decoded[i]==b;}
+  r=LX_next(valid,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof;
+
+  // Storage exhaustion on \xHH escape.
+  one_hex:="\"\\x41\"";st[0]=LX_begin(one_hex.count);
+  r=LX_next(one_hex,st[..],decoded[0..<0],message[..]);
+  #assert !r.has_token && r.diagnostic.code=="E0111" && st[0].mode==3;
+  r=LX_next(one_hex,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof;
+
+  // Malformed \x before closing quote preserves closing quote and following token.
+  m0:="\"\\x\" next";st[0]=LX_begin(m0.count);
+  r=LX_next(m0,st[..],decoded[..],message[..]);
+  #assert !r.has_token && r.diagnostic.code=="E0105" && r.diagnostic.message=="hexadecimal escape requires two hex digits" && r.diagnostic.loc.offset==1;
+  r=LX_next(m0,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.kind==LX_Kind.k_string_lit && r.token.decoded_count==0 && r.diagnostic.code=="";
+  r=LX_next(m0,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.kind==LX_Kind.k_ident && m0[r.token.text_begin..<r.token.text_end]=="next";
+  r=LX_next(m0,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof;
+
+  // Malformed \x0 (1 hex digit, hi == 0) consumes \x0 without swallowing closing quote.
+  m1:="\"a\\x0\" next";st[0]=LX_begin(m1.count);
+  r=LX_next(m1,st[..],decoded[..],message[..]);
+  #assert !r.has_token && r.diagnostic.code=="E0105" && r.diagnostic.loc.offset==2;
+  r=LX_next(m1,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.kind==LX_Kind.k_string_lit && r.token.decoded_count==1 && decoded[0]==97 && r.diagnostic.code=="";
+  r=LX_next(m1,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.kind==LX_Kind.k_ident && m1[r.token.text_begin..<r.token.text_end]=="next";
+
+  // Malformed \x1g (hi >= 0, lo < 0) and \xg1 (hi < 0, lo >= 0) recover remaining characters.
+  m2:="\"a\\x1g\"";st[0]=LX_begin(m2.count);
+  r=LX_next(m2,st[..],decoded[..],message[..]);#assert !r.has_token && r.diagnostic.code=="E0105";
+  r=LX_next(m2,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.decoded_count==2 && cast(string)decoded[0..<2]=="ag" && r.diagnostic.code=="";
+
+  m3:="\"a\\xg1\"";st[0]=LX_begin(m3.count);
+  r=LX_next(m3,st[..],decoded[..],message[..]);#assert !r.has_token && r.diagnostic.code=="E0105";
+  r=LX_next(m3,st[..],decoded[..],message[..]);
+  #assert r.has_token && r.token.decoded_count==3 && cast(string)decoded[0..<3]=="ag1" && r.diagnostic.code=="";
+
+  // Malformed \x at EOF reports E0105 then E0106.
+  m4:="\"\\x";st[0]=LX_begin(m4.count);
+  r=LX_next(m4,st[..],decoded[..],message[..]);#assert !r.has_token && r.diagnostic.code=="E0105";
+  r=LX_next(m4,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_string_lit && r.diagnostic.code=="E0106";
+  r=LX_next(m4,st[..],decoded[..],message[..]);#assert r.has_token && r.token.kind==LX_Kind.k_eof;
 }

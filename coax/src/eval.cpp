@@ -2300,6 +2300,12 @@ struct Evaluator {
           err(e->loc, "E0404", "compile-time execution cannot perform output or host I/O");
           return {};
         }
+        if (g_opt_notes && !quiet && compile_time_phase && e->proc && e->proc->ref_of && e->proc->ref_of->target) {
+          const std::string caller_name = frame.procedure ? to_std(frame.procedure->name) : to_std(e->proc->name);
+          emit_opt_note(file->src, e->loc, "N0401", "ref-of-run", caller_name,
+                        "compile-time #run delegates '" + to_std(e->proc->name) + "' to #ref_of twin '" +
+                            to_std(e->proc->ref_of->target->name) + "'");
+        }
         ProcDecl *called = (compile_time_phase && e->proc && e->proc->ref_of && e->proc->ref_of->target)
                            ? e->proc->ref_of->target
                            : e->proc;

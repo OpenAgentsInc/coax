@@ -1754,6 +1754,24 @@ struct Narrow {
 };
 std::map<const ProcDecl *, Narrow> g_narrow;
 
+static void emit_narrow_notes(const Source *src, const ProcDecl *p, const Narrow &n) {
+  if (!src || !p) return;
+  const std::string pname = to_std(p->name);
+  bool said = false;
+  for (const auto &[l, v] : n.var) {
+    (void)v;
+    if (n.narrow_vars.count(l)) continue;
+    const std::string kind = l->kind == StmtKind::for_range ? "loop counter" : "int local";
+    emit_opt_note(src, l->loc, "N0203", "narrow-index", pname,
+                  kind + " '" + to_std(l->name) + "' stays 64-bit on device: interval exceeds 32-bit NARROW_BOUND proof");
+    said = true;
+  }
+  if (!n.any && !said && !n.iv.empty()) {
+    emit_opt_note(src, p->loc, "N0203", "narrow-index", pname,
+                  "kernel '" + pname + "' index arithmetic stays 64-bit on device: expressions exceed 32-bit NARROW_BOUND proof");
+  }
+}
+
 // Set while `coax metal-compute` emits: f64 is the float-float pair coax_ff.
 static bool g_metal_compute = false;
 std::vector<const ProcDecl *> cuda_procs(const File *file);
@@ -2417,6 +2435,24 @@ struct Emitter {
         walk_s(p->body);
         uint64_t next = cur & ~bad;
         if (next != cur) { ro_view_masks[p] = next; changed = true; }
+      }
+    }
+    if (opts.notes && !check_binary && file->src) {
+      for (const ProcDecl *p : procs) {
+        int32_t view_count = 0;
+        for (int32_t i = 0; i < p->params.count; i++)
+          if (p->params[i].type && p->params[i].type->kind == TypeKind::view) view_count++;
+        if (view_count < 2) continue;
+        const uint64_t mask = ro_view_masks[p];
+        const std::string pname = to_std(p->name);
+        for (int32_t i = 0; i < p->params.count && i < 64; i++) {
+          if (!p->params[i].type || p->params[i].type->kind != TypeKind::view) continue;
+          if (((mask >> i) & 1u) == 0) {
+            emit_opt_note(file->src, p->loc, "N0202", "restrict", pname,
+                          "slice parameter '" + to_std(p->params[i].name) +
+                              "' omits __restrict__: mutated or aliased while other view parameters are live");
+          }
+        }
       }
     }
   }
@@ -3092,6 +3128,37 @@ struct Emitter {
                                 group_barrier().substr(0, group_barrier().size() - 1) + ")";
           if (kind == 5) return "coax_am_sg_zero(" + whole(0) + ")";
           apple_tensor = true;
+          if (opts.notes && !n32 && !check_binary && kind != 25 && file && file->src) {
+            const std::string kproc = current ? to_std(current->name) : "";
+            const std::string mname = e->proc ? to_std(e->proc->name) : "am_matmul";
+            const int64_t tm_v = constant_of_expr(e->args[1]);
+            const int64_t tn_v = constant_of_expr(e->args[2]);
+            const int64_t sg_v = g_warp.group_kernels.at(current) / 32;
+            const int64_t sub_m = (tm_v == 128) ? 64 : tm_v;
+            auto const_int_arg = [&](int idx) -> int64_t {
+              if (idx >= e->args.count) return -1;
+              const Expr *ax = e->args[idx];
+              if (ax && ax->kind == ExprKind::ident && ax->constant && ax->constant->expr) ax = ax->constant->expr;
+              return (ax && ax->kind == ExprKind::int_lit) ? (int64_t)ax->int_value : -1;
+            };
+            if ((kind >= 15 && kind <= 18) || kind == 21 || kind == 22) {
+              const bool static_tile = sg_v == 4 && tn_v == 64 && (sub_m == 8 || sub_m == 16 || sub_m == 64);
+              const int64_t rows_c = const_int_arg(kind >= 21 ? 4 : 3);
+              const int64_t toks_c = const_int_arg(kind >= 21 ? 7 : 5);
+              const bool static_dims = rows_c >= 64 && (rows_c % 64) == 0 && (toks_c == 1 || (toks_c >= sub_m && (toks_c % sub_m) == 0));
+              if (!static_tile) {
+                emit_opt_note(file->src, e->loc, "N0204", "metal-extents", kproc,
+                              "'" + mname + "' tile (TM=" + std::to_string(tm_v) + ", TN=" + std::to_string(tn_v) +
+                                  ", SG=" + std::to_string(sg_v) + ") falls off static extents<GK, SUB_M> fast path; using dynamic dextents");
+              } else if (!static_dims) {
+                emit_opt_note(file->src, e->loc, "N0204", "metal-extents", kproc,
+                              "'" + mname + "' uses runtime tail dextents fallback because matrix dimensions are not static multiples of tile extents");
+              }
+            } else {
+              emit_opt_note(file->src, e->loc, "N0204", "metal-extents", kproc,
+                            "'" + mname + "' uses Metal 4 dynamic dextents<int32_t, 2> tensor descriptors");
+            }
+          }
           auto value = [&](int i) { return std::to_string(constant_of_expr(e->args[i])); };
           std::string sg_str = std::to_string(g_warp.group_kernels.at(current) / 32);
           if (kind >= 15 && kind <= 18) {
@@ -4214,12 +4281,30 @@ struct Emitter {
         std::string context="coax_tx_"+std::to_string(temp_count++);
         line("{");indent++;line("coax_tx_context "+context+" = {0};");
         std::set<std::string> captured;
+        size_t tx_fixed_vars = 0, tx_view_vars = 0;
+        int64_t tx_fixed_bytes = 0;
         for(size_t i=transaction_locals.size();i-->0;){
           const auto &local=transaction_locals[i];
           const std::string name=local_name(local.name),where=std::to_string(s->loc.line);
           if(!captured.insert(name).second||!local.initialized)continue;
-          if(local.writable)line("coax_tx_save(&"+context+", &"+name+", 1, sizeof("+name+"), "+where+", NULL);");
-          if(transaction_views(local.type))line(transaction_capture_name(local.type)+"(&"+context+", &"+name+", "+where+");");
+          if(local.writable){
+            line("coax_tx_save(&"+context+", &"+name+", 1, sizeof("+name+"), "+where+", NULL);");
+            tx_fixed_vars++;
+            tx_fixed_bytes += local.type ? local.type->size : 0;
+          }
+          if(transaction_views(local.type)){
+            line(transaction_capture_name(local.type)+"(&"+context+", &"+name+", "+where+");");
+            tx_view_vars++;
+          }
+        }
+        if (opts.notes && !check_binary && !n32 && file && file->src) {
+          const std::string tproc = current ? to_std(current->name) : "";
+          const std::string detail = tx_view_vars > 0
+              ? "#transaction captures " + std::to_string(tx_fixed_vars) + " local(s) (" + std::to_string(tx_fixed_bytes) +
+                    " fixed bytes) plus " + std::to_string(tx_view_vars) + " dynamic view backing buffer(s)"
+              : "#transaction captures " + std::to_string(tx_fixed_vars) + " local(s) (" + std::to_string(tx_fixed_bytes) +
+                    " fixed inline bytes, 0 dynamic view allocations)";
+          emit_opt_note(file->src, s->loc, "N0301", "transaction", tproc, detail);
         }
         const size_t scope=defers.size();defers.push_back({});transaction_scopes.emplace(scope,context);
         stmt(s->then_);
@@ -4746,30 +4831,63 @@ struct Emitter {
     VScan v;
     v.loop = s;
     vscan_stmt(s->then_, v);
-    if (v.declared.count(name_of(s->name))) return false;  // L's counter shadowed inside L
+    const bool want_note = opts.notes && !check_binary && !n32 && file && file->src;
+    const std::string vproc = current ? to_std(current->name) : "";
+    bool has_candidate = false;
+    std::string miss_reason;
+    if (v.declared.count(name_of(s->name))) {
+      if (want_note && (!v.indexes.empty() || !v.vec4_loads.empty())) {
+        emit_opt_note(file->src, s->loc, "N0201", "versioned-for", vproc,
+                      "for-loop counter '" + to_std(s->name) + "' is redeclared inside loop; keeping per-iteration bounds checks");
+      }
+      return false;  // L's counter shadowed inside L
+    }
     std::vector<std::pair<const Expr *, std::vector<const Stmt *>>> picked, picked_vec4;
     for (auto &x : v.indexes) {
       const Expr *e = x.first;
       if (device() && (g_warp.thread_index.count(e) || g_warp.lane_index.count(e))) continue;
       Type lt = e->lhs->type;
       if (lt == &T_STRING || (lt->kind != TypeKind::view && lt->kind != TypeKind::array)) continue;
-      if (e->lhs->kind != ExprKind::ident || e->lhs->constant) continue;
-      if (lt->kind == TypeKind::view && !invariant(name_of(e->lhs->text), v)) continue;
-      if (!affine(e->rhs, v, x.second)) continue;
+      has_candidate = true;
+      if (e->lhs->kind != ExprKind::ident || e->lhs->constant) {
+        if (miss_reason.empty()) miss_reason = "indexed base expression is not a local or parameter identifier; keeping per-iteration bounds checks";
+        continue;
+      }
+      if (lt->kind == TypeKind::view && !invariant(name_of(e->lhs->text), v)) {
+        if (miss_reason.empty())
+          miss_reason = "slice '" + to_std(e->lhs->text) + "' is not loop-invariant (mutated, reassigned, or body calls a procedure); keeping per-iteration bounds checks";
+        continue;
+      }
+      if (!affine(e->rhs, v, x.second)) {
+        if (miss_reason.empty())
+          miss_reason = "index into '" + to_std(e->lhs->text) + "' is not affine in loop counter '" + to_std(s->name) + "'; keeping per-iteration bounds checks";
+        continue;
+      }
       picked.push_back(x);
     }
     if (device()) {
       for (auto &x : v.vec4_loads) {
         const Expr *e = x.first;
+        has_candidate = true;
         const Expr *src_a = e->args[0], *idx_a = e->args[1], *dst_a = e->args[2];
-        if (src_a->kind != ExprKind::ident || src_a->constant || src_a->type->kind != TypeKind::view || !invariant(name_of(src_a->text), v)) continue;
+        if (src_a->kind != ExprKind::ident || src_a->constant || src_a->type->kind != TypeKind::view || !invariant(name_of(src_a->text), v)) {
+          if (miss_reason.empty()) miss_reason = "vec4 load source slice is not loop-invariant; keeping per-iteration bounds checks";
+          continue;
+        }
         bool dst_ok = (dst_a->kind == ExprKind::slice && !dst_a->rhs && dst_a->lhs->type->kind == TypeKind::array && dst_a->lhs->type->length >= 4) ||
                       (dst_a->kind == ExprKind::ident && !dst_a->constant && dst_a->type->kind == TypeKind::view && invariant(name_of(dst_a->text), v));
-        if (!dst_ok || !affine(idx_a, v, x.second)) continue;
+        if (!dst_ok || !affine(idx_a, v, x.second)) {
+          if (miss_reason.empty()) miss_reason = "vec4 load destination or index is not affine/invariant; keeping per-iteration bounds checks";
+          continue;
+        }
         picked_vec4.push_back(x);
       }
     }
-    if (picked.empty() && picked_vec4.empty()) return false;
+    if (picked.empty() && picked_vec4.empty()) {
+      if (want_note && has_candidate && !miss_reason.empty())
+        emit_opt_note(file->src, s->loc, "N0201", "versioned-for", vproc, miss_reason);
+      return false;
+    }
     // If the loop bounds are constant non-negative literals and every picked
     // index is a fixed array indexed directly by this loop's counter within
     // the array's length, bounds hold statically: emit the single unchecked
@@ -4802,7 +4920,13 @@ struct Emitter {
         return true;
       }
     }
-    if (device() && has_device_collective(s->then_)) return false;
+    if (device() && has_device_collective(s->then_)) {
+      if (want_note) {
+        emit_opt_note(file->src, s->loc, "N0201", "versioned-for", vproc,
+                      "loop body contains device barrier or collective operation; skipping versioned_for loop duplication");
+      }
+      return false;
+    }
     std::string ok = "coax_ok" + n, lo = "coax_lo" + n, hi = "coax_hi" + n;
     line("int " + ok + " = 1;");
     std::map<const Stmt *, std::string> done;
@@ -5215,6 +5339,22 @@ struct Emitter {
     }
     current = p;
     current_ref_mask = by_ref_mask(p);
+    if (!device() && opts.notes && opts.optimization >= 1 && !verification && !check_binary && !n32 && file && file->src) {
+      for (int32_t i = 0; i < p->params.count; i++) {
+        Type pt = p->params[i].type;
+        if (!pt || pt->kind != TypeKind::view || pt->length == 1) continue;
+        bool may_alias = false;
+        for (int32_t j = 0; j < p->params.count; j++) {
+          if (i == j || !p->params[j].type || p->params[j].type->kind != TypeKind::view) continue;
+          if (p->params[j].type->elem == pt->elem) { may_alias = true; break; }
+        }
+        if (may_alias) {
+          emit_opt_note(file->src, p->loc, "N0202", "restrict", to_std(p->name),
+                        "slice parameter '" + to_std(p->params[i].name) +
+                            "' omits __restrict__: writable slice may alias another view parameter of the same element type");
+        }
+      }
+    }
     transaction_locals.clear();
     for(const auto &param:p->params)transaction_locals.push_back({param.name,param.type,true,true});
     mapping_active=true;debug_location=p->loc;
@@ -13178,6 +13318,7 @@ COAX_DEV void coax_am_moe_sum_gather(int64_t item, int64_t dim, int64_t n_used, 
 
 static std::string emit_cuda(const File *file, const EmitOptions &opts) {
   Emitter em{file, opts};
+  if (opts.notes) em.compute_ro_views();
   std::vector<const ProcDecl *> procs = cuda_procs(file);
   std::string functions, narrow_prototypes;
   g_narrow.clear();
@@ -13186,6 +13327,7 @@ static std::string emit_cuda(const File *file, const EmitOptions &opts) {
     if (!p->export_c || !p->params.count || p->params[0].type != T_INT) continue;
     Narrow &n = g_narrow[p];
     n.analyze(p);
+    if (opts.notes) emit_narrow_notes(file->src, p, n);
     if (!n.any) { g_narrow.erase(p); continue; }
     em.n32 = &n;
     functions += em.function(p);
@@ -13753,12 +13895,14 @@ std::string emit_metal_compute(const File *file, const EmitOptions &opts) {
     return "\n#pragma METAL fp contract(off)" + f + "#ifdef COAX_METAL_FAST_MATH\n#pragma METAL fp contract(fast)\n#endif\n";
   };
   g_narrow.clear();
+  if (opts.notes) em.compute_ro_views();
   for (const ProcDecl *p : procs) {
     if (!p->authority) any_non_authority = true;
     functions += emit_fn(p);
     if (!p->export_c || !p->params.count || p->params[0].type != T_INT) continue;
     Narrow &n = g_narrow[p];
     n.analyze(p);
+    if (opts.notes) emit_narrow_notes(file->src, p, n);
     if (!n.any) { g_narrow.erase(p); continue; }
     em.n32 = &n;
     functions += emit_fn(p);

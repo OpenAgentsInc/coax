@@ -249,6 +249,7 @@ static void native_mutants(File *file, const std::vector<Mutant> &mutants, const
   opts.library = false;
   opts.split = 0;
   opts.debug_info = false;
+  opts.notes = false;
   opts.metal = opts.cuda = opts.metal_compute = false;
   auto t0 = std::chrono::steady_clock::now();
   const char *parts_env = getenv("COAX_NATIVE_CHECKS_PARTS");

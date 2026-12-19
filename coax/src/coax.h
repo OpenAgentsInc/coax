@@ -852,9 +852,13 @@ struct EmitOptions {
   bool freestanding = false;  // --freestanding: ISO C11 freestanding headers only, coax_os_trap, zero libc
   bool no_float = false;  // --no-float (with --freestanding): refuse float types, literals and operations
   bool bpf = false;       // --bpf: restricted Linux eBPF C profile (no float/recursion/unbounded loops/heap, <=512B stack, fail-closed traps)
+  bool notes = false;     // --notes: emit optimization and lowering fallback notes on stderr
   int32_t split = 0;  // --split N: a --library unit's C as N translation units and a shared one (#12938)
   uint64_t split_unit = 512 << 10;  // --split-unit BYTES: one translation unit per this many bytes of procedures' C
 };
+extern bool g_opt_notes;
+void emit_opt_note(const Source *src, Loc loc, const char *code, const char *pass,
+                   const std::string &proc, const std::string &reason);
 bool lease_admit(const File *file);
 bool contract_admit(File *file, const EmitOptions &opts);
 bool ref_of_admit(File *file, const EmitOptions &opts);

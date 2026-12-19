@@ -13,13 +13,14 @@ const ErrorInfo ERRORS[] = {
     {"E0102", "retired in 0.3.0", "Was: floating-point literals are not supported. Floats arrived in 0.3.0."},
     {"E0103", "number has no digits after its base prefix", "0x and 0b must be followed by at least one digit of that base."},
     {"E0104", "integer literal does not fit in 64 bits", "Integer literals go up to 18446744073709551615 (the u64 maximum). Where the literal is used, it must also fit that type."},
-    {"E0105", "unknown escape in a string", "Strings support \\n \\t \\r \\0 \\\\ and \\\". Unicode and hex escapes are planned."},
+    {"E0105", "unknown escape in a string", "Strings support \\n \\t \\r \\0 \\\\ \\\" and two-digit \\xHH hex escapes."},
     {"E0106", "string is never closed", "A string ends with a \" on the same line. Strings cannot span lines yet."},
     {"E0107", "non-ASCII character outside a string or comment", "Identifiers and operators are ASCII. UTF-8 text belongs in strings and comments."},
     {"E0108", "unexpected character", "The character starts no token in Coax."},
     {"E0109", "bad floating-point literal", "The literal rounds to infinity (the largest f64 is about 1.8e308, the largest f32 about 3.4e38), or it is followed by something other than an f32 or f64 suffix."},
     {"E0110", "invalid character literal", "A character literal is one ASCII character or escape in single quotes ('a', '\\n', '\\''). It is an integer literal holding that byte, so it fits u8."},
     {"E0111", "lexer source or storage limit", "Source must fit signed 32-bit byte offsets and one-based EOF locations. Native lexer buffers must meet the Coax capacity contract."},
+    {"E0112", "bidirectional Unicode control character in source", "Trojan Source UTF-8 bidirectional override, embedding, isolate and Arabic Letter Mark bytes (U+202A..U+202E, U+2066..U+2069, U+061C) are rejected everywhere in Coax source, including inside comments and raw string literals, so visual order never diverges from parsed tokens. Remove the control bytes, or write literal bytes explicitly with \\x.. hex escapes."},
 
     // ---- E02xx: parser ----
     {"E0201", "expected a token", "The parser needed a specific token here, usually ';', ')' or '}'. For a missing ';' the caret points right after the previous token."},

@@ -412,9 +412,19 @@ static int test_command(File *file, uint64_t max_steps, const char *only, bool l
   g_check_reuse.ran += want_count;
   const bool native_shrunk = native_mode() == NativeMode::on && native_least() > 0 &&
                              total_selected >= native_least() && want_count > 0 && want_count < native_least();
+  if (g_opt_notes && total_selected > 0) emit_native_check_notes(file, selected, max_steps, false);
   // Native checks first (native_run.cpp); the evaluator runs the rest.
   if (native_mode() != NativeMode::off && g_evidence.path.empty() && !profile && (want_count > 0 || native_mode() == NativeMode::compare)) {
     native_run(file, want, max_steps);
+    if (g_opt_notes) {
+      for (size_t i = 0; i < n_checks; i++) {
+        if (!want[i] || i >= g_native.results.size() || g_native.results[i].state != NativeResult::refused) continue;
+        CheckDecl *c = file->checks[(int32_t)i];
+        const std::string cname = to_std(c->name);
+        emit_opt_note(file->src, c->loc, "N0101", "native-checks", cname,
+                      "check '" + cname + "' falls back to evaluator: native binary refused (" + g_native.results[i].what + ")");
+      }
+    }
     if (native_mode() == NativeMode::on) {
       if (prefilled.size() != n_checks) prefilled.assign(n_checks, PassedCheck{});
       std::set<const ProcDecl *> procedures(file->procs.begin(), file->procs.end());
