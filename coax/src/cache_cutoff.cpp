@@ -919,6 +919,8 @@ struct DeclHashTable {
       b.f64(p->ref_of->rel_tol);
       b.str_view(p->ref_of->target ? get_proc_key(p->ref_of->target) : "");
     }
+    b.b(p->has_stack_bound);
+    if (p->has_stack_bound) b.i64(p->stack_bound);
     visiting_iface.erase(p);
     std::string h = b.finish();
     proc_iface.emplace(p, h);
@@ -1529,11 +1531,12 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
   };
 
   bool unit0_checks_effects = file->has_transactions || file->has_contracts;
+  bool unit0_checks_stack = false;
   for (const ProcDecl *p : file->procs) {
     const ProcDecl *bp = p->origin ? p->origin : p;
-    if (source_unit_index(src, bp->loc) == 0 && (p->effect_present || p->pure_decl || p->ref_of != nullptr)) {
-      unit0_checks_effects = true;
-      break;
+    if (source_unit_index(src, bp->loc) == 0) {
+      if (p->effect_present || p->pure_decl || p->ref_of != nullptr) unit0_checks_effects = true;
+      if (p->has_stack_bound && !p->foreign) unit0_checks_stack = true;
     }
   }
 
@@ -1645,6 +1648,7 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
     }
     const int32_t ou = source_unit_index(src, p->loc);
     const bool body_influences_caller = exec_ctx || p->inline_c || has_borrowed_type(p->ret) ||
+                                        unit0_checks_stack ||
                                         (unit0_checks_effects && !p->effect_present && !p->pure_decl);
     if (ou > 0) {
       record_ext(ou, "proc", to_std(p->name), tbl->get_proc_key(p),

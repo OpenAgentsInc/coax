@@ -69,7 +69,7 @@ PS_Tag :: enum u32 {
 }
 PS_Loc :: struct {line:int;column:int;offset:int;}
 PS_Token :: struct {kind:u32;text:string;loc:PS_Loc;value:u64;floating:f64;width:int;raw_count:int;}
-PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;}
+PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;has_stack_bound:bool;stack_bound:int;stack_bound_loc:PS_Loc;}
 // peak: the deepest nesting entered, so a build near PS_DEPTH_LIMIT is reported before it fails.
 PS_State :: struct {pos:int;used:int;depth:int;code:string;loc:PS_Loc;fix:string;length:int;development:bool;peak:int;}
 PS_Result :: struct {ok:bool;root:int;}
@@ -564,6 +564,7 @@ PS_proc :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,name:PS_Token)->i
     else if d.text=="requires" || d.text=="ensures" {PS_contract_decl(t,n,s,out,id,d);}
     else if d.text=="refusal_only" {if n[id].refusal_only {PS_fail(s,out,d.loc,"E0210","#refusal_only is repeated","");return 0;}n[id].refusal_only=true;}
     else if d.text=="ref_of" {PS_ref_of_decl(t,n,s,out,id,d);}
+    else if d.text=="stack_bound" {PS_stack_bound_decl(t,n,s,out,id,d);}
     else if d.text=="export_c" {n[id].flag=true;}
     else if d.text=="inline" {if n[id].op==2 || n[id].op==3 {PS_fail(s,out,d.loc,"E0210","#inline cannot be combined with #bpf_helper","");return 0;}n[id].op=1;}  // #inline: the C lowering copies the body into each caller (op 1)
     else if d.text=="bpf_sec" {
@@ -642,6 +643,20 @@ PS_ref_of_decl :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,id:int,d:PS_To
     }
   }
   PS_expect(t,s,out,9,"after #ref_of arguments");
+}
+PS_STACK_BOUND_MAX :: cast(u64) 9223372036854775807;
+PS_stack_bound_decl :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,id:int,d:PS_Token) #effects(all) {
+  if n[id].has_stack_bound {PS_fail(s,out,d.loc,"E0949","#stack_bound is repeated","");}
+  else if !PS_at(t,s,8) {PS_fail(s,out,PS_peek(t,s,0).loc,"E0949","expected '(' after #stack_bound","");}
+  else {
+    PS_skip(t,s);arg:=PS_peek(t,s,0);
+    if arg.kind!=3 || arg.value>PS_STACK_BOUND_MAX {PS_fail(s,out,arg.loc,"E0949","#stack_bound requires a non-negative 64-bit integer byte limit","");}
+    else {
+      PS_skip(t,s);
+      if !PS_at(t,s,9) {PS_fail(s,out,PS_peek(t,s,0).loc,"E0949","expected ')' after #stack_bound byte limit","");}
+      else {PS_skip(t,s);n[id].has_stack_bound=true;n[id].stack_bound=cast(int)arg.value;n[id].stack_bound_loc=d.loc;}
+    }
+  }
 }
 PS_union :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,name:PS_Token)->int #effects(all) {
   id:=PS_new(n,s,out,PS_Tag.decl_union,name.loc);n[id].name=name.text;PS_skip(t,s);PS_expect(t,s,out,10,"to start the union alternatives");
@@ -5815,4 +5830,52 @@ PS_frame_test_tokens :: ()->[19]PS_Token #effects(all) {
   state[0]=PS_State.{};#assert PS_proc(flt_ulp[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0714" && state[0].loc.column==25;
   bad_tol:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="ref_of"},PS_Token.{kind=8},PS_Token.{kind=1,text="a"},PS_Token.{kind=14},PS_Token.{kind=1,text="abs_tol"},PS_Token.{kind=23},PS_Token.{kind=1,text="x",loc=PS_Loc.{column=29}},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
   state[0]=PS_State.{};#assert PS_proc(bad_tol[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0714" && state[0].loc.column==29;
+}
+#test "procedure #stack_bound directive parses valid bounds on Coax and #foreign procs and refuses E0949 errors" {
+  nodes:[32] PS_Node;state:[1] PS_State;message:[512] u8;
+  ok_coax:=[9] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="stack_bound",loc=PS_Loc.{line=3,column=9}},PS_Token.{kind=8},
+    PS_Token.{kind=3,value=16384},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  id:=PS_proc(ok_coax[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="tick"});
+  #assert id!=0 && state[0].code=="" && nodes[id].has_stack_bound && nodes[id].stack_bound==16384;
+  #assert nodes[id].stack_bound_loc.line==3 && nodes[id].stack_bound_loc.column==9;
+
+  // Zero and INT64_MAX bounds on a #foreign declaration
+  for bound:[2] u64.[0, 9223372036854775807] {
+    ok_for:=[9] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},
+      PS_Token.{kind=6,text="stack_bound",loc=PS_Loc.{line=5,column=17}},PS_Token.{kind=8},
+      PS_Token.{kind=3,value=bound},PS_Token.{kind=9},PS_Token.{kind=15},PS_Token.{}];
+    state[0]=PS_State.{};id=PS_proc(ok_for[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="clk"});
+    #assert id!=0 && state[0].code=="" && nodes[id].flag2 && nodes[id].has_stack_bound && nodes[id].stack_bound==cast(int)bound;
+    #assert nodes[id].stack_bound_loc.line==5 && nodes[id].stack_bound_loc.column==17;
+  }
+
+  // Duplicate #stack_bound
+  dup:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="stack_bound"},PS_Token.{kind=8},PS_Token.{kind=3,value=256},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="stack_bound",loc=PS_Loc.{line=2,column=11}},PS_Token.{kind=8},PS_Token.{kind=3,value=512},PS_Token.{kind=9},
+    PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(dup[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0949" && state[0].loc.line==2 && state[0].loc.column==11;
+
+  // Missing '('
+  no_lparen:=[7] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="stack_bound",loc=PS_Loc.{column=7}},
+    PS_Token.{kind=3,value=64,loc=PS_Loc.{column=20}},PS_Token.{kind=10,loc=PS_Loc.{column=24}},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(no_lparen[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0949" && state[0].loc.column==20;
+
+  // Non-integer (keyword, float, negative '-', empty '()') and overflow (> INT64_MAX)
+  for bad_kind:[4] u32.[2, 4, 35, 9] {
+    bad_val:=[9] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="stack_bound"},
+      PS_Token.{kind=8,loc=PS_Loc.{column=18}},PS_Token.{kind=bad_kind,loc=PS_Loc.{column=19}},PS_Token.{kind=9,loc=PS_Loc.{column=22}},
+      PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+    state[0]=PS_State.{};#assert PS_proc(bad_val[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0949" && state[0].loc.column==19;
+  }
+  overflow:=[9] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="stack_bound"},
+    PS_Token.{kind=8,loc=PS_Loc.{column=18}},PS_Token.{kind=3,value=cast(u64)9223372036854775807+1,loc=PS_Loc.{column=19}},PS_Token.{kind=9,loc=PS_Loc.{column=40}},
+    PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(overflow[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0949" && state[0].loc.column==19;
+
+  // Missing ')'
+  no_rparen:=[8] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="stack_bound"},
+    PS_Token.{kind=8},PS_Token.{kind=3,value=64,loc=PS_Loc.{column=19}},PS_Token.{kind=10,loc=PS_Loc.{column=22}},PS_Token.{kind=11,loc=PS_Loc.{column=24}},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(no_rparen[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0949" && state[0].loc.column==22;
 }

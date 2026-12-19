@@ -111,7 +111,7 @@ class TrustManifestCLI(unittest.TestCase):
         entry = self.work / "entry.coax"
         entry.write_text(
             '#load "lib.coax";\n'
-            "direct_c :: (x: int) -> int #foreign #effects(foreign);\n"
+            "direct_c :: (x: int) -> int #foreign #effects(foreign) #stack_bound(256);\n"
             "generic_c :: (v: u64) -> bool #foreign #effects(clock, foreign);\n"
             "unused_generic :: (x: $T) { dead_c(0); }\n"
             "wrap_generic :: (x: $T) -> bool {\n"
@@ -144,10 +144,12 @@ class TrustManifestCLI(unittest.TestCase):
         by_name = {f["name"]: f for f in doc["foreign_assumptions"]}
         self.assertEqual(by_name["direct_c"]["signature"], "(x: int) -> int")
         self.assertEqual(by_name["direct_c"]["effects"], ["foreign"])
+        self.assertEqual(by_name["direct_c"]["stack_bound_bytes"], 256)
         self.assertEqual(by_name["direct_c"]["witness_path"], ["entry", "direct_c"])
 
         self.assertEqual(by_name["defer_c"]["signature"], "(buf: [] const u8) -> int")
         self.assertEqual(by_name["defer_c"]["effects"], ["foreign", "reads"])
+        self.assertIsNone(by_name["defer_c"]["stack_bound_bytes"])
         self.assertEqual(by_name["defer_c"]["witness_path"], ["entry", "cleanup", "defer_c"])
         self.assertEqual(by_name["defer_c"]["declaration"]["unit"], str(lib.resolve()))
 

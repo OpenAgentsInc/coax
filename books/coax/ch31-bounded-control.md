@@ -40,8 +40,10 @@ the same machine. A deadline such as "every control step finishes within
 5. **Scratch.** Scratch comes from a caller-owned region
    ([chapter 6](ch06-memory.md)). Nothing escapes the call.
 6. **Stack bounds.** The compiler computes the stack bound per target from
-   the lowered form. A bound it can't compute is a refusal, not an estimate.
-   You compare it with native measurement.
+   the lowered form (`coax deps FILE.coax --stack [--proc NAME] [--release]`
+   and `#stack_bound(bytes)`, error `E0949`, run today on host C11 targets via
+   `$COAX_CC -c -fstack-usage`). A bound it can't compute is a refusal, not an
+   estimate. You compare it with native measurement.
 7. **Solvers.** Library code on top of the contract: iteration budgets,
    residuals and convergence status returned as results.
 

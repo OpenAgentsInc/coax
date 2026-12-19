@@ -481,7 +481,7 @@ bool parse_run(const std::string &payload, RunRequest *out) {
       const std::string &a = run.args[i];
       if (a == "--timings" || a == "--timings-json" || a == "--timings-table" || a == "--source-map" ||
           a == "--evidence" || a == "--profile" || a == "--split" || a == "--split-unit" || a == "-o" ||
-          a == "--profile-report" || a == "--no-check-cache") return "";
+          a == "--profile-report" || a == "--no-check-cache" || a == "--stack") return "";
       if (a == "--header" && i + 1 < run.args.size()) {
         *header_path_out = run.args[++i];
         key += "--header\x01\n";

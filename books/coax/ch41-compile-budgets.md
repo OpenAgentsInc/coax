@@ -247,7 +247,10 @@ largest checks brought value slots to 65% and every check's traversal
 under 75%. Two raised `#traversal` limits were then removed (#13094).
 
 Run with `--near-limit 60` while you work on a large unit, so a note
-appears before a refusal does.
+appears before a refusal does. For target-ABI runtime stack budgets across
+concrete call DAGs, inspect lowered C11 frames with
+`coax deps FILE.coax --stack [--proc NAME] [--release]` (`coax.stack.v1`) and
+enforce procedure ceilings with `#stack_bound(bytes)` (`E0949`).
 
 ## What remains planned
 

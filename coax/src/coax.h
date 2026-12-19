@@ -689,6 +689,9 @@ struct ProcDecl {
   int32_t old_count = 0;      // number of old(...) snapshots across #ensures
   Slice<ContractClause> contracts;
   RefOfSpec *ref_of = nullptr;
+  bool has_stack_bound = false;
+  int64_t stack_bound = 0;
+  Loc stack_bound_loc;
 };
 
 struct Field {
@@ -794,6 +797,7 @@ struct File {
   bool has_leases = false;
   bool has_contracts = false;
   bool has_ref_of = false;
+  bool has_stack_bounds = false;
   Str bpf_license;       // #bpf_license "..."; (defaults to "GPL" under --bpf)
   ~File();
   std::shared_ptr<CtMemory> ct_memory = std::make_shared<CtMemory>();
@@ -854,6 +858,7 @@ struct EmitOptions {
 bool lease_admit(const File *file);
 bool contract_admit(File *file, const EmitOptions &opts);
 bool ref_of_admit(File *file, const EmitOptions &opts);
+bool stack_admit(const File *file, const EmitOptions &opts);
 bool freestanding_admit(const File *file, const EmitOptions &opts);
 bool bpf_admit(const File *file, const EmitOptions &opts);
 std::string emit_c(const File *file, const EmitOptions &opts);

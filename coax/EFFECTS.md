@@ -58,7 +58,7 @@ trap obligations. The current native trap helper flushes/prints before aborting;
 those paths cannot be silently called nonblocking. No foreign-effect declarations
 or trusted resource exemptions are introduced by this pass.
 
-The report modes `--effects`, `--trust`, `--lowering`, `--declarations` and `--modules`
+The report modes `--effects`, `--trust`, `--stack`, `--lowering`, `--declarations` and `--modules`
 are mutually exclusive. `--proc` selects all concrete instances with that authored
 name; their instance keys and physical declarations distinguish them. Missing
 names and malformed/oversized graphs fail without publishing a partial JSON
@@ -89,10 +89,11 @@ COAX_EFFECTS_RECORD_DIR=/tmp/new-effects-native \
 
 R11 still needs reviewed foreign summaries, allocation/blocking/clock/random and
 atomic/region semantics, alias and escape reasoning, broader supported procedure
-forms and declared-versus-observed resource evidence. R14 additionally needs
-visible loop bounds, caller-owned scratch lifetimes, target-lowered stack bounds
-and error-path treatment before a bounded contract may be admitted. Units,
-frames, typed clocks and multirate schedules remain separate compiler work.
+forms and declared-versus-observed resource evidence. R14's target-lowered stack
+bounds and `#stack_bound(BYTES)` enforcement are implemented below (`coax.stack.v1`);
+visible loop bounds, caller-owned scratch lifetimes and error-path treatment remain
+before a full `#bounded` contract may be admitted. Units, frames, typed clocks and
+multirate schedules remain separate compiler work.
 
 ## Enforced source contracts (0.52)
 
@@ -143,8 +144,9 @@ Each `coax.trust.v1` document contains:
   `authority`, `module` owner (`null` when unowned) and `arithmetic` mode.
 - `foreign_assumptions`: sorted unique `#foreign` declarations transitively
   reachable from `roots`, each recording `name`, `declaration`
-  `{unit, line, column}`, resolved Coax `signature`, declared `effects`, and
-  shortest breadth-first `witness_path` (`[root_name, ..., foreign_name]`).
+  `{unit, line, column}`, resolved Coax `signature`, declared `effects`,
+  `stack_bound_bytes` (`int|null` from `#stack_bound(BYTES)`), and shortest
+  breadth-first `witness_path` (`[root_name, ..., foreign_name]`).
 - `unsafe_blocks`: `[]` (reserved in schema v1 for reachable `#unsafe` blocks).
 - `arithmetic_exemptions`: reachable physical units operating under
   `--arithmetic wrapping` (`unit`, `arithmetic`, sorted reachable `procedures`,
@@ -163,3 +165,56 @@ verifying `foreign_count == 0`, `unsafe_count == 0` and `wrapping_units == 0`
 confirms in a single deterministic check that the reachable closure links zero
 foreign C symbols and suppresses zero checked-arithmetic traps. Focused tests
 live in `coax/tests/trust.py`.
+
+## R14 target-lowered stack bounds (`coax.stack.v1` & `#stack_bound`)
+
+`coax deps FILE --stack [--proc NAME] [--release]` emits `coax.stack.v1`: a
+deterministic worst-case target-ABI stack report compiled from the lowered C11
+translation unit via `$COAX_CC -c -fstack-usage` (`-O0` debug by default, `-O2`
+with `--release`) joined against the concrete resolved call graph (including
+monomorphized generic instances, inline `defer` cleanup locals, `#requires` /
+`#ensures` contract wrappers, and runtime trap/init/transaction C helpers).
+
+```shell
+coax/bin/coax deps app.coax --stack
+coax/bin/coax deps app.coax --stack --proc control_tick --release
+```
+
+Procedures and `#foreign` declarations may declare `#stack_bound(BYTES)` with a
+non-negative 64-bit integer byte limit:
+
+```jai
+clock_read_ns :: () -> u64 #foreign #effects(foreign, clock) #stack_bound(256);
+
+control_tick :: (state: [] ControlState) #effects(reads, writes, traps) #stack_bound(16384) {
+  // ...
+}
+```
+
+- On a `#foreign` declaration, `#stack_bound(BYTES)` records a trusted native
+  stack summary (surfaced as `stack_bound_bytes` in `coax.trust.v1`; when C11
+  `#requires` / `#ensures` contracts wrap a `#foreign` symbol, the wrapper frame
+  from `-fstack-usage` is added to `BYTES`).
+- On a Coax procedure (including concrete generic specializations), `coax build`,
+  `coax lib`, `coax run` and `coax deps --stack` verify under the active target
+  and optimization profile that the transitive call closure is acyclic, contains
+  zero `dynamic` stack frames (`alloca` / VLAs), reaches no `#foreign`
+  declaration lacking `#stack_bound`, and satisfies `max_total_bytes <= BYTES` —
+  refusing with `E0949` and the exact offending witness call chain with
+  per-frame byte counts.
+
+Each `coax.stack.v1` document contains:
+
+- `schema`: `"coax.stack.v1"`.
+- `compiler`: `{ "version": "coax0 ...", "sha256": "<64-hex>|null" }`.
+- `cc`: `{ "command", "version", "profile": "debug" | "release", "opt_flag" }`.
+- `target`: target triple reported by `$COAX_CC -dumpmachine`.
+- `roots`: sorted concrete root descriptors (`proc`, `instance_key`, `c_symbol`,
+  `file`, `line`, `declared_stack_bound`, `status` in `"bounded"` |
+  `"recursive"` | `"dynamic_frame"` | `"foreign_unbounded"`, `self_bytes`,
+  `max_total_bytes`, `within_bound`, `unbounded_reason`, and `witness_chain`
+  entries `{proc, c_symbol, kind, file, line, self_bytes, cumulative_bytes}`).
+- `summary`: `{ "root_count", "bounded_count", "recursive_count",
+  "dynamic_frame_count", "foreign_unbounded_count", "violated_bound_count" }`.
+
+Focused tests live in `coax/tests/stack_bound.py`.

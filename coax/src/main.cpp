@@ -892,7 +892,7 @@ static bool import_protos(Source *src, const EmitOptions &opts, std::vector<Toke
   return true;
 }
 
-enum class Output : uint8_t { none, c, header, layout, deps, declarations, modules, lowering, effects, trust, script, script_face };
+enum class Output : uint8_t { none, c, header, layout, deps, declarations, modules, lowering, effects, trust, stack, script, script_face };
 
 // `coax deps --declarations` (schema coax.declarations.v1): each unit's
 // logical owner, every top-level declaration's nominal ID and every resolved
@@ -2517,6 +2517,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     if(ok){TimedPhase phase{"effect contracts"};ok=effect_contracts(file,opts);}
     if(ok)ok=contract_admit(file,opts);
     if(ok)ok=ref_of_admit(file,opts);
+    if(ok)ok=stack_admit(file,opts);
     if(ok)record_tree_costs(file);
     // --run-steps overrides the entry file's #run_steps; either replaces the default.
     if(opts.run_steps_given || !file->run_steps) file->run_steps=opts.run_steps;
@@ -2529,7 +2530,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
 }
 
 static bool compile(const char *path, const EmitOptions &opts, Output what, std::string *text, int library = 0,
-                    const std::string *header_path = nullptr) {
+                    const std::string *header_path = nullptr, bool verify_stack_bounds = false) {
   Source src;
   Arena arena;
   File file;
@@ -2549,7 +2550,10 @@ static bool compile(const char *path, const EmitOptions &opts, Output what, std:
   TimedPhase phase{"emit"};
   if(!g_timings.source_map.empty() && !write_file(g_timings.source_map,emit_debug_map(&file))) {fprintf(stderr,"coax: cannot write source map '%s'\n",g_timings.source_map.c_str());return false;}
   for(const ProcDecl *p:file.procs)if(p->origin)g_timings.instances++;
-  if (what == Output::c) {*text=emit_c(&file,opts);g_timings.generated_bytes=text->size();g_timings.instance_bytes=g_instance_c_bytes;}
+  if (what == Output::c) {
+    if (verify_stack_bounds && !stack_bound_verify(&src, &file, opts)) return false;
+    *text=emit_c(&file,opts);g_timings.generated_bytes=text->size();g_timings.instance_bytes=g_instance_c_bytes;
+  }
   else if (what == Output::header) *text = emit_header(&file);
   else if (what == Output::layout) *text = layout_report(&file);
   else if (what == Output::declarations) *text = declarations_report(&src, &file);
@@ -2557,6 +2561,7 @@ static bool compile(const char *path, const EmitOptions &opts, Output what, std:
   else if (what == Output::lowering) *text = lowering_report(&src, &file, opts);
   else if (what == Output::effects) {if(!effects_report(&src,&file,opts,g_lower_proc,text))return false;}
   else if (what == Output::trust) {if(!trust_report(&src,&file,opts,g_lower_proc,compiler_hash(),text))return false;}
+  else if (what == Output::stack) {if(!stack_report(&src,&file,opts,g_lower_proc,compiler_hash(),text))return false;}
   else if (what == Output::script || what == Output::script_face) {if(!script_report(&file,what==Output::script_face,text))return false;}
   else if (what == Output::deps) {
     *text="{\"schema_version\":1,\"run_steps\":" + std::to_string(file.run_steps) + ",\"aggregate_slot_limit\":" + std::to_string(CtMemory::max_slots()) + ",\"aggregate_container_limit\":" + std::to_string(CtMemory::max_containers()) + ",\"aggregate_traversal_limit\":" + std::to_string(g_traversal_limit ? g_traversal_limit : CB_traversal_limit()) + ",\"string_live_byte_limit\":" + std::to_string(CB_string_live_limit()) + ",\"string_materialization_work_limit\":" + std::to_string(CB_string_work_limit()) + ",\"sources\":[";
@@ -2594,7 +2599,7 @@ static std::string strip_ext(const std::string &p) {
 static int build(const char *path, const std::string &exe, const EmitOptions &opts, bool keep_c) {
   for(const auto &name:{exe,exe+".c",exe+".o"})if(!profile_destination_disjoint(name))return 1;
   std::string c;
-  if (!compile(path, opts, Output::c, &c, opts.library ? 1 : 0)) return 1;
+  if (!compile(path, opts, Output::c, &c, opts.library ? 1 : 0, nullptr, true)) return 1;
   std::string c_path = exe + ".c";
   if (!write_file(c_path, c)) {
     fprintf(stderr, "coax: cannot write '%s'\n", c_path.c_str());
@@ -2654,6 +2659,7 @@ static int usage() {
           "       coax deps    file.coax --lowering [--proc NAME]  JSON ordered lowering: operations, traps, sequencing\n"
           "       coax deps    file.coax --effects [--proc NAME]   JSON transitive may-effects and witness paths\n"
           "       coax deps    file.coax --trust [--proc NAME]     JSON TCB and axiom manifest (coax.trust.v1)\n"
+          "       coax deps    file.coax --stack [--proc NAME] [--release]  JSON target-ABI call-DAG stack bounds (coax.stack.v1)\n"
           "       coax deps    file.coax --modules                 JSON module content and dependency revisions\n"
           "       coax compat OLD NEW [--baseline BASE]  compare concrete published surfaces\n"
           "       coax compat --emit MODULE.coax           retain native LP64 compatibility manifest\n"
@@ -2939,7 +2945,7 @@ static int main_impl(int argc, char **argv) {
   std::string arithmetic,optimization,build_profile;
   MutationOptions mutation;
   bool keep_c = false;
-  bool declarations = false, modules = false, lowering = false, effects = false, trust = false, proc_seen = false, script_face = false;
+  bool declarations = false, modules = false, lowering = false, effects = false, trust = false, stack = false, proc_seen = false, script_face = false;
   bool run_steps_seen = false;
   uint64_t steps = TEST_STEPS;
   const char *only = nullptr;
@@ -3070,11 +3076,12 @@ static int main_impl(int argc, char **argv) {
     else if (a == "--evidence" && (cmd == "test" || cmd == "mutate") && i + 1 < argc && g_evidence.path.empty() && *argv[i + 1] && argv[i + 1][0] != '-')
       g_evidence.path = argv[++i];
     else if (a == "--keep-c") keep_c = true;
-    else if (a == "--declarations" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust) declarations = true;
-    else if (a == "--modules" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust) modules = true;
-    else if (a == "--lowering" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust) lowering = true;
-    else if (a == "--effects" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust) effects=true;
-    else if (a == "--trust" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust) trust = true;
+    else if (a == "--declarations" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) declarations = true;
+    else if (a == "--modules" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) modules = true;
+    else if (a == "--lowering" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) lowering = true;
+    else if (a == "--effects" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) effects=true;
+    else if (a == "--trust" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) trust = true;
+    else if (a == "--stack" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) stack = true;
     else if (a == "--proc" && cmd == "deps" && !proc_seen && i + 1 < argc && *argv[i + 1] && argv[i + 1][0] != '-') { g_lower_proc = argv[++i]; proc_seen = true; }
     else if (a == "--face" && cmd == "script" && !script_face) script_face = true;
     else if (a == "--target" && (cmd == "deps" || cmd == "layout") && i + 1 < argc) g_target = argv[++i];
@@ -3150,7 +3157,7 @@ static int main_impl(int argc, char **argv) {
     else if (cmd == "query" && !query.form.empty() && query.name.empty() && a.size() && a[0] != '-') query.name = a;
     else return usage();
   }
-  if (proc_seen && !lowering && !effects && !trust) return usage();
+  if (proc_seen && !lowering && !effects && !trust && !stack) return usage();
   if (cmd == "query" && (query.form.empty() || (query.form != "exports" && query.name.empty()))) return usage();
   if (!input || (!header.empty() && cmd != "c")) return usage();
   if (opts.no_float && !opts.freestanding) {
@@ -3364,7 +3371,7 @@ static int main_impl(int argc, char **argv) {
     return 0;
   }
   if (cmd == "layout" || cmd == "deps") {
-    if (!compile(input, opts, cmd == "deps" ? (declarations ? Output::declarations : modules ? Output::modules : lowering ? Output::lowering : effects ? Output::effects : trust ? Output::trust : Output::deps) : Output::layout, &text, 2)) return 1;
+    if (!compile(input, opts, cmd == "deps" ? (declarations ? Output::declarations : modules ? Output::modules : lowering ? Output::lowering : effects ? Output::effects : trust ? Output::trust : stack ? Output::stack : Output::deps) : Output::layout, &text, 2)) return 1;
     fwrite(text.data(), 1, text.size(), stdout);
     return 0;
   }

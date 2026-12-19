@@ -15600,4 +15600,325 @@ std::string emit_debug_map(const File *file) {
   }
   return out+"]}\n";
 }
+
+struct StackProcCInfo {
+  const ProcDecl *proc = nullptr;
+  std::string c_symbol;
+  std::string wrapper_c_symbol;
+  std::vector<std::string> helper_calls;
+};
+
+struct StackCPlan {
+  std::string c_source;
+  bool has_c_main_wrapper = false;
+  std::string main_body_symbol;
+  std::vector<StackProcCInfo> procs;
+  std::map<std::string, std::vector<std::string>> runtime_helper_edges;
+};
+
+namespace {
+void strip_c_comments_and_literals(const std::string &src, std::string *clean) {
+  clean->assign(src.size(), ' ');
+  size_t i = 0;
+  const size_t n = src.size();
+  while (i < n) {
+    if (i + 1 < n && src[i] == '/' && src[i + 1] == '/') {
+      while (i < n && src[i] != '\n') i++;
+      continue;
+    }
+    if (i + 1 < n && src[i] == '/' && src[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) {
+        if (src[i] == '\n') (*clean)[i] = '\n';
+        i++;
+      }
+      if (i + 1 < n) i += 2;
+      continue;
+    }
+    if (src[i] == '"' || src[i] == '\'') {
+      const char q = src[i++];
+      while (i < n) {
+        if (src[i] == '\\') { i += (i + 1 < n) ? 2 : 1; continue; }
+        if (src[i] == '\n') { (*clean)[i] = '\n'; i++; break; }
+        if (src[i++] == q) break;
+      }
+      continue;
+    }
+    (*clean)[i] = src[i];
+    i++;
+  }
+}
+
+void collect_clean_coax_calls(std::string_view text, std::vector<std::string> *out) {
+  auto is_id = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+  const char *d = text.data();
+  const size_t n = text.size();
+  std::set<std::string> seen;
+  for (size_t i = 0; i < n;) {
+    if (!is_id(d[i]) || (i > 0 && is_id(d[i - 1]))) { i++; continue; }
+    size_t j = i + 1;
+    while (j < n && is_id(d[j])) j++;
+    size_t k = j;
+    while (k < n && (d[k] == ' ' || d[k] == '\t')) k++;
+    if (k < n && d[k] == '(' && j - i > 5 && memcmp(d + i, "coax_", 5) == 0) {
+      seen.emplace(d + i, j - i);
+    }
+    i = j;
+  }
+  out->assign(seen.begin(), seen.end());
+}
+
+void collect_runtime_helper_defs(const std::string &runtime_src,
+                                 std::map<std::string, std::vector<std::string>> *edges_out) {
+  std::string clean;
+  strip_c_comments_and_literals(runtime_src, &clean);
+  auto is_id = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+  const size_t n = clean.size();
+  size_t i = 0;
+  while (i < n) {
+    if (clean[i] == '#') {
+      while (i < n && clean[i] != '\n') {
+        if (clean[i] == '\\' && i + 1 < n && clean[i + 1] == '\n') i += 2;
+        else i++;
+      }
+      continue;
+    }
+    if (clean[i] != '{') { i++; continue; }
+    // Walk backwards from '{' across ') ... coax_name(' to identify helper definition name.
+    size_t b = i;
+    while (b > 0 && std::isspace((unsigned char)clean[b - 1])) b--;
+    std::string def_name;
+    if (b > 0 && clean[b - 1] == ')') {
+      int pdepth = 0;
+      size_t p = b;
+      while (p > 0) {
+        p--;
+        if (clean[p] == ')') pdepth++;
+        else if (clean[p] == '(') {
+          pdepth--;
+          if (pdepth == 0) break;
+        }
+      }
+      if (pdepth == 0) {
+        size_t ne = p;
+        while (ne > 0 && std::isspace((unsigned char)clean[ne - 1])) ne--;
+        size_t ns = ne;
+        while (ns > 0 && is_id(clean[ns - 1])) ns--;
+        if (ne - ns > 5 && clean.compare(ns, 5, "coax_") == 0) def_name = clean.substr(ns, ne - ns);
+      }
+    }
+    int depth = 1;
+    const size_t body_start = i + 1;
+    i++;
+    while (i < n && depth > 0) {
+      if (clean[i] == '{') depth++;
+      else if (clean[i] == '}') depth--;
+      i++;
+    }
+    const size_t body_end = (i > 0 && depth == 0) ? (i - 1) : i;
+    if (!def_name.empty() && body_end >= body_start) {
+      std::vector<std::string> calls;
+      collect_clean_coax_calls(std::string_view(clean.data() + body_start, body_end - body_start), &calls);
+      auto &vec = (*edges_out)[def_name];
+      for (const std::string &c : calls) if (c != def_name) vec.push_back(c);
+    }
+  }
+  for (const char *op : {"add", "sub", "mul", "neg", "div", "mod", "shl", "shr"}) {
+    for (const char *ty : {"s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64"}) {
+      (*edges_out)[std::string("coax_") + op + "_" + ty].push_back("coax_trap");
+    }
+  }
+  for (auto &[_, vec] : *edges_out) {
+    std::sort(vec.begin(), vec.end());
+    vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+  }
+}
+} // namespace
+
+StackCPlan emit_c_for_stack(const File *file, const EmitOptions &in_opts, const std::unordered_set<const ProcDecl *> &root_procs) {
+  EmitOptions opts = in_opts;
+  opts.split = 0;
+  opts.cuda = false;
+  opts.metal = false;
+  opts.metal_compute = false;
+
+  StackCPlan plan;
+  Emitter em{file, opts};
+  bool prune_active = false;
+  std::unordered_set<const ProcDecl *> reached = reachable_procs(file, opts, &prune_active);
+  std::set<const ProcDecl *> called = prune_active ? std::set<const ProcDecl *>{} : called_instances(file);
+
+  // Also ensure every requested stack root and its transitive callees are emitted.
+  if (!root_procs.empty()) {
+    std::vector<const ProcDecl *> work;
+    auto push_proc = [&](const ProcDecl *p) {
+      if (!p || p->check_unit) return;
+      if (prune_active) {
+        if (reached.insert(p).second) work.push_back(p);
+      } else {
+        if (p->origin) called.insert(p);
+        if (reached.insert(p).second) work.push_back(p);
+      }
+    };
+    for (const ProcDecl *r : root_procs) push_proc(r);
+    std::function<void(const Expr *)> walk_e = [&](const Expr *e) {
+      if (!e) return;
+      if (e->kind == ExprKind::call && e->proc) push_proc(e->proc);
+      walk_e(e->lhs); walk_e(e->rhs); walk_e(e->third);
+      for (const Expr *a : e->args) walk_e(a);
+      for (const FieldInit &f : e->fields) walk_e(f.value);
+    };
+    std::function<void(const Stmt *)> walk_s = [&](const Stmt *st) {
+      if (!st) return;
+      walk_e(st->expr); walk_e(st->expr2); walk_e(st->target);
+      for (const Stmt *c : st->body) walk_s(c);
+      walk_s(st->then_); walk_s(st->else_);
+      for (const SwitchCase *arm : st->cases) walk_s(arm->body);
+    };
+    while (!work.empty()) {
+      const ProcDecl *p = work.back();
+      work.pop_back();
+      for (const ContractClause &c : p->contracts) walk_e(c.expr);
+      walk_s(p->body);
+    }
+  }
+
+  auto emitted = [&](const ProcDecl *p) {
+    return !p->check_unit && (prune_active ? reached.count(p) != 0 : (!p->origin || called.count(p)));
+  };
+
+  bool has_main = false;
+  std::string main_body_sym;
+  for (const ProcDecl *p : file->procs) {
+    if (!p->foreign && !p->check_unit && str_eq(p->name, "main")) {
+      has_main = true;
+      main_body_sym = em.proc_name(p);
+    }
+  }
+  plan.has_c_main_wrapper = !opts.library && !opts.bpf && has_main;
+  plan.main_body_symbol = main_body_sym;
+
+  std::unordered_set<std::string> proc_syms;
+  for (const ProcDecl *p : file->procs) {
+    if (!emitted(p)) continue;
+    proc_syms.insert(em.proc_name(p));
+    if (!p->foreign) proc_syms.insert(em.ref_proc_name(p));
+    if (p->foreign && !opts.bpf && p->contracts.count > 0) proc_syms.insert(em.foreign_contract_name(p));
+  }
+
+  std::string functions;
+  std::vector<std::string> keep_syms;
+  for (const ProcDecl *p : file->procs) {
+    if (!emitted(p)) continue;
+    std::string fn = em.function(p);
+    functions += fn;
+
+    StackProcCInfo info;
+    info.proc = p;
+    if (p->foreign) {
+      info.c_symbol = em.proc_name(p);
+      if (!opts.bpf && p->contracts.count > 0) {
+        info.wrapper_c_symbol = em.foreign_contract_name(p);
+        if (root_procs.count(p) && !opts.split) keep_syms.push_back(info.wrapper_c_symbol);
+      }
+    } else {
+      const uint64_t rmask = em.by_ref_mask(p);
+      info.c_symbol = rmask ? em.ref_proc_name(p) : em.proc_name(p);
+      const bool is_static = !p->export_c && p->bpf_sec.count == 0;
+      const bool covered_by_main = plan.has_c_main_wrapper && str_eq(p->name, "main");
+      if (is_static && !covered_by_main && root_procs.count(p)) {
+        keep_syms.push_back(info.c_symbol);
+      }
+    }
+    if (!fn.empty()) {
+      std::string clean_fn;
+      strip_c_comments_and_literals(fn, &clean_fn);
+      const size_t open_brace = clean_fn.find('{');
+      if (open_brace != std::string::npos) {
+        std::vector<std::string> raw_calls;
+        collect_clean_coax_calls(std::string_view(clean_fn.data() + open_brace, clean_fn.size() - open_brace), &raw_calls);
+        for (const std::string &c : raw_calls) {
+          if (!proc_syms.count(c)) info.helper_calls.push_back(c);
+        }
+      }
+    }
+    plan.procs.push_back(std::move(info));
+  }
+
+  std::vector<Type> all;
+  collect_types(file, &all);
+  std::string hosted = (opts.library && !opts.bpf) ? state_defaults(file, em) : std::string();
+  const std::string init_uses = functions + hosted;
+  std::string inits = init_functions(file, em, nullptr, &all, &init_uses, opts.library && !opts.bpf);
+  const std::string uses = inits + init_uses;
+  std::string shows = opts.freestanding ? std::string() : show_functions(file, em, &uses, nullptr, &all);
+
+  TypeWriter types;
+  types.forward_structs(file);
+  for (Type t : all) types.need(t);
+  types.layout_asserts(file);
+
+  const std::string view_uses = uses + shows;
+  std::string runtime_helpers;
+  std::string s = "/* Generated by coax0 for -fstack-usage verification. */\n";
+  if (opts.bpf) {
+    s += BPF_RUNTIME;
+    runtime_helpers += BPF_RUNTIME;
+  } else {
+    s += "static const char *coax_source_path = \"" + escape_path(file->src->path) + "\";\n";
+    std::string sr = source_runtime(file, false, opts.freestanding, opts.no_float);
+    s += sr;
+    runtime_helpers += sr;
+  }
+  if (em.strict_math) { std::string sm = strict_math_runtime(opts.freestanding); s += sm; runtime_helpers += sm; }
+  if (em.transactions) { std::string tx = transaction_runtime(); s += tx; runtime_helpers += tx; }
+  if (em.erasure) { s += ZERO_RUNTIME; runtime_helpers += ZERO_RUNTIME; }
+  if (em.barrier) { s += BARRIER_RUNTIME; runtime_helpers += BARRIER_RUNTIME; }
+  if (em.inlined) { s += INLINE_RUNTIME; runtime_helpers += INLINE_RUNTIME; }
+  if (em.wrapping) { s += WRAP_RUNTIME; runtime_helpers += WRAP_RUNTIME; }
+  if (em.intops) { s += INTOPS_RUNTIME; runtime_helpers += INTOPS_RUNTIME; }
+  if (em.versioned) { s += IV_RUNTIME; runtime_helpers += IV_RUNTIME; }
+  s += "#define COAX_LAYOUT(c, m) _Static_assert(c, m)\n";
+  s += "\n/* Types */\n" + types.out;
+  if (em.wide) { s += WIDE_RUNTIME; runtime_helpers += WIDE_RUNTIME; }
+  std::string vh = view_helpers(&view_uses, opts.bpf);
+  s += vh;
+  runtime_helpers += vh;
+  if (em.transactions) { std::string tc = transaction_captures(types.done); s += tc; runtime_helpers += tc; }
+  if (!em.ct_values.empty()) {
+    s += "\n/* Values computed at compile time */\n";
+    for (size_t i = 0; i < em.ct_values.size(); i++) {
+      const Expr *e = em.ct_values[i];
+      s += "static const " + c_type(e->type) + " coax_k" + std::to_string(i) + " = " + em.init_list(*e->ct) + ";\n";
+    }
+  }
+  s += "\n" + inits + shows + "\n";
+  runtime_helpers += inits;
+  runtime_helpers += shows;
+  runtime_helpers += hosted;
+
+  for (const ProcDecl *p : file->procs) if (emitted(p)) {
+    s += em.prototype(p) + ";\n";
+    if (p->foreign && !opts.bpf && p->contracts.count > 0) s += em.foreign_contract_prototype(p) + ";\n";
+  }
+  s += functions;
+  s += hosted;
+  if (!keep_syms.empty()) {
+    s += "\n#if defined(__GNUC__)\n__attribute__((used))\n#endif\nstatic const void * const coax_su_keep_[] = {";
+    for (size_t i = 0; i < keep_syms.size(); i++) {
+      if (i) s += ", ";
+      s += "(const void *)&" + keep_syms[i];
+    }
+    s += "};\n";
+  }
+  if (opts.bpf) {
+    std::string lic = file->bpf_license.count ? to_std(file->bpf_license) : std::string("GPL");
+    s += "\nchar _license[] SEC(\"license\") = \"" + escape_path(lic) + "\";\n";
+  }
+  if (plan.has_c_main_wrapper) s += "\nint main(void) {\n  coax_p_main();\n  return 0;\n}\n";
+
+  collect_runtime_helper_defs(runtime_helpers, &plan.runtime_helper_edges);
+  plan.c_source = std::move(s);
+  return plan;
+}
 } // namespace coax
