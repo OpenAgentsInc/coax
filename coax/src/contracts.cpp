@@ -259,7 +259,12 @@ bool validate_proc_contracts(const File *file, ProcDecl *p, const EmitOptions &o
           error_at(file->src, e->loc, "E0945", "old(expr) is valid only directly inside #ensures(...)");
           ok = false;
         } else {
-          if (contract_holds_borrow(e->type)) {
+          if (type_is_linear(e->type)) {
+            error_at(file->src, e->loc, "E0927",
+                     "old(expr) cannot snapshot move-only @linear value of type '" + std::string(type_name(e->type)) + "'",
+                     "snapshot non-linear scalar or value fields instead (e.g. old(ticket.slot) or old(ticket.epoch))");
+            ok = false;
+          } else if (contract_holds_borrow(e->type)) {
             error_at(file->src, e->loc, "E0946",
                      "old(expr) cannot snapshot '" + std::string(type_name(e->type)) +
                          "' because it contains a borrowed view or string",

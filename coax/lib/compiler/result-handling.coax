@@ -108,7 +108,7 @@ CF_Context :: struct {c:CK_Context;flow:RF_Context;state:[]CF_State;}
  nodes[3]=CK_Node.{kind=CK_Tag.param,type=16};nodes[5]=CK_Node.{kind=CK_Tag.stmt_range,a=6,b=7,c=8};nodes[6]=CK_Node.{kind=CK_Tag.expr_int,type=11};nodes[7]=nodes[6];nodes[8]=CK_Node.{kind=CK_Tag.stmt_block,head=9};nodes[9]=CK_Node.{kind=CK_Tag.stmt_expr,a=10};nodes[10]=CK_Node.{kind=CK_Tag.expr_or_else,type=11,a=11,b=12};nodes[11]=CK_Node.{kind=CK_Tag.expr_ident,type=16,borrow_binding=3,loc=CK_Loc.{line=93,column=13}};nodes[12]=nodes[6];
  CF_stmt(f,5);#assert !ck[0].fatal && ck[0].error_count==1 && errors[0].code=="E0909" && errors[0].loc.line==93 && errors[0].loc.column==13 && ck[0].depth==0;
 }
-CF_result :: (c:CK_Context,t:int)->bool #effects(all) {return c.types[t].kind==CK_Kind.result;}
+CF_result :: (c:CK_Context,t:int)->bool #effects(all) {return c.types[t].kind==CK_Kind.result && !CK_linear_type(c,t);}
 CF_has_results :: (c:CK_Context)->bool #effects(all) {for i:16..<c.state[0].type_count {if CF_result(c,i) {return true;}}return false;}
 CF_ok :: (f:CF_Context)->bool #effects(all) {return !f.c.state[0].fatal && f.c.state[0].error_count==0 && f.flow.state[0].reason==RF_Reason.ok;}
 // No flow slots means inventory only; allocated slots enable registration.
@@ -343,4 +343,15 @@ CK_results :: (c:CK_Context) #effects(all) {
  nodes:[24]CK_Node;types:[24]CK_Type;errors:[8]CK_Error;bytes:[512]u8;work:[128]int;state:=[1]CK_State.[CK_State.{used=20,type_count=17}];c:=CK_Context.{nodes=nodes[..],types=types[..],errors=errors[..],bytes=bytes[..],state=state[..],result_work=work[..]};for i:0..<16 {types[i]=CK_builtin(i);}types[16]=CK_Type.{kind=CK_Kind.result,elem=11,sum_error=12};
  nodes[2]=CK_Node.{kind=CK_Tag.proc,type=1,head=3,b=4};nodes[3]=CK_Node.{kind=CK_Tag.param,type=16};nodes[4]=CK_Node.{kind=CK_Tag.stmt_block,head=5};nodes[5]=CK_Node.{kind=CK_Tag.stmt_while,a=6,c=11,decreases_head=10,next=12};nodes[6]=CK_Node.{kind=CK_Tag.expr_bool,type=2};nodes[10]=CK_Node.{kind=CK_Tag.expr_int,type=11,next=7};nodes[7]=CK_Node.{kind=CK_Tag.expr_or_else,type=11,a=8,b=9};nodes[8]=CK_Node.{kind=CK_Tag.expr_ident,type=16,borrow_binding=3,loc=CK_Loc.{line=52,column=9}};nodes[9]=CK_Node.{kind=CK_Tag.expr_int,type=11};nodes[11]=CK_Node.{kind=CK_Tag.stmt_block};nodes[12]=CK_Node.{kind=CK_Tag.stmt_return};
  CK_result_proc(c,2);#assert state[0].error_count==1 && errors[0].code=="E0909" && errors[0].loc.line==52;
+}
+#test "Results carrying linear payloads defer handling obligations to the linear checker" {
+ nodes:[8]CK_Node;types:[18]CK_Type;state:=[1]CK_State.[CK_State.{used=5,type_count=18}];
+ c:=CK_Context.{nodes=nodes[..],types=types[..],state=state[..]};
+ for i:0..<16 {types[i]=CK_builtin(i);}
+ nodes[2]=CK_Node.{kind=CK_Tag.struct_,name="Ticket",linear_decl=true};
+ types[16]=CK_Type.{kind=CK_Kind.struct_,decl=2};
+ types[17]=CK_Type.{kind=CK_Kind.result,elem=16,sum_error=12};
+ #assert !CF_result(c,17);
+ nodes[2].linear_decl=false;
+ #assert CF_result(c,17);
 }

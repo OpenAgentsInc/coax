@@ -1,0 +1,1080 @@
+// Fixed-capacity generational slab allocator over caller-owned slices.
+//
+// Each SlabPool($T) partitions its backing slots[0..<high] into Live, Free, and
+// Retired entries with an intrusive O(1) LIFO freelist threaded through
+// SlabSlot.next_free (1-based link; 0 = nil) so zero-initialized backing arrays
+// are immediately valid without heap allocation or auxiliary index buffers.
+//
+// Live epochs start at 1 and advance monotonically on every free via add_sat.
+// Freeing a slot at SLAB_MAX_EPOCH (u32 max) transitions it permanently to
+// SlabSlotKind.Retired rather than wrapping or returning it to the freelist, so
+// stale or forged tickets never alias a future allocation.
+//
+// Linear ownership (#27): SlabTicket($T) is a @linear move-only token
+// { slot: u32, epoch: u32 }. Non-consuming inspection and mutation borrow via
+// `ref ticket: SlabTicket($T)` (slab_has_ticket, slab_get_ticket, slab_set_ticket)
+// or scalar (slot, epoch) observers, while slab_free consumes the ticket once.
+#module "coax.mem.slab";
+#export SLAB_MAX_EPOCH, SlabErr, SlabSlotKind, SlabSlot, SlabState, SlabTicket, SlabPool,
+  slab_init, slab_valid, slab_check, slab_capacity, slab_high, slab_live_count,
+  slab_free_count, slab_retired_count, slab_available, slab_can_alloc,
+  slab_has, slab_has_ticket, slab_alloc, slab_get, slab_get_ticket,
+  slab_set, slab_set_ticket, slab_free;
+#authority;
+
+SLAB_MAX_EPOCH :: cast(u32) 4294967295;
+
+SlabErr :: enum u8 {
+  Full;
+  InvalidTicket;
+  CorruptPool;
+}
+
+SlabSlotKind :: enum u8 {
+  Uninit;
+  Free;
+  Live;
+  Retired;
+}
+
+SlabSlot :: struct($T: copyable) {
+  value: $T;
+  epoch: u32 #counter;
+  next_free: int;
+  kind: SlabSlotKind;
+}
+
+SlabState :: struct {
+  high: int;
+  live_count: int;
+  free_count: int;
+  retired_count: int;
+  free_head: int;
+}
+
+SlabTicket :: struct($T: copyable) @linear {
+  slot: u32;
+  epoch: u32;
+}
+
+SlabPool :: struct($T: copyable) {
+  slots: [] SlabSlot($T);
+  state: [] SlabState;
+}
+
+slab_valid :: (pool: SlabPool($T: copyable)) -> bool #effects(reads, traps) {
+  if pool.state.count != 1 { return false; }
+  cap := pool.slots.count;
+  st := pool.state[0];
+  if st.high < 0 || st.high > cap { return false; }
+  live_seen := 0;
+  retired_seen := 0;
+  for i: 0..<st.high {
+    slot := pool.slots[i];
+    switch slot.kind {
+      case SlabSlotKind.Uninit { return false; }
+      case SlabSlotKind.Live {
+        if slot.epoch == 0 || slot.next_free != 0 { return false; }
+        live_seen += 1;
+      }
+      case SlabSlotKind.Free {
+        if slot.epoch < 2 { return false; }
+      }
+      case SlabSlotKind.Retired {
+        if slot.epoch != SLAB_MAX_EPOCH || slot.next_free != 0 { return false; }
+        retired_seen += 1;
+      }
+    }
+  }
+  if st.live_count != live_seen || st.retired_count != retired_seen { return false; }
+  if st.live_count + st.free_count + st.retired_count != st.high { return false; }
+  link := st.free_head;
+  for step: 0..<st.free_count {
+    if link <= 0 || link > st.high { return false; }
+    idx := link - 1;
+    if pool.slots[idx].kind != SlabSlotKind.Free { return false; }
+    link = pool.slots[idx].next_free;
+  }
+  return link == 0;
+}
+
+slab_check :: (pool: SlabPool($T: copyable)) -> Result(void, SlabErr)
+  #effects(reads, traps)
+  #ensures(is_ok(result) == slab_valid(pool))
+{
+  if !slab_valid(pool) {
+    return Result(void, SlabErr).{err = SlabErr.CorruptPool};
+  }
+  return Result(void, SlabErr).{ok};
+}
+
+slab_capacity :: (pool: SlabPool($T: copyable)) -> int
+  #effects(reads)
+  #ensures(result == pool.slots.count && result >= 0)
+{
+  return pool.slots.count;
+}
+
+slab_high :: (pool: SlabPool($T: copyable)) -> int
+  #effects(reads, traps)
+  #requires(slab_valid(pool))
+  #ensures(result >= 0 && result <= slab_capacity(pool))
+{
+  return pool.state[0].high;
+}
+
+slab_live_count :: (pool: SlabPool($T: copyable)) -> int
+  #effects(reads, traps)
+  #requires(slab_valid(pool))
+  #ensures(result >= 0 && result <= slab_high(pool))
+{
+  return pool.state[0].live_count;
+}
+
+slab_free_count :: (pool: SlabPool($T: copyable)) -> int
+  #effects(reads, traps)
+  #requires(slab_valid(pool))
+  #ensures(result >= 0 && result <= slab_high(pool))
+{
+  return pool.state[0].free_count;
+}
+
+slab_retired_count :: (pool: SlabPool($T: copyable)) -> int
+  #effects(reads, traps)
+  #requires(slab_valid(pool))
+  #ensures(result >= 0 && result <= slab_high(pool))
+{
+  return pool.state[0].retired_count;
+}
+
+slab_available :: (pool: SlabPool($T: copyable)) -> int
+  #effects(reads, traps)
+  #requires(slab_valid(pool))
+  #ensures(result >= 0 && result + slab_live_count(pool) + slab_retired_count(pool) == slab_capacity(pool))
+{
+  st := pool.state[0];
+  return st.free_count + (pool.slots.count - st.high);
+}
+
+slab_can_alloc :: (pool: SlabPool($T: copyable)) -> bool
+  #effects(reads, traps)
+  #requires(slab_valid(pool))
+  #ensures(result == (slab_available(pool) > 0))
+{
+  return slab_available(pool) > 0;
+}
+
+slab_init :: (slots: [] SlabSlot($T: copyable), state: [] SlabState) -> SlabPool($T)
+  #effects(reads, writes, traps)
+  #requires(state.count == 1)
+  #ensures(slab_valid(result))
+  #ensures(slab_capacity(result) == slots.count && slab_high(result) == 0 && slab_live_count(result) == 0 && slab_available(result) == slots.count)
+{
+  state[0] = SlabState.{};
+  out: SlabPool($T) = SlabPool.{ slots = slots, state = state };
+  return out;
+}
+
+slab_has :: (pool: SlabPool($T: copyable), slot: u32, epoch: u32) -> bool
+  #effects(reads, traps)
+  #requires(slab_valid(pool))
+{
+  idx := cast(int) slot;
+  if idx >= pool.state[0].high { return false; }
+  entry := pool.slots[idx];
+  return entry.kind == SlabSlotKind.Live && entry.epoch == epoch;
+}
+
+slab_has_ticket :: (pool: SlabPool($T: copyable), ref ticket: SlabTicket($T)) -> bool
+  #effects(reads, traps)
+  #requires(slab_valid(pool))
+  #ensures(result == slab_has(pool, ticket.slot, ticket.epoch))
+{
+  return slab_has(pool, ticket.slot, ticket.epoch);
+}
+
+slab_alloc :: (pool: SlabPool($T: copyable), value: $T) -> Result(SlabTicket($T), SlabErr)
+  #effects(reads, writes, traps)
+  #requires(slab_valid(pool))
+  #ensures(slab_valid(pool))
+  #ensures(!old(slab_can_alloc(pool)) || is_ok(result))
+  #ensures(old(slab_can_alloc(pool)) || is_err(result))
+  #ensures(!is_ok(result) || (slab_live_count(pool) == old(slab_live_count(pool)) + 1 && slab_available(pool) == old(slab_available(pool)) - 1 && slab_retired_count(pool) == old(slab_retired_count(pool))))
+  #ensures(!is_err(result) || (slab_live_count(pool) == old(slab_live_count(pool)) && slab_available(pool) == old(slab_available(pool)) && slab_high(pool) == old(slab_high(pool))))
+{
+  idx: int;
+  epoch: u32;
+  if pool.state[0].free_count > 0 {
+    idx = pool.state[0].free_head - 1;
+    pool.state[0].free_head = pool.slots[idx].next_free;
+    pool.state[0].free_count -= 1;
+    epoch = pool.slots[idx].epoch;
+  } else {
+    if pool.state[0].high >= pool.slots.count {
+      return Result(SlabTicket($T), SlabErr).{err = SlabErr.Full};
+    }
+    idx = pool.state[0].high;
+    pool.state[0].high += 1;
+    epoch = 1;
+  }
+  entry: SlabSlot($T) = SlabSlot.{
+    value = value,
+    epoch = epoch,
+    next_free = 0,
+    kind = SlabSlotKind.Live,
+  };
+  pool.slots[idx] = entry;
+  pool.state[0].live_count += 1;
+  ticket: SlabTicket($T) = SlabTicket.{ slot = cast(u32) idx, epoch = epoch };
+  return Result(SlabTicket($T), SlabErr).{
+    ok = ticket,
+  };
+}
+
+slab_get :: (pool: SlabPool($T: copyable), slot: u32, epoch: u32) -> Result($T, SlabErr)
+  #effects(reads, traps)
+  #requires(slab_valid(pool))
+  #ensures(is_ok(result) == slab_has(pool, slot, epoch))
+{
+  if !slab_has(pool, slot, epoch) {
+    return Result($T, SlabErr).{err = SlabErr.InvalidTicket};
+  }
+  return Result($T, SlabErr).{ok = pool.slots[cast(int) slot].value};
+}
+
+slab_get_ticket :: (pool: SlabPool($T: copyable), ref ticket: SlabTicket($T)) -> Result($T, SlabErr)
+  #effects(reads, traps)
+  #requires(slab_valid(pool))
+  #ensures(is_ok(result) == slab_has(pool, ticket.slot, ticket.epoch))
+{
+  return slab_get(pool, ticket.slot, ticket.epoch);
+}
+
+slab_set :: (pool: SlabPool($T: copyable), slot: u32, epoch: u32, value: $T) -> Result(void, SlabErr)
+  #effects(reads, writes, traps)
+  #requires(slab_valid(pool))
+  #ensures(slab_valid(pool))
+  #ensures(is_ok(result) == old(slab_has(pool, slot, epoch)))
+  #ensures(slab_live_count(pool) == old(slab_live_count(pool)) && slab_available(pool) == old(slab_available(pool)))
+{
+  if !slab_has(pool, slot, epoch) {
+    return Result(void, SlabErr).{err = SlabErr.InvalidTicket};
+  }
+  pool.slots[cast(int) slot].value = value;
+  return Result(void, SlabErr).{ok};
+}
+
+slab_set_ticket :: (pool: SlabPool($T: copyable), ref ticket: SlabTicket($T), value: $T) -> Result(void, SlabErr)
+  #effects(reads, writes, traps)
+  #requires(slab_valid(pool))
+  #ensures(slab_valid(pool))
+  #ensures(is_ok(result) == old(slab_has(pool, ticket.slot, ticket.epoch)))
+  #ensures(slab_live_count(pool) == old(slab_live_count(pool)) && slab_available(pool) == old(slab_available(pool)))
+{
+  return slab_set(pool, ticket.slot, ticket.epoch, value);
+}
+
+slab_free :: (pool: SlabPool($T: copyable), consume ticket: SlabTicket($T)) -> Result($T, SlabErr)
+  #effects(reads, writes, traps)
+  #requires(slab_valid(pool))
+  #ensures(slab_valid(pool))
+  #ensures(is_ok(result) == old(slab_has(pool, ticket.slot, ticket.epoch)))
+  #ensures(!is_ok(result) || slab_live_count(pool) == old(slab_live_count(pool)) - 1)
+  #ensures(!is_err(result) || (slab_live_count(pool) == old(slab_live_count(pool)) && slab_free_count(pool) == old(slab_free_count(pool)) && slab_retired_count(pool) == old(slab_retired_count(pool))))
+{
+  if !slab_has(pool, ticket.slot, ticket.epoch) {
+    return Result($T, SlabErr).{err = SlabErr.InvalidTicket};
+  }
+  idx := cast(int) ticket.slot;
+  removed := pool.slots[idx].value;
+  pool.state[0].live_count -= 1;
+  if pool.slots[idx].epoch == SLAB_MAX_EPOCH {
+    pool.slots[idx].kind = SlabSlotKind.Retired;
+    pool.state[0].retired_count += 1;
+  } else {
+    pool.slots[idx].epoch = add_sat(pool.slots[idx].epoch, cast(u32) 1);
+    pool.slots[idx].kind = SlabSlotKind.Free;
+    pool.slots[idx].next_free = pool.state[0].free_head;
+    pool.state[0].free_head = idx + 1;
+    pool.state[0].free_count += 1;
+  }
+  return Result($T, SlabErr).{ok = removed};
+}
+
+// ---- checks
+
+SlabProbe :: struct {
+  id: int;
+  tag: u32;
+}
+
+#test "s64 SlabPool enforces conservation, zero-OOM, LIFO reuse, retirement, and corruption detection" {
+  v0 := cast(s64) 101;
+  v1 := cast(s64) -202;
+  v2 := cast(s64) 303;
+
+  empty_slots: [1] SlabSlot(s64);
+  empty_state: [1] SlabState;
+  empty_pool := slab_init(empty_slots[0..<0], empty_state[..]);
+  #assert slab_valid(empty_pool);
+  switch slab_check(empty_pool) { case ok {} case err(e) { #assert false; } }
+  #assert slab_capacity(empty_pool) == 0 && slab_high(empty_pool) == 0;
+  #assert slab_live_count(empty_pool) == 0 && slab_free_count(empty_pool) == 0 && slab_retired_count(empty_pool) == 0;
+  #assert slab_available(empty_pool) == 0 && !slab_can_alloc(empty_pool);
+  #assert !slab_has(empty_pool, 0, 1);
+  switch slab_alloc(empty_pool, v0) {
+    case ok(t) { #assert false; }
+    case err(e) { #assert e == SlabErr.Full; }
+  }
+  switch slab_get(empty_pool, 0, 1) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == SlabErr.InvalidTicket; }
+  }
+  switch slab_set(empty_pool, 0, 1, v1) {
+    case ok { #assert false; }
+    case err(e) { #assert e == SlabErr.InvalidTicket; }
+  }
+  switch slab_free(empty_pool, SlabTicket(s64).{ slot = 0, epoch = 1 }) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == SlabErr.InvalidTicket; }
+  }
+
+  slots: [3] SlabSlot(s64);
+  slots[2] = SlabSlot(s64).{ value = v2, epoch = 1, next_free = 0, kind = SlabSlotKind.Live };
+  state: [1] SlabState;
+  state[0] = SlabState.{ high = 2, live_count = 1, free_count = 1, free_head = 1 };
+  pool := slab_init(slots[..], state[..]);
+  #assert slab_valid(pool) && slab_capacity(pool) == 3 && slab_available(pool) == 3 && slab_can_alloc(pool);
+  #assert !slab_has(pool, 2, 1);
+
+  switch slab_alloc(pool, v0) {
+    case err(e) { #assert false; }
+    case ok(t0) {
+      s0 := t0.slot;
+      e0 := t0.epoch;
+      #assert s0 == 0 && e0 == 1;
+      #assert slab_has(pool, s0, e0) && !slab_has(pool, s0, 0) && !slab_has(pool, s0, 2) && !slab_has(pool, 1, 1) && !slab_has(pool, 2, 1);
+      switch slab_get(pool, s0, e0) {
+        case err(e) { #assert false; }
+        case ok(got) { #assert got == v0; }
+      }
+      switch slab_alloc(pool, v1) {
+        case err(e) { #assert false; }
+        case ok(t1) {
+          #assert t1.slot == 1 && t1.epoch == 1;
+          switch slab_alloc(pool, v2) {
+            case err(e) { #assert false; }
+            case ok(t2) {
+              #assert t2.slot == 2 && t2.epoch == 1;
+              #assert slab_high(pool) == 3 && slab_live_count(pool) == 3 && slab_available(pool) == 0 && !slab_can_alloc(pool);
+              #assert !slab_has(pool, 3, 1);
+
+              switch slab_alloc(pool, v0) {
+                case ok(extra) { #assert false; }
+                case err(e) { #assert e == SlabErr.Full; }
+              }
+
+              #assert slab_has_ticket(pool, t1);
+              switch slab_set_ticket(pool, t1, v2) {
+                case err(e) { #assert false; }
+                case ok {}
+              }
+              switch slab_get_ticket(pool, t1) {
+                case err(e) { #assert false; }
+                case ok(got) { #assert got == v2; }
+              }
+              stale_s64 := SlabTicket(s64).{ slot = t1.slot, epoch = 99 };
+              #assert !slab_has_ticket(pool, stale_s64);
+              switch slab_get_ticket(pool, stale_s64) {
+                case ok(got) { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+              switch slab_set_ticket(pool, stale_s64, v0) {
+                case ok { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+              switch slab_free(pool, stale_s64) {
+                case ok(got) { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+              switch slab_set(pool, t1.slot, t1.epoch, v2) {
+                case err(e) { #assert false; }
+                case ok {}
+              }
+              switch slab_get(pool, t1.slot, t1.epoch) {
+                case err(e) { #assert false; }
+                case ok(got) { #assert got == v2; }
+              }
+              switch slab_set(pool, t1.slot, 99, v0) {
+                case ok { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+              switch slab_get(pool, 3, 1) {
+                case ok(got) { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+
+              switch slab_free(pool, t0) {
+                case err(e) { #assert false; }
+                case ok(old_v0) { #assert old_v0 == v0; }
+              }
+              s2 := t2.slot;
+              e2 := t2.epoch;
+              switch slab_free(pool, t2) {
+                case err(e) { #assert false; }
+                case ok(old_v2) { #assert old_v2 == v2; }
+              }
+              #assert slab_live_count(pool) == 1 && slab_free_count(pool) == 2 && slab_available(pool) == 2 && slab_can_alloc(pool);
+
+              #assert !slab_has(pool, s0, e0) && !slab_has(pool, s0, 2);
+              #assert !slab_has(pool, s2, e2) && !slab_has(pool, s2, 2);
+              switch slab_free(pool, SlabTicket(s64).{ slot = s0, epoch = e0 }) {
+                case ok(v) { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+              switch slab_free(pool, SlabTicket(s64).{ slot = s0, epoch = 2 }) {
+                case ok(v) { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+
+              switch slab_alloc(pool, v1) {
+                case err(e) { #assert false; }
+                case ok(re2) {
+                  #assert re2.slot == 2 && re2.epoch == 2;
+                  switch slab_get(pool, re2.slot, re2.epoch) {
+                    case err(e) { #assert false; }
+                    case ok(got) { #assert got == v1; }
+                  }
+                  slots[2].epoch = SLAB_MAX_EPOCH - 1;
+                  switch slab_free(pool, re2) {
+                    case ok(got) { #assert false; }
+                    case err(e) { #assert e == SlabErr.InvalidTicket; }
+                  }
+                  switch slab_free(pool, SlabTicket(s64).{ slot = 2, epoch = SLAB_MAX_EPOCH - 1 }) {
+                    case err(e) { #assert false; }
+                    case ok(got) { #assert got == v1; }
+                  }
+                  #assert slab_valid(pool) && slots[2].epoch == SLAB_MAX_EPOCH && slots[2].kind == SlabSlotKind.Free;
+                  switch slab_alloc(pool, v0) {
+                    case err(e) { #assert false; }
+                    case ok(last_life) {
+                      #assert last_life.slot == 2 && last_life.epoch == SLAB_MAX_EPOCH;
+                      switch slab_free(pool, last_life) {
+                        case err(e) { #assert false; }
+                        case ok(got) { #assert got == v0; }
+                      }
+                    }
+                  }
+                  #assert slab_valid(pool);
+                  #assert slab_live_count(pool) == 1 && slab_free_count(pool) == 1 && slab_retired_count(pool) == 1;
+                  #assert slab_available(pool) == 1 && slab_can_alloc(pool);
+                  #assert !slab_has(pool, 2, SLAB_MAX_EPOCH);
+                  switch slab_free(pool, SlabTicket(s64).{ slot = 2, epoch = SLAB_MAX_EPOCH }) {
+                    case ok(v) { #assert false; }
+                    case err(e) { #assert e == SlabErr.InvalidTicket; }
+                  }
+
+                  switch slab_alloc(pool, v2) {
+                    case err(e) { #assert false; }
+                    case ok(re0) {
+                      #assert re0.slot == 0 && re0.epoch == 2;
+                      #assert slab_available(pool) == 0 && !slab_can_alloc(pool);
+                      switch slab_alloc(pool, v0) {
+                        case ok(impossible) { #assert false; }
+                        case err(e) { #assert e == SlabErr.Full; }
+                      }
+                      switch slab_free(pool, re0) {
+                        case err(e) { #assert false; }
+                        case ok(got) { #assert got == v2; }
+                      }
+                    }
+                  }
+                }
+              }
+
+              switch slab_free(pool, t1) {
+                case err(e) { #assert false; }
+                case ok(got) { #assert got == v2; }
+              }
+              #assert slab_live_count(pool) == 0 && slab_free_count(pool) == 2 && slab_retired_count(pool) == 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  two_states: [2] SlabState;
+  #assert !slab_valid(SlabPool(s64).{ slots = slots[..], state = two_states[0..<0] });
+  #assert !slab_valid(SlabPool(s64).{ slots = slots[..], state = two_states[..] });
+  switch slab_check(SlabPool(s64).{ slots = slots[..], state = two_states[..] }) {
+    case ok { #assert false; }
+    case err(e) { #assert e == SlabErr.CorruptPool; }
+  }
+
+  cs: [3] SlabSlot(s64);
+  cst: [1] SlabState;
+  cp := SlabPool(s64).{ slots = cs[..], state = cst[..] };
+  #assert slab_valid(cp);
+
+  cst[0] = SlabState.{ high = -1, free_count = -1 };
+  #assert !slab_valid(cp);
+  cst[0] = SlabState.{ high = 4, free_count = 4 };
+  #assert !slab_valid(cp);
+
+  cs[0] = SlabSlot(s64).{ value = v0, epoch = 0, next_free = 0, kind = SlabSlotKind.Uninit };
+  cst[0] = SlabState.{ high = 1, free_count = 1, free_head = 1 };
+  #assert !slab_valid(cp);
+
+  cs[0] = SlabSlot(s64).{ value = v0, epoch = 0, next_free = 0, kind = SlabSlotKind.Live };
+  cst[0] = SlabState.{ high = 1, live_count = 1 };
+  #assert !slab_valid(cp);
+  cs[0] = SlabSlot(s64).{ value = v0, epoch = 1, next_free = 1, kind = SlabSlotKind.Live };
+  #assert !slab_valid(cp);
+  cs[0] = SlabSlot(s64).{ value = v0, epoch = 1, next_free = -1, kind = SlabSlotKind.Live };
+  #assert !slab_valid(cp);
+
+  cs[0] = SlabSlot(s64).{ value = v0, epoch = 1, next_free = 0, kind = SlabSlotKind.Free };
+  cst[0] = SlabState.{ high = 1, free_count = 1, free_head = 1 };
+  #assert !slab_valid(cp);
+
+  cs[0] = SlabSlot(s64).{ value = v0, epoch = SLAB_MAX_EPOCH - 1, next_free = 0, kind = SlabSlotKind.Retired };
+  cst[0] = SlabState.{ high = 1, retired_count = 1 };
+  #assert !slab_valid(cp);
+  cs[0] = SlabSlot(s64).{ value = v0, epoch = SLAB_MAX_EPOCH, next_free = 1, kind = SlabSlotKind.Retired };
+  #assert !slab_valid(cp);
+
+  cs[0] = SlabSlot(s64).{ value = v0, epoch = 1, next_free = 0, kind = SlabSlotKind.Live };
+  cs[1] = SlabSlot(s64).{ value = v1, epoch = 2, next_free = 0, kind = SlabSlotKind.Free };
+  cs[2] = SlabSlot(s64).{ value = v2, epoch = SLAB_MAX_EPOCH, next_free = 0, kind = SlabSlotKind.Retired };
+  cst[0] = SlabState.{ high = 3, live_count = 1, free_count = 1, retired_count = 1, free_head = 2 };
+  #assert slab_valid(cp);
+
+  cst[0].live_count = 2;
+  cst[0].free_count = 0;
+  #assert !slab_valid(cp);
+
+  cst[0] = SlabState.{ high = 3, live_count = 1, free_count = 0, retired_count = 2, free_head = 0 };
+  #assert !slab_valid(cp);
+
+  cst[0] = SlabState.{ high = 3, live_count = 1, free_count = 2, retired_count = 1, free_head = 2 };
+  #assert !slab_valid(cp);
+
+  cst[0] = SlabState.{ high = 3, live_count = 1, free_count = 1, retired_count = 1, free_head = 0 };
+  #assert !slab_valid(cp);
+  cst[0].free_head = -1;
+  #assert !slab_valid(cp);
+  cst[0].free_head = 4;
+  #assert !slab_valid(cp);
+  cst[0].free_head = 1;
+  #assert !slab_valid(cp);
+  cst[0].free_head = 3;
+  #assert !slab_valid(cp);
+  cst[0].free_head = 2;
+  cs[1].next_free = 2;
+  #assert !slab_valid(cp);
+}
+
+#test "composite SlabProbe specialization enforces the full contract without equatable" {
+  p0 := SlabProbe.{ id = 1, tag = 10 };
+  p1 := SlabProbe.{ id = -7, tag = 20 };
+  p2 := SlabProbe.{ id = 99, tag = 30 };
+
+  empty_slots: [1] SlabSlot(SlabProbe);
+  empty_state: [1] SlabState;
+  empty_pool := slab_init(empty_slots[0..<0], empty_state[..]);
+  #assert slab_valid(empty_pool);
+  switch slab_check(empty_pool) { case ok {} case err(e) { #assert false; } }
+  #assert slab_capacity(empty_pool) == 0 && slab_high(empty_pool) == 0;
+  #assert slab_live_count(empty_pool) == 0 && slab_free_count(empty_pool) == 0 && slab_retired_count(empty_pool) == 0;
+  #assert slab_available(empty_pool) == 0 && !slab_can_alloc(empty_pool);
+  #assert !slab_has(empty_pool, 0, 1);
+  switch slab_alloc(empty_pool, p0) {
+    case ok(t) { #assert false; }
+    case err(e) { #assert e == SlabErr.Full; }
+  }
+  switch slab_get(empty_pool, 0, 1) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == SlabErr.InvalidTicket; }
+  }
+  switch slab_set(empty_pool, 0, 1, p1) {
+    case ok { #assert false; }
+    case err(e) { #assert e == SlabErr.InvalidTicket; }
+  }
+  switch slab_free(empty_pool, SlabTicket(SlabProbe).{ slot = 0, epoch = 1 }) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == SlabErr.InvalidTicket; }
+  }
+
+  slots: [3] SlabSlot(SlabProbe);
+  slots[2] = SlabSlot(SlabProbe).{ value = p2, epoch = 1, next_free = 0, kind = SlabSlotKind.Live };
+  state: [1] SlabState;
+  state[0] = SlabState.{ high = 2, live_count = 1, free_count = 1, free_head = 1 };
+  pool := slab_init(slots[..], state[..]);
+  #assert slab_valid(pool) && slab_capacity(pool) == 3 && slab_available(pool) == 3 && slab_can_alloc(pool);
+  #assert !slab_has(pool, 2, 1);
+
+  switch slab_alloc(pool, p0) {
+    case err(e) { #assert false; }
+    case ok(t0) {
+      s0 := t0.slot;
+      e0 := t0.epoch;
+      #assert s0 == 0 && e0 == 1;
+      #assert slab_has(pool, s0, e0) && !slab_has(pool, s0, 0) && !slab_has(pool, s0, 2) && !slab_has(pool, 1, 1) && !slab_has(pool, 2, 1);
+      switch slab_get(pool, s0, e0) {
+        case err(e) { #assert false; }
+        case ok(got) { #assert got.id == 1 && got.tag == 10; }
+      }
+      switch slab_alloc(pool, p1) {
+        case err(e) { #assert false; }
+        case ok(t1) {
+          #assert t1.slot == 1 && t1.epoch == 1;
+          switch slab_alloc(pool, p2) {
+            case err(e) { #assert false; }
+            case ok(t2) {
+              #assert t2.slot == 2 && t2.epoch == 1;
+              #assert slab_high(pool) == 3 && slab_live_count(pool) == 3 && slab_available(pool) == 0 && !slab_can_alloc(pool);
+              #assert !slab_has(pool, 3, 1);
+
+              switch slab_alloc(pool, p0) {
+                case ok(extra) { #assert false; }
+                case err(e) { #assert e == SlabErr.Full; }
+              }
+
+              #assert slab_has_ticket(pool, t1);
+              switch slab_set_ticket(pool, t1, p2) {
+                case err(e) { #assert false; }
+                case ok {}
+              }
+              switch slab_get_ticket(pool, t1) {
+                case err(e) { #assert false; }
+                case ok(got) { #assert got.id == 99 && got.tag == 30; }
+              }
+              stale_probe := SlabTicket(SlabProbe).{ slot = t1.slot, epoch = 99 };
+              #assert !slab_has_ticket(pool, stale_probe);
+              switch slab_get_ticket(pool, stale_probe) {
+                case ok(got) { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+              switch slab_set_ticket(pool, stale_probe, p0) {
+                case ok { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+              switch slab_free(pool, stale_probe) {
+                case ok(got) { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+              switch slab_set(pool, t1.slot, t1.epoch, p2) {
+                case err(e) { #assert false; }
+                case ok {}
+              }
+              switch slab_get(pool, t1.slot, t1.epoch) {
+                case err(e) { #assert false; }
+                case ok(got) { #assert got.id == 99 && got.tag == 30; }
+              }
+              switch slab_set(pool, t1.slot, 99, p0) {
+                case ok { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+              switch slab_get(pool, 3, 1) {
+                case ok(got) { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+
+              switch slab_free(pool, t0) {
+                case err(e) { #assert false; }
+                case ok(old_p0) { #assert old_p0.id == 1 && old_p0.tag == 10; }
+              }
+              s2 := t2.slot;
+              e2 := t2.epoch;
+              switch slab_free(pool, t2) {
+                case err(e) { #assert false; }
+                case ok(old_p2) { #assert old_p2.id == 99 && old_p2.tag == 30; }
+              }
+              #assert slab_live_count(pool) == 1 && slab_free_count(pool) == 2 && slab_available(pool) == 2 && slab_can_alloc(pool);
+
+              #assert !slab_has(pool, s0, e0) && !slab_has(pool, s0, 2);
+              #assert !slab_has(pool, s2, e2) && !slab_has(pool, s2, 2);
+              switch slab_free(pool, SlabTicket(SlabProbe).{ slot = s0, epoch = e0 }) {
+                case ok(v) { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+              switch slab_free(pool, SlabTicket(SlabProbe).{ slot = s0, epoch = 2 }) {
+                case ok(v) { #assert false; }
+                case err(e) { #assert e == SlabErr.InvalidTicket; }
+              }
+
+              switch slab_alloc(pool, p1) {
+                case err(e) { #assert false; }
+                case ok(re2) {
+                  #assert re2.slot == 2 && re2.epoch == 2;
+                  switch slab_get(pool, re2.slot, re2.epoch) {
+                    case err(e) { #assert false; }
+                    case ok(got) { #assert got.id == -7 && got.tag == 20; }
+                  }
+                  slots[2].epoch = SLAB_MAX_EPOCH - 1;
+                  switch slab_free(pool, re2) {
+                    case ok(got) { #assert false; }
+                    case err(e) { #assert e == SlabErr.InvalidTicket; }
+                  }
+                  switch slab_free(pool, SlabTicket(SlabProbe).{ slot = 2, epoch = SLAB_MAX_EPOCH - 1 }) {
+                    case err(e) { #assert false; }
+                    case ok(got) { #assert got.id == -7 && got.tag == 20; }
+                  }
+                  #assert slab_valid(pool) && slots[2].epoch == SLAB_MAX_EPOCH && slots[2].kind == SlabSlotKind.Free;
+                  switch slab_alloc(pool, p0) {
+                    case err(e) { #assert false; }
+                    case ok(last_life) {
+                      #assert last_life.slot == 2 && last_life.epoch == SLAB_MAX_EPOCH;
+                      switch slab_free(pool, last_life) {
+                        case err(e) { #assert false; }
+                        case ok(got) { #assert got.id == 1 && got.tag == 10; }
+                      }
+                    }
+                  }
+                  #assert slab_valid(pool);
+                  #assert slab_live_count(pool) == 1 && slab_free_count(pool) == 1 && slab_retired_count(pool) == 1;
+                  #assert slab_available(pool) == 1 && slab_can_alloc(pool);
+                  #assert !slab_has(pool, 2, SLAB_MAX_EPOCH);
+                  switch slab_free(pool, SlabTicket(SlabProbe).{ slot = 2, epoch = SLAB_MAX_EPOCH }) {
+                    case ok(v) { #assert false; }
+                    case err(e) { #assert e == SlabErr.InvalidTicket; }
+                  }
+
+                  switch slab_alloc(pool, p2) {
+                    case err(e) { #assert false; }
+                    case ok(re0) {
+                      #assert re0.slot == 0 && re0.epoch == 2;
+                      #assert slab_available(pool) == 0 && !slab_can_alloc(pool);
+                      switch slab_alloc(pool, p0) {
+                        case ok(impossible) { #assert false; }
+                        case err(e) { #assert e == SlabErr.Full; }
+                      }
+                      switch slab_free(pool, re0) {
+                        case err(e) { #assert false; }
+                        case ok(got) { #assert got.id == 99 && got.tag == 30; }
+                      }
+                    }
+                  }
+                }
+              }
+
+              switch slab_free(pool, t1) {
+                case err(e) { #assert false; }
+                case ok(got) { #assert got.id == 99 && got.tag == 30; }
+              }
+              #assert slab_live_count(pool) == 0 && slab_free_count(pool) == 2 && slab_retired_count(pool) == 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  two_states: [2] SlabState;
+  #assert !slab_valid(SlabPool(SlabProbe).{ slots = slots[..], state = two_states[0..<0] });
+  #assert !slab_valid(SlabPool(SlabProbe).{ slots = slots[..], state = two_states[..] });
+  switch slab_check(SlabPool(SlabProbe).{ slots = slots[..], state = two_states[..] }) {
+    case ok { #assert false; }
+    case err(e) { #assert e == SlabErr.CorruptPool; }
+  }
+
+  cs: [3] SlabSlot(SlabProbe);
+  cst: [1] SlabState;
+  cp := SlabPool(SlabProbe).{ slots = cs[..], state = cst[..] };
+  #assert slab_valid(cp);
+
+  cst[0] = SlabState.{ high = -1, free_count = -1 };
+  #assert !slab_valid(cp);
+  cst[0] = SlabState.{ high = 4, free_count = 4 };
+  #assert !slab_valid(cp);
+
+  cs[0] = SlabSlot(SlabProbe).{ value = p0, epoch = 0, next_free = 0, kind = SlabSlotKind.Uninit };
+  cst[0] = SlabState.{ high = 1, free_count = 1, free_head = 1 };
+  #assert !slab_valid(cp);
+
+  cs[0] = SlabSlot(SlabProbe).{ value = p0, epoch = 0, next_free = 0, kind = SlabSlotKind.Live };
+  cst[0] = SlabState.{ high = 1, live_count = 1 };
+  #assert !slab_valid(cp);
+  cs[0] = SlabSlot(SlabProbe).{ value = p0, epoch = 1, next_free = 1, kind = SlabSlotKind.Live };
+  #assert !slab_valid(cp);
+  cs[0] = SlabSlot(SlabProbe).{ value = p0, epoch = 1, next_free = -1, kind = SlabSlotKind.Live };
+  #assert !slab_valid(cp);
+
+  cs[0] = SlabSlot(SlabProbe).{ value = p0, epoch = 1, next_free = 0, kind = SlabSlotKind.Free };
+  cst[0] = SlabState.{ high = 1, free_count = 1, free_head = 1 };
+  #assert !slab_valid(cp);
+
+  cs[0] = SlabSlot(SlabProbe).{ value = p0, epoch = SLAB_MAX_EPOCH - 1, next_free = 0, kind = SlabSlotKind.Retired };
+  cst[0] = SlabState.{ high = 1, retired_count = 1 };
+  #assert !slab_valid(cp);
+  cs[0] = SlabSlot(SlabProbe).{ value = p0, epoch = SLAB_MAX_EPOCH, next_free = 1, kind = SlabSlotKind.Retired };
+  #assert !slab_valid(cp);
+
+  cs[0] = SlabSlot(SlabProbe).{ value = p0, epoch = 1, next_free = 0, kind = SlabSlotKind.Live };
+  cs[1] = SlabSlot(SlabProbe).{ value = p1, epoch = 2, next_free = 0, kind = SlabSlotKind.Free };
+  cs[2] = SlabSlot(SlabProbe).{ value = p2, epoch = SLAB_MAX_EPOCH, next_free = 0, kind = SlabSlotKind.Retired };
+  cst[0] = SlabState.{ high = 3, live_count = 1, free_count = 1, retired_count = 1, free_head = 2 };
+  #assert slab_valid(cp);
+
+  cst[0].live_count = 2;
+  cst[0].free_count = 0;
+  #assert !slab_valid(cp);
+
+  cst[0] = SlabState.{ high = 3, live_count = 1, free_count = 0, retired_count = 2, free_head = 0 };
+  #assert !slab_valid(cp);
+
+  cst[0] = SlabState.{ high = 3, live_count = 1, free_count = 2, retired_count = 1, free_head = 2 };
+  #assert !slab_valid(cp);
+
+  cst[0] = SlabState.{ high = 3, live_count = 1, free_count = 1, retired_count = 1, free_head = 0 };
+  #assert !slab_valid(cp);
+  cst[0].free_head = -1;
+  #assert !slab_valid(cp);
+  cst[0].free_head = 4;
+  #assert !slab_valid(cp);
+  cst[0].free_head = 1;
+  #assert !slab_valid(cp);
+  cst[0].free_head = 3;
+  #assert !slab_valid(cp);
+  cst[0].free_head = 2;
+  cs[1].next_free = 2;
+  #assert !slab_valid(cp);
+}
+
+#forall "zero-OOM exact-capacity waves admit every available slot and refuse overflow" cap: 0..<5, wave_free: 0..<5 {
+  backing: [4] SlabSlot(s64);
+  state: [1] SlabState;
+  pool := slab_init(backing[0..<cap], state[..]);
+  h0: SlabTicket(s64)? = null;
+  h1: SlabTicket(s64)? = null;
+  h2: SlabTicket(s64)? = null;
+  h3: SlabTicket(s64)? = null;
+
+  for i: 0..<cap {
+    #assert slab_can_alloc(pool) && slab_available(pool) == cap - i;
+    switch slab_alloc(pool, cast(s64) (100 + i)) {
+      case err(e) { #assert false; }
+      case ok(t) {
+        #assert t.slot == cast(u32) i && t.epoch == 1 && slab_has_ticket(pool, t);
+        if i == 0 {
+          switch h0 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+          h0 = some(t);
+        } else if i == 1 {
+          switch h1 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+          h1 = some(t);
+        } else if i == 2 {
+          switch h2 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+          h2 = some(t);
+        } else {
+          switch h3 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+          h3 = some(t);
+        }
+      }
+    }
+  }
+  #assert !slab_can_alloc(pool) && slab_available(pool) == 0 && slab_live_count(pool) == cap;
+  switch slab_alloc(pool, cast(s64) 999) {
+    case ok(t) { #assert false; }
+    case err(e) { #assert e == SlabErr.Full; }
+  }
+
+  k := ifx wave_free < cap then wave_free else cap;
+  for j: 0..<k {
+    if j == 0 {
+      switch h0 {
+        case none { #assert false; }
+        case some(t) {
+          switch slab_free(pool, t) { case err(e) { #assert false; } case ok(v) { #assert v == 100; } }
+          h0 = null;
+        }
+      }
+    } else if j == 1 {
+      switch h1 {
+        case none { #assert false; }
+        case some(t) {
+          switch slab_free(pool, t) { case err(e) { #assert false; } case ok(v) { #assert v == 101; } }
+          h1 = null;
+        }
+      }
+    } else if j == 2 {
+      switch h2 {
+        case none { #assert false; }
+        case some(t) {
+          switch slab_free(pool, t) { case err(e) { #assert false; } case ok(v) { #assert v == 102; } }
+          h2 = null;
+        }
+      }
+    } else {
+      switch h3 {
+        case none { #assert false; }
+        case some(t) {
+          switch slab_free(pool, t) { case err(e) { #assert false; } case ok(v) { #assert v == 103; } }
+          h3 = null;
+        }
+      }
+    }
+  }
+  #assert slab_available(pool) == k && slab_live_count(pool) == cap - k;
+
+  for j: 0..<k {
+    #assert slab_can_alloc(pool);
+    switch slab_alloc(pool, cast(s64) (500 + j)) {
+      case err(e) { #assert false; }
+      case ok(t) {
+        want_slot := k - 1 - j;
+        #assert t.slot == cast(u32) want_slot && t.epoch == 2;
+        if want_slot == 0 {
+          switch h0 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+          h0 = some(t);
+        } else if want_slot == 1 {
+          switch h1 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+          h1 = some(t);
+        } else if want_slot == 2 {
+          switch h2 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+          h2 = some(t);
+        } else {
+          switch h3 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+          h3 = some(t);
+        }
+      }
+    }
+  }
+  #assert !slab_can_alloc(pool) && slab_available(pool) == 0 && slab_live_count(pool) == cap;
+  switch slab_alloc(pool, cast(s64) 777) {
+    case ok(t) { #assert false; }
+    case err(e) { #assert e == SlabErr.Full; }
+  }
+
+  switch h0 { case some(t) { _ = slab_free(pool, t) or_else 0; } case none {} }
+  switch h1 { case some(t) { _ = slab_free(pool, t) or_else 0; } case none {} }
+  switch h2 { case some(t) { _ = slab_free(pool, t) or_else 0; } case none {} }
+  switch h3 { case some(t) { _ = slab_free(pool, t) or_else 0; } case none {} }
+  #assert slab_live_count(pool) == 0 && slab_available(pool) == cap;
+}
+
+#forall "operation streams preserve shadow-model equivalence, epoch isolation, and conservation" seed: 0..<12, cap: 1..<4 {
+  backing: [3] SlabSlot(s64);
+  state: [1] SlabState;
+  pool := slab_init(backing[0..<cap], state[..]);
+
+  h0: SlabTicket(s64)? = null;
+  h1: SlabTicket(s64)? = null;
+  h2: SlabTicket(s64)? = null;
+  ref_live: [3] bool;
+  ref_epoch: [3] u32;
+  ref_val: [3] s64;
+  stale_epoch: [3] u32;
+  live_total := 0;
+
+  rng := cast(u64) (seed * 7919 + cap * 104729 + 17);
+  for step: 0..<24 {
+    rng = (rng * 1103515245 + 12345) & 2147483647;
+    op := cast(int) ((rng >> 16) % 4);
+    pick := cast(int) ((rng >> 8) % cast(u64) cap);
+    payload := cast(s64) (step * 13 + seed + 1);
+
+    if op == 0 {
+      can := live_total < cap;
+      #assert slab_can_alloc(pool) == can && slab_available(pool) == cap - live_total;
+      switch slab_alloc(pool, payload) {
+        case ok(t) {
+          #assert can;
+          idx := cast(int) t.slot;
+          #assert idx >= 0 && idx < cap && !ref_live[idx];
+          #assert t.epoch == ref_epoch[idx] + 1;
+          ref_live[idx] = true;
+          ref_epoch[idx] = t.epoch;
+          ref_val[idx] = payload;
+          live_total += 1;
+          if idx == 0 {
+            switch h0 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+            h0 = some(t);
+          } else if idx == 1 {
+            switch h1 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+            h1 = some(t);
+          } else {
+            switch h2 { case some(prev) { _ = slab_free(pool, prev) or_else 0; } case none {} }
+            h2 = some(t);
+          }
+        }
+        case err(e) {
+          #assert !can && e == SlabErr.Full;
+        }
+      }
+    } else if op == 1 {
+      if ref_live[pick] {
+        switch slab_get(pool, cast(u32) pick, ref_epoch[pick]) {
+          case err(e) { #assert false; }
+          case ok(v) { #assert v == ref_val[pick]; }
+        }
+        if stale_epoch[pick] != 0 {
+          switch slab_get(pool, cast(u32) pick, stale_epoch[pick]) {
+            case ok(v) { #assert false; }
+            case err(e) { #assert e == SlabErr.InvalidTicket; }
+          }
+        }
+      } else {
+        switch slab_get(pool, cast(u32) pick, ref_epoch[pick] + 1) {
+          case ok(v) { #assert false; }
+          case err(e) { #assert e == SlabErr.InvalidTicket; }
+        }
+      }
+    } else if op == 2 {
+      if ref_live[pick] {
+        switch slab_set(pool, cast(u32) pick, ref_epoch[pick], payload) {
+          case err(e) { #assert false; }
+          case ok { ref_val[pick] = payload; }
+        }
+      } else {
+        switch slab_set(pool, cast(u32) pick, stale_epoch[pick], payload) {
+          case ok { #assert false; }
+          case err(e) { #assert e == SlabErr.InvalidTicket; }
+        }
+      }
+    } else {
+      if ref_live[pick] {
+        prev_ep := ref_epoch[pick];
+        if pick == 0 {
+          switch h0 {
+            case none { #assert false; }
+            case some(t) {
+              switch slab_free(pool, t) { case err(e) { #assert false; } case ok(v) { #assert v == ref_val[pick]; } }
+              h0 = null;
+            }
+          }
+        } else if pick == 1 {
+          switch h1 {
+            case none { #assert false; }
+            case some(t) {
+              switch slab_free(pool, t) { case err(e) { #assert false; } case ok(v) { #assert v == ref_val[pick]; } }
+              h1 = null;
+            }
+          }
+        } else {
+          switch h2 {
+            case none { #assert false; }
+            case some(t) {
+              switch slab_free(pool, t) { case err(e) { #assert false; } case ok(v) { #assert v == ref_val[pick]; } }
+              h2 = null;
+            }
+          }
+        }
+        ref_live[pick] = false;
+        stale_epoch[pick] = prev_ep;
+        live_total -= 1;
+      } else {
+        switch slab_free(pool, SlabTicket(s64).{ slot = cast(u32) pick, epoch = stale_epoch[pick] }) {
+          case ok(v) { #assert false; }
+          case err(e) { #assert e == SlabErr.InvalidTicket; }
+        }
+      }
+    }
+
+    #assert slab_valid(pool) && slab_live_count(pool) == live_total;
+  }
+
+  switch h0 { case some(t) { _ = slab_free(pool, t) or_else 0; } case none {} }
+  switch h1 { case some(t) { _ = slab_free(pool, t) or_else 0; } case none {} }
+  switch h2 { case some(t) { _ = slab_free(pool, t) or_else 0; } case none {} }
+}

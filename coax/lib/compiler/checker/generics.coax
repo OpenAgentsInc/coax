@@ -222,12 +222,23 @@ CK_constrain :: (c:CK_Context,id:int,r:int) #effects(all) {
   if t.need!=0 && t.need!=need {CK_error(c,e.loc2,"E0808",CK_join3(c,"'",t.name,"' already has a different constraint"),"write one constraint, where the parameter is first bound");return;}
   c.types[r].need=need;
 }
-// Only equatable, ordered and numeric can be unmet.
-CK_constraint_name :: (need:int)->string #effects(all) {if need==2 {return "equatable";}if need==3 {return "ordered";}return "numeric";}
-// Whether t can stand for a placeholder that needs `need`. Every type is
-// copyable, an unconstrained placeholder too.
+CK_linear_type :: (c:CK_Context,t:int)->bool #effects(all) {
+  if t<16 || t>=c.state[0].type_count {return false;}
+  r:=c.types[t];
+  if r.kind==CK_Kind.array {return r.length>0 && CK_linear_type(c,r.elem);}
+  if r.kind==CK_Kind.optional {return CK_linear_type(c,r.elem);}
+  if r.kind==CK_Kind.result {return CK_linear_type(c,r.elem) || CK_linear_type(c,r.sum_error);}
+  if r.kind==CK_Kind.union_ {at:=c.nodes[r.decl].head;while at!=CK_NONE {if CK_linear_type(c,c.nodes[at].type) {return true;}at=c.nodes[at].next;}return false;}
+  if r.kind==CK_Kind.struct_ {if c.nodes[r.decl].linear_decl {return true;}f:=c.nodes[r.decl].head;while f!=CK_NONE {if CK_linear_type(c,c.nodes[f].type) {return true;}f=c.nodes[f].next;}}
+  return false;
+}
+CK_constraint_name :: (need:int)->string #effects(all) {if need==1 {return "copyable";}if need==2 {return "equatable";}if need==3 {return "ordered";}return "numeric";}
+// Whether t can stand for a placeholder that needs `need`. @linear types do
+// not satisfy copyable/equatable/ordered/numeric, only unconstrained $T.
 CK_meets :: (c:CK_Context,t:int,need:int)->bool #effects(all) {
-  if need<=1 {return true;}
+  if need<=0 {return true;}
+  if CK_linear_type(c,t) {return false;}
+  if need==1 {return true;}
   r:=c.types[t];if r.kind==CK_Kind.param {return r.need>=need;}
   mode:=CK_id_mode(c,t);if mode!=0 {return need==2 || (need==3 && mode==2);}
   if r.carrier!=0 {return need<=3;}
@@ -242,7 +253,7 @@ CK_constrain_fix :: (c:CK_Context,t:int,want:string)->string #effects(all) {
 CK_satisfies :: (c:CK_Context,inst:int,name:string,t:int,loc:CK_Loc) #effects(all) {
   o:=c.nodes[inst].origin;need:=c.types[CK_param_record(c,o,name)].need;if CK_meets(c,t,need) {return;}
   word:=CK_constraint_name(need);parts:=[8] string.[c.types[t].name," is not ",word,", but '",c.nodes[o].name,CK_join3(c,"' needs '",name,": "),word,CK_join3(c,"' (declared at line ",CK_count(c,c.nodes[o].loc.line),")")];
-  fix:="ordered and numeric types are integers, floats and placeholders constrained so";if need==2 {fix="equatable types are scalars, strings and enums, not structs, arrays or views";}
+  fix:="ordered and numeric types are integers, floats and placeholders constrained so";if need==1 {fix="move-only @linear types cannot be instantiated for a copyable parameter";}if need==2 {fix="equatable types are scalars, strings and enums, not structs, arrays or views";}
   CK_error(c,loc,"E0806",CK_text(c,parts[..]),fix);
 }
 // An instance whose body fails is reported at its first call, with its bindings.
@@ -277,7 +288,7 @@ CK_no_args :: (c:CK_Context,id:int) #effects(all) {
   e:=c.nodes[id];if e.head!=CK_NONE {CK_error(c,e.loc,"E0803",CK_join3(c,"'",e.name,"' is not a generic struct, so it takes no arguments"),CK_join3(c,"write ",e.name," alone"));}
 }
 CK_struct_node :: (c:CK_Context,d:int)->int #effects(all) {
-  inst:=CK_new(c,CK_Tag.struct_,c.nodes[d].loc);c.nodes[inst].flag=c.nodes[d].flag;c.nodes[inst].name=c.nodes[d].name;c.nodes[inst].scope=c.nodes[d].scope;c.nodes[inst].origin=d;c.nodes[inst].quantity=c.nodes[d].quantity;return inst;
+  inst:=CK_new(c,CK_Tag.struct_,c.nodes[d].loc);c.nodes[inst].flag=c.nodes[d].flag;c.nodes[inst].name=c.nodes[d].name;c.nodes[inst].scope=c.nodes[d].scope;c.nodes[inst].origin=d;c.nodes[inst].quantity=c.nodes[d].quantity;c.nodes[inst].linear_decl=c.nodes[d].linear_decl;c.nodes[inst].linear_loc=c.nodes[d].linear_loc;return inst;
 }
 // A length argument is a literal, a named integer constant or a $N; a type
 // argument is any other type. A name the parser read as a type is a constant
@@ -550,4 +561,56 @@ CK_call_bound :: (c:CK_Context,id:int,proc:int)->int #effects(all) {
   bad_inst:=nodes[bad_call].proc;
   CK_expand(c,bad_inst);
   #assert state[0].error_count==2 && errors[0].code=="E0921" && errors[1].code=="E0921";
+}
+#test "linear types propagate through composites, clone onto struct instances, and refuse copyable constraints" {
+  nodes:[32]CK_Node;types:[26]CK_Type;errors:[4]CK_Error;bytes:[1024]u8;state:=[1]CK_State.[CK_State.{used=12,type_count=25}];
+  c:=CK_Context.{nodes=nodes[..],types=types[..],errors=errors[..],bytes=bytes[..],state=state[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  nodes[2]=CK_Node.{kind=CK_Tag.struct_,name="Ticket",linear_decl=true,linear_loc=CK_Loc.{line=3,column=9}};
+  types[16]=CK_Type.{kind=CK_Kind.struct_,name="Ticket",decl=2};
+  nodes[3]=CK_Node.{kind=CK_Tag.struct_,name="Outer",head=4};
+  nodes[4]=CK_Node.{kind=CK_Tag.field,name="f",type=11,next=5};
+  nodes[5]=CK_Node.{kind=CK_Tag.field,name="t",type=16};
+  types[17]=CK_Type.{kind=CK_Kind.struct_,name="Outer",decl=3};
+  types[18]=CK_Type.{kind=CK_Kind.optional,elem=16};
+  types[19]=CK_Type.{kind=CK_Kind.result,elem=11,sum_error=16};
+  types[20]=CK_Type.{kind=CK_Kind.result,elem=16,sum_error=12};
+  nodes[6]=CK_Node.{kind=CK_Tag.union_,name="U",head=7};
+  nodes[7]=CK_Node.{kind=CK_Tag.variant,type=11,next=8};
+  nodes[8]=CK_Node.{kind=CK_Tag.variant,type=16};
+  types[21]=CK_Type.{kind=CK_Kind.union_,name="U",decl=6};
+  types[22]=CK_Type.{kind=CK_Kind.array,elem=16,length=1};
+  types[23]=CK_Type.{kind=CK_Kind.array,elem=16,length=0};
+  nodes[9]=CK_Node.{kind=CK_Tag.struct_,name="Plain",head=10};
+  nodes[10]=CK_Node.{kind=CK_Tag.field,name="x",type=11};
+  types[24]=CK_Type.{kind=CK_Kind.struct_,name="Plain",decl=9};
+  nodes[13]=CK_Node.{kind=CK_Tag.union_,name="PlainU",head=14};
+  nodes[14]=CK_Node.{kind=CK_Tag.variant,type=11};
+  types[25]=CK_Type.{kind=CK_Kind.union_,name="PlainU",decl=13};
+  state[0].used=14;
+
+  // Guard boundary checks: t < 16 and t >= type_count must return false even if slots look linear
+  saved15:=types[15];types[15]=CK_Type.{kind=CK_Kind.struct_,decl=2};
+  #assert !CK_linear_type(c,15);
+  types[15]=saved15;
+  saved25:=types[25];types[25]=CK_Type.{kind=CK_Kind.struct_,decl=2};
+  #assert !CK_linear_type(c,25);
+  types[25]=saved25;
+  state[0].type_count=26;
+  #assert !CK_linear_type(c,24) && !CK_linear_type(c,23) && !CK_linear_type(c,25);
+  #assert CK_linear_type(c,16) && CK_linear_type(c,17) && CK_linear_type(c,18) && CK_linear_type(c,19) && CK_linear_type(c,20) && CK_linear_type(c,21) && CK_linear_type(c,22);
+  #assert CK_meets(c,16,0) && CK_meets(c,16,-1) && !CK_meets(c,16,1) && !CK_meets(c,16,2) && CK_meets(c,24,1);
+  #assert CK_constraint_name(1)=="copyable" && CK_constraint_name(2)=="equatable" && CK_constraint_name(3)=="ordered" && CK_constraint_name(4)=="numeric";
+
+  sn:=CK_struct_node(c,2);
+  #assert nodes[sn].linear_decl && nodes[sn].linear_loc.line==3 && nodes[sn].linear_loc.column==9;
+  sn2:=CK_struct_node(c,9);
+  #assert !nodes[sn2].linear_decl;
+
+  // CK_satisfies reports E0806 naming 'copyable' when binding a @linear type to $T: copyable
+  nodes[11]=CK_Node.{kind=CK_Tag.proc,name="box",loc=CK_Loc.{line=10}};
+  nodes[12]=CK_Node.{kind=CK_Tag.proc,name="box",origin=11};
+  c.types[25]=CK_Type.{kind=CK_Kind.param,name="$T",decl=11,need=1};
+  CK_satisfies(c,12,"$T",16,CK_Loc.{line=12,column=5});
+  #assert state[0].error_count==1 && errors[0].code=="E0806" && errors[0].fix=="move-only @linear types cannot be instantiated for a copyable parameter";
 }

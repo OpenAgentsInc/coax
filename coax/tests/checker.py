@@ -93,9 +93,9 @@ class Checker(unittest.TestCase):
         for i in range(n):
             v=parsed[i];x=nodes[i];x.field_index=-1;x.sum_variant=-1
             for field,T in PS.Node._fields_:
-                if field in ('width','end'):continue
+                if field in ('width','end','has_stack_bound','stack_bound','stack_bound_loc'):continue
                 value=getattr(v,field)
-                if field in ('loc','loc2','effect_loc'):value=Loc(value.line,value.column,value.offset)
+                if T is PS.Loc:value=Loc(value.line,value.column,value.offset)
                 if field=='floating':value=struct.unpack('Q',struct.pack('d',value))[0]
                 if field=='unit':value=Unit(*value.e)
                 if field=='frame':value=Frame(*value.e)

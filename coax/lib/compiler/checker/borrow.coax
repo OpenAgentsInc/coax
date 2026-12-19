@@ -435,7 +435,23 @@ CB_query :: (b:CB_Context,kind:u8,decl:int,path:BS_Path,out:[]BS_Origin)->CB_Res
     failure:=ifx b.c.types[n.type].kind==CK_Kind.result then 1 else 0;witness=edge.loc;
     if path.steps[0].index==failure && failure==1 {z=CB_expr(b,edge.a,CB_prepend(b,CB_tail(path),BS_VARIANT,1),place,temp[..]);}
    }else {CK_resource(b.c,n.loc);return CB_Result.{};}
-   for i:0..<z.count {if temp[i].kind==BS_LOCAL && b.c.state[0].error_count==0 {CK_error(b.c,witness,"E0383","returned borrow may refer to local inline storage through a helper or aggregate","return owned storage, or keep the borrowed backing in the caller");break;}}
+   for i:0..<z.count {
+    if temp[i].kind==BS_LOCAL && b.c.state[0].error_count==0 {
+     msg:="returned borrow may refer to local inline storage through a helper or aggregate";
+     rnode:=b.c.nodes[temp[i].root];
+     if rnode.name.count>0 {
+      if path.steps[0].kind==BS_FIELD {
+       fld:=CB_field(b,n.type,path.steps[0].index);
+       parts:=[8]string.[msg," (field '",b.c.types[n.type].name,".",b.c.nodes[fld].name,"' borrows local '",rnode.name,CK_join3(b.c,"' declared at line ",CK_count(b.c,rnode.loc.line),")")];
+       msg=CK_text(b.c,parts[..]);
+      }else {
+       parts:=[4]string.[msg," (borrows local '",rnode.name,CK_join3(b.c,"' declared at line ",CK_count(b.c,rnode.loc.line),")")];
+       msg=CK_text(b.c,parts[..]);
+      }
+     }
+     CK_error(b.c,witness,"E0383",msg,"return owned storage, or keep the borrowed backing in the caller");break;
+    }
+   }
    r=CB_merge(b,out,r,temp[..],z);ret=edge.borrow_next;
   }
  }else {
@@ -448,7 +464,7 @@ CB_query :: (b:CB_Context,kind:u8,decl:int,path:BS_Path,out:[]BS_Origin)->CB_Res
    r=CB_put(b,out,r,BS_Origin.{kind=BS_PARAMETER,root=ordinal,role=BS_DESCRIPTOR,type=CB_key(b,t,kind==3),path=path});
   }else if n.kind==CK_Tag.case_binding {r=CB_expr(b,n.a,CB_prepend(b,path,BS_VARIANT,n.sum_variant),kind==3,out);}
   else if n.kind==CK_Tag.stmt_var {if n.a!=0 {r=CB_expr(b,n.a,path,kind==3,out);}else {r=CB_default(b,n.type,path,out);}}
-  else if n.kind==CK_Tag.stmt_lease {r=CB_Result.{};}
+  else if n.kind==CK_Tag.stmt_lease {}
   else if n.kind==CK_Tag.stmt_each {collection:=b.c.types[b.c.nodes[n.a].type];r=CB_expr(b,n.a,CB_prepend(b,path,ifx collection.kind==CK_Kind.array then BS_ELEMENT else BS_DEREFERENCE,ifx collection.kind==CK_Kind.array then 2147483647 else 0),false,out);}
   else {CK_resource(b.c,n.loc);return CB_Result.{};}
   if !(kind==3 && !indirect) {write:=n.borrow_writes;temp:[64]BS_Origin;
@@ -529,6 +545,52 @@ CK_borrow_return :: (c:CK_Context,id:int) #effects(all) {if c.nodes[id].borrow_o
   #assert nodes[2].borrow_calls==0 && nodes[2].borrow_returns==0 && nodes[3].borrow_owner==0 && nodes[4].borrow_owner==0;
   state[0].contract_mode=0;CK_borrow_call(c,3);CK_borrow_return(c,4);
   #assert nodes[2].borrow_calls==3 && nodes[2].borrow_returns==4 && nodes[3].borrow_owner==2 && nodes[4].borrow_owner==2;
+}
+#test "returned view-holding structs name the offending field and local or lease backing line" {
+  nodes:[32]CK_Node;types:[20]CK_Type;errors:[4]CK_Error;bytes:[2048]u8;state:=[1]CK_State.[CK_State.{used=20,type_count=19}];queries:[128]CK_BorrowQuery;origins:[1024]BS_Origin;
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  types[16]=CK_Type.{kind=CK_Kind.view,elem=12};
+  types[17]=CK_Type.{kind=CK_Kind.array,elem=12,length=4};
+  types[18]=CK_Type.{kind=CK_Kind.struct_,name="Span",decl=20};
+  nodes[20]=CK_Node.{kind=CK_Tag.struct_,name="Span",head=19};
+  nodes[19]=CK_Node.{kind=CK_Tag.field,name="bytes",type=16};
+  nodes[1]=CK_Node.{kind=CK_Tag.file,head=2};
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="bad",type=18,b=3,borrow_returns=9};
+  nodes[3]=CK_Node.{kind=CK_Tag.stmt_block};
+  nodes[4]=CK_Node.{kind=CK_Tag.stmt_var,name="b",type=17,borrow_owner=2,loc=CK_Loc.{line=14,column=3}};
+  nodes[5]=CK_Node.{kind=CK_Tag.expr_ident,type=17,borrow_binding=4};
+  nodes[6]=CK_Node.{kind=CK_Tag.expr_slice,type=16,a=5};
+  nodes[7]=CK_Node.{kind=CK_Tag.field_init,name="bytes",a=6,field_index=0};
+  nodes[8]=CK_Node.{kind=CK_Tag.expr_struct,type=18,head=7,loc=CK_Loc.{line=15,column=10}};
+  nodes[9]=CK_Node.{kind=CK_Tag.stmt_return,a=8};
+  c:=CK_Context.{nodes=nodes[..],types=types[..],errors=errors[..],bytes=bytes[..],state=state[..],borrow_queries=queries[..],borrow_origins=origins[..]};
+  CK_borrow_returns(c);
+  #assert state[0].error_count==1 && errors[0].code=="E0383" && errors[0].message=="returned borrow may refer to local inline storage through a helper or aggregate (field 'Span.bytes' borrows local 'b' declared at line 14)";
+
+  // Direct non-struct return message with line provenance, plus unnamed backing fallback
+  state[0]=CK_State.{used=20,type_count=19};
+  for i:0..<128 {queries[i]=CK_BorrowQuery.{};}
+  nodes[4]=CK_Node.{kind=CK_Tag.stmt_var,name="buf",type=17,borrow_owner=2,loc=CK_Loc.{line=22,column=3}};
+  nodes[5]=CK_Node.{kind=CK_Tag.expr_ident,type=17,borrow_binding=4,loc=CK_Loc.{line=23,column=10}};
+  nodes[6]=CK_Node.{kind=CK_Tag.expr_slice,type=16,a=5,loc=CK_Loc.{line=23,column=10}};
+  nodes[2].type=16;nodes[9].a=6;
+  CK_borrow_returns(c);
+  #assert state[0].error_count==1 && errors[0].code=="E0383" && errors[0].message=="returned borrow may refer to local inline storage through a helper or aggregate (borrows local 'buf' declared at line 22)";
+
+  state[0]=CK_State.{used=20,type_count=19};
+  for i:0..<128 {queries[i]=CK_BorrowQuery.{};}
+  nodes[4].name="";
+  CK_borrow_returns(c);
+  #assert state[0].error_count==1 && errors[0].code=="E0383" && errors[0].message=="returned borrow may refer to local inline storage through a helper or aggregate";
+
+  // stmt_lease returns empty local origins cleanly without exhausting resource budget (deferring #lease checks to lease_admit)
+  state[0]=CK_State.{used=20,type_count=19};
+  for i:0..<128 {queries[i]=CK_BorrowQuery.{};}
+  nodes[4]=CK_Node.{kind=CK_Tag.stmt_lease,name="v",type=16,borrow_owner=2};
+  nodes[5]=CK_Node.{kind=CK_Tag.expr_ident,type=16,borrow_binding=4};
+  nodes[9].a=5;
+  CK_borrow_returns(c);
+  #assert state[0].error_count==0 && !state[0].fatal;
 }
 
 

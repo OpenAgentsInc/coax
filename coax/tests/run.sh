@@ -200,6 +200,9 @@ unit_redteam() {
 unit_trap_elide() {
   COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/trap_elide.py
 }
+unit_linear() {
+  COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/linear.py
+}
 unit_reflection() { python3 tests/reflection.py; }
 # Book maintenance and bounded shared-library adoption, without model/network effects.
 unit_library_tools() {
@@ -317,7 +320,7 @@ UNITS=(pass fail examples pulse python native strict_math native_checks lexer pa
   build_profiles semantic_profiles freestanding lease contracts bpf checker systemone results book sources reflection library_tools
   sequence bounded kept clock debugging nostr constant_time wrapping inline integer_ops nominal_ids handles effect_contracts script_profile transactions compat mul_wide cuda ref_of proto_cap proto proto_policy
   proto_message verify wire_checks generated_checks wire_core importer_checks fingerprint_checks
-  unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend trap_elide redteam)
+  unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend trap_elide linear redteam)
 
 usage() { echo "usage: tests/run.sh [--list | --only UNIT... | --part I/N]" >&2; exit 2; }
 selected=()

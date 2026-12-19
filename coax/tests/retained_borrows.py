@@ -58,7 +58,7 @@ def inventory():
                 raise ValueError('invalid original witness line')
             if type(diag['col']) is not int or not 0 < diag['col'] <= len(lines[diag['line']-1]):
                 raise ValueError('invalid original witness column')
-            if diag['code'] not in ('E0383', 'E0366'):
+            if diag['code'] not in ('E0383', 'E0366', 'E0928'):
                 raise ValueError('unsupported source diagnostic')
             witness = row['witness']['text']
             if not lines[diag['line']-1][diag['col']-1:].startswith(witness):

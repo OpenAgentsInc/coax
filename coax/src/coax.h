@@ -621,6 +621,7 @@ struct Param {
   Loc loc;
   TypeExpr *type_expr = nullptr;
   Type type = &T_INVALID;
+  uint8_t mode = 0;  // 0: value/move, 1: consume, 2: ref
 };
 
 struct CaseBinding {
@@ -720,6 +721,8 @@ struct StructDecl {
   Str compatibility_metadata;
   uint8_t identity = 0;  // checked @id: 1 equality, 2 explicit ordering
   bool persisted = false;
+  bool linear = false;
+  Loc linear_loc;
   Str name;
   Loc loc;
   int32_t end = 0;  // offset just past the item's last authored token (0: unknown)
@@ -841,6 +844,7 @@ struct TrapElidePlan {
 struct File {
   bool has_transactions = false;
   bool has_leases = false;
+  bool has_linear = false;
   bool has_contracts = false;
   bool has_ref_of = false;
   bool has_stack_bounds = false;
@@ -908,6 +912,8 @@ extern bool g_opt_notes;
 void emit_opt_note(const Source *src, Loc loc, const char *code, const char *pass,
                    const std::string &proc, const std::string &reason);
 bool lease_admit(const File *file);
+bool type_is_linear(Type t);
+bool linear_admit(const File *file);
 bool contract_admit(File *file, const EmitOptions &opts);
 bool trap_elide_admit(File *file, const EmitOptions &opts);
 void trap_elide_refresh(File *file, const EmitOptions &opts);

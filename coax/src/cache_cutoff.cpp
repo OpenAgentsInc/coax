@@ -796,6 +796,7 @@ struct DeclHashTable {
     b.str_view(get_struct_key(d));
     b.b(d->generic);
     b.b(d->persisted);
+    b.b(d->linear);
     b.u8(d->identity);
     b.str(d->compatibility_metadata);
     if (d->type) {
@@ -903,6 +904,7 @@ struct DeclHashTable {
     b.i32(p->params.count);
     for (int32_t i = 0; i < p->params.count; i++) {
       b.str(p->params[i].name);
+      b.u8(p->params[i].mode);
       b.str_view(hash_type(p->params[i].type));
       encode_type_expr(b, p->params[i].type_expr);
     }
@@ -987,6 +989,7 @@ struct DeclHashTable {
         own.i32(c->proc->params.count);
         for (int32_t p = 0; p < c->proc->params.count; p++) {
           own.str(c->proc->params[p].name);
+          own.u8(c->proc->params[p].mode);
           own.str_view(hash_type(c->proc->params[p].type));
           encode_type_expr(own, c->proc->params[p].type_expr);
         }

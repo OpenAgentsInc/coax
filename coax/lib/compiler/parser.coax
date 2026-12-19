@@ -69,7 +69,7 @@ PS_Tag :: enum u32 {
 }
 PS_Loc :: struct {line:int;column:int;offset:int;}
 PS_Token :: struct {kind:u32;text:string;loc:PS_Loc;value:u64;floating:f64;width:int;raw_count:int;}
-PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;has_stack_bound:bool;stack_bound:int;stack_bound_loc:PS_Loc;no_traps:bool;no_traps_loc:PS_Loc;total_decl:bool;total_loc:PS_Loc;decreases_head:int;decreases_loc:PS_Loc;}
+PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;has_stack_bound:bool;stack_bound:int;stack_bound_loc:PS_Loc;no_traps:bool;no_traps_loc:PS_Loc;total_decl:bool;total_loc:PS_Loc;decreases_head:int;decreases_loc:PS_Loc;linear_decl:bool;linear_loc:PS_Loc;}
 // peak: the deepest nesting entered, so a build near PS_DEPTH_LIMIT is reported before it fails.
 PS_State :: struct {pos:int;used:int;depth:int;code:string;loc:PS_Loc;fix:string;length:int;development:bool;peak:int;}
 PS_Result :: struct {ok:bool;root:int;}
@@ -555,8 +555,13 @@ PS_starts_proc :: (t:[] PS_Token,s:[] PS_State)->bool #effects(all) {
 PS_proc :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,name:PS_Token)->int #effects(all) {
   id:=PS_new(n,s,out,PS_Tag.decl_proc,name.loc);n[id].name=name.text;PS_expect(t,s,out,8,"to start the parameter list");
   while !PS_at(t,s,9) && s[0].code=="" {
+    pmode:u32=0;
+    if PS_at(t,s,1) && PS_peek(t,s,1).kind==1 {
+      if PS_peek(t,s,0).text=="consume" {pmode=1;PS_skip(t,s);}
+      else if PS_peek(t,s,0).text=="ref" {pmode=2;PS_skip(t,s);}
+    }
     v:=PS_ident(t,s,out,"a parameter name");PS_expect(t,s,out,16,"after the parameter name");
-    p:=PS_new(n,s,out,PS_Tag.decl_param,v.loc);n[p].name=v.text;n[p].a=PS_type(t,n,s,out);PS_link(n,id,p);
+    p:=PS_new(n,s,out,PS_Tag.decl_param,v.loc);n[p].name=v.text;n[p].op=pmode;n[p].a=PS_type(t,n,s,out);PS_link(n,id,p);
     if !PS_at(t,s,14) {break;}PS_skip(t,s);
   }
   PS_expect(t,s,out,9,"to close the parameter list");
@@ -700,13 +705,21 @@ PS_union :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,name:PS_Token)->int 
  state[0]=PS_State.{};tokens[2].kind=1;tokens[3].kind=10;PS_physical(tokens[..],nodes[..],state[..],message[..],1);
  #assert state[0].code=="E0201";
 }
+PS_linear_attr :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,id:int) #effects(all) {
+  if !PS_at(t,s,7) || PS_peek(t,s,0).text!="linear" {return;}
+  a:=PS_take(t,s);
+  if n[id].linear_decl {PS_fail(s,out,a.loc,"E0210","@linear is repeated","");return;}
+  n[id].linear_decl=true;n[id].linear_loc=a.loc;
+}
 PS_struct :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,name:PS_Token)->int #effects(all) {
   id:=PS_new(n,s,out,PS_Tag.decl_struct_,name.loc);n[id].name=name.text;PS_skip(t,s);
   if PS_at(t,s,6) && PS_peek(t,s,0).text=="persisted" {PS_skip(t,s);n[id].flag=true;}
+  PS_linear_attr(t,n,s,out,id);
   if PS_at(t,s,6) {d:=PS_peek(t,s,0);parts:=[3] string.["#",d.text," on structs is not supported by coax0 yet"];PS_error(s,out,d.loc,"E0210","",parts[..]);return 0;}
   if PS_at(t,s,8) {PS_struct_params(t,n,s,out,id);}
   if PS_at(t,s,6) && PS_peek(t,s,0).text=="persisted" {if n[id].flag {PS_fail(s,out,PS_peek(t,s,0).loc,"E0210","#persisted is repeated","");return 0;}PS_skip(t,s);n[id].flag=true;}
-  if PS_at(t,s,7) {PS_physical(t,n,s,out,id);}
+  PS_linear_attr(t,n,s,out,id);if s[0].code!="" {return 0;}
+  if PS_at(t,s,7) {PS_physical(t,n,s,out,id);if s[0].code!="" {return 0;}PS_linear_attr(t,n,s,out,id);if s[0].code!="" {return 0;}}
   PS_field_block(t,n,s,out,id);return PS_valid(s,id);
 }
 #test "persisted struct markers survive parser transport" {
@@ -719,7 +732,7 @@ PS_struct :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,name:PS_Token)-
 // frame shape/admission belongs to the checker; this transport has no SP load.
 PS_physical :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,id:int) #effects(all) {
  if PS_peek(t,s,0).text=="frame" {PS_frame(t,n,s,out,id);}else if PS_peek(t,s,0).text=="id" {PS_id(t,n,s,out,id);}else {PS_quantity(t,n,s,out,id);}
- if s[0].code=="" && PS_at(t,s,7) {a:=PS_peek(t,s,0);PS_fail(s,out,a.loc,"E0832","a struct has at most one physical annotation","");}
+ if s[0].code=="" && PS_at(t,s,7) && PS_peek(t,s,0).text!="linear" {a:=PS_peek(t,s,0);PS_fail(s,out,a.loc,"E0832","a struct has at most one physical annotation","");}
 }
 PS_frame_word :: (field:int,word:string)->int #effects(all) {
  if field==0 {if word=="right" {return 1;}if word=="left" {return -1;}}
@@ -5969,4 +5982,52 @@ PS_frame_test_tokens :: ()->[19]PS_Token #effects(all) {
   top_dec:=[5] PS_Token.[PS_Token.{kind=6,text="decreases",loc=PS_Loc.{line=10,column=1}},PS_Token.{kind=8},PS_Token.{kind=3,value=1},PS_Token.{kind=9},PS_Token.{}];
   state[0]=PS_State.{};r_top:=PS_parse("",top_dec[..],nodes[..],state[..],message[..]);
   #assert !r_top.ok && state[0].code=="E0921" && state[0].loc.line==10 && state[0].loc.column==1;
+}
+#test "linear struct annotations and consume/ref parameter modes parse and reject duplicates" {
+  nodes:[32] PS_Node;state:[1] PS_State;message:[512] u8;
+  // struct @linear { }
+  t1:=[5] PS_Token.[PS_Token.{kind=2,text="struct"},PS_Token.{kind=7,text="linear",loc=PS_Loc.{line=2,column=12}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  id1:=PS_struct(t1[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="Ticket"});
+  #assert id1!=0 && state[0].code=="" && nodes[id1].linear_decl && nodes[id1].linear_loc.line==2 && nodes[id1].linear_loc.column==12;
+
+  // struct($T) @linear { }
+  t2:=[8] PS_Token.[PS_Token.{kind=2,text="struct"},PS_Token.{kind=8},PS_Token.{kind=53,text="T"},PS_Token.{kind=9},
+    PS_Token.{kind=7,text="linear",loc=PS_Loc.{line=3,column=16}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};id2:=PS_struct(t2[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="SlabTicket"});
+  #assert id2!=0 && state[0].code=="" && nodes[id2].linear_decl && nodes[id2].linear_loc.line==3 && nodes[id2].linear_loc.column==16;
+
+  // struct @id @linear { }
+  t3:=[6] PS_Token.[PS_Token.{kind=2,text="struct"},PS_Token.{kind=7,text="id"},PS_Token.{kind=7,text="linear",loc=PS_Loc.{line=4,column=15}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};id3:=PS_struct(t3[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="LinId"});
+  #assert id3!=0 && state[0].code=="" && nodes[id3].quantity==3 && nodes[id3].linear_decl && nodes[id3].linear_loc.line==4;
+
+  // duplicate @linear before/after params or after @id, plus bad @id error before trailing @linear
+  dup1:=[6] PS_Token.[PS_Token.{kind=2,text="struct"},PS_Token.{kind=7,text="linear"},PS_Token.{kind=7,text="linear",loc=PS_Loc.{line=5,column=20}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_struct(dup1[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="Bad"})==0 && state[0].code=="E0210" && state[0].loc.line==5 && state[0].loc.column==20;
+  dup2:=[9] PS_Token.[PS_Token.{kind=2,text="struct"},PS_Token.{kind=7,text="linear"},PS_Token.{kind=8},PS_Token.{kind=53,text="T"},PS_Token.{kind=9},
+    PS_Token.{kind=7,text="linear",loc=PS_Loc.{line=6,column=9}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_struct(dup2[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="Bad2"})==0 && state[0].code=="E0210" && state[0].loc.line==6 && state[0].loc.column==9;
+  dup3:=[7] PS_Token.[PS_Token.{kind=2,text="struct"},PS_Token.{kind=7,text="linear"},PS_Token.{kind=7,text="id"},PS_Token.{kind=7,text="linear",loc=PS_Loc.{line=7,column=11}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_struct(dup3[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="Bad3"})==0 && state[0].code=="E0210" && state[0].loc.line==7 && state[0].loc.column==11;
+  bad_phys:=[6] PS_Token.[PS_Token.{kind=2,text="struct"},PS_Token.{kind=7,text="id"},PS_Token.{kind=7,text="id",loc=PS_Loc.{line=8,column=7}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_struct(bad_phys[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="Bad4"})==0 && state[0].code=="E0832" && state[0].loc.line==8 && state[0].loc.column==7;
+  bad_id_then_lin:=[9] PS_Token.[PS_Token.{kind=2,text="struct"},PS_Token.{kind=7,text="id"},PS_Token.{kind=8},PS_Token.{kind=1,text="bad",loc=PS_Loc.{line=9,column=5}},PS_Token.{kind=9},PS_Token.{kind=7,text="linear"},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_struct(bad_id_then_lin[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="Bad5"})==0 && state[0].code=="E0960" && state[0].loc.line==9 && state[0].loc.column==5;
+
+  // consume x: int, ref y: int, consume: int, ref: int, invalid modifier
+  p_tok:=[23] PS_Token.[
+    PS_Token.{kind=8},
+    PS_Token.{kind=1,text="consume"},PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="int"},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="ref"},PS_Token.{kind=1,text="y"},PS_Token.{kind=16},PS_Token.{kind=1,text="int"},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="consume"},PS_Token.{kind=16},PS_Token.{kind=1,text="int"},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="ref"},PS_Token.{kind=16},PS_Token.{kind=1,text="int"},
+    PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{},PS_Token.{}];
+  state[0]=PS_State.{};pid:=PS_proc(p_tok[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="fn"});
+  #assert pid!=0 && state[0].code=="";
+  p1:=nodes[pid].head;p2:=nodes[p1].next;p3:=nodes[p2].next;p4:=nodes[p3].next;
+  #assert nodes[p1].name=="x" && nodes[p1].op==1 && nodes[p2].name=="y" && nodes[p2].op==2 && nodes[p3].name=="consume" && nodes[p3].op==0 && nodes[p4].name=="ref" && nodes[p4].op==0 && nodes[p4].next==0;
+  bad_mod:=[8] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=1,text="hold"},PS_Token.{kind=1,text="x",loc=PS_Loc.{column=8}},PS_Token.{kind=16},PS_Token.{kind=1,text="int"},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(bad_mod[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="fn2"})==0 && state[0].code=="E0201" && state[0].loc.column==8;
+  str_mod:=[8] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=5,text="consume",loc=PS_Loc.{column=4}},PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="int"},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(str_mod[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="fn3"})==0 && state[0].code=="E0208" && state[0].loc.column==4;
 }

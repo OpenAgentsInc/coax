@@ -1,0 +1,505 @@
+// Alignment-aware bump and checkpoint scratch arena over caller-owned slices.
+//
+// Arena partitions buf[0..<cap] into used prefix [0..<offset] and available
+// suffix [offset..<cap], tracking peak high-water usage across rewinds/resets.
+// Every arena_rewind and arena_reset advances ArenaState.epoch monotonically
+// via add_sat, invalidating all checkpoints from prior epochs (including nested
+// inner checkpoints after an outer rewind and saturated ARENA_MAX_EPOCH).
+//
+// Region/epoch readiness (#27): ArenaState.epoch and ArenaCheckpoint provide
+// the exact monotonic epoch witness needed to attach compiler region/epoch
+// lifetime hooks on Arena slices with minimal surgical edits.
+#module "coax.mem.arena";
+#export ARENA_MAX_EPOCH, ArenaErr, ArenaState, ArenaCheckpoint, Arena,
+  arena_init, arena_valid, arena_valid_align, arena_align_padding,
+  arena_capacity, arena_used, arena_remaining, arena_peak, arena_epoch,
+  arena_can_alloc_aligned, arena_alloc_aligned, arena_alloc_bytes,
+  arena_checkpoint, arena_can_rewind, arena_rewind, arena_reset;
+#authority;
+
+ARENA_MAX_EPOCH :: cast(u64) 18446744073709551615;
+
+ArenaErr :: enum u8 {
+  OutOfSpace;
+  InvalidAlign;
+  StaleCheckpoint;
+}
+
+ArenaState :: struct {
+  offset: int;
+  epoch: u64 #counter;
+  peak: int;
+}
+
+ArenaCheckpoint :: struct {
+  offset: int;
+  epoch: u64;
+}
+
+Arena :: struct {
+  buf: [] u8;
+  state: [] ArenaState;
+}
+
+arena_valid :: (arena: Arena) -> bool #effects(reads, traps) {
+  if arena.state.count != 1 { return false; }
+  st := arena.state[0];
+  return st.offset >= 0 && st.offset <= st.peak && st.peak <= arena.buf.count;
+}
+
+arena_valid_align :: (align: int) -> bool #effects(traps) {
+  return align > 0 && (align & (align - 1)) == 0;
+}
+
+arena_align_padding :: (offset: int, align: int) -> int
+  #effects(traps)
+  #requires(offset >= 0 && arena_valid_align(align) && offset <= 9223372036854775807 - align)
+  #ensures(result >= 0 && result < align)
+  #ensures(((offset + result) & (align - 1)) == 0)
+{
+  return (-offset) & (align - 1);
+}
+
+arena_capacity :: (arena: Arena) -> int
+  #effects(reads)
+  #ensures(result == arena.buf.count && result >= 0)
+{
+  return arena.buf.count;
+}
+
+arena_used :: (arena: Arena) -> int
+  #effects(reads, traps)
+  #requires(arena_valid(arena))
+  #ensures(result >= 0 && result <= arena_capacity(arena))
+{
+  return arena.state[0].offset;
+}
+
+arena_remaining :: (arena: Arena) -> int
+  #effects(reads, traps)
+  #requires(arena_valid(arena))
+  #ensures(result >= 0 && arena_used(arena) + result == arena_capacity(arena))
+{
+  return arena.buf.count - arena.state[0].offset;
+}
+
+arena_peak :: (arena: Arena) -> int
+  #effects(reads, traps)
+  #requires(arena_valid(arena))
+  #ensures(result >= arena_used(arena) && result <= arena_capacity(arena))
+{
+  return arena.state[0].peak;
+}
+
+arena_epoch :: (arena: Arena) -> u64
+  #effects(reads, traps)
+  #requires(arena_valid(arena))
+{
+  return arena.state[0].epoch;
+}
+
+arena_init :: (buf: [] u8, state: [] ArenaState) -> Arena
+  #effects(reads, writes, traps)
+  #requires(state.count == 1)
+  #ensures(arena_valid(result))
+  #ensures(arena_capacity(result) == buf.count && arena_used(result) == 0 && arena_remaining(result) == buf.count && arena_peak(result) == 0 && arena_epoch(result) == 0)
+{
+  state[0] = ArenaState.{};
+  return Arena.{ buf = buf, state = state };
+}
+
+arena_can_alloc_aligned :: (arena: Arena, size: int, align: int) -> bool
+  #effects(reads, traps)
+  #requires(arena_valid(arena))
+{
+  if !arena_valid_align(align) || size < 0 { return false; }
+  pad := arena_align_padding(arena.state[0].offset, align);
+  return size <= arena_remaining(arena) - pad;
+}
+
+arena_alloc_aligned :: (arena: Arena, size: int, align: int) -> Result([] u8, ArenaErr)
+  #effects(reads, writes, traps)
+  #requires(arena_valid(arena))
+  #ensures(arena_valid(arena))
+  #ensures(!old(arena_can_alloc_aligned(arena, size, align)) || is_ok(result))
+  #ensures(old(arena_can_alloc_aligned(arena, size, align)) || is_err(result))
+  #ensures(!(arena_valid_align(align) && size >= 0 && size <= old(arena_remaining(arena)) - arena_align_padding(old(arena_used(arena)), align)) || is_ok(result))
+  #ensures(!is_err(result) || (arena_used(arena) == old(arena_used(arena)) && arena_epoch(arena) == old(arena_epoch(arena)) && arena_peak(arena) == old(arena_peak(arena))))
+  #ensures(!is_ok(result) || (arena_epoch(arena) == old(arena_epoch(arena)) && arena_used(arena) == old(arena_used(arena)) + arena_align_padding(old(arena_used(arena)), align) + size && (result or_else arena.buf[0..<0]).count == size))
+{
+  if !arena_valid_align(align) {
+    return Result([] u8, ArenaErr).{err = ArenaErr.InvalidAlign};
+  }
+  if size < 0 {
+    return Result([] u8, ArenaErr).{err = ArenaErr.OutOfSpace};
+  }
+  offset := arena.state[0].offset;
+  pad := arena_align_padding(offset, align);
+  if size > arena_remaining(arena) - pad {
+    return Result([] u8, ArenaErr).{err = ArenaErr.OutOfSpace};
+  }
+  start := offset + pad;
+  end := start + size;
+  arena.state[0].offset = end;
+  if end > arena.state[0].peak { // mutant: equivalent // when end == peak, assigning end leaves peak unchanged
+    arena.state[0].peak = end;
+  }
+  return Result([] u8, ArenaErr).{ok = arena.buf[start..<end]};
+}
+
+arena_alloc_bytes :: (arena: Arena, size: int) -> Result([] u8, ArenaErr)
+  #effects(reads, writes, traps)
+  #requires(arena_valid(arena))
+  #ensures(arena_valid(arena))
+  #ensures(!(size >= 0 && size <= old(arena_remaining(arena))) || is_ok(result))
+  #ensures((size >= 0 && size <= old(arena_remaining(arena))) || is_err(result))
+  #ensures(!is_err(result) || (arena_used(arena) == old(arena_used(arena)) && arena_epoch(arena) == old(arena_epoch(arena)) && arena_peak(arena) == old(arena_peak(arena))))
+  #ensures(!is_ok(result) || (arena_epoch(arena) == old(arena_epoch(arena)) && arena_used(arena) == old(arena_used(arena)) + size && (result or_else arena.buf[0..<0]).count == size))
+{
+  return arena_alloc_aligned(arena, size, 1);
+}
+
+arena_checkpoint :: (arena: Arena) -> ArenaCheckpoint
+  #effects(reads, traps)
+  #requires(arena_valid(arena))
+  #ensures(result.offset == arena_used(arena) && result.epoch == arena_epoch(arena))
+{
+  return ArenaCheckpoint.{
+    offset = arena.state[0].offset,
+    epoch = arena.state[0].epoch,
+  };
+}
+
+arena_can_rewind :: (arena: Arena, cp: ArenaCheckpoint) -> bool
+  #effects(reads, traps)
+  #requires(arena_valid(arena))
+{
+  st := arena.state[0];
+  return st.epoch < ARENA_MAX_EPOCH && cp.epoch == st.epoch && cp.offset >= 0 && cp.offset <= st.offset;
+}
+
+arena_rewind :: (arena: Arena, cp: ArenaCheckpoint) -> Result(void, ArenaErr)
+  #effects(reads, writes, traps)
+  #requires(arena_valid(arena))
+  #ensures(arena_valid(arena))
+  #ensures(is_ok(result) == old(arena_can_rewind(arena, cp)))
+  #ensures(!is_ok(result) || (arena_used(arena) == cp.offset && arena_epoch(arena) > old(arena_epoch(arena)) && arena_epoch(arena) == add_sat(old(arena_epoch(arena)), cast(u64) 1) && arena_peak(arena) == old(arena_peak(arena))))
+  #ensures(!is_err(result) || (arena_used(arena) == old(arena_used(arena)) && arena_epoch(arena) == old(arena_epoch(arena)) && arena_peak(arena) == old(arena_peak(arena))))
+{
+  if !arena_can_rewind(arena, cp) {
+    return Result(void, ArenaErr).{err = ArenaErr.StaleCheckpoint};
+  }
+  arena.state[0].offset = cp.offset;
+  arena.state[0].epoch = add_sat(arena.state[0].epoch, cast(u64) 1);
+  return Result(void, ArenaErr).{ok};
+}
+
+arena_reset :: (arena: Arena)
+  #effects(reads, writes, traps)
+  #requires(arena_valid(arena))
+  #ensures(arena_valid(arena))
+  #ensures(arena_used(arena) == 0 && arena_remaining(arena) == arena_capacity(arena))
+  #ensures(arena_epoch(arena) == add_sat(old(arena_epoch(arena)), cast(u64) 1))
+  #ensures(arena_peak(arena) == old(arena_peak(arena)))
+{
+  arena.state[0].offset = 0;
+  arena.state[0].epoch = add_sat(arena.state[0].epoch, cast(u64) 1);
+}
+
+// ---- checks
+
+#test "alignment predicates, corrupt state boundaries, and overflow-safe refusals" {
+  #assert !arena_valid_align(-8) && !arena_valid_align(-1) && !arena_valid_align(0);
+  #assert arena_valid_align(1) && arena_valid_align(2) && arena_valid_align(4) && arena_valid_align(8) && arena_valid_align(16) && arena_valid_align(4096);
+  #assert !arena_valid_align(3) && !arena_valid_align(5) && !arena_valid_align(6) && !arena_valid_align(7) && !arena_valid_align(12);
+
+  #assert arena_align_padding(0, 1) == 0 && arena_align_padding(5, 1) == 0;
+  #assert arena_align_padding(0, 8) == 0 && arena_align_padding(1, 8) == 7 && arena_align_padding(7, 8) == 1 && arena_align_padding(8, 8) == 0;
+  #assert arena_align_padding(3, 16) == 13 && arena_align_padding(16, 16) == 0;
+
+  buf: [16] u8;
+  two_states: [2] ArenaState;
+  #assert !arena_valid(Arena.{ buf = buf[..], state = two_states[0..<0] });
+  #assert !arena_valid(Arena.{ buf = buf[..], state = two_states[..] });
+
+  st: [1] ArenaState;
+  st[0] = ArenaState.{ offset = 5, epoch = 9, peak = 12 };
+  arena := arena_init(buf[..], st[..]);
+  #assert arena_valid(arena) && arena_capacity(arena) == 16 && arena_used(arena) == 0 && arena_remaining(arena) == 16 && arena_peak(arena) == 0 && arena_epoch(arena) == 0;
+
+  // Corrupt state boundaries for arena_valid
+  cst: [1] ArenaState;
+  ca := Arena.{ buf = buf[0..<4], state = cst[..] };
+  #assert arena_valid(ca);
+  cst[0] = ArenaState.{ offset = -1, peak = 0 };
+  #assert !arena_valid(ca);
+  cst[0] = ArenaState.{ offset = 3, peak = 2 };
+  #assert !arena_valid(ca);
+  cst[0] = ArenaState.{ offset = 0, peak = 5 };
+  #assert !arena_valid(ca);
+  cst[0] = ArenaState.{ offset = 4, peak = 4 };
+  #assert arena_valid(ca);
+
+  // Invalid align, negative size, and s64::MAX size refusal without arithmetic trap
+  #assert !arena_can_alloc_aligned(arena, 4, 0) && !arena_can_alloc_aligned(arena, 4, 3) && !arena_can_alloc_aligned(arena, 4, -2);
+  #assert !arena_can_alloc_aligned(arena, -1, 1) && !arena_can_alloc_aligned(arena, -1, 0);
+  #assert !arena_can_alloc_aligned(arena, 9223372036854775807, 8);
+
+  switch arena_alloc_aligned(arena, 4, 0) {
+    case ok(s) { #assert false; }
+    case err(e) { #assert e == ArenaErr.InvalidAlign; }
+  }
+  switch arena_alloc_aligned(arena, -1, 0) {
+    case ok(s) { #assert false; }
+    case err(e) { #assert e == ArenaErr.InvalidAlign; }
+  }
+  switch arena_alloc_aligned(arena, -1, 4) {
+    case ok(s) { #assert false; }
+    case err(e) { #assert e == ArenaErr.OutOfSpace; }
+  }
+  switch arena_alloc_bytes(arena, -1) {
+    case ok(s) { #assert false; }
+    case err(e) { #assert e == ArenaErr.OutOfSpace; }
+  }
+
+  // Advance by 1 byte so pad > 0 when testing s64::MAX overflow refusal
+  switch arena_alloc_bytes(arena, 1) {
+    case err(e) { #assert false; }
+    case ok(s) { s[0] = 0xaa; }
+  }
+  #assert arena_used(arena) == 1 && arena_remaining(arena) == 15;
+  switch arena_alloc_aligned(arena, 9223372036854775807, 8) {
+    case ok(s) { #assert false; }
+    case err(e) { #assert e == ArenaErr.OutOfSpace; }
+  }
+  // Unaligned 1-byte alloc at odd offset=1 proves arena_alloc_bytes uses align=1 (zero padding)
+  switch arena_alloc_bytes(arena, 2) {
+    case err(e) { #assert false; }
+    case ok(s) { s[0] = 0xbb; s[1] = 0xcc; }
+  }
+  #assert arena_used(arena) == 3 && buf[0] == 0xaa && buf[1] == 0xbb && buf[2] == 0xcc;
+}
+
+#test "nested checkpoints, inner/outer rewind epoch invalidation, peak tracking, and max-epoch saturation" {
+  buf: [32] u8;
+  st: [1] ArenaState;
+  arena := arena_init(buf[..], st[..]);
+
+  cp_root := arena_checkpoint(arena);
+  #assert cp_root.offset == 0 && cp_root.epoch == 0 && arena_can_rewind(arena, cp_root);
+
+  // Forged checkpoints: negative offset, offset > used, wrong epoch
+  #assert !arena_can_rewind(arena, ArenaCheckpoint.{ offset = -1, epoch = 0 });
+  #assert !arena_can_rewind(arena, ArenaCheckpoint.{ offset = 1, epoch = 0 });
+  #assert !arena_can_rewind(arena, ArenaCheckpoint.{ offset = 0, epoch = 1 });
+  switch arena_rewind(arena, ArenaCheckpoint.{ offset = -1, epoch = 0 }) {
+    case ok { #assert false; }
+    case err(e) { #assert e == ArenaErr.StaleCheckpoint; }
+  }
+  switch arena_rewind(arena, ArenaCheckpoint.{ offset = 1, epoch = 0 }) {
+    case ok { #assert false; }
+    case err(e) { #assert e == ArenaErr.StaleCheckpoint; }
+  }
+
+  // Rewinding to current offset==0 is valid and advances epoch to 1
+  switch arena_rewind(arena, cp_root) {
+    case err(e) { #assert false; }
+    case ok {}
+  }
+  #assert arena_epoch(arena) == 1 && arena_used(arena) == 0;
+  // Re-using cp_root now fails with StaleCheckpoint!
+  switch arena_rewind(arena, cp_root) {
+    case ok { #assert false; }
+    case err(e) { #assert e == ArenaErr.StaleCheckpoint; }
+  }
+
+  // Allocate 3 bytes -> outer checkpoint at offset 3 (epoch 1) -> aligned 8-byte alloc -> inner checkpoint -> alloc
+  switch arena_alloc_bytes(arena, 3) {
+    case err(e) { #assert false; }
+    case ok(s) { s[0] = 1; s[1] = 2; s[2] = 3; }
+  }
+  cp_outer := arena_checkpoint(arena);
+  #assert cp_outer.offset == 3 && cp_outer.epoch == 1;
+
+  // Align 8 from offset 3 needs 5 padding bytes -> start=8, size=6 -> end=14
+  switch arena_alloc_aligned(arena, 6, 8) {
+    case err(e) { #assert false; }
+    case ok(s) { s[0] = 10; s[5] = 15; }
+  }
+  #assert arena_used(arena) == 14 && arena_peak(arena) == 14 && buf[8] == 10 && buf[13] == 15;
+  cp_inner := arena_checkpoint(arena);
+  #assert cp_inner.offset == 14 && cp_inner.epoch == 1;
+
+  switch arena_alloc_aligned(arena, 4, 4) {
+    case err(e) { #assert false; }
+    case ok(s) { s[0] = 77; }
+  }
+  #assert arena_used(arena) == 20 && arena_peak(arena) == 20 && buf[16] == 77;
+
+  // Rewind direktly to cp_outer (offset 3): invalidates cp_inner AND cp_outer, keeps peak == 20!
+  switch arena_rewind(arena, cp_outer) {
+    case err(e) { #assert false; }
+    case ok {}
+  }
+  #assert arena_used(arena) == 3 && arena_remaining(arena) == 29 && arena_peak(arena) == 20 && arena_epoch(arena) == 2;
+  #assert !arena_can_rewind(arena, cp_inner) && !arena_can_rewind(arena, cp_outer);
+  switch arena_rewind(arena, cp_inner) {
+    case ok { #assert false; }
+    case err(e) { #assert e == ArenaErr.StaleCheckpoint; }
+  }
+
+  // Allocate less than peak (say 5 bytes -> end = 8 < 20) and equal to peak (12 bytes -> end = 20 == 20)
+  switch arena_alloc_bytes(arena, 5) {
+    case err(e) { #assert false; }
+    case ok(s) { s[0] = 44; }
+  }
+  #assert arena_used(arena) == 8 && arena_peak(arena) == 20;
+  switch arena_alloc_bytes(arena, 12) {
+    case err(e) { #assert false; }
+    case ok(s) { s[11] = 55; }
+  }
+  #assert arena_used(arena) == 20 && arena_peak(arena) == 20;
+
+  // Reset zeros offset, keeps peak == 20, advances epoch to 3, invalidating checkpoints from epoch 2
+  cp_before_reset := arena_checkpoint(arena);
+  arena_reset(arena);
+  #assert arena_used(arena) == 0 && arena_remaining(arena) == 32 && arena_peak(arena) == 20 && arena_epoch(arena) == 3;
+  switch arena_rewind(arena, cp_before_reset) {
+    case ok { #assert false; }
+    case err(e) { #assert e == ArenaErr.StaleCheckpoint; }
+  }
+
+  // Max-epoch boundary: ARENA_MAX_EPOCH - 1 can rewind once to ARENA_MAX_EPOCH; at ARENA_MAX_EPOCH rewind refuses and reset saturates
+  st[0].epoch = ARENA_MAX_EPOCH - 1;
+  cp_penultimate := arena_checkpoint(arena);
+  #assert arena_can_rewind(arena, cp_penultimate);
+  switch arena_rewind(arena, cp_penultimate) {
+    case err(e) { #assert false; }
+    case ok {}
+  }
+  #assert arena_epoch(arena) == ARENA_MAX_EPOCH;
+  cp_saturated := arena_checkpoint(arena);
+  #assert !arena_can_rewind(arena, cp_saturated);
+  switch arena_rewind(arena, cp_saturated) {
+    case ok { #assert false; }
+    case err(e) { #assert e == ArenaErr.StaleCheckpoint; }
+  }
+  arena_reset(arena);
+  #assert arena_epoch(arena) == ARENA_MAX_EPOCH && arena_used(arena) == 0;
+}
+
+#forall "exact-fit aligned allocations never OOM and 1-byte over-capacity always refuses" cap: 0..<13, init_off: 0..<6, shift: 0..<4 {
+  align := 1 << shift;
+  buf: [16] u8;
+  st: [1] ArenaState;
+  arena := arena_init(buf[0..<cap], st[..]);
+
+  prefix := ifx init_off < cap then init_off else cap;
+  switch arena_alloc_bytes(arena, prefix) {
+    case err(e) { #assert false; }
+    case ok(s) { #assert s.count == prefix; }
+  }
+
+  rem := arena_remaining(arena);
+  pad := arena_align_padding(prefix, align);
+  if pad <= rem {
+    exact := rem - pad;
+    // 1 byte larger than exact fit must fail without mutating state
+    #assert !arena_can_alloc_aligned(arena, exact + 1, align);
+    switch arena_alloc_aligned(arena, exact + 1, align) {
+      case ok(s) { #assert false; }
+      case err(e) { #assert e == ArenaErr.OutOfSpace; }
+    }
+    #assert arena_used(arena) == prefix;
+
+    // Exact fit MUST succeed (Zero-OOM!) and exhaust 100% of arena capacity
+    #assert arena_can_alloc_aligned(arena, exact, align);
+    switch arena_alloc_aligned(arena, exact, align) {
+      case err(e) { #assert false; }
+      case ok(s) { #assert s.count == exact; }
+    }
+    #assert arena_used(arena) == cap && arena_remaining(arena) == 0 && arena_peak(arena) == cap;
+  } else {
+    // Even a 0-byte aligned allocation cannot align past cap
+    #assert !arena_can_alloc_aligned(arena, 0, align);
+    switch arena_alloc_aligned(arena, 0, align) {
+      case ok(s) { #assert false; }
+      case err(e) { #assert e == ArenaErr.OutOfSpace; }
+    }
+    #assert arena_used(arena) == prefix;
+  }
+}
+
+#forall "aligned bump, nested checkpoint, rewind, and reset streams preserve conservation" seed: 0..<16 {
+  buf: [32] u8;
+  st: [1] ArenaState;
+  arena := arena_init(buf[..], st[..]);
+
+  cps: [4] ArenaCheckpoint;
+  cp_depth := 0;
+  rng := cast(u64) (seed * 9973 + 31);
+
+  for step: 0..<24 {
+    rng = (rng * 1103515245 + 12345) & 2147483647;
+    op := cast(int) ((rng >> 16) % 5);
+
+    if op <= 1 {
+      shift := cast(int) ((rng >> 8) % 4);
+      align := 1 << shift;
+      sz := cast(int) ((rng >> 11) % 10);
+      prev_used := arena_used(arena);
+      prev_epoch := arena_epoch(arena);
+      pad := arena_align_padding(prev_used, align);
+      fits := sz <= 32 - prev_used - pad;
+      #assert arena_can_alloc_aligned(arena, sz, align) == fits;
+      switch arena_alloc_aligned(arena, sz, align) {
+        case ok(slice) {
+          #assert fits && slice.count == sz;
+          #assert ((prev_used + pad) & (align - 1)) == 0;
+          #assert arena_used(arena) == prev_used + pad + sz && arena_epoch(arena) == prev_epoch;
+        }
+        case err(e) {
+          #assert !fits && e == ArenaErr.OutOfSpace;
+          #assert arena_used(arena) == prev_used && arena_epoch(arena) == prev_epoch;
+        }
+      }
+    } else if op == 2 {
+      if cp_depth < 4 {
+        cps[cp_depth] = arena_checkpoint(arena);
+        cp_depth += 1;
+      }
+    } else if op == 3 {
+      if cp_depth > 0 {
+        // Rewind either innermost or an outer frame; outer rewind invalidates inner frames
+        pick := cast(int) ((rng >> 6) % cast(u64) cp_depth);
+        target := cps[pick];
+        prev_epoch := arena_epoch(arena);
+        switch arena_rewind(arena, target) {
+          case ok {
+            #assert target.epoch == prev_epoch;
+            #assert arena_used(arena) == target.offset && arena_epoch(arena) == prev_epoch + 1;
+            // Every previously saved checkpoint is now stale because epoch advanced!
+            for k: 0..<cp_depth {
+              #assert !arena_can_rewind(arena, cps[k]);
+            }
+            cp_depth = 0;
+          }
+          case err(e) {
+            #assert e == ArenaErr.StaleCheckpoint;
+          }
+        }
+      }
+    } else {
+      prev_epoch := arena_epoch(arena);
+      prev_peak := arena_peak(arena);
+      arena_reset(arena);
+      #assert arena_used(arena) == 0 && arena_epoch(arena) == prev_epoch + 1 && arena_peak(arena) == prev_peak;
+      for k: 0..<cp_depth {
+        #assert !arena_can_rewind(arena, cps[k]);
+      }
+      cp_depth = 0;
+    }
+
+    #assert arena_valid(arena) && arena_used(arena) + arena_remaining(arena) == 32;
+  }
+}

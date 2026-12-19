@@ -19,8 +19,6 @@ Codes are stable: a code keeps its meaning, and a retired code is never
 reused, so the tables include the retired ones too.
 
 
-## E01xx: lexer
-
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `E0101` | block comment is never closed | A /* comment has no matching */ before the end of the file. Block comments nest, so every /* inside needs its own */. |
@@ -305,6 +303,10 @@ reused, so the tables include the retired ones too.
 | `E0920` | unproved runtime trap in #no_traps or #total procedure | Every reachable operation inside a #no_traps or #total procedure (including its contract and #decreases expressions) must be statically proved non-trapping: bounds on indexing and slicing, checked integer overflow, division or modulo by zero and signed MIN / -1, shift counts, narrowing casts, union active-variant field reads, #assert, #transaction, and callee #no_traps / #requires obligations. Guard inputs with dominating branches, bounded for loops, or #requires(...) preconditions. |
 | `E0921` | invalid or non-decreasing #decreases termination measure | Write #decreases(e1, ...) on while loops or procedure declarations with one or more integer expressions staying within #effects(computes, reads). Measures must be non-negative before each step and strictly decrease lexicographically on every loop back-edge (including continue) and recursive call; inside #no_traps and #total procedures, non-negativity and strict decrease must be statically discharged. |
 | `E0922` | procedure violates #total contract | A #total procedure must simultaneously satisfy four totality pillars: (1) #no_traps (zero reachable runtime panics or unproved traps), (2) termination (bounded for loops or while loops with proved #decreases, an acyclic or #decreases-proved call graph, and #total-admissible callees), (3) effect confinement within #effects(computes, reads, writes) (refusing traps, io, foreign, clock, suspends, allocates, and unsafe), and (4) an explicit host #stack_bound(bytes) ceiling. |
+| `E0925` | use-after-move or implicit copy of @linear value | Values of a @linear struct (and any struct, union, Result, T?, or fixed array transitively containing one) have move-only ownership: passing by value, returning, or assigning transfers ownership and invalidates the source binding. Inspect non-linear fields directly or borrow via a 'ref' parameter without moving. |
+| `E0926` | unconsumed @linear value on control-flow exit | Every live @linear binding and temporary must be consumed exactly once on all reachable paths—moved into a consumer, returned, unpacked across every switch arm, or discharged across block/try/return/loop exits via defer. |
+| `E0927` | invalid @linear placement or capture | Move-only @linear types cannot be marked #persisted or @id, stored in global constants or copyable slice views ([] T), default-initialized (including omitted fields or array fills), captured or moved across a #transaction rollback boundary, or snapshotted as a whole value in old(expr) (inspect non-linear fields such as old(ticket.slot) instead). |
+| `E0928` | view-holding aggregate escapes shortest backing region | A view or aggregate (struct, union, Result, T?, or fixed array) holding [] T or string views inherits the shortest region of its constituent borrows and cannot escape an inner stack block or #lease block or survive an Arena rewind/reset. |
 | `E0940` | invalid effect declaration | Use one well-formed #pure or #effects declaration with unique known capability names. |
 | `E0941` | declared effect bound is exceeded | A concrete procedure's direct or transitive capability exceeds its declared upper bound. Inspect the original site and call path; include the capability or remove its effect. |
 | `E0942` | required effect declaration is missing | Exported procedures, authority procedures and foreign declarations require #effects. Unannotated foreign behavior remains unknown and cannot satisfy a restricted caller. |

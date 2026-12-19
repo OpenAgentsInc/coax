@@ -12,6 +12,7 @@ BS_Path :: struct {count:int;steps:[24]BS_Step;}
 BS_Origin :: struct {kind:u8;root:int;role:u8;type:int;path:BS_Path;}
 BS_Binding :: struct {formal:BS_Origin;actual_type:int;complete:bool;callee_root:int;start:int;count:int;}
 BS_Result :: struct {status:BS_Status;count:int;}
+BS_Region :: struct {status:BS_Status;kind:u8;depth:int;root:int;witness:int= -1;}
 
 #test "known duplicate origins publish a canonical nonempty union" {
  a:=[2]BS_Origin.[BS_Origin.{kind=BS_STATIC,root=7,type=9},BS_Origin.{kind=BS_STATIC,root=7,type=9}];out:[4]BS_Origin;bindings:[1]BS_Binding;
@@ -327,4 +328,68 @@ BS_substitute :: (summary:[]BS_Origin,summary_complete:bool,bindings:[]BS_Bindin
  p:=BS_Path.{count=1};p.steps[0]=BS_Step.{kind=BS_VARIANT,index=ordinal};
  #assert BS_path_valid(p)==(ordinal>=0 && ordinal<64);
  if ordinal>=0 && ordinal<64 {a:=BS_Origin.{kind=BS_PARAMETER,root=0,role=BS_DESCRIPTOR,type=12,path=p};b:=a;b.path.steps[0].kind=BS_FIELD;out:[2]BS_Origin;left:=[1]BS_Origin.[a];right:=[1]BS_Origin.[b];r:=BS_union(left[..],true,right[..],true,out[..]);#assert r.status==BS_Status.ok && r.count==2;}
+}
+// Shortest-region selection for aggregates holding multiple borrowed views (R3, #27):
+// static (depth 0) outlives caller parameters (depth 1), which outlive procedure/block/lease/arena
+// local regions (depth >= 2). Deeper lexical/lease/arena regions have strictly shorter lifetimes;
+// ties pick the earliest witness index deterministically.
+BS_origin_depth :: (origin:BS_Origin,local_depth:int)->int #effects(all) {
+ if origin.kind==BS_STATIC {return 0;}
+ if origin.kind==BS_PARAMETER {return 1;}
+ return local_depth;
+}
+BS_shortest_region :: (origins:[]BS_Origin,complete:bool,local_depths:[]int)->BS_Region #export_c #effects(all) {
+ if origins.count!=local_depths.count || !bs_list_valid(origins,BS_MAX_SET) {return BS_Region.{status=BS_Status.invalid};}
+ for i:0..<origins.count {
+  if origins[i].kind==BS_LOCAL && (local_depths[i]<2 || local_depths[i]>2147483647) {return BS_Region.{status=BS_Status.invalid};}
+  if origins[i].kind!=BS_LOCAL && local_depths[i]!=0 {return BS_Region.{status=BS_Status.invalid};}
+ }
+ if origins.count==0 {return BS_Region.{status=ifx complete then BS_Status.ok else BS_Status.unknown};}
+ best_idx:=0;best_depth:=BS_origin_depth(origins[0],local_depths[0]);
+ for i:1..<origins.count {
+  d:=BS_origin_depth(origins[i],local_depths[i]);
+  if d>best_depth {best_depth=d;best_idx=i;}
+ }
+ w:=origins[best_idx];
+ if !complete && best_depth<2 {return BS_Region.{status=BS_Status.unknown};}
+ return BS_Region.{status=BS_Status.ok,kind=w.kind,depth=best_depth,root=w.root,witness=best_idx};
+}
+#forall "shortest region picks deepest constituent borrow and preserves local escape over incomplete siblings" d1:2..<5, d2:2..<5, complete:bool {
+ o0:=BS_Origin.{kind=BS_STATIC,root=1,type=12};
+ o1:=BS_Origin.{kind=BS_PARAMETER,root=0,role=BS_DESCRIPTOR,type=12};
+ o2:=BS_Origin.{kind=BS_LOCAL,root=10,type=12};
+ o3:=BS_Origin.{kind=BS_LOCAL,root=20,type=12};
+ arr:=[4]BS_Origin.[o0,o1,o2,o3];depths:=[4]int.[0,0,d1,d2];
+ r:=BS_shortest_region(arr[..],complete,depths[..]);
+ want_idx:=ifx d2>d1 then 3 else 2;
+ want_depth:=ifx d2>d1 then d2 else d1;
+ want_root:=ifx d2>d1 then 20 else 10;
+ #assert r.status==BS_Status.ok && r.kind==BS_LOCAL && r.depth==want_depth && r.root==want_root && r.witness==want_idx;
+ sub:=BS_shortest_region(arr[0..<2],complete,depths[0..<2]);
+ if complete {#assert sub.status==BS_Status.ok && sub.kind==BS_PARAMETER && sub.depth==1 && sub.root==0 && sub.witness==1;}
+ else {#assert sub.status==BS_Status.unknown && sub.witness== -1;}
+ st_only:=BS_shortest_region(arr[0..<1],true,depths[0..<1]);
+ #assert st_only.status==BS_Status.ok && st_only.kind==BS_STATIC && st_only.depth==0 && st_only.root==1 && st_only.witness==0;
+}
+#test "shortest region validates empty, mismatched, out-of-range and non-local depth supplies" {
+ empty_o:[1]BS_Origin;empty_d:[1]int;
+ r0:=BS_shortest_region(empty_o[0..<0],true,empty_d[0..<0]);
+ #assert r0.status==BS_Status.ok && r0.depth==0 && r0.witness== -1;
+ r0u:=BS_shortest_region(empty_o[0..<0],false,empty_d[0..<0]);
+ #assert r0u.status==BS_Status.unknown && r0u.witness== -1;
+ mismatch:=BS_shortest_region(empty_o[0..<1],true,empty_d[0..<0]);
+ #assert mismatch.status==BS_Status.invalid;
+ bad_o:=[1]BS_Origin.[BS_Origin.{}];bad_d:=[1]int.[0];
+ #assert BS_shortest_region(bad_o[..],true,bad_d[..]).status==BS_Status.invalid;
+ loc_o:=[1]BS_Origin.[BS_Origin.{kind=BS_LOCAL,root=5,type=12}];
+ bad_d[0]=1;#assert BS_shortest_region(loc_o[..],true,bad_d[..]).status==BS_Status.invalid;
+ bad_d[0]=2147483648;#assert BS_shortest_region(loc_o[..],true,bad_d[..]).status==BS_Status.invalid;
+ bad_d[0]=2;#assert BS_shortest_region(loc_o[..],true,bad_d[..]).status==BS_Status.ok;
+ bad_d[0]=2147483647;#assert BS_shortest_region(loc_o[..],true,bad_d[..]).status==BS_Status.ok;
+ st_o:=[1]BS_Origin.[BS_Origin.{kind=BS_STATIC,root=3,type=12}];
+ bad_d[0]=1;#assert BS_shortest_region(st_o[..],true,bad_d[..]).status==BS_Status.invalid;
+ bad_d[0]= -1;#assert BS_shortest_region(st_o[..],true,bad_d[..]).status==BS_Status.invalid;
+ over_o:[65]BS_Origin;over_d:[65]int;
+ for i:0..<65 {over_o[i]=BS_Origin.{kind=BS_STATIC,root=1,type=12};}
+ #assert BS_shortest_region(over_o[..],true,over_d[..]).status==BS_Status.invalid;
 }

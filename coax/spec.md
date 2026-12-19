@@ -211,8 +211,16 @@ handle, allocator state or context pointer may become target initialization.
   no network, filesystem, host or payment authority by itself.
 - **One form for ordinary work.** A future formatter chooses a canonical form;
   it is not implemented yet. Prefer named fields and explicit conversions.
-- **Do not promise general memory safety.** Pointers, shallow views, foreign
-  interfaces and mutable shared storage require ownership and alias discipline.
+- **Temporal view and resource safety where declared; foreign boundaries stay explicit.**
+  Every `[] T` view, `string`, and aggregate (`struct`, `union`, `Result`, `T?`,
+  or fixed array) transitively holding views inherits the shortest region of its
+  constituent borrows and cannot escape its local stack block, `#lease` scope, or
+  `Arena` epoch across `arena_rewind`/`arena_reset` (`E0383`, `E0928`, `E0991`).
+  Structs marked `@linear` (and aggregates containing them) enforce move-only
+  single-consumption ownership (`E0925`–`E0927`), discharged by consumption,
+  `return`, or `defer` while borrowing read-only via `ref`. Raw pointers,
+  `#foreign` interfaces, and host/GPU adapters remain explicit caller-reviewed
+  boundaries.
 
 ## 4. Representation and metadata
 

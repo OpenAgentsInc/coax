@@ -373,9 +373,20 @@
     {
       "id": "manual-nested-block-region",
       "source": "manual/nested-block-region.coax",
-      "outcome": "accept-manual",
-      "scope": "Do not claim safe lifetime from same-procedure storage when source leaves an inner lexical scope. Not a runtime test.",
-      "diagnostics": [],
+      "outcome": "reject",
+      "scope": "Inner lexical block stack backing escaping into outer procedure local is rejected (R3, E0928).",
+      "diagnostics": [
+        {
+          "file": "manual/nested-block-region.coax",
+          "line": 4,
+          "col": 39,
+          "code": "E0928"
+        }
+      ],
+      "witness": {
+        "role": "RHS",
+        "text": "[..]"
+      },
       "authored_source_sha256": "65de09b4eeef04f152a68bfb1b80f4b04d076b8c1c77e084935768f5bce1bc54"
     },
     {

@@ -39,9 +39,10 @@ Enforcement is still proposed.
 | Initialization | Scalars start at zero, structs use field defaults, uninitialized storage needs `---`. Deterministic and compile-time code reject reading it. |
 | Sum types | `T?`, `Result(T,E)` and nominal unions with exhaustive `switch`; reading the wrong alternative is a fatal tag fault. |
 | Raw pointers | Not implemented. |
-| Allocation | Not implemented in Coax; native hosts own allocation. |
-| View lifetimes | Partial. E0383 rejects known local backing returned directly or retained in caller or static storage ([verification-return-borrows.md](verification-return-borrows.md), [verification-retained-stores.md](verification-retained-stores.md)). Recursive and unmodeled helper relations, regions and transfer lifetimes are open (R3). |
-| Views in records | Allowed and common (for example `EntityStore.gen: [] int` in `metaverse/engine/core/entity.coax`). Their lifetime isn't tracked. |
+| Allocation | Zero-OOM fixed-capacity `#authority;` pools in `coax/lib/mem/{slab,arena}.coax` (`SlabPool($T)` with `@linear` `SlabTicket($T)` and epoch-tracked `Arena`); general dynamic heap allocation remains host-owned. |
+| View lifetimes | Enforced across procedure returns, caller slice sinks, inner stack blocks, `#lease` scopes, and `Arena` epoch resets/rewinds (`E0383`, `E0928`, `E0991`). |
+| Views in records | Enforced (`R3`). Any `struct`, `union`, `Result`, `T?`, or fixed array holding `[]T` or `string` views inherits the shortest region of its constituent borrows (`E0383` / `E0928`, naming the offending field and declaration line). |
+| Linear resource tickets | Enforced (`@linear`, `E0925`–`E0927`). Structs marked `@linear` (and aggregates containing them) have move-only ownership: implicit copies, double-releases, branch-asymmetric moves, and `try`-early-return leaks are rejected at compile time, while `defer` cleanup and `ref` read-only borrows carry zero runtime cost. |
 | Persistent references | `Handle(T)` and `Store(T)` check generation and retire exhausted slots. The Metaverse Engine and Everglade use typed lifetimes; saved state uses stable IDs. Store provenance and view regions remain caller obligations. |
 | Foreign calls | About 1,100 `#foreign` declarations in 184 files. Each is trusted. |
 | Concurrency | No jobs, atomics or race checking yet (§12). |
@@ -173,10 +174,13 @@ The first API is a block. There is no lease value to store, copy or return:
 - Code inside the block can't release, requeue, unmap, resize or submit
   device work that writes the same bytes.
 
-Coax can't stop a lease value from being copied yet: R3 hasn't built
-ownership that can't be copied ([results.md](results.md) says a copied
-ticket is "fenced", not prevented). A lease that outlives one block waits
-for that. Blocks let S3 ship without it.
+For resources whose lifetime spans multiple scopes or data structures (such as
+PagedAttention KV-cache pages, generational pool allocations in
+`coax/lib/mem/slab.coax`, GPU command fences, or file descriptors), mark the
+ticket struct `@linear`: passing by value moves ownership (`E0925` on reuse),
+leaving scope unconsumed on any branch or `try` path fails with `E0926`
+(discharged cleanly across all exits by `defer`), and read-only observers
+borrow via `ref` without moving.
 
 ##### What's checked when
 
