@@ -331,6 +331,7 @@ void serve_keep_const(const std::string &key, const std::string &blob);
 void serve_watch_file(const std::string &canonical, const std::string &bytes, bool is_unit);
 void serve_record_header(const std::string &bytes);
 std::string debug_source_hash(const std::string &text);
+std::string compiler_executable_hash();
 std::string const_cache_compiler_hash();
 bool const_cache_read(const std::string &key, std::string *out);
 void const_cache_write(const std::string &key, const std::string &data);
@@ -638,6 +639,7 @@ struct SwitchCase {
   uint64_t tag_value = 0;
 };
 struct EffectName { Str name; Loc loc; };
+struct SyscallName { Str name; Loc loc; };
 struct ContractClause {
   bool ensures = false;
   Loc loc;
@@ -690,6 +692,9 @@ struct ProcDecl {
   bool effect_present = false, pure_decl = false;
   Loc effect_loc;
   Slice<EffectName> effect_names;
+  bool syscalls_present = false;
+  Loc syscalls_loc;
+  Slice<SyscallName> syscall_names;
   bool refusal_only = false;  // #refusal_only: dedicated error/abort helper exempt from E0948
   int32_t old_count = 0;      // number of old(...) snapshots across #ensures
   Slice<ContractClause> contracts;
@@ -851,6 +856,11 @@ struct File {
   bool has_ref_of = false;
   bool has_stack_bounds = false;
   bool has_verification_contracts = false;
+  bool has_syscalls = false;
+  bool has_boundary = false;
+  bool has_sandbox_strict = false;
+  std::vector<uint8_t> unit_boundary;
+  std::vector<uint8_t> unit_sandbox_strict;
   std::shared_ptr<struct TrapElidePlan> trap_elide;
   Str bpf_license;       // #bpf_license "..."; (defaults to "GPL" under --bpf)
   ~File();
@@ -906,6 +916,9 @@ struct EmitOptions {
   bool freestanding = false;  // --freestanding: ISO C11 freestanding headers only, coax_os_trap, zero libc
   bool no_float = false;  // --no-float (with --freestanding): refuse float types, literals and operations
   bool bpf = false;       // --bpf: restricted Linux eBPF C profile (no float/recursion/unbounded loops/heap, <=512B stack, fail-closed traps)
+  bool lock_syscalls = false;   // --lock-syscalls: enforce E0717 and install kernel sandbox before Coax main
+  std::string emit_sandbox_dir; // --emit-sandbox DIR: enforce E0717 and emit <stem>.{sandbox.json,seccomp.h,sb}
+  std::string sandbox_target;   // --sandbox-target ARCH: linux-x86_64 | linux-aarch64 | darwin-arm64
   bool notes = false;     // --notes: emit optimization and lowering fallback notes on stderr
   int32_t split = 0;  // --split N: a --library unit's C as N translation units and a shared one (#12938)
   uint64_t split_unit = 512 << 10;  // --split-unit BYTES: one translation unit per this many bytes of procedures' C
@@ -924,6 +937,11 @@ void trap_elide_refresh(File *file, const EmitOptions &opts);
 bool trap_elide_disabled();
 bool ref_of_admit(File *file, const EmitOptions &opts);
 bool stack_admit(const File *file, const EmitOptions &opts);
+bool sandbox_admit(const File *file, const EmitOptions &opts);
+bool emit_sandbox_files(const Source *src, const File *file, const EmitOptions &opts,
+                        const std::string &stem, const std::string &compiler_sha);
+std::string emit_c_sandbox_header(const File *file, const EmitOptions &opts,
+                                  const std::string &stem, const std::string &compiler_sha);
 bool freestanding_admit(const File *file, const EmitOptions &opts);
 bool bpf_admit(const File *file, const EmitOptions &opts);
 std::string emit_c(const File *file, const EmitOptions &opts);

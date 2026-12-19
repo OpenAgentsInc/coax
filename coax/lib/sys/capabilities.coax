@@ -1,0 +1,843 @@
+// Verified @linear object-capability I/O handles, RESOLVE_BENEATH relative-path
+// confinement, monotonic append counters, and sandbox confinement tickets (#32).
+//
+// Prevents ambient string-path opens outside #boundary startup initialization:
+// `main` adopts capabilities (or opens relative paths strictly beneath a borrowed
+// `DirCap`), enters kernel confinement (`cap_enter_sandbox`), and discharges every
+// `@linear` handle once via `cap_close_*` / `defer`.
+#module "coax.sys.capabilities";
+#export CAP_PATH_MAX, CAP_MAX_APPEND_BYTES, CAP_MAX_HANDLES,
+  CAP_PERM_FS_READ, CAP_PERM_FS_WRITE, CAP_PERM_FS_OPEN, CAP_PERM_NET, CAP_PERM_PROCESS,
+  CapErr, ReadOnlyFile, AppendOnlyFile, DirCap, BoundSocket, SandboxTicket, CapAccounting,
+  cap_validate_subpath, cap_validate_slice,
+  cap_readonly_fd, cap_append_fd, cap_append_bytes, cap_can_append,
+  cap_dir_fd, cap_socket_fd, cap_socket_port, cap_socket_is_local, cap_sandbox_mask,
+  cap_adopt_readonly, cap_adopt_append, cap_adopt_dir, cap_adopt_socket,
+  cap_open_readonly_at, cap_open_append_at, cap_record_append,
+  cap_close_readonly, cap_close_append, cap_close_dir, cap_close_socket,
+  cap_enter_sandbox, cap_require_perm, cap_exit_sandbox,
+  cap_acct_acquire, cap_acct_release, cap_acct_record_append, cap_acct_lock;
+#authority;
+
+CAP_PATH_MAX         :: 4096;
+CAP_MAX_APPEND_BYTES :: cast(u64) 18446744073709551615;
+CAP_MAX_HANDLES      :: cast(u32) 1_000_000;
+
+CAP_PERM_FS_READ  :: cast(u32) 2;
+CAP_PERM_FS_WRITE :: cast(u32) 4;
+CAP_PERM_FS_OPEN  :: cast(u32) 8;
+CAP_PERM_NET      :: cast(u32) 16;
+CAP_PERM_PROCESS  :: cast(u32) 32;
+
+CapErr :: enum u8 {
+  BadFd;
+  Closed;
+  AccessDenied;
+  EscapeAttempt;
+  WouldOverflow;
+  InvalidSlice;
+  NotLocked;
+}
+
+ReadOnlyFile :: struct @linear {
+  fd: s32;
+  readable: bool;
+  #invariant(self.fd >= 0 && self.readable);
+}
+
+AppendOnlyFile :: struct @linear {
+  fd: s32;
+  bytes_appended: u64 #counter;
+  #invariant(self.fd >= 0);
+}
+
+DirCap :: struct @linear {
+  dir_fd: s32;
+  beneath_only: bool;
+  #invariant(self.dir_fd >= 0 && self.beneath_only);
+}
+
+BoundSocket :: struct @linear {
+  sock_fd: s32;
+  port: u16;
+  local_only: bool;
+  #invariant(self.sock_fd >= 0 && self.port > 0);
+}
+
+SandboxTicket :: struct @linear {
+  locked: bool;
+  allowed_mask: u32;
+  #invariant(self.locked);
+}
+
+CapAccounting :: struct {
+  acquired: u32 #counter;
+  released: u32 #counter;
+  active: u32;
+  bytes_written: u64 #counter;
+  locked: bool;
+
+  #invariant(self.acquired <= CAP_MAX_HANDLES);
+  #invariant(self.released <= self.acquired);
+  #invariant(self.active == sub_sat(self.acquired, self.released));
+}
+
+// ---- Relative-path & bounded-slice validators
+
+cap_validate_subpath :: (rel_path: string) -> Result(void, CapErr)
+  #effects(reads, traps)
+  #ensures(!is_ok(result) || (rel_path.count >= 1 && rel_path.count <= CAP_PATH_MAX))
+{
+  if rel_path.count < 1 || rel_path.count > CAP_PATH_MAX {
+    return Result(void, CapErr).{ err = CapErr.EscapeAttempt };
+  }
+  if rel_path[0] == '/' {
+    return Result(void, CapErr).{ err = CapErr.EscapeAttempt };
+  }
+  seg_len := 0;
+  seg_dots := 0;
+  for i: 0..<rel_path.count {
+    b := rel_path[i];
+    if b == 0 {
+      return Result(void, CapErr).{ err = CapErr.EscapeAttempt };
+    }
+    if b == '/' {
+      if seg_len == 2 && seg_dots == 2 {
+        return Result(void, CapErr).{ err = CapErr.EscapeAttempt };
+      }
+      seg_len = 0;
+      seg_dots = 0;
+    } else {
+      seg_len += 1;
+      if b == '.' {
+        seg_dots += 1;
+      }
+    }
+  }
+  if seg_len == 2 && seg_dots == 2 {
+    return Result(void, CapErr).{ err = CapErr.EscapeAttempt };
+  }
+  return Result(void, CapErr).{ ok };
+}
+
+cap_validate_slice :: (buf_len: int, offset: int, count: int) -> Result(int, CapErr)
+  #effects(traps)
+  #ensures(is_ok(result) == (buf_len >= 0 && offset >= 0 && count >= 0 && offset <= buf_len && count <= buf_len - offset))
+  #ensures(!is_ok(result) || (result or_else -1) == count)
+{
+  if buf_len < 0 || offset < 0 || count < 0 || offset > buf_len || count > buf_len - offset {
+    return Result(int, CapErr).{ err = CapErr.InvalidSlice };
+  }
+  return Result(int, CapErr).{ ok = count };
+}
+
+// ---- Non-consuming `ref` observers
+
+cap_readonly_fd :: (ref file: ReadOnlyFile) -> s32
+  #pure
+  #ensures(result == file.fd && result >= 0)
+{
+  return file.fd;
+}
+
+cap_append_fd :: (ref file: AppendOnlyFile) -> s32
+  #pure
+  #ensures(result == file.fd && result >= 0)
+{
+  return file.fd;
+}
+
+cap_append_bytes :: (ref file: AppendOnlyFile) -> u64
+  #pure
+  #ensures(result == file.bytes_appended)
+{
+  return file.bytes_appended;
+}
+
+cap_can_append :: (ref file: AppendOnlyFile, delta: u64) -> bool
+  #effects(traps)
+  #ensures(result == (file.bytes_appended <= CAP_MAX_APPEND_BYTES - delta))
+{
+  return file.bytes_appended <= CAP_MAX_APPEND_BYTES - delta;
+}
+
+cap_dir_fd :: (ref dir: DirCap) -> s32
+  #pure
+  #ensures(result == dir.dir_fd && result >= 0)
+{
+  return dir.dir_fd;
+}
+
+cap_socket_fd :: (ref sock: BoundSocket) -> s32
+  #pure
+  #ensures(result == sock.sock_fd && result >= 0)
+{
+  return sock.sock_fd;
+}
+
+cap_socket_port :: (ref sock: BoundSocket) -> u16
+  #pure
+  #ensures(result == sock.port && result > 0)
+{
+  return sock.port;
+}
+
+cap_socket_is_local :: (ref sock: BoundSocket) -> bool
+  #pure
+  #ensures(result == sock.local_only)
+{
+  return sock.local_only;
+}
+
+cap_sandbox_mask :: (ref ticket: SandboxTicket) -> u32
+  #pure
+  #ensures(result == ticket.allowed_mask)
+{
+  return ticket.allowed_mask;
+}
+
+// ---- Capability adoption & directory-relative open lifecycle
+
+cap_adopt_readonly :: (raw_fd: s32) -> Result(ReadOnlyFile, CapErr)
+  #pure
+  #ensures(is_ok(result) == (raw_fd >= 0))
+{
+  if raw_fd < 0 {
+    return Result(ReadOnlyFile, CapErr).{ err = CapErr.BadFd };
+  }
+  return Result(ReadOnlyFile, CapErr).{
+    ok = ReadOnlyFile.{ fd = raw_fd, readable = true },
+  };
+}
+
+cap_adopt_append :: (raw_fd: s32) -> Result(AppendOnlyFile, CapErr)
+  #pure
+  #ensures(is_ok(result) == (raw_fd >= 0))
+{
+  if raw_fd < 0 {
+    return Result(AppendOnlyFile, CapErr).{ err = CapErr.BadFd };
+  }
+  return Result(AppendOnlyFile, CapErr).{
+    ok = AppendOnlyFile.{ fd = raw_fd, bytes_appended = 0 },
+  };
+}
+
+cap_adopt_dir :: (raw_fd: s32) -> Result(DirCap, CapErr)
+  #pure
+  #ensures(is_ok(result) == (raw_fd >= 0))
+{
+  if raw_fd < 0 {
+    return Result(DirCap, CapErr).{ err = CapErr.BadFd };
+  }
+  return Result(DirCap, CapErr).{
+    ok = DirCap.{ dir_fd = raw_fd, beneath_only = true },
+  };
+}
+
+cap_adopt_socket :: (raw_fd: s32, port: u16, local_only: bool) -> Result(BoundSocket, CapErr)
+  #pure
+  #ensures(is_ok(result) == (raw_fd >= 0 && port > 0))
+{
+  if raw_fd < 0 {
+    return Result(BoundSocket, CapErr).{ err = CapErr.BadFd };
+  }
+  if port == 0 {
+    return Result(BoundSocket, CapErr).{ err = CapErr.AccessDenied };
+  }
+  return Result(BoundSocket, CapErr).{
+    ok = BoundSocket.{ sock_fd = raw_fd, port = port, local_only = local_only },
+  };
+}
+
+cap_open_readonly_at :: (ref dir: DirCap, rel_path: string, raw_fd: s32) -> Result(ReadOnlyFile, CapErr)
+  #effects(reads, traps)
+  #requires(dir.dir_fd >= 0 && dir.beneath_only)
+  #ensures(dir.dir_fd == old(dir.dir_fd) && dir.beneath_only == old(dir.beneath_only))
+  #ensures(is_ok(result) == (is_ok(cap_validate_subpath(rel_path)) && raw_fd >= 0))
+{
+  try cap_validate_subpath(rel_path);
+  return cap_adopt_readonly(raw_fd);
+}
+
+cap_open_append_at :: (ref dir: DirCap, rel_path: string, raw_fd: s32) -> Result(AppendOnlyFile, CapErr)
+  #effects(reads, traps)
+  #requires(dir.dir_fd >= 0 && dir.beneath_only)
+  #ensures(dir.dir_fd == old(dir.dir_fd) && dir.beneath_only == old(dir.beneath_only))
+  #ensures(is_ok(result) == (is_ok(cap_validate_subpath(rel_path)) && raw_fd >= 0))
+{
+  try cap_validate_subpath(rel_path);
+  return cap_adopt_append(raw_fd);
+}
+
+cap_record_append :: (consume file: AppendOnlyFile, delta: u64) -> Result(AppendOnlyFile, CapErr)
+  #effects(reads, writes, traps)
+  #requires(file.fd >= 0)
+  #ensures(is_ok(result) == (old(file.bytes_appended) <= CAP_MAX_APPEND_BYTES - delta))
+{
+  next := add_checked(file.bytes_appended, delta);
+  switch next {
+    case none {
+      return Result(AppendOnlyFile, CapErr).{ err = CapErr.WouldOverflow };
+    }
+    case some(sum) {
+      return Result(AppendOnlyFile, CapErr).{
+        ok = AppendOnlyFile.{ fd = file.fd, bytes_appended = sum },
+      };
+    }
+  }
+}
+
+// ---- Linear close & sandbox ticket consumers
+
+cap_close_readonly :: (consume file: ReadOnlyFile, close_rc: s32) -> Result(void, CapErr)
+  #pure
+  #requires(file.fd >= 0 && file.readable)
+  #ensures(is_ok(result) == (close_rc == 0))
+  #ensures(old(file.fd) >= 0 && old(file.readable))
+{
+  if close_rc != 0 {
+    return Result(void, CapErr).{ err = CapErr.Closed };
+  }
+  return Result(void, CapErr).{ ok };
+}
+
+cap_close_append :: (consume file: AppendOnlyFile, close_rc: s32) -> Result(u64, CapErr)
+  #pure
+  #requires(file.fd >= 0)
+  #ensures(is_ok(result) == (close_rc == 0))
+  #ensures(!is_ok(result) || (result or_else 0) == old(file.bytes_appended))
+{
+  total := file.bytes_appended;
+  if close_rc != 0 {
+    return Result(u64, CapErr).{ err = CapErr.Closed };
+  }
+  return Result(u64, CapErr).{ ok = total };
+}
+
+cap_close_dir :: (consume dir: DirCap, close_rc: s32) -> Result(void, CapErr)
+  #pure
+  #requires(dir.dir_fd >= 0 && dir.beneath_only)
+  #ensures(is_ok(result) == (close_rc == 0))
+  #ensures(old(dir.dir_fd) >= 0 && old(dir.beneath_only))
+{
+  if close_rc != 0 {
+    return Result(void, CapErr).{ err = CapErr.Closed };
+  }
+  return Result(void, CapErr).{ ok };
+}
+
+cap_close_socket :: (consume sock: BoundSocket, close_rc: s32) -> Result(void, CapErr)
+  #pure
+  #requires(sock.sock_fd >= 0 && sock.port > 0)
+  #ensures(is_ok(result) == (close_rc == 0))
+  #ensures(old(sock.sock_fd) >= 0 && old(sock.port) > 0)
+{
+  if close_rc != 0 {
+    return Result(void, CapErr).{ err = CapErr.Closed };
+  }
+  return Result(void, CapErr).{ ok };
+}
+
+cap_enter_sandbox :: (lock_rc: s32, allowed_mask: u32) -> Result(SandboxTicket, CapErr)
+  #pure
+  #ensures(is_ok(result) == (lock_rc == 0))
+{
+  if lock_rc != 0 {
+    return Result(SandboxTicket, CapErr).{ err = CapErr.NotLocked };
+  }
+  return Result(SandboxTicket, CapErr).{
+    ok = SandboxTicket.{ locked = true, allowed_mask = allowed_mask },
+  };
+}
+
+cap_require_perm :: (ref ticket: SandboxTicket, required_mask: u32) -> Result(void, CapErr)
+  #pure
+  #requires(ticket.locked)
+  #ensures(ticket.allowed_mask == old(ticket.allowed_mask))
+  #ensures(is_ok(result) == ((ticket.allowed_mask & required_mask) == required_mask))
+{
+  if (ticket.allowed_mask & required_mask) != required_mask {
+    return Result(void, CapErr).{ err = CapErr.AccessDenied };
+  }
+  return Result(void, CapErr).{ ok };
+}
+
+cap_exit_sandbox :: (consume ticket: SandboxTicket) -> u32
+  #pure
+  #requires(ticket.locked)
+  #ensures(result == old(ticket.allowed_mask))
+{
+  return ticket.allowed_mask;
+}
+
+// ---- Capability accounting ledger with `old(...)` conservation laws
+
+cap_acct_acquire :: (acct: [] CapAccounting) -> Result(void, CapErr)
+  #effects(reads, writes, traps)
+  #requires(acct.count == 1)
+  #ensures(!is_err(result) || (
+    acct[0].acquired == old(acct[0].acquired) &&
+    acct[0].released == old(acct[0].released) &&
+    acct[0].active == old(acct[0].active) &&
+    acct[0].bytes_written == old(acct[0].bytes_written) &&
+    acct[0].locked == old(acct[0].locked)
+  ))
+  #ensures(!is_ok(result) || (
+    acct[0].acquired == old(acct[0].acquired) + 1 &&
+    acct[0].released == old(acct[0].released) &&
+    acct[0].active == old(acct[0].active) + 1 &&
+    acct[0].bytes_written == old(acct[0].bytes_written) &&
+    acct[0].locked == old(acct[0].locked)
+  ))
+{
+  if acct[0].locked {
+    return Result(void, CapErr).{ err = CapErr.AccessDenied };
+  }
+  if acct[0].acquired >= CAP_MAX_HANDLES {
+    return Result(void, CapErr).{ err = CapErr.WouldOverflow };
+  }
+  next_acq := add_sat(acct[0].acquired, cast(u32) 1);
+  acct[0].acquired = next_acq;
+  acct[0].active = sub_sat(next_acq, acct[0].released);
+  return Result(void, CapErr).{ ok };
+}
+
+cap_acct_release :: (acct: [] CapAccounting) -> Result(void, CapErr)
+  #effects(reads, writes, traps)
+  #requires(acct.count == 1)
+  #ensures(!is_err(result) || (
+    acct[0].acquired == old(acct[0].acquired) &&
+    acct[0].released == old(acct[0].released) &&
+    acct[0].active == old(acct[0].active) &&
+    acct[0].bytes_written == old(acct[0].bytes_written) &&
+    acct[0].locked == old(acct[0].locked)
+  ))
+  #ensures(!is_ok(result) || (
+    acct[0].acquired == old(acct[0].acquired) &&
+    acct[0].released == old(acct[0].released) + 1 &&
+    acct[0].active == old(acct[0].active) - 1 &&
+    acct[0].bytes_written == old(acct[0].bytes_written) &&
+    acct[0].locked == old(acct[0].locked)
+  ))
+{
+  if acct[0].active == 0 {
+    return Result(void, CapErr).{ err = CapErr.Closed };
+  }
+  next_rel := add_sat(acct[0].released, cast(u32) 1);
+  acct[0].released = next_rel;
+  acct[0].active = sub_sat(acct[0].acquired, next_rel);
+  return Result(void, CapErr).{ ok };
+}
+
+cap_acct_record_append :: (acct: [] CapAccounting, delta: u64) -> Result(void, CapErr)
+  #effects(reads, writes, traps)
+  #requires(acct.count == 1)
+  #ensures(is_ok(result) == (old(acct[0].active) > 0 && old(acct[0].bytes_written) <= CAP_MAX_APPEND_BYTES - delta))
+  #ensures(!is_err(result) || (
+    acct[0].acquired == old(acct[0].acquired) &&
+    acct[0].released == old(acct[0].released) &&
+    acct[0].active == old(acct[0].active) &&
+    acct[0].bytes_written == old(acct[0].bytes_written) &&
+    acct[0].locked == old(acct[0].locked)
+  ))
+  #ensures(!is_ok(result) || (
+    acct[0].acquired == old(acct[0].acquired) &&
+    acct[0].released == old(acct[0].released) &&
+    acct[0].active == old(acct[0].active) &&
+    acct[0].bytes_written == old(acct[0].bytes_written) + delta &&
+    acct[0].locked == old(acct[0].locked)
+  ))
+{
+  if acct[0].active == 0 {
+    return Result(void, CapErr).{ err = CapErr.Closed };
+  }
+  next := add_checked(acct[0].bytes_written, delta);
+  switch next {
+    case none {
+      return Result(void, CapErr).{ err = CapErr.WouldOverflow };
+    }
+    case some(sum) {
+      acct[0].bytes_written = sum;
+      return Result(void, CapErr).{ ok };
+    }
+  }
+}
+
+cap_acct_lock :: (acct: [] CapAccounting, lock_rc: s32) -> Result(void, CapErr)
+  #effects(reads, writes, traps)
+  #requires(acct.count == 1)
+  #ensures(is_ok(result) == (lock_rc == 0))
+  #ensures(!is_err(result) || (
+    acct[0].acquired == old(acct[0].acquired) &&
+    acct[0].released == old(acct[0].released) &&
+    acct[0].active == old(acct[0].active) &&
+    acct[0].bytes_written == old(acct[0].bytes_written) &&
+    acct[0].locked == old(acct[0].locked)
+  ))
+  #ensures(!is_ok(result) || (
+    acct[0].acquired == old(acct[0].acquired) &&
+    acct[0].released == old(acct[0].released) &&
+    acct[0].active == old(acct[0].active) &&
+    acct[0].bytes_written == old(acct[0].bytes_written) &&
+    acct[0].locked
+  ))
+{
+  if lock_rc != 0 {
+    return Result(void, CapErr).{ err = CapErr.NotLocked };
+  }
+  acct[0].locked = true;
+  return Result(void, CapErr).{ ok };
+}
+
+// ---- Checks
+
+cap_defer_pipeline :: (
+  dir_fd: s32,
+  rel_path: string,
+  ro_fd: s32,
+  ap_fd: s32,
+  delta: u64,
+  lock_rc: s32,
+  allowed_mask: u32,
+  required_mask: u32,
+  close_rc: s32,
+  close_events: [] int
+) -> Result(u64, CapErr) #effects(reads, writes, traps) {
+  dir := try cap_adopt_dir(dir_fd);
+  defer {
+    switch cap_close_dir(dir, close_rc) {
+      case ok { close_events[0] += 1; }
+      case err(e) { close_events[0] += 2; }
+    }
+  }
+
+  ro := try cap_open_readonly_at(dir, rel_path, ro_fd);
+  defer {
+    switch cap_close_readonly(ro, close_rc) {
+      case ok { close_events[0] += 10; }
+      case err(e) { close_events[0] += 20; }
+    }
+  }
+
+  ticket := try cap_enter_sandbox(lock_rc, allowed_mask);
+  defer {
+    if cap_exit_sandbox(ticket) == allowed_mask {
+      close_events[0] += 1000;
+    }
+  }
+
+  try cap_require_perm(ticket, required_mask);
+  ap0 := try cap_open_append_at(dir, rel_path, ap_fd);
+  ap1 := try cap_record_append(ap0, delta);
+  total := try cap_close_append(ap1, close_rc);
+  close_events[0] += 100;
+  return Result(u64, CapErr).{ ok = total };
+}
+
+#test "RESOLVE_BENEATH subpath validator rejects empty, absolute, traversal, NUL, and overlong paths" {
+  bad := [12] string.[
+    "",
+    "/",
+    "/etc/passwd",
+    "..",
+    "../etc/passwd",
+    "a/../b",
+    "a/b/../../etc/shadow",
+    "a/..",
+    "./..",
+    "../",
+    "a//../b",
+    "sub/dir/..",
+  ];
+  for p: bad {
+    switch cap_validate_subpath(p) {
+      case ok { #assert false; }
+      case err(e) { #assert e == CapErr.EscapeAttempt; }
+    }
+  }
+
+  nul_mid := [5] u8.['a', '/', 0, 'b', 'c'];
+  nul_end := [3] u8.['a', 'b', 0];
+  switch cap_validate_subpath(cast(string) nul_mid[..]) {
+    case ok { #assert false; }
+    case err(e) { #assert e == CapErr.EscapeAttempt; }
+  }
+  switch cap_validate_subpath(cast(string) nul_end[..]) {
+    case ok { #assert false; }
+    case err(e) { #assert e == CapErr.EscapeAttempt; }
+  }
+
+  buf: [4097] u8;
+  for i: 0..<4097 { buf[i] = 'x'; }
+  switch cap_validate_subpath(cast(string) buf[0..<4096]) {
+    case ok {}
+    case err(e) { #assert false; }
+  }
+  switch cap_validate_subpath(cast(string) buf[0..<4097]) {
+    case ok { #assert false; }
+    case err(e) { #assert e == CapErr.EscapeAttempt; }
+  }
+
+  good := [10] string.[
+    "a",
+    ".",
+    "./config.json",
+    "...",
+    ".a.",
+    "a.",
+    ".a",
+    "..gitignore",
+    "dir/file..backup.log",
+    "nested/sub/path/data.bin",
+  ];
+  for g: good {
+    switch cap_validate_subpath(g) {
+      case ok {}
+      case err(e) { #assert false; }
+    }
+  }
+}
+
+#forall "subpath validator enforces boundary invariants across synthetic 1..3 byte paths" b0: 0..<5, b1: 0..<5, b2: 0..<5, sz: 1..<4 {
+  alphabet := [5] u8.[0, '/', '.', 'a', 'b'];
+  raw := [3] u8.[alphabet[b0], alphabet[b1], alphabet[b2]];
+  s := cast(string) raw[0..<sz];
+
+  has_nul := false;
+  for i: 0..<sz {
+    if raw[i] == 0 { has_nul = true; }
+  }
+  leading_slash := raw[0] == '/';
+  dotdot := (sz == 2 && raw[0] == '.' && raw[1] == '.') ||
+            (sz == 3 && raw[0] == '.' && raw[1] == '.' && raw[2] == '/') ||
+            (sz == 3 && raw[0] == '/' && raw[1] == '.' && raw[2] == '.');
+  want_ok := !has_nul && !leading_slash && !dotdot;
+
+  switch cap_validate_subpath(s) {
+    case ok { #assert want_ok; }
+    case err(e) { #assert !want_ok && e == CapErr.EscapeAttempt; }
+  }
+}
+
+#forall "bounded slice validator rejects negative or overflowing windows and preserves count" mode: 0..<9 {
+  lens    := [9] int.[16, 16, 16,  0, -1, 16, 16, 16, 16];
+  offsets := [9] int.[ 0,  4, 16,  0,  0, -1,  0, 17, 10];
+  counts  := [9] int.[16, 12,  0,  0,  0,  4, -1,  0,  7];
+  r := cap_validate_slice(lens[mode], offsets[mode], counts[mode]);
+  if mode < 4 {
+    switch r {
+      case ok(c) { #assert c == counts[mode]; }
+      case err(e) { #assert false; }
+    }
+  } else {
+    switch r {
+      case ok(c) { #assert false; }
+      case err(e) { #assert e == CapErr.InvalidSlice; }
+    }
+  }
+}
+
+#forall "capability adoption, socket invariants, close errors, and append counter monotonicity hold" raw_fd: -2..<3, close_rc: -1..<2 {
+  fd := cast(s32) raw_fd;
+  rc := cast(s32) close_rc;
+
+  switch cap_adopt_readonly(fd) {
+    case err(e) { #assert fd < 0 && e == CapErr.BadFd; }
+    case ok(ro) {
+      #assert fd >= 0 && cap_readonly_fd(ro) == fd;
+      switch cap_close_readonly(ro, rc) {
+        case ok { #assert rc == 0; }
+        case err(e) { #assert rc != 0 && e == CapErr.Closed; }
+      }
+    }
+  }
+
+  switch cap_adopt_dir(fd) {
+    case err(e) { #assert fd < 0 && e == CapErr.BadFd; }
+    case ok(d) {
+      #assert fd >= 0 && cap_dir_fd(d) == fd;
+      switch cap_close_dir(d, rc) {
+        case ok { #assert rc == 0; }
+        case err(e) { #assert rc != 0 && e == CapErr.Closed; }
+      }
+    }
+  }
+
+  switch cap_adopt_append(fd) {
+    case err(e) { #assert fd < 0 && e == CapErr.BadFd; }
+    case ok(ap) {
+      #assert fd >= 0 && cap_append_fd(ap) == fd && cap_append_bytes(ap) == 0;
+      #assert cap_can_append(ap, CAP_MAX_APPEND_BYTES);
+      switch cap_record_append(ap, 25) {
+        case err(e) { #assert false; }
+        case ok(ap2) {
+          #assert cap_append_fd(ap2) == fd && cap_append_bytes(ap2) == 25;
+          #assert cap_can_append(ap2, CAP_MAX_APPEND_BYTES - 25) && !cap_can_append(ap2, CAP_MAX_APPEND_BYTES - 24);
+          switch cap_close_append(ap2, rc) {
+            case ok(total) { #assert rc == 0 && total == 25; }
+            case err(e) { #assert rc != 0 && e == CapErr.Closed; }
+          }
+        }
+      }
+    }
+  }
+
+  switch cap_adopt_socket(fd, 8080, true) {
+    case err(e) { #assert fd < 0 && e == CapErr.BadFd; }
+    case ok(sk) {
+      #assert fd >= 0 && cap_socket_fd(sk) == fd && cap_socket_port(sk) == 8080 && cap_socket_is_local(sk);
+      switch cap_close_socket(sk, rc) {
+        case ok { #assert rc == 0; }
+        case err(e) { #assert rc != 0 && e == CapErr.Closed; }
+      }
+    }
+  }
+}
+
+#test "socket port 0, append counter overflow, sandbox ticket permissions, and defer unwinding discharge @linear handles" {
+  switch cap_adopt_socket(4, 0, false) {
+    case ok(sk) {
+      switch cap_close_socket(sk, 0) { case ok {} case err(e) {} }
+      #assert false;
+    }
+    case err(e) { #assert e == CapErr.AccessDenied; }
+  }
+  switch cap_adopt_socket(4, 443, false) {
+    case err(e) { #assert false; }
+    case ok(sk) {
+      #assert !cap_socket_is_local(sk) && cap_socket_port(sk) == 443;
+      switch cap_close_socket(sk, 0) { case ok {} case err(e) { #assert false; } }
+    }
+  }
+
+  // Exact u64 max boundary on #counter bytes_appended
+  switch cap_adopt_append(7) {
+    case err(e) { #assert false; }
+    case ok(f0) {
+      switch cap_record_append(f0, CAP_MAX_APPEND_BYTES - 10) {
+        case err(e) { #assert false; }
+        case ok(f1) {
+          switch cap_record_append(f1, 10) {
+            case err(e) { #assert false; }
+            case ok(f2) {
+              #assert cap_append_bytes(f2) == CAP_MAX_APPEND_BYTES && cap_can_append(f2, 0) && !cap_can_append(f2, 1);
+              switch cap_record_append(f2, 1) {
+                case ok(f3) { _ = cap_close_append(f3, 0) or_else 0; #assert false; }
+                case err(e) { #assert e == CapErr.WouldOverflow; }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Sandbox entry failure vs locked ticket mask check
+  switch cap_enter_sandbox(-1, CAP_PERM_FS_READ) {
+    case ok(t) { _ = cap_exit_sandbox(t); #assert false; }
+    case err(e) { #assert e == CapErr.NotLocked; }
+  }
+  switch cap_enter_sandbox(0, CAP_PERM_FS_READ | CAP_PERM_FS_WRITE) {
+    case err(e) { #assert false; }
+    case ok(t) {
+      #assert cap_sandbox_mask(t) == (CAP_PERM_FS_READ | CAP_PERM_FS_WRITE);
+      switch cap_require_perm(t, CAP_PERM_FS_READ) { case ok {} case err(e) { #assert false; } }
+      switch cap_require_perm(t, CAP_PERM_FS_READ | CAP_PERM_NET) {
+        case ok { #assert false; }
+        case err(e) { #assert e == CapErr.AccessDenied; }
+      }
+      #assert cap_exit_sandbox(t) == (CAP_PERM_FS_READ | CAP_PERM_FS_WRITE);
+    }
+  }
+
+  // Defer-driven linear pipeline across happy path, path escape, bad fd, lock failure, permission denial, and close error
+  ev: [1] int;
+  switch cap_defer_pipeline(3, "logs/audit.log", 4, 5, 128, 0, CAP_PERM_FS_READ | CAP_PERM_FS_WRITE, CAP_PERM_FS_WRITE, 0, ev[..]) {
+    case err(e) { #assert false; }
+    case ok(written) { #assert written == 128 && ev[0] == 1111; }
+  }
+
+  ev[0] = 0;
+  switch cap_defer_pipeline(3, "../etc/passwd", 4, 5, 128, 0, CAP_PERM_FS_READ, CAP_PERM_FS_READ, 0, ev[..]) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == CapErr.EscapeAttempt && ev[0] == 1; }
+  }
+
+  ev[0] = 0;
+  switch cap_defer_pipeline(3, "logs/audit.log", 4, 5, 128, -1, CAP_PERM_FS_READ, CAP_PERM_FS_READ, 0, ev[..]) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == CapErr.NotLocked && ev[0] == 11; }
+  }
+
+  ev[0] = 0;
+  switch cap_defer_pipeline(3, "logs/audit.log", 4, 5, 128, 0, CAP_PERM_FS_READ, CAP_PERM_NET, 0, ev[..]) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == CapErr.AccessDenied && ev[0] == 1011; }
+  }
+
+  ev[0] = 0;
+  switch cap_defer_pipeline(3, "logs/audit.log", 4, -1, 128, 0, CAP_PERM_FS_READ, CAP_PERM_FS_READ, 0, ev[..]) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == CapErr.BadFd && ev[0] == 1011; }
+  }
+
+  ev[0] = 0;
+  switch cap_defer_pipeline(3, "logs/audit.log", 4, 5, 128, 0, CAP_PERM_FS_READ | CAP_PERM_FS_WRITE, CAP_PERM_FS_WRITE, -5, ev[..]) {
+    case ok(v) { #assert false; }
+    case err(e) { #assert e == CapErr.Closed && ev[0] == 1022; }
+  }
+}
+
+#test "CapAccounting enforces handle conservation, post-sandbox freeze, and monotonic byte counters" {
+  acct: [1] CapAccounting;
+  switch cap_acct_release(acct[..]) {
+    case ok { #assert false; }
+    case err(e) { #assert e == CapErr.Closed; }
+  }
+  switch cap_acct_record_append(acct[..], 10) {
+    case ok { #assert false; }
+    case err(e) { #assert e == CapErr.Closed; }
+  }
+
+  switch cap_acct_acquire(acct[..]) { case ok {} case err(e) { #assert false; } }
+  switch cap_acct_acquire(acct[..]) { case ok {} case err(e) { #assert false; } }
+  #assert acct[0].acquired == 2 && acct[0].released == 0 && acct[0].active == 2;
+
+  switch cap_acct_lock(acct[..], 22) {
+    case ok { #assert false; }
+    case err(e) { #assert e == CapErr.NotLocked && !acct[0].locked; }
+  }
+  switch cap_acct_lock(acct[..], 0) { case ok {} case err(e) { #assert false; } }
+  #assert acct[0].locked;
+
+  // No new ambient acquisitions once sandbox is locked
+  switch cap_acct_acquire(acct[..]) {
+    case ok { #assert false; }
+    case err(e) { #assert e == CapErr.AccessDenied && acct[0].acquired == 2 && acct[0].active == 2; }
+  }
+
+  switch cap_acct_record_append(acct[..], CAP_MAX_APPEND_BYTES - 4) { case ok {} case err(e) { #assert false; } }
+  switch cap_acct_record_append(acct[..], 5) {
+    case ok { #assert false; }
+    case err(e) { #assert e == CapErr.WouldOverflow && acct[0].bytes_written == CAP_MAX_APPEND_BYTES - 4; }
+  }
+  switch cap_acct_record_append(acct[..], 4) { case ok {} case err(e) { #assert false; } }
+  #assert acct[0].bytes_written == CAP_MAX_APPEND_BYTES;
+
+  switch cap_acct_release(acct[..]) { case ok {} case err(e) { #assert false; } }
+  switch cap_acct_release(acct[..]) { case ok {} case err(e) { #assert false; } }
+  #assert acct[0].acquired == 2 && acct[0].released == 2 && acct[0].active == 0;
+
+  // Ceiling boundary on CAP_MAX_HANDLES
+  max_acct := [1] CapAccounting.[CapAccounting.{
+    acquired = CAP_MAX_HANDLES,
+    released = CAP_MAX_HANDLES,
+    active = 0,
+    bytes_written = 0,
+    locked = false,
+  }];
+  switch cap_acct_acquire(max_acct[..]) {
+    case ok { #assert false; }
+    case err(e) { #assert e == CapErr.WouldOverflow && max_acct[0].acquired == CAP_MAX_HANDLES; }
+  }
+}

@@ -84,6 +84,7 @@ class TrustManifestCLI(unittest.TestCase):
         self.assertEqual(src0["arithmetic"], "checked")
 
         self.assertEqual(doc["foreign_assumptions"], [])
+        self.assertEqual(doc["allowed_syscalls_union"], [])
         self.assertEqual(doc["unsafe_blocks"], [])
         self.assertEqual(doc["arithmetic_exemptions"], [])
         self.assertEqual(doc["equivalent_mutants"], [])
@@ -145,6 +146,7 @@ class TrustManifestCLI(unittest.TestCase):
         self.assertEqual(by_name["direct_c"]["signature"], "(x: int) -> int")
         self.assertEqual(by_name["direct_c"]["effects"], ["foreign"])
         self.assertEqual(by_name["direct_c"]["stack_bound_bytes"], 256)
+        self.assertEqual(by_name["direct_c"]["syscalls"], [])
         self.assertEqual(by_name["direct_c"]["witness_path"], ["entry", "direct_c"])
 
         self.assertEqual(by_name["defer_c"]["signature"], "(buf: [] const u8) -> int")
@@ -306,6 +308,7 @@ class TrustManifestCLI(unittest.TestCase):
 
         self.assertEqual(doc["schema"], "coax.trust.v1")
         self.assertEqual(doc["foreign_assumptions"], [])
+        self.assertEqual(doc["allowed_syscalls_union"], [])
         self.assertEqual(doc["unsafe_blocks"], [])
         self.assertEqual(doc["arithmetic_exemptions"], [])
         self.assertEqual(doc["summary"]["foreign_count"], 0)
@@ -313,6 +316,43 @@ class TrustManifestCLI(unittest.TestCase):
         self.assertEqual(doc["summary"]["wrapping_units"], 0)
         self.assertGreater(doc["summary"]["root_count"], 0)
         self.assertGreater(doc["summary"]["authority_procedures"], 0)
+
+    def test_foreign_syscalls_and_allowed_syscalls_union_determinism(self):
+        lib = self.work / "sys_lib.coax"
+        lib.write_text(
+            "#boundary;\n"
+            "unused_exec :: () -> s32 #foreign #effects(foreign, io) #syscalls(execve);\n"
+            "oa_read_exact :: (fd: s32, buf: [] u8) -> s64\n"
+            "  #foreign #effects(foreign, io, writes) #stack_bound(128) #syscalls(pread64, read);\n"
+            "oa_crc32 :: (buf: [] const u8) -> u32\n"
+            "  #foreign #effects(foreign, reads) #syscalls();\n"
+        )
+        entry = self.work / "sys_entry.coax"
+        entry.write_text(
+            '#load "sys_lib.coax";\n'
+            "#boundary;\n"
+            "oa_poll_loop :: (fd: s32) -> s32\n"
+            "  #foreign #effects(foreign, io) #syscalls(read, kqueue, epoll_pwait);\n"
+            "serve :: (fd: s32, buf: [] u8) -> s64 #export_c #effects(all) {\n"
+            "  _ = oa_crc32(buf);\n"
+            "  _ = oa_poll_loop(fd);\n"
+            "  return oa_read_exact(fd, buf);\n"
+            "}\n"
+        )
+        r = command([COMPILER, "deps", entry, "--library", "--trust"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(r.stdout)
+
+        by_name = {f["name"]: f for f in doc["foreign_assumptions"]}
+        self.assertEqual(sorted(by_name.keys()), ["oa_crc32", "oa_poll_loop", "oa_read_exact"])
+        self.assertNotIn("unused_exec", by_name)
+        self.assertEqual(by_name["oa_crc32"]["syscalls"], [])
+        self.assertEqual(by_name["oa_read_exact"]["syscalls"], ["pread64", "read"])
+        self.assertEqual(by_name["oa_poll_loop"]["syscalls"], ["epoll_pwait", "kqueue", "read"])
+        self.assertEqual(
+            doc["allowed_syscalls_union"],
+            ["epoll_pwait", "kqueue", "pread64", "read"],
+        )
 
 
 if __name__ == "__main__":

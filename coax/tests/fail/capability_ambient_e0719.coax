@@ -1,0 +1,8 @@
+// expect: E0719
+// says: capability-confined procedure
+#load "../../lib/sys/capabilities.coax";
+#load "../../lib/sys/fs.coax";
+main :: () #effects(all) {
+  buf: [16] u8;
+  _ = fs_read("/etc/passwd", buf[..]);
+}

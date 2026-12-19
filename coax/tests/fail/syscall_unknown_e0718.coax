@@ -1,0 +1,4 @@
+// expect: E0718
+// says: unknown syscall 'not_a_real_syscall'
+bad_sys :: () -> s32 #foreign #effects(foreign) #syscalls(not_a_real_syscall);
+main :: () {}

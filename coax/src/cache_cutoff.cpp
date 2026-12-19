@@ -935,6 +935,9 @@ struct DeclHashTable {
     }
     b.b(p->has_stack_bound);
     if (p->has_stack_bound) b.i64(p->stack_bound);
+    b.b(p->syscalls_present);
+    b.i32(p->syscall_names.count);
+    for (int32_t i = 0; i < p->syscall_names.count; i++) b.str(p->syscall_names[i].name);
     b.b(p->no_traps);
     b.b(p->total);
     b.i32(p->decreases.count);
@@ -1351,6 +1354,8 @@ static std::string library_options_tag(const EmitOptions &opts, bool include_run
                   " wrapping=" + std::to_string(opts.wrapping) + " profile=" + std::to_string(opts.profile_identity) +
                   " metal=" + std::to_string(opts.metal) + " cuda=" + std::to_string(opts.cuda) +
                   " metal_compute=" + std::to_string(opts.metal_compute) + " quantity_device=" + std::to_string(opts.quantity_device) +
+                  " lock_syscalls=" + std::to_string(opts.lock_syscalls) + " emit_sandbox=" + std::to_string(!opts.emit_sandbox_dir.empty()) +
+                  " sandbox_target=" + opts.sandbox_target +
                   " no_elide=" + std::to_string(trap_elide_disabled());
   if (include_run) {
     s += std::string(run ? " mode=run" : " mode=check") + native_key() +
@@ -1555,7 +1560,10 @@ static void record_standalone_unit_manifests(const File *file, const EmitOptions
   };
 
   bool unit0_checks_effects = file->has_transactions || file->has_contracts || file->has_verification_contracts;
-  bool unit0_checks_stack = file->has_verification_contracts;
+  bool unit0_checks_stack = file->has_verification_contracts || opts.lock_syscalls || !opts.emit_sandbox_dir.empty() || file->has_sandbox_strict;
+  for (const auto &su : src->units) {
+    if (su && su->module == "coax.sys.capabilities") unit0_checks_stack = true;
+  }
   for (const ProcDecl *p : file->procs) {
     const ProcDecl *bp = p->origin ? p->origin : p;
     if (source_unit_index(src, bp->loc) == 0) {

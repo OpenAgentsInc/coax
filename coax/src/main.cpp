@@ -1698,6 +1698,10 @@ static void cache_record(const std::string &dir, const std::string &key, const s
   if (write_file(temp, record)) check_cache_put(dir, temp, dir + "/" + key, record.size());
 }
 
+std::string compiler_executable_hash() {
+  return compiler_hash();
+}
+
 std::string const_cache_compiler_hash() {
   if (check_cache_disabled()) return "";
   const char *off = getenv("COAX_CONST_CACHE");
@@ -2494,7 +2498,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
   // alone when only bodies changed since a compile that passed (skeleton.cpp).
   SkeletonNow skeleton;
   SkeletonJob changed_bodies;
-  if (ok && serve_request() && !check_cache_disabled() && !parsed && !mutation_lowering && !g_timings.on() && g_semantic.path.empty() && g_evidence.path.empty() && !skeleton_off()) {
+  if (ok && serve_request() && !check_cache_disabled() && !parsed && !mutation_lowering && !g_timings.on() && g_semantic.path.empty() && g_evidence.path.empty() && !opts.lock_syscalls && opts.emit_sandbox_dir.empty() && opts.sandbox_target.empty() && !skeleton_off()) {
     const std::string options = "library=" + std::to_string(library) + " metal=" + std::to_string(opts.metal) + " quantity_device=" + std::to_string(opts.quantity_device) +
                                 " freestanding=" + std::to_string(opts.freestanding) + " no_float=" + std::to_string(opts.no_float) +
                                 " bpf=" + std::to_string(opts.bpf) +
@@ -2551,6 +2555,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     if(ok){TimedPhase phase{"effect contracts"};ok=effect_contracts(file,opts);}
     if(ok)ok=ref_of_admit(file,opts);
     if(ok)ok=stack_admit(file,opts);
+    if(ok)ok=sandbox_admit(file,opts);
     if(ok)record_tree_costs(file);
     // --run-steps overrides the entry file's #run_steps; either replaces the default.
     if(opts.run_steps_given || !file->run_steps) file->run_steps=opts.run_steps;
@@ -2562,8 +2567,24 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
   return ok;
 }
 
+static std::string strip_ext(const std::string &p);
+
+static std::string sandbox_stem_for(const char *input, const std::string &out_path) {
+  std::string base = !out_path.empty() ? out_path : strip_ext(input ? input : "");
+  std::string fname = std::filesystem::path(base).filename().string();
+  for (const char *ext : {".coax", ".c", ".o"}) {
+    const size_t elen = strlen(ext);
+    if (fname.size() > elen && fname.compare(fname.size() - elen, elen, ext) == 0) {
+      fname.resize(fname.size() - elen);
+      break;
+    }
+  }
+  return fname.empty() ? std::string("program") : fname;
+}
+
 static bool compile(const char *path, const EmitOptions &opts, Output what, std::string *text, int library = 0,
-                    const std::string *header_path = nullptr, bool verify_stack_bounds = false) {
+                    const std::string *header_path = nullptr, bool verify_stack_bounds = false,
+                    const std::string &sandbox_stem = "") {
   Source src;
   Arena arena;
   File file;
@@ -2628,6 +2649,10 @@ static bool compile(const char *path, const EmitOptions &opts, Output what, std:
     serve_record_header(header_text);
     header_lap.lap("emit.header");
   }
+  if (!opts.emit_sandbox_dir.empty()) {
+    const std::string stem = sandbox_stem.empty() ? sandbox_stem_for(path, "") : sandbox_stem;
+    if (!emit_sandbox_files(&src, &file, opts, stem, compiler_hash())) return false;
+  }
   return true;
 }
 
@@ -2638,10 +2663,12 @@ static std::string strip_ext(const std::string &p) {
   return p;
 }
 
-static int build(const char *path, const std::string &exe, const EmitOptions &opts, bool keep_c) {
+static int build(const char *path, const std::string &exe, const EmitOptions &opts, bool keep_c,
+                 const std::string &stem_override = "") {
   for(const auto &name:{exe,exe+".c",exe+".o"})if(!profile_destination_disjoint(name))return 1;
   std::string c;
-  if (!compile(path, opts, Output::c, &c, opts.library ? 1 : 0, nullptr, true)) return 1;
+  const std::string stem = stem_override.empty() ? sandbox_stem_for(path, exe) : stem_override;
+  if (!compile(path, opts, Output::c, &c, opts.library ? 1 : 0, nullptr, true, stem)) return 1;
   std::string c_path = exe + ".c";
   if (!write_file(c_path, c)) {
     fprintf(stderr, "coax: cannot write '%s'\n", c_path.c_str());
@@ -2680,11 +2707,11 @@ static int build(const char *path, const std::string &exe, const EmitOptions &op
 
 static int usage() {
   fprintf(stderr,
-          "usage: coax run     file.coax [--release]\n"
-          "       coax build   file.coax [-o out] [--release] [--keep-c]\n"
-          "       coax lib     file.coax [-o out.o] [--release] [--keep-c]\n"
+          "usage: coax run     file.coax [--release] [--lock-syscalls] [--emit-sandbox DIR] [--sandbox-target ARCH]\n"
+          "       coax build   file.coax [-o out] [--release] [--keep-c] [--lock-syscalls] [--emit-sandbox DIR] [--sandbox-target ARCH]\n"
+          "       coax lib     file.coax [-o out.o] [--release] [--keep-c] [--emit-sandbox DIR] [--sandbox-target ARCH]\n"
           "       coax header  file.coax [-o out.h]\n"
-          "       coax c       file.coax [--release] [--freestanding [--no-float]] [--bpf] [--library [--header out.h] [--split N [--split-unit BYTES]]]\n"
+          "       coax c       file.coax [--release] [--freestanding [--no-float]] [--bpf] [--lock-syscalls] [--emit-sandbox DIR] [--library [--header out.h] [--split N [--split-unit BYTES]]]\n"
           "       coax checks-c file.coax [--verification-abi 1|2] [--only SUBSTR] [-o checks.c]  verification-only checked C\n"
           "       coax metal   file.coax [--vertex V --fragment F [--tree]] [-o out.metal]\n"
           "       coax cuda    file.coax [--release]\n"
@@ -3166,6 +3193,17 @@ static int main_impl(int argc, char **argv) {
     else if (a == "--freestanding" && (cmd == "c" || cmd == "check")) opts.freestanding = true;
     else if (a == "--no-float" && (cmd == "c" || cmd == "check")) opts.no_float = true;
     else if (a == "--bpf" && (cmd == "c" || cmd == "check")) { opts.bpf = true; opts.freestanding = true; opts.no_float = true; opts.library = true; }
+    else if (a == "--lock-syscalls" && (cmd == "run" || cmd == "build" || cmd == "c" || cmd == "check") && !opts.lock_syscalls) {
+      opts.lock_syscalls = true;
+    }
+    else if (a == "--emit-sandbox" && (cmd == "run" || cmd == "build" || cmd == "lib" || cmd == "c" || cmd == "check") &&
+             opts.emit_sandbox_dir.empty() && i + 1 < argc && *argv[i + 1] && argv[i + 1][0] != '-') {
+      opts.emit_sandbox_dir = argv[++i];
+    }
+    else if (a == "--sandbox-target" && (cmd == "run" || cmd == "build" || cmd == "lib" || cmd == "c" || cmd == "check" || cmd == "deps") &&
+             opts.sandbox_target.empty() && i + 1 < argc && *argv[i + 1] && argv[i + 1][0] != '-') {
+      opts.sandbox_target = argv[++i];
+    }
     else if (a == "--split" && cmd == "c") {
       // A --library unit's C as up to N translation units and a shared one (#12938).
       const char *value = i + 1 < argc ? argv[i + 1] : "";
@@ -3210,6 +3248,10 @@ static int main_impl(int argc, char **argv) {
   if (!input || (!header.empty() && cmd != "c")) return usage();
   if (opts.no_float && !opts.freestanding) {
     fprintf(stderr, "coax: --no-float requires --freestanding\n");
+    return 1;
+  }
+  if ((opts.lock_syscalls || !opts.emit_sandbox_dir.empty()) && (opts.freestanding || opts.bpf)) {
+    fprintf(stderr, "coax: --lock-syscalls and --emit-sandbox are host OS confinement options and cannot be combined with --freestanding or --bpf\n");
     return 1;
   }
   if (cmd == "metal" && shader_tree && vertex.empty() && fragment.empty()) return usage();
@@ -3411,7 +3453,7 @@ static int main_impl(int argc, char **argv) {
     return query_command(input, opts, query);
   }
   std::string text;
-  if (cmd == "check") return compile(input, opts, Output::none, &text, opts.library ? 1 : 2) ? 0 : 1;
+  if (cmd == "check") return compile(input, opts, Output::none, &text, opts.library ? 1 : 2, nullptr, false, sandbox_stem_for(input, out)) ? 0 : 1;
   if (cmd == "script") {
     if (!compile(input, opts, script_face ? Output::script_face : Output::script, &text, 1)) return 1;
     if (out.empty()) fwrite(text.data(), 1, text.size(), stdout);
@@ -3425,7 +3467,8 @@ static int main_impl(int argc, char **argv) {
   }
   if (cmd == "c" || cmd == "header" || cmd == "metal" || cmd == "cuda" || cmd == "metal-compute") {
     if (!compile(input, opts, cmd == "header" ? Output::header : Output::c, &text,
-                 cmd != "c" || opts.library ? 1 : 2, header.empty() ? nullptr : &header))
+                 cmd != "c" || opts.library ? 1 : 2, header.empty() ? nullptr : &header,
+                 false, sandbox_stem_for(input, out)))
       return 1;
     if (out.empty()) {
       fwrite(text.data(), 1, text.size(), stdout);
@@ -3451,7 +3494,7 @@ static int main_impl(int argc, char **argv) {
     return 1;
   }
   std::string exe = dir + "/program";
-  int rc = build(input, exe, opts, false);
+  int rc = build(input, exe, opts, false, sandbox_stem_for(input, ""));
   if (rc == 0) {
     fflush(stdout);
     rc = run_process({exe});

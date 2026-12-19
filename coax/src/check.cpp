@@ -163,7 +163,7 @@ static void check_input_nodes(const File *file,CheckInput *input,bool release_pa
   // A node's record is made from the parser's same node and the units alone: slices of nodes on threads (burst, main.cpp).
   burst((size_t)input->used+1,16384,[&](size_t begin,size_t end,unsigned){
   for(int64_t id=(int64_t)begin;id<(int64_t)end;id++){
-    const auto &v=nodes[(size_t)id];auto &n=input->nodes[(size_t)id];n.kind=v.kind;n.loc=checked_loc(v.loc);n.name=v.name;n.name2=v.name2;n.loc2=checked_loc(v.loc2);
+    const auto &v=nodes[(size_t)id];auto &n=input->nodes[(size_t)id];n.kind=v.kind>=84?COAX_CK_Tag_invalid:v.kind;n.loc=checked_loc(v.loc);n.name=v.name;n.name2=v.name2;n.loc2=checked_loc(v.loc2);
     n.a=v.a;n.b=v.b;n.c=v.c;n.d=v.d;n.head=v.head;n.tail=v.tail;n.next=v.next;n.op=v.op;n.flag=v.flag;n.flag2=v.flag2;n.value=v.value;memcpy(&n.floating,&v.floating,8);n.field_index=-1;n.sum_variant=-1;const int32_t at=source_unit_index(file->src,Loc{(int32_t)v.loc.line,(int32_t)v.loc.column,(int32_t)v.loc.offset});
     const SourceUnit *unit=at<0?nullptr:file->src->units[(size_t)at].get();
     n.skip_authority=!file->src->units.empty() && !(unit && unit->authority);

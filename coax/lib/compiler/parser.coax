@@ -66,10 +66,13 @@ PS_Tag :: enum u32 {
   case_binding = 81;
   contract_clause = 82;
   ref_of_spec = 83;
+  syscall_name = 84;
+  decl_boundary = 85;
+  decl_sandbox_strict = 86;
 }
 PS_Loc :: struct {line:int;column:int;offset:int;}
 PS_Token :: struct {kind:u32;text:string;loc:PS_Loc;value:u64;floating:f64;width:int;raw_count:int;}
-PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;has_stack_bound:bool;stack_bound:int;stack_bound_loc:PS_Loc;no_traps:bool;no_traps_loc:PS_Loc;total_decl:bool;total_loc:PS_Loc;decreases_head:int;decreases_loc:PS_Loc;linear_decl:bool;linear_loc:PS_Loc;}
+PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;has_stack_bound:bool;stack_bound:int;stack_bound_loc:PS_Loc;no_traps:bool;no_traps_loc:PS_Loc;total_decl:bool;total_loc:PS_Loc;decreases_head:int;decreases_loc:PS_Loc;linear_decl:bool;linear_loc:PS_Loc;syscalls_present:bool;syscall_head:int;syscalls_loc:PS_Loc;}
 // peak: the deepest nesting entered, so a build near PS_DEPTH_LIMIT is reported before it fails.
 PS_State :: struct {pos:int;used:int;depth:int;code:string;loc:PS_Loc;fix:string;length:int;development:bool;peak:int;}
 PS_Result :: struct {ok:bool;root:int;}
@@ -572,6 +575,7 @@ PS_proc :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,name:PS_Token)->i
     else if d.text=="refusal_only" {if n[id].refusal_only {PS_fail(s,out,d.loc,"E0210","#refusal_only is repeated","");return 0;}n[id].refusal_only=true;}
     else if d.text=="ref_of" {PS_ref_of_decl(t,n,s,out,id,d);}
     else if d.text=="stack_bound" {PS_stack_bound_decl(t,n,s,out,id,d);}
+    else if d.text=="syscalls" {PS_syscalls_decl(t,n,s,out,id,d);}
     else if d.text=="no_traps" {if n[id].no_traps {PS_fail(s,out,d.loc,"E0210","#no_traps is repeated","");return 0;}n[id].no_traps=true;n[id].no_traps_loc=d.loc;}
     else if d.text=="total" {if n[id].total_decl {PS_fail(s,out,d.loc,"E0210","#total is repeated","");return 0;}n[id].total_decl=true;n[id].total_loc=d.loc;}
     else if d.text=="decreases" {PS_decreases_decl(t,n,s,out,id,d);}
@@ -600,6 +604,7 @@ PS_proc :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,name:PS_Token)->i
   if n[id].op==1 && (n[id].flag || n[id].flag2) {PS_fail(s,out,name.loc,"E0210","#inline is for a procedure only this program calls, not #export_c or #foreign","");return 0;}
   if n[id].name2.count!=0 && (n[id].flag2 || n[id].op==1 || n[id].op==2 || n[id].op==3) {PS_fail(s,out,name.loc,"E0210","#bpf_sec cannot be combined with #foreign, #inline or #bpf_helper","");return 0;}
   if (n[id].op==2 || n[id].op==3) && !n[id].flag2 {PS_fail(s,out,name.loc,"E0210","#bpf_helper requires #foreign","");return 0;}
+  if n[id].syscalls_present && !n[id].flag2 {PS_fail(s,out,n[id].syscalls_loc,"E0718","#syscalls is only valid on #foreign declarations","declare #syscalls(...) on #foreign boundaries");return 0;}
   if n[id].flag2 {
     if n[id].flag {PS_fail(s,out,name.loc,"E0210","a procedure is either #foreign or #export_c, not both","");return 0;}
     PS_expect(t,s,out,15,"after #foreign; a foreign procedure has no body");return PS_valid(s,id);
@@ -667,6 +672,28 @@ PS_stack_bound_decl :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,id:int,d:
       else {PS_skip(t,s);n[id].has_stack_bound=true;n[id].stack_bound=cast(int)arg.value;n[id].stack_bound_loc=d.loc;}
     }
   }
+}
+PS_syscalls_decl :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,id:int,d:PS_Token) #effects(all) {
+  if n[id].syscalls_present {PS_fail(s,out,d.loc,"E0718","#syscalls is repeated","");return;}
+  if !PS_at(t,s,8) {PS_fail(s,out,PS_peek(t,s,0).loc,"E0718","expected '(' after #syscalls","");return;}
+  PS_skip(t,s);
+  n[id].syscalls_present=true;n[id].syscalls_loc=d.loc;
+  last:=0;
+  while !PS_at(t,s,9) && s[0].code=="" {
+    word:=PS_peek(t,s,0);
+    if word.kind!=1 {PS_fail(s,out,word.loc,"E0718","expected a syscall identifier in #syscalls","");return;}
+    PS_skip(t,s);
+    q:=n[id].syscall_head;
+    while q!=0 {if n[q].name==word.text {PS_fail(s,out,word.loc,"E0718","a syscall name is listed twice in #syscalls","");return;}q=n[q].next;}
+    sc:=PS_new(n,s,out,PS_Tag.syscall_name,word.loc);n[sc].name=word.text;
+    if last==0 {n[id].syscall_head=sc;}else {n[last].next=sc;}
+    last=sc;
+    if !PS_at(t,s,14) {break;}
+    PS_skip(t,s);
+    if PS_at(t,s,9) {PS_fail(s,out,PS_peek(t,s,0).loc,"E0718","expected a syscall identifier after ',' in #syscalls","");return;}
+  }
+  if !PS_at(t,s,9) {PS_fail(s,out,PS_peek(t,s,0).loc,"E0718","expected ')' after #syscalls list","");return;}
+  PS_skip(t,s);
 }
 PS_decreases_decl :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,id:int,d:PS_Token) #effects(all) {
   if n[id].decreases_head!=0 {PS_fail(s,out,d.loc,"E0921","#decreases is repeated","");return;}
@@ -1026,6 +1053,8 @@ PS_parse_build :: (source:string,t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8,
       }else if v.text=="assert" {id=PS_new(n,s,out,PS_Tag.decl_assertion,v.loc);n[id].a=PS_expression(t,n,s,out);PS_expect(t,s,out,15,"after #assert");}
       else if v.text=="test" || v.text=="forall" {id=PS_check(source,t,n,s,out,v);}
       else if v.text=="authority" {n[root].flag=true;PS_expect(t,s,out,15,"after #authority");continue;}
+      else if v.text=="boundary" {id=PS_new(n,s,out,PS_Tag.decl_boundary,v.loc);PS_expect(t,s,out,15,"after #boundary");continue;}
+      else if v.text=="sandbox_strict" {id=PS_new(n,s,out,PS_Tag.decl_sandbox_strict,v.loc);PS_expect(t,s,out,15,"after #sandbox_strict");continue;}
       else if v.text=="bpf_license" {
         m:=PS_peek(t,s,0);
         if m.kind!=5 || m.text.count==0 {PS_fail(s,out,m.loc,"E0210","expected a non-empty license string after #bpf_license","write #bpf_license \"GPL\";");break;}
@@ -6081,4 +6110,86 @@ PS_frame_test_tokens :: ()->[19]PS_Token #effects(all) {
   // Unknown directive inside struct body retains E0208 field-name refusal
   bad_d:=[5] PS_Token.[PS_Token.{kind=2,text="struct"},PS_Token.{kind=10},PS_Token.{kind=6,text="requires",loc=PS_Loc.{line=8,column=5}},PS_Token.{kind=11},PS_Token.{}];
   state[0]=PS_State.{};#assert PS_struct(bad_d[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="BadS"})==0 && state[0].code=="E0208" && state[0].loc.line==8 && state[0].loc.column==5;
+}
+#test "foreign #syscalls(...) and file-scope #boundary / #sandbox_strict directives parse and reject E0718 errors" {
+  nodes:[32] PS_Node;state:[1] PS_State;message:[512] u8;
+  // Empty #syscalls() on #foreign
+  ok_empty:=[8] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},
+    PS_Token.{kind=6,text="syscalls",loc=PS_Loc.{line=2,column=5}},PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=15},PS_Token.{}];
+  id:=PS_proc(ok_empty[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="crc32c"});
+  #assert id!=0 && state[0].code=="" && nodes[id].flag2 && nodes[id].syscalls_present && nodes[id].syscall_head==0;
+  #assert nodes[id].syscalls_loc.line==2 && nodes[id].syscalls_loc.column==5;
+
+  // Multi-item #syscalls(read, pread64, close)
+  ok_three:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},
+    PS_Token.{kind=6,text="syscalls",loc=PS_Loc.{line=4,column=3}},PS_Token.{kind=8},
+    PS_Token.{kind=1,text="read",loc=PS_Loc.{line=4,column=13}},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="pread64",loc=PS_Loc.{line=4,column=19}},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="close",loc=PS_Loc.{line=4,column=28}},PS_Token.{kind=9},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};id=PS_proc(ok_three[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="io_fn"});
+  #assert id!=0 && state[0].code=="" && nodes[id].syscalls_present;
+  s1:=nodes[id].syscall_head;s2:=nodes[s1].next;s3:=nodes[s2].next;
+  #assert s1!=0 && nodes[s1].kind==PS_Tag.syscall_name && cast(u32)nodes[s1].kind==84 && nodes[s1].name=="read" && nodes[s1].loc.column==13;
+  #assert s2!=0 && nodes[s2].kind==PS_Tag.syscall_name && nodes[s2].name=="pread64" && nodes[s2].loc.column==19;
+  #assert s3!=0 && nodes[s3].kind==PS_Tag.syscall_name && nodes[s3].name=="close" && nodes[s3].loc.column==28 && nodes[s3].next==0;
+
+  // Node budget overflow inside #syscalls loop
+  tiny:[3] PS_Node;
+  state[0]=PS_State.{};#assert PS_proc(ok_three[..],tiny[..],state[..],message[..],PS_Token.{kind=1,text="io_fn"})==0 && state[0].code=="E0221";
+
+  // #syscalls without #foreign refuses with E0718 at #syscalls loc
+  no_foreign:=[9] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="syscalls",loc=PS_Loc.{line=6,column=9}},PS_Token.{kind=8},PS_Token.{kind=1,text="read"},PS_Token.{kind=9},
+    PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(no_foreign[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="coax_fn"})==0 && state[0].code=="E0718" && state[0].loc.line==6 && state[0].loc.column==9;
+
+  // Duplicate #syscalls directive
+  dup_dir:=[12] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},
+    PS_Token.{kind=6,text="syscalls"},PS_Token.{kind=8},PS_Token.{kind=1,text="read"},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="syscalls",loc=PS_Loc.{line=7,column=12}},PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(dup_dir[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0718" && state[0].loc.line==7 && state[0].loc.column==12;
+
+  // Missing '(' after #syscalls
+  no_lparen:=[6] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},
+    PS_Token.{kind=6,text="syscalls"},PS_Token.{kind=15,loc=PS_Loc.{column=25}},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(no_lparen[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0718" && state[0].loc.column==25;
+
+  // Non-identifier inside #syscalls(...)
+  bad_tok:=[9] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},
+    PS_Token.{kind=6,text="syscalls"},PS_Token.{kind=8},PS_Token.{kind=5,text="read",loc=PS_Loc.{column=19}},PS_Token.{kind=9},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(bad_tok[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0718" && state[0].loc.column==19;
+
+  // Duplicate syscall name in 1st and 2nd list positions
+  dup_name1:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},
+    PS_Token.{kind=6,text="syscalls"},PS_Token.{kind=8},PS_Token.{kind=1,text="read"},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="write"},PS_Token.{kind=14},PS_Token.{kind=1,text="read",loc=PS_Loc.{column=31}},PS_Token.{kind=9},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(dup_name1[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0718" && state[0].loc.column==31;
+  dup_name2:=[13] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},
+    PS_Token.{kind=6,text="syscalls"},PS_Token.{kind=8},PS_Token.{kind=1,text="read"},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="write"},PS_Token.{kind=14},PS_Token.{kind=1,text="write",loc=PS_Loc.{column=32}},PS_Token.{kind=9},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(dup_name2[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0718" && state[0].loc.column==32;
+
+  // Trailing comma & missing ')'
+  trailing:=[10] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},
+    PS_Token.{kind=6,text="syscalls"},PS_Token.{kind=8},PS_Token.{kind=1,text="read"},PS_Token.{kind=14},PS_Token.{kind=9,loc=PS_Loc.{column=24}},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(trailing[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0718" && state[0].loc.column==24;
+  no_rparen:=[9] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=6,text="foreign"},
+    PS_Token.{kind=6,text="syscalls"},PS_Token.{kind=8},PS_Token.{kind=1,text="read"},PS_Token.{kind=1,text="write",loc=PS_Loc.{column=22}},PS_Token.{kind=9},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_proc(no_rparen[..],nodes[..],state[..],message[..],PS_Token.{kind=1,text="f"})==0 && state[0].code=="E0718" && state[0].loc.column==22;
+
+  // File-scope #boundary; and #sandbox_strict;
+  f_toks:=[9] PS_Token.[
+    PS_Token.{kind=6,text="boundary",loc=PS_Loc.{line=1,column=1}},PS_Token.{kind=15},
+    PS_Token.{kind=6,text="sandbox_strict",loc=PS_Loc.{line=2,column=1}},PS_Token.{kind=15},
+    PS_Token.{kind=1,text="x"},PS_Token.{kind=17},PS_Token.{kind=3,value=1},PS_Token.{kind=15},PS_Token.{}];
+  r:=PS_parse("",f_toks[..],nodes[..],state[..],message[..]);
+  #assert r.ok && state[0].code=="";
+  #assert nodes[2].kind==PS_Tag.decl_boundary && cast(u32)nodes[2].kind==85 && nodes[2].loc.line==1;
+  #assert nodes[3].kind==PS_Tag.decl_sandbox_strict && cast(u32)nodes[3].kind==86 && nodes[3].loc.line==2;
+  #assert nodes[r.root].head==4 && nodes[4].kind==PS_Tag.decl_constant && nodes[4].name=="x";
+
+  bad_b:=[2] PS_Token.[PS_Token.{kind=6,text="boundary"},PS_Token.{kind=0,loc=PS_Loc.{line=1,column=10}}];
+  #assert !PS_parse("",bad_b[..],nodes[..],state[..],message[..]).ok && state[0].code=="E0201";
+  bad_ss:=[2] PS_Token.[PS_Token.{kind=6,text="sandbox_strict"},PS_Token.{kind=0,loc=PS_Loc.{line=1,column=16}}];
+  #assert !PS_parse("",bad_ss[..],nodes[..],state[..],message[..]).ok && state[0].code=="E0201";
 }

@@ -145,8 +145,11 @@ Each `coax.trust.v1` document contains:
 - `foreign_assumptions`: sorted unique `#foreign` declarations transitively
   reachable from `roots`, each recording `name`, `declaration`
   `{unit, line, column}`, resolved Coax `signature`, declared `effects`,
-  `stack_bound_bytes` (`int|null` from `#stack_bound(BYTES)`), and shortest
-  breadth-first `witness_path` (`[root_name, ..., foreign_name]`).
+  `stack_bound_bytes` (`int|null` from `#stack_bound(BYTES)`), sorted declared
+  `syscalls` (`[string]` from `#syscalls(...)`), and shortest breadth-first
+  `witness_path` (`[root_name, ..., foreign_name]`).
+- `allowed_syscalls_union`: sorted deduplicated union of all `syscalls` across
+  reachable `foreign_assumptions`.
 - `unsafe_blocks`: `[]` (reserved in schema v1 for reachable `#unsafe` blocks).
 - `arithmetic_exemptions`: reachable physical units operating under
   `--arithmetic wrapping` (`unit`, `arithmetic`, sorted reachable `procedures`,
@@ -218,3 +221,63 @@ Each `coax.stack.v1` document contains:
   "dynamic_frame_count", "foreign_unbounded_count", "violated_bound_count" }`.
 
 Focused tests live in `coax/tests/stack_bound.py`.
+
+## Kernel-enforced syscall & capability confinement (`#syscalls`, `coax.sandbox.v1`, `capabilities.coax`)
+
+Host `#foreign` boundary declarations may state their exact OS syscall footprint
+with `#syscalls(name1, name2, ...)` (or `#syscalls()` for pure user-space C/SIMD
+helpers that invoke zero syscalls), validated against the `#authority;` canonical
+syscall table in `lib/compiler/syscalls.coax` (`linux-x86_64`, `linux-aarch64`,
+`darwin-arm64`):
+
+```jai
+#boundary;
+oa_read_exact :: (fd: s32, buf: [] u8) -> s64
+  #foreign
+  #effects(foreign, io, writes)
+  #stack_bound(128)
+  #syscalls(read, pread64);
+```
+
+- Unknown, duplicate, misplaced (non-`#foreign` or device), or target-incompatible
+  syscall identifiers fail with `E0718` (use `--sandbox-target linux-x86_64 |
+  linux-aarch64 | darwin-arm64` to check single-ABI compatibility explicitly).
+- Under `--emit-sandbox DIR`, `--lock-syscalls`, or `#sandbox_strict;`, any
+  transitively reachable `#foreign` declaration lacking `#syscalls(...)` fails
+  closed with `E0717` and its shortest witness call path.
+- `--emit-sandbox DIR` synthesizes three deterministic confinement artifacts from
+  the verified `coax.trust.v1` closure:
+  1. `<stem>.sandbox.json` (`coax.sandbox.v1`): `trust_manifest_sha256`,
+     `allowed_syscalls_union`, capability summary, and per-architecture baseline
+     and effective syscall numbers.
+  2. `<stem>.seccomp.h`: self-contained C11 confinement header installing Linux
+     `prctl(PR_SET_NO_NEW_PRIVS, 1)` + `seccomp(SECCOMP_SET_MODE_FILTER,
+     SECCOMP_FILTER_FLAG_TSYNC, ...)` classic `sock_filter` programs (checking
+     `AUDIT_ARCH_X86_64` / `AUDIT_ARCH_AARCH64` first, whitelisting only
+     `allowed_syscalls_union` plus baseline C11 exit/futex/sigreturn/heap
+     primitives, blocking `O_WRONLY`/`O_RDWR` on `open`/`openat` when write
+     capabilities are unreachable and blocking `PROT_EXEC` on `mmap`/`mprotect`
+     unless executable mappings are permitted, in either strict
+     `SECCOMP_RET_KILL_PROCESS` or server/trap `SECCOMP_RET_ERRNO(EPERM)` mode),
+     paired with a Landlock ABI v3+ directory-FD confinement helper
+     (`coax_landlock_confine_fds` / `coax_landlock_confine_paths`, rejecting
+     `/proc/self/mem`) and macOS `sandbox_init_with_parameters` entry
+     (`coax_sandbox_enter` / `coax_sandbox_enter_with_config`).
+  3. `<stem>.sb`: deterministic macOS `(version 1) (deny default)` Seatbelt
+     profile parameterized with `(param "MODEL_DIR")`, `(param "KERNEL_CACHE_DIR")`,
+     and `(param "EXEC_PATH")` for `sandbox_init_with_parameters` and
+     `sandbox-exec`.
+- `--lock-syscalls` embeds the generated confinement header directly into the
+  lowered C11 translation unit and calls `coax_sandbox_enter()` automatically in
+  C `main()` before `coax_p_main()`.
+- `coax/lib/sys/capabilities.coax` (`#module "coax.sys.capabilities"`,
+  `#authority;`) provides `@linear` object-capability handles (`ReadOnlyFile`,
+  `AppendOnlyFile`, `DirCap` with `RESOLVE_BENEATH` subpath validation,
+  `BoundSocket`, `SandboxTicket`, and `CapAccounting` with `struct #invariant`
+  conservation laws). In capability-confined units (loading
+  `coax.sys.capabilities` or declaring `#sandbox_strict;`, outside `#boundary;`
+  units), ambient `#foreign` filesystem/network declarations and ambient path or
+  socket operations without a `@linear` capability handle are refused at compile
+  time with `E0719`.
+
+Focused tests live in `coax/tests/sandbox_confinement.py` and `coax/tests/trust.py`.

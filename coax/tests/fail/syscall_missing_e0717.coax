@@ -1,0 +1,9 @@
+// expect: E0717
+// says: lacks a #syscalls(...) summary
+#boundary;
+#sandbox_strict;
+raw_read :: (fd: s32, buf: [] u8) -> s64 #foreign #effects(foreign, io, writes);
+main :: () #effects(all) {
+  b: [4] u8;
+  _ = raw_read(0, b[..]);
+}

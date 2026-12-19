@@ -570,6 +570,18 @@ static bool trust_report(const Source *,const File *file,const EmitOptions &opts
     for(size_t i=0;i<names.size();i++)out+=(i?",":"")+json_string(names[i]);
     return out+"]";
   };
+  auto declared_syscalls_vec=[](const ProcDecl *p){
+    std::vector<std::string> names;
+    for(const auto &s:p->syscall_names)names.push_back(to_std(s.name));
+    std::sort(names.begin(),names.end());
+    names.erase(std::unique(names.begin(),names.end()),names.end());
+    return names;
+  };
+  auto string_vec_json=[](const std::vector<std::string> &names){
+    std::string out="[";
+    for(size_t i=0;i<names.size();i++)out+=(i?",":"")+json_string(names[i]);
+    return out+"]";
+  };
   auto signature_text=[](const ProcDecl *p){
     std::string sig="(";
     for(int32_t k=0;k<p->params.count;k++){
@@ -701,17 +713,21 @@ static bool trust_report(const Source *,const File *file,const EmitOptions &opts
     out+=(comma?",":"")+std::string("{\"path\":")+json_string(u->canonical)+",\"sha256\":"+json_string(unit_text_sha(*u))+",\"authority\":"+(u->authority?"true":"false")+",\"module\":"+(u->module.empty()?std::string("null"):json_string(u->module))+",\"arithmetic\":"+json_string(opts.wrapping?"wrapping":"checked")+"}";
     comma=true;
   }
+  std::set<std::string> syscalls_union_set;
   out+="],\"foreign_assumptions\":[";
   comma=false;
   for(size_t node:foreign_nodes){
     const auto *p=f.procedures[node];
     const auto &wpath=foreign_witness.at(node);
-    out+=(comma?",":"")+std::string("{\"name\":")+json_string(to_std(p->name))+",\"declaration\":"+f.location(p->loc)+",\"signature\":"+json_string(signature_text(p))+",\"effects\":"+declared_effects_json(p)+",\"stack_bound_bytes\":"+(p->has_stack_bound?std::to_string(p->stack_bound):std::string("null"))+",\"witness_path\":[";
+    const std::vector<std::string> sc_vec=declared_syscalls_vec(p);
+    for(const auto &sc:sc_vec)syscalls_union_set.insert(sc);
+    out+=(comma?",":"")+std::string("{\"name\":")+json_string(to_std(p->name))+",\"declaration\":"+f.location(p->loc)+",\"signature\":"+json_string(signature_text(p))+",\"effects\":"+declared_effects_json(p)+",\"stack_bound_bytes\":"+(p->has_stack_bound?std::to_string(p->stack_bound):std::string("null"))+",\"syscalls\":"+string_vec_json(sc_vec)+",\"witness_path\":[";
     for(size_t k=0;k<wpath.size();k++)out+=(k?",":"")+json_string(wpath[k]);
     out+="]}";
     comma=true;
   }
-  out+="],\"unsafe_blocks\":[],\"arithmetic_exemptions\":[";
+  const std::vector<std::string> syscalls_union(syscalls_union_set.begin(),syscalls_union_set.end());
+  out+="],\"allowed_syscalls_union\":"+string_vec_json(syscalls_union)+",\"unsafe_blocks\":[],\"arithmetic_exemptions\":[";
   comma=false;
   for(const auto &[unit,info]:wrapping_by_unit){
     out+=(comma?",":"")+std::string("{\"unit\":")+json_string(unit)+",\"arithmetic\":\"wrapping\",\"procedures\":[";
@@ -1670,4 +1686,1017 @@ static bool stack_report(const Source *, const File *file, const EmitOptions &op
   *text = std::move(out);
   return true;
 }
+
+#ifdef COAX_BOOTSTRAP_IMPORTER
+bool sandbox_admit(const File *file, const EmitOptions &opts) {
+  (void)file;
+  (void)opts;
+  return true;
+}
+std::string emit_c_sandbox_header(const File *file, const EmitOptions &opts,
+                                  const std::string &stem, const std::string &compiler_sha) {
+  (void)file;
+  (void)opts;
+  (void)stem;
+  (void)compiler_sha;
+  return {};
+}
+bool emit_sandbox_files(const Source *src, const File *file, const EmitOptions &opts,
+                        const std::string &stem, const std::string &compiler_sha) {
+  (void)src;
+  (void)file;
+  (void)opts;
+  (void)stem;
+  (void)compiler_sha;
+  return false;
+}
+#else
+namespace {
+constexpr uint32_t kSyArchLinuxX64  = 1u;
+constexpr uint32_t kSyArchLinuxA64  = 2u;
+constexpr uint32_t kSyArchDarwinA64 = 3u;
+
+constexpr uint32_t kSyCatFsRead     = 2u;
+constexpr uint32_t kSyCatFsWrite    = 4u;
+constexpr uint32_t kSyCatFsOpen     = 8u;
+constexpr uint32_t kSyCatNet        = 16u;
+constexpr uint32_t kSyCatProcess    = 32u;
+constexpr uint32_t kSyCatMemoryExec = 128u;
+
+uint32_t host_sandbox_arch() {
+#if defined(__linux__) && defined(__x86_64__)
+  return kSyArchLinuxX64;
+#elif defined(__linux__) && defined(__aarch64__)
+  return kSyArchLinuxA64;
+#elif defined(__APPLE__) && defined(__aarch64__)
+  return kSyArchDarwinA64;
+#else
+  return 0u;
+#endif
+}
+
+std::string sy_str(coax_string s) {
+  return s.data && s.count > 0 ? std::string(s.data, (size_t)s.count) : std::string();
+}
+
+struct SandboxClosure {
+  std::vector<size_t> foreign_nodes;
+  std::map<size_t, std::vector<std::string>> foreign_witness;
+  std::vector<std::string> allowed_union;
+  uint32_t cat_union = 0;
+  bool ok = false;
+};
+
+SandboxClosure collect_sandbox_closure(const File *file, const EmitOptions &opts, EffectFacts *facts_out = nullptr) {
+  SandboxClosure out;
+  EffectFacts local_facts{file};
+  EffectFacts &f = facts_out ? *facts_out : local_facts;
+  f.collect();
+  const size_t n = f.procedures.size();
+  std::vector<coax_t_EF_Edge> edges;
+  edges.reserve(f.edges.size());
+  for (const auto &e : f.edges) edges.push_back({e.from, e.to});
+  std::vector<coax_t_EF_Site> sites;
+  sites.reserve(f.sites.size());
+  for (const auto &s : f.sites) sites.push_back({s.procedure, s.kind});
+
+  std::unordered_set<const ProcDecl *> check_procs;
+  check_procs.reserve((size_t)file->checks.count * 2 + 8);
+  for (const auto *c : file->checks) if (c->proc) check_procs.insert(c->proc);
+
+  auto proc_unit = [&](const ProcDecl *p) -> std::string {
+    const auto *u = source_unit_at(file->src, p->loc);
+    return u ? u->canonical : std::string();
+  };
+  auto proc_less = [&](size_t a, size_t b) {
+    const auto *pa = f.procedures[a], *pb = f.procedures[b];
+    const std::string na = to_std(pa->name), nb = to_std(pb->name);
+    if (na != nb) return na < nb;
+    const std::string ka = to_std(pa->key), kb = to_std(pb->key);
+    if (ka != kb) return ka < kb;
+    const std::string ua = proc_unit(pa), ub = proc_unit(pb);
+    if (ua != ub) return ua < ub;
+    const auto la = source_point(file->src, pa->loc).loc, lb = source_point(file->src, pb->loc).loc;
+    if (la.line != lb.line) return la.line < lb.line;
+    if (la.col != lb.col) return la.col < lb.col;
+    return a < b;
+  };
+  auto is_product_proc = [&](const ProcDecl *p) {
+    return !p->foreign && !p->check_unit && !check_procs.count(p) && !f.transaction_roots.count(p);
+  };
+
+  std::vector<size_t> roots;
+  for (size_t i = 0; i < n; i++) {
+    const auto *p = f.procedures[i];
+    if (!is_product_proc(p)) continue;
+    if ((!opts.library && str_eq(p->name, "main")) || (p->root_source && (p->export_c || p->bpf_sec.count != 0)))
+      roots.push_back(i);
+  }
+  if (roots.empty()) for (size_t i = 0; i < n; i++) if (is_product_proc(f.procedures[i]) && f.procedures[i]->root_source) roots.push_back(i);
+  if (roots.empty()) for (size_t i = 0; i < n; i++) { const auto *p = f.procedures[i]; if (is_product_proc(p) && (p->export_c || p->bpf_sec.count != 0)) roots.push_back(i); }
+  if (roots.empty()) for (size_t i = 0; i < n; i++) if (is_product_proc(f.procedures[i])) roots.push_back(i);
+  std::sort(roots.begin(), roots.end(), proc_less);
+
+  std::vector<int64_t> parent(n), via(n), queue(n), degree(n), witness(9);
+  for (size_t root : roots) {
+    auto r = EF_trace((int64_t)n, {edges.data(), (int64_t)edges.size()}, {sites.data(), (int64_t)sites.size()}, (int64_t)root,
+                      {parent.data(), (int64_t)n}, {via.data(), (int64_t)n}, {queue.data(), (int64_t)n},
+                      {degree.data(), (int64_t)n}, {witness.data(), 9}, opts.wrapping,
+                      f.aliases(parent, via, queue, degree, witness));
+    if (r.status) return out;
+    for (size_t node = 0; node < n; node++) {
+      if (parent[node] == -2 || !f.procedures[node]->foreign) continue;
+      std::vector<int64_t> chain;
+      for (int64_t at = (int64_t)node; at != -1; at = parent.at((size_t)at)) chain.push_back(at);
+      std::reverse(chain.begin(), chain.end());
+      std::vector<std::string> names;
+      names.reserve(chain.size());
+      for (int64_t at : chain) names.push_back(to_std(f.procedures[(size_t)at]->name));
+      auto it = out.foreign_witness.find(node);
+      if (it == out.foreign_witness.end() || std::make_pair(names.size(), names) < std::make_pair(it->second.size(), it->second))
+        out.foreign_witness[node] = std::move(names);
+    }
+  }
+  out.foreign_nodes.reserve(out.foreign_witness.size());
+  for (const auto &[node, _] : out.foreign_witness) out.foreign_nodes.push_back(node);
+  std::sort(out.foreign_nodes.begin(), out.foreign_nodes.end(), proc_less);
+
+  std::set<std::string> union_set;
+  for (size_t node : out.foreign_nodes) {
+    const ProcDecl *p = f.procedures[node];
+    for (const SyscallName &sn : p->syscall_names) {
+      std::string s = to_std(sn.name);
+      union_set.insert(s);
+      out.cat_union |= SY_category({sn.name.data, sn.name.count});
+    }
+  }
+  out.allowed_union.assign(union_set.begin(), union_set.end());
+  out.ok = true;
+  return out;
+}
+
+bool type_contains_linear_cap(Type t, std::set<Type> &seen) {
+  if (!t || !seen.insert(t).second) return false;
+  if (t->kind == TypeKind::struct_ && t->struct_decl) {
+    if (t->struct_decl->linear) return true;
+    for (const Field &f : t->struct_decl->fields) {
+      if (type_contains_linear_cap(f.type, seen)) return true;
+    }
+    return false;
+  }
+  if (t->kind == TypeKind::array || t->kind == TypeKind::view || t->kind == TypeKind::optional)
+    return type_contains_linear_cap(t->elem, seen);
+  if (t->kind == TypeKind::result)
+    return type_contains_linear_cap(t->elem, seen) || type_contains_linear_cap(t->sum_error, seen);
+  if (t->kind == TypeKind::union_ && t->union_decl) {
+    for (const UnionVariant &v : t->union_decl->variants) {
+      if (type_contains_linear_cap(v.type, seen)) return true;
+    }
+  }
+  return false;
+}
+
+bool proc_takes_cap_handle(const ProcDecl *p) {
+  if (!p) return false;
+  for (const Param &prm : p->params) {
+    std::set<Type> seen;
+    if (type_contains_linear_cap(prm.type, seen)) return true;
+  }
+  return false;
+}
+
+bool proc_returns_cap_handle(const ProcDecl *p) {
+  if (!p) return false;
+  std::set<Type> seen;
+  return type_contains_linear_cap(p->ret, seen);
+}
+
+bool foreign_is_ambient_fs_or_net(const ProcDecl *p) {
+  if (!p || !p->foreign || p->bpf_helper) return false;
+  if (p->syscalls_present) {
+    for (const SyscallName &sn : p->syscall_names) {
+      const uint32_t cat = SY_category({sn.name.data, sn.name.count});
+      if ((cat & (kSyCatFsRead | kSyCatFsWrite | kSyCatFsOpen | kSyCatNet)) != 0) return true;
+    }
+    return false;
+  }
+  for (const EffectName &en : p->effect_names) {
+    if (str_eq(en.name, "io") || str_eq(en.name, "all")) return true;
+  }
+  return false;
+}
+} // namespace
+
+bool sandbox_admit(const File *file, const EmitOptions &opts) {
+  bool ok = true;
+  uint32_t explicit_arch = 0u;
+  if (!opts.sandbox_target.empty()) {
+    explicit_arch = SY_arch_from_name({opts.sandbox_target.data(), (int64_t)opts.sandbox_target.size()});
+    if (explicit_arch == 0u) {
+      error_at(file->src, {1, 1, 0}, "E0718",
+               "unknown sandbox target '" + opts.sandbox_target + "'; expected linux-x86_64, linux-aarch64, or darwin-arm64");
+      return false;
+    }
+  }
+
+  const bool strict_confinement = opts.lock_syscalls || !opts.emit_sandbox_dir.empty() || file->has_sandbox_strict;
+  const uint32_t host_arch = host_sandbox_arch();
+
+  auto check_proc_syscalls = [&](const ProcDecl *p) {
+    if (!p->syscalls_present || p->origin) return;
+    if (opts.quantity_device || opts.bpf || opts.freestanding) {
+      error_at(file->src, p->syscalls_loc, "E0718",
+               "#syscalls is only supported on host C11 #foreign declarations",
+               "remove #syscalls on device, freestanding, or --bpf targets");
+      ok = false;
+      return;
+    }
+    if (!p->foreign) {
+      error_at(file->src, p->syscalls_loc, "E0718",
+               "#syscalls is only valid on #foreign declarations",
+               "declare #syscalls(...) on #foreign boundaries");
+      ok = false;
+      return;
+    }
+    bool any_host_supported = p->syscall_names.count == 0;
+    for (const SyscallName &sn : p->syscall_names) {
+      const coax_string cs{sn.name.data, sn.name.count};
+      if (!SY_known_any(cs)) {
+        error_at(file->src, sn.loc, "E0718",
+                 "unknown syscall '" + to_std(sn.name) + "' in #syscalls",
+                 "use canonical syscall names from SY_TABLE (for example read, write, openat, mmap, socket)");
+        ok = false;
+        continue;
+      }
+      if (explicit_arch != 0u && SY_number(explicit_arch, cs) < 0) {
+        error_at(file->src, sn.loc, "E0718",
+                 "syscall '" + to_std(sn.name) + "' in #syscalls is not supported on target '" + opts.sandbox_target + "'",
+                 "select a syscall present on " + opts.sandbox_target + " (for example epoll_pwait on linux-aarch64, pread or kqueue on darwin-arm64)");
+        ok = false;
+      }
+      if (host_arch != 0u && SY_number(host_arch, cs) >= 0) any_host_supported = true;
+    }
+    if (ok && explicit_arch == 0u && strict_confinement && host_arch != 0u && !any_host_supported && p->syscall_names.count > 0) {
+      const std::string hname = sy_str(SY_arch_name(host_arch));
+      error_at(file->src, p->syscall_names[0].loc, "E0718",
+               "syscall '" + to_std(p->syscall_names[0].name) + "' in #syscalls on '" + to_std(p->name) +
+               "' is not supported on host target '" + hname + "'",
+               "include the host platform's syscall equivalent or pass --sandbox-target <arch>");
+      ok = false;
+    }
+  };
+
+  for (const ProcDecl *p : file->generics) check_proc_syscalls(p);
+  for (const ProcDecl *p : file->procs) check_proc_syscalls(p);
+  if (!ok) return false;
+
+  bool has_cap_module = false;
+  int32_t cap_unit_idx = -1;
+  for (size_t u = 0; u < file->src->units.size(); u++) {
+    if (file->src->units[u]->module == "coax.sys.capabilities") {
+      has_cap_module = true;
+      cap_unit_idx = (int32_t)u;
+      break;
+    }
+  }
+
+  if (!strict_confinement && !has_cap_module) return true;
+
+  EffectFacts facts{file};
+  SandboxClosure closure = collect_sandbox_closure(file, opts, &facts);
+  if (!closure.ok) {
+    error_at(file->src, {1, 1, 0}, "E0717", "sandbox reachability graph exceeded inspection limits");
+    return false;
+  }
+
+  if (strict_confinement) {
+    for (size_t node : closure.foreign_nodes) {
+      const ProcDecl *p = facts.procedures[node];
+      if (p->bpf_helper || p->syscalls_present) continue;
+      const auto &wpath = closure.foreign_witness.at(node);
+      std::string chain;
+      for (size_t k = 0; k < wpath.size(); k++) {
+        if (k) chain += " -> ";
+        chain += wpath[k];
+      }
+      error_at(file->src, p->loc, "E0717",
+               "reachable #foreign declaration '" + to_std(p->name) + "' lacks a #syscalls(...) summary; call path: " + chain,
+               "annotate '" + to_std(p->name) + "' with #syscalls(name, ...) or #syscalls() if it invokes no OS syscalls");
+      ok = false;
+    }
+  }
+
+  // E0719: capability-confinement enforcement against ambient FS/network authority.
+  auto unit_is_boundary = [&](int32_t u) -> bool {
+    if (file->src->units.empty()) return file->has_boundary;
+    return u >= 0 && (size_t)u < file->unit_boundary.size() && file->unit_boundary[(size_t)u] != 0;
+  };
+  auto unit_loads_capabilities = [&](int32_t u) -> bool {
+    if (!has_cap_module || u < 0 || (size_t)u >= file->src->units.size()) return false;
+    if (u == 0) return true;
+    const SourceUnit &su = *file->src->units[(size_t)u];
+    for (int32_t target : su.loads) if (target == cap_unit_idx) return true;
+    for (const auto &al : su.aliases) if (al.target == cap_unit_idx) return true;
+    return false;
+  };
+  auto loc_is_confined = [&](Loc loc) -> bool {
+    if (file->src->units.empty()) return !file->has_boundary && file->has_sandbox_strict;
+    const int32_t u = source_unit_index(file->src, loc);
+    if (u < 0 || unit_is_boundary(u)) return false;
+    const SourceUnit &su = *file->src->units[(size_t)u];
+    if (su.check_unit || su.module == "coax.sys.capabilities") return false;
+    if ((size_t)u < file->unit_sandbox_strict.size() && file->unit_sandbox_strict[(size_t)u] != 0) return true;
+    return unit_loads_capabilities(u);
+  };
+
+  bool any_confined_unit = file->src->units.empty() ? (!file->has_boundary && file->has_sandbox_strict) : false;
+  for (size_t u = 0; !any_confined_unit && u < file->src->units.size(); u++) {
+    if (!unit_is_boundary((int32_t)u) && !file->src->units[u]->check_unit && file->src->units[u]->module != "coax.sys.capabilities") {
+      if (((size_t)u < file->unit_sandbox_strict.size() && file->unit_sandbox_strict[u] != 0) || unit_loads_capabilities((int32_t)u))
+        any_confined_unit = true;
+    }
+  }
+
+  if (any_confined_unit) {
+    // 1. Refuse raw #foreign filesystem/network declarations directly inside a capability-confined unit.
+    for (const ProcDecl *p : file->procs) {
+      if (p->origin || !p->foreign || !loc_is_confined(p->loc)) continue;
+      if (foreign_is_ambient_fs_or_net(p)) {
+        error_at(file->src, p->loc, "E0719",
+                 "ambient #foreign filesystem/network declaration '" + to_std(p->name) +
+                 "' is not allowed in a capability-confined unit",
+                 "declare raw #foreign syscalls inside a #boundary; unit and expose @linear capability handles (ReadOnlyFile, AppendOnlyFile, DirCap, BoundSocket)");
+        ok = false;
+      }
+    }
+
+    // 2. Compute which procedures transitively reach an ambient FS/net #foreign without crossing a capability-taking gate.
+    const size_t n = facts.procedures.size();
+    std::vector<std::vector<size_t>> adj(n);
+    for (const auto &e : facts.edges) {
+      if (e.from >= 0 && e.to >= 0 && (size_t)e.from < n && (size_t)e.to < n)
+        adj[(size_t)e.from].push_back((size_t)e.to);
+    }
+    auto proc_reaches_ambient_io = [&](size_t start) -> bool {
+      std::vector<uint8_t> vis(n, 0);
+      std::vector<size_t> st{start};
+      vis[start] = 1;
+      while (!st.empty()) {
+        const size_t cur = st.back();
+        st.pop_back();
+        const ProcDecl *cp = facts.procedures[cur];
+        if (cp->foreign) {
+          if (foreign_is_ambient_fs_or_net(cp)) return true;
+          continue;
+        }
+        if (cur != start && proc_takes_cap_handle(cp)) continue;
+        for (size_t nxt : adj[cur]) {
+          if (!vis[nxt]) {
+            vis[nxt] = 1;
+            st.push_back(nxt);
+          }
+        }
+      }
+      return false;
+    };
+
+    std::unordered_set<const ProcDecl *> check_procs;
+    for (const auto *c : file->checks) if (c->proc) check_procs.insert(c->proc);
+
+    for (size_t ei = 0; ei < facts.edges.size(); ei++) {
+      const auto &e = facts.edges[ei];
+      if (e.from < 0 || e.to < 0 || (size_t)e.from >= n || (size_t)e.to >= n) continue;
+      const ProcDecl *caller = facts.procedures[(size_t)e.from];
+      const ProcDecl *callee = facts.procedures[(size_t)e.to];
+      if (caller->check_unit || check_procs.count(caller) || !loc_is_confined(caller->loc)) continue;
+      if (loc_is_confined(callee->loc)) continue; // Intra-confined calls are checked at the boundary call site.
+      if (!proc_reaches_ambient_io((size_t)e.to)) continue;
+      if (!callee->foreign && proc_takes_cap_handle(callee)) continue;
+      const int32_t callee_u = source_unit_index(file->src, callee->loc);
+      if (!callee->foreign && unit_is_boundary(callee_u) && str_eq(caller->name, "main") && proc_returns_cap_handle(callee))
+        continue;
+      error_at(file->src, facts.edge_locations[ei], "E0719",
+               "ambient filesystem/network operation '" + to_std(callee->name) + "' in capability-confined procedure '" +
+               to_std(caller->name) + "' requires a @linear capability handle",
+               "pass a @linear capability handle (ReadOnlyFile, AppendOnlyFile, DirCap, BoundSocket, or SandboxTicket) or adopt initial handles in main via a #boundary; constructor");
+      ok = false;
+    }
+  }
+
+  return ok;
+}
+
+namespace {
+struct BpfRawInsn {
+  uint16_t code;
+  uint8_t jt;
+  uint8_t jf;
+  uint32_t k;
+};
+
+enum class BpfJumpDest : uint8_t { literal, allow, deny };
+
+struct BpfSymbolicInsn {
+  uint16_t code = 0;
+  uint8_t jt = 0;
+  uint8_t jf = 0;
+  uint32_t k = 0;
+  BpfJumpDest t_dest = BpfJumpDest::literal;
+  BpfJumpDest f_dest = BpfJumpDest::literal;
+};
+
+std::vector<BpfRawInsn> build_linux_seccomp_bpf(uint32_t arch, const std::set<std::string> &declared_syscalls,
+                                                bool allow_fs_write, bool allow_net, bool allow_exec, uint32_t deny_ret) {
+  constexpr uint16_t kLdWAbs = 0x20u; // BPF_LD | BPF_W | BPF_ABS
+  constexpr uint16_t kJmpJeq = 0x15u; // BPF_JMP | BPF_JEQ | BPF_K
+  constexpr uint16_t kJmpJset = 0x45u; // BPF_JMP | BPF_JSET | BPF_K
+  constexpr uint16_t kRetK   = 0x06u; // BPF_RET | BPF_K
+  constexpr uint32_t kRetKillProcess = 0x80000000u;
+  constexpr uint32_t kRetAllow       = 0x7FFF0000u;
+
+  const uint32_t audit_arch = SY_audit_arch(arch);
+  std::vector<BpfSymbolicInsn> prog;
+
+  // 1. Verify seccomp_data.arch (offset 4); always kill on ABI mismatch.
+  prog.push_back({kLdWAbs, 0, 0, 4u});
+  prog.push_back({kJmpJeq, 1, 0, audit_arch});
+  prog.push_back({kRetK, 0, 0, kRetKillProcess});
+
+  // 2. Load seccomp_data.nr (offset 0) into accumulator A.
+  prog.push_back({kLdWAbs, 0, 0, 0u});
+
+  std::set<int32_t> handled_nrs;
+  auto nr_of = [&](const char *name) -> int32_t {
+    return SY_number(arch, {name, (int64_t)strlen(name)});
+  };
+
+  // 3. When write/net capabilities are not declared in #foreign, restrict baseline write/writev to stdout (1) & stderr (2).
+  if (!allow_fs_write && !allow_net) {
+    for (const char *wname : {"write", "writev"}) {
+      const int32_t wnr = nr_of(wname);
+      if (wnr < 0 || declared_syscalls.count(wname)) continue;
+      handled_nrs.insert(wnr);
+      prog.push_back({kJmpJeq, 0, 5, (uint32_t)wnr});
+      prog.push_back({kLdWAbs, 0, 0, 20u}); // args[0] hi32 == 0
+      prog.push_back({kJmpJeq, 0, 0, 0u, BpfJumpDest::literal, BpfJumpDest::deny});
+      prog.push_back({kLdWAbs, 0, 0, 16u}); // args[0] lo32 in {1, 2}
+      prog.push_back({kJmpJeq, 0, 0, 1u, BpfJumpDest::allow, BpfJumpDest::literal});
+      prog.push_back({kJmpJeq, 0, 0, 2u, BpfJumpDest::allow, BpfJumpDest::deny});
+    }
+  }
+
+  // 4. Block O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND (0x643) on open/openat when FS_WRITE is unreachable
+  //    (prevents /proc/self/mem write bypasses and read-only capability escalation).
+  if (!allow_fs_write) {
+    const int32_t nr_open = nr_of("open");
+    if (nr_open >= 0 && declared_syscalls.count("open")) {
+      handled_nrs.insert(nr_open);
+      prog.push_back({kJmpJeq, 0, 2, (uint32_t)nr_open});
+      prog.push_back({kLdWAbs, 0, 0, 24u}); // args[1] = flags
+      prog.push_back({kJmpJset, 0, 0, 0x00000643u, BpfJumpDest::deny, BpfJumpDest::allow});
+    }
+    const int32_t nr_openat = nr_of("openat");
+    if (nr_openat >= 0 && declared_syscalls.count("openat")) {
+      handled_nrs.insert(nr_openat);
+      prog.push_back({kJmpJeq, 0, 2, (uint32_t)nr_openat});
+      prog.push_back({kLdWAbs, 0, 0, 32u}); // args[2] = flags
+      prog.push_back({kJmpJset, 0, 0, 0x00000643u, BpfJumpDest::deny, BpfJumpDest::allow});
+    }
+  }
+
+  // 5. Enforce W^X on mmap / mprotect: block PROT_EXEC (0x4) when process/exec capabilities are unreachable,
+  //    and permit only anonymous (MAP_ANONYMOUS = 0x20) heap mappings when mmap is not explicitly in #syscalls.
+  const int32_t nr_mmap = nr_of("mmap");
+  if (nr_mmap >= 0) {
+    handled_nrs.insert(nr_mmap);
+    if (declared_syscalls.count("mmap")) {
+      if (!allow_exec) {
+        prog.push_back({kJmpJeq, 0, 2, (uint32_t)nr_mmap});
+        prog.push_back({kLdWAbs, 0, 0, 32u}); // args[2] = prot
+        prog.push_back({kJmpJset, 0, 0, 0x4u, BpfJumpDest::deny, BpfJumpDest::allow});
+      } else {
+        prog.push_back({kJmpJeq, 0, 0, (uint32_t)nr_mmap, BpfJumpDest::allow, BpfJumpDest::literal});
+      }
+    } else {
+      prog.push_back({kJmpJeq, 0, 4, (uint32_t)nr_mmap});
+      prog.push_back({kLdWAbs, 0, 0, 32u}); // args[2] = prot
+      prog.push_back({kJmpJset, 0, 0, 0x4u, BpfJumpDest::deny, BpfJumpDest::literal});
+      prog.push_back({kLdWAbs, 0, 0, 40u}); // args[3] = flags
+      prog.push_back({kJmpJset, 0, 0, 0x20u, BpfJumpDest::allow, BpfJumpDest::deny});
+    }
+  }
+  const int32_t nr_mprotect = nr_of("mprotect");
+  if (nr_mprotect >= 0 && declared_syscalls.count("mprotect") && !allow_exec) {
+    handled_nrs.insert(nr_mprotect);
+    prog.push_back({kJmpJeq, 0, 2, (uint32_t)nr_mprotect});
+    prog.push_back({kLdWAbs, 0, 0, 32u}); // args[2] = prot
+    prog.push_back({kJmpJset, 0, 0, 0x4u, BpfJumpDest::deny, BpfJumpDest::allow});
+  }
+
+  // 6. Collect sorted deduplicated union of declared + baseline runtime syscalls for this Linux ABI.
+  std::set<int32_t> plain_nrs;
+  const int64_t total = SY_count();
+  for (int64_t idx = 0; idx < total; idx++) {
+    const coax_string nm = SY_name_at(idx);
+    const std::string sname = sy_str(nm);
+    if (sname.empty()) continue;
+    if (SY_is_baseline_runtime(arch, nm) || declared_syscalls.count(sname)) {
+      const int32_t sys_nr = SY_number(arch, nm);
+      if (sys_nr >= 0 && !handled_nrs.count(sys_nr)) plain_nrs.insert(sys_nr);
+    }
+  }
+  for (int32_t sys_nr : plain_nrs) {
+    prog.push_back({kJmpJeq, 0, 0, (uint32_t)sys_nr, BpfJumpDest::allow, BpfJumpDest::literal});
+  }
+
+  const size_t deny_idx = prog.size();
+  prog.push_back({kRetK, 0, 0, deny_ret});
+  const size_t allow_idx = prog.size();
+  prog.push_back({kRetK, 0, 0, kRetAllow});
+
+  std::vector<BpfRawInsn> raw(prog.size());
+  for (size_t i = 0; i < prog.size(); i++) {
+    uint8_t jt = prog[i].jt;
+    uint8_t jf = prog[i].jf;
+    if (prog[i].t_dest == BpfJumpDest::allow) jt = (uint8_t)(allow_idx - (i + 1));
+    else if (prog[i].t_dest == BpfJumpDest::deny) jt = (uint8_t)(deny_idx - (i + 1));
+    if (prog[i].f_dest == BpfJumpDest::allow) jf = (uint8_t)(allow_idx - (i + 1));
+    else if (prog[i].f_dest == BpfJumpDest::deny) jf = (uint8_t)(deny_idx - (i + 1));
+    raw[i] = {prog[i].code, jt, jf, prog[i].k};
+  }
+  return raw;
+}
+
+std::string build_darwin_seatbelt_profile(const std::string &stem, const std::set<std::string> &declared_syscalls,
+                                          uint32_t cat_union, const std::string &trust_sha) {
+  const bool allow_fs_read  = (cat_union & (kSyCatFsRead | kSyCatFsOpen)) != 0 || declared_syscalls.count("mmap") != 0;
+  const bool allow_fs_write = (cat_union & kSyCatFsWrite) != 0;
+  const bool allow_gpu_io   = declared_syscalls.count("ioctl") != 0 || declared_syscalls.count("mmap") != 0;
+  const bool allow_inbound  = declared_syscalls.count("accept") != 0 || declared_syscalls.count("accept4") != 0 ||
+                              declared_syscalls.count("listen") != 0 || declared_syscalls.count("bind") != 0;
+  const bool allow_connect  = declared_syscalls.count("connect") != 0;
+  const bool allow_fork     = declared_syscalls.count("fork") != 0 || declared_syscalls.count("vfork") != 0;
+  const bool allow_exec     = declared_syscalls.count("execve") != 0 || declared_syscalls.count("execveat") != 0 ||
+                              declared_syscalls.count("posix_spawn") != 0;
+
+  std::string sb;
+  sb += ";; Generated by coax0 (--emit-sandbox) for '" + stem + "'. Do not edit.\n";
+  sb += ";; coax.trust.v1 sha256: " + trust_sha + "\n";
+  sb += "(version 1)\n";
+  sb += "(deny default)\n";
+  sb += "(allow signal (target self))\n";
+  sb += "(allow process-info* (target self))\n";
+  sb += "(allow sysctl-read)\n";
+  sb += "(allow mach-lookup)\n";
+  if (allow_gpu_io) {
+    sb += "(allow iokit-open)\n";
+    sb += "(allow iokit-get-properties)\n";
+  }
+  sb += "(allow file-read*\n";
+  sb += "  (literal \"/\")\n";
+  sb += "  (subpath \"/dev\")\n";
+  sb += "  (subpath \"/System\")\n";
+  sb += "  (subpath \"/usr/lib\")\n";
+  sb += "  (subpath \"/usr/share\")\n";
+  sb += "  (subpath \"/Library/Apple\")\n";
+  sb += "  (subpath \"/Library/Preferences\")\n";
+  sb += "  (subpath \"/private/var/db/timezone\"))\n";
+  sb += "(allow file-write-data\n";
+  sb += "  (literal \"/dev/null\")\n";
+  sb += "  (literal \"/dev/dtracehelper\"))\n";
+  sb += "(allow file-ioctl (literal \"/dev/dtracehelper\"))\n";
+  sb += "(allow file-map-executable\n";
+  sb += "  (subpath \"/System\")\n";
+  sb += "  (subpath \"/usr/lib\")\n";
+  sb += "  (subpath \"/Library/Apple\"))\n";
+  sb += "(allow file-read-metadata)\n";
+  sb += "(if (param \"EXEC_PATH\")\n";
+  sb += "  (begin\n";
+  sb += "    (allow process-exec (literal (param \"EXEC_PATH\")))\n";
+  sb += "    (allow file-read* (literal (param \"EXEC_PATH\")))\n";
+  sb += "    (allow file-map-executable (literal (param \"EXEC_PATH\")))))\n";
+  if (allow_fs_read) {
+    sb += "(if (param \"MODEL_DIR\")\n";
+    sb += "  (allow file-read* (subpath (param \"MODEL_DIR\"))))\n";
+    sb += "(if (param \"READ_DIR\")\n";
+    sb += "  (allow file-read* (subpath (param \"READ_DIR\"))))\n";
+  }
+  if (allow_fs_write) {
+    sb += "(if (param \"KERNEL_CACHE_DIR\")\n";
+    sb += "  (begin\n";
+    sb += "    (allow file-read* (subpath (param \"KERNEL_CACHE_DIR\")))\n";
+    sb += "    (allow file-write* (subpath (param \"KERNEL_CACHE_DIR\")))))\n";
+    sb += "(if (param \"WRITE_DIR\")\n";
+    sb += "  (begin\n";
+    sb += "    (allow file-read* (subpath (param \"WRITE_DIR\")))\n";
+    sb += "    (allow file-write* (subpath (param \"WRITE_DIR\")))))\n";
+  }
+  if (allow_inbound) {
+    sb += "(allow network-inbound (local ip \"localhost:*\"))\n";
+  }
+  if (allow_connect) {
+    sb += "(if (param \"ALLOW_LOOPBACK_CONNECT\")\n";
+    sb += "  (allow network-outbound (remote ip \"localhost:*\")))\n";
+    sb += "(if (param \"ALLOW_REMOTE_NET\")\n";
+    sb += "  (allow network-outbound))\n";
+  }
+  if (allow_fork) {
+    sb += "(allow process-fork)\n";
+  }
+  if (allow_exec) {
+    sb += "(if (param \"ALLOW_EXEC_DIR\")\n";
+    sb += "  (allow process-exec (subpath (param \"ALLOW_EXEC_DIR\"))))\n";
+  }
+  return sb;
+}
+
+std::string format_bpf_array_c(const char *ident, const std::vector<BpfRawInsn> &insns) {
+  char buf[128];
+  std::string out = "static const struct coax_sock_filter " + std::string(ident) + "[" + std::to_string(insns.size()) + "] = {\n";
+  for (size_t i = 0; i < insns.size(); i++) {
+    snprintf(buf, sizeof buf, "  { 0x%04xu, %uu, %uu, 0x%08xu },\n",
+             (unsigned)insns[i].code, (unsigned)insns[i].jt, (unsigned)insns[i].jf, (unsigned)insns[i].k);
+    out += buf;
+  }
+  out += "};\n";
+  return out;
+}
+
+std::string c_escaped_multiline(const std::string &s) {
+  std::string out = "\"";
+  for (unsigned char c : s) {
+    if (c == '\\') out += "\\\\";
+    else if (c == '"') out += "\\\"";
+    else if (c == '\n') out += "\\n\"\n  \"";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else out.push_back((char)c);
+  }
+  out += "\"";
+  return out;
+}
+
+struct SandboxArtifacts {
+  std::string json;
+  std::string seccomp_h;
+  std::string seatbelt_sb;
+};
+
+bool synthesize_sandbox_artifacts(const Source *src, const File *file, const EmitOptions &opts,
+                                  const std::string &stem, const std::string &compiler_sha,
+                                  SandboxArtifacts *out) {
+  std::string trust_json;
+  if (!trust_report(src, file, opts, "", compiler_sha, &trust_json)) return false;
+  const std::string trust_sha = debug_source_hash(trust_json);
+
+  SandboxClosure closure = collect_sandbox_closure(file, opts);
+  if (!closure.ok) return false;
+
+  const std::set<std::string> declared_set(closure.allowed_union.begin(), closure.allowed_union.end());
+  const bool allow_fs_read  = (closure.cat_union & kSyCatFsRead) != 0;
+  const bool allow_fs_write = (closure.cat_union & kSyCatFsWrite) != 0;
+  const bool allow_fs_open  = (closure.cat_union & kSyCatFsOpen) != 0;
+  const bool allow_net      = (closure.cat_union & kSyCatNet) != 0;
+  const bool allow_process  = (closure.cat_union & kSyCatProcess) != 0;
+  const bool allow_exec     = declared_set.count("execve") != 0 || declared_set.count("execveat") != 0 ||
+                              declared_set.count("posix_spawn") != 0;
+
+  out->seatbelt_sb = build_darwin_seatbelt_profile(stem, declared_set, closure.cat_union, trust_sha);
+
+  constexpr uint32_t kRetKillProcess = 0x80000000u;
+  constexpr uint32_t kRetErrnoEperm  = 0x00050001u; // SECCOMP_RET_ERRNO | EPERM(1)
+  const auto x64_strict = build_linux_seccomp_bpf(kSyArchLinuxX64, declared_set, allow_fs_write, allow_net, allow_exec, kRetKillProcess);
+  const auto x64_eperm  = build_linux_seccomp_bpf(kSyArchLinuxX64, declared_set, allow_fs_write, allow_net, allow_exec, kRetErrnoEperm);
+  const auto a64_strict = build_linux_seccomp_bpf(kSyArchLinuxA64, declared_set, allow_fs_write, allow_net, allow_exec, kRetKillProcess);
+  const auto a64_eperm  = build_linux_seccomp_bpf(kSyArchLinuxA64, declared_set, allow_fs_write, allow_net, allow_exec, kRetErrnoEperm);
+
+  // Build deterministic <stem>.sandbox.json (coax.sandbox.v1)
+  auto target_json = [&](uint32_t arch) {
+    std::vector<std::string> base_names;
+    std::vector<std::pair<std::string, int32_t>> eff;
+    const int64_t total = SY_count();
+    for (int64_t idx = 0; idx < total; idx++) {
+      const coax_string nm = SY_name_at(idx);
+      const std::string sname = sy_str(nm);
+      if (sname.empty()) continue;
+      const bool is_base = SY_is_baseline_runtime(arch, nm);
+      if (is_base) base_names.push_back(sname);
+      if (is_base || declared_set.count(sname)) {
+        const int32_t nr = SY_number(arch, nm);
+        if (nr >= 0) eff.emplace_back(sname, nr);
+      }
+    }
+    std::sort(base_names.begin(), base_names.end());
+    std::sort(eff.begin(), eff.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second < b.second : a.first < b.first; });
+    std::string tj = "{";
+    if (arch != kSyArchDarwinA64) {
+      tj += "\"mechanism\":\"landlock+seccomp-bpf\",\"audit_arch\":" + std::to_string(SY_audit_arch(arch)) + ",";
+    } else {
+      tj += "\"mechanism\":\"seatbelt\",";
+    }
+    tj += "\"baseline_syscalls\":[";
+    for (size_t i = 0; i < base_names.size(); i++) tj += (i ? "," : "") + json_string(base_names[i]);
+    tj += "],\"effective_syscalls\":[";
+    for (size_t i = 0; i < eff.size(); i++) {
+      tj += (i ? "," : "") + std::string("{\"name\":") + json_string(eff[i].first) + ",\"nr\":" + std::to_string(eff[i].second) + "}";
+    }
+    tj += "]}";
+    return tj;
+  };
+
+  std::string js = "{\"schema\":\"coax.sandbox.v1\",\"binary\":" + json_string(stem) +
+                   ",\"compiler\":{\"version\":" + json_string(COAX_RELEASE_VERSION) +
+                   ",\"sha256\":" + (compiler_sha.empty() ? std::string("null") : json_string(compiler_sha)) +
+                   "},\"trust_manifest_sha256\":" + json_string(trust_sha) +
+                   ",\"foreign_count\":" + std::to_string(closure.foreign_nodes.size()) +
+                   ",\"capabilities\":{\"fs_read\":" + (allow_fs_read ? "true" : "false") +
+                   ",\"fs_write\":" + (allow_fs_write ? "true" : "false") +
+                   ",\"fs_open\":" + (allow_fs_open ? "true" : "false") +
+                   ",\"net\":" + (allow_net ? "true" : "false") +
+                   ",\"process\":" + (allow_process ? "true" : "false") +
+                   ",\"memory_exec\":" + (allow_exec ? "true" : "false") +
+                   "},\"allowed_syscalls_union\":[";
+  for (size_t i = 0; i < closure.allowed_union.size(); i++) js += (i ? "," : "") + json_string(closure.allowed_union[i]);
+  js += "],\"targets\":{\"linux-x86_64\":" + target_json(kSyArchLinuxX64) +
+        ",\"linux-aarch64\":" + target_json(kSyArchLinuxA64) +
+        ",\"darwin-arm64\":" + target_json(kSyArchDarwinA64) +
+        "},\"artifacts\":{\"seccomp_header\":" + json_string(stem + ".seccomp.h") +
+        ",\"seatbelt_profile\":" + json_string(stem + ".sb") + "}}\n";
+  out->json = std::move(js);
+
+  // Build deterministic self-contained C11 confinement header <stem>.seccomp.h
+  std::string h;
+  h += "/* Generated by coax0 from coax.trust.v1 for '" + stem + "'. Do not edit. */\n";
+  h += "#ifndef COAX_SANDBOX_GENERATED_H_\n";
+  h += "#define COAX_SANDBOX_GENERATED_H_\n\n";
+  h += "#include <stddef.h>\n";
+  h += "#include <stdint.h>\n\n";
+  h += "#define COAX_SANDBOX_STEM " + json_string(stem) + "\n";
+  h += "#define COAX_SANDBOX_TRUST_MANIFEST_SHA256 \"" + trust_sha + "\"\n";
+  h += "#define COAX_SANDBOX_FOREIGN_COUNT " + std::to_string(closure.foreign_nodes.size()) + "\n";
+  h += "#define COAX_SANDBOX_ALLOW_FS_READ " + std::string(allow_fs_read ? "1" : "0") + "\n";
+  h += "#define COAX_SANDBOX_ALLOW_FS_WRITE " + std::string(allow_fs_write ? "1" : "0") + "\n";
+  h += "#define COAX_SANDBOX_ALLOW_FS_OPEN " + std::string(allow_fs_open ? "1" : "0") + "\n";
+  h += "#define COAX_SANDBOX_ALLOW_NET " + std::string(allow_net ? "1" : "0") + "\n";
+  h += "#define COAX_SANDBOX_ALLOW_PROCESS " + std::string(allow_process ? "1" : "0") + "\n";
+  h += "#define COAX_SANDBOX_ALLOW_PROT_EXEC " + std::string(allow_exec ? "1" : "0") + "\n\n";
+  h += "#define COAX_SANDBOX_MODE_STRICT 0\n";
+  h += "#define COAX_SANDBOX_MODE_TRAP_EPERM 1\n\n";
+  h += "typedef struct coax_sandbox_config {\n";
+  h += "  int mode;\n";
+  h += "  const char *model_dir;\n";
+  h += "  const char *kernel_cache_dir;\n";
+  h += "  const int *ro_dir_fds;\n";
+  h += "  size_t num_ro_dir_fds;\n";
+  h += "  const int *rw_dir_fds;\n";
+  h += "  size_t num_rw_dir_fds;\n";
+  h += "} coax_sandbox_config;\n\n";
+  h += "static inline const char *coax_sandbox_trust_sha256(void) {\n";
+  h += "  return COAX_SANDBOX_TRUST_MANIFEST_SHA256;\n";
+  h += "}\n\n";
+
+  h += "#if defined(__linux__)\n";
+  h += "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE 1\n#endif\n";
+  h += "#include <errno.h>\n";
+  h += "#include <fcntl.h>\n";
+  h += "#include <stdlib.h>\n";
+  h += "#include <string.h>\n";
+  h += "#include <sys/prctl.h>\n";
+  h += "#include <sys/syscall.h>\n";
+  h += "#include <unistd.h>\n\n";
+  h += "#ifndef PR_SET_NO_NEW_PRIVS\n#define PR_SET_NO_NEW_PRIVS 38\n#endif\n";
+  h += "#ifndef SECCOMP_SET_MODE_FILTER\n#define SECCOMP_SET_MODE_FILTER 1\n#endif\n";
+  h += "#ifndef SECCOMP_FILTER_FLAG_TSYNC\n#define SECCOMP_FILTER_FLAG_TSYNC 1\n#endif\n";
+  h += "#ifndef O_PATH\n#define O_PATH 010000000\n#endif\n";
+  h += "#ifndef O_CLOEXEC\n#define O_CLOEXEC 02000000\n#endif\n";
+  h += "#ifndef F_OK\n#define F_OK 0\n#endif\n";
+  h += "extern long syscall(long, ...);\n\n";
+  h += "struct coax_sock_filter { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; };\n";
+  h += "struct coax_sock_fprog { unsigned short len; const struct coax_sock_filter *filter; };\n\n";
+  h += "#if defined(__x86_64__)\n";
+  h += "#define COAX_SYS_SECCOMP 317\n";
+  h += "#define COAX_SYS_LANDLOCK_CREATE_RULESET 444\n";
+  h += "#define COAX_SYS_LANDLOCK_ADD_RULE 445\n";
+  h += "#define COAX_SYS_LANDLOCK_RESTRICT_SELF 446\n";
+  h += format_bpf_array_c("coax_seccomp_filter_strict_", x64_strict);
+  h += format_bpf_array_c("coax_seccomp_filter_eperm_", x64_eperm);
+  h += "#elif defined(__aarch64__)\n";
+  h += "#define COAX_SYS_SECCOMP 277\n";
+  h += "#define COAX_SYS_LANDLOCK_CREATE_RULESET 444\n";
+  h += "#define COAX_SYS_LANDLOCK_ADD_RULE 445\n";
+  h += "#define COAX_SYS_LANDLOCK_RESTRICT_SELF 446\n";
+  h += format_bpf_array_c("coax_seccomp_filter_strict_", a64_strict);
+  h += format_bpf_array_c("coax_seccomp_filter_eperm_", a64_eperm);
+  h += "#else\n#error \"coax seccomp-bpf header supports linux-x86_64 and linux-aarch64\"\n#endif\n\n";
+
+  h += "struct coax_landlock_ruleset_attr { uint64_t handled_access_fs; uint64_t handled_access_net; };\n";
+  h += "struct coax_landlock_path_beneath_attr { uint64_t allowed_access; int32_t parent_fd; } __attribute__((packed));\n";
+  h += "#define COAX_LANDLOCK_CREATE_RULESET_VERSION (1U << 0)\n";
+  h += "#define COAX_LANDLOCK_RULE_PATH_BENEATH 1\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_READ_ONLY ((1ULL << 1) | (1ULL << 2))\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_READ_WRITE ((1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 6) | (1ULL << 8) | (1ULL << 12) | (1ULL << 13) | (1ULL << 14))\n";
+  h += "#define COAX_LANDLOCK_ABI_V1_MASK ((1ULL << 13) - 1ULL)\n";
+  h += "#define COAX_LANDLOCK_ABI_V2_MASK ((1ULL << 14) - 1ULL)\n";
+  h += "#define COAX_LANDLOCK_ABI_V3_MASK ((1ULL << 15) - 1ULL)\n\n";
+
+  h += "static int coax_sandbox_landlock_active_ = 0;\n\n";
+  h += "static inline int coax_landlock_confine_fds(const int *ro_fds, size_t n_ro, const int *rw_fds, size_t n_rw) {\n";
+  h += "  if (!COAX_SANDBOX_ALLOW_FS_WRITE && n_rw > 0) { errno = EPERM; return -1; }\n";
+  h += "  long abi = syscall(COAX_SYS_LANDLOCK_CREATE_RULESET, NULL, 0, COAX_LANDLOCK_CREATE_RULESET_VERSION);\n";
+  h += "  if (abi < 0) {\n";
+  h += "    if (errno == ENOSYS || errno == EOPNOTSUPP) return 0;\n";
+  h += "    return -1;\n";
+  h += "  }\n";
+  h += "  uint64_t handled = abi >= 3 ? COAX_LANDLOCK_ABI_V3_MASK : (abi == 2 ? COAX_LANDLOCK_ABI_V2_MASK : COAX_LANDLOCK_ABI_V1_MASK);\n";
+  h += "  struct coax_landlock_ruleset_attr rattr = { handled, 0 };\n";
+  h += "  /* Pass sizeof(uint64_t) (8 bytes) so kernels ABI v1..v3 without handled_access_net accept the ruleset. */\n";
+  h += "  int rfd = (int)syscall(COAX_SYS_LANDLOCK_CREATE_RULESET, &rattr, sizeof(uint64_t), 0);\n";
+  h += "  if (rfd < 0) return -1;\n";
+  h += "  for (size_t i = 0; i < n_ro; i++) {\n";
+  h += "    if (ro_fds[i] < 0) continue;\n";
+  h += "    struct coax_landlock_path_beneath_attr pb = { COAX_LANDLOCK_ACCESS_FS_READ_ONLY & handled, ro_fds[i] };\n";
+  h += "    if (syscall(COAX_SYS_LANDLOCK_ADD_RULE, rfd, COAX_LANDLOCK_RULE_PATH_BENEATH, &pb, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
+  h += "  }\n";
+  h += "  for (size_t i = 0; i < n_rw; i++) {\n";
+  h += "    if (rw_fds[i] < 0) continue;\n";
+  h += "    struct coax_landlock_path_beneath_attr pb = { COAX_LANDLOCK_ACCESS_FS_READ_WRITE & handled, rw_fds[i] };\n";
+  h += "    if (syscall(COAX_SYS_LANDLOCK_ADD_RULE, rfd, COAX_LANDLOCK_RULE_PATH_BENEATH, &pb, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
+  h += "  }\n";
+  h += "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
+  h += "  if (syscall(COAX_SYS_LANDLOCK_RESTRICT_SELF, rfd, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
+  h += "  close(rfd);\n";
+  h += "  coax_sandbox_landlock_active_ = 1;\n";
+  h += "  return 0;\n";
+  h += "}\n\n";
+
+  h += "static inline int coax_landlock_path_forbidden_(const char *p) {\n";
+  h += "  return p && (strstr(p, \"/proc/self/mem\") != NULL || strstr(p, \"/proc/thread-self/mem\") != NULL);\n";
+  h += "}\n\n";
+
+  h += "static inline int coax_landlock_confine_paths(const char *const *ro_paths, size_t n_ro, const char *const *rw_paths, size_t n_rw) {\n";
+  h += "  int fds_ro[32]; int fds_rw[16];\n";
+  h += "  if (n_ro > 32 || n_rw > 16) { errno = E2BIG; return -1; }\n";
+  h += "  size_t opened_ro = 0, opened_rw = 0;\n";
+  h += "  int rc = -1;\n";
+  h += "  for (size_t i = 0; i < n_ro; i++) {\n";
+  h += "    if (!ro_paths[i] || !*ro_paths[i]) continue;\n";
+  h += "    if (coax_landlock_path_forbidden_(ro_paths[i])) { errno = EPERM; goto cleanup; }\n";
+  h += "    int fd = open(ro_paths[i], O_PATH | O_CLOEXEC);\n";
+  h += "    if (fd < 0) goto cleanup;\n";
+  h += "    fds_ro[opened_ro++] = fd;\n";
+  h += "  }\n";
+  h += "  for (size_t i = 0; i < n_rw; i++) {\n";
+  h += "    if (!rw_paths[i] || !*rw_paths[i]) continue;\n";
+  h += "    if (coax_landlock_path_forbidden_(rw_paths[i])) { errno = EPERM; goto cleanup; }\n";
+  h += "    int fd = open(rw_paths[i], O_PATH | O_CLOEXEC);\n";
+  h += "    if (fd < 0) goto cleanup;\n";
+  h += "    fds_rw[opened_rw++] = fd;\n";
+  h += "  }\n";
+  h += "  rc = coax_landlock_confine_fds(fds_ro, opened_ro, fds_rw, opened_rw);\n";
+  h += "cleanup: {\n";
+  h += "    int saved = errno;\n";
+  h += "    for (size_t i = 0; i < opened_ro; i++) close(fds_ro[i]);\n";
+  h += "    for (size_t i = 0; i < opened_rw; i++) close(fds_rw[i]);\n";
+  h += "    errno = saved;\n";
+  h += "  }\n";
+  h += "  return rc;\n";
+  h += "}\n\n";
+
+  h += "static inline int coax_seccomp_enter(int mode) {\n";
+  h += "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;\n";
+  h += "  const struct coax_sock_fprog prog = {\n";
+  h += "    (unsigned short)(mode == COAX_SANDBOX_MODE_TRAP_EPERM\n";
+  h += "      ? (sizeof(coax_seccomp_filter_eperm_) / sizeof(coax_seccomp_filter_eperm_[0]))\n";
+  h += "      : (sizeof(coax_seccomp_filter_strict_) / sizeof(coax_seccomp_filter_strict_[0]))),\n";
+  h += "    mode == COAX_SANDBOX_MODE_TRAP_EPERM ? coax_seccomp_filter_eperm_ : coax_seccomp_filter_strict_\n";
+  h += "  };\n";
+  h += "  if (syscall(COAX_SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0) return -1;\n";
+  h += "  return 0;\n";
+  h += "}\n\n";
+
+  h += "static inline int coax_sandbox_enter_with_config(const coax_sandbox_config *cfg) {\n";
+  h += "  int mode = cfg ? cfg->mode : COAX_SANDBOX_MODE_STRICT;\n";
+  h += "  if (cfg && (cfg->num_ro_dir_fds > 0 || cfg->num_rw_dir_fds > 0)) {\n";
+  h += "    if (coax_landlock_confine_fds(cfg->ro_dir_fds, cfg->num_ro_dir_fds, cfg->rw_dir_fds, cfg->num_rw_dir_fds) != 0) return -1;\n";
+  h += "  } else if (cfg && ((cfg->model_dir && *cfg->model_dir) || (cfg->kernel_cache_dir && *cfg->kernel_cache_dir))) {\n";
+  h += "    const char *ro[5] = { \"/usr\", \"/lib\", \"/lib64\", \"/proc/self/statm\", cfg->model_dir };\n";
+  h += "    size_t n_ro = 0; const char *ro_valid[6];\n";
+  h += "    for (size_t i = 0; i < 5; i++) if (ro[i] && *ro[i] && access(ro[i], F_OK) == 0) ro_valid[n_ro++] = ro[i];\n";
+  h += "    if (access(\"/proc/self/fdinfo\", F_OK) == 0) ro_valid[n_ro++] = \"/proc/self/fdinfo\";\n";
+  h += "    const char *rw[1] = { cfg->kernel_cache_dir };\n";
+  h += "    size_t n_rw = (COAX_SANDBOX_ALLOW_FS_WRITE && cfg->kernel_cache_dir && *cfg->kernel_cache_dir && access(cfg->kernel_cache_dir, F_OK) == 0) ? 1 : 0;\n";
+  h += "    if (coax_landlock_confine_paths(ro_valid, n_ro, rw, n_rw) != 0) return -1;\n";
+  h += "  }\n";
+  h += "  return coax_seccomp_enter(mode);\n";
+  h += "}\n\n";
+
+  h += "static inline const char *coax_sandbox_mechanism(void) {\n";
+  h += "  return coax_sandbox_landlock_active_ ? \"landlock+seccomp-bpf\" : \"seccomp-bpf\";\n";
+  h += "}\n\n";
+
+  h += "#elif defined(__APPLE__)\n";
+  h += "#include <errno.h>\n";
+  h += "#include <limits.h>\n";
+  h += "#include <stdlib.h>\n";
+  h += "#include <string.h>\n\n";
+  h += "extern int sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[], char **errorbuf);\n";
+  h += "extern void sandbox_free_error(char *errorbuf);\n\n";
+  h += "static const char COAX_SANDBOX_SEATBELT_PROFILE[] =\n  " + c_escaped_multiline(out->seatbelt_sb) + ";\n\n";
+  h += "static inline int coax_sandbox_enter_with_config(const coax_sandbox_config *cfg) {\n";
+  h += "  char model_real[PATH_MAX];\n";
+  h += "  char cache_real[PATH_MAX];\n";
+  h += "  const char *params[5];\n";
+  h += "  size_t idx = 0;\n";
+  h += "  if (cfg && cfg->model_dir && *cfg->model_dir) {\n";
+  h += "    const char *resolved = realpath(cfg->model_dir, model_real);\n";
+  h += "    params[idx++] = \"MODEL_DIR\";\n";
+  h += "    params[idx++] = resolved ? resolved : cfg->model_dir;\n";
+  h += "  }\n";
+  h += "  if (cfg && cfg->kernel_cache_dir && *cfg->kernel_cache_dir) {\n";
+  h += "    if (!COAX_SANDBOX_ALLOW_FS_WRITE) { errno = EPERM; return -1; }\n";
+  h += "    const char *resolved = realpath(cfg->kernel_cache_dir, cache_real);\n";
+  h += "    params[idx++] = \"KERNEL_CACHE_DIR\";\n";
+  h += "    params[idx++] = resolved ? resolved : cfg->kernel_cache_dir;\n";
+  h += "  }\n";
+  h += "  params[idx] = NULL;\n";
+  h += "  char *err = NULL;\n";
+  h += "  int rc = sandbox_init_with_parameters(COAX_SANDBOX_SEATBELT_PROFILE, 0, params, &err);\n";
+  h += "  if (rc != 0) {\n";
+  h += "    if (err) sandbox_free_error(err);\n";
+  h += "    errno = EPERM;\n";
+  h += "    return -1;\n";
+  h += "  }\n";
+  h += "  return 0;\n";
+  h += "}\n\n";
+  h += "static inline const char *coax_sandbox_mechanism(void) {\n";
+  h += "  return \"seatbelt\";\n";
+  h += "}\n";
+  h += "#else\n";
+  h += "#include <errno.h>\n";
+  h += "static inline int coax_sandbox_enter_with_config(const coax_sandbox_config *cfg) { (void)cfg; errno = ENOSYS; return -1; }\n";
+  h += "static inline const char *coax_sandbox_mechanism(void) { return \"unsupported\"; }\n";
+  h += "#endif\n\n";
+
+  h += "static inline int coax_sandbox_enter_params(const char *model_dir, const char *kernel_cache_dir, int mode) {\n";
+  h += "  coax_sandbox_config cfg = { mode, model_dir, kernel_cache_dir, NULL, 0, NULL, 0 };\n";
+  h += "  return coax_sandbox_enter_with_config(&cfg);\n";
+  h += "}\n\n";
+  h += "static inline int coax_sandbox_enter(void) {\n";
+  h += "  int mode = COAX_SANDBOX_MODE_STRICT;\n";
+  h += "#if defined(__linux__) || defined(__APPLE__)\n";
+  h += "  const char *env_mode = getenv(\"COAX_SANDBOX_MODE\");\n";
+  h += "  if (env_mode && (strcmp(env_mode, \"eperm\") == 0 || strcmp(env_mode, \"trap\") == 0)) mode = COAX_SANDBOX_MODE_TRAP_EPERM;\n";
+  h += "  const char *env_model = getenv(\"COAX_SANDBOX_MODEL_DIR\");\n";
+  h += "  const char *env_cache = getenv(\"COAX_SANDBOX_KERNEL_CACHE_DIR\");\n";
+  h += "  return coax_sandbox_enter_params(env_model, env_cache, mode);\n";
+  h += "#else\n";
+  h += "  return coax_sandbox_enter_params(NULL, NULL, mode);\n";
+  h += "#endif\n";
+  h += "}\n\n";
+  h += "#endif /* COAX_SANDBOX_GENERATED_H_ */\n";
+  out->seccomp_h = std::move(h);
+  return true;
+}
+} // namespace
+
+std::string emit_c_sandbox_header(const File *file, const EmitOptions &opts,
+                                  const std::string &stem, const std::string &compiler_sha) {
+  SandboxArtifacts art;
+  if (!synthesize_sandbox_artifacts(file->src, file, opts, stem, compiler_sha, &art)) return {};
+  return art.seccomp_h;
+}
+
+bool emit_sandbox_files(const Source *src, const File *file, const EmitOptions &opts,
+                        const std::string &stem, const std::string &compiler_sha) {
+  if (opts.emit_sandbox_dir.empty()) return true;
+  SandboxArtifacts art;
+  if (!synthesize_sandbox_artifacts(src, file, opts, stem, compiler_sha, &art)) return false;
+
+  std::error_code ec;
+  std::filesystem::create_directories(opts.emit_sandbox_dir, ec);
+  if (ec) {
+    fprintf(stderr, "coax: cannot create sandbox output directory '%s': %s\n",
+            opts.emit_sandbox_dir.c_str(), ec.message().c_str());
+    return false;
+  }
+  const std::filesystem::path dir(opts.emit_sandbox_dir);
+  auto write_atomic = [&](const std::filesystem::path &dst, const std::string &bytes) -> bool {
+    std::ofstream f(dst, std::ios::binary | std::ios::trunc);
+    if (!f) {
+      fprintf(stderr, "coax: cannot write '%s'\n", dst.string().c_str());
+      return false;
+    }
+    f.write(bytes.data(), (std::streamsize)bytes.size());
+    f.close();
+    if (!f) {
+      fprintf(stderr, "coax: error writing '%s'\n", dst.string().c_str());
+      return false;
+    }
+    return true;
+  };
+  return write_atomic(dir / (stem + ".sandbox.json"), art.json) &&
+         write_atomic(dir / (stem + ".seccomp.h"), art.seccomp_h) &&
+         write_atomic(dir / (stem + ".sb"), art.seatbelt_sb);
+}
+#endif
 } // namespace coax

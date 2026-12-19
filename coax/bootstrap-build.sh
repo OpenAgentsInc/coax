@@ -255,6 +255,8 @@ gate "$work/stage0" test lib/compiler/compute.coax
 gate "$work/stage0" mutate lib/compiler/compute.coax
 gate "$work/stage0" test lib/compiler/effects.coax
 gate "$work/stage0" mutate lib/compiler/effects.coax --root-only
+gate "$work/stage0" test lib/compiler/syscalls.coax
+gate "$work/stage0" mutate lib/compiler/syscalls.coax --root-only
 gate "$work/stage0" test lib/compiler/script-profile.coax
 gate "$work/stage0" mutate lib/compiler/script-profile.coax --root-only
 gate "$work/stage0" test lib/compiler/quantity.coax
@@ -351,6 +353,7 @@ gate "$work/coax" test lib/compiler/lexer.coax
 gate "$work/coax" test lib/compiler/parser.coax
 gate "$work/coax" test lib/compiler/checker.coax
 gate "$work/coax" test lib/compiler/sources.coax
+gate "$work/coax" test lib/compiler/syscalls.coax
 gate "$work/coax" test lib/compiler/native-checks.coax
 gate "$work/coax" test lib/compiler/native-execution.coax
 gate "$work/coax" test lib/compiler/quantified-execution.coax

@@ -1,0 +1,436 @@
+// Canonical target syscall numbers, capability categories, and baseline C11
+// runtime primitives for `#syscalls(...)` validation (`E0718`), `coax.trust.v1`
+// reporting, and deterministic `seccomp-bpf` / Landlock / Seatbelt synthesis.
+//
+// Top-level declarations use the `SY_` prefix so `#load "syscalls.coax";` in
+// `compiler.coax` introduces zero symbol collisions.
+#authority;
+
+SY_ARCH_NONE          :: 0;
+SY_ARCH_LINUX_X86_64  :: 1;
+SY_ARCH_LINUX_AARCH64 :: 2;
+SY_ARCH_DARWIN_ARM64  :: 3;
+
+SY_AUDIT_ARCH_X86_64  :: cast(u32) 0xC000003E;
+SY_AUDIT_ARCH_AARCH64 :: cast(u32) 0xC00000B7;
+
+SY_CAT_NONE        :: 0;
+SY_CAT_RUNTIME     :: 1;
+SY_CAT_FS_READ     :: 2;
+SY_CAT_FS_WRITE    :: 4;
+SY_CAT_FS_OPEN     :: 8;
+SY_CAT_NET         :: 16;
+SY_CAT_PROCESS     :: 32;
+SY_CAT_SANDBOX     :: 64;
+SY_CAT_MEMORY_EXEC :: 128;
+SY_CAT_ALL         :: 255;
+
+SY_BASE_X86_64  :: 1;
+SY_BASE_AARCH64 :: 2;
+SY_BASE_LINUX   :: 3;
+SY_BASE_DARWIN  :: 4;
+SY_BASE_ALL     :: 7;
+
+SY_Entry :: struct {
+  name: string;
+  x64: s32;
+  a64: s32;
+  mac: s32;
+  cat: u32;
+  base: u32;
+}
+
+SY_TABLE :: [170] SY_Entry.[
+  // File & descriptor byte I/O
+  SY_Entry.{ name = "read",                    x64 =   0, a64 =  63, mac =   3, cat = SY_CAT_FS_READ,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "write",                   x64 =   1, a64 =  64, mac =   4, cat = SY_CAT_FS_WRITE, base = SY_BASE_ALL },
+  SY_Entry.{ name = "pread64",                 x64 =  17, a64 =  67, mac =  -1, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "pwrite64",                x64 =  18, a64 =  68, mac =  -1, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "pread",                   x64 =  -1, a64 =  -1, mac = 153, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "pwrite",                  x64 =  -1, a64 =  -1, mac = 154, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "readv",                   x64 =  19, a64 =  65, mac = 120, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "writev",                  x64 =  20, a64 =  66, mac = 121, cat = SY_CAT_FS_WRITE, base = SY_BASE_ALL },
+  SY_Entry.{ name = "preadv",                  x64 = 295, a64 =  69, mac = 540, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "pwritev",                 x64 = 296, a64 =  70, mac = 541, cat = SY_CAT_FS_WRITE, base = 0 },
+
+  // File opening, closing, metadata & directory confinement
+  SY_Entry.{ name = "open",                    x64 =   2, a64 =  -1, mac =   5, cat = SY_CAT_FS_OPEN,  base = 0 },
+  SY_Entry.{ name = "openat",                  x64 = 257, a64 =  56, mac = 463, cat = SY_CAT_FS_OPEN,  base = 0 },
+  SY_Entry.{ name = "openat2",                 x64 = 437, a64 = 437, mac =  -1, cat = SY_CAT_FS_OPEN,  base = 0 },
+  SY_Entry.{ name = "shm_open",                x64 =  -1, a64 =  -1, mac = 266, cat = SY_CAT_FS_OPEN,  base = 0 },
+  SY_Entry.{ name = "memfd_create",            x64 = 319, a64 = 279, mac =  -1, cat = SY_CAT_FS_OPEN,  base = 0 },
+  SY_Entry.{ name = "close",                   x64 =   3, a64 =  57, mac =   6, cat = SY_CAT_RUNTIME,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "close_range",             x64 = 436, a64 = 436, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "stat",                    x64 =   4, a64 =  -1, mac = 188, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "fstat",                   x64 =   5, a64 =  80, mac = 189, cat = SY_CAT_FS_READ,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "fstat64",                 x64 =  -1, a64 =  -1, mac = 339, cat = SY_CAT_FS_READ,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "lstat",                   x64 =   6, a64 =  -1, mac = 190, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "newfstatat",              x64 = 262, a64 =  79, mac =  -1, cat = SY_CAT_FS_READ,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "fstatat",                 x64 =  -1, a64 =  -1, mac = 469, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "fstatat64",               x64 =  -1, a64 =  -1, mac = 470, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "statx",                   x64 = 332, a64 = 291, mac =  -1, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "lseek",                   x64 =   8, a64 =  62, mac = 199, cat = SY_CAT_FS_READ,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "fsync",                   x64 =  74, a64 =  82, mac =  95, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "fdatasync",               x64 =  75, a64 =  83, mac = 187, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "ftruncate",               x64 =  77, a64 =  46, mac = 201, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "flock",                   x64 =  73, a64 =  32, mac = 131, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "fallocate",               x64 = 285, a64 =  47, mac =  -1, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "sendfile",                x64 =  40, a64 =  71, mac = 337, cat = SY_CAT_FS_READ | SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "access",                  x64 =  21, a64 =  -1, mac =  33, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "faccessat",               x64 = 269, a64 =  48, mac = 466, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "readlink",                x64 =  89, a64 =  -1, mac =  58, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "readlinkat",              x64 = 267, a64 =  78, mac = 473, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "getdents64",              x64 = 217, a64 =  61, mac =  -1, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "getcwd",                  x64 =  79, a64 =  17, mac =  -1, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "chdir",                   x64 =  80, a64 =  49, mac =  12, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "fchdir",                  x64 =  81, a64 =  50, mac =  13, cat = SY_CAT_FS_READ,  base = 0 },
+  SY_Entry.{ name = "mkdir",                   x64 =  83, a64 =  -1, mac = 136, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "mkdirat",                 x64 = 258, a64 =  34, mac = 475, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "rmdir",                   x64 =  84, a64 =  -1, mac = 137, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "unlink",                  x64 =  87, a64 =  -1, mac =  10, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "unlinkat",                x64 = 263, a64 =  35, mac = 472, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "rename",                  x64 =  82, a64 =  -1, mac = 128, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "renameat",                x64 = 264, a64 =  38, mac = 465, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "renameat2",               x64 = 316, a64 = 276, mac =  -1, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "chmod",                   x64 =  90, a64 =  -1, mac =  15, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "fchmod",                  x64 =  91, a64 =  52, mac = 124, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "fchmodat",                x64 = 268, a64 =  53, mac = 467, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "fchown",                  x64 =  93, a64 =  55, mac = 123, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "fchownat",                x64 = 260, a64 =  54, mac = 468, cat = SY_CAT_FS_WRITE, base = 0 },
+
+  // Virtual memory & heap management
+  SY_Entry.{ name = "mmap",                    x64 =   9, a64 = 222, mac = 197, cat = SY_CAT_RUNTIME | SY_CAT_MEMORY_EXEC, base = 0 },
+  SY_Entry.{ name = "mprotect",                x64 =  10, a64 = 226, mac =  74, cat = SY_CAT_RUNTIME | SY_CAT_MEMORY_EXEC, base = 0 },
+  SY_Entry.{ name = "munmap",                  x64 =  11, a64 = 215, mac =  73, cat = SY_CAT_RUNTIME,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "mremap",                  x64 =  25, a64 = 216, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "brk",                     x64 =  12, a64 = 214, mac =  -1, cat = SY_CAT_RUNTIME,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "madvise",                 x64 =  28, a64 = 233, mac =  75, cat = SY_CAT_RUNTIME,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "msync",                   x64 =  26, a64 = 227, mac =  65, cat = SY_CAT_FS_WRITE, base = 0 },
+  SY_Entry.{ name = "mlock",                   x64 = 149, a64 = 228, mac = 203, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "munlock",                 x64 = 150, a64 = 229, mac = 204, cat = SY_CAT_RUNTIME,  base = 0 },
+
+  // Futexes, clocks, entropy, signals, sysctl & scheduler primitives
+  SY_Entry.{ name = "futex",                   x64 = 202, a64 =  98, mac =  -1, cat = SY_CAT_RUNTIME,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "futex_waitv",             x64 = 449, a64 = 449, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "ulock_wait",              x64 =  -1, a64 =  -1, mac = 515, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "ulock_wake",              x64 =  -1, a64 =  -1, mac = 516, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "ulock_wait2",             x64 =  -1, a64 =  -1, mac = 544, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "clock_gettime",           x64 = 228, a64 = 113, mac =  -1, cat = SY_CAT_RUNTIME,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "nanosleep",               x64 =  35, a64 = 101, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "clock_nanosleep",         x64 = 230, a64 = 115, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "gettimeofday",            x64 =  96, a64 = 169, mac = 116, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "getrandom",               x64 = 318, a64 = 278, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "getentropy",              x64 =  -1, a64 =  -1, mac = 500, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "rt_sigaction",            x64 =  13, a64 = 134, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "sigaction",               x64 =  -1, a64 =  -1, mac =  46, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "rt_sigprocmask",          x64 =  14, a64 = 135, mac =  -1, cat = SY_CAT_RUNTIME,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "sigprocmask",             x64 =  -1, a64 =  -1, mac =  48, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "rt_sigreturn",            x64 =  15, a64 = 139, mac =  -1, cat = SY_CAT_RUNTIME,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "sigreturn",               x64 =  -1, a64 =  -1, mac = 184, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "sigaltstack",             x64 = 131, a64 = 132, mac =  53, cat = SY_CAT_RUNTIME,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "sched_yield",             x64 =  24, a64 = 124, mac =  -1, cat = SY_CAT_RUNTIME,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "sched_getaffinity",       x64 = 204, a64 = 123, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "getrlimit",               x64 =  97, a64 = 163, mac = 194, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "prlimit64",               x64 = 302, a64 = 261, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "uname",                   x64 =  63, a64 = 160, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "sysinfo",                 x64 =  99, a64 = 179, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "sysctl",                  x64 =  -1, a64 =  -1, mac = 202, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "sysctlbyname",            x64 =  -1, a64 =  -1, mac = 274, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "proc_info",               x64 =  -1, a64 =  -1, mac = 336, cat = SY_CAT_RUNTIME,  base = 0 },
+
+  // Process, thread, identity & kernel confinement primitives
+  SY_Entry.{ name = "clone",                   x64 =  56, a64 = 220, mac =  -1, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "clone3",                  x64 = 435, a64 = 435, mac =  -1, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "fork",                    x64 =  57, a64 =  -1, mac =   2, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "vfork",                   x64 =  58, a64 =  -1, mac =  66, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "posix_spawn",             x64 =  -1, a64 =  -1, mac = 244, cat = SY_CAT_PROCESS | SY_CAT_MEMORY_EXEC, base = 0 },
+  SY_Entry.{ name = "set_robust_list",         x64 = 273, a64 =  99, mac =  -1, cat = SY_CAT_RUNTIME,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "rseq",                    x64 = 334, a64 = 293, mac =  -1, cat = SY_CAT_RUNTIME,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "arch_prctl",              x64 = 158, a64 =  -1, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "bsdthread_create",        x64 =  -1, a64 =  -1, mac = 360, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "bsdthread_terminate",     x64 =  -1, a64 =  -1, mac = 361, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "bsdthread_register",      x64 =  -1, a64 =  -1, mac = 366, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "bsdthread_ctl",           x64 =  -1, a64 =  -1, mac = 478, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "workq_open",              x64 =  -1, a64 =  -1, mac = 367, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "workq_kernreturn",        x64 =  -1, a64 =  -1, mac = 368, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "prctl",                   x64 = 157, a64 = 167, mac =  -1, cat = SY_CAT_SANDBOX,  base = 0 },
+  SY_Entry.{ name = "seccomp",                 x64 = 317, a64 = 277, mac =  -1, cat = SY_CAT_SANDBOX,  base = 0 },
+  SY_Entry.{ name = "landlock_create_ruleset", x64 = 444, a64 = 444, mac =  -1, cat = SY_CAT_SANDBOX,  base = 0 },
+  SY_Entry.{ name = "landlock_add_rule",       x64 = 445, a64 = 445, mac =  -1, cat = SY_CAT_SANDBOX,  base = 0 },
+  SY_Entry.{ name = "landlock_restrict_self",  x64 = 446, a64 = 446, mac =  -1, cat = SY_CAT_SANDBOX,  base = 0 },
+  SY_Entry.{ name = "__mac_syscall",           x64 =  -1, a64 =  -1, mac = 381, cat = SY_CAT_SANDBOX,  base = 0 },
+  SY_Entry.{ name = "getpid",                  x64 =  39, a64 = 172, mac =  20, cat = SY_CAT_RUNTIME,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "getppid",                 x64 = 110, a64 = 173, mac =  39, cat = SY_CAT_RUNTIME,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "gettid",                  x64 = 186, a64 = 178, mac = 286, cat = SY_CAT_RUNTIME,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "thread_selfid",           x64 =  -1, a64 =  -1, mac = 372, cat = SY_CAT_RUNTIME,  base = SY_BASE_DARWIN },
+  SY_Entry.{ name = "geteuid",                 x64 = 107, a64 = 175, mac =  25, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "getuid",                  x64 = 102, a64 = 174, mac =  24, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "getegid",                 x64 = 108, a64 = 177, mac =  43, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "getgid",                  x64 = 104, a64 = 176, mac =  47, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "exit",                    x64 =  60, a64 =  93, mac =   1, cat = SY_CAT_RUNTIME,  base = SY_BASE_ALL },
+  SY_Entry.{ name = "exit_group",              x64 = 231, a64 =  94, mac =  -1, cat = SY_CAT_RUNTIME,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "tgkill",                  x64 = 234, a64 = 131, mac =  -1, cat = SY_CAT_RUNTIME,  base = SY_BASE_LINUX },
+  SY_Entry.{ name = "tkill",                   x64 = 200, a64 = 130, mac =  -1, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "kill",                    x64 =  62, a64 = 129, mac =  37, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "pidfd_open",              x64 = 434, a64 = 434, mac =  -1, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "pidfd_send_signal",       x64 = 424, a64 = 424, mac =  -1, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "wait4",                   x64 =  61, a64 = 260, mac =   7, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "waitid",                  x64 = 247, a64 =  95, mac = 173, cat = SY_CAT_PROCESS,  base = 0 },
+  SY_Entry.{ name = "execve",                  x64 =  59, a64 = 221, mac =  59, cat = SY_CAT_PROCESS | SY_CAT_MEMORY_EXEC, base = 0 },
+  SY_Entry.{ name = "execveat",                x64 = 322, a64 = 281, mac =  -1, cat = SY_CAT_PROCESS | SY_CAT_MEMORY_EXEC, base = 0 },
+  SY_Entry.{ name = "ptrace",                  x64 = 101, a64 = 117, mac =  26, cat = SY_CAT_PROCESS | SY_CAT_MEMORY_EXEC, base = 0 },
+
+  // Descriptor control, multiplexing & socket networking
+  SY_Entry.{ name = "ioctl",                   x64 =  16, a64 =  29, mac =  54, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "fcntl",                   x64 =  72, a64 =  25, mac =  92, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "dup",                     x64 =  32, a64 =  23, mac =  41, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "dup2",                    x64 =  33, a64 =  -1, mac =  90, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "dup3",                    x64 = 292, a64 =  24, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "pipe",                    x64 =  22, a64 =  -1, mac =  42, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "pipe2",                   x64 = 293, a64 =  59, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "poll",                    x64 =   7, a64 =  -1, mac = 230, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "ppoll",                   x64 = 271, a64 =  73, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "select",                  x64 =  23, a64 =  -1, mac =  93, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "pselect6",                x64 = 270, a64 =  72, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "epoll_create1",           x64 = 291, a64 =  20, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "epoll_ctl",               x64 = 233, a64 =  21, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "epoll_wait",              x64 = 232, a64 =  -1, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "epoll_pwait",             x64 = 281, a64 =  22, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "epoll_pwait2",            x64 = 441, a64 = 441, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "kqueue",                  x64 =  -1, a64 =  -1, mac = 362, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "kevent",                  x64 =  -1, a64 =  -1, mac = 363, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "kevent64",                x64 =  -1, a64 =  -1, mac = 369, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "kevent_qos",              x64 =  -1, a64 =  -1, mac = 374, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "kevent_id",               x64 =  -1, a64 =  -1, mac = 375, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "eventfd2",                x64 = 290, a64 =  19, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "timerfd_create",          x64 = 283, a64 =  85, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "timerfd_settime",         x64 = 286, a64 =  86, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "timerfd_gettime",         x64 = 287, a64 =  87, mac =  -1, cat = SY_CAT_RUNTIME,  base = 0 },
+  SY_Entry.{ name = "socket",                  x64 =  41, a64 = 198, mac =  97, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "socketpair",              x64 =  53, a64 = 199, mac = 135, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "bind",                    x64 =  49, a64 = 200, mac = 104, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "listen",                  x64 =  50, a64 = 201, mac = 106, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "accept",                  x64 =  43, a64 = 202, mac =  30, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "accept4",                 x64 = 288, a64 = 242, mac =  -1, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "connect",                 x64 =  42, a64 = 203, mac =  98, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "sendto",                  x64 =  44, a64 = 206, mac = 133, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "recvfrom",                x64 =  45, a64 = 207, mac =  29, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "sendmsg",                 x64 =  46, a64 = 211, mac =  28, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "recvmsg",                 x64 =  47, a64 = 212, mac =  27, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "setsockopt",              x64 =  54, a64 = 208, mac = 105, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "getsockopt",              x64 =  55, a64 = 209, mac = 118, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "getsockname",             x64 =  51, a64 = 204, mac =  32, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "getpeername",             x64 =  52, a64 = 205, mac =  31, cat = SY_CAT_NET,      base = 0 },
+  SY_Entry.{ name = "shutdown",                x64 =  48, a64 = 210, mac = 134, cat = SY_CAT_NET,      base = 0 },
+];
+
+SY_arch_bit :: (arch: u32) -> u32 #pure {
+  if arch == SY_ARCH_LINUX_X86_64 { return SY_BASE_X86_64; }
+  if arch == SY_ARCH_LINUX_AARCH64 { return SY_BASE_AARCH64; }
+  if arch == SY_ARCH_DARWIN_ARM64 { return SY_BASE_DARWIN; }
+  return 0;
+}
+
+SY_arch_from_name :: (target: string) -> u32 #export_c #effects(reads) {
+  if target == "linux-x86_64" { return SY_ARCH_LINUX_X86_64; }
+  if target == "linux-aarch64" { return SY_ARCH_LINUX_AARCH64; }
+  if target == "darwin-arm64" { return SY_ARCH_DARWIN_ARM64; }
+  return SY_ARCH_NONE;
+}
+
+SY_arch_name :: (arch: u32) -> string #export_c #pure {
+  if arch == SY_ARCH_LINUX_X86_64 { return "linux-x86_64"; }
+  if arch == SY_ARCH_LINUX_AARCH64 { return "linux-aarch64"; }
+  if arch == SY_ARCH_DARWIN_ARM64 { return "darwin-arm64"; }
+  return "";
+}
+
+SY_audit_arch :: (arch: u32) -> u32 #export_c #pure {
+  if arch == SY_ARCH_LINUX_X86_64 { return SY_AUDIT_ARCH_X86_64; }
+  if arch == SY_ARCH_LINUX_AARCH64 { return SY_AUDIT_ARCH_AARCH64; }
+  return 0;
+}
+
+SY_count :: () -> int #export_c #pure {
+  return SY_TABLE.count;
+}
+
+SY_name_at :: (idx: int) -> string #export_c #effects(reads, traps) {
+  if idx < 0 || idx >= SY_TABLE.count {
+    return "";
+  }
+  return SY_TABLE[idx].name;
+}
+
+SY_known_any :: (name: string) -> bool #export_c #effects(reads) {
+  for entry: SY_TABLE {
+    if entry.name == name {
+      return true;
+    }
+  }
+  return false;
+}
+
+SY_number :: (arch: u32, name: string) -> s32 #export_c #effects(reads) {
+  if arch < SY_ARCH_LINUX_X86_64 || arch > SY_ARCH_DARWIN_ARM64 {
+    return -1;
+  }
+  for entry: SY_TABLE {
+    if entry.name == name {
+      if arch == SY_ARCH_LINUX_X86_64 { return entry.x64; }
+      if arch == SY_ARCH_LINUX_AARCH64 { return entry.a64; }
+      return entry.mac;
+    }
+  }
+  return -1;
+}
+
+SY_category :: (name: string) -> u32 #export_c #effects(reads) {
+  for entry: SY_TABLE {
+    if entry.name == name {
+      return entry.cat;
+    }
+  }
+  return SY_CAT_NONE;
+}
+
+SY_is_baseline_runtime :: (arch: u32, name: string) -> bool #export_c #effects(reads) {
+  bit := SY_arch_bit(arch);
+  if bit == 0 {
+    return false;
+  }
+  for entry: SY_TABLE {
+    if entry.name == name {
+      return (entry.base & bit) != 0;
+    }
+  }
+  return false;
+}
+
+// ---- checks
+
+#forall "target architecture helpers round-trip valid targets and reject unknown IDs" arch: 0..<6 {
+  u := cast(u32) arch;
+  name := SY_arch_name(u);
+  if u == SY_ARCH_LINUX_X86_64 {
+    #assert name == "linux-x86_64" && SY_arch_from_name(name) == u && SY_audit_arch(u) == SY_AUDIT_ARCH_X86_64 && SY_arch_bit(u) == 1;
+  } else if u == SY_ARCH_LINUX_AARCH64 {
+    #assert name == "linux-aarch64" && SY_arch_from_name(name) == u && SY_audit_arch(u) == SY_AUDIT_ARCH_AARCH64 && SY_arch_bit(u) == 2;
+  } else if u == SY_ARCH_DARWIN_ARM64 {
+    #assert name == "darwin-arm64" && SY_arch_from_name(name) == u && SY_audit_arch(u) == 0 && SY_arch_bit(u) == 4;
+  } else {
+    #assert name == "" && SY_arch_from_name(name) == SY_ARCH_NONE && SY_audit_arch(u) == 0 && SY_arch_bit(u) == 0;
+  }
+}
+
+#test "unknown target and syscall identifiers are deterministically rejected" {
+  #assert SY_arch_from_name("linux-riscv64") == SY_ARCH_NONE && SY_arch_from_name("darwin-x86_64") == SY_ARCH_NONE;
+  #assert SY_count() == 170 && SY_name_at(-1) == "" && SY_name_at(170) == "" && SY_name_at(171) == "";
+  #assert SY_name_at(0) == "read" && SY_name_at(169) == "shutdown";
+
+  bad := [5] string.["", "Read", "sys_read", "open_at", "nonexistent_syscall"];
+  for s: bad {
+    #assert !SY_known_any(s) && SY_category(s) == SY_CAT_NONE;
+    for arch: 0..<5 {
+      #assert SY_number(cast(u32) arch, s) == -1 && !SY_is_baseline_runtime(cast(u32) arch, s);
+    }
+  }
+}
+
+#test "canonical syscall table has unique names, unique per-arch numbers, and sound baseline/category masks" #steps 10000000 {
+  n := SY_count();
+  #assert n == SY_TABLE.count;
+  for i: 0..<n {
+    e := SY_TABLE[i];
+    #assert SY_name_at(i) == e.name && e.name.count > 0;
+    #assert SY_known_any(e.name);
+    #assert e.cat != 0 && (e.cat & (cast(u32) 0xFFFFFFFF ^ cast(u32) SY_CAT_ALL)) == 0 && SY_category(e.name) == e.cat;
+    #assert (e.base & (cast(u32) 0xFFFFFFFF ^ cast(u32) SY_BASE_ALL)) == 0;
+
+    n_x64 := SY_number(SY_ARCH_LINUX_X86_64, e.name);
+    n_a64 := SY_number(SY_ARCH_LINUX_AARCH64, e.name);
+    n_mac := SY_number(SY_ARCH_DARWIN_ARM64, e.name);
+    #assert n_x64 == e.x64 && n_a64 == e.a64 && n_mac == e.mac;
+    #assert SY_number(0, e.name) == -1 && SY_number(4, e.name) == -1;
+    #assert (n_x64 >= 0 || n_a64 >= 0 || n_mac >= 0);
+
+    b_x64 := SY_is_baseline_runtime(SY_ARCH_LINUX_X86_64, e.name);
+    b_a64 := SY_is_baseline_runtime(SY_ARCH_LINUX_AARCH64, e.name);
+    b_mac := SY_is_baseline_runtime(SY_ARCH_DARWIN_ARM64, e.name);
+    #assert !SY_is_baseline_runtime(0, e.name) && !SY_is_baseline_runtime(4, e.name);
+    #assert b_x64 == ((e.base & SY_BASE_X86_64) != 0);
+    #assert b_a64 == ((e.base & SY_BASE_AARCH64) != 0);
+    #assert b_mac == ((e.base & SY_BASE_DARWIN) != 0);
+    if b_x64 { #assert n_x64 >= 0; }
+    if b_a64 { #assert n_a64 >= 0; }
+    if b_mac { #assert n_mac >= 0; }
+
+    for j: (i + 1)..<n {
+      o := SY_TABLE[j];
+      #assert e.name != o.name;
+      if e.x64 >= 0 && o.x64 >= 0 { #assert e.x64 != o.x64; }
+      if e.a64 >= 0 && o.a64 >= 0 { #assert e.a64 != o.a64; }
+      if e.mac >= 0 && o.mac >= 0 { #assert e.mac != o.mac; }
+    }
+  }
+}
+
+#test "canonical Linux x86_64, Linux aarch64, and Darwin arm64 syscall numbers and confinement categories match OS ABIs" {
+  // File I/O & open confinement
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "read") == 0 && SY_number(SY_ARCH_LINUX_AARCH64, "read") == 63 && SY_number(SY_ARCH_DARWIN_ARM64, "read") == 3;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "write") == 1 && SY_number(SY_ARCH_LINUX_AARCH64, "write") == 64 && SY_number(SY_ARCH_DARWIN_ARM64, "write") == 4;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "pread64") == 17 && SY_number(SY_ARCH_LINUX_AARCH64, "pread64") == 67 && SY_number(SY_ARCH_DARWIN_ARM64, "pread64") == -1;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "pwrite64") == 18 && SY_number(SY_ARCH_LINUX_AARCH64, "pwrite64") == 68 && SY_number(SY_ARCH_DARWIN_ARM64, "pwrite64") == -1;
+  #assert SY_number(SY_ARCH_DARWIN_ARM64, "pread") == 153 && SY_number(SY_ARCH_LINUX_X86_64, "pread") == -1;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "open") == 2 && SY_number(SY_ARCH_LINUX_AARCH64, "open") == -1 && SY_number(SY_ARCH_DARWIN_ARM64, "open") == 5;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "openat") == 257 && SY_number(SY_ARCH_LINUX_AARCH64, "openat") == 56 && SY_number(SY_ARCH_DARWIN_ARM64, "openat") == 463;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "openat2") == 437 && SY_number(SY_ARCH_LINUX_AARCH64, "openat2") == 437 && SY_number(SY_ARCH_DARWIN_ARM64, "openat2") == -1;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "statx") == 332 && SY_number(SY_ARCH_LINUX_AARCH64, "statx") == 291 && SY_number(SY_ARCH_DARWIN_ARM64, "statx") == -1;
+
+  // Multiplexing, pidfd, Landlock & Darwin kqueue/sysctl
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "epoll_wait") == 232 && SY_number(SY_ARCH_LINUX_AARCH64, "epoll_wait") == -1 && SY_number(SY_ARCH_DARWIN_ARM64, "epoll_wait") == -1;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "epoll_pwait") == 281 && SY_number(SY_ARCH_LINUX_AARCH64, "epoll_pwait") == 22;
+  #assert SY_number(SY_ARCH_DARWIN_ARM64, "kqueue") == 362 && SY_number(SY_ARCH_LINUX_X86_64, "kqueue") == -1;
+  #assert SY_number(SY_ARCH_DARWIN_ARM64, "kevent_qos") == 374 && SY_number(SY_ARCH_LINUX_AARCH64, "kevent_qos") == -1;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "pidfd_open") == 434 && SY_number(SY_ARCH_LINUX_AARCH64, "pidfd_open") == 434 && SY_number(SY_ARCH_DARWIN_ARM64, "pidfd_open") == -1;
+  #assert SY_number(SY_ARCH_DARWIN_ARM64, "sysctl") == 202 && SY_number(SY_ARCH_DARWIN_ARM64, "proc_info") == 336;
+
+  // Sandbox, memory_exec, network & process syscalls
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "mmap") == 9 && SY_number(SY_ARCH_LINUX_AARCH64, "mmap") == 222 && SY_number(SY_ARCH_DARWIN_ARM64, "mmap") == 197;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "mprotect") == 10 && SY_number(SY_ARCH_LINUX_AARCH64, "mprotect") == 226 && SY_number(SY_ARCH_DARWIN_ARM64, "mprotect") == 74;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "brk") == 12 && SY_number(SY_ARCH_LINUX_AARCH64, "brk") == 214 && SY_number(SY_ARCH_DARWIN_ARM64, "brk") == -1;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "futex") == 202 && SY_number(SY_ARCH_LINUX_AARCH64, "futex") == 98 && SY_number(SY_ARCH_DARWIN_ARM64, "futex") == -1;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "getrandom") == 318 && SY_number(SY_ARCH_LINUX_AARCH64, "getrandom") == 278 && SY_number(SY_ARCH_DARWIN_ARM64, "getentropy") == 500;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "rseq") == 334 && SY_number(SY_ARCH_LINUX_AARCH64, "rseq") == 293;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "prctl") == 157 && SY_number(SY_ARCH_LINUX_AARCH64, "prctl") == 167;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "seccomp") == 317 && SY_number(SY_ARCH_LINUX_AARCH64, "seccomp") == 277;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "landlock_create_ruleset") == 444 && SY_number(SY_ARCH_LINUX_AARCH64, "landlock_create_ruleset") == 444;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "landlock_add_rule") == 445 && SY_number(SY_ARCH_LINUX_AARCH64, "landlock_add_rule") == 445;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "landlock_restrict_self") == 446 && SY_number(SY_ARCH_LINUX_AARCH64, "landlock_restrict_self") == 446;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "socket") == 41 && SY_number(SY_ARCH_LINUX_AARCH64, "socket") == 198 && SY_number(SY_ARCH_DARWIN_ARM64, "socket") == 97;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "connect") == 42 && SY_number(SY_ARCH_LINUX_AARCH64, "connect") == 203 && SY_number(SY_ARCH_DARWIN_ARM64, "connect") == 98;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "clone3") == 435 && SY_number(SY_ARCH_LINUX_AARCH64, "clone3") == 435;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "execve") == 59 && SY_number(SY_ARCH_LINUX_AARCH64, "execve") == 221 && SY_number(SY_ARCH_DARWIN_ARM64, "execve") == 59;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "ptrace") == 101 && SY_number(SY_ARCH_LINUX_AARCH64, "ptrace") == 117 && SY_number(SY_ARCH_DARWIN_ARM64, "ptrace") == 26;
+  #assert SY_number(SY_ARCH_LINUX_X86_64, "exit_group") == 231 && SY_number(SY_ARCH_LINUX_AARCH64, "exit_group") == 94 && SY_number(SY_ARCH_DARWIN_ARM64, "exit") == 1;
+
+  // Category separation for Seatbelt synthesis and openat O_WRONLY / PROT_EXEC policy checks
+  #assert SY_category("openat") == SY_CAT_FS_OPEN && (SY_category("openat") & SY_CAT_FS_WRITE) == 0;
+  #assert SY_category("read") == SY_CAT_FS_READ && SY_category("write") == SY_CAT_FS_WRITE;
+  #assert SY_category("socket") == SY_CAT_NET && SY_category("seccomp") == SY_CAT_SANDBOX;
+  #assert SY_category("mmap") == (SY_CAT_RUNTIME | SY_CAT_MEMORY_EXEC);
+  #assert SY_category("mprotect") == (SY_CAT_RUNTIME | SY_CAT_MEMORY_EXEC);
+  #assert SY_category("execve") == (SY_CAT_PROCESS | SY_CAT_MEMORY_EXEC);
+  #assert SY_category("ptrace") == (SY_CAT_PROCESS | SY_CAT_MEMORY_EXEC);
+  #assert SY_category("pidfd_open") == SY_CAT_PROCESS && SY_category("epoll_wait") == SY_CAT_RUNTIME && SY_category("kqueue") == SY_CAT_RUNTIME;
+
+  // Baseline runtime never whitelists ambient path open, network, process exec, ptrace, or PROT_EXEC syscalls
+  blocked := [12] string.["open", "openat", "openat2", "mkdirat", "unlinkat", "socket", "connect", "execve", "execveat", "clone", "ptrace", "mmap"];
+  for b: blocked {
+    #assert !SY_is_baseline_runtime(SY_ARCH_LINUX_X86_64, b);
+    #assert !SY_is_baseline_runtime(SY_ARCH_LINUX_AARCH64, b);
+    #assert !SY_is_baseline_runtime(SY_ARCH_DARWIN_ARM64, b);
+  }
+  #assert SY_is_baseline_runtime(SY_ARCH_LINUX_X86_64, "exit_group") && SY_is_baseline_runtime(SY_ARCH_LINUX_AARCH64, "futex") && SY_is_baseline_runtime(SY_ARCH_LINUX_X86_64, "rt_sigreturn") && SY_is_baseline_runtime(SY_ARCH_LINUX_X86_64, "brk");
+  #assert !SY_is_baseline_runtime(SY_ARCH_DARWIN_ARM64, "exit_group") && !SY_is_baseline_runtime(SY_ARCH_DARWIN_ARM64, "futex") && SY_is_baseline_runtime(SY_ARCH_DARWIN_ARM64, "exit") && SY_is_baseline_runtime(SY_ARCH_DARWIN_ARM64, "ulock_wait");
+}
