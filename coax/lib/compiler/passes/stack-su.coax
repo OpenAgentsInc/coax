@@ -1,0 +1,2228 @@
+// #authority #stack_bound admission, -fstack-usage (.su) parser, call-DAG builder,
+// E0949 verifier, and coax.stack.v1 (`coax deps --stack`) renderer (R25, #34).
+#load "../ast-graph.coax";
+#load "../stack-bound.coax";
+#load "concurrency-pass.coax";
+#load "effects-facts.coax";
+#load "effects-render.coax";
+#authority;
+
+SSU_OK            :: 0;
+SSU_OVERFLOW      :: 1;
+SSU_NOT_FOUND     :: 2;
+SSU_BOUNDS_FAILED :: 3;
+SSU_INVALID       :: 4;
+SSU_MAX_I64       :: cast(s64)9223372036854775807;
+
+SSU_AdmitResult :: struct {
+  ok: bool;
+  overflow: bool;
+  diag_count: int;
+}
+
+SSU_Frame :: struct {
+  id: int;
+  itr: CNP_Iter;
+}
+
+SSU_SuRecord :: struct {
+  sym: string;
+  main_bytes: s64;
+  clone_bytes: s64;
+  part_bytes: s64;
+  is_dynamic: bool;
+  qualifier: string;
+}
+
+SSU_SuParseResult :: struct {
+  ok: bool;
+  overflow: bool;
+  count: int;
+  err_msg: string;
+}
+
+SSU_PlanResult :: struct {
+  status: int;
+  effective_library: bool;
+  all_count: int;
+  report_count: int;
+  bound_count: int;
+  keep_count: int;
+}
+
+SSU_ProcCInfo :: struct {
+  proc_id: int;
+  c_symbol: string;
+  wrapper_c_symbol: string;
+  helper_off: int;
+  helper_len: int;
+}
+
+SSU_HelperEdge :: struct {
+  caller: string;
+  callee: string;
+}
+
+SSU_GraphNode :: struct {
+  proc_id: int;
+  proc_name: string;
+  instance_key: string;
+  c_symbol: string;
+  file: string;
+  line: int;
+  col: int;
+  self_bytes: s64;
+  wrapper_bytes: s64;
+  native_bound: s64;
+  is_foreign: bool;
+  has_bound: bool;
+  is_runtime_helper: bool;
+  in_su: bool;
+  is_dynamic: bool;
+  dyn_qualifier: string;
+}
+
+SSU_WitnessStep :: struct {
+  proc: string;
+  c_symbol: string;
+  is_foreign: bool;
+  file: string;
+  line: int;
+  self_bytes: s64;
+  cumulative_bytes: s64;
+}
+
+SSU_RunResult :: struct {
+  status: int;
+  diag_count: int;
+  json_len: int;
+}
+
+SSU_sb_err_loc :: (p: AG_Node) -> AG_Loc #pure {
+  return ifx p.stack_bound_loc.line > 0 then p.stack_bound_loc else p.loc;
+}
+
+SSU_stack_admit :: (
+  nodes: [] const AG_Node,
+  gens: [] const CNP_GenRegion,
+  generic_procs: [] const int,
+  file_procs: [] const int,
+  quantity_device: bool,
+  diags: []CNP_Diag,
+  msg_buf: []u8
+) -> SSU_AdmitResult #export_c #effects(reads, writes, traps) {
+  if !quantity_device {
+    return SSU_AdmitResult.{ok = true};
+  }
+  dst: [1]CNP_DiagState;
+  msg := "#stack_bound is only supported on host C11 targets, not device shaders or GPU kernels";
+  fix := "remove #stack_bound on device procedures or verify stack bounds on host C11 builds";
+  for gid: generic_procs {
+    if CNP_valid_id(gid, nodes.count) && AG_has_flag(nodes[gid].flags, AG_F_HAS_STACK_BOUND) {
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put_str(msg_buf, m0, msg);
+      CNP_push_diag(diags, msg_buf, dst[..], CNP_diag_loc(gens, SSU_sb_err_loc(nodes[gid])), "E0949", m0, m1, fix);
+    }
+  }
+  for pid: file_procs {
+    if CNP_valid_id(pid, nodes.count) && nodes[pid].origin == 0 && AG_has_flag(nodes[pid].flags, AG_F_HAS_STACK_BOUND) {
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put_str(msg_buf, m0, msg);
+      CNP_push_diag(diags, msg_buf, dst[..], CNP_diag_loc(gens, SSU_sb_err_loc(nodes[pid])), "E0949", m0, m1, fix);
+    }
+  }
+  return SSU_AdmitResult.{
+    ok = dst[0].count == 0 && !dst[0].overflow,
+    overflow = dst[0].overflow,
+    diag_count = dst[0].count
+  };
+}
+
+SSU_first_trimmed_line :: (src: string) -> string #export_c #effects(reads, traps) {
+  start := -1;
+  stop := src.count;
+  for i: 0..<src.count {
+    c := src[i];
+    if c == 10 || c == 13 {
+      if start >= 0 {
+        stop = i;
+        break;
+      }
+    } else if start < 0 {
+      start = i;
+    }
+  }
+  if start < 0 { return ""; }
+  while stop > start && (src[stop - 1] == 32 || src[stop - 1] == 9) {
+    stop -= 1;
+  }
+  return src[start ..< stop];
+}
+
+SSU_su_total_bytes :: (r: SSU_SuRecord) -> s64 #export_c #effects(traps) {
+  mx := ifx r.main_bytes >= r.clone_bytes then r.main_bytes else r.clone_bytes; // mutant: equivalent (equal values yield identical mx)
+  return mx + r.part_bytes;
+}
+
+SSU_has_substr :: (s: string, pat: string) -> bool #effects(reads, traps) {
+  if pat.count > s.count { return false; }
+  lim := s.count - pat.count + 1;
+  for i: 0..<lim {
+    if s[i ..< i + pat.count] == pat { return true; }
+  }
+  return false;
+}
+
+SSU_su_err :: (err_buf: []u8, prefix: string, line: string) -> SSU_SuParseResult #effects(reads, writes, traps) {
+  cur := CNP_put3(err_buf, 0, prefix, line, "'");
+  if cur < 0 { // mutant: equivalent (prefix has length >= 30 so valid cur >= 31; overflow is -1)
+    return SSU_SuParseResult.{overflow = true};
+  }
+  return SSU_SuParseResult.{err_msg = cast(string)(err_buf[0..<cur])};
+}
+
+SSU_parse_su_text :: (
+  text: string,
+  out_recs: []SSU_SuRecord,
+  err_buf: []u8
+) -> SSU_SuParseResult #export_c #effects(reads, writes, traps) {
+  pos := 0;
+  n := text.count;
+  cnt := 0;
+  while pos < n { // mutant: equivalent (at pos == n empty slice continues with pos = n + 1)
+    l0 := pos;
+    nl := pos;
+    while nl < n && text[nl] != 10 { nl += 1; }
+    pos = nl + 1;
+    l1 := nl;
+    while l1 > l0 && EFR_is_horiz_ws(text[l1 - 1]) { l1 -= 1; }
+    if l1 == l0 { continue; }
+    line := text[l0 ..< l1];
+
+    t1 := -1;
+    t2 := -1;
+    t3 := line.count;
+    for i: 0..<line.count {
+      if line[i] == 9 {
+        if t1 < 0 {
+          t1 = i;
+        } else if t2 < 0 { // mutant: equivalent (second tab index t2 is either -1 or > t1 >= 0, never 0)
+          t2 = i;
+        } else {
+          t3 = i;
+          break;
+        }
+      }
+    }
+    if t1 < 0 || t2 < 0 { // mutant: equivalent (t2 is either -1 or >= 1, never 0)
+      return SSU_su_err(err_buf, "malformed -fstack-usage record: '", line);
+    }
+    f0 := line[0 ..< t1];
+    f1 := line[t1 + 1 ..< t2];
+    f2 := line[t2 + 1 ..< t3];
+    colon := -1;
+    for i: 0..<f0.count {
+      if f0[i] == 58 { colon = i; }
+    }
+    raw_sym := f0[colon + 1 ..< f0.count];
+    if raw_sym.count == 0 || f1.count == 0 || f2.count == 0 {
+      return SSU_su_err(err_buf, "empty field in -fstack-usage record: '", line);
+    }
+    bytes: s64 = 0;
+    for i: 0..<f1.count {
+      ch := f1[i];
+      if ch < 48 || ch > 57 {
+        return SSU_su_err(err_buf, "non-integer frame size in -fstack-usage record: '", line);
+      }
+      d := cast(s64)(ch - 48);
+      if bytes > (SSU_MAX_I64 - d) / 10 {
+        return SSU_su_err(err_buf, "frame size overflow in -fstack-usage record: '", line);
+      }
+      bytes = bytes * 10 + d;
+    }
+
+    dot := -1;
+    for i: 0..<raw_sym.count {
+      if raw_sym[i] == 46 {
+        dot = i;
+        break;
+      }
+    }
+    base_sym := ifx dot < 0 then raw_sym else raw_sym[0 ..< dot];
+    suffix := ifx dot < 0 then "" else raw_sym[dot ..< raw_sym.count];
+    ridx := -1;
+    for k: 0..<cnt {
+      if out_recs[k].sym == base_sym {
+        ridx = k;
+        break;
+      }
+    }
+    if ridx < 0 {
+      if cnt >= out_recs.count {
+        return SSU_SuParseResult.{overflow = true};
+      }
+      out_recs[cnt] = SSU_SuRecord.{sym = base_sym};
+      ridx = cnt;
+      cnt += 1;
+    }
+    if dot < 0 {
+      if bytes > out_recs[ridx].main_bytes { out_recs[ridx].main_bytes = bytes; } // mutant: equivalent (equal assignment is a no-op)
+    } else if SSU_has_substr(suffix, ".part.") || SSU_has_substr(suffix, ".cold") {
+      if bytes > out_recs[ridx].part_bytes { out_recs[ridx].part_bytes = bytes; } // mutant: equivalent (equal assignment is a no-op)
+    } else {
+      if bytes > out_recs[ridx].clone_bytes { out_recs[ridx].clone_bytes = bytes; } // mutant: equivalent (equal assignment is a no-op)
+    }
+    if f2 != "static" {
+      out_recs[ridx].is_dynamic = true;
+      if out_recs[ridx].qualifier.count == 0 { out_recs[ridx].qualifier = f2; }
+    } else if out_recs[ridx].qualifier.count == 0 {
+      out_recs[ridx].qualifier = "static";
+    }
+  }
+  return SSU_SuParseResult.{ok = true, count = cnt};
+}
+
+SSU_su_lookup :: (recs: [] const SSU_SuRecord, sym: string) -> int #effects(reads, traps) {
+  if sym.count == 0 { return -1; }
+  for i: 0..<recs.count {
+    if recs[i].sym == sym { return i; }
+  }
+  return -1;
+}
+
+SSU_stmt_has_pf_sb :: (nodes: [] const AG_Node, root_sid: int, stk: []SSU_Frame) -> int #effects(reads, writes, traps) {
+  if !CNP_valid_id(root_sid, nodes.count) { return 0; }
+  if stk.count < 1 { return -1; }
+  stk[0] = SSU_Frame.{id = root_sid};
+  sp := 1;
+  while sp > 0 {
+    top := sp - 1;
+    s := nodes[stk[top].id];
+    if stk[top].itr.phase == 0 && s.kind == AG_TAG_STMT_PARALLEL_FOR && AG_has_flag(s.flags, AG_F_HAS_STACK_BOUND) {
+      return 1;
+    }
+    itr_tmp: [1]CNP_Iter;
+    itr_tmp[0] = stk[top].itr;
+    cid := CNP_step_stmt_sub(nodes, s, itr_tmp[..]);
+    stk[top].itr = itr_tmp[0];
+    if cid == 0 {
+      sp -= 1;
+    } else {
+      if sp >= stk.count { return -1; }
+      stk[sp] = SSU_Frame.{id = cid};
+      sp += 1;
+    }
+  }
+  return 0;
+}
+
+SSU_proc_unit_or_path :: (
+  units: [] const AG_Unit,
+  gens: [] const CNP_GenRegion,
+  fallback_path: string,
+  loc: AG_Loc
+) -> string #effects(reads, traps) {
+  uidx := CNP_unit_index(units, gens, loc);
+  return ifx CNP_valid_idx(uidx, units.count) then units[uidx].canonical else fallback_path;
+}
+
+SSU_all_proc_less :: (
+  nodes: [] const AG_Node,
+  all_procs: [] const int,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  fallback_path: string,
+  a: int,
+  b: int
+) -> bool #effects(reads, traps) {
+  pa := nodes[all_procs[a]];
+  pb := nodes[all_procs[b]];
+  if pa.name != pb.name { return EFR_str_less(pa.name, pb.name); }
+  if pa.key != pb.key { return EFR_str_less(pa.key, pb.key); }
+  ua := SSU_proc_unit_or_path(units, gens, fallback_path, pa.loc);
+  ub := SSU_proc_unit_or_path(units, gens, fallback_path, pb.loc);
+  if ua != ub { return EFR_str_less(ua, ub); }
+  la := CNP_source_line(units, first_lines, gens, pa.loc);
+  lb := CNP_source_line(units, first_lines, gens, pb.loc);
+  if la != lb { return la < lb; } // mutant: equivalent (guarded by != so < and <= agree)
+  ca := CNP_diag_loc(gens, pa.loc).column;
+  cb := CNP_diag_loc(gens, pb.loc).column;
+  if ca != cb { return ca < cb; } // mutant: equivalent (guarded by != so < and <= agree)
+  return a < b;
+}
+
+SSU_sort_all_indices :: (
+  nodes: [] const AG_Node,
+  all_procs: [] const int,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  fallback_path: string,
+  arr: []int
+) #effects(reads, writes, traps) {
+  for i: 1..<arr.count {
+    v := arr[i];
+    j := i;
+    while j > 0 && SSU_all_proc_less(nodes, all_procs, units, first_lines, gens, fallback_path, v, arr[j - 1]) {
+      arr[j] = arr[j - 1];
+      j -= 1;
+    }
+    arr[j] = v;
+  }
+}
+
+SSU_add_unique_int :: (arr: []int, cnt: int, val: int) -> int #effects(reads, writes, traps) {
+  for i: 0..<cnt {
+    if arr[i] == val { return cnt; }
+  }
+  if cnt >= arr.count { return -1; }
+  arr[cnt] = val;
+  return cnt + 1;
+}
+
+SSU_plan_roots :: (
+  nodes: [] const AG_Node,
+  ef_procs: [] const EFF_ProcEntry,
+  file_procs: [] const int,
+  is_check_node: [] const bool,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  fallback_path: string,
+  in_library: bool,
+  has_parallel_for: bool,
+  enforce_bounds: bool,
+  selected: string,
+  stk: []SSU_Frame,
+  out_all_procs: []int,
+  out_report_roots: []int,
+  out_bound_roots: []int,
+  out_keep_pids: []int
+) -> SSU_PlanResult #export_c #effects(reads, writes, traps) {
+  if is_check_node.count < nodes.count {
+    return SSU_PlanResult.{status = SSU_OVERFLOW};
+  }
+  has_main := false;
+  for pid: file_procs {
+    if CNP_valid_id(pid, nodes.count) {
+      p := nodes[pid];
+      if !AG_has_flag(p.flags, AG_F_FLAG2) && !AG_has_flag(p.flags, AG_F_CHECK_UNIT) && !is_check_node[pid] && p.name == "main" {
+        has_main = true;
+        break;
+      }
+    }
+  }
+  eff_lib := in_library || !has_main;
+
+  all_cnt := 0;
+  for pe: ef_procs {
+    if pe.is_tx || !CNP_valid_id(pe.proc_id, nodes.count) { continue; }
+    p := nodes[pe.proc_id];
+    if AG_has_flag(p.flags, AG_F_CHECK_UNIT) || is_check_node[pe.proc_id] { continue; }
+    all_cnt = SSU_add_unique_int(out_all_procs, all_cnt, pe.proc_id);
+    if all_cnt < 0 { return SSU_PlanResult.{status = SSU_OVERFLOW}; } // mutant: equivalent (SSU_add_unique_int returns -1 or >= 1, never 0)
+  }
+
+  if out_report_roots.count < all_cnt || out_bound_roots.count < all_cnt || out_keep_pids.count < all_cnt {
+    return SSU_PlanResult.{status = SSU_OVERFLOW};
+  }
+
+  rep_cnt := 0;
+  if selected.count > 0 {
+    for i: 0..<all_cnt {
+      if nodes[out_all_procs[i]].name == selected {
+        out_report_roots[rep_cnt] = i;
+        rep_cnt += 1;
+      }
+    }
+    if rep_cnt == 0 { return SSU_PlanResult.{status = SSU_NOT_FOUND}; }
+  } else {
+    for tier: 0..<4 { // mutant: equivalent (tier 3 admits every non-foreign proc so tier >= 4 breaks or sees 0 non-foreign procs)
+      if rep_cnt > 0 { break; }
+      for i: 0..<all_cnt {
+        p := nodes[out_all_procs[i]];
+        if AG_has_flag(p.flags, AG_F_FLAG2) { continue; }
+        is_pub := AG_has_flag(p.flags, AG_F_FLAG) || p.name2.count > 0;
+        is_rs := AG_has_flag(p.flags, AG_F_ROOT_SOURCE);
+        has_sb := AG_has_flag(p.flags, AG_F_HAS_STACK_BOUND);
+        keep := ifx tier == 0 then (!eff_lib && p.name == "main") || (is_rs && is_pub) || has_sb else
+                (ifx tier == 1 then is_rs else (ifx tier == 2 then is_pub else true));
+        if keep {
+          out_report_roots[rep_cnt] = i;
+          rep_cnt += 1;
+        }
+      }
+    }
+  }
+  SSU_sort_all_indices(nodes, out_all_procs[0..<all_cnt], units, first_lines, gens, fallback_path, out_report_roots[0..<rep_cnt]);
+
+  bnd_cnt := 0;
+  if enforce_bounds {
+    for i: 0..<all_cnt {
+      p := nodes[out_all_procs[i]];
+      if !AG_has_flag(p.flags, AG_F_FLAG2) && AG_has_flag(p.flags, AG_F_HAS_STACK_BOUND) {
+        out_bound_roots[bnd_cnt] = i;
+        bnd_cnt += 1;
+      }
+    }
+    SSU_sort_all_indices(nodes, out_all_procs[0..<all_cnt], units, first_lines, gens, fallback_path, out_bound_roots[0..<bnd_cnt]);
+  }
+
+  keep_cnt := 0;
+  for r: out_report_roots[0..<rep_cnt] {
+    keep_cnt = SSU_add_unique_int(out_keep_pids, keep_cnt, out_all_procs[r]); // out_keep_pids.count >= all_cnt guarantees fit
+  }
+  for r: out_bound_roots[0..<bnd_cnt] {
+    keep_cnt = SSU_add_unique_int(out_keep_pids, keep_cnt, out_all_procs[r]);
+  }
+  if enforce_bounds && has_parallel_for {
+    for i: 0..<all_cnt {
+      pid := out_all_procs[i];
+      p := nodes[pid];
+      if !AG_has_flag(p.flags, AG_F_FLAG2) {
+        pf_rc := SSU_stmt_has_pf_sb(nodes, p.b, stk);
+        if pf_rc < 0 { return SSU_PlanResult.{status = SSU_OVERFLOW}; }
+        if pf_rc > 0 {
+          keep_cnt = SSU_add_unique_int(out_keep_pids, keep_cnt, pid);
+        }
+      }
+    }
+  }
+
+  return SSU_PlanResult.{
+    effective_library = eff_lib,
+    all_count = all_cnt,
+    report_count = rep_cnt,
+    bound_count = bnd_cnt,
+    keep_count = keep_cnt
+  };
+}
+
+SSU_node_less :: (gnodes: [] const SSU_GraphNode, a: int, b: int) -> bool #effects(reads, traps) {
+  ga := gnodes[a];
+  gb := gnodes[b];
+  if ga.is_runtime_helper != gb.is_runtime_helper { return !ga.is_runtime_helper; }
+  if ga.proc_name != gb.proc_name { return EFR_str_less(ga.proc_name, gb.proc_name); }
+  if ga.instance_key != gb.instance_key { return EFR_str_less(ga.instance_key, gb.instance_key); }
+  if ga.file != gb.file { return EFR_str_less(ga.file, gb.file); }
+  if ga.line != gb.line { return ga.line < gb.line; } // mutant: equivalent (guarded by != so < and <= agree)
+  if ga.col != gb.col { return ga.col < gb.col; }     // mutant: equivalent (guarded by != so < and <= agree)
+  return a < b;
+}
+
+SSU_shortest_self_cycle :: (
+  n: int,
+  edges: [] const SB_Edge,
+  start: int,
+  parent: []int,
+  queue: []int,
+  out_cyc: []int
+) -> int #effects(reads, writes, traps) {
+  if parent.count < n || queue.count < n || out_cyc.count < n + 1 { return -1; }
+  for i: 0..<n { parent[i] = -2; }
+  tail := 0;
+  for e: edges {
+    if e.from == start {
+      nxt := e.to;
+      if nxt == start {
+        out_cyc[0] = start;
+        out_cyc[1] = start;
+        return 2;
+      }
+      if parent[nxt] == -2 {
+        parent[nxt] = start;
+        queue[tail] = nxt;
+        tail += 1;
+      }
+    }
+  }
+  head := 0;
+  while head < tail {
+    cur := queue[head];
+    head += 1;
+    for e: edges {
+      if e.from == cur {
+        nxt := e.to;
+        if nxt == start {
+          clen := 1;
+          out_cyc[0] = start;
+          at := cur;
+          while at != start {
+            out_cyc[clen] = at;
+            clen += 1;
+            at = parent[at];
+          }
+          out_cyc[clen] = start;
+          clen += 1;
+          half := clen / 2;
+          for k: 1..<half {
+            sw := out_cyc[k];
+            out_cyc[k] = out_cyc[clen - 1 - k];
+            out_cyc[clen - 1 - k] = sw;
+          }
+          return clen;
+        }
+        if parent[nxt] == -2 {
+          parent[nxt] = cur;
+          queue[tail] = nxt;
+          tail += 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+SSU_path_from_root :: (bfs_parent: [] const int, target: int, rev_tmp: []int, out_path: []int) -> int #effects(reads, writes, traps) {
+  plen := 0;
+  at := target;
+  while at != -1 {
+    if plen >= rev_tmp.count { return -1; }
+    rev_tmp[plen] = at;
+    plen += 1;
+    at = bfs_parent[at];
+  }
+  if plen > out_path.count { return -1; }
+  for k: 0..<plen {
+    out_path[k] = rev_tmp[plen - 1 - k];
+  }
+  return plen;
+}
+
+SSU_best_cycle_chain :: (
+  gnodes: [] const SSU_GraphNode,
+  edges: [] const SB_Edge,
+  bfs_queue: [] const int,
+  bfs_parent: [] const int,
+  cyc_par: []int,
+  cyc_q: []int,
+  cyc_tmp: []int,
+  out_chain: []int
+) -> int #effects(reads, writes, traps) {
+  n := gnodes.count;
+  if bfs_queue.count < n || bfs_parent.count < n || cyc_par.count < n || cyc_q.count < n ||
+     cyc_tmp.count < n + 1 || out_chain.count < 2 * n + 1 {
+    return -1;
+  }
+  reached := 0;
+  for i: 0..<n {
+    if bfs_parent[i] != -2 { reached += 1; }
+  }
+  best_total := -1;
+  best_cyc_edges := 0; // mutant: equivalent (overwritten on first better == true before any read)
+  best_anchor := 0;    // mutant: equivalent (overwritten on first better == true before any read)
+  best_len := 0;
+
+  for bi: 0..<reached {
+    u := bfs_queue[bi];
+    clen := SSU_shortest_self_cycle(n, edges, u, cyc_par, cyc_q, cyc_tmp);
+    if clen <= 0 { continue; } // mutant: equivalent (header check guarantees cyc scratch fits so clen >= 0)
+    dist_u := 0; // mutant: equivalent (uniform offset across all u preserves relative total_edges order)
+    at := u;
+    while bfs_parent[at] != -1 {
+      dist_u += 1;
+      at = bfs_parent[at];
+    }
+    total_edges := dist_u + clen;
+    better := ifx best_total < 0 then true else // mutant: equivalent (initial best_total is -1 and every cycle has total_edges >= 2)
+              (ifx total_edges != best_total then total_edges < best_total else // mutant: equivalent (guarded by != so < and <= agree)
+              (ifx clen != best_cyc_edges then clen < best_cyc_edges else SSU_node_less(gnodes, u, best_anchor))); // mutant: equivalent (guarded by != so < and <= agree)
+    if better {
+      plen := SSU_path_from_root(bfs_parent, u, cyc_q, out_chain);
+      if plen < 0 || plen + clen - 1 > out_chain.count { return -1; } // mutant: equivalent (plen <= n and clen <= n+1 so plen+clen-1 <= 2*n < out_chain.count)
+      for k: 1..<clen {
+        out_chain[plen + k - 1] = cyc_tmp[k];
+      }
+      best_len = plen + clen - 1;
+      best_total = total_edges;
+      best_cyc_edges = clen;
+      best_anchor = u;
+    }
+  }
+  return best_len;
+}
+
+SSU_build_witness_steps :: (
+  gnodes: [] const SSU_GraphNode,
+  raw_path: [] const int,
+  bounded_mode: bool,
+  out_steps: []SSU_WitnessStep
+) -> int #effects(reads, writes, traps) {
+  cnt := 0;
+  cum: s64 = 0;
+  for k: 0..<raw_path.count {
+    gn := gnodes[raw_path[k]];
+    if gn.is_runtime_helper && !gn.in_su && gn.self_bytes == 0 && !gn.is_dynamic {
+      continue;
+    }
+    if cnt >= out_steps.count { return -1; }
+    step_self := ifx bounded_mode && gn.is_foreign && k + 1 < raw_path.count then gn.wrapper_bytes else gn.self_bytes;
+    cum += step_self;
+    out_steps[cnt] = SSU_WitnessStep.{
+      proc = gn.proc_name,
+      c_symbol = gn.c_symbol,
+      is_foreign = gn.is_foreign,
+      file = gn.file,
+      line = gn.line,
+      self_bytes = step_self,
+      cumulative_bytes = cum
+    };
+    cnt += 1;
+  }
+  return cnt;
+}
+
+SSU_put_chain_bytes :: (buf: []u8, pos: int, steps: [] const SSU_WitnessStep) -> int #effects(reads, writes, traps) {
+  cur := pos;
+  for i: 0..<steps.count {
+    if i > 0 { cur = CNP_put_str(buf, cur, " -> "); }
+    cur = CNP_put_str(buf, cur, steps[i].proc);
+    cur = CNP_put_str(buf, cur, " (");
+    cur = CNP_put_s64(buf, cur, steps[i].self_bytes);
+    cur = CNP_put_str(buf, cur, " B)");
+  }
+  return cur;
+}
+
+SSU_put_chain_names :: (buf: []u8, pos: int, steps: [] const SSU_WitnessStep) -> int #effects(reads, writes, traps) {
+  cur := pos;
+  for i: 0..<steps.count {
+    if i > 0 { cur = CNP_put_str(buf, cur, " -> "); }
+    cur = CNP_put_str(buf, cur, steps[i].proc);
+  }
+  return cur;
+}
+
+SSU_edge_less :: (gnodes: [] const SSU_GraphNode, a: SB_Edge, b: SB_Edge) -> bool #effects(reads, traps) {
+  if a.from != b.from { return a.from < b.from; } // mutant: equivalent (guarded by != so < and <= agree)
+  if a.to == b.to { return false; }
+  return SSU_node_less(gnodes, a.to, b.to);
+}
+
+SSU_sort_dedup_edges :: (gnodes: [] const SSU_GraphNode, edges: []SB_Edge, count: int) -> int #effects(reads, writes, traps) {
+  for i: 1..<count {
+    v := edges[i];
+    j := i;
+    while j > 0 && SSU_edge_less(gnodes, v, edges[j - 1]) {
+      edges[j] = edges[j - 1];
+      j -= 1;
+    }
+    edges[j] = v;
+  }
+  if count <= 0 { return 0; }
+  out := 1;
+  for i: 1..<count {
+    if edges[i].from != edges[out - 1].from || edges[i].to != edges[out - 1].to {
+      edges[out] = edges[i];
+      out += 1;
+    }
+  }
+  return out;
+}
+
+SSU_find_proc_idx :: (all_procs: [] const int, pid: int) -> int #effects(reads, traps) {
+  for i: 0..<all_procs.count {
+    if all_procs[i] == pid { return i; }
+  }
+  return -1;
+}
+
+SSU_ensure_helper :: (
+  gnodes: []SSU_GraphNode,
+  n_procs: int,
+  cur_total: int,
+  sym: string,
+  entry_canon: string,
+  su_recs: [] const SSU_SuRecord
+) -> int #effects(reads, writes, traps) {
+  for i: n_procs..<cur_total {
+    if gnodes[i].c_symbol == sym { return i; }
+  }
+  if cur_total >= gnodes.count { return -1; }
+  sidx := SSU_su_lookup(su_recs, sym);
+  in_su := sidx >= 0;
+  sb := ifx in_su then SSU_su_total_bytes(su_recs[sidx]) else 0;
+  is_dyn := in_su && su_recs[sidx].is_dynamic;
+  qual := ifx is_dyn then su_recs[sidx].qualifier else "";
+  gnodes[cur_total] = SSU_GraphNode.{
+    proc_name = sym,
+    c_symbol = sym,
+    file = entry_canon,
+    self_bytes = sb,
+    is_runtime_helper = true,
+    in_su = in_su,
+    is_dynamic = is_dyn,
+    dyn_qualifier = qual
+  };
+  return cur_total;
+}
+
+SSU_RootEval :: struct {
+  status: int;
+  step_count: int;
+  max_total: s64;
+  within_bound: bool;
+  has_within_bound: bool;
+  target_node: int;
+}
+
+SSU_status_name :: (st: int) -> string #pure {
+  if st == SB_BOUNDED { return "bounded"; }
+  if st == SB_RECURSIVE { return "recursive"; }
+  if st == SB_DYNAMIC_FRAME { return "dynamic_frame"; }
+  return "foreign_unbounded";
+}
+
+SSU_eval_root_steps :: (
+  gnodes: [] const SSU_GraphNode,
+  sb_nodes: [] const SB_Node,
+  edges: [] const SB_Edge,
+  root: int,
+  sb_parent: []int,
+  sb_queue: []int,
+  sb_indeg: []int,
+  sb_bytes: []s64,
+  sb_next: []int,
+  cyc_par: []int,
+  cyc_q: []int,
+  cyc_tmp: []int,
+  path_buf: []int,
+  steps_out: []SSU_WitnessStep
+) -> SSU_RootEval #effects(reads, writes, traps) {
+  rn := gnodes[root];
+  v := SB_evaluate_root(sb_nodes, edges, root, rn.native_bound, rn.has_bound, sb_parent, sb_queue, sb_indeg, sb_bytes, sb_next);
+  if v.status == SB_BOUNDED {
+    plen := 0;
+    at := root;
+    while at != -1 {
+      if plen >= path_buf.count { return SSU_RootEval.{status = SB_INVALID_GRAPH}; }
+      path_buf[plen] = at;
+      plen += 1;
+      at = sb_next[at];
+    }
+    scnt := SSU_build_witness_steps(gnodes, path_buf[0..<plen], true, steps_out);
+    if scnt < 0 { return SSU_RootEval.{status = SB_INVALID_GRAPH}; } // mutant: equivalent (root is non-helper so valid scnt >= 1; overflow is -1)
+    return SSU_RootEval.{
+      status = SB_BOUNDED,
+      step_count = scnt,
+      max_total = v.max_total,
+      within_bound = v.within_bound,
+      has_within_bound = rn.has_bound
+    };
+  }
+  has_wb := rn.has_bound && !rn.is_foreign;
+  if v.status == SB_RECURSIVE {
+    plen := SSU_best_cycle_chain(gnodes, edges, sb_queue, sb_parent, cyc_par, cyc_q, cyc_tmp, path_buf);
+    if plen < 0 { return SSU_RootEval.{status = SB_INVALID_GRAPH}; } // mutant: equivalent (cycle chain has length >= 2; overflow is -1)
+    scnt := SSU_build_witness_steps(gnodes, path_buf[0..<plen], false, steps_out);
+    if scnt < 0 { return SSU_RootEval.{status = SB_INVALID_GRAPH}; } // mutant: equivalent (root is non-helper so valid scnt >= 1; overflow is -1)
+    return SSU_RootEval.{status = SB_RECURSIVE, step_count = scnt, has_within_bound = has_wb};
+  }
+  if v.status == SB_DYNAMIC_FRAME || v.status == SB_FOREIGN_UNBOUNDED {
+    plen := SSU_path_from_root(sb_parent, v.witness_node, cyc_q, path_buf);
+    if plen < 0 { return SSU_RootEval.{status = SB_INVALID_GRAPH}; } // mutant: equivalent (root path has length >= 1; overflow is -1)
+    scnt := SSU_build_witness_steps(gnodes, path_buf[0..<plen], false, steps_out);
+    if scnt < 0 { return SSU_RootEval.{status = SB_INVALID_GRAPH}; } // mutant: equivalent (root is non-helper so valid scnt >= 1; overflow is -1)
+    return SSU_RootEval.{status = v.status, step_count = scnt, has_within_bound = has_wb, target_node = v.witness_node};
+  }
+  return SSU_RootEval.{status = SB_INVALID_GRAPH};
+}
+
+SSU_GraphCounts :: struct {
+  ok: bool;
+  node_count: int;
+  edge_count: int;
+}
+
+SSU_build_graph :: (
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  fallback_path: string,
+  all_procs: [] const int,
+  ef_procs: [] const EFF_ProcEntry,
+  ef_edges: [] const EF_Edge,
+  cinfo_procs: [] const SSU_ProcCInfo,
+  cinfo_helpers: [] const string,
+  rt_edges: [] const SSU_HelperEdge,
+  has_c_main_wrapper: bool,
+  main_body_symbol: string,
+  su_recs: [] const SSU_SuRecord,
+  sym_buf: []u8,
+  dfs_stack: []SSU_Frame,
+  gnodes: []SSU_GraphNode,
+  sb_nodes: []SB_Node,
+  edges_buf: []SB_Edge
+) -> SSU_GraphCounts #effects(reads, writes, traps) {
+  n_procs := all_procs.count;
+  if gnodes.count < n_procs || sb_nodes.count < gnodes.count {
+    return SSU_GraphCounts.{};
+  }
+  sym_pos := 0;
+  for i: 0..<n_procs {
+    pid := all_procs[i];
+    p := nodes[pid];
+    dl := CNP_diag_loc(gens, p.loc);
+    ln := CNP_source_line(units, first_lines, gens, p.loc);
+    f_unit := SSU_proc_unit_or_path(units, gens, fallback_path, p.loc);
+    is_for := AG_has_flag(p.flags, AG_F_FLAG2);
+    has_b := AG_has_flag(p.flags, AG_F_HAS_STACK_BOUND);
+    nat_b := ifx has_b then p.stack_bound else 0;
+
+    ci_idx := -1;
+    for k: 0..<cinfo_procs.count {
+      if cinfo_procs[k].proc_id == pid { ci_idx = k; break; }
+    }
+
+    csym := "";
+    self_b: s64;
+    wrap_b: s64;
+    in_su: bool;
+    is_dyn: bool;
+    qual := "";
+
+    if is_for {
+      csym = ifx ci_idx >= 0 then cinfo_procs[ci_idx].c_symbol else p.name;
+      wsym := ifx ci_idx >= 0 then cinfo_procs[ci_idx].wrapper_c_symbol else "";
+      w_si := SSU_su_lookup(su_recs, wsym);
+      wrap_b = ifx w_si >= 0 then SSU_su_total_bytes(su_recs[w_si]) else 0;
+      self_b = wrap_b + nat_b;
+      in_su = true;
+      is_dyn = w_si >= 0 && su_recs[w_si].is_dynamic;
+      qual = ifx is_dyn then su_recs[w_si].qualifier else "";
+    } else if has_c_main_wrapper && p.name == "main" {
+      csym = "main";
+      s1 := SSU_su_lookup(su_recs, "main");
+      s2 := SSU_su_lookup(su_recs, main_body_symbol);
+      b1 := ifx s1 >= 0 then SSU_su_total_bytes(su_recs[s1]) else 0;
+      b2 := ifx s2 >= 0 then SSU_su_total_bytes(su_recs[s2]) else 0;
+      self_b = b1 + b2;
+      in_su = s1 >= 0 || s2 >= 0;
+      d1 := s1 >= 0 && su_recs[s1].is_dynamic;
+      d2 := s2 >= 0 && su_recs[s2].is_dynamic;
+      is_dyn = d1 || d2;
+      qual = ifx d1 then su_recs[s1].qualifier else (ifx d2 then su_recs[s2].qualifier else "");
+    } else {
+      if ci_idx >= 0 {
+        csym = cinfo_procs[ci_idx].c_symbol;
+      } else if AG_has_flag(p.flags, AG_F_FLAG) || p.name2.count > 0 {
+        csym = p.name;
+      } else {
+        s0 := sym_pos;
+        s1 := CNP_put_str(sym_buf, CNP_put_str(sym_buf, s0, "coax_p_"), p.name);
+        if s1 < 0 { return SSU_GraphCounts.{}; } // mutant: equivalent ("coax_p_" has length 7 so valid s1 >= 7; overflow is -1)
+        csym = cast(string)(sym_buf[s0..<s1]);
+        sym_pos = s1;
+      }
+      si := SSU_su_lookup(su_recs, csym);
+      in_su = si >= 0;
+      self_b = ifx in_su then SSU_su_total_bytes(su_recs[si]) else 0;
+      is_dyn = in_su && su_recs[si].is_dynamic;
+      qual = ifx is_dyn then su_recs[si].qualifier else "";
+    }
+
+    gnodes[i] = SSU_GraphNode.{
+      proc_id = pid,
+      proc_name = p.name,
+      instance_key = p.key,
+      c_symbol = csym,
+      file = f_unit,
+      line = ln,
+      col = dl.column,
+      self_bytes = self_b,
+      wrapper_bytes = wrap_b,
+      native_bound = nat_b,
+      is_foreign = is_for,
+      has_bound = has_b,
+      in_su = in_su,
+      is_dynamic = is_dyn,
+      dyn_qualifier = qual
+    };
+  }
+
+  entry_canon := ifx units.count == 0 then fallback_path else units[0].canonical;
+  total_nodes := n_procs;
+  for re: rt_edges {
+    idx1 := SSU_ensure_helper(gnodes, n_procs, total_nodes, re.caller, entry_canon, su_recs);
+    if idx1 < 0 { return SSU_GraphCounts.{}; }
+    if idx1 == total_nodes { total_nodes += 1; }
+    idx2 := SSU_ensure_helper(gnodes, n_procs, total_nodes, re.callee, entry_canon, su_recs);
+    if idx2 < 0 { return SSU_GraphCounts.{}; }
+    if idx2 == total_nodes { total_nodes += 1; }
+  }
+  for ci: cinfo_procs {
+    if ci.helper_off < 0 || ci.helper_len < 0 || ci.helper_off + ci.helper_len > cinfo_helpers.count {
+      return SSU_GraphCounts.{};
+    }
+    for hk: 0..<ci.helper_len {
+      hsym := cinfo_helpers[ci.helper_off + hk];
+      hidx := SSU_ensure_helper(gnodes, n_procs, total_nodes, hsym, entry_canon, su_recs);
+      if hidx < 0 { return SSU_GraphCounts.{}; }
+      if hidx == total_nodes { total_nodes += 1; }
+    }
+  }
+
+  for i: 0..<total_nodes {
+    gn := gnodes[i];
+    sb_nodes[i] = SB_Node.{
+      self_bytes = gn.self_bytes,
+      wrapper_bytes = gn.wrapper_bytes,
+      native_bound = gn.native_bound,
+      is_foreign = gn.is_foreign,
+      has_bound = gn.has_bound,
+      is_dynamic = gn.is_dynamic,
+      is_helper_notin_su = gn.is_runtime_helper && !gn.in_su
+    };
+  }
+
+  ecnt := 0;
+  for e: ef_edges {
+    if CNP_valid_idx(e.from, ef_procs.count) && CNP_valid_idx(e.to, ef_procs.count) {
+      pe_u := ef_procs[e.from];
+      pe_v := ef_procs[e.to];
+      if !pe_u.is_tx && !pe_v.is_tx {
+        u := SSU_find_proc_idx(all_procs, pe_u.proc_id);
+        v := SSU_find_proc_idx(all_procs, pe_v.proc_id);
+        if u >= 0 && v >= 0 {
+          if ecnt >= edges_buf.count { return SSU_GraphCounts.{}; }
+          edges_buf[ecnt] = SB_Edge.{from = u, to = v};
+          ecnt += 1;
+        }
+      }
+    }
+  }
+
+  for i: 0..<n_procs {
+    ch := nodes[all_procs[i]].contract_head;
+    while CNP_valid_id(ch, nodes.count) {
+      ce := nodes[ch].a;
+      if CNP_valid_id(ce, nodes.count) {
+        if dfs_stack.count < 1 { return SSU_GraphCounts.{}; }
+        dfs_stack[0] = SSU_Frame.{id = ce};
+        sp := 1;
+        while sp > 0 {
+          top := sp - 1;
+          en := nodes[dfs_stack[top].id];
+          if dfs_stack[top].itr.phase == 0 && en.kind == AG_TAG_EXPR_CALL {
+            v := SSU_find_proc_idx(all_procs, en.proc);
+            if v >= 0 {
+              if ecnt >= edges_buf.count { return SSU_GraphCounts.{}; }
+              edges_buf[ecnt] = SB_Edge.{from = i, to = v};
+              ecnt += 1;
+            }
+          }
+          itr_t: [1]CNP_Iter;
+          itr_t[0] = dfs_stack[top].itr;
+          nxt_e := CNP_step_expr(nodes, en, itr_t[..]);
+          dfs_stack[top].itr = itr_t[0];
+          if nxt_e == 0 {
+            sp -= 1;
+          } else {
+            if sp >= dfs_stack.count { return SSU_GraphCounts.{}; }
+            dfs_stack[sp] = SSU_Frame.{id = nxt_e};
+            sp += 1;
+          }
+        }
+      }
+      ch = nodes[ch].next;
+    }
+  }
+
+  for ci: cinfo_procs {
+    u := SSU_find_proc_idx(all_procs, ci.proc_id);
+    if u >= 0 {
+      for hk: 0..<ci.helper_len {
+        hsym := cinfo_helpers[ci.helper_off + hk];
+        v := SSU_ensure_helper(gnodes, n_procs, total_nodes, hsym, entry_canon, su_recs);
+        if ecnt >= edges_buf.count { return SSU_GraphCounts.{}; }
+        edges_buf[ecnt] = SB_Edge.{from = u, to = v};
+        ecnt += 1;
+      }
+    }
+  }
+
+  for re: rt_edges {
+    u := SSU_ensure_helper(gnodes, n_procs, total_nodes, re.caller, entry_canon, su_recs);
+    v := SSU_ensure_helper(gnodes, n_procs, total_nodes, re.callee, entry_canon, su_recs);
+    if ecnt >= edges_buf.count { return SSU_GraphCounts.{}; }
+    edges_buf[ecnt] = SB_Edge.{from = u, to = v};
+    ecnt += 1;
+  }
+
+  ecnt = SSU_sort_dedup_edges(gnodes[0..<total_nodes], edges_buf, ecnt);
+  return SSU_GraphCounts.{ok = true, node_count = total_nodes, edge_count = ecnt};
+}
+
+SSU_analyze_and_render :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  fallback_path: string,
+  all_procs: [] const int,
+  report_roots: [] const int,
+  bound_roots: [] const int,
+  ef_procs: [] const EFF_ProcEntry,
+  ef_edges: [] const EF_Edge,
+  cinfo_procs: [] const SSU_ProcCInfo,
+  cinfo_helpers: [] const string,
+  rt_edges: [] const SSU_HelperEdge,
+  has_c_main_wrapper: bool,
+  main_body_symbol: string,
+  su_recs: [] const SSU_SuRecord,
+  has_parallel_for: bool,
+  enforce_bounds: bool,
+  wrapping: bool,
+  development: bool,
+  optimization: int,
+  render_json: bool,
+  compiler_version: string,
+  compiler_sha: string,
+  cc_command: string,
+  cc_version: string,
+  cc_target: string,
+  sym_buf: []u8,
+  dfs_stack: []SSU_Frame,
+  callees_buf: []CNP_Callee,
+  gnodes: []SSU_GraphNode,
+  sb_nodes: []SB_Node,
+  edges_buf: []SB_Edge,
+  sb_parent: []int,
+  sb_queue: []int,
+  sb_indeg: []int,
+  sb_bytes: []s64,
+  sb_next: []int,
+  cyc_par: []int,
+  cyc_q: []int,
+  cyc_tmp: []int,
+  path_buf: []int,
+  steps_buf: []SSU_WitnessStep,
+  diags: []CNP_Diag,
+  msg_buf: []u8,
+  out_buf: []u8
+) -> SSU_RunResult #export_c #effects(reads, writes, traps) {
+  gc := SSU_build_graph(nodes, units, first_lines, gens, fallback_path, all_procs, ef_procs, ef_edges,
+                        cinfo_procs, cinfo_helpers, rt_edges, has_c_main_wrapper, main_body_symbol,
+                        su_recs, sym_buf, dfs_stack, gnodes, sb_nodes, edges_buf);
+  if !gc.ok {
+    return SSU_RunResult.{status = SSU_OVERFLOW};
+  }
+  gn_s := gnodes[0..<gc.node_count];
+  sb_s := sb_nodes[0..<gc.node_count];
+  ed_s := edges_buf[0..<gc.edge_count];
+  dst: [1]CNP_DiagState;
+
+  if enforce_bounds {
+    bounds_ok := true;
+    for b_idx: bound_roots {
+      if !CNP_valid_idx(b_idx, all_procs.count) { return SSU_RunResult.{status = SSU_INVALID}; }
+      r := SSU_eval_root_steps(gn_s, sb_s, ed_s, b_idx, sb_parent, sb_queue, sb_indeg, sb_bytes, sb_next,
+                               cyc_par, cyc_q, cyc_tmp, path_buf, steps_buf);
+      if r.status == SB_INVALID_GRAPH { return SSU_RunResult.{status = SSU_INVALID}; }
+      decl_b := gn_s[b_idx].native_bound;
+      if r.status == SB_BOUNDED && r.max_total <= decl_b { continue; }
+      bounds_ok = false;
+      p_node := nodes[gn_s[b_idx].proc_id];
+      eloc := CNP_diag_loc(gens, SSU_sb_err_loc(p_node));
+      pnm := gn_s[b_idx].proc_name;
+      st_s := steps_buf[0..<r.step_count];
+      m0 := dst[0].byte_pos;
+      m1 := m0;
+      if r.status == SB_BOUNDED {
+        m1 = CNP_put3(msg_buf, m0, "stack bound of '", pnm, "' exceeded: ");
+        m1 = SSU_put_chain_bytes(msg_buf, m1, st_s);
+        m1 = CNP_put_s64(msg_buf, CNP_put_str(msg_buf, m1, " = "), r.max_total);
+        m1 = CNP_put_s64(msg_buf, CNP_put_str(msg_buf, m1, " B > "), decl_b);
+        m1 = CNP_put_str(msg_buf, m1, " B");
+        CNP_push_diag(diags, msg_buf, dst[..], eloc, "E0949", m0, m1,
+                      "reduce local stack allocations along the witness call chain, pass large aggregates by view ([] T), or raise #stack_bound");
+      } else if r.status == SB_RECURSIVE {
+        m1 = CNP_put_s64(msg_buf, CNP_put3(msg_buf, m0, "stack bound of '", pnm, "' (#stack_bound("), decl_b);
+        m1 = SSU_put_chain_bytes(msg_buf, CNP_put_str(msg_buf, m1, ")) cannot be verified: recursive call cycle "), st_s);
+        CNP_push_diag(diags, msg_buf, dst[..], eloc, "E0949", m0, m1,
+                      "replace direct or mutual recursion with a statically bounded loop");
+      } else if r.status == SB_FOREIGN_UNBOUNDED {
+        tnm := gn_s[r.target_node].proc_name;
+        m1 = CNP_put_s64(msg_buf, CNP_put3(msg_buf, m0, "stack bound of '", pnm, "' (#stack_bound("), decl_b);
+        m1 = CNP_put3(msg_buf, m1, ")) cannot be verified: reaches unbounded #foreign procedure '", tnm, "' without #stack_bound; witness call chain: ");
+        m1 = SSU_put_chain_bytes(msg_buf, m1, st_s);
+        f1 := CNP_put3(msg_buf, m1, "annotate #foreign declaration '", tnm, "' with #stack_bound(bytes)");
+        CNP_finish_diag(diags, dst[..], eloc, "E0949", m0, m1, f1);
+      } else {
+        tnm := gn_s[r.target_node].proc_name;
+        m1 = CNP_put_s64(msg_buf, CNP_put3(msg_buf, m0, "stack bound of '", pnm, "' (#stack_bound("), decl_b);
+        m1 = CNP_put3(msg_buf, m1, ")) cannot be verified: dynamic stack frame in '", tnm, "'; witness call chain: ");
+        m1 = SSU_put_chain_bytes(msg_buf, m1, st_s);
+        CNP_push_diag(diags, msg_buf, dst[..], eloc, "E0949", m0, m1,
+                      "replace dynamic stack allocations with fixed-size arrays or caller-owned scratch views");
+      }
+    }
+    if dst[0].overflow { return SSU_RunResult.{status = SSU_OVERFLOW, diag_count = dst[0].count}; }
+    if !bounds_ok { return SSU_RunResult.{status = SSU_BOUNDS_FAILED, diag_count = dst[0].count}; }
+
+    if has_parallel_for {
+      wsym_buf: [512]u8;
+      for i: 0..<all_procs.count {
+        p := nodes[all_procs[i]];
+        if AG_has_flag(p.flags, AG_F_FLAG2) || !CNP_valid_id(p.b, nodes.count) { continue; }
+        if dfs_stack.count < 1 { return SSU_RunResult.{status = SSU_OVERFLOW}; }
+        dfs_stack[0] = SSU_Frame.{id = p.b};
+        sp := 1;
+        pf_seq := 0;
+        while sp > 0 {
+          top := sp - 1;
+          s := nodes[dfs_stack[top].id];
+          if dfs_stack[top].itr.phase == 0 && s.kind == AG_TAG_STMT_PARALLEL_FOR {
+            cur_seq := pf_seq;
+            pf_seq += 1;
+            if AG_has_flag(s.flags, AG_F_HAS_STACK_BOUND) {
+              wl := CNP_put_s64(wsym_buf[..], CNP_put3(wsym_buf[..], 0, "coax_pf_worker_", gn_s[i].c_symbol, "_"), cast(s64)cur_seq);
+              if wl < 0 { return SSU_RunResult.{status = SSU_OVERFLOW}; } // mutant: equivalent (prefix has length >= 17; overflow is -1)
+              w_si := SSU_su_lookup(su_recs, cast(string)(wsym_buf[0..<wl]));
+              self_b := ifx w_si >= 0 then SSU_su_total_bytes(su_recs[w_si]) else 0;
+              acc: [1]CNP_DirectAcc;
+              CNP_direct_stmt(types, nodes, s.c, wrapping, callees_buf, acc[..]);
+              if acc[0].overflow { return SSU_RunResult.{status = SSU_OVERFLOW}; }
+              max_cal: s64 = 0;
+              has_bad := false;
+              bad_st: int;
+              bad_qnm := "";
+              for ck: 0..<acc[0].callee_count {
+                q_idx := SSU_find_proc_idx(all_procs, callees_buf[ck].proc_id);
+                if q_idx < 0 { continue; }
+                qr := SSU_eval_root_steps(gn_s, sb_s, ed_s, q_idx, sb_parent, sb_queue, sb_indeg, sb_bytes, sb_next,
+                                          cyc_par, cyc_q, cyc_tmp, path_buf, steps_buf);
+                if qr.status == SB_INVALID_GRAPH { return SSU_RunResult.{status = SSU_INVALID}; }
+                if qr.status != SB_BOUNDED {
+                  has_bad = true;
+                  bad_st = qr.status;
+                  bad_qnm = gn_s[q_idx].proc_name;
+                  break;
+                }
+                if qr.max_total > max_cal { max_cal = qr.max_total; } // mutant: equivalent (equal assignment is a no-op)
+              }
+              eloc := CNP_diag_loc(gens, SSU_sb_err_loc(s));
+              if has_bad {
+                bounds_ok = false;
+                m0 := dst[0].byte_pos;
+                m1 := CNP_put_s64(msg_buf, CNP_put_str(msg_buf, m0, "stack bound of parallel_for worker (#stack_bound("), s.stack_bound);
+                m1 = CNP_put5(msg_buf, m1, ")) cannot be verified: reaches ", SSU_status_name(bad_st), " callee '", bad_qnm, "'");
+                CNP_push_diag(diags, msg_buf, dst[..], eloc, "E0949", m0, m1, "");
+              } else if self_b + max_cal > s.stack_bound {
+                bounds_ok = false;
+                m0 := dst[0].byte_pos;
+                m1 := CNP_put_s64(msg_buf, CNP_put_str(msg_buf, m0, "stack bound of parallel_for worker exceeded: "), self_b + max_cal);
+                m1 = CNP_put_str(msg_buf, CNP_put_s64(msg_buf, CNP_put_str(msg_buf, m1, " B > "), s.stack_bound), " B");
+                CNP_push_diag(diags, msg_buf, dst[..], eloc, "E0949", m0, m1, "");
+              }
+            }
+          }
+          itr_p: [1]CNP_Iter;
+          itr_p[0] = dfs_stack[top].itr;
+          cid := CNP_step_stmt_sub(nodes, s, itr_p[..]);
+          dfs_stack[top].itr = itr_p[0];
+          if cid == 0 {
+            sp -= 1;
+          } else {
+            if sp >= dfs_stack.count { return SSU_RunResult.{status = SSU_OVERFLOW}; }
+            dfs_stack[sp] = SSU_Frame.{id = cid};
+            sp += 1;
+          }
+        }
+      }
+      if dst[0].overflow { return SSU_RunResult.{status = SSU_OVERFLOW, diag_count = dst[0].count}; }
+      if !bounds_ok { return SSU_RunResult.{status = SSU_BOUNDS_FAILED, diag_count = dst[0].count}; }
+    }
+  }
+
+  if !render_json {
+    return SSU_RunResult.{};
+  }
+
+  prof := ifx !development || optimization > 0 then "release" else "debug";
+  opt_tmp: [32]u8;
+  opt_l := CNP_put_s64(opt_tmp[..], CNP_put_str(opt_tmp[..], 0, "-O"), cast(s64)optimization);
+  cur := EFR_json_str(out_buf, CNP_put_str(out_buf, 0, "{\"schema\":\"coax.stack.v1\",\"compiler\":{\"version\":"), compiler_version);
+  cur = EFR_put_opt_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"sha256\":"), compiler_sha);
+  cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, "},\"cc\":{\"command\":"), cc_command);
+  cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"version\":"), cc_version);
+  cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"profile\":"), prof);
+  cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"opt_flag\":"), cast(string)(opt_tmp[0..<opt_l]));
+  cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, "},\"target\":"), cc_target);
+  cur = CNP_put_str(out_buf, cur, ",\"roots\":[");
+
+  bnd_c := 0;
+  rec_c := 0;
+  dyn_c := 0;
+  fub_c := 0;
+  vio_c := 0;
+
+  for ri: 0..<report_roots.count {
+    r_idx := report_roots[ri];
+    if !CNP_valid_idx(r_idx, all_procs.count) { return SSU_RunResult.{status = SSU_INVALID}; }
+    r := SSU_eval_root_steps(gn_s, sb_s, ed_s, r_idx, sb_parent, sb_queue, sb_indeg, sb_bytes, sb_next,
+                             cyc_par, cyc_q, cyc_tmp, path_buf, steps_buf);
+    if r.status == SB_INVALID_GRAPH { return SSU_RunResult.{status = SSU_INVALID}; }
+    rn := gn_s[r_idx];
+    st_s := steps_buf[0..<r.step_count];
+    if r.status == SB_BOUNDED { bnd_c += 1; }
+    else if r.status == SB_RECURSIVE { rec_c += 1; }
+    else if r.status == SB_DYNAMIC_FRAME { dyn_c += 1; }
+    else { fub_c += 1; }
+    if r.has_within_bound && !r.within_bound { vio_c += 1; }
+
+    if ri > 0 { cur = CNP_put_str(out_buf, cur, ","); }
+    cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, "{\"proc\":"), rn.proc_name);
+    cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"instance_key\":"), rn.instance_key);
+    cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"c_symbol\":"), rn.c_symbol);
+    cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"file\":"), rn.file);
+    cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, ",\"line\":"), cast(s64)rn.line);
+    cur = CNP_put_str(out_buf, cur, ",\"declared_stack_bound\":");
+    cur = ifx rn.has_bound then CNP_put_s64(out_buf, cur, rn.native_bound) else CNP_put_str(out_buf, cur, "null");
+    cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"status\":"), SSU_status_name(r.status));
+    cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, ",\"self_bytes\":"), rn.self_bytes);
+    cur = CNP_put_str(out_buf, cur, ",\"max_total_bytes\":");
+    cur = ifx r.status == SB_BOUNDED then CNP_put_s64(out_buf, cur, r.max_total) else CNP_put_str(out_buf, cur, "null");
+    cur = CNP_put_str(out_buf, cur, ",\"within_bound\":");
+    cur = ifx r.has_within_bound then EFR_put_bool(out_buf, cur, r.within_bound) else CNP_put_str(out_buf, cur, "null");
+    cur = CNP_put_str(out_buf, cur, ",\"unbounded_reason\":");
+    if r.status == SB_BOUNDED {
+      cur = CNP_put_str(out_buf, cur, "null");
+    } else {
+      r0 := dst[0].byte_pos;
+      r1 := r0;
+      if r.status == SB_RECURSIVE {
+        r1 = SSU_put_chain_names(msg_buf, CNP_put_str(msg_buf, r0, "recursive call cycle: "), st_s);
+      } else if r.status == SB_DYNAMIC_FRAME {
+        tn := gn_s[r.target_node];
+        r1 = CNP_put5(msg_buf, r0, "dynamic stack frame in '", tn.proc_name, "' (", tn.dyn_qualifier, ")");
+      } else {
+        tn := gn_s[r.target_node];
+        r1 = CNP_put3(msg_buf, r0, "reachable #foreign procedure '", tn.proc_name, "' has no #stack_bound(bytes)");
+      }
+      if r1 < 0 { return SSU_RunResult.{status = SSU_OVERFLOW}; } // mutant: equivalent (prefix has length >= 22; overflow is -1)
+      cur = EFR_json_str(out_buf, cur, cast(string)(msg_buf[r0..<r1]));
+    }
+    cur = CNP_put_str(out_buf, cur, ",\"witness_chain\":[");
+    for wk: 0..<st_s.count {
+      w := st_s[wk];
+      if wk > 0 { cur = CNP_put_str(out_buf, cur, ","); }
+      cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, "{\"proc\":"), w.proc);
+      cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"c_symbol\":"), w.c_symbol);
+      cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"kind\":"), ifx w.is_foreign then "foreign" else "coax");
+      cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"file\":"), w.file);
+      cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, ",\"line\":"), cast(s64)w.line);
+      cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, ",\"self_bytes\":"), w.self_bytes);
+      cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, ",\"cumulative_bytes\":"), w.cumulative_bytes);
+      cur = CNP_put_str(out_buf, cur, "}");
+    }
+    cur = CNP_put_str(out_buf, cur, "]}");
+  }
+
+  cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, "],\"summary\":{\"root_count\":"), cast(s64)report_roots.count);
+  cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, ",\"bounded_count\":"), cast(s64)bnd_c);
+  cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, ",\"recursive_count\":"), cast(s64)rec_c);
+  cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, ",\"dynamic_frame_count\":"), cast(s64)dyn_c);
+  cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, ",\"foreign_unbounded_count\":"), cast(s64)fub_c);
+  cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, cur, ",\"violated_bound_count\":"), cast(s64)vio_c);
+  cur = CNP_put_str(out_buf, cur, "}}\n");
+  if cur < 0 { return SSU_RunResult.{status = SSU_OVERFLOW}; } // mutant: equivalent (valid JSON always has byte_len >= 2; overflow is -1)
+  return SSU_RunResult.{json_len = cur};
+}
+
+// ---- #authority unit tests ----
+
+#test "SSU_stack_admit, SSU_first_trimmed_line, SSU_parse_su_text, and SSU_plan_roots" #steps 30000000 {
+  // 1. SSU_stack_admit
+  ns: [30]AG_Node;
+  gens: [1]CNP_GenRegion;
+  diags: [8]CNP_Diag;
+  mbuf: [2048]u8;
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "g_sb", flags = AG_F_HAS_STACK_BOUND,
+                   loc = AG_Loc.{line = 2, column = 1, offset = 10}, stack_bound_loc = AG_Loc.{line = 2, column = 9, offset = 18}};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "g_ok", loc = AG_Loc.{line = 3, column = 1, offset = 30}};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, name = "inst_sb", origin = 1, flags = AG_F_HAS_STACK_BOUND, loc = AG_Loc.{line = 4, column = 1, offset = 40}};
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, name = "c_sb", flags = AG_F_HAS_STACK_BOUND, loc = AG_Loc.{line = 5, column = 3, offset = 50}}; // stack_bound_loc.line == 0 fallback!
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "c_ok", loc = AG_Loc.{line = 6, column = 1, offset = 60}};
+  gprs := [3]int.[999, 1, 2];
+  fprs := [4]int.[999, 3, 4, 5];
+
+  r_host := SSU_stack_admit(ns[..], gens[0..<0], gprs[..], fprs[..], false, diags[..], mbuf[..]);
+  #assert r_host.ok && !r_host.overflow && r_host.diag_count == 0;
+
+  r_dev := SSU_stack_admit(ns[..], gens[0..<0], gprs[..], fprs[..], true, diags[..], mbuf[..]);
+  #assert !r_dev.ok && !r_dev.overflow && r_dev.diag_count == 2;
+  #assert diags[0].code == "E0949" && diags[0].loc.line == 2 && diags[0].loc.column == 9;
+  #assert diags[1].code == "E0949" && diags[1].loc.line == 5 && diags[1].loc.column == 3;
+  #assert CNP_diag_msg(mbuf[..], diags[0]) == "#stack_bound is only supported on host C11 targets, not device shaders or GPU kernels";
+  #assert CNP_diag_fix(mbuf[..], diags[0]) == "remove #stack_bound on device procedures or verify stack bounds on host C11 builds";
+  r_dev_ovf := SSU_stack_admit(ns[..], gens[0..<0], gprs[..], fprs[..], true, diags[0..<1], mbuf[..]);
+  #assert !r_dev_ovf.ok && r_dev_ovf.overflow;
+  r_dev_clean := SSU_stack_admit(ns[..], gens[0..<0], gprs[2..<3], fprs[3..<4], true, diags[..], mbuf[..]);
+  #assert r_dev_clean.ok && r_dev_clean.diag_count == 0;
+
+  // 2. SSU_first_trimmed_line
+  #assert SSU_first_trimmed_line("") == "" && SSU_first_trimmed_line("\r\n\n") == "";
+  #assert SSU_first_trimmed_line("\r\nApple clang 17.0.0 \t \nTarget: arm64\n") == "Apple clang 17.0.0";
+  #assert SSU_first_trimmed_line("arm64-apple-darwin25.0.0\rsecond") == "arm64-apple-darwin25.0.0";
+  #assert SSU_first_trimmed_line("x86_64-linux-gnu   \t") == "x86_64-linux-gnu";
+
+  // 3. SSU_parse_su_text & SSU_su_total_bytes & SSU_su_lookup
+  recs: [8]SSU_SuRecord;
+  ebuf: [256]u8;
+  su_ok_txt := "\r\n  \t \nu.c:10:1:coax_p_foo\t64\tstatic\r\nu.c:11:1:coax_p_foo.constprop.0\t96\tstatic\nu.c:12:1:coax_p_foo.part.0\t16\tstatic\nu.c:13:1:coax_p_foo.cold\t32\tstatic\nbar\t48\tdynamic,bounded\textra_col\nbar.cold\t8\tstatic\nbaz\t0\tstatic\nbaz.isra.0\t24\tdynamic\nmaxf\t9223372036854775807\tstatic";
+  sp := SSU_parse_su_text(su_ok_txt, recs[0..<4], ebuf[..]);
+  #assert sp.ok && !sp.overflow && sp.count == 4;
+  #assert recs[0].sym == "coax_p_foo" && recs[0].main_bytes == 64 && recs[0].clone_bytes == 96 && recs[0].part_bytes == 32 && !recs[0].is_dynamic && recs[0].qualifier == "static";
+  #assert SSU_su_total_bytes(recs[0]) == 128;
+  #assert SSU_su_total_bytes(SSU_SuRecord.{main_bytes = 80, clone_bytes = 40, part_bytes = 8}) == 88;
+  #assert recs[1].sym == "bar" && SSU_su_total_bytes(recs[1]) == 56 && recs[1].is_dynamic && recs[1].qualifier == "dynamic,bounded";
+  #assert recs[2].sym == "baz" && SSU_su_total_bytes(recs[2]) == 24 && recs[2].is_dynamic && recs[2].qualifier == "static";
+  #assert recs[3].sym == "maxf" && recs[3].main_bytes == SSU_MAX_I64;
+  #assert SSU_su_lookup(recs[0..<4], "") == -1 && SSU_su_lookup(recs[0..<4], "nope") == -1 && SSU_su_lookup(recs[0..<4], "bar") == 1;
+  #assert SSU_parse_su_text(su_ok_txt, recs[0..<3], ebuf[..]).overflow;
+  #assert !SSU_has_substr("ab", "abc");
+
+  // Malformed / empty / non-integer / overflow .su records + err_buf overflow
+  e1 := SSU_parse_su_text("no_tabs_here", recs[..], ebuf[..]);
+  #assert !e1.ok && !e1.overflow && e1.err_msg == "malformed -fstack-usage record: 'no_tabs_here'";
+  e2 := SSU_parse_su_text("one\ttab", recs[..], ebuf[..]);
+  #assert !e2.ok && e2.err_msg == "malformed -fstack-usage record: 'one\ttab'";
+  #assert SSU_parse_su_text("one\ttab", recs[..], ebuf[0..<5]).overflow;
+  e3 := SSU_parse_su_text("u.c:1:\t16\tstatic", recs[..], ebuf[..]);
+  #assert !e3.ok && e3.err_msg == "empty field in -fstack-usage record: 'u.c:1:\t16\tstatic'";
+  e4 := SSU_parse_su_text("fn\t\tstatic", recs[..], ebuf[..]);
+  #assert !e4.ok && e4.err_msg == "empty field in -fstack-usage record: 'fn\t\tstatic'";
+  e5 := SSU_parse_su_text("fn\t16\t\textra", recs[..], ebuf[..]);
+  #assert !e5.ok && e5.err_msg == "empty field in -fstack-usage record: 'fn\t16\t\textra'";
+  e6 := SSU_parse_su_text("fn\t/0\tstatic", recs[..], ebuf[..]); // '/' == 47 ('0' - 1)
+  #assert !e6.ok && e6.err_msg == "non-integer frame size in -fstack-usage record: 'fn\t/0\tstatic'";
+  e7 := SSU_parse_su_text("fn\t9:\tstatic", recs[..], ebuf[..]); // ':' == 58 ('9' + 1)
+  #assert !e7.ok && e7.err_msg == "non-integer frame size in -fstack-usage record: 'fn\t9:\tstatic'";
+  e8 := SSU_parse_su_text("fn\t9223372036854775808\tstatic", recs[..], ebuf[..]);
+  #assert !e8.ok && e8.err_msg == "frame size overflow in -fstack-usage record: 'fn\t9223372036854775808\tstatic'";
+
+  // 4. SSU_all_proc_less, SSU_stmt_has_pf_sb, and SSU_plan_roots across all tiers & parallel_for
+  units := [2]AG_Unit.[
+    AG_Unit.{canonical = "a.coax", begin = 0, end_offset = 100},
+    AG_Unit.{canonical = "b.coax", begin = 100, end_offset = 200}
+  ];
+  fl := [2]int.[1, 1];
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "a", key = "k1", loc = AG_Loc.{line = 1, column = 1, offset = 5}};
+  ns[11] = AG_Node.{kind = AG_TAG_PROC, name = "b", key = "k1", loc = AG_Loc.{line = 1, column = 1, offset = 5}};
+  ns[12] = AG_Node.{kind = AG_TAG_PROC, name = "a", key = "k2", loc = AG_Loc.{line = 1, column = 1, offset = 5}};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "a", key = "k1", loc = AG_Loc.{line = 1, column = 1, offset = 105}};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "a", key = "k1", loc = AG_Loc.{line = 3, column = 1, offset = 15}};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, name = "a", key = "k1", loc = AG_Loc.{line = 1, column = 4, offset = 8}};
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, name = "a", key = "k1", loc = AG_Loc.{line = 1, column = 1, offset = 500}}; // fallback_path!
+  ap_cmp := [8]int.[10, 11, 12, 13, 14, 15, 10, 16];
+  for k: 1..<7 {
+    #assert SSU_all_proc_less(ns[..], ap_cmp[..], units[..], fl[..], gens[0..<0], "z_fb.coax", 0, k);
+    #assert !SSU_all_proc_less(ns[..], ap_cmp[..], units[..], fl[..], gens[0..<0], "z_fb.coax", k, 0);
+  }
+  #assert !SSU_all_proc_less(ns[..], ap_cmp[..], units[..], fl[..], gens[0..<0], "z_fb.coax", 0, 0);
+  #assert SSU_all_proc_less(ns[..], ap_cmp[..], units[..], fl[..], gens[0..<0], "z_fb.coax", 0, 7);
+
+  // Nested parallel_for with #stack_bound inside block
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, flags = AG_F_HAS_STACK_BOUND, stack_bound = 128};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 17};
+  ns[19] = AG_Node.{kind = AG_TAG_PROC, name = "pf_host", b = 18};
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, name = "main"};
+  ns[21] = AG_Node.{kind = AG_TAG_PROC, name = "rs_pub", flags = AG_F_ROOT_SOURCE | AG_F_FLAG};
+  ns[22] = AG_Node.{kind = AG_TAG_PROC, name = "rs_bpf", flags = AG_F_ROOT_SOURCE, name2 = "k"};
+  ns[23] = AG_Node.{kind = AG_TAG_PROC, name = "sb_only", flags = AG_F_HAS_STACK_BOUND};
+  ns[24] = AG_Node.{kind = AG_TAG_PROC, name = "rs_priv", flags = AG_F_ROOT_SOURCE};
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "dep_pub", flags = AG_F_FLAG};
+  ns[26] = AG_Node.{kind = AG_TAG_PROC, name = "for_sb", flags = AG_F_FLAG2 | AG_F_HAS_STACK_BOUND};
+  ns[27] = AG_Node.{kind = AG_TAG_PROC, name = "chk_fn", flags = AG_F_CHECK_UNIT};
+  ns[28] = AG_Node.{kind = AG_TAG_PROC, name = "chk_n"};
+  chk: [30]bool;
+  chk[28] = true;
+  stk: [8]SSU_Frame;
+  #assert SSU_stmt_has_pf_sb(ns[..], 0, stk[..]) == 0 && SSU_stmt_has_pf_sb(ns[..], 18, stk[..]) == 1;
+  #assert SSU_stmt_has_pf_sb(ns[..], 18, stk[0..<0]) == -1 && SSU_stmt_has_pf_sb(ns[..], 18, stk[0..<1]) == -1;
+
+  efp := [12]EFF_ProcEntry.[
+    EFF_ProcEntry.{is_tx = true, proc_id = 20}, EFF_ProcEntry.{proc_id = 999},
+    EFF_ProcEntry.{proc_id = 27}, EFF_ProcEntry.{proc_id = 28},
+    EFF_ProcEntry.{proc_id = 19}, EFF_ProcEntry.{proc_id = 19}, // duplicate pid deduplicated!
+    EFF_ProcEntry.{proc_id = 25}, EFF_ProcEntry.{proc_id = 24},
+    EFF_ProcEntry.{proc_id = 23}, EFF_ProcEntry.{proc_id = 22},
+    EFF_ProcEntry.{proc_id = 21}, EFF_ProcEntry.{proc_id = 20}
+  ];
+  fp_main := [2]int.[20, 26];
+  o_all: [10]int; o_rep: [10]int; o_bnd: [10]int; o_keep: [10]int;
+  pl0 := SSU_plan_roots(ns[..], efp[..], fp_main[..], chk[..], units[..], fl[..], gens[0..<0], "fb.coax", false, true, true, "", stk[..], o_all[..], o_rep[..], o_bnd[..], o_keep[..]);
+  // Tier 0 picks main, rs_bpf, rs_pub, sb_only (4 report roots); bound_roots = [sb_only] (1); keep_pids adds pf_host -> 5!
+  #assert pl0.status == SSU_OK && !pl0.effective_library && pl0.all_count == 7 && pl0.report_count == 4 && pl0.bound_count == 1 && pl0.keep_count == 5;
+
+  // Without main -> effective_library = true; tiers 1, 2, 3 + selected mode + overflows
+  pl_nomain := SSU_plan_roots(ns[..], efp[0..<8], fp_main[1..<2], chk[..], units[..], fl[..], gens[0..<0], "fb.coax", false, false, false, "", stk[..], o_all[..], o_rep[..], o_bnd[..], o_keep[..]);
+  #assert pl_nomain.status == SSU_OK && pl_nomain.effective_library && pl_nomain.report_count == 1; // tier 1: rs_priv
+  pl_t2 := SSU_plan_roots(ns[..], efp[0..<7], fp_main[1..<2], chk[..], units[..], fl[..], gens[0..<0], "fb.coax", false, false, false, "", stk[..], o_all[..], o_rep[..], o_bnd[..], o_keep[..]);
+  #assert pl_t2.status == SSU_OK && pl_t2.report_count == 1; // tier 2: dep_pub
+  pl_t3 := SSU_plan_roots(ns[..], efp[0..<6], fp_main[1..<2], chk[..], units[..], fl[..], gens[0..<0], "fb.coax", false, false, false, "", stk[..], o_all[..], o_rep[..], o_bnd[..], o_keep[..]);
+  #assert pl_t3.status == SSU_OK && pl_t3.report_count == 1; // tier 3: pf_host
+  #assert SSU_plan_roots(ns[..], efp[..], fp_main[..], chk[..], units[..], fl[..], gens[0..<0], "fb.coax", false, false, false, "missing", stk[..], o_all[..], o_rep[..], o_bnd[..], o_keep[..]).status == SSU_NOT_FOUND;
+  pl_sel := SSU_plan_roots(ns[..], efp[..], fp_main[..], chk[..], units[..], fl[..], gens[0..<0], "fb.coax", true, false, false, "dep_pub", stk[..], o_all[..], o_rep[..], o_bnd[..], o_keep[..]);
+  #assert pl_sel.status == SSU_OK && pl_sel.report_count == 1 && ns[o_all[o_rep[0]]].name == "dep_pub";
+  #assert SSU_plan_roots(ns[..], efp[..], fp_main[..], chk[0..<29], units[..], fl[..], gens[0..<0], "fb.coax", false, false, false, "", stk[..], o_all[..], o_rep[..], o_bnd[..], o_keep[..]).status == SSU_OVERFLOW;
+  #assert SSU_plan_roots(ns[..], efp[..], fp_main[..], chk[..], units[..], fl[..], gens[0..<0], "fb.coax", false, false, false, "", stk[..], o_all[0..<6], o_rep[..], o_bnd[..], o_keep[..]).status == SSU_OVERFLOW;
+  #assert SSU_plan_roots(ns[..], efp[..], fp_main[..], chk[..], units[..], fl[..], gens[0..<0], "fb.coax", false, false, false, "", stk[..], o_all[..], o_rep[0..<6], o_bnd[..], o_keep[..]).status == SSU_OVERFLOW;
+  #assert SSU_plan_roots(ns[..], efp[..], fp_main[..], chk[..], units[..], fl[..], gens[0..<0], "fb.coax", false, true, true, "", stk[0..<1], o_all[..], o_rep[..], o_bnd[..], o_keep[..]).status == SSU_OVERFLOW;
+}
+
+#test "SSU_node_less, cycle witness tie-breaking, E0949 diagnostics, parallel_for workers, and coax.stack.v1 JSON" #steps 40000000 {
+  // 1. SSU_node_less across all 7 tie-breakers + SSU_sort_dedup_edges
+  gns := [9]SSU_GraphNode.[
+    SSU_GraphNode.{proc_name = "a", instance_key = "k1", file = "a.coax", line = 1, col = 1},
+    SSU_GraphNode.{proc_name = "a", instance_key = "k1", file = "a.coax", line = 1, col = 1, is_runtime_helper = true},
+    SSU_GraphNode.{proc_name = "b", instance_key = "k1", file = "a.coax", line = 1, col = 1},
+    SSU_GraphNode.{proc_name = "a", instance_key = "k2", file = "a.coax", line = 1, col = 1},
+    SSU_GraphNode.{proc_name = "a", instance_key = "k1", file = "b.coax", line = 1, col = 1},
+    SSU_GraphNode.{proc_name = "a", instance_key = "k1", file = "a.coax", line = 2, col = 1},
+    SSU_GraphNode.{proc_name = "a", instance_key = "k1", file = "a.coax", line = 1, col = 3},
+    SSU_GraphNode.{proc_name = "a", instance_key = "k1", file = "a.coax", line = 1, col = 1},
+    SSU_GraphNode.{proc_name = "z"}
+  ];
+  for k: 1..<8 {
+    #assert SSU_node_less(gns[..], 0, k) && !SSU_node_less(gns[..], k, 0);
+  }
+  #assert !SSU_node_less(gns[..], 0, 0);
+
+  ed_sd := [4]SB_Edge.[SB_Edge.{from = 1, to = 0}, SB_Edge.{from = 0, to = 2}, SB_Edge.{from = 0, to = 0}, SB_Edge.{from = 0, to = 2}];
+  #assert SSU_sort_dedup_edges(gns[..], ed_sd[..], 0) == 0 && SSU_sort_dedup_edges(gns[..], ed_sd[..], -1) == 0;
+  esd_n := SSU_sort_dedup_edges(gns[..], ed_sd[..], 4);
+  #assert esd_n == 3 && ed_sd[0].from == 0 && ed_sd[0].to == 0 && ed_sd[1].to == 2 && ed_sd[2].from == 1;
+
+  // 2. SSU_shortest_self_cycle & SSU_best_cycle_chain tie-breakers (total_edges, cyc_edges, SSU_node_less)
+  cp: [6]int; cq: [6]int; ct: [7]int; och: [13]int;
+  ed_c := [6]SB_Edge.[
+    SB_Edge.{from = 0, to = 1}, SB_Edge.{from = 0, to = 2}, SB_Edge.{from = 0, to = 3},
+    SB_Edge.{from = 1, to = 4}, SB_Edge.{from = 4, to = 1}, // dist 1 + cyc 2 = 3
+    SB_Edge.{from = 2, to = 2}                              // dist 1 + cyc 1 = 2 (shorter total_edges & cyc_edges!)
+  ];
+  #assert SSU_shortest_self_cycle(5, ed_c[..], 0, cp[..], cq[..], ct[..]) == 0;
+  #assert SSU_shortest_self_cycle(5, ed_c[..], 2, cp[..], cq[..], ct[..]) == 2 && ct[0] == 2 && ct[1] == 2;
+  #assert SSU_shortest_self_cycle(5, ed_c[..], 1, cp[..], cq[..], ct[..]) == 3 && ct[0] == 1 && ct[1] == 4 && ct[2] == 1;
+  #assert SSU_shortest_self_cycle(5, ed_c[..], 1, cp[0..<4], cq[..], ct[..]) == -1;
+  #assert SSU_shortest_self_cycle(5, ed_c[..], 1, cp[..], cq[0..<4], ct[..]) == -1;
+  #assert SSU_shortest_self_cycle(5, ed_c[..], 1, cp[..], cq[..], ct[0..<5]) == -1;
+
+  bfs_q := [5]int.[0, 1, 2, 3, 4];
+  bfs_p := [5]int.[-1, 0, 0, 0, 1];
+  cgns := [5]SSU_GraphNode.[
+    SSU_GraphNode.{proc_name = "root"},
+    SSU_GraphNode.{proc_name = "m_cyc"},
+    SSU_GraphNode.{proc_name = "z_self"},
+    SSU_GraphNode.{proc_name = "a_self"},
+    SSU_GraphNode.{proc_name = "m_partner"}
+  ];
+  // Add self-loop on 3 ("a_self"): both 2 and 3 have total_edges=2, cyc_edges=1, and SSU_node_less picks 3 ("a_self" < "z_self")!
+  ed_c2 := [7]SB_Edge.[
+    SB_Edge.{from = 0, to = 1}, SB_Edge.{from = 0, to = 2}, SB_Edge.{from = 0, to = 3},
+    SB_Edge.{from = 1, to = 4}, SB_Edge.{from = 4, to = 1},
+    SB_Edge.{from = 2, to = 2}, SB_Edge.{from = 3, to = 3}
+  ];
+  bc_len := SSU_best_cycle_chain(cgns[..], ed_c2[..], bfs_q[..], bfs_p[..], cp[..], cq[..], ct[..], och[..]);
+  #assert bc_len == 3 && och[0] == 0 && och[1] == 3 && och[2] == 3;
+
+  // 3. SSU_analyze_and_render: all 4 bound_roots E0949 diagnostics + parallel_for workers + coax.stack.v1 JSON!
+  ts: [4]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  units := [1]AG_Unit.[AG_Unit.{canonical = "app.coax", begin = 0, end_offset = 500}];
+  fl := [1]int.[1];
+  gens: [1]CNP_GenRegion;
+  ns: [40]AG_Node;
+  // Procs:
+  // 1: main (bounded: main wrapper 16 + main_body 32 = 48, calls leaf_ok(32) via contract clause AND rt_h0(0B not in su) -> rt_h1(16B in su), plus f_wrap(wrapper 16, native 64) -> total 48 + 80 = 128 <= bound 128!)
+  // 2: leaf_ok (32 B, coax_p_leaf_ok)
+  // 3: f_wrap (#foreign, #stack_bound(64), wrapper 16 B -> self_bytes 80 B; calls leaf_ok(32 <= 64))
+  // 4: b_exceed (#stack_bound(40), 32 B + leaf_ok 32 B = 64 B > 40 B!)
+  // 5: b_rec (#stack_bound(128), 16 B -> calls b_rec -> recursive!)
+  // 6: b_for_unb (#stack_bound(128), 16 B -> calls c_unb (#foreign without #stack_bound)!)
+  // 7: c_unb (#foreign, no #stack_bound)
+  // 8: b_dyn (#stack_bound(128), 24 B dynamic,bounded!)
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 2};
+  ns[11] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "main", contract_head = 11, flags = AG_F_ROOT_SOURCE | AG_F_HAS_STACK_BOUND,
+                   stack_bound = 128, loc = AG_Loc.{line = 1, column = 1, offset = 10}, stack_bound_loc = AG_Loc.{line = 1, column = 8, offset = 17}};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "leaf_ok", loc = AG_Loc.{line = 2, column = 1, offset = 20}};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, name = "f_wrap", flags = AG_F_FLAG2 | AG_F_HAS_STACK_BOUND, stack_bound = 64,
+                   loc = AG_Loc.{line = 3, column = 1, offset = 30}};
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, name = "b_exceed", flags = AG_F_HAS_STACK_BOUND, stack_bound = 40,
+                   loc = AG_Loc.{line = 4, column = 1, offset = 40}};
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "b_rec", flags = AG_F_HAS_STACK_BOUND, stack_bound = 128,
+                   loc = AG_Loc.{line = 5, column = 1, offset = 50}};
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "b_for_unb", flags = AG_F_HAS_STACK_BOUND, stack_bound = 128,
+                   loc = AG_Loc.{line = 6, column = 1, offset = 60}};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "c_unb", flags = AG_F_FLAG2, loc = AG_Loc.{line = 7, column = 1, offset = 70}};
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "b_dyn", flags = AG_F_HAS_STACK_BOUND, stack_bound = 128,
+                   loc = AG_Loc.{line = 8, column = 1, offset = 80}};
+
+  all_p := [8]int.[1, 2, 3, 4, 5, 6, 7, 8];
+  ef_p := [8]EFF_ProcEntry.[
+    EFF_ProcEntry.{proc_id = 1}, EFF_ProcEntry.{proc_id = 2}, EFF_ProcEntry.{proc_id = 3}, EFF_ProcEntry.{proc_id = 4},
+    EFF_ProcEntry.{proc_id = 5}, EFF_ProcEntry.{proc_id = 6}, EFF_ProcEntry.{proc_id = 7}, EFF_ProcEntry.{proc_id = 8}
+  ];
+  ef_e := [5]EF_Edge.[
+    EF_Edge.{from = 0, to = 2}, // main -> f_wrap
+    EF_Edge.{from = 2, to = 1}, // f_wrap -> leaf_ok (32 <= 64)
+    EF_Edge.{from = 3, to = 1}, // b_exceed -> leaf_ok
+    EF_Edge.{from = 4, to = 4}, // b_rec -> b_rec
+    EF_Edge.{from = 5, to = 6}  // b_for_unb -> c_unb
+  ];
+  ci_helpers := [1]string.["rt_h0"];
+  ci_procs := [2]SSU_ProcCInfo.[
+    SSU_ProcCInfo.{proc_id = 1, c_symbol = "main", helper_off = 0, helper_len = 1},
+    SSU_ProcCInfo.{proc_id = 3, c_symbol = "f_wrap", wrapper_c_symbol = "coax_fw_f_wrap"}
+  ];
+  rt_edges := [1]SSU_HelperEdge.[SSU_HelperEdge.{caller = "rt_h0", callee = "rt_h1"}];
+  su_recs := [8]SSU_SuRecord.[
+    SSU_SuRecord.{sym = "main", main_bytes = 16, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_user_main", main_bytes = 32, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_p_leaf_ok", main_bytes = 32, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_fw_f_wrap", main_bytes = 16, qualifier = "static"},
+    SSU_SuRecord.{sym = "rt_h1", main_bytes = 16, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_p_b_exceed", main_bytes = 32, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_p_b_rec", main_bytes = 16, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_p_b_dyn", main_bytes = 24, is_dynamic = true, qualifier = "dynamic,bounded"}
+  ];
+
+  sym_b: [256]u8; dfs: [16]SSU_Frame; cals: [16]CNP_Callee;
+  g_buf: [16]SSU_GraphNode; sbn: [16]SB_Node; ed_b: [32]SB_Edge;
+  sbp: [16]int; sbq: [16]int; sbi: [16]int; sbb: [16]s64; sbnx: [16]int;
+  cpar: [16]int; cq2: [16]int; ctmp: [17]int; pbuf: [33]int; stps: [16]SSU_WitnessStep;
+  diags: [8]CNP_Diag; mbuf: [4096]u8; obuf: [8192]u8;
+
+  // Enforce all 5 bound roots (0 passes, 3..7 emit all 4 E0949 variants!)
+  b_roots := [5]int.[0, 3, 4, 5, 7];
+  r_fail := SSU_analyze_and_render(ts[..], ns[..], units[..], fl[..], gens[0..<0], "app.coax",
+                                   all_p[..], b_roots[0..<1], b_roots[..], ef_p[..], ef_e[0..<5],
+                                   ci_procs[..], ci_helpers[..], rt_edges[..], true, "coax_user_main", su_recs[..],
+                                   false, true, false, true, 0, false, "0.9.0", "", "cc", "clang 17", "arm64-apple-darwin",
+                                   sym_b[..], dfs[..], cals[..], g_buf[..], sbn[..], ed_b[..], sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..],
+                                   cpar[..], cq2[..], ctmp[..], pbuf[..], stps[..], diags[..], mbuf[..], obuf[..]);
+  #assert r_fail.status == SSU_BOUNDS_FAILED && r_fail.diag_count == 4;
+  #assert CNP_diag_msg(mbuf[..], diags[0]) == "stack bound of 'b_exceed' exceeded: b_exceed (32 B) -> leaf_ok (32 B) = 64 B > 40 B";
+  #assert CNP_diag_msg(mbuf[..], diags[1]) == "stack bound of 'b_rec' (#stack_bound(128)) cannot be verified: recursive call cycle b_rec (16 B) -> b_rec (16 B)";
+  #assert CNP_diag_msg(mbuf[..], diags[2]) == "stack bound of 'b_for_unb' (#stack_bound(128)) cannot be verified: reaches unbounded #foreign procedure 'c_unb' without #stack_bound; witness call chain: b_for_unb (0 B) -> c_unb (0 B)";
+  #assert CNP_diag_fix(mbuf[..], diags[2]) == "annotate #foreign declaration 'c_unb' with #stack_bound(bytes)";
+  #assert CNP_diag_msg(mbuf[..], diags[3]) == "stack bound of 'b_dyn' (#stack_bound(128)) cannot be verified: dynamic stack frame in 'b_dyn'; witness call chain: b_dyn (24 B)";
+
+  // Render coax.stack.v1 JSON across all 4 root statuses (with enforce_bounds=false so violated bounds are summarized in JSON!)
+  rep_all := [4]int.[0, 4, 5, 7];
+  r_json := SSU_analyze_and_render(ts[..], ns[..], units[..], fl[..], gens[0..<0], "app.coax",
+                                   all_p[..], rep_all[..], b_roots[0..<0], ef_p[..], ef_e[0..<5],
+                                   ci_procs[..], ci_helpers[..], rt_edges[..], true, "coax_user_main", su_recs[..],
+                                   false, false, false, true, 0, true, "0.9.0", "abc123", "cc", "clang 17", "arm64-apple-darwin",
+                                   sym_b[..], dfs[..], cals[..], g_buf[..], sbn[..], ed_b[..], sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..],
+                                   cpar[..], cq2[..], ctmp[..], pbuf[..], stps[..], diags[..], mbuf[..], obuf[..]);
+  want_js := "{\"schema\":\"coax.stack.v1\",\"compiler\":{\"version\":\"0.9.0\",\"sha256\":\"abc123\"},\"cc\":{\"command\":\"cc\",\"version\":\"clang 17\",\"profile\":\"debug\",\"opt_flag\":\"-O0\"},\"target\":\"arm64-apple-darwin\",\"roots\":[{\"proc\":\"main\",\"instance_key\":\"\",\"c_symbol\":\"main\",\"file\":\"app.coax\",\"line\":1,\"declared_stack_bound\":128,\"status\":\"bounded\",\"self_bytes\":48,\"max_total_bytes\":128,\"within_bound\":true,\"unbounded_reason\":null,\"witness_chain\":[{\"proc\":\"main\",\"c_symbol\":\"main\",\"kind\":\"coax\",\"file\":\"app.coax\",\"line\":1,\"self_bytes\":48,\"cumulative_bytes\":48},{\"proc\":\"f_wrap\",\"c_symbol\":\"f_wrap\",\"kind\":\"foreign\",\"file\":\"app.coax\",\"line\":3,\"self_bytes\":80,\"cumulative_bytes\":128}]},{\"proc\":\"b_rec\",\"instance_key\":\"\",\"c_symbol\":\"coax_p_b_rec\",\"file\":\"app.coax\",\"line\":5,\"declared_stack_bound\":128,\"status\":\"recursive\",\"self_bytes\":16,\"max_total_bytes\":null,\"within_bound\":false,\"unbounded_reason\":\"recursive call cycle: b_rec -> b_rec\",\"witness_chain\":[{\"proc\":\"b_rec\",\"c_symbol\":\"coax_p_b_rec\",\"kind\":\"coax\",\"file\":\"app.coax\",\"line\":5,\"self_bytes\":16,\"cumulative_bytes\":16},{\"proc\":\"b_rec\",\"c_symbol\":\"coax_p_b_rec\",\"kind\":\"coax\",\"file\":\"app.coax\",\"line\":5,\"self_bytes\":16,\"cumulative_bytes\":32}]},{\"proc\":\"b_for_unb\",\"instance_key\":\"\",\"c_symbol\":\"coax_p_b_for_unb\",\"file\":\"app.coax\",\"line\":6,\"declared_stack_bound\":128,\"status\":\"foreign_unbounded\",\"self_bytes\":0,\"max_total_bytes\":null,\"within_bound\":false,\"unbounded_reason\":\"reachable #foreign procedure 'c_unb' has no #stack_bound(bytes)\",\"witness_chain\":[{\"proc\":\"b_for_unb\",\"c_symbol\":\"coax_p_b_for_unb\",\"kind\":\"coax\",\"file\":\"app.coax\",\"line\":6,\"self_bytes\":0,\"cumulative_bytes\":0},{\"proc\":\"c_unb\",\"c_symbol\":\"c_unb\",\"kind\":\"foreign\",\"file\":\"app.coax\",\"line\":7,\"self_bytes\":0,\"cumulative_bytes\":0}]},{\"proc\":\"b_dyn\",\"instance_key\":\"\",\"c_symbol\":\"coax_p_b_dyn\",\"file\":\"app.coax\",\"line\":8,\"declared_stack_bound\":128,\"status\":\"dynamic_frame\",\"self_bytes\":24,\"max_total_bytes\":null,\"within_bound\":false,\"unbounded_reason\":\"dynamic stack frame in 'b_dyn' (dynamic,bounded)\",\"witness_chain\":[{\"proc\":\"b_dyn\",\"c_symbol\":\"coax_p_b_dyn\",\"kind\":\"coax\",\"file\":\"app.coax\",\"line\":8,\"self_bytes\":24,\"cumulative_bytes\":24}]}],\"summary\":{\"root_count\":4,\"bounded_count\":1,\"recursive_count\":1,\"dynamic_frame_count\":1,\"foreign_unbounded_count\":1,\"violated_bound_count\":3}}\n";
+  #assert r_json.status == SSU_OK && cast(string)(obuf[0..<r_json.json_len]) == want_js;
+
+  // parallel_for worker verification: seq 0 (unbounded), seq 1 (#stack_bound(40) calling leaf_ok(32) with worker 24B -> 56 > 40!), seq 2 (#stack_bound(64) calling b_rec -> recursive callee!)
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 2};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 20};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 22};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 21, next = 25, loc = AG_Loc.{line = 10, column = 1, offset = 100}}; // seq 0: no bound
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 21, next = 26, flags = AG_F_HAS_STACK_BOUND, stack_bound = 40, loc = AG_Loc.{line = 11, column = 1, offset = 110}}; // seq 1: exceeded!
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 23, flags = AG_F_HAS_STACK_BOUND, stack_bound = 64, loc = AG_Loc.{line = 12, column = 1, offset = 120}}; // seq 2: recursive callee!
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 24};
+  ns[2].b = 27;
+  su_pf := [3]SSU_SuRecord.[
+    SSU_SuRecord.{sym = "coax_p_leaf_ok", main_bytes = 32, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_pf_worker_coax_p_leaf_ok_1", main_bytes = 24, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_p_b_rec", main_bytes = 16, qualifier = "static"}
+  ];
+  r_pf := SSU_analyze_and_render(ts[..], ns[..], units[..], fl[..], gens[0..<0], "app.coax",
+                                 all_p[..], b_roots[0..<1], b_roots[0..<0], ef_p[..], ef_e[0..<5],
+                                 ci_procs[0..<0], ci_helpers[0..<0], rt_edges[0..<0], false, "", su_pf[..],
+                                 true, true, false, false, 2, false, "0.9.0", "", "cc", "clang", "arm64",
+                                 sym_b[..], dfs[..], cals[..], g_buf[..], sbn[..], ed_b[..], sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..],
+                                 cpar[..], cq2[..], ctmp[..], pbuf[..], stps[..], diags[..], mbuf[..], obuf[..]);
+  #assert r_pf.status == SSU_BOUNDS_FAILED && r_pf.diag_count == 2;
+  #assert CNP_diag_msg(mbuf[..], diags[0]) == "stack bound of parallel_for worker exceeded: 56 B > 40 B";
+  #assert CNP_diag_msg(mbuf[..], diags[1]) == "stack bound of parallel_for worker (#stack_bound(64)) cannot be verified: reaches recursive callee 'b_rec'";
+}
+
+#test "SSU parser/planner/cycle/witness boundary and exact scratch slice verification" #steps 40000000 {
+  // 1. SSU_sb_err_loc line == 1 vs 0; SSU_first_trimmed_line all spaces "   " -> "" (kills stop > start > -> >=!)
+  p_l1 := AG_Node.{loc = AG_Loc.{line = 9}, stack_bound_loc = AG_Loc.{line = 1}};
+  p_l0 := AG_Node.{loc = AG_Loc.{line = 9}, stack_bound_loc = AG_Loc.{line = 0}};
+  #assert SSU_sb_err_loc(p_l1).line == 1 && SSU_sb_err_loc(p_l0).line == 9;
+  #assert SSU_first_trimmed_line("   \t ") == "";
+
+  // 2. SSU_parse_su_text: tab at index 0 ("\t16\tstatic"), tabs at 0 & 1 ("\t\tstatic"), colon at 0 (":s\t8\tstatic"),
+  // dot at 0 (".cold\t8\tstatic"), trailing newline vs no trailing newline, and 1-char lookup!
+  recs: [6]SSU_SuRecord;
+  ebuf: [256]u8;
+  #assert SSU_parse_su_text("\t16\tstatic", recs[..], ebuf[..]).err_msg == "empty field in -fstack-usage record: '\t16\tstatic'";
+  #assert SSU_parse_su_text("\t\tstatic", recs[..], ebuf[..]).err_msg == "empty field in -fstack-usage record: '\t\tstatic'";
+  sp_c := SSU_parse_su_text(":x\t8\tstatic\n.cold\t16\tstatic\n", recs[..], ebuf[..]);
+  #assert sp_c.ok && sp_c.count == 2 && recs[0].sym == "x" && recs[0].main_bytes == 8 && recs[1].sym == "" && recs[1].part_bytes == 16;
+  #assert SSU_su_lookup(recs[0..<2], "x") == 0;
+
+  // 3. SSU_stmt_has_pf_sb: non-matching tree with block -> parallel_for(no bound) -> return (walks, pushes, pops to 0, returns 0!)
+  // plus block with flag AG_F_HAS_STACK_BOUND (not parallel_for -> must NOT return 1!)
+  ns: [35]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_RETURN, flags = AG_F_HAS_STACK_BOUND};
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 1, next = 1}; // no AG_F_HAS_STACK_BOUND on pf itself!
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 2, flags = AG_F_HAS_STACK_BOUND};
+  stk: [4]SSU_Frame;
+  #assert SSU_stmt_has_pf_sb(ns[..], 1, stk[0..<1]) == 0;
+  #assert SSU_stmt_has_pf_sb(ns[..], 3, stk[0..<3]) == 0;
+  ns[4] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, flags = AG_F_HAS_STACK_BOUND};
+  ns[2].next = 4; // second child of block 3 is pf with bound -> requires pushing/popping child 2 first!
+  #assert SSU_stmt_has_pf_sb(ns[..], 3, stk[0..<3]) == 1;
+
+  // 4. SSU_plan_roots:
+  // - foreign "main", check_unit "main", is_check_node "main", non-"main" product proc -> has_main MUST be false!
+  // - unsorted 3 report_roots & 3 bound_roots -> verifies SSU_sort_all_indices orders all 3!
+  // - 1-char selected="q" at index 0 vs index 1!
+  // - exact buffer sizes vs 1-short on out_report_roots, out_bound_roots, out_keep_pids, and enforce_bounds=false with has_parallel_for=true!
+  units := [1]AG_Unit.[AG_Unit.{canonical = "u.coax", begin = 0, end_offset = 200}];
+  fl := [1]int.[1];
+  gens: [1]CNP_GenRegion;
+  chk: [35]bool;
+  chk[12] = true;
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "main", flags = AG_F_FLAG2};
+  ns[11] = AG_Node.{kind = AG_TAG_PROC, name = "main", flags = AG_F_CHECK_UNIT};
+  ns[12] = AG_Node.{kind = AG_TAG_PROC, name = "main"};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "z_sb", flags = AG_F_HAS_STACK_BOUND | AG_F_ROOT_SOURCE | AG_F_FLAG};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "m_sb", flags = AG_F_HAS_STACK_BOUND | AG_F_ROOT_SOURCE | AG_F_FLAG};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, name = "a_sb", flags = AG_F_HAS_STACK_BOUND};
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, name = "q", b = 3}; // has pf with stack_bound!
+  fp_f := [4]int.[10, 11, 12, 16];
+  efp := [4]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 13}, EFF_ProcEntry.{proc_id = 14}, EFF_ProcEntry.{proc_id = 15}, EFF_ProcEntry.{proc_id = 16}];
+  oa: [4]int; orp: [4]int; obn: [4]int; okp: [4]int;
+  // Exact slice count == 4 succeeds; 3 fails on each of orp, obn, okp!
+  pl := SSU_plan_roots(ns[..], efp[..], fp_f[..], chk[..], units[..], fl[..], gens[0..<0], "u.coax", false, true, true, "", stk[..], oa[0..<4], orp[0..<4], obn[0..<4], okp[0..<4]);
+  #assert pl.status == SSU_OK && pl.effective_library && pl.report_count == 3 && pl.bound_count == 3 && pl.keep_count == 4;
+  // Sorted order: a_sb (idx 2), m_sb (idx 1), z_sb (idx 0)!
+  #assert orp[0] == 2 && orp[1] == 1 && orp[2] == 0;
+  #assert obn[0] == 2 && obn[1] == 1 && obn[2] == 0;
+  #assert SSU_plan_roots(ns[..], efp[..], fp_f[..], chk[..], units[..], fl[..], gens[0..<0], "u.coax", false, true, true, "", stk[..], oa[..], orp[0..<3], obn[..], okp[..]).status == SSU_OVERFLOW;
+  #assert SSU_plan_roots(ns[..], efp[..], fp_f[..], chk[..], units[..], fl[..], gens[0..<0], "u.coax", false, true, true, "", stk[..], oa[..], orp[..], obn[0..<3], okp[..]).status == SSU_OVERFLOW;
+  #assert SSU_plan_roots(ns[..], efp[..], fp_f[..], chk[..], units[..], fl[..], gens[0..<0], "u.coax", false, true, true, "", stk[..], oa[..], orp[..], obn[..], okp[0..<3]).status == SSU_OVERFLOW;
+  // enforce_bounds == false with has_parallel_for == true -> keep_count is ONLY report_roots (3, NOT 4!), and bound-only root not in report_roots when selected=="q":
+  pl_noenf := SSU_plan_roots(ns[..], efp[..], fp_f[..], chk[..], units[..], fl[..], gens[0..<0], "u.coax", false, true, false, "", stk[..], oa[..], orp[..], obn[..], okp[..]);
+  #assert pl_noenf.keep_count == 3;
+  // Selected "q" with enforce_bounds=true -> report=[3], bound=[2,1,0], keep=[q, a_sb, m_sb, z_sb] = 4 (verifies bound_roots loop adds to keep_pids!)
+  pl_q := SSU_plan_roots(ns[..], efp[..], fp_f[..], chk[..], units[..], fl[..], gens[0..<0], "u.coax", false, false, true, "q", stk[..], oa[..], orp[..], obn[..], okp[..]);
+  #assert pl_q.status == SSU_OK && pl_q.report_count == 1 && orp[0] == 3 && pl_q.keep_count == 4;
+  // 1-char selected at index 0:
+  ns[13].name = "x";
+  pl_x0 := SSU_plan_roots(ns[..], efp[..], fp_f[..], chk[..], units[..], fl[..], gens[0..<0], "u.coax", false, false, false, "x", stk[..], oa[..], orp[..], obn[..], okp[..]);
+  #assert pl_x0.status == SSU_OK && pl_x0.report_count == 1 && orp[0] == 0;
+
+  // 5. SSU_shortest_self_cycle (directed 3-hop 0->2->1->0 non-palindrome + diamond 0->1->3, 0->2->3->0 + pre-dirty cp[0] + exact scratch)
+  ed_dir := [5]SB_Edge.[
+    SB_Edge.{from = 3, to = 0}, // non-matching e.from!
+    SB_Edge.{from = 0, to = 1}, SB_Edge.{from = 0, to = 2},
+    SB_Edge.{from = 1, to = 3}, SB_Edge.{from = 2, to = 3}
+  ];
+  cp4 := [4]int.[99, 99, 99, 99]; cq4: [4]int; ct5: [5]int;
+  sc4 := SSU_shortest_self_cycle(4, ed_dir[..], 0, cp4[0..<4], cq4[0..<4], ct5[0..<5]);
+  #assert sc4 == 4 && ct5[0] == 0 && ct5[1] == 1 && ct5[2] == 3 && ct5[3] == 0;
+  // Acyclic with pre-dirty cp4[0] = 99
+  cp4 = [4]int.[99, 99, 99, 99];
+  #assert SSU_shortest_self_cycle(4, ed_dir[1..<5], 0, cp4[..], cq4[..], ct5[..]) == 0 && cp4[0] == -2;
+
+  // 6. SSU_path_from_root & SSU_best_cycle_chain:
+  // - SSU_path_from_root exact fit vs 1-short on rev_tmp and out_path
+  bp3 := [3]int.[-1, 0, 1];
+  rt3: [3]int; op3: [3]int;
+  #assert SSU_path_from_root(bp3[..], 2, rt3[0..<2], op3[..]) == -1;
+  #assert SSU_path_from_root(bp3[..], 2, rt3[0..<3], op3[0..<2]) == -1;
+  #assert SSU_path_from_root(bp3[..], 2, rt3[0..<3], op3[0..<3]) == 3 && op3[0] == 0 && op3[1] == 1 && op3[2] == 2;
+
+  // - SSU_best_cycle_chain:
+  //   node 0 unreached (-2); root is 1 (-1);
+  //   1 -> 2 (z_self: dist 1 + cyc 1 = 2), 1 -> 3 (a_self: dist 1 + cyc 1 = 2 -> wins over z_self!), 1 -> 4 (m_self: dist 1 + cyc 1 = 2 -> loses to a_self, testing best_anchor = 3!);
+  //   AND test equal-total_edges cyc_edges tie-break: 1 -> 2 -> 5 -> 2 (dist 1 + cyc 2 = 3) vs 1 -> 3 -> 4 -> 4 (dist 2 + cyc 1 = 3 -> wins on cyc_edges 1 < 2!)
+  cg6 := [6]SSU_GraphNode.[
+    SSU_GraphNode.{proc_name = "unrch"}, SSU_GraphNode.{proc_name = "root"},
+    SSU_GraphNode.{proc_name = "z_n"}, SSU_GraphNode.{proc_name = "a_n"},
+    SSU_GraphNode.{proc_name = "m_n"}, SSU_GraphNode.{proc_name = "p_n"}
+  ];
+  bq6 := [6]int.[1, 2, 3, 4, 5, 0];
+  bp6 := [6]int.[-2, -1, 1, 1, 1, 2];
+  edc_a := [6]SB_Edge.[
+    SB_Edge.{from = 1, to = 2}, SB_Edge.{from = 1, to = 3}, SB_Edge.{from = 1, to = 4},
+    SB_Edge.{from = 2, to = 2}, SB_Edge.{from = 3, to = 3}, SB_Edge.{from = 4, to = 4}
+  ];
+  cp6: [6]int; cq6: [6]int; ct7: [7]int; och13: [13]int;
+  bca := SSU_best_cycle_chain(cg6[..], edc_a[..], bq6[..], bp6[..], cp6[0..<6], cq6[0..<6], ct7[0..<7], och13[0..<13]);
+  #assert bca == 3 && och13[0] == 1 && och13[1] == 3 && och13[2] == 3;
+  // Equal total_edges=3, cyc_edges=2 (at node 2: 2->5->2, dist 1 + 2 = 3) vs cyc_edges=1 (at node 4, child of 3: 4->4, dist 2 + 1 = 3)!
+  bp6_b := [6]int.[-2, -1, 1, 1, 3, 2];
+  bq6_b := [6]int.[1, 2, 3, 5, 4, 0];
+  edc_b := [6]SB_Edge.[
+    SB_Edge.{from = 1, to = 2}, SB_Edge.{from = 1, to = 3}, SB_Edge.{from = 3, to = 4},
+    SB_Edge.{from = 2, to = 5}, SB_Edge.{from = 5, to = 2}, SB_Edge.{from = 4, to = 4}
+  ];
+  bcb := SSU_best_cycle_chain(cg6[..], edc_b[..], bq6_b[..], bp6_b[..], cp6[..], cq6[..], ct7[..], och13[..]);
+  #assert bcb == 4 && och13[0] == 1 && och13[1] == 3 && och13[2] == 4 && och13[3] == 4;
+  for m: 0..<6 {
+    ql := ifx m == 0 then 5 else 6;
+    pl2 := ifx m == 1 then 5 else 6;
+    cpl := ifx m == 2 then 5 else 6;
+    cql := ifx m == 3 then 5 else 6;
+    ctl := ifx m == 4 then 6 else 7;
+    ocl := ifx m == 5 then 12 else 13;
+    #assert SSU_best_cycle_chain(cg6[..], edc_a[..], bq6[0..<ql], bp6[0..<pl2], cp6[0..<cpl], cq6[0..<cql], ct7[0..<ctl], och13[0..<ocl]) == -1;
+  }
+}
+
+#test "SSU_build_graph, SSU_eval_root_steps, and SSU_analyze_and_render exhaustive edge & overflow verification" #steps 50000000 {
+  // 1. SSU_build_witness_steps & SSU_eval_root_steps:
+  // - non-terminal foreign node (wrapper=16, native=32, self=48) calling big_leaf(64 > 32):
+  //   in bounded_mode=true -> step_self = 16, cum = 16 + 64 = 80!
+  //   in bounded_mode=false (when big_leaf is dynamic/recursive) -> step_self = 48!
+  // - 0-byte helper not in su vs 8-byte helper not in su vs 0-byte dynamic helper not in su (only 0B non-dyn not-in-su is skipped!)
+  // - foreign root reaching recursive cycle -> has_within_bound = false!
+  // - steps_out / path_buf exact fit vs 1-short -> SB_INVALID_GRAPH!
+  w_gns := [6]SSU_GraphNode.[
+    SSU_GraphNode.{proc_name = "f_root", c_symbol = "f_root", self_bytes = 48, wrapper_bytes = 16, native_bound = 32, is_foreign = true, has_bound = true},
+    SSU_GraphNode.{proc_name = "h_skip", c_symbol = "h_skip", self_bytes = 0, is_runtime_helper = true, in_su = false},
+    SSU_GraphNode.{proc_name = "h_8b", c_symbol = "h_8b", self_bytes = 8, is_runtime_helper = true, in_su = false},
+    SSU_GraphNode.{proc_name = "big_leaf", c_symbol = "big_leaf", self_bytes = 64},
+    SSU_GraphNode.{proc_name = "dyn_leaf", c_symbol = "dyn_leaf", self_bytes = 24, is_dynamic = true, dyn_qualifier = "dyn"},
+    SSU_GraphNode.{proc_name = "rec_leaf", c_symbol = "rec_leaf", self_bytes = 16}
+  ];
+  w_sbn := [6]SB_Node.[
+    SB_Node.{self_bytes = 48, wrapper_bytes = 16, native_bound = 32, is_foreign = true, has_bound = true},
+    SB_Node.{self_bytes = 0, is_helper_notin_su = true},
+    SB_Node.{self_bytes = 8, is_helper_notin_su = true},
+    SB_Node.{self_bytes = 64},
+    SB_Node.{self_bytes = 24, is_dynamic = true},
+    SB_Node.{self_bytes = 16}
+  ];
+  w_ed := [4]SB_Edge.[
+    SB_Edge.{from = 0, to = 1}, SB_Edge.{from = 1, to = 2}, SB_Edge.{from = 2, to = 3},
+    SB_Edge.{from = 5, to = 5}
+  ];
+  sbp: [6]int; sbq: [6]int; sbi: [6]int; sbb: [6]s64; sbnx: [6]int;
+  cpar: [6]int; cq: [6]int; ctmp: [7]int; pbuf: [13]int; stps: [6]SSU_WitnessStep;
+
+  // Bounded: 0 -> 1(skipped) -> 2(8B) -> 3(64B): 3 witness steps (0=16B, 2=8B, 3=64B -> cum=88B)!
+  ev_b := SSU_eval_root_steps(w_gns[..], w_sbn[..], w_ed[0..<3], 0, sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cpar[..], cq[..], ctmp[..], pbuf[0..<4], stps[0..<3]);
+  #assert ev_b.status == SB_BOUNDED && ev_b.step_count == 3 && stps[0].self_bytes == 16 && stps[1].self_bytes == 8 && stps[2].cumulative_bytes == 88;
+  #assert SSU_eval_root_steps(w_gns[..], w_sbn[..], w_ed[0..<3], 0, sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cpar[..], cq[..], ctmp[..], pbuf[0..<3], stps[..]).status == SB_INVALID_GRAPH;
+  #assert SSU_eval_root_steps(w_gns[..], w_sbn[..], w_ed[0..<3], 0, sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cpar[..], cq[..], ctmp[..], pbuf[..], stps[0..<2]).status == SB_INVALID_GRAPH;
+
+  // Foreign root 0 reaching dynamic node 4 (0 -> 4): bounded_mode=false -> stps[0].self_bytes == 48 (NOT 16!), has_within_bound == false!
+  ed_04 := [1]SB_Edge.[SB_Edge.{from = 0, to = 4}];
+  ev_d := SSU_eval_root_steps(w_gns[..], w_sbn[..], ed_04[..], 0, sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cpar[..], cq[..], ctmp[..], pbuf[0..<2], stps[0..<2]);
+  #assert ev_d.status == SB_DYNAMIC_FRAME && !ev_d.has_within_bound && stps[0].self_bytes == 48;
+  #assert SSU_eval_root_steps(w_gns[..], w_sbn[..], ed_04[..], 0, sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cpar[..], cq[..], ctmp[..], pbuf[0..<1], stps[..]).status == SB_INVALID_GRAPH;
+  #assert SSU_eval_root_steps(w_gns[..], w_sbn[..], ed_04[..], 0, sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cpar[..], cq[..], ctmp[..], pbuf[..], stps[0..<1]).status == SB_INVALID_GRAPH;
+
+  // Foreign root 0 reaching recursive node 5 (0 -> 5 -> 5): bounded_mode=false -> stps[0].self_bytes == 48, has_within_bound == false!
+  ed_05 := [2]SB_Edge.[SB_Edge.{from = 0, to = 5}, SB_Edge.{from = 5, to = 5}];
+  ev_r := SSU_eval_root_steps(w_gns[..], w_sbn[..], ed_05[..], 0, sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cpar[..], cq[..], ctmp[..], pbuf[0..<13], stps[0..<3]);
+  #assert ev_r.status == SB_RECURSIVE && !ev_r.has_within_bound && stps[0].self_bytes == 48;
+  #assert SSU_eval_root_steps(w_gns[..], w_sbn[..], ed_05[..], 0, sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cpar[..], cq[..], ctmp[..], pbuf[0..<12], stps[..]).status == SB_INVALID_GRAPH;
+  #assert SSU_eval_root_steps(w_gns[..], w_sbn[..], ed_05[..], 0, sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cpar[..], cq[..], ctmp[..], pbuf[..], stps[0..<2]).status == SB_INVALID_GRAPH;
+
+  // Invalid graph (root = -1)
+  #assert SSU_eval_root_steps(w_gns[..], w_sbn[..], ed_04[..], 0, sbp[0..<1], sbq[..], sbi[..], sbb[..], sbnx[..], cpar[..], cq[..], ctmp[..], pbuf[..], stps[..]).status == SB_INVALID_GRAPH;
+  fpi := [2]int.[3, 5];
+  #assert SSU_find_proc_idx(fpi[..], 0) == -1 && SSU_find_proc_idx(fpi[..], -1) == -1;
+  #assert SSU_edge_less(w_gns[..], SB_Edge.{from = 0, to = 0}, SB_Edge.{from = 0, to = 0}) == false;
+
+  // 2. SSU_build_graph & SSU_analyze_and_render:
+  // - units.count == 0 -> entry_canon = fallback_path ("fb_entry.coax")!
+  // - cinfo_procs[0] foreign (with dynamic wrapper at su_recs[0]!), cinfo_procs[1] non-foreign (with 2 helpers at helper_off=1, helper_len=2!),
+  //   export_c proc without cinfo, 1-char bpf name2="k" proc without cinfo, two coax_p_ procs (tests sym_pos advancing across two names & exact sym_buf fit!)
+  // - main wrapper: test s1-only dynamic AND s2-only dynamic!
+  // - contract_head with binary expr (a = CALL(p_bpf), b = CALL(unlisted_99)) + empty clause (a = 0)!
+  // - ef_edges with out-of-range index, tx entry, and unlisted proc_id!
+  // - rt_edges sharing helper symbols (tests idx1 != total_nodes and idx2 != total_nodes dedup!)
+  ts: [3]AG_Type; ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  u0: [1]AG_Unit; fl0: [1]int; gens: [1]CNP_GenRegion;
+  ns: [35]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "f_ci0", flags = AG_F_FLAG2 | AG_F_HAS_STACK_BOUND, stack_bound = 32}; // cinfo[0], dynamic wrapper at su_recs[0]!
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "c_ci1", contract_head = 20}; // cinfo[1], custom c_symbol="custom_c1", contract calls p_bpf(4) & 99!
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, name = "p_exp", flags = AG_F_FLAG};  // export_c -> c_symbol = "p_exp"
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, name = "p_bpf", name2 = "k"};        // 1-char bpf -> c_symbol = "p_bpf"
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "p1"};                        // coax_p_p1 (9 bytes)
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "p2"};                        // coax_p_p2 (9 bytes -> total 18 bytes in sym_buf!)
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "main"};                      // main wrapper!
+  // Contract clauses on ns[2]: clause 20 (a=0 skipped!) -> clause 21 (a = binary 22(CALL 4, CALL 99))
+  ns[20] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 0, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 23, b = 24};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 4};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 99};
+
+  ap := [7]int.[1, 2, 3, 4, 5, 6, 7];
+  efp := [9]EFF_ProcEntry.[
+    EFF_ProcEntry.{proc_id = 1}, EFF_ProcEntry.{proc_id = 2}, EFF_ProcEntry.{proc_id = 3}, EFF_ProcEntry.{proc_id = 4},
+    EFF_ProcEntry.{proc_id = 5}, EFF_ProcEntry.{proc_id = 6}, EFF_ProcEntry.{proc_id = 7},
+    EFF_ProcEntry.{is_tx = true, proc_id = 1}, EFF_ProcEntry.{proc_id = 99}
+  ];
+  efe := [6]EF_Edge.[
+    EF_Edge.{from = -1, to = 0}, EF_Edge.{from = 0, to = 99}, // invalid indices ignored
+    EF_Edge.{from = 7, to = 0}, EF_Edge.{from = 0, to = 7},   // tx ignored
+    EF_Edge.{from = 1, to = 8},                               // unlisted proc 99 ignored
+    EF_Edge.{from = 2, to = 4}                                // p_exp -> p1 (p1 is index 4 in ap!)
+  ];
+  ci_h := [3]string.["ign0", "rt_a", "rt_b"];
+  ci_p := [2]SSU_ProcCInfo.[
+    SSU_ProcCInfo.{proc_id = 1, c_symbol = "c_f_ci0", wrapper_c_symbol = "w_f0"},
+    SSU_ProcCInfo.{proc_id = 2, c_symbol = "custom_c1", helper_off = 1, helper_len = 2}
+  ];
+  rte := [2]SSU_HelperEdge.[
+    SSU_HelperEdge.{caller = "rt_a", callee = "rt_b"},
+    SSU_HelperEdge.{caller = "rt_a", callee = "rt_b"} // duplicate exercises idx1 != total_nodes & idx2 != total_nodes!
+  ];
+  sur := [5]SSU_SuRecord.[
+    SSU_SuRecord.{sym = "w_f0", main_bytes = 16, is_dynamic = true, qualifier = "dyn_w0"}, // index 0!
+    SSU_SuRecord.{sym = "p_bpf", main_bytes = 40, qualifier = "static"},
+    SSU_SuRecord.{sym = "rt_a", main_bytes = 8, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_p_p1", main_bytes = 24, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_um", main_bytes = 32, is_dynamic = true, qualifier = "dyn_m2"} // main_body_symbol only (s1 < 0, s2 >= 0, d2 = true!)
+  ];
+
+  symb: [18]u8; dfs: [4]SSU_Frame; gn_b: [9]SSU_GraphNode; sbn_b: [9]SB_Node; ed_b: [16]SB_Edge;
+  gc := SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb_entry.coax", ap[..], efp[..], efe[..],
+                        ci_p[..], ci_h[..], rte[..], true, "coax_um", sur[..], symb[0..<18], dfs[0..<2], gn_b[0..<9], sbn_b[0..<9], ed_b[..]);
+  #assert gc.ok && gc.node_count == 9;
+  #assert gn_b[0].c_symbol == "c_f_ci0" && gn_b[0].wrapper_bytes == 16 && gn_b[0].is_dynamic && gn_b[0].dyn_qualifier == "dyn_w0";
+  #assert gn_b[1].c_symbol == "custom_c1" && gn_b[2].c_symbol == "p_exp" && gn_b[3].c_symbol == "p_bpf";
+  #assert gn_b[4].c_symbol == "coax_p_p1" && gn_b[5].c_symbol == "coax_p_p2";
+  #assert gn_b[6].c_symbol == "main" && gn_b[6].self_bytes == 32 && gn_b[6].in_su && gn_b[6].is_dynamic && gn_b[6].dyn_qualifier == "dyn_m2";
+  #assert gn_b[7].file == "fb_entry.coax" && gn_b[7].in_su && !sbn_b[7].is_helper_notin_su && sbn_b[8].is_helper_notin_su;
+
+  // Buffer 1-short refusals on SSU_build_graph:
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[..], true, "coax_um", sur[..], symb[0..<17], dfs[..], gn_b[..], sbn_b[..], ed_b[..]).ok;
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[..], true, "coax_um", sur[..], symb[..], dfs[0..<1], gn_b[..], sbn_b[..], ed_b[..]).ok;
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[..], true, "coax_um", sur[..], symb[..], dfs[0..<0], gn_b[..], sbn_b[..], ed_b[..]).ok;
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[..], true, "coax_um", sur[..], symb[..], dfs[..], gn_b[0..<6], sbn_b[..], ed_b[..]).ok;
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[..], true, "coax_um", sur[..], symb[..], dfs[..], gn_b[0..<9], sbn_b[0..<8], ed_b[..]).ok;
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[..], true, "coax_um", sur[..], symb[..], dfs[..], gn_b[0..<7], sbn_b[..], ed_b[..]).ok; // idx1 overflow
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[..], true, "coax_um", sur[..], symb[..], dfs[..], gn_b[0..<8], sbn_b[..], ed_b[..]).ok; // idx2 overflow
+  for e_lim: 0..<5 {
+    #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[..], true, "coax_um", sur[..], symb[..], dfs[..], gn_b[..], sbn_b[..], ed_b[0..<e_lim]).ok;
+  }
+  bad_ci1 := [1]SSU_ProcCInfo.[SSU_ProcCInfo.{proc_id = 2, helper_off = -1, helper_len = 1}];
+  bad_ci2 := [1]SSU_ProcCInfo.[SSU_ProcCInfo.{proc_id = 2, helper_off = 0, helper_len = -1}];
+  bad_ci3 := [1]SSU_ProcCInfo.[SSU_ProcCInfo.{proc_id = 2, helper_off = 2, helper_len = 2}];
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], bad_ci1[..], ci_h[..], rte[0..<0], true, "coax_um", sur[..], symb[..], dfs[..], gn_b[..], sbn_b[..], ed_b[..]).ok;
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], bad_ci2[..], ci_h[..], rte[0..<0], true, "coax_um", sur[..], symb[..], dfs[..], gn_b[..], sbn_b[..], ed_b[..]).ok;
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], bad_ci3[..], ci_h[..], rte[0..<0], true, "coax_um", sur[..], symb[..], dfs[..], gn_b[..], sbn_b[..], ed_b[..]).ok;
+  // Also helper added ONLY via cinfo_procs (when rt_edges is empty) + overflow on hidx!
+  #assert !SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[0..<0], true, "coax_um", sur[..], symb[..], dfs[..], gn_b[0..<8], sbn_b[..], ed_b[..]).ok;
+
+  // 3. SSU_analyze_and_render:
+  // - Render JSON on [0 (dyn), 1 (bounded: custom_c1 -> p_bpf = 40B via contract!), 6 (dyn)] -> 2 dynamic_frame_count, 0 foreign_unbounded_count!
+  // - Release profile via (!development, opt=0) AND via (development=true, opt=1)!
+  // - Invalid indices / graphs / overflows on bound_roots, parallel_for, and report_roots!
+  symb_big: [64]u8;
+  cals: [8]CNP_Callee; sbp2: [16]int; sbq2: [16]int; sbi2: [16]int; sbb2: [16]s64; sbnx2: [16]int;
+  cp2: [16]int; cq2: [16]int; ct2: [17]int; pb2: [33]int; stp2: [16]SSU_WitnessStep;
+  diags: [8]CNP_Diag; mbuf: [2048]u8; obuf: [8192]u8;
+  rep3 := [3]int.[0, 1, 6];
+  bnd0: [1]int;
+  rj2 := SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb.coax", ap[..], rep3[..], bnd0[0..<0], efp[..], efe[..],
+                                ci_p[..], ci_h[..], rte[0..<0], true, "coax_um", sur[..], false, false, false, false, 0, true,
+                                "0.9", "", "cc", "v", "t", symb_big[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..],
+                                sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]);
+  sj2 := cast(string)(obuf[0..<rj2.json_len]);
+  #assert rj2.status == SSU_OK && SSU_has_substr(sj2, "\"bounded_count\":1,\"recursive_count\":0,\"dynamic_frame_count\":2,\"foreign_unbounded_count\":0,\"violated_bound_count\":0}}\n");
+
+  // development=true, optimization=1 -> profile:"release", opt_flag:"-O1"
+  rj_o1 := SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb.coax", ap[..], rep3[1..<2], bnd0[0..<0], efp[..], efe[..],
+                                  ci_p[..], ci_h[..], rte[0..<0], false, "", sur[..], false, false, false, true, 1, true,
+                                  "0.9", "", "cc", "v", "t", symb_big[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..],
+                                  sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]);
+  #assert rj_o1.status == SSU_OK && SSU_has_substr(cast(string)(obuf[0..<rj_o1.json_len]), "\"profile\":\"release\",\"opt_flag\":\"-O1\"");
+
+  // SSU_OVERFLOW & SSU_INVALID paths in SSU_analyze_and_render + isolated parallel_for pass / exceeded / bad-callee / overflows!
+  bad_idx := [1]int.[-1];
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], rep3[..], bad_idx[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[0..<0], false, "", sur[..], false, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb[0..<1], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_OVERFLOW;
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], rep3[..], bad_idx[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[0..<0], false, "", sur[..], false, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb_big[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_INVALID;
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], bad_idx[..], bnd0[0..<0], efp[..], efe[..], ci_p[..], ci_h[..], rte[0..<0], false, "", sur[..], false, false, false, false, 0, true, "0.9", "", "cc", "v", "t", symb_big[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_INVALID;
+  // SB_INVALID_GRAPH via short sbp2[0..<1] on bound_roots and on report_roots:
+  ok_idx0 := [1]int.[0];
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], rep3[..], ok_idx0[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[0..<0], false, "", sur[..], false, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb_big[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..], sbp2[0..<1], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_INVALID;
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], ok_idx0[..], bnd0[0..<0], efp[..], efe[..], ci_p[..], ci_h[..], rte[0..<0], false, "", sur[..], false, false, false, false, 0, true, "0.9", "", "cc", "v", "t", symb_big[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..], sbp2[0..<1], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_INVALID;
+  // dst[0].overflow on bound_roots (diags[0..<0]):
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap[..], rep3[..], ok_idx0[..], efp[..], efe[..], ci_p[..], ci_h[..], rte[0..<0], false, "", sur[..], false, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb_big[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[0..<0], mbuf[..], obuf[..]).status == SSU_OVERFLOW;
+
+  // Isolated parallel_for worker tests on ap[3] (p_bpf, index 3) AND ap[0] (foreign with b != 0 skipped!):
+  ns[1].b = 30; // foreign proc with b != 0 MUST be skipped!
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5, next = 29}; // calls p1 (24 B)
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 99};           // unlisted proc ignored!
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 28, next = 31};   // Wait: CALL with next? Put in BLOCK: stmt 30 (CALL 5) -> stmt 31 (CALL 99)!
+  ns[28].next = 0;
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 29};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 30};
+  // Worker at index 0 of a 1-proc slice [p_bpf, p1] where worker is NOT in su (self_b = 0) + callee p1 (24 B) == stack_bound 24 B -> PASSES!
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 32, flags = AG_F_HAS_STACK_BOUND, stack_bound = 24};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 33};
+  ns[4].b = 34;
+  ap_pf := [3]int.[4, 5, 1]; // index 0 = p_bpf (coax with pf!), index 1 = p1 (24 B), index 2 = f_ci0 (foreign with b=30 skipped!)
+  efp_pf := [3]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 4}, EFF_ProcEntry.{proc_id = 5}, EFF_ProcEntry.{proc_id = 1}];
+  // Exact pass (self_b 0 + max_cal 24 == 24; depth is 34->33->32->30 = 4 frames):
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_pf[..], ok_idx0[..], bnd0[0..<0], efp_pf[..], efe[0..<0], ci_p[0..<1], ci_h[0..<0], rte[0..<0], false, "", sur[..], true, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb[..], dfs[0..<4], cals[0..<2], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_OK;
+  // dfs_stack 1-short (dfs[0..<3]), callees_buf 1-short (cals[0..<1]), steps_buf 0-len (SB_INVALID_GRAPH -> SSU_INVALID):
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_pf[..], ok_idx0[..], bnd0[0..<0], efp_pf[..], efe[0..<0], ci_p[0..<1], ci_h[0..<0], rte[0..<0], false, "", sur[..], true, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb[..], dfs[0..<3], cals[0..<2], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_OVERFLOW;
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_pf[..], ok_idx0[..], bnd0[0..<0], efp_pf[..], efe[0..<0], ci_p[0..<1], ci_h[0..<0], rte[0..<0], false, "", sur[..], true, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb[..], dfs[0..<4], cals[0..<1], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_OVERFLOW;
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_pf[..], ok_idx0[..], bnd0[0..<0], efp_pf[..], efe[0..<0], ci_p[0..<1], ci_h[0..<0], rte[0..<0], false, "", sur[..], true, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb[..], dfs[0..<4], cals[0..<2], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[0..<0], diags[..], mbuf[..], obuf[..]).status == SSU_INVALID;
+  // Isolated exceeded (stack_bound = 23) + diags[0..<0] overflow!
+  ns[33].stack_bound = 23;
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_pf[..], ok_idx0[..], bnd0[0..<0], efp_pf[..], efe[0..<0], ci_p[0..<1], ci_h[0..<0], rte[0..<0], false, "", sur[..], true, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb[..], dfs[0..<4], cals[0..<2], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_BOUNDS_FAILED;
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_pf[..], ok_idx0[..], bnd0[0..<0], efp_pf[..], efe[0..<0], ci_p[0..<1], ci_h[0..<0], rte[0..<0], false, "", sur[..], true, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb[..], dfs[0..<4], cals[0..<2], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[0..<0], mbuf[..], obuf[..]).status == SSU_OVERFLOW;
+  // Isolated bad-callee ONLY (calls f_ci0 = dynamic):
+  ns[28].proc = 1;
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_pf[..], ok_idx0[..], bnd0[0..<0], efp_pf[..], efe[0..<0], ci_p[0..<1], ci_h[0..<0], rte[0..<0], false, "", sur[..], true, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb[..], dfs[0..<4], cals[0..<2], gn_b[..], sbn_b[..], ed_b[..], sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_BOUNDS_FAILED;
+}
+
+#test "SSU final zero-survivor verification over depth-3 DFS, index-0 lookups, and cycle dist" #steps 40000000 {
+  // 1. Depth-3 DFS pop (`sp -= 1` at sp==3 -> 2, NOT 1!):
+  //    blk_root(1) -> blk_mid(2) -> [ret_leaf1(3), pf_match(4)]
+  ns: [30]AG_Node;
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_RETURN, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, flags = AG_F_HAS_STACK_BOUND, stack_bound = 16, c = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 10};
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 3};
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 2};
+  stk3: [3]SSU_Frame;
+  #assert SSU_stmt_has_pf_sb(ns[..], 1, stk3[..]) == 1;
+
+  // 2. SSU_shortest_self_cycle 4-edge cycle 0->1->2->3->0 (clen=5, half=2, swaps 3 & 1; head+=1 & tail+=1!)
+  ed4 := [4]SB_Edge.[
+    SB_Edge.{from = 0, to = 1}, SB_Edge.{from = 1, to = 2},
+    SB_Edge.{from = 2, to = 3}, SB_Edge.{from = 3, to = 0}
+  ];
+  cp4: [4]int; cq4: [4]int; ct5: [5]int;
+  sc5 := SSU_shortest_self_cycle(4, ed4[..], 0, cp4[..], cq4[..], ct5[..]);
+  #assert sc5 == 5 && ct5[0] == 0 && ct5[1] == 1 && ct5[2] == 2 && ct5[3] == 3 && ct5[4] == 0;
+
+  // 3. SSU_best_cycle_chain:
+  // - acyclic returns 0 (kills best_len := 0 -> 1!)
+  // - 0 -> 1 -> 1 (n=2, bfs_parent=[-1, 0], bfs_queue=[0, 1] -> kills bfs_parent[i] != -2 -> -1!)
+  // - dist_u tie-breaker: root 0 -> 1 -> 2 -> 3 -> 3 (dist_u=3 + cyc_edges=1 = 4) vs 0 -> 4 -> 5 -> 4 (dist_u=1 + cyc_edges=2 = 3 < 4 -> picks 4!)
+  cg6 := [6]SSU_GraphNode.[
+    SSU_GraphNode.{proc_name = "r"}, SSU_GraphNode.{proc_name = "a"}, SSU_GraphNode.{proc_name = "b"},
+    SSU_GraphNode.{proc_name = "c"}, SSU_GraphNode.{proc_name = "d"}, SSU_GraphNode.{proc_name = "e"}
+  ];
+  cp6: [6]int; cq6: [6]int; ct7: [7]int; och13: [13]int;
+  bq2 := [2]int.[0, 1]; bp2 := [2]int.[-1, 0];
+  ed_acyc := [1]SB_Edge.[SB_Edge.{from = 0, to = 1}];
+  #assert SSU_best_cycle_chain(cg6[0..<2], ed_acyc[..], bq2[..], bp2[..], cp6[..], cq6[..], ct7[..], och13[..]) == 0;
+  ed_011 := [2]SB_Edge.[SB_Edge.{from = 0, to = 1}, SB_Edge.{from = 1, to = 1}];
+  #assert SSU_best_cycle_chain(cg6[0..<2], ed_011[..], bq2[..], bp2[..], cp6[..], cq6[..], ct7[..], och13[..]) == 3;
+  bq6 := [6]int.[0, 1, 4, 2, 5, 3];
+  bp6 := [6]int.[-1, 0, 1, 2, 0, 4];
+  ed_dist := [7]SB_Edge.[
+    SB_Edge.{from = 0, to = 1}, SB_Edge.{from = 1, to = 2}, SB_Edge.{from = 2, to = 3}, SB_Edge.{from = 3, to = 3},
+    SB_Edge.{from = 0, to = 4}, SB_Edge.{from = 4, to = 5}, SB_Edge.{from = 5, to = 4}
+  ];
+  bcd := SSU_best_cycle_chain(cg6[..], ed_dist[..], bq6[..], bp6[..], cp6[..], cq6[..], ct7[..], och13[..]);
+  #assert bcd == 4 && och13[0] == 0 && och13[1] == 4 && och13[2] == 5 && och13[3] == 4;
+
+  // 4. SSU_build_witness_steps 2-node path [foreign, leaf] (plen=2: k+1 < 2 -> 1 -> 2 killed!)
+  // & SSU_sort_dedup_edges count=1 and count=2 distinct
+  st2: [2]SSU_WitnessStep;
+  fg2 := [2]SSU_GraphNode.[
+    SSU_GraphNode.{proc_name = "fw", self_bytes = 48, wrapper_bytes = 16, is_foreign = true},
+    SSU_GraphNode.{proc_name = "lf", self_bytes = 64}
+  ];
+  rp2 := [2]int.[0, 1];
+  #assert SSU_build_witness_steps(fg2[..], rp2[..], true, st2[..]) == 2 && st2[0].self_bytes == 16 && st2[1].cumulative_bytes == 80;
+  ed_u2 := [2]SB_Edge.[SB_Edge.{from = 0, to = 1}, SB_Edge.{from = 1, to = 0}];
+  #assert SSU_sort_dedup_edges(fg2[..], ed_u2[0..<1], 1) == 1;
+  #assert SSU_sort_dedup_edges(fg2[..], ed_u2[..], 2) == 2;
+
+  // 5. SSU_build_graph & SSU_analyze_and_render index-0 lookups & depth-3 contract/pf walks:
+  // - all_procs[0..<0] with rt_edges & cinfo_procs (idx1==0, idx2==1, hidx==0!)
+  // - su_recs[0] = "rt_h0" (sidx==0 in SSU_ensure_helper!) and "rt_h1" not in su (sb==0!)
+  // - non-foreign proc at all_procs[0] AND cinfo_procs[0] (ci_idx==0, u==0, i==0!), with helper_len=2 (hk=0 & hk=1 both contributing via rt_edges!),
+  //   depth-3 contract expr BINARY(BINARY(INT, INT), CALL(target=all_procs[1])) (sp==3->2 pop in contract walk!),
+  //   ef_edge targeting v==0 (1 -> 0? No, keep DAG: 2 -> 0 where 0 is leaf_0!),
+  //   main wrapper with s1==-1, s2==0 static AND s1==0, s2==-1 static!
+  ts: [2]AG_Type; ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  u0: [1]AG_Unit; fl0: [1]int; gens: [1]CNP_GenRegion;
+  symb: [64]u8; dfs: [8]SSU_Frame; gn_b: [8]SSU_GraphNode; sbn_b: [8]SB_Node; ed_b: [16]SB_Edge;
+
+  // 5a: 0-proc graph with rt_edges & cinfo_procs (idx1==0, hidx==0)
+  ap_empty: [1]int; efp_empty: [1]EFF_ProcEntry; efe_empty: [1]EF_Edge;
+  sur_h := [1]SSU_SuRecord.[SSU_SuRecord.{sym = "rt_h0", main_bytes = 16, qualifier = "static"}];
+  rte_h := [1]SSU_HelperEdge.[SSU_HelperEdge.{caller = "rt_h0", callee = "rt_h1"}];
+  cih_h := [1]string.["rt_only"];
+  cip_h := [1]SSU_ProcCInfo.[SSU_ProcCInfo.{proc_id = 99, helper_off = 0, helper_len = 1}];
+  gc_h0 := SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_empty[0..<0], efp_empty[0..<0], efe_empty[0..<0],
+                           cip_h[0..<0], cih_h[0..<0], rte_h[..], false, "", sur_h[..], symb[..], dfs[..], gn_b[0..<2], sbn_b[0..<2], ed_b[..]);
+  #assert gc_h0.ok && gc_h0.node_count == 2 && gn_b[0].in_su && gn_b[0].self_bytes == 16 && !gn_b[1].in_su && gn_b[1].self_bytes == 0;
+  gc_h1 := SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_empty[0..<0], efp_empty[0..<0], efe_empty[0..<0],
+                           cip_h[..], cih_h[..], rte_h[0..<0], false, "", sur_h[..], symb[..], dfs[..], gn_b[0..<1], sbn_b[0..<1], ed_b[..]);
+  #assert gc_h1.ok && gc_h1.node_count == 1;
+
+  // 5b: main wrapper with s1==-1, s2==0 static ("um0" at su_recs[0]) vs s1==-1, s2==-1 (neither in su -> in_su=false, self_bytes=0, is_dynamic=false!)
+  ns[9] = AG_Node.{kind = AG_TAG_PROC, name = "main"};
+  ap_m := [1]int.[9]; efp_m := [1]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 9}];
+  sur_m2 := [1]SSU_SuRecord.[SSU_SuRecord.{sym = "um0", main_bytes = 24, qualifier = "static"}];
+  #assert SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_m[..], efp_m[..], efe_empty[0..<0], cip_h[0..<0], cih_h[0..<0], rte_h[0..<0], true, "um0", sur_m2[..], symb[..], dfs[..], gn_b[0..<1], sbn_b[0..<1], ed_b[..]).ok;
+  #assert gn_b[0].in_su && gn_b[0].self_bytes == 24 && !gn_b[0].is_dynamic;
+  #assert SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_m[..], efp_m[..], efe_empty[0..<0], cip_h[0..<0], cih_h[0..<0], rte_h[0..<0], true, "um_miss", sur_m2[..], symb[..], dfs[..], gn_b[0..<1], sbn_b[0..<1], ed_b[..]).ok;
+  #assert !gn_b[0].in_su && gn_b[0].self_bytes == 0 && !gn_b[0].is_dynamic && gn_b[0].wrapper_bytes == 0;
+  // Also regular proc not in su + foreign proc with in_su == true:
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "f_plain", flags = AG_F_FLAG2};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "c_plain"};
+  ap_fc := [2]int.[8, 7]; efp_fc := [2]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 8}, EFF_ProcEntry.{proc_id = 7}];
+  #assert SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_fc[..], efp_fc[..], efe_empty[0..<0], cip_h[0..<0], cih_h[0..<0], rte_h[0..<0], false, "", sur_m2[..], symb[..], dfs[..], gn_b[0..<2], sbn_b[0..<2], ed_b[..]).ok;
+  #assert gn_b[0].in_su && !gn_b[1].in_su && gn_b[1].self_bytes == 0 && !gn_b[1].is_dynamic;
+
+  // 5c: index-0 proc with depth-3 contract BINARY(BINARY(INT, INT), CALL(target=index 0 -> self-cycle!)), cinfo[0] with hk=0 (40B) > hk=1 (8B),
+  // ef_edge 1 -> 0 (v == 0!), unsorted edges sorted by SSU_sort_dedup_edges, and depth-3 pf worker at su_recs[0] calling q_idx == 0!
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 20, b = 20};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 11}; // calls index 1 (p_cal, 32 B)
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 21, b = 22}; // depth 3: 23 -> 21 -> 20 (pops 3->2!) -> 22!
+  ns[24] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 23};
+  // Proc 10 (index 0): cinfo[0], contract->11, body=1 (depth-3 pf calling proc 10 itself? Wait: let's have proc 12 [index 2] have body=1 calling proc 10 [q_idx == 0!]!)
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "p_zero", contract_head = 24}; // b == 0 (invalid p.b on non-foreign!)
+  ns[11] = AG_Node.{kind = AG_TAG_PROC, name = "p_cal"};
+  ns[12] = AG_Node.{kind = AG_TAG_PROC, name = "p_pf", b = 1}; // body=1 has depth-3 pf (ns[4], stack_bound=16) calling proc 10 (q_idx==0)!
+  ap3 := [3]int.[10, 11, 12];
+  efp3 := [3]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 10}, EFF_ProcEntry.{proc_id = 11}, EFF_ProcEntry.{proc_id = 12}];
+  // ef_edge: 2 -> 0 (v == 0!) AND 2 -> 1 (put 2->0 after 2->1 where p_cal < p_zero so SSU_sort_dedup_edges reorders them!)
+  efe3 := [2]EF_Edge.[EF_Edge.{from = 2, to = 0}, EF_Edge.{from = 2, to = 1}];
+  cih3 := [2]string.["h_big0", "h_sm1"];
+  cip3 := [1]SSU_ProcCInfo.[SSU_ProcCInfo.{proc_id = 10, c_symbol = "c_p0", helper_off = 0, helper_len = 2}]; // ci_idx==0, u==0, hk=0 is 40B > 32B!
+  rte3 := [1]SSU_HelperEdge.[SSU_HelperEdge.{caller = "h_sm1", callee = "h_leaf"}]; // rt_edge adds 8 + 48 = 56B > 40B!
+  sur3 := [5]SSU_SuRecord.[
+    SSU_SuRecord.{sym = "coax_pf_worker_coax_p_p_pf_0", main_bytes = 16, qualifier = "static"}, // w_si == 0!
+    SSU_SuRecord.{sym = "coax_p_p_cal", main_bytes = 32, qualifier = "static"},
+    SSU_SuRecord.{sym = "h_big0", main_bytes = 40, qualifier = "static"},
+    SSU_SuRecord.{sym = "h_sm1", main_bytes = 8, qualifier = "static"},
+    SSU_SuRecord.{sym = "h_leaf", main_bytes = 48, qualifier = "static"}
+  ];
+  cals: [8]CNP_Callee; sbp2: [16]int; sbq2: [16]int; sbi2: [16]int; sbb2: [16]s64; sbnx2: [16]int;
+  cp2: [16]int; cq2: [16]int; ct2: [17]int; pb2: [33]int; stp2: [16]SSU_WitnessStep;
+  diags: [8]CNP_Diag; mbuf: [2048]u8; obuf: [8192]u8;
+  r0_arr := [1]int.[0];
+  r2_arr := [1]int.[2];
+  // 1) Contract edge alone (without helpers): p_zero -> p_cal = 32B via depth-3 contract!
+  r_con := SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb.coax", ap3[..], r0_arr[..], r0_arr[0..<0], efp3[..], efe3[..],
+                                  cip3[0..<0], cih3[0..<0], rte3[0..<0], false, "", sur3[..], false, false, false, false, 0, true,
+                                  "0.9", "", "cc", "v", "t", symb[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..],
+                                  sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]);
+  #assert r_con.status == SSU_OK && SSU_has_substr(cast(string)(obuf[0..<r_con.json_len]), "\"max_total_bytes\":32");
+  // Also contract target v == 0 (ns[22].proc = 10 -> recursive!):
+  ns[22].proc = 10;
+  r_con0 := SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb.coax", ap3[..], r0_arr[..], r0_arr[0..<0], efp3[..], efe3[..],
+                                   cip3[0..<0], cih3[0..<0], rte3[0..<0], false, "", sur3[..], false, false, false, false, 0, true,
+                                   "0.9", "", "cc", "v", "t", symb[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..],
+                                   sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]);
+  #assert r_con0.status == SSU_OK && SSU_has_substr(cast(string)(obuf[0..<r_con0.json_len]), "\"status\":\"recursive\"");
+  ns[22].proc = 11;
+
+  // 2) cinfo[0] hk=0 (h_big0 = 40B) without rt_edges -> max_total_bytes == 40!
+  r_hk0 := SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb.coax", ap3[..], r0_arr[..], r0_arr[0..<0], efp3[..], efe3[..],
+                                  cip3[..], cih3[..], rte3[0..<0], false, "", sur3[..], false, false, false, false, 0, true,
+                                  "0.9", "", "cc", "v", "t", symb[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..],
+                                  sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]);
+  #assert r_hk0.status == SSU_OK && SSU_has_substr(cast(string)(obuf[0..<r_hk0.json_len]), "\"max_total_bytes\":40");
+
+  // 3) With rt_edges (h_sm1 8B -> h_leaf 48B = 56B) AND report root 2 (p_pf -> p_zero (v==0!) -> 56B, sorted tie-break when p_cal is ALSO 56B!):
+  sur3[1].main_bytes = 56; // tie between p_cal (56B) and p_zero (56B) from p_pf: SSU_sort_dedup_edges puts p_cal < p_zero first!
+  r_rt := SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb.coax", ap3[..], r2_arr[..], r0_arr[0..<0], efp3[..], efe3[..],
+                                 cip3[..], cih3[..], rte3[..], false, "", sur3[..], false, false, false, false, 0, true,
+                                 "0.9", "", "cc", "v", "t", symb[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..],
+                                 sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]);
+  #assert r_rt.status == SSU_OK && SSU_has_substr(cast(string)(obuf[0..<r_rt.json_len]), "\"proc\":\"p_cal\"");
+  sur3[1].main_bytes = 32; // now p_zero (56B) > p_cal (32B), proving ef_edge v == 0 works!
+  r_v0 := SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb.coax", ap3[..], r2_arr[..], r0_arr[0..<0], efp3[..], efe3[..],
+                                 cip3[..], cih3[..], rte3[..], false, "", sur3[..], false, false, false, false, 0, true,
+                                 "0.9", "", "cc", "v", "t", symb[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..],
+                                 sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]);
+  #assert r_v0.status == SSU_OK && SSU_has_substr(cast(string)(obuf[0..<r_v0.json_len]), "\"max_total_bytes\":56");
+
+  // 4) Depth-3 parallel_for walk: worker at su_recs[0] (16B) + callee q_idx==0 (56B) = 72B > 16B, plus dfs[0..<0] when contract_head=0!
+  r_pf0 := SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb.coax", ap3[..], r2_arr[..], r0_arr[0..<0], efp3[..], efe3[..],
+                                  cip3[..], cih3[..], rte3[..], false, "", sur3[..], true, true, false, false, 0, false,
+                                  "0.9", "", "cc", "v", "t", symb[..], dfs[..], cals[..], gn_b[..], sbn_b[..], ed_b[..],
+                                  sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]);
+  #assert r_pf0.status == SSU_BOUNDS_FAILED && CNP_diag_msg(mbuf[..], diags[0]) == "stack bound of parallel_for worker exceeded: 72 B > 16 B";
+  ns[10].contract_head = 0; // skip contract dfs so dfs[0..<0] reaches parallel_for dfs_stack.count < 1!
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb.coax", ap3[..], r2_arr[..], r0_arr[0..<0], efp3[..], efe3[..],
+                                 cip3[..], cih3[..], rte3[..], false, "", sur3[..], true, true, false, false, 0, false,
+                                 "0.9", "", "cc", "v", "t", symb[..], dfs[0..<0], cals[..], gn_b[..], sbn_b[..], ed_b[..],
+                                 sbp2[..], sbq2[..], sbi2[..], sbb2[..], sbnx2[..], cp2[..], cq2[..], ct2[..], pb2[..], stp2[..], diags[..], mbuf[..], obuf[..]).status == SSU_OVERFLOW;
+}
+
+#test "SSU final 20-mutant pin-down" #steps 30000000 {
+  ts: [2]AG_Type; ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  u0: [1]AG_Unit; fl0: [1]int; gens: [1]CNP_GenRegion;
+  ns: [25]AG_Node;
+  symb: [64]u8; dfs: [4]SSU_Frame; gn_b: [8]SSU_GraphNode; sbn_b: [8]SB_Node; ed_b: [16]SB_Edge;
+  efe0: [1]EF_Edge; cip0: [1]SSU_ProcCInfo; cih0: [1]string; rte0: [1]SSU_HelperEdge;
+
+  // 1. main wrapper with s1==0 dynamic ("main" at su_recs[0]) AND s2==0 dynamic ("um0" at su_recs[0])!
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "main"};
+  ap1 := [1]int.[1]; efp1 := [1]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 1}];
+  sur_s1 := [1]SSU_SuRecord.[SSU_SuRecord.{sym = "main", main_bytes = 16, is_dynamic = true, qualifier = "d1"}];
+  #assert SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap1[..], efp1[..], efe0[0..<0], cip0[0..<0], cih0[0..<0], rte0[0..<0], true, "um0", sur_s1[..], symb[..], dfs[..], gn_b[..], sbn_b[..], ed_b[..]).ok;
+  #assert gn_b[0].in_su && gn_b[0].is_dynamic && gn_b[0].dyn_qualifier == "d1";
+  sur_s2 := [1]SSU_SuRecord.[SSU_SuRecord.{sym = "um0", main_bytes = 16, is_dynamic = true, qualifier = "d2"}];
+  #assert SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap1[..], efp1[..], efe0[0..<0], cip0[0..<0], cih0[0..<0], rte0[0..<0], true, "um0", sur_s2[..], symb[..], dfs[..], gn_b[..], sbn_b[..], ed_b[..]).ok;
+  #assert gn_b[0].in_su && gn_b[0].is_dynamic && gn_b[0].dyn_qualifier == "d2";
+
+  // 2. rt_edges with caller == callee when n_procs == 0 -> idx2 == 0!
+  rte_same := [1]SSU_HelperEdge.[SSU_HelperEdge.{caller = "rt_s", callee = "rt_s"}];
+  gc_same := SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap1[0..<0], efp1[0..<0], efe0[0..<0], cip0[0..<0], cih0[0..<0], rte_same[..], false, "", sur_s1[0..<0], symb[..], dfs[..], gn_b[0..<1], sbn_b[0..<1], ed_b[..]);
+  #assert gc_same.ok && gc_same.node_count == 1 && gc_same.edge_count == 1;
+
+  // 3. cinfo_procs[0] non-foreign c_symbol assertion + leaf contract with dfs[0..<1] + depth-3 BINARY(a=BINARY(INT(.proc=3!), CALL(2)), b=INT) + duplicate ef_edges dedup!
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "cal_target"};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, name = "decoy_not_called"};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 2};
+  ns[11] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10};
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, name = "p_ci0", contract_head = 11};
+  ap3 := [3]int.[4, 2, 3];
+  efp3 := [3]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 4}, EFF_ProcEntry.{proc_id = 2}, EFF_ProcEntry.{proc_id = 3}];
+  cip_c0 := [1]SSU_ProcCInfo.[SSU_ProcCInfo.{proc_id = 4, c_symbol = "sym_ci0"}];
+  dup_efe := [2]EF_Edge.[EF_Edge.{from = 0, to = 1}, EF_Edge.{from = 0, to = 1}];
+  gc_leaf := SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap3[..], efp3[..], dup_efe[..], cip_c0[..], cih0[0..<0], rte0[0..<0], false, "", sur_s1[0..<0], symb[..], dfs[0..<1], gn_b[..], sbn_b[..], ed_b[..]);
+  #assert gc_leaf.ok && gn_b[0].c_symbol == "sym_ci0" && gc_leaf.edge_count == 1; // 2 ef_edges + 1 contract edge all (0->1) deduped to 1!
+
+  // Depth-3 contract where CALL is 2nd child of inner BINARY (`sp -= 1` 3->2 required to visit CALL!), and EXPR_INT has `.proc = 3` (must NOT add edge to 2!):
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_INT, proc = 3};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 12, b = 10};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 13, b = 12};
+  ns[11].a = 14;
+  gc_d3 := SSU_build_graph(ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap3[..], efp3[..], efe0[0..<0], cip_c0[..], cih0[0..<0], rte0[0..<0], false, "", sur_s1[0..<0], symb[..], dfs[0..<3], gn_b[..], sbn_b[..], ed_b[..]);
+  #assert gc_d3.ok && gc_d3.edge_count == 1 && ed_b[0].from == 0 && ed_b[0].to == 1;
+  ns[4].contract_head = 0;
+
+  // 4. parallel_for:
+  // - single-stmt body `p.b = 20` (`PARALLEL_FOR` with `c = 0`, `stack_bound = 16`, worker `self_b = 16`, `0` callees -> `dfs[0..<1]` passes with `max_cal = 0`, AND `stack_bound = 15` fails at `phase == 0` ONLY!)
+  // - `#foreign` proc with `b = 21` (exceeding `PARALLEL_FOR`) MUST be skipped!
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 0, flags = AG_F_HAS_STACK_BOUND, stack_bound = 16};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 0, flags = AG_F_HAS_STACK_BOUND, stack_bound = 0};
+  ns[4].b = 20;
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "f_has_b", b = 21, flags = AG_F_FLAG2};
+  ap_pf := [2]int.[4, 5];
+  efp_pf := [2]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 4}, EFF_ProcEntry.{proc_id = 5}];
+  sur_pf := [2]SSU_SuRecord.[
+    SSU_SuRecord.{sym = "coax_pf_worker_sym_ci0_0", main_bytes = 16, qualifier = "static"},
+    SSU_SuRecord.{sym = "coax_pf_worker_f_has_b_0", main_bytes = 64, qualifier = "static"}
+  ];
+  cals: [2]CNP_Callee; sbp: [8]int; sbq: [8]int; sbi: [8]int; sbb: [8]s64; sbnx: [8]int;
+  cp: [8]int; cq: [8]int; ct: [9]int; pb: [17]int; stp: [8]SSU_WitnessStep;
+  diags: [4]CNP_Diag; mbuf: [512]u8; obuf: [512]u8;
+  r0 := [1]int.[0];
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_pf[..], r0[..], r0[0..<0], efp_pf[..], efe0[0..<0], cip_c0[..], cih0[0..<0], rte0[0..<0], false, "", sur_pf[..], true, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb[..], dfs[0..<1], cals[0..<0], gn_b[..], sbn_b[..], ed_b[..], sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cp[..], cq[..], ct[..], pb[..], stp[..], diags[..], mbuf[..], obuf[..]).status == SSU_OK;
+  ns[20].stack_bound = 15; // c == 0 is visited ONLY at phase == 0, so phase != 0 misses this failure!
+  #assert SSU_analyze_and_render(ts[..], ns[..], u0[0..<0], fl0[0..<0], gens[0..<0], "fb", ap_pf[..], r0[..], r0[0..<0], efp_pf[..], efe0[0..<0], cip_c0[..], cih0[0..<0], rte0[0..<0], false, "", sur_pf[..], true, true, false, false, 0, false, "0.9", "", "cc", "v", "t", symb[..], dfs[0..<1], cals[0..<0], gn_b[..], sbn_b[..], ed_b[..], sbp[..], sbq[..], sbi[..], sbb[..], sbnx[..], cp[..], cq[..], ct[..], pb[..], stp[..], diags[..], mbuf[..], obuf[..]).status == SSU_BOUNDS_FAILED;
+}

@@ -130,15 +130,37 @@ struct SurfaceObserver {
     if(type->kind==TypeKind::union_)for(const auto &v:type->union_decl->variants)observe(v.type,abi,persisted);
   }
   bool collect(const EmitOptions &opts) {
-    EffectFacts effects{file,true};effects.collect();size_t count=effects.procedures.size();
+#ifdef COAX_BOOTSTRAP_IMPORTER
+    (void)opts;
+    return false;
+#else
+    PassInput pin;
+    PassFacts facts;
+    if (!build_pass_input(file, false, &pin) || !collect_pass_facts(file, pin, true, &facts)) return false;
+    const size_t count = (size_t)facts.counts.proc_count;
     std::vector<coax_t_EC_Procedure> p(count);
-    for(size_t i=0;i<count;i++) {
-      const auto *proc=effects.procedures[i];p[i].declared=proc->effect_present;p[i].foreign=proc->foreign;
-      for(const auto &n:proc->effect_names)p[i].allowed|=(uint32_t)EC_name({n.name.data,n.name.count});
+    std::unordered_map<int64_t, int64_t> pid_to_idx;
+    for (size_t i = 0; i < count; i++) {
+      const auto &pe = facts.procs[i];
+      if (pe.is_tx) {
+        p[i].declared = true;
+        p[i].allowed = TX_effects();
+        continue;
+      }
+      pid_to_idx[pe.proc_id] = (int64_t)i;
+      const auto &an = pin.nodes.data[pe.proc_id];
+      p[i].declared = (an.flags & 8192ull) != 0;
+      p[i].foreign = (an.flags & 2ull) != 0;
+      for (int64_t eh = an.effect_head; eh > 0 && eh < pin.nodes.count; eh = pin.nodes.data[eh].next) {
+        const auto bits = EC_name(pin.nodes.data[eh].name);
+        if (bits > 0) p[i].allowed |= (uint32_t)bits;
+      }
     }
-    std::vector<coax_t_EC_Edge> edges;for(auto e:effects.edges)edges.push_back({e.from,e.to});
-    std::vector<coax_t_EC_Site> sites;for(auto s:effects.sites)sites.push_back({s.procedure,EC_observe(s.kind,opts.wrapping)});
-    std::vector<int64_t> parent(count),via(count),queue(count);
+    std::vector<coax_t_EC_Edge> edges((size_t)facts.counts.edge_count);
+    for (int64_t k = 0; k < facts.counts.edge_count; k++) edges[(size_t)k] = {facts.edges[(size_t)k].from, facts.edges[(size_t)k].to};
+    std::vector<coax_t_EC_Site> sites((size_t)facts.counts.site_count);
+    for (int64_t k = 0; k < facts.counts.site_count; k++) sites[(size_t)k] = {facts.sites[(size_t)k].procedure, EC_observe(facts.sites[(size_t)k].kind, opts.wrapping)};
+    std::vector<int64_t> parent(count), via(count), queue(count);
     auto proc=[&](const ProcDecl *decl) {
       if(decl->origin||!published(decl->name,decl->loc))return true;
       if(decl->generic){fprintf(stderr,"coax compat: '%s' needs a concrete published facade; generic surfaces are not qualified\n",to_std(decl->name).c_str());return false;}
@@ -150,8 +172,8 @@ struct SurfaceObserver {
         SurfaceRow argument;argument.kind=4;argument.owner=owner;argument.name="argument";argument.ordinal=ordinal++;argument.shape=signature(param.type);surface->rows.push_back(std::move(argument));observe(param.type,abi);
       }
       SurfaceRow result;result.kind=5;result.owner=owner;result.name="return";result.shape=signature(decl->ret);surface->rows.push_back(std::move(result));observe(decl->ret,abi);
-      auto it=effects.ids.find(decl);
-      if(it!=effects.ids.end()) {
+      auto it=pid_to_idx.find((int64_t)decl->ck_id);
+      if(it!=pid_to_idx.end()) {
         auto inferred=EC_trace({p.data(),(int64_t)count},{edges.data(),(int64_t)edges.size()},{sites.data(),(int64_t)sites.size()},it->second,{parent.data(),(int64_t)count},{via.data(),(int64_t)count},{queue.data(),(int64_t)count});
         if(inferred.status==1||inferred.status==2)return false;
         r.effects=inferred.inferred;
@@ -165,6 +187,7 @@ struct SurfaceObserver {
     for(const auto *d:file->procs)if(!proc(d))return false;
     for(const auto *d:file->generics)if(!proc(d))return false;
     return complete;
+#endif
   }
 };
 

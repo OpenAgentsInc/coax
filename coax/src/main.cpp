@@ -154,7 +154,1038 @@ template <class F> static void burst(size_t count, size_t grain, F &&work) {
 #include "eval.cpp"
 #include "emit_c.cpp"
 #include "native_checks.cpp"
-#include "effects.cpp"
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <filesystem>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+
+extern char **environ;
+
+namespace coax {
+static bool g_require_effect_declarations = true;
+
+#ifdef COAX_BOOTSTRAP_IMPORTER
+static bool effect_contracts(const File *, const EmitOptions &) { return true; }
+static bool script_profile(const File *) { return true; }
+static bool script_report(const File *, bool, std::string *) {
+  fprintf(stderr, "coax: realm scripts are unavailable in the bootstrap compiler\n");
+  return false;
+}
+static bool effects_report(const Source *, const File *, const EmitOptions &, const std::string &, std::string *) {
+  fprintf(stderr, "coax: effects inventory is unavailable in the bootstrap compiler\n");
+  return false;
+}
+static bool trust_report(const Source *, const File *, const EmitOptions &, const std::string &, const std::string &, std::string *) {
+  fprintf(stderr, "coax: trust manifest is unavailable in the bootstrap compiler\n");
+  return false;
+}
+bool stack_admit(const File *, const EmitOptions &) { return true; }
+static bool stack_bound_verify(const Source *, const File *, const EmitOptions &) { return true; }
+static bool stack_report(const Source *, const File *, const EmitOptions &, const std::string &, const std::string &, std::string *) {
+  fprintf(stderr, "coax: stack report is unavailable in the bootstrap compiler\n");
+  return false;
+}
+bool sandbox_admit(const File *, const EmitOptions &) { return true; }
+std::string emit_c_sandbox_header(const File *, const EmitOptions &, const std::string &, const std::string &) { return {}; }
+bool emit_sandbox_files(const Source *, const File *, const EmitOptions &, const std::string &, const std::string &) { return false; }
+static bool eff_freestanding_admit(const File *file, const EmitOptions &opts) { return freestanding_admit(file, opts); }
+static bool eff_bpf_admit(const File *file, const EmitOptions &opts) { return bpf_admit(file, opts); }
+#else
+static_assert(sizeof(bool) == 1, "Coax []bool C ABI requires 1-byte bool");
+
+static inline coax_string pass_cstr(const std::string &s) { return {s.data(), (int64_t)s.size()}; }
+static inline coax_rv_bool pass_rv_bool(const std::vector<uint8_t> &v) { return {reinterpret_cast<const bool *>(v.data()), (int64_t)v.size()}; }
+static inline coax_v_bool pass_v_bool(std::vector<uint8_t> &v) { return {reinterpret_cast<bool *>(v.data()), (int64_t)v.size()}; }
+
+struct PassInput {
+  coax_rv_t_AG_Type types{};
+  coax_rv_t_AG_Node nodes{};
+  std::vector<coax_t_AG_Unit> units;
+  std::vector<int64_t> first_lines;
+  std::vector<coax_t_AG_Loc> script_locs;
+  std::vector<uint8_t> sbe_unit_flags;
+  std::vector<coax_string> unit_texts;
+  std::vector<std::string> sha_storage;
+  std::vector<coax_string> unit_shas;
+  std::vector<coax_t_CNP_GenRegion> gens;
+  std::vector<int64_t> file_procs, generic_procs, check_ids;
+  std::vector<int64_t> struct_ids, union_ids, const_ids;
+  std::vector<uint8_t> notrap_flags;
+  bool has_trap_plan = false;
+};
+
+struct PassFacts {
+  coax_t_EFF_FactsCounts counts{};
+  std::vector<coax_t_EFF_ProcEntry> procs;
+  std::vector<coax_t_EF_Edge> edges;
+  std::vector<coax_t_AG_Loc> edge_locs;
+  std::vector<coax_t_EF_Site> sites;
+  std::vector<coax_t_AG_Loc> site_locs;
+};
+
+static bool build_pass_input(const File *file, bool need_shas, PassInput *out) {
+  if (!file || !file->check_input || !file->src) return false;
+  auto &ag_nodes = file->check_input->ag_nodes;
+  const auto &objs = file->check_input->objects;
+  for (const ProcDecl *p : file->procs) {
+    if (p && p->check_unit && p->ck_id > 0 && (size_t)p->ck_id < ag_nodes.size()) ag_nodes[(size_t)p->ck_id].flags |= 512ull;
+  }
+  for (size_t id = 1; id < ag_nodes.size() && id < objs.size(); id++) {
+    const uint32_t k = ag_nodes[id].kind;
+    if (k >= 16u && k <= 39u && k != 32u && objs[id] && static_cast<const Expr *>(objs[id])->kind == ExprKind::ct_value)
+      ag_nodes[id].kind = 32u;
+  }
+  out->types = file_ag_types(file);
+  out->nodes = file_ag_nodes(file);
+  const auto &us = file->src->units;
+  int32_t cap_uidx = -1;
+  for (size_t u = 0; u < us.size(); u++) {
+    if (us[u]->module == "coax.sys.capabilities") { cap_uidx = (int32_t)u; break; }
+  }
+  out->units.reserve(us.size());
+  out->first_lines.reserve(us.size());
+  out->script_locs.reserve(us.size());
+  out->sbe_unit_flags.reserve(us.size());
+  out->unit_texts.reserve(us.size());
+  if (need_shas) out->sha_storage.reserve(us.size());
+  for (size_t u = 0; u < us.size(); u++) {
+    const SourceUnit &su = *us[u];
+    const bool is_bnd = u < file->unit_boundary.size() && file->unit_boundary[u] != 0;
+    const bool is_sbs = u < file->unit_sandbox_strict.size() && file->unit_sandbox_strict[u] != 0;
+    bool loads_cap = false;
+    if (cap_uidx >= 0) {
+      if (u == 0) loads_cap = true;
+      for (int32_t tgt : su.loads) if (tgt == cap_uidx) loads_cap = true;
+      for (const auto &al : su.aliases) if (al.target == cap_uidx) loads_cap = true;
+    }
+    out->sbe_unit_flags.push_back((uint8_t)((is_bnd ? 1u : 0u) | (is_sbs ? 2u : 0u) | (loads_cap ? 4u : 0u)));
+    coax_t_AG_Unit au{};
+    au.path = pass_cstr(su.path);
+    au.canonical = pass_cstr(su.canonical);
+    au.module_name = pass_cstr(su.module);
+    au.begin = su.begin;
+    au.end_offset = su.end;
+    au.authority = su.authority;
+    au.check_unit = su.check_unit;
+    au.boundary = is_bnd;
+    au.sandbox_strict = is_sbs;
+    au.script_mode = su.script;
+    au.script_name = pass_cstr(su.script_name);
+    out->units.push_back(au);
+    out->first_lines.push_back(su.first_line);
+    out->script_locs.push_back({su.first_line + su.script_at.line - 1, su.script_at.col, su.begin + su.script_at.offset});
+    out->unit_texts.push_back(pass_cstr(su.text));
+    if (need_shas) out->sha_storage.push_back(unit_text_sha(su));
+  }
+  if (need_shas) {
+    out->unit_shas.reserve(out->sha_storage.size());
+    for (const std::string &sh : out->sha_storage) out->unit_shas.push_back(pass_cstr(sh));
+  }
+  for (const GeneratedRegion &g : file->src->generated)
+    out->gens.push_back({g.start, g.end, {g.directive.line, g.directive.col, g.directive.offset}});
+  for (const ProcDecl *p : file->procs) if (p && p->ck_id > 0) out->file_procs.push_back(p->ck_id);
+  for (const ProcDecl *p : file->generics) if (p && p->ck_id > 0) out->generic_procs.push_back(p->ck_id);
+  for (const CheckDecl *c : file->checks) if (c && c->ck_id > 0) out->check_ids.push_back(c->ck_id);
+  for (const StructDecl *d : file->structs) if (d && d->ck_id > 0) out->struct_ids.push_back(d->ck_id);
+  for (const UnionDecl *d : file->unions) if (d && d->ck_id > 0) out->union_ids.push_back(d->ck_id);
+  for (const ConstDecl *d : file->constants) if (d && d->ck_id > 0) out->const_ids.push_back(d->ck_id);
+  out->notrap_flags.assign((size_t)out->nodes.count, 0u);
+  if (file->trap_elide) {
+    out->has_trap_plan = true;
+    const TrapElidePlan &tp = *file->trap_elide;
+    for (const Expr *e : tp.no_trap_exprs) if (e && e->ck_id > 0 && e->ck_id < out->nodes.count) out->notrap_flags[(size_t)e->ck_id] |= 1u;
+    for (const Stmt *s : tp.no_trap_assigns) if (s && s->ck_id > 0 && s->ck_id < out->nodes.count) out->notrap_flags[(size_t)s->ck_id] |= 1u;
+    for (const Stmt *s : tp.proved_asserts) if (s && s->ck_id > 0 && s->ck_id < out->nodes.count) out->notrap_flags[(size_t)s->ck_id] |= 1u;
+    for (const Stmt *s : tp.proved_while_decreases) if (s && s->ck_id > 0 && s->ck_id < out->nodes.count) out->notrap_flags[(size_t)s->ck_id] |= 2u;
+    for (const Stmt *s : tp.proved_loop_invariants) if (s && s->ck_id > 0 && s->ck_id < out->nodes.count) out->notrap_flags[(size_t)s->ck_id] |= 4u;
+  }
+  return true;
+}
+
+static void mark_check_nodes(const PassInput &pin, std::vector<uint8_t> *is_check) {
+  is_check->assign((size_t)pin.nodes.count, 0u);
+  for (int64_t cid : pin.check_ids) {
+    if (cid > 0 && cid < pin.nodes.count) {
+      const int64_t cp = pin.nodes.data[cid].a;
+      if (cp > 0 && cp < pin.nodes.count) (*is_check)[(size_t)cp] = 1u;
+    }
+  }
+}
+
+static bool collect_pass_facts(const File *file, const PassInput &pin, bool language, PassFacts *out) {
+  std::vector<int64_t> node_to_idx((size_t)pin.nodes.count), expr_stamp((size_t)pin.nodes.count), type_stamp((size_t)pin.types.count);
+  std::vector<uint8_t> type_vis((size_t)pin.types.count, 0u);
+  size_t proc_cap = pin.file_procs.size() + pin.check_ids.size() + 32;
+  size_t edge_cap = std::max<size_t>(256, proc_cap * 8);
+  size_t site_cap = std::max<size_t>(512, (size_t)pin.nodes.count / 2 + 64);
+  for (int attempt = 0; attempt < 12; attempt++) {
+    out->procs.resize(proc_cap);
+    out->edges.resize(edge_cap);
+    out->edge_locs.resize(edge_cap);
+    out->sites.resize(site_cap);
+    out->site_locs.resize(site_cap);
+    out->counts = EFF_collect(
+        pin.types, pin.nodes, {pin.file_procs.data(), (int64_t)pin.file_procs.size()},
+        {pin.check_ids.data(), (int64_t)pin.check_ids.size()}, language, file->has_transactions, pin.has_trap_plan,
+        {pin.notrap_flags.data(), (int64_t)pin.notrap_flags.size()},
+        {node_to_idx.data(), (int64_t)node_to_idx.size()}, {expr_stamp.data(), (int64_t)expr_stamp.size()},
+        {type_stamp.data(), (int64_t)type_stamp.size()}, pass_v_bool(type_vis),
+        {out->procs.data(), (int64_t)out->procs.size()}, {out->edges.data(), (int64_t)out->edges.size()},
+        {out->edge_locs.data(), (int64_t)out->edge_locs.size()}, {out->sites.data(), (int64_t)out->sites.size()},
+        {out->site_locs.data(), (int64_t)out->site_locs.size()});
+    if (out->counts.ok) {
+      out->procs.resize((size_t)out->counts.proc_count);
+      out->edges.resize((size_t)out->counts.edge_count);
+      out->edge_locs.resize((size_t)out->counts.edge_count);
+      out->sites.resize((size_t)out->counts.site_count);
+      out->site_locs.resize((size_t)out->counts.site_count);
+      return true;
+    }
+    proc_cap *= 2;
+    edge_cap *= 2;
+    site_cap *= 2;
+  }
+  return false;
+}
+
+static void emit_cnp_diags(const Source *src, const std::vector<coax_t_CNP_Diag> &diags, int64_t count, const std::vector<uint8_t> &dbuf) {
+  for (int64_t i = 0; i < count && (size_t)i < diags.size(); i++) {
+    const auto &d = diags[(size_t)i];
+    const std::string code(d.code.data, (size_t)d.code.count);
+    const std::string msg(reinterpret_cast<const char *>(dbuf.data()) + d.msg_off, (size_t)d.msg_len);
+    const std::string fix(reinterpret_cast<const char *>(dbuf.data()) + d.fix_off, (size_t)d.fix_len);
+    error_at(src, Loc{(int32_t)d.loc.line, (int32_t)d.loc.column, (int32_t)d.loc.offset}, code.c_str(), msg, fix);
+  }
+}
+
+static bool run_cnp_admit(const File *file, const PassInput &pin, const EmitOptions &opts, bool emit_diags,
+                          std::vector<coax_t_CNP_ProcSummary> *summaries_out,
+                          std::vector<coax_t_CNP_Interval> *intervals_out) {
+  const bool is_dev_or_bpf = opts.bpf || opts.cuda || opts.metal_compute || opts.quantity_device;
+  std::vector<int64_t> node_to_idx((size_t)pin.nodes.count);
+  std::vector<uint8_t> type_vis((size_t)pin.types.count, 0u);
+  std::vector<coax_t_CNP_ProcSummary> summaries(std::max<size_t>(1, pin.file_procs.size()));
+  size_t edge_cap = std::max<size_t>(256, pin.file_procs.size() * 8);
+  size_t callee_cap = std::max<size_t>(128, pin.file_procs.size() * 4);
+  size_t loc_cap = 256, rw_cap = 256, iv_cap = 256, diag_cap = 64, dbuf_cap = 8192;
+  for (int attempt = 0; attempt < 12; attempt++) {
+    std::vector<coax_t_EF_Edge> edges(edge_cap);
+    std::vector<coax_t_CNP_Callee> callees(callee_cap);
+    std::vector<coax_string> locals_buf(loc_cap), rnames(rw_cap);
+    std::vector<uint8_t> rkinds(rw_cap, 0u);
+    std::vector<coax_t_CNP_Interval> intervals(iv_cap);
+    std::vector<coax_t_CNP_Diag> diags(diag_cap);
+    std::vector<uint8_t> dbuf(dbuf_cap);
+    const auto res = CNP_admit(
+        pin.types, pin.nodes, {pin.units.data(), (int64_t)pin.units.size()},
+        {pin.first_lines.data(), (int64_t)pin.first_lines.size()},
+        {pin.gens.data(), (int64_t)pin.gens.size()},
+        {pin.file_procs.data(), (int64_t)pin.file_procs.size()},
+        is_dev_or_bpf, opts.wrapping, emit_diags,
+        {node_to_idx.data(), (int64_t)node_to_idx.size()},
+        {edges.data(), (int64_t)edges.size()}, {callees.data(), (int64_t)callees.size()},
+        {summaries.data(), (int64_t)summaries.size()}, {locals_buf.data(), (int64_t)locals_buf.size()},
+        pass_v_bool(type_vis), pass_v_bool(rkinds), {rnames.data(), (int64_t)rnames.size()},
+        {intervals.data(), (int64_t)intervals.size()},
+        {diags.data(), (int64_t)diags.size()}, {dbuf.data(), (int64_t)dbuf.size()});
+    if (!res.overflow) {
+      if (emit_diags && res.diag_count > 0) emit_cnp_diags(file->src, diags, res.diag_count, dbuf);
+      if (summaries_out) {
+        summaries.resize(pin.file_procs.size());
+        *summaries_out = std::move(summaries);
+      }
+      if (intervals_out) {
+        intervals.resize((size_t)res.interval_count);
+        *intervals_out = std::move(intervals);
+      }
+      return res.ok;
+    }
+    edge_cap *= 2; callee_cap *= 2; loc_cap *= 2; rw_cap *= 2; iv_cap *= 2; diag_cap *= 2; dbuf_cap *= 2;
+  }
+  return false;
+}
+
+static bool effect_contracts(const File *file, const EmitOptions &opts) {
+  if (file->has_transactions && opts.quantity_device) {
+    error_at(file->src, {1, 1, 0}, "E0971", "transaction undo scopes are not qualified for device output");
+    return false;
+  }
+  PassInput pin;
+  if (!build_pass_input(file, false, &pin)) return false;
+  if (!run_cnp_admit(file, pin, opts, true, nullptr, nullptr)) return false;
+  std::vector<int64_t> node_to_idx((size_t)pin.nodes.count), expr_stamp((size_t)pin.nodes.count), type_stamp((size_t)pin.types.count);
+  std::vector<uint8_t> type_vis((size_t)pin.types.count, 0u), is_check((size_t)pin.nodes.count, 0u);
+  size_t proc_cap = pin.file_procs.size() + pin.check_ids.size() + 32;
+  size_t edge_cap = std::max<size_t>(256, proc_cap * 8);
+  size_t site_cap = std::max<size_t>(512, (size_t)pin.nodes.count / 2 + 64);
+  size_t diag_cap = 64, dbuf_cap = 16384;
+  for (int attempt = 0; attempt < 12; attempt++) {
+    std::vector<coax_t_EFF_ProcEntry> out_procs(proc_cap);
+    std::vector<coax_t_EF_Edge> raw_edges(edge_cap);
+    std::vector<coax_t_AG_Loc> edge_locs(edge_cap);
+    std::vector<coax_t_EF_Site> raw_sites(site_cap);
+    std::vector<coax_t_AG_Loc> site_locs(site_cap);
+    std::vector<coax_t_EC_Procedure> ec_procs(proc_cap);
+    std::vector<coax_t_EC_Edge> ec_edges(edge_cap);
+    std::vector<coax_t_EC_Site> ec_sites(site_cap);
+    std::vector<uint8_t> script_roots(proc_cap, 0u);
+    std::vector<int64_t> parent(proc_cap), via(proc_cap), queue(proc_cap);
+    std::vector<coax_t_CNP_Diag> diags(diag_cap);
+    std::vector<uint8_t> dbuf(dbuf_cap);
+    const auto res = EFF_check_contracts(
+        pin.types, pin.nodes, {pin.units.data(), (int64_t)pin.units.size()},
+        {pin.gens.data(), (int64_t)pin.gens.size()},
+        {pin.file_procs.data(), (int64_t)pin.file_procs.size()},
+        {pin.generic_procs.data(), (int64_t)pin.generic_procs.size()},
+        {pin.check_ids.data(), (int64_t)pin.check_ids.size()},
+        g_require_effect_declarations, file->has_transactions, opts.quantity_device, opts.wrapping,
+        pin.has_trap_plan, {pin.notrap_flags.data(), (int64_t)pin.notrap_flags.size()},
+        {node_to_idx.data(), (int64_t)node_to_idx.size()}, {expr_stamp.data(), (int64_t)expr_stamp.size()},
+        {type_stamp.data(), (int64_t)type_stamp.size()}, pass_v_bool(type_vis), pass_v_bool(is_check),
+        {out_procs.data(), (int64_t)out_procs.size()}, {raw_edges.data(), (int64_t)raw_edges.size()},
+        {edge_locs.data(), (int64_t)edge_locs.size()}, {raw_sites.data(), (int64_t)raw_sites.size()},
+        {site_locs.data(), (int64_t)site_locs.size()}, {ec_procs.data(), (int64_t)ec_procs.size()},
+        {ec_edges.data(), (int64_t)ec_edges.size()}, {ec_sites.data(), (int64_t)ec_sites.size()},
+        pass_v_bool(script_roots), {parent.data(), (int64_t)parent.size()},
+        {via.data(), (int64_t)via.size()}, {queue.data(), (int64_t)queue.size()},
+        {diags.data(), (int64_t)diags.size()}, {dbuf.data(), (int64_t)dbuf.size()});
+    if (!res.overflow) {
+      if (res.diag_count > 0) emit_cnp_diags(file->src, diags, res.diag_count, dbuf);
+      return res.ok;
+    }
+    proc_cap *= 2; edge_cap *= 2; site_cap *= 2; diag_cap *= 2; dbuf_cap *= 2;
+  }
+  return false;
+}
+
+static bool run_script_profile_impl(const File *file, PassInput *pin_out, int64_t *state_tid_out,
+                                    std::vector<int64_t> *handlers_out, std::vector<int64_t> *imports_out) {
+  if (!file || !file->src || file->src->units.empty()) return true;
+  bool any_script = false;
+  for (const auto &u : file->src->units) if (u->script == 1) { any_script = true; break; }
+  if (!any_script) return true;
+  PassInput local_pin;
+  PassInput &pin = pin_out ? *pin_out : local_pin;
+  if (!build_pass_input(file, false, &pin)) return false;
+  const int64_t hc = SP_handlers();
+  std::vector<int64_t> node_to_idx((size_t)pin.nodes.count), expr_stamp((size_t)pin.nodes.count), type_stamp((size_t)pin.types.count);
+  std::vector<uint8_t> type_vis((size_t)pin.types.count, 0u), is_check((size_t)pin.nodes.count, 0u);
+  size_t proc_cap = pin.file_procs.size() + pin.check_ids.size() + 32;
+  size_t edge_cap = std::max<size_t>(256, proc_cap * 8);
+  size_t site_cap = std::max<size_t>(512, (size_t)pin.nodes.count / 2 + 64);
+  size_t diag_cap = 64, dbuf_cap = 8192;
+  for (int attempt = 0; attempt < 12; attempt++) {
+    std::vector<coax_t_EFF_ProcEntry> out_procs(proc_cap);
+    std::vector<coax_t_EF_Edge> raw_edges(edge_cap);
+    std::vector<coax_t_AG_Loc> edge_locs(edge_cap), site_locs(site_cap);
+    std::vector<coax_t_EF_Site> raw_sites(site_cap);
+    std::vector<coax_t_SP_Edge> sp_edges(edge_cap);
+    std::vector<uint8_t> sp_seen(proc_cap, 0u);
+    std::vector<int64_t> sp_stack(proc_cap), sp_cursor(proc_cap), handlers((size_t)hc, 0), imports(std::max<size_t>(16, pin.file_procs.size()));
+    std::vector<coax_t_CNP_Diag> diags(diag_cap);
+    std::vector<uint8_t> dbuf(dbuf_cap);
+    const auto res = EFF_script_profile(
+        pin.types, pin.nodes, {pin.units.data(), (int64_t)pin.units.size()},
+        {pin.script_locs.data(), (int64_t)pin.script_locs.size()},
+        {pin.gens.data(), (int64_t)pin.gens.size()},
+        {pin.file_procs.data(), (int64_t)pin.file_procs.size()},
+        {pin.check_ids.data(), (int64_t)pin.check_ids.size()},
+        file->has_transactions, {pin.notrap_flags.data(), (int64_t)pin.notrap_flags.size()},
+        {node_to_idx.data(), (int64_t)node_to_idx.size()}, {expr_stamp.data(), (int64_t)expr_stamp.size()},
+        {type_stamp.data(), (int64_t)type_stamp.size()}, pass_v_bool(type_vis), pass_v_bool(is_check),
+        {out_procs.data(), (int64_t)out_procs.size()}, {raw_edges.data(), (int64_t)raw_edges.size()},
+        {edge_locs.data(), (int64_t)edge_locs.size()}, {raw_sites.data(), (int64_t)raw_sites.size()},
+        {site_locs.data(), (int64_t)site_locs.size()}, {sp_edges.data(), (int64_t)sp_edges.size()},
+        {sp_seen.data(), (int64_t)sp_seen.size()}, {sp_stack.data(), (int64_t)sp_stack.size()},
+        {sp_cursor.data(), (int64_t)sp_cursor.size()}, {handlers.data(), (int64_t)handlers.size()},
+        {imports.data(), (int64_t)imports.size()}, {diags.data(), (int64_t)diags.size()}, {dbuf.data(), (int64_t)dbuf.size()});
+    if (!res.overflow) {
+      if (res.diag_count > 0) emit_cnp_diags(file->src, diags, res.diag_count, dbuf);
+      if (res.ok) {
+        if (state_tid_out) *state_tid_out = res.state_type;
+        if (handlers_out) *handlers_out = std::move(handlers);
+        if (imports_out) {
+          imports.resize((size_t)res.import_count);
+          *imports_out = std::move(imports);
+        }
+      }
+      return res.ok;
+    }
+    proc_cap *= 2; edge_cap *= 2; site_cap *= 2; diag_cap *= 2; dbuf_cap *= 2;
+  }
+  return false;
+}
+
+static bool script_profile(const File *file) {
+  return run_script_profile_impl(file, nullptr, nullptr, nullptr, nullptr);
+}
+
+static bool script_report(const File *file, bool face, std::string *text) {
+  if (!file || !file->src || file->src->units.empty() || file->src->units[0]->script != 1) {
+    fprintf(stderr, "coax: not a realm script: the entry file declares no #script \"name\";\n");
+    return false;
+  }
+  PassInput pin;
+  int64_t state_tid = 0;
+  std::vector<int64_t> handlers, imports;
+  if (!run_script_profile_impl(file, &pin, &state_tid, &handlers, &imports)) return false;
+  std::string st_c, vw_c;
+  if (face) {
+    for (int64_t hpid : handlers) {
+      if (hpid > 0) {
+        const auto *hp = static_cast<const ProcDecl *>(file_ag_object(file, hpid));
+        if (hp && hp->params.count >= 2 && hp->params[1].type && hp->params[1].type->elem) {
+          st_c = c_type(hp->params[1].type->elem);
+          vw_c = c_type(hp->params[1].type);
+          break;
+        }
+      }
+    }
+  }
+  const std::string &sname = file->src->units[0]->script_name;
+  for (size_t cap = 4096; cap <= (1u << 26); cap *= 2) {
+    std::vector<uint8_t> out_buf(cap);
+    const auto rr = EFR_render_script(
+        pin.types, pin.nodes, pass_cstr(sname), state_tid, pass_cstr(st_c), pass_cstr(vw_c),
+        {handlers.data(), (int64_t)handlers.size()}, {imports.data(), (int64_t)imports.size()},
+        face, {out_buf.data(), (int64_t)out_buf.size()});
+    if (rr.status == 0) {
+      text->assign(reinterpret_cast<const char *>(out_buf.data()), (size_t)rr.byte_len);
+      return true;
+    }
+    if (rr.status != 1) return false;
+  }
+  return false;
+}
+
+static bool effects_report(const Source *, const File *file, const EmitOptions &opts, const std::string &selected, std::string *text) {
+  PassInput pin;
+  PassFacts facts;
+  if (!build_pass_input(file, true, &pin) || !collect_pass_facts(file, pin, false, &facts)) return false;
+  std::vector<coax_t_CNP_ProcSummary> lock_summaries;
+  std::vector<coax_t_CNP_Interval> lock_intervals;
+  (void)run_cnp_admit(file, pin, opts, false, &lock_summaries, &lock_intervals);
+  const size_t n = facts.procs.size();
+  std::vector<int64_t> roots_buf(std::max<size_t>(1, n)), parent(std::max<size_t>(1, n)), via(std::max<size_t>(1, n)),
+      queue(std::max<size_t>(1, n)), degree(std::max<size_t>(1, n)), witness(9);
+  for (size_t cap = 65536; cap <= (1u << 28); cap *= 2) {
+    std::vector<uint8_t> out_buf(cap);
+    const auto rr = EFR_render_effects(
+        pin.nodes, {pin.units.data(), (int64_t)pin.units.size()}, {pin.unit_shas.data(), (int64_t)pin.unit_shas.size()},
+        {pin.first_lines.data(), (int64_t)pin.first_lines.size()}, {pin.gens.data(), (int64_t)pin.gens.size()},
+        {pin.file_procs.data(), (int64_t)pin.file_procs.size()}, {pin.generic_procs.data(), (int64_t)pin.generic_procs.size()},
+        {facts.procs.data(), (int64_t)facts.procs.size()}, {facts.edges.data(), (int64_t)facts.edges.size()},
+        {facts.edge_locs.data(), (int64_t)facts.edge_locs.size()}, {facts.sites.data(), (int64_t)facts.sites.size()},
+        {facts.site_locs.data(), (int64_t)facts.site_locs.size()},
+        {lock_summaries.data(), (int64_t)lock_summaries.size()}, {lock_intervals.data(), (int64_t)lock_intervals.size()},
+        opts.wrapping, pass_cstr(selected), {roots_buf.data(), (int64_t)roots_buf.size()},
+        {parent.data(), (int64_t)parent.size()}, {via.data(), (int64_t)via.size()},
+        {queue.data(), (int64_t)queue.size()}, {degree.data(), (int64_t)degree.size()},
+        {witness.data(), (int64_t)witness.size()}, {out_buf.data(), (int64_t)out_buf.size()});
+    if (rr.status == 0) {
+      text->assign(reinterpret_cast<const char *>(out_buf.data()), (size_t)rr.byte_len);
+      return true;
+    }
+    if (rr.status == 2) {
+      fprintf(stderr, "coax: effects procedure '%s' was not found\n", selected.c_str());
+      return false;
+    }
+    if (rr.status != 1) {
+      fprintf(stderr, "coax: effects inventory refused graph/capacity status %lld\n", (long long)rr.byte_len);
+      return false;
+    }
+  }
+  return false;
+}
+
+static bool trust_report(const Source *, const File *file, const EmitOptions &opts, const std::string &selected,
+                         const std::string &compiler_sha, std::string *text) {
+  PassInput pin;
+  PassFacts facts;
+  if (!build_pass_input(file, true, &pin) || !collect_pass_facts(file, pin, false, &facts)) return false;
+  std::vector<uint8_t> is_check;
+  mark_check_nodes(pin, &is_check);
+  std::vector<coax_t_CNP_ProcSummary> lock_summaries;
+  (void)run_cnp_admit(file, pin, opts, false, &lock_summaries, nullptr);
+  const size_t n = std::max<size_t>(1, facts.procs.size());
+  const size_t nu = std::max<size_t>(1, pin.units.size());
+  std::vector<int64_t> roots_buf(n), parent(n), via(n), queue(n), degree(n), witness(9),
+      root_reached(n), fw_off(n), fw_len(n), foreign_nodes(n), unit_order(nu);
+  std::vector<uint8_t> reached(n, 0u), root_recursive(n, 0u);
+  size_t pool_cap = std::max<size_t>(256, n * 8), str_cap = std::max<size_t>(256, n * 2);
+  size_t span_cap = std::max<size_t>(64, n), eq_cap = 256, sig_cap = 4096, out_cap = 65536;
+  const std::string ver(COAX_RELEASE_VERSION);
+  for (int attempt = 0; attempt < 12; attempt++) {
+    std::vector<int64_t> fw_pool(pool_cap);
+    std::vector<coax_string> str_scratch(str_cap), union_strs(str_cap);
+    std::vector<uint8_t> sig_scratch(sig_cap), out_buf(out_cap);
+    std::vector<coax_t_EFR_Span> spans_buf(span_cap);
+    std::vector<coax_t_EFR_EqMutant> eq_buf(eq_cap);
+    const auto rr = EFR_render_trust(
+        pin.types, pin.nodes, {pin.units.data(), (int64_t)pin.units.size()},
+        {pin.unit_texts.data(), (int64_t)pin.unit_texts.size()}, {pin.unit_shas.data(), (int64_t)pin.unit_shas.size()},
+        {pin.first_lines.data(), (int64_t)pin.first_lines.size()}, {pin.gens.data(), (int64_t)pin.gens.size()},
+        {facts.procs.data(), (int64_t)facts.procs.size()}, pass_rv_bool(is_check),
+        {facts.edges.data(), (int64_t)facts.edges.size()}, {facts.sites.data(), (int64_t)facts.sites.size()},
+        {lock_summaries.data(), (int64_t)lock_summaries.size()}, opts.library, opts.wrapping,
+        pass_cstr(selected), pass_cstr(ver), pass_cstr(compiler_sha),
+        {roots_buf.data(), (int64_t)roots_buf.size()}, {parent.data(), (int64_t)parent.size()},
+        {via.data(), (int64_t)via.size()}, {queue.data(), (int64_t)queue.size()},
+        {degree.data(), (int64_t)degree.size()}, {witness.data(), (int64_t)witness.size()},
+        pass_v_bool(reached), {root_reached.data(), (int64_t)root_reached.size()}, pass_v_bool(root_recursive),
+        {fw_off.data(), (int64_t)fw_off.size()}, {fw_len.data(), (int64_t)fw_len.size()},
+        {fw_pool.data(), (int64_t)fw_pool.size()}, {foreign_nodes.data(), (int64_t)foreign_nodes.size()},
+        {unit_order.data(), (int64_t)unit_order.size()}, {str_scratch.data(), (int64_t)str_scratch.size()},
+        {union_strs.data(), (int64_t)union_strs.size()}, {sig_scratch.data(), (int64_t)sig_scratch.size()},
+        {spans_buf.data(), (int64_t)spans_buf.size()}, {eq_buf.data(), (int64_t)eq_buf.size()},
+        {out_buf.data(), (int64_t)out_buf.size()});
+    if (rr.status == 0) {
+      text->assign(reinterpret_cast<const char *>(out_buf.data()), (size_t)rr.byte_len);
+      return true;
+    }
+    if (rr.status == 2) {
+      fprintf(stderr, "coax: trust procedure '%s' was not found\n", selected.c_str());
+      return false;
+    }
+    if (rr.status != 1) {
+      fprintf(stderr, "coax: trust manifest refused graph/capacity status %lld\n", (long long)rr.byte_len);
+      return false;
+    }
+    pool_cap *= 2; str_cap *= 2; span_cap *= 2; eq_cap *= 2; sig_cap *= 2; out_cap *= 2;
+  }
+  return false;
+}
+
+bool stack_admit(const File *file, const EmitOptions &opts) {
+  if (!opts.quantity_device) return true;
+  PassInput pin;
+  if (!build_pass_input(file, false, &pin)) return false;
+  size_t diag_cap = 32, dbuf_cap = 4096;
+  for (int attempt = 0; attempt < 10; attempt++) {
+    std::vector<coax_t_CNP_Diag> diags(diag_cap);
+    std::vector<uint8_t> dbuf(dbuf_cap);
+    const auto res = SSU_stack_admit(
+        pin.nodes, {pin.gens.data(), (int64_t)pin.gens.size()},
+        {pin.generic_procs.data(), (int64_t)pin.generic_procs.size()},
+        {pin.file_procs.data(), (int64_t)pin.file_procs.size()},
+        opts.quantity_device, {diags.data(), (int64_t)diags.size()}, {dbuf.data(), (int64_t)dbuf.size()});
+    if (!res.overflow) {
+      if (res.diag_count > 0) emit_cnp_diags(file->src, diags, res.diag_count, dbuf);
+      return res.ok;
+    }
+    diag_cap *= 2; dbuf_cap *= 2;
+  }
+  return false;
+}
+
+static int run_captured_process(const std::vector<std::string> &args, std::string *out_str, std::string *err_str) {
+  if (out_str) out_str->clear();
+  if (err_str) err_str->clear();
+  int out_pipe[2] = {-1, -1}, err_pipe[2] = {-1, -1};
+  if (pipe(out_pipe) != 0) return -1;
+  if (pipe(err_pipe) != 0) { close(out_pipe[0]); close(out_pipe[1]); return -1; }
+  for (int fd : {out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]}) fcntl(fd, F_SETFD, FD_CLOEXEC);
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
+  posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+  for (int fd : {out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]}) posix_spawn_file_actions_addclose(&actions, fd);
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 1);
+  for (const std::string &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+  argv.push_back(nullptr);
+  pid_t pid = -1;
+  const int sp_err = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  close(out_pipe[1]);
+  close(err_pipe[1]);
+  if (sp_err != 0) { close(out_pipe[0]); close(err_pipe[0]); return 127; }
+  auto drain_fd = [](int fd, std::string *dst) {
+    char buf[4096];
+    for (;;) {
+      const ssize_t n = read(fd, buf, sizeof buf);
+      if (n < 0) { if (errno == EINTR) continue; break; }
+      if (n == 0) break;
+      if (dst) dst->append(buf, (size_t)n);
+    }
+    close(fd);
+  };
+  if (out_str && err_str) {
+    std::thread err_reader([&] { drain_fd(err_pipe[0], err_str); });
+    drain_fd(out_pipe[0], out_str);
+    err_reader.join();
+  } else {
+    drain_fd(out_pipe[0], out_str);
+    drain_fd(err_pipe[0], err_str);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return 1;
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+  return 1;
+}
+
+struct CcStackMeta { std::string command, version, target; };
+
+static bool query_cc_stack_meta(CcStackMeta *meta) {
+  const char *cc_env = getenv("COAX_CC");
+  const std::string cc = (cc_env && *cc_env) ? std::string(cc_env) : std::string("cc");
+  const char *path_env = getenv("PATH");
+  const std::string cache_key = cc + "\n" + (path_env ? std::string(path_env) : std::string());
+  static std::mutex mu;
+  static std::string cached_key;
+  static CcStackMeta cached_meta;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!cached_key.empty() && cached_key == cache_key) { *meta = cached_meta; return true; }
+  }
+  std::string ver_out, ver_err, tgt_out, tgt_err;
+  if (run_captured_process({cc, "--version"}, &ver_out, &ver_err) != 0 && ver_out.empty() && ver_err.empty()) {
+    fprintf(stderr, "coax: cannot query C compiler '%s --version'\n", cc.c_str());
+    return false;
+  }
+  const std::string &ver_src = !ver_out.empty() ? ver_out : ver_err;
+  const coax_string vl = SSU_first_trimmed_line(pass_cstr(ver_src));
+  if (run_captured_process({cc, "-dumpmachine"}, &tgt_out, &tgt_err) != 0 && tgt_out.empty()) {
+    fprintf(stderr, "coax: cannot query C compiler target triple via '%s -dumpmachine'\n", cc.c_str());
+    return false;
+  }
+  const coax_string tl = SSU_first_trimmed_line(pass_cstr(tgt_out));
+  meta->command = cc;
+  meta->version.assign(vl.data, (size_t)vl.count);
+  meta->target.assign(tl.data, (size_t)tl.count);
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    cached_key = cache_key;
+    cached_meta = *meta;
+  }
+  return true;
+}
+
+static bool compile_and_extract_su(const std::string &cc, const EmitOptions &c_opts, const std::string &c_source,
+                                   std::string *su_text_out, std::vector<coax_t_SSU_SuRecord> *su_recs_out) {
+  const char *tmp = getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp");
+  if (dir.back() != '/') dir += '/';
+  dir += "coax-stack-XXXXXX";
+  if (!mkdtemp(&dir[0])) {
+    fprintf(stderr, "coax: cannot create temporary directory for -fstack-usage\n");
+    return false;
+  }
+  struct DirCleanup {
+    std::string path;
+    ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+  } cleanup{dir};
+  const std::string c_path = dir + "/unit.c", o_path = dir + "/unit.o", su_path = dir + "/unit.su";
+  {
+    std::ofstream cf(c_path, std::ios::binary);
+    cf.write(c_source.data(), (std::streamsize)c_source.size());
+    if (!cf.good()) {
+      fprintf(stderr, "coax: cannot write temporary C source for -fstack-usage\n");
+      return false;
+    }
+  }
+  const std::vector<std::string> args = {
+      cc, "-std=c11", "-w", "-O" + std::to_string(c_opts.optimization),
+      "-ffp-contract=off", "-fno-builtin-sin", "-fno-builtin-cos",
+      "-fstack-usage", "-c", "-o", o_path, c_path};
+  std::string cc_out, cc_err;
+  const int rc = run_captured_process(args, &cc_out, &cc_err);
+  if (rc != 0) {
+    fprintf(stderr, "coax: C compiler '%s' failed under -fstack-usage (exit %d)%s%s\n",
+            cc.c_str(), rc, cc_err.empty() ? "" : ": ", cc_err.c_str());
+    return false;
+  }
+  std::string found_su = su_path;
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(found_su, ec)) {
+    found_su.clear();
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (entry.is_regular_file(ec) && entry.path().extension() == ".su") { found_su = entry.path().string(); break; }
+    }
+  }
+  if (found_su.empty()) {
+    fprintf(stderr, "coax: C compiler '%s' produced no .su output under -fstack-usage\n", cc.c_str());
+    return false;
+  }
+  std::ifstream sf(found_su, std::ios::binary);
+  if (!sf.good()) { fprintf(stderr, "coax: cannot read '%s'\n", found_su.c_str()); return false; }
+  su_text_out->assign(std::istreambuf_iterator<char>(sf), std::istreambuf_iterator<char>());
+  size_t rec_cap = std::max<size_t>(128, su_text_out->size() / 16 + 32);
+  for (int attempt = 0; attempt < 10; attempt++) {
+    su_recs_out->resize(rec_cap);
+    std::vector<uint8_t> err_buf(1024);
+    const auto pr = SSU_parse_su_text(pass_cstr(*su_text_out), {su_recs_out->data(), (int64_t)su_recs_out->size()},
+                                      {err_buf.data(), (int64_t)err_buf.size()});
+    if (!pr.overflow) {
+      if (!pr.ok) {
+        fprintf(stderr, "coax: %.*s\n", (int)pr.err_msg.count, pr.err_msg.data);
+        return false;
+      }
+      su_recs_out->resize((size_t)pr.count);
+      return true;
+    }
+    rec_cap *= 2;
+  }
+  return false;
+}
+
+static bool run_stack_pass(const File *file, const EmitOptions &in_opts, bool match_build_defaults,
+                           const std::string &selected, bool enforce_bounds, bool render_json,
+                           const std::string &compiler_sha, std::string *text_out) {
+  PassInput pin;
+  PassFacts facts;
+  if (!build_pass_input(file, false, &pin) || !collect_pass_facts(file, pin, false, &facts)) return false;
+  std::vector<uint8_t> is_check;
+  mark_check_nodes(pin, &is_check);
+  const size_t n_ef = std::max<size_t>(1, facts.procs.size());
+  std::vector<int64_t> all_procs(n_ef), report_roots(n_ef), bound_roots(n_ef), keep_pids(n_ef);
+  coax_t_SSU_PlanResult plan{};
+  for (size_t stk_cap = 256; stk_cap <= (1u << 20); stk_cap *= 2) {
+    std::vector<coax_t_SSU_Frame> stk(stk_cap);
+    plan = SSU_plan_roots(
+        pin.nodes, {facts.procs.data(), (int64_t)facts.procs.size()},
+        {pin.file_procs.data(), (int64_t)pin.file_procs.size()}, pass_rv_bool(is_check),
+        {pin.units.data(), (int64_t)pin.units.size()}, {pin.first_lines.data(), (int64_t)pin.first_lines.size()},
+        {pin.gens.data(), (int64_t)pin.gens.size()}, pass_cstr(file->src->path),
+        in_opts.library, file->has_parallel_for, enforce_bounds, pass_cstr(selected),
+        {stk.data(), (int64_t)stk.size()}, {all_procs.data(), (int64_t)all_procs.size()},
+        {report_roots.data(), (int64_t)report_roots.size()}, {bound_roots.data(), (int64_t)bound_roots.size()},
+        {keep_pids.data(), (int64_t)keep_pids.size()});
+    if (plan.status != 1) break;
+  }
+  if (plan.status == 2) {
+    fprintf(stderr, "coax: stack procedure '%s' was not found\n", selected.c_str());
+    return false;
+  }
+  if (plan.status != 0) return false;
+  all_procs.resize((size_t)plan.all_count);
+  report_roots.resize((size_t)plan.report_count);
+  bound_roots.resize((size_t)plan.bound_count);
+  EmitOptions c_opts = in_opts;
+  c_opts.library = plan.effective_library;
+  if (match_build_defaults && c_opts.development && c_opts.optimization == 0 && !c_opts.bpf) c_opts.debug_info = true;
+  std::unordered_set<const ProcDecl *> keep_roots;
+  for (int64_t i = 0; i < plan.keep_count; i++) {
+    const auto *p = static_cast<const ProcDecl *>(file_ag_object(file, keep_pids[(size_t)i]));
+    if (p) keep_roots.insert(p);
+  }
+  CcStackMeta cc_meta;
+  if (!query_cc_stack_meta(&cc_meta)) return false;
+  const StackCPlan c_plan = emit_c_for_stack(file, c_opts, keep_roots);
+  std::string su_text;
+  std::vector<coax_t_SSU_SuRecord> su_recs;
+  if (!compile_and_extract_su(cc_meta.command, c_opts, c_plan.c_source, &su_text, &su_recs)) return false;
+
+  std::vector<coax_t_SSU_ProcCInfo> cinfo_procs;
+  std::vector<coax_string> cinfo_helpers;
+  cinfo_procs.reserve(c_plan.procs.size());
+  for (const StackProcCInfo &ci : c_plan.procs) {
+    if (!ci.proc || ci.proc->ck_id <= 0) continue;
+    const int64_t hoff = (int64_t)cinfo_helpers.size();
+    for (const std::string &hsym : ci.helper_calls) cinfo_helpers.push_back(pass_cstr(hsym));
+    cinfo_procs.push_back({ci.proc->ck_id, pass_cstr(ci.c_symbol), pass_cstr(ci.wrapper_c_symbol),
+                           hoff, (int64_t)ci.helper_calls.size()});
+  }
+  std::vector<coax_t_SSU_HelperEdge> rt_edges;
+  for (const auto &[hsym, callees] : c_plan.runtime_helper_edges) {
+    for (const std::string &csym : callees) rt_edges.push_back({pass_cstr(hsym), pass_cstr(csym)});
+  }
+
+  size_t gn_cap = all_procs.size() + cinfo_helpers.size() + rt_edges.size() * 2 + 32;
+  size_t ed_cap = std::max<size_t>(256, facts.edges.size() + cinfo_helpers.size() + rt_edges.size() + 64);
+  size_t sym_cap = std::max<size_t>(4096, all_procs.size() * 64), dfs_cap = 512, cal_cap = 256;
+  size_t diag_cap = 64, msg_cap = 16384, out_cap = render_json ? 65536 : 64;
+  const std::string ver(COAX_RELEASE_VERSION);
+  for (int attempt = 0; attempt < 12; attempt++) {
+    std::vector<uint8_t> sym_buf(sym_cap), msg_buf(msg_cap), out_buf(out_cap);
+    std::vector<coax_t_SSU_Frame> dfs_stack(dfs_cap);
+    std::vector<coax_t_CNP_Callee> callees_buf(cal_cap);
+    std::vector<coax_t_SSU_GraphNode> gnodes(gn_cap);
+    std::vector<coax_t_SB_Node> sb_nodes(gn_cap);
+    std::vector<coax_t_SB_Edge> edges_buf(ed_cap);
+    std::vector<int64_t> sb_parent(gn_cap), sb_queue(gn_cap), sb_indeg(gn_cap), sb_bytes(gn_cap),
+        sb_next(gn_cap), cyc_par(gn_cap), cyc_q(gn_cap), cyc_tmp(gn_cap), path_buf(gn_cap);
+    std::vector<coax_t_SSU_WitnessStep> steps_buf(gn_cap);
+    std::vector<coax_t_CNP_Diag> diags(diag_cap);
+    const auto rr = SSU_analyze_and_render(
+        pin.types, pin.nodes, {pin.units.data(), (int64_t)pin.units.size()},
+        {pin.first_lines.data(), (int64_t)pin.first_lines.size()}, {pin.gens.data(), (int64_t)pin.gens.size()},
+        pass_cstr(file->src->path), {all_procs.data(), (int64_t)all_procs.size()},
+        {report_roots.data(), (int64_t)report_roots.size()}, {bound_roots.data(), (int64_t)bound_roots.size()},
+        {facts.procs.data(), (int64_t)facts.procs.size()}, {facts.edges.data(), (int64_t)facts.edges.size()},
+        {cinfo_procs.data(), (int64_t)cinfo_procs.size()}, {cinfo_helpers.data(), (int64_t)cinfo_helpers.size()},
+        {rt_edges.data(), (int64_t)rt_edges.size()}, c_plan.has_c_main_wrapper, pass_cstr(c_plan.main_body_symbol),
+        {su_recs.data(), (int64_t)su_recs.size()}, file->has_parallel_for, enforce_bounds,
+        c_opts.wrapping, c_opts.development, c_opts.optimization, render_json,
+        pass_cstr(ver), pass_cstr(compiler_sha), pass_cstr(cc_meta.command), pass_cstr(cc_meta.version), pass_cstr(cc_meta.target),
+        {sym_buf.data(), (int64_t)sym_buf.size()}, {dfs_stack.data(), (int64_t)dfs_stack.size()},
+        {callees_buf.data(), (int64_t)callees_buf.size()}, {gnodes.data(), (int64_t)gnodes.size()},
+        {sb_nodes.data(), (int64_t)sb_nodes.size()}, {edges_buf.data(), (int64_t)edges_buf.size()},
+        {sb_parent.data(), (int64_t)sb_parent.size()}, {sb_queue.data(), (int64_t)sb_queue.size()},
+        {sb_indeg.data(), (int64_t)sb_indeg.size()}, {sb_bytes.data(), (int64_t)sb_bytes.size()},
+        {sb_next.data(), (int64_t)sb_next.size()}, {cyc_par.data(), (int64_t)cyc_par.size()},
+        {cyc_q.data(), (int64_t)cyc_q.size()}, {cyc_tmp.data(), (int64_t)cyc_tmp.size()},
+        {path_buf.data(), (int64_t)path_buf.size()}, {steps_buf.data(), (int64_t)steps_buf.size()},
+        {diags.data(), (int64_t)diags.size()}, {msg_buf.data(), (int64_t)msg_buf.size()}, {out_buf.data(), (int64_t)out_buf.size()});
+    if (rr.status != 1) {
+      if (rr.diag_count > 0) emit_cnp_diags(file->src, diags, rr.diag_count, msg_buf);
+      if (rr.status == 0 && render_json && text_out)
+        text_out->assign(reinterpret_cast<const char *>(out_buf.data()), (size_t)rr.json_len);
+      return rr.status == 0;
+    }
+    gn_cap *= 2; ed_cap *= 2; sym_cap *= 2; dfs_cap *= 2; cal_cap *= 2; diag_cap *= 2; msg_cap *= 2;
+    if (render_json) out_cap *= 2;
+  }
+  return false;
+}
+
+static bool stack_bound_verify(const Source *, const File *file, const EmitOptions &opts) {
+  if (!file->has_stack_bounds) return true;
+  bool any_coax_bound = file->has_parallel_for;
+  for (const ProcDecl *p : file->procs) {
+    if (!p->foreign && !p->check_unit && p->has_stack_bound) { any_coax_bound = true; break; }
+  }
+  if (!any_coax_bound) return true;
+  const bool ok = run_stack_pass(file, opts, false, "", true, false, "", nullptr);
+  if (!ok && g_error_count > 0 && !g_json_errors)
+    fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");
+  return ok;
+}
+
+static bool stack_report(const Source *, const File *file, const EmitOptions &opts,
+                         const std::string &selected, const std::string &compiler_sha, std::string *text) {
+  const bool ok = run_stack_pass(file, opts, true, selected, true, true, compiler_sha, text);
+  if (!ok && g_error_count > 0 && !g_json_errors)
+    fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");
+  return ok;
+}
+
+static uint32_t host_sandbox_arch() {
+#if defined(__linux__) && defined(__x86_64__)
+  return 1u;
+#elif defined(__linux__) && defined(__aarch64__)
+  return 2u;
+#elif defined(__APPLE__) && defined(__aarch64__)
+  return 3u;
+#else
+  return 0u;
+#endif
+}
+
+bool sandbox_admit(const File *file, const EmitOptions &opts) {
+  PassInput pin;
+  if (!build_pass_input(file, false, &pin)) return false;
+  const bool strict_conf = opts.lock_syscalls || !opts.emit_sandbox_dir.empty() || file->has_sandbox_strict;
+  bool has_cap_mod = false;
+  for (const auto &u : file->src->units) {
+    if (u->module == "coax.sys.capabilities") { has_cap_mod = true; break; }
+  }
+  PassFacts facts;
+  if ((strict_conf || has_cap_mod || opts.sandbox_target.empty()) && (strict_conf || has_cap_mod)) {
+    if (!collect_pass_facts(file, pin, false, &facts)) return false;
+  }
+  std::vector<uint8_t> is_check, type_vis((size_t)pin.types.count, 0u);
+  mark_check_nodes(pin, &is_check);
+  const size_t n = std::max<size_t>(1, facts.procs.size());
+  std::vector<int64_t> roots_buf(n), parent(n), via(n), queue(n), degree(n), witness(9),
+      root_reached(n), fw_off(n), fw_len(n), foreign_nodes(n);
+  std::vector<uint8_t> reached(n, 0u), root_recursive(n, 0u);
+  size_t pool_cap = std::max<size_t>(256, n * 8), diag_cap = 64, msg_cap = 16384;
+  for (int attempt = 0; attempt < 10; attempt++) {
+    std::vector<int64_t> fw_pool(pool_cap);
+    std::vector<coax_t_CNP_Diag> diags(diag_cap);
+    std::vector<uint8_t> msg_buf(msg_cap);
+    auto edges_copy = facts.edges;
+    auto sites_copy = facts.sites;
+    const auto res = SBE_sandbox_admit(
+        pin.types, pin.nodes, {pin.units.data(), (int64_t)pin.units.size()},
+        {pin.first_lines.data(), (int64_t)pin.first_lines.size()}, {pin.gens.data(), (int64_t)pin.gens.size()},
+        {pin.sbe_unit_flags.data(), (int64_t)pin.sbe_unit_flags.size()},
+        {pin.generic_procs.data(), (int64_t)pin.generic_procs.size()},
+        {pin.file_procs.data(), (int64_t)pin.file_procs.size()}, pass_rv_bool(is_check),
+        {facts.procs.data(), (int64_t)facts.procs.size()},
+        {edges_copy.data(), (int64_t)edges_copy.size()}, {facts.edge_locs.data(), (int64_t)facts.edge_locs.size()},
+        {sites_copy.data(), (int64_t)sites_copy.size()}, opts.library, opts.wrapping,
+        opts.quantity_device, opts.bpf, opts.freestanding, opts.lock_syscalls, !opts.emit_sandbox_dir.empty(),
+        file->has_boundary, file->has_sandbox_strict, pass_cstr(opts.sandbox_target), host_sandbox_arch(),
+        {roots_buf.data(), (int64_t)roots_buf.size()}, {parent.data(), (int64_t)parent.size()},
+        {via.data(), (int64_t)via.size()}, {queue.data(), (int64_t)queue.size()},
+        {degree.data(), (int64_t)degree.size()}, {witness.data(), (int64_t)witness.size()},
+        pass_v_bool(reached), {root_reached.data(), (int64_t)root_reached.size()}, pass_v_bool(root_recursive),
+        {fw_off.data(), (int64_t)fw_off.size()}, {fw_len.data(), (int64_t)fw_len.size()},
+        {fw_pool.data(), (int64_t)fw_pool.size()}, {foreign_nodes.data(), (int64_t)foreign_nodes.size()},
+        pass_v_bool(type_vis), {diags.data(), (int64_t)diags.size()}, {msg_buf.data(), (int64_t)msg_buf.size()});
+    if (!res.overflow) {
+      if (res.diag_count > 0) emit_cnp_diags(file->src, diags, res.diag_count, msg_buf);
+      return res.ok;
+    }
+    pool_cap *= 2; diag_cap *= 2; msg_cap *= 2;
+  }
+  return false;
+}
+
+static bool synthesize_sandbox_bundle(const Source *src, const File *file, const EmitOptions &opts,
+                                      const std::string &stem, const std::string &compiler_sha,
+                                      std::string *json_out, std::string *header_out, std::string *sb_out) {
+  std::string trust_json;
+  if (!trust_report(src, file, opts, "", compiler_sha, &trust_json)) return false;
+  PassInput pin;
+  PassFacts facts;
+  if (!build_pass_input(file, false, &pin) || !collect_pass_facts(file, pin, false, &facts)) return false;
+  std::vector<uint8_t> is_check;
+  mark_check_nodes(pin, &is_check);
+  const size_t n = std::max<size_t>(1, facts.procs.size());
+  std::vector<int64_t> roots_buf(n), parent(n), via(n), queue(n), degree(n), witness(9),
+      root_reached(n), fw_off(n), fw_len(n), foreign_nodes(n);
+  std::vector<uint8_t> reached(n, 0u), root_recursive(n, 0u);
+  std::vector<coax_t_SBE_SymInsn> sym_scr(256);
+  std::vector<coax_t_SBE_BpfInsn> bpf_scr(256);
+  size_t pool_cap = std::max<size_t>(256, n * 8), str_cap = 256, j_cap = 32768, h_cap = 131072, sb_cap = 8192;
+  const std::string ver(COAX_RELEASE_VERSION);
+  for (int attempt = 0; attempt < 10; attempt++) {
+    std::vector<int64_t> fw_pool(pool_cap);
+    std::vector<coax_string> union_strs(str_cap), ro_strs(str_cap);
+    std::vector<uint8_t> json_buf(j_cap), header_buf(h_cap), sb_buf(sb_cap);
+    auto edges_copy = facts.edges;
+    auto sites_copy = facts.sites;
+    const auto ar = SBE_synthesize_artifacts(
+        pin.nodes, {pin.units.data(), (int64_t)pin.units.size()},
+        {pin.first_lines.data(), (int64_t)pin.first_lines.size()}, {pin.gens.data(), (int64_t)pin.gens.size()},
+        pass_rv_bool(is_check), {facts.procs.data(), (int64_t)facts.procs.size()},
+        {edges_copy.data(), (int64_t)edges_copy.size()}, {sites_copy.data(), (int64_t)sites_copy.size()},
+        opts.library, opts.wrapping, pass_cstr(stem), pass_cstr(ver), pass_cstr(compiler_sha), pass_cstr(trust_json),
+        {roots_buf.data(), (int64_t)roots_buf.size()}, {parent.data(), (int64_t)parent.size()},
+        {via.data(), (int64_t)via.size()}, {queue.data(), (int64_t)queue.size()},
+        {degree.data(), (int64_t)degree.size()}, {witness.data(), (int64_t)witness.size()},
+        pass_v_bool(reached), {root_reached.data(), (int64_t)root_reached.size()}, pass_v_bool(root_recursive),
+        {fw_off.data(), (int64_t)fw_off.size()}, {fw_len.data(), (int64_t)fw_len.size()},
+        {fw_pool.data(), (int64_t)fw_pool.size()}, {foreign_nodes.data(), (int64_t)foreign_nodes.size()},
+        {union_strs.data(), (int64_t)union_strs.size()}, {ro_strs.data(), (int64_t)ro_strs.size()},
+        {sym_scr.data(), (int64_t)sym_scr.size()}, {bpf_scr.data(), (int64_t)bpf_scr.size()},
+        {json_buf.data(), (int64_t)json_buf.size()}, {header_buf.data(), (int64_t)header_buf.size()},
+        {sb_buf.data(), (int64_t)sb_buf.size()});
+    if (ar.status == 0) {
+      if (json_out) json_out->assign(reinterpret_cast<const char *>(json_buf.data()), (size_t)ar.json_len);
+      if (header_out) header_out->assign(reinterpret_cast<const char *>(header_buf.data()), (size_t)ar.header_len);
+      if (sb_out) sb_out->assign(reinterpret_cast<const char *>(sb_buf.data()), (size_t)ar.seatbelt_len);
+      return true;
+    }
+    if (ar.status != 1) return false;
+    pool_cap *= 2; str_cap *= 2; j_cap *= 2; h_cap *= 2; sb_cap *= 2;
+  }
+  return false;
+}
+
+std::string emit_c_sandbox_header(const File *file, const EmitOptions &opts,
+                                  const std::string &stem, const std::string &compiler_sha) {
+  std::string hdr;
+  if (!synthesize_sandbox_bundle(file->src, file, opts, stem, compiler_sha, nullptr, &hdr, nullptr)) return {};
+  return hdr;
+}
+
+bool emit_sandbox_files(const Source *src, const File *file, const EmitOptions &opts,
+                        const std::string &stem, const std::string &compiler_sha) {
+  if (opts.emit_sandbox_dir.empty()) return true;
+  std::string js, hdr, sb;
+  if (!synthesize_sandbox_bundle(src, file, opts, stem, compiler_sha, &js, &hdr, &sb)) return false;
+  std::error_code ec;
+  std::filesystem::create_directories(opts.emit_sandbox_dir, ec);
+  if (ec) {
+    fprintf(stderr, "coax: cannot create sandbox output directory '%s': %s\n",
+            opts.emit_sandbox_dir.c_str(), ec.message().c_str());
+    return false;
+  }
+  const std::filesystem::path dir(opts.emit_sandbox_dir);
+  auto write_atomic = [](const std::filesystem::path &dst, const std::string &bytes) -> bool {
+    std::ofstream f(dst, std::ios::binary | std::ios::trunc);
+    if (!f) { fprintf(stderr, "coax: cannot write '%s'\n", dst.string().c_str()); return false; }
+    f.write(bytes.data(), (std::streamsize)bytes.size());
+    f.close();
+    if (!f) { fprintf(stderr, "coax: error writing '%s'\n", dst.string().c_str()); return false; }
+    return true;
+  };
+  return write_atomic(dir / (stem + ".sandbox.json"), js) &&
+         write_atomic(dir / (stem + ".seccomp.h"), hdr) &&
+         write_atomic(dir / (stem + ".sb"), sb);
+}
+
+static std::vector<int64_t> collect_emitted_proc_ids(const File *file, const EmitOptions &opts) {
+  bool prune_active = false;
+  const std::unordered_set<const ProcDecl *> reached = reachable_procs(file, opts, &prune_active);
+  const std::set<const ProcDecl *> called = prune_active ? std::set<const ProcDecl *>{} : called_instances(file);
+  std::vector<int64_t> pids;
+  for (const ProcDecl *p : file->procs) {
+    if (!p || p->check_unit || p->ck_id <= 0) continue;
+    if (prune_active ? reached.count(p) == 0 : (p->origin && !called.count(p))) continue;
+    pids.push_back(p->ck_id);
+  }
+  return pids;
+}
+
+static bool eff_freestanding_admit(const File *file, const EmitOptions &opts) {
+  PassInput pin;
+  if (!build_pass_input(file, false, &pin)) return false;
+  const std::vector<int64_t> active = collect_emitted_proc_ids(file, opts);
+  std::vector<uint8_t> type_vis((size_t)pin.types.count, 0u);
+  size_t diag_cap = 64, dbuf_cap = 8192;
+  for (int attempt = 0; attempt < 10; attempt++) {
+    std::vector<coax_t_CNP_Diag> diags(diag_cap);
+    std::vector<uint8_t> dbuf(dbuf_cap);
+    const auto res = EFF_freestanding_admit(
+        pin.types, pin.nodes, {pin.units.data(), (int64_t)pin.units.size()},
+        {pin.gens.data(), (int64_t)pin.gens.size()},
+        {pin.struct_ids.data(), (int64_t)pin.struct_ids.size()},
+        {pin.union_ids.data(), (int64_t)pin.union_ids.size()},
+        {pin.const_ids.data(), (int64_t)pin.const_ids.size()},
+        {active.data(), (int64_t)active.size()}, opts.no_float, pass_v_bool(type_vis),
+        {diags.data(), (int64_t)diags.size()}, {dbuf.data(), (int64_t)dbuf.size()});
+    if (!res.overflow) {
+      if (res.diag_count > 0) emit_cnp_diags(file->src, diags, res.diag_count, dbuf);
+      return res.ok;
+    }
+    diag_cap *= 2; dbuf_cap *= 2;
+  }
+  return false;
+}
+
+static bool eff_bpf_admit(const File *file, const EmitOptions &opts) {
+  PassInput pin;
+  if (!build_pass_input(file, false, &pin)) return false;
+  const std::vector<int64_t> active = collect_emitted_proc_ids(file, opts);
+  const size_t np = std::max<size_t>(1, active.size());
+  std::vector<int64_t> node_to_idx((size_t)pin.nodes.count), own_stack(np), total_stack(np);
+  std::vector<uint8_t> type_vis((size_t)pin.types.count, 0u), color(np);
+  size_t edge_cap = std::max<size_t>(256, np * 8), diag_cap = 64, dbuf_cap = 8192;
+  for (int attempt = 0; attempt < 10; attempt++) {
+    std::vector<coax_t_EF_Edge> edges(edge_cap);
+    std::vector<coax_t_AG_Loc> edge_locs(edge_cap);
+    std::vector<coax_t_CNP_Diag> diags(diag_cap);
+    std::vector<uint8_t> dbuf(dbuf_cap);
+    const auto res = EFF_bpf_admit(
+        pin.types, pin.nodes, {pin.units.data(), (int64_t)pin.units.size()},
+        {pin.gens.data(), (int64_t)pin.gens.size()},
+        {pin.struct_ids.data(), (int64_t)pin.struct_ids.size()},
+        {pin.union_ids.data(), (int64_t)pin.union_ids.size()},
+        {pin.const_ids.data(), (int64_t)pin.const_ids.size()},
+        {active.data(), (int64_t)active.size()}, {node_to_idx.data(), (int64_t)node_to_idx.size()},
+        pass_v_bool(type_vis), {edges.data(), (int64_t)edges.size()}, {edge_locs.data(), (int64_t)edge_locs.size()},
+        {own_stack.data(), (int64_t)own_stack.size()}, {total_stack.data(), (int64_t)total_stack.size()},
+        {color.data(), (int64_t)color.size()}, {diags.data(), (int64_t)diags.size()}, {dbuf.data(), (int64_t)dbuf.size()});
+    if (!res.overflow) {
+      if (res.diag_count > 0) emit_cnp_diags(file->src, diags, res.diag_count, dbuf);
+      return res.ok;
+    }
+    edge_cap *= 2; diag_cap *= 2; dbuf_cap *= 2;
+  }
+  return false;
+}
+#endif
+} // namespace coax
 #include "lease.cpp"
 #include "linear.cpp"
 #include "contracts.cpp"
@@ -2618,8 +3649,8 @@ static bool compile(const char *path, const EmitOptions &opts, Output what, std:
     }
   }
   if (opts.cuda || opts.metal_compute) {file.cuda=opts.cuda;if(!compute_admit(&file,opts.metal_compute)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}}
-  if (opts.bpf) {if(!bpf_admit(&file, opts)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}}
-  else if (opts.freestanding && !freestanding_admit(&file, opts)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}
+  if (opts.bpf) {if(!eff_bpf_admit(&file, opts)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}}
+  else if (opts.freestanding && !eff_freestanding_admit(&file, opts)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}
   TimedPhase phase{"emit"};
   if(!g_timings.source_map.empty() && !write_file(g_timings.source_map,emit_debug_map(&file))) {fprintf(stderr,"coax: cannot write source map '%s'\n",g_timings.source_map.c_str());return false;}
   for(const ProcDecl *p:file.procs)if(p->origin)g_timings.instances++;

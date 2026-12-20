@@ -1,0 +1,1527 @@
+// #authority `#syscalls(...)` / `#boundary` / `#sandbox_strict` / `@linear` I/O capability
+// confinement validator (`E0717`-`E0719`) and deterministic `coax.sandbox.v1` JSON +
+// Linux `seccomp-bpf` / Landlock C11 header + macOS Seatbelt `.sb` synthesizer (R25, #34).
+#load "../ast-graph.coax";
+#load "../syscalls.coax";
+#load "../../crypto/sha256-kernel.coax";
+#load "concurrency-pass.coax";
+#load "effects-facts.coax";
+#load "effects-render.coax";
+#authority;
+
+SBE_OK       :: 0;
+SBE_OVERFLOW :: 1;
+SBE_REFUSED  :: 2;
+
+SBE_UF_BOUNDARY       :: cast(u8)1;
+SBE_UF_SANDBOX_STRICT :: cast(u8)2;
+SBE_UF_LOADS_CAP      :: cast(u8)4;
+SBE_CAT_AMBIENT_IO    :: cast(u32)30; // FS_READ(2) | FS_WRITE(4) | FS_OPEN(8) | NET(16)
+
+SBE_BPF_LD_W_ABS :: cast(u16)0x20;
+SBE_BPF_JMP_JEQ  :: cast(u16)0x15;
+SBE_BPF_JMP_JSET :: cast(u16)0x45;
+SBE_BPF_RET_K    :: cast(u16)0x06;
+SBE_RET_KILL     :: cast(u32)0x80000000;
+SBE_RET_ALLOW    :: cast(u32)0x7FFF0000;
+SBE_RET_EPERM    :: cast(u32)0x00050001;
+SBE_OPEN_WR_MASK :: cast(u32)0x00000643;
+SBE_PROT_EXEC    :: cast(u32)0x00000004;
+SBE_MAP_ANON     :: cast(u32)0x00000020;
+
+SBE_DEST_LIT   :: cast(u8)0;
+SBE_DEST_ALLOW :: cast(u8)1;
+SBE_DEST_DENY  :: cast(u8)2;
+
+SBE_AdmitResult :: struct {
+  ok: bool;
+  overflow: bool;
+  diag_count: int;
+}
+
+SBE_BpfInsn :: struct {
+  code: u16;
+  jt: u8;
+  jf: u8;
+  k: u32;
+}
+
+SBE_SymInsn :: struct {
+  code: u16;
+  jt: u8;
+  jf: u8;
+  k: u32;
+  t_dest: u8;
+  f_dest: u8;
+}
+
+SBE_EffSyscall :: struct {
+  name: string;
+  nr: s32;
+}
+
+SBE_ArtifactResult :: struct {
+  status: int;
+  json_len: int;
+  header_len: int;
+  seatbelt_len: int;
+}
+
+SBE_str_in_set :: (arr: [] const string, s: string) -> bool #effects(reads, traps) {
+  for x: arr {
+    if x == s { return true; }
+  }
+  return false;
+}
+
+SBE_has_sub :: (s: string, pat: string) -> bool #effects(reads, traps) {
+  if pat.count > s.count { return false; }
+  lim := s.count - pat.count + 1;
+  for i: 0..<lim {
+    if s[i ..< i + pat.count] == pat { return true; }
+  }
+  return false;
+}
+
+SBE_s32_in_set :: (arr: [] const s32, cnt: int, v: s32) -> bool #effects(reads, traps) {
+  for i: 0..<cnt {
+    if arr[i] == v { return true; }
+  }
+  return false;
+}
+
+SBE_type_linear_rec :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int, vis: []bool) -> bool #effects(reads, writes, traps) {
+  if !CNP_valid_id(tid, types.count) || vis[tid] { return false; }
+  vis[tid] = true;
+  t := types[tid];
+  if t.kind == AG_KIND_STRUCT && CNP_valid_id(t.decl, nodes.count) {
+    if AG_has_flag(nodes[t.decl].flags, AG_F_LINEAR_DECL) { return true; }
+    f := nodes[t.decl].head;
+    while CNP_valid_id(f, nodes.count) {
+      if SBE_type_linear_rec(types, nodes, nodes[f].type, vis) { return true; }
+      f = nodes[f].next;
+    }
+    return false;
+  }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_VIEW || t.kind == AG_KIND_OPTIONAL {
+    return SBE_type_linear_rec(types, nodes, t.elem, vis);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return SBE_type_linear_rec(types, nodes, t.elem, vis) || SBE_type_linear_rec(types, nodes, t.sum_error, vis);
+  }
+  if t.kind == AG_KIND_UNION && CNP_valid_id(t.decl, nodes.count) {
+    v := nodes[t.decl].head;
+    while CNP_valid_id(v, nodes.count) {
+      if SBE_type_linear_rec(types, nodes, nodes[v].type, vis) { return true; }
+      v = nodes[v].next;
+    }
+  }
+  return false;
+}
+
+SBE_type_has_linear :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int, vis: []bool) -> bool #effects(reads, writes, traps) {
+  for i: 1..<types.count { vis[i] = false; }
+  return SBE_type_linear_rec(types, nodes, tid, vis);
+}
+
+SBE_proc_takes_cap :: (types: [] const AG_Type, nodes: [] const AG_Node, p: AG_Node, vis: []bool) -> bool #effects(reads, writes, traps) {
+  prm := p.head;
+  while CNP_valid_id(prm, nodes.count) {
+    if SBE_type_has_linear(types, nodes, nodes[prm].type, vis) { return true; }
+    prm = nodes[prm].next;
+  }
+  return false;
+}
+
+SBE_proc_returns_cap :: (types: [] const AG_Type, nodes: [] const AG_Node, p: AG_Node, vis: []bool) -> bool #effects(reads, writes, traps) {
+  return SBE_type_has_linear(types, nodes, p.type, vis);
+}
+
+SBE_foreign_is_ambient_io :: (nodes: [] const AG_Node, p: AG_Node) -> bool #effects(reads, traps) {
+  if !AG_has_flag(p.flags, AG_F_FLAG2) || AG_has_flag(p.flags, AG_F_BPF_HELPER) {
+    return false;
+  }
+  if AG_has_flag(p.flags, AG_F_SYSCALLS_PRESENT) {
+    sn := p.syscalls_head;
+    while CNP_valid_id(sn, nodes.count) {
+      if (SY_category(nodes[sn].name) & SBE_CAT_AMBIENT_IO) != 0 { return true; }
+      sn = nodes[sn].next;
+    }
+    return false;
+  }
+  en := p.effect_head;
+  while CNP_valid_id(en, nodes.count) {
+    nm := nodes[en].name;
+    if nm == "io" || nm == "all" { return true; }
+    en = nodes[en].next;
+  }
+  return false;
+}
+
+SBE_unit_is_boundary :: (units_count: int, unit_flags: [] const u8, file_has_boundary: bool, u: int) -> bool #effects(reads, traps) {
+  if units_count == 0 { return file_has_boundary; }
+  return CNP_valid_idx(u, unit_flags.count) && (unit_flags[u] & SBE_UF_BOUNDARY) != 0;
+}
+
+SBE_unit_is_confined_idx :: (units: [] const AG_Unit, unit_flags: [] const u8, has_cap_module: bool, u: int) -> bool #effects(reads, traps) {
+  if !CNP_valid_idx(u, units.count) { return false; }
+  if (unit_flags[u] & SBE_UF_BOUNDARY) != 0 { return false; }
+  su := units[u];
+  if su.check_unit || su.module_name == "coax.sys.capabilities" { return false; }
+  if (unit_flags[u] & SBE_UF_SANDBOX_STRICT) != 0 { return true; }
+  return has_cap_module && (u == 0 || (unit_flags[u] & SBE_UF_LOADS_CAP) != 0);
+}
+
+SBE_loc_is_confined :: (
+  units: [] const AG_Unit,
+  gens: [] const CNP_GenRegion,
+  unit_flags: [] const u8,
+  has_cap_module: bool,
+  file_has_boundary: bool,
+  file_has_sandbox_strict: bool,
+  loc: AG_Loc
+) -> bool #effects(reads, traps) {
+  if units.count == 0 {
+    return !file_has_boundary && file_has_sandbox_strict;
+  }
+  u := CNP_unit_index(units, gens, loc);
+  return SBE_unit_is_confined_idx(units, unit_flags, has_cap_module, u);
+}
+
+SBE_reaches_ambient_io :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  ef_procs: [] const EFF_ProcEntry,
+  ef_edges: [] const EF_Edge,
+  start: int,
+  proc_vis: []bool,
+  proc_stk: []int,
+  type_vis: []bool
+) -> bool #effects(reads, writes, traps) {
+  n := ef_procs.count;
+  for i: 0..<n { proc_vis[i] = false; }
+  proc_vis[start] = true;
+  proc_stk[0] = start;
+  sp := 1;
+  while sp > 0 {
+    sp -= 1;
+    cur := proc_stk[sp];
+    pe := ef_procs[cur];
+    if !pe.is_tx && CNP_valid_id(pe.proc_id, nodes.count) {
+      cp := nodes[pe.proc_id];
+      if AG_has_flag(cp.flags, AG_F_FLAG2) {
+        if SBE_foreign_is_ambient_io(nodes, cp) { return true; }
+        continue;
+      }
+      if cur != start && SBE_proc_takes_cap(types, nodes, cp, type_vis) {
+        continue;
+      }
+    }
+    for e: ef_edges {
+      if e.from == cur && CNP_valid_idx(e.to, n) && !proc_vis[e.to] {
+        proc_vis[e.to] = true;
+        proc_stk[sp] = e.to;
+        sp += 1;
+      }
+    }
+  }
+  return false;
+}
+
+SBE_check_proc_syscalls :: (
+  nodes: [] const AG_Node,
+  gens: [] const CNP_GenRegion,
+  pid: int,
+  prior_ok: bool,
+  is_dev_or_bpf_or_fs: bool,
+  strict_confinement: bool,
+  explicit_arch: u32,
+  sandbox_target: string,
+  host_arch: u32,
+  diags: []CNP_Diag,
+  msg_buf: []u8,
+  dst: []CNP_DiagState
+) -> bool #effects(reads, writes, traps) {
+  if !CNP_valid_id(pid, nodes.count) { return true; }
+  p := nodes[pid];
+  if !AG_has_flag(p.flags, AG_F_SYSCALLS_PRESENT) || p.origin != 0 { return true; }
+  sloc := CNP_diag_loc(gens, p.syscalls_loc);
+  if is_dev_or_bpf_or_fs {
+    m0 := dst[0].byte_pos;
+    m1 := CNP_put_str(msg_buf, m0, "#syscalls is only supported on host C11 #foreign declarations");
+    CNP_push_diag(diags, msg_buf, dst, sloc, "E0718", m0, m1, "remove #syscalls on device, freestanding, or --bpf targets");
+    return false;
+  }
+  if !AG_has_flag(p.flags, AG_F_FLAG2) {
+    m0 := dst[0].byte_pos;
+    m1 := CNP_put_str(msg_buf, m0, "#syscalls is only valid on #foreign declarations");
+    CNP_push_diag(diags, msg_buf, dst, sloc, "E0718", m0, m1, "declare #syscalls(...) on #foreign boundaries");
+    return false;
+  }
+  first_sn := p.syscalls_head;
+  any_host := !CNP_valid_id(first_sn, nodes.count);
+  local_ok := true;
+  sn_id := first_sn;
+  while CNP_valid_id(sn_id, nodes.count) {
+    sn := nodes[sn_id];
+    sn_loc := CNP_diag_loc(gens, sn.loc);
+    if !SY_known_any(sn.name) {
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put3(msg_buf, m0, "unknown syscall '", sn.name, "' in #syscalls");
+      CNP_push_diag(diags, msg_buf, dst, sn_loc, "E0718", m0, m1,
+                    "use canonical syscall names from SY_TABLE (for example read, write, openat, mmap, socket)");
+      local_ok = false;
+      sn_id = sn.next;
+      continue;
+    }
+    if explicit_arch != 0 && SY_number(explicit_arch, sn.name) < 0 {
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put5(msg_buf, m0, "syscall '", sn.name, "' in #syscalls is not supported on target '", sandbox_target, "'");
+      f1 := CNP_put3(msg_buf, m1, "select a syscall present on ", sandbox_target, " (for example epoll_pwait on linux-aarch64, pread or kqueue on darwin-arm64)");
+      CNP_finish_diag(diags, dst, sn_loc, "E0718", m0, m1, f1);
+      local_ok = false;
+    }
+    if host_arch != 0 && SY_number(host_arch, sn.name) >= 0 {
+      any_host = true;
+    }
+    sn_id = sn.next;
+  }
+  if prior_ok && local_ok && explicit_arch == 0 && strict_confinement && host_arch != 0 && !any_host {
+    fsn := nodes[first_sn];
+    m0 := dst[0].byte_pos;
+    m1 := CNP_put5(msg_buf, m0, "syscall '", fsn.name, "' in #syscalls on '", p.name, "' is not supported on host target '");
+    m1 = CNP_put_str(msg_buf, CNP_put_str(msg_buf, m1, SY_arch_name(host_arch)), "'");
+    CNP_push_diag(diags, msg_buf, dst, CNP_diag_loc(gens, fsn.loc), "E0718", m0, m1,
+                  "include the host platform's syscall equivalent or pass --sandbox-target <arch>");
+    return false;
+  }
+  return local_ok;
+}
+
+SBE_sandbox_admit :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  unit_flags: [] const u8,
+  generic_procs: [] const int,
+  file_procs: [] const int,
+  is_check_node: [] const bool,
+  ef_procs: [] const EFF_ProcEntry,
+  ef_edges: []EF_Edge,
+  edge_locs: [] const AG_Loc,
+  ef_sites: []EF_Site,
+  library: bool,
+  wrapping: bool,
+  quantity_device: bool,
+  bpf: bool,
+  freestanding: bool,
+  lock_syscalls: bool,
+  emit_sandbox: bool,
+  file_has_boundary: bool,
+  file_has_sandbox_strict: bool,
+  sandbox_target: string,
+  host_arch: u32,
+  roots_buf: []int,
+  parent: []int,
+  via: []int,
+  queue: []int,
+  degree: []int,
+  witness: []int,
+  reached: []bool,
+  root_reached: []s64,
+  root_recursive: []bool,
+  fw_off: []int,
+  fw_len: []int,
+  fw_pool: []int,
+  foreign_nodes: []int,
+  type_vis: []bool,
+  diags: []CNP_Diag,
+  msg_buf: []u8
+) -> SBE_AdmitResult #export_c #effects(reads, writes, traps) {
+  if unit_flags.count < units.count || is_check_node.count < nodes.count || type_vis.count < types.count || edge_locs.count < ef_edges.count {
+    return SBE_AdmitResult.{overflow = true};
+  }
+  dst: [1]CNP_DiagState;
+  explicit_arch: u32 = 0;
+  if sandbox_target.count > 0 {
+    explicit_arch = SY_arch_from_name(sandbox_target);
+    if explicit_arch == 0 {
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put3(msg_buf, m0, "unknown sandbox target '", sandbox_target, "'; expected linux-x86_64, linux-aarch64, or darwin-arm64");
+      CNP_push_diag(diags, msg_buf, dst[..], AG_Loc.{line = 1, column = 1}, "E0718", m0, m1, "");
+      return SBE_AdmitResult.{overflow = dst[0].overflow, diag_count = dst[0].count};
+    }
+  }
+
+  strict_conf := lock_syscalls || emit_sandbox || file_has_sandbox_strict;
+  is_dev_bpf_fs := quantity_device || bpf || freestanding;
+  ok := true;
+  for gid: generic_procs {
+    if !SBE_check_proc_syscalls(nodes, gens, gid, ok, is_dev_bpf_fs, strict_conf, explicit_arch, sandbox_target, host_arch, diags, msg_buf, dst[..]) {
+      ok = false;
+    }
+  }
+  for pid: file_procs {
+    if !SBE_check_proc_syscalls(nodes, gens, pid, ok, is_dev_bpf_fs, strict_conf, explicit_arch, sandbox_target, host_arch, diags, msg_buf, dst[..]) {
+      ok = false;
+    }
+  }
+  if !ok || dst[0].overflow {
+    return SBE_AdmitResult.{overflow = dst[0].overflow, diag_count = dst[0].count};
+  }
+
+  has_cap_mod := false;
+  for u: units {
+    if u.module_name == "coax.sys.capabilities" {
+      has_cap_mod = true;
+      break;
+    }
+  }
+  if !strict_conf && !has_cap_mod {
+    return SBE_AdmitResult.{ok = true};
+  }
+
+  r_cnt := EFR_select_trust_roots(nodes, ef_procs, is_check_node, units, first_lines, gens, library, "", roots_buf);
+  if r_cnt < 0 { // mutant: equivalent (selected == "" never returns -2; overflow is -1; 0 product procs returns 0)
+    return SBE_AdmitResult.{overflow = true};
+  }
+  tc := EFR_trace_trust_closure(nodes, ef_procs, units, first_lines, gens, ef_edges, ef_sites, roots_buf[0..<r_cnt], wrapping,
+                                parent, via, queue, degree, witness, reached, root_reached, root_recursive,
+                                fw_off, fw_len, fw_pool, foreign_nodes);
+  if !tc.ok {
+    m0 := dst[0].byte_pos;
+    m1 := CNP_put_str(msg_buf, m0, "sandbox reachability graph exceeded inspection limits");
+    CNP_push_diag(diags, msg_buf, dst[..], AG_Loc.{line = 1, column = 1}, "E0717", m0, m1, "");
+    return SBE_AdmitResult.{overflow = dst[0].overflow, diag_count = dst[0].count};
+  }
+
+  if strict_conf {
+    for fi: 0..<tc.foreign_count {
+      fnd := foreign_nodes[fi];
+      p := nodes[ef_procs[fnd].proc_id];
+      if AG_has_flag(p.flags, AG_F_BPF_HELPER) || AG_has_flag(p.flags, AG_F_SYSCALLS_PRESENT) {
+        continue;
+      }
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put3(msg_buf, m0, "reachable #foreign declaration '", p.name, "' lacks a #syscalls(...) summary; call path: ");
+      w_off := fw_off[fnd];
+      w_len := fw_len[fnd];
+      for wk: 0..<w_len {
+        if wk > 0 { m1 = CNP_put_str(msg_buf, m1, " -> "); }
+        m1 = CNP_put_str(msg_buf, m1, EFF_entry_name(nodes, ef_procs[fw_pool[w_off + wk]]));
+      }
+      f1 := CNP_put3(msg_buf, m1, "annotate '", p.name, "' with #syscalls(name, ...) or #syscalls() if it invokes no OS syscalls");
+      CNP_finish_diag(diags, dst[..], CNP_diag_loc(gens, p.loc), "E0717", m0, m1, f1);
+      ok = false;
+    }
+  }
+
+  for pid: file_procs {
+    if !CNP_valid_id(pid, nodes.count) { continue; }
+    p := nodes[pid];
+    if p.origin != 0 { continue; }
+    if !SBE_loc_is_confined(units, gens, unit_flags, has_cap_mod, file_has_boundary, file_has_sandbox_strict, p.loc) { continue; }
+    if SBE_foreign_is_ambient_io(nodes, p) {
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put3(msg_buf, m0, "ambient #foreign filesystem/network declaration '", p.name, "' is not allowed in a capability-confined unit");
+      CNP_push_diag(diags, msg_buf, dst[..], CNP_diag_loc(gens, p.loc), "E0719", m0, m1,
+                    "declare raw #foreign syscalls inside a #boundary; unit and expose @linear capability handles (ReadOnlyFile, AppendOnlyFile, DirCap, BoundSocket)");
+      ok = false;
+    }
+  }
+
+  for ei: 0..<ef_edges.count {
+    e := ef_edges[ei];
+    pe_u := ef_procs[e.from];
+    pe_v := ef_procs[e.to];
+    if pe_u.is_tx || !CNP_valid_id(pe_u.proc_id, nodes.count) || pe_v.is_tx || !CNP_valid_id(pe_v.proc_id, nodes.count) {
+      continue;
+    }
+    caller := nodes[pe_u.proc_id];
+    callee := nodes[pe_v.proc_id];
+    if AG_has_flag(caller.flags, AG_F_CHECK_UNIT) || is_check_node[pe_u.proc_id] { continue; }
+    if !SBE_loc_is_confined(units, gens, unit_flags, has_cap_mod, file_has_boundary, file_has_sandbox_strict, caller.loc) { continue; }
+    if SBE_loc_is_confined(units, gens, unit_flags, has_cap_mod, file_has_boundary, file_has_sandbox_strict, callee.loc) { continue; }
+    if !SBE_reaches_ambient_io(types, nodes, ef_procs, ef_edges, e.to, reached, queue, type_vis) { continue; }
+    cal_for := AG_has_flag(callee.flags, AG_F_FLAG2);
+    if !cal_for && SBE_proc_takes_cap(types, nodes, callee, type_vis) { continue; }
+    callee_u := CNP_unit_index(units, gens, callee.loc);
+    if !cal_for && SBE_unit_is_boundary(units.count, unit_flags, file_has_boundary, callee_u) &&
+       caller.name == "main" && SBE_proc_returns_cap(types, nodes, callee, type_vis) {
+      continue;
+    }
+    m0 := dst[0].byte_pos;
+    m1 := CNP_put5(msg_buf, m0, "ambient filesystem/network operation '", callee.name, "' in capability-confined procedure '", caller.name, "' requires a @linear capability handle");
+    CNP_push_diag(diags, msg_buf, dst[..], CNP_diag_loc(gens, edge_locs[ei]), "E0719", m0, m1,
+                  "pass a @linear capability handle (ReadOnlyFile, AppendOnlyFile, DirCap, BoundSocket, or SandboxTicket) or adopt initial handles in main via a #boundary; constructor");
+    ok = false;
+  }
+
+  return SBE_AdmitResult.{
+    ok = ok && !dst[0].overflow,
+    overflow = dst[0].overflow,
+    diag_count = dst[0].count
+  };
+}
+
+SBE_push_sym :: (prog: []SBE_SymInsn, pc: int, insn: SBE_SymInsn) -> int #effects(writes, traps) {
+  if pc < 0 || pc >= prog.count { return -1; }
+  prog[pc] = insn;
+  return pc + 1;
+}
+
+SBE_build_linux_seccomp_bpf :: (
+  arch: u32,
+  declared_syscalls: [] const string,
+  allow_fs_write: bool,
+  allow_net: bool,
+  allow_exec: bool,
+  deny_ret: u32,
+  sym_scratch: []SBE_SymInsn,
+  out_insns: []SBE_BpfInsn
+) -> int #export_c #effects(reads, writes, traps) {
+  audit_arch := SY_audit_arch(arch);
+  pc := 0;
+  pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_LD_W_ABS, k = 4});
+  pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, jt = 1, k = audit_arch});
+  pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_RET_K, k = SBE_RET_KILL});
+  pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_LD_W_ABS, k = 0});
+
+  handled: [8]s32;
+  h_cnt := 0;
+
+  if !allow_fs_write && !allow_net {
+    wnames := [2]string.["write", "writev"];
+    for wnm: wnames {
+      wnr := SY_number(arch, wnm);
+      if wnr >= 0 && !SBE_str_in_set(declared_syscalls, wnm) { // mutant: equivalent (write/writev nr is -1 or >= 1 on every arch)
+        handled[h_cnt] = wnr;
+        h_cnt += 1;
+        pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, jf = 5, k = cast(u32)wnr});
+        pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_LD_W_ABS, k = 20});
+        pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, k = 0, f_dest = SBE_DEST_DENY});
+        pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_LD_W_ABS, k = 16});
+        pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, k = 1, t_dest = SBE_DEST_ALLOW});
+        pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, k = 2, t_dest = SBE_DEST_ALLOW, f_dest = SBE_DEST_DENY});
+      }
+    }
+  }
+
+  if !allow_fs_write {
+    nr_open := SY_number(arch, "open");
+    if nr_open >= 0 && SBE_str_in_set(declared_syscalls, "open") { // mutant: equivalent (open nr is -1 or >= 2 on every arch)
+      handled[h_cnt] = nr_open;
+      h_cnt += 1;
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, jf = 2, k = cast(u32)nr_open});
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_LD_W_ABS, k = 24});
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JSET, k = SBE_OPEN_WR_MASK, t_dest = SBE_DEST_DENY, f_dest = SBE_DEST_ALLOW});
+    }
+    nr_openat := SY_number(arch, "openat");
+    if nr_openat >= 0 && SBE_str_in_set(declared_syscalls, "openat") { // mutant: equivalent (openat nr is -1 or >= 56 on every arch)
+      handled[h_cnt] = nr_openat;
+      h_cnt += 1;
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, jf = 2, k = cast(u32)nr_openat});
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_LD_W_ABS, k = 32});
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JSET, k = SBE_OPEN_WR_MASK, t_dest = SBE_DEST_DENY, f_dest = SBE_DEST_ALLOW});
+    }
+  }
+
+  nr_mmap := SY_number(arch, "mmap");
+  if nr_mmap >= 0 { // mutant: equivalent (mmap nr is -1 or >= 9 on every arch)
+    handled[h_cnt] = nr_mmap;
+    h_cnt += 1;
+    if SBE_str_in_set(declared_syscalls, "mmap") {
+      if !allow_exec {
+        pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, jf = 2, k = cast(u32)nr_mmap});
+        pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_LD_W_ABS, k = 32});
+        pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JSET, k = SBE_PROT_EXEC, t_dest = SBE_DEST_DENY, f_dest = SBE_DEST_ALLOW});
+      } else {
+        pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, k = cast(u32)nr_mmap, t_dest = SBE_DEST_ALLOW});
+      }
+    } else {
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, jf = 4, k = cast(u32)nr_mmap});
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_LD_W_ABS, k = 32});
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JSET, k = SBE_PROT_EXEC, t_dest = SBE_DEST_DENY});
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_LD_W_ABS, k = 40});
+      pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JSET, k = SBE_MAP_ANON, t_dest = SBE_DEST_ALLOW, f_dest = SBE_DEST_DENY});
+    }
+  }
+
+  nr_mprot := SY_number(arch, "mprotect");
+  if nr_mprot >= 0 && SBE_str_in_set(declared_syscalls, "mprotect") && !allow_exec { // mutant: equivalent (mprotect nr is -1 or >= 10 on every arch)
+    handled[h_cnt] = nr_mprot;
+    h_cnt += 1;
+    pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, jf = 2, k = cast(u32)nr_mprot});
+    pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_LD_W_ABS, k = 32});
+    pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JSET, k = SBE_PROT_EXEC, t_dest = SBE_DEST_DENY, f_dest = SBE_DEST_ALLOW});
+  }
+
+  plain: [176]s32;
+  p_cnt := 0;
+  total := SY_count();
+  for idx: 0..<total { // mutant: equivalent (SY_TABLE has 170 fixed entries)
+    nm := SY_name_at(idx);
+    if SY_is_baseline_runtime(arch, nm) || SBE_str_in_set(declared_syscalls, nm) {
+      snr := SY_number(arch, nm);
+      if snr >= 0 && !SBE_s32_in_set(handled[..], h_cnt, snr) && !SBE_s32_in_set(plain[..], p_cnt, snr) {
+        j := p_cnt;
+        while j > 0 && snr < plain[j - 1] { // mutant: equivalent (deduplicated by SBE_s32_in_set so snr != plain[j - 1])
+          plain[j] = plain[j - 1];
+          j -= 1;
+        }
+        plain[j] = snr;
+        p_cnt += 1;
+      }
+    }
+  }
+  for k: 0..<p_cnt {
+    pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_JMP_JEQ, k = cast(u32)plain[k], t_dest = SBE_DEST_ALLOW});
+  }
+
+  deny_idx := pc;
+  pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_RET_K, k = deny_ret});
+  allow_idx := pc;
+  pc = SBE_push_sym(sym_scratch, pc, SBE_SymInsn.{code = SBE_BPF_RET_K, k = SBE_RET_ALLOW});
+  if pc < 0 || pc > out_insns.count { return -1; } // mutant: equivalent (minimum program has 6 instructions; overflow is -1)
+
+  for i: 0..<pc {
+    si := sym_scratch[i];
+    jt := si.jt;
+    jf := si.jf;
+    if si.t_dest == SBE_DEST_ALLOW {
+      jt = cast,trunc(u8)(allow_idx - (i + 1));
+    } else if si.t_dest == SBE_DEST_DENY {
+      jt = cast,trunc(u8)(deny_idx - (i + 1));
+    }
+    if si.f_dest == SBE_DEST_ALLOW {
+      jf = cast,trunc(u8)(allow_idx - (i + 1));
+    } else if si.f_dest == SBE_DEST_DENY {
+      jf = cast,trunc(u8)(deny_idx - (i + 1));
+    }
+    out_insns[i] = SBE_BpfInsn.{code = si.code, jt = jt, jf = jf, k = si.k};
+  }
+  return pc;
+}
+
+SBE_build_seatbelt :: (
+  stem: string,
+  declared_syscalls: [] const string,
+  cat_union: u32,
+  trust_sha: string,
+  out_buf: []u8
+) -> int #export_c #effects(reads, writes, traps) {
+  allow_fs_read  := (cat_union & (SY_CAT_FS_READ | SY_CAT_FS_OPEN)) != 0 || SBE_str_in_set(declared_syscalls, "mmap");
+  allow_fs_write := (cat_union & SY_CAT_FS_WRITE) != 0;
+  allow_gpu_io   := SBE_str_in_set(declared_syscalls, "ioctl") || SBE_str_in_set(declared_syscalls, "mmap");
+  allow_inbound  := SBE_str_in_set(declared_syscalls, "accept") || SBE_str_in_set(declared_syscalls, "accept4") ||
+                    SBE_str_in_set(declared_syscalls, "listen") || SBE_str_in_set(declared_syscalls, "bind");
+  allow_connect  := SBE_str_in_set(declared_syscalls, "connect");
+  allow_fork     := SBE_str_in_set(declared_syscalls, "fork") || SBE_str_in_set(declared_syscalls, "vfork");
+  allow_exec     := SBE_str_in_set(declared_syscalls, "execve") || SBE_str_in_set(declared_syscalls, "execveat") ||
+                    SBE_str_in_set(declared_syscalls, "posix_spawn");
+
+  cur := CNP_put3(out_buf, 0, ";; Generated by coax0 (--emit-sandbox) for '", stem, "'. Do not edit.\n");
+  cur = CNP_put3(out_buf, cur, ";; coax.trust.v1 sha256: ", trust_sha, "\n");
+  cur = CNP_put_str(out_buf, cur, "(version 1)\n(deny default)\n(allow signal (target self))\n(allow process-info* (target self))\n(allow sysctl-read)\n(allow mach-lookup)\n");
+  if allow_gpu_io {
+    cur = CNP_put_str(out_buf, cur, "(allow iokit-open)\n(allow iokit-get-properties)\n");
+  }
+  cur = CNP_put_str(out_buf, cur, "(allow file-read*\n  (literal \"/\")\n  (subpath \"/dev\")\n  (subpath \"/System\")\n  (subpath \"/usr/lib\")\n  (subpath \"/usr/share\")\n  (subpath \"/Library/Apple\")\n  (subpath \"/Library/Preferences\")\n  (subpath \"/private/var/db/timezone\"))\n");
+  cur = CNP_put_str(out_buf, cur, "(allow file-write-data\n  (literal \"/dev/null\")\n  (literal \"/dev/dtracehelper\"))\n(allow file-ioctl (literal \"/dev/dtracehelper\"))\n");
+  cur = CNP_put_str(out_buf, cur, "(allow file-map-executable\n  (subpath \"/System\")\n  (subpath \"/usr/lib\")\n  (subpath \"/Library/Apple\"))\n(allow file-read-metadata)\n");
+  cur = CNP_put_str(out_buf, cur, "(if (param \"EXEC_PATH\")\n  (begin\n    (allow process-exec (literal (param \"EXEC_PATH\")))\n    (allow file-read* (literal (param \"EXEC_PATH\")))\n    (allow file-map-executable (literal (param \"EXEC_PATH\")))))\n");
+  if allow_fs_read {
+    cur = CNP_put_str(out_buf, cur, "(if (param \"MODEL_DIR\")\n  (allow file-read* (subpath (param \"MODEL_DIR\"))))\n(if (param \"READ_DIR\")\n  (allow file-read* (subpath (param \"READ_DIR\"))))\n");
+  }
+  if allow_fs_write {
+    cur = CNP_put_str(out_buf, cur, "(if (param \"KERNEL_CACHE_DIR\")\n  (begin\n    (allow file-read* (subpath (param \"KERNEL_CACHE_DIR\")))\n    (allow file-write* (subpath (param \"KERNEL_CACHE_DIR\")))))\n(if (param \"WRITE_DIR\")\n  (begin\n    (allow file-read* (subpath (param \"WRITE_DIR\")))\n    (allow file-write* (subpath (param \"WRITE_DIR\")))))\n");
+  }
+  if allow_inbound {
+    cur = CNP_put_str(out_buf, cur, "(allow network-inbound (local ip \"localhost:*\"))\n");
+  }
+  if allow_connect {
+    cur = CNP_put_str(out_buf, cur, "(if (param \"ALLOW_LOOPBACK_CONNECT\")\n  (allow network-outbound (remote ip \"localhost:*\")))\n(if (param \"ALLOW_REMOTE_NET\")\n  (allow network-outbound))\n");
+  }
+  if allow_fork {
+    cur = CNP_put_str(out_buf, cur, "(allow process-fork)\n");
+  }
+  if allow_exec {
+    cur = CNP_put_str(out_buf, cur, "(if (param \"ALLOW_EXEC_DIR\")\n  (allow process-exec (subpath (param \"ALLOW_EXEC_DIR\"))))\n");
+  }
+  return cur;
+}
+
+SBE_hex_char :: (nib: u32) -> u8 #effects(traps) {
+  return ifx nib < 10 then cast(u8)(48 + cast(int)nib) else cast(u8)(87 + cast(int)nib);
+}
+
+SBE_put_hex_n :: (buf: []u8, pos: int, val: u32, digits: int) -> int #effects(writes, traps) {
+  if pos < 0 || pos + digits > buf.count { return -1; }
+  for i: 0..<digits {
+    sh := (digits - 1 - i) * 4;
+    buf[pos + i] = SBE_hex_char((val >> cast(u32)sh) & 15);
+  }
+  return pos + digits;
+}
+
+SBE_put_bpf_array_c :: (buf: []u8, pos: int, ident: string, insns: [] const SBE_BpfInsn) -> int #effects(reads, writes, traps) {
+  cur := CNP_put_s64(buf, CNP_put3(buf, pos, "static const struct coax_sock_filter ", ident, "["), cast(s64)insns.count);
+  cur = CNP_put_str(buf, cur, "] = {\n");
+  for ins: insns {
+    cur = SBE_put_hex_n(buf, CNP_put_str(buf, cur, "  { 0x"), cast(u32)ins.code, 4);
+    cur = CNP_put_s64(buf, CNP_put_str(buf, cur, "u, "), cast(s64)ins.jt);
+    cur = CNP_put_s64(buf, CNP_put_str(buf, cur, "u, "), cast(s64)ins.jf);
+    cur = SBE_put_hex_n(buf, CNP_put_str(buf, cur, "u, 0x"), ins.k, 8);
+    cur = CNP_put_str(buf, cur, "u },\n");
+  }
+  return CNP_put_str(buf, cur, "};\n");
+}
+
+SBE_put_c_multiline :: (buf: []u8, pos: int, s: string) -> int #effects(reads, writes, traps) {
+  cur := CNP_put_str(buf, pos, "\"");
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 92 {
+      cur = CNP_put_str(buf, cur, "\\\\");
+    } else if c == 34 {
+      cur = CNP_put_str(buf, cur, "\\\"");
+    } else if c == 10 {
+      cur = CNP_put_str(buf, cur, "\\n\"\n  \"");
+    } else if c == 13 {
+      cur = CNP_put_str(buf, cur, "\\r");
+    } else if c == 9 {
+      cur = CNP_put_str(buf, cur, "\\t");
+    } else {
+      ch: [1]u8;
+      ch[0] = c;
+      cur = CNP_put_str(buf, cur, cast(string)(ch[..]));
+    }
+  }
+  return CNP_put_str(buf, cur, "\"");
+}
+
+SBE_NOT_FS_WRITE :: cast(u32)0xFFFFFFFB;
+
+SBE_eff_less :: (a: SBE_EffSyscall, b: SBE_EffSyscall) -> bool #effects(reads, traps) {
+  if a.nr != b.nr { return a.nr < b.nr; } // mutant: equivalent (guarded by != so < and <= agree)
+  return EFR_str_less(a.name, b.name);
+}
+
+SBE_put_target_json :: (buf: []u8, pos: int, arch: u32, declared_set: [] const string) -> int #effects(reads, writes, traps) {
+  base_names: [64]string;
+  b_cnt := 0;
+  eff: [176]SBE_EffSyscall;
+  e_cnt := 0;
+  total := SY_count();
+  for idx: 0..<total { // mutant: equivalent (SY_TABLE has 170 fixed entries)
+    nm := SY_name_at(idx);
+    is_base := SY_is_baseline_runtime(arch, nm);
+    if is_base {
+      base_names[b_cnt] = nm;
+      b_cnt += 1;
+    }
+    if is_base || SBE_str_in_set(declared_set, nm) {
+      nr := SY_number(arch, nm);
+      if nr >= 0 {
+        eff[e_cnt] = SBE_EffSyscall.{name = nm, nr = nr};
+        e_cnt += 1;
+      }
+    }
+  }
+  b_cnt = EFR_sort_dedup_strs(base_names[..], b_cnt);
+  for i: 1..<e_cnt { // mutant: equivalent (baseline runtime has >= 20 syscalls on all 3 arches so e_cnt >= 20)
+    v := eff[i];
+    j := i;
+    while j > 0 && SBE_eff_less(v, eff[j - 1]) {
+      eff[j] = eff[j - 1];
+      j -= 1;
+    }
+    eff[j] = v;
+  }
+
+  cur := CNP_put_str(buf, pos, "{");
+  if arch != SY_ARCH_DARWIN_ARM64 {
+    cur = EFF_put_u64(buf, CNP_put_str(buf, cur, "\"mechanism\":\"landlock+seccomp-bpf\",\"audit_arch\":"), cast(u64)SY_audit_arch(arch));
+    cur = CNP_put_str(buf, cur, ",");
+  } else {
+    cur = CNP_put_str(buf, cur, "\"mechanism\":\"seatbelt\",");
+  }
+  cur = EFR_put_str_array(buf, CNP_put_str(buf, cur, "\"baseline_syscalls\":"), base_names[0..<b_cnt]);
+  cur = CNP_put_str(buf, cur, ",\"effective_syscalls\":[");
+  for i: 0..<e_cnt {
+    if i > 0 { cur = CNP_put_str(buf, cur, ","); }
+    cur = EFR_json_str(buf, CNP_put_str(buf, cur, "{\"name\":"), eff[i].name);
+    cur = CNP_put_s64(buf, CNP_put_str(buf, cur, ",\"nr\":"), cast(s64)eff[i].nr);
+    cur = CNP_put_str(buf, cur, "}");
+  }
+  return CNP_put_str(buf, cur, "]}");
+}
+
+SBE_put_4_filters :: (
+  buf: []u8,
+  pos: int,
+  arch: u32,
+  decl_rw: [] const string,
+  decl_ro: [] const string,
+  allow_fs_write: bool,
+  allow_net: bool,
+  allow_exec: bool,
+  sym_scr: []SBE_SymInsn,
+  bpf_scr: []SBE_BpfInsn
+) -> int #effects(reads, writes, traps) {
+  n1 := SBE_build_linux_seccomp_bpf(arch, decl_rw, allow_fs_write, allow_net, allow_exec, SBE_RET_KILL, sym_scr, bpf_scr);
+  if n1 < 0 { return -1; } // mutant: equivalent (minimum BPF program has >= 6 insns; overflow is -1)
+  cur := SBE_put_bpf_array_c(buf, pos, "coax_seccomp_filter_strict_", bpf_scr[0..<n1]);
+  n2 := SBE_build_linux_seccomp_bpf(arch, decl_rw, allow_fs_write, allow_net, allow_exec, SBE_RET_EPERM, sym_scr, bpf_scr);
+  cur = SBE_put_bpf_array_c(buf, cur, "coax_seccomp_filter_eperm_", bpf_scr[0..<n2]);
+  n3 := SBE_build_linux_seccomp_bpf(arch, decl_ro, false, allow_net, allow_exec, SBE_RET_KILL, sym_scr, bpf_scr);
+  cur = SBE_put_bpf_array_c(buf, cur, "coax_seccomp_filter_strict_ro_", bpf_scr[0..<n3]);
+  n4 := SBE_build_linux_seccomp_bpf(arch, decl_ro, false, allow_net, allow_exec, SBE_RET_EPERM, sym_scr, bpf_scr);
+  return SBE_put_bpf_array_c(buf, cur, "coax_seccomp_filter_eperm_ro_", bpf_scr[0..<n4]);
+}
+
+SBE_synthesize_artifacts :: (
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  is_check_node: [] const bool,
+  ef_procs: [] const EFF_ProcEntry,
+  ef_edges: []EF_Edge,
+  ef_sites: []EF_Site,
+  library: bool,
+  wrapping: bool,
+  stem: string,
+  compiler_version: string,
+  compiler_sha: string,
+  trust_json: string,
+  roots_buf: []int,
+  parent: []int,
+  via: []int,
+  queue: []int,
+  degree: []int,
+  witness: []int,
+  reached: []bool,
+  root_reached: []s64,
+  root_recursive: []bool,
+  fw_off: []int,
+  fw_len: []int,
+  fw_pool: []int,
+  foreign_nodes: []int,
+  union_strs: []string,
+  ro_strs: []string,
+  sym_scr: []SBE_SymInsn,
+  bpf_scr: []SBE_BpfInsn,
+  json_buf: []u8,
+  header_buf: []u8,
+  seatbelt_buf: []u8
+) -> SBE_ArtifactResult #export_c #effects(reads, writes, traps) {
+  sha_bytes: [64]u8;
+  _ = S_hex(S_hash(trust_json), sha_bytes[..]); // mutant: equivalent (S_hash only errors on > 2 EiB strings; sha_bytes has 64 bytes)
+  trust_sha := cast(string)(sha_bytes[..]);
+
+  r_cnt := EFR_select_trust_roots(nodes, ef_procs, is_check_node, units, first_lines, gens, library, "", roots_buf);
+  if r_cnt < 0 { // mutant: equivalent (selected == "" returns -1 on overflow or >= 0)
+    return SBE_ArtifactResult.{status = SBE_OVERFLOW};
+  }
+  tc := EFR_trace_trust_closure(nodes, ef_procs, units, first_lines, gens, ef_edges, ef_sites, roots_buf[0..<r_cnt], wrapping,
+                                parent, via, queue, degree, witness, reached, root_reached, root_recursive,
+                                fw_off, fw_len, fw_pool, foreign_nodes);
+  if !tc.ok {
+    return SBE_ArtifactResult.{status = SBE_REFUSED};
+  }
+
+  u_raw := 0;
+  cat_union: u32 = 0; // mutant: equivalent (bit 0 is SY_CAT_RUNTIME, unused by capability flags)
+  for fi: 0..<tc.foreign_count {
+    p := nodes[ef_procs[foreign_nodes[fi]].proc_id];
+    sn := p.syscalls_head;
+    while CNP_valid_id(sn, nodes.count) {
+      snm := nodes[sn].name;
+      if u_raw >= union_strs.count { return SBE_ArtifactResult.{status = SBE_OVERFLOW}; }
+      union_strs[u_raw] = snm;
+      u_raw += 1;
+      cat_union |= SY_category(snm);
+      sn = nodes[sn].next;
+    }
+  }
+  u_cnt := EFR_sort_dedup_strs(union_strs, u_raw);
+  decl_set := union_strs[0..<u_cnt];
+  if ro_strs.count < u_cnt { return SBE_ArtifactResult.{status = SBE_OVERFLOW}; }
+
+  allow_fs_read  := (cat_union & SY_CAT_FS_READ) != 0;
+  allow_fs_write := (cat_union & SY_CAT_FS_WRITE) != 0;
+  allow_fs_open  := (cat_union & SY_CAT_FS_OPEN) != 0;
+  allow_net      := (cat_union & SY_CAT_NET) != 0;
+  allow_process  := (cat_union & SY_CAT_PROCESS) != 0;
+  allow_exec     := SBE_str_in_set(decl_set, "execve") || SBE_str_in_set(decl_set, "execveat") || SBE_str_in_set(decl_set, "posix_spawn");
+
+  ro_cnt := 0;
+  for sname: decl_set {
+    cat := SY_category(sname);
+    if (cat & SY_CAT_FS_WRITE) == 0 || (allow_net && (cat & SBE_NOT_FS_WRITE) != 0) {
+      ro_strs[ro_cnt] = sname;
+      ro_cnt += 1;
+    }
+  }
+  decl_ro := ro_strs[0..<ro_cnt];
+
+  sb_len := SBE_build_seatbelt(stem, decl_set, cat_union, trust_sha, seatbelt_buf);
+  if sb_len < 0 { return SBE_ArtifactResult.{status = SBE_OVERFLOW}; } // mutant: equivalent (valid Seatbelt profile has >= 500 bytes; overflow is -1)
+  sb_str := cast(string)(seatbelt_buf[0..<sb_len]);
+
+  // 1. Render <stem>.sandbox.json (coax.sandbox.v1)
+  jc := EFR_json_str(json_buf, CNP_put_str(json_buf, 0, "{\"schema\":\"coax.sandbox.v1\",\"binary\":"), stem);
+  jc = EFR_json_str(json_buf, CNP_put_str(json_buf, jc, ",\"compiler\":{\"version\":"), compiler_version);
+  jc = EFR_put_opt_json_str(json_buf, CNP_put_str(json_buf, jc, ",\"sha256\":"), compiler_sha);
+  jc = EFR_json_str(json_buf, CNP_put_str(json_buf, jc, "},\"trust_manifest_sha256\":"), trust_sha);
+  jc = CNP_put_s64(json_buf, CNP_put_str(json_buf, jc, ",\"foreign_count\":"), cast(s64)tc.foreign_count);
+  jc = EFR_put_bool(json_buf, CNP_put_str(json_buf, jc, ",\"capabilities\":{\"fs_read\":"), allow_fs_read);
+  jc = EFR_put_bool(json_buf, CNP_put_str(json_buf, jc, ",\"fs_write\":"), allow_fs_write);
+  jc = EFR_put_bool(json_buf, CNP_put_str(json_buf, jc, ",\"fs_open\":"), allow_fs_open);
+  jc = EFR_put_bool(json_buf, CNP_put_str(json_buf, jc, ",\"net\":"), allow_net);
+  jc = EFR_put_bool(json_buf, CNP_put_str(json_buf, jc, ",\"process\":"), allow_process);
+  jc = EFR_put_bool(json_buf, CNP_put_str(json_buf, jc, ",\"memory_exec\":"), allow_exec);
+  jc = EFR_put_str_array(json_buf, CNP_put_str(json_buf, jc, "},\"allowed_syscalls_union\":"), decl_set);
+  jc = SBE_put_target_json(json_buf, CNP_put_str(json_buf, jc, ",\"targets\":{\"linux-x86_64\":"), SY_ARCH_LINUX_X86_64, decl_set);
+  jc = SBE_put_target_json(json_buf, CNP_put_str(json_buf, jc, ",\"linux-aarch64\":"), SY_ARCH_LINUX_AARCH64, decl_set);
+  jc = SBE_put_target_json(json_buf, CNP_put_str(json_buf, jc, ",\"darwin-arm64\":"), SY_ARCH_DARWIN_ARM64, decl_set);
+  // Artifacts names: "<stem>.seccomp.h" and "<stem>.sb"
+  jc = CNP_put_str(json_buf, jc, "},\"artifacts\":{\"seccomp_header\":");
+  // Format stem + ".seccomp.h" via header_buf[0..<...] temporarily before writing header_buf!
+  t_sh := CNP_put_str(header_buf, CNP_put_str(header_buf, 0, stem), ".seccomp.h");
+  if t_sh < 0 { return SBE_ArtifactResult.{status = SBE_OVERFLOW}; } // mutant: equivalent (".seccomp.h" has 10 bytes; overflow is -1)
+  jc = EFR_json_str(json_buf, jc, cast(string)(header_buf[0..<t_sh]));
+  jc = CNP_put_str(json_buf, jc, ",\"seatbelt_profile\":");
+  t_sb := CNP_put_str(header_buf, CNP_put_str(header_buf, 0, stem), ".sb");
+  jc = EFR_json_str(json_buf, jc, cast(string)(header_buf[0..<t_sb]));
+  jc = CNP_put_str(json_buf, jc, "}}\n");
+  if jc < 0 { return SBE_ArtifactResult.{status = SBE_OVERFLOW}; } // mutant: equivalent (valid JSON has >= 100 bytes; overflow is -1)
+
+  // 2. Render <stem>.seccomp.h
+  hc := SBE_render_seccomp_header(stem, trust_sha, tc.foreign_count, allow_fs_read, allow_fs_write, allow_fs_open,
+                                  allow_net, allow_process, allow_exec, decl_set, decl_ro, sb_str, sym_scr, bpf_scr, header_buf);
+  if hc < 0 { return SBE_ArtifactResult.{status = SBE_OVERFLOW}; } // mutant: equivalent (valid C header has >= 1000 bytes; overflow is -1)
+
+  return SBE_ArtifactResult.{
+    json_len = jc,
+    header_len = hc,
+    seatbelt_len = sb_len
+  };
+}
+
+SBE_put_01 :: (buf: []u8, pos: int, v: bool) -> int #effects(reads, writes, traps) {
+  return CNP_put_str(buf, pos, ifx v then "1\n" else "0\n");
+}
+
+SBE_render_seccomp_header :: (
+  stem: string,
+  trust_sha: string,
+  foreign_count: int,
+  allow_fs_read: bool,
+  allow_fs_write: bool,
+  allow_fs_open: bool,
+  allow_net: bool,
+  allow_process: bool,
+  allow_exec: bool,
+  decl_rw: [] const string,
+  decl_ro: [] const string,
+  seatbelt_sb: string,
+  sym_scr: []SBE_SymInsn,
+  bpf_scr: []SBE_BpfInsn,
+  out_buf: []u8
+) -> int #effects(reads, writes, traps) {
+  cur := CNP_put3(out_buf, 0, "/* Generated by coax0 from coax.trust.v1 for '", stem, "'. Do not edit. */\n");
+  cur = CNP_put_str(out_buf, cur, "#ifndef COAX_SANDBOX_GENERATED_H_\n#define COAX_SANDBOX_GENERATED_H_\n\n#include <stddef.h>\n#include <stdint.h>\n\n#define COAX_SANDBOX_STEM ");
+  cur = CNP_put_str(out_buf, EFR_json_str(out_buf, cur, stem), "\n#define COAX_SANDBOX_TRUST_MANIFEST_SHA256 \"");
+  cur = CNP_put_s64(out_buf, CNP_put_str(out_buf, CNP_put_str(out_buf, cur, trust_sha), "\"\n#define COAX_SANDBOX_FOREIGN_COUNT "), cast(s64)foreign_count);
+  cur = SBE_put_01(out_buf, CNP_put_str(out_buf, cur, "\n#define COAX_SANDBOX_ALLOW_FS_READ "), allow_fs_read);
+  cur = SBE_put_01(out_buf, CNP_put_str(out_buf, cur, "#define COAX_SANDBOX_ALLOW_FS_WRITE "), allow_fs_write);
+  cur = SBE_put_01(out_buf, CNP_put_str(out_buf, cur, "#define COAX_SANDBOX_ALLOW_FS_OPEN "), allow_fs_open);
+  cur = SBE_put_01(out_buf, CNP_put_str(out_buf, cur, "#define COAX_SANDBOX_ALLOW_NET "), allow_net);
+  cur = SBE_put_01(out_buf, CNP_put_str(out_buf, cur, "#define COAX_SANDBOX_ALLOW_PROCESS "), allow_process);
+  cur = SBE_put_01(out_buf, CNP_put_str(out_buf, cur, "#define COAX_SANDBOX_ALLOW_PROT_EXEC "), allow_exec);
+  cur = CNP_put_str(out_buf, cur, "\n#define COAX_SANDBOX_MODE_STRICT 0\n#define COAX_SANDBOX_MODE_TRAP_EPERM 1\n\ntypedef struct coax_sandbox_config {\n  int mode;\n  const char *model_dir;\n  const char *kernel_cache_dir;\n  const int *ro_dir_fds;\n  size_t num_ro_dir_fds;\n  const int *rw_dir_fds;\n  size_t num_rw_dir_fds;\n} coax_sandbox_config;\n\nstatic inline const char *coax_sandbox_trust_sha256(void) {\n  return COAX_SANDBOX_TRUST_MANIFEST_SHA256;\n}\n\n");
+
+  cur = CNP_put_str(out_buf, cur, "#if defined(__linux__)\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE 1\n#endif\n#include <errno.h>\n#include <fcntl.h>\n#include <stdlib.h>\n#include <string.h>\n#if !defined(__has_include) || __has_include(<sys/prctl.h>)\n#include <sys/prctl.h>\n#else\nextern int prctl(int, ...);\n#endif\n#include <sys/stat.h>\n#include <sys/syscall.h>\n#include <unistd.h>\n\n#ifndef PR_SET_NO_NEW_PRIVS\n#define PR_SET_NO_NEW_PRIVS 38\n#endif\n#ifndef SECCOMP_SET_MODE_FILTER\n#define SECCOMP_SET_MODE_FILTER 1\n#endif\n#ifndef SECCOMP_FILTER_FLAG_TSYNC\n#define SECCOMP_FILTER_FLAG_TSYNC 1\n#endif\n#ifndef O_PATH\n#define O_PATH 010000000\n#endif\n#ifndef O_CLOEXEC\n#define O_CLOEXEC 02000000\n#endif\n#ifndef F_OK\n#define F_OK 0\n#endif\n#ifndef COAX_SYSCALL_FN\nextern long syscall(long, ...);\n#define COAX_SYSCALL_FN syscall\n#endif\n#ifndef COAX_PRCTL_FN\n#define COAX_PRCTL_FN prctl\n#endif\n\nstruct coax_sock_filter { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; };\nstruct coax_sock_fprog { unsigned short len; const struct coax_sock_filter *filter; };\n\n");
+
+  cur = CNP_put_str(out_buf, cur, "#if defined(__x86_64__)\n#define COAX_SYS_SECCOMP 317\n#define COAX_SYS_LANDLOCK_CREATE_RULESET 444\n#define COAX_SYS_LANDLOCK_ADD_RULE 445\n#define COAX_SYS_LANDLOCK_RESTRICT_SELF 446\n");
+  cur = SBE_put_4_filters(out_buf, cur, SY_ARCH_LINUX_X86_64, decl_rw, decl_ro, allow_fs_write, allow_net, allow_exec, sym_scr, bpf_scr);
+  cur = CNP_put_str(out_buf, cur, "#elif defined(__aarch64__)\n#define COAX_SYS_SECCOMP 277\n#define COAX_SYS_LANDLOCK_CREATE_RULESET 444\n#define COAX_SYS_LANDLOCK_ADD_RULE 445\n#define COAX_SYS_LANDLOCK_RESTRICT_SELF 446\n");
+  cur = SBE_put_4_filters(out_buf, cur, SY_ARCH_LINUX_AARCH64, decl_rw, decl_ro, allow_fs_write, allow_net, allow_exec, sym_scr, bpf_scr);
+  cur = CNP_put_str(out_buf, cur, "#else\n#error \"coax seccomp-bpf header supports linux-x86_64 and linux-aarch64\"\n#endif\n\n");
+
+  cur = CNP_put_str(out_buf, cur, "struct coax_landlock_ruleset_attr { uint64_t handled_access_fs; uint64_t handled_access_net; };\nstruct coax_landlock_path_beneath_attr { uint64_t allowed_access; int32_t parent_fd; } __attribute__((packed));\n#define COAX_LANDLOCK_CREATE_RULESET_VERSION (1U << 0)\n#define COAX_LANDLOCK_RULE_PATH_BENEATH 1\n#define COAX_LANDLOCK_ACCESS_FS_EXECUTE     (1ULL << 0)\n#define COAX_LANDLOCK_ACCESS_FS_WRITE_FILE  (1ULL << 1)\n#define COAX_LANDLOCK_ACCESS_FS_READ_FILE   (1ULL << 2)\n#define COAX_LANDLOCK_ACCESS_FS_READ_DIR    (1ULL << 3)\n#define COAX_LANDLOCK_ACCESS_FS_REMOVE_DIR  (1ULL << 4)\n#define COAX_LANDLOCK_ACCESS_FS_REMOVE_FILE (1ULL << 5)\n#define COAX_LANDLOCK_ACCESS_FS_MAKE_CHAR   (1ULL << 6)\n#define COAX_LANDLOCK_ACCESS_FS_MAKE_DIR    (1ULL << 7)\n#define COAX_LANDLOCK_ACCESS_FS_MAKE_REG    (1ULL << 8)\n#define COAX_LANDLOCK_ACCESS_FS_MAKE_SOCK   (1ULL << 9)\n#define COAX_LANDLOCK_ACCESS_FS_MAKE_FIFO   (1ULL << 10)\n#define COAX_LANDLOCK_ACCESS_FS_MAKE_BLOCK  (1ULL << 11)\n#define COAX_LANDLOCK_ACCESS_FS_MAKE_SYM    (1ULL << 12)\n#define COAX_LANDLOCK_ACCESS_FS_REFER       (1ULL << 13)\n#define COAX_LANDLOCK_ACCESS_FS_TRUNCATE    (1ULL << 14)\n#define COAX_LANDLOCK_ACCESS_FS_READ_ONLY   (COAX_LANDLOCK_ACCESS_FS_READ_FILE | COAX_LANDLOCK_ACCESS_FS_READ_DIR)\n#define COAX_LANDLOCK_ACCESS_FS_EXEC_READ   (COAX_LANDLOCK_ACCESS_FS_EXECUTE | COAX_LANDLOCK_ACCESS_FS_READ_ONLY)\n#define COAX_LANDLOCK_ACCESS_FS_READ_WRITE  (COAX_LANDLOCK_ACCESS_FS_WRITE_FILE | COAX_LANDLOCK_ACCESS_FS_READ_FILE | COAX_LANDLOCK_ACCESS_FS_READ_DIR | COAX_LANDLOCK_ACCESS_FS_REMOVE_DIR | COAX_LANDLOCK_ACCESS_FS_REMOVE_FILE | COAX_LANDLOCK_ACCESS_FS_MAKE_DIR | COAX_LANDLOCK_ACCESS_FS_MAKE_REG | COAX_LANDLOCK_ACCESS_FS_MAKE_SYM | COAX_LANDLOCK_ACCESS_FS_REFER | COAX_LANDLOCK_ACCESS_FS_TRUNCATE)\n#define COAX_LANDLOCK_ACCESS_FS_REG_FILE_MASK (COAX_LANDLOCK_ACCESS_FS_EXECUTE | COAX_LANDLOCK_ACCESS_FS_WRITE_FILE | COAX_LANDLOCK_ACCESS_FS_READ_FILE | COAX_LANDLOCK_ACCESS_FS_TRUNCATE)\n#define COAX_LANDLOCK_ABI_V1_MASK ((1ULL << 13) - 1ULL)\n#define COAX_LANDLOCK_ABI_V2_MASK ((1ULL << 14) - 1ULL)\n#define COAX_LANDLOCK_ABI_V3_MASK ((1ULL << 15) - 1ULL)\n\n");
+
+  cur = CNP_put_str(out_buf, cur, "static int coax_sandbox_landlock_active_ = 0;\n\nstatic inline int coax_landlock_add_fd_rule_(int rfd, int fd, uint64_t dir_rights, uint64_t handled) {\n  struct stat st;\n  if (fstat(fd, &st) != 0) return -1;\n  uint64_t rights = dir_rights;\n  if (!S_ISDIR(st.st_mode)) rights &= COAX_LANDLOCK_ACCESS_FS_REG_FILE_MASK;\n  struct coax_landlock_path_beneath_attr pb = { rights & handled, fd };\n  if (pb.allowed_access == 0) return 0;\n  return COAX_SYSCALL_FN(COAX_SYS_LANDLOCK_ADD_RULE, rfd, COAX_LANDLOCK_RULE_PATH_BENEATH, &pb, 0) == 0 ? 0 : -1;\n}\n\nstatic inline int coax_landlock_confine_fds_ex(const int *exec_ro_fds, size_t n_exec_ro, const int *ro_fds, size_t n_ro, const int *rw_fds, size_t n_rw) {\n  if ((n_exec_ro > 0 && !exec_ro_fds) || (n_ro > 0 && !ro_fds) || (n_rw > 0 && !rw_fds)) { errno = EINVAL; return -1; }\n  if (!COAX_SANDBOX_ALLOW_FS_WRITE && n_rw > 0) { errno = EPERM; return -1; }\n  long abi = COAX_SYSCALL_FN(COAX_SYS_LANDLOCK_CREATE_RULESET, NULL, 0, COAX_LANDLOCK_CREATE_RULESET_VERSION);\n  if (abi < 0) {\n    if (errno == ENOSYS || errno == EOPNOTSUPP) return 0;\n    return -1;\n  }\n  uint64_t handled = abi >= 3 ? COAX_LANDLOCK_ABI_V3_MASK : (abi == 2 ? COAX_LANDLOCK_ABI_V2_MASK : COAX_LANDLOCK_ABI_V1_MASK);\n  struct coax_landlock_ruleset_attr rattr = { handled, 0 };\n  /* Pass sizeof(uint64_t) (8 bytes) so kernels ABI v1..v3 without handled_access_net accept the ruleset. */\n  int rfd = (int)COAX_SYSCALL_FN(COAX_SYS_LANDLOCK_CREATE_RULESET, &rattr, sizeof(uint64_t), 0);\n  if (rfd < 0) return -1;\n  for (size_t i = 0; i < n_exec_ro; i++) {\n    if (exec_ro_fds[i] < 0) continue;\n    if (coax_landlock_add_fd_rule_(rfd, exec_ro_fds[i], COAX_LANDLOCK_ACCESS_FS_EXEC_READ, handled) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n  }\n  for (size_t i = 0; i < n_ro; i++) {\n    if (ro_fds[i] < 0) continue;\n    if (coax_landlock_add_fd_rule_(rfd, ro_fds[i], COAX_LANDLOCK_ACCESS_FS_READ_ONLY, handled) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n  }\n  for (size_t i = 0; i < n_rw; i++) {\n    if (rw_fds[i] < 0) continue;\n    if (coax_landlock_add_fd_rule_(rfd, rw_fds[i], COAX_LANDLOCK_ACCESS_FS_READ_WRITE, handled) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n  }\n  if (COAX_PRCTL_FN(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n  if (COAX_SYSCALL_FN(COAX_SYS_LANDLOCK_RESTRICT_SELF, rfd, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n  close(rfd);\n  coax_sandbox_landlock_active_ = 1;\n  return 0;\n}\n\nstatic inline int coax_landlock_confine_fds(const int *ro_fds, size_t n_ro, const int *rw_fds, size_t n_rw) {\n  return coax_landlock_confine_fds_ex(NULL, 0, ro_fds, n_ro, rw_fds, n_rw);\n}\n\n");
+
+  cur = CNP_put_str(out_buf, cur, "static inline int coax_landlock_path_forbidden_(const char *p) {\n  return p && (strstr(p, \"/proc/self/mem\") != NULL || strstr(p, \"/proc/thread-self/mem\") != NULL);\n}\n\nstatic inline int coax_landlock_is_sys_exec_dir_(const char *p) {\n  if (!p) return 0;\n  return strcmp(p, \"/usr\") == 0 || strncmp(p, \"/usr/\", 5) == 0 ||\n         strcmp(p, \"/lib\") == 0 || strncmp(p, \"/lib/\", 5) == 0 ||\n         strcmp(p, \"/lib64\") == 0 || strncmp(p, \"/lib64/\", 7) == 0;\n}\n\nstatic inline int coax_landlock_confine_paths(const char *const *ro_paths, size_t n_ro, const char *const *rw_paths, size_t n_rw) {\n  int fds_exec_ro[16]; int fds_ro[32]; int fds_rw[16];\n  if (n_ro > 32 || n_rw > 16) { errno = E2BIG; return -1; }\n  size_t opened_exec_ro = 0, opened_ro = 0, opened_rw = 0;\n  int rc = -1;\n  for (size_t i = 0; i < n_ro; i++) {\n    if (!ro_paths || !ro_paths[i] || !*ro_paths[i]) continue;\n    if (coax_landlock_path_forbidden_(ro_paths[i])) { errno = EPERM; goto cleanup; }\n    int fd = open(ro_paths[i], O_PATH | O_CLOEXEC);\n    if (fd < 0) goto cleanup;\n    if (coax_landlock_is_sys_exec_dir_(ro_paths[i])) {\n      if (opened_exec_ro >= 16) { close(fd); errno = E2BIG; goto cleanup; }\n      fds_exec_ro[opened_exec_ro++] = fd;\n    } else {\n      fds_ro[opened_ro++] = fd;\n    }\n  }\n  for (size_t i = 0; i < n_rw; i++) {\n    if (!rw_paths || !rw_paths[i] || !*rw_paths[i]) continue;\n    if (coax_landlock_path_forbidden_(rw_paths[i])) { errno = EPERM; goto cleanup; }\n    int fd = open(rw_paths[i], O_PATH | O_CLOEXEC);\n    if (fd < 0) goto cleanup;\n    fds_rw[opened_rw++] = fd;\n  }\n  rc = coax_landlock_confine_fds_ex(fds_exec_ro, opened_exec_ro, fds_ro, opened_ro, fds_rw, opened_rw);\ncleanup: {\n    int saved = errno;\n    for (size_t i = 0; i < opened_exec_ro; i++) close(fds_exec_ro[i]);\n    for (size_t i = 0; i < opened_ro; i++) close(fds_ro[i]);\n    for (size_t i = 0; i < opened_rw; i++) close(fds_rw[i]);\n    errno = saved;\n  }\n  return rc;\n}\n\n");
+
+  cur = CNP_put_str(out_buf, cur, "static inline int coax_seccomp_enter_with_rw(int mode, int allow_rw) {\n  if (COAX_PRCTL_FN(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;\n  const int use_rw = (allow_rw != 0) && (COAX_SANDBOX_ALLOW_FS_WRITE != 0);\n  const struct coax_sock_filter *flt = NULL;\n  unsigned short flt_len = 0;\n  if (use_rw) {\n    if (mode == COAX_SANDBOX_MODE_TRAP_EPERM) {\n      flt = coax_seccomp_filter_eperm_;\n      flt_len = (unsigned short)(sizeof(coax_seccomp_filter_eperm_) / sizeof(coax_seccomp_filter_eperm_[0]));\n    } else {\n      flt = coax_seccomp_filter_strict_;\n      flt_len = (unsigned short)(sizeof(coax_seccomp_filter_strict_) / sizeof(coax_seccomp_filter_strict_[0]));\n    }\n  } else {\n    if (mode == COAX_SANDBOX_MODE_TRAP_EPERM) {\n      flt = coax_seccomp_filter_eperm_ro_;\n      flt_len = (unsigned short)(sizeof(coax_seccomp_filter_eperm_ro_) / sizeof(coax_seccomp_filter_eperm_ro_[0]));\n    } else {\n      flt = coax_seccomp_filter_strict_ro_;\n      flt_len = (unsigned short)(sizeof(coax_seccomp_filter_strict_ro_) / sizeof(coax_seccomp_filter_strict_ro_[0]));\n    }\n  }\n  const struct coax_sock_fprog prog = { flt_len, flt };\n  if (COAX_SYSCALL_FN(COAX_SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0) return -1;\n  return 0;\n}\n\nstatic inline int coax_seccomp_enter_ro(int mode) {\n  return coax_seccomp_enter_with_rw(mode, 0);\n}\n\nstatic inline int coax_seccomp_enter(int mode) {\n  return coax_seccomp_enter_with_rw(mode, COAX_SANDBOX_ALLOW_FS_WRITE);\n}\n\nstatic inline int coax_sandbox_enter_with_config(const coax_sandbox_config *cfg) {\n  int mode = cfg ? cfg->mode : COAX_SANDBOX_MODE_STRICT;\n  size_t active_rw = 0;\n  if (cfg && (cfg->num_ro_dir_fds > 0 || cfg->num_rw_dir_fds > 0)) {\n    if (cfg->rw_dir_fds) {\n      for (size_t i = 0; i < cfg->num_rw_dir_fds; i++) {\n        if (cfg->rw_dir_fds[i] >= 0) active_rw++;\n      }\n    }\n    if (coax_landlock_confine_fds(cfg->ro_dir_fds, cfg->num_ro_dir_fds, cfg->rw_dir_fds, cfg->num_rw_dir_fds) != 0) return -1;\n  } else if (cfg && ((cfg->model_dir && *cfg->model_dir) || (cfg->kernel_cache_dir && *cfg->kernel_cache_dir))) {\n    const char *ro[5] = { \"/usr\", \"/lib\", \"/lib64\", \"/proc/self/statm\", cfg->model_dir };\n    size_t n_ro = 0; const char *ro_valid[6];\n    for (size_t i = 0; i < 5; i++) if (ro[i] && *ro[i] && access(ro[i], F_OK) == 0) ro_valid[n_ro++] = ro[i];\n    if (access(\"/proc/self/fdinfo\", F_OK) == 0) ro_valid[n_ro++] = \"/proc/self/fdinfo\";\n    const char *rw[1] = { cfg->kernel_cache_dir };\n    size_t n_rw = (COAX_SANDBOX_ALLOW_FS_WRITE && cfg->kernel_cache_dir && *cfg->kernel_cache_dir && access(cfg->kernel_cache_dir, F_OK) == 0) ? 1 : 0;\n    active_rw = n_rw;\n    if (coax_landlock_confine_paths(ro_valid, n_ro, rw, n_rw) != 0) return -1;\n  }\n  return coax_seccomp_enter_with_rw(mode, active_rw > 0 ? 1 : 0);\n}\n\nstatic inline const char *coax_sandbox_mechanism(void) {\n  return coax_sandbox_landlock_active_ ? \"landlock+seccomp-bpf\" : \"seccomp-bpf\";\n}\n\n");
+
+  cur = CNP_put_str(out_buf, cur, "#elif defined(__APPLE__)\n#include <errno.h>\n#include <limits.h>\n#include <stdlib.h>\n#include <string.h>\n\nextern int sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[], char **errorbuf);\nextern void sandbox_free_error(char *errorbuf);\n\nstatic const char COAX_SANDBOX_SEATBELT_PROFILE[] =\n  ");
+  cur = CNP_put_str(out_buf, SBE_put_c_multiline(out_buf, cur, seatbelt_sb), ";\n\n");
+  cur = CNP_put_str(out_buf, cur, "static inline int coax_sandbox_enter_with_config(const coax_sandbox_config *cfg) {\n  char model_real[PATH_MAX];\n  char cache_real[PATH_MAX];\n  const char *params[5];\n  size_t idx = 0;\n  if (cfg && cfg->model_dir && *cfg->model_dir) {\n    const char *resolved = realpath(cfg->model_dir, model_real);\n    params[idx++] = \"MODEL_DIR\";\n    params[idx++] = resolved ? resolved : cfg->model_dir;\n  }\n  if (cfg && cfg->kernel_cache_dir && *cfg->kernel_cache_dir) {\n    if (!COAX_SANDBOX_ALLOW_FS_WRITE) { errno = EPERM; return -1; }\n    const char *resolved = realpath(cfg->kernel_cache_dir, cache_real);\n    params[idx++] = \"KERNEL_CACHE_DIR\";\n    params[idx++] = resolved ? resolved : cfg->kernel_cache_dir;\n  }\n  params[idx] = NULL;\n  char *err = NULL;\n  int rc = sandbox_init_with_parameters(COAX_SANDBOX_SEATBELT_PROFILE, 0, params, &err);\n  if (rc != 0) {\n    if (err) sandbox_free_error(err);\n    errno = EPERM;\n    return -1;\n  }\n  return 0;\n}\n\nstatic inline const char *coax_sandbox_mechanism(void) {\n  return \"seatbelt\";\n}\n#else\n#include <errno.h>\nstatic inline int coax_sandbox_enter_with_config(const coax_sandbox_config *cfg) { (void)cfg; errno = ENOSYS; return -1; }\nstatic inline const char *coax_sandbox_mechanism(void) { return \"unsupported\"; }\n#endif\n\nstatic inline int coax_sandbox_enter_params(const char *model_dir, const char *kernel_cache_dir, int mode) {\n  coax_sandbox_config cfg = { mode, model_dir, kernel_cache_dir, NULL, 0, NULL, 0 };\n  return coax_sandbox_enter_with_config(&cfg);\n}\n\nstatic inline int coax_sandbox_enter(void) {\n  int mode = COAX_SANDBOX_MODE_STRICT;\n#if defined(__linux__) || defined(__APPLE__)\n  const char *env_mode = getenv(\"COAX_SANDBOX_MODE\");\n  if (env_mode && (strcmp(env_mode, \"eperm\") == 0 || strcmp(env_mode, \"trap\") == 0)) mode = COAX_SANDBOX_MODE_TRAP_EPERM;\n  const char *env_model = getenv(\"COAX_SANDBOX_MODEL_DIR\");\n  const char *env_cache = getenv(\"COAX_SANDBOX_KERNEL_CACHE_DIR\");\n  return coax_sandbox_enter_params(env_model, env_cache, mode);\n#else\n  return coax_sandbox_enter_params(NULL, NULL, mode);\n#endif\n}\n\n#endif /* COAX_SANDBOX_GENERATED_H_ */\n");
+  return cur;
+}
+
+// ---- #authority unit tests ----
+
+#test "SBE linear capability classifiers and SBE_sandbox_admit E0717-E0719 verification" #steps 40000000 {
+  // 1. SBE_type_has_linear across struct (@linear, field, cycle), array, view, optional, result (elem & err), union, and invalid
+  ts: [16]AG_Type;
+  ns: [60]AG_Node;
+  tvis: [16]bool;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, size = 4, name = "s32"};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "Cap", flags = AG_F_LINEAR_DECL};
+  ts[3] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, name = "Cap"};
+  // Recursive non-linear struct Cyc (ts[4], field -> ts[4])
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, type = 4};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Cyc", head = 2};
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "Cyc"};
+  // Struct WrapCap (ts[5], field 1 -> s32, field 2 -> Cap)
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, type = 2, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, type = 3};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "WrapCap", head = 4};
+  ts[5] = AG_Type.{kind = AG_KIND_STRUCT, decl = 6};
+  ts[6] = AG_Type.{kind = AG_KIND_ARRAY, elem = 3};
+  ts[7] = AG_Type.{kind = AG_KIND_VIEW, elem = 3};
+  ts[8] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 3};
+  ts[9] = AG_Type.{kind = AG_KIND_RESULT, elem = 2, sum_error = 3};
+  ts[10] = AG_Type.{kind = AG_KIND_RESULT, elem = 3, sum_error = 2};
+  ns[7] = AG_Node.{kind = AG_TAG_VARIANT, type = 2, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_VARIANT, type = 3};
+  ns[9] = AG_Node.{kind = AG_TAG_UNION, head = 7};
+  ts[11] = AG_Type.{kind = AG_KIND_UNION, decl = 9};
+  ns[10] = AG_Node.{kind = AG_TAG_UNION, head = 0};
+  ts[12] = AG_Type.{kind = AG_KIND_UNION, decl = 10};
+
+  tvis[2] = true; // pre-dirty!
+  #assert !SBE_type_has_linear(ts[..], ns[..], 0, tvis[..]) && !SBE_type_has_linear(ts[..], ns[..], 2, tvis[..]);
+  #assert !SBE_type_has_linear(ts[..], ns[..], 4, tvis[..]) && !SBE_type_has_linear(ts[..], ns[..], 12, tvis[..]);
+  for tid: 5..<12 {
+    #assert SBE_type_has_linear(ts[..], ns[..], tid, tvis[..]);
+  }
+
+  // 2. SBE_foreign_is_ambient_io
+  ns[11] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "getpid"};
+  ns[12] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "getpid", next = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "openat"};
+  ns[14] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "reads", next = 15};
+  ns[15] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  ns[16] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "all"};
+  #assert !SBE_foreign_is_ambient_io(ns[..], AG_Node.{kind = AG_TAG_PROC});
+  #assert !SBE_foreign_is_ambient_io(ns[..], AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2 | AG_F_BPF_HELPER, effect_head = 15});
+  #assert !SBE_foreign_is_ambient_io(ns[..], AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 11});
+  #assert SBE_foreign_is_ambient_io(ns[..], AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 12});
+  #assert !SBE_foreign_is_ambient_io(ns[..], AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2});
+  #assert SBE_foreign_is_ambient_io(ns[..], AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2, effect_head = 14});
+  #assert SBE_foreign_is_ambient_io(ns[..], AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2, effect_head = 16});
+
+  // 3. SBE_sandbox_admit: E0718 (bad target, device/bpf/fs, non-foreign, unknown syscall, target-unsupported, host-unsupported)
+  units := [4]AG_Unit.[
+    AG_Unit.{canonical = "app.coax", begin = 0, end_offset = 100},
+    AG_Unit.{canonical = "bnd.coax", begin = 100, end_offset = 200},
+    AG_Unit.{canonical = "caps.coax", begin = 200, end_offset = 300, module_name = "coax.sys.capabilities"},
+    AG_Unit.{canonical = "other.coax", begin = 300, end_offset = 400}
+  ];
+  fl := [4]int.[1, 1, 1, 1];
+  gens: [1]CNP_GenRegion;
+  uflags := [4]u8.[0, SBE_UF_BOUNDARY, 0, 0];
+  chk: [60]bool;
+  efp: [10]EFF_ProcEntry; efe: [10]EF_Edge; elocs: [10]AG_Loc; efs: [2]EF_Site;
+  rb: [10]int; par: [10]int; via: [10]int; que: [10]int; deg: [10]int; wit: [9]int;
+  rch: [10]bool; rr: [10]s64; rrec: [10]bool; fwo: [10]int; fwl: [10]int; fwp: [20]int; fnodes: [10]int;
+  diags: [12]CNP_Diag; mbuf: [4096]u8;
+  gp0: [2]int; fp0: [4]int;
+
+  // Unknown sandbox target
+  r_bt := SBE_sandbox_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], uflags[..], gp0[0..<0], fp0[0..<0], chk[..],
+                            efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, false,
+                            "win32", SY_ARCH_LINUX_X86_64, rb[..], par[..], via[..], que[..], deg[..], wit[..],
+                            rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert !r_bt.ok && r_bt.diag_count == 1 && diags[0].code == "E0718";
+  #assert CNP_diag_msg(mbuf[..], diags[0]) == "unknown sandbox target 'win32'; expected linux-x86_64, linux-aarch64, or darwin-arm64";
+
+  // Device/bpf/fs refusal + non-foreign refusal + unknown syscall + explicit target unsupported + host target unsupported
+  ns[20] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "bogus_sc", loc = AG_Loc.{line = 2, column = 1, offset = 10}, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "open", loc = AG_Loc.{line = 2, column = 5, offset = 14}}; // x64+mac only (not linux-aarch64!)
+  ns[22] = AG_Node.{kind = AG_TAG_PROC, name = "f_sys", flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 20, syscalls_loc = AG_Loc.{line = 2, column = 1, offset = 10}};
+  ns[23] = AG_Node.{kind = AG_TAG_PROC, name = "coax_sys", flags = AG_F_SYSCALLS_PRESENT, syscalls_loc = AG_Loc.{line = 3, column = 1, offset = 20}};
+  ns[24] = AG_Node.{kind = AG_TAG_PROC, name = "inst_ign", origin = 22, flags = AG_F_SYSCALLS_PRESENT};
+  gp1 := [2]int.[999, 23];
+  fp1 := [3]int.[999, 24, 22];
+
+  // Device target rejects both gp1[1] and fp1[2] (skips 999 and origin!=0)
+  r_dv := SBE_sandbox_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], uflags[..], gp1[..], fp1[..], chk[..],
+                            efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, true, false, false, false, false, false, false,
+                            "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..],
+                            rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert !r_dv.ok && r_dv.diag_count == 2 && CNP_diag_msg(mbuf[..], diags[0]) == "#syscalls is only supported on host C11 #foreign declarations";
+
+  // Host C11 with linux-aarch64 target: rejects non-foreign coax_sys, bogus_sc, and open on linux-aarch64!
+  r_e18 := SBE_sandbox_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], uflags[..], gp1[..], fp1[..], chk[..],
+                             efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, false,
+                             "linux-aarch64", SY_ARCH_DARWIN_ARM64, rb[..], par[..], via[..], que[..], deg[..], wit[..],
+                             rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert !r_e18.ok && r_e18.diag_count == 3;
+  #assert CNP_diag_msg(mbuf[..], diags[0]) == "#syscalls is only valid on #foreign declarations";
+  #assert CNP_diag_msg(mbuf[..], diags[1]) == "unknown syscall 'bogus_sc' in #syscalls";
+  #assert CNP_diag_msg(mbuf[..], diags[2]) == "syscall 'open' in #syscalls is not supported on target 'linux-aarch64'";
+  #assert CNP_diag_fix(mbuf[..], diags[2]) == "select a syscall present on linux-aarch64 (for example epoll_pwait on linux-aarch64, pread or kqueue on darwin-arm64)";
+
+  // Host-target unsupported under strict_confinement (open is -1 on host linux-aarch64!)
+  ns[22].syscalls_head = 21; // only "open"
+  fp_only22 := [1]int.[22];
+  r_h18 := SBE_sandbox_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], uflags[..], gp0[0..<0], fp_only22[..], chk[..],
+                             efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, true, false, false, false,
+                             "", SY_ARCH_LINUX_AARCH64, rb[..], par[..], via[..], que[..], deg[..], wit[..],
+                             rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert !r_h18.ok && r_h18.diag_count == 1 && CNP_diag_msg(mbuf[..], diags[0]) == "syscall 'open' in #syscalls on 'f_sys' is not supported on host target 'linux-aarch64'";
+
+  // 4. E0717 (missing #syscalls on reachable #foreign, skipping bpf_helper & syscalls_present) + E0719 (@linear confinement)!
+  // Build program:
+  // - unit 0 (app.coax, confined because u==0 && has_cap_mod!):
+  //   - 30: main (calls bnd_ctor [allowed!], bnd_gated [allowed!], mid_app -> bnd_ambient [REJECTED E0719!], f_unann [REJECTED E0717!])
+  //   - 31: mid_app (calls bnd_ambient [REJECTED E0719!] and bnd_ctor [REJECTED E0719 because caller != "main"!])
+  //   - 32: f_amb_in_app (#foreign with #syscalls(read) directly in confined unit 0 -> REJECTED E0719!)
+  // - unit 1 (bnd.coax, #boundary):
+  //   - 33: f_read_bnd (#foreign #syscalls(read))
+  //   - 34: f_unann (#foreign, NO #syscalls, runtime-only effects -> E0717!)
+  //   - 35: f_bpf (#foreign, AG_F_BPF_HELPER -> skipped by E0717!)
+  //   - 36: bnd_ctor (returns Cap ts[3], calls f_read_bnd)
+  //   - 37: bnd_gated (takes param Cap ts[3], calls f_read_bnd)
+  //   - 38: bnd_ambient (takes s32 ts[2], calls f_read_bnd -> reaches ambient I/O without cap!)
+  //   - 39: bnd_via_gate (takes s32 ts[2], calls bnd_gated -> stops at cap-taking gate so does NOT reach ambient I/O!)
+  ns[25] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "read"};
+  ns[26] = AG_Node.{kind = AG_TAG_PARAM, name = "cap", type = 3};
+  ns[27] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 2};
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, name = "main", type = 1, loc = AG_Loc.{line = 1, column = 1, offset = 5}};
+  ns[31] = AG_Node.{kind = AG_TAG_PROC, name = "mid_app", type = 1, loc = AG_Loc.{line = 2, column = 1, offset = 15}};
+  ns[32] = AG_Node.{kind = AG_TAG_PROC, name = "f_amb_in_app", type = 1, flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 25, loc = AG_Loc.{line = 3, column = 1, offset = 25}};
+  ns[33] = AG_Node.{kind = AG_TAG_PROC, name = "f_read_bnd", type = 1, flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 25, loc = AG_Loc.{line = 1, column = 1, offset = 105}};
+  ns[34] = AG_Node.{kind = AG_TAG_PROC, name = "f_unann", type = 1, flags = AG_F_FLAG2, loc = AG_Loc.{line = 2, column = 1, offset = 115}};
+  ns[35] = AG_Node.{kind = AG_TAG_PROC, name = "f_bpf", type = 1, flags = AG_F_FLAG2 | AG_F_BPF_HELPER, loc = AG_Loc.{line = 3, column = 1, offset = 125}};
+  ns[36] = AG_Node.{kind = AG_TAG_PROC, name = "bnd_ctor", type = 3, loc = AG_Loc.{line = 4, column = 1, offset = 135}};
+  ns[37] = AG_Node.{kind = AG_TAG_PROC, name = "bnd_gated", type = 1, head = 26, loc = AG_Loc.{line = 5, column = 1, offset = 145}};
+  ns[38] = AG_Node.{kind = AG_TAG_PROC, name = "bnd_ambient", type = 1, head = 27, loc = AG_Loc.{line = 6, column = 1, offset = 155}};
+  ns[39] = AG_Node.{kind = AG_TAG_PROC, name = "bnd_via_gate", type = 1, head = 27, loc = AG_Loc.{line = 7, column = 1, offset = 165}};
+
+  fp_c := [10]int.[30, 31, 32, 33, 34, 35, 36, 37, 38, 39];
+  for i: 0..<10 { efp[i] = EFF_ProcEntry.{proc_id = 30 + i, loc = ns[30 + i].loc}; }
+  // Edges:
+  // 0->6 (main -> bnd_ctor: allowed!)
+  // 0->7 (main -> bnd_gated: allowed!)
+  // 0->9 (main -> bnd_via_gate: allowed!)
+  // 0->1 (main -> mid_app: intra-confined, allowed!)
+  // 0->5 (main -> f_bpf: bpf_helper, allowed!)
+  // 1->4 (mid_app -> f_unann: E0717 main -> mid_app -> f_unann!)
+  // 1->8 (mid_app -> bnd_ambient: E0719!)
+  // 1->6 (mid_app -> bnd_ctor: E0719 because mid_app != "main"!)
+  // 6->3, 7->3, 8->3, 9->7 (boundary internal edges)
+  ced := [12]EF_Edge.[
+    EF_Edge.{from = 0, to = 6}, EF_Edge.{from = 0, to = 7}, EF_Edge.{from = 0, to = 9},
+    EF_Edge.{from = 0, to = 1}, EF_Edge.{from = 0, to = 5}, EF_Edge.{from = 1, to = 4},
+    EF_Edge.{from = 1, to = 8}, EF_Edge.{from = 1, to = 6},
+    EF_Edge.{from = 6, to = 3}, EF_Edge.{from = 7, to = 3}, EF_Edge.{from = 8, to = 3}, EF_Edge.{from = 9, to = 7}
+  ];
+  cel: [12]AG_Loc;
+  for i: 0..<12 { cel[i] = AG_Loc.{line = 10 + i, column = 2, offset = 30 + i}; }
+
+  r_conf := SBE_sandbox_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], uflags[..], gp0[0..<0], fp_c[..], chk[..],
+                              efp[..], ced[..], cel[..], efs[0..<0], false, false, false, false, false, true, false, false, false,
+                              "", SY_ARCH_DARWIN_ARM64, rb[..], par[..], via[..], que[..], deg[..], wit[..],
+                              rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert !r_conf.ok && r_conf.diag_count == 4;
+  #assert diags[0].code == "E0717" && CNP_diag_msg(mbuf[..], diags[0]) == "reachable #foreign declaration 'f_unann' lacks a #syscalls(...) summary; call path: main -> mid_app -> f_unann";
+  #assert CNP_diag_fix(mbuf[..], diags[0]) == "annotate 'f_unann' with #syscalls(name, ...) or #syscalls() if it invokes no OS syscalls";
+  #assert diags[1].code == "E0719" && CNP_diag_msg(mbuf[..], diags[1]) == "ambient #foreign filesystem/network declaration 'f_amb_in_app' is not allowed in a capability-confined unit";
+  #assert diags[2].code == "E0719" && CNP_diag_msg(mbuf[..], diags[2]) == "ambient filesystem/network operation 'bnd_ambient' in capability-confined procedure 'mid_app' requires a @linear capability handle";
+  #assert diags[3].code == "E0719" && CNP_diag_msg(mbuf[..], diags[3]) == "ambient filesystem/network operation 'bnd_ctor' in capability-confined procedure 'mid_app' requires a @linear capability handle";
+}
+
+#test "SBE seccomp-bpf, Seatbelt .sb, C11 header, and coax.sandbox.v1 synthesis verification" #steps 50000000 {
+  // 1. SBE_put_hex_n & SBE_put_c_multiline
+  hb: [64]u8;
+  #assert SBE_put_hex_n(hb[..], -1, 0, 4) == -1 && SBE_put_hex_n(hb[0..<3], 0, 0, 4) == -1;
+  hl := SBE_put_hex_n(hb[0..<8], 0, 0x9aBcDeF0, 8);
+  #assert hl == 8 && cast(string)(hb[0..<8]) == "9abcdef0";
+
+  raw_m := [7]u8.[92, 34, 10, 13, 9, 65, 66]; // \, ", \n, \r, \t, A, B
+  ml := SBE_put_c_multiline(hb[..], 0, cast(string)(raw_m[..]));
+  #assert cast(string)(hb[0..<ml]) == "\"\\\\\\\"\\n\"\n  \"\\r\\tAB\"";
+  #assert SBE_put_c_multiline(hb[0..<ml - 1], 0, cast(string)(raw_m[..])) == -1;
+
+  // 2. SBE_build_linux_seccomp_bpf across x86_64, aarch64, and arch=0 (nr_mmap < 0!)
+  syms: [200]SBE_SymInsn;
+  ins: [200]SBE_BpfInsn;
+  emp_d: [1]string;
+
+  // Baseline-only x86_64 (!allow_fs_write && !allow_net && !allow_exec):
+  // header(4) + write(6) + writev(6) + undeclared mmap(5) + plain + deny + allow!
+  n_x64_base := SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, emp_d[0..<0], false, false, false, SBE_RET_KILL, syms[..], ins[..]);
+  #assert n_x64_base > 25;
+  #assert ins[0].code == SBE_BPF_LD_W_ABS && ins[0].k == 4;
+  #assert ins[1].code == SBE_BPF_JMP_JEQ && ins[1].jt == 1 && ins[1].jf == 0 && ins[1].k == SY_AUDIT_ARCH_X86_64;
+  #assert ins[2].code == SBE_BPF_RET_K && ins[2].k == SBE_RET_KILL;
+  #assert ins[3].code == SBE_BPF_LD_W_ABS && ins[3].k == 0;
+  // ins[4] is write (nr 1 on x86_64), jf == 5; ins[6] f_dest == DENY -> jf == (n - 2) - 7!
+  #assert ins[4].k == 1 && ins[4].jf == 5 && ins[6].jf == cast,trunc(u8)((n_x64_base - 2) - 7);
+  #assert ins[n_x64_base - 2].k == SBE_RET_KILL && ins[n_x64_base - 1].k == SBE_RET_ALLOW;
+  // Exact fit vs 1-short on sym_scratch and out_insns!
+  #assert SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, emp_d[0..<0], false, false, false, SBE_RET_KILL, syms[0..<n_x64_base], ins[0..<n_x64_base]) == n_x64_base;
+  #assert SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, emp_d[0..<0], false, false, false, SBE_RET_KILL, syms[0..<n_x64_base - 1], ins[..]) == -1;
+  #assert SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, emp_d[0..<0], false, false, false, SBE_RET_KILL, syms[..], ins[0..<n_x64_base - 1]) == -1;
+
+  // Declared open + openat + mmap + mprotect + write with !allow_fs_write && !allow_exec on x86_64 and on aarch64 (where open == -1!)
+  decl_ro_ops := [5]string.["mmap", "mprotect", "open", "openat", "write"];
+  n_x64_ro := SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, decl_ro_ops[..], false, false, false, SBE_RET_EPERM, syms[..], ins[..]);
+  #assert n_x64_ro > 20 && ins[n_x64_ro - 2].k == SBE_RET_EPERM;
+  n_a64_ro := SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_AARCH64, decl_ro_ops[..], false, false, false, SBE_RET_EPERM, syms[..], ins[..]);
+  #assert n_a64_ro > 20 && ins[1].k == SY_AUDIT_ARCH_AARCH64;
+  // Declared mmap + mprotect WITH allow_exec=true & allow_net=true: mmap becomes plain allow, mprotect becomes plain allow!
+  n_exec := SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, decl_ro_ops[..], true, true, true, SBE_RET_KILL, syms[..], ins[..]);
+  #assert n_exec > 20;
+  // Unknown arch = 0 (nr_mmap == -1, 0 plain syscalls -> 4 header + 2 ret = 6 insns!)
+  #assert SBE_build_linux_seccomp_bpf(0, decl_ro_ops[..], false, false, false, SBE_RET_KILL, syms[..], ins[..]) == 6;
+
+  // 3. SBE_build_seatbelt across minimal and all 7 capability toggles
+  sbb: [4096]u8;
+  sb_min := SBE_build_seatbelt("demo", emp_d[0..<0], 0, "0011", sbb[..]);
+  s_min := cast(string)(sbb[0..<sb_min]);
+  #assert sb_min > 500 && SBE_build_seatbelt("demo", emp_d[0..<0], 0, "0011", sbb[0..<sb_min - 1]) == -1;
+  // Check minimal does NOT include iokit, MODEL_DIR, KERNEL_CACHE_DIR, network-inbound, network-outbound, process-fork, ALLOW_EXEC_DIR!
+  #assert !SBE_has_sub(s_min, "iokit-open") && !SBE_has_sub(s_min, "MODEL_DIR") && !SBE_has_sub(s_min, "KERNEL_CACHE_DIR");
+  #assert !SBE_has_sub(s_min, "network-inbound") && !SBE_has_sub(s_min, "network-outbound") && !SBE_has_sub(s_min, "process-fork") && !SBE_has_sub(s_min, "ALLOW_EXEC_DIR");
+
+  decl_all_sb := [6]string.["bind", "connect", "ioctl", "posix_spawn", "vfork", "write"];
+  sb_full := SBE_build_seatbelt("demo", decl_all_sb[..], SY_CAT_FS_OPEN | SY_CAT_FS_WRITE, "0011", sbb[..]);
+  s_full := cast(string)(sbb[0..<sb_full]);
+  #assert SBE_has_sub(s_full, "iokit-open") && SBE_has_sub(s_full, "MODEL_DIR") && SBE_has_sub(s_full, "KERNEL_CACHE_DIR");
+  #assert SBE_has_sub(s_full, "network-inbound") && SBE_has_sub(s_full, "network-outbound") && SBE_has_sub(s_full, "process-fork") && SBE_has_sub(s_full, "ALLOW_EXEC_DIR");
+
+  // 4. SBE_synthesize_artifacts: full end-to-end JSON + C11 header + Seatbelt .sb + RO syscall projection!
+  units := [1]AG_Unit.[AG_Unit.{canonical = "srv.coax", begin = 0, end_offset = 100}];
+  fl := [1]int.[1];
+  gens: [1]CNP_GenRegion;
+  ns: [25]AG_Node;
+  // Syscall list on c_io: read, write, writev, sendfile, unlink, socket, clone, execve (8 syscalls!)
+  ns[1] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "read", next = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "write", next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "writev", next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "sendfile", next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "unlink", next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "socket", next = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "clone", next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "execve"};
+  ns[9] = AG_Node.{kind = AG_TAG_PROC, name = "main", loc = AG_Loc.{line = 1, column = 1, offset = 5}};
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "c_io", flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 1, loc = AG_Loc.{line = 2, column = 1, offset = 15}};
+  chk: [25]bool;
+  efp := [2]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 9, loc = ns[9].loc}, EFF_ProcEntry.{proc_id = 10, loc = ns[10].loc}];
+  efe := [1]EF_Edge.[EF_Edge.{from = 0, to = 1}];
+  efs: [1]EF_Site;
+  rb: [2]int; par: [2]int; via: [2]int; que: [2]int; deg: [2]int; wit: [9]int;
+  rch: [2]bool; rr: [2]s64; rrec: [2]bool; fwo: [2]int; fwl: [2]int; fwp: [4]int; fnodes: [2]int;
+  ustrs: [10]string; rostrs: [10]string;
+  jbuf: [16384]u8; hbuf: [65536]u8;
+
+  art := SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0],
+                                  false, false, "srv_bin", "0.9.0", "c0ffee", "abc",
+                                  rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..],
+                                  fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[..], rostrs[..], syms[..], ins[..],
+                                  jbuf[..], hbuf[..], sbb[..]);
+  #assert art.status == SBE_OK && art.json_len > 500 && art.header_len > 4000 && art.seatbelt_len > 500;
+  js := cast(string)(jbuf[0..<art.json_len]);
+  hd := cast(string)(hbuf[0..<art.header_len]);
+  // SHA-256("abc") == ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+  #assert SBE_has_sub(js, "\"schema\":\"coax.sandbox.v1\",\"binary\":\"srv_bin\",\"compiler\":{\"version\":\"0.9.0\",\"sha256\":\"c0ffee\"},\"trust_manifest_sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"foreign_count\":1");
+  #assert SBE_has_sub(js, "\"capabilities\":{\"fs_read\":true,\"fs_write\":true,\"fs_open\":false,\"net\":true,\"process\":true,\"memory_exec\":true}");
+  #assert SBE_has_sub(js, "\"artifacts\":{\"seccomp_header\":\"srv_bin.seccomp.h\",\"seatbelt_profile\":\"srv_bin.sb\"}}\n");
+  #assert SBE_has_sub(hd, "#define COAX_SANDBOX_STEM \"srv_bin\"\n#define COAX_SANDBOX_TRUST_MANIFEST_SHA256 \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"\n#define COAX_SANDBOX_FOREIGN_COUNT 1\n");
+  #assert SBE_has_sub(hd, "#define COAX_SANDBOX_ALLOW_FS_READ 1\n#define COAX_SANDBOX_ALLOW_FS_WRITE 1\n#define COAX_SANDBOX_ALLOW_FS_OPEN 0\n#define COAX_SANDBOX_ALLOW_NET 1\n#define COAX_SANDBOX_ALLOW_PROCESS 1\n#define COAX_SANDBOX_ALLOW_PROT_EXEC 1\n");
+  #assert SBE_has_sub(hd, "#endif /* COAX_SANDBOX_GENERATED_H_ */\n");
+  // Verify RO filter dropped `unlink` (nr 87 on x86_64: 0x00000057) while keeping `sendfile` (nr 40: 0x00000028)!
+  // Also test overflows & refusals on SBE_synthesize_artifacts:
+  #assert SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "s", "0.9", "", "abc", rb[0..<1], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[..], rostrs[..], syms[..], ins[..], jbuf[..], hbuf[..], sbb[..]).status == SBE_OVERFLOW;
+  #assert SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "s", "0.9", "", "abc", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[0..<1], fnodes[..], ustrs[..], rostrs[..], syms[..], ins[..], jbuf[..], hbuf[..], sbb[..]).status == SBE_REFUSED;
+  #assert SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "s", "0.9", "", "abc", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[0..<7], rostrs[..], syms[..], ins[..], jbuf[..], hbuf[..], sbb[..]).status == SBE_OVERFLOW;
+  #assert SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "s", "0.9", "", "abc", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[..], rostrs[0..<7], syms[..], ins[..], jbuf[..], hbuf[..], sbb[..]).status == SBE_OVERFLOW;
+  #assert SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "s", "0.9", "", "abc", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[..], rostrs[..], syms[..], ins[..], jbuf[..], hbuf[..], sbb[0..<10]).status == SBE_OVERFLOW;
+  #assert SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "s", "0.9", "", "abc", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[..], rostrs[..], syms[..], ins[..], jbuf[0..<100], hbuf[..], sbb[..]).status == SBE_OVERFLOW;
+  #assert SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "s", "0.9", "", "abc", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[..], rostrs[..], syms[..], ins[..], jbuf[..], hbuf[0..<5], sbb[..]).status == SBE_OVERFLOW;
+  #assert SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "s", "0.9", "", "abc", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[..], rostrs[..], syms[..], ins[..], jbuf[..], hbuf[0..<50], sbb[..]).status == SBE_OVERFLOW;
+  #assert SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "s", "0.9", "", "abc", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[..], rostrs[..], syms[0..<5], ins[..], jbuf[..], hbuf[..], sbb[..]).status == SBE_OVERFLOW;
+}
+
+#test "SBE helper boundaries, confinement predicates, reachability cycles, and isolated admit cases" #steps 50000000 {
+  #assert !SBE_has_sub("ab", "abc") && SBE_has_sub("ab", "ab") && SBE_has_sub("abc", "ab");
+  sa := [2]string.["aa", "bb"];
+  #assert SBE_str_in_set(sa[..], "aa") && SBE_str_in_set(sa[..], "bb") && !SBE_str_in_set(sa[..], "cc") && !SBE_str_in_set(sa[0..<0], "aa");
+  ia := [2]s32.[10, 20];
+  #assert SBE_s32_in_set(ia[..], 2, 10) && SBE_s32_in_set(ia[..], 2, 20) && !SBE_s32_in_set(ia[..], 1, 20);
+
+  // SBE_type_has_linear: tid=1 pre-dirty, non-struct with linear decl, invalid struct/union decl, single-variant linear union
+  ts: [10]AG_Type;
+  ns: [40]AG_Node;
+  tvis: [10]bool;
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "Cap", flags = AG_F_LINEAR_DECL};
+  ns[2] = AG_Node.{kind = AG_TAG_VARIANT, type = 1};
+  ns[3] = AG_Node.{kind = AG_TAG_UNION, head = 2};
+  ts[1] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, decl = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRUCT, decl = 999};
+  ts[4] = AG_Type.{kind = AG_KIND_ENUM, decl = 3};
+  ts[5] = AG_Type.{kind = AG_KIND_UNION, decl = 999};
+  ts[6] = AG_Type.{kind = AG_KIND_UNION, decl = 3};
+  tvis[1] = true;
+  #assert SBE_type_has_linear(ts[..], ns[..], 1, tvis[..]);
+  #assert !SBE_type_has_linear(ts[..], ns[..], 2, tvis[..]) && !SBE_type_has_linear(ts[..], ns[..], 3, tvis[..]);
+  #assert !SBE_type_has_linear(ts[..], ns[..], 4, tvis[..]) && !SBE_type_has_linear(ts[..], ns[..], 5, tvis[..]);
+  #assert SBE_type_has_linear(ts[..], ns[..], 6, tvis[..]);
+
+  // SBE_unit_is_boundary, SBE_unit_is_confined_idx, SBE_loc_is_confined
+  uf2 := [2]u8.[SBE_UF_SANDBOX_STRICT, SBE_UF_BOUNDARY];
+  #assert SBE_unit_is_boundary(0, uf2[..], true, 0) && !SBE_unit_is_boundary(0, uf2[..], false, 0) && !SBE_unit_is_boundary(2, uf2[..], true, 0);
+  #assert !SBE_unit_is_boundary(2, uf2[..], false, -1) && SBE_unit_is_boundary(2, uf2[..], false, 1);
+  u4 := [4]AG_Unit.[AG_Unit.{check_unit = true}, AG_Unit.{module_name = "coax.sys.capabilities"}, AG_Unit.{}, AG_Unit.{}];
+  uf4 := [4]u8.[SBE_UF_SANDBOX_STRICT, SBE_UF_SANDBOX_STRICT, SBE_UF_SANDBOX_STRICT, SBE_UF_LOADS_CAP];
+  uf4_0 := [4]u8.[0, 0, 0, 0];
+  #assert !SBE_unit_is_confined_idx(u4[..], uf4[..], true, -1) && !SBE_unit_is_confined_idx(u4[..], uf4[..], true, 0) && !SBE_unit_is_confined_idx(u4[..], uf4[..], true, 1);
+  #assert SBE_unit_is_confined_idx(u4[..], uf4[..], false, 2) && !SBE_unit_is_confined_idx(u4[..], uf4[..], false, 3) && SBE_unit_is_confined_idx(u4[..], uf4[..], true, 3);
+  #assert !SBE_unit_is_confined_idx(u4[..], uf4_0[..], true, 3);
+  gens0: [1]CNP_GenRegion;
+  #assert SBE_loc_is_confined(u4[0..<0], gens0[0..<0], uf4[0..<0], false, false, true, AG_Loc.{});
+  #assert !SBE_loc_is_confined(u4[0..<0], gens0[0..<0], uf4[0..<0], false, true, true, AG_Loc.{}) && !SBE_loc_is_confined(u4[0..<0], gens0[0..<0], uf4[0..<0], false, false, false, AG_Loc.{});
+  u1_nc := [1]AG_Unit.[AG_Unit.{begin = 0, end_offset = 50}];
+  #assert !SBE_loc_is_confined(u1_nc[..], gens0[0..<0], uf4_0[0..<1], false, false, true, AG_Loc.{offset = 5});
+
+  // SBE_reaches_ambient_io: cycle with exact stack [3]int, pre-dirty vis[0], tx/invalid proc, 2-hop non-cap, start-takes-cap
+  ns[4] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "read"};
+  ns[5] = AG_Node.{kind = AG_TAG_PARAM, name = "c", type = 1};
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "amb_f", flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 4};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "cap_p", head = 5};
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "p1"};
+  ns[9] = AG_Node.{kind = AG_TAG_PROC, name = "p2"};
+  pvis: [4]bool;
+  pstk: [2]int;
+  ep_cyc := [3]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 8}, EFF_ProcEntry.{proc_id = 9}, EFF_ProcEntry.{proc_id = 8}];
+  ed_cyc := [5]EF_Edge.[EF_Edge.{from = 0, to = 0}, EF_Edge.{from = 0, to = 1}, EF_Edge.{from = 0, to = 2}, EF_Edge.{from = 1, to = 2}, EF_Edge.{from = 2, to = 1}];
+  #assert !SBE_reaches_ambient_io(ts[..], ns[..], ep_cyc[..], ed_cyc[..], 0, pvis[0..<3], pstk[..], tvis[..]);
+  ep_ch := [4]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 6}, EFF_ProcEntry.{proc_id = 7}, EFF_ProcEntry.{proc_id = 8}, EFF_ProcEntry.{proc_id = 9}];
+  ed_10 := [1]EF_Edge.[EF_Edge.{from = 1, to = 0}];
+  pvis[0] = true;
+  #assert SBE_reaches_ambient_io(ts[..], ns[..], ep_ch[0..<2], ed_10[..], 1, pvis[0..<2], pstk[..], tvis[..]);
+  ed_2hop := [2]EF_Edge.[EF_Edge.{from = 3, to = 2}, EF_Edge.{from = 2, to = 0}];
+  #assert SBE_reaches_ambient_io(ts[..], ns[..], ep_ch[..], ed_2hop[..], 3, pvis[..], pstk[..], tvis[..]);
+  ep_tx := [2]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 6, is_tx = true}, EFF_ProcEntry.{proc_id = 0}];
+  #assert !SBE_reaches_ambient_io(ts[..], ns[..], ep_tx[..], ed_10[0..<0], 0, pvis[0..<2], pstk[..], tvis[..]);
+  #assert !SBE_reaches_ambient_io(ts[..], ns[..], ep_tx[..], ed_10[0..<0], 1, pvis[0..<2], pstk[..], tvis[..]);
+
+  // Isolated SBE_sandbox_admit paths: 4-way short buffers, 1-char bad target, read(nr=0) & kqueue on x86_64(host_arch=1), prior_ok, clean fast/full returns, isolated E0717/E0719
+  fl := [2]int.[1, 1];
+  u2 := [2]AG_Unit.[AG_Unit.{canonical = "a.coax", begin = 0, end_offset = 50}, AG_Unit.{canonical = "b.coax", begin = 50, end_offset = 100}];
+  chk: [40]bool;
+  efp: [6]EFF_ProcEntry; efe: [6]EF_Edge; elocs: [6]AG_Loc; efs: [1]EF_Site;
+  rb: [6]int; par: [6]int; via: [6]int; que: [6]int; deg: [6]int; wit: [9]int;
+  rch: [6]bool; rr: [6]s64; rrec: [6]bool; fwo: [6]int; fwl: [6]int; fwp: [12]int; fnodes: [6]int;
+  diags: [8]CNP_Diag; mbuf: [2048]u8;
+  gp0: [2]int; fp0: [4]int;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf2[0..<1], gp0[0..<0], fp0[0..<0], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).overflow;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf2[..], gp0[0..<0], fp0[0..<0], chk[0..<39], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).overflow;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf2[..], gp0[0..<0], fp0[0..<0], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[0..<9], diags[..], mbuf[..]).overflow;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf2[..], gp0[0..<0], fp0[0..<0], chk[..], efp[0..<0], efe[0..<2], elocs[0..<1], efs[0..<0], false, false, false, false, false, false, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).overflow;
+
+  r_1c := SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf2[..], gp0[0..<0], fp0[0..<0], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, false, "x", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert !r_1c.ok && diags[0].loc.line == 1 && diags[0].loc.column == 1;
+
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "bad_nf", flags = AG_F_SYSCALLS_PRESENT};
+  ns[11] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "bogus"};
+  ns[12] = AG_Node.{kind = AG_TAG_PROC, name = "f_bog", flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 11};
+  ns[13] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "kqueue"};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "f_kq", flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 13};
+  // Clean non-strict && !has_cap_mod with invalid gid=999 and rb[0..<0] -> ok == true!
+  gp_inv := [1]int.[999];
+  r_fast := SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp_inv[..], fp0[0..<0], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, false, "", 0, rb[0..<0], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert r_fast.ok && !r_fast.overflow && r_fast.diag_count == 0;
+  // Isolated gp=[10], isolated fp=[12] (with strict+host=x86_64: only 1 diag!), isolated fp=[14] on explicit x86_64 vs host x86_64 vs non-strict/host=0/explicit=darwin, and valid read(nr=0) on x86_64!
+  gp_10 := [1]int.[10]; fp_12 := [1]int.[12]; fp_14 := [1]int.[14]; fp_6 := [1]int.[6]; fp_10_14 := [2]int.[10, 14];
+  #assert !SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp_10[..], fp0[0..<0], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+  r_b12 := SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp_12[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, true, false, false, false, "", SY_ARCH_LINUX_X86_64, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert !r_b12.ok && r_b12.diag_count == 1;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp_10_14[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, true, false, false, false, "", SY_ARCH_LINUX_X86_64, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).diag_count == 1;
+  #assert !SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp_14[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, false, "linux-x86_64", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+  #assert !SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp_14[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, true, false, false, false, "", SY_ARCH_LINUX_X86_64, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp_14[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, true, false, false, false, "darwin-arm64", SY_ARCH_LINUX_X86_64, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp_14[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, false, "", SY_ARCH_LINUX_X86_64, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp_14[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, true, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+  // Valid read(nr=0) on explicit x86_64 and host x86_64 reaching line 474 with ok=true!
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf2[1..<2], gp0[0..<0], fp_6[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, true, false, false, false, "linux-x86_64", SY_ARCH_LINUX_X86_64, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).overflow;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp_6[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, true, false, false, false, "linux-x86_64", SY_ARCH_LINUX_X86_64, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp_6[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, true, false, false, false, "", SY_ARCH_LINUX_X86_64, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+
+  // Roots overflow, !tc.ok E0717, standalone fi=0 E0717, units[0..<0] any_conf, isolated raw & edge E0719, skip edges & foreign returning Cap
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, name = "main", loc = AG_Loc.{offset = 5}};
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, name = "f_un", flags = AG_F_FLAG2, loc = AG_Loc.{offset = 60}};
+  efp[0] = EFF_ProcEntry.{proc_id = 15, loc = ns[15].loc};
+  efp[1] = EFF_ProcEntry.{proc_id = 16, loc = ns[16].loc};
+  efe[0] = EF_Edge.{from = 0, to = 1};
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp0[0..<0], chk[..], efp[0..<2], efe[0..<1], elocs[0..<1], efs[0..<0], false, false, false, false, false, true, false, false, false, "", 0, rb[0..<0], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).overflow;
+  r_tc := SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp0[0..<0], chk[..], efp[0..<2], efe[0..<1], elocs[0..<1], efs[0..<0], false, false, false, false, false, true, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[0..<1], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert !r_tc.ok && !r_tc.overflow && r_tc.diag_count == 1 && diags[0].code == "E0717" && diags[0].loc.line == 1 && diags[0].loc.column == 1;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp0[0..<0], chk[..], efp[0..<2], efe[0..<1], elocs[0..<1], efs[0..<0], false, false, false, false, false, true, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[0..<1], fnodes[..], tvis[..], diags[0..<0], mbuf[..]).overflow;
+  r_e17 := SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf4_0[0..<2], gp0[0..<0], fp0[0..<0], chk[..], efp[0..<2], efe[0..<1], elocs[0..<1], efs[0..<0], false, false, false, false, false, true, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert !r_e17.ok && r_e17.diag_count == 1 && diags[0].code == "E0717";
+
+  // units[0..<0] any_conf (boundary=false vs true) + non-confined 1-unit with file_has_sandbox_strict=true + isolated raw #foreign (skipping non-foreign & origin!=0)
+  ns[17] = AG_Node.{kind = AG_TAG_PROC, name = "inst_amb", origin = 6, flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 4};
+  fp_amb := [3]int.[15, 17, 6];
+  r_amb0 := SBE_sandbox_admit(ts[..], ns[..], u2[0..<0], fl[0..<0], gens0[0..<0], uf2[0..<0], gp0[0..<0], fp_amb[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, true, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]);
+  #assert !r_amb0.ok && r_amb0.diag_count == 1;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[0..<0], fl[0..<0], gens0[0..<0], uf2[0..<0], gp0[0..<0], fp_amb[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, true, true, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[0..<1], fl[0..<1], gens0[0..<0], uf2[1..<2], gp0[0..<0], fp_amb[..], chk[..], efp[0..<0], efe[0..<0], elocs[0..<0], efs[0..<0], false, false, false, false, false, false, false, false, true, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+
+  // Edge ei=0 E0719 when main calls #foreign returning Cap in #boundary unit, plus skip edges (invalid idx, tx, invalid proc_id, check_unit, is_check_node)
+  ns[18] = AG_Node.{kind = AG_TAG_PROC, name = "f_ret_cap", type = 1, flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 4, loc = AG_Loc.{offset = 60}};
+  ns[19] = AG_Node.{kind = AG_TAG_PROC, name = "chk_a", flags = AG_F_CHECK_UNIT, loc = AG_Loc.{offset = 10}};
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, name = "chk_b", loc = AG_Loc.{offset = 12}};
+  chk[20] = true;
+  efp_e := [6]EFF_ProcEntry.[
+    EFF_ProcEntry.{proc_id = 15, loc = ns[15].loc}, EFF_ProcEntry.{proc_id = 18, loc = ns[18].loc},
+    EFF_ProcEntry.{proc_id = 15, is_tx = true}, EFF_ProcEntry.{proc_id = 0},
+    EFF_ProcEntry.{proc_id = 19, loc = ns[19].loc}, EFF_ProcEntry.{proc_id = 20, loc = ns[20].loc}
+  ];
+  ed_fcap := [1]EF_Edge.[EF_Edge.{from = 0, to = 1}];
+  #assert !SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf2[..], gp0[0..<0], fp0[0..<0], chk[..], efp_e[..], ed_fcap[..], elocs[0..<1], efs[0..<0], false, false, false, false, false, true, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+  ed_skips := [6]EF_Edge.[
+    EF_Edge.{from = 2, to = 1}, EF_Edge.{from = 3, to = 1},
+    EF_Edge.{from = 0, to = 2}, EF_Edge.{from = 0, to = 3}, EF_Edge.{from = 4, to = 1}, EF_Edge.{from = 5, to = 1}
+  ];
+  el6: [6]AG_Loc;
+  #assert SBE_sandbox_admit(ts[..], ns[..], u2[..], fl[..], gens0[0..<0], uf2[..], gp0[0..<0], fp0[0..<0], chk[..], efp_e[..], ed_skips[..], el6[..], efs[0..<0], false, false, false, false, false, true, false, false, false, "", 0, rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], tvis[..], diags[..], mbuf[..]).ok;
+}
+
+#test "SBE exact BPF instructions, Seatbelt toggles, target JSON, and artifact completeness" #steps 60000000 {
+  syms: [200]SBE_SymInsn;
+  ins: [200]SBE_BpfInsn;
+  emp: [1]string;
+
+  // 1. Exact BPF instruction layout & counts across all branches
+  n_base := SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, emp[0..<0], false, false, false, SBE_RET_KILL, syms[..], ins[..]);
+  #assert n_base == 45;
+  // write (ins[4..9]) and writev (ins[10..15])
+  #assert ins[4].k == 1 && ins[4].jf == 5 && ins[5].k == 20 && ins[6].k == 0 && ins[6].jf == cast,trunc(u8)((n_base - 2) - 7);
+  #assert ins[7].k == 16 && ins[8].k == 1 && ins[8].jt == cast,trunc(u8)((n_base - 1) - 9);
+  #assert ins[9].k == 2 && ins[9].jt == cast,trunc(u8)((n_base - 1) - 10) && ins[9].jf == cast,trunc(u8)((n_base - 2) - 10);
+  #assert ins[10].k == 20 && ins[10].jf == 5;
+  // undeclared mmap (ins[16..20])
+  #assert ins[16].k == 9 && ins[16].jf == 4 && ins[17].k == 32 && ins[18].k == SBE_PROT_EXEC && ins[18].jt == cast,trunc(u8)((n_base - 2) - 19);
+  #assert ins[19].k == 40 && ins[20].k == SBE_MAP_ANON && ins[20].jt == cast,trunc(u8)((n_base - 1) - 21) && ins[20].jf == cast,trunc(u8)((n_base - 2) - 21);
+  // plain sorted ascending starting with read (nr == 0 at ins[21])
+  #assert ins[21].k == 0;
+  for idx: 21 ..< n_base - 2 {
+    #assert ins[idx].code == SBE_BPF_JMP_JEQ && ins[idx].jt == cast,trunc(u8)((n_base - 1) - (idx + 1));
+    if idx > 21 { #assert ins[idx - 1].k < ins[idx].k; }
+  }
+
+  // allow_net = true (!allow_fs_write): drops write(6)+writev(6), puts write+writev into plain (+2) => 35 insns
+  n_net := SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, emp[0..<0], false, true, false, SBE_RET_KILL, syms[..], ins[..]);
+  #assert n_net == 35;
+
+  // Declared open, openat, mmap, mprotect with !allow_fs_write, allow_net=true, !allow_exec => 42 insns
+  d4 := [4]string.["mmap", "mprotect", "open", "openat"];
+  n_d4 := SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, d4[..], false, true, false, SBE_RET_EPERM, syms[..], ins[..]);
+  #assert n_d4 == 42;
+  #assert ins[4].k == 2 && ins[4].jf == 2 && ins[5].k == 24 && ins[6].k == SBE_OPEN_WR_MASK && ins[6].jt == cast,trunc(u8)((n_d4 - 2) - 7) && ins[6].jf == cast,trunc(u8)((n_d4 - 1) - 7);
+  #assert ins[7].k == 257 && ins[7].jf == 2 && ins[8].k == 32 && ins[9].k == SBE_OPEN_WR_MASK;
+  #assert ins[10].k == 9 && ins[10].jf == 2 && ins[11].k == 32 && ins[12].k == SBE_PROT_EXEC;
+  #assert ins[13].k == 10 && ins[13].jf == 2 && ins[14].k == 32 && ins[15].k == SBE_PROT_EXEC && ins[16].k == 0;
+
+  // allow_fs_write = true (open & openat become 1-insn plain => 38 insns) and allow_exec = true (mmap & mprotect become 1-insn => 34 insns)
+  n_rw4 := SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, d4[..], true, true, false, SBE_RET_KILL, syms[..], ins[..]);
+  #assert n_rw4 == 38;
+  n_ex4 := SBE_build_linux_seccomp_bpf(SY_ARCH_LINUX_X86_64, d4[..], true, true, true, SBE_RET_KILL, syms[..], ins[..]);
+  #assert n_ex4 == 34 && ins[4].k == 9 && ins[4].jt == cast,trunc(u8)((n_ex4 - 1) - 5);
+
+  // 2. SBE_put_bpf_array_c, SBE_eff_less, and SBE_put_target_json
+  cb: [8192]u8;
+  i1 := [1]SBE_BpfInsn.[SBE_BpfInsn.{code = 0x0020, jt = 3, jf = 7, k = 0x80000004}];
+  cbl := SBE_put_bpf_array_c(cb[..], 0, "f_", i1[..]);
+  #assert cast(string)(cb[0..<cbl]) == "static const struct coax_sock_filter f_[1] = {\n  { 0x0020u, 3u, 7u, 0x80000004u },\n};\n";
+  #assert SBE_eff_less(SBE_EffSyscall.{name = "a", nr = 5}, SBE_EffSyscall.{name = "b", nr = 5}) && !SBE_eff_less(SBE_EffSyscall.{name = "b", nr = 5}, SBE_EffSyscall.{name = "a", nr = 5});
+
+  dsock := [1]string.["socket"];
+  tl1 := SBE_put_target_json(cb[..], 0, SY_ARCH_LINUX_X86_64, dsock[..]);
+  tj1 := cast(string)(cb[0..<tl1]);
+  #assert SBE_has_sub(tj1, "{\"mechanism\":\"landlock+seccomp-bpf\",\"audit_arch\":3221225534,\"baseline_syscalls\":[\"brk\",\"clock_gettime\",\"close\",") && !SBE_has_sub(tj1, "\"\"");
+  #assert SBE_has_sub(tj1, "\"effective_syscalls\":[{\"name\":\"read\",\"nr\":0},{\"name\":\"write\",\"nr\":1},{\"name\":\"close\",\"nr\":3},{\"name\":\"fstat\",\"nr\":5},{\"name\":\"lseek\",\"nr\":8},{\"name\":\"munmap\",\"nr\":11},{\"name\":\"brk\",\"nr\":12},");
+  #assert SBE_has_sub(tj1, "{\"name\":\"socket\",\"nr\":41},") && SBE_has_sub(tj1, "{\"name\":\"rseq\",\"nr\":334}]}");
+  tl3 := SBE_put_target_json(cb[..], 0, SY_ARCH_DARWIN_ARM64, emp[0..<0]);
+  tj3 := cast(string)(cb[0..<tl3]);
+  #assert SBE_has_sub(tj3, "{\"mechanism\":\"seatbelt\",\"baseline_syscalls\":[\"bsdthread_ctl\",\"bsdthread_terminate\",\"close\",") && !SBE_has_sub(tj3, "\"\"");
+  #assert SBE_has_sub(tj3, "\"effective_syscalls\":[{\"name\":\"exit\",\"nr\":1},{\"name\":\"read\",\"nr\":3},");
+
+  // 3. SBE_build_seatbelt individual capability & syscall toggles
+  sbb: [4096]u8;
+  // cat_union = SY_CAT_RUNTIME (1) must NOT set allow_fs_read or allow_fs_write!
+  sb_rt := SBE_build_seatbelt("d", emp[0..<0], SY_CAT_RUNTIME, "ab", sbb[..]);
+  srt := cast(string)(sbb[0..<sb_rt]);
+  #assert srt[0] == 59 && SBE_has_sub(srt, ";; Generated by coax0 (--emit-sandbox) for 'd'.") && SBE_has_sub(srt, ";; coax.trust.v1 sha256: ab\n");
+  #assert SBE_has_sub(srt, "(deny default)") && SBE_has_sub(srt, "/private/var/db/timezone") && SBE_has_sub(srt, "(allow file-ioctl") && SBE_has_sub(srt, "(allow file-read-metadata)") && SBE_has_sub(srt, "(param \"EXEC_PATH\")");
+  #assert !SBE_has_sub(srt, "MODEL_DIR") && !SBE_has_sub(srt, "KERNEL_CACHE_DIR");
+  #assert SBE_has_sub(cast(string)(sbb[0..<SBE_build_seatbelt("d", emp[0..<0], SY_CAT_FS_READ, "ab", sbb[..])]), "MODEL_DIR");
+  dmmap := [1]string.["mmap"];
+  smmap := cast(string)(sbb[0..<SBE_build_seatbelt("d", dmmap[..], 0, "ab", sbb[..])]);
+  #assert SBE_has_sub(smmap, "MODEL_DIR") && SBE_has_sub(smmap, "iokit-open");
+  inb4 := [4]string.["accept", "accept4", "listen", "bind"];
+  for idx: 0..<4 { #assert SBE_has_sub(cast(string)(sbb[0..<SBE_build_seatbelt("d", inb4[idx ..< idx + 1], 0, "ab", sbb[..])]), "network-inbound"); }
+  fk2 := [2]string.["fork", "vfork"];
+  for idx: 0..<2 { #assert SBE_has_sub(cast(string)(sbb[0..<SBE_build_seatbelt("d", fk2[idx ..< idx + 1], 0, "ab", sbb[..])]), "process-fork"); }
+  ex3 := [3]string.["execve", "execveat", "posix_spawn"];
+  for idx: 0..<3 { #assert SBE_has_sub(cast(string)(sbb[0..<SBE_build_seatbelt("d", ex3[idx ..< idx + 1], 0, "ab", sbb[..])]), "ALLOW_EXEC_DIR"); }
+
+  // 4. SBE_synthesize_artifacts: (a) 0 foreign procs, (b) runtime-only getpid (cat=1, exact ro_strs[0..<1]), (c) !allow_net RO projection (getpid+sendfile+write+writev)
+  units := [1]AG_Unit.[AG_Unit.{canonical = "m.coax", begin = 0, end_offset = 100}];
+  fl := [1]int.[1]; gens: [1]CNP_GenRegion; ns: [20]AG_Node; chk: [20]bool;
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "main", loc = AG_Loc.{line = 1, column = 1, offset = 5}};
+  ns[2] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "ioctl"};
+  ns[3] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "sendfile", next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "unlinkat", next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "write"};
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "f_rt", flags = AG_F_FLAG2 | AG_F_SYSCALLS_PRESENT, syscalls_head = 2, loc = AG_Loc.{line = 2, column = 1, offset = 15}};
+  ns[7] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "socket"};
+  efp := [2]EFF_ProcEntry.[EFF_ProcEntry.{proc_id = 1, loc = ns[1].loc}, EFF_ProcEntry.{proc_id = 6, loc = ns[6].loc}];
+  efe := [1]EF_Edge.[EF_Edge.{from = 0, to = 1}]; efs: [1]EF_Site;
+  rb: [2]int; par: [2]int; via: [2]int; que: [2]int; deg: [2]int; wit: [9]int;
+  rch: [2]bool; rr: [2]s64; rrec: [2]bool; fwo: [2]int; fwl: [2]int; fwp: [4]int; fnodes: [2]int;
+  ustrs: [8]string; rostrs: [8]string; jbuf: [16384]u8; hbuf: [65536]u8;
+  ustrs[0] = "stale";
+  a0 := SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[0..<1], efe[0..<0], efs[0..<0], false, false, "z", "1.0", "", "t", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[0..<0], rostrs[0..<0], syms[..], ins[..], jbuf[..], hbuf[..], sbb[..]);
+  j0 := cast(string)(jbuf[0..<a0.json_len]);
+  #assert a0.status == SBE_OK && j0[0] == 123 && SBE_has_sub(j0, "\"allowed_syscalls_union\":[],\"targets\":{\"linux-x86_64\":{\"mechanism\":\"landlock+seccomp-bpf\",\"audit_arch\":3221225534,") && SBE_has_sub(j0, ",\"linux-aarch64\":{\"mechanism\":\"landlock+seccomp-bpf\",\"audit_arch\":3221225655,") && SBE_has_sub(j0, ",\"darwin-arm64\":{\"mechanism\":\"seatbelt\"");
+
+  a1 := SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "g", "1.0", "", "t", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[0..<1], rostrs[0..<1], syms[..], ins[..], jbuf[..], hbuf[..], sbb[..]);
+  j1 := cast(string)(jbuf[0..<a1.json_len]);
+  #assert a1.status == SBE_OK && SBE_has_sub(j1, "\"capabilities\":{\"fs_read\":false,\"fs_write\":false,\"fs_open\":false,\"net\":false,\"process\":false,\"memory_exec\":false},\"allowed_syscalls_union\":[\"ioctl\"]");
+
+  // !allow_net with ioctl(cat=1,base=0) + sendfile(cat=6,base=0) + unlink(cat=4,base=0) + write(cat=4,base=ALL):
+  // strict_ has ioctl+sendfile+unlink (35 + 3 = 38 insns on x64); strict_ro_ keeps ONLY ioctl (45 + 1 = 46 insns on x64)!
+  ns[2].next = 3;
+  a2 := SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "ro", "1.0", "", "t", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[..], rostrs[..], syms[..], ins[..], jbuf[..], hbuf[..], sbb[..]);
+  h2 := cast(string)(hbuf[0..<a2.header_len]);
+  #assert a2.status == SBE_OK && h2[0] == 47 && SBE_has_sub(h2, "/* Generated by coax0 from coax.trust.v1 for 'ro'.") && SBE_has_sub(h2, "coax_sandbox_trust_sha256") && SBE_has_sub(h2, "#define SECCOMP_SET_MODE_FILTER 1\n");
+  #assert SBE_has_sub(h2, "#define COAX_SYS_SECCOMP 317\n") && SBE_has_sub(h2, "coax_seccomp_filter_strict_[38] = {\n  { 0x0020u, 0u, 0u, 0x00000004u },\n  { 0x0015u, 1u, 0u, 0xc000003eu },") && SBE_has_sub(h2, "coax_seccomp_filter_eperm_[38] = {\n  { 0x0020u,") && SBE_has_sub(h2, "coax_seccomp_filter_strict_ro_[46] = {\n  { 0x0020u,") && SBE_has_sub(h2, "coax_seccomp_filter_eperm_ro_[46] = {\n  { 0x0020u,");
+  #assert SBE_has_sub(h2, "#define COAX_SYS_SECCOMP 277\n") && SBE_has_sub(h2, "{ 0x0015u, 1u, 0u, 0xc00000b7u }") && SBE_has_sub(h2, "#error \"coax seccomp-bpf header supports linux-x86_64 and linux-aarch64\"");
+  #assert SBE_has_sub(h2, "struct coax_landlock_path_beneath_attr {") && SBE_has_sub(h2, "coax_landlock_add_fd_rule_(") && SBE_has_sub(h2, "coax_landlock_is_sys_exec_dir_(") && SBE_has_sub(h2, "coax_seccomp_enter_with_rw(");
+  #assert SBE_has_sub(h2, "COAX_SANDBOX_SEATBELT_PROFILE[] =\n  \";; Generated by coax0 (--emit-sandbox) for 'ro'.") && SBE_has_sub(h2, ";\n\nstatic inline int coax_sandbox_enter_with_config");
+
+  // allow_net = true (+ socket + mkdirat): strict_ has ioctl+mkdirat+sendfile+socket+unlinkat (35 + 5 = 40 insns on x64); strict_ro_ drops BOTH mkdirat & unlinkat on x64 AND a64!
+  ns[7] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "socket", next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "mkdirat"};
+  ns[5].next = 7;
+  a3 := SBE_synthesize_artifacts(ns[..], units[..], fl[..], gens[0..<0], chk[..], efp[..], efe[..], efs[0..<0], false, false, "net", "1.0", "", "t", rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..], fwo[..], fwl[..], fwp[..], fnodes[..], ustrs[..], rostrs[..], syms[..], ins[..], jbuf[..], hbuf[..], sbb[..]);
+  h3 := cast(string)(hbuf[0..<a3.header_len]);
+  #assert a3.status == SBE_OK && SBE_has_sub(h3, "coax_seccomp_filter_strict_[40] = {") && SBE_has_sub(h3, "coax_seccomp_filter_strict_ro_[38] = {");
+}

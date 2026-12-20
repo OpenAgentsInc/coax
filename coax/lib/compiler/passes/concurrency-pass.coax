@@ -1,0 +1,2505 @@
+// Deterministic parallel_for safety (E0955, R15) & Call-DAG Lock-Level Deadlock Freedom (E0956-E0957, #31).
+// Self-hosted #authority pass over AG_Node[] and AG_Type[] replacing coax/src/concurrency.cpp (R25, #34).
+#load "../ast-graph.coax";
+#load "../effect-contract.coax";
+#load "../effects.coax";
+#authority;
+
+CNP_EC_IO        :: cast(u32)1;
+CNP_EC_FOREIGN   :: cast(u32)2;
+CNP_EC_TRAPS     :: cast(u32)8;
+CNP_EC_READS     :: cast(u32)16;
+CNP_EC_WRITES    :: cast(u32)32;
+CNP_EC_UNSAFE    :: cast(u32)512;
+CNP_EC_CLOCK     :: cast(u32)1024;
+CNP_EC_SUSPENDS  :: cast(u32)2048;
+CNP_EC_ALLOCATES :: cast(u32)4096;
+CNP_PF_ALLOWED   :: cast(u32)56; // traps (8) | reads (16) | writes (32)
+CNP_PF_DISALLOW  :: cast(u32)0xFFFFFFC7; // ~CNP_PF_ALLOWED on 13-bit effect mask
+
+CNP_TOK_EQUAL        :: cast(u32)23;
+CNP_BI_BYTES_OVERLAP :: cast(u32)1;
+CNP_BI_SECURE_ZERO   :: cast(u32)13;
+
+CNP_GenRegion :: struct {
+  start: int;
+  end_off: int;
+  loc: AG_Loc;
+}
+
+CNP_Diag :: struct {
+  loc: AG_Loc;
+  code: string;
+  msg_off: int;
+  msg_len: int;
+  fix_off: int;
+  fix_len: int;
+}
+
+CNP_DiagState :: struct {
+  count: int;
+  byte_pos: int;
+  overflow: bool;
+}
+
+CNP_Iter :: struct {
+  phase: int;
+  cur: int;
+}
+
+CNP_Callee :: struct {
+  proc_id: int;
+  loc: AG_Loc;
+}
+
+CNP_GuardLevel :: struct {
+  is_guard: bool;
+  level: s64;
+}
+
+CNP_Interval :: struct {
+  proc_idx: int;
+  guard: string;
+  level: s64;
+  begin_line: int;
+  end_line: int;
+}
+
+CNP_ProcSummary :: struct {
+  proc_id: int;
+  effects: u32;
+  has_io_susp: bool;
+  io_susp_next: int = -1;
+  has_min_level: bool;
+  min_level: s64;
+  min_next: int = -1;
+  is_lock_prim: bool;
+  lock_type_name: string;
+}
+
+CNP_valid_id :: (id: int, limit: int) -> bool #export_c #pure {
+  return id >= 1 && id < limit;
+}
+
+CNP_valid_idx :: (idx: int, limit: int) -> bool #export_c #pure {
+  return idx >= 0 && idx < limit;
+}
+
+// Yields each valid child Expr ID of expression `e` in deterministic pre-order (0 when done).
+// When returning `e.a`, `it[0].phase` is 1; for all later children `it[0].phase >= 2`.
+CNP_step_expr :: (nodes: [] const AG_Node, e: AG_Node, itr: []CNP_Iter) -> int #export_c #effects(reads, writes, traps) {
+  while itr[0].phase < 4 {
+    ph := itr[0].phase;
+    if ph < 2 {
+      itr[0].phase = ph + 1;
+      cid := ifx ph == 0 then e.a else e.b;
+      if CNP_valid_id(cid, nodes.count) { return cid; }
+    } else if ph == 2 {
+      itr[0].phase = 3;
+      if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY || e.kind == AG_TAG_EXPR_STRUCT {
+        itr[0].cur = e.head;
+      }
+      if CNP_valid_id(e.c, nodes.count) { return e.c; }
+    } else {
+      cur := itr[0].cur;
+      if !CNP_valid_id(cur, nodes.count) {
+        itr[0].phase = 4;
+      } else {
+        itr[0].cur = nodes[cur].next;
+        cid := ifx e.kind == AG_TAG_EXPR_STRUCT then nodes[cur].a else cur;
+        if CNP_valid_id(cid, nodes.count) { return cid; }
+      }
+    }
+  }
+  return 0;
+}
+
+// Yields each valid direct Expr ID owned by statement `s` (0 when done).
+// When returning `s.c` of `STMT_ASSIGN` (target place), `itr[0].phase` is 1; for all others `>= 2`.
+CNP_step_stmt_expr :: (nodes: [] const AG_Node, s: AG_Node, itr: []CNP_Iter) -> int #export_c #effects(reads, writes, traps) {
+  while itr[0].phase < 5 {
+    ph := itr[0].phase;
+    if ph < 4 {
+      itr[0].phase = ph + 1;
+      cid := 0;
+      if ph == 0 && s.kind == AG_TAG_STMT_ASSIGN { cid = s.c; }
+      if ph == 1 { cid = s.a; }
+      if ph == 2 { cid = s.b; }
+      if ph == 3 {
+        if s.kind == AG_TAG_STMT_PARALLEL_FOR { cid = s.d; }
+        if s.kind == AG_TAG_STMT_WHILE {
+          itr[0].cur = s.decreases_head;
+        } else if s.kind == AG_TAG_STMT_SWITCH {
+          itr[0].cur = s.head;
+        }
+      }
+      if CNP_valid_id(cid, nodes.count) { return cid; }
+    } else {
+      cur := itr[0].cur;
+      if !CNP_valid_id(cur, nodes.count) {
+        itr[0].phase = 5;
+      } else {
+        itr[0].cur = nodes[cur].next;
+        cid := ifx s.kind == AG_TAG_STMT_SWITCH then nodes[cur].d else cur;
+        if CNP_valid_id(cid, nodes.count) { return cid; }
+      }
+    }
+  }
+  return 0;
+}
+
+// Yields each valid child Stmt ID owned by statement `s` (0 when done).
+CNP_step_stmt_sub :: (nodes: [] const AG_Node, s: AG_Node, itr: []CNP_Iter) -> int #export_c #effects(reads, writes, traps) {
+  while itr[0].phase < 4 {
+    ph := itr[0].phase;
+    if ph == 0 {
+      if s.kind == AG_TAG_STMT_BLOCK || s.kind == AG_TAG_STMT_PARALLEL_FOR {
+        itr[0].cur = s.head;
+        itr[0].phase = 1;
+      } else {
+        itr[0].phase = 2;
+      }
+    } else if ph == 1 {
+      cur := itr[0].cur;
+      if !CNP_valid_id(cur, nodes.count) {
+        itr[0].phase = 2;
+      } else {
+        itr[0].cur = nodes[cur].next;
+        return cur;
+      }
+    } else if ph == 2 {
+      itr[0].phase = 3;
+      itr[0].cur = s.head;
+      if s.kind != AG_TAG_STMT_ASSIGN && CNP_valid_id(s.c, nodes.count) { return s.c; }
+    } else {
+      if s.kind == AG_TAG_STMT_IF {
+        itr[0].phase = 4;
+        if CNP_valid_id(s.d, nodes.count) { return s.d; }
+      } else if s.kind == AG_TAG_STMT_SWITCH {
+        cur := itr[0].cur;
+        if !CNP_valid_id(cur, nodes.count) {
+          itr[0].phase = 4;
+        } else {
+          itr[0].cur = nodes[cur].next;
+          if CNP_valid_id(nodes[cur].b, nodes.count) { return nodes[cur].b; }
+        }
+      } else {
+        itr[0].phase = 4;
+      }
+    }
+  }
+  return 0;
+}
+
+CNP_put_str :: (buf: []u8, pos: int, s: string) -> int #export_c #effects(reads, writes, traps) {
+  if pos < 0 || pos + s.count > buf.count { return -1; }
+  for i: 0..<s.count {
+    buf[pos + i] = s[i];
+  }
+  return pos + s.count;
+}
+
+CNP_put3 :: (buf: []u8, pos: int, a: string, b: string, c: string) -> int #export_c #effects(reads, writes, traps) {
+  return CNP_put_str(buf, CNP_put_str(buf, CNP_put_str(buf, pos, a), b), c);
+}
+
+CNP_put5 :: (buf: []u8, pos: int, a: string, b: string, c: string, d: string, e: string) -> int #export_c #effects(reads, writes, traps) {
+  return CNP_put_str(buf, CNP_put_str(buf, CNP_put3(buf, pos, a, b, c), d), e);
+}
+
+CNP_put_s64 :: (buf: []u8, pos: int, v: s64) -> int #export_c #effects(reads, writes, traps) {
+  cur := ifx v < 0 then CNP_put_str(buf, pos, "-") else pos;
+  if cur < 0 { return -1; }
+  uv: u64 = ifx v < 0 then cast,trunc(u64)(-(v + 1)) + 1 else cast(u64)v;
+  if uv == 0 { return CNP_put_str(buf, cur, "0"); }
+  tmp: [20]u8;
+  n := 0;
+  while uv > 0 {
+    tmp[n] = cast(u8)(48 + cast(int)(uv % 10));
+    uv = uv / 10;
+    n += 1;
+  }
+  if cur + n > buf.count { return -1; }
+  for i: 0..<n {
+    buf[cur + i] = tmp[n - 1 - i];
+  }
+  return cur + n;
+}
+
+CNP_format_effects :: (mask: u32, buf: []u8, pos: int) -> int #export_c #effects(reads, writes, traps) {
+  names := [9]string.["io", "foreign", "traps", "reads", "writes", "unsafe", "clock", "suspends", "allocates"];
+  bits  := [9]u32.[1, 2, 8, 16, 32, 512, 1024, 2048, 4096];
+  cur := pos;
+  any := false;
+  for i: 0..<9 {
+    if (mask & bits[i]) != 0 {
+      if any { cur = CNP_put_str(buf, cur, ", "); }
+      cur = CNP_put_str(buf, cur, names[i]);
+      any = true;
+    }
+  }
+  if !any { return CNP_put_str(buf, cur, "disallowed effect"); }
+  return cur;
+}
+
+CNP_finish_diag :: (
+  diags: []CNP_Diag,
+  st: []CNP_DiagState,
+  loc: AG_Loc,
+  code: string,
+  msg_start: int,
+  msg_end: int,
+  fix_end: int
+) #export_c #effects(reads, writes, traps) {
+  if msg_end < 0 || fix_end < 0 || st[0].count >= diags.count {
+    st[0].overflow = true;
+    return;
+  }
+  idx := st[0].count;
+  diags[idx] = CNP_Diag.{
+    loc = loc,
+    code = code,
+    msg_off = msg_start,
+    msg_len = msg_end - msg_start,
+    fix_off = msg_end,
+    fix_len = fix_end - msg_end
+  };
+  st[0].count = idx + 1;
+  st[0].byte_pos = fix_end;
+}
+
+CNP_push_diag :: (
+  diags: []CNP_Diag,
+  buf: []u8,
+  st: []CNP_DiagState,
+  loc: AG_Loc,
+  code: string,
+  msg_start: int,
+  msg_end: int,
+  fix: string
+) #export_c #effects(reads, writes, traps) {
+  f_end := CNP_put_str(buf, msg_end, fix);
+  CNP_finish_diag(diags, st, loc, code, msg_start, msg_end, f_end);
+}
+
+CNP_diag_msg :: (buf: [] const u8, d: CNP_Diag) -> string #export_c #effects(traps) {
+  return cast(string)buf[d.msg_off ..< d.msg_off + d.msg_len];
+}
+
+CNP_diag_fix :: (buf: [] const u8, d: CNP_Diag) -> string #export_c #effects(traps) {
+  return cast(string)buf[d.fix_off ..< d.fix_off + d.fix_len];
+}
+
+CNP_diag_loc :: (gens: [] const CNP_GenRegion, loc: AG_Loc) -> AG_Loc #export_c #effects(reads) {
+  for g: gens {
+    if loc.offset >= g.start && loc.offset < g.end_off { return g.loc; }
+  }
+  return loc;
+}
+
+CNP_unit_index :: (units: [] const AG_Unit, gens: [] const CNP_GenRegion, loc: AG_Loc) -> int #export_c #effects(reads) {
+  dl := CNP_diag_loc(gens, loc);
+  for u, i: units {
+    if dl.offset >= u.begin && dl.offset < u.end_offset { return i; }
+  }
+  return -1;
+}
+
+CNP_source_line :: (
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  loc: AG_Loc
+) -> int #export_c #effects(reads, traps) {
+  dl := CNP_diag_loc(gens, loc);
+  idx := CNP_unit_index(units, gens, loc);
+  if idx < 0 && units.count > 0 {
+    last := units.count - 1;
+    if dl.offset == units[last].end_offset && dl.offset >= units[last].begin {
+      idx = last;
+    }
+  }
+  if CNP_valid_idx(idx, first_lines.count) {
+    return dl.line - (first_lines[idx] - 1);
+  }
+  return dl.line;
+}
+
+CNP_type_writable_rec :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int, vis: []bool) -> bool #effects(reads, writes, traps) {
+  if !CNP_valid_id(tid, types.count) || vis[tid] { return false; }
+  vis[tid] = true;
+  t := types[tid];
+  if t.kind == AG_KIND_VIEW { return t.length == 0; }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL {
+    return CNP_type_writable_rec(types, nodes, t.elem, vis);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return CNP_type_writable_rec(types, nodes, t.elem, vis) || CNP_type_writable_rec(types, nodes, t.sum_error, vis);
+  }
+  if (t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_UNION) && CNP_valid_id(t.decl, nodes.count) {
+    cur := nodes[t.decl].head;
+    while CNP_valid_id(cur, nodes.count) {
+      if CNP_type_writable_rec(types, nodes, nodes[cur].type, vis) { return true; }
+      cur = nodes[cur].next;
+    }
+  }
+  return false;
+}
+
+CNP_type_has_writable_view :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int, vis: []bool) -> bool #export_c #effects(reads, writes, traps) {
+  if vis.count < types.count { return false; }
+  for i: 1..<types.count { vis[i] = false; }
+  return CNP_type_writable_rec(types, nodes, tid, vis);
+}
+
+CNP_extract_mutex_guard_level :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int) -> CNP_GuardLevel #export_c #effects(reads, traps) {
+  if !CNP_valid_id(tid, types.count) { return CNP_GuardLevel.{}; }
+  t := types[tid];
+  if t.kind != AG_KIND_STRUCT || !CNP_valid_id(t.decl, nodes.count) { return CNP_GuardLevel.{}; }
+  sd := nodes[t.decl];
+  if !AG_has_flag(sd.flags, AG_F_LINEAR_DECL) { return CNP_GuardLevel.{}; }
+  base := ifx CNP_valid_id(sd.origin, nodes.count) then nodes[sd.origin].name else sd.name;
+  if base != "MutexGuard" { return CNP_GuardLevel.{}; }
+  cur := sd.head;
+  while CNP_valid_id(cur, nodes.count) {
+    fn := nodes[cur];
+    if fn.name == "level_tag" && CNP_valid_id(fn.type, types.count) && types[fn.type].kind == AG_KIND_ARRAY {
+      return CNP_GuardLevel.{is_guard = true, level = cast(s64)types[fn.type].length};
+    }
+    cur = fn.next;
+  }
+  return CNP_GuardLevel.{};
+}
+
+CNP_type_guard_rec :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int, vis: []bool) -> bool #effects(reads, writes, traps) {
+  if !CNP_valid_id(tid, types.count) || vis[tid] { return false; }
+  vis[tid] = true;
+  if CNP_extract_mutex_guard_level(types, nodes, tid).is_guard { return true; }
+  t := types[tid];
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL || t.kind == AG_KIND_VIEW {
+    return CNP_type_guard_rec(types, nodes, t.elem, vis);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return CNP_type_guard_rec(types, nodes, t.elem, vis) || CNP_type_guard_rec(types, nodes, t.sum_error, vis);
+  }
+  if (t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_UNION) && CNP_valid_id(t.decl, nodes.count) {
+    cur := nodes[t.decl].head;
+    while CNP_valid_id(cur, nodes.count) {
+      if CNP_type_guard_rec(types, nodes, nodes[cur].type, vis) { return true; }
+      cur = nodes[cur].next;
+    }
+  }
+  return false;
+}
+
+CNP_type_contains_mutex_guard :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int, vis: []bool) -> bool #export_c #effects(reads, writes, traps) {
+  if vis.count < types.count { return false; }
+  for i: 1..<types.count { vis[i] = false; }
+  return CNP_type_guard_rec(types, nodes, tid, vis);
+}
+
+CNP_expr_root_local_ident :: (nodes: [] const AG_Node, eid: int) -> string #export_c #effects(reads, traps) {
+  cur := eid;
+  while CNP_valid_id(cur, nodes.count) &&
+        (nodes[cur].kind == AG_TAG_EXPR_SLICE || nodes[cur].kind == AG_TAG_EXPR_INDEX || nodes[cur].kind == AG_TAG_EXPR_FIELD) {
+    cur = nodes[cur].a;
+  }
+  if CNP_valid_id(cur, nodes.count) && nodes[cur].kind == AG_TAG_EXPR_IDENT && nodes[cur].constant == 0 {
+    return nodes[cur].name;
+  }
+  return "";
+}
+
+CNP_is_mutex_module_proc :: (
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  gens: [] const CNP_GenRegion,
+  pid: int
+) -> bool #export_c #effects(reads, traps) {
+  if !CNP_valid_id(pid, nodes.count) { return false; }
+  p := nodes[pid];
+  orig := ifx CNP_valid_id(p.origin, nodes.count) then p.origin else pid;
+  uidx := CNP_unit_index(units, gens, nodes[orig].loc);
+  return uidx >= 0 && units[uidx].module_name == "coax.sync.mutex";
+}
+
+CNP_is_blocking_lock_primitive :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  gens: [] const CNP_GenRegion,
+  pid: int
+) -> CNP_GuardLevel #export_c #effects(reads, traps) {
+  if !CNP_is_mutex_module_proc(nodes, units, gens, pid) || nodes[pid].name != "lock" {
+    return CNP_GuardLevel.{};
+  }
+  return CNP_extract_mutex_guard_level(types, nodes, nodes[pid].type);
+}
+
+CNP_is_unlock_primitive :: (
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  gens: [] const CNP_GenRegion,
+  pid: int
+) -> bool #export_c #effects(reads, traps) {
+  return CNP_is_mutex_module_proc(nodes, units, gens, pid) && nodes[pid].name == "unlock";
+}
+
+CNP_DirectAcc :: struct {
+  bits: u32;
+  callee_count: int;
+  overflow: bool;
+}
+
+CNP_is_borrowed_view_or_str :: (types: [] const AG_Type, nodes: [] const AG_Node, eid: int) -> bool #export_c #effects(reads, traps) {
+  if !CNP_valid_id(eid, nodes.count) { return false; }
+  t := nodes[eid].type;
+  return CNP_valid_id(t, types.count) && (types[t].kind == AG_KIND_VIEW || types[t].kind == AG_KIND_STRING);
+}
+
+CNP_direct_expr :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  eid: int,
+  place: bool,
+  wrapping: bool,
+  callees: []CNP_Callee,
+  acc: []CNP_DirectAcc
+) #effects(reads, writes, traps) {
+  if !CNP_valid_id(eid, nodes.count) { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_CT { return; }
+  if (e.own_effects & 2) != 0 || (!wrapping && (e.own_effects & 4) != 0) {
+    acc[0].bits |= CNP_EC_TRAPS;
+  }
+  if e.kind == AG_TAG_EXPR_CALL {
+    if AG_has_flag(e.flags, AG_F_BUILTIN_PRINT) { acc[0].bits |= CNP_EC_IO; }
+    if e.byte_intrinsic == CNP_BI_SECURE_ZERO { acc[0].bits |= CNP_EC_WRITES; }
+    if e.byte_intrinsic == CNP_BI_BYTES_OVERLAP { acc[0].bits |= CNP_EC_UNSAFE; }
+    if e.proc >= 1 {
+      if acc[0].callee_count < callees.count {
+        callees[acc[0].callee_count] = CNP_Callee.{proc_id = e.proc, loc = e.loc};
+        acc[0].callee_count += 1;
+      } else {
+        acc[0].overflow = true;
+      }
+    }
+  }
+  if e.kind == AG_TAG_EXPR_INDEX && !place && CNP_is_borrowed_view_or_str(types, nodes, e.a) {
+    acc[0].bits |= CNP_EC_READS;
+  }
+  itr: [1]CNP_Iter;
+  while true {
+    ch := CNP_step_expr(nodes, e, itr[..]);
+    if ch == 0 { break; }
+    ch_place := place && itr[0].phase == 1 && (e.kind == AG_TAG_EXPR_INDEX || e.kind == AG_TAG_EXPR_FIELD);
+    CNP_direct_expr(types, nodes, ch, ch_place, wrapping, callees, acc);
+  }
+}
+
+CNP_direct_stmt :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  sid: int,
+  wrapping: bool,
+  callees: []CNP_Callee,
+  acc: []CNP_DirectAcc
+) #export_c #effects(reads, writes, traps) {
+  if !CNP_valid_id(sid, nodes.count) { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_ASSERT || (s.own_effects & 2) != 0 || (!wrapping && (s.own_effects & 4) != 0) {
+    acc[0].bits |= CNP_EC_TRAPS;
+  }
+  if (s.kind == AG_TAG_STMT_VAR && AG_has_flag(s.flags, AG_F_FLAG)) || s.kind == AG_TAG_STMT_LEASE {
+    acc[0].bits |= CNP_EC_UNSAFE;
+  }
+  if s.kind == AG_TAG_STMT_TRANSACTION { acc[0].bits |= (CNP_EC_READS | CNP_EC_TRAPS); }
+  if s.kind == AG_TAG_STMT_EACH && CNP_is_borrowed_view_or_str(types, nodes, s.a) {
+    acc[0].bits |= CNP_EC_READS;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    cur := s.c;
+    while CNP_valid_id(cur, nodes.count) && (nodes[cur].kind == AG_TAG_EXPR_FIELD || nodes[cur].kind == AG_TAG_EXPR_INDEX) {
+      if nodes[cur].kind == AG_TAG_EXPR_INDEX && CNP_valid_id(nodes[cur].a, nodes.count) {
+        lt := nodes[nodes[cur].a].type;
+        if CNP_valid_id(lt, types.count) && types[lt].kind == AG_KIND_VIEW {
+          acc[0].bits |= CNP_EC_WRITES;
+          break;
+        }
+      }
+      cur = nodes[cur].a;
+    }
+  }
+  eit: [1]CNP_Iter;
+  while true {
+    eid := CNP_step_stmt_expr(nodes, s, eit[..]);
+    if eid == 0 { break; }
+    CNP_direct_expr(types, nodes, eid, eit[0].phase == 1 && s.op == CNP_TOK_EQUAL, wrapping, callees, acc);
+  }
+  sit: [1]CNP_Iter;
+  while true {
+    ch := CNP_step_stmt_sub(nodes, s, sit[..]);
+    if ch == 0 { break; }
+    CNP_direct_stmt(types, nodes, ch, wrapping, callees, acc);
+  }
+}
+
+CNP_build_lock_summary :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  gens: [] const CNP_GenRegion,
+  proc_ids: [] const int,
+  wrapping: bool,
+  node_to_idx: []int,
+  edges: []EF_Edge,
+  callees: []CNP_Callee,
+  out: []CNP_ProcSummary
+) -> int #export_c #effects(reads, writes, traps) {
+  n := proc_ids.count;
+  if out.count < n || node_to_idx.count < nodes.count { return -1; }
+  for i: 1..<nodes.count { node_to_idx[i] = -1; }
+  for i: 0..<n {
+    pid := proc_ids[i];
+    if !CNP_valid_id(pid, nodes.count) { return -1; }
+    node_to_idx[pid] = i;
+  }
+  edge_n := 0;
+  for i: 0..<n {
+    pid := proc_ids[i];
+    p := nodes[pid];
+    own: u32 = 0;
+    if AG_has_flag(p.flags, AG_F_FLAG2) {
+      if AG_has_flag(p.flags, AG_F_EFFECT_PRESENT) {
+        en := p.effect_head;
+        while CNP_valid_id(en, nodes.count) {
+          eb := EC_name(nodes[en].name);
+          if eb >= 1 { own |= cast(u32)eb; }
+          en = nodes[en].next;
+        }
+      } else {
+        own |= CNP_EC_FOREIGN;
+      }
+      if !AG_has_flag(p.flags, AG_F_BPF_HELPER) { own |= CNP_EC_FOREIGN; }
+    } else if p.b >= 1 {
+      acc: [1]CNP_DirectAcc;
+      CNP_direct_stmt(types, nodes, p.b, wrapping, callees, acc[..]);
+      if acc[0].overflow { return -1; }
+      for k: 0..<acc[0].callee_count {
+        cid := callees[k].proc_id;
+        if CNP_valid_id(cid, nodes.count) && node_to_idx[cid] >= 0 {
+          if edge_n >= edges.count { return -1; }
+          edges[edge_n] = EF_Edge.{from = i, to = node_to_idx[cid]};
+          edge_n += 1;
+        }
+      }
+      own = acc[0].bits;
+    }
+    gl := CNP_is_blocking_lock_primitive(types, nodes, units, gens, pid);
+    tname := "Mutex";
+    if gl.is_guard && CNP_valid_id(p.head, nodes.count) {
+      pt := nodes[p.head].type;
+      if CNP_valid_id(pt, types.count) { tname = types[pt].name; }
+    }
+    out[i] = CNP_ProcSummary.{
+      proc_id = pid,
+      effects = own,
+      has_io_susp = (own & (CNP_EC_IO | CNP_EC_SUSPENDS)) != 0,
+      io_susp_next = -1,
+      has_min_level = gl.is_guard,
+      min_level = gl.level,
+      min_next = -1,
+      is_lock_prim = gl.is_guard,
+      lock_type_name = tname
+    };
+  }
+
+  changed := true;
+  while changed {
+    changed = false;
+    for k: 0..<edge_n {
+      u := edges[k].from;
+      q := edges[k].to;
+      qe := out[q].effects;
+      if (out[u].effects | qe) != out[u].effects {
+        out[u].effects |= qe;
+        changed = true;
+      }
+      if !out[u].has_io_susp && out[q].has_io_susp {
+        out[u].has_io_susp = true;
+        out[u].io_susp_next = q;
+      }
+      qpid := out[q].proc_id;
+      if CNP_is_mutex_module_proc(nodes, units, gens, qpid) && nodes[qpid].name == "try_lock" {
+        continue;
+      }
+      if out[q].has_min_level && (!out[u].has_min_level || out[q].min_level < out[u].min_level) {
+        out[u].has_min_level = true;
+        out[u].min_level = out[q].min_level;
+        out[u].min_next = q;
+        changed = true;
+      }
+    }
+  }
+  return edge_n;
+}
+
+CNP_str_in_list :: (items: [] const string, n: int, s: string) -> bool #export_c #effects(reads, traps) {
+  for i: 0..<n {
+    if items[i] == s { return true; }
+  }
+  return false;
+}
+
+CNP_add_local :: (items: []string, count: []int, s: string) #export_c #effects(reads, writes, traps) {
+  if s.count == 0 || CNP_str_in_list(items, count[0], s) { return; }
+  if count[0] < items.count {
+    items[count[0]] = s;
+    count[0] += 1;
+  }
+}
+
+CNP_collect_pf_locals :: (nodes: [] const AG_Node, sid: int, items: []string, count: []int) #export_c #effects(reads, writes, traps) {
+  if !CNP_valid_id(sid, nodes.count) { return; }
+  st := nodes[sid];
+  if st.kind == AG_TAG_STMT_VAR || st.kind == AG_TAG_STMT_RANGE || st.kind == AG_TAG_STMT_EACH || st.kind == AG_TAG_STMT_LEASE {
+    CNP_add_local(items, count, st.name);
+    CNP_add_local(items, count, st.name2);
+  }
+  if st.kind == AG_TAG_STMT_SWITCH {
+    arm := st.head;
+    while CNP_valid_id(arm, nodes.count) {
+      b := nodes[arm].a;
+      if CNP_valid_id(b, nodes.count) { CNP_add_local(items, count, nodes[b].name); }
+      arm = nodes[arm].next;
+    }
+  }
+  sit: [1]CNP_Iter;
+  while true {
+    ch := CNP_step_stmt_sub(nodes, st, sit[..]);
+    if ch == 0 { break; }
+    CNP_collect_pf_locals(nodes, ch, items, count);
+  }
+}
+
+CNP_cap_reported :: (rkinds: []bool, rnames: []string, rcount: []int, is_assign: bool, nm: string) -> bool #export_c #effects(reads, writes, traps) {
+  for i: 0..<rcount[0] {
+    if rkinds[i] == is_assign && rnames[i] == nm { return true; }
+  }
+  if rcount[0] < rkinds.count && rcount[0] < rnames.count {
+    rkinds[rcount[0]] = is_assign;
+    rnames[rcount[0]] = nm;
+    rcount[0] += 1;
+  }
+  return false;
+}
+
+CNP_PfCheckCtx :: struct {
+  pname: string;
+  out_root: string;
+  chunk_param: string;
+}
+
+CNP_check_pf_expr :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  eid: int,
+  inner_locals: [] const string,
+  n_locals: int,
+  type_vis: []bool,
+  rkinds: []bool,
+  rnames: []string,
+  rcount: []int,
+  ctx: CNP_PfCheckCtx,
+  diags: []CNP_Diag,
+  dbuf: []u8,
+  dst: []CNP_DiagState
+) #effects(reads, writes, traps) {
+  if !CNP_valid_id(eid, nodes.count) { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_IDENT && e.constant == 0 && !CNP_str_in_list(inner_locals, n_locals, e.name) {
+    nm := e.name;
+    if ctx.out_root.count > 0 && nm == ctx.out_root {
+      if !CNP_cap_reported(rkinds, rnames, rcount, false, nm) {
+        m0 := dst[0].byte_pos;
+        m1 := CNP_put5(dbuf, m0, "parallel_for worker accesses partitioned output '", nm,
+          "' directly; read and write through disjoint chunk parameter '", ctx.chunk_param, "'");
+        CNP_push_diag(diags, dbuf, dst, e.loc, "E0955", m0, m1, "");
+      }
+    } else if CNP_type_has_writable_view(types, nodes, e.type, type_vis) && !CNP_cap_reported(rkinds, rnames, rcount, false, nm) {
+      tname := ifx CNP_valid_id(e.type, types.count) then types[e.type].name else "[]T";
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put5(dbuf, m0, "parallel_for worker captures writable shared state '", nm, "' (", tname, ")");
+      CNP_push_diag(diags, dbuf, dst, e.loc, "E0955", m0, m1, "pass shared inputs as read-only '[] const T' views or owned Copy values");
+    }
+  }
+  itr: [1]CNP_Iter;
+  while true {
+    ch := CNP_step_expr(nodes, e, itr[..]);
+    if ch == 0 { break; }
+    CNP_check_pf_expr(types, nodes, ch, inner_locals, n_locals, type_vis, rkinds, rnames, rcount, ctx, diags, dbuf, dst);
+  }
+}
+
+CNP_check_pf_stmt :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  sid: int,
+  inner_locals: [] const string,
+  n_locals: int,
+  type_vis: []bool,
+  rkinds: []bool,
+  rnames: []string,
+  rcount: []int,
+  ctx: CNP_PfCheckCtx,
+  diags: []CNP_Diag,
+  dbuf: []u8,
+  dst: []CNP_DiagState
+) #effects(reads, writes, traps) {
+  if !CNP_valid_id(sid, nodes.count) { return; }
+  st := nodes[sid];
+  if st.kind == AG_TAG_STMT_RETURN {
+    m0 := dst[0].byte_pos;
+    m1 := CNP_put3(dbuf, m0, "parallel_for worker cannot 'return' from enclosing procedure '", ctx.pname, "'");
+    CNP_push_diag(diags, dbuf, dst, st.loc, "E0955", m0, m1, "");
+  }
+  if st.kind == AG_TAG_STMT_ASSIGN {
+    root := CNP_expr_root_local_ident(nodes, st.c);
+    if root.count > 0 && !CNP_str_in_list(inner_locals, n_locals, root) && !CNP_cap_reported(rkinds, rnames, rcount, true, root) {
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put3(dbuf, m0, "parallel_for worker mutates outer variable '", root, "'");
+      f1 := CNP_put3(dbuf, m1, "write only to local worker variables or elements of disjoint chunk parameter '", ctx.chunk_param, "'");
+      CNP_finish_diag(diags, dst, st.loc, "E0955", m0, m1, f1);
+    }
+  }
+  eit: [1]CNP_Iter;
+  while true {
+    eid := CNP_step_stmt_expr(nodes, st, eit[..]);
+    if eid == 0 { break; }
+    CNP_check_pf_expr(types, nodes, eid, inner_locals, n_locals, type_vis, rkinds, rnames, rcount, ctx, diags, dbuf, dst);
+  }
+  sit: [1]CNP_Iter;
+  while true {
+    ch := CNP_step_stmt_sub(nodes, st, sit[..]);
+    if ch == 0 { break; }
+    CNP_check_pf_stmt(types, nodes, ch, inner_locals, n_locals, type_vis, rkinds, rnames, rcount, ctx, diags, dbuf, dst);
+  }
+}
+
+CNP_walk_pf_proc :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  sid: int,
+  pname: string,
+  is_device_or_bpf: bool,
+  wrapping: bool,
+  node_to_idx: [] const int,
+  summaries: [] const CNP_ProcSummary,
+  callees: []CNP_Callee,
+  locals_buf: []string,
+  type_vis: []bool,
+  rkinds: []bool,
+  rnames: []string,
+  diags: []CNP_Diag,
+  dbuf: []u8,
+  dst: []CNP_DiagState
+) #effects(reads, writes, traps) {
+  if !CNP_valid_id(sid, nodes.count) { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    if is_device_or_bpf {
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put_str(dbuf, m0, "parallel_for is a host CPU disjoint-slice primitive and is not supported on device or eBPF targets");
+      CNP_push_diag(diags, dbuf, dst, s.loc, "E0955", m0, m1, "");
+      return;
+    }
+    worker_allowed: u32 = CNP_PF_ALLOWED;
+    if AG_has_flag(s.flags, AG_F_EFFECT_PRESENT) {
+      worker_allowed = 0;
+      if !AG_has_flag(s.flags, AG_F_PURE_DECL) {
+        en := s.effect_head;
+        while CNP_valid_id(en, nodes.count) {
+          eb := EC_name(nodes[en].name);
+          if eb < 0 {
+            m0 := dst[0].byte_pos;
+            m1 := CNP_put3(dbuf, m0, "unknown effect capability '", nodes[en].name, "'");
+            CNP_push_diag(diags, dbuf, dst, nodes[en].loc, "E0940", m0, m1, "");
+          } else {
+            worker_allowed |= cast(u32)eb;
+          }
+          en = nodes[en].next;
+        }
+      }
+      illegal_decl := worker_allowed & CNP_PF_DISALLOW;
+      if illegal_decl != 0 {
+        eloc := ifx s.effect_loc.line != 0 then s.effect_loc else s.loc;
+        m0 := dst[0].byte_pos;
+        m1 := CNP_format_effects(illegal_decl, dbuf, CNP_put_str(dbuf, m0, "parallel_for worker declares disallowed effect(s) "));
+        m1 = CNP_put_str(dbuf, m1, " (must stay within #effects(computes, reads, writes, traps))");
+        CNP_push_diag(diags, dbuf, dst, eloc, "E0955", m0, m1, "");
+      }
+    }
+    acc: [1]CNP_DirectAcc;
+    CNP_direct_stmt(types, nodes, s.c, wrapping, callees, acc[..]);
+    eff_cap := worker_allowed & CNP_PF_ALLOWED;
+    allow_inv := eff_cap ^ 0xFFFFFFFF;
+    bad_direct := acc[0].bits & allow_inv;
+    if bad_direct != 0 {
+      m0 := dst[0].byte_pos;
+      m1 := CNP_format_effects(bad_direct, dbuf, CNP_put3(dbuf, m0, "parallel_for worker in '", pname, "' performs disallowed effect(s): "));
+      CNP_push_diag(diags, dbuf, dst, s.loc, "E0955", m0, m1, "");
+    }
+    for k: 0..<acc[0].callee_count {
+      cid := callees[k].proc_id;
+      qidx := ifx CNP_valid_id(cid, node_to_idx.count) then node_to_idx[cid] else -1;
+      qeff := ifx qidx >= 0 then summaries[qidx].effects else cast(u32)0;
+      bad_q := qeff & allow_inv;
+      if bad_q != 0 {
+        qname := ifx CNP_valid_id(cid, nodes.count) then nodes[cid].name else "";
+        m0 := dst[0].byte_pos;
+        m1 := CNP_format_effects(bad_q, dbuf, CNP_put5(dbuf, m0, "parallel_for worker in '", pname, "' calls '", qname, "' reaching disallowed effect(s): "));
+        CNP_push_diag(diags, dbuf, dst, callees[k].loc, "E0955", m0, m1,
+          "parallel_for workers may only compute, read, write disjoint chunk views, and trap");
+      }
+    }
+    n_loc := [1]int.[0];
+    vs := s.head;
+    chunk_p := "tile_out";
+    v_idx := 0;
+    while CNP_valid_id(vs, nodes.count) {
+      CNP_add_local(locals_buf, n_loc[..], nodes[vs].name);
+      if v_idx == 1 && nodes[vs].name.count > 0 { chunk_p = nodes[vs].name; }
+      v_idx += 1;
+      vs = nodes[vs].next;
+    }
+    CNP_collect_pf_locals(nodes, s.c, locals_buf, n_loc[..]);
+    rcount := [1]int.[0];
+    ctx := CNP_PfCheckCtx.{pname = pname, out_root = CNP_expr_root_local_ident(nodes, s.d), chunk_param = chunk_p};
+    CNP_check_pf_stmt(types, nodes, s.c, locals_buf, n_loc[0], type_vis, rkinds, rnames, rcount[..], ctx, diags, dbuf, dst);
+  }
+  sit: [1]CNP_Iter;
+  while true {
+    ch := CNP_step_stmt_sub(nodes, s, sit[..]);
+    if ch == 0 { break; }
+    CNP_walk_pf_proc(types, nodes, ch, pname, is_device_or_bpf, wrapping, node_to_idx, summaries, callees, locals_buf, type_vis, rkinds, rnames, diags, dbuf, dst);
+  }
+}
+
+CNP_Guard :: struct {
+  name: string;
+  level: s64;
+  begin_line: int;
+  scope_depth: int;
+  defer_scope_depth: int = -1;
+}
+
+CNP_GuardSet :: struct {
+  items: [16]CNP_Guard;
+  count: int;
+}
+
+CNP_LockCtx :: struct {
+  proc_id: int;
+  proc_idx: int;
+  pname: string;
+  is_mutex_mod: bool;
+  emit_diags: bool;
+  interval_count: int;
+  ok: bool = true;
+}
+
+CNP_highest_held :: (st: CNP_GuardSet) -> CNP_Guard #export_c #effects(traps) {
+  best := st.items[0];
+  for i: 1..<st.count {
+    if st.items[i].level > best.level { best = st.items[i]; }
+  }
+  return best;
+}
+
+CNP_push_guard :: (st: []CNP_GuardSet, g: CNP_Guard) #export_c #effects(reads, writes, traps) {
+  if st[0].count < 16 {
+    st[0].items[st[0].count] = g;
+    st[0].count += 1;
+  }
+}
+
+CNP_merge_guards :: (dst: []CNP_GuardSet, src: CNP_GuardSet) #export_c #effects(reads, writes, traps) {
+  for i: 0..<src.count {
+    found := false;
+    for j: 0..<dst[0].count {
+      if dst[0].items[j].name == src.items[i].name {
+        found = true;
+        break;
+      }
+    }
+    if !found { CNP_push_guard(dst, src.items[i]); }
+  }
+}
+
+CNP_record_interval :: (
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  g: CNP_Guard,
+  end_loc: AG_Loc,
+  intervals: []CNP_Interval,
+  ctx: []CNP_LockCtx
+) #export_c #effects(reads, writes, traps) {
+  eln := CNP_source_line(units, first_lines, gens, end_loc);
+  if eln < g.begin_line { eln = g.begin_line; } // mutant: equivalent (at eln == g.begin_line assigning g.begin_line leaves eln unchanged)
+  if ctx[0].interval_count < intervals.count {
+    intervals[ctx[0].interval_count] = CNP_Interval.{
+      proc_idx = ctx[0].proc_idx,
+      guard = g.name,
+      level = g.level,
+      begin_line = g.begin_line,
+      end_line = eln
+    };
+    ctx[0].interval_count += 1;
+  }
+}
+
+CNP_put_io_witness :: (
+  nodes: [] const AG_Node,
+  summaries: [] const CNP_ProcSummary,
+  qidx: int,
+  fallback_name: string,
+  buf: []u8,
+  pos: int
+) -> int #export_c #effects(reads, writes, traps) {
+  if !CNP_valid_idx(qidx, summaries.count) || !summaries[qidx].has_io_susp {
+    return CNP_put_str(buf, pos, fallback_name);
+  }
+  cur := qidx;
+  steps := 0;
+  p := pos;
+  while CNP_valid_idx(cur, summaries.count) && steps < summaries.count {
+    p = CNP_put_str(buf, p, nodes[summaries[cur].proc_id].name);
+    nxt := summaries[cur].io_susp_next;
+    if nxt < 0 { break; }
+    p = CNP_put_str(buf, p, " -> ");
+    cur = nxt;
+    steps += 1;
+  }
+  return p;
+}
+
+CNP_put_min_witness :: (
+  nodes: [] const AG_Node,
+  summaries: [] const CNP_ProcSummary,
+  qidx: int,
+  buf: []u8,
+  pos: int
+) -> int #export_c #effects(reads, writes, traps) {
+  cur := qidx;
+  steps := 0;
+  p := pos;
+  while CNP_valid_idx(cur, summaries.count) && steps < summaries.count {
+    if !summaries[cur].is_lock_prim {
+      p = CNP_put3(buf, p, " -> ", nodes[summaries[cur].proc_id].name, "");
+    }
+    nxt := summaries[cur].min_next;
+    if nxt < 0 {
+      p = CNP_put3(buf, p, " -> lock(", summaries[cur].lock_type_name, ")");
+      break;
+    }
+    cur = nxt;
+    steps += 1;
+  }
+  return p;
+}
+
+CNP_walk_lock_expr :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  eid: int,
+  st: []CNP_GuardSet,
+  depth: int,
+  in_defer: bool,
+  node_to_idx: [] const int,
+  summaries: [] const CNP_ProcSummary,
+  intervals: []CNP_Interval,
+  ctx: []CNP_LockCtx,
+  diags: []CNP_Diag,
+  dbuf: []u8,
+  dst: []CNP_DiagState
+) #effects(reads, writes, traps) {
+  if !CNP_valid_id(eid, nodes.count) { return; }
+  e := nodes[eid];
+  itr: [1]CNP_Iter;
+  while true {
+    ch := CNP_step_expr(nodes, e, itr[..]);
+    if ch == 0 { break; }
+    CNP_walk_lock_expr(types, nodes, units, first_lines, gens, ch, st, depth, in_defer, node_to_idx, summaries, intervals, ctx, diags, dbuf, dst);
+  }
+  if e.kind != AG_TAG_EXPR_CALL { return; }
+
+  if !in_defer {
+    is_print := AG_has_flag(e.flags, AG_F_BUILTIN_PRINT);
+    qidx := ifx !is_print && CNP_valid_id(e.proc, node_to_idx.count) then node_to_idx[e.proc] else -1;
+    qeff := ifx qidx >= 0 then summaries[qidx].effects else cast(u32)0;
+    if EF_guard_boundary_admit(st[0].count, is_print || (qeff & (CNP_EC_IO | CNP_EC_SUSPENDS)) != 0, false, false) == EF_E957 {
+      hg := CNP_highest_held(st[0]);
+      if ctx[0].emit_diags {
+        m0 := dst[0].byte_pos;
+        m1 := CNP_put_s64(dbuf, CNP_put3(dbuf, m0, "MutexGuard '", hg.name, "' (level "), hg.level);
+        if is_print {
+          m1 = CNP_put3(dbuf, m1, ") held across blocking 'io' ('print') in '", ctx[0].pname, "'");
+          CNP_push_diag(diags, dbuf, dst, e.loc, "E0957", m0, m1, "unlock the MutexGuard before performing I/O");
+        } else {
+          what := ifx (qeff & CNP_EC_SUSPENDS) != 0 then "'suspends'" else "blocking 'io'";
+          m1 = CNP_put5(dbuf, m1, ") held across ", what, "; call path: ", ctx[0].pname, " -> ");
+          m1 = CNP_put_io_witness(nodes, summaries, qidx, nodes[e.proc].name, dbuf, m1);
+          CNP_push_diag(diags, dbuf, dst, e.loc, "E0957", m0, m1, "release the MutexGuard before calling procedures that perform I/O or suspend");
+        }
+      }
+      ctx[0].ok = false;
+    }
+    if qidx >= 0 && summaries[qidx].has_min_level {
+      is_try := CNP_is_mutex_module_proc(nodes, units, gens, e.proc) && nodes[e.proc].name == "try_lock";
+      skip_internal := ctx[0].is_mutex_mod && ctx[0].pname == "lock_after";
+      if !is_try && !skip_internal {
+        has_h := st[0].count >= 1;
+        next_lv := summaries[qidx].min_level;
+        h_lv: s64 = ifx has_h then CNP_highest_held(st[0]).level else next_lv;
+        if EF_lock_step_admit(has_h, h_lv, next_lv) == EF_E956 {
+          if ctx[0].emit_diags {
+            hg := CNP_highest_held(st[0]);
+            kind_s := ifx next_lv == hg.level then "re-entrant self-deadlock" else "lock-order inversion";
+            m0 := dst[0].byte_pos;
+            p1 := CNP_put5(dbuf, m0, kind_s, " in '", ctx[0].pname, "': holds MutexGuard '", hg.name);
+            p2 := CNP_put_s64(dbuf, CNP_put_str(dbuf, p1, "' at level "), hg.level);
+            p3 := CNP_put_s64(dbuf, CNP_put_str(dbuf, p2, " while acquiring level "), next_lv);
+            p4 := CNP_put3(dbuf, p3, " (L_next <= L_held); witness call chain: ", ctx[0].pname, "");
+            p5 := CNP_put_min_witness(nodes, summaries, qidx, dbuf, p4);
+            CNP_push_diag(diags, dbuf, dst, e.loc, "E0956", m0, p5,
+              "acquire Mutex locks in strictly ascending $Level order (L_next > L_held)");
+          }
+          ctx[0].ok = false;
+        }
+      }
+    }
+  }
+
+  if CNP_valid_id(e.proc, nodes.count) {
+    prm := nodes[e.proc].head;
+    arg := e.head;
+    while CNP_valid_id(prm, nodes.count) && CNP_valid_id(arg, nodes.count) {
+      if nodes[prm].op != 2 && CNP_extract_mutex_guard_level(types, nodes, nodes[prm].type).is_guard {
+        arg_nm := CNP_expr_root_local_ident(nodes, arg);
+        if arg_nm.count > 0 {
+          for k: 0..<st[0].count {
+            if st[0].items[k].name == arg_nm {
+              if in_defer && CNP_is_unlock_primitive(nodes, units, gens, e.proc) {
+                st[0].items[k].defer_scope_depth = depth;
+              } else if !in_defer {
+                CNP_record_interval(units, first_lines, gens, st[0].items[k], e.loc, intervals, ctx);
+                for m: (k + 1)..<st[0].count {
+                  st[0].items[m - 1] = st[0].items[m];
+                }
+                st[0].count -= 1;
+              }
+              break;
+            }
+          }
+        }
+      }
+      prm = nodes[prm].next;
+      arg = nodes[arg].next;
+    }
+  }
+}
+
+CNP_pop_scope_guards :: (
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  st: []CNP_GuardSet,
+  inner_d: int,
+  end_loc: AG_Loc,
+  intervals: []CNP_Interval,
+  ctx: []CNP_LockCtx
+) #export_c #effects(reads, writes, traps) {
+  out_n := 0;
+  for i: 0..<st[0].count {
+    g := st[0].items[i];
+    if g.scope_depth >= inner_d || g.defer_scope_depth == inner_d {
+      CNP_record_interval(units, first_lines, gens, g, end_loc, intervals, ctx);
+    } else {
+      st[0].items[out_n] = g;
+      out_n += 1;
+    }
+  }
+  st[0].count = out_n;
+}
+
+CNP_walk_lock_stmt :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  sid: int,
+  st: []CNP_GuardSet,
+  depth: int,
+  node_to_idx: [] const int,
+  summaries: [] const CNP_ProcSummary,
+  intervals: []CNP_Interval,
+  ctx: []CNP_LockCtx,
+  diags: []CNP_Diag,
+  dbuf: []u8,
+  dst: []CNP_DiagState
+) #export_c #effects(reads, writes, traps) {
+  if !CNP_valid_id(sid, nodes.count) { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_BLOCK {
+    inner_d := depth + 1;
+    end_loc := s.loc;
+    ch := s.head;
+    while CNP_valid_id(ch, nodes.count) {
+      CNP_walk_lock_stmt(types, nodes, units, first_lines, gens, ch, st, inner_d, node_to_idx, summaries, intervals, ctx, diags, dbuf, dst);
+      end_loc = nodes[ch].loc;
+      ch = nodes[ch].next;
+    }
+    CNP_pop_scope_guards(units, first_lines, gens, st, inner_d, end_loc, intervals, ctx);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_DEFER {
+    if CNP_valid_id(s.c, nodes.count) {
+      th := nodes[s.c];
+      if th.kind == AG_TAG_STMT_EXPR {
+        CNP_walk_lock_expr(types, nodes, units, first_lines, gens, th.a, st, depth, true, node_to_idx, summaries, intervals, ctx, diags, dbuf, dst);
+      } else if th.kind == AG_TAG_STMT_BLOCK {
+        ch := th.head;
+        while CNP_valid_id(ch, nodes.count) {
+          if nodes[ch].kind == AG_TAG_STMT_EXPR {
+            CNP_walk_lock_expr(types, nodes, units, first_lines, gens, nodes[ch].a, st, depth, true, node_to_idx, summaries, intervals, ctx, diags, dbuf, dst);
+          }
+          ch = nodes[ch].next;
+        }
+      }
+    }
+    return;
+  }
+
+  eit: [1]CNP_Iter;
+  while true {
+    eid := CNP_step_stmt_expr(nodes, s, eit[..]);
+    if eid == 0 { break; }
+    CNP_walk_lock_expr(types, nodes, units, first_lines, gens, eid, st, depth, false, node_to_idx, summaries, intervals, ctx, diags, dbuf, dst);
+  }
+
+  if s.kind == AG_TAG_STMT_VAR {
+    gl := CNP_extract_mutex_guard_level(types, nodes, s.type);
+    if gl.is_guard {
+      ln := CNP_source_line(units, first_lines, gens, s.loc);
+      CNP_push_guard(st, CNP_Guard.{name = s.name, level = gl.level, begin_line = ln, scope_depth = depth, defer_scope_depth = -1});
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_WHILE {
+    if EF_guard_boundary_admit(st[0].count, false, s.decreases_head < 1, false) == EF_E957 {
+      hg := CNP_highest_held(st[0]);
+      if ctx[0].emit_diags {
+        m0 := dst[0].byte_pos;
+        m1 := CNP_put_s64(dbuf, CNP_put3(dbuf, m0, "MutexGuard '", hg.name, "' (level "), hg.level);
+        m1 = CNP_put3(dbuf, m1, ") held across unbounded 'while' loop without #decreases in '", ctx[0].pname, "'");
+        CNP_push_diag(diags, dbuf, dst, s.loc, "E0957", m0, m1,
+          "unlock the MutexGuard before the loop or prove bounded termination with #decreases(...)");
+      }
+      ctx[0].ok = false;
+    }
+    inner_st := [1]CNP_GuardSet.[st[0]];
+    CNP_walk_lock_stmt(types, nodes, units, first_lines, gens, s.c, inner_st[..], depth, node_to_idx, summaries, intervals, ctx, diags, dbuf, dst);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_RETURN {
+    if !ctx[0].is_mutex_mod {
+      for i: 0..<st[0].count {
+        g := st[0].items[i];
+        if EF_guard_boundary_admit(st[0].count, false, false, g.defer_scope_depth < 0) == EF_E957 {
+          if ctx[0].emit_diags {
+            m0 := dst[0].byte_pos;
+            m1 := CNP_put_s64(dbuf, CNP_put3(dbuf, m0, "MutexGuard '", g.name, "' (level "), g.level);
+            m1 = CNP_put3(dbuf, m1, ") held across return boundary in '", ctx[0].pname, "'");
+            f1 := CNP_put3(dbuf, m1, "unlock the MutexGuard or register 'defer unlock(m, ", g.name, ")' before returning");
+            CNP_finish_diag(diags, dst, s.loc, "E0957", m0, m1, f1);
+          }
+          ctx[0].ok = false;
+          break;
+        }
+      }
+    }
+    st[0].count = 0;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_IF {
+    then_st := [1]CNP_GuardSet.[st[0]];
+    else_st := [1]CNP_GuardSet.[st[0]];
+    CNP_walk_lock_stmt(types, nodes, units, first_lines, gens, s.c, then_st[..], depth, node_to_idx, summaries, intervals, ctx, diags, dbuf, dst);
+    if s.d >= 1 {
+      CNP_walk_lock_stmt(types, nodes, units, first_lines, gens, s.d, else_st[..], depth, node_to_idx, summaries, intervals, ctx, diags, dbuf, dst);
+    }
+    CNP_merge_guards(then_st[..], else_st[0]);
+    st[0] = then_st[0];
+    return;
+  }
+  if s.kind == AG_TAG_STMT_SWITCH {
+    merged: [1]CNP_GuardSet;
+    arm := s.head;
+    has_arm := false;
+    arm_d := depth + 1;
+    while CNP_valid_id(arm, nodes.count) {
+      has_arm = true;
+      arm_st := [1]CNP_GuardSet.[st[0]];
+      an := nodes[arm];
+      if CNP_valid_id(an.a, nodes.count) {
+        bn := nodes[an.a];
+        bgl := CNP_extract_mutex_guard_level(types, nodes, bn.type);
+        if bgl.is_guard {
+          bln := CNP_source_line(units, first_lines, gens, bn.loc);
+          CNP_push_guard(arm_st[..], CNP_Guard.{name = bn.name, level = bgl.level, begin_line = bln, scope_depth = arm_d, defer_scope_depth = -1});
+        }
+      }
+      CNP_walk_lock_stmt(types, nodes, units, first_lines, gens, an.b, arm_st[..], arm_d, node_to_idx, summaries, intervals, ctx, diags, dbuf, dst);
+      CNP_pop_scope_guards(units, first_lines, gens, arm_st[..], arm_d, an.loc, intervals, ctx);
+      CNP_merge_guards(merged[..], arm_st[0]);
+      arm = an.next;
+    }
+    if has_arm { st[0] = merged[0]; }
+    return;
+  }
+
+  inner_st := [1]CNP_GuardSet.[st[0]];
+  sit: [1]CNP_Iter;
+  while true {
+    ch := CNP_step_stmt_sub(nodes, s, sit[..]);
+    if ch == 0 { break; }
+    CNP_walk_lock_stmt(types, nodes, units, first_lines, gens, ch, inner_st[..], depth, node_to_idx, summaries, intervals, ctx, diags, dbuf, dst);
+  }
+}
+
+CNP_AdmitResult :: struct {
+  ok: bool;
+  diag_count: int;
+  interval_count: int;
+  overflow: bool;
+}
+
+CNP_check_locks_proc :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  proc_id: int,
+  proc_idx: int,
+  emit_diags: bool,
+  node_to_idx: [] const int,
+  summaries: [] const CNP_ProcSummary,
+  type_vis: []bool,
+  intervals: []CNP_Interval,
+  iv_count: []int,
+  diags: []CNP_Diag,
+  dbuf: []u8,
+  dst: []CNP_DiagState
+) -> bool #export_c #effects(reads, writes, traps) {
+  if !CNP_valid_id(proc_id, nodes.count) { return true; }
+  p := nodes[proc_id];
+  if AG_has_flag(p.flags, AG_F_FLAG2) { return true; }
+  is_mmod := CNP_is_mutex_module_proc(nodes, units, gens, proc_id);
+  ok := true;
+  if !is_mmod && CNP_type_contains_mutex_guard(types, nodes, p.type, type_vis) {
+    if emit_diags {
+      rloc := ifx CNP_valid_id(p.a, nodes.count) then nodes[p.a].loc else p.loc;
+      m0 := dst[0].byte_pos;
+      m1 := CNP_put5(dbuf, m0, "procedure '", p.name, "' returns MutexGuard type '", types[p.type].name,
+        "' across return boundary; guards must stay lexically scoped to their critical section");
+      CNP_push_diag(diags, dbuf, dst, rloc, "E0957", m0, m1,
+        "consume the MutexGuard with unlock or 'defer unlock(m, guard)' before returning");
+    }
+    ok = false;
+  }
+  if p.b < 1 { return ok; }
+
+  held: [1]CNP_GuardSet;
+  prm := p.head;
+  while CNP_valid_id(prm, nodes.count) {
+    gl := CNP_extract_mutex_guard_level(types, nodes, nodes[prm].type);
+    if gl.is_guard {
+      ln := CNP_source_line(units, first_lines, gens, nodes[prm].loc);
+      dsd := ifx nodes[prm].op == 2 then 0 else -1;
+      CNP_push_guard(held[..], CNP_Guard.{name = nodes[prm].name, level = gl.level, begin_line = ln, scope_depth = 0, defer_scope_depth = dsd});
+    }
+    prm = nodes[prm].next;
+  }
+
+  ctx := [1]CNP_LockCtx.[CNP_LockCtx.{
+    proc_id = proc_id,
+    proc_idx = proc_idx,
+    pname = p.name,
+    is_mutex_mod = is_mmod,
+    emit_diags = emit_diags,
+    interval_count = iv_count[0],
+    ok = ok
+  }];
+  CNP_walk_lock_stmt(types, nodes, units, first_lines, gens, p.b, held[..], 0, node_to_idx, summaries, intervals, ctx[..], diags, dbuf, dst); // mutant: equivalent (params use depth 0; body at 0 vs 1 keeps every block scope >= 1 > 0)
+  iv_count[0] = ctx[0].interval_count;
+  return ctx[0].ok;
+}
+
+CNP_admit :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  proc_ids: [] const int,
+  is_device_or_bpf: bool,
+  wrapping: bool,
+  emit_diags: bool,
+  node_to_idx: []int,
+  edges: []EF_Edge,
+  callees: []CNP_Callee,
+  summaries: []CNP_ProcSummary,
+  locals_buf: []string,
+  type_vis: []bool,
+  rkinds: []bool,
+  rnames: []string,
+  intervals: []CNP_Interval,
+  diags: []CNP_Diag,
+  dbuf: []u8
+) -> CNP_AdmitResult #export_c #effects(reads, writes, traps) {
+  en := CNP_build_lock_summary(types, nodes, units, gens, proc_ids, wrapping, node_to_idx, edges, callees, summaries);
+  if en < 0 {
+    return CNP_AdmitResult.{ok = false, overflow = true};
+  }
+  dst := [1]CNP_DiagState.[CNP_DiagState.{}];
+  ivc := [1]int.[0];
+  all_ok := true;
+  for i: 0..<proc_ids.count {
+    pid := proc_ids[i];
+    if emit_diags && !AG_has_flag(nodes[pid].flags, AG_F_FLAG2) && nodes[pid].b >= 1 {
+      CNP_walk_pf_proc(types, nodes, nodes[pid].b, nodes[pid].name, is_device_or_bpf, wrapping, node_to_idx, summaries, callees, locals_buf, type_vis, rkinds, rnames, diags, dbuf, dst[..]);
+    }
+    if !CNP_check_locks_proc(types, nodes, units, first_lines, gens, pid, i, emit_diags, node_to_idx, summaries, type_vis, intervals, ivc[..], diags, dbuf, dst[..]) {
+      all_ok = false;
+    }
+  }
+  if dst[0].count > 0 || dst[0].overflow { all_ok = false; }
+  return CNP_AdmitResult.{
+    ok = all_ok,
+    diag_count = dst[0].count,
+    interval_count = ivc[0],
+    overflow = dst[0].overflow
+  };
+}
+
+// ---- #authority unit tests ----
+
+#test "CNP_step_expr, CNP_step_stmt_expr, and CNP_step_stmt_sub cover all AST child shapes" #steps 1000000 {
+  ns: [24]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  // Call with a=1, b=2, c=3, head=4->5
+  e_call := AG_Node.{kind = AG_TAG_EXPR_CALL, a = 1, b = 2, c = 3, head = 4};
+  itr: [1]CNP_Iter;
+  #assert CNP_step_expr(ns[..], e_call, itr[..]) == 1 && itr[0].phase == 1;
+  #assert CNP_step_expr(ns[..], e_call, itr[..]) == 2 && itr[0].phase == 2;
+  #assert CNP_step_expr(ns[..], e_call, itr[..]) == 3 && itr[0].phase == 3;
+  #assert CNP_step_expr(ns[..], e_call, itr[..]) == 4 && itr[0].phase == 3;
+  #assert CNP_step_expr(ns[..], e_call, itr[..]) == 5 && CNP_step_expr(ns[..], e_call, itr[..]) == 0 && itr[0].phase == 4;
+
+  // Array with empty a/b/c, head=5; Binary (non-call/array/struct) ignores head!
+  itr[0] = CNP_Iter.{};
+  e_arr := AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 5};
+  #assert CNP_step_expr(ns[..], e_arr, itr[..]) == 5 && itr[0].phase == 3 && CNP_step_expr(ns[..], e_arr, itr[..]) == 0 && itr[0].phase == 4;
+  itr[0] = CNP_Iter.{};
+  e_bin := AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 1, b = 2, head = 4};
+  #assert CNP_step_expr(ns[..], e_bin, itr[..]) == 1 && CNP_step_expr(ns[..], e_bin, itr[..]) == 2 && CNP_step_expr(ns[..], e_bin, itr[..]) == 0 && itr[0].phase == 4;
+
+  // Struct literal yields nodes[cur].a, skipping 0
+  ns[6] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 0, next = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 2};
+  itr[0] = CNP_Iter.{};
+  e_st := AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 6};
+  #assert CNP_step_expr(ns[..], e_st, itr[..]) == 2 && CNP_step_expr(ns[..], e_st, itr[..]) == 0 && itr[0].phase == 4;
+
+  // Stmt exprs: ASSIGN yields c (phase 1) then a (phase 2), ignores d; PARALLEL_FOR yields a, b, d; WHILE yields a + decreases_head; SWITCH yields a + arm.d
+  itr[0] = CNP_Iter.{};
+  s_as := AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 1, a = 2, d = 3, head = 4};
+  #assert CNP_step_stmt_expr(ns[..], s_as, itr[..]) == 1 && itr[0].phase == 1;
+  #assert CNP_step_stmt_expr(ns[..], s_as, itr[..]) == 2 && itr[0].phase == 2 && CNP_step_stmt_expr(ns[..], s_as, itr[..]) == 0 && itr[0].phase == 5;
+
+  itr[0] = CNP_Iter.{};
+  s_pf := AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 1, b = 2, c = 3, d = 5};
+  #assert CNP_step_stmt_expr(ns[..], s_pf, itr[..]) == 1 && CNP_step_stmt_expr(ns[..], s_pf, itr[..]) == 2;
+  #assert CNP_step_stmt_expr(ns[..], s_pf, itr[..]) == 5 && CNP_step_stmt_expr(ns[..], s_pf, itr[..]) == 0 && itr[0].phase == 5;
+
+  itr[0] = CNP_Iter.{};
+  s_wh := AG_Node.{kind = AG_TAG_STMT_WHILE, a = 1, d = 3, decreases_head = 4};
+  #assert CNP_step_stmt_expr(ns[..], s_wh, itr[..]) == 1 && CNP_step_stmt_expr(ns[..], s_wh, itr[..]) == 4;
+  #assert CNP_step_stmt_expr(ns[..], s_wh, itr[..]) == 5 && CNP_step_stmt_expr(ns[..], s_wh, itr[..]) == 0 && itr[0].phase == 5;
+
+  ns[8] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 0, b = 10, next = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 3, b = 11};
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_EXPR};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_EXPR};
+  ns[12] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 0, b = 0, next = 8};
+  itr[0] = CNP_Iter.{};
+  s_sw := AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 1, head = 12};
+  #assert CNP_step_stmt_expr(ns[..], s_sw, itr[..]) == 1 && CNP_step_stmt_expr(ns[..], s_sw, itr[..]) == 3 && CNP_step_stmt_expr(ns[..], s_sw, itr[..]) == 0 && itr[0].phase == 5;
+
+  // Stmt substmts: ASSIGN -> 0; BLOCK -> head list; PARALLEL_FOR -> head list + c; IF -> c + d; WHILE -> c (not d!); SWITCH -> arm.b list
+  itr[0] = CNP_Iter.{};
+  #assert CNP_step_stmt_sub(ns[..], s_as, itr[..]) == 0 && itr[0].phase == 4;
+  itr[0] = CNP_Iter.{};
+  s_bl := AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 4};
+  #assert CNP_step_stmt_sub(ns[..], s_bl, itr[..]) == 4 && CNP_step_stmt_sub(ns[..], s_bl, itr[..]) == 5 && CNP_step_stmt_sub(ns[..], s_bl, itr[..]) == 0 && itr[0].phase == 4;
+  itr[0] = CNP_Iter.{};
+  s_pf2 := AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, head = 5, c = 10, d = 11};
+  #assert CNP_step_stmt_sub(ns[..], s_pf2, itr[..]) == 5 && CNP_step_stmt_sub(ns[..], s_pf2, itr[..]) == 10 && CNP_step_stmt_sub(ns[..], s_pf2, itr[..]) == 0 && itr[0].phase == 4;
+  itr[0] = CNP_Iter.{};
+  s_if := AG_Node.{kind = AG_TAG_STMT_IF, head = 4, c = 10, d = 11};
+  #assert CNP_step_stmt_sub(ns[..], s_if, itr[..]) == 10 && CNP_step_stmt_sub(ns[..], s_if, itr[..]) == 11 && CNP_step_stmt_sub(ns[..], s_if, itr[..]) == 0 && itr[0].phase == 4;
+  itr[0] = CNP_Iter.{};
+  s_if1 := AG_Node.{kind = AG_TAG_STMT_IF, c = 10, d = 0};
+  #assert CNP_step_stmt_sub(ns[..], s_if1, itr[..]) == 10 && CNP_step_stmt_sub(ns[..], s_if1, itr[..]) == 0 && itr[0].phase == 4;
+  itr[0] = CNP_Iter.{};
+  s_wh2 := AG_Node.{kind = AG_TAG_STMT_WHILE, c = 10, d = 11, head = 4};
+  #assert CNP_step_stmt_sub(ns[..], s_wh2, itr[..]) == 10 && CNP_step_stmt_sub(ns[..], s_wh2, itr[..]) == 0 && itr[0].phase == 4;
+  itr[0] = CNP_Iter.{};
+  #assert CNP_step_stmt_sub(ns[..], s_sw, itr[..]) == 10 && CNP_step_stmt_sub(ns[..], s_sw, itr[..]) == 11 && CNP_step_stmt_sub(ns[..], s_sw, itr[..]) == 0 && itr[0].phase == 4;
+}
+
+#test "CNP buffers, locations, type classifiers, and ident/module helpers" #steps 2000000 {
+  #assert !CNP_valid_id(0, 5) && CNP_valid_id(1, 5) && CNP_valid_id(4, 5) && !CNP_valid_id(5, 5);
+  #assert !CNP_valid_idx(-1, 5) && CNP_valid_idx(0, 5) && CNP_valid_idx(4, 5) && !CNP_valid_idx(5, 5);
+
+  buf: [128]u8;
+  #assert CNP_put_str(buf[0..<4], -1, "a") == -1 && CNP_put_str(buf[0..<4], 0, "abcde") == -1;
+  #assert CNP_put_str(buf[0..<4], 0, "abcd") == 4 && cast(string)buf[0..<4] == "abcd";
+  #assert CNP_put3(buf[..], 0, "a", "b", "c") == 3 && cast(string)buf[0..<3] == "abc";
+  #assert CNP_put5(buf[..], 0, "1", "2", "3", "4", "5") == 5 && cast(string)buf[0..<5] == "12345";
+
+  p := CNP_put_s64(buf[..], 0, 0);
+  #assert p == 1 && cast(string)buf[0..<p] == "0";
+  p = CNP_put_s64(buf[0..<3], 0, -42);
+  #assert p == 3 && cast(string)buf[0..<3] == "-42";
+  #assert CNP_put_s64(buf[0..<2], 0, -42) == -1 && CNP_put_s64(buf[0..<0], 0, -1) == -1 && CNP_put_s64(buf[..], -1, 5) == -1;
+  min_i64: s64 = -9223372036854775807 - 1;
+  p = CNP_put_s64(buf[0..<20], 0, min_i64);
+  #assert p == 20 && cast(string)buf[0..<20] == "-9223372036854775808";
+  p = CNP_put_s64(buf[..], 0, 109);
+  #assert p == 3 && cast(string)buf[0..<3] == "109";
+
+  #assert cast(string)buf[0..<CNP_format_effects(0, buf[..], 0)] == "disallowed effect";
+  names := [9]string.["io", "foreign", "traps", "reads", "writes", "unsafe", "clock", "suspends", "allocates"];
+  bits  := [9]u32.[1, 2, 8, 16, 32, 512, 1024, 2048, 4096];
+  for i: 0..<9 {
+    n_eff := CNP_format_effects(bits[i], buf[..], 0);
+    #assert cast(string)buf[0..<n_eff] == names[i];
+  }
+  #assert cast(string)buf[0..<CNP_format_effects(1 | 1024, buf[..], 0)] == "io, clock";
+
+  diags: [2]CNP_Diag;
+  dst := [1]CNP_DiagState.[CNP_DiagState.{byte_pos = 2}];
+  m0 := dst[0].byte_pos;
+  m1 := CNP_put_str(buf[..], m0, "hello");
+  CNP_push_diag(diags[..], buf[0..<10], dst[..], AG_Loc.{line = 3}, "E0955", m0, m1, "fx");
+  #assert dst[0].count == 1 && !dst[0].overflow && dst[0].byte_pos == 9;
+  #assert CNP_diag_msg(buf[..], diags[0]) == "hello" && CNP_diag_fix(buf[..], diags[0]) == "fx";
+  dst0 := [1]CNP_DiagState.[CNP_DiagState.{}];
+  CNP_push_diag(diags[..], buf[0..<0], dst0[..], AG_Loc.{}, "E0955", 0, 0, "");
+  #assert dst0[0].count == 1 && !dst0[0].overflow && CNP_diag_msg(buf[..], diags[0]) == "" && CNP_diag_fix(buf[..], diags[0]) == "";
+  CNP_finish_diag(diags[..], dst0[..], AG_Loc.{}, "E0955", 0, -1, 0);
+  #assert dst0[0].overflow && dst0[0].count == 1;
+  dst0[0].overflow = false;
+  CNP_finish_diag(diags[..], dst0[..], AG_Loc.{}, "E0955", 0, 0, -1);
+  #assert dst0[0].overflow && dst0[0].count == 1;
+  dst0[0] = CNP_DiagState.{count = 2};
+  CNP_finish_diag(diags[..], dst0[..], AG_Loc.{}, "E0955", 0, 1, 1);
+  #assert dst0[0].overflow;
+
+  gens := [1]CNP_GenRegion.[CNP_GenRegion.{start = 10, end_off = 20, loc = AG_Loc.{line = 2, column = 1, offset = 5}}];
+  #assert CNP_diag_loc(gens[..], AG_Loc.{line = 9, offset = 9}).line == 9;
+  #assert CNP_diag_loc(gens[..], AG_Loc.{line = 9, offset = 10}).line == 2;
+  #assert CNP_diag_loc(gens[..], AG_Loc.{line = 9, offset = 19}).line == 2;
+  #assert CNP_diag_loc(gens[..], AG_Loc.{line = 9, offset = 20}).line == 9;
+
+  empty_u: [1]AG_Unit;
+  units := [2]AG_Unit.[
+    AG_Unit.{begin = 0, end_offset = 50, module_name = "coax.sync.mutex"},
+    AG_Unit.{begin = 0, end_offset = 0, module_name = "app"}
+  ];
+  fl := [2]int.[1, 5];
+  #assert CNP_unit_index(units[..], gens[..], AG_Loc.{offset = -1}) == -1;
+  #assert CNP_unit_index(units[..], gens[..], AG_Loc.{offset = 0}) == 0;
+  #assert CNP_unit_index(units[..], gens[..], AG_Loc.{offset = 49}) == 0;
+  #assert CNP_unit_index(units[..], gens[..], AG_Loc.{offset = 50}) == -1;
+  // idx == 0 at offset 0 MUST keep idx=0 (line 7), NOT enter idx < 0 fallback to units[1] (line 3)!
+  #assert CNP_source_line(units[..], fl[..], gens[0..<0], AG_Loc.{line = 7, offset = 0}) == 7;
+  #assert CNP_source_line(empty_u[0..<0], fl[0..<0], gens[0..<0], AG_Loc.{line = 7, offset = 0}) == 7;
+  u_eof := [1]AG_Unit.[AG_Unit.{begin = 10, end_offset = 20}];
+  u_zero := [1]AG_Unit.[AG_Unit.{begin = 10, end_offset = 10}];
+  fl_eof := [1]int.[5];
+  #assert CNP_source_line(u_eof[..], fl_eof[..], gens[0..<0], AG_Loc.{line = 12, offset = 20}) == 8;
+  #assert CNP_source_line(u_zero[..], fl_eof[..], gens[0..<0], AG_Loc.{line = 10, offset = 10}) == 6;
+  #assert CNP_source_line(u_eof[..], fl_eof[..], gens[0..<0], AG_Loc.{line = 12, offset = 21}) == 12;
+  #assert CNP_source_line(u_eof[..], fl_eof[..], gens[0..<0], AG_Loc.{line = 12, offset = 9}) == 12;
+
+  // Type classifiers with out-of-bounds decls/types on non-matching kinds & names
+  ts: [22]AG_Type;
+  ns: [26]AG_Node;
+  vis: [22]bool;
+  ts[1] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0, name = "[] s64"};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, decl = 4, name = "s64"};
+  ts[3] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 1};
+  ts[4] = AG_Type.{kind = AG_KIND_ARRAY, elem = 1, length = 2};
+  ts[5] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 1};
+  ts[6] = AG_Type.{kind = AG_KIND_RESULT, elem = 3, sum_error = 1};
+  ts[7] = AG_Type.{kind = AG_KIND_RESULT, elem = 1, sum_error = 3};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "Cyc", head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "self_f", type = 8, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "v", type = 3};
+  ts[8] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_UNION, name = "U", head = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_VARIANT, name = "a", type = 3, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_VARIANT, name = "b", type = 1};
+  ts[9] = AG_Type.{kind = AG_KIND_UNION, decl = 4};
+  ts[10] = AG_Type.{kind = AG_KIND_STRUCT, decl = 99};
+  vis[1] = true;
+  #assert CNP_type_has_writable_view(ts[..], ns[..], 1, vis[..]) && !CNP_type_has_writable_view(ts[..], ns[..], 2, vis[..]);
+  #assert !CNP_type_has_writable_view(ts[..], ns[..], 3, vis[..]) && CNP_type_has_writable_view(ts[..], ns[..], 4, vis[..]);
+  #assert CNP_type_has_writable_view(ts[..], ns[..], 5, vis[..]) && CNP_type_has_writable_view(ts[..], ns[..], 6, vis[..]) && CNP_type_has_writable_view(ts[..], ns[..], 7, vis[..]);
+  #assert !CNP_type_has_writable_view(ts[..], ns[..], 8, vis[..]) && CNP_type_has_writable_view(ts[..], ns[..], 9, vis[..]) && !CNP_type_has_writable_view(ts[..], ns[..], 10, vis[..]);
+  #assert !CNP_type_has_writable_view(ts[..], ns[..], 0, vis[..]) && !CNP_type_has_writable_view(ts[..], ns[..], 1, vis[0..<21]);
+
+  // Guard extraction & recursive containment (tid=11 is guard; also test tid=1 guard with dirty vis[1])
+  ts[11] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 15};
+  ns[7] = AG_Node.{kind = AG_TAG_STRUCT, name = "MutexGuard", flags = AG_F_LINEAR_DECL};
+  ns[8] = AG_Node.{kind = AG_TAG_STRUCT, name = "Other", origin = 7, flags = AG_F_LINEAR_DECL, head = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_FIELD, name = "bad_tag", type = 99, next = 10};
+  ns[10] = AG_Node.{kind = AG_TAG_FIELD, name = "level_tag", type = 99, next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, name = "level_tag", type = 2, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, name = "level_tag", type = 11};
+  ts[1] = AG_Type.{kind = AG_KIND_STRUCT, decl = 8, name = "MutexGuard(s64, 15)"};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, decl = 8};
+  ns[13] = AG_Node.{kind = AG_TAG_STRUCT, name = "NotGuard", flags = AG_F_LINEAR_DECL, head = 12};
+  ts[13] = AG_Type.{kind = AG_KIND_STRUCT, decl = 13};
+  ns[14] = AG_Node.{kind = AG_TAG_STRUCT, name = "MutexGuard", head = 12};
+  ts[14] = AG_Type.{kind = AG_KIND_STRUCT, decl = 14};
+  ts[15] = AG_Type.{kind = AG_KIND_ARRAY, elem = 1, length = 1};
+  ts[16] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 1};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 1, length = 1};
+  ts[18] = AG_Type.{kind = AG_KIND_RESULT, elem = 1, sum_error = 2};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, elem = 2, sum_error = 1};
+  ns[15] = AG_Node.{kind = AG_TAG_STRUCT, name = "WrapS", head = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_FIELD, name = "g", type = 1};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 15};
+  ns[17] = AG_Node.{kind = AG_TAG_UNION, name = "WrapU", head = 18};
+  ns[18] = AG_Node.{kind = AG_TAG_VARIANT, name = "g", type = 1};
+  ts[21] = AG_Type.{kind = AG_KIND_UNION, decl = 17};
+  #assert CNP_extract_mutex_guard_level(ts[..], ns[..], 1).is_guard && CNP_extract_mutex_guard_level(ts[..], ns[..], 1).level == 15;
+  #assert !CNP_extract_mutex_guard_level(ts[..], ns[..], 0).is_guard && !CNP_extract_mutex_guard_level(ts[..], ns[..], 10).is_guard;
+  #assert !CNP_extract_mutex_guard_level(ts[..], ns[..], 12).is_guard && !CNP_extract_mutex_guard_level(ts[..], ns[..], 13).is_guard && !CNP_extract_mutex_guard_level(ts[..], ns[..], 14).is_guard;
+  vis[1] = true;
+  #assert CNP_type_contains_mutex_guard(ts[..], ns[..], 1, vis[..]) && !CNP_type_contains_mutex_guard(ts[..], ns[..], 12, vis[..]);
+  #assert !CNP_type_contains_mutex_guard(ts[..], ns[..], 8, vis[..]) && !CNP_type_contains_mutex_guard(ts[..], ns[..], 10, vis[..]);
+  #assert CNP_type_contains_mutex_guard(ts[..], ns[..], 15, vis[..]) && CNP_type_contains_mutex_guard(ts[..], ns[..], 16, vis[..]) && CNP_type_contains_mutex_guard(ts[..], ns[..], 17, vis[..]);
+  #assert CNP_type_contains_mutex_guard(ts[..], ns[..], 18, vis[..]) && CNP_type_contains_mutex_guard(ts[..], ns[..], 19, vis[..]);
+  #assert CNP_type_contains_mutex_guard(ts[..], ns[..], 20, vis[..]) && CNP_type_contains_mutex_guard(ts[..], ns[..], 21, vis[..]);
+  #assert !CNP_type_contains_mutex_guard(ts[..], ns[..], 0, vis[..]) && !CNP_type_contains_mutex_guard(ts[..], ns[..], 1, vis[0..<21]);
+
+  // Ident root + mutex module + borrowed view/str
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "loc_v", constant = 0, type = 3};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 19, type = 99};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 20};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 21};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "CONST_V", constant = 1};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_INT, name = "lit"};
+  #assert CNP_expr_root_local_ident(ns[..], 22) == "loc_v" && CNP_expr_root_local_ident(ns[..], 23) == "";
+  #assert CNP_expr_root_local_ident(ns[..], 24) == "" && CNP_expr_root_local_ident(ns[..], 99) == "";
+  #assert !CNP_is_borrowed_view_or_str(ts[..], ns[..], 0) && !CNP_is_borrowed_view_or_str(ts[..], ns[..], 20) && CNP_is_borrowed_view_or_str(ts[..], ns[..], 19);
+
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "lock", loc = AG_Loc.{offset = 10}, type = 1};
+  #assert !CNP_is_mutex_module_proc(ns[..], units[..], gens[0..<0], 0) && !CNP_is_mutex_module_proc(ns[..], units[..], gens[0..<0], 99);
+  #assert CNP_is_mutex_module_proc(ns[..], units[..], gens[0..<0], 25) && CNP_is_blocking_lock_primitive(ts[..], ns[..], units[..], gens[0..<0], 25).is_guard;
+  #assert !CNP_is_unlock_primitive(ns[..], units[..], gens[0..<0], 0) && !CNP_is_unlock_primitive(ns[..], units[..], gens[0..<0], 25);
+  ns[25].loc = AG_Loc.{offset = 60};
+  #assert !CNP_is_mutex_module_proc(ns[..], units[..], gens[0..<0], 25) && !CNP_is_blocking_lock_primitive(ts[..], ns[..], units[..], gens[0..<0], 25).is_guard;
+  ns[25].name = "unlock";
+  #assert !CNP_is_unlock_primitive(ns[..], units[..], gens[0..<0], 25);
+  ns[25].loc = AG_Loc.{offset = 10};
+  #assert CNP_is_unlock_primitive(ns[..], units[..], gens[0..<0], 25);
+}
+
+#test "CNP_direct_stmt, CNP_build_lock_summary fixpoint & refusals, and witness cycles" #steps 4000000 {
+  ts: [10]AG_Type;
+  ns: [44]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, name = "s64"};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[4] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0, name = "[] s64"};
+  ts[5] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 10};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "MutexGuard", flags = AG_F_LINEAR_DECL, head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "level_tag", type = 5};
+  ts[6] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "MutexGuard(s64, 10)"};
+  ts[7] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0, name = "[] Mutex(s64, 10)"};
+
+  callees: [4]CNP_Callee;
+  acc: [1]CNP_DirectAcc;
+  CNP_direct_stmt(ts[..], ns[..], 0, false, callees[..], acc[..]);
+  #assert acc[0].bits == 0;
+
+  // own_effects bitmasks: 1 -> 0, 2 -> TRAPS even when wrapping, 4 -> TRAPS only when !wrapping
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, own_effects = 1, type = 2};
+  ns[5] = AG_Node.{kind = AG_TAG_STMT_EXPR, own_effects = 1, a = 4, flags = AG_F_FLAG};
+  CNP_direct_stmt(ts[..], ns[..], 5, false, callees[..], acc[..]);
+  #assert acc[0].bits == 0;
+  ns[4].own_effects = 2;
+  CNP_direct_stmt(ts[..], ns[..], 5, true, callees[..], acc[..]);
+  #assert acc[0].bits == CNP_EC_TRAPS;
+  acc[0] = CNP_DirectAcc.{};
+  ns[4].own_effects = 0;
+  ns[5].own_effects = 2;
+  CNP_direct_stmt(ts[..], ns[..], 5, true, callees[..], acc[..]);
+  #assert acc[0].bits == CNP_EC_TRAPS;
+  acc[0] = CNP_DirectAcc.{};
+  ns[5].own_effects = 4;
+  CNP_direct_stmt(ts[..], ns[..], 5, true, callees[..], acc[..]);
+  #assert acc[0].bits == 0;
+  CNP_direct_stmt(ts[..], ns[..], 5, false, callees[..], acc[..]);
+  #assert acc[0].bits == CNP_EC_TRAPS;
+
+  // Assert, uninit STMT_VAR, STMT_LEASE, STMT_TRANSACTION, STMT_EACH (view/str vs array vs invalid)
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 4};
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 6, true, callees[..], acc[..]);
+  #assert acc[0].bits == CNP_EC_TRAPS;
+  ns[7] = AG_Node.{kind = AG_TAG_STMT_VAR, flags = AG_F_FLAG};
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 7, true, callees[..], acc[..]);
+  #assert acc[0].bits == CNP_EC_UNSAFE;
+  ns[8] = AG_Node.{kind = AG_TAG_STMT_LEASE};
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 8, true, callees[..], acc[..]);
+  #assert acc[0].bits == CNP_EC_UNSAFE;
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION};
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 9, true, callees[..], acc[..]);
+  #assert acc[0].bits == (CNP_EC_READS | CNP_EC_TRAPS);
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 3};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_EACH, a = 10};
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 11, true, callees[..], acc[..]);
+  #assert acc[0].bits == CNP_EC_READS;
+  ns[10].type = 5;
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 11, true, callees[..], acc[..]);
+  #assert acc[0].bits == 0;
+
+  // Place propagation: v1[v2[0]].f = 0 -> v1[..] is place (no READ on v1), v2[0] is non-place (READS!), v1 is VIEW (WRITES!)
+  // Whereas arr[0].f = 0 -> arr is ARRAY (no WRITES, no READS)!
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v1", type = 4};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v2", type = 4};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 13, b = 4, type = 2};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 12, b = 14, type = 2};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 15, type = 2};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = CNP_TOK_EQUAL, c = 16, a = 4};
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 17, true, callees[..], acc[..]);
+  #assert acc[0].bits == (CNP_EC_WRITES | CNP_EC_READS);
+  ns[15].b = 4;
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 17, true, callees[..], acc[..]);
+  #assert acc[0].bits == CNP_EC_WRITES;
+  // Compound assign (op != 23) ALSO charges READS on v1[4]!
+  ns[17].op = 24;
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 17, true, callees[..], acc[..]);
+  #assert acc[0].bits == (CNP_EC_WRITES | CNP_EC_READS);
+  ns[17].op = CNP_TOK_EQUAL;
+  ns[12].type = 5;
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 17, true, callees[..], acc[..]);
+  #assert acc[0].bits == 0;
+  // Binary expr inside place=true does NOT propagate place=true to its LHS index!
+  ns[12].type = 4;
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 15, b = 4, type = 2};
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 17, true, callees[..], acc[..]);
+  #assert acc[0].bits == CNP_EC_READS;
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 15, type = 2};
+  // Invalid cur/lt on assign target doesn't trap
+  ns[17].c = 99;
+  CNP_direct_stmt(ts[..], ns[..], 17, true, callees[..], acc[..]);
+  ns[15].a = 99;
+  ns[17].c = 15;
+  CNP_direct_stmt(ts[..], ns[..], 17, true, callees[..], acc[..]);
+  ns[12].type = 99;
+  ns[15].a = 12;
+  CNP_direct_stmt(ts[..], ns[..], 17, true, callees[..], acc[..]);
+
+  // Callees: proc=0 ignored, proc=1 recorded, overflow when callees slice full
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 18};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 19, next = 20};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0, byte_intrinsic = CNP_BI_SECURE_ZERO};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 21, next = 22};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, byte_intrinsic = CNP_BI_BYTES_OVERLAP};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CT, own_effects = 6, flags = AG_F_BUILTIN_PRINT};
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 1, true, callees[0..<1], acc[..]);
+  #assert acc[0].bits == (CNP_EC_WRITES | CNP_EC_UNSAFE) && acc[0].callee_count == 1 && callees[0].proc_id == 1 && !acc[0].overflow;
+  acc[0] = CNP_DirectAcc.{};
+  CNP_direct_stmt(ts[..], ns[..], 1, true, callees[0..<0], acc[..]);
+  #assert acc[0].overflow;
+
+  // CNP_build_lock_summary: reverse-order 2-hop fixpoint for effects & min_level + bpf_helper + refusals
+  units := [1]AG_Unit.[AG_Unit.{begin = 0, end_offset = 100, module_name = "coax.sync.mutex"}];
+  gens: [1]CNP_GenRegion;
+  // Proc 24 (top) -> Proc 25 (mid) -> Proc 26 (lock, level 10) AND Proc 27 (bpf_helper without effect_present -> FOREIGN)
+  // Plus Proc 28 (bpf_helper with #pure -> 0 effects!)
+  ns[24] = AG_Node.{kind = AG_TAG_PROC, name = "top", b = 29, loc = AG_Loc.{offset = 200}};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 30};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 25};
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "mid", b = 31, loc = AG_Loc.{offset = 200}};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 33, next = 34};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 26};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 35, next = 36};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 27};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 37};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 39}; // call to proc NOT in proc_ids + call to out-of-bounds 99!
+  ns[26] = AG_Node.{kind = AG_TAG_PROC, name = "lock", type = 6, head = 38, loc = AG_Loc.{offset = 10}};
+  ns[38] = AG_Node.{kind = AG_TAG_PARAM, name = "m", type = 7};
+  ns[27] = AG_Node.{kind = AG_TAG_PROC, name = "ext_io_f", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 42, head = 99};
+  ns[42] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  ns[28] = AG_Node.{kind = AG_TAG_PROC, name = "bpf_pure", flags = AG_F_FLAG2 | AG_F_BPF_HELPER | AG_F_EFFECT_PRESENT, head = 99};
+  ns[43] = AG_Node.{kind = AG_TAG_PROC, name = "bpf_raw", flags = AG_F_FLAG2 | AG_F_BPF_HELPER};
+  ns[39] = AG_Node.{kind = AG_TAG_PROC, name = "unlisted", b = 0};
+  // Test Proc 1 with body at Stmt 6 (ASSERT -> TRAPS) and call to unlisted node 1 when 1 is excluded!
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "p_one", b = 6};
+
+  pids := [7]int.[1, 24, 25, 26, 27, 28, 43];
+  n2i: [44]int;
+  for i: 0..<44 { n2i[i] = 2; }
+  edges: [3]EF_Edge;
+  sums: [7]CNP_ProcSummary;
+  en := CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], pids[..], true, n2i[..], edges[..], callees[..], sums[..]);
+  #assert en == 3 && sums[0].effects == CNP_EC_TRAPS;
+  #assert sums[1].effects == (CNP_EC_IO | CNP_EC_FOREIGN) && sums[1].has_io_susp && sums[1].io_susp_next == 2;
+  #assert sums[1].has_min_level && sums[1].min_level == 10 && sums[1].min_next == 2;
+  #assert sums[4].effects == (CNP_EC_IO | CNP_EC_FOREIGN) && sums[5].effects == 0 && sums[6].effects == CNP_EC_FOREIGN;
+  // Also test calling node 1 when node 1 is NOT in proc_ids (kills i: 1..<nodes.count reset!)
+  ns[37].proc = 1;
+  pids_no1 := [5]int.[39, 24, 25, 26, 27];
+  for i: 0..<44 { n2i[i] = 0; }
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], pids_no1[..], true, n2i[..], edges[..], callees[..], sums[..]) == 3;
+  #assert sums[0].effects == 0;
+  ns[37].proc = 39;
+  // Lock without param falls back to "Mutex"
+  ns[26].head = 0;
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], pids[..], true, n2i[..], edges[..], callees[..], sums[..]) == 3;
+  #assert sums[3].lock_type_name == "Mutex";
+  ns[38].type = 99;
+  ns[26].head = 38;
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], pids[..], true, n2i[..], edges[..], callees[..], sums[..]) == 3;
+  #assert sums[3].lock_type_name == "Mutex";
+
+  // Refusals on CNP_build_lock_summary + CNP_admit overflow
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], pids[..], true, n2i[..], edges[..], callees[..], sums[0..<5]) == -1;
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], pids[..], true, n2i[0..<43], edges[..], callees[..], sums[..]) == -1;
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], pids[..], true, n2i[..], edges[0..<2], callees[..], sums[..]) == -1;
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], pids[..], true, n2i[..], edges[..], callees[0..<2], sums[..]) == -1;
+  bad_pids := [1]int.[0];
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], bad_pids[..], true, n2i[..], edges[..], callees[..], sums[..]) == -1;
+
+  // Witness cycle termination & fallback
+  wbuf: [128]u8;
+  #assert cast(string)wbuf[0..<CNP_put_io_witness(ns[..], sums[..], -1, "fb", wbuf[..], 0)] == "fb";
+  #assert cast(string)wbuf[0..<CNP_put_io_witness(ns[..], sums[..], 0, "fb", wbuf[..], 0)] == "fb";
+  cyc := [2]CNP_ProcSummary.[
+    CNP_ProcSummary.{proc_id = 24, has_io_susp = true, io_susp_next = 1, has_min_level = true, min_next = 1},
+    CNP_ProcSummary.{proc_id = 25, has_io_susp = true, io_susp_next = 0, has_min_level = true, min_next = 0}
+  ];
+  w1 := CNP_put_io_witness(ns[..], cyc[..], 0, "fb", wbuf[..], 0);
+  #assert cast(string)wbuf[0..<w1] == "top -> mid -> ";
+  w2 := CNP_put_min_witness(ns[..], cyc[..], 0, wbuf[..], 0);
+  #assert cast(string)wbuf[0..<w2] == " -> top -> mid";
+}
+
+#test "CNP_collect_pf_locals, CNP_cap_reported, guard set helpers, and parallel_for E0955/E0940" #steps 4000000 {
+  // Direct unit coverage for CNP_str_in_list, CNP_add_local, CNP_collect_pf_locals, CNP_cap_reported
+  litems: [5]string;
+  lc := [1]int.[0];
+  CNP_add_local(litems[..], lc[..], "");
+  #assert lc[0] == 0;
+  CNP_add_local(litems[0..<2], lc[..], "a");
+  CNP_add_local(litems[0..<2], lc[..], "a");
+  CNP_add_local(litems[0..<2], lc[..], "b");
+  CNP_add_local(litems[0..<2], lc[..], "c");
+  #assert lc[0] == 2 && CNP_str_in_list(litems[..], 2, "a") && CNP_str_in_list(litems[..], 2, "b") && !CNP_str_in_list(litems[..], 2, "c");
+
+  ns_loc: [14]AG_Node;
+  ns_loc[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 2};
+  ns_loc[2] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v1", next = 3};
+  ns_loc[3] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r1", next = 4};
+  ns_loc[4] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "e_val", name2 = "e_idx", next = 5};
+  ns_loc[5] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "ls", next = 6};
+  ns_loc[6] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 7};
+  ns_loc[7] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 8, b = 9, next = 10};
+  ns_loc[8] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "sw_b"};
+  ns_loc[9] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "inner_v"};
+  ns_loc[10] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 0, b = 0};
+  all_loc: [8]string;
+  lc[0] = 0;
+  CNP_collect_pf_locals(ns_loc[..], 0, all_loc[..], lc[..]);
+  #assert lc[0] == 0;
+  CNP_collect_pf_locals(ns_loc[..], 1, all_loc[..], lc[..]);
+  #assert lc[0] == 7 && CNP_str_in_list(all_loc[..], 7, "v1") && CNP_str_in_list(all_loc[..], 7, "r1");
+  #assert CNP_str_in_list(all_loc[..], 7, "e_val") && CNP_str_in_list(all_loc[..], 7, "e_idx") && CNP_str_in_list(all_loc[..], 7, "ls");
+  #assert CNP_str_in_list(all_loc[..], 7, "sw_b") && CNP_str_in_list(all_loc[..], 7, "inner_v");
+
+  rk: [2]bool;
+  rn: [2]string;
+  rc := [1]int.[0];
+  #assert !CNP_cap_reported(rk[..], rn[..], rc[..], false, "x") && rc[0] == 1;
+  #assert CNP_cap_reported(rk[..], rn[..], rc[..], false, "x") && rc[0] == 1;
+  #assert !CNP_cap_reported(rk[..], rn[..], rc[..], true, "x") && rc[0] == 2;
+  #assert CNP_cap_reported(rk[..], rn[..], rc[..], true, "x");
+  #assert !CNP_cap_reported(rk[..], rn[..], rc[..], false, "y");
+  rc0 := [1]int.[0];
+  #assert !CNP_cap_reported(rk[..], rn[0..<0], rc0[..], false, "y") && !CNP_cap_reported(rk[0..<0], rn[..], rc0[..], false, "y");
+
+  // Guard helpers: highest_held (tie + index 1 vs 2), push_guard cap=16, merge_guards dedup at i=0/j=0, record_interval clamp & cap, pop_scope_guards
+  gs: [1]CNP_GuardSet;
+  for i: 0..<18 {
+    CNP_push_guard(gs[..], CNP_Guard.{name = "g", level = cast(s64)(i + 1), begin_line = 5, scope_depth = 1});
+  }
+  #assert gs[0].count == 16 && CNP_highest_held(gs[0]).level == 16;
+  gs_tie := [1]CNP_GuardSet.[CNP_GuardSet.{count = 2}];
+  gs_tie[0].items[0] = CNP_Guard.{name = "first", level = 10};
+  gs_tie[0].items[1] = CNP_Guard.{name = "second", level = 10};
+  #assert CNP_highest_held(gs_tie[0]).name == "first";
+  gs_mid := [1]CNP_GuardSet.[CNP_GuardSet.{count = 3}];
+  gs_mid[0].items[0] = CNP_Guard.{name = "a", level = 5};
+  gs_mid[0].items[1] = CNP_Guard.{name = "b", level = 30};
+  gs_mid[0].items[2] = CNP_Guard.{name = "c", level = 10};
+  #assert CNP_highest_held(gs_mid[0]).name == "b";
+  gs2 := [1]CNP_GuardSet.[CNP_GuardSet.{count = 2}];
+  gs2[0].items[0] = CNP_Guard.{name = "hi", level = 20, begin_line = 10, scope_depth = 0, defer_scope_depth = -1};
+  gs2[0].items[1] = CNP_Guard.{name = "lo", level = 5, begin_line = 12, scope_depth = 1, defer_scope_depth = -1};
+  #assert CNP_highest_held(gs2[0]).name == "hi";
+  gs3 := [1]CNP_GuardSet.[CNP_GuardSet.{count = 2}];
+  gs3[0].items[0] = CNP_Guard.{name = "hi", level = 20};
+  gs3[0].items[1] = CNP_Guard.{name = "nw", level = 30};
+  CNP_merge_guards(gs2[..], gs3[0]);
+  #assert gs2[0].count == 3 && gs2[0].items[2].name == "nw";
+
+  empty_u: [1]AG_Unit;
+  empty_fl: [1]int;
+  empty_g: [1]CNP_GenRegion;
+  ivs: [2]CNP_Interval;
+  lctx := [1]CNP_LockCtx.[CNP_LockCtx.{proc_idx = 3}];
+  CNP_record_interval(empty_u[0..<0], empty_fl[0..<0], empty_g[0..<0], gs2[0].items[0], AG_Loc.{line = 8}, ivs[0..<1], lctx[..]);
+  #assert lctx[0].interval_count == 1 && ivs[0].begin_line == 10 && ivs[0].end_line == 10 && ivs[0].proc_idx == 3;
+  CNP_record_interval(empty_u[0..<0], empty_fl[0..<0], empty_g[0..<0], gs2[0].items[0], AG_Loc.{line = 15}, ivs[0..<1], lctx[..]);
+  #assert lctx[0].interval_count == 1;
+  lctx[0].interval_count = 0;
+  gs2[0].count = 2;
+  CNP_pop_scope_guards(empty_u[0..<0], empty_fl[0..<0], empty_g[0..<0], gs2[..], 1, AG_Loc.{line = 14}, ivs[..], lctx[..]);
+  #assert gs2[0].count == 1 && gs2[0].items[0].name == "hi" && lctx[0].interval_count == 1 && ivs[0].guard == "lo" && ivs[0].end_line == 14;
+
+  // parallel_for E0955/E0940 including io (bit 0 = 1), #pure worker, duplicate captures, local reads/writes, effect_loc.line==0 fallback
+  ts: [6]AG_Type;
+  ns: [44]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, name = "s64"};
+  ts[4] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0, name = "[] s64"};
+
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, name = "ext_io", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, name = "bad_pf", b = 40, type = 1};
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 6}; // nested inside block so CNP_walk_pf_proc recurses!
+  ns[6] = AG_Node.{
+    kind = AG_TAG_STMT_PARALLEL_FOR,
+    loc = AG_Loc.{line = 5},
+    effect_loc = AG_Loc.{line = 0},
+    flags = AG_F_EFFECT_PRESENT,
+    effect_head = 7,
+    head = 9,
+    c = 11,
+    d = 12
+  };
+  ns[7] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "bogus", loc = AG_Loc.{line = 6}, next = 41};
+  ns[41] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "computes", loc = AG_Loc.{line = 6}, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io", loc = AG_Loc.{line = 6}};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "i", type = 2, next = 10};
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c", type = 4};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "o", type = 4};
+
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 13};
+  // Local var x reads shared_mut twice + reads i (local -> OK!) + writes x (local -> OK!)
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "x", type = 2, a = 14, next = 16};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_BINARY, type = 2, a = 15, b = 28};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s", type = 4};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_BINARY, type = 2, a = 29, b = 30};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s", type = 4};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "i", type = 2};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 2};
+
+  // Mutates o twice & a twice + writes local x + writes non-ident (constant) + print + ext_io + unlisted call + pure call + return
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = CNP_TOK_EQUAL, c = 17, a = 18, next = 42};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 2, a = 18, b = 27};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "o", type = 4};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 18, next = 20}; // second direct access of 'o' deduplicated!
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = CNP_TOK_EQUAL, c = 21, a = 31, next = 32};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 2};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "C_VAL", constant = 1, type = 4};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = CNP_TOK_EQUAL, c = 21, a = 27, next = 33};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = CNP_TOK_EQUAL, c = 34, a = 31, next = 22};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 2};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 23, next = 24};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, type = 1};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 25, next = 37};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3, type = 1, loc = AG_Loc.{line = 9}};
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 38, next = 39};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 99, type = 1}; // unlisted proc when summaries[0] has IO!
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 43, next = 26};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 2, type = 1}; // pure listed proc!
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "pure_fn"};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_RETURN, loc = AG_Loc.{line = 10}};
+
+  units := [1]AG_Unit.[AG_Unit.{begin = 0, end_offset = 100, module_name = "app"}];
+  fl := [1]int.[1];
+  pids := [3]int.[3, 2, 4]; // summaries[0] = ext_io (IO | FOREIGN)!
+  n2i: [44]int;
+  edges: [8]EF_Edge;
+  callees: [8]CNP_Callee;
+  sums: [4]CNP_ProcSummary;
+  lbuf: [16]string;
+  tvis: [6]bool;
+  rk8: [16]bool;
+  rn8: [16]string;
+  diags: [16]CNP_Diag;
+  dbuf: [4096]u8;
+
+  r_dev := CNP_admit(ts[..], ns[..], units[..], fl[..], empty_g[0..<0], pids[..], true, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk8[..], rn8[..], ivs[..], diags[..], dbuf[..]);
+  #assert !r_dev.ok && r_dev.diag_count == 1;
+  #assert CNP_diag_msg(dbuf[..], diags[0]) == "parallel_for is a host CPU disjoint-slice primitive and is not supported on device or eBPF targets";
+
+  r_host := CNP_admit(ts[..], ns[..], units[..], fl[..], empty_g[0..<0], pids[..], false, false, true,
+                      n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk8[..], rn8[..], ivs[..], diags[..], dbuf[..]);
+  #assert !r_host.ok && r_host.diag_count == 9 && diags[1].loc.line == 5;
+  #assert diags[0].code == "E0940" && CNP_diag_msg(dbuf[..], diags[0]) == "unknown effect capability 'bogus'";
+  #assert CNP_diag_msg(dbuf[..], diags[1]) == "parallel_for worker declares disallowed effect(s) io (must stay within #effects(computes, reads, writes, traps))";
+  #assert CNP_diag_msg(dbuf[..], diags[2]) == "parallel_for worker in 'bad_pf' performs disallowed effect(s): io, writes";
+  #assert CNP_diag_msg(dbuf[..], diags[6]) == "parallel_for worker accesses partitioned output 'o' directly; read and write through disjoint chunk parameter 'c'";
+
+  // #pure parallel_for worker with d=0 (empty out_root) + empty-name ident + v_idx==1 empty name falls back chunk_p to "tile_out"
+  ns[6].flags = AG_F_EFFECT_PRESENT | AG_F_PURE_DECL;
+  ns[6].effect_loc = AG_Loc.{line = 7};
+  ns[6].d = 0;
+  ns[10].name = "";
+  ns[11].head = 35;
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = CNP_TOK_EQUAL, c = 36, a = 1};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "z", type = 2};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "", type = 2};
+  r_pure := CNP_admit(ts[..], ns[..], units[..], fl[..], empty_g[0..<0], pids[..], false, false, true,
+                      n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk8[..], rn8[..], ivs[..], diags[..], dbuf[..]);
+  #assert !r_pure.ok && r_pure.diag_count == 1 && CNP_diag_fix(dbuf[..], diags[0]) == "write only to local worker variables or elements of disjoint chunk parameter 'tile_out'";
+}
+
+#test "CNP lock order, guard scope, defer, if/switch/while, emit_diags=false, and clean admit" #steps 5000000 {
+  ts: [10]AG_Type;
+  ns: [76]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, name = "s64"};
+  ts[3] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 10};
+  ts[4] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 20};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "MutexGuard", flags = AG_F_LINEAR_DECL, head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "level_tag", type = 3};
+  ts[5] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, name = "MutexGuard(s64, 10)"};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "MutexGuard", flags = AG_F_LINEAR_DECL, head = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "level_tag", type = 4};
+  ts[6] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "MutexGuard(s64, 20)"};
+  ts[7] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0, name = "[] Mutex(s64, 10)"};
+  ts[8] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0, name = "[] Mutex(s64, 20)"};
+
+  units := [2]AG_Unit.[
+    AG_Unit.{begin = 0, end_offset = 100, module_name = "app"},
+    AG_Unit.{begin = 100, end_offset = 200, module_name = "coax.sync.mutex"}
+  ];
+  fl := [2]int.[1, 1];
+  gens: [1]CNP_GenRegion;
+
+  // Mutex primitives: 5=lock10, 6=lock20, 7=try_lock(calls lock10), 8=unlock10, 9=unlock20, 10=lock_after(mutex internal)
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "lock", loc = AG_Loc.{line = 2, offset = 110}, type = 5, head = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_PARAM, name = "m", type = 7};
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "lock", loc = AG_Loc.{line = 3, offset = 120}, type = 6, head = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_PARAM, name = "m", type = 8};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "try_lock", loc = AG_Loc.{line = 4, offset = 130}, type = 5, b = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 14};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5, type = 5};
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "unlock", loc = AG_Loc.{line = 5, offset = 140}, type = 1, head = 15};
+  ns[15] = AG_Node.{kind = AG_TAG_PARAM, name = "m", type = 7, next = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_PARAM, name = "g", type = 5, op = 1};
+  ns[9] = AG_Node.{kind = AG_TAG_PROC, name = "unlock", loc = AG_Loc.{line = 6, offset = 150}, type = 1, head = 17};
+  ns[17] = AG_Node.{kind = AG_TAG_PARAM, name = "m", type = 8, next = 18};
+  ns[18] = AG_Node.{kind = AG_TAG_PARAM, name = "g", type = 6, op = 1};
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "lock_after", loc = AG_Loc.{line = 7, offset = 160}, type = 5, head = 19, b = 20};
+  ns[19] = AG_Node.{kind = AG_TAG_PARAM, name = "held", type = 6, op = 2, loc = AG_Loc.{line = 7, offset = 160}};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 14, loc = AG_Loc.{line = 8, offset = 165}};
+
+  // Clean procedure 21: acquires g10 (line 11), single-stmt defer unlock(m, g10), acquires g20 (line 13, ascending OK!),
+  // bounded while with decreases_head=22 (OK!), if-else unlocking g20 on both branches (merged -> empty!),
+  // switch with guard case binding (popped at arm end!) + empty switch, returns cleanly!
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 2};
+  ns[21] = AG_Node.{kind = AG_TAG_PROC, name = "clean_fn", loc = AG_Loc.{line = 10, offset = 10}, type = 1, b = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 24, loc = AG_Loc.{line = 10, offset = 10}};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "g10", type = 5, a = 14, next = 25, loc = AG_Loc.{line = 11, offset = 11}};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 26, next = 29, loc = AG_Loc.{line = 12, offset = 12}};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 27, loc = AG_Loc.{line = 12, offset = 12}};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 8, type = 1, head = 28, loc = AG_Loc.{line = 12, offset = 12}};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "m10", type = 7, next = 30};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "g10", type = 5};
+
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "g20", type = 6, a = 31, next = 32, loc = AG_Loc.{line = 13, offset = 13}};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 6, type = 6, loc = AG_Loc.{line = 13, offset = 13}};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 22, decreases_head = 22, c = 33, next = 34, loc = AG_Loc.{line = 14, offset = 14}};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 35, loc = AG_Loc.{line = 14, offset = 14}};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 7, type = 5}; // try_lock inside bounded while!
+
+  // if-else: both unlock g20 (g10 remains at index 0, g20 removed at index 1; also test shift when removing index 0!)
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_IF, a = 22, c = 36, d = 37, next = 41, loc = AG_Loc.{line = 15, offset = 15}};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 38, loc = AG_Loc.{line = 16, offset = 16}};
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 38, loc = AG_Loc.{line = 17, offset = 17}};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 9, type = 1, head = 39, loc = AG_Loc.{line = 16, offset = 16}};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "m20", type = 8, next = 40};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "g20", type = 6};
+
+  // switch with arm guard binding + empty switch + return
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 22, head = 42, next = 45, loc = AG_Loc.{line = 18, offset = 18}};
+  ns[42] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 43, b = 44, d = 22, loc = AG_Loc.{line = 19, offset = 19}};
+  ns[43] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "gb", type = 6, loc = AG_Loc.{line = 19, offset = 19}};
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 22, loc = AG_Loc.{line = 19, offset = 19}};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 22, head = 0, next = 46, loc = AG_Loc.{line = 20, offset = 20}};
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 22, loc = AG_Loc.{line = 21, offset = 21}};
+
+  n2i: [76]int;
+  edges: [16]EF_Edge;
+  callees: [16]CNP_Callee;
+  sums: [12]CNP_ProcSummary;
+  lbuf: [16]string;
+  tvis: [10]bool;
+  rk: [16]bool;
+  rn: [16]string;
+  ivs: [12]CNP_Interval;
+  diags: [12]CNP_Diag;
+  dbuf: [4096]u8;
+
+  pids_ok := [7]int.[5, 6, 7, 8, 9, 10, 21];
+  r_ok := CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids_ok[..], false, false, true,
+                    n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]);
+  #assert r_ok.ok && !r_ok.overflow && r_ok.diag_count == 0 && r_ok.interval_count == 3;
+  #assert ivs[0].guard == "g20" && ivs[0].end_line == 16 && ivs[1].end_line == 16 && ivs[2].guard == "gb" && ivs[2].end_line == 19;
+  // Overflow when summaries buffer too small or dbuf too small
+  r_ov1 := CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids_ok[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[0..<2], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]);
+  #assert !r_ov1.ok && r_ov1.overflow;
+
+  // Test removing index 0 guard when 2 guards are held ([g10, g20] -> unlock g10 -> shifts g20 to index 0!),
+  // block defer with non-expr stmt inside, io witness vs suspends witness, self-deadlock vs inversion, and emit_diags=false on each!
+  ns[50] = AG_Node.{kind = AG_TAG_PROC, name = "io_leaf", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 51};
+  ns[51] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  ns[52] = AG_Node.{kind = AG_TAG_PROC, name = "susp_leaf", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 53};
+  ns[53] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "suspends"};
+  ns[54] = AG_Node.{kind = AG_TAG_PROC, name = "ret_g", type = 5, a = 22, loc = AG_Loc.{line = 2, offset = 2}};
+
+  // Proc 55: holds [g10 (op=0), g20 (op=2)], unlocks g10 directly (shifts g20 to idx 0!), then tests single violation via ns[60]
+  ns[55] = AG_Node.{kind = AG_TAG_PROC, name = "viol", loc = AG_Loc.{line = 30, offset = 30}, type = 1, head = 56, b = 58};
+  ns[56] = AG_Node.{kind = AG_TAG_PARAM, name = "g10", type = 5, op = 0, next = 57, loc = AG_Loc.{line = 30, offset = 30}};
+  ns[57] = AG_Node.{kind = AG_TAG_PARAM, name = "g20", type = 6, op = 2, loc = AG_Loc.{line = 30, offset = 30}};
+  ns[58] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 59, loc = AG_Loc.{line = 30, offset = 30}};
+  // Pass g20 by ref (op=2 on lock_after!) first so op != 2 check is exercised, then unlock g10 (shifts g20 to 0!)
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 61, next = 63, loc = AG_Loc.{line = 31, offset = 31}};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 8, type = 1, head = 28, loc = AG_Loc.{line = 31, offset = 31}};
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 64, next = 60, loc = AG_Loc.{line = 32, offset = 32}};
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 65, loc = AG_Loc.{line = 32, offset = 32}};
+  ns[65] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "ign", type = 2, next = 66};
+  ns[66] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 22};
+
+  // Mode 0: print (E0957), Mode 1: io_leaf (E0957 blocking 'io'), Mode 2: susp_leaf (E0957 'suspends'),
+  // Mode 3: lock20 (E0956 self-deadlock), Mode 4: lock10 (E0956 inversion), Mode 5: unbounded while (E0957),
+  // Mode 6: return unconsumed g20 when op=0 (E0957), Mode 7: ret_g returning MutexGuard
+  pids_v := [9]int.[5, 6, 8, 9, 50, 52, 55, 10, 7];
+  for mode: 0..<7 {
+    ns[57].op = ifx mode == 6 then 0 else 2;
+    if mode == 0 {
+      ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 67, loc = AG_Loc.{line = 35, offset = 35}};
+      ns[67] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, type = 1, loc = AG_Loc.{line = 35, offset = 35}};
+    } else if mode == 1 {
+      ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 67, loc = AG_Loc.{line = 35, offset = 35}};
+      ns[67] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 50, type = 1, loc = AG_Loc.{line = 35, offset = 35}};
+    } else if mode == 2 {
+      ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 67, loc = AG_Loc.{line = 35, offset = 35}};
+      ns[67] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 52, type = 1, loc = AG_Loc.{line = 35, offset = 35}};
+    } else if mode == 3 {
+      ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 31, loc = AG_Loc.{line = 35, offset = 35}};
+    } else if mode == 4 {
+      ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 14, loc = AG_Loc.{line = 35, offset = 35}};
+    } else if mode == 5 {
+      ns[60] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 22, c = 44, loc = AG_Loc.{line = 35, offset = 35}};
+    } else {
+      ns[60] = AG_Node.{kind = AG_TAG_STMT_RETURN, next = 68, loc = AG_Loc.{line = 35, offset = 35}};
+      ns[68] = AG_Node.{kind = AG_TAG_STMT_RETURN, loc = AG_Loc.{line = 36, offset = 36}}; // post-return st[0].count=0!
+    }
+    r1 := CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids_v[..], false, false, true,
+                    n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]);
+    r0 := CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids_v[..], false, false, false,
+                    n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]);
+    #assert !r1.ok && r1.diag_count == 1 && r1.interval_count == 1 && !r0.ok && r0.diag_count == 0;
+    if mode == 0 { #assert CNP_diag_msg(dbuf[..], diags[0]) == "MutexGuard 'g20' (level 20) held across blocking 'io' ('print') in 'viol'"; }
+    if mode == 1 { #assert CNP_diag_msg(dbuf[..], diags[0]) == "MutexGuard 'g20' (level 20) held across blocking 'io'; call path: viol -> io_leaf"; }
+    if mode == 2 { #assert CNP_diag_msg(dbuf[..], diags[0]) == "MutexGuard 'g20' (level 20) held across 'suspends'; call path: viol -> susp_leaf"; }
+    if mode == 3 { #assert CNP_diag_msg(dbuf[..], diags[0]) == "re-entrant self-deadlock in 'viol': holds MutexGuard 'g20' at level 20 while acquiring level 20 (L_next <= L_held); witness call chain: viol -> lock([] Mutex(s64, 20))"; }
+    if mode == 4 { #assert CNP_diag_msg(dbuf[..], diags[0]) == "lock-order inversion in 'viol': holds MutexGuard 'g20' at level 20 while acquiring level 10 (L_next <= L_held); witness call chain: viol -> lock([] Mutex(s64, 10))"; }
+    if mode == 5 { #assert CNP_diag_msg(dbuf[..], diags[0]) == "MutexGuard 'g20' (level 20) held across unbounded 'while' loop without #decreases in 'viol'"; }
+    if mode == 6 { #assert CNP_diag_msg(dbuf[..], diags[0]) == "MutexGuard 'g20' (level 20) held across return boundary in 'viol'"; }
+  }
+  pids_rg := [1]int.[54];
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids_rg[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids_rg[..], false, false, false,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  // dbuf overflow sets overflow=true and ok=false
+  r_dbo := CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids_rg[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[0..<4]);
+  #assert !r_dbo.ok && r_dbo.overflow;
+  ivc0 := [1]int.[0];
+  dst_k := [1]CNP_DiagState.[CNP_DiagState.{}];
+  #assert CNP_check_locks_proc(ts[..], ns[..], units[..], fl[..], gens[0..<0], 0, 0, true, n2i[..], sums[..], tvis[..], ivs[..], ivc0[..], diags[..], dbuf[..], dst_k[..]);
+}
+
+#test "CNP remaining boundary, fixpoint isolation, and scope-depth coverage" #steps 5000000 {
+  ts: [8]AG_Type;
+  ns: [52]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, name = "s64"};
+  ts[3] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 10};
+  ts[4] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0, name = "[] s64"};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "MutexGuard", flags = AG_F_LINEAR_DECL, head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "level_tag", type = 3};
+  ts[5] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "MutexGuard(s64, 10)"};
+  ts[6] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0, name = "[] Mutex(s64, 10)"};
+
+  units := [2]AG_Unit.[
+    AG_Unit.{begin = 0, end_offset = 100, module_name = "app"},
+    AG_Unit.{begin = 100, end_offset = 200, module_name = "coax.sync.mutex"}
+  ];
+  fl := [2]int.[1, 1];
+  gens: [1]CNP_GenRegion;
+  callees: [8]CNP_Callee;
+  edges: [8]EF_Edge;
+  n2i: [52]int;
+  sums: [8]CNP_ProcSummary;
+
+  // 1. CNP_build_lock_summary: p.b == 1 (node 1 = STMT_ASSERT -> TRAPS), p.b == 0 when nodes[0] is STMT_ASSERT,
+  //    edge to pids[0] (node_to_idx == 0!), non-guard lock_type_name == "Mutex",
+  //    isolated 2-hop effects-only fixpoint (no lock), isolated 2-hop min_level-only fixpoint (no effects),
+  //    and first-io-witness preservation (!out[u].has_io_susp && out[q].has_io_susp)!
+  ns[0] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, name = "p_b1", b = 1, head = 10};
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "p_b0", b = 0, head = 10};
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "call_0", b = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 4};
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "m", type = 6};
+  p_b := [3]int.[4, 5, 6]; // pid 4 is at idx 0!
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], p_b[..], true, n2i[..], edges[..], callees[..], sums[..]) == 1;
+  #assert sums[0].effects == CNP_EC_TRAPS && sums[1].effects == 0 && sums[2].effects == CNP_EC_TRAPS && sums[0].lock_type_name == "Mutex";
+
+  // Isolated 2-hop effects-only fixpoint: A(11) -> B(12) -> C_io1(13) & C_io2(14) & C_pure(5)
+  ns[11] = AG_Node.{kind = AG_TAG_PROC, name = "A", b = 15};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_PROC, name = "B", b = 17};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 18};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 19, next = 20};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5}; // pure first!
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 21, next = 22};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 13}; // io1 second!
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 14}; // io2 third (must NOT overwrite io_susp_next=2!)
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "io1", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 24};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "io2", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  p_eff := [5]int.[11, 12, 13, 14, 5];
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], p_eff[..], true, n2i[..], edges[..], callees[..], sums[..]) == 4;
+  #assert sums[0].has_io_susp && sums[0].io_susp_next == 1 && sums[1].io_susp_next == 2;
+
+  // Isolated 2-hop min_level-only fixpoint (0 effects everywhere!): A(11) -> B2(25) -> lock10(26)
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "B2", b = 27};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 28};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 26};
+  ns[26] = AG_Node.{kind = AG_TAG_PROC, name = "lock", type = 5, head = 10, loc = AG_Loc.{offset = 110}};
+  ns[16].proc = 25;
+  p_ml := [3]int.[11, 25, 26];
+  #assert CNP_build_lock_summary(ts[..], ns[..], units[..], gens[0..<0], p_ml[..], true, n2i[..], edges[..], callees[..], sums[..]) == 2;
+  #assert sums[0].effects == 0 && sums[0].has_min_level && sums[0].min_level == 10 && sums[0].min_next == 1;
+
+  // 2. parallel_for: writable view BOTH assigned & read, empty-name assign root ignored, chunk local read allowed, dirty lbuf/rk8 reset
+  lbuf: [8]string;
+  tvis: [8]bool;
+  rk8: [8]bool;
+  rn8: [8]string;
+  ivs: [8]CNP_Interval;
+  diags: [8]CNP_Diag;
+  dbuf: [2048]u8;
+  lbuf[0] = "s";
+  rk8[0] = true;
+  rn8[0] = "s";
+  rk8[1] = false;
+  rn8[1] = "s";
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, name = "pf_fn", b = 31};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, head = 32, c = 34};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "i", type = 2, next = 33};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c", type = 4};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 35};
+  // Assign s = c (reads chunk local 'c' -> OK; mutates 's' -> diag 1; reads 's' in next stmt -> diag 2!) + assign empty ident '' -> ignored!
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = CNP_TOK_EQUAL, c = 36, a = 37, next = 38};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s", type = 4};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c", type = 4};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = CNP_TOK_EQUAL, c = 39, a = 36};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "", type = 2};
+  p_pf := [1]int.[30];
+  r_pf := CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], p_pf[..], false, false, true,
+                    n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk8[..], rn8[..], ivs[..], diags[..], dbuf[..]);
+  #assert !r_pf.ok && r_pf.diag_count == 2;
+
+  // 3. Guard merge (i=0 new), pop_scope_guards (shift index 1 -> 0), block/switch scope_depth==1, block defer unlock,
+  //    app::lock_after NOT exempted, nested expr lock walk, borrow param op=2 vs op=3, foreign/b=0/b=1 procs in CNP_admit!
+  gm_dst: [1]CNP_GuardSet;
+  gm_src := [1]CNP_GuardSet.[CNP_GuardSet.{count = 1}];
+  gm_src[0].items[0] = CNP_Guard.{name = "only", level = 5, begin_line = 3, scope_depth = 1, defer_scope_depth = -1};
+  CNP_merge_guards(gm_dst[..], gm_src[0]);
+  #assert gm_dst[0].count == 1 && gm_dst[0].items[0].name == "only";
+
+  gp := [1]CNP_GuardSet.[CNP_GuardSet.{count = 2}];
+  gp[0].items[0] = CNP_Guard.{name = "drop_me", level = 5, begin_line = 1, scope_depth = 1};
+  gp[0].items[1] = CNP_Guard.{name = "keep_me", level = 10, begin_line = 1, scope_depth = 0};
+  lctx := [1]CNP_LockCtx.[CNP_LockCtx.{}];
+  CNP_pop_scope_guards(units[..], fl[..], gens[0..<0], gp[..], 1, AG_Loc.{line = 5}, ivs[..], lctx[..]);
+  #assert gp[0].count == 1 && gp[0].items[0].name == "keep_me";
+
+  // Direct CNP_walk_lock_stmt checks:
+  // - empty block at depth=0 pops scope_depth=1 guard (kills inner_d := depth + 1 '1 -> 2')
+  // - block with 2 stmts uses 2nd stmt's end_loc (line 19 vs line 11)
+  // - switch at depth=0 pops scope_depth=1 guard in arm (kills arm_d := depth + 1 '1 -> 2'), merges 2 arms, preserves on 0 arms
+  dst_s := [1]CNP_DiagState.[CNP_DiagState.{}];
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 0, loc = AG_Loc.{line = 9}};
+  st_w := [1]CNP_GuardSet.[gm_src[0]];
+  CNP_walk_lock_stmt(ts[..], ns[..], units[..], fl[..], gens[0..<0], 40, st_w[..], 0, n2i[..], sums[..], ivs[..], lctx[..], diags[..], dbuf[..], dst_s[..]);
+  #assert st_w[0].count == 0;
+
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 42, loc = AG_Loc.{line = 9}};
+  ns[42] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 40, loc = AG_Loc.{line = 12}};
+  st_w[0] = gm_src[0];
+  CNP_walk_lock_stmt(ts[..], ns[..], units[..], fl[..], gens[0..<0], 41, st_w[..], 0, n2i[..], sums[..], ivs[..], lctx[..], diags[..], dbuf[..], dst_s[..]);
+  #assert st_w[0].count == 0;
+  // Empty switch (head=0) preserves held guard!
+  ns[41].head = 0;
+  st_w[0] = gm_src[0];
+  CNP_walk_lock_stmt(ts[..], ns[..], units[..], fl[..], gens[0..<0], 41, st_w[..], 0, n2i[..], sums[..], ivs[..], lctx[..], diags[..], dbuf[..], dst_s[..]);
+  #assert st_w[0].count == 1;
+}
+
+#test "CNP nested lock expressions, block defer unlock, branch merges, and foreign/stub procs" #steps 5000000 {
+  ts: [8]AG_Type;
+  ns: [60]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, name = "s64"};
+  ts[3] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 10};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "MutexGuard", flags = AG_F_LINEAR_DECL, head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "level_tag", type = 3};
+  ts[5] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "MutexGuard(s64, 10)"};
+  ts[6] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0, name = "[] Mutex(s64, 10)"};
+
+  units := [2]AG_Unit.[
+    AG_Unit.{begin = 0, end_offset = 100, module_name = "app"},
+    AG_Unit.{begin = 100, end_offset = 200, module_name = "coax.sync.mutex"}
+  ];
+  fl := [2]int.[1, 1];
+  gens: [1]CNP_GenRegion;
+  callees: [8]CNP_Callee;
+  edges: [8]EF_Edge;
+  n2i: [60]int;
+  sums: [10]CNP_ProcSummary;
+  lbuf: [8]string;
+  tvis: [8]bool;
+  rk: [8]bool;
+  rn: [8]string;
+  ivs: [8]CNP_Interval;
+  diags: [8]CNP_Diag;
+  dbuf: [2048]u8;
+
+  // Procs:
+  // 4 = io_zero (at pids[0] -> qidx==0!), 5 = lock10, 6 = unlock10,
+  // 7 = borrow_ref (op=2, type=99 invalid!), 8 = borrow_g (op=2, type=5), 9 = consume_op3 (op=3, type=5)
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, name = "io0", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 10, type = 5}; // foreign returning MutexGuard!
+  ns[10] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "lock", type = 5, head = 11, loc = AG_Loc.{offset = 110}};
+  ns[11] = AG_Node.{kind = AG_TAG_PARAM, name = "m", type = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "unlock", type = 1, head = 12, loc = AG_Loc.{offset = 120}};
+  ns[12] = AG_Node.{kind = AG_TAG_PARAM, name = "m", type = 6, next = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_PARAM, name = "g", type = 5, op = 1};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "b_bad", type = 1, head = 14};
+  ns[14] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 99, op = 2};
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "b_ref", type = 1, head = 15};
+  ns[15] = AG_Node.{kind = AG_TAG_PARAM, name = "g", type = 5, op = 2};
+
+  // Proc 16: block defer { var ign; unlock(m, g); } unlocks 'g' (1-char name!) and records interval at 2nd stmt line 19!
+  // Also calls b_bad(g, extra_oob_arg=99), b_ref(g), unlisted proc=99 (when sums[0] has IO!), unlock(m, non_ident)
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, name = "blk_def", type = 1, b = 17, loc = AG_Loc.{line = 10, offset = 10}};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 18, loc = AG_Loc.{line = 10, offset = 10}};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "g", type = 5, a = 19, next = 20, loc = AG_Loc.{line = 11, offset = 11}};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5, type = 5};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 21, next = 27, loc = AG_Loc.{line = 12, offset = 12}};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "ign", type = 2, next = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 6, type = 1, head = 25};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "m", type = 6, next = 26};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "g", type = 5};
+
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 28, next = 30, loc = AG_Loc.{line = 14, offset = 14}};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 7, head = 29};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "g", type = 5, next = 99}; // extra arg 99 stops when prm.next==0!
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 31, next = 33, loc = AG_Loc.{line = 15, offset = 15}};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 8, head = 26}; // op==2 MUST NOT consume 'g'!
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 34, next = 35, loc = AG_Loc.{line = 16, offset = 16}};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 99}; // unlisted proc while sums[0] is io0 -> must NOT report io!
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 36, loc = AG_Loc.{line = 19, offset = 19}};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 6, head = 37, loc = AG_Loc.{line = 19, offset = 19}};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "m", type = 6, next = 38};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 5}; // non-ident arg_nm == "" does not consume 'g'
+
+  // Proc 16: block defer { var ign; unlock(m, g); } unlocks 'g' (1-char name!) and returns cleanly!
+  // Also calls b_bad(g, extra_arg=26 when ns[0].type=5!), b_ref(g), unlisted proc=99, unlock(m, non_ident)
+  ns[0] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, type = 5, c = 51}; // if prm==0 read as param or stmt, fails!
+  ns[29].next = 26; // valid extra arg ID 26 when prm.next==0!
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_RETURN, loc = AG_Loc.{line = 19, offset = 19}};
+  ns[39] = AG_Node.{kind = AG_TAG_PROC, name = "stub0", b = 0, type = 1};
+  ns[4].b = 52; // foreign proc with parallel_for in .b MUST be skipped even when b >= 1!
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 51};
+
+  pids1 := [7]int.[4, 5, 6, 7, 8, 16, 39];
+  r1 := CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids1[..], true, false, true,
+                  n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]);
+  #assert r1.ok && r1.diag_count == 0 && r1.interval_count == 1 && ivs[0].end_line == 19;
+  ns[35].next = 51; // STMT_RETURN at end of blk_def requires block defer to have set defer_scope_depth!
+  #assert CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids1[..], true, false, true,
+                    n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[4].b = 0;
+
+  // Direct consume of 1-char 'g' without defer + empty-name guard not consumed by non-ident arg + emit_diags=false skips pf
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 24, next = 51, loc = AG_Loc.{line = 13, offset = 13}}; // unlock(m, g) then return!
+  r_1c := CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids1[..], true, false, true,
+                    n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]);
+  #assert r_1c.ok && r_1c.interval_count == 1;
+  ns[18].name = ""; // empty-name guard is NOT consumed by non-ident expr ns[38] -> fails on return!
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 36, next = 51};
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids1[..], true, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  // emit_diags=false skips CNP_walk_pf_proc
+  ns[53] = AG_Node.{kind = AG_TAG_PROC, name = "pf_skip", b = 52, type = 1};
+  pids_pf0 := [1]int.[53];
+  #assert CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids_pf0[..], true, false, false,
+                    n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+
+  // Proc 40 named "lock_after" in "app": test op=2 return (OK, dsd==0!) vs op=3 return (FAIL, dsd==-1!)
+  ns[40] = AG_Node.{kind = AG_TAG_PROC, name = "lock_after", type = 1, head = 41, b = 51, loc = AG_Loc.{line = 20, offset = 20}};
+  ns[41] = AG_Node.{kind = AG_TAG_PARAM, name = "g", type = 5, op = 2, loc = AG_Loc.{line = 20, offset = 20}};
+  pids2 := [4]int.[4, 5, 6, 40];
+  #assert CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                    n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[41].op = 3;
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+
+  // (a) app::lock_after calling lock10 -> E0956; (b) nested binary expr calling io0 -> E0957
+  ns[40].b = 54;
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 19};
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 4};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 42};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 43};
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+
+  // (c) bounded while with decreases_head=1 (ns[1] is EXPR_INT!): safe body -> OK; violating body -> FAIL!
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 2};
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 42};
+  ns[55] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 38};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_WHILE, decreases_head = 1, c = 55};
+  #assert CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                    n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[54].c = 44;
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+
+  // (d) STMT_IF with else at node 1 (s.d=1 -> FAIL) vs s.d=0 when nodes[0] is io0 (OK!)
+  ns[0] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 42};
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 42};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_IF, c = 55, d = 0};
+  #assert CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                    n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[54].d = 1;
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+
+  // (e) STMT_RANGE generic substmt walk + STMT_IF merge + STMT_SWITCH merge + case binding return + STMT_VAR return + b=1!
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_RANGE, c = 44};
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 46};
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_IF, c = 23, d = 55, next = 44};
+  ns[40].b = 45;
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 47, next = 44};
+  ns[47] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 23, next = 48};
+  ns[48] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 55};
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[40].head = 0;
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 49};
+  ns[49] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 50, b = 51};
+  ns[50] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "cb", type = 5};
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[18].name = "g";
+  ns[18].next = 51;
+  ns[40].b = 17;
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 51};
+  ns[40].b = 1;
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], true, false, true,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_RETURN};
+  ns[40].head = 41;
+  #assert !CNP_admit(ts[..], ns[..], units[..], fl[..], gens[0..<0], pids2[..], false, false, false,
+                     n2i[..], edges[..], callees[..], sums[..], lbuf[..], tvis[..], rk[..], rn[..], ivs[..], diags[..], dbuf[..]).ok;
+}

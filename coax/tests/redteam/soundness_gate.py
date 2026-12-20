@@ -184,6 +184,11 @@ class SoundnessGateTests(unittest.TestCase):
             "coax/lib/compiler/prover/omega.coax",
             "coax/lib/compiler/prover/egraph.coax",
             "coax/lib/compiler/ctir/tv_ptx.coax",
+            "coax/lib/compiler/passes/concurrency-pass.coax",
+            "coax/lib/compiler/passes/effects-facts.coax",
+            "coax/lib/compiler/passes/effects-render.coax",
+            "coax/lib/compiler/passes/stack-su.coax",
+            "coax/lib/compiler/passes/sandbox-emit.coax",
         ]
         for rel in kernels:
             with self.subTest(kernel=rel):
