@@ -105,7 +105,7 @@ void CtMemory::clear_cycles() noexcept {
     if (auto storage = s->weak_from_this().lock()) all.push_back(std::move(storage));
   for (auto &storage : all) storage->clear();
 }
-File::~File() { if (ct_memory) ct_memory->clear_cycles(); }
+File::~File() { ag_pop_file(this); if (ct_memory) ct_memory->clear_cycles(); }
 
 std::vector<CtMemory::Holder> CtMemory::holders(bool by_storages, uint64_t request) const {
   std::map<int32_t, Holder> at;  // by origin offset

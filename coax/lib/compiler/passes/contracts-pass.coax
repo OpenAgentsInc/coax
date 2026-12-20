@@ -1,0 +1,1700 @@
+// #authority semantic, purity, effect, and old(...) snapshot pass for contracts & invariants (R25, #34).
+// Replaces coax/src/contracts.cpp over indexed AG_Node / AG_Type graphs.
+#load "../ast-graph.coax";
+#load "../contracts.coax";
+#load "../effect-contract.coax";
+#load "linear-pass.coax";
+#authority;
+
+CTP_TOK_PLUS    :: cast(u32)34;
+CTP_TOK_MINUS   :: cast(u32)35;
+CTP_TOK_STAR    :: cast(u32)36;
+CTP_TOK_SLASH   :: cast(u32)37;
+CTP_TOK_PERCENT :: cast(u32)38;
+CTP_TOK_SHL     :: cast(u32)42;
+CTP_TOK_SHR     :: cast(u32)43;
+CTP_TOK_BANG    :: cast(u32)52;
+
+CTP_BYTE_SECURE_ZERO :: cast(u32)13;
+CTP_BOOL_TID         :: 2;
+CTP_VOID_TID         :: 1;
+CTP_MIN_NODES        :: 2;
+CTP_MIN_TYPES        :: 16;
+
+CTP_METAL_FIX :: "Metal libraries use f32 and bool, if/else and calls; no loops, strings, integers or host calls";
+CTP_TRY_FIX   :: "inspect Result/optional values with is_ok(...), is_err(...), 'or_else', or '== null'";
+
+CTP_Opts :: struct {
+  metal: bool;
+  cuda: bool;
+  metal_compute: bool;
+  quantity_device: bool;
+  wrapping: bool;
+}
+
+CTP_OldWrite :: struct {
+  node_id: int;
+  value: int;
+  is_proc_count: bool;
+}
+
+CTP_Result :: struct {
+  ok: bool;
+  diag_count: int;
+  byte_count: int;
+  old_write_count: int;
+  capacity_exceeded: bool;
+}
+
+CTP_Out :: struct {
+  diags: [] AG_Diag;
+  bytes: [] u8;
+  old_writes: [] CTP_OldWrite;
+  diag_count: int;
+  byte_count: int;
+  old_write_count: int;
+  overflow: bool;
+}
+
+CTP_Scan :: struct {
+  vp: [] int;
+  vs: [] int;
+  vc: [] int;
+  vp_n: int;
+  vs_n: int;
+  vc_n: int;
+  has_fail: bool;
+  reason: string;
+  witness: AG_Loc;
+}
+
+CTP_join :: (out: [] CTP_Out, parts: [] const string) -> string #effects(reads, writes, traps) {
+  start := out[0].byte_count;
+  need := 0;
+  for p: parts { need += p.count; }
+  if need > out[0].bytes.count - start {
+    out[0].overflow = true;
+    return "";
+  }
+  at := start;
+  for p: parts {
+    for i: 0..<p.count {
+      out[0].bytes[at + i] = p[i];
+    }
+    at += p.count;
+  }
+  out[0].byte_count = at;
+  return cast(string)out[0].bytes[start..<at];
+}
+
+CTP_fail :: (out: [] CTP_Out, loc: AG_Loc, code: string, msg: string, fix: string) #effects(reads, writes, traps) {
+  if out[0].diag_count >= out[0].diags.count {
+    out[0].overflow = true;
+    return;
+  }
+  idx := out[0].diag_count;
+  out[0].diags[idx] = AG_Diag.{loc = loc, code = code, message = msg, fix = fix};
+  out[0].diag_count = idx + 1;
+}
+
+CTP_record_old :: (nodes: [] AG_Node, node_id: int, val: int, is_proc_count: bool, out: [] CTP_Out) #effects(reads, writes, traps) {
+  nodes[node_id].old_index = val;
+  if out[0].old_write_count >= out[0].old_writes.count {
+    out[0].overflow = true;
+    return;
+  }
+  idx := out[0].old_write_count;
+  out[0].old_writes[idx] = CTP_OldWrite.{node_id = node_id, value = val, is_proc_count = is_proc_count};
+  out[0].old_write_count = idx + 1;
+}
+
+CTP_add_int :: (list: [] int, count: [] int, id: int) -> int #effects(reads, writes, traps) {
+  for i: 0..<count[0] {
+    if list[i] == id { return 0; }
+  }
+  if count[0] >= list.count { return -1; }
+  list[count[0]] = id;
+  count[0] += 1;
+  return 1;
+}
+
+CTP_origin_failed :: (list: [] const int, count: int, orig: int) -> bool #effects(reads, traps) {
+  if orig == 0 { return false; }
+  for i: 0..<count {
+    if list[i] == orig { return true; }
+  }
+  return false;
+}
+
+CTP_mark_origin_failed :: (list: [] int, count: [] int, orig: int, out: [] CTP_Out) #effects(reads, writes, traps) {
+  if orig == 0 { return; }
+  if count[0] >= list.count {
+    out[0].overflow = true;
+    return;
+  }
+  list[count[0]] = orig;
+  count[0] += 1;
+}
+
+CTP_type_has_inv_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur < 1 { return false; }
+  t := types[cur];
+  if t.kind != AG_KIND_STRUCT && t.kind != AG_KIND_ARRAY && t.kind != AG_KIND_OPTIONAL && t.kind != AG_KIND_RESULT && t.kind != AG_KIND_UNION {
+    return false;
+  }
+  st := CTP_add_int(seen, sn, cur);
+  if st <= 0 { return st < 0; }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL {
+    return CTP_type_has_inv_rec(nodes, types, t.elem, seen, sn);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return CTP_type_has_inv_rec(nodes, types, t.elem, seen, sn) || CTP_type_has_inv_rec(nodes, types, t.sum_error, seen, sn);
+  }
+  if t.decl < 1 { return false; }
+  if t.kind == AG_KIND_STRUCT && nodes[t.decl].contract_head != 0 { return true; }
+  m := nodes[t.decl].head;
+  while m != 0 {
+    if CTP_type_has_inv_rec(nodes, types, nodes[m].type, seen, sn) { return true; }
+    m = nodes[m].next;
+  }
+  return false;
+}
+
+CTP_type_has_struct_invariant :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #export_c #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return CTP_type_has_inv_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+CTP_declared_effects :: (nodes: [] const AG_Node, pid: int) -> u32 #effects(reads, traps) {
+  p := nodes[pid];
+  if !AG_has_flag(p.flags, AG_F_EFFECT_PRESENT) || AG_has_flag(p.flags, AG_F_PURE_DECL) { return 0; }
+  bits: u32 = 0;
+  en := p.effect_head;
+  while en != 0 {
+    b := EC_name(nodes[en].name);
+    if b != -1 { bits |= cast(u32)b; }
+    en = nodes[en].next;
+  }
+  return bits;
+}
+
+CTP_proc_checks_view_param_invariants :: (nodes: [] const AG_Node, types: [] const AG_Type, pid: int, param_idx: int) -> bool #export_c #effects(reads, writes, traps) {
+  if pid < 1 || pid >= nodes.count || param_idx < 0 { return false; }
+  p := nodes[pid];
+  if AG_has_flag(p.flags, AG_F_FLAG2) { return false; }
+  prm := p.head;
+  for _: 0..<param_idx { prm = nodes[prm].next; }
+  pt := types[nodes[prm].type];
+  if pt.kind != AG_KIND_VIEW || pt.length != 0 { return false; }
+  if !CTP_type_has_struct_invariant(nodes, types, pt.elem) { return false; }
+  if AG_has_flag(p.flags, AG_F_EFFECT_PRESENT) && (CTP_declared_effects(nodes, pid) & cast(u32)32) == 0 {
+    return false;
+  }
+  return true;
+}
+
+CTP_type_holds_borrow_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  t := types[cur];
+  if t.kind == AG_KIND_VIEW || t.kind == AG_KIND_STRING || t.kind == AG_KIND_VOID || t.kind == AG_KIND_INVALID {
+    return true;
+  }
+  st := CTP_add_int(seen, sn, cur);
+  if st <= 0 { return st < 0; }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL {
+    return CTP_type_holds_borrow_rec(nodes, types, t.elem, seen, sn);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return CTP_type_holds_borrow_rec(nodes, types, t.elem, seen, sn) || CTP_type_holds_borrow_rec(nodes, types, t.sum_error, seen, sn);
+  }
+  if t.decl < 1 { return false; }
+  if t.kind == AG_KIND_STRUCT {
+    f := nodes[t.decl].head;
+    while f != 0 {
+      if CTP_type_holds_borrow_rec(nodes, types, nodes[f].type, seen, sn) { return true; }
+      f = nodes[f].next;
+    }
+  } else if t.kind == AG_KIND_UNION {
+    v := nodes[t.decl].head;
+    while v != 0 {
+      vt := nodes[v].type;
+      vk := types[vt].kind;
+      if vk != AG_KIND_INVALID && vk != AG_KIND_VOID && CTP_type_holds_borrow_rec(nodes, types, vt, seen, sn) { return true; }
+      v = nodes[v].next;
+    }
+  }
+  return false;
+}
+
+CTP_holds_borrow :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #effects(reads, writes, traps) {
+  if types[tid].kind == AG_KIND_PARAM { return false; }
+  seen: [64]int;
+  sn: [1]int;
+  return CTP_type_holds_borrow_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+CTP_borrowed_place :: (nodes: [] const AG_Node, types: [] const AG_Type, eid: int) -> bool #effects(reads, traps) {
+  cur := eid;
+  while nodes[cur].kind == AG_TAG_EXPR_FIELD || nodes[cur].kind == AG_TAG_EXPR_INDEX {
+    e := nodes[cur];
+    if e.kind == AG_TAG_EXPR_INDEX {
+      lk := types[nodes[e.a].type].kind;
+      if lk == AG_KIND_VIEW || lk == AG_KIND_STRING { return true; }
+    }
+    cur = e.a;
+  }
+  return false;
+}
+
+CTP_forbidden_effect_names :: (out: [] CTP_Out, disallowed: u32) -> string #effects(reads, writes, traps) {
+  names := [7]string.["io", "foreign", "writes", "unsafe", "clock", "suspends", "allocates"];
+  bits  := [7]u32.[1, 2, 32, 512, 1024, 2048, 4096];
+  parts: [14]string;
+  pn := 0;
+  for i: 0..<names.count {
+    if (disallowed & bits[i]) != 0 {
+      if pn > 0 {
+        parts[pn] = ", ";
+        pn += 1;
+      }
+      parts[pn] = names[i];
+      pn += 1;
+    }
+  }
+  if pn == 0 { return "disallowed capability"; }
+  return CTP_join(out, parts[0..<pn]);
+}
+
+CTP_scan_fail :: (sc: [] CTP_Scan, loc: AG_Loc, why: string) #effects(reads, writes, traps) {
+  if sc[0].has_fail { return; }
+  sc[0].has_fail = true;
+  sc[0].witness = loc;
+  sc[0].reason = why;
+}
+
+CTP_scan_add :: (list: [] int, count: [] int, id: int, out: [] CTP_Out) -> bool #effects(reads, writes, traps) {
+  ad := CTP_add_int(list, count, id);
+  if ad < 0 {
+    out[0].overflow = true;
+    return false;
+  }
+  return ad > 0;
+}
+
+CTP_scan_proc :: (sc: [] CTP_Scan, nodes: [] const AG_Node, types: [] const AG_Type, callee_id: int, call_loc: AG_Loc, out: [] CTP_Out) #effects(reads, writes, traps) {
+  if callee_id == 0 || sc[0].has_fail { return; }
+  p := nodes[callee_id];
+  disallowed := CT_disallowed_observer_bits(CTP_declared_effects(nodes, callee_id));
+  if AG_has_flag(p.flags, AG_F_FLAG2) {
+    if (disallowed & (cast(u32)2 ^ 0xFFFFFFFF)) != 0 {
+      fn := CTP_forbidden_effect_names(out, disallowed);
+      ps := [5]string.["calls #foreign procedure '", p.name, "' with '", fn, "'"];
+      CTP_scan_fail(sc, call_loc, CTP_join(out, ps[..]));
+    } else {
+      ps := [3]string.["calls #foreign procedure '", p.name, "'"];
+      CTP_scan_fail(sc, call_loc, CTP_join(out, ps[..]));
+    }
+    return;
+  }
+  if disallowed != 0 {
+    fn := CTP_forbidden_effect_names(out, disallowed);
+    ps := [4]string.["calls '", p.name, "' whose #effects allow ", fn];
+    CTP_scan_fail(sc, call_loc, CTP_join(out, ps[..]));
+    return;
+  }
+  vp_n := [1]int.[sc[0].vp_n];
+  fresh := CTP_scan_add(sc[0].vp, vp_n[..], callee_id, out);
+  sc[0].vp_n = vp_n[0];
+  if !fresh { return; }
+  cc := p.contract_head;
+  while cc != 0 {
+    CTP_scan_expr(sc, nodes, types, nodes[cc].a, call_loc, out);
+    cc = nodes[cc].next;
+  }
+  CTP_scan_stmt(sc, nodes, types, p.b, call_loc, p.name, out);
+}
+
+CTP_scan_expr :: (sc: [] CTP_Scan, nodes: [] const AG_Node, types: [] const AG_Type, eid: int, root_loc: AG_Loc, out: [] CTP_Out) #effects(reads, writes, traps) {
+  if eid == 0 || sc[0].has_fail { return; }
+  e := nodes[eid];
+  at := ifx root_loc.line != 0 then root_loc else e.loc;
+  if e.kind == AG_TAG_EXPR_IDENT && e.constant != 0 {
+    ce := nodes[e.constant].a;
+    if ce != 0 {
+      vc_n := [1]int.[sc[0].vc_n];
+      fresh := CTP_scan_add(sc[0].vc, vc_n[..], ce, out);
+      sc[0].vc_n = vc_n[0];
+      if fresh { CTP_scan_expr(sc, nodes, types, ce, at, out); }
+    }
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_CALL {
+    if AG_has_flag(e.flags, AG_F_BUILTIN_PRINT) {
+      CTP_scan_fail(sc, at, "performs I/O via 'print'");
+      return;
+    }
+    if e.byte_intrinsic == CTP_BYTE_SECURE_ZERO {
+      CTP_scan_fail(sc, at, "mutates memory via 'secure_zero'");
+      return;
+    }
+    CTP_scan_proc(sc, nodes, types, e.proc, at, out);
+  }
+  if e.kind == AG_TAG_EXPR_STRUCT {
+    td := types[e.type].decl;
+    if types[e.type].kind == AG_KIND_STRUCT && td >= 1 {
+      vs_n := [1]int.[sc[0].vs_n];
+      fresh := CTP_scan_add(sc[0].vs, vs_n[..], td, out);
+      sc[0].vs_n = vs_n[0];
+      if fresh {
+        inv := nodes[td].contract_head;
+        while inv != 0 {
+          CTP_scan_expr(sc, nodes, types, nodes[inv].a, at, out);
+          inv = nodes[inv].next;
+        }
+      }
+    }
+  }
+  CTP_scan_expr(sc, nodes, types, e.a, root_loc, out);
+  CTP_scan_expr(sc, nodes, types, e.b, root_loc, out);
+  CTP_scan_expr(sc, nodes, types, e.c, root_loc, out);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    a := e.head;
+    while a != 0 {
+      CTP_scan_expr(sc, nodes, types, a, root_loc, out);
+      a = nodes[a].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      CTP_scan_expr(sc, nodes, types, nodes[fi].a, root_loc, out);
+      fi = nodes[fi].next;
+    }
+  }
+}
+
+CTP_scan_stmt :: (sc: [] CTP_Scan, nodes: [] const AG_Node, types: [] const AG_Type, sid: int, call_loc: AG_Loc, via: string, out: [] CTP_Out) #effects(reads, writes, traps) {
+  if sid == 0 || sc[0].has_fail { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_TRANSACTION {
+    ps := [3]string.["enters #transaction via '", via, "'"];
+    CTP_scan_fail(sc, call_loc, CTP_join(out, ps[..]));
+    return;
+  }
+  if s.kind == AG_TAG_STMT_LEASE {
+    ps := [3]string.["enters #lease via '", via, "'"];
+    CTP_scan_fail(sc, call_loc, CTP_join(out, ps[..]));
+    return;
+  }
+  if s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    ps := [3]string.["enters parallel_for ('writes') via '", via, "'"];
+    CTP_scan_fail(sc, call_loc, CTP_join(out, ps[..]));
+    return;
+  }
+  if s.kind == AG_TAG_STMT_VAR && AG_has_flag(s.flags, AG_F_FLAG) {
+    ps := [3]string.["uses uninitialized '= ---' ('unsafe') via '", via, "'"];
+    CTP_scan_fail(sc, call_loc, CTP_join(out, ps[..]));
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN && CTP_borrowed_place(nodes, types, s.c) {
+    ps := [3]string.["mutates state ('writes') via '", via, "'"];
+    CTP_scan_fail(sc, call_loc, CTP_join(out, ps[..]));
+    return;
+  }
+  CTP_scan_expr(sc, nodes, types, s.a, call_loc, out);
+  CTP_scan_expr(sc, nodes, types, s.b, call_loc, out);
+  inv := s.contract_head;
+  while inv != 0 {
+    CTP_scan_expr(sc, nodes, types, nodes[inv].a, call_loc, out);
+    inv = nodes[inv].next;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    CTP_scan_expr(sc, nodes, types, s.c, call_loc, out);
+  } else if s.kind == AG_TAG_STMT_BLOCK {
+    c := s.head;
+    while c != 0 {
+      CTP_scan_stmt(sc, nodes, types, c, call_loc, via, out);
+      c = nodes[c].next;
+    }
+  } else if s.kind == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 {
+      CTP_scan_expr(sc, nodes, types, nodes[arm].d, call_loc, out);
+      CTP_scan_stmt(sc, nodes, types, nodes[arm].b, call_loc, via, out);
+      arm = nodes[arm].next;
+    }
+  } else if s.kind != AG_TAG_STMT_VAR {
+    CTP_scan_stmt(sc, nodes, types, s.c, call_loc, via, out);
+    CTP_scan_stmt(sc, nodes, types, s.d, call_loc, via, out);
+  }
+}
+
+CTP_own_traps :: (own_effects: u8, wrapping: bool) -> bool #pure {
+  return (own_effects & cast(u8)2) != 0 || (!wrapping && (own_effects & cast(u8)4) != 0);
+}
+
+CTP_expr_traps :: (nodes: [] const AG_Node, types: [] const AG_Type, eid: int, wrapping: bool, seen: [] int, sn: [] int, out: [] CTP_Out) -> bool #effects(reads, writes, traps) {
+  if eid == 0 { return false; }
+  e := nodes[eid];
+  if CTP_own_traps(e.own_effects, wrapping) { return true; }
+  if e.kind == AG_TAG_EXPR_INDEX || e.kind == AG_TAG_EXPR_SLICE { return true; }
+  is_int_ty := types[e.type].kind == AG_KIND_INTEGER;
+  if e.kind == AG_TAG_EXPR_CAST && is_int_ty && !AG_has_flag(e.flags, AG_F_FLAG) { return true; }
+  if e.kind == AG_TAG_EXPR_BINARY && is_int_ty {
+    if e.op == CTP_TOK_SLASH || e.op == CTP_TOK_PERCENT || e.op == CTP_TOK_SHL || e.op == CTP_TOK_SHR { return true; }
+    if !wrapping && (e.op == CTP_TOK_PLUS || e.op == CTP_TOK_MINUS || e.op == CTP_TOK_STAR) { return true; }
+  }
+  if e.kind == AG_TAG_EXPR_UNARY {
+    if e.op == CTP_TOK_BANG && AG_has_flag(e.flags, AG_F_FLAG) { return true; }
+    if e.op == CTP_TOK_MINUS && is_int_ty && !wrapping { return true; }
+  }
+  if e.kind == AG_TAG_EXPR_STRUCT && CTP_type_has_struct_invariant(nodes, types, e.type) { return true; }
+  if e.kind == AG_TAG_EXPR_CALL && e.proc != 0 {
+    cp := nodes[e.proc];
+    if cp.contract_head != 0 || CTP_type_has_struct_invariant(nodes, types, cp.type) { return true; }
+    nprm := AG_list_count(nodes, cp.head, nodes.count);
+    for idx: 0..<nprm {
+      if CTP_proc_checks_view_param_invariants(nodes, types, e.proc, idx) { return true; }
+    }
+    if AG_has_flag(cp.flags, AG_F_FLAG2) && (CTP_declared_effects(nodes, e.proc) & cast(u32)8) != 0 { return true; }
+    if CTP_scan_add(seen, sn, e.proc, out) && CTP_stmt_traps(nodes, types, cp.b, wrapping, seen, sn, out) { return true; }
+  }
+  if CTP_expr_traps(nodes, types, e.a, wrapping, seen, sn, out) || CTP_expr_traps(nodes, types, e.b, wrapping, seen, sn, out) || CTP_expr_traps(nodes, types, e.c, wrapping, seen, sn, out) {
+    return true;
+  }
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    a := e.head;
+    while a != 0 {
+      if CTP_expr_traps(nodes, types, a, wrapping, seen, sn, out) { return true; }
+      a = nodes[a].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      if CTP_expr_traps(nodes, types, nodes[fi].a, wrapping, seen, sn, out) { return true; }
+      fi = nodes[fi].next;
+    }
+  }
+  return false;
+}
+
+CTP_stmt_traps :: (nodes: [] const AG_Node, types: [] const AG_Type, sid: int, wrapping: bool, seen: [] int, sn: [] int, out: [] CTP_Out) -> bool #effects(reads, writes, traps) {
+  if sid == 0 { return false; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_ASSERT || s.kind == AG_TAG_STMT_TRANSACTION || s.contract_head != 0 || CTP_own_traps(s.own_effects, wrapping) {
+    return true;
+  }
+  if s.kind == AG_TAG_STMT_VAR && s.a == 0 && !AG_has_flag(s.flags, AG_F_FLAG) && CTP_type_has_struct_invariant(nodes, types, s.type) {
+    return true;
+  }
+  if CTP_expr_traps(nodes, types, s.a, wrapping, seen, sn, out) || CTP_expr_traps(nodes, types, s.b, wrapping, seen, sn, out) {
+    return true;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN { return CTP_expr_traps(nodes, types, s.c, wrapping, seen, sn, out); }
+  if s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    if CTP_expr_traps(nodes, types, s.d, wrapping, seen, sn, out) { return true; }
+    return CTP_stmt_traps(nodes, types, s.c, wrapping, seen, sn, out);
+  }
+  if s.kind == AG_TAG_STMT_BLOCK {
+    c := s.head;
+    while c != 0 {
+      if CTP_stmt_traps(nodes, types, c, wrapping, seen, sn, out) { return true; }
+      c = nodes[c].next;
+    }
+    return false;
+  }
+  if s.kind == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 {
+      if CTP_expr_traps(nodes, types, nodes[arm].d, wrapping, seen, sn, out) || CTP_stmt_traps(nodes, types, nodes[arm].b, wrapping, seen, sn, out) {
+        return true;
+      }
+      arm = nodes[arm].next;
+    }
+    return false;
+  }
+  if s.kind == AG_TAG_STMT_VAR { return false; }
+  return CTP_stmt_traps(nodes, types, s.c, wrapping, seen, sn, out) || CTP_stmt_traps(nodes, types, s.d, wrapping, seen, sn, out);
+}
+
+CTP_proc_can_trap :: (nodes: [] const AG_Node, types: [] const AG_Type, root_id: int, wrapping: bool, out: [] CTP_Out) -> bool #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  _ = CTP_add_int(seen[..], sn[..], root_id);
+  return CTP_stmt_traps(nodes, types, nodes[root_id].b, wrapping, seen[..], sn[..], out);
+}
+
+CTP_kind_code :: (kind: int, proc_code: string) -> string #pure {
+  if kind == CT_KIND_STRUCT { return "E0930"; }
+  if kind == CT_KIND_LOOP { return "E0934"; }
+  return proc_code;
+}
+
+CTP_kind_ctx :: (kind: int) -> string #pure {
+  if kind == CT_KIND_STRUCT { return "struct #invariant"; }
+  if kind == CT_KIND_LOOP { return "loop #invariant"; }
+  return "procedure contracts";
+}
+
+CTP_walk_clause_expr :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  eid: int,
+  kind: int,
+  is_ensures: bool,
+  in_old: bool,
+  is_template: bool,
+  next_old: [] int,
+  out: [] CTP_Out
+) #effects(reads, writes, traps) {
+  if eid == 0 { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_TRY {
+    ps := [2]string.["'try' is not allowed inside ", CTP_kind_ctx(kind)];
+    CTP_fail(out, e.loc, CTP_kind_code(kind, "E0945"), CTP_join(out, ps[..]), CTP_TRY_FIX);
+  } else if e.kind == AG_TAG_EXPR_RUN {
+    ps := [2]string.["'#run' is not allowed inside ", CTP_kind_ctx(kind)];
+    CTP_fail(out, e.loc, CTP_kind_code(kind, "E0945"), CTP_join(out, ps[..]), "");
+  } else if e.kind == AG_TAG_EXPR_OLD {
+    if kind == CT_KIND_STRUCT {
+      CTP_fail(out, e.loc, "E0930", "old(expr) is not valid inside struct #invariant; inspect fields via 'self'", "");
+    } else if kind == CT_KIND_LOOP {
+      CTP_fail(out, e.loc, "E0934", "old(expr) is valid only inside procedure #ensures(...)", "");
+    } else {
+      if !is_ensures || in_old {
+        CTP_fail(out, e.loc, "E0945", "old(expr) is valid only directly inside #ensures(...)", "");
+      } else {
+        if LNP_type_is_linear(nodes, types, e.type) {
+          ps := [3]string.["old(expr) cannot snapshot move-only @linear value of type '", types[e.type].name, "'"];
+          CTP_fail(out, e.loc, "E0927", CTP_join(out, ps[..]), "snapshot non-linear scalar or value fields instead (e.g. old(ticket.slot) or old(ticket.epoch))");
+        } else if CTP_holds_borrow(nodes, types, e.type) {
+          ps := [3]string.["old(expr) cannot snapshot '", types[e.type].name, "' because it contains a borrowed view or string"];
+          CTP_fail(out, e.loc, "E0946", CTP_join(out, ps[..]), "snapshot owned scalar or value-aggregate expressions instead (e.g. old(view.count) or old(view[i]))");
+        }
+        if !is_template {
+          idx := next_old[0];
+          next_old[0] = idx + 1;
+          CTP_record_old(nodes, eid, idx, false, out);
+        }
+      }
+      CTP_walk_clause_expr(nodes, types, e.a, kind, is_ensures, true, is_template, next_old, out);
+      return;
+    }
+  }
+  CTP_walk_clause_expr(nodes, types, e.a, kind, is_ensures, in_old, is_template, next_old, out);
+  CTP_walk_clause_expr(nodes, types, e.b, kind, is_ensures, in_old, is_template, next_old, out);
+  CTP_walk_clause_expr(nodes, types, e.c, kind, is_ensures, in_old, is_template, next_old, out);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    a := e.head;
+    while a != 0 {
+      CTP_walk_clause_expr(nodes, types, a, kind, is_ensures, in_old, is_template, next_old, out);
+      a = nodes[a].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      CTP_walk_clause_expr(nodes, types, nodes[fi].a, kind, is_ensures, in_old, is_template, next_old, out);
+      fi = nodes[fi].next;
+    }
+  }
+}
+
+CTP_validate_clauses :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  contract_head: int,
+  kind: int,
+  owner_id: int,
+  next_old: [] int,
+  out: [] CTP_Out
+) #effects(reads, writes, traps) {
+  owner_name := nodes[owner_id].name;
+  is_template := kind != CT_KIND_PROC || AG_has_flag(nodes[owner_id].flags, AG_F_GENERIC);
+  vp: [64]int;
+  vs: [64]int;
+  vc: [64]int;
+  cl := contract_head;
+  while cl != 0 {
+    cn := nodes[cl];
+    eid := cn.a;
+    if nodes[eid].type != CTP_BOOL_TID {
+      eloc := ifx eid != 0 then nodes[eid].loc else cn.loc;
+      bmsg := ifx kind == CT_KIND_STRUCT then "struct #invariant clause requires bool" else ifx kind == CT_KIND_LOOP then "loop #invariant clause requires bool" else "contract clause requires bool";
+      CTP_fail(out, eloc, CTP_kind_code(kind, "E0944"), bmsg, "");
+      cl = cn.next;
+      continue;
+    }
+    ensures := AG_has_flag(cn.flags, AG_F_FLAG);
+    CTP_walk_clause_expr(nodes, types, eid, kind, ensures, false, is_template, next_old, out);
+    sc := [1]CTP_Scan.[CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]}];
+    CTP_scan_expr(sc[..], nodes, types, eid, AG_Loc.{}, out);
+    if sc[0].has_fail {
+      wloc := ifx sc[0].witness.line != 0 then sc[0].witness else cn.loc;
+      msg := "";
+      fix := "";
+      if kind == CT_KIND_STRUCT {
+        ps := [4]string.["struct #invariant on '", owner_name, "' exceeds observer effect bound (#effects(computes, reads, traps)): ", sc[0].reason];
+        msg = CTP_join(out, ps[..]);
+        fix = "keep struct #invariant expressions pure or read-only without state writes, I/O, #foreign, clock, unsafe, #transaction, or #lease";
+      } else if kind == CT_KIND_LOOP {
+        ps := [2]string.["loop #invariant exceeds observer effect bound (#effects(computes, reads, traps)): ", sc[0].reason];
+        msg = CTP_join(out, ps[..]);
+        fix = "keep loop #invariant expressions pure or read-only without state writes, I/O, #foreign, clock, unsafe, #transaction, or #lease";
+      } else {
+        tag := ifx ensures then "#ensures" else "#requires";
+        ps := [5]string.[tag, " on '", owner_name, "' exceeds observer effect bound (#effects(computes, reads, traps)): ", sc[0].reason];
+        msg = CTP_join(out, ps[..]);
+        fix = "keep contract expressions pure or read-only without state writes, I/O, #foreign, clock, unsafe, #transaction, or #lease";
+      }
+      CTP_fail(out, wloc, CTP_kind_code(kind, "E0947"), msg, fix);
+    }
+    cl = cn.next;
+  }
+}
+
+CTP_check_profile :: (kind: int, loc: AG_Loc, opts: CTP_Opts, out: [] CTP_Out) -> bool #effects(reads, writes, traps) {
+  if opts.metal {
+    msg := ifx kind == CT_KIND_STRUCT then "struct #invariant clauses are outside the Metal scalar profile" else ifx kind == CT_KIND_LOOP then "loop #invariant clauses are outside the Metal scalar profile" else "procedure contracts are outside the Metal scalar profile";
+    CTP_fail(out, loc, "E0377", msg, CTP_METAL_FIX);
+    return false;
+  }
+  if opts.quantity_device {
+    msg := ifx kind == CT_KIND_STRUCT then "struct #invariant clauses are not qualified for device output" else ifx kind == CT_KIND_LOOP then "loop #invariant clauses are not qualified for device output" else "procedure contracts are not qualified for device output";
+    CTP_fail(out, loc, CTP_kind_code(kind, "E0944"), msg, "");
+    return false;
+  }
+  return true;
+}
+
+CTP_validate_struct_invariants :: (nodes: [] AG_Node, types: [] const AG_Type, did: int, opts: CTP_Opts, out: [] CTP_Out) #effects(reads, writes, traps) {
+  d := nodes[did];
+  if d.contract_head == 0 { return; }
+  if !CTP_check_profile(CT_KIND_STRUCT, nodes[d.contract_head].loc, opts, out) { return; }
+  dummy_old: [1]int;
+  CTP_validate_clauses(nodes, types, d.contract_head, CT_KIND_STRUCT, did, dummy_old[..], out);
+}
+
+CTP_validate_no_uninit :: (nodes: [] const AG_Node, types: [] const AG_Type, sid: int, out: [] CTP_Out) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_VAR {
+    if AG_has_flag(s.flags, AG_F_FLAG) && CTP_type_has_struct_invariant(nodes, types, s.type) {
+      ps := [5]string.["cannot use uninitialized '= ---' for '", s.name, "' of type '", types[s.type].name, "' because it enforces struct #invariant(...)"];
+      fx := [3]string.["initialize '", s.name, "' with a checked struct literal or default value"];
+      CTP_fail(out, s.loc, "E0930", CTP_join(out, ps[..]), CTP_join(out, fx[..]));
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN { return; }
+  if s.kind == AG_TAG_STMT_BLOCK {
+    c := s.head;
+    while c != 0 {
+      CTP_validate_no_uninit(nodes, types, c, out);
+      c = nodes[c].next;
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 {
+      CTP_validate_no_uninit(nodes, types, nodes[arm].b, out);
+      arm = nodes[arm].next;
+    }
+    return;
+  }
+  CTP_validate_no_uninit(nodes, types, s.c, out);
+  if s.kind == AG_TAG_STMT_IF {
+    CTP_validate_no_uninit(nodes, types, s.d, out);
+  }
+}
+
+CTP_validate_loop_invariants :: (nodes: [] AG_Node, types: [] const AG_Type, sid: int, opts: CTP_Opts, out: [] CTP_Out) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  s := nodes[sid];
+  if s.contract_head != 0 {
+    if !CTP_check_profile(CT_KIND_LOOP, nodes[s.contract_head].loc, opts, out) { return; }
+    dummy_old: [1]int;
+    CTP_validate_clauses(nodes, types, s.contract_head, CT_KIND_LOOP, sid, dummy_old[..], out);
+  }
+  if s.kind == AG_TAG_STMT_VAR || s.kind == AG_TAG_STMT_ASSIGN { return; }
+  if s.kind == AG_TAG_STMT_BLOCK {
+    c := s.head;
+    while c != 0 {
+      CTP_validate_loop_invariants(nodes, types, c, opts, out);
+      c = nodes[c].next;
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 {
+      CTP_validate_loop_invariants(nodes, types, nodes[arm].b, opts, out);
+      arm = nodes[arm].next;
+    }
+    return;
+  }
+  CTP_validate_loop_invariants(nodes, types, s.c, opts, out);
+  if s.kind == AG_TAG_STMT_IF {
+    CTP_validate_loop_invariants(nodes, types, s.d, opts, out);
+  }
+}
+
+CTP_validate_proc_contracts :: (nodes: [] AG_Node, types: [] const AG_Type, pid: int, opts: CTP_Opts, out: [] CTP_Out) #effects(reads, writes, traps) {
+  p := nodes[pid];
+  foreign := AG_has_flag(p.flags, AG_F_FLAG2);
+  if AG_has_flag(p.flags, AG_F_PROVE_DECL) {
+    ploc := ifx p.prove_loc.line != 0 then p.prove_loc else p.loc;
+    is_dev := opts.metal || opts.cuda || opts.metal_compute || opts.quantity_device;
+    decl_bits := CTP_declared_effects(nodes, pid);
+    if CT_prove_admit(foreign, is_dev, AG_has_flag(p.flags, AG_F_EFFECT_PRESENT), AG_has_flag(p.flags, AG_F_PURE_DECL), decl_bits) != CT_OK {
+      if foreign {
+        ps := [3]string.["#prove cannot be applied to #foreign procedure '", p.name, "'"];
+        CTP_fail(out, ploc, "E0934", CTP_join(out, ps[..]), "specify #requires/#ensures contracts on the #foreign declaration and #prove its Coax callers");
+      } else if is_dev {
+        CTP_fail(out, ploc, "E0934", "#prove is not supported on device compilation profiles", "");
+      } else {
+        bad := CT_prove_disallowed_bits(decl_bits);
+        eloc := ifx p.effect_loc.line != 0 then p.effect_loc else ploc;
+        fn := CTP_forbidden_effect_names(out, bad);
+        ps := [4]string.["#prove procedure '", p.name, "' cannot declare impure effect(s) ", fn];
+        CTP_fail(out, eloc, "E0934", CTP_join(out, ps[..]), "#prove procedures must stay within #effects(computes, reads, writes, traps, borrows)");
+      }
+    }
+  }
+  refusal_only := AG_has_flag(p.flags, AG_F_REFUSAL_ONLY);
+  if p.contract_head != 0 || refusal_only {
+    pl_loc := ifx p.contract_head != 0 then nodes[p.contract_head].loc else p.loc;
+    if !CTP_check_profile(CT_KIND_PROC, pl_loc, opts, out) { return; }
+  }
+  if refusal_only {
+    is_main_p := p.name == "main";
+    is_void_p := p.type == CTP_VOID_TID;
+    if CT_refusal_only_admit(foreign, is_main_p, is_void_p, CTP_proc_can_trap(nodes, types, pid, opts.wrapping, out)) != CT_OK {
+      if foreign {
+        ps := [3]string.["#refusal_only cannot be applied to #foreign procedure '", p.name, "'"];
+        CTP_fail(out, p.loc, "E0944", CTP_join(out, ps[..]), "remove #refusal_only from the #foreign declaration");
+      } else if is_main_p {
+        CTP_fail(out, p.loc, "E0944", "#refusal_only cannot be applied to 'main'", "");
+      } else {
+        ps := [3]string.["#refusal_only on void procedure '", p.name, "' requires a trapping path"];
+        CTP_fail(out, p.loc, "E0944", CTP_join(out, ps[..]), "normal void returns already count as committed; remove #refusal_only or trap with #assert");
+      }
+    }
+  }
+  next_old: [1]int;
+  CTP_validate_clauses(nodes, types, p.contract_head, CT_KIND_PROC, pid, next_old[..], out);
+  if next_old[0] > 0 {
+    CTP_record_old(nodes, pid, next_old[0], true, out);
+  }
+}
+
+CTP_run_struct :: (nodes: [] AG_Node, types: [] const AG_Type, did: int, opts: CTP_Opts, failed: [] int, fn: [] int, out: [] CTP_Out) #effects(reads, writes, traps) {
+  orig := nodes[did].origin;
+  if CTP_origin_failed(failed, fn[0], orig) { return; }
+  prev := out[0].diag_count;
+  CTP_validate_struct_invariants(nodes, types, did, opts, out);
+  if out[0].diag_count != prev { CTP_mark_origin_failed(failed, fn, orig, out); }
+}
+
+CTP_run_proc :: (nodes: [] AG_Node, types: [] const AG_Type, pid: int, opts: CTP_Opts, failed: [] int, fn: [] int, out: [] CTP_Out) #effects(reads, writes, traps) {
+  orig := nodes[pid].origin;
+  if CTP_origin_failed(failed, fn[0], orig) { return; }
+  prev := out[0].diag_count;
+  CTP_validate_proc_contracts(nodes, types, pid, opts, out);
+  body_id := nodes[pid].b;
+  CTP_validate_no_uninit(nodes, types, body_id, out);
+  CTP_validate_loop_invariants(nodes, types, body_id, opts, out);
+  if out[0].diag_count != prev { CTP_mark_origin_failed(failed, fn, orig, out); }
+}
+
+CTP_admit :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  has_contracts: bool,
+  opts: CTP_Opts,
+  diags: [] AG_Diag,
+  bytes: [] u8,
+  old_writes: [] CTP_OldWrite
+) -> CTP_Result #export_c #effects(reads, writes, traps) {
+  if nodes.count < CTP_MIN_NODES || types.count < CTP_MIN_TYPES {
+    return CTP_Result.{ok = false, capacity_exceeded = true};
+  }
+  if !has_contracts { return CTP_Result.{ok = true}; }
+
+  out: [1]CTP_Out;
+  out[0] = CTP_Out.{diags = diags, bytes = bytes, old_writes = old_writes};
+
+  failed_structs: [64]int;
+  fs_n: [1]int;
+  cur := nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_STRUCT && !AG_has_flag(n.flags, AG_F_GENERIC) {
+      CTP_run_struct(nodes, types, cur, opts, failed_structs[..], fs_n[..], out[..]);
+    }
+    cur = n.next;
+  }
+  inst := nodes[1].chain;
+  while inst != 0 {
+    n := nodes[inst];
+    if n.kind == AG_TAG_STRUCT {
+      CTP_run_struct(nodes, types, inst, opts, failed_structs[..], fs_n[..], out[..]);
+    }
+    inst = n.chain;
+  }
+
+  failed_procs: [64]int;
+  fp_n: [1]int;
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_PROC && !AG_has_flag(n.flags, AG_F_GENERIC) {
+      CTP_run_proc(nodes, types, cur, opts, failed_procs[..], fp_n[..], out[..]);
+    }
+    cur = n.next;
+  }
+  inst = nodes[1].chain;
+  while inst != 0 {
+    n := nodes[inst];
+    if n.kind == AG_TAG_PROC {
+      CTP_run_proc(nodes, types, inst, opts, failed_procs[..], fp_n[..], out[..]);
+    }
+    inst = n.chain;
+  }
+
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_PROC && AG_has_flag(n.flags, AG_F_GENERIC) && AG_has_flag(n.flags, AG_F_PROVE_DECL) {
+      CTP_validate_proc_contracts(nodes, types, cur, opts, out[..]);
+    }
+    cur = n.next;
+  }
+
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_CHECK {
+      body_id := nodes[n.a].b;
+      CTP_validate_no_uninit(nodes, types, body_id, out[..]);
+      CTP_validate_loop_invariants(nodes, types, body_id, opts, out[..]);
+    }
+    cur = n.next;
+  }
+
+  return CTP_Result.{
+    ok = out[0].diag_count == 0 && !out[0].overflow,
+    diag_count = out[0].diag_count,
+    byte_count = out[0].byte_count,
+    old_write_count = out[0].old_write_count,
+    capacity_exceeded = out[0].overflow
+  };
+}
+
+#test "CTP helpers, struct invariant queries, view param invariants, borrow checks, and effect names" {
+  ns: [48]AG_Node;
+  ts: [32]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  diags: [32]AG_Diag;
+  bytes: [4096]u8;
+  ows: [16]CTP_OldWrite;
+  out := [1]CTP_Out.[CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]}];
+
+  // 1) Capacity & helper edge cases (join overflow, fail overflow, record_old overflow, scan_add, origin helpers)
+  small_out := [1]CTP_Out.[CTP_Out.{diags = diags[0..<0], bytes = bytes[0..<2], old_writes = ows[0..<0]}];
+  p_long := [1]string.["abcd"];
+  #assert CTP_join(small_out[..], p_long[..]).count == 0 && small_out[0].overflow;
+  small_out[0].overflow = false;
+  CTP_fail(small_out[..], AG_Loc.{line = 1}, "E0930", "m", "f");
+  #assert small_out[0].overflow && small_out[0].diag_count == 0;
+  small_out[0].overflow = false;
+  CTP_record_old(ns[..], 2, 7, false, small_out[..]);
+  #assert ns[2].old_index == 7 && small_out[0].overflow;
+  small_out[0].overflow = false;
+  lst: [2]int; ln: [1]int;
+  #assert !CTP_scan_add(lst[0..<0], ln[..], 5, small_out[..]) && small_out[0].overflow;
+  small_out[0].overflow = false;
+  #assert CTP_scan_add(lst[..], ln[..], 5, small_out[..]) && !CTP_scan_add(lst[..], ln[..], 5, small_out[..]) && !small_out[0].overflow;
+  CTP_mark_origin_failed(lst[0..<0], ln[..], 0, small_out[..]);
+  #assert !small_out[0].overflow && !CTP_origin_failed(lst[..], ln[0], 0);
+  CTP_mark_origin_failed(lst[0..<1], ln[..], 9, small_out[..]);
+  #assert small_out[0].overflow;
+  #assert CTP_origin_failed(lst[..], ln[0], 5) && !CTP_origin_failed(lst[..], ln[0], 9);
+
+  // 2) CTP_forbidden_effect_names across 0, single, and all 7 bits
+  #assert CTP_forbidden_effect_names(out[..], 0) == "disallowed capability";
+  #assert CTP_forbidden_effect_names(out[..], 1) == "io";
+  #assert CTP_forbidden_effect_names(out[..], 7715) == "io, foreign, writes, unsafe, clock, suspends, allocates";
+
+  // 3) CTP_type_has_struct_invariant across all composite kinds, physical carrier, decl==1, cycle, and bounds
+  #assert !CTP_type_has_struct_invariant(ns[..], ts[..], 0) && !CTP_type_has_struct_invariant(ns[..], ts[..], 32);
+  #assert !CTP_type_has_struct_invariant(ns[..], ts[..], 11);
+  ns[10] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "InvS", contract_head = 10};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, name = "InvS"}; // decl == 1!
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0, name = "NoDeclS"};
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, type = 11, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, type = 16};
+  ns[13] = AG_Node.{kind = AG_TAG_STRUCT, name = "WrapS", head = 11};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, decl = 13, name = "WrapS"};
+  ts[19] = AG_Type.{kind = AG_KIND_ARRAY, elem = 16};
+  ts[20] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 16};
+  ts[21] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 16};
+  ts[22] = AG_Type.{kind = AG_KIND_RESULT, elem = 16, sum_error = 11};
+  ns[14] = AG_Node.{kind = AG_TAG_VARIANT, type = 1, next = 15};
+  ns[15] = AG_Node.{kind = AG_TAG_VARIANT, type = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_UNION, head = 14};
+  ts[23] = AG_Type.{kind = AG_KIND_UNION, decl = 16};
+  ts[24] = AG_Type.{kind = AG_KIND_VIEW, elem = 16};
+  ts[25] = AG_Type.{kind = AG_KIND_PARAM};
+  ts[26] = AG_Type.{kind = AG_KIND_INTEGER, carrier = 16}; // physical -> 16!
+  ts[27] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 27}; // self-cycle -> false!
+  #assert CTP_type_has_struct_invariant(ns[..], ts[..], 16) && !CTP_type_has_struct_invariant(ns[..], ts[..], 17);
+  #assert CTP_type_has_struct_invariant(ns[..], ts[..], 18) && CTP_type_has_struct_invariant(ns[..], ts[..], 19);
+  #assert CTP_type_has_struct_invariant(ns[..], ts[..], 20) && CTP_type_has_struct_invariant(ns[..], ts[..], 21);
+  #assert CTP_type_has_struct_invariant(ns[..], ts[..], 22) && CTP_type_has_struct_invariant(ns[..], ts[..], 23);
+  #assert !CTP_type_has_struct_invariant(ns[..], ts[..], 24) && !CTP_type_has_struct_invariant(ns[..], ts[..], 25);
+  #assert CTP_type_has_struct_invariant(ns[..], ts[..], 26) && !CTP_type_has_struct_invariant(ns[..], ts[..], 27);
+  seen0: [1]int; sn0: [1]int;
+  #assert CTP_type_has_inv_rec(ns[..], ts[..], 18, seen0[0..<0], sn0[..]); // overflow -> conservative true!
+  #assert !CTP_type_has_inv_rec(ns[..], ts[..], 0, seen0[..], sn0[..]);
+
+  // 4) CTP_declared_effects & CTP_proc_checks_view_param_invariants across all branches
+  ts[28] = AG_Type.{kind = AG_KIND_VIEW, length = 0, elem = 16, name = "[] InvS"};
+  ts[29] = AG_Type.{kind = AG_KIND_VIEW, length = 1, elem = 16, name = "[] const InvS"};
+  ts[30] = AG_Type.{kind = AG_KIND_VIEW, length = 0, elem = 11, name = "[] int"};
+  ns[17] = AG_Node.{kind = AG_TAG_PARAM, type = 11, next = 18};
+  ns[18] = AG_Node.{kind = AG_TAG_PARAM, type = 28, next = 19};
+  ns[19] = AG_Node.{kind = AG_TAG_PARAM, type = 29, next = 20};
+  ns[20] = AG_Node.{kind = AG_TAG_PARAM, type = 30};
+  ns[21] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "computes", next = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "writes", next = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "bogus"};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, head = 17, flags = AG_F_EFFECT_PRESENT, effect_head = 21}; // pid == 1!
+  ns[10] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE};
+  ns[24] = AG_Node.{kind = AG_TAG_STRUCT, name = "InvS", contract_head = 10};
+  ts[16].decl = 24;
+  #assert CTP_declared_effects(ns[..], 1) == 32;
+  #assert !CTP_proc_checks_view_param_invariants(ns[..], ts[..], 0, 1);
+  #assert !CTP_proc_checks_view_param_invariants(ns[..], ts[..], 48, 1);
+  #assert !CTP_proc_checks_view_param_invariants(ns[..], ts[..], 1, -1);
+  #assert !CTP_proc_checks_view_param_invariants(ns[..], ts[..], 1, 4);
+  #assert !CTP_proc_checks_view_param_invariants(ns[..], ts[..], 1, 0); // non-view
+  #assert CTP_proc_checks_view_param_invariants(ns[..], ts[..], 1, 1);  // [] InvS with writes!
+  #assert !CTP_proc_checks_view_param_invariants(ns[..], ts[..], 1, 2); // [] const InvS
+  #assert !CTP_proc_checks_view_param_invariants(ns[..], ts[..], 1, 3); // [] int (no inv)
+  ns[1].flags = AG_F_EFFECT_PRESENT | AG_F_PURE_DECL;
+  #assert CTP_declared_effects(ns[..], 1) == 0 && !CTP_proc_checks_view_param_invariants(ns[..], ts[..], 1, 1);
+  ns[1].flags = 0; // no effect_present -> defaults to mutable!
+  #assert CTP_proc_checks_view_param_invariants(ns[..], ts[..], 1, 1);
+  ns[1].flags = AG_F_FLAG2; // #foreign -> false!
+  #assert !CTP_proc_checks_view_param_invariants(ns[..], ts[..], 1, 1);
+
+  // 5) CTP_holds_borrow & CTP_borrowed_place across all branches
+  #assert !CTP_holds_borrow(ns[..], ts[..], 25); // PARAM -> false
+  #assert CTP_holds_borrow(ns[..], ts[..], 0) && CTP_holds_borrow(ns[..], ts[..], 1); // INVALID & VOID -> true
+  #assert CTP_holds_borrow(ns[..], ts[..], 3) && CTP_holds_borrow(ns[..], ts[..], 30); // STRING & VIEW -> true
+  #assert !CTP_holds_borrow(ns[..], ts[..], 2) && !CTP_holds_borrow(ns[..], ts[..], 11); // BOOL & INT -> false
+  #assert !CTP_holds_borrow(ns[..], ts[..], 27); // cycle of optional -> false
+  sn1: [1]int;
+  #assert CTP_type_holds_borrow_rec(ns[..], ts[..], 27, seen0[0..<0], sn1[..]); // overflow -> true
+  // Struct with decl==1 & union with vt==0, vt==1, vt==2 (all non-borrow) vs vt==3 (string borrow)!
+  ns[25] = AG_Node.{kind = AG_TAG_FIELD, type = 11, next = 26};
+  ns[26] = AG_Node.{kind = AG_TAG_FIELD, type = 3};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 25};
+  ts[31] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  #assert CTP_holds_borrow(ns[..], ts[..], 31) && !CTP_holds_borrow(ns[..], ts[..], 17);
+  ts[19].elem = 3; ts[20].elem = 11; ts[21] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 3};
+  ts[22] = AG_Type.{kind = AG_KIND_RESULT, elem = 3, sum_error = 11};
+  #assert CTP_holds_borrow(ns[..], ts[..], 19) && !CTP_holds_borrow(ns[..], ts[..], 20);
+  #assert CTP_holds_borrow(ns[..], ts[..], 21) && CTP_holds_borrow(ns[..], ts[..], 22);
+  ns[27] = AG_Node.{kind = AG_TAG_VARIANT, type = 0, next = 28};
+  ns[28] = AG_Node.{kind = AG_TAG_VARIANT, type = 1, next = 29};
+  ns[29] = AG_Node.{kind = AG_TAG_VARIANT, type = 2}; // vt == 2 (bool)!
+  ns[1] = AG_Node.{kind = AG_TAG_UNION, head = 27};
+  ts[23] = AG_Type.{kind = AG_KIND_UNION, decl = 1};
+  #assert !CTP_holds_borrow(ns[..], ts[..], 23);
+  ns[29].type = 3;
+  #assert CTP_holds_borrow(ns[..], ts[..], 23);
+  // CTP_borrowed_place: 0, ident, array[i].f (false), view[i].f (true), str[i] (true)
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 19}; // array
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 30, type = 11};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 31, type = 11};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 30}; // view
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 33, type = 11};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 34, type = 11};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 3};  // string
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 36, type = 12};
+  #assert !CTP_borrowed_place(ns[..], ts[..], 0) && !CTP_borrowed_place(ns[..], ts[..], 32);
+  #assert CTP_borrowed_place(ns[..], ts[..], 35) && CTP_borrowed_place(ns[..], ts[..], 37);
+}
+
+#test "CTP_Scan observer effect scanner and CTP_proc_can_trap across all AST constructs" {
+  ns: [64]AG_Node;
+  ts: [24]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  diags: [32]AG_Diag;
+  bytes: [8192]u8;
+  ows: [8]CTP_OldWrite;
+  out := [1]CTP_Out.[CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]}];
+  vp: [16]int; vs: [16]int; vc: [16]int;
+
+  // 1) CTP_scan_proc: callee==0, #foreign plain vs with 'io', disallowed #effects, cycle + contract + body!
+  sc := [1]CTP_Scan.[CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]}];
+  CTP_scan_proc(sc[..], ns[..], ts[..], 0, AG_Loc.{line = 1}, out[..]);
+  #assert !sc[0].has_fail;
+  ns[2] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "foreign"};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, name = "cf", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 2};
+  CTP_scan_proc(sc[..], ns[..], ts[..], 3, AG_Loc.{line = 5}, out[..]);
+  #assert sc[0].has_fail && sc[0].reason == "calls #foreign procedure 'cf'" && sc[0].witness.line == 5;
+  // Sticky has_fail ignores subsequent fails!
+  CTP_scan_fail(sc[..], AG_Loc.{line = 99}, "other");
+  #assert sc[0].witness.line == 5;
+
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[4] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io", next = 2};
+  ns[3].effect_head = 4;
+  CTP_scan_proc(sc[..], ns[..], ts[..], 3, AG_Loc.{line = 6}, out[..]);
+  #assert sc[0].reason == "calls #foreign procedure 'cf' with 'io, foreign'";
+
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "imp", flags = AG_F_EFFECT_PRESENT, effect_head = 4};
+  CTP_scan_proc(sc[..], ns[..], ts[..], 5, AG_Loc.{line = 7}, out[..]);
+  #assert sc[0].reason == "calls 'imp' whose #effects allow io, foreign";
+
+  // Pure recursive proc with contract & clean body passes; second call hits vp cache; contract or body print fails!
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 8, type = 2}; // self-recursive call to 8!
+  ns[7] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 6};
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "rec_p", contract_head = 7, b = 0};
+  CTP_scan_proc(sc[..], ns[..], ts[..], 8, AG_Loc.{line = 8}, out[..]);
+  #assert !sc[0].has_fail && sc[0].vp_n == 1;
+
+  // 2) CTP_scan_expr: print (root_loc==0 uses e.loc vs root_loc!=0), secure_zero, const ident (ce==0 & ce!=0), struct inv (decl==1!), children a/b/c/call/array/struct!
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, loc = AG_Loc.{line = 12}}; // probe at id==1!
+  CTP_scan_expr(sc[..], ns[..], ts[..], 1, AG_Loc.{}, out[..]);
+  #assert sc[0].has_fail && sc[0].reason == "performs I/O via 'print'" && sc[0].witness.line == 12;
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  CTP_scan_expr(sc[..], ns[..], ts[..], 1, AG_Loc.{line = 20}, out[..]);
+  #assert sc[0].witness.line == 20;
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = CTP_BYTE_SECURE_ZERO, loc = AG_Loc.{line = 13}};
+  CTP_scan_expr(sc[..], ns[..], ts[..], 9, AG_Loc.{}, out[..]);
+  #assert sc[0].reason == "mutates memory via 'secure_zero'";
+  // Const ident: ce==0 ok, ce==1 fails via constant expr; clean ce cached in vc!
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[10] = AG_Node.{kind = AG_TAG_CONSTANT, a = 0};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 10};
+  CTP_scan_expr(sc[..], ns[..], ts[..], 11, AG_Loc.{}, out[..]);
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  ns[10].a = 12;
+  CTP_scan_expr(sc[..], ns[..], ts[..], 11, AG_Loc.{}, out[..]);
+  CTP_scan_expr(sc[..], ns[..], ts[..], 11, AG_Loc.{}, out[..]);
+  #assert !sc[0].has_fail && sc[0].vc_n == 1;
+  ns[10].a = 1; sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  CTP_scan_expr(sc[..], ns[..], ts[..], 11, AG_Loc.{line = 21}, out[..]);
+  #assert sc[0].has_fail && sc[0].witness.line == 21;
+  // Struct lit invariant (decl==1) + sub-slots (a, b, c, CALL head, ARRAY head, STRUCT field_init.a)!
+  ns[13] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 9};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 13};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 16, loc = AG_Loc.{line = 22}};
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  CTP_scan_expr(sc[..], ns[..], ts[..], 14, AG_Loc.{}, out[..]);
+  #assert sc[0].has_fail && sc[0].witness.line == 22;
+  ns[1].contract_head = 0;
+  // Children probes using ns[9] (secure_zero): a, b, c, CALL head, ARRAY head, STRUCT field_init
+  for slot: 0..<6 {
+    sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+    if slot == 0 { ns[15] = AG_Node.{kind = AG_TAG_EXPR_UNARY, a = 9}; }
+    else if slot == 1 { ns[15] = AG_Node.{kind = AG_TAG_EXPR_BINARY, b = 9}; }
+    else if slot == 2 { ns[15] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 9}; }
+    else if slot == 3 { ns[15] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 9}; }
+    else if slot == 4 { ns[15] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 9}; }
+    else {
+      ns[16] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 9};
+      ns[15] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 11, head = 16};
+    }
+    CTP_scan_expr(sc[..], ns[..], ts[..], 15, AG_Loc.{}, out[..]);
+    #assert sc[0].has_fail;
+  }
+
+  // 3) CTP_scan_stmt across transaction, lease, parallel_for, uninit var, borrowed assign, exprs, inv, block, switch, if!
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 11};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 17};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 17, type = 11};
+  for sk: 0..<12 {
+    sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+    if sk == 0 { ns[20] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION}; }
+    else if sk == 1 { ns[20] = AG_Node.{kind = AG_TAG_STMT_LEASE}; }
+    else if sk == 2 { ns[20] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR}; }
+    else if sk == 3 { ns[20] = AG_Node.{kind = AG_TAG_STMT_VAR, flags = AG_F_FLAG}; }
+    else if sk == 4 { ns[20] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 18}; }
+    else if sk == 5 { ns[20] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 9}; }
+    else if sk == 6 { ns[20] = AG_Node.{kind = AG_TAG_STMT_RANGE, b = 9}; }
+    else if sk == 7 { ns[20] = AG_Node.{kind = AG_TAG_STMT_WHILE, contract_head = 13}; }
+    else if sk == 8 { ns[20] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 9}; }
+    else if sk == 9 {
+      ns[21] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 9};
+      ns[20] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 21};
+    } else if sk == 10 {
+      ns[21] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 9};
+      ns[22] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 12, b = 21};
+      ns[20] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 22};
+    } else {
+      ns[21] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 9};
+      ns[20] = AG_Node.{kind = AG_TAG_STMT_IF, c = 0, d = 21};
+    }
+    CTP_scan_stmt(sc[..], ns[..], ts[..], 20, AG_Loc.{line = 30}, "callee", out[..]);
+    #assert sc[0].has_fail;
+  }
+  // Also switch enum_pattern arm.d & clean initialized STMT_VAR (whose .d is non-zero TypeExpr, must NOT be scanned as Stmt!)
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[22] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 9, b = 0};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 22};
+  CTP_scan_stmt(sc[..], ns[..], ts[..], 20, AG_Loc.{line = 31}, "callee", out[..]);
+  #assert sc[0].has_fail;
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_VAR, a = 12, d = 23}; // d=23 is TypeExpr slot on VAR, NOT else_!
+  CTP_scan_stmt(sc[..], ns[..], ts[..], 20, AG_Loc.{line = 32}, "callee", out[..]);
+  #assert !sc[0].has_fail;
+
+  // 4) CTP_proc_can_trap across all expression & statement trap conditions and wrapping mode!
+  #assert CTP_own_traps(2, true) && CTP_own_traps(4, false) && !CTP_own_traps(4, true) && !CTP_own_traps(0, false);
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 13}; // InvS at decl 1!
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, length = 0, elem = 16};
+  sn: [1]int; seen: [16]int;
+  // Test expr_traps directly across all operators, casts, struct lit, call forms, and child slots:
+  for ek: 0..<19 {
+    sn[0] = 0;
+    if ek == 0 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11}; }
+    else if ek == 1 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_SLICE, type = 17}; }
+    else if ek == 2 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 11}; }
+    else if ek == 3 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = CTP_TOK_SLASH, type = 11}; }
+    else if ek == 4 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = CTP_TOK_PERCENT, type = 11}; }
+    else if ek == 5 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = CTP_TOK_SHL, type = 11}; }
+    else if ek == 6 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = CTP_TOK_SHR, type = 11}; }
+    else if ek == 7 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = CTP_TOK_PLUS, type = 11}; }
+    else if ek == 8 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = CTP_TOK_MINUS, type = 11}; }
+    else if ek == 9 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = CTP_TOK_STAR, type = 11}; }
+    else if ek == 10 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = CTP_TOK_BANG, flags = AG_F_FLAG, type = 2}; }
+    else if ek == 11 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = CTP_TOK_MINUS, type = 11}; }
+    else if ek == 12 { ns[30] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 16}; }
+    else if ek == 13 {
+      ns[31] = AG_Node.{kind = AG_TAG_PROC, contract_head = 13, type = 1};
+      ns[30] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 31, type = 1};
+    } else if ek == 14 {
+      ns[31] = AG_Node.{kind = AG_TAG_PROC, type = 16};
+      ns[30] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 31, type = 16};
+    } else if ek == 15 {
+      ns[32] = AG_Node.{kind = AG_TAG_PARAM, type = 18};
+      ns[31] = AG_Node.{kind = AG_TAG_PROC, head = 32, type = 1};
+      ns[30] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 31, type = 1};
+    } else if ek == 16 {
+      ns[32] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "traps"};
+      ns[31] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 32, type = 1};
+      ns[30] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 31, type = 1};
+    } else if ek == 17 {
+      ns[33] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+      ns[31] = AG_Node.{kind = AG_TAG_PROC, b = 33, type = 1};
+      ns[30] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 31, type = 1};
+    } else {
+      ns[30] = AG_Node.{kind = AG_TAG_EXPR_INT, own_effects = 2, type = 11};
+    }
+    #assert CTP_expr_traps(ns[..], ts[..], 30, false, seen[..], sn[..], out[..]);
+  }
+  // Wrapping=true suppresses +/*/- and unary -; trunc CAST & non-trunc ! & float + do NOT trap!
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = CTP_TOK_PLUS, type = 11};
+  #assert !CTP_expr_traps(ns[..], ts[..], 30, true, seen[..], sn[..], out[..]);
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = CTP_TOK_MINUS, type = 11};
+  #assert !CTP_expr_traps(ns[..], ts[..], 30, true, seen[..], sn[..], out[..]);
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_CAST, flags = AG_F_FLAG, type = 11};
+  #assert !CTP_expr_traps(ns[..], ts[..], 30, false, seen[..], sn[..], out[..]);
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = CTP_TOK_PLUS, type = 6}; // f32
+  #assert !CTP_expr_traps(ns[..], ts[..], 30, false, seen[..], sn[..], out[..]);
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = CTP_TOK_BANG, type = 2};
+  #assert !CTP_expr_traps(ns[..], ts[..], 30, false, seen[..], sn[..], out[..]);
+}
+
+#test "CTP_stmt_traps, clause validation, #prove/#refusal_only/old(...) writebacks, and CTP_admit" {
+  ns: [64]AG_Node;
+  ts: [24]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  diags: [64]AG_Diag;
+  bytes: [16384]u8;
+  ows: [16]CTP_OldWrite;
+  out := [1]CTP_Out.[CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]}];
+  seen: [16]int; sn: [1]int;
+
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1, type = 2};
+  ns[3] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 2, loc = AG_Loc.{line = 2}};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "InvS", contract_head = 3};
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 4, name = "InvS"};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 5, name = "Tok"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 11, name = "[] int"};
+
+  // 1) CTP_expr_traps child sub-slots + CTP_stmt_traps across every statement tag!
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11}; // trapping leaf
+  for slot: 0..<6 {
+    sn[0] = 0;
+    if slot == 0 { ns[7] = AG_Node.{kind = AG_TAG_EXPR_UNARY, a = 6, type = 2}; }
+    else if slot == 1 { ns[7] = AG_Node.{kind = AG_TAG_EXPR_BINARY, b = 6, type = 2}; }
+    else if slot == 2 { ns[7] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 6, type = 2}; }
+    else if slot == 3 { ns[7] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 6, type = 2}; }
+    else if slot == 4 { ns[7] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 6, type = 11}; }
+    else {
+      ns[8] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 6};
+      ns[7] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 11, head = 8};
+    }
+    #assert CTP_expr_traps(ns[..], ts[..], 7, false, seen[..], sn[..], out[..]);
+  }
+  for sk: 0..<13 {
+    sn[0] = 0;
+    if sk == 0 { ns[9] = AG_Node.{kind = AG_TAG_STMT_ASSERT}; }
+    else if sk == 1 { ns[9] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION}; }
+    else if sk == 2 { ns[9] = AG_Node.{kind = AG_TAG_STMT_WHILE, contract_head = 3}; }
+    else if sk == 3 { ns[9] = AG_Node.{kind = AG_TAG_STMT_EXPR, own_effects = 2}; }
+    else if sk == 4 { ns[9] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 16}; } // default-init struct with invariant!
+    else if sk == 5 { ns[9] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 6}; }
+    else if sk == 6 { ns[9] = AG_Node.{kind = AG_TAG_STMT_RANGE, b = 6}; }
+    else if sk == 7 { ns[9] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 6}; }
+    else if sk == 8 { ns[9] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 6}; }
+    else if sk == 9 {
+      ns[10] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+      ns[9] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 10};
+    } else if sk == 10 {
+      ns[10] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+      ns[9] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10};
+    } else if sk == 11 {
+      ns[10] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+      ns[11] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 2, b = 10};
+      ns[9] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 11};
+    } else {
+      ns[10] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+      ns[9] = AG_Node.{kind = AG_TAG_STMT_IF, c = 0, d = 10};
+    }
+    #assert CTP_stmt_traps(ns[..], ts[..], 9, false, seen[..], sn[..], out[..]);
+  }
+  // Switch arm.d traps; uninit STMT_VAR with struct inv does NOT trap (caught by no_uninit); clean proc_can_trap false!
+  ns[11] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 6, b = 0};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 11};
+  #assert CTP_stmt_traps(ns[..], ts[..], 9, false, seen[..], sn[..], out[..]);
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_VAR, flags = AG_F_FLAG, type = 16, d = 10};
+  #assert !CTP_stmt_traps(ns[..], ts[..], 9, false, seen[..], sn[..], out[..]);
+  ns[12] = AG_Node.{kind = AG_TAG_PROC, name = "noop", b = 9, type = 1};
+  #assert !CTP_proc_can_trap(ns[..], ts[..], 12, false, out[..]);
+
+  // 2) Profile rejections (metal & quantity_device across struct, loop, proc), non-bool clauses, try/#run/old/impure across all 3 kinds!
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  CTP_validate_struct_invariants(ns[..], ts[..], 5, CTP_Opts.{metal = true}, out[..]); // no invariants -> ok!
+  #assert out[0].diag_count == 0;
+  CTP_validate_struct_invariants(ns[..], ts[..], 4, CTP_Opts.{metal = true}, out[..]);
+  CTP_validate_struct_invariants(ns[..], ts[..], 4, CTP_Opts.{quantity_device = true}, out[..]);
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_WHILE, contract_head = 3};
+  CTP_validate_loop_invariants(ns[..], ts[..], 13, CTP_Opts.{metal = true}, out[..]);
+  CTP_validate_loop_invariants(ns[..], ts[..], 13, CTP_Opts.{quantity_device = true}, out[..]);
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "mp", flags = AG_F_REFUSAL_ONLY, loc = AG_Loc.{line = 14}, type = 1};
+  CTP_validate_proc_contracts(ns[..], ts[..], 14, CTP_Opts.{metal = true}, out[..]);
+  ns[14].contract_head = 3;
+  CTP_validate_proc_contracts(ns[..], ts[..], 14, CTP_Opts.{quantity_device = true}, out[..]);
+  #assert out[0].diag_count == 6 && diags[0].code == "E0377" && diags[1].code == "E0930" && diags[2].code == "E0377" && diags[3].code == "E0934" && diags[4].code == "E0377" && diags[5].code == "E0944";
+
+  // Non-bool clauses (eid==0 uses clause.loc, eid!=0 uses expr.loc), try, #run, old, impure across struct/loop/proc!
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, loc = AG_Loc.{line = 21}};
+  ns[16] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 0, loc = AG_Loc.{line = 20}, next = 17};
+  ns[17] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 15, loc = AG_Loc.{line = 19}};
+  nold: [1]int;
+  CTP_validate_clauses(ns[..], ts[..], 16, CT_KIND_STRUCT, 4, nold[..], out[..]);
+  CTP_validate_clauses(ns[..], ts[..], 17, CT_KIND_LOOP, 13, nold[..], out[..]);
+  CTP_validate_clauses(ns[..], ts[..], 17, CT_KIND_PROC, 14, nold[..], out[..]);
+  #assert out[0].diag_count == 4 && diags[0].loc.line == 20 && diags[1].loc.line == 21 && diags[2].code == "E0934" && diags[3].code == "E0944";
+
+  // try, #run, old, print inside struct, loop, #requires, and #ensures (nested old, linear old, borrow old, valid old)!
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_TRY, type = 2, loc = AG_Loc.{line = 30}};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 2, loc = AG_Loc.{line = 31}};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_OLD, a = 2, type = 2, loc = AG_Loc.{line = 32}};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, head = 18, type = 2, loc = AG_Loc.{line = 33}};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 19, b = 20, type = 2};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 21, b = 22, c = 2, type = 2};
+  ns[24] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 23, loc = AG_Loc.{line = 34}};
+  CTP_validate_clauses(ns[..], ts[..], 24, CT_KIND_STRUCT, 4, nold[..], out[..]);
+  CTP_validate_clauses(ns[..], ts[..], 24, CT_KIND_LOOP, 13, nold[..], out[..]);
+  CTP_validate_clauses(ns[..], ts[..], 24, CT_KIND_PROC, 14, nold[..], out[..]); // #requires!
+  #assert out[0].diag_count == 12; // 4 per kind (try, run, old, print)!
+
+  // #ensures old(...) cases: nested old(old(b)) -> E0945, old(linear) -> E0927, old(view) -> E0946, valid old(int) -> old_index 0..3 & old_count 4!
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_OLD, a = 2, type = 11, loc = AG_Loc.{line = 40}};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_OLD, a = 25, type = 11, loc = AG_Loc.{line = 41}}; // outer valid (0), inner nested -> E0945!
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_OLD, a = 2, type = 17, loc = AG_Loc.{line = 42}};  // linear (1) -> E0927!
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_OLD, a = 2, type = 18, loc = AG_Loc.{line = 43}};  // borrow (2) -> E0946!
+  ns[29] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 28};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 11, head = 29, next = 0};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 27, type = 11};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 26, b = 31, type = 2};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 32, b = 30, c = 21, type = 2};
+  ns[34] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 33, loc = AG_Loc.{line = 44}};
+  ns[35] = AG_Node.{kind = AG_TAG_PROC, name = "ep", contract_head = 34, type = 11, loc = AG_Loc.{line = 45}};
+  CTP_validate_proc_contracts(ns[..], ts[..], 35, CTP_Opts.{}, out[..]);
+  #assert out[0].diag_count == 5 && out[0].old_write_count == 4 && !ows[0].is_proc_count && ows[3].is_proc_count && ows[3].value == 3 && ns[26].old_index == 0 && ns[27].old_index == 1 && ns[28].old_index == 2;
+  // Generic template (`AG_F_GENERIC`) does NOT record old_writes!
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[35].flags = AG_F_GENERIC;
+  CTP_validate_proc_contracts(ns[..], ts[..], 35, CTP_Opts.{}, out[..]);
+  #assert out[0].old_write_count == 0;
+
+  // 3) #prove (foreign, cuda/metal_compute, impure with effect_loc vs prove_loc) & #refusal_only (foreign, main, void no-trap, void trap, non-void)!
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[36] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  ns[37] = AG_Node.{kind = AG_TAG_PROC, name = "pf", flags = AG_F_PROVE_DECL | AG_F_FLAG2 | AG_F_REFUSAL_ONLY, prove_loc = AG_Loc.{line = 50}, loc = AG_Loc.{line = 51}, type = 1};
+  CTP_validate_proc_contracts(ns[..], ts[..], 37, CTP_Opts.{}, out[..]); // foreign #prove (50) + foreign #refusal_only (51)!
+  ns[38] = AG_Node.{kind = AG_TAG_PROC, name = "main", flags = AG_F_PROVE_DECL | AG_F_REFUSAL_ONLY, loc = AG_Loc.{line = 52}, type = 1};
+  CTP_validate_proc_contracts(ns[..], ts[..], 38, CTP_Opts.{cuda = true}, out[..]); // cuda #prove + main #refusal_only!
+  CTP_validate_proc_contracts(ns[..], ts[..], 38, CTP_Opts.{metal_compute = true}, out[..]);
+  ns[39] = AG_Node.{kind = AG_TAG_PROC, name = "pi", flags = AG_F_PROVE_DECL | AG_F_EFFECT_PRESENT | AG_F_REFUSAL_ONLY, effect_head = 36, effect_loc = AG_Loc.{line = 53}, loc = AG_Loc.{line = 54}, type = 1};
+  CTP_validate_proc_contracts(ns[..], ts[..], 39, CTP_Opts.{}, out[..]); // impure #prove at 53 + void no-trap #refusal_only at 54!
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+  ns[39].b = 40; ns[39].effect_loc = AG_Loc.{}; ns[39].prove_loc = AG_Loc.{line = 55};
+  CTP_validate_proc_contracts(ns[..], ts[..], 39, CTP_Opts.{}, out[..]); // impure #prove falls back to prove_loc 55, void trap passes!
+  #assert out[0].diag_count == 9 && diags[0].loc.line == 50 && diags[6].loc.line == 53 && diags[8].loc.line == 55;
+
+  // 4) no_uninit + loop_invariants across block/switch/if/assign/var + CTP_admit E2E!
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "u", flags = AG_F_FLAG, type = 16, loc = AG_Loc.{line = 60}};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, next = 43};
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_WHILE, contract_head = 17, c = 41};
+  ns[44] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 43};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 44};
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_IF, c = 42, d = 45};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_PROC, name = "chk_b", b = 47, type = 1};
+  ns[49] = AG_Node.{kind = AG_TAG_CHECK, a = 48};
+  ns[50] = AG_Node.{kind = AG_TAG_STRUCT, name = "BadS", origin = 7, contract_head = 17, next = 51};
+  ns[51] = AG_Node.{kind = AG_TAG_PROC, name = "gp", flags = AG_F_GENERIC | AG_F_PROVE_DECL, contract_head = 17, next = 49};
+  ns[52] = AG_Node.{kind = AG_TAG_STRUCT, name = "BadS2", origin = 7, contract_head = 17, chain = 53};
+  ns[53] = AG_Node.{kind = AG_TAG_PROC, name = "bp1", origin = 8, contract_head = 17, chain = 54};
+  ns[54] = AG_Node.{kind = AG_TAG_PROC, name = "bp2", origin = 8, contract_head = 17};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 50, chain = 52};
+  #assert CTP_admit(ns[0..<1], ts[..], true, CTP_Opts.{}, diags[..], bytes[..], ows[..]).capacity_exceeded;
+  #assert CTP_admit(ns[..], ts[0..<15], true, CTP_Opts.{}, diags[..], bytes[..], ows[..]).capacity_exceeded;
+  #assert CTP_admit(ns[..], ts[..], false, CTP_Opts.{}, diags[..], bytes[..], ows[..]).ok;
+  res := CTP_admit(ns[..], ts[..], true, CTP_Opts.{}, diags[..], bytes[..], ows[..]);
+  // BadS (1, BadS2 skipped via origin 7) + bp1 (1, bp2 skipped via origin 8) + gp (1) + check (uninit + 1 loop inv = 2) = 5!
+  #assert !res.ok && res.diag_count == 5;
+}
+
+#test "CTP zero-mutant pin-downs across exact messages, boundaries, and admit" {
+  ns: [64]AG_Node;
+  ts: [32]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  diags: [64]AG_Diag;
+  bytes: [16384]u8;
+  ows: [16]CTP_OldWrite;
+
+  // 1) Exact-fit CTP_join (start > 0 & need == remaining), add_int==1, origin==1, mark_origin count==1
+  exact_b: [5]u8;
+  eo := [1]CTP_Out.[CTP_Out.{diags = diags[..], bytes = exact_b[..], old_writes = ows[..]}];
+  p1 := [1]string.["ab"]; p2 := [1]string.["cde"]; p4 := [1]string.["abcd"];
+  #assert CTP_join(eo[..], p1[..]) == "ab" && CTP_join(eo[..], p2[..]) == "cde" && !eo[0].overflow;
+  eo[0].byte_count = 2;
+  #assert CTP_join(eo[..], p4[..]).count == 0 && eo[0].overflow;
+  eo[0].overflow = false;
+  lst: [4]int; ln: [1]int;
+  #assert CTP_add_int(lst[..], ln[..], 1) == 1 && CTP_origin_failed(lst[..], ln[0], 1);
+  ln[0] = 0;
+  CTP_mark_origin_failed(lst[..], ln[..], 1, eo[..]);
+  #assert ln[0] == 1;
+
+  // 2) Type invariant & borrow & view param boundary pin-downs (id==1, tid==-1/1/31/32, union with contract_head=1, 2nd field at 1)
+  out := [1]CTP_Out.[CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]}];
+  ns[1] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Inv1", contract_head = 1};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Inv1"};
+  ts[1] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 16};
+  ts[31] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 16};
+  #assert !CTP_type_has_struct_invariant(ns[..], ts[..], -1) && CTP_type_has_struct_invariant(ns[..], ts[..], 1) && CTP_type_has_struct_invariant(ns[..], ts[..], 31);
+  ts[1] = LNP_BASE_TYPES[1];
+  // Union with contract_head=1 & plain variant -> false; struct with 2 fields (2nd at id==1!) -> true & plain 2-field struct -> false!
+  ns[3] = AG_Node.{kind = AG_TAG_VARIANT, type = 11};
+  ns[4] = AG_Node.{kind = AG_TAG_UNION, contract_head = 1, head = 3};
+  ts[17] = AG_Type.{kind = AG_KIND_UNION, decl = 4};
+  #assert !CTP_type_has_struct_invariant(ns[..], ts[..], 17);
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, type = 16};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, type = 11, next = 1};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, head = 5};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, decl = 6};
+  #assert CTP_type_has_struct_invariant(ns[..], ts[..], 18);
+  ns[1].type = 11;
+  #assert !CTP_type_has_struct_invariant(ns[..], ts[..], 18);
+  // CTP_holds_borrow: 2-field struct where 2nd field at id==1 is string (true) vs int (false)!
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, type = 3};
+  #assert CTP_holds_borrow(ns[..], ts[..], 18);
+  ns[1].type = 11;
+  #assert !CTP_holds_borrow(ns[..], ts[..], 18);
+  // CTP_proc_checks_view_param_invariants with #effects(io) (bits==1, 1 & 32 == 0 -> false!)
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Inv1", contract_head = 5};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, length = 0, elem = 16};
+  ns[7] = AG_Node.{kind = AG_TAG_PARAM, type = 19};
+  ns[8] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  ns[9] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_EFFECT_PRESENT, effect_head = 8, head = 7};
+  #assert !CTP_proc_checks_view_param_invariants(ns[..], ts[..], 9, 0);
+
+  // 3) CTP_Scan & CTP_expr_traps / CTP_stmt_traps boundary pin-downs!
+  vp: [8]int; vs: [8]int; vc: [8]int;
+  sc := [1]CTP_Scan.[CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]}];
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, loc = AG_Loc.{line = 1}};
+  ns[11] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "p1", contract_head = 11}; // callee_id == 1 with failing contract!
+  CTP_scan_proc(sc[..], ns[..], ts[..], 1, AG_Loc.{line = 2}, out[..]);
+  #assert sc[0].has_fail && sc[0].vp_n == 1;
+  ns[56] = AG_Node.{kind = AG_TAG_PROC, name = "pure_after_fail"};
+  CTP_scan_proc(sc[..], ns[..], ts[..], 56, AG_Loc.{line = 3}, out[..]); // has_fail already true -> vp_n stays 1!
+  #assert sc[0].vp_n == 1;
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 10};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "p1b", b = 12}; // callee body fails!
+  CTP_scan_proc(sc[..], ns[..], ts[..], 1, AG_Loc.{line = 4}, out[..]);
+  #assert sc[0].has_fail;
+  // Scan expr: CALL->proc, EXPR_INT with constant=1 (must NOT treat as const ident!), EXPR_IDENT with constant=1, EXPR_STRUCT on union & cached vs_n!
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1};
+  CTP_scan_expr(sc[..], ns[..], ts[..], 13, AG_Loc.{line = 5}, out[..]);
+  #assert sc[0].has_fail;
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[1] = AG_Node.{kind = AG_TAG_CONSTANT, a = 10};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INT, constant = 1, a = 0};
+  CTP_scan_expr(sc[..], ns[..], ts[..], 14, AG_Loc.{}, out[..]);
+  #assert !sc[0].has_fail;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 1};
+  CTP_scan_expr(sc[..], ns[..], ts[..], 14, AG_Loc.{}, out[..]);
+  #assert sc[0].has_fail;
+  // Union EXPR_STRUCT skipped; struct EXPR_STRUCT caches vs_n on 1st visit (vs_n==1 even across 2 exprs in same scan)!
+  sc[0] = CTP_Scan.{vp = vp[..], vs = vs[..], vc = vc[..]};
+  ns[4] = AG_Node.{kind = AG_TAG_UNION, contract_head = 11};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 17};
+  CTP_scan_expr(sc[..], ns[..], ts[..], 15, AG_Loc.{}, out[..]);
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 0};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 15, b = 15};
+  CTP_scan_expr(sc[..], ns[..], ts[..], 16, AG_Loc.{}, out[..]);
+  #assert !sc[0].has_fail && sc[0].vs_n == 1;
+  // Scan stmt: IF with c=borrowed_expr? No, IF with c=failing_stmt (`433`), and non-ASSIGN with c=borrowed_place_node_id must NOT fail borrowed_place unless s.c is failing stmt!
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 19};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 17, type = 11}; // borrowed_place == true, as Stmt has kind 26 -> no-op!
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_EXPR, c = 18};
+  CTP_scan_stmt(sc[..], ns[..], ts[..], 19, AG_Loc.{}, "v", out[..]);
+  #assert !sc[0].has_fail;
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_IF, c = 12};
+  CTP_scan_stmt(sc[..], ns[..], ts[..], 19, AG_Loc.{}, "v", out[..]);
+  #assert sc[0].has_fail;
+
+  // CTP_own_traps(1) & CTP_expr_traps / CTP_stmt_traps exact boundaries!
+  #assert !CTP_own_traps(1, false) && !CTP_own_traps(1, true);
+  seen: [16]int; sn: [1]int;
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 11}; // Inv1 active again!
+  // Non-trunc BANG on int (false), EXPR_IDENT of Inv1 (false), EXPR_ARRAY with proc=1 (false), CALL to proc=1 with contract=1 (true)!
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = CTP_TOK_BANG, type = 11};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 16};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, contract_head = 1, type = 1};
+  ns[11] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, proc = 1, type = 11};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, type = 1};
+  #assert !CTP_expr_traps(ns[..], ts[..], 20, false, seen[..], sn[..], out[..]);
+  #assert !CTP_expr_traps(ns[..], ts[..], 21, false, seen[..], sn[..], out[..]);
+  #assert !CTP_expr_traps(ns[..], ts[..], 22, false, seen[..], sn[..], out[..]);
+  #assert CTP_expr_traps(ns[..], ts[..], 23, false, seen[..], sn[..], out[..]);
+  // Call with 2nd param=[]Inv1, #foreign with io (bits=1 -> false!), clean recursive proc (false!), 2-arg CALL & 2-field STRUCT & 2-stmt BLOCK & 2-arm SWITCH with 2nd at id==1!
+  ns[24] = AG_Node.{kind = AG_TAG_PARAM, type = 11, next = 7};
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, head = 24, type = 1};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 25, type = 1};
+  sn[0] = 0;
+  #assert CTP_expr_traps(ns[..], ts[..], 26, false, seen[..], sn[..], out[..]);
+  ns[27] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 8, type = 1}; // foreign io!
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 27, type = 1};
+  sn[0] = 0;
+  #assert !CTP_expr_traps(ns[..], ts[..], 26, false, seen[..], sn[..], out[..]);
+  ns[28] = AG_Node.{kind = AG_TAG_PROC, b = 0, type = 1};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 28, type = 1};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 26, b = 26, type = 2};
+  sn[0] = 0;
+  #assert !CTP_expr_traps(ns[..], ts[..], 29, false, seen[..], sn[..], out[..]);
+  // 2-elem lists where 2nd item is at id==1!
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, next = 1};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 30, type = 11};
+  sn[0] = 0;
+  #assert CTP_expr_traps(ns[..], ts[..], 31, false, seen[..], sn[..], out[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 18};
+  ns[32] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 0, next = 1};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 32, type = 11};
+  sn[0] = 0;
+  #assert CTP_expr_traps(ns[..], ts[..], 33, false, seen[..], sn[..], out[..]);
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_EXPR, type = 16}; // a==0 & type==Inv1 on STMT_EXPR -> false!
+  #assert !CTP_stmt_traps(ns[..], ts[..], 34, false, seen[..], sn[..], out[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_EXPR};
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_EXPR, next = 1};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 35};
+  #assert !CTP_stmt_traps(ns[..], ts[..], 36, false, seen[..], sn[..], out[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+  #assert CTP_stmt_traps(ns[..], ts[..], 36, false, seen[..], sn[..], out[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_SWITCH_CASE};
+  ns[37] = AG_Node.{kind = AG_TAG_SWITCH_CASE, next = 1};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 37};
+  #assert !CTP_stmt_traps(ns[..], ts[..], 38, false, seen[..], sn[..], out[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 18};
+  #assert CTP_stmt_traps(ns[..], ts[..], 38, false, seen[..], sn[..], out[..]);
+}
+
+#test "CTP exact diagnostic messages, fixes, loc fallbacks, and isolated CTP_admit checks" {
+  ns: [64]AG_Node;
+  ts: [24]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  diags: [64]AG_Diag;
+  bytes: [16384]u8;
+  ows: [16]CTP_OldWrite;
+  out := [1]CTP_Out.[CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]}];
+
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1, type = 2};
+  ns[3] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 2, loc = AG_Loc.{line = 3}};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "InvS", contract_head = 3};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 4, name = "InvS"};
+
+  // 1) Exact messages & fixes for kind_ctx, requires bool, Metal/device profiles, observer bound, and witness.line == 0 vs 1!
+  #assert CTP_kind_ctx(CT_KIND_STRUCT) == "struct #invariant" && CTP_kind_ctx(CT_KIND_LOOP) == "loop #invariant" && CTP_kind_ctx(CT_KIND_PROC) == "procedure contracts";
+  #assert !CTP_check_profile(CT_KIND_STRUCT, AG_Loc.{line = 1}, CTP_Opts.{metal = true}, out[..]);
+  #assert !CTP_check_profile(CT_KIND_LOOP, AG_Loc.{line = 1}, CTP_Opts.{metal = true}, out[..]);
+  #assert !CTP_check_profile(CT_KIND_PROC, AG_Loc.{line = 1}, CTP_Opts.{metal = true}, out[..]);
+  #assert !CTP_check_profile(CT_KIND_STRUCT, AG_Loc.{line = 1}, CTP_Opts.{quantity_device = true}, out[..]);
+  #assert !CTP_check_profile(CT_KIND_LOOP, AG_Loc.{line = 1}, CTP_Opts.{quantity_device = true}, out[..]);
+  #assert !CTP_check_profile(CT_KIND_PROC, AG_Loc.{line = 1}, CTP_Opts.{quantity_device = true}, out[..]);
+  #assert diags[0].message == "struct #invariant clauses are outside the Metal scalar profile";
+  #assert diags[1].message == "loop #invariant clauses are outside the Metal scalar profile";
+  #assert diags[2].message == "procedure contracts are outside the Metal scalar profile";
+  #assert diags[3].message == "struct #invariant clauses are not qualified for device output";
+  #assert diags[4].message == "loop #invariant clauses are not qualified for device output";
+  #assert diags[5].message == "procedure contracts are not qualified for device output";
+
+  // Non-bool messages + observer bound messages/fixes + witness.line == 0 (falls back to cn.loc!) vs witness.line == 1!
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  nold: [1]int;
+  ns[5] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 0, loc = AG_Loc.{line = 10}};
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "my_p"};
+  CTP_validate_clauses(ns[..], ts[..], 5, CT_KIND_STRUCT, 4, nold[..], out[..]);
+  CTP_validate_clauses(ns[..], ts[..], 5, CT_KIND_LOOP, 5, nold[..], out[..]);
+  CTP_validate_clauses(ns[..], ts[..], 5, CT_KIND_PROC, 6, nold[..], out[..]);
+  #assert diags[0].message == "struct #invariant clause requires bool";
+  #assert diags[1].message == "loop #invariant clause requires bool";
+  #assert diags[2].message == "contract clause requires bool";
+
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, type = 2, loc = AG_Loc.{line = 0}}; // witness.line == 0!
+  ns[8] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 7, loc = AG_Loc.{line = 77}};
+  CTP_validate_clauses(ns[..], ts[..], 8, CT_KIND_STRUCT, 4, nold[..], out[..]);
+  ns[7].loc = AG_Loc.{line = 1}; // witness.line == 1!
+  CTP_validate_clauses(ns[..], ts[..], 8, CT_KIND_LOOP, 5, nold[..], out[..]);
+  CTP_validate_clauses(ns[..], ts[..], 8, CT_KIND_PROC, 6, nold[..], out[..]);
+  ns[8].flags = AG_F_FLAG;
+  CTP_validate_clauses(ns[..], ts[..], 8, CT_KIND_PROC, 6, nold[..], out[..]);
+  #assert diags[0].loc.line == 77 && diags[0].message == "struct #invariant on 'InvS' exceeds observer effect bound (#effects(computes, reads, traps)): performs I/O via 'print'" && diags[0].fix.count > 10;
+  #assert diags[1].loc.line == 1 && diags[1].message == "loop #invariant exceeds observer effect bound (#effects(computes, reads, traps)): performs I/O via 'print'" && diags[1].fix.count > 10;
+  #assert diags[2].message == "#requires on 'my_p' exceeds observer effect bound (#effects(computes, reads, traps)): performs I/O via 'print'" && diags[2].fix.count > 10;
+  #assert diags[3].message == "#ensures on 'my_p' exceeds observer effect bound (#effects(computes, reads, traps)): performs I/O via 'print'";
+
+  // old(...) messages across struct/loop + clean old(int) in #ensures (0 diags, 2 old_writes!) + clean contract without old (0 old_writes!)
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_OLD, a = 2, type = 2, loc = AG_Loc.{line = 12}};
+  ns[10] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 9};
+  CTP_validate_clauses(ns[..], ts[..], 10, CT_KIND_STRUCT, 4, nold[..], out[..]);
+  CTP_validate_clauses(ns[..], ts[..], 10, CT_KIND_LOOP, 5, nold[..], out[..]);
+  #assert diags[0].message == "old(expr) is not valid inside struct #invariant; inspect fields via 'self'";
+  #assert diags[1].message == "old(expr) is valid only inside procedure #ensures(...)";
+
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[10].flags = AG_F_FLAG;
+  ns[11] = AG_Node.{kind = AG_TAG_PROC, name = "ok_old", contract_head = 10, type = 11};
+  CTP_validate_proc_contracts(ns[..], ts[..], 11, CTP_Opts.{}, out[..]);
+  #assert out[0].diag_count == 0 && out[0].old_write_count == 2 && ows[1].value == 1;
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[11].contract_head = 3; // bool clause without old(...)!
+  CTP_validate_proc_contracts(ns[..], ts[..], 11, CTP_Opts.{}, out[..]);
+  #assert out[0].diag_count == 0 && out[0].old_write_count == 0;
+
+  // Profile check: contract_head==0 & !refusal_only under metal -> 0 diags! contract_head==1 at line 99 under metal -> line 99!
+  ns[11].contract_head = 0;
+  CTP_validate_proc_contracts(ns[..], ts[..], 11, CTP_Opts.{metal = true}, out[..]);
+  #assert out[0].diag_count == 0;
+  ns[1] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 2, loc = AG_Loc.{line = 99}};
+  ns[11].contract_head = 1; ns[11].loc = AG_Loc.{line = 14};
+  CTP_validate_proc_contracts(ns[..], ts[..], 11, CTP_Opts.{metal = true}, out[..]);
+  #assert out[0].diag_count == 1 && diags[0].loc.line == 99;
+
+  // #prove (prove_loc.line==1 vs 0) & #refusal_only exact messages!
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[12] = AG_Node.{kind = AG_TAG_PROC, name = "rf", flags = AG_F_PROVE_DECL | AG_F_FLAG2 | AG_F_REFUSAL_ONLY, prove_loc = AG_Loc.{line = 1}, loc = AG_Loc.{line = 20}, type = 1};
+  CTP_validate_proc_contracts(ns[..], ts[..], 12, CTP_Opts.{}, out[..]);
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "main", flags = AG_F_REFUSAL_ONLY, loc = AG_Loc.{line = 21}, type = 1};
+  CTP_validate_proc_contracts(ns[..], ts[..], 13, CTP_Opts.{}, out[..]);
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "rv", flags = AG_F_REFUSAL_ONLY, loc = AG_Loc.{line = 22}, type = 1};
+  CTP_validate_proc_contracts(ns[..], ts[..], 14, CTP_Opts.{}, out[..]);
+  #assert diags[0].loc.line == 1 && diags[1].message == "#refusal_only cannot be applied to #foreign procedure 'rf'";
+  #assert diags[2].message == "#refusal_only cannot be applied to 'main'";
+  #assert diags[3].message == "#refusal_only on void procedure 'rv' requires a trapping path";
+
+  // no_uninit (initialized InvS -> 0 diags!), loop_invariants (contract_head==1, VAR vs ASSIGN vs nested loop in WHILE.c), CTP_run_proc isolated!
+  out[0] = CTP_Out.{diags = diags[..], bytes = bytes[..], old_writes = ows[..]};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 16}; // not uninit!
+  CTP_validate_no_uninit(ns[..], ts[..], 15, out[..]);
+  #assert out[0].diag_count == 0;
+  ns[1] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 0, loc = AG_Loc.{line = 30}}; // bad clause at id==1!
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_WHILE, contract_head = 1};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_VAR, c = 16};    // VAR returns early before c!
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 16}; // ASSIGN returns early before c!
+  CTP_validate_loop_invariants(ns[..], ts[..], 17, CTP_Opts.{}, out[..]);
+  CTP_validate_loop_invariants(ns[..], ts[..], 18, CTP_Opts.{}, out[..]);
+  #assert out[0].diag_count == 0;
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_WHILE, c = 16};
+  CTP_validate_loop_invariants(ns[..], ts[..], 19, CTP_Opts.{}, out[..]);
+  ns[55] = AG_Node.{kind = AG_TAG_STRUCT, name = "BadK", contract_head = 1};
+  CTP_validate_struct_invariants(ns[..], ts[..], 55, CTP_Opts.{}, out[..]);
+  #assert out[0].diag_count == 2 && diags[0].message == "loop #invariant clause requires bool" && diags[1].message == "struct #invariant clause requires bool";
+
+  // 2) CTP_admit isolated checks: min bounds (2 & 16 ok!), capacity !ok, head vs chain (ns[2] poisoned!), struct/proc/generic/check, diag==1 & overflow!
+  r_min := CTP_admit(ns[0..<2], ts[0..<16], false, CTP_Opts.{}, diags[..], bytes[..], ows[..]);
+  r_bad := CTP_admit(ns[0..<1], ts[0..<16], true, CTP_Opts.{}, diags[..], bytes[..], ows[..]);
+  #assert r_min.ok && !r_bad.ok;
+  // Clean file with generic struct (even with AG_F_PROVE_DECL!), non-prove generic proc -> ok!
+  ns[20] = AG_Node.{kind = AG_TAG_STRUCT, flags = AG_F_GENERIC | AG_F_PROVE_DECL, contract_head = 5, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_GENERIC, contract_head = 5};              // non-#prove generic proc skipped!
+  ns[2] = AG_Node.{kind = AG_TAG_FILE, head = 50, chain = 50};                                 // poison ns[2] so 1->2 fails!
+  ns[50] = AG_Node.{kind = AG_TAG_STRUCT, name = "Poison", contract_head = 5, chain = 0};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 20, chain = 0};
+  #assert CTP_admit(ns[..], ts[..], true, CTP_Opts.{}, diags[..], bytes[..], ows[..]).ok;
+  // Isolated failing struct on head (diag==1 -> !ok!):
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 50, chain = 0};
+  r1 := CTP_admit(ns[..], ts[..], true, CTP_Opts.{}, diags[..], bytes[..], ows[..]);
+  #assert !r1.ok && r1.diag_count == 1;
+  // Isolated failing struct on chain:
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 0, chain = 50};
+  #assert !CTP_admit(ns[..], ts[..], true, CTP_Opts.{}, diags[..], bytes[..], ows[..]).ok;
+  // Isolated proc with uninit InvS on head & on chain, and proc with loop inv on head, plus overflow with 0 diags!
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "u", flags = AG_F_FLAG, type = 16};
+  ns[23] = AG_Node.{kind = AG_TAG_PROC, name = "pu", b = 22, type = 1};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 23, chain = 0};
+  #assert !CTP_admit(ns[..], ts[..], true, CTP_Opts.{}, diags[..], bytes[..], ows[..]).ok;
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 0, chain = 23};
+  #assert !CTP_admit(ns[..], ts[..], true, CTP_Opts.{}, diags[..], bytes[..], ows[..]).ok;
+  ns[23].b = 19; // loop inv error in proc body!
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 23, chain = 0};
+  #assert !CTP_admit(ns[..], ts[..], true, CTP_Opts.{}, diags[..], bytes[..], ows[..]).ok;
+  // Overflow with diag_count == 0 (valid old(...) in concrete proc, but ows[0..<0] overflows!):
+  ns[11].contract_head = 10; ns[11].next = 0;
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 11, chain = 0};
+  r_ov := CTP_admit(ns[..], ts[..], true, CTP_Opts.{}, diags[..], bytes[..], ows[0..<0]);
+  #assert !r_ov.ok && r_ov.diag_count == 0 && r_ov.capacity_exceeded;
+}

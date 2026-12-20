@@ -182,7 +182,20 @@ int64_t file_ag_type_count(const File *file) {
 #endif
 }
 #ifndef COAX_BOOTSTRAP_IMPORTER
+static std::vector<const File *> g_ag_files;
+static inline void ag_push_file(const File *file) {
+  g_ag_files.erase(std::remove(g_ag_files.begin(), g_ag_files.end(), file), g_ag_files.end());
+  if (file) g_ag_files.push_back(file);
+}
+static inline void ag_pop_file(const File *file) {
+  g_ag_files.erase(std::remove(g_ag_files.begin(), g_ag_files.end(), file), g_ag_files.end());
+}
+static inline const File *ag_active_file() { return g_ag_files.empty() ? nullptr : g_ag_files.back(); }
 static inline coax_rv_t_AG_Node file_ag_nodes(const File *file) {
+  if (!file || !file->check_input) return {nullptr, 0};
+  return {file->check_input->ag_nodes.data(), (int64_t)file->check_input->ag_nodes.size()};
+}
+static inline coax_v_t_AG_Node file_ag_nodes_mut(File *file) {
   if (!file || !file->check_input) return {nullptr, 0};
   return {file->check_input->ag_nodes.data(), (int64_t)file->check_input->ag_nodes.size()};
 }
@@ -190,6 +203,8 @@ static inline coax_rv_t_AG_Type file_ag_types(const File *file) {
   if (!file || !file->check_input) return {nullptr, 0};
   return {file->check_input->ag_types.data(), (int64_t)file->check_input->ag_types.size()};
 }
+#else
+static inline void ag_pop_file(const File *) {}
 #endif
 static int64_t module_scope(CheckInput *input,const SourceUnit *unit){
   if(!unit || unit->module.empty())return 0;
@@ -618,6 +633,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
     }
   });
   if(input->ag_nodes.size()>1)input->ag_nodes[1].chain=state.instances;
+  ag_push_file(file);
   std::vector<int64_t> ag_vis((size_t)state.type_count,0),ag_todo((size_t)state.type_count+8,0);
   const int64_t ag_em=AG_mark_emitted_composites({input->ag_types.data(),state.type_count},
       {input->ag_nodes.data(),state.used+1},{ag_vis.data(),(int64_t)ag_vis.size()},{ag_todo.data(),(int64_t)ag_todo.size()});

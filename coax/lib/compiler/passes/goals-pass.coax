@@ -1,0 +1,2801 @@
+// #authority typed synthesis holes (?_ + coax.goals.v1 JSON/text report + E0952 gate) pass (R25, #34).
+// Replaces coax/src/goals.cpp over indexed AG_Node / AG_Type graphs.
+#load "../ast-graph.coax";
+#load "linear-pass.coax";
+#authority;
+
+GLP_KIND_EXPR :: cast(u8)0;
+GLP_KIND_TYPE :: cast(u8)1;
+
+GLP_MUT_IMMUTABLE   :: cast(u8)0;
+GLP_MUT_MUTABLE     :: cast(u8)1;
+GLP_MUT_REF         :: cast(u8)2;
+GLP_MUT_CONSUME     :: cast(u8)3;
+GLP_MUT_READ_LEASE  :: cast(u8)4;
+GLP_MUT_WRITE_LEASE :: cast(u8)5;
+
+GLP_LIN_NONE     :: cast(u8)0;
+GLP_LIN_LIVE     :: cast(u8)1;
+GLP_LIN_MOVED    :: cast(u8)2;
+GLP_LIN_DEFERRED :: cast(u8)3;
+GLP_LIN_BORROWED :: cast(u8)4;
+
+GLP_TOK_EQUAL  :: cast(u32)23;
+GLP_TOK_MINUS  :: cast(u32)35;
+GLP_TOK_EQEQ   :: cast(u32)44;
+GLP_TOK_NOTEQ  :: cast(u32)45;
+GLP_TOK_LT     :: cast(u32)46;
+GLP_TOK_LE     :: cast(u32)47;
+GLP_TOK_GT     :: cast(u32)48;
+GLP_TOK_GE     :: cast(u32)49;
+GLP_TOK_ANDAND :: cast(u32)50;
+GLP_TOK_OROR   :: cast(u32)51;
+GLP_TOK_BANG   :: cast(u32)52;
+
+GLP_VOID_TID  :: 1;
+GLP_INT_TID   :: 11;
+GLP_MIN_NODES :: 2;
+GLP_MIN_TYPES :: 16;
+
+GLP_ENV_VARS  :: 128;
+GLP_ENV_FACTS :: 128;
+GLP_ENV_EFFS  :: 16;
+GLP_MAX_ORIGS :: 256;
+
+GLP_DIGITS :: "0123456789";
+GLP_HEX    :: "0123456789abcdef";
+
+GLP_KIND_NAMES :: [2]string.["expression", "type"];
+GLP_MUT_NAMES  :: [6]string.["immutable", "mutable", "ref", "consume", "read_lease", "write_lease"];
+GLP_LIN_NAMES  :: [5]string.["none", "live", "moved", "deferred", "borrowed"];
+GLP_OP_NAMES   :: [18]string.[
+  "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>",
+  "==", "!=", "<", "<=", ">", ">=", "&&", "||"
+];
+
+GLP_Span :: struct {
+  off: int;
+  len: int;
+}
+
+GLP_GenRegion :: struct {
+  start: int;
+  end_offset: int;
+  directive: AG_Loc;
+}
+
+GLP_UnitSpan :: struct {
+  path: string;
+  begin: int;
+  end_offset: int;
+  first_line: int;
+}
+
+GLP_Point :: struct {
+  path: string;
+  line: int;
+  col: int;
+}
+
+GLP_ScopeVar :: struct {
+  name: GLP_Span;
+  type: int;
+  mutability: u8;
+  linear_state: u8;
+}
+
+GLP_Goal :: struct {
+  kind: u8;
+  file: GLP_Span;
+  line: int;
+  col: int;
+  raw_loc: AG_Loc;
+  enclosing_proc: GLP_Span;
+  expected: int;
+  var_off: int;
+  var_n: int;
+  fact_off: int;
+  fact_n: int;
+  eff_off: int;
+  eff_n: int;
+  lin_off: int;
+  lin_n: int;
+}
+
+GLP_Opts :: struct {
+  has_holes: bool;
+  goals_mode: bool;
+  json_mode: bool;
+  want_report: bool;
+}
+
+GLP_Result :: struct {
+  ok: bool;
+  diag_count: int;
+  byte_count: int;
+  report_len: int;
+  capacity_exceeded: bool;
+}
+
+GLP_Ctx :: struct {
+  nodes: [] const AG_Node;
+  types: [] const AG_Type;
+  src_path: string;
+  units: [] const GLP_UnitSpan;
+  gen_regions: [] const GLP_GenRegion;
+}
+
+GLP_Out :: struct {
+  goals: [] GLP_Goal;
+  goal_count: int;
+  goal_vars: [] GLP_ScopeVar;
+  goal_var_count: int;
+  goal_spans: [] GLP_Span;
+  goal_span_count: int;
+  diags: [] AG_Diag;
+  diag_count: int;
+  bytes: [] u8;
+  byte_count: int;
+  report: [] u8;
+  report_len: int;
+  overflow: bool;
+}
+
+GLP_Env :: struct {
+  vars: [128]GLP_ScopeVar;
+  var_n: int;
+  facts: [128]GLP_Span;
+  fact_n: int;
+  effects: [16]GLP_Span;
+  eff_n: int;
+}
+
+GLP_proc_has_hole :: (nodes: [] const AG_Node, proc_id: int) -> bool #export_c #effects(reads, writes, traps) {
+  return LNP_proc_has_hole(nodes, proc_id);
+}
+
+GLP_has_hole :: (nodes: [] const AG_Node, root_id: int) -> bool #effects(reads, writes, traps) {
+  stack: [512]int;
+  return LNP_node_has_hole(nodes, stack[..], root_id);
+}
+
+GLP_str_cmp :: (a: string, b: string) -> int #effects(reads, traps) {
+  i := 0;
+  while i < a.count && i < b.count {
+    if a[i] < b[i] { return -1; }
+    if a[i] > b[i] { return 1; }
+    i += 1;
+  }
+  if a.count < b.count { return -1; }
+  if a.count > b.count { return 1; }
+  return 0;
+}
+
+GLP_span :: (out: [] GLP_Out, s: string) -> GLP_Span #effects(reads, writes, traps) {
+  if s.count == 0 { return GLP_Span.{}; }
+  start := out[0].byte_count;
+  if s.count > out[0].bytes.count - start {
+    out[0].overflow = true;
+    return GLP_Span.{};
+  }
+  for i: 0..<s.count {
+    out[0].bytes[start + i] = s[i];
+  }
+  out[0].byte_count = start + s.count;
+  return GLP_Span.{off = start, len = s.count};
+}
+
+GLP_str :: (out: [] GLP_Out, sp: GLP_Span) -> string #effects(reads, traps) {
+  return cast(string)out[0].bytes[sp.off ..< sp.off + sp.len];
+}
+
+GLP_join :: (out: [] GLP_Out, parts: [] const string) -> string #effects(reads, writes, traps) {
+  start := out[0].byte_count;
+  need := 0;
+  for p: parts { need += p.count; }
+  if need > out[0].bytes.count - start {
+    out[0].overflow = true;
+    return "";
+  }
+  at := start;
+  for p: parts {
+    for i: 0..<p.count {
+      out[0].bytes[at + i] = p[i];
+    }
+    at += p.count;
+  }
+  out[0].byte_count = at;
+  return cast(string)out[0].bytes[start..<at];
+}
+
+GLP_bput :: (out: [] GLP_Out, b: u8) #effects(reads, writes, traps) {
+  if out[0].byte_count >= out[0].bytes.count {
+    out[0].overflow = true;
+    return;
+  }
+  out[0].bytes[out[0].byte_count] = b;
+  out[0].byte_count += 1;
+}
+
+GLP_rputs :: (out: [] GLP_Out, s: string) #effects(reads, writes, traps) {
+  if s.count > out[0].report.count - out[0].report_len {
+    out[0].overflow = true;
+    return;
+  }
+  base := out[0].report_len;
+  for i: 0..<s.count {
+    out[0].report[base + i] = s[i];
+  }
+  out[0].report_len = base + s.count;
+}
+
+GLP_u64_str :: (out: [] GLP_Out, v: u64) -> string #effects(reads, writes, traps) {
+  if v == 0 {
+    z := [1]string.["0"];
+    return GLP_join(out, z[..]);
+  }
+  tmp: [24]u8;
+  n := 0;
+  x := v;
+  while x > 0 {
+    tmp[n] = GLP_DIGITS[cast(int)(x % 10)];
+    n += 1;
+    x = x / 10;
+  }
+  rev: [24]u8;
+  for i: 0..<n { rev[i] = tmp[n - 1 - i]; }
+  p := [1]string.[cast(string)rev[0..<n]];
+  return GLP_join(out, p[..]);
+}
+
+GLP_int_str :: (out: [] GLP_Out, v: int) -> string #effects(reads, writes, traps) {
+  raw := cast,trunc(u64)v;
+  if v < 0 {
+    mag := (raw ^ 0xFFFFFFFFFFFFFFFF) + 1;
+    ps := [2]string.["-", GLP_u64_str(out, mag)];
+    return GLP_join(out, ps[..]);
+  }
+  return GLP_u64_str(out, raw);
+}
+
+GLP_json_str :: (out: [] GLP_Out, s: string) -> string #effects(reads, writes, traps) {
+  start := out[0].byte_count;
+  GLP_bput(out, 34);
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 34 || c == 92 {
+      GLP_bput(out, 92);
+      GLP_bput(out, c);
+    } else if c == 10 {
+      GLP_bput(out, 92);
+      GLP_bput(out, 110);
+    } else if c < 32 {
+      GLP_bput(out, 92);
+      GLP_bput(out, 117);
+      GLP_bput(out, 48);
+      GLP_bput(out, 48);
+      GLP_bput(out, GLP_HEX[cast(int)(c >> 4)]);
+      GLP_bput(out, GLP_HEX[cast(int)(c & 15)]);
+    } else {
+      GLP_bput(out, c);
+    }
+  }
+  GLP_bput(out, 34);
+  return cast(string)out[0].bytes[start..<out[0].byte_count];
+}
+
+GLP_fmt_sci :: (out: [] GLP_Out, sig: [] const u8, sign_ch: u8, ae: int) #effects(reads, writes, traps) {
+  GLP_bput(out, sig[0]);
+  if sig.count > 1 {
+    GLP_bput(out, 46);
+    for k: 1..<sig.count { GLP_bput(out, sig[k]); }
+  }
+  GLP_bput(out, 101);
+  GLP_bput(out, sign_ch);
+  if ae >= 100 {
+    GLP_bput(out, GLP_DIGITS[ae / 100]);
+  }
+  GLP_bput(out, GLP_DIGITS[(ae / 10) % 10]);
+  GLP_bput(out, GLP_DIGITS[ae % 10]);
+}
+
+GLP_float_str :: (out: [] GLP_Out, bits: u64) -> string #effects(reads, writes, traps) {
+  neg := (bits >> 63) != 0;
+  exp_raw := cast(int)((bits >> 52) & 0x7ff);
+  mant_raw := bits & 0x000fffffffffffff;
+  if exp_raw == 0x7ff {
+    if mant_raw != 0 {
+      sn := [1]string.["nan"];
+      return GLP_join(out, sn[..]);
+    }
+    si := [1]string.[ifx neg then "-inf" else "inf"];
+    return GLP_join(out, si[..]);
+  }
+  if exp_raw == 0 && mant_raw == 0 {
+    sz := [1]string.[ifx neg then "-0" else "0"];
+    return GLP_join(out, sz[..]);
+  }
+  start := out[0].byte_count;
+  if neg { GLP_bput(out, 45); }
+  x := f64_from_bits(bits & 0x7fffffffffffffff);
+  e10 := 0;
+  while x >= 10.0 {
+    x = x / 10.0;
+    e10 += 1;
+  }
+  while x < 1.0 {
+    x = x * 10.0;
+    e10 -= 1;
+  }
+  d0 := cast(int)x;
+  rem := cast(u64)((x - cast(f64)d0) * 100000000.0 + 0.5);
+  if rem == 100000000 {
+    if d0 == 9 {
+      d0 = 1;
+      e10 += 1;
+    } else {
+      d0 += 1;
+    }
+  }
+  digs: [9]u8;
+  digs[0] = cast(u8)(48 + d0);
+  r := rem;
+  for k: 0..<8 {
+    digs[8 - k] = cast(u8)(48 + cast(int)(r % 10));
+    r = r / 10;
+  }
+  keep := 9;
+  while digs[keep - 1] == 48 {
+    keep -= 1;
+  }
+  if e10 < -4 {
+    GLP_fmt_sci(out, digs[0..<keep], 45, -e10);
+  } else if e10 >= 9 {
+    GLP_fmt_sci(out, digs[0..<keep], 43, e10);
+  } else if e10 < 0 {
+    GLP_bput(out, 48);
+    GLP_bput(out, 46);
+    for z: 0..<(-1 - e10) { GLP_bput(out, 48); }
+    for k: 0..<keep { GLP_bput(out, digs[k]); }
+  } else {
+    int_digits := e10 + 1;
+    if keep <= int_digits {
+      for k: 0..<keep { GLP_bput(out, digs[k]); }
+      for z: 0..<(int_digits - keep) { GLP_bput(out, 48); }
+    } else {
+      for k: 0..<int_digits { GLP_bput(out, digs[k]); }
+      GLP_bput(out, 46);
+      for k: int_digits..<keep { GLP_bput(out, digs[k]); }
+    }
+  }
+  return cast(string)out[0].bytes[start..<out[0].byte_count];
+}
+
+GLP_op_str :: (op: u32) -> string #effects(traps) {
+  if op >= 34 && op <= 51 { return GLP_OP_NAMES[cast(int)op - 34]; }
+  return "?";
+}
+
+GLP_INV_REL :: [6]u32.[45, 44, 49, 48, 47, 46];
+
+GLP_expr_str :: (ctx: GLP_Ctx, out: [] GLP_Out, eid: int, depth: int) -> string #effects(reads, writes, traps) {
+  if eid <= 0 || depth > 16 { return "..."; }
+  e := ctx.nodes[eid];
+  if e.kind == AG_TAG_EXPR_INT {
+    if (AG_has_flag(e.flags, AG_F_NEGATIVE) || ctx.types[e.type].is_signed) && (e.value >> 63) != 0 {
+      mag := (e.value ^ 0xFFFFFFFFFFFFFFFF) + 1;
+      ps := [2]string.["-", GLP_u64_str(out, mag)];
+      return GLP_join(out, ps[..]);
+    }
+    return GLP_u64_str(out, e.value);
+  }
+  if e.kind == AG_TAG_EXPR_FLOAT { return GLP_float_str(out, e.floating); }
+  if e.kind == AG_TAG_EXPR_BOOL { return ifx e.value != 0 then "true" else "false"; }
+  if e.kind == AG_TAG_EXPR_STRING { return GLP_json_str(out, e.name); }
+  if e.kind == AG_TAG_EXPR_IDENT { return e.name; }
+  if e.kind == AG_TAG_EXPR_NULL { return "null"; }
+  if e.kind == AG_TAG_EXPR_HOLE { return "?_"; }
+  if e.kind == AG_TAG_EXPR_FIELD {
+    ls := GLP_expr_str(ctx, out, e.a, depth + 1);
+    ps := [3]string.[ls, ".", e.name];
+    return GLP_join(out, ps[..]);
+  }
+  if e.kind == AG_TAG_EXPR_INDEX {
+    ls := GLP_expr_str(ctx, out, e.a, depth + 1);
+    rs := GLP_expr_str(ctx, out, e.b, depth + 1);
+    ps := [4]string.[ls, "[", rs, "]"];
+    return GLP_join(out, ps[..]);
+  }
+  if e.kind == AG_TAG_EXPR_UNARY {
+    ls := GLP_expr_str(ctx, out, e.a, depth + 1);
+    if e.op == GLP_TOK_BANG && AG_has_flag(e.flags, AG_F_FLAG) {
+      ps := [2]string.[ls, "!"];
+      return GLP_join(out, ps[..]);
+    }
+    ps := [2]string.[ifx e.op == GLP_TOK_MINUS then "-" else "!", ls];
+    return GLP_join(out, ps[..]);
+  }
+  if e.kind == AG_TAG_EXPR_BINARY {
+    ls := GLP_expr_str(ctx, out, e.a, depth + 1);
+    rs := GLP_expr_str(ctx, out, e.b, depth + 1);
+    ps := [5]string.[ls, " ", GLP_op_str(e.op), " ", rs];
+    return GLP_join(out, ps[..]);
+  }
+  if e.kind == AG_TAG_EXPR_CAST {
+    ls := GLP_expr_str(ctx, out, e.a, depth + 1);
+    ps := [4]string.["cast(", ctx.types[e.type].name, ") ", ls];
+    return GLP_join(out, ps[..]);
+  }
+  if e.kind == AG_TAG_EXPR_CALL {
+    hp := [2]string.[e.name, "("];
+    acc := GLP_join(out, hp[..]);
+    arg := e.head;
+    first := true;
+    while arg != 0 {
+      as := GLP_expr_str(ctx, out, arg, depth + 1);
+      if first {
+        p1 := [2]string.[acc, as];
+        acc = GLP_join(out, p1[..]);
+        first = false;
+      } else {
+        p2 := [3]string.[acc, ", ", as];
+        acc = GLP_join(out, p2[..]);
+      }
+      arg = ctx.nodes[arg].next;
+    }
+    tp := [2]string.[acc, ")"];
+    return GLP_join(out, tp[..]);
+  }
+  if e.name.count > 0 { return e.name; }
+  return "expr";
+}
+
+GLP_expr_str_top :: (ctx: GLP_Ctx, out: [] GLP_Out, eid: int) -> string #effects(reads, writes, traps) {
+  return GLP_expr_str(ctx, out, eid, 0);
+}
+
+GLP_source_point :: (ctx: GLP_Ctx, raw_loc: AG_Loc) -> GLP_Point #effects(reads, traps) {
+  loc := raw_loc;
+  for i: 0..<ctx.gen_regions.count {
+    r := ctx.gen_regions[i];
+    if loc.offset >= r.start && loc.offset < r.end_offset {
+      loc = r.directive;
+      break;
+    }
+  }
+  for i: 0..<ctx.units.count {
+    u := ctx.units[i];
+    if loc.offset >= u.begin && loc.offset < u.end_offset {
+      return GLP_Point.{path = u.path, line = loc.line - (u.first_line - 1), col = loc.column};
+    }
+  }
+  if ctx.units.count > 0 {
+    last := ctx.units[ctx.units.count - 1];
+    if loc.offset == last.end_offset && loc.offset >= last.begin {
+      return GLP_Point.{path = last.path, line = loc.line - (last.first_line - 1), col = loc.column};
+    }
+  }
+  return GLP_Point.{path = ctx.src_path, line = loc.line, col = loc.column};
+}
+
+GLP_copy_env :: (dst: [] GLP_Env, src: [] GLP_Env) #effects(reads, writes, traps) {
+  dst[0].var_n = src[0].var_n;
+  for i: 0..<src[0].var_n { dst[0].vars[i] = src[0].vars[i]; }
+  dst[0].fact_n = src[0].fact_n;
+  for i: 0..<src[0].fact_n { dst[0].facts[i] = src[0].facts[i]; }
+  dst[0].eff_n = src[0].eff_n;
+  for i: 0..<src[0].eff_n { dst[0].effects[i] = src[0].effects[i]; }
+}
+
+GLP_push_var :: (out: [] GLP_Out, env: [] GLP_Env, name: string, ty: int, mut: u8, lstate: u8) #effects(reads, writes, traps) {
+  if env[0].var_n >= GLP_ENV_VARS {
+    out[0].overflow = true;
+    return;
+  }
+  nsp := GLP_span(out, name);
+  env[0].vars[env[0].var_n] = GLP_ScopeVar.{
+    name = nsp,
+    type = ty,
+    mutability = mut,
+    linear_state = lstate
+  };
+  env[0].var_n += 1;
+}
+
+GLP_push_fact :: (out: [] GLP_Out, env: [] GLP_Env, f: string) #effects(reads, writes, traps) {
+  if f.count == 0 || f == "true" { return; }
+  for i: 0..<env[0].fact_n {
+    if GLP_str(out, env[0].facts[i]) == f { return; }
+  }
+  if env[0].fact_n >= GLP_ENV_FACTS {
+    out[0].overflow = true;
+    return;
+  }
+  env[0].facts[env[0].fact_n] = GLP_span(out, f);
+  env[0].fact_n += 1;
+}
+
+GLP_push_eff :: (out: [] GLP_Out, env: [] GLP_Env, name: string) #effects(reads, writes, traps) {
+  if env[0].eff_n >= GLP_ENV_EFFS {
+    out[0].overflow = true;
+    return;
+  }
+  env[0].effects[env[0].eff_n] = GLP_span(out, name);
+  env[0].eff_n += 1;
+}
+
+GLP_insert_sorted_eff :: (out: [] GLP_Out, env: [] GLP_Env, name: string) #effects(reads, writes, traps) {
+  at := env[0].eff_n;
+  for i: 0..<env[0].eff_n {
+    cmp := GLP_str_cmp(GLP_str(out, env[0].effects[i]), name);
+    if cmp < 0 { continue; }
+    if cmp == 0 { return; }
+    at = i;
+    break;
+  }
+  if env[0].eff_n >= GLP_ENV_EFFS {
+    out[0].overflow = true;
+    return;
+  }
+  sp := GLP_span(out, name);
+  k := env[0].eff_n;
+  while k > at {
+    env[0].effects[k] = env[0].effects[k - 1];
+    k -= 1;
+  }
+  env[0].effects[at] = sp;
+  env[0].eff_n += 1;
+}
+
+GLP_mark_moved :: (out: [] GLP_Out, env: [] GLP_Env, name: string, to_state: u8) #effects(reads, writes, traps) {
+  i := env[0].var_n;
+  while i > 0 {
+    i -= 1;
+    if GLP_str(out, env[0].vars[i].name) == name {
+      if env[0].vars[i].linear_state == GLP_LIN_LIVE {
+        env[0].vars[i].linear_state = to_state;
+      }
+      return;
+    }
+  }
+}
+
+GLP_collect_cond_facts :: (ctx: GLP_Ctx, out: [] GLP_Out, cid: int, truth: bool, env: [] GLP_Env, depth: int) #effects(reads, writes, traps) {
+  if cid == 0 || depth > 12 || GLP_has_hole(ctx.nodes, cid) { return; }
+  c := ctx.nodes[cid];
+  if c.kind == AG_TAG_EXPR_UNARY && c.op == GLP_TOK_BANG && !AG_has_flag(c.flags, AG_F_FLAG) {
+    GLP_collect_cond_facts(ctx, out, c.a, !truth, env, depth + 1);
+    return;
+  }
+  if c.kind == AG_TAG_EXPR_BINARY {
+    if truth && c.op == GLP_TOK_ANDAND {
+      GLP_collect_cond_facts(ctx, out, c.a, true, env, depth + 1);
+      GLP_collect_cond_facts(ctx, out, c.b, true, env, depth + 1);
+      return;
+    }
+    if !truth && c.op == GLP_TOK_OROR {
+      GLP_collect_cond_facts(ctx, out, c.a, false, env, depth + 1);
+      GLP_collect_cond_facts(ctx, out, c.b, false, env, depth + 1);
+      return;
+    }
+    if c.op >= 44 && c.op <= 49 {
+      op := ifx truth then c.op else GLP_INV_REL[cast(int)c.op - 44];
+      ls := GLP_expr_str_top(ctx, out, c.a);
+      rs := GLP_expr_str_top(ctx, out, c.b);
+      if op == GLP_TOK_GE && rs == "0" {
+        p1 := [2]string.["0 <= ", ls];
+        GLP_push_fact(out, env, GLP_join(out, p1[..]));
+      } else if op == GLP_TOK_GT && ls == "0" {
+        p2 := [2]string.[rs, " < 0"];
+        GLP_push_fact(out, env, GLP_join(out, p2[..]));
+      } else {
+        p3 := [5]string.[ls, " ", GLP_op_str(op), " ", rs];
+        GLP_push_fact(out, env, GLP_join(out, p3[..]));
+      }
+      return;
+    }
+  }
+  raw := GLP_expr_str_top(ctx, out, cid);
+  if truth {
+    GLP_push_fact(out, env, raw);
+  } else {
+    pn := [3]string.["!(", raw, ")"];
+    GLP_push_fact(out, env, GLP_join(out, pn[..]));
+  }
+}
+
+GLP_collect_cond_facts_top :: (ctx: GLP_Ctx, out: [] GLP_Out, cid: int, truth: bool, env: [] GLP_Env) #effects(reads, writes, traps) {
+  GLP_collect_cond_facts(ctx, out, cid, truth, env, 0);
+}
+
+GLP_stmt_always_exits :: (nodes: [] const AG_Node, sid: int) -> bool #effects(reads, traps) {
+  if sid == 0 { return false; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_RETURN || s.kind == AG_TAG_STMT_BREAK || s.kind == AG_TAG_STMT_CONTINUE {
+    return true;
+  }
+  if s.kind == AG_TAG_STMT_BLOCK {
+    cur := s.head;
+    while cur != 0 {
+      if GLP_stmt_always_exits(nodes, cur) { return true; }
+      cur = nodes[cur].next;
+    }
+    return false;
+  }
+  if s.kind == AG_TAG_STMT_IF {
+    return GLP_stmt_always_exits(nodes, s.c) && GLP_stmt_always_exits(nodes, s.d);
+  }
+  return false;
+}
+
+GLP_goal_cmp :: (out: [] GLP_Out, a: GLP_Goal, b: GLP_Goal) -> int #effects(reads, traps) {
+  fc := GLP_str_cmp(GLP_str(out, a.file), GLP_str(out, b.file));
+  if fc != 0 { return fc; }
+  if a.line < b.line { return -1; }
+  if a.line > b.line { return 1; }
+  if a.col < b.col { return -1; }
+  if a.col > b.col { return 1; }
+  return 0;
+}
+
+GLP_out_push_span :: (out: [] GLP_Out, sp: GLP_Span) #effects(reads, writes, traps) {
+  if out[0].goal_span_count >= out[0].goal_spans.count {
+    out[0].overflow = true;
+    return;
+  }
+  out[0].goal_spans[out[0].goal_span_count] = sp;
+  out[0].goal_span_count += 1;
+}
+
+GLP_record_hole :: (
+  ctx: GLP_Ctx,
+  out: [] GLP_Out,
+  raw_loc: AG_Loc,
+  kind: u8,
+  proc_name: string,
+  expected: int,
+  env: [] GLP_Env
+) #effects(reads, writes, traps) {
+  pt := GLP_source_point(ctx, raw_loc);
+  fsp := GLP_span(out, pt.path);
+  probe := GLP_Goal.{file = fsp, line = pt.line, col = pt.col};
+  at := out[0].goal_count;
+  for i: 0..<out[0].goal_count {
+    cmp := GLP_goal_cmp(out, out[0].goals[i], probe);
+    if cmp < 0 { continue; }
+    if cmp == 0 { return; }
+    at = i;
+    break;
+  }
+  var_off := out[0].goal_var_count;
+  for k: 0..<env[0].var_n {
+    if out[0].goal_var_count >= out[0].goal_vars.count {
+      out[0].overflow = true;
+      return;
+    }
+    v := env[0].vars[k];
+    j := out[0].goal_var_count;
+    while j > var_off && GLP_str_cmp(GLP_str(out, v.name), GLP_str(out, out[0].goal_vars[j - 1].name)) < 0 {
+      out[0].goal_vars[j] = out[0].goal_vars[j - 1];
+      j -= 1;
+    }
+    out[0].goal_vars[j] = v;
+    out[0].goal_var_count += 1;
+  }
+  fact_off := out[0].goal_span_count;
+  for k: 0..<env[0].fact_n { GLP_out_push_span(out, env[0].facts[k]); }
+  eff_off := out[0].goal_span_count;
+  for k: 0..<env[0].eff_n { GLP_out_push_span(out, env[0].effects[k]); }
+  lin_off := out[0].goal_span_count;
+  lin_n := 0;
+  for k: 0..<env[0].var_n {
+    sv := out[0].goal_vars[var_off + k];
+    if sv.linear_state == GLP_LIN_LIVE {
+      GLP_out_push_span(out, sv.name);
+      lin_n += 1;
+    }
+  }
+  if out[0].goal_count >= out[0].goals.count {
+    out[0].overflow = true;
+    return;
+  }
+  g := GLP_Goal.{
+    kind = kind,
+    file = fsp,
+    line = pt.line,
+    col = pt.col,
+    raw_loc = raw_loc,
+    enclosing_proc = GLP_span(out, proc_name),
+    expected = expected,
+    var_off = var_off,
+    var_n = env[0].var_n,
+    fact_off = fact_off,
+    fact_n = env[0].fact_n,
+    eff_off = eff_off,
+    eff_n = env[0].eff_n,
+    lin_off = lin_off,
+    lin_n = lin_n
+  };
+  m := out[0].goal_count;
+  while m > at {
+    out[0].goals[m] = out[0].goals[m - 1];
+    m -= 1;
+  }
+  out[0].goals[at] = g;
+  out[0].goal_count += 1;
+}
+
+GLP_walk_type_expr :: (
+  ctx: GLP_Ctx,
+  out: [] GLP_Out,
+  te_id: int,
+  hint_ty: int,
+  proc_name: string,
+  env: [] GLP_Env
+) #effects(reads, writes, traps) {
+  if te_id == 0 { return; }
+  te := ctx.nodes[te_id];
+  if te.kind == AG_TAG_TYPE_HOLE {
+    GLP_record_hole(ctx, out, te.loc, GLP_KIND_TYPE, proc_name, hint_ty, env);
+    return;
+  }
+  GLP_walk_type_expr(ctx, out, te.b, 0, proc_name, env);
+  arg := te.head;
+  while arg != 0 {
+    if AG_is_type_tag(ctx.nodes[arg].kind) {
+      GLP_walk_type_expr(ctx, out, arg, 0, proc_name, env);
+    }
+    arg = ctx.nodes[arg].next;
+  }
+}
+
+GLP_walk_expr :: (
+  ctx: GLP_Ctx,
+  out: [] GLP_Out,
+  eid: int,
+  value_move_ctx: bool,
+  in_defer: bool,
+  proc_name: string,
+  env: [] GLP_Env
+) #effects(reads, writes, traps) {
+  if eid == 0 { return; }
+  e := ctx.nodes[eid];
+  if e.kind == AG_TAG_EXPR_HOLE {
+    GLP_record_hole(ctx, out, e.loc, GLP_KIND_EXPR, proc_name, e.type, env);
+    return;
+  }
+  GLP_walk_type_expr(ctx, out, e.d, e.type, proc_name, env);
+  if e.kind == AG_TAG_EXPR_IDENT && value_move_ctx && LNP_type_is_linear(ctx.nodes, ctx.types, e.type) {
+    GLP_mark_moved(out, env, e.name, ifx in_defer then GLP_LIN_DEFERRED else GLP_LIN_MOVED);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_IFX {
+    GLP_walk_expr(ctx, out, e.a, false, in_defer, proc_name, env);
+    tenv: [1]GLP_Env;
+    eenv: [1]GLP_Env;
+    GLP_copy_env(tenv[..], env);
+    GLP_copy_env(eenv[..], env);
+    GLP_collect_cond_facts_top(ctx, out, e.a, true, tenv[..]);
+    GLP_collect_cond_facts_top(ctx, out, e.a, false, eenv[..]);
+    GLP_walk_expr(ctx, out, e.b, value_move_ctx, in_defer, proc_name, tenv[..]);
+    GLP_walk_expr(ctx, out, e.c, value_move_ctx, in_defer, proc_name, eenv[..]);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_CALL {
+    prm := ifx e.proc != 0 then ctx.nodes[e.proc].head else 0;
+    arg := e.head;
+    while arg != 0 {
+      ref_arg := prm != 0 && ctx.nodes[prm].op == 2;
+      GLP_walk_expr(ctx, out, arg, !ref_arg, in_defer, proc_name, env);
+      if prm != 0 { prm = ctx.nodes[prm].next; }
+      arg = ctx.nodes[arg].next;
+    }
+    return;
+  }
+  lhs_move := e.kind == AG_TAG_EXPR_SOME || e.kind == AG_TAG_EXPR_SUM || e.kind == AG_TAG_EXPR_TRY;
+  GLP_walk_expr(ctx, out, e.a, lhs_move, in_defer, proc_name, env);
+  GLP_walk_expr(ctx, out, e.b, e.kind == AG_TAG_EXPR_OR_ELSE && value_move_ctx, in_defer, proc_name, env);
+  GLP_walk_expr(ctx, out, e.c, false, in_defer, proc_name, env);
+  if e.kind == AG_TAG_EXPR_ARRAY {
+    arg := e.head;
+    while arg != 0 {
+      GLP_walk_expr(ctx, out, arg, true, in_defer, proc_name, env);
+      arg = ctx.nodes[arg].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fin := e.head;
+    while fin != 0 {
+      GLP_walk_expr(ctx, out, ctx.nodes[fin].a, true, in_defer, proc_name, env);
+      fin = ctx.nodes[fin].next;
+    }
+  }
+}
+
+GLP_walk_nonmove_expr :: (ctx: GLP_Ctx, out: [] GLP_Out, eid: int, proc_name: string, env: [] GLP_Env) #effects(reads, writes, traps) {
+  GLP_walk_expr(ctx, out, eid, false, false, proc_name, env);
+}
+
+GLP_walk_loop_invariants :: (
+  ctx: GLP_Ctx,
+  out: [] GLP_Out,
+  inv_head: int,
+  in_defer: bool,
+  proc_name: string,
+  env: [] GLP_Env
+) #effects(reads, writes, traps) {
+  inv := inv_head;
+  while inv != 0 {
+    GLP_walk_expr(ctx, out, ctx.nodes[inv].a, false, in_defer, proc_name, env);
+    GLP_collect_cond_facts_top(ctx, out, ctx.nodes[inv].a, true, env);
+    inv = ctx.nodes[inv].next;
+  }
+}
+
+GLP_walk_stmt :: (
+  ctx: GLP_Ctx,
+  out: [] GLP_Out,
+  sid: int,
+  in_defer: bool,
+  proc_name: string,
+  env: [] GLP_Env
+) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  s := ctx.nodes[sid];
+  if s.kind == AG_TAG_STMT_BLOCK {
+    v0 := env[0].var_n;
+    f0 := env[0].fact_n;
+    cur := s.head;
+    while cur != 0 {
+      GLP_walk_stmt(ctx, out, cur, in_defer, proc_name, env);
+      cur = ctx.nodes[cur].next;
+    }
+    env[0].var_n = v0;
+    env[0].fact_n = f0;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_VAR {
+    GLP_walk_type_expr(ctx, out, s.d, s.type, proc_name, env);
+    GLP_walk_expr(ctx, out, s.a, true, in_defer, proc_name, env);
+    lin := LNP_type_is_linear(ctx.nodes, ctx.types, s.type);
+    mut := ifx ctx.types[s.type].kind == AG_KIND_RESULT then GLP_MUT_IMMUTABLE else GLP_MUT_MUTABLE;
+    GLP_push_var(out, env, s.name, s.type, mut, ifx lin then GLP_LIN_LIVE else GLP_LIN_NONE);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    GLP_walk_expr(ctx, out, s.c, false, in_defer, proc_name, env);
+    GLP_walk_expr(ctx, out, s.a, s.op == GLP_TOK_EQUAL, in_defer, proc_name, env);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_RETURN || s.kind == AG_TAG_STMT_EXPR {
+    GLP_walk_expr(ctx, out, s.a, true, in_defer, proc_name, env);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSERT {
+    GLP_walk_expr(ctx, out, s.a, false, in_defer, proc_name, env);
+    GLP_collect_cond_facts_top(ctx, out, s.a, true, env);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_DEFER {
+    GLP_walk_stmt(ctx, out, s.c, true, proc_name, env);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_IF {
+    GLP_walk_expr(ctx, out, s.a, false, in_defer, proc_name, env);
+    tenv: [1]GLP_Env;
+    eenv: [1]GLP_Env;
+    GLP_copy_env(tenv[..], env);
+    GLP_copy_env(eenv[..], env);
+    GLP_collect_cond_facts_top(ctx, out, s.a, true, tenv[..]);
+    GLP_collect_cond_facts_top(ctx, out, s.a, false, eenv[..]);
+    GLP_walk_stmt(ctx, out, s.c, in_defer, proc_name, tenv[..]);
+    GLP_walk_stmt(ctx, out, s.d, in_defer, proc_name, eenv[..]);
+    t_exits := GLP_stmt_always_exits(ctx.nodes, s.c);
+    e_exits := GLP_stmt_always_exits(ctx.nodes, s.d);
+    if t_exits && s.d == 0 {
+      GLP_copy_env(env, eenv[..]);
+    } else if e_exits && !t_exits {
+      GLP_copy_env(env, tenv[..]);
+    } else if !t_exits {
+      for i: 0..<env[0].var_n {
+        if tenv[0].vars[i].linear_state == GLP_LIN_MOVED && (s.d == 0 || eenv[0].vars[i].linear_state == GLP_LIN_MOVED) {
+          env[0].vars[i].linear_state = GLP_LIN_MOVED;
+        }
+      }
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_WHILE {
+    GLP_walk_expr(ctx, out, s.a, false, in_defer, proc_name, env);
+    f0 := env[0].fact_n;
+    GLP_collect_cond_facts_top(ctx, out, s.a, true, env);
+    GLP_walk_loop_invariants(ctx, out, s.contract_head, in_defer, proc_name, env);
+    dec := s.decreases_head;
+    while dec != 0 {
+      GLP_walk_expr(ctx, out, dec, false, in_defer, proc_name, env);
+      dec = ctx.nodes[dec].next;
+    }
+    benv: [1]GLP_Env;
+    GLP_copy_env(benv[..], env);
+    env[0].fact_n = f0;
+    GLP_walk_stmt(ctx, out, s.c, in_defer, proc_name, benv[..]);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_RANGE {
+    GLP_walk_expr(ctx, out, s.a, false, in_defer, proc_name, env);
+    GLP_walk_expr(ctx, out, s.b, false, in_defer, proc_name, env);
+    benv: [1]GLP_Env;
+    GLP_copy_env(benv[..], env);
+    GLP_push_var(out, benv[..], s.name, ifx s.type != 0 then s.type else GLP_INT_TID, GLP_MUT_IMMUTABLE, GLP_LIN_NONE);
+    if s.a != 0 && !GLP_has_hole(ctx.nodes, s.a) {
+      plo := [3]string.[GLP_expr_str_top(ctx, out, s.a), " <= ", s.name];
+      GLP_push_fact(out, benv[..], GLP_join(out, plo[..]));
+    }
+    if s.b != 0 && !GLP_has_hole(ctx.nodes, s.b) {
+      phi := [3]string.[s.name, " < ", GLP_expr_str_top(ctx, out, s.b)];
+      GLP_push_fact(out, benv[..], GLP_join(out, phi[..]));
+    }
+    GLP_walk_loop_invariants(ctx, out, s.contract_head, in_defer, proc_name, benv[..]);
+    GLP_walk_stmt(ctx, out, s.c, in_defer, proc_name, benv[..]);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_EACH {
+    GLP_walk_expr(ctx, out, s.a, false, in_defer, proc_name, env);
+    benv: [1]GLP_Env;
+    GLP_copy_env(benv[..], env);
+    GLP_push_var(out, benv[..], s.name, s.type, GLP_MUT_IMMUTABLE, GLP_LIN_NONE);
+    if s.name2.count > 0 {
+      GLP_push_var(out, benv[..], s.name2, GLP_INT_TID, GLP_MUT_IMMUTABLE, GLP_LIN_NONE);
+      if s.a != 0 && !GLP_has_hole(ctx.nodes, s.a) {
+        p0 := [2]string.["0 <= ", s.name2];
+        GLP_push_fact(out, benv[..], GLP_join(out, p0[..]));
+        p1 := [4]string.[s.name2, " < ", GLP_expr_str_top(ctx, out, s.a), ".count"];
+        GLP_push_fact(out, benv[..], GLP_join(out, p1[..]));
+      }
+    }
+    GLP_walk_loop_invariants(ctx, out, s.contract_head, in_defer, proc_name, benv[..]);
+    GLP_walk_stmt(ctx, out, s.c, in_defer, proc_name, benv[..]);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_SWITCH {
+    GLP_walk_expr(ctx, out, s.a, true, in_defer, proc_name, env);
+    scr := ifx s.a != 0 then GLP_expr_str_top(ctx, out, s.a) else "";
+    arm_id := s.head;
+    while arm_id != 0 {
+      arm := ctx.nodes[arm_id];
+      cenv: [1]GLP_Env;
+      GLP_copy_env(cenv[..], env);
+      GLP_walk_expr(ctx, out, arm.d, false, in_defer, proc_name, cenv[..]);
+      if arm.a != 0 {
+        cb := ctx.nodes[arm.a];
+        lin := LNP_type_is_linear(ctx.nodes, ctx.types, cb.type);
+        GLP_push_var(out, cenv[..], cb.name, cb.type, GLP_MUT_IMMUTABLE, ifx lin then GLP_LIN_LIVE else GLP_LIN_NONE);
+        if scr.count > 0 {
+          pb := [6]string.[scr, " is ", arm.name, "(", cb.name, ")"];
+          GLP_push_fact(out, cenv[..], GLP_join(out, pb[..]));
+        }
+      } else if scr.count > 0 && arm.name.count > 0 {
+        pe := [3]string.[scr, " == .", arm.name];
+        GLP_push_fact(out, cenv[..], GLP_join(out, pe[..]));
+      }
+      GLP_walk_stmt(ctx, out, arm.b, in_defer, proc_name, cenv[..]);
+      arm_id = arm.next;
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_LEASE {
+    GLP_walk_expr(ctx, out, s.a, false, in_defer, proc_name, env);
+    GLP_walk_expr(ctx, out, s.b, false, in_defer, proc_name, env);
+    benv: [1]GLP_Env;
+    GLP_copy_env(benv[..], env);
+    lmut := ifx AG_has_flag(s.flags, AG_F_FLAG) then GLP_MUT_WRITE_LEASE else GLP_MUT_READ_LEASE;
+    GLP_push_var(out, benv[..], s.name, s.type, lmut, GLP_LIN_NONE);
+    GLP_walk_stmt(ctx, out, s.c, in_defer, proc_name, benv[..]);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_TRANSACTION {
+    GLP_walk_stmt(ctx, out, s.c, in_defer, proc_name, env);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    GLP_walk_expr(ctx, out, s.a, false, in_defer, proc_name, env);
+    GLP_walk_expr(ctx, out, s.b, false, in_defer, proc_name, env);
+    GLP_walk_expr(ctx, out, s.d, false, in_defer, proc_name, env);
+    benv: [1]GLP_Env;
+    GLP_copy_env(benv[..], env);
+    vs := s.head;
+    while vs != 0 {
+      GLP_push_var(out, benv[..], ctx.nodes[vs].name, ctx.nodes[vs].type, GLP_MUT_IMMUTABLE, GLP_LIN_NONE);
+      vs = ctx.nodes[vs].next;
+    }
+    benv[0].eff_n = 0;
+    if AG_has_flag(s.flags, AG_F_EFFECT_PRESENT) {
+      GLP_push_eff(out, benv[..], "computes");
+      if !AG_has_flag(s.flags, AG_F_PURE_DECL) {
+        en := s.effect_head;
+        while en != 0 {
+          nm := ctx.nodes[en].name;
+          if nm != "computes" { GLP_push_eff(out, benv[..], nm); }
+          en = ctx.nodes[en].next;
+        }
+      }
+    } else {
+      GLP_push_eff(out, benv[..], "computes");
+      GLP_push_eff(out, benv[..], "reads");
+      GLP_push_eff(out, benv[..], "writes");
+      GLP_push_eff(out, benv[..], "traps");
+    }
+    GLP_walk_stmt(ctx, out, s.c, in_defer, proc_name, benv[..]);
+    return;
+  }
+}
+
+GLP_walk_proc :: (ctx: GLP_Ctx, out: [] GLP_Out, pid: int) #effects(reads, writes, traps) {
+  if pid == 0 { return; }
+  p := ctx.nodes[pid];
+  env: [1]GLP_Env;
+  if !AG_has_flag(p.flags, AG_F_EFFECT_PRESENT) {
+    GLP_push_eff(out, env[..], "all");
+  } else if AG_has_flag(p.flags, AG_F_PURE_DECL) {
+    GLP_push_eff(out, env[..], "computes");
+  } else {
+    en := p.effect_head;
+    while en != 0 {
+      GLP_insert_sorted_eff(out, env[..], ctx.nodes[en].name);
+      en = ctx.nodes[en].next;
+    }
+    if env[0].eff_n == 0 {
+      GLP_push_eff(out, env[..], "computes");
+    }
+  }
+  prm_id := p.head;
+  while prm_id != 0 {
+    prm := ctx.nodes[prm_id];
+    GLP_walk_type_expr(ctx, out, prm.a, prm.type, p.name, env[..]);
+    lin_ty := LNP_type_is_linear(ctx.nodes, ctx.types, prm.type);
+    mut := ifx prm.op == 2 then GLP_MUT_REF else ifx prm.op == 1 then GLP_MUT_CONSUME else GLP_MUT_IMMUTABLE;
+    lstate := ifx !lin_ty then GLP_LIN_NONE else ifx prm.op == 2 then GLP_LIN_BORROWED else GLP_LIN_LIVE;
+    GLP_push_var(out, env[..], prm.name, prm.type, mut, lstate);
+    if ctx.types[prm.type].kind == AG_KIND_VIEW {
+      pf := [3]string.["0 <= ", prm.name, ".count"];
+      GLP_push_fact(out, env[..], GLP_join(out, pf[..]));
+    }
+    prm_id = prm.next;
+  }
+  GLP_walk_type_expr(ctx, out, p.a, p.type, p.name, env[..]);
+  cl_id := p.contract_head;
+  while cl_id != 0 {
+    cl := ctx.nodes[cl_id];
+    if !AG_has_flag(cl.flags, AG_F_FLAG) {
+      GLP_walk_nonmove_expr(ctx, out, cl.a, p.name, env[..]);
+      GLP_collect_cond_facts_top(ctx, out, cl.a, true, env[..]);
+    } else {
+      eenv: [1]GLP_Env;
+      GLP_copy_env(eenv[..], env[..]);
+      if p.type != GLP_VOID_TID {
+        GLP_push_var(out, eenv[..], "result", p.type, GLP_MUT_IMMUTABLE, GLP_LIN_NONE);
+      }
+      GLP_walk_nonmove_expr(ctx, out, cl.a, p.name, eenv[..]);
+    }
+    cl_id = cl.next;
+  }
+  dec := p.decreases_head;
+  while dec != 0 {
+    GLP_walk_nonmove_expr(ctx, out, dec, p.name, env[..]);
+    dec = ctx.nodes[dec].next;
+  }
+  GLP_walk_stmt(ctx, out, p.b, false, p.name, env[..]);
+}
+
+GLP_walk_struct :: (ctx: GLP_Ctx, out: [] GLP_Out, sid: int) #effects(reads, writes, traps) {
+  sd := ctx.nodes[sid];
+  env: [1]GLP_Env;
+  if sd.type != 0 {
+    GLP_push_var(out, env[..], "self", sd.type, GLP_MUT_IMMUTABLE, GLP_LIN_NONE);
+  }
+  GLP_push_eff(out, env[..], "computes");
+  GLP_push_eff(out, env[..], "reads");
+  GLP_push_eff(out, env[..], "traps");
+  fld := sd.head;
+  while fld != 0 {
+    f := ctx.nodes[fld];
+    GLP_walk_type_expr(ctx, out, f.a, f.type, sd.name, env[..]);
+    GLP_walk_nonmove_expr(ctx, out, f.b, sd.name, env[..]);
+    fld = f.next;
+  }
+  inv := sd.contract_head;
+  while inv != 0 {
+    GLP_walk_nonmove_expr(ctx, out, ctx.nodes[inv].a, sd.name, env[..]);
+    inv = ctx.nodes[inv].next;
+  }
+}
+
+GLP_type_info_json :: (ctx: GLP_Ctx, out: [] GLP_Out, tid: int) #effects(reads, writes, traps) {
+  t := ctx.types[tid];
+  mut := ifx t.kind == AG_KIND_VIEW then (ifx t.length == 1 then "read_only" else "mutable") else "value";
+  GLP_rputs(out, "{\"name\":");
+  GLP_rputs(out, GLP_json_str(out, t.name));
+  GLP_rputs(out, ",\"mutability\":");
+  GLP_rputs(out, GLP_json_str(out, mut));
+  GLP_rputs(out, ",\"unit\":");
+  if t.unit_type != 0 {
+    ut := ctx.types[t.unit_type];
+    GLP_rputs(out, GLP_json_str(out, ut.name));
+    GLP_rputs(out, ",\"dimensions\":");
+    if ut.kind == AG_KIND_STRUCT && ut.decl > 0 && ctx.nodes[ut.decl].quantity == 1 {
+      uv := ctx.nodes[ut.decl].unit_vec;
+      GLP_rputs(out, "{\"mass\":");
+      GLP_rputs(out, GLP_int_str(out, uv[0]));
+      GLP_rputs(out, ",\"length\":");
+      GLP_rputs(out, GLP_int_str(out, uv[1]));
+      GLP_rputs(out, ",\"time\":");
+      GLP_rputs(out, GLP_int_str(out, uv[2]));
+      GLP_rputs(out, ",\"angle\":");
+      GLP_rputs(out, GLP_int_str(out, uv[3]));
+      GLP_rputs(out, ",\"numerator\":");
+      GLP_rputs(out, GLP_int_str(out, uv[4]));
+      GLP_rputs(out, ",\"denominator\":");
+      GLP_rputs(out, GLP_int_str(out, uv[5]));
+      GLP_rputs(out, "}");
+    } else {
+      GLP_rputs(out, "null");
+    }
+  } else {
+    GLP_rputs(out, "null,\"dimensions\":null");
+  }
+  GLP_rputs(out, ",\"frame\":");
+  if t.frame_type != 0 {
+    GLP_rputs(out, GLP_json_str(out, ctx.types[t.frame_type].name));
+  } else {
+    GLP_rputs(out, "null");
+  }
+  GLP_rputs(out, "}");
+}
+
+GLP_render_json_spans :: (out: [] GLP_Out, off: int, n: int) #effects(reads, writes, traps) {
+  for j: 0..<n {
+    if j > 0 { GLP_rputs(out, ","); }
+    s := GLP_str(out, out[0].goal_spans[off + j]);
+    GLP_rputs(out, GLP_json_str(out, s));
+  }
+}
+
+GLP_render_text_spans :: (out: [] GLP_Out, sep: string, off: int, n: int) #effects(reads, writes, traps) {
+  for j: 0..<n {
+    if j > 0 { GLP_rputs(out, sep); }
+    GLP_rputs(out, GLP_str(out, out[0].goal_spans[off + j]));
+  }
+}
+
+GLP_render_json :: (ctx: GLP_Ctx, out: [] GLP_Out) #effects(reads, writes, traps) {
+  entry_path := ifx ctx.units.count > 0 then ctx.units[0].path else "";
+  GLP_rputs(out, "{\"schema\":\"coax.goals.v1\",\"file\":");
+  GLP_rputs(out, GLP_json_str(out, entry_path));
+  GLP_rputs(out, ",\"hole_count\":");
+  GLP_rputs(out, GLP_u64_str(out, cast(u64)out[0].goal_count));
+  GLP_rputs(out, ",\"holes\":[");
+  for i: 0..<out[0].goal_count {
+    g := out[0].goals[i];
+    if i > 0 { GLP_rputs(out, ","); }
+    GLP_rputs(out, "{\"hole_id\":\"h");
+    GLP_rputs(out, GLP_u64_str(out, cast(u64)i));
+    GLP_rputs(out, "\",\"kind\":");
+    GLP_rputs(out, GLP_json_str(out, GLP_KIND_NAMES[g.kind]));
+    GLP_rputs(out, ",\"file\":");
+    GLP_rputs(out, GLP_json_str(out, GLP_str(out, g.file)));
+    GLP_rputs(out, ",\"line\":");
+    GLP_rputs(out, GLP_int_str(out, g.line));
+    GLP_rputs(out, ",\"col\":");
+    GLP_rputs(out, GLP_int_str(out, g.col));
+    GLP_rputs(out, ",\"enclosing_proc\":");
+    GLP_rputs(out, GLP_json_str(out, GLP_str(out, g.enclosing_proc)));
+    GLP_rputs(out, ",\"expected_type\":");
+    GLP_rputs(out, GLP_json_str(out, ctx.types[g.expected].name));
+    GLP_rputs(out, ",\"type_info\":");
+    GLP_type_info_json(ctx, out, g.expected);
+    GLP_rputs(out, ",\"in_scope\":[");
+    for j: 0..<g.var_n {
+      if j > 0 { GLP_rputs(out, ","); }
+      v := out[0].goal_vars[g.var_off + j];
+      GLP_rputs(out, "{\"name\":");
+      GLP_rputs(out, GLP_json_str(out, GLP_str(out, v.name)));
+      GLP_rputs(out, ",\"type\":");
+      GLP_rputs(out, GLP_json_str(out, ctx.types[v.type].name));
+      GLP_rputs(out, ",\"mutability\":");
+      GLP_rputs(out, GLP_json_str(out, GLP_MUT_NAMES[v.mutability]));
+      GLP_rputs(out, ",\"linear_state\":");
+      GLP_rputs(out, GLP_json_str(out, GLP_LIN_NAMES[v.linear_state]));
+      GLP_rputs(out, "}");
+    }
+    GLP_rputs(out, "],\"facts\":[");
+    GLP_render_json_spans(out, g.fact_off, g.fact_n);
+    GLP_rputs(out, "],\"effects_allowed\":[");
+    GLP_render_json_spans(out, g.eff_off, g.eff_n);
+    GLP_rputs(out, "],\"unconsumed_linear\":[");
+    GLP_render_json_spans(out, g.lin_off, g.lin_n);
+    GLP_rputs(out, "]}");
+  }
+  GLP_rputs(out, "]}\n");
+}
+
+GLP_render_text :: (ctx: GLP_Ctx, out: [] GLP_Out) #effects(reads, writes, traps) {
+  if out[0].goal_count == 0 {
+    entry_path := ifx ctx.units.count > 0 then ctx.units[0].path else "";
+    GLP_rputs(out, entry_path);
+    GLP_rputs(out, ": 0 typed holes\n");
+    return;
+  }
+  for i: 0..<out[0].goal_count {
+    g := out[0].goals[i];
+    GLP_rputs(out, GLP_str(out, g.file));
+    GLP_rputs(out, ":");
+    GLP_rputs(out, GLP_int_str(out, g.line));
+    GLP_rputs(out, ":");
+    GLP_rputs(out, GLP_int_str(out, g.col));
+    GLP_rputs(out, ": goal[h");
+    GLP_rputs(out, GLP_u64_str(out, cast(u64)i));
+    GLP_rputs(out, "] in '");
+    GLP_rputs(out, GLP_str(out, g.enclosing_proc));
+    GLP_rputs(out, "': expected ");
+    GLP_rputs(out, ctx.types[g.expected].name);
+    GLP_rputs(out, "\n");
+    if g.var_n > 0 {
+      GLP_rputs(out, "  in_scope: ");
+      for j: 0..<g.var_n {
+        if j > 0 { GLP_rputs(out, ", "); }
+        v := out[0].goal_vars[g.var_off + j];
+        GLP_rputs(out, GLP_str(out, v.name));
+        GLP_rputs(out, ": ");
+        GLP_rputs(out, ctx.types[v.type].name);
+        if v.linear_state != GLP_LIN_NONE {
+          GLP_rputs(out, " (@linear ");
+          GLP_rputs(out, GLP_LIN_NAMES[v.linear_state]);
+          GLP_rputs(out, ")");
+        }
+      }
+      GLP_rputs(out, "\n");
+    }
+    if g.fact_n > 0 {
+      GLP_rputs(out, "  facts: ");
+      GLP_render_text_spans(out, "; ", g.fact_off, g.fact_n);
+      GLP_rputs(out, "\n");
+    }
+    GLP_rputs(out, "  effects_allowed: ");
+    GLP_render_text_spans(out, ", ", g.eff_off, g.eff_n);
+    GLP_rputs(out, "\n");
+    if g.lin_n > 0 {
+      GLP_rputs(out, "  unconsumed_linear: ");
+      GLP_render_text_spans(out, ", ", g.lin_off, g.lin_n);
+      GLP_rputs(out, "\n");
+    }
+  }
+}
+
+GLP_has_origin :: (origins: [] const int, orig_n: int, id: int) -> bool #effects(reads, traps) {
+  for i: 0..<orig_n {
+    if origins[i] == id { return true; }
+  }
+  return false;
+}
+
+GLP_add_origin :: (origins: [] int, orig_n: [] int, id: int, out: [] GLP_Out) #effects(reads, writes, traps) {
+  if GLP_has_origin(origins, orig_n[0], id) { return; }
+  if orig_n[0] >= origins.count {
+    out[0].overflow = true;
+    return;
+  }
+  origins[orig_n[0]] = id;
+  orig_n[0] += 1;
+}
+
+GLP_admit_or_report :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  src_path: string,
+  units: [] const GLP_UnitSpan,
+  gen_regions: [] const GLP_GenRegion,
+  opts: GLP_Opts,
+  goal_buf: [] GLP_Goal,
+  goal_vars: [] GLP_ScopeVar,
+  goal_spans: [] GLP_Span,
+  diags: [] AG_Diag,
+  bytes: [] u8,
+  report: [] u8
+) -> GLP_Result #export_c #effects(reads, writes, traps) {
+  if nodes.count < GLP_MIN_NODES || types.count < GLP_MIN_TYPES {
+    return GLP_Result.{capacity_exceeded = true};
+  }
+  if !opts.has_holes && !opts.goals_mode {
+    return GLP_Result.{ok = true};
+  }
+  ctx := GLP_Ctx.{
+    nodes = nodes,
+    types = types,
+    src_path = src_path,
+    units = units,
+    gen_regions = gen_regions
+  };
+  out: [1]GLP_Out;
+  out[0] = GLP_Out.{
+    goals = goal_buf,
+    goal_vars = goal_vars,
+    goal_spans = goal_spans,
+    diags = diags,
+    bytes = bytes,
+    report = report
+  };
+  origins: [256]int;
+  orig_n: [1]int;
+  cur := nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_PROC && !AG_has_flag(n.flags, AG_F_GENERIC) {
+      GLP_walk_proc(ctx, out[..], cur);
+    }
+    cur = n.next;
+  }
+  inst := nodes[1].chain;
+  while inst != 0 {
+    n := nodes[inst];
+    if n.kind == AG_TAG_PROC {
+      if n.origin != 0 {
+        GLP_add_origin(origins[..], orig_n[..], n.origin, out[..]);
+      }
+      GLP_walk_proc(ctx, out[..], inst);
+    }
+    inst = n.chain;
+  }
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_PROC && AG_has_flag(n.flags, AG_F_GENERIC) && !GLP_has_origin(origins[..], orig_n[0], cur) {
+      GLP_walk_proc(ctx, out[..], cur);
+    }
+    cur = n.next;
+  }
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_CONSTANT {
+      cenv: [1]GLP_Env;
+      GLP_push_eff(out[..], cenv[..], "computes");
+      GLP_walk_nonmove_expr(ctx, out[..], n.a, n.name, cenv[..]);
+    }
+    cur = n.next;
+  }
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_STRUCT && !AG_has_flag(n.flags, AG_F_GENERIC) {
+      GLP_walk_struct(ctx, out[..], cur);
+    }
+    cur = n.next;
+  }
+  inst = nodes[1].chain;
+  while inst != 0 {
+    n := nodes[inst];
+    if n.kind == AG_TAG_STRUCT && !AG_has_flag(n.flags, AG_F_GENERIC) {
+      GLP_walk_struct(ctx, out[..], inst);
+    }
+    inst = n.chain;
+  }
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_CHECK {
+      GLP_walk_proc(ctx, out[..], n.a);
+    }
+    cur = n.next;
+  }
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_ASSERT_DECL {
+      aenv: [1]GLP_Env;
+      GLP_push_eff(out[..], aenv[..], "computes");
+      GLP_walk_nonmove_expr(ctx, out[..], n.a, "#assert", aenv[..]);
+    }
+    cur = n.next;
+  }
+  if out[0].overflow { return GLP_Result.{capacity_exceeded = true}; }
+  if !opts.goals_mode {
+    if out[0].goal_count == 0 {
+      return GLP_Result.{ok = true, byte_count = out[0].byte_count};
+    }
+    for i: 0..<out[0].goal_count {
+      g := out[0].goals[i];
+      if out[0].diag_count >= out[0].diags.count {
+        out[0].overflow = true;
+        break;
+      }
+      fp := [3]string.["inspect goal context with: coax check ", GLP_str(out[..], g.file), " --goals [--json]"];
+      fix := GLP_join(out[..], fp[..]);
+      out[0].diags[out[0].diag_count] = AG_Diag.{
+        loc = g.raw_loc,
+        code = "E0952",
+        message = "unfinished typed hole '?_'",
+        fix = fix
+      };
+      out[0].diag_count += 1;
+    }
+    if out[0].overflow { return GLP_Result.{capacity_exceeded = true}; }
+    return GLP_Result.{diag_count = out[0].diag_count, byte_count = out[0].byte_count};
+  }
+  if opts.want_report {
+    if opts.json_mode {
+      GLP_render_json(ctx, out[..]);
+    } else {
+      GLP_render_text(ctx, out[..]);
+    }
+  }
+  if out[0].overflow { return GLP_Result.{capacity_exceeded = true}; }
+  return GLP_Result.{ok = true, byte_count = out[0].byte_count, report_len = out[0].report_len};
+}
+
+GLP_BASE_TYPES :: [16]AG_Type.[
+  AG_Type.{kind = AG_KIND_INVALID, name = "<invalid>"},
+  AG_Type.{kind = AG_KIND_VOID, name = "void"},
+  AG_Type.{kind = AG_KIND_BOOL, name = "bool"},
+  AG_Type.{kind = AG_KIND_STRING, name = "string"},
+  AG_Type.{kind = AG_KIND_UNTYPED_INT, is_signed = true, name = "integer literal"},
+  AG_Type.{kind = AG_KIND_UNTYPED_FLOAT, is_signed = true, name = "float literal"},
+  AG_Type.{kind = AG_KIND_FLOATING, is_signed = true, name = "f32"},
+  AG_Type.{kind = AG_KIND_FLOATING, is_signed = true, name = "f64"},
+  AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, name = "s8"},
+  AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, name = "s16"},
+  AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, name = "s32"},
+  AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, name = "int"},
+  AG_Type.{kind = AG_KIND_INTEGER, name = "u8"},
+  AG_Type.{kind = AG_KIND_INTEGER, name = "u16"},
+  AG_Type.{kind = AG_KIND_INTEGER, name = "u32"},
+  AG_Type.{kind = AG_KIND_INTEGER, name = "u64"}
+];
+
+#test "GLP string, number, float %.9g, JSON, operator, and buffer overflow helpers" {
+  ns: [8]AG_Node;
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, b = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1};
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, b = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_HOLE};
+  #assert !GLP_proc_has_hole(ns[..], 0) && !GLP_proc_has_hole(ns[..], 8);
+  #assert !GLP_proc_has_hole(ns[..], 2) && GLP_proc_has_hole(ns[..], 5);
+  #assert !GLP_has_hole(ns[..], 4) && GLP_has_hole(ns[..], 7);
+
+  #assert GLP_str_cmp("", "") == 0 && GLP_str_cmp("abc", "abc") == 0;
+  #assert GLP_str_cmp("a", "ab") == -1 && GLP_str_cmp("ab", "a") == 1;
+  #assert GLP_str_cmp("ab", "ac") == -1 && GLP_str_cmp("ac", "ab") == 1;
+
+  bytes: [4096]u8;
+  rep: [512]u8;
+  out: [1]GLP_Out;
+  out[0] = GLP_Out.{bytes = bytes[..], report = rep[..]};
+
+  empty_sp := GLP_span(out[..], "");
+  #assert empty_sp.off == 0 && empty_sp.len == 0 && out[0].byte_count == 0;
+  sp1 := GLP_span(out[..], "hello");
+  #assert sp1.off == 0 && sp1.len == 5 && GLP_str(out[..], sp1) == "hello";
+
+  // Exact byte capacity boundary on GLP_span, GLP_join, GLP_bput, GLP_rputs
+  tiny_b: [4]u8;
+  tiny_r: [4]u8;
+  tout: [1]GLP_Out;
+  tout[0] = GLP_Out.{bytes = tiny_b[..], report = tiny_r[..]};
+  s_fit := GLP_span(tout[..], "abcd");
+  #assert !tout[0].overflow && GLP_str(tout[..], s_fit) == "abcd";
+  _ = GLP_span(tout[..], "x");
+  #assert tout[0].overflow;
+  tout[0] = GLP_Out.{bytes = tiny_b[..], report = tiny_r[..]};
+  p_fit := [2]string.["ab", "cd"];
+  #assert GLP_join(tout[..], p_fit[..]) == "abcd" && !tout[0].overflow;
+  tout[0] = GLP_Out.{bytes = tiny_b[0..<3], report = tiny_r[..]};
+  #assert GLP_join(tout[..], p_fit[..]) == "" && tout[0].overflow;
+  tout[0] = GLP_Out.{bytes = tiny_b[0..<1], report = tiny_r[0..<3]};
+  GLP_bput(tout[..], 65);
+  #assert !tout[0].overflow && tout[0].byte_count == 1 && tiny_b[0] == 65;
+  GLP_bput(tout[..], 66);
+  #assert tout[0].overflow;
+  tout[0].overflow = false;
+  GLP_rputs(tout[..], "xyz");
+  #assert !tout[0].overflow && tout[0].report_len == 3 && cast(string)tiny_r[0..<3] == "xyz";
+  GLP_rputs(tout[..], "!");
+  #assert tout[0].overflow;
+
+  #assert GLP_u64_str(out[..], 0) == "0" && GLP_u64_str(out[..], 1) == "1";
+  #assert GLP_u64_str(out[..], 18446744073709551615) == "18446744073709551615";
+  #assert GLP_int_str(out[..], 0) == "0" && GLP_int_str(out[..], 42) == "42";
+  #assert GLP_int_str(out[..], -1) == "-1";
+  min_u64: u64 = 0x8000000000000000;
+  min_i64 := cast,trunc(int)min_u64;
+  #assert GLP_int_str(out[..], min_i64) == "-9223372036854775808";
+
+  raw_ctrl := [8]u8.[34, 92, 10, 9, 18, 31, 32, 65];
+  #assert GLP_json_str(out[..], "") == "\"\"";
+  #assert GLP_json_str(out[..], cast(string)raw_ctrl[..]) == "\"\\\"\\\\\\n\\u0009\\u0012\\u001f A\"";
+
+  // Float %.9g formatting across special values, subnormals, fixed-point, scientific, and rounding carry
+  #assert GLP_float_str(out[..], 0) == "0";
+  #assert GLP_float_str(out[..], 0x8000000000000000) == "-0";
+  #assert GLP_float_str(out[..], 0x7ff0000000000000) == "inf";
+  #assert GLP_float_str(out[..], 0xfff0000000000000) == "-inf";
+  #assert GLP_float_str(out[..], 0x7ff8000000000000) == "nan";
+  #assert GLP_float_str(out[..], 0xfff0000000000001) == "nan";
+  #assert GLP_float_str(out[..], 1) == "4.94065646e-324";
+  #assert GLP_float_str(out[..], f64_bits(1.0)) == "1";
+  #assert GLP_float_str(out[..], f64_bits(10.0)) == "10";
+  #assert GLP_float_str(out[..], f64_bits(15.0)) == "15";
+  #assert GLP_float_str(out[..], f64_bits(100.0)) == "100";
+  #assert GLP_float_str(out[..], f64_bits(3.5)) == "3.5";
+  #assert GLP_float_str(out[..], f64_bits(-3.5)) == "-3.5";
+  #assert GLP_float_str(out[..], f64_bits(123456789.0)) == "123456789";
+  #assert GLP_float_str(out[..], f64_bits(1000000000.0)) == "1e+09";
+  #assert GLP_float_str(out[..], f64_bits(1250000000.0)) == "1.25e+09";
+  #assert GLP_float_str(out[..], f64_bits(0.5)) == "0.5";
+  #assert GLP_float_str(out[..], f64_bits(0.0001)) == "0.0001";
+  #assert GLP_float_str(out[..], f64_bits(0.000125)) == "0.000125";
+  #assert GLP_float_str(out[..], f64_bits(0.00001)) == "1e-05";
+  #assert GLP_float_str(out[..], f64_bits(0.000015)) == "1.5e-05";
+  #assert GLP_float_str(out[..], f64_bits(1e99)) == "1e+99";
+  #assert GLP_float_str(out[..], f64_bits(1e100)) == "1e+100";
+  #assert GLP_float_str(out[..], f64_bits(-1e-100)) == "-1e-100";
+  #assert GLP_float_str(out[..], f64_bits(1.999999999)) == "2";
+  #assert GLP_float_str(out[..], f64_bits(9.999999999)) == "10";
+
+  #assert GLP_op_str(33) == "?" && GLP_op_str(52) == "?";
+  want_ops := [18]string.["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "&&", "||"];
+  for i: 0..<18 {
+    #assert GLP_op_str(cast(u32)(34 + i)) == want_ops[i];
+  }
+}
+
+#test "GLP_expr_str, GLP_source_point, GLP_collect_cond_facts, and GLP_stmt_always_exits" {
+  ts: [20]AG_Type;
+  for i: 0..<16 { ts[i] = GLP_BASE_TYPES[i]; }
+  ns: [80]AG_Node;
+  bytes: [8192]u8;
+  out: [1]GLP_Out;
+  out[0] = GLP_Out.{bytes = bytes[..]};
+
+  units := [2]GLP_UnitSpan.[
+    GLP_UnitSpan.{path = "u0.coax", begin = 0, end_offset = 100, first_line = 1},
+    GLP_UnitSpan.{path = "u1.coax", begin = 100, end_offset = 200, first_line = 11}
+  ];
+  gens := [1]GLP_GenRegion.[
+    GLP_GenRegion.{start = 50, end_offset = 60, directive = AG_Loc.{line = 12, column = 4, offset = 120}}
+  ];
+  ctx := GLP_Ctx.{nodes = ns[..], types = ts[..], src_path = "fallback.coax", units = units[..], gen_regions = gens[..]};
+
+  // GLP_source_point boundaries: generated [50, 60), units [0, 100) and [100, 200), EOF == 200, > 200 fallback, empty units
+  p49 := GLP_source_point(ctx, AG_Loc.{line = 3, column = 2, offset = 49});
+  #assert p49.path == "u0.coax" && p49.line == 3 && p49.col == 2;
+  p50 := GLP_source_point(ctx, AG_Loc.{line = 3, column = 2, offset = 50});
+  #assert p50.path == "u1.coax" && p50.line == 2 && p50.col == 4;
+  p59 := GLP_source_point(ctx, AG_Loc.{line = 3, column = 2, offset = 59});
+  #assert p59.path == "u1.coax" && p59.line == 2 && p59.col == 4;
+  p60 := GLP_source_point(ctx, AG_Loc.{line = 4, column = 7, offset = 60});
+  #assert p60.path == "u0.coax" && p60.line == 4 && p60.col == 7;
+  p0 := GLP_source_point(ctx, AG_Loc.{line = 1, column = 1, offset = 0});
+  #assert p0.path == "u0.coax" && p0.line == 1;
+  p100 := GLP_source_point(ctx, AG_Loc.{line = 15, column = 8, offset = 100});
+  #assert p100.path == "u1.coax" && p100.line == 5 && p100.col == 8;
+  p200 := GLP_source_point(ctx, AG_Loc.{line = 20, column = 1, offset = 200});
+  #assert p200.path == "u1.coax" && p200.line == 10 && p200.col == 1;
+  p201 := GLP_source_point(ctx, AG_Loc.{line = 21, column = 9, offset = 201});
+  #assert p201.path == "fallback.coax" && p201.line == 21 && p201.col == 9;
+  p_neg := GLP_source_point(ctx, AG_Loc.{line = 2, column = 3, offset = -1});
+  #assert p_neg.path == "fallback.coax" && p_neg.line == 2;
+  empty_u := [1]GLP_UnitSpan.[GLP_UnitSpan.{path = "e.coax", begin = 50, end_offset = 50, first_line = 6}];
+  ctx_eu := GLP_Ctx.{nodes = ns[..], types = ts[..], src_path = "fb.coax", units = empty_u[..]};
+  peu := GLP_source_point(ctx_eu, AG_Loc.{line = 8, column = 2, offset = 50});
+  #assert peu.path == "e.coax" && peu.line == 3;
+  bad_u := [1]GLP_UnitSpan.[GLP_UnitSpan.{path = "b.coax", begin = 60, end_offset = 50, first_line = 1}];
+  ctx_bu := GLP_Ctx.{nodes = ns[..], types = ts[..], src_path = "fb.coax", units = bad_u[..]};
+  #assert GLP_source_point(ctx_bu, AG_Loc.{line = 8, column = 2, offset = 50}).path == "fb.coax";
+  ctx_nu := GLP_Ctx.{nodes = ns[..], types = ts[..], src_path = "only.coax", units = units[0..<0]};
+  #assert GLP_source_point(ctx_nu, AG_Loc.{line = 4, column = 5, offset = 0}).path == "only.coax";
+
+  // GLP_expr_str across all tags and depth boundaries
+  #assert GLP_expr_str(ctx, out[..], 0, 0) == "..." && GLP_expr_str(ctx, out[..], -1, 0) == "...";
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 15, flags = AG_F_NEGATIVE, value = 0xFFFFFFFFFFFFFFF9};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 15, value = 0xFFFFFFFFFFFFFFF9};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0xFFFFFFFFFFFFFFF9};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, flags = AG_F_NEGATIVE, value = 5};
+  #assert GLP_expr_str(ctx, out[..], 2, 16) == "-7" && GLP_expr_str(ctx, out[..], 2, 17) == "...";
+  #assert GLP_expr_str(ctx, out[..], 3, 0) == "18446744073709551609";
+  #assert GLP_expr_str(ctx, out[..], 4, 0) == "-7" && GLP_expr_str(ctx, out[..], 5, 0) == "5";
+
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = f64_bits(2.5)};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 0};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_STRING, name = "hi\n"};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "arr"};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_NULL};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_HOLE};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 10, name = "count"};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 10, b = 5};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = GLP_TOK_BANG, flags = AG_F_FLAG, a = 10};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = GLP_TOK_BANG, a = 7};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = GLP_TOK_MINUS, flags = AG_F_FLAG, a = 5};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 10, b = 5};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 11, a = 6};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "f0"};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", next = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "y"};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "f2", head = 21};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_ENUM, name = "ok"};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_STRUCT};
+  #assert GLP_expr_str(ctx, out[..], 6, 0) == "2.5";
+  #assert GLP_expr_str(ctx, out[..], 7, 0) == "true" && GLP_expr_str(ctx, out[..], 8, 0) == "false";
+  #assert GLP_expr_str(ctx, out[..], 9, 0) == "\"hi\\n\"";
+  #assert GLP_expr_str(ctx, out[..], 11, 0) == "null" && GLP_expr_str(ctx, out[..], 12, 0) == "?_";
+  #assert GLP_expr_str(ctx, out[..], 13, 0) == "arr.count" && GLP_expr_str(ctx, out[..], 14, 0) == "arr[5]";
+  #assert GLP_expr_str(ctx, out[..], 15, 0) == "arr!" && GLP_expr_str(ctx, out[..], 16, 0) == "!true" && GLP_expr_str(ctx, out[..], 17, 0) == "-5";
+  #assert GLP_expr_str(ctx, out[..], 18, 0) == "arr + 5" && GLP_expr_str(ctx, out[..], 19, 0) == "cast(int) 2.5";
+  #assert GLP_expr_str(ctx, out[..], 20, 0) == "f0()" && GLP_expr_str(ctx, out[..], 23, 0) == "f2(x, y)";
+  #assert GLP_expr_str(ctx, out[..], 24, 0) == "ok" && GLP_expr_str(ctx, out[..], 25, 0) == "expr";
+
+  // GLP_collect_cond_facts across unary !, postfix !, &&, ||, all relational inversions, 0 normalizations, depth=12/13, holes
+  env: [1]GLP_Env;
+  GLP_push_fact(out[..], env[..], "");
+  GLP_push_fact(out[..], env[..], "true");
+  #assert env[0].fact_n == 0;
+  GLP_collect_cond_facts(ctx, out[..], 0, true, env[..], 0);
+  GLP_collect_cond_facts(ctx, out[..], 10, true, env[..], 13);
+  GLP_collect_cond_facts(ctx, out[..], 12, true, env[..], 0);
+  #assert env[0].fact_n == 0;
+  GLP_collect_cond_facts(ctx, out[..], 10, true, env[..], 12);
+  GLP_collect_cond_facts(ctx, out[..], 10, true, env[..], 0);
+  #assert env[0].fact_n == 1 && GLP_str(out[..], env[0].facts[0]) == "arr";
+  // Postfix unwrap (AG_F_FLAG) is NOT boolean negation!
+  GLP_collect_cond_facts(ctx, out[..], 15, false, env[..], 0);
+  #assert env[0].fact_n == 2 && GLP_str(out[..], env[0].facts[1]) == "!(arr!)";
+
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 49, a = 21, b = 30}; // x >= 0
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 47, a = 30, b = 22}; // 0 <= y -> !truth: 0 > y -> y < 0
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = GLP_TOK_BANG, a = 32}; // !(0 <= y)
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 44, a = 21, b = 22}; // x == y
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 45, a = 21, b = 5};  // x != 5
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 46, a = 21, b = 5};  // x < 5
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 48, a = 21, b = 5};  // x > 5
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 50, a = 31, b = 33}; // (x >= 0) && !(0 <= y)
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 51, a = 34, b = 35}; // (x == y) || (x != 5)
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 43, a = 21, b = 5};  // x >> 5 (op 43 boundary!)
+  env[0].fact_n = 0;
+  GLP_collect_cond_facts(ctx, out[..], 38, true, env[..], 0);
+  #assert env[0].fact_n == 2 && GLP_str(out[..], env[0].facts[0]) == "0 <= x" && GLP_str(out[..], env[0].facts[1]) == "y < 0";
+  GLP_collect_cond_facts(ctx, out[..], 38, false, env[..], 0);
+  #assert env[0].fact_n == 3 && GLP_str(out[..], env[0].facts[2]) == "!(x >= 0 && !0 <= y)";
+  GLP_collect_cond_facts(ctx, out[..], 39, false, env[..], 0);
+  #assert env[0].fact_n == 5 && GLP_str(out[..], env[0].facts[3]) == "x != y" && GLP_str(out[..], env[0].facts[4]) == "x == 5";
+  GLP_collect_cond_facts(ctx, out[..], 39, true, env[..], 0);
+  #assert env[0].fact_n == 6 && GLP_str(out[..], env[0].facts[5]) == "x == y || x != 5";
+  GLP_collect_cond_facts(ctx, out[..], 36, false, env[..], 0);
+  GLP_collect_cond_facts(ctx, out[..], 37, false, env[..], 0);
+  GLP_collect_cond_facts(ctx, out[..], 31, false, env[..], 0);
+  GLP_collect_cond_facts(ctx, out[..], 40, false, env[..], 0);
+  #assert GLP_str(out[..], env[0].facts[6]) == "x >= 5" && GLP_str(out[..], env[0].facts[7]) == "x <= 5";
+  #assert GLP_str(out[..], env[0].facts[8]) == "x < 0" && GLP_str(out[..], env[0].facts[9]) == "!(x >> 5)";
+
+  // GLP_stmt_always_exits
+  ns[50] = AG_Node.{kind = AG_TAG_STMT_RETURN};
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_BREAK};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_CONTINUE};
+  ns[53] = AG_Node.{kind = AG_TAG_STMT_EXPR, next = 50};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 53};
+  ns[55] = AG_Node.{kind = AG_TAG_STMT_EXPR};
+  ns[56] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 55};
+  ns[57] = AG_Node.{kind = AG_TAG_STMT_IF, c = 50, d = 51};
+  ns[58] = AG_Node.{kind = AG_TAG_STMT_IF, c = 50, d = 55};
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_IF, c = 55, d = 50};
+  #assert !GLP_stmt_always_exits(ns[..], 0) && !GLP_stmt_always_exits(ns[..], 55) && !GLP_stmt_always_exits(ns[..], 56);
+  #assert GLP_stmt_always_exits(ns[..], 50) && GLP_stmt_always_exits(ns[..], 51) && GLP_stmt_always_exits(ns[..], 52) && GLP_stmt_always_exits(ns[..], 54);
+  #assert GLP_stmt_always_exits(ns[..], 57) && !GLP_stmt_always_exits(ns[..], 58) && !GLP_stmt_always_exits(ns[..], 59);
+}
+
+#test "GLP walkers across types, expressions, statements, linear flow, loops, switch, lease, and parallel_for" {
+  ts: [28]AG_Type;
+  for i: 0..<16 { ts[i] = GLP_BASE_TYPES[i]; }
+  ns: [220]AG_Node;
+  // Type 16: @linear Ticket (decl = 2)
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Ticket", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Ticket"};
+  // Type 17: Result(int, u8)
+  ts[17] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 12, name = "Result(int, u8)"};
+  // Type 18: [] f32 (mutable view), Type 19: [] const f32 (read_only view)
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 0, name = "[] f32"};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 1, name = "[] const f32"};
+  // Type 20: Unit Vel (decl = 3, quantity = 1, length = 1, time = -1), Type 21: World frame, Type 22: Vector3
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Vel", quantity = 1, unit_vec = [6]int.[0, 1, -1, 0, 1, 1]};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "Vel"};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, name = "World"};
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, unit_type = 20, frame_type = 21, name = "Vector3"};
+  // Type 23: non-quantity unit (decl = 2, quantity = 0), Type 24: non-struct unit_type
+  ts[23] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 16, name = "RawQ"};
+  ts[24] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 6, name = "PrimQ"};
+
+  units := [2]GLP_UnitSpan.[
+    GLP_UnitSpan.{path = "a.coax", begin = 0, end_offset = 500, first_line = 1},
+    GLP_UnitSpan.{path = "b.coax", begin = 500, end_offset = 1000, first_line = 1}
+  ];
+  ctx := GLP_Ctx.{nodes = ns[..], types = ts[..], src_path = "a.coax", units = units[..]};
+
+  goals: [64]GLP_Goal;
+  gvars: [512]GLP_ScopeVar;
+  gspans: [512]GLP_Span;
+  diags: [32]AG_Diag;
+  bytes: [32768]u8;
+  rep: [16384]u8;
+  out: [1]GLP_Out;
+  out[0] = GLP_Out.{goals = goals[..], goal_vars = gvars[..], goal_spans = gspans[..], diags = diags[..], bytes = bytes[..], report = rep[..]};
+
+  // TypeExpr walker: TYPE_VIEW -> TYPE_NAMED(int_len_arg, TYPE_HOLE) + direct TYPE_HOLE + duplicate loc ignored + goal sorting across file/line/col
+  env: [1]GLP_Env;
+  GLP_push_eff(out[..], env[..], "computes");
+  // Same-name var tie-break stability check (type 10 before type 11)
+  GLP_push_var(out[..], env[..], "dup", 10, GLP_MUT_IMMUTABLE, GLP_LIN_NONE);
+  GLP_push_var(out[..], env[..], "dup", 11, GLP_MUT_IMMUTABLE, GLP_LIN_NONE);
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 4, next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_TYPE_HOLE, loc = AG_Loc.{line = 5, column = 10, offset = 520}};
+  ns[12] = AG_Node.{kind = AG_TAG_TYPE_NAMED, head = 10};
+  ns[13] = AG_Node.{kind = AG_TAG_TYPE_VIEW, b = 12};
+  ns[14] = AG_Node.{kind = AG_TAG_TYPE_HOLE, loc = AG_Loc.{line = 5, column = 10, offset = 520}}; // duplicate (b.coax, 5, 10)
+  ns[15] = AG_Node.{kind = AG_TAG_TYPE_HOLE, loc = AG_Loc.{line = 2, column = 8, offset = 20}};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 22, loc = AG_Loc.{line = 2, column = 3, offset = 15}};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 23, loc = AG_Loc.{line = 1, column = 9, offset = 9}};
+  GLP_walk_type_expr(ctx, out[..], 13, 18, "p_ty", env[..]);
+  GLP_walk_type_expr(ctx, out[..], 14, 19, "p_ty", env[..]);
+  GLP_walk_type_expr(ctx, out[..], 15, 19, "p_ty", env[..]);
+  GLP_walk_expr(ctx, out[..], 16, false, false, "p_ty", env[..]);
+  GLP_walk_expr(ctx, out[..], 17, false, false, "p_ty", env[..]);
+  #assert out[0].goal_count == 4;
+  // Sorted order: (a.coax, 1, 9), (a.coax, 2, 3), (a.coax, 2, 8), (b.coax, 5, 10)
+  #assert goals[0].line == 1 && goals[1].line == 2 && goals[1].col == 3 && goals[2].line == 2 && goals[2].col == 8;
+  #assert GLP_str(out[..], goals[3].file) == "b.coax" && goals[3].expected == 0;
+  #assert gvars[goals[3].var_off].type == 10 && gvars[goals[3].var_off + 1].type == 11;
+
+  // Expr walker: CALL (ref param op=2 vs consume op=0 vs proc=0), IFX, SOME/SUM/TRY/OR_ELSE, ARRAY, STRUCT, DEFER linear state
+  out[0].goal_count = 0;
+  out[0].goal_var_count = 0;
+  out[0].goal_span_count = 0;
+  env[0].var_n = 0;
+  env[0].fact_n = 0;
+  GLP_push_var(out[..], env[..], "t_ref", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "t_val", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "t_def", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "t_some", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "t_sum", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "t_try", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "t_or1", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "t_or2", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "t_arr", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "t_fld", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "nonlin", 11, GLP_MUT_MUTABLE, GLP_LIN_NONE);
+
+  // Callee proc 30 with param 31 (op=2 ref) -> param 32 (op=0 value)
+  ns[31] = AG_Node.{kind = AG_TAG_PARAM, op = 2, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_PARAM, op = 0};
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, head = 31};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_ref", type = 16, next = 34};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_val", type = 16, next = 35};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "nonlin", type = 11}; // 3rd arg beyond prm list!
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 30, head = 33};
+  GLP_walk_expr(ctx, out[..], 36, true, false, "fp", env[..]);
+  #assert env[0].vars[0].linear_state == GLP_LIN_LIVE && env[0].vars[1].linear_state == GLP_LIN_MOVED;
+
+  // Call with proc == 0 in defer moves arg to DEFERRED; mark_moved on missing name and already-moved name
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_def", type = 16};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0, head = 37};
+  GLP_walk_expr(ctx, out[..], 38, true, true, "fp", env[..]);
+  GLP_mark_moved(out[..], env[..], "t_def", GLP_LIN_MOVED);
+  GLP_mark_moved(out[..], env[..], "no_such", GLP_LIN_MOVED);
+  GLP_mark_moved(out[..], env[..], "nonlin", GLP_LIN_MOVED);
+  #assert env[0].vars[2].linear_state == GLP_LIN_DEFERRED && env[0].vars[10].linear_state == GLP_LIN_NONE;
+
+  // SOME / SUM / TRY / OR_ELSE (value_move_ctx false vs true) / ARRAY / STRUCT / FIELD (non-move lhs!)
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_ref", type = 16};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 40, name = "id"};
+  GLP_walk_expr(ctx, out[..], 41, true, false, "fp", env[..]);
+  #assert env[0].vars[0].linear_state == GLP_LIN_LIVE;
+
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_some", type = 16};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_SOME, a = 42};
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_sum", type = 16};
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_SUM, a = 44};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_try", type = 16};
+  ns[47] = AG_Node.{kind = AG_TAG_EXPR_TRY, a = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_or1", type = 16};
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_or2", type = 16};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, a = 48, b = 49};
+  GLP_walk_expr(ctx, out[..], 43, false, false, "fp", env[..]);
+  GLP_walk_expr(ctx, out[..], 45, false, false, "fp", env[..]);
+  GLP_walk_expr(ctx, out[..], 47, false, false, "fp", env[..]);
+  GLP_walk_expr(ctx, out[..], 50, false, false, "fp", env[..]);
+  #assert env[0].vars[3].linear_state == GLP_LIN_MOVED && env[0].vars[4].linear_state == GLP_LIN_MOVED && env[0].vars[5].linear_state == GLP_LIN_MOVED;
+  #assert env[0].vars[6].linear_state == GLP_LIN_LIVE && env[0].vars[7].linear_state == GLP_LIN_LIVE;
+  GLP_walk_expr(ctx, out[..], 50, true, false, "fp", env[..]);
+  #assert env[0].vars[6].linear_state == GLP_LIN_LIVE && env[0].vars[7].linear_state == GLP_LIN_MOVED;
+
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_arr", type = 16};
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 51};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_fld", type = 16};
+  ns[54] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 53};
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 54};
+  GLP_walk_expr(ctx, out[..], 52, false, false, "fp", env[..]);
+  GLP_walk_expr(ctx, out[..], 55, false, false, "fp", env[..]);
+  #assert env[0].vars[8].linear_state == GLP_LIN_MOVED && env[0].vars[9].linear_state == GLP_LIN_MOVED;
+
+  // IFX expression with cond fact narrowing on both branches
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "flag", type = 2};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 10, column = 1, offset = 60}};
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 10, column = 9, offset = 68}};
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 60, b = 61, c = 62};
+  GLP_walk_expr(ctx, out[..], 63, true, false, "fp", env[..]);
+  #assert out[0].goal_count == 2;
+  #assert GLP_str(out[..], gspans[goals[0].fact_off]) == "flag" && GLP_str(out[..], gspans[goals[1].fact_off]) == "!(flag)";
+}
+
+#test "GLP statement dominance, loops, switch, parallel_for, and full GLP_admit_or_report JSON/text/E0952/overflow" {
+  ts: [26]AG_Type;
+  for i: 0..<16 { ts[i] = GLP_BASE_TYPES[i]; }
+  ns: [260]AG_Node;
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Ticket", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Ticket"};
+  ts[17] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 12, name = "Result(int, u8)"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 0, name = "[] f32"};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 1, name = "[] const f32"};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Vel", quantity = 1, unit_vec = [6]int.[0, 1, -1, 0, 1, 1]};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "Vel"};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, name = "World"};
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, unit_type = 20, frame_type = 21, name = "Vector3"};
+  ts[23] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 16, name = "RawQ"};
+  ts[24] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 6, name = "PrimQ"};
+
+  units := [1]GLP_UnitSpan.[GLP_UnitSpan.{path = "m.coax", begin = 0, end_offset = 1000, first_line = 1}];
+  ctx := GLP_Ctx.{nodes = ns[..], types = ts[..], src_path = "m.coax", units = units[..]};
+  goals: [64]GLP_Goal;
+  gvars: [1024]GLP_ScopeVar;
+  gspans: [1024]GLP_Span;
+  diags: [32]AG_Diag;
+  bytes: [32768]u8;
+  rep: [16384]u8;
+  out: [1]GLP_Out;
+  out[0] = GLP_Out.{goals = goals[..], goal_vars = gvars[..], goal_spans = gspans[..], diags = diags[..], bytes = bytes[..], report = rep[..]};
+
+  // Test STMT_IF dominance & linear joins:
+  // 1) then exits, no else -> !cond dominates; 2) else exits, !then exits -> cond dominates;
+  // 3) then exits, else exits -> neither branch fact leaks; 4) then exits, else doesn't exit -> linear move in both doesn't merge;
+  // 5) neither exits: moved in then (no else) -> moved; moved in both -> moved; moved in then only (with else) -> stays live!
+  env: [1]GLP_Env;
+  GLP_push_eff(out[..], env[..], "computes");
+  GLP_push_var(out[..], env[..], "l1", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "l2", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "l3", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "l4", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c1", type = 2};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c2", type = 2};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c3", type = 2};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_RETURN};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_IF, a = 10, c = 13}; // if c1 { return; } -> !(c1)
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_EXPR};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_IF, a = 11, c = 15, d = 13}; // if c2 {} else { return; } -> c2
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_IF, a = 12, c = 13, d = 13}; // if c3 { return; } else { return; } -> no c3 fact
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "l4", type = 16};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 18};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 18};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_IF, a = 12, c = 19, d = 20}; // t_exits=true, !e_exits -> l4 stays LIVE!
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "l1", type = 16};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 22};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_IF, a = 12, c = 23}; // no else -> l1 moved!
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "l2", type = 16};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 25};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_IF, a = 12, c = 26, d = 26}; // both -> l2 moved!
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "l3", type = 16};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 28};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_IF, a = 12, c = 29, d = 15}; // only then -> l3 stays LIVE!
+  GLP_walk_stmt(ctx, out[..], 14, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 16, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 17, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 21, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 24, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 27, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 30, false, "p", env[..]);
+  #assert env[0].fact_n == 2 && GLP_str(out[..], env[0].facts[0]) == "!(c1)" && GLP_str(out[..], env[0].facts[1]) == "c2";
+  #assert env[0].vars[0].linear_state == GLP_LIN_MOVED && env[0].vars[1].linear_state == GLP_LIN_MOVED;
+  #assert env[0].vars[2].linear_state == GLP_LIN_LIVE && env[0].vars[3].linear_state == GLP_LIN_LIVE;
+
+  // VAR (Result immutable vs mutable), ASSIGN (op=23 vs op=34), ASSERT, DEFER, WHILE, RANGE, EACH, SWITCH, LEASE, TX, PARALLEL_FOR
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "rv", type = 17, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "tl", type = 16, next = 33};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 34, c = 10, a = 35, next = 34}; // op!=23 doesn't move tl
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tl", type = 16};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 10, next = 36};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 37, next = 38};
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = GLP_TOK_EQUAL, c = 10, a = 35}; // op==23 in defer -> DEFERRED!
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 39};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 20, loc = AG_Loc.{line = 3, column = 1, offset = 30}};
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 31};
+  env[0].var_n = 0;
+  env[0].fact_n = 0;
+  GLP_walk_stmt(ctx, out[..], 40, false, "p_blk", env[..]);
+  #assert env[0].var_n == 0 && env[0].fact_n == 0 && out[0].goal_count == 1;
+  #assert gvars[0].mutability == GLP_MUT_IMMUTABLE && gvars[1].mutability == GLP_MUT_MUTABLE && gvars[1].linear_state == GLP_LIN_DEFERRED;
+
+  // WHILE (cond + invariant + decreases + body), RANGE (type=0 vs !=0, hole bound vs non-hole), EACH (with/without idx)
+  out[0].goal_count = 0;
+  ns[41] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 11};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 9};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 23, loc = AG_Loc.{line = 4, column = 1, offset = 40}};
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 43};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 10, contract_head = 41, decreases_head = 42, c = 44};
+  GLP_walk_stmt(ctx, out[..], 45, false, "p_wh", env[..]);
+  #assert out[0].goal_count == 1 && env[0].fact_n == 0 && goals[0].fact_n == 2;
+
+  out[0].goal_count = 0;
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 24, loc = AG_Loc.{line = 5, column = 1, offset = 50}};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ri", type = 0, a = 42, b = 39, contract_head = 41, c = 47};
+  GLP_walk_stmt(ctx, out[..], 48, false, "p_rg", env[..]);
+  #assert out[0].goal_count == 2 && goals[0].fact_n == 0; // hole 39 in upper bound!
+  #assert goals[1].fact_n == 2 && GLP_str(out[..], gspans[goals[1].fact_off]) == "9 <= ri";
+
+  out[0].goal_count = 0;
+  ns[49] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "rj", type = 10, a = 0, b = 42, c = 47};
+  GLP_walk_stmt(ctx, out[..], 49, false, "p_rg2", env[..]);
+  #assert out[0].goal_count == 1 && gvars[goals[0].var_off].type == 10 && GLP_str(out[..], gspans[goals[0].fact_off]) == "rj < 9";
+
+  out[0].goal_count = 0;
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "xs", type = 18};
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "ix", type = 6, a = 50, contract_head = 41, c = 47};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el2", type = 6, a = 0, c = 44};
+  GLP_walk_stmt(ctx, out[..], 51, false, "p_ea", env[..]);
+  GLP_walk_stmt(ctx, out[..], 52, false, "p_ea2", env[..]);
+  #assert out[0].goal_count == 2 && goals[0].fact_n == 0;
+  #assert goals[1].fact_n == 3 && GLP_str(out[..], gspans[goals[1].fact_off]) == "0 <= ix" && GLP_str(out[..], gspans[goals[1].fact_off + 1]) == "ix < xs.count";
+
+  // SWITCH (binding linear vs non-linear, scr=="" vs scr!="", .tag arm, default empty arm), LEASE (read/write), TX, PARALLEL_FOR
+  out[0].goal_count = 0;
+  ns[60] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "pay", type = 16};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 18, loc = AG_Loc.{line = 6, column = 1, offset = 60}};
+  ns[62] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 61};
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 19, loc = AG_Loc.{line = 6, column = 5, offset = 64}};
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 63};
+  ns[65] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "ok", a = 60, d = 42, b = 62, next = 66};
+  ns[66] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "err", b = 64, next = 67};
+  ns[67] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 15};
+  ns[68] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 50, head = 65};
+  ns[69] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = ""}; // empty scrutinee name!
+  ns[70] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 69, head = 65};
+  ns[71] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 0, head = 66};
+  GLP_walk_stmt(ctx, out[..], 68, false, "p_sw", env[..]);
+  #assert out[0].goal_count == 2;
+  #assert GLP_str(out[..], gspans[goals[0].fact_off]) == "xs is ok(pay)" && gvars[goals[0].var_off].linear_state == GLP_LIN_LIVE;
+  #assert GLP_str(out[..], gspans[goals[1].fact_off]) == "xs == .err";
+  out[0].goal_count = 0;
+  GLP_walk_stmt(ctx, out[..], 70, false, "p_sw0", env[..]);
+  #assert out[0].goal_count == 2 && goals[0].fact_n == 0 && goals[1].fact_n == 0;
+  out[0].goal_count = 0;
+  GLP_walk_stmt(ctx, out[..], 71, false, "p_sw_null", env[..]);
+  #assert out[0].goal_count == 1 && goals[0].fact_n == 0;
+}
+
+#test "GLP lease, transaction, parallel_for, top-level admit_or_report JSON/text/E0952, and capacity bounds" {
+  ts: [26]AG_Type;
+  for i: 0..<16 { ts[i] = GLP_BASE_TYPES[i]; }
+  ns: [420]AG_Node;
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Ticket", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Ticket"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 0, name = "[] f32"};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 1, name = "[] const f32"};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Vel", quantity = 1, unit_vec = [6]int.[0, 1, -1, 0, 1, 1]};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "Vel"};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, name = "World"};
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, unit_type = 20, frame_type = 21, name = "Vector3"};
+  ts[23] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 16, name = "RawQ"};
+  ts[24] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 6, name = "PrimQ"};
+
+  units := [1]GLP_UnitSpan.[GLP_UnitSpan.{path = "app.coax", begin = 0, end_offset = 2000, first_line = 1}];
+  gens: [1]GLP_GenRegion;
+  goals: [64]GLP_Goal;
+  gvars: [1024]GLP_ScopeVar;
+  gspans: [1024]GLP_Span;
+  diags: [32]AG_Diag;
+  bytes: [65536]u8;
+  rep: [32768]u8;
+
+  // Early returns on small nodes/types and !has_holes && !goals_mode
+  r_small_n := GLP_admit_or_report(ns[0..<1], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{goals_mode = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert !r_small_n.ok && r_small_n.capacity_exceeded;
+  r_small_t := GLP_admit_or_report(ns[..], ts[0..<15], "app.coax", units[..], gens[0..<0], GLP_Opts.{goals_mode = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert !r_small_t.ok && r_small_t.capacity_exceeded;
+  r_noop := GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r_noop.ok && r_noop.diag_count == 0;
+
+  // 0-hole text and JSON reports (with units vs empty units), plus has_holes=true with 0 actual holes in !goals_mode
+  ns[1] = AG_Node.{kind = AG_TAG_FILE};
+  r_0txt := GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{goals_mode = true, want_report = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r_0txt.ok && cast(string)rep[0..<r_0txt.report_len] == "app.coax: 0 typed holes\n";
+  r_0nu := GLP_admit_or_report(ns[..], ts[..], "app.coax", units[0..<0], gens[0..<0], GLP_Opts.{goals_mode = true, want_report = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r_0nu.ok && cast(string)rep[0..<r_0nu.report_len] == ": 0 typed holes\n";
+  r_0js := GLP_admit_or_report(ns[..], ts[..], "app.coax", units[0..<0], gens[0..<0], GLP_Opts.{goals_mode = true, json_mode = true, want_report = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r_0js.ok && cast(string)rep[0..<r_0js.report_len] == "{\"schema\":\"coax.goals.v1\",\"file\":\"\",\"hole_count\":0,\"holes\":[]}\n";
+  r_0adm := GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r_0adm.ok && r_0adm.diag_count == 0;
+  r_nowant := GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{goals_mode = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r_nowant.ok && r_nowant.report_len == 0;
+
+  // Build rich AST covering LEASE (read & write), TRANSACTION, PARALLEL_FOR (default, #pure, #effects(computes, io)),
+  // concrete proc (no #effects -> ["all"], #pure -> ["computes"], empty #effects() -> ["computes"], sorted #effects(writes, computes, writes)),
+  // ref/consume/val params, view param fact, #requires, #ensures (void vs non-void result), #decreases,
+  // instantiated generic proc (suppresses template!) + uninstantiated generic proc, ConstDecl, StructDecl (self!=0 & self==0, Concrete & chain), CheckDecl, AssertDecl!
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 22, loc = AG_Loc.{line = 1, column = 1, offset = 1}};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 10};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "rl", type = 19, c = 11, next = 15};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 18, loc = AG_Loc.{line = 2, column = 1, offset = 2}};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_LEASE, flags = AG_F_FLAG, name = "wl", type = 18, c = 14, next = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION, c = 17, next = 20};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, head = 18, c = 19}; // default 4 effects
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "pi", type = 11};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 25};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 19, loc = AG_Loc.{line = 3, column = 1, offset = 3}};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, flags = AG_F_EFFECT_PRESENT | AG_F_PURE_DECL, c = 21, next = 22};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 26};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 23, loc = AG_Loc.{line = 4, column = 1, offset = 4}};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, flags = AG_F_EFFECT_PRESENT, effect_head = 23, c = 27};
+  ns[23] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "computes", next = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 28};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 24, loc = AG_Loc.{line = 5, column = 1, offset = 5}};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 12};
+
+  // Proc 30: effects(writes, computes, writes), params: ref tr: Ticket, consume tc: Ticket, v: [] const f32; ret: int; #requires(b) #ensures(?_) #decreases(1)
+  ns[31] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "writes", next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "computes", next = 33};
+  ns[33] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "writes"};
+  ns[34] = AG_Node.{kind = AG_TAG_PARAM, name = "tr", type = 16, op = 2, next = 35};
+  ns[35] = AG_Node.{kind = AG_TAG_PARAM, name = "tc", type = 16, op = 1, next = 36};
+  ns[36] = AG_Node.{kind = AG_TAG_PARAM, name = "vw", type = 19, op = 0};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ok_req", type = 2};
+  ns[38] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 37, next = 39};
+  ns[39] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 40};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 6, column = 1, offset = 6}};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, name = "p_main", type = 11, flags = AG_F_EFFECT_PRESENT, effect_head = 31, head = 34, contract_head = 38, decreases_head = 41, b = 29, next = 50};
+
+  // Proc 50: no #effects (["all"]), void ret -> #ensures does NOT bind result!
+  ns[51] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 52};
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 7, column = 1, offset = 7}};
+  ns[50] = AG_Node.{kind = AG_TAG_PROC, name = "p_void", type = 1, contract_head = 51, next = 53};
+
+  // Proc 53: #pure, Proc 55: empty #effects()
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 8, column = 1, offset = 8}};
+  ns[53] = AG_Node.{kind = AG_TAG_PROC, name = "p_pure", type = 1, flags = AG_F_EFFECT_PRESENT | AG_F_PURE_DECL, decreases_head = 54, next = 55};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 9, column = 1, offset = 9}};
+  ns[55] = AG_Node.{kind = AG_TAG_PROC, name = "p_empty_eff", type = 1, flags = AG_F_EFFECT_PRESENT, decreases_head = 56, next = 60};
+
+  // Generic template 60 (instantiated by 90 & 91 on chain!) -> template hole 61 MUST NOT run!
+  // Uninstantiated generic 62 -> hole 63 MUST run!
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 99, column = 1, offset = 99}};
+  ns[60] = AG_Node.{kind = AG_TAG_PROC, name = "g_inst", type = 1, flags = AG_F_GENERIC, decreases_head = 61, next = 62};
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 10, column = 1, offset = 10}};
+  ns[62] = AG_Node.{kind = AG_TAG_PROC, name = "g_uninst", type = 1, flags = AG_F_GENERIC, decreases_head = 63, next = 64};
+
+  // ConstDecl 64, StructDecl 66 (self != 0, field init + invariant), StructDecl 70 (self == 0), Generic StructDecl 72 (skipped!), CheckDecl 74 (proc=0 & proc!=0), AssertDecl 78
+  ns[65] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 11, column = 1, offset = 11}};
+  ns[64] = AG_Node.{kind = AG_TAG_CONSTANT, name = "K", a = 65, next = 66};
+  ns[67] = AG_Node.{kind = AG_TAG_FIELD, name = "fx", type = 11, b = 68};
+  ns[68] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 12, column = 1, offset = 12}};
+  ns[69] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 80};
+  ns[80] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 13, column = 1, offset = 13}};
+  ns[66] = AG_Node.{kind = AG_TAG_STRUCT, name = "S1", type = 16, head = 67, contract_head = 69, next = 70};
+  ns[71] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 81};
+  ns[81] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 14, column = 1, offset = 14}};
+  ns[70] = AG_Node.{kind = AG_TAG_STRUCT, name = "S0", type = 0, contract_head = 71, next = 72};
+  ns[72] = AG_Node.{kind = AG_TAG_STRUCT, name = "SG", flags = AG_F_GENERIC, contract_head = 71, next = 74};
+  ns[74] = AG_Node.{kind = AG_TAG_CHECK, a = 0, next = 75};
+  ns[76] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 15, column = 1, offset = 15}};
+  ns[77] = AG_Node.{kind = AG_TAG_PROC, name = "#test", type = 1, decreases_head = 76};
+  ns[75] = AG_Node.{kind = AG_TAG_CHECK, a = 77, next = 78};
+  ns[79] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 16, column = 1, offset = 16}};
+  ns[78] = AG_Node.{kind = AG_TAG_ASSERT_DECL, a = 79};
+
+  // Chain: proc 90 (origin = 60), proc 91 (origin = 60 duplicate origin!), proc 92 (origin = 0), concrete struct 93, generic struct 95 (skipped!)
+  ns[90] = AG_Node.{kind = AG_TAG_PROC, name = "g_inst_i1", type = 1, origin = 60, chain = 91};
+  ns[91] = AG_Node.{kind = AG_TAG_PROC, name = "g_inst_i2", type = 1, origin = 60, chain = 92};
+  ns[92] = AG_Node.{kind = AG_TAG_PROC, name = "p_ch", type = 1, chain = 93};
+  ns[94] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 96};
+  ns[96] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 17, column = 1, offset = 17}};
+  ns[93] = AG_Node.{kind = AG_TAG_STRUCT, name = "SInst", type = 16, contract_head = 94, chain = 95};
+  ns[95] = AG_Node.{kind = AG_TAG_STRUCT, name = "SGInst", flags = AG_F_GENERIC, contract_head = 94};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 30, chain = 90};
+
+  r_json := GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true, goals_mode = true, json_mode = true, want_report = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r_json.ok && !r_json.capacity_exceeded && r_json.report_len > 200;
+  #assert goals[0].line == 1 && goals[16].line == 17;
+
+  r_txt := GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true, goals_mode = true, want_report = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r_txt.ok && r_txt.report_len > 100;
+
+  r_err := GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert !r_err.ok && !r_err.capacity_exceeded && r_err.diag_count == 17;
+  #assert diags[0].code == "E0952" && diags[0].message == "unfinished typed hole '?_'" && diags[0].fix == "inspect goal context with: coax check app.coax --goals [--json]";
+
+  // Capacity overflow checks on diags, goals, goal_vars, goal_spans, report, bytes
+  #assert GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true}, goals[..], gvars[..], gspans[..], diags[0..<5], bytes[..], rep[..]).capacity_exceeded;
+  #assert GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true}, goals[0..<5], gvars[..], gspans[..], diags[..], bytes[..], rep[..]).capacity_exceeded;
+  #assert GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true, goals_mode = true, want_report = true}, goals[..], gvars[0..<2], gspans[..], diags[..], bytes[..], rep[..]).capacity_exceeded;
+  #assert GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true, goals_mode = true, want_report = true}, goals[..], gvars[..], gspans[0..<2], diags[..], bytes[..], rep[..]).capacity_exceeded;
+  #assert GLP_admit_or_report(ns[..], ts[..], "app.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true, goals_mode = true, want_report = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[0..<20]).capacity_exceeded;
+}
+
+#test "GLP exact JSON and human text output, type_info variants, depth=15/16 & 11/12, and env/origin bounds" {
+  ts: [28]AG_Type;
+  for i: 0..<16 { ts[i] = GLP_BASE_TYPES[i]; }
+  ns: [120]AG_Node;
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Ticket", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Ticket"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 0, name = "[] f32"};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 1, name = "[] const f32"};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Vel", quantity = 1, unit_vec = [6]int.[2, 1, -1, 3, 4, 5]};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "Vel"};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, name = "World"};
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, unit_type = 20, frame_type = 21, name = "Vector3"};
+  // Unit types with quantity == 2, decl == 0, and non-struct kind
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "NonQ", quantity = 2};
+  ts[23] = AG_Type.{kind = AG_KIND_STRUCT, decl = 4, name = "NonQ"};
+  ts[24] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 23, name = "HasNonQ"};
+  ts[25] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0, name = "ZeroDeclU"};
+  ts[26] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 25, name = "HasZeroDecl"};
+  ts[27] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 6, name = "HasPrimU"};
+
+  bytes: [32768]u8;
+  rep: [16384]u8;
+  out: [1]GLP_Out;
+  out[0] = GLP_Out.{bytes = bytes[..], report = rep[..]};
+  units := [1]GLP_UnitSpan.[GLP_UnitSpan.{path = "k.coax", begin = 0, end_offset = 500, first_line = 1}];
+  ctx := GLP_Ctx.{nodes = ns[..], types = ts[..], src_path = "k.coax", units = units[..]};
+
+  // GLP_join non-zero start boundary (start = 2 on 4-byte buffer: "cd" fits, "cde" overflows)
+  b4: [4]u8;
+  o4: [1]GLP_Out;
+  o4[0] = GLP_Out.{bytes = b4[..], byte_count = 2};
+  p_ok := [1]string.["cd"];
+  #assert GLP_join(o4[..], p_ok[..]) == "cd" && !o4[0].overflow && o4[0].byte_count == 4;
+  o4[0] = GLP_Out.{bytes = b4[..], byte_count = 2};
+  p_ov := [1]string.["cde"];
+  #assert GLP_join(o4[..], p_ov[..]) == "" && o4[0].overflow;
+
+  // GLP_type_info_json exact strings across value, mutable view, read_only view, quantity=1 dims, quantity!=1, decl==0, prim unit
+  out[0].report_len = 0;
+  GLP_type_info_json(ctx, out[..], 22);
+  #assert cast(string)rep[0..<out[0].report_len] == "{\"name\":\"Vector3\",\"mutability\":\"value\",\"unit\":\"Vel\",\"dimensions\":{\"mass\":2,\"length\":1,\"time\":-1,\"angle\":3,\"numerator\":4,\"denominator\":5},\"frame\":\"World\"}";
+  out[0].report_len = 0;
+  GLP_type_info_json(ctx, out[..], 18);
+  #assert cast(string)rep[0..<out[0].report_len] == "{\"name\":\"[] f32\",\"mutability\":\"mutable\",\"unit\":null,\"dimensions\":null,\"frame\":null}";
+  out[0].report_len = 0;
+  GLP_type_info_json(ctx, out[..], 19);
+  #assert cast(string)rep[0..<out[0].report_len] == "{\"name\":\"[] const f32\",\"mutability\":\"read_only\",\"unit\":null,\"dimensions\":null,\"frame\":null}";
+  out[0].report_len = 0;
+  GLP_type_info_json(ctx, out[..], 24);
+  #assert cast(string)rep[0..<out[0].report_len] == "{\"name\":\"HasNonQ\",\"mutability\":\"value\",\"unit\":\"NonQ\",\"dimensions\":null,\"frame\":null}";
+  out[0].report_len = 0;
+  GLP_type_info_json(ctx, out[..], 26);
+  #assert cast(string)rep[0..<out[0].report_len] == "{\"name\":\"HasZeroDecl\",\"mutability\":\"value\",\"unit\":\"ZeroDeclU\",\"dimensions\":null,\"frame\":null}";
+  out[0].report_len = 0;
+  GLP_type_info_json(ctx, out[..], 27);
+  #assert cast(string)rep[0..<out[0].report_len] == "{\"name\":\"HasPrimU\",\"mutability\":\"value\",\"unit\":\"f32\",\"dimensions\":null,\"frame\":null}";
+
+  // GLP_expr_str eid==1, 1-char fallback "k", and exact depth=15 vs depth=16 on FIELD, INDEX, UNARY, BINARY, CAST, CALL
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a"};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_ENUM, name = "k"};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 1, name = "f"};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 1, b = 1};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = GLP_TOK_BANG, flags = AG_F_FLAG, a = 1};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = GLP_TOK_MINUS, a = 1};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 1, b = 1};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 11, a = 1};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "g", head = 1};
+  #assert GLP_expr_str(ctx, out[..], 1, 0) == "a" && GLP_expr_str(ctx, out[..], 5, 0) == "k";
+  #assert GLP_expr_str(ctx, out[..], 6, 15) == "a.f" && GLP_expr_str(ctx, out[..], 6, 16) == "....f";
+  #assert GLP_expr_str(ctx, out[..], 7, 15) == "a[a]" && GLP_expr_str(ctx, out[..], 7, 16) == "...[...]";
+  #assert GLP_expr_str(ctx, out[..], 8, 15) == "a!" && GLP_expr_str(ctx, out[..], 8, 16) == "...!";
+  #assert GLP_expr_str(ctx, out[..], 9, 15) == "-a" && GLP_expr_str(ctx, out[..], 9, 16) == "-...";
+  #assert GLP_expr_str(ctx, out[..], 10, 15) == "a + a" && GLP_expr_str(ctx, out[..], 10, 16) == "... + ...";
+  #assert GLP_expr_str(ctx, out[..], 11, 15) == "cast(int) a" && GLP_expr_str(ctx, out[..], 11, 16) == "cast(int) ...";
+  #assert GLP_expr_str(ctx, out[..], 12, 15) == "g(a)" && GLP_expr_str(ctx, out[..], 12, 16) == "g(...)";
+
+  // Deep 16-level chain for GLP_expr_str_top and 12-level chain for GLP_collect_cond_facts_top, plus depth=11 vs 12 on !, &&, ||
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "leaf", type = 2};
+  for d: 0..<16 {
+    ns[21 + d] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = GLP_TOK_MINUS, a = 20 + d};
+  }
+  #assert GLP_expr_str_top(ctx, out[..], 36) == "----------------leaf";
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = GLP_TOK_MINUS, a = 36};
+  #assert GLP_expr_str_top(ctx, out[..], 37) == "-----------------...";
+
+  for d: 0..<12 {
+    ns[40 + d] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = GLP_TOK_BANG, a = ifx d == 0 then 20 else 39 + d};
+  }
+  env: [1]GLP_Env;
+  GLP_collect_cond_facts_top(ctx, out[..], 51, true, env[..]);
+  #assert env[0].fact_n == 1 && GLP_str(out[..], env[0].facts[0]) == "leaf";
+  env[0].fact_n = 0;
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "rleaf", type = 2};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = GLP_TOK_ANDAND, a = 20, b = 52};
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = GLP_TOK_OROR, a = 20, b = 52};
+  GLP_collect_cond_facts(ctx, out[..], 53, true, env[..], 11);
+  #assert env[0].fact_n == 2;
+  env[0].fact_n = 0;
+  GLP_collect_cond_facts(ctx, out[..], 53, true, env[..], 12);
+  #assert env[0].fact_n == 0;
+  GLP_collect_cond_facts(ctx, out[..], 54, false, env[..], 11);
+  #assert env[0].fact_n == 2 && GLP_str(out[..], env[0].facts[0]) == "!(leaf)" && GLP_str(out[..], env[0].facts[1]) == "!(rleaf)";
+  env[0].fact_n = 0;
+  GLP_collect_cond_facts(ctx, out[..], 54, false, env[..], 12);
+  #assert env[0].fact_n == 0;
+  // op == GE with rs != "0" and op == GT with ls != "0"
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 2};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = GLP_TOK_GE, a = 20, b = 55};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = GLP_TOK_GT, a = 55, b = 20};
+  GLP_collect_cond_facts_top(ctx, out[..], 56, true, env[..]);
+  GLP_collect_cond_facts_top(ctx, out[..], 57, true, env[..]);
+  #assert GLP_str(out[..], env[0].facts[0]) == "leaf >= 2" && GLP_str(out[..], env[0].facts[1]) == "2 > leaf";
+
+  // Exact bounds on GLP_push_var (128/129), GLP_push_fact (128/129), GLP_push_eff (16/17), GLP_insert_sorted_eff, GLP_add_origin (256/257)
+  e_cap: [1]GLP_Env;
+  out[0].overflow = false;
+  for k: 0..<128 { GLP_push_var(out[..], e_cap[..], "v", 11, 0, 0); }
+  #assert !out[0].overflow && e_cap[0].var_n == 128;
+  GLP_push_var(out[..], e_cap[..], "v", 11, 0, 0);
+  #assert out[0].overflow;
+  out[0].overflow = false;
+  for k: 0..<128 { GLP_push_fact(out[..], e_cap[..], GLP_u64_str(out[..], cast(u64)(k + 1))); }
+  #assert !out[0].overflow && e_cap[0].fact_n == 128;
+  GLP_push_fact(out[..], e_cap[..], "extra");
+  #assert out[0].overflow;
+  out[0].overflow = false;
+  for k: 0..<16 { GLP_push_eff(out[..], e_cap[..], "e"); }
+  #assert !out[0].overflow && e_cap[0].eff_n == 16;
+  GLP_push_eff(out[..], e_cap[..], "e");
+  #assert out[0].overflow;
+
+  e_s: [1]GLP_Env;
+  out[0].overflow = false;
+  GLP_insert_sorted_eff(out[..], e_s[..], "m");
+  GLP_insert_sorted_eff(out[..], e_s[..], "b");
+  GLP_insert_sorted_eff(out[..], e_s[..], "z");
+  GLP_insert_sorted_eff(out[..], e_s[..], "g");
+  GLP_insert_sorted_eff(out[..], e_s[..], "g");
+  #assert e_s[0].eff_n == 4 && GLP_str(out[..], e_s[0].effects[0]) == "b" && GLP_str(out[..], e_s[0].effects[1]) == "g";
+  #assert GLP_str(out[..], e_s[0].effects[2]) == "m" && GLP_str(out[..], e_s[0].effects[3]) == "z";
+  for k: 0..<12 { GLP_insert_sorted_eff(out[..], e_s[..], GLP_u64_str(out[..], cast(u64)k)); }
+  #assert !out[0].overflow && e_s[0].eff_n == 16;
+  GLP_insert_sorted_eff(out[..], e_s[..], "zz");
+  #assert out[0].overflow;
+
+  origs: [4]int;
+  on: [1]int;
+  out[0].overflow = false;
+  for k: 0..<4 { GLP_add_origin(origs[..], on[..], 10 + k, out[..]); }
+  #assert !out[0].overflow && on[0] == 4 && GLP_has_origin(origs[..], on[0], 10) && GLP_has_origin(origs[..], on[0], 13);
+  GLP_add_origin(origs[..], on[..], 10, out[..]);
+  #assert !out[0].overflow;
+  GLP_add_origin(origs[..], on[..], 99, out[..]);
+  #assert out[0].overflow;
+}
+
+#test "GLP exact JSON/text schema strings and child-slot hole + linear-preservation pin-downs" {
+  ns: [220]AG_Node;
+  ts: [20]AG_Type;
+  for i: 0..<16 { ts[i] = GLP_BASE_TYPES[i]; }
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Ticket", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Ticket"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 1, name = "[] const f32"};
+  units := [1]GLP_UnitSpan.[GLP_UnitSpan.{path = "f.coax", begin = 0, end_offset = 1000, first_line = 1}];
+  gens: [1]GLP_GenRegion;
+  goals: [64]GLP_Goal;
+  gvars: [512]GLP_ScopeVar;
+  gspans: [512]GLP_Span;
+  diags: [32]AG_Diag;
+  bytes: [65536]u8;
+  rep: [32768]u8;
+
+  // Exact nodes.count == 2 and types.count == 16 minimum bounds
+  min_ns: [2]AG_Node;
+  min_ns[1] = AG_Node.{kind = AG_TAG_FILE};
+  r_min := GLP_admit_or_report(min_ns[..], GLP_BASE_TYPES[..], "f.coax", units[..], gens[0..<0], GLP_Opts.{goals_mode = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r_min.ok && !r_min.capacity_exceeded;
+
+  // Exact 2-hole JSON and text verification (h0: ConstDecl empty scope/facts/lin; h1: ProcDecl with 2 vars, 2 facts, 2 effects, 2 unconsumed_linear)
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 1, column = 6, offset = 5}};
+  ns[11] = AG_Node.{kind = AG_TAG_CONSTANT, name = "C0", a = 10, next = 20};
+  ns[21] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "reads", next = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "computes"};
+  ns[23] = AG_Node.{kind = AG_TAG_PARAM, name = "b_lin", type = 16, op = 1, next = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_PARAM, name = "a_lin", type = 16, op = 0, next = 25};
+  ns[25] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 18, op = 0};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ok_p", type = 2};
+  ns[27] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 26};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 2, column = 4, offset = 15}};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 28};
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, name = "pf", type = 11, flags = AG_F_EFFECT_PRESENT, effect_head = 21, head = 23, contract_head = 27, b = 29};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 11};
+
+  rj := GLP_admit_or_report(ns[..], ts[..], "f.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true, goals_mode = true, json_mode = true, want_report = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  want_j := "{\"schema\":\"coax.goals.v1\",\"file\":\"f.coax\",\"hole_count\":2,\"holes\":[{\"hole_id\":\"h0\",\"kind\":\"expression\",\"file\":\"f.coax\",\"line\":1,\"col\":6,\"enclosing_proc\":\"C0\",\"expected_type\":\"int\",\"type_info\":{\"name\":\"int\",\"mutability\":\"value\",\"unit\":null,\"dimensions\":null,\"frame\":null},\"in_scope\":[],\"facts\":[],\"effects_allowed\":[\"computes\"],\"unconsumed_linear\":[]},{\"hole_id\":\"h1\",\"kind\":\"expression\",\"file\":\"f.coax\",\"line\":2,\"col\":4,\"enclosing_proc\":\"pf\",\"expected_type\":\"int\",\"type_info\":{\"name\":\"int\",\"mutability\":\"value\",\"unit\":null,\"dimensions\":null,\"frame\":null},\"in_scope\":[{\"name\":\"a_lin\",\"type\":\"Ticket\",\"mutability\":\"immutable\",\"linear_state\":\"live\"},{\"name\":\"b_lin\",\"type\":\"Ticket\",\"mutability\":\"consume\",\"linear_state\":\"live\"},{\"name\":\"v\",\"type\":\"[] const f32\",\"mutability\":\"immutable\",\"linear_state\":\"none\"}],\"facts\":[\"0 <= v.count\",\"ok_p\"],\"effects_allowed\":[\"computes\",\"reads\"],\"unconsumed_linear\":[\"a_lin\",\"b_lin\"]}]}\n";
+  #assert rj.ok && cast(string)rep[0..<rj.report_len] == want_j;
+
+  rt := GLP_admit_or_report(ns[..], ts[..], "f.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true, goals_mode = true, want_report = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  want_t := "f.coax:1:6: goal[h0] in 'C0': expected int\n  effects_allowed: computes\nf.coax:2:4: goal[h1] in 'pf': expected int\n  in_scope: a_lin: Ticket (@linear live), b_lin: Ticket (@linear live), v: [] const f32\n  facts: 0 <= v.count; ok_p\n  effects_allowed: computes, reads\n  unconsumed_linear: a_lin, b_lin\n";
+  #assert rt.ok && cast(string)rep[0..<rt.report_len] == want_t;
+
+  // GLP_goal_cmp exact < and > on line and col (inserting out-of-order lines & cols)
+  ctx := GLP_Ctx.{nodes = ns[..], types = ts[..], src_path = "f.coax", units = units[..]};
+  out: [1]GLP_Out;
+  out[0] = GLP_Out.{goals = goals[..], goal_vars = gvars[..], goal_spans = gspans[..], diags = diags[..], bytes = bytes[..], report = rep[..]};
+  env: [1]GLP_Env;
+  GLP_record_hole(ctx, out[..], AG_Loc.{line = 5, column = 5, offset = 50}, GLP_KIND_EXPR, "p", 11, env[..]);
+  GLP_record_hole(ctx, out[..], AG_Loc.{line = 3, column = 5, offset = 30}, GLP_KIND_EXPR, "p", 11, env[..]);
+  GLP_record_hole(ctx, out[..], AG_Loc.{line = 7, column = 5, offset = 70}, GLP_KIND_EXPR, "p", 11, env[..]);
+  GLP_record_hole(ctx, out[..], AG_Loc.{line = 5, column = 2, offset = 47}, GLP_KIND_EXPR, "p", 11, env[..]);
+  GLP_record_hole(ctx, out[..], AG_Loc.{line = 5, column = 8, offset = 53}, GLP_KIND_EXPR, "p", 11, env[..]);
+  #assert out[0].goal_count == 5;
+  #assert goals[0].line == 3 && goals[1].line == 5 && goals[1].col == 2 && goals[2].col == 5 && goals[3].col == 8 && goals[4].line == 7;
+
+  // Walk every child TypeExpr / Expr slot to verify BOTH hole discovery AND non-move / non-defer preservation!
+  out[0].goal_count = 0;
+  out[0].goal_var_count = 0;
+  out[0].goal_span_count = 0;
+  GLP_push_var(out[..], env[..], "tk", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+
+  // 1) TYPE_VIEW.b hole (expected == 0!), EXPR_CAST.d type hole (expected == e.type == 11!), IFX.a hole, SLICE.c third hole & tk non-move
+  ns[40] = AG_Node.{kind = AG_TAG_TYPE_HOLE, loc = AG_Loc.{line = 1, column = 1, offset = 1}};
+  ns[41] = AG_Node.{kind = AG_TAG_TYPE_VIEW, b = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_TYPE_HOLE, loc = AG_Loc.{line = 1, column = 2, offset = 2}};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tk", type = 16};
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 11, d = 42, a = 43};
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 1, column = 3, offset = 3}};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 45, b = 43, c = 43};
+  ns[47] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 43}; // tk in IFX.a cond must NOT move!
+  ns[48] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 1, column = 4, offset = 4}};
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_SLICE, c = 48};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_SLICE, c = 43}; // tk in e.c third must NOT move!
+  GLP_walk_type_expr(ctx, out[..], 41, 18, "p", env[..]);
+  GLP_walk_expr(ctx, out[..], 44, true, false, "p", env[..]);
+  GLP_walk_expr(ctx, out[..], 46, false, false, "p", env[..]);
+  GLP_walk_expr(ctx, out[..], 47, true, false, "p", env[..]);
+  GLP_walk_expr(ctx, out[..], 49, true, false, "p", env[..]);
+  GLP_walk_expr(ctx, out[..], 50, true, false, "p", env[..]);
+  #assert out[0].goal_count == 4 && goals[0].expected == 0 && goals[1].expected == 11 && env[0].vars[0].linear_state == GLP_LIN_LIVE;
+
+  // 2) Child holes & non-move across VAR(d,a), ASSIGN(c), ASSERT(a), IF(a), WHILE(a,inv,dec), RANGE(a,b), EACH(a + 1-char name2="i" + hole coll), SWITCH(a,arm.d + 1-char scr="s", arm="a"), LEASE(a,b), PARALLEL_FOR(a,b,d)
+  for k: 0..<18 {
+    ns[60 + k] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 2, column = 1 + k, offset = 20 + k}};
+  }
+  ns[78] = AG_Node.{kind = AG_TAG_TYPE_HOLE, loc = AG_Loc.{line = 2, column = 25, offset = 45}};
+  ns[80] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v0", type = 11, d = 78, a = 60};
+  ns[81] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 34, c = 61, a = 43};
+  ns[82] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = GLP_TOK_EQUAL, c = 43}; // tk in s.c target must NOT move!
+  ns[83] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 62};
+  ns[84] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 43}; // tk in assert must NOT move!
+  ns[85] = AG_Node.{kind = AG_TAG_STMT_IF, a = 63};
+  ns[86] = AG_Node.{kind = AG_TAG_STMT_IF, a = 43}; // tk in if cond must NOT move!
+  ns[87] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 65};
+  ns[88] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 43}; // tk in loop inv must NOT move!
+  ns[89] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 64, contract_head = 87, decreases_head = 66};
+  ns[90] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 43, contract_head = 88, decreases_head = 43}; // tk in while a/inv/dec must NOT move!
+  ns[91] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r1", a = 67, b = 68};
+  ns[92] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r2", a = 43, b = 43}; // tk in range bounds must NOT move!
+  ns[93] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "e1", name2 = "i", a = 69, c = 94}; // 1-char name2="i" with hole coll 69 -> no count fact!
+  ns[94] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 70};
+  ns[95] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "e2", name2 = "i", a = 43, c = 96}; // tk in each coll must NOT move, 1-char name2="i" pushes 2 facts!
+  ns[96] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 71};
+  ns[97] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "a", d = 73, b = 98};
+  ns[98] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 74};
+  ns[99] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s"}; // 1-char scr="s" and 1-char arm="a"!
+  ns[100] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 72, head = 97};
+  ns[101] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "a", d = 43, b = 98}; // tk in arm.d must NOT move!
+  ns[102] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 99, head = 101};
+  ns[103] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "ls", a = 75, b = 76};
+  ns[104] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "ls2", a = 43, b = 43}; // tk in lease a/b must NOT move!
+  ns[124] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 2, column = 26, offset = 46}};
+  ns[125] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 2, column = 27, offset = 47}};
+  ns[105] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 77, b = 124, d = 125};
+  ns[106] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 43, b = 43, d = 43}; // tk in parallel_for a/b/d must NOT move!
+  for sid: 80..<87 { GLP_walk_stmt(ctx, out[..], sid, false, "p", env[..]); }
+  for sid: 89..<94 { GLP_walk_stmt(ctx, out[..], sid, false, "p", env[..]); }
+  GLP_walk_stmt(ctx, out[..], 95, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 100, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 102, false, "p", env[..]);
+  for sid: 103..<107 { GLP_walk_stmt(ctx, out[..], sid, false, "p", env[..]); }
+  #assert env[0].vars[0].linear_state == GLP_LIN_LIVE && out[0].goal_count == 25;
+
+  // 3) ProcDecl param.a hole, ret p.a hole, #requires non-move & non-defer (call inside #requires moves to MOVED, not DEFERRED!), StructDecl field.a hole
+  ns[110] = AG_Node.{kind = AG_TAG_TYPE_HOLE, loc = AG_Loc.{line = 9, column = 1, offset = 90}};
+  ns[111] = AG_Node.{kind = AG_TAG_TYPE_HOLE, loc = AG_Loc.{line = 9, column = 2, offset = 91}};
+  ns[112] = AG_Node.{kind = AG_TAG_PARAM, name = "tk", type = 16, op = 1, a = 110, next = 113};
+  ns[113] = AG_Node.{kind = AG_TAG_PARAM, name = "tk2", type = 16, op = 1};
+  ns[114] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tk2", type = 16};
+  ns[115] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "eat", head = 114};
+  ns[116] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 43, next = 117}; // tk Ident in #requires stays LIVE!
+  ns[117] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 115}; // call in #requires moves tk2 to MOVED (NOT DEFERRED -> kills in_defer false->true in GLP_walk_nonmove_expr!)
+  ns[118] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 9, column = 3, offset = 92}};
+  ns[119] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 118};
+  ns[120] = AG_Node.{kind = AG_TAG_PROC, name = "p_chk", type = 11, head = 112, a = 111, contract_head = 116, b = 119};
+  ns[121] = AG_Node.{kind = AG_TAG_TYPE_HOLE, loc = AG_Loc.{line = 9, column = 4, offset = 93}};
+  ns[122] = AG_Node.{kind = AG_TAG_FIELD, name = "fa", type = 11, a = 121};
+  ns[123] = AG_Node.{kind = AG_TAG_STRUCT, name = "SF", type = 16, head = 122};
+  out[0].goal_count = 0;
+  out[0].goal_var_count = 0;
+  GLP_walk_proc(ctx, out[..], 120);
+  GLP_walk_struct(ctx, out[..], 123);
+  #assert out[0].goal_count == 4;
+  // Goal 2 is the body return hole of p_chk: tk is LIVE (0) and tk2 is MOVED (1), NOT DEFERRED!
+  #assert gvars[goals[2].var_off].linear_state == GLP_LIN_LIVE && gvars[goals[2].var_off + 1].linear_state == GLP_LIN_MOVED;
+}
+
+#test "GLP zero-mutant pin-downs across all 89 remaining branches and id==1 boundaries" {
+  ts: [28]AG_Type;
+  for i: 0..<16 { ts[i] = GLP_BASE_TYPES[i]; }
+  ns: [180]AG_Node;
+  // Put quantity=1 unit struct at decl == 1 (id == 1 boundary for ut.decl > 0!)
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "U1", quantity = 1, unit_vec = [6]int.[1, 0, 0, 0, 1, 1]};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Ticket", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Ticket"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 0, name = "[] f32"};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 1, name = "[] const f32"};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, name = "U1"};
+  ts[21] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 20, name = "Q1"};
+  // Non-struct unit with decl == 1 (tests ut.kind == AG_KIND_STRUCT && -> ||) and struct unit with decl == -1 (tests ut.decl > 0 > -> >=)
+  ts[22] = AG_Type.{kind = AG_KIND_INTEGER, decl = 1, name = "FakeU"};
+  ts[23] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 22, name = "HasFakeU"};
+  ts[24] = AG_Type.{kind = AG_KIND_STRUCT, decl = -1, name = "NegDeclU"};
+  ts[25] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 24, name = "HasNegU"};
+
+  units := [1]GLP_UnitSpan.[GLP_UnitSpan.{path = "z.coax", begin = 0, end_offset = 2000, first_line = 1}];
+  gens: [1]GLP_GenRegion;
+  ctx := GLP_Ctx.{nodes = ns[..], types = ts[..], src_path = "z.coax", units = units[..]};
+  goals: [64]GLP_Goal;
+  gvars: [512]GLP_ScopeVar;
+  gspans: [512]GLP_Span;
+  diags: [32]AG_Diag;
+  bytes: [65536]u8;
+  rep: [32768]u8;
+  out: [1]GLP_Out;
+  out[0] = GLP_Out.{goals = goals[..], goal_vars = gvars[..], goal_spans = gspans[..], diags = diags[..], bytes = bytes[..], report = rep[..]};
+
+  // 1) GLP_type_info_json on decl == 1, non-struct decl == 1, and decl == -1
+  out[0].report_len = 0;
+  GLP_type_info_json(ctx, out[..], 21);
+  #assert cast(string)rep[0..<out[0].report_len] == "{\"name\":\"Q1\",\"mutability\":\"value\",\"unit\":\"U1\",\"dimensions\":{\"mass\":1,\"length\":0,\"time\":0,\"angle\":0,\"numerator\":1,\"denominator\":1},\"frame\":null}";
+  out[0].report_len = 0;
+  GLP_type_info_json(ctx, out[..], 23);
+  #assert cast(string)rep[0..<out[0].report_len] == "{\"name\":\"HasFakeU\",\"mutability\":\"value\",\"unit\":\"FakeU\",\"dimensions\":null,\"frame\":null}";
+  out[0].report_len = 0;
+  GLP_type_info_json(ctx, out[..], 25);
+  #assert cast(string)rep[0..<out[0].report_len] == "{\"name\":\"HasNegU\",\"mutability\":\"value\",\"unit\":\"NegDeclU\",\"dimensions\":null,\"frame\":null}";
+
+  // 2) Direct GLP_goal_cmp == 1 / -1 / 0, GLP_collect_cond_facts on BINARY with op=BANG and UNARY ! at depth=11 vs 12
+  fsp := GLP_span(out[..], "z.coax");
+  ga := GLP_Goal.{file = fsp, line = 2, col = 4};
+  gb := GLP_Goal.{file = fsp, line = 1, col = 4};
+  gc := GLP_Goal.{file = fsp, line = 2, col = 3};
+  #assert GLP_goal_cmp(out[..], ga, gb) == 1 && GLP_goal_cmp(out[..], gb, ga) == -1;
+  #assert GLP_goal_cmp(out[..], ga, gc) == 1 && GLP_goal_cmp(out[..], gc, ga) == -1 && GLP_goal_cmp(out[..], ga, ga) == 0;
+
+  env: [1]GLP_Env;
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p", type = 2};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = GLP_TOK_BANG, a = 10, b = 10}; // non-UNARY with op==BANG!
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = GLP_TOK_BANG, a = 10};
+  GLP_collect_cond_facts(ctx, out[..], 11, true, env[..], 0);
+  #assert env[0].fact_n == 1 && GLP_str(out[..], env[0].facts[0]) == "p ? p";
+  env[0].fact_n = 0;
+  GLP_collect_cond_facts(ctx, out[..], 12, true, env[..], 11);
+  #assert env[0].fact_n == 1 && GLP_str(out[..], env[0].facts[0]) == "!(p)";
+  env[0].fact_n = 0;
+  GLP_collect_cond_facts(ctx, out[..], 12, true, env[..], 12);
+  #assert env[0].fact_n == 0;
+
+  // 3) id == 1 boundaries: GLP_stmt_always_exits(1), GLP_walk_stmt(1), GLP_walk_proc(1), e.proc==1 / prm==1, s.a==1 / s.b==1
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_RETURN};
+  #assert GLP_stmt_always_exits(ns[..], 1);
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 1, column = 1, offset = 1}};
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 20};
+  GLP_push_eff(out[..], env[..], "io");
+  GLP_walk_stmt(ctx, out[..], 1, false, "p1", env[..]);
+  #assert out[0].goal_count == 1 && goals[0].eff_n == 1 && GLP_str(out[..], gspans[goals[0].eff_off]) == "io";
+
+  out[0].goal_count = 0;
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 1, column = 2, offset = 2}};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 21};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "pr1", type = 1, b = 22};
+  GLP_walk_proc(ctx, out[..], 1);
+  #assert out[0].goal_count == 1 && goals[0].eff_n == 1 && GLP_str(out[..], gspans[goals[0].eff_off]) == "all";
+
+  // Call with proc == 1 (head = 0 -> else/head==0) AND proc == 3 (head = 1 where param 1 has op = 2 ref!)
+  env[0].var_n = 0;
+  GLP_push_var(out[..], env[..], "tk", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tk", type = 16};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, head = 0};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, head = 23};
+  GLP_walk_expr(ctx, out[..], 24, true, false, "p", env[..]);
+  #assert env[0].vars[0].linear_state == GLP_LIN_MOVED;
+  env[0].vars[0].linear_state = GLP_LIN_LIVE;
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, op = 2, next = 25};
+  ns[25] = AG_Node.{kind = AG_TAG_PARAM, op = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, head = 1};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tk", type = 16};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tk", type = 16, next = 26};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3, head = 23};
+  GLP_walk_expr(ctx, out[..], 27, true, false, "p", env[..]);
+  // 1st arg (prm 1, op=2) borrowed, 2nd arg (prm 25, op=0) moved!
+  #assert env[0].vars[0].linear_state == GLP_LIN_MOVED;
+  env[0].vars[0].linear_state = GLP_LIN_LIVE;
+  ns[23].next = 0;
+  GLP_walk_expr(ctx, out[..], 27, true, false, "p", env[..]);
+  #assert env[0].vars[0].linear_state == GLP_LIN_LIVE;
+
+  // IFX copy_env eff_n/effects[0], STMT_VAR move, STMT_ASSERT positive fact, STMT_WHILE positive cond + inv facts,
+  // STMT_RANGE (copy_env + s.type=0->int + s.type=1->void + s.b=1), STMT_EACH (s.a=1, 1-char name2="i" vs ""),
+  // STMT_SWITCH (s.a move, copy_env, arm.d non-move inside arm.b, 1-char scr="s" + 1-char arm="a" + empty arm=""),
+  // STMT_LEASE (copy_env + rl/wl vars), STMT_PARALLEL_FOR (copy_env + vs + all 3 effect modes)
+  out[0].goal_count = 0;
+  out[0].goal_var_count = 0;
+  out[0].goal_span_count = 0;
+  env[0].var_n = 0;
+  env[0].fact_n = 0;
+  env[0].eff_n = 0;
+  GLP_push_eff(out[..], env[..], "io");
+  GLP_push_var(out[..], env[..], "ov", 11, GLP_MUT_IMMUTABLE, GLP_LIN_NONE);
+  GLP_push_var(out[..], env[..], "tv1", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  GLP_push_var(out[..], env[..], "tv2", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "arr1", type = 18}; // node 1 for s.a == 1 & s.b == 1!
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 1, column = 1, offset = 1}};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 1, column = 2, offset = 2}};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 10, b = 30, c = 31};
+  GLP_walk_expr(ctx, out[..], 32, false, false, "p", env[..]);
+  #assert goals[0].eff_n == 1 && GLP_str(out[..], gspans[goals[0].eff_off]) == "io";
+  #assert goals[1].eff_n == 1 && GLP_str(out[..], gspans[goals[1].eff_off]) == "io";
+
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tv1", type = 16};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "mv_dst", type = 16, a = 33}; // moves tv1!
+  GLP_walk_stmt(ctx, out[..], 34, false, "p", env[..]);
+  #assert env[0].vars[1].linear_state == GLP_LIN_MOVED;
+
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c_as", type = 2};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 35};
+  GLP_walk_stmt(ctx, out[..], 36, false, "p", env[..]);
+  #assert env[0].fact_n == 1 && GLP_str(out[..], env[0].facts[0]) == "c_as";
+
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c_wh", type = 2};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c_inv", type = 2};
+  ns[39] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 38};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 2, column = 1, offset = 10}};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 37, contract_head = 39, c = 41};
+  GLP_walk_stmt(ctx, out[..], 42, false, "p", env[..]);
+  #assert GLP_str(out[..], gspans[goals[2].fact_off + 1]) == "c_wh" && GLP_str(out[..], gspans[goals[2].fact_off + 2]) == "c_inv";
+
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 3, column = 1, offset = 20}};
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 43};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "zr", type = 0, a = 1, b = 1, c = 44}; // type=0 -> 11 (int), a=1, b=1, copies ov + io!
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 3, column = 2, offset = 21}};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "zr1", type = 1, a = 0, b = 0, c = 47}; // type=1 -> 1 (void)!
+  GLP_walk_stmt(ctx, out[..], 45, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 48, false, "p", env[..]);
+  #assert goals[3].eff_n == 1 && goals[3].var_n == 5 && gvars[goals[3].var_off + 4].type == 11;
+  #assert GLP_str(out[..], gspans[goals[3].fact_off + 2]) == "zr < arr1" && gvars[goals[4].var_off + 4].type == 1;
+
+  // EACH: s.a == 1 with 1-char name2="i" vs name2=""
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 4, column = 1, offset = 30}};
+  ns[50] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 49};
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "ze", name2 = "i", type = 6, a = 1, c = 50};
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 4, column = 2, offset = 31}};
+  ns[53] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 52};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "ze", name2 = "", type = 6, a = 1, c = 53};
+  GLP_walk_stmt(ctx, out[..], 51, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 54, false, "p", env[..]);
+  #assert goals[5].eff_n == 1 && goals[5].var_n == 6 && gvars[goals[5].var_off].type == 11; // "i" sorted first, type 11!
+  #assert GLP_str(out[..], gspans[goals[5].fact_off + 2]) == "i < arr1.count" && goals[6].var_n == 5;
+
+  // SWITCH: s.a moves tv2, 1-char scr="s", arm 1 binding + arm.d = tk_live (stays live in cenv!), arm 2 1-char name="a", arm 3 empty name=""
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tv2", type = 16};
+  ns[56] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 55};
+  GLP_walk_stmt(ctx, out[..], 56, false, "p", env[..]);
+  #assert env[0].vars[2].linear_state == GLP_LIN_MOVED;
+
+  GLP_push_var(out[..], env[..], "zz_live", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s"};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "zz_live", type = 16};
+  ns[59] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "b", type = 11};
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 5, column = 1, offset = 40}};
+  ns[61] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 60};
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 5, column = 2, offset = 41}};
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 62};
+  ns[64] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 5, column = 3, offset = 42}};
+  ns[65] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 64};
+  ns[66] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "a", a = 59, d = 58, b = 61, next = 67};
+  ns[67] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "a", b = 63, next = 68};
+  ns[68] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "", b = 65};
+  ns[69] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 57, head = 66};
+  GLP_walk_stmt(ctx, out[..], 69, false, "p", env[..]);
+  // goals[7]: arm 1 (has cenv copy + "s is a(b)" + zz_live still LIVE!); goals[8]: "s == .a"; goals[9]: no new fact!
+  #assert goals[7].eff_n == 1 && goals[7].lin_n == 2 && GLP_str(out[..], gspans[goals[7].fact_off + 1]) == "s is a(b)";
+  #assert GLP_str(out[..], gspans[goals[8].fact_off + 1]) == "s == .a" && goals[9].fact_n == 1;
+
+  // LEASE (copy_env + lease var) & PARALLEL_FOR (copy_env + vs + all 3 effect lists verified!)
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 6, column = 1, offset = 50}};
+  ns[71] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 70};
+  ns[72] = AG_Node.{kind = AG_TAG_STMT_LEASE, flags = AG_F_FLAG, name = "zz_wl", type = 18, c = 71};
+  GLP_walk_stmt(ctx, out[..], 72, false, "p", env[..]);
+  #assert goals[10].eff_n == 1 && goals[10].var_n == 6 && gvars[goals[10].var_off + 5].mutability == GLP_MUT_WRITE_LEASE;
+
+  ns[73] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "zz_pf", type = 11};
+  ns[74] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 7, column = 1, offset = 60}};
+  ns[75] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 74};
+  ns[76] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, head = 73, c = 75};
+  ns[77] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 7, column = 2, offset = 61}};
+  ns[78] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 77};
+  ns[79] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, flags = AG_F_EFFECT_PRESENT | AG_F_PURE_DECL, c = 78};
+  ns[80] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "computes", next = 81};
+  ns[81] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "reads"};
+  ns[82] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 7, column = 3, offset = 62}};
+  ns[83] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 82};
+  ns[84] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, flags = AG_F_EFFECT_PRESENT, effect_head = 80, c = 83};
+  GLP_walk_stmt(ctx, out[..], 76, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 79, false, "p", env[..]);
+  GLP_walk_stmt(ctx, out[..], 84, false, "p", env[..]);
+  #assert goals[11].var_n == 6 && goals[11].eff_n == 4 && GLP_str(out[..], gspans[goals[11].eff_off]) == "computes" && GLP_str(out[..], gspans[goals[11].eff_off + 1]) == "reads" && GLP_str(out[..], gspans[goals[11].eff_off + 2]) == "writes" && GLP_str(out[..], gspans[goals[11].eff_off + 3]) == "traps";
+  #assert goals[12].eff_n == 1 && GLP_str(out[..], gspans[goals[12].eff_off]) == "computes";
+  #assert goals[13].eff_n == 2 && GLP_str(out[..], gspans[goals[13].eff_off]) == "computes" && GLP_str(out[..], gspans[goals[13].eff_off + 1]) == "reads";
+}
+
+#test "GLP proc/struct/admit_or_report/render_text single-element and generic-dispatch pin-downs" {
+  ts: [20]AG_Type;
+  for i: 0..<16 { ts[i] = GLP_BASE_TYPES[i]; }
+  ns: [120]AG_Node;
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Ticket", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Ticket"};
+  units := [1]GLP_UnitSpan.[GLP_UnitSpan.{path = "p.coax", begin = 0, end_offset = 1000, first_line = 1}];
+  gens: [1]GLP_GenRegion;
+  goals: [32]GLP_Goal;
+  gvars: [256]GLP_ScopeVar;
+  gspans: [256]GLP_Span;
+  diags: [16]AG_Diag;
+  bytes: [32768]u8;
+  rep: [16384]u8;
+
+  // 1) Render text with EXACTLY var_n == 1, fact_n == 1, lin_n == 1 (kills > 0 -> > 1 on 1241, 1257, 1265!)
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "t1", type = 16, op = 1};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "f1", type = 2};
+  ns[12] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 11};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 1, column = 1, offset = 1}};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, name = "one", type = 11, flags = AG_F_EFFECT_PRESENT | AG_F_PURE_DECL, head = 10, contract_head = 12, b = 14};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 15};
+  r1 := GLP_admit_or_report(ns[..], ts[..], "p.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true, goals_mode = true, want_report = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r1.ok && cast(string)rep[0..<r1.report_len] == "p.coax:1:1: goal[h0] in 'one': expected int\n  in_scope: t1: Ticket (@linear live)\n  facts: f1\n  effects_allowed: computes\n  unconsumed_linear: t1\n";
+
+  // 2) Proc effects: no #effects -> ["all"]; empty #effects() -> ["computes"]; 1-effect #effects(io) -> ["io"] (eff_n == 1 != 0!);
+  //    ref param op == 2 -> mut = REF, lstate = BORROWED; #ensures on ret = 2 (bool -> binds result) vs ret = 1 (void -> no result);
+  //    body move sets MOVED (NOT DEFERRED!); StructDecl sd.type == 1 (binds self: void) vs sd.type == 0 (no self) + ["computes", "reads", "traps"]!
+  //    admit_or_report: origin == 1 template suppressed by chain instance (which itself has a hole!), generic struct in head with b!=0 NOT walked as proc,
+  //    non-struct in head with head!=0 NOT walked as struct, generic struct in chain NOT walked, AssertDecl effects == ["computes"]!
+  for k: 0..<120 { ns[k] = AG_Node.{}; }
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Ticket", flags = AG_F_LINEAR_DECL};
+  // Node 1 cannot be FILE and template simultaneously, so test origin == 1 via GLP_add_origin/has_origin AND test admit_or_report with template at 20!
+  // Wait: in admit_or_report, nodes[1] IS AG_TAG_FILE! What if inst has origin == 1? If nodes[1] had kind == AG_TAG_PROC? No, nodes[1] is FILE, UNLESS a synthetic test puts AG_TAG_PROC at nodes[1] (with head = 20)!
+  // YES! nodes[1] with kind = AG_TAG_PROC, flags = AG_F_GENERIC, decreases_head = 99 (hole!), head = 30!
+  ns[99] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 99, column = 1, offset = 99}};
+
+  // Proc 30: empty #effects(), ref param op=2, consume param op=1 moved in body, ret = 2 (bool), #ensures hole 34, body hole 37
+  ns[31] = AG_Node.{kind = AG_TAG_PARAM, name = "rp", type = 16, op = 2, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_PARAM, name = "cp", type = 16, op = 1};
+  ns[33] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 34};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 1, column = 1, offset = 1}};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "cp", type = 16};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 35, next = 38};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 2, column = 1, offset = 2}};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 37};
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 36};
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, name = "p30", type = 2, flags = AG_F_EFFECT_PRESENT, head = 31, contract_head = 33, b = 39, next = 40};
+
+  // Proc 40: 1-effect #effects(io), ret = 1 (void), #ensures hole 43 (no result!)
+  ns[41] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  ns[42] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 43};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 3, column = 1, offset = 3}};
+  ns[40] = AG_Node.{kind = AG_TAG_PROC, name = "p40", type = 1, flags = AG_F_EFFECT_PRESENT, effect_head = 41, contract_head = 42, next = 44};
+
+  // Proc 44: no #effects -> ["all"]
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 4, column = 1, offset = 4}};
+  ns[44] = AG_Node.{kind = AG_TAG_PROC, name = "p44", type = 1, decreases_head = 45, next = 50};
+
+  // StructDecl 50 (sd.type = 1 != 0 -> binds self: void, effects = computes,reads,traps), StructDecl 53 (sd.type = 0 -> no self)
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 5, column = 1, offset = 5}};
+  ns[52] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 51};
+  ns[50] = AG_Node.{kind = AG_TAG_STRUCT, name = "S_t1", type = 1, contract_head = 52, next = 53};
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 6, column = 1, offset = 6}};
+  ns[55] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 54};
+  ns[53] = AG_Node.{kind = AG_TAG_STRUCT, name = "S_t0", type = 0, contract_head = 55, next = 60};
+
+  // Generic StructDecl 60 in head with decreases_head = 99 (must NOT be walked as generic proc OR concrete struct!)
+  ns[60] = AG_Node.{kind = AG_TAG_STRUCT, name = "SG_h", flags = AG_F_GENERIC, decreases_head = 99, contract_head = 55, next = 61};
+  // Constant 61 with contract_head = 98 (must NOT be walked as struct!)
+  ns[97] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 97, column = 1, offset = 97}};
+  ns[98] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 97};
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 7};
+  ns[61] = AG_Node.{kind = AG_TAG_CONSTANT, name = "C_ok", a = 62, contract_head = 98, next = 63};
+  // AssertDecl 63 -> hole 64 (effects = ["computes"])
+  ns[64] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 7, column = 1, offset = 7}};
+  ns[63] = AG_Node.{kind = AG_TAG_ASSERT_DECL, a = 64, next = 65};
+  // Generic proc 65 (origin = 1 on chain proc 70 suppresses node 1 if node 1 were generic, AND chain proc 70 has origin = 65 + its OWN hole 71!)
+  ns[65] = AG_Node.{kind = AG_TAG_PROC, name = "gtmp", type = 1, flags = AG_F_GENERIC, decreases_head = 99};
+
+  // Chain: proc 70 (origin = 65, hole 71 at line 8), proc 72 (origin = 1, suppresses node 1!), generic struct 73 (own hole 75 at line 95, skipped!), non-struct/proc 76 on chain
+  ns[71] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 8, column = 1, offset = 8}};
+  ns[70] = AG_Node.{kind = AG_TAG_PROC, name = "g_i", type = 1, origin = 65, decreases_head = 71, chain = 72};
+  ns[72] = AG_Node.{kind = AG_TAG_PROC, name = "g_i1", type = 1, origin = 1, chain = 73};
+  ns[74] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 2, loc = AG_Loc.{line = 95, column = 1, offset = 95}};
+  ns[75] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 74};
+  ns[73] = AG_Node.{kind = AG_TAG_STRUCT, name = "SG_ch", flags = AG_F_GENERIC, contract_head = 75, chain = 76};
+  ns[76] = AG_Node.{kind = AG_TAG_CONSTANT, name = "C_ch", contract_head = 75};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 30, chain = 70};
+
+  r2 := GLP_admit_or_report(ns[..], ts[..], "p.coax", units[..], gens[0..<0], GLP_Opts.{has_holes = true, goals_mode = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r2.ok && goals[0].line == 1 && goals[7].line == 8;
+  // h0 (p30 #ensures): effects=["computes"], vars = cp(live), result(bool), rp(ref/borrowed)
+  #assert goals[0].eff_n == 1 && GLP_str_cmp(cast(string)bytes[gspans[goals[0].eff_off].off ..< gspans[goals[0].eff_off].off + gspans[goals[0].eff_off].len], "computes") == 0;
+  #assert goals[0].var_n == 3 && gvars[goals[0].var_off + 1].type == 2 && gvars[goals[0].var_off + 2].mutability == GLP_MUT_REF && gvars[goals[0].var_off + 2].linear_state == GLP_LIN_BORROWED;
+  // h1 (p30 body): cp is MOVED (not DEFERRED!)
+  #assert gvars[goals[1].var_off].linear_state == GLP_LIN_MOVED;
+  // h2 (p40 void #ensures): eff = ["io"], var_n == 0 (no result!)
+  #assert goals[2].var_n == 0 && goals[2].eff_n == 1;
+  // h3 (p44 no #effects): eff = ["all"]
+  #assert goals[3].eff_n == 1 && cast(string)bytes[gspans[goals[3].eff_off].off ..< gspans[goals[3].eff_off].off + 3] == "all";
+  // h4 (S_t1 sd.type=1): var_n == 1 (self: void), eff = ["computes", "reads", "traps"]; h5 (S_t0 sd.type=0): var_n == 0
+  #assert goals[4].var_n == 1 && gvars[goals[4].var_off].type == 1 && goals[4].eff_n == 3 && goals[5].var_n == 0;
+  // h6 (#assert): eff = ["computes"]; h7 (chain proc 70): line == 8 (and lines 95, 97, 99 NOT present!)
+  #assert goals[6].eff_n == 1 && goals[7].line == 8 && goals[8].line == 0;
+
+  // Pin final 5 boundaries: (a) ut.decl == 0 when ns[0].quantity == 1; (b) e.proc == 1 vs e.proc == 0 when ns[1].op == 2 & ns[1].head -> op == 2;
+  // (c) STMT_EACH with name2="i" and s.a == 0; (d) chain proc origin == 1 counted toward 256-origin cap!
+  ctx2 := GLP_Ctx.{nodes = ns[..], types = ts[..], src_path = "p.coax", units = units[..]};
+  out2: [1]GLP_Out;
+  out2[0] = GLP_Out.{goals = goals[..], goal_vars = gvars[..], goal_spans = gspans[..], diags = diags[..], bytes = bytes[..], report = rep[..]};
+  ns[0] = AG_Node.{quantity = 1};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0, name = "Z0"};
+  ts[19] = AG_Type.{kind = AG_KIND_FLOATING, unit_type = 17, name = "QZ0"};
+  out2[0].report_len = 0;
+  GLP_type_info_json(ctx2, out2[..], 19);
+  #assert cast(string)rep[0..<out2[0].report_len] == "{\"name\":\"QZ0\",\"mutability\":\"value\",\"unit\":\"Z0\",\"dimensions\":null,\"frame\":null}";
+
+  env2: [1]GLP_Env;
+  GLP_push_var(out2[..], env2[..], "tk", 16, GLP_MUT_MUTABLE, GLP_LIN_LIVE);
+  ns[80] = AG_Node.{kind = AG_TAG_PARAM, op = 2};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, op = 2, head = 80};
+  ns[81] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tk", type = 16};
+  ns[82] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, head = 81};
+  ns[83] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0, head = 81};
+  GLP_walk_expr(ctx2, out2[..], 82, true, false, "p", env2[..]);
+  #assert env2[0].vars[0].linear_state == GLP_LIN_LIVE;
+  GLP_walk_expr(ctx2, out2[..], 83, true, false, "p", env2[..]);
+  #assert env2[0].vars[0].linear_state == GLP_LIN_MOVED;
+
+  out2[0].goal_count = 0;
+  ns[84] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11, loc = AG_Loc.{line = 1, column = 1, offset = 1}};
+  ns[85] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 84};
+  ns[86] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "i", type = 11, a = 0, c = 85};
+  GLP_walk_stmt(ctx2, out2[..], 86, false, "p", env2[..]);
+  #assert out2[0].goal_count == 1 && goals[0].fact_n == 0;
+
+  big_ns: [300]AG_Node;
+  big_ns[1] = AG_Node.{kind = AG_TAG_FILE, chain = 10};
+  for k: 0..<257 {
+    big_ns[10 + k] = AG_Node.{kind = AG_TAG_PROC, origin = 1 + k, chain = ifx k < 256 then 11 + k else 0};
+  }
+  r_orig := GLP_admit_or_report(big_ns[..], ts[..], "p.coax", units[..], gens[0..<0], GLP_Opts.{goals_mode = true}, goals[..], gvars[..], gspans[..], diags[..], bytes[..], rep[..]);
+  #assert r_orig.capacity_exceeded;
+}

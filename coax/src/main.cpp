@@ -1186,11 +1186,7 @@ static bool eff_bpf_admit(const File *file, const EmitOptions &opts) {
 }
 #endif
 } // namespace coax
-#include "lease.cpp"
-#include "linear.cpp"
-#include "contracts.cpp"
 #include "trap_elide.cpp"
-#include "ref_of.cpp"
 #include "compute.cpp"
 #include "spirv.cpp"
 #include "shader.cpp"
@@ -2897,8 +2893,100 @@ static std::string cutoff_prove_verdict_key(const File *, const ProcDecl *, cons
 #endif
 }  // namespace coax
 #include "prove.cpp"
-#include "goals.cpp"
 namespace coax {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+bool proc_has_hole(const ProcDecl *) { return false; }
+bool type_is_linear(Type) { return false; }
+bool type_has_struct_invariant(Type) { return false; }
+bool proc_checks_view_param_invariants(const ProcDecl *, int32_t) { return false; }
+bool lease_admit(const File *) { return true; }
+bool linear_admit(const File *, bool) { return true; }
+bool contract_admit(File *, const EmitOptions &) { return true; }
+bool ref_of_admit(File *, const EmitOptions &) { return true; }
+bool goals_admit_or_report(const Source *, const File *, const EmitOptions &, bool, std::string *) { return true; }
+#else
+static void emit_ag_diags(const Source *src, const zvec<coax_t_AG_Diag> &diags, int64_t n) {
+  for (int64_t i = 0; i < n; i++) {
+    const auto &d = diags[(size_t)i];
+    error_at(src, {(int32_t)d.loc.line, (int32_t)d.loc.column, (int32_t)d.loc.offset},
+             checked_text(d.code).c_str(), checked_text(d.message), checked_text(d.fix));
+  }
+}
+bool proc_has_hole(const ProcDecl *p) { const File *f = ag_active_file(); return p && p->ck_id > 0 && f && GLP_proc_has_hole(file_ag_nodes(f), p->ck_id); }
+bool type_is_linear(Type t) { const File *f = ag_active_file(); return t && f && LNP_type_is_linear(file_ag_nodes(f), file_ag_types(f), t->ck_id); }
+bool type_has_struct_invariant(Type t) { const File *f = ag_active_file(); return t && f && CTP_type_has_struct_invariant(file_ag_nodes(f), file_ag_types(f), t->ck_id); }
+bool proc_checks_view_param_invariants(const ProcDecl *p, int32_t idx) { const File *f = ag_active_file(); return p && p->ck_id > 0 && f && CTP_proc_checks_view_param_invariants(file_ag_nodes(f), file_ag_types(f), p->ck_id, idx); }
+bool lease_admit(const File *file) {
+  if (!file || !file->check_input) return true;
+  const auto nodes = file_ag_nodes(file); const auto types = file_ag_types(file);
+  std::vector<coax_t_LSP_GenRegion> gen;
+  if (file->src) for (const auto &r : file->src->generated) gen.push_back({r.start, r.end, r.directive.line});
+  size_t pc = std::max<size_t>((size_t)file->procs.count + (size_t)file->checks.count + 16, 64), sc = pc * 16, ec = 256, snc = 1024, dc = 64, bc = 16384;
+  zvec<int64_t> proc_map((size_t)nodes.count);
+  for (;; pc *= 2, sc *= 2, ec *= 2, snc *= 2, dc *= 2, bc *= 2) {
+    zvec<int64_t> pids(pc); zvec<coax_t_LSP_ProcSummary> sums(pc); zvec<coax_t_LSP_SymEntry> sym(sc);
+    zvec<coax_t_LSP_VarSlot> env(ec), snap(snc); zvec<coax_t_AG_Diag> diags(dc); zvec<uint8_t> bytes(bc);
+    const auto r = LSP_admit(nodes, types, {gen.data(), (int64_t)gen.size()}, {pids.data(), (int64_t)pc}, {proc_map.data(), nodes.count},
+                             {sums.data(), (int64_t)pc}, {sym.data(), (int64_t)sc}, {env.data(), (int64_t)ec}, {snap.data(), (int64_t)snc},
+                             {diags.data(), (int64_t)dc}, {bytes.data(), (int64_t)bc});
+    if (!r.capacity_exceeded) { emit_ag_diags(file->src, diags, r.diag_count); return r.ok; }
+  }
+}
+bool linear_admit(const File *file, bool goals_mode) {
+  if (!file || !file->check_input) return true;
+  for (size_t dc = 64, bc = 16384;; dc *= 2, bc *= 2) {
+    zvec<coax_t_AG_Diag> diags(dc); zvec<uint8_t> bytes(bc);
+    const auto r = LNP_admit(file_ag_nodes(file), file_ag_types(file), file->has_linear, goals_mode, {diags.data(), (int64_t)dc}, {bytes.data(), (int64_t)bc});
+    if (!r.capacity_exceeded) { emit_ag_diags(file->src, diags, r.diag_count); return r.ok; }
+  }
+}
+bool contract_admit(File *file, const EmitOptions &opts) {
+  if (!file || !file->check_input || !file->has_contracts) return true;
+  const coax_t_CTP_Opts copts{opts.metal, opts.cuda, opts.metal_compute, opts.quantity_device, opts.wrapping};
+  for (size_t dc = 64, bc = 16384, wc = 256;; dc *= 2, bc *= 2, wc *= 2) {
+    zvec<coax_t_AG_Diag> diags(dc); zvec<uint8_t> bytes(bc); zvec<coax_t_CTP_OldWrite> ow(wc);
+    const auto r = CTP_admit(file_ag_nodes_mut(file), file_ag_types(file), file->has_contracts, copts, {diags.data(), (int64_t)dc}, {bytes.data(), (int64_t)bc}, {ow.data(), (int64_t)wc});
+    if (!r.capacity_exceeded) {
+      for (int64_t i = 0; i < r.old_write_count; i++)
+        if (void *o = file_ag_object(file, ow[(size_t)i].node_id)) {
+          if (ow[(size_t)i].is_proc_count) ((ProcDecl *)o)->old_count = (int32_t)ow[(size_t)i].value;
+          else ((Expr *)o)->old_index = (int32_t)ow[(size_t)i].value;
+        }
+      emit_ag_diags(file->src, diags, r.diag_count);
+      return r.ok;
+    }
+  }
+}
+bool ref_of_admit(File *file, const EmitOptions &opts) {
+  if (!file || !file->check_input || !file->has_ref_of) return true;
+  for (size_t dc = 64, bc = 16384;; dc *= 2, bc *= 2) {
+    zvec<coax_t_AG_Diag> diags(dc); zvec<uint8_t> bytes(bc);
+    const auto r = ROP_admit(file_ag_nodes(file), file_ag_types(file), file->has_ref_of, opts.cuda || opts.metal_compute, opts.optimization, {diags.data(), (int64_t)dc}, {bytes.data(), (int64_t)bc});
+    if (!r.capacity_exceeded) { emit_ag_diags(file->src, diags, r.diag_count); return r.ok; }
+  }
+}
+bool goals_admit_or_report(const Source *src, const File *file, const EmitOptions &opts, bool json_mode, std::string *out_report) {
+  if (!file || !file->check_input || (!file->has_holes && !opts.goals)) return true;
+  std::vector<coax_t_GLP_UnitSpan> units; std::vector<coax_t_GLP_GenRegion> gen;
+  if (src) {
+    for (const auto &u : src->units) units.push_back({{u->path.data(), (int64_t)u->path.size()}, u->begin, u->end, u->first_line});
+    for (const auto &g : src->generated) gen.push_back({g.start, g.end, {g.directive.line, g.directive.col, g.directive.offset}});
+  }
+  const coax_string spath = src ? coax_string{src->path.data(), (int64_t)src->path.size()} : coax_string{nullptr, 0};
+  const coax_t_GLP_Opts gopts{file->has_holes, opts.goals, json_mode, out_report != nullptr};
+  for (size_t gc = 64, vc = 512, sc = 1024, dc = 64, bc = 32768, rc = 16384;; gc *= 2, vc *= 2, sc *= 2, dc *= 2, bc *= 2, rc *= 2) {
+    zvec<coax_t_GLP_Goal> gb(gc); zvec<coax_t_GLP_ScopeVar> gv(vc); zvec<coax_t_GLP_Span> gs(sc);
+    zvec<coax_t_AG_Diag> diags(dc); zvec<uint8_t> bytes(bc), rep(out_report ? rc : 1);
+    const auto r = GLP_admit_or_report(file_ag_nodes(file), file_ag_types(file), spath, {units.data(), (int64_t)units.size()}, {gen.data(), (int64_t)gen.size()}, gopts,
+                                       {gb.data(), (int64_t)gc}, {gv.data(), (int64_t)vc}, {gs.data(), (int64_t)sc}, {diags.data(), (int64_t)dc}, {bytes.data(), (int64_t)bc}, {rep.data(), (int64_t)rep.size()});
+    if (!r.capacity_exceeded) {
+      emit_ag_diags(src, diags, r.diag_count);
+      if (out_report && r.ok) out_report->assign((const char *)rep.data(), (size_t)r.report_len);
+      return r.ok;
+    }
+  }
+}
+#endif
 
 uint64_t g_shrink_steps = 256;
 bool g_no_shrink = false;

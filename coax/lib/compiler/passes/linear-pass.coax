@@ -1,0 +1,2839 @@
+// #authority @linear move-only ownership, partial field move, and flow-join pass (R25, #34).
+// Replaces coax/src/linear.cpp (and shared proc_has_hole) over indexed AG_Node / AG_Type graphs.
+#load "../ast-graph.coax";
+#authority;
+
+LNP_STATE_LIVE     :: cast(u8)0;
+LNP_STATE_MOVED    :: cast(u8)1;
+LNP_STATE_DEFERRED :: cast(u8)2;
+
+LNP_TOK_ANDAND :: cast(u32)50;
+LNP_TOK_OROR   :: cast(u32)51;
+LNP_TOK_BANG   :: cast(u32)52;
+
+LNP_BYTE_IS_OK  :: cast(u32)20;
+LNP_BYTE_IS_ERR :: cast(u32)21;
+
+LNP_MIN_NODES :: 2;
+LNP_MIN_TYPES :: 16;
+LNP_DIGITS    :: "0123456789";
+
+LNP_Result :: struct {
+  ok: bool;
+  diag_count: int;
+  byte_count: int;
+  capacity_exceeded: bool;
+}
+
+LNP_Out :: struct {
+  diags: [] AG_Diag;
+  bytes: [] u8;
+  diag_count: int;
+  byte_count: int;
+  suppress_926: bool;
+  overflow: bool;
+}
+
+LNP_BindingMeta :: struct {
+  name: string;
+  type: int;
+  decl_line: int;
+  scope_depth: int;
+  is_linear: bool;
+  is_ref_param: bool;
+  is_consume_param: bool;
+  is_linear_struct: bool;
+  all_linear_fields: u64;
+}
+
+LNP_Slot :: struct {
+  state: u8;
+  defer_scope: int;
+  witness_line: int;
+  moved_fields: u64;
+}
+
+LNP_Flow :: struct {
+  unreachable: bool;
+  slots: [64]LNP_Slot;
+}
+
+LNP_Proc :: struct {
+  bindings: [] LNP_BindingMeta;
+  bind_n: int;
+  current_scope: int;
+  loop_scope: int;
+  continue_scope: int;
+  tx_scope: int;
+  pending_call_moves: int;
+  in_defer: bool;
+}
+
+LNP_join :: (out: [] LNP_Out, parts: [] const string) -> string #effects(reads, writes, traps) {
+  start := out[0].byte_count;
+  need := 0;
+  for p: parts { need += p.count; }
+  if need > out[0].bytes.count - start {
+    out[0].overflow = true;
+    return "";
+  }
+  at := start;
+  for p: parts {
+    for i: 0..<p.count {
+      out[0].bytes[at + i] = p[i];
+    }
+    at += p.count;
+  }
+  out[0].byte_count = at;
+  return cast(string)out[0].bytes[start..<at];
+}
+
+LNP_uint_str :: (out: [] LNP_Out, v: int) -> string #effects(reads, writes, traps) {
+  if v <= 0 {
+    z := [1]string.["0"];
+    return LNP_join(out, z[..]);
+  }
+  tmp: [24]u8;
+  n := 0;
+  x := v;
+  while x > 0 {
+    tmp[n] = LNP_DIGITS[x % 10];
+    n += 1;
+    x = x / 10;
+  }
+  rev: [24]u8;
+  for i: 0..<n { rev[i] = tmp[n - 1 - i]; }
+  p := [1]string.[cast(string)rev[0..<n]];
+  return LNP_join(out, p[..]);
+}
+
+LNP_fail :: (out: [] LNP_Out, loc: AG_Loc, code: string, msg: string, fix: string) #effects(reads, writes, traps) {
+  if out[0].suppress_926 && code == "E0926" { return; }
+  for i: 0..<out[0].diag_count {
+    if out[0].diags[i].loc.offset == loc.offset && out[0].diags[i].code == code { return; }
+  }
+  if out[0].diag_count >= out[0].diags.count {
+    out[0].overflow = true;
+    return;
+  }
+  idx := out[0].diag_count;
+  out[0].diags[idx] = AG_Diag.{loc = loc, code = code, message = msg, fix = fix};
+  out[0].diag_count = idx + 1;
+}
+
+LNP_add_int :: (list: [] int, count: [] int, id: int) -> int #effects(reads, writes, traps) {
+  for i: 0..<count[0] {
+    if list[i] == id { return 0; }
+  }
+  if count[0] >= list.count { return -1; }
+  list[count[0]] = id;
+  count[0] += 1;
+  return 1;
+}
+
+LNP_push_id :: (stack: [] int, sp: [] int, id: int) #effects(reads, writes, traps) {
+  if id == 0 || sp[0] < 0 { return; }
+  if sp[0] >= stack.count {
+    sp[0] = -1;
+    return;
+  }
+  stack[sp[0]] = id;
+  sp[0] += 1;
+}
+
+LNP_push_list :: (nodes: [] const AG_Node, stack: [] int, sp: [] int, head: int) #effects(reads, writes, traps) {
+  cur := head;
+  while cur != 0 {
+    LNP_push_id(stack, sp, cur);
+    cur = nodes[cur].next;
+  }
+}
+
+LNP_node_has_hole :: (nodes: [] const AG_Node, stack: [] int, root_id: int) -> bool #effects(reads, writes, traps) {
+  sp: [1]int;
+  LNP_push_id(stack, sp[..], root_id);
+  while sp[0] > 0 {
+    sp[0] -= 1;
+    n := nodes[stack[sp[0]]];
+    if n.kind == AG_TAG_EXPR_HOLE || n.kind == AG_TAG_TYPE_HOLE { return true; }
+    LNP_push_id(stack, sp[..], n.a);
+    LNP_push_id(stack, sp[..], n.b);
+    LNP_push_id(stack, sp[..], n.c);
+    LNP_push_id(stack, sp[..], n.d);
+    LNP_push_list(nodes, stack, sp[..], n.head);
+    LNP_push_list(nodes, stack, sp[..], n.contract_head);
+    LNP_push_list(nodes, stack, sp[..], n.decreases_head);
+  }
+  return sp[0] < 0;
+}
+
+LNP_proc_has_hole :: (nodes: [] const AG_Node, proc_id: int) -> bool #export_c #effects(reads, writes, traps) {
+  if proc_id < 1 || proc_id >= nodes.count { return false; }
+  stack: [512]int;
+  return LNP_node_has_hole(nodes, stack[..], proc_id);
+}
+
+LNP_type_is_linear_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur < 1 { return false; }
+  st := LNP_add_int(seen, sn, cur);
+  if st <= 0 { return st < 0; }
+  t := types[cur];
+  if t.kind == AG_KIND_ARRAY {
+    return t.length >= 1 && LNP_type_is_linear_rec(nodes, types, t.elem, seen, sn);
+  }
+  if t.kind == AG_KIND_OPTIONAL {
+    return LNP_type_is_linear_rec(nodes, types, t.elem, seen, sn);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return LNP_type_is_linear_rec(nodes, types, t.elem, seen, sn) || LNP_type_is_linear_rec(nodes, types, t.sum_error, seen, sn);
+  }
+  if t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_UNION {
+    if t.decl < 1 { return false; }
+    if t.kind == AG_KIND_STRUCT && AG_has_flag(nodes[t.decl].flags, AG_F_LINEAR_DECL) { return true; }
+    m := nodes[t.decl].head;
+    while m != 0 {
+      if LNP_type_is_linear_rec(nodes, types, nodes[m].type, seen, sn) { return true; }
+      m = nodes[m].next;
+    }
+  }
+  return false;
+}
+
+LNP_type_is_linear :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #export_c #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return LNP_type_is_linear_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+LNP_struct_linear_field_mask :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> u64 #effects(reads, writes, traps) {
+  if types[tid].kind != AG_KIND_STRUCT || types[tid].decl < 1 { return 0; }
+  bits_ref: [64]u8;
+  mask: u64 = 0;
+  f := nodes[types[tid].decl].head;
+  i := 0;
+  while f != 0 && i < bits_ref.count {
+    if LNP_type_is_linear(nodes, types, nodes[f].type) {
+      mask |= cast(u64)1 << cast(u64)i;
+    }
+    f = nodes[f].next;
+    i += 1;
+  }
+  return mask;
+}
+
+LNP_type_has_view_of_linear :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur < 1 { return false; }
+  t := types[cur];
+  if t.kind == AG_KIND_VIEW { return LNP_type_is_linear(nodes, types, t.elem); }
+  st := LNP_add_int(seen, sn, cur);
+  if st <= 0 { return st < 0; }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL {
+    return LNP_type_has_view_of_linear(nodes, types, t.elem, seen, sn);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return LNP_type_has_view_of_linear(nodes, types, t.elem, seen, sn) || LNP_type_has_view_of_linear(nodes, types, t.sum_error, seen, sn);
+  }
+  if t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_UNION {
+    if t.decl < 1 { return false; }
+    m := nodes[t.decl].head;
+    while m != 0 {
+      if LNP_type_has_view_of_linear(nodes, types, nodes[m].type, seen, sn) { return true; }
+      m = nodes[m].next;
+    }
+  }
+  return false;
+}
+
+LNP_type_contains_linear_view :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return LNP_type_has_view_of_linear(nodes, types, tid, seen[..], sn[..]);
+}
+
+LNP_expr_is_const_false :: (nodes: [] const AG_Node, eid: int) -> bool #effects(reads, traps) {
+  if eid == 0 { return false; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_BOOL { return e.value == 0; }
+  if e.kind == AG_TAG_EXPR_UNARY && e.op == LNP_TOK_BANG && !AG_has_flag(e.flags, AG_F_FLAG) && e.a != 0 && nodes[e.a].kind == AG_TAG_EXPR_BOOL {
+    return nodes[e.a].value != 0;
+  }
+  return false;
+}
+
+LNP_check_struct_decl :: (nodes: [] const AG_Node, types: [] const AG_Type, did: int, out: [] LNP_Out) #effects(reads, writes, traps) {
+  d := nodes[did];
+  if AG_has_flag(d.flags, AG_F_LINEAR_DECL) {
+    at := ifx d.linear_loc.line != 0 then d.linear_loc else d.loc;
+    if AG_has_flag(d.flags, AG_F_FLAG) {
+      ps := [3]string.["@linear struct '", d.name, "' cannot be marked #persisted"];
+      LNP_fail(out, at, "E0927", LNP_join(out, ps[..]), "persisted records are value-serialized; keep @linear for transient runtime tickets and handles");
+    }
+    if d.quantity == 3 || d.quantity == 4 {
+      ps := [3]string.["@linear struct '", d.name, "' cannot be marked @id"];
+      LNP_fail(out, at, "E0927", LNP_join(out, ps[..]), "@id types are copyable and equatable; use @linear on move-only resource tickets instead");
+    }
+  }
+  if !AG_has_flag(d.flags, AG_F_GENERIC) {
+    f := d.head;
+    while f != 0 {
+      fn := nodes[f];
+      if LNP_type_contains_linear_view(nodes, types, fn.type) {
+        ps := [3]string.["field '", fn.name, "' cannot hold a slice view over move-only @linear elements"];
+        LNP_fail(out, fn.loc, "E0927", LNP_join(out, ps[..]), "store copyable state in slices and pass @linear tickets explicitly by value, 'consume', or 'ref'");
+      }
+      if fn.b != 0 && LNP_type_is_linear(nodes, types, fn.type) {
+        ps := [5]string.["field '", fn.name, "' of move-only @linear type '", types[fn.type].name, "' cannot have a default initializer"];
+        LNP_fail(out, fn.loc, "E0927", LNP_join(out, ps[..]), "construct @linear fields explicitly at each struct literal site");
+      }
+      f = fn.next;
+    }
+  }
+}
+
+LNP_decl_is_linear_struct :: (nodes: [] const AG_Node, id: int) -> bool #effects(reads, traps) {
+  return nodes[id].kind == AG_TAG_STRUCT && AG_has_flag(nodes[id].flags, AG_F_LINEAR_DECL);
+}
+
+LNP_check_declarations :: (nodes: [] const AG_Node, types: [] const AG_Type, out: [] LNP_Out) #effects(reads, writes, traps) {
+  cur := nodes[1].head;
+  while cur != 0 {
+    if nodes[cur].kind == AG_TAG_STRUCT {
+      LNP_check_struct_decl(nodes, types, cur, out);
+    }
+    cur = nodes[cur].next;
+  }
+  inst := nodes[1].chain;
+  while inst != 0 {
+    if nodes[inst].kind == AG_TAG_STRUCT {
+      LNP_check_struct_decl(nodes, types, inst, out);
+    }
+    inst = nodes[inst].chain;
+  }
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_UNION {
+      v := n.head;
+      while v != 0 {
+        vn := nodes[v];
+        if LNP_type_contains_linear_view(nodes, types, vn.type) {
+          ps := [3]string.["variant '", vn.name, "' cannot hold a slice view over move-only @linear elements"];
+          LNP_fail(out, vn.loc, "E0927", LNP_join(out, ps[..]), "");
+        }
+        v = vn.next;
+      }
+    } else if n.kind == AG_TAG_CONSTANT {
+      if LNP_type_is_linear(nodes, types, n.type) || LNP_type_contains_linear_view(nodes, types, n.type) {
+        ps := [5]string.["global constant '", n.name, "' cannot have move-only @linear type '", types[n.type].name, "'"];
+        LNP_fail(out, n.loc, "E0927", LNP_join(out, ps[..]), "reading a global constant implicitly copies its value; pass @linear tickets explicitly");
+      }
+    }
+    cur = n.next;
+  }
+}
+
+LNP_field_bit :: (idx: int) -> u64 #effects(traps) {
+  bits_ref: [64]u8;
+  if idx < 0 || idx >= bits_ref.count { return 0; }
+  return cast(u64)1 << cast(u64)idx;
+}
+
+LNP_lookup :: (pa: [] LNP_Proc, name: string) -> int #effects(reads, traps) {
+  i := pa[0].bind_n - 1;
+  while i >= 0 {
+    if pa[0].bindings[i].name == name { return i; }
+    i -= 1;
+  }
+  return -1;
+}
+
+LNP_ident_binding :: (pa: [] LNP_Proc, nodes: [] const AG_Node, eid: int) -> int #effects(reads, traps) {
+  if nodes[eid].kind != AG_TAG_EXPR_IDENT || nodes[eid].constant != 0 { return -1; }
+  return LNP_lookup(pa, nodes[eid].name);
+}
+
+LNP_in_outer_tx :: (pa: [] LNP_Proc, m: LNP_BindingMeta) -> bool #effects(reads, traps) {
+  return m.scope_depth <= pa[0].tx_scope && !pa[0].in_defer;
+}
+
+LNP_is_ref_param_node :: (nodes: [] const AG_Node, prm: int) -> bool #effects(reads, traps) {
+  return nodes[prm].op == 2;
+}
+
+LNP_next_param :: (nodes: [] const AG_Node, prm: int) -> int #effects(reads, traps) {
+  return nodes[prm].next;
+}
+
+LNP_enter_scope :: (pa: [] LNP_Proc) -> int #effects(reads, writes, traps) {
+  pa[0].current_scope += 1;
+  return pa[0].bind_n;
+}
+
+LNP_declare :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, name: string, tid: int, loc: AG_Loc, st: [] LNP_Flow, mode: u32, out: [] LNP_Out) -> int #effects(reads, writes, traps) {
+  id := pa[0].bind_n;
+  if id >= pa[0].bindings.count {
+    out[0].overflow = true;
+    return -1;
+  }
+  pt := types[tid];
+  lin_struct := pt.kind == AG_KIND_STRUCT && pt.decl >= 1 && AG_has_flag(nodes[pt.decl].flags, AG_F_LINEAR_DECL);
+  pa[0].bindings[id] = LNP_BindingMeta.{
+    name = name,
+    type = tid,
+    decl_line = loc.line,
+    scope_depth = pa[0].current_scope,
+    is_linear = LNP_type_is_linear(nodes, types, tid),
+    is_ref_param = mode == 2,
+    is_consume_param = mode == 1,
+    is_linear_struct = lin_struct,
+    all_linear_fields = LNP_struct_linear_field_mask(nodes, types, tid)
+  };
+  pa[0].bind_n = id + 1;
+  st[0].slots[id] = LNP_Slot.{witness_line = loc.line};
+  return id;
+}
+
+LNP_declare_local :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, name: string, tid: int, loc: AG_Loc, st: [] LNP_Flow, out: [] LNP_Out) -> int #effects(reads, writes, traps) {
+  return LNP_declare(pa, nodes, types, name, tid, loc, st, 0, out);
+}
+
+LNP_is_discharged :: (m: LNP_BindingMeta, bs: LNP_Slot, proc_exit: bool) -> bool #pure {
+  if !m.is_linear || m.is_ref_param || bs.state != LNP_STATE_LIVE { return true; }
+  all_fields_moved := m.all_linear_fields != 0 && (bs.moved_fields & m.all_linear_fields) == m.all_linear_fields;
+  if !m.is_linear_struct && all_fields_moved { return true; }
+  if proc_exit && m.is_consume_param {
+    return m.all_linear_fields == 0 || all_fields_moved;
+  }
+  return false;
+}
+
+LNP_check_unwound_scopes :: (pa: [] LNP_Proc, st: [] const LNP_Flow, min_keep_scope: int, exit_loc: AG_Loc, exit_kind: string, proc_exit: bool, out: [] LNP_Out) #effects(reads, writes, traps) {
+  if st[0].unreachable { return; }
+  for i: 0..<pa[0].bind_n {
+    m := pa[0].bindings[i];
+    if LNP_lookup(pa, m.name) == i && m.scope_depth > min_keep_scope && !LNP_is_discharged(m, st[0].slots[i], proc_exit) {
+      ln := LNP_uint_str(out, m.decl_line);
+      ps := [6]string.["move-only @linear binding '", m.name, "' (declared at line ", ln, ") goes out of scope unconsumed on ", exit_kind];
+      fx := [3]string.["pass '", m.name, "' to a consumer, return it, or register cleanup with 'defer'"];
+      LNP_fail(out, exit_loc, "E0926", LNP_join(out, ps[..]), LNP_join(out, fx[..]));
+    }
+  }
+}
+
+LNP_pop_scope :: (pa: [] LNP_Proc, st: [] LNP_Flow, end_loc: AG_Loc, mark: int, out: [] LNP_Out) #effects(reads, writes, traps) {
+  leaving_scope := pa[0].current_scope;
+  if !st[0].unreachable {
+    for id: mark..<pa[0].bind_n {
+      m := pa[0].bindings[id];
+      if !LNP_is_discharged(m, st[0].slots[id], leaving_scope == 1) {
+        ln := LNP_uint_str(out, m.decl_line);
+        ps := [5]string.["move-only @linear binding '", m.name, "' (declared at line ", ln, ") goes out of scope unconsumed at block exit"];
+        fx := [3]string.["pass '", m.name, "' to a consumer, return it, or register cleanup with 'defer'"];
+        LNP_fail(out, end_loc, "E0926", LNP_join(out, ps[..]), LNP_join(out, fx[..]));
+      }
+    }
+    for i: 0..<mark {
+      if st[0].slots[i].state == LNP_STATE_DEFERRED && st[0].slots[i].defer_scope == leaving_scope {
+        st[0].slots[i].state = LNP_STATE_MOVED;
+      }
+    }
+  }
+  pa[0].bind_n = mark;
+  pa[0].current_scope = leaving_scope - 1;
+}
+
+LNP_join_flows :: (pa: [] LNP_Proc, a: LNP_Flow, b: LNP_Flow, join_loc: AG_Loc, construct_name: string, out: [] LNP_Out) -> LNP_Flow #effects(reads, writes, traps) {
+  if a.unreachable { return b; }
+  if b.unreachable { return a; }
+  res := a;
+  for i: 0..<pa[0].bind_n {
+    m := pa[0].bindings[i];
+    if !m.is_linear || m.is_ref_param || m.scope_depth > pa[0].current_scope { continue; }
+    sa := a.slots[i];
+    sb := b.slots[i];
+    cons_a := sa.state != LNP_STATE_LIVE;
+    cons_b := sb.state != LNP_STATE_LIVE;
+    if cons_a != cons_b || sa.moved_fields != sb.moved_fields {
+      ln := LNP_uint_str(out, m.decl_line);
+      ps := [7]string.["branches of ", construct_name, " disagree on whether @linear binding '", m.name, "' (declared at line ", ln, ") is consumed"];
+      fx := [3]string.["consume or move '", m.name, "' on every continuing branch, or consume it after the branch"];
+      LNP_fail(out, join_loc, "E0926", LNP_join(out, ps[..]), LNP_join(out, fx[..]));
+      res.slots[i].state = LNP_STATE_MOVED;
+      res.slots[i].witness_line = ifx cons_a then sa.witness_line else sb.witness_line;
+      res.slots[i].moved_fields = sa.moved_fields | sb.moved_fields;
+    } else if sa.state == LNP_STATE_MOVED || sb.state == LNP_STATE_MOVED {
+      res.slots[i].state = LNP_STATE_MOVED;
+      res.slots[i].witness_line = ifx sa.witness_line != 0 then sa.witness_line else sb.witness_line;
+    }
+  }
+  return res;
+}
+
+LNP_check_place_not_ref_mutated :: (pa: [] LNP_Proc, nodes: [] const AG_Node, target_id: int, out: [] LNP_Out) #effects(reads, writes, traps) {
+  cur := target_id;
+  while cur != 0 {
+    k := nodes[cur].kind;
+    if k == AG_TAG_EXPR_FIELD || k == AG_TAG_EXPR_INDEX || k == AG_TAG_EXPR_SLICE {
+      cur = nodes[cur].a;
+    } else {
+      break;
+    }
+  }
+  id := LNP_ident_binding(pa, nodes, cur);
+  if id >= 0 && pa[0].bindings[id].is_ref_param {
+    ps := [3]string.["cannot mutate borrowed 'ref' parameter '", pa[0].bindings[id].name, "'"];
+    LNP_fail(out, nodes[target_id].loc, "E0925", LNP_join(out, ps[..]), "'ref' parameters provide read-only non-consuming access");
+  }
+}
+
+LNP_eval_call_args :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, eid: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  e := nodes[eid];
+  moved_here := 0;
+  arg := e.head;
+  prm := nodes[e.proc].head;
+  while arg != 0 {
+    if LNP_is_ref_param_node(nodes, prm) {
+      LNP_eval_borrow_read(pa, nodes, types, arg, st, out);
+    } else if LNP_type_is_linear(nodes, types, nodes[arg].type) {
+      LNP_eval_value(pa, nodes, types, arg, st, out);
+      moved_here += 1;
+      pa[0].pending_call_moves += 1;
+    } else {
+      LNP_eval_non_linear(pa, nodes, types, arg, st, out);
+    }
+    arg = nodes[arg].next;
+    prm = LNP_next_param(nodes, prm);
+  }
+  pa[0].pending_call_moves -= moved_here;
+}
+
+LNP_eval_try :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, eid: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  e := nodes[eid];
+  LNP_eval_value(pa, nodes, types, e.a, st, out);
+  if pa[0].pending_call_moves > 0 {
+    LNP_fail(out, e.loc, "E0926", "early-return 'try' inside call arguments may leak an already-moved @linear argument", "bind the fallible 'try' expression to a local before moving @linear arguments into the call");
+  }
+  LNP_check_unwound_scopes(pa, st, 0, e.loc, "'try' early-return", true, out);
+}
+
+LNP_eval_or_else :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, eid: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  e := nodes[eid];
+  lt := nodes[e.a].type;
+  if types[lt].kind == AG_KIND_RESULT && LNP_type_is_linear(nodes, types, types[lt].sum_error) {
+    ps := [3]string.["'or_else' would discard @linear error payload of type '", types[types[lt].sum_error].name, "'"];
+    LNP_fail(out, e.loc, "E0926", LNP_join(out, ps[..]), "unpack the Result with 'switch' so both ok and err payloads are handled");
+  }
+  LNP_eval_value(pa, nodes, types, e.a, st, out);
+  fb: [1]LNP_Flow;
+  fb[0] = st[0];
+  LNP_eval_value(pa, nodes, types, e.b, fb[..], out);
+  st[0] = LNP_join_flows(pa, st[0], fb[0], e.loc, "'or_else'", out);
+}
+
+LNP_eval_ifx :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, eid: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  e := nodes[eid];
+  LNP_eval_non_linear(pa, nodes, types, e.a, st, out);
+  tb: [1]LNP_Flow;
+  eb: [1]LNP_Flow;
+  tb[0] = st[0];
+  eb[0] = st[0];
+  LNP_eval_value(pa, nodes, types, e.b, tb[..], out);
+  LNP_eval_value(pa, nodes, types, e.c, eb[..], out);
+  st[0] = LNP_join_flows(pa, tb[0], eb[0], e.loc, "'ifx'", out);
+}
+
+LNP_eval_borrow_read :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, eid: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  if eid == 0 || st[0].unreachable { return; }
+  e := nodes[eid];
+  if !LNP_type_is_linear(nodes, types, e.type) {
+    LNP_eval_non_linear(pa, nodes, types, eid, st, out);
+    return;
+  }
+  id := LNP_ident_binding(pa, nodes, eid);
+  if id >= 0 {
+    m := pa[0].bindings[id];
+    bs := st[0].slots[id];
+    if bs.state == LNP_STATE_MOVED {
+      ln := LNP_uint_str(out, bs.witness_line);
+      ps := [5]string.["use of moved @linear value '", m.name, "' (moved at line ", ln, ")"];
+      fx := [3]string.["inspect '", m.name, "' before moving it, or pass it by 'ref' instead of value"];
+      LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), LNP_join(out, fx[..]));
+    } else if bs.moved_fields != 0 {
+      ps := [3]string.["cannot borrow '", m.name, "' after moving out a @linear field"];
+      LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), "");
+    }
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_FIELD {
+    fid := LNP_ident_binding(pa, nodes, e.a);
+    if fid >= 0 {
+      m := pa[0].bindings[fid];
+      bs := st[0].slots[fid];
+      if bs.state == LNP_STATE_MOVED || (bs.moved_fields & LNP_field_bit(e.field_index)) != 0 {
+        ps := [5]string.["use of moved @linear field '", m.name, ".", e.name, "'"];
+        LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), "");
+      }
+      return;
+    }
+    LNP_eval_borrow_read(pa, nodes, types, e.a, st, out);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_INDEX {
+    LNP_eval_borrow_read(pa, nodes, types, e.a, st, out);
+    LNP_eval_non_linear(pa, nodes, types, e.b, st, out);
+    return;
+  }
+  LNP_eval_value(pa, nodes, types, eid, st, out);
+  ps := [3]string.["temporary @linear value of type '", types[e.type].name, "' is only borrowed and then dropped without being consumed"];
+  LNP_fail(out, e.loc, "E0926", LNP_join(out, ps[..]), "bind the @linear value to a local variable first and consume it");
+}
+
+LNP_eval_non_linear :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, eid: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  if eid == 0 || st[0].unreachable { return; }
+  e := nodes[eid];
+  if LNP_type_contains_linear_view(nodes, types, e.type) {
+    ps := [3]string.["slice view '", types[e.type].name, "' cannot hold move-only @linear elements"];
+    LNP_fail(out, e.loc, "E0927", LNP_join(out, ps[..]), "slices copy elements freely; store copyable state in slices and pass @linear tickets explicitly");
+  }
+  if e.kind == AG_TAG_EXPR_FIELD {
+    LNP_eval_borrow_read(pa, nodes, types, e.a, st, out);
+  } else if e.kind == AG_TAG_EXPR_INDEX {
+    LNP_eval_borrow_read(pa, nodes, types, e.a, st, out);
+    LNP_eval_non_linear(pa, nodes, types, e.b, st, out);
+  } else if e.kind == AG_TAG_EXPR_SLICE {
+    if LNP_type_is_linear(nodes, types, nodes[e.a].type) {
+      LNP_fail(out, e.loc, "E0927", "cannot take a slice view over move-only @linear storage", "slices allow implicit element copies; keep @linear values in owned bindings");
+    } else {
+      LNP_eval_non_linear(pa, nodes, types, e.a, st, out);
+    }
+    LNP_eval_non_linear(pa, nodes, types, e.b, st, out);
+    LNP_eval_non_linear(pa, nodes, types, e.c, st, out);
+  } else if e.kind == AG_TAG_EXPR_CALL {
+    if e.byte_intrinsic == LNP_BYTE_IS_OK || e.byte_intrinsic == LNP_BYTE_IS_ERR {
+      if e.head != 0 && nodes[e.head].next == 0 {
+        LNP_eval_borrow_read(pa, nodes, types, e.head, st, out);
+      }
+      return;
+    }
+    LNP_eval_call_args(pa, nodes, types, eid, st, out);
+  } else if e.kind == AG_TAG_EXPR_TRY {
+    LNP_eval_try(pa, nodes, types, eid, st, out);
+  } else if e.kind == AG_TAG_EXPR_OR_ELSE {
+    LNP_eval_or_else(pa, nodes, types, eid, st, out);
+  } else if e.kind == AG_TAG_EXPR_IFX {
+    LNP_eval_ifx(pa, nodes, types, eid, st, out);
+  } else if e.kind == AG_TAG_EXPR_BINARY && (e.op == LNP_TOK_ANDAND || e.op == LNP_TOK_OROR) {
+    LNP_eval_non_linear(pa, nodes, types, e.a, st, out);
+    rb: [1]LNP_Flow;
+    rb[0] = st[0];
+    LNP_eval_non_linear(pa, nodes, types, e.b, rb[..], out);
+    st[0] = LNP_join_flows(pa, st[0], rb[0], e.loc, ifx e.op == LNP_TOK_ANDAND then "'&&'" else "'||'", out);
+  } else {
+    LNP_eval_non_linear(pa, nodes, types, e.a, st, out);
+    LNP_eval_non_linear(pa, nodes, types, e.b, st, out);
+    if e.kind == AG_TAG_EXPR_ARRAY {
+      a := e.head;
+      while a != 0 { LNP_eval_non_linear(pa, nodes, types, a, st, out); a = nodes[a].next; }
+    } else if e.kind == AG_TAG_EXPR_STRUCT {
+      fi := e.head;
+      while fi != 0 { LNP_eval_non_linear(pa, nodes, types, nodes[fi].a, st, out); fi = nodes[fi].next; }
+    }
+  }
+}
+
+LNP_eval_value :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, eid: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  if eid == 0 || st[0].unreachable { return; }
+  e := nodes[eid];
+  if !LNP_type_is_linear(nodes, types, e.type) {
+    LNP_eval_non_linear(pa, nodes, types, eid, st, out);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_IDENT {
+    if e.constant != 0 {
+      ps := [3]string.["cannot copy global @linear constant '", e.name, "'"];
+      LNP_fail(out, e.loc, "E0927", LNP_join(out, ps[..]), "");
+      return;
+    }
+    id := LNP_lookup(pa, e.name);
+    if id < 0 { return; }
+    m := pa[0].bindings[id];
+    bs := st[0].slots[id];
+    if m.is_ref_param {
+      ps := [3]string.["cannot move or copy borrowed 'ref' @linear parameter '", m.name, "'"];
+      fx := [3]string.["pass '", m.name, "' only to 'ref' parameters or inspect its non-linear fields"];
+      LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), LNP_join(out, fx[..]));
+      return;
+    }
+    if LNP_in_outer_tx(pa, m) {
+      ps := [3]string.["cannot move or capture outer @linear binding '", m.name, "' inside #transaction"];
+      LNP_fail(out, e.loc, "E0927", LNP_join(out, ps[..]), "#transaction rolls back by value snapshot; keep @linear ownership transitions outside #transaction");
+      return;
+    }
+    if bs.state == LNP_STATE_MOVED {
+      ln := LNP_uint_str(out, bs.witness_line);
+      ps := [5]string.["use of moved @linear value '", m.name, "' (previously moved at line ", ln, ")"];
+      LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), "each @linear value may be moved or consumed at most once");
+      return;
+    }
+    if bs.state == LNP_STATE_DEFERRED {
+      ln := LNP_uint_str(out, bs.witness_line);
+      ps := [4]string.["cannot move @linear value '", m.name, "' because it is already scheduled for consumption by 'defer' at line ", ln];
+      fx := [3]string.["remove either the explicit move or the 'defer' cleanup so '", m.name, "' is consumed once"];
+      LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), LNP_join(out, fx[..]));
+      return;
+    }
+    if bs.moved_fields != 0 {
+      ps := [3]string.["cannot move '", m.name, "' as a whole after moving out one of its @linear fields"];
+      LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), "");
+      return;
+    }
+    st[0].slots[id].state = LNP_STATE_MOVED;
+    st[0].slots[id].witness_line = e.loc.line;
+  } else if e.kind == AG_TAG_EXPR_FIELD {
+    bit := LNP_field_bit(e.field_index);
+    id := LNP_ident_binding(pa, nodes, e.a);
+    if id >= 0 && bit != 0 {
+      m := pa[0].bindings[id];
+      bs := st[0].slots[id];
+      if m.is_ref_param {
+        ps := [5]string.["cannot move @linear field '", e.name, "' out of borrowed 'ref' parameter '", m.name, "'"];
+        LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), "");
+        return;
+      }
+      if m.is_linear_struct && !m.is_consume_param {
+        ps := [5]string.["cannot move @linear field '", e.name, "' out of @linear struct '", m.name, "' outside a 'consume' destructor procedure"];
+        fx := [3]string.["pass '", m.name, "' to a 'consume' procedure to unpack its inner @linear fields"];
+        LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), LNP_join(out, fx[..]));
+        return;
+      }
+      if LNP_in_outer_tx(pa, m) {
+        ps := [3]string.["cannot move @linear field out of outer binding '", m.name, "' inside #transaction"];
+        LNP_fail(out, e.loc, "E0927", LNP_join(out, ps[..]), "");
+        return;
+      }
+      if bs.state == LNP_STATE_MOVED || (bs.moved_fields & bit) != 0 {
+        ps := [5]string.["use of already-moved @linear field '", m.name, ".", e.name, "'"];
+        LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), "");
+        return;
+      }
+      if bs.state == LNP_STATE_DEFERRED {
+        ps := [7]string.["cannot move @linear field '", m.name, ".", e.name, "' while '", m.name, "' is scheduled for 'defer' cleanup"];
+        LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), "");
+        return;
+      }
+      nf := bs.moved_fields | bit;
+      st[0].slots[id].moved_fields = nf;
+      st[0].slots[id].witness_line = e.loc.line;
+      if !m.is_linear_struct && (nf & m.all_linear_fields) == m.all_linear_fields {
+        st[0].slots[id].state = LNP_STATE_MOVED;
+      }
+      return;
+    }
+    LNP_eval_non_linear(pa, nodes, types, e.a, st, out);
+    ps := [3]string.["cannot copy or move @linear field '", e.name, "' out of aggregate or union expression"];
+    LNP_fail(out, e.loc, "E0925", LNP_join(out, ps[..]), "unpack union/Result/optional variants with 'switch'");
+  } else if e.kind == AG_TAG_EXPR_INDEX {
+    LNP_eval_borrow_read(pa, nodes, types, e.a, st, out);
+    LNP_eval_non_linear(pa, nodes, types, e.b, st, out);
+    LNP_fail(out, e.loc, "E0925", "cannot implicitly copy move-only @linear element out of array or slice", "arrays and slices cannot duplicate @linear elements on index read");
+  } else if e.kind == AG_TAG_EXPR_CALL {
+    LNP_eval_call_args(pa, nodes, types, eid, st, out);
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    need_mask := LNP_struct_linear_field_mask(nodes, types, e.type);
+    got_mask: u64 = 0;
+    fi := e.head;
+    while fi != 0 {
+      fin := nodes[fi];
+      got_mask |= LNP_field_bit(fin.field_index);
+      LNP_eval_value(pa, nodes, types, fin.a, st, out);
+      fi = fin.next;
+    }
+    if (got_mask & need_mask) != need_mask {
+      ps := [3]string.["struct literal for '", types[e.type].name, "' omits a move-only @linear field (default initialization is not permitted)"];
+      LNP_fail(out, e.loc, "E0927", LNP_join(out, ps[..]), "provide every @linear field explicitly in the struct literal");
+    }
+  } else if e.kind == AG_TAG_EXPR_ARRAY {
+    cnt := AG_list_count(nodes, e.head, nodes.count);
+    if types[e.type].kind == AG_KIND_ARRAY && cnt < types[e.type].length {
+      ps := [3]string.["array literal of @linear element type '", types[types[e.type].elem].name, "' cannot default-fill omitted elements"];
+      LNP_fail(out, e.loc, "E0927", LNP_join(out, ps[..]), "");
+    }
+    a := e.head;
+    while a != 0 { LNP_eval_value(pa, nodes, types, a, st, out); a = nodes[a].next; }
+  } else if e.kind == AG_TAG_EXPR_SOME || e.kind == AG_TAG_EXPR_SUM || e.kind == AG_TAG_EXPR_CAST || e.kind == AG_TAG_EXPR_UNARY {
+    LNP_eval_value(pa, nodes, types, e.a, st, out);
+  } else {
+    LNP_eval_non_linear(pa, nodes, types, eid, st, out);
+  }
+}
+
+LNP_switch_arm_payload_type :: (nodes: [] const AG_Node, types: [] const AG_Type, scrut_tid: int, arm_id: int) -> int #effects(reads, traps) {
+  t := types[scrut_tid];
+  arm := nodes[arm_id];
+  if t.kind == AG_KIND_RESULT {
+    if arm.name == "ok" { return t.elem; }
+    if arm.name == "err" { return t.sum_error; }
+  } else if t.kind == AG_KIND_OPTIONAL {
+    if arm.name == "some" { return t.elem; }
+  } else if t.kind == AG_KIND_UNION && t.decl >= 1 {
+    arm_tag := ifx arm.sum_variant >= 0 then cast(u64)arm.sum_variant else arm.value;
+    v := nodes[t.decl].head;
+    while v != 0 {
+      if nodes[v].name == arm.name || nodes[v].value == arm_tag {
+        return nodes[v].type;
+      }
+      v = nodes[v].next;
+    }
+  }
+  return 1;
+}
+
+LNP_check_scoped_body :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, body_id: int, fallback_loc: AG_Loc, mark: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  end_loc := fallback_loc;
+  if nodes[body_id].kind == AG_TAG_STMT_BLOCK {
+    if pa[0].current_scope > 1 { end_loc = nodes[body_id].loc; }
+    c := nodes[body_id].head;
+    while c != 0 {
+      LNP_check_stmt(pa, nodes, types, c, st, out);
+      c = nodes[c].next;
+    }
+  } else {
+    LNP_check_stmt(pa, nodes, types, body_id, st, out);
+  }
+  LNP_pop_scope(pa, st, end_loc, mark, out);
+}
+
+LNP_check_branch_stmt :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, sid: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  mark := pa[0].bind_n;
+  LNP_check_stmt(pa, nodes, types, sid, st, out);
+  pa[0].bind_n = mark;
+}
+
+LNP_eval_invariants :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, inv_head: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  inv := inv_head;
+  while inv != 0 {
+    LNP_eval_non_linear(pa, nodes, types, nodes[inv].a, st, out);
+    inv = nodes[inv].next;
+  }
+}
+
+LNP_eval_while_head :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, s: AG_Node, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  LNP_eval_non_linear(pa, nodes, types, s.a, st, out);
+  dec := s.decreases_head;
+  while dec != 0 {
+    LNP_eval_non_linear(pa, nodes, types, dec, st, out);
+    dec = nodes[dec].next;
+  }
+  LNP_eval_invariants(pa, nodes, types, s.contract_head, st, out);
+}
+
+LNP_check_stmt :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, sid: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  if sid == 0 || st[0].unreachable { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_BLOCK {
+    mark := LNP_enter_scope(pa);
+    LNP_check_scoped_body(pa, nodes, types, sid, s.loc, mark, st, out);
+  } else if s.kind == AG_TAG_STMT_VAR {
+    if LNP_type_contains_linear_view(nodes, types, s.type) {
+      ps := [5]string.["local '", s.name, "' cannot have slice view type '", types[s.type].name, "' over move-only @linear elements"];
+      LNP_fail(out, s.loc, "E0927", LNP_join(out, ps[..]), "");
+    }
+    uninit := AG_has_flag(s.flags, AG_F_FLAG);
+    if LNP_type_is_linear(nodes, types, s.type) {
+      if s.a == 0 || uninit {
+        msg := "";
+        if uninit {
+          ps := [3]string.["cannot leave move-only @linear binding '", s.name, "' uninitialized ('= ---')"];
+          msg = LNP_join(out, ps[..]);
+        } else {
+          ps := [5]string.["cannot default-initialize move-only @linear binding '", s.name, "' of type '", types[s.type].name, "'"];
+          msg = LNP_join(out, ps[..]);
+        }
+        fx := [3]string.["initialize '", s.name, "' with an explicit @linear constructor or call"];
+        LNP_fail(out, s.loc, "E0927", msg, LNP_join(out, fx[..]));
+      } else {
+        LNP_eval_value(pa, nodes, types, s.a, st, out);
+      }
+    } else {
+      LNP_eval_non_linear(pa, nodes, types, s.a, st, out);
+    }
+    _ = LNP_declare_local(pa, nodes, types, s.name, s.type, s.loc, st, out);
+  } else if s.kind == AG_TAG_STMT_ASSIGN {
+    LNP_check_place_not_ref_mutated(pa, nodes, s.c, out);
+    if s.c != 0 && LNP_type_is_linear(nodes, types, nodes[s.c].type) {
+      tgt := nodes[s.c];
+      id := LNP_ident_binding(pa, nodes, s.c);
+      if id >= 0 {
+        m := pa[0].bindings[id];
+        if LNP_in_outer_tx(pa, m) {
+          ps := [3]string.["cannot reassign outer @linear binding '", m.name, "' inside #transaction"];
+          LNP_fail(out, s.loc, "E0927", LNP_join(out, ps[..]), "");
+        }
+        LNP_eval_value(pa, nodes, types, s.a, st, out);
+        if !st[0].unreachable {
+          bs := st[0].slots[id];
+          if !LNP_is_discharged(m, bs, false) {
+            ln := LNP_uint_str(out, m.decl_line);
+            ps := [5]string.["assigning to '", m.name, "' overwrites an unconsumed @linear value (declared at line ", ln, ")"];
+            fx := [3]string.["consume the previous value of '", m.name, "' before reassigning it"];
+            LNP_fail(out, s.loc, "E0926", LNP_join(out, ps[..]), LNP_join(out, fx[..]));
+          } else if bs.state == LNP_STATE_DEFERRED {
+            ln := LNP_uint_str(out, bs.witness_line);
+            ps := [4]string.["cannot reassign '", m.name, "' while scheduled for cleanup by 'defer' at line ", ln];
+            LNP_fail(out, s.loc, "E0925", LNP_join(out, ps[..]), "");
+          }
+          st[0].slots[id].state = LNP_STATE_LIVE;
+          st[0].slots[id].witness_line = s.loc.line;
+          st[0].slots[id].moved_fields = 0;
+        }
+        return;
+      } else if tgt.kind == AG_TAG_EXPR_INDEX {
+        LNP_eval_non_linear(pa, nodes, types, tgt.a, st, out);
+        LNP_eval_non_linear(pa, nodes, types, tgt.b, st, out);
+        LNP_eval_value(pa, nodes, types, s.a, st, out);
+        LNP_fail(out, s.loc, "E0927", "cannot store move-only @linear value into an indexed array or slice slot", "use a dedicated linear container or SlabPool instead of indexed slice/array assignment");
+        return;
+      } else if tgt.kind == AG_TAG_EXPR_FIELD {
+        fid := LNP_ident_binding(pa, nodes, tgt.a);
+        bit := LNP_field_bit(tgt.field_index);
+        if fid >= 0 && bit != 0 {
+          m := pa[0].bindings[fid];
+          LNP_eval_value(pa, nodes, types, s.a, st, out);
+          if !st[0].unreachable {
+            bs := st[0].slots[fid];
+            if bs.state != LNP_STATE_MOVED && (bs.moved_fields & bit) == 0 {
+              ps := [5]string.["assigning to '", m.name, ".", tgt.name, "' overwrites an unconsumed @linear field"];
+              LNP_fail(out, s.loc, "E0926", LNP_join(out, ps[..]), "");
+            }
+            st[0].slots[fid].moved_fields = bs.moved_fields & (bit ^ 0xFFFFFFFFFFFFFFFF);
+            st[0].slots[fid].state = LNP_STATE_LIVE;
+          }
+          return;
+        }
+      }
+      LNP_eval_value(pa, nodes, types, s.a, st, out);
+    } else {
+      LNP_eval_non_linear(pa, nodes, types, s.c, st, out);
+      LNP_eval_non_linear(pa, nodes, types, s.a, st, out);
+    }
+  } else if s.kind == AG_TAG_STMT_EXPR {
+    if s.a != 0 && LNP_type_is_linear(nodes, types, nodes[s.a].type) {
+      LNP_eval_value(pa, nodes, types, s.a, st, out);
+      if !st[0].unreachable {
+        tn := types[nodes[s.a].type].name;
+        ps := [3]string.[
+          ifx AG_has_flag(s.flags, AG_F_FLAG) then "cannot discard move-only @linear value of type '" else "move-only @linear return value of type '",
+          tn,
+          ifx AG_has_flag(s.flags, AG_F_FLAG) then "' with '_ = ...'" else "' is ignored without being consumed"
+        ];
+        LNP_fail(out, s.loc, "E0926", LNP_join(out, ps[..]), "bind the @linear value and pass it to a consumer, return it, or unpack it with 'switch'");
+      }
+    } else {
+      LNP_eval_non_linear(pa, nodes, types, s.a, st, out);
+    }
+  } else if s.kind == AG_TAG_STMT_ASSERT {
+    LNP_eval_non_linear(pa, nodes, types, s.a, st, out);
+    if LNP_expr_is_const_false(nodes, s.a) { st[0].unreachable = true; }
+  } else if s.kind == AG_TAG_STMT_RETURN {
+    LNP_eval_value(pa, nodes, types, s.a, st, out);
+    LNP_check_unwound_scopes(pa, st, 0, s.loc, "'return'", true, out);
+    st[0].unreachable = true;
+  } else if s.kind == AG_TAG_STMT_BREAK {
+    LNP_check_unwound_scopes(pa, st, pa[0].loop_scope, s.loc, "'break'", false, out);
+    st[0].unreachable = true;
+  } else if s.kind == AG_TAG_STMT_CONTINUE {
+    LNP_check_unwound_scopes(pa, st, pa[0].continue_scope, s.loc, "'continue'", false, out);
+    st[0].unreachable = true;
+  } else if s.kind == AG_TAG_STMT_DEFER {
+    if s.c == 0 { return; }
+    dst: [1]LNP_Flow;
+    dst[0] = st[0];
+    prev_d := pa[0].in_defer;
+    pa[0].in_defer = true;
+    LNP_check_branch_stmt(pa, nodes, types, s.c, dst[..], out);
+    pa[0].in_defer = prev_d;
+    for i: 0..<pa[0].bind_n {
+      if st[0].slots[i].state == LNP_STATE_LIVE && dst[0].slots[i].state == LNP_STATE_MOVED {
+        st[0].slots[i].state = LNP_STATE_DEFERRED;
+        st[0].slots[i].witness_line = s.loc.line;
+        st[0].slots[i].defer_scope = pa[0].current_scope;
+      }
+    }
+  } else if s.kind == AG_TAG_STMT_IF {
+    LNP_eval_non_linear(pa, nodes, types, s.a, st, out);
+    tst: [1]LNP_Flow;
+    est: [1]LNP_Flow;
+    tst[0] = st[0];
+    est[0] = st[0];
+    LNP_check_branch_stmt(pa, nodes, types, s.c, tst[..], out);
+    LNP_check_branch_stmt(pa, nodes, types, s.d, est[..], out);
+    st[0] = LNP_join_flows(pa, tst[0], est[0], s.loc, "'if'", out);
+  } else {
+    LNP_check_stmt_complex(pa, nodes, types, sid, st, out);
+  }
+}
+
+LNP_check_stmt_complex :: (pa: [] LNP_Proc, nodes: [] const AG_Node, types: [] const AG_Type, sid: int, st: [] LNP_Flow, out: [] LNP_Out) #effects(reads, writes, traps) {
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_SWITCH {
+    scrut_ty := nodes[s.a].type;
+    LNP_eval_value(pa, nodes, types, s.a, st, out);
+    if st[0].unreachable || s.head == 0 { return; }
+    joined := LNP_Flow.{unreachable = true};
+    arm_id := s.head;
+    while arm_id != 0 {
+      arm := nodes[arm_id];
+      arm_st: [1]LNP_Flow;
+      arm_st[0] = st[0];
+      LNP_eval_non_linear(pa, nodes, types, arm.d, arm_st[..], out);
+      payload_ty := LNP_switch_arm_payload_type(nodes, types, scrut_ty, arm_id);
+      mark := LNP_enter_scope(pa);
+      if LNP_type_is_linear(nodes, types, payload_ty) {
+        if arm.a == 0 {
+          ps := [5]string.["switch arm '", arm.name, "' drops @linear payload of type '", types[payload_ty].name, "' without binding and consuming it"];
+          fx := [3]string.["bind the payload ('case ", arm.name, "(val)') and consume 'val'"];
+          LNP_fail(out, arm.loc, "E0926", LNP_join(out, ps[..]), LNP_join(out, fx[..]));
+        } else if nodes[arm.a].name == "_" {
+          ps := [3]string.["cannot discard @linear payload with '_' in switch arm '", arm.name, "'"];
+          LNP_fail(out, nodes[arm.a].loc, "E0926", LNP_join(out, ps[..]), "bind the payload to a named variable and consume it");
+        }
+      }
+      if nodes[arm.a].kind == AG_TAG_CASE_BINDING && nodes[arm.a].name != "_" {
+        cb := nodes[arm.a];
+        _ = LNP_declare_local(pa, nodes, types, cb.name, cb.type, cb.loc, arm_st[..], out);
+      }
+      LNP_check_scoped_body(pa, nodes, types, arm.b, arm.loc, mark, arm_st[..], out);
+      joined = LNP_join_flows(pa, joined, arm_st[0], s.loc, "'switch'", out);
+      arm_id = arm.next;
+    }
+    st[0] = joined;
+  } else if s.kind == AG_TAG_STMT_WHILE {
+    prev_loop := pa[0].loop_scope;
+    prev_cont := pa[0].continue_scope;
+    pa[0].loop_scope = pa[0].current_scope;
+    pa[0].continue_scope = pa[0].current_scope;
+    LNP_eval_while_head(pa, nodes, types, s, st, out);
+    pre_loop := st[0];
+    iter1: [1]LNP_Flow;
+    iter1[0] = pre_loop;
+    LNP_check_branch_stmt(pa, nodes, types, s.c, iter1[..], out);
+    if !iter1[0].unreachable {
+      iter2: [1]LNP_Flow;
+      iter2[0] = iter1[0];
+      LNP_eval_while_head(pa, nodes, types, s, iter2[..], out);
+      LNP_check_branch_stmt(pa, nodes, types, s.c, iter2[..], out);
+    }
+    always_true := nodes[s.a].kind == AG_TAG_EXPR_BOOL && nodes[s.a].value != 0;
+    st[0] = ifx always_true then iter1[0] else LNP_join_flows(pa, pre_loop, iter1[0], s.loc, "'while' loop", out);
+    pa[0].loop_scope = prev_loop;
+    pa[0].continue_scope = prev_cont;
+  } else if s.kind == AG_TAG_STMT_RANGE || s.kind == AG_TAG_STMT_EACH {
+    if s.kind == AG_TAG_STMT_RANGE {
+      LNP_eval_non_linear(pa, nodes, types, s.a, st, out);
+      LNP_eval_non_linear(pa, nodes, types, s.b, st, out);
+    } else if LNP_type_is_linear(nodes, types, nodes[s.a].type) {
+      LNP_eval_borrow_read(pa, nodes, types, s.a, st, out);
+      LNP_fail(out, s.loc, "E0925", "cannot iterate by copy over move-only @linear elements in 'for'", "iterate indices instead without copying @linear elements");
+    } else {
+      LNP_eval_non_linear(pa, nodes, types, s.a, st, out);
+    }
+    prev_loop := pa[0].loop_scope;
+    prev_cont := pa[0].continue_scope;
+    pa[0].loop_scope = pa[0].current_scope;
+    pre_loop: [1]LNP_Flow;
+    pre_loop[0] = st[0];
+    mark := LNP_enter_scope(pa);
+    pa[0].continue_scope = pa[0].current_scope;
+    _ = LNP_declare_local(pa, nodes, types, s.name, s.type, s.loc, pre_loop[..], out);
+    if s.name2.count >= 1 {
+      _ = LNP_declare_local(pa, nodes, types, s.name2, s.d, s.loc2, pre_loop[..], out);
+    }
+    LNP_eval_invariants(pa, nodes, types, s.contract_head, pre_loop[..], out);
+    iter1: [1]LNP_Flow;
+    iter1[0] = pre_loop[0];
+    LNP_check_branch_stmt(pa, nodes, types, s.c, iter1[..], out);
+    if !iter1[0].unreachable {
+      iter2: [1]LNP_Flow;
+      iter2[0] = iter1[0];
+      LNP_check_branch_stmt(pa, nodes, types, s.c, iter2[..], out);
+    }
+    LNP_pop_scope(pa, pre_loop[..], s.loc, mark, out);
+    st[0] = LNP_join_flows(pa, st[0], iter1[0], s.loc, "'for' loop", out);
+    pa[0].loop_scope = prev_loop;
+    pa[0].continue_scope = prev_cont;
+  } else if s.kind == AG_TAG_STMT_TRANSACTION {
+    prev_tx := pa[0].tx_scope;
+    pa[0].tx_scope = pa[0].current_scope;
+    LNP_check_branch_stmt(pa, nodes, types, s.c, st, out);
+    pa[0].tx_scope = prev_tx;
+  } else if s.kind == AG_TAG_STMT_LEASE {
+    LNP_eval_non_linear(pa, nodes, types, s.a, st, out);
+    LNP_eval_non_linear(pa, nodes, types, s.b, st, out);
+    mark := LNP_enter_scope(pa);
+    _ = LNP_declare_local(pa, nodes, types, s.name, s.type, s.loc, st, out);
+    LNP_check_scoped_body(pa, nodes, types, s.c, s.loc, mark, st, out);
+  } else if s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    LNP_eval_non_linear(pa, nodes, types, s.a, st, out);
+    LNP_eval_non_linear(pa, nodes, types, s.b, st, out);
+    LNP_eval_non_linear(pa, nodes, types, s.d, st, out);
+    prev_loop := pa[0].loop_scope;
+    pa[0].loop_scope = pa[0].current_scope;
+    iter1: [1]LNP_Flow;
+    iter1[0] = st[0];
+    mark := LNP_enter_scope(pa);
+    vs := s.head;
+    while vs != 0 {
+      vn := nodes[vs];
+      _ = LNP_declare_local(pa, nodes, types, vn.name, vn.type, vn.loc, iter1[..], out);
+      vs = vn.next;
+    }
+    LNP_check_scoped_body(pa, nodes, types, s.c, s.loc, mark, iter1[..], out);
+    st[0] = LNP_join_flows(pa, st[0], iter1[0], s.loc, "'parallel_for'", out);
+    pa[0].loop_scope = prev_loop;
+  }
+}
+
+LNP_check_contract_expr :: (nodes: [] const AG_Node, types: [] const AG_Type, stack: [] int, root_id: int, out: [] LNP_Out) #effects(reads, writes, traps) {
+  sp: [1]int;
+  LNP_push_id(stack, sp[..], root_id);
+  while sp[0] > 0 {
+    sp[0] -= 1;
+    e := nodes[stack[sp[0]]];
+    if e.kind == AG_TAG_EXPR_OLD && LNP_type_is_linear(nodes, types, e.type) {
+      ps := [3]string.["old(expr) cannot snapshot move-only @linear value of type '", types[e.type].name, "'"];
+      LNP_fail(out, e.loc, "E0927", LNP_join(out, ps[..]), "snapshot non-linear scalar or value fields instead (e.g. old(ticket.slot) or old(ticket.epoch))");
+    } else if e.kind == AG_TAG_EXPR_CALL && e.proc != 0 {
+      arg := e.head;
+      prm := nodes[e.proc].head;
+      while arg != 0 {
+        if !LNP_is_ref_param_node(nodes, prm) && LNP_type_is_linear(nodes, types, nodes[arg].type) {
+          label := ifx nodes[arg].kind == AG_TAG_EXPR_IDENT then nodes[arg].name else types[nodes[arg].type].name;
+          ps := [3]string.["contract expression cannot move or consume @linear value '", label, "'"];
+          LNP_fail(out, nodes[arg].loc, "E0925", LNP_join(out, ps[..]), "contracts are read-only observers; inspect non-linear fields or call 'ref' helpers");
+        }
+        arg = nodes[arg].next;
+        prm = LNP_next_param(nodes, prm);
+      }
+    }
+    LNP_push_list(nodes, stack, sp[..], e.head);
+    LNP_push_id(stack, sp[..], e.c);
+    LNP_push_id(stack, sp[..], e.b);
+    LNP_push_id(stack, sp[..], e.a);
+  }
+  if sp[0] < 0 { out[0].overflow = true; }
+}
+
+LNP_check_proc :: (nodes: [] const AG_Node, types: [] const AG_Type, pid: int, bind_buf: [] LNP_BindingMeta, out: [] LNP_Out) #effects(reads, writes, traps) {
+  p := nodes[pid];
+  if AG_has_flag(p.flags, AG_F_GENERIC) { return; }
+  prm := p.head;
+  while prm != 0 {
+    pn := nodes[prm];
+    if LNP_type_contains_linear_view(nodes, types, pn.type) {
+      ps := [5]string.["parameter '", pn.name, "' cannot have slice view type '", types[pn.type].name, "' over move-only @linear elements"];
+      LNP_fail(out, pn.loc, "E0927", LNP_join(out, ps[..]), "");
+    }
+    prm = pn.next;
+  }
+  if LNP_type_contains_linear_view(nodes, types, p.type) {
+    ps := [3]string.["return type '", types[p.type].name, "' cannot be a slice view over move-only @linear elements"];
+    LNP_fail(out, p.loc, "E0927", LNP_join(out, ps[..]), "");
+  }
+  cstk: [512]int;
+  cc := p.contract_head;
+  while cc != 0 {
+    LNP_check_contract_expr(nodes, types, cstk[..], nodes[cc].a, out);
+    cc = nodes[cc].next;
+  }
+  if AG_has_flag(p.flags, AG_F_FLAG2) || p.b == 0 { return; }
+
+  pa := [1]LNP_Proc.[LNP_Proc.{bindings = bind_buf}];
+  _ = LNP_enter_scope(pa[..]);
+  st: [1]LNP_Flow;
+  prm = p.head;
+  while prm != 0 {
+    pn := nodes[prm];
+    _ = LNP_declare(pa[..], nodes, types, pn.name, pn.type, pn.loc, st[..], pn.op, out);
+    prm = pn.next;
+  }
+  LNP_check_scoped_body(pa[..], nodes, types, p.b, p.loc, 0, st[..], out);
+}
+
+LNP_run_concrete_proc :: (nodes: [] const AG_Node, types: [] const AG_Type, pid: int, goals_mode: bool, failed_origins: [] int, fo_n: [] int, bind_buf: [] LNP_BindingMeta, out: [] LNP_Out) #effects(reads, writes, traps) {
+  orig := nodes[pid].origin;
+  if orig != 0 {
+    for i: 0..<fo_n[0] {
+      if failed_origins[i] == orig { return; }
+    }
+  }
+  out[0].suppress_926 = goals_mode && LNP_proc_has_hole(nodes, pid);
+  prev_rep := out[0].diag_count;
+  LNP_check_proc(nodes, types, pid, bind_buf, out);
+  if out[0].diag_count != prev_rep && orig != 0 {
+    if fo_n[0] >= failed_origins.count {
+      out[0].overflow = true;
+    } else {
+      failed_origins[fo_n[0]] = orig;
+      fo_n[0] += 1;
+    }
+  }
+}
+
+LNP_admit :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  has_linear: bool,
+  goals_mode: bool,
+  diags: [] AG_Diag,
+  bytes: [] u8
+) -> LNP_Result #export_c #effects(reads, writes, traps) {
+  if nodes.count < LNP_MIN_NODES || types.count < LNP_MIN_TYPES {
+    return LNP_Result.{ok = false, capacity_exceeded = true};
+  }
+  any_linear := has_linear;
+  if !any_linear {
+    cur := nodes[1].head;
+    while cur != 0 {
+      if LNP_decl_is_linear_struct(nodes, cur) {
+        any_linear = true;
+        break;
+      }
+      cur = nodes[cur].next;
+    }
+  }
+  if !any_linear {
+    inst := nodes[1].chain;
+    while inst != 0 {
+      if LNP_decl_is_linear_struct(nodes, inst) {
+        any_linear = true;
+        break;
+      }
+      inst = nodes[inst].chain;
+    }
+  }
+  if !any_linear { return LNP_Result.{ok = true}; }
+
+  out: [1]LNP_Out;
+  out[0] = LNP_Out.{diags = diags, bytes = bytes};
+  LNP_check_declarations(nodes, types, out[..]);
+
+  failed_origins: [64]int;
+  fo_n: [1]int;
+  bind_buf: [64]LNP_BindingMeta;
+
+  cur := nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_PROC {
+      LNP_run_concrete_proc(nodes, types, cur, goals_mode, failed_origins[..], fo_n[..], bind_buf[..], out[..]);
+    }
+    cur = n.next;
+  }
+  inst := nodes[1].chain;
+  while inst != 0 {
+    n := nodes[inst];
+    if n.kind == AG_TAG_PROC {
+      LNP_run_concrete_proc(nodes, types, inst, goals_mode, failed_origins[..], fo_n[..], bind_buf[..], out[..]);
+    }
+    inst = n.chain;
+  }
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_CHECK {
+      out[0].suppress_926 = goals_mode && LNP_proc_has_hole(nodes, n.a);
+      LNP_check_proc(nodes, types, n.a, bind_buf[..], out[..]);
+    }
+    cur = n.next;
+  }
+  return LNP_Result.{
+    ok = out[0].diag_count == 0 && !out[0].overflow,
+    diag_count = out[0].diag_count,
+    byte_count = out[0].byte_count,
+    capacity_exceeded = out[0].overflow
+  };
+}
+
+LNP_BASE_TYPES :: [16]AG_Type.[
+  AG_Type.{kind = AG_KIND_INVALID, name = "<invalid>"},
+  AG_Type.{kind = AG_KIND_VOID, name = "void"},
+  AG_Type.{kind = AG_KIND_BOOL, name = "bool"},
+  AG_Type.{kind = AG_KIND_STRING, name = "string"},
+  AG_Type.{kind = AG_KIND_UNTYPED_INT, name = "untyped_int"},
+  AG_Type.{kind = AG_KIND_UNTYPED_FLOAT, name = "untyped_float"},
+  AG_Type.{kind = AG_KIND_FLOATING, bits = 32, name = "f32"},
+  AG_Type.{kind = AG_KIND_FLOATING, bits = 64, name = "f64"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true, name = "s8"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 16, is_signed = true, name = "s16"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 32, is_signed = true, name = "s32"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 8, name = "u8"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 16, name = "u16"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 32, name = "u32"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 64, name = "u64"}
+];
+
+#test "LNP smoke compile and basic capacity/linear-type checks" {
+  ns: [32]AG_Node;
+  ts: [24]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  diags: [8]AG_Diag;
+  bytes: [1024]u8;
+  #assert !LNP_admit(ns[0..<1], ts[0..<16], false, false, diags[..], bytes[..]).ok;
+  #assert !LNP_admit(ns[0..<2], ts[0..<15], false, false, diags[..], bytes[..]).ok;
+  ns[1] = AG_Node.{kind = AG_TAG_FILE};
+  #assert LNP_admit(ns[0..<2], ts[0..<16], false, false, diags[..], bytes[..]).ok;
+}
+
+#test "LNP helpers, hole scanner across all AST tags, type linearity, and declaration checks" {
+  diags: [16]AG_Diag;
+  bytes: [4096]u8;
+  out: [1]LNP_Out;
+  out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  #assert LNP_uint_str(out[..], 0) == "0" && LNP_uint_str(out[..], -3) == "0" && LNP_uint_str(out[..], 208) == "208";
+  sb: [2]u8;
+  out_s: [1]LNP_Out; out_s[0] = LNP_Out.{diags = diags[0..<1], bytes = sb[..]};
+  p_ab := [2]string.["a", "b"];
+  #assert LNP_join(out_s[..], p_ab[..]) == "ab" && !out_s[0].overflow;
+  p_c := [1]string.["c"];
+  #assert LNP_join(out_s[..], p_c[..]) == "" && out_s[0].overflow;
+
+  // LNP_fail: suppress_926, (offset, code) dedup, capacity overflow
+  out_f: [1]LNP_Out; out_f[0] = LNP_Out.{diags = diags[0..<2], bytes = bytes[..], suppress_926 = true};
+  LNP_fail(out_f[..], AG_Loc.{offset = 10}, "E0926", "sup", "");
+  #assert out_f[0].diag_count == 0;
+  LNP_fail(out_f[..], AG_Loc.{offset = 10}, "E0925", "m1", "fx1");
+  LNP_fail(out_f[..], AG_Loc.{offset = 10}, "E0925", "dup", ""); // same offset & code -> ignored
+  out_f[0].suppress_926 = false;
+  LNP_fail(out_f[..], AG_Loc.{offset = 10}, "E0926", "m2", ""); // same offset, different code -> emitted
+  #assert out_f[0].diag_count == 2 && !out_f[0].overflow && diags[0].fix == "fx1";
+  LNP_fail(out_f[..], AG_Loc.{offset = 20}, "E0927", "m3", "");
+  #assert out_f[0].overflow && out_f[0].diag_count == 2;
+
+  ia: [2]int; ic: [1]int;
+  #assert LNP_add_int(ia[..], ic[..], 4) == 1 && LNP_add_int(ia[..], ic[..], 4) == 0;
+  #assert LNP_add_int(ia[..], ic[..], 9) == 1 && LNP_add_int(ia[..], ic[..], 12) == -1;
+
+  // LNP_proc_has_hole & LNP_node_has_hole across all 7 child slots (a, b, c, d, head, contract_head, decreases_head) + id==1 + overflow
+  ns: [60]AG_Node;
+  #assert !LNP_proc_has_hole(ns[..], 0) && !LNP_proc_has_hole(ns[..], 60);
+  ns[1] = AG_Node.{kind = AG_TAG_TYPE_HOLE};
+  #assert LNP_proc_has_hole(ns[..], 1);
+  ns[2] = AG_Node.{kind = AG_TAG_TYPE_HOLE};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_HOLE};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 2};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, a = 2}; #assert LNP_proc_has_hole(ns[..], 7);
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, b = 3}; #assert LNP_proc_has_hole(ns[..], 7);
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, c = 2}; #assert LNP_proc_has_hole(ns[..], 7);
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, d = 3}; #assert LNP_proc_has_hole(ns[..], 7);
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, head = 4}; #assert LNP_proc_has_hole(ns[..], 7);
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, contract_head = 3}; #assert LNP_proc_has_hole(ns[..], 7);
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, decreases_head = 2}; #assert LNP_proc_has_hole(ns[..], 7);
+  ns[4].next = 0;
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, head = 4}; #assert !LNP_proc_has_hole(ns[..], 7);
+  // Push id==1 via list & direct slot
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_HOLE, next = 0};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, head = 1}; #assert LNP_proc_has_hole(ns[..], 7);
+  stk1: [1]int;
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_IF, a = 4, c = 4, d = 4};
+  #assert LNP_node_has_hole(ns[..], stk1[..], 21);
+
+  // LNP_type_is_linear, LNP_struct_linear_field_mask, LNP_type_contains_linear_view, LNP_expr_is_const_false
+  ts: [36]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  ns[25] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 25, name = "Tok"};
+  ts[17] = AG_Type.{kind = AG_KIND_ARRAY, elem = 16, length = 0, name = "[0]Tok"};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 16, length = 2, name = "[2]Tok"};
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 16, name = "Tok?"};
+  ts[20] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 16, name = "Result(int, Tok)"};
+  ts[21] = AG_Type.{kind = AG_KIND_RESULT, elem = 16, sum_error = 11, name = "Result(Tok, int)"};
+  ns[26] = AG_Node.{kind = AG_TAG_FIELD, name = "s", type = 11, next = 27};
+  ns[27] = AG_Node.{kind = AG_TAG_FIELD, name = "t", type = 16, next = 0};
+  ns[28] = AG_Node.{kind = AG_TAG_STRUCT, name = "Wrap", head = 26};
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, decl = 28, name = "Wrap"};
+  ns[29] = AG_Node.{kind = AG_TAG_VARIANT, name = "v0", type = 1, next = 30};
+  ns[30] = AG_Node.{kind = AG_TAG_VARIANT, name = "v1", type = 16, next = 0};
+  ns[31] = AG_Node.{kind = AG_TAG_UNION, name = "U", head = 29};
+  ts[23] = AG_Type.{kind = AG_KIND_UNION, decl = 31, name = "U"};
+  ts[24] = AG_Type.{kind = AG_KIND_ARRAY, elem = 24, length = 2}; // cycle
+  ts[25] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+  ts[26] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, name = "[]Tok"};
+  ts[27] = AG_Type.{kind = AG_KIND_VIEW, elem = 11, name = "[]int"};
+  ts[28] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 26};
+  ts[29] = AG_Type.{kind = AG_KIND_RESULT, elem = 26, sum_error = 11};
+  ts[30] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 27};
+  ts[31] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 30};
+  #assert !LNP_type_is_linear(ns[..], ts[..], 0) && !LNP_type_is_linear(ns[..], ts[..], 17);
+  #assert LNP_type_is_linear(ns[..], ts[..], 16) && LNP_type_is_linear(ns[..], ts[..], 18);
+  #assert LNP_type_is_linear(ns[..], ts[..], 19) && LNP_type_is_linear(ns[..], ts[..], 20) && LNP_type_is_linear(ns[..], ts[..], 21);
+  #assert LNP_type_is_linear(ns[..], ts[..], 22) && LNP_type_is_linear(ns[..], ts[..], 23);
+  #assert !LNP_type_is_linear(ns[..], ts[..], 24) && !LNP_type_is_linear(ns[..], ts[..], 25) && !LNP_type_is_linear(ns[..], ts[..], 26);
+  #assert LNP_struct_linear_field_mask(ns[..], ts[..], 0) == 0 && LNP_struct_linear_field_mask(ns[..], ts[..], 11) == 0 && LNP_struct_linear_field_mask(ns[..], ts[..], 25) == 0;
+  #assert LNP_struct_linear_field_mask(ns[..], ts[..], 22) == 2;
+  #assert !LNP_type_contains_linear_view(ns[..], ts[..], 0) && !LNP_type_contains_linear_view(ns[..], ts[..], 27) && !LNP_type_contains_linear_view(ns[..], ts[..], 24) && !LNP_type_contains_linear_view(ns[..], ts[..], 25);
+  #assert LNP_type_contains_linear_view(ns[..], ts[..], 26) && LNP_type_contains_linear_view(ns[..], ts[..], 28) && LNP_type_contains_linear_view(ns[..], ts[..], 29);
+  seen1: [1]int; sn1: [1]int;
+  #assert LNP_type_is_linear_rec(ns[..], ts[..], 31, seen1[..], sn1[..]);
+  sn1[0] = 0;
+  #assert LNP_type_has_view_of_linear(ns[..], ts[..], 31, seen1[..], sn1[..]);
+
+  // LNP_expr_is_const_false: false, true, !true, !false, bang-trunc (x!)
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 0};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = LNP_TOK_BANG, a = 41};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = LNP_TOK_BANG, a = 40};
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = LNP_TOK_BANG, flags = AG_F_FLAG, a = 41};
+  #assert !LNP_expr_is_const_false(ns[..], 0) && LNP_expr_is_const_false(ns[..], 40) && !LNP_expr_is_const_false(ns[..], 41);
+  #assert LNP_expr_is_const_false(ns[..], 42) && !LNP_expr_is_const_false(ns[..], 43) && !LNP_expr_is_const_false(ns[..], 44);
+}
+
+#test "LNP_check_declarations, scope/flow transitions, and expression ownership rules" {
+  ns: [100]AG_Node;
+  ts: [36]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL, loc = AG_Loc.{line = 1, offset = 1}};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Tok"};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, name = "[]Tok"};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 16, length = 2, name = "[2]Tok"};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 16, name = "Result(int, Tok)"};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 16, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 16, next = 0};
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 3};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 5, name = "Pair"};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "LinPair", flags = AG_F_LINEAR_DECL, head = 3};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, decl = 6, name = "LinPair"};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD, name = "vw", type = 17, loc = AG_Loc.{line = 5, offset = 50}, next = 8};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[8] = AG_Node.{kind = AG_TAG_FIELD, name = "dfl", type = 16, b = 9, loc = AG_Loc.{line = 6, offset = 60}, next = 0};
+  // Generic @linear #persisted struct (fields NOT checked when generic, checked on chain instance!)
+  ns[10] = AG_Node.{kind = AG_TAG_STRUCT, name = "GenBad", flags = AG_F_GENERIC | AG_F_LINEAR_DECL | AG_F_FLAG, linear_loc = AG_Loc.{line = 2, offset = 20}, head = 7, next = 17};
+  ns[17] = AG_Node.{kind = AG_TAG_STRUCT, name = "IdBad3", flags = AG_F_LINEAR_DECL, quantity = 3, linear_loc = AG_Loc.{line = 2, offset = 25}, next = 11};
+  // Concrete @linear @id(quantity=4) using d.loc fallback
+  ns[11] = AG_Node.{kind = AG_TAG_STRUCT, name = "IdBad", flags = AG_F_LINEAR_DECL, quantity = 4, loc = AG_Loc.{line = 3, offset = 30}, next = 12};
+  ns[13] = AG_Node.{kind = AG_TAG_VARIANT, name = "vbad", type = 17, loc = AG_Loc.{line = 7, offset = 70}};
+  ns[12] = AG_Node.{kind = AG_TAG_UNION, name = "UBad", head = 13, next = 14};
+  ns[14] = AG_Node.{kind = AG_TAG_CONSTANT, name = "C1", type = 16, loc = AG_Loc.{line = 8, offset = 80}, next = 15};
+  ns[15] = AG_Node.{kind = AG_TAG_CONSTANT, name = "C2", type = 17, loc = AG_Loc.{line = 9, offset = 90}, next = 0};
+  // Struct instance on nodes[1].chain
+  ns[16] = AG_Node.{kind = AG_TAG_STRUCT, name = "InstFields", head = 7, chain = 0};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 10, chain = 16};
+
+  diags: [32]AG_Diag;
+  bytes: [8192]u8;
+  rd := LNP_admit(ns[..], ts[..], false, false, diags[..], bytes[..]);
+  #assert !rd.ok && rd.diag_count == 8;
+  #assert diags[0].loc.line == 2 && diags[0].message == "@linear struct 'GenBad' cannot be marked #persisted";
+  #assert diags[1].message == "@linear struct 'IdBad3' cannot be marked @id";
+  #assert diags[2].loc.line == 3 && diags[2].message == "@linear struct 'IdBad' cannot be marked @id";
+  #assert diags[3].message == "field 'vw' cannot hold a slice view over move-only @linear elements";
+  #assert diags[4].message == "field 'dfl' of move-only @linear type 'Tok' cannot have a default initializer";
+  #assert diags[5].message == "variant 'vbad' cannot hold a slice view over move-only @linear elements";
+  #assert diags[6].message == "global constant 'C1' cannot have move-only @linear type 'Tok'";
+  #assert diags[7].message == "global constant 'C2' cannot have move-only @linear type '[]Tok'";
+  // Also struct/union containing linear view recursively
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, decl = 16};
+  ts[23] = AG_Type.{kind = AG_KIND_UNION, decl = 12};
+  #assert LNP_type_contains_linear_view(ns[..], ts[..], 22) && LNP_type_contains_linear_view(ns[..], ts[..], 23);
+
+  // Flow/discharge/join unit pin-downs (consume param vs block exit, partial fields, Deferred+Deferred, Moved+Deferred, Deferred+Moved, witness fallback, overflow)
+  #assert LNP_field_bit(-1) == 0 && LNP_field_bit(0) == 1 && LNP_field_bit(1) == 2 && LNP_field_bit(63) == 0x8000000000000000 && LNP_field_bit(64) == 0;
+  out: [1]LNP_Out; out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  bb1: [1]LNP_BindingMeta;
+  pa1 := [1]LNP_Proc.[LNP_Proc.{bindings = bb1[..], current_scope = 1}];
+  st: [1]LNP_Flow;
+  #assert LNP_declare(pa1[..], ns[..], ts[..], "a", 16, AG_Loc.{line = 1}, st[..], 1, out[..]) == 0;
+  #assert LNP_declare(pa1[..], ns[..], ts[..], "b", 16, AG_Loc.{line = 2}, st[..], 0, out[..]) == -1 && out[0].overflow;
+
+  // LNP_is_discharged: consume scalar linear vs consume @linear struct w/ inner linear fields vs non-linear wrapper struct
+  bb: [8]LNP_BindingMeta;
+  pa := [1]LNP_Proc.[LNP_Proc.{bindings = bb[..], current_scope = 1}];
+  out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  st[0] = LNP_Flow.{};
+  id_cs := LNP_declare(pa[..], ns[..], ts[..], "cs", 16, AG_Loc.{line = 1}, st[..], 1, out[..]);
+  id_cp := LNP_declare(pa[..], ns[..], ts[..], "cp", 21, AG_Loc.{line = 2}, st[..], 1, out[..]);
+  id_wp := LNP_declare(pa[..], ns[..], ts[..], "wp", 20, AG_Loc.{line = 3}, st[..], 0, out[..]);
+  #assert LNP_is_discharged(pa[0].bindings[id_cs], st[0].slots[id_cs], true) && !LNP_is_discharged(pa[0].bindings[id_cs], st[0].slots[id_cs], false);
+  #assert !LNP_is_discharged(pa[0].bindings[id_cp], st[0].slots[id_cp], true);
+  st[0].slots[id_cp].moved_fields = 3;
+  #assert LNP_is_discharged(pa[0].bindings[id_cp], st[0].slots[id_cp], true) && !LNP_is_discharged(pa[0].bindings[id_cp], st[0].slots[id_cp], false);
+  st[0].slots[id_wp].moved_fields = 1;
+  #assert !LNP_is_discharged(pa[0].bindings[id_wp], st[0].slots[id_wp], true);
+  st[0].slots[id_wp].moved_fields = 3;
+  #assert LNP_is_discharged(pa[0].bindings[id_wp], st[0].slots[id_wp], false);
+
+  // LNP_join_flows: unreachable arms, Deferred+Deferred stays Deferred, Deferred+Moved becomes Moved, witness_line 0 fallback
+  fa := st[0]; fb := st[0];
+  fa.unreachable = true;
+  #assert LNP_join_flows(pa[..], fa, fb, AG_Loc.{offset = 1}, "'if'", out[..]).slots[id_cs].state == LNP_STATE_LIVE;
+  fa.unreachable = false; fb.unreachable = true;
+  #assert LNP_join_flows(pa[..], fa, fb, AG_Loc.{offset = 2}, "'if'", out[..]).slots[id_cs].state == LNP_STATE_LIVE;
+  fb.unreachable = false;
+  fa.slots[id_cs].state = LNP_STATE_DEFERRED; fb.slots[id_cs].state = LNP_STATE_DEFERRED;
+  #assert LNP_join_flows(pa[..], fa, fb, AG_Loc.{offset = 3}, "'if'", out[..]).slots[id_cs].state == LNP_STATE_DEFERRED;
+  fb.slots[id_cs].state = LNP_STATE_MOVED; fb.slots[id_cs].witness_line = 12; fa.slots[id_cs].witness_line = 0;
+  jm := LNP_join_flows(pa[..], fa, fb, AG_Loc.{offset = 4}, "'if'", out[..]);
+  #assert jm.slots[id_cs].state == LNP_STATE_MOVED && jm.slots[id_cs].witness_line == 12;
+  // Disagreement where a is Live and b is Moved picks sb.witness_line!
+  fa.slots[id_cs].state = LNP_STATE_LIVE;
+  jd := LNP_join_flows(pa[..], fa, fb, AG_Loc.{offset = 5}, "'if'", out[..]);
+  #assert out[0].diag_count == 1 && jd.slots[id_cs].witness_line == 12;
+}
+
+#test "LNP expression evaluators: borrow_read, non_linear, value, partial fields, calls, try, or_else, ifx" {
+  ns: [120]AG_Node;
+  ts: [32]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Tok"};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 16, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 16, next = 0};
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 3};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 5, name = "Pair"};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "LinPair", flags = AG_F_LINEAR_DECL, head = 3};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, decl = 6, name = "LinPair"};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, name = "[]Tok"};
+  ts[20] = AG_Type.{kind = AG_KIND_ARRAY, elem = 16, length = 2, name = "[2]Tok"};
+  ts[21] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 16, name = "Result(int, Tok)"};
+  ts[22] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 16, name = "Tok?"};
+
+  diags: [40]AG_Diag;
+  bytes: [8192]u8;
+  out: [1]LNP_Out;
+  bb: [16]LNP_BindingMeta;
+  pa := [1]LNP_Proc.[LNP_Proc.{bindings = bb[..], current_scope = 1}];
+  st: [1]LNP_Flow;
+  out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+
+  id_t := LNP_declare(pa[..], ns[..], ts[..], "t", 16, AG_Loc.{line = 1}, st[..], 0, out[..]);
+  id_r := LNP_declare(pa[..], ns[..], ts[..], "r", 16, AG_Loc.{line = 2}, st[..], 2, out[..]);
+  id_p := LNP_declare(pa[..], ns[..], ts[..], "p", 17, AG_Loc.{line = 3}, st[..], 0, out[..]);
+  id_lp := LNP_declare(pa[..], ns[..], ts[..], "lp", 18, AG_Loc.{line = 4}, st[..], 0, out[..]);
+  id_rp := LNP_declare(pa[..], ns[..], ts[..], "rp", 17, AG_Loc.{line = 5}, st[..], 2, out[..]);
+  id_arr := LNP_declare(pa[..], ns[..], ts[..], "arr", 20, AG_Loc.{line = 6}, st[..], 0, out[..]);
+  _ = id_r; _ = id_lp; _ = id_rp; _ = id_arr;
+
+  // 1) Move t -> Moved; second move -> E0925; borrow_read moved t -> E0925; Deferred t -> E0925 on move!
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t", type = 16, loc = AG_Loc.{line = 10, offset = 10}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 10, st[..], out[..]);
+  #assert st[0].slots[id_t].state == LNP_STATE_MOVED && out[0].diag_count == 0;
+  ns[10].loc = AG_Loc.{line = 11, offset = 11};
+  LNP_eval_value(pa[..], ns[..], ts[..], 10, st[..], out[..]);
+  #assert out[0].diag_count == 1 && diags[0].message == "use of moved @linear value 't' (previously moved at line 10)";
+  ns[10].loc = AG_Loc.{line = 12, offset = 12};
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 10, st[..], out[..]);
+  #assert out[0].diag_count == 2 && diags[1].message == "use of moved @linear value 't' (moved at line 10)";
+  st[0].slots[id_t].state = LNP_STATE_DEFERRED; st[0].slots[id_t].witness_line = 9;
+  ns[10].loc = AG_Loc.{line = 13, offset = 13};
+  LNP_eval_value(pa[..], ns[..], ts[..], 10, st[..], out[..]);
+  #assert out[0].diag_count == 3 && diags[2].message == "cannot move @linear value 't' because it is already scheduled for consumption by 'defer' at line 9";
+
+  // 2) Global const copy, ref move, #transaction move (blocked outside defer, allowed inside defer!)
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "GC", type = 16, constant = 2, loc = AG_Loc.{offset = 14}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 11, st[..], out[..]);
+  #assert out[0].diag_count == 4 && diags[3].message == "cannot copy global @linear constant 'GC'";
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "r", type = 16, loc = AG_Loc.{offset = 15}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 12, st[..], out[..]);
+  #assert out[0].diag_count == 5 && diags[4].message == "cannot move or copy borrowed 'ref' @linear parameter 'r'";
+  st[0].slots[id_t].state = LNP_STATE_LIVE;
+  pa[0].tx_scope = 1;
+  ns[10].loc = AG_Loc.{offset = 16};
+  LNP_eval_value(pa[..], ns[..], ts[..], 10, st[..], out[..]);
+  #assert out[0].diag_count == 6 && diags[5].message == "cannot move or capture outer @linear binding 't' inside #transaction";
+  pa[0].in_defer = true;
+  LNP_eval_value(pa[..], ns[..], ts[..], 10, st[..], out[..]);
+  #assert st[0].slots[id_t].state == LNP_STATE_MOVED;
+  pa[0].in_defer = false; pa[0].tx_scope = 0;
+
+  // 3) Partial field moves: p.a -> moved_fields=1 -> whole borrow & whole move refused -> double p.a refused -> p.b completes Moved!
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p", type = 17};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "a", a = 13, field_index = 0, type = 16, loc = AG_Loc.{line = 20, offset = 20}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert st[0].slots[id_p].moved_fields == 1 && st[0].slots[id_p].state == LNP_STATE_LIVE;
+  ns[13].loc = AG_Loc.{offset = 21};
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 13, st[..], out[..]);
+  #assert diags[6].message == "cannot borrow 'p' after moving out a @linear field";
+  ns[13].loc = AG_Loc.{offset = 22};
+  LNP_eval_value(pa[..], ns[..], ts[..], 13, st[..], out[..]);
+  #assert diags[7].message == "cannot move 'p' as a whole after moving out one of its @linear fields";
+  ns[14].loc = AG_Loc.{offset = 23};
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert diags[8].message == "use of moved @linear field 'p.a'";
+  ns[14].loc = AG_Loc.{offset = 24};
+  LNP_eval_value(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert diags[9].message == "use of already-moved @linear field 'p.a'";
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "b", a = 13, field_index = 1, type = 16, loc = AG_Loc.{offset = 25}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 15, st[..], out[..]);
+  #assert st[0].slots[id_p].state == LNP_STATE_MOVED;
+
+  // Field move out of ref param, @linear struct outside consume, #transaction, Deferred, aggregate RValue, and index read/borrow!
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "rp", type = 17};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "a", a = 16, field_index = 0, type = 16, loc = AG_Loc.{offset = 26}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 17, st[..], out[..]);
+  #assert diags[10].message == "cannot move @linear field 'a' out of borrowed 'ref' parameter 'rp'";
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "lp", type = 18};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "a", a = 18, field_index = 0, type = 16, loc = AG_Loc.{offset = 27}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 19, st[..], out[..]);
+  #assert diags[11].message == "cannot move @linear field 'a' out of @linear struct 'lp' outside a 'consume' destructor procedure";
+  st[0].slots[id_p] = LNP_Slot.{state = LNP_STATE_LIVE};
+  pa[0].tx_scope = 1;
+  ns[14].loc = AG_Loc.{offset = 28};
+  LNP_eval_value(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert diags[12].message == "cannot move @linear field out of outer binding 'p' inside #transaction";
+  pa[0].tx_scope = 0;
+  st[0].slots[id_p].state = LNP_STATE_DEFERRED;
+  ns[14].loc = AG_Loc.{offset = 29};
+  LNP_eval_value(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert diags[13].message == "cannot move @linear field 'p.a' while 'p' is scheduled for 'defer' cleanup";
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 17, loc = AG_Loc.{offset = 30}};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "a", a = 20, field_index = 0, type = 16, loc = AG_Loc.{offset = 31}};
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 21, st[..], out[..]); // nested borrow_read on temporary -> E0926
+  #assert diags[14].code == "E0926";
+  ns[21].loc = AG_Loc.{offset = 32};
+  LNP_eval_value(pa[..], ns[..], ts[..], 21, st[..], out[..]);
+  #assert diags[15].message == "cannot copy or move @linear field 'a' out of aggregate or union expression";
+
+  // Index borrow_read (ok) vs index eval_value (E0925), slice over linear (E0927), linear view expr (E0927)
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "arr", type = 20};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 22, b = 23, type = 16, loc = AG_Loc.{offset = 33}};
+  prev_dc := out[0].diag_count;
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert out[0].diag_count == prev_dc;
+  LNP_eval_value(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert diags[prev_dc].message == "cannot implicitly copy move-only @linear element out of array or slice";
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 22, b = 23, c = 23, type = 19, loc = AG_Loc.{offset = 34}};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 25, st[..], out[..]);
+  #assert diags[prev_dc + 1].code == "E0927";
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 23, b = 23, c = 23, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 26, st[..], out[..]);
+
+  // Struct literal missing field, array literal omitted elem, some/sum/cast/unary, is_ok/is_err, call pending_call_moves + try, or_else, ifx, &&/||
+  st[0].slots[id_t] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[27] = AG_Node.{kind = AG_TAG_FIELD_INIT, field_index = 0, a = 10};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 17, head = 27, loc = AG_Loc.{offset = 35}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 28, st[..], out[..]);
+  #assert diags[out[0].diag_count - 1].message == "struct literal for 'Pair' omits a move-only @linear field (default initialization is not permitted)";
+  st[0].slots[id_t] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[10].next = 0;
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 20, head = 10, loc = AG_Loc.{offset = 36}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 29, st[..], out[..]);
+  #assert diags[out[0].diag_count - 1].message == "array literal of @linear element type 'Tok' cannot default-fill omitted elements";
+  st[0].slots[id_t] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_SOME, type = 22, a = 10};
+  LNP_eval_value(pa[..], ns[..], ts[..], 30, st[..], out[..]);
+  #assert st[0].slots[id_t].state == LNP_STATE_MOVED;
+
+  // is_ok(r) borrows r; call f(t, try fallible(), 0) catches pending_call_moves leak!
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = LNP_BYTE_IS_OK, head = 12, type = 2};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 31, st[..], out[..]);
+  st[0].slots[id_t] = LNP_Slot.{state = LNP_STATE_LIVE};
+  st[0].slots[id_p] = LNP_Slot.{state = LNP_STATE_MOVED}; // discharge others so we check pending_call_moves message!
+  pa[0].bindings[id_lp].is_linear = false;
+  pa[0].bindings[id_arr].is_linear = false;
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 21};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_TRY, a = 32, type = 11, loc = AG_Loc.{offset = 37}};
+  ns[10].next = 33; ns[33].next = 23; ns[23].next = 0;
+  ns[34] = AG_Node.{kind = AG_TAG_PARAM, op = 2, next = 0}; // 1st param ref? test 0=move first!
+  ns[34].op = 0;
+  ns[35] = AG_Node.{kind = AG_TAG_PROC, head = 34};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 35, head = 10, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 36, st[..], out[..]);
+  #assert diags[out[0].diag_count - 1].message == "early-return 'try' inside call arguments may leak an already-moved @linear argument";
+  ns[10].next = 0;
+
+  // or_else on Result(int, Tok) -> E0926; ifx & &&/|| branch disagreement -> E0926; non-linear array/struct/field/index
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, a = 32, b = 23, type = 11, loc = AG_Loc.{offset = 38}};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 37, st[..], out[..]);
+  #assert diags[out[0].diag_count - 1].message == "'or_else' would discard @linear error payload of type 'Tok'";
+  st[0].slots[id_t] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 35, head = 10, type = 2}; // consumes t and returns bool
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = LNP_TOK_ANDAND, a = 23, b = 38, type = 2, loc = AG_Loc.{offset = 39}};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 39, st[..], out[..]);
+  #assert diags[out[0].diag_count - 1].message == "branches of '&&' disagree on whether @linear binding 't' (declared at line 1) is consumed";
+  st[0].slots[id_t] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = LNP_TOK_OROR, a = 23, b = 38, type = 2, loc = AG_Loc.{offset = 40}};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 39, st[..], out[..]);
+  #assert diags[out[0].diag_count - 1].message == "branches of '||' disagree on whether @linear binding 't' (declared at line 1) is consumed";
+  st[0].slots[id_t] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 23, b = 10, c = 20, type = 16, loc = AG_Loc.{offset = 41}};
+  ns[20].type = 16;
+  LNP_eval_value(pa[..], ns[..], ts[..], 40, st[..], out[..]);
+  #assert diags[out[0].diag_count - 1].message == "branches of 'ifx' disagree on whether @linear binding 't' (declared at line 1) is consumed";
+}
+
+#test "LNP statements, loops, switch arms, contracts, failed_origins, and goals_mode suppression" {
+  ns: [150]AG_Node;
+  ts: [32]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Tok"};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 16, next = 0};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "Box", head = 3};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 4, name = "Box"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, name = "[]Tok"};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, elem = 16, sum_error = 11, name = "Result(Tok, int)"};
+  ts[20] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 16, name = "Tok?"};
+  ns[5] = AG_Node.{kind = AG_TAG_VARIANT, name = "u0", type = 11, value = 0, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_VARIANT, name = "u1", type = 16, value = 1, next = 0};
+  ns[7] = AG_Node.{kind = AG_TAG_UNION, name = "U", head = 5};
+  ts[21] = AG_Type.{kind = AG_KIND_UNION, decl = 7, name = "U"};
+
+  // LNP_switch_arm_payload_type: Result ok/err/other, Optional some/other, Union by name & by sum_variant/tag_value
+  ns[8] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "ok", sum_variant = -1};
+  ns[9] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "err", sum_variant = -1};
+  ns[10] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "some", sum_variant = -1};
+  ns[11] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "", sum_variant = 1};
+  ns[12] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "none", sum_variant = -1, value = 99};
+  #assert LNP_switch_arm_payload_type(ns[..], ts[..], 19, 8) == 16 && LNP_switch_arm_payload_type(ns[..], ts[..], 19, 9) == 11;
+  #assert LNP_switch_arm_payload_type(ns[..], ts[..], 20, 10) == 16 && LNP_switch_arm_payload_type(ns[..], ts[..], 20, 12) == 1;
+  #assert LNP_switch_arm_payload_type(ns[..], ts[..], 21, 11) == 16 && LNP_switch_arm_payload_type(ns[..], ts[..], 21, 12) == 1;
+
+  diags: [64]AG_Diag;
+  bytes: [16384]u8;
+  out: [1]LNP_Out;
+  bb: [32]LNP_BindingMeta;
+  pa := [1]LNP_Proc.[LNP_Proc.{bindings = bb[..], current_scope = 1}];
+  st: [1]LNP_Flow;
+  out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+
+  // VAR: linear view, uninit (= ---), default init, initialized
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "lv", type = 18, loc = AG_Loc.{offset = 1}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 15, st[..], out[..]);
+  #assert diags[0].message == "local 'lv' cannot have slice view type '[]Tok' over move-only @linear elements";
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "u", type = 16, flags = AG_F_FLAG, loc = AG_Loc.{line = 2, offset = 2}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 16, st[..], out[..]);
+  #assert diags[1].message == "cannot leave move-only @linear binding 'u' uninitialized ('= ---')";
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "d", type = 16, loc = AG_Loc.{line = 3, offset = 3}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 17, st[..], out[..]);
+  #assert diags[2].message == "cannot default-initialize move-only @linear binding 'd' of type 'Tok'";
+
+  // ASSIGN: ref mutation (via field.index), #transaction reassign, live overwrite E0926, deferred reassign E0925, index store E0927, field overwrite E0926 & field restore!
+  id_r := LNP_declare(pa[..], ns[..], ts[..], "rf", 17, AG_Loc.{line = 4}, st[..], 2, out[..]);
+  id_b := LNP_declare(pa[..], ns[..], ts[..], "bx", 17, AG_Loc.{line = 5}, st[..], 0, out[..]);
+  _ = id_r;
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "rf", type = 17};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "a", a = 20, type = 11, loc = AG_Loc.{offset = 4}};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 21, a = 22, loc = AG_Loc.{offset = 5}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 23, st[..], out[..]);
+  #assert diags[3].message == "cannot mutate borrowed 'ref' parameter 'rf'";
+
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 16}; // fresh Tok RValue
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "u", type = 16};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 25, a = 24, loc = AG_Loc.{line = 6, offset = 6}};
+  pa[0].tx_scope = 1;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 26, st[..], out[..]);
+  pa[0].tx_scope = 0;
+  #assert diags[4].message == "cannot reassign outer @linear binding 'u' inside #transaction";
+  #assert diags[5].message == "assigning to 'u' overwrites an unconsumed @linear value (declared at line 2)";
+  st[0].slots[1].state = LNP_STATE_DEFERRED; st[0].slots[1].witness_line = 7;
+  ns[26].loc = AG_Loc.{line = 8, offset = 8};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 26, st[..], out[..]);
+  #assert diags[6].message == "cannot reassign 'u' while scheduled for cleanup by 'defer' at line 7";
+
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 22, b = 22, type = 16};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 27, a = 24, loc = AG_Loc.{offset = 9}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 28, st[..], out[..]);
+  #assert diags[7].message == "cannot store move-only @linear value into an indexed array or slice slot";
+
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "bx", type = 17};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "a", a = 29, field_index = 0, type = 16};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 30, a = 24, loc = AG_Loc.{offset = 10}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 31, st[..], out[..]);
+  #assert diags[8].message == "assigning to 'bx.a' overwrites an unconsumed @linear field";
+  st[0].slots[id_b].moved_fields = 1;
+  ns[31].loc = AG_Loc.{offset = 11};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 31, st[..], out[..]);
+  #assert st[0].slots[id_b].moved_fields == 0 && st[0].slots[id_b].state == LNP_STATE_LIVE;
+
+  // STMT_EXPR: `_ = ...` vs ignored return; DEFER in nested block promoting outer binding to Moved on block exit; ASSERT false!
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 24, flags = AG_F_FLAG, loc = AG_Loc.{offset = 12}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 32, st[..], out[..]);
+  #assert diags[9].message == "cannot discard move-only @linear value of type 'Tok' with '_ = ...'";
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 24, flags = 0, loc = AG_Loc.{offset = 13}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 32, st[..], out[..]);
+  #assert diags[10].message == "move-only @linear return value of type 'Tok' is ignored without being consumed";
+
+  // Nested block with `defer consume(u)` -> at block exit, `u` transitions from Deferred to Moved!
+  ns[33] = AG_Node.{kind = AG_TAG_PARAM, op = 1};
+  ns[34] = AG_Node.{kind = AG_TAG_PROC, head = 33};
+  ns[25].next = 0;
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 34, head = 25, type = 1};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 35};
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 36, loc = AG_Loc.{line = 9}};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 37};
+  st[0].slots[1] = LNP_Slot.{state = LNP_STATE_LIVE};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 38, st[..], out[..]);
+  #assert st[0].slots[1].state == LNP_STATE_MOVED;
+
+  // SWITCH (arm missing binding, '_' binding, named binding), WHILE (2-iter double move + while true), FOR_RANGE/EACH, TRANSACTION, LEASE, PARALLEL_FOR
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 19}; // Result(Tok, int)
+  ns[41] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "ok", sum_variant = -1, a = 0, loc = AG_Loc.{offset = 20}, next = 42};
+  ns[43] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "_", type = 16, loc = AG_Loc.{offset = 21}};
+  ns[42] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "ok", sum_variant = -1, a = 43, loc = AG_Loc.{offset = 22}, next = 44};
+  ns[45] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "e", type = 11, loc = AG_Loc.{offset = 23}};
+  ns[44] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "err", sum_variant = -1, a = 45, next = 0};
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 40, head = 41, loc = AG_Loc.{offset = 24}};
+  dc0 := out[0].diag_count;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 46, st[..], out[..]);
+  #assert diags[dc0].message == "switch arm 'ok' drops @linear payload of type 'Tok' without binding and consuming it";
+  #assert diags[dc0 + 1].message == "cannot discard @linear payload with '_' in switch arm 'ok'";
+
+  // WHILE `while true { consume(u); }` catches 2nd-iteration E0925 without branch-disagree E0926!
+  st[0].slots[1] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[47] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1, type = 2};
+  ns[25].loc = AG_Loc.{line = 30, offset = 30};
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 47, c = 36, loc = AG_Loc.{offset = 31}};
+  dc1 := out[0].diag_count;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 48, st[..], out[..]);
+  #assert out[0].diag_count == dc1 + 1 && diags[dc1].code == "E0925";
+
+  // FOR_EACH over linear array -> E0925 + name2, LEASE, PARALLEL_FOR, TRANSACTION, ASSERT false + BREAK/CONTINUE/RETURN
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 16, loc = AG_Loc.{offset = 32}};
+  ns[50] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "idx", type = 11, a = 49, c = 0, loc = AG_Loc.{offset = 33}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 50, st[..], out[..]);
+  #assert diags[out[0].diag_count - 1].message == "cannot iterate by copy over move-only @linear elements in 'for'";
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", type = 11, a = 22, b = 22, c = 52, loc = AG_Loc.{offset = 34}};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_CONTINUE, loc = AG_Loc.{offset = 35}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 51, st[..], out[..]);
+  ns[53] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "ls", type = 11, a = 22, b = 22, c = 0, loc = AG_Loc.{offset = 36}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 53, st[..], out[..]);
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "pi", type = 11};
+  ns[55] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 22, b = 22, d = 22, head = 54, c = 56, loc = AG_Loc.{offset = 37}};
+  ns[56] = AG_Node.{kind = AG_TAG_STMT_BREAK, loc = AG_Loc.{offset = 38}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 55, st[..], out[..]);
+  ns[57] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION, c = 0};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 57, st[..], out[..]);
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 0, type = 2};
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 58};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 59, st[..], out[..]);
+  #assert st[0].unreachable;
+  st[0].unreachable = false;
+  st[0].slots[0].state = LNP_STATE_MOVED; st[0].slots[1].state = LNP_STATE_MOVED; st[0].slots[2].state = LNP_STATE_MOVED; st[0].slots[id_b].state = LNP_STATE_MOVED;
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 22, loc = AG_Loc.{offset = 39}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 60, st[..], out[..]);
+  #assert st[0].unreachable;
+
+  // Full LNP_admit: contracts (old(linear) + call move), param/ret linear view, failed_origins dedup, and goals_mode + hole E0926 suppression on proc & #test!
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_OLD, type = 16, a = 22, loc = AG_Loc.{offset = 70}};
+  ns[71] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 34, head = 25, type = 2, next = 0};
+  ns[72] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 70, b = 71, type = 2};
+  ns[73] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 72};
+  ns[74] = AG_Node.{kind = AG_TAG_PARAM, name = "vp", type = 18, loc = AG_Loc.{offset = 74}};
+  ns[75] = AG_Node.{kind = AG_TAG_PROC, name = "sig_bad", type = 18, head = 74, contract_head = 73, flags = AG_F_FLAG2, loc = AG_Loc.{offset = 75}, next = 76};
+  // Two instances sharing origin 99 -> only 1st instance reports!
+  ns[77] = AG_Node.{kind = AG_TAG_PARAM, name = "tk", type = 16, loc = AG_Loc.{line = 1, offset = 77}};
+  ns[78] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11};
+  ns[79] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 78};
+  ns[76] = AG_Node.{kind = AG_TAG_PROC, name = "inst1", origin = 99, type = 1, head = 77, b = 79, loc = AG_Loc.{offset = 76}, next = 0};
+  ns[80] = AG_Node.{kind = AG_TAG_PROC, name = "inst2", origin = 99, type = 1, head = 77, b = 79, loc = AG_Loc.{offset = 80}, chain = 0};
+  ns[81] = AG_Node.{kind = AG_TAG_PROC, name = "chk_p", type = 1, head = 77, b = 79, loc = AG_Loc.{offset = 81}};
+  ns[82] = AG_Node.{kind = AG_TAG_CHECK, a = 81, next = 0};
+  ns[76].next = 82;
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 75, chain = 80};
+
+  ra1 := LNP_admit(ns[..], ts[..], true, false, diags[..], bytes[..]);
+  #assert !ra1.ok && ra1.diag_count == 6; // vp, ret, old, contract call, inst1 (inst2 skipped via failed_origins!), chk_p
+  // With goals_mode = true, inst1 & chk_p have ?_ hole so their E0926 unconsumed diagnostics are suppressed -> only 4 E0927/E0925 remain!
+  ra2 := LNP_admit(ns[..], ts[..], true, true, diags[..], bytes[..]);
+  #assert !ra2.ok && ra2.diag_count == 4;
+}
+
+#test "LNP id==1 and boundary pin-downs across types, declarations, lookup, discharge, join, and expressions" {
+  ns: [120]AG_Node;
+  ts: [36]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+
+  // tid==1, decl==1, m==1, [1]Tok vs [0]Tok, union with LINEAR_DECL flag (must be false if variants non-linear!), 65 fields mask cap
+  ts1 := [3]AG_Type.[AG_Type.{}, AG_Type.{kind = AG_KIND_STRUCT, decl = 1}, AG_Type.{kind = AG_KIND_VIEW, elem = 1}];
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, flags = AG_F_LINEAR_DECL};
+  #assert LNP_type_is_linear(ns[..], ts1[..], 1) && LNP_type_contains_linear_view(ns[..], ts1[..], 2);
+  // Struct at decl=1 with non-linear field 2 -> linear field 1? Put struct at 2, field at 1!
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, type = 16, next = 0};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, head = 1};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "Tok"};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "HasF1"};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 16, length = 1, name = "[1]Tok"};
+  ns[4] = AG_Node.{kind = AG_TAG_UNION, flags = AG_F_LINEAR_DECL, head = 0}; // union with empty variants -> false even if flag set!
+  ts[19] = AG_Type.{kind = AG_KIND_UNION, decl = 4};
+  #assert LNP_type_is_linear(ns[..], ts[..], 17) && LNP_type_is_linear(ns[..], ts[..], 18) && !LNP_type_is_linear(ns[..], ts[..], 19);
+  #assert LNP_struct_linear_field_mask(ns[..], ts[..], 17) == 1;
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, type = 20, next = 0};
+  ts[20] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, name = "[]Tok"};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, type = 20, next = 0};
+  #assert LNP_type_contains_linear_view(ns[..], ts[..], 21);
+  // m==1 in LNP_type_has_view_of_linear & 65 fields in LNP_struct_linear_field_mask
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, type = 20, next = 0};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, head = 1};
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2};
+  #assert LNP_type_contains_linear_view(ns[..], ts[..], 22);
+  for k: 0..<65 {
+    ns[40 + k] = AG_Node.{kind = AG_TAG_FIELD, type = 16, next = ifx k < 64 then 41 + k else 0};
+  }
+  ns[39] = AG_Node.{kind = AG_TAG_STRUCT, head = 40};
+  ts[23] = AG_Type.{kind = AG_KIND_STRUCT, decl = 39};
+  #assert LNP_struct_linear_field_mask(ns[..], ts[..], 23) == 0xFFFFFFFFFFFFFFFF;
+
+  // LNP_expr_is_const_false: eid==1, e.a==1, e.a==0 when ns[0] poisoned, op!=BANG, a.kind!=BOOL
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 0};
+  #assert LNP_expr_is_const_false(ns[..], 1);
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = LNP_TOK_BANG, a = 1};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = LNP_TOK_BANG, a = 0};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 35, a = 1};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = LNP_TOK_BANG, a = 9};
+  #assert LNP_expr_is_const_false(ns[..], 6) && !LNP_expr_is_const_false(ns[..], 7) && !LNP_expr_is_const_false(ns[..], 8) && !LNP_expr_is_const_false(ns[..], 10);
+  ns[0] = AG_Node.{};
+
+  // LNP_check_struct_decl: fn.b==1 on non-linear OK, fn.b==1 on linear E0927; non-struct with GENERIC on head & chain ignored!
+  diags: [64]AG_Diag;
+  bytes: [16384]u8;
+  out: [1]LNP_Out; out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, name = "ok_i", type = 11, b = 1, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, name = "bad_t", type = 16, b = 1, loc = AG_Loc.{offset = 1}, next = 0};
+  ns[13] = AG_Node.{kind = AG_TAG_STRUCT, name = "SDef", head = 11, next = 14};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "g_p", flags = AG_F_GENERIC, head = 11, next = 0}; // non-struct w/ GENERIC!
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, name = "i_p", head = 11, chain = 0}; // non-struct on chain!
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 13, chain = 15};
+  // Note ns[1] is FILE; use ns[16] as default expr and test fn.b==1 separately on LNP_check_struct_decl!
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[11].b = 16; ns[12].b = 16;
+  LNP_check_declarations(ns[..], ts[..], out[..]);
+  #assert out[0].diag_count == 1;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[12].b = 1; ns[12].loc = AG_Loc.{offset = 2};
+  LNP_check_struct_decl(ns[..], ts[..], 13, out[..]);
+  #assert out[0].diag_count == 2;
+
+  // LNP_lookup (2 bindings + shadowing), LNP_declare (@linear struct at decl=1), LNP_check_unwound_scopes, LNP_pop_scope, LNP_join_flows
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, flags = AG_F_LINEAR_DECL};
+  ts[24] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, name = "Tok1"};
+  ns[20] = AG_Node.{kind = AG_TAG_FIELD, name = "f0", type = 16, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_FIELD, name = "f1", type = 16, next = 0};
+  ns[22] = AG_Node.{kind = AG_TAG_STRUCT, name = "P2", head = 20};
+  ts[25] = AG_Type.{kind = AG_KIND_STRUCT, decl = 22, name = "P2"};
+
+  bb: [8]LNP_BindingMeta;
+  pa := [1]LNP_Proc.[LNP_Proc.{bindings = bb[..], current_scope = 1}];
+  st: [1]LNP_Flow;
+  out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  b0 := LNP_declare_local(pa[..], ns[..], ts[..], "x", 24, AG_Loc.{line = 1}, st[..], out[..]);
+  pa[0].current_scope = 2;
+  b1 := LNP_declare_local(pa[..], ns[..], ts[..], "x", 11, AG_Loc.{line = 2}, st[..], out[..]); // shadows x with non-linear!
+  b2 := LNP_declare(pa[..], ns[..], ts[..], "r", 24, AG_Loc.{line = 3}, st[..], 2, out[..]);
+  b3 := LNP_declare_local(pa[..], ns[..], ts[..], "p", 25, AG_Loc.{line = 4}, st[..], out[..]);
+  #assert b0 == 0 && b1 == 1 && b2 == 2 && LNP_lookup(pa[..], "x") == 1 && LNP_lookup(pa[..], "p") == 3 && LNP_lookup(pa[..], "z") == -1;
+  #assert pa[0].bindings[0].is_linear_struct && !pa[0].bindings[0].is_consume_param;
+  // Unwound scopes: unreachable -> 0 diags; reachable with min_keep_scope=2 -> 0 diags (p is at 2); min_keep_scope=1 -> reports p (b0 shadowed!)
+  st[0].unreachable = true;
+  LNP_check_unwound_scopes(pa[..], st[..], 0, AG_Loc.{offset = 10}, "'break'", false, out[..]);
+  #assert out[0].diag_count == 0;
+  st[0].unreachable = false;
+  LNP_check_unwound_scopes(pa[..], st[..], 2, AG_Loc.{offset = 11}, "'break'", false, out[..]);
+  #assert out[0].diag_count == 0;
+  LNP_check_unwound_scopes(pa[..], st[..], 1, AG_Loc.{offset = 12}, "'break'", false, out[..]);
+  #assert out[0].diag_count == 1; // only p reported, shadowed b0 & ref b2 & non-linear b1 skipped!
+
+  // Join flows: field mask 1 | 2 == 3, scope_depth > current_scope skipped, pop_scope i==0 deferred with matching vs non-matching scope
+  pa[0].current_scope = 1; // b3 is at scope 2 > 1 -> skipped by join!
+  fa := st[0]; fb := st[0];
+  fb.slots[b3].state = LNP_STATE_MOVED;
+  _ = LNP_join_flows(pa[..], fa, fb, AG_Loc.{offset = 13}, "'if'", out[..]);
+  #assert out[0].diag_count == 1;
+  pa[0].current_scope = 2;
+  fa.slots[b3] = LNP_Slot.{moved_fields = 1};
+  fb.slots[b3] = LNP_Slot.{moved_fields = 2};
+  j3 := LNP_join_flows(pa[..], fa, fb, AG_Loc.{offset = 14}, "'if'", out[..]);
+  #assert out[0].diag_count == 2 && j3.slots[b3].state == LNP_STATE_MOVED && j3.slots[b3].moved_fields == 3;
+  // LNP_pop_scope: b0 at index 0 deferred at scope 3 (stays DEFERRED when leaving 2!) vs scope 2 (becomes MOVED!)
+  st[0].slots[0] = LNP_Slot.{state = LNP_STATE_DEFERRED, defer_scope = 3};
+  st[0].slots[b3].state = LNP_STATE_MOVED;
+  LNP_pop_scope(pa[..], st[..], AG_Loc.{offset = 15}, 1, out[..]);
+  #assert pa[0].bind_n == 1 && pa[0].current_scope == 1 && st[0].slots[0].state == LNP_STATE_DEFERRED;
+  pa[0].current_scope = 2;
+  st[0].slots[0].defer_scope = 2;
+  LNP_pop_scope(pa[..], st[..], AG_Loc.{offset = 16}, 1, out[..]);
+  #assert pa[0].current_scope == 1 && st[0].slots[0].state == LNP_STATE_MOVED;
+
+  // Expression sub-slot probes with ns[1] = bad_view (kills both call-removed AND 0->1!)
+  pa[0].bind_n = 0; pa[0].current_scope = 1;
+  st[0] = LNP_Flow.{};
+  out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  id0 := LNP_declare(pa[..], ns[..], ts[..], "r0", 24, AG_Loc.{line = 1}, st[..], 2, out[..]);
+  id1 := LNP_declare_local(pa[..], ns[..], ts[..], "p0", 25, AG_Loc.{line = 2}, st[..], out[..]);
+  _ = id0;
+  // LNP_check_place_not_ref_mutated: cur==1 slice -> ident r0 (id==0!), constant!=0 ignored, non-ref p0 ignored
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "r0", type = 24};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 25, loc = AG_Loc.{offset = 20}};
+  LNP_check_place_not_ref_mutated(pa[..], ns[..], 1, out[..]);
+  #assert out[0].diag_count == 1;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "r0", loc = AG_Loc.{offset = 21}};
+  LNP_check_place_not_ref_mutated(pa[..], ns[..], 1, out[..]);
+  #assert out[0].diag_count == 2;
+  ns[1].constant = 2; ns[1].loc.offset = 22;
+  LNP_check_place_not_ref_mutated(pa[..], ns[..], 1, out[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", loc = AG_Loc.{offset = 23}};
+  LNP_check_place_not_ref_mutated(pa[..], ns[..], 1, out[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "unk", loc = AG_Loc.{offset = 24}};
+  LNP_check_place_not_ref_mutated(pa[..], ns[..], 1, out[..]);
+  #assert out[0].diag_count == 2;
+
+  // Call args: proc==1 with 2 params (mode 2 ref, mode 0 move), plus 3rd extra arg (prm==0!) + pending_call_moves restored to 0!
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, head = 26};
+  ns[26] = AG_Node.{kind = AG_TAG_PARAM, op = 2, next = 27};
+  ns[27] = AG_Node.{kind = AG_TAG_PARAM, op = 0, next = 0};
+  st[0].slots[id1] = LNP_Slot.{moved_fields = 1}; // borrowing p0 in arg0 emits E0925!
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 25, loc = AG_Loc.{offset = 30}, next = 29};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "f1", a = 32, field_index = 1, type = 16, loc = AG_Loc.{line = 7, offset = 31}, next = 30};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 25};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 20, loc = AG_Loc.{offset = 32}, next = 0}; // 3rd arg bad_view!
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, head = 28, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 31, st[..], out[..]);
+  #assert out[0].diag_count == 4 && st[0].slots[id1].state == LNP_STATE_MOVED && st[0].slots[id1].witness_line == 7 && pa[0].pending_call_moves == 0;
+  // Now a `try` with pending_call_moves == 0 does NOT emit call-arg leak (kills > 0 -> >= 0)!
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 20, loc = AG_Loc.{offset = 33}};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_TRY, a = 33, type = 11, loc = AG_Loc.{offset = 34}};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 34, st[..], out[..]);
+  #assert out[0].diag_count == 5 && diags[4].code == "E0927"; // bad_view evaluated, NO E0926!
+}
+
+#test "LNP exhaustive sub-slot probes across borrow_read, non_linear, value, stmts, contracts, and admit" {
+  ns: [160]AG_Node;
+  ts: [32]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Tok"};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 16, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 16, next = 0};
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 3};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 5, name = "Pair"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, name = "[]Tok"};
+  ts[19] = AG_Type.{kind = AG_KIND_ARRAY, elem = 16, length = 2, name = "[2]Tok"};
+  ts[20] = AG_Type.{kind = AG_KIND_RESULT, elem = 16, sum_error = 11, name = "Result(Tok, int)"};
+
+  diags: [128]AG_Diag;
+  bytes: [32768]u8;
+  out: [1]LNP_Out; out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  bb: [16]LNP_BindingMeta;
+  pa := [1]LNP_Proc.[LNP_Proc.{bindings = bb[..], current_scope = 1}];
+  st: [1]LNP_Flow;
+  id0 := LNP_declare_local(pa[..], ns[..], ts[..], "t0", 16, AG_Loc.{line = 1}, st[..], out[..]);
+  id1 := LNP_declare_local(pa[..], ns[..], ts[..], "p0", 17, AG_Loc.{line = 2}, st[..], out[..]);
+  off := 100;
+
+  // 1) borrow_read, non_linear, and eval_value sub-slots using ns[1] = bad_view!
+  st[0].unreachable = true;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = off}};
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 1, st[..], out[..]);
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 1, st[..], out[..]);
+  LNP_eval_value(pa[..], ns[..], ts[..], 1, st[..], out[..]);
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 0, st[..], out[..]);
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 0, st[..], out[..]);
+  LNP_eval_value(pa[..], ns[..], ts[..], 0, st[..], out[..]);
+  #assert out[0].diag_count == 0;
+  st[0].unreachable = false;
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 1, st[..], out[..]);
+  off += 1; ns[1].loc.offset = off;
+  LNP_eval_value(pa[..], ns[..], ts[..], 1, st[..], out[..]);
+  #assert out[0].diag_count == 2; // both delegated non-linear eid==1 to LNP_eval_non_linear!
+
+  // borrow_read: constant ident -> RValue E0926; field on e.a==1; index on e.a==1 & e.b==1; moved_fields bit 1 vs bit 0!
+  st[0].slots[id1] = LNP_Slot.{moved_fields = 2}; // bit 1 moved, bit 0 STILL LIVE!
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 17};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "a", a = 10, field_index = 0, type = 16, loc = AG_Loc.{offset = 110}};
+  dc := out[0].diag_count;
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 11, st[..], out[..]);
+  #assert out[0].diag_count == dc; // bit 0 is NOT moved (kills & -> | and == -> !=)!
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 17};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "b", a = 1, field_index = 1, type = 16, loc = AG_Loc.{offset = 111}};
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 11, st[..], out[..]);
+  #assert out[0].diag_count == dc + 1;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 19, name = "a_tmp", constant = 2, loc = AG_Loc.{offset = 112}};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 113}};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 1, b = 12, type = 16, loc = AG_Loc.{offset = 114}};
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 13, st[..], out[..]);
+  #assert out[0].diag_count == dc + 4; // const copy E0927 + temp E0926 + index rhs E0927!
+
+  // non_linear: FIELD.a=1, INDEX.{a=1,b=1}, SLICE.{a=1,b=1,c=1}, is_err(head=1), 0-arg & 2-arg is_ok, IFX.{a,b,c}, &&.a, BINARY.{a,b}, ARRAY, STRUCT!
+  dc = out[0].diag_count;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 120}, next = 0};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 1, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  ns[1].loc.offset = 121;
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 122}};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 1, b = 15, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  ns[1].loc.offset = 123; ns[15].loc.offset = 124;
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 125}};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 1, b = 15, c = 16, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert out[0].diag_count == dc + 6;
+  // is_err(head=1) vs 0-arg & 2-arg is_ok
+  ns[1].loc.offset = 126; ns[1].next = 0;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = LNP_BYTE_IS_ERR, head = 1, type = 2};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert out[0].diag_count == dc + 7;
+  ns[1].loc.offset = 127; ns[1].next = 15;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = LNP_BYTE_IS_OK, head = 1, type = 2};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  ns[14].head = 0;
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert out[0].diag_count == dc + 7; // 2-arg and 0-arg ignored!
+  // IFX (non-linear), &&.a, arithmetic BINARY.{a,b}, ARRAY(head=1), STRUCT(fi=1)!
+  ns[1].next = 0; ns[1].loc.offset = 128; ns[15].loc.offset = 129; ns[16].loc.offset = 130;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 1, b = 15, c = 16, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  ns[1].loc.offset = 131; ns[15].loc.offset = 132;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = LNP_TOK_ANDAND, a = 1, b = 15, type = 2};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  ns[1].loc.offset = 133; ns[15].loc.offset = 134;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 1, b = 15, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  ns[1].loc.offset = 135; ns[1].next = 15; ns[15].loc.offset = 136; ns[15].next = 0;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 1, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 15, next = 0}; ns[15].loc.offset = 137;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 1, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert out[0].diag_count == dc + 17;
+
+  // eval_value: complete Pair struct literal (0 errors!), complete [2]Tok array literal (consumes both!), linear TRY, OR_ELSE, IFX, fallback linear expr!
+  dc = out[0].diag_count;
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 16, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16, loc = AG_Loc.{line = 5, offset = 140}, next = 0};
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[22] = AG_Node.{kind = AG_TAG_FIELD_INIT, field_index = 0, a = 20, next = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_FIELD_INIT, field_index = 1, a = 21, next = 0};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 17, head = 22, loc = AG_Loc.{offset = 141}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert out[0].diag_count == dc && st[0].slots[id0].state == LNP_STATE_MOVED;
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 19, head = 20, loc = AG_Loc.{offset = 142}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 25, st[..], out[..]);
+  #assert out[0].diag_count == dc && st[0].slots[id0].state == LNP_STATE_MOVED;
+  // Linear TRY, OR_ELSE (Result(Tok, int)), IFX (.a, .b, .c), INDEX (.a, .b), aggregate FIELD (.a)!
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_MOVED}; st[0].slots[id1] = LNP_Slot.{state = LNP_STATE_MOVED};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 20, loc = AG_Loc.{offset = 143}};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_TRY, a = 1, type = 16, loc = AG_Loc.{offset = 144}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 26, st[..], out[..]); // moves t0 -> E0925 since t0 already moved!
+  ns[1].loc.offset = 145;
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16, loc = AG_Loc.{offset = 146}};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, a = 1, b = 27, type = 16, loc = AG_Loc.{offset = 147}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 26, st[..], out[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 148}};
+  ns[27].loc.offset = 149;
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16, loc = AG_Loc.{offset = 150}};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 1, b = 27, c = 28, type = 16, loc = AG_Loc.{offset = 151}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 26, st[..], out[..]);
+  ns[1].loc.offset = 152;
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "a", a = 1, field_index = 0, type = 16, loc = AG_Loc.{offset = 153}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 26, st[..], out[..]);
+  ns[1].loc.offset = 154; ns[15].loc.offset = 155;
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 1, b = 15, type = 16, loc = AG_Loc.{offset = 156}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 26, st[..], out[..]);
+  ns[1].loc.offset = 157;
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_RUN, a = 1, type = 16}; // default branch in eval_value!
+  LNP_eval_value(pa[..], ns[..], ts[..], 26, st[..], out[..]);
+  #assert out[0].diag_count == dc + 12;
+
+  // Contracts: ifx(.c), ARRAY(.head), 2-param proc (ref ok, val RValue type label!), proc==1, stack overflow
+  ns[30] = AG_Node.{kind = AG_TAG_PARAM, op = 2, next = 31};
+  ns[31] = AG_Node.{kind = AG_TAG_PARAM, op = 0, next = 0};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, head = 30};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16, next = 33}; // arg0 ref -> OK!
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 16, loc = AG_Loc.{offset = 160}, next = 0}; // arg1 RValue -> label "Tok"!
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, head = 32, type = 2};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_OLD, type = 16, loc = AG_Loc.{offset = 161}};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 35, type = 2};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 34, b = 23, c = 36, type = 2};
+  cstk: [32]int;
+  dc = out[0].diag_count;
+  LNP_check_contract_expr(ns[..], ts[..], cstk[..], 37, out[..]);
+  #assert out[0].diag_count == dc + 2 && diags[dc].message == "contract expression cannot move or consume @linear value 'Tok'";
+  LNP_check_contract_expr(ns[..], ts[..], cstk[0..<1], 37, out[..]);
+  #assert out[0].overflow;
+
+  // Admit discovery: positive clean @linear file (ok == true!), head discovery after non-linear struct, chain discovery, chain proc, failed_origins overflow!
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 40, chain = 0};
+  ns[40] = AG_Node.{kind = AG_TAG_STRUCT, name = "Plain", next = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL, next = 41};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns[41] = AG_Node.{kind = AG_TAG_PROC, name = "clean_fn", type = 1, b = 42, next = 0};
+  ok_res := LNP_admit(ns[..], ts[..], false, false, diags[..], bytes[..]);
+  #assert ok_res.ok && ok_res.diag_count == 0 && !ok_res.capacity_exceeded;
+  // Chain discovery when head has no @linear struct + chain concrete proc failing!
+  ns[40].next = 0;
+  ns[2].next = 0; ns[2].chain = 43;
+  ns[44] = AG_Node.{kind = AG_TAG_PARAM, name = "tk", type = 16, loc = AG_Loc.{line = 1, offset = 170}};
+  ns[43] = AG_Node.{kind = AG_TAG_PROC, name = "chain_p", type = 1, head = 44, b = 42, loc = AG_Loc.{offset = 171}, chain = 0};
+  ns[1].chain = 2;
+  ch_res := LNP_admit(ns[..], ts[..], false, false, diags[..], bytes[..]);
+  #assert !ch_res.ok && ch_res.diag_count == 1;
+}
+
+#test "LNP statement & loop sub-slot probes, scoped body loc, break/continue scopes, and origin overflow" {
+  ns: [160]AG_Node;
+  ts: [28]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "Tok"};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 16, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 16, next = 0};
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 3};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 5, name = "Pair"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, name = "[]Tok"};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, elem = 16, sum_error = 11, name = "Result(Tok, int)"};
+
+  diags: [128]AG_Diag;
+  bytes: [32768]u8;
+  out: [1]LNP_Out; out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  bb: [16]LNP_BindingMeta;
+  pa := [1]LNP_Proc.[LNP_Proc.{bindings = bb[..], current_scope = 1}];
+  st: [1]LNP_Flow;
+
+  // sid==0 & unreachable guards on LNP_check_stmt, plus sid==1!
+  LNP_check_stmt(pa[..], ns[..], ts[..], 0, st[..], out[..]);
+  st[0].unreachable = true;
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v", type = 18, loc = AG_Loc.{offset = 1}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 1, st[..], out[..]);
+  #assert out[0].diag_count == 0;
+  st[0].unreachable = false;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 1, st[..], out[..]);
+  #assert out[0].diag_count == 1 && pa[0].bind_n == 1;
+  pa[0].bind_n = 0;
+
+  // Initialized linear VAR consumes source & initialized non-linear VAR evaluates s.a!
+  id0 := LNP_declare_local(pa[..], ns[..], ts[..], "t0", 16, AG_Loc.{line = 1}, st[..], out[..]);
+  id1 := LNP_declare_local(pa[..], ns[..], ts[..], "p0", 17, AG_Loc.{line = 2}, st[..], out[..]);
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16, loc = AG_Loc.{line = 3, offset = 2}};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "t1", type = 16, a = 10, loc = AG_Loc.{line = 3, offset = 3}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 11, st[..], out[..]);
+  #assert st[0].slots[id0].state == LNP_STATE_MOVED && st[0].slots[2].state == LNP_STATE_LIVE;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 4}};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "ni", type = 11, a = 1, loc = AG_Loc.{offset = 5}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 12, st[..], out[..]);
+  #assert out[0].diag_count == 2;
+  pa[0].bind_n = 2;
+
+  // ASSIGN: id==0 (`t0`) reassigned when moved -> resets state=LIVE, witness_line, moved_fields=0! Plus s.c==1, INDEX.{a,b,s.a}, FIELD.{a=1, s.a} on 2-field Pair, aggregate target, non-linear!
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_MOVED, moved_fields = 3};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 16};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 1, a = 13, loc = AG_Loc.{line = 12, offset = 6}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert out[0].diag_count == 2 && st[0].slots[id0].state == LNP_STATE_LIVE && st[0].slots[id0].witness_line == 12 && st[0].slots[id0].moved_fields == 0;
+  // Also consuming RHS `t0 = id(t0)` evaluates s.a BEFORE overwrite check!
+  ns[15] = AG_Node.{kind = AG_TAG_PARAM, op = 1};
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, head = 15};
+  ns[10].next = 0;
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 16, head = 10, type = 16};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 1, a = 17, loc = AG_Loc.{line = 13, offset = 7}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert out[0].diag_count == 2 && st[0].slots[id0].state == LNP_STATE_LIVE;
+
+  // INDEX assign evaluates tgt.a, tgt.b, and s.a!
+  dc := out[0].diag_count;
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 10}};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 11}};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 18, b = 19, type = 16};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 20, a = 10, loc = AG_Loc.{offset = 12}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert out[0].diag_count == dc + 3 && st[0].slots[id0].state == LNP_STATE_MOVED;
+
+  // FIELD assign on `p0` (`moved_fields = 3` -> assign `p0.a = t0` clears bit 0 leaving `moved_fields == 2` and `state == LIVE`!) + fallback aggregate target + non-linear assign!
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  st[0].slots[id1] = LNP_Slot.{state = LNP_STATE_MOVED, moved_fields = 3};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 17};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "a", a = 1, field_index = 0, type = 16};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 21, a = 10, loc = AG_Loc.{offset = 13}};
+  dc = out[0].diag_count;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert out[0].diag_count == dc && st[0].slots[id0].state == LNP_STATE_MOVED && st[0].slots[id1].moved_fields == 2 && st[0].slots[id1].state == LNP_STATE_LIVE;
+  // Fallback aggregate linear assign evaluates s.a!
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 17};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "a", a = 22, field_index = 0, type = 16};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 21, a = 10, loc = AG_Loc.{offset = 14}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert st[0].slots[id0].state == LNP_STATE_MOVED;
+  // Non-linear assign evaluates BOTH s.c and s.a!
+  dc = out[0].diag_count;
+  ns[18].loc.offset = 15; ns[19].loc.offset = 16;
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 18, a = 19};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert out[0].diag_count == dc + 2;
+
+  // STMT_EXPR (linear s.a==1 consumed + non-linear s.a==1), STMT_ASSERT (s.a==1), STMT_RETURN (s.a consumed + outer local unwound!)
+  dc = out[0].diag_count;
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16, loc = AG_Loc.{offset = 17}};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 1, loc = AG_Loc.{offset = 18}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 23, st[..], out[..]);
+  #assert st[0].slots[id0].state == LNP_STATE_MOVED && out[0].diag_count == dc + 1;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 19}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 23, st[..], out[..]);
+  ns[1].loc.offset = 20;
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 1};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert out[0].diag_count == dc + 3;
+  // RETURN consumes s.a (`t0`) AND reports unconsumed `p0` (`id1` has moved_fields=2, bit 0 still live!)!
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16, loc = AG_Loc.{offset = 21}};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 1, loc = AG_Loc.{offset = 22}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 25, st[..], out[..]);
+  #assert st[0].slots[id0].state == LNP_STATE_MOVED && out[0].diag_count == dc + 4 && diags[dc + 3].code == "E0926";
+  st[0].unreachable = false;
+  st[0].slots[id1].moved_fields = 3; st[0].slots[id1].state = LNP_STATE_MOVED;
+
+  // DEFER (s.c==0, s.c==1, witness_line recorded, in_defer & bind_n restored), IF (s.a, s.c, s.d, bind_n restored), BLOCK end_loc vs proc end_loc!
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 0};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 26, st[..], out[..]);
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16, next = 0};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 16, head = 27, type = 1};
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 28};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 1, loc = AG_Loc.{line = 44}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 26, st[..], out[..]);
+  #assert st[0].slots[id0].state == LNP_STATE_DEFERRED && st[0].slots[id0].witness_line == 44 && !pa[0].in_defer;
+
+  // IF: s.a=bad_view, then consumes t0, else leaves t0 live -> join disagrees!
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  dc = out[0].diag_count;
+  ns[18].loc.offset = 30;
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "tmp_i", type = 11};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_IF, a = 18, c = 1, d = 29, loc = AG_Loc.{offset = 31}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 30, st[..], out[..]);
+  #assert out[0].diag_count == dc + 2 && pa[0].bind_n == 2 && st[0].slots[id0].state == LNP_STATE_MOVED;
+
+  // SWITCH, WHILE, RANGE (with STMT_BLOCK body!), EACH (non-linear), LEASE, PARALLEL_FOR sub-slots + break/continue scope unwinding!
+  dc = out[0].diag_count;
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  // Switch with s.head == 0 evaluates s.a!
+  ns[18].loc.offset = 40;
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 18, head = 0};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 31, st[..], out[..]);
+  #assert out[0].diag_count == dc + 1;
+  // Switch with 2 arms: arm0 binds linear `ok(v)` and leaves `v` unconsumed in block at line 55 (tests block_use_body_loc=true!); arm1 has pattern `arm.d` & consumes `t0` -> switch join disagrees on `t0`!
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 19};
+  ns[33] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "v", type = 16, loc = AG_Loc.{line = 50}};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_BLOCK, loc = AG_Loc.{line = 55, offset = 41}};
+  ns[35] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "ok", sum_variant = -1, a = 33, b = 34, loc = AG_Loc.{line = 51, offset = 42}, next = 36};
+  ns[18].loc.offset = 43;
+  ns[36] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "err", sum_variant = -1, d = 18, b = 1, loc = AG_Loc.{offset = 44}, next = 0};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 32, head = 35, loc = AG_Loc.{offset = 45}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 31, st[..], out[..]);
+  #assert out[0].diag_count == dc + 4 && diags[dc + 1].loc.line == 55; // v unconsumed at block loc 55 + arm.d + switch join!
+
+  // WHILE with non-true cond, decreases, invariants, and body consuming t0 -> iter1 & iter2 & join!
+  dc = out[0].diag_count;
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[18].loc.offset = 50; ns[18].next = 0;
+  ns[19].loc.offset = 51; ns[19].next = 0;
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 52}};
+  ns[38] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 37, next = 0};
+  ns[27].loc = AG_Loc.{line = 60, offset = 53};
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 18, decreases_head = 19, contract_head = 38, c = 1, loc = AG_Loc.{offset = 54}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 39, st[..], out[..]);
+  #assert out[0].diag_count == dc + 5 && pa[0].loop_scope == 0 && pa[0].continue_scope == 0;
+
+  // RANGE with STMT_BLOCK body (`ns[40]`) containing 2 stmts (`var inner_t` unconsumed before `break`? First test reachable 2-iter block + inv + lo + hi, then break/continue!)
+  dc = out[0].diag_count;
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[18].loc.offset = 60; ns[19].loc.offset = 61; ns[37].loc.offset = 62;
+  ns[27].loc = AG_Loc.{line = 65, offset = 63};
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 28, next = 29};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ri", type = 11, a = 18, b = 19, contract_head = 38, c = 41, loc = AG_Loc.{offset = 64}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 42, st[..], out[..]);
+  #assert out[0].diag_count == dc + 5 && pa[0].bind_n == 2;
+
+  // Non-linear EACH (`s.a` evaluated!), LEASE (`s.a`, `s.b`, `s.c` block), PARALLEL_FOR (`s.a`, `s.b`, `s.d`, `s.c` block consuming `t0` -> join disagrees!)
+  dc = out[0].diag_count;
+  st[0].slots[id0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[18].loc.offset = 70;
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", type = 11, a = 18, c = 0, loc = AG_Loc.{offset = 71}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 43, st[..], out[..]);
+  ns[18].loc.offset = 72; ns[19].loc.offset = 73;
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "lt", type = 16, a = 18, b = 19, c = 34, loc = AG_Loc.{line = 70, offset = 74}};
+  ns[34].loc = AG_Loc.{line = 75, offset = 75};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 44, st[..], out[..]); // lt unconsumed at block loc 75!
+  #assert diags[out[0].diag_count - 1].loc.line == 75;
+  ns[18].loc.offset = 76; ns[19].loc.offset = 77; ns[37].loc.offset = 78;
+  ns[27].loc = AG_Loc.{line = 80, offset = 79};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 1, loc = AG_Loc.{line = 81, offset = 80}};
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 18, b = 19, d = 37, c = 45, loc = AG_Loc.{offset = 81}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 46, st[..], out[..]);
+  #assert out[0].diag_count == dc + 8 && pa[0].loop_scope == 0;
+
+  // Proc with non-block body (`block_use_body_loc = false` uses `p.loc`!) + LNP_run_concrete_proc failed_origins overflow!
+  out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  ns[50] = AG_Node.{kind = AG_TAG_PARAM, name = "tk", type = 16, loc = AG_Loc.{line = 1}};
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 0, loc = AG_Loc.{line = 99}};
+  ns[52] = AG_Node.{kind = AG_TAG_PROC, name = "nb_p", origin = 1, type = 1, head = 50, b = 51, loc = AG_Loc.{line = 88, offset = 90}};
+  fo0: [1]int; fon: [1]int;
+  LNP_run_concrete_proc(ns[..], ts[..], 52, false, fo0[0..<0], fon[..], bb[..], out[..]);
+  #assert out[0].diag_count == 1 && diags[0].loc.line == 88 && out[0].overflow;
+}
+
+#test "LNP zero-mutant pin-downs across all remaining edge cases" {
+  ns: [64]AG_Node;
+  ts: [32]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  diags: [64]AG_Diag;
+  bytes: [8192]u8;
+  out := [1]LNP_Out.[LNP_Out.{diags = diags[..], bytes = bytes[..]}];
+  bb: [16]LNP_BindingMeta;
+
+  // Types: 16=Tok (@linear fieldless), 17=Pair (2 linear fields), 18=[]Tok, 19=[2]Tok, 20=Union(decl=3), 21=Result(int,int)
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 16, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 16};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 4};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "Tok"};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 6, name = "Pair"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, name = "[] Tok"};
+  ts[19] = AG_Type.{kind = AG_KIND_ARRAY, length = 2, elem = 16, name = "[2]Tok"};
+  ts[20] = AG_Type.{kind = AG_KIND_UNION, decl = 3, name = "U"};
+  ts[21] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 11, name = "ResI"};
+
+  // 1) LNP_struct_linear_field_mask (decl==0, decl==1 struct, union with decl==1), view_of_linear (cur==0 vs cur==1), decl_is_linear_struct
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 4};
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+  ts[23] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ts[24] = AG_Type.{kind = AG_KIND_UNION, decl = 1};
+  #assert LNP_struct_linear_field_mask(ns[..], ts[..], 22) == 0;
+  #assert LNP_struct_linear_field_mask(ns[..], ts[..], 23) == 3;
+  #assert LNP_struct_linear_field_mask(ns[..], ts[..], 24) == 0;
+  ts[1] = AG_Type.{kind = AG_KIND_VIEW, elem = 16};
+  #assert !LNP_type_contains_linear_view(ns[..], ts[..], 0) && LNP_type_contains_linear_view(ns[..], ts[..], 1);
+  ts[1] = LNP_BASE_TYPES[1];
+  ns[2] = AG_Node.{kind = AG_TAG_UNION, flags = AG_F_LINEAR_DECL};
+  #assert !LNP_decl_is_linear_struct(ns[..], 2) && LNP_decl_is_linear_struct(ns[..], 3);
+
+  // 2) LNP_ident_binding, LNP_enter_scope, LNP_declare (union with linear_decl flag + dirty slot reset), LNP_is_discharged, LNP_join_flows
+  pa := [1]LNP_Proc.[LNP_Proc.{bindings = bb[..]}];
+  #assert LNP_enter_scope(pa[..]) == 0 && pa[0].current_scope == 1;
+  st: [1]LNP_Flow;
+  st[0].slots[0] = LNP_Slot.{state = LNP_STATE_MOVED, moved_fields = 7};
+  p0 := LNP_declare_local(pa[..], ns[..], ts[..], "p0", 17, AG_Loc.{line = 33}, st[..], out[..]);
+  #assert p0 == 0 && st[0].slots[0].state == LNP_STATE_LIVE && st[0].slots[0].witness_line == 33 && st[0].slots[0].moved_fields == 0;
+  u0 := LNP_declare_local(pa[..], ns[..], ts[..], "u0", 20, AG_Loc.{line = 34}, st[..], out[..]);
+  #assert !pa[0].bindings[u0].is_linear_struct;
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_INT, name = "p0"};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", constant = 1};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", constant = 0, type = 17};
+  #assert LNP_ident_binding(pa[..], ns[..], 7) == -1 && LNP_ident_binding(pa[..], ns[..], 8) == -1 && LNP_ident_binding(pa[..], ns[..], 9) == 0;
+  m1 := LNP_BindingMeta.{is_linear = true, all_linear_fields = 1};
+  #assert LNP_is_discharged(m1, LNP_Slot.{state = LNP_STATE_LIVE, moved_fields = 1}, false);
+  // LNP_join_flows with non-linear at index 0 having MOVED vs LIVE -> 0 diags!
+  pa[0].bind_n = 0;
+  _ = LNP_declare_local(pa[..], ns[..], ts[..], "nl", 11, AG_Loc.{line = 1}, st[..], out[..]);
+  j_a := st[0]; j_b := st[0]; j_a.slots[0].state = LNP_STATE_MOVED;
+  _ = LNP_join_flows(pa[..], j_a, j_b, AG_Loc.{offset = 1}, "'if'", out[..]);
+  #assert out[0].diag_count == 0;
+
+  // 3) Unwound scopes (i==0), pop_scope (consume param leaving_scope==1 vs 2), try, return, break, continue, consume reassign
+  pa[0].bind_n = 0; pa[0].current_scope = 1;
+  _ = LNP_declare_local(pa[..], ns[..], ts[..], "t0", 16, AG_Loc.{line = 5}, st[..], out[..]);
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 21};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_TRY, a = 10, type = 11, loc = AG_Loc.{offset = 2}};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 11, st[..], out[..]);
+  #assert out[0].diag_count == 1; // t0 at i==0 & scope_depth==1 caught by try!
+  // Now consume param Tok at i==0: pop_scope at scope 2 fails, at scope 1 passes; try & return pass; reassign fails!
+  out[0].diag_count = 0; pa[0].bind_n = 0; pa[0].current_scope = 2;
+  _ = LNP_declare(pa[..], ns[..], ts[..], "ct", 16, AG_Loc.{line = 6}, st[..], 1, out[..]);
+  LNP_pop_scope(pa[..], st[..], AG_Loc.{offset = 3}, 0, out[..]);
+  #assert out[0].diag_count == 1 && pa[0].current_scope == 1;
+  out[0].diag_count = 0;
+  _ = LNP_declare(pa[..], ns[..], ts[..], "ct", 16, AG_Loc.{line = 6}, st[..], 1, out[..]);
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 11, st[..], out[..]);
+  #assert out[0].diag_count == 0; // try proc_exit==true discharges consume param!
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ct", type = 16};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 16};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 12, a = 13, loc = AG_Loc.{offset = 4}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 14, st[..], out[..]);
+  #assert out[0].diag_count == 1; // reassigning live consume param fails (proc_exit==false)!
+  out[0].diag_count = 0;
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 0, loc = AG_Loc.{offset = 5}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 15, st[..], out[..]);
+  #assert out[0].diag_count == 0; // return proc_exit==true discharges consume param!
+  st[0].unreachable = false;
+  LNP_pop_scope(pa[..], st[..], AG_Loc.{offset = 6}, 0, out[..]);
+  #assert out[0].diag_count == 0; // pop_scope at scope 1 discharges consume param!
+
+  // 4) Break & continue unwind inner scope (proc_exit==false!) and set unreachable = true!
+  pa[0].bind_n = 0; pa[0].current_scope = 1; pa[0].loop_scope = 1; pa[0].continue_scope = 1;
+  _ = LNP_enter_scope(pa[..]);
+  _ = LNP_declare(pa[..], ns[..], ts[..], "inner_ct", 16, AG_Loc.{line = 7}, st[..], 1, out[..]);
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 7}};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 16};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_BREAK, loc = AG_Loc.{offset = 8}, next = 17};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_CONTINUE, loc = AG_Loc.{offset = 9}, next = 17};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 18, st[..], out[..]);
+  #assert out[0].diag_count == 1 && st[0].unreachable;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 17, st[..], out[..]); // skipped because unreachable!
+  #assert out[0].diag_count == 1;
+  st[0].unreachable = false;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 19, st[..], out[..]);
+  #assert out[0].diag_count == 2 && st[0].unreachable;
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 12, st[..], out[..]);
+  LNP_eval_value(pa[..], ns[..], ts[..], 12, st[..], out[..]);
+  #assert out[0].diag_count == 2; // unreachable early-return in borrow_read & value!
+
+  // 5) Pair p0 at id==0 (field move, field borrow, field assign with other bit moved!), or_else, slice over linear, struct op/mask
+  out[0].diag_count = 0; pa[0].bind_n = 0; pa[0].current_scope = 1; st[0] = LNP_Flow.{};
+  _ = LNP_declare_local(pa[..], ns[..], ts[..], "p0", 17, AG_Loc.{line = 8}, st[..], out[..]);
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 9, name = "b", field_index = 1, type = 16, loc = AG_Loc.{offset = 10}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 20, st[..], out[..]); // moves p0.b (bit=2) on id==0!
+  #assert st[0].slots[0].moved_fields == 2;
+  ns[20].loc.offset = 11;
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 20, st[..], out[..]); // borrow moved field on fid==0 -> E0925!
+  #assert out[0].diag_count == 1;
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 9, name = "a", field_index = 0, type = 16, loc = AG_Loc.{offset = 12}};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 21, a = 13, loc = AG_Loc.{offset = 13}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 22, st[..], out[..]); // p0.b moved (2), assigning live p0.a (bit 1) -> E0926!
+  #assert out[0].diag_count == 2;
+  // or_else: p0 fully moved before or_else -> 0 diags; t0 moved only in fallback -> 1 diag & state==MOVED!
+  st[0].slots[0].state = LNP_STATE_MOVED; st[0].slots[0].moved_fields = 3;
+  t_id := LNP_declare_local(pa[..], ns[..], ts[..], "t0", 16, AG_Loc.{line = 9}, st[..], out[..]);
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, a = 10, b = 23, type = 11, loc = AG_Loc.{offset = 14}};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert out[0].diag_count == 2;
+  ns[25] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 16};
+  ns[26] = AG_Node.{kind = AG_TAG_PROC, name = "cons", head = 25, type = 11};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 26, head = 27, type = 11};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, a = 10, b = 28, type = 11, loc = AG_Loc.{offset = 15}};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert out[0].diag_count == 3 && st[0].slots[t_id].state == LNP_STATE_MOVED;
+  // Slice over linear [2]Tok, non-linear EXPR_STRUCT with op=ANDAND, linear Pair literal missing field 0 (got_mask=2)
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 19};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 29, type = 11, loc = AG_Loc.{offset = 16}};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 30, st[..], out[..]);
+  ns[16].loc.offset = 17;
+  ns[31] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 16, field_index = 1};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, op = LNP_TOK_ANDAND, head = 31, type = 11};
+  LNP_eval_non_linear(pa[..], ns[..], ts[..], 32, st[..], out[..]);
+  ns[33] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 13, field_index = 1};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 33, type = 17, loc = AG_Loc.{offset = 18}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 34, st[..], out[..]);
+  #assert out[0].diag_count == 6;
+
+  // 6) Union switch payload (decl==1, sum_variant==0, decl==0, struct), scoped_body/loop_body id==1, defer in tx, if, switch, while, each, tx, pf, contract, admit!
+  ns[35] = AG_Node.{kind = AG_TAG_VARIANT, name = "v0", value = 0, type = 16};
+  ns[1] = AG_Node.{kind = AG_TAG_UNION, head = 35};
+  ns[36] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "other", sum_variant = 0};
+  ts[25] = AG_Type.{kind = AG_KIND_UNION, decl = 1};
+  ts[26] = AG_Type.{kind = AG_KIND_UNION, decl = 0};
+  #assert LNP_switch_arm_payload_type(ns[..], ts[..], 25, 36) == 16;
+  #assert LNP_switch_arm_payload_type(ns[..], ts[..], 26, 36) == 1;
+  #assert LNP_switch_arm_payload_type(ns[..], ts[..], 23, 36) == 1;
+}
+
+#test "LNP zero-mutant pin-downs: loops, defer, tx, contract stack, and admit" {
+  ns: [64]AG_Node;
+  ts: [24]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  diags: [64]AG_Diag;
+  bytes: [8192]u8;
+  out := [1]LNP_Out.[LNP_Out.{diags = diags[..], bytes = bytes[..]}];
+  bb: [16]LNP_BindingMeta;
+
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "Tok"};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, name = "[] Tok"};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, length = 2, elem = 16, name = "[2]Tok"};
+  ns[4] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 16};
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "cons", head = 4, type = 1};
+  ns[6] = AG_Node.{kind = AG_TAG_PARAM, name = "rx", type = 16, op = 2};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "peek", head = 6, type = 2};
+
+  // 1) LNP_run_loop_body (non-block at 1 vs block at 2 resetting bind_n), DEFER inside tx, IF, SWITCH
+  pa := [1]LNP_Proc.[LNP_Proc.{bindings = bb[..], current_scope = 1, tx_scope = 1}];
+  st: [1]LNP_Flow;
+  t0 := LNP_declare_local(pa[..], ns[..], ts[..], "t0", 16, AG_Loc.{line = 1}, st[..], out[..]);
+  t1 := LNP_declare_local(pa[..], ns[..], ts[..], "t1", 16, AG_Loc.{line = 2}, st[..], out[..]);
+  _ = LNP_declare(pa[..], ns[..], ts[..], "rt", 16, AG_Loc.{line = 3}, st[..], 2, out[..]);
+  nl := LNP_declare_local(pa[..], ns[..], ts[..], "nl", 11, AG_Loc.{line = 4}, st[..], out[..]);
+  st[0].slots[t1].state = LNP_STATE_MOVED;
+  st[0].slots[nl].state = LNP_STATE_LIVE;
+  // DEFER inside tx: consumes outer t0 without E0927, declares temp local inside defer, leaves t1/rt/nl untouched!
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5, head = 8, type = 1};
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 9, next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "dtmp", type = 11};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 12, loc = AG_Loc.{line = 10}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 13, st[..], out[..]);
+  #assert out[0].diag_count == 0 && pa[0].bind_n == 4 && st[0].slots[t0].state == LNP_STATE_DEFERRED && st[0].slots[t1].state == LNP_STATE_MOVED;
+  pa[0].tx_scope = 0;
+
+  // IF with t1 already MOVED: then declares var, else emits bad_view diag; t1 stays MOVED with 0 join diags!
+  st[0].slots[t0].state = LNP_STATE_MOVED;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 17, loc = AG_Loc.{offset = 1}};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 14};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_IF, a = 0, c = 11, d = 15, loc = AG_Loc.{offset = 2}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 16, st[..], out[..]);
+  #assert out[0].diag_count == 1 && pa[0].bind_n == 4;
+
+  // SWITCH: t0 live, consumed in both arms -> st[0].slots[t0].state becomes MOVED (and t1 already MOVED stays MOVED)!
+  st[0].slots[t0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 9};
+  ns[18] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "a", b = 17, next = 19};
+  ns[19] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "b", b = 17};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 20, head = 18, loc = AG_Loc.{offset = 3}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 21, st[..], out[..]);
+  #assert out[0].diag_count == 1 && st[0].slots[t0].state == LNP_STATE_MOVED;
+
+  // LNP_check_scoped_body with block at id==1!
+  ns[14].loc.offset = 4;
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 14};
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 2};
+  smk := LNP_enter_scope(pa[..]);
+  LNP_check_scoped_body(pa[..], ns[..], ts[..], 1, AG_Loc.{}, smk, st[..], out[..]);
+  #assert out[0].diag_count == 2 && pa[0].bind_n == 4;
+
+  // 2) WHILE: s.a=peek(ref t0), s.c={var wtmp; cons(t0)} -> iter1 ok, iter2 head emits E0925! Also always_true (BOOL 1, BOOL 0, INT 1) & break/continue!
+  out[0].diag_count = 0; st[0].slots[t0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[8].loc = AG_Loc.{line = 20, offset = 5};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16, loc = AG_Loc.{offset = 6}};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 7, head = 22, type = 2};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 23, c = 12, loc = AG_Loc.{offset = 7}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert out[0].diag_count == 3 && pa[0].bind_n == 4; // E0925 in iter2 head + E0925 in iter2 body + E0926 while join!
+  // always_true: BOOL value=1 sets st[0]=iter1 (unreachable & MOVED); BOOL value=0 & INT value=1 join pre_loop (reachable & LIVE)!
+  out[0].diag_count = 0; st[0] = LNP_Flow.{};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1, type = 2};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_BREAK, loc = AG_Loc.{offset = 8}};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 9, next = 26};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 27};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 25, c = 28, loc = AG_Loc.{offset = 9}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert st[0].unreachable && st[0].slots[t0].state == LNP_STATE_MOVED;
+  st[0] = LNP_Flow.{};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 0, type = 2};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert !st[0].unreachable && st[0].slots[t0].state == LNP_STATE_LIVE;
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert !st[0].unreachable && st[0].slots[t0].state == LNP_STATE_LIVE;
+  // Break & continue inside while inner block with unconsumed inner local!
+  out[0].diag_count = 0;
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 16};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "wl", type = 16, a = 29, loc = AG_Loc.{line = 25}, next = 26};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 30};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 25, c = 31, loc = AG_Loc.{offset = 11}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert out[0].diag_count == 1;
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_CONTINUE, loc = AG_Loc.{offset = 12}};
+  ns[30].next = 32;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 24, st[..], out[..]);
+  #assert out[0].diag_count == 2;
+
+  // 3) EACH over moved linear [2]Tok + s.name2 ("k", len 1) + continue inside for + TRANSACTION + PARALLEL_FOR!
+  out[0].diag_count = 0;
+  arr_id := LNP_declare_local(pa[..], ns[..], ts[..], "la", 18, AG_Loc.{line = 30}, st[..], out[..]);
+  st[0].slots[arr_id] = LNP_Slot.{state = LNP_STATE_MOVED, witness_line = 31};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "la", type = 18, loc = AG_Loc.{offset = 13}};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "k", type = 11, a = 33, c = 31, loc = AG_Loc.{offset = 14}};
+  ns[32].loc.offset = 15;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 34, st[..], out[..]);
+  #assert out[0].diag_count == 3 && pa[0].continue_scope == 0; // moved la borrow + cannot iterate linear + unconsumed wl on continue!
+  // TRANSACTION: moves outer t0 (E0927), declares dtmp (reset!), then moves t1 AFTER tx (0 extra errors -> tx_scope restored!)
+  out[0].diag_count = 0;
+  st[0].slots[t0] = LNP_Slot.{state = LNP_STATE_LIVE};
+  st[0].slots[t1] = LNP_Slot.{state = LNP_STATE_LIVE};
+  ns[8].loc.offset = 16;
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION, c = 12};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 35, st[..], out[..]);
+  #assert out[0].diag_count == 1 && pa[0].bind_n == 5 && pa[0].tx_scope == 0;
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t1", type = 16, loc = AG_Loc.{offset = 17}};
+  LNP_eval_value(pa[..], ns[..], ts[..], 36, st[..], out[..]);
+  #assert out[0].diag_count == 1 && st[0].slots[t1].state == LNP_STATE_MOVED;
+  // PARALLEL_FOR: t1 already MOVED (0 join error!), break inside inner block unwinds wl (1 error)!
+  ns[30].next = 26; ns[26].loc.offset = 18;
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 31, loc = AG_Loc.{offset = 19}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 37, st[..], out[..]);
+  #assert out[0].diag_count == 2;
+
+  // 4) Contract stack overflow/non-overflow & non-CALL with proc!=0; check_proc foreign/body==0/body==1; run_concrete_proc; LNP_admit!
+  out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  cstk: [8]int;
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, proc = 5, head = 8, a = 8, b = 8, type = 11};
+  LNP_check_contract_expr(ns[..], ts[..], cstk[..], 38, out[..]);
+  #assert out[0].diag_count == 0 && !out[0].overflow;
+  LNP_check_contract_expr(ns[..], ts[..], cstk[0..<1], 38, out[..]);
+  #assert out[0].overflow;
+  out[0] = LNP_Out.{diags = diags[..], bytes = bytes[..]};
+  // check_proc: foreign with b=1 (no diag), non-foreign with b=0 (no diag), non-foreign with b=1 block at line 77 != proc line 88 -> line 88!
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK, loc = AG_Loc.{line = 77, offset = 20}};
+  ns[39] = AG_Node.{kind = AG_TAG_PROC, name = "fp", flags = AG_F_FLAG2, head = 4, b = 1, type = 1, loc = AG_Loc.{line = 88, offset = 21}};
+  LNP_check_proc(ns[..], ts[..], 39, bb[..], out[..]);
+  ns[40] = AG_Node.{kind = AG_TAG_PROC, name = "bp", head = 4, b = 0, type = 1, loc = AG_Loc.{line = 88, offset = 22}};
+  LNP_check_proc(ns[..], ts[..], 40, bb[..], out[..]);
+  #assert out[0].diag_count == 0;
+  ns[41] = AG_Node.{kind = AG_TAG_PROC, name = "cp", head = 4, b = 1, type = 1, loc = AG_Loc.{line = 88, offset = 23}};
+  LNP_check_proc(ns[..], ts[..], 41, bb[..], out[..]);
+  #assert out[0].diag_count == 1 && diags[0].loc.line == 88;
+  // run_concrete_proc: origin=0 fails (fo_n stays 0), origin=1 fails (fo_n=1, !overflow), second origin=1 skipped!
+  fo: [4]int; fon: [1]int;
+  ns[41].loc.offset = 24; ns[41].origin = 0;
+  LNP_run_concrete_proc(ns[..], ts[..], 41, false, fo[..], fon[..], bb[..], out[..]);
+  #assert fon[0] == 0 && out[0].diag_count == 2;
+  ns[41].loc.offset = 25; ns[41].origin = 1;
+  LNP_run_concrete_proc(ns[..], ts[..], 41, false, fo[..], fon[..], bb[..], out[..]);
+  #assert fon[0] == 1 && !out[0].overflow && out[0].diag_count == 3;
+  ns[41].loc.offset = 26;
+  LNP_run_concrete_proc(ns[..], ts[..], 41, false, fo[..], fon[..], bb[..], out[..]);
+  #assert out[0].diag_count == 3;
+
+  // LNP_admit: capacity_exceeded, has_linear=false via head & via chain (with ns[2].chain==0!), and 2 checks under goals_mode (hole then non-hole!)
+  #assert LNP_admit(ns[0..<1], ts[0..<16], false, false, diags[..], bytes[..]).capacity_exceeded;
+  ns[2] = AG_Node.{kind = AG_TAG_UNION, next = 3, chain = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL, next = 41};
+  ns[41] = AG_Node.{kind = AG_TAG_PROC, name = "cp", head = 4, b = 42, type = 1, loc = AG_Loc.{line = 90, offset = 30}};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_BLOCK, loc = AG_Loc.{line = 91}};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 2};
+  r_head := LNP_admit(ns[..], ts[..], false, false, diags[..], bytes[..]);
+  #assert !r_head.ok && r_head.diag_count == 1;
+  // Now discover linear via chain (ns[2] non-linear -> chain -> ns[3] linear -> chain -> ns[41] failing proc), while ns[2].chain != 0 vs another node!
+  ns[3].flags = 0; // head has no linear!
+  ns[43] = AG_Node.{kind = AG_TAG_UNION, chain = 44};
+  ns[44] = AG_Node.{kind = AG_TAG_STRUCT, name = "TokI", flags = AG_F_LINEAR_DECL, chain = 45};
+  ts[16].decl = 44;
+  ns[45] = AG_Node.{kind = AG_TAG_PROC, name = "inst_p", head = 4, b = 42, type = 1, loc = AG_Loc.{line = 92, offset = 31}};
+  ns[2] = AG_Node.{kind = AG_TAG_UNION, chain = 0}; // ns[2].chain == 0 proves inst := nodes[1].chain reads 1 not 2!
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 2, chain = 43};
+  r_chain := LNP_admit(ns[..], ts[..], false, false, diags[..], bytes[..]);
+  #assert !r_chain.ok && r_chain.diag_count == 1;
+  ts[16].decl = 3;
+  ns[3].flags = AG_F_LINEAR_DECL;
+  // Two checks under goals_mode=true: check 1 has hole, check 2 has NO hole and leaks param -> E0926 emitted!
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 11};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 47};
+  ns[49] = AG_Node.{kind = AG_TAG_PROC, name = "chk_hole", head = 4, b = 48, type = 1, loc = AG_Loc.{line = 93, offset = 32}};
+  ns[50] = AG_Node.{kind = AG_TAG_CHECK, a = 49, next = 51};
+  ns[51] = AG_Node.{kind = AG_TAG_CHECK, a = 41};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 50};
+  r_chk := LNP_admit(ns[..], ts[..], true, true, diags[..], bytes[..]);
+  #assert !r_chk.ok && r_chk.diag_count == 1 && diags[0].loc.line == 90;
+}
+
+#test "LNP final 32->0 pin-downs: sibling field borrow, branch_stmt, outer live on loop exit, and non-linear admit" {
+  ns: [48]AG_Node;
+  ts: [24]AG_Type;
+  for i: 0..<16 { ts[i] = LNP_BASE_TYPES[i]; }
+  diags: [32]AG_Diag;
+  bytes: [4096]u8;
+  out := [1]LNP_Out.[LNP_Out.{diags = diags[..], bytes = bytes[..]}];
+  bb: [16]LNP_BindingMeta;
+
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tok", flags = AG_F_LINEAR_DECL};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 16, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 16};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 4};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "Tok"};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 6, name = "Pair"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, name = "[] Tok"};
+  ts[19] = AG_Type.{kind = AG_KIND_UNION, decl = 1};
+  ns[7] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 16};
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "cons", head = 7, type = 1};
+
+  // 1) fid == 0 borrowing UNMOVED p0.b while p0.a is moved -> 0 diags! Also eval_value unreachable keeps LIVE!
+  pa := [1]LNP_Proc.[LNP_Proc.{bindings = bb[..], current_scope = 1}];
+  st: [1]LNP_Flow;
+  _ = LNP_declare_local(pa[..], ns[..], ts[..], "p0", 17, AG_Loc.{line = 1}, st[..], out[..]);
+  st[0].slots[0].moved_fields = 1; // p0.a moved, p0.b still live!
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 17};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 9, name = "b", field_index = 1, type = 16, loc = AG_Loc.{offset = 1}};
+  LNP_eval_borrow_read(pa[..], ns[..], ts[..], 10, st[..], out[..]);
+  #assert out[0].diag_count == 0;
+  st[0].unreachable = true;
+  LNP_eval_value(pa[..], ns[..], ts[..], 10, st[..], out[..]);
+  #assert st[0].slots[0].moved_fields == 1; // unreachable prevented field move!
+  st[0].unreachable = false;
+
+  // 2) sum_variant == 0 with value = 99 != 0!
+  ns[11] = AG_Node.{kind = AG_TAG_VARIANT, name = "v0", value = 0, type = 16};
+  ns[1] = AG_Node.{kind = AG_TAG_UNION, head = 11};
+  ns[12] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "other", sum_variant = 0, value = 99};
+  #assert LNP_switch_arm_payload_type(ns[..], ts[..], 19, 12) == 16;
+
+  // 3) LNP_check_branch_stmt single STMT_VAR resets bind_n! And switch arm.a == 0 with bb[0..<0] does NOT declare ""!
+  pa[0].bind_n = 0;
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "tmp_b", type = 11};
+  LNP_check_branch_stmt(pa[..], ns[..], ts[..], 13, st[..], out[..]);
+  #assert pa[0].bind_n == 0;
+  pa0 := [1]LNP_Proc.[LNP_Proc.{bindings = bb[0..<0], current_scope = 1}];
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  ns[15] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "a", a = 0, b = 0};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 14, head = 15};
+  LNP_check_stmt(pa0[..], ns[..], ts[..], 16, st[..], out[..]);
+  #assert !out[0].overflow;
+
+  // 4) Already-MOVED t0 caught inside DEFER, SWITCH arm, WHILE iter1, and PARALLEL_FOR iter1!
+  pa[0].bind_n = 0; st[0] = LNP_Flow.{};
+  t0 := LNP_declare_local(pa[..], ns[..], ts[..], "t0", 16, AG_Loc.{line = 2}, st[..], out[..]);
+  st[0].slots[t0] = LNP_Slot.{state = LNP_STATE_MOVED, witness_line = 3};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t0", type = 16, loc = AG_Loc.{offset = 2}};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 8, head = 17, type = 1};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 18};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 19, loc = AG_Loc.{line = 4}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 20, st[..], out[..]);
+  ns[17].loc.offset = 3;
+  ns[21] = AG_Node.{kind = AG_TAG_SWITCH_CASE, name = "a", b = 19};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 14, head = 21, loc = AG_Loc.{offset = 4}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 22, st[..], out[..]);
+  ns[17].loc.offset = 5;
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_BREAK, loc = AG_Loc.{offset = 6}};
+  ns[19].next = 23;
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 19};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, loc = AG_Loc.{offset = 7}};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 25, c = 24, loc = AG_Loc.{offset = 8}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 26, st[..], out[..]); // iter1 breaks so ONLY pre-loop head runs ns[25]!
+  ns[17].loc.offset = 9;
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 24, loc = AG_Loc.{offset = 10}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 27, st[..], out[..]);
+  #assert out[0].diag_count == 5;
+
+  // 5) Outer LIVE t0 at scope_depth==1 is NOT unwound by break/continue in WHILE, EACH (plus s.name2="k" shadowing ref "k"!), or PARALLEL_FOR!
+  out[0].diag_count = 0; pa[0].bind_n = 0; pa[0].current_scope = 1; pa[0].loop_scope = 0; pa[0].continue_scope = 0;
+  st[0] = LNP_Flow.{};
+  _ = LNP_declare_local(pa[..], ns[..], ts[..], "t0", 16, AG_Loc.{line = 10}, st[..], out[..]);
+  _ = LNP_declare(pa[..], ns[..], ts[..], "k", 11, AG_Loc.{line = 11}, st[..], 2, out[..]); // outer ref "k"!
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_CONTINUE, loc = AG_Loc.{offset = 11}};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 14, c = 23, loc = AG_Loc.{offset = 12}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 29, st[..], out[..]);
+  ns[29].c = 28;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 29, st[..], out[..]);
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "k", type = 11, loc = AG_Loc.{offset = 13}};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 30, a = 14, next = 23};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 31};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "k", type = 11, a = 14, c = 32, loc = AG_Loc.{offset = 14}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 33, st[..], out[..]);
+  ns[31].next = 28;
+  LNP_check_stmt(pa[..], ns[..], ts[..], 33, st[..], out[..]);
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 23, loc = AG_Loc.{offset = 15}};
+  LNP_check_stmt(pa[..], ns[..], ts[..], 34, st[..], out[..]);
+  #assert out[0].diag_count == 0;
+
+  // 6) LNP_admit with has_linear=false and ONLY non-linear structs on head & chain skips checking failing proc!
+  ns[35] = AG_Node.{kind = AG_TAG_PARAM, name = "bv", type = 18, loc = AG_Loc.{offset = 20}};
+  ns[36] = AG_Node.{kind = AG_TAG_PROC, name = "bad_if_run", head = 35, type = 1};
+  ns[37] = AG_Node.{kind = AG_TAG_STRUCT, name = "Plain", next = 36};
+  ns[38] = AG_Node.{kind = AG_TAG_STRUCT, name = "PlainInst"};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 37, chain = 38};
+  #assert LNP_admit(ns[..], ts[..], false, false, diags[..], bytes[..]).ok;
+}

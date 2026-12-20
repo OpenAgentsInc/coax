@@ -1,0 +1,1541 @@
+// #authority #ref_of(...) full AST semantic, signature, purity, and tolerance pass (R25, #34).
+// Replaces coax/src/ref_of.cpp over indexed AG_Node / AG_Type graphs.
+#load "../ast-graph.coax";
+#load "../ref-of.coax";
+#load "../effect-contract.coax";
+#authority;
+
+ROP_BYTE_SECURE_ZERO :: cast(u32)13;
+ROP_MIN_NODES        :: 2;
+ROP_MIN_TYPES        :: 16;
+ROP_DIGITS           :: "0123456789";
+
+ROP_PrimEntry :: struct {
+  name: string;
+  ro_lo: int = -1;
+  ro_hi: int = -2;
+  bit_exact: bool = false;
+}
+
+ROP_PRIMS :: [118]ROP_PrimEntry.[
+  ROP_PrimEntry.{name = "cu_mma_bf16_16x8x16", ro_lo = 0, ro_hi = 1},
+  ROP_PrimEntry.{name = "cu_shfl_xor_f32", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_shfl_xor_s32", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_shfl_sync_f32", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_shfl_sync_s32", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_match_any_sync", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_ballot_sync", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_dp4a", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_ffs", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_popc", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_f16_to_f32", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_f16_pair_to_f32", bit_exact = true},
+  ROP_PrimEntry.{name = "cu_ldg_u32x4", ro_lo = 0, ro_hi = 0, bit_exact = true},
+  ROP_PrimEntry.{name = "cu_ldg_cs_u32x4", ro_lo = 0, ro_hi = 0, bit_exact = true},
+  ROP_PrimEntry.{name = "cu_ldg_last_u32x4", ro_lo = 0, ro_hi = 0, bit_exact = true},
+  ROP_PrimEntry.{name = "am_load_u32x4", ro_lo = 0, ro_hi = 0, bit_exact = true},
+  ROP_PrimEntry.{name = "am_dot_s8x4", bit_exact = true},
+  ROP_PrimEntry.{name = "am_dot_s8x4_u4_pair", bit_exact = true},
+  ROP_PrimEntry.{name = "am_dot_s8x4_i4_pair", bit_exact = true},
+  ROP_PrimEntry.{name = "am_simd_xor_f32", bit_exact = true},
+  ROP_PrimEntry.{name = "am_simd_xor_s32", bit_exact = true},
+  ROP_PrimEntry.{name = "am_sg_mma_64x32x32"},
+  ROP_PrimEntry.{name = "am_sg_mma_f16_64x32x32"},
+  ROP_PrimEntry.{name = "am_sg_spill_64x32", bit_exact = true},
+  ROP_PrimEntry.{name = "am_sg_zero_64x32", bit_exact = true},
+  ROP_PrimEntry.{name = "am_matmul_bf16", ro_lo = 8, ro_hi = 9},
+  ROP_PrimEntry.{name = "am_matmul_bf16_x16", ro_lo = 8, ro_hi = 9},
+  ROP_PrimEntry.{name = "am_matmul_iq4", ro_lo = 8, ro_hi = 9},
+  ROP_PrimEntry.{name = "am_matmul_iq4_bf16", ro_lo = 8, ro_hi = 9},
+  ROP_PrimEntry.{name = "am_matmul_iq4s_bf16", ro_lo = 8, ro_hi = 10},
+  ROP_PrimEntry.{name = "am_matmul_q8s_bf16", ro_lo = 8, ro_hi = 10},
+  ROP_PrimEntry.{name = "am_matmul_q4k_bf16", ro_lo = 8, ro_hi = 9},
+  ROP_PrimEntry.{name = "am_matmul_q6k_bf16", ro_lo = 8, ro_hi = 9},
+  ROP_PrimEntry.{name = "am_matmul_q4s4_bf16", ro_lo = 8, ro_hi = 9},
+  ROP_PrimEntry.{name = "am_matmul_q6s4_bf16", ro_lo = 8, ro_hi = 9},
+  ROP_PrimEntry.{name = "am_matmul_i8_i4_gk32", ro_lo = 8, ro_hi = 13},
+  ROP_PrimEntry.{name = "am_matmul_i8_ui4_gk32", ro_lo = 8, ro_hi = 13},
+  ROP_PrimEntry.{name = "am_matmul_i8_i4_gk128", ro_lo = 8, ro_hi = 13},
+  ROP_PrimEntry.{name = "am_matmul_i8_ui4_gk128", ro_lo = 8, ro_hi = 13},
+  ROP_PrimEntry.{name = "am_matmul_i8_i8_gk32", ro_lo = 8, ro_hi = 11},
+  ROP_PrimEntry.{name = "am_matmul_i8_i8_gk128", ro_lo = 8, ro_hi = 11},
+  ROP_PrimEntry.{name = "am_moe_matmul_i8_i4", ro_lo = 11, ro_hi = 16},
+  ROP_PrimEntry.{name = "am_moe_matmul_i8_ui4", ro_lo = 11, ro_hi = 16},
+  ROP_PrimEntry.{name = "am_matmul_f16_tile", ro_lo = 13, ro_hi = 14},
+  ROP_PrimEntry.{name = "am_matmul_bf16_tile", ro_lo = 13, ro_hi = 14},
+  ROP_PrimEntry.{name = "am_grid_barrier", bit_exact = true},
+  ROP_PrimEntry.{name = "am_flash_attn_m4"},
+  ROP_PrimEntry.{name = "am_situ_batch_bf16"},
+  ROP_PrimEntry.{name = "am_moe_gather_bf16"},
+  ROP_PrimEntry.{name = "am_moe_sum_gather"},
+  ROP_PrimEntry.{name = "am_dot_f16_tg_write"},
+  ROP_PrimEntry.{name = "am_dot_f16_tg_write_rms"},
+  ROP_PrimEntry.{name = "am_rmsnorm_f32"},
+  ROP_PrimEntry.{name = "am_ctrl_up_apply_f16"},
+  ROP_PrimEntry.{name = "am_ctrl_up_apply_gf"},
+  ROP_PrimEntry.{name = "am_ctrl_up_apply_gf_norm"},
+  ROP_PrimEntry.{name = "am_ctrl_up_apply_gf_rm_norm"},
+  ROP_PrimEntry.{name = "am_ctrl_up_apply_gf_batch"},
+  ROP_PrimEntry.{name = "am_mix_fused"},
+  ROP_PrimEntry.{name = "am_mix_batch_f32"},
+  ROP_PrimEntry.{name = "am_router_top8"},
+  ROP_PrimEntry.{name = "am_conv_kv_both"},
+  ROP_PrimEntry.{name = "am_attn_gqa_1pass"},
+  ROP_PrimEntry.{name = "am_kv_attn_gqa_1pass"},
+  ROP_PrimEntry.{name = "am_attn_scores_m4"},
+  ROP_PrimEntry.{name = "am_attn_values_m4"},
+  ROP_PrimEntry.{name = "am_dot_q4_conv_2_write"},
+  ROP_PrimEntry.{name = "am_dot_q4_2_write_ex"},
+  ROP_PrimEntry.{name = "am_dot_q4s_2_write_ex"},
+  ROP_PrimEntry.{name = "am_dot_q4s_conv_2_write"},
+  ROP_PrimEntry.{name = "am_dot_q4s_1row_tg"},
+  ROP_PrimEntry.{name = "am_dot_q4s_qrgkv_sdyn"},
+  ROP_PrimEntry.{name = "am_moe_gu_iq4_tg"},
+  ROP_PrimEntry.{name = "am_moe_gu_q4_tg"},
+  ROP_PrimEntry.{name = "am_moe_down_iq4_tg"},
+  ROP_PrimEntry.{name = "am_moe_down_q4_tg"},
+  ROP_PrimEntry.{name = "am_moe_gu_q4s_tg"},
+  ROP_PrimEntry.{name = "am_moe_down_q4s_tg"},
+  ROP_PrimEntry.{name = "am_moe_gu_iq4s_tg"},
+  ROP_PrimEntry.{name = "am_moe_down_iq4s_tg"},
+  ROP_PrimEntry.{name = "am_dot_q4_qrgkv"},
+  ROP_PrimEntry.{name = "am_dot_q4s_2_write_nb"},
+  ROP_PrimEntry.{name = "am_dot_q4s_8row_nb"},
+  ROP_PrimEntry.{name = "am_dot_q4s_mma32_nb"},
+  ROP_PrimEntry.{name = "am_dot_q8_mma32_nb"},
+  ROP_PrimEntry.{name = "am_dot_q4s_qrgkv_sdyn_nb"},
+  ROP_PrimEntry.{name = "am_kv_attn_gqa_1pass_nb"},
+  ROP_PrimEntry.{name = "am_dot_q4s_conv_nb"},
+  ROP_PrimEntry.{name = "am_moe_plan_nb"},
+  ROP_PrimEntry.{name = "am_moe_gu_iq4_nb"},
+  ROP_PrimEntry.{name = "am_moe_gu_q4s_nb"},
+  ROP_PrimEntry.{name = "am_moe_gu_iq4s_nb"},
+  ROP_PrimEntry.{name = "am_moe_down_iq4_nb"},
+  ROP_PrimEntry.{name = "am_moe_down_q4s_nb"},
+  ROP_PrimEntry.{name = "am_moe_down_iq4s_nb"},
+  ROP_PrimEntry.{name = "am_moe_down_p1_iq4s_nb"},
+  ROP_PrimEntry.{name = "am_moe_down_p1_q4s_nb"},
+  ROP_PrimEntry.{name = "am_conv_commit_nb"},
+  ROP_PrimEntry.{name = "am_dot_q4s_small_nb"},
+  ROP_PrimEntry.{name = "am_mix_fused_nb"},
+  ROP_PrimEntry.{name = "am_ctrl_up_apply_gf_rm_nb"},
+  ROP_PrimEntry.{name = "am_dspark_fold_logits_s1"},
+  ROP_PrimEntry.{name = "am_dot_q8s_2_write_ex"},
+  ROP_PrimEntry.{name = "am_dot_q8s_conv_2_write"},
+  ROP_PrimEntry.{name = "am_dot_q8s_1row_tg"},
+  ROP_PrimEntry.{name = "am_dot_q8s_qrgkv_sdyn"},
+  ROP_PrimEntry.{name = "am_moe_gu_q8s_tg"},
+  ROP_PrimEntry.{name = "am_moe_down_q8s_tg"},
+  ROP_PrimEntry.{name = "am_dot_q8s_2_write_nb"},
+  ROP_PrimEntry.{name = "am_dot_q8s_qrgkv_sdyn_nb"},
+  ROP_PrimEntry.{name = "am_dot_q8s_conv_nb"},
+  ROP_PrimEntry.{name = "am_dot_q8s_small_nb"},
+  ROP_PrimEntry.{name = "am_moe_gu_q8s_nb"},
+  ROP_PrimEntry.{name = "am_moe_down_q8s_nb"},
+  ROP_PrimEntry.{name = "am_kv_attn_gqa3_split"},
+  ROP_PrimEntry.{name = "am_kv_attn_gqa3_split_nb"},
+  ROP_PrimEntry.{name = "am_topk64_s1"},
+  ROP_PrimEntry.{name = "am_topk64_s2"}
+];
+
+ROP_EFF_NAMES :: [6]string.["io", "foreign", "unsafe", "clock", "suspends", "allocates"];
+ROP_EFF_BITS  :: [6]u32.[1, 2, 512, 1024, 2048, 4096];
+
+ROP_Result :: struct {
+  ok: bool;
+  diag_count: int;
+  byte_count: int;
+  capacity_exceeded: bool;
+}
+
+ROP_Out :: struct {
+  diags: [] AG_Diag;
+  bytes: [] u8;
+  diag_count: int;
+  byte_count: int;
+  overflow: bool;
+}
+
+ROP_find_prim :: (name: string) -> int #effects(reads, traps) {
+  for entry, i: ROP_PRIMS {
+    if entry.name == name { return i; }
+  }
+  return -1;
+}
+
+ROP_join :: (out: [] ROP_Out, parts: [] const string) -> string #effects(reads, writes, traps) {
+  start := out[0].byte_count;
+  need := 0;
+  for p: parts { need += p.count; }
+  if need > out[0].bytes.count - start {
+    out[0].overflow = true;
+    return "";
+  }
+  at := start;
+  for p: parts {
+    for i: 0..<p.count {
+      out[0].bytes[at + i] = p[i];
+    }
+    at += p.count;
+  }
+  out[0].byte_count = at;
+  return cast(string)out[0].bytes[start..<at];
+}
+
+ROP_uint_str :: (out: [] ROP_Out, v: int) -> string #effects(reads, writes, traps) {
+  if v == 0 {
+    z := [1]string.["0"];
+    return ROP_join(out, z[..]);
+  }
+  tmp: [24]u8;
+  n := 0;
+  x := v;
+  while x > 0 {
+    tmp[n] = ROP_DIGITS[x % 10];
+    n += 1;
+    x = x / 10;
+  }
+  rev: [24]u8;
+  for i: 0..<n { rev[i] = tmp[n - 1 - i]; }
+  p := [1]string.[cast(string)rev[0..<n]];
+  return ROP_join(out, p[..]);
+}
+
+ROP_emit :: (out: [] ROP_Out, loc: AG_Loc, code: string, msg: string, fix: string) #effects(reads, writes, traps) {
+  if out[0].diag_count >= out[0].diags.count {
+    out[0].overflow = true;
+    return;
+  }
+  idx := out[0].diag_count;
+  out[0].diags[idx] = AG_Diag.{loc = loc, code = code, message = msg, fix = fix};
+  out[0].diag_count = idx + 1;
+}
+
+ROP_add_int :: (list: [] int, count: [] int, id: int) -> int #effects(reads, writes, traps) {
+  for i: 0..<count[0] {
+    if list[i] == id { return 0; }
+  }
+  if count[0] >= list.count { return -1; }
+  list[count[0]] = id;
+  count[0] += 1;
+  return 1;
+}
+
+ROP_add_str :: (list: [] string, count: [] int, s: string) -> int #effects(reads, writes, traps) {
+  for i: 0..<count[0] {
+    if list[i] == s { return 0; }
+  }
+  if count[0] >= list.count { return -1; }
+  list[count[0]] = s;
+  count[0] += 1;
+  return 1;
+}
+
+ROP_type_has_float_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur < 1 { return false; }
+  t := types[cur];
+  if t.kind == AG_KIND_FLOATING || t.kind == AG_KIND_UNTYPED_FLOAT { return true; }
+  st := ROP_add_int(seen, sn, cur);
+  if st <= 0 { return st < 0; }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_VIEW || t.kind == AG_KIND_OPTIONAL {
+    return ROP_type_has_float_rec(nodes, types, t.elem, seen, sn);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return ROP_type_has_float_rec(nodes, types, t.elem, seen, sn) || ROP_type_has_float_rec(nodes, types, t.sum_error, seen, sn);
+  }
+  if t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_UNION {
+    if t.decl < 1 { return false; }
+    m := nodes[t.decl].head;
+    while m > 0 {
+      if ROP_type_has_float_rec(nodes, types, nodes[m].type, seen, sn) { return true; }
+      m = nodes[m].next;
+    }
+  }
+  return false;
+}
+
+ROP_type_has_float :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #export_c #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return ROP_type_has_float_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+ROP_push_id :: (stack: [] int, sp: [] int, id: int) #effects(reads, writes, traps) {
+  if id == 0 || sp[0] < 0 { return; }
+  if sp[0] >= stack.count {
+    sp[0] = -1;
+    return;
+  }
+  stack[sp[0]] = id;
+  sp[0] += 1;
+}
+
+ROP_push_children :: (nodes: [] const AG_Node, id: int, stack: [] int, sp: [] int) #effects(reads, writes, traps) {
+  base := sp[0];
+  n := nodes[id];
+  if AG_is_expr_tag(n.kind) {
+    ROP_push_id(stack, sp, n.a);
+    ROP_push_id(stack, sp, n.b);
+    ROP_push_id(stack, sp, n.c);
+    if n.kind == AG_TAG_EXPR_CALL || n.kind == AG_TAG_EXPR_ARRAY {
+      a := n.head;
+      while a != 0 {
+        ROP_push_id(stack, sp, a);
+        a = nodes[a].next;
+      }
+    } else if n.kind == AG_TAG_EXPR_STRUCT {
+      fi := n.head;
+      while fi != 0 {
+        ROP_push_id(stack, sp, nodes[fi].a);
+        fi = nodes[fi].next;
+      }
+    }
+  } else if n.kind == AG_TAG_STMT_VAR {
+    ROP_push_id(stack, sp, n.a);
+  } else if n.kind == AG_TAG_STMT_ASSIGN {
+    ROP_push_id(stack, sp, n.a);
+    ROP_push_id(stack, sp, n.c);
+  } else if n.kind == AG_TAG_STMT_PARALLEL_FOR {
+    ROP_push_id(stack, sp, n.a);
+    ROP_push_id(stack, sp, n.b);
+    ROP_push_id(stack, sp, n.d);
+    ROP_push_id(stack, sp, n.c);
+  } else if n.kind == AG_TAG_STMT_BLOCK {
+    c := n.head;
+    while c != 0 {
+      ROP_push_id(stack, sp, c);
+      c = nodes[c].next;
+    }
+  } else if n.kind == AG_TAG_STMT_SWITCH {
+    ROP_push_id(stack, sp, n.a);
+    arm := n.head;
+    while arm != 0 {
+      ROP_push_id(stack, sp, nodes[arm].d);
+      ROP_push_id(stack, sp, nodes[arm].b);
+      arm = nodes[arm].next;
+    }
+  } else {
+    ROP_push_id(stack, sp, n.a);
+    ROP_push_id(stack, sp, n.b);
+    ROP_push_id(stack, sp, n.c);
+    if n.kind == AG_TAG_STMT_IF {
+      ROP_push_id(stack, sp, n.d);
+    }
+  }
+  lo := base;
+  hi := sp[0] - 1;
+  while lo < hi { // mutant: equivalent (at lo == hi, swapping stack[lo] with itself is a no-op)
+    tmp := stack[lo];
+    stack[lo] = stack[hi];
+    stack[hi] = tmp;
+    lo += 1;
+    hi -= 1;
+  }
+}
+
+ROP_param_readonly_view :: (nodes: [] const AG_Node, types: [] const AG_Type, param_id: int) -> bool #effects(reads, traps) {
+  pt := nodes[param_id].type;
+  if types[pt].kind != AG_KIND_VIEW { return false; }
+  te := nodes[param_id].a;
+  return types[pt].length != 0 || (te != 0 && AG_has_flag(nodes[te].flags, AG_F_FLAG));
+}
+
+ROP_root_ident :: (nodes: [] const AG_Node, eid: int) -> int #effects(reads, traps) {
+  cur := eid;
+  while cur != 0 {
+    k := nodes[cur].kind;
+    if k == AG_TAG_EXPR_INDEX || k == AG_TAG_EXPR_FIELD || k == AG_TAG_EXPR_SLICE {
+      cur = nodes[cur].a;
+    } else {
+      break;
+    }
+  }
+  if cur != 0 && nodes[cur].kind == AG_TAG_EXPR_IDENT && nodes[cur].constant == 0 {
+    return cur;
+  }
+  return 0;
+}
+
+ROP_root_is_alias :: (nodes: [] const AG_Node, eid: int, aliases: [] const string, alias_n: int) -> bool #effects(reads, traps) {
+  id := ROP_root_ident(nodes, eid);
+  if id == 0 { return false; }
+  for i: 0..<alias_n {
+    if aliases[i] == nodes[id].name { return true; }
+  }
+  return false;
+}
+
+ROP_WriteVis :: struct {
+  procs: [] int;
+  idxs: [] int;
+  count: int;
+  stack_cap: int;
+}
+
+ROP_param_may_write_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, root_proc: int, param_idx: int, vis: [] ROP_WriteVis) -> bool #effects(reads, writes, traps) {
+  cur := nodes[root_proc].head;
+  idx := 0;
+  while cur != 0 && idx < param_idx {
+    cur = nodes[cur].next;
+    idx += 1;
+  }
+  if cur == 0 || ROP_param_readonly_view(nodes, types, cur) || types[nodes[cur].type].kind != AG_KIND_VIEW {
+    return false;
+  }
+  for i: 0..<vis[0].count {
+    if vis[0].procs[i] == root_proc && vis[0].idxs[i] == param_idx { return false; }
+  }
+  seen_cap := vis[0].procs.count;
+  if vis[0].count >= seen_cap { return true; }
+  vc := vis[0].count;
+  vis[0].procs[vc] = root_proc;
+  vis[0].idxs[vc] = param_idx;
+  vis[0].count = vc + 1;
+
+  pidx := ROP_find_prim(nodes[root_proc].name);
+  if pidx >= 0 {
+    pe := ROP_PRIMS[pidx];
+    return !(param_idx >= pe.ro_lo && param_idx <= pe.ro_hi);
+  }
+  body := nodes[root_proc].b;
+  if body == 0 { return false; }
+
+  aliases: [64]string;
+  aliases[0] = nodes[cur].name;
+  alias_n: [1]int;
+  alias_n[0] = 1;
+  stack: [512]int;
+  stack_cap := vis[0].stack_cap;
+  sp: [1]int;
+  changed := true;
+  while changed {
+    changed = false;
+    ROP_push_id(stack[0..<stack_cap], sp[..], body);
+    while sp[0] > 0 {
+      sp[0] -= 1;
+      id := stack[sp[0]];
+      nd := nodes[id];
+      lhs := ifx nd.kind == AG_TAG_STMT_VAR then id else ifx nd.kind == AG_TAG_STMT_ASSIGN && nd.c != 0 && nodes[nd.c].kind == AG_TAG_EXPR_IDENT then nd.c else 0;
+      if lhs != 0 && types[nodes[lhs].type].kind == AG_KIND_VIEW && ROP_root_is_alias(nodes, nd.a, aliases[..], alias_n[0]) {
+        st := ROP_add_str(aliases[0..<seen_cap], alias_n[..], nodes[lhs].name);
+        if st < 0 { return true; }
+        if st > 0 { changed = true; }
+      }
+      ROP_push_children(nodes, id, stack[0..<stack_cap], sp[..]);
+    }
+    if sp[0] < 0 { return true; }
+  }
+
+  ROP_push_id(stack[0..<stack_cap], sp[..], body);
+  while sp[0] > 0 {
+    sp[0] -= 1;
+    id := stack[sp[0]];
+    nd := nodes[id];
+    if nd.kind == AG_TAG_STMT_ASSIGN && nd.c != 0 && nodes[nd.c].kind != AG_TAG_EXPR_IDENT {
+      if ROP_root_is_alias(nodes, nd.c, aliases[..], alias_n[0]) { return true; }
+    } else if nd.kind == AG_TAG_EXPR_CALL {
+      if nd.byte_intrinsic == ROP_BYTE_SECURE_ZERO && nd.head != 0 && nodes[nd.head].next == 0 {
+        if ROP_root_is_alias(nodes, nd.head, aliases[..], alias_n[0]) { return true; }
+      }
+      if nd.proc != 0 {
+        arg := nd.head;
+        k := 0;
+        while arg != 0 {
+          if ROP_root_is_alias(nodes, arg, aliases[..], alias_n[0]) && ROP_param_may_write_rec(nodes, types, nd.proc, k, vis) {
+            return true;
+          }
+          arg = nodes[arg].next;
+          k += 1;
+        }
+      }
+    }
+    ROP_push_children(nodes, id, stack[0..<stack_cap], sp[..]);
+  }
+  return sp[0] < 0;
+}
+
+ROP_has_float_output :: (nodes: [] const AG_Node, types: [] const AG_Type, p_id: int, target_id: int, stack_cap: int) -> bool #effects(reads, writes, traps) {
+  ret_tid := nodes[p_id].type;
+  ret_is_void := types[ret_tid].kind == AG_KIND_VOID;
+  ret_has_fp := ROP_type_has_float(nodes, types, ret_tid);
+  any_param_written := false;
+  written_fp := false;
+  any_writable_fp_view := false;
+
+  prm := nodes[p_id].head;
+  idx := 0;
+  while prm != 0 {
+    pt := nodes[prm].type;
+    if types[pt].kind == AG_KIND_VIEW && !ROP_param_readonly_view(nodes, types, prm) {
+      elem_fp := ROP_type_has_float(nodes, types, types[pt].elem);
+      if elem_fp { any_writable_fp_view = true; }
+      vp1: [64]int; vi1: [64]int;
+      vp2: [64]int; vi2: [64]int;
+      v1 := [1]ROP_WriteVis.[ROP_WriteVis.{procs = vp1[..], idxs = vi1[..], stack_cap = stack_cap}];
+      v2 := [1]ROP_WriteVis.[ROP_WriteVis.{procs = vp2[..], idxs = vi2[..], stack_cap = stack_cap}];
+      w := ROP_param_may_write_rec(nodes, types, p_id, idx, v1[..]) || ROP_param_may_write_rec(nodes, types, target_id, idx, v2[..]);
+      if w {
+        any_param_written = true;
+        if elem_fp { written_fp = true; }
+      }
+    }
+    prm = nodes[prm].next;
+    idx += 1;
+  }
+  return RO_has_float_output(ret_is_void, ret_has_fp, any_param_written, written_fp, any_writable_fp_view);
+}
+
+ROP_is_relaxed_fp_prim :: (name: string) -> bool #effects(reads, traps) {
+  if name == "am_simd_sum" { return true; }
+  pidx := ROP_find_prim(name);
+  return pidx >= 0 && !ROP_PRIMS[pidx].bit_exact;
+}
+
+ROP_reaches_relaxed_fp :: (nodes: [] const AG_Node, root_id: int, seen: [] int, stack: [] int) -> bool #effects(reads, writes, traps) {
+  if ROP_is_relaxed_fp_prim(nodes[root_id].name) { return true; }
+  seen[0] = root_id;
+  seen_n: [1]int;
+  seen_n[0] = 1;
+  q_idx := 0;
+  sp: [1]int;
+  while q_idx < seen_n[0] {
+    body := nodes[seen[q_idx]].b;
+    q_idx += 1;
+    if body == 0 { continue; }
+    ROP_push_id(stack, sp[..], body);
+    while sp[0] > 0 {
+      sp[0] -= 1;
+      nd := nodes[stack[sp[0]]];
+      if nd.kind == AG_TAG_EXPR_CALL && nd.proc != 0 {
+        cname := nodes[nd.proc].name;
+        pidx := ROP_find_prim(cname);
+        if pidx >= 0 || cname == "am_simd_sum" {
+          if cname == "am_simd_sum" || !ROP_PRIMS[pidx].bit_exact { return true; }
+        } else if nodes[nd.proc].b != 0 {
+          if ROP_add_int(seen, seen_n[..], nd.proc) < 0 { return true; }
+        }
+      }
+      ROP_push_children(nodes, stack[sp[0]], stack, sp[..]);
+    }
+    if sp[0] < 0 { return true; }
+  }
+  return false;
+}
+
+ROP_explicit_disallowed_effects :: (nodes: [] const AG_Node, pid: int) -> u32 #effects(reads, traps) {
+  p := nodes[pid];
+  if !AG_has_flag(p.flags, AG_F_EFFECT_PRESENT) || AG_has_flag(p.flags, AG_F_PURE_DECL) {
+    return 0;
+  }
+  bits: u32 = 0;
+  cur := p.effect_head;
+  while cur != 0 {
+    nm := nodes[cur].name;
+    if nm != "all" {
+      b := EC_name(nm);
+      if b != -1 { bits |= cast(u32)b; }
+    }
+    cur = nodes[cur].next;
+  }
+  return RO_disallowed_twin_bits(bits);
+}
+
+ROP_eff_names_str :: (out: [] ROP_Out, disallowed: u32) -> string #effects(reads, writes, traps) {
+  start := out[0].byte_count;
+  sep := "";
+  for bit, i: ROP_EFF_BITS {
+    if (disallowed & bit) != 0 {
+      ps := [2]string.[sep, ROP_EFF_NAMES[i]];
+      _ = ROP_join(out, ps[..]);
+      sep = ", ";
+    }
+  }
+  if out[0].overflow { return ""; }
+  return cast(string)out[0].bytes[start..<out[0].byte_count];
+}
+
+ROP_PurityState :: struct {
+  vis_procs: [] int;
+  vis_p_n: int;
+  vis_consts: [] int;
+  vis_c_n: int;
+  stack_cap: int;
+  failed: bool;
+  witness: AG_Loc;
+  reason: string;
+}
+
+ROP_fail_purity :: (st: [] ROP_PurityState, loc: AG_Loc, why: string) #effects(reads, writes, traps) {
+  if st[0].failed { return; }
+  st[0].failed = true;
+  st[0].witness = loc;
+  st[0].reason = why;
+}
+
+ROP_scan_purity_sub :: (nodes: [] const AG_Node, root_id: int, call_loc: AG_Loc, via: string, st: [] ROP_PurityState, out: [] ROP_Out) #effects(reads, writes, traps) {
+  if st[0].failed { return; }
+  stack: [512]int;
+  stack_cap := st[0].stack_cap;
+  sp: [1]int;
+  ROP_push_id(stack[0..<stack_cap], sp[..], root_id);
+  while sp[0] > 0 {
+    sp[0] -= 1;
+    nd := nodes[stack[sp[0]]];
+    at := ifx call_loc.line != 0 then call_loc else nd.loc;
+    if nd.kind == AG_TAG_EXPR_IDENT && nd.constant != 0 && nodes[nd.constant].a != 0 {
+      ce := nodes[nd.constant].a;
+      vc: [1]int; vc[0] = st[0].vis_c_n;
+      ca := ROP_add_int(st[0].vis_consts, vc[..], ce);
+      st[0].vis_c_n = vc[0];
+      if ca < 0 {
+        ROP_fail_purity(st, at, "exceeded constant evaluation depth");
+        return;
+      }
+      if ca > 0 {
+        ROP_scan_purity_sub(nodes, ce, at, via, st, out);
+        if st[0].failed { return; }
+      }
+      continue;
+    }
+    if nd.kind == AG_TAG_EXPR_CALL {
+      if AG_has_flag(nd.flags, AG_F_BUILTIN_PRINT) {
+        ROP_fail_purity(st, at, "performs I/O via 'print'");
+        return;
+      }
+      if nd.proc != 0 {
+        ROP_scan_purity_proc(nodes, nd.proc, at, false, st, out);
+        if st[0].failed { return; }
+      }
+    } else if nd.kind == AG_TAG_STMT_TRANSACTION || nd.kind == AG_TAG_STMT_LEASE || nd.kind == AG_TAG_STMT_PARALLEL_FOR || (nd.kind == AG_TAG_STMT_VAR && AG_has_flag(nd.flags, AG_F_FLAG)) {
+      prefix := ifx nd.kind == AG_TAG_STMT_TRANSACTION then "enters #transaction via '" else ifx nd.kind == AG_TAG_STMT_LEASE then "enters #lease via '" else ifx nd.kind == AG_TAG_STMT_PARALLEL_FOR then "enters parallel_for via '" else "uses uninitialized '= ---' ('unsafe') via '";
+      ps := [3]string.[prefix, via, "'"];
+      ROP_fail_purity(st, at, ROP_join(out, ps[..]));
+      return;
+    }
+    ROP_push_children(nodes, stack[sp[0]], stack[0..<stack_cap], sp[..]);
+  }
+  if sp[0] < 0 {
+    ROP_fail_purity(st, call_loc, "exceeded AST depth");
+  }
+}
+
+ROP_scan_purity_proc :: (nodes: [] const AG_Node, callee_id: int, call_loc: AG_Loc, is_root: bool, st: [] ROP_PurityState, out: [] ROP_Out) #effects(reads, writes, traps) {
+  if st[0].failed { return; }
+  callee := nodes[callee_id];
+  if AG_has_flag(callee.flags, AG_F_FLAG2) {
+    ps := [3]string.[ifx is_root then "reference twin '" else "calls #foreign procedure '", callee.name, ifx is_root then "' is declared #foreign" else "'"];
+    ROP_fail_purity(st, call_loc, ROP_join(out, ps[..]));
+    return;
+  }
+  if ROP_find_prim(callee.name) >= 0 || callee.name == "am_simd_sum" || callee.name == "am_simd_max" {
+    ps := [3]string.[ifx is_root then "reference twin '" else "calls device primitive '", callee.name, ifx is_root then "' is a target device primitive" else "'"];
+    ROP_fail_purity(st, call_loc, ROP_join(out, ps[..]));
+    return;
+  }
+  disallowed := ROP_explicit_disallowed_effects(nodes, callee_id);
+  if disallowed != 0 {
+    enames := ROP_eff_names_str(out, disallowed);
+    ps := [5]string.[ifx is_root then "reference twin '" else "calls '", callee.name, "' declaring disallowed #effects(", enames, ")"];
+    ROP_fail_purity(st, call_loc, ROP_join(out, ps[..]));
+    return;
+  }
+  if callee.b == 0 {
+    ps := [3]string.["procedure '", callee.name, "' has no portable Coax body"];
+    ROP_fail_purity(st, call_loc, ROP_join(out, ps[..]));
+    return;
+  }
+  vp: [1]int; vp[0] = st[0].vis_p_n;
+  pa := ROP_add_int(st[0].vis_procs, vp[..], callee_id);
+  st[0].vis_p_n = vp[0];
+  if pa <= 0 {
+    if pa < 0 { ROP_fail_purity(st, call_loc, "exceeded reference twin call-graph depth"); }
+    return;
+  }
+  cl := callee.contract_head;
+  while cl != 0 {
+    ROP_scan_purity_sub(nodes, nodes[cl].a, call_loc, callee.name, st, out);
+    cl = nodes[cl].next;
+  }
+  ROP_scan_purity_sub(nodes, callee.b, call_loc, callee.name, st, out);
+}
+
+ROP_validate_proc :: (nodes: [] const AG_Node, types: [] const AG_Type, p_id: int, is_gpu_compute: bool, opt_level: int, out: [] ROP_Out, stack_cap: int) #effects(reads, writes, traps) {
+  p := nodes[p_id];
+  spec := nodes[p.ref_of];
+  if AG_has_flag(p.flags, AG_F_FLAG2) {
+    ps := [3]string.["#ref_of cannot be applied to #foreign procedure '", p.name, "'"];
+    ROP_emit(out, spec.loc, "E0714", ROP_join(out, ps[..]), "apply #ref_of to a Coax procedure with a specialized body");
+    return;
+  }
+  if p.name == "main" {
+    ROP_emit(out, spec.loc, "E0714", "#ref_of cannot be applied to 'main'", "");
+    return;
+  }
+  if !RO_tol_bits_valid(spec.floating) || !RO_tol_bits_valid(spec.rel_tol_bits) {
+    ROP_emit(out, spec.loc, "E0714", "#ref_of tolerance must be finite and non-negative", "");
+    return;
+  }
+
+  target_id := spec.proc;
+  if target_id == 0 {
+    sp_parts := [3]string.[spec.name2, ifx spec.name2.count >= 1 then "." else "", spec.name];
+    spelled := ROP_join(out, sp_parts[..]);
+    cur := nodes[1].head;
+    while cur != 0 {
+      if nodes[cur].kind == AG_TAG_PROC && AG_has_flag(nodes[cur].flags, AG_F_GENERIC) && nodes[cur].name == spec.name {
+        ps := [3]string.["#ref_of reference twin '", spelled, "' cannot be a generic procedure"];
+        ROP_emit(out, spec.loc2, "E0714", ROP_join(out, ps[..]), "declare a concrete scalar reference procedure");
+        return;
+      }
+      cur = nodes[cur].next;
+    }
+    ps := [3]string.["unknown #ref_of reference twin '", spelled, "'"];
+    ROP_emit(out, spec.loc2, "E0714", ROP_join(out, ps[..]), "name a declared scalar reference procedure with an identical signature");
+    return;
+  }
+
+  target := nodes[target_id];
+  if AG_has_flag(target.flags, AG_F_GENERIC) || target.origin != 0 {
+    ps := [3]string.["#ref_of reference twin '", target.name, "' cannot be a generic procedure"];
+    ROP_emit(out, spec.loc2, "E0714", ROP_join(out, ps[..]), "declare a concrete scalar reference procedure");
+    return;
+  }
+  if target_id == p_id {
+    ps := [3]string.["procedure '", p.name, "' cannot declare #ref_of to itself"];
+    ROP_emit(out, spec.loc2, "E0714", ROP_join(out, ps[..]), "pair the specialized procedure with a separate scalar reference procedure");
+    return;
+  }
+  if target.ref_of != 0 {
+    ps := [3]string.["chained #ref_of is not allowed: '", target.name, "' itself declares #ref_of"];
+    ROP_emit(out, spec.loc2, "E0714", ROP_join(out, ps[..]), "point #ref_of directly at the base scalar reference procedure");
+    return;
+  }
+
+  np := AG_list_count(nodes, p.head, nodes.count);
+  nt := AG_list_count(nodes, target.head, nodes.count);
+  if np != nt {
+    s_np := ROP_uint_str(out, np);
+    s_nt := ROP_uint_str(out, nt);
+    ps := [6]string.["#ref_of parameter count mismatch: '", p.name, "' takes ", s_np, ", but '", target.name];
+    p1 := ROP_join(out, ps[..]);
+    ps2 := [3]string.[p1, "' takes ", s_nt];
+    ROP_emit(out, spec.loc2, "E0714", ROP_join(out, ps2[..]), "");
+    return;
+  }
+
+  pa_id := p.head;
+  pb_id := target.head;
+  pidx := 1;
+  while pa_id != 0 {
+    ta := nodes[pa_id].type;
+    tb := nodes[pb_id].type;
+    if ta != tb || ROP_param_readonly_view(nodes, types, pa_id) != ROP_param_readonly_view(nodes, types, pb_id) {
+      s_i := ROP_uint_str(out, pidx);
+      ps := [10]string.["#ref_of parameter ", s_i, " mismatch: '", p.name, "' has '", types[ta].name, "', but '", target.name, "' has '", types[tb].name];
+      p1 := ROP_join(out, ps[..]);
+      ps2 := [2]string.[p1, "'"];
+      ROP_emit(out, spec.loc2, "E0714", ROP_join(out, ps2[..]), "");
+      return;
+    }
+    pa_id = nodes[pa_id].next;
+    pb_id = nodes[pb_id].next;
+    pidx += 1;
+  }
+
+  if p.type != target.type {
+    ps := [9]string.["#ref_of return type mismatch: '", p.name, "' returns '", types[p.type].name, "', but '", target.name, "' returns '", types[target.type].name, "'"];
+    ROP_emit(out, spec.loc2, "E0714", ROP_join(out, ps[..]), "");
+    return;
+  }
+
+  vp_buf: [64]int;
+  vc_buf: [64]int;
+  pst := [1]ROP_PurityState.[ROP_PurityState.{vis_procs = vp_buf[..], vis_consts = vc_buf[..], stack_cap = stack_cap}];
+  ROP_scan_purity_proc(nodes, target_id, AG_Loc.{}, true, pst[..], out);
+  if pst[0].failed {
+    wloc := ifx pst[0].witness.line >= 1 then pst[0].witness else spec.loc2;
+    ps := [6]string.["#ref_of reference twin '", target.name, "' for '", p.name, "' exceeds pure portable bound (#effects(computes, reads, writes, traps)): ", pst[0].reason];
+    ROP_emit(out, wloc, "E0715", ROP_join(out, ps[..]), "keep #ref_of reference twins portable without #foreign, I/O, clock, '= ---', #transaction, #lease, or device primitives");
+    return;
+  }
+
+  has_tol := AG_has_flag(spec.flags, AG_F_FLAG) || AG_has_flag(spec.flags, AG_F_FLAG2) || AG_has_flag(spec.flags, AG_F_HAS_REL_TOL);
+  fp_out := ROP_has_float_output(nodes, types, p_id, target_id, stack_cap);
+  rf_seen: [64]int;
+  rf_stk: [512]int;
+  relaxed := (is_gpu_compute && opt_level >= 1) || ROP_reaches_relaxed_fp(nodes, p_id, rf_seen[..], rf_stk[..]);
+  verdict := RO_admit(false, false, false, spec.floating, spec.rel_tol_bits, true, false, false, false, true, false, has_tol, fp_out, relaxed);
+  if verdict == RO_E714 {
+    ps := [3]string.["#ref_of on '", p.name, "' specifies floating-point tolerance, but it has no floating-point return or writable output"];
+    ROP_emit(out, spec.loc, "E0714", ROP_join(out, ps[..]), "remove ulp/abs_tol/rel_tol; integer, boolean, and byte outputs are verified bit-exact");
+    return;
+  }
+  if verdict == RO_E716 {
+    ps := [3]string.["floating-point #ref_of procedure '", p.name, "' under relaxed GPU fast-math or non-IEEE tensor/MMA accumulation requires an explicit tolerance"];
+    ROP_emit(out, spec.loc, "E0716", ROP_join(out, ps[..]), "specify ulp = N, abs_tol = A, and/or rel_tol = R in #ref_of(...)");
+  }
+}
+
+ROP_admit :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  has_ref_of: bool,
+  is_gpu_compute: bool,
+  opt_level: int,
+  diags: [] AG_Diag,
+  bytes: [] u8
+) -> ROP_Result #export_c #effects(reads, writes, traps) {
+  if !has_ref_of { return ROP_Result.{ok = true}; }
+  if nodes.count < ROP_MIN_NODES || types.count < ROP_MIN_TYPES {
+    return ROP_Result.{ok = false, capacity_exceeded = true};
+  }
+  out: [1]ROP_Out;
+  out[0] = ROP_Out.{diags = diags, bytes = bytes};
+
+  cur := nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_PROC && AG_has_flag(n.flags, AG_F_GENERIC) && n.ref_of != 0 {
+      spec := nodes[n.ref_of];
+      ps := [3]string.["#ref_of cannot be applied to generic procedure '", n.name, "'"];
+      ROP_emit(out[..], spec.loc, "E0714", ROP_join(out[..], ps[..]), "apply #ref_of to concrete procedures");
+    }
+    cur = n.next;
+  }
+
+  stk_ref: [512]int;
+  cur = nodes[1].head;
+  while cur != 0 {
+    n := nodes[cur];
+    if n.kind == AG_TAG_PROC && !AG_has_flag(n.flags, AG_F_GENERIC) && n.origin == 0 && n.ref_of != 0 {
+      ROP_validate_proc(nodes, types, cur, is_gpu_compute, opt_level, out[..], stk_ref.count);
+    }
+    cur = n.next;
+  }
+
+  return ROP_Result.{
+    ok = out[0].diag_count == 0 && !out[0].overflow,
+    diag_count = out[0].diag_count,
+    byte_count = out[0].byte_count,
+    capacity_exceeded = out[0].overflow
+  };
+}
+
+ROP_BASE_TYPES :: [16]AG_Type.[
+  AG_Type.{kind = AG_KIND_INVALID, name = "<invalid>"},
+  AG_Type.{kind = AG_KIND_VOID, name = "void"},
+  AG_Type.{kind = AG_KIND_BOOL, name = "bool"},
+  AG_Type.{kind = AG_KIND_STRING, name = "string"},
+  AG_Type.{kind = AG_KIND_UNTYPED_INT, name = "untyped_int"},
+  AG_Type.{kind = AG_KIND_UNTYPED_FLOAT, name = "untyped_float"},
+  AG_Type.{kind = AG_KIND_FLOATING, bits = 32, name = "f32"},
+  AG_Type.{kind = AG_KIND_FLOATING, bits = 64, name = "f64"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true, name = "s8"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 16, is_signed = true, name = "s16"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 32, is_signed = true, name = "s32"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 8, name = "u8"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 16, name = "u16"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 32, name = "u32"},
+  AG_Type.{kind = AG_KIND_INTEGER, bits = 64, name = "u64"}
+];
+
+#test "ROP_admit capacities, formatting, push_children pre-order, and E0714 owner/target/signature checks" {
+  ns: [40]AG_Node;
+  ts: [24]AG_Type;
+  for i: 0..<16 { ts[i] = ROP_BASE_TYPES[i]; }
+  ts[16] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 0, name = "[]f32"};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 1, name = "[] const f32"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 11, length = 0, name = "[]int"};
+  diags: [8]AG_Diag;
+  bytes: [1024]u8;
+
+  // Exact min node/type bounds (2 and 16)
+  #assert ROP_admit(ns[0..<0], ts[0..<0], false, false, 0, diags[..], bytes[..]).ok;
+  #assert !ROP_admit(ns[0..<1], ts[0..<16], true, false, 0, diags[..], bytes[..]).ok;
+  #assert !ROP_admit(ns[0..<2], ts[0..<15], true, false, 0, diags[..], bytes[..]).ok;
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 0};
+  #assert ROP_admit(ns[0..<2], ts[0..<16], true, false, 0, diags[..], bytes[..]).ok;
+
+  // ROP_join, ROP_uint_str, ROP_emit bounds
+  out_t: [1]ROP_Out;
+  out_t[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+  #assert ROP_uint_str(out_t[..], 0) == "0";
+  #assert ROP_uint_str(out_t[..], 109) == "109";
+  small_b: [2]u8;
+  out_t[0] = ROP_Out.{diags = diags[0..<1], bytes = small_b[..]};
+  p_ab := [2]string.["a", "b"];
+  #assert ROP_join(out_t[..], p_ab[..]) == "ab" && !out_t[0].overflow && out_t[0].byte_count == 2;
+  p_c := [1]string.["c"];
+  #assert ROP_join(out_t[..], p_c[..]) == "" && out_t[0].overflow;
+  out_d: [1]ROP_Out;
+  out_d[0] = ROP_Out.{diags = diags[0..<1], bytes = bytes[..]};
+  ROP_emit(out_d[..], AG_Loc.{line = 1}, "E0714", "m1", "f1");
+  #assert !out_d[0].overflow && out_d[0].diag_count == 1 && diags[0].fix == "f1";
+  ROP_emit(out_d[..], AG_Loc.{line = 2}, "E0714", "m2", "");
+  #assert out_d[0].overflow && out_d[0].diag_count == 1;
+
+  // ROP_push_children across all Expr/Stmt tags + reverse order + stack overflow
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 999}; // poison 0
+  stk: [8]int;
+  sp: [1]int;
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 3, b = 4, c = 5};
+  ROP_push_children(ns[..], 2, stk[..], sp[..]);
+  #assert sp[0] == 3 && stk[2] == 3 && stk[1] == 4 && stk[0] == 5;
+  sp[0] = 0;
+  ROP_push_children(ns[..], 2, stk[0..<2], sp[..]);
+  #assert sp[0] == -1;
+  // Array, struct, parallel_for, switch, if
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 0};
+  sp[0] = 0; ROP_push_children(ns[..], 3, stk[..], sp[..]);
+  #assert sp[0] == 2 && stk[1] == 4 && stk[0] == 5;
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 4, next = 0};
+  sp[0] = 0; ROP_push_children(ns[..], 6, stk[..], sp[..]);
+  #assert sp[0] == 1 && stk[0] == 4;
+  ns[8] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 3, b = 4, d = 5, c = 6};
+  sp[0] = 0; ROP_push_children(ns[..], 8, stk[..], sp[..]);
+  #assert sp[0] == 4 && stk[3] == 3 && stk[2] == 4 && stk[1] == 5 && stk[0] == 6;
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 3, head = 10};
+  ns[10] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 4, b = 5, next = 0};
+  sp[0] = 0; ROP_push_children(ns[..], 9, stk[..], sp[..]);
+  #assert sp[0] == 3 && stk[2] == 3 && stk[1] == 4 && stk[0] == 5;
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_IF, a = 3, c = 4, d = 5};
+  sp[0] = 0; ROP_push_children(ns[..], 11, stk[..], sp[..]);
+  #assert sp[0] == 3 && stk[2] == 3 && stk[1] == 4 && stk[0] == 5;
+
+  // Generic owner + foreign owner + main owner + bad tolerances
+  l1 := AG_Loc.{line = 10, column = 2};
+  l2 := AG_Loc.{line = 10, column = 12};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "gen_fn", flags = AG_F_GENERIC, ref_of = 3, next = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l1, loc2 = l2, name = "twin"};
+  rg_only := ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]);
+  #assert !rg_only.ok && rg_only.diag_count == 1 && diags[0].message == "#ref_of cannot be applied to generic procedure 'gen_fn'" && diags[0].fix == "apply #ref_of to concrete procedures";
+
+  ns[2].next = 4;
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, name = "c_fn", flags = AG_F_FLAG2, ref_of = 3, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "main", ref_of = 3, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "nan_fn", ref_of = 7, next = 8};
+  ns[7] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l1, floating = 0x7FF8000000000000};
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "neg_rel", ref_of = 9, next = 0};
+  ns[9] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l1, rel_tol_bits = 0xBFF0000000000000};
+  rg := ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]);
+  #assert !rg.ok && rg.diag_count == 5;
+  #assert diags[1].message == "#ref_of cannot be applied to #foreign procedure 'c_fn'" && diags[1].fix == "apply #ref_of to a Coax procedure with a specialized body";
+  #assert diags[2].message == "#ref_of cannot be applied to 'main'" && diags[2].fix == "";
+  #assert diags[3].message == "#ref_of tolerance must be finite and non-negative";
+  #assert diags[4].message == "#ref_of tolerance must be finite and non-negative";
+
+  // Target resolution + signatures (including 2nd param mismatch!)
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "gen_twin", flags = AG_F_GENERIC, next = 10};
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "k1", ref_of = 11, next = 12};
+  ns[11] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l1, loc2 = l2, name = "miss", name2 = "mod"};
+  ns[12] = AG_Node.{kind = AG_TAG_PROC, name = "k1b", ref_of = 13, next = 14};
+  ns[13] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l1, loc2 = l2, name = "plain_miss"};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "k2", ref_of = 15, next = 16};
+  ns[15] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l1, loc2 = l2, name = "gen_twin"};
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, name = "inst_twin", origin = 2, ref_of = 11, next = 17};
+  ns[17] = AG_Node.{kind = AG_TAG_PROC, name = "k3", ref_of = 18, next = 19};
+  ns[18] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l1, loc2 = l2, proc = 16};
+  ns[19] = AG_Node.{kind = AG_TAG_PROC, name = "k4", ref_of = 20, next = 21};
+  ns[20] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l1, loc2 = l2, proc = 19};
+  ns[21] = AG_Node.{kind = AG_TAG_PROC, name = "k5", ref_of = 22, next = 0};
+  ns[22] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l1, loc2 = l2, proc = 19};
+  rt := ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]);
+  #assert !rt.ok && rt.diag_count == 6;
+  #assert diags[0].message == "unknown #ref_of reference twin 'mod.miss'" && diags[0].fix == "name a declared scalar reference procedure with an identical signature";
+  #assert diags[1].message == "unknown #ref_of reference twin 'plain_miss'";
+  #assert diags[2].message == "#ref_of reference twin 'gen_twin' cannot be a generic procedure" && diags[2].fix == "declare a concrete scalar reference procedure";
+  #assert diags[3].message == "#ref_of reference twin 'inst_twin' cannot be a generic procedure" && diags[3].fix == "declare a concrete scalar reference procedure";
+  #assert diags[4].message == "procedure 'k4' cannot declare #ref_of to itself" && diags[4].fix == "pair the specialized procedure with a separate scalar reference procedure";
+  #assert diags[5].message == "chained #ref_of is not allowed: 'k4' itself declares #ref_of" && diags[5].fix == "point #ref_of directly at the base scalar reference procedure";
+
+  // Target with AG_F_GENERIC flag directly
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, name = "gen_direct", flags = AG_F_GENERIC, next = 17};
+  rt_gd := ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]);
+  #assert !rt_gd.ok && diags[3].message == "#ref_of reference twin 'gen_direct' cannot be a generic procedure";
+
+  // Signature mismatches: param count, 2nd param mismatch, TypeExpr read_only, length=1 read_only, return type
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns[23] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 11, next = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 16, a = 0, next = 0};
+  ns[25] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 11, next = 26};
+  ns[26] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 16, a = 27, next = 0};
+  ns[27] = AG_Node.{kind = AG_TAG_TYPE_VIEW, flags = AG_F_FLAG};
+  ns[31] = AG_Node.{kind = AG_TAG_PROC, name = "ref_s", type = 6, head = 23, b = 30, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_PROC, name = "kern_cnt", type = 6, head = 24, b = 30, ref_of = 33, next = 34};
+  ns[33] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l1, loc2 = l2, proc = 31};
+  ns[34] = AG_Node.{kind = AG_TAG_PROC, name = "kern_ro", type = 6, head = 25, b = 30, ref_of = 33, next = 35};
+  ns[35] = AG_Node.{kind = AG_TAG_PROC, name = "kern_ret", type = 7, head = 23, b = 30, ref_of = 33, next = 36};
+  ns[37] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 11, next = 38};
+  ns[38] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 17, next = 0};
+  ns[36] = AG_Node.{kind = AG_TAG_PROC, name = "kern_ty", type = 6, head = 37, b = 30, ref_of = 33, next = 0};
+  ns[1].head = 31;
+  rs := ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]);
+  #assert !rs.ok && rs.diag_count == 4;
+  #assert diags[0].message == "#ref_of parameter count mismatch: 'kern_cnt' takes 1, but 'ref_s' takes 2";
+  #assert diags[1].message == "#ref_of parameter 2 mismatch: 'kern_ro' has '[]f32', but 'ref_s' has '[]f32'";
+  #assert diags[2].message == "#ref_of return type mismatch: 'kern_ret' returns 'f64', but 'ref_s' returns 'f32'";
+  #assert diags[3].message == "#ref_of parameter 2 mismatch: 'kern_ty' has '[] const f32', but 'ref_s' has '[]f32'";
+}
+
+#test "ROP_type_has_float, alias writes, relaxed FP reachability, and purity scanner boundaries" {
+  ns: [90]AG_Node;
+  ts: [32]AG_Type;
+  for i: 0..<16 { ts[i] = ROP_BASE_TYPES[i]; }
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 6, length = 4};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 11, length = 0, name = "[]int"};
+  ts[18] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 16};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 7};
+  ts[20] = AG_Type.{kind = AG_KIND_RESULT, elem = 6, sum_error = 11};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, type = 11, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, type = 6, next = 0};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2};
+  ns[5] = AG_Node.{kind = AG_TAG_UNION, head = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_VARIANT, type = 1, next = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_VARIANT, type = 5, next = 0};
+  ts[22] = AG_Type.{kind = AG_KIND_UNION, decl = 5};
+  ts[23] = AG_Type.{kind = AG_KIND_ARRAY, elem = 23}; // cycle
+  ts[24] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+  ts[25] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 0, name = "[]f32"};
+  ts[26] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 1, name = "[] const f32"};
+
+  #assert !ROP_type_has_float(ns[..], ts[..], 0) && !ROP_type_has_float(ns[..], ts[..], 11);
+  #assert ROP_type_has_float(ns[..], ts[..], 5) && ROP_type_has_float(ns[..], ts[..], 6);
+  #assert ROP_type_has_float(ns[..], ts[..], 18) && !ROP_type_has_float(ns[..], ts[..], 17);
+  #assert ROP_type_has_float(ns[..], ts[..], 19) && ROP_type_has_float(ns[..], ts[..], 20);
+  #assert ROP_type_has_float(ns[..], ts[..], 21) && ROP_type_has_float(ns[..], ts[..], 22);
+  #assert !ROP_type_has_float(ns[..], ts[..], 23) && !ROP_type_has_float(ns[..], ts[..], 24);
+  seen3: [3]int; sn: [1]int;
+  ts[27] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 17};
+  #assert !ROP_type_has_float_rec(ns[..], ts[..], 27, seen3[..], sn[..]) && sn[0] == 3;
+  sn[0] = 0;
+  ts[28] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 27};
+  #assert ROP_type_has_float_rec(ns[..], ts[..], 28, seen3[..], sn[..]);
+
+  // ROP_root_ident: index->field->slice->ident vs constant ident vs literal
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "buf"};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 10};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 11};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 12};
+  #assert ROP_root_ident(ns[..], 0) == 0 && ROP_root_ident(ns[..], 13) == 10;
+  ns[10].constant = 2;
+  #assert ROP_root_ident(ns[..], 13) == 0;
+  ns[10].constant = 0;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  #assert ROP_root_ident(ns[..], 14) == 0;
+
+  // ROP_param_may_write_rec: bounds, readonly, cycle, device prim ro_lo..ro_hi, body=0, alias chain, secure_zero, callee
+  vp8: [8]int; vi8: [8]int;
+  vis := [1]ROP_WriteVis.[ROP_WriteVis.{procs = vp8[..], idxs = vi8[..], stack_cap = 64}];
+  ns[0] = AG_Node.{type = 25}; // poison ns[0] as mutable view to test cur==0 short-circuit!
+  ns[20] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 25, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_PARAM, name = "p1", type = 26, next = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_PARAM, name = "p2", type = 11, next = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_PARAM, name = "p3", type = 25, next = 0};
+  ns[24] = AG_Node.{kind = AG_TAG_PROC, name = "cu_mma_bf16_16x8x16", head = 20}; // ro_lo=0, ro_hi=1
+  #assert !ROP_param_may_write_rec(ns[..], ts[..], 24, 5, vis[..]);
+  ns[0] = AG_Node.{};
+  #assert !ROP_param_may_write_rec(ns[..], ts[..], 24, 1, vis[..]); // readonly
+  #assert !ROP_param_may_write_rec(ns[..], ts[..], 24, 2, vis[..]); // non-view
+  vis[0].count = 0; #assert !ROP_param_may_write_rec(ns[..], ts[..], 24, 0, vis[..]); // k=0 readonly in mma
+  vis[0].count = 0; #assert !ROP_param_may_write_rec(ns[..], ts[..], 24, 1, vis[..]); // k=1 readonly if mutable param
+  ns[21].type = 25;
+  vis[0].count = 0; #assert !ROP_param_may_write_rec(ns[..], ts[..], 24, 1, vis[..]); // k == ro_hi (1) boundary!
+  ns[21].type = 26;
+  // Repeat same (24, 0) in vis -> hits cycle guard!
+  vis[0].count = 0; _ = ROP_param_may_write_rec(ns[..], ts[..], 24, 0, vis[..]);
+  #assert vis[0].count == 1 && vis[0].procs[0] == 24 && !ROP_param_may_write_rec(ns[..], ts[..], 24, 0, vis[..]);
+  vis[0].count = 0; #assert ROP_param_may_write_rec(ns[..], ts[..], 24, 3, vis[..]); // k=3 writable in mma!
+  vis[0].count = 8;
+  #assert ROP_param_may_write_rec(ns[..], ts[..], 24, 0, vis[..]);
+  // Bodyless Coax proc -> false
+  ns[24].name = "no_body"; ns[24].b = 0;
+  vis[0].count = 0; #assert !ROP_param_may_write_rec(ns[..], ts[..], 24, 0, vis[..]);
+
+  // Alias chain: p0 -> var a1 -> assign a2, then secure_zero(a2) vs multi-arg secure_zero vs callee write
+  ns[24].name = "writer"; ns[24].b = 25;
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 25};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a1", type = 25};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a2", type = 25};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a1", type = 25, a = 26, next = 30};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 27, a = 26, next = 31}; // duplicate alias a1 ignored
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 28, a = 27, next = 32}; // adds a2
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = ROP_BYTE_SECURE_ZERO, head = 28};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 33, next = 0};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 29};
+  vis[0].count = 0; #assert ROP_param_may_write_rec(ns[..], ts[..], 24, 0, vis[..]);
+  vp1: [1]int; vi1: [1]int;
+  vis1 := [1]ROP_WriteVis.[ROP_WriteVis.{procs = vp1[..], idxs = vi1[..], stack_cap = 64}];
+  #assert ROP_param_may_write_rec(ns[..], ts[..], 24, 0, vis1[..]); // alias cap overflow -> true!
+  vis[0].count = 0; vis[0].stack_cap = 2; #assert ROP_param_may_write_rec(ns[..], ts[..], 24, 0, vis[..]);
+  vis[0].stack_cap = 64;
+  // If secure_zero has 2 args -> ignored; then callee call writes!
+  ns[28].next = 26;
+  vis[0].count = 0; #assert !ROP_param_may_write_rec(ns[..], ts[..], 24, 0, vis[..]);
+  ns[28].next = 0;
+  // Callee write: proc 35 calls proc 24(p0)
+  ns[33].byte_intrinsic = ROP_BYTE_SECURE_ZERO;
+  ns[35] = AG_Node.{kind = AG_TAG_PROC, name = "caller_w", head = 20, b = 36};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 24, head = 26};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 37};
+  vis[0].count = 0; #assert ROP_param_may_write_rec(ns[..], ts[..], 35, 0, vis[..]);
+
+  // ROP_reaches_relaxed_fp: direct, am_simd_sum, bit_exact prim idx 0 (cu_shfl_xor_f32), transitive Coax call, cycle, stack overflow, seen cap
+  #assert ROP_is_relaxed_fp_prim("am_simd_sum") && ROP_is_relaxed_fp_prim("cu_mma_bf16_16x8x16");
+  #assert !ROP_is_relaxed_fp_prim("cu_shfl_xor_f32") && !ROP_is_relaxed_fp_prim("user_fn");
+  rf_s8: [8]int; rf_k32: [32]int;
+  ns[40] = AG_Node.{kind = AG_TAG_PROC, name = "am_simd_sum"};
+  #assert ROP_reaches_relaxed_fp(ns[..], 40, rf_s8[..], rf_k32[..]);
+  ns[41] = AG_Node.{kind = AG_TAG_PROC, name = "cu_shfl_xor_f32", b = 42}; // idx 0 bit-exact prim body NOT walked!
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 43};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 40};
+  ns[44] = AG_Node.{kind = AG_TAG_PROC, name = "calls_shfl", b = 45};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 46, proc = 40}; // non-call node with .proc=40 must NOT trigger!
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 41};
+  ns[0] = AG_Node.{b = 42}; // poison ns[0].b so q_idx <= seen_n[0] would read seen[seen_n[0]] == 0!
+  #assert !ROP_reaches_relaxed_fp(ns[..], 44, rf_s8[..], rf_k32[..]);
+  ns[0] = AG_Node.{};
+  // Self-recursive Coax proc -> terminates false; calling relaxed via helper -> true; small stack -> true; seen_cap=1 -> true
+  ns[46].proc = 44;
+  #assert !ROP_reaches_relaxed_fp(ns[..], 44, rf_s8[..], rf_k32[..]);
+  ns[47] = AG_Node.{kind = AG_TAG_PROC, name = "leaf_ok", b = 52};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns[46].proc = 47;
+  rf_s8b: [8]int;
+  #assert !ROP_reaches_relaxed_fp(ns[..], 44, rf_s8b[..], rf_k32[..]);
+  rf_s1: [1]int;
+  #assert ROP_reaches_relaxed_fp(ns[..], 44, rf_s1[..], rf_k32[..]); // seen_cap=1 overflow -> true!
+  ns[47].b = 42;
+  #assert ROP_reaches_relaxed_fp(ns[..], 44, rf_s8[..], rf_k32[..]);
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_IF, a = 14, c = 14, d = 14};
+  #assert ROP_reaches_relaxed_fp(ns[..], 44, rf_s8[..], rf_k32[0..<2]);
+
+  // Full E0714/E0715/E0716 message & fix checks (root vs callee foreign/prim/effects, const cycle, contract Purity)
+  diags: [8]AG_Diag;
+  bytes: [4096]u8;
+  l_spec := AG_Loc.{line = 3, column = 2};
+  l_tgt := AG_Loc.{line = 3, column = 10};
+  l_call := AG_Loc.{line = 8, column = 5};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 50};
+  ns[50] = AG_Node.{kind = AG_TAG_PROC, name = "twin", type = 6, b = 52, next = 51};
+  ns[51] = AG_Node.{kind = AG_TAG_PROC, name = "fast", type = 6, b = 52, ref_of = 53, next = 0};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns[53] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = l_spec, loc2 = l_tgt, proc = 50};
+
+  // E0716 exact message & fix (and GPU opt_level 0 vs 1, plus abs_tol / rel_tol acceptance)
+  #assert ROP_admit(ns[..], ts[..], true, true, 0, diags[..], bytes[..]).ok;
+  r716 := ROP_admit(ns[..], ts[..], true, true, 1, diags[..], bytes[..]);
+  #assert !r716.ok && diags[0].code == "E0716" && diags[0].message == "floating-point #ref_of procedure 'fast' under relaxed GPU fast-math or non-IEEE tensor/MMA accumulation requires an explicit tolerance" && diags[0].fix == "specify ulp = N, abs_tol = A, and/or rel_tol = R in #ref_of(...)";
+  ns[53].flags = AG_F_FLAG2;
+  #assert ROP_admit(ns[..], ts[..], true, true, 1, diags[..], bytes[..]).ok;
+  ns[53].flags = AG_F_HAS_REL_TOL;
+  #assert ROP_admit(ns[..], ts[..], true, true, 1, diags[..], bytes[..]).ok;
+  // E0714 tol on int exact message & fix
+  ns[50].type = 11; ns[51].type = 11;
+  r_tol := ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]);
+  #assert !r_tol.ok && diags[0].message == "#ref_of on 'fast' specifies floating-point tolerance, but it has no floating-point return or writable output" && diags[0].fix == "remove ulp/abs_tol/rel_tol; integer, boolean, and byte outputs are verified bit-exact";
+  ns[53].flags = 0; ns[50].type = 6; ns[51].type = 6;
+
+  // Callee purity reasons (non-root branches!) + contract + constant expr
+  ns[60] = AG_Node.{kind = AG_TAG_PROC, name = "ext_c", flags = AG_F_FLAG2};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 60, loc = l_call};
+  ns[62] = AG_Node.{kind = AG_TAG_CONSTANT, a = 61};
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 62, loc = AG_Loc.{line = 6, column = 1}};
+  ns[64] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 63};
+  ns[50].contract_head = 64;
+  rc_f := ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]);
+  #assert !rc_f.ok && diags[0].loc.line == 6 && diags[0].message == "#ref_of reference twin 'twin' for 'fast' exceeds pure portable bound (#effects(computes, reads, writes, traps)): calls #foreign procedure 'ext_c'" && diags[0].fix == "keep #ref_of reference twins portable without #foreign, I/O, clock, '= ---', #transaction, #lease, or device primitives";
+
+  ns[60] = AG_Node.{kind = AG_TAG_PROC, name = "am_simd_sum"};
+  #assert !ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]).ok && diags[0].message == "#ref_of reference twin 'twin' for 'fast' exceeds pure portable bound (#effects(computes, reads, writes, traps)): calls device primitive 'am_simd_sum'";
+  ns[60] = AG_Node.{kind = AG_TAG_PROC, name = "am_simd_max"};
+  #assert !ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]).ok && diags[0].message == "#ref_of reference twin 'twin' for 'fast' exceeds pure portable bound (#effects(computes, reads, writes, traps)): calls device primitive 'am_simd_max'";
+  ns[60] = AG_Node.{kind = AG_TAG_PROC, name = "cu_dp4a"};
+  #assert !ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]).ok && diags[0].message == "#ref_of reference twin 'twin' for 'fast' exceeds pure portable bound (#effects(computes, reads, writes, traps)): calls device primitive 'cu_dp4a'";
+
+  ns[65] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "all", next = 66};
+  ns[66] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io", next = 67};
+  ns[67] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "clock", next = 0};
+  ns[60] = AG_Node.{kind = AG_TAG_PROC, name = "eff_c", flags = AG_F_EFFECT_PRESENT, effect_head = 65};
+  #assert !ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]).ok && diags[0].message == "#ref_of reference twin 'twin' for 'fast' exceeds pure portable bound (#effects(computes, reads, writes, traps)): calls 'eff_c' declaring disallowed #effects(io, clock)";
+
+  ns[60] = AG_Node.{kind = AG_TAG_PROC, name = "bodyless"};
+  #assert !ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]).ok && diags[0].message == "#ref_of reference twin 'twin' for 'fast' exceeds pure portable bound (#effects(computes, reads, writes, traps)): procedure 'bodyless' has no portable Coax body";
+
+  // Self-recursive pure twin + self-referencing pure const -> terminates cleanly!
+  ns[62].a = 68;
+  ns[68] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 63, b = 14};
+  ns[60] = AG_Node.{kind = AG_TAG_PROC, name = "rec_ok", b = 69};
+  ns[69] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 61};
+  ns[50].b = 69; // twin actually calls rec_ok -> exercises vis_p_n cycle break!
+  #assert ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]).ok;
+}
+
+#test "ROP_add_int, ROP_add_str, ROP_has_float_output, and exact 0/1 boundary pin-downs" {
+  // ROP_add_int & ROP_add_str exact 0, 1, -1 states
+  ia: [2]int; ic: [1]int;
+  #assert ROP_add_int(ia[..], ic[..], 7) == 1 && ic[0] == 1 && ia[0] == 7;
+  #assert ROP_add_int(ia[..], ic[..], 7) == 0 && ic[0] == 1;
+  #assert ROP_add_int(ia[..], ic[..], 9) == 1 && ic[0] == 2 && ia[1] == 9;
+  #assert ROP_add_int(ia[..], ic[..], 9) == 0 && ic[0] == 2;
+  #assert ROP_add_int(ia[..], ic[..], 11) == -1 && ic[0] == 2;
+
+  sa: [2]string; sc: [1]int;
+  #assert ROP_add_str(sa[..], sc[..], "x") == 1 && sc[0] == 1 && sa[0] == "x";
+  #assert ROP_add_str(sa[..], sc[..], "x") == 0 && sc[0] == 1;
+  #assert ROP_add_str(sa[..], sc[..], "y") == 1 && sc[0] == 2 && sa[1] == "y";
+  #assert ROP_add_str(sa[..], sc[..], "y") == 0 && sc[0] == 2;
+  #assert ROP_add_str(sa[..], sc[..], "z") == -1 && sc[0] == 2;
+
+  #assert ROP_find_prim("cu_mma_bf16_16x8x16") == 0 && ROP_find_prim("am_topk64_s2") == 117 && ROP_find_prim("none") == -1;
+
+  ns: [70]AG_Node;
+  ts: [24]AG_Type;
+  for i: 0..<16 { ts[i] = ROP_BASE_TYPES[i]; }
+  ts[16] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 0, name = "[]f32"};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 1, name = "[] const f32"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 11, length = 0, name = "[]int"};
+  ts[19] = AG_Type.{kind = AG_KIND_STRUCT, decl = -1};
+  #assert !ROP_type_has_float(ns[..], ts[..], 19);
+  // STRUCT with 2nd field float + UNION at node 1 (`m == 1` boundary)
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, type = 6, next = 0};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, head = 1};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2};
+  #assert ROP_type_has_float(ns[..], ts[..], 20);
+  ns[1] = AG_Node.{kind = AG_TAG_VARIANT, type = 1, next = 0}; // void variant only -> false!
+  ns[3] = AG_Node.{kind = AG_TAG_UNION, head = 1};
+  ts[21] = AG_Type.{kind = AG_KIND_UNION, decl = 3};
+  #assert !ROP_type_has_float(ns[..], ts[..], 21);
+
+  // ROP_has_float_output direct pin-downs (6 combinations + 2nd param write via p vs target with non-void return!)
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  // 1) float return -> true
+  ns[11] = AG_Node.{kind = AG_TAG_PROC, type = 6, b = 10};
+  #assert ROP_has_float_output(ns[..], ts[..], 11, 11, 32);
+  // 2) void + no writable fp view (int scalar + readonly fp view) -> false
+  ns[12] = AG_Node.{kind = AG_TAG_PARAM, name = "s", type = 11, next = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_PARAM, name = "ro", type = 17, next = 0};
+  ns[11] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 12, b = 10};
+  #assert !ROP_has_float_output(ns[..], ts[..], 11, 11, 32);
+  // 3) void + empty stub + writable fp view -> true; int return + empty stub + writable fp view -> false
+  ns[13] = AG_Node.{kind = AG_TAG_PARAM, name = "wf", type = 16, next = 0};
+  #assert ROP_has_float_output(ns[..], ts[..], 11, 11, 32);
+  ns[11].type = 11;
+  #assert !ROP_has_float_output(ns[..], ts[..], 11, 11, 32);
+  // 4) non-void (int) + 2 params (wi: []int, wf: []f32): writing wi -> false; writing wf (param idx 1!) in target or p -> true!
+  ns[12] = AG_Node.{kind = AG_TAG_PARAM, name = "wi", type = 18, next = 13};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, type = 11, head = 12, b = 15};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "wi", type = 18};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 16, type = 11};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 17, a = 18};
+  #assert !ROP_has_float_output(ns[..], ts[..], 11, 14, 32);
+  #assert !ROP_has_float_output(ns[..], ts[..], 14, 11, 32);
+  ns[16].name = "wf"; ns[16].type = 16;
+  #assert ROP_has_float_output(ns[..], ts[..], 11, 14, 32);
+  #assert ROP_has_float_output(ns[..], ts[..], 14, 11, 32);
+  ns[11].type = 1; ns[14].type = 1;
+  ns[16].name = "wi"; ns[16].type = 18;
+  #assert !ROP_has_float_output(ns[..], ts[..], 11, 14, 32);
+
+  // Callee write on 2nd arg (`k == 1`), multi-hop alias chain (`changed = true` required for 2nd pass!), and capacity_exceeded
+  diags: [8]AG_Diag;
+  bytes: [2048]u8;
+  r_cap := ROP_admit(ns[0..<1], ts[..], true, false, 0, diags[..], bytes[..]);
+  #assert !r_cap.ok && r_cap.capacity_exceeded;
+
+  // Multi-hop reverse-order alias (`a2 = a1; a1 := wf;` in block, so pass 1 finds a1, pass 2 finds a2!) + callee 2nd arg write
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a1", type = 16};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a2", type = 16};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 21, a = 20, next = 23};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "wf", type = 16};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a1", type = 16, a = 24, next = 25};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, next = 21}; // arg0=int, arg1=a2
+  ns[27] = AG_Node.{kind = AG_TAG_PROC, name = "sink2", head = 12, b = 15};
+  ns[16].name = "wf"; ns[16].type = 16; // sink2 writes param 1 ("wf")
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 27, head = 26};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 28, next = 0};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 22};
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, type = 11, head = 12, b = 29};
+  vp8: [8]int; vi8: [8]int;
+  vis := [1]ROP_WriteVis.[ROP_WriteVis.{procs = vp8[..], idxs = vi8[..], stack_cap = 64}];
+  #assert ROP_param_may_write_rec(ns[..], ts[..], 30, 1, vis[..]);
+
+  // Negative alias/write false-positive guards (non-view var from alias, view var from non-alias, non-assign with c!=0, non-secure_zero call, callee with non-alias arg)
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 16}; // poison ns[1] as view "b" for else-0->1 guard!
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "other", type = 16};
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "iv", type = 11, a = 24, next = 52}; // non-view var from alias wf
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "b", type = 16, a = 50, next = 55}; // view var from non-alias other -> next=55!
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "iv", type = 16};
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_INDEX, name = "b", type = 16, a = 53};
+  ns[55] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 54, a = 24, next = 58}; // iv[0] = wf (non-ident LHS named "b"!)
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 16};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 56, type = 6};
+  ns[58] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 57, a = 18, next = 59}; // b[0] = 0 (writes non-alias b!)
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_IF, a = 18, c = 17, next = 60}; // non-assign stmt with c = wf[0]!
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = 0, proc = 11, head = 24}; // non-secure_zero single-arg call with alias wf!
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, next = 50}; // arg0=int, arg1=other (non-alias!)
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 27, head = 62}; // calls sink2 with non-alias other!
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 61, next = 64};
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 63, next = 65};
+  ns[66] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 24, c = 56}; // non-assign with c = ident "b", a = wf!
+  ns[65] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 66, next = 67};
+  ns[67] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 0, a = 24, next = 0}; // assign with c=0 when ns[0] poisoned
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 16};
+  ns[68] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 51};
+  ns[69] = AG_Node.{kind = AG_TAG_PROC, type = 11, head = 12, b = 68};
+  vis[0].count = 0;
+  #assert !ROP_param_may_write_rec(ns[..], ts[..], 69, 1, vis[..]);
+  ns[0] = AG_Node.{};
+
+  // Purity & target pin-downs: cu_mma_bf16_16x8x16 (idx 0) in purity, 1-char alias "m", non-proc struct named "miss", witness line 1 vs 0
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 40};
+  ns[40] = AG_Node.{kind = AG_TAG_STRUCT, name = "miss", flags = AG_F_GENERIC, next = 41};
+  ns[41] = AG_Node.{kind = AG_TAG_PROC, name = "k_m", ref_of = 42, next = 43};
+  ns[42] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = AG_Loc.{line = 1}, loc2 = AG_Loc.{line = 2}, name = "miss", name2 = "m"};
+  ns[44] = AG_Node.{kind = AG_TAG_PROC, name = "cu_mma_bf16_16x8x16", type = 6};
+  ns[43] = AG_Node.{kind = AG_TAG_PROC, name = "k_p0", type = 6, b = 10, ref_of = 45, next = 46};
+  ns[45] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = AG_Loc.{line = 3}, loc2 = AG_Loc.{line = 4}, proc = 44};
+  // Witness at line 1 vs witness at line 0 (falls back to spec.loc2 line 4!)
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_LEASE, loc = AG_Loc.{line = 1}};
+  ns[48] = AG_Node.{kind = AG_TAG_PROC, name = "tw_l1", type = 6, b = 47};
+  ns[46] = AG_Node.{kind = AG_TAG_PROC, name = "k_l1", type = 6, b = 10, ref_of = 49, next = 0};
+  ns[49] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, loc = AG_Loc.{line = 3}, loc2 = AG_Loc.{line = 4}, proc = 48};
+  rp := ROP_admit(ns[..], ts[..], true, false, 0, diags[..], bytes[..]);
+  #assert !rp.ok && rp.diag_count == 3;
+  #assert diags[0].message == "unknown #ref_of reference twin 'm.miss'";
+  #assert diags[1].loc.line == 4 && diags[1].message == "#ref_of reference twin 'cu_mma_bf16_16x8x16' for 'k_p0' exceeds pure portable bound (#effects(computes, reads, writes, traps)): reference twin 'cu_mma_bf16_16x8x16' is a target device primitive";
+  #assert diags[2].loc.line == 1;
+}
+
+#test "ROP_scan_purity_proc, id==1 node boundaries, ROP_push_children VAR/ASSIGN/RANGE, and exact impurity messages" {
+  // tid==1 floating, decl==1 struct, mt==2 floating
+  ns: [40]AG_Node;
+  ts2 := [3]AG_Type.[AG_Type.{}, AG_Type.{kind = AG_KIND_FLOATING}, AG_Type.{kind = AG_KIND_FLOATING}];
+  #assert ROP_type_has_float(ns[..], ts2[..], 1);
+  ts3 := [3]AG_Type.[AG_Type.{}, AG_Type.{kind = AG_KIND_STRUCT, decl = 1}, AG_Type.{kind = AG_KIND_FLOATING}];
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, type = 2};
+  #assert ROP_type_has_float(ns[..], ts3[..], 1);
+
+  // ROP_push_children VAR, ASSIGN, RANGE (pushes a, b, c)
+  stk: [8]int; sp: [1]int;
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_VAR, a = 5};
+  ROP_push_children(ns[..], 3, stk[..], sp[..]);
+  #assert sp[0] == 1 && stk[0] == 5;
+  sp[0] = 0;
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, a = 5, c = 6};
+  ROP_push_children(ns[..], 3, stk[..], sp[..]);
+  #assert sp[0] == 2 && stk[1] == 5 && stk[0] == 6;
+  sp[0] = 0;
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_RANGE, a = 5, b = 6, c = 7};
+  ROP_push_children(ns[..], 3, stk[..], sp[..]);
+  #assert sp[0] == 3 && stk[2] == 5 && stk[1] == 6 && stk[0] == 7;
+
+  // id==1 in ROP_root_ident, ROP_root_is_alias, ROP_param_readonly_view, ROP_param_may_write_rec, ROP_reaches_relaxed_fp
+  ts: [20]AG_Type;
+  for i: 0..<16 { ts[i] = ROP_BASE_TYPES[i]; }
+  ts[16] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 0, name = "[]f32"};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, length = 1, name = "[] const f32"};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v1"};
+  #assert ROP_root_ident(ns[..], 1) == 2; // cur==1 slice stepped!
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v1"};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 1};
+  #assert ROP_root_ident(ns[..], 4) == 1;
+  al_empty := [1]string.[""];
+  al_v1 := [1]string.["v1"];
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  #assert !ROP_root_is_alias(ns[..], 8, al_empty[..], 1); // id==0 returns false even when aliases has ""!
+  #assert ROP_root_is_alias(ns[..], 1, al_v1[..], 1); // id==1 returns true!
+
+  ns[1] = AG_Node.{kind = AG_TAG_TYPE_VIEW, flags = AG_F_FLAG};
+  ns[5] = AG_Node.{kind = AG_TAG_PARAM, name = "v1", type = 16, a = 1};
+  #assert ROP_param_readonly_view(ns[..], ts[..], 5);
+  ns[1] = AG_Node.{kind = AG_TAG_TYPE_VIEW, flags = 0};
+  #assert !ROP_param_readonly_view(ns[..], ts[..], 5);
+  ns[2].type = 11;
+  #assert !ROP_param_readonly_view(ns[..], ts[..], 2); // non-view param
+
+  // cur==1 param list, body==1 write, nd.c==1 ident & index, nd.head==1 secure_zero & arg==1 callee, helper b==1 in relaxed_fp
+  vp8: [8]int; vi8: [8]int;
+  vis := [1]ROP_WriteVis.[ROP_WriteVis.{procs = vp8[..], idxs = vi8[..], stack_cap = 32}];
+  rf_s8: [8]int; rf_k32: [32]int;
+  // 1) cur==1 as 1st param (readonly) -> 2nd param (mutable + written at body=1!)
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, name = "ro0", type = 17, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_PARAM, name = "v1", type = 16, next = 0};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v1", type = 16};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 9, type = 6};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 10, a = 8};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "p_c1", head = 1, b = 11};
+  #assert ROP_param_may_write_rec(ns[..], ts[..], 7, 1, vis[..]);
+  // 2) cur==1 as target param (`head = 1`, mutable) + body==1 (`b = 1`? separate node: param=6, body=1!)
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, name = "v1", type = 16, next = 0};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "p_p1", head = 1, b = 11};
+  vis[0].count = 0; #assert ROP_param_may_write_rec(ns[..], ts[..], 7, 0, vis[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 10, a = 8}; // body==1 actually writes!
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "p_b1", head = 6, b = 1};
+  vis[0].count = 0; #assert ROP_param_may_write_rec(ns[..], ts[..], 7, 0, vis[..]);
+  // 3) nd.c==1 as ident alias (`a2 = v1` where `a2` is at node 1) + secure_zero(`head = 1`? separate test)
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a2", type = 16};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 1, a = 9, next = 13};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 1, type = 6};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 14, a = 8, next = 0};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 12};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "p_id1", head = 6, b = 15};
+  vis[0].count = 0; #assert ROP_param_may_write_rec(ns[..], ts[..], 7, 0, vis[..]);
+  // 4) nd.c==1 as index write (`v1[0] = 0` where index expr is at node 1!)
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 9, type = 6};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 1, a = 8};
+  ns[7].b = 16;
+  vis[0].count = 0; #assert ROP_param_may_write_rec(ns[..], ts[..], 7, 0, vis[..]);
+  // 5) nd.head==1 in secure_zero, arg==1 in callee write, AND nd.proc==1 in callee write + relaxed_fp!
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v1", type = 16, next = 0};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = ROP_BYTE_SECURE_ZERO, head = 1};
+  ns[7].b = 17;
+  vis[0].count = 0; #assert ROP_param_may_write_rec(ns[..], ts[..], 7, 0, vis[..]);
+  ns[18] = AG_Node.{kind = AG_TAG_PROC, name = "w_sub", head = 6, b = 11};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 18, head = 1}; // arg == 1!
+  vis[0].count = 0; #assert ROP_param_may_write_rec(ns[..], ts[..], 7, 0, vis[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "w_sub1", head = 6, b = 11};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, head = 9}; // nd.proc == 1!
+  vis[0].count = 0; #assert ROP_param_may_write_rec(ns[..], ts[..], 7, 0, vis[..]);
+  // 6) ROP_reaches_relaxed_fp with nd.proc==1, body==1 on root, AND helper with b==1!
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "cu_mma_bf16_16x8x16"}; // root_id==1 & nd.proc==1 & pidx==0!
+  #assert ROP_reaches_relaxed_fp(ns[..], 1, rf_s8[..], rf_k32[..]);
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1};
+  ns[7].b = 17;
+  #assert ROP_reaches_relaxed_fp(ns[..], 7, rf_s8[..], rf_k32[..]);
+  ns[19] = AG_Node.{kind = AG_TAG_PROC, name = "am_simd_sum"};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 19}; // body==1 calls am_simd_sum!
+  ns[7].b = 1;
+  #assert ROP_reaches_relaxed_fp(ns[..], 7, rf_s8[..], rf_k32[..]);
+  ns[18] = AG_Node.{kind = AG_TAG_PROC, name = "h_b1", b = 1}; // helper.b == 1!
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 18};
+  ns[7].b = 17;
+  #assert ROP_reaches_relaxed_fp(ns[..], 7, rf_s8[..], rf_k32[..]);
+
+  // Purity direct pin-downs: !EFFECT_PRESENT, PURE_DECL, unknown effect (-1), computes (0)
+  ns[20] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io", next = 0};
+  ns[21] = AG_Node.{kind = AG_TAG_PROC, name = "no_eff_decl", flags = 0, effect_head = 20};
+  #assert ROP_explicit_disallowed_effects(ns[..], 21) == 0;
+  ns[21].flags = AG_F_EFFECT_PRESENT | AG_F_PURE_DECL;
+  #assert ROP_explicit_disallowed_effects(ns[..], 21) == 0;
+  ns[20] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "unknown_eff", next = 31};
+  ns[31] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "computes", next = 0};
+  ns[21].flags = AG_F_EFFECT_PRESENT;
+  #assert ROP_explicit_disallowed_effects(ns[..], 21) == 0;
+
+  diags: [4]AG_Diag;
+  tiny_b: [1]u8;
+  out_ovf: [1]ROP_Out; out_ovf[0] = ROP_Out.{diags = diags[..], bytes = tiny_b[..]};
+  #assert ROP_eff_names_str(out_ovf[..], 1) == "" && out_ovf[0].overflow;
+
+  bytes: [2048]u8;
+  out: [1]ROP_Out;
+  vp_p: [8]int; vc_p: [8]int;
+  pst := [1]ROP_PurityState.[ROP_PurityState.{vis_procs = vp_p[..], vis_consts = vc_p[..], stack_cap = 32}];
+  // st[0].failed == true guard on ROP_scan_purity_sub does not touch out bytes!
+  pst[0].failed = true;
+  out[0] = ROP_Out.{diags = diags[..], bytes = bytes[0..<0]};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_LEASE};
+  ROP_scan_purity_sub(ns[..], 24, AG_Loc.{}, "v", pst[..], out[..]);
+  #assert !out[0].overflow;
+
+  // Exact messages for print, transaction, lease, parallel_for, uninit var, and initialized var
+  out[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, loc = AG_Loc.{line = 5}};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_VAR, flags = 0, a = 22};
+  pst[0] = ROP_PurityState.{vis_procs = vp_p[..], vis_consts = vc_p[..], stack_cap = 32};
+  ROP_scan_purity_sub(ns[..], 23, AG_Loc.{}, "fn1", pst[..], out[..]);
+  #assert pst[0].failed && pst[0].reason == "performs I/O via 'print'" && pst[0].witness.line == 5;
+
+  kinds := [4]u32.[AG_TAG_STMT_TRANSACTION, AG_TAG_STMT_LEASE, AG_TAG_STMT_PARALLEL_FOR, AG_TAG_STMT_VAR];
+  msgs := [4]string.["enters #transaction via 'fn1'", "enters #lease via 'fn1'", "enters parallel_for via 'fn1'", "uses uninitialized '= ---' ('unsafe') via 'fn1'"];
+  for idx: 0..<4 {
+    out[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+    pst[0] = ROP_PurityState.{vis_procs = vp_p[..], vis_consts = vc_p[..], stack_cap = 32};
+    ns[24] = AG_Node.{kind = kinds[idx], flags = AG_F_FLAG, loc = AG_Loc.{line = 7}};
+    ROP_scan_purity_sub(ns[..], 24, AG_Loc.{}, "fn1", pst[..], out[..]);
+    #assert pst[0].failed && pst[0].reason == msgs[idx];
+  }
+
+  // Pure constant + pure call followed by print MUST still catch print (kills !st[0].failed negation!), plus non-ident w/ constant, ident w/ constant=0, constant.a==1, proc==1!
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[32] = AG_Node.{kind = AG_TAG_CONSTANT, a = 29}; // pure const
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 32};
+  ns[34] = AG_Node.{kind = AG_TAG_PROC, name = "pure_h", b = 29};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 34}; // pure call
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 33, next = 37};
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 35, next = 38};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 22, next = 0}; // print after pure const & pure call!
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 36};
+  out[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+  pst[0] = ROP_PurityState.{vis_procs = vp_p[..], vis_consts = vc_p[..], stack_cap = 32};
+  ROP_scan_purity_sub(ns[..], 39, AG_Loc.{}, "fn1", pst[..], out[..]);
+  #assert pst[0].failed && pst[0].reason == "performs I/O via 'print'";
+
+  // Ident with constant!=0 whose constant.a==0 must NOT enter constant branch (kills 2nd &&->||)!
+  ns[32] = AG_Node.{kind = AG_TAG_CONSTANT, a = 0};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 32};
+  out[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+  pst[0] = ROP_PurityState.{vis_procs = vp_p[..], vis_consts = vc_p[0..<0], stack_cap = 32};
+  ROP_scan_purity_sub(ns[..], 33, AG_Loc.{}, "fn1", pst[..], out[..]);
+  #assert !pst[0].failed;
+  ns[0] = AG_Node.{a = 22};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 0};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_INT, constant = 32}; // 32 will be made impure below
+  ns[32] = AG_Node.{kind = AG_TAG_CONSTANT, a = 22};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 33, next = 37};
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 29, next = 0};
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 36};
+  out[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+  pst[0] = ROP_PurityState.{vis_procs = vp_p[..], vis_consts = vc_p[..], stack_cap = 32};
+  ROP_scan_purity_sub(ns[..], 39, AG_Loc.{}, "fn1", pst[..], out[..]);
+  #assert !pst[0].failed;
+  ns[0] = AG_Node.{};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_INT};
+
+  // Constant expr at id==1 (`nodes[nd.constant].a == 1`) AND impure proc at id==1 (`nd.proc == 1`)!
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, loc = AG_Loc.{line = 9}};
+  ns[32] = AG_Node.{kind = AG_TAG_CONSTANT, a = 1};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 32, loc = AG_Loc.{line = 3}};
+  out[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+  pst[0] = ROP_PurityState.{vis_procs = vp_p[0..<0], vis_consts = vc_p[0..<0], stack_cap = 32};
+  ROP_scan_purity_sub(ns[..], 25, AG_Loc.{}, "fn1", pst[..], out[..]);
+  #assert pst[0].failed && pst[0].reason == "exceeded constant evaluation depth";
+  // After constant fails inside sequence, second statement does NOT overwrite reason!
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 25, next = 24};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 26};
+  out[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+  pst[0] = ROP_PurityState.{vis_procs = vp_p[..], vis_consts = vc_p[..], stack_cap = 32};
+  ROP_scan_purity_sub(ns[..], 27, AG_Loc.{}, "fn1", pst[..], out[..]);
+  #assert pst[0].failed && pst[0].reason == "performs I/O via 'print'";
+  // Also nd.proc == 1 failing inside sequence before ns[24]!
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "f1", flags = AG_F_FLAG2};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, loc = AG_Loc.{line = 4}};
+  ns[26].a = 30;
+  out[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+  pst[0] = ROP_PurityState.{vis_procs = vp_p[..], vis_consts = vc_p[..], stack_cap = 32};
+  ROP_scan_purity_sub(ns[..], 27, AG_Loc.{}, "fn1", pst[..], out[..]);
+  #assert pst[0].failed && pst[0].reason == "calls #foreign procedure 'f1'";
+
+  // AST stack cap & call-graph depth cap
+  out[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+  pst[0] = ROP_PurityState.{vis_procs = vp_p[..], vis_consts = vc_p[..], stack_cap = 1};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_IF, a = 29, c = 29, d = 29};
+  ROP_scan_purity_sub(ns[..], 28, AG_Loc.{line = 4}, "fn1", pst[..], out[..]);
+  #assert pst[0].failed && pst[0].reason == "exceeded AST depth";
+
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "c1", b = 29};
+  out[0] = ROP_Out.{diags = diags[..], bytes = bytes[..]};
+  pst[0] = ROP_PurityState.{vis_procs = vp_p[0..<0], vis_consts = vc_p[..], stack_cap = 32};
+  ROP_scan_purity_proc(ns[..], 1, AG_Loc.{line = 2}, true, pst[..], out[..]);
+  #assert pst[0].failed && pst[0].reason == "exceeded reference twin call-graph depth";
+}

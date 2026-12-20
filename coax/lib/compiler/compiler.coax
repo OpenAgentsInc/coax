@@ -27,6 +27,11 @@
 #load "ast-graph.coax";
 #load "contracts.coax";
 #load "ref-of.coax";
+#load "passes/ref-of-pass.coax";
+#load "passes/linear-pass.coax";
+#load "passes/contracts-pass.coax";
+#load "passes/lease-pass.coax";
+#load "passes/goals-pass.coax";
 #load "stack-bound.coax";
 #load "cache-cutoff.coax";
 #load "cache/canon-hash.coax";
