@@ -48,6 +48,7 @@ PS_Tag :: enum u32 {
   stmt_switch = 53;
   stmt_transaction = 54;
   stmt_lease = 55;
+  stmt_parallel_for = 56;
   decl_proc = 64;
   decl_constant = 65;
   decl_struct_ = 66;
@@ -530,6 +531,7 @@ PS_stmt :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8)->int #effects(al
     }else {n[id].a=PS_expression(t,n,s,out);}
     PS_expect(t,s,out,15,"after the declaration");return PS_valid(s,id);
   }
+  if v.kind==1 && v.text=="parallel_for" && after.kind==8 {return PS_parallel_for(t,n,s,out);}
   if v.kind==1 && after.kind==17 {PS_fail(s,out,after.loc,"E0206","local constants, procedures and types are not supported by coax0 yet","move it to the top level");return 0;}
   id:=PS_simple(t,n,s,out);what:="after the statement";if n[id].kind==PS_Tag.stmt_assign {what="after the assignment";}
   PS_expect(t,s,out,15,what);return PS_valid(s,id);
@@ -550,6 +552,33 @@ PS_switch :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8)->int #effects(all)
     n[c].b=PS_block(t,n,s,out);PS_link(n,id,c);
   }
   PS_expect(t,s,out,11,"to close the switch");return PS_valid(s,id);
+}
+PS_parallel_for :: (t:[]PS_Token,n:[]PS_Node,s:[]PS_State,out:[]u8)->int #effects(all) {
+  kw:=PS_take(t,s);PS_skip(t,s);
+  id:=PS_new(n,s,out,PS_Tag.stmt_parallel_for,kw.loc);
+  n[id].a=PS_expression(t,n,s,out);
+  PS_expect(t,s,out,22,"in parallel_for range (write lo..<hi)");
+  n[id].b=PS_expression(t,n,s,out);
+  PS_expect(t,s,out,14,"after parallel_for range");
+  n[id].d=PS_expression(t,n,s,out);
+  PS_expect(t,s,out,14,"after parallel_for output slice");
+  PS_expect(t,s,out,8,"to start parallel_for worker parameters");
+  p0:=PS_ident(t,s,out,"parallel_for index parameter");PS_expect(t,s,out,16,"after index parameter");
+  v0:=PS_new(n,s,out,PS_Tag.stmt_var,p0.loc);n[v0].name=p0.text;n[v0].d=PS_type(t,n,s,out);
+  PS_expect(t,s,out,14,"between parallel_for worker parameters");
+  p1:=PS_ident(t,s,out,"parallel_for slice parameter");PS_expect(t,s,out,16,"after slice parameter");
+  v1:=PS_new(n,s,out,PS_Tag.stmt_var,p1.loc);n[v1].name=p1.text;n[v1].d=PS_type(t,n,s,out);
+  PS_link(n,id,v0);PS_link(n,id,v1);
+  PS_expect(t,s,out,9,"to close parallel_for worker parameters");
+  while s[0].code=="" && PS_at(t,s,6) {
+    dw:=PS_take(t,s);
+    if dw.text=="effects" || dw.text=="pure" {PS_effect_decl(t,n,s,out,id,dw);}
+    else if dw.text=="stack_bound" {PS_stack_bound_decl(t,n,s,out,id,dw);}
+    else {PS_fail(s,out,dw.loc,"E0955","parallel_for worker supports only #effects, #pure, and #stack_bound","");return 0;}
+  }
+  n[id].c=PS_block(t,n,s,out);
+  PS_expect(t,s,out,9,"to close parallel_for");PS_expect(t,s,out,15,"after parallel_for");
+  return PS_valid(s,id);
 }
 #test "transaction syntax retains its scoped block and original source location" {
  tokens:=[4]PS_Token.[PS_Token.{kind=6,text="transaction",loc=PS_Loc.{line=7,column=3}},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
@@ -6381,4 +6410,54 @@ PS_frame_test_tokens :: ()->[19]PS_Token #effects(all) {
   ts:=PS_steps_tokens(3,8,"seed");state[0]=PS_State.{};#assert PS_check("\"a\" #seed 8 {}",ts[0..<6],nodes[..],state[..],message[..],PS_Token.{kind=6,text="test"})==0 && state[0].code=="E0201";
   tp:=[7] PS_Token.[PS_Token.{kind=5,text="a"},PS_Token.{kind=8},PS_Token.{kind=1,text="x"},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
   state[0]=PS_State.{};#assert PS_check("\"a\" (x) {}",tp[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="test"})==0 && state[0].code=="E0201";
+}
+
+#test "parallel_for statement parses range, slice, worker params, #effects/#pure/#stack_bound, and rejects bad directives" {
+  nodes:[96] PS_Node;state:[1] PS_State;message:[256] u8;
+  pf:=[29] PS_Token.[
+    PS_Token.{kind=1,text="parallel_for",loc=PS_Loc.{line=3,column=5}},PS_Token.{kind=8},
+    PS_Token.{kind=3,value=0},PS_Token.{kind=22},PS_Token.{kind=1,text="tiles"},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="out"},PS_Token.{kind=14},
+    PS_Token.{kind=8},PS_Token.{kind=1,text="idx",loc=PS_Loc.{line=3,column=30}},PS_Token.{kind=16},PS_Token.{kind=1,text="int"},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="chunk",loc=PS_Loc.{line=3,column=41}},PS_Token.{kind=16},PS_Token.{kind=12},PS_Token.{kind=13},PS_Token.{kind=1,text="f32"},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="effects"},PS_Token.{kind=8},PS_Token.{kind=1,text="writes"},PS_Token.{kind=9},
+    PS_Token.{kind=6,text="stack_bound"},PS_Token.{kind=8},PS_Token.{kind=3,value=16384},PS_Token.{kind=9},
+    PS_Token.{kind=10},PS_Token.{kind=11}
+  ];
+  full:[32] PS_Token;
+  for k:0..<29 {full[k]=pf[k];}
+  full[29]=PS_Token.{kind=9};full[30]=PS_Token.{kind=15};
+  id:=PS_stmt(full[..],nodes[..],state[..],message[..]);
+  #assert id!=0 && state[0].code=="" && nodes[id].kind==PS_Tag.stmt_parallel_for && cast(u32)nodes[id].kind==56 && state[0].pos==31;
+  #assert nodes[id].loc.line==3 && nodes[id].loc.column==5 && nodes[id].a!=0 && nodes[id].b!=0 && nodes[id].d!=0 && nodes[nodes[id].c].kind==PS_Tag.stmt_block;
+  #assert nodes[id].effect_present && !nodes[id].pure_decl && nodes[id].has_stack_bound && nodes[id].stack_bound==16384;
+  v0:=nodes[id].head;v1:=nodes[v0].next;
+  #assert v0!=0 && v1!=0 && nodes[v0].kind==PS_Tag.stmt_var && nodes[v0].name=="idx" && nodes[v1].kind==PS_Tag.stmt_var && nodes[v1].name=="chunk";
+
+  // #pure variant
+  pure_toks:[25] PS_Token;
+  for k:0..<19 {pure_toks[k]=pf[k];}
+  pure_toks[19]=PS_Token.{kind=6,text="pure"};pure_toks[20]=PS_Token.{kind=10};pure_toks[21]=PS_Token.{kind=11};pure_toks[22]=PS_Token.{kind=9};pure_toks[23]=PS_Token.{kind=15};
+  state[0]=PS_State.{};id2:=PS_stmt(pure_toks[..],nodes[..],state[..],message[..]);
+  #assert id2!=0 && state[0].code=="" && nodes[id2].effect_present && nodes[id2].pure_decl && !nodes[id2].has_stack_bound;
+
+  // Unsupported directive -> E0955
+  bad_dir:=pure_toks;bad_dir[19]=PS_Token.{kind=6,text="prove"};
+  state[0]=PS_State.{};#assert PS_stmt(bad_dir[..],nodes[..],state[..],message[..])==0 && state[0].code=="E0955";
+
+  // Repeated #effects inside loop -> E0940 stops loop cleanly
+  dup_eff:[27] PS_Token;
+  for k:0..<19 {dup_eff[k]=pf[k];}
+  dup_eff[19]=PS_Token.{kind=6,text="pure"};dup_eff[20]=PS_Token.{kind=6,text="pure"};dup_eff[21]=PS_Token.{kind=10};dup_eff[22]=PS_Token.{kind=11};dup_eff[23]=PS_Token.{kind=9};dup_eff[24]=PS_Token.{kind=15};
+  state[0]=PS_State.{};#assert PS_stmt(dup_eff[..],nodes[..],state[..],message[..])==0 && state[0].code=="E0940";
+
+  // Ordinary call foo(...) is NOT parsed as parallel_for; parallel_for := 1 is a var decl, not parallel_for(...)
+  call_toks:=[5] PS_Token.[PS_Token.{kind=1,text="foo"},PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};cid:=PS_stmt(call_toks[..],nodes[..],state[..],message[..]);
+  #assert cid!=0 && state[0].code=="" && nodes[cid].kind==PS_Tag.stmt_expr;
+  var_toks:=[5] PS_Token.[PS_Token.{kind=1,text="parallel_for"},PS_Token.{kind=18},PS_Token.{kind=3,value=1},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};vid:=PS_stmt(var_toks[..],nodes[..],state[..],message[..]);
+  #assert vid!=0 && state[0].code=="" && nodes[vid].kind==PS_Tag.stmt_var;
+  str_toks:=[5] PS_Token.[PS_Token.{kind=5,text="parallel_for"},PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=15},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_stmt(str_toks[..],nodes[..],state[..],message[..])==0 && state[0].code=="E0201";
 }

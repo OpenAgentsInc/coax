@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include "concurrency.cpp"
 
 extern char **environ;
 
@@ -145,7 +146,7 @@ struct EffectFacts {
   }
   void statement(const Stmt *s) {
     if(!s)return;
-    switch(s->kind){case StmtKind::block:case StmtKind::expr:case StmtKind::var:case StmtKind::assign:case StmtKind::ret:case StmtKind::if_:case StmtKind::while_:case StmtKind::for_range:case StmtKind::for_each:case StmtKind::break_:case StmtKind::continue_:case StmtKind::defer:case StmtKind::assert_:case StmtKind::lease_:break;case StmtKind::switch_:if(!language)site(3,s->loc);break;
+    switch(s->kind){case StmtKind::block:case StmtKind::expr:case StmtKind::var:case StmtKind::assign:case StmtKind::ret:case StmtKind::if_:case StmtKind::while_:case StmtKind::for_range:case StmtKind::for_each:case StmtKind::break_:case StmtKind::continue_:case StmtKind::defer:case StmtKind::assert_:case StmtKind::lease_:case StmtKind::parallel_for:break;case StmtKind::switch_:if(!language)site(3,s->loc);break;
       case StmtKind::transaction_:
         if(!language)site(3,s->loc);
         else {
@@ -171,6 +172,7 @@ struct EffectFacts {
     if((s->own_effects&4) && !elide_assign_trap)site(10,s->loc);
     if(s->kind==StmtKind::var){defaults(s->type);if(s->uninit)site(8,s->loc);}
     if(s->kind==StmtKind::assign && borrowed_place(s->target))site(6,s->loc);
+    if(s->kind==StmtKind::parallel_for){site(4,s->loc);site(6,s->loc);}
     expression(s->expr);expression(s->expr2);
     for(const Expr *dec:s->decreases)expression(dec);
     for(const ContractClause &inv:s->invariants)expression(inv.expr);
@@ -233,6 +235,7 @@ static bool script_compilation(const File *file){return !file->src->units.empty(
 static Loc script_directive(const SourceUnit &u){return {u.first_line+u.script_at.line-1,u.script_at.col,u.begin+u.script_at.offset};}
 static bool effect_contracts(const File *file,const EmitOptions &opts) {
   if(file->has_transactions&&opts.quantity_device){error_at(file->src,{1,1,0},"E0971","transaction undo scopes are not qualified for device output");return false;}
+  if(!concurrency_detail::concurrency_admit(file,opts))return false;
   if(!g_require_effect_declarations&&!file->has_transactions){
     bool any_effect=false;
     for(const auto *p:file->procs)if(p->effect_present){any_effect=true;break;}
@@ -461,6 +464,9 @@ static bool effects_report(const Source *,const File *file,const EmitOptions &op
   fprintf(stderr,"coax: effects inventory is unavailable in the bootstrap compiler\n");return false;
 #else
   EffectFacts f{file};f.collect();const size_t n=f.procedures.size();
+  concurrency_detail::LockGraphSummary lock_summary;
+  concurrency_detail::build_lock_graph_summary(file,opts,&lock_summary);
+  for(const ProcDecl *lp:file->procs)if(lp)concurrency_detail::check_locks_and_guards_proc(file,lp,&lock_summary,false);
   std::vector<coax_t_EF_Edge> edges;for(const auto &e:f.edges)edges.push_back({e.from,e.to});
   std::vector<coax_t_EF_Site> sites;for(const auto &s:f.sites)sites.push_back({s.procedure,s.kind});
   std::vector<int64_t> parent(n),via(n),queue(n),degree(n),witness(9);
@@ -483,6 +489,16 @@ static bool effects_report(const Source *,const File *file,const EmitOptions &op
       for(int64_t node=site.procedure;node!=-1;node=parent.at((size_t)node))path.push_back(node);
       std::reverse(path.begin(),path.end());out+=(bit_comma?",":"")+std::string("{\"kind\":")+json_string(names[bit])+",\"site_kind\":"+std::to_string(site.kind)+",\"site\":"+f.location(f.site_locations[at])+",\"path\":[";bit_comma=true;
       bool path_comma=false;for(int64_t node:path){const auto *callee=f.procedures[(size_t)node];out+=(path_comma?",":"")+std::string("{\"procedure\":")+std::to_string(node)+",\"name\":"+json_string(to_std(callee->name))+",\"instance_key\":"+json_string(to_std(callee->key))+",\"declaration\":"+f.location(callee->loc);if(via[(size_t)node]>=0)out+=",\"call\":"+f.location(f.edge_locations[(size_t)via[(size_t)node]]);out+="}";path_comma=true;}out+="]}";
+    }
+    auto ml_it=lock_summary.min_level.find(p);
+    out+="],\"min_acquired_lock_level\":"+(ml_it!=lock_summary.min_level.end()?std::to_string(ml_it->second):std::string("null"))+",\"held_lock_intervals\":[";
+    auto iv_it=lock_summary.intervals.find(p);
+    if(iv_it!=lock_summary.intervals.end()){
+      for(size_t k=0;k<iv_it->second.size();k++){
+        const auto &iv=iv_it->second[k];
+        if(k)out+=",";
+        out+="{\"guard\":"+json_string(iv.guard)+",\"level\":"+std::to_string(iv.level)+",\"begin_line\":"+std::to_string(iv.begin_line)+",\"end_line\":"+std::to_string(iv.end_line)+"}";
+      }
     }
     out+="]}";
   }
@@ -704,11 +720,14 @@ static bool trust_report(const Source *,const File *file,const EmitOptions &opts
     if(f.procedures[i]->authority&&!f.procedures[i]->foreign)authority_count++;
   }
 
+  concurrency_detail::LockGraphSummary trust_locks;
+  concurrency_detail::build_lock_graph_summary(file,opts,&trust_locks);
   std::string out="{\"schema\":\"coax.trust.v1\",\"compiler\":{\"version\":"+json_string(COAX_RELEASE_VERSION)+",\"sha256\":"+(compiler_sha.empty()?std::string("null"):json_string(compiler_sha))+"},\"profile\":{\"arithmetic\":"+json_string(opts.wrapping?"wrapping":"checked")+"},\"roots\":[";
   bool comma=false;
   for(const auto &row:root_rows){
     const auto *p=f.procedures[row.index];
-    out+=(comma?",":"")+std::string("{\"name\":")+json_string(to_std(p->name))+",\"instance_key\":"+json_string(to_std(p->key))+",\"declaration\":"+f.location(p->loc)+",\"generic_instance\":"+(p->origin?"true":"false")+",\"export_c\":"+(p->export_c?"true":"false")+",\"authority\":"+(p->authority?"true":"false")+",\"effects\":"+declared_effects_json(p)+",\"reachable_procedures\":"+std::to_string(row.reached)+",\"reachable_recursion\":"+(row.recursive?"true":"false")+"}";
+    auto ml_it=trust_locks.min_level.find(p);
+    out+=(comma?",":"")+std::string("{\"name\":")+json_string(to_std(p->name))+",\"instance_key\":"+json_string(to_std(p->key))+",\"declaration\":"+f.location(p->loc)+",\"generic_instance\":"+(p->origin?"true":"false")+",\"export_c\":"+(p->export_c?"true":"false")+",\"authority\":"+(p->authority?"true":"false")+",\"effects\":"+declared_effects_json(p)+",\"min_acquired_lock_level\":"+(ml_it!=trust_locks.min_level.end()?std::to_string(ml_it->second):std::string("null"))+",\"reachable_procedures\":"+std::to_string(row.reached)+",\"reachable_recursion\":"+(row.recursive?"true":"false")+"}";
     comma=true;
   }
   out+="],\"sources\":[";
@@ -1194,6 +1213,18 @@ bool analyze_stack_graph(const File *file, const EmitOptions &in_opts, bool matc
   std::unordered_set<const ProcDecl *> keep_roots;
   for (size_t r : report_roots) keep_roots.insert(all_procs[r]);
   for (size_t r : bound_roots) keep_roots.insert(all_procs[r]);
+  auto stmt_has_pf_sb = [](const Stmt *st, auto &self) -> bool {
+    if (!st) return false;
+    if (st->kind == StmtKind::parallel_for && st->has_stack_bound) return true;
+    for (const Stmt *ch : st->body) if (self(ch, self)) return true;
+    if (self(st->then_, self) || self(st->else_, self)) return true;
+    for (const SwitchCase *arm : st->cases) if (self(arm->body, self)) return true;
+    return false;
+  };
+  if (enforce_declared_bounds && file->has_parallel_for) {
+    for (const ProcDecl *p : all_procs)
+      if (!p->foreign && !p->check_unit && stmt_has_pf_sb(p->body, stmt_has_pf_sb)) keep_roots.insert(p);
+  }
 
   if (!query_cc_stack_meta(&out->cc_meta)) return false;
   out->profile_name = (!c_opts.development || c_opts.optimization > 0) ? "release" : "debug";
@@ -1602,6 +1633,59 @@ bool analyze_stack_graph(const File *file, const EmitOptions &in_opts, bool matc
       }
     }
     if (!out->bounds_ok) return false;
+
+    if (file->has_parallel_for) {
+      std::unordered_map<const ProcDecl *, size_t> proc_to_idx;
+      for (size_t i = 0; i < all_procs.size(); i++) proc_to_idx[all_procs[i]] = i;
+      for (size_t i = 0; i < all_procs.size(); i++) {
+        const ProcDecl *p = all_procs[i];
+        if (p->foreign || p->check_unit || !p->body) continue;
+        int32_t pf_seq = 0;
+        std::function<void(const Stmt *)> walk_pf = [&](const Stmt *st) {
+          if (!st) return;
+          if (st->kind == StmtKind::parallel_for) {
+            const int32_t cur_seq = pf_seq++;
+            if (st->has_stack_bound) {
+              const std::string wsym = "coax_pf_worker_" + gnodes[i].c_symbol + "_" + std::to_string(cur_seq);
+              const int64_t self_b = su_bytes(wsym);
+              std::vector<std::pair<const ProcDecl *, Loc>> cs;
+              (void)concurrency_detail::direct_stmt_effects(file, st->then_, c_opts.wrapping, &cs);
+              int64_t max_callee_b = 0;
+              std::string bad_reason;
+              for (const auto &[q, cloc] : cs) {
+                (void)cloc;
+                auto pit = proc_to_idx.find(q);
+                if (pit == proc_to_idx.end()) continue;
+                StackRootResult qr = evaluate_root(pit->second);
+                if (qr.status != "bounded") {
+                  bad_reason = qr.status + " callee '" + to_std(q->name) + "'";
+                  break;
+                }
+                if (qr.max_total_bytes > max_callee_b) max_callee_b = qr.max_total_bytes;
+              }
+              const Loc eloc = st->stack_bound_loc.line > 0 ? st->stack_bound_loc : st->loc;
+              if (!bad_reason.empty()) {
+                out->bounds_ok = false;
+                error_at(file->src, eloc, "E0949",
+                         "stack bound of parallel_for worker (#stack_bound(" + std::to_string(st->stack_bound) +
+                             ")) cannot be verified: reaches " + bad_reason);
+              } else if (self_b + max_callee_b > st->stack_bound) {
+                out->bounds_ok = false;
+                error_at(file->src, eloc, "E0949",
+                         "stack bound of parallel_for worker exceeded: " + std::to_string(self_b + max_callee_b) +
+                             " B > " + std::to_string(st->stack_bound) + " B");
+              }
+            }
+          }
+          for (const Stmt *ch : st->body) walk_pf(ch);
+          walk_pf(st->then_);
+          walk_pf(st->else_);
+          for (const SwitchCase *arm : st->cases) walk_pf(arm->body);
+        };
+        walk_pf(p->body);
+      }
+      if (!out->bounds_ok) return false;
+    }
   }
 
   out->roots.reserve(report_roots.size());
@@ -1618,6 +1702,7 @@ static bool stack_bound_verify(const Source *, const File *file, const EmitOptio
   for (const ProcDecl *p : file->procs) {
     if (!p->foreign && !p->check_unit && p->has_stack_bound) { any_coax_bound = true; break; }
   }
+  if (!any_coax_bound && file->has_parallel_for) any_coax_bound = true;
   if (!any_coax_bound) return true;
   StackAnalysisOutput analysis;
   const bool ok = analyze_stack_graph(file, opts, /*match_build_defaults=*/false, "", /*enforce_declared_bounds=*/true, &analysis);

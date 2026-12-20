@@ -207,7 +207,8 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
       if c.state[0].defer_depth!=0 {CK_error(c,s.loc,"E0361",CK_join3(c,"a deferred statement cannot ",what," out of its block"),"");}else {CK_error(c,s.loc,"E0360",CK_join2(c,what," is only allowed inside a loop"),"");}}
     return;
   }
-  if s.kind==CK_Tag.stmt_defer {saved:=c.state[0].loop_depth;c.state[0].loop_depth=0;c.state[0].defer_depth+=1;CK_stmt(c,s.c);c.state[0].defer_depth-=1;c.state[0].loop_depth=saved;}
+  if s.kind==CK_Tag.stmt_defer {saved:=c.state[0].loop_depth;c.state[0].loop_depth=0;c.state[0].defer_depth+=1;CK_stmt(c,s.c);c.state[0].defer_depth-=1;c.state[0].loop_depth=saved;return;}
+  if s.kind==CK_Tag.stmt_parallel_for {CK_parallel_for(c,id);}
 }
 CK_always_returns :: (c:CK_Context,id:int)->bool #effects(all) {
   if id<2 {return false;}if !CK_enter(c,c.nodes[id].loc) {return false;}defer CK_leave(c);s:=c.nodes[id];
@@ -316,6 +317,7 @@ CK_metal_stmt :: (c:CK_Context,id:int) #effects(all) {
   if s.kind==CK_Tag.stmt_while || s.kind==CK_Tag.stmt_range || s.kind==CK_Tag.stmt_each {CK_metal_error(c,s.loc,"a loop");return;}
   if s.kind==CK_Tag.stmt_lease {CK_metal_error(c,s.loc,"#lease");return;}
   if s.kind==CK_Tag.stmt_assert {CK_metal_error(c,s.loc,"#assert");return;}
+  if s.kind==CK_Tag.stmt_parallel_for {CK_metal_error(c,s.loc,"parallel_for");return;}
   if s.kind==CK_Tag.stmt_var && !CK_metal_type(s.type) {CK_metal_error(c,s.loc,CK_join3(c,"a ",c.types[s.type].name," local"));return;}
   CK_metal_expr(c,s.a);if s.kind==CK_Tag.stmt_assign {CK_metal_expr(c,s.c);}
   child:=s.head;while child!=CK_NONE {CK_metal_stmt(c,child);child=c.nodes[child].next;}
@@ -1173,4 +1175,131 @@ CK_ref_of :: (c:CK_Context,id:int) #effects(all) {
   big_q:=CK_quantity_target(c,meters,big_ut,CK_Loc.{});
   hb:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});ovf_div:=CK_new(c,CK_Tag.expr_binary,CK_Loc.{});nodes[ovf_div].op=37;nodes[ovf_div].a=hb;nodes[ovf_div].b=e_pos;
   #assert CK_expr(c,ovf_div,CK_Hint.{type=big_q})==0 && state[0].error_count==1 && errors[0].code=="E0829";
+}
+
+CK_parallel_for :: (c:CK_Context,id:int) #effects(all) {
+  s:=c.nodes[id];
+  a:=CK_expr(c,s.a,CK_Hint.{});b:=CK_expr(c,s.b,CK_Hint.{});
+  if CK_untyped(c,a) && !CK_untyped(c,b) {CK_coerce(c,s.a,b);}else if CK_untyped(c,b) && !CK_untyped(c,a) {CK_coerce(c,s.b,a);}else if CK_untyped(c,a) {CK_coerce(c,s.a,11);CK_coerce(c,s.b,11);}
+  a=c.nodes[s.a].type;b=c.nodes[s.b].type;t:=0;
+  if CK_has(a) && CK_has(b) {if a!=b || !CK_integer(c,a) {parts:=[4] string.["a range needs two integers of one type, found ",c.types[a].name," and ",c.types[b].name];CK_error(c,c.nodes[s.a].loc,"E0364",CK_text(c,parts[..]),"");}else {t=a;}}
+  slice_ty:=CK_value(c,s.d,CK_Hint.{});
+  if CK_has(slice_ty) && (c.types[slice_ty].kind!=CK_Kind.view || CK_readonly(c,slice_ty)) {
+    CK_error(c,c.nodes[s.d].loc,"E0955",CK_join2(c,"parallel_for requires a writable slice view '[] T', found ",c.types[slice_ty].name),"pass a writable slice such as out[..]");
+    slice_ty=CK_NONE;
+  }
+  v0:=s.head;v1:=c.nodes[v0].next;
+  t0:=CK_resolve(c,c.nodes[v0].d,CK_Access.value);
+  t1:=CK_resolve(c,c.nodes[v1].d,CK_Access.value);
+  if CK_has(t) && CK_has(t0) && t0!=t {parts:=[4] string.["parallel_for index parameter is ",c.types[t0].name,", range is ",c.types[t].name];CK_error(c,c.nodes[v0].loc,"E0327",CK_text(c,parts[..]),"");}
+  if CK_has(slice_ty) && CK_has(t1) && t1!=slice_ty {parts:=[4] string.["parallel_for chunk parameter is ",c.types[t1].name,", output slice is ",c.types[slice_ty].name];CK_error(c,c.nodes[v1].loc,"E0955",CK_text(c,parts[..]),"");}
+  c.nodes[id].type=slice_ty;
+  c.nodes[v0].type=t0;c.nodes[v1].type=t1;c.nodes[v1].a=s.d;
+  mark:=c.state[0].local_count;saved_loop:=c.state[0].loop_depth;c.state[0].loop_depth=0;
+  CK_declare_id(c,c.nodes[v0].name,t0,c.nodes[v0].loc,"parallel_for index",v0);
+  CK_declare_id(c,c.nodes[v1].name,t1,c.nodes[v1].loc,"parallel_for chunk",v1);
+  CK_stmt(c,s.c);
+  c.state[0].loop_depth=saved_loop;c.state[0].local_count=mark;
+}
+
+#test "parallel_for checker resolves range coercions, writable slice views, worker scope, loop boundary, and Metal refusal" {
+  nodes:[96] CK_Node;types:[24] CK_Type;locals:[16] CK_Local;errors:[16] CK_Error;bytes:[1024] u8;
+  state:=[1] CK_State.[CK_State.{type_count=16,used=3,current=2}];
+  c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],state=state[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  nodes[2]=CK_Node.{kind=CK_Tag.proc,name="work_host",type=1};
+  mut_f32:=CK_intern(c,CK_Kind.view,6,0);
+  ro_f32:=CK_intern(c,CK_Kind.view,6,1);
+  mut_s32:=CK_intern(c,CK_Kind.view,10,0);
+  CK_declare(c,"out_buf",mut_f32,CK_Loc.{},"");
+  CK_declare(c,"ro_buf",ro_f32,CK_Loc.{},"");
+  CK_declare(c,"n_u32",14,CK_Loc.{},"");
+
+  // Type nodes for int, u32, []f32, []s32
+  ty_int:=CK_new(c,CK_Tag.type_named,CK_Loc.{});nodes[ty_int].name="int";
+  ty_u32:=CK_new(c,CK_Tag.type_named,CK_Loc.{});nodes[ty_u32].name="u32";
+  ty_f32:=CK_new(c,CK_Tag.type_named,CK_Loc.{});nodes[ty_f32].name="f32";
+  ty_vf32:=CK_new(c,CK_Tag.type_view,CK_Loc.{});nodes[ty_vf32].b=ty_f32;
+  ty_s32:=CK_new(c,CK_Tag.type_named,CK_Loc.{});nodes[ty_s32].name="s32";
+  ty_vs32:=CK_new(c,CK_Tag.type_view,CK_Loc.{});nodes[ty_vs32].b=ty_s32;
+
+  // 1. Untyped..untyped range -> int, valid []f32 chunk write inside body, scope restored, break inside body refused
+  lit0:=CK_new(c,CK_Tag.expr_int,CK_Loc.{});nodes[lit0].value=0;
+  lit4:=CK_new(c,CK_Tag.expr_int,CK_Loc.{});nodes[lit4].value=4;
+  e_out:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[e_out].name="out_buf";
+  v0:=CK_new(c,CK_Tag.stmt_var,CK_Loc.{line=5});nodes[v0].name="ti";nodes[v0].d=ty_int;
+  v1:=CK_new(c,CK_Tag.stmt_var,CK_Loc.{line=6});nodes[v1].name="tc";nodes[v1].d=ty_vf32;nodes[v0].next=v1;
+  ref_tc:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[ref_tc].name="tc";
+  ref_ti:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[ref_ti].name="ti";
+  idx_tc:=CK_new(c,CK_Tag.expr_index,CK_Loc.{});nodes[idx_tc].a=ref_tc;nodes[idx_tc].b=ref_ti;
+  val_f:=CK_new(c,CK_Tag.expr_float,CK_Loc.{});nodes[val_f].type=6;
+  asgn:=CK_new(c,CK_Tag.stmt_assign,CK_Loc.{});nodes[asgn].op=23;nodes[asgn].c=idx_tc;nodes[asgn].a=val_f;
+  blk:=CK_new(c,CK_Tag.stmt_block,CK_Loc.{});nodes[blk].head=asgn;
+  pf:=CK_new(c,CK_Tag.stmt_parallel_for,CK_Loc.{line=4});
+  nodes[pf].a=lit0;nodes[pf].b=lit4;nodes[pf].d=e_out;nodes[pf].head=v0;nodes[pf].c=blk;
+  base_locals:=state[0].local_count;state[0].loop_depth=2;
+  CK_stmt(c,pf);
+  #assert state[0].error_count==0 && state[0].local_count==base_locals && state[0].loop_depth==2;
+  #assert nodes[pf].type==mut_f32 && nodes[v0].type==11 && nodes[v0].borrow_owner==2 && nodes[v1].type==mut_f32 && nodes[v1].a==e_out && nodes[v1].borrow_owner==2;
+
+  // Outer loop break inside parallel_for worker is refused with E0360
+  brk:=CK_new(c,CK_Tag.stmt_break,CK_Loc.{});nodes[blk].head=brk;
+  CK_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0360" && state[0].loop_depth==2;
+  state[0].error_count=0;nodes[blk].head=0;
+
+  // 2. Untyped..u32 and u32..untyped coercions + index type mismatch E0327
+  u_a:=CK_new(c,CK_Tag.expr_int,CK_Loc.{});e_nu:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[e_nu].name="n_u32";
+  nodes[pf].a=u_a;nodes[pf].b=e_nu;nodes[v0].d=ty_int;
+  CK_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0327" && nodes[u_a].type==14;
+  state[0].error_count=0;
+  u_b:=CK_new(c,CK_Tag.expr_int,CK_Loc.{});nodes[pf].a=e_nu;nodes[pf].b=u_b;nodes[v0].d=ty_u32;
+  CK_stmt(c,pf);
+  #assert state[0].error_count==0 && nodes[u_b].type==14;
+
+  // 3. Bad range types (f32..f32 and u32..int) -> E0364
+  ef1:=CK_new(c,CK_Tag.expr_float,CK_Loc.{});nodes[ef1].type=6;ef2:=CK_new(c,CK_Tag.expr_float,CK_Loc.{});nodes[ef2].type=6;
+  nodes[pf].a=ef1;nodes[pf].b=ef2;
+  CK_stmt(c,pf);#assert state[0].error_count==1 && errors[0].code=="E0364";
+  state[0].error_count=0;
+  ei:=CK_new(c,CK_Tag.expr_int,CK_Loc.{});nodes[ei].type=11;nodes[pf].a=e_nu;nodes[pf].b=ei;
+  CK_stmt(c,pf);#assert state[0].error_count==1 && errors[0].code=="E0364";
+  state[0].error_count=0;nodes[pf].a=e_nu;nodes[pf].b=e_nu;
+
+  // 4. Read-only view or non-view as output slice -> E0955; mismatched worker chunk view -> E0955
+  e_ro:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[e_ro].name="ro_buf";
+  nodes[pf].d=e_ro;CK_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0955" && nodes[pf].type==0;
+  state[0].error_count=0;
+  nodes[pf].d=ei;CK_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0955";
+  state[0].error_count=0;
+  nodes[pf].d=e_out;nodes[v1].d=ty_vs32;CK_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0955" && mut_s32!=mut_f32;
+  state[0].error_count=0;nodes[v1].d=ty_vf32;
+
+  // 5. Non-cascading unresolved operands/types (no spurious secondary E0364/E0327/E0955) + Metal E0377
+  unk_e:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[unk_e].name="missing_var";
+  unk_t:=CK_new(c,CK_Tag.type_named,CK_Loc.{});nodes[unk_t].name="MissingTy";
+  nodes[pf].a=unk_e;nodes[pf].b=e_nu;nodes[pf].d=e_out;CK_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0306";
+  state[0].error_count=0;
+  nodes[pf].a=e_nu;nodes[pf].b=unk_e;CK_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0306";
+  state[0].error_count=0;
+  nodes[pf].a=e_nu;nodes[pf].b=e_nu;nodes[pf].d=unk_e;CK_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0306";
+  state[0].error_count=0;
+  nodes[pf].d=e_out;nodes[v0].d=unk_t;CK_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0302";
+  state[0].error_count=0;
+  nodes[v0].d=ty_u32;nodes[v1].d=unk_t;CK_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0302";
+  state[0].error_count=0;nodes[v1].d=ty_vf32;
+
+  CK_metal_stmt(c,pf);
+  #assert state[0].error_count==1 && errors[0].code=="E0377";
+  state[0].error_count=0;ls:=CK_new(c,CK_Tag.stmt_lease,CK_Loc.{});CK_metal_stmt(c,ls);
+  #assert state[0].error_count==1 && errors[0].code=="E0377";
 }

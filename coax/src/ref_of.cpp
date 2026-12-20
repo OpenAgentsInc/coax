@@ -320,6 +320,10 @@ struct RefTwinPurityScan {
       fail(at, "enters #lease via '" + via + "'");
       return;
     }
+    if (s->kind == StmtKind::parallel_for) {
+      fail(at, "enters parallel_for via '" + via + "'");
+      return;
+    }
     if (s->kind == StmtKind::var && s->uninit) {
       fail(at, "uses uninitialized '= ---' ('unsafe') via '" + via + "'");
       return;

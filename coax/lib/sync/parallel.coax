@@ -1,0 +1,378 @@
+// Deterministic disjoint-slice partitioning, worker clamping, and worker stack
+// sizing primitives for data-race-free parallel_for / split_mut (#31, R15).
+//
+// Guarantees:
+// - SplitBounds and SliceSpan carry zero-sizeof `struct #invariant(...)` proofs
+//   that every sub-range [lo..<hi] is non-negative and well-ordered, and that
+//   binary splits cover [0..<total] with zero overlap and zero gap.
+// - chunk_span partitions [0..<total] across `workers` contiguous chunks of size
+//   `floor(total / workers)` or `ceil(total / workers)` without 64-bit signed
+//   overflow up to s64::MAX, yielding bit-for-bit identical per-element writes
+//   under 1..N workers and forward or reverse chunk replay.
+// - stack_size_for_worker integrates #23 `#stack_bound(BYTES)` with POSIX
+//   `pthread_attr_setstacksize`, provisioning at least one guard page above the
+//   declared bound, respecting `min_os_stack`, and rounding up to `page_bytes`.
+#module "coax.sync.parallel";
+#export MAX_WORKER_STACK_S64, SliceSpan, SplitBounds, MutSlicePair,
+  slice_span_len, slice_span_disjoint, slice_sub_const, slice_sub_mut, split_bounds,
+  split_at_mut, chunk_mut,
+  worker_count_clamp, chunk_span, align_up_s64, stack_size_for_worker;
+#authority;
+
+MAX_WORKER_STACK_S64 :: cast(s64) 9223372036854775807;
+
+SliceSpan :: struct {
+  lo: int;
+  hi: int;
+
+  #invariant(self.lo >= 0 && self.hi >= self.lo);
+}
+
+SplitBounds :: struct {
+  left_lo: int;
+  left_hi: int;
+  right_lo: int;
+  right_hi: int;
+
+  #invariant(self.left_lo == 0 && self.left_hi >= 0 && self.right_lo == self.left_hi && self.right_hi >= self.right_lo);
+}
+
+MutSlicePair :: struct($T) {
+  left: [] $T;
+  right: [] $T;
+}
+
+slice_span_len :: (span: SliceSpan) -> int
+  #effects(traps)
+  #ensures(result == span.hi - span.lo && result >= 0)
+{
+  return span.hi - span.lo;
+}
+
+slice_span_disjoint :: (a: SliceSpan, b: SliceSpan) -> bool
+  #pure
+  #ensures(result == (a.hi <= b.lo || b.hi <= a.lo))
+{
+  return a.hi <= b.lo || b.hi <= a.lo;
+}
+
+slice_sub_const :: (s: [] const $T, span: SliceSpan) -> [] const $T
+  #effects(reads, traps)
+  #requires(span.hi <= s.count)
+  #ensures(result.count == span.hi - span.lo)
+{
+  return s[span.lo..<span.hi];
+}
+
+slice_sub_mut :: (s: [] $T, span: SliceSpan) -> [] $T
+  #effects(reads, traps)
+  #requires(span.hi <= s.count)
+  #ensures(result.count == span.hi - span.lo)
+{
+  return s[span.lo..<span.hi];
+}
+
+split_bounds :: (total: int, mid: int) -> SplitBounds
+  #effects(traps)
+  #requires(total >= 0 && mid >= 0 && mid <= total)
+  #ensures(result.left_lo == 0 && result.left_hi == mid && result.right_lo == mid && result.right_hi == total)
+  #ensures((result.left_hi - result.left_lo) + (result.right_hi - result.right_lo) == total)
+{
+  return SplitBounds.{
+    left_lo = 0,
+    left_hi = mid,
+    right_lo = mid,
+    right_hi = total,
+  };
+}
+
+split_at_mut :: (s: [] $T, mid: int) -> MutSlicePair($T)
+  #effects(reads, traps)
+  #requires(mid >= 0 && mid <= s.count)
+  #ensures(result.left.count == mid && result.right.count == s.count - mid)
+{
+  sb := split_bounds(s.count, mid);
+  return MutSlicePair.{
+    left = s[sb.left_lo..<sb.left_hi],
+    right = s[sb.right_lo..<sb.right_hi],
+  };
+}
+
+chunk_mut :: (s: [] $T, workers: int, worker_idx: int) -> [] $T
+  #effects(reads, traps)
+  #requires(workers >= 1 && worker_idx >= 0 && worker_idx < workers)
+{
+  sp := chunk_span(s.count, workers, worker_idx);
+  return slice_sub_mut(s, sp);
+}
+
+worker_count_clamp :: (requested: int, work_items: int, max_workers: int) -> int
+  #pure
+  #requires(work_items >= 0 && max_workers >= 1)
+  #ensures(result >= 1 && result <= max_workers)
+  #ensures(work_items > 0 || result == 1)
+  #ensures(work_items == 0 || result <= work_items)
+  #ensures(!(work_items > 0 && requested >= 1 && requested <= work_items && requested <= max_workers) || result == requested)
+{
+  cap := ifx work_items < max_workers then work_items else max_workers; // mutant: equivalent // when work_items == max_workers, both branches yield max_workers
+  top := ifx requested < cap then requested else cap; // mutant: equivalent // when requested == cap, both branches yield cap
+  return ifx top > 1 then top else 1; // mutant: equivalent // when top == 1, both branches yield 1
+}
+
+chunk_span :: (total: int, workers: int, worker_idx: int) -> SliceSpan
+  #effects(traps)
+  #requires(total >= 0 && workers >= 1 && worker_idx >= 0 && worker_idx < workers)
+  #ensures(result.hi <= total)
+  #ensures(worker_idx != 0 || result.lo == 0)
+  #ensures(worker_idx + 1 != workers || result.hi == total)
+  #ensures(result.hi - result.lo >= total / workers && (result.hi - result.lo) - (total / workers) <= 1)
+{
+  base := total / workers;
+  rem := total % workers;
+  if worker_idx < rem {
+    lo := worker_idx * base + worker_idx;
+    return SliceSpan.{ lo = lo, hi = lo + base + 1 };
+  }
+  lo := worker_idx * base + rem;
+  return SliceSpan.{ lo = lo, hi = lo + base };
+}
+
+align_up_s64 :: (value: s64, align: s64) -> s64
+  #effects(traps)
+  #requires(value >= 0 && align > 0 && value <= MAX_WORKER_STACK_S64 - (align - 1))
+  #ensures(result >= value && result % align == 0 && result - value < align)
+{
+  return ((value + (align - 1)) / align) * align;
+}
+
+stack_size_for_worker :: (declared_stack_bound: s64, min_os_stack: s64, page_bytes: s64) -> s64
+  #effects(traps)
+  #requires(declared_stack_bound >= 0 && min_os_stack >= 0 && page_bytes > 0)
+  #requires(page_bytes <= MAX_WORKER_STACK_S64 / 2)
+  #requires(declared_stack_bound <= MAX_WORKER_STACK_S64 - 2 * page_bytes)
+  #requires(min_os_stack <= MAX_WORKER_STACK_S64 - page_bytes)
+  #ensures(result >= min_os_stack && result >= declared_stack_bound + page_bytes && result % page_bytes == 0)
+  #ensures(result - page_bytes < min_os_stack || result - page_bytes < declared_stack_bound + page_bytes)
+{
+  with_guard := declared_stack_bound + page_bytes;
+  need := ifx min_os_stack > with_guard then min_os_stack else with_guard; // mutant: equivalent // when min_os_stack == with_guard, both branches yield with_guard
+  return align_up_s64(need, page_bytes);
+}
+
+// ---- checks
+
+#test "SliceSpan, SplitBounds, and 64-bit boundary ranges satisfy invariants without overflow" {
+  zero_span: SliceSpan;
+  zero_split: SplitBounds;
+  #assert zero_span.lo == 0 && zero_span.hi == 0 && slice_span_len(zero_span) == 0;
+  #assert zero_split.left_lo == 0 && zero_split.left_hi == 0 && zero_split.right_lo == 0 && zero_split.right_hi == 0;
+
+  a := SliceSpan.{ lo = 2, hi = 5 };
+  b := SliceSpan.{ lo = 5, hi = 9 };
+  c := SliceSpan.{ lo = 4, hi = 6 };
+  d := SliceSpan.{ lo = 0, hi = 2 };
+  empty_mid := SliceSpan.{ lo = 5, hi = 5 };
+  #assert slice_span_len(a) == 3 && slice_span_len(b) == 4;
+  #assert slice_span_disjoint(a, b) && slice_span_disjoint(b, a);
+  #assert slice_span_disjoint(a, d) && slice_span_disjoint(d, a);
+  #assert !slice_span_disjoint(a, c) && !slice_span_disjoint(c, a);
+  #assert !slice_span_disjoint(b, c) && !slice_span_disjoint(c, b);
+  #assert !slice_span_disjoint(a, a);
+  #assert slice_span_disjoint(empty_mid, empty_mid) && slice_span_disjoint(a, empty_mid) && slice_span_disjoint(empty_mid, b);
+
+  max_int := 9223372036854775807;
+  sb_max := split_bounds(max_int, 4096);
+  #assert sb_max.left_lo == 0 && sb_max.left_hi == 4096 && sb_max.right_lo == 4096 && sb_max.right_hi == max_int;
+
+  // Large s64::MAX chunk_span does not overflow for 1 or 8 workers
+  full_span := chunk_span(max_int, 1, 0);
+  #assert full_span.lo == 0 && full_span.hi == max_int && slice_span_len(full_span) == max_int;
+
+  last_of_8 := chunk_span(max_int, 8, 7);
+  sixth_of_8 := chunk_span(max_int, 8, 6);
+  #assert sixth_of_8.hi == last_of_8.lo && last_of_8.hi == max_int;
+  #assert slice_span_len(sixth_of_8) == (max_int / 8) + 1 && slice_span_len(last_of_8) == (max_int / 8);
+}
+
+#forall "split_bounds partitions 0..<total into exact contiguous disjoint halves" total: 0..<17, mid: 0..<17 {
+  if mid <= total {
+    sb := split_bounds(total, mid);
+    left := SliceSpan.{ lo = sb.left_lo, hi = sb.left_hi };
+    right := SliceSpan.{ lo = sb.right_lo, hi = sb.right_hi };
+    #assert left.lo == 0 && left.hi == mid && right.lo == mid && right.hi == total;
+    #assert slice_span_disjoint(left, right) && slice_span_disjoint(right, left);
+    #assert slice_span_len(left) + slice_span_len(right) == total;
+
+    marks: [16] int;
+    for i: left.lo..<left.hi {
+      marks[i] += 1;
+    }
+    for i: right.lo..<right.hi {
+      marks[i] += 10;
+    }
+    for i: 0..<total {
+      expected := ifx i < mid then 1 else 10;
+      #assert marks[i] == expected;
+    }
+  }
+}
+
+#forall "worker_count_clamp clamps requested workers to 1..max_workers and non-zero work_items" req_off: 0..<13, work_items: 0..<10, max_workers: 1..<9 {
+  requested := req_off - 3;
+  got := worker_count_clamp(requested, work_items, max_workers);
+  #assert got >= 1 && got <= max_workers;
+  if work_items == 0 || requested <= 1 {
+    #assert got == 1;
+  } else {
+    limit := ifx work_items < max_workers then work_items else max_workers;
+    want := ifx requested < limit then requested else limit;
+    #assert got == want && got <= work_items;
+  }
+}
+
+#forall "chunk_span covers 0..<total with zero gaps, zero overlaps, and balanced sizes" total: 0..<26, workers: 1..<10 {
+  spans: [9] SliceSpan;
+  hits: [25] int;
+  prev_hi := 0;
+  total_len := 0;
+  base := total / workers;
+  rem := total % workers;
+
+  for w: 0..<workers {
+    sp := chunk_span(total, workers, w);
+    spans[w] = sp;
+    #assert sp.lo == prev_hi;
+    prev_hi = sp.hi;
+    span_len := slice_span_len(sp);
+    want_len := ifx w < rem then base + 1 else base;
+    #assert span_len == want_len;
+    total_len += span_len;
+    for idx: sp.lo..<sp.hi {
+      hits[idx] += 1;
+    }
+  }
+
+  #assert prev_hi == total && total_len == total;
+  for i: 0..<total {
+    #assert hits[i] == 1;
+  }
+  for a_idx: 0..<workers {
+    for b_idx: 0..<workers {
+      if a_idx != b_idx {
+        #assert slice_span_disjoint(spans[a_idx], spans[b_idx]);
+      }
+    }
+  }
+}
+
+#forall "deterministic chunk schedule yields bit-identical IEEE f64 outputs across worker counts and reverse replay" total: 0..<21, req_workers: 0..<10 {
+  src_in: [20] f64;
+  ref_out: [20] f64;
+  fwd_out: [20] f64;
+  rev_out: [20] f64;
+  neg_zero := f64_from_bits(0x8000000000000000);
+  for i: 0..<total {
+    src_in[i] = ifx (i & 3) == 0 then neg_zero else (cast(f64) (i * 7 - 11)) * 0.125;
+  }
+
+  // Reference 1-worker execution over shared const input and disjoint mutable sub-slice
+  ref_span := chunk_span(total, 1, 0);
+  ref_in := slice_sub_const(src_in[0..<total], ref_span);
+  ref_tile := slice_sub_mut(ref_out[0..<total], ref_span);
+  for k: 0..<ref_tile.count {
+    ref_tile[k] = ifx f64_bits(ref_in[k]) == 0x8000000000000000 then neg_zero else ref_in[k] * 1.5 - 0.25;
+  }
+
+  workers := worker_count_clamp(req_workers, total, 8);
+  for w: 0..<workers {
+    sp := chunk_span(total, workers, w);
+    tile_in := slice_sub_const(src_in[0..<total], sp);
+    tile_out := slice_sub_mut(fwd_out[0..<total], sp);
+    for k: 0..<tile_out.count {
+      tile_out[k] = ifx f64_bits(tile_in[k]) == 0x8000000000000000 then neg_zero else tile_in[k] * 1.5 - 0.25;
+    }
+  }
+  for step: 0..<workers {
+    rw := workers - 1 - step;
+    sp := chunk_span(total, workers, rw);
+    tile_in := slice_sub_const(src_in[0..<total], sp);
+    tile_out := slice_sub_mut(rev_out[0..<total], sp);
+    for k: 0..<tile_out.count {
+      tile_out[k] = ifx f64_bits(tile_in[k]) == 0x8000000000000000 then neg_zero else tile_in[k] * 1.5 - 0.25;
+    }
+  }
+
+  for i: 0..<total {
+    #assert f64_bits(fwd_out[i]) == f64_bits(ref_out[i]);
+    #assert f64_bits(rev_out[i]) == f64_bits(ref_out[i]);
+  }
+}
+
+#test "stack_size_for_worker and align_up_s64 enforce guard page, OS floor, alignment, and s64 ceiling" {
+  #assert align_up_s64(0, 1) == 0 && align_up_s64(7, 1) == 7;
+  #assert align_up_s64(0, 4096) == 0 && align_up_s64(1, 4096) == 4096 && align_up_s64(4095, 4096) == 4096 && align_up_s64(4096, 4096) == 4096 && align_up_s64(4097, 4096) == 8192;
+
+  // Zero bound still provisions 1 guard page and respects OS minimum stack
+  #assert stack_size_for_worker(0, 16384, 4096) == 16384;
+  #assert stack_size_for_worker(0, 0, 4096) == 4096;
+  #assert stack_size_for_worker(0, 1, 4096) == 4096;
+
+  // Unaligned min_os_stack rounds up to page_bytes
+  #assert stack_size_for_worker(1024, 20000, 4096) == 20480;
+
+  // Exact tie and +1 byte boundary above min_os_stack (macOS 16 KiB pages and x86_64 4 KiB pages)
+  #assert stack_size_for_worker(12288, 16384, 4096) == 16384;
+  #assert stack_size_for_worker(12289, 16384, 4096) == 20480;
+  #assert stack_size_for_worker(16384, 16384, 4096) == 20480;
+  #assert stack_size_for_worker(16384, 16384, 16384) == 32768;
+  #assert stack_size_for_worker(16385, 16384, 16384) == 49152;
+
+  // High s64 boundary near MAX_WORKER_STACK_S64 without overflow
+  page := cast(s64) 4096;
+  high_aligned := (MAX_WORKER_STACK_S64 / page) * page;
+  high_bound := high_aligned - 2 * page;
+  #assert stack_size_for_worker(high_bound, 16384, page) == high_aligned - page;
+  #assert stack_size_for_worker(high_bound + 1, 16384, page) == high_aligned;
+}
+
+#forall "stack_size_for_worker produces the minimal page-aligned size covering guard page and min_os_stack" bound_step: 0..<18, min_step: 0..<10, page_shift: 0..<4 {
+  page := (cast(s64) 64) << page_shift;
+  declared := (cast(s64) bound_step) * 47;
+  min_os := (cast(s64) min_step) * 95;
+  got := stack_size_for_worker(declared, min_os, page);
+  #assert got >= min_os && got >= declared + page && got % page == 0;
+  #assert got - page < min_os || got - page < declared + page;
+}
+
+#forall "split_at_mut and chunk_mut partition writable slices into disjoint views" total: 0..<13, mid: 0..<13 {
+  if mid <= total {
+    buf: [12] s64;
+    pair := split_at_mut(buf[0..<total], mid);
+    #assert pair.left.count == mid && pair.right.count == total - mid;
+    for i: 0..<pair.left.count {
+      pair.left[i] = cast(s64) (i + 100);
+    }
+    for j: 0..<pair.right.count {
+      pair.right[j] = cast(s64) (j + 200);
+    }
+    for k: 0..<total {
+      want := ifx k < mid then cast(s64) (k + 100) else cast(s64) ((k - mid) + 200);
+      #assert buf[k] == want;
+    }
+
+    workers := worker_count_clamp(3, total, 4);
+    buf2: [12] s64;
+    for w: 0..<workers {
+      ch := chunk_mut(buf2[0..<total], workers, w);
+      for x_idx: 0..<ch.count {
+        ch[x_idx] = cast(s64) (w + 1);
+      }
+    }
+    seen_sum: s64 = 0;
+    for k: 0..<total {
+      #assert buf2[k] >= 1 && buf2[k] <= cast(s64) workers;
+      seen_sum += 1;
+    }
+    #assert seen_sum == cast(s64) total;
+  }
+}

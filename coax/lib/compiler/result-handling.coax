@@ -119,6 +119,7 @@ CF_collect :: (f:CF_Context,id:int,depth:int) #effects(all) {
  else if n.kind==CK_Tag.stmt_if {CF_collect(f,n.c,depth);CF_collect(f,n.d,depth);}
  else if n.kind==CK_Tag.stmt_while || n.kind==CK_Tag.stmt_range || n.kind==CK_Tag.stmt_each || n.kind==CK_Tag.stmt_defer || n.kind==CK_Tag.stmt_transaction || n.kind==CK_Tag.stmt_lease {CF_collect(f,n.c,depth);}
  else if n.kind==CK_Tag.stmt_switch {at:=n.head;while at!=0 {CF_collect(f,f.c.nodes[at].b,depth);at=f.c.nodes[at].next;}}
+ else if n.kind==CK_Tag.stmt_parallel_for {CF_collect(f,n.c,depth);}
 }
 CF_exit :: (f:CF_Context,scope:int,loc:CK_Loc) #effects(all) {
  if !CF_ok(f) {return;}if f.state[0].arguments {CK_error(f.c,loc,"E0907","try would abandon a pending Result argument before the call begins","");return;}
@@ -177,8 +178,8 @@ CF_stmt :: (f:CF_Context,id:int) #effects(all) {
   while at!=0 && CF_ok(f) {ignored:=RF_restore(f.flow,base);f.state[0].alive=true;CF_stmt(f,f.c.nodes[at].b);if f.state[0].alive && CF_ok(f) {if joined<0 {joined=RF_save(f.flow);}else {CF_join(f,joined,n.loc);}}at=f.c.nodes[at].next;}
   f.state[0].alive=joined>=0;if joined>=0 {ignored:=RF_restore(f.flow,joined);}ignored:=RF_drop(f.flow,base);return;
  }
- if n.kind==CK_Tag.stmt_while || n.kind==CK_Tag.stmt_range || n.kind==CK_Tag.stmt_each {
-  saved:=f.state[0].loop_scope;if n.kind==CK_Tag.stmt_while {f.state[0].loop_scope=f.state[0].depth+1;}CF_read(f,n.a);CF_read(f,n.b);dec:=n.decreases_head;while dec!=0 {CF_read(f,dec);dec=f.c.nodes[dec].next;}if n.kind==CK_Tag.stmt_while {f.state[0].loop_scope=saved;}
+ if n.kind==CK_Tag.stmt_while || n.kind==CK_Tag.stmt_range || n.kind==CK_Tag.stmt_each || n.kind==CK_Tag.stmt_parallel_for {
+  saved:=f.state[0].loop_scope;if n.kind==CK_Tag.stmt_while {f.state[0].loop_scope=f.state[0].depth+1;}CF_read(f,n.a);CF_read(f,n.b);if n.kind==CK_Tag.stmt_parallel_for {CF_read(f,n.d);}dec:=n.decreases_head;while dec!=0 {CF_read(f,dec);dec=f.c.nodes[dec].next;}if n.kind==CK_Tag.stmt_while {f.state[0].loop_scope=saved;}
   if !CF_ok(f) {return;}base:=RF_save(f.flow);f.state[0].loop_scope=f.state[0].depth+1;CF_stmt(f,n.c);f.state[0].loop_scope=saved;
   ignored:=RF_restore(f.flow,base);ignored=RF_drop(f.flow,base);f.state[0].alive=true;return;
  }
@@ -354,4 +355,35 @@ CK_results :: (c:CK_Context) #effects(all) {
  #assert !CF_result(c,17);
  nodes[2].linear_decl=false;
  #assert CF_result(c,17);
+}
+
+#test "parallel_for result flow collects inner Results, reads range/slice operands, and forbids consuming outer Results" {
+ nodes:[24]CK_Node;types:[24]CK_Type;errors:[8]CK_Error;bytes:[512]u8;work:[128]int;state:=[1]CK_State.[CK_State.{used=20,type_count=17}];
+ c:=CK_Context.{nodes=nodes[..],types=types[..],errors=errors[..],bytes=bytes[..],state=state[..],result_work=work[..]};
+ for i:0..<16 {types[i]=CK_builtin(i);}types[16]=CK_Type.{kind=CK_Kind.result,elem=11,sum_error=12};
+ // 1. Inner Result inside parallel_for body is collected and enforced
+ nodes[2]=CK_Node.{kind=CK_Tag.proc,type=1,b=3};nodes[3]=CK_Node.{kind=CK_Tag.stmt_block,head=4};
+ nodes[4]=CK_Node.{kind=CK_Tag.stmt_parallel_for,a=5,b=5,d=5,c=6};nodes[5]=CK_Node.{kind=CK_Tag.expr_int,type=11};
+ nodes[6]=CK_Node.{kind=CK_Tag.stmt_block,head=7};nodes[7]=CK_Node.{kind=CK_Tag.stmt_var,type=16,a=8};nodes[8]=CK_Node.{kind=CK_Tag.expr_call,type=16};
+ CK_result_proc(c,2);#assert state[0].error_count==1 && errors[0].code=="E0907";
+ // 2. Consuming outer Result inside parallel_for body is refused with E0909
+ state[0].error_count=0;nodes[2]=CK_Node.{kind=CK_Tag.proc,type=1,head=10,b=3};nodes[10]=CK_Node.{kind=CK_Tag.param,type=16};
+ nodes[6]=CK_Node.{kind=CK_Tag.stmt_block,head=11};nodes[11]=CK_Node.{kind=CK_Tag.stmt_expr,flag=true,a=12};
+ nodes[12]=CK_Node.{kind=CK_Tag.expr_or_else,type=11,a=13,b=5};nodes[13]=CK_Node.{kind=CK_Tag.expr_ident,type=16,borrow_binding=10};
+ CK_result_proc(c,2);#assert state[0].error_count==1 && errors[0].code=="E0909";
+ // 3. Unhandled Result in parallel_for range/slice operands (a, b, d) stops before body
+ nodes[2]=CK_Node.{kind=CK_Tag.proc,type=1,b=3};nodes[6]=CK_Node.{kind=CK_Tag.stmt_block};
+ state[0].error_count=0;nodes[4]=CK_Node.{kind=CK_Tag.stmt_parallel_for,a=8,b=5,d=5,c=6};
+ CK_result_proc(c,2);#assert state[0].error_count==1 && errors[0].code=="E0907";
+ state[0].error_count=0;nodes[4]=CK_Node.{kind=CK_Tag.stmt_parallel_for,a=5,b=8,d=5,c=6};
+ CK_result_proc(c,2);#assert state[0].error_count==1 && errors[0].code=="E0907";
+ state[0].error_count=0;nodes[4]=CK_Node.{kind=CK_Tag.stmt_parallel_for,a=5,b=5,d=8,c=6};
+ CK_result_proc(c,2);#assert state[0].error_count==1 && errors[0].code=="E0907";
+ // 4. stmt_lease also reads acquire/release and visits body
+ state[0].error_count=0;nodes[4]=CK_Node.{kind=CK_Tag.stmt_lease,a=8,b=5,c=6};
+ CK_result_proc(c,2);#assert state[0].error_count==1 && errors[0].code=="E0907";
+ state[0].error_count=0;nodes[4]=CK_Node.{kind=CK_Tag.stmt_lease,a=5,b=8,c=6};
+ CK_result_proc(c,2);#assert state[0].error_count==1 && errors[0].code=="E0907";
+ state[0].error_count=0;nodes[6]=CK_Node.{kind=CK_Tag.stmt_block,head=7};nodes[4]=CK_Node.{kind=CK_Tag.stmt_lease,a=5,b=5,c=6};
+ CK_result_proc(c,2);#assert state[0].error_count==1 && errors[0].code=="E0907";
 }

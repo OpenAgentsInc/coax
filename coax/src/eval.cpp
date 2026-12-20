@@ -842,7 +842,7 @@ struct Evaluator {
   }
   static void lend_scan(const Stmt *s, const ProcDecl *p, uint64_t *bits) {
     if (!s || !*bits) return;
-    if (s->kind == StmtKind::transaction_ || s->kind == StmtKind::lease_) { *bits = 0; return; }
+    if (s->kind == StmtKind::transaction_ || s->kind == StmtKind::lease_ || s->kind == StmtKind::parallel_for) { *bits = 0; return; }
     if (s->kind == StmtKind::assign) lend_drop(s->target, p, bits);
     lend_scan(s->expr, p, bits);
     lend_scan(s->expr2, p, bits);
@@ -1429,6 +1429,17 @@ struct Evaluator {
         resolve_slots_expr(s->expr2, env, in_defer);
         const size_t mark = env.size();
         env.push_back(s->name);
+        resolve_slots_stmt(s->then_, env, in_defer);
+        env.resize(mark);
+        break;
+      }
+      case StmtKind::parallel_for: {
+        resolve_slots_expr(s->expr, env, in_defer);
+        resolve_slots_expr(s->expr2, env, in_defer);
+        resolve_slots_expr(s->target, env, in_defer);
+        const size_t mark = env.size();
+        for (const Stmt *vs : s->body)
+          if (vs) env.push_back(vs->name);
         resolve_slots_stmt(s->then_, env, in_defer);
         env.resize(mark);
         break;
@@ -2972,6 +2983,141 @@ struct Evaluator {
           if (rel_out.returning && !failed)
             err(s->expr2->loc, "E0401", "control transfer in #lease release");
         }
+        return flow;
+      }
+      case StmtKind::parallel_for: {
+        CT_STMT_EVAL(lo_v, s->expr);
+        if (failed) return Flow::normal;
+        CT_STMT_EVAL(hi_v, s->expr2);
+        if (failed) return Flow::normal;
+        CT_STMT_EVAL(out_v, s->target);
+        if (failed) return Flow::normal;
+        Type idx_ty = s->expr->type;
+        bool bad_range = false;
+        uint64_t n_items_u = 0;
+        if (idx_ty->is_signed) {
+          int64_t lo_s = (int64_t)lo_v.bits, hi_s = (int64_t)hi_v.bits;
+          if (hi_s < lo_s) bad_range = true;
+          else n_items_u = (uint64_t)hi_s - (uint64_t)lo_s;
+        } else {
+          if (hi_v.bits < lo_v.bits) bad_range = true;
+          else n_items_u = hi_v.bits - lo_v.bits;
+        }
+        if (bad_range || n_items_u > (uint64_t)INT64_MAX) {
+          err(s->loc, "E0410", "parallel_for range has hi < lo or exceeds s64::MAX");
+          return Flow::normal;
+        }
+        const int64_t n_items = (int64_t)n_items_u;
+        if (n_items == 0 || s->body.count < 2) return Flow::normal;
+        const int64_t total_elems = out_v.count;
+        const int64_t base_len = total_elems / n_items;
+        const int64_t rem_len = total_elems % n_items;
+        auto chunk_bounds = [&](int64_t k) -> std::pair<int64_t, int64_t> {
+          if (k < rem_len) {
+            int64_t lo_e = k * base_len + k;
+            return {lo_e, lo_e + base_len + 1};
+          }
+          int64_t lo_e = k * base_len + rem_len;
+          return {lo_e, lo_e + base_len};
+        };
+        auto run_item = [&](int64_t k) -> Flow {
+          auto [elo, ehi] = chunk_bounds(k);
+          Value idx_val = scalar(idx_ty, lo_v.bits + (uint64_t)k);
+          Value chunk_val;
+          chunk_val.type = out_v.type;
+          chunk_val.agg = out_v.agg;
+          chunk_val.offset = out_v.offset + elo;
+          chunk_val.count = ehi - elo;
+          const size_t mark = frame.locals.size();
+          frame.locals.push_back({s->body[0]->name, std::move(idx_val), true, false});
+          frame.locals.push_back({s->body[1]->name, std::move(chunk_val), true, false});
+          Flow f = stmt(s->then_, frame, returned);
+          frame.locals.resize(mark);
+          return f;
+        };
+        auto run_schedule = [&](int workers, bool reverse_order) -> Flow {
+          int w_cnt = std::max<int>(1, (int)std::min<int64_t>(workers, n_items));
+          int64_t w_base = n_items / w_cnt;
+          int64_t w_rem = n_items % w_cnt;
+          for (int step = 0; step < w_cnt && !failed; step++) {
+            int w = reverse_order ? (w_cnt - 1 - step) : step;
+            int64_t wlo = w < w_rem ? w * w_base + w : w * w_base + w_rem;
+            int64_t whi = w < w_rem ? wlo + w_base + 1 : wlo + w_base;
+            for (int64_t sub = 0; sub < whi - wlo && !failed; sub++) {
+              int64_t k = reverse_order ? (whi - 1 - sub) : (wlo + sub);
+              Flow f = run_item(k);
+              if (f != Flow::normal) return f;
+            }
+          }
+          return Flow::normal;
+        };
+        static auto val_bits_eq = [](const Value &a, const Value &b, auto &self) -> bool {
+          if (a.type != b.type) return false;
+          if (!a.type) return true;
+          Type t = a.type;
+          if (t == &T_BOOL || t->kind == TypeKind::integer || t->kind == TypeKind::enum_) return a.bits == b.bits;
+          if (t->kind == TypeKind::floating) {
+            if (t->bits == 32) {
+              float fa = (float)a.f, fb = (float)b.f;
+              uint32_t ba = 0, bb = 0;
+              memcpy(&ba, &fa, 4); memcpy(&bb, &fb, 4);
+              return ba == bb;
+            }
+            uint64_t ba = 0, bb = 0;
+            memcpy(&ba, &a.f, 8); memcpy(&bb, &b.f, 8);
+            return ba == bb;
+          }
+          if (t->kind == TypeKind::optional || t->kind == TypeKind::result || t->kind == TypeKind::union_) {
+            if (a.sum_tag != b.sum_tag) return false;
+            if (!a.agg && !b.agg) return true;
+            if (!a.agg || !b.agg || a.agg->size() != b.agg->size()) return false;
+            for (size_t i = 0; i < a.agg->size(); i++) if (!self((*a.agg)[i], (*b.agg)[i], self)) return false;
+            return true;
+          }
+          if ((t->kind == TypeKind::array || t->kind == TypeKind::struct_) && a.agg && b.agg) {
+            if (a.agg->size() != b.agg->size()) return false;
+            for (size_t i = 0; i < a.agg->size(); i++) if (!self((*a.agg)[i], (*b.agg)[i], self)) return false;
+            return true;
+          }
+          return a.bits == b.bits;
+        };
+        const bool check_replays = !in_shrink_probe && out_v.agg && total_elems > 0;
+        std::vector<Value> entry_snap;
+        if (check_replays) {
+          entry_snap.reserve((size_t)total_elems);
+          for (int64_t i = 0; i < total_elems; i++)
+            entry_snap.push_back(clone((*out_v.agg)[(size_t)(out_v.offset + i)]));
+        }
+        Flow flow = run_schedule(g_eval_worker_count, g_eval_reverse_workers);
+        if (failed || flow != Flow::normal || !check_replays) return flow;
+
+        std::vector<Value> ref_snap;
+        ref_snap.reserve((size_t)total_elems);
+        for (int64_t i = 0; i < total_elems; i++)
+          ref_snap.push_back(clone((*out_v.agg)[(size_t)(out_v.offset + i)]));
+
+        std::vector<std::pair<int, bool>> schedules;
+        schedules.push_back({1, true});
+        for (int w : g_worker_schedule) {
+          schedules.push_back({w, false});
+          schedules.push_back({w, true});
+        }
+        for (auto [w, rev] : schedules) {
+          if (w == g_eval_worker_count && rev == g_eval_reverse_workers) continue;
+          for (int64_t i = 0; i < total_elems; i++)
+            (*out_v.agg)[(size_t)(out_v.offset + i)] = clone(entry_snap[(size_t)i]);
+          Flow rf = run_schedule(w, rev);
+          if (failed || rf != Flow::normal) return rf;
+          for (int64_t i = 0; i < total_elems; i++) {
+            if (!val_bits_eq((*out_v.agg)[(size_t)(out_v.offset + i)], ref_snap[(size_t)i], val_bits_eq)) {
+              err(s->loc, "E0955", "parallel_for output diverged at index " + std::to_string((long long)i) +
+                                       " under worker=" + std::to_string(w) + (rev ? " (reverse schedule)" : ""));
+              return Flow::normal;
+            }
+          }
+        }
+        for (int64_t i = 0; i < total_elems; i++)
+          (*out_v.agg)[(size_t)(out_v.offset + i)] = std::move(ref_snap[(size_t)i]);
         return flow;
       }
       case StmtKind::block: {

@@ -281,3 +281,17 @@ oa_read_exact :: (fd: s32, buf: [] u8) -> s64
   time with `E0719`.
 
 Focused tests live in `coax/tests/sandbox_confinement.py` and `coax/tests/trust.py`.
+
+## Disjoint-slice `parallel_for` (`E0955`) & call-DAG lock levels (`E0956`–`E0957`)
+
+`src/concurrency.cpp` and `lib/sync/{parallel,mutex}.coax` enforce two static concurrency guarantees on the checked call graph:
+
+1. **Deterministic disjoint-slice `parallel_for` (`E0955`, `R15`):**
+   - `parallel_for(lo..<hi, out, (idx: int, chunk: [] T) #effects(computes, reads, writes, traps) #stack_bound(BYTES) { ... });` partitions writable `out` into balanced disjoint sub-slices (`chunk_span`), lowered to a C11 `-pthread` worker pool honoring `pthread_attr_setstacksize` for `#stack_bound(BYTES)` and verified across `--workers 1,2,4,8` plus reverse schedule replay in `coax test`.
+   - Capturing writable outer views (`[] T`), accessing `out` directly instead of `chunk`, mutating outer locals, moving outer `@linear` values, returning from the enclosing procedure, or reaching `io`, `clock`, `foreign`, `unsafe`, `suspends`, or `allocates` fails with `E0955`.
+2. **Call-DAG lock-level deadlock freedom (`Mutex(T, $Level)` / `MutexGuard(T, $Level)`, `E0956`–`E0957`):**
+   - `coax deps --effects` (`coax.effects.v1`) and `coax deps --trust` (`coax.trust.v1`) report `min_acquired_lock_level` (and `held_lock_intervals` in `coax.effects.v1`) for every concrete procedure.
+   - Acquiring a blocking lock at `L_next <= L_held` (direct self-deadlock `L_next == L_held` or cross-procedure lock-order inversion) fails at compile time with `E0956` and its witness call chain.
+   - Holding a `@linear` `MutexGuard` across `suspends`, blocking `io`, an unbounded `while` loop without `#decreases`, or a procedure `return` boundary fails with `E0957`.
+
+Focused tests live in `coax/tests/concurrency.py`.

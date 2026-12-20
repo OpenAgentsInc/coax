@@ -299,7 +299,10 @@ Do all of these, in this order:
    packed `int` handles to the nominal type.
 5. **Structured jobs before any parallelism.** R15's jobs bind scratch and
    views to the job's scope and allow overlapping writes only on proven
-   disjoint regions. No unstructured spawning in safe code.
+   disjoint regions (`parallel_for` + `split_at_mut`, `E0955`), paired with
+   call-DAG lock-level ordering on `@linear` `MutexGuard(T, $Level)` critical
+   sections (`E0956`–`E0957`, `coax/lib/sync/{parallel,mutex}.coax`). No
+   unstructured spawning in safe code.
 6. **Close the undefined-behavior gap in emitted C.** Build generated C with
    `-fno-strict-aliasing` and `-fwrapv` (or prove no signed overflow
    reaches C, which checked arithmetic already mostly does), and run the

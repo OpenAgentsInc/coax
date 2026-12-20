@@ -615,6 +615,12 @@ struct DeclHashTable {
     b.str_view(hash_type(s->type));
     b.b(s->uninit);
     b.b(s->lease_write);
+    b.b(s->effect_present);
+    b.b(s->pure_decl);
+    b.i32(s->effect_names.count);
+    for (int32_t i = 0; i < s->effect_names.count; i++) b.str(s->effect_names[i].name);
+    b.b(s->has_stack_bound);
+    if (s->has_stack_bound) b.i64(s->stack_bound);
     b.u8((uint8_t)s->op);
     b.u8(s->own_effects);
     encode_expr(b, s->expr);
@@ -1224,6 +1230,8 @@ static std::string make_check_closure_key(const File *file, const DeclHashTable 
   b.b(opts.run_steps_given);
   b.u32(capacity_near_percent());
   b.u64(g_traversal_limit);
+  b.i32((int32_t)g_worker_schedule.size());
+  for (int w : g_worker_schedule) b.i32((int32_t)w);
   b.u64(eff_steps);
   b.u64(c->steps);
   b.u64(c->traversal);

@@ -1095,6 +1095,29 @@ struct LinearChecker {
           current_scope--;
           break;
         }
+        case StmtKind::parallel_for: {
+          eval_non_linear(s->expr, st);
+          eval_non_linear(s->expr2, st);
+          eval_non_linear(s->target, st);
+          int prev_loop = loop_scope;
+          loop_scope = current_scope;
+          FlowState pre_pf = st;
+          current_scope++;
+          std::vector<int> pf_decls;
+          for (const Stmt *vs : s->body)
+            if (vs) pf_decls.push_back(declare(to_std(vs->name), vs->type, vs->loc, pre_pf));
+          FlowState iter1 = pre_pf;
+          if (s->then_ && s->then_->kind == StmtKind::block) {
+            check_block_stmts(s->then_->body, s->then_->loc, iter1, pf_decls);
+          } else {
+            check_stmt(s->then_, iter1);
+            pop_scope_normal(iter1, current_scope, s->loc, pf_decls);
+          }
+          current_scope--;
+          st = join_flows(st, iter1, s->loc, "'parallel_for'");
+          loop_scope = prev_loop;
+          break;
+        }
       }
     }
 

@@ -410,7 +410,8 @@ void lower_stmt_impl(VcgCtx &ctx, const Stmt *s, SsaState *st, std::vector<Retur
     }
     case StmtKind::defer:
     case StmtKind::lease_:
-      ctx.mark_unsupported(s->loc, std::string(s->kind == StmtKind::defer ? "'defer'" : "'#lease'") + " outside #prove fragment");
+    case StmtKind::parallel_for:
+      ctx.mark_unsupported(s->loc, std::string(s->kind == StmtKind::defer ? "'defer'" : s->kind == StmtKind::lease_ ? "'#lease'" : "'parallel_for'") + " outside #prove fragment");
       return;
   }
 }

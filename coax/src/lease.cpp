@@ -1362,6 +1362,34 @@ struct LeaseChecker {
           values = std::move(saved_values);
           break;
         }
+        case StmtKind::parallel_for: {
+          check_expr(s->expr);
+          check_expr(s->expr2);
+          check_expr(s->target);
+          auto saved_locals = locals;
+          auto saved_values = values;
+          RegionValue tr = expr_region(s->target);
+          for (int32_t i = 0; i < s->body.count; i++) {
+            const Stmt *vs = s->body[i];
+            if (!vs) continue;
+            LocalMeta cm;
+            cm.lease_decl_depth = current_lease_depth();
+            cm.block_decl_depth = block_depth + 1;
+            cm.decl_line = vs->loc.line;
+            cm.type = vs->type;
+            std::string nm = to_std(vs->name);
+            locals[nm] = cm;
+            if (i == 1 && tr.has_any()) values[nm] = tr;
+          }
+          bool prev = emit_errors;
+          emit_errors = false;
+          check_stmt(s->then_);
+          emit_errors = prev;
+          check_stmt(s->then_);
+          locals = std::move(saved_locals);
+          values = std::move(saved_values);
+          break;
+        }
         case StmtKind::for_each: {
           check_expr(s->expr);
           RegionValue cr = expr_region(s->expr);

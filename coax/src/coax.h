@@ -596,7 +596,7 @@ struct Expr {
 };
 
 struct SwitchCase;
-enum class StmtKind : uint8_t { block, expr, var, assign, ret, if_, while_, for_range, for_each, break_, continue_, defer, assert_, switch_, transaction_, lease_ };
+enum class StmtKind : uint8_t { block, expr, var, assign, ret, if_, while_, for_range, for_each, break_, continue_, defer, assert_, switch_, transaction_, lease_, parallel_for };
 
 struct ContractClause {
   bool ensures = false;
@@ -625,6 +625,13 @@ struct Stmt {
   Slice<Expr *> decreases;     // while ... #decreases(e1, ...)
   Loc decreases_loc;
   Slice<ContractClause> invariants; // while/for ... #invariant(e1) #invariant(e2)
+  bool effect_present = false;
+  bool pure_decl = false;
+  Loc effect_loc;
+  Slice<struct EffectName> effect_names;
+  bool has_stack_bound = false;
+  int64_t stack_bound = 0;
+  Loc stack_bound_loc;
 };
 
 struct Param {
@@ -876,6 +883,7 @@ struct File {
   std::vector<uint8_t> unit_sandbox_strict;
   bool has_prove = false;
   bool has_holes = false;
+  bool has_parallel_for = false;
   std::shared_ptr<struct TrapElidePlan> trap_elide;
   Str bpf_license;       // #bpf_license "..."; (defaults to "GPL" under --bpf)
   ~File();
@@ -942,6 +950,9 @@ struct EmitOptions {
 };
 extern uint64_t g_shrink_steps;
 extern bool g_no_shrink;
+extern std::vector<int> g_worker_schedule;
+extern int g_eval_worker_count;
+extern bool g_eval_reverse_workers;
 bool proc_has_hole(const ProcDecl *p);
 bool goals_admit_or_report(const Source *src, const File *file, const EmitOptions &opts,
                            bool json_mode, std::string *out_report);

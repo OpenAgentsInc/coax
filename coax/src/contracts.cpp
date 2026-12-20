@@ -149,6 +149,10 @@ struct ContractEffectScan {
       fail(call_loc, "enters #lease via '" + via + "'");
       return;
     }
+    if (s->kind == StmtKind::parallel_for) {
+      fail(call_loc, "enters parallel_for ('writes') via '" + via + "'");
+      return;
+    }
     if (s->kind == StmtKind::var && s->uninit) {
       fail(call_loc, "uses uninitialized '= ---' ('unsafe') via '" + via + "'");
       return;

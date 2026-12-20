@@ -28,6 +28,93 @@ static const char *TRANSACTION_SEED =
 #include "../bootstrap/transaction-runtime.inc"
 ;
 
+static std::string parallel_for_runtime(bool freestanding = false) {
+  if (freestanding) {
+    return R"COAXPF(
+static void coax_pf_run(void (*fn)(const void *, int64_t, int64_t), const void *ctx, int64_t n_items, int64_t has_sb, int64_t sb_bytes) {
+  (void)has_sb; (void)sb_bytes;
+  if (n_items > 0) fn(ctx, 0, n_items);
+}
+)COAXPF";
+  }
+  return R"COAXPF(
+/* COAX_USES_PARALLEL_FOR */
+#if !defined(_WIN32) && !defined(__wasm__)
+#include <pthread.h>
+#include <limits.h>
+#include <unistd.h>
+typedef struct { const void *ctx; int64_t wlo; int64_t whi; void (*fn)(const void *, int64_t, int64_t); } coax_pf_task_t;
+static void *coax_pf_thread_main(void *arg) {
+  const coax_pf_task_t *t = (const coax_pf_task_t *)arg;
+  t->fn(t->ctx, t->wlo, t->whi);
+  return NULL;
+}
+static int coax_pf_worker_count(int64_t n_items) {
+  if (n_items <= 1) return 1;
+  int req = 4;
+  const char *env = getenv("COAX_WORKERS");
+  if (env && *env) {
+    int v = atoi(env);
+    if (v >= 1) req = v;
+  } else {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 1) req = ncpu > 8 ? 8 : (int)ncpu;
+  }
+  if (req > 64) req = 64;
+  if ((int64_t)req > n_items) req = (int)n_items;
+  return req < 1 ? 1 : req;
+}
+static void coax_pf_run(void (*fn)(const void *, int64_t, int64_t), const void *ctx, int64_t n_items, int64_t has_sb, int64_t sb_bytes) {
+  if (n_items <= 0) return;
+  int w_cnt = coax_pf_worker_count(n_items);
+  if (w_cnt <= 1 && !has_sb) {
+    fn(ctx, 0, n_items);
+    return;
+  }
+  pthread_t tids[64];
+  coax_pf_task_t tasks[64];
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  if (has_sb) {
+    long pg = sysconf(_SC_PAGESIZE);
+    size_t page = (pg > 0) ? (size_t)pg : 4096u;
+    size_t need = (size_t)(sb_bytes > 0 ? sb_bytes : 0) + page;
+#ifdef PTHREAD_STACK_MIN
+    if (need < (size_t)PTHREAD_STACK_MIN) need = (size_t)PTHREAD_STACK_MIN;
+#endif
+    size_t rem = need % page;
+    if (rem != 0) need += (page - rem);
+    (void)pthread_attr_setstacksize(&attr, need);
+  }
+  int64_t base = n_items / w_cnt;
+  int64_t rem = n_items % w_cnt;
+  int spawned = 0;
+  for (int w = 0; w < w_cnt; w++) {
+    int64_t wlo = w < rem ? w * base + w : w * base + rem;
+    int64_t whi = w < rem ? wlo + base + 1 : wlo + base;
+    tasks[w].ctx = ctx;
+    tasks[w].wlo = wlo;
+    tasks[w].whi = whi;
+    tasks[w].fn = fn;
+    if (pthread_create(&tids[w], &attr, coax_pf_thread_main, &tasks[w]) != 0) {
+      for (int j = 0; j < w; j++) (void)pthread_join(tids[j], NULL);
+      pthread_attr_destroy(&attr);
+      abort();
+    }
+    spawned++;
+  }
+  for (int j = 0; j < spawned; j++) (void)pthread_join(tids[j], NULL);
+  pthread_attr_destroy(&attr);
+}
+#else
+static void coax_pf_run(void (*fn)(const void *, int64_t, int64_t), const void *ctx, int64_t n_items, int64_t has_sb, int64_t sb_bytes) {
+  (void)has_sb; (void)sb_bytes;
+  if (n_items > 0) fn(ctx, 0, n_items);
+}
+#endif
+)COAXPF";
+}
+
 static std::string transaction_runtime() {
   std::string s=TRANSACTION_SEED;
   for(const auto &[from,to]:{std::pair{"coax_","coax_txr_"},{"TX_","coax_txr_"},{"COAX_","COAX_TXR_"}}){
@@ -2015,6 +2102,9 @@ struct Emitter {
   bool inlined = false;                       // an #inline procedure is emitted: define COAX_INLINE
   bool strict_math = false;
   bool transactions = false;
+  bool parallel_for_used = false;
+  int32_t pf_helper_seq = 0;
+  std::string pf_helper_fns;
   bool ref_of_verify = false;
   std::map<size_t,std::string> transaction_scopes;
   std::map<size_t,const Expr *> lease_releases;
@@ -2147,9 +2237,12 @@ struct Emitter {
     walk_s = [&](const Stmt *s) {
       if (!s || has_tx) return;
       if (s->kind == StmtKind::transaction_) { has_tx = true; return; }
-      if (s->kind == StmtKind::var || s->kind == StmtKind::for_range || s->kind == StmtKind::for_each || s->kind == StmtKind::lease_) {
+      if (s->kind == StmtKind::var || s->kind == StmtKind::for_range || s->kind == StmtKind::for_each || s->kind == StmtKind::lease_ || s->kind == StmtKind::parallel_for) {
         if (s->name.count) shadowed.insert(to_std(s->name));
         if (s->name2.count) shadowed.insert(to_std(s->name2));
+        if (s->kind == StmtKind::parallel_for) {
+          for (const Stmt *vs : s->body) if (vs && vs->name.count) shadowed.insert(to_std(vs->name));
+        }
       }
       walk_e(s->expr); walk_e(s->expr2); walk_e(s->target);
       for (const Expr *dec : s->decreases) walk_e(dec);
@@ -2409,9 +2502,12 @@ struct Emitter {
         };
         std::function<void(const Stmt *)> walk_s = [&](const Stmt *s) {
           if (!s) return;
-          if (s->kind == StmtKind::var || s->kind == StmtKind::for_range || s->kind == StmtKind::for_each || s->kind == StmtKind::lease_) {
+          if (s->kind == StmtKind::var || s->kind == StmtKind::for_range || s->kind == StmtKind::for_each || s->kind == StmtKind::lease_ || s->kind == StmtKind::parallel_for) {
             if (s->name.count) mark_bad_name(s->name);
             if (s->name2.count) mark_bad_name(s->name2);
+            if (s->kind == StmtKind::parallel_for) {
+              for (const Stmt *vs : s->body) if (vs && vs->name.count) mark_bad_name(vs->name);
+            }
           }
           if (s->kind == StmtKind::assign) {
             const Expr *r = s->target;
@@ -4449,6 +4545,162 @@ struct Emitter {
     line(target_text + " = " + text + ";");
   }
 
+  void emit_parallel_for(const Stmt *s) {
+    if (!s || s->body.count < 2) return;
+    parallel_for_used = true;
+    const int32_t pf_id = pf_helper_seq++;
+    const std::string ctx_ty = "coax_pf_ctx_" + (current ? proc_name(current) : std::string("fn")) + "_" + std::to_string(pf_id);
+    const std::string fn_nm = "coax_pf_worker_" + (current ? proc_name(current) : std::string("fn")) + "_" + std::to_string(pf_id);
+
+    std::unordered_set<std::string> inner_names;
+    for (const Stmt *vs : s->body)
+      if (vs && vs->name.count) inner_names.insert(to_std(vs->name));
+    std::function<void(const Stmt *)> collect_inner = [&](const Stmt *st) {
+      if (!st) return;
+      if (st->kind == StmtKind::var || st->kind == StmtKind::for_range || st->kind == StmtKind::for_each || st->kind == StmtKind::lease_) {
+        if (st->name.count) inner_names.insert(to_std(st->name));
+        if (st->name2.count) inner_names.insert(to_std(st->name2));
+      }
+      if (st->kind == StmtKind::parallel_for) {
+        for (const Stmt *vs : st->body)
+          if (vs && vs->name.count) inner_names.insert(to_std(vs->name));
+      }
+      for (const Stmt *ch : st->body) collect_inner(ch);
+      collect_inner(st->then_);
+      collect_inner(st->else_);
+      for (const SwitchCase *arm : st->cases) {
+        if (arm->binding && arm->binding->name.count) inner_names.insert(to_std(arm->binding->name));
+        collect_inner(arm->body);
+      }
+    };
+    collect_inner(s->then_);
+
+    std::vector<std::pair<Str, Type>> captures;
+    std::unordered_set<std::string> seen_caps;
+    std::function<void(const Expr *)> scan_caps_e = [&](const Expr *e) {
+      if (!e) return;
+      if (e->kind == ExprKind::ident && !e->constant && e->type && e->type->kind != TypeKind::invalid) {
+        std::string nm = to_std(e->text);
+        if (!inner_names.count(nm) && seen_caps.insert(nm).second) {
+          captures.push_back({e->text, e->type});
+        }
+      }
+      scan_caps_e(e->lhs);
+      scan_caps_e(e->rhs);
+      scan_caps_e(e->third);
+      for (const Expr *a : e->args) scan_caps_e(a);
+      for (const FieldInit &f : e->fields) scan_caps_e(f.value);
+    };
+    std::function<void(const Stmt *)> scan_caps_s = [&](const Stmt *st) {
+      if (!st) return;
+      scan_caps_e(st->expr);
+      scan_caps_e(st->expr2);
+      scan_caps_e(st->target);
+      for (const Expr *d : st->decreases) scan_caps_e(d);
+      for (const ContractClause &inv : st->invariants) scan_caps_e(inv.expr);
+      for (const Stmt *ch : st->body) scan_caps_s(ch);
+      scan_caps_s(st->then_);
+      scan_caps_s(st->else_);
+      for (const SwitchCase *arm : st->cases) {
+        scan_caps_e(arm->enum_pattern);
+        scan_caps_s(arm->body);
+      }
+    };
+    scan_caps_s(s->then_);
+
+    const Type idx_ty = s->expr->type;
+    const Type view_ty = s->type;
+
+    // Emit worker body into saved buffer so temporaries and defers stay isolated to the worker function.
+    std::string saved_out = std::move(out);
+    std::vector<std::string> saved_temps = std::move(temps);
+    auto saved_lowered = std::move(lowered);
+    auto saved_defers = std::move(defers);
+    auto saved_tx_locals = transaction_locals;
+    const int32_t saved_indent = indent;
+    const uint64_t saved_ref_mask = current_ref_mask;
+    const bool saved_ret_temp = ret_temp;
+
+    out.clear();
+    temps.clear();
+    lowered.clear();
+    defers.clear();
+    current_ref_mask = 0;
+    ret_temp = false;
+    indent = 2;
+    stmt(s->then_);
+    std::string worker_inner_body = std::move(out);
+    std::vector<std::string> worker_temps = std::move(temps);
+
+    out = std::move(saved_out);
+    temps = std::move(saved_temps);
+    lowered = std::move(saved_lowered);
+    defers = std::move(saved_defers);
+    transaction_locals = std::move(saved_tx_locals);
+    indent = saved_indent;
+    current_ref_mask = saved_ref_mask;
+    ret_temp = saved_ret_temp;
+
+    std::string helper = "\ntypedef struct {\n  uint64_t lo_bits;\n  int64_t n_items;\n  " + c_type(view_ty) + " out_view;\n";
+    for (const auto &[cn, ct] : captures) {
+      helper += "  " + c_type(ct) + " cap_" + to_std(cn) + ";\n";
+    }
+    helper += "} " + ctx_ty + ";\n";
+    helper += "static void " + fn_nm + "(const void *coax_pf_raw, int64_t coax_pf_wlo, int64_t coax_pf_whi) {\n";
+    helper += "  const " + ctx_ty + " *coax_pf_c = (const " + ctx_ty + " *)coax_pf_raw;\n";
+    for (const auto &[cn, ct] : captures) {
+      helper += "  const " + c_type(ct) + " " + local_name(cn) + " = coax_pf_c->cap_" + to_std(cn) + ";\n";
+      helper += "  (void)" + local_name(cn) + ";\n";
+    }
+    helper += "  const int64_t coax_pf_tot = coax_pf_c->out_view.count;\n";
+    helper += "  const int64_t coax_pf_base = coax_pf_tot / coax_pf_c->n_items;\n";
+    helper += "  const int64_t coax_pf_rem = coax_pf_tot % coax_pf_c->n_items;\n";
+    helper += "  for (int64_t coax_pf_k = coax_pf_wlo; coax_pf_k < coax_pf_whi; coax_pf_k++) {\n";
+    helper += "    const int64_t coax_pf_elo = coax_pf_k < coax_pf_rem ? (coax_pf_k * coax_pf_base + coax_pf_k) : (coax_pf_k * coax_pf_base + coax_pf_rem);\n";
+    helper += "    const int64_t coax_pf_ehi = coax_pf_k < coax_pf_rem ? (coax_pf_elo + coax_pf_base + 1) : (coax_pf_elo + coax_pf_base);\n";
+    helper += "    const " + c_type(idx_ty) + " " + local_name(s->body[0]->name) + " = (" + c_type(idx_ty) + ")(coax_pf_c->lo_bits + (uint64_t)coax_pf_k);\n";
+    helper += "    " + c_type(view_ty) + " " + local_name(s->body[1]->name) + " = { coax_pf_c->out_view.data + coax_pf_elo, coax_pf_ehi - coax_pf_elo };\n";
+    helper += "    (void)" + local_name(s->body[0]->name) + "; (void)" + local_name(s->body[1]->name) + ";\n";
+    for (const std::string &wt : worker_temps) helper += "    " + wt + "\n";
+    helper += worker_inner_body;
+    helper += "  }\n}\n";
+    pf_helper_fns += helper;
+
+    // Emit invocation at the parallel_for statement site (strictly 1 ex() per statement).
+    std::string lo_c = ex(s->expr);
+    std::string hi_c = ex(s->expr2);
+    std::string out_c = ex(s->target);
+    const std::string ln_s = std::to_string(source_point(file->src, s->loc).loc.line);
+    line("{");
+    indent++;
+    line("const " + c_type(idx_ty) + " coax_pf_lo = " + lo_c + ";");
+    line("const " + c_type(idx_ty) + " coax_pf_hi = " + hi_c + ";");
+    line(c_type(view_ty) + " coax_pf_out = " + out_c + ";");
+    if (idx_ty->is_signed) {
+      line("if ((int64_t)coax_pf_hi < (int64_t)coax_pf_lo || ((uint64_t)(int64_t)coax_pf_hi - (uint64_t)(int64_t)coax_pf_lo) > (uint64_t)INT64_MAX) coax_trap(\"parallel_for range has hi < lo or exceeds s64::MAX\", " + ln_s + ");");
+      line("const int64_t coax_pf_n = (int64_t)((uint64_t)(int64_t)coax_pf_hi - (uint64_t)(int64_t)coax_pf_lo);");
+    } else {
+      line("if ((uint64_t)coax_pf_hi < (uint64_t)coax_pf_lo || ((uint64_t)coax_pf_hi - (uint64_t)coax_pf_lo) > (uint64_t)INT64_MAX) coax_trap(\"parallel_for range has hi < lo or exceeds s64::MAX\", " + ln_s + ");");
+      line("const int64_t coax_pf_n = (int64_t)((uint64_t)coax_pf_hi - (uint64_t)coax_pf_lo);");
+    }
+    line("if (coax_pf_n > 0) {");
+    indent++;
+    line(ctx_ty + " coax_pf_ctx;");
+    line("coax_pf_ctx.lo_bits = (uint64_t)coax_pf_lo;");
+    line("coax_pf_ctx.n_items = coax_pf_n;");
+    line("coax_pf_ctx.out_view = coax_pf_out;");
+    for (const auto &[cn, ct] : captures) {
+      (void)ct;
+      const std::string src_val = is_current_ref_param(cn) ? ("(*" + local_name(cn) + ")") : local_name(cn);
+      line("coax_pf_ctx.cap_" + to_std(cn) + " = " + src_val + ";");
+    }
+    line("coax_pf_run(" + fn_nm + ", &coax_pf_ctx, coax_pf_n, " + (s->has_stack_bound ? "1" : "0") + ", INT64_C(" + std::to_string(s->stack_bound) + "));");
+    indent--;
+    line("}");
+    indent--;
+    line("}");
+  }
+
   void stmt(const Stmt *s) {
     if (!mutant_stmts.empty() && s != mutant_inner) {
       auto sites = mutant_stmts.find(s);
@@ -4510,6 +4762,10 @@ struct Emitter {
         transaction_locals.resize(local_mark);
         indent--;
         line("}");
+        break;
+      }
+      case StmtKind::parallel_for: {
+        emit_parallel_for(s);
         break;
       }
       case StmtKind::block: block_body(s); break;
@@ -5397,6 +5653,7 @@ struct Emitter {
     out.clear();
     temps.clear();
     lowered.clear();
+    pf_helper_fns.clear();
     indent = 1;
     std::vector<std::string> cur_v((size_t)p->decreases.count), prev_v((size_t)p->decreases.count);
     for (int32_t di = 0; di < p->decreases.count; ++di) {
@@ -5419,6 +5676,7 @@ struct Emitter {
     out.clear();
     temps.clear();
     lowered.clear();
+    pf_helper_fns.clear();
     suppress_by_ref = prev_sup;
     current_ref_mask = prev_rmask;
     current = prev_cur;
@@ -5815,6 +6073,7 @@ struct Emitter {
     out.clear();
     temps.clear();
     lowered.clear();
+    pf_helper_fns.clear();
     ret_temp = false;
     bpf_fail_used = false;
     barrier_synced = false;
@@ -5840,7 +6099,7 @@ struct Emitter {
     }
     std::string body = out;mapping_active=false;
     const bool bpf_top = opts.bpf && (p->bpf_sec.count != 0 || p->export_c);
-    std::string s = dec_helper_fn + "\n" + (opts.debug_info ? debug_line(file,p->loc) : "") + prototype(p) + " {\n";
+    std::string s = pf_helper_fns + dec_helper_fn + "\n" + (opts.debug_info ? debug_line(file,p->loc) : "") + prototype(p) + " {\n";
     if (bpf_top) {
       s += "  int coax_bpf_fault_var = 0;\n  int *coax_bpf_fault = &coax_bpf_fault_var;\n";
     }
@@ -14972,6 +15231,7 @@ static std::string emit_c_split(const File *file, const EmitOptions &opts, uint6
   s += source_runtime(file, false, opts.freestanding, opts.no_float);
   if (em.strict_math) s += strict_math_runtime(opts.freestanding);
   if (em.transactions) s += transaction_runtime();
+  if (em.parallel_for_used) s += parallel_for_runtime(opts.freestanding);
   if (em.erasure) s += ZERO_RUNTIME;
   if (em.barrier) s += BARRIER_RUNTIME;
   if (em.inlined) s += INLINE_RUNTIME;
@@ -15577,7 +15837,8 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
 
   const std::string view_uses = uses + shows;
   std::string s = "/* Generated by coax0" + std::string(opts.bpf ? " (--bpf)" : (opts.lock_syscalls ? " (--lock-syscalls)" : "")) + " from " + file->src->path + ". Do not edit: change the .coax file. */\n";
-  if (opts.lock_syscalls && !opts.bpf && !opts.freestanding) {
+  if ((opts.lock_syscalls || em.parallel_for_used) && !opts.bpf && !opts.freestanding) {
+    s += "#if !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n";
     s += "#if !defined(_GNU_SOURCE)\n#define _GNU_SOURCE 1\n#endif\n";
     s += "#if !defined(_DARWIN_C_SOURCE)\n#define _DARWIN_C_SOURCE 1\n#endif\n";
   }
@@ -15589,6 +15850,7 @@ std::string emit_c(const File *file, const EmitOptions &opts) {
   }
   if (em.strict_math) s += strict_math_runtime(opts.freestanding);
   if (em.transactions) s += transaction_runtime();
+  if (em.parallel_for_used) s += parallel_for_runtime(opts.freestanding);
   if (em.erasure) s += ZERO_RUNTIME;
   if (em.barrier) s += BARRIER_RUNTIME;
   if (em.inlined) s += INLINE_RUNTIME;
@@ -15751,6 +16013,7 @@ std::string emit_native_checks_c_plan(const File *file, const EmitOptions &opts,
   s += source_runtime(file, true);
   if (em.strict_math) s += strict_math_runtime();
   if (em.transactions) s += transaction_runtime();
+  if (em.parallel_for_used) s += parallel_for_runtime(opts.freestanding);
   if (em.erasure) s += ZERO_RUNTIME;
   if (em.barrier) s += BARRIER_RUNTIME;
   if (em.inlined) s += INLINE_RUNTIME;
@@ -15996,6 +16259,7 @@ std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions
                "#define COAX_NM_TICK() do { if (++coax_nm_ticks > coax_nm_limit) coax_nm_over(); } while (0)\n";
   if (em.strict_math) prelude += strict_math_runtime();
   if (em.transactions) prelude += transaction_runtime();
+  if (em.parallel_for_used) prelude += parallel_for_runtime();
   if (em.erasure) prelude += ZERO_RUNTIME;
   if (em.barrier) prelude += BARRIER_RUNTIME;
   if (em.inlined) prelude += INLINE_RUNTIME;
@@ -16635,6 +16899,7 @@ StackCPlan emit_c_for_stack(const File *file, const EmitOptions &in_opts, const 
   }
   if (em.strict_math) { std::string sm = strict_math_runtime(opts.freestanding); s += sm; runtime_helpers += sm; }
   if (em.transactions) { std::string tx = transaction_runtime(); s += tx; runtime_helpers += tx; }
+  if (em.parallel_for_used) { std::string pf = parallel_for_runtime(opts.freestanding); s += pf; runtime_helpers += pf; }
   if (em.erasure) { s += ZERO_RUNTIME; runtime_helpers += ZERO_RUNTIME; }
   if (em.barrier) { s += BARRIER_RUNTIME; runtime_helpers += BARRIER_RUNTIME; }
   if (em.inlined) { s += INLINE_RUNTIME; runtime_helpers += INLINE_RUNTIME; }

@@ -680,6 +680,10 @@ struct PureMeasureScan {
       fail(call_loc, "enters #lease via '" + via + "'");
       return;
     }
+    if (s->kind == StmtKind::parallel_for) {
+      fail(call_loc, "enters parallel_for ('writes') via '" + via + "'");
+      return;
+    }
     if (s->kind == StmtKind::var && s->uninit) {
       fail(call_loc, "uses uninitialized '= ---' ('unsafe') via '" + via + "'");
       return;
@@ -777,13 +781,20 @@ struct LoopModScan {
       }
       case StmtKind::for_range:
       case StmtKind::for_each:
-      case StmtKind::lease_: {
+      case StmtKind::lease_:
+      case StmtKind::parallel_for: {
         std::vector<std::string> added;
         std::string n1 = to_std(s->name);
         if (!n1.empty() && inner_shadow.insert(n1).second) added.push_back(n1);
         if (s->name2.count > 0) {
           std::string n2 = to_std(s->name2);
           if (inner_shadow.insert(n2).second) added.push_back(n2);
+        }
+        for (const Stmt *vs : s->body) {
+          if (vs && vs->name.count > 0) {
+            std::string vn = to_std(vs->name);
+            if (inner_shadow.insert(vn).second) added.push_back(vn);
+          }
         }
         walk(s->then_, inner_shadow);
         for (const std::string &nm : added) inner_shadow.erase(nm);
@@ -2574,6 +2585,18 @@ struct ProcTrapAnalyzer {
         analyze_stmt(s->then_, dom, in_loop);
         pop_scope(dom);
         (void)eval_expr(s->expr2, dom, true, in_loop);
+        return;
+      }
+      case StmtKind::parallel_for: {
+        (void)eval_expr(s->expr, dom, true, in_loop);
+        (void)eval_expr(s->expr2, dom, true, in_loop);
+        (void)eval_expr(s->target, dom, true, in_loop);
+        record_retained(s->loc, "parallel_for range/slice trap", "parallel_for admission", in_loop);
+        scopes.emplace_back();
+        for (const Stmt *vs : s->body)
+          if (vs) declare_binding(vs->name, vs->type, &dom);
+        analyze_stmt(s->then_, dom, true);
+        pop_scope(dom);
         return;
       }
     }

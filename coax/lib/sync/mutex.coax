@@ -1,0 +1,632 @@
+// Leveled mutual exclusion and @linear guard/ticket state kernel (#31).
+//
+// Provides two complementary verified layers:
+// 1. Call-DAG lock-level ordering predicates (`NO_LOCK_HELD`, `lock_order_allows`,
+//    `lock_chain_valid`) enforcing strict partial order (`L_next > L_held`,
+//    refusing re-entrant `L_next == L_held` and inverted `L_next < L_held`).
+// 2. Move-only `@linear` critical-section ownership in both runtime-leveled form
+//    (`MutexState($T)` + `MutexTicket`, `mutex_init`, `mutex_acquire`,
+//    `mutex_try_acquire`, `mutex_peek`, `mutex_write`, `mutex_release`) and
+//    type-leveled form (`Mutex($T, $Level)` + `MutexGuard($T, $Level)`,
+//    `mutex_reset`, `lock`, `lock_after`, `try_lock`, `guard_peek`, `guard_write`,
+//    `unlock`), usable standalone or as the checked backing for C11
+//    `pthread_mutex_t` + `effects.cpp` E0956-E0957.
+#module "coax.sync.mutex";
+#export NO_LOCK_HELD, MUTEX_MAX_EPOCH, MutexErr,
+  MutexTicket, MutexState, Mutex, MutexGuard,
+  lock_order_allows, lock_chain_valid,
+  mutex_matches_ticket, mutex_init, mutex_acquire, mutex_try_acquire,
+  mutex_peek, mutex_write, mutex_release,
+  mutex_level, guard_level, guard_matches, mutex_reset,
+  lock, lock_after, try_lock, guard_peek, guard_write, unlock;
+#authority;
+
+NO_LOCK_HELD :: -1;
+MUTEX_MAX_EPOCH :: cast(u64) 18446744073709551615;
+
+MutexErr :: enum u8 {
+  LockOrderViolation;
+  AlreadyLocked;
+  EpochExhausted;
+}
+
+MutexTicket :: struct @linear {
+  level: int;
+  epoch: u64;
+
+  #invariant(self.level >= 0 && self.epoch > 0);
+}
+
+MutexState :: struct($T) {
+  value: $T;
+  level: int;
+  locked: bool;
+  epoch: u64 #counter;
+
+  #invariant(self.level >= 0);
+}
+
+Mutex :: struct($T: copyable, $Level) {
+  state: $T;
+  locked: bool;
+  epoch: u64 #counter;
+  level_tag: [$Level] u8;
+}
+
+MutexGuard :: struct($T: copyable, $Level) @linear {
+  epoch: u64;
+  level_tag: [$Level] u8;
+
+  #invariant(self.epoch > 0);
+}
+
+lock_order_allows :: (held_level: int, next_level: int) -> bool
+  #pure
+  #ensures(result == (held_level < 0 || next_level > held_level))
+{
+  return held_level < 0 || next_level > held_level;
+}
+
+lock_chain_valid :: (levels: [] const int) -> bool
+  #effects(reads, traps)
+{
+  held := NO_LOCK_HELD;
+  for lv: levels {
+    if lv <= held {
+      return false;
+    }
+    held = lv;
+  }
+  return true;
+}
+
+mutex_matches_ticket :: (m: [] const MutexState($T), ref ticket: MutexTicket) -> bool
+  #effects(reads, traps)
+  #requires(m.count == 1)
+  #ensures(result == (m[0].locked && m[0].level == ticket.level && m[0].epoch == ticket.epoch))
+{
+  return m[0].locked && m[0].level == ticket.level && m[0].epoch == ticket.epoch;
+}
+
+mutex_init :: (m: [] MutexState($T), initial: $T, level: int)
+  #effects(reads, writes, traps)
+  #requires(m.count == 1 && level >= 0)
+  #ensures(!m[0].locked && m[0].level == level && m[0].epoch == 0)
+{
+  m[0] = MutexState.{
+    value = initial,
+    level = level,
+    locked = false,
+    epoch = 0,
+  };
+}
+
+mutex_acquire :: (m: [] MutexState($T)) -> MutexTicket
+  #effects(reads, writes, traps)
+  #requires(m.count == 1 && !m[0].locked && m[0].epoch < MUTEX_MAX_EPOCH)
+  #ensures(m[0].locked && m[0].level == old(m[0].level) && m[0].epoch == add_sat(old(m[0].epoch), cast(u64) 1))
+  #ensures(result.level == m[0].level && result.epoch == m[0].epoch)
+{
+  next_epoch := add_sat(m[0].epoch, cast(u64) 1);
+  m[0].locked = true;
+  m[0].epoch = next_epoch;
+  return MutexTicket.{
+    level = m[0].level,
+    epoch = next_epoch,
+  };
+}
+
+mutex_try_acquire :: (m: [] MutexState($T), held_level: int) -> Result(MutexTicket, MutexErr)
+  #effects(reads, writes, traps)
+  #requires(m.count == 1)
+  #ensures(is_ok(result) == (lock_order_allows(held_level, old(m[0].level)) && !old(m[0].locked) && old(m[0].epoch) < MUTEX_MAX_EPOCH))
+  #ensures(!is_err(result) || (m[0].locked == old(m[0].locked) && m[0].level == old(m[0].level) && m[0].epoch == old(m[0].epoch)))
+  #ensures(!is_ok(result) || (m[0].locked && m[0].level == old(m[0].level) && m[0].epoch == add_sat(old(m[0].epoch), cast(u64) 1)))
+{
+  if !lock_order_allows(held_level, m[0].level) {
+    return Result(MutexTicket, MutexErr).{ err = MutexErr.LockOrderViolation };
+  }
+  if m[0].locked {
+    return Result(MutexTicket, MutexErr).{ err = MutexErr.AlreadyLocked };
+  }
+  if m[0].epoch == MUTEX_MAX_EPOCH {
+    return Result(MutexTicket, MutexErr).{ err = MutexErr.EpochExhausted };
+  }
+  return Result(MutexTicket, MutexErr).{ ok = mutex_acquire(m) };
+}
+
+mutex_peek :: (m: [] const MutexState($T), ref ticket: MutexTicket) -> $T
+  #effects(reads, traps)
+  #requires(m.count == 1 && mutex_matches_ticket(m, ticket))
+{
+  return m[0].value;
+}
+
+mutex_write :: (m: [] MutexState($T), ref ticket: MutexTicket, next_value: $T)
+  #effects(reads, writes, traps)
+  #requires(m.count == 1 && mutex_matches_ticket(m, ticket))
+  #ensures(m[0].locked && m[0].level == old(m[0].level) && m[0].epoch == old(m[0].epoch))
+{
+  m[0].value = next_value;
+}
+
+mutex_release :: (m: [] MutexState($T), consume ticket: MutexTicket)
+  #effects(reads, writes, traps)
+  #requires(m.count == 1 && mutex_matches_ticket(m, ticket))
+  #ensures(!m[0].locked && m[0].level == old(m[0].level) && m[0].epoch == old(m[0].epoch))
+{
+  m[0].locked = false;
+}
+
+mutex_level :: (m: [] const Mutex($T: copyable, $Level)) -> int
+  #pure
+  #requires(m.count == 1)
+  #ensures(result > 0)
+{
+  tag_probe: [$Level] u8;
+  return len(tag_probe);
+}
+
+guard_level :: (ref guard: MutexGuard($T: copyable, $Level)) -> int
+  #effects(reads)
+  #ensures(result > 0 && result == len(guard.level_tag))
+{
+  return len(guard.level_tag);
+}
+
+guard_matches :: (m: [] const Mutex($T: copyable, $Level), ref guard: MutexGuard($T: copyable, $Level)) -> bool
+  #effects(reads, traps)
+  #requires(m.count == 1)
+  #ensures(result == (m[0].locked && m[0].epoch == guard.epoch))
+{
+  return m[0].locked && m[0].epoch == guard.epoch;
+}
+
+mutex_reset :: (m: [] Mutex($T: copyable, $Level), initial: $T)
+  #effects(reads, writes, traps)
+  #requires(m.count == 1)
+  #ensures(!m[0].locked && m[0].epoch == 0)
+{
+  m[0] = Mutex.{
+    state = initial,
+    locked = false,
+    epoch = 0,
+  };
+}
+
+lock :: (m: [] Mutex($T: copyable, $Level)) -> MutexGuard($T, $Level)
+  #effects(reads, writes, traps)
+  #requires(m.count == 1 && !m[0].locked && m[0].epoch < MUTEX_MAX_EPOCH)
+  #ensures(m[0].locked && m[0].epoch == add_sat(old(m[0].epoch), cast(u64) 1) && result.epoch == m[0].epoch)
+{
+  next_epoch := add_sat(m[0].epoch, cast(u64) 1);
+  m[0].locked = true;
+  m[0].epoch = next_epoch;
+  guard: MutexGuard($T, $Level) = MutexGuard.{ epoch = next_epoch };
+  return guard;
+}
+
+lock_after :: (ref held: MutexGuard($U: copyable, $HeldLevel), m: [] Mutex($T: copyable, $NextLevel)) -> MutexGuard($T, $NextLevel)
+  #effects(reads, writes, traps)
+  #requires(m.count == 1 && lock_order_allows(guard_level(held), mutex_level(m)))
+  #requires(!m[0].locked && m[0].epoch < MUTEX_MAX_EPOCH)
+  #ensures(m[0].locked && m[0].epoch == add_sat(old(m[0].epoch), cast(u64) 1) && result.epoch == m[0].epoch)
+{
+  return lock(m);
+}
+
+try_lock :: (m: [] Mutex($T: copyable, $Level), held_level: int) -> Result(MutexGuard($T, $Level), MutexErr)
+  #effects(reads, writes, traps)
+  #requires(m.count == 1)
+  #ensures(is_ok(result) == (lock_order_allows(held_level, mutex_level(m)) && !old(m[0].locked) && old(m[0].epoch) < MUTEX_MAX_EPOCH))
+  #ensures(!is_err(result) || (m[0].locked == old(m[0].locked) && m[0].epoch == old(m[0].epoch)))
+  #ensures(!is_ok(result) || (m[0].locked && m[0].epoch == add_sat(old(m[0].epoch), cast(u64) 1)))
+{
+  if !lock_order_allows(held_level, mutex_level(m)) {
+    err_out: Result(MutexGuard($T, $Level), MutexErr) = Result(MutexGuard($T, $Level), MutexErr).{ err = MutexErr.LockOrderViolation };
+    return err_out;
+  }
+  if m[0].locked {
+    err_out: Result(MutexGuard($T, $Level), MutexErr) = Result(MutexGuard($T, $Level), MutexErr).{ err = MutexErr.AlreadyLocked };
+    return err_out;
+  }
+  if m[0].epoch == MUTEX_MAX_EPOCH {
+    err_out: Result(MutexGuard($T, $Level), MutexErr) = Result(MutexGuard($T, $Level), MutexErr).{ err = MutexErr.EpochExhausted };
+    return err_out;
+  }
+  ok_out: Result(MutexGuard($T, $Level), MutexErr) = Result(MutexGuard($T, $Level), MutexErr).{ ok = lock(m) };
+  return ok_out;
+}
+
+guard_peek :: (m: [] const Mutex($T: copyable, $Level), ref guard: MutexGuard($T: copyable, $Level)) -> $T
+  #effects(reads, traps)
+  #requires(m.count == 1 && guard_matches(m, guard))
+{
+  return m[0].state;
+}
+
+guard_write :: (m: [] Mutex($T: copyable, $Level), ref guard: MutexGuard($T: copyable, $Level), next_state: $T)
+  #effects(reads, writes, traps)
+  #requires(m.count == 1 && guard_matches(m, guard))
+  #ensures(m[0].locked && m[0].epoch == old(m[0].epoch))
+{
+  m[0].state = next_state;
+}
+
+unlock :: (m: [] Mutex($T: copyable, $Level), consume guard: MutexGuard($T, $Level))
+  #effects(reads, writes, traps)
+  #requires(m.count == 1 && guard_matches(m, guard))
+  #ensures(!m[0].locked && m[0].epoch == old(m[0].epoch))
+{
+  m[0].locked = false;
+}
+
+// ---- checks
+
+ACCOUNT_LOCK_LEVEL :: 10;
+AUDIT_LOCK_LEVEL   :: 20;
+
+AccountProbe :: struct {
+  balance_cents: s64;
+  seq: u32;
+}
+
+AuditProbe :: struct {
+  entries: int;
+  last_delta: s64;
+}
+
+settle_with_defer :: (
+  acct: [] Mutex(AccountProbe, ACCOUNT_LOCK_LEVEL),
+  audit: [] Mutex(AuditProbe, AUDIT_LOCK_LEVEL),
+  caller_held_level: int,
+  delta_cents: s64
+) -> Result(s64, MutexErr) #effects(reads, writes, traps) {
+  g_acct := try try_lock(acct, caller_held_level);
+  defer unlock(acct, g_acct);
+
+  g_audit := try try_lock(audit, guard_level(g_acct));
+  defer unlock(audit, g_audit);
+
+  cur_acct := guard_peek(acct, g_acct);
+  next_acct := AccountProbe.{
+    balance_cents = cur_acct.balance_cents + delta_cents,
+    seq = cur_acct.seq + 1,
+  };
+  guard_write(acct, g_acct, next_acct);
+
+  cur_audit := guard_peek(audit, g_audit);
+  guard_write(audit, g_audit, AuditProbe.{
+    entries = cur_audit.entries + 1,
+    last_delta = delta_cents,
+  });
+
+  return Result(s64, MutexErr).{ ok = guard_peek(acct, g_acct).balance_cents };
+}
+
+#test "lock_order_allows and lock_chain_valid reject self-deadlock, inversions, and negative levels" {
+  #assert lock_order_allows(NO_LOCK_HELD, 0) && lock_order_allows(NO_LOCK_HELD, 10);
+  #assert lock_order_allows(-1, -1) && lock_order_allows(-5, -10);
+
+  #assert !lock_order_allows(0, 0) && !lock_order_allows(0, -1);
+  #assert lock_order_allows(0, 1) && lock_order_allows(10, 20);
+  #assert !lock_order_allows(10, 10) && !lock_order_allows(20, 10);
+
+  empty_chain: [1] int;
+  #assert lock_chain_valid(empty_chain[0..<0]);
+
+  c_zero := [1] int.[0];
+  c_neg := [1] int.[-1];
+  c_asc := [4] int.[0, 10, 20, 35];
+  c_self := [2] int.[10, 10];
+  c_inv := [3] int.[10, 25, 20];
+  c_desc := [2] int.[20, 10];
+  #assert lock_chain_valid(c_zero[..]) && !lock_chain_valid(c_neg[..]);
+  #assert lock_chain_valid(c_asc[..]);
+  #assert !lock_chain_valid(c_self[..]) && !lock_chain_valid(c_inv[..]) && !lock_chain_valid(c_desc[..]);
+}
+
+#forall "lock_order_allows enforces strict partial order without 2-cycles on non-negative levels" h: 0..<10, n: 0..<8 {
+  held := h - 2;
+  next := n - 2;
+  #assert lock_order_allows(held, next) == (held < 0 || next > held);
+  if held >= 0 && next >= 0 {
+    #assert !(lock_order_allows(held, next) && lock_order_allows(next, held));
+  }
+}
+
+#test "MutexState and @linear MutexTicket enforce epochs, try_acquire errors, saturation, and struct payloads" {
+  m_int: [1] MutexState(s64);
+  #assert !m_int[0].locked && m_int[0].level == 0 && m_int[0].epoch == 0;
+
+  // Dirty state is cleanly reset by mutex_init
+  m_int[0] = MutexState(s64).{ value = 999, level = 3, locked = true, epoch = 77 };
+  mutex_init(m_int[..], 42, 10);
+  #assert !m_int[0].locked && m_int[0].level == 10 && m_int[0].epoch == 0 && m_int[0].value == 42;
+
+  // First acquire advances epoch 0 -> 1; borrow via ref for peek/write; release unlocks and preserves epoch
+  t1 := mutex_acquire(m_int[..]);
+  #assert m_int[0].locked && m_int[0].epoch == 1 && t1.level == 10 && t1.epoch == 1;
+  #assert mutex_matches_ticket(m_int[..], t1);
+  #assert mutex_peek(m_int[..], t1) == 42;
+  mutex_write(m_int[..], t1, -105);
+  #assert mutex_peek(m_int[..], t1) == -105;
+
+  // While locked: LockOrderViolation takes precedence when held_level >= level, AlreadyLocked when order allows
+  switch mutex_try_acquire(m_int[..], 10) {
+    case ok(bad) { unlock_never: [1] MutexState(s64); mutex_release(unlock_never[..], bad); #assert false; }
+    case err(e) { #assert e == MutexErr.LockOrderViolation; }
+  }
+  switch mutex_try_acquire(m_int[..], 20) {
+    case ok(bad) { unlock_never: [1] MutexState(s64); mutex_release(unlock_never[..], bad); #assert false; }
+    case err(e) { #assert e == MutexErr.LockOrderViolation; }
+  }
+  switch mutex_try_acquire(m_int[..], 9) {
+    case ok(bad) { unlock_never: [1] MutexState(s64); mutex_release(unlock_never[..], bad); #assert false; }
+    case err(e) { #assert e == MutexErr.AlreadyLocked; }
+  }
+
+  // Non-matching level or epoch never matches live m_int
+  wrong_level := MutexTicket.{ level = 11, epoch = 1 };
+  wrong_epoch := MutexTicket.{ level = 10, epoch = 2 };
+  #assert !mutex_matches_ticket(m_int[..], wrong_level);
+  #assert !mutex_matches_ticket(m_int[..], wrong_epoch);
+
+  mutex_release(m_int[..], t1);
+  #assert !m_int[0].locked && m_int[0].epoch == 1 && m_int[0].value == -105;
+
+  // Unlocked mutex never matches any ticket (even with matching level & epoch)
+  stale_t1 := MutexTicket.{ level = 10, epoch = 1 };
+  #assert !mutex_matches_ticket(m_int[..], stale_t1);
+
+  // Consume synthetic probe tickets against matching scratch states
+  scratch: [1] MutexState(s64);
+  scratch[0] = MutexState(s64).{ value = 0, level = 11, locked = true, epoch = 1 };
+  mutex_release(scratch[..], wrong_level);
+  scratch[0] = MutexState(s64).{ value = 0, level = 10, locked = true, epoch = 2 };
+  mutex_release(scratch[..], wrong_epoch);
+  scratch[0] = MutexState(s64).{ value = 0, level = 10, locked = true, epoch = 1 };
+  mutex_release(scratch[..], stale_t1);
+
+  // Unlocked LockOrderViolation does not mutate state or epoch
+  switch mutex_try_acquire(m_int[..], 10) {
+    case ok(bad) { mutex_release(m_int[..], bad); #assert false; }
+    case err(e) { #assert e == MutexErr.LockOrderViolation; }
+  }
+  #assert !m_int[0].locked && m_int[0].epoch == 1;
+
+  // Penultimate epoch (MUTEX_MAX_EPOCH - 1) succeeds once; MUTEX_MAX_EPOCH refuses with EpochExhausted
+  m_int[0].epoch = MUTEX_MAX_EPOCH - 1;
+  switch mutex_try_acquire(m_int[..], 9) {
+    case err(e) { #assert false; }
+    case ok(t_max) {
+      #assert t_max.epoch == MUTEX_MAX_EPOCH && m_int[0].locked && m_int[0].epoch == MUTEX_MAX_EPOCH;
+      mutex_release(m_int[..], t_max);
+    }
+  }
+  #assert !m_int[0].locked && m_int[0].epoch == MUTEX_MAX_EPOCH;
+  switch mutex_try_acquire(m_int[..], NO_LOCK_HELD) {
+    case ok(bad) { mutex_release(m_int[..], bad); #assert false; }
+    case err(e) { #assert e == MutexErr.EpochExhausted; }
+  }
+
+  // Composite struct specialization (AccountProbe): verify full contract including negative ticket checks
+  m_acct: [1] MutexState(AccountProbe);
+  m_acct[0] = MutexState(AccountProbe).{ value = AccountProbe.{ balance_cents = 1, seq = 9 }, level = 4, locked = true, epoch = 8 };
+  mutex_init(m_acct[..], AccountProbe.{ balance_cents = 500, seq = 1 }, 0);
+  #assert !m_acct[0].locked && m_acct[0].level == 0 && m_acct[0].epoch == 0;
+
+  probe_unlocked := MutexTicket.{ level = 0, epoch = 1 };
+  probe_bad_lv := MutexTicket.{ level = 1, epoch = 1 };
+  probe_bad_ep := MutexTicket.{ level = 0, epoch = 2 };
+  #assert !mutex_matches_ticket(m_acct[..], probe_unlocked);
+
+  switch mutex_try_acquire(m_acct[..], NO_LOCK_HELD) {
+    case err(e) { #assert false; }
+    case ok(ta) {
+      defer mutex_release(m_acct[..], ta);
+      #assert mutex_matches_ticket(m_acct[..], ta);
+      #assert !mutex_matches_ticket(m_acct[..], probe_bad_lv);
+      #assert !mutex_matches_ticket(m_acct[..], probe_bad_ep);
+      got := mutex_peek(m_acct[..], ta);
+      #assert got.balance_cents == 500 && got.seq == 1;
+      mutex_write(m_acct[..], ta, AccountProbe.{ balance_cents = 750, seq = 2 });
+      #assert mutex_peek(m_acct[..], ta).balance_cents == 750 && mutex_peek(m_acct[..], ta).seq == 2;
+    }
+  }
+  #assert !mutex_matches_ticket(m_acct[..], probe_unlocked);
+  #assert !m_acct[0].locked && m_acct[0].epoch == 1 && m_acct[0].value.balance_cents == 750;
+
+  acct_scratch: [1] MutexState(AccountProbe);
+  acct_scratch[0] = MutexState(AccountProbe).{ value = AccountProbe.{}, level = 0, locked = true, epoch = 1 };
+  mutex_release(acct_scratch[..], probe_unlocked);
+  acct_scratch[0] = MutexState(AccountProbe).{ value = AccountProbe.{}, level = 1, locked = true, epoch = 1 };
+  mutex_release(acct_scratch[..], probe_bad_lv);
+  acct_scratch[0] = MutexState(AccountProbe).{ value = AccountProbe.{}, level = 0, locked = true, epoch = 2 };
+  mutex_release(acct_scratch[..], probe_bad_ep);
+}
+
+#test "type-leveled Mutex($T, $Level) and @linear MutexGuard($T, $Level) enforce lock_after, try_lock, and defer unwind" {
+  acct: [1] Mutex(AccountProbe, ACCOUNT_LOCK_LEVEL);
+  audit: [1] Mutex(AuditProbe, AUDIT_LOCK_LEVEL);
+  scalar_m: [1] Mutex(s64, 5);
+
+  #assert mutex_level(acct[..]) == 10 && mutex_level(audit[..]) == 20 && mutex_level(scalar_m[..]) == 5;
+
+  // Dirty reset check across all 3 generic Mutex instances
+  scalar_m[0].state = 88;
+  scalar_m[0].locked = true;
+  scalar_m[0].epoch = 9;
+  mutex_reset(scalar_m[..], 12);
+  #assert !scalar_m[0].locked && scalar_m[0].epoch == 0 && scalar_m[0].state == 12;
+
+  acct[0].locked = true;
+  acct[0].epoch = 5;
+  mutex_reset(acct[..], AccountProbe.{ balance_cents = 1000, seq = 0 });
+  #assert !acct[0].locked && acct[0].epoch == 0 && acct[0].state.balance_cents == 1000;
+
+  audit[0].locked = true;
+  audit[0].epoch = 6;
+  mutex_reset(audit[..], AuditProbe.{ entries = 0, last_delta = 0 });
+  #assert !audit[0].locked && audit[0].epoch == 0 && audit[0].state.entries == 0;
+
+  // Hierarchical lock -> lock_after (5 -> 10 -> 20) and LIFO unlock
+  {
+    g5 := lock(scalar_m[..]);
+    defer unlock(scalar_m[..], g5);
+    #assert guard_level(g5) == 5 && guard_matches(scalar_m[..], g5) && guard_peek(scalar_m[..], g5) == 12;
+    guard_write(scalar_m[..], g5, 33);
+    #assert guard_peek(scalar_m[..], g5) == 33;
+
+    g10 := lock_after(g5, acct[..]);
+    defer unlock(acct[..], g10);
+    #assert guard_level(g10) == 10 && guard_matches(acct[..], g10);
+
+    g20 := lock_after(g10, audit[..]);
+    defer unlock(audit[..], g20);
+    #assert guard_level(g20) == 20 && guard_matches(audit[..], g20);
+
+    guard_write(acct[..], g10, AccountProbe.{ balance_cents = 1250, seq = 1 });
+    guard_write(audit[..], g20, AuditProbe.{ entries = 1, last_delta = 250 });
+  }
+  #assert !scalar_m[0].locked && !acct[0].locked && !audit[0].locked;
+  #assert scalar_m[0].epoch == 1 && acct[0].epoch == 1 && audit[0].epoch == 1;
+
+  // Fallible settle_with_defer succeeds when both are unlocked and order allows
+  switch settle_with_defer(acct[..], audit[..], NO_LOCK_HELD, -200) {
+    case err(e) { #assert false; }
+    case ok(bal) { #assert bal == 1050; }
+  }
+  #assert !acct[0].locked && !audit[0].locked && acct[0].epoch == 2 && audit[0].epoch == 2;
+  #assert acct[0].state.seq == 2 && audit[0].state.entries == 2 && audit[0].state.last_delta == -200;
+
+  // Calling settle_with_defer while caller already holds level 10 refuses immediately
+  switch settle_with_defer(acct[..], audit[..], ACCOUNT_LOCK_LEVEL, 10) {
+    case ok(bal) { #assert false; }
+    case err(e) { #assert e == MutexErr.LockOrderViolation; }
+  }
+
+  // Hold audit lock first so settle_with_defer acquires acct (epoch 3) then fails on audit -> defer unlocks acct!
+  held_audit := lock(audit[..]);
+  #assert audit[0].locked && audit[0].epoch == 3;
+  switch settle_with_defer(acct[..], audit[..], NO_LOCK_HELD, 50) {
+    case ok(bal) { #assert false; }
+    case err(e) { #assert e == MutexErr.AlreadyLocked; }
+  }
+  // acct was acquired and cleanly unlocked by defer on try unwind; balance and seq unchanged!
+  #assert !acct[0].locked && acct[0].epoch == 3 && acct[0].state.balance_cents == 1050 && acct[0].state.seq == 2;
+  unlock(audit[..], held_audit);
+  #assert !audit[0].locked;
+
+  // Verify negative guard_matches cases across AccountProbe and AuditProbe specializations too
+  forged_acct := MutexGuard(AccountProbe, ACCOUNT_LOCK_LEVEL).{ epoch = 3 };
+  #assert !guard_matches(acct[..], forged_acct);
+  acct[0].locked = true;
+  acct[0].epoch = 4;
+  #assert !guard_matches(acct[..], forged_acct);
+  acct[0].epoch = 3;
+  unlock(acct[..], forged_acct);
+
+  forged_audit := MutexGuard(AuditProbe, AUDIT_LOCK_LEVEL).{ epoch = 3 };
+  #assert !guard_matches(audit[..], forged_audit);
+  audit[0].locked = true;
+  audit[0].epoch = 4;
+  #assert !guard_matches(audit[..], forged_audit);
+  audit[0].epoch = 3;
+  unlock(audit[..], forged_audit);
+
+  // Test try_lock LockOrderViolation, non-matching guard_matches, and EpochExhausted on scalar_m (level 5)
+  switch try_lock(scalar_m[..], 5) {
+    case ok(g) { unlock(scalar_m[..], g); #assert false; }
+    case err(e) { #assert e == MutexErr.LockOrderViolation; }
+  }
+  switch try_lock(scalar_m[..], 6) {
+    case ok(g) { unlock(scalar_m[..], g); #assert false; }
+    case err(e) { #assert e == MutexErr.LockOrderViolation; }
+  }
+  forged_guard := MutexGuard(s64, 5).{ epoch = 1 };
+  #assert !guard_matches(scalar_m[..], forged_guard);
+  scalar_m[0].locked = true;
+  scalar_m[0].epoch = 2;
+  #assert !guard_matches(scalar_m[..], forged_guard);
+  scalar_m[0].epoch = 1;
+  unlock(scalar_m[..], forged_guard);
+
+  scalar_m[0].epoch = MUTEX_MAX_EPOCH - 1;
+  switch try_lock(scalar_m[..], 4) {
+    case err(e) { #assert false; }
+    case ok(g_max) {
+      #assert g_max.epoch == MUTEX_MAX_EPOCH;
+      unlock(scalar_m[..], g_max);
+    }
+  }
+  switch try_lock(scalar_m[..], NO_LOCK_HELD) {
+    case ok(g) { unlock(scalar_m[..], g); #assert false; }
+    case err(e) { #assert e == MutexErr.EpochExhausted; }
+  }
+}
+
+#forall "two-mutex ordered state-machine streams preserve epochs, exclusivity, and deadlock-free invariants" seed: 0..<16 {
+  low_m: [1] MutexState(s64);
+  high_m: [1] MutexState(s64);
+  mutex_init(low_m[..], 10, 5);
+  mutex_init(high_m[..], 20, 15);
+
+  rng := cast(u64) (seed * 7919 + 17);
+  expected_low_epoch: u64 = 0;
+  expected_high_epoch: u64 = 0;
+
+  for step: 0..<16 {
+    rng = (rng * 1103515245 + 12345) & 2147483647;
+    mode := cast(int) ((rng >> 12) % 3);
+
+    if mode == 0 {
+      // Acquire low (5) then high (15): must succeed
+      switch mutex_try_acquire(low_m[..], NO_LOCK_HELD) {
+        case err(e) { #assert false; }
+        case ok(tl) {
+          defer mutex_release(low_m[..], tl);
+          expected_low_epoch += 1;
+          #assert tl.epoch == expected_low_epoch;
+          switch mutex_try_acquire(high_m[..], tl.level) {
+            case err(e) { #assert false; }
+            case ok(th) {
+              defer mutex_release(high_m[..], th);
+              expected_high_epoch += 1;
+              #assert th.epoch == expected_high_epoch;
+              sum := mutex_peek(low_m[..], tl) + mutex_peek(high_m[..], th);
+              mutex_write(low_m[..], tl, sum);
+              mutex_write(high_m[..], th, sum - 3);
+            }
+          }
+        }
+      }
+    } else if mode == 1 {
+      // Acquire high (15), then attempt inverted low (5) and re-entrant high (15): both MUST fail with LockOrderViolation
+      switch mutex_try_acquire(high_m[..], NO_LOCK_HELD) {
+        case err(e) { #assert false; }
+        case ok(th) {
+          defer mutex_release(high_m[..], th);
+          expected_high_epoch += 1;
+          switch mutex_try_acquire(low_m[..], th.level) {
+            case ok(bad) { mutex_release(low_m[..], bad); #assert false; }
+            case err(e) { #assert e == MutexErr.LockOrderViolation; }
+          }
+          switch mutex_try_acquire(high_m[..], th.level) {
+            case ok(bad) { mutex_release(high_m[..], bad); #assert false; }
+            case err(e) { #assert e == MutexErr.LockOrderViolation; }
+          }
+        }
+      }
+    } else {
+      // Direct single-lock update on low_m
+      tl := mutex_acquire(low_m[..]);
+      expected_low_epoch += 1;
+      mutex_write(low_m[..], tl, mutex_peek(low_m[..], tl) + 1);
+      mutex_release(low_m[..], tl);
+    }
+
+    #assert !low_m[0].locked && !high_m[0].locked;
+    #assert low_m[0].epoch == expected_low_epoch && high_m[0].epoch == expected_high_epoch;
+  }
+}

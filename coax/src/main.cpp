@@ -1251,6 +1251,7 @@ struct LoweringReport {
       case StmtKind::switch_: unsupported = "switch requires a sum-capable lowering profile"; break;
       case StmtKind::transaction_: unsupported = "#transaction requires an undo-aware lowering profile"; break;
       case StmtKind::lease_: unsupported = "#lease requires a region-aware lowering profile"; break;
+      case StmtKind::parallel_for: unsupported = "parallel_for requires a worker-pool lowering profile"; break;
     }
   }
 };
@@ -1798,6 +1799,9 @@ namespace coax {
 
 uint64_t g_shrink_steps = 256;
 bool g_no_shrink = false;
+std::vector<int> g_worker_schedule;
+int g_eval_worker_count = 1;
+bool g_eval_reverse_workers = false;
 static std::string g_prove_only;
 static bool g_prove_verbose = false;
 static bool g_prove_json = false;
@@ -2696,6 +2700,8 @@ static int build(const char *path, const std::string &exe, const EmitOptions &op
   // Apple clang at -O1 and above fuses sin(x) and cos(x) of one argument into
   // __sincos_stret, which rounds some results differently from sin and cos,
   // so a release build printed other digits than a debug one (#12912).
+  const bool need_pthread = !opts.freestanding && !opts.bpf && c.find("COAX_USES_PARALLEL_FOR") != std::string::npos;
+  if (need_pthread) args.push_back("-pthread");
   args.insert(args.end(),{"-fno-builtin-sin","-fno-builtin-cos"});
   std::string object=opts.library?exe:exe+".o";
   args.insert(args.end(),{"-c","-o",object,c_path});
@@ -2703,6 +2709,7 @@ static int build(const char *path, const std::string &exe, const EmitOptions &op
   {TimedPhase phase{"native_compile"};rc=run_process(args,&g_semantic.native_invoked);}
   if(rc==0 && !opts.library) {
     std::vector<std::string> link={cc&&*cc?cc:"cc",object,"-o",exe,"-lm"};
+    if(need_pthread) link.push_back("-pthread");
     if(opts.debug_info) link.push_back("-g");
     TimedPhase phase{"link"};rc=run_process(link);
   }
@@ -2987,6 +2994,9 @@ static int main_impl(int argc, char **argv) {
   g_prove_json = false;
   g_shrink_steps = 256;
   g_no_shrink = false;
+  g_worker_schedule.clear();
+  g_eval_worker_count = 1;
+  g_eval_reverse_workers = false;
   g_emitted_opt_notes.clear();
   if (argc < 2) return usage();
   std::string cmd = argv[1];
@@ -3235,6 +3245,46 @@ static int main_impl(int argc, char **argv) {
         fprintf(stderr, "coax: --shrink-steps requires a uint64 integer from 0 to 1000000\n");
         return 1;
       }
+    }
+    else if (a == "--workers" && i + 1 < argc && (cmd == "test" || cmd == "run")) {
+      const char *value = argv[++i];
+      if (!*value) {
+        fprintf(stderr, "coax: --workers requires a comma-separated list of positive worker counts (e.g. 1,2,4,8)\n");
+        return 1;
+      }
+      g_worker_schedule.clear();
+      const char *p = value;
+      while (*p) {
+        if (*p < '0' || *p > '9') {
+          fprintf(stderr, "coax: --workers requires positive integers separated by commas (e.g. 1,2,4,8)\n");
+          return 1;
+        }
+        unsigned long w = 0;
+        while (*p >= '0' && *p <= '9') {
+          w = w * 10 + (unsigned long)(*p - '0');
+          if (w > 64) {
+            fprintf(stderr, "coax: --workers count must be between 1 and 64\n");
+            return 1;
+          }
+          ++p;
+        }
+        if (w < 1) {
+          fprintf(stderr, "coax: --workers count must be between 1 and 64\n");
+          return 1;
+        }
+        g_worker_schedule.push_back((int)w);
+        if (*p == ',') {
+          ++p;
+          if (!*p) {
+            fprintf(stderr, "coax: --workers has trailing comma\n");
+            return 1;
+          }
+        } else if (*p) {
+          fprintf(stderr, "coax: --workers requires positive integers separated by commas (e.g. 1,2,4,8)\n");
+          return 1;
+        }
+      }
+      g_eval_worker_count = g_worker_schedule.front();
     }
     else if (a == "--freestanding" && (cmd == "c" || cmd == "check")) opts.freestanding = true;
     else if (a == "--no-float" && (cmd == "c" || cmd == "check")) opts.no_float = true;

@@ -484,6 +484,27 @@ struct GoalCollector {
       case StmtKind::transaction_:
         walk_stmt(s->then_, in_defer, proc_name, vars, facts, effects);
         return;
+      case StmtKind::parallel_for: {
+        walk_expr(s->expr, false, in_defer, proc_name, vars, facts, effects);
+        walk_expr(s->expr2, false, in_defer, proc_name, vars, facts, effects);
+        walk_expr(s->target, false, in_defer, proc_name, vars, facts, effects);
+        auto bv = vars;
+        for (const Stmt *vs : s->body)
+          if (vs) bv.push_back({to_std(vs->name), vs->type ? vs->type : &T_INVALID, "immutable", "none", false, 0});
+        std::vector<std::string> pf_eff{"computes", "reads", "writes", "traps"};
+        if (s->effect_present) {
+          pf_eff.clear();
+          pf_eff.push_back("computes");
+          if (!s->pure_decl) {
+            for (const EffectName &en : s->effect_names) {
+              std::string nm = to_std(en.name);
+              if (nm != "computes") pf_eff.push_back(nm);
+            }
+          }
+        }
+        walk_stmt(s->then_, in_defer, proc_name, bv, facts, pf_eff);
+        return;
+      }
       default:
         return;
     }

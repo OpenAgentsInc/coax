@@ -818,8 +818,13 @@ The first CPU scalar slice ships in `lib/compiler/strict-math.coax` (#12917):
 fixed sin/cos/exp/log, shared by evaluation and generated C, with full-range
 trigonometric reduction, subnormal exp/log and one final f32 rounding.
 `tests/strict_math.py` qualifies sampled accuracy independently and compares
-host/mode bits. This does not complete R15: tan/pow, GPU/SIMD profiles, the
-memory model, scheduler and integrators below remain separate work.
+host/mode bits. Disjoint-slice deterministic `parallel_for` (`E0955`),
+`split_at_mut` (`lib/sync/parallel.coax`), C11 `-pthread` worker stack sizing
+via `#stack_bound`, `coax test --workers 1,2,4,8` + reverse schedule replay,
+and call-DAG lock-level deadlock freedom (`Mutex(T, $Level)` /
+`MutexGuard(T, $Level)`, `E0956`–`E0957`, `lib/sync/mutex.coax`) ship in #31
+(`tests/concurrency.py`). Remaining R15 slices: tan/pow, GPU/SIMD profiles,
+and the numerical integrators below.
 
 Specify atomic ordering and the memory model before exposing concurrent APIs.
 Build the job scheduler, disjoint partitions, `for_parallel`, worker-local

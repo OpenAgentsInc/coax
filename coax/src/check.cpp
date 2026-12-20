@@ -87,6 +87,8 @@ static_assert(COAX_CK_Tag_expr_or_else == COAX_PS_Tag_expr_or_else, "checker/par
 static_assert(COAX_CK_Tag_stmt_switch == COAX_PS_Tag_stmt_switch, "checker/parser ABI: stmt_switch");
 static_assert((uint8_t)StmtKind::lease_ == COAX_CK_Tag_stmt_lease-40, "checker statement ABI: lease");
 static_assert(COAX_CK_Tag_stmt_lease == COAX_PS_Tag_stmt_lease, "checker/parser ABI: stmt_lease");
+static_assert((uint8_t)StmtKind::parallel_for == COAX_CK_Tag_stmt_parallel_for-40, "checker statement ABI: parallel_for");
+static_assert(COAX_CK_Tag_stmt_parallel_for == COAX_PS_Tag_stmt_parallel_for, "checker/parser ABI: stmt_parallel_for");
 static_assert(COAX_CK_Tag_union_ == COAX_PS_Tag_decl_union, "checker/parser ABI: union_");
 static_assert(COAX_CK_Tag_variant == COAX_PS_Tag_decl_variant, "checker/parser ABI: variant");
 static_assert(COAX_CK_Tag_switch_case == COAX_PS_Tag_switch_case, "checker/parser ABI: switch_case");
@@ -107,7 +109,7 @@ static bool checked_expr_tag(uint32_t kind) { switch(kind) {
   default:return false;
 }}
 static bool checked_stmt_tag(uint32_t kind) { switch(kind) {
-  case COAX_CK_Tag_stmt_block:case COAX_CK_Tag_stmt_expr:case COAX_CK_Tag_stmt_var:case COAX_CK_Tag_stmt_assign:case COAX_CK_Tag_stmt_return:case COAX_CK_Tag_stmt_if:case COAX_CK_Tag_stmt_while:case COAX_CK_Tag_stmt_range:case COAX_CK_Tag_stmt_each:case COAX_CK_Tag_stmt_break:case COAX_CK_Tag_stmt_continue:case COAX_CK_Tag_stmt_defer:case COAX_CK_Tag_stmt_assert:case COAX_CK_Tag_stmt_switch:case COAX_CK_Tag_stmt_transaction:case COAX_CK_Tag_stmt_lease:return true;
+  case COAX_CK_Tag_stmt_block:case COAX_CK_Tag_stmt_expr:case COAX_CK_Tag_stmt_var:case COAX_CK_Tag_stmt_assign:case COAX_CK_Tag_stmt_return:case COAX_CK_Tag_stmt_if:case COAX_CK_Tag_stmt_while:case COAX_CK_Tag_stmt_range:case COAX_CK_Tag_stmt_each:case COAX_CK_Tag_stmt_break:case COAX_CK_Tag_stmt_continue:case COAX_CK_Tag_stmt_defer:case COAX_CK_Tag_stmt_assert:case COAX_CK_Tag_stmt_switch:case COAX_CK_Tag_stmt_transaction:case COAX_CK_Tag_stmt_lease:case COAX_CK_Tag_stmt_parallel_for:return true;
   default:return false;
 }}
 static std::string checked_text(coax_string s) {return std::string(s.data?s.data:"",(size_t)s.count);}
@@ -406,6 +408,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
     else if(checked_stmt_tag(v.kind)){auto *p=checked_ref<Stmt>(objects,id);p->kind=(StmtKind)(v.kind-40);p->own_effects=v.own_effects;p->loc=loc;p->name=name;p->name2=fast_str(v.name2);p->name2_loc=checked_loc(v.loc2);p->decreases_loc=checked_loc(v.decreases_loc);p->type=ty;p->expr=checked_ref<Expr>(objects,v.a);p->expr2=checked_ref<Expr>(objects,v.b);p->target=nullptr;p->type_expr=nullptr;p->then_=nullptr;p->else_=nullptr;p->uninit=v.kind==COAX_CK_Tag_stmt_lease?false:v.flag;p->lease_write=v.kind==COAX_CK_Tag_stmt_lease?v.flag:false;
       if(v.kind==COAX_CK_Tag_stmt_var)p->type_expr=checked_ref<TypeExpr>(objects,v.d);
       else if(v.kind==COAX_CK_Tag_stmt_assign){p->target=checked_ref<Expr>(objects,v.c);p->op=(Tok)v.op;}
+      else if(v.kind==COAX_CK_Tag_stmt_parallel_for){p->then_=checked_ref<Stmt>(objects,v.c);p->target=checked_ref<Expr>(objects,v.d);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);}
       else {p->then_=checked_ref<Stmt>(objects,v.c);p->else_=checked_ref<Stmt>(objects,v.d);}}
     else switch(v.kind){
       case COAX_CK_Tag_proc:{auto *p=checked_ref<ProcDecl>(objects,id);p->loc=loc;p->name=name;p->ret_expr=checked_ref<TypeExpr>(objects,v.a);p->body=checked_ref<Stmt>(objects,v.b);p->ret=ty;p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=fast_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->generic=v.generic;p->scope=v.collides?(int32_t)v.scope:0;p->key=fast_str(v.key);p->origin=checked_ref<ProcDecl>(objects,v.origin);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);p->refusal_only=v.refusal_only;p->ref_of=checked_ref<RefOfSpec>(objects,v.ref_of);p->no_traps=v.no_traps;p->no_traps_loc=checked_loc(v.no_traps_loc);p->total=v.total_decl;p->total_loc=checked_loc(v.total_loc);p->prove=v.prove_decl;p->prove_loc=checked_loc(v.prove_loc);p->decreases_loc=checked_loc(v.decreases_loc);break;}
@@ -463,6 +466,8 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
       case COAX_CK_Tag_expr_call:case COAX_CK_Tag_expr_array:return pointers(v.head,&checked_ref<Expr>(objects,id)->args);
       case COAX_CK_Tag_expr_struct:return values(v.head,&checked_ref<Expr>(objects,id)->fields);
       case COAX_CK_Tag_stmt_block:return pointers(v.head,&checked_ref<Stmt>(objects,id)->body);
+      case COAX_CK_Tag_stmt_parallel_for:{auto *s=checked_ref<Stmt>(objects,id);const size_t vars=pointers(v.head,&s->body);
+        uint8_t *first=at;if(at)at+=vars;const size_t enames=values(v.effect_head,&s->effect_names);at=first;return vars+enames;}
       case COAX_CK_Tag_stmt_while:{auto *s=checked_ref<Stmt>(objects,id);const size_t decs=pointers(v.decreases_head,&s->decreases);
         uint8_t *first=at;if(at)at+=decs;const size_t invs=values(v.contract_head,&s->invariants);at=first;return decs+invs;}
       case COAX_CK_Tag_stmt_range:case COAX_CK_Tag_stmt_each:
