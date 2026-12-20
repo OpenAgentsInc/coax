@@ -612,11 +612,12 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
       }else if(v.kind==COAX_CK_Tag_check){
         const auto *cd=checked_ref<CheckDecl>(objects,id);
         if(cd->has_seed)fl|=16777216ull;
-        an.seed_val=cd->seed;an.width=(uint32_t)cd->traversal;
+        an.b=(int64_t)cd->cases;an.value=cd->steps;an.seed_val=cd->seed;an.width=(uint32_t)cd->traversal;an.rel_tol_bits=cd->traversal;
       }
       an.flags=fl;
     }
   });
+  if(input->ag_nodes.size()>1)input->ag_nodes[1].chain=state.instances;
   std::vector<int64_t> ag_vis((size_t)state.type_count,0),ag_todo((size_t)state.type_count+8,0);
   const int64_t ag_em=AG_mark_emitted_composites({input->ag_types.data(),state.type_count},
       {input->ag_nodes.data(),state.used+1},{ag_vis.data(),(int64_t)ag_vis.size()},{ag_todo.data(),(int64_t)ag_todo.size()});

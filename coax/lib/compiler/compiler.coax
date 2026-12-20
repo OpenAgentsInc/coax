@@ -29,6 +29,8 @@
 #load "ref-of.coax";
 #load "stack-bound.coax";
 #load "cache-cutoff.coax";
+#load "cache/canon-hash.coax";
+#load "cache/records.coax";
 #load "eval.coax";
 #load "verify.coax";
 #load "emit-c.coax";

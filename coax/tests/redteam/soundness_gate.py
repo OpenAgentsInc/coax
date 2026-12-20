@@ -174,6 +174,8 @@ class SoundnessGateTests(unittest.TestCase):
             "coax/lib/compiler/stack-bound.coax",
             "coax/lib/compiler/effects.coax",
             "coax/lib/compiler/cache-cutoff.coax",
+            "coax/lib/compiler/cache/canon-hash.coax",
+            "coax/lib/compiler/cache/records.coax",
             "coax/lib/compiler/eval.coax",
             "coax/lib/compiler/verify.coax",
             "coax/lib/compiler/emit-c.coax",

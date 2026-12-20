@@ -1,0 +1,2378 @@
+// #authority cache record framing, escaping, key derivation, and early-cutoff
+// manifest verification for coax.unit-decls.v1, coax.unit-reads.v1,
+// coax.check-verdict.v1, and coax.prove-verdict.v1 (R25, #34).
+#load "../ast-graph.coax";
+#load "../cache-cutoff.coax";
+#load "../../crypto/sha256-kernel.coax";
+#load "canon-hash.coax";
+#authority;
+
+CCR_cache_disabled :: (
+  no_cache_flag: bool,
+  check_cache_env: string,
+  mut_full_env: string,
+  ctir_lockstep_env: string
+) -> bool #export_c #effects(reads) {
+  if no_cache_flag { return true; }
+  if check_cache_env == "0" || check_cache_env == "off" || check_cache_env == "false" { return true; }
+  if mut_full_env.count > 0 && mut_full_env != "0" { return true; }
+  if ctir_lockstep_env.count > 0 && ctir_lockstep_env != "0" { return true; }
+  return false;
+}
+
+CCR_is_near :: (used: u64, limit: u64, near_pct: u32) -> bool #export_c #effects(traps) {
+  if limit == 0 || near_pct == 0 { return false; }
+  if near_pct >= 100 { return used >= limit; }
+  p := cast(u64)near_pct;
+  return used > (limit / 100) * p + ((limit % 100) * p) / 100;
+}
+
+CCR_hex_digit :: (nibble: u8) -> u8 #effects(traps) {
+  return ifx nibble < 10 then cast(u8)48 + nibble else cast(u8)87 + nibble;
+}
+
+CCR_hex_val :: (c: u8) -> int #effects(traps) {
+  if c >= 48 && c <= 57 { return cast(int)(c - 48); }
+  if c >= 97 && c <= 102 { return cast(int)(c - 87); }
+  return -1;
+}
+
+CCR_escape_field :: (w: []CCH_Writer, s: string) #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 92 || c < 32 || c == 127 {
+      CCH_w_byte(w, 92);  // '\\'
+      CCH_w_byte(w, 120); // 'x'
+      CCH_w_byte(w, CCR_hex_digit(c >> 4));
+      CCH_w_byte(w, CCR_hex_digit(c & 15));
+    } else {
+      CCH_w_byte(w, c);
+    }
+  }
+}
+
+CCR_unescape_field :: (s: string, out: []u8) -> int #effects(reads, writes, traps) {
+  at := 0;
+  skip := 0;
+  for i: 0..<s.count {
+    if skip > 0 { skip -= 1; continue; }
+    if at >= out.count { return -1; }
+    c := s[i];
+    if c == 92 {
+      if i + 3 >= s.count || s[i + 1] != 120 { return -1; }
+      hi := CCR_hex_val(s[i + 2]);
+      lo := CCR_hex_val(s[i + 3]);
+      if hi < 0 || lo < 0 { return -1; }
+      out[at] = cast,trunc(u8)(hi * 16 + lo);
+      at += 1;
+      skip = 3;
+    } else {
+      out[at] = c;
+      at += 1;
+    }
+  }
+  return at;
+}
+
+CCR_parse_u64 :: (s: string, out: []u64) -> bool #effects(reads, writes, traps) {
+  if s.count == 0 || out.count < 1 { return false; }
+  v: u64 = 0;
+  max_u64: u64 = 0xFFFFFFFFFFFFFFFF;
+  for i: 0..<s.count {
+    c := s[i];
+    if c < 48 || c > 57 { return false; }
+    d := cast(u64)(c - 48);
+    if v > (max_u64 - d) / 10 { return false; }
+    v = v * 10 + d;
+  }
+  out[0] = v;
+  return true;
+}
+
+CCR_base_dir :: (canonical: string) -> string #effects(reads, traps) {
+  for step: 0..<canonical.count {
+    i := canonical.count - 1 - step;
+    if canonical[i] == 47 {
+      return ifx i == 0 then "/" else canonical[0..<i];
+    }
+  }
+  return "";
+}
+
+CCR_split_slash :: (p: string, starts: []int, lens: []int) -> int #effects(reads, writes, traps) {
+  cnt := 0;
+  seg_start := -1;
+  for i: 0..<p.count {
+    if p[i] == 47 {
+      if seg_start >= 0 {
+        if cnt >= starts.count { return -1; }
+        starts[cnt] = seg_start;
+        lens[cnt] = i - seg_start;
+        cnt += 1;
+        seg_start = -1;
+      }
+    } else if seg_start < 0 {
+      seg_start = i;
+    }
+  }
+  if seg_start >= 0 {
+    if cnt >= starts.count { return -1; }
+    starts[cnt] = seg_start;
+    lens[cnt] = p.count - seg_start;
+    cnt += 1;
+  }
+  return cnt;
+}
+
+CCR_rel_path :: (canonical: string, base_dir: string, w: []CCH_Writer) -> bool #effects(reads, writes, traps) {
+  if canonical.count == 0 || base_dir.count == 0 || canonical[0] != 47 || base_dir[0] != 47 {
+    CCH_w_str(w, canonical);
+    return !w[0].overflow;
+  }
+  cs: [128]int; cl: [128]int;
+  bs: [128]int; bl: [128]int;
+  cn := CCR_split_slash(canonical, cs[..], cl[..]);
+  bn := CCR_split_slash(base_dir, bs[..], bl[..]);
+  if cn < 0 || bn < 0 { return false; }
+  lim := ifx cn < bn then cn else bn; // mutant: equivalent (equal counts cn == bn yield cn)
+  k := 0;
+  for idx: 0..<lim {
+    if canonical[cs[idx]..<cs[idx] + cl[idx]] != base_dir[bs[idx]..<bs[idx] + bl[idx]] { break; }
+    k += 1;
+  }
+  wrote_any := false;
+  for i: k..<bn {
+    if wrote_any { CCH_w_byte(w, 47); }
+    CCH_w_str(w, "..");
+    wrote_any = true;
+  }
+  for i: k..<cn {
+    if wrote_any { CCH_w_byte(w, 47); }
+    CCH_w_str(w, canonical[cs[i]..<cs[i] + cl[i]]);
+    wrote_any = true;
+  }
+  if !wrote_any { CCH_w_byte(w, 46); }
+  return !w[0].overflow;
+}
+
+CCR_sign_record :: (schema: string, key: string, body: string, out: []u8) -> int #export_c #effects(all) {
+  if schema.count == 0 || key.count == 0 { return 0; }
+  need := schema.count + 6 + key.count + body.count + 72;
+  if out.count < need { return 0; }
+  w := [1]CCH_Writer.[CCH_Writer.{out = out}];
+  CCH_w_str(w[..], schema);
+  CCH_w_str(w[..], "\nkey\t");
+  CCH_w_str(w[..], key);
+  CCH_w_byte(w[..], 10);
+  CCH_w_str(w[..], body);
+  footer_pos := w[0].at;
+  st := [1]CCH_Hasher.[CCH_hasher_raw()];
+  CCH_put_bytes(st[..], cast(string)out[0..<footer_pos]);
+  CCH_w_str(w[..], "sha256\t");
+  _ = CCH_finish(st[..], out[w[0].at..<w[0].at + 64]);
+  w[0].at += 64;
+  CCH_w_byte(w[..], 10);
+  return w[0].at;
+}
+
+CCR_verify_record :: (raw: string, schema: string, key: string, body_range: []int) -> bool #export_c #effects(all) {
+  hdr_len := schema.count + 6 + key.count;
+  if body_range.count < 2 || schema.count == 0 || key.count == 0 || raw.count < hdr_len + 72 {
+    return false;
+  }
+  footer_pos := raw.count - 72;
+  if raw[0..<schema.count] != schema ||
+     raw[schema.count..<schema.count + 5] != "\nkey\t" ||
+     raw[schema.count + 5..<hdr_len - 1] != key ||
+     raw[hdr_len - 1] != 10 {
+    return false;
+  }
+  if raw[footer_pos - 1] != 10 || raw[footer_pos..<footer_pos + 7] != "sha256\t" || raw[raw.count - 1] != 10 {
+    return false;
+  }
+  exp_sha := raw[footer_pos + 7..<footer_pos + 71];
+  if !CC_is_hex64(exp_sha) { return false; }
+  st := [1]CCH_Hasher.[CCH_hasher_raw()];
+  CCH_put_bytes(st[..], raw[0..<footer_pos]);
+  act_sha: [64]u8;
+  _ = CCH_finish(st[..], act_sha[..]);
+  if cast(string)act_sha[..] != exp_sha { return false; }
+  body_range[0] = hdr_len;
+  body_range[1] = footer_pos;
+  return true;
+}
+
+CCR_DevClangStat :: struct {
+  path: string;
+  size: s64;
+  mtime_sec: s64;
+}
+
+CCR_cc_toolchain_hash :: (
+  env_sig: string,
+  resolved: string,
+  cc_sha: string,
+  dev_clangs: [] const CCR_DevClangStat,
+  out_hex: []u8
+) -> bool #export_c #effects(all) {
+  b := [1]CCH_Hasher.[CCH_hasher_begin("coax.cc-toolchain.v1")];
+  CCH_put_str(b[..], env_sig);
+  CCH_put_str(b[..], resolved);
+  CCH_put_str(b[..], cc_sha);
+  CCH_put_str(b[..], "-std=c11 -w -ffp-contract=off -fno-builtin-sin -fno-builtin-cos -pthread -lm");
+  for i: 0..<dev_clangs.count {
+    dc := dev_clangs[i];
+    CCH_put_str(b[..], dc.path);
+    CCH_put_i64(b[..], dc.size);
+    CCH_put_i64(b[..], dc.mtime_sec);
+  }
+  return CCH_finish(b[..], out_hex);
+}
+
+CCR_CheckKeyOpts :: struct {
+  compiler_sha: string;
+  cc_id: string;
+  native_key: string;
+  wrapping: bool;
+  development: bool;
+  profile_identity: s32;
+  file_library: bool;
+  metal: bool;
+  cuda: bool;
+  metal_compute: bool;
+  quantity_device: bool;
+  freestanding: bool;
+  no_float: bool;
+  bpf: bool;
+  file_run_steps: u64;
+  opts_run_steps: u64;
+  run_steps_given: bool;
+  near_pct: u32;
+  traversal_limit: u64;
+  max_steps: u64;
+  slot_lim: u64;
+  cont_lim: u64;
+  str_lim: u64;
+}
+
+CCR_make_check_key :: (
+  nodes: [] const AG_Node,
+  tbl: CCH_Table,
+  check_idx: int,
+  opts: CCR_CheckKeyOpts,
+  worker_schedule: [] const s32,
+  key_out: []u8
+) -> int #export_c #effects(all) {
+  if opts.compiler_sha.count == 0 || opts.cc_id.count == 0 || check_idx < 0 || check_idx >= tbl.hdr[0].check_count || key_out.count != 67 {
+    return 0;
+  }
+  cslot := tbl.check_slots[check_idx];
+  c := nodes[tbl.decls[cslot].node_id];
+  eff_steps := ifx c.value != 0 then c.value else opts.max_steps;
+  trav := ifx c.rel_tol_bits != 0 then c.rel_tol_bits else cast(u64)c.width;
+
+  b := [1]CCH_Hasher.[CCH_hasher_begin("coax.check-verdict.v1")];
+  CCH_put_str(b[..], opts.compiler_sha);
+  CCH_put_str(b[..], opts.cc_id);
+  CCH_put_str(b[..], opts.native_key);
+  CCH_put_bool(b[..], opts.wrapping);
+  CCH_put_bool(b[..], opts.development);
+  CCH_put_i32(b[..], cast(int)opts.profile_identity);
+  CCH_put_bool(b[..], opts.file_library);
+  CCH_put_bool(b[..], opts.metal);
+  CCH_put_bool(b[..], opts.cuda);
+  CCH_put_bool(b[..], opts.metal_compute);
+  CCH_put_bool(b[..], opts.quantity_device);
+  CCH_put_bool(b[..], opts.freestanding);
+  CCH_put_bool(b[..], opts.no_float);
+  CCH_put_bool(b[..], opts.bpf);
+  CCH_put_u64(b[..], opts.file_run_steps);
+  CCH_put_u64(b[..], opts.opts_run_steps);
+  CCH_put_bool(b[..], opts.run_steps_given);
+  CCH_put_u32(b[..], opts.near_pct);
+  CCH_put_u64(b[..], opts.traversal_limit);
+  CCH_put_i32(b[..], worker_schedule.count);
+  for i: 0..<worker_schedule.count { CCH_put_i32(b[..], cast(int)worker_schedule[i]); }
+  CCH_put_u64(b[..], eff_steps);
+  CCH_put_u64(b[..], c.value);
+  CCH_put_u64(b[..], trav);
+  CCH_put_u64(b[..], opts.slot_lim);
+  CCH_put_u64(b[..], opts.cont_lim);
+  CCH_put_u64(b[..], opts.str_lim);
+  CCH_put_str(b[..], CCH_decl_iface_str(tbl, cslot));
+  CCH_put_str(b[..], CCH_decl_body_str(tbl, cslot));
+  key_out[0] = 99;  // 'c'
+  key_out[1] = 118; // 'v'
+  key_out[2] = 45;  // '-'
+  _ = CCH_finish(b[..], key_out[3..<67]);
+  return 67;
+}
+
+CCR_CheckVerdict :: struct {
+  cases: u64;
+  steps: u64;
+  budget: u64;
+  was_native: bool;
+  delta_slots: u64;
+  delta_containers: u64;
+  delta_strings: u64;
+  exec_count: int;
+  commit_count: int;
+}
+
+CCR_collect_sorted_proc_slots :: (tbl: CCH_Table, node_ids: [] const int, scratch: []int) -> int #effects(reads, writes, traps) {
+  n := 0;
+  for i: 0..<node_ids.count {
+    nid := node_ids[i];
+    if nid == 0 { continue; }
+    s := ifx nid > 0 && nid < tbl.node_slot.count then tbl.node_slot[nid] else -1; // mutant: equivalent (nid == 0 continued above, so > 0 and >= 0 are identical)
+    if s < 0 || tbl.decls[s].kind != CCH_DK_PROC || n >= scratch.count { return -1; }
+    scratch[n] = s;
+    n += 1;
+  }
+  for i: 1..<n {
+    v := scratch[i];
+    vk := CCH_decl_key_str(tbl, v);
+    j := i;
+    for step: 0..<i {
+      if !CCH_str_lt(vk, CCH_decl_key_str(tbl, scratch[j - 1])) { break; }
+      scratch[j] = scratch[j - 1];
+      j -= 1;
+    }
+    scratch[j] = v;
+  }
+  u := 0;
+  for i: 0..<n {
+    if u == 0 || CCH_decl_key_str(tbl, scratch[i]) != CCH_decl_key_str(tbl, scratch[u - 1]) {
+      scratch[u] = scratch[i];
+      u += 1;
+    }
+  }
+  return u;
+}
+
+CCR_sign_check_verdict :: (
+  key: string,
+  tbl: CCH_Table,
+  verdict: CCR_CheckVerdict,
+  exec_nodes: [] const int,
+  commit_nodes: [] const int,
+  near_pct: u32,
+  slot_scratch: []int,
+  body_scratch: []u8,
+  out_buf: []u8
+) -> int #export_c #effects(all) {
+  if CCR_is_near(verdict.steps, verdict.budget, near_pct) {
+    return 0;
+  }
+  en := CCR_collect_sorted_proc_slots(tbl, exec_nodes, slot_scratch);
+  if en < 0 { return 0; }
+  cn := CCR_collect_sorted_proc_slots(tbl, commit_nodes, slot_scratch[en..<slot_scratch.count]);
+  if cn < 0 { return 0; }
+
+  w := [1]CCH_Writer.[CCH_Writer.{out = body_scratch}];
+  CCH_w_str(w[..], "meta\t");
+  CCH_w_u64(w[..], verdict.cases);
+  CCH_w_byte(w[..], 9);
+  CCH_w_u64(w[..], verdict.steps);
+  CCH_w_byte(w[..], 9);
+  CCH_w_u64(w[..], verdict.budget);
+  CCH_w_byte(w[..], 9);
+  CCH_w_byte(w[..], ifx verdict.was_native then cast(u8)49 else cast(u8)48);
+  CCH_w_byte(w[..], 9);
+  CCH_w_u64(w[..], verdict.delta_slots);
+  CCH_w_byte(w[..], 9);
+  CCH_w_u64(w[..], verdict.delta_containers);
+  CCH_w_byte(w[..], 9);
+  CCH_w_u64(w[..], verdict.delta_strings);
+  CCH_w_byte(w[..], 10);
+  for i: 0..<en {
+    CCH_w_str(w[..], "exec\t");
+    CCR_escape_field(w[..], CCH_decl_key_str(tbl, slot_scratch[i]));
+    CCH_w_byte(w[..], 10);
+  }
+  for i: 0..<cn {
+    CCH_w_str(w[..], "commit\t");
+    CCR_escape_field(w[..], CCH_decl_key_str(tbl, slot_scratch[en + i]));
+    CCH_w_byte(w[..], 10);
+  }
+  if w[0].overflow { return 0; }
+  return CCR_sign_record("coax.check-verdict.v1", key, cast(string)body_scratch[0..<w[0].at], out_buf);
+}
+
+CCR_split_tabs :: (line: string, f_starts: []int, f_lens: []int) -> int #effects(reads, writes, traps) {
+  if f_starts.count < 1 { return -1; }
+  cnt := 0;
+  start := 0;
+  for i: 0..<line.count {
+    if line[i] == 9 {
+      if cnt >= f_starts.count { return -1; }
+      f_starts[cnt] = start;
+      f_lens[cnt] = i - start;
+      cnt += 1;
+      start = i + 1;
+    }
+  }
+  if cnt >= f_starts.count { return -1; }
+  f_starts[cnt] = start;
+  f_lens[cnt] = line.count - start;
+  return cnt + 1;
+}
+
+CCR_mem_ok :: (cur: u64, delta: u64, lim: u64, near_pct: u32) -> bool #effects(traps) {
+  near := cur <= lim && delta <= lim - cur && CCR_is_near(cur + delta, lim, near_pct);
+  return CC_within_limit(cur, delta, lim, near);
+}
+
+CCR_load_check_verdict :: (
+  raw: string,
+  key: string,
+  tbl: CCH_Table,
+  cache_disabled: bool,
+  has_evidence_out: bool,
+  is_compare_mode: bool,
+  has_ct_mem: bool,
+  cur_slots: u64,
+  slot_lim: u64,
+  cur_cont: u64,
+  cont_lim: u64,
+  cur_str: u64,
+  str_lim: u64,
+  near_pct: u32,
+  unesc_buf: []u8,
+  exec_out: []int,
+  commit_out: []int,
+  verdict_out: []CCR_CheckVerdict
+) -> bool #export_c #effects(all) {
+  if verdict_out.count < 1 { return false; }
+  br: [2]int;
+  if !CCR_verify_record(raw, "coax.check-verdict.v1", key, br[..]) { return false; }
+  body := raw[br[0]..<br[1]];
+
+  got_meta := false;
+  rec := CCR_CheckVerdict.{};
+  fs: [12]int; fl: [12]int;
+  u_val: [1]u64;
+  lstart := 0;
+  for i: 0..<body.count {
+    if body[i] != 10 { continue; }
+    line := body[lstart..<i];
+    lstart = i + 1;
+    if line.count == 0 { continue; }
+    nf := CCR_split_tabs(line, fs[..], fl[..]);
+    if nf < 2 { return false; }
+    tag := line[fs[0]..<fs[0] + fl[0]];
+    if tag == "meta" {
+      if got_meta || nf != 8 { return false; }
+      if !CCR_parse_u64(line[fs[1]..<fs[1] + fl[1]], u_val[..]) { return false; }
+      rec.cases = u_val[0];
+      if !CCR_parse_u64(line[fs[2]..<fs[2] + fl[2]], u_val[..]) { return false; }
+      rec.steps = u_val[0];
+      if !CCR_parse_u64(line[fs[3]..<fs[3] + fl[3]], u_val[..]) { return false; }
+      rec.budget = u_val[0];
+      if !CCR_parse_u64(line[fs[4]..<fs[4] + fl[4]], u_val[..]) || u_val[0] > 1 { return false; }
+      rec.was_native = u_val[0] == 1;
+      if !CCR_parse_u64(line[fs[5]..<fs[5] + fl[5]], u_val[..]) { return false; }
+      rec.delta_slots = u_val[0];
+      if !CCR_parse_u64(line[fs[6]..<fs[6] + fl[6]], u_val[..]) { return false; }
+      rec.delta_containers = u_val[0];
+      if !CCR_parse_u64(line[fs[7]..<fs[7] + fl[7]], u_val[..]) { return false; }
+      rec.delta_strings = u_val[0];
+      got_meta = true;
+    } else if tag == "exec" || tag == "commit" {
+      if nf != 2 { return false; }
+      ul := CCR_unescape_field(line[fs[1]..<fs[1] + fl[1]], unesc_buf);
+      if ul < 0 { return false; }
+      nid := CCH_find_proc_node(tbl, cast(string)unesc_buf[0..<ul]);
+      if nid <= 0 { return false; }
+      if tag == "exec" {
+        if rec.exec_count >= exec_out.count { return false; }
+        exec_out[rec.exec_count] = nid;
+        rec.exec_count += 1;
+      } else {
+        if rec.commit_count >= commit_out.count { return false; }
+        commit_out[rec.commit_count] = nid;
+        rec.commit_count += 1;
+      }
+    } else {
+      return false;
+    }
+  }
+  if !got_meta { return false; }
+  slots_ok := !has_ct_mem || CCR_mem_ok(cur_slots, rec.delta_slots, slot_lim, near_pct);
+  cont_ok := !has_ct_mem || CCR_mem_ok(cur_cont, rec.delta_containers, cont_lim, near_pct);
+  str_ok := !has_ct_mem || CCR_mem_ok(cur_str, rec.delta_strings, str_lim, near_pct);
+  near_step := CCR_is_near(rec.steps, rec.budget, near_pct);
+  if !CC_verdict_reuse_admit(cache_disabled, has_evidence_out, is_compare_mode, rec.budget, rec.steps, near_step, slots_ok, cont_ok, str_ok) {
+    return false;
+  }
+  verdict_out[0] = rec;
+  return true;
+}
+
+CCR_sign_prove_verdict :: (key: string, obligations: u32, steps: u64, out_buf: []u8) -> int #export_c #effects(all) {
+  body_buf: [128]u8;
+  w := [1]CCH_Writer.[CCH_Writer.{out = body_buf[..]}];
+  CCH_w_str(w[..], "status\tPROVED\nobligations\t");
+  CCH_w_u64(w[..], cast(u64)obligations);
+  CCH_w_str(w[..], "\nsteps\t");
+  CCH_w_u64(w[..], steps);
+  CCH_w_byte(w[..], 10);
+  return CCR_sign_record("coax.prove-verdict.v1", key, cast(string)body_buf[0..<w[0].at], out_buf);
+}
+
+CCR_load_prove_verdict :: (raw: string, key: string, out_u64: []u64) -> bool #export_c #effects(all) {
+  if out_u64.count < 2 { return false; }
+  br: [2]int;
+  if !CCR_verify_record(raw, "coax.prove-verdict.v1", key, br[..]) { return false; }
+  body := raw[br[0]..<br[1]];
+  status_ok := false;
+  obls: u64 = 0;
+  stps: u64 = 0;
+  fs: [4]int; fl: [4]int;
+  uv: [1]u64;
+  lstart := 0;
+  for i: 0..<body.count {
+    if body[i] != 10 { continue; }
+    line := body[lstart..<i];
+    lstart = i + 1;
+    nf := CCR_split_tabs(line, fs[..], fl[..]);
+    if nf != 2 { continue; }
+    k := line[fs[0]..<fs[0] + fl[0]];
+    v := line[fs[1]..<fs[1] + fl[1]];
+    if k == "status" && v == "PROVED" {
+      status_ok = true;
+    } else if k == "obligations" {
+      if !CCR_parse_u64(v, uv[..]) { return false; }
+      obls = uv[0];
+    } else if k == "steps" {
+      if !CCR_parse_u64(v, uv[..]) { return false; }
+      stps = uv[0];
+    }
+  }
+  if !status_ok { return false; }
+  out_u64[0] = obls;
+  out_u64[1] = stps;
+  return true;
+}
+
+CCR_LibOpts :: struct {
+  compiler_sha: string;
+  run_steps: u64;
+  development: bool;
+  wrapping: bool;
+  profile_identity: s32;
+  metal: bool;
+  cuda: bool;
+  metal_compute: bool;
+  quantity_device: bool;
+  lock_syscalls: bool;
+  emit_sandbox: bool;
+  sandbox_target: string;
+  no_elide: bool;
+  native_key: string;
+  check_slots: u64;
+  traversal_limit: u64;
+}
+
+CCR_w_kv_bool :: (w: []CCH_Writer, k: string, v: bool) #effects(reads, writes, traps) {
+  CCH_w_str(w, k);
+  CCH_w_byte(w, ifx v then cast(u8)49 else cast(u8)48);
+}
+
+CCR_write_lib_options_tag :: (opts: CCR_LibOpts, mode: int, w: []CCH_Writer) #effects(reads, writes, traps) {
+  CCH_w_str(w, "run_steps=");
+  CCH_w_u64(w, opts.run_steps);
+  CCR_w_kv_bool(w, " development=", opts.development);
+  CCR_w_kv_bool(w, " wrapping=", opts.wrapping);
+  CCH_w_str(w, " profile=");
+  CCH_w_s64(w, cast(s64)opts.profile_identity);
+  CCR_w_kv_bool(w, " metal=", opts.metal);
+  CCR_w_kv_bool(w, " cuda=", opts.cuda);
+  CCR_w_kv_bool(w, " metal_compute=", opts.metal_compute);
+  CCR_w_kv_bool(w, " quantity_device=", opts.quantity_device);
+  CCR_w_kv_bool(w, " lock_syscalls=", opts.lock_syscalls);
+  CCR_w_kv_bool(w, " emit_sandbox=", opts.emit_sandbox);
+  CCH_w_str(w, " sandbox_target=");
+  CCH_w_str(w, opts.sandbox_target);
+  CCR_w_kv_bool(w, " no_elide=", opts.no_elide);
+  if mode != 0 {
+    CCH_w_str(w, ifx mode == 2 then " mode=run" else " mode=check");
+    CCH_w_str(w, opts.native_key);
+    if opts.check_slots != 0 {
+      CCH_w_str(w, " check_slots=");
+      CCH_w_u64(w, opts.check_slots);
+    }
+    if opts.traversal_limit != 0 {
+      CCH_w_str(w, " traversal=");
+      CCH_w_u64(w, opts.traversal_limit);
+    }
+  }
+}
+
+CCR_UnitMeta :: struct {
+  canonical: string;
+  tree_path: string;
+  module_name: string;
+  script_name: string;
+  token_sum: string;
+  load_off: int;
+  load_cnt: int;
+  alias_off: int;
+  alias_cnt: int;
+  export_off: int;
+  export_cnt: int;
+  claims: bool;
+  authority: bool;
+  script_mode: u8;
+}
+
+CCR_LoadEdge :: struct {
+  target: s32;
+  check_load: bool;
+}
+
+CCR_AliasEdge :: struct {
+  name: string;
+  target: s32;
+}
+
+CCR_closure_index :: (closure: [] const s32, target: s32) -> u32 #effects(reads, traps) {
+  for i: 0..<closure.count {
+    if closure[i] == target { return cast,trunc(u32)i; }
+  }
+  return 0xFFFFFFFF;
+}
+
+CCR_make_unit_decls_key :: (
+  units: [] const CCR_UnitMeta,
+  at: int,
+  opts: CCR_LibOpts,
+  closure: [] const s32,
+  key_out: []u8
+) -> int #export_c #effects(all) {
+  if opts.compiler_sha.count == 0 || at < 0 || at >= units.count || key_out.count != 67 {
+    return 0;
+  }
+  tag_buf: [1024]u8;
+  tw := [1]CCH_Writer.[CCH_Writer.{out = tag_buf[..]}];
+  CCR_write_lib_options_tag(opts, 0, tw[..]);
+  if tw[0].overflow { return 0; }
+
+  base := CCR_base_dir(units[at].canonical);
+  b := [1]CCH_Hasher.[CCH_hasher_begin("coax.unit-decls-key.v1")];
+  CCH_put_str(b[..], opts.compiler_sha);
+  CCH_put_str(b[..], cast(string)tag_buf[0..<tw[0].at]);
+  CCH_put_str(b[..], units[at].tree_path);
+  CCH_put_u32(b[..], cast,trunc(u32)closure.count);
+  rel_buf: [2048]u8;
+  for i: 0..<closure.count {
+    u := cast(int)closure[i];
+    if u < 0 || u >= units.count || !CC_is_hex64(units[u].token_sum) { return 0; }
+    rw := [1]CCH_Writer.[CCH_Writer.{out = rel_buf[..]}];
+    if !CCR_rel_path(units[u].canonical, base, rw[..]) { return 0; }
+    CCH_put_str(b[..], cast(string)rel_buf[0..<rw[0].at]);
+    CCH_put_str(b[..], units[u].token_sum);
+  }
+  key_out[0] = 117; // 'u'
+  key_out[1] = 100; // 'd'
+  key_out[2] = 45;  // '-'
+  _ = CCH_finish(b[..], key_out[3..<67]);
+  return 67;
+}
+
+CCR_make_unit_reads_key :: (
+  units: [] const CCR_UnitMeta,
+  loads: [] const CCR_LoadEdge,
+  aliases: [] const CCR_AliasEdge,
+  exports: [] const string,
+  at: int,
+  opts: CCR_LibOpts,
+  run: bool,
+  closure: [] const s32,
+  key_out: []u8
+) -> int #export_c #effects(all) {
+  if opts.compiler_sha.count == 0 || at < 0 || at >= units.count || !CC_is_hex64(units[at].token_sum) || key_out.count != 67 {
+    return 0;
+  }
+  tag_buf: [1024]u8;
+  tw := [1]CCH_Writer.[CCH_Writer.{out = tag_buf[..]}];
+  CCR_write_lib_options_tag(opts, ifx run then 2 else 1, tw[..]);
+  if tw[0].overflow { return 0; }
+
+  base := CCR_base_dir(units[at].canonical);
+  b := [1]CCH_Hasher.[CCH_hasher_begin("coax.unit-reads-key.v1")];
+  CCH_put_str(b[..], opts.compiler_sha);
+  CCH_put_str(b[..], cast(string)tag_buf[0..<tw[0].at]);
+  CCH_put_str(b[..], units[at].tree_path);
+  CCH_put_str(b[..], units[at].token_sum);
+  CCH_put_u32(b[..], cast,trunc(u32)closure.count);
+  rel_buf: [2048]u8;
+  for i: 0..<closure.count {
+    u := cast(int)closure[i];
+    if u < 0 || u >= units.count { return 0; }
+    su := units[u];
+    rw := [1]CCH_Writer.[CCH_Writer.{out = rel_buf[..]}];
+    if !CCR_rel_path(su.canonical, base, rw[..]) { return 0; }
+    CCH_put_str(b[..], cast(string)rel_buf[0..<rw[0].at]);
+    CCH_put_str(b[..], su.module_name);
+    CCH_put_bool(b[..], su.claims);
+    CCH_put_bool(b[..], su.authority);
+    CCH_put_u8(b[..], su.script_mode);
+    CCH_put_str(b[..], su.script_name);
+    CCH_put_u32(b[..], cast,trunc(u32)su.load_cnt);
+    for k: 0..<su.load_cnt {
+      le := loads[su.load_off + k];
+      CCH_put_u32(b[..], CCR_closure_index(closure, le.target));
+      CCH_put_bool(b[..], le.check_load);
+    }
+    CCH_put_u32(b[..], cast,trunc(u32)su.alias_cnt);
+    for k: 0..<su.alias_cnt {
+      ae := aliases[su.alias_off + k];
+      CCH_put_str(b[..], ae.name);
+      CCH_put_u32(b[..], CCR_closure_index(closure, ae.target));
+    }
+    CCH_put_u32(b[..], cast,trunc(u32)su.export_cnt);
+    for k: 0..<su.export_cnt {
+      CCH_put_str(b[..], exports[su.export_off + k]);
+    }
+  }
+  key_out[0] = 117; // 'u'
+  key_out[1] = 114; // 'r'
+  key_out[2] = 45;  // '-'
+  _ = CCH_finish(b[..], key_out[3..<67]);
+  return 67;
+}
+
+CCR_is_own_unit_decl :: (nodes: [] const AG_Node, d: CCH_Decl, unit_idx: int) -> bool #effects(reads, traps) {
+  if d.unit_idx != unit_idx || d.kind < CCH_DK_ENUM || d.kind > CCH_DK_GPROC { return false; }
+  n := nodes[d.node_id];
+  if CCH_has_node(n.origin) { return false; }
+  if d.kind == CCH_DK_STRUCT && CCH_is_meta_struct(n) { return false; }
+  return true;
+}
+
+CCR_own_decl_lt :: (nodes: [] const AG_Node, tbl: CCH_Table, s1: int, s2: int) -> bool #effects(reads, traps) {
+  k1 := CCH_kind_name(tbl.decls[s1].kind);
+  k2 := CCH_kind_name(tbl.decls[s2].kind);
+  if k1 != k2 { return CCH_str_lt(k1, k2); }
+  n1 := nodes[tbl.decls[s1].node_id].name;
+  n2 := nodes[tbl.decls[s2].node_id].name;
+  if n1 != n2 { return CCH_str_lt(n1, n2); }
+  return CCH_str_lt(CCH_decl_key_str(tbl, s1), CCH_decl_key_str(tbl, s2));
+}
+
+CCR_collect_own_decl_slots :: (nodes: [] const AG_Node, tbl: CCH_Table, unit_idx: int, out_slots: []int) -> int #effects(reads, writes, traps) {
+  dcnt := tbl.hdr[0].decl_count;
+  n := 0;
+  for s: 0..<dcnt {
+    if CCR_is_own_unit_decl(nodes, tbl.decls[s], unit_idx) {
+      if n >= out_slots.count { return -1; }
+      out_slots[n] = s;
+      n += 1;
+    }
+  }
+  for i: 1..<n {
+    v := out_slots[i];
+    j := i;
+    for _: 0..<i {
+      if !CCR_own_decl_lt(nodes, tbl, v, out_slots[j - 1]) { break; }
+      out_slots[j] = out_slots[j - 1];
+      j -= 1;
+    }
+    out_slots[j] = v;
+  }
+  return n;
+}
+
+CCR_write_decl_rows :: (nodes: [] const AG_Node, tbl: CCH_Table, row_prefix: string, slots: [] const int, w: []CCH_Writer) #effects(reads, writes, traps) {
+  for i: 0..<slots.count {
+    s := slots[i];
+    d := tbl.decls[s];
+    CCH_w_str(w, row_prefix);
+    CCR_escape_field(w, CCH_kind_name(d.kind));
+    CCH_w_byte(w, 9);
+    CCR_escape_field(w, nodes[d.node_id].name);
+    CCH_w_byte(w, 9);
+    CCR_escape_field(w, CCH_decl_key_str(tbl, s));
+    CCH_w_byte(w, 9);
+    CCH_w_str(w, CCH_decl_iface_str(tbl, s));
+    CCH_w_byte(w, 9);
+    CCH_w_str(w, CCH_decl_body_str(tbl, s));
+    CCH_w_byte(w, 10);
+  }
+}
+
+CCR_Span :: struct {
+  u: int;
+  off: int;
+  len: int;
+}
+
+CCR_span_str :: (pool: string, sp: CCR_Span) -> string #effects(reads, traps) {
+  return pool[sp.off..<sp.off + sp.len];
+}
+
+CCR_ulex_span_str :: (ulex: [] const CCH_UnitLex, sp: CCR_Span) -> string #effects(reads, traps) {
+  return ulex[sp.u].text[sp.off..<sp.off + sp.len];
+}
+
+CCR_collect_spelled_idents :: (
+  ulex: [] const CCH_UnitLex,
+  spelled_units: [] const u8,
+  out_spans: []CCR_Span
+) -> int #effects(reads, writes, traps) {
+  n := 0;
+  lim := ifx ulex.count < spelled_units.count then ulex.count else spelled_units.count; // mutant: equivalent (equal counts yield ulex.count)
+  for u: 0..<lim {
+    if spelled_units[u] == 0 || !ulex[u].has_lex { continue; }
+    toks := ulex[u].tokens;
+    txt_len := ulex[u].text.count;
+    for ti: 0..<toks.count {
+      tk := toks[ti];
+      if tk.kind == 1 && tk.count > 0 && tk.text >= 0 && cast(int)tk.text + cast(int)tk.count <= txt_len {
+        if n >= out_spans.count { return -1; }
+        out_spans[n] = CCR_Span.{u = u, off = cast(int)tk.text, len = cast(int)tk.count};
+        n += 1;
+      }
+    }
+  }
+  for i: 1..<n {
+    v := out_spans[i];
+    vs := CCR_ulex_span_str(ulex, v);
+    j := i;
+    for _: 0..<i {
+      if !CCH_str_lt(vs, CCR_ulex_span_str(ulex, out_spans[j - 1])) { break; }
+      out_spans[j] = out_spans[j - 1];
+      j -= 1;
+    }
+    out_spans[j] = v;
+  }
+  u_cnt := 0;
+  for i: 0..<n {
+    cur_s := CCR_ulex_span_str(ulex, out_spans[i]);
+    if u_cnt == 0 || cur_s != CCR_ulex_span_str(ulex, out_spans[u_cnt - 1]) {
+      out_spans[u_cnt] = out_spans[i];
+      u_cnt += 1;
+    }
+  }
+  return u_cnt;
+}
+
+CCR_has_spelled_ident :: (ulex: [] const CCH_UnitLex, idents: [] const CCR_Span, name: string) -> bool #effects(reads, traps) {
+  for i: 0..<idents.count {
+    if CCR_ulex_span_str(ulex, idents[i]) == name { return true; }
+  }
+  return false;
+}
+
+CCR_ext_read_lt :: (
+  tbl: CCH_Table,
+  rel_pool: string,
+  unit_rels: [] const CCR_Span,
+  s1: int,
+  s2: int
+) -> bool #effects(reads, traps) {
+  d1 := tbl.decls[s1];
+  d2 := tbl.decls[s2];
+  r1 := CCR_span_str(rel_pool, unit_rels[d1.unit_idx]);
+  r2 := CCR_span_str(rel_pool, unit_rels[d2.unit_idx]);
+  if r1 != r2 { return CCH_str_lt(r1, r2); }
+  k1 := CCH_kind_name(d1.kind);
+  k2 := CCH_kind_name(d2.kind);
+  if k1 != k2 { return CCH_str_lt(k1, k2); }
+  return CCH_str_lt(CCH_decl_key_str(tbl, s1), CCH_decl_key_str(tbl, s2));
+}
+
+CCR_ManifestScratch :: struct {
+  slot_buf: []int;
+  unit_order: []int;
+  ext_read: []u8;
+  spelled_units: []u8;
+  unit_rels: []CCR_Span;
+  ident_spans: []CCR_Span;
+  rel_pool: []u8;
+  own_body: []u8;
+  reads_body: []u8;
+}
+
+CCR_build_unit_manifests :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  ag_units: [] const AG_Unit,
+  gens: [] const CCH_GenRegion,
+  ulex: [] const CCH_UnitLex,
+  tbl: CCH_Table,
+  meta_units: [] const CCR_UnitMeta,
+  loads: [] const CCR_LoadEdge,
+  aliases: [] const CCR_AliasEdge,
+  exports: [] const string,
+  closure: [] const s32,
+  opts: CCR_LibOpts,
+  run: bool,
+  file_flags: u32,
+  sc: CCR_ManifestScratch,
+  ud_key_out: []u8,
+  ud_rec_out: []u8,
+  ur_key_out: []u8,
+  ur_rec_out: []u8,
+  lens_out: []int
+) -> bool #export_c #effects(all) {
+  if lens_out.count < 2 || meta_units.count < 1 || ag_units.count != meta_units.count || gens.count != 0 {
+    return false;
+  }
+  lens_out[0] = 0;
+  lens_out[1] = 0;
+  if CCR_make_unit_decls_key(meta_units, 0, opts, closure, ud_key_out) != 67 {
+    return false;
+  }
+  own_n := CCR_collect_own_decl_slots(nodes, tbl, 0, sc.slot_buf);
+  if own_n < 0 { return false; }
+  ow := [1]CCH_Writer.[CCH_Writer.{out = sc.own_body}];
+  CCR_write_decl_rows(nodes, tbl, "decl\t", sc.slot_buf[0..<own_n], ow[..]);
+  if ow[0].overflow { return false; }
+  own_text := cast(string)sc.own_body[0..<ow[0].at];
+  ud_len := CCR_sign_record("coax.unit-decls.v1", cast(string)ud_key_out[0..<67], own_text, ud_rec_out);
+  if ud_len == 0 { return false; }
+  lens_out[0] = ud_len;
+
+  if closure.count < 2 { return true; }
+  if CCR_make_unit_reads_key(meta_units, loads, aliases, exports, 0, opts, run, closure, ur_key_out) != 67 {
+    return false;
+  }
+  n_u := meta_units.count;
+  if sc.unit_rels.count < n_u || sc.unit_order.count < n_u { return false; }
+  base := CCR_base_dir(meta_units[0].canonical);
+  rpw := [1]CCH_Writer.[CCH_Writer.{out = sc.rel_pool}];
+  for u: 1..<n_u {
+    off0 := rpw[0].at;
+    if !CCR_rel_path(meta_units[u].canonical, base, rpw[..]) { return false; }
+    sc.unit_rels[u] = CCR_Span.{u = u, off = off0, len = rpw[0].at - off0};
+    sc.unit_order[u - 1] = u;
+  }
+  rel_pool_s := cast(string)sc.rel_pool;
+  ext_u_cnt := n_u - 1;
+  for i: 1..<ext_u_cnt {
+    v := sc.unit_order[i];
+    vr := CCR_span_str(rel_pool_s, sc.unit_rels[v]);
+    j := i;
+    for _: 0..<i {
+      if !CCH_str_lt(vr, CCR_span_str(rel_pool_s, sc.unit_rels[sc.unit_order[j - 1]])) { break; }
+      sc.unit_order[j] = sc.unit_order[j - 1];
+      j -= 1;
+    }
+    sc.unit_order[j] = v;
+  }
+
+  if !CCH_extract_unit_reads(nodes, types, ag_units, gens, tbl, run, file_flags, sc.ext_read, sc.spelled_units) {
+    return false;
+  }
+  ident_n := CCR_collect_spelled_idents(ulex, sc.spelled_units[0..<n_u], sc.ident_spans);
+  if ident_n < 0 { return false; }
+  idents := sc.ident_spans[0..<ident_n];
+
+  dcnt := tbl.hdr[0].decl_count;
+  for s: 0..<dcnt {
+    d := tbl.decls[s];
+    if d.kind == CCH_DK_CONST && d.unit_idx >= 1 && CCR_has_spelled_ident(ulex, idents, nodes[d.node_id].name) {
+      sc.ext_read[s] = 2;
+    }
+  }
+
+  read_slots := sc.slot_buf[own_n..<sc.slot_buf.count];
+  rn := 0;
+  for s: 0..<dcnt {
+    if sc.ext_read[s] != 0 {
+      if rn >= read_slots.count { return false; }
+      read_slots[rn] = s;
+      rn += 1;
+    }
+  }
+  for i: 1..<rn {
+    v := read_slots[i];
+    j := i;
+    for _: 0..<i {
+      if !CCR_ext_read_lt(tbl, rel_pool_s, sc.unit_rels, v, read_slots[j - 1]) { break; }
+      read_slots[j] = read_slots[j - 1];
+      j -= 1;
+    }
+    read_slots[j] = v;
+  }
+
+  od_st := [1]CCH_Hasher.[CCH_hasher_raw()];
+  CCH_put_bytes(od_st[..], "coax.own-decls.v1\n");
+  CCH_put_bytes(od_st[..], own_text);
+  own_dig: [64]u8;
+  _ = CCH_finish(od_st[..], own_dig[..]);
+
+  mw := [1]CCH_Writer.[CCH_Writer.{out = sc.reads_body}];
+  CCH_w_str(mw[..], "own_digest\t");
+  CCH_w_str(mw[..], cast(string)own_dig[..]);
+  CCH_w_byte(mw[..], 10);
+  for ci: 0..<closure.count {
+    cu := cast(int)closure[ci];
+    if cu == 0 { continue; }
+    CCH_w_str(mw[..], "unit\t");
+    CCR_escape_field(mw[..], CCR_span_str(rel_pool_s, sc.unit_rels[cu]));
+    CCH_w_byte(mw[..], 9);
+    CCH_w_str(mw[..], meta_units[cu].token_sum);
+    CCH_w_byte(mw[..], 10);
+  }
+  for ii: 0..<ident_n {
+    CCH_w_str(mw[..], "ident\t");
+    CCR_escape_field(mw[..], CCR_ulex_span_str(ulex, idents[ii]));
+    CCH_w_byte(mw[..], 10);
+  }
+  for oi: 0..<ext_u_cnt {
+    u := sc.unit_order[oi];
+    u_rel := CCR_span_str(rel_pool_s, sc.unit_rels[u]);
+    for ii: 0..<ident_n {
+      id_s := CCR_ulex_span_str(ulex, idents[ii]);
+      bcnt: u64 = 0;
+      for s: 0..<dcnt {
+        if CCR_is_own_unit_decl(nodes, tbl.decls[s], u) && nodes[tbl.decls[s].node_id].name == id_s {
+          bcnt += 1;
+        }
+      }
+      if bcnt > 0 {
+        CCH_w_str(mw[..], "bindings\t");
+        CCR_escape_field(mw[..], u_rel);
+        CCH_w_byte(mw[..], 9);
+        CCR_escape_field(mw[..], id_s);
+        CCH_w_byte(mw[..], 9);
+        CCH_w_u64(mw[..], bcnt);
+        CCH_w_byte(mw[..], 10);
+      }
+    }
+  }
+  for ri: 0..<rn {
+    rs := read_slots[ri];
+    rd := tbl.decls[rs];
+    nb := sc.ext_read[rs] == 2;
+    CCH_w_str(mw[..], "read\t");
+    CCR_escape_field(mw[..], CCR_span_str(rel_pool_s, sc.unit_rels[rd.unit_idx]));
+    CCH_w_byte(mw[..], 9);
+    CCR_escape_field(mw[..], CCH_kind_name(rd.kind));
+    CCH_w_byte(mw[..], 9);
+    CCR_escape_field(mw[..], nodes[rd.node_id].name);
+    CCH_w_byte(mw[..], 9);
+    CCR_escape_field(mw[..], CCH_decl_key_str(tbl, rs));
+    CCH_w_byte(mw[..], 9);
+    CCH_w_str(mw[..], CCH_decl_iface_str(tbl, rs));
+    CCH_w_str(mw[..], ifx nb then "\t1\t" else "\t0\t-");
+    if nb { CCH_w_str(mw[..], CCH_decl_body_str(tbl, rs)); }
+    CCH_w_byte(mw[..], 10);
+  }
+  CCR_write_decl_rows(nodes, tbl, "own_decl\t", sc.slot_buf[0..<own_n], mw[..]);
+  if mw[0].overflow { return false; }
+  ur_len := CCR_sign_record("coax.unit-reads.v1", cast(string)ur_key_out[0..<67], cast(string)sc.reads_body[0..<mw[0].at], ur_rec_out);
+  if ur_len == 0 { return false; }
+  lens_out[1] = ur_len;
+  return true;
+}
+
+CCR_DepInput :: struct {
+  unit_idx: s32;
+  verdict_passed: bool;
+  ud_key: string;
+  ud_raw: string;
+}
+
+CCR_ParsedUnit :: struct {
+  rel: CCR_Span;
+  sum: string;
+  unit_idx: int;
+  changed: bool;
+  dep_off: int;
+  dep_end: int;
+}
+
+CCR_ParsedBind :: struct {
+  rel: CCR_Span;
+  id: CCR_Span;
+  cnt: u32;
+}
+
+CCR_ParsedRead :: struct {
+  rel: CCR_Span;
+  kind: CCR_Span;
+  key: CCR_Span;
+  iface: string;
+  body: string;
+  needs_body: bool;
+}
+
+CCR_ParsedDecl :: struct {
+  kind: CCR_Span;
+  name: CCR_Span;
+  key: CCR_Span;
+  iface: string;
+  body: string;
+}
+
+CCR_AdmitScratch :: struct {
+  unesc_pool: []u8;
+  rec_units: []CCR_ParsedUnit;
+  spelled: []CCR_Span;
+  exp_binds: []CCR_ParsedBind;
+  reads: []CCR_ParsedRead;
+  own_decls: []CCR_ParsedDecl;
+  dep_decls: []CCR_ParsedDecl;
+  own_body: []u8;
+}
+
+CCR_unesc_into :: (raw_f: string, pool: []u8, at: []int, out_sp: []CCR_Span) -> bool #effects(reads, writes, traps) {
+  n := CCR_unescape_field(raw_f, pool[at[0]..<pool.count]);
+  if n < 0 { return false; }
+  out_sp[0] = CCR_Span.{off = at[0], len = n};
+  at[0] += n;
+  return true;
+}
+
+CCR_parse_decl_row :: (line: string, tag_want: string, pool: []u8, pat: []int, out_d: []CCR_ParsedDecl) -> bool #effects(reads, writes, traps) {
+  fs: [8]int; fl: [8]int;
+  nf := CCR_split_tabs(line, fs[..], fl[..]);
+  if nf != 6 || line[fs[0]..<fs[0] + fl[0]] != tag_want { return false; }
+  sp1: [1]CCR_Span; sp2: [1]CCR_Span; sp3: [1]CCR_Span;
+  if !CCR_unesc_into(line[fs[1]..<fs[1] + fl[1]], pool, pat, sp1[..]) { return false; }
+  if !CCR_unesc_into(line[fs[2]..<fs[2] + fl[2]], pool, pat, sp2[..]) { return false; }
+  if !CCR_unesc_into(line[fs[3]..<fs[3] + fl[3]], pool, pat, sp3[..]) { return false; }
+  ih := line[fs[4]..<fs[4] + fl[4]];
+  bh := line[fs[5]..<fs[5] + fl[5]];
+  if !CC_is_hex64(ih) || !CC_is_hex64(bh) { return false; }
+  out_d[0] = CCR_ParsedDecl.{kind = sp1[0], name = sp2[0], key = sp3[0], iface = ih, body = bh};
+  return true;
+}
+
+CCR_parse_unit_decls_body :: (body: string, pool: []u8, pat: []int, out_rows: []CCR_ParsedDecl, cnt: []int) -> bool #effects(reads, writes, traps) {
+  if body.count > 0 && body[body.count - 1] != 10 { return false; }
+  lstart := 0;
+  d_tmp: [1]CCR_ParsedDecl;
+  for i: 0..<body.count {
+    if body[i] != 10 { continue; }
+    line := body[lstart..<i];
+    lstart = i + 1;
+    if line.count == 0 { continue; }
+    if cnt[0] >= out_rows.count || !CCR_parse_decl_row(line, "decl", pool, pat, d_tmp[..]) { return false; }
+    out_rows[cnt[0]] = d_tmp[0];
+    cnt[0] += 1;
+  }
+  return true;
+}
+
+CCR_admit_unit_reads :: (
+  meta_units: [] const CCR_UnitMeta,
+  at: int,
+  opts: CCR_LibOpts,
+  cache_disabled: bool,
+  closure: [] const s32,
+  ur_key: string,
+  ur_raw: string,
+  dep_inputs: [] const CCR_DepInput,
+  sc: CCR_AdmitScratch,
+  new_ud_key_out: []u8,
+  new_ud_rec_out: []u8,
+  new_ud_len_out: []int
+) -> bool #export_c #effects(all) {
+  if new_ud_len_out.count < 1 || cache_disabled || closure.count < 2 || at < 0 || at >= meta_units.count {
+    return false;
+  }
+  new_ud_len_out[0] = 0;
+  br: [2]int;
+  if !CCR_verify_record(ur_raw, "coax.unit-reads.v1", ur_key, br[..]) { return false; }
+  body := ur_raw[br[0]..<br[1]];
+
+  pat := [1]int.[0];
+  ru_cnt := 0; sp_cnt := 0; eb_cnt := 0; rd_cnt := 0; od_cnt := 0;
+  own_digest := "";
+  fs: [10]int; fl: [10]int;
+  sp_a: [1]CCR_Span; sp_b: [1]CCR_Span; sp_c: [1]CCR_Span; sp_d: [1]CCR_Span;
+  d_tmp: [1]CCR_ParsedDecl;
+  u_val: [1]u64;
+  lstart := 0;
+  for i: 0..<body.count {
+    if body[i] != 10 { continue; }
+    line := body[lstart..<i];
+    lstart = i + 1;
+    if line.count == 0 { continue; }
+    nf := CCR_split_tabs(line, fs[..], fl[..]);
+    if nf < 2 { return false; }
+    tag := line[fs[0]..<fs[0] + fl[0]];
+    if tag == "own_digest" {
+      f1 := ifx nf == 2 then line[fs[1]..<fs[1] + fl[1]] else "";
+      if !CC_is_hex64(f1) { return false; }
+      own_digest = f1;
+    } else if tag == "unit" {
+      if nf != 3 || !CCR_unesc_into(line[fs[1]..<fs[1] + fl[1]], sc.unesc_pool, pat[..], sp_a[..]) { return false; }
+      f2 := line[fs[2]..<fs[2] + fl[2]];
+      if !CC_is_hex64(f2) || ru_cnt >= sc.rec_units.count { return false; }
+      sc.rec_units[ru_cnt] = CCR_ParsedUnit.{rel = sp_a[0], sum = f2, unit_idx = -1};
+      ru_cnt += 1;
+    } else if tag == "ident" {
+      if nf != 2 || !CCR_unesc_into(line[fs[1]..<fs[1] + fl[1]], sc.unesc_pool, pat[..], sp_a[..]) || sp_cnt >= sc.spelled.count { return false; }
+      sc.spelled[sp_cnt] = sp_a[0];
+      sp_cnt += 1;
+    } else if tag == "bindings" {
+      if nf != 4 || !CCR_unesc_into(line[fs[1]..<fs[1] + fl[1]], sc.unesc_pool, pat[..], sp_a[..]) ||
+         !CCR_unesc_into(line[fs[2]..<fs[2] + fl[2]], sc.unesc_pool, pat[..], sp_b[..]) ||
+         !CCR_parse_u64(line[fs[3]..<fs[3] + fl[3]], u_val[..]) || eb_cnt >= sc.exp_binds.count {
+        return false;
+      }
+      sc.exp_binds[eb_cnt] = CCR_ParsedBind.{rel = sp_a[0], id = sp_b[0], cnt = cast,trunc(u32)u_val[0]};
+      eb_cnt += 1;
+    } else if tag == "read" {
+      if nf != 8 || !CCR_unesc_into(line[fs[1]..<fs[1] + fl[1]], sc.unesc_pool, pat[..], sp_a[..]) ||
+         !CCR_unesc_into(line[fs[2]..<fs[2] + fl[2]], sc.unesc_pool, pat[..], sp_b[..]) ||
+         !CCR_unesc_into(line[fs[3]..<fs[3] + fl[3]], sc.unesc_pool, pat[..], sp_c[..]) ||
+         !CCR_unesc_into(line[fs[4]..<fs[4] + fl[4]], sc.unesc_pool, pat[..], sp_d[..]) {
+        return false;
+      }
+      ih := line[fs[5]..<fs[5] + fl[5]];
+      bh := line[fs[7]..<fs[7] + fl[7]];
+      if !CC_is_hex64(ih) || !CCR_parse_u64(line[fs[6]..<fs[6] + fl[6]], u_val[..]) || u_val[0] > 1 { return false; }
+      nb := u_val[0] == 1;
+      if (nb && !CC_is_hex64(bh)) || rd_cnt >= sc.reads.count { return false; }
+      sc.reads[rd_cnt] = CCR_ParsedRead.{rel = sp_a[0], kind = sp_b[0], key = sp_d[0], iface = ih, body = bh, needs_body = nb};
+      rd_cnt += 1;
+    } else if tag == "own_decl" {
+      if od_cnt >= sc.own_decls.count || !CCR_parse_decl_row(line, "own_decl", sc.unesc_pool, pat[..], d_tmp[..]) { return false; }
+      sc.own_decls[od_cnt] = d_tmp[0];
+      od_cnt += 1;
+    } else {
+      return false;
+    }
+  }
+
+  pool_s := cast(string)sc.unesc_pool;
+  ow := [1]CCH_Writer.[CCH_Writer.{out = sc.own_body}];
+  for i: 0..<od_cnt {
+    dr := sc.own_decls[i];
+    CCH_w_str(ow[..], "decl\t");
+    CCR_escape_field(ow[..], CCR_span_str(pool_s, dr.kind));
+    CCH_w_byte(ow[..], 9);
+    CCR_escape_field(ow[..], CCR_span_str(pool_s, dr.name));
+    CCH_w_byte(ow[..], 9);
+    CCR_escape_field(ow[..], CCR_span_str(pool_s, dr.key));
+    CCH_w_byte(ow[..], 9);
+    CCH_w_str(ow[..], dr.iface);
+    CCH_w_byte(ow[..], 9);
+    CCH_w_str(ow[..], dr.body);
+    CCH_w_byte(ow[..], 10);
+  }
+  if ow[0].overflow { return false; }
+  own_text := cast(string)sc.own_body[0..<ow[0].at];
+  od_st := [1]CCH_Hasher.[CCH_hasher_raw()];
+  CCH_put_bytes(od_st[..], "coax.own-decls.v1\n");
+  CCH_put_bytes(od_st[..], own_text);
+  act_dig: [64]u8;
+  _ = CCH_finish(od_st[..], act_dig[..]);
+  if cast(string)act_dig[..] != own_digest { return false; }
+
+  return CCR_admit_unit_reads_check(
+    meta_units, at, opts, closure, dep_inputs, sc, pat[..],
+    ru_cnt, sp_cnt, eb_cnt, rd_cnt, own_text,
+    new_ud_key_out, new_ud_rec_out, new_ud_len_out
+  );
+}
+
+CCR_find_dep_input :: (dep_inputs: [] const CCR_DepInput, u: int) -> int #effects(reads, traps) {
+  for i: 0..<dep_inputs.count {
+    if cast(int)dep_inputs[i].unit_idx == u { return i; }
+  }
+  return -1;
+}
+
+CCR_expected_bind_cnt :: (pool: string, exp_binds: [] const CCR_ParsedBind, rel_s: string, id_s: string) -> u32 #effects(reads, traps) {
+  ans: u32 = 0;
+  for i: 0..<exp_binds.count {
+    eb := exp_binds[i];
+    if CCR_span_str(pool, eb.rel) == rel_s && CCR_span_str(pool, eb.id) == id_s {
+      ans = eb.cnt;
+    }
+  }
+  return ans;
+}
+
+CCR_admit_unit_reads_check :: (
+  meta_units: [] const CCR_UnitMeta,
+  at: int,
+  opts: CCR_LibOpts,
+  closure: [] const s32,
+  dep_inputs: [] const CCR_DepInput,
+  sc: CCR_AdmitScratch,
+  pat: []int,
+  ru_cnt: int,
+  sp_cnt: int,
+  eb_cnt: int,
+  rd_cnt: int,
+  own_text: string,
+  new_ud_key_out: []u8,
+  new_ud_rec_out: []u8,
+  new_ud_len_out: []int
+) -> bool #effects(all) {
+  base := CCR_base_dir(meta_units[at].canonical);
+  rel_buf: [2048]u8;
+  dep_cnt := [1]int.[0];
+  non_at := 0;
+  for ci: 0..<closure.count {
+    u := cast(int)closure[ci];
+    if u == at { continue; }
+    if u < 0 || u >= meta_units.count || !CC_is_hex64(meta_units[u].token_sum) { return false; }
+    non_at += 1;
+    rw := [1]CCH_Writer.[CCH_Writer.{out = rel_buf[..]}];
+    if !CCR_rel_path(meta_units[u].canonical, base, rw[..]) { return false; }
+    rel_s := cast(string)rel_buf[0..<rw[0].at];
+    pool_s := cast(string)sc.unesc_pool;
+    ri := -1;
+    for k: 0..<ru_cnt {
+      if sc.rec_units[k].unit_idx < 0 && CCR_span_str(pool_s, sc.rec_units[k].rel) == rel_s {
+        ri = k;
+        break;
+      }
+    }
+    if ri < 0 { return false; }
+    sc.rec_units[ri].unit_idx = u;
+    if meta_units[u].token_sum == sc.rec_units[ri].sum { continue; }
+
+    di := CCR_find_dep_input(dep_inputs, u);
+    if di < 0 || !dep_inputs[di].verdict_passed { return false; }
+    dbr: [2]int;
+    if !CCR_verify_record(dep_inputs[di].ud_raw, "coax.unit-decls.v1", dep_inputs[di].ud_key, dbr[..]) {
+      return false;
+    }
+    d_off := dep_cnt[0];
+    if !CCR_parse_unit_decls_body(dep_inputs[di].ud_raw[dbr[0]..<dbr[1]], sc.unesc_pool, pat, sc.dep_decls, dep_cnt[..]) {
+      return false;
+    }
+    d_end := dep_cnt[0];
+    sc.rec_units[ri].changed = true;
+    sc.rec_units[ri].dep_off = d_off;
+    sc.rec_units[ri].dep_end = d_end;
+
+    for si: 0..<sp_cnt {
+      id_s := CCR_span_str(pool_s, sc.spelled[si]);
+      exp_c := CCR_expected_bind_cnt(pool_s, sc.exp_binds[0..<eb_cnt], rel_s, id_s);
+      act_c: u32 = 0;
+      for dk: d_off..<d_end {
+        if CCR_span_str(pool_s, sc.dep_decls[dk].name) == id_s { act_c += 1; }
+      }
+      if act_c != exp_c { return false; }
+    }
+  }
+  if non_at != ru_cnt { return false; }
+
+  pool_fin := cast(string)sc.unesc_pool;
+  for i: 0..<rd_cnt {
+    r := sc.reads[i];
+    r_rel := CCR_span_str(pool_fin, r.rel);
+    ri := -1;
+    for k: 0..<ru_cnt {
+      if CCR_span_str(pool_fin, sc.rec_units[k].rel) == r_rel { ri = k; break; }
+    }
+    if ri < 0 { return false; }
+    uchg := sc.rec_units[ri].changed;
+    m_idx := -1;
+    if uchg {
+      rk := CCR_span_str(pool_fin, r.kind);
+      rkey := CCR_span_str(pool_fin, r.key);
+      for dk: sc.rec_units[ri].dep_off..<sc.rec_units[ri].dep_end {
+        dd := sc.dep_decls[dk];
+        if CCR_span_str(pool_fin, dd.kind) == rk && CCR_span_str(pool_fin, dd.key) == rkey {
+          m_idx = dk;
+        }
+      }
+    }
+    found := m_idx >= 0;
+    imatch := found && sc.dep_decls[m_idx].iface == r.iface;
+    bmatch := found && sc.dep_decls[m_idx].body == r.body;
+    if !CC_read_row_admit(uchg, true, true, found, imatch, r.needs_body, bmatch) {
+      return false;
+    }
+  }
+
+  if CCR_make_unit_decls_key(meta_units, at, opts, closure, new_ud_key_out) == 67 {
+    new_ud_len_out[0] = CCR_sign_record("coax.unit-decls.v1", cast(string)new_ud_key_out[0..<67], own_text, new_ud_rec_out);
+  }
+  return true;
+}
+
+#test "CCR_cache_disabled, CCR_is_near, CCR_mem_ok, and CCR_parse_u64 enforce exact boundaries" {
+  #assert !CCR_cache_disabled(false, "", "", "");
+  #assert !CCR_cache_disabled(false, "1", "0", "0");
+  #assert CCR_cache_disabled(true, "", "", "");
+  #assert CCR_cache_disabled(false, "0", "", "");
+  #assert CCR_cache_disabled(false, "off", "", "");
+  #assert CCR_cache_disabled(false, "false", "", "");
+  #assert CCR_cache_disabled(false, "", "1", "");
+  #assert CCR_cache_disabled(false, "", "", "1");
+
+  #assert !CCR_is_near(100, 0, 75) && !CCR_is_near(100, 100, 0);
+  #assert !CCR_is_near(99, 100, 100) && CCR_is_near(100, 100, 100) && CCR_is_near(100, 100, 101);
+  #assert !CCR_is_near(75, 100, 75) && CCR_is_near(76, 100, 75);
+  #assert !CCR_is_near(78, 104, 75) && CCR_is_near(79, 104, 75);
+  max_u: u64 = 0xFFFFFFFFFFFFFFFF;
+  half_u: u64 = 9223372036854775807;
+  #assert !CCR_is_near(half_u, max_u, 50) && CCR_is_near(half_u + 1, max_u, 50);
+
+  #assert CCR_mem_ok(20, 55, 100, 75);
+  #assert !CCR_mem_ok(20, 56, 100, 75);
+  #assert !CCR_mem_ok(100, 0, 100, 75) && !CCR_mem_ok(20, 80, 100, 75);
+  #assert !CCR_mem_ok(101, 0, 100, 75);
+  #assert !CCR_mem_ok(80, 21, 100, 100);
+  #assert !CCR_mem_ok(max_u - 5, 10, max_u - 2, 75);
+
+  uv: [1]u64;
+  #assert !CCR_parse_u64("", uv[..]) && !CCR_parse_u64("1", uv[0..<0]);
+  #assert !CCR_parse_u64("/", uv[..]) && !CCR_parse_u64(":", uv[..]);
+  #assert CCR_parse_u64("0", uv[..]) && uv[0] == 0;
+  #assert CCR_parse_u64("9876543210", uv[..]) && uv[0] == 9876543210;
+  #assert CCR_parse_u64("18446744073709551615", uv[..]) && uv[0] == max_u;
+  #assert !CCR_parse_u64("18446744073709551616", uv[..]);
+  #assert !CCR_parse_u64("18446744073709551620", uv[..]);
+}
+
+#test "CCR_escape_field, CCR_unescape_field, CCR_unesc_into, and CCR_split_tabs round-trip and reject malformed escapes" {
+  #assert CCR_hex_digit(0) == 48 && CCR_hex_digit(9) == 57 && CCR_hex_digit(10) == 97 && CCR_hex_digit(15) == 102;
+  #assert CCR_hex_val(47) == -1 && CCR_hex_val(48) == 0 && CCR_hex_val(57) == 9 && CCR_hex_val(58) == -1;
+  #assert CCR_hex_val(96) == -1 && CCR_hex_val(97) == 10 && CCR_hex_val(102) == 15 && CCR_hex_val(103) == -1;
+
+  raw_in := [9]u8.[0, 9, 10, 31, 32, 92, 126, 127, 171];
+  ebuf: [64]u8;
+  ew := [1]CCH_Writer.[CCH_Writer.{out = ebuf[..]}];
+  CCR_escape_field(ew[..], cast(string)raw_in[..]);
+  esc := cast(string)ebuf[0..<ew[0].at];
+  #assert esc == "\\x00\\x09\\x0a\\x1f \\x5c~\\x7f\xab";
+
+  ubuf: [16]u8;
+  ulen := CCR_unescape_field(esc, ubuf[..]);
+  #assert ulen == 9 && cast(string)ubuf[0..<ulen] == cast(string)raw_in[..];
+  tiny: [1]u8;
+  #assert CCR_unescape_field("a", tiny[..]) == 1 && CCR_unescape_field("ab", tiny[..]) == -1;
+  #assert CCR_unescape_field("\\x6", ubuf[..]) == -1 && CCR_unescape_field("\\y61", ubuf[..]) == -1;
+  #assert CCR_unescape_field("\\xg1", ubuf[..]) == -1 && CCR_unescape_field("\\x1g", ubuf[..]) == -1;
+
+  pool: [8]u8;
+  at := [1]int.[0];
+  sp: [1]CCR_Span;
+  #assert CCR_unesc_into("", pool[..], at[..], sp[..]) && at[0] == 0 && sp[0].len == 0;
+  #assert CCR_unesc_into("a", pool[..], at[..], sp[..]) && at[0] == 1 && sp[0].len == 1;
+  at[0] = 0;
+  #assert CCR_unesc_into("hi\\x21", pool[..], at[..], sp[..]) && at[0] == 3;
+  #assert CCR_span_str(cast(string)pool[0..<at[0]], sp[0]) == "hi!";
+  #assert !CCR_unesc_into("toolongfield", pool[..], at[..], sp[..]);
+
+  fs: [3]int; fl: [3]int;
+  #assert CCR_split_tabs("a", fs[0..<0], fl[0..<0]) == -1;
+  #assert CCR_split_tabs("abc", fs[0..<1], fl[0..<1]) == 1 && fs[0] == 0 && fl[0] == 3;
+  #assert CCR_split_tabs("a\tb", fs[0..<1], fl[0..<1]) == -1;
+  #assert CCR_split_tabs("\tb", fs[..], fl[..]) == 2 && fl[0] == 0 && fs[1] == 1 && fl[1] == 1;
+  #assert CCR_split_tabs("a\tb\tc", fs[..], fl[..]) == 3 && fs[1] == 2 && fl[1] == 1 && fs[2] == 4 && fl[2] == 1;
+  #assert CCR_split_tabs("a\tb\tc\td", fs[..], fl[..]) == -1;
+  #assert CCR_split_tabs("a\tb\tc\td\te", fs[..], fl[..]) == -1;
+  #assert CCR_split_tabs("", fs[..], fl[..]) == 1 && fs[0] == 0 && fl[0] == 0;
+}
+
+#test "CCR_base_dir, CCR_split_slash, and CCR_rel_path compute exact lexical relative paths" {
+  #assert CCR_base_dir("") == "" && CCR_base_dir("file.coax") == "";
+  #assert CCR_base_dir("/root.coax") == "/" && CCR_base_dir("/a/") == "/a" && CCR_base_dir("/a/b/c.coax") == "/a/b";
+
+  ss: [2]int; sl: [2]int;
+  #assert CCR_split_slash("/", ss[..], sl[..]) == 0;
+  #assert CCR_split_slash("a", ss[..], sl[..]) == 1 && ss[0] == 0 && sl[0] == 1;
+  #assert CCR_split_slash("ab", ss[..], sl[..]) == 1 && ss[0] == 0 && sl[0] == 2;
+  #assert CCR_split_slash("a/bc/", ss[..], sl[..]) == 2 && ss[0] == 0 && sl[0] == 1 && ss[1] == 2 && sl[1] == 2;
+  #assert CCR_split_slash("/a//b/", ss[..], sl[..]) == 2 && ss[0] == 1 && sl[0] == 1 && ss[1] == 4 && sl[1] == 1;
+  #assert CCR_split_slash("/a/b/c", ss[..], sl[..]) == -1 && CCR_split_slash("/a/b/c/", ss[..], sl[..]) == -1;
+  #assert CCR_split_slash("/a/b", ss[0..<1], sl[0..<1]) == -1;
+
+  rbuf: [64]u8;
+  rw := [1]CCH_Writer.[CCH_Writer.{out = rbuf[..]}];
+  #assert CCR_rel_path("/w/a/b", "/w/a/b", rw[..]) && cast(string)rbuf[0..<rw[0].at] == ".";
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert CCR_rel_path("/", "/a", rw[..]) && cast(string)rbuf[0..<rw[0].at] == "..";
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert CCR_rel_path("/a", "/", rw[..]) && cast(string)rbuf[0..<rw[0].at] == "a";
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert CCR_rel_path("/x", "/y", rw[..]) && cast(string)rbuf[0..<rw[0].at] == "../x";
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert CCR_rel_path("/w/dep/x.coax", "/w/app/sub", rw[..]) && cast(string)rbuf[0..<rw[0].at] == "../../dep/x.coax";
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert CCR_rel_path("/w/app/sub/x.coax", "/w/app", rw[..]) && cast(string)rbuf[0..<rw[0].at] == "sub/x.coax";
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert CCR_rel_path("rel.coax", "/w", rw[..]) && cast(string)rbuf[0..<rw[0].at] == "rel.coax";
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert CCR_rel_path("/w/x", "rel", rw[..]) && cast(string)rbuf[0..<rw[0].at] == "/w/x";
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert CCR_rel_path("", "/w", rw[..]) && rw[0].at == 0;
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert CCR_rel_path("/w", "", rw[..]) && cast(string)rbuf[0..<rw[0].at] == "/w";
+  rw[0] = CCH_Writer.{out = rbuf[0..<2]};
+  #assert !CCR_rel_path("rel.coax", "/w", rw[..]);
+  rw[0] = CCH_Writer.{out = rbuf[0..<2]};
+  #assert !CCR_rel_path("/w/dep/x.coax", "/w/app", rw[..]);
+
+  deep: [258]u8;
+  for i: 0..<129 { deep[i * 2] = 47; deep[i * 2 + 1] = 97; }
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert CCR_rel_path(cast(string)deep[0..<256], cast(string)deep[0..<256], rw[..]);
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert !CCR_rel_path(cast(string)deep[..], "/a", rw[..]);
+  rw[0] = CCH_Writer.{out = rbuf[..]};
+  #assert !CCR_rel_path("/a", cast(string)deep[..], rw[..]);
+}
+
+#test "CCR_sign_record, CCR_verify_record, CCR_cc_toolchain_hash, and prove verdicts authenticate framing" {
+  out: [256]u8;
+  br: [2]int;
+  #assert CCR_sign_record("", "k", "", out[..]) == 0 && CCR_sign_record("s", "", "", out[..]) == 0;
+  #assert CCR_sign_record("s", "k", "", out[0..<79]) == 0;
+  #assert CCR_sign_record("s", "k", "abc\n", out[0..<83]) == 0 && CCR_sign_record("s", "k", "abc\n", out[0..<84]) == 84;
+  n0 := CCR_sign_record("s", "k", "", out[0..<80]);
+  #assert n0 == 80 && CCR_verify_record(cast(string)out[0..<80], "s", "k", br[..]) && br[0] == 8 && br[1] == 8;
+  #assert !CCR_verify_record(cast(string)out[0..<80], "s", "k", br[0..<1]);
+  #assert !CCR_verify_record(cast(string)out[0..<80], "", "k", br[..]);
+  #assert !CCR_verify_record(cast(string)out[0..<80], "s", "", br[..]);
+  #assert !CCR_verify_record(cast(string)out[0..<79], "s", "k", br[..]);
+  #assert !CCR_verify_record("s\nkey\tk\n", "s", "k", br[..]);
+
+  n1 := CCR_sign_record("coax.unit-decls.v1", "ud-abc", "row\t1\n", out[..]);
+  #assert n1 > 80 && CCR_verify_record(cast(string)out[0..<n1], "coax.unit-decls.v1", "ud-abc", br[..]);
+  #assert cast(string)out[br[0]..<br[1]] == "row\t1\n";
+  #assert !CCR_verify_record(cast(string)out[0..<n1], "coax.unit-reads.v1", "ud-abc", br[..]);
+  #assert !CCR_verify_record(cast(string)out[0..<n1], "coax.unit-decls.v1", "ud-abd", br[..]);
+
+  bad: [256]u8;
+  for i: 0..<n1 { bad[i] = out[i]; }
+  bad[n1 - 2] = ifx bad[n1 - 2] == 97 then 98 else 97;
+  #assert !CCR_verify_record(cast(string)bad[0..<n1], "coax.unit-decls.v1", "ud-abc", br[..]);
+  bad[n1 - 2] = 65; // uppercase hex
+  #assert !CCR_verify_record(cast(string)bad[0..<n1], "coax.unit-decls.v1", "ud-abc", br[..]);
+  bad[n1 - 2] = out[n1 - 2];
+  bad[n1 - 1] = 32; // missing trailing newline
+  #assert !CCR_verify_record(cast(string)bad[0..<n1], "coax.unit-decls.v1", "ud-abc", br[..]);
+  bad[n1 - 1] = 10;
+  bad[n1 - 72] = 88; // corrupt "sha256\t"
+  #assert !CCR_verify_record(cast(string)bad[0..<n1], "coax.unit-decls.v1", "ud-abc", br[..]);
+  bad[n1 - 72] = out[n1 - 72];
+  bad[n1 - 73] = 65; // corrupt newline before footer
+  #assert !CCR_verify_record(cast(string)bad[0..<n1], "coax.unit-decls.v1", "ud-abc", br[..]);
+  bad[n1 - 73] = 10;
+  bad[19] = 88; // corrupt "\nkey\t"
+  #assert !CCR_verify_record(cast(string)bad[0..<n1], "coax.unit-decls.v1", "ud-abc", br[..]);
+  bad[19] = out[19];
+  bad[br[0] - 1] = 9; // corrupt newline after key
+  #assert !CCR_verify_record(cast(string)bad[0..<n1], "coax.unit-decls.v1", "ud-abc", br[..]);
+
+  dcs := [1]CCR_DevClangStat.[CCR_DevClangStat.{path = "/dev/clang1", size = 12345, mtime_sec = 67890}];
+  tc_hex: [64]u8;
+  a64 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  #assert !CCR_cc_toolchain_hash("cc=clang\nmode=auto", "/usr/bin/clang", a64, dcs[..], tc_hex[0..<63]);
+  #assert CCR_cc_toolchain_hash("cc=clang\nmode=auto", "/usr/bin/clang", a64, dcs[..], tc_hex[..]);
+  #assert cast(string)tc_hex[..] == "f63316712a5036d81f5d7c96892f2a510b4590e320f86416ddf7c91719c03a64";
+
+  pv_buf: [256]u8;
+  #assert CCR_sign_prove_verdict("", 3, 99, pv_buf[..]) == 0;
+  pvn := CCR_sign_prove_verdict("pv1-k", 3, 99, pv_buf[..]);
+  pv_out: [2]u64;
+  #assert pvn > 0 && CCR_load_prove_verdict(cast(string)pv_buf[0..<pvn], "pv1-k", pv_out[..]);
+  #assert pv_out[0] == 3 && pv_out[1] == 99;
+  #assert !CCR_load_prove_verdict(cast(string)pv_buf[0..<pvn], "pv1-k", pv_out[0..<1]);
+  #assert !CCR_load_prove_verdict(cast(string)pv_buf[0..<pvn], "pv1-x", pv_out[..]);
+  fn1 := CCR_sign_record("coax.prove-verdict.v1", "pv1-k", "note\nstatus\tFAILED\n", pv_buf[..]);
+  #assert !CCR_load_prove_verdict(cast(string)pv_buf[0..<fn1], "pv1-k", pv_out[..]);
+  fn2 := CCR_sign_record("coax.prove-verdict.v1", "pv1-k", "status\tPROVED\nobligations\tx\n", pv_buf[..]);
+  #assert !CCR_load_prove_verdict(cast(string)pv_buf[0..<fn2], "pv1-k", pv_out[..]);
+  fn3 := CCR_sign_record("coax.prove-verdict.v1", "pv1-k", "status\tPROVED\nsteps\tx\n", pv_buf[..]);
+  #assert !CCR_load_prove_verdict(cast(string)pv_buf[0..<fn3], "pv1-k", pv_out[..]);
+  fn4 := CCR_sign_record("coax.prove-verdict.v1", "pv1-k", "\nstatus\tPROVED\nextra\t1\t2\nother\t9\n", pv_buf[..]);
+  #assert CCR_load_prove_verdict(cast(string)pv_buf[0..<fn4], "pv1-k", pv_out[..]) && pv_out[0] == 0 && pv_out[1] == 0;
+}
+
+#test "CCR_make_check_key, CCR_sign_check_verdict, and CCR_load_check_verdict enforce closure and resource admission" {
+  types := [3]AG_Type.[
+    AG_Type.{},
+    AG_Type.{kind = AG_KIND_VOID},
+    AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true}
+  ];
+  nodes := [10]AG_Node.[
+    AG_Node.{},
+    AG_Node.{kind = AG_TAG_FILE, head = 2},
+    AG_Node.{kind = AG_TAG_PROC, name = "p_zeta", type = 1, b = 5, next = 9, loc = AG_Loc.{offset = 10}, end_offset = 20},
+    AG_Node.{kind = AG_TAG_PROC, name = "p_alpha", type = 1, b = 5, next = 4, loc = AG_Loc.{offset = 30}, end_offset = 40},
+    AG_Node.{kind = AG_TAG_CONSTANT, name = "K0", type = 2, a = 6, next = 7, loc = AG_Loc.{offset = 50}, end_offset = 60},
+    AG_Node.{kind = AG_TAG_STMT_BLOCK, loc = AG_Loc.{offset = 15}},
+    AG_Node.{kind = AG_TAG_EXPR_INT, value = 7, type = 2, loc = AG_Loc.{offset = 55}},
+    AG_Node.{kind = AG_TAG_CHECK, name = "chk0", a = 8, value = 500, width = 12, loc = AG_Loc.{offset = 70}, end_offset = 90},
+    AG_Node.{kind = AG_TAG_PROC, name = "__check_0", type = 1, b = 5, loc = AG_Loc.{offset = 70}, end_offset = 90},
+    AG_Node.{kind = AG_TAG_PROC, name = "p_mid", type = 1, b = 5, next = 3, loc = AG_Loc.{offset = 22}, end_offset = 28}
+  ];
+  units := [1]AG_Unit.[AG_Unit.{path = "u0.coax", tree_path = "u0.coax", module_name = "m", begin = 0, end_offset = 200}];
+  gens: [1]CCH_GenRegion;
+  ulex := [1]CCH_UnitLex.[CCH_UnitLex.{}];
+
+  decls: [8]CCH_Decl; cslots: [4]int; nslot: [16]int; tstate: [8]u8; thash: [512]u8;
+  ih: [512]u8; bh: [512]u8; keys: [512]u8; vep: [32]int; deps: [32]int; idxs: [8]int; hdr: [1]CCH_Header;
+  tbl := CCH_Table.{
+    decls = decls[..], check_slots = cslots[..], node_slot = nslot[..], type_state = tstate[..],
+    type_hashes = thash[..], iface_hashes = ih[..], body_hashes = bh[..], key_pool = keys[..],
+    visit_epoch = vep[..], dep_scratch = deps[..], idx_scratch = idxs[..], hdr = hdr[..]
+  };
+  #assert CCH_build_table(nodes[..], types[..], units[..], gens[0..<0], ulex[..], tbl);
+
+  opts := CCR_CheckKeyOpts.{
+    compiler_sha = "csha", cc_id = "ccsha", native_key = ":nat", wrapping = true, development = false,
+    profile_identity = 3, file_library = true, metal = false, cuda = false, metal_compute = false,
+    quantity_device = false, freestanding = false, no_float = false, bpf = false,
+    file_run_steps = 100, opts_run_steps = 200, run_steps_given = true, near_pct = 75,
+    traversal_limit = 1000, max_steps = 999, slot_lim = 50, cont_lim = 60, str_lim = 70
+  };
+  sched := [2]s32.[7, 9];
+  k1: [67]u8; k2: [67]u8;
+  #assert CCR_make_check_key(nodes[..], tbl, 0, opts, sched[..], k1[0..<66]) == 0;
+  #assert CCR_make_check_key(nodes[..], tbl, -1, opts, sched[..], k1[..]) == 0;
+  #assert CCR_make_check_key(nodes[..], tbl, 1, opts, sched[..], k1[..]) == 0;
+  bad_o := opts; bad_o.compiler_sha = "";
+  #assert CCR_make_check_key(nodes[..], tbl, 0, bad_o, sched[..], k1[..]) == 0;
+  bad_o = opts; bad_o.cc_id = "";
+  #assert CCR_make_check_key(nodes[..], tbl, 0, bad_o, sched[..], k1[..]) == 0;
+  #assert CCR_make_check_key(nodes[..], tbl, 0, opts, sched[..], k1[..]) == 67 && cast(string)k1[0..<3] == "cv-";
+  base_k := cast(string)k1[..];
+
+  // Perturb every single field encoded into coax.check-verdict.v1
+  for fi: 0..<24 {
+    po := opts;
+    if fi == 0 { po.compiler_sha = "csha2"; }
+    else if fi == 1 { po.cc_id = "ccsha2"; }
+    else if fi == 2 { po.native_key = ":nat2"; }
+    else if fi == 3 { po.wrapping = false; }
+    else if fi == 4 { po.development = true; }
+    else if fi == 5 { po.profile_identity = 4; }
+    else if fi == 6 { po.file_library = false; }
+    else if fi == 7 { po.metal = true; }
+    else if fi == 8 { po.cuda = true; }
+    else if fi == 9 { po.metal_compute = true; }
+    else if fi == 10 { po.quantity_device = true; }
+    else if fi == 11 { po.freestanding = true; }
+    else if fi == 12 { po.no_float = true; }
+    else if fi == 13 { po.bpf = true; }
+    else if fi == 14 { po.file_run_steps = 101; }
+    else if fi == 15 { po.opts_run_steps = 201; }
+    else if fi == 16 { po.run_steps_given = false; }
+    else if fi == 17 { po.near_pct = 76; }
+    else if fi == 18 { po.traversal_limit = 1001; }
+    else if fi == 19 { po.slot_lim = 51; }
+    else if fi == 20 { po.cont_lim = 61; }
+    else if fi == 21 { po.str_lim = 71; }
+    else if fi == 22 { po.max_steps = 888; }
+    else { po.max_steps = 999; }
+    ns := nodes;
+    if fi >= 22 { ns[7].value = 0; }
+    #assert CCR_make_check_key(ns[..], tbl, 0, po, sched[..], k2[..]) == 67 && cast(string)k2[..] != base_k;
+  }
+  sched_a := [2]s32.[8, 9]; sched_b := [2]s32.[7, 10];
+  #assert CCR_make_check_key(nodes[..], tbl, 0, opts, sched_a[..], k2[..]) == 67 && cast(string)k2[..] != base_k;
+  #assert CCR_make_check_key(nodes[..], tbl, 0, opts, sched_b[..], k2[..]) == 67 && cast(string)k2[..] != base_k;
+  #assert CCR_make_check_key(nodes[..], tbl, 0, opts, sched[0..<1], k2[..]) == 67 && cast(string)k2[..] != base_k;
+  nodes_v1 := nodes; nodes_v1[7].value = 1;
+  nodes_v0 := nodes; nodes_v0[7].value = 0;
+  opts_m1 := opts; opts_m1.max_steps = 1;
+  opts_m2 := opts; opts_m2.max_steps = 2;
+  k3: [67]u8;
+  #assert CCR_make_check_key(nodes_v1[..], tbl, 0, opts_m1, sched[..], k2[..]) == 67;
+  #assert CCR_make_check_key(nodes_v0[..], tbl, 0, opts_m1, sched[..], k3[..]) == 67 && cast(string)k2[..] != cast(string)k3[..];
+  #assert CCR_make_check_key(nodes_v0[..], tbl, 0, opts_m2, sched[..], k2[..]) == 67 && cast(string)k2[..] != cast(string)k3[..];
+  nodes_t1 := nodes; nodes_t1[7].rel_tol_bits = 1; nodes_t1[7].width = 1;
+  nodes_t2 := nodes; nodes_t2[7].rel_tol_bits = 1; nodes_t2[7].width = 2;
+  #assert CCR_make_check_key(nodes_t1[..], tbl, 0, opts, sched[..], k2[..]) == 67;
+  #assert CCR_make_check_key(nodes_t2[..], tbl, 0, opts, sched[..], k3[..]) == 67 && cast(string)k2[..] == cast(string)k3[..];
+  nodes_t1[7].rel_tol_bits = 0; nodes_t2[7].rel_tol_bits = 0;
+  #assert CCR_make_check_key(nodes_t1[..], tbl, 0, opts, sched[..], k2[..]) == 67;
+  #assert CCR_make_check_key(nodes_t2[..], tbl, 0, opts, sched[..], k3[..]) == 67 && cast(string)k2[..] != cast(string)k3[..];
+
+  // Golden vector on CCR_make_check_key (locks length prefix & iface/body hash order)
+  csl := tbl.check_slots[0];
+  old_ih: [64]u8; old_bh: [64]u8;
+  for i: 0..<64 {
+    old_ih[i] = ih[csl * 64 + i]; old_bh[i] = bh[csl * 64 + i];
+    ih[csl * 64 + i] = 97; bh[csl * 64 + i] = 98;
+  }
+  #assert CCR_make_check_key(nodes[..], tbl, 0, opts, sched[..], k2[..]) == 67;
+  #assert cast(string)k2[..] == "cv-c38feceb5fe382e1f80c7cadf6a3c23c0a1676f50180fea71d1a6179843acd51";
+  bh[csl * 64] = 99;
+  #assert CCR_make_check_key(nodes[..], tbl, 0, opts, sched[..], k3[..]) == 67 && cast(string)k3[..] != cast(string)k2[..];
+  for i: 0..<64 { ih[csl * 64 + i] = old_ih[i]; bh[csl * 64 + i] = old_bh[i]; }
+
+  sc_slots: [8]int;
+  ids_in := [5]int.[0, 2, 9, 3, 9];
+  id_neg := [1]int.[-1]; id_16 := [1]int.[16]; id_5 := [1]int.[5]; id_4 := [1]int.[4]; id_39 := [2]int.[3, 9];
+  #assert CCR_collect_sorted_proc_slots(tbl, ids_in[0..<1], sc_slots[..]) == 0;
+  un := CCR_collect_sorted_proc_slots(tbl, ids_in[..], sc_slots[..]);
+  #assert un == 3 && tbl.decls[sc_slots[0]].node_id == 3 && tbl.decls[sc_slots[1]].node_id == 9 && tbl.decls[sc_slots[2]].node_id == 2;
+  #assert CCR_collect_sorted_proc_slots(tbl, id_neg[..], sc_slots[..]) == -1;
+  #assert CCR_collect_sorted_proc_slots(tbl, id_16[..], sc_slots[..]) == -1;
+  #assert CCR_collect_sorted_proc_slots(tbl, id_5[..], sc_slots[..]) == -1;
+  #assert CCR_collect_sorted_proc_slots(tbl, id_4[..], sc_slots[..]) == -1;
+  #assert CCR_collect_sorted_proc_slots(tbl, id_39[..], sc_slots[0..<1]) == -1;
+
+  v_in := CCR_CheckVerdict.{
+    cases = 10, steps = 75, budget = 100, was_native = true,
+    delta_slots = 50, delta_containers = 600, delta_strings = 7000
+  };
+  b_sc: [512]u8; rec_buf: [1024]u8;
+  key_s := base_k;
+  #assert CCR_sign_check_verdict("", tbl, v_in, ids_in[..], id_39[..], 75, sc_slots[..], b_sc[..], rec_buf[..]) == 0;
+  v_near := v_in; v_near.steps = 76;
+  #assert CCR_sign_check_verdict(key_s, tbl, v_near, ids_in[..], id_39[..], 75, sc_slots[..], b_sc[..], rec_buf[..]) == 0;
+  #assert CCR_sign_check_verdict(key_s, tbl, v_in, id_4[..], id_39[..], 75, sc_slots[..], b_sc[..], rec_buf[..]) == 0;
+  #assert CCR_sign_check_verdict(key_s, tbl, v_in, ids_in[..], id_4[..], 75, sc_slots[..], b_sc[..], rec_buf[..]) == 0;
+  #assert CCR_sign_check_verdict(key_s, tbl, v_in, ids_in[..], id_39[..], 75, sc_slots[..], b_sc[0..<8], rec_buf[..]) == 0;
+
+  rn := CCR_sign_check_verdict(key_s, tbl, v_in, ids_in[..], id_39[..], 75, sc_slots[..], b_sc[..], rec_buf[..]);
+  #assert rn > 80;
+  raw_v := cast(string)rec_buf[0..<rn];
+  ubuf: [256]u8; ex_out: [4]int; cm_out: [4]int; v_out: [1]CCR_CheckVerdict;
+  #assert !CCR_load_check_verdict(raw_v, key_s, tbl, false, false, false, true, 10, 100, 10, 1000, 10, 10000, 75, ubuf[..], ex_out[..], cm_out[..], v_out[0..<0]);
+  #assert !CCR_load_check_verdict(raw_v, "wrong", tbl, false, false, false, true, 10, 100, 10, 1000, 10, 10000, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert CCR_load_check_verdict(raw_v, key_s, tbl, false, false, false, true, 10, 100, 10, 1000, 10, 10000, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert v_out[0].cases == 10 && v_out[0].steps == 75 && v_out[0].budget == 100 && v_out[0].was_native;
+  #assert v_out[0].delta_slots == 50 && v_out[0].delta_containers == 600 && v_out[0].delta_strings == 7000;
+  #assert v_out[0].exec_count == 3 && ex_out[0] == 3 && ex_out[1] == 9 && ex_out[2] == 2;
+  #assert v_out[0].commit_count == 2 && cm_out[0] == 3 && cm_out[1] == 9;
+  #assert CCR_load_check_verdict(raw_v, key_s, tbl, false, false, false, false, 999, 1, 999, 1, 999, 1, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert !CCR_load_check_verdict(raw_v, key_s, tbl, true, false, false, false, 0, 100, 0, 100, 0, 100, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert !CCR_load_check_verdict(raw_v, key_s, tbl, false, true, false, false, 0, 100, 0, 100, 0, 100, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert !CCR_load_check_verdict(raw_v, key_s, tbl, false, false, true, false, 0, 100, 0, 100, 0, 100, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert !CCR_load_check_verdict(raw_v, key_s, tbl, false, false, false, true, 26, 100, 0, 1000, 0, 10000, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert !CCR_load_check_verdict(raw_v, key_s, tbl, false, false, false, true, 0, 100, 151, 1000, 0, 10000, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert !CCR_load_check_verdict(raw_v, key_s, tbl, false, false, false, true, 0, 100, 0, 1000, 501, 10000, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert !CCR_load_check_verdict(raw_v, key_s, tbl, false, false, false, false, 0, 100, 0, 100, 0, 100, 74, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert !CCR_load_check_verdict(raw_v, key_s, tbl, false, false, false, false, 0, 100, 0, 100, 0, 100, 75, ubuf[..], ex_out[0..<2], cm_out[..], v_out[..]);
+  #assert !CCR_load_check_verdict(raw_v, key_s, tbl, false, false, false, false, 0, 100, 0, 100, 0, 100, 75, ubuf[..], ex_out[..], cm_out[0..<1], v_out[..]);
+
+  v0 := v_in; v0.was_native = false; v0.budget = 0; v0.steps = 9999;
+  rn0 := CCR_sign_check_verdict(key_s, tbl, v0, ids_in[0..<0], ids_in[0..<0], 75, sc_slots[..], b_sc[..], rec_buf[..]);
+  #assert rn0 > 80 && CCR_load_check_verdict(cast(string)rec_buf[0..<rn0], key_s, tbl, false, false, false, false, 0, 100, 0, 100, 0, 100, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  #assert !v_out[0].was_native && v_out[0].budget == 0;
+
+  // Empty-key proc slot boundary (ul == 0, nid == 1 vs nid == 0)
+  saved_d0 := decls[0]; saved_ns1 := nslot[1];
+  decls[0] = CCH_Decl.{node_id = 1, kind = CCH_DK_PROC, key_off = 0, key_len = 0};
+  nslot[1] = 0;
+  id_one := [1]int.[1];
+  #assert CCR_collect_sorted_proc_slots(tbl, id_one[..], sc_slots[..]) == 1 && sc_slots[0] == 0;
+  nb_ek := CCR_sign_record("coax.check-verdict.v1", key_s, "meta\t1\t2\t10\t0\t0\t0\t0\nexec\t\n", rec_buf[..]);
+  #assert CCR_load_check_verdict(cast(string)rec_buf[0..<nb_ek], key_s, tbl, false, false, false, false, 0, 100, 0, 100, 0, 100, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]) && ex_out[0] == 1;
+  decls[0] = saved_d0; nslot[1] = saved_ns1;
+
+  // Malformed check-verdict bodies
+  bn := CCR_sign_record("coax.check-verdict.v1", key_s, "\nmeta\t1\t2\t10\t0\t0\t0\t0\n", rec_buf[..]);
+  #assert CCR_load_check_verdict(cast(string)rec_buf[0..<bn], key_s, tbl, false, false, false, false, 0, 100, 0, 100, 0, 100, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  bad_bodies := [16]string.[
+    "",
+    "meta\n",
+    "1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t11\t12\t13\n",
+    "meta\t1\t2\t10\t0\t0\t0\n",
+    "meta\t1\t2\t10\t0\t0\t0\t0\nmeta\t1\t2\t10\t0\t0\t0\t0\n",
+    "meta\tx\t2\t10\t0\t0\t0\t0\n",
+    "meta\t1\tx\t10\t0\t0\t0\t0\n",
+    "meta\t1\t2\tx\t0\t0\t0\t0\n",
+    "meta\t1\t2\t10\t2\t0\t0\t0\n",
+    "meta\t1\t2\t10\tx\t0\t0\t0\n",
+    "meta\t1\t2\t10\t0\tx\t0\t0\n",
+    "meta\t1\t2\t10\t0\t0\tx\t0\n",
+    "meta\t1\t2\t10\t0\t0\t0\tx\n",
+    "meta\t1\t2\t10\t0\t0\t0\t0\nexec\ta\tb\n",
+    "meta\t1\t2\t10\t0\t0\t0\t0\nexec\t\\xzz\n",
+    "meta\t1\t2\t10\t0\t0\t0\t0\nexec\tmissing\n"
+  ];
+  for bi: 0..<bad_bodies.count {
+    nb := CCR_sign_record("coax.check-verdict.v1", key_s, bad_bodies[bi], rec_buf[..]);
+    #assert !CCR_load_check_verdict(cast(string)rec_buf[0..<nb], key_s, tbl, false, false, false, false, 0, 100, 0, 100, 0, 100, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+  }
+  nb_unk := CCR_sign_record("coax.check-verdict.v1", key_s, "meta\t1\t2\t10\t0\t0\t0\t0\nbogus\t1\n", rec_buf[..]);
+  #assert !CCR_load_check_verdict(cast(string)rec_buf[0..<nb_unk], key_s, tbl, false, false, false, false, 0, 100, 0, 100, 0, 100, 75, ubuf[..], ex_out[..], cm_out[..], v_out[..]);
+}
+
+#test "CCR_make_unit_decls_key, CCR_make_unit_reads_key, CCR_build_unit_manifests, and CCR_admit_unit_reads enforce early cutoff" {
+  sum1 := "1111111111111111111111111111111111111111111111111111111111111111";
+  sum2 := "2222222222222222222222222222222222222222222222222222222222222222";
+  sum3 := "3333333333333333333333333333333333333333333333333333333333333333";
+  lopts := CCR_LibOpts.{
+    compiler_sha = "comp_sha_v1", run_steps = 1000, development = true, wrapping = false,
+    profile_identity = -2, metal = true, cuda = false, metal_compute = true, quantity_device = false,
+    lock_syscalls = true, emit_sandbox = false, sandbox_target = "macos", no_elide = true,
+    native_key = ":nat=1", check_slots = 500, traversal_limit = 900
+  };
+  mu := [2]CCR_UnitMeta.[
+    CCR_UnitMeta.{
+      canonical = "/w/pkg/main.coax", tree_path = "pkg/main.coax", module_name = "m0", script_name = "s0",
+      token_sum = sum1, load_off = 0, load_cnt = 2, alias_off = 1, alias_cnt = 2, export_off = 1, export_cnt = 2,
+      claims = true, authority = false, script_mode = 2
+    },
+    CCR_UnitMeta.{
+      canonical = "/w/dep/lib.coax", tree_path = "dep/lib.coax", module_name = "m1", script_name = "",
+      token_sum = sum2, authority = true
+    }
+  ];
+  loads := [2]CCR_LoadEdge.[CCR_LoadEdge.{target = 1, check_load = true}, CCR_LoadEdge.{target = 9, check_load = false}];
+  aliases := [3]CCR_AliasEdge.[CCR_AliasEdge.{name = "unused", target = 9}, CCR_AliasEdge.{name = "al1", target = 1}, CCR_AliasEdge.{name = "al2", target = 0}];
+  exports := [3]string.["unused_ex", "ex1", "ex2"];
+  cls := [2]s32.[0, 1];
+  udk: [67]u8; urk: [67]u8;
+  #assert CCR_closure_index(cls[..], 0) == 0 && CCR_closure_index(cls[..], 1) == 1 && CCR_closure_index(cls[..], 9) == 0xFFFFFFFF;
+  #assert CCR_make_unit_decls_key(mu[..], 0, lopts, cls[..], udk[..]) == 67;
+  #assert cast(string)udk[..] == "ud-4cd0203110e9d53f4a9b4f0509e90e89fce775ce09991137647aa91aa248d822";
+  #assert CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], 0, lopts, true, cls[..], urk[..]) == 67;
+  #assert cast(string)urk[..] == "ur-254ece79df134c258576236c66d76d1c6effd9c5f846ce95650f9b4e6b532b61";
+
+  lopts_chk := lopts; lopts_chk.check_slots = 0; lopts_chk.traversal_limit = 0;
+  urk2: [67]u8; urk3: [67]u8;
+  cls_bad := [1]s32.[2]; cls_neg := [1]s32.[-1]; cls_0 := [1]s32.[0]; cls_1 := [1]s32.[1];
+  #assert CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], 0, lopts, false, cls[..], urk2[..]) == 67 && cast(string)urk2[..] != cast(string)urk[..];
+  tb_chk: [256]u8; tw_chk := [1]CCH_Writer.[CCH_Writer.{out = tb_chk[..]}];
+  CCR_write_lib_options_tag(lopts_chk, 1, tw_chk[..]);
+  #assert cast(string)tb_chk[0..<tw_chk[0].at] == "run_steps=1000 development=1 wrapping=0 profile=-2 metal=1 cuda=0 metal_compute=1 quantity_device=0 lock_syscalls=1 emit_sandbox=0 sandbox_target=macos no_elide=1 mode=check:nat=1";
+  lopts_1 := lopts_chk; lopts_1.check_slots = 1; lopts_1.traversal_limit = 1;
+  tw_chk[0] = CCH_Writer.{out = tb_chk[..]};
+  CCR_write_lib_options_tag(lopts_1, 2, tw_chk[..]);
+  #assert cast(string)tb_chk[0..<tw_chk[0].at] == "run_steps=1000 development=1 wrapping=0 profile=-2 metal=1 cuda=0 metal_compute=1 quantity_device=0 lock_syscalls=1 emit_sandbox=0 sandbox_target=macos no_elide=1 mode=run:nat=1 check_slots=1 traversal=1";
+  #assert CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], 0, lopts_chk, false, cls[..], urk3[..]) == 67 && cast(string)urk3[..] != cast(string)urk2[..];
+  #assert CCR_make_unit_decls_key(mu[..], -1, lopts, cls[..], udk[..]) == 0;
+  #assert CCR_make_unit_decls_key(mu[..], 2, lopts, cls[..], udk[..]) == 0;
+  #assert CCR_make_unit_decls_key(mu[..], 0, lopts, cls[..], udk[0..<66]) == 0;
+  #assert CCR_make_unit_decls_key(mu[..], 0, lopts, cls_bad[..], udk[..]) == 0 && CCR_make_unit_decls_key(mu[..], 0, lopts, cls_neg[..], udk[..]) == 0;
+  #assert CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], -1, lopts, true, cls[..], urk[..]) == 0;
+  #assert CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], 2, lopts, true, cls[..], urk[..]) == 0;
+  #assert CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], 0, lopts, true, cls[..], urk[0..<66]) == 0;
+  #assert CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], 0, lopts, true, cls_bad[..], urk[..]) == 0 && CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], 0, lopts, true, cls_neg[..], urk[..]) == 0;
+  bad_lo := lopts; bad_lo.compiler_sha = "";
+  #assert CCR_make_unit_decls_key(mu[..], 0, bad_lo, cls[..], udk[..]) == 0;
+  #assert CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], 0, bad_lo, true, cls[..], urk[..]) == 0;
+  big_sb: [1024]u8; for i: 0..<1024 { big_sb[i] = 97; }
+  ov_lo := lopts; ov_lo.sandbox_target = cast(string)big_sb[..];
+  #assert CCR_make_unit_decls_key(mu[..], 0, ov_lo, cls[..], udk[..]) == 0;
+  #assert CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], 0, ov_lo, true, cls[..], urk[..]) == 0;
+  deep_p: [258]u8; for i: 0..<129 { deep_p[i * 2] = 47; deep_p[i * 2 + 1] = 97; }
+  mu_deep := mu; mu_deep[1].canonical = cast(string)deep_p[..];
+  #assert CCR_make_unit_decls_key(mu_deep[..], 0, lopts, cls[..], udk[..]) == 0;
+  #assert CCR_make_unit_reads_key(mu_deep[..], loads[..], aliases[..], exports[..], 0, lopts, true, cls[..], urk[..]) == 0;
+  mu_bad := mu; mu_bad[0].token_sum = "bad";
+  #assert CCR_make_unit_decls_key(mu_bad[..], 0, lopts, cls[..], udk[..]) == 0;
+  #assert CCR_make_unit_reads_key(mu_bad[..], loads[..], aliases[..], exports[..], 0, lopts, true, cls[..], urk[..]) == 0;
+
+  // 2-unit semantic graph: EXT_K is first in head list (slot 0, unit 1!); unit 0 calls ext_fn and references EXT_K
+  types := [3]AG_Type.[AG_Type.{}, AG_Type.{kind = AG_KIND_VOID}, AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true}];
+  nodes := [15]AG_Node.[
+    AG_Node.{},
+    AG_Node.{kind = AG_TAG_FILE, head = 5},
+    AG_Node.{kind = AG_TAG_PROC, name = "caller", type = 1, b = 6, next = 3, loc = AG_Loc.{offset = 10}, end_offset = 40},
+    AG_Node.{kind = AG_TAG_STRUCT, name = "CoaxTypeInfo", type = 1, next = 4},
+    AG_Node.{kind = AG_TAG_PROC, name = "ext_fn", type = 1, flags = AG_F_PURE_DECL, b = 9, next = 14, loc = AG_Loc.{offset = 110}, end_offset = 140},
+    AG_Node.{kind = AG_TAG_CONSTANT, name = "EXT_K", type = 2, a = 10, next = 2, loc = AG_Loc.{offset = 150}, end_offset = 170},
+    AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 7, loc = AG_Loc.{offset = 15}},
+    AG_Node.{kind = AG_TAG_STMT_EXPR, a = 8, loc = AG_Loc.{offset = 20}},
+    AG_Node.{kind = AG_TAG_EXPR_CALL, name = "ext_fn", proc = 4, type = 1, loc = AG_Loc.{offset = 20}},
+    AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 11, loc = AG_Loc.{offset = 120}},
+    AG_Node.{kind = AG_TAG_EXPR_INT, value = 42, type = 2, loc = AG_Loc.{offset = 160}},
+    AG_Node.{kind = AG_TAG_STMT_RETURN, loc = AG_Loc.{offset = 125}},
+    AG_Node.{kind = AG_TAG_PROC, name = "caller", type = 2, b = 6, next = 13, loc = AG_Loc.{offset = 45}, end_offset = 65},
+    AG_Node.{kind = AG_TAG_PROC, name = "inst_fn", type = 1, origin = 4, b = 9, loc = AG_Loc.{offset = 50}, end_offset = 60},
+    AG_Node.{kind = AG_TAG_PROC, name = "z_other", type = 1, b = 9, next = 12, loc = AG_Loc.{offset = 142}, end_offset = 148}
+  ];
+  agu := [2]AG_Unit.[
+    AG_Unit.{path = "pkg/main.coax", tree_path = "pkg/main.coax", module_name = "m0", begin = 0, end_offset = 100},
+    AG_Unit.{path = "dep/lib.coax", tree_path = "dep/lib.coax", module_name = "m1", begin = 100, end_offset = 200}
+  ];
+  toks0 := [6]CCH_RawTok.[
+    CCH_RawTok.{kind = 1, text = 0, count = 6},   // "ext_fn"
+    CCH_RawTok.{kind = 1, text = 7, count = 5},   // "EXT_K"
+    CCH_RawTok.{kind = 1, text = 13, count = 7},  // "local_x" (0 bindings in unit 1!)
+    CCH_RawTok.{kind = 1, text = 0, count = 6},   // duplicate "ext_fn"
+    CCH_RawTok.{kind = 2, text = 0, count = 1},   // non-ident skipped
+    CCH_RawTok.{kind = 1, text = 10, count = 99}  // out-of-range skipped
+  ];
+  ulex := [2]CCH_UnitLex.[
+    CCH_UnitLex.{text = "ext_fn EXT_K local_x", tokens = toks0[..], has_lex = true},
+    CCH_UnitLex.{text = "ext_fn", tokens = toks0[0..<1], has_lex = true}
+  ];
+  gens: [1]CCH_GenRegion;
+  decls: [12]CCH_Decl; cslots: [4]int; nslot: [20]int; tstate: [8]u8; thash: [512]u8;
+  ih: [1024]u8; bh: [1024]u8; keys: [1024]u8; vep: [48]int; deps: [48]int; idxs: [8]int; hdr: [1]CCH_Header;
+  tbl := CCH_Table.{
+    decls = decls[..], check_slots = cslots[..], node_slot = nslot[..], type_state = tstate[..],
+    type_hashes = thash[..], iface_hashes = ih[..], body_hashes = bh[..], key_pool = keys[..],
+    visit_epoch = vep[..], dep_scratch = deps[..], idx_scratch = idxs[..], hdr = hdr[..]
+  };
+  #assert CCH_build_table(nodes[..], types[..], agu[..], gens[0..<0], ulex[..], tbl);
+
+  sbuf: [16]int; uord: [4]int; exr: [12]u8; spu: [4]u8; urels: [4]CCR_Span; isp: [8]CCR_Span;
+  rpool: [256]u8; obody: [2048]u8; rbody: [4096]u8;
+  msc := CCR_ManifestScratch.{
+    slot_buf = sbuf[..], unit_order = uord[..], ext_read = exr[..], spelled_units = spu[..],
+    unit_rels = urels[..], ident_spans = isp[..], rel_pool = rpool[..], own_body = obody[..], reads_body = rbody[..]
+  };
+  ud_rec: [2048]u8; ur_rec: [4096]u8; lens: [2]int;
+  // 1-unit meta_units.count == 1 & 0-own-decl / 0-ident boundary
+  nodes_empty0 := nodes; nodes_empty0[1].head = 4; nodes_empty0[14].next = 0;
+  tbl_e0 := tbl;
+  #assert CCH_build_table(nodes_empty0[..], types[..], agu[..], gens[0..<0], ulex[..], tbl_e0);
+  ulex_nolex := [2]CCH_UnitLex.[CCH_UnitLex.{has_lex = false}, CCH_UnitLex.{has_lex = false}];
+  #assert CCR_build_unit_manifests(nodes_empty0[..], types[..], agu[0..<1], gens[0..<0], ulex_nolex[0..<1], tbl_e0, mu[0..<1], loads[..], aliases[..], exports[..], cls_0[..], lopts, false, 0, msc, udk[..], ud_rec[..], urk[..], ur_rec[..], lens[..]);
+  cls_rev := [2]s32.[1, 0];
+  #assert CCR_build_unit_manifests(nodes_empty0[..], types[..], agu[..], gens[0..<0], ulex_nolex[..], tbl_e0, mu[..], loads[..], aliases[..], exports[..], cls_rev[..], lopts, false, 0, msc, udk[..], ud_rec[..], urk[..], ur_rec[..], lens[..]);
+
+  #assert CCH_build_table(nodes[..], types[..], agu[..], gens[0..<0], ulex[..], tbl);
+  #assert CCR_build_unit_manifests(nodes[..], types[..], agu[..], gens[0..<0], ulex[..], tbl, mu[..], loads[..], aliases[..], exports[..], cls_0[..], lopts, false, 0, msc, udk[..], ud_rec[..], urk[..], ur_rec[..], lens[..]);
+  #assert lens[0] > 80 && lens[1] == 0;
+  exp_udk: [67]u8; exp_urk: [67]u8;
+  #assert CCR_make_unit_decls_key(mu[..], 0, lopts, cls_rev[..], exp_udk[..]) == 67;
+  #assert CCR_make_unit_reads_key(mu[..], loads[..], aliases[..], exports[..], 0, lopts, false, cls_rev[..], exp_urk[..]) == 67;
+  #assert CCR_build_unit_manifests(nodes[..], types[..], agu[..], gens[0..<0], ulex[..], tbl, mu[..], loads[..], aliases[..], exports[..], cls_rev[..], lopts, false, 0, msc, udk[..], ud_rec[..], urk[..], ur_rec[..], lens[..]);
+  #assert lens[0] > 80 && lens[1] > 80;
+  vbr: [2]int;
+  #assert CCR_verify_record(cast(string)ud_rec[0..<lens[0]], "coax.unit-decls.v1", cast(string)exp_udk[..], vbr[..]);
+  ud_b := cast(string)ud_rec[vbr[0]..<vbr[1]];
+  #assert ud_b[0..<17] == "decl\tproc\tcaller\t";
+  #assert CCR_verify_record(cast(string)ur_rec[0..<lens[1]], "coax.unit-reads.v1", cast(string)exp_urk[..], vbr[..]);
+  ur_b := cast(string)ur_rec[vbr[0]..<vbr[1]];
+  nl_cnt := 0; has_read_name := false;
+  for bi: 0..<ur_b.count {
+    if ur_b[bi] == 10 { nl_cnt += 1; }
+    if bi + 13 <= ur_b.count && ur_b[bi..<bi + 13] == "\tconst\tEXT_K\t" { has_read_name = true; }
+  }
+  #assert nl_cnt == 11 && has_read_name;
+
+  // Admit when dep token_sum is unchanged
+  upool: [4096]u8; runits: [4]CCR_ParsedUnit; sp_arr: [8]CCR_Span; ebinds: [8]CCR_ParsedBind;
+  rds: [8]CCR_ParsedRead; odecls: [8]CCR_ParsedDecl; ddecls: [8]CCR_ParsedDecl; a_obody: [2048]u8;
+  asc := CCR_AdmitScratch.{
+    unesc_pool = upool[..], rec_units = runits[..], spelled = sp_arr[..], exp_binds = ebinds[..],
+    reads = rds[..], own_decls = odecls[..], dep_decls = ddecls[..], own_body = a_obody[..]
+  };
+  nud_k: [67]u8; nud_rec: [2048]u8; nud_len: [1]int;
+  deps_empty: [1]CCR_DepInput;
+  ur_str := cast(string)ur_rec[0..<lens[1]];
+  ur_kstr := cast(string)urk[..];
+  #assert CCR_admit_unit_reads(mu[..], 0, lopts, false, cls_rev[..], ur_kstr, ur_str, deps_empty[0..<0], asc, nud_k[..], nud_rec[..], nud_len[..]);
+  #assert nud_len[0] == lens[0] && cast(string)nud_rec[0..<nud_len[0]] == cast(string)ud_rec[0..<lens[0]];
+
+  // Body-only edit in dep ext_fn (while z_other iface differs from ext_fn!) -> admitted; body edit in EXT_K -> rejected; EXT_K rename -> rejected via bindings & read name!
+  dep_slots: [8]int;
+  dn := CCR_collect_own_decl_slots(nodes[..], tbl, 1, dep_slots[..]);
+  #assert dn == 3;
+  dw_buf: [1024]u8;
+  dw := [1]CCH_Writer.[CCH_Writer.{out = dw_buf[..]}];
+  s_ext_fn := tbl.node_slot[4];
+  s_ext_k := tbl.node_slot[5];
+  tbl.body_hashes[s_ext_fn * 64] = ifx tbl.body_hashes[s_ext_fn * 64] == 97 then 98 else 97;
+  CCR_write_decl_rows(nodes[..], tbl, "decl\t", dep_slots[0..<dn], dw[..]);
+  mu_chg := mu; mu_chg[1].token_sum = sum3;
+  dep_udk: [67]u8; dep_ud_rec: [2048]u8;
+  #assert CCR_make_unit_decls_key(mu_chg[..], 1, lopts, cls_1[..], dep_udk[..]) == 67;
+  dep_ud_n := CCR_sign_record("coax.unit-decls.v1", cast(string)dep_udk[..], cast(string)dw_buf[0..<dw[0].at], dep_ud_rec[..]);
+  dep_in := [1]CCR_DepInput.[CCR_DepInput.{unit_idx = 1, verdict_passed = true, ud_key = cast(string)dep_udk[..], ud_raw = cast(string)dep_ud_rec[0..<dep_ud_n]}];
+  #assert CCR_admit_unit_reads(mu_chg[..], 0, lopts, false, cls_rev[..], ur_kstr, ur_str, dep_in[..], asc, nud_k[..], nud_rec[..], nud_len[..]);
+  // Rename EXT_K in dep -> fails binding count check on first spelled ident "EXT_K"!
+  nodes_ren := nodes; nodes_ren[5].name = "EXT_K2";
+  dw[0] = CCH_Writer.{out = dw_buf[..]};
+  CCR_write_decl_rows(nodes_ren[..], tbl, "decl\t", dep_slots[0..<dn], dw[..]);
+  dep_ren_rec: [2048]u8;
+  dep_ren_n := CCR_sign_record("coax.unit-decls.v1", cast(string)dep_udk[..], cast(string)dw_buf[0..<dw[0].at], dep_ren_rec[..]);
+  dep_ren := [1]CCR_DepInput.[CCR_DepInput.{unit_idx = 1, verdict_passed = true, ud_key = cast(string)dep_udk[..], ud_raw = cast(string)dep_ren_rec[0..<dep_ren_n]}];
+  #assert !CCR_admit_unit_reads(mu_chg[..], 0, lopts, false, cls_rev[..], ur_kstr, ur_str, dep_ren[..], asc, nud_k[..], nud_rec[..], nud_len[..]);
+  dep_fail := dep_in; dep_fail[0].verdict_passed = false;
+  #assert !CCR_admit_unit_reads(mu_chg[..], 0, lopts, false, cls_rev[..], ur_kstr, ur_str, dep_fail[..], asc, nud_k[..], nud_rec[..], nud_len[..]);
+  #assert !CCR_admit_unit_reads(mu_chg[..], 0, lopts, false, cls_rev[..], ur_kstr, ur_str, deps_empty[0..<0], asc, nud_k[..], nud_rec[..], nud_len[..]);
+
+  // Mutate EXT_K body_hash (needs_body == true!) -> rejected!
+  tbl.body_hashes[s_ext_k * 64] = ifx tbl.body_hashes[s_ext_k * 64] == 97 then 98 else 97;
+  dw[0] = CCH_Writer.{out = dw_buf[..]};
+  CCR_write_decl_rows(nodes[..], tbl, "decl\t", dep_slots[0..<dn], dw[..]);
+  dep_ud_n = CCR_sign_record("coax.unit-decls.v1", cast(string)dep_udk[..], cast(string)dw_buf[0..<dw[0].at], dep_ud_rec[..]);
+  dep_in[0].ud_raw = cast(string)dep_ud_rec[0..<dep_ud_n];
+  #assert !CCR_admit_unit_reads(mu_chg[..], 0, lopts, false, cls_rev[..], ur_kstr, ur_str, dep_in[..], asc, nud_k[..], nud_rec[..], nud_len[..]);
+}
+
+#test "CCR comparators, spelled-ident extraction, decl-row parsers, and 4-unit manifest capacity boundaries" {
+  // 1. CCR_is_own_unit_decl, CCR_own_decl_lt, CCR_collect_own_decl_slots, CCR_ext_read_lt
+  nodes := [9]AG_Node.[
+    AG_Node.{},
+    AG_Node.{kind = AG_TAG_ENUM, name = "E0", loc = AG_Loc.{offset = 5}},
+    AG_Node.{kind = AG_TAG_PROC, name = "CoaxTypeInfo"}, // proc named CoaxTypeInfo IS own decl!
+    AG_Node.{kind = AG_TAG_STRUCT, name = "CoaxTypeInfo"}, // meta struct skipped
+    AG_Node.{kind = AG_TAG_PROC, name = "inst", origin = 2, loc = AG_Loc.{offset = 6}}, // instance skipped
+    AG_Node.{kind = AG_TAG_PROC, name = "gp", flags = AG_F_GENERIC, loc = AG_Loc.{offset = 7}},
+    AG_Node.{kind = AG_TAG_CHECK, name = "chk", loc = AG_Loc.{offset = 8}},
+    AG_Node.{kind = AG_TAG_PROC, name = "aa", loc = AG_Loc.{offset = 9}},
+    AG_Node.{kind = AG_TAG_CONSTANT, name = "aa", loc = AG_Loc.{offset = 10}}
+  ];
+  decls := [8]CCH_Decl.[
+    CCH_Decl.{node_id = 5, unit_idx = 0, kind = CCH_DK_GPROC, key_off = 0, key_len = 2},   // "k5"
+    CCH_Decl.{node_id = 2, unit_idx = 0, kind = CCH_DK_PROC, key_off = 2, key_len = 2},    // "k2"
+    CCH_Decl.{node_id = 3, unit_idx = 0, kind = CCH_DK_STRUCT, key_off = 4, key_len = 2},  // meta struct
+    CCH_Decl.{node_id = 4, unit_idx = 0, kind = CCH_DK_PROC, key_off = 6, key_len = 2},    // origin != 0
+    CCH_Decl.{node_id = 6, unit_idx = 0, kind = CCH_DK_CHECK, key_off = 8, key_len = 2},   // check
+    CCH_Decl.{node_id = 1, unit_idx = 0, kind = CCH_DK_ENUM, key_off = 10, key_len = 2},   // "k1"
+    CCH_Decl.{node_id = 7, unit_idx = 0, kind = CCH_DK_PROC, key_off = 12, key_len = 2},   // "kb"
+    CCH_Decl.{node_id = 8, unit_idx = 0, kind = CCH_DK_CONST, key_off = 14, key_len = 2}   // "ka"
+  ];
+  #assert !CCR_is_own_unit_decl(nodes[..], CCH_Decl.{node_id = 1, unit_idx = 0, kind = 0}, 0);
+  #assert !CCR_is_own_unit_decl(nodes[..], decls[4], 0) && !CCR_is_own_unit_decl(nodes[..], decls[2], 0) && !CCR_is_own_unit_decl(nodes[..], decls[3], 0);
+  #assert CCR_is_own_unit_decl(nodes[..], decls[0], 0) && CCR_is_own_unit_decl(nodes[..], decls[1], 0) && CCR_is_own_unit_decl(nodes[..], decls[5], 0);
+
+  kp := [16]u8.[107, 53, 107, 122, 107, 51, 107, 52, 107, 54, 107, 49, 107, 98, 107, 97];
+  cslots: [1]int; nslot: [9]int; tstate: [2]u8; th: [64]u8; ih: [512]u8; bh: [512]u8;
+  vep: [8]int; deps: [8]int; idxs: [4]int; hdr := [1]CCH_Header.[CCH_Header.{decl_count = 8}];
+  tbl := CCH_Table.{
+    decls = decls[..], check_slots = cslots[..], node_slot = nslot[..], type_state = tstate[..],
+    type_hashes = th[..], iface_hashes = ih[..], body_hashes = bh[..], key_pool = kp[..],
+    visit_epoch = vep[..], dep_scratch = deps[..], idx_scratch = idxs[..], hdr = hdr[..]
+  };
+  // CCR_own_decl_lt: const < enum < gproc < proc; within proc: CoaxTypeInfo ("C", key "kz") < aa ("a", key "kb")!
+  #assert CCR_own_decl_lt(nodes[..], tbl, 7, 5) && !CCR_own_decl_lt(nodes[..], tbl, 5, 7);
+  #assert CCR_own_decl_lt(nodes[..], tbl, 1, 6) && !CCR_own_decl_lt(nodes[..], tbl, 6, 1);
+  out_s: [5]int;
+  #assert CCR_collect_own_decl_slots(nodes[..], tbl, 0, out_s[0..<4]) == -1;
+  #assert CCR_collect_own_decl_slots(nodes[..], tbl, 0, out_s[..]) == 5;
+  #assert out_s[0] == 7 && out_s[1] == 5 && out_s[2] == 0 && out_s[3] == 1 && out_s[4] == 6;
+
+  // CCR_ext_read_lt across different rels, kinds, and keys, plus 2-element own_decl sort
+  decls[0].unit_idx = 1; decls[1].unit_idx = 2; decls[6].unit_idx = 2; decls[7].unit_idx = 2;
+  #assert CCR_collect_own_decl_slots(nodes[..], tbl, 2, out_s[..]) == 3 && out_s[0] == 7 && out_s[1] == 1 && out_s[2] == 6;
+  decls[7].unit_idx = 1;
+  #assert CCR_collect_own_decl_slots(nodes[..], tbl, 1, out_s[..]) == 2 && out_s[0] == 7 && out_s[1] == 0;
+  decls[7].unit_idx = 2;
+  urels := [3]CCR_Span.[CCR_Span.{}, CCR_Span.{off = 0, len = 1}, CCR_Span.{off = 1, len = 1}];
+  #assert !CCR_ext_read_lt(tbl, "ba", urels[..], 0, 1) && CCR_ext_read_lt(tbl, "ba", urels[..], 1, 0);
+  #assert CCR_ext_read_lt(tbl, "ba", urels[..], 7, 1) && !CCR_ext_read_lt(tbl, "ba", urels[..], 1, 7);
+  #assert !CCR_ext_read_lt(tbl, "ba", urels[..], 1, 6) && CCR_ext_read_lt(tbl, "ba", urels[..], 6, 1);
+
+  // 2. CCR_collect_spelled_idents & CCR_has_spelled_ident
+  tk_a := [7]CCH_RawTok.[
+    CCH_RawTok.{kind = 1, text = 0, count = 1},   // "z" (1-char ident at ti=0, text=0!)
+    CCH_RawTok.{kind = 1, text = 1, count = 2},   // "mm"
+    CCH_RawTok.{kind = 1, text = 3, count = 2},   // "aa" (text + count == 5 == txt_len!)
+    CCH_RawTok.{kind = 1, text = 1, count = 2},   // duplicate "mm"
+    CCH_RawTok.{kind = 1, text = 0, count = 0},   // count == 0 skipped
+    CCH_RawTok.{kind = 1, text = -1, count = 1},  // text < 0 skipped
+    CCH_RawTok.{kind = 1, text = 4, count = 2}    // text + count == 6 > 5 skipped
+  ];
+  uls := [3]CCH_UnitLex.[
+    CCH_UnitLex.{text = "xx", tokens = tk_a[0..<1], has_lex = true},     // spelled_units[0] == 0
+    CCH_UnitLex.{text = "yy", tokens = tk_a[0..<1], has_lex = false},    // has_lex == false
+    CCH_UnitLex.{text = "zmmaa", tokens = tk_a[..], has_lex = true}      // spelled_units[2] == 1
+  ];
+  spu := [3]u8.[0, 1, 1];
+  osp: [4]CCR_Span;
+  #assert CCR_collect_spelled_idents(uls[0..<0], spu[0..<0], osp[..]) == 0;
+  #assert CCR_collect_spelled_idents(uls[..], spu[..], osp[0..<3]) == -1;
+  sn := CCR_collect_spelled_idents(uls[..], spu[..], osp[..]);
+  #assert sn == 3 && CCR_ulex_span_str(uls[..], osp[0]) == "aa" && CCR_ulex_span_str(uls[..], osp[1]) == "mm" && CCR_ulex_span_str(uls[..], osp[2]) == "z";
+  #assert CCR_has_spelled_ident(uls[..], osp[0..<sn], "mm") && !CCR_has_spelled_ident(uls[..], osp[0..<sn], "xx");
+
+  // 3. CCR_parse_decl_row & CCR_parse_unit_decls_body
+  h1 := "1111111111111111111111111111111111111111111111111111111111111111";
+  h2 := "2222222222222222222222222222222222222222222222222222222222222222";
+  pool: [256]u8; pat := [1]int.[0]; pd: [2]CCR_ParsedDecl;
+  good_ln := "decl\tproc\tf\tk1\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222";
+  #assert CCR_parse_decl_row(good_ln, "decl", pool[..], pat[..], pd[..]) && pd[0].iface == h1 && pd[0].body == h2;
+  #assert !CCR_parse_decl_row(good_ln, "own_decl", pool[..], pat[..], pd[..]);
+  #assert !CCR_parse_decl_row("decl\ta\tb", "decl", pool[..], pat[..], pd[..]);
+  #assert !CCR_parse_decl_row("decl\t\\xzz\tf\tk\t" , "decl", pool[..], pat[..], pd[..]);
+  bad_d1 := "decl\t\\xzz\tf\tk1\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222";
+  bad_d2 := "decl\tproc\t\\xzz\tk1\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222";
+  bad_d3 := "decl\tproc\tf\t\\xzz\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222";
+  bad_d4 := "decl\tproc\tf\tk1\t1111111111111111111111111111111111111111111111111111111111111111a\t2222222222222222222222222222222222222222222222222222222222222222";
+  bad_d5 := "decl\tproc\tf\tk1\t1111111111111111111111111111111111111111111111111111111111111111\tbad";
+  pat[0] = 0;
+  #assert !CCR_parse_decl_row(bad_d1, "decl", pool[..], pat[..], pd[..]);
+  #assert !CCR_parse_decl_row(bad_d2, "decl", pool[..], pat[..], pd[..]);
+  #assert !CCR_parse_decl_row(bad_d3, "decl", pool[..], pat[..], pd[..]);
+  #assert !CCR_parse_decl_row(bad_d4, "decl", pool[..], pat[..], pd[..]);
+  #assert !CCR_parse_decl_row(bad_d5, "decl", pool[..], pat[..], pd[..]);
+
+  cnt := [1]int.[0]; pat[0] = 0;
+  #assert CCR_parse_unit_decls_body("", pool[..], pat[..], pd[..], cnt[..]) && cnt[0] == 0;
+  #assert !CCR_parse_unit_decls_body("x", pool[..], pat[..], pd[..], cnt[..]);
+  two_body := "\ndecl\tproc\tf\tk1\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\ndecl\tconst\tc\tk2\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\n";
+  cnt[0] = 0; pat[0] = 0;
+  #assert !CCR_parse_unit_decls_body(two_body, pool[..], pat[..], pd[0..<1], cnt[..]);
+  cnt[0] = 0; pat[0] = 0;
+  #assert CCR_parse_unit_decls_body(two_body, pool[..], pat[..], pd[..], cnt[..]) && cnt[0] == 2;
+  cnt[0] = 0; pat[0] = 0;
+  #assert !CCR_parse_unit_decls_body("bad\trow\n", pool[..], pat[..], pd[..], cnt[..]);
+
+  // 4. 4-unit CCR_build_unit_manifests reverse unit_order & read_slots sorting + capacity rejections
+  types4 := [2]AG_Type.[AG_Type.{}, AG_Type.{kind = AG_KIND_VOID}];
+  nodes4 := [13]AG_Node.[
+    AG_Node.{},
+    AG_Node.{kind = AG_TAG_FILE, head = 2},
+    AG_Node.{kind = AG_TAG_PROC, name = "m_entry", type = 1, b = 6, next = 3, loc = AG_Loc.{offset = 10}, end_offset = 30},
+    AG_Node.{kind = AG_TAG_PROC, name = "pz", type = 1, flags = AG_F_PURE_DECL, b = 12, next = 4, loc = AG_Loc.{offset = 110}, end_offset = 120},
+    AG_Node.{kind = AG_TAG_PROC, name = "pm", type = 1, flags = AG_F_PURE_DECL, b = 12, next = 5, loc = AG_Loc.{offset = 210}, end_offset = 220},
+    AG_Node.{kind = AG_TAG_PROC, name = "pa", type = 1, flags = AG_F_PURE_DECL, b = 12, loc = AG_Loc.{offset = 310}, end_offset = 320},
+    AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 7, loc = AG_Loc.{offset = 12}},
+    AG_Node.{kind = AG_TAG_STMT_EXPR, a = 8, loc = AG_Loc.{offset = 14}},
+    AG_Node.{kind = AG_TAG_EXPR_IFX, a = 9, b = 10, c = 11, type = 1, loc = AG_Loc.{offset = 15}},
+    AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3, type = 1, loc = AG_Loc.{offset = 16}},
+    AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 4, type = 1, loc = AG_Loc.{offset = 17}},
+    AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5, type = 1, loc = AG_Loc.{offset = 18}},
+    AG_Node.{kind = AG_TAG_STMT_RETURN, loc = AG_Loc.{offset = 115}}
+  ];
+  agu4 := [4]AG_Unit.[
+    AG_Unit.{path = "m.coax", tree_path = "m.coax", begin = 0, end_offset = 100},
+    AG_Unit.{path = "z.coax", tree_path = "z.coax", begin = 100, end_offset = 200},
+    AG_Unit.{path = "k.coax", tree_path = "k.coax", begin = 200, end_offset = 300},
+    AG_Unit.{path = "a.coax", tree_path = "a.coax", begin = 300, end_offset = 400}
+  ];
+  mu4 := [4]CCR_UnitMeta.[
+    CCR_UnitMeta.{canonical = "/w/m.coax", tree_path = "m.coax", token_sum = h1},
+    CCR_UnitMeta.{canonical = "/w/z.coax", tree_path = "z.coax", token_sum = h2},
+    CCR_UnitMeta.{canonical = "/w/k.coax", tree_path = "k.coax", token_sum = h2},
+    CCR_UnitMeta.{canonical = "/w/a.coax", tree_path = "a.coax", token_sum = h2}
+  ];
+  tk4 := [1]CCH_RawTok.[CCH_RawTok.{kind = 1, text = 0, count = 2}];
+  ul4 := [4]CCH_UnitLex.[
+    CCH_UnitLex.{text = "pz", tokens = tk4[..], has_lex = true},
+    CCH_UnitLex.{}, CCH_UnitLex.{}, CCH_UnitLex.{}
+  ];
+  d4: [8]CCH_Decl; cs4: [2]int; ns4: [16]int; ts4: [4]u8; th4: [256]u8; ih4: [512]u8; bh4: [512]u8;
+  kp4: [512]u8; ve4: [32]int; dp4: [32]int; ix4: [8]int; hd4: [1]CCH_Header;
+  tb4 := CCH_Table.{
+    decls = d4[..], check_slots = cs4[..], node_slot = ns4[..], type_state = ts4[..],
+    type_hashes = th4[..], iface_hashes = ih4[..], body_hashes = bh4[..], key_pool = kp4[..],
+    visit_epoch = ve4[..], dep_scratch = dp4[..], idx_scratch = ix4[..], hdr = hd4[..]
+  };
+  g4: [1]CCH_GenRegion;
+  #assert CCH_build_table(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4);
+  cls4 := [4]s32.[0, 1, 2, 3];
+  lo4 := CCR_LibOpts.{compiler_sha = "cs"};
+  sb4: [8]int; uo4: [4]int; er4: [8]u8; su4: [4]u8; ur4: [4]CCR_Span; is4: [4]CCR_Span;
+  rp4: [128]u8; ob4: [1024]u8; rb4: [4096]u8;
+  sc4 := CCR_ManifestScratch.{
+    slot_buf = sb4[..], unit_order = uo4[..], ext_read = er4[..], spelled_units = su4[..],
+    unit_rels = ur4[..], ident_spans = is4[..], rel_pool = rp4[..], own_body = ob4[..], reads_body = rb4[..]
+  };
+  le_e: [1]CCR_LoadEdge; ae_e: [1]CCR_AliasEdge; ex_e: [1]string;
+  udk4: [67]u8; urk4: [67]u8; udr4: [1024]u8; urr4: [4096]u8; ln4 := [2]int.[9, 9];
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc4, udk4[..], udr4[..], urk4[..], urr4[..], ln4[0..<1]);
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[0..<0], g4[0..<0], ul4[..], tb4, mu4[0..<0], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc4, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[0..<3], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc4, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[..], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc4, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc4, udk4[0..<66], udr4[..], urk4[..], urr4[..], ln4[..]) && ln4[0] == 0 && ln4[1] == 0;
+  sc_bad := sc4; sc_bad.slot_buf = sb4[0..<0];
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc_bad, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  sc_bad = sc4; sc_bad.own_body = ob4[0..<8];
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc_bad, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc4, udk4[..], udr4[0..<10], urk4[..], urr4[..], ln4[..]);
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc4, udk4[..], udr4[..], urk4[0..<66], urr4[..], ln4[..]);
+  sc_bad = sc4; sc_bad.unit_rels = ur4[0..<3];
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc_bad, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  sc_bad = sc4; sc_bad.unit_order = uo4[0..<3];
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc_bad, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  sc_bad = sc4; sc_bad.rel_pool = rp4[0..<2];
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc_bad, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  sc_bad = sc4; sc_bad.ext_read = er4[0..<1];
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc_bad, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  sc_bad = sc4; sc_bad.ident_spans = is4[0..<0];
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc_bad, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  sc_bad = sc4; sc_bad.slot_buf = sb4[0..<3]; // own_n=1 + rn=3 needs 4!
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc_bad, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  sc_bad = sc4; sc_bad.reads_body = rb4[0..<20];
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc_bad, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  #assert !CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc4, udk4[..], udr4[..], urk4[..], urr4[0..<20], ln4[..]);
+  sc_exact := sc4; sc_exact.slot_buf = sb4[0..<4];
+  #assert CCR_build_unit_manifests(nodes4[..], types4[..], agu4[..], g4[0..<0], ul4[..], tb4, mu4[..], le_e[0..<0], ae_e[0..<0], ex_e[0..<0], cls4[..], lo4, false, 0, sc_exact, udk4[..], udr4[..], urk4[..], urr4[..], ln4[..]);
+  #assert uo4[0] == 3 && uo4[1] == 2 && uo4[2] == 1 && sb4[1] == tb4.node_slot[5] && sb4[2] == tb4.node_slot[4] && sb4[3] == tb4.node_slot[3];
+  #assert ur4[1].len == 6 && ur4[2].len == 6 && ur4[3].len == 6;
+}
+
+#test "CCR_admit_unit_reads and CCR_admit_unit_reads_check reject malformed manifests and isolate multi-dep offsets" {
+  h1 := "1111111111111111111111111111111111111111111111111111111111111111";
+  h2 := "2222222222222222222222222222222222222222222222222222222222222222";
+  h3 := "3333333333333333333333333333333333333333333333333333333333333333";
+  h4 := "4444444444444444444444444444444444444444444444444444444444444444";
+
+  // Compute exact own_digest for one own_decl row ("decl\tproc\tm\tkm\th1\th2\n")
+  own_txt := "decl\tproc\tm\tkm\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\n";
+  od_st := [1]CCH_Hasher.[CCH_hasher_raw()];
+  CCH_put_bytes(od_st[..], "coax.own-decls.v1\n");
+  CCH_put_bytes(od_st[..], own_txt);
+  od_hex: [64]u8;
+  _ = CCH_finish(od_st[..], od_hex[..]);
+  od_s := cast(string)od_hex[..];
+
+  // Build valid 3-unit manifest (at = 1, closure = [0, 1, 2], so ci=0 has u=0 != at!)
+  mu := [3]CCR_UnitMeta.[
+    CCR_UnitMeta.{canonical = "/w/d0.coax", tree_path = "d0.coax", token_sum = h1},
+    CCR_UnitMeta.{canonical = "/w/entry.coax", tree_path = "entry.coax", token_sum = h2},
+    CCR_UnitMeta.{canonical = "/w/d2.coax", tree_path = "d2.coax", token_sum = h1}
+  ];
+  lopts := CCR_LibOpts.{compiler_sha = "cs"};
+  cls := [3]s32.[0, 1, 2];
+  urk := "ur-testkey";
+
+  mbuf: [2048]u8;
+  mw := [1]CCH_Writer.[CCH_Writer.{out = mbuf[..]}];
+  CCH_w_str(mw[..], "\nown_digest\t"); CCH_w_str(mw[..], od_s);
+  CCH_w_str(mw[..], "\nunit\td0.coax\t"); CCH_w_str(mw[..], h1);
+  CCH_w_str(mw[..], "\nunit\td2.coax\t"); CCH_w_str(mw[..], h1);
+  CCH_w_str(mw[..], "\nident\tf0\nident\tf2\nbindings\td0.coax\tf0\t1\nbindings\td2.coax\tf2\t2\n");
+  CCH_w_str(mw[..], "read\td0.coax\tproc\tf0\tkf0\t"); CCH_w_str(mw[..], h1); CCH_w_str(mw[..], "\t0\t-\n");
+  CCH_w_str(mw[..], "read\td2.coax\tproc\tf2\tkf2\t"); CCH_w_str(mw[..], h1); CCH_w_str(mw[..], "\t1\t"); CCH_w_str(mw[..], h2); CCH_w_byte(mw[..], 10);
+  CCH_w_str(mw[..], "own_decl\tproc\tm\tkm\t"); CCH_w_str(mw[..], h1); CCH_w_byte(mw[..], 9); CCH_w_str(mw[..], h2); CCH_w_byte(mw[..], 10);
+  valid_body := cast(string)mbuf[0..<mw[0].at];
+
+  ur_buf: [4096]u8;
+  urn := CCR_sign_record("coax.unit-reads.v1", urk, valid_body, ur_buf[..]);
+  ur_raw := cast(string)ur_buf[0..<urn];
+
+  upool: [4096]u8; runits: [4]CCR_ParsedUnit; sp_arr: [2]CCR_Span; ebinds: [2]CCR_ParsedBind;
+  rds: [4]CCR_ParsedRead; odecls: [4]CCR_ParsedDecl; ddecls: [3]CCR_ParsedDecl; obody: [1024]u8;
+  asc := CCR_AdmitScratch.{
+    unesc_pool = upool[..], rec_units = runits[..], spelled = sp_arr[..], exp_binds = ebinds[..],
+    reads = rds[..], own_decls = odecls[..], dep_decls = ddecls[..], own_body = obody[..]
+  };
+  nud_k: [67]u8; nud_r: [1024]u8; nud_l := [1]int.[77];
+  deps_e: [1]CCR_DepInput;
+
+  // Guard rejections & new_ud_len_out reset
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[0..<0]);
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, true, cls[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[0..<1], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  #assert !CCR_admit_unit_reads(mu[..], -1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  #assert !CCR_admit_unit_reads(mu[..], 3, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], "wrong", ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]) && nud_l[0] == 0;
+
+  // Unchanged admit (and with empty nud_k -> nud_l[0] == 0!)
+  #assert CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[0..<0], nud_r[..], nud_l[..]) && nud_l[0] == 0;
+  #assert CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]) && nud_l[0] > 80;
+
+  // Closure error cases in CCR_admit_unit_reads_check (including duplicate u=0 and u=2 with non_at == ru_cnt == 2!)
+  cls_dup0 := [3]s32.[0, 0, 1]; cls_dup2 := [3]s32.[2, 2, 1];
+  cls_neg := [3]s32.[-1, 1, 2]; cls_oob := [3]s32.[3, 1, 2]; cls_sub := [2]s32.[0, 1];
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls_dup0[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls_dup2[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls_neg[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls_oob[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls_sub[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  // Exact unesc_pool byte capacity (75 bytes across valid_body!) kills pat := [1]int.[0] -> 1!
+  sc_pool75 := asc; sc_pool75.unesc_pool = upool[0..<75];
+  #assert CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], sc_pool75, nud_k[..], nud_r[..], nud_l[..]);
+  sc_pool74 := asc; sc_pool74.unesc_pool = upool[0..<74];
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], sc_pool74, nud_k[..], nud_r[..], nud_l[..]);
+  mu_bads := mu; mu_bads[0].token_sum = "bad";
+  #assert !CCR_admit_unit_reads(mu_bads[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  deep_p: [258]u8; for i: 0..<129 { deep_p[i * 2] = 47; deep_p[i * 2 + 1] = 97; }
+  mu_deep := mu; mu_deep[0].canonical = cast(string)deep_p[..];
+  #assert !CCR_admit_unit_reads(mu_deep[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  mu_unk := mu; mu_unk[0].canonical = "/w/unknown.coax";
+  #assert !CCR_admit_unit_reads(mu_unk[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+
+  // Scratch capacity limits inside CCR_admit_unit_reads
+  sc_lim := asc; sc_lim.rec_units = runits[0..<1];
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], sc_lim, nud_k[..], nud_r[..], nud_l[..]);
+  sc_lim = asc; sc_lim.spelled = sp_arr[0..<1];
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], sc_lim, nud_k[..], nud_r[..], nud_l[..]);
+  sc_lim = asc; sc_lim.exp_binds = ebinds[0..<1];
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], sc_lim, nud_k[..], nud_r[..], nud_l[..]);
+  sc_lim = asc; sc_lim.reads = rds[0..<1];
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], sc_lim, nud_k[..], nud_r[..], nud_l[..]);
+  sc_lim = asc; sc_lim.own_decls = odecls[0..<0];
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], sc_lim, nud_k[..], nud_r[..], nud_l[..]);
+  sc_lim = asc; sc_lim.own_body = obody[0..<8];
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, ur_raw, deps_e[0..<0], sc_lim, nud_k[..], nud_r[..], nud_l[..]);
+
+  // BOTH deps changed (u=0 and u=2): verifies dep_off isolation, binding counts, iface/body/missing checks
+  mu_both := mu; mu_both[0].token_sum = h3; mu_both[2].token_sum = h4;
+  d0_body := "decl\tproc\tf0\tkf0\t1111111111111111111111111111111111111111111111111111111111111111\t9999999999999999999999999999999999999999999999999999999999999999\n";
+  d2_body := "decl\tproc\tf2\tkf2\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\ndecl\tconst\tf2\tkf2b\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\n";
+  d0_rec: [512]u8; d2_rec: [1024]u8;
+  d0_n := CCR_sign_record("coax.unit-decls.v1", "ud-0", d0_body, d0_rec[..]);
+  d2_n := CCR_sign_record("coax.unit-decls.v1", "ud-2", d2_body, d2_rec[..]);
+  deps2 := [2]CCR_DepInput.[
+    CCR_DepInput.{unit_idx = 0, verdict_passed = true, ud_key = "ud-0", ud_raw = cast(string)d0_rec[0..<d0_n]},
+    CCR_DepInput.{unit_idx = 2, verdict_passed = true, ud_key = "ud-2", ud_raw = cast(string)d2_rec[0..<d2_n]}
+  ];
+  #assert CCR_admit_unit_reads(mu_both[..], 1, lopts, false, cls[..], urk, ur_raw, deps2[..], asc, nud_k[..], nud_r[..], nud_l[..]);
+
+  // Dep unit-decls tamper, parse error, binding mismatch, missing decl, and iface mismatch (use separate alt_rec buffers so d0_rec/d2_rec stay intact!)
+  alt_rec: [1024]u8;
+  deps_bad := deps2; deps_bad[0].ud_key = "ud-wrong";
+  #assert !CCR_admit_unit_reads(mu_both[..], 1, lopts, false, cls[..], urk, ur_raw, deps_bad[..], asc, nud_k[..], nud_r[..], nud_l[..]);
+  d0_bad_n := CCR_sign_record("coax.unit-decls.v1", "ud-0", "bad\trow\n", alt_rec[..]);
+  deps_bad = deps2; deps_bad[0].ud_raw = cast(string)alt_rec[0..<d0_bad_n];
+  #assert !CCR_admit_unit_reads(mu_both[..], 1, lopts, false, cls[..], urk, ur_raw, deps_bad[..], asc, nud_k[..], nud_r[..], nud_l[..]);
+  // Binding count mismatch on d2 (f2 is spelled[1]) AND on d0 (f0 is spelled[0]), plus dep_off leak test!
+  d2_one_n := CCR_sign_record("coax.unit-decls.v1", "ud-2", "decl\tproc\tf2\tkf2\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\n", alt_rec[..]);
+  deps_bad = deps2; deps_bad[1].ud_raw = cast(string)alt_rec[0..<d2_one_n];
+  #assert !CCR_admit_unit_reads(mu_both[..], 1, lopts, false, cls[..], urk, ur_raw, deps_bad[..], asc, nud_k[..], nud_r[..], nud_l[..]);
+  dd4: [4]CCR_ParsedDecl;
+  asc_d4 := asc; asc_d4.dep_decls = dd4[..];
+  d0_dup_n := CCR_sign_record("coax.unit-decls.v1", "ud-0", "decl\tproc\tf0\tkf0\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\ndecl\tconst\tf0\tkf0b\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\n", alt_rec[..]);
+  deps_bad = deps2; deps_bad[0].ud_raw = cast(string)alt_rec[0..<d0_dup_n];
+  #assert !CCR_admit_unit_reads(mu_both[..], 1, lopts, false, cls[..], urk, ur_raw, deps_bad[..], asc_d4, nud_k[..], nud_r[..], nud_l[..]);
+  // Missing decl (!found: key changed kf0 -> kf0_x while f0 name stays!) & iface mismatch (!imatch: h1 -> h3) & body mismatch (!bmatch on d2)
+  d0_miss_n := CCR_sign_record("coax.unit-decls.v1", "ud-0", "decl\tproc\tf0\tkf0_x\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\n", alt_rec[..]);
+  deps_bad = deps2; deps_bad[0].ud_raw = cast(string)alt_rec[0..<d0_miss_n];
+  #assert !CCR_admit_unit_reads(mu_both[..], 1, lopts, false, cls[..], urk, ur_raw, deps_bad[..], asc, nud_k[..], nud_r[..], nud_l[..]);
+  d0_if_n := CCR_sign_record("coax.unit-decls.v1", "ud-0", "decl\tproc\tf0\tkf0\t3333333333333333333333333333333333333333333333333333333333333333\t2222222222222222222222222222222222222222222222222222222222222222\n", alt_rec[..]);
+  deps_bad = deps2; deps_bad[0].ud_raw = cast(string)alt_rec[0..<d0_if_n];
+  #assert !CCR_admit_unit_reads(mu_both[..], 1, lopts, false, cls[..], urk, ur_raw, deps_bad[..], asc, nud_k[..], nud_r[..], nud_l[..]);
+  d2_bm_n := CCR_sign_record("coax.unit-decls.v1", "ud-2", "decl\tproc\tf2\tkf2\t1111111111111111111111111111111111111111111111111111111111111111\t3333333333333333333333333333333333333333333333333333333333333333\ndecl\tconst\tf2\tkf2b\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\n", alt_rec[..]);
+  deps_bad = deps2; deps_bad[1].ud_raw = cast(string)alt_rec[0..<d2_bm_n];
+  #assert !CCR_admit_unit_reads(mu_both[..], 1, lopts, false, cls[..], urk, ur_raw, deps_bad[..], asc, nud_k[..], nud_r[..], nud_l[..]);
+  // dep_off isolation: d0 ALSO defines kf2 (matching r2!), while d2 does NOT define kf2 (only 2 const f2)! If dep_off=0, r2 wrongly finds d0's kf2!
+  alt_rec2: [1024]u8;
+  d0_leak_n := CCR_sign_record("coax.unit-decls.v1", "ud-0", "decl\tproc\tf0\tkf0\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\ndecl\tproc\tx\tkf2\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\n", alt_rec[..]);
+  d2_noleak_n := CCR_sign_record("coax.unit-decls.v1", "ud-2", "decl\tconst\tf2\tkf2a\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\ndecl\tconst\tf2\tkf2b\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\n", alt_rec2[..]);
+  deps_bad = deps2; deps_bad[0].ud_raw = cast(string)alt_rec[0..<d0_leak_n]; deps_bad[1].ud_raw = cast(string)alt_rec2[0..<d2_noleak_n];
+  #assert !CCR_admit_unit_reads(mu_both[..], 1, lopts, false, cls[..], urk, ur_raw, deps_bad[..], asc_d4, nud_k[..], nud_r[..], nud_l[..]);
+
+  // Malformed coax.unit-reads.v1 row variants (appended to valid_body so only the malformed row triggers rejection!)
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, cast(string)ur_buf[0..<CCR_sign_record("coax.unit-reads.v1", urk, "", ur_buf[..])], deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  bad_ownd := "own_digest\t3333333333333333333333333333333333333333333333333333333333333333\nown_decl\tproc\tm\tkm\t1111111111111111111111111111111111111111111111111111111111111111\t2222222222222222222222222222222222222222222222222222222222222222\n";
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, cast(string)ur_buf[0..<CCR_sign_record("coax.unit-reads.v1", urk, bad_ownd, ur_buf[..])], deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  bad_rows := [23]string.[
+    "single_col\n",
+    "1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t11\n",
+    "own_digest\tbad\n",
+    "own_digest\ta\tb\n",
+    "unit\ta\n",
+    "unit\t\\xzz\t1111111111111111111111111111111111111111111111111111111111111111\n",
+    "unit\td0.coax\tbad\n",
+    "ident\ta\tb\n",
+    "ident\t\\xzz\n",
+    "bindings\ta\tb\n",
+    "bindings\t\\xzz\tf\t1\n",
+    "bindings\td0.coax\t\\xzz\t1\n",
+    "bindings\td0.coax\tf\tx\n",
+    "read\ta\tb\n",
+    "read\t\\xzz\tproc\tfn\tkey1\t1111111111111111111111111111111111111111111111111111111111111111\t0\t-\n",
+    "read\td0.coax\t\\xzz\tfn\tkey1\t1111111111111111111111111111111111111111111111111111111111111111\t0\t-\n",
+    "read\td0.coax\tproc\t\\xzz\tkey123\t1111111111111111111111111111111111111111111111111111111111111111\t0\t-\n",
+    "read\td0.coax\tproc\tfn\t\\xzz\t1111111111111111111111111111111111111111111111111111111111111111\t0\t-\n",
+    "read\td0.coax\tproc\tfn\tkey1\tbad\t0\t-\n",
+    "read\td0.coax\tproc\tfn\tkey1\t1111111111111111111111111111111111111111111111111111111111111111\tx\t-\n",
+    "read\td0.coax\tproc\tfn\tkey1\t1111111111111111111111111111111111111111111111111111111111111111\t2\t-\n",
+    "read\td0.coax\tproc\tfn\tkey1\t1111111111111111111111111111111111111111111111111111111111111111\t1\tbad\n",
+    "bogus\t1\n"
+  ];
+  for bi: 0..<bad_rows.count {
+    mw[0] = CCH_Writer.{out = mbuf[..]};
+    CCH_w_str(mw[..], valid_body);
+    CCH_w_str(mw[..], bad_rows[bi]);
+    bn := CCR_sign_record("coax.unit-reads.v1", urk, cast(string)mbuf[0..<mw[0].at], ur_buf[..]);
+    sp_wide: [4]CCR_Span; eb_wide: [4]CCR_ParsedBind;
+    asc_w := asc; asc_w.spelled = sp_wide[..]; asc_w.exp_binds = eb_wide[..];
+    #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, cast(string)ur_buf[0..<bn], deps_e[0..<0], asc_w, nud_k[..], nud_r[..], nud_l[..]);
+  }
+  // Bad own_decl row & read referencing unknown r_rel (ri < 0)
+  bn_od := CCR_sign_record("coax.unit-reads.v1", urk, "own_decl\tbad\n", ur_buf[..]);
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, cast(string)ur_buf[0..<bn_od], deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+  mw[0] = CCH_Writer.{out = mbuf[..]};
+  CCH_w_str(mw[..], valid_body);
+  CCH_w_str(mw[..], "read\tghost.coax\tproc\tf0\tkf0\t1111111111111111111111111111111111111111111111111111111111111111\t0\t-\n");
+  bn_gh := CCR_sign_record("coax.unit-reads.v1", urk, cast(string)mbuf[0..<mw[0].at], ur_buf[..]);
+  #assert !CCR_admit_unit_reads(mu[..], 1, lopts, false, cls[..], urk, cast(string)ur_buf[0..<bn_gh], deps_e[0..<0], asc, nud_k[..], nud_r[..], nud_l[..]);
+}
