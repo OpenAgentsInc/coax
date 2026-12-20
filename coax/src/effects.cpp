@@ -2452,12 +2452,36 @@ bool synthesize_sandbox_artifacts(const Source *src, const File *file, const Emi
 
   out->seatbelt_sb = build_darwin_seatbelt_profile(stem, declared_set, closure.cat_union, trust_sha);
 
+  // Build read-only syscall projection for runtime confinement when rw_count == 0
+  // (omits SY_CAT_FS_WRITE-only syscalls while keeping write/writev on sockets when allow_net is true).
+  std::set<std::string> declared_ro_set;
+  for (const std::string &sname : declared_set) {
+    const coax_string nm = {sname.c_str(), (int64_t)sname.size()};
+    const uint32_t cat = SY_category(nm);
+    if ((cat & kSyCatFsWrite) != 0) {
+      const bool is_fs_write_only = (cat & ~kSyCatFsWrite) == 0;
+      if (is_fs_write_only) {
+        if (allow_net && (sname == "write" || sname == "writev")) {
+          declared_ro_set.insert(sname);
+        }
+      } else if (allow_net) {
+        declared_ro_set.insert(sname);
+      }
+      continue;
+    }
+    declared_ro_set.insert(sname);
+  }
+
   constexpr uint32_t kRetKillProcess = 0x80000000u;
   constexpr uint32_t kRetErrnoEperm  = 0x00050001u; // SECCOMP_RET_ERRNO | EPERM(1)
-  const auto x64_strict = build_linux_seccomp_bpf(kSyArchLinuxX64, declared_set, allow_fs_write, allow_net, allow_exec, kRetKillProcess);
-  const auto x64_eperm  = build_linux_seccomp_bpf(kSyArchLinuxX64, declared_set, allow_fs_write, allow_net, allow_exec, kRetErrnoEperm);
-  const auto a64_strict = build_linux_seccomp_bpf(kSyArchLinuxA64, declared_set, allow_fs_write, allow_net, allow_exec, kRetKillProcess);
-  const auto a64_eperm  = build_linux_seccomp_bpf(kSyArchLinuxA64, declared_set, allow_fs_write, allow_net, allow_exec, kRetErrnoEperm);
+  const auto x64_strict    = build_linux_seccomp_bpf(kSyArchLinuxX64, declared_set,    allow_fs_write, allow_net, allow_exec, kRetKillProcess);
+  const auto x64_eperm     = build_linux_seccomp_bpf(kSyArchLinuxX64, declared_set,    allow_fs_write, allow_net, allow_exec, kRetErrnoEperm);
+  const auto x64_strict_ro = build_linux_seccomp_bpf(kSyArchLinuxX64, declared_ro_set, false,          allow_net, allow_exec, kRetKillProcess);
+  const auto x64_eperm_ro  = build_linux_seccomp_bpf(kSyArchLinuxX64, declared_ro_set, false,          allow_net, allow_exec, kRetErrnoEperm);
+  const auto a64_strict    = build_linux_seccomp_bpf(kSyArchLinuxA64, declared_set,    allow_fs_write, allow_net, allow_exec, kRetKillProcess);
+  const auto a64_eperm     = build_linux_seccomp_bpf(kSyArchLinuxA64, declared_set,    allow_fs_write, allow_net, allow_exec, kRetErrnoEperm);
+  const auto a64_strict_ro = build_linux_seccomp_bpf(kSyArchLinuxA64, declared_ro_set, false,          allow_net, allow_exec, kRetKillProcess);
+  const auto a64_eperm_ro  = build_linux_seccomp_bpf(kSyArchLinuxA64, declared_ro_set, false,          allow_net, allow_exec, kRetErrnoEperm);
 
   // Build deterministic <stem>.sandbox.json (coax.sandbox.v1)
   auto target_json = [&](uint32_t arch) {
@@ -2550,7 +2574,12 @@ bool synthesize_sandbox_artifacts(const Source *src, const File *file, const Emi
   h += "#include <fcntl.h>\n";
   h += "#include <stdlib.h>\n";
   h += "#include <string.h>\n";
+  h += "#if !defined(__has_include) || __has_include(<sys/prctl.h>)\n";
   h += "#include <sys/prctl.h>\n";
+  h += "#else\n";
+  h += "extern int prctl(int, ...);\n";
+  h += "#endif\n";
+  h += "#include <sys/stat.h>\n";
   h += "#include <sys/syscall.h>\n";
   h += "#include <unistd.h>\n\n";
   h += "#ifndef PR_SET_NO_NEW_PRIVS\n#define PR_SET_NO_NEW_PRIVS 38\n#endif\n";
@@ -2559,7 +2588,13 @@ bool synthesize_sandbox_artifacts(const Source *src, const File *file, const Emi
   h += "#ifndef O_PATH\n#define O_PATH 010000000\n#endif\n";
   h += "#ifndef O_CLOEXEC\n#define O_CLOEXEC 02000000\n#endif\n";
   h += "#ifndef F_OK\n#define F_OK 0\n#endif\n";
-  h += "extern long syscall(long, ...);\n\n";
+  h += "#ifndef COAX_SYSCALL_FN\n";
+  h += "extern long syscall(long, ...);\n";
+  h += "#define COAX_SYSCALL_FN syscall\n";
+  h += "#endif\n";
+  h += "#ifndef COAX_PRCTL_FN\n";
+  h += "#define COAX_PRCTL_FN prctl\n";
+  h += "#endif\n\n";
   h += "struct coax_sock_filter { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; };\n";
   h += "struct coax_sock_fprog { unsigned short len; const struct coax_sock_filter *filter; };\n\n";
   h += "#if defined(__x86_64__)\n";
@@ -2569,6 +2604,8 @@ bool synthesize_sandbox_artifacts(const Source *src, const File *file, const Emi
   h += "#define COAX_SYS_LANDLOCK_RESTRICT_SELF 446\n";
   h += format_bpf_array_c("coax_seccomp_filter_strict_", x64_strict);
   h += format_bpf_array_c("coax_seccomp_filter_eperm_", x64_eperm);
+  h += format_bpf_array_c("coax_seccomp_filter_strict_ro_", x64_strict_ro);
+  h += format_bpf_array_c("coax_seccomp_filter_eperm_ro_", x64_eperm_ro);
   h += "#elif defined(__aarch64__)\n";
   h += "#define COAX_SYS_SECCOMP 277\n";
   h += "#define COAX_SYS_LANDLOCK_CREATE_RULESET 444\n";
@@ -2576,22 +2613,51 @@ bool synthesize_sandbox_artifacts(const Source *src, const File *file, const Emi
   h += "#define COAX_SYS_LANDLOCK_RESTRICT_SELF 446\n";
   h += format_bpf_array_c("coax_seccomp_filter_strict_", a64_strict);
   h += format_bpf_array_c("coax_seccomp_filter_eperm_", a64_eperm);
+  h += format_bpf_array_c("coax_seccomp_filter_strict_ro_", a64_strict_ro);
+  h += format_bpf_array_c("coax_seccomp_filter_eperm_ro_", a64_eperm_ro);
   h += "#else\n#error \"coax seccomp-bpf header supports linux-x86_64 and linux-aarch64\"\n#endif\n\n";
 
   h += "struct coax_landlock_ruleset_attr { uint64_t handled_access_fs; uint64_t handled_access_net; };\n";
   h += "struct coax_landlock_path_beneath_attr { uint64_t allowed_access; int32_t parent_fd; } __attribute__((packed));\n";
   h += "#define COAX_LANDLOCK_CREATE_RULESET_VERSION (1U << 0)\n";
   h += "#define COAX_LANDLOCK_RULE_PATH_BENEATH 1\n";
-  h += "#define COAX_LANDLOCK_ACCESS_FS_READ_ONLY ((1ULL << 1) | (1ULL << 2))\n";
-  h += "#define COAX_LANDLOCK_ACCESS_FS_READ_WRITE ((1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 6) | (1ULL << 8) | (1ULL << 12) | (1ULL << 13) | (1ULL << 14))\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_EXECUTE     (1ULL << 0)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_WRITE_FILE  (1ULL << 1)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_READ_FILE   (1ULL << 2)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_READ_DIR    (1ULL << 3)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_REMOVE_DIR  (1ULL << 4)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_REMOVE_FILE (1ULL << 5)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_MAKE_CHAR   (1ULL << 6)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_MAKE_DIR    (1ULL << 7)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_MAKE_REG    (1ULL << 8)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_MAKE_SOCK   (1ULL << 9)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_MAKE_FIFO   (1ULL << 10)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_MAKE_BLOCK  (1ULL << 11)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_MAKE_SYM    (1ULL << 12)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_REFER       (1ULL << 13)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_TRUNCATE    (1ULL << 14)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_READ_ONLY   (COAX_LANDLOCK_ACCESS_FS_READ_FILE | COAX_LANDLOCK_ACCESS_FS_READ_DIR)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_EXEC_READ   (COAX_LANDLOCK_ACCESS_FS_EXECUTE | COAX_LANDLOCK_ACCESS_FS_READ_ONLY)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_READ_WRITE  (COAX_LANDLOCK_ACCESS_FS_WRITE_FILE | COAX_LANDLOCK_ACCESS_FS_READ_FILE | COAX_LANDLOCK_ACCESS_FS_READ_DIR | COAX_LANDLOCK_ACCESS_FS_REMOVE_DIR | COAX_LANDLOCK_ACCESS_FS_REMOVE_FILE | COAX_LANDLOCK_ACCESS_FS_MAKE_DIR | COAX_LANDLOCK_ACCESS_FS_MAKE_REG | COAX_LANDLOCK_ACCESS_FS_MAKE_SYM | COAX_LANDLOCK_ACCESS_FS_REFER | COAX_LANDLOCK_ACCESS_FS_TRUNCATE)\n";
+  h += "#define COAX_LANDLOCK_ACCESS_FS_REG_FILE_MASK (COAX_LANDLOCK_ACCESS_FS_EXECUTE | COAX_LANDLOCK_ACCESS_FS_WRITE_FILE | COAX_LANDLOCK_ACCESS_FS_READ_FILE | COAX_LANDLOCK_ACCESS_FS_TRUNCATE)\n";
   h += "#define COAX_LANDLOCK_ABI_V1_MASK ((1ULL << 13) - 1ULL)\n";
   h += "#define COAX_LANDLOCK_ABI_V2_MASK ((1ULL << 14) - 1ULL)\n";
   h += "#define COAX_LANDLOCK_ABI_V3_MASK ((1ULL << 15) - 1ULL)\n\n";
 
   h += "static int coax_sandbox_landlock_active_ = 0;\n\n";
-  h += "static inline int coax_landlock_confine_fds(const int *ro_fds, size_t n_ro, const int *rw_fds, size_t n_rw) {\n";
+  h += "static inline int coax_landlock_add_fd_rule_(int rfd, int fd, uint64_t dir_rights, uint64_t handled) {\n";
+  h += "  struct stat st;\n";
+  h += "  if (fstat(fd, &st) != 0) return -1;\n";
+  h += "  uint64_t rights = dir_rights;\n";
+  h += "  if (!S_ISDIR(st.st_mode)) rights &= COAX_LANDLOCK_ACCESS_FS_REG_FILE_MASK;\n";
+  h += "  struct coax_landlock_path_beneath_attr pb = { rights & handled, fd };\n";
+  h += "  if (pb.allowed_access == 0) return 0;\n";
+  h += "  return COAX_SYSCALL_FN(COAX_SYS_LANDLOCK_ADD_RULE, rfd, COAX_LANDLOCK_RULE_PATH_BENEATH, &pb, 0) == 0 ? 0 : -1;\n";
+  h += "}\n\n";
+  h += "static inline int coax_landlock_confine_fds_ex(const int *exec_ro_fds, size_t n_exec_ro, const int *ro_fds, size_t n_ro, const int *rw_fds, size_t n_rw) {\n";
+  h += "  if ((n_exec_ro > 0 && !exec_ro_fds) || (n_ro > 0 && !ro_fds) || (n_rw > 0 && !rw_fds)) { errno = EINVAL; return -1; }\n";
   h += "  if (!COAX_SANDBOX_ALLOW_FS_WRITE && n_rw > 0) { errno = EPERM; return -1; }\n";
-  h += "  long abi = syscall(COAX_SYS_LANDLOCK_CREATE_RULESET, NULL, 0, COAX_LANDLOCK_CREATE_RULESET_VERSION);\n";
+  h += "  long abi = COAX_SYSCALL_FN(COAX_SYS_LANDLOCK_CREATE_RULESET, NULL, 0, COAX_LANDLOCK_CREATE_RULESET_VERSION);\n";
   h += "  if (abi < 0) {\n";
   h += "    if (errno == ENOSYS || errno == EOPNOTSUPP) return 0;\n";
   h += "    return -1;\n";
@@ -2599,51 +2665,68 @@ bool synthesize_sandbox_artifacts(const Source *src, const File *file, const Emi
   h += "  uint64_t handled = abi >= 3 ? COAX_LANDLOCK_ABI_V3_MASK : (abi == 2 ? COAX_LANDLOCK_ABI_V2_MASK : COAX_LANDLOCK_ABI_V1_MASK);\n";
   h += "  struct coax_landlock_ruleset_attr rattr = { handled, 0 };\n";
   h += "  /* Pass sizeof(uint64_t) (8 bytes) so kernels ABI v1..v3 without handled_access_net accept the ruleset. */\n";
-  h += "  int rfd = (int)syscall(COAX_SYS_LANDLOCK_CREATE_RULESET, &rattr, sizeof(uint64_t), 0);\n";
+  h += "  int rfd = (int)COAX_SYSCALL_FN(COAX_SYS_LANDLOCK_CREATE_RULESET, &rattr, sizeof(uint64_t), 0);\n";
   h += "  if (rfd < 0) return -1;\n";
+  h += "  for (size_t i = 0; i < n_exec_ro; i++) {\n";
+  h += "    if (exec_ro_fds[i] < 0) continue;\n";
+  h += "    if (coax_landlock_add_fd_rule_(rfd, exec_ro_fds[i], COAX_LANDLOCK_ACCESS_FS_EXEC_READ, handled) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
+  h += "  }\n";
   h += "  for (size_t i = 0; i < n_ro; i++) {\n";
   h += "    if (ro_fds[i] < 0) continue;\n";
-  h += "    struct coax_landlock_path_beneath_attr pb = { COAX_LANDLOCK_ACCESS_FS_READ_ONLY & handled, ro_fds[i] };\n";
-  h += "    if (syscall(COAX_SYS_LANDLOCK_ADD_RULE, rfd, COAX_LANDLOCK_RULE_PATH_BENEATH, &pb, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
+  h += "    if (coax_landlock_add_fd_rule_(rfd, ro_fds[i], COAX_LANDLOCK_ACCESS_FS_READ_ONLY, handled) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
   h += "  }\n";
   h += "  for (size_t i = 0; i < n_rw; i++) {\n";
   h += "    if (rw_fds[i] < 0) continue;\n";
-  h += "    struct coax_landlock_path_beneath_attr pb = { COAX_LANDLOCK_ACCESS_FS_READ_WRITE & handled, rw_fds[i] };\n";
-  h += "    if (syscall(COAX_SYS_LANDLOCK_ADD_RULE, rfd, COAX_LANDLOCK_RULE_PATH_BENEATH, &pb, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
+  h += "    if (coax_landlock_add_fd_rule_(rfd, rw_fds[i], COAX_LANDLOCK_ACCESS_FS_READ_WRITE, handled) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
   h += "  }\n";
-  h += "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
-  h += "  if (syscall(COAX_SYS_LANDLOCK_RESTRICT_SELF, rfd, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
+  h += "  if (COAX_PRCTL_FN(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
+  h += "  if (COAX_SYSCALL_FN(COAX_SYS_LANDLOCK_RESTRICT_SELF, rfd, 0) != 0) { int e = errno; close(rfd); errno = e; return -1; }\n";
   h += "  close(rfd);\n";
   h += "  coax_sandbox_landlock_active_ = 1;\n";
   h += "  return 0;\n";
+  h += "}\n\n";
+  h += "static inline int coax_landlock_confine_fds(const int *ro_fds, size_t n_ro, const int *rw_fds, size_t n_rw) {\n";
+  h += "  return coax_landlock_confine_fds_ex(NULL, 0, ro_fds, n_ro, rw_fds, n_rw);\n";
   h += "}\n\n";
 
   h += "static inline int coax_landlock_path_forbidden_(const char *p) {\n";
   h += "  return p && (strstr(p, \"/proc/self/mem\") != NULL || strstr(p, \"/proc/thread-self/mem\") != NULL);\n";
   h += "}\n\n";
+  h += "static inline int coax_landlock_is_sys_exec_dir_(const char *p) {\n";
+  h += "  if (!p) return 0;\n";
+  h += "  return strcmp(p, \"/usr\") == 0 || strncmp(p, \"/usr/\", 5) == 0 ||\n";
+  h += "         strcmp(p, \"/lib\") == 0 || strncmp(p, \"/lib/\", 5) == 0 ||\n";
+  h += "         strcmp(p, \"/lib64\") == 0 || strncmp(p, \"/lib64/\", 7) == 0;\n";
+  h += "}\n\n";
 
   h += "static inline int coax_landlock_confine_paths(const char *const *ro_paths, size_t n_ro, const char *const *rw_paths, size_t n_rw) {\n";
-  h += "  int fds_ro[32]; int fds_rw[16];\n";
+  h += "  int fds_exec_ro[16]; int fds_ro[32]; int fds_rw[16];\n";
   h += "  if (n_ro > 32 || n_rw > 16) { errno = E2BIG; return -1; }\n";
-  h += "  size_t opened_ro = 0, opened_rw = 0;\n";
+  h += "  size_t opened_exec_ro = 0, opened_ro = 0, opened_rw = 0;\n";
   h += "  int rc = -1;\n";
   h += "  for (size_t i = 0; i < n_ro; i++) {\n";
-  h += "    if (!ro_paths[i] || !*ro_paths[i]) continue;\n";
+  h += "    if (!ro_paths || !ro_paths[i] || !*ro_paths[i]) continue;\n";
   h += "    if (coax_landlock_path_forbidden_(ro_paths[i])) { errno = EPERM; goto cleanup; }\n";
   h += "    int fd = open(ro_paths[i], O_PATH | O_CLOEXEC);\n";
   h += "    if (fd < 0) goto cleanup;\n";
-  h += "    fds_ro[opened_ro++] = fd;\n";
+  h += "    if (coax_landlock_is_sys_exec_dir_(ro_paths[i])) {\n";
+  h += "      if (opened_exec_ro >= 16) { close(fd); errno = E2BIG; goto cleanup; }\n";
+  h += "      fds_exec_ro[opened_exec_ro++] = fd;\n";
+  h += "    } else {\n";
+  h += "      fds_ro[opened_ro++] = fd;\n";
+  h += "    }\n";
   h += "  }\n";
   h += "  for (size_t i = 0; i < n_rw; i++) {\n";
-  h += "    if (!rw_paths[i] || !*rw_paths[i]) continue;\n";
+  h += "    if (!rw_paths || !rw_paths[i] || !*rw_paths[i]) continue;\n";
   h += "    if (coax_landlock_path_forbidden_(rw_paths[i])) { errno = EPERM; goto cleanup; }\n";
   h += "    int fd = open(rw_paths[i], O_PATH | O_CLOEXEC);\n";
   h += "    if (fd < 0) goto cleanup;\n";
   h += "    fds_rw[opened_rw++] = fd;\n";
   h += "  }\n";
-  h += "  rc = coax_landlock_confine_fds(fds_ro, opened_ro, fds_rw, opened_rw);\n";
+  h += "  rc = coax_landlock_confine_fds_ex(fds_exec_ro, opened_exec_ro, fds_ro, opened_ro, fds_rw, opened_rw);\n";
   h += "cleanup: {\n";
   h += "    int saved = errno;\n";
+  h += "    for (size_t i = 0; i < opened_exec_ro; i++) close(fds_exec_ro[i]);\n";
   h += "    for (size_t i = 0; i < opened_ro; i++) close(fds_ro[i]);\n";
   h += "    for (size_t i = 0; i < opened_rw; i++) close(fds_rw[i]);\n";
   h += "    errno = saved;\n";
@@ -2651,21 +2734,48 @@ bool synthesize_sandbox_artifacts(const Source *src, const File *file, const Emi
   h += "  return rc;\n";
   h += "}\n\n";
 
-  h += "static inline int coax_seccomp_enter(int mode) {\n";
-  h += "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;\n";
-  h += "  const struct coax_sock_fprog prog = {\n";
-  h += "    (unsigned short)(mode == COAX_SANDBOX_MODE_TRAP_EPERM\n";
-  h += "      ? (sizeof(coax_seccomp_filter_eperm_) / sizeof(coax_seccomp_filter_eperm_[0]))\n";
-  h += "      : (sizeof(coax_seccomp_filter_strict_) / sizeof(coax_seccomp_filter_strict_[0]))),\n";
-  h += "    mode == COAX_SANDBOX_MODE_TRAP_EPERM ? coax_seccomp_filter_eperm_ : coax_seccomp_filter_strict_\n";
-  h += "  };\n";
-  h += "  if (syscall(COAX_SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0) return -1;\n";
+  h += "static inline int coax_seccomp_enter_with_rw(int mode, int allow_rw) {\n";
+  h += "  if (COAX_PRCTL_FN(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;\n";
+  h += "  const int use_rw = (allow_rw != 0) && (COAX_SANDBOX_ALLOW_FS_WRITE != 0);\n";
+  h += "  const struct coax_sock_filter *flt = NULL;\n";
+  h += "  unsigned short flt_len = 0;\n";
+  h += "  if (use_rw) {\n";
+  h += "    if (mode == COAX_SANDBOX_MODE_TRAP_EPERM) {\n";
+  h += "      flt = coax_seccomp_filter_eperm_;\n";
+  h += "      flt_len = (unsigned short)(sizeof(coax_seccomp_filter_eperm_) / sizeof(coax_seccomp_filter_eperm_[0]));\n";
+  h += "    } else {\n";
+  h += "      flt = coax_seccomp_filter_strict_;\n";
+  h += "      flt_len = (unsigned short)(sizeof(coax_seccomp_filter_strict_) / sizeof(coax_seccomp_filter_strict_[0]));\n";
+  h += "    }\n";
+  h += "  } else {\n";
+  h += "    if (mode == COAX_SANDBOX_MODE_TRAP_EPERM) {\n";
+  h += "      flt = coax_seccomp_filter_eperm_ro_;\n";
+  h += "      flt_len = (unsigned short)(sizeof(coax_seccomp_filter_eperm_ro_) / sizeof(coax_seccomp_filter_eperm_ro_[0]));\n";
+  h += "    } else {\n";
+  h += "      flt = coax_seccomp_filter_strict_ro_;\n";
+  h += "      flt_len = (unsigned short)(sizeof(coax_seccomp_filter_strict_ro_) / sizeof(coax_seccomp_filter_strict_ro_[0]));\n";
+  h += "    }\n";
+  h += "  }\n";
+  h += "  const struct coax_sock_fprog prog = { flt_len, flt };\n";
+  h += "  if (COAX_SYSCALL_FN(COAX_SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0) return -1;\n";
   h += "  return 0;\n";
+  h += "}\n\n";
+  h += "static inline int coax_seccomp_enter_ro(int mode) {\n";
+  h += "  return coax_seccomp_enter_with_rw(mode, 0);\n";
+  h += "}\n\n";
+  h += "static inline int coax_seccomp_enter(int mode) {\n";
+  h += "  return coax_seccomp_enter_with_rw(mode, COAX_SANDBOX_ALLOW_FS_WRITE);\n";
   h += "}\n\n";
 
   h += "static inline int coax_sandbox_enter_with_config(const coax_sandbox_config *cfg) {\n";
   h += "  int mode = cfg ? cfg->mode : COAX_SANDBOX_MODE_STRICT;\n";
+  h += "  size_t active_rw = 0;\n";
   h += "  if (cfg && (cfg->num_ro_dir_fds > 0 || cfg->num_rw_dir_fds > 0)) {\n";
+  h += "    if (cfg->rw_dir_fds) {\n";
+  h += "      for (size_t i = 0; i < cfg->num_rw_dir_fds; i++) {\n";
+  h += "        if (cfg->rw_dir_fds[i] >= 0) active_rw++;\n";
+  h += "      }\n";
+  h += "    }\n";
   h += "    if (coax_landlock_confine_fds(cfg->ro_dir_fds, cfg->num_ro_dir_fds, cfg->rw_dir_fds, cfg->num_rw_dir_fds) != 0) return -1;\n";
   h += "  } else if (cfg && ((cfg->model_dir && *cfg->model_dir) || (cfg->kernel_cache_dir && *cfg->kernel_cache_dir))) {\n";
   h += "    const char *ro[5] = { \"/usr\", \"/lib\", \"/lib64\", \"/proc/self/statm\", cfg->model_dir };\n";
@@ -2674,9 +2784,10 @@ bool synthesize_sandbox_artifacts(const Source *src, const File *file, const Emi
   h += "    if (access(\"/proc/self/fdinfo\", F_OK) == 0) ro_valid[n_ro++] = \"/proc/self/fdinfo\";\n";
   h += "    const char *rw[1] = { cfg->kernel_cache_dir };\n";
   h += "    size_t n_rw = (COAX_SANDBOX_ALLOW_FS_WRITE && cfg->kernel_cache_dir && *cfg->kernel_cache_dir && access(cfg->kernel_cache_dir, F_OK) == 0) ? 1 : 0;\n";
+  h += "    active_rw = n_rw;\n";
   h += "    if (coax_landlock_confine_paths(ro_valid, n_ro, rw, n_rw) != 0) return -1;\n";
   h += "  }\n";
-  h += "  return coax_seccomp_enter(mode);\n";
+  h += "  return coax_seccomp_enter_with_rw(mode, active_rw > 0 ? 1 : 0);\n";
   h += "}\n\n";
 
   h += "static inline const char *coax_sandbox_mechanism(void) {\n";

@@ -54,8 +54,13 @@ def extract_bpf_filters(seccomp_h_text: str):
 
     def parse_section(section: str):
         out = {}
-        for name in ("coax_seccomp_filter_strict_", "coax_seccomp_filter_eperm_"):
-            m = re.search(rf"{name}\[\d+\]\s*=\s*\{{(.*?)\}};", section, re.S)
+        for name in (
+            "coax_seccomp_filter_strict_",
+            "coax_seccomp_filter_eperm_",
+            "coax_seccomp_filter_strict_ro_",
+            "coax_seccomp_filter_eperm_ro_",
+        ):
+            m = re.search(rf"\b{name}\[\d+\]\s*=\s*\{{(.*?)\}};", section, re.S)
             if not m:
                 raise AssertionError(f"missing {name} in section")
             insns = []
@@ -568,6 +573,256 @@ class SandboxConfinementTests(unittest.TestCase):
             )
             self.assertEqual(r_sbexec.returncode, 0, r_sbexec.stderr)
             self.assertIn("model_n=18 model_ok=1 wr_fd=-1 w0=(-1,-1,-1) w1=(-1,-1,-1)", r_sbexec.stdout)
+
+    def test_r5_landlock_bitmasks_fstat_masking_and_runtime_ro_seccomp_fallback(self):
+        # 1. Server binary with optional SY_CAT_FS_WRITE cache syscalls + SY_CAT_NET socket syscalls
+        srv_coax = self.work / "srv_optional_cache.coax"
+        srv_coax.write_text(
+            "#boundary;\n"
+            "srv_ro :: (p: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #syscalls(open, openat, read, pread64);\n"
+            "srv_rw :: (fd: s32) -> s32 #foreign #effects(foreign, io, writes) #syscalls(pwrite64, mkdirat, unlinkat, renameat2, ftruncate);\n"
+            "srv_net :: (fd: s32) -> s32 #foreign #effects(foreign, io, reads, writes) #syscalls(accept4, recvfrom, sendto, write, writev);\n"
+            "main :: () #effects(all) {\n"
+            "  p := [5] u8.['w', '.', 'b', 'i', 'n'];\n"
+            "  fd := srv_ro(p[..]);\n"
+            "  _ = srv_rw(fd);\n"
+            "  _ = srv_net(fd);\n"
+            "}\n"
+        )
+        srv_sb = self.work / "srv_opt_sb"
+        r_srv = run_cmd([COMPILER, "check", srv_coax, "--emit-sandbox", srv_sb])
+        self.assertEqual(r_srv.returncode, 0, r_srv.stderr)
+
+        # 2. Non-network binary with optional SY_CAT_FS_WRITE cache syscalls (allow_net == false)
+        cli_coax = self.work / "cli_optional_cache.coax"
+        cli_coax.write_text(
+            "#boundary;\n"
+            "cli_ro :: (p: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #syscalls(open, openat, read, pread64);\n"
+            "cli_rw :: (fd: s32) -> s32 #foreign #effects(foreign, io, writes) #syscalls(pwrite64, mkdirat, unlinkat, ftruncate, write, writev);\n"
+            "main :: () #effects(all) {\n"
+            "  p := [5] u8.['w', '.', 'b', 'i', 'n'];\n"
+            "  fd := cli_ro(p[..]);\n"
+            "  _ = cli_rw(fd);\n"
+            "}\n"
+        )
+        cli_sb = self.work / "cli_opt_sb"
+        r_cli = run_cmd([COMPILER, "check", cli_coax, "--emit-sandbox", cli_sb])
+        self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
+
+        srv_seccomp_h = srv_sb / "srv_optional_cache.seccomp.h"
+        srv_filters = extract_bpf_filters(srv_seccomp_h.read_text())
+        cli_filters = extract_bpf_filters((cli_sb / "cli_optional_cache.seccomp.h").read_text())
+
+        # Verify BPF VM behavior on both linux-x86_64 and linux-aarch64
+        arch_specs = (
+            ("linux-x86_64", AUDIT_ARCH_X86_64, 2, 257, 1, 20, 18, 258, 263, 316, 77),
+            ("linux-aarch64", AUDIT_ARCH_AARCH64, -1, 56, 64, 66, 68, 34, 35, 276, 46),
+        )
+        for arch_key, audit_arch, nr_open, nr_openat, nr_write, nr_writev, nr_pwrite64, nr_mkdirat, nr_unlinkat, nr_renameat2, nr_ftruncate in arch_specs:
+            f_rw_eperm = srv_filters[arch_key]["coax_seccomp_filter_eperm_"]
+            f_ro_eperm = srv_filters[arch_key]["coax_seccomp_filter_eperm_ro_"]
+            f_ro_strict = srv_filters[arch_key]["coax_seccomp_filter_strict_ro_"]
+
+            # RW filter allows O_RDWR on openat (confined to KERNEL_CACHE_DIR by Landlock) and mkdirat/pwrite64
+            self.assertEqual(eval_seccomp_bpf(f_rw_eperm, nr=nr_openat, arch=audit_arch, args=(-100, 0x1000, 0x2)), SECCOMP_RET_ALLOW)
+            self.assertEqual(eval_seccomp_bpf(f_rw_eperm, nr=nr_mkdirat, arch=audit_arch), SECCOMP_RET_ALLOW)
+            self.assertEqual(eval_seccomp_bpf(f_rw_eperm, nr=nr_pwrite64, arch=audit_arch), SECCOMP_RET_ALLOW)
+
+            # Companion _ro_ filter (selected when rw_count == 0) allows O_RDONLY | O_CLOEXEC,
+            # but rejects O_WRONLY (0x1), O_RDWR (0x2, e.g. /proc/self/mem), O_CREAT (0x40), O_TRUNC (0x200), O_APPEND (0x400)!
+            self.assertEqual(eval_seccomp_bpf(f_ro_eperm, nr=nr_openat, arch=audit_arch, args=(-100, 0x1000, 0x80000)), SECCOMP_RET_ALLOW)
+            self.assertEqual(eval_seccomp_bpf(f_ro_strict, nr=nr_openat, arch=audit_arch, args=(-100, 0x1000, 0x80000)), SECCOMP_RET_ALLOW)
+            for bad_flag in (0x1, 0x2, 0x40, 0x200, 0x400):
+                self.assertEqual(
+                    eval_seccomp_bpf(f_ro_eperm, nr=nr_openat, arch=audit_arch, args=(-100, 0x1000, bad_flag)),
+                    SECCOMP_RET_ERRNO_EPERM,
+                    f"{arch_key} openat flag=0x{bad_flag:x}",
+                )
+                self.assertEqual(
+                    eval_seccomp_bpf(f_ro_strict, nr=nr_openat, arch=audit_arch, args=(-100, 0x1000, bad_flag)),
+                    SECCOMP_RET_KILL_PROCESS,
+                    f"{arch_key} strict openat flag=0x{bad_flag:x}",
+                )
+                if nr_open >= 0:
+                    self.assertEqual(
+                        eval_seccomp_bpf(f_ro_eperm, nr=nr_open, arch=audit_arch, args=(0x1000, bad_flag)),
+                        SECCOMP_RET_ERRNO_EPERM,
+                        f"{arch_key} open flag=0x{bad_flag:x}",
+                    )
+                    self.assertEqual(
+                        eval_seccomp_bpf(f_ro_strict, nr=nr_open, arch=audit_arch, args=(0x1000, bad_flag)),
+                        SECCOMP_RET_KILL_PROCESS,
+                        f"{arch_key} strict open flag=0x{bad_flag:x}",
+                    )
+
+            # _ro_ filter blocks SY_CAT_FS_WRITE-only syscalls (pwrite64, mkdirat, unlinkat, renameat2, ftruncate)
+            for fs_wr_nr in (nr_pwrite64, nr_mkdirat, nr_unlinkat, nr_renameat2, nr_ftruncate):
+                self.assertEqual(eval_seccomp_bpf(f_ro_eperm, nr=fs_wr_nr, arch=audit_arch), SECCOMP_RET_ERRNO_EPERM)
+                self.assertEqual(eval_seccomp_bpf(f_ro_strict, nr=fs_wr_nr, arch=audit_arch), SECCOMP_RET_KILL_PROCESS)
+
+            # Server binary (allow_net == true) keeps write / writev on accepted socket FDs (e.g. fd=9)
+            self.assertEqual(eval_seccomp_bpf(f_ro_eperm, nr=nr_write, arch=audit_arch, args=(9, 0x2000, 64)), SECCOMP_RET_ALLOW)
+            self.assertEqual(eval_seccomp_bpf(f_ro_eperm, nr=nr_writev, arch=audit_arch, args=(9, 0x2000, 2)), SECCOMP_RET_ALLOW)
+
+            # Non-network binary (allow_net == false) restricts write / writev to stdout(1)/stderr(2) in _ro_ mode
+            cli_ro_eperm = cli_filters[arch_key]["coax_seccomp_filter_eperm_ro_"]
+            self.assertEqual(eval_seccomp_bpf(cli_ro_eperm, nr=nr_write, arch=audit_arch, args=(1, 0x2000, 8)), SECCOMP_RET_ALLOW)
+            self.assertEqual(eval_seccomp_bpf(cli_ro_eperm, nr=nr_write, arch=audit_arch, args=(2, 0x2000, 8)), SECCOMP_RET_ALLOW)
+            self.assertEqual(eval_seccomp_bpf(cli_ro_eperm, nr=nr_write, arch=audit_arch, args=(9, 0x2000, 8)), SECCOMP_RET_ERRNO_EPERM)
+            self.assertEqual(eval_seccomp_bpf(cli_ro_eperm, nr=nr_writev, arch=audit_arch, args=(9, 0x2000, 2)), SECCOMP_RET_ERRNO_EPERM)
+
+        # 3. Compile & execute the generated Linux Landlock + seccomp C11 code path against real directory & regular-file FDs
+        ll_probe_c = self.work / "linux_landlock_seccomp_probe.c"
+        ll_probe_c.write_text(
+            "#include <errno.h>\n"
+            "#include <fcntl.h>\n"
+            "#include <stdarg.h>\n"
+            "#include <stdint.h>\n"
+            "#include <stdio.h>\n"
+            "#include <stdlib.h>\n"
+            "#include <string.h>\n"
+            "#include <sys/stat.h>\n"
+            "#include <unistd.h>\n\n"
+            "typedef struct recorded_rule { int fd; uint64_t access; mode_t st_mode; } recorded_rule_t;\n"
+            "static recorded_rule_t g_rules[32];\n"
+            "static size_t g_num_rules = 0;\n"
+            "static const void *g_last_seccomp_filter = NULL;\n"
+            "static unsigned short g_last_seccomp_len = 0;\n"
+            "static long g_mock_abi = 3;\n\n"
+            "static int mock_prctl(int option, ...) { (void)option; return 0; }\n"
+            "static long mock_syscall(long nr, ...) {\n"
+            "  va_list ap;\n"
+            "  va_start(ap, nr);\n"
+            "  if (nr == 444) { /* landlock_create_ruleset */\n"
+            "    const void *attr = va_arg(ap, const void *);\n"
+            "    size_t sz = va_arg(ap, size_t);\n"
+            "    uint32_t flags = va_arg(ap, uint32_t);\n"
+            "    va_end(ap);\n"
+            "    if (attr == NULL && sz == 0 && flags == 1u) return g_mock_abi;\n"
+            "    if (sz != sizeof(uint64_t)) { errno = EINVAL; return -1; }\n"
+            "    return dup(0); /* valid closeable ruleset fd */\n"
+            "  }\n"
+            "  if (nr == 445) { /* landlock_add_rule */\n"
+            "    int rfd = va_arg(ap, int); (void)rfd;\n"
+            "    int rule_type = va_arg(ap, int);\n"
+            "    const uint8_t *pb = va_arg(ap, const uint8_t *);\n"
+            "    va_end(ap);\n"
+            "    if (rule_type != 1 || !pb) { errno = EINVAL; return -1; }\n"
+            "    uint64_t allowed = 0;\n"
+            "    int32_t pfd = -1;\n"
+            "    memcpy(&allowed, pb, sizeof(uint64_t));\n"
+            "    memcpy(&pfd, pb + sizeof(uint64_t), sizeof(int32_t));\n"
+            "    struct stat st;\n"
+            "    if (fstat(pfd, &st) != 0) { errno = EBADF; return -1; }\n"
+            "    /* Kernel Landlock ABI rule: non-directory FDs reject any bit outside EXECUTE(0)|WRITE_FILE(1)|READ_FILE(2)|TRUNCATE(14) with EINVAL! */\n"
+            "    const uint64_t k_file_allowed = (1ULL << 0) | (1ULL << 1) | (1ULL << 2) | (1ULL << 14);\n"
+            "    if (!S_ISDIR(st.st_mode) && (allowed & ~k_file_allowed) != 0) { errno = EINVAL; return -1; }\n"
+            "    if (g_num_rules < 32) {\n"
+            "      g_rules[g_num_rules].fd = pfd;\n"
+            "      g_rules[g_num_rules].access = allowed;\n"
+            "      g_rules[g_num_rules].st_mode = st.st_mode;\n"
+            "      g_num_rules++;\n"
+            "    }\n"
+            "    return 0;\n"
+            "  }\n"
+            "  if (nr == 446) { va_end(ap); return 0; } /* landlock_restrict_self */\n"
+            "  if (nr == 317) { /* seccomp(x86_64) */\n"
+            "    unsigned int op = va_arg(ap, unsigned int); (void)op;\n"
+            "    unsigned int fl = va_arg(ap, unsigned int); (void)fl;\n"
+            "    const struct { unsigned short len; const void *filter; } *prog = va_arg(ap, const void *);\n"
+            "    va_end(ap);\n"
+            "    g_last_seccomp_len = prog->len;\n"
+            "    g_last_seccomp_filter = prog->filter;\n"
+            "    return 0;\n"
+            "  }\n"
+            "  va_end(ap);\n"
+            "  errno = ENOSYS;\n"
+            "  return -1;\n"
+            "}\n\n"
+            "#undef __APPLE__\n"
+            "#ifndef __linux__\n#define __linux__ 1\n#endif\n"
+            "#undef __aarch64__\n"
+            "#ifndef __x86_64__\n#define __x86_64__ 1\n#endif\n"
+            "#undef O_PATH\n"
+            "#define O_PATH 0\n"
+            "#define COAX_SYSCALL_FN mock_syscall\n"
+            "#define COAX_PRCTL_FN mock_prctl\n"
+            f'#include "{srv_seccomp_h.as_posix()}"\n\n'
+            "/* Compile-time exact <linux/landlock.h> bit assertions (R5-1) */\n"
+            "_Static_assert(COAX_LANDLOCK_ACCESS_FS_EXECUTE == (1ULL << 0), \"EXECUTE bit 0\");\n"
+            "_Static_assert(COAX_LANDLOCK_ACCESS_FS_WRITE_FILE == (1ULL << 1), \"WRITE_FILE bit 1\");\n"
+            "_Static_assert(COAX_LANDLOCK_ACCESS_FS_READ_FILE == (1ULL << 2), \"READ_FILE bit 2\");\n"
+            "_Static_assert(COAX_LANDLOCK_ACCESS_FS_READ_DIR == (1ULL << 3), \"READ_DIR bit 3\");\n"
+            "_Static_assert(COAX_LANDLOCK_ACCESS_FS_MAKE_CHAR == (1ULL << 6), \"MAKE_CHAR bit 6\");\n"
+            "_Static_assert(COAX_LANDLOCK_ACCESS_FS_MAKE_DIR == (1ULL << 7), \"MAKE_DIR bit 7\");\n"
+            "_Static_assert((COAX_LANDLOCK_ACCESS_FS_READ_ONLY & (1ULL << 1)) == 0ULL, \"RO must NEVER grant WRITE_FILE\");\n"
+            "_Static_assert(COAX_LANDLOCK_ACCESS_FS_READ_ONLY == ((1ULL << 2) | (1ULL << 3)), \"RO == READ_FILE | READ_DIR\");\n"
+            "_Static_assert(COAX_LANDLOCK_ACCESS_FS_EXEC_READ == ((1ULL << 0) | (1ULL << 2) | (1ULL << 3)), \"EXEC_READ\");\n"
+            "_Static_assert((COAX_LANDLOCK_ACCESS_FS_READ_WRITE & (1ULL << 7)) != 0ULL, \"RW must grant MAKE_DIR\");\n"
+            "_Static_assert((COAX_LANDLOCK_ACCESS_FS_READ_WRITE & (1ULL << 6)) == 0ULL, \"RW must NOT grant MAKE_CHAR\");\n\n"
+            "int main(int argc, char **argv) {\n"
+            "  if (argc != 5) return 2;\n"
+            "  const char *ro_dir = argv[1];\n"
+            "  const char *ro_file = argv[2];\n"
+            "  const char *rw_dir = argv[3];\n"
+            "  const char *rw_file = argv[4];\n\n"
+            "  /* A. Direct coax_landlock_confine_fds on mixed directory + regular-file FDs (e.g. /proc/self/statm) */\n"
+            "  int fd_ro_dir = open(ro_dir, O_RDONLY);\n"
+            "  int fd_ro_file = open(ro_file, O_RDONLY);\n"
+            "  int fd_rw_dir = open(rw_dir, O_RDONLY);\n"
+            "  int fd_rw_file = open(rw_file, O_RDONLY);\n"
+            "  if (fd_ro_dir < 0 || fd_ro_file < 0 || fd_rw_dir < 0 || fd_rw_file < 0) return 3;\n"
+            "  int ro_fds[2] = { fd_ro_dir, fd_ro_file };\n"
+            "  int rw_fds[2] = { fd_rw_dir, fd_rw_file };\n"
+            "  g_num_rules = 0;\n"
+            "  if (coax_landlock_confine_fds(ro_fds, 2, rw_fds, 2) != 0) { perror(\"confine_fds\"); return 4; }\n"
+            "  if (g_num_rules != 4) return 5;\n"
+            "  if (g_rules[0].access != ((1ULL << 2) | (1ULL << 3))) return 6; /* dir RO = READ_FILE | READ_DIR */\n"
+            "  if (g_rules[1].access != (1ULL << 2)) return 7;                 /* file RO = READ_FILE only */\n"
+            "  if (g_rules[2].access != (COAX_LANDLOCK_ACCESS_FS_READ_WRITE & COAX_LANDLOCK_ABI_V3_MASK)) return 8;\n"
+            "  if (g_rules[3].access != ((1ULL << 1) | (1ULL << 2) | (1ULL << 14))) return 9; /* file RW = WRITE_FILE | READ_FILE | TRUNCATE */\n"
+            "  close(fd_ro_dir); close(fd_ro_file); close(fd_rw_dir); close(fd_rw_file);\n\n"
+            "  /* B. coax_landlock_confine_paths grants EXEC_READ to /usr and READ_ONLY (no EXECUTE, no WRITE_FILE) to MODEL_DIR */\n"
+            "  g_num_rules = 0;\n"
+            "  const char *paths_ro[3] = { \"/usr\", ro_dir, ro_file };\n"
+            "  if (coax_landlock_confine_paths(paths_ro, 3, NULL, 0) != 0) { perror(\"confine_paths\"); return 10; }\n"
+            "  if (g_num_rules != 3) return 11;\n"
+            "  if (g_rules[0].access != ((1ULL << 0) | (1ULL << 2) | (1ULL << 3))) return 12; /* /usr EXEC_READ */\n"
+            "  if (g_rules[1].access != ((1ULL << 2) | (1ULL << 3))) return 13;                /* MODEL_DIR READ_ONLY */\n"
+            "  if (g_rules[2].access != (1ULL << 2)) return 14;                                /* statm FILE_RO */\n\n"
+            "  /* C. coax_sandbox_enter_with_config selects _ro_ filter when rw_count == 0, and RW filter when rw_count > 0 (R5-2) */\n"
+            "  g_last_seccomp_filter = NULL;\n"
+            "  coax_sandbox_config cfg_ro = { COAX_SANDBOX_MODE_TRAP_EPERM, ro_dir, NULL, NULL, 0, NULL, 0 };\n"
+            "  if (coax_sandbox_enter_with_config(&cfg_ro) != 0) return 15;\n"
+            "  if (g_last_seccomp_filter != (const void *)coax_seccomp_filter_eperm_ro_) return 16;\n\n"
+            "  g_last_seccomp_filter = NULL;\n"
+            "  coax_sandbox_config cfg_strict_ro = { COAX_SANDBOX_MODE_STRICT, ro_dir, \"\", NULL, 0, NULL, 0 };\n"
+            "  if (coax_sandbox_enter_with_config(&cfg_strict_ro) != 0) return 17;\n"
+            "  if (g_last_seccomp_filter != (const void *)coax_seccomp_filter_strict_ro_) return 18;\n\n"
+            "  g_last_seccomp_filter = NULL;\n"
+            "  coax_sandbox_config cfg_rw = { COAX_SANDBOX_MODE_TRAP_EPERM, ro_dir, rw_dir, NULL, 0, NULL, 0 };\n"
+            "  if (coax_sandbox_enter_with_config(&cfg_rw) != 0) return 19;\n"
+            "  if (g_last_seccomp_filter != (const void *)coax_seccomp_filter_eperm_) return 20;\n\n"
+            "  printf(\"r5_linux_probe_ok\\n\");\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        ll_probe_bin = self.work / "linux_landlock_seccomp_probe"
+        comp_ll = run_cmd([CC, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", ll_probe_c, "-o", ll_probe_bin])
+        self.assertEqual(comp_ll.returncode, 0, comp_ll.stderr)
+
+        ro_dir = self.work / "r5_ro_dir"
+        rw_dir = self.work / "r5_rw_dir"
+        ro_dir.mkdir()
+        rw_dir.mkdir()
+        ro_file = self.work / "r5_statm_file"
+        rw_file = self.work / "r5_cache_file"
+        ro_file.write_bytes(b"1024 512 0 0 0 0 0\n")
+        rw_file.write_bytes(b"PSKCACH1")
+
+        r_ll = run_cmd([ll_probe_bin, ro_dir, ro_file, rw_dir, rw_file])
+        self.assertEqual(r_ll.returncode, 0, f"rc={r_ll.returncode} stderr={r_ll.stderr}")
+        self.assertEqual(r_ll.stdout.strip(), "r5_linux_probe_ok")
 
 
 if __name__ == "__main__":
