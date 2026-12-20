@@ -1103,7 +1103,15 @@ so source mutations are not confused with corruption of compiler artifacts.
 Retain explicit trusted seeds, deterministic regeneration and multiple-stage
 fixed points. Document seeds, native shims, tools and compiler passes still
 trusted. Where feasible, compare independent bootstrap chains; a fixed point
-alone is not a bootstrap-security proof.
+alone is not a bootstrap-security proof. `coax/bootstrap-build.sh` enforces a
+three-stage fixed point (`Stage 1 -> Stage 2 == Stage 3`) across emitted C,
+headers, compiled objects and stripped binaries; `coax/src/host_shim.c` and
+`coax/lib/compiler/host-shim.coax` isolate OS I/O, locking, process spawn and
+monotonic clock bindings under `coax.trust.v1` and `coax.stack.v1`; and
+`coax/docs/soundness-ledger.md` (`S1`–`S15`) with
+`coax/tests/redteam/soundness_gate.py` gates every `#authority;` semantic,
+borrow, contract, effect, stack-bound, cutoff-cache, prover and CTIR/TV pass
+against soundness-weakening mutations.
 
 Complete the consumer-driven standard library and per-target distributions:
 versioned host interfaces, reproducible toolchains, platform conformance,

@@ -1,0 +1,44 @@
+// Audited OS host-shim bindings for the Coax compiler toolchain (R25, #34).
+// Pairs the 5 C11 OS primitives in coax/src/host_shim.c with the #authority
+// admission policy in coax/lib/compiler/driver.coax so `coax deps --trust`
+// and `coax deps --stack` inventory every host effect and stack bound.
+#load "driver.coax";
+
+cxhost_read_file :: (slot: s32, cap: s64) -> s64 #foreign #effects(foreign, io, writes) #stack_bound(512);
+cxhost_write_rename_atomic :: (dest_slot: s32, tmp_slot: s32, byte_len: s64) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(1024);
+cxhost_flock :: (slot: s32, op: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(512);
+cxhost_spawn_cc :: (slot: s32, timeout_ms: s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(2048);
+cxhost_clock_monotonic :: () -> u64 #foreign #effects(clock, foreign) #stack_bound(128);
+
+HS_audit_read :: (path: string, slot: s32, cap: s64) -> int #export_c #effects(foreign, io, reads, writes, traps) #stack_bound(1024) {
+  ok := DR_path_valid(path);
+  if !ok { return DR_HOST_BAD_PATH; }
+  raw := cxhost_read_file(slot, cap);
+  return DR_read_verdict(ok, raw, cap);
+}
+
+HS_audit_write_atomic :: (dest: string, tmp: string, dest_slot: s32, tmp_slot: s32, byte_len: s64) -> int #export_c #effects(foreign, io, reads, traps) #stack_bound(1536) {
+  dok := DR_path_valid(dest);
+  tok := DR_path_valid(tmp);
+  same := dest == tmp;
+  if !dok || !tok || same { return DR_HOST_BAD_PATH; }
+  rc := cast(int)cxhost_write_rename_atomic(dest_slot, tmp_slot, byte_len);
+  return DR_write_atomic_verdict(dok, tok, same, rc);
+}
+
+HS_audit_flock :: (path: string, slot: s32, op: s32) -> int #export_c #effects(foreign, io, reads, traps) #stack_bound(1024) {
+  if !DR_path_valid(path) { return -1; }
+  return cast(int)cxhost_flock(slot, op);
+}
+
+HS_audit_spawn_cc :: (slot: s32, timeout_ms: s32) -> int #export_c #effects(foreign, io, reads, traps) #stack_bound(2560) {
+  rc := cast(int)cxhost_spawn_cc(slot, timeout_ms);
+  if rc == -2 { return DR_spawn_cc_verdict(true, 0, 1); }
+  if rc < 0 { return DR_spawn_cc_verdict(false, 1, 1); }
+  return DR_spawn_cc_verdict(false, 0, rc);
+}
+
+HS_audit_clock_elapsed :: (start_ns: u64) -> u64 #export_c #effects(clock, foreign, traps) #stack_bound(512) {
+  now := cxhost_clock_monotonic();
+  return DR_clock_delta_ns(start_ns, now);
+}

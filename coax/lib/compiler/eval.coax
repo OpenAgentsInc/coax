@@ -1,0 +1,133 @@
+// #authority bounded compile-time evaluator & counterexample shrinking kernel (R25, #34).
+// Owns step/recursion/memory budget admission and deterministic shrink candidate generation.
+#authority;
+
+EV_OK            :: 0;
+EV_ERR_STEPS     :: 1;
+EV_ERR_DEPTH     :: 2;
+EV_ERR_SLOTS     :: 3;
+EV_ERR_CONTAIN   :: 4;
+EV_ERR_STRINGS   :: 5;
+EV_ERR_INVALID   :: 6;
+
+EV_MAX_CALL_DEPTH :: 256;
+
+EV_step_admit :: (
+  steps_used: u64,
+  step_limit: u64,
+  call_depth: int,
+  slots_used: u64,
+  slot_limit: u64,
+  containers_used: u64,
+  container_limit: u64,
+  string_bytes: u64,
+  string_limit: u64
+) -> int #export_c #pure {
+  if call_depth < 0 || step_limit == 0 { return EV_ERR_INVALID; }
+  if steps_used >= step_limit { return EV_ERR_STEPS; }
+  if call_depth > EV_MAX_CALL_DEPTH { return EV_ERR_DEPTH; }
+  if slots_used > slot_limit { return EV_ERR_SLOTS; }
+  if containers_used > container_limit { return EV_ERR_CONTAIN; }
+  if string_bytes > string_limit { return EV_ERR_STRINGS; }
+  return EV_OK;
+}
+
+// Deterministic signed integer shrink candidates ordered from simplest to closest:
+//   0 -> 0 (when cur != 0)
+//   1 -> |cur| (when cur < 0 and cur != s64_min)
+//   2 -> cur / 2 (truncated toward 0, when distinct from prior candidates and cur)
+//   3 -> cur - 1 (for cur > 0) or cur + 1 (for cur < 0)
+// Writes distinct candidates into `out` and returns count in 0..4.
+EV_shrink_s64 :: (cur: s64, out: []s64) -> int #export_c #effects(writes, traps) {
+  if out.count < 4 || cur == 0 { return 0; }
+  n := 0;
+  out[n] = 0;
+  n += 1;
+  is_pos := cur >= 1;
+  s64_min: s64 = -9223372036854775807 - 1;
+  if !is_pos && cur != s64_min {
+    pos := -cur;
+    out[n] = pos;
+    n += 1;
+  }
+  half := cur / 2;
+  if half != 0 {
+    out[n] = half;
+    n += 1;
+  }
+  step := ifx is_pos then cur - 1 else cur + 1;
+  if step != half {
+    out[n] = step;
+    n += 1;
+  }
+  return n;
+}
+
+// Deterministic unsigned integer shrink candidates ordered toward 0:
+//   0, cur / 2, cur - 1 (deduplicated, strictly < cur).
+EV_shrink_u64 :: (cur: u64, out: []u64) -> int #export_c #effects(writes, traps) {
+  if out.count < 3 || cur == 0 { return 0; }
+  n := 0;
+  out[n] = 0;
+  n += 1;
+  half := cur / 2;
+  if half != 0 {
+    out[n] = half;
+    n += 1;
+  }
+  prev := cur - 1;
+  if prev != half {
+    out[n] = prev;
+    n += 1;
+  }
+  return n;
+}
+
+#test "EV_step_admit enforces step, call-depth, slot, container, and string byte budgets" {
+  #assert EV_step_admit(0, 100, -1, 0, 10, 0, 10, 0, 10) == EV_ERR_INVALID;
+  #assert EV_step_admit(0, 0, 0, 0, 10, 0, 10, 0, 10) == EV_ERR_INVALID;
+  #assert EV_step_admit(99, 100, 256, 10, 10, 10, 10, 10, 10) == EV_OK;
+  #assert EV_step_admit(100, 100, 0, 0, 10, 0, 10, 0, 10) == EV_ERR_STEPS;
+  #assert EV_step_admit(0, 100, 257, 0, 10, 0, 10, 0, 10) == EV_ERR_DEPTH;
+  #assert EV_step_admit(0, 100, 0, 11, 10, 0, 10, 0, 10) == EV_ERR_SLOTS;
+  #assert EV_step_admit(0, 100, 0, 0, 10, 11, 10, 0, 10) == EV_ERR_CONTAIN;
+  #assert EV_step_admit(0, 100, 0, 0, 10, 0, 10, 11, 10) == EV_ERR_STRINGS;
+}
+
+#test "EV_shrink_s64 and EV_shrink_u64 generate strictly simpler deduplicated candidates including s64_min" {
+  sbuf := [4]s64.[99, 99, 99, 99];
+  #assert EV_shrink_s64(10, sbuf[0..<3]) == 0;
+  #assert EV_shrink_s64(0, sbuf[..]) == 0;
+
+  n1 := EV_shrink_s64(1, sbuf[..]);
+  #assert n1 == 1 && sbuf[0] == 0;
+
+  n2 := EV_shrink_s64(2, sbuf[..]);
+  #assert n2 == 2 && sbuf[0] == 0 && sbuf[1] == 1;
+
+  n10 := EV_shrink_s64(10, sbuf[..]);
+  #assert n10 == 3 && sbuf[0] == 0 && sbuf[1] == 5 && sbuf[2] == 9;
+
+  nm1 := EV_shrink_s64(-1, sbuf[..]);
+  #assert nm1 == 2 && sbuf[0] == 0 && sbuf[1] == 1;
+
+  nm10 := EV_shrink_s64(-10, sbuf[..]);
+  #assert nm10 == 4 && sbuf[0] == 0 && sbuf[1] == 10 && sbuf[2] == -5 && sbuf[3] == -9;
+
+  s64_min: s64 = -9223372036854775807 - 1;
+  nmin := EV_shrink_s64(s64_min, sbuf[..]);
+  #assert nmin == 3 && sbuf[0] == 0 && sbuf[1] == -4611686018427387904 && sbuf[2] == -9223372036854775807;
+
+  ubuf := [3]u64.[99, 99, 99];
+  #assert EV_shrink_u64(10, ubuf[0..<2]) == 0;
+  #assert EV_shrink_u64(0, ubuf[..]) == 0;
+
+  u1 := EV_shrink_u64(1, ubuf[..]);
+  #assert u1 == 1 && ubuf[0] == 0;
+
+  u2 := EV_shrink_u64(2, ubuf[..]);
+  #assert u2 == 2 && ubuf[0] == 0 && ubuf[1] == 1;
+
+  u10 := EV_shrink_u64(10, ubuf[..]);
+  #assert u10 == 3 && ubuf[0] == 0 && ubuf[1] == 5 && ubuf[2] == 9;
+}

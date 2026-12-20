@@ -1,0 +1,106 @@
+// #authority #ref_of(...) dual-body reference-twin admission kernel (R25, #34).
+// Owns twin purity bounds (#effects(computes, reads, writes, traps)), IEEE-754
+// tolerance validation, float-output classification, and E0714-E0716 verdicts.
+#authority;
+
+RO_TWIN_ALLOWED :: cast(u32)56;  // traps(8) | reads(16) | writes(32); computes is 0
+RO_OK   :: 0;
+RO_E714 :: 714;
+RO_E715 :: 715;
+RO_E716 :: 716;
+
+RO_disallowed_twin_bits :: (declared_bits: u32) -> u32 #export_c #pure {
+  return declared_bits & (RO_TWIN_ALLOWED ^ 0xFFFFFFFF);
+}
+
+// IEEE-754 binary64 finite and >= 0.0 (accepting both +0.0 and -0.0).
+RO_tol_bits_valid :: (bits: u64) -> bool #export_c #pure {
+  exp_mask: u64 = 0x7FF0000000000000;
+  if (bits & exp_mask) == exp_mask { return false; }
+  mag: u64 = bits & 0x7FFFFFFFFFFFFFFF;
+  if mag == 0 { return true; }
+  return (bits & 0x8000000000000000) == 0;
+}
+
+RO_has_float_output :: (
+  ret_is_void: bool,
+  ret_has_float: bool,
+  any_param_written: bool,
+  written_float_param: bool,
+  any_writable_float_view: bool
+) -> bool #export_c #pure {
+  if ret_has_float || written_float_param { return true; }
+  any_output := (!ret_is_void) || any_param_written;
+  return (!any_output) && any_writable_float_view;
+}
+
+RO_admit :: (
+  is_generic_owner: bool,
+  is_foreign_owner: bool,
+  is_main_owner: bool,
+  abs_tol_bits: u64,
+  rel_tol_bits: u64,
+  target_exists: bool,
+  target_is_generic: bool,
+  is_self_ref: bool,
+  target_has_ref_of: bool,
+  sig_matches: bool,
+  twin_is_impure: bool,
+  has_tol: bool,
+  fp_out: bool,
+  relaxed_gpu_or_tensor: bool
+) -> int #export_c #pure {
+  if is_generic_owner || is_foreign_owner || is_main_owner { return RO_E714; }
+  if !RO_tol_bits_valid(abs_tol_bits) || !RO_tol_bits_valid(rel_tol_bits) { return RO_E714; }
+  if !target_exists || target_is_generic || is_self_ref || target_has_ref_of || !sig_matches { return RO_E714; }
+  if twin_is_impure { return RO_E715; }
+  if has_tol && !fp_out { return RO_E714; }
+  if fp_out && !has_tol && relaxed_gpu_or_tensor { return RO_E716; }
+  return RO_OK;
+}
+
+#test "RO_disallowed_twin_bits and IEEE-754 tolerance bit validation cover finite, zero, negative, Inf, and NaN" {
+  #assert RO_disallowed_twin_bits(0) == 0 && RO_disallowed_twin_bits(8) == 0;
+  #assert RO_disallowed_twin_bits(24) == 0 && RO_disallowed_twin_bits(56) == 0;
+  #assert RO_disallowed_twin_bits(1) == 1 && RO_disallowed_twin_bits(59) == 3;
+
+  #assert RO_tol_bits_valid(0) && RO_tol_bits_valid(0x8000000000000000);
+  #assert RO_tol_bits_valid(0x3FF0000000000000) && RO_tol_bits_valid(0x7FEFFFFFFFFFFFFF);
+  #assert RO_tol_bits_valid(1);
+  #assert !RO_tol_bits_valid(0xBFF0000000000000) && !RO_tol_bits_valid(0x8000000000000001);
+  #assert !RO_tol_bits_valid(0x7FF0000000000000) && !RO_tol_bits_valid(0xFFF0000000000000);
+  #assert !RO_tol_bits_valid(0x7FF8000000000000) && !RO_tol_bits_valid(0x7FF0000000000001);
+}
+
+#test "RO_has_float_output handles return types, written views, and empty-stub writable view fallback" {
+  #assert RO_has_float_output(false, true, false, false, false);
+  #assert RO_has_float_output(true, false, true, true, false);
+  #assert !RO_has_float_output(false, false, false, false, true);
+  #assert !RO_has_float_output(true, false, true, false, true);
+  #assert RO_has_float_output(true, false, false, false, true);
+  #assert !RO_has_float_output(true, false, false, false, false);
+}
+
+#test "RO_admit enforces exact E0714, E0715, and E0716 ordering and acceptance boundaries" {
+  z: u64 = 0;
+  nan_bits: u64 = 0x7FF8000000000000;
+  neg_bits: u64 = 0xBFF0000000000000;
+  #assert RO_admit(false, false, false, z, z, true, false, false, false, true, false, false, false, false) == RO_OK;
+  #assert RO_admit(false, false, false, z, z, true, false, false, false, true, false, true, true, true) == RO_OK;
+  #assert RO_admit(false, false, false, z, z, true, false, false, false, true, false, false, true, false) == RO_OK;
+
+  #assert RO_admit(true, false, false, z, z, true, false, false, false, true, false, false, false, false) == RO_E714;
+  #assert RO_admit(false, true, false, z, z, true, false, false, false, true, false, false, false, false) == RO_E714;
+  #assert RO_admit(false, false, true, z, z, true, false, false, false, true, false, false, false, false) == RO_E714;
+  #assert RO_admit(false, false, false, nan_bits, z, true, false, false, false, true, false, false, false, false) == RO_E714;
+  #assert RO_admit(false, false, false, z, neg_bits, true, false, false, false, true, false, false, false, false) == RO_E714;
+  #assert RO_admit(false, false, false, z, z, false, false, false, false, true, false, false, false, false) == RO_E714;
+  #assert RO_admit(false, false, false, z, z, true, true, false, false, true, false, false, false, false) == RO_E714;
+  #assert RO_admit(false, false, false, z, z, true, false, true, false, true, false, false, false, false) == RO_E714;
+  #assert RO_admit(false, false, false, z, z, true, false, false, true, true, false, false, false, false) == RO_E714;
+  #assert RO_admit(false, false, false, z, z, true, false, false, false, false, false, false, false, false) == RO_E714;
+  #assert RO_admit(false, false, false, z, z, true, false, false, false, true, true, false, false, false) == RO_E715;
+  #assert RO_admit(false, false, false, z, z, true, false, false, false, true, false, true, false, false) == RO_E714;
+  #assert RO_admit(false, false, false, z, z, true, false, false, false, true, false, false, true, true) == RO_E716;
+  #assert RO_admit(false, false, false, z, z, true, false, false, false, true, false, false, false, true) == RO_OK;
+}

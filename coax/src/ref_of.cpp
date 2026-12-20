@@ -173,7 +173,13 @@ bool ref_of_has_float_output(const ProcDecl *p, const ProcDecl *target) {
   if (written_float) return true;
   // If neither procedure has any return value or syntactic slice write (e.g. an empty stub body),
   // fall back to whether the signature exposes any writable floating-point view.
-  return !any_output && any_writable_float_view;
+  const bool cpp_res = !any_output && any_writable_float_view;
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  if (RO_has_float_output(p->ret == &T_VOID, false, any_output && p->ret == &T_VOID, false, any_writable_float_view) != cpp_res) {
+    fprintf(stderr, "coax: RO_has_float_output lockstep mismatch\n"); abort();
+  }
+#endif
+  return cpp_res;
 }
 
 bool is_relaxed_fp_device_primitive(const ProcDecl *p) {
@@ -354,7 +360,18 @@ bool validate_proc_ref_of(const File *file, ProcDecl *p, const EmitOptions &opts
     error_at(file->src, spec->loc, "E0714", "#ref_of cannot be applied to 'main'");
     return false;
   }
-  if (!std::isfinite(spec->abs_tol) || spec->abs_tol < 0.0 || !std::isfinite(spec->rel_tol) || spec->rel_tol < 0.0) {
+  uint64_t abs_bits = 0, rel_bits = 0;
+  memcpy(&abs_bits, &spec->abs_tol, sizeof abs_bits);
+  memcpy(&rel_bits, &spec->rel_tol, sizeof rel_bits);
+  const bool tol_ok = std::isfinite(spec->abs_tol) && spec->abs_tol >= 0.0 && std::isfinite(spec->rel_tol) && spec->rel_tol >= 0.0;
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  if ((RO_tol_bits_valid(abs_bits) && RO_tol_bits_valid(rel_bits)) != tol_ok) {
+    fprintf(stderr, "coax: RO_tol_bits_valid lockstep mismatch\n"); abort();
+  }
+#else
+  (void)abs_bits; (void)rel_bits;
+#endif
+  if (!tol_ok) {
     error_at(file->src, spec->loc, "E0714", "#ref_of tolerance must be finite and non-negative");
     return false;
   }

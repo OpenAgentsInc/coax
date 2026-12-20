@@ -24,3 +24,11 @@
 #load "prover/vcg.coax";
 #load "ctir/tv_ptx.coax";
 #load "ctir/tv_spirv.coax";
+#load "contracts.coax";
+#load "ref-of.coax";
+#load "stack-bound.coax";
+#load "cache-cutoff.coax";
+#load "eval.coax";
+#load "verify.coax";
+#load "emit-c.coax";
+#load "driver.coax";

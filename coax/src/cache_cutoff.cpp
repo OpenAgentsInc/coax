@@ -104,11 +104,16 @@ static bool parse_u64_strict(std::string_view s, uint64_t *out) {
 }
 
 static bool is_hex64(std::string_view s) {
-  if (s.size() != 64) return false;
-  for (char c : s) {
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  bool cpp_ok = (s.size() == 64);
+  if (cpp_ok) {
+    for (char c : s) {
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { cpp_ok = false; break; }
+    }
   }
-  return true;
+  if (CC_is_hex64({s.data(), (int64_t)s.size()}) != cpp_ok) {
+    fprintf(stderr, "coax: CC_is_hex64 lockstep mismatch\n"); abort();
+  }
+  return cpp_ok;
 }
 
 static void split_tabs(std::string_view line, std::vector<std::string_view> *fields) {

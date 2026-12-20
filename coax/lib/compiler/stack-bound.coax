@@ -1,0 +1,393 @@
+// #authority #stack_bound(bytes) & coax.stack.v1 call-DAG verification kernel (R25, #34).
+// Owns reachable cycle refusal, dynamic-frame refusal, unannotated #foreign refusal,
+// foreign contract-wrapper vs native-bound max composition, and longest-path DAG DP.
+#authority;
+
+SB_BOUNDED           :: 0;
+SB_RECURSIVE         :: 1;
+SB_DYNAMIC_FRAME     :: 2;
+SB_FOREIGN_UNBOUNDED :: 3;
+SB_INVALID_GRAPH     :: 4;
+
+SB_MAX_NODES :: 4096;
+SB_MAX_EDGES :: 65536;
+SB_CAP_BYTES :: cast(s64)1099511627776; // 1 TiB sanity ceiling against s64 overflow
+
+SB_Node :: struct {
+  self_bytes: s64;
+  wrapper_bytes: s64;
+  native_bound: s64;
+  is_foreign: bool;
+  has_bound: bool;
+  is_dynamic: bool;
+  is_helper_notin_su: bool;
+}
+
+SB_Edge :: struct {
+  from: int;
+  to: int;
+}
+
+SB_Verdict :: struct {
+  status: int;
+  max_total: s64;
+  within_bound: bool;
+  witness_node: int;
+  first_hop: int;
+}
+
+SB_invalid :: () -> SB_Verdict #pure {
+  return SB_Verdict.{status = SB_INVALID_GRAPH, witness_node = -1, first_hop = -1};
+}
+
+SB_align16 :: (bytes: s64) -> s64 #export_c #effects(traps) {
+  if bytes < 0 || bytes > SB_CAP_BYTES { return -1; }
+  if bytes == 0 { return 0; }
+  return ((bytes - 1) / 16 + 1) * 16;
+}
+
+SB_valid_inputs :: (n: int, edges: [] const SB_Edge, root: int, p_len: int, q_len: int, d_len: int, b_len: int, nx_len: int) -> bool #pure {
+  if n < 1 || n > SB_MAX_NODES || edges.count > SB_MAX_EDGES { return false; }
+  if root < 0 || root >= n { return false; }
+  if p_len < n || q_len < n || d_len < n || b_len < n || nx_len < n { return false; }
+  return true;
+}
+
+SB_evaluate_root :: (
+  nodes: [] const SB_Node,
+  edges: [] const SB_Edge,
+  root: int,
+  declared_bound: s64,
+  has_declared_bound: bool,
+  parent: []int,
+  queue: []int,
+  indeg: []int,
+  dp_bytes: []s64,
+  dp_next: []int
+) -> SB_Verdict #export_c #effects(reads, writes, traps) {
+  n := nodes.count;
+  if !SB_valid_inputs(n, edges, root, parent.count, queue.count, indeg.count, dp_bytes.count, dp_next.count) {
+    return SB_invalid();
+  }
+  if has_declared_bound && (declared_bound < 0 || declared_bound > SB_CAP_BYTES) {
+    return SB_invalid();
+  }
+  for i: 0..<n {
+    nd := nodes[i];
+    if nd.self_bytes < 0 || nd.self_bytes > SB_CAP_BYTES || nd.wrapper_bytes < 0 || nd.wrapper_bytes > SB_CAP_BYTES || nd.native_bound < 0 || nd.native_bound > SB_CAP_BYTES {
+      return SB_invalid();
+    }
+    parent[i] = -2;
+    indeg[i] = 0;
+    dp_bytes[i] = 0;
+  }
+  for e: edges {
+    if e.from < 0 || e.from >= n || e.to < 0 || e.to >= n {
+      return SB_invalid();
+    }
+  }
+
+  // 1. Deterministic BFS reachability from root (preserving caller's sorted edge order).
+  parent[root] = -1;
+  queue[0] = root;
+  head := 0;
+  tail := 1;
+  while head < tail {
+    u := queue[head];
+    head += 1;
+    for e: edges {
+      if e.from == u && parent[e.to] == -2 {
+        parent[e.to] = u;
+        queue[tail] = e.to;
+        tail += 1;
+      }
+    }
+  }
+  reached := tail;
+
+  // 2. Topological cycle detection over reachable subgraph.
+  for e: edges {
+    if parent[e.from] != -2 {
+      indeg[e.to] += 1;
+    }
+  }
+  topo_tail := 0;
+  for i: 0..<reached {
+    u := queue[i];
+    if indeg[u] == 0 {
+      dp_next[topo_tail] = u;
+      topo_tail += 1;
+    }
+  }
+  topo_head := 0;
+  while topo_head < topo_tail {
+    u := dp_next[topo_head];
+    topo_head += 1;
+    for e: edges {
+      if e.from == u {
+        indeg[e.to] -= 1;
+        if indeg[e.to] == 0 {
+          dp_next[topo_tail] = e.to;
+          topo_tail += 1;
+        }
+      }
+    }
+  }
+  if topo_tail < reached {
+    cyc_w := root;
+    for i: 0..<reached {
+      u := queue[i];
+      if indeg[u] > 0 { cyc_w = u; break; }
+    }
+    return SB_Verdict.{status = SB_RECURSIVE, within_bound = nodes[root].is_foreign, witness_node = cyc_w, first_hop = -1};
+  }
+
+  // 3. Dynamic stack frame check in BFS order.
+  for i: 0..<reached {
+    u := queue[i];
+    if nodes[u].is_dynamic {
+      return SB_Verdict.{status = SB_DYNAMIC_FRAME, within_bound = nodes[root].is_foreign, witness_node = u, first_hop = -1};
+    }
+  }
+
+  // 4. Unannotated #foreign check in BFS order.
+  for i: 0..<reached {
+    u := queue[i];
+    if nodes[u].is_foreign && !nodes[u].has_bound {
+      return SB_Verdict.{status = SB_FOREIGN_UNBOUNDED, within_bound = nodes[root].is_foreign, witness_node = u, first_hop = -1};
+    }
+  }
+
+  // 5. Reverse-topological longest-path DAG DP.
+  k := reached;
+  while k > 0 {
+    k -= 1;
+    u := dp_next[k];
+    nd := nodes[u];
+    best_sub: s64 = -1;
+    best_v := -1;
+    for e: edges {
+      if e.from == u {
+        v := e.to;
+        sub := dp_bytes[v];
+        if !nodes[v].is_helper_notin_su || sub > 0 {
+          if sub > best_sub {
+            best_sub = sub;
+            best_v = v;
+          }
+        }
+      }
+    }
+    total := nd.self_bytes;
+    if nd.is_foreign {
+      if best_sub > nd.native_bound {
+        total = nd.wrapper_bytes + best_sub;
+      } else {
+        total = nd.wrapper_bytes + nd.native_bound;
+        best_v = -1;
+      }
+    } else if best_v >= 0 {
+      total = nd.self_bytes + best_sub;
+    }
+    dp_bytes[u] = total;
+    indeg[u] = best_v;
+  }
+
+  for i: 0..<n { dp_next[i] = -1; }
+  for i: 0..<reached {
+    u := queue[i];
+    dp_next[u] = indeg[u];
+  }
+  max_b := dp_bytes[root];
+  ok_b := ifx !has_declared_bound then false else ifx nodes[root].is_foreign then true else max_b <= declared_bound;
+  return SB_Verdict.{status = SB_BOUNDED, max_total = max_b, within_bound = ok_b, witness_node = root, first_hop = dp_next[root]};
+}
+
+#test "SB_align16 rounds positive frames to 16-byte ABI boundaries and guards negatives and cap" {
+  #assert SB_align16(-1) == -1 && SB_align16(0) == 0;
+  #assert SB_align16(1) == 16 && SB_align16(15) == 16 && SB_align16(16) == 16 && SB_align16(17) == 32;
+  #assert SB_align16(SB_CAP_BYTES) == SB_CAP_BYTES && SB_align16(SB_CAP_BYTES + 1) == -1;
+}
+
+#test "SB_evaluate_root rejects malformed bounds, scratch capacities, and out-of-range edges" {
+  nd := [2]SB_Node.[SB_Node.{self_bytes = 16}, SB_Node.{self_bytes = 32}];
+  ed := [1]SB_Edge.[SB_Edge.{from = 0, to = 1}];
+  p: [3]int; q: [3]int; d: [3]int; b: [3]s64; nx: [3]int;
+  #assert SB_evaluate_root(nd[0..<0], ed[0..<0], 0, 0, false, p[..], q[..], d[..], b[..], nx[..]).status == SB_INVALID_GRAPH;
+  #assert SB_evaluate_root(nd[..], ed[..], -1, 0, false, p[..], q[..], d[..], b[..], nx[..]).status == SB_INVALID_GRAPH;
+  #assert SB_evaluate_root(nd[..], ed[..], 2, 0, false, p[..], q[..], d[..], b[..], nx[..]).status == SB_INVALID_GRAPH;
+  #assert SB_evaluate_root(nd[..], ed[..], 0, 0, false, p[0..<1], q[..], d[..], b[..], nx[..]).status == SB_INVALID_GRAPH;
+  #assert SB_evaluate_root(nd[..], ed[..], 0, 0, false, p[..], q[0..<1], d[..], b[..], nx[..]).status == SB_INVALID_GRAPH;
+  #assert SB_evaluate_root(nd[..], ed[..], 0, 0, false, p[..], q[..], d[0..<1], b[..], nx[..]).status == SB_INVALID_GRAPH;
+  #assert SB_evaluate_root(nd[..], ed[..], 0, 0, false, p[..], q[..], d[..], b[0..<1], nx[..]).status == SB_INVALID_GRAPH;
+  #assert SB_evaluate_root(nd[..], ed[..], 0, 0, false, p[..], q[..], d[..], b[..], nx[0..<1]).status == SB_INVALID_GRAPH;
+  #assert SB_evaluate_root(nd[..], ed[..], 0, -1, true, p[..], q[..], d[..], b[..], nx[..]).status == SB_INVALID_GRAPH;
+  #assert SB_evaluate_root(nd[..], ed[..], 0, SB_CAP_BYTES + 1, true, p[..], q[..], d[..], b[..], nx[..]).status == SB_INVALID_GRAPH;
+  #assert SB_evaluate_root(nd[..], ed[..], 0, -5, false, p[..], q[..], d[..], b[..], nx[..]).status == SB_BOUNDED;
+  #assert SB_evaluate_root(nd[..], ed[..], 0, SB_CAP_BYTES, true, p[..], q[..], d[..], b[..], nx[..]).status == SB_BOUNDED;
+
+  for field_idx: 0..<6 {
+    bad := nd;
+    if field_idx == 0 { bad[1].self_bytes = -1; }
+    if field_idx == 1 { bad[1].self_bytes = SB_CAP_BYTES + 1; }
+    if field_idx == 2 { bad[1].wrapper_bytes = -1; }
+    if field_idx == 3 { bad[1].wrapper_bytes = SB_CAP_BYTES + 1; }
+    if field_idx == 4 { bad[1].native_bound = -1; }
+    if field_idx == 5 { bad[1].native_bound = SB_CAP_BYTES + 1; }
+    #assert SB_evaluate_root(bad[..], ed[..], 0, 64, true, p[..], q[..], d[..], b[..], nx[..]).status == SB_INVALID_GRAPH;
+  }
+  max_nd := [1]SB_Node.[SB_Node.{self_bytes = SB_CAP_BYTES, wrapper_bytes = SB_CAP_BYTES, native_bound = SB_CAP_BYTES, is_foreign = true, has_bound = true}];
+  #assert SB_evaluate_root(max_nd[..], ed[0..<0], 0, 0, true, p[..], q[..], d[..], b[..], nx[..]).status == SB_BOUNDED;
+
+  for em: 0..<4 {
+    be := ed;
+    if em == 0 { be[0].from = -1; }
+    if em == 1 { be[0].from = 2; }
+    if em == 2 { be[0].to = -1; }
+    if em == 3 { be[0].to = 2; }
+    #assert SB_evaluate_root(nd[..], be[..], 0, 64, true, p[..], q[..], d[..], b[..], nx[..]).status == SB_INVALID_GRAPH;
+  }
+
+  big_n: [4097]SB_Node;
+  bp: [4097]int; bq: [4097]int; bd: [4097]int; bb: [4097]s64; bnx: [4097]int;
+  #assert !SB_valid_inputs(4097, ed[0..<0], 0, 4097, 4097, 4097, 4097, 4097);
+  #assert SB_valid_inputs(4096, ed[0..<0], 4095, 4096, 4096, 4096, 4096, 4096);
+  #assert !SB_valid_inputs(4096, ed[0..<0], 4096, 4096, 4096, 4096, 4096, 4096);
+  big_e: [65537]SB_Edge;
+  #assert !SB_valid_inputs(1, big_e[..], 0, 1, 1, 1, 1, 1);
+  #assert SB_valid_inputs(1, big_e[0..<65536], 0, 1, 1, 1, 1, 1);
+  _ = big_n; _ = bp; _ = bq; _ = bd; _ = bb; _ = bnx;
+}
+
+#test "SB_evaluate_root handles cycles, dynamic frames, unbounded #foreign, foreign wrappers, and helper elision" {
+  p: [6]int; q: [6]int; d: [6]int; b: [6]s64; nx: [6]int;
+
+  // Unreachable cycle does not taint root 0; reachable cycle from root 0 refuses with first cycle node.
+  nd_cyc := [5]SB_Node.[
+    SB_Node.{self_bytes = 32},
+    SB_Node.{self_bytes = 48},
+    SB_Node.{self_bytes = 16},
+    SB_Node.{self_bytes = 64},
+    SB_Node.{self_bytes = 80}
+  ];
+  ed_cyc := [5]SB_Edge.[
+    SB_Edge.{from = 0, to = 1},
+    SB_Edge.{from = 1, to = 2},
+    SB_Edge.{from = 2, to = 1},
+    SB_Edge.{from = 4, to = 4},
+    SB_Edge.{from = 3, to = 0}
+  ];
+  v_cyc := SB_evaluate_root(nd_cyc[..], ed_cyc[..], 0, 256, true, p[..], q[..], d[..], b[..], nx[..]);
+  #assert v_cyc.status == SB_RECURSIVE && !v_cyc.within_bound && v_cyc.witness_node == 1 && v_cyc.first_hop == -1;
+
+  // Acyclic DAG with 0-byte synthetic helper (skipped when sub == 0, kept when reaching real frame) + foreign wrapper vs native_bound.
+  nd_dag := [6]SB_Node.[
+    SB_Node.{self_bytes = 32},
+    SB_Node.{self_bytes = 0, is_helper_notin_su = true},
+    SB_Node.{self_bytes = 0, is_helper_notin_su = true},
+    SB_Node.{self_bytes = 48},
+    SB_Node.{self_bytes = 80, wrapper_bytes = 16, native_bound = 64, is_foreign = true, has_bound = true},
+    SB_Node.{self_bytes = 96}
+  ];
+  ed_dag := [6]SB_Edge.[
+    SB_Edge.{from = 0, to = 1},
+    SB_Edge.{from = 0, to = 2},
+    SB_Edge.{from = 2, to = 3},
+    SB_Edge.{from = 0, to = 4},
+    SB_Edge.{from = 4, to = 3},
+    SB_Edge.{from = 5, to = 5}
+  ];
+  // Node 4 is foreign: wrapper=16, native_bound=64, child 3 sub=48 <= 64 -> total=16+64=80, dp_next[4]=-1.
+  // Root 0 chooses max(child 1 skipped, child 2 = 48, child 4 = 80) -> 32 + 80 = 112, first_hop = 4.
+  v1 := SB_evaluate_root(nd_dag[..], ed_dag[..], 0, 112, true, p[..], q[..], d[..], b[..], nx[..]);
+  #assert v1.status == SB_BOUNDED && v1.max_total == 112 && v1.within_bound && v1.first_hop == 4 && nx[4] == -1 && nx[5] == -1;
+  v1_tight := SB_evaluate_root(nd_dag[..], ed_dag[..], 0, 111, true, p[..], q[..], d[..], b[..], nx[..]);
+  #assert v1_tight.status == SB_BOUNDED && v1_tight.max_total == 112 && !v1_tight.within_bound;
+  v1_nob := SB_evaluate_root(nd_dag[..], ed_dag[..], 0, 500, false, p[..], q[..], d[..], b[..], nx[..]);
+  #assert v1_nob.status == SB_BOUNDED && !v1_nob.within_bound;
+
+  // Now make child 3 sub=96 > native_bound=64 -> foreign wrapper path wins: 16 + 96 = 112, nx[4] = 3!
+  nd_dag[3].self_bytes = 96;
+  v2 := SB_evaluate_root(nd_dag[..], ed_dag[..], 0, 144, true, p[..], q[..], d[..], b[..], nx[..]);
+  #assert v2.status == SB_BOUNDED && v2.max_total == 144 && v2.within_bound && nx[4] == 3;
+
+  // Equal sub == native_bound (64 == 64) chooses native_bound leaf (nx[4] == -1), tie-breaking first max edge on equal sub.
+  nd_dag[3].self_bytes = 64;
+  v2_eq := SB_evaluate_root(nd_dag[..], ed_dag[..], 0, 200, true, p[..], q[..], d[..], b[..], nx[..]);
+  #assert v2_eq.status == SB_BOUNDED && v2_eq.max_total == 112 && nx[4] == -1;
+
+  // Foreign root itself has within_bound = true when declared_bound is set.
+  vf := SB_evaluate_root(nd_dag[..], ed_dag[..], 4, 64, true, p[..], q[..], d[..], b[..], nx[..]);
+  #assert vf.status == SB_BOUNDED && vf.within_bound;
+
+  // Dynamic frame in reachable node 3 refuses before foreign check.
+  nd_dyn := nd_dag;
+  nd_dyn[3].is_dynamic = true;
+  nd_dyn[4].has_bound = false;
+  vd := SB_evaluate_root(nd_dyn[..], ed_dag[..], 0, 512, true, p[..], q[..], d[..], b[..], nx[..]);
+  #assert vd.status == SB_DYNAMIC_FRAME && vd.witness_node == 3 && !vd.within_bound;
+
+  // Unbounded #foreign in reachable node 4 refuses.
+  nd_fu := nd_dag;
+  nd_fu[4].has_bound = false;
+  vfu := SB_evaluate_root(nd_fu[..], ed_dag[..], 0, 512, true, p[..], q[..], d[..], b[..], nx[..]);
+  #assert vfu.status == SB_FOREIGN_UNBOUNDED && vfu.witness_node == 4 && !vfu.within_bound;
+
+  // Single-node leaf with only 0-byte helper child returns own self_bytes and first_hop == -1.
+  v_leaf := SB_evaluate_root(nd_dag[0..<2], ed_dag[0..<1], 0, 32, true, p[..], q[..], d[..], b[..], nx[..]);
+  #assert v_leaf.status == SB_BOUNDED && v_leaf.max_total == 32 && v_leaf.first_hop == -1;
+}
+
+#test "SB_evaluate_root boundary pin-down for root-level faults, 0-byte callees, tie-breaks, and exact scratch slices" {
+  inv := SB_invalid();
+  #assert inv.status == SB_INVALID_GRAPH && inv.witness_node == -1 && inv.first_hop == -1;
+
+  // Exact scratch slice length == n (2) catches head <= tail and topo_head <= topo_tail bounds; dirty buffers catch zeroing.
+  nd2 := [2]SB_Node.[SB_Node.{self_bytes = 16}, SB_Node.{self_bytes = 0}];
+  ed2 := [1]SB_Edge.[SB_Edge.{from = 0, to = 1}];
+  p2 := [2]int.[99, 99]; q2 := [2]int.[99, 99]; d2 := [2]int.[99, 99]; b2 := [2]s64.[99, 99]; nx2 := [2]int.[99, 99];
+  vr := SB_evaluate_root(nd2[..], ed2[..], 0, 16, true, p2[..], q2[..], d2[..], b2[..], nx2[..]);
+  #assert vr.status == SB_BOUNDED && vr.max_total == 16 && vr.first_hop == 1 && p2[0] == -1 && p2[1] == 0;
+
+  // Unreachable node 0 when root == 1 preserves zeroed dp_bytes[0] == 0 and reset dp_next[0] == -1.
+  p2 = [2]int.[99, 99]; q2 = [2]int.[99, 99]; d2 = [2]int.[99, 99]; b2 = [2]s64.[99, 99]; nx2 = [2]int.[99, 99];
+  vr1 := SB_evaluate_root(nd2[..], ed2[..], 1, 0, true, p2[..], q2[..], d2[..], b2[..], nx2[..]);
+  #assert vr1.status == SB_BOUNDED && vr1.max_total == 0 && b2[0] == 0 && nx2[0] == -1 && p2[1] == -1;
+
+  // Root-level self-cycle (i == 0 in cycle witness scan), root-level dynamic frame, and root-level unbounded foreign.
+  ed_self := [2]SB_Edge.[SB_Edge.{from = 0, to = 1}, SB_Edge.{from = 0, to = 0}];
+  vc0 := SB_evaluate_root(nd2[..], ed_self[..], 0, 16, true, p2[..], q2[..], d2[..], b2[..], nx2[..]);
+  #assert vc0.status == SB_RECURSIVE && vc0.witness_node == 0 && vc0.first_hop == -1;
+
+  nd_rdyn := [2]SB_Node.[SB_Node.{self_bytes = 16, is_dynamic = true}, SB_Node.{self_bytes = 8}];
+  vd0 := SB_evaluate_root(nd_rdyn[..], ed2[..], 0, 16, true, p2[..], q2[..], d2[..], b2[..], nx2[..]);
+  #assert vd0.status == SB_DYNAMIC_FRAME && vd0.witness_node == 0 && vd0.first_hop == -1;
+
+  nd_rfu := [2]SB_Node.[SB_Node.{self_bytes = 16, is_foreign = true, has_bound = false}, SB_Node.{self_bytes = 8}];
+  vf0 := SB_evaluate_root(nd_rfu[..], ed2[..], 0, 16, true, p2[..], q2[..], d2[..], b2[..], nx2[..]);
+  #assert vf0.status == SB_FOREIGN_UNBOUNDED && vf0.witness_node == 0 && vf0.first_hop == -1;
+
+  // Foreign leaf with self_bytes (999) != wrapper_bytes (16) + native_bound (32) = 48, plus tie-break between two 48B children.
+  nd3 := [3]SB_Node.[
+    SB_Node.{self_bytes = 16},
+    SB_Node.{self_bytes = 999, wrapper_bytes = 16, native_bound = 32, is_foreign = true, has_bound = true},
+    SB_Node.{self_bytes = 48}
+  ];
+  ed3 := [2]SB_Edge.[SB_Edge.{from = 0, to = 1}, SB_Edge.{from = 0, to = 2}];
+  p3: [3]int; q3: [3]int; d3: [3]int; b3: [3]s64; nx3: [3]int;
+  vt := SB_evaluate_root(nd3[..], ed3[..], 0, 64, true, p3[..], q3[..], d3[..], b3[..], nx3[..]);
+  #assert vt.status == SB_BOUNDED && vt.max_total == 64 && vt.first_hop == 1 && b3[1] == 48;
+
+  // Non-helper 0-byte node vs helper 0-byte node, helper 1-byte node, and edge targeting node 0 (best_v == 0).
+  nd_h := [3]SB_Node.[
+    SB_Node.{self_bytes = 16},
+    SB_Node.{self_bytes = 16, is_helper_notin_su = false},
+    SB_Node.{self_bytes = 0, is_helper_notin_su = true}
+  ];
+  vh := SB_evaluate_root(nd_h[..], ed3[..], 0, 32, true, p3[..], q3[..], d3[..], b3[..], nx3[..]);
+  #assert vh.status == SB_BOUNDED && vh.max_total == 32 && vh.first_hop == 1;
+  nd_h1 := [2]SB_Node.[SB_Node.{self_bytes = 1, is_helper_notin_su = true}, SB_Node.{self_bytes = 16}];
+  ed_10 := [1]SB_Edge.[SB_Edge.{from = 1, to = 0}];
+  vh1 := SB_evaluate_root(nd_h1[..], ed_10[..], 1, 17, true, p3[..], q3[..], d3[..], b3[..], nx3[..]);
+  #assert vh1.status == SB_BOUNDED && vh1.max_total == 17 && vh1.first_hop == 0;
+}

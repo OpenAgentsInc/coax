@@ -1,0 +1,120 @@
+// #authority early-cutoff & check-verdict cache admission kernel (R25, #34).
+// Owns SHA-256 hex64 validation, interface_hash vs body_hash read requirements,
+// coax.unit-reads.v1 row cutoff admissibility, and coax.check-verdict.v1 reuse safety.
+#authority;
+
+CC_MAX_RESOURCE :: cast(u64)1099511627776; // 1 TiB sanity ceiling against u64 wrap
+
+CC_is_hex_byte :: (c: u8) -> bool #export_c #pure {
+  return (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+}
+
+CC_is_hex64 :: (s: string) -> bool #export_c #effects(reads, traps) {
+  if s.count != 64 { return false; }
+  for i: 0..<64 {
+    if !CC_is_hex_byte(s[i]) { return false; }
+  }
+  return true;
+}
+
+CC_read_requires_body :: (
+  run_checks: bool,
+  is_const_or_generic: bool,
+  is_inline: bool,
+  is_authority_or_prove: bool,
+  in_const_or_domain_expr: bool
+) -> bool #export_c #pure {
+  return run_checks || is_const_or_generic || is_inline || is_authority_or_prove || in_const_or_domain_expr;
+}
+
+CC_read_row_admit :: (
+  unit_changed: bool,
+  unit_verdict_passed: bool,
+  binding_counts_match: bool,
+  decl_found: bool,
+  iface_matches: bool,
+  needs_body: bool,
+  body_matches: bool
+) -> bool #export_c #pure {
+  if !unit_changed { return true; }
+  if !unit_verdict_passed || !binding_counts_match || !decl_found || !iface_matches { return false; }
+  if needs_body && !body_matches { return false; }
+  return true;
+}
+
+CC_within_limit :: (cur: u64, delta: u64, limit: u64, near_cap: bool) -> bool #export_c #effects(traps) {
+  if limit > CC_MAX_RESOURCE || near_cap || cur > limit { return false; }
+  return delta <= limit - cur;
+}
+
+CC_verdict_reuse_admit :: (
+  cache_disabled: bool,
+  has_evidence_out: bool,
+  is_compare_mode: bool,
+  budget: u64,
+  steps: u64,
+  near_step_cap: bool,
+  slots_ok: bool,
+  containers_ok: bool,
+  strings_ok: bool
+) -> bool #export_c #pure {
+  if cache_disabled || has_evidence_out || is_compare_mode { return false; }
+  if budget > 0 && (steps > budget || near_step_cap) { return false; }
+  return slots_ok && containers_ok && strings_ok;
+}
+
+#test "CC_is_hex_byte and CC_is_hex64 accept lowercase 64-hex SHA-256 digests and reject length or ASCII boundary violations" {
+  #assert !CC_is_hex_byte(47) && CC_is_hex_byte(48) && CC_is_hex_byte(57) && !CC_is_hex_byte(58);
+  #assert !CC_is_hex_byte(96) && CC_is_hex_byte(97) && CC_is_hex_byte(102) && !CC_is_hex_byte(103);
+  #assert !CC_is_hex_byte(65); // uppercase 'A' rejected
+
+  good := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  short := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde";
+  long := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+  bad0 := "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  bad63 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeA";
+  #assert CC_is_hex64(good) && !CC_is_hex64("") && !CC_is_hex64(short) && !CC_is_hex64(long);
+  #assert !CC_is_hex64(bad0) && !CC_is_hex64(bad63);
+}
+
+#test "CC_read_requires_body and CC_read_row_admit enforce interface vs body cutoff soundness" {
+  #assert !CC_read_requires_body(false, false, false, false, false);
+  #assert CC_read_requires_body(true, false, false, false, false);
+  #assert CC_read_requires_body(false, true, false, false, false);
+  #assert CC_read_requires_body(false, false, true, false, false);
+  #assert CC_read_requires_body(false, false, false, true, false);
+  #assert CC_read_requires_body(false, false, false, false, true);
+
+  // Unchanged unit short-circuits to true even if other flags are false.
+  #assert CC_read_row_admit(false, false, false, false, false, true, false);
+  // Changed unit with interface-only dependency passes when body changed, fails on any broken invariant.
+  #assert CC_read_row_admit(true, true, true, true, true, false, false);
+  #assert CC_read_row_admit(true, true, true, true, true, true, true);
+  #assert !CC_read_row_admit(true, false, true, true, true, false, true);
+  #assert !CC_read_row_admit(true, true, false, true, true, false, true);
+  #assert !CC_read_row_admit(true, true, true, false, true, false, true);
+  #assert !CC_read_row_admit(true, true, true, true, false, false, true);
+  #assert !CC_read_row_admit(true, true, true, true, true, true, false);
+}
+
+#test "CC_within_limit and CC_verdict_reuse_admit guard near-capacity warnings and budget boundaries" {
+  #assert CC_within_limit(10, 20, 30, false);
+  #assert !CC_within_limit(10, 21, 30, false);
+  #assert !CC_within_limit(10, 20, 30, true);
+  #assert CC_within_limit(CC_MAX_RESOURCE, 0, CC_MAX_RESOURCE, false);
+  #assert CC_within_limit(0, CC_MAX_RESOURCE, CC_MAX_RESOURCE, false);
+  #assert !CC_within_limit(31, 0, 30, false);
+  #assert !CC_within_limit(0, 0, CC_MAX_RESOURCE + 1, false);
+
+  #assert !CC_verdict_reuse_admit(false, false, false, 1, 2, false, true, true, true);
+  #assert CC_verdict_reuse_admit(false, false, false, 100, 100, false, true, true, true);
+  #assert CC_verdict_reuse_admit(false, false, false, 0, 999, true, true, true, true);
+  #assert !CC_verdict_reuse_admit(true, false, false, 100, 10, false, true, true, true);
+  #assert !CC_verdict_reuse_admit(false, true, false, 100, 10, false, true, true, true);
+  #assert !CC_verdict_reuse_admit(false, false, true, 100, 10, false, true, true, true);
+  #assert !CC_verdict_reuse_admit(false, false, false, 100, 101, false, true, true, true);
+  #assert !CC_verdict_reuse_admit(false, false, false, 100, 50, true, true, true, true);
+  #assert !CC_verdict_reuse_admit(false, false, false, 100, 50, false, false, true, true);
+  #assert !CC_verdict_reuse_admit(false, false, false, 100, 50, false, true, false, true);
+  #assert !CC_verdict_reuse_admit(false, false, false, 100, 50, false, true, true, false);
+}

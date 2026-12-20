@@ -361,16 +361,21 @@ bool validate_proc_contracts(const File *file, ProcDecl *p, const EmitOptions &o
   bool ok = true;
   if (p->prove) {
     const Loc ploc = p->prove_loc.line ? p->prove_loc : p->loc;
+    const bool is_dev = opts.metal || opts.cuda || opts.metal_compute || opts.quantity_device;
+    const uint32_t decl_bits = contract_declared_effects(p);
+#ifndef COAX_BOOTSTRAP_IMPORTER
+    const int64_t ct_pv = CT_prove_admit(p->foreign, is_dev, p->effect_present, p->pure_decl, decl_bits);
+#endif
     if (p->foreign) {
       error_at(file->src, ploc, "E0934", "#prove cannot be applied to #foreign procedure '" + to_std(p->name) + "'",
                "specify #requires/#ensures contracts on the #foreign declaration and #prove its Coax callers");
       ok = false;
-    } else if (opts.metal || opts.cuda || opts.metal_compute || opts.quantity_device) {
+    } else if (is_dev) {
       error_at(file->src, ploc, "E0934", "#prove is not supported on device compilation profiles");
       ok = false;
     } else if (p->effect_present && !p->pure_decl) {
       constexpr uint32_t PROVE_DISALLOWED_EFFECTS = 1u | 2u | 512u | 1024u | 2048u | 4096u;
-      const uint32_t bad = contract_declared_effects(p) & PROVE_DISALLOWED_EFFECTS;
+      const uint32_t bad = decl_bits & PROVE_DISALLOWED_EFFECTS;
       if (bad != 0) {
         error_at(file->src, p->effect_loc.line ? p->effect_loc : ploc, "E0934",
                  "#prove procedure '" + to_std(p->name) + "' cannot declare impure effect(s) " +
@@ -379,6 +384,9 @@ bool validate_proc_contracts(const File *file, ProcDecl *p, const EmitOptions &o
         ok = false;
       }
     }
+#ifndef COAX_BOOTSTRAP_IMPORTER
+    if ((ct_pv == 0) != ok) { fprintf(stderr, "coax: CT_prove_admit lockstep mismatch\n"); abort(); }
+#endif
   }
   if (p->contracts.count > 0 || p->refusal_only) {
     const Loc loc = p->contracts.count > 0 ? p->contracts[0].loc : p->loc;
@@ -393,19 +401,30 @@ bool validate_proc_contracts(const File *file, ProcDecl *p, const EmitOptions &o
     }
   }
   if (p->refusal_only) {
+    const bool is_main_p = str_eq(p->name, "main");
+    const bool is_void_p = (p->ret == &T_VOID);
+    const bool can_trap_p = (!p->foreign && !is_main_p && is_void_p) ? proc_can_trap(p, opts.wrapping) : true;
+    bool ref_ok = true;
     if (p->foreign) {
       error_at(file->src, p->loc, "E0944", "#refusal_only cannot be applied to #foreign procedure '" + to_std(p->name) + "'",
                "remove #refusal_only from the #foreign declaration");
-      ok = false;
-    } else if (str_eq(p->name, "main")) {
+      ok = false; ref_ok = false;
+    } else if (is_main_p) {
       error_at(file->src, p->loc, "E0944", "#refusal_only cannot be applied to 'main'");
-      ok = false;
-    } else if (p->ret == &T_VOID && !proc_can_trap(p, opts.wrapping)) {
+      ok = false; ref_ok = false;
+    } else if (is_void_p && !can_trap_p) {
       error_at(file->src, p->loc, "E0944",
                "#refusal_only on void procedure '" + to_std(p->name) + "' requires a trapping path",
                "normal void returns already count as committed; remove #refusal_only or trap with #assert");
-      ok = false;
+      ok = false; ref_ok = false;
     }
+#ifndef COAX_BOOTSTRAP_IMPORTER
+    if ((CT_refusal_only_admit(p->foreign, is_main_p, is_void_p, can_trap_p) == 0) != ref_ok) {
+      fprintf(stderr, "coax: CT_refusal_only_admit lockstep mismatch\n"); abort();
+    }
+#else
+    (void)ref_ok;
+#endif
   }
 
   int32_t next_old = 0;

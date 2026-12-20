@@ -62,15 +62,15 @@ trap 'rm -rf "$work"' EXIT
   cat lib/crypto/sha256-kernel.coax lib/proto/fingerprint.coax
   printf ')COAX_FP";\n'
 } > "$work/proto_runtime.inc"
-"${CC:-cc}" "${c_flags[@]}" -c bootstrap/budget.c -o "$work/seed-budget.o"
-"${CC:-cc}" "${c_flags[@]}" -c bootstrap/check-domains.c -o "$work/seed-check-domains.o"
-"${CC:-cc}" "${c_flags[@]}" -c bootstrap/profiles.c -o "$work/seed-profiles.o"
-"${CC:-cc}" "${c_flags[@]}" -c bootstrap/mutation-schedule.c -o "$work/seed-mutation-schedule.o"
-"${CC:-cc}" "${c_flags[@]}" -c bootstrap/lexer.c -o "$work/seed-lexer.o"
-"${CC:-cc}" "${c_flags[@]}" -c bootstrap/parser.c -o "$work/seed-parser.o"
-"${CC:-cc}" "${c_flags[@]}" -c bootstrap/checker.c -o "$work/seed-checker.o"
-"${CC:-cc}" "${c_flags[@]}" -c bootstrap/sources.c -o "$work/seed-sources.o"
-"${CXX:-c++}" "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I bootstrap -I "$work" -o "$work/stage0" src/main.cpp "$work/seed-check-domains.o" "$work/seed-mutation-schedule.o" "$work/seed-budget.o" "$work/seed-profiles.o" "$work/seed-lexer.o" "$work/seed-parser.o" "$work/seed-checker.o" "$work/seed-sources.o" ${link_flags[@]+"${link_flags[@]}"}
+pids=()
+for seed in budget check-domains profiles mutation-schedule lexer parser checker sources; do
+  "${CC:-cc}" "${c_flags[@]}" -c "bootstrap/$seed.c" -o "$work/seed-$seed.o" &
+  pids+=("$!")
+done
+"${CC:-cc}" "${c_flags[@]}" -O2 -c src/host_shim.c -o "$work/host_shim.o" &
+pids+=("$!")
+for pid in "${pids[@]}"; do wait "$pid"; done
+"${CXX:-c++}" "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I bootstrap -I "$work" -o "$work/stage0" src/main.cpp "$work/host_shim.o" "$work/seed-check-domains.o" "$work/seed-mutation-schedule.o" "$work/seed-budget.o" "$work/seed-profiles.o" "$work/seed-lexer.o" "$work/seed-parser.o" "$work/seed-checker.o" "$work/seed-sources.o" ${link_flags[@]+"${link_flags[@]}"}
 fi
 # Gate results. A passing stage0 gate is kept in $COAX_GATE_CACHE (default
 # ~/.cache/coax-gates/) under a key that hashes stage0's inputs, the gate's
@@ -293,6 +293,10 @@ gate "$work/stage0" mutate lib/compiler/ctir/lower.coax --root-only --library
 gate "$work/stage0" mutate lib/compiler/ctir/tv_llvm.coax --root-only --library
 gate "$work/stage0" mutate lib/compiler/ctir/tv_ptx.coax --root-only --library
 gate "$work/stage0" mutate lib/compiler/ctir/tv_spirv.coax --root-only --library
+for pass in contracts ref-of stack-bound cache-cutoff eval verify emit-c driver; do
+  gate "$work/stage0" test "lib/compiler/$pass.coax" --library
+  gate "$work/stage0" mutate "lib/compiler/$pass.coax" --root-only --library
+done
 gate "$work/stage0" test lib/compiler/lexer.coax
 gate "$work/stage0" mutate lib/compiler/lexer.coax
 "$work/stage0" c lib/compiler/lexer.coax --library --header "$work/lexer.h" > "$work/lexer.c"
@@ -329,16 +333,37 @@ gate "$work/stage0" test lib/proto/fingerprint.coax
 gate "$work/stage0" mutate lib/proto/fingerprint.coax
 gate "$work/stage0" test lib/proto/importer.coax
 gate "$work/stage0" mutate lib/proto/importer.coax
+mkdir -p "$work/stage2" "$work/stage3"
 "$work/stage0" c lib/compiler/compiler.coax --library --header "$work/proto_importer.h" > "$work/proto_importer.c"
+cp "$work/proto_importer.c" "$work/stage2/proto_importer.c"
+cp "$work/proto_importer.h" "$work/stage2/proto_importer.h"
 # The compiler's own Coax (lexer, parser, checker, SHA-256) at -O3: it is most
 # of a compile's time (#13142, fivelab on a build host: the parser 0.26 s at
 # -O1 and 0.10 s at -O3, the checker 1.45 s and 0.60 s). The seeds above stay
-# -O1; they only run this bootstrap. The compiler that results compiles
-# itself to the same C just below, and runs every gate after it.
-"${CC:-cc}" "${c_flags[@]}" -O3 -c "$work/proto_importer.c" -o "$work/proto_importer.o"
-"${CXX:-c++}" "${host_flags[@]}" -I "$work" -o "$work/coax" src/main.cpp "$work/proto_importer.o" ${link_flags[@]+"${link_flags[@]}"}
-"$work/coax" c lib/compiler/compiler.coax --library > "$work/rebuilt.c"
-cmp "$work/proto_importer.c" "$work/rebuilt.c"
+# -O1; they only run this bootstrap. Stage 2 recompiles compiler.coax to build
+# Stage 3, asserting byte-for-byte fixed-point identity (#34, R25).
+( cd "$work/stage2" && "${CC:-cc}" "${c_flags[@]}" -O3 "-fdebug-prefix-map=$PWD=coax-stage" -c proto_importer.c -o proto_importer.o ) &
+pid_s2=$!
+"${CXX:-c++}" "${host_flags[@]}" -I "$work" -c src/main.cpp -o "$work/driver.o" &
+pid_drv=$!
+wait "$pid_s2"
+wait "$pid_drv"
+( cd "$work/stage2" && "${CXX:-c++}" "${host_flags[@]}" -Wl,-S -o coax ../driver.o proto_importer.o ../host_shim.o ${link_flags[@]+"${link_flags[@]}"} )
+"$work/stage2/coax" c lib/compiler/compiler.coax --library --header "$work/stage3/proto_importer.h" > "$work/stage3/proto_importer.c"
+cmp -s "$work/stage2/proto_importer.c" "$work/stage3/proto_importer.c" || { echo 'coax bootstrap: Stage 2 vs Stage 3 emitted C diverged' >&2; exit 1; }
+cmp -s "$work/stage2/proto_importer.h" "$work/stage3/proto_importer.h" || { echo 'coax bootstrap: Stage 2 vs Stage 3 emitted header diverged' >&2; exit 1; }
+( cd "$work/stage3" && "${CC:-cc}" "${c_flags[@]}" -O3 "-fdebug-prefix-map=$PWD=coax-stage" -c proto_importer.c -o proto_importer.o )
+cmp -s "$work/stage2/proto_importer.o" "$work/stage3/proto_importer.o" || { echo 'coax bootstrap: Stage 2 vs Stage 3 object diverged' >&2; exit 1; }
+( cd "$work/stage3" && "${CXX:-c++}" "${host_flags[@]}" -Wl,-S -o coax ../driver.o proto_importer.o ../host_shim.o ${link_flags[@]+"${link_flags[@]}"} )
+if [[ "$(uname -s)" == Darwin ]]; then
+  ( cd "$work/stage2" && strip -o coax.stripped coax )
+  ( cd "$work/stage3" && strip -o coax.stripped coax )
+else
+  ( cd "$work/stage2" && strip --strip-all -o coax.stripped coax )
+  ( cd "$work/stage3" && strip --strip-all -o coax.stripped coax )
+fi
+cmp -s "$work/stage2/coax.stripped" "$work/stage3/coax.stripped" || { echo 'coax bootstrap: Stage 2 vs Stage 3 stripped binary diverged' >&2; exit 1; }
+cp "$work/stage3/coax" "$work/coax"
 gate "$work/coax" test lib/compiler/budget.coax
 gate "$work/coax" test lib/compiler/strict-math.coax --library
 "$work/coax" c lib/compiler/strict-math.coax --library --header "$work/final-strict-math.h" > "$work/final-strict-math.c"
@@ -376,6 +401,9 @@ gate "$work/coax" test lib/compiler/native-semantics.coax
 gate "$work/coax" test lib/compiler/prover/vcg.coax --library
 gate "$work/coax" test lib/compiler/ctir/tv_ptx.coax --library
 gate "$work/coax" test lib/compiler/ctir/tv_spirv.coax --library
+for pass in contracts ref-of stack-bound cache-cutoff eval verify emit-c driver; do
+  gate "$work/coax" test "lib/compiler/$pass.coax" --library
+done
 "$work/coax" c lib/compiler/lexer.coax --library --header "$work/final-lexer.h" > "$work/final-lexer.c"
 cmp bootstrap/lexer.c "$work/final-lexer.c"
 "$work/coax" c lib/compiler/parser.coax --library --header "$work/final-parser.h" > "$work/final-parser.c"

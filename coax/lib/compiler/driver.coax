@@ -1,0 +1,117 @@
+// #authority compiler driver & OS host-shim admission policy (R25, #34).
+// Owns CLI command classification, NUL-free bounded path policy, atomic rename
+// staging validation, flock/spawn_cc status classification, and monotonic clock deltas.
+#authority;
+
+DR_PATH_MAX   :: 4096;
+DR_MAX_FILE   :: cast(s64)2147483646; // 2 GiB - 2 lexer source ceiling
+
+DR_CMD_UNKNOWN :: 0;
+DR_CMD_CHECK   :: 1;
+DR_CMD_BUILD   :: 2;
+DR_CMD_RUN     :: 3;
+DR_CMD_TEST    :: 4;
+DR_CMD_MUTATE  :: 5;
+DR_CMD_DEPS    :: 6;
+DR_CMD_VERIFY  :: 7;
+DR_CMD_EMIT    :: 8;
+
+DR_HOST_OK       :: 0;
+DR_HOST_BAD_PATH :: 1;
+DR_HOST_CAPACITY :: 2;
+DR_HOST_IO_ERR   :: 3;
+DR_HOST_TIMEOUT  :: 4;
+DR_HOST_EXIT_NZ  :: 5;
+
+DR_path_valid :: (path: string) -> bool #export_c #effects(reads, traps) {
+  if path.count < 1 || path.count > DR_PATH_MAX { return false; }
+  for i: 0..<path.count {
+    if path[i] == 0 { return false; }
+  }
+  return true;
+}
+
+DR_classify_cmd :: (cmd: string) -> int #export_c #effects(reads) {
+  if cmd == "check" { return DR_CMD_CHECK; }
+  if cmd == "build" || cmd == "lib" || cmd == "header" { return DR_CMD_BUILD; }
+  if cmd == "run" { return DR_CMD_RUN; }
+  if cmd == "test" { return DR_CMD_TEST; }
+  if cmd == "mutate" { return DR_CMD_MUTATE; }
+  if cmd == "deps" { return DR_CMD_DEPS; }
+  if cmd == "verify-codegen" { return DR_CMD_VERIFY; }
+  if cmd == "c" || cmd == "cuda" || cmd == "metal-compute" || cmd == "metal" || cmd == "wgsl" || cmd == "spirv" {
+    return DR_CMD_EMIT;
+  }
+  return DR_CMD_UNKNOWN;
+}
+
+DR_read_verdict :: (path_ok: bool, raw_bytes: s64, buf_cap: s64) -> int #export_c #pure {
+  if !path_ok { return DR_HOST_BAD_PATH; }
+  if buf_cap < 0 || buf_cap > DR_MAX_FILE { return DR_HOST_CAPACITY; }
+  if raw_bytes < 0 { return DR_HOST_IO_ERR; }
+  if raw_bytes > buf_cap { return DR_HOST_CAPACITY; }
+  return DR_HOST_OK;
+}
+
+DR_write_atomic_verdict :: (dest_ok: bool, tmp_ok: bool, same_path: bool, raw_rc: int) -> int #export_c #pure {
+  if !dest_ok || !tmp_ok || same_path { return DR_HOST_BAD_PATH; }
+  return ifx raw_rc == 0 then DR_HOST_OK else DR_HOST_IO_ERR;
+}
+
+DR_spawn_cc_verdict :: (timed_out: bool, start_err: int, exit_code: int) -> int #export_c #pure {
+  if start_err != 0 { return DR_HOST_IO_ERR; }
+  if timed_out { return DR_HOST_TIMEOUT; }
+  return ifx exit_code == 0 then DR_HOST_OK else DR_HOST_EXIT_NZ;
+}
+
+DR_clock_delta_ns :: (start_ns: u64, end_ns: u64) -> u64 #export_c #effects(traps) {
+  if end_ns < start_ns { return 0; } // mutant: equivalent (at end_ns == start_ns, end_ns - start_ns == 0)
+  return end_ns - start_ns;
+}
+
+#test "DR_path_valid and DR_classify_cmd enforce path hygiene and canonical subcommands" {
+  #assert DR_path_valid("a") && DR_path_valid("a.coax") && !DR_path_valid("");
+  z := [3]u8.[97, 0, 98];
+  #assert !DR_path_valid(cast(string)z[..]);
+  z0 := [2]u8.[0, 97];
+  #assert !DR_path_valid(cast(string)z0[..]);
+  big: [4097]u8;
+  for i: 0..<4097 { big[i] = 97; }
+  #assert DR_path_valid(cast(string)big[0..<4096]) && !DR_path_valid(cast(string)big[..]);
+
+  #assert DR_classify_cmd("check") == DR_CMD_CHECK;
+  #assert DR_classify_cmd("build") == DR_CMD_BUILD && DR_classify_cmd("lib") == DR_CMD_BUILD && DR_classify_cmd("header") == DR_CMD_BUILD;
+  #assert DR_classify_cmd("run") == DR_CMD_RUN && DR_classify_cmd("test") == DR_CMD_TEST;
+  #assert DR_classify_cmd("mutate") == DR_CMD_MUTATE && DR_classify_cmd("deps") == DR_CMD_DEPS;
+  #assert DR_classify_cmd("verify-codegen") == DR_CMD_VERIFY;
+  for em: [6]string.["c", "cuda", "metal-compute", "metal", "wgsl", "spirv"] {
+    #assert DR_classify_cmd(em) == DR_CMD_EMIT;
+  }
+  #assert DR_classify_cmd("bogus") == DR_CMD_UNKNOWN && DR_classify_cmd("") == DR_CMD_UNKNOWN;
+}
+
+#test "DR_read_verdict, DR_write_atomic_verdict, DR_spawn_cc_verdict, and DR_clock_delta_ns cover all boundaries" {
+  #assert DR_read_verdict(false, 0, 10) == DR_HOST_BAD_PATH;
+  #assert DR_read_verdict(true, 0, -1) == DR_HOST_CAPACITY;
+  #assert DR_read_verdict(true, 0, DR_MAX_FILE + 1) == DR_HOST_CAPACITY;
+  #assert DR_read_verdict(true, -1, 10) == DR_HOST_IO_ERR;
+  #assert DR_read_verdict(true, 11, 10) == DR_HOST_CAPACITY;
+  #assert DR_read_verdict(true, 0, 0) == DR_HOST_OK && DR_read_verdict(true, 10, 10) == DR_HOST_OK;
+  #assert DR_read_verdict(true, DR_MAX_FILE, DR_MAX_FILE) == DR_HOST_OK;
+
+  #assert DR_write_atomic_verdict(false, true, false, 0) == DR_HOST_BAD_PATH;
+  #assert DR_write_atomic_verdict(true, false, false, 0) == DR_HOST_BAD_PATH;
+  #assert DR_write_atomic_verdict(true, true, true, 0) == DR_HOST_BAD_PATH;
+  #assert DR_write_atomic_verdict(true, true, false, -1) == DR_HOST_IO_ERR;
+  #assert DR_write_atomic_verdict(true, true, false, 1) == DR_HOST_IO_ERR;
+  #assert DR_write_atomic_verdict(true, true, false, 0) == DR_HOST_OK;
+
+  #assert DR_spawn_cc_verdict(false, 2, 0) == DR_HOST_IO_ERR;
+  #assert DR_spawn_cc_verdict(true, 2, 0) == DR_HOST_IO_ERR;
+  #assert DR_spawn_cc_verdict(true, 0, 0) == DR_HOST_TIMEOUT;
+  #assert DR_spawn_cc_verdict(false, 0, 1) == DR_HOST_EXIT_NZ;
+  #assert DR_spawn_cc_verdict(false, 0, 0) == DR_HOST_OK;
+
+  #assert DR_clock_delta_ns(100, 100) == 0 && DR_clock_delta_ns(100, 50) == 0;
+  #assert DR_clock_delta_ns(100, 145) == 45;
+}

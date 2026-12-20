@@ -195,7 +195,11 @@ unit_sources() {
     python3 tests/sources.py && python3 tests/modules.py && python3 tests/lowering.py && python3 tests/generics.py && python3 tests/effects.py && python3 tests/trust.py && python3 tests/stack_bound.py && python3 tests/trap_elide.py && python3 tests/redteam/notes.py && python3 tests/quantity.py && python3 tests/quantity_native.py && python3 tests/quantity_derived.py && python3 tests/quantity_derived_native.py )
 }
 unit_redteam() {
-  COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/redteam/redteam.py
+  COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/redteam/redteam.py &&
+    COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/redteam/soundness_gate.py
+}
+unit_soundness_gate() {
+  COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/redteam/soundness_gate.py
 }
 unit_trap_elide() {
   COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/trap_elide.py
@@ -344,7 +348,7 @@ UNITS=(pass fail examples pulse python native strict_math native_checks lexer pa
   build_profiles semantic_profiles freestanding lease contracts bpf checker systemone results book sources reflection library_tools
   sequence bounded kept clock debugging nostr constant_time wrapping inline integer_ops nominal_ids handles effect_contracts script_profile transactions compat mul_wide cuda ref_of proto_cap proto proto_policy
   proto_message verify wire_checks generated_checks wire_core importer_checks fingerprint_checks
-  unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend trap_elide linear struct_invariants sandbox prove goals_shrink concurrency ctir_tv redteam)
+  unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend trap_elide linear struct_invariants sandbox prove goals_shrink concurrency ctir_tv redteam soundness_gate)
 
 usage() { echo "usage: tests/run.sh [--list | --only UNIT... | --part I/N]" >&2; exit 2; }
 selected=()

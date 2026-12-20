@@ -33,6 +33,7 @@
 #include <mach-o/dyld.h>
 #endif
 #include "release.h"
+#include "host_shim.h"
 
 #ifdef COAX_BOOTSTRAP_IMPORTER
 #include "budget.h"
@@ -3665,6 +3666,17 @@ static int main_impl(int argc, char **argv) {
 #include "serve.cpp"
 
 int main(int argc, char **argv) {
+  (void)cxhost_clock_monotonic();
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  if (argc >= 2 && argv[1]) {
+    const std::string_view c(argv[1]);
+    const int64_t dr_k = DR_classify_cmd({c.data(), (int64_t)c.size()});
+    const int64_t cpp_k = c == "check" ? 1 : (c == "build" || c == "lib" || c == "header") ? 2 : c == "run" ? 3
+                        : c == "test" ? 4 : c == "mutate" ? 5 : c == "deps" ? 6 : c == "verify-codegen" ? 7
+                        : (c == "c" || c == "cuda" || c == "metal-compute" || c == "metal" || c == "wgsl" || c == "spirv") ? 8 : 0;
+    if (dr_k != cpp_k) { fprintf(stderr, "coax: DR_classify_cmd lockstep mismatch\n"); abort(); }
+  }
+#endif
   int status = 0;
   if (coax::serve_main(argc, argv, &status)) return status;
   status = coax::finish_profile(coax::main_impl(argc, argv));

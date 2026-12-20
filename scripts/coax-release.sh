@@ -26,8 +26,9 @@ if [[ ! -x $compiler ]]; then
   for part in budget check-domains profiles mutation-schedule lexer parser checker sources; do
     "${CC:-cc}" -std=c11 -O1 "${host_flags[@]}" -c "coax/bootstrap/$part.c" -o "$work/seed/$part.o"
   done
+  "${CC:-cc}" -std=c11 -O1 "${host_flags[@]}" -c "coax/src/host_shim.c" -o "$work/seed/host_shim.o"
   : > "$work/proto_runtime.inc"
-  "${CXX:-c++}" -std=c++20 -O1 "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I coax/bootstrap -I "$work" coax/src/main.cpp "$work/seed/check-domains.o" "$work/seed/mutation-schedule.o" "$work/seed/budget.o" "$work/seed/profiles.o" "$work/seed/lexer.o" "$work/seed/parser.o" "$work/seed/checker.o" "$work/seed/sources.o" -o "$work/stage0"
+  "${CXX:-c++}" -std=c++20 -O1 "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I coax/bootstrap -I "$work" coax/src/main.cpp "$work/seed/host_shim.o" "$work/seed/check-domains.o" "$work/seed/mutation-schedule.o" "$work/seed/budget.o" "$work/seed/profiles.o" "$work/seed/lexer.o" "$work/seed/parser.o" "$work/seed/checker.o" "$work/seed/sources.o" -o "$work/stage0"
   compiler=$work/stage0
 fi
 "$compiler" c "$root/coax/release.coax" > "$work/catalogue.c"

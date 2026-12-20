@@ -110,3 +110,150 @@ EF_trace :: (n:int,edges:[]EF_Edge,sites:[]EF_Site,root:int,parent:[]int,via:[]i
   while head<tail {current:=queue[head];head+=1;removed+=1;for edge:edges {if edge.from==current {degree[edge.to]-=1;if degree[edge.to]==0 {queue[tail]=edge.to;tail+=1;}}}}
   return EF_Result.{effects=bits,reached=reached,recursive=removed<reached,acyclic_removed=removed};
 }
+
+// R25 (#34): coax.trust.v1 multi-root TCB summary & leveled Mutex lock-order DAG admission.
+EF_FLAG_AUTHORITY :: cast(u32)1;
+EF_FLAG_FOREIGN   :: cast(u32)2;
+EF_FLAG_UNSAFE    :: cast(u32)4;
+
+EF_E956 :: 956;
+EF_E957 :: 957;
+
+EF_TrustSummary :: struct {
+  status: u32;
+  reachable_procs: int;
+  authority_procs: int;
+  foreign_procs: int;
+  unsafe_procs: int;
+}
+
+EF_trust_summary :: (
+  n: int,
+  edges: [] const EF_Edge,
+  roots: [] const int,
+  proc_flags: [] const u32,
+  visited: []int,
+  queue: []int
+) -> EF_TrustSummary #export_c #effects(reads, writes, traps) {
+  if !EF_capacity(n, edges.count, roots.count) || roots.count > n { return EF_TrustSummary.{status = 1}; }
+  if proc_flags.count < n || visited.count < n || queue.count < n { return EF_TrustSummary.{status = 2}; }
+  for r: roots { if !EF_in_range(r, n) { return EF_TrustSummary.{status = 3}; } }
+  for e: edges { if !EF_in_range(e.from, n) || !EF_in_range(e.to, n) { return EF_TrustSummary.{status = 4}; } }
+  for i: 0..<n { visited[i] = 0; }
+  tail := 0;
+  for r: roots {
+    if visited[r] == 0 {
+      visited[r] = 1;
+      queue[tail] = r;
+      tail += 1;
+    }
+  }
+  head := 0;
+  while head < tail {
+    u := queue[head];
+    head += 1;
+    for e: edges {
+      if e.from == u && visited[e.to] == 0 {
+        visited[e.to] = 1;
+        queue[tail] = e.to;
+        tail += 1;
+      }
+    }
+  }
+  auth_c := 0;
+  for_c := 0;
+  uns_c := 0;
+  for i: 0..<tail {
+    fl := proc_flags[queue[i]];
+    if (fl & EF_FLAG_AUTHORITY) != 0 { auth_c += 1; }
+    if (fl & EF_FLAG_FOREIGN) != 0 { for_c += 1; }
+    if (fl & EF_FLAG_UNSAFE) != 0 { uns_c += 1; }
+  }
+  return EF_TrustSummary.{
+    status = 0,
+    reachable_procs = tail,
+    authority_procs = auth_c,
+    foreign_procs = for_c,
+    unsafe_procs = uns_c
+  };
+}
+
+EF_lock_step_admit :: (has_held: bool, held_level: s64, next_level: s64) -> int #export_c #pure {
+  if next_level < 0 { return EF_E956; }
+  if has_held && (held_level < 0 || next_level <= held_level) { return EF_E956; }
+  return 0;
+}
+
+EF_guard_boundary_admit :: (live_guards: int, reaches_suspend_or_io: bool, unbounded_loop: bool, crosses_return: bool) -> int #export_c #pure {
+  if live_guards < 0 { return EF_E957; }
+  if live_guards > 0 && (reaches_suspend_or_io || unbounded_loop || crosses_return) { return EF_E957; }
+  return 0;
+}
+
+#test "EF_trust_summary computes exact multi-root coax.trust.v1 TCB counts and refuses invalid inputs" {
+  edges := [4]EF_Edge.[
+    EF_Edge.{from = 0, to = 1},
+    EF_Edge.{from = 1, to = 2},
+    EF_Edge.{from = 3, to = 2},
+    EF_Edge.{from = 4, to = 4}
+  ];
+  flags := [5]u32.[1, 5, 2, 1, 7];
+  roots := [3]int.[0, 3, 0];
+  vis := [5]int.[9, 9, 9, 9, 9];
+  q := [5]int.[9, 9, 9, 9, 9];
+
+  // Duplicate root 0 is deduplicated; node 4 is unreachable; nodes {0,3,1,2} reached => 4 procs, 3 authority, 1 foreign, 1 unsafe.
+  s := EF_trust_summary(5, edges[..], roots[..], flags[..], vis[..], q[..]);
+  #assert s.status == 0 && s.reachable_procs == 4 && s.authority_procs == 3 && s.foreign_procs == 1 && s.unsafe_procs == 1;
+  #assert vis[0] == 1 && vis[1] == 1 && vis[2] == 1 && vis[3] == 1 && vis[4] == 0;
+
+  // Empty roots reaches 0 procedures; exact scratch length == n catches head <= tail.
+  empty_r: [1]int;
+  s0 := EF_trust_summary(5, edges[..], empty_r[0..<0], flags[..], vis[..], q[..]);
+  #assert s0.status == 0 && s0.reachable_procs == 0 && s0.authority_procs == 0 && s0.foreign_procs == 0 && s0.unsafe_procs == 0;
+
+  // Full 3-node chain 0 -> 1 -> 2 with exact 3-element queue, plus roots.count == n boundary.
+  e3 := [2]EF_Edge.[EF_Edge.{from = 0, to = 1}, EF_Edge.{from = 1, to = 2}];
+  r1 := [1]int.[0];
+  f3 := [3]u32.[0, 2, 4];
+  v3: [3]int; q3: [3]int;
+  s3 := EF_trust_summary(3, e3[..], r1[..], f3[..], v3[..], q3[..]);
+  #assert s3.status == 0 && s3.reachable_procs == 3 && s3.foreign_procs == 1 && s3.unsafe_procs == 1;
+
+  e2 := [1]EF_Edge.[EF_Edge.{from = 0, to = 1}];
+  r2 := [2]int.[0, 1];
+  f2 := [2]u32.[0, 6];
+  v2: [2]int; q2: [2]int;
+  s2 := EF_trust_summary(2, e2[..], r2[..], f2[..], v2[..], q2[..]);
+  #assert s2.status == 0 && s2.reachable_procs == 2 && s2.authority_procs == 0 && s2.foreign_procs == 1 && s2.unsafe_procs == 1;
+
+  // Refusals: capacity, roots.count > n, short scratch, bad root, bad edges.
+  #assert EF_trust_summary(0, e2[0..<0], empty_r[0..<0], f2[..], v2[..], q2[..]).status == 1;
+  many_r := [3]int.[0, 0, 0];
+  #assert EF_trust_summary(2, e2[..], many_r[..], f2[..], v2[..], q2[..]).status == 1;
+  #assert EF_trust_summary(2, e2[..], r2[..], f2[0..<1], v2[..], q2[..]).status == 2;
+  #assert EF_trust_summary(2, e2[..], r2[..], f2[..], v2[0..<1], q2[..]).status == 2;
+  #assert EF_trust_summary(2, e2[..], r2[..], f2[..], v2[..], q2[0..<1]).status == 2;
+  bad_r := [1]int.[2];
+  #assert EF_trust_summary(2, e2[..], bad_r[..], f2[..], v2[..], q2[..]).status == 3;
+  bad_e1 := [1]EF_Edge.[EF_Edge.{from = -1, to = 0}];
+  bad_e2 := [1]EF_Edge.[EF_Edge.{from = 0, to = 2}];
+  #assert EF_trust_summary(2, bad_e1[..], r2[..], f2[..], v2[..], q2[..]).status == 4;
+  #assert EF_trust_summary(2, bad_e2[..], r2[..], f2[..], v2[..], q2[..]).status == 4;
+}
+
+#test "EF_lock_step_admit and EF_guard_boundary_admit enforce E0956 strict partial order and E0957 lexical scope" {
+  #assert EF_lock_step_admit(false, -99, 0) == 0 && EF_lock_step_admit(false, 5, 0) == 0;
+  #assert EF_lock_step_admit(false, 0, -1) == EF_E956;
+  #assert EF_lock_step_admit(true, -1, 5) == EF_E956;
+  #assert EF_lock_step_admit(true, 0, 0) == EF_E956 && EF_lock_step_admit(true, 5, 5) == EF_E956;
+  #assert EF_lock_step_admit(true, 5, 4) == EF_E956 && EF_lock_step_admit(true, 0, 1) == 0 && EF_lock_step_admit(true, 4, 5) == 0;
+
+  #assert EF_guard_boundary_admit(-1, false, false, false) == EF_E957;
+  #assert EF_guard_boundary_admit(0, false, false, false) == 0;
+  #assert EF_guard_boundary_admit(0, true, true, true) == 0;
+  #assert EF_guard_boundary_admit(1, false, false, false) == 0;
+  #assert EF_guard_boundary_admit(1, true, false, false) == EF_E957;
+  #assert EF_guard_boundary_admit(1, false, true, false) == EF_E957;
+  #assert EF_guard_boundary_admit(1, false, false, true) == EF_E957;
+}

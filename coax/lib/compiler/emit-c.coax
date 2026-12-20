@@ -1,0 +1,69 @@
+// #authority C11 / Metal / CUDA emitter safety & lowering policy kernel (R25, #34).
+// Owns 32-bit GPU Narrow index bounds, proof-obligated #elide_traps admission,
+// strict vs fast-contract GPU math qualifiers, and C11 identifier hygiene.
+#authority;
+
+EM_NARROW_BOUND :: cast(s64)1073741824; // 1 << 30 elements
+
+EM_narrow_index_admit :: (is_gpu_compute: bool, lower_nonneg: bool, upper_bound: s64) -> bool #export_c #pure {
+  if !is_gpu_compute || !lower_nonneg { return false; }
+  return upper_bound >= 0 && upper_bound <= EM_NARROW_BOUND;
+}
+
+EM_trap_elide_admit :: (
+  elide_requested: bool,
+  env_disabled: bool,
+  obligation_proved: bool,
+  in_check_or_mutant: bool
+) -> bool #export_c #pure {
+  return elide_requested && (!env_disabled) && obligation_proved && (!in_check_or_mutant);
+}
+
+EM_gpu_fast_contract_admit :: (is_gpu_compute: bool, is_strict_math: bool, opt_level: int) -> bool #export_c #pure {
+  return is_gpu_compute && (!is_strict_math) && opt_level >= 1;
+}
+
+EM_is_c_ident_byte :: (c: u8, is_first: bool) -> bool #export_c #pure {
+  is_alpha_or_under := (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+  if is_first { return is_alpha_or_under; }
+  return is_alpha_or_under || (c >= 48 && c <= 57);
+}
+
+EM_valid_c_symbol :: (sym: string) -> bool #export_c #effects(reads, traps) {
+  if sym.count < 1 || sym.count > 255 { return false; }
+  if !EM_is_c_ident_byte(sym[0], true) { return false; }
+  for i: 1..<sym.count {
+    if !EM_is_c_ident_byte(sym[i], false) { return false; }
+  }
+  return true;
+}
+
+#test "EM_narrow_index_admit, EM_trap_elide_admit, and EM_gpu_fast_contract_admit enforce exact codegen safety bounds" {
+  #assert EM_narrow_index_admit(true, true, 0) && EM_narrow_index_admit(true, true, EM_NARROW_BOUND);
+  #assert !EM_narrow_index_admit(false, true, 16) && !EM_narrow_index_admit(true, false, 16);
+  #assert !EM_narrow_index_admit(true, true, -1) && !EM_narrow_index_admit(true, true, EM_NARROW_BOUND + 1);
+
+  #assert EM_trap_elide_admit(true, false, true, false);
+  #assert !EM_trap_elide_admit(false, false, true, false);
+  #assert !EM_trap_elide_admit(true, true, true, false);
+  #assert !EM_trap_elide_admit(true, false, false, false);
+  #assert !EM_trap_elide_admit(true, false, true, true);
+
+  #assert EM_gpu_fast_contract_admit(true, false, 1) && EM_gpu_fast_contract_admit(true, false, 2);
+  #assert !EM_gpu_fast_contract_admit(false, false, 2);
+  #assert !EM_gpu_fast_contract_admit(true, true, 2);
+  #assert !EM_gpu_fast_contract_admit(true, false, 0);
+}
+
+#test "EM_is_c_ident_byte and EM_valid_c_symbol guard ASCII identifier boundaries" {
+  #assert !EM_is_c_ident_byte(64, true) && EM_is_c_ident_byte(65, true) && EM_is_c_ident_byte(90, true) && !EM_is_c_ident_byte(91, true);
+  #assert !EM_is_c_ident_byte(96, true) && EM_is_c_ident_byte(97, true) && EM_is_c_ident_byte(122, true) && !EM_is_c_ident_byte(123, true);
+  #assert EM_is_c_ident_byte(95, true) && !EM_is_c_ident_byte(94, true);
+  #assert !EM_is_c_ident_byte(48, true) && !EM_is_c_ident_byte(47, false) && EM_is_c_ident_byte(48, false) && EM_is_c_ident_byte(57, false) && !EM_is_c_ident_byte(58, false);
+
+  #assert EM_valid_c_symbol("_") && EM_valid_c_symbol("coax_p_main_09");
+  #assert !EM_valid_c_symbol("") && !EM_valid_c_symbol("9bad") && !EM_valid_c_symbol("a$b") && !EM_valid_c_symbol("bad$sym");
+  long_buf: [256]u8;
+  for i: 0..<256 { long_buf[i] = 97; }
+  #assert EM_valid_c_symbol(cast(string)long_buf[0..<255]) && !EM_valid_c_symbol(cast(string)long_buf[..]);
+}

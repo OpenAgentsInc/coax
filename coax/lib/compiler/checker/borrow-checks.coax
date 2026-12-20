@@ -1319,3 +1319,43 @@
  nodes[2].next=50; CK_borrow_returns(c);#assert !state[0].fatal;if mode==3 {#assert state[0].error_count==1 && errors[0].code=="E0383" && errors[0].loc.line==91 && errors[0].loc.column==7 && nodes[2].borrow_status==2;}else {#assert state[0].error_count==0 && nodes[2].borrow_status==(ifx mode==2 || mode==4 then cast(u8)1 else cast(u8)2);}
 }
 
+#test "stmt_lease address origin and CK_read_leased composite propagation cover every branch" {
+ nodes:[32]CK_Node;types:[20]CK_Type;locals:[4]CK_Local;errors:[4]CK_Error;bytes:[512]u8;
+ state:=[1]CK_State.[CK_State.{used=28,type_count=17,current=2}];
+ queries:[16]CK_BorrowQuery;origins:[64]BS_Origin;work:[1]CB_State;out:[8]BS_Origin;
+ c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],state=state[..]};
+ for i:0..<16 {types[i]=CK_builtin(i);}types[16]=CK_Type.{kind=CK_Kind.view,elem=12,length=1};
+ nodes[2]=CK_Node.{kind=CK_Tag.proc};
+ nodes[3]=CK_Node.{kind=CK_Tag.stmt_lease,type=16,borrow_owner=2};
+ nodes[5]=CK_Node.{kind=CK_Tag.expr_ident,type=16,borrow_binding=3};
+ b:=CB_Context.{c=c,queries=queries[..],origins=origins[..],state=work[..]};
+ r:=CR_address(b,5,BS_Path.{},16,out[..]);
+ #assert !state[0].fatal && r.count==1 && !r.incomplete && out[0].kind==BS_LOCAL && out[0].root==3 && out[0].type==16;
+
+ CK_declare(c,"rl",16,CK_Loc.{},"read lease");c.locals[0].read_lease=true;
+ CK_declare(c,"pl",16,CK_Loc.{},"");c.locals[1].read_lease=false;
+ nodes[6]=CK_Node.{kind=CK_Tag.expr_ident,name="rl",type=16};
+ nodes[7]=CK_Node.{kind=CK_Tag.expr_ident,name="pl",type=16};
+ nodes[8]=CK_Node.{kind=CK_Tag.expr_ident,name="missing",type=16};
+ #assert !CK_read_leased(c,-1) && !CK_read_leased(c,0) && !CK_read_leased(c,1);
+ #assert CK_read_leased(c,6) && !CK_read_leased(c,7) && !CK_read_leased(c,8);
+ nodes[9]=CK_Node.{kind=CK_Tag.expr_slice,a=6};nodes[10]=CK_Node.{kind=CK_Tag.expr_cast,a=6};
+ nodes[11]=CK_Node.{kind=CK_Tag.expr_field,a=6};nodes[12]=CK_Node.{kind=CK_Tag.expr_index,a=6};
+ nodes[13]=CK_Node.{kind=CK_Tag.expr_slice,a=7};
+ #assert CK_read_leased(c,9) && CK_read_leased(c,10) && CK_read_leased(c,11) && CK_read_leased(c,12) && !CK_read_leased(c,13);
+ nodes[14]=CK_Node.{kind=CK_Tag.expr_ifx,b=6,c=7};nodes[15]=CK_Node.{kind=CK_Tag.expr_ifx,b=7,c=6};nodes[16]=CK_Node.{kind=CK_Tag.expr_ifx,b=7,c=7};
+ #assert CK_read_leased(c,14) && CK_read_leased(c,15) && !CK_read_leased(c,16);
+ nodes[17]=CK_Node.{kind=CK_Tag.field_init,a=7,next=18};nodes[18]=CK_Node.{kind=CK_Tag.field_init,a=6};
+ nodes[19]=CK_Node.{kind=CK_Tag.expr_struct,head=17};
+ nodes[20]=CK_Node.{kind=CK_Tag.field_init,a=7};nodes[21]=CK_Node.{kind=CK_Tag.expr_struct,head=20};
+ #assert CK_read_leased(c,19) && !CK_read_leased(c,21);
+ nodes[22]=CK_Node.{kind=CK_Tag.expr_ident,name="pl",type=16,next=23};nodes[23]=CK_Node.{kind=CK_Tag.expr_ident,name="rl",type=16};
+ nodes[24]=CK_Node.{kind=CK_Tag.expr_array,head=22};
+ nodes[25]=CK_Node.{kind=CK_Tag.expr_ident,name="pl",type=16};nodes[26]=CK_Node.{kind=CK_Tag.expr_array,head=25};
+ nodes[27]=CK_Node.{kind=CK_Tag.expr_int,type=11};
+ #assert CK_read_leased(c,24) && !CK_read_leased(c,26) && !CK_read_leased(c,27);
+ state[0].depth=256;#assert !CK_read_leased(c,6) && state[0].fatal;
+ state[0].fatal=false;state[0].depth=0;
+ nodes[2]=CK_Node.{kind=CK_Tag.expr_ident,name="rl",type=16};
+ #assert CK_read_leased(c,2);
+}

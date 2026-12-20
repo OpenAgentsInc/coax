@@ -1,0 +1,157 @@
+// #authority contract & non-vacuity policy kernel (R25, #34).
+// Owns observer effect bounds (#effects(computes, reads, traps)), #prove purity,
+// old(...) linear/borrow snapshot rejection, #refusal_only trap admissibility,
+// and E0380/E0948 2-bit execution + commit-path non-vacuity verdicts.
+#authority;
+
+CT_OBSERVER_ALLOWED :: cast(u32)24;       // traps (8) | reads (16); computes is 0
+CT_PROVE_FORBIDDEN  :: cast(u32)7683;     // io(1)|foreign(2)|unsafe(512)|clock(1024)|suspends(2048)|allocates(4096)
+
+CT_KIND_PROC   :: 0;
+CT_KIND_STRUCT :: 1;
+CT_KIND_LOOP   :: 2;
+
+CT_OK   :: 0;
+CT_E377 :: 377;
+CT_E380 :: 380;
+CT_E927 :: 927;
+CT_E930 :: 930;
+CT_E934 :: 934;
+CT_E944 :: 944;
+CT_E945 :: 945;
+CT_E946 :: 946;
+CT_E947 :: 947;
+CT_E948 :: 948;
+
+CT_disallowed_observer_bits :: (declared_bits: u32) -> u32 #export_c #pure {
+  return declared_bits & (CT_OBSERVER_ALLOWED ^ 0xFFFFFFFF);
+}
+
+CT_prove_disallowed_bits :: (declared_bits: u32) -> u32 #export_c #pure {
+  return declared_bits & CT_PROVE_FORBIDDEN;
+}
+
+CT_prove_admit :: (is_foreign: bool, is_device: bool, effect_present: bool, pure_decl: bool, declared_bits: u32) -> int #export_c #pure {
+  if is_foreign || is_device { return CT_E934; }
+  if effect_present && !pure_decl && CT_prove_disallowed_bits(declared_bits) != 0 { return CT_E934; }
+  return CT_OK;
+}
+
+CT_refusal_only_admit :: (is_foreign: bool, is_main: bool, is_void: bool, can_trap: bool) -> int #export_c #pure {
+  if is_foreign || is_main { return CT_E944; }
+  if is_void && !can_trap { return CT_E944; }
+  return CT_OK;
+}
+
+CT_clause_admit :: (
+  kind: int,
+  is_metal: bool,
+  is_device: bool,
+  is_bool: bool,
+  has_try: bool,
+  has_run: bool,
+  has_old: bool,
+  is_ensures: bool,
+  nested_old: bool,
+  old_is_linear: bool,
+  old_holds_borrow: bool,
+  has_impure_scan: bool
+) -> int #export_c #pure {
+  if kind < CT_KIND_PROC || kind > CT_KIND_LOOP { return CT_E944; }
+  if is_metal { return CT_E377; }
+  if is_device {
+    return ifx kind == CT_KIND_STRUCT then CT_E930 else ifx kind == CT_KIND_LOOP then CT_E934 else CT_E944;
+  }
+  if !is_bool {
+    return ifx kind == CT_KIND_STRUCT then CT_E930 else ifx kind == CT_KIND_LOOP then CT_E934 else CT_E944;
+  }
+  if has_try || has_run {
+    return ifx kind == CT_KIND_STRUCT then CT_E930 else ifx kind == CT_KIND_LOOP then CT_E934 else CT_E945;
+  }
+  if has_old {
+    if kind == CT_KIND_STRUCT { return CT_E930; }
+    if kind == CT_KIND_LOOP { return CT_E934; }
+    if !is_ensures || nested_old { return CT_E945; }
+    if old_is_linear { return CT_E927; }
+    if old_holds_borrow { return CT_E946; }
+  }
+  if has_impure_scan {
+    return ifx kind == CT_KIND_STRUCT then CT_E930 else ifx kind == CT_KIND_LOOP then CT_E934 else CT_E947;
+  }
+  return CT_OK;
+}
+
+// 2-bit execution & commit-path non-vacuity verdict:
+//   obs_mask bit 0 (1): procedure entered / executed by at least one check
+//   obs_mask bit 1 (2): procedure completed a non-refusal commit path (ok/some/normal return)
+CT_commit_coverage_verdict :: (
+  authority: bool,
+  is_foreign: bool,
+  is_main: bool,
+  refusal_only: bool,
+  obs_mask: u32
+) -> int #export_c #pure {
+  if !authority || is_foreign || is_main { return CT_OK; }
+  if (obs_mask & cast(u32)1) == 0 { return CT_E380; }
+  if !refusal_only && (obs_mask & cast(u32)2) == 0 { return CT_E948; }
+  return CT_OK;
+}
+
+#test "observer and #prove effect lattices enforce exact bitmasks" {
+  #assert CT_disallowed_observer_bits(0) == 0 && CT_disallowed_observer_bits(8) == 0;
+  #assert CT_disallowed_observer_bits(16) == 0 && CT_disallowed_observer_bits(24) == 0;
+  #assert CT_disallowed_observer_bits(32) == 32 && CT_disallowed_observer_bits(57) == 33;
+  #assert CT_prove_disallowed_bits(0) == 0 && CT_prove_disallowed_bits(56) == 0;
+  for bit: [6]u32.[1, 2, 512, 1024, 2048, 4096] {
+    #assert CT_prove_disallowed_bits(bit) == bit;
+    #assert CT_prove_admit(false, false, true, false, bit) == CT_E934;
+    #assert CT_prove_admit(false, false, true, true, bit) == CT_OK;
+    #assert CT_prove_admit(false, false, false, false, bit) == CT_OK;
+  }
+  #assert CT_prove_admit(true, false, false, false, 0) == CT_E934;
+  #assert CT_prove_admit(false, true, false, false, 0) == CT_E934;
+  #assert CT_prove_admit(false, false, true, false, 56) == CT_OK;
+}
+
+#test "#refusal_only and clause admission enforce exact error codes across proc, struct, and loop kinds" {
+  #assert CT_refusal_only_admit(true, false, false, true) == CT_E944;
+  #assert CT_refusal_only_admit(false, true, false, true) == CT_E944;
+  #assert CT_refusal_only_admit(false, false, true, false) == CT_E944;
+  #assert CT_refusal_only_admit(false, false, true, true) == CT_OK;
+  #assert CT_refusal_only_admit(false, false, false, false) == CT_OK;
+
+  #assert CT_clause_admit(-1, false, false, true, false, false, false, false, false, false, false, false) == CT_E944;
+  #assert CT_clause_admit(3, false, false, true, false, false, false, false, false, false, false, false) == CT_E944;
+  for k: 0..<3 {
+    #assert CT_clause_admit(k, true, false, true, false, false, false, false, false, false, false, false) == CT_E377;
+    dev_err := ifx k == 1 then CT_E930 else ifx k == 2 then CT_E934 else CT_E944;
+    #assert CT_clause_admit(k, false, true, true, false, false, false, false, false, false, false, false) == dev_err;
+    #assert CT_clause_admit(k, false, false, false, false, false, false, false, false, false, false, false) == dev_err;
+    syn_err := ifx k == 1 then CT_E930 else ifx k == 2 then CT_E934 else CT_E945;
+    #assert CT_clause_admit(k, false, false, true, true, false, false, false, false, false, false, false) == syn_err;
+    #assert CT_clause_admit(k, false, false, true, false, true, false, false, false, false, false, false) == syn_err;
+    imp_err := ifx k == 1 then CT_E930 else ifx k == 2 then CT_E934 else CT_E947;
+    #assert CT_clause_admit(k, false, false, true, false, false, false, false, false, false, false, true) == imp_err;
+    #assert CT_clause_admit(k, false, false, true, false, false, false, false, false, false, false, false) == CT_OK;
+  }
+  #assert CT_clause_admit(1, false, false, true, false, false, true, true, false, false, false, false) == CT_E930;
+  #assert CT_clause_admit(2, false, false, true, false, false, true, true, false, false, false, false) == CT_E934;
+  #assert CT_clause_admit(0, false, false, true, false, false, true, false, false, false, false, false) == CT_E945;
+  #assert CT_clause_admit(0, false, false, true, false, false, true, true, true, false, false, false) == CT_E945;
+  #assert CT_clause_admit(0, false, false, true, false, false, true, true, false, true, false, false) == CT_E927;
+  #assert CT_clause_admit(0, false, false, true, false, false, true, true, false, false, true, false) == CT_E946;
+  #assert CT_clause_admit(0, false, false, true, false, false, true, true, false, false, false, false) == CT_OK;
+}
+
+#test "E0380 and E0948 2-bit execution and commit-path non-vacuity verdicts cover all combinations" {
+  #assert CT_commit_coverage_verdict(false, false, false, false, 0) == CT_OK;
+  #assert CT_commit_coverage_verdict(true, true, false, false, 0) == CT_OK;
+  #assert CT_commit_coverage_verdict(true, false, true, false, 0) == CT_OK;
+  #assert CT_commit_coverage_verdict(true, false, false, false, 0) == CT_E380;
+  #assert CT_commit_coverage_verdict(true, false, false, true, 0) == CT_E380;
+  #assert CT_commit_coverage_verdict(true, false, false, false, 2) == CT_E380;
+  #assert CT_commit_coverage_verdict(true, false, false, false, 1) == CT_E948;
+  #assert CT_commit_coverage_verdict(true, false, false, true, 1) == CT_OK;
+  #assert CT_commit_coverage_verdict(true, false, false, false, 3) == CT_OK;
+  #assert CT_commit_coverage_verdict(true, false, false, true, 3) == CT_OK;
+}

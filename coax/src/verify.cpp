@@ -359,19 +359,41 @@ static bool run_all_checks(File *file, uint64_t max_steps, bool verbose, std::ve
     // A check left out ran only part of its work here: native code ran all of it.
     if (ok && !only && !left_out) {
       for (const ProcDecl *p : file->procs) {
-        if (!SU_check_required(p->authority,p->root_source,false) || p->foreign || str_eq(p->name, "main")) continue;
-        if (std::find(executed.begin(), executed.end(), p) == executed.end()) {
+        const bool is_main_p = str_eq(p->name, "main");
+        const bool was_exec = std::find(executed.begin(), executed.end(), p) != executed.end();
+        const bool was_comm = std::find(committed.begin(), committed.end(), p) != committed.end();
+#ifndef COAX_BOOTSTRAP_IMPORTER
+        const uint32_t obs_mask = (was_exec ? 1u : 0u) | (was_comm ? 2u : 0u);
+        const int64_t ct_cov = CT_commit_coverage_verdict(p->authority, p->foreign, is_main_p, p->refusal_only, obs_mask);
+#endif
+        if (!SU_check_required(p->authority,p->root_source,false) || p->foreign || is_main_p) {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+          if (ct_cov != 0) { fprintf(stderr, "coax: CT_commit_coverage_verdict lockstep mismatch\n"); abort(); }
+#endif
+          continue;
+        }
+        if (!was_exec) {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+          if (ct_cov != 380) { fprintf(stderr, "coax: CT_commit_coverage_verdict E0380 mismatch\n"); abort(); }
+#endif
           error_at(file->src, p->loc, "E0380", "'" + to_std(p->name) + "' was never executed by a check",
                    "calls in dead branches or pre-folded #run results do not exercise the procedure");
           ok = false;
           covered = false;
           missing += (missing.empty() ? "" : ", ") + to_std(p->name);
-        } else if (!p->refusal_only && std::find(committed.begin(), committed.end(), p) == committed.end()) {
+        } else if (!p->refusal_only && !was_comm) {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+          if (ct_cov != 948) { fprintf(stderr, "coax: CT_commit_coverage_verdict E0948 mismatch\n"); abort(); }
+#endif
           error_at(file->src, p->loc, "E0948", "'" + to_std(p->name) + "' never completed a non-refusal commit path in any check",
                    "add a check that reaches a normal ok/some return, or mark dedicated error/abort helpers #refusal_only");
           ok = false;
           committed_ok = false;
           uncommitted += (uncommitted.empty() ? "" : ", ") + to_std(p->name);
+        } else {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+          if (ct_cov != 0) { fprintf(stderr, "coax: CT_commit_coverage_verdict pass mismatch\n"); abort(); }
+#endif
         }
       }
     }

@@ -25,7 +25,9 @@ tool_main :: ()->int #export_c #effects(all) {
     if !fs_append(runtime,")COAX_DATA\";\n"){return 1;}
   }
   cc:=[8]string.["cc","-std=c11","-O1","-g","-c",code,"-o",object];if bg_run(cc[..],out[..])<0{return 1;}
+  shim_p:[4096]u8;shim_o:=fs_join(dir,"host_shim.o",shim_p[..]);
+  cc_shim:=[8]string.["cc","-std=c11","-O2","-g","-c","coax/src/host_shim.c","-o",shim_o];if bg_run(cc_shim[..],out[..])<0{return 1;}
   image_path:[4096]u8;image:=fs_join(dir,"coax",image_path[..]);
-  cxx:=[13]string.["c++","-std=c++20","-O2","-g","-Wall","-Wextra","-Wno-missing-field-initializers","-I",dir,"-o",image,"coax/src/main.cpp",object];
+  cxx:=[14]string.["c++","-std=c++20","-O2","-g","-Wall","-Wextra","-Wno-missing-field-initializers","-I",dir,"-o",image,"coax/src/main.cpp",object,shim_o];
   if bg_run(cxx[..],out[..])<0{return 1;}print("Iteration compiler (not a published release): %\n",image);return 0;
 }
