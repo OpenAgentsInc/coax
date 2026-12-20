@@ -294,6 +294,11 @@ unit_concurrency() {
     "$COAX" mutate lib/sync/mutex.coax --library --jobs 4 &&
     COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/concurrency.py
 }
+unit_ctir_tv() {
+  "$COAX" test lib/compiler/ctir/tv_ptx.coax --library &&
+    "$COAX" test lib/compiler/ctir/tv_spirv.coax --library &&
+    COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/ctir_tv.py
+}
 unit_wire_checks() { "$COAX" test tests/proto/runtime.coax; }
 unit_generated_checks() { python3 tests/nostr/proto_wire_parity.py && "$COAX" test tests/nostr/proto_event_validation.coax && "$COAX" test tests/nostr/proto_fi_validation.coax; }
 unit_wire_core() { "$COAX" test lib/proto/wire.coax && "$COAX" mutate lib/proto/wire.coax; }
@@ -339,7 +344,7 @@ UNITS=(pass fail examples pulse python native strict_math native_checks lexer pa
   build_profiles semantic_profiles freestanding lease contracts bpf checker systemone results book sources reflection library_tools
   sequence bounded kept clock debugging nostr constant_time wrapping inline integer_ops nominal_ids handles effect_contracts script_profile transactions compat mul_wide cuda ref_of proto_cap proto proto_policy
   proto_message verify wire_checks generated_checks wire_core importer_checks fingerprint_checks
-  unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend trap_elide linear struct_invariants sandbox prove goals_shrink concurrency redteam)
+  unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend trap_elide linear struct_invariants sandbox prove goals_shrink concurrency ctir_tv redteam)
 
 usage() { echo "usage: tests/run.sh [--list | --only UNIT... | --part I/N]" >&2; exit 2; }
 selected=()

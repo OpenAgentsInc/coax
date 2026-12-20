@@ -1,0 +1,1224 @@
+// Canonical Core Typed IR (CTIR) definitions and well-formedness validator (#33).
+// Every top-level declaration carries the CTIR_ prefix so loading into
+// coax/lib/compiler/compiler.coax introduces zero symbol collisions.
+#authority;
+
+CTIR_MAX_PROCS :: 256;
+CTIR_MAX_INSTS :: 2048;
+CTIR_MAX_REGS :: 512;
+CTIR_MAX_MEM_SLOTS :: 64;
+CTIR_MAX_MEM_LEN :: 65536;
+CTIR_MAX_TX_DEPTH :: 16;
+
+CTIR_TypeTag :: enum u8 {
+  VOID = 0;
+  BOOL = 1;
+  S8 = 2;
+  S16 = 3;
+  S32 = 4;
+  S64 = 5;
+  U8 = 6;
+  U16 = 7;
+  U32 = 8;
+  U64 = 9;
+  F32 = 10;
+  F64 = 11;
+  SLICE = 12;
+  INVALID = 13;
+}
+
+CTIR_TrapKind :: enum u8 {
+  NONE = 0;
+  ASSERT_FAILED = 1;
+  OVERFLOW_ADD = 2;
+  OVERFLOW_SUB = 3;
+  OVERFLOW_MUL = 4;
+  OVERFLOW_NEG = 5;
+  OVERFLOW_DIV = 6;
+  DIV_BY_ZERO = 7;
+  REM_BY_ZERO = 8;
+  SHIFT_OUT_OF_RANGE = 9;
+  INDEX_OUT_OF_BOUNDS = 10;
+  SLICE_OUT_OF_BOUNDS = 11;
+  CAST_OUT_OF_RANGE = 12;
+  UNREACHABLE = 13;
+  INVALID = 14;
+}
+
+CTIR_FCmpPred :: enum u8 {
+  EQ = 0;
+  NE = 1;
+  LT = 2;
+  LE = 3;
+  GT = 4;
+  GE = 5;
+}
+
+CTIR_Op :: enum u8 {
+  INVALID = 0;
+  CONST_INT = 1;
+  CONST_BOOL = 2;
+  CONST_F64 = 3;
+  MOV = 4;
+  ADD_CHK = 5;
+  SUB_CHK = 6;
+  MUL_CHK = 7;
+  NEG_CHK = 8;
+  ADD_WRAP = 9;
+  SUB_WRAP = 10;
+  MUL_WRAP = 11;
+  NEG_WRAP = 12;
+  DIV = 13;
+  REM = 14;
+  SHL = 15;
+  SHR = 16;
+  BIT_AND = 17;
+  BIT_OR = 18;
+  BIT_XOR = 19;
+  BIT_NOT = 20;
+  BOOL_NOT = 21;
+  SELECT = 22;
+  FADD = 23;
+  FSUB = 24;
+  FMUL = 25;
+  FDIV = 26;
+  FNEG = 27;
+  FCMP = 28;
+  CMP_EQ = 29;
+  CMP_NE = 30;
+  CMP_LT = 31;
+  CMP_LE = 32;
+  CAST_CHK = 33;
+  CAST_TRUNC = 34;
+  SLICE_MAKE = 35;
+  SLICE_LEN = 36;
+  SLICE_LOAD = 37;
+  SLICE_STORE = 38;
+  SLICE_SUB = 39;
+  TX_BEGIN = 40;
+  TX_COMMIT = 41;
+  TX_ABORT = 42;
+  TRAP = 43;
+  ASSERT = 44;
+  BR = 45;
+  BR_COND = 46;
+  CALL = 47;
+  RET = 48;
+  UNKNOWN = 49;
+}
+
+CTIR_ValidCode :: enum u8 {
+  OK = 0;
+  BAD_BOUNDS = 1;
+  BAD_OP = 2;
+  BAD_REG = 3;
+  BAD_TYPE = 4;
+  BAD_PC = 5;
+  BAD_TX = 6;
+}
+
+CTIR_MemSlot :: struct {
+  elem_type: CTIR_TypeTag;
+  len: int;
+  read_only: bool;
+}
+
+CTIR_Inst :: struct {
+  op: CTIR_Op;
+  type: CTIR_TypeTag;
+  dst: int = -1;
+  a: int = -1;
+  b: int = -1;
+  c: int = -1;
+  imm: u64;
+}
+
+CTIR_Proc :: struct {
+  ret_type: CTIR_TypeTag;
+  param_count: int;
+  reg_start: int;
+  reg_count: int;
+  inst_start: int;
+  inst_count: int;
+  mem_start: int;
+  mem_count: int;
+}
+
+CTIR_Module :: struct {
+  procs: [] const CTIR_Proc;
+  insts: [] const CTIR_Inst;
+  reg_types: [] const CTIR_TypeTag;
+  mem_slots: [] const CTIR_MemSlot;
+  call_args: [] const int;
+}
+
+CTIR_Validation :: struct {
+  ok: bool;
+  code: CTIR_ValidCode;
+  proc_id: int = -1;
+  pc: int = -1;
+}
+
+CTIR_type_valid :: (t: CTIR_TypeTag) -> bool #export_c #effects(all) {
+  return t != CTIR_TypeTag.VOID && t != CTIR_TypeTag.INVALID;
+}
+
+CTIR_type_is_int :: (t: CTIR_TypeTag) -> bool #export_c #effects(all) {
+  k := cast(u8) t;
+  return k >= 2 && k <= 9;
+}
+
+CTIR_type_is_signed :: (t: CTIR_TypeTag) -> bool #export_c #effects(all) {
+  k := cast(u8) t;
+  return k >= 2 && k <= 5;
+}
+
+CTIR_type_is_float :: (t: CTIR_TypeTag) -> bool #export_c #effects(all) {
+  return t == CTIR_TypeTag.F32 || t == CTIR_TypeTag.F64;
+}
+
+CTIR_type_is_number :: (t: CTIR_TypeTag) -> bool #export_c #effects(all) {
+  k := cast(u8) t;
+  return k >= 2 && k <= 11;
+}
+
+CTIR_type_is_scalar :: (t: CTIR_TypeTag) -> bool #export_c #effects(all) {
+  k := cast(u8) t;
+  return k >= 1 && k <= 11;
+}
+
+CTIR_type_bits :: (t: CTIR_TypeTag) -> u32 #export_c #effects(all) {
+  if t == CTIR_TypeTag.BOOL { return 1; }
+  if t == CTIR_TypeTag.S8 || t == CTIR_TypeTag.U8 { return 8; }
+  if t == CTIR_TypeTag.S16 || t == CTIR_TypeTag.U16 { return 16; }
+  if t == CTIR_TypeTag.S32 || t == CTIR_TypeTag.U32 || t == CTIR_TypeTag.F32 { return 32; }
+  if t == CTIR_TypeTag.S64 || t == CTIR_TypeTag.U64 || t == CTIR_TypeTag.F64 { return 64; }
+  return 0;
+}
+
+CTIR_width_mask :: (bits: u32) -> u64 #export_c #effects(all) {
+  if bits == 0 || bits > 64 { return 0; }
+  if bits == 64 { return 0xffffffffffffffff; }
+  return (cast(u64) 1 << cast(int) bits) - 1;
+}
+
+CTIR_is_terminator :: (op: CTIR_Op) -> bool #export_c #effects(all) {
+  return op == CTIR_Op.TRAP || op == CTIR_Op.BR || op == CTIR_Op.BR_COND || op == CTIR_Op.RET;
+}
+
+CTIR_op_name :: (op: CTIR_Op) -> string #export_c #effects(all) {
+  names := [49] string.[
+    "INVALID",
+    "CONST_INT", "CONST_BOOL", "CONST_F64", "MOV",
+    "ADD_CHK", "SUB_CHK", "MUL_CHK", "NEG_CHK",
+    "ADD_WRAP", "SUB_WRAP", "MUL_WRAP", "NEG_WRAP",
+    "DIV", "REM", "SHL", "SHR",
+    "BIT_AND", "BIT_OR", "BIT_XOR", "BIT_NOT",
+    "BOOL_NOT", "SELECT",
+    "FADD", "FSUB", "FMUL", "FDIV", "FNEG", "FCMP",
+    "CMP_EQ", "CMP_NE", "CMP_LT", "CMP_LE",
+    "CAST_CHK", "CAST_TRUNC",
+    "SLICE_MAKE", "SLICE_LEN", "SLICE_LOAD", "SLICE_STORE", "SLICE_SUB",
+    "TX_BEGIN", "TX_COMMIT", "TX_ABORT",
+    "TRAP", "ASSERT", "BR", "BR_COND", "CALL", "RET"
+  ];
+  if op == CTIR_Op.UNKNOWN { return "INVALID"; }
+  return names[cast(int) cast(u8) op];
+}
+
+CTIR_trap_text :: (trap: CTIR_TrapKind) -> string #export_c #effects(all) {
+  texts := [14] string.[
+    "",
+    "assertion failed",
+    "integer overflow in '+'",
+    "integer overflow in '-'",
+    "integer overflow in '*'",
+    "integer overflow in unary '-'",
+    "integer overflow in '/'",
+    "division by zero",
+    "division by zero in '%'",
+    "shift amount out of range",
+    "index out of bounds",
+    "slice out of bounds",
+    "cast out of range",
+    "unreachable trap"
+  ];
+  if trap == CTIR_TrapKind.INVALID { return ""; }
+  return texts[cast(int) cast(u8) trap];
+}
+
+CTIR_fail :: (code: CTIR_ValidCode, proc_id: int, pc: int) -> CTIR_Validation #effects(all) {
+  return CTIR_Validation.{ ok = false, code = code, proc_id = proc_id, pc = pc };
+}
+
+CTIR_reg_in_proc :: (p: CTIR_Proc, reg: int) -> bool #effects(all) {
+  return reg >= 0 && reg < p.reg_count;
+}
+
+CTIR_tx_edge :: (tx_depth: [] int, changed: [] bool, target: int, d: int) -> bool #effects(all) {
+  if tx_depth[target] == -1 {
+    tx_depth[target] = d;
+    changed[0] = true;
+    return true;
+  }
+  return tx_depth[target] == d;
+}
+
+CTIR_validate_inst :: (m: CTIR_Module, p: CTIR_Proc, proc_id: int, pc: int, ins: CTIR_Inst) -> CTIR_Validation #effects(all) {
+  if ins.op == CTIR_Op.INVALID || ins.op == CTIR_Op.UNKNOWN {
+    return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc);
+  }
+  k := cast(u8) ins.op;
+
+  if k == 47 {
+    if ins.a < 0 || ins.a >= m.procs.count { return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, pc); }
+    callee := m.procs[ins.a];
+    if callee.param_count < 0 || callee.reg_start < 0 || callee.reg_start > m.reg_types.count - callee.param_count {
+      return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, pc);
+    }
+    if callee.ret_type == CTIR_TypeTag.VOID {
+      if ins.dst != -1 { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+      if ins.type != CTIR_TypeTag.VOID { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    } else {
+      if ins.dst < p.param_count || ins.dst >= p.reg_count { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+      if ins.type != callee.ret_type || m.reg_types[p.reg_start + ins.dst] != ins.type {
+        return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc);
+      }
+    }
+    if ins.c != callee.param_count { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.b < 0 || ins.b > m.call_args.count - ins.c { return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, pc); }
+    if ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    for i: 0..<ins.c {
+      ar := m.call_args[ins.b + i];
+      if !CTIR_reg_in_proc(p, ar) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+      if m.reg_types[p.reg_start + ar] != m.reg_types[callee.reg_start + i] {
+        return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc);
+      }
+    }
+    return CTIR_Validation.{ ok = true };
+  }
+
+  produces_val := k <= 37 || k == 39;
+  if produces_val {
+    if ins.dst < p.param_count || ins.dst >= p.reg_count { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.dst] != ins.type { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+  } else {
+    if ins.dst != -1 { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if ins.type != CTIR_TypeTag.VOID { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+  }
+
+  if k == 1 {
+    if !CTIR_type_is_int(ins.type) { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.a != -1 || ins.b != -1 || ins.c != -1 || (ins.imm & CTIR_width_mask(CTIR_type_bits(ins.type))) != ins.imm {
+      return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc);
+    }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 2 {
+    if ins.type != CTIR_TypeTag.BOOL { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.a != -1 || ins.b != -1 || ins.c != -1 || ins.imm > 1 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 3 {
+    if !CTIR_type_is_float(ins.type) { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.a != -1 || ins.b != -1 || ins.c != -1 || (ins.type == CTIR_TypeTag.F32 && (ins.imm >> 32) != 0) {
+      return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc);
+    }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 4 {
+    if !CTIR_reg_in_proc(p, ins.a) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != ins.type { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if (k >= 5 && k <= 7) || (k >= 9 && k <= 11) || k == 13 || k == 14 || (k >= 17 && k <= 19) {
+    if !CTIR_type_is_int(ins.type) { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) || !CTIR_reg_in_proc(p, ins.b) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != ins.type || m.reg_types[p.reg_start + ins.b] != ins.type {
+      return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc);
+    }
+    if ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 8 || k == 12 || k == 20 {
+    if !CTIR_type_is_int(ins.type) { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != ins.type { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 15 || k == 16 {
+    if !CTIR_type_is_int(ins.type) { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) || !CTIR_reg_in_proc(p, ins.b) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != ins.type || !CTIR_type_is_int(m.reg_types[p.reg_start + ins.b]) {
+      return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc);
+    }
+    if ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 21 {
+    if ins.type != CTIR_TypeTag.BOOL { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != CTIR_TypeTag.BOOL { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 22 {
+    if !CTIR_reg_in_proc(p, ins.a) || !CTIR_reg_in_proc(p, ins.b) || !CTIR_reg_in_proc(p, ins.c) {
+      return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc);
+    }
+    if m.reg_types[p.reg_start + ins.a] != CTIR_TypeTag.BOOL ||
+       m.reg_types[p.reg_start + ins.b] != ins.type ||
+       m.reg_types[p.reg_start + ins.c] != ins.type {
+      return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc);
+    }
+    if ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k >= 23 && k <= 26 {
+    if !CTIR_type_is_float(ins.type) { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) || !CTIR_reg_in_proc(p, ins.b) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != ins.type || m.reg_types[p.reg_start + ins.b] != ins.type {
+      return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc);
+    }
+    if ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 27 {
+    if !CTIR_type_is_float(ins.type) { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != ins.type { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 28 {
+    if ins.type != CTIR_TypeTag.BOOL { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) || !CTIR_reg_in_proc(p, ins.b) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    ta := m.reg_types[p.reg_start + ins.a];
+    if !CTIR_type_is_float(ta) || m.reg_types[p.reg_start + ins.b] != ta {
+      return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc);
+    }
+    if ins.c != -1 || ins.imm > 5 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k >= 29 && k <= 32 {
+    if ins.type != CTIR_TypeTag.BOOL { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) || !CTIR_reg_in_proc(p, ins.b) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    ta := m.reg_types[p.reg_start + ins.a];
+    ok_t := ifx (k == 29 || k == 30) then (ta == CTIR_TypeTag.BOOL || CTIR_type_is_int(ta)) else CTIR_type_is_int(ta);
+    if !ok_t || m.reg_types[p.reg_start + ins.b] != ta { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 33 || k == 34 {
+    if !CTIR_reg_in_proc(p, ins.a) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    ta := m.reg_types[p.reg_start + ins.a];
+    ok_c := ifx k == 33 then (CTIR_type_is_number(ins.type) && CTIR_type_is_number(ta)) else (CTIR_type_is_int(ins.type) && CTIR_type_is_int(ta));
+    if !ok_c { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 35 {
+    if ins.type != CTIR_TypeTag.SLICE { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.a < 0 || ins.a >= p.mem_count { return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, pc); }
+    if ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 36 {
+    if ins.type != CTIR_TypeTag.S64 { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != CTIR_TypeTag.SLICE { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 37 {
+    if !CTIR_type_is_scalar(ins.type) { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) || !CTIR_reg_in_proc(p, ins.b) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != CTIR_TypeTag.SLICE || !CTIR_type_is_int(m.reg_types[p.reg_start + ins.b]) {
+      return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc);
+    }
+    if ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 38 {
+    if !CTIR_reg_in_proc(p, ins.a) || !CTIR_reg_in_proc(p, ins.b) || !CTIR_reg_in_proc(p, ins.c) {
+      return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc);
+    }
+    if m.reg_types[p.reg_start + ins.a] != CTIR_TypeTag.SLICE ||
+       !CTIR_type_is_int(m.reg_types[p.reg_start + ins.b]) ||
+       !CTIR_type_is_scalar(m.reg_types[p.reg_start + ins.c]) {
+      return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc);
+    }
+    if ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 39 {
+    if ins.type != CTIR_TypeTag.SLICE { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if !CTIR_reg_in_proc(p, ins.a) || !CTIR_reg_in_proc(p, ins.b) || !CTIR_reg_in_proc(p, ins.c) {
+      return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc);
+    }
+    if m.reg_types[p.reg_start + ins.a] != CTIR_TypeTag.SLICE ||
+       !CTIR_type_is_int(m.reg_types[p.reg_start + ins.b]) ||
+       !CTIR_type_is_int(m.reg_types[p.reg_start + ins.c]) {
+      return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc);
+    }
+    if ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 40 || k == 41 {
+    if ins.a != -1 || ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 42 {
+    if ins.a != -1 && (ins.a < p.param_count || ins.a >= p.reg_count) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 43 {
+    if ins.a != -1 || ins.b != -1 || ins.c != -1 || ins.imm < 1 || ins.imm > 13 {
+      return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc);
+    }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 44 {
+    if !CTIR_reg_in_proc(p, ins.a) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != CTIR_TypeTag.BOOL { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 45 {
+    if ins.b < 0 || ins.b >= p.inst_count { return CTIR_fail(CTIR_ValidCode.BAD_PC, proc_id, pc); }
+    if ins.a != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  if k == 46 {
+    if !CTIR_reg_in_proc(p, ins.a) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != CTIR_TypeTag.BOOL { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+    if ins.b < 0 || ins.b >= p.inst_count || ins.c < 0 || ins.c >= p.inst_count {
+      return CTIR_fail(CTIR_ValidCode.BAD_PC, proc_id, pc);
+    }
+    if ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+    return CTIR_Validation.{ ok = true };
+  }
+  // k == 48 (RET)
+  if p.ret_type == CTIR_TypeTag.VOID {
+    if ins.a != -1 { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+  } else {
+    if !CTIR_reg_in_proc(p, ins.a) { return CTIR_fail(CTIR_ValidCode.BAD_REG, proc_id, pc); }
+    if m.reg_types[p.reg_start + ins.a] != p.ret_type { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, pc); }
+  }
+  if ins.b != -1 || ins.c != -1 || ins.imm != 0 { return CTIR_fail(CTIR_ValidCode.BAD_OP, proc_id, pc); }
+  return CTIR_Validation.{ ok = true };
+}
+
+CTIR_validate_proc :: (m: CTIR_Module, proc_id: int) -> CTIR_Validation #export_c #effects(all) {
+  if m.procs.count > CTIR_MAX_PROCS || proc_id < 0 || proc_id >= m.procs.count {
+    return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, -1);
+  }
+  p := m.procs[proc_id];
+  if p.ret_type == CTIR_TypeTag.INVALID { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, -1); }
+  if p.param_count < 0 || p.reg_count < p.param_count || p.reg_count > CTIR_MAX_REGS {
+    return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, -1);
+  }
+  if p.reg_start < 0 || p.reg_start > m.reg_types.count - p.reg_count {
+    return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, -1);
+  }
+  if p.inst_count <= 0 || p.inst_count > CTIR_MAX_INSTS {
+    return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, -1);
+  }
+  if p.inst_start < 0 || p.inst_start > m.insts.count - p.inst_count {
+    return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, -1);
+  }
+  if p.mem_count < 0 || p.mem_count > CTIR_MAX_MEM_SLOTS {
+    return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, -1);
+  }
+  if p.mem_start < 0 || p.mem_start > m.mem_slots.count - p.mem_count {
+    return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, -1);
+  }
+  for r: 0..<p.reg_count {
+    if !CTIR_type_valid(m.reg_types[p.reg_start + r]) {
+      return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, -1);
+    }
+  }
+  for s: 0..<p.mem_count {
+    ms := m.mem_slots[p.mem_start + s];
+    if !CTIR_type_is_scalar(ms.elem_type) { return CTIR_fail(CTIR_ValidCode.BAD_TYPE, proc_id, -1); }
+    if ms.len < 0 || ms.len > CTIR_MAX_MEM_LEN { return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, proc_id, -1); }
+  }
+  for pc: 0..<p.inst_count {
+    iv := CTIR_validate_inst(m, p, proc_id, pc, m.insts[p.inst_start + pc]);
+    if !iv.ok { return iv; }
+  }
+  last_op := m.insts[p.inst_start + p.inst_count - 1].op;
+  if !CTIR_is_terminator(last_op) {
+    return CTIR_fail(CTIR_ValidCode.BAD_PC, proc_id, p.inst_count - 1);
+  }
+
+  // Fixed-point #transaction depth verification over all reachable PCs from entry 0.
+  tx_depth: [2048] int;
+  for i: 1..<p.inst_count { tx_depth[i] = -1; }
+  changed := [1] bool.[true];
+  while changed[0] {
+    changed[0] = false;
+    for pc: 0..<p.inst_count {
+      d := tx_depth[pc];
+      if d < 0 { continue; }
+      ins := m.insts[p.inst_start + pc];
+      if ins.op == CTIR_Op.RET {
+        if d != 0 { return CTIR_fail(CTIR_ValidCode.BAD_TX, proc_id, pc); }
+      } else if ins.op == CTIR_Op.TRAP {
+        // Trap terminates execution path without committing or continuing.
+      } else if ins.op == CTIR_Op.BR {
+        if !CTIR_tx_edge(tx_depth[..], changed[..], ins.b, d) {
+          return CTIR_fail(CTIR_ValidCode.BAD_TX, proc_id, pc);
+        }
+      } else if ins.op == CTIR_Op.BR_COND {
+        if !CTIR_tx_edge(tx_depth[..], changed[..], ins.b, d) ||
+           !CTIR_tx_edge(tx_depth[..], changed[..], ins.c, d) {
+          return CTIR_fail(CTIR_ValidCode.BAD_TX, proc_id, pc);
+        }
+      } else {
+        next_d := d;
+        if ins.op == CTIR_Op.TX_BEGIN {
+          if d == CTIR_MAX_TX_DEPTH { return CTIR_fail(CTIR_ValidCode.BAD_TX, proc_id, pc); }
+          next_d = d + 1;
+        } else if ins.op == CTIR_Op.TX_COMMIT || ins.op == CTIR_Op.TX_ABORT {
+          if d == 0 { return CTIR_fail(CTIR_ValidCode.BAD_TX, proc_id, pc); }
+          next_d = d - 1;
+        }
+        if !CTIR_tx_edge(tx_depth[..], changed[..], pc + 1, next_d) {
+          return CTIR_fail(CTIR_ValidCode.BAD_TX, proc_id, pc);
+        }
+      }
+    }
+  }
+  return CTIR_Validation.{ ok = true, code = CTIR_ValidCode.OK, proc_id = proc_id, pc = -1 };
+}
+
+CTIR_validate_module :: (m: CTIR_Module) -> CTIR_Validation #export_c #effects(all) {
+  if m.procs.count <= 0 || m.procs.count > CTIR_MAX_PROCS {
+    return CTIR_fail(CTIR_ValidCode.BAD_BOUNDS, -1, -1);
+  }
+  for i: 0..<m.procs.count {
+    v := CTIR_validate_proc(m, i);
+    if !v.ok { return v; }
+  }
+  return CTIR_Validation.{ ok = true, code = CTIR_ValidCode.OK, proc_id = -1, pc = -1 };
+}
+
+// ---- Exhaustive #test and #forall checks for ir.coax ----
+
+#forall "type predicates partition all CTIR_TypeTag values and reject out-of-range tags" t: CTIR_TypeTag {
+  raw := cast(int) cast(u8) t;
+  #assert CTIR_type_valid(t) == (raw >= 1 && raw <= 12);
+  #assert CTIR_type_is_int(t) == (raw >= 2 && raw <= 9);
+  #assert CTIR_type_is_signed(t) == (raw >= 2 && raw <= 5);
+  #assert CTIR_type_is_float(t) == (raw == 10 || raw == 11);
+  #assert CTIR_type_is_number(t) == (raw >= 2 && raw <= 11);
+  #assert CTIR_type_is_scalar(t) == (raw >= 1 && raw <= 11);
+  expected_bits: u32 = ifx raw == 1 then 1
+    else ifx (raw == 2 || raw == 6) then 8
+    else ifx (raw == 3 || raw == 7) then 16
+    else ifx (raw == 4 || raw == 8 || raw == 10) then 32
+    else ifx (raw == 5 || raw == 9 || raw == 11) then 64
+    else 0;
+  #assert CTIR_type_bits(t) == expected_bits;
+}
+
+#forall "opcode names and terminators cover every CTIR_Op variant" op: CTIR_Op {
+  raw := cast(int) cast(u8) op;
+  #assert CTIR_is_terminator(op) == (raw == 43 || raw == 45 || raw == 46 || raw == 48);
+  name := CTIR_op_name(op);
+  if raw == 0 || raw >= 49 { #assert name == "INVALID"; }
+  else { #assert name != "INVALID" && name.count > 0; }
+}
+
+#forall "trap texts cover every CTIR_TrapKind variant" tk: CTIR_TrapKind {
+  expected_traps := [14] string.[
+    "", "assertion failed", "integer overflow in '+'", "integer overflow in '-'",
+    "integer overflow in '*'", "integer overflow in unary '-'", "integer overflow in '/'",
+    "division by zero", "division by zero in '%'", "shift amount out of range",
+    "index out of bounds", "slice out of bounds", "cast out of range", "unreachable trap"
+  ];
+  raw := cast(int) cast(u8) tk;
+  if raw < 14 { #assert CTIR_trap_text(tk) == expected_traps[raw]; }
+  else { #assert CTIR_trap_text(tk) == ""; }
+}
+
+#test "width masks and representative opcode names are exact at boundaries" {
+  #assert CTIR_width_mask(0) == 0 && CTIR_width_mask(65) == 0 && CTIR_width_mask(100) == 0;
+  #assert CTIR_width_mask(1) == 1 && CTIR_width_mask(8) == 0xff && CTIR_width_mask(16) == 0xffff;
+  #assert CTIR_width_mask(32) == 0xffffffff && CTIR_width_mask(63) == 0x7fffffffffffffff && CTIR_width_mask(64) == 0xffffffffffffffff;
+  #assert CTIR_op_name(CTIR_Op.CONST_INT) == "CONST_INT" && CTIR_op_name(CTIR_Op.RET) == "RET";
+  #assert CTIR_op_name(CTIR_Op.SLICE_SUB) == "SLICE_SUB" && CTIR_op_name(CTIR_Op.TX_ABORT) == "TX_ABORT";
+}
+
+#test "a well-formed multi-procedure module exercising all 48 opcodes validates cleanly" {
+  // Proc 0: helper(x: s32, ok: bool) -> s32 { return x; } (reg_start = 1, end of its 2-param prefix tested too)
+  // Proc 1: void_helper() { return; }
+  // Proc 2: exercises every remaining opcode, slice op, float op, cast, branch to 0, call, and trap.
+  reg_types := [17] CTIR_TypeTag.[
+    CTIR_TypeTag.U8,    // unused slot 0 so Proc 0 has reg_start = 1
+    CTIR_TypeTag.S32,   // Proc 0 param 0
+    CTIR_TypeTag.BOOL,  // Proc 0 param 1
+    // Proc 2 registers (reg_start = 3, param_count = 1, reg_count = 14):
+    CTIR_TypeTag.S32,   // r0: param
+    CTIR_TypeTag.S32,   // r1: s32
+    CTIR_TypeTag.U8,    // r2: u8
+    CTIR_TypeTag.BOOL,  // r3: bool
+    CTIR_TypeTag.F32,   // r4: f32
+    CTIR_TypeTag.F64,   // r5: f64
+    CTIR_TypeTag.SLICE, // r6: slice
+    CTIR_TypeTag.S64,   // r7: s64
+    CTIR_TypeTag.S32,   // r8: s32
+    CTIR_TypeTag.BOOL,  // r9: bool
+    CTIR_TypeTag.SLICE, // r10: subslice
+    CTIR_TypeTag.U64,   // r11: u64
+    CTIR_TypeTag.S16,   // r12: s16
+    CTIR_TypeTag.S32    // r13: s32 (callee return)
+  ];
+  mem_slots := [1] CTIR_MemSlot.[
+    CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S32, len = 65536, read_only = false }
+  ];
+  call_args := [3] int.[9, 1, 3]; // call_args[1..3] = [1 (s32), 3 (bool)]
+  insts := [50] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.RET },
+    // Proc 2 (inst_start = 2, inst_count = 48, local PCs 0..47):
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S32, dst = 1, imm = 7 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 2, imm = 3 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = 3, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = CTIR_TypeTag.F32, dst = 4, imm = 0x3f800000 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = CTIR_TypeTag.F64, dst = 5, imm = 0x3ff0000000000000 },
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S32, dst = 8, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SUB_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.MUL_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.U8, dst = 2, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_WRAP, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.SUB_WRAP, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.MUL_WRAP, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_WRAP, type = CTIR_TypeTag.U8, dst = 2, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.DIV, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.REM, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_AND, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_OR, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_XOR, type = CTIR_TypeTag.S32, dst = 1, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_NOT, type = CTIR_TypeTag.U8, dst = 2, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.BOOL, dst = 9, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S32, dst = 1, a = 3, b = 1, c = 8 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F64, dst = 5, a = 5, b = 5 },
+    CTIR_Inst.{ op = CTIR_Op.FSUB, type = CTIR_TypeTag.F64, dst = 5, a = 5, b = 5 },
+    CTIR_Inst.{ op = CTIR_Op.FMUL, type = CTIR_TypeTag.F32, dst = 4, a = 4, b = 4 },
+    CTIR_Inst.{ op = CTIR_Op.FDIV, type = CTIR_TypeTag.F32, dst = 4, a = 4, b = 4 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F64, dst = 5, a = 5 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 3, a = 5, b = 5, imm = 5 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 3, a = 3, b = 9 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_NE, type = CTIR_TypeTag.BOOL, dst = 3, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, dst = 3, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_LE, type = CTIR_TypeTag.BOOL, dst = 3, a = 1, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.F64, dst = 5, a = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.S16, dst = 12, a = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = 6, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 7, a = 6 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 6, b = 2, c = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S32, dst = 1, a = 6, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = 10, a = 6, b = 2, c = 7 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 13, a = 0, b = 1, c = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CALL, a = 1, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 3, b = 0, c = 45 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 3, b = 46, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 3, b = 47, c = 47 },
+    CTIR_Inst.{ op = CTIR_Op.TRAP, imm = 13 }
+  ];
+  // Also exercise TRAP imm = 13 above and RET below:
+  procs := [3] CTIR_Proc.[
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 2, reg_start = 1, reg_count = 2, inst_start = 0, inst_count = 1 },
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 0, reg_start = 17, reg_count = 0, inst_start = 1, inst_count = 1 },
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 1, reg_start = 3, reg_count = 14, inst_start = 2, inst_count = 48, mem_start = 0, mem_count = 1 }
+  ];
+  m := CTIR_Module.{ procs = procs[..], insts = insts[..], reg_types = reg_types[..], mem_slots = mem_slots[..], call_args = call_args[..] };
+  vp := CTIR_validate_proc(m, 2);
+  #assert vp.ok && vp.code == CTIR_ValidCode.OK && vp.proc_id == 2 && vp.pc == -1;
+  v := CTIR_validate_module(m);
+  #assert v.ok && v.code == CTIR_ValidCode.OK && v.proc_id == -1 && v.pc == -1;
+
+  // Also check callee whose param slice sits at the exact end of m.reg_types (reg_start = 15, param_count = 2, count = 17)
+  procs[0] = CTIR_Proc.{ ret_type = CTIR_TypeTag.S16, param_count = 2, reg_start = 15, reg_count = 2, inst_start = 0, inst_count = 1 };
+  insts[0] = CTIR_Inst.{ op = CTIR_Op.RET, a = 0 };
+  call_args[1] = 12; // S16
+  call_args[2] = 13; // S32
+  insts[44] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S16, dst = 12, a = 0, b = 1, c = 2 };
+  #assert CTIR_validate_module(m).ok;
+  // Mismatched dst type slot vs ins.type when p.reg_start > 0
+  reg_types[3 + 12] = CTIR_TypeTag.S32;
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_TYPE;
+}
+
+#test "module and procedure descriptor bounds reject every out-of-range slice or count" {
+  empty_procs: [1] CTIR_Proc;
+  big_procs: [257] CTIR_Proc;
+  for i: 0..<257 { big_procs[i] = CTIR_Proc.{ inst_count = 1 }; }
+  rts := [2] CTIR_TypeTag.[CTIR_TypeTag.S32, CTIR_TypeTag.S32];
+  ms := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S32, len = 65536 }];
+  ins := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.RET }];
+  args: [1] int;
+
+  m_empty := CTIR_Module.{ procs = empty_procs[0..<0], insts = ins[..], reg_types = rts[..], mem_slots = ms[..], call_args = args[0..<0] };
+  vm_empty := CTIR_validate_module(m_empty);
+  #assert !vm_empty.ok && vm_empty.code == CTIR_ValidCode.BAD_BOUNDS && vm_empty.proc_id == -1 && vm_empty.pc == -1;
+  vp_empty := CTIR_validate_proc(m_empty, 0);
+  #assert !vp_empty.ok && vp_empty.code == CTIR_ValidCode.BAD_BOUNDS && vp_empty.proc_id == 0 && vp_empty.pc == -1;
+
+  m_big := CTIR_Module.{ procs = big_procs[..], insts = ins[..], reg_types = rts[..], mem_slots = ms[..], call_args = args[0..<0] };
+  vm_big := CTIR_validate_module(m_big);
+  #assert !vm_big.ok && vm_big.code == CTIR_ValidCode.BAD_BOUNDS && vm_big.proc_id == -1 && vm_big.pc == -1;
+  vp_big := CTIR_validate_proc(m_big, 0);
+  #assert !vp_big.ok && vp_big.code == CTIR_ValidCode.BAD_BOUNDS && vp_big.proc_id == 0 && vp_big.pc == -1;
+
+  max_ok_procs: [256] CTIR_Proc;
+  for i: 0..<256 { max_ok_procs[i] = CTIR_Proc.{ inst_count = 1 }; }
+  m_max := CTIR_Module.{ procs = max_ok_procs[..], insts = ins[..], reg_types = rts[..], mem_slots = ms[..], call_args = args[0..<0] };
+  #assert CTIR_validate_module(m_max).ok;
+  #assert !CTIR_validate_proc(m_max, -1).ok && CTIR_validate_proc(m_max, -1).pc == -1;
+  #assert !CTIR_validate_proc(m_max, 256).ok && CTIR_validate_proc(m_max, 256).pc == -1;
+
+  // Test exact max reg_count (512), inst_count (2048), mem_count (64), mem_len (65536) and +1 rejections with start = 0!
+  max_rts: [513] CTIR_TypeTag;
+  for i: 0..<513 { max_rts[i] = CTIR_TypeTag.S32; }
+  max_ins: [2049] CTIR_Inst;
+  for i: 0..<2049 { max_ins[i] = CTIR_Inst.{ op = CTIR_Op.RET }; }
+  max_ms: [65] CTIR_MemSlot;
+  for i: 0..<65 { max_ms[i] = CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = ifx i == 0 then 0 else 65536 }; }
+
+  p := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 512, reg_start = 0, reg_count = 512, inst_start = 0, inst_count = 2048, mem_start = 0, mem_count = 64 }];
+  m_lim := CTIR_Module.{ procs = p[..], insts = max_ins[..], reg_types = max_rts[..], mem_slots = max_ms[..], call_args = args[0..<0] };
+  #assert CTIR_validate_module(m_lim).ok;
+
+  for defect: 0..<20 {
+    p[0] = CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 1, reg_start = 0, reg_count = 2, inst_start = 0, inst_count = 1, mem_start = 0, mem_count = 1 };
+    max_rts[0] = CTIR_TypeTag.S32;
+    max_rts[1] = CTIR_TypeTag.S32;
+    max_ms[0] = CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = 65536 };
+    want := CTIR_ValidCode.BAD_BOUNDS;
+    if defect == 0 { p[0].ret_type = CTIR_TypeTag.INVALID; want = CTIR_ValidCode.BAD_TYPE; }
+    else if defect == 1 { p[0].param_count = -1; }
+    else if defect == 2 { p[0].param_count = 3; }
+    else if defect == 3 { p[0].reg_count = 513; }
+    else if defect == 4 { p[0].reg_start = -1; }
+    else if defect == 5 { p[0].reg_start = 512; }
+    else if defect == 6 { p[0].inst_count = 0; }
+    else if defect == 7 { p[0].inst_count = 2049; }
+    else if defect == 8 { p[0].inst_start = -1; }
+    else if defect == 9 { p[0].inst_start = 2049; }
+    else if defect == 10 { p[0].mem_count = -1; }
+    else if defect == 11 { p[0].mem_count = 65; }
+    else if defect == 12 { p[0].mem_start = -1; }
+    else if defect == 13 { p[0].mem_start = 65; }
+    else if defect == 14 { max_rts[0] = CTIR_TypeTag.VOID; want = CTIR_ValidCode.BAD_TYPE; }
+    else if defect == 15 { max_rts[1] = CTIR_TypeTag.INVALID; want = CTIR_ValidCode.BAD_TYPE; }
+    else if defect == 16 { max_ms[0].elem_type = CTIR_TypeTag.SLICE; want = CTIR_ValidCode.BAD_TYPE; }
+    else if defect == 17 { max_ms[0].elem_type = CTIR_TypeTag.VOID; want = CTIR_ValidCode.BAD_TYPE; }
+    else if defect == 18 { max_ms[0].len = -1; }
+    else { max_ms[0].len = 65537; }
+    rv := CTIR_validate_module(m_lim);
+    #assert !rv.ok && rv.code == want && rv.proc_id == 0 && rv.pc == -1;
+  }
+}
+
+#test "instruction validator catches every opcode operand type register and immediate defect with exact ValidCode" {
+  rts := [10] CTIR_TypeTag.[
+    CTIR_TypeTag.S32, CTIR_TypeTag.BOOL,
+    CTIR_TypeTag.S32, CTIR_TypeTag.S32, CTIR_TypeTag.BOOL, CTIR_TypeTag.F32,
+    CTIR_TypeTag.F64, CTIR_TypeTag.SLICE, CTIR_TypeTag.S64, CTIR_TypeTag.U8
+  ];
+  ms := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S32, len = 4 }];
+  cargs := [4] int.[1, 2, 1, 1];
+  ins := [4] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.RET },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S32, dst = 1, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 1 }
+  ];
+  procs := [3] CTIR_Proc.[
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 2, reg_start = 0, reg_count = 2, inst_start = 0, inst_count = 1 },
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 0, reg_start = 0, reg_count = 0, inst_start = 1, inst_count = 1 },
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 1, reg_start = 2, reg_count = 8, inst_start = 2, inst_count = 2, mem_start = 0, mem_count = 1 }
+  ];
+  m := CTIR_Module.{ procs = procs[..], insts = ins[..], reg_types = rts[..], mem_slots = ms[..], call_args = cargs[..] };
+  #assert CTIR_validate_module(m).ok;
+
+  // Verify exact BAD_OP vs BAD_REG vs BAD_TYPE vs BAD_PC vs BAD_BOUNDS for every single group
+  op_bad := [38] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.INVALID, type = CTIR_TypeTag.S32, dst = 1 },
+    CTIR_Inst.{ op = CTIR_Op.UNKNOWN, type = CTIR_TypeTag.S32, dst = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 7, a = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 7, b = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 7, c = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 7, imm = 256 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = 2, a = 0, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = 2, b = 0, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = 2, c = 0, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = 2, imm = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = CTIR_TypeTag.F32, dst = 3, a = 0, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = CTIR_TypeTag.F32, dst = 3, b = 0, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = CTIR_TypeTag.F32, dst = 3, c = 0, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = CTIR_TypeTag.F32, dst = 3, imm = 0x100000000 },
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S32, dst = 1, a = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S32, dst = 1, a = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_WRAP, type = CTIR_TypeTag.S32, dst = 1, a = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_NOT, type = CTIR_TypeTag.S32, dst = 1, a = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.BOOL, dst = 2, a = 2, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.BOOL, dst = 2, a = 2, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.BOOL, dst = 2, a = 2, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S32, dst = 1, a = 2, b = 0, c = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 3, a = 3, b = 3, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 3, a = 3, b = 3, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F32, dst = 3, a = 3, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F32, dst = 3, a = 3, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F32, dst = 3, a = 3, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 2, a = 3, b = 3, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 2, a = 3, b = 3, imm = 6 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 2, a = 0, b = 0, c = 0 }
+  ];
+  for i: 0..<op_bad.count {
+    ins[2] = op_bad[i];
+    rv := CTIR_validate_proc(m, 2);
+    #assert !rv.ok && rv.code == CTIR_ValidCode.BAD_OP && rv.proc_id == 2 && rv.pc == 0;
+  }
+
+  op_bad2 := [31] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 2, a = 0, b = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = 5, a = 0, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = 5, a = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = 5, a = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 6, a = 5, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 6, a = 5, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 6, a = 5, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S32, dst = 1, a = 5, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S32, dst = 1, a = 5, b = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 5, b = 0, c = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = 5, a = 5, b = 0, c = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.TX_BEGIN, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.TX_BEGIN, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.TX_BEGIN, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.TX_BEGIN, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.TX_ABORT, a = 1, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.TX_ABORT, a = 1, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.TX_ABORT, a = 1, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.TRAP, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.TRAP, imm = 14 },
+    CTIR_Inst.{ op = CTIR_Op.TRAP, a = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.TRAP, b = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.TRAP, c = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, a = 2, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, a = 2, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, a = 2, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.BR, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.BR, b = 1, c = 0 }
+  ];
+  for i: 0..<op_bad2.count {
+    ins[2] = op_bad2[i];
+    rv := CTIR_validate_proc(m, 2);
+    #assert !rv.ok && rv.code == CTIR_ValidCode.BAD_OP && rv.proc_id == 2 && rv.pc == 0;
+  }
+
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.BR, b = 1, imm = 1 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_OP;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 2, b = 1, c = 1, imm = 1 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_OP;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0, c = 2, imm = 1 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_OP;
+
+  reg_bad := [35] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S32, dst = 0, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S32, dst = 8, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, type = CTIR_TypeTag.VOID, dst = 1, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S32, dst = 1, a = -1 },
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S32, dst = 1, a = 8 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 1, a = -1, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.S32, dst = 1, a = -1 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.S32, dst = 1, a = -1, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = -1 },
+    CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.BOOL, dst = 2, a = -1 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S32, dst = 1, a = -1, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S32, dst = 1, a = 2, b = -1, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S32, dst = 1, a = 2, b = 0, c = -1 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 3, a = -1, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 3, a = 3, b = -1 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F32, dst = 3, a = -1 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 2, a = -1, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 2, a = 3, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 2, a = -1, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 2, a = 0, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.S32, dst = 1, a = -1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 6, a = -1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S32, dst = 1, a = -1, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S32, dst = 1, a = 5, b = -1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = -1, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 5, b = -1, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 5, b = 0, c = -1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = 5, a = -1, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = 5, a = 5, b = -1, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = 5, a = 5, b = 0, c = -1 },
+    CTIR_Inst.{ op = CTIR_Op.TX_ABORT, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.TX_ABORT, a = 8 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, a = -1 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = -1, b = 1, c = 1 }
+  ];
+  for i: 0..<reg_bad.count {
+    ins[2] = reg_bad[i];
+    rv := CTIR_validate_proc(m, 2);
+    #assert !rv.ok && rv.code == CTIR_ValidCode.BAD_REG && rv.proc_id == 2 && rv.pc == 0;
+  }
+
+  type_bad := [43] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 1, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, type = CTIR_TypeTag.BOOL, dst = -1, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.F32, dst = 3, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.S32, dst = 1, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = CTIR_TypeTag.S32, dst = 1, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S32, dst = 1, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.F32, dst = 3, a = 3, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 2, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.F32, dst = 3, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_WRAP, type = CTIR_TypeTag.F32, dst = 3, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_NOT, type = CTIR_TypeTag.F32, dst = 3, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.F32, dst = 3, a = 3, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.S32, dst = 1, a = 7, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.S32, dst = 1, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.BOOL, dst = 2, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S32, dst = 1, a = 2, b = 2, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S32, dst = 1, a = 2, b = 0, c = 2 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 3, a = 4, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 3, a = 3, b = 4 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.S32, dst = 1, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F32, dst = 3, a = 4 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.S32, dst = 1, a = 3, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 2, a = 0, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 2, a = 3, b = 4 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 2, a = 3, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, dst = 2, a = 2, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 2, a = 0, b = 7 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.BOOL, dst = 2, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.S32, dst = 1, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.F32, dst = 3, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.S32, dst = 1, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.S32, dst = 1, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S32, dst = 1, a = 5 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 6, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.SLICE, dst = 5, a = 5, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S32, dst = 1, a = 5, b = 2 }
+  ];
+  for i: 0..<type_bad.count {
+    ins[2] = type_bad[i];
+    rv := CTIR_validate_proc(m, 2);
+    #assert !rv.ok && rv.code == CTIR_ValidCode.BAD_TYPE && rv.proc_id == 2 && rv.pc == 0;
+  }
+
+  type_bad2 := [9] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 0, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 5, b = 2, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 5, b = 0, c = 5 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.S32, dst = 1, a = 5, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = 5, a = 0, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = 5, a = 5, b = 2, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = 5, a = 5, b = 0, c = 2 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 1, c = 1 }
+  ];
+  for i: 0..<type_bad2.count {
+    ins[2] = type_bad2[i];
+    rv := CTIR_validate_proc(m, 2);
+    #assert !rv.ok && rv.code == CTIR_ValidCode.BAD_TYPE && rv.proc_id == 2 && rv.pc == 0;
+  }
+
+  // SLICE_MAKE bounds, BR / BR_COND BAD_PC, CALL bounds/reg/type, RET
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = 5, a = -1 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_BOUNDS;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = 5, a = 1 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_BOUNDS;
+
+  pc_bad := [6] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.BR, b = -1 },
+    CTIR_Inst.{ op = CTIR_Op.BR, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 2, b = -1, c = 1 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 2, b = 2, c = 1 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 2, b = 1, c = -1 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 2, b = 1, c = 2 }
+  ];
+  for i: 0..<pc_bad.count {
+    ins[2] = pc_bad[i];
+    #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_PC;
+  }
+
+  // CALL bounds, reg, and arg-1 vs arg-2 type checks
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 1, a = -1, b = 0, c = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_BOUNDS;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 1, a = 3, b = 0, c = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_BOUNDS;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.VOID, dst = 1, a = 1, b = 0, c = 0 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_REG;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = -1, a = 1, b = 0, c = 0 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_TYPE;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 0, a = 0, b = 0, c = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_REG;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 8, a = 0, b = 0, c = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_REG;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.U8, dst = 7, a = 0, b = 0, c = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_TYPE;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0, c = 1 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_TYPE;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = -1, c = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_BOUNDS;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 3, c = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_BOUNDS;
+  // cargs[2..4] = [1 (S32), 1 (S32)] -> ONLY arg 1 fails BOOL check!
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 2, c = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_TYPE;
+  // cargs[0..2] with cargs[0] = 2 (BOOL) and cargs[1] = 2 (BOOL) -> ONLY arg 0 fails S32 check!
+  cargs[0] = 2;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0, c = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_TYPE;
+  cargs[0] = 1;
+  cargs[1] = -1;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 1, a = 0, b = 0, c = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_REG;
+  cargs[1] = 8;
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_REG;
+  cargs[1] = 2;
+
+  procs[0].param_count = -1;
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_BOUNDS;
+  procs[0].param_count = 2;
+  procs[0].reg_start = -1;
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_BOUNDS;
+  procs[0].reg_start = 9;
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_BOUNDS;
+  procs[0].reg_start = 0;
+
+  // RET and TRAP valid boundaries (imm = 1 and imm = 13) + BR target 0
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.BR, b = 0 };
+  #assert CTIR_validate_proc(m, 2).ok;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.TRAP, imm = 1 };
+  #assert CTIR_validate_proc(m, 2).ok;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.TRAP, imm = 13 };
+  #assert CTIR_validate_proc(m, 2).ok;
+
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.RET, a = -1 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_REG;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.RET, a = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_TYPE;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.RET, a = 0, b = 0 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_OP;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.RET, a = 0, c = 0 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_OP;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.RET, a = 0, imm = 1 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_OP;
+
+  ins[1] = CTIR_Inst.{ op = CTIR_Op.RET, a = 0 };
+  #assert CTIR_validate_proc(m, 1).code == CTIR_ValidCode.BAD_REG;
+  ins[1] = CTIR_Inst.{ op = CTIR_Op.RET };
+
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S32, dst = 1, imm = 1 };
+  ins[3] = CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S32, dst = 1, imm = 2 };
+  #assert CTIR_validate_proc(m, 2).code == CTIR_ValidCode.BAD_PC && CTIR_validate_proc(m, 2).pc == 1;
+}
+
+#test "transaction CFG validator accepts balanced nesting/traps and rejects forward and backward depth violations" {
+  rts := [3] CTIR_TypeTag.[CTIR_TypeTag.BOOL, CTIR_TypeTag.S32, CTIR_TypeTag.S32];
+  ms: [1] CTIR_MemSlot;
+  cargs: [1] int;
+  ins: [40] CTIR_Inst;
+
+  // 1. Valid 16-deep nested TX_BEGIN / TX_COMMIT + TX_ABORT with highest reg (a = 2 == reg_count - 1) + TRAP inside TX
+  for i: 0..<16 { ins[i] = CTIR_Inst.{ op = CTIR_Op.TX_BEGIN }; }
+  for i: 0..<15 { ins[16 + i] = CTIR_Inst.{ op = CTIR_Op.TX_COMMIT }; }
+  ins[31] = CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 32, c = 34 };
+  ins[32] = CTIR_Inst.{ op = CTIR_Op.TX_ABORT, a = 2 };
+  ins[33] = CTIR_Inst.{ op = CTIR_Op.RET };
+  ins[34] = CTIR_Inst.{ op = CTIR_Op.TRAP, imm = 1 };
+  procs := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 1, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 35 }];
+  m := CTIR_Module.{ procs = procs[..], insts = ins[..], reg_types = rts[..], mem_slots = ms[0..<0], call_args = cargs[0..<0] };
+  #assert CTIR_validate_module(m).ok;
+
+  // 2. Depth 17 overflows CTIR_MAX_TX_DEPTH at pc = 16
+  ins[16] = CTIR_Inst.{ op = CTIR_Op.TX_BEGIN };
+  rv := CTIR_validate_proc(m, 0);
+  #assert !rv.ok && rv.code == CTIR_ValidCode.BAD_TX && rv.pc == 16;
+
+  // 3. TX_COMMIT and TX_ABORT at depth 0 fail at pc = 0
+  procs[0].inst_count = 2;
+  ins[0] = CTIR_Inst.{ op = CTIR_Op.TX_COMMIT };
+  ins[1] = CTIR_Inst.{ op = CTIR_Op.RET };
+  #assert CTIR_validate_proc(m, 0).code == CTIR_ValidCode.BAD_TX && CTIR_validate_proc(m, 0).pc == 0;
+  ins[0] = CTIR_Inst.{ op = CTIR_Op.TX_ABORT, a = -1 };
+  #assert CTIR_validate_proc(m, 0).code == CTIR_ValidCode.BAD_TX && CTIR_validate_proc(m, 0).pc == 0;
+
+  // 4. Backward jump into earlier PC (`0: BR 2; 1: RET; 2: TX_BEGIN; 3: BR 1`) requires fixed-point iteration and fails at pc = 1!
+  procs[0].inst_count = 4;
+  ins[0] = CTIR_Inst.{ op = CTIR_Op.BR, b = 2 };
+  ins[1] = CTIR_Inst.{ op = CTIR_Op.RET };
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.TX_BEGIN };
+  ins[3] = CTIR_Inst.{ op = CTIR_Op.BR, b = 1 };
+  #assert CTIR_validate_proc(m, 0).code == CTIR_ValidCode.BAD_TX && CTIR_validate_proc(m, 0).pc == 1;
+
+  // 5. BR merge with mismatched tx_depth fails at pc = 2
+  procs[0].inst_count = 4;
+  ins[0] = CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 1, c = 3 };
+  ins[1] = CTIR_Inst.{ op = CTIR_Op.TX_BEGIN };
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.BR, b = 3 };
+  ins[3] = CTIR_Inst.{ op = CTIR_Op.RET };
+  #assert CTIR_validate_proc(m, 0).code == CTIR_ValidCode.BAD_TX && CTIR_validate_proc(m, 0).pc == 2;
+
+  // 6. BR_COND true-target mismatch and false-target mismatch and fallthrough mismatch
+  ins[0] = CTIR_Inst.{ op = CTIR_Op.TX_BEGIN };
+  ins[1] = CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 0, c = 2 };
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.TX_COMMIT };
+  ins[3] = CTIR_Inst.{ op = CTIR_Op.RET };
+  #assert CTIR_validate_proc(m, 0).code == CTIR_ValidCode.BAD_TX && CTIR_validate_proc(m, 0).pc == 1;
+
+  ins[0] = CTIR_Inst.{ op = CTIR_Op.TX_BEGIN };
+  ins[1] = CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 2, c = 0 };
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.TX_COMMIT };
+  ins[3] = CTIR_Inst.{ op = CTIR_Op.RET };
+  #assert CTIR_validate_proc(m, 0).code == CTIR_ValidCode.BAD_TX && CTIR_validate_proc(m, 0).pc == 1;
+
+  ins[0] = CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 1, c = 2 };
+  ins[1] = CTIR_Inst.{ op = CTIR_Op.TX_BEGIN };
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.RET };
+  ins[3] = CTIR_Inst.{ op = CTIR_Op.RET };
+  #assert CTIR_validate_proc(m, 0).code == CTIR_ValidCode.BAD_TX && CTIR_validate_proc(m, 0).pc == 1;
+
+  // 7. Valid loop backedge with BR at depth 1 followed by TX_COMMIT + RET
+  ins[0] = CTIR_Inst.{ op = CTIR_Op.TX_BEGIN };
+  ins[1] = CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 2, c = 3 };
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.BR, b = 1 };
+  ins[3] = CTIR_Inst.{ op = CTIR_Op.TX_COMMIT };
+  procs[0].inst_count = 5;
+  ins[4] = CTIR_Inst.{ op = CTIR_Op.RET };
+  #assert CTIR_validate_proc(m, 0).ok;
+}

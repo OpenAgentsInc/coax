@@ -1,0 +1,1684 @@
+// Deterministic small-step operational semantics and bounded evaluator for CTIR (#33).
+// Every top-level declaration carries the CTIR_ prefix.
+#load "ir.coax";
+#authority;
+
+CTIR_Status :: enum u8 {
+  RUNNING = 0;
+  OK = 1;
+  TRAPPED = 2;
+  STEP_BUDGET = 3;
+  INVALID = 4;
+}
+
+CTIR_Val :: struct {
+  tag: CTIR_TypeTag;
+  bits: u64;
+  mem_id: int = -1;
+  offset: int;
+  len: int;
+  elem_tag: CTIR_TypeTag;
+  read_only: bool;
+}
+
+CTIR_Outcome :: struct {
+  status: CTIR_Status;
+  trap: CTIR_TrapKind;
+  trap_proc: int = -1;
+  trap_pc: int = -1;
+  steps: u64;
+  ret_val: CTIR_Val;
+}
+
+CTIR_Frame :: struct {
+  proc_id: int;
+  pc: int;
+  reg_base: int;
+  mem_base: int;
+  word_base: int;
+  caller_dst: int = -1;
+}
+
+CTIR_MemObj :: struct {
+  elem_type: CTIR_TypeTag;
+  word_start: int;
+  len: int;
+  read_only: bool;
+}
+
+CTIR_TxFrame :: struct {
+  word_start: int;
+  word_count: int;
+  reg_start: int;
+  reg_count: int;
+}
+
+CTIR_VMState :: struct {
+  status: CTIR_Status;
+  trap: CTIR_TrapKind;
+  trap_proc: int = -1;
+  trap_pc: int = -1;
+  steps: u64;
+  step_budget: u64;
+  frame_count: int;
+  reg_used: int;
+  obj_count: int;
+  word_used: int;
+  tx_count: int;
+  tx_word_used: int;
+  tx_reg_used: int;
+  ret_val: CTIR_Val;
+}
+
+CTIR_Machine :: struct {
+  frames: [] CTIR_Frame;
+  regs: [] CTIR_Val;
+  objs: [] CTIR_MemObj;
+  words: [] u64;
+  tx_frames: [] CTIR_TxFrame;
+  tx_words: [] u64;
+  tx_regs: [] CTIR_Val;
+  state: [] CTIR_VMState;
+}
+
+CTIR_ExactInt :: struct {
+  neg: bool;
+  overflow: bool;
+  lo: u64;
+}
+
+CTIR_IeeeUnpacked :: struct {
+  mant: u64;
+  power: int;
+  neg: bool;
+  special: int; // 0 = finite, 1 = infinity, 2 = NaN
+}
+
+CTIR_CastRes :: struct {
+  ok: bool;
+  bits: u64;
+}
+
+CTIR_val_int :: (t: CTIR_TypeTag, raw: u64) -> CTIR_Val #export_c #effects(all) {
+  return CTIR_Val.{ tag = t, bits = raw & CTIR_width_mask(CTIR_type_bits(t)) };
+}
+
+CTIR_val_bool :: (b: bool) -> CTIR_Val #export_c #effects(all) {
+  return CTIR_Val.{ tag = CTIR_TypeTag.BOOL, bits = ifx b then cast(u64) 1 else cast(u64) 0 };
+}
+
+CTIR_val_float :: (t: CTIR_TypeTag, bits: u64) -> CTIR_Val #export_c #effects(all) {
+  return CTIR_Val.{ tag = t, bits = bits & CTIR_width_mask(CTIR_type_bits(t)) };
+}
+
+CTIR_val_slice :: (mem_id: int, offset: int, slice_len: int, elem_tag: CTIR_TypeTag, read_only: bool) -> CTIR_Val #export_c #effects(all) {
+  return CTIR_Val.{ tag = CTIR_TypeTag.SLICE, mem_id = mem_id, offset = offset, len = slice_len, elem_tag = elem_tag, read_only = read_only };
+}
+
+CTIR_unpack_int :: (t: CTIR_TypeTag, bits: u64) -> CTIR_ExactInt #effects(all) {
+  w := CTIR_type_bits(t);
+  m := CTIR_width_mask(w);
+  v := bits & m;
+  if CTIR_type_is_signed(t) && ((v >> cast(int) (w - 1)) & 1) != 0 {
+    return CTIR_ExactInt.{ neg = true, lo = add_wrap(v ^ m, 1) };
+  }
+  return CTIR_ExactInt.{ neg = false, lo = v };
+}
+
+CTIR_fits_int :: (x: CTIR_ExactInt, t: CTIR_TypeTag) -> bool #effects(all) {
+  if x.overflow { return false; }
+  w := CTIR_type_bits(t);
+  if CTIR_type_is_signed(t) {
+    lim := cast(u64) 1 << cast(int) (w - 1);
+    return ifx x.neg then x.lo <= lim else x.lo < lim;
+  }
+  return !x.neg && x.lo <= CTIR_width_mask(w);
+}
+
+CTIR_pack_wrap :: (x: CTIR_ExactInt, t: CTIR_TypeTag) -> u64 #effects(all) {
+  m := CTIR_width_mask(CTIR_type_bits(t));
+  raw := ifx x.neg then sub_wrap(0, x.lo) else x.lo;
+  return raw & m;
+}
+
+CTIR_exact_add :: (a: CTIR_ExactInt, b: CTIR_ExactInt) -> CTIR_ExactInt #effects(all) {
+  if a.neg == b.neg {
+    lo := add_wrap(a.lo, b.lo);
+    return CTIR_ExactInt.{ neg = a.neg, overflow = lo < a.lo, lo = lo };
+  }
+  if a.lo >= b.lo {
+    d := a.lo - b.lo;
+    return CTIR_ExactInt.{ neg = a.neg && d != 0, lo = d };
+  }
+  return CTIR_ExactInt.{ neg = b.neg, lo = b.lo - a.lo };
+}
+
+CTIR_exact_neg :: (a: CTIR_ExactInt) -> CTIR_ExactInt #effects(all) {
+  return CTIR_ExactInt.{ neg = !a.neg && a.lo != 0, overflow = a.overflow, lo = a.lo };
+}
+
+CTIR_exact_sub :: (a: CTIR_ExactInt, b: CTIR_ExactInt) -> CTIR_ExactInt #effects(all) {
+  return CTIR_exact_add(a, CTIR_exact_neg(b));
+}
+
+CTIR_exact_mul :: (a: CTIR_ExactInt, b: CTIR_ExactInt) -> CTIR_ExactInt #effects(all) {
+  p := mul_wide(a.lo, b.lo);
+  return CTIR_ExactInt.{ neg = (a.neg != b.neg) && p.lo != 0, overflow = p.hi != 0, lo = p.lo };
+}
+
+CTIR_int_lt :: (a: CTIR_ExactInt, b: CTIR_ExactInt) -> bool #effects(all) {
+  if a.neg != b.neg { return a.neg; }
+  return ifx a.neg then (a.lo > b.lo) else (a.lo < b.lo);
+}
+
+CTIR_u64_bits :: (v: u64) -> int #effects(all) {
+  n := 0;
+  x := v;
+  while x != 0 {
+    n += 1;
+    x = x >> 1;
+  }
+  return n;
+}
+
+CTIR_ieee_zero :: (neg: bool, is_f32: bool) -> u64 #effects(all) {
+  if !neg { return 0; }
+  return ifx is_f32 then (cast(u64) 1 << 31) else (cast(u64) 1 << 63);
+}
+
+CTIR_ieee_unpack :: (bits: u64, is_f32: bool) -> CTIR_IeeeUnpacked #effects(all) {
+  frac := ifx is_f32 then 23 else 52;
+  exp_w := ifx is_f32 then 8 else 11;
+  bias := ifx is_f32 then 127 else 1023;
+  exp_max := (1 << exp_w) - 1;
+  neg := ((bits >> (frac + exp_w)) & 1) != 0;
+  exp_field := cast(int) ((bits >> frac) & cast(u64) exp_max);
+  mant := bits & ((cast(u64) 1 << frac) - 1);
+  if exp_field == exp_max {
+    return CTIR_IeeeUnpacked.{ mant = mant, neg = neg, special = ifx mant != 0 then 2 else 1 };
+  }
+  if exp_field == 0 {
+    return CTIR_IeeeUnpacked.{ mant = mant, power = 1 - bias - frac, neg = neg };
+  }
+  return CTIR_IeeeUnpacked.{ mant = mant | (cast(u64) 1 << frac), power = exp_field - bias - frac, neg = neg };
+}
+
+CTIR_ieee_special :: (neg: bool, nan: bool, is_f32: bool) -> u64 #effects(all) {
+  frac := ifx is_f32 then 23 else 52;
+  exp_w := ifx is_f32 then 8 else 11;
+  exp_max := cast(u64) ((1 << exp_w) - 1);
+  r := exp_max << frac;
+  if nan { r = r | (cast(u64) 1 << (frac - 1)); }
+  return r | CTIR_ieee_zero(neg, is_f32);
+}
+
+CTIR_ieee_quiet_nan :: (bits: u64, is_f32: bool) -> u64 #effects(all) {
+  return bits | (cast(u64) 1 << (ifx is_f32 then 22 else 51));
+}
+
+CTIR_ieee_pack :: (val: u64, in_power: int, neg: bool, is_f32: bool, in_sticky: bool) -> u64 #effects(all) {
+  frac := ifx is_f32 then 23 else 52;
+  exp_w := ifx is_f32 then 8 else 11;
+  bias := ifx is_f32 then 127 else 1023;
+  sign := CTIR_ieee_zero(neg, is_f32);
+  if val == 0 { return sign; }
+
+  bits := CTIR_u64_bits(val);
+  shift := bits - (frac + 1);
+  min_power := 1 - bias - frac;
+  delta := min_power - in_power - shift;
+  shift += delta & ((delta >> 63) ^ -1);
+  power := in_power + shift;
+  rounded: u64 = 0;
+  if shift <= 0 {
+    rounded = val << (-shift);
+  } else if shift <= 64 {
+    rounded = ifx shift == 64 then cast(u64) 0 else (val >> shift);
+    round_bit := ((val >> (shift - 1)) & 1) != 0;
+    low_mask := CTIR_width_mask(cast(u32) (shift - 1));
+    rem_sticky := in_sticky || (val & low_mask) != 0;
+    if round_bit && (rem_sticky || (rounded & 1) != 0) {
+      rounded += 1;
+    }
+  }
+  if rounded == (cast(u64) 1 << (frac + 1)) {
+    power += 1;
+  }
+  if rounded < (cast(u64) 1 << frac) {
+    return sign | rounded;
+  }
+  exp_field := power + frac + bias;
+  exp_max := (1 << exp_w) - 1;
+  if exp_field >= exp_max {
+    return CTIR_ieee_special(neg, false, is_f32);
+  }
+  return sign | (cast(u64) exp_field << frac) | (rounded & CTIR_width_mask(cast(u32) frac));
+}
+
+CTIR_ieee_round :: (val: u64, power: int, neg: bool, is_f32: bool) -> u64 #effects(all) {
+  return CTIR_ieee_pack(val, power, neg, is_f32, false);
+}
+
+CTIR_jam_shift :: (mant: u64, diff: int) -> u64 #effects(all) {
+  r: u64;
+  shifted := mant << 3;
+  if diff == 0 {
+    r = shifted;
+  } else if diff < 64 {
+    low_mask := CTIR_width_mask(cast(u32) diff);
+    r = (shifted >> diff) | (ifx (shifted & low_mask) != 0 then cast(u64) 1 else cast(u64) 0);
+  }
+  return r;
+}
+
+CTIR_ieee_arith :: (op: CTIR_Op, left: u64, right: u64, is_f32: bool) -> u64 #effects(all) {
+  a := CTIR_ieee_unpack(left, is_f32);
+  b := CTIR_ieee_unpack(right, is_f32);
+  if a.special == 2 { return CTIR_ieee_quiet_nan(left, is_f32); }
+  if b.special == 2 { return CTIR_ieee_quiet_nan(right, is_f32); }
+
+  if op == CTIR_Op.FADD || op == CTIR_Op.FSUB {
+    if op == CTIR_Op.FSUB { b.neg = !b.neg; }
+    if a.special == 1 || b.special == 1 {
+      if a.special == 1 && b.special == 1 && a.neg != b.neg {
+        return CTIR_ieee_special(false, true, is_f32);
+      }
+      inf_neg := ifx a.special == 1 then a.neg else b.neg;
+      return CTIR_ieee_special(inf_neg, false, is_f32);
+    }
+    d := b.power - a.power;
+    p_max := a.power + (d & ((d >> 63) ^ -1));
+    xa := CTIR_ExactInt.{ neg = a.neg, lo = CTIR_jam_shift(a.mant, p_max - a.power) };
+    xb := CTIR_ExactInt.{ neg = b.neg, lo = CTIR_jam_shift(b.mant, p_max - b.power) };
+    sum := CTIR_exact_add(xa, xb);
+    return CTIR_ieee_round(sum.lo, p_max - 3, sum.neg, is_f32);
+  }
+
+  neg := a.neg != b.neg;
+  if op == CTIR_Op.FMUL {
+    if (a.special == 1 && b.mant == 0 && b.special == 0) || (b.special == 1 && a.mant == 0 && a.special == 0) {
+      return CTIR_ieee_special(false, true, is_f32);
+    }
+    if a.special == 1 || b.special == 1 { return CTIR_ieee_special(neg, false, is_f32); }
+    p := mul_wide(a.mant, b.mant);
+    val := p.lo;
+    power := a.power + b.power;
+    sticky: bool;
+    if p.hi != 0 {
+      k := CTIR_u64_bits(p.hi);
+      val = (p.hi << (64 - k)) | (p.lo >> k);
+      sticky = (p.lo & CTIR_width_mask(cast(u32) k)) != 0;
+      power += k;
+    }
+    return CTIR_ieee_pack(val, power, neg, is_f32, sticky);
+  }
+
+  // CTIR_Op.FDIV
+  if a.special == 1 && b.special == 1 { return CTIR_ieee_special(false, true, is_f32); }
+  if a.special == 1 { return CTIR_ieee_special(neg, false, is_f32); }
+  if b.special == 1 { return CTIR_ieee_zero(neg, is_f32); }
+  if b.mant == 0 {
+    if a.mant == 0 { return CTIR_ieee_special(false, true, is_f32); }
+    return CTIR_ieee_special(neg, false, is_f32);
+  }
+  if a.mant == 0 { return CTIR_ieee_zero(neg, is_f32); }
+
+  sa := 53 - CTIR_u64_bits(a.mant);
+  a.mant = a.mant << sa;
+  a.power -= sa;
+  sb := 53 - CTIR_u64_bits(b.mant);
+  b.mant = b.mant << sb;
+  b.power -= sb;
+  q: u64;
+  r := a.mant;
+  for _: 0..<5 {
+    num := r << 11;
+    q = (q << 11) | (num / b.mant);
+    r = num % b.mant;
+  }
+  return CTIR_ieee_pack(q, a.power - b.power - 55, neg, is_f32, r != 0);
+}
+
+CTIR_ieee_cmp :: (pred: u64, left: u64, right: u64, is_f32: bool) -> bool #effects(all) {
+  a := CTIR_ieee_unpack(left, is_f32);
+  b := CTIR_ieee_unpack(right, is_f32);
+  if a.special == 2 || b.special == 2 {
+    return pred == 1;
+  }
+  both_zero := a.special == 0 && a.mant == 0 && b.special == 0 && b.mant == 0;
+  eq := both_zero || left == right;
+  lt := ifx both_zero then false
+    else ifx a.neg != b.neg then a.neg
+    else ifx a.neg then (left > right)
+    else (left < right);
+  if pred == 0 { return eq; }
+  if pred == 1 { return !eq; }
+  if pred == 2 { return lt; }
+  if pred == 3 { return lt || eq; }
+  if pred == 4 { return !(lt || eq); }
+  return !lt;
+}
+
+CTIR_eval_cast_chk :: (src_tag: CTIR_TypeTag, src_bits: u64, dst_tag: CTIR_TypeTag) -> CTIR_CastRes #effects(all) {
+  if src_tag == dst_tag { return CTIR_CastRes.{ ok = true, bits = src_bits }; }
+  if CTIR_type_is_int(src_tag) {
+    u := CTIR_unpack_int(src_tag, src_bits);
+    if CTIR_type_is_int(dst_tag) {
+      if !CTIR_fits_int(u, dst_tag) { return CTIR_CastRes.{ ok = false }; }
+      return CTIR_CastRes.{ ok = true, bits = CTIR_pack_wrap(u, dst_tag) };
+    }
+    return CTIR_CastRes.{ ok = true, bits = CTIR_ieee_round(u.lo, 0, u.neg, dst_tag == CTIR_TypeTag.F32) };
+  }
+  src_f32 := src_tag == CTIR_TypeTag.F32;
+  f := CTIR_ieee_unpack(src_bits, src_f32);
+  if CTIR_type_is_float(dst_tag) {
+    if dst_tag == CTIR_TypeTag.F64 {
+      if f.special == 2 { return CTIR_CastRes.{ ok = true, bits = CTIR_ieee_special(f.neg, true, false) | ((f.mant & 0x3fffff) << 29) }; }
+      if f.special == 1 { return CTIR_CastRes.{ ok = true, bits = CTIR_ieee_special(f.neg, false, false) }; }
+      return CTIR_CastRes.{ ok = true, bits = CTIR_ieee_round(f.mant, f.power, f.neg, false) };
+    }
+    if f.special == 2 { return CTIR_CastRes.{ ok = true, bits = CTIR_ieee_special(f.neg, true, true) | ((f.mant >> 29) & 0x3fffff) }; }
+    if f.special == 1 { return CTIR_CastRes.{ ok = true, bits = CTIR_ieee_special(f.neg, false, true) }; }
+    packed := CTIR_ieee_round(f.mant, f.power, f.neg, true);
+    if CTIR_ieee_unpack(packed, true).special != 0 { return CTIR_CastRes.{ ok = false }; }
+    return CTIR_CastRes.{ ok = true, bits = packed };
+  }
+  // Float -> Int: truncates toward zero, traps on Inf/NaN or out-of-range
+  if f.special != 0 { return CTIR_CastRes.{ ok = false }; }
+  mag: u64 = 0;
+  if f.power >= -52 {
+    if f.power < 0 {
+      mag = (f.mant >> 1) >> (-1 - f.power);
+    } else {
+      if CTIR_u64_bits(f.mant) + f.power > 64 { return CTIR_CastRes.{ ok = false }; }
+      mag = f.mant << f.power;
+    }
+  }
+  exact := CTIR_ExactInt.{ neg = f.neg && mag != 0, lo = mag };
+  if !CTIR_fits_int(exact, dst_tag) { return CTIR_CastRes.{ ok = false }; }
+  return CTIR_CastRes.{ ok = true, bits = CTIR_pack_wrap(exact, dst_tag) };
+}
+
+CTIR_val_canonical :: (v: CTIR_Val, objs: [] const CTIR_MemObj) -> bool #effects(all) {
+  if !CTIR_type_valid(v.tag) { return false; }
+  if v.tag == CTIR_TypeTag.SLICE {
+    if v.bits != 0 || v.mem_id < 0 || v.mem_id >= objs.count { return false; }
+    obj := objs[v.mem_id];
+    if v.elem_tag != obj.elem_type || (obj.read_only && !v.read_only) { return false; }
+    return v.offset >= 0 && v.len >= 0 && v.offset <= obj.len - v.len;
+  }
+  if v.mem_id != -1 || v.offset != 0 || v.len != 0 || v.elem_tag != CTIR_TypeTag.VOID || v.read_only {
+    return false;
+  }
+  return (v.bits & CTIR_width_mask(CTIR_type_bits(v.tag))) == v.bits;
+}
+
+CTIR_alloc_frame :: (m: CTIR_Module, vm: CTIR_Machine, proc_id: int, caller_dst: int) -> bool #effects(all) {
+  p := m.procs[proc_id];
+  fc := vm.state[0].frame_count;
+  ru := vm.state[0].reg_used;
+  oc := vm.state[0].obj_count;
+  wu := vm.state[0].word_used;
+  if fc >= vm.frames.count || ru > vm.regs.count - p.reg_count || oc > vm.objs.count - p.mem_count {
+    return false;
+  }
+  need_words := 0;
+  for s: 0..<p.mem_count {
+    need_words += m.mem_slots[p.mem_start + s].len;
+  }
+  if wu > vm.words.count - need_words {
+    return false;
+  }
+  for r: p.param_count..<p.reg_count {
+    vm.regs[ru + r] = CTIR_Val.{ tag = m.reg_types[p.reg_start + r] };
+  }
+  cur_w := wu;
+  for s: 0..<p.mem_count {
+    ms := m.mem_slots[p.mem_start + s];
+    vm.objs[oc + s] = CTIR_MemObj.{ elem_type = ms.elem_type, word_start = cur_w, len = ms.len, read_only = ms.read_only };
+    for w: 0..<ms.len { vm.words[cur_w + w] = 0; }
+    cur_w += ms.len;
+  }
+  vm.frames[fc] = CTIR_Frame.{ proc_id = proc_id, pc = 0, reg_base = ru, mem_base = oc, word_base = wu, caller_dst = caller_dst };
+  vm.state[0].frame_count = fc + 1;
+  vm.state[0].reg_used = ru + p.reg_count;
+  vm.state[0].obj_count = oc + p.mem_count;
+  vm.state[0].word_used = cur_w;
+  return true;
+}
+
+CTIR_init_vm :: (
+  m: CTIR_Module,
+  vm: CTIR_Machine,
+  proc_id: int,
+  args: [] const CTIR_Val,
+  ext_slots: [] const CTIR_MemSlot,
+  ext_words: [] const u64,
+  step_budget: u64
+) -> bool #export_c #effects(all) {
+  if vm.state.count < 1 { return false; }
+  vm.state[0] = CTIR_VMState.{ status = CTIR_Status.INVALID, step_budget = step_budget };
+  if !CTIR_validate_module(m).ok || proc_id < 0 || proc_id >= m.procs.count {
+    return false;
+  }
+  if ext_slots.count > vm.objs.count { return false; }
+  ext_total := 0;
+  for i: 0..<ext_slots.count {
+    s := ext_slots[i];
+    if !CTIR_type_is_scalar(s.elem_type) || s.len < 0 || s.len > CTIR_MAX_MEM_LEN { return false; }
+    if ext_total > vm.words.count - s.len { return false; }
+    vm.objs[i] = CTIR_MemObj.{ elem_type = s.elem_type, word_start = ext_total, len = s.len, read_only = s.read_only };
+    ext_total += s.len;
+  }
+  if ext_words.count != ext_total { return false; }
+  for i: 0..<ext_slots.count {
+    obj := vm.objs[i];
+    elem_mask := CTIR_width_mask(CTIR_type_bits(obj.elem_type));
+    for w: 0..<obj.len {
+      word := ext_words[obj.word_start + w];
+      if (word & elem_mask) != word { return false; }
+      vm.words[obj.word_start + w] = word;
+    }
+  }
+  vm.state[0].obj_count = ext_slots.count;
+  vm.state[0].word_used = ext_total;
+
+  p := m.procs[proc_id];
+  if args.count != p.param_count { return false; }
+  for i: 0..<args.count {
+    if args[i].tag != m.reg_types[p.reg_start + i] || !CTIR_val_canonical(args[i], vm.objs[0..<ext_slots.count]) {
+      return false;
+    }
+  }
+  if !CTIR_alloc_frame(m, vm, proc_id, -1) {
+    return false;
+  }
+  for i: 0..<args.count {
+    vm.regs[i] = args[i];
+  }
+  vm.state[0].status = CTIR_Status.RUNNING;
+  return true;
+}
+
+CTIR_do_trap :: (vm: CTIR_Machine, trap: CTIR_TrapKind, proc_id: int, pc: int) -> CTIR_Status #effects(all) {
+  vm.state[0].status = CTIR_Status.TRAPPED;
+  vm.state[0].trap = trap;
+  vm.state[0].trap_proc = proc_id;
+  vm.state[0].trap_pc = pc;
+  return CTIR_Status.TRAPPED;
+}
+
+CTIR_do_invalid :: (vm: CTIR_Machine) -> CTIR_Status #effects(all) {
+  vm.state[0].status = CTIR_Status.INVALID;
+  return CTIR_Status.INVALID;
+}
+
+CTIR_index_ok :: (idx: CTIR_ExactInt, limit: int) -> bool #effects(all) {
+  return !idx.neg && idx.lo < cast(u64) limit;
+}
+
+CTIR_bound_ok :: (b: CTIR_ExactInt, limit: int) -> bool #effects(all) {
+  return !b.neg && b.lo <= cast(u64) limit;
+}
+
+CTIR_step :: (m: CTIR_Module, vm: CTIR_Machine) -> CTIR_Status #export_c #effects(all) {
+  if vm.state.count < 1 { return CTIR_Status.INVALID; }
+  if vm.state[0].status != CTIR_Status.RUNNING { return vm.state[0].status; }
+  if vm.state[0].steps >= vm.state[0].step_budget {
+    vm.state[0].status = CTIR_Status.STEP_BUDGET;
+    return CTIR_Status.STEP_BUDGET;
+  }
+  vm.state[0].steps += 1;
+
+  top := vm.state[0].frame_count - 1;
+  fr := vm.frames[top];
+  p := m.procs[fr.proc_id];
+  ins := m.insts[p.inst_start + fr.pc];
+  rb := fr.reg_base;
+  op := ins.op;
+
+  if op == CTIR_Op.CONST_INT || op == CTIR_Op.CONST_BOOL || op == CTIR_Op.CONST_F64 {
+    vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = ins.imm };
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+  if op == CTIR_Op.MOV {
+    vm.regs[rb + ins.dst] = vm.regs[rb + ins.a];
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  k := cast(u8) op;
+  if k >= 5 && k <= 14 {
+    va := vm.regs[rb + ins.a];
+    ua := CTIR_unpack_int(ins.type, va.bits);
+    if op == CTIR_Op.NEG_CHK || op == CTIR_Op.NEG_WRAP {
+      nx := CTIR_exact_neg(ua);
+      if op == CTIR_Op.NEG_CHK && !CTIR_fits_int(nx, ins.type) {
+        return CTIR_do_trap(vm, CTIR_TrapKind.OVERFLOW_NEG, fr.proc_id, fr.pc);
+      }
+      vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = CTIR_pack_wrap(nx, ins.type) };
+      vm.frames[top].pc = fr.pc + 1;
+      return CTIR_Status.RUNNING;
+    }
+    vb := vm.regs[rb + ins.b];
+    ub := CTIR_unpack_int(ins.type, vb.bits);
+    if op == CTIR_Op.DIV || op == CTIR_Op.REM {
+      if ub.lo == 0 {
+        tk := ifx op == CTIR_Op.DIV then CTIR_TrapKind.DIV_BY_ZERO else CTIR_TrapKind.REM_BY_ZERO;
+        return CTIR_do_trap(vm, tk, fr.proc_id, fr.pc);
+      }
+      q_mag := ua.lo / ub.lo;
+      r_mag := ua.lo % ub.lo;
+      if op == CTIR_Op.DIV {
+        qx := CTIR_ExactInt.{ neg = (ua.neg != ub.neg) && q_mag != 0, lo = q_mag };
+        if !CTIR_fits_int(qx, ins.type) {
+          return CTIR_do_trap(vm, CTIR_TrapKind.OVERFLOW_DIV, fr.proc_id, fr.pc);
+        }
+        vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = CTIR_pack_wrap(qx, ins.type) };
+      } else {
+        rx := CTIR_ExactInt.{ neg = ua.neg && r_mag != 0, lo = r_mag };
+        vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = CTIR_pack_wrap(rx, ins.type) };
+      }
+      vm.frames[top].pc = fr.pc + 1;
+      return CTIR_Status.RUNNING;
+    }
+    res_x := ifx (op == CTIR_Op.ADD_CHK || op == CTIR_Op.ADD_WRAP) then CTIR_exact_add(ua, ub)
+      else ifx (op == CTIR_Op.SUB_CHK || op == CTIR_Op.SUB_WRAP) then CTIR_exact_sub(ua, ub)
+      else CTIR_exact_mul(ua, ub);
+    if k < 9 && !CTIR_fits_int(res_x, ins.type) {
+      tk := ifx op == CTIR_Op.ADD_CHK then CTIR_TrapKind.OVERFLOW_ADD
+        else ifx op == CTIR_Op.SUB_CHK then CTIR_TrapKind.OVERFLOW_SUB
+        else CTIR_TrapKind.OVERFLOW_MUL;
+      return CTIR_do_trap(vm, tk, fr.proc_id, fr.pc);
+    }
+    vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = CTIR_pack_wrap(res_x, ins.type) };
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.SHL || op == CTIR_Op.SHR {
+    va := vm.regs[rb + ins.a];
+    vb := vm.regs[rb + ins.b];
+    w := CTIR_type_bits(ins.type);
+    ub := CTIR_unpack_int(vb.tag, vb.bits);
+    if ub.neg || ub.lo >= cast(u64) w {
+      return CTIR_do_trap(vm, CTIR_TrapKind.SHIFT_OUT_OF_RANGE, fr.proc_id, fr.pc);
+    }
+    sh := cast(int) ub.lo;
+    mask := CTIR_width_mask(w);
+    out_bits := ifx op == CTIR_Op.SHL then ((va.bits << sh) & mask)
+      else ifx (CTIR_type_is_signed(ins.type) && ((va.bits >> cast(int) (w - 1)) & 1) != 0) then (cast,trunc(u64) (cast,trunc(int) (va.bits | (CTIR_width_mask(64) ^ mask)) >> sh) & mask)
+      else ((va.bits >> sh) & mask);
+    vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = out_bits };
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if k >= 17 && k <= 20 {
+    va := vm.regs[rb + ins.a];
+    if op == CTIR_Op.BIT_NOT {
+      vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = va.bits ^ CTIR_width_mask(CTIR_type_bits(ins.type)) };
+    } else {
+      vb := vm.regs[rb + ins.b];
+      bw := ifx op == CTIR_Op.BIT_AND then (va.bits & vb.bits)
+        else ifx op == CTIR_Op.BIT_OR then (va.bits | vb.bits)
+        else (va.bits ^ vb.bits);
+      vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = bw };
+    }
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.BOOL_NOT {
+    vm.regs[rb + ins.dst] = CTIR_val_bool(vm.regs[rb + ins.a].bits == 0);
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.SELECT {
+    cond := vm.regs[rb + ins.a].bits != 0;
+    vm.regs[rb + ins.dst] = ifx cond then vm.regs[rb + ins.b] else vm.regs[rb + ins.c];
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if k >= 23 && k <= 26 {
+    va := vm.regs[rb + ins.a];
+    vb := vm.regs[rb + ins.b];
+    fb := CTIR_ieee_arith(op, va.bits, vb.bits, ins.type == CTIR_TypeTag.F32);
+    vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = fb };
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.FNEG {
+    va := vm.regs[rb + ins.a];
+    sign_bit := CTIR_ieee_zero(true, ins.type == CTIR_TypeTag.F32);
+    vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = va.bits ^ sign_bit };
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.FCMP {
+    va := vm.regs[rb + ins.a];
+    vb := vm.regs[rb + ins.b];
+    res := CTIR_ieee_cmp(ins.imm, va.bits, vb.bits, va.tag == CTIR_TypeTag.F32);
+    vm.regs[rb + ins.dst] = CTIR_val_bool(res);
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if k >= 29 && k <= 32 {
+    va := vm.regs[rb + ins.a];
+    vb := vm.regs[rb + ins.b];
+    res := ifx op == CTIR_Op.CMP_EQ then (va.bits == vb.bits)
+      else ifx op == CTIR_Op.CMP_NE then (va.bits != vb.bits)
+      else ifx op == CTIR_Op.CMP_LT then CTIR_int_lt(CTIR_unpack_int(va.tag, va.bits), CTIR_unpack_int(vb.tag, vb.bits))
+      else !CTIR_int_lt(CTIR_unpack_int(vb.tag, vb.bits), CTIR_unpack_int(va.tag, va.bits));
+    vm.regs[rb + ins.dst] = CTIR_val_bool(res);
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.CAST_CHK {
+    va := vm.regs[rb + ins.a];
+    cr := CTIR_eval_cast_chk(va.tag, va.bits, ins.type);
+    if !cr.ok { return CTIR_do_trap(vm, CTIR_TrapKind.CAST_OUT_OF_RANGE, fr.proc_id, fr.pc); }
+    vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = cr.bits };
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.CAST_TRUNC {
+    va := vm.regs[rb + ins.a];
+    ua := CTIR_unpack_int(va.tag, va.bits);
+    vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = CTIR_pack_wrap(ua, ins.type) };
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.SLICE_MAKE {
+    mid := fr.mem_base + ins.a;
+    obj := vm.objs[mid];
+    vm.regs[rb + ins.dst] = CTIR_val_slice(mid, 0, obj.len, obj.elem_type, obj.read_only);
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.SLICE_LEN {
+    sv := vm.regs[rb + ins.a];
+    vm.regs[rb + ins.dst] = CTIR_Val.{ tag = CTIR_TypeTag.S64, bits = cast,trunc(u64) sv.len };
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.SLICE_LOAD {
+    sv := vm.regs[rb + ins.a];
+    if sv.elem_tag != ins.type { return CTIR_do_invalid(vm); }
+    idx := CTIR_unpack_int(vm.regs[rb + ins.b].tag, vm.regs[rb + ins.b].bits);
+    if !CTIR_index_ok(idx, sv.len) {
+      return CTIR_do_trap(vm, CTIR_TrapKind.INDEX_OUT_OF_BOUNDS, fr.proc_id, fr.pc);
+    }
+    obj := vm.objs[sv.mem_id];
+    word := vm.words[obj.word_start + sv.offset + cast(int) idx.lo];
+    vm.regs[rb + ins.dst] = CTIR_Val.{ tag = ins.type, bits = word };
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.SLICE_STORE {
+    sv := vm.regs[rb + ins.a];
+    vv := vm.regs[rb + ins.c];
+    if sv.read_only || sv.elem_tag != vv.tag { return CTIR_do_invalid(vm); }
+    idx := CTIR_unpack_int(vm.regs[rb + ins.b].tag, vm.regs[rb + ins.b].bits);
+    if !CTIR_index_ok(idx, sv.len) {
+      return CTIR_do_trap(vm, CTIR_TrapKind.INDEX_OUT_OF_BOUNDS, fr.proc_id, fr.pc);
+    }
+    obj := vm.objs[sv.mem_id];
+    vm.words[obj.word_start + sv.offset + cast(int) idx.lo] = vv.bits;
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.SLICE_SUB {
+    sv := vm.regs[rb + ins.a];
+    lo_x := CTIR_unpack_int(vm.regs[rb + ins.b].tag, vm.regs[rb + ins.b].bits);
+    hi_x := CTIR_unpack_int(vm.regs[rb + ins.c].tag, vm.regs[rb + ins.c].bits);
+    if !CTIR_bound_ok(lo_x, sv.len) || !CTIR_bound_ok(hi_x, sv.len) || hi_x.lo < lo_x.lo {
+      return CTIR_do_trap(vm, CTIR_TrapKind.SLICE_OUT_OF_BOUNDS, fr.proc_id, fr.pc);
+    }
+    lo := cast(int) lo_x.lo;
+    hi := cast(int) hi_x.lo;
+    vm.regs[rb + ins.dst] = CTIR_val_slice(sv.mem_id, sv.offset + lo, hi - lo, sv.elem_tag, sv.read_only);
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.TX_BEGIN {
+    tc := vm.state[0].tx_count;
+    tw := vm.state[0].tx_word_used;
+    tr := vm.state[0].tx_reg_used;
+    wc := vm.state[0].word_used;
+    rc := p.reg_count - p.param_count;
+    if tc >= vm.tx_frames.count || tw > vm.tx_words.count - wc || tr > vm.tx_regs.count - rc {
+      return CTIR_do_invalid(vm);
+    }
+    for i: 0..<wc { vm.tx_words[tw + i] = vm.words[i]; }
+    for i: 0..<rc { vm.tx_regs[tr + i] = vm.regs[rb + p.param_count + i]; }
+    vm.tx_frames[tc] = CTIR_TxFrame.{ word_start = tw, word_count = wc, reg_start = tr, reg_count = rc };
+    vm.state[0].tx_count = tc + 1;
+    vm.state[0].tx_word_used = tw + wc;
+    vm.state[0].tx_reg_used = tr + rc;
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.TX_COMMIT {
+    tc := vm.state[0].tx_count - 1;
+    tf := vm.tx_frames[tc];
+    vm.state[0].tx_count = tc;
+    vm.state[0].tx_word_used = tf.word_start;
+    vm.state[0].tx_reg_used = tf.reg_start;
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.TX_ABORT {
+    tc := vm.state[0].tx_count - 1;
+    tf := vm.tx_frames[tc];
+    for i: 0..<tf.word_count { vm.words[i] = vm.tx_words[tf.word_start + i]; }
+    for i: 0..<tf.reg_count {
+      local_reg := p.param_count + i;
+      if local_reg != ins.a {
+        vm.regs[rb + local_reg] = vm.tx_regs[tf.reg_start + i];
+      }
+    }
+    vm.state[0].tx_count = tc;
+    vm.state[0].tx_word_used = tf.word_start;
+    vm.state[0].tx_reg_used = tf.reg_start;
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.TRAP {
+    return CTIR_do_trap(vm, cast(CTIR_TrapKind) cast(u8) ins.imm, fr.proc_id, fr.pc);
+  }
+
+  if op == CTIR_Op.ASSERT {
+    if vm.regs[rb + ins.a].bits == 0 {
+      return CTIR_do_trap(vm, CTIR_TrapKind.ASSERT_FAILED, fr.proc_id, fr.pc);
+    }
+    vm.frames[top].pc = fr.pc + 1;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.BR {
+    vm.frames[top].pc = ins.b;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.BR_COND {
+    vm.frames[top].pc = ifx vm.regs[rb + ins.a].bits != 0 then ins.b else ins.c;
+    return CTIR_Status.RUNNING;
+  }
+
+  if op == CTIR_Op.CALL {
+    callee_rb := vm.state[0].reg_used;
+    vm.frames[top].pc = fr.pc + 1;
+    if !CTIR_alloc_frame(m, vm, ins.a, ins.dst) {
+      return CTIR_do_invalid(vm);
+    }
+    for i: 0..<ins.c {
+      vm.regs[callee_rb + i] = vm.regs[rb + m.call_args[ins.b + i]];
+    }
+    return CTIR_Status.RUNNING;
+  }
+
+  // CTIR_Op.RET
+  rv := ifx p.ret_type == CTIR_TypeTag.VOID then CTIR_Val.{ tag = CTIR_TypeTag.VOID } else vm.regs[rb + ins.a];
+  if rv.tag == CTIR_TypeTag.SLICE && rv.mem_id >= fr.mem_base {
+    return CTIR_do_invalid(vm);
+  }
+  vm.state[0].frame_count = top;
+  vm.state[0].reg_used = fr.reg_base;
+  vm.state[0].obj_count = fr.mem_base;
+  vm.state[0].word_used = fr.word_base;
+  if top == 0 {
+    vm.state[0].ret_val = rv;
+    vm.state[0].status = CTIR_Status.OK;
+    return CTIR_Status.OK;
+  }
+  if fr.caller_dst != -1 {
+    caller := vm.frames[top - 1];
+    vm.regs[caller.reg_base + fr.caller_dst] = rv;
+  }
+  return CTIR_Status.RUNNING;
+}
+
+CTIR_eval_proc :: (
+  m: CTIR_Module,
+  proc_id: int,
+  args: [] const CTIR_Val,
+  ext_slots: [] const CTIR_MemSlot,
+  ext_words: [] u64,
+  step_budget: u64
+) -> CTIR_Outcome #export_c #effects(all) {
+  frames: [32] CTIR_Frame;
+  regs: [512] CTIR_Val;
+  objs: [64] CTIR_MemObj;
+  words: [1024] u64;
+  tx_frames: [16] CTIR_TxFrame;
+  tx_words: [1024] u64;
+  tx_regs: [512] CTIR_Val;
+  state: [1] CTIR_VMState;
+  vm := CTIR_Machine.{
+    frames = frames[..], regs = regs[..], objs = objs[..], words = words[..],
+    tx_frames = tx_frames[..], tx_words = tx_words[..], tx_regs = tx_regs[..], state = state[..]
+  };
+  if !CTIR_init_vm(m, vm, proc_id, args, ext_slots, ext_words, step_budget) {
+    return CTIR_Outcome.{ status = CTIR_Status.INVALID };
+  }
+  while state[0].status == CTIR_Status.RUNNING {
+    _ = CTIR_step(m, vm);
+  }
+  for i: 0..<ext_words.count {
+    ext_words[i] = words[i];
+  }
+  return CTIR_Outcome.{
+    status = state[0].status,
+    trap = state[0].trap,
+    trap_proc = state[0].trap_proc,
+    trap_pc = state[0].trap_pc,
+    steps = state[0].steps,
+    ret_val = state[0].ret_val
+  };
+}
+
+// ---- Differential #forall and boundary #test checks for semantics.coax ----
+
+#forall "checked and wrapping s8 arithmetic and division/rem match exact mathematical oracle" ai: 0..<7, bi: 0..<7 {
+  vals := [7] int.[-128, -127, -3, -1, 0, 1, 127];
+  av := vals[ai];
+  bv := vals[bi];
+  ab := cast,trunc(u64) av & 0xff;
+  bb := cast,trunc(u64) bv & 0xff;
+
+  rts := [3] CTIR_TypeTag.[CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.S8];
+  ins := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S8, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }
+  ];
+  procs := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S8, param_count = 2, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 2 }];
+  ms: [1] CTIR_MemSlot;
+  ca: [1] int;
+  m := CTIR_Module.{ procs = procs[..], insts = ins[..], reg_types = rts[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  args := [2] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.S8, ab), CTIR_val_int(CTIR_TypeTag.S8, bb)];
+  ew: [1] u64;
+
+  ins[0].op = CTIR_Op.ADD_CHK;
+  add_c := CTIR_eval_proc(m, 0, args[..], ms[0..<0], ew[0..<0], 10);
+  ins[0].op = CTIR_Op.ADD_WRAP;
+  add_w := CTIR_eval_proc(m, 0, args[..], ms[0..<0], ew[0..<0], 10);
+  sum := av + bv;
+  #assert add_w.status == CTIR_Status.OK && add_w.ret_val.bits == (cast,trunc(u64) sum & 0xff);
+  if sum < -128 || sum > 127 {
+    #assert add_c.status == CTIR_Status.TRAPPED && add_c.trap == CTIR_TrapKind.OVERFLOW_ADD && add_c.trap_pc == 0;
+  } else {
+    #assert add_c.status == CTIR_Status.OK && add_c.ret_val.bits == add_w.ret_val.bits;
+  }
+
+  ins[0].op = CTIR_Op.SUB_CHK;
+  sub_c := CTIR_eval_proc(m, 0, args[..], ms[0..<0], ew[0..<0], 10);
+  ins[0].op = CTIR_Op.SUB_WRAP;
+  sub_w := CTIR_eval_proc(m, 0, args[..], ms[0..<0], ew[0..<0], 10);
+  diff := av - bv;
+  #assert sub_w.status == CTIR_Status.OK && sub_w.ret_val.bits == (cast,trunc(u64) diff & 0xff);
+  if diff < -128 || diff > 127 {
+    #assert sub_c.status == CTIR_Status.TRAPPED && sub_c.trap == CTIR_TrapKind.OVERFLOW_SUB && sub_c.trap_pc == 0;
+  } else {
+    #assert sub_c.status == CTIR_Status.OK && sub_c.ret_val.bits == sub_w.ret_val.bits;
+  }
+
+  ins[0].op = CTIR_Op.MUL_CHK;
+  mul_c := CTIR_eval_proc(m, 0, args[..], ms[0..<0], ew[0..<0], 10);
+  ins[0].op = CTIR_Op.MUL_WRAP;
+  mul_w := CTIR_eval_proc(m, 0, args[..], ms[0..<0], ew[0..<0], 10);
+  prod := av * bv;
+  #assert mul_w.status == CTIR_Status.OK && mul_w.ret_val.bits == (cast,trunc(u64) prod & 0xff);
+  if prod < -128 || prod > 127 {
+    #assert mul_c.status == CTIR_Status.TRAPPED && mul_c.trap == CTIR_TrapKind.OVERFLOW_MUL && mul_c.trap_pc == 0;
+  } else {
+    #assert mul_c.status == CTIR_Status.OK && mul_c.ret_val.bits == mul_w.ret_val.bits;
+  }
+
+  ins[0].op = CTIR_Op.DIV;
+  div_r := CTIR_eval_proc(m, 0, args[..], ms[0..<0], ew[0..<0], 10);
+  ins[0].op = CTIR_Op.REM;
+  rem_r := CTIR_eval_proc(m, 0, args[..], ms[0..<0], ew[0..<0], 10);
+  if bv == 0 {
+    #assert div_r.status == CTIR_Status.TRAPPED && div_r.trap == CTIR_TrapKind.DIV_BY_ZERO;
+    #assert rem_r.status == CTIR_Status.TRAPPED && rem_r.trap == CTIR_TrapKind.REM_BY_ZERO;
+  } else if av == -128 && bv == -1 {
+    #assert div_r.status == CTIR_Status.TRAPPED && div_r.trap == CTIR_TrapKind.OVERFLOW_DIV;
+    #assert rem_r.status == CTIR_Status.OK && rem_r.ret_val.bits == 0;
+  } else {
+    #assert div_r.status == CTIR_Status.OK && div_r.ret_val.bits == (cast,trunc(u64) (av / bv) & 0xff);
+    #assert rem_r.status == CTIR_Status.OK && rem_r.ret_val.bits == (cast,trunc(u64) (av % bv) & 0xff);
+  }
+}
+
+#test "64-bit signed/unsigned arithmetic, MOV, unary ops, shifts, bitwise, bool, select, and comparisons with non-zero reg offsets" {
+  // Check val constructors masking
+  #assert CTIR_val_float(CTIR_TypeTag.F32, 0x13f800000).bits == 0x3f800000;
+  #assert CTIR_val_float(CTIR_TypeTag.F64, 0xffffffffffffffff).bits == 0xffffffffffffffff;
+
+  // Binary 64-bit helper inline (with dummy r0 so operands are r1, r2 != 0!)
+  rts64 := [4] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.U64, CTIR_TypeTag.U64, CTIR_TypeTag.U64];
+  ins64 := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.U64, dst = 3, a = 1, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 }
+  ];
+  procs64 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U64, param_count = 3, reg_start = 0, reg_count = 4, inst_start = 0, inst_count = 2 }];
+  ms: [1] CTIR_MemSlot;
+  ca: [1] int;
+  m64 := CTIR_Module.{ procs = procs64[..], insts = ins64[..], reg_types = rts64[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  ew: [1] u64;
+  a64 := [3] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.U8, 0), CTIR_val_int(CTIR_TypeTag.U64, 0xffffffffffffffff), CTIR_val_int(CTIR_TypeTag.U64, 1)];
+
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).trap == CTIR_TrapKind.OVERFLOW_ADD;
+  ins64[0].op = CTIR_Op.ADD_WRAP;
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0;
+  ins64[0].op = CTIR_Op.ADD_CHK;
+  a64[1] = CTIR_val_int(CTIR_TypeTag.U64, 0xfffffffffffffffe);
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0xffffffffffffffff;
+
+  ins64[0].op = CTIR_Op.SUB_CHK;
+  a64[1] = CTIR_val_int(CTIR_TypeTag.U64, 5);
+  a64[2] = CTIR_val_int(CTIR_TypeTag.U64, 5);
+  sub5 := CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10);
+  #assert sub5.status == CTIR_Status.OK && sub5.ret_val.bits == 0;
+  a64[1] = CTIR_val_int(CTIR_TypeTag.U64, 0);
+  a64[2] = CTIR_val_int(CTIR_TypeTag.U64, 1);
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).trap == CTIR_TrapKind.OVERFLOW_SUB;
+  ins64[0].op = CTIR_Op.SUB_WRAP;
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0xffffffffffffffff;
+
+  ins64[0].op = CTIR_Op.MUL_CHK;
+  a64[1] = CTIR_val_int(CTIR_TypeTag.U64, 0x100000000);
+  a64[2] = CTIR_val_int(CTIR_TypeTag.U64, 0x100000000);
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).trap == CTIR_TrapKind.OVERFLOW_MUL;
+  a64[1] = CTIR_val_int(CTIR_TypeTag.U64, 0xffffffff);
+  a64[2] = CTIR_val_int(CTIR_TypeTag.U64, 0xffffffff);
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0xfffffffe00000001;
+
+  // Bitwise AND, OR, XOR, BIT_NOT
+  ins64[0].op = CTIR_Op.BIT_AND;
+  a64[1] = CTIR_val_int(CTIR_TypeTag.U64, 0xf0);
+  a64[2] = CTIR_val_int(CTIR_TypeTag.U64, 0x3c);
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0x30;
+  ins64[0].op = CTIR_Op.BIT_OR;
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0xfc;
+  ins64[0].op = CTIR_Op.BIT_XOR;
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0xcc;
+  ins64[0] = CTIR_Inst.{ op = CTIR_Op.BIT_NOT, type = CTIR_TypeTag.U64, dst = 3, a = 1 };
+  a64[1] = CTIR_val_int(CTIR_TypeTag.U64, 0x0f0f0f0f0f0f0f0f);
+  #assert CTIR_eval_proc(m64, 0, a64[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0xf0f0f0f0f0f0f0f0;
+
+  // MOV, NEG_CHK, NEG_WRAP, BOOL_NOT, SELECT (both true & false branches, with rb > 0 via CALL!)
+  // Proc 0 (callee, rb > 0): (dummy: u8, x: s8, flag: bool) -> s8
+  //   r3 = MOV x
+  //   r4 = NEG_WRAP r3  (wraps -128 -> -128!)
+  //   r5 = NEG_CHK r3   (only reached when flag == true; use BR_COND so NEG_WRAP is tested on -128 when flag == false!)
+  rts_u := [9] CTIR_TypeTag.[
+    CTIR_TypeTag.S8, CTIR_TypeTag.BOOL, CTIR_TypeTag.U8, CTIR_TypeTag.S8,
+    CTIR_TypeTag.U8, CTIR_TypeTag.S8, CTIR_TypeTag.BOOL, CTIR_TypeTag.S8, CTIR_TypeTag.S8
+  ];
+  ca_u := [3] int.[2, 0, 1];
+  ins_u := [11] CTIR_Inst.[
+    // Proc 0 (caller, insts 0..2):
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 2, imm = 7 },
+    CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S8, dst = 3, a = 1, b = 0, c = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 },
+    // Proc 1 (callee at rb = 4, insts 3..10, local PCs 0..7):
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S8, dst = 3, a = 1 },
+    CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.BOOL, dst = 2, a = 2 }, // wait: dst 2 is param, use extra bool reg!
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 }
+  ];
+  rts_u2 := [10] CTIR_TypeTag.[
+    CTIR_TypeTag.S8, CTIR_TypeTag.BOOL, CTIR_TypeTag.U8, CTIR_TypeTag.S8,
+    CTIR_TypeTag.U8, CTIR_TypeTag.S8, CTIR_TypeTag.BOOL, CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.BOOL
+  ];
+  ins_u[3] = CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S8, dst = 3, a = 1 };
+  ins_u[4] = CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.BOOL, dst = 5, a = 2 };
+  ins_u[5] = CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 5, b = 3, c = 5 };
+  ins_u[6] = CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.S8, dst = 4, a = 3 };
+  ins_u[7] = CTIR_Inst.{ op = CTIR_Op.BR, b = 6 };
+  ins_u[8] = CTIR_Inst.{ op = CTIR_Op.NEG_WRAP, type = CTIR_TypeTag.S8, dst = 4, a = 3 };
+  ins_u[9] = CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S8, dst = 3, a = 5, b = 4, c = 3 };
+  ins_u[10] = CTIR_Inst.{ op = CTIR_Op.RET, a = 3 };
+  procs_u := [2] CTIR_Proc.[
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S8, param_count = 2, reg_start = 0, reg_count = 4, inst_start = 0, inst_count = 3 },
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S8, param_count = 3, reg_start = 4, reg_count = 6, inst_start = 3, inst_count = 8 }
+  ];
+  mu := CTIR_Module.{ procs = procs_u[..], insts = ins_u[..], reg_types = rts_u2[..], mem_slots = ms[0..<0], call_args = ca_u[..] };
+  // 1) x = 5, flag = false -> r5 = !false = true -> NEG_CHK(5) = -5 -> SELECT(true, -5, 5) = -5 (0xfb)
+  au := [2] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.S8, 5), CTIR_val_bool(false)];
+  #assert CTIR_eval_proc(mu, 0, au[..], ms[0..<0], ew[0..<0], 50).ret_val.bits == 0xfb;
+  // Trap inside Proc 1 (callee) verifies trap_proc == 1!
+  au[0] = CTIR_val_int(CTIR_TypeTag.S8, 0x80);
+  tr_neg := CTIR_eval_proc(mu, 0, au[..], ms[0..<0], ew[0..<0], 50);
+  #assert tr_neg.trap == CTIR_TrapKind.OVERFLOW_NEG && tr_neg.trap_proc == 1;
+  // 3) x = -128, flag = true -> r5 = !true = false -> NEG_WRAP(-128) = -128 -> SELECT(false, -128, 0x80)... test x = 5, flag = true -> NEG_WRAP(5) = -5, SELECT(false, -5, 5) = 5! And swap SELECT to c = 4 to verify NEG_WRAP(-5)!
+  au[0] = CTIR_val_int(CTIR_TypeTag.S8, 5);
+  au[1] = CTIR_val_bool(true);
+  #assert CTIR_eval_proc(mu, 0, au[..], ms[0..<0], ew[0..<0], 50).ret_val.bits == 5;
+  ins_u[9] = CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S8, dst = 3, a = 5, b = 3, c = 4 };
+  #assert CTIR_eval_proc(mu, 0, au[..], ms[0..<0], ew[0..<0], 50).ret_val.bits == 0xfb;
+  au[0] = CTIR_val_int(CTIR_TypeTag.S8, 0x80);
+  #assert CTIR_eval_proc(mu, 0, au[..], ms[0..<0], ew[0..<0], 50).ret_val.bits == 0x80;
+
+  // Shifts and signed/unsigned comparisons at non-zero register indices
+  rts_sh := [4] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.S8];
+  ins_sh := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.S8, dst = 3, a = 1, b = 2 }, CTIR_Inst.{ op = CTIR_Op.RET, a = 3 }];
+  procs_sh := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S8, param_count = 3, reg_start = 0, reg_count = 4, inst_start = 0, inst_count = 2 }];
+  msh := CTIR_Module.{ procs = procs_sh[..], insts = ins_sh[..], reg_types = rts_sh[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  ash := [3] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.U8, 0), CTIR_val_int(CTIR_TypeTag.S8, 0x81), CTIR_val_int(CTIR_TypeTag.S8, 0)];
+  // Verify bit 0 of sext (-127 >> 0 == -127 == 0x81, -128 >> 7 == -1 == 0xff, 64 >> 6 == 1, shift 8 traps, shift -1 traps)
+  #assert CTIR_eval_proc(msh, 0, ash[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0x81;
+  ash[1] = CTIR_val_int(CTIR_TypeTag.S8, 0x80);
+  ash[2] = CTIR_val_int(CTIR_TypeTag.S8, 7);
+  #assert CTIR_eval_proc(msh, 0, ash[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0xff;
+  ash[1] = CTIR_val_int(CTIR_TypeTag.S8, 0x40);
+  ash[2] = CTIR_val_int(CTIR_TypeTag.S8, 6);
+  #assert CTIR_eval_proc(msh, 0, ash[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 1;
+  ash[2] = CTIR_val_int(CTIR_TypeTag.S8, 8);
+  #assert CTIR_eval_proc(msh, 0, ash[..], ms[0..<0], ew[0..<0], 10).trap == CTIR_TrapKind.SHIFT_OUT_OF_RANGE;
+  ash[2] = CTIR_val_int(CTIR_TypeTag.S8, 0xff);
+  #assert CTIR_eval_proc(msh, 0, ash[..], ms[0..<0], ew[0..<0], 10).trap == CTIR_TrapKind.SHIFT_OUT_OF_RANGE;
+  ins_sh[0].op = CTIR_Op.SHL;
+  ash[1] = CTIR_val_int(CTIR_TypeTag.S8, 3);
+  ash[2] = CTIR_val_int(CTIR_TypeTag.S8, 2);
+  #assert CTIR_eval_proc(msh, 0, ash[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 12;
+
+  // CMP_EQ, CMP_NE, CMP_LT, CMP_LE with non-zero regs (a = 1, b = 2) on equal, <, > signed values (-2, -1, 1)
+  rts_c := [4] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.BOOL];
+  ins_c := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, dst = 3, a = 1, b = 2 }, CTIR_Inst.{ op = CTIR_Op.RET, a = 3 }];
+  procs_c := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.BOOL, param_count = 3, reg_start = 0, reg_count = 4, inst_start = 0, inst_count = 2 }];
+  mc := CTIR_Module.{ procs = procs_c[..], insts = ins_c[..], reg_types = rts_c[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  ac := [3] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.U8, 0), CTIR_val_int(CTIR_TypeTag.S8, 0xfe), CTIR_val_int(CTIR_TypeTag.S8, 0xff)];
+  // -2 < -1 == true; -1 < -2 == false; -2 < -2 == false; -2 < 1 == true; 1 < -2 == false
+  #assert CTIR_eval_proc(mc, 0, ac[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 1;
+  ac[1] = CTIR_val_int(CTIR_TypeTag.S8, 0xff);
+  ac[2] = CTIR_val_int(CTIR_TypeTag.S8, 0xfe);
+  #assert CTIR_eval_proc(mc, 0, ac[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0;
+  ac[2] = CTIR_val_int(CTIR_TypeTag.S8, 0xff);
+  #assert CTIR_eval_proc(mc, 0, ac[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0;
+  ac[1] = CTIR_val_int(CTIR_TypeTag.S8, 2);
+  ac[2] = CTIR_val_int(CTIR_TypeTag.S8, 2);
+  #assert CTIR_eval_proc(mc, 0, ac[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0;
+  ac[1] = CTIR_val_int(CTIR_TypeTag.S8, 0xff);
+  ac[2] = CTIR_val_int(CTIR_TypeTag.S8, 0xff);
+  ins_c[0].op = CTIR_Op.CMP_LE;
+  #assert CTIR_eval_proc(mc, 0, ac[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 1;
+  ac[1] = CTIR_val_int(CTIR_TypeTag.S8, 1);
+  #assert CTIR_eval_proc(mc, 0, ac[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0;
+  ins_c[0].op = CTIR_Op.CMP_EQ;
+  #assert CTIR_eval_proc(mc, 0, ac[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 0;
+  ins_c[0].op = CTIR_Op.CMP_NE;
+  #assert CTIR_eval_proc(mc, 0, ac[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 1;
+}
+
+#forall "IEEE-754 f32 and f64 arithmetic, negation, and comparisons match native Coax on finite values" ai: 0..<6, bi: 0..<6 {
+  f64s := [6] f64.[-3.5, -0.0, 0.0, 0.25, 1.5, 42.125];
+  a := f64s[ai];
+  b := f64s[bi];
+  ab := f64_bits(a);
+  bb := f64_bits(b);
+
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, ab, bb, false) == f64_bits(a + b);
+  #assert CTIR_ieee_arith(CTIR_Op.FSUB, ab, bb, false) == f64_bits(a - b);
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, ab, bb, false) == f64_bits(a * b);
+  if b != 0.0 {
+    #assert CTIR_ieee_arith(CTIR_Op.FDIV, ab, bb, false) == f64_bits(a / b);
+  }
+  #assert CTIR_ieee_cmp(0, ab, bb, false) == (a == b);
+  #assert CTIR_ieee_cmp(1, ab, bb, false) == (a != b);
+  #assert CTIR_ieee_cmp(2, ab, bb, false) == (a < b);
+  #assert CTIR_ieee_cmp(3, ab, bb, false) == (a <= b);
+  #assert CTIR_ieee_cmp(4, ab, bb, false) == (a > b);
+  #assert CTIR_ieee_cmp(5, ab, bb, false) == (a >= b);
+
+  af := cast(f32) a;
+  bf := cast(f32) b;
+  afb := cast(u64) f32_bits(af);
+  bfb := cast(u64) f32_bits(bf);
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, afb, bfb, true) == cast(u64) f32_bits(af + bf);
+  #assert CTIR_ieee_arith(CTIR_Op.FSUB, afb, bfb, true) == cast(u64) f32_bits(af - bf);
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, afb, bfb, true) == cast(u64) f32_bits(af * bf);
+  if bf != 0.0 {
+    #assert CTIR_ieee_arith(CTIR_Op.FDIV, afb, bfb, true) == cast(u64) f32_bits(af / bf);
+  }
+  #assert CTIR_ieee_cmp(2, afb, bfb, true) == (af < bf);
+}
+
+#test "IEEE-754 infinities, NaNs, subnormals, tie-to-even rounding, FDIV/FNEG/FCMP VM steps, and casts" {
+  pos_inf32: u64 = 0x7f800000;
+  neg_inf32: u64 = 0xff800000;
+  snan32: u64 = 0x7f800001;
+  qnan32: u64 = 0x7fc00000;
+  sub32: u64 = 1;
+
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, snan32, 0, true) == 0x7fc00001;
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, 0, snan32, true) == 0x7fc00001;
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, 0x7ff0000000000001, 0, false) == 0x7ff8000000000001;
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, pos_inf32, neg_inf32, true) == qnan32;
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, neg_inf32, 0x3f800000, true) == neg_inf32;
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, 0, neg_inf32, true) == neg_inf32;
+  #assert CTIR_ieee_round(1, 0, false, true) == 0x3f800000;
+  // Exact f64 overflow boundary (`exp_field == 2046` vs `exp_field == 2047` with mant != 0 vs `exp_field == 2048` -> +Inf)
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, 0x7feffffffffffffe, 0x7ca0000000000000, false) == 0x7fefffffffffffff;
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, 0x7fefffffffffffff, f64_bits(2.0), false) == 0x7ff0000000000000;
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, 0x7fefffffffffffff, f64_bits(4.0), false) == 0x7ff0000000000000;
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, f64_bits(1.5), f64_bits(1.75), false) == f64_bits(1.5 / 1.75);
+  // Exact midpoint tie-to-even (`1.0 + 2^-53 == 1.0`, `1.0 + 3*2^-54 == 1 + 2^-52`, `(1+2^-52) + 2^-53 == 1 + 2^-51`)
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, 0x3ff0000000000000, 0x3ca0000000000000, false) == 0x3ff0000000000000;
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, 0x3ff0000000000001, 0x3ca0000000000000, false) == 0x3ff0000000000002;
+  // FSUB with a.power < b.power (`0.5 - 2.0 == -1.5`, hitting `mb - ma` with non-zero `a.power - 3`)
+  #assert CTIR_ieee_arith(CTIR_Op.FSUB, f64_bits(0.5), f64_bits(16.0), false) == f64_bits(-15.5);
+  // Huge exponent gap diff == 64 and sticky tie-break at diff == 54
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, f64_bits(18446744073709551616.0), f64_bits(1.0), false) == f64_bits(18446744073709551616.0);
+  #assert CTIR_ieee_arith(CTIR_Op.FSUB, 0x43b0000000000000, 0x4050000000000000, false) == 0x43b0000000000000;
+  #assert CTIR_ieee_arith(CTIR_Op.FSUB, 0x43b0000000000000, 0x4050000000000001, false) == 0x43afffffffffffff;
+  // Binade carry (0x3fffffff + 0.5 ulp -> 0x40000000, AND non-zero mantissa carry? Wait: carry sets rounded = 1 << frac, power += 1; test f32 max finite `0x7f7fffff` vs overflow `0x7f800000`!)
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, 0x3fffffff, 0x33800000, true) == 0x40000000;
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, 0x7f7ffffe, 0x73800000, true) == 0x7f7fffff;
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, 0x7f7fffff, 0x73800000, true) == pos_inf32;
+  // Subnormal boundary where in_power + shift == min_power vs < min_power, and shift == 0 (`CTIR_ieee_round(1 << 23, -23, false, true) == 1.0f`)
+  #assert CTIR_ieee_round(cast(u64) 1 << 23, -23, false, true) == 0x3f800000;
+  #assert CTIR_ieee_round(cast(u64) 1 << 23, -150, false, true) == 0x00400000;
+  #assert CTIR_ieee_arith(CTIR_Op.FADD, sub32, sub32, true) == 2;
+  // FMUL high-word sticky & exact tie-break on f64 (Case 1: sticky == false ties even; Case 2: sticky == true rounds up!)
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, 0x3ff0000004000000, 0x3ff0000002000000, false) == f64_bits(f64_from_bits(0x3ff0000004000000) * f64_from_bits(0x3ff0000002000000));
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, 0x3ff0000004000001, 0x3ff0000002000001, false) == f64_bits(f64_from_bits(0x3ff0000004000001) * f64_from_bits(0x3ff0000002000001));
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, neg_inf32, 0x3f800000, true) == neg_inf32;
+  // FDIV exact r == b.mant step (`0.75 / 1.0 == 0.75`) and non-exact quotients
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, f64_bits(0.75), f64_bits(1.0), false) == f64_bits(0.75);
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, f64_bits(1.0), f64_bits(3.0), false) == f64_bits(1.0 / 3.0);
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, cast(u64) f32_bits(1.0), cast(u64) f32_bits(3.0), true) == cast(u64) f32_bits(cast(f32) 1.0 / cast(f32) 3.0);
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, sub32, 0x40000000, true) == 0;
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, sub32, sub32, true) == 0x3f800000;
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, 1, 1, false) == 0x3ff0000000000000;
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, 0x80000000, 0x3f800000, true) == 0x80000000;
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, 0x3f800000, 0x80000000, true) == 0x80000000;
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, pos_inf32, 0, true) == qnan32;
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, 0, neg_inf32, true) == qnan32;
+  #assert CTIR_ieee_arith(CTIR_Op.FMUL, 0x3f800000, neg_inf32, true) == neg_inf32;
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, pos_inf32, neg_inf32, true) == qnan32;
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, neg_inf32, 0x3f800000, true) == neg_inf32;
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, 0xbf800000, pos_inf32, true) == 0x80000000;
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, 0, 0, true) == qnan32;
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, 0xbf800000, 0, true) == neg_inf32;
+  #assert CTIR_ieee_arith(CTIR_Op.FDIV, 0x80000000, 0x3f800000, true) == 0x80000000;
+  #assert CTIR_ieee_pack(0x8000000000000001, -1138, false, false, false) == 1;
+  #assert CTIR_ieee_pack(0x8000000000000000, -1138, false, false, false) == 0;
+  #assert CTIR_ieee_pack(0x8000000000000000, -1139, true, false, false) == 0x8000000000000000;
+
+  for pred: 0..<6 {
+    #assert CTIR_ieee_cmp(cast(u64) pred, qnan32, 0, true) == (pred == 1);
+    #assert CTIR_ieee_cmp(cast(u64) pred, 0, qnan32, true) == (pred == 1);
+  }
+
+  // Execute FADD (k == 23 on F64!), FDIV (k == 26 on F32!), FNEG, FCMP (both f32 and f64!) with non-zero operand registers in CTIR_eval_proc
+  rts := [7] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.F32, CTIR_TypeTag.F32, CTIR_TypeTag.F64, CTIR_TypeTag.F32, CTIR_TypeTag.F64, CTIR_TypeTag.BOOL];
+  ins := [7] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.FDIV, type = CTIR_TypeTag.F32, dst = 4, a = 1, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F32, dst = 4, a = 4 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F64, dst = 5, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F64, dst = 5, a = 5, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 6, a = 4, b = 1, imm = 2 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, a = 6 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 5 }
+  ];
+  procs := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.F64, param_count = 4, reg_start = 0, reg_count = 7, inst_start = 0, inst_count = 7 }];
+  ms: [1] CTIR_MemSlot;
+  ca: [1] int;
+  m := CTIR_Module.{ procs = procs[..], insts = ins[..], reg_types = rts[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  ew: [1] u64;
+  // r1 = 6.0f, r2 = 2.0f -> FDIV = 3.0f -> FNEG = -3.0f < 6.0f (true!); FNEG(3.5) + 3.5 = 0.0; try r3 = 3.5, FADD(FNEG(3.5), 1.5)? Use FADD(5, 5) = -7.0!
+  ins[3] = CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F64, dst = 5, a = 5, b = 5 };
+  fargs := [4] CTIR_Val.[
+    CTIR_val_int(CTIR_TypeTag.U8, 0),
+    CTIR_val_float(CTIR_TypeTag.F32, cast(u64) f32_bits(6.0)),
+    CTIR_val_float(CTIR_TypeTag.F32, cast(u64) f32_bits(2.0)),
+    CTIR_val_float(CTIR_TypeTag.F64, f64_bits(3.5))
+  ];
+  fout := CTIR_eval_proc(m, 0, fargs[..], ms[0..<0], ew[0..<0], 50);
+  #assert fout.status == CTIR_Status.OK && fout.ret_val.bits == f64_bits(-7.0) && fout.steps == 7;
+
+  // Also test FCMP on F64 in VM (distinguishing va.tag == F32 vs F64 at line 685: 0xbf80000000000000 vs 0x3f80000000000000 have identical low 32 bits == 0!)
+  ins_fc64 := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 6, a = 3, b = 5, imm = 2 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 6 }
+  ];
+  procs_fc64 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.BOOL, param_count = 6, reg_start = 0, reg_count = 7, inst_start = 0, inst_count = 2 }];
+  m_fc64 := CTIR_Module.{ procs = procs_fc64[..], insts = ins_fc64[..], reg_types = rts[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  fargs64 := [6] CTIR_Val.[
+    CTIR_val_int(CTIR_TypeTag.U8, 0),
+    CTIR_val_float(CTIR_TypeTag.F32, 0),
+    CTIR_val_float(CTIR_TypeTag.F32, 0),
+    CTIR_val_float(CTIR_TypeTag.F64, f64_bits(-1.0)),
+    CTIR_val_float(CTIR_TypeTag.F32, 0),
+    CTIR_val_float(CTIR_TypeTag.F64, f64_bits(1.0))
+  ];
+  #assert CTIR_eval_proc(m_fc64, 0, fargs64[..], ms[0..<0], ew[0..<0], 10).ret_val.bits == 1;
+
+  // CAST_CHK & CAST_TRUNC boundary matrix
+  #assert CTIR_eval_cast_chk(CTIR_TypeTag.S32, 7, CTIR_TypeTag.S32).ok && CTIR_eval_cast_chk(CTIR_TypeTag.S32, 7, CTIR_TypeTag.S32).bits == 7;
+  #assert !CTIR_eval_cast_chk(CTIR_TypeTag.S32, 0xffffffff, CTIR_TypeTag.U32).ok;
+  #assert CTIR_eval_cast_chk(CTIR_TypeTag.S32, 255, CTIR_TypeTag.U8).ok && CTIR_eval_cast_chk(CTIR_TypeTag.S32, 255, CTIR_TypeTag.U8).bits == 255;
+  #assert !CTIR_eval_cast_chk(CTIR_TypeTag.S32, 256, CTIR_TypeTag.U8).ok;
+  r_i2f := CTIR_eval_cast_chk(CTIR_TypeTag.S64, 42, CTIR_TypeTag.F64);
+  #assert r_i2f.ok && r_i2f.bits == f64_bits(42.0);
+  r_f32_inf := CTIR_eval_cast_chk(CTIR_TypeTag.F32, pos_inf32, CTIR_TypeTag.F64);
+  #assert r_f32_inf.ok && r_f32_inf.bits == 0x7ff0000000000000;
+  r_f32_nan := CTIR_eval_cast_chk(CTIR_TypeTag.F32, 0x7fc00001, CTIR_TypeTag.F64);
+  #assert r_f32_nan.ok && r_f32_nan.bits == 0x7ff8000020000000;
+  r_f32_fin := CTIR_eval_cast_chk(CTIR_TypeTag.F32, cast(u64) f32_bits(1.5), CTIR_TypeTag.F64);
+  #assert r_f32_fin.ok && r_f32_fin.bits == f64_bits(1.5);
+  r_f64_inf := CTIR_eval_cast_chk(CTIR_TypeTag.F64, 0x7ff0000000000000, CTIR_TypeTag.F32);
+  #assert r_f64_inf.ok && r_f64_inf.bits == pos_inf32;
+  r_f64_nan := CTIR_eval_cast_chk(CTIR_TypeTag.F64, 0x7ff8000020000000, CTIR_TypeTag.F32);
+  #assert r_f64_nan.ok && r_f64_nan.bits == 0x7fc00001;
+  #assert !CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(1e100), CTIR_TypeTag.F32).ok;
+  // Float -> Int boundary at f.power == -52 (`1.0`, `f.mant = 2^52, f.power = -52` -> 1) vs f.power == -53 (`0.5` -> 0) and f.power == 0 (`4503599627370496.0`, `f.mant = 2^52, f.power = 0` -> 2^52)!
+  #assert CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(1.0), CTIR_TypeTag.S64).bits == 1;
+  #assert CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(0.5), CTIR_TypeTag.S64).bits == 0;
+  #assert CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(4503599627370496.0), CTIR_TypeTag.S64).bits == 4503599627370496;
+  #assert CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(0.0), CTIR_TypeTag.S64).bits == 0;
+  #assert CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(-0.5), CTIR_TypeTag.U8).ok && CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(-0.5), CTIR_TypeTag.U8).bits == 0;
+  #assert !CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(-1.0), CTIR_TypeTag.U8).ok;
+  #assert CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(-9223372036854775808.0), CTIR_TypeTag.S64).bits == 0x8000000000000000;
+  #assert !CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(9223372036854775808.0), CTIR_TypeTag.S64).ok;
+  #assert !CTIR_eval_cast_chk(CTIR_TypeTag.F64, f64_bits(18446744073709551616.0), CTIR_TypeTag.U64).ok;
+  #assert !CTIR_eval_cast_chk(CTIR_TypeTag.F32, pos_inf32, CTIR_TypeTag.S32).ok;
+  #assert !CTIR_eval_cast_chk(CTIR_TypeTag.F32, qnan32, CTIR_TypeTag.S32).ok;
+
+  // VM CAST_CHK (success & trap) and CAST_TRUNC
+  rts_cast := [4] CTIR_TypeTag.[CTIR_TypeTag.F64, CTIR_TypeTag.F32, CTIR_TypeTag.S64, CTIR_TypeTag.U8];
+  ins_cast := [4] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.F32, dst = 1, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.S64, dst = 2, a = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.U8, dst = 3, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 }
+  ];
+  procs_cast := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 1, reg_start = 0, reg_count = 4, inst_start = 0, inst_count = 4 }];
+  m_cast := CTIR_Module.{ procs = procs_cast[..], insts = ins_cast[..], reg_types = rts_cast[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  acast := [1] CTIR_Val.[CTIR_val_float(CTIR_TypeTag.F64, f64_bits(258.75))];
+  #assert CTIR_eval_proc(m_cast, 0, acast[..], ms[0..<0], ew[0..<0], 20).ret_val.bits == 2;
+  acast[0] = CTIR_val_float(CTIR_TypeTag.F64, f64_bits(1e100));
+  #assert CTIR_eval_proc(m_cast, 0, acast[..], ms[0..<0], ew[0..<0], 20).trap == CTIR_TrapKind.CAST_OUT_OF_RANGE;
+}
+
+#test "nested transactions, 3-deep calls, frame reclamation across loops, and non-zero slice register offsets" {
+  // 3-deep call chain: Proc 2 (entry) -> Proc 1 (mid, has local mem_slots) -> Proc 0 (leaf: reads/writes slice at non-zero reg indices!)
+  // Proc 2 loops 3 times calling Proc 1 inside nested TX_BEGIN (outer + inner), testing:
+  // - top == 2 in Proc 0 RET (`caller := vm.frames[top - 1]` -> frame 1!)
+  // - frame reclamation (`reg_used`, `obj_count`, `word_used`) across 3 loop iterations in a tight VM!
+  // - nested TX_BEGIN (depth 2): inner TX_ABORT / TX_COMMIT + outer TX_COMMIT / TX_ABORT on `ext_words[0]` AND first local reg `r_loc0`!
+  // Proc 1 writes 77 into local slot 0[0] and reads local slot 1[0] (must remain 0 -> proves cur_w += ms.len & p.mem_start + s & SLICE_MAKE offset 0!), AND Proc 0 is called with idx > 0 on a sub-slice with offset > 0 of ext slot 1 (word_start > 0)!
+  rts := [18] CTIR_TypeTag.[
+    // Proc 0 (leaf, reg_start 0, params 4: dummy u8, s slice, idx s64, delta s32; locals: r4 s32):
+    CTIR_TypeTag.U8, CTIR_TypeTag.SLICE, CTIR_TypeTag.S64, CTIR_TypeTag.S32, CTIR_TypeTag.S32,
+    // Proc 1 (mid, reg_start 5, params 3: s slice, idx s64, delta s32; locals: r3 u8, r4 slice, r5 s32, r6 s32, r7 slice, r8 s64):
+    CTIR_TypeTag.SLICE, CTIR_TypeTag.S64, CTIR_TypeTag.S32, CTIR_TypeTag.U8, CTIR_TypeTag.SLICE, CTIR_TypeTag.S32, CTIR_TypeTag.S32, CTIR_TypeTag.SLICE, CTIR_TypeTag.S64,
+    // Proc 2 (entry, reg_start 14, params 2: s slice, abort_outer bool; locals: r2 s32, r3 s64):
+    CTIR_TypeTag.SLICE, CTIR_TypeTag.BOOL, CTIR_TypeTag.S32, CTIR_TypeTag.S64
+  ];
+  ms := [3] CTIR_MemSlot.[
+    CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = 5, read_only = false }, // slot 0 has len=5 and U8 != S32 so p.mem_start - s overflows wd_b!
+    CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S32, len = 1, read_only = false },
+    CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S32, len = 2, read_only = false }
+  ];
+  cargs := [7] int.[
+    3, 0, 1, 2, // Proc 1 -> Proc 0 args: r3(u8), r0(slice), r1(idx), r2(delta)
+    0, 3, 2     // Proc 2 -> Proc 1 args: r0(slice), r3(idx), r2(delta)
+  ];
+  ins := [37] CTIR_Inst.[
+    // Proc 0 (leaf, insts 0..3): s[idx] += delta; return s[idx];
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S32, dst = 4, a = 1, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 4, a = 4, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 1, b = 2, c = 4 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 4 },
+    // Proc 1 (mid, insts 4..16): writes 77 to local slot 0[0], reads BOTH local slot 1[0] (w=0) AND slot 1[1] (w=1), calls Proc 0!
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 3, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S64, dst = 8, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S32, dst = 5, imm = 77 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = 7, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 7, b = 8, c = 5 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = 4, a = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S32, dst = 5, a = 4, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S64, dst = 8, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S32, dst = 6, a = 4, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 5, a = 5, b = 6 },
+    CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 6, a = 0, b = 0, c = 4 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 6, a = 6, b = 5 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 6 },
+    // Proc 2 (entry, insts 14..33, local PCs 0..19):
+    //   r2 = 10; r3 = 1;
+    //   TX_BEGIN (outer: saves ext words, r2=10, r3=1)
+    //     r2 = CALL Proc 1(s, r3=1, r2=10) -> s[1] becomes 60, r2=60
+    //     TX_BEGIN (inner #1: saves s[1]=60, r2=60, r3=1)
+    //       r3 = 0; r2 = CALL Proc 1(s, r3=0, r2=60) -> s[0] becomes 90, r2=90
+    //     TX_ABORT(-1) -> restores s[0]=30, r2=60, AND r3=1 (proving second local reg i=1 restored!)
+    //     TX_BEGIN (inner #2)
+    //       r2 = CALL Proc 1(s, r3=1, r2=60) -> s[1] becomes 120, r2=120
+    //     TX_COMMIT -> frees inner #2 tx_words & tx_regs!
+    //     TX_BEGIN (inner #3: requires TX_COMMIT above to have freed tx_word_used & tx_reg_used!)
+    //       r3 = 0; r2 = CALL Proc 1(s, r3=0, r2=5) -> s[0] becomes 35
+    //     TX_COMMIT
+    //     if abort_outer -> TX_ABORT(-1); BR 19
+    //     else -> TX_COMMIT; BR 19
+    //   19: RET r2 + r3 (cast)
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S32, dst = 2, imm = 10 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S64, dst = 3, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.TX_BEGIN },
+    CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 2, a = 1, b = 4, c = 3 },
+    CTIR_Inst.{ op = CTIR_Op.TX_BEGIN },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S64, dst = 3, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 2, a = 1, b = 4, c = 3 },
+    CTIR_Inst.{ op = CTIR_Op.TX_ABORT, a = -1 },
+    CTIR_Inst.{ op = CTIR_Op.TX_BEGIN },
+    CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 2, a = 1, b = 4, c = 3 },
+    CTIR_Inst.{ op = CTIR_Op.TX_COMMIT },
+    CTIR_Inst.{ op = CTIR_Op.TX_BEGIN },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S64, dst = 3, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CALL, type = CTIR_TypeTag.S32, dst = 2, a = 1, b = 4, c = 3 },
+    CTIR_Inst.{ op = CTIR_Op.TX_COMMIT },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 1, b = 16, c = 18 },
+    CTIR_Inst.{ op = CTIR_Op.TX_ABORT, a = -1 },
+    CTIR_Inst.{ op = CTIR_Op.BR, b = 19 },
+    CTIR_Inst.{ op = CTIR_Op.TX_COMMIT },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }
+  ];
+  procs := [3] CTIR_Proc.[
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 4, reg_start = 0, reg_count = 5, inst_start = 0, inst_count = 4, mem_start = 1, mem_count = 1 },
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 3, reg_start = 5, reg_count = 9, inst_start = 4, inst_count = 13, mem_start = 1, mem_count = 2 },
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 2, reg_start = 14, reg_count = 4, inst_start = 17, inst_count = 20 }
+  ];
+  m := CTIR_Module.{ procs = procs[..], insts = ins[..], reg_types = rts[..], mem_slots = ms[..], call_args = cargs[..] };
+  #assert CTIR_validate_module(m).ok;
+
+  // Two ext_slots so ext slot 1 has word_start = 1 > 0, and pass slice at offset = 1 > 0 of ext slot 1 (len 2, covering ew[2] and ew[3]), AND also mutate ew[0] separately!
+  es := [2] CTIR_MemSlot.[
+    CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S32, len = 1, read_only = false },
+    CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S32, len = 3, read_only = false }
+  ];
+  ew := [4] u64.[11, 22, 30, 50];
+
+  fr_b: [3] CTIR_Frame;
+  rg_b: [18] CTIR_Val;
+  ob_b: [5] CTIR_MemObj;
+  wd_b := [8] u64.[0, 0, 0, 0, 777, 777, 777, 777];
+  tf_b: [2] CTIR_TxFrame;
+  tw_b: [8] u64;
+  tr_b: [4] CTIR_Val;
+  st_b: [1] CTIR_VMState;
+
+  // 1) Outer commit via custom VM (and verify fr_b[0].caller_dst == -1!):
+  //    s = slice(mem_id=1, offset=1, len=2) -> s[0] is ew[2]=30, s[1] is ew[3]=50!
+  //    Call 1 (idx=1, delta=10): s[1] = 60, r2 = 60.
+  //    Inner #1 (aborted): s[0] = 90 -> rolled back to s[0] = 30, r2 = 60, r3 = 1!
+  //    Inner #2 (committed): Call(idx=r3=1, delta=60) -> s[1] = 120, r2 = 120!
+  //    Inner #3 (committed): r3 = 0, Call(idx=0, delta=120) -> s[0] = 150, r2 = 150!
+  p_args := [2] CTIR_Val.[CTIR_val_slice(1, 1, 2, CTIR_TypeTag.S32, false), CTIR_val_bool(false)];
+  vm := CTIR_Machine.{ frames = fr_b[..], regs = rg_b[..], objs = ob_b[..], words = wd_b[..], tx_frames = tf_b[..], tx_words = tw_b[..], tx_regs = tr_b[..], state = st_b[..] };
+  #assert CTIR_init_vm(m, vm, 2, p_args[..], es[..], ew[..], 300) && fr_b[0].caller_dst == -1;
+  while st_b[0].status == CTIR_Status.RUNNING { _ = CTIR_step(m, vm); }
+  #assert st_b[0].status == CTIR_Status.OK && st_b[0].ret_val.bits == 150 && wd_b[2] == 150 && wd_b[3] == 120;
+
+  // 2) Outer abort via CTIR_eval_proc: restores ew[2]==30, ew[3]==50, returns 10!
+  p_args[1] = CTIR_val_bool(true);
+  r_ab := CTIR_eval_proc(m, 2, p_args[..], es[..], ew[..], 300);
+  #assert r_ab.status == CTIR_Status.OK && r_ab.ret_val.bits == 10 && ew[2] == 30 && ew[3] == 50;
+
+  // 3) Outer commit via CTIR_eval_proc on mem_id=0 (updates ew[0]!) and mem_id=1 (updates ew[2..4]!), verifying ext_words[0..<count] copy-back!
+  p_args[1] = CTIR_val_bool(false);
+  r_cm := CTIR_eval_proc(m, 2, p_args[..], es[..], ew[..], 300);
+  #assert r_cm.status == CTIR_Status.OK && r_cm.ret_val.bits == 150 && ew[2] == 150 && ew[3] == 120;
+  es1 := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S32, len = 2, read_only = false }];
+  ew1 := [2] u64.[30, 50];
+  p_args0 := [2] CTIR_Val.[CTIR_val_slice(0, 0, 2, CTIR_TypeTag.S32, false), CTIR_val_bool(false)];
+  #assert CTIR_eval_proc(m, 2, p_args0[..], es1[..], ew1[..], 300).ret_val.bits == 150 && ew1[0] == 150 && ew1[1] == 120;
+
+  // 4) Verify exact capacity boundaries (-1 on each slice causes clean INVALID refusal!)
+  p_args[1] = CTIR_val_bool(true);
+  for cap_kind: 0..<6 {
+    vm_tight := CTIR_Machine.{ frames = fr_b[..], regs = rg_b[..], objs = ob_b[..], words = wd_b[..], tx_frames = tf_b[..], tx_words = tw_b[..], tx_regs = tr_b[..], state = st_b[..] };
+    if cap_kind == 0 { vm_tight.frames = fr_b[0..<2]; }
+    else if cap_kind == 1 { vm_tight.regs = rg_b[0..<17]; }
+    else if cap_kind == 2 { vm_tight.objs = ob_b[0..<4]; }
+    else if cap_kind == 3 { vm_tight.words = wd_b[0..<7]; }
+    else if cap_kind == 4 { vm_tight.tx_frames = tf_b[0..<1]; }
+    else { vm_tight.tx_words = tw_b[0..<7]; }
+    #assert CTIR_init_vm(m, vm_tight, 2, p_args[..], es[..], ew[..], 300);
+    while st_b[0].status == CTIR_Status.RUNNING { _ = CTIR_step(m, vm_tight); }
+    #assert st_b[0].status == CTIR_Status.INVALID;
+  }
+  vm_tr := CTIR_Machine.{ frames = fr_b[..], regs = rg_b[..], objs = ob_b[..], words = wd_b[..], tx_frames = tf_b[..], tx_words = tw_b[..], tx_regs = tr_b[0..<3], state = st_b[..] };
+  #assert CTIR_init_vm(m, vm_tr, 2, p_args[..], es[..], ew[..], 300);
+  while st_b[0].status == CTIR_Status.RUNNING { _ = CTIR_step(m, vm_tr); }
+  #assert st_b[0].status == CTIR_Status.INVALID;
+}
+
+#test "SLICE_SUB, SLICE_LEN, ASSERT, TRAP, void CALL/RET, and VM admission/canonical refusals" {
+  // Non-zero reg indices for SLICE_SUB, SLICE_LEN, ASSERT!
+  rts := [6] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.SLICE, CTIR_TypeTag.S64, CTIR_TypeTag.S64, CTIR_TypeTag.SLICE, CTIR_TypeTag.S64];
+  ins := [3] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = 4, a = 1, b = 2, c = 3 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 5, a = 4 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 4 }
+  ];
+  procs := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.SLICE, param_count = 4, reg_start = 0, reg_count = 6, inst_start = 0, inst_count = 3 }];
+  ms: [1] CTIR_MemSlot;
+  ca: [1] int;
+  m := CTIR_Module.{ procs = procs[..], insts = ins[..], reg_types = rts[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  es := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = 3, read_only = false }];
+  ew := [3] u64.[11, 22, 33];
+
+  // Empty slice argument (len == 0) accepted by CTIR_val_canonical; [3..<3] subslice produces offset 3, len 0; [1..<3] has SLICE_LEN == 2!
+  args := [4] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.U8, 0), CTIR_val_slice(0, 0, 3, CTIR_TypeTag.U8, false), CTIR_val_int(CTIR_TypeTag.S64, 3), CTIR_val_int(CTIR_TypeTag.S64, 3)];
+  r_sub := CTIR_eval_proc(m, 0, args[..], es[..], ew[..], 10);
+  #assert r_sub.status == CTIR_Status.OK && r_sub.ret_val.offset == 3 && r_sub.ret_val.len == 0;
+  args[2] = CTIR_val_int(CTIR_TypeTag.S64, 1);
+  procs[0].ret_type = CTIR_TypeTag.S64;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.RET, a = 5 };
+  #assert CTIR_eval_proc(m, 0, args[..], es[..], ew[..], 10).ret_val.bits == 2;
+  procs[0].ret_type = CTIR_TypeTag.SLICE;
+  ins[2] = CTIR_Inst.{ op = CTIR_Op.RET, a = 4 };
+  args[1] = CTIR_val_slice(0, 3, 0, CTIR_TypeTag.U8, false);
+  args[2] = CTIR_val_int(CTIR_TypeTag.S64, 0);
+  args[3] = CTIR_val_int(CTIR_TypeTag.S64, 0);
+  #assert CTIR_eval_proc(m, 0, args[..], es[..], ew[..], 10).status == CTIR_Status.OK;
+
+  args[1] = CTIR_val_slice(0, 0, 3, CTIR_TypeTag.U8, false);
+  args[2] = CTIR_val_int(CTIR_TypeTag.S64, 0xffffffffffffffff);
+  #assert CTIR_eval_proc(m, 0, args[..], es[..], ew[..], 10).trap == CTIR_TrapKind.SLICE_OUT_OF_BOUNDS;
+  args[2] = CTIR_val_int(CTIR_TypeTag.S64, 0);
+  args[3] = CTIR_val_int(CTIR_TypeTag.S64, 4);
+  #assert CTIR_eval_proc(m, 0, args[..], es[..], ew[..], 10).trap == CTIR_TrapKind.SLICE_OUT_OF_BOUNDS;
+  args[2] = CTIR_val_int(CTIR_TypeTag.S64, 2);
+  args[3] = CTIR_val_int(CTIR_TypeTag.S64, 1);
+  #assert CTIR_eval_proc(m, 0, args[..], es[..], ew[..], 10).trap == CTIR_TrapKind.SLICE_OUT_OF_BOUNDS;
+
+  // SLICE_MAKE offset == 0 check via load at index 0
+  rts_mk := [3] CTIR_TypeTag.[CTIR_TypeTag.S64, CTIR_TypeTag.SLICE, CTIR_TypeTag.U8];
+  ms_mk := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = 1 }];
+  ins_mk := [3] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = 1, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.U8, dst = 2, a = 1, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }
+  ];
+  procs_mk := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 1, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 3, mem_start = 0, mem_count = 1 }];
+  m_mk := CTIR_Module.{ procs = procs_mk[..], insts = ins_mk[..], reg_types = rts_mk[..], mem_slots = ms_mk[..], call_args = ca[0..<0] };
+  idx0 := [1] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.S64, 0)];
+  #assert CTIR_eval_proc(m_mk, 0, idx0[..], ms[0..<0], ew[0..<0], 10).status == CTIR_Status.OK;
+
+  // ASSERT (at non-zero reg 1), void CALL, TRAP, step budget
+  rts2 := [2] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.BOOL];
+  ins2 := [5] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.RET },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, a = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CALL, a = 0, b = 0, c = 0 },
+    CTIR_Inst.{ op = CTIR_Op.TRAP, imm = 13 },
+    CTIR_Inst.{ op = CTIR_Op.RET }
+  ];
+  procs2 := [2] CTIR_Proc.[
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, inst_start = 0, inst_count = 1 },
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 2, reg_start = 0, reg_count = 2, inst_start = 1, inst_count = 4 }
+  ];
+  m2 := CTIR_Module.{ procs = procs2[..], insts = ins2[..], reg_types = rts2[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  b_arg := [2] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.U8, 0), CTIR_val_bool(false)];
+  #assert CTIR_eval_proc(m2, 1, b_arg[..], ms[0..<0], ew[0..<0], 20).trap == CTIR_TrapKind.ASSERT_FAILED;
+  b_arg[1] = CTIR_val_bool(true);
+  #assert CTIR_eval_proc(m2, 1, b_arg[..], ms[0..<0], ew[0..<0], 20).trap == CTIR_TrapKind.UNREACHABLE;
+  #assert CTIR_eval_proc(m2, 1, b_arg[..], ms[0..<0], ew[0..<0], 0).status == CTIR_Status.STEP_BUDGET;
+  #assert CTIR_eval_proc(m2, 1, b_arg[..], ms[0..<0], ew[0..<0], 2).steps == 2;
+  ins2[3] = CTIR_Inst.{ op = CTIR_Op.RET };
+  #assert CTIR_eval_proc(m2, 1, b_arg[..], ms[0..<0], ew[0..<0], 20).status == CTIR_Status.OK;
+
+  // Escaping local slice refusal, read-only store refusal, elem_tag mismatch, store OOB before side effect (non-zero reg 1!)
+  rts_esc := [1] CTIR_TypeTag.[CTIR_TypeTag.SLICE];
+  ins_esc := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = 0, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 0 }
+  ];
+  procs_esc := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.SLICE, param_count = 0, reg_start = 0, reg_count = 1, inst_start = 0, inst_count = 2, mem_start = 0, mem_count = 1 }];
+  m_esc := CTIR_Module.{ procs = procs_esc[..], insts = ins_esc[..], reg_types = rts_esc[..], mem_slots = ms_mk[..], call_args = ca[0..<0] };
+  empty_args: [1] CTIR_Val;
+  #assert CTIR_eval_proc(m_esc, 0, empty_args[0..<0], ms[0..<0], ew[0..<0], 10).status == CTIR_Status.INVALID;
+
+  rts_rw := [4] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.SLICE, CTIR_TypeTag.S64, CTIR_TypeTag.U8];
+  ins_rw := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 1, b = 2, c = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET }
+  ];
+  procs_rw := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 4, reg_start = 0, reg_count = 4, inst_start = 0, inst_count = 2 }];
+  m_rw := CTIR_Module.{ procs = procs_rw[..], insts = ins_rw[..], reg_types = rts_rw[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  rw_args := [4] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.U8, 0), CTIR_val_slice(0, 0, 3, CTIR_TypeTag.U8, true), CTIR_val_int(CTIR_TypeTag.S64, 0), CTIR_val_int(CTIR_TypeTag.U8, 99)];
+  #assert CTIR_eval_proc(m_rw, 0, rw_args[..], es[..], ew[..], 10).status == CTIR_Status.INVALID && ew[0] == 11;
+  rw_args[1] = CTIR_val_slice(0, 0, 3, CTIR_TypeTag.U8, false);
+  rw_args[2] = CTIR_val_int(CTIR_TypeTag.S64, 3);
+  #assert CTIR_eval_proc(m_rw, 0, rw_args[..], es[..], ew[..], 10).trap == CTIR_TrapKind.INDEX_OUT_OF_BOUNDS && ew[0] == 11;
+  es_s32 := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S32, len = 3, read_only = false }];
+  rw_args[1] = CTIR_val_slice(0, 0, 3, CTIR_TypeTag.S32, false);
+  rw_args[2] = CTIR_val_int(CTIR_TypeTag.S64, 0);
+  #assert CTIR_eval_proc(m_rw, 0, rw_args[..], es_s32[..], ew[..], 10).status == CTIR_Status.INVALID;
+
+  ins_rw[0] = CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.U8, dst = 3, a = 1, b = 2 };
+  procs_rw[0].param_count = 3;
+  #assert CTIR_eval_proc(m_rw, 0, rw_args[0..<3], es_s32[..], ew[..], 10).status == CTIR_Status.INVALID;
+
+  // Default-initialized local register check (poisoned rg_buf must be cleared to tag = S32, bits = 0 by CTIR_alloc_frame!)
+  rts_def := [1] CTIR_TypeTag.[CTIR_TypeTag.S32];
+  ins_def := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.RET, a = 0 }];
+  procs_def := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 0, reg_start = 0, reg_count = 1, inst_start = 0, inst_count = 1 }];
+  m_def := CTIR_Module.{ procs = procs_def[..], insts = ins_def[..], reg_types = rts_def[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+
+  // CTIR_init_vm and CTIR_val_canonical exhaustive boundary tests
+  fr_buf: [2] CTIR_Frame;
+  rg_buf: [8] CTIR_Val;
+  rg_buf[0] = CTIR_Val.{ tag = CTIR_TypeTag.INVALID, bits = 999 };
+  ob_buf: [2] CTIR_MemObj;
+  #assert !CTIR_val_canonical(CTIR_Val.{ tag = CTIR_TypeTag.VOID }, ob_buf[0..<0]);
+  #assert !CTIR_val_canonical(CTIR_Val.{ tag = CTIR_TypeTag.INVALID }, ob_buf[0..<0]);
+  wd_buf: [3] u64;
+  tf_buf: [1] CTIR_TxFrame;
+  tw_buf: [2] u64;
+  tr_buf: [2] CTIR_Val;
+  st_buf: [1] CTIR_VMState;
+  vm_def := CTIR_Machine.{ frames = fr_buf[..], regs = rg_buf[..], objs = ob_buf[..], words = wd_buf[..], tx_frames = tf_buf[..], tx_words = tw_buf[..], tx_regs = tr_buf[..], state = st_buf[..] };
+  #assert CTIR_init_vm(m_def, vm_def, 0, empty_args[0..<0], ms[0..<0], ew[0..<0], 10);
+  #assert CTIR_step(m_def, vm_def) == CTIR_Status.OK && st_buf[0].ret_val.tag == CTIR_TypeTag.S32 && st_buf[0].ret_val.bits == 0;
+  vm := CTIR_Machine.{ frames = fr_buf[0..<0], regs = rg_buf[..], objs = ob_buf[..], words = wd_buf[..], tx_frames = tf_buf[..], tx_words = tw_buf[..], tx_regs = tr_buf[..], state = st_buf[0..<0] };
+  #assert !CTIR_init_vm(m2, vm, 0, empty_args[0..<0], ms[0..<0], ew[0..<0], 10);
+  #assert CTIR_step(m2, vm) == CTIR_Status.INVALID;
+
+  vm.state = st_buf[..];
+  #assert !CTIR_init_vm(m2, vm, 0, empty_args[0..<0], ms[0..<0], ew[0..<0], 10) && st_buf[0].status == CTIR_Status.INVALID;
+  #assert CTIR_step(m2, vm) == CTIR_Status.INVALID;
+
+  vm.frames = fr_buf[..];
+  #assert !CTIR_init_vm(m2, vm, -1, empty_args[0..<0], ms[0..<0], ew[0..<0], 10);
+  #assert !CTIR_init_vm(m2, vm, 2, empty_args[0..<0], ms[0..<0], ew[0..<0], 10);
+  #assert !CTIR_init_vm(m2, vm, 1, empty_args[0..<0], ms[0..<0], ew[0..<0], 10);
+
+  // ext_slots boundaries: exact fit (objs.count == 2, words.count == 3), len == 0, len == 65536 vs 65537, len == -1, non-scalar elem_type
+  es2 := [2] CTIR_MemSlot.[
+    CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = 0 },
+    CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = 3 }
+  ];
+  #assert CTIR_init_vm(m2, vm, 0, empty_args[0..<0], es2[..], ew[..], 10);
+  vm.objs = ob_buf[0..<1];
+  #assert !CTIR_init_vm(m2, vm, 0, empty_args[0..<0], es2[..], ew[..], 10);
+  vm.objs = ob_buf[..];
+  es_bad := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.SLICE, len = 0 }];
+  #assert !CTIR_init_vm(m2, vm, 0, empty_args[0..<0], es_bad[..], ew[0..<0], 10);
+  es_bad[0] = CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = -1 };
+  #assert !CTIR_init_vm(m2, vm, 0, empty_args[0..<0], es_bad[..], ew[0..<0], 10);
+  es_bad[0] = CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = 65537 };
+  big_w: [65537] u64;
+  vm.words = big_w[..];
+  #assert !CTIR_init_vm(m2, vm, 0, empty_args[0..<0], es_bad[..], big_w[..], 10);
+  es_bad[0] = CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = 65536 };
+  #assert CTIR_init_vm(m2, vm, 0, empty_args[0..<0], es_bad[..], big_w[0..<65536], 10);
+  vm.words = wd_buf[..];
+
+  bad_b := [2] CTIR_Val.[CTIR_Val.{ tag = CTIR_TypeTag.U8, bits = 256 }, CTIR_val_bool(true)];
+  #assert !CTIR_init_vm(m2, vm, 1, bad_b[..], ms[0..<0], ew[0..<0], 10);
+  bad_b[0] = CTIR_val_int(CTIR_TypeTag.U8, 0);
+  bad_b[1] = CTIR_Val.{ tag = CTIR_TypeTag.BOOL, bits = 2 };
+  #assert !CTIR_init_vm(m2, vm, 1, bad_b[..], ms[0..<0], ew[0..<0], 10);
+  bad_b[1] = CTIR_Val.{ tag = CTIR_TypeTag.BOOL, bits = 1, offset = 1 };
+  #assert !CTIR_init_vm(m2, vm, 1, bad_b[..], ms[0..<0], ew[0..<0], 10);
+  bad_b[1] = CTIR_Val.{ tag = CTIR_TypeTag.BOOL, bits = 1, mem_id = 0 };
+  #assert !CTIR_init_vm(m2, vm, 1, bad_b[..], ms[0..<0], ew[0..<0], 10);
+  bad_b[1] = CTIR_Val.{ tag = CTIR_TypeTag.BOOL, bits = 1, len = 1 };
+  #assert !CTIR_init_vm(m2, vm, 1, bad_b[..], ms[0..<0], ew[0..<0], 10);
+  bad_b[1] = CTIR_Val.{ tag = CTIR_TypeTag.BOOL, bits = 1, elem_tag = CTIR_TypeTag.U8 };
+  #assert !CTIR_init_vm(m2, vm, 1, bad_b[..], ms[0..<0], ew[0..<0], 10);
+  bad_b[1] = CTIR_Val.{ tag = CTIR_TypeTag.BOOL, bits = 1, read_only = true };
+  #assert !CTIR_init_vm(m2, vm, 1, bad_b[..], ms[0..<0], ew[0..<0], 10);
+
+  bad_ew := [3] u64.[11, 256, 33];
+  #assert !CTIR_init_vm(m_rw, vm, 0, rw_args[0..<3], es[..], bad_ew[..], 10);
+  #assert !CTIR_init_vm(m_rw, vm, 0, rw_args[0..<3], es[..], ew[0..<2], 10);
+  vm.words = wd_buf[0..<2];
+  #assert !CTIR_init_vm(m_rw, vm, 0, rw_args[0..<3], es[..], ew[..], 10);
+  vm.words = wd_buf[..];
+
+  es_ro := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = 3, read_only = true }];
+  bad_sl := [3] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.U8, 0), CTIR_val_slice(0, 0, 3, CTIR_TypeTag.U8, false), CTIR_val_int(CTIR_TypeTag.S64, 0)];
+  #assert !CTIR_init_vm(m_rw, vm, 0, bad_sl[..], es_ro[..], ew[..], 10);
+  bad_sl[1] = CTIR_val_slice(0, 0, 3, CTIR_TypeTag.U8, true);
+  #assert CTIR_init_vm(m_rw, vm, 0, bad_sl[..], es_ro[..], ew[..], 10);
+  bad_sl[1] = CTIR_Val.{ tag = CTIR_TypeTag.SLICE, bits = 1, mem_id = 0, offset = 0, len = 1, elem_tag = CTIR_TypeTag.U8, read_only = true };
+  #assert !CTIR_init_vm(m_rw, vm, 0, bad_sl[..], es_ro[..], ew[..], 10);
+  bad_sl[1] = CTIR_val_slice(-1, 0, 1, CTIR_TypeTag.U8, true);
+  #assert !CTIR_init_vm(m_rw, vm, 0, bad_sl[..], es_ro[..], ew[..], 10);
+  bad_sl[1] = CTIR_val_slice(1, 0, 1, CTIR_TypeTag.U8, true);
+  #assert !CTIR_init_vm(m_rw, vm, 0, bad_sl[..], es_ro[..], ew[..], 10);
+  bad_sl[1] = CTIR_val_slice(0, -1, 1, CTIR_TypeTag.U8, true);
+  #assert !CTIR_init_vm(m_rw, vm, 0, bad_sl[..], es_ro[..], ew[..], 10);
+  bad_sl[1] = CTIR_val_slice(0, 0, -1, CTIR_TypeTag.U8, true);
+  #assert !CTIR_init_vm(m_rw, vm, 0, bad_sl[..], es_ro[..], ew[..], 10);
+  bad_sl[1] = CTIR_val_slice(0, 2, 2, CTIR_TypeTag.U8, true);
+  #assert !CTIR_init_vm(m_rw, vm, 0, bad_sl[..], es_ro[..], ew[..], 10);
+  bad_sl[1] = CTIR_val_slice(0, 0, 1, CTIR_TypeTag.S32, true);
+  #assert !CTIR_init_vm(m_rw, vm, 0, bad_sl[..], es_ro[..], ew[..], 10);
+}

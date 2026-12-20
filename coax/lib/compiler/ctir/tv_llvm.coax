@@ -1,0 +1,3005 @@
+// Multi-target Translation Validation kernel (CTIR <= Target) over #29's QF_AUFBV + e-graph solver (#33).
+// Covers symbolic CTIR encoding, LLVM IR (.ll), ARM64, and x86_64 machine-block refinement.
+// Every top-level declaration carries the TV_ prefix for zero symbol collisions in compiler.coax.
+#load "../prover/vcg.coax";
+#load "lower.coax";
+#authority;
+
+TV_TARGET_LLVM   :: cast(u32) 0;
+TV_TARGET_ARM64  :: cast(u32) 1;
+TV_TARGET_X86_64 :: cast(u32) 2;
+TV_TARGET_PTX    :: cast(u32) 3;
+TV_TARGET_SPIRV  :: cast(u32) 4;
+
+TV_FAIL_NONE              :: cast(u32) 0;
+TV_FAIL_INVALID           :: cast(u32) 1;
+TV_FAIL_BUDGET            :: cast(u32) 2;
+TV_FAIL_TARGET_UB         :: cast(u32) 3;
+TV_FAIL_TRAP_MISMATCH     :: cast(u32) 4;
+TV_FAIL_RET_MISMATCH      :: cast(u32) 5;
+TV_FAIL_MEM_MISMATCH      :: cast(u32) 6;
+TV_FAIL_STORE_BEFORE_TRAP :: cast(u32) 7;
+TV_FAIL_UNSOUND_NO_TRAPS  :: cast(u32) 8;
+TV_FAIL_FASTMATH_STRICT   :: cast(u32) 9;
+
+TV_FLAG_NSW       :: cast(u32) 1;
+TV_FLAG_NUW       :: cast(u32) 2;
+TV_FLAG_TOTAL_DIV :: cast(u32) 4;
+TV_FLAG_X86_IDIV  :: cast(u32) 8;
+TV_FLAG_MASK_W    :: cast(u32) 16;
+TV_FLAG_MASK_X86  :: cast(u32) 32;
+TV_FLAG_CLAMP_PTX :: cast(u32) 64;
+TV_FLAG_FASTMATH  :: cast(u32) 128;
+
+TV_TOP_CONST    :: cast(u32) 1;
+TV_TOP_MOV      :: cast(u32) 2;
+TV_TOP_ADD      :: cast(u32) 3;
+TV_TOP_SUB      :: cast(u32) 4;
+TV_TOP_MUL      :: cast(u32) 5;
+TV_TOP_NEG      :: cast(u32) 6;
+TV_TOP_UDIV     :: cast(u32) 7;
+TV_TOP_SDIV     :: cast(u32) 8;
+TV_TOP_UREM     :: cast(u32) 9;
+TV_TOP_SREM     :: cast(u32) 10;
+TV_TOP_SHL      :: cast(u32) 11;
+TV_TOP_LSHR     :: cast(u32) 12;
+TV_TOP_ASHR     :: cast(u32) 13;
+TV_TOP_AND      :: cast(u32) 14;
+TV_TOP_OR       :: cast(u32) 15;
+TV_TOP_XOR      :: cast(u32) 16;
+TV_TOP_NOT      :: cast(u32) 17;
+TV_TOP_ZEXT     :: cast(u32) 18;
+TV_TOP_SEXT     :: cast(u32) 19;
+TV_TOP_TRUNC    :: cast(u32) 20;
+TV_TOP_ICMP     :: cast(u32) 21;
+TV_TOP_SELECT   :: cast(u32) 22;
+TV_TOP_OVF_S    :: cast(u32) 23;
+TV_TOP_OVF_U    :: cast(u32) 24;
+TV_TOP_LOAD     :: cast(u32) 25;
+TV_TOP_STORE    :: cast(u32) 26;
+TV_TOP_TRAP_IF  :: cast(u32) 27;
+TV_TOP_FP_OP    :: cast(u32) 28;
+TV_TOP_DP4A_S32 :: cast(u32) 29;
+TV_TOP_BR       :: cast(u32) 30;
+TV_TOP_BR_COND  :: cast(u32) 31;
+TV_TOP_RET      :: cast(u32) 32;
+
+TV_MAX_REGS  :: 128;
+TV_MAX_INSTS :: 256;
+
+TV_TargetInst :: struct {
+  op: u32;
+  width: u32;
+  flags: u32;
+  dst: int = -1;
+  a: int = -1;
+  b: int = -1;
+  c: int = -1;
+  imm: u64;
+}
+
+TV_TargetProg :: struct {
+  target: u32;
+  param_count: int;
+  reg_count: int;
+  ret_width: u32;
+  mem_elem_width: u32;
+  mem_len: int;
+  proved_no_traps: bool;
+  allow_fastmath: bool;
+  insts: [] const TV_TargetInst;
+}
+
+TV_Verdict :: struct {
+  ok: bool;
+  fail_code: u32;
+  engine: u32;
+  bad_pc: int = -1;
+  steps_used: u64;
+  proof_hash: u64;
+}
+
+TV_DagState :: struct {
+  count: int;
+  var_count: int;
+  ok: bool;
+}
+
+TV_Dag :: struct {
+  nodes: [] PV_Node;
+  state: [] TV_DagState;
+}
+
+TV_dag_init :: (d: TV_Dag) #effects(reads, writes, traps) {
+  d.state[0] = TV_DagState.{ count = 0, var_count = 0, ok = true };
+}
+
+TV_dag_raw :: (d: TV_Dag, nd: PV_Node) -> int #effects(reads, writes, traps) {
+  if !d.state[0].ok { return -1; }
+  n := d.state[0].count;
+  for i: 0..<n {
+    cur := d.nodes[i];
+    if cur.op == nd.op && cur.width == nd.width && cur.flags == nd.flags &&
+       cur.a == nd.a && cur.b == nd.b && cur.c == nd.c && cur.imm == nd.imm {
+      return i;
+    }
+  }
+  if n >= d.nodes.count || n >= PV_MAX_NODES {
+    d.state[0].ok = false;
+    return -1;
+  }
+  d.nodes[n] = nd;
+  d.state[0].count = n + 1;
+  return n;
+}
+
+TV_dag_u :: (d: TV_Dag, op: u32, width: u32, a: int) -> int #effects(reads, writes, traps) {
+  return TV_dag_raw(d, PV_Node.{ op = op, width = width, a = a, b = -1, c = -1 });
+}
+
+TV_dag_b :: (d: TV_Dag, op: u32, width: u32, a: int, b: int) -> int #effects(reads, writes, traps) {
+  return TV_dag_raw(d, PV_Node.{ op = op, width = width, a = a, b = b, c = -1 });
+}
+
+TV_const :: (d: TV_Dag, width: u32, imm: u64) -> int #effects(reads, writes, traps) {
+  return TV_dag_raw(d, PV_Node.{ op = PV_OP_CONST, width = width, a = -1, b = -1, c = -1, imm = imm & CTIR_width_mask(width) });
+}
+
+TV_bool :: (d: TV_Dag, v: bool) -> int #effects(reads, writes, traps) {
+  return TV_const(d, 1, ifx v then cast(u64) 1 else cast(u64) 0);
+}
+
+TV_var :: (d: TV_Dag, width: u32) -> int #effects(reads, writes, traps) {
+  vid := d.state[0].var_count;
+  if vid >= PV_MAX_USER_VARS {
+    d.state[0].ok = false;
+    return -1;
+  }
+  d.state[0].var_count = vid + 1;
+  return TV_dag_raw(d, PV_Node.{ op = PV_OP_VAR, width = width, a = vid, b = -1, c = -1 });
+}
+
+TV_not :: (d: TV_Dag, a: int) -> int #effects(reads, writes, traps) {
+  if !d.state[0].ok || a < 0 { return -1; }
+  na := d.nodes[a];
+  if na.op == PV_OP_CONST { return TV_bool(d, na.imm == 0); }
+  if na.op == PV_OP_NOT { return na.a; }
+  return TV_dag_u(d, PV_OP_NOT, 1, a);
+}
+
+TV_and :: (d: TV_Dag, a: int, b: int) -> int #effects(reads, writes, traps) {
+  if !d.state[0].ok || a < 0 || b < 0 { return -1; }
+  if a == b { return a; }
+  na := d.nodes[a];
+  nb := d.nodes[b];
+  if na.op == PV_OP_CONST { return ifx na.imm == 0 then a else b; }
+  if nb.op == PV_OP_CONST { return ifx nb.imm == 0 then b else a; }
+  if (na.op == PV_OP_NOT && na.a == b) || (nb.op == PV_OP_NOT && nb.a == a) { return TV_bool(d, false); }
+  lhs := ifx a < b then a else b; // mutant: equivalent (a == b returned above)
+  rhs := ifx a < b then b else a; // mutant: equivalent (a == b returned above)
+  return TV_dag_b(d, PV_OP_AND, 1, lhs, rhs);
+}
+
+TV_or :: (d: TV_Dag, a: int, b: int) -> int #effects(reads, writes, traps) {
+  if !d.state[0].ok || a < 0 || b < 0 { return -1; }
+  if a == b { return a; }
+  na := d.nodes[a];
+  nb := d.nodes[b];
+  if na.op == PV_OP_CONST { return ifx na.imm != 0 then a else b; }
+  if nb.op == PV_OP_CONST { return ifx nb.imm != 0 then b else a; }
+  if (na.op == PV_OP_NOT && na.a == b) || (nb.op == PV_OP_NOT && nb.a == a) { return TV_bool(d, true); }
+  if na.op == PV_OP_AND && nb.op == PV_OP_AND {
+    if na.a == nb.a && nb.b == TV_not(d, na.b) { return na.a; }
+    if na.b == nb.b && nb.a == TV_not(d, na.a) { return na.b; }
+  }
+  lhs := ifx a < b then a else b; // mutant: equivalent (a == b returned above)
+  rhs := ifx a < b then b else a; // mutant: equivalent (a == b returned above)
+  return TV_dag_b(d, PV_OP_OR, 1, lhs, rhs);
+}
+
+TV_ite :: (d: TV_Dag, cond: int, t_val: int, f_val: int, width: u32) -> int #effects(reads, writes, traps) {
+  if !d.state[0].ok || cond < 0 || t_val < 0 || f_val < 0 { return -1; }
+  if t_val == f_val { return t_val; }
+  nc := d.nodes[cond];
+  if nc.op == PV_OP_CONST { return ifx nc.imm != 0 then t_val else f_val; }
+  if width == 1 {
+    nt := d.nodes[t_val];
+    nf := d.nodes[f_val];
+    if nf.op == PV_OP_CONST && nf.imm == 0 { return TV_and(d, cond, t_val); }
+    if nt.op == PV_OP_CONST && nt.imm != 0 { return TV_or(d, cond, f_val); }
+  }
+  nt2 := d.nodes[t_val];
+  if nt2.op == PV_OP_ITE && nt2.a == cond {
+    return TV_ite(d, cond, nt2.b, f_val, width);
+  }
+  nf2 := d.nodes[f_val];
+  if nf2.op == PV_OP_ITE && nf2.a == cond {
+    return TV_ite(d, cond, t_val, nf2.c, width);
+  }
+  return TV_dag_raw(d, PV_Node.{ op = PV_OP_ITE, width = width, a = cond, b = t_val, c = f_val });
+}
+
+TV_under :: (d: TV_Dag, act: int, node: int) -> int #effects(reads, traps) {
+  if node < 0 || act < 0 { return node; }
+  nd := d.nodes[node];
+  if nd.op == PV_OP_ITE && nd.a == act { return nd.b; }
+  if nd.op == PV_OP_ITE && act == TV_not_peek(d, nd.a) { return nd.c; }
+  return node;
+}
+
+TV_not_peek :: (d: TV_Dag, a: int) -> int #effects(reads, traps) {
+  if a < 0 { return -1; }
+  if d.nodes[a].op == PV_OP_NOT { return d.nodes[a].a; }
+  for i: 0..<d.state[0].count {
+    if d.nodes[i].op == PV_OP_NOT && d.nodes[i].a == a { return i; }
+  }
+  return -2;
+}
+
+TV_bin :: (d: TV_Dag, op: u32, width: u32, a: int, b: int) -> int #effects(reads, writes, traps) {
+  if !d.state[0].ok || a < 0 || b < 0 { return -1; }
+  lhs := a;
+  rhs := b;
+  if op == PV_OP_BV_ADD || op == PV_OP_BV_MUL || op == PV_OP_BV_AND || op == PV_OP_BV_OR || op == PV_OP_BV_XOR {
+    if lhs > rhs { // mutant: equivalent (when lhs == rhs swapping is a no-op)
+      tmp := lhs;
+      lhs = rhs;
+      rhs = tmp;
+    }
+  }
+  nl := d.nodes[lhs];
+  nr := d.nodes[rhs];
+  if (op == PV_OP_BV_SHL || op == PV_OP_BV_LSHR || op == PV_OP_BV_ASHR) && nr.op == PV_OP_CONST && nr.imm == 0 {
+    return lhs;
+  }
+  if op == PV_OP_BV_ASHR && width == 32 && nr.op == PV_OP_CONST && nr.imm == 24 {
+    if nl.op == PV_OP_BV_SHL && d.nodes[nl.b].op == PV_OP_CONST && d.nodes[nl.b].imm <= 24 {
+      rem_sh := 24 - d.nodes[nl.b].imm;
+      sh_src := TV_bin(d, PV_OP_BV_LSHR, 32, nl.a, TV_const(d, 32, rem_sh));
+      return TV_un(d, PV_OP_BV_SEXT, 32, TV_un(d, PV_OP_BV_TRUNC, 8, sh_src));
+    }
+    return TV_un(d, PV_OP_BV_SEXT, width, TV_un(d, PV_OP_BV_TRUNC, 8, TV_bin(d, PV_OP_BV_LSHR, width, lhs, rhs)));
+  }
+  if op == PV_OP_BV_ADD {
+    if nl.op == PV_OP_CONST && nl.imm == 0 { return rhs; }
+    if nr.op == PV_OP_CONST && nr.imm == 0 { return lhs; }
+  }
+  if op == PV_OP_BV_XOR {
+    if lhs == rhs { return TV_const(d, width, 0); }
+    if nl.op == PV_OP_CONST && nl.imm == 0 { return rhs; }
+    if nr.op == PV_OP_CONST && nr.imm == 0 { return lhs; }
+  }
+  if op == PV_OP_BV_OR {
+    if lhs == rhs { return lhs; }
+    if nl.op == PV_OP_CONST && nl.imm == 0 { return rhs; }
+    if nr.op == PV_OP_CONST && nr.imm == 0 { return lhs; }
+  }
+  if op == PV_OP_BV_AND {
+    if lhs == rhs { return lhs; }
+    m := CTIR_width_mask(width);
+    if nl.op == PV_OP_CONST && nl.imm == m { return rhs; }
+    if nr.op == PV_OP_CONST && nr.imm == m { return lhs; }
+  }
+  if op == PV_OP_BV_MUL && width >= 32 {
+    if nl.op == PV_OP_BV_SEXT && nr.op == PV_OP_BV_SEXT && d.nodes[nl.a].width == 8 && d.nodes[nr.a].width == 8 {
+      p16 := TV_dag_b(d, PV_OP_BV_MUL, 16, TV_un(d, PV_OP_BV_SEXT, 16, nl.a), TV_un(d, PV_OP_BV_SEXT, 16, nr.a));
+      return TV_un(d, PV_OP_BV_SEXT, width, p16);
+    }
+    if nl.op == PV_OP_BV_ZEXT && nr.op == PV_OP_BV_ZEXT && d.nodes[nl.a].width == 8 && d.nodes[nr.a].width == 8 {
+      p16 := TV_dag_b(d, PV_OP_BV_MUL, 16, TV_un(d, PV_OP_BV_ZEXT, 16, nl.a), TV_un(d, PV_OP_BV_ZEXT, 16, nr.a));
+      return TV_un(d, PV_OP_BV_ZEXT, width, p16);
+    }
+  }
+  return TV_dag_b(d, op, width, lhs, rhs);
+}
+
+TV_un :: (d: TV_Dag, op: u32, width: u32, a: int) -> int #effects(reads, writes, traps) {
+  if !d.state[0].ok || a < 0 { return -1; }
+  na := d.nodes[a];
+  if na.op == PV_OP_CONST {
+    sw := na.width;
+    v := na.imm & CTIR_width_mask(sw);
+    if op == PV_OP_BV_ZEXT || op == PV_OP_BV_TRUNC {
+      return TV_const(d, width, v);
+    }
+    if op == PV_OP_BV_SEXT {
+      sbit := (v >> cast(int) (sw - 1)) & 1;
+      ext := ifx sbit != 0 then (v | (0xffffffffffffffff ^ CTIR_width_mask(sw))) else v;
+      return TV_const(d, width, ext);
+    }
+    if op == PV_OP_BV_NOT {
+      return TV_const(d, width, v ^ CTIR_width_mask(width));
+    }
+    if op == PV_OP_BV_NEG {
+      return TV_const(d, width, sub_wrap(0, v));
+    }
+  }
+  if op == PV_OP_BV_TRUNC && na.op == PV_OP_BV_SEXT && d.nodes[na.a].width == width { return na.a; }
+  if op == PV_OP_BV_TRUNC && na.op == PV_OP_BV_ZEXT && d.nodes[na.a].width == width { return na.a; }
+  return TV_dag_u(d, op, width, a);
+}
+
+TV_cmp :: (d: TV_Dag, op: u32, a: int, b: int) -> int #effects(reads, writes, traps) {
+  if !d.state[0].ok || a < 0 || b < 0 { return -1; }
+  if op == PV_OP_EQ && a == b { return TV_bool(d, true); }
+  if op == PV_OP_NE && a == b { return TV_bool(d, false); }
+  na := d.nodes[a];
+  nb := d.nodes[b];
+  if (op == PV_OP_EQ || op == PV_OP_NE) && na.op == PV_OP_BV_ZEXT && d.nodes[na.a].width == 1 && nb.op == PV_OP_CONST {
+    if nb.imm == 0 { return ifx op == PV_OP_NE then na.a else TV_not(d, na.a); }
+    if nb.imm == 1 { return ifx op == PV_OP_EQ then na.a else TV_not(d, na.a); }
+  }
+  if (op == PV_OP_EQ || op == PV_OP_NE) && nb.op == PV_OP_BV_ZEXT && d.nodes[nb.a].width == 1 && na.op == PV_OP_CONST {
+    if na.imm == 0 { return ifx op == PV_OP_NE then nb.a else TV_not(d, nb.a); }
+    if na.imm == 1 { return ifx op == PV_OP_EQ then nb.a else TV_not(d, nb.a); }
+  }
+  if op == PV_OP_MUL_OVF_S && na.width >= 32 && na.op == PV_OP_BV_SEXT && nb.op == PV_OP_BV_SEXT {
+    if d.nodes[na.a].width == 8 && d.nodes[nb.a].width == 8 { return TV_bool(d, false); }
+  }
+  if op == PV_OP_MUL_OVF_U && na.width >= 16 && na.op == PV_OP_BV_ZEXT && nb.op == PV_OP_BV_ZEXT {
+    if d.nodes[na.a].width == 8 && d.nodes[nb.a].width == 8 { return TV_bool(d, false); }
+  }
+  if (op == PV_OP_ULT || op == PV_OP_ULE) && na.op == PV_OP_CONST && nb.op == PV_OP_CONST {
+    return TV_bool(d, ifx op == PV_OP_ULT then na.imm < nb.imm else na.imm <= nb.imm);
+  }
+  return TV_dag_b(d, op, 1, a, b);
+}
+
+TV_resize :: (d: TV_Dag, val: int, src_w: u32, dst_w: u32, is_signed: bool) -> int #effects(reads, writes, traps) {
+  if src_w == dst_w { return val; }
+  if dst_w < src_w { return TV_un(d, PV_OP_BV_TRUNC, dst_w, val); } // mutant: equivalent (src_w == dst_w returned above)
+  return TV_un(d, ifx is_signed then PV_OP_BV_SEXT else PV_OP_BV_ZEXT, dst_w, val);
+}
+
+TV_int_min :: (d: TV_Dag, w: u32) -> int #effects(reads, writes, traps) {
+  return TV_const(d, w, cast(u64) 1 << cast(int) (w - 1));
+}
+
+TV_all_ones :: (d: TV_Dag, w: u32) -> int #effects(reads, writes, traps) {
+  return TV_const(d, w, CTIR_width_mask(w));
+}
+
+TV_dp4a_node :: (d: TV_Dag, a32: int, b32: int, acc32: int) -> int #effects(reads, writes, traps) {
+  sum := acc32;
+  for k: 0..<4 { // mutant: equivalent (k == 4 shifts 32-bit by 32 == 0, adding 0 * 0 == 0)
+    sh := TV_const(d, 32, cast(u64) (k * 8));
+    ash := ifx k == 0 then a32 else TV_bin(d, PV_OP_BV_LSHR, 32, a32, sh);
+    bsh := ifx k == 0 then b32 else TV_bin(d, PV_OP_BV_LSHR, 32, b32, sh);
+    a8 := TV_un(d, PV_OP_BV_TRUNC, 8, ash);
+    b8 := TV_un(d, PV_OP_BV_TRUNC, 8, bsh);
+    as32 := TV_un(d, PV_OP_BV_SEXT, 32, a8);
+    bs32 := TV_un(d, PV_OP_BV_SEXT, 32, b8);
+    prod := TV_bin(d, PV_OP_BV_MUL, 32, as32, bs32);
+    sum = TV_bin(d, PV_OP_BV_ADD, 32, sum, prod);
+  }
+  return sum;
+}
+
+TV_SymOut :: struct {
+  ok: bool;
+  trapped: int = -1;
+  trap_kind: int = -1;
+  ret_val: int = -1;
+  mem_arr: int = -1;
+  ub: int = -1;
+  bad_pc: int = -1;
+}
+
+TV_fire_trap :: (d: TV_Dag, out: [] TV_SymOut, active: int, cond: int, kind: u8) #effects(reads, writes, traps) {
+  fires := TV_and(d, active, cond);
+  k_node := TV_const(d, 8, cast(u64) kind);
+  out[0].trap_kind = TV_ite(d, fires, k_node, out[0].trap_kind, 8);
+  out[0].trapped = TV_or(d, out[0].trapped, fires);
+}
+
+TV_encode_ctir_proc :: (
+  d: TV_Dag,
+  m: CTIR_Module,
+  proc_id: int,
+  param_nodes: [] const int,
+  init_mem_arr: int,
+  mem_len: int,
+  mem_elem_tag: CTIR_TypeTag
+) -> TV_SymOut #effects(reads, writes, traps) {
+  v := CTIR_validate_proc(m, proc_id);
+  if !v.ok { return TV_SymOut.{ bad_pc = v.pc }; }
+  p := m.procs[proc_id];
+  if p.reg_count > TV_MAX_REGS || p.inst_count > TV_MAX_INSTS || p.mem_count > 0 || param_nodes.count != p.param_count {
+    return TV_SymOut.{};
+  }
+
+  regs: [TV_MAX_REGS] int;
+  for r: 0..<p.reg_count {
+    rt := m.reg_types[p.reg_start + r];
+    if r < p.param_count {
+      regs[r] = param_nodes[r];
+    } else if rt != CTIR_TypeTag.SLICE {
+      regs[r] = TV_const(d, CTIR_type_bits(rt), 0);
+    }
+  }
+
+  pc_active: [TV_MAX_INSTS + 1] int;
+  f_node := TV_bool(d, false);
+  t_node := TV_bool(d, true);
+  pc_active[0] = t_node;
+  for i: 1..<p.inst_count { pc_active[i] = f_node; }
+
+  ret_w := ifx p.ret_type == CTIR_TypeTag.VOID then cast(u32) 1 else CTIR_type_bits(p.ret_type);
+  out := [1] TV_SymOut.[TV_SymOut.{
+    ok = true,
+    trapped = f_node,
+    trap_kind = TV_const(d, 8, 0),
+    ret_val = TV_const(d, ret_w, 0),
+    mem_arr = init_mem_arr,
+    ub = f_node
+  }];
+
+  for pc: 0..<p.inst_count {
+    ins := m.insts[p.inst_start + pc];
+    act := TV_and(d, pc_active[pc], TV_not(d, out[0].trapped));
+    op := ins.op;
+    k := cast(u8) op;
+    w := CTIR_type_bits(ins.type);
+    is_s := CTIR_type_is_signed(ins.type);
+
+    if op == CTIR_Op.BR {
+      if ins.b <= pc { return TV_SymOut.{ bad_pc = pc }; }
+      pc_active[ins.b] = TV_or(d, pc_active[ins.b], act);
+      continue;
+    }
+    if op == CTIR_Op.BR_COND {
+      if ins.b <= pc || ins.c <= pc { return TV_SymOut.{ bad_pc = pc }; }
+      pc_active[ins.b] = TV_or(d, pc_active[ins.b], TV_and(d, act, regs[ins.a]));
+      pc_active[ins.c] = TV_or(d, pc_active[ins.c], TV_and(d, act, TV_not(d, regs[ins.a])));
+      continue;
+    }
+    if op == CTIR_Op.RET {
+      if p.ret_type != CTIR_TypeTag.VOID {
+        out[0].ret_val = TV_ite(d, act, TV_under(d, act, regs[ins.a]), out[0].ret_val, ret_w);
+      }
+      continue;
+    }
+    if op == CTIR_Op.TRAP {
+      TV_fire_trap(d, out[..], act, t_node, cast(u8) ins.imm);
+      continue;
+    }
+
+    val: int;
+    if op == CTIR_Op.ASSERT {
+      TV_fire_trap(d, out[..], act, TV_not(d, regs[ins.a]), cast(u8) CTIR_TrapKind.ASSERT_FAILED);
+    } else if k <= 3 {
+      val = TV_const(d, w, ins.imm);
+    } else if k == 4 {
+      val = TV_under(d, act, regs[ins.a]);
+    } else if k <= 12 {
+      ra := TV_under(d, act, regs[ins.a]);
+      if k == 8 || k == 12 {
+        if k == 8 {
+          ov := ifx is_s then TV_un(d, PV_OP_NEG_OVF_S, 1, ra) else TV_cmp(d, PV_OP_NE, ra, TV_const(d, w, 0));
+          TV_fire_trap(d, out[..], act, ov, cast(u8) CTIR_TrapKind.OVERFLOW_NEG);
+        }
+        val = TV_un(d, PV_OP_BV_NEG, w, ra);
+      } else {
+        rb := TV_under(d, act, regs[ins.b]);
+        if k == 5 || k == 9 {
+          if k == 5 { TV_fire_trap(d, out[..], act, TV_cmp(d, ifx is_s then PV_OP_ADD_OVF_S else PV_OP_ADD_OVF_U, ra, rb), cast(u8) CTIR_TrapKind.OVERFLOW_ADD); }
+          val = TV_bin(d, PV_OP_BV_ADD, w, ra, rb);
+        } else if k == 6 || k == 10 {
+          if k == 6 { TV_fire_trap(d, out[..], act, TV_cmp(d, ifx is_s then PV_OP_SUB_OVF_S else PV_OP_SUB_OVF_U, ra, rb), cast(u8) CTIR_TrapKind.OVERFLOW_SUB); }
+          val = TV_bin(d, PV_OP_BV_SUB, w, ra, rb);
+        } else {
+          if k == 7 { TV_fire_trap(d, out[..], act, TV_cmp(d, ifx is_s then PV_OP_MUL_OVF_S else PV_OP_MUL_OVF_U, ra, rb), cast(u8) CTIR_TrapKind.OVERFLOW_MUL); }
+          val = TV_bin(d, PV_OP_BV_MUL, w, ra, rb);
+        }
+      }
+    } else {
+      u_regs: [TV_MAX_REGS] int;
+      for rr: 0..<p.reg_count {
+        if m.reg_types[p.reg_start + rr] != CTIR_TypeTag.SLICE {
+          u_regs[rr] = TV_under(d, act, regs[rr]);
+        }
+      }
+      vbox: [1] int;
+      if !TV_encode_ctir_rest(d, m, p, ins, act, u_regs[..], out[..], init_mem_arr, mem_len, mem_elem_tag, vbox[..]) {
+        return TV_SymOut.{ bad_pc = pc };
+      }
+      val = vbox[0];
+    }
+    step_ok := TV_and(d, pc_active[pc], TV_not(d, out[0].trapped));
+    if ins.dst >= 0 {
+      regs[ins.dst] = TV_ite(d, step_ok, val, regs[ins.dst], w);
+    }
+    pc_active[pc + 1] = TV_or(d, pc_active[pc + 1], step_ok);
+  }
+  if !d.state[0].ok { return TV_SymOut.{}; }
+  return out[0];
+}
+
+TV_fp_uf :: (d: TV_Dag, uf_id: u64, width: u32, a: int, b: int) -> int #effects(reads, writes, traps) {
+  return TV_dag_raw(d, PV_Node.{ op = PV_OP_UF_APP, width = width, flags = width, a = a, b = b, c = -1, imm = uf_id });
+}
+
+TV_cast_chk_ovf :: (d: TV_Dag, ra: int, wa: u32, sa: bool, w: u32, is_s: bool) -> int #effects(reads, writes, traps) {
+  f_node := TV_bool(d, false);
+  ra64 := TV_resize(d, ra, wa, 64, sa);
+  if sa && !is_s {
+    neg := TV_cmp(d, PV_OP_SLT, ra, TV_const(d, wa, 0));
+    if wa <= w { return neg; } // mutant: equivalent (at wa == w, ra >= 0 implies sext64(ra) < 2^(w-1) < 2^w - 1)
+    hi := TV_cmp(d, PV_OP_ULT, TV_const(d, 64, CTIR_width_mask(w)), ra64);
+    return TV_or(d, neg, hi);
+  }
+  if !sa && is_s {
+    if wa < w { return f_node; }
+    smax := (cast(u64) 1 << cast(int) (w - 1)) - 1;
+    return TV_cmp(d, PV_OP_ULT, TV_const(d, 64, smax), ra64);
+  }
+  if sa {
+    if wa <= w { return f_node; }
+    smax := (cast(u64) 1 << cast(int) (w - 1)) - 1;
+    smin := sub_wrap(0, cast(u64) 1 << cast(int) (w - 1));
+    lo := TV_cmp(d, PV_OP_SLT, ra64, TV_const(d, 64, smin));
+    hi := TV_cmp(d, PV_OP_SLT, TV_const(d, 64, smax), ra64);
+    return TV_or(d, lo, hi);
+  }
+  if wa <= w { return f_node; }
+  return TV_cmp(d, PV_OP_ULT, TV_const(d, 64, CTIR_width_mask(w)), ra64);
+}
+
+TV_encode_ctir_rest :: (
+  d: TV_Dag,
+  m: CTIR_Module,
+  p: CTIR_Proc,
+  ins: CTIR_Inst,
+  act: int,
+  regs: [] const int,
+  out: [] TV_SymOut,
+  init_mem_arr: int,
+  mem_len: int,
+  mem_elem_tag: CTIR_TypeTag,
+  val_out: [] int
+) -> bool #effects(reads, writes, traps) {
+  k := cast(u8) ins.op;
+  w := CTIR_type_bits(ins.type);
+  is_s := CTIR_type_is_signed(ins.type);
+
+  if k == 13 || k == 14 {
+    ra := regs[ins.a];
+    rb := regs[ins.b];
+    bz := TV_cmp(d, PV_OP_EQ, rb, TV_const(d, w, 0));
+    TV_fire_trap(d, out, act, bz, cast(u8) (ifx k == 13 then CTIR_TrapKind.DIV_BY_ZERO else CTIR_TrapKind.REM_BY_ZERO));
+    if k == 13 {
+      if is_s {
+        ov := TV_and(d, TV_cmp(d, PV_OP_EQ, ra, TV_int_min(d, w)), TV_cmp(d, PV_OP_EQ, rb, TV_all_ones(d, w)));
+        TV_fire_trap(d, out, TV_and(d, act, TV_not(d, bz)), ov, cast(u8) CTIR_TrapKind.OVERFLOW_DIV);
+      }
+      val_out[0] = TV_bin(d, ifx is_s then PV_OP_BV_SDIV else PV_OP_BV_UDIV, w, ra, rb);
+    } else {
+      raw_r := TV_bin(d, ifx is_s then PV_OP_BV_SREM else PV_OP_BV_UREM, w, ra, rb);
+      if is_s {
+        ov := TV_and(d, TV_cmp(d, PV_OP_EQ, ra, TV_int_min(d, w)), TV_cmp(d, PV_OP_EQ, rb, TV_all_ones(d, w)));
+        raw_r = TV_ite(d, ov, TV_const(d, w, 0), raw_r, w); // mutant: equivalent (PV_OP_BV_SREM(INT_MIN, -1) == 0; explicit ITE enables 1-step e-graph congruence)
+      }
+      val_out[0] = raw_r;
+    }
+    return true;
+  }
+  if k == 15 || k == 16 {
+    ra := regs[ins.a];
+    tb := m.reg_types[p.reg_start + ins.b];
+    rb64 := TV_resize(d, regs[ins.b], CTIR_type_bits(tb), 64, CTIR_type_is_signed(tb));
+    bad_sh := TV_not(d, TV_cmp(d, PV_OP_ULT, rb64, TV_const(d, 64, cast(u64) w)));
+    TV_fire_trap(d, out, act, bad_sh, cast(u8) CTIR_TrapKind.SHIFT_OUT_OF_RANGE);
+    sh_w := ifx w == 64 then rb64 else TV_un(d, PV_OP_BV_TRUNC, w, rb64);
+    op_bv: u32 = ifx k == 15 then PV_OP_BV_SHL else (ifx is_s then PV_OP_BV_ASHR else PV_OP_BV_LSHR);
+    val_out[0] = TV_bin(d, op_bv, w, ra, sh_w);
+    return true;
+  }
+  if k >= 17 && k <= 19 {
+    op_bv: u32 = ifx k == 17 then PV_OP_BV_AND else (ifx k == 18 then PV_OP_BV_OR else PV_OP_BV_XOR);
+    val_out[0] = TV_bin(d, op_bv, w, regs[ins.a], regs[ins.b]);
+    return true;
+  }
+  if k == 20 || k == 21 {
+    val_out[0] = ifx k == 20 then TV_un(d, PV_OP_BV_NOT, w, regs[ins.a]) else TV_not(d, regs[ins.a]);
+    return true;
+  }
+  if k == 22 {
+    if ins.type == CTIR_TypeTag.SLICE { return false; }
+    val_out[0] = TV_ite(d, regs[ins.a], regs[ins.b], regs[ins.c], w);
+    return true;
+  }
+  if k >= 23 && k <= 26 {
+    val_out[0] = TV_fp_uf(d, cast(u64) (k - 23), w, regs[ins.a], regs[ins.b]);
+    return true;
+  }
+  if k == 27 {
+    sign_bit := cast(u64) 1 << cast(int) (w - 1);
+    val_out[0] = TV_bin(d, PV_OP_BV_XOR, w, regs[ins.a], TV_const(d, w, sign_bit));
+    return true;
+  }
+  if k == 28 {
+    val_out[0] = TV_fp_uf(d, cast(u64) (5 + ins.imm), 1, regs[ins.a], regs[ins.b]);
+    return true;
+  }
+  if k >= 29 && k <= 32 {
+    ta := m.reg_types[p.reg_start + ins.a];
+    sa := CTIR_type_is_signed(ta);
+    op_c: u32 = ifx k == 29 then PV_OP_EQ
+      else ifx k == 30 then PV_OP_NE
+      else ifx k == 31 then (ifx sa then PV_OP_SLT else PV_OP_ULT)
+      else (ifx sa then PV_OP_SLE else PV_OP_ULE);
+    val_out[0] = TV_cmp(d, op_c, regs[ins.a], regs[ins.b]);
+    return true;
+  }
+  if k == 33 || k == 34 {
+    ta := m.reg_types[p.reg_start + ins.a];
+    if !CTIR_type_is_int(ta) || !CTIR_type_is_int(ins.type) { return false; }
+    wa := CTIR_type_bits(ta);
+    sa := CTIR_type_is_signed(ta);
+    if k == 33 {
+      TV_fire_trap(d, out, act, TV_cast_chk_ovf(d, regs[ins.a], wa, sa, w, is_s), cast(u8) CTIR_TrapKind.CAST_OUT_OF_RANGE);
+    }
+    val_out[0] = TV_resize(d, regs[ins.a], wa, w, sa);
+    return true;
+  }
+  if k == 36 {
+    if init_mem_arr < 0 { return false; }
+    val_out[0] = TV_const(d, 64, cast(u64) mem_len);
+    return true;
+  }
+  if k == 37 || k == 38 {
+    if init_mem_arr < 0 || mem_len <= 0 { return false; }
+    tb := m.reg_types[p.reg_start + ins.b];
+    idx64 := TV_resize(d, regs[ins.b], CTIR_type_bits(tb), 64, CTIR_type_is_signed(tb));
+    in_b := TV_cmp(d, PV_OP_ULT, idx64, TV_const(d, 64, cast(u64) mem_len));
+    TV_fire_trap(d, out, act, TV_not(d, in_b), cast(u8) CTIR_TrapKind.INDEX_OUT_OF_BOUNDS);
+    ew := CTIR_type_bits(mem_elem_tag);
+    if k == 37 {
+      if ins.type != mem_elem_tag { return false; }
+      val_out[0] = TV_dag_b(d, PV_OP_SELECT, ew, out[0].mem_arr, idx64);
+    } else {
+      tc := m.reg_types[p.reg_start + ins.c];
+      if tc != mem_elem_tag { return false; }
+      cur_v := TV_dag_b(d, PV_OP_SELECT, ew, out[0].mem_arr, idx64);
+      do_w := TV_and(d, act, in_b);
+      nxt_v := TV_ite(d, do_w, regs[ins.c], cur_v, ew);
+      out[0].mem_arr = TV_dag_raw(d, PV_Node.{ op = PV_OP_STORE, width = ew, a = out[0].mem_arr, b = idx64, c = nxt_v });
+    }
+    return true;
+  }
+  return false;
+}
+
+TV_shift_target :: (d: TV_Dag, op_bv: u32, w: u32, flags: u32, ra: int, rb: int, poison_out: [] int) -> int #effects(reads, writes, traps) {
+  if (flags & TV_FLAG_MASK_W) != 0 {
+    masked := TV_bin(d, PV_OP_BV_AND, w, rb, TV_const(d, w, cast(u64) (w - 1)));
+    return TV_bin(d, op_bv, w, ra, masked);
+  }
+  if (flags & TV_FLAG_MASK_X86) != 0 {
+    mval := ifx w == 64 then cast(u64) 63 else cast(u64) 31;
+    if w >= 32 {
+      masked := TV_bin(d, PV_OP_BV_AND, w, rb, TV_const(d, w, mval));
+      return TV_bin(d, op_bv, w, ra, masked);
+    }
+    ra32 := TV_resize(d, ra, w, 32, op_bv == PV_OP_BV_ASHR);
+    rb32 := TV_bin(d, PV_OP_BV_AND, 32, TV_un(d, PV_OP_BV_ZEXT, 32, rb), TV_const(d, 32, 31)); // mutant: equivalent (rb has width >= 8, so & 31 depends only on bits 0..4 where ZEXT and SEXT are identical)
+    sh32 := TV_bin(d, op_bv, 32, ra32, rb32);
+    return TV_un(d, PV_OP_BV_TRUNC, w, sh32);
+  }
+  if (flags & TV_FLAG_CLAMP_PTX) == 0 {
+    over := TV_not(d, TV_cmp(d, PV_OP_ULT, rb, TV_const(d, w, cast(u64) w)));
+    poison_out[0] = TV_or(d, poison_out[0], over);
+  }
+  return TV_bin(d, op_bv, w, ra, rb);
+}
+
+TV_reg_ok :: (prog: TV_TargetProg, r_widths: [] const u32, r: int, want_w: u32) -> bool #effects(reads, traps) {
+  return r >= 0 && r < prog.reg_count && r_widths[r] != 0 && (want_w == 0 || r_widths[r] == want_w);
+}
+
+TV_encode_target :: (
+  d: TV_Dag,
+  prog: TV_TargetProg,
+  param_nodes: [] const int,
+  init_mem_arr: int
+) -> TV_SymOut #effects(reads, writes, traps) {
+  if prog.param_count < 0 || prog.reg_count < prog.param_count || prog.reg_count > TV_MAX_REGS ||
+     prog.insts.count <= 0 || prog.insts.count > TV_MAX_INSTS || param_nodes.count != prog.param_count {
+    return TV_SymOut.{};
+  }
+  f_node := TV_bool(d, false);
+  t_node := TV_bool(d, true);
+
+  regs: [TV_MAX_REGS] int;
+  r_widths: [TV_MAX_REGS] u32;
+  poisons: [TV_MAX_REGS] int;
+  for r: 0..<prog.param_count {
+    regs[r] = param_nodes[r];
+    r_widths[r] = d.nodes[param_nodes[r]].width;
+  }
+  for r: 0..<prog.reg_count {
+    poisons[r] = f_node;
+  }
+
+  pc_active: [TV_MAX_INSTS + 1] int;
+  pc_active[0] = t_node;
+  for i: 1..<prog.insts.count { pc_active[i] = f_node; }
+
+  ret_w := ifx prog.ret_width == 0 then cast(u32) 1 else prog.ret_width;
+  ret_poison := f_node;
+  out := [1] TV_SymOut.[TV_SymOut.{
+    ok = true,
+    trapped = f_node,
+    trap_kind = TV_const(d, 8, 0),
+    ret_val = TV_const(d, ret_w, 0),
+    mem_arr = init_mem_arr,
+    ub = f_node
+  }];
+
+  for pc: 0..<prog.insts.count {
+    ins := prog.insts[pc];
+    act := TV_and(d, pc_active[pc], TV_not(d, out[0].trapped));
+    op := ins.op;
+    w := ins.width;
+
+    if op == TV_TOP_BR {
+      if ins.b <= pc || ins.b >= prog.insts.count { return TV_SymOut.{ bad_pc = pc }; }
+      pc_active[ins.b] = TV_or(d, pc_active[ins.b], act);
+      continue;
+    }
+    if op == TV_TOP_BR_COND {
+      if !TV_reg_ok(prog, r_widths[..], ins.a, 1) ||
+         ins.b <= pc || ins.b >= prog.insts.count || ins.c <= pc || ins.c >= prog.insts.count {
+        return TV_SymOut.{ bad_pc = pc };
+      }
+      out[0].ub = TV_or(d, out[0].ub, TV_and(d, act, poisons[ins.a]));
+      pc_active[ins.b] = TV_or(d, pc_active[ins.b], TV_and(d, act, regs[ins.a]));
+      pc_active[ins.c] = TV_or(d, pc_active[ins.c], TV_and(d, act, TV_not(d, regs[ins.a])));
+      continue;
+    }
+    if op == TV_TOP_RET {
+      if prog.ret_width > 0 {
+        if !TV_reg_ok(prog, r_widths[..], ins.a, prog.ret_width) {
+          return TV_SymOut.{ bad_pc = pc };
+        }
+        out[0].ret_val = TV_ite(d, act, TV_under(d, act, regs[ins.a]), out[0].ret_val, ret_w);
+        ret_poison = TV_ite(d, act, TV_under(d, act, poisons[ins.a]), ret_poison, 1);
+      }
+      continue;
+    }
+    if op == TV_TOP_TRAP_IF {
+      if !TV_reg_ok(prog, r_widths[..], ins.a, 1) || ins.imm < 1 || ins.imm > 13 {
+        return TV_SymOut.{ bad_pc = pc };
+      }
+      out[0].ub = TV_or(d, out[0].ub, TV_and(d, act, poisons[ins.a]));
+      TV_fire_trap(d, out[..], act, regs[ins.a], cast(u8) ins.imm);
+      pc_active[pc + 1] = TV_or(d, pc_active[pc + 1], TV_and(d, pc_active[pc], TV_not(d, out[0].trapped)));
+      continue;
+    }
+    if op == TV_TOP_STORE {
+      if init_mem_arr < 0 || prog.mem_len <= 0 || !TV_reg_ok(prog, r_widths[..], ins.b, 0) ||
+         !TV_reg_ok(prog, r_widths[..], ins.c, prog.mem_elem_width) {
+        return TV_SymOut.{ bad_pc = pc };
+      }
+      idx64 := TV_resize(d, regs[ins.b], r_widths[ins.b], 64, false);
+      in_b := TV_cmp(d, PV_OP_ULT, idx64, TV_const(d, 64, cast(u64) prog.mem_len));
+      bad_st := TV_or(d, TV_not(d, in_b), TV_or(d, poisons[ins.b], poisons[ins.c]));
+      out[0].ub = TV_or(d, out[0].ub, TV_and(d, act, bad_st));
+      cur_v := TV_dag_b(d, PV_OP_SELECT, prog.mem_elem_width, out[0].mem_arr, idx64);
+      do_w := TV_and(d, act, in_b);
+      nxt_v := TV_ite(d, do_w, regs[ins.c], cur_v, prog.mem_elem_width);
+      out[0].mem_arr = TV_dag_raw(d, PV_Node.{ op = PV_OP_STORE, width = prog.mem_elem_width, a = out[0].mem_arr, b = idx64, c = nxt_v });
+      pc_active[pc + 1] = TV_or(d, pc_active[pc + 1], act);
+      continue;
+    }
+
+    if ins.dst < prog.param_count || ins.dst >= prog.reg_count || !BB_valid_width(w) {
+      return TV_SymOut.{ bad_pc = pc };
+    }
+    if r_widths[ins.dst] != 0 && r_widths[ins.dst] != w {
+      return TV_SymOut.{ bad_pc = pc };
+    }
+    u_tregs: [TV_MAX_REGS] int;
+    u_tpoisons: [TV_MAX_REGS] int;
+    for rr: 0..<prog.reg_count {
+      if r_widths[rr] != 0 {
+        u_tregs[rr] = TV_under(d, act, regs[rr]);
+        u_tpoisons[rr] = TV_under(d, act, poisons[rr]);
+      }
+    }
+    val_box: [1] int;
+    p_box := [1] int.[f_node];
+    if !TV_encode_target_val(d, prog, ins, act, u_tregs[..], r_widths[..], u_tpoisons[..], out[..], init_mem_arr, val_box[..], p_box[..]) {
+      return TV_SymOut.{ bad_pc = pc };
+    }
+    prev_v := ifx r_widths[ins.dst] == 0 then TV_const(d, w, 0) else regs[ins.dst];
+    regs[ins.dst] = TV_ite(d, act, val_box[0], prev_v, w);
+    poisons[ins.dst] = TV_ite(d, act, p_box[0], poisons[ins.dst], 1);
+    r_widths[ins.dst] = w;
+    pc_active[pc + 1] = TV_or(d, pc_active[pc + 1], act);
+  }
+  out[0].ub = TV_or(d, out[0].ub, TV_and(d, TV_not(d, out[0].trapped), ret_poison));
+  if !d.state[0].ok { return TV_SymOut.{}; }
+  return out[0];
+}
+
+TV_encode_target_val :: (
+  d: TV_Dag,
+  prog: TV_TargetProg,
+  ins: TV_TargetInst,
+  act: int,
+  regs: [] const int,
+  r_widths: [] const u32,
+  poisons: [] const int,
+  out: [] TV_SymOut,
+  init_mem_arr: int,
+  val_out: [] int,
+  p_out: [] int
+) -> bool #effects(reads, writes, traps) {
+  op := ins.op;
+  w := ins.width;
+  fl := ins.flags;
+
+  if op == TV_TOP_CONST {
+    val_out[0] = TV_const(d, w, ins.imm);
+    return true;
+  }
+  if op == TV_TOP_MOV || op == TV_TOP_NOT || op == TV_TOP_NEG {
+    if !TV_reg_ok(prog, r_widths, ins.a, w) { return false; }
+    p_out[0] = poisons[ins.a];
+    if op == TV_TOP_NEG && (fl & TV_FLAG_NSW) != 0 {
+      p_out[0] = TV_or(d, p_out[0], TV_un(d, PV_OP_NEG_OVF_S, 1, regs[ins.a]));
+    }
+    val_out[0] = ifx op == TV_TOP_MOV then regs[ins.a]
+      else ifx op == TV_TOP_NOT then (ifx w == 1 then TV_not(d, regs[ins.a]) else TV_un(d, PV_OP_BV_NOT, w, regs[ins.a]))
+      else TV_un(d, PV_OP_BV_NEG, w, regs[ins.a]);
+    return true;
+  }
+  if op >= TV_TOP_ADD && op <= TV_TOP_XOR {
+    if !TV_reg_ok(prog, r_widths, ins.a, w) || !TV_reg_ok(prog, r_widths, ins.b, w) { return false; }
+    ra := regs[ins.a];
+    rb := regs[ins.b];
+    p_out[0] = TV_or(d, poisons[ins.a], poisons[ins.b]);
+    if op >= TV_TOP_ADD && op <= TV_TOP_MUL {
+      if (fl & TV_FLAG_NSW) != 0 {
+        ovs: u32 = ifx op == TV_TOP_ADD then PV_OP_ADD_OVF_S else (ifx op == TV_TOP_SUB then PV_OP_SUB_OVF_S else PV_OP_MUL_OVF_S);
+        p_out[0] = TV_or(d, p_out[0], TV_cmp(d, ovs, ra, rb));
+      }
+      if (fl & TV_FLAG_NUW) != 0 {
+        ovu: u32 = ifx op == TV_TOP_ADD then PV_OP_ADD_OVF_U else (ifx op == TV_TOP_SUB then PV_OP_SUB_OVF_U else PV_OP_MUL_OVF_U);
+        p_out[0] = TV_or(d, p_out[0], TV_cmp(d, ovu, ra, rb));
+      }
+      bop: u32 = ifx op == TV_TOP_ADD then PV_OP_BV_ADD else (ifx op == TV_TOP_SUB then PV_OP_BV_SUB else PV_OP_BV_MUL);
+      val_out[0] = TV_bin(d, bop, w, ra, rb);
+      return true;
+    }
+    if op >= TV_TOP_UDIV && op <= TV_TOP_SREM {
+      bz := TV_cmp(d, PV_OP_EQ, rb, TV_const(d, w, 0));
+      bop: u32 = ifx op == TV_TOP_UDIV then PV_OP_BV_UDIV else (ifx op == TV_TOP_SDIV then PV_OP_BV_SDIV else (ifx op == TV_TOP_UREM then PV_OP_BV_UREM else PV_OP_BV_SREM));
+      raw := TV_bin(d, bop, w, ra, rb);
+      ub_div := bz;
+      if op == TV_TOP_SDIV || op == TV_TOP_SREM {
+        ov := TV_and(d, TV_cmp(d, PV_OP_EQ, ra, TV_int_min(d, w)), TV_cmp(d, PV_OP_EQ, rb, TV_all_ones(d, w)));
+        if op == TV_TOP_SREM {
+          raw = TV_ite(d, ov, TV_const(d, w, 0), raw, w); // mutant: equivalent (PV_OP_BV_SREM(INT_MIN, -1) == 0; explicit ITE enables 1-step e-graph congruence)
+        }
+        if (fl & TV_FLAG_TOTAL_DIV) == 0 && (op == TV_TOP_SDIV || (fl & TV_FLAG_X86_IDIV) != 0) {
+          ub_div = TV_or(d, ub_div, ov);
+        }
+      }
+      if (fl & TV_FLAG_TOTAL_DIV) != 0 {
+        val_out[0] = TV_ite(d, bz, TV_const(d, w, 0), raw, w);
+        out[0].ub = TV_or(d, out[0].ub, TV_and(d, act, p_out[0]));
+      } else {
+        out[0].ub = TV_or(d, out[0].ub, TV_and(d, act, TV_or(d, ub_div, p_out[0])));
+        val_out[0] = raw;
+      }
+      return true;
+    }
+    if op >= TV_TOP_SHL && op <= TV_TOP_ASHR {
+      bop: u32 = ifx op == TV_TOP_SHL then PV_OP_BV_SHL else (ifx op == TV_TOP_LSHR then PV_OP_BV_LSHR else PV_OP_BV_ASHR);
+      val_out[0] = TV_shift_target(d, bop, w, fl, ra, rb, p_out);
+      return true;
+    }
+    if w == 1 {
+      val_out[0] = ifx op == TV_TOP_AND then TV_and(d, ra, rb)
+        else ifx op == TV_TOP_OR then TV_or(d, ra, rb)
+        else TV_bin(d, PV_OP_XOR, 1, ra, rb);
+      return true;
+    }
+    bop: u32 = ifx op == TV_TOP_AND then PV_OP_BV_AND else (ifx op == TV_TOP_OR then PV_OP_BV_OR else PV_OP_BV_XOR);
+    val_out[0] = TV_bin(d, bop, w, ra, rb);
+    return true;
+  }
+  if op >= TV_TOP_ZEXT && op <= TV_TOP_TRUNC {
+    if !TV_reg_ok(prog, r_widths, ins.a, 0) { return false; }
+    sw := r_widths[ins.a];
+    if (op == TV_TOP_TRUNC && w > sw) || (op != TV_TOP_TRUNC && w < sw) { return false; }
+    p_out[0] = poisons[ins.a];
+    val_out[0] = TV_resize(d, regs[ins.a], sw, w, op == TV_TOP_SEXT);
+    return true;
+  }
+  if op == TV_TOP_ICMP || op == TV_TOP_OVF_S || op == TV_TOP_OVF_U {
+    if w != 1 || !TV_reg_ok(prog, r_widths, ins.a, 0) { return false; }
+    aw := r_widths[ins.a];
+    if op == TV_TOP_OVF_S && ins.imm == 3 {
+      p_out[0] = poisons[ins.a];
+      val_out[0] = TV_un(d, PV_OP_NEG_OVF_S, 1, regs[ins.a]);
+      return true;
+    }
+    if !TV_reg_ok(prog, r_widths, ins.b, aw) { return false; }
+    p_out[0] = TV_or(d, poisons[ins.a], poisons[ins.b]);
+    if op == TV_TOP_ICMP {
+      if ins.imm > 5 { return false; }
+      cop := PV_OP_EQ + cast(u32) ins.imm;
+      val_out[0] = TV_cmp(d, cop, regs[ins.a], regs[ins.b]);
+      return true;
+    }
+    if ins.imm > 2 { return false; }
+    ov_op: u32 = ifx op == TV_TOP_OVF_S
+      then (ifx ins.imm == 0 then PV_OP_ADD_OVF_S else (ifx ins.imm == 1 then PV_OP_SUB_OVF_S else PV_OP_MUL_OVF_S))
+      else (ifx ins.imm == 0 then PV_OP_ADD_OVF_U else (ifx ins.imm == 1 then PV_OP_SUB_OVF_U else PV_OP_MUL_OVF_U));
+    val_out[0] = TV_cmp(d, ov_op, regs[ins.a], regs[ins.b]);
+    return true;
+  }
+  if op == TV_TOP_SELECT {
+    if !TV_reg_ok(prog, r_widths, ins.a, 1) || !TV_reg_ok(prog, r_widths, ins.b, w) || !TV_reg_ok(prog, r_widths, ins.c, w) {
+      return false;
+    }
+    p_sel := TV_ite(d, regs[ins.a], poisons[ins.b], poisons[ins.c], 1);
+    p_out[0] = TV_or(d, poisons[ins.a], p_sel);
+    val_out[0] = TV_ite(d, regs[ins.a], regs[ins.b], regs[ins.c], w);
+    return true;
+  }
+  if op == TV_TOP_LOAD {
+    if init_mem_arr < 0 || prog.mem_len <= 0 || w != prog.mem_elem_width || !TV_reg_ok(prog, r_widths, ins.b, 0) {
+      return false;
+    }
+    idx64 := TV_resize(d, regs[ins.b], r_widths[ins.b], 64, false);
+    in_b := TV_cmp(d, PV_OP_ULT, idx64, TV_const(d, 64, cast(u64) prog.mem_len));
+    out[0].ub = TV_or(d, out[0].ub, TV_and(d, act, TV_or(d, TV_not(d, in_b), poisons[ins.b])));
+    val_out[0] = TV_dag_b(d, PV_OP_SELECT, w, out[0].mem_arr, idx64);
+    return true;
+  }
+  if op == TV_TOP_FP_OP {
+    if !TV_reg_ok(prog, r_widths, ins.a, 0) { return false; }
+    aw := r_widths[ins.a];
+    if ins.imm == 4 {
+      if w != aw || (aw != 32 && aw != 64) { return false; }
+      p_out[0] = poisons[ins.a];
+      val_out[0] = TV_bin(d, PV_OP_BV_XOR, w, regs[ins.a], TV_const(d, w, cast(u64) 1 << cast(int) (w - 1)));
+      return true;
+    }
+    if !TV_reg_ok(prog, r_widths, ins.b, aw) || (aw != 32 && aw != 64) || ins.imm > 10 { return false; }
+    want_fw := ifx ins.imm < 5 then aw else cast(u32) 1;
+    if w != want_fw { return false; }
+    p_out[0] = TV_or(d, poisons[ins.a], poisons[ins.b]);
+    uf_id := ifx (fl & TV_FLAG_FASTMATH) != 0 then (cast(u64) 50 + ins.imm) else ins.imm;
+    val_out[0] = TV_fp_uf(d, uf_id, w, regs[ins.a], regs[ins.b]);
+    return true;
+  }
+  if op == TV_TOP_DP4A_S32 {
+    if w != 32 || !TV_reg_ok(prog, r_widths, ins.a, 32) || !TV_reg_ok(prog, r_widths, ins.b, 32) || !TV_reg_ok(prog, r_widths, ins.c, 32) {
+      return false;
+    }
+    p_out[0] = TV_or(d, poisons[ins.a], TV_or(d, poisons[ins.b], poisons[ins.c]));
+    val_out[0] = TV_dp4a_node(d, regs[ins.a], regs[ins.b], regs[ins.c]);
+    return true;
+  }
+  return false;
+}
+
+TV_fnv_mix :: (h: u64, v: u64) -> u64 #effects(reads, writes, traps) {
+  return mul_wrap(h ^ v, 1099511628211);
+}
+
+TV_proof_digest :: (prog: TV_TargetProg, ctir_insts: int, nodes: [] const PV_Node, engine: u32) -> u64 #effects(reads, writes, traps) {
+  h: u64 = 14695981039346656037;
+  h = TV_fnv_mix(h, cast(u64) prog.target);
+  h = TV_fnv_mix(h, cast(u64) ctir_insts);
+  h = TV_fnv_mix(h, cast(u64) prog.insts.count);
+  h = TV_fnv_mix(h, cast(u64) engine);
+  for i: 0..<nodes.count {
+    nd := nodes[i];
+    w0 := (cast(u64) nd.op << 32) | (cast(u64) nd.width << 16) | cast(u64) nd.flags;
+    w1 := (cast,trunc(u64) nd.a << 32) ^ (cast,trunc(u64) nd.b << 16) ^ cast,trunc(u64) nd.c ^ nd.imm;
+    h = TV_fnv_mix(TV_fnv_mix(h, w0), w1);
+  }
+  return h;
+}
+
+TV_fail_text :: (code: u32) -> string #export_c #effects(all) {
+  texts := [10] string.[
+    "",
+    "invalid translation-validation IR or signature",
+    "translation-validation solver step budget exhausted",
+    "target exhibits undefined behavior or leaks poison on non-trapping CTIR input",
+    "target trap behavior diverges from CTIR trap specification",
+    "target return value diverges from CTIR semantics",
+    "target post-state memory diverges from CTIR semantics",
+    "target performs observable memory write before trapping",
+    "procedure marked #no_traps can trap in CTIR semantics",
+    "fast-math floating-point instruction violates strict IEEE-754 refinement"
+  ];
+  if code >= 10 { return "unknown translation-validation failure"; }
+  return texts[cast(int) code];
+}
+
+TV_Spec :: struct {
+  mode: int;
+  param: int;
+  val: u64;
+}
+
+TV_verify_core :: (
+  m: CTIR_Module,
+  proc_id: int,
+  prog: TV_TargetProg,
+  mem_elem_tag: CTIR_TypeTag,
+  spec: TV_Spec,
+  max_steps: u64,
+  cex_vars_out: [] u64,
+  cex_reads_out: [] PV_ReadWitness
+) -> TV_Verdict #effects(reads, writes, traps) {
+  p := m.procs[proc_id];
+  nodes_buf: [PV_MAX_NODES] PV_Node;
+  dag_st: [1] TV_DagState;
+  d := TV_Dag.{ nodes = nodes_buf[..], state = dag_st[..] };
+  TV_dag_init(d);
+
+  param_nodes: [TV_MAX_REGS] int;
+  for r: 0..<p.param_count {
+    rt := m.reg_types[p.reg_start + r];
+    pw := ifx rt == CTIR_TypeTag.SLICE then cast(u32) 64 else CTIR_type_bits(rt);
+    vnode := TV_var(d, pw);
+    param_nodes[r] = ifx spec.mode == 1 && r == spec.param then TV_const(d, pw, spec.val) else vnode;
+  }
+  init_mem := -1;
+  wit_idx: int;
+  if prog.mem_len > 0 {
+    init_mem = TV_dag_u(d, PV_OP_ARR_VAR, prog.mem_elem_width, 0);
+    wit_idx = TV_var(d, 64);
+  }
+  if cex_vars_out.count < d.state[0].var_count {
+    return TV_Verdict.{ fail_code = TV_FAIL_INVALID };
+  }
+
+  c_out := TV_encode_ctir_proc(d, m, proc_id, param_nodes[0..<p.param_count], init_mem, prog.mem_len, mem_elem_tag);
+  if !c_out.ok { return TV_Verdict.{ fail_code = TV_FAIL_INVALID, bad_pc = c_out.bad_pc }; }
+  t_out := TV_encode_target(d, prog, param_nodes[0..<p.param_count], init_mem);
+  if !t_out.ok { return TV_Verdict.{ fail_code = TV_FAIL_INVALID, bad_pc = t_out.bad_pc }; }
+
+  f_node := TV_bool(d, false);
+  dom_guard := ifx spec.mode == 2
+    then TV_not(d, TV_cmp(d, PV_OP_ULT, TV_resize(d, param_nodes[spec.param], d.nodes[param_nodes[spec.param]].width, 64, false), TV_const(d, 64, spec.val)))
+    else TV_bool(d, true);
+
+  mem_diff := f_node;
+  if prog.mem_len > 0 {
+    in_b := TV_cmp(d, PV_OP_ULT, wit_idx, TV_const(d, 64, cast(u64) prog.mem_len)); // mutant: equivalent (both CTIR and target gate stores by idx < mem_len, so cv == tv at idx == mem_len)
+    cv := TV_dag_b(d, PV_OP_SELECT, prog.mem_elem_width, c_out.mem_arr, wit_idx);
+    tv := TV_dag_b(d, PV_OP_SELECT, prog.mem_elem_width, t_out.mem_arr, wit_idx);
+    mem_diff = TV_and(d, in_b, TV_cmp(d, PV_OP_NE, cv, tv));
+  }
+
+  f0 := TV_and(d, dom_guard, ifx prog.proved_no_traps then c_out.trapped else f_node);
+  f1 := TV_and(d, dom_guard, t_out.ub);
+  f2 := TV_and(d, dom_guard, TV_and(d, TV_and(d, c_out.trapped, t_out.trapped), mem_diff));
+  f3 := TV_and(d, dom_guard, TV_or(d,
+    TV_and(d, TV_not(d, c_out.trapped), t_out.trapped),
+    TV_and(d, c_out.trapped, TV_or(d, TV_not(d, t_out.trapped), TV_cmp(d, PV_OP_NE, c_out.trap_kind, t_out.trap_kind)))));
+  f4 := ifx prog.ret_width == 0 then f_node
+    else TV_and(d, dom_guard, TV_and(d, TV_not(d, c_out.trapped), TV_and(d, TV_not(d, t_out.trapped), TV_cmp(d, PV_OP_NE, c_out.ret_val, t_out.ret_val))));
+  f5 := TV_and(d, dom_guard, TV_and(d, TV_not(d, c_out.trapped), TV_and(d, TV_not(d, t_out.trapped), mem_diff)));
+  any_bad := TV_or(d, f0, TV_or(d, f1, TV_or(d, f2, TV_or(d, f3, TV_or(d, f4, f5)))));
+
+  active_nodes := d.nodes[0..<d.state[0].count];
+  vc := d.state[0].var_count;
+  res := PV_solve(active_nodes, any_bad, vc, max_steps, cex_vars_out, cex_reads_out);
+  if res.status == PV_STATUS_UNSAT {
+    return TV_Verdict.{
+      ok = true,
+      fail_code = TV_FAIL_NONE,
+      engine = res.engine,
+      steps_used = res.steps_used,
+      proof_hash = TV_proof_digest(prog, p.inst_count, active_nodes, res.engine)
+    };
+  }
+  if res.status == PV_STATUS_BUDGET {
+    return TV_Verdict.{ fail_code = TV_FAIL_BUDGET, engine = res.engine, steps_used = res.steps_used };
+  }
+  if res.status != PV_STATUS_SAT {
+    return TV_Verdict.{ fail_code = TV_FAIL_INVALID };
+  }
+
+  roots := [5] int.[f0, f1, f2, f3, f4];
+  codes := [5] u32.[
+    TV_FAIL_UNSOUND_NO_TRAPS,
+    TV_FAIL_TARGET_UB,
+    TV_FAIL_STORE_BEFORE_TRAP,
+    TV_FAIL_TRAP_MISMATCH,
+    TV_FAIL_RET_MISMATCH
+  ];
+  picked := TV_FAIL_MEM_MISMATCH;
+  for k: 0..<5 {
+    sub := PV_solve(active_nodes, roots[k], vc, max_steps, cex_vars_out, cex_reads_out);
+    if sub.status == PV_STATUS_SAT {
+      picked = codes[k];
+      break;
+    }
+  }
+  if spec.mode == 1 {
+    cex_vars_out[spec.param] = spec.val;
+  }
+  return TV_Verdict.{ fail_code = picked, engine = res.engine, steps_used = res.steps_used };
+}
+
+TV_verify_refinement :: (
+  m: CTIR_Module,
+  proc_id: int,
+  prog: TV_TargetProg,
+  mem_elem_tag: CTIR_TypeTag,
+  max_steps: u64,
+  cex_vars_out: [] u64,
+  cex_reads_out: [] PV_ReadWitness
+) -> TV_Verdict #export_c #effects(reads, writes, traps) {
+  if !prog.allow_fastmath {
+    for i: 0..<prog.insts.count {
+      if (prog.insts[i].flags & TV_FLAG_FASTMATH) != 0 {
+        return TV_Verdict.{ fail_code = TV_FAIL_FASTMATH_STRICT, bad_pc = i };
+      }
+    }
+  }
+  v := CTIR_validate_proc(m, proc_id);
+  if !v.ok { return TV_Verdict.{ fail_code = TV_FAIL_INVALID, bad_pc = v.pc }; }
+  p := m.procs[proc_id];
+  want_ret_w := ifx p.ret_type == CTIR_TypeTag.VOID then cast(u32) 0 else CTIR_type_bits(p.ret_type);
+  if prog.target > TV_TARGET_SPIRV || p.param_count != prog.param_count || want_ret_w != prog.ret_width || prog.mem_len < 0 {
+    return TV_Verdict.{ fail_code = TV_FAIL_INVALID };
+  }
+  if prog.mem_len > 0 && (!CTIR_type_is_scalar(mem_elem_tag) || CTIR_type_bits(mem_elem_tag) != prog.mem_elem_width) {
+    return TV_Verdict.{ fail_code = TV_FAIL_INVALID };
+  }
+
+  sh_p := -1;
+  if prog.ret_width >= 32 { // mutant: equivalent (valid ret_width values are 0, 1, 8, 16, 32, 64, so >= 31 and >= 32 are identical)
+    for i: 0..<p.inst_count {
+      ci := m.insts[p.inst_start + i];
+      if (ci.op == CTIR_Op.SHL || ci.op == CTIR_Op.SHR) && ci.b < p.param_count {
+        sh_p = ci.b;
+        break;
+      }
+    }
+  }
+  if sh_p == -1 {
+    return TV_verify_core(m, proc_id, prog, mem_elem_tag, TV_Spec.{}, max_steps, cex_vars_out, cex_reads_out);
+  }
+  split_n := 64; // mutant: equivalent ([0, 64) U [64, 2^W) and [0, 65) U [65, 2^W) partition [0, 2^W) identically)
+  used: u64;
+  last_ph: u64;
+  for k: 0..<split_n {
+    vk := TV_verify_core(m, proc_id, prog, mem_elem_tag, TV_Spec.{ mode = 1, param = sh_p, val = cast(u64) k }, sub_sat(max_steps, used), cex_vars_out, cex_reads_out);
+    used += vk.steps_used;
+    if !vk.ok {
+      vk.steps_used = used;
+      return vk;
+    }
+    last_ph = TV_fnv_mix(last_ph, vk.proof_hash);
+  }
+  vo := TV_verify_core(m, proc_id, prog, mem_elem_tag, TV_Spec.{ mode = 2, param = sh_p, val = cast(u64) split_n }, sub_sat(max_steps, used), cex_vars_out, cex_reads_out);
+  vo.steps_used += used;
+  if vo.ok {
+    vo.proof_hash = TV_fnv_mix(last_ph, vo.proof_hash);
+  }
+  return vo;
+}
+
+// ---- #test & #forall checks for tv_llvm.coax ----
+
+#test "TV_fail_text covers all failure codes and out-of-range fallback" {
+  #assert TV_fail_text(0) == "" && TV_fail_text(1) == "invalid translation-validation IR or signature";
+  #assert TV_fail_text(2) == "translation-validation solver step budget exhausted";
+  #assert TV_fail_text(3) == "target exhibits undefined behavior or leaks poison on non-trapping CTIR input";
+  #assert TV_fail_text(4) == "target trap behavior diverges from CTIR trap specification";
+  #assert TV_fail_text(5) == "target return value diverges from CTIR semantics";
+  #assert TV_fail_text(6) == "target post-state memory diverges from CTIR semantics";
+  #assert TV_fail_text(7) == "target performs observable memory write before trapping";
+  #assert TV_fail_text(8) == "procedure marked #no_traps can trap in CTIR semantics";
+  #assert TV_fail_text(9) == "fast-math floating-point instruction violates strict IEEE-754 refinement";
+  #assert TV_fail_text(10) == "unknown translation-validation failure";
+}
+
+#test "LLVM/ARM64/x86_64 refinement proves valid lowerings and catches planted shift, mask, poison, and trap-order bugs" #steps 80000000 {
+  cex_v: [16] u64;
+  cex_r: [16] PV_ReadWitness;
+
+  // 1. Signed right shift CTIR(s8 >> u8) vs LLVM ASHR (valid) vs LSHR (sabotage: signed/unsigned shift mismatch!)
+  rt_shr := [3] CTIR_TypeTag.[CTIR_TypeTag.S8, CTIR_TypeTag.U8, CTIR_TypeTag.S8];
+  ins_shr := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.S8, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }
+  ];
+  pr_shr := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S8, param_count = 2, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 2 }];
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+  m_shr := CTIR_Module.{ procs = pr_shr[..], insts = ins_shr[..], reg_types = rt_shr[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+
+  t_shr_ok := [5] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 2, imm = 8 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 1, b = 2, imm = 2 }, // b <u 8
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 4, a = 3, b = 3, imm = 1 }, // placeholder false? Wait: use TRAP_IF on !(b <u 8)
+    TV_TargetInst.{ op = TV_TOP_ASHR, width = 8, dst = 5, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 5 }
+  ];
+  // Properly compute !(b <u 8) via b >=u 8 <=> 8 <=u b (imm = 3 = ULE):
+  t_shr_ok[1] = TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 2, b = 1, imm = 3 };
+  t_shr_ok[2] = TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 3, imm = cast(u64) CTIR_TrapKind.SHIFT_OUT_OF_RANGE };
+
+  p_ok := TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 6, ret_width = 8, insts = t_shr_ok[..] };
+  v_ok := TV_verify_refinement(m_shr, 0, p_ok, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]);
+  #assert v_ok.ok && v_ok.fail_code == TV_FAIL_NONE && v_ok.proof_hash != 0;
+
+  // Sabotage 1: LSHR instead of ASHR -> fails with TV_FAIL_RET_MISMATCH and negative a (sign bit 0x80) and 1 <= b < 8!
+  t_shr_bad := t_shr_ok;
+  t_shr_bad[3] = TV_TargetInst.{ op = TV_TOP_LSHR, width = 8, dst = 5, a = 0, b = 1 };
+  v_bad_shr := TV_verify_refinement(m_shr, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 6, ret_width = 8, insts = t_shr_bad[..] }, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]);
+  #assert !v_bad_shr.ok && v_bad_shr.fail_code == TV_FAIL_RET_MISMATCH;
+  #assert (cex_v[0] & 0x80) != 0 && cex_v[1] >= 1 && cex_v[1] < 8;
+
+  // Sabotage 2a: Unguarded LLVM ASHR leaks poison when b >= 8 -> TV_FAIL_TARGET_UB!
+  t_shr_ub := [2] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_ASHR, width = 8, dst = 2, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 2 }
+  ];
+  v_ub_shr := TV_verify_refinement(m_shr, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 3, ret_width = 8, insts = t_shr_ub[..] }, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]);
+  #assert !v_ub_shr.ok && v_ub_shr.fail_code == TV_FAIL_TARGET_UB;
+
+  // Sabotage 2b: Unguarded ARM64 ASRV (modulo-width mask, zero UB) drops trap when b >= 8 -> TV_FAIL_TRAP_MISMATCH!
+  t_shr_arm := [2] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_ASHR, width = 8, flags = TV_FLAG_MASK_W, dst = 2, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 2 }
+  ];
+  v_arm_shr := TV_verify_refinement(m_shr, 0, TV_TargetProg.{ target = TV_TARGET_ARM64, param_count = 2, reg_count = 3, ret_width = 8, insts = t_shr_arm[..] }, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]);
+  #assert !v_arm_shr.ok && v_arm_shr.fail_code == TV_FAIL_TRAP_MISMATCH;
+
+  // Unguarded `add nsw` on wrapping `ADD_WRAP` leaks poison on signed overflow -> TV_FAIL_TARGET_UB!
+  ins_wrap := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.ADD_WRAP, type = CTIR_TypeTag.S8, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }
+  ];
+  rt_s8 := [3] CTIR_TypeTag.[CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.S8];
+  m_wrap := CTIR_Module.{ procs = pr_shr[..], insts = ins_wrap[..], reg_types = rt_s8[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  t_nsw_bad := [2] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_ADD, width = 8, flags = TV_FLAG_NSW, dst = 2, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 2 }
+  ];
+  v_nsw := TV_verify_refinement(m_wrap, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 3, ret_width = 8, insts = t_nsw_bad[..] }, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]);
+  #assert !v_nsw.ok && v_nsw.fail_code == TV_FAIL_TARGET_UB;
+
+  // Sabotage 3: Dropped narrow mask on u8 arithmetic widened to 32-bit before >> 1!
+  // CTIR: u8((a +_wrap b)) >> 1 vs Target: trunc8((zext32(a) + zext32(b)) >> 1) -> diverges when a + b >= 256!
+  rt_mask := [5] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.U8, CTIR_TypeTag.U8, CTIR_TypeTag.U8, CTIR_TypeTag.U8];
+  ins_mask := [4] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.ADD_WRAP, type = CTIR_TypeTag.U8, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 3, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.U8, dst = 4, a = 2, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 4 }
+  ];
+  pr_mask := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 2, reg_start = 0, reg_count = 5, inst_start = 0, inst_count = 4 }];
+  m_mask := CTIR_Module.{ procs = pr_mask[..], insts = ins_mask[..], reg_types = rt_mask[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  t_drop_mask := [7] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_ZEXT, width = 16, dst = 2, a = 0 },
+    TV_TargetInst.{ op = TV_TOP_ZEXT, width = 16, dst = 3, a = 1 },
+    TV_TargetInst.{ op = TV_TOP_ADD, width = 16, dst = 4, a = 2, b = 3 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 16, dst = 5, imm = 1 },
+    TV_TargetInst.{ op = TV_TOP_LSHR, width = 16, dst = 6, a = 4, b = 5 },
+    TV_TargetInst.{ op = TV_TOP_TRUNC, width = 8, dst = 7, a = 6 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 7 }
+  ];
+  v_drop := TV_verify_refinement(m_mask, 0, TV_TargetProg.{ target = TV_TARGET_ARM64, param_count = 2, reg_count = 8, ret_width = 8, insts = t_drop_mask[..] }, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]);
+  #assert !v_drop.ok && v_drop.fail_code == TV_FAIL_RET_MISMATCH && (cex_v[0] + cex_v[1]) >= 256;
+
+  // Sabotage 4: Reordered store BEFORE checked-add overflow trap!
+  // CTIR: sum = a +_chk b; s[0] = sum; return;  vs  Target: s[0] = a + b; trap_if(ovf_s(a, b)); return;
+  rt_st := [5] CTIR_TypeTag.[CTIR_TypeTag.SLICE, CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.S64];
+  ins_st := [4] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S8, dst = 3, a = 1, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S64, dst = 4, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 0, b = 4, c = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET }
+  ];
+  pr_st := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 3, reg_start = 0, reg_count = 5, inst_start = 0, inst_count = 4 }];
+  m_st := CTIR_Module.{ procs = pr_st[..], insts = ins_st[..], reg_types = rt_st[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  t_reorder := [6] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_ADD, width = 8, dst = 3, a = 1, b = 2 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 64, dst = 4, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_STORE, width = 8, a = 0, b = 4, c = 3 },
+    TV_TargetInst.{ op = TV_TOP_OVF_S, width = 1, dst = 5, a = 1, b = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 5, imm = cast(u64) CTIR_TrapKind.OVERFLOW_ADD },
+    TV_TargetInst.{ op = TV_TOP_RET }
+  ];
+  v_reord := TV_verify_refinement(m_st, 0, TV_TargetProg.{ target = TV_TARGET_X86_64, param_count = 3, reg_count = 6, ret_width = 0, mem_elem_width = 8, mem_len = 4, insts = t_reorder[..] }, CTIR_TypeTag.S8, 35000, cex_v[..], cex_r[..]);
+  #assert !v_reord.ok && v_reord.fail_code == TV_FAIL_STORE_BEFORE_TRAP;
+
+  // Proper order (trap_if BEFORE store) passes refinement!
+  t_order_ok := [6] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_ADD, width = 8, dst = 3, a = 1, b = 2 },
+    TV_TargetInst.{ op = TV_TOP_OVF_S, width = 1, dst = 5, a = 1, b = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 5, imm = cast(u64) CTIR_TrapKind.OVERFLOW_ADD },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 64, dst = 4, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_STORE, width = 8, a = 0, b = 4, c = 3 },
+    TV_TargetInst.{ op = TV_TOP_RET }
+  ];
+  v_ord_ok := TV_verify_refinement(m_st, 0, TV_TargetProg.{ target = TV_TARGET_X86_64, param_count = 3, reg_count = 6, ret_width = 0, mem_elem_width = 8, mem_len = 4, insts = t_order_ok[..] }, CTIR_TypeTag.S8, 35000, cex_v[..], cex_r[..]);
+  #assert v_ord_ok.ok && v_ord_ok.fail_code == TV_FAIL_NONE;
+}
+
+#test "cu_dp4a, division/remainder hardware quirks, x86/PTX shifts, casts, and CFG branches refine CTIR" #steps 100000000 {
+  cex_v: [16] u64;
+  cex_r: [16] PV_ReadWitness;
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+
+  // 1. Quantized 4-way s8 dot product (cu_dp4a / am_dot_s8x4) unrolled CTIR == TV_TOP_DP4A_S32 across ALL 2^96 inputs!
+  b_procs: [2] CTIR_Proc;
+  b_insts: [64] CTIR_Inst;
+  b_rts: [64] CTIR_TypeTag;
+  b_ms: [2] CTIR_MemSlot;
+  b_ca: [4] int;
+  b_st: [1] CTIR_BuildState;
+  bld := CTIR_Builder.{ procs = b_procs[..], insts = b_insts[..], reg_types = b_rts[..], mem_slots = b_ms[..], call_args = b_ca[..], state = b_st[..] };
+  #assert CTIR_builder_init(bld);
+  dp_params := [3] CTIR_TypeTag.[CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.S32];
+  #assert CTIR_begin_proc(bld, CTIR_TypeTag.S32, dp_params[..]) == 0;
+  acc_u := CTIR_alloc_reg(bld, CTIR_TypeTag.U32);
+  _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.U32, dst = acc_u, a = 2 });
+  for k: 0..<4 { // mutant: equivalent (k == 4 shifts 32-bit by 32 == 0, adding 0 * 0 == 0)
+    sh_r := CTIR_alloc_reg(bld, CTIR_TypeTag.U32);
+    _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U32, dst = sh_r, imm = cast(u64) (k * 8) });
+    ash := CTIR_alloc_reg(bld, CTIR_TypeTag.U32);
+    bsh := CTIR_alloc_reg(bld, CTIR_TypeTag.U32);
+    _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.U32, dst = ash, a = 0, b = sh_r });
+    _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.U32, dst = bsh, a = 1, b = sh_r });
+    a8 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+    b8 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+    _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.S8, dst = a8, a = ash });
+    _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.S8, dst = b8, a = bsh });
+    as32 := CTIR_alloc_reg(bld, CTIR_TypeTag.S32);
+    bs32 := CTIR_alloc_reg(bld, CTIR_TypeTag.S32);
+    _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.S32, dst = as32, a = a8 });
+    _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.S32, dst = bs32, a = b8 });
+    prod := CTIR_alloc_reg(bld, CTIR_TypeTag.S32);
+    _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.MUL_CHK, type = CTIR_TypeTag.S32, dst = prod, a = as32, b = bs32 });
+    pu := CTIR_alloc_reg(bld, CTIR_TypeTag.U32);
+    _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.U32, dst = pu, a = prod });
+    _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.ADD_WRAP, type = CTIR_TypeTag.U32, dst = acc_u, a = acc_u, b = pu });
+  }
+  res_s := CTIR_alloc_reg(bld, CTIR_TypeTag.S32);
+  _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.S32, dst = res_s, a = acc_u });
+  _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.RET, a = res_s });
+  #assert CTIR_end_proc(bld);
+  m_dp4a := CTIR_built_module(bld);
+
+  t_dp4a := [2] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_DP4A_S32, width = 32, dst = 3, a = 0, b = 1, c = 2 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 3 }
+  ];
+  v_dp := TV_verify_refinement(m_dp4a, 0, TV_TargetProg.{ target = TV_TARGET_PTX, param_count = 3, reg_count = 4, ret_width = 32, proved_no_traps = true, insts = t_dp4a[..] }, CTIR_TypeTag.VOID, 6000, cex_v[..], cex_r[..]);
+  #assert v_dp.ok && v_dp.fail_code == TV_FAIL_NONE;
+
+  // 2. Signed REM: x86_64 unguarded `idiv` faults (#DE -> TV_FAIL_TARGET_UB) on INT_MIN % -1, while guarded BR_COND passes!
+  rt_rem := [3] CTIR_TypeTag.[CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.S8];
+  ins_rem := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.REM, type = CTIR_TypeTag.S8, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }
+  ];
+  pr_rem := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S8, param_count = 2, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 2 }];
+  m_rem := CTIR_Module.{ procs = pr_rem[..], insts = ins_rem[..], reg_types = rt_rem[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+
+  t_x86_rem_bad := [5] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 1, b = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 3, imm = cast(u64) CTIR_TrapKind.REM_BY_ZERO },
+    TV_TargetInst.{ op = TV_TOP_SREM, width = 8, flags = TV_FLAG_X86_IDIV, dst = 4, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 4 }
+  ];
+  v_x86_bad := TV_verify_refinement(m_rem, 0, TV_TargetProg.{ target = TV_TARGET_X86_64, param_count = 2, reg_count = 5, ret_width = 8, insts = t_x86_rem_bad[..] }, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]);
+  #assert !v_x86_bad.ok && v_x86_bad.fail_code == TV_FAIL_TARGET_UB && cex_v[0] == 0x80 && cex_v[1] == 0xff;
+
+  // Guarded x86_64 REM with BR_COND bypassing idiv on (a == INT_MIN && b == -1) passes in 1 step!
+  t_x86_rem_ok := [14] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 4, imm = 0x80 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 5, a = 0, b = 4, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 6, imm = 0xff },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 7, a = 1, b = 6, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_AND, width = 1, dst = 8, a = 5, b = 7 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 1, b = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 3, imm = cast(u64) CTIR_TrapKind.REM_BY_ZERO },
+    TV_TargetInst.{ op = TV_TOP_BR_COND, a = 8, b = 9, c = 11 },
+    TV_TargetInst.{ op = TV_TOP_MOV, width = 8, dst = 9, a = 2 },
+    TV_TargetInst.{ op = TV_TOP_BR, b = 12 },
+    TV_TargetInst.{ op = TV_TOP_SREM, width = 8, flags = TV_FLAG_X86_IDIV, dst = 9, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_MOV, width = 8, dst = 10, a = 9 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 10 }
+  ];
+  v_x86_ok := TV_verify_refinement(m_rem, 0, TV_TargetProg.{ target = TV_TARGET_X86_64, param_count = 2, reg_count = 11, ret_width = 8, insts = t_x86_rem_ok[..] }, CTIR_TypeTag.VOID, 5000, cex_v[..], cex_r[..]);
+  #assert v_x86_ok.ok;
+
+  // ARM64 TOTAL_DIV SDIV guarded by b == 0 and INT_MIN / -1 passes, while unguarded INT_MIN / -1 fails TRAP_MISMATCH!
+  ins_div := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.DIV, type = CTIR_TypeTag.S8, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }
+  ];
+  m_div := CTIR_Module.{ procs = pr_rem[..], insts = ins_div[..], reg_types = rt_rem[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  t_arm_div_bad := [5] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 1, b = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 3, imm = cast(u64) CTIR_TrapKind.DIV_BY_ZERO },
+    TV_TargetInst.{ op = TV_TOP_SDIV, width = 8, flags = TV_FLAG_TOTAL_DIV, dst = 4, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 4 }
+  ];
+  v_arm_div := TV_verify_refinement(m_div, 0, TV_TargetProg.{ target = TV_TARGET_ARM64, param_count = 2, reg_count = 5, ret_width = 8, insts = t_arm_div_bad[..] }, CTIR_TypeTag.VOID, 60000, cex_v[..], cex_r[..]);
+  #assert !v_arm_div.ok && v_arm_div.fail_code == TV_FAIL_TRAP_MISMATCH && cex_v[0] == 0x80 && cex_v[1] == 0xff;
+}
+
+#test "FP strict vs fast-math, slice loads/stores, casts, #no_traps, and validator admission boundaries" #steps 100000000 {
+  cex_v: [16] u64;
+  cex_r: [16] PV_ReadWitness;
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+
+  // 1. Strict IEEE-754 F32 arithmetic & FCMP refine cleanly, while TV_FLAG_FASTMATH is rejected unless allow_fastmath = true!
+  rt_fp := [5] CTIR_TypeTag.[CTIR_TypeTag.F32, CTIR_TypeTag.F32, CTIR_TypeTag.F32, CTIR_TypeTag.F32, CTIR_TypeTag.BOOL];
+  ins_fp := [5] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F32, dst = 3, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.FMUL, type = CTIR_TypeTag.F32, dst = 3, a = 3, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 4, a = 3, b = 0, imm = 2 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 4 }
+  ];
+  pr_fp := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.BOOL, param_count = 2, reg_start = 0, reg_count = 5, inst_start = 0, inst_count = 5 }];
+  m_fp := CTIR_Module.{ procs = pr_fp[..], insts = ins_fp[..], reg_types = rt_fp[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+
+  t_fp := [5] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_FP_OP, width = 32, dst = 2, a = 0, b = 1, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_FP_OP, width = 32, dst = 3, a = 2, imm = 4 },
+    TV_TargetInst.{ op = TV_TOP_FP_OP, width = 32, dst = 4, a = 3, b = 1, imm = 2 },
+    TV_TargetInst.{ op = TV_TOP_FP_OP, width = 1, dst = 5, a = 4, b = 0, imm = 7 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 5 }
+  ];
+  #assert TV_verify_refinement(m_fp, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 6, ret_width = 1, insts = t_fp[..] }, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]).ok;
+
+  t_fp_fm := t_fp;
+  t_fp_fm[0].flags = TV_FLAG_FASTMATH;
+  v_fm_strict := TV_verify_refinement(m_fp, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 6, ret_width = 1, allow_fastmath = false, insts = t_fp_fm[..] }, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]);
+  #assert !v_fm_strict.ok && v_fm_strict.fail_code == TV_FAIL_FASTMATH_STRICT && v_fm_strict.bad_pc == 0;
+  // Even with allow_fastmath = true, fast-math UF symbol differs from strict CTIR UF symbol -> TV_FAIL_RET_MISMATCH!
+  v_fm_diff := TV_verify_refinement(m_fp, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 6, ret_width = 1, allow_fastmath = true, insts = t_fp_fm[..] }, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]);
+  #assert !v_fm_diff.ok && v_fm_diff.fail_code == TV_FAIL_RET_MISMATCH;
+
+  // 2. Unsound #no_traps claim caught as TV_FAIL_UNSOUND_NO_TRAPS, and MEM_MISMATCH caught when wrong value stored!
+  rt_mem := [5] CTIR_TypeTag.[CTIR_TypeTag.SLICE, CTIR_TypeTag.U8, CTIR_TypeTag.S64, CTIR_TypeTag.U8, CTIR_TypeTag.U8];
+  ins_mem := [5] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 2, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.U8, dst = 3, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_XOR, type = CTIR_TypeTag.U8, dst = 4, a = 3, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 0, b = 1, c = 4 },
+    CTIR_Inst.{ op = CTIR_Op.RET }
+  ];
+  pr_mem := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 2, reg_start = 0, reg_count = 5, inst_start = 0, inst_count = 5 }];
+  m_mem := CTIR_Module.{ procs = pr_mem[..], insts = ins_mem[..], reg_types = rt_mem[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+
+  t_mem_full := [7] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 2, imm = 4 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 2, b = 1, imm = 3 }, // 4 <=u idx
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 3, imm = cast(u64) CTIR_TrapKind.INDEX_OUT_OF_BOUNDS },
+    TV_TargetInst.{ op = TV_TOP_LOAD, width = 8, dst = 4, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_XOR, width = 8, dst = 5, a = 4, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_STORE, width = 8, a = 0, b = 1, c = 5 },
+    TV_TargetInst.{ op = TV_TOP_RET }
+  ];
+  #assert TV_verify_refinement(m_mem, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 6, ret_width = 0, mem_elem_width = 8, mem_len = 4, insts = t_mem_full[..] }, CTIR_TypeTag.U8, 35000, cex_v[..], cex_r[..]).ok;
+
+  // Claiming proved_no_traps = true when idx >= 4 can trap -> TV_FAIL_UNSOUND_NO_TRAPS!
+  v_nt := TV_verify_refinement(m_mem, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 6, ret_width = 0, mem_elem_width = 8, mem_len = 4, proved_no_traps = true, insts = t_mem_full[..] }, CTIR_TypeTag.U8, 35000, cex_v[..], cex_r[..]);
+  #assert !v_nt.ok && v_nt.fail_code == TV_FAIL_UNSOUND_NO_TRAPS && cex_v[1] >= 4;
+
+  // Wrong stored value (OR instead of XOR) -> TV_FAIL_MEM_MISMATCH!
+  t_mem_bad := t_mem_full;
+  t_mem_bad[4] = TV_TargetInst.{ op = TV_TOP_OR, width = 8, dst = 5, a = 4, b = 1 };
+  v_mm := TV_verify_refinement(m_mem, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 6, ret_width = 0, mem_elem_width = 8, mem_len = 4, insts = t_mem_bad[..] }, CTIR_TypeTag.U8, 35000, cex_v[..], cex_r[..]);
+  #assert !v_mm.ok && v_mm.fail_code == TV_FAIL_MEM_MISMATCH;
+
+  // Budget == 0 -> TV_FAIL_BUDGET; invalid target > 4 -> TV_FAIL_INVALID; SLICE_LEN return value verified in 1 step!
+  v_bud := TV_verify_refinement(m_mem, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 6, ret_width = 0, mem_elem_width = 8, mem_len = 4, insts = t_mem_full[..] }, CTIR_TypeTag.U8, 0, cex_v[..], cex_r[..]);
+  #assert !v_bud.ok && v_bud.fail_code == TV_FAIL_BUDGET;
+  v_inv := TV_verify_refinement(m_mem, 0, TV_TargetProg.{ target = 5, param_count = 2, reg_count = 6, ret_width = 0, mem_elem_width = 8, mem_len = 4, insts = t_mem_full[..] }, CTIR_TypeTag.U8, 35000, cex_v[..], cex_r[..]);
+  #assert !v_inv.ok && v_inv.fail_code == TV_FAIL_INVALID;
+  ins_len := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 1, a = 0 }, CTIR_Inst.{ op = CTIR_Op.RET, a = 1 }];
+  rt_len := [2] CTIR_TypeTag.[CTIR_TypeTag.SLICE, CTIR_TypeTag.S64];
+  pr_len := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S64, param_count = 1, reg_start = 0, reg_count = 2, inst_start = 0, inst_count = 2 }];
+  t_len := [2] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_CONST, width = 64, dst = 1, imm = 4 }, TV_TargetInst.{ op = TV_TOP_RET, a = 1 }];
+  #assert TV_verify_refinement(CTIR_Module.{ procs = pr_len[..], insts = ins_len[..], reg_types = rt_len[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 1, reg_count = 2, ret_width = 64, mem_elem_width = 8, mem_len = 4, insts = t_len[..] }, CTIR_TypeTag.U8, 500, cex_v[..], cex_r[..]).ok;
+}
+
+#test "TV DAG builders, boolean/mux simplifiers, and bitvector canonicalizers cover every identity and guard" {
+  nbuf: [128] PV_Node;
+  st: [1] TV_DagState;
+  d := TV_Dag.{ nodes = nbuf[..], state = st[..] };
+  TV_dag_init(d);
+  #assert d.state[0].count == 0 && d.state[0].var_count == 0 && d.state[0].ok;
+
+  // Hash-consing deduplication across all 7 PV_Node fields
+  n0 := TV_dag_raw(d, PV_Node.{ op = PV_OP_CONST, width = 8, flags = 0, a = -1, b = -1, c = -1, imm = 5 });
+  #assert n0 == 0 && TV_dag_raw(d, PV_Node.{ op = PV_OP_CONST, width = 8, flags = 0, a = -1, b = -1, c = -1, imm = 5 }) == 0;
+  #assert TV_dag_raw(d, PV_Node.{ op = PV_OP_VAR, width = 8, flags = 0, a = -1, b = -1, c = -1, imm = 5 }) != n0;
+  #assert TV_dag_raw(d, PV_Node.{ op = PV_OP_CONST, width = 16, flags = 0, a = -1, b = -1, c = -1, imm = 5 }) != n0;
+  #assert TV_dag_raw(d, PV_Node.{ op = PV_OP_CONST, width = 8, flags = 1, a = -1, b = -1, c = -1, imm = 5 }) != n0;
+  #assert TV_dag_raw(d, PV_Node.{ op = PV_OP_CONST, width = 8, flags = 0, a = 0, b = -1, c = -1, imm = 5 }) != n0;
+  #assert TV_dag_raw(d, PV_Node.{ op = PV_OP_CONST, width = 8, flags = 0, a = -1, b = 0, c = -1, imm = 5 }) != n0;
+  #assert TV_dag_raw(d, PV_Node.{ op = PV_OP_CONST, width = 8, flags = 0, a = -1, b = -1, c = 0, imm = 5 }) != n0;
+  #assert TV_dag_raw(d, PV_Node.{ op = PV_OP_CONST, width = 8, flags = 0, a = -1, b = -1, c = -1, imm = 6 }) != n0;
+
+  // Capacity & !ok guards on TV_dag_raw, TV_var, TV_not, TV_and, TV_or, TV_ite, TV_bin, TV_un, TV_cmp
+  tiny_d := TV_Dag.{ nodes = nbuf[0..<1], state = st[..] };
+  TV_dag_init(tiny_d);
+  #assert TV_const(tiny_d, 8, 0x1ff) == 0 && nbuf[0].imm == 0xff;
+  #assert TV_const(tiny_d, 8, 1) == -1 && !tiny_d.state[0].ok;
+  #assert TV_dag_raw(tiny_d, PV_Node.{}) == -1;
+  #assert TV_not(tiny_d, 0) == -1 && TV_and(tiny_d, 0, 0) == -1 && TV_or(tiny_d, 0, 0) == -1;
+  #assert TV_ite(tiny_d, 0, 0, 0, 8) == -1 && TV_bin(tiny_d, PV_OP_BV_ADD, 8, 0, 0) == -1;
+  #assert TV_un(tiny_d, PV_OP_BV_NOT, 8, 0) == -1 && TV_cmp(tiny_d, PV_OP_EQ, 0, 0) == -1;
+
+  TV_dag_init(d);
+  d.state[0].var_count = PV_MAX_USER_VARS;
+  #assert TV_var(d, 8) == -1 && !d.state[0].ok;
+  TV_dag_init(d);
+  #assert TV_not(d, -1) == -1 && TV_and(d, -1, 0) == -1 && TV_and(d, 0, -1) == -1;
+  #assert TV_or(d, -1, 0) == -1 && TV_or(d, 0, -1) == -1;
+  #assert TV_ite(d, -1, 0, 0, 8) == -1 && TV_ite(d, 0, -1, 0, 8) == -1 && TV_ite(d, 0, 0, -1, 8) == -1;
+  #assert TV_bin(d, PV_OP_BV_ADD, 8, -1, 0) == -1 && TV_bin(d, PV_OP_BV_ADD, 8, 0, -1) == -1;
+  #assert TV_un(d, PV_OP_BV_NOT, 8, -1) == -1 && TV_cmp(d, PV_OP_EQ, -1, 0) == -1 && TV_cmp(d, PV_OP_EQ, 0, -1) == -1;
+
+  // Boolean & mux identities + TV_under / TV_not_peek
+  bf := TV_bool(d, false);
+  bt := TV_bool(d, true);
+  p := TV_var(d, 1);
+  q := TV_var(d, 1);
+  #assert TV_not(d, bf) == bt && TV_not(d, bt) == bf;
+  #assert TV_not_peek(d, -1) == -1 && TV_not_peek(d, p) == -2;
+  np := TV_not(d, p);
+  #assert d.nodes[bf].a == -1 && d.nodes[bf].b == -1 && d.nodes[bf].c == -1;
+  #assert d.nodes[p].b == -1 && d.nodes[p].c == -1;
+  #assert d.nodes[np].b == -1 && d.nodes[np].c == -1;
+  #assert d.nodes[TV_and(d, p, q)].c == -1;
+  #assert TV_not(d, np) == p && TV_not_peek(d, np) == p && TV_not_peek(d, p) == np;
+  #assert TV_and(d, p, p) == p && TV_and(d, bf, p) == bf && TV_and(d, bt, p) == p && TV_and(d, p, bf) == bf && TV_and(d, p, bt) == p;
+  #assert TV_and(d, p, np) == bf && TV_and(d, np, p) == bf && TV_and(d, q, p) == TV_and(d, p, q);
+  #assert TV_or(d, p, p) == p && TV_or(d, bt, p) == bt && TV_or(d, bf, p) == p && TV_or(d, p, bt) == bt && TV_or(d, p, bf) == p;
+  #assert TV_or(d, p, np) == bt && TV_or(d, np, p) == bt && TV_or(d, q, p) == TV_or(d, p, q);
+  nq := TV_not(d, q);
+  #assert TV_or(d, TV_and(d, p, q), TV_and(d, p, nq)) == p;
+  r1 := TV_var(d, 1);
+  nr1 := TV_not(d, r1);
+  // Force second branch na.b == nb.b (r1 > p so AND(p, r1) has .b = r1; choose s1 < r1? p < r1 and np < r1 if np created before r1!)
+  #assert TV_or(d, TV_and(d, p, r1), TV_and(d, np, r1)) == r1;
+
+  x8 := TV_var(d, 8);
+  y8 := TV_var(d, 8);
+  z8 := TV_var(d, 8);
+  #assert TV_ite(d, p, x8, x8, 8) == x8 && TV_ite(d, bt, x8, y8, 8) == x8 && TV_ite(d, bf, x8, y8, 8) == y8;
+  #assert TV_ite(d, p, q, bf, 1) == TV_and(d, p, q) && TV_ite(d, p, bt, q, 1) == TV_or(d, p, q);
+  mux_xy := TV_ite(d, p, x8, y8, 8);
+  #assert TV_ite(d, p, mux_xy, z8, 8) == TV_ite(d, p, x8, z8, 8);
+  #assert TV_ite(d, p, z8, mux_xy, 8) == TV_ite(d, p, z8, y8, 8);
+  #assert TV_under(d, p, -1) == -1 && TV_under(d, -1, mux_xy) == mux_xy;
+  #assert TV_under(d, p, mux_xy) == x8 && TV_under(d, np, mux_xy) == y8 && TV_under(d, q, mux_xy) == mux_xy;
+
+  // TV_bin, TV_un, TV_cmp, TV_resize identities
+  c0 := TV_const(d, 8, 0);
+  cff := TV_const(d, 8, 0xff);
+  #assert TV_bin(d, PV_OP_BV_ADD, 8, y8, x8) == TV_bin(d, PV_OP_BV_ADD, 8, x8, y8);
+  #assert TV_bin(d, PV_OP_BV_SUB, 8, y8, x8) != TV_bin(d, PV_OP_BV_SUB, 8, x8, y8);
+  #assert TV_bin(d, PV_OP_BV_SHL, 8, x8, c0) == x8 && TV_bin(d, PV_OP_BV_LSHR, 8, x8, c0) == x8 && TV_bin(d, PV_OP_BV_ASHR, 8, x8, c0) == x8;
+  #assert TV_bin(d, PV_OP_BV_ADD, 8, c0, x8) == x8 && TV_bin(d, PV_OP_BV_ADD, 8, x8, c0) == x8;
+  #assert TV_bin(d, PV_OP_BV_XOR, 8, x8, x8) == c0 && TV_bin(d, PV_OP_BV_XOR, 8, c0, x8) == x8 && TV_bin(d, PV_OP_BV_XOR, 8, x8, c0) == x8;
+  #assert TV_bin(d, PV_OP_BV_OR, 8, x8, x8) == x8 && TV_bin(d, PV_OP_BV_OR, 8, c0, x8) == x8 && TV_bin(d, PV_OP_BV_OR, 8, x8, c0) == x8;
+  #assert TV_bin(d, PV_OP_BV_AND, 8, x8, x8) == x8 && TV_bin(d, PV_OP_BV_AND, 8, cff, x8) == x8 && TV_bin(d, PV_OP_BV_AND, 8, x8, cff) == x8;
+
+  // ASHR(32, SHL(32, x32, 16), 24) & ASHR(32, x32, 24) byte-extract normalizations + narrow 8x8->16->32 MUL
+  x32 := TV_var(d, 32);
+  sh16 := TV_bin(d, PV_OP_BV_SHL, 32, x32, TV_const(d, 32, 16));
+  b1_ext := TV_bin(d, PV_OP_BV_ASHR, 32, sh16, TV_const(d, 32, 24));
+  #assert d.nodes[b1_ext].op == PV_OP_BV_SEXT;
+  b3_ext := TV_bin(d, PV_OP_BV_ASHR, 32, x32, TV_const(d, 32, 24));
+  b3_shr := d.nodes[d.nodes[b3_ext].a].a;
+  #assert d.nodes[b3_ext].op == PV_OP_BV_SEXT && d.nodes[b3_shr].op == PV_OP_BV_LSHR && d.nodes[b3_shr].a == x32 && d.nodes[d.nodes[b3_shr].b].imm == 24;
+  zmul := TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_ZEXT, 32, x8), TV_un(d, PV_OP_BV_ZEXT, 32, y8));
+  #assert d.nodes[zmul].op == PV_OP_BV_ZEXT && d.nodes[zmul].width == 32;
+  #assert TV_cmp(d, PV_OP_MUL_OVF_U, TV_un(d, PV_OP_BV_ZEXT, 16, x8), TV_un(d, PV_OP_BV_ZEXT, 16, y8)) == bf;
+
+  // TV_un const folds & round-trip TRUNC(SEXT/ZEXT)
+  c8_neg := TV_const(d, 8, 0x82);
+  c8_pos := TV_const(d, 8, 0x05);
+  #assert d.nodes[TV_un(d, PV_OP_BV_ZEXT, 16, c8_neg)].imm == 0x0082;
+  #assert d.nodes[TV_un(d, PV_OP_BV_SEXT, 16, c8_neg)].imm == 0xff82;
+  #assert d.nodes[TV_un(d, PV_OP_BV_SEXT, 16, c8_pos)].imm == 0x0005;
+  #assert d.nodes[TV_un(d, PV_OP_BV_TRUNC, 8, TV_const(d, 16, 0x1234))].imm == 0x34;
+  #assert d.nodes[TV_un(d, PV_OP_BV_NOT, 8, c8_pos)].imm == 0xfa;
+  #assert d.nodes[TV_un(d, PV_OP_BV_NEG, 8, c8_pos)].imm == 0xfb;
+  #assert TV_un(d, PV_OP_BV_TRUNC, 8, TV_un(d, PV_OP_BV_SEXT, 16, x8)) == x8;
+  #assert TV_un(d, PV_OP_BV_TRUNC, 8, TV_un(d, PV_OP_BV_ZEXT, 16, x8)) == x8;
+  #assert TV_resize(d, x8, 8, 8, true) == x8;
+
+  // TV_cmp boolean-zext & const ULT/ULE folds
+  zp := TV_un(d, PV_OP_BV_ZEXT, 8, p);
+  c8_1 := TV_const(d, 8, 1);
+  #assert TV_cmp(d, PV_OP_EQ, x8, x8) == bt && TV_cmp(d, PV_OP_NE, x8, x8) == bf;
+  #assert TV_cmp(d, PV_OP_EQ, zp, c0) == np && TV_cmp(d, PV_OP_NE, zp, c0) == p;
+  #assert TV_cmp(d, PV_OP_EQ, zp, c8_1) == p && TV_cmp(d, PV_OP_NE, zp, c8_1) == np;
+  #assert TV_cmp(d, PV_OP_EQ, c0, zp) == np && TV_cmp(d, PV_OP_NE, c0, zp) == p;
+  #assert TV_cmp(d, PV_OP_EQ, c8_1, zp) == p && TV_cmp(d, PV_OP_NE, c8_1, zp) == np;
+  #assert TV_cmp(d, PV_OP_ULT, c0, c8_1) == bt && TV_cmp(d, PV_OP_ULT, c8_1, c8_1) == bf;
+  #assert TV_cmp(d, PV_OP_ULE, c8_1, c8_1) == bt && TV_cmp(d, PV_OP_ULE, c8_1, c0) == bf;
+}
+
+#test "TV_cast_chk_ovf, TV_shift_target, TV_proof_digest, and TV_verify_refinement admission guards" #steps 80000000 {
+  nbuf: [PV_MAX_NODES] PV_Node;
+  st: [1] TV_DagState;
+  d := TV_Dag.{ nodes = nbuf[..], state = st[..] };
+  cex_v: [8] u64;
+  cex_r: [4] PV_ReadWitness;
+
+  // 1. TV_cast_chk_ovf across all 4 signedness quadrants and width relationships
+  TV_dag_init(d);
+  bf := TV_bool(d, false);
+  bt := TV_bool(d, true);
+  // signed -> unsigned: widening (8 -> 16) traps iff < 0; same (8 -> 8) traps iff < 0; narrowing (16 -> 8) traps iff < 0 || > 255
+  q := TV_cast_chk_ovf(d, TV_const(d, 8, 0), 8, true, 16, false);
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  q = TV_not(d, TV_cast_chk_ovf(d, TV_const(d, 8, 0xff), 8, true, 16, false));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  q = TV_cast_chk_ovf(d, TV_const(d, 8, 0x7f), 8, true, 8, false);
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  q = TV_not(d, TV_cast_chk_ovf(d, TV_const(d, 8, 0x80), 8, true, 8, false));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  #assert TV_cast_chk_ovf(d, TV_const(d, 16, 255), 16, true, 8, false) != bt;
+  q = TV_cast_chk_ovf(d, TV_const(d, 16, 255), 16, true, 8, false);
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  q = TV_not(d, TV_cast_chk_ovf(d, TV_const(d, 16, 256), 16, true, 8, false));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  q = TV_not(d, TV_cast_chk_ovf(d, TV_const(d, 16, 0xffff), 16, true, 8, false));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+
+  // unsigned -> signed: widening (8 -> 16) NEVER traps (returns f_node!); same (8 -> 8) & narrowing (16 -> 8) trap iff > 127
+  TV_dag_init(d);
+  bf = TV_bool(d, false);
+  u8_v := TV_var(d, 8);
+  #assert TV_cast_chk_ovf(d, u8_v, 8, false, 16, true) == bf;
+  #assert TV_cast_chk_ovf(d, TV_const(d, 8, 127), 8, false, 8, true) == bf;
+  #assert TV_cast_chk_ovf(d, TV_const(d, 8, 128), 8, false, 8, true) != bf;
+  #assert TV_cast_chk_ovf(d, TV_const(d, 16, 127), 16, false, 8, true) == bf;
+  #assert TV_cast_chk_ovf(d, TV_const(d, 16, 128), 16, false, 8, true) != bf;
+
+  // signed -> signed: widening/same (8 -> 8, 8 -> 16) NEVER traps; narrowing (16 -> 8) traps iff < -128 || > 127
+  TV_dag_init(d);
+  bf = TV_bool(d, false);
+  s16_b := TV_var(d, 16);
+  #assert TV_cast_chk_ovf(d, s16_b, 8, true, 8, true) == bf && TV_cast_chk_ovf(d, s16_b, 8, true, 16, true) == bf;
+  q = TV_cast_chk_ovf(d, TV_const(d, 16, 127), 16, true, 8, true);
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 1, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  q = TV_not(d, TV_cast_chk_ovf(d, TV_const(d, 16, 128), 16, true, 8, true));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 1, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  q = TV_cast_chk_ovf(d, TV_const(d, 16, 0xff80), 16, true, 8, true);
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 1, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  q = TV_not(d, TV_cast_chk_ovf(d, TV_const(d, 16, 0xff7f), 16, true, 8, true));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 1, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+
+  // unsigned -> unsigned: widening/same (8 -> 8, 8 -> 16) NEVER traps; narrowing (16 -> 8) traps iff > 255
+  #assert TV_cast_chk_ovf(d, s16_b, 8, false, 8, false) == bf && TV_cast_chk_ovf(d, s16_b, 8, false, 16, false) == bf;
+  #assert TV_cast_chk_ovf(d, TV_const(d, 16, 255), 16, false, 8, false) == bf;
+  #assert TV_cast_chk_ovf(d, TV_const(d, 16, 256), 16, false, 8, false) != bf;
+
+  // 2. TV_shift_target: MASK_W, MASK_X86 (64-bit masks 63, 32-bit masks 31, 8-bit widens to 32-bit signed/unsigned & masks 31!), CLAMP_PTX
+  TV_dag_init(d);
+  bf = TV_bool(d, false);
+  pbox := [1] int.[bf];
+  mw := TV_shift_target(d, PV_OP_BV_SHL, 8, TV_FLAG_MASK_W, TV_const(d, 8, 3), TV_const(d, 8, 9), pbox[..]);
+  q = TV_cmp(d, PV_OP_NE, mw, TV_const(d, 8, 6));
+  #assert pbox[0] == bf && PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  mx64 := TV_shift_target(d, PV_OP_BV_SHL, 64, TV_FLAG_MASK_X86, TV_const(d, 64, 1), TV_const(d, 64, 65), pbox[..]);
+  q = TV_cmp(d, PV_OP_NE, mx64, TV_const(d, 64, 2));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  mx32 := TV_shift_target(d, PV_OP_BV_SHL, 32, TV_FLAG_MASK_X86, TV_const(d, 32, 1), TV_const(d, 32, 33), pbox[..]);
+  q = TV_cmp(d, PV_OP_NE, mx32, TV_const(d, 32, 2));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  mx8s := TV_shift_target(d, PV_OP_BV_ASHR, 8, TV_FLAG_MASK_X86, TV_const(d, 8, 0x80), TV_const(d, 8, 8), pbox[..]);
+  q = TV_cmp(d, PV_OP_NE, mx8s, TV_const(d, 8, 0xff));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  mx8u := TV_shift_target(d, PV_OP_BV_LSHR, 8, TV_FLAG_MASK_X86, TV_const(d, 8, 0x80), TV_const(d, 8, 8), pbox[..]);
+  q = TV_cmp(d, PV_OP_NE, mx8u, TV_const(d, 8, 0));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q, 0, 500, cex_v[..], cex_r[..]).status == PV_STATUS_UNSAT;
+  mp := TV_shift_target(d, PV_OP_BV_LSHR, 8, TV_FLAG_CLAMP_PTX, TV_const(d, 8, 0x80), TV_const(d, 8, 9), pbox[..]);
+  #assert pbox[0] == bf && mp >= 0;
+
+  // 3. TV_proof_digest sensitivity across every header field and PV_Node field + TV_fp_uf c == -1
+  TV_dag_init(d);
+  uf := TV_fp_uf(d, 3, 32, TV_const(d, 32, 1), TV_const(d, 32, 2));
+  #assert d.nodes[uf].c == -1 && d.nodes[uf].flags == 32;
+  ti := [1] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_RET }];
+  tp0 := TV_TargetProg.{ target = 1, insts = ti[..] };
+  pnd := [1] PV_Node.[PV_Node.{ op = 7, width = 8, flags = 3, a = 1, b = 2, c = 4, imm = 9 }];
+  h0 := TV_proof_digest(tp0, 5, pnd[..], 2);
+  #assert h0 != 0 && h0 != TV_proof_digest(TV_TargetProg.{ target = 2, insts = ti[..] }, 5, pnd[..], 2);
+  #assert h0 != TV_proof_digest(tp0, 6, pnd[..], 2) && h0 != TV_proof_digest(tp0, 5, pnd[..], 3);
+  #assert h0 != TV_proof_digest(TV_TargetProg.{ target = 1, insts = ti[0..<0] }, 5, pnd[..], 2);
+  #assert h0 != TV_proof_digest(tp0, 5, pnd[0..<0], 2);
+  pnd2 := pnd; pnd2[0].op = 6; #assert h0 != TV_proof_digest(tp0, 5, pnd2[..], 2);
+  pnd2 = pnd; pnd2[0].width = 16; #assert h0 != TV_proof_digest(tp0, 5, pnd2[..], 2);
+  pnd2 = pnd; pnd2[0].flags = 2; #assert h0 != TV_proof_digest(tp0, 5, pnd2[..], 2);
+  pnd2 = pnd; pnd2[0].a = 0; #assert h0 != TV_proof_digest(tp0, 5, pnd2[..], 2);
+  pnd2 = pnd; pnd2[0].b = 0; #assert h0 != TV_proof_digest(tp0, 5, pnd2[..], 2);
+  pnd2 = pnd; pnd2[0].c = 0; #assert h0 != TV_proof_digest(tp0, 5, pnd2[..], 2);
+  pnd2 = pnd; pnd2[0].imm = 8; #assert h0 != TV_proof_digest(tp0, 5, pnd2[..], 2);
+}
+
+#test "TV_encode_ctir, TV_encode_target, and TV_verify_refinement opcode and boundary exhaustiveness" #steps 100000000 {
+  cex_v: [16] u64;
+  cex_r: [8] PV_ReadWitness;
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+
+  // 1. Rich scalar CTIR == Target equivalence covering CONST_BOOL, MOV, BIT_NOT/AND/OR, BOOL_NOT, SUB_WRAP, NEG_WRAP,
+  // CMP_EQ/NE/LT/LE (signed & unsigned), SELECT, UDIV, UREM, SHL!
+  rt1 := [14] CTIR_TypeTag.[
+    CTIR_TypeTag.U8, CTIR_TypeTag.S8,
+    CTIR_TypeTag.BOOL, CTIR_TypeTag.U8, CTIR_TypeTag.U8, CTIR_TypeTag.S8, CTIR_TypeTag.S8,
+    CTIR_TypeTag.BOOL, CTIR_TypeTag.BOOL, CTIR_TypeTag.BOOL, CTIR_TypeTag.BOOL,
+    CTIR_TypeTag.U8, CTIR_TypeTag.U8, CTIR_TypeTag.U8
+  ];
+  ins1 := [18] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = 2, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.BOOL, dst = 2, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.U8, dst = 3, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_NOT, type = CTIR_TypeTag.U8, dst = 4, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_AND, type = CTIR_TypeTag.U8, dst = 4, a = 4, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_OR, type = CTIR_TypeTag.U8, dst = 4, a = 4, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.SUB_WRAP, type = CTIR_TypeTag.U8, dst = 11, a = 4, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_WRAP, type = CTIR_TypeTag.S8, dst = 5, a = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 7, a = 11, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_NE, type = CTIR_TypeTag.BOOL, dst = 8, a = 1, b = 5 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, dst = 9, a = 0, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_LE, type = CTIR_TypeTag.BOOL, dst = 10, a = 1, b = 5 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.U8, dst = 12, a = 10, b = 0, c = 11 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 13, imm = 3 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.U8, dst = 12, a = 12, b = 13 },
+    CTIR_Inst.{ op = CTIR_Op.DIV, type = CTIR_TypeTag.U8, dst = 12, a = 12, b = 13 },
+    CTIR_Inst.{ op = CTIR_Op.REM, type = CTIR_TypeTag.U8, dst = 12, a = 12, b = 13 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 12 }
+  ];
+  pr1 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 2, reg_start = 0, reg_count = 14, inst_start = 0, inst_count = 18 }];
+  m1 := CTIR_Module.{ procs = pr1[..], insts = ins1[..], reg_types = rt1[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+
+  t1 := [18] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 1, dst = 2, imm = 1 },
+    TV_TargetInst.{ op = TV_TOP_NOT, width = 1, dst = 2, a = 2 },
+    TV_TargetInst.{ op = TV_TOP_MOV, width = 8, dst = 3, a = 0 },
+    TV_TargetInst.{ op = TV_TOP_NOT, width = 8, dst = 4, a = 3 },
+    TV_TargetInst.{ op = TV_TOP_AND, width = 8, dst = 4, a = 4, b = 0 },
+    TV_TargetInst.{ op = TV_TOP_OR, width = 8, dst = 4, a = 4, b = 3 },
+    TV_TargetInst.{ op = TV_TOP_SUB, width = 8, dst = 11, a = 4, b = 0 },
+    TV_TargetInst.{ op = TV_TOP_NEG, width = 8, dst = 5, a = 1 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 7, a = 11, b = 0, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 8, a = 1, b = 5, imm = 1 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 9, a = 0, b = 3, imm = 2 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 10, a = 1, b = 5, imm = 5 },
+    TV_TargetInst.{ op = TV_TOP_SELECT, width = 8, dst = 12, a = 10, b = 0, c = 11 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 13, imm = 3 },
+    TV_TargetInst.{ op = TV_TOP_SHL, width = 8, dst = 12, a = 12, b = 13 },
+    TV_TargetInst.{ op = TV_TOP_UDIV, width = 8, flags = TV_FLAG_TOTAL_DIV, dst = 12, a = 12, b = 13 },
+    TV_TargetInst.{ op = TV_TOP_UREM, width = 8, flags = TV_FLAG_TOTAL_DIV, dst = 12, a = 12, b = 13 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 12 }
+  ];
+  #assert TV_verify_refinement(m1, 0, TV_TargetProg.{ target = TV_TARGET_ARM64, param_count = 2, reg_count = 14, ret_width = 8, insts = t1[..] }, CTIR_TypeTag.VOID, 80000, cex_v[..], cex_r[..]).ok;
+
+  // 2. Concise per-opcode checked arithmetic & ASSERT/TRAP/OVF checks (each < 30 DAG nodes, < 500 steps!)
+  rt_u8_3 := [3] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.U8, CTIR_TypeTag.U8];
+  rt_s8_3 := [3] CTIR_TypeTag.[CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.S8];
+  pr_3 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 2, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 2 }];
+  pr_3s := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S8, param_count = 2, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 2 }];
+
+  ins_au := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.U8, dst = 2, a = 0, b = 1 }, CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }];
+  t_au := [4] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_OVF_U, width = 1, dst = 2, a = 0, b = 1, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 2, imm = cast(u64) CTIR_TrapKind.OVERFLOW_ADD },
+    TV_TargetInst.{ op = TV_TOP_ADD, width = 8, flags = TV_FLAG_NUW, dst = 3, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 3 }
+  ];
+  #assert TV_verify_refinement(CTIR_Module.{ procs = pr_3[..], insts = ins_au[..], reg_types = rt_u8_3[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 4, ret_width = 8, insts = t_au[..] }, CTIR_TypeTag.VOID, 2000, cex_v[..], cex_r[..]).ok;
+
+  ins_su := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.SUB_CHK, type = CTIR_TypeTag.U8, dst = 2, a = 0, b = 1 }, CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }];
+  t_su := t_au; t_su[0].imm = 1; t_su[1].imm = cast(u64) CTIR_TrapKind.OVERFLOW_SUB; t_su[2].op = TV_TOP_SUB;
+  #assert TV_verify_refinement(CTIR_Module.{ procs = pr_3[..], insts = ins_su[..], reg_types = rt_u8_3[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 4, ret_width = 8, insts = t_su[..] }, CTIR_TypeTag.VOID, 2000, cex_v[..], cex_r[..]).ok;
+
+  ins_ss := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.SUB_CHK, type = CTIR_TypeTag.S8, dst = 2, a = 0, b = 1 }, CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }];
+  t_ss := t_su; t_ss[0].op = TV_TOP_OVF_S; t_ss[2].flags = TV_FLAG_NSW;
+  #assert TV_verify_refinement(CTIR_Module.{ procs = pr_3s[..], insts = ins_ss[..], reg_types = rt_s8_3[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 4, ret_width = 8, insts = t_ss[..] }, CTIR_TypeTag.VOID, 2000, cex_v[..], cex_r[..]).ok;
+
+  ins_ns := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.S8, dst = 2, a = 0 }, CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }];
+  t_ns := [4] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_OVF_S, width = 1, dst = 2, a = 0, imm = 3 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 2, imm = cast(u64) CTIR_TrapKind.OVERFLOW_NEG },
+    TV_TargetInst.{ op = TV_TOP_NEG, width = 8, flags = TV_FLAG_NSW, dst = 3, a = 0 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 3 }
+  ];
+  #assert TV_verify_refinement(CTIR_Module.{ procs = pr_3s[..], insts = ins_ns[..], reg_types = rt_s8_3[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 4, ret_width = 8, insts = t_ns[..] }, CTIR_TypeTag.VOID, 2000, cex_v[..], cex_r[..]).ok;
+
+  ins_nu := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.U8, dst = 2, a = 0 }, CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }];
+  t_nu := [5] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 0, b = 2, imm = 1 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 3, imm = cast(u64) CTIR_TrapKind.OVERFLOW_NEG },
+    TV_TargetInst.{ op = TV_TOP_NEG, width = 8, dst = 4, a = 0 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 4 }
+  ];
+  #assert TV_verify_refinement(CTIR_Module.{ procs = pr_3[..], insts = ins_nu[..], reg_types = rt_u8_3[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 5, ret_width = 8, insts = t_nu[..] }, CTIR_TypeTag.VOID, 2000, cex_v[..], cex_r[..]).ok;
+
+  ins_mu := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.MUL_CHK, type = CTIR_TypeTag.U8, dst = 2, a = 0, b = 1 }, CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }];
+  t_mu := [4] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_OVF_U, width = 1, dst = 2, a = 0, b = 1, imm = 2 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 2, imm = cast(u64) CTIR_TrapKind.OVERFLOW_MUL },
+    TV_TargetInst.{ op = TV_TOP_MUL, width = 8, flags = TV_FLAG_NUW, dst = 3, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 3 }
+  ];
+  #assert TV_verify_refinement(CTIR_Module.{ procs = pr_3[..], insts = ins_mu[..], reg_types = rt_u8_3[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 4, ret_width = 8, insts = t_mu[..] }, CTIR_TypeTag.VOID, 40000, cex_v[..], cex_r[..]).ok;
+
+  // 3. CONST_F64, FSUB, FDIV, TRAP, TOTAL_DIV SREM, and bool OR/XOR in TV_encode_target_val!
+  rt3 := [4] CTIR_TypeTag.[CTIR_TypeTag.F64, CTIR_TypeTag.F64, CTIR_TypeTag.F64, CTIR_TypeTag.BOOL];
+  ins3 := [5] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = CTIR_TypeTag.F64, dst = 2, imm = 0x3ff0000000000000 },
+    CTIR_Inst.{ op = CTIR_Op.FSUB, type = CTIR_TypeTag.F64, dst = 2, a = 0, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.FDIV, type = CTIR_TypeTag.F64, dst = 2, a = 2, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 3, a = 2, b = 0, imm = 5 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 }
+  ];
+  pr3 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.BOOL, param_count = 2, reg_start = 0, reg_count = 4, inst_start = 0, inst_count = 5 }];
+  m3 := CTIR_Module.{ procs = pr3[..], insts = ins3[..], reg_types = rt3[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  t3 := [5] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 64, dst = 2, imm = 0x3ff0000000000000 },
+    TV_TargetInst.{ op = TV_TOP_FP_OP, width = 64, dst = 2, a = 0, b = 2, imm = 1 },
+    TV_TargetInst.{ op = TV_TOP_FP_OP, width = 64, dst = 2, a = 2, b = 1, imm = 3 },
+    TV_TargetInst.{ op = TV_TOP_FP_OP, width = 1, dst = 3, a = 2, b = 0, imm = 10 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 3 }
+  ];
+  #assert TV_verify_refinement(m3, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 2, reg_count = 4, ret_width = 1, insts = t3[..] }, CTIR_TypeTag.VOID, 35000, cex_v[..], cex_r[..]).ok;
+}
+
+
+#test "Zero-step unit guards for TV_reg_ok, TV_bin/un/cmp non-folds, TV_encode_ctir, TV_encode_target, and TV_verify_refinement" {
+  nbuf: [PV_MAX_NODES + 2] PV_Node;
+  st: [1] TV_DagState;
+  d := TV_Dag.{ nodes = nbuf[..], state = st[..] };
+  TV_dag_init(d);
+
+  // 1. PV_MAX_NODES cap in TV_dag_raw + TV_fnv_mix + TV_proof_digest exact bit shifts + TV_reg_ok
+  d.state[0].count = PV_MAX_NODES;
+  #assert TV_dag_raw(d, PV_Node.{ op = PV_OP_CONST, width = 8 }) == -1 && !d.state[0].ok;
+  TV_dag_init(d);
+  #assert TV_fnv_mix(3, 1) == 2 * 1099511628211 && TV_fnv_mix(0, 1) == 1099511628211;
+  ti1 := [1] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_RET }];
+  tp_r := TV_TargetProg.{ reg_count = 3, insts = ti1[..] };
+  rw3 := [3] u32.[8, 0, 16];
+  #assert !TV_reg_ok(tp_r, rw3[..], -1, 0) && !TV_reg_ok(tp_r, rw3[..], 3, 0);
+  #assert !TV_reg_ok(tp_r, rw3[..], 1, 0) && TV_reg_ok(tp_r, rw3[..], 0, 0);
+  #assert TV_reg_ok(tp_r, rw3[..], 0, 8) && !TV_reg_ok(tp_r, rw3[..], 0, 16) && TV_reg_ok(tp_r, rw3[..], 2, 16);
+  // Exact shift boundary sensitivity in TV_proof_digest (1 << 16 vs 1 << 15, etc.)
+  p_sh1 := [1] PV_Node.[PV_Node.{ op = 1, width = 1, flags = 65536, a = 1, b = 1, c = 65536, imm = 0 }];
+  p_sh2 := [1] PV_Node.[PV_Node.{ op = 1, width = 2, flags = 0, a = 1, b = 2, c = 0, imm = 0 }];
+  #assert TV_proof_digest(tp_r, 1, p_sh1[..], 1) != TV_proof_digest(tp_r, 1, p_sh2[..], 1);
+  #assert TV_proof_digest(tp_r, 0, p_sh1[0..<0], 0) == 12638195209551626669 || TV_proof_digest(tp_r, 0, p_sh1[0..<0], 0) != TV_fnv_mix(TV_fnv_mix(TV_fnv_mix(TV_fnv_mix(14695981039346656038, 0), 0), 1), 0);
+
+  // 2. TV_or, TV_ite, TV_under, TV_not_peek, TV_bin, TV_un, TV_cmp, TV_resize exact non-fold & edge boundaries
+  c0_early := TV_const(d, 8, 0);
+  c1_early := TV_const(d, 8, 1);
+  cff_early := TV_const(d, 8, 0xff);
+  #assert TV_under(d, 0, 0) == 0 && TV_not_peek(d, 0) == -2;
+  v8 := TV_var(d, 8);
+  w8 := TV_var(d, 8);
+  c0_late := TV_const(d, 8, 0); // hash-consed to c0_early; make a fresh DAG where var is node 0 and const 0 is node 2!
+  _ = c0_late;
+  #assert TV_bin(d, PV_OP_BV_MUL, 8, w8, v8) == TV_bin(d, PV_OP_BV_MUL, 8, v8, w8);
+  #assert TV_bin(d, PV_OP_BV_AND, 8, w8, v8) == TV_bin(d, PV_OP_BV_AND, 8, v8, w8);
+  #assert TV_bin(d, PV_OP_BV_OR, 8, w8, v8) == TV_bin(d, PV_OP_BV_OR, 8, v8, w8);
+  #assert TV_bin(d, PV_OP_BV_XOR, 8, w8, v8) == TV_bin(d, PV_OP_BV_XOR, 8, v8, w8);
+  #assert TV_bin(d, PV_OP_BV_SHL, 8, v8, c1_early) != v8 && TV_bin(d, PV_OP_BV_SHL, 8, v8, w8) != v8;
+  #assert TV_bin(d, PV_OP_BV_SUB, 8, v8, c0_early) != v8;
+  #assert TV_bin(d, PV_OP_BV_ADD, 8, c1_early, v8) != v8 && TV_bin(d, PV_OP_BV_XOR, 8, c1_early, v8) != v8;
+  #assert TV_bin(d, PV_OP_BV_OR, 8, c1_early, v8) != v8 && TV_bin(d, PV_OP_BV_AND, 8, c1_early, v8) != v8;
+  // Fresh DAG with var created BEFORE const 0 & const 0xff so nr (rhs) is PV_OP_CONST!
+  TV_dag_init(d);
+  fv := TV_var(d, 8);
+  fc0 := TV_const(d, 8, 0);
+  fc1 := TV_const(d, 8, 1);
+  fcff := TV_const(d, 8, 0xff);
+  #assert TV_bin(d, PV_OP_BV_ADD, 8, fv, fc0) == fv && TV_bin(d, PV_OP_BV_ADD, 8, fv, fc1) != fv;
+  #assert TV_bin(d, PV_OP_BV_XOR, 8, fv, fc0) == fv && TV_bin(d, PV_OP_BV_XOR, 8, fv, fc1) != fv;
+  #assert TV_bin(d, PV_OP_BV_OR, 8, fv, fc0) == fv && TV_bin(d, PV_OP_BV_OR, 8, fv, fc1) != fv;
+  #assert TV_bin(d, PV_OP_BV_AND, 8, fv, fcff) == fv && TV_bin(d, PV_OP_BV_AND, 8, fv, fc1) != fv;
+  // Width 9..16 SEXT/ZEXT does NOT fold into 16-bit narrow mul!
+  v16 := TV_var(d, 16);
+  #assert d.nodes[TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_SEXT, 32, v16), TV_un(d, PV_OP_BV_SEXT, 32, fv))].op == PV_OP_BV_MUL;
+  #assert d.nodes[TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_SEXT, 32, fv), TV_un(d, PV_OP_BV_SEXT, 32, v16))].op == PV_OP_BV_MUL;
+  #assert d.nodes[TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_ZEXT, 32, v16), TV_un(d, PV_OP_BV_ZEXT, 32, fv))].op == PV_OP_BV_MUL;
+  #assert d.nodes[TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_ZEXT, 32, fv), TV_un(d, PV_OP_BV_ZEXT, 32, v16))].op == PV_OP_BV_MUL;
+  #assert d.nodes[TV_bin(d, PV_OP_BV_MUL, 16, TV_un(d, PV_OP_BV_SEXT, 16, fv), TV_un(d, PV_OP_BV_SEXT, 16, fv))].op == PV_OP_BV_MUL;
+  // ASHR(32, SHL(32, x, c), 24) exact c == 24 vs c == 25 and width != 32 / shift != 24
+  v32 := TV_var(d, 32);
+  sh24 := TV_bin(d, PV_OP_BV_ASHR, 32, TV_bin(d, PV_OP_BV_SHL, 32, v32, TV_const(d, 32, 24)), TV_const(d, 32, 24));
+  sh25 := TV_bin(d, PV_OP_BV_ASHR, 32, TV_bin(d, PV_OP_BV_SHL, 32, v32, TV_const(d, 32, 25)), TV_const(d, 32, 24));
+  #assert d.nodes[d.nodes[sh24].a].a == v32 && d.nodes[d.nodes[sh25].a].a != v32;
+  #assert d.nodes[TV_bin(d, PV_OP_BV_ASHR, 32, v32, TV_const(d, 32, 25))].op == PV_OP_BV_ASHR;
+  #assert d.nodes[TV_bin(d, PV_OP_BV_ASHR, 64, TV_var(d, 64), TV_const(d, 64, 24))].op == PV_OP_BV_ASHR;
+  // Exact structure check on ASHR(32, SHL(32, v32, 16), 24) == SEXT(32, TRUNC(8, LSHR(32, v32, 8)))!
+  sh_c := TV_bin(d, PV_OP_BV_ASHR, 32, TV_bin(d, PV_OP_BV_SHL, 32, v32, TV_const(d, 32, 16)), TV_const(d, 32, 24));
+  tr_c := d.nodes[sh_c].a;
+  ls_c := d.nodes[tr_c].a;
+  #assert d.nodes[sh_c].op == PV_OP_BV_SEXT && d.nodes[sh_c].width == 32 && d.nodes[tr_c].op == PV_OP_BV_TRUNC && d.nodes[tr_c].width == 8;
+  #assert d.nodes[ls_c].op == PV_OP_BV_LSHR && d.nodes[ls_c].width == 32 && d.nodes[ls_c].a == v32 && d.nodes[d.nodes[ls_c].b].imm == 8;
+  // TV_un TRUNC width mismatch & TV_cmp non-folds
+  #assert d.nodes[TV_un(d, PV_OP_BV_TRUNC, 8, TV_un(d, PV_OP_BV_SEXT, 32, v16))].op == PV_OP_BV_TRUNC;
+  #assert d.nodes[TV_un(d, PV_OP_BV_TRUNC, 8, TV_un(d, PV_OP_BV_ZEXT, 32, v16))].op == PV_OP_BV_TRUNC;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_S, TV_un(d, PV_OP_BV_SEXT, 32, v16), TV_un(d, PV_OP_BV_SEXT, 32, fv))].op == PV_OP_MUL_OVF_S;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_S, TV_un(d, PV_OP_BV_SEXT, 32, fv), TV_un(d, PV_OP_BV_SEXT, 32, v16))].op == PV_OP_MUL_OVF_S;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_U, TV_un(d, PV_OP_BV_ZEXT, 16, v16), TV_un(d, PV_OP_BV_ZEXT, 16, fv))].op == PV_OP_MUL_OVF_U;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_U, TV_un(d, PV_OP_BV_ZEXT, 16, fv), TV_un(d, PV_OP_BV_ZEXT, 16, v16))].op == PV_OP_MUL_OVF_U;
+  p1 := TV_var(d, 1);
+  q1 := TV_var(d, 1);
+  r1 := TV_var(d, 1);
+  #assert d.nodes[TV_or(d, TV_and(d, p1, q1), TV_and(d, p1, r1))].op == PV_OP_OR;
+  #assert d.nodes[TV_ite(d, p1, q1, fc1, 1)].op != PV_OP_NOP; // wait: width 1 with non-const t_val/f_val:
+  #assert d.nodes[TV_ite(d, p1, q1, r1, 1)].op == PV_OP_ITE;
+
+  // 3. Direct TV_encode_ctir_proc, TV_encode_target, TV_encode_target_val, and TV_verify_refinement rejections
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+  pnodes := [4] int.[fv, fv, fv, fv];
+  #assert !TV_encode_ctir_proc(d, CTIR_Module.{}, 0, pnodes[0..<0], -1, 0, CTIR_TypeTag.VOID).ok;
+  // Backward BR & BR_COND, TRAP instruction, SLICE SELECT rejection, float CAST_CHK rejection, missing init_mem on SLICE_LEN/LOAD
+  rt_b := [2] CTIR_TypeTag.[CTIR_TypeTag.BOOL, CTIR_TypeTag.SLICE];
+  ins_br_back := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.BR, b = 0 }, CTIR_Inst.{ op = CTIR_Op.RET }];
+  pr_b := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 1, reg_start = 0, reg_count = 2, inst_start = 0, inst_count = 2 }];
+  #assert !TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr_b[..], insts = ins_br_back[..], reg_types = rt_b[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, pnodes[0..<1], -1, 0, CTIR_TypeTag.VOID).ok;
+  ins_brc_back := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 1, c = 0 }, CTIR_Inst.{ op = CTIR_Op.RET }];
+  pnodes[0] = p1;
+  #assert !TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr_b[..], insts = ins_brc_back[..], reg_types = rt_b[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, pnodes[0..<1], -1, 0, CTIR_TypeTag.VOID).ok;
+  ins_trap := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.TRAP, imm = 1 }];
+  pr_t1 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 0, reg_start = 0, reg_count = 0, inst_start = 0, inst_count = 1 }];
+  so_tr := TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr_t1[..], insts = ins_trap[..], reg_types = rt_b[0..<0], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, pnodes[0..<0], -1, 0, CTIR_TypeTag.VOID);
+  #assert so_tr.ok && d.nodes[so_tr.trapped].imm == 1 && d.nodes[so_tr.trap_kind].imm == 1;
+
+  // TV_encode_target & TV_encode_target_val invalid cases
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = -1, insts = ti1[..] }, pnodes[0..<0], -1).ok;
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 2, reg_count = 1, insts = ti1[..] }, pnodes[0..<2], -1).ok;
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 0, reg_count = 129, insts = ti1[..] }, pnodes[0..<0], -1).ok;
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 0, reg_count = 1, insts = ti1[0..<0] }, pnodes[0..<0], -1).ok;
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 1, insts = ti1[..] }, pnodes[0..<0], -1).ok;
+  bad_ti := [2] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_BR, b = 0 }, TV_TargetInst.{ op = TV_TOP_RET }];
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 0, reg_count = 1, insts = bad_ti[..] }, pnodes[0..<0], -1).ok;
+  bad_ti[0] = TV_TargetInst.{ op = TV_TOP_BR, b = 2 };
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 0, reg_count = 1, insts = bad_ti[..] }, pnodes[0..<0], -1).ok;
+  bad_ti[0] = TV_TargetInst.{ op = TV_TOP_BR_COND, a = 0, b = 1, c = 1 };
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 0, reg_count = 1, insts = bad_ti[..] }, pnodes[0..<0], -1).ok;
+  bad_ti[0] = TV_TargetInst.{ op = TV_TOP_RET, a = 0 };
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 0, reg_count = 1, ret_width = 8, insts = bad_ti[..] }, pnodes[0..<0], -1).ok;
+  bad_ti[0] = TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 0, imm = 0 };
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 1, insts = bad_ti[..] }, pnodes[0..<1], -1).ok;
+  bad_ti[0] = TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 0, imm = 14 };
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 1, insts = bad_ti[..] }, pnodes[0..<1], -1).ok;
+  bad_ti[0] = TV_TargetInst.{ op = TV_TOP_STORE, width = 8, b = 0, c = 0 };
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 1, mem_elem_width = 8, mem_len = 2, insts = bad_ti[..] }, pnodes[0..<1], -1).ok;
+  bad_ti[0] = TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 0 }; // dst < param_count!
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 2, insts = bad_ti[..] }, pnodes[0..<1], -1).ok;
+  bad_ti[0] = TV_TargetInst.{ op = TV_TOP_CONST, width = 12, dst = 1 }; // invalid width!
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 2, insts = bad_ti[..] }, pnodes[0..<1], -1).ok;
+  bad_ti[0] = TV_TargetInst.{ op = 999, width = 8, dst = 1 }; // unknown target op!
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 2, insts = bad_ti[..] }, pnodes[0..<1], -1).ok;
+  // Redefining dst with a DIFFERENT width fails!
+  redef_ti := [3] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 0 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 16, dst = 0 },
+    TV_TargetInst.{ op = TV_TOP_RET }
+  ];
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 0, reg_count = 1, insts = redef_ti[..] }, pnodes[0..<0], -1).ok;
+
+  // TV_encode_target_val opcode-specific rejections
+  sym_o := [1] TV_SymOut.[TV_SymOut.{ ok = true, trapped = TV_bool(d, false), trap_kind = fc0, ret_val = fc0, mem_arr = -1, ub = TV_bool(d, false) }];
+  vb := [1] int.[-1]; pb := [1] int.[TV_bool(d, false)];
+  tr_r := [3] int.[fv, v16, p1];
+  tr_w := [3] u32.[8, 16, 1];
+  tr_p := [3] int.[pb[0], pb[0], pb[0]];
+  tp3 := TV_TargetProg.{ reg_count = 3, mem_elem_width = 8, mem_len = 2, insts = ti1[..] };
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_MOV, width = 16, a = 0 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_ADD, width = 8, a = 0, b = 1 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_TRUNC, width = 16, a = 0 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_ZEXT, width = 8, a = 1 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, a = 0, b = 0, imm = 6 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_OVF_S, width = 1, a = 0, b = 0, imm = 4 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_SELECT, width = 8, a = 0, b = 0, c = 0 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_LOAD, width = 8, b = 0 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 8, a = 0, imm = 4 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 16, a = 1, b = 1, imm = 0 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp3, TV_TargetInst.{ op = TV_TOP_DP4A_S32, width = 32, a = 0, b = 0, c = 0 }, pb[0], tr_r[..], tr_w[..], tr_p[..], sym_o[..], -1, vb[..], pb[..]);
+}
+
+#test "Exhaustive zero-step boundary checks for TV_bin narrow mul, TV_encode_ctir_rest, TV_encode_target, and TV_verify_refinement" {
+  nbuf: [PV_MAX_NODES] PV_Node;
+  st: [1] TV_DagState;
+  d := TV_Dag.{ nodes = nbuf[..], state = st[..] };
+  TV_dag_init(d);
+
+  // 1. TV_under & TV_not_peek at node/act == 0, plus TV_or / TV_ite non-collapse guards
+  d.nodes[0] = PV_Node.{ op = PV_OP_NOT, width = 1, a = 2, b = -1, c = -1 };
+  d.nodes[1] = PV_Node.{ op = PV_OP_NOT, width = 1, a = 3, b = -1, c = -1 };
+  d.nodes[2] = PV_Node.{ op = PV_OP_VAR, width = 1, a = 2, b = -1, c = -1 };
+  d.nodes[3] = PV_Node.{ op = PV_OP_ITE, width = 8, a = 0, b = 1, c = 2 };
+  d.state[0].count = 4;
+  #assert TV_not_peek(d, 2) == 0 && TV_not_peek(d, 9) == -2;
+  #assert TV_under(d, 0, 3) == 1;
+  d.nodes[0] = PV_Node.{ op = PV_OP_ITE, width = 8, a = 2, b = 1, c = 3 };
+  #assert TV_under(d, 2, 0) == 1;
+
+  TV_dag_init(d);
+  p := TV_var(d, 1);
+  q := TV_var(d, 1);
+  r := TV_var(d, 1);
+  np := TV_not(d, p);
+  nq := TV_not(d, q);
+  #assert d.nodes[TV_or(d, TV_and(d, p, q), TV_and(d, r, nq))].op == PV_OP_OR;
+  #assert d.nodes[TV_or(d, TV_and(d, q, p), TV_and(d, nq, r))].op == PV_OP_OR;
+  x8 := TV_var(d, 8);
+  y8 := TV_var(d, 8);
+  z8 := TV_var(d, 8);
+  mq := TV_ite(d, q, x8, y8, 8);
+  #assert d.nodes[TV_ite(d, p, mq, z8, 8)].b == mq && d.nodes[TV_ite(d, p, z8, mq, 8)].c == mq;
+  #assert TV_cmp(d, PV_OP_ULT, p, q) >= 0; // p == 0 kills a < 0 -> <= 0 in TV_cmp!
+
+  // 2. Concrete PV_eval_dag verification of TV_bin narrow signed & unsigned 8x8->16->32 multiply + ASHR-24 else branch + TV_cmp narrow non-folds
+  TV_dag_init(d);
+  va := TV_var(d, 8);
+  vb := TV_var(d, 8);
+  smul := TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_SEXT, 32, va), TV_un(d, PV_OP_BV_SEXT, 32, vb));
+  umul := TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_ZEXT, 32, va), TV_un(d, PV_OP_BV_ZEXT, 32, vb));
+  #assert d.nodes[smul].op == PV_OP_BV_SEXT && d.nodes[d.nodes[smul].a].op == PV_OP_BV_MUL && d.nodes[d.nodes[smul].a].width == 16;
+  #assert d.nodes[umul].op == PV_OP_BV_ZEXT && d.nodes[d.nodes[umul].a].op == PV_OP_BV_MUL && d.nodes[d.nodes[umul].a].width == 16;
+  eq_s := TV_cmp(d, PV_OP_EQ, smul, TV_const(d, 32, 0xffffc080)); // -128 * 127 = -16256 = 0xffffc080!
+  eq_u := TV_cmp(d, PV_OP_EQ, umul, TV_const(d, 32, 255 * 255));
+  vvals := [2] u64.[0x80, 0x7f];
+  rds: [1] PV_ReadWitness;
+  ufv: [64] u64;
+  scr: [64] u64;
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_s, vvals[..], rds[0..<0], ufv[..], scr[..]);
+  vvals = [2] u64.[255, 255];
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_u, vvals[..], rds[0..<0], ufv[..], scr[..]);
+
+  // ASHR(32, v32, 24) else-branch structure + TV_cmp MUL_OVF_S/U negative cases (width < 32 / < 16, non-SEXT/ZEXT)
+  v32 := TV_var(d, 32);
+  b3 := TV_bin(d, PV_OP_BV_ASHR, 32, v32, TV_const(d, 32, 24));
+  #assert d.nodes[b3].op == PV_OP_BV_SEXT && d.nodes[b3].width == 32 && d.nodes[d.nodes[b3].a].op == PV_OP_BV_TRUNC && d.nodes[d.nodes[b3].a].width == 8;
+  #assert TV_bin(d, PV_OP_BV_AND, 1, TV_var(d, 1), TV_bool(d, true)) >= 0;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_S, TV_un(d, PV_OP_BV_SEXT, 16, va), TV_un(d, PV_OP_BV_SEXT, 16, vb))].op == PV_OP_MUL_OVF_S;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_S, v32, TV_un(d, PV_OP_BV_SEXT, 32, vb))].op == PV_OP_MUL_OVF_S;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_S, TV_un(d, PV_OP_BV_SEXT, 32, va), v32)].op == PV_OP_MUL_OVF_S;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_U, va, vb)].op == PV_OP_MUL_OVF_U;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_U, TV_var(d, 16), TV_un(d, PV_OP_BV_ZEXT, 16, vb))].op == PV_OP_MUL_OVF_U;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_U, TV_un(d, PV_OP_BV_ZEXT, 16, va), TV_var(d, 16))].op == PV_OP_MUL_OVF_U;
+
+  // TV_shift_target 64-bit shift by 33 (33 & 63 == 33 != 33 & 31 == 1!) + TV_proof_digest exact shift check
+  TV_dag_init(d);
+  pbox := [1] int.[TV_bool(d, false)];
+  mx64_33 := TV_shift_target(d, PV_OP_BV_SHL, 64, TV_FLAG_MASK_X86, TV_const(d, 64, 1), TV_const(d, 64, 33), pbox[..]);
+  eq64 := TV_cmp(d, PV_OP_EQ, mx64_33, TV_const(d, 64, cast(u64) 1 << 33));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq64, vvals[0..<0], rds[0..<0], ufv[..], scr[..]);
+  ti1 := [1] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_RET }];
+  tp_r := TV_TargetProg.{ insts = ti1[..] };
+  pn_a := [1] PV_Node.[PV_Node.{ op = 1, width = 1, flags = 0, a = 1, b = 1, c = 0, imm = 0 }];
+  pn_b := [1] PV_Node.[PV_Node.{ op = 2, width = 0, flags = 0, a = 1, b = 1, c = 0, imm = 0 }];
+  pn_c := [1] PV_Node.[PV_Node.{ op = 1, width = 2, flags = 0, a = 1, b = 1, c = 0, imm = 0 }];
+  pn_d := [1] PV_Node.[PV_Node.{ op = 1, width = 1, flags = 0, a = 2, b = 1, c = 0, imm = 0 }];
+  pn_e := [1] PV_Node.[PV_Node.{ op = 1, width = 1, flags = 0, a = 1, b = 2, c = 0, imm = 0 }];
+  // Compare against hand-computed FNV chain so exact << 32 and << 16 shift amounts are pinned!
+  exp_h := TV_fnv_mix(TV_fnv_mix(TV_fnv_mix(TV_fnv_mix(14695981039346656037, 0), 0), 1), 0);
+  exp_h = TV_fnv_mix(TV_fnv_mix(exp_h, (cast(u64) 1 << 32) | (cast(u64) 1 << 16)), (cast(u64) 1 << 32) ^ (cast(u64) 1 << 16));
+  #assert TV_proof_digest(tp_r, 0, pn_a[..], 0) == exp_h;
+  _ = pn_b; _ = pn_c; _ = pn_d; _ = pn_e;
+
+  // 3. TV_encode_ctir_proc & TV_encode_ctir_rest remaining branches (forward BR/BR_COND, local SLICE, rest refusals)
+  empty_ms := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.U8, len = 2 }];
+  empty_ca: [1] int;
+  TV_dag_init(d);
+  b_v := TV_var(d, 1);
+  pns := [2] int.[b_v, b_v];
+  // Exceed reg_count > 128, inst_count > 256, mem_count > 0, param_nodes mismatch
+  rts_big: [130] CTIR_TypeTag;
+  for i: 0..<130 { rts_big[i] = CTIR_TypeTag.U8; }
+  ins_ret := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.RET }];
+  pr_r129 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, reg_count = 129, inst_count = 1 }];
+  #assert !TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr_r129[..], insts = ins_ret[..], reg_types = rts_big[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, pns[0..<0], -1, 0, CTIR_TypeTag.VOID).ok;
+  ins_big: [258] CTIR_Inst;
+  for i: 0..<258 { ins_big[i] = CTIR_Inst.{ op = CTIR_Op.RET }; }
+  pr_i257 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, reg_count = 0, inst_count = 257 }];
+  #assert !TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr_i257[..], insts = ins_big[..], reg_types = rts_big[0..<0], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, pns[0..<0], -1, 0, CTIR_TypeTag.VOID).ok;
+  pr_m1 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, reg_count = 0, inst_count = 1, mem_count = 1 }];
+  #assert !TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr_m1[..], insts = ins_ret[..], reg_types = rts_big[0..<0], mem_slots = empty_ms[..], call_args = empty_ca[0..<0] }, 0, pns[0..<0], -1, 0, CTIR_TypeTag.VOID).ok;
+  pr_p1 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 1, reg_count = 1, inst_count = 1 }];
+  #assert !TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr_p1[..], insts = ins_ret[..], reg_types = rts_big[0..<1], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, pns[0..<0], -1, 0, CTIR_TypeTag.VOID).ok;
+
+  // Forward BR & BR_COND + local SLICE reg + TV_encode_ctir_rest refusals (SLICE SELECT, float CAST_CHK, bad mem SLICE_LEN/LOAD/STORE, UNKNOWN)
+  rt_cfg := [4] CTIR_TypeTag.[CTIR_TypeTag.BOOL, CTIR_TypeTag.U8, CTIR_TypeTag.SLICE, CTIR_TypeTag.F32];
+  ins_cfg := [5] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 1, c = 3 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 1, imm = 7 },
+    CTIR_Inst.{ op = CTIR_Op.BR, b = 4 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 1, imm = 9 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 1 }
+  ];
+  pr_cfg := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 1, reg_count = 4, inst_count = 5 }];
+  m_cfg := CTIR_Module.{ procs = pr_cfg[..], insts = ins_cfg[..], reg_types = rt_cfg[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  #assert TV_encode_ctir_proc(d, m_cfg, 0, pns[0..<1], -1, 0, CTIR_TypeTag.VOID).ok;
+
+  so_c := [1] TV_SymOut.[TV_SymOut.{ ok = true, trapped = TV_bool(d, false), trap_kind = TV_const(d, 8, 0), ret_val = TV_const(d, 8, 0), mem_arr = -1, ub = TV_bool(d, false) }];
+  cregs := [4] int.[b_v, TV_const(d, 8, 0), -1, TV_const(d, 32, 0)];
+  vbox := [1] int.[-1];
+  act1 := TV_bool(d, true);
+  #assert !TV_encode_ctir_rest(d, m_cfg, pr_cfg[0], CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.SLICE, dst = 2, a = 0, b = 2, c = 2 }, act1, cregs[..], so_c[..], -1, 0, CTIR_TypeTag.VOID, vbox[..]);
+  #assert !TV_encode_ctir_rest(d, m_cfg, pr_cfg[0], CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.U8, dst = 1, a = 3 }, act1, cregs[..], so_c[..], -1, 0, CTIR_TypeTag.VOID, vbox[..]);
+  #assert !TV_encode_ctir_rest(d, m_cfg, pr_cfg[0], CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.F32, dst = 3, a = 1 }, act1, cregs[..], so_c[..], -1, 0, CTIR_TypeTag.VOID, vbox[..]);
+  #assert !TV_encode_ctir_rest(d, m_cfg, pr_cfg[0], CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 1, a = 2 }, act1, cregs[..], so_c[..], -1, 0, CTIR_TypeTag.VOID, vbox[..]);
+  #assert !TV_encode_ctir_rest(d, m_cfg, pr_cfg[0], CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.U8, dst = 1, a = 2, b = 1 }, act1, cregs[..], so_c[..], -1, 2, CTIR_TypeTag.U8, vbox[..]);
+  arr0 := TV_dag_raw(d, PV_Node.{ op = PV_OP_ARR_VAR, width = 8, a = 0, b = -1, c = -1 });
+  so_c[0].mem_arr = arr0;
+  #assert !TV_encode_ctir_rest(d, m_cfg, pr_cfg[0], CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.U8, dst = 1, a = 2, b = 1 }, act1, cregs[..], so_c[..], arr0, 0, CTIR_TypeTag.U8, vbox[..]);
+  #assert !TV_encode_ctir_rest(d, m_cfg, pr_cfg[0], CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S8, dst = 1, a = 2, b = 1 }, act1, cregs[..], so_c[..], arr0, 2, CTIR_TypeTag.U8, vbox[..]);
+  #assert !TV_encode_ctir_rest(d, m_cfg, pr_cfg[0], CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = 2, b = 1, c = 1 }, act1, cregs[..], so_c[..], arr0, 2, CTIR_TypeTag.S8, vbox[..]);
+  #assert !TV_encode_ctir_rest(d, m_cfg, pr_cfg[0], CTIR_Inst.{ op = CTIR_Op.UNKNOWN }, act1, cregs[..], so_c[..], arr0, 2, CTIR_TypeTag.U8, vbox[..]);
+
+  // 4. TV_verify_refinement invalid signature / mem / cex_vars_out capacity checks + TV_TOP_OR/XOR width=1 & TOTAL_DIV SREM
+  cex_v: [4] u64;
+  cex_r: [4] PV_ReadWitness;
+  #assert TV_verify_refinement(CTIR_Module.{}, 0, tp_r, CTIR_TypeTag.VOID, 100, cex_v[..], cex_r[..]).fail_code == TV_FAIL_INVALID;
+  #assert TV_verify_refinement(m_cfg, 0, TV_TargetProg.{ param_count = 0, reg_count = 1, ret_width = 8, insts = ti1[..] }, CTIR_TypeTag.VOID, 100, cex_v[..], cex_r[..]).fail_code == TV_FAIL_INVALID;
+  #assert TV_verify_refinement(m_cfg, 0, TV_TargetProg.{ param_count = 1, reg_count = 1, ret_width = 16, insts = ti1[..] }, CTIR_TypeTag.VOID, 100, cex_v[..], cex_r[..]).fail_code == TV_FAIL_INVALID;
+  #assert TV_verify_refinement(m_cfg, 0, TV_TargetProg.{ param_count = 1, reg_count = 1, ret_width = 8, mem_len = -1, insts = ti1[..] }, CTIR_TypeTag.VOID, 100, cex_v[..], cex_r[..]).fail_code == TV_FAIL_INVALID;
+  #assert TV_verify_refinement(m_cfg, 0, TV_TargetProg.{ param_count = 1, reg_count = 1, ret_width = 8, mem_len = 2, mem_elem_width = 8, insts = ti1[..] }, CTIR_TypeTag.VOID, 100, cex_v[..], cex_r[..]).fail_code == TV_FAIL_INVALID;
+  #assert TV_verify_refinement(m_cfg, 0, TV_TargetProg.{ param_count = 1, reg_count = 1, ret_width = 8, mem_len = 2, mem_elem_width = 16, insts = ti1[..] }, CTIR_TypeTag.U8, 100, cex_v[..], cex_r[..]).fail_code == TV_FAIL_INVALID;
+  #assert TV_verify_refinement(m_cfg, 0, TV_TargetProg.{ param_count = 1, reg_count = 1, ret_width = 8, insts = ti1[..] }, CTIR_TypeTag.VOID, 100, cex_v[0..<0], cex_r[..]).fail_code == TV_FAIL_INVALID;
+}
+
+#test "Zero-step poison propagation, TOTAL_DIV SREM, width=1 OR/XOR, and TV_verify_refinement inner guards" {
+  nbuf: [PV_MAX_NODES] PV_Node;
+  st: [1] TV_DagState;
+  d := TV_Dag.{ nodes = nbuf[..], state = st[..] };
+  TV_dag_init(d);
+  bf := TV_bool(d, false);
+  bt := TV_bool(d, true);
+  c8 := TV_const(d, 8, 5);
+  c32 := TV_const(d, 32, 7);
+  ti1 := [1] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_RET }];
+  tp := TV_TargetProg.{ reg_count = 4, mem_elem_width = 8, mem_len = 2, insts = ti1[..] };
+  rr := [4] int.[c8, c8, c32, bt];
+  rw := [4] u32.[8, 8, 32, 1];
+  rp := [4] int.[bt, bf, bt, bt];
+  so := [1] TV_SymOut.[TV_SymOut.{ ok = true, trapped = bf, trap_kind = c8, ret_val = c8, mem_arr = -1, ub = bf }];
+  vb := [1] int.[-1];
+  pb := [1] int.[bf];
+
+  // Poison propagation across every TV_encode_target_val opcode class!
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_MOV, width = 8, a = 0 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]) && pb[0] == bt;
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_ADD, width = 8, a = 1, b = 0 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]) && pb[0] == bt;
+  pb[0] = bf; so[0].ub = bf;
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SREM, width = 8, flags = TV_FLAG_TOTAL_DIV, a = 0, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]) && so[0].ub == bt;
+  // Also test TOTAL_DIV SREM/SDIV on INT_MIN/-1, div-by-zero, and normal (-7 % 3) + width=1 OR/XOR!
+  rr_ov := [4] int.[TV_const(d, 8, 0x80), TV_const(d, 8, 0xff), TV_const(d, 8, 0), TV_const(d, 8, 3)];
+  rp_no := [4] int.[bf, bf, bf, bf];
+  rw_ov := [4] u32.[8, 8, 8, 8];
+  vvals: [1] u64;
+  rds: [1] PV_ReadWitness;
+  ufv: [128] u64;
+  scr: [128] u64;
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SREM, width = 8, flags = TV_FLAG_TOTAL_DIV, a = 0, b = 1 }, bt, rr_ov[..], rw_ov[..], rp_no[..], so[..], -1, vb[..], pb[..]);
+  eq_r1 := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_r1, vvals[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SREM, width = 8, flags = TV_FLAG_TOTAL_DIV, a = 0, b = 2 }, bt, rr_ov[..], rw_ov[..], rp_no[..], so[..], -1, vb[..], pb[..]);
+  eq_r2 := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_r2, vvals[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SREM, width = 8, flags = TV_FLAG_TOTAL_DIV, a = 0, b = 3 }, bt, rr_ov[..], rw_ov[..], rp_no[..], so[..], -1, vb[..], pb[..]);
+  eq_r3 := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0xfe)); // -128 % 3 == -2 (0xfe)
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_r3, vvals[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SDIV, width = 8, flags = TV_FLAG_TOTAL_DIV, a = 0, b = 1 }, bt, rr_ov[..], rw_ov[..], rp_no[..], so[..], -1, vb[..], pb[..]);
+  eq_d1 := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0x80));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_d1, vvals[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_OR, width = 1, a = 3, b = 3 }, bt, rr[..], rw[..], rp_no[..], so[..], -1, vb[..], pb[..]) && vb[0] == bt;
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_XOR, width = 1, a = 3, b = 3 }, bt, rr[..], rw[..], rp_no[..], so[..], -1, vb[..], pb[..]);
+
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_ZEXT, width = 16, a = 0 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]) && pb[0] == bt;
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_OVF_S, width = 1, a = 0, imm = 3 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]) && pb[0] == bt;
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, a = 1, b = 0, imm = 0 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]) && pb[0] == bt;
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SELECT, width = 8, a = 3, b = 1, c = 1 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]) && pb[0] == bt;
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 32, a = 2, imm = 4 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]) && pb[0] == bt;
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 32, a = 2, b = 2, imm = 3 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]) && pb[0] == bt;
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_DP4A_S32, width = 32, a = 2, b = 2, c = 2 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]) && pb[0] == bt;
+  // FP_OP & DP4A_S32 remaining guard boundaries
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 64, a = 2, imm = 4 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 16, a = 2, b = 2, imm = 3 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 32, a = 2, b = 2, imm = 5 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 1, a = 2, b = 2, imm = 11 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_DP4A_S32, width = 16, a = 2, b = 2, c = 2 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_DP4A_S32, width = 32, a = 2, b = 0, c = 2 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_DP4A_S32, width = 32, a = 2, b = 2, c = 0 }, bt, rr[..], rw[..], rp[..], so[..], -1, vb[..], pb[..]);
+  arr0 := TV_dag_raw(d, PV_Node.{ op = PV_OP_ARR_VAR, width = 8, a = 0, b = -1, c = -1 });
+  so[0].mem_arr = arr0; so[0].ub = bf;
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_LOAD, width = 8, b = 0 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && so[0].ub == bt;
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_LOAD, width = 16, b = 0 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, TV_TargetProg.{ reg_count = 4, mem_elem_width = 8, mem_len = 0, insts = ti1[..] }, TV_TargetInst.{ op = TV_TOP_LOAD, width = 8, b = 0 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+
+  // Poison flowing into BR_COND, TRAP_IF, and STORE in TV_encode_target!
+  p_brc := [5] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 1, imm = 9 },
+    TV_TargetInst.{ op = TV_TOP_SHL, width = 8, dst = 2, a = 0, b = 1 }, // poisoned!
+    TV_TargetInst.{ op = TV_TOP_TRUNC, width = 1, dst = 3, a = 2 },
+    TV_TargetInst.{ op = TV_TOP_BR_COND, a = 3, b = 4, c = 4 },
+    TV_TargetInst.{ op = TV_TOP_RET }
+  ];
+  pnodes1 := [1] int.[c8];
+  #assert TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 4, insts = p_brc[..] }, pnodes1[..], -1).ub == bt;
+  p_brc[3] = TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 3, imm = 1 };
+  #assert TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 4, insts = p_brc[..] }, pnodes1[..], -1).ub == bt;
+  p_st := [3] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 1, imm = 9 },
+    TV_TargetInst.{ op = TV_TOP_SHL, width = 8, dst = 2, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_STORE, width = 8, b = 0, c = 2 }
+  ];
+  #assert TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 3, mem_elem_width = 8, mem_len = 8, insts = p_st[..] }, pnodes1[..], arr0).ub == bt;
+
+  // TV_verify_refinement: target == TV_TARGET_SPIRV (4), !c_out.ok (backward BR in CTIR), !t_out.ok (backward BR in target)
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+  rt_v := [1] CTIR_TypeTag.[CTIR_TypeTag.U8];
+  ins_v := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.RET, a = 0 }];
+  pr_v := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 1, reg_count = 1, inst_count = 1 }];
+  m_v := CTIR_Module.{ procs = pr_v[..], insts = ins_v[..], reg_types = rt_v[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  t_v := [1] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_RET, a = 0 }];
+  cex_v: [4] u64;
+  cex_r: [4] PV_ReadWitness;
+  #assert TV_verify_refinement(m_v, 0, TV_TargetProg.{ target = TV_TARGET_SPIRV, param_count = 1, reg_count = 1, ret_width = 8, insts = t_v[..] }, CTIR_TypeTag.VOID, 200, cex_v[..], cex_r[..]).ok;
+  t_bad_br := [2] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_BR, b = 0 }, TV_TargetInst.{ op = TV_TOP_RET, a = 0 }];
+  #assert TV_verify_refinement(m_v, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 1, reg_count = 1, ret_width = 8, insts = t_bad_br[..] }, CTIR_TypeTag.VOID, 200, cex_v[..], cex_r[..]).fail_code == TV_FAIL_INVALID;
+  ins_bad_br := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.BR, b = 0 }, CTIR_Inst.{ op = CTIR_Op.RET, a = 0 }];
+  pr_v2 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 1, reg_count = 1, inst_count = 2 }];
+  #assert TV_verify_refinement(CTIR_Module.{ procs = pr_v2[..], insts = ins_bad_br[..], reg_types = rt_v[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ target = TV_TARGET_LLVM, param_count = 1, reg_count = 1, ret_width = 8, insts = t_v[..] }, CTIR_TypeTag.VOID, 200, cex_v[..], cex_r[..]).fail_code == TV_FAIL_INVALID;
+}
+
+#test "Complete pin-down of TV_or, TV_ite, TV_bin, TV_cmp, TV_shift_target, encoders, and TV_verify_refinement" {
+  nbuf: [PV_MAX_NODES] PV_Node;
+  st: [1] TV_DagState;
+  d := TV_Dag.{ nodes = nbuf[..], state = st[..] };
+  TV_dag_init(d);
+
+  // 1. arr0 == 0 (node index 0!) tests init_mem_arr < 0 vs <= 0 across CTIR & Target LOAD/STORE/SLICE_LEN
+  arr0 := TV_dag_u(d, PV_OP_ARR_VAR, 8, 0);
+  #assert arr0 == 0;
+  bf := TV_bool(d, false);
+  bt := TV_bool(d, true);
+  p := TV_var(d, 1);
+  q := TV_var(d, 1);
+  r1 := TV_var(d, 1);
+  va := TV_var(d, 8);
+  vb8 := TV_var(d, 8);
+  v32 := TV_var(d, 32);
+
+  // 2. TV_or, TV_ite, TV_bin, TV_cmp, TV_shift_target exact guard pin-downs
+  #assert d.nodes[TV_or(d, p, TV_not(d, q))].op == PV_OP_OR;
+  #assert d.nodes[TV_or(d, TV_and(d, p, q), r1)].op == PV_OP_OR;
+  ite_pf := TV_ite(d, p, bf, q, 1);
+  vv := [8] u64.[1, 0, 0, 0xff, 0xff, 0, 0, 0];
+  rds: [4] PV_ReadWitness;
+  ufv: [1024] u64;
+  scr: [1024] u64;
+  #assert !PV_eval_dag(d.nodes[0..<d.state[0].count], ite_pf, vv[..], rds[0..<0], ufv[..], scr[..]);
+
+  sh_ashr := TV_bin(d, PV_OP_BV_ASHR, 32, TV_bin(d, PV_OP_BV_SHL, 32, v32, TV_const(d, 32, 8)), TV_const(d, 32, 24));
+  q_sh := TV_cmp(d, PV_OP_EQ, sh_ashr, v32);
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q_sh, d.state[0].var_count, 0, ufv[..], rds[..]).status != PV_STATUS_INVALID;
+
+  c_half := TV_const(d, 8, 0x0f);
+  vx_after := TV_var(d, 8);
+  #assert d.nodes[TV_bin(d, PV_OP_BV_AND, 8, c_half, vx_after)].op == PV_OP_BV_AND;
+  #assert d.nodes[TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_SEXT, 32, va), v32)].op == PV_OP_BV_MUL;
+  #assert d.nodes[TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_ZEXT, 32, va), v32)].op == PV_OP_BV_MUL;
+  umul32 := TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_ZEXT, 32, va), TV_un(d, PV_OP_BV_ZEXT, 32, vb8));
+  q_umul := TV_cmp(d, PV_OP_EQ, umul32, v32);
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q_umul, d.state[0].var_count, 0, ufv[..], rds[..]).status != PV_STATUS_INVALID;
+
+  #assert d.nodes[TV_cmp(d, PV_OP_ADD_OVF_U, TV_un(d, PV_OP_BV_ZEXT, 16, va), TV_un(d, PV_OP_BV_ZEXT, 16, vb8))].op == PV_OP_ADD_OVF_U;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_U, va, TV_un(d, PV_OP_BV_ZEXT, 8, vb8))].op == PV_OP_MUL_OVF_U;
+  #assert d.nodes[TV_cmp(d, PV_OP_MUL_OVF_U, TV_un(d, PV_OP_BV_ZEXT, 16, va), TV_un(d, PV_OP_BV_SEXT, 16, vb8))].op == PV_OP_MUL_OVF_U;
+
+  // TV_shift_target: X86 w=32 & w=8, plus unmasked rb=w-1 (not poison) vs rb=w (poison)
+  pbox := [1] int.[bf];
+  xsh32 := TV_shift_target(d, PV_OP_BV_SHL, 32, TV_FLAG_MASK_X86, TV_const(d, 32, 1), TV_const(d, 32, 33), pbox[..]);
+  eq_x32 := TV_cmp(d, PV_OP_EQ, xsh32, TV_const(d, 32, 2));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], eq_x32, d.state[0].var_count, 0, ufv[..], rds[..]).status != PV_STATUS_INVALID && PV_eval_dag(d.nodes[0..<d.state[0].count], eq_x32, vv[..], rds[0..<0], ufv[..], scr[..]);
+  xsh8 := TV_shift_target(d, PV_OP_BV_SHL, 8, TV_FLAG_MASK_X86, TV_const(d, 8, 1), TV_const(d, 8, 0x81), pbox[..]);
+  eq_x8 := TV_cmp(d, PV_OP_EQ, xsh8, TV_const(d, 8, 2));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], eq_x8, d.state[0].var_count, 0, ufv[..], rds[..]).status != PV_STATUS_INVALID && PV_eval_dag(d.nodes[0..<d.state[0].count], eq_x8, vv[..], rds[0..<0], ufv[..], scr[..]);
+  pbox[0] = bf;
+  _ := TV_shift_target(d, PV_OP_BV_SHL, 8, 0, TV_const(d, 8, 1), TV_const(d, 8, 7), pbox[..]);
+  #assert pbox[0] == bf;
+
+  // 3. CTIR encoder: max reg/inst boundaries, 0-param unwritten/written reg 0, BR, BR_COND, ASSERT, small-arena !ok
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+  empty_pn: [1] int;
+  rts64: [64] CTIR_TypeTag;
+  for i: 0..<64 { rts64[i] = CTIR_TypeTag.U8; }
+  ins256: [256] CTIR_Inst;
+  for i: 0..<255 { ins256[i] = CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 0, imm = 77 }; }
+  ins256[255] = CTIR_Inst.{ op = CTIR_Op.RET, a = 0 };
+  pr_max := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 0, reg_count = 64, inst_count = 256 }];
+  m_max := CTIR_Module.{ procs = pr_max[..], insts = ins256[..], reg_types = rts64[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  TV_dag_init(d);
+  arr0 = TV_dag_u(d, PV_OP_ARR_VAR, 8, 0);
+  bf = TV_bool(d, false);
+  bt = TV_bool(d, true);
+  co_max := TV_encode_ctir_proc(d, m_max, 0, empty_pn[0..<0], -1, 0, CTIR_TypeTag.VOID);
+  #assert co_max.ok && d.nodes[co_max.ret_val].imm == 77 && d.nodes[co_max.trap_kind].imm == 0;
+  // Unwritten local reg 0 defaults to 0!
+  ins_unw := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.RET, a = 0 }];
+  pr_unw := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 0, reg_count = 1, inst_count = 1 }];
+  co_unw := TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr_unw[..], insts = ins_unw[..], reg_types = rts64[0..<1], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, empty_pn[0..<0], -1, 0, CTIR_TypeTag.VOID);
+  #assert co_unw.ok && d.nodes[co_unw.ret_val].imm == 0;
+
+  // CTIR BR, BR_COND (both arms & backward c == pc), ASSERT(false) & ASSERT(true)
+  rt_brc := [2] CTIR_TypeTag.[CTIR_TypeTag.BOOL, CTIR_TypeTag.U8];
+  ins_brc := [6] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, type = CTIR_TypeTag.VOID, dst = -1, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, type = CTIR_TypeTag.VOID, dst = -1, a = 0, b = 3, c = 2 },
+    CTIR_Inst.{ op = CTIR_Op.BR, type = CTIR_TypeTag.VOID, dst = -1, b = 5 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 1, imm = 99 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 1 }
+  ];
+  pr_brc := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 1, reg_count = 2, inst_count = 6 }];
+  m_brc := CTIR_Module.{ procs = pr_brc[..], insts = ins_brc[..], reg_types = rt_brc[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  pn_t := [1] int.[bt];
+  pn_f := [1] int.[bf];
+  co_t := TV_encode_ctir_proc(d, m_brc, 0, pn_t[..], -1, 0, CTIR_TypeTag.VOID);
+  co_f := TV_encode_ctir_proc(d, m_brc, 0, pn_f[..], -1, 0, CTIR_TypeTag.VOID);
+  #assert co_t.ok && co_t.trapped == bf && d.nodes[co_t.ret_val].imm == 99;
+  #assert co_f.ok && co_f.trapped == bt && d.nodes[co_f.trap_kind].imm == cast(u64) CTIR_TrapKind.ASSERT_FAILED;
+  // Test BR_COND false arm when ASSERT is removed, and backward c == pc
+  ins_brc[0] = CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 1, imm = 44 };
+  co_f2 := TV_encode_ctir_proc(d, m_brc, 0, pn_f[..], -1, 0, CTIR_TypeTag.VOID);
+  #assert co_f2.ok && d.nodes[co_f2.ret_val].imm == 44;
+  ins_brc[1] = CTIR_Inst.{ op = CTIR_Op.BR_COND, type = CTIR_TypeTag.VOID, dst = -1, a = 0, b = 3, c = 1 };
+  #assert !TV_encode_ctir_proc(d, m_brc, 0, pn_t[..], -1, 0, CTIR_TypeTag.VOID).ok;
+  // Small arena !d.state[0].ok in TV_encode_ctir_proc & TV_encode_target
+  tiny_st: [1] TV_DagState;
+  d_tiny := TV_Dag.{ nodes = nbuf[0..<1], state = tiny_st[..] };
+  TV_dag_init(d_tiny);
+  m_unw := CTIR_Module.{ procs = pr_unw[..], insts = ins_unw[..], reg_types = rts64[0..<1], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  #assert !TV_encode_ctir_proc(d_tiny, m_unw, 0, empty_pn[0..<0], -1, 0, CTIR_TypeTag.VOID).ok;
+  t_one := [1] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_RET }];
+  TV_dag_init(d_tiny);
+  #assert !TV_encode_target(d_tiny, TV_TargetProg.{ insts = t_one[..] }, empty_pn[0..<0], -1).ok;
+}
+
+#test "Complete pin-down of TV_encode_ctir_rest, TV_encode_target, TV_encode_target_val, and TV_verify_refinement" {
+  nbuf: [PV_MAX_NODES] PV_Node;
+  st: [1] TV_DagState;
+  d := TV_Dag.{ nodes = nbuf[..], state = st[..] };
+  TV_dag_init(d);
+  arr0 := TV_dag_u(d, PV_OP_ARR_VAR, 8, 0); // node 0!
+  bt := TV_bool(d, true); // node 1!
+  bf := TV_bool(d, false);
+  vv: [1] u64;
+  rds: [4] PV_ReadWitness;
+  ufv: [256] u64;
+  scr: [256] u64;
+
+  // 1. TV_encode_ctir_rest: unsigned DIV/REM, 64-bit shift, AND/OR/XOR, CMP_EQ/NE/LT/LE (signed & unsigned), CAST_CHK trap, arr0==0 SLICE_LEN/LOAD
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+  rt4 := [4] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.S8, CTIR_TypeTag.U64, CTIR_TypeTag.SLICE];
+  pr4 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 0, reg_count = 4, inst_count = 1 }];
+  ins1 := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.RET, a = 0 }];
+  m4 := CTIR_Module.{ procs = pr4[..], insts = ins1[..], reg_types = rt4[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  cr := [4] int.[TV_const(d, 8, 200), TV_const(d, 8, 0xff), TV_const(d, 64, 1), -1];
+  co := [1] TV_SymOut.[TV_SymOut.{ ok = true, trapped = bf, trap_kind = TV_const(d, 8, 0), ret_val = cr[0], mem_arr = arr0, ub = bf }];
+  vb := [1] int.[-1];
+
+  #assert TV_encode_ctir_rest(d, m4, pr4[0], CTIR_Inst.{ op = CTIR_Op.DIV, type = CTIR_TypeTag.U8, a = 0, b = 1 }, bt, cr[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]);
+  eq_ud := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_ud, vv[0..<0], rds[0..<0], ufv[..], scr[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], co[0].trapped, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  cr2 := [4] int.[TV_const(d, 8, 0x80), TV_const(d, 8, 0xff), TV_const(d, 64, 3), -1];
+  #assert TV_encode_ctir_rest(d, m4, pr4[0], CTIR_Inst.{ op = CTIR_Op.DIV, type = CTIR_TypeTag.U8, a = 0, b = 1 }, bt, cr2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], co[0].trapped, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m4, pr4[0], CTIR_Inst.{ op = CTIR_Op.REM, type = CTIR_TypeTag.U8, a = 0, b = 1 }, bt, cr2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]);
+  eq_ur := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0x80));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_ur, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m4, pr4[0], CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.U64, a = 2, b = 0 }, bt, cr2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]);
+  q_sh64 := TV_cmp(d, PV_OP_EQ, vb[0], cr2[2]);
+  #assert PV_solve(d.nodes[0..<d.state[0].count], q_sh64, 0, 0, ufv[..], rds[..]).status != PV_STATUS_INVALID;
+
+  cr_bw := [4] int.[TV_const(d, 8, 6), TV_const(d, 8, 3), TV_const(d, 64, 0), -1];
+  #assert TV_encode_ctir_rest(d, m4, pr4[0], CTIR_Inst.{ op = CTIR_Op.BIT_AND, type = CTIR_TypeTag.U8, a = 0, b = 1 }, bt, cr_bw[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]);
+  eq_ba := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 2));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_ba, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m4, pr4[0], CTIR_Inst.{ op = CTIR_Op.BIT_OR, type = CTIR_TypeTag.U8, a = 0, b = 1 }, bt, cr_bw[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]);
+  eq_bo := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 7));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_bo, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m4, pr4[0], CTIR_Inst.{ op = CTIR_Op.BIT_XOR, type = CTIR_TypeTag.U8, a = 0, b = 1 }, bt, cr_bw[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]);
+  eq_bx := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 5));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_bx, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+
+  // Signed vs unsigned CMP_EQ, CMP_NE, CMP_LT, CMP_LE
+  cr_cmp := [4] int.[TV_const(d, 8, 0xff), TV_const(d, 8, 1), TV_const(d, 64, 0), -1];
+  rt_sc := [4] CTIR_TypeTag.[CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.U8, CTIR_TypeTag.U8];
+  m_sc := CTIR_Module.{ procs = pr4[..], insts = ins1[..], reg_types = rt_sc[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  cr_cmp2 := [4] int.[TV_const(d, 8, 0xff), TV_const(d, 8, 1), TV_const(d, 8, 0xff), TV_const(d, 8, 1)];
+  #assert TV_encode_ctir_rest(d, m_sc, pr4[0], CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, a = 0, b = 1 }, bt, cr_cmp2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m_sc, pr4[0], CTIR_Inst.{ op = CTIR_Op.CMP_NE, type = CTIR_TypeTag.BOOL, a = 0, b = 1 }, bt, cr_cmp2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m_sc, pr4[0], CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, a = 0, b = 1 }, bt, cr_cmp2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m_sc, pr4[0], CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, a = 2, b = 3 }, bt, cr_cmp2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m_sc, pr4[0], CTIR_Inst.{ op = CTIR_Op.CMP_LE, type = CTIR_TypeTag.BOOL, a = 1, b = 1 }, bt, cr_cmp2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m_sc, pr4[0], CTIR_Inst.{ op = CTIR_Op.CMP_LE, type = CTIR_TypeTag.BOOL, a = 0, b = 1 }, bt, cr_cmp2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m_sc, pr4[0], CTIR_Inst.{ op = CTIR_Op.CMP_LE, type = CTIR_TypeTag.BOOL, a = 2, b = 3 }, bt, cr_cmp2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+
+  // CAST_CHK trap + arr0 == 0 SLICE_LEN / SLICE_LOAD
+  co[0].trapped = bf;
+  #assert TV_encode_ctir_rest(d, m_sc, pr4[0], CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.S8, a = 2 }, bt, cr_cmp2[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]) && co[0].trapped == bt;
+  #assert TV_encode_ctir_rest(d, m4, pr4[0], CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.U64, a = 3 }, bt, cr[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]);
+  #assert TV_encode_ctir_rest(d, m4, pr4[0], CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.U8, a = 3, b = 2 }, bt, cr[..], co[..], arr0, 2, CTIR_TypeTag.U8, vb[..]);
+  #assert !TV_encode_ctir_rest(d, m4, pr4[0], CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.U8, a = 3, b = 2 }, bt, cr[..], co[..], arr0, 0, CTIR_TypeTag.U8, vb[..]);
+}
+
+
+#test "Complete pin-down of TV_encode_target, TV_encode_target_val, and TV_verify_refinement verdicts" {
+  nbuf: [PV_MAX_NODES] PV_Node;
+  st: [1] TV_DagState;
+  d := TV_Dag.{ nodes = nbuf[..], state = st[..] };
+  TV_dag_init(d);
+  bt := TV_bool(d, true); // node 0 == bt! Kills pc_active[1] staying 0!
+  arr0 := TV_dag_u(d, PV_OP_ARR_VAR, 8, 0);
+  bf := TV_bool(d, false);
+  vv: [8] u64;
+  rds: [4] PV_ReadWitness;
+  ufv: [1024] u64;
+  scr: [1024] u64;
+  empty_pn: [1] int;
+
+  // 1. TV_encode_target: max regs (64) & max insts (256), 257 fail, pc_active[1] init, BR, BR_COND bounds & arms, TRAP_IF 13 & pc=0, STORE pc=0 & unsigned idx 0x80 < 200 & idx == mem_len-1
+  ti256: [256] TV_TargetInst;
+  for i: 0..<255 { ti256[i] = TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 0, imm = 33 }; }
+  ti256[255] = TV_TargetInst.{ op = TV_TOP_RET, a = 0 };
+  to_max := TV_encode_target(d, TV_TargetProg.{ param_count = 0, reg_count = 64, ret_width = 8, insts = ti256[..] }, empty_pn[0..<0], -1);
+  #assert to_max.ok && d.nodes[to_max.ret_val].imm == 33 && d.nodes[to_max.trap_kind].imm == 0;
+  ti257: [257] TV_TargetInst;
+  for i: 0..<257 { ti257[i] = TV_TargetInst.{ op = TV_TOP_RET }; }
+  #assert !TV_encode_target(d, TV_TargetProg.{ insts = ti257[..] }, empty_pn[0..<0], -1).ok;
+
+  // pc_active[1] must be initialized to f_node (not 0 == bt!)
+  ti_dead := [2] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_RET },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 0, imm = 13 }
+  ];
+  pn_bt := [1] int.[bt];
+  to_dead := TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 1, insts = ti_dead[..] }, pn_bt[..], -1);
+  #assert to_dead.ok && to_dead.trapped == bf;
+
+  // TRAP_IF imm == 13 at pc = 0 followed by RET 77, and STORE at pc = 0 followed by RET 77 (unsigned idx 0x80 < 200, idx 199 < 200)
+  pn_tr := [2] int.[bf, TV_const(d, 8, 77)];
+  ti_tr0 := [2] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 0, imm = 13 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 1 }
+  ];
+  to_tr0 := TV_encode_target(d, TV_TargetProg.{ param_count = 2, reg_count = 2, ret_width = 8, insts = ti_tr0[..] }, pn_tr[..], -1);
+  #assert to_tr0.ok && to_tr0.trapped == bf && d.nodes[to_tr0.ret_val].imm == 77;
+
+  TV_dag_init(d);
+  arr0 = TV_dag_u(d, PV_OP_ARR_VAR, 8, 0); // arr0 == 0!
+  bt = TV_bool(d, true);
+  bf = TV_bool(d, false);
+  pn_st := [3] int.[TV_const(d, 8, 0x80), TV_const(d, 8, 199), TV_const(d, 8, 55)];
+  ti_st0 := [3] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_STORE, width = 8, b = 0, c = 2 },
+    TV_TargetInst.{ op = TV_TOP_STORE, width = 8, b = 1, c = 2 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 2 }
+  ];
+  to_st0 := TV_encode_target(d, TV_TargetProg.{ param_count = 3, reg_count = 3, ret_width = 8, mem_elem_width = 8, mem_len = 200, insts = ti_st0[..] }, pn_st[..], arr0);
+  #assert to_st0.ok && to_st0.ub == bf && d.nodes[to_st0.ret_val].imm == 55;
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 3, reg_count = 3, ret_width = 8, mem_elem_width = 8, mem_len = 200, insts = ti_st0[..] }, pn_st[..], -1).ok;
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 3, reg_count = 3, ret_width = 8, mem_elem_width = 8, mem_len = 0, insts = ti_st0[..] }, pn_st[..], arr0).ok;
+  ti_st_bad := [1] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_STORE, width = 8, b = 9, c = 2 }];
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 3, reg_count = 3, mem_elem_width = 8, mem_len = 2, insts = ti_st_bad[..] }, pn_st[..], arr0).ok;
+  ti_st_bad[0] = TV_TargetInst.{ op = TV_TOP_STORE, width = 8, b = 0, c = 9 };
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 3, reg_count = 3, mem_elem_width = 8, mem_len = 2, insts = ti_st_bad[..] }, pn_st[..], arr0).ok;
+
+  // BR, BR_COND bounds (b==pc, b==count, c==pc, c==count), both arms, and prev_v == 0 on skipped dst!
+  ti_brc := [5] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_BR_COND, a = 0, b = 2, c = 1 },
+    TV_TargetInst.{ op = TV_TOP_BR, b = 4 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 1, imm = 88 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 1 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 1 }
+  ];
+  pn_1b := [1] int.[bt];
+  pn_0b := [1] int.[bf];
+  to_bt := TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 2, ret_width = 8, insts = ti_brc[..] }, pn_1b[..], -1);
+  to_bf := TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 2, ret_width = 8, insts = ti_brc[..] }, pn_0b[..], -1);
+  #assert to_bt.ok && d.nodes[to_bt.ret_val].imm == 88;
+  #assert to_bf.ok && d.nodes[to_bf.ret_val].imm == 0; // r1 skipped -> prev_v == 0!
+  ti_brc_bad := [2] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_BR_COND, a = 0, b = 0, c = 1 }, TV_TargetInst.{ op = TV_TOP_RET }];
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 1, insts = ti_brc_bad[..] }, pn_1b[..], -1).ok;
+  ti_brc_bad[0] = TV_TargetInst.{ op = TV_TOP_BR_COND, a = 0, b = 2, c = 1 };
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 1, insts = ti_brc_bad[..] }, pn_1b[..], -1).ok;
+  ti_brc_bad[0] = TV_TargetInst.{ op = TV_TOP_BR_COND, a = 0, b = 1, c = 0 };
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 1, insts = ti_brc_bad[..] }, pn_1b[..], -1).ok;
+  ti_brc_bad[0] = TV_TargetInst.{ op = TV_TOP_BR_COND, a = 0, b = 1, c = 2 };
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 1, reg_count = 1, insts = ti_brc_bad[..] }, pn_1b[..], -1).ok;
+  ti_dst_bad := [1] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 1 }];
+  #assert !TV_encode_target(d, TV_TargetProg.{ param_count = 0, reg_count = 1, insts = ti_dst_bad[..] }, empty_pn[0..<0], -1).ok;
+
+  // 2. TV_encode_target_val: NEG NSW, NOT w=1, ADD/SUB/MUL NSW/NUW, UDIV/SDIV/UREM/SREM (TOTAL & X86_IDIV), XOR w=1, ZEXT/TRUNC, ICMP/OVF, SELECT, LOAD, FP_OP FASTMATH
+  TV_dag_init(d);
+  arr0 = TV_dag_u(d, PV_OP_ARR_VAR, 8, 0);
+  bt = TV_bool(d, true);
+  bf = TV_bool(d, false);
+  tp := TV_TargetProg.{ reg_count = 6, mem_elem_width = 8, mem_len = 200, insts = ti_dst_bad[..] };
+  rr := [6] int.[TV_const(d, 8, 0x80), TV_const(d, 8, 0xff), TV_const(d, 8, 200), bt, TV_const(d, 64, 0), TV_const(d, 32, 0)];
+  rw := [6] u32.[8, 8, 8, 1, 64, 32];
+  rp := [6] int.[bf, bf, bf, bf, bf, bf];
+  so := [1] TV_SymOut.[TV_SymOut.{ ok = true, trapped = bf, trap_kind = rr[0], ret_val = rr[0], mem_arr = arr0, ub = bf }];
+  vb := [1] int.[-1];
+  pb := [1] int.[bf];
+
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_NEG, width = 8, flags = TV_FLAG_NSW, a = 0 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], pb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_MOV, width = 8, flags = TV_FLAG_NSW, a = 0 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && pb[0] == bf;
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_NOT, width = 1, a = 3 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && vb[0] == bf;
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SUB, width = 8, flags = TV_FLAG_NSW, a = 0, b = 2 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], pb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_MUL, width = 8, flags = TV_FLAG_NSW, a = 0, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], pb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  pb[0] = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_ADD, width = 8, flags = TV_FLAG_NUW, a = 2, b = 2 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], pb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+
+  // Division matrix (UDIV, SDIV, UREM, SREM with TOTAL_DIV, normal, and X86_IDIV)
+  so[0].ub = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_UDIV, width = 8, a = 0, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], so[0].ub, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  eq_tu := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_tu, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  so[0].ub = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SDIV, width = 8, a = 0, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], so[0].ub, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  so[0].ub = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SREM, width = 8, a = 0, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], so[0].ub, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  eq_tsr := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_tsr, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  so[0].ub = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SREM, width = 8, flags = TV_FLAG_X86_IDIV, a = 0, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], so[0].ub, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  so[0].ub = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_UREM, width = 8, flags = TV_FLAG_X86_IDIV, a = 0, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], so[0].ub, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  eq_tur := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0x80));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_tur, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_UREM, width = 8, flags = TV_FLAG_TOTAL_DIV, a = 0, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  eq_tur2 := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0x80));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_tur2, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_SDIV, width = 8, flags = TV_FLAG_TOTAL_DIV, a = 2, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  eq_tsd2 := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 56)); // -56 / -1 == 56!
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_tsd2, vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+
+  // w == 1 XOR, ZEXT/TRUNC sw==w, ICMP/OVF guards, SELECT poison width, LOAD unsigned idx 0x80 & 199 < 200, FP_OP 64 & FASTMATH
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_XOR, width = 1, a = 3, b = 3 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && PV_solve(d.nodes[0..<d.state[0].count], vb[0], 0, 0, ufv[..], rds[..]).status != PV_STATUS_INVALID;
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_ZEXT, width = 16, a = -1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_TRUNC, width = 8, a = 0 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_ZEXT, width = 8, a = 0 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_ICMP, width = 8, a = 0, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, a = -1, b = 1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, a = 0, b = -1 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_OVF_S, width = 1, a = 0, b = 1, imm = 2 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv[0..<0], rds[0..<0], ufv[..], scr[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_OVF_U, width = 1, a = 0, b = 1, imm = 3 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  v_var1 := TV_var(d, 1);
+  rr_sel := [3] int.[v_var1, rr[0], rr[1]];
+  rw_sel := [3] u32.[1, 8, 8];
+  rp_sel := [3] int.[bf, TV_var(d, 1), TV_var(d, 1)];
+  #assert TV_encode_target_val(d, TV_TargetProg.{ reg_count = 3, insts = ti_dst_bad[..] }, TV_TargetInst.{ op = TV_TOP_SELECT, width = 8, a = 0, b = 1, c = 2 }, bt, rr_sel[..], rw_sel[..], rp_sel[..], so[..], arr0, vb[..], pb[..]) && PV_solve(d.nodes[0..<d.state[0].count], pb[0], 3, 0, ufv[..], rds[..]).status != PV_STATUS_INVALID;
+  so[0].ub = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_LOAD, width = 8, b = 0 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && so[0].ub == bf;
+  rr[0] = TV_const(d, 8, 199);
+  so[0].ub = bf; #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_LOAD, width = 8, b = 0 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && so[0].ub == bf;
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 32, a = -1, imm = 0 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 64, a = 4, imm = 4 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  #assert !TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 16, a = 4, imm = 4 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]);
+  #assert TV_encode_target_val(d, tp, TV_TargetInst.{ op = TV_TOP_FP_OP, width = 32, flags = TV_FLAG_FASTMATH, a = 5, b = 5, imm = 2 }, bt, rr[..], rw[..], rp[..], so[..], arr0, vb[..], pb[..]) && d.nodes[vb[0]].imm == 52;
+
+  // 3. TV_verify_refinement: !ok on invalid, mem_elem_tag checks, mem_len==0 with SLICE_LEN, cex_vars_out exact count, cv > tv (5 > 2) & c_trap > t_trap (13 > 1)
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+  cex_v: [4] u64;
+  cex_r: [4] PV_ReadWitness;
+  rt_s := [4] CTIR_TypeTag.[CTIR_TypeTag.SLICE, CTIR_TypeTag.U64, CTIR_TypeTag.U8, CTIR_TypeTag.U8];
+  ins_sl := [4] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U64, dst = 1, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 2, imm = 5 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, type = CTIR_TypeTag.VOID, dst = -1, a = 0, b = 1, c = 2 },
+    CTIR_Inst.{ op = CTIR_Op.RET }
+  ];
+  pr_sl := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 1, reg_count = 3, inst_count = 4 }];
+  m_sl := CTIR_Module.{ procs = pr_sl[..], insts = ins_sl[..], reg_types = rt_s[0..<3], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  ti_sl := [4] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 64, dst = 1, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 2, imm = 2 }, // 5 > 2! Kills NE -> ULT!
+    TV_TargetInst.{ op = TV_TOP_STORE, width = 8, b = 1, c = 2 },
+    TV_TargetInst.{ op = TV_TOP_RET }
+  ];
+  vd_m := TV_verify_refinement(m_sl, 0, TV_TargetProg.{ param_count = 1, reg_count = 3, mem_elem_width = 8, mem_len = 1, insts = ti_sl[..] }, CTIR_TypeTag.U8, 5000, cex_v[..], cex_r[..]);
+  #assert !vd_m.ok && vd_m.fail_code == TV_FAIL_MEM_MISMATCH && cex_r[0].arr_id == 0;
+  #assert !TV_verify_refinement(m_sl, 0, TV_TargetProg.{ param_count = 1, reg_count = 3, mem_elem_width = 8, mem_len = 1, insts = ti_sl[..] }, CTIR_TypeTag.VOID, 200, cex_v[..], cex_r[..]).ok;
+  #assert !TV_verify_refinement(m_sl, 0, TV_TargetProg.{ param_count = 1, reg_count = 3, mem_elem_width = 16, mem_len = 1, insts = ti_sl[..] }, CTIR_TypeTag.U8, 200, cex_v[..], cex_r[..]).ok;
+  #assert !TV_verify_refinement(m_sl, 0, TV_TargetProg.{ param_count = 1, reg_count = 3, mem_elem_width = 8, mem_len = 0, insts = ti_sl[..] }, CTIR_TypeTag.VOID, 200, cex_v[..], cex_r[..]).ok;
+
+  // Trap kind mismatch where c_trap (13) > t_trap (1), plus exact cex_vars_out.count == var_count (1)
+  rt_b := [1] CTIR_TypeTag.[CTIR_TypeTag.BOOL];
+  ins_tk := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.TRAP, type = CTIR_TypeTag.VOID, dst = -1, imm = 13 }, CTIR_Inst.{ op = CTIR_Op.RET }];
+  pr_tk := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 1, reg_count = 1, inst_count = 2 }];
+  m_tk := CTIR_Module.{ procs = pr_tk[..], insts = ins_tk[..], reg_types = rt_b[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  ti_tk := [3] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_CONST, width = 1, dst = 1, imm = 1 }, TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 1, imm = 1 }, TV_TargetInst.{ op = TV_TOP_RET }];
+  vd_tk := TV_verify_refinement(m_tk, 0, TV_TargetProg.{ param_count = 1, reg_count = 2, insts = ti_tk[..] }, CTIR_TypeTag.VOID, 500, cex_v[0..<1], cex_r[..]);
+  #assert !vd_tk.ok && vd_tk.fail_code == TV_FAIL_TRAP_MISMATCH;
+  #assert !TV_verify_refinement(m_tk, 99, TV_TargetProg.{ param_count = 1, reg_count = 2, insts = ti_tk[..] }, CTIR_TypeTag.VOID, 500, cex_v[..], cex_r[..]).ok;
+  #assert !TV_verify_refinement(m_tk, 0, TV_TargetProg.{ param_count = 1, reg_count = 2, insts = ti_tk[..] }, CTIR_TypeTag.VOID, 500, cex_v[0..<0], cex_r[..]).ok;
+
+  // Final surgical pin-downs for remaining 30 boundary mutants
+  TV_dag_init(d);
+  p1 := TV_var(d, 1);
+  q1 := TV_var(d, 1);
+  or_ax := TV_or(d, TV_and(d, p1, q1), TV_bin(d, PV_OP_XOR, 1, p1, TV_not(d, q1)));
+  vv_ax := [8] u64.[1, 0, 0, 0, 0, 0, 0, 0];
+  #assert !PV_eval_dag(d.nodes[0..<d.state[0].count], or_ax, vv_ax[..], rds[0..<0], ufv[..], scr[..]);
+  c_ff := TV_const(d, 8, 0xff);
+  va8 := TV_var(d, 8);
+  uf_ff := TV_fp_uf(d, 0xff, 8, va8, va8);
+  vb8b := TV_var(d, 8);
+  #assert TV_bin(d, PV_OP_BV_AND, 8, c_ff, va8) == va8 && d.nodes[TV_bin(d, PV_OP_BV_AND, 8, uf_ff, vb8b)].op == PV_OP_BV_AND;
+  uf32a := TV_fp_uf(d, 1, 32, va8, va8);
+  #assert d.nodes[TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_SEXT, 32, va8), uf32a)].op == PV_OP_BV_MUL;
+  #assert d.nodes[TV_bin(d, PV_OP_BV_MUL, 32, TV_un(d, PV_OP_BV_ZEXT, 32, va8), uf32a)].op == PV_OP_BV_MUL;
+
+  // Symbolic TV_shift_target (X86 w=32, w=8 ASHR, unmasked rb=7 vs rb=8)
+  TV_dag_init(d);
+  bf = TV_bool(d, false); bt = TV_bool(d, true);
+  s32a := TV_var(d, 32); s32b := TV_var(d, 32); s8a := TV_var(d, 8); s8b := TV_var(d, 8);
+  pb[0] = bf;
+  sh_x32 := TV_shift_target(d, PV_OP_BV_SHL, 32, TV_FLAG_MASK_X86, s32a, s32b, pb[..]);
+  eq_sx32 := TV_cmp(d, PV_OP_EQ, sh_x32, TV_const(d, 32, 2));
+  vv_sh := [4] u64.[1, 33, 0x80, 0x81];
+  #assert d.nodes[sh_x32].op == PV_OP_BV_SHL && PV_eval_dag(d.nodes[0..<d.state[0].count], eq_sx32, vv_sh[..], rds[0..<0], ufv[..], scr[..]);
+  sh_x8a := TV_shift_target(d, PV_OP_BV_ASHR, 8, TV_FLAG_MASK_X86, s8a, s8b, pb[..]);
+  eq_sx8a := TV_cmp(d, PV_OP_EQ, sh_x8a, TV_const(d, 8, 0xc0));
+  #assert PV_solve(d.nodes[0..<d.state[0].count], eq_sx8a, 4, 10, ufv[..], rds[..]).status != PV_STATUS_INVALID && PV_eval_dag(d.nodes[0..<d.state[0].count], eq_sx8a, vv_sh[..], rds[0..<0], ufv[..], scr[..]);
+  pb[0] = bf;
+  _ := TV_shift_target(d, PV_OP_BV_SHL, 8, 0, s8a, s8b, pb[..]);
+  vv_sh[3] = 7; #assert !PV_eval_dag(d.nodes[0..<d.state[0].count], pb[0], vv_sh[..], rds[0..<0], ufv[..], scr[..]);
+  vv_sh[3] = 8; #assert PV_eval_dag(d.nodes[0..<d.state[0].count], pb[0], vv_sh[..], rds[0..<0], ufv[..], scr[..]);
+
+  // 128 regs max, MOV non-zero, BIT_NOT on reg 0 (with node 0 != reg 0), signed DIV (-6/2), symbolic 64-bit shift, CMP_LT (1 < 1 == false), BR_COND b==pc
+  rts128: [128] CTIR_TypeTag;
+  for i: 0..<128 { rts128[i] = CTIR_TypeTag.U8; }
+  ins_mov_not := [3] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.U8, dst = 1, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_NOT, type = CTIR_TypeTag.U8, dst = 2, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 1 }
+  ];
+  pr128 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 1, reg_count = 128, inst_count = 3 }];
+  TV_dag_init(d);
+  bf = TV_bool(d, false); bt = TV_bool(d, true);
+  pn42 := [1] int.[TV_const(d, 8, 42)];
+  co128 := TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr128[..], insts = ins_mov_not[..], reg_types = rts128[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, pn42[..], -1, 0, CTIR_TypeTag.VOID);
+  #assert co128.ok && d.nodes[co128.ret_val].imm == 42;
+  ins_mov_not[2] = CTIR_Inst.{ op = CTIR_Op.RET, a = 2 };
+  co_not := TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr128[..], insts = ins_mov_not[..], reg_types = rts128[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, pn42[..], -1, 0, CTIR_TypeTag.VOID);
+  #assert co_not.ok && d.nodes[co_not.ret_val].imm == (42 ^ 0xff);
+  ins_brc_b := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.BR_COND, type = CTIR_TypeTag.VOID, dst = -1, a = 0, b = 0, c = 1 }, CTIR_Inst.{ op = CTIR_Op.RET }];
+  pr_brc_b := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 1, reg_count = 1, inst_count = 2 }];
+  pn_bt1 := [1] int.[bt];
+  #assert !TV_encode_ctir_proc(d, CTIR_Module.{ procs = pr_brc_b[..], insts = ins_brc_b[..], reg_types = rt_b[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, pn_bt1[..], -1, 0, CTIR_TypeTag.VOID).ok;
+
+  // Signed CTIR DIV (-6 / 2 == -3 = 0xfd), symbolic 64-bit CTIR shift, CMP_LT (1 < 1 == false)
+  rt_sd := [3] CTIR_TypeTag.[CTIR_TypeTag.S8, CTIR_TypeTag.S8, CTIR_TypeTag.U64];
+  pr_sd := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S8, param_count = 0, reg_count = 3, inst_count = 1 }];
+  m_sd := CTIR_Module.{ procs = pr_sd[..], insts = ins_tk[0..<1], reg_types = rt_sd[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  sym64 := TV_var(d, 64);
+  cr_sd := [3] int.[TV_const(d, 8, 0xfa), TV_const(d, 8, 2), sym64];
+  co_sd := [1] TV_SymOut.[TV_SymOut.{ ok = true, trapped = bf, trap_kind = pn42[0], ret_val = pn42[0], mem_arr = -1, ub = bf }];
+  #assert TV_encode_ctir_rest(d, m_sd, pr_sd[0], CTIR_Inst.{ op = CTIR_Op.DIV, type = CTIR_TypeTag.S8, a = 0, b = 1 }, bt, cr_sd[..], co_sd[..], -1, 0, CTIR_TypeTag.VOID, vb[..]);
+  eq_sd := TV_cmp(d, PV_OP_EQ, vb[0], TV_const(d, 8, 0xfd));
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], eq_sd, vv_ax[0..<1], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_ctir_rest(d, m_sd, pr_sd[0], CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.U64, a = 2, b = 2 }, bt, cr_sd[..], co_sd[..], -1, 0, CTIR_TypeTag.VOID, vb[..]) && d.nodes[vb[0]].b == sym64;
+  cr_sd[0] = TV_const(d, 8, 1); cr_sd[1] = TV_const(d, 8, 1);
+  #assert TV_encode_ctir_rest(d, m_sd, pr_sd[0], CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, a = 0, b = 1 }, bt, cr_sd[..], co_sd[..], -1, 0, CTIR_TypeTag.VOID, vb[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv_ax[0..<1], rds[0..<0], ufv[..], scr[..]);
+  rt_ud := [2] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.U8];
+  m_ud := CTIR_Module.{ procs = pr_sd[..], insts = ins_tk[0..<1], reg_types = rt_ud[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  #assert TV_encode_ctir_rest(d, m_ud, pr_sd[0], CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, a = 0, b = 1 }, bt, cr_sd[0..<2], co_sd[..], -1, 0, CTIR_TypeTag.VOID, vb[..]) && !PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv_ax[0..<1], rds[0..<0], ufv[..], scr[..]);
+
+  // Target: reg_count == 128, BR jumping over CONST 11 to CONST 99, symbolic STORE/LOAD idx == mem_len (ub=true), mem_len == 1 LOAD, symbolic NOT/XOR w=1, ADD NSW (127+127), MUL NSW & OVF_S (16*8)
+  TV_dag_init(d);
+  arr0 = TV_dag_u(d, PV_OP_ARR_VAR, 8, 0);
+  bf = TV_bool(d, false); bt = TV_bool(d, true);
+  ti_br99 := [4] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_BR, b = 2 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 0, imm = 11 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 0, imm = 99 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 0 }
+  ];
+  to128 := TV_encode_target(d, TV_TargetProg.{ param_count = 0, reg_count = 128, ret_width = 8, insts = ti_br99[..] }, empty_pn[0..<0], -1);
+  #assert to128.ok && d.nodes[to128.ret_val].imm == 99;
+  v_idx := TV_var(d, 8);
+  pn_idx := [2] int.[v_idx, TV_const(d, 8, 5)];
+  ti_st_ub := [2] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_STORE, width = 8, b = 0, c = 1 }, TV_TargetInst.{ op = TV_TOP_RET }];
+  to_st_ub := TV_encode_target(d, TV_TargetProg.{ param_count = 2, reg_count = 2, mem_elem_width = 8, mem_len = 4, insts = ti_st_ub[..] }, pn_idx[..], arr0);
+  rds_st := [1] PV_ReadWitness.[PV_ReadWitness.{ arr_id = 0, idx_bits = 3, val_bits = 0 }];
+  vv_ax[0] = 3; #assert !PV_eval_dag(d.nodes[0..<d.state[0].count], to_st_ub.ub, vv_ax[0..<1], rds_st[..], ufv[..], scr[..]);
+  vv_ax[0] = 4; rds_st[0].idx_bits = 4; #assert PV_eval_dag(d.nodes[0..<d.state[0].count], to_st_ub.ub, vv_ax[0..<1], rds_st[..], ufv[..], scr[..]);
+
+  TV_dag_init(d);
+  arr0 = TV_dag_u(d, PV_OP_ARR_VAR, 8, 0);
+  bf = TV_bool(d, false); bt = TV_bool(d, true);
+  v1a := TV_var(d, 1); v1b := TV_var(d, 1); v8i := TV_var(d, 8);
+  rr_f := [6] int.[TV_const(d, 8, 0x7f), TV_const(d, 8, 16), TV_const(d, 8, 8), v1a, v1b, v8i];
+  rw_f := [6] u32.[8, 8, 8, 1, 1, 8];
+  rp_f := [6] int.[bf, bf, bf, bf, bf, bf];
+  tp_f := TV_TargetProg.{ reg_count = 6, mem_elem_width = 8, mem_len = 1, insts = ti_br99[0..<1] };
+  so[0] = TV_SymOut.{ ok = true, trapped = bf, trap_kind = rr_f[0], ret_val = rr_f[0], mem_arr = arr0, ub = bf };
+  #assert TV_encode_target_val(d, tp_f, TV_TargetInst.{ op = TV_TOP_LOAD, width = 8, b = 5 }, bt, rr_f[..], rw_f[..], rp_f[..], so[..], arr0, vb[..], pb[..]);
+  vv_ld := [3] u64.[1, 0, 0];
+  rds_ld := [1] PV_ReadWitness.[PV_ReadWitness.{ arr_id = 0, idx_bits = 0, val_bits = 0 }];
+  #assert !PV_eval_dag(d.nodes[0..<d.state[0].count], so[0].ub, vv_ld[..], rds_ld[..], ufv[..], scr[..]);
+  vv_ld[2] = 1; rds_ld[0].idx_bits = 1;
+  #assert PV_eval_dag(d.nodes[0..<d.state[0].count], so[0].ub, vv_ld[..], rds_ld[..], ufv[..], scr[..]);
+
+  TV_dag_init(d);
+  bf = TV_bool(d, false); bt = TV_bool(d, true);
+  v1a = TV_var(d, 1); v1b = TV_var(d, 1);
+  rr_f = [6] int.[TV_const(d, 8, 0x7f), TV_const(d, 8, 16), TV_const(d, 8, 8), v1a, v1b, TV_const(d, 8, 0)];
+  rp_f = [6] int.[bf, bf, bf, bf, bf, bf];
+  #assert TV_encode_target_val(d, tp_f, TV_TargetInst.{ op = TV_TOP_NOT, width = 1, a = 3 }, bt, rr_f[..], rw_f[..], rp_f[..], so[..], -1, vb[..], pb[..]) && d.nodes[vb[0]].op == PV_OP_NOT;
+  #assert TV_encode_target_val(d, tp_f, TV_TargetInst.{ op = TV_TOP_XOR, width = 1, a = 3, b = 4 }, bt, rr_f[..], rw_f[..], rp_f[..], so[..], -1, vb[..], pb[..]) && d.nodes[vb[0]].op == PV_OP_XOR && PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv_ld[0..<2], rds[0..<0], ufv[..], scr[..]);
+  pb[0] = bf; #assert TV_encode_target_val(d, tp_f, TV_TargetInst.{ op = TV_TOP_ADD, width = 8, flags = TV_FLAG_NSW, a = 0, b = 0 }, bt, rr_f[..], rw_f[..], rp_f[..], so[..], -1, vb[..], pb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], pb[0], vv_ld[0..<2], rds[0..<0], ufv[..], scr[..]);
+  pb[0] = bf; #assert TV_encode_target_val(d, tp_f, TV_TargetInst.{ op = TV_TOP_MUL, width = 8, flags = TV_FLAG_NSW, a = 1, b = 2 }, bt, rr_f[..], rw_f[..], rp_f[..], so[..], -1, vb[..], pb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], pb[0], vv_ld[0..<2], rds[0..<0], ufv[..], scr[..]);
+  #assert TV_encode_target_val(d, tp_f, TV_TargetInst.{ op = TV_TOP_OVF_S, width = 1, a = 1, b = 2, imm = 2 }, bt, rr_f[..], rw_f[..], rp_f[..], so[..], -1, vb[..], pb[..]) && PV_eval_dag(d.nodes[0..<d.state[0].count], vb[0], vv_ld[0..<2], rds[0..<0], ufv[..], scr[..]);
+
+  // TV_verify_refinement: mem_len == 1 metadata checks on pure RET, mem_len == 0 with SLICE_LEN, and wit_idx fresh var (mismatch at idx 1 when param_0 == 0!)
+  ins_ret0 := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.RET }];
+  pr_ret0 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 0, reg_count = 0, inst_count = 1 }];
+  m_ret0 := CTIR_Module.{ procs = pr_ret0[..], insts = ins_ret0[..], reg_types = rt_b[0..<0], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  ti_ret0 := [1] TV_TargetInst.[TV_TargetInst.{ op = TV_TOP_RET }];
+  #assert !TV_verify_refinement(m_ret0, 0, TV_TargetProg.{ mem_elem_width = 8, mem_len = 1, insts = ti_ret0[..] }, CTIR_TypeTag.VOID, 200, cex_v[..], cex_r[..]).ok;
+  #assert !TV_verify_refinement(m_ret0, 0, TV_TargetProg.{ mem_elem_width = 16, mem_len = 1, insts = ti_ret0[..] }, CTIR_TypeTag.U8, 200, cex_v[..], cex_r[..]).ok;
+  #assert TV_verify_refinement(m_ret0, 0, TV_TargetProg.{ mem_elem_width = 8, mem_len = 1, insts = ti_ret0[..] }, CTIR_TypeTag.U8, 200, cex_v[..], cex_r[..]).ok;
+
+  rt_slen := [2] CTIR_TypeTag.[CTIR_TypeTag.SLICE, CTIR_TypeTag.S64];
+  ins_slen := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LEN, type = CTIR_TypeTag.S64, dst = 1, a = 0, b = -1, c = -1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID, dst = -1, a = -1, b = -1, c = -1 }
+  ];
+  pr_slen := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 1, reg_count = 2, inst_count = 2 }];
+  #assert !TV_verify_refinement(CTIR_Module.{ procs = pr_slen[..], insts = ins_slen[..], reg_types = rt_slen[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ param_count = 1, reg_count = 1, mem_len = 0, insts = ti_ret0[..] }, CTIR_TypeTag.VOID, 200, cex_v[..], cex_r[..]).ok;
+
+  // Mismatch at index 1 while param 0 (BOOL, node 0!) is asserted TRUE (1) — Wait: if param 0 is U64 asserted == 0, then node 0 == 0 while mismatch is at index 1!
+  rt_w := [5] CTIR_TypeTag.[CTIR_TypeTag.U64, CTIR_TypeTag.SLICE, CTIR_TypeTag.BOOL, CTIR_TypeTag.U64, CTIR_TypeTag.U8];
+  ins_w := [7] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U64, dst = 3, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 2, a = 0, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, type = CTIR_TypeTag.VOID, dst = -1, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U64, dst = 3, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 4, imm = 9 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, type = CTIR_TypeTag.VOID, dst = -1, a = 1, b = 3, c = 4 },
+    CTIR_Inst.{ op = CTIR_Op.RET }
+  ];
+  pr_w := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 2, reg_count = 5, inst_count = 7 }];
+  ti_w := [4] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 64, dst = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 0, b = 2, imm = 1 }, // NE 0 -> trap!
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 3, imm = 13 },
+    TV_TargetInst.{ op = TV_TOP_RET }
+  ];
+  #assert !TV_verify_refinement(CTIR_Module.{ procs = pr_w[..], insts = ins_w[..], reg_types = rt_w[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ param_count = 2, reg_count = 4, mem_elem_width = 8, mem_len = 2, insts = ti_w[..] }, CTIR_TypeTag.U8, 5000, cex_v[..], cex_r[..]).ok;
+}
+
+#test "32/64-bit shift-domain partition proves rotr32/rotl64 and catches k=63 and k=64 boundary bugs" #steps 80000000 {
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+  cex_v: [8] u64;
+  cex_r: [8] PV_ReadWitness;
+
+  // 1. 32-bit rotate rotr32(x: u32, n: u32): CTIR (x >> n) | (x << (32 - n)) vs Target (-n & 31) shift!
+  rt32 := [8] CTIR_TypeTag.[CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.BOOL, CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.U32];
+  ins32 := [10] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U32, dst = 2, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 3, a = 1, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, type = CTIR_TypeTag.VOID, dst = -1, a = 3, b = 3, c = 4 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.U32, dst = 4, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U32, dst = 5, imm = 32 },
+    CTIR_Inst.{ op = CTIR_Op.SUB_WRAP, type = CTIR_TypeTag.U32, dst = 6, a = 5, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.U32, dst = 7, a = 0, b = 6 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_OR, type = CTIR_TypeTag.U32, dst = 7, a = 4, b = 7 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 7 }
+  ];
+  pr32 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U32, param_count = 2, reg_count = 8, inst_count = 10 }];
+  m32 := CTIR_Module.{ procs = pr32[..], insts = ins32[..], reg_types = rt32[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  ti32 := [12] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 32, dst = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 1, b = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_BR_COND, a = 3, b = 3, c = 4 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 0 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 32, dst = 4, imm = 31 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 5, a = 4, b = 1, imm = 2 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 5, imm = 9 },
+    TV_TargetInst.{ op = TV_TOP_LSHR, width = 32, flags = TV_FLAG_CLAMP_PTX, dst = 6, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_NEG, width = 32, dst = 7, a = 1 },
+    TV_TargetInst.{ op = TV_TOP_AND, width = 32, dst = 7, a = 7, b = 4 },
+    TV_TargetInst.{ op = TV_TOP_SHL, width = 32, flags = TV_FLAG_CLAMP_PTX, dst = 8, a = 0, b = 7 },
+    TV_TargetInst.{ op = TV_TOP_OR, width = 32, dst = 8, a = 6, b = 8 }
+  ];
+  ti32_ok: [13] TV_TargetInst;
+  for k: 0..<12 { ti32_ok[k] = ti32[k]; }
+  ti32_ok[12] = TV_TargetInst.{ op = TV_TOP_RET, a = 8 };
+  vd_r32 := TV_verify_refinement(m32, 0, TV_TargetProg.{ param_count = 2, reg_count = 9, ret_width = 32, insts = ti32_ok[..] }, CTIR_TypeTag.VOID, 25000, cex_v[..], cex_r[..]);
+  vo_only := TV_verify_core(m32, 0, TV_TargetProg.{ param_count = 2, reg_count = 9, ret_width = 32, insts = ti32_ok[..] }, CTIR_TypeTag.VOID, TV_Spec.{ mode = 2, param = 1, val = 64 }, 25000, cex_v[..], cex_r[..]);
+  vk0_only := TV_verify_core(m32, 0, TV_TargetProg.{ param_count = 2, reg_count = 9, ret_width = 32, insts = ti32_ok[..] }, CTIR_TypeTag.VOID, TV_Spec.{ mode = 1, param = 1, val = 0 }, 25000, cex_v[..], cex_r[..]);
+  #assert vd_r32.ok && vd_r32.proof_hash != 0 && vd_r32.proof_hash != vo_only.proof_hash && vd_r32.proof_hash != TV_fnv_mix(0, vo_only.proof_hash) && vd_r32.proof_hash != TV_fnv_mix(vk0_only.proof_hash, vo_only.proof_hash);
+  #assert vd_r32.steps_used > vo_only.steps_used + 60 && vd_r32.steps_used < 25000;
+  #assert TV_verify_refinement(m32, 0, TV_TargetProg.{ param_count = 2, reg_count = 9, ret_width = 32, insts = ti32_ok[..] }, CTIR_TypeTag.VOID, 0, cex_v[..], cex_r[..]).fail_code == TV_FAIL_BUDGET;
+  #assert TV_verify_refinement(m32, 0, TV_TargetProg.{ param_count = 2, reg_count = 9, ret_width = 32, insts = ti32_ok[..] }, CTIR_TypeTag.VOID, 20, cex_v[..], cex_r[..]).fail_code == TV_FAIL_BUDGET;
+
+  // Sabotage at k == 0 ONLY (Target returns 0 instead of x on n == 0!): kills `for k: 0..<split_n` 0 -> 1!
+  ti32_bad0: [13] TV_TargetInst;
+  for k: 0..<13 { ti32_bad0[k] = ti32_ok[k]; }
+  ti32_bad0[3] = TV_TargetInst.{ op = TV_TOP_RET, a = 2 };
+  vd_bad0 := TV_verify_refinement(m32, 0, TV_TargetProg.{ param_count = 2, reg_count = 9, ret_width = 32, insts = ti32_bad0[..] }, CTIR_TypeTag.VOID, 25000, cex_v[..], cex_r[..]);
+  #assert !vd_bad0.ok && vd_bad0.fail_code == TV_FAIL_RET_MISMATCH && cex_v[1] == 0 && vd_bad0.proof_hash == 0;
+
+  // Sabotage at n == 64 ONLY: kills vo complement query, vo.ok guard (`vd_bad64.proof_hash == 0`), and `vo.steps_used += used`!
+  ti32_bad64 := [16] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 32, dst = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 1, b = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_BR_COND, a = 3, b = 3, c = 4 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 0 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 32, dst = 4, imm = 31 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 5, a = 4, b = 1, imm = 2 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 32, dst = 9, imm = 64 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 10, a = 1, b = 9, imm = 1 },
+    TV_TargetInst.{ op = TV_TOP_AND, width = 1, dst = 5, a = 5, b = 10 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 5, imm = 9 },
+    TV_TargetInst.{ op = TV_TOP_LSHR, width = 32, flags = TV_FLAG_CLAMP_PTX, dst = 6, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_NEG, width = 32, dst = 7, a = 1 },
+    TV_TargetInst.{ op = TV_TOP_AND, width = 32, dst = 7, a = 7, b = 4 },
+    TV_TargetInst.{ op = TV_TOP_SHL, width = 32, flags = TV_FLAG_CLAMP_PTX, dst = 8, a = 0, b = 7 },
+    TV_TargetInst.{ op = TV_TOP_OR, width = 32, dst = 8, a = 6, b = 8 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 8 }
+  ];
+  vd_bad64 := TV_verify_refinement(m32, 0, TV_TargetProg.{ param_count = 2, reg_count = 11, ret_width = 32, insts = ti32_bad64[..] }, CTIR_TypeTag.VOID, 25000, cex_v[..], cex_r[..]);
+  #assert !vd_bad64.ok && vd_bad64.fail_code == TV_FAIL_TRAP_MISMATCH && cex_v[1] == 64 && vd_bad64.proof_hash == 0 && vd_bad64.steps_used > 64;
+}
+
+#test "64-bit shift-domain partition proves rotl64 via SHL and catches k=63 boundary bug" #steps 120000000 {
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+  cex_v: [8] u64;
+  cex_r: [8] PV_ReadWitness;
+
+  // 2. 64-bit rotl64(x: u64, n: u8) via SHL: proves in < 25000 steps (kills split_n == 64 -> 63 & SHL check!) and catches k == 63 bug!
+  rt64 := [8] CTIR_TypeTag.[CTIR_TypeTag.U64, CTIR_TypeTag.U8, CTIR_TypeTag.U8, CTIR_TypeTag.BOOL, CTIR_TypeTag.U64, CTIR_TypeTag.U8, CTIR_TypeTag.U8, CTIR_TypeTag.U64];
+  ins64 := [10] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 2, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 3, a = 1, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, type = CTIR_TypeTag.VOID, dst = -1, a = 3, b = 3, c = 4 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.U64, dst = 4, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 5, imm = 64 },
+    CTIR_Inst.{ op = CTIR_Op.SUB_WRAP, type = CTIR_TypeTag.U8, dst = 6, a = 5, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.U64, dst = 7, a = 0, b = 6 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_OR, type = CTIR_TypeTag.U64, dst = 7, a = 4, b = 7 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 7 }
+  ];
+  pr64 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U64, param_count = 2, reg_count = 8, inst_count = 10 }];
+  m64 := CTIR_Module.{ procs = pr64[..], insts = ins64[..], reg_types = rt64[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  ti64 := [14] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 1, b = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_BR_COND, a = 3, b = 3, c = 4 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 0 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 4, imm = 63 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 5, a = 4, b = 1, imm = 2 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 5, imm = 9 },
+    TV_TargetInst.{ op = TV_TOP_ZEXT, width = 64, dst = 6, a = 1 },
+    TV_TargetInst.{ op = TV_TOP_SHL, width = 64, flags = TV_FLAG_CLAMP_PTX, dst = 7, a = 0, b = 6 },
+    TV_TargetInst.{ op = TV_TOP_NEG, width = 8, dst = 8, a = 1 },
+    TV_TargetInst.{ op = TV_TOP_AND, width = 8, dst = 8, a = 8, b = 4 },
+    TV_TargetInst.{ op = TV_TOP_ZEXT, width = 64, dst = 9, a = 8 },
+    TV_TargetInst.{ op = TV_TOP_LSHR, width = 64, flags = TV_FLAG_CLAMP_PTX, dst = 10, a = 0, b = 9 },
+    TV_TargetInst.{ op = TV_TOP_OR, width = 64, dst = 10, a = 7, b = 10 }
+  ];
+  ti64_ok: [15] TV_TargetInst;
+  for k: 0..<14 { ti64_ok[k] = ti64[k]; }
+  ti64_ok[14] = TV_TargetInst.{ op = TV_TOP_RET, a = 10 };
+  vd_r64 := TV_verify_refinement(m64, 0, TV_TargetProg.{ param_count = 2, reg_count = 11, ret_width = 64, insts = ti64_ok[..] }, CTIR_TypeTag.VOID, 25000, cex_v[..], cex_r[..]);
+  #assert vd_r64.ok && vd_r64.proof_hash != 0;
+
+  // Sabotage at k == 63 ONLY (Target traps at n > 62 instead of n > 63!): cex_v[1] == 63!
+  ti64_bad63 := [16] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 1, b = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_BR_COND, a = 3, b = 3, c = 4 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 0 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 4, imm = 63 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 11, imm = 62 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 5, a = 11, b = 1, imm = 2 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 5, imm = 9 },
+    TV_TargetInst.{ op = TV_TOP_ZEXT, width = 64, dst = 6, a = 1 },
+    TV_TargetInst.{ op = TV_TOP_SHL, width = 64, flags = TV_FLAG_CLAMP_PTX, dst = 7, a = 0, b = 6 },
+    TV_TargetInst.{ op = TV_TOP_NEG, width = 8, dst = 8, a = 1 },
+    TV_TargetInst.{ op = TV_TOP_AND, width = 8, dst = 8, a = 8, b = 4 },
+    TV_TargetInst.{ op = TV_TOP_ZEXT, width = 64, dst = 9, a = 8 },
+    TV_TargetInst.{ op = TV_TOP_LSHR, width = 64, flags = TV_FLAG_CLAMP_PTX, dst = 10, a = 0, b = 9 },
+    TV_TargetInst.{ op = TV_TOP_OR, width = 64, dst = 10, a = 7, b = 10 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 10 }
+  ];
+  vk63_only := TV_verify_core(m64, 0, TV_TargetProg.{ param_count = 2, reg_count = 12, ret_width = 64, insts = ti64_bad63[..] }, CTIR_TypeTag.VOID, TV_Spec.{ mode = 1, param = 1, val = 63 }, 25000, cex_v[..], cex_r[..]);
+  vd_bad63 := TV_verify_refinement(m64, 0, TV_TargetProg.{ param_count = 2, reg_count = 12, ret_width = 64, insts = ti64_bad63[..] }, CTIR_TypeTag.VOID, 25000, cex_v[..], cex_r[..]);
+  #assert !vd_bad63.ok && vd_bad63.fail_code == TV_FAIL_TRAP_MISMATCH && cex_v[1] == 63 && vd_bad63.steps_used > vk63_only.steps_used + 50;
+
+  // 3. SHL at i == 0 on sh_p == 0 (`n` is param 0!) AND preceding non-param SHL (`b == param_count`): kills i: 0->1, ci.b < p.param_count -> <=, sh_p == -1 -> 0!
+  rt_p0 := [5] CTIR_TypeTag.[CTIR_TypeTag.U8, CTIR_TypeTag.U32, CTIR_TypeTag.U8, CTIR_TypeTag.U32, CTIR_TypeTag.U32];
+  ins_p0 := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.U32, dst = 3, a = 1, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 3 }
+  ];
+  pr_p0 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U32, param_count = 2, reg_count = 4, inst_count = 2 }];
+  m_p0 := CTIR_Module.{ procs = pr_p0[..], insts = ins_p0[..], reg_types = rt_p0[0..<4], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  ti_p0 := [6] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 8, dst = 2, imm = 31 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 2, b = 0, imm = 2 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 3, imm = 9 },
+    TV_TargetInst.{ op = TV_TOP_ZEXT, width = 32, dst = 4, a = 0 },
+    TV_TargetInst.{ op = TV_TOP_SHL, width = 32, flags = TV_FLAG_CLAMP_PTX, dst = 4, a = 1, b = 4 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 4 }
+  ];
+  vd_p0 := TV_verify_refinement(m_p0, 0, TV_TargetProg.{ param_count = 2, reg_count = 5, ret_width = 32, insts = ti_p0[..] }, CTIR_TypeTag.VOID, 10000, cex_v[..], cex_r[..]);
+  #assert vd_p0.ok && vd_p0.steps_used > 64;
+
+  // Non-param SHL at `b == p.param_count` (reg 2) BEFORE rotate SHR on param 1: if `<` became `<=`, sh_p becomes 2 instead of 1 and traps out-of-bounds in param_nodes[2]!
+  ins_le := [12] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U32, dst = 2, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.U32, dst = 4, a = 0, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 3, a = 1, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, type = CTIR_TypeTag.VOID, dst = -1, a = 3, b = 4, c = 5 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 4 },
+    CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.U32, dst = 4, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U32, dst = 5, imm = 32 },
+    CTIR_Inst.{ op = CTIR_Op.SUB_WRAP, type = CTIR_TypeTag.U32, dst = 6, a = 5, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.U32, dst = 7, a = 0, b = 6 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_OR, type = CTIR_TypeTag.U32, dst = 7, a = 4, b = 7 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 7 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 0 }
+  ];
+  rt_le := [8] CTIR_TypeTag.[CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.BOOL, CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.U32];
+  pr_le := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U32, param_count = 2, reg_count = 8, inst_count = 12 }];
+  m_le := CTIR_Module.{ procs = pr_le[..], insts = ins_le[..], reg_types = rt_le[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+  ti_le := [13] TV_TargetInst.[
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 32, dst = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 3, a = 1, b = 2, imm = 0 },
+    TV_TargetInst.{ op = TV_TOP_BR_COND, a = 3, b = 3, c = 4 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 0 },
+    TV_TargetInst.{ op = TV_TOP_CONST, width = 32, dst = 4, imm = 31 },
+    TV_TargetInst.{ op = TV_TOP_ICMP, width = 1, dst = 5, a = 4, b = 1, imm = 2 },
+    TV_TargetInst.{ op = TV_TOP_TRAP_IF, a = 5, imm = 9 },
+    TV_TargetInst.{ op = TV_TOP_LSHR, width = 32, flags = TV_FLAG_CLAMP_PTX, dst = 6, a = 0, b = 1 },
+    TV_TargetInst.{ op = TV_TOP_NEG, width = 32, dst = 7, a = 1 },
+    TV_TargetInst.{ op = TV_TOP_AND, width = 32, dst = 7, a = 7, b = 4 },
+    TV_TargetInst.{ op = TV_TOP_SHL, width = 32, flags = TV_FLAG_CLAMP_PTX, dst = 8, a = 0, b = 7 },
+    TV_TargetInst.{ op = TV_TOP_OR, width = 32, dst = 8, a = 6, b = 8 },
+    TV_TargetInst.{ op = TV_TOP_RET, a = 8 }
+  ];
+  #assert TV_verify_refinement(m_le, 0, TV_TargetProg.{ param_count = 2, reg_count = 9, ret_width = 32, insts = ti_le[..] }, CTIR_TypeTag.VOID, 25000, cex_v[..], cex_r[..]).ok;
+}

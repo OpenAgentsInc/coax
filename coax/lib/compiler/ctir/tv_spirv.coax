@@ -1,0 +1,914 @@
+// Vulkan SPIR-V 1.3 Binary Module Translation Validator (CTIR <= SPIR-V) (#33).
+// Decodes raw 32-bit SPIR-V binary words (from `SV_lower` / `coax spirv` or compute SPIR-V),
+// resolves Function-scoped `OpVariable` / `OpLoad` / `OpStore` / `OpSelectionMerge` / branches,
+// enforces IEEE `FPFastMathMode` decorations, and proves refinement via `TV_verify_refinement`.
+#load "tv_llvm.coax";
+#authority;
+
+TVS_MAGIC   :: cast(u32) 0x07230203;
+TVS_MAX_IDS :: 256;
+
+TVS_KIND_NONE  :: cast(u8) 0;
+TVS_KIND_TYPE  :: cast(u8) 1;
+TVS_KIND_CONST :: cast(u8) 2;
+TVS_KIND_REG   :: cast(u8) 3;
+TVS_KIND_VAR   :: cast(u8) 4;
+TVS_KIND_LABEL :: cast(u8) 5;
+TVS_KIND_AC    :: cast(u8) 6;
+
+TVS_BinMap :: struct {
+  ok: bool;
+  top: u32;
+  flags: u32;
+  imm: u64;
+  swap: bool;
+}
+
+TVS_valid_id :: (id: int, bound: int) -> bool #effects(computes) {
+  return id > 0 && id < bound;
+}
+
+TVS_map_binop :: (spv_op: u32, w: u32, fastmath: u32) -> TVS_BinMap #effects(computes) {
+  if spv_op == 128 { return TVS_BinMap.{ ok = true, top = TV_TOP_ADD }; }
+  if spv_op == 130 { return TVS_BinMap.{ ok = true, top = TV_TOP_SUB }; }
+  if spv_op == 132 { return TVS_BinMap.{ ok = true, top = TV_TOP_MUL }; }
+  if spv_op == 134 { return TVS_BinMap.{ ok = true, top = TV_TOP_UDIV }; }
+  if spv_op == 135 { return TVS_BinMap.{ ok = true, top = TV_TOP_SDIV }; }
+  if spv_op == 137 { return TVS_BinMap.{ ok = true, top = TV_TOP_UREM }; }
+  if spv_op == 139 { return TVS_BinMap.{ ok = true, top = TV_TOP_SREM }; }
+  if spv_op == 196 { return TVS_BinMap.{ ok = true, top = TV_TOP_SHL }; }
+  if spv_op == 194 { return TVS_BinMap.{ ok = true, top = TV_TOP_LSHR }; }
+  if spv_op == 195 { return TVS_BinMap.{ ok = true, top = TV_TOP_ASHR }; }
+  if spv_op == 199 || spv_op == 167 { return TVS_BinMap.{ ok = true, top = TV_TOP_AND }; }
+  if spv_op == 197 || spv_op == 166 { return TVS_BinMap.{ ok = true, top = TV_TOP_OR }; }
+  if spv_op == 198 { return TVS_BinMap.{ ok = true, top = TV_TOP_XOR }; }
+  if spv_op == 164 || spv_op == 170 { return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_ICMP, imm = 0 }; }
+  if spv_op == 165 || spv_op == 171 { return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_ICMP, imm = 1 }; }
+  if spv_op == 176 { return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_ICMP, imm = 2 }; }
+  if spv_op == 178 { return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_ICMP, imm = 3 }; }
+  if spv_op == 177 { return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_ICMP, imm = 4 }; }
+  if spv_op == 179 { return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_ICMP, imm = 5 }; }
+  if spv_op == 172 { return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_ICMP, imm = 2, swap = true }; }
+  if spv_op == 174 { return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_ICMP, imm = 3, swap = true }; }
+  if spv_op == 173 { return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_ICMP, imm = 4, swap = true }; }
+  if spv_op == 175 { return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_ICMP, imm = 5, swap = true }; }
+  if spv_op == 129 || spv_op == 131 || spv_op == 133 || spv_op == 136 {
+    fim := ifx spv_op == 129 then cast(u64) 0 else ifx spv_op == 131 then cast(u64) 1 else ifx spv_op == 133 then cast(u64) 2 else cast(u64) 3;
+    return TVS_BinMap.{ ok = true, top = TV_TOP_FP_OP, flags = fastmath, imm = fim };
+  }
+  if spv_op == 180 || spv_op == 183 || spv_op == 184 || spv_op == 186 || spv_op == 188 || spv_op == 190 {
+    fim := ifx spv_op == 180 then cast(u64) 5
+      else ifx spv_op == 183 then cast(u64) 6
+      else ifx spv_op == 184 then cast(u64) 7
+      else ifx spv_op == 188 then cast(u64) 8
+      else ifx spv_op == 186 then cast(u64) 9
+      else cast(u64) 10;
+    return TVS_BinMap.{ ok = (w == 1), top = TV_TOP_FP_OP, flags = fastmath, imm = fim };
+  }
+  return TVS_BinMap.{ ok = false };
+}
+
+TVS_has_kind :: (id: int, bound: int, id_kind: [] const u8, want: u8) -> bool #effects(reads, traps) {
+  return TVS_valid_id(id, bound) && id_kind[id] == want;
+}
+
+TVS_decode_fn :: (
+  words: [] const u32,
+  fn_ordinal: int,
+  out_insts: [] TV_TargetInst,
+  out_len: [] int,
+  out_params: [] int,
+  out_regs: [] int,
+  out_ret_w: [] u32
+) -> bool #export_c #effects(reads, writes, traps) {
+  if words.count < 14 || words[0] != TVS_MAGIC || fn_ordinal < 0 {
+    return false;
+  }
+  bound := cast(int) words[3];
+  if bound < 3 || bound > TVS_MAX_IDS || words[4] != 0 {
+    return false;
+  }
+
+  id_kind: [TVS_MAX_IDS] u8;
+  id_width: [TVS_MAX_IDS] u32;
+  id_reg: [TVS_MAX_IDS] int;
+  id_const: [TVS_MAX_IDS] u64;
+  id_fm: [TVS_MAX_IDS] u32;
+  for i: 1..<bound { id_reg[i] = -1; }
+
+  at := 5;
+  cur_fn := -1;
+  in_target_fn := false;
+  done_fn: bool;
+  cnts: [3] int; // [0]=param_cnt, [1]=reg_cnt, [2]=inst_cnt
+  ret_w: u32;
+
+  for _step: 10..<words.count {
+    if at >= words.count { break; }
+    hdr := words[at];
+    wc := cast(int) (hdr >> 16);
+    op := hdr & 0xffff;
+    if wc < 1 || at + wc > words.count { return false; }
+
+    if !in_target_fn {
+      if op == 71 && wc >= 4 {
+        tid := cast(int) words[at + 1];
+        if !TVS_valid_id(tid, bound) { return false; }
+        if words[at + 2] == 40 && words[at + 3] != 0 {
+          id_fm[tid] = TV_FLAG_FASTMATH;
+        }
+      } else if (op == 19 || op == 20) && wc == 2 {
+        tid := cast(int) words[at + 1];
+        if !TVS_has_kind(tid, bound, id_kind[..], TVS_KIND_NONE) { return false; }
+        id_kind[tid] = TVS_KIND_TYPE;
+        id_width[tid] = ifx op == 20 then cast(u32) 1 else cast(u32) 0;
+      } else if (op == 21 && wc == 4) || (op == 22 && wc == 3) {
+        tid := cast(int) words[at + 1];
+        tw := words[at + 2];
+        if !TVS_has_kind(tid, bound, id_kind[..], TVS_KIND_NONE) || !BB_valid_width(tw) { return false; }
+        id_kind[tid] = TVS_KIND_TYPE;
+        id_width[tid] = tw;
+      } else if op == 32 && wc == 4 {
+        tid := cast(int) words[at + 1];
+        et := cast(int) words[at + 3];
+        if !TVS_has_kind(tid, bound, id_kind[..], TVS_KIND_NONE) || !TVS_has_kind(et, bound, id_kind[..], TVS_KIND_TYPE) { return false; }
+        id_kind[tid] = TVS_KIND_TYPE;
+        id_width[tid] = id_width[et];
+      } else if (op == 41 || op == 42) && wc == 3 {
+        cid := cast(int) words[at + 2];
+        if !TVS_has_kind(cid, bound, id_kind[..], TVS_KIND_NONE) { return false; }
+        id_kind[cid] = TVS_KIND_CONST;
+        id_width[cid] = 1;
+        id_const[cid] = ifx op == 41 then cast(u64) 1 else cast(u64) 0;
+      } else if op == 43 && (wc == 4 || wc == 5) {
+        ty := cast(int) words[at + 1];
+        cid := cast(int) words[at + 2];
+        if !TVS_has_kind(ty, bound, id_kind[..], TVS_KIND_TYPE) || !TVS_has_kind(cid, bound, id_kind[..], TVS_KIND_NONE) { return false; }
+        id_kind[cid] = TVS_KIND_CONST;
+        id_width[cid] = id_width[ty];
+        lo := cast(u64) words[at + 3];
+        hi := ifx wc == 5 then (cast(u64) words[at + 4] << 32) else cast(u64) 0;
+        id_const[cid] = lo | hi;
+      } else if op == 54 && wc == 5 {
+        cur_fn += 1;
+        if cur_fn == fn_ordinal {
+          rty := cast(int) words[at + 1];
+          if !TVS_has_kind(rty, bound, id_kind[..], TVS_KIND_TYPE) { return false; }
+          ret_w = id_width[rty];
+          in_target_fn = true;
+        }
+      }
+      at += wc;
+      continue;
+    }
+
+    if op == 56 && wc == 1 {
+      done_fn = true;
+      break;
+    }
+    if !TVS_decode_fn_inst(
+      words, at, wc, op, bound,
+      id_kind[..], id_width[..], id_reg[..], id_const[..], id_fm[..],
+      out_insts, cnts[..]
+    ) {
+      return false;
+    }
+    at += wc;
+  }
+  inst_cnt := cnts[2];
+  if !done_fn || inst_cnt <= 0 { return false; }
+  for k: 0..<inst_cnt {
+    if out_insts[k].op == TV_TOP_BR {
+      lbl := out_insts[k].b;
+      if !TVS_has_kind(lbl, bound, id_kind[..], TVS_KIND_LABEL) { return false; }
+      out_insts[k].b = id_reg[lbl];
+    } else if out_insts[k].op == TV_TOP_BR_COND {
+      tl := out_insts[k].b;
+      fl := out_insts[k].c;
+      if !TVS_has_kind(tl, bound, id_kind[..], TVS_KIND_LABEL) || !TVS_has_kind(fl, bound, id_kind[..], TVS_KIND_LABEL) {
+        return false;
+      }
+      out_insts[k].b = id_reg[tl];
+      out_insts[k].c = id_reg[fl];
+    }
+  }
+  out_len[0] = inst_cnt;
+  out_params[0] = cnts[0];
+  out_regs[0] = cnts[1];
+  out_ret_w[0] = ret_w;
+  return true;
+}
+
+TVS_resolve_val :: (
+  id: int,
+  bound: int,
+  id_kind: [] const u8,
+  id_width: [] const u32,
+  id_reg: [] int,
+  id_const: [] const u64,
+  out_insts: [] TV_TargetInst,
+  cnts: [] int,
+  ok: [] bool
+) -> int #effects(reads, writes, traps) {
+  if TVS_has_kind(id, bound, id_kind, TVS_KIND_REG) { return id_reg[id]; }
+  if TVS_has_kind(id, bound, id_kind, TVS_KIND_CONST) {
+    if id_reg[id] >= 0 { return id_reg[id]; }
+    if cnts[1] >= TV_MAX_REGS || cnts[2] >= out_insts.count {
+      ok[0] = false;
+      return -1;
+    }
+    r := cnts[1];
+    cnts[1] = r + 1;
+    out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_CONST, width = id_width[id], dst = r, imm = id_const[id] };
+    cnts[2] += 1;
+    id_reg[id] = r;
+    return r;
+  }
+  ok[0] = false;
+  return -1;
+}
+
+TVS_alloc_ssa :: (
+  res_id: int,
+  ty_id: int,
+  bound: int,
+  id_kind: [] u8,
+  id_width: [] u32,
+  id_reg: [] int,
+  cnts: [] int,
+  ok: [] bool
+) -> int #effects(reads, writes, traps) {
+  if !TVS_has_kind(res_id, bound, id_kind, TVS_KIND_NONE) || !TVS_has_kind(ty_id, bound, id_kind, TVS_KIND_TYPE) || cnts[1] >= TV_MAX_REGS {
+    ok[0] = false;
+    return -1;
+  }
+  r := cnts[1];
+  cnts[1] = r + 1;
+  id_kind[res_id] = TVS_KIND_REG;
+  id_width[res_id] = id_width[ty_id];
+  id_reg[res_id] = r;
+  return r;
+}
+
+TVS_decode_fn_inst :: (
+  words: [] const u32,
+  at: int,
+  wc: int,
+  op: u32,
+  bound: int,
+  id_kind: [] u8,
+  id_width: [] u32,
+  id_reg: [] int,
+  id_const: [] const u64,
+  id_fm: [] const u32,
+  out_insts: [] TV_TargetInst,
+  cnts: [] int
+) -> bool #effects(reads, writes, traps) {
+  if cnts[2] + 4 > out_insts.count { return false; }
+  ok := [1] bool.[true];
+
+  if op == 55 && wc == 3 {
+    if cnts[2] != 0 { return false; }
+    _ = TVS_alloc_ssa(cast(int) words[at + 2], cast(int) words[at + 1], bound, id_kind, id_width, id_reg, cnts, ok[..]);
+    if !ok[0] { return false; }
+    cnts[0] += 1;
+    return true;
+  }
+  if op == 248 && wc == 2 {
+    lbl := cast(int) words[at + 1];
+    if !TVS_has_kind(lbl, bound, id_kind, TVS_KIND_NONE) { return false; }
+    id_kind[lbl] = TVS_KIND_LABEL;
+    id_reg[lbl] = cnts[2];
+    return true;
+  }
+  if op == 247 && wc == 3 {
+    return true;
+  }
+  if op == 59 && wc == 4 {
+    pty := cast(int) words[at + 1];
+    vid := cast(int) words[at + 2];
+    if !TVS_has_kind(pty, bound, id_kind, TVS_KIND_TYPE) || !TVS_has_kind(vid, bound, id_kind, TVS_KIND_NONE) || cnts[1] >= TV_MAX_REGS {
+      return false;
+    }
+    vw := id_width[pty];
+    r := cnts[1];
+    cnts[1] = r + 1;
+    id_kind[vid] = TVS_KIND_VAR;
+    id_width[vid] = vw;
+    id_reg[vid] = r;
+    out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_CONST, width = vw, dst = r, imm = 0 };
+    cnts[2] += 1;
+    return true;
+  }
+  if op == 65 && wc >= 5 {
+    pty := cast(int) words[at + 1];
+    acid := cast(int) words[at + 2];
+    ir := TVS_resolve_val(cast(int) words[at + wc - 1], bound, id_kind, id_width, id_reg, id_const, out_insts, cnts, ok[..]);
+    if !ok[0] || !TVS_has_kind(pty, bound, id_kind, TVS_KIND_TYPE) || !TVS_has_kind(acid, bound, id_kind, TVS_KIND_NONE) {
+      return false;
+    }
+    id_kind[acid] = TVS_KIND_AC;
+    id_width[acid] = id_width[pty];
+    id_reg[acid] = ir;
+    return true;
+  }
+  if op == 61 && wc == 4 {
+    ptr := cast(int) words[at + 3];
+    r := TVS_alloc_ssa(cast(int) words[at + 2], cast(int) words[at + 1], bound, id_kind, id_width, id_reg, cnts, ok[..]);
+    if !ok[0] { return false; }
+    if TVS_has_kind(ptr, bound, id_kind, TVS_KIND_VAR) {
+      out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_MOV, width = id_width[ptr], dst = r, a = id_reg[ptr] };
+      cnts[2] += 1;
+      return true;
+    }
+    if TVS_has_kind(ptr, bound, id_kind, TVS_KIND_AC) {
+      out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_LOAD, width = id_width[ptr], dst = r, b = id_reg[ptr] };
+      cnts[2] += 1;
+      return true;
+    }
+    return false;
+  }
+  if op == 62 && wc == 3 {
+    ptr := cast(int) words[at + 1];
+    vr := TVS_resolve_val(cast(int) words[at + 2], bound, id_kind, id_width, id_reg, id_const, out_insts, cnts, ok[..]);
+    if !ok[0] { return false; }
+    if TVS_has_kind(ptr, bound, id_kind, TVS_KIND_VAR) {
+      out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_MOV, width = id_width[ptr], dst = id_reg[ptr], a = vr };
+      cnts[2] += 1;
+      return true;
+    }
+    if TVS_has_kind(ptr, bound, id_kind, TVS_KIND_AC) {
+      out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_STORE, width = id_width[ptr], b = id_reg[ptr], c = vr };
+      cnts[2] += 1;
+      return true;
+    }
+    return false;
+  }
+  if (op == 126 || op == 127 || op == 168 || op == 200 || op == 113 || op == 114 || op == 124) && wc == 4 {
+    src_id := cast(int) words[at + 3];
+    ar := TVS_resolve_val(src_id, bound, id_kind, id_width, id_reg, id_const, out_insts, cnts, ok[..]);
+    res_id := cast(int) words[at + 2];
+    r := TVS_alloc_ssa(res_id, cast(int) words[at + 1], bound, id_kind, id_width, id_reg, cnts, ok[..]);
+    if !ok[0] { return false; }
+    w := id_width[res_id];
+    sw := id_width[src_id];
+    if op == 127 {
+      out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_FP_OP, width = w, flags = id_fm[res_id], dst = r, a = ar, imm = 4 };
+    } else if op == 126 {
+      out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_NEG, width = w, dst = r, a = ar };
+    } else if op == 168 || op == 200 {
+      out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_NOT, width = w, dst = r, a = ar };
+    } else if op == 124 {
+      out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_MOV, width = w, dst = r, a = ar };
+    } else {
+      top := ifx w < sw then TV_TOP_TRUNC else (ifx op == 114 then TV_TOP_SEXT else TV_TOP_ZEXT);
+      out_insts[cnts[2]] = TV_TargetInst.{ op = top, width = w, dst = r, a = ar };
+    }
+    cnts[2] += 1;
+    return true;
+  }
+  if op == 169 && wc == 6 {
+    cr := TVS_resolve_val(cast(int) words[at + 3], bound, id_kind, id_width, id_reg, id_const, out_insts, cnts, ok[..]);
+    tr := TVS_resolve_val(cast(int) words[at + 4], bound, id_kind, id_width, id_reg, id_const, out_insts, cnts, ok[..]);
+    fr := TVS_resolve_val(cast(int) words[at + 5], bound, id_kind, id_width, id_reg, id_const, out_insts, cnts, ok[..]);
+    res_id := cast(int) words[at + 2];
+    r := TVS_alloc_ssa(res_id, cast(int) words[at + 1], bound, id_kind, id_width, id_reg, cnts, ok[..]);
+    if !ok[0] { return false; }
+    out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_SELECT, width = id_width[res_id], dst = r, a = cr, b = tr, c = fr };
+    cnts[2] += 1;
+    return true;
+  }
+  if op == 249 && wc == 2 {
+    out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_BR, b = cast(int) words[at + 1] };
+    cnts[2] += 1;
+    return true;
+  }
+  if op == 250 && wc >= 4 {
+    cr := TVS_resolve_val(cast(int) words[at + 1], bound, id_kind, id_width, id_reg, id_const, out_insts, cnts, ok[..]);
+    if !ok[0] { return false; }
+    out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_BR_COND, a = cr, b = cast(int) words[at + 2], c = cast(int) words[at + 3] };
+    cnts[2] += 1;
+    return true;
+  }
+  if (op == 253 || op == 255) && wc == 1 {
+    out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_RET, a = -1 };
+    cnts[2] += 1;
+    return true;
+  }
+  if op == 254 && wc == 2 {
+    vr := TVS_resolve_val(cast(int) words[at + 1], bound, id_kind, id_width, id_reg, id_const, out_insts, cnts, ok[..]);
+    if !ok[0] { return false; }
+    out_insts[cnts[2]] = TV_TargetInst.{ op = TV_TOP_RET, a = vr };
+    cnts[2] += 1;
+    return true;
+  }
+  if wc == 5 {
+    ar := TVS_resolve_val(cast(int) words[at + 3], bound, id_kind, id_width, id_reg, id_const, out_insts, cnts, ok[..]);
+    br := TVS_resolve_val(cast(int) words[at + 4], bound, id_kind, id_width, id_reg, id_const, out_insts, cnts, ok[..]);
+    res_id := cast(int) words[at + 2];
+    r := TVS_alloc_ssa(res_id, cast(int) words[at + 1], bound, id_kind, id_width, id_reg, cnts, ok[..]);
+    if !ok[0] { return false; }
+    w := id_width[res_id];
+    bm := TVS_map_binop(op, w, id_fm[res_id]);
+    if !bm.ok { return false; }
+    lhs := ifx bm.swap then br else ar;
+    rhs := ifx bm.swap then ar else br;
+    out_insts[cnts[2]] = TV_TargetInst.{ op = bm.top, width = w, flags = bm.flags, dst = r, a = lhs, b = rhs, imm = bm.imm };
+    cnts[2] += 1;
+    return true;
+  }
+  return false;
+}
+
+TVS_verify_spirv :: (
+  m: CTIR_Module,
+  proc_id: int,
+  spv_words: [] const u32,
+  fn_ordinal: int,
+  mem_elem_tag: CTIR_TypeTag,
+  mem_len: int,
+  proved_no_traps: bool,
+  allow_fastmath: bool,
+  max_steps: u64,
+  cex_vars_out: [] u64,
+  cex_reads_out: [] PV_ReadWitness
+) -> TV_Verdict #export_c #effects(reads, writes, traps) {
+  t_insts: [TV_MAX_INSTS] TV_TargetInst;
+  out_len: [1] int;
+  out_params: [1] int;
+  out_regs: [1] int;
+  out_ret_w: [1] u32;
+  if !TVS_decode_fn(spv_words, fn_ordinal, t_insts[..], out_len[..], out_params[..], out_regs[..], out_ret_w[..]) {
+    return TV_Verdict.{ ok = false, fail_code = TV_FAIL_INVALID };
+  }
+  prog := TV_TargetProg.{
+    target = TV_TARGET_SPIRV,
+    param_count = out_params[0],
+    reg_count = out_regs[0],
+    ret_width = out_ret_w[0],
+    mem_elem_width = CTIR_type_bits(mem_elem_tag),
+    mem_len = mem_len,
+    proved_no_traps = proved_no_traps,
+    allow_fastmath = allow_fastmath,
+    insts = t_insts[0..<out_len[0]]
+  };
+  return TV_verify_refinement(m, proc_id, prog, mem_elem_tag, max_steps, cex_vars_out, cex_reads_out);
+}
+
+#test "SPIR-V binary decoder proves real SV_lower modules and integer/shift/storage-buffer kernels, catching planted bugs" {
+  cex_v: [16] u64;
+  cex_r: [16] PV_ReadWitness;
+  empty_ms: [1] CTIR_MemSlot;
+  empty_ca: [1] int;
+
+  // 1. Structured f32/bool SPIR-V 1.3 module (as emitted by `SV_lower` with `OpVariable`, `OpStore`, `OpLoad`,
+  // `OpSelectionMerge`, `OpBranchConditional`, `OpFAdd`, `OpFNegate`, `OpFOrdLessThan`, `OpSelect`, `OpReturnValue`):
+  spv_out := [113] u32.[
+    0x07230203, 0x00010300, 0, 26, 0,
+    (2 << 16) | 19, 1,                 // %1 = void
+    (2 << 16) | 20, 2,                 // %2 = bool
+    (3 << 16) | 22, 3, 32,             // %3 = f32
+    (4 << 16) | 32, 4, 7, 3,           // %4 = ptr Function f32
+    (4 << 16) | 32, 5, 7, 2,           // %5 = ptr Function bool
+    (5 << 16) | 54, 3, 6, 0, 1,        // %6 = OpFunction %3
+    (3 << 16) | 55, 3, 7,              // %7 = param a : f32
+    (3 << 16) | 55, 3, 8,              // %8 = param b : f32
+    (3 << 16) | 55, 2, 9,              // %9 = param flag : bool
+    (2 << 16) | 248, 10,               // %10 = entry label
+    (4 << 16) | 59, 4, 11, 7,          // %11 = OpVariable ptr_f32
+    (4 << 16) | 59, 4, 12, 7,          // %12 = OpVariable ptr_f32
+    (4 << 16) | 59, 5, 13, 7,          // %13 = OpVariable ptr_bool
+    (3 << 16) | 62, 11, 7,             // store a -> %11
+    (3 << 16) | 62, 12, 8,             // store b -> %12
+    (3 << 16) | 62, 13, 9,             // store flag -> %13
+    (4 << 16) | 61, 2, 14, 13,         // %14 = load %13
+    (3 << 16) | 247, 16, 0,            // OpSelectionMerge %16 None
+    (4 << 16) | 250, 14, 15, 16,       // OpBranchConditional %14 %15 %16
+    (2 << 16) | 248, 15,               // %15 = then label
+    (4 << 16) | 61, 3, 17, 11,         // %17 = load a
+    (4 << 16) | 61, 3, 18, 12,         // %18 = load b
+    (5 << 16) | 129, 3, 19, 17, 18,    // %19 = OpFAdd %17 %18
+    (4 << 16) | 127, 3, 20, 19,        // %20 = OpFNegate %19
+    (2 << 16) | 254, 20,               // OpReturnValue %20
+    (2 << 16) | 248, 16,               // %16 = merge label
+    (4 << 16) | 61, 3, 21, 11,         // %21 = load a
+    (4 << 16) | 61, 3, 22, 12,         // %22 = load b
+    (5 << 16) | 184, 2, 23, 21, 22,    // %23 = OpFOrdLessThan %21 %22
+    (6 << 16) | 169, 3, 24, 23, 21, 22,// %24 = OpSelect %23 %21 %22
+    (2 << 16) | 254, 24,               // OpReturnValue %24
+    (1 << 16) | 56                     // OpFunctionEnd
+  ];
+  nw := spv_out.count;
+
+  rt_sv := [7] CTIR_TypeTag.[
+    CTIR_TypeTag.F32, CTIR_TypeTag.F32, CTIR_TypeTag.BOOL,
+    CTIR_TypeTag.F32, CTIR_TypeTag.F32, CTIR_TypeTag.BOOL,
+    CTIR_TypeTag.F32
+  ];
+  ins_sv := [7] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 2, b = 1, c = 4 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 3, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F32, dst = 4, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 4 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 5, a = 0, b = 1, imm = 2 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.F32, dst = 6, a = 5, b = 0, c = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 6 }
+  ];
+  pr_sv := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.F32, param_count = 3, reg_start = 0, reg_count = 7, inst_start = 0, inst_count = 7 }];
+  m_sv := CTIR_Module.{ procs = pr_sv[..], insts = ins_sv[..], reg_types = rt_sv[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+
+  vs_ok := TVS_verify_spirv(m_sv, 0, spv_out[0..<nw], 0, CTIR_TypeTag.VOID, 0, false, false, 8000, cex_v[..], cex_r[..]);
+  #assert vs_ok.ok && vs_ok.proof_hash != 0;
+
+  // Sabotage SPIR-V binary: flip OpFAdd (129) word to OpFSub (131) inside emitted SPIR-V words -> caught with TV_FAIL_RET_MISMATCH!
+  spv_bad: [512] u32;
+  flipped := false;
+  for i: 0..<nw {
+    w := spv_out[i];
+    if !flipped && w == ((cast(u32) 5 << 16) | 129) {
+      w = (cast(u32) 5 << 16) | 131;
+      flipped = true;
+    }
+    spv_bad[i] = w;
+  }
+  #assert flipped;
+  vs_bad := TVS_verify_spirv(m_sv, 0, spv_bad[0..<nw], 0, CTIR_TypeTag.VOID, 0, false, false, 8000, cex_v[..], cex_r[..]);
+  #assert !vs_bad.ok && vs_bad.fail_code == TV_FAIL_RET_MISMATCH;
+
+  // 2. Hand-assembled integer SPIR-V module testing OpIAdd, OpBitwiseXor, OpShiftRightArithmetic vs planted OpShiftRightLogical!
+  spv_int := [37] u32.[
+    0x07230203, 0x00010300, 0, 12, 0,
+    (2 << 16) | 19, 1,                 // %1 = OpTypeVoid
+    (4 << 16) | 21, 2, 8, 1,           // %2 = OpTypeInt 8 1 (s8)
+    (4 << 16) | 33, 3, 2, 2,           // %3 = OpTypeFunction %2 %2 (padded/ignored op 33)
+    (4 << 16) | 43, 2, 4, 3,           // %4 = OpConstant %2 3
+    (5 << 16) | 54, 2, 5, 0, 3,        // %5 = OpFunction %2 None %3
+    (3 << 16) | 55, 2, 6,              // %6 = OpFunctionParameter %2
+    (2 << 16) | 248, 7,                // %7 = OpLabel
+    (5 << 16) | 195, 2, 8, 6, 4,       // %8 = OpShiftRightArithmetic %2 %6 %4
+    (2 << 16) | 254, 8,                // OpReturnValue %8
+    (1 << 16) | 56                     // OpFunctionEnd
+  ];
+  rt_s8 := [3] CTIR_TypeTag.[CTIR_TypeTag.S8, CTIR_TypeTag.U8, CTIR_TypeTag.S8];
+  ins_s8 := [3] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U8, dst = 1, imm = 3 },
+    CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.S8, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }
+  ];
+  pr_s8 := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S8, param_count = 1, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 3 }];
+  m_s8 := CTIR_Module.{ procs = pr_s8[..], insts = ins_s8[..], reg_types = rt_s8[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] };
+
+  #assert TVS_verify_spirv(m_s8, 0, spv_int[..], 0, CTIR_TypeTag.VOID, 0, true, false, 10000, cex_v[..], cex_r[..]).ok;
+  // Sabotage: OpShiftRightLogical (194) instead of OpShiftRightArithmetic (195) -> TV_FAIL_RET_MISMATCH with cex_v[0] >= 128!
+  spv_int[29] = (5 << 16) | 194;
+  vs_shr := TVS_verify_spirv(m_s8, 0, spv_int[..], 0, CTIR_TypeTag.VOID, 0, true, false, 10000, cex_v[..], cex_r[..]);
+  #assert !vs_shr.ok && vs_shr.fail_code == TV_FAIL_RET_MISMATCH && (cex_v[0] & 0x80) != 0;
+}
+
+#test "TVS_map_binop and TVS_decode_fn direct unit checks cover every SPIR-V opcode, swap, fastmath, and boundary" {
+  #assert !TVS_valid_id(0, 4) && TVS_valid_id(1, 4) && TVS_valid_id(3, 4) && !TVS_valid_id(4, 4);
+
+  // Arithmetic, division, shifts, bitwise & logical binary ops
+  ops_in := [13] u32.[128, 130, 132, 134, 135, 137, 139, 196, 194, 195, 199, 197, 198];
+  ops_out := [13] u32.[
+    TV_TOP_ADD, TV_TOP_SUB, TV_TOP_MUL, TV_TOP_UDIV, TV_TOP_SDIV, TV_TOP_UREM, TV_TOP_SREM,
+    TV_TOP_SHL, TV_TOP_LSHR, TV_TOP_ASHR, TV_TOP_AND, TV_TOP_OR, TV_TOP_XOR
+  ];
+  for i: 0..<13 {
+    bm := TVS_map_binop(ops_in[i], 32, TV_FLAG_FASTMATH);
+    #assert bm.ok && bm.top == ops_out[i] && bm.flags == 0 && bm.imm == 0 && !bm.swap;
+  }
+  #assert TVS_map_binop(167, 1, 0).top == TV_TOP_AND;
+  #assert TVS_map_binop(166, 1, 0).top == TV_TOP_OR;
+
+  // Integer & logical comparisons (including swapped GT/GE!) and width != 1 rejection
+  cmps_in := [12] u32.[164, 170, 165, 171, 176, 178, 177, 179, 172, 174, 173, 175];
+  cmps_im := [12] u64.[0, 0, 1, 1, 2, 3, 4, 5, 2, 3, 4, 5];
+  for i: 0..<12 {
+    bm := TVS_map_binop(cmps_in[i], 1, 0);
+    #assert bm.ok && bm.top == TV_TOP_ICMP && bm.flags == 0 && bm.imm == cmps_im[i] && bm.swap == (i >= 8);
+    #assert !TVS_map_binop(cmps_in[i], 8, 0).ok;
+  }
+
+  // Float arithmetic & comparisons with fastmath propagation
+  fops := [4] u32.[129, 131, 133, 136];
+  for i: 0..<4 {
+    bm := TVS_map_binop(fops[i], 32, TV_FLAG_FASTMATH);
+    #assert bm.ok && bm.top == TV_TOP_FP_OP && bm.flags == TV_FLAG_FASTMATH && bm.imm == cast(u64) i && !bm.swap;
+  }
+  fcmps := [6] u32.[180, 183, 184, 188, 186, 190];
+  for i: 0..<6 {
+    bm := TVS_map_binop(fcmps[i], 1, TV_FLAG_FASTMATH);
+    #assert bm.ok && bm.top == TV_TOP_FP_OP && bm.flags == TV_FLAG_FASTMATH && bm.imm == cast(u64) (5 + i) && !bm.swap;
+    #assert !TVS_map_binop(fcmps[i], 32, 0).ok;
+  }
+  #assert !TVS_map_binop(999, 32, 0).ok;
+
+  // Direct TVS_decode_fn covering 64-bit OpConstant, FPFastMathMode OpDecorate, OpAccessChain Load/Store,
+  // unary ops (SNegate, Not, LogicalNot, Bitcast, UConvert, SConvert, Trunc), swapped GT, fn_ordinal = 1, and void OpReturn!
+  out_i: [64] TV_TargetInst;
+  ol: [1] int;
+  oprm: [1] int;
+  oreg: [1] int;
+  orw: [1] u32;
+
+  rich_spv := [129] u32.[
+    0x07230203, 0x00010300, 0, 32, 0,
+    (4 << 16) | 71, 21, 40, 2,         // OpDecorate %21 FPFastMathMode 2 -> sets fastmath
+    (4 << 16) | 71, 29, 40, 0,         // OpDecorate %29 FPFastMathMode 0 -> mask == 0, NOT fastmath
+    (4 << 16) | 71, 29, 11, 2,         // non-fastmath decoration -> NOT fastmath
+    (1 << 16) | 0,                     // OpNop (wc == 1)
+    (2 << 16) | 19, 1,                 // %1 = void
+    (2 << 16) | 20, 2,                 // %2 = bool
+    (4 << 16) | 21, 3, 64, 0,          // %3 = u64
+    (4 << 16) | 21, 4, 8, 1,           // %4 = s8
+    (3 << 16) | 22, 5, 32,             // %5 = f32
+    (4 << 16) | 32, 6, 12, 4,          // %6 = ptr storage s8
+    (3 << 16) | 41, 2, 7,              // %7 = true
+    (3 << 16) | 42, 2, 8,              // %8 = false
+    (5 << 16) | 43, 3, 9, 5, 1,        // %9 = u64 const (1 << 32) | 5
+    // fn 0 (skipped when fn_ordinal == 1):
+    (5 << 16) | 54, 1, 10, 0, 1,
+    (2 << 16) | 248, 11,
+    (1 << 16) | 253,
+    (1 << 16) | 56,
+    // fn 1 (decoded):
+    (5 << 16) | 54, 1, 12, 0, 1,
+    (3 << 16) | 55, 4, 13,             // param %13 : s8 (reg 0)
+    (3 << 16) | 55, 5, 14,             // param %14 : f32 (reg 1)
+    (2 << 16) | 248, 15,               // label %15
+    (5 << 16) | 65, 6, 16, 10, 9,      // %16 = OpAccessChain %6 buf %9 (materializes 64-bit const %9!)
+    (4 << 16) | 61, 4, 17, 16,         // %17 = OpLoad %4 %16
+    (4 << 16) | 126, 4, 18, 17,        // %18 = OpSNegate %17
+    (4 << 16) | 200, 4, 19, 18,        // %19 = OpNot %18
+    (4 << 16) | 127, 5, 21, 14,        // %21 = OpFNegate %14 (with fastmath!)
+    (4 << 16) | 127, 5, 29, 14,        // %29 = OpFNegate %14 (NO fastmath!)
+    (4 << 16) | 114, 3, 22, 19,        // %22 = OpSConvert u64 %19 (SEXT)
+    (4 << 16) | 113, 4, 23, 22,        // %23 = OpUConvert s8 %22 (TRUNC)
+    (4 << 16) | 113, 3, 24, 23,        // %24 = OpUConvert u64 %23 (ZEXT)
+    (4 << 16) | 124, 3, 25, 24,        // %25 = OpBitcast u64 %24 (MOV)
+    (4 << 16) | 168, 2, 26, 7,         // %26 = OpLogicalNot true
+    (5 << 16) | 172, 2, 27, 25, 9,     // %27 = OpUGreaterThan %25, %9 (swapped ULT: %9 < %25; reuses const %9!)
+    (3 << 16) | 62, 16, 23,            // OpStore %16, %23
+    (2 << 16) | 249, 28,               // OpBranch %28
+    (2 << 16) | 248, 28,               // OpLabel %28
+    (1 << 16) | 253,                   // OpReturn
+    (1 << 16) | 56                     // OpFunctionEnd
+  ];
+  #assert TVS_decode_fn(rich_spv[..], 1, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  #assert oprm[0] == 2 && oreg[0] == 15 && orw[0] == 0 && ol[0] == 16;
+  #assert out_i[0].op == TV_TOP_CONST && out_i[0].width == 64 && out_i[0].imm == ((cast(u64) 1 << 32) | 5);
+  #assert out_i[1].op == TV_TOP_LOAD && out_i[2].op == TV_TOP_NEG && out_i[3].op == TV_TOP_NOT;
+  #assert out_i[4].op == TV_TOP_FP_OP && out_i[4].flags == TV_FLAG_FASTMATH && out_i[4].imm == 4;
+  #assert out_i[5].op == TV_TOP_FP_OP && out_i[5].flags == 0 && out_i[5].imm == 4;
+  #assert out_i[6].op == TV_TOP_SEXT && out_i[7].op == TV_TOP_TRUNC && out_i[8].op == TV_TOP_ZEXT && out_i[9].op == TV_TOP_MOV;
+  #assert out_i[10].op == TV_TOP_CONST && out_i[10].imm == 1 && out_i[11].op == TV_TOP_NOT && out_i[12].op == TV_TOP_ICMP && out_i[12].a == out_i[0].dst;
+  #assert out_i[13].op == TV_TOP_STORE && out_i[14].op == TV_TOP_BR && out_i[14].b == 15 && out_i[15].op == TV_TOP_RET;
+
+  // Minimal 14-word module (exact 4 loop steps, bound = 3, inst_cnt = 1!) + 28-word pre-fn & label coverage
+  tiny14 := [14] u32.[
+    0x07230203, 0x00010300, 0, 3, 0,
+    (2 << 16) | 19, 1,
+    (5 << 16) | 54, 1, 2, 0, 1,
+    (1 << 16) | 253,
+    (1 << 16) | 56
+  ];
+  #assert TVS_decode_fn(tiny14[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]) && ol[0] == 1 && oreg[0] == 0;
+  #assert !TVS_decode_fn(tiny14[0..<13], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  #assert !TVS_decode_fn(tiny14[..], -1, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad14 := tiny14; bad14[0] = 0x07230204; #assert !TVS_decode_fn(bad14[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad14 = tiny14; bad14[3] = 2; #assert !TVS_decode_fn(bad14[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad14 = tiny14; bad14[3] = 257; #assert !TVS_decode_fn(bad14[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad14 = tiny14; bad14[4] = 1; #assert !TVS_decode_fn(bad14[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad14 = tiny14; bad14[5] = 0; #assert !TVS_decode_fn(bad14[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad14 = tiny14; bad14[13] = (2 << 16) | 19; #assert !TVS_decode_fn(bad14[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad14 = tiny14; bad14[12] = (1 << 16) | 999; #assert !TVS_decode_fn(bad14[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+
+  min_spv := [28] u32.[
+    0x07230203, 0x00010300, 0, 256, 0,
+    (2 << 16) | 3, 999,                // [5..6] ignored wc==2 op
+    (3 << 16) | 3, 999, 999,           // [7..9] ignored wc==3 op
+    (5 << 16) | 33, 999, 1, 1, 1,      // [10..14] ignored wc==5 op (would break cur_fn if op==54&&wc==5 became ||!)
+    (2 << 16) | 20, 2,                 // [15..16] %2 = bool
+    (3 << 16) | 41, 2, 1,              // [17..19] %1 = true (id == 1!)
+    (5 << 16) | 54, 2, 3, 0, 2,        // [20..24] %3 = fn() -> bool
+    (2 << 16) | 254, 1,                // [25..26] return %1
+    (1 << 16) | 56                     // [27] OpFunctionEnd
+  ];
+  #assert TVS_decode_fn(min_spv[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]) && ol[0] == 2 && oreg[0] == 1;
+  #assert !TVS_decode_fn(min_spv[0..<27], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  empty_fn := [14] u32.[0x07230203, 0x00010300, 0, 4, 0, (1 << 16) | 0, (2 << 16) | 19, 1, (5 << 16) | 54, 1, 2, 0, 1, (1 << 16) | 56];
+  #assert !TVS_decode_fn(empty_fn[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_m := min_spv; bad_m[16] = 0; #assert !TVS_decode_fn(bad_m[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_m = min_spv; bad_m[19] = 0; #assert !TVS_decode_fn(bad_m[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_m = min_spv; bad_m[21] = 1; #assert !TVS_decode_fn(bad_m[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_m = min_spv; bad_m[25] = (2 << 16) | 249; #assert !TVS_decode_fn(bad_m[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_brc := [23] u32.[
+    0x07230203, 0x00010300, 0, 8, 0,
+    (2 << 16) | 20, 1, (3 << 16) | 41, 1, 2,
+    (5 << 16) | 54, 1, 3, 0, 1, (2 << 16) | 248, 4,
+    (4 << 16) | 250, 2, 4, 5, (1 << 16) | 56, 0
+  ];
+  #assert !TVS_decode_fn(bad_brc[0..<22], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]); // fl %5 not label
+  bad_brc[19] = 5; bad_brc[20] = 4;
+  #assert !TVS_decode_fn(bad_brc[0..<22], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]); // tl %5 not label
+  bad14 = tiny14; bad14[7] = (5 << 16) | 3; bad14[12] = (4 << 16) | 71; bad14[13] = 1; // at=12 (!in_target_fn), wc=4 -> words[15] OOB trap if bypassed!
+  #assert !TVS_decode_fn(bad14[0..<14], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  // Start from a VALID 18-word module so bypassing any pre-fn error check wrongly returns true!
+  good18 := [18] u32.[
+    0x07230203, 0x00010300, 0, 8, 0,
+    (2 << 16) | 19, 1,                 // [5..6] %1 = void
+    (4 << 16) | 21, 2, 8, 0,           // [7..10] %2 = u8
+    (5 << 16) | 54, 1, 3, 0, 1,        // [11..15] %3 = fn() -> void
+    (1 << 16) | 253,                   // [16] OpReturn
+    (1 << 16) | 56                     // [17] OpFunctionEnd
+  ];
+  #assert TVS_decode_fn(good18[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_g := good18; bad_g[7] = (4 << 16) | 71; bad_g[8] = 0; bad_g[9] = 40; bad_g[10] = 1;
+  #assert !TVS_decode_fn(bad_g[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_g = good18; bad_g[8] = 2; bad_g[9] = 12;
+  #assert !TVS_decode_fn(bad_g[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_g = good18; bad_g[8] = 0; bad_g[9] = 8;
+  #assert !TVS_decode_fn(bad_g[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_g = good18; bad_g[7] = (4 << 16) | 32; bad_g[8] = 2; bad_g[10] = 4;
+  #assert !TVS_decode_fn(bad_g[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_g = good18; bad_g[7] = (4 << 16) | 32; bad_g[8] = 0; bad_g[10] = 1;
+  #assert !TVS_decode_fn(bad_g[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_g = good18; bad_g[7] = (4 << 16) | 43; bad_g[8] = 4; bad_g[9] = 2;
+  #assert !TVS_decode_fn(bad_g[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  bad_g = good18; bad_g[7] = (4 << 16) | 43; bad_g[8] = 1; bad_g[9] = 0;
+  #assert !TVS_decode_fn(bad_g[..], 0, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+  #assert !TVS_decode_fn(rich_spv[..], 2, out_i[..], ol[..], oprm[..], oreg[..], orw[..]);
+
+  cex_v: [4] u64;
+  cex_r: [4] PV_ReadWitness;
+  v_inv := TVS_verify_spirv(CTIR_Module.{}, 0, bad14[..], 0, CTIR_TypeTag.U8, 4, false, false, 1000, cex_v[..], cex_r[..]);
+  #assert !v_inv.ok && v_inv.fail_code == TV_FAIL_INVALID;
+}
+
+#test "TVS helper & boundary rejection checks cover every decoder guard and storage-buffer verification" {
+  ik: [8] u8;
+  iw: [8] u32;
+  ir := [8] int.[-1, -1, -1, -1, -1, -1, -1, -1];
+  ic: [8] u64;
+  ifm: [8] u32;
+  oi: [8] TV_TargetInst;
+  cnts: [3] int;
+  ok := [1] bool.[true];
+
+  // TVS_alloc_ssa & TVS_resolve_val boundaries (including const at reg 0 reuse!)
+  ik[5] = TVS_KIND_CONST; iw[5] = 8; ic[5] = 42;
+  #assert TVS_resolve_val(5, 8, ik[..], iw[..], ir[..], ic[..], oi[0..<1], cnts[..], ok[..]) == 0 && ok[0] && cnts[2] == 1;
+  #assert TVS_resolve_val(5, 8, ik[..], iw[..], ir[..], ic[..], oi[0..<1], cnts[..], ok[..]) == 0 && ok[0] && cnts[2] == 1;
+  ir[5] = -1; cnts[1] = 0; cnts[2] = 0;
+
+  ik[1] = TVS_KIND_TYPE; iw[1] = 8;
+  ok[0] = true; #assert TVS_alloc_ssa(0, 1, 8, ik[..], iw[..], ir[..], cnts[..], ok[..]) == -1 && !ok[0];
+  ok[0] = true; #assert TVS_alloc_ssa(2, 0, 8, ik[..], iw[..], ir[..], cnts[..], ok[..]) == -1 && !ok[0];
+  ok[0] = true; #assert TVS_alloc_ssa(2, 3, 8, ik[..], iw[..], ir[..], cnts[..], ok[..]) == -1 && !ok[0];
+  ok[0] = true; #assert TVS_alloc_ssa(2, 1, 8, ik[..], iw[..], ir[..], cnts[..], ok[..]) == 0 && ok[0];
+  ok[0] = true; #assert TVS_alloc_ssa(2, 1, 8, ik[..], iw[..], ir[..], cnts[..], ok[..]) == -1 && !ok[0];
+  cnts[1] = TV_MAX_REGS;
+  ok[0] = true; #assert TVS_alloc_ssa(4, 1, 8, ik[..], iw[..], ir[..], cnts[..], ok[..]) == -1 && !ok[0];
+  cnts[1] = 1;
+
+  ok[0] = true; #assert TVS_resolve_val(0, 8, ik[..], iw[..], ir[..], ic[..], oi[..], cnts[..], ok[..]) == -1 && !ok[0];
+  ok[0] = true; #assert TVS_resolve_val(3, 8, ik[..], iw[..], ir[..], ic[..], oi[..], cnts[..], ok[..]) == -1 && !ok[0];
+  ok[0] = true; #assert TVS_resolve_val(2, 8, ik[..], iw[..], ir[..], ic[..], oi[..], cnts[..], ok[..]) == 0 && ok[0];
+  cnts[1] = TV_MAX_REGS;
+  ok[0] = true; #assert TVS_resolve_val(5, 8, ik[..], iw[..], ir[..], ic[..], oi[..], cnts[..], ok[..]) == -1 && !ok[0];
+  cnts[1] = 1;
+  ok[0] = true; #assert TVS_resolve_val(5, 8, ik[..], iw[..], ir[..], ic[..], oi[0..<0], cnts[..], ok[..]) == -1 && !ok[0];
+  ok[0] = true; #assert TVS_resolve_val(5, 8, ik[..], iw[..], ir[..], ic[..], oi[0..<1], cnts[..], ok[..]) == 1 && ok[0];
+  #assert oi[0].op == TV_TOP_CONST && oi[0].dst == 1 && oi[0].imm == 42 && cnts[2] == 1;
+  #assert TVS_resolve_val(5, 8, ik[..], iw[..], ir[..], ic[..], oi[0..<1], cnts[..], ok[..]) == 1 && ok[0] && cnts[2] == 1;
+
+  // TVS_decode_fn_inst capacity & bad-operand rejections
+  w_stub := [6] u32.[(3 << 16) | 55, 1, 6, 2, 2, 2];
+  #assert !TVS_decode_fn_inst(w_stub[..], 0, 3, 55, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[0..<5], cnts[..]); // cnts[2] == 1 != 0!
+  cnts[2] = 0;
+  #assert !TVS_decode_fn_inst(w_stub[..], 0, 3, 55, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[0..<3], cnts[..]); // 0 + 4 > 3
+  #assert TVS_decode_fn_inst(w_stub[..], 0, 3, 55, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[0..<4], cnts[..]);
+  #assert !TVS_decode_fn_inst(w_stub[..], 0, 3, 55, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[0..<4], cnts[..]); // dup param id 6
+  // OpLabel duplicate/bad, OpVariable bad/reg-full, OpAccessChain bad, OpLoad/OpStore bad ptr, OpUnreachable (255), bad op
+  ws: [6] u32;
+  ws[1] = 6;
+  #assert !TVS_decode_fn_inst(ws[..], 0, 2, 248, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws[1] = 0;
+  #assert !TVS_decode_fn_inst(ws[..], 0, 2, 248, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 2, 7, 7, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 4, 59, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 1, 6, 7, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 4, 59, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  saved_r := cnts[1]; cnts[1] = TV_MAX_REGS;
+  ws = [6] u32.[0, 1, 7, 7, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 4, 59, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  cnts[1] = saved_r;
+  ws = [6] u32.[0, 2, 7, 0, 2, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 5, 65, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 1, 6, 0, 2, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 5, 65, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 1, 7, 0, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 5, 65, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 1, 7, 2, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 4, 61, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ik[7] = TVS_KIND_NONE; cnts[1] = saved_r;
+  ws = [6] u32.[0, 1, 7, 0, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 4, 61, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ik[7] = TVS_KIND_NONE; cnts[1] = saved_r;
+  ws = [6] u32.[0, 0, 7, 2, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 4, 61, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 2, 2, 0, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 3, 62, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 0, 2, 0, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 3, 62, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 2, 0, 0, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 3, 62, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 1, 7, 0, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 4, 126, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 0, 7, 2, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 4, 126, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 1, 7, 0, 2, 2];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 6, 169, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 1, 7, 2, 0, 2];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 6, 169, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 1, 7, 2, 2, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 6, 169, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 0, 7, 2, 2, 2];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 6, 169, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 0, 1, 1, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 4, 250, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 0, 0, 0, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 2, 254, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 1, 7, 0, 2, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 5, 128, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 1, 7, 2, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 5, 128, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 0, 7, 2, 2, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 5, 128, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ik[7] = TVS_KIND_NONE; cnts[1] = saved_r;
+  ws = [6] u32.[0, 1, 7, 2, 2, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 5, 999, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  // Positive OpVariable + same-width OpUConvert + wrong-wc rejections
+  ik[7] = TVS_KIND_NONE; cnts[1] = 2; cnts[2] = 0;
+  ws = [6] u32.[0, 1, 7, 7, 0, 0];
+  #assert TVS_decode_fn_inst(ws[..], 0, 4, 59, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  #assert cnts[1] == 3 && cnts[2] == 1 && oi[0].op == TV_TOP_CONST && oi[0].dst == 2 && oi[0].imm == 0;
+  ik[4] = TVS_KIND_NONE;
+  ws = [6] u32.[0, 1, 4, 2, 0, 0];
+  #assert TVS_decode_fn_inst(ws[..], 0, 4, 113, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  #assert oi[1].op == TV_TOP_ZEXT && oi[1].dst == 3;
+  ik[7] = TVS_KIND_NONE;
+  ws = [6] u32.[0, 0, 0, 0, 0, 0];
+  #assert TVS_decode_fn_inst(ws[..], 0, 1, 255, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  #assert oi[cnts[2] - 1].op == TV_TOP_RET && oi[cnts[2] - 1].a == -1;
+  #assert !TVS_decode_fn_inst(ws[..], 0, 1, 999, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  // Test unknown op=999 with valid operands for wc=2 (254), wc=3 (62), wc=6 (169) so && -> || wrongly returns true!
+  ik[7] = TVS_KIND_VAR; iw[7] = 8; ir[7] = 2;
+  ws = [6] u32.[0, 2, 2, 0, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 2, 999, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ws = [6] u32.[0, 7, 2, 0, 0, 0];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 3, 999, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  ik[6] = TVS_KIND_NONE;
+  ws = [6] u32.[0, 1, 6, 2, 2, 2];
+  #assert !TVS_decode_fn_inst(ws[..], 0, 6, 999, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  #assert !TVS_decode_fn_inst(ws[..], 0, 2, 62, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  #assert !TVS_decode_fn_inst(ws[..], 0, 2, 169, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  #assert !TVS_decode_fn_inst(ws[..], 0, 2, 253, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+  #assert !TVS_decode_fn_inst(ws[..], 0, 1, 254, 8, ik[..], iw[..], ir[..], ic[..], ifm[..], oi[..], cnts[..]);
+
+  // Storage-buffer load/store kernel via TVS_verify_spirv (`mem_len = 2`, `OpConstantFalse`, `OpDecorate 40 0` no-fastmath)
+  spv_mem := [60] u32.[
+    0x07230203, 0x00010300, 0, 16, 0,
+    (4 << 16) | 71, 11, 40, 0,          // FPFastMathMode 0 -> NOT fastmath!
+    (2 << 16) | 19, 1,
+    (2 << 16) | 20, 2,
+    (4 << 16) | 21, 3, 8, 0,            // %3 = u8
+    (4 << 16) | 32, 4, 12, 3,           // %4 = ptr storage u8
+    (3 << 16) | 42, 2, 5,               // %5 = OpConstantFalse
+    (4 << 16) | 43, 3, 6, 0,            // %6 = u8 0
+    (4 << 16) | 21, 12, 64, 0,          // %12 = u64 (slice base ptr param)
+    (5 << 16) | 54, 3, 7, 0, 1,
+    (3 << 16) | 55, 12, 13,             // %13 = param buf_ptr : u64
+    (2 << 16) | 248, 8,
+    (5 << 16) | 65, 4, 9, 13, 6,        // %9 = OpAccessChain buf[0]
+    (4 << 16) | 61, 3, 10, 9,           // %10 = load buf[0]
+    (6 << 16) | 169, 3, 11, 5, 6, 10,   // %11 = select(false, 0, buf[0]) -> buf[0]
+    (2 << 16) | 254, 11,
+    (1 << 16) | 56
+  ];
+  ms_m: [1] CTIR_MemSlot;
+  rt_m := [3] CTIR_TypeTag.[CTIR_TypeTag.SLICE, CTIR_TypeTag.U64, CTIR_TypeTag.U8];
+  ins_m := [3] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.U64, dst = 1, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.U8, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, a = 2 }
+  ];
+  pr_m := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 1, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 3 }];
+  ca_m: [1] int;
+  mod_m := CTIR_Module.{ procs = pr_m[..], insts = ins_m[..], reg_types = rt_m[..], mem_slots = ms_m[0..<0], call_args = ca_m[0..<0] };
+  cex_v: [4] u64;
+  cex_r: [4] PV_ReadWitness;
+  #assert TVS_verify_spirv(mod_m, 0, spv_mem[..], 0, CTIR_TypeTag.U8, 2, false, false, 4000, cex_v[..], cex_r[..]).ok;
+  #assert !TVS_verify_spirv(mod_m, 0, spv_mem[..], 0, CTIR_TypeTag.U8, 0, false, false, 4000, cex_v[..], cex_r[..]).ok;
+}

@@ -11,6 +11,8 @@ static bool check_cache_disabled() {
   if (env && (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "false"))) return true;
   const char *full = getenv("COAX_MUTATION_FULL");
   if (full && *full && strcmp(full, "0") != 0) return true;
+  const char *ls = getenv("COAX_CTIR_LOCKSTEP");
+  if (ls && *ls && strcmp(ls, "0") != 0) return true;
   return false;
 }
 

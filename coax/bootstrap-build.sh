@@ -285,6 +285,14 @@ gate "$work/stage0" mutate lib/compiler/prover/bitblast.coax --root-only --libra
 gate "$work/stage0" mutate lib/compiler/prover/omega.coax --root-only --library
 gate "$work/stage0" mutate lib/compiler/prover/egraph.coax --root-only --library
 gate "$work/stage0" mutate lib/compiler/prover/vcg.coax --root-only --library
+gate "$work/stage0" test lib/compiler/ctir/tv_ptx.coax --library
+gate "$work/stage0" test lib/compiler/ctir/tv_spirv.coax --library
+gate "$work/stage0" mutate lib/compiler/ctir/ir.coax --root-only --library
+gate "$work/stage0" mutate lib/compiler/ctir/semantics.coax --root-only --library
+gate "$work/stage0" mutate lib/compiler/ctir/lower.coax --root-only --library
+gate "$work/stage0" mutate lib/compiler/ctir/tv_llvm.coax --root-only --library
+gate "$work/stage0" mutate lib/compiler/ctir/tv_ptx.coax --root-only --library
+gate "$work/stage0" mutate lib/compiler/ctir/tv_spirv.coax --root-only --library
 gate "$work/stage0" test lib/compiler/lexer.coax
 gate "$work/stage0" mutate lib/compiler/lexer.coax
 "$work/stage0" c lib/compiler/lexer.coax --library --header "$work/lexer.h" > "$work/lexer.c"
@@ -366,6 +374,8 @@ gate "$work/coax" test lib/compiler/native-execution.coax
 gate "$work/coax" test lib/compiler/quantified-execution.coax
 gate "$work/coax" test lib/compiler/native-semantics.coax
 gate "$work/coax" test lib/compiler/prover/vcg.coax --library
+gate "$work/coax" test lib/compiler/ctir/tv_ptx.coax --library
+gate "$work/coax" test lib/compiler/ctir/tv_spirv.coax --library
 "$work/coax" c lib/compiler/lexer.coax --library --header "$work/final-lexer.h" > "$work/final-lexer.c"
 cmp bootstrap/lexer.c "$work/final-lexer.c"
 "$work/coax" c lib/compiler/parser.coax --library --header "$work/final-parser.h" > "$work/final-parser.c"

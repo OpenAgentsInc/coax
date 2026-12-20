@@ -2742,6 +2742,7 @@ static int usage() {
           "       coax wgsl    file.coax (--functions A,B | --vertices A,B --fragments C,D [--computes E,F] --bindings F [--strip P]) [--tree] [-o out.wgsl]\n"
           "       coax check   file.coax [--slots N]  (--slots also on run, build, lib, header, c: a smaller slot limit for #authority checks)\n"
           "       coax prove   file.coax [--only SUBSTR] [--prove-steps N] [--library] [--json]  unbounded symbolic verification (#prove)\n"
+          "       coax verify-codegen file.coax [--target llvm|arm64|x86_64|ptx|spirv|all] [--opt 0|2] [--proc NAME] [--receipt FILE] [--json]\n"
           "       coax proto   profile.pb --prefix Name [-o output.coax]\n"
           "       coax layout  file.coax\n"
           "       coax script  file.coax [--face] [-o out]         a realm script's manifest JSON, or its module's C face\n"
@@ -2985,6 +2986,10 @@ static void report_stale_compiler() {
           root.string().c_str(), root.string().c_str());
 }
 
+}  // namespace coax
+#include "ctir_tv.cpp"
+namespace coax {
+
 static int main_impl(int argc, char **argv) {
   g_cli_packages.clear();
   g_no_check_cache = false;
@@ -3035,12 +3040,15 @@ static int main_impl(int argc, char **argv) {
   if (cmd == "explain") return explain(argc, argv);
   if (cmd == "vocab") return vocab_command(argc, argv);
   if (cmd == "check-cache") return check_cache_command(argc, argv);
-  if (cmd != "run" && cmd != "build" && cmd != "c" && cmd != "checks-c" && cmd != "check" && cmd != "prove" && cmd != "lib" && cmd != "header" &&
+  if (cmd != "run" && cmd != "build" && cmd != "c" && cmd != "checks-c" && cmd != "check" && cmd != "prove" && cmd != "verify-codegen" && cmd != "lib" && cmd != "header" &&
       cmd != "layout" && cmd != "deps" && cmd != "metal" && cmd != "cuda" && cmd != "metal-compute" && cmd != "spirv" && cmd != "wgsl" && cmd != "test" && cmd != "mutate" && cmd != "proto" && cmd != "query" && cmd != "script")
     return usage();
 
   const char *input = nullptr;
   std::string out, header, proto_prefix, kernel, fill, stroke, vertex, fragment, functions, vertices, fragments, computes, bindings, strip;
+  std::string tv_target = "llvm", tv_proc, tv_emit_art, tv_art_in, tv_receipt;
+  int tv_slice_len = 8;
+  bool tv_fastmath = false, tv_allow_fastmath = false;
   bool shader_tree = false;
   EmitOptions opts;
   coax_t_CP_Request request{};request.debug_info=-1;
@@ -3135,7 +3143,7 @@ static int main_impl(int argc, char **argv) {
         return 1;
       }
     }
-    else if (a == "--no-check-cache" && (cmd == "test" || cmd == "check" || cmd == "prove" || cmd == "c" || cmd == "build" || cmd == "lib" ||
+    else if (a == "--no-check-cache" && (cmd == "test" || cmd == "check" || cmd == "prove" || cmd == "verify-codegen" || cmd == "c" || cmd == "build" || cmd == "lib" ||
                                          cmd == "run" || cmd == "header" || cmd == "metal" || cmd == "metal-compute" ||
                                          cmd == "cuda" || cmd == "spirv" || cmd == "wgsl" || cmd == "checks-c" || cmd == "mutate")) {
       g_no_check_cache = true;
@@ -3197,6 +3205,18 @@ static int main_impl(int argc, char **argv) {
     else if (a == "--trust" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) trust = true;
     else if (a == "--stack" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) stack = true;
     else if (a == "--proc" && cmd == "deps" && !proc_seen && i + 1 < argc && *argv[i + 1] && argv[i + 1][0] != '-') { g_lower_proc = argv[++i]; proc_seen = true; }
+    else if (a == "--proc" && cmd == "verify-codegen" && tv_proc.empty() && i + 1 < argc && *argv[i + 1] && argv[i + 1][0] != '-') { tv_proc = argv[++i]; }
+    else if (a == "--target" && cmd == "verify-codegen" && i + 1 < argc) { tv_target = argv[++i]; }
+    else if (a == "--emit-artifact" && cmd == "verify-codegen" && tv_emit_art.empty() && i + 1 < argc) { tv_emit_art = argv[++i]; }
+    else if (a == "--artifact" && cmd == "verify-codegen" && tv_art_in.empty() && i + 1 < argc) { tv_art_in = argv[++i]; }
+    else if (a == "--receipt" && cmd == "verify-codegen" && tv_receipt.empty() && i + 1 < argc) { tv_receipt = argv[++i]; }
+    else if (a == "--fast-math" && cmd == "verify-codegen") { tv_fastmath = true; }
+    else if (a == "--allow-fast-math" && cmd == "verify-codegen") { tv_allow_fastmath = true; }
+    else if (a == "--slice-len" && cmd == "verify-codegen" && i + 1 < argc) {
+      int n = atoi(argv[++i]);
+      if (n < 1 || n > 64) { fprintf(stderr, "coax: --slice-len requires an integer from 1 to 64\n"); return 1; }
+      tv_slice_len = n;
+    }
     else if (a == "--face" && cmd == "script" && !script_face) script_face = true;
     else if (a == "--target" && (cmd == "deps" || cmd == "layout") && i + 1 < argc) g_target = argv[++i];
     else if (a == "--json") g_json_errors = true;
@@ -3376,7 +3396,9 @@ static int main_impl(int argc, char **argv) {
     }
   }
 #ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)tv_slice_len; (void)tv_fastmath; (void)tv_allow_fastmath;
   if(cmd=="checks-c"){fprintf(stderr,"coax: native check emission requires the final compiler, not build-only stage0\n");return 1;}
+  if(cmd=="verify-codegen"){fprintf(stderr,"coax: verify-codegen requires the final compiler, not build-only stage0\n");return 1;}
   if(!g_timings.source_map.empty()){fprintf(stderr,"coax: source maps require the final compiler, not build-only stage0\n");return 1;}
   if(!g_semantic.path.empty()){fprintf(stderr,"coax: profile reports require the final compiler, not build-only stage0\n");return 1;}
   if(modules){fprintf(stderr,"coax: module revisions require the final compiler, not build-only stage0\n");return 1;}
@@ -3388,7 +3410,7 @@ static int main_impl(int argc, char **argv) {
   // one of the source commands admitted by the checked Coax resolver.
   if(cmd!="proto" || request.arithmetic_count || request.optimization_count || request.build_profile_count || request.debug_count || request.source_map || !g_semantic.path.empty()) {
     // coax wgsl takes the shader subset's profile, spirv's (lib/compiler/wgsl.coax)
-    const std::string profile_cmd=cmd=="wgsl" || (cmd=="metal" && (!vertex.empty() || !fragment.empty()))?"spirv":cmd=="query" || cmd=="script"?"deps":cmd=="prove"?"check":cmd;
+    const std::string profile_cmd=cmd=="wgsl" || (cmd=="metal" && (!vertex.empty() || !fragment.empty()))?"spirv":cmd=="query" || cmd=="script"?"deps":cmd=="prove"?"check":cmd=="verify-codegen"?"build":cmd;
     auto profile=CP_resolve({profile_cmd.data(),(int64_t)profile_cmd.size()},request);
     if(profile.error!=COAX_CP_Error_none) {
       auto message=CP_message(profile.error);fprintf(stderr,"coax: %.*s\n",(int)message.count,message.data);return 1;
@@ -3542,8 +3564,31 @@ static int main_impl(int argc, char **argv) {
     file.ct_memory->slot_limit = slots;
     file.ct_memory->container_limit = CB_test_container_limit();
     file.ct_memory->reset_peaks();
-    return record(cmd == "test" ? test_command(&file, steps, only, list, profile_steps) : mutate_command(&arena, &file, mutation), true);
+    int st = cmd == "test" ? test_command(&file, steps, only, list, profile_steps) : mutate_command(&arena, &file, mutation);
+#ifndef COAX_BOOTSTRAP_IMPORTER
+    if (cmd == "test" && !list) {
+      const char *ls = getenv("COAX_CTIR_LOCKSTEP");
+      if (ls && *ls && strcmp(ls, "0") != 0) {
+        if (!ctir_tv::verify_ctir_lockstep_file(&file, opts, true)) st = 1;
+      }
+    }
+#endif
+    return record(st, true);
   }
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  if (cmd == "verify-codegen") {
+    ctir_tv::TvCliOptions tvo;
+    tvo.target = tv_target;
+    tvo.proc_filter = tv_proc;
+    tvo.emit_artifact = tv_emit_art;
+    tvo.artifact_in = tv_art_in;
+    tvo.receipt_path = tv_receipt;
+    tvo.slice_len = tv_slice_len;
+    tvo.fastmath = tv_fastmath;
+    tvo.allow_fastmath = tv_allow_fastmath;
+    return ctir_tv::verify_codegen_cmd(input, opts, tvo);
+  }
+#endif
   if (cmd == "query") {
     query.json = g_json_errors;
     return query_command(input, opts, query);

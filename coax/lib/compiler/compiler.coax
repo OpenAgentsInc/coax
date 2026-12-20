@@ -22,3 +22,5 @@
 #load "wgsl.coax";
 #load "metal-shader.coax";
 #load "prover/vcg.coax";
+#load "ctir/tv_ptx.coax";
+#load "ctir/tv_spirv.coax";

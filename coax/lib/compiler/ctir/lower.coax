@@ -1,0 +1,1266 @@
+// Structured AST-to-CTIR lowering builder and lockstep equivalence gate (#33).
+// Every top-level declaration carries the CTIR_ prefix.
+#load "semantics.coax";
+#authority;
+
+CTIR_MAX_TREE_DEPTH :: 24;
+CTIR_MAX_TREE_STEPS :: 512;
+
+CTIR_TreeKind :: enum u8 {
+  NONE = 0;
+  EXPR_INT = 1;
+  EXPR_BOOL = 2;
+  EXPR_FLOAT = 3;
+  EXPR_VAR = 4;
+  EXPR_UNARY = 5;
+  EXPR_BINARY = 6;
+  EXPR_AND = 7;
+  EXPR_OR = 8;
+  EXPR_IFX = 9;
+  EXPR_SELECT = 10;
+  EXPR_SLICE_MAKE = 11;
+  EXPR_SLICE_SUB = 12;
+  EXPR_CALL = 13;
+  STMT_SEQ = 14;
+  STMT_ASSIGN = 15;
+  STMT_SLICE_STORE = 16;
+  STMT_IF = 17;
+  STMT_WHILE = 18;
+  STMT_FOR_RANGE = 19;
+  STMT_TX = 20;
+  STMT_ASSERT = 21;
+  STMT_TRAP = 22;
+  STMT_EXPR = 23;
+  STMT_RETURN = 24;
+  INVALID = 25;
+}
+
+CTIR_TreeNode :: struct {
+  kind: CTIR_TreeKind;
+  type: CTIR_TypeTag;
+  aux_op: CTIR_Op;
+  a: int = -1;
+  b: int = -1;
+  c: int = -1;
+  d: int = -1;
+  imm: u64;
+}
+
+CTIR_BuildState :: struct {
+  proc_count: int;
+  inst_count: int;
+  reg_count: int;
+  mem_count: int;
+  arg_count: int;
+  tree_depth: int;
+  tree_steps: int;
+  cur_proc: int = -1;
+  ok: bool;
+}
+
+CTIR_Builder :: struct {
+  procs: [] CTIR_Proc;
+  insts: [] CTIR_Inst;
+  reg_types: [] CTIR_TypeTag;
+  mem_slots: [] CTIR_MemSlot;
+  call_args: [] int;
+  state: [] CTIR_BuildState;
+}
+
+CTIR_build_active :: (b: CTIR_Builder) -> bool #effects(all) {
+  return b.state.count >= 1 && b.state[0].ok && b.state[0].cur_proc >= 0;
+}
+
+CTIR_build_fail :: (b: CTIR_Builder) #effects(all) {
+  if b.state.count >= 1 {
+    b.state[0].ok = false;
+  }
+}
+
+CTIR_builder_init :: (b: CTIR_Builder) -> bool #export_c #effects(all) {
+  if b.state.count < 1 { return false; }
+  b.state[0] = CTIR_BuildState.{ ok = true };
+  return true;
+}
+
+CTIR_begin_proc :: (b: CTIR_Builder, ret_type: CTIR_TypeTag, params: [] const CTIR_TypeTag) -> int #export_c #effects(all) {
+  if b.state.count < 1 || !b.state[0].ok || b.state[0].cur_proc != -1 {
+    CTIR_build_fail(b);
+    return -1;
+  }
+  if ret_type == CTIR_TypeTag.INVALID {
+    CTIR_build_fail(b);
+    return -1;
+  }
+  pcnt := b.state[0].proc_count;
+  rcnt := b.state[0].reg_count;
+  if pcnt >= b.procs.count || params.count > b.reg_types.count - rcnt {
+    CTIR_build_fail(b);
+    return -1;
+  }
+  for i: 0..<params.count {
+    if !CTIR_type_valid(params[i]) {
+      CTIR_build_fail(b);
+      return -1;
+    }
+    b.reg_types[rcnt + i] = params[i];
+  }
+  b.procs[pcnt] = CTIR_Proc.{
+    ret_type = ret_type,
+    param_count = params.count,
+    reg_start = rcnt,
+    reg_count = params.count,
+    inst_start = b.state[0].inst_count,
+    inst_count = 0,
+    mem_start = b.state[0].mem_count,
+    mem_count = 0
+  };
+  b.state[0].proc_count = pcnt + 1;
+  b.state[0].reg_count = rcnt + params.count;
+  b.state[0].tree_steps = 0;
+  b.state[0].cur_proc = pcnt;
+  return pcnt;
+}
+
+CTIR_alloc_reg :: (b: CTIR_Builder, t: CTIR_TypeTag) -> int #export_c #effects(all) {
+  if !CTIR_build_active(b) || !CTIR_type_valid(t) || b.state[0].reg_count >= b.reg_types.count {
+    CTIR_build_fail(b);
+    return -1;
+  }
+  pid := b.state[0].cur_proc;
+  local_r := b.procs[pid].reg_count;
+  if local_r >= CTIR_MAX_REGS {
+    CTIR_build_fail(b);
+    return -1;
+  }
+  b.reg_types[b.state[0].reg_count] = t;
+  b.state[0].reg_count += 1;
+  b.procs[pid].reg_count = local_r + 1;
+  return local_r;
+}
+
+CTIR_alloc_mem :: (b: CTIR_Builder, elem_type: CTIR_TypeTag, slot_len: int, read_only: bool) -> int #export_c #effects(all) {
+  if !CTIR_build_active(b) || !CTIR_type_is_scalar(elem_type) || slot_len < 0 || slot_len > CTIR_MAX_MEM_LEN || b.state[0].mem_count >= b.mem_slots.count {
+    CTIR_build_fail(b);
+    return -1;
+  }
+  pid := b.state[0].cur_proc;
+  local_m := b.procs[pid].mem_count;
+  if local_m >= CTIR_MAX_MEM_SLOTS {
+    CTIR_build_fail(b);
+    return -1;
+  }
+  b.mem_slots[b.state[0].mem_count] = CTIR_MemSlot.{ elem_type = elem_type, len = slot_len, read_only = read_only };
+  b.state[0].mem_count += 1;
+  b.procs[pid].mem_count = local_m + 1;
+  return local_m;
+}
+
+CTIR_cur_pc :: (b: CTIR_Builder) -> int #export_c #effects(all) {
+  if !CTIR_build_active(b) { return -1; }
+  return b.procs[b.state[0].cur_proc].inst_count;
+}
+
+CTIR_emit :: (b: CTIR_Builder, ins: CTIR_Inst) -> int #export_c #effects(all) {
+  if !CTIR_build_active(b) || b.state[0].inst_count >= b.insts.count {
+    CTIR_build_fail(b);
+    return -1;
+  }
+  pid := b.state[0].cur_proc;
+  local_pc := b.procs[pid].inst_count;
+  if local_pc >= CTIR_MAX_INSTS {
+    CTIR_build_fail(b);
+    return -1;
+  }
+  b.insts[b.state[0].inst_count] = ins;
+  b.state[0].inst_count += 1;
+  b.procs[pid].inst_count = local_pc + 1;
+  return local_pc;
+}
+
+CTIR_emit_call :: (b: CTIR_Builder, callee_id: int, ret_type: CTIR_TypeTag, dst: int, args: [] const int) -> int #export_c #effects(all) {
+  if !CTIR_build_active(b) || args.count > b.call_args.count - b.state[0].arg_count {
+    CTIR_build_fail(b);
+    return -1;
+  }
+  astart := b.state[0].arg_count;
+  for i: 0..<args.count {
+    b.call_args[astart + i] = args[i];
+  }
+  b.state[0].arg_count = astart + args.count;
+  return CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.CALL, type = ret_type, dst = dst, a = callee_id, b = astart, c = args.count });
+}
+
+CTIR_patch_br :: (b: CTIR_Builder, br_pc: int, target_pc: int) -> bool #export_c #effects(all) {
+  if !CTIR_build_active(b) {
+    CTIR_build_fail(b);
+    return false;
+  }
+  p := b.procs[b.state[0].cur_proc];
+  if br_pc < 0 || br_pc >= p.inst_count || target_pc < 0 || target_pc > p.inst_count {
+    CTIR_build_fail(b);
+    return false;
+  }
+  idx := p.inst_start + br_pc;
+  if b.insts[idx].op != CTIR_Op.BR {
+    CTIR_build_fail(b);
+    return false;
+  }
+  b.insts[idx].b = target_pc;
+  return true;
+}
+
+CTIR_patch_br_cond :: (b: CTIR_Builder, br_pc: int, true_pc: int, false_pc: int) -> bool #export_c #effects(all) {
+  if !CTIR_build_active(b) {
+    CTIR_build_fail(b);
+    return false;
+  }
+  p := b.procs[b.state[0].cur_proc];
+  if br_pc < 0 || br_pc >= p.inst_count || true_pc < 0 || true_pc > p.inst_count || false_pc < 0 || false_pc > p.inst_count {
+    CTIR_build_fail(b);
+    return false;
+  }
+  idx := p.inst_start + br_pc;
+  if b.insts[idx].op != CTIR_Op.BR_COND {
+    CTIR_build_fail(b);
+    return false;
+  }
+  b.insts[idx].b = true_pc;
+  b.insts[idx].c = false_pc;
+  return true;
+}
+
+CTIR_end_proc :: (b: CTIR_Builder) -> bool #export_c #effects(all) {
+  if !CTIR_build_active(b) {
+    CTIR_build_fail(b);
+    return false;
+  }
+  pid := b.state[0].cur_proc;
+  if b.procs[pid].inst_count <= 0 {
+    CTIR_build_fail(b);
+    return false;
+  }
+  b.state[0].cur_proc = -1;
+  return true;
+}
+
+CTIR_built_module :: (b: CTIR_Builder) -> CTIR_Module #export_c #effects(all) {
+  if b.state.count < 1 || !b.state[0].ok || b.state[0].cur_proc != -1 {
+    return CTIR_Module.{};
+  }
+  st := b.state[0];
+  return CTIR_Module.{
+    procs = b.procs[0..<st.proc_count],
+    insts = b.insts[0..<st.inst_count],
+    reg_types = b.reg_types[0..<st.reg_count],
+    mem_slots = b.mem_slots[0..<st.mem_count],
+    call_args = b.call_args[0..<st.arg_count]
+  };
+}
+
+CTIR_enter_node :: (b: CTIR_Builder, nodes: [] const CTIR_TreeNode, node_id: int) -> bool #effects(all) {
+  if !CTIR_build_active(b) { return false; }
+  if node_id < 0 || node_id >= nodes.count || b.state[0].tree_depth >= CTIR_MAX_TREE_DEPTH || b.state[0].tree_steps >= CTIR_MAX_TREE_STEPS {
+    CTIR_build_fail(b);
+    return false;
+  }
+  b.state[0].tree_depth += 1;
+  b.state[0].tree_steps += 1;
+  return true;
+}
+
+CTIR_leave_node :: (b: CTIR_Builder) #effects(all) {
+  b.state[0].tree_depth -= 1;
+}
+
+CTIR_lower_expr :: (
+  b: CTIR_Builder,
+  nodes: [] const CTIR_TreeNode,
+  arg_nodes: [] const int,
+  node_id: int
+) -> int #export_c #effects(all) {
+  if !CTIR_enter_node(b, nodes, node_id) { return -1; }
+  defer CTIR_leave_node(b);
+  n := nodes[node_id];
+  k := n.kind;
+
+  if k == CTIR_TreeKind.EXPR_INT {
+    dst := CTIR_alloc_reg(b, n.type);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = n.type, dst = dst, imm = n.imm & CTIR_width_mask(CTIR_type_bits(n.type)) });
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_BOOL {
+    dst := CTIR_alloc_reg(b, CTIR_TypeTag.BOOL);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = dst, imm = ifx n.imm != 0 then cast(u64) 1 else cast(u64) 0 });
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_FLOAT {
+    dst := CTIR_alloc_reg(b, n.type);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = n.type, dst = dst, imm = n.imm & CTIR_width_mask(CTIR_type_bits(n.type)) });
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_VAR {
+    p := b.procs[b.state[0].cur_proc];
+    if n.a < 0 || n.a >= p.reg_count || b.reg_types[p.reg_start + n.a] != n.type {
+      CTIR_build_fail(b);
+      return -1;
+    }
+    return n.a;
+  }
+  if k == CTIR_TreeKind.EXPR_UNARY {
+    ra := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    dst := CTIR_alloc_reg(b, n.type);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = n.aux_op, type = n.type, dst = dst, a = ra });
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_BINARY {
+    // Strict left-to-right evaluation preserves trap ordering!
+    ra := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    rb := CTIR_lower_expr(b, nodes, arg_nodes, n.b);
+    dst := CTIR_alloc_reg(b, n.type);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = n.aux_op, type = n.type, dst = dst, a = ra, b = rb, imm = n.imm });
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_AND {
+    ra := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    dst := CTIR_alloc_reg(b, CTIR_TypeTag.BOOL);
+    br_c := CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR_COND, a = ra });
+    rhs_pc := CTIR_cur_pc(b);
+    rb := CTIR_lower_expr(b, nodes, arg_nodes, n.b);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.BOOL, dst = dst, a = rb });
+    br_end := CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR });
+    false_pc := CTIR_cur_pc(b);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = dst, imm = 0 });
+    join_pc := CTIR_cur_pc(b);
+    _ = CTIR_patch_br_cond(b, br_c, rhs_pc, false_pc);
+    _ = CTIR_patch_br(b, br_end, join_pc);
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_OR {
+    ra := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    dst := CTIR_alloc_reg(b, CTIR_TypeTag.BOOL);
+    br_c := CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR_COND, a = ra });
+    true_pc := CTIR_cur_pc(b);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = dst, imm = 1 });
+    br_end := CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR });
+    rhs_pc := CTIR_cur_pc(b);
+    rb := CTIR_lower_expr(b, nodes, arg_nodes, n.b);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.BOOL, dst = dst, a = rb });
+    join_pc := CTIR_cur_pc(b);
+    _ = CTIR_patch_br_cond(b, br_c, true_pc, rhs_pc);
+    _ = CTIR_patch_br(b, br_end, join_pc);
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_IFX {
+    rc := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    dst := CTIR_alloc_reg(b, n.type);
+    br_c := CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR_COND, a = rc });
+    then_pc := CTIR_cur_pc(b);
+    rt := CTIR_lower_expr(b, nodes, arg_nodes, n.b);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.MOV, type = n.type, dst = dst, a = rt });
+    br_end := CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR });
+    else_pc := CTIR_cur_pc(b);
+    re := CTIR_lower_expr(b, nodes, arg_nodes, n.c);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.MOV, type = n.type, dst = dst, a = re });
+    join_pc := CTIR_cur_pc(b);
+    _ = CTIR_patch_br_cond(b, br_c, then_pc, else_pc);
+    _ = CTIR_patch_br(b, br_end, join_pc);
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_SELECT {
+    rc := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    rt := CTIR_lower_expr(b, nodes, arg_nodes, n.b);
+    rf := CTIR_lower_expr(b, nodes, arg_nodes, n.c);
+    dst := CTIR_alloc_reg(b, n.type);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.SELECT, type = n.type, dst = dst, a = rc, b = rt, c = rf });
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_SLICE_MAKE {
+    dst := CTIR_alloc_reg(b, CTIR_TypeTag.SLICE);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.SLICE_MAKE, type = CTIR_TypeTag.SLICE, dst = dst, a = n.a });
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_SLICE_SUB {
+    rs := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    rlo := CTIR_lower_expr(b, nodes, arg_nodes, n.b);
+    rhi := CTIR_lower_expr(b, nodes, arg_nodes, n.c);
+    dst := CTIR_alloc_reg(b, CTIR_TypeTag.SLICE);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = dst, a = rs, b = rlo, c = rhi });
+    return dst;
+  }
+  if k == CTIR_TreeKind.EXPR_CALL {
+    args_buf: [64] int;
+    if n.c < 0 || n.c > args_buf.count || n.b < 0 || n.b > arg_nodes.count - n.c {
+      CTIR_build_fail(b);
+      return -1;
+    }
+    for i: 0..<n.c {
+      args_buf[i] = CTIR_lower_expr(b, nodes, arg_nodes, arg_nodes[n.b + i]);
+    }
+    dst := ifx n.type == CTIR_TypeTag.VOID then -1 else CTIR_alloc_reg(b, n.type);
+    _ = CTIR_emit_call(b, n.a, n.type, dst, args_buf[0..<n.c]);
+    return dst;
+  }
+  CTIR_build_fail(b);
+  return -1;
+}
+
+CTIR_lower_stmt :: (
+  b: CTIR_Builder,
+  nodes: [] const CTIR_TreeNode,
+  arg_nodes: [] const int,
+  node_id: int,
+  tx_depth: int
+) -> bool #export_c #effects(all) {
+  if !CTIR_enter_node(b, nodes, node_id) { return false; }
+  defer CTIR_leave_node(b);
+  n := nodes[node_id];
+  k := n.kind;
+
+  if k == CTIR_TreeKind.STMT_SEQ {
+    if CTIR_lower_stmt(b, nodes, arg_nodes, n.a, tx_depth) {
+      return true;
+    }
+    return CTIR_lower_stmt(b, nodes, arg_nodes, n.b, tx_depth);
+  }
+  if k == CTIR_TreeKind.STMT_ASSIGN {
+    rv := CTIR_lower_expr(b, nodes, arg_nodes, n.b);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.MOV, type = n.type, dst = n.a, a = rv });
+    return false;
+  }
+  if k == CTIR_TreeKind.STMT_SLICE_STORE {
+    rs := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    ri := CTIR_lower_expr(b, nodes, arg_nodes, n.b);
+    rv := CTIR_lower_expr(b, nodes, arg_nodes, n.c);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, a = rs, b = ri, c = rv });
+    return false;
+  }
+  if k == CTIR_TreeKind.STMT_IF {
+    rc := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    br_c := CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR_COND, a = rc });
+    then_pc := CTIR_cur_pc(b);
+    then_term := CTIR_lower_stmt(b, nodes, arg_nodes, n.b, tx_depth);
+    if n.c == -1 {
+      join_pc := CTIR_cur_pc(b);
+      _ = CTIR_patch_br_cond(b, br_c, then_pc, join_pc);
+      return false;
+    }
+    br_join: int;
+    if !then_term {
+      br_join = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR });
+    }
+    else_pc := CTIR_cur_pc(b);
+    else_term := CTIR_lower_stmt(b, nodes, arg_nodes, n.c, tx_depth);
+    _ = CTIR_patch_br_cond(b, br_c, then_pc, else_pc);
+    if !then_term {
+      _ = CTIR_patch_br(b, br_join, CTIR_cur_pc(b));
+    }
+    return then_term && else_term;
+  }
+  if k == CTIR_TreeKind.STMT_WHILE {
+    head_pc := CTIR_cur_pc(b);
+    rc := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    br_c := CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR_COND, a = rc });
+    body_pc := CTIR_cur_pc(b);
+    body_term := CTIR_lower_stmt(b, nodes, arg_nodes, n.b, tx_depth);
+    if !body_term {
+      _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR, b = head_pc });
+    }
+    exit_pc := CTIR_cur_pc(b);
+    _ = CTIR_patch_br_cond(b, br_c, body_pc, exit_pc);
+    return false;
+  }
+  if k == CTIR_TreeKind.STMT_FOR_RANGE {
+    rlo := CTIR_lower_expr(b, nodes, arg_nodes, n.b);
+    rhi := CTIR_lower_expr(b, nodes, arg_nodes, n.c);
+    rcur := CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+    rone := CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+    rcmp := CTIR_alloc_reg(b, CTIR_TypeTag.BOOL);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S64, dst = rcur, a = rlo });
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S64, dst = rone, imm = 1 });
+    head_pc := CTIR_cur_pc(b);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, dst = rcmp, a = rcur, b = rhi });
+    br_c := CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR_COND, a = rcmp });
+    body_pc := CTIR_cur_pc(b);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S64, dst = n.a, a = rcur });
+    body_term := CTIR_lower_stmt(b, nodes, arg_nodes, n.d, tx_depth);
+    if !body_term {
+      _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.ADD_WRAP, type = CTIR_TypeTag.S64, dst = rcur, a = rcur, b = rone });
+      _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR, b = head_pc });
+    }
+    exit_pc := CTIR_cur_pc(b);
+    _ = CTIR_patch_br_cond(b, br_c, body_pc, exit_pc);
+    return false;
+  }
+  if k == CTIR_TreeKind.STMT_TX {
+    if tx_depth >= CTIR_MAX_TX_DEPTH {
+      CTIR_build_fail(b);
+      return false;
+    }
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.TX_BEGIN });
+    body_term := CTIR_lower_stmt(b, nodes, arg_nodes, n.a, tx_depth + 1);
+    if !body_term {
+      _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.TX_COMMIT });
+    }
+    return body_term;
+  }
+  if k == CTIR_TreeKind.STMT_ASSERT {
+    rc := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.ASSERT, a = rc });
+    return false;
+  }
+  if k == CTIR_TreeKind.STMT_TRAP {
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.TRAP, imm = n.imm });
+    return true;
+  }
+  if k == CTIR_TreeKind.STMT_EXPR {
+    _ = CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+    return false;
+  }
+  if k == CTIR_TreeKind.STMT_RETURN {
+    ret_type := b.procs[b.state[0].cur_proc].ret_type;
+    ret_reg := -1;
+    if ret_type == CTIR_TypeTag.VOID {
+      if n.a != -1 {
+        CTIR_build_fail(b);
+        return false;
+      }
+    } else {
+      expr_reg := CTIR_lower_expr(b, nodes, arg_nodes, n.a);
+      ret_reg = CTIR_alloc_reg(b, ret_type);
+      _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.MOV, type = ret_type, dst = ret_reg, a = expr_reg });
+    }
+    for _: 0..<tx_depth {
+      if n.imm != 0 {
+        _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.TX_ABORT, a = ret_reg });
+      } else {
+        _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.TX_COMMIT });
+      }
+    }
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.RET, a = ret_reg });
+    return true;
+  }
+  CTIR_build_fail(b);
+  return false;
+}
+
+CTIR_lower_proc :: (
+  b: CTIR_Builder,
+  ret_type: CTIR_TypeTag,
+  params: [] const CTIR_TypeTag,
+  locals: [] const CTIR_TypeTag,
+  mem_decls: [] const CTIR_MemSlot,
+  nodes: [] const CTIR_TreeNode,
+  arg_nodes: [] const int,
+  root_stmt: int
+) -> int #export_c #effects(all) {
+  pid := CTIR_begin_proc(b, ret_type, params);
+  if pid < 0 { return -1; }
+  for i: 0..<locals.count {
+    _ = CTIR_alloc_reg(b, locals[i]);
+  }
+  for i: 0..<mem_decls.count {
+    ms := mem_decls[i];
+    _ = CTIR_alloc_mem(b, ms.elem_type, ms.len, ms.read_only);
+  }
+  term := CTIR_lower_stmt(b, nodes, arg_nodes, root_stmt, 0);
+  if !term {
+    if ret_type != CTIR_TypeTag.VOID {
+      CTIR_build_fail(b);
+      return -1;
+    }
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.RET });
+  }
+  if !CTIR_end_proc(b) { return -1; }
+  return pid;
+}
+
+CTIR_vals_equal :: (a: CTIR_Val, b: CTIR_Val) -> bool #export_c #effects(all) {
+  if a.tag != b.tag { return false; }
+  if a.tag == CTIR_TypeTag.VOID { return true; }
+  if a.tag == CTIR_TypeTag.SLICE {
+    return a.mem_id == b.mem_id && a.offset == b.offset && a.len == b.len &&
+           a.elem_tag == b.elem_tag && a.read_only == b.read_only;
+  }
+  if CTIR_type_is_float(a.tag) {
+    is_f32 := a.tag == CTIR_TypeTag.F32;
+    ua := CTIR_ieee_unpack(a.bits, is_f32);
+    ub := CTIR_ieee_unpack(b.bits, is_f32);
+    if ua.special == 2 && ub.special == 2 { return true; }
+  }
+  return a.bits == b.bits;
+}
+
+CTIR_equiv_outcomes :: (
+  expected: CTIR_Outcome,
+  actual: CTIR_Outcome,
+  expected_mem: [] const u64,
+  actual_mem: [] const u64
+) -> bool #export_c #effects(all) {
+  if expected_mem.count != actual_mem.count || expected.status != actual.status {
+    return false;
+  }
+  for i: 0..<expected_mem.count {
+    if expected_mem[i] != actual_mem[i] { return false; }
+  }
+  if expected.status == CTIR_Status.OK {
+    return CTIR_vals_equal(expected.ret_val, actual.ret_val);
+  }
+  if expected.status == CTIR_Status.TRAPPED {
+    return expected.trap == actual.trap;
+  }
+  return false;
+}
+
+// ---- Differential #forall and boundary #test checks for lower.coax ----
+
+#forall "short-circuit &&, ||, ifx vs eager SELECT and left-to-right operand evaluation preserve exact trap ordering" c: bool, x: -1..<2, idx: -1..<3 {
+  procs_buf: [6] CTIR_Proc;
+  insts_buf: [256] CTIR_Inst;
+  regs_buf: [128] CTIR_TypeTag;
+  mems_buf: [4] CTIR_MemSlot;
+  args_buf: [16] int;
+  st_buf: [1] CTIR_BuildState;
+  b := CTIR_Builder.{
+    procs = procs_buf[..], insts = insts_buf[..], reg_types = regs_buf[..],
+    mem_slots = mems_buf[..], call_args = args_buf[..], state = st_buf[..]
+  };
+  #assert CTIR_builder_init(b);
+
+  // Common params for all 5 lowered procedures: (c: bool, x: s64, s: slice, idx: s64)
+  params := [4] CTIR_TypeTag.[CTIR_TypeTag.BOOL, CTIR_TypeTag.S64, CTIR_TypeTag.SLICE, CTIR_TypeTag.S64];
+  empty_t: [1] CTIR_TypeTag;
+  empty_m: [1] CTIR_MemSlot;
+  empty_a: [1] int;
+
+  // AST nodes shared across the 5 procedures:
+  // 0: EXPR_VAR c (r0: bool)
+  // 1: EXPR_VAR x (r1: s64)
+  // 2: EXPR_VAR s (r2: slice)
+  // 3: EXPR_VAR idx (r3: s64)
+  // 4: EXPR_INT 100 (s64)
+  // 5: EXPR_INT 100 / x (DIV s64)
+  // 6: s[idx] (SLICE_LOAD s64)
+  // 7: (100 / x) == 100 (CMP_EQ bool)
+  // 8: c && ((100 / x) == 100) (EXPR_AND)
+  // 9: c || ((100 / x) == 100) (EXPR_OR)
+  // 10: ifx c then (100 / x) else s[idx] (EXPR_IFX)
+  // 11: select(c, 100 / x, s[idx]) (EXPR_SELECT)
+  // 12: (100 / x) + s[idx] (ADD_CHK: left-to-right!)
+  // 13: s[idx] + (100 / x) (ADD_CHK: left-to-right!)
+  // 14..19: STMT_RETURN for each
+  nodes := [20] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.BOOL, a = 0 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S64, a = 1 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.SLICE, a = 2 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S64, a = 3 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S64, imm = 100 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.DIV, a = 4, b = 1 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.SLICE_LOAD, a = 2, b = 3 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.BOOL, aux_op = CTIR_Op.CMP_EQ, a = 5, b = 4 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_AND, type = CTIR_TypeTag.BOOL, a = 0, b = 7 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_OR, type = CTIR_TypeTag.BOOL, a = 0, b = 7 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_IFX, type = CTIR_TypeTag.S64, a = 0, b = 5, c = 6 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_SELECT, type = CTIR_TypeTag.S64, a = 0, b = 5, c = 6 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.ADD_CHK, a = 5, b = 6 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.ADD_CHK, a = 6, b = 5 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 8 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 9 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 10 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 11 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 12 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 13 }
+  ];
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.BOOL, params[..], empty_t[0..<0], empty_m[0..<0], nodes[..], empty_a[0..<0], 14) == 0;
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.BOOL, params[..], empty_t[0..<0], empty_m[0..<0], nodes[..], empty_a[0..<0], 15) == 1;
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.S64, params[..], empty_t[0..<0], empty_m[0..<0], nodes[..], empty_a[0..<0], 16) == 2;
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.S64, params[..], empty_t[0..<0], empty_m[0..<0], nodes[..], empty_a[0..<0], 17) == 3;
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.S64, params[..], empty_t[0..<0], empty_m[0..<0], nodes[..], empty_a[0..<0], 18) == 4;
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.S64, params[..], empty_t[0..<0], empty_m[0..<0], nodes[..], empty_a[0..<0], 19) == 5;
+
+  m := CTIR_built_module(b);
+  #assert CTIR_validate_module(m).ok;
+
+  es := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S64, len = 2, read_only = false }];
+  ew := [2] u64.[7, 9];
+  ref_ew := [2] u64.[7, 9];
+  vargs := [4] CTIR_Val.[
+    CTIR_val_bool(c),
+    CTIR_val_int(CTIR_TypeTag.S64, cast,trunc(u64) x),
+    CTIR_val_slice(0, 0, 2, CTIR_TypeTag.S64, false),
+    CTIR_val_int(CTIR_TypeTag.S64, cast,trunc(u64) idx)
+  ];
+
+  // 0: c && ((100 / x) == 100)
+  out_and := CTIR_eval_proc(m, 0, vargs[..], es[..], ew[..], 100);
+  exp_and := ifx !c then CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_bool(false) }
+    else ifx x == 0 then CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.DIV_BY_ZERO }
+    else CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_bool((100 / x) == 100) };
+  #assert CTIR_equiv_outcomes(exp_and, out_and, ref_ew[..], ew[..]);
+
+  // 1: c || ((100 / x) == 100)
+  out_or := CTIR_eval_proc(m, 1, vargs[..], es[..], ew[..], 100);
+  exp_or := ifx c then CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_bool(true) }
+    else ifx x == 0 then CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.DIV_BY_ZERO }
+    else CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_bool((100 / x) == 100) };
+  #assert CTIR_equiv_outcomes(exp_or, out_or, ref_ew[..], ew[..]);
+
+  // 2: ifx c then (100 / x) else s[idx] (short-circuit!)
+  out_ifx := CTIR_eval_proc(m, 2, vargs[..], es[..], ew[..], 100);
+  exp_ifx := ifx c then (
+      ifx x == 0 then CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.DIV_BY_ZERO }
+      else CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_int(CTIR_TypeTag.S64, cast,trunc(u64) (100 / x)) }
+    ) else (
+      ifx (idx < 0 || idx >= 2) then CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.INDEX_OUT_OF_BOUNDS }
+      else CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_int(CTIR_TypeTag.S64, ref_ew[idx]) }
+    );
+  #assert CTIR_equiv_outcomes(exp_ifx, out_ifx, ref_ew[..], ew[..]);
+
+  // 3: eager SELECT(c, 100 / x, s[idx]) traps if EITHER operand traps, in left-to-right order!
+  out_sel := CTIR_eval_proc(m, 3, vargs[..], es[..], ew[..], 100);
+  exp_sel := ifx x == 0 then CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.DIV_BY_ZERO }
+    else ifx (idx < 0 || idx >= 2) then CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.INDEX_OUT_OF_BOUNDS }
+    else CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_int(CTIR_TypeTag.S64, ifx c then cast,trunc(u64) (100 / x) else ref_ew[idx]) };
+  #assert CTIR_equiv_outcomes(exp_sel, out_sel, ref_ew[..], ew[..]);
+
+  // 4 & 5: (100 / x) + s[idx] vs s[idx] + (100 / x) prove exact left-to-right operand trap ordering!
+  out_lr := CTIR_eval_proc(m, 4, vargs[..], es[..], ew[..], 100);
+  exp_lr := ifx x == 0 then CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.DIV_BY_ZERO }
+    else ifx (idx < 0 || idx >= 2) then CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.INDEX_OUT_OF_BOUNDS }
+    else CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_int(CTIR_TypeTag.S64, cast,trunc(u64) ((100 / x) + cast(int) ref_ew[idx])) };
+  #assert CTIR_equiv_outcomes(exp_lr, out_lr, ref_ew[..], ew[..]);
+
+  out_rl := CTIR_eval_proc(m, 5, vargs[..], es[..], ew[..], 100);
+  exp_rl := ifx (idx < 0 || idx >= 2) then CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.INDEX_OUT_OF_BOUNDS }
+    else ifx x == 0 then CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.DIV_BY_ZERO }
+    else CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_int(CTIR_TypeTag.S64, cast,trunc(u64) (cast(int) ref_ew[idx] + (100 / x))) };
+  #assert CTIR_equiv_outcomes(exp_rl, out_rl, ref_ew[..], ew[..]);
+}
+
+#forall "structured if/else, while, for_range, local slices, and helper calls match native Coax execution" n: -1..<5, base: -2..<3 {
+  procs_buf: [4] CTIR_Proc;
+  insts_buf: [256] CTIR_Inst;
+  regs_buf: [128] CTIR_TypeTag;
+  mems_buf: [4] CTIR_MemSlot;
+  args_buf: [16] int;
+  st_buf: [1] CTIR_BuildState;
+  b := CTIR_Builder.{
+    procs = procs_buf[..], insts = insts_buf[..], reg_types = regs_buf[..],
+    mem_slots = mems_buf[..], call_args = args_buf[..], state = st_buf[..]
+  };
+  #assert CTIR_builder_init(b);
+
+  // Proc 0: scale2(v: s64) -> s64 { return v + v; }
+  p0_params := [1] CTIR_TypeTag.[CTIR_TypeTag.S64];
+  empty_t: [1] CTIR_TypeTag;
+  empty_m: [1] CTIR_MemSlot;
+  empty_a: [1] int;
+  p0_nodes := [3] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S64, a = 0 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.ADD_CHK, a = 0, b = 0 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 1 }
+  ];
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.S64, p0_params[..], empty_t[0..<0], empty_m[0..<0], p0_nodes[..], empty_a[0..<0], 2) == 0;
+
+  // Proc 1: void_touch(s: slice) { if len(s) > 0 { s[0] = s[0] + 1; } } (tests void proc implicit RET + STMT_IF without else + STMT_EXPR void call!)
+  p1_params := [1] CTIR_TypeTag.[CTIR_TypeTag.SLICE];
+  p1_nodes := [9] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.SLICE, a = 0 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_UNARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.SLICE_LEN, a = 0 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S64, imm = 0 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.BOOL, aux_op = CTIR_Op.CMP_LT, a = 2, b = 1 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.SLICE_LOAD, a = 0, b = 2 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S64, imm = 1 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.ADD_CHK, a = 4, b = 5 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SLICE_STORE, a = 0, b = 2, c = 6 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_IF, a = 3, b = 7, c = -1 }
+  ];
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.VOID, p1_params[..], empty_t[0..<0], empty_m[0..<0], p1_nodes[..], empty_a[0..<0], 8) == 1;
+
+  // Proc 2: work(n: s64, base: s64, out_s: slice) -> s64
+  //   locals: r3 = acc (s64), r4 = i (s64), r5 = w (s64), r6 = loc_s (slice)
+  //   mem_decls: [1] s64 of len 4
+  //   loc_s = SLICE_MAKE(0); acc = base;
+  //   if n < 0 { return -acc; } else { acc = acc + 1; }
+  //   for i: 0..<n { loc_s[i] = scale2(i); acc = acc + loc_s[i]; }
+  //   w = n; while 0 < w { void_touch(out_s[0..<1]); w = w - 1; }
+  //   return acc;
+  p2_params := [3] CTIR_TypeTag.[CTIR_TypeTag.S64, CTIR_TypeTag.S64, CTIR_TypeTag.SLICE];
+  p2_locals := [4] CTIR_TypeTag.[CTIR_TypeTag.S64, CTIR_TypeTag.S64, CTIR_TypeTag.S64, CTIR_TypeTag.SLICE];
+  p2_mems := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S64, len = 4, read_only = false }];
+  p2_arg_nodes := [2] int.[4, 21]; // [0]: i (node 4) for scale2; [1]: out_s[0..<1] (node 21) for void_touch
+  p2_nodes := [34] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S64, a = 0 },     // 0: n
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S64, a = 1 },     // 1: base
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.SLICE, a = 2 },   // 2: out_s
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S64, a = 3 },     // 3: acc
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S64, a = 4 },     // 4: i
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S64, a = 5 },     // 5: w
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.SLICE, a = 6 },   // 6: loc_s
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S64, imm = 0 },   // 7: 0
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S64, imm = 1 },   // 8: 1
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_SLICE_MAKE, type = CTIR_TypeTag.SLICE, a = 0 }, // 9
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_ASSIGN, type = CTIR_TypeTag.SLICE, a = 6, b = 9 }, // 10: loc_s = SLICE_MAKE(0)
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_ASSIGN, type = CTIR_TypeTag.S64, a = 3, b = 1 },   // 11: acc = base
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.BOOL, aux_op = CTIR_Op.CMP_LT, a = 0, b = 7 }, // 12: n < 0
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_UNARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.NEG_CHK, a = 3 }, // 13: -acc
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 13 }, // 14: return -acc
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.ADD_CHK, a = 3, b = 8 }, // 15: acc + 1
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_ASSIGN, type = CTIR_TypeTag.S64, a = 3, b = 15 }, // 16: acc = acc + 1
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_IF, a = 12, b = 14, c = 16 }, // 17: if n < 0 { return -acc; } else { acc += 1; }
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_CALL, type = CTIR_TypeTag.S64, a = 0, b = 0, c = 1 }, // 18: scale2(i)
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SLICE_STORE, a = 6, b = 4, c = 18 }, // 19: loc_s[i] = scale2(i)
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.SLICE_LOAD, a = 6, b = 4 }, // 20: loc_s[i]
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_SLICE_SUB, type = CTIR_TypeTag.SLICE, a = 2, b = 7, c = 8 }, // 21: out_s[0..<1]
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.ADD_CHK, a = 3, b = 20 }, // 22: acc + loc_s[i]
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_ASSIGN, type = CTIR_TypeTag.S64, a = 3, b = 22 }, // 23: acc = acc + loc_s[i]
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 19, b = 23 }, // 24: for body
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_FOR_RANGE, a = 4, b = 7, c = 0, d = 24 }, // 25: for i: 0..<n
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_ASSIGN, type = CTIR_TypeTag.S64, a = 5, b = 0 }, // 26: w = n
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.BOOL, aux_op = CTIR_Op.CMP_LT, a = 7, b = 5 }, // 27: 0 < w
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_CALL, type = CTIR_TypeTag.VOID, a = 1, b = 1, c = 1 }, // 28: void_touch(out_s[0..<1])
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_EXPR, a = 28 }, // 29
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.S64, aux_op = CTIR_Op.SUB_CHK, a = 5, b = 8 }, // 30: w - 1
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_ASSIGN, type = CTIR_TypeTag.S64, a = 5, b = 30 }, // 31: w = w - 1
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 29, b = 31 }, // 32: while body
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_WHILE, a = 27, b = 32 } // 33: while 0 < w
+  ];
+  // Chain root statements: 10 -> 11 -> 17 -> 25 -> 26 -> 33 -> return acc
+  full_nodes: [41] CTIR_TreeNode;
+  for idx_n: 0..<34 { full_nodes[idx_n] = p2_nodes[idx_n]; }
+  full_nodes[34] = CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 3 };
+  full_nodes[35] = CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 10, b = 11 };
+  full_nodes[36] = CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 35, b = 17 };
+  full_nodes[37] = CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 36, b = 25 };
+  full_nodes[38] = CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 37, b = 26 };
+  full_nodes[39] = CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 38, b = 33 };
+  full_nodes[40] = CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 39, b = 34 };
+
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.S64, p2_params[..], p2_locals[..], p2_mems[..], full_nodes[..], p2_arg_nodes[..], 40) == 2;
+  m := CTIR_built_module(b);
+  #assert CTIR_validate_module(m).ok;
+
+  es := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S64, len = 2, read_only = false }];
+  ew := [2] u64.[10, 20];
+  ref_ew := [2] u64.[10, 20];
+
+  // Reference Coax calculation:
+  expected: CTIR_Outcome;
+  if n < 0 {
+    expected = CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_int(CTIR_TypeTag.S64, cast,trunc(u64) (-base)) };
+  } else {
+    acc := base + 1;
+    for i: 0..<n { acc += i + i; }
+    ref_ew[0] = cast,trunc(u64) (10 + n);
+    expected = CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_int(CTIR_TypeTag.S64, cast,trunc(u64) acc) };
+  }
+
+  vargs := [3] CTIR_Val.[
+    CTIR_val_int(CTIR_TypeTag.S64, cast,trunc(u64) n),
+    CTIR_val_int(CTIR_TypeTag.S64, cast,trunc(u64) base),
+    CTIR_val_slice(0, 0, 2, CTIR_TypeTag.S64, false)
+  ];
+  actual := CTIR_eval_proc(m, 2, vargs[..], es[..], ew[..], 500);
+  #assert CTIR_equiv_outcomes(expected, actual, ref_ew[..], ew[..]);
+}
+
+#test "nested #transaction lowering: fallthrough commit, early commit return, early abort return, and both-branch-terminated if" {
+  procs_buf: [2] CTIR_Proc;
+  insts_buf: [128] CTIR_Inst;
+  regs_buf: [64] CTIR_TypeTag;
+  mems_buf: [2] CTIR_MemSlot;
+  args_buf: [4] int;
+  st_buf: [1] CTIR_BuildState;
+  b := CTIR_Builder.{
+    procs = procs_buf[..], insts = insts_buf[..], reg_types = regs_buf[..],
+    mem_slots = mems_buf[..], call_args = args_buf[..], state = st_buf[..]
+  };
+  #assert CTIR_builder_init(b);
+
+  // Proc 0: tx_demo(s: slice, mode: s64, f: f64) -> f64
+  //   mode == 0: fallthrough outer & inner #transaction, updates s[0] = 42, returns f + 1.5
+  //   mode == 1: inside nested #transaction, updates s[0] = 99, then STMT_RETURN(imm=0, commit!) returns f
+  //   mode == 2: inside nested #transaction, updates s[0] = 99, then STMT_RETURN(imm=1, abort!) rolls back s[0] and returns f
+  params := [3] CTIR_TypeTag.[CTIR_TypeTag.SLICE, CTIR_TypeTag.S64, CTIR_TypeTag.F64];
+  empty_t: [1] CTIR_TypeTag;
+  empty_m: [1] CTIR_MemSlot;
+  empty_a: [1] int;
+  nodes := [26] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.SLICE, a = 0 }, // 0: s
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S64, a = 1 },   // 1: mode
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.F64, a = 2 },   // 2: f
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S64, imm = 0 }, // 3: 0
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S64, imm = 1 }, // 4: 1
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S64, imm = 42 },// 5: 42
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S64, imm = 99 },// 6: 99
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_FLOAT, type = CTIR_TypeTag.F64, imm = f64_bits(1.5) }, // 7: 1.5
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.F64, aux_op = CTIR_Op.FADD, a = 2, b = 7 }, // 8: f + 1.5
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.BOOL, aux_op = CTIR_Op.CMP_EQ, a = 1, b = 3 }, // 9: mode == 0
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BINARY, type = CTIR_TypeTag.BOOL, aux_op = CTIR_Op.CMP_EQ, a = 1, b = 4 }, // 10: mode == 1
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SLICE_STORE, a = 0, b = 3, c = 5 }, // 11: s[0] = 42
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SLICE_STORE, a = 0, b = 3, c = 6 }, // 12: s[0] = 99
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 2, imm = 0 }, // 13: commit return f
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 2, imm = 1 }, // 14: abort return f (even when f is param r2!)
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_IF, a = 10, b = 13, c = 14 }, // 15: both branches terminate!
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 12, b = 15 }, // 16: s[0] = 99; if mode==1 commit else abort
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_IF, a = 9, b = 11, c = 16 }, // 17: if mode==0 { s[0]=42; } else { ... return; }
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_TX, a = 17 }, // 18: inner #transaction
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_TX, a = 18 }, // 19: outer #transaction
+    // Also test STMT_SEQ skipping dead second stmt after return, plus STMT_ASSERT & STMT_TRAP in if branch:
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BOOL, type = CTIR_TypeTag.BOOL, imm = 1 }, // 20: true
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_ASSERT, a = 20 }, // 21: assert true
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 8 }, // 22: return f + 1.5
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_TRAP, imm = 13 }, // 23: unreachable after return in STMT_SEQ!
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 22, b = 23 }, // 24
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 19, b = 21 } // 25
+  ];
+  top_nodes: [27] CTIR_TreeNode;
+  for i: 0..<26 { top_nodes[i] = nodes[i]; }
+  top_nodes[26] = CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 25, b = 24 };
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.F64, params[..], empty_t[0..<0], empty_m[0..<0], top_nodes[..], empty_a[0..<0], 26) == 0;
+
+  // Proc 1: explicit void return & STMT_TRAP branch
+  p1_params := [1] CTIR_TypeTag.[CTIR_TypeTag.BOOL];
+  p1_nodes := [4] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.BOOL, a = 0 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = -1 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_TRAP, imm = 13 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_IF, a = 0, b = 1, c = 2 }
+  ];
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.VOID, p1_params[..], empty_t[0..<0], empty_m[0..<0], p1_nodes[..], empty_a[0..<0], 3) == 1;
+
+  m := CTIR_built_module(b);
+  #assert CTIR_validate_module(m).ok;
+
+  es := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S64, len = 1, read_only = false }];
+  ew := [1] u64.[7];
+  vargs := [3] CTIR_Val.[CTIR_val_slice(0, 0, 1, CTIR_TypeTag.S64, false), CTIR_val_int(CTIR_TypeTag.S64, 0), CTIR_val_float(CTIR_TypeTag.F64, f64_bits(2.5))];
+
+  // mode = 0 -> fallthrough commits s[0] = 42, returns 4.0
+  r0 := CTIR_eval_proc(m, 0, vargs[..], es[..], ew[..], 200);
+  #assert r0.status == CTIR_Status.OK && r0.ret_val.bits == f64_bits(4.0) && ew[0] == 42;
+
+  // mode = 2 -> nested abort rolls back s[0] to 42 (undoing 99!), returns 2.5
+  vargs[1] = CTIR_val_int(CTIR_TypeTag.S64, 2);
+  r2 := CTIR_eval_proc(m, 0, vargs[..], es[..], ew[..], 200);
+  #assert r2.status == CTIR_Status.OK && r2.ret_val.bits == f64_bits(2.5) && ew[0] == 42;
+
+  // mode = 1 -> nested commit keeps s[0] = 99, returns 2.5
+  vargs[1] = CTIR_val_int(CTIR_TypeTag.S64, 1);
+  r1 := CTIR_eval_proc(m, 0, vargs[..], es[..], ew[..], 200);
+  #assert r1.status == CTIR_Status.OK && r1.ret_val.bits == f64_bits(2.5) && ew[0] == 99;
+
+  // Proc 1: true -> OK void, false -> TRAPPED UNREACHABLE
+  b_in := [1] CTIR_Val.[CTIR_val_bool(true)];
+  #assert CTIR_eval_proc(m, 1, b_in[..], empty_m[0..<0], ew[0..<0], 20).status == CTIR_Status.OK;
+  b_in[0] = CTIR_val_bool(false);
+  #assert CTIR_eval_proc(m, 1, b_in[..], empty_m[0..<0], ew[0..<0], 20).trap == CTIR_TrapKind.UNREACHABLE;
+}
+
+#test "builder primitives, tree lowering refusals, and CTIR_vals_equal / CTIR_equiv_outcomes boundaries" {
+  // 1. CTIR_vals_equal & CTIR_equiv_outcomes exhaustive checks
+  v_void := CTIR_Val.{ tag = CTIR_TypeTag.VOID };
+  #assert CTIR_vals_equal(v_void, v_void);
+  #assert !CTIR_vals_equal(v_void, CTIR_val_bool(false));
+  s1 := CTIR_val_slice(0, 1, 2, CTIR_TypeTag.U8, false);
+  #assert CTIR_vals_equal(s1, s1);
+  #assert !CTIR_vals_equal(s1, CTIR_val_slice(1, 1, 2, CTIR_TypeTag.U8, false));
+  #assert !CTIR_vals_equal(s1, CTIR_val_slice(0, 0, 2, CTIR_TypeTag.U8, false));
+  #assert !CTIR_vals_equal(s1, CTIR_val_slice(0, 1, 3, CTIR_TypeTag.U8, false));
+  #assert !CTIR_vals_equal(s1, CTIR_val_slice(0, 1, 2, CTIR_TypeTag.S8, false));
+  #assert !CTIR_vals_equal(s1, CTIR_val_slice(0, 1, 2, CTIR_TypeTag.U8, true));
+  // Float NaN equivalence vs -0.0 / +0.0 bit distinction!
+  nan32_a := CTIR_val_float(CTIR_TypeTag.F32, 0x7fc00001);
+  nan32_b := CTIR_val_float(CTIR_TypeTag.F32, 0xffc00002);
+  #assert CTIR_vals_equal(nan32_a, nan32_b);
+  #assert !CTIR_vals_equal(nan32_a, CTIR_val_float(CTIR_TypeTag.F32, 0x7f800000));
+  #assert !CTIR_vals_equal(CTIR_val_float(CTIR_TypeTag.F64, 0), CTIR_val_float(CTIR_TypeTag.F64, 0x8000000000000000));
+  #assert CTIR_vals_equal(CTIR_val_float(CTIR_TypeTag.F64, 0x7ff8000000000001), CTIR_val_float(CTIR_TypeTag.F64, 0xfff8000000000002));
+
+  m_a := [2] u64.[1, 2];
+  m_b := [2] u64.[1, 3];
+  m_c := [2] u64.[9, 2];
+  o_ok := CTIR_Outcome.{ status = CTIR_Status.OK, ret_val = CTIR_val_int(CTIR_TypeTag.S32, 5) };
+  o_tr1 := CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.DIV_BY_ZERO };
+  o_tr2 := CTIR_Outcome.{ status = CTIR_Status.TRAPPED, trap = CTIR_TrapKind.REM_BY_ZERO };
+  o_bud := CTIR_Outcome.{ status = CTIR_Status.STEP_BUDGET };
+  #assert CTIR_equiv_outcomes(o_ok, o_ok, m_a[..], m_a[..]);
+  #assert !CTIR_equiv_outcomes(o_ok, o_ok, m_a[..], m_b[..]);
+  #assert !CTIR_equiv_outcomes(o_ok, o_ok, m_a[..], m_c[..]);
+  #assert !CTIR_equiv_outcomes(o_ok, o_ok, m_a[0..<1], m_a[..]);
+  #assert !CTIR_equiv_outcomes(o_ok, o_tr1, m_a[..], m_a[..]);
+  #assert CTIR_equiv_outcomes(o_tr1, o_tr1, m_a[..], m_a[..]);
+  #assert !CTIR_equiv_outcomes(o_tr1, o_tr2, m_a[..], m_a[..]);
+  #assert !CTIR_equiv_outcomes(o_bud, o_bud, m_a[..], m_a[..]);
+
+  // 2. Builder error / capacity boundaries (verifying !st_buf[0].ok on every failure!)
+  procs_buf: [2] CTIR_Proc;
+  insts_buf: [2049] CTIR_Inst;
+  regs_buf: [1025] CTIR_TypeTag;
+  mems_buf: [65] CTIR_MemSlot;
+  args_buf: [65] int;
+  st_buf: [1] CTIR_BuildState;
+  b_no_st := CTIR_Builder.{ procs = procs_buf[..], insts = insts_buf[..], reg_types = regs_buf[..], mem_slots = mems_buf[..], call_args = args_buf[..], state = st_buf[0..<0] };
+  empty_t: [1] CTIR_TypeTag;
+  empty_m: [1] CTIR_MemSlot;
+  #assert !CTIR_builder_init(b_no_st);
+  #assert CTIR_begin_proc(b_no_st, CTIR_TypeTag.VOID, empty_t[0..<0]) == -1;
+  #assert CTIR_built_module(b_no_st).procs.count == 0;
+
+  b := CTIR_Builder.{ procs = procs_buf[..], insts = insts_buf[..], reg_types = regs_buf[..], mem_slots = mems_buf[..], call_args = args_buf[..], state = st_buf[..] };
+  // Operations before begin_proc fail cleanly and flip st_buf[0].ok to false
+  #assert CTIR_builder_init(b);
+  #assert CTIR_cur_pc(b) == -1;
+  #assert CTIR_alloc_reg(b, CTIR_TypeTag.S32) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_alloc_mem(b, CTIR_TypeTag.S32, 1, false) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.RET }) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_emit_call(b, 0, CTIR_TypeTag.VOID, -1, args_buf[0..<0]) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && !CTIR_patch_br(b, 0, 0) && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && !CTIR_patch_br_cond(b, 0, 0, 0) && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && !CTIR_end_proc(b) && !st_buf[0].ok;
+
+  // begin_proc refusals: INVALID ret_type, double begin_proc, invalid param type, proc_count cap, reg_types cap
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.INVALID, empty_t[0..<0]) == -1 && !st_buf[0].ok;
+  bad_p := [1] CTIR_TypeTag.[CTIR_TypeTag.VOID];
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, bad_p[..]) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  // built_module while cur_proc != -1 returns empty; end_proc with 0 insts fails; double begin_proc fails!
+  #assert CTIR_built_module(b).procs.count == 0;
+  #assert !CTIR_end_proc(b) && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == -1 && !st_buf[0].ok;
+
+  // Capacity limits inside active proc: CTIR_MAX_REGS (512), CTIR_MAX_MEM_SLOTS (64), CTIR_MAX_INSTS (2048)
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_alloc_reg(b, CTIR_TypeTag.VOID) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  for _: 0..<512 { #assert CTIR_alloc_reg(b, CTIR_TypeTag.S32) >= 0; }
+  #assert CTIR_alloc_reg(b, CTIR_TypeTag.S32) == -1 && !st_buf[0].ok;
+
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_alloc_mem(b, CTIR_TypeTag.SLICE, 1, false) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_alloc_mem(b, CTIR_TypeTag.U8, -1, false) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_alloc_mem(b, CTIR_TypeTag.U8, 65537, false) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_alloc_mem(b, CTIR_TypeTag.U8, 0, true) == 0 && CTIR_alloc_mem(b, CTIR_TypeTag.U8, 65536, false) == 1;
+  for _: 2..<64 { #assert CTIR_alloc_mem(b, CTIR_TypeTag.U8, 1, false) >= 2; }
+  #assert CTIR_alloc_mem(b, CTIR_TypeTag.U8, 1, false) == -1 && !st_buf[0].ok;
+
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  for _: 0..<2048 { #assert CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.RET }) >= 0; }
+  #assert CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.RET }) == -1 && !st_buf[0].ok;
+
+  // Tight slice caps on Builder (including non-zero rcnt and non-zero arg_count!)
+  b_small := CTIR_Builder.{ procs = procs_buf[0..<1], insts = insts_buf[0..<1], reg_types = regs_buf[0..<1], mem_slots = mems_buf[0..<1], call_args = args_buf[0..<1], state = st_buf[..] };
+  p2 := [2] CTIR_TypeTag.[CTIR_TypeTag.S32, CTIR_TypeTag.S32];
+  #assert CTIR_builder_init(b_small) && CTIR_begin_proc(b_small, CTIR_TypeTag.VOID, p2[..]) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b_small) && CTIR_begin_proc(b_small, CTIR_TypeTag.VOID, p2[0..<1]) == 0;
+  #assert CTIR_alloc_reg(b_small, CTIR_TypeTag.S32) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b_small) && CTIR_begin_proc(b_small, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_alloc_mem(b_small, CTIR_TypeTag.U8, 1, false) == 0 && CTIR_alloc_mem(b_small, CTIR_TypeTag.U8, 1, false) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b_small) && CTIR_begin_proc(b_small, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_emit(b_small, CTIR_Inst.{ op = CTIR_Op.RET }) == 0 && CTIR_emit(b_small, CTIR_Inst.{ op = CTIR_Op.RET }) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b_small) && CTIR_begin_proc(b_small, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_emit(b_small, CTIR_Inst.{ op = CTIR_Op.RET }) == 0 && CTIR_end_proc(b_small);
+  #assert CTIR_begin_proc(b_small, CTIR_TypeTag.VOID, empty_t[0..<0]) == -1 && !st_buf[0].ok;
+
+  // Non-zero rcnt param cap & non-zero arg_count call_args cap + distinct call_args indexing!
+  b_two := CTIR_Builder.{ procs = procs_buf[0..<2], insts = insts_buf[0..<4], reg_types = regs_buf[0..<2], mem_slots = mems_buf[0..<1], call_args = args_buf[0..<3], state = st_buf[..] };
+  #assert CTIR_builder_init(b_two) && CTIR_begin_proc(b_two, CTIR_TypeTag.VOID, p2[0..<1]) == 0;
+  _ = CTIR_emit(b_two, CTIR_Inst.{ op = CTIR_Op.RET });
+  #assert CTIR_end_proc(b_two);
+  // Now rcnt == 1 and reg_types.count == 2: requesting 2 params fails (2 > 2 - 1)!
+  #assert CTIR_begin_proc(b_two, CTIR_TypeTag.VOID, p2[..]) == -1 && !st_buf[0].ok;
+
+  #assert CTIR_builder_init(b_two) && CTIR_begin_proc(b_two, CTIR_TypeTag.VOID, p2[..]) == 0;
+  one_arg := [1] int.[0];
+  distinct_args := [2] int.[0, 1];
+  #assert CTIR_emit_call(b_two, 0, CTIR_TypeTag.VOID, -1, one_arg[..]) == 0;
+  // Now arg_count == 1, call_args.count == 3: 2 args fits EXACTLY (2 <= 3 - 1) and writes call_args[1]=0, call_args[2]=1!
+  #assert CTIR_emit_call(b_two, 0, CTIR_TypeTag.VOID, -1, distinct_args[..]) == 1;
+  #assert args_buf[1] == 0 && args_buf[2] == 1;
+  // Next 1-arg call overflows (1 > 3 - 3)! Also test 2 args when arg_count == 2 (2 > 3 - 2)!
+  #assert CTIR_emit_call(b_two, 0, CTIR_TypeTag.VOID, -1, one_arg[..]) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b_two) && CTIR_begin_proc(b_two, CTIR_TypeTag.VOID, p2[..]) == 0;
+  #assert CTIR_emit_call(b_two, 0, CTIR_TypeTag.VOID, -1, distinct_args[..]) == 0;
+  #assert CTIR_emit_call(b_two, 0, CTIR_TypeTag.VOID, -1, distinct_args[..]) == -1 && !st_buf[0].ok;
+
+  // Patch bounds and wrong-op refusals (including target_pc == 0, true_pc == inst_count, false_pc == 0, and pre-filled insts_buf[1] == BR_COND!)
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.RET });
+  #assert CTIR_end_proc(b);
+  #assert CTIR_begin_proc(b, CTIR_TypeTag.VOID, p2[0..<1]) == 1;
+  _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR, b = 1 });
+  _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 1, c = 1 });
+  #assert CTIR_patch_br(b, 0, 0) && insts_buf[1].b == 0;
+  #assert CTIR_patch_br_cond(b, 1, 0, 2) && insts_buf[2].b == 0 && insts_buf[2].c == 2;
+  #assert CTIR_patch_br(b, 0, 2) && CTIR_patch_br_cond(b, 1, 2, 0) && insts_buf[2].b == 2 && insts_buf[2].c == 0;
+  #assert !CTIR_patch_br(b, -1, 0) && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.RET });
+  #assert !CTIR_patch_br(b, 0, 0) && !st_buf[0].ok; // op is RET, not BR!
+  insts_buf[1] = CTIR_Inst.{ op = CTIR_Op.BR };
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR, b = 0 });
+  #assert !CTIR_patch_br(b, 1, 0) && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR, b = 0 });
+  #assert !CTIR_patch_br(b, 0, -1) && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR, b = 0 });
+  #assert !CTIR_patch_br(b, 0, 2) && !st_buf[0].ok;
+
+  // patch_br_cond refusals (with insts_buf[1] pre-set to BR_COND so br_pc >= p.inst_count is caught strictly!)
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.RET });
+  #assert !CTIR_patch_br_cond(b, 0, 0, 0) && !st_buf[0].ok;
+  for bc_bad: 0..<6 {
+    insts_buf[1] = CTIR_Inst.{ op = CTIR_Op.BR_COND };
+    #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR_COND, a = 0, b = 0, c = 0 });
+    if bc_bad == 0 { #assert !CTIR_patch_br_cond(b, -1, 0, 0) && !st_buf[0].ok; }
+    else if bc_bad == 1 { #assert !CTIR_patch_br_cond(b, 1, 0, 0) && !st_buf[0].ok; }
+    else if bc_bad == 2 { #assert !CTIR_patch_br_cond(b, 0, -1, 0) && !st_buf[0].ok; }
+    else if bc_bad == 3 { #assert !CTIR_patch_br_cond(b, 0, 2, 0) && !st_buf[0].ok; }
+    else if bc_bad == 4 { #assert !CTIR_patch_br_cond(b, 0, 0, -1) && !st_buf[0].ok; }
+    else { #assert !CTIR_patch_br_cond(b, 0, 0, 2) && !st_buf[0].ok; }
+  }
+
+  // 3. Direct CTIR_lower_expr, CTIR_lower_stmt, and CTIR_lower_proc checks!
+  bad_nodes := [12] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.INVALID },                                      // 0: invalid kind
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_EXPR, a = 2 },                             // 1: stmt wrapping invalid expr
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.NONE },                                         // 2: invalid expr kind
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_EXPR, a = -1 },                            // 3: expr node -1
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_EXPR, a = 12 },                            // 4: expr node == count
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S32, a = -1 },    // 5: var < 0
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.S32, a = 1 },     // 6: var >= reg_count
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.U8, a = 0 },      // 7: var wrong type
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_CALL, type = CTIR_TypeTag.VOID, a = 0, b = -1, c = 0 }, // 8: call b < 0
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_CALL, type = CTIR_TypeTag.VOID, a = 0, b = 0, c = -1 }, // 9: call c < 0
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_CALL, type = CTIR_TypeTag.VOID, a = 0, b = 0, c = 65 }, // 10: call c > 64
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_CALL, type = CTIR_TypeTag.VOID, a = 0, b = 1, c = 1 }   // 11: call b > arg_nodes.count - c
+  ];
+  s32_p := [1] CTIR_TypeTag.[CTIR_TypeTag.S32];
+  // Inactive builder returns -1 from CTIR_lower_expr and false from CTIR_lower_stmt
+  #assert CTIR_builder_init(b) && CTIR_lower_expr(b, bad_nodes[..], args_buf[0..<1], 0) == -1;
+  #assert CTIR_builder_init(b) && !CTIR_lower_stmt(b, bad_nodes[..], args_buf[0..<1], 0, 0);
+  // Direct CTIR_lower_expr refusals (checking return == -1 && !st_buf[0].ok)
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, s32_p[..]) == 0;
+  #assert CTIR_lower_expr(b, bad_nodes[..], args_buf[0..<1], -1) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, s32_p[..]) == 0;
+  #assert CTIR_lower_expr(b, bad_nodes[..], args_buf[0..<1], 12) == -1 && !st_buf[0].ok;
+  for ei: 5..<12 {
+    #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, s32_p[..]) == 0;
+    #assert CTIR_lower_expr(b, bad_nodes[..], args_buf[0..<1], ei) == -1 && !st_buf[0].ok;
+  }
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, s32_p[..]) == 0;
+  #assert CTIR_lower_expr(b, bad_nodes[..], args_buf[0..<1], 2) == -1 && !st_buf[0].ok;
+
+  // Direct CTIR_lower_stmt refusals & CTIR_lower_proc INVALID ret_type
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, s32_p[..]) == 0;
+  #assert !CTIR_lower_stmt(b, bad_nodes[..], args_buf[0..<1], -1, 0) && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, s32_p[..]) == 0;
+  #assert !CTIR_lower_stmt(b, bad_nodes[..], args_buf[0..<1], 12, 0) && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, s32_p[..]) == 0;
+  #assert !CTIR_lower_stmt(b, bad_nodes[..], args_buf[0..<1], 0, 0) && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_lower_proc(b, CTIR_TypeTag.INVALID, empty_t[0..<0], empty_t[0..<0], empty_m[0..<0], bad_nodes[..], args_buf[0..<1], 0) == -1 && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_lower_proc(b, CTIR_TypeTag.VOID, s32_p[..], empty_t[0..<0], empty_m[0..<0], bad_nodes[..], args_buf[0..<1], 1) == -1 && !st_buf[0].ok;
+
+  // EXPR_CALL with 0 args, 64 args (exact max), and n.b > 0 with distinct args!
+  p64: [64] CTIR_TypeTag;
+  a65: [65] int;
+  for k: 0..<64 { p64[k] = CTIR_TypeTag.S32; a65[k + 1] = 1 + (k & 1); }
+  a65[0] = 0;
+  call_nodes := [6] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S32, imm = 7 },  // 0
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S32, imm = 11 }, // 1
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S32, imm = 29 }, // 2
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_CALL, type = CTIR_TypeTag.VOID, a = 0, b = 0, c = 0 },  // 3: 0-arg call
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_CALL, type = CTIR_TypeTag.VOID, a = 0, b = 1, c = 2 },  // 4: n.b=1, 2 distinct args (nodes 1, 2)
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_CALL, type = CTIR_TypeTag.VOID, a = 0, b = 1, c = 64 }  // 5: 64-arg call
+  ];
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_lower_expr(b, call_nodes[..], a65[..], 3) == -1 && st_buf[0].ok;
+  #assert CTIR_lower_expr(b, call_nodes[..], a65[..], 4) == -1 && st_buf[0].ok;
+  // Verify distinct args from n.b = 1 evaluated nodes 1 (imm=11 -> reg 0) and 2 (imm=29 -> reg 1), NOT node 0 (imm=7)!
+  #assert insts_buf[1].imm == 11 && insts_buf[2].imm == 29 && args_buf[0] == 0 && args_buf[1] == 1;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_lower_expr(b, call_nodes[..], a65[..], 5) == -1 && st_buf[0].ok && st_buf[0].arg_count == 64;
+
+  // Void return with non-empty expr (direct CTIR_lower_stmt check), EXPR_BOOL(false), STMT_TRAP termination in STMT_SEQ, and non-void fallthrough!
+  vr_nodes := [5] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BOOL, type = CTIR_TypeTag.BOOL, imm = 0 }, // 0
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = 0 },                           // 1
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_TRAP, imm = 13 },                          // 2: UNREACHABLE trap terminates block
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_ASSERT, a = 0 },                           // 3: unreachable after STMT_TRAP in STMT_SEQ
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 2, b = 3 }                        // 4
+  ];
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert !CTIR_lower_stmt(b, vr_nodes[..], args_buf[0..<0], 1, 0) && !st_buf[0].ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_lower_stmt(b, vr_nodes[..], args_buf[0..<0], 4, 0) && CTIR_cur_pc(b) == 1; // STMT_TRAP emitted 1 inst and skipped node 3!
+  #assert CTIR_builder_init(b) && CTIR_lower_proc(b, CTIR_TypeTag.BOOL, empty_t[0..<0], empty_t[0..<0], empty_m[0..<0], vr_nodes[..], args_buf[0..<0], 1) == 0;
+  empty_v: [1] CTIR_Val;
+  ew_empty: [1] u64;
+  #assert CTIR_eval_proc(CTIR_built_module(b), 0, empty_v[0..<0], empty_m[0..<0], ew_empty[0..<0], 10).ret_val.bits == 0;
+
+  // Non-void fallthrough (assert true without return) refused and flips st_buf[0].ok!
+  nv_nodes := [2] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BOOL, type = CTIR_TypeTag.BOOL, imm = 1 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_ASSERT, a = 0 }
+  ];
+  #assert CTIR_builder_init(b) && CTIR_lower_proc(b, CTIR_TypeTag.S32, empty_t[0..<0], empty_t[0..<0], empty_m[0..<0], nv_nodes[..], args_buf[0..<0], 1) == -1 && !st_buf[0].ok;
+
+  // Cyclic stmt (STMT_SEQ(0, 0)), cyclic expr (UNARY(0)), exact 24 vs 25 CTIR_MAX_TREE_DEPTH, and exact 512 vs 513 CTIR_MAX_TREE_STEPS across proc 0 and proc 1!
+  cyc_s := [1] CTIR_TreeNode.[CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_SEQ, a = 0, b = 0 }];
+  #assert CTIR_builder_init(b) && CTIR_lower_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0], empty_t[0..<0], empty_m[0..<0], cyc_s[..], args_buf[0..<0], 0) == -1 && !st_buf[0].ok && st_buf[0].tree_depth == 0;
+  cyc_e := [2] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_UNARY, type = CTIR_TypeTag.BOOL, aux_op = CTIR_Op.BOOL_NOT, a = 0 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_EXPR, a = 0 }
+  ];
+  #assert CTIR_builder_init(b) && CTIR_lower_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0], empty_t[0..<0], empty_m[0..<0], cyc_e[..], args_buf[0..<0], 1) == -1 && !st_buf[0].ok && st_buf[0].tree_depth == 0;
+
+  chain25: [25] CTIR_TreeNode;
+  chain25[0] = CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BOOL, type = CTIR_TypeTag.BOOL, imm = 1 };
+  for d: 1..<25 { chain25[d] = CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_UNARY, type = CTIR_TypeTag.BOOL, aux_op = CTIR_Op.BOOL_NOT, a = d - 1 }; }
+  // Depth 24 (index 23) succeeds and restores tree_depth == 0; depth 25 (index 24) fails!
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert CTIR_lower_expr(b, chain25[..], args_buf[0..<0], 24) == -1 && !st_buf[0].ok && st_buf[0].tree_depth == 0;
+  // Proc 0 uses 21 * 24 + 8 == 512 tree_steps cleanly, then proc 1 resets tree_steps to 0 and uses 512 cleanly, then 513th step fails!
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  for _: 0..<21 { #assert CTIR_lower_expr(b, chain25[..], args_buf[0..<0], 23) >= 0 && st_buf[0].tree_depth == 0; }
+  #assert CTIR_lower_expr(b, chain25[..], args_buf[0..<0], 7) >= 0 && st_buf[0].ok && st_buf[0].tree_steps == 512;
+  _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.RET });
+  #assert CTIR_end_proc(b);
+  #assert CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 1 && st_buf[0].tree_steps == 0;
+  for _: 0..<21 { #assert CTIR_lower_expr(b, chain25[..], args_buf[0..<0], 23) >= 0; }
+  #assert CTIR_lower_expr(b, chain25[..], args_buf[0..<0], 7) >= 0 && st_buf[0].ok && st_buf[0].tree_steps == 512;
+  var0_node := [1] CTIR_TreeNode.[CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_VAR, type = CTIR_TypeTag.BOOL, a = 0 }];
+  #assert CTIR_lower_expr(b, var0_node[..], args_buf[0..<0], 0) == -1 && !st_buf[0].ok;
+
+  // 16-deep STMT_TX succeeds; 17-deep STMT_TX fails (both via CTIR_lower_proc and direct CTIR_lower_stmt)!
+  tx18: [19] CTIR_TreeNode;
+  tx18[0] = CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BOOL, type = CTIR_TypeTag.BOOL, imm = 1 };
+  tx18[1] = CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_ASSERT, a = 0 };
+  for d: 2..<19 { tx18[d] = CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_TX, a = d - 1 }; }
+  #assert CTIR_builder_init(b) && CTIR_lower_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0], empty_t[0..<0], empty_m[0..<0], tx18[..], args_buf[0..<0], 17) == 0;
+  #assert CTIR_validate_module(CTIR_built_module(b)).ok;
+  #assert CTIR_builder_init(b) && CTIR_begin_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0]) == 0;
+  #assert !CTIR_lower_stmt(b, tx18[..], args_buf[0..<0], 2, 16) && !st_buf[0].ok;
+
+  // Terminated while-body and terminated for-range-body (unconditional return inside loop body!)
+  w_term := [5] CTIR_TreeNode.[
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_BOOL, type = CTIR_TypeTag.BOOL, imm = 1 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.EXPR_INT, type = CTIR_TypeTag.S64, imm = 0 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_RETURN, a = -1 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_WHILE, a = 0, b = 2 },
+    CTIR_TreeNode.{ kind = CTIR_TreeKind.STMT_FOR_RANGE, a = 0, b = 1, c = 1, d = 2 }
+  ];
+  i_loc := [1] CTIR_TypeTag.[CTIR_TypeTag.S64];
+  #assert CTIR_builder_init(b) && CTIR_lower_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0], empty_t[0..<0], empty_m[0..<0], w_term[..], args_buf[0..<0], 3) == 0;
+  #assert CTIR_lower_proc(b, CTIR_TypeTag.VOID, empty_t[0..<0], i_loc[..], empty_m[0..<0], w_term[..], args_buf[0..<0], 4) == 1;
+  #assert CTIR_validate_module(CTIR_built_module(b)).ok;
+}
