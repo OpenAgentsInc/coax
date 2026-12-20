@@ -196,6 +196,11 @@ class SoundnessGateTests(unittest.TestCase):
             "coax/lib/compiler/passes/effects-render.coax",
             "coax/lib/compiler/passes/stack-su.coax",
             "coax/lib/compiler/passes/sandbox-emit.coax",
+            "coax/lib/compiler/emit/spirv-tree.coax",
+            "coax/lib/compiler/emit/shader-tree.coax",
+            "coax/lib/compiler/emit/compute-common.coax",
+            "coax/lib/compiler/emit/compute-scan.coax",
+            "coax/lib/compiler/emit/compute-admit.coax",
         ]
         for rel in kernels:
             with self.subTest(kernel=rel):

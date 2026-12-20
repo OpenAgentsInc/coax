@@ -293,7 +293,7 @@ gate "$work/stage0" mutate lib/compiler/ctir/lower.coax --root-only --library
 gate "$work/stage0" mutate lib/compiler/ctir/tv_llvm.coax --root-only --library
 gate "$work/stage0" mutate lib/compiler/ctir/tv_ptx.coax --root-only --library
 gate "$work/stage0" mutate lib/compiler/ctir/tv_spirv.coax --root-only --library
-for pass in ast-graph contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify emit-c driver passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
+for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify emit-c driver passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
   gate "$work/stage0" test "lib/compiler/$pass.coax" --library
   gate "$work/stage0" mutate "lib/compiler/$pass.coax" --root-only --library
 done
@@ -401,7 +401,7 @@ gate "$work/coax" test lib/compiler/native-semantics.coax
 gate "$work/coax" test lib/compiler/prover/vcg.coax --library
 gate "$work/coax" test lib/compiler/ctir/tv_ptx.coax --library
 gate "$work/coax" test lib/compiler/ctir/tv_spirv.coax --library
-for pass in ast-graph contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify emit-c driver passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
+for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify emit-c driver passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
   gate "$work/coax" test "lib/compiler/$pass.coax" --library
 done
 "$work/coax" c lib/compiler/lexer.coax --library --header "$work/final-lexer.h" > "$work/final-lexer.c"

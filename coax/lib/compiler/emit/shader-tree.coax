@@ -1,0 +1,2209 @@
+// #authority tree-code v2/v3 encoder, WGSL/Metal names builder, and reflection v2
+// formatter over AG_Node/AG_Type for `coax spirv --vertex/--fragment`, `coax wgsl`,
+// and `coax metal --vertex/--fragment` (R25, #34).
+#authority;
+
+#load "../ast-graph.coax";
+
+SHT_MODE_SPIRV  :: cast(u32)0;
+SHT_MODE_MODULE :: cast(u32)1;
+SHT_MODE_FUNCS  :: cast(u32)2;
+
+SHT_DIAG_OUTSIDE :: cast(u32)0;
+SHT_DIAG_MISSING :: cast(u32)1;
+SHT_DIAG_EMPTY   :: cast(u32)2;
+
+SHT_ROOT_LOC :: AG_Loc.{line = 1, column = 1, offset = 0};
+
+SHT_TypeSlot :: struct {
+  ag_tid: int;
+  at: u32;
+}
+
+SHT_Scope :: struct {
+  node_id: int;
+  id: u32;
+}
+
+SHT_Entry :: struct {
+  stage: u32;
+  proc: u32;
+}
+
+SHT_ProcNames :: struct {
+  proc_node: int;
+  start: int;
+  count: int;
+}
+
+SHT_ScalarWidth :: struct {
+  scalar: u32;
+  width: u32;
+}
+
+SHT_State :: struct {
+  tree_n: int;
+  type_slot_n: int;
+  type_word_n: int;
+  reach_n: int;
+  entry_n: int;
+  res_name_n: int;
+  all_body_n: int;
+  body_n: int;
+  scope_n: int;
+  all_lname_n: int;
+  locals: u32;
+  derivative_profile: u32;
+  control_profile: u32;
+  array_query: bool;
+  ok: bool;
+  diag_kind: u32;
+  err_mode: u32;
+  err_loc: AG_Loc;
+  err_what: string;
+}
+
+SHT_Work :: struct {
+  type_slots: [] SHT_TypeSlot;
+  type_words: [] u32;
+  reach_procs: [] int;
+  entries: [] SHT_Entry;
+  res_names: [] int;
+  proc_names: [] SHT_ProcNames;
+  all_lnames: [] int;
+  all_bodies: [] u32;
+  body_buf: [] u32;
+  local_types: [] u32;
+  scope: [] SHT_Scope;
+}
+
+SHT_has_node :: (id: int, count: int) -> bool #export_c #pure {
+  return id >= 1 && id < count;
+}
+
+SHT_has_type :: (tid: int, count: int) -> bool #export_c #pure {
+  return tid >= 1 && tid < count;
+}
+
+SHT_tree_version :: (deriv: u32, ctrl: u32, array_q: bool) -> u32 #export_c #pure {
+  if (((deriv | ctrl) & 2) != 0) || array_q { return 3; }
+  return 2;
+}
+
+SHT_binop :: (tok: u32) -> u32 #export_c #effects(traps) {
+  ops := [18]u32.[34, 35, 36, 37, 38, 46, 47, 48, 49, 44, 45, 50, 51, 39, 40, 41, 42, 43];
+  for i: 0..<18 {
+    if ops[i] == tok { return cast(u32)(i + 1); }
+  }
+  return 0;
+}
+
+SHT_assign_binop :: (tok: u32) -> int #export_c #effects(traps) {
+  if tok == 23 { return 0; }
+  if tok >= 24 && tok <= 28 { return cast(int)(tok - 23); }
+  if tok >= 29 && tok <= 33 { return cast(int)(tok - 15); }
+  return -1;
+}
+
+SHT_gpu_intrinsic :: (name: string) -> u32 #export_c #effects(reads, traps) {
+  names := [21]string.[
+    "gpu_discard", "gpu_sample", "gpu_sample_level", "gpu_sample_layer", "gpu_sample_layer_level",
+    "gpu_sample_layer_bias", "gpu_load", "gpu_load_depth", "gpu_compare", "gpu_width", "gpu_height",
+    "gpu_dpdx", "gpu_dpdy", "gpu_fwidth",
+    "gpu_dpdx_fine", "gpu_dpdy_fine", "gpu_fwidth_fine", "gpu_demote_helper",
+    "gpu_atomic_add", "gpu_atomic_max", "gpu_atomic_min"
+  ];
+  for i: 0..<21 {
+    if name == names[i] { return cast(u32)(i + 1); }
+  }
+  if name == "gpu_depth_width" || name == "gpu_layer_width" { return 10; }
+  if name == "gpu_depth_height" || name == "gpu_layer_height" { return 11; }
+  return 0;
+}
+
+SHT_f32_from_f64_bits :: (flt_bits: u64) -> u32 #export_c #effects(reads, writes, traps) {
+  return f32_bits(cast(f32)f64_from_bits(flt_bits));
+}
+
+SHT_f32_from_int_bits :: (is_neg: bool, int_val: u64) -> u32 #export_c #effects(reads, writes, traps) {
+  v: f64 = ifx is_neg then cast(f64)cast,trunc(s64)int_val else cast(f64)int_val;
+  return f32_bits(cast(f32)v);
+}
+
+SHT_scalar_type_code :: (tid: int) -> int #export_c #effects(traps) {
+  codes := [15]int.[0, 1, -1, -1, -1, 2, -1, -1, -1, 3, 5, -1, -1, 4, 6];
+  if tid >= 1 && tid <= 15 { return codes[tid - 1]; }
+  return -1;
+}
+
+sht_nothing :: () -> u32 #pure { return 0; } // mutant: equivalent (no value is read after a refusal)
+
+sht_refuse :: (st: [] SHT_State, loc: AG_Loc, what: string) #effects(reads, writes, traps) {
+  if st[0].ok {
+    st[0].ok = false;
+    st[0].err_loc = loc;
+    st[0].err_what = what;
+  }
+}
+
+sht_push_u32 :: (st: [] SHT_State, buf: [] u32, cur_n: int, w: u32) -> int #effects(reads, writes, traps) {
+  if cur_n >= buf.count {
+    sht_refuse(st, SHT_ROOT_LOC, "a module larger than its buffers");
+    return cur_n;
+  }
+  buf[cur_n] = w;
+  return cur_n + 1;
+}
+
+sht_push_body :: (st: [] SHT_State, wk: SHT_Work, w: u32) #effects(reads, writes, traps) {
+  st[0].body_n = sht_push_u32(st, wk.body_buf, st[0].body_n, w);
+}
+
+sht_push_type_w :: (st: [] SHT_State, wk: SHT_Work, w: u32) #effects(reads, writes, traps) {
+  st[0].type_word_n = sht_push_u32(st, wk.type_words, st[0].type_word_n, w);
+}
+
+sht_register_type :: (st: [] SHT_State, wk: SHT_Work, tid: int, start_at: u32) -> u32 #effects(reads, writes, traps) {
+  idx := st[0].type_slot_n;
+  if idx >= wk.type_slots.count {
+    sht_refuse(st, SHT_ROOT_LOC, "a module larger than its buffers");
+    return sht_nothing();
+  }
+  wk.type_slots[idx] = SHT_TypeSlot.{ag_tid = tid, at = start_at};
+  st[0].type_slot_n = idx + 1;
+  return cast(u32)idx;
+}
+
+sht_type :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  tid: int,
+  loc: AG_Loc
+) -> u32 #effects(reads, writes, traps) {
+  for i: 0..<st[0].type_slot_n {
+    if wk.type_slots[i].ag_tid == tid { return cast(u32)i; }
+  }
+  if !SHT_has_type(tid, types.count) {
+    sht_refuse(st, loc, "a <invalid> value");
+    return sht_nothing();
+  }
+  sc := SHT_scalar_type_code(tid);
+  if sc >= 0 {
+    at := cast(u32)st[0].type_word_n;
+    sht_push_type_w(st, wk, cast(u32)sc);
+    return sht_register_type(st, wk, tid, at);
+  }
+  ty := types[tid];
+  if ty.kind == AG_KIND_STRUCT && SHT_has_node(ty.decl, nodes.count) {
+    sn := nodes[ty.decl].name;
+    if sn == "Tex2D" || sn == "Tex2DArray" || sn == "TexDepth" {
+      at := cast(u32)st[0].type_word_n;
+      sht_push_type_w(st, wk, 10);
+      sht_push_type_w(st, wk, ifx sn == "Tex2D" then 0 else ifx sn == "Tex2DArray" then 1 else 2);
+      return sht_register_type(st, wk, tid, at);
+    }
+    if sn == "Sampler" || sn == "SamplerCompare" {
+      at := cast(u32)st[0].type_word_n;
+      sht_push_type_w(st, wk, 11);
+      sht_push_type_w(st, wk, ifx sn == "Sampler" then 0 else 1);
+      return sht_register_type(st, wk, tid, at);
+    }
+    fcnt := AG_list_count(nodes, nodes[ty.decl].head, nodes.count);
+    fld := nodes[ty.decl].head;
+    for k: 0..<fcnt {
+      _ = sht_type(nodes, types, st, wk, nodes[fld].type, nodes[fld].loc);
+      fld = nodes[fld].next;
+    }
+    at := cast(u32)st[0].type_word_n;
+    sht_push_type_w(st, wk, 7);
+    sht_push_type_w(st, wk, cast(u32)fcnt);
+    fld = nodes[ty.decl].head;
+    for k: 0..<fcnt {
+      ft := sht_type(nodes, types, st, wk, nodes[fld].type, nodes[fld].loc);
+      off := cast,trunc(u32)nodes[fld].field_index
+             | (ifx AG_has_flag(nodes[fld].flags, AG_F_FLAG) then cast(u32)0x80000000 else 0)
+             | (ifx AG_has_flag(nodes[fld].flags, AG_F_FLAG2) then cast(u32)0x40000000 else 0);
+      sht_push_type_w(st, wk, ft);
+      sht_push_type_w(st, wk, off);
+      fld = nodes[fld].next;
+    }
+    sht_push_type_w(st, wk, cast,trunc(u32)ty.size);
+    return sht_register_type(st, wk, tid, at);
+  }
+  if ty.kind == AG_KIND_ARRAY && SHT_has_type(ty.elem, types.count) {
+    et := sht_type(nodes, types, st, wk, ty.elem, loc);
+    at := cast(u32)st[0].type_word_n;
+    sht_push_type_w(st, wk, 8);
+    sht_push_type_w(st, wk, et);
+    sht_push_type_w(st, wk, cast,trunc(u32)ty.length);
+    sht_push_type_w(st, wk, cast,trunc(u32)types[ty.elem].size);
+    return sht_register_type(st, wk, tid, at);
+  }
+  if ty.kind == AG_KIND_VIEW && SHT_has_type(ty.elem, types.count) {
+    et := sht_type(nodes, types, st, wk, ty.elem, loc);
+    at := cast(u32)st[0].type_word_n;
+    sht_push_type_w(st, wk, 9);
+    sht_push_type_w(st, wk, et);
+    return sht_register_type(st, wk, tid, at);
+  }
+  // Refuse unsupported type: err_what stores ty.name with diag_kind == 3 ("a <name> value")
+  if st[0].ok {
+    st[0].ok = false;
+    st[0].diag_kind = 3;
+    st[0].err_loc = loc;
+    st[0].err_what = ty.name;
+  }
+  return sht_nothing();
+}
+
+SHT_DIAG_TYPE :: cast(u32)3;
+
+sht_proc_index :: (st: [] SHT_State, wk: SHT_Work, proc_id: int) -> u32 #effects(reads, writes, traps) {
+  for i: 0..<st[0].reach_n {
+    if wk.reach_procs[i] == proc_id { return cast(u32)i; }
+  }
+  idx := st[0].reach_n;
+  if idx >= wk.reach_procs.count {
+    sht_refuse(st, SHT_ROOT_LOC, "a module larger than its buffers");
+    return sht_nothing();
+  }
+  wk.reach_procs[idx] = proc_id;
+  st[0].reach_n = idx + 1;
+  return cast(u32)idx;
+}
+
+sht_declare :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  node_id: int,
+  tid: int,
+  loc: AG_Loc
+) #effects(reads, writes, traps) {
+  idx := cast(int)st[0].locals;
+  if idx >= wk.local_types.count || st[0].scope_n >= wk.scope.count || st[0].all_lname_n >= wk.all_lnames.count {
+    sht_refuse(st, SHT_ROOT_LOC, "a module larger than its buffers");
+    return;
+  }
+  ti := sht_type(nodes, types, st, wk, tid, loc);
+  wk.scope[st[0].scope_n] = SHT_Scope.{node_id = node_id, id = st[0].locals};
+  st[0].scope_n += 1;
+  wk.local_types[idx] = ti;
+  wk.all_lnames[st[0].all_lname_n] = node_id;
+  st[0].all_lname_n += 1;
+  st[0].locals += 1;
+}
+
+sht_find :: (
+  nodes: [] const AG_Node,
+  scope: [] const SHT_Scope,
+  scope_n: int,
+  name: string,
+  out_id: [] u32
+) -> bool #effects(reads, writes, traps) {
+  i := scope_n;
+  while i > 0 {
+    i -= 1;
+    if nodes[scope[i].node_id].name == name {
+      out_id[0] = scope[i].id;
+      return true;
+    }
+  }
+  return false;
+}
+
+sht_constant :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  tid: int,
+  bits: u64,
+  loc: AG_Loc
+) #effects(reads, writes, traps) {
+  sht_push_body(st, wk, 16);
+  sht_push_body(st, wk, sht_type(nodes, types, st, wk, tid, loc));
+  sht_push_body(st, wk, cast,trunc(u32)bits);
+  if tid == 11 || tid == 15 {
+    sht_push_body(st, wk, cast,trunc(u32)(bits >> 32));
+  }
+}
+
+sht_literal :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  eid: int,
+  tid: int
+) #effects(reads, writes, traps) {
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_BOOL && tid == 2 {
+    sht_constant(nodes, types, st, wk, tid, ifx e.value != 0 then 1 else 0, e.loc);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_FLOAT || e.kind == AG_TAG_EXPR_INT {
+    if tid == 6 {
+      fb := ifx e.kind == AG_TAG_EXPR_FLOAT then SHT_f32_from_f64_bits(e.floating)
+            else SHT_f32_from_int_bits(AG_has_flag(e.flags, AG_F_NEGATIVE), e.value);
+      sht_constant(nodes, types, st, wk, tid, cast(u64)fb, e.loc);
+      return;
+    }
+    if e.kind == AG_TAG_EXPR_INT && SHT_has_type(tid, types.count) && types[tid].kind == AG_KIND_INTEGER && types[tid].bits <= 64 {
+      sht_constant(nodes, types, st, wk, tid, e.value, e.loc);
+      return;
+    }
+  }
+  sht_refuse(st, e.loc, "this constant");
+}
+
+sht_is_number :: (types: [] const AG_Type, tid: int) -> bool #effects(reads, traps) {
+  if !SHT_has_type(tid, types.count) { return false; }
+  k := types[tid].kind;
+  return k == AG_KIND_INTEGER || k == AG_KIND_FLOATING;
+}
+
+sht_is_place :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scope: [] const SHT_Scope,
+  scope_n: int,
+  eid: int
+) -> bool #effects(reads, writes, traps) {
+  if !SHT_has_node(eid, nodes.count) { return false; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_IDENT {
+    id_box: [1]u32;
+    return e.constant == 0 && sht_find(nodes, scope, scope_n, e.name, id_box[..]);
+  }
+  if e.kind == AG_TAG_EXPR_FIELD {
+    return e.field_index >= 0 && sht_is_place(nodes, types, scope, scope_n, e.a);
+  }
+  if e.kind == AG_TAG_EXPR_INDEX {
+    if !SHT_has_node(e.a, nodes.count) || !SHT_has_type(nodes[e.a].type, types.count) { return false; }
+    lk := types[nodes[e.a].type].kind;
+    return (lk == AG_KIND_ARRAY || lk == AG_KIND_VIEW) && sht_is_place(nodes, types, scope, scope_n, e.a);
+  }
+  return false;
+}
+
+sht_place :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  eid: int
+) #effects(reads, writes, traps) {
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_IDENT {
+    id_box: [1]u32;
+    _ = sht_find(nodes, wk.scope, st[0].scope_n, e.name, id_box[..]);
+    sht_push_body(st, wk, 40);
+    sht_push_body(st, wk, id_box[0]);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_FIELD {
+    sht_push_body(st, wk, 41);
+    sht_place(nodes, types, st, wk, e.a);
+    sht_push_body(st, wk, cast,trunc(u32)e.field_index);
+    return;
+  }
+  sht_push_body(st, wk, 42);
+  sht_place(nodes, types, st, wk, e.a);
+  sht_expr(nodes, types, st, wk, e.b);
+}
+
+sht_args :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  head: int
+) #effects(reads, writes, traps) {
+  cnt := AG_list_count(nodes, head, nodes.count);
+  sht_push_body(st, wk, cast(u32)cnt);
+  cur := head;
+  for k: 0..<cnt {
+    sht_expr(nodes, types, st, wk, cur);
+    cur = nodes[cur].next;
+  }
+}
+
+sht_struct_lit :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  eid: int
+) #effects(reads, writes, traps) {
+  e := nodes[eid];
+  if !SHT_has_type(e.type, types.count) || types[e.type].kind != AG_KIND_STRUCT || !SHT_has_node(types[e.type].decl, nodes.count) {
+    sht_refuse(st, e.loc, "this literal");
+    return;
+  }
+  d := nodes[types[e.type].decl];
+  fcnt := AG_list_count(nodes, d.head, nodes.count);
+  sht_push_body(st, wk, 31);
+  sht_push_body(st, wk, sht_type(nodes, types, st, wk, e.type, e.loc));
+  sht_push_body(st, wk, cast(u32)fcnt);
+  icnt := AG_list_count(nodes, e.head, nodes.count);
+  f := d.head;
+  for i: 0..<fcnt {
+    val_id := 0;
+    fi := e.head;
+    for j: 0..<icnt {
+      if nodes[fi].field_index == i { val_id = nodes[fi].a; }
+      fi = nodes[fi].next;
+    }
+    if SHT_has_node(val_id, nodes.count) {
+      sht_expr(nodes, types, st, wk, val_id);
+    } else if SHT_has_node(nodes[f].b, nodes.count) {
+      sht_literal(nodes, types, st, wk, nodes[f].b, nodes[f].type);
+    } else {
+      sht_push_body(st, wk, 17);
+      sht_push_body(st, wk, sht_type(nodes, types, st, wk, nodes[f].type, nodes[f].loc));
+    }
+    f = nodes[f].next;
+  }
+}
+
+sht_expr :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  eid: int
+) #effects(reads, writes, traps) {
+  if !st[0].ok { return; }
+  if !SHT_has_node(eid, nodes.count) {
+    sht_refuse(st, SHT_ROOT_LOC, "this expression");
+    return;
+  }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_INT || e.kind == AG_TAG_EXPR_FLOAT || e.kind == AG_TAG_EXPR_BOOL {
+    sht_literal(nodes, types, st, wk, eid, e.type);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_IDENT {
+    if SHT_has_node(e.constant, nodes.count) && SHT_has_node(nodes[e.constant].a, nodes.count) {
+      sht_literal(nodes, types, st, wk, nodes[e.constant].a, e.type);
+      return;
+    }
+    if sht_is_place(nodes, types, wk.scope, st[0].scope_n, eid) {
+      id_box: [1]u32;
+      _ = sht_find(nodes, wk.scope, st[0].scope_n, e.name, id_box[..]);
+      sht_push_body(st, wk, 18);
+      sht_push_body(st, wk, id_box[0]);
+      return;
+    }
+  } else if e.kind == AG_TAG_EXPR_FIELD {
+    if e.field_index >= 0 {
+      if sht_is_place(nodes, types, wk.scope, st[0].scope_n, eid) {
+        sht_push_body(st, wk, 27);
+        sht_place(nodes, types, st, wk, eid);
+        return;
+      }
+      sht_push_body(st, wk, 25);
+      sht_expr(nodes, types, st, wk, e.a);
+      sht_push_body(st, wk, cast,trunc(u32)e.field_index);
+      return;
+    }
+    if e.name == "count" && SHT_has_node(e.a, nodes.count) &&
+       SHT_has_type(nodes[e.a].type, types.count) && types[nodes[e.a].type].kind == AG_KIND_VIEW &&
+       sht_is_place(nodes, types, wk.scope, st[0].scope_n, e.a) {
+      sht_push_body(st, wk, 32);
+      sht_place(nodes, types, st, wk, e.a);
+      return;
+    }
+  } else if e.kind == AG_TAG_EXPR_INDEX {
+    if sht_is_place(nodes, types, wk.scope, st[0].scope_n, eid) {
+      sht_push_body(st, wk, 27);
+      sht_place(nodes, types, st, wk, eid);
+      return;
+    }
+  } else if e.kind == AG_TAG_EXPR_UNARY {
+    if e.op == 34 { sht_expr(nodes, types, st, wk, e.a); return; }
+    if e.op == 35 || e.op == 52 {
+      sht_push_body(st, wk, ifx e.op == 35 then 20 else 21);
+      sht_expr(nodes, types, st, wk, e.a);
+      return;
+    }
+  } else if e.kind == AG_TAG_EXPR_BINARY {
+    op := SHT_binop(e.op);
+    if op != 0 {
+      sht_push_body(st, wk, 19);
+      sht_push_body(st, wk, op);
+      sht_expr(nodes, types, st, wk, e.a);
+      sht_expr(nodes, types, st, wk, e.b);
+      return;
+    }
+  } else if e.kind == AG_TAG_EXPR_CALL {
+    if e.intrinsic != 0 {
+      sht_push_body(st, wk, 23);
+      sht_push_body(st, wk, e.intrinsic);
+      sht_args(nodes, types, st, wk, e.head);
+      return;
+    }
+    if e.byte_intrinsic >= 7 && e.byte_intrinsic <= 9 {
+      if SHT_has_node(e.head, nodes.count) && nodes[e.head].type == 14 && SHT_has_node(nodes[e.head].next, nodes.count) {
+        sht_push_body(st, wk, 19);
+        sht_push_body(st, wk, e.byte_intrinsic - 6);
+        sht_expr(nodes, types, st, wk, e.head);
+        sht_expr(nodes, types, st, wk, nodes[e.head].next);
+        return;
+      }
+    } else if e.byte_intrinsic == 4 || e.byte_intrinsic == 2 {
+      sht_push_body(st, wk, 30);
+      sht_push_body(st, wk, sht_type(nodes, types, st, wk, e.type, e.loc));
+      sht_expr(nodes, types, st, wk, e.head);
+      return;
+    } else if SHT_has_node(e.proc, nodes.count) && !AG_has_flag(e.flags, AG_F_BUILTIN_PRINT) &&
+              e.byte_intrinsic == 0 && !AG_has_flag(nodes[e.proc].flags, AG_F_FLAG2) {
+      g := SHT_gpu_intrinsic(nodes[e.proc].name);
+      if g != 0 {
+        if g >= 12 && g <= 14 { st[0].derivative_profile |= 1; }
+        if g >= 15 && g <= 17 { st[0].derivative_profile |= 2; }
+        if g == 1 { st[0].control_profile |= 1; }
+        if g == 18 { st[0].control_profile |= 2; }
+        if (g == 10 || g == 11) && SHT_has_node(e.head, nodes.count) {
+          at0 := nodes[e.head].type;
+          if SHT_has_type(at0, types.count) && types[at0].kind == AG_KIND_STRUCT &&
+             SHT_has_node(types[at0].decl, nodes.count) && nodes[types[at0].decl].name == "Tex2DArray" {
+            st[0].array_query = true;
+          }
+        }
+        sht_push_body(st, wk, 33);
+        sht_push_body(st, wk, g);
+        sht_push_body(st, wk, sht_type(nodes, types, st, wk, e.type, e.loc));
+        sht_args(nodes, types, st, wk, e.head);
+        return;
+      }
+      sht_push_body(st, wk, 22);
+      sht_push_body(st, wk, sht_proc_index(st, wk, e.proc));
+      sht_args(nodes, types, st, wk, e.head);
+      return;
+    }
+  } else if e.kind == AG_TAG_EXPR_IFX {
+    sht_push_body(st, wk, 24);
+    sht_expr(nodes, types, st, wk, e.a);
+    sht_expr(nodes, types, st, wk, e.b);
+    sht_expr(nodes, types, st, wk, e.c);
+    return;
+  } else if e.kind == AG_TAG_EXPR_CAST {
+    if SHT_has_node(e.a, nodes.count) {
+      if e.type == nodes[e.a].type {
+        sht_expr(nodes, types, st, wk, e.a);
+        return;
+      }
+      if sht_is_number(types, e.type) && sht_is_number(types, nodes[e.a].type) {
+        sht_push_body(st, wk, 29);
+        sht_push_body(st, wk, sht_type(nodes, types, st, wk, e.type, e.loc));
+        sht_expr(nodes, types, st, wk, e.a);
+        return;
+      }
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    sht_struct_lit(nodes, types, st, wk, eid);
+    return;
+  } else if e.kind == AG_TAG_EXPR_ARRAY {
+    if SHT_has_type(e.type, types.count) && types[e.type].kind == AG_KIND_ARRAY &&
+       AG_list_count(nodes, e.head, nodes.count) == types[e.type].length {
+      sht_push_body(st, wk, 31);
+      sht_push_body(st, wk, sht_type(nodes, types, st, wk, e.type, e.loc));
+      sht_args(nodes, types, st, wk, e.head);
+      return;
+    }
+  }
+  sht_refuse(st, e.loc, "this expression");
+}
+
+sht_stmt :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  sid: int
+) #effects(reads, writes, traps) {
+  if !st[0].ok { return; }
+  if !SHT_has_node(sid, nodes.count) {
+    sht_refuse(st, SHT_ROOT_LOC, "this statement");
+    return;
+  }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_BLOCK {
+    depth := st[0].scope_n;
+    cnt := AG_list_count(nodes, s.head, nodes.count);
+    sht_push_body(st, wk, 1);
+    sht_push_body(st, wk, cast(u32)cnt);
+    cur := s.head;
+    for k: 0..<cnt {
+      sht_stmt(nodes, types, st, wk, cur);
+      cur = nodes[cur].next;
+    }
+    st[0].scope_n = depth;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_EXPR {
+    sht_push_body(st, wk, 2);
+    sht_expr(nodes, types, st, wk, s.a);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_VAR {
+    if SHT_has_node(s.a, nodes.count) && !AG_has_flag(s.flags, AG_F_FLAG) {
+      ex := nodes[s.a];
+      if ex.kind == AG_TAG_EXPR_SLICE && !SHT_has_node(ex.b, nodes.count) && !SHT_has_node(ex.c, nodes.count) &&
+         SHT_has_node(ex.a, nodes.count) && nodes[ex.a].kind == AG_TAG_EXPR_IDENT &&
+         SHT_has_type(nodes[ex.a].type, types.count) && types[nodes[ex.a].type].kind == AG_KIND_ARRAY {
+        arr_box: [1]u32;
+        if sht_find(nodes, wk.scope, st[0].scope_n, nodes[ex.a].name, arr_box[..]) {
+          vid := st[0].locals;
+          sht_declare(nodes, types, st, wk, sid, s.type, s.loc);
+          sht_push_body(st, wk, 11);
+          sht_push_body(st, wk, vid);
+          sht_push_body(st, wk, arr_box[0]);
+          return;
+        }
+      }
+    }
+    sht_push_body(st, wk, 3);
+    sht_push_body(st, wk, 40);
+    sht_push_body(st, wk, st[0].locals);
+    if SHT_has_node(s.a, nodes.count) && !AG_has_flag(s.flags, AG_F_FLAG) {
+      sht_expr(nodes, types, st, wk, s.a);
+    } else {
+      sht_push_body(st, wk, 17);
+      sht_push_body(st, wk, sht_type(nodes, types, st, wk, s.type, s.loc));
+    }
+    sht_declare(nodes, types, st, wk, sid, s.type, s.loc);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    bop := SHT_assign_binop(s.op);
+    if bop >= 0 && sht_is_place(nodes, types, wk.scope, st[0].scope_n, s.c) {
+      sht_push_body(st, wk, 3);
+      sht_place(nodes, types, st, wk, s.c);
+      if bop > 0 {
+        sht_push_body(st, wk, 19);
+        sht_push_body(st, wk, cast(u32)bop);
+        sht_push_body(st, wk, 27);
+        sht_place(nodes, types, st, wk, s.c);
+      }
+      sht_expr(nodes, types, st, wk, s.a);
+      return;
+    }
+  } else if s.kind == AG_TAG_STMT_RETURN {
+    if SHT_has_node(s.a, nodes.count) {
+      sht_push_body(st, wk, 4);
+      sht_expr(nodes, types, st, wk, s.a);
+    } else {
+      sht_push_body(st, wk, 5);
+    }
+    return;
+  } else if s.kind == AG_TAG_STMT_IF {
+    has_else := SHT_has_node(s.d, nodes.count);
+    sht_push_body(st, wk, 6);
+    sht_push_body(st, wk, ifx has_else then 1 else 0);
+    sht_expr(nodes, types, st, wk, s.a);
+    sht_stmt(nodes, types, st, wk, s.c);
+    if has_else {
+      sht_stmt(nodes, types, st, wk, s.d);
+    }
+    return;
+  } else if s.kind == AG_TAG_STMT_WHILE {
+    if SHT_has_node(s.decreases_head, nodes.count) {
+      sht_refuse(st, s.decreases_loc, "#decreases");
+      return;
+    }
+    sht_push_body(st, wk, 7);
+    sht_expr(nodes, types, st, wk, s.a);
+    sht_stmt(nodes, types, st, wk, s.c);
+    return;
+  } else if s.kind == AG_TAG_STMT_RANGE {
+    depth := st[0].scope_n;
+    sht_push_body(st, wk, 8);
+    sht_push_body(st, wk, st[0].locals);
+    sht_expr(nodes, types, st, wk, s.a);
+    sht_expr(nodes, types, st, wk, s.b);
+    sht_declare(nodes, types, st, wk, sid, s.type, s.loc);
+    sht_stmt(nodes, types, st, wk, s.c);
+    st[0].scope_n = depth;
+    return;
+  } else if s.kind == AG_TAG_STMT_BREAK {
+    sht_push_body(st, wk, 9);
+    return;
+  } else if s.kind == AG_TAG_STMT_CONTINUE {
+    sht_push_body(st, wk, 10);
+    return;
+  }
+  sht_refuse(st, s.loc, "this statement");
+}
+
+sht_procedure :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  p_ord: int,
+  pid: int
+) #effects(reads, writes, traps) {
+  if p_ord >= wk.proc_names.count {
+    sht_refuse(st, SHT_ROOT_LOC, "a module larger than its buffers");
+    return;
+  }
+  st[0].body_n = 0;
+  st[0].scope_n = 0;
+  st[0].locals = 0;
+  ln_start := st[0].all_lname_n;
+  p := nodes[pid];
+  if AG_has_flag(p.flags, AG_F_TOTAL_DECL) || SHT_has_node(p.decreases_head, nodes.count) {
+    sht_refuse(st, ifx AG_has_flag(p.flags, AG_F_TOTAL_DECL) then p.total_loc else p.decreases_loc, "a procedure termination contract");
+  }
+  pcnt := AG_list_count(nodes, p.head, nodes.count);
+  prm := p.head;
+  for k: 0..<pcnt {
+    sht_declare(nodes, types, st, wk, prm, nodes[prm].type, nodes[prm].loc);
+    prm = nodes[prm].next;
+  }
+  if SHT_has_node(p.b, nodes.count) {
+    sht_stmt(nodes, types, st, wk, p.b);
+  } else {
+    sht_refuse(st, p.loc, "a procedure without a body");
+  }
+  wk.proc_names[p_ord] = SHT_ProcNames.{proc_node = pid, start = ln_start, count = cast(int)st[0].locals};
+  ret_ti := sht_type(nodes, types, st, wk, p.type, p.loc);
+  n := st[0].all_body_n;
+  n = sht_push_u32(st, wk.all_bodies, n, ret_ti);
+  n = sht_push_u32(st, wk.all_bodies, n, cast(u32)pcnt);
+  for k: 0..<pcnt {
+    n = sht_push_u32(st, wk.all_bodies, n, wk.local_types[k]);
+  }
+  n = sht_push_u32(st, wk.all_bodies, n, st[0].locals);
+  for k: 0..<cast(int)st[0].locals {
+    n = sht_push_u32(st, wk.all_bodies, n, wk.local_types[k]);
+  }
+  n = sht_push_u32(st, wk.all_bodies, n, cast(u32)st[0].body_n);
+  for k: 0..<st[0].body_n {
+    n = sht_push_u32(st, wk.all_bodies, n, wk.body_buf[k]);
+  }
+  st[0].all_body_n = n;
+}
+
+sht_find_last_proc :: (nodes: [] const AG_Node, procs: [] const int, want: string) -> int #effects(reads, traps) {
+  found := 0;
+  for i: 0..<procs.count {
+    if nodes[procs[i]].name == want { found = procs[i]; }
+  }
+  return found;
+}
+
+sht_add_entry_name :: (
+  nodes: [] const AG_Node,
+  procs: [] const int,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  mode: u32,
+  stage: u32,
+  want: string
+) -> bool #effects(reads, writes, traps) {
+  found := sht_find_last_proc(nodes, procs, want);
+  if found == 0 {
+    st[0].ok = false;
+    st[0].diag_kind = SHT_DIAG_MISSING;
+    st[0].err_what = want;
+    return false;
+  }
+  if st[0].entry_n >= wk.entries.count {
+    sht_refuse(st, SHT_ROOT_LOC, "a module larger than its buffers");
+    return false;
+  }
+  pidx := sht_proc_index(st, wk, found);
+  wk.entries[st[0].entry_n] = SHT_Entry.{stage = stage, proc = pidx};
+  st[0].entry_n += 1;
+  return st[0].ok;
+}
+
+sht_add_comma_list :: (
+  nodes: [] const AG_Node,
+  procs: [] const int,
+  st: [] SHT_State,
+  wk: SHT_Work,
+  mode: u32,
+  stage: u32,
+  list_str: string
+) -> bool #effects(reads, writes, traps) {
+  at := 0;
+  while at < list_str.count {
+    if list_str[at] == ',' {
+      at += 1;
+      continue;
+    }
+    end := at;
+    while end < list_str.count && list_str[end] != ',' { end += 1; }
+    if !sht_add_entry_name(nodes, procs, st, wk, mode, stage, list_str[at..<end]) {
+      return false;
+    }
+    at = end + 1;
+  }
+  return true;
+}
+
+sht_res_id :: (nodes: [] const AG_Node, st: [] SHT_State, wk: SHT_Work, prm_node: int) -> u32 #effects(reads, writes, traps) {
+  nm := nodes[prm_node].name;
+  for i: 0..<st[0].res_name_n {
+    if nodes[wk.res_names[i]].name == nm { return cast(u32)i; }
+  }
+  idx := st[0].res_name_n;
+  if idx >= wk.res_names.count {
+    sht_refuse(st, SHT_ROOT_LOC, "a module larger than its buffers");
+    return sht_nothing();
+  }
+  wk.res_names[idx] = prm_node;
+  st[0].res_name_n = idx + 1;
+  return cast(u32)idx;
+}
+
+SHT_encode :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  procs: [] const int,
+  mode: u32,
+  v_str: string,
+  f_str: string,
+  c_str: string,
+  out_tree: [] u32,
+  wk: SHT_Work,
+  st: [] SHT_State
+) -> int #export_c #effects(reads, writes, traps) {
+  st[0] = SHT_State.{ok = true, err_mode = mode, err_loc = SHT_ROOT_LOC};
+  fixed := [6]int.[1, 2, 6, 10, 14, 11];
+  for i: 0..<6 {
+    _ = sht_type(nodes, types, st, wk, fixed[i], SHT_ROOT_LOC);
+  }
+  if !st[0].ok { return -1; }
+
+  if mode == SHT_MODE_SPIRV {
+    if v_str.count > 0 && !sht_add_entry_name(nodes, procs, st, wk, mode, 0, v_str) { return -1; }
+    if f_str.count > 0 && !sht_add_entry_name(nodes, procs, st, wk, mode, 1, f_str) { return -1; }
+  } else if mode == SHT_MODE_MODULE {
+    if !sht_add_comma_list(nodes, procs, st, wk, mode, 0, v_str) { return -1; }
+    if !sht_add_comma_list(nodes, procs, st, wk, mode, 1, f_str) { return -1; }
+    if !sht_add_comma_list(nodes, procs, st, wk, mode, 3, c_str) { return -1; }
+    if st[0].entry_n == 0 {
+      st[0].ok = false;
+      st[0].diag_kind = SHT_DIAG_EMPTY;
+      return -1;
+    }
+  } else {
+    if !sht_add_comma_list(nodes, procs, st, wk, mode, 2, v_str) { return -1; }
+    if st[0].entry_n == 0 {
+      st[0].ok = false;
+      st[0].diag_kind = SHT_DIAG_EMPTY;
+      return -1;
+    }
+  }
+
+  p_ord := 0;
+  while p_ord < st[0].reach_n && st[0].ok {
+    sht_procedure(nodes, types, st, wk, p_ord, wk.reach_procs[p_ord]);
+    p_ord += 1;
+  }
+  if !st[0].ok { return -1; }
+
+  ver := SHT_tree_version(st[0].derivative_profile, st[0].control_profile, st[0].array_query);
+  tn := 0;
+  tn = sht_push_u32(st, out_tree, tn, ver);
+  tn = sht_push_u32(st, out_tree, tn, cast(u32)st[0].type_slot_n);
+  for k: 0..<st[0].type_word_n { tn = sht_push_u32(st, out_tree, tn, wk.type_words[k]); }
+  tn = sht_push_u32(st, out_tree, tn, cast(u32)st[0].reach_n);
+  for k: 0..<st[0].all_body_n { tn = sht_push_u32(st, out_tree, tn, wk.all_bodies[k]); }
+  tn = sht_push_u32(st, out_tree, tn, cast(u32)st[0].entry_n);
+  for e_idx: 0..<st[0].entry_n {
+    ent := wk.entries[e_idx];
+    tn = sht_push_u32(st, out_tree, tn, ent.stage);
+    tn = sht_push_u32(st, out_tree, tn, ent.proc);
+    pid := wk.reach_procs[cast(int)ent.proc];
+    pcnt := AG_list_count(nodes, nodes[pid].head, nodes.count);
+    prm := nodes[pid].head;
+    for k: 0..<pcnt {
+      rid: u32 = ifx mode == SHT_MODE_FUNCS then 0 else sht_res_id(nodes, st, wk, prm);
+      tn = sht_push_u32(st, out_tree, tn, rid);
+      prm = nodes[prm].next;
+    }
+  }
+  if !st[0].ok { return -1; }
+  st[0].tree_n = tn;
+  return tn;
+}
+
+sht_append_str :: (buf: [] u8, at: int, s: string) -> int #effects(reads, writes, traps) {
+  if at < 0 || at + s.count > buf.count { return -1; }
+  for i: 0..<s.count { buf[at + i] = s[i]; }
+  return at + s.count;
+}
+
+SHT_append_u32 :: (buf: [] u8, at: int, val: u32) -> int #export_c #effects(reads, writes, traps) {
+  if at < 0 { return -1; }
+  digits: [10]u8;
+  dlen := 0;
+  v := val;
+  if v == 0 {
+    digits[0] = 48;
+    dlen = 1;
+  } else {
+    while v > 0 {
+      digits[dlen] = cast,trunc(u8)(48 + (v % 10));
+      dlen += 1;
+      v = v / 10;
+    }
+  }
+  if at + dlen > buf.count { return -1; }
+  for i: 0..<dlen { buf[at + i] = digits[dlen - 1 - i]; }
+  return at + dlen;
+}
+
+SHT_strip_prefix :: (name: string, strip: string) -> string #export_c #effects(reads, traps) {
+  at := 0;
+  while at < strip.count {
+    if strip[at] == ',' {
+      at += 1;
+      continue;
+    }
+    end := at;
+    while end < strip.count && strip[end] != ',' { end += 1; }
+    pre := strip[at..<end];
+    if name.count > pre.count && name[0..<pre.count] == pre {
+      return name[pre.count..<name.count];
+    }
+    at = end + 1;
+  }
+  return name;
+}
+
+SHT_match_binding :: (id_name: string, bindings_text: string) -> string #export_c #effects(reads, traps) {
+  matched := id_name;
+  at := 0;
+  while at < bindings_text.count {
+    if bindings_text[at] != '\n' {
+      end := at + 1;
+      while end < bindings_text.count && bindings_text[end] != '\n' { end += 1; }
+      line := bindings_text[at..<end];
+      if line.count > id_name.count && line[0] != '#' &&
+         line[0..<id_name.count] == id_name && line[id_name.count] == ' ' {
+        matched = line;
+      }
+      at = end + 1;
+    } else {
+      at += 1;
+    }
+  }
+  return matched;
+}
+
+SHT_build_names :: (
+  nodes: [] const AG_Node,
+  st: SHT_State,
+  wk: SHT_Work,
+  include_resources: bool,
+  strip: string,
+  bindings_text: string,
+  out_buf: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  pos := 0;
+  for p: 0..<st.reach_n {
+    pn := wk.proc_names[p];
+    w := nodes[pn.proc_node].name;
+    if include_resources {
+      is_root := false;
+      for e: 0..<st.entry_n {
+        if cast(int)wk.entries[e].proc == p { is_root = true; }
+      }
+      if is_root { w = SHT_strip_prefix(w, strip); }
+    }
+    pos = sht_append_str(out_buf, pos, w);
+    for k: 0..<pn.count {
+      pos = sht_append_str(out_buf, pos, " ");
+      pos = sht_append_str(out_buf, pos, nodes[wk.all_lnames[pn.start + k]].name);
+    }
+    pos = sht_append_str(out_buf, pos, "\n");
+  }
+  if include_resources {
+    for r: 0..<st.res_name_n {
+      id_nm := nodes[wk.res_names[r]].name;
+      pos = sht_append_str(out_buf, pos, SHT_match_binding(id_nm, bindings_text));
+      pos = sht_append_str(out_buf, pos, "\n");
+    }
+  }
+  return pos;
+}
+
+SHT_format_tree :: (
+  tree: [] const u32,
+  names: string,
+  has_names: bool,
+  out_buf: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  pos := 0;
+  for i: 0..<tree.count {
+    if i > 0 { pos = sht_append_str(out_buf, pos, " "); }
+    pos = SHT_append_u32(out_buf, pos, tree[i]);
+  }
+  pos = sht_append_str(out_buf, pos, "\n");
+  if has_names {
+    pos = sht_append_str(out_buf, pos, names);
+  }
+  return pos;
+}
+
+sht_scalar_code :: (tid: int) -> u32 #pure {
+  if tid == 6 { return 2; }
+  if tid == 10 { return 3; }
+  if tid == 14 { return 4; }
+  return 0;
+}
+
+SHT_scalar_width :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> SHT_ScalarWidth #export_c #effects(reads, traps) {
+  sc := sht_scalar_code(tid);
+  if sc != 0 { return SHT_ScalarWidth.{scalar = sc, width = 1}; }
+  if !SHT_has_type(tid, types.count) || types[tid].kind != AG_KIND_STRUCT || !SHT_has_node(types[tid].decl, nodes.count) {
+    return SHT_ScalarWidth.{};
+  }
+  head := nodes[types[tid].decl].head;
+  fcnt := AG_list_count(nodes, head, nodes.count);
+  if fcnt < 2 || fcnt > 4 { return SHT_ScalarWidth.{}; }
+  s0 := sht_scalar_code(nodes[head].type);
+  if s0 == 0 { return SHT_ScalarWidth.{}; }
+  fld := head;
+  for k: 0..<fcnt {
+    if sht_scalar_code(nodes[fld].type) != s0 { return SHT_ScalarWidth.{}; }
+    fld = nodes[fld].next;
+  }
+  return SHT_ScalarWidth.{scalar = s0, width = cast(u32)fcnt};
+}
+
+sht_find_type_slot :: (slots: [] const SHT_TypeSlot, slot_n: int, tid: int) -> int #effects(reads, traps) {
+  for i: 0..<slot_n {
+    if slots[i].ag_tid == tid { return i; }
+  }
+  return -1;
+}
+
+SHT_reflect :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: SHT_State,
+  wk: SHT_Work,
+  sh_work: [] const u32,
+  out_buf: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  if sh_work.count < 1 { return -1; }
+  kcount := cast(int)sh_work[0];
+  if 1 + 3 * kcount > sh_work.count { return -1; }
+  pos := 0;
+  kinds := [4]string.["", "storage", "image", "sampler"];
+  for k: 0..<kcount {
+    id := sh_work[1 + 3 * k];
+    binding := sh_work[2 + 3 * k];
+    kind := sh_work[3 + 3 * k];
+    kstr := ifx kind < 4 then kinds[cast(int)kind] else "?";
+    rname := ifx cast(int)id < st.res_name_n then nodes[wk.res_names[cast(int)id]].name else "?";
+    pos = sht_append_str(out_buf, pos, "binding ");
+    pos = SHT_append_u32(out_buf, pos, binding);
+    pos = sht_append_str(out_buf, pos, " ");
+    pos = sht_append_str(out_buf, pos, kstr);
+    pos = sht_append_str(out_buf, pos, " ");
+    pos = sht_append_str(out_buf, pos, rname);
+    pos = sht_append_str(out_buf, pos, "\n");
+  }
+  pos = sht_append_str(out_buf, pos, "reflection 2\ntree-version ");
+  pos = SHT_append_u32(out_buf, pos, SHT_tree_version(st.derivative_profile, st.control_profile, st.array_query));
+  pos = sht_append_str(out_buf, pos, "\n");
+  for k: 0..<kcount {
+    id := sh_work[1 + 3 * k];
+    slot := sh_work[2 + 3 * k];
+    kind := sh_work[3 + 3 * k];
+    shape: u32 = 0;
+    stride: u32 = 0;
+    stages: u32 = 0;
+    rname := ifx cast(int)id < st.res_name_n then nodes[wk.res_names[cast(int)id]].name else "?";
+    for e_idx: 0..<st.entry_n {
+      ent := wk.entries[e_idx];
+      pid := wk.reach_procs[cast(int)ent.proc];
+      pcnt := AG_list_count(nodes, nodes[pid].head, nodes.count);
+      prm := nodes[pid].head;
+      for pi: 0..<pcnt {
+        if nodes[prm].name == rname {
+          ti := sht_find_type_slot(wk.type_slots, st.type_slot_n, nodes[prm].type);
+          if ti >= 0 {
+            at := cast(int)wk.type_slots[ti].at;
+            code := wk.type_words[at];
+            if code >= 9 && code <= 11 {
+              stages |= (cast(u32)1 << ent.stage);
+              if code == 9 {
+                stride = cast,trunc(u32)types[types[nodes[prm].type].elem].size;
+              } else {
+                shape = wk.type_words[at + 1];
+              }
+            }
+          }
+        }
+        prm = nodes[prm].next;
+      }
+    }
+    pos = sht_append_str(out_buf, pos, "resource ");
+    pos = SHT_append_u32(out_buf, pos, slot);
+    pos = sht_append_str(out_buf, pos, " ");
+    pos = SHT_append_u32(out_buf, pos, kind);
+    pos = sht_append_str(out_buf, pos, " ");
+    pos = SHT_append_u32(out_buf, pos, shape);
+    pos = sht_append_str(out_buf, pos, " ");
+    pos = SHT_append_u32(out_buf, pos, stride);
+    pos = sht_append_str(out_buf, pos, " ");
+    pos = SHT_append_u32(out_buf, pos, stages);
+    pos = sht_append_str(out_buf, pos, " ");
+    pos = sht_append_str(out_buf, pos, rname);
+    pos = sht_append_str(out_buf, pos, "\n");
+  }
+
+  targets: u32 = 0;
+  writes_depth: u32 = 0;
+  for e_idx: 0..<st.entry_n {
+    ent := wk.entries[e_idx];
+    enode := nodes[wk.reach_procs[cast(int)ent.proc]];
+    if ent.stage == 0 {
+      pcnt := AG_list_count(nodes, enode.head, nodes.count);
+      if pcnt > 2 {
+        attr := nodes[nodes[enode.head].next].next;
+        ti := sht_find_type_slot(wk.type_slots, st.type_slot_n, nodes[attr].type);
+        if ti >= 0 {
+          at := cast(int)wk.type_slots[ti].at;
+          if wk.type_words[at] == 7 && SHT_has_node(types[nodes[attr].type].decl, nodes.count) {
+            pos = sht_append_str(out_buf, pos, "vertex-stride ");
+            pos = SHT_append_u32(out_buf, pos, cast,trunc(u32)types[nodes[attr].type].size);
+            pos = sht_append_str(out_buf, pos, "\n");
+            loc_idx: u32 = 0;
+            fhead := nodes[types[nodes[attr].type].decl].head;
+            fcnt := AG_list_count(nodes, fhead, nodes.count);
+            fld := fhead;
+            for fi: 0..<fcnt {
+              sw := SHT_scalar_width(nodes, types, nodes[fld].type);
+              pos = sht_append_str(out_buf, pos, "vertex-input ");
+              pos = SHT_append_u32(out_buf, pos, loc_idx);
+              pos = sht_append_str(out_buf, pos, " ");
+              pos = SHT_append_u32(out_buf, pos, sw.scalar);
+              pos = sht_append_str(out_buf, pos, " ");
+              pos = SHT_append_u32(out_buf, pos, sw.width);
+              pos = sht_append_str(out_buf, pos, " ");
+              pos = SHT_append_u32(out_buf, pos, cast,trunc(u32)nodes[fld].field_index);
+              pos = sht_append_str(out_buf, pos, "\n");
+              loc_idx += 1;
+              fld = nodes[fld].next;
+            }
+          }
+        }
+      }
+    }
+    if ent.stage == 1 {
+      rsw := SHT_scalar_width(nodes, types, enode.type);
+      if rsw.scalar == 2 && rsw.width == 4 {
+        targets = 1;
+      } else if SHT_has_type(enode.type, types.count) && types[enode.type].kind == AG_KIND_STRUCT &&
+                SHT_has_node(types[enode.type].decl, nodes.count) {
+        fhead := nodes[types[enode.type].decl].head;
+        fcnt := AG_list_count(nodes, fhead, nodes.count);
+        fld := fhead;
+        for fi: 0..<fcnt {
+          if AG_has_flag(nodes[fld].flags, AG_F_FLAG2) {
+            writes_depth = 1;
+          } else {
+            targets += 1;
+          }
+          fld = nodes[fld].next;
+        }
+      }
+    }
+  }
+  pos = sht_append_str(out_buf, pos, "fragment-targets ");
+  pos = SHT_append_u32(out_buf, pos, targets);
+  pos = sht_append_str(out_buf, pos, "\nfragment-depth ");
+  pos = SHT_append_u32(out_buf, pos, writes_depth);
+  pos = sht_append_str(out_buf, pos, "\nderivatives 1 ");
+  pos = SHT_append_u32(out_buf, pos, st.derivative_profile);
+  pos = sht_append_str(out_buf, pos, "\ncontrol 1 ");
+  pos = SHT_append_u32(out_buf, pos, st.control_profile);
+  pos = sht_append_str(out_buf, pos, "\n");
+  return pos;
+}
+
+sht_msg_put :: (buf: [] u8, at: int, s: string) -> int #effects(reads, writes, traps) {
+  pos := at;
+  for i: 0..<s.count {
+    if pos < buf.count {
+      buf[pos] = s[i];
+      pos += 1;
+    }
+  }
+  return pos;
+}
+
+SHT_format_diag :: (st: SHT_State, msg_buf: [] u8) -> AG_Diag #export_c #effects(reads, writes, traps) {
+  if st.diag_kind == SHT_DIAG_MISSING {
+    m := sht_msg_put(msg_buf, 0, "there is no procedure ");
+    m = sht_msg_put(msg_buf, m, st.err_what);
+    m = sht_msg_put(msg_buf, m, ifx st.err_mode == SHT_MODE_FUNCS then " to write as WGSL" else " to make an entry point");
+    fix := ifx st.err_mode == SHT_MODE_SPIRV then "--vertex and --fragment name procedures of the file or what it loads"
+           else ifx st.err_mode == SHT_MODE_MODULE then "--vertices, --fragments and --computes name procedures of the file or what it loads"
+           else "--functions names procedures of the file or what it loads";
+    return AG_Diag.{loc = st.err_loc, code = "E0705", message = cast(string)msg_buf[0..<m], fix = fix};
+  }
+  if st.diag_kind == SHT_DIAG_EMPTY {
+    msg := ifx st.err_mode == SHT_MODE_FUNCS then "coax wgsl needs --functions A,B"
+           else "coax wgsl needs --functions, or --vertices, --fragments or --computes";
+    return AG_Diag.{loc = st.err_loc, code = "E0705", message = msg, fix = "name the procedures to write as WGSL"};
+  }
+  if st.diag_kind == SHT_DIAG_TYPE {
+    m := sht_msg_put(msg_buf, 0, "a ");
+    m = sht_msg_put(msg_buf, m, st.err_what);
+    m = sht_msg_put(msg_buf, m, " value is outside the SPIR-V lowering");
+    return AG_Diag.{
+      loc = st.err_loc,
+      code = "E0704",
+      message = cast(string)msg_buf[0..<m],
+      fix = "coax spirv --vertex/--fragment lowers f32, bool, s32, u32 and int, structs and fixed arrays of them, views of them as an entry's storage, the textures and samplers of metaverse-engine/gpu/shader.coax, if/else, for and while loops with break and continue, and acyclic calls",
+    };
+  }
+  m := sht_msg_put(msg_buf, 0, st.err_what);
+  m = sht_msg_put(msg_buf, m, " is outside the SPIR-V lowering");
+  return AG_Diag.{
+    loc = st.err_loc,
+    code = "E0704",
+    message = cast(string)msg_buf[0..<m],
+    fix = "coax spirv --vertex/--fragment lowers f32, bool, s32, u32 and int, structs and fixed arrays of them, views of them as an entry's storage, the textures and samplers of metaverse-engine/gpu/shader.coax, if/else, for and while loops with break and continue, and acyclic calls",
+  };
+}
+
+SHT_TEST_TYPES :: [16]AG_Type.[
+  AG_Type.{},
+  AG_Type.{kind = AG_KIND_VOID, name = "void"},
+  AG_Type.{kind = AG_KIND_BOOL, size = 1, bits = 1, name = "bool"},
+  AG_Type.{kind = AG_KIND_STRING, size = 16, name = "string"},
+  AG_Type.{kind = AG_KIND_UNTYPED_INT, name = "<int>"},
+  AG_Type.{kind = AG_KIND_UNTYPED_FLOAT, name = "<float>"},
+  AG_Type.{kind = AG_KIND_FLOATING, size = 4, bits = 32, name = "f32"},
+  AG_Type.{kind = AG_KIND_FLOATING, size = 8, bits = 64, name = "f64"},
+  AG_Type.{kind = AG_KIND_INTEGER, size = 1, bits = 8, is_signed = true, name = "s8"},
+  AG_Type.{kind = AG_KIND_INTEGER, size = 2, bits = 16, is_signed = true, name = "s16"},
+  AG_Type.{kind = AG_KIND_INTEGER, size = 4, bits = 32, is_signed = true, name = "s32"},
+  AG_Type.{kind = AG_KIND_INTEGER, size = 8, bits = 64, is_signed = true, name = "int"},
+  AG_Type.{kind = AG_KIND_INTEGER, size = 1, bits = 8, name = "u8"},
+  AG_Type.{kind = AG_KIND_INTEGER, size = 2, bits = 16, name = "u16"},
+  AG_Type.{kind = AG_KIND_INTEGER, size = 4, bits = 32, name = "u32"},
+  AG_Type.{kind = AG_KIND_INTEGER, size = 8, bits = 64, name = "u64"}
+];
+
+#test "SHT classifiers, prefix stripping, binding lookup, and scalar_width cover all boundaries" {
+  #assert !SHT_has_node(-1, 4) && !SHT_has_node(0, 4) && SHT_has_node(1, 4) && SHT_has_node(3, 4) && !SHT_has_node(4, 4);
+  #assert !SHT_has_type(-1, 4) && !SHT_has_type(0, 4) && SHT_has_type(1, 4) && SHT_has_type(3, 4) && !SHT_has_type(4, 4);
+
+  #assert SHT_tree_version(0, 0, false) == 2 && SHT_tree_version(1, 1, false) == 2;
+  #assert SHT_tree_version(2, 0, false) == 3 && SHT_tree_version(0, 2, false) == 3 && SHT_tree_version(0, 0, true) == 3;
+  #assert SHT_tree_version(3, 0, false) == 3 && SHT_tree_version(0, 3, false) == 3;
+
+  want_bops := [18]u32.[34, 35, 36, 37, 38, 46, 47, 48, 49, 44, 45, 50, 51, 39, 40, 41, 42, 43];
+  for i: 0..<18 {
+    #assert SHT_binop(want_bops[i]) == cast(u32)(i + 1);
+  }
+  #assert SHT_binop(0) == 0 && SHT_binop(33) == 0 && SHT_binop(52) == 0;
+
+  expect_abop := [11]int.[0, 1, 2, 3, 4, 5, 14, 15, 16, 17, 18];
+  for i: 0..<11 {
+    #assert SHT_assign_binop(cast(u32)(23 + i)) == expect_abop[i];
+  }
+  #assert SHT_assign_binop(22) == -1 && SHT_assign_binop(34) == -1 && SHT_assign_binop(0) == -1;
+
+  gnames := [21]string.[
+    "gpu_discard", "gpu_sample", "gpu_sample_level", "gpu_sample_layer", "gpu_sample_layer_level",
+    "gpu_sample_layer_bias", "gpu_load", "gpu_load_depth", "gpu_compare", "gpu_width", "gpu_height",
+    "gpu_dpdx", "gpu_dpdy", "gpu_fwidth",
+    "gpu_dpdx_fine", "gpu_dpdy_fine", "gpu_fwidth_fine", "gpu_demote_helper",
+    "gpu_atomic_add", "gpu_atomic_max", "gpu_atomic_min"
+  ];
+  for i: 0..<21 {
+    #assert SHT_gpu_intrinsic(gnames[i]) == cast(u32)(i + 1);
+  }
+  #assert SHT_gpu_intrinsic("gpu_depth_width") == 10 && SHT_gpu_intrinsic("gpu_layer_width") == 10;
+  #assert SHT_gpu_intrinsic("gpu_depth_height") == 11 && SHT_gpu_intrinsic("gpu_layer_height") == 11;
+  #assert SHT_gpu_intrinsic("other") == 0 && SHT_gpu_intrinsic("") == 0;
+
+  #assert SHT_f32_from_f64_bits(0x3FF8000000000000) == 0x3FC00000;
+  #assert SHT_f32_from_int_bits(false, 2) == 0x40000000 && SHT_f32_from_int_bits(true, 0xFFFFFFFFFFFFFFFE) == 0xC0000000;
+
+  #assert SHT_strip_prefix("eg_post_fs", ",eg_,glade_") == "post_fs";
+  #assert SHT_strip_prefix("x", ",a_") == "x" && SHT_strip_prefix("a_vs", ",a_") == "vs";
+  #assert SHT_strip_prefix("glade_vs", "eg_,glade_") == "vs";
+  #assert SHT_strip_prefix("eg_", "eg_") == "eg_";
+  #assert SHT_strip_prefix("plain", "eg_,") == "plain" && SHT_strip_prefix("plain", "") == "plain";
+
+  btxt := "\n#u 9 9\nu 0 0 uniform\nu_other 0 1\nu 0 2 rw\n#u 8 8\n";
+  #assert SHT_match_binding("u", btxt) == "u 0 2 rw";
+  #assert SHT_match_binding("v", "\nv 1 2") == "v 1 2";
+  #assert SHT_match_binding("v", "x\nv 1 2") == "v 1 2";
+  #assert SHT_match_binding("#u", btxt) == "#u";
+  #assert SHT_match_binding("u_other", "u_other") == "u_other";
+  #assert SHT_match_binding("missing", btxt) == "missing";
+
+  ubuf: [8]u8;
+  #assert SHT_append_u32(ubuf[0..<4], -1, 5) == -1;
+  #assert SHT_append_u32(ubuf[0..<4], 1, 105) == 4 && cast(string)ubuf[1..<4] == "105";
+  #assert SHT_append_u32(ubuf[0..<3], 1, 105) == -1 && SHT_append_u32(ubuf[0..<2], 1, 105) == -1;
+
+  want_sc := [16]int.[-1, 0, 1, -1, -1, -1, 2, -1, -1, -1, 3, 5, -1, -1, 4, 6];
+  for i: 0..<16 {
+    #assert SHT_scalar_type_code(i) == want_sc[i];
+  }
+  #assert SHT_scalar_type_code(-1) == -1 && SHT_scalar_type_code(16) == -1;
+
+  ts: [24]AG_Type;
+  ns: [20]AG_Node;
+  for i: 0..<16 { ts[i] = SHT_TEST_TYPES[i]; }
+  #assert SHT_scalar_width(ns[..], ts[..], 6).scalar == 2 && SHT_scalar_width(ns[..], ts[..], 6).width == 1;
+  #assert SHT_scalar_width(ns[..], ts[..], 10).scalar == 3 && SHT_scalar_width(ns[..], ts[..], 14).scalar == 4;
+  #assert SHT_scalar_width(ns[..], ts[..], 11).scalar == 0 && SHT_scalar_width(ns[..], ts[..], 0).scalar == 0 && SHT_scalar_width(ns[..], ts[..], 24).scalar == 0;
+
+  // V2, V4, 1-field, 5-field, mixed-scalar, non-scalar field structs
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, type = 6, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, type = 6, next = 0};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  #assert SHT_scalar_width(ns[..], ts[..], 16).scalar == 2 && SHT_scalar_width(ns[..], ts[..], 16).width == 2;
+  ns[3].next = 4; ns[4] = AG_Node.{kind = AG_TAG_FIELD, type = 6, next = 5}; ns[5] = AG_Node.{kind = AG_TAG_FIELD, type = 6, next = 0};
+  #assert SHT_scalar_width(ns[..], ts[..], 16).scalar == 2 && SHT_scalar_width(ns[..], ts[..], 16).width == 4;
+  ns[5].next = 6; ns[6] = AG_Node.{kind = AG_TAG_FIELD, type = 6, next = 0};
+  #assert SHT_scalar_width(ns[..], ts[..], 16).width == 0;
+  ns[2].next = 0;
+  #assert SHT_scalar_width(ns[..], ts[..], 16).width == 0;
+  ns[2].next = 3; ns[3].next = 0; ns[3].type = 10;
+  #assert SHT_scalar_width(ns[..], ts[..], 16).width == 0;
+  ns[2].type = 2; ns[3].type = 2;
+  #assert SHT_scalar_width(ns[..], ts[..], 16).width == 0;
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+  #assert SHT_scalar_width(ns[..], ts[..], 17).width == 0;
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 6, length = 2};
+  #assert SHT_scalar_width(ns[..], ts[..], 18).width == 0;
+}
+
+#test "SHT_encode, SHT_build_names, SHT_format_tree, and SHT_reflect emit exact v2/v3 words, names, and reflection" {
+  ts: [32]AG_Type;
+  ns: [120]AG_Node;
+  for i: 0..<16 { ts[i] = SHT_TEST_TYPES[i]; }
+
+  // V4 (tid 16), Attr (tid 17: v4 at 0, u32 #flat at 16), FragOut (tid 18: v4 c0, f32 #depth d),
+  // [2]f32 (tid 19), []f32 (tid 20), Tex2D (21), Tex2DArray (22), TexDepth (23), Sampler (24), SamplerCompare (25)
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "V4", head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 6, field_index = 0, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "y", type = 6, field_index = 4, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "z", type = 6, field_index = 8, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "w", type = 6, field_index = 12, b = 6, next = 0};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0x3FF0000000000000, type = 6};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, size = 16, name = "V4"};
+
+  ns[7] = AG_Node.{kind = AG_TAG_STRUCT, name = "Attr", head = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_FIELD, name = "pos", type = 16, field_index = 0, next = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_FIELD, name = "id", type = 14, field_index = 16, flags = AG_F_FLAG, next = 0};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 7, size = 24, name = "Attr"};
+
+  ns[10] = AG_Node.{kind = AG_TAG_STRUCT, name = "FragOut", head = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, name = "c0", type = 16, field_index = 0, next = 18};
+  ns[18] = AG_Node.{kind = AG_TAG_FIELD, name = "c1", type = 16, field_index = 16, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, name = "z", type = 6, field_index = 32, flags = AG_F_FLAG2, next = 0};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, decl = 10, size = 36, name = "FragOut"};
+
+  ts[19] = AG_Type.{kind = AG_KIND_ARRAY, elem = 6, length = 2, size = 8, name = "[2] f32"};
+  ts[20] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, size = 16, name = "[] f32"};
+
+  ns[13] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tex2D"};
+  ns[14] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tex2DArray"};
+  ns[15] = AG_Node.{kind = AG_TAG_STRUCT, name = "TexDepth"};
+  ns[16] = AG_Node.{kind = AG_TAG_STRUCT, name = "Sampler"};
+  ns[17] = AG_Node.{kind = AG_TAG_STRUCT, name = "SamplerCompare"};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, decl = 13, name = "Tex2D"};
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, decl = 14, name = "Tex2DArray"};
+  ts[23] = AG_Type.{kind = AG_KIND_STRUCT, decl = 15, name = "TexDepth"};
+  ts[24] = AG_Type.{kind = AG_KIND_STRUCT, decl = 16, name = "Sampler"};
+  ts[25] = AG_Type.{kind = AG_KIND_STRUCT, decl = 17, name = "SamplerCompare"};
+
+  // GPU intrinsics procs: gpu_discard(20), gpu_dpdx(21), gpu_dpdx_fine(22), gpu_demote_helper(23), gpu_width(24)
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_discard", type = 1};
+  ns[21] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_dpdx", type = 6};
+  ns[22] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_dpdx_fine", type = 6};
+  ns[23] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_demote_helper", type = 1};
+  ns[24] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_width", type = 14};
+
+  // helper(x: u32, big: u64) -> f32: wrapping u32, bitcast, 64-bit const, cast, while/break/continue, for_range, array_lit + local view
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "eg_helper", type = 6, head = 26, b = 28};
+  ns[26] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 14, next = 27};
+  ns[27] = AG_Node.{kind = AG_TAG_PARAM, name = "big", type = 15, next = 0};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 29};
+  // arr := [2]f32.[1.0f32, 2];
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "arr", type = 19, a = 30, next = 33};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 19, head = 31};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0x3FF0000000000000, type = 6, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = 6, next = 0};
+  // vw := arr[..];
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "vw", type = 20, a = 34, next = 36};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 35, type = 20};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "arr", type = 19};
+  // vw[0] += f32_from_bits(add_wrap(x, f32_bits(arr[1])));
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 24, c = 37, a = 40, next = 48};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 38, b = 39, type = 6};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "vw", type = 20};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 11};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = 2, head = 41, type = 6};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = 7, head = 42, type = 14};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 14, next = 43};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = 4, head = 44, type = 14, next = 0};
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 35, b = 45, type = 6};
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  // while big == 0x100000002 { if true { break; } else { continue; } }
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 49, c = 52, next = 56};
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 44, a = 50, b = 51, type = 2};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "big", type = 15};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0x100000002, type = 15};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_IF, a = 53, c = 54, d = 55};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1, type = 2};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_BREAK};
+  ns[55] = AG_Node.{kind = AG_TAG_STMT_CONTINUE};
+  // for k: 0..<vw.count { }
+  ns[56] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "k", type = 11, a = 39, b = 57, c = 58, next = 59};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 38, name = "count", field_index = -1, type = 11};
+  ns[58] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 0};
+  // return cast(f32)x + sin(+(-vw[0]));
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 60};
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 61, b = 62, type = 6};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 42, type = 6};
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_CALL, intrinsic = 1, head = 63, type = 6};
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 34, a = 64, type = 6};
+  ns[64] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 35, a = 37, type = 6};
+
+  // eg_vs(vid: u32, iid: u32, attr: Attr) -> V4
+  ns[70] = AG_Node.{kind = AG_TAG_PROC, name = "eg_vs", type = 16, head = 71, b = 75};
+  ns[71] = AG_Node.{kind = AG_TAG_PARAM, name = "vid", type = 14, next = 72};
+  ns[72] = AG_Node.{kind = AG_TAG_PARAM, name = "iid", type = 14, next = 73};
+  ns[73] = AG_Node.{kind = AG_TAG_PARAM, name = "attr", type = 17, next = 0};
+  ns[75] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 76};
+  // return V4.{x = (V4.{y = eg_helper(attr.id, 5u64)}).y, z = 3.0f32}
+  ns[76] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 77};
+  ns[77] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 16, head = 78};
+  ns[78] = AG_Node.{kind = AG_TAG_FIELD_INIT, field_index = 0, a = 79, next = 86};
+  ns[86] = AG_Node.{kind = AG_TAG_FIELD_INIT, field_index = 2, a = 87, next = 0};
+  ns[87] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0x4008000000000000, type = 6};
+  ns[79] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 80, field_index = 1, type = 6};
+  ns[80] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 16, head = 81};
+  ns[81] = AG_Node.{kind = AG_TAG_FIELD_INIT, field_index = 1, a = 82};
+  ns[82] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 25, head = 83, type = 6};
+  ns[83] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 84, field_index = 1, type = 14, next = 85};
+  ns[84] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "attr", type = 17};
+  ns[85] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5, type = 15, next = 0};
+
+  // eg_fs(vid: V4, u: []f32, layers: Tex2DArray, depth: TexDepth, smp: Sampler, cmp: SamplerCompare, t2: Tex2D) -> FragOut
+  ns[90] = AG_Node.{kind = AG_TAG_PROC, name = "eg_fs", type = 18, head = 91, b = 98};
+  ns[91] = AG_Node.{kind = AG_TAG_PARAM, name = "vid", type = 16, next = 92}; // shares res_id 0 ("vid") with eg_vs!
+  ns[92] = AG_Node.{kind = AG_TAG_PARAM, name = "u", type = 20, next = 93};
+  ns[93] = AG_Node.{kind = AG_TAG_PARAM, name = "layers", type = 22, next = 94};
+  ns[94] = AG_Node.{kind = AG_TAG_PARAM, name = "depth", type = 23, next = 95};
+  ns[95] = AG_Node.{kind = AG_TAG_PARAM, name = "smp", type = 24, next = 96};
+  ns[96] = AG_Node.{kind = AG_TAG_PARAM, name = "cmp", type = 25, next = 97};
+  ns[97] = AG_Node.{kind = AG_TAG_PARAM, name = "t2", type = 21, next = 0};
+  ns[98] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 99};
+  ns[99] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 100, next = 101};
+  ns[100] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 20, type = 1}; // gpu_discard
+  ns[101] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 102, next = 104};
+  ns[102] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 21, head = 103, type = 6}; // gpu_dpdx
+  ns[103] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0, type = 6};
+  ns[104] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 105};
+  ns[105] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 18, head = 0};
+
+  tslots: [32]SHT_TypeSlot;
+  twords: [128]u32;
+  rprocs: [16]int;
+  ents: [8]SHT_Entry;
+  rnames: [16]int;
+  pnames: [16]SHT_ProcNames;
+  alnames: [64]int;
+  abodies: [512]u32;
+  bbuf: [256]u32;
+  ltypes: [32]u32;
+  scope: [32]SHT_Scope;
+  wk := SHT_Work.{
+    type_slots = tslots[..], type_words = twords[..], reach_procs = rprocs[..], entries = ents[..],
+    res_names = rnames[..], proc_names = pnames[..], all_lnames = alnames[..], all_bodies = abodies[..],
+    body_buf = bbuf[..], local_types = ltypes[..], scope = scope[..],
+  };
+  st: [1]SHT_State;
+  tree: [512]u32;
+  procs := [3]int.[25, 70, 90];
+
+  nt := SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_SPIRV, "eg_vs", "eg_fs", "", tree[..], wk, st[..]);
+  want_t2 := [267]u32.[
+    2, 17,
+    0, 1, 2, 3, 4, 5,
+    7, 4, 2, 0, 2, 4, 2, 8, 2, 12, 16,
+    7, 2, 6, 0, 4, 0x80000010, 24,
+    6,
+    9, 2,
+    10, 1,
+    10, 2,
+    11, 0,
+    11, 1,
+    10, 0,
+    7, 3, 6, 0, 6, 16, 2, 0x40000020, 36,
+    8, 2, 2, 4,
+    3,
+    6, 3, 4, 4, 7, 3, 4, 4, 7, 38,
+    1, 1,
+    4, 31, 6, 4,
+    25, 31, 6, 4, 17, 2, 22, 2, 2, 27, 41, 40, 2, 1, 16, 8, 5, 0, 17, 2, 16, 2, 0x3F800000, 1,
+    17, 2,
+    16, 2, 0x40400000,
+    16, 2, 0x3F800000,
+    15, 7, 6, 9, 10, 11, 12, 13, 14, 7, 6, 9, 10, 11, 12, 13, 14, 25,
+    1, 3,
+    2, 33, 1, 0, 0,
+    2, 33, 12, 2, 1, 16, 2, 0,
+    4, 31, 15, 3, 17, 6, 17, 6, 17, 2,
+    2, 2, 4, 8, 5, 4, 8, 16, 9, 5, 97,
+    1, 6,
+    3, 40, 2, 31, 16, 2, 16, 2, 0x3F800000, 16, 2, 0x40000000,
+    11, 3, 2,
+    3, 42, 40, 3, 16, 5, 0, 0, 19, 1, 27, 42, 40, 3, 16, 5, 0, 0, 30, 2, 19, 1, 18, 0, 30, 4, 27, 42, 40, 2, 16, 5, 1, 0,
+    7, 19, 10, 18, 1, 16, 8, 2, 1, 6, 1, 16, 1, 1, 9, 10,
+    8, 4, 16, 5, 0, 0, 32, 40, 3, 1, 0,
+    4, 19, 1, 29, 2, 18, 0, 23, 1, 1, 20, 27, 42, 40, 3, 16, 5, 0, 0,
+    2,
+    0, 0, 0, 1, 2,
+    1, 1, 0, 3, 4, 5, 6, 7, 8
+  ];
+  #assert nt == 267 && st[0].ok && st[0].derivative_profile == 1 && st[0].control_profile == 1 && !st[0].array_query;
+  for k: 0..<267 {
+    #assert tree[k] == want_t2[k];
+  }
+  #assert st[0].reach_n == 3 && wk.reach_procs[0] == 70 && wk.reach_procs[1] == 90 && wk.reach_procs[2] == 25;
+
+  // Reflection v2 report (including exact res_name_n boundary id == 9 and kind == 4)
+  sh_work := [13]u32.[4, 3, 0, 1, 4, 1, 2, 6, 2, 3, 9, 3, 4];
+  rbuf: [1024]u8;
+  rn := SHT_reflect(ns[..], ts[..], st[0], wk, sh_work[..], rbuf[..]);
+  #assert rn > 0;
+  rep := cast(string)rbuf[0..<rn];
+  want_rep := "binding 0 storage u\nbinding 1 image layers\nbinding 2 sampler smp\nbinding 3 ? ?\nreflection 2\ntree-version 2\nresource 0 1 0 4 2 u\nresource 1 2 1 0 2 layers\nresource 2 3 0 0 2 smp\nresource 3 4 0 0 0 ?\nvertex-stride 24\nvertex-input 0 2 4 0\nvertex-input 1 4 1 16\nfragment-targets 2\nfragment-depth 1\nderivatives 1 1\ncontrol 1 1\n";
+  #assert rep == want_rep;
+
+  // MODULE mode + SHT_build_names + SHT_format_tree
+  nt_mod := SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_MODULE, "eg_vs", "eg_fs", "", tree[..], wk, st[..]);
+  #assert nt_mod == nt;
+  nbuf: [512]u8;
+  nn := SHT_build_names(ns[..], st[0], wk, true, "eg_", "u 0 0 uniform\nlayers 0 1\n", nbuf[..]);
+  #assert nn > 0;
+  nm_str := cast(string)nbuf[0..<nn];
+  #assert nm_str == "vs vid iid attr\nfs vid u layers depth smp cmp t2\neg_helper x big arr vw k\nvid\niid\nattr\nu 0 0 uniform\nlayers 0 1\ndepth\nsmp\ncmp\nt2\n";
+
+  tbuf: [4096]u8;
+  tn_only := SHT_format_tree(tree[0..<3], nm_str, false, tbuf[..]);
+  #assert tn_only > 0 && cast(string)tbuf[0..<tn_only] == "2 17 0\n";
+  tn_with := SHT_format_tree(tree[0..<2], "fn a\n", true, tbuf[..]);
+  #assert tn_with > 0 && cast(string)tbuf[0..<tn_with] == "2 17\nfn a\n";
+
+  // FUNCS mode: stage 2 entries, parameter name IDs are 0, names exclude resource lines and keep prefix
+  nt_fn := SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "eg_vs", "", "", tree[..], wk, st[..]);
+  #assert nt_fn > 20 && tree[nt_fn - 5] == 2 && tree[nt_fn - 4] == 0 && tree[nt_fn - 1] == 0;
+  nn_fn := SHT_build_names(ns[..], st[0], wk, false, "eg_", "", nbuf[..]);
+  #assert cast(string)nbuf[0..<nn_fn] == "eg_vs vid iid attr\neg_helper x big arr vw k\n";
+}
+
+#test "SHT_encode and SHT_format_diag cover tree v3 upgrades, V4 fragment target, and all E0704/E0705 refusals" {
+  ts: [28]AG_Type;
+  ns: [60]AG_Node;
+  for i: 0..<16 { ts[i] = SHT_TEST_TYPES[i]; }
+
+  // V4 (tid 16), Tex2DArray (tid 17)
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "V4", head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 6, field_index = 0, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "y", type = 6, field_index = 4, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "z", type = 6, field_index = 8, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "w", type = 6, field_index = 12, next = 0};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, size = 16, name = "V4"};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tex2DArray"};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 6, name = "Tex2DArray"};
+
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_dpdx_fine", type = 6};
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_demote_helper", type = 1};
+  ns[9] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_width", type = 14};
+
+  // fs_v3(tex: Tex2DArray, flag: bool) -> V4
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "f", type = 16, head = 11, b = 13, loc = AG_Loc.{line = 5, column = 1, offset = 5}};
+  ns[11] = AG_Node.{kind = AG_TAG_PARAM, name = "tex", type = 17, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_PARAM, name = "flag", type = 2, next = 0};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  // v: V4 = ---; v.x = ifx !flag then gpu_dpdx_fine(cast(f32)gpu_width(tex)) else 0.0f32; gpu_demote_helper(); return v;
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v", type = 16, flags = AG_F_FLAG, next = 15};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 23, c = 16, a = 18, next = 26};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 17, field_index = 0, type = 6};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 16};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 19, b = 21, c = 25, type = 6};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 52, a = 20, type = 2};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "flag", type = 2};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 7, head = 22, type = 6};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 23, type = 6};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 9, head = 24, type = 14};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tex", type = 17};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0, type = 6};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 27, next = 28};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 8, type = 1};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 17};
+
+  // c_main() -> void { return; }
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, name = "c", type = 1, b = 31};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 0};
+
+  tslots: [32]SHT_TypeSlot;
+  twords: [128]u32;
+  rprocs: [16]int;
+  ents: [8]SHT_Entry;
+  rnames: [16]int;
+  pnames: [16]SHT_ProcNames;
+  alnames: [32]int;
+  abodies: [256]u32;
+  bbuf: [128]u32;
+  ltypes: [32]u32;
+  scope: [32]SHT_Scope;
+  wk := SHT_Work.{
+    type_slots = tslots[..], type_words = twords[..], reach_procs = rprocs[..], entries = ents[..],
+    res_names = rnames[..], proc_names = pnames[..], all_lnames = alnames[..], all_bodies = abodies[..],
+    body_buf = bbuf[..], local_types = ltypes[..], scope = scope[..],
+  };
+  st: [1]SHT_State;
+  tree: [256]u32;
+  procs := [2]int.[10, 30];
+  mbuf: [256]u8;
+
+  // Tree v3 + V4 fragment target = 1 + compute stage 3
+  nt := SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_SPIRV, "", "f", "", tree[..], wk, st[..]);
+  want_t3 := [75]u32.[
+    3, 8,
+    0, 1, 2, 3, 4, 5,
+    10, 1,
+    7, 4, 2, 0, 2, 4, 2, 8, 2, 12, 16,
+    1,
+    7, 2, 6, 1, 3, 6, 1, 7, 39,
+    1, 4,
+    3, 40, 2, 17, 7,
+    3, 41, 40, 2, 0, 24, 21, 18, 1, 33, 15, 2, 1, 29, 2, 33, 10, 4, 1, 18, 0, 16, 2, 0,
+    2, 33, 18, 0, 0,
+    4, 18, 2,
+    1,
+    1, 0, 0, 1
+  ];
+  #assert nt == 75 && st[0].derivative_profile == 2 && st[0].control_profile == 2 && st[0].array_query;
+  for k: 0..<75 {
+    #assert tree[k] == want_t3[k];
+  }
+  sh_empty := [1]u32.[0];
+  rbuf: [256]u8;
+  rn := SHT_reflect(ns[..], ts[..], st[0], wk, sh_empty[..], rbuf[..]);
+  #assert rn > 0 && cast(string)rbuf[0..<rn] == "reflection 2\ntree-version 3\nfragment-targets 1\nfragment-depth 0\nderivatives 1 2\ncontrol 1 2\n";
+  #assert SHT_reflect(ns[..], ts[..], st[0], wk, sh_empty[0..<0], rbuf[..]) == -1;
+  sh_bad := [2]u32.[1, 0];
+  #assert SHT_reflect(ns[..], ts[..], st[0], wk, sh_bad[..], rbuf[..]) == -1;
+  #assert SHT_reflect(ns[..], ts[..], st[0], wk, sh_empty[..], rbuf[0..<10]) == -1;
+
+  nt_cs := SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_MODULE, "c", "f", "c", tree[..], wk, st[..]);
+  #assert nt_cs > 10 && wk.entries[0].stage == 0 && wk.entries[1].stage == 1 && wk.entries[2].stage == 3;
+
+  // E0705 missing/empty entry diagnostics across all 3 modes
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_SPIRV, "miss", "", "", tree[..], wk, st[..]) == -1 && !st[0].ok;
+  d0 := SHT_format_diag(st[0], mbuf[..]);
+  #assert d0.code == "E0705" && d0.loc.line == 1 && d0.message == "there is no procedure miss to make an entry point";
+  #assert d0.fix == "--vertex and --fragment name procedures of the file or what it loads";
+  d0_trunc := SHT_format_diag(st[0], mbuf[0..<6]);
+  #assert d0_trunc.message == "there ";
+
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_SPIRV, "", "miss2", "", tree[..], wk, st[..]) == -1 && !st[0].ok;
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_MODULE, ",,", "", "", tree[..], wk, st[..]) == -1 && !st[0].ok;
+  d1 := SHT_format_diag(st[0], mbuf[..]);
+  #assert d1.code == "E0705" && d1.loc.line == 1 && d1.message == "coax wgsl needs --functions, or --vertices, --fragments or --computes";
+  #assert d1.fix == "name the procedures to write as WGSL";
+
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_MODULE, "miss_v", "", "", tree[..], wk, st[..]) == -1 && !st[0].ok;
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_MODULE, "", "miss_m", "", tree[..], wk, st[..]) == -1 && !st[0].ok;
+  d2 := SHT_format_diag(st[0], mbuf[..]);
+  #assert d2.message == "there is no procedure miss_m to make an entry point";
+  #assert d2.fix == "--vertices, --fragments and --computes name procedures of the file or what it loads";
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_MODULE, "", "", "miss_c", tree[..], wk, st[..]) == -1 && !st[0].ok;
+
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "", "", "", tree[..], wk, st[..]) == -1 && !st[0].ok;
+  d3 := SHT_format_diag(st[0], mbuf[..]);
+  #assert d3.loc.line == 1 && d3.message == "coax wgsl needs --functions A,B";
+
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "miss_f", "", "", tree[..], wk, st[..]) == -1 && !st[0].ok;
+  d4 := SHT_format_diag(st[0], mbuf[..]);
+  #assert d4.message == "there is no procedure miss_f to write as WGSL";
+  #assert d4.fix == "--functions names procedures of the file or what it loads";
+
+  // E0704 type refusal ("a f64 value"), #total, #decreases, while #decreases, bodyless proc
+  ns[30].type = 7;
+  ns[30].loc = AG_Loc.{line = 44, column = 3, offset = 44};
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_SPIRV, "c", "", "", tree[..], wk, st[..]) == -1 && !st[0].ok;
+  d5 := SHT_format_diag(st[0], mbuf[..]);
+  #assert d5.code == "E0704" && d5.loc.line == 44 && d5.message == "a f64 value is outside the SPIR-V lowering";
+  ns[30].type = 1;
+
+  ns[30].flags = AG_F_TOTAL_DECL;
+  ns[30].total_loc = AG_Loc.{line = 77, column = 1, offset = 77};
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_SPIRV, "c", "", "", tree[..], wk, st[..]) == -1;
+  d6 := SHT_format_diag(st[0], mbuf[..]);
+  #assert d6.code == "E0704" && d6.loc.line == 77 && d6.message == "a procedure termination contract is outside the SPIR-V lowering";
+  ns[30].flags = 0;
+
+  ns[30].decreases_head = 25;
+  ns[30].decreases_loc = AG_Loc.{line = 78, column = 1, offset = 78};
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_SPIRV, "c", "", "", tree[..], wk, st[..]) == -1;
+  #assert st[0].err_loc.line == 78 && st[0].err_what == "a procedure termination contract";
+  ns[30].decreases_head = 0;
+
+  ns[30].b = 0;
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_SPIRV, "c", "", "", tree[..], wk, st[..]) == -1;
+  d7 := SHT_format_diag(st[0], mbuf[..]);
+  #assert d7.message == "a procedure without a body is outside the SPIR-V lowering";
+
+  ns[30].b = 40;
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 20, c = 31, decreases_head = 25, decreases_loc = AG_Loc.{line = 80, column = 1, offset = 80}};
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_SPIRV, "c", "", "", tree[..], wk, st[..]) == -1;
+  #assert st[0].err_loc.line == 80 && st[0].err_what == "#decreases";
+}
+
+#test "SHT_encode exact word-for-word verification and exhaustive expression, place, reflection, and buffer bounds" {
+  ts: [30]AG_Type;
+  ns: [96]AG_Node;
+  for i: 0..<16 { ts[i] = SHT_TEST_TYPES[i]; }
+
+  // Helper h2(a: u32) -> s32 { z: bool; z = true; return cast(s32)mul_wrap(sub_wrap(a, C_ONE), 2u32); }
+  ns[1] = AG_Node.{kind = AG_TAG_CONSTANT, name = "C_ONE", a = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 14};
+
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, name = "h2", type = 10, head = 4, b = 5};
+  ns[4] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 14};
+  ns[5] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "z", type = 2, a = 0, next = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 23, c = 8, a = 9, next = 10};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "z", type = 2};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1, type = 2};
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 12, type = 10};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = 9, head = 13, type = 14};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = 8, head = 14, type = 14, next = 16};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 14, next = 15};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "C_ONE", constant = 1, type = 14, next = 0};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = 14, next = 0};
+
+  tslots: [16]SHT_TypeSlot;
+  twords: [64]u32;
+  rprocs: [8]int;
+  ents: [4]SHT_Entry;
+  rnames: [8]int;
+  pnames: [8]SHT_ProcNames;
+  alnames: [16]int;
+  abodies: [128]u32;
+  bbuf: [64]u32;
+  ltypes: [16]u32;
+  scope: [16]SHT_Scope;
+  wk := SHT_Work.{
+    type_slots = tslots[..], type_words = twords[..], reach_procs = rprocs[..], entries = ents[..],
+    res_names = rnames[..], proc_names = pnames[..], all_lnames = alnames[..], all_bodies = abodies[..],
+    body_buf = bbuf[..], local_types = ltypes[..], scope = scope[..],
+  };
+  st: [1]SHT_State;
+  tree: [128]u32;
+  procs := [1]int.[3];
+
+  // Duplicate name in procs picks the last matching proc (sht_find_last_proc)
+  ns[17] = AG_Node.{kind = AG_TAG_PROC, name = "h2", type = 1, b = 0};
+  procs_dup := [2]int.[17, 3];
+  nt := SHT_encode(ns[..], ts[..], procs_dup[..], SHT_MODE_FUNCS, "h2,h2", "", "", tree[..], wk, st[..]);
+  want_h2 := [51]u32.[
+    2, 6, 0, 1, 2, 3, 4, 5,
+    1,
+    3, 1, 4, 2, 4, 1, 28,
+    1, 3,
+    3, 40, 1, 17, 1,
+    3, 40, 1, 16, 1, 1,
+    4, 29, 3, 19, 3, 19, 2, 18, 0, 16, 4, 1, 16, 4, 2,
+    2,
+    2, 0, 0,
+    2, 0, 0
+  ];
+  #assert nt == 51 && st[0].tree_n == 51;
+  for k: 0..<51 {
+    #assert tree[k] == want_h2[k];
+  }
+  tbuf: [512]u8;
+  tf_len := SHT_format_tree(tree[0..<nt], "", false, tbuf[..]);
+  #assert tf_len > 0 && SHT_format_tree(tree[0..<nt], "", false, tbuf[0..<tf_len]) == tf_len;
+  #assert SHT_format_tree(tree[0..<nt], "", false, tbuf[0..<tf_len - 1]) == -1;
+  #assert SHT_format_tree(tree[0..<1], "ab", true, tbuf[0..<4]) == 4;
+  #assert SHT_format_tree(tree[0..<1], "ab", true, tbuf[0..<3]) == -1;
+
+  nbuf: [64]u8;
+  nm_len := SHT_build_names(ns[..], st[0], wk, false, "", "", nbuf[..]);
+  #assert nm_len == 7 && cast(string)nbuf[0..<nm_len] == "h2 a z\n";
+  #assert SHT_build_names(ns[..], st[0], wk, false, "", "", nbuf[0..<7]) == 7;
+  #assert SHT_build_names(ns[..], st[0], wk, false, "", "", nbuf[0..<6]) == -1;
+
+  // Exact buffer boundary checks on every SHT_Work slice + out_tree
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[0..<48], wk, st[..]) == 48;
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[0..<47], wk, st[..]) == -1;
+  #assert st[0].err_what == "a module larger than its buffers";
+
+  wk_ts := wk; wk_ts.type_slots = tslots[0..<5];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[..], wk_ts, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+  wk_tw := wk; wk_tw.type_words = twords[0..<5];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[..], wk_tw, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+  wk_rp := wk; wk_rp.reach_procs = rprocs[0..<0];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[..], wk_rp, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+  wk_en := wk; wk_en.entries = ents[0..<0];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[..], wk_en, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+  wk_rn := wk; wk_rn.res_names = rnames[0..<0];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_SPIRV, "h2", "", "", tree[..], wk_rn, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+  wk_pn := wk; wk_pn.proc_names = pnames[0..<0];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[..], wk_pn, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+  wk_al := wk; wk_al.all_lnames = alnames[0..<1];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[..], wk_al, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+  wk_lt := wk; wk_lt.local_types = ltypes[0..<1];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[..], wk_lt, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+  wk_sc := wk; wk_sc.scope = scope[0..<1];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[..], wk_sc, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+  wk_ab := wk; wk_ab.all_bodies = abodies[0..<10];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[..], wk_ab, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+  wk_bb := wk; wk_bb.body_buf = bbuf[0..<10];
+  #assert SHT_encode(ns[..], ts[..], procs[..], SHT_MODE_FUNCS, "h2", "", "", tree[..], wk_bb, st[..]) == -1 && st[0].err_what == "a module larger than its buffers";
+}
+
+#test "SHT_encode and SHT_reflect cover all remaining type, scope, place, intrinsic, and reflection boundaries" {
+  ts: [32]AG_Type;
+  ns: [128]AG_Node;
+  for i: 0..<16 { ts[i] = SHT_TEST_TYPES[i]; }
+
+  // PairArr (tid 18) with two newly-encoded array fields [3]f32 (tid 16) and [4]f32 (tid 17)
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 6, length = 3, size = 12, name = "[3] f32"};
+  ts[17] = AG_Type.{kind = AG_KIND_ARRAY, elem = 6, length = 4, size = 16, name = "[4] f32"};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "PairArr", head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "a0", type = 16, field_index = 0, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "a1", type = 17, field_index = 12, next = 0};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, size = 28, name = "PairArr"};
+  ts[19] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0, size = 4, name = "NoDeclS"};
+  ts[20] = AG_Type.{kind = AG_KIND_VIEW, elem = 0, size = 16, name = "BadView"};
+  ts[21] = AG_Type.{kind = AG_KIND_INTEGER, bits = 65, size = 16, name = "u65"};
+  ts[22] = AG_Type.{kind = AG_KIND_VIEW, elem = 6, size = 16, name = "[] f32"};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tex2DArray"};
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, name = "Tex2D"};
+  ts[23] = AG_Type.{kind = AG_KIND_STRUCT, decl = 4, name = "Tex2DArray"};
+  ts[24] = AG_Type.{kind = AG_KIND_STRUCT, decl = 5, name = "Tex2D"};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "V2", head = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 6, field_index = 0, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_FIELD, name = "y", type = 6, field_index = 4, next = 0};
+  ts[25] = AG_Type.{kind = AG_KIND_STRUCT, decl = 6, size = 8, name = "V2"};
+
+  tslots: [32]SHT_TypeSlot;
+  twords: [128]u32;
+  rprocs: [16]int;
+  ents: [8]SHT_Entry;
+  rnames: [16]int;
+  pnames: [16]SHT_ProcNames;
+  alnames: [32]int;
+  abodies: [256]u32;
+  bbuf: [128]u32;
+  ltypes: [32]u32;
+  scope: [32]SHT_Scope;
+  wk := SHT_Work.{
+    type_slots = tslots[..], type_words = twords[..], reach_procs = rprocs[..], entries = ents[..],
+    res_names = rnames[..], proc_names = pnames[..], all_lnames = alnames[..], all_bodies = abodies[..],
+    body_buf = bbuf[..], local_types = ltypes[..], scope = scope[..],
+  };
+  st: [1]SHT_State;
+  tree: [256]u32;
+
+  // p_clean(a: u32) -> void: p: PairArr = --- (with ignored expr a=15 due to AG_F_FLAG);
+  // if false { return; } _ = cast(u32)a; _ = (PairArr.{}).a0; return;
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "p_clean", type = 1, head = 11, b = 12};
+  ns[11] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 14};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "p", type = 18, a = 15, flags = AG_F_FLAG, next = 14};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_IF, a = 15, c = 16, d = 0, next = 17};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 0, type = 2};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 0};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 18, next = 20};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 19, type = 14};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 14};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 21, next = 23};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 22, field_index = 0, type = 16};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 18, head = 0};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 0};
+
+  procs1 := [1]int.[10];
+  wk_sc2 := wk; wk_sc2.scope = scope[0..<2];
+  nt := SHT_encode(ns[..], ts[..], procs1[..], SHT_MODE_MODULE, "", "", ",p_clean", tree[..], wk_sc2, st[..]);
+  want_clean := [62]u32.[
+    2, 9,
+    0, 1, 2, 3, 4, 5,
+    8, 2, 3, 4,
+    8, 2, 4, 4,
+    7, 2, 6, 0, 7, 12, 28,
+    1,
+    0, 1, 4, 2, 4, 8, 27,
+    1, 5,
+    3, 40, 1, 17, 8,
+    6, 0, 16, 1, 0, 5,
+    2, 18, 0,
+    2, 25, 31, 8, 2, 17, 6, 17, 7, 0,
+    5,
+    1,
+    3, 0, 0
+  ];
+  #assert nt == 62;
+  for k: 0..<62 { #assert tree[k] == want_clean[k]; }
+
+  // Entry overflow stops before subsequent missing entry in comma list
+  wk_en0 := wk; wk_en0.entries = ents[0..<0];
+  #assert SHT_encode(ns[..], ts[..], procs1[..], SHT_MODE_FUNCS, "p_clean,nope", "", "", tree[..], wk_en0, st[..]) == -1;
+  #assert st[0].diag_kind == SHT_DIAG_OUTSIDE && st[0].err_what == "a module larger than its buffers";
+
+  // GPU profile & array_query exact boundaries: gpu_fwidth(14), gpu_fwidth_fine(17), gpu_demote_helper(18) alone, gpu_height(11)
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_fwidth", type = 6};
+  ns[26] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_fwidth_fine", type = 6};
+  ns[27] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_demote_helper", type = 1};
+  ns[28] = AG_Node.{kind = AG_TAG_PROC, name = "gpu_height", type = 14};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0, type = 6};
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, name = "gp", type = 1, head = 31, b = 33};
+  ns[31] = AG_Node.{kind = AG_TAG_PARAM, name = "ta", type = 23, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_PARAM, name = "t2", type = 24, next = 0};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 34};
+  procs_gp := [1]int.[30];
+
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 25, head = 29, type = 6};
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) > 0 && st[0].derivative_profile == 1;
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 26, head = 29, type = 6};
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) > 0 && st[0].derivative_profile == 2;
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 27, head = 0, type = 1};
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) > 0 && st[0].derivative_profile == 0 && st[0].control_profile == 2;
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ta", type = 23};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 28, head = 35, type = 14};
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) > 0 && st[0].array_query;
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t2", type = 24};
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) > 0 && !st[0].array_query;
+  ns[34].head = 0;
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) > 0 && !st[0].array_query;
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 14}; ns[34].head = 35;
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) > 0 && !st[0].array_query;
+  ts[26] = AG_Type.{kind = AG_KIND_INTEGER, bits = 32, size = 4, decl = 4, name = "IntWithDecl"};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ta", type = -1}; ns[31].type = 23;
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) > 0 && !st[0].array_query;
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ta", type = 26};
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) > 0 && !st[0].array_query;
+  ns[34].head = -1;
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) > 0 && !st[0].array_query;
+  ts[23].decl = -1; ns[35] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 23}; ns[34].head = 35;
+  #assert SHT_encode(ns[..], ts[..], procs_gp[..], SHT_MODE_FUNCS, "gp", "", "", tree[..], wk, st[..]) == -1;
+  ts[23].decl = 4;
+
+  // Scope isolation & pop checks (empty scope, block pop, range pop, cross-proc reset)
+  ns[40] = AG_Node.{kind = AG_TAG_PROC, name = "p0", type = 1, head = 0, b = 41};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 42};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ghost", type = 14};
+  procs_s := [2]int.[40, 43];
+  ns[43] = AG_Node.{kind = AG_TAG_PROC, name = "p_caller", type = 1, head = 44, b = 45};
+  ns[44] = AG_Node.{kind = AG_TAG_PARAM, name = "ghost", type = 14};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 46};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 40, type = 1};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p_caller", "", "", tree[..], wk, st[..]) == -1;
+
+  // Block scope pop: { ghost := 1u32; }; ghost
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 47};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 48, next = 49};
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "ghost", type = 14, a = 0};
+  ns[49] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 42};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+
+  // Range scope pop: for ghost: 0..<1 {}; ghost
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 11};
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 0};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ghost", type = 11, a = 50, b = 50, c = 51, next = 49};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+
+  // Negative type, literal, cast, place, field, call, array, and local-view boundaries
+  ns[40].type = 0; ns[40].b = 51;
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1 && st[0].err_what == "a <invalid> value";
+  ns[40].type = 19;
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1 && st[0].diag_kind == SHT_DIAG_TYPE;
+  ns[40].type = 20;
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1 && st[0].diag_kind == SHT_DIAG_TYPE;
+  ns[40].type = 1; ns[40].head = 44; ns[40].b = 60;
+
+  ns[59] = AG_Node.{kind = AG_TAG_CONSTANT, name = "ghost", a = -1};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ghost", type = -1};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 14, next = 56};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = 14, next = 0};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 10, next = 56};
+
+  // Constant/literal refusals must specifically set err_what == "this constant" / "this literal"
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 21};
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 62};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1 && st[0].err_what == "this constant";
+
+  bad_lits := [3]AG_Node.[
+    AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = -1},
+    AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 26},
+    AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 19}
+  ];
+  for i: 0..<3 {
+    ns[62] = bad_lits[i];
+    ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 62};
+    #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1 && st[0].err_what == "this literal";
+  }
+
+  bad_exprs := [21]AG_Node.[
+    AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1, type = 14},
+    AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0, type = 14},
+    AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = -1},
+    AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 2},
+    AG_Node.{kind = AG_TAG_EXPR_CAST, a = 50, type = -1},
+    AG_Node.{kind = AG_TAG_EXPR_CAST, a = 50, type = 2},
+    AG_Node.{kind = AG_TAG_EXPR_CAST, a = 15, type = 14},
+    AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ghost", constant = -1, type = 14},
+    AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ghost", constant = 59, type = 14},
+    AG_Node.{kind = AG_TAG_EXPR_FIELD, a = -1, name = "bad", field_index = -1, type = 11},
+    AG_Node.{kind = AG_TAG_EXPR_FIELD, a = -1, name = "count", field_index = -1, type = 11},
+    AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 61, name = "count", field_index = -1, type = 11},
+    AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 42, name = "count", field_index = -1, type = 11},
+    AG_Node.{kind = AG_TAG_EXPR_INDEX, a = -1, b = 50, type = 6},
+    AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 61, b = 50, type = 6},
+    AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = 10, head = 57, type = 14},
+    AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = 7, head = -1, type = 14},
+    AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = 7, head = 58, type = 14},
+    AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = 7, head = 56, type = 14},
+    AG_Node.{kind = AG_TAG_EXPR_CALL, proc = -1, type = 1},
+    AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = -1, head = 0}
+  ];
+  for i: 0..<21 {
+    ns[62] = bad_exprs[i];
+    ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 62};
+    #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+    #assert st[0].err_what == "this expression" || st[0].err_what == "this constant";
+  }
+
+  // Non-place array index rvalue, print call, byte_intrinsic=1 call, foreign call, missing expr/stmt
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 16, head = 0}; // wrong length 0 != 3
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 63};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 0};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_IF, a = 15, c = 0};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+  ns[64] = AG_Node.{kind = AG_TAG_PROC, name = "ext_fn", type = 1, b = 51, flags = AG_F_FLAG2};
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 64, type = 1}; ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 62};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+  ns[64].flags = 0;
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 64, flags = AG_F_BUILTIN_PRINT, type = 1};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 64, byte_intrinsic = 1, type = 1};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+
+  // Assign invalid target=0, invalid op=22, constant ident target, non-place array index
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 23, c = 0, a = 50};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 22, c = 42, a = 50};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+  ns[65] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ghost", constant = 59, type = 14};
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 23, c = 65, a = 50};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+  ns[66] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0, type = 6, next = 67};
+  ns[67] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0, type = 6, next = 68};
+  ns[68] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0, type = 6, next = 0};
+  ns[69] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 16, head = 66};
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 69, b = 50, type = 6};
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 70};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+
+  // Local-view slice guards with in-scope array param `ghost: [3]f32`
+  ns[44].type = 16; // param `ghost` is now [3]f32 (AG_KIND_ARRAY)!
+  ns[72] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ghost", type = 16};
+  ns[69].name = "ghost"; // EXPR_ARRAY (non-ident) whose name matches in-scope array!
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "vw", type = 22, a = -1, flags = 0};
+  #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) > 0;
+  bad_slices := [7]AG_Node.[
+    AG_Node.{kind = AG_TAG_EXPR_INT, a = 72, value = 1, type = 2},
+    AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 72, b = 50, type = 22},
+    AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 72, c = 50, type = 22},
+    AG_Node.{kind = AG_TAG_EXPR_SLICE, a = -1, type = 22},
+    AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 69, type = 22},
+    AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 61, type = 22},
+    AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 42, type = 22}
+  ];
+  for i: 0..<7 {
+    ns[71] = bad_slices[i];
+    ns[60] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "vw", type = 22, a = 71};
+    #assert SHT_encode(ns[..], ts[..], procs_s[..], SHT_MODE_FUNCS, "p0", "", "", tree[..], wk, st[..]) == -1;
+  }
+
+  // SHT_reflect slot 0, pi=1 resource, unencoded slot (-1), code < 9 / > 11, 2-param vertex (with ns[0].type=25), V2/array/bad fragment returns
+  ns[0].type = 25;
+  ns[80] = AG_Node.{kind = AG_TAG_PROC, name = "vs2", type = 1, head = 81};
+  ns[81] = AG_Node.{kind = AG_TAG_PARAM, name = "u0", type = 22, next = 82};
+  ns[82] = AG_Node.{kind = AG_TAG_PARAM, name = "u1", type = 22, next = 0}; // pcnt=2 AND pi=1 valid resource!
+  ns[83] = AG_Node.{kind = AG_TAG_PROC, name = "vs_attr", type = 1, head = 84};
+  ns[84] = AG_Node.{kind = AG_TAG_PARAM, name = "v0", type = 14, next = 85};
+  ns[85] = AG_Node.{kind = AG_TAG_PARAM, name = "v1", type = 14, next = 86};
+  ns[86] = AG_Node.{kind = AG_TAG_PARAM, name = "at_unenc", type = 30, next = 0};
+  ns[87] = AG_Node.{kind = AG_TAG_PROC, name = "fs_v2", type = 25, head = 88};
+  ns[88] = AG_Node.{kind = AG_TAG_PARAM, name = "c_lo", type = 18, next = 89}; // code 7 (< 9)
+  ns[89] = AG_Node.{kind = AG_TAG_PARAM, name = "c_hi", type = 24, next = 93}; // synthetic code 12 (> 11)
+  ns[93] = AG_Node.{kind = AG_TAG_PARAM, name = "u_bad", type = 30, next = 0}; // unencoded tid 30
+  ns[90] = AG_Node.{kind = AG_TAG_PROC, name = "fs_arr", type = 16};
+  ns[91] = AG_Node.{kind = AG_TAG_PROC, name = "fs_nodecl", type = 19};
+  ns[92] = AG_Node.{kind = AG_TAG_PROC, name = "fs_oob", type = 99};
+
+  tslots[0] = SHT_TypeSlot.{ag_tid = 22, at = 0}; twords[0] = 9; twords[1] = 2;
+  tslots[1] = SHT_TypeSlot.{ag_tid = 18, at = 2}; twords[2] = 7;
+  tslots[2] = SHT_TypeSlot.{ag_tid = 24, at = 3}; twords[3] = 12;
+  tslots[3] = SHT_TypeSlot.{ag_tid = 19, at = 4}; twords[4] = 7;
+  rprocs[0] = 80; rprocs[1] = 83; rprocs[2] = 87; rprocs[3] = 90; rprocs[4] = 91; rprocs[5] = 92;
+  ents[0] = SHT_Entry.{stage = 0, proc = 0};
+  ents[1] = SHT_Entry.{stage = 0, proc = 1};
+  ents[2] = SHT_Entry.{stage = 1, proc = 2};
+  ents[3] = SHT_Entry.{stage = 1, proc = 3};
+  ents[4] = SHT_Entry.{stage = 1, proc = 4};
+  ents[5] = SHT_Entry.{stage = 1, proc = 5};
+  rnames[0] = 81; rnames[1] = 82; rnames[2] = 88; rnames[3] = 89; rnames[4] = 93;
+  rst := SHT_State.{type_slot_n = 4, reach_n = 6, entry_n = 6, res_name_n = 5};
+  sh_r := [16]u32.[5, 0, 0, 1, 1, 1, 1, 2, 2, 1, 3, 3, 2, 4, 4, 1];
+  rbuf: [512]u8;
+  rn := SHT_reflect(ns[..], ts[..], rst, wk, sh_r[..], rbuf[..]);
+  #assert rn > 0;
+  #assert cast(string)rbuf[0..<rn] == "binding 0 storage u0\nbinding 1 storage u1\nbinding 2 storage c_lo\nbinding 3 image c_hi\nbinding 4 storage u_bad\nreflection 2\ntree-version 2\nresource 0 1 0 4 1 u0\nresource 1 1 0 4 1 u1\nresource 2 1 0 0 0 c_lo\nresource 3 2 0 0 0 c_hi\nresource 4 1 0 0 0 u_bad\nfragment-targets 2\nfragment-depth 0\nderivatives 1 0\ncontrol 1 0\n";
+
+  // Vertex attr at slot 0 (PairArr) vs attr with decl=0 vs attr with code != 7
+  tslots[0] = SHT_TypeSlot.{ag_tid = 25, at = 0}; twords[0] = 7;
+  ns[86].type = 25;
+  rst2 := SHT_State.{type_slot_n = 4, reach_n = 2, entry_n = 1};
+  ents[0] = SHT_Entry.{stage = 0, proc = 1};
+  sh_0 := [1]u32.[0];
+  rn2 := SHT_reflect(ns[..], ts[..], rst2, wk, sh_0[..], rbuf[..]);
+  #assert rn2 > 0 && cast(string)rbuf[0..<rn2] == "reflection 2\ntree-version 2\nvertex-stride 8\nvertex-input 0 2 1 0\nvertex-input 1 2 1 4\nfragment-targets 0\nfragment-depth 0\nderivatives 1 0\ncontrol 1 0\n";
+  ns[86].type = 19; // code 7, decl 0 -> no vertex-stride
+  rn3 := SHT_reflect(ns[..], ts[..], rst2, wk, sh_0[..], rbuf[..]);
+  #assert rn3 > 0 && cast(string)rbuf[0..<rn3] == "reflection 2\ntree-version 2\nfragment-targets 0\nfragment-depth 0\nderivatives 1 0\ncontrol 1 0\n";
+  ents[0] = SHT_Entry.{stage = 0, proc = 0}; // pcnt == 2 with ns[0].type == 25 (at slot 0, code 7) -> no vertex-stride!
+  rn4 := SHT_reflect(ns[..], ts[..], rst2, wk, sh_0[..], rbuf[..]);
+  #assert rn4 > 0 && cast(string)rbuf[0..<rn4] == "reflection 2\ntree-version 2\nfragment-targets 0\nfragment-depth 0\nderivatives 1 0\ncontrol 1 0\n";
+}

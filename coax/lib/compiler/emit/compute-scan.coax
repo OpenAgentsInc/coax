@@ -1,0 +1,1077 @@
+// #authority AST pre-scans, helper checks, and warp-uniformity dataflow for
+// CUDA & Metal compute admission (R25, #34). Depends only on ast-graph.coax and
+// compute-common.coax so root-only mutation testing runs in ~1s.
+#authority;
+
+#load "../ast-graph.coax";
+#load "compute-common.coax";
+
+CMA_msg_put :: (buf: [] u8, at: int, s: string) -> int #export_c #effects(reads, writes, traps) {
+  pos := at;
+  for i: 0..<s.count {
+    if pos < buf.count {
+      buf[pos] = s[i];
+      pos += 1;
+    }
+  }
+  return pos;
+}
+
+cma_warp_mark_expr :: (nodes: [] const AG_Node, st: [] CMA_State, wk: CMA_Work, eid: int, in_lane: bool) #effects(reads, writes, traps) {
+  cur := CMA_expr_of(nodes, eid);
+  if cur == 0 { return; }
+  e := nodes[cur];
+  if e.kind == AG_TAG_EXPR_INDEX && in_lane {
+    ai := CMA_warp_array_of(nodes, wk, st[0].array_n, e.a);
+    if ai >= 0 && CMA_mentions(nodes, e.b, "lane") { wk.arrays[ai].in_thread = true; }
+  }
+  if e.kind == AG_TAG_EXPR_CALL && CMA_has_node(e.proc, nodes.count) && CMA_is_mma(nodes[e.proc].name) {
+    acnt := AG_list_count(nodes, e.head, nodes.count);
+    a := e.head;
+    for i: 0..<acnt {
+      if nodes[a].kind == AG_TAG_EXPR_SLICE {
+        ai := CMA_warp_array_of(nodes, wk, st[0].array_n, nodes[a].a);
+        if ai >= 0 { wk.arrays[ai].in_thread = true; }
+      }
+      a = nodes[a].next;
+    }
+  }
+  cma_warp_mark_expr(nodes, st, wk, e.a, in_lane);
+  cma_warp_mark_expr(nodes, st, wk, e.b, in_lane);
+  cma_warp_mark_expr(nodes, st, wk, e.c, in_lane);
+  ah := CMA_expr_args(e);
+  acnt := AG_list_count(nodes, ah, nodes.count);
+  a := ah;
+  for i: 0..<acnt {
+    cma_warp_mark_expr(nodes, st, wk, a, in_lane);
+    a = nodes[a].next;
+  }
+}
+
+CMA_warp_mark :: (nodes: [] const AG_Node, types: [] const AG_Type, st: [] CMA_State, wk: CMA_Work, sid: int, in_lane: bool) #export_c #effects(reads, writes, traps) {
+  cur := CMA_stmt_of(nodes, sid);
+  if cur == 0 { return; }
+  s := nodes[cur];
+  if s.kind == AG_TAG_STMT_VAR && CMA_type_code(types, s.type) == 15 {
+    CMA_upsert_array(st, wk, s.name, cur, false);
+  }
+  lane := in_lane || CMA_is_lane_loop(nodes, cur);
+  cma_warp_mark_expr(nodes, st, wk, s.a, lane);
+  cma_warp_mark_expr(nodes, st, wk, s.b, lane);
+  cma_warp_mark_expr(nodes, st, wk, CMA_stmt_target(nodes, s), lane);
+  bh := CMA_stmt_body(s);
+  bcnt := AG_list_count(nodes, bh, nodes.count);
+  b := bh;
+  for i: 0..<bcnt {
+    CMA_warp_mark(nodes, types, st, wk, b, lane);
+    b = nodes[b].next;
+  }
+  CMA_warp_mark(nodes, types, st, wk, CMA_stmt_then(nodes, s), lane);
+  CMA_warp_mark(nodes, types, st, wk, CMA_stmt_else(nodes, s), lane);
+}
+
+CMA_warp_helper :: (nodes: [] const AG_Node, st: [] CMA_State, out_diags: [] CMA_DiagItem, sid: int) #export_c #effects(reads, writes, traps) {
+  cur := CMA_stmt_of(nodes, sid);
+  if cur == 0 { return; }
+  if CMA_is_lane_loop(nodes, cur) {
+    CMA_push_diag(st, out_diags, CMA_DIAG_REASON, 21, nodes[cur].loc);
+    st[0].warp_ok = false;
+    return;
+  }
+  s := nodes[cur];
+  bh := CMA_stmt_body(s);
+  bcnt := AG_list_count(nodes, bh, nodes.count);
+  b := bh;
+  for i: 0..<bcnt {
+    CMA_warp_helper(nodes, st, out_diags, b);
+    b = nodes[b].next;
+  }
+  CMA_warp_helper(nodes, st, out_diags, CMA_stmt_then(nodes, s));
+  CMA_warp_helper(nodes, st, out_diags, CMA_stmt_else(nodes, s));
+}
+
+cma_grp_helper_expr :: (nodes: [] const AG_Node, st: [] CMA_State, out_diags: [] CMA_DiagItem, eid: int) #effects(reads, writes, traps) {
+  cur := CMA_expr_of(nodes, eid);
+  if cur == 0 { return; }
+  e := nodes[cur];
+  if e.kind == AG_TAG_EXPR_CALL && CMA_has_node(e.proc, nodes.count) {
+    pname := nodes[e.proc].name;
+    if CMA_apple_kind(pname) != 0 {
+      if st[0].metal {
+        CMA_push_diag(st, out_diags, CMA_DIAG_REASON, 41, e.loc);
+        st[0].group_ok = false;
+      }
+      return;
+    }
+    if CMA_is_mma(pname) {
+      CMA_push_diag(st, out_diags, CMA_DIAG_REASON, 45, e.loc);
+      st[0].group_ok = false;
+      return;
+    }
+  }
+  cma_grp_helper_expr(nodes, st, out_diags, e.a);
+  cma_grp_helper_expr(nodes, st, out_diags, e.b);
+  cma_grp_helper_expr(nodes, st, out_diags, e.c);
+  ah := CMA_expr_args(e);
+  acnt := AG_list_count(nodes, ah, nodes.count);
+  a := ah;
+  for i: 0..<acnt {
+    cma_grp_helper_expr(nodes, st, out_diags, a);
+    a = nodes[a].next;
+  }
+}
+
+CMA_grp_helper :: (nodes: [] const AG_Node, st: [] CMA_State, out_diags: [] CMA_DiagItem, sid: int) #export_c #effects(reads, writes, traps) {
+  cur := CMA_stmt_of(nodes, sid);
+  if cur == 0 { return; }
+  if CMA_is_thread_loop(nodes, cur) {
+    CMA_push_diag(st, out_diags, CMA_DIAG_REASON, 32, nodes[cur].loc);
+    st[0].group_ok = false;
+    return;
+  }
+  s := nodes[cur];
+  cma_grp_helper_expr(nodes, st, out_diags, s.a);
+  cma_grp_helper_expr(nodes, st, out_diags, s.b);
+  cma_grp_helper_expr(nodes, st, out_diags, CMA_stmt_target(nodes, s));
+  bh := CMA_stmt_body(s);
+  bcnt := AG_list_count(nodes, bh, nodes.count);
+  b := bh;
+  for i: 0..<bcnt {
+    CMA_grp_helper(nodes, st, out_diags, b);
+    b = nodes[b].next;
+  }
+  CMA_grp_helper(nodes, st, out_diags, CMA_stmt_then(nodes, s));
+  CMA_grp_helper(nodes, st, out_diags, CMA_stmt_else(nodes, s));
+}
+
+cma_set_union :: (wk: CMA_Work, dst: CMA_StrSet, src: CMA_StrSet) -> CMA_StrSet #effects(reads, writes, traps) {
+  res := dst;
+  for i: 0..<src.count {
+    res = CMA_set_add(wk, res, wk.str_pool[src.start + i]);
+  }
+  return res;
+}
+
+cma_ws_expr :: (
+  nodes: [] const AG_Node,
+  st: [] CMA_State,
+  wk: CMA_Work,
+  out_diags: [] CMA_DiagItem,
+  eid: int,
+  divergent: bool,
+  thread_scope: bool,
+  div: CMA_StrSet,
+  u_r: u32,
+  d_r: u32
+) #effects(reads, writes, traps) {
+  cur := CMA_expr_of(nodes, eid);
+  if cur == 0 { return; }
+  e := nodes[cur];
+  if e.kind == AG_TAG_EXPR_IFX {
+    cma_ws_expr(nodes, st, wk, out_diags, e.a, divergent, thread_scope, div, u_r, d_r);
+    d := divergent || !CMA_ws_uniform(nodes, wk, e.a, div, thread_scope);
+    cma_ws_expr(nodes, st, wk, out_diags, e.b, d, thread_scope, div, u_r, d_r);
+    cma_ws_expr(nodes, st, wk, out_diags, e.c, d, thread_scope, div, u_r, d_r);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_BINARY && (e.op == 50 || e.op == 51) {
+    cma_ws_expr(nodes, st, wk, out_diags, e.a, divergent, thread_scope, div, u_r, d_r);
+    d := divergent || !CMA_ws_uniform(nodes, wk, e.a, div, thread_scope);
+    cma_ws_expr(nodes, st, wk, out_diags, e.b, d, thread_scope, div, u_r, d_r);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_CALL && CMA_has_node(e.proc, nodes.count) {
+    acnt := AG_list_count(nodes, e.head, nodes.count);
+    a := e.head;
+    for i: 0..<acnt {
+      cma_ws_expr(nodes, st, wk, out_diags, a, divergent, thread_scope, div, u_r, d_r);
+      a = nodes[a].next;
+    }
+    pname := nodes[e.proc].name;
+    if CMA_is_warp_sync_primitive(pname) {
+      r := ifx divergent then d_r else u_r;
+      if r != 0 {
+        CMA_push_diag(st, out_diags, CMA_DIAG_REASON, r, e.loc);
+        st[0].wsync_ok = false;
+      }
+      return;
+    }
+    if !CMA_is_device_primitive(pname) && CMA_stmt_of(nodes, nodes[e.proc].b) != 0 {
+      saved_top := st[0].str_top;
+      sub_div := CMA_set_alloc(st, wk);
+      prm := nodes[e.proc].head;
+      arg := e.head;
+      while CMA_has_node(prm, nodes.count) && CMA_has_node(arg, nodes.count) {
+        if divergent || !CMA_ws_uniform(nodes, wk, arg, div, thread_scope) {
+          sub_div = CMA_set_add(wk, sub_div, nodes[prm].name);
+        }
+        prm = nodes[prm].next;
+        arg = nodes[arg].next;
+      }
+      _ = CMA_ws_stmt(nodes, st, wk, out_diags, nodes[e.proc].b, divergent, false, sub_div, u_r, d_r);
+      st[0].str_top = saved_top;
+    }
+    return;
+  }
+  cma_ws_expr(nodes, st, wk, out_diags, e.a, divergent, thread_scope, div, u_r, d_r);
+  cma_ws_expr(nodes, st, wk, out_diags, e.b, divergent, thread_scope, div, u_r, d_r);
+  cma_ws_expr(nodes, st, wk, out_diags, e.c, divergent, thread_scope, div, u_r, d_r);
+  ah := CMA_expr_args(e);
+  acnt2 := AG_list_count(nodes, ah, nodes.count);
+  a2 := ah;
+  for i: 0..<acnt2 {
+    cma_ws_expr(nodes, st, wk, out_diags, a2, divergent, thread_scope, div, u_r, d_r);
+    a2 = nodes[a2].next;
+  }
+}
+
+CMA_ws_stmt :: (
+  nodes: [] const AG_Node,
+  st: [] CMA_State,
+  wk: CMA_Work,
+  out_diags: [] CMA_DiagItem,
+  sid: int,
+  divergent: bool,
+  thread_scope: bool,
+  div: CMA_StrSet,
+  u_r: u32,
+  d_r: u32
+) -> CMA_StrSet #export_c #effects(reads, writes, traps) {
+  cur := CMA_stmt_of(nodes, sid);
+  if cur == 0 { return div; }
+  s := nodes[cur];
+  if CMA_is_lane_loop(nodes, cur) {
+    saved_top := st[0].str_top;
+    sub := CMA_set_clone(st, wk, div);
+    sub = CMA_set_add(wk, sub, "lane");
+    _ = CMA_ws_stmt(nodes, st, wk, out_diags, CMA_stmt_then(nodes, s), divergent, false, sub, u_r, d_r);
+    st[0].str_top = saved_top;
+    return div;
+  }
+  if CMA_is_thread_loop(nodes, cur) {
+    saved_top := st[0].str_top;
+    sub := CMA_set_clone(st, wk, div);
+    sub = CMA_set_add(wk, sub, "thread");
+    _ = CMA_ws_stmt(nodes, st, wk, out_diags, CMA_stmt_then(nodes, s), divergent, true, sub, u_r, d_r);
+    st[0].str_top = saved_top;
+    return div;
+  }
+  if s.kind == AG_TAG_STMT_BLOCK {
+    saved_top := st[0].str_top;
+    sub := CMA_set_clone(st, wk, div);
+    bcnt := AG_list_count(nodes, s.head, nodes.count);
+    b := s.head;
+    for i: 0..<bcnt {
+      sub = CMA_ws_stmt(nodes, st, wk, out_diags, b, divergent, thread_scope, sub, u_r, d_r);
+      b = nodes[b].next;
+    }
+    res := cma_set_union(wk, div, sub);
+    st[0].str_top = saved_top;
+    return res;
+  }
+  if s.kind == AG_TAG_STMT_VAR {
+    cma_ws_expr(nodes, st, wk, out_diags, s.a, divergent, thread_scope, div, u_r, d_r);
+    res := div;
+    if thread_scope && s.name == "thread" { res = CMA_set_add(wk, res, "__shadow_thread"); }
+    if divergent || !CMA_ws_uniform(nodes, wk, s.a, res, thread_scope) {
+      res = CMA_set_add(wk, res, s.name);
+    } else {
+      res = CMA_set_erase(wk, res, s.name);
+    }
+    return res;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    tgt := CMA_stmt_target(nodes, s);
+    cma_ws_expr(nodes, st, wk, out_diags, tgt, divergent, thread_scope, div, u_r, d_r);
+    cma_ws_expr(nodes, st, wk, out_diags, s.a, divergent, thread_scope, div, u_r, d_r);
+    res := div;
+    if nodes[tgt].kind == AG_TAG_EXPR_IDENT && (divergent || !CMA_ws_uniform(nodes, wk, s.a, div, thread_scope)) {
+      res = CMA_set_add(wk, res, nodes[tgt].name);
+    }
+    return res;
+  }
+  if s.kind == AG_TAG_STMT_IF {
+    cma_ws_expr(nodes, st, wk, out_diags, s.a, divergent, thread_scope, div, u_r, d_r);
+    d := divergent || !CMA_ws_uniform(nodes, wk, s.a, div, thread_scope);
+    saved_top := st[0].str_top;
+    d1 := CMA_set_clone(st, wk, div);
+    d2 := CMA_set_clone(st, wk, div);
+    d1 = CMA_ws_stmt(nodes, st, wk, out_diags, CMA_stmt_then(nodes, s), d, thread_scope, d1, u_r, d_r);
+    d2 = CMA_ws_stmt(nodes, st, wk, out_diags, CMA_stmt_else(nodes, s), d, thread_scope, d2, u_r, d_r);
+    res := cma_set_union(wk, div, d1);
+    res = cma_set_union(wk, res, d2);
+    st[0].str_top = saved_top;
+    return res;
+  }
+  if s.kind == AG_TAG_STMT_RANGE {
+    cma_ws_expr(nodes, st, wk, out_diags, s.a, divergent, thread_scope, div, u_r, d_r);
+    cma_ws_expr(nodes, st, wk, out_diags, s.b, divergent, thread_scope, div, u_r, d_r);
+    d := divergent || !CMA_ws_uniform(nodes, wk, s.a, div, thread_scope) || !CMA_ws_uniform(nodes, wk, s.b, div, thread_scope);
+    saved_top := st[0].str_top;
+    sub := CMA_set_clone(st, wk, div);
+    if !d { sub = CMA_set_erase(wk, sub, s.name); }
+    sub = CMA_ws_stmt(nodes, st, wk, out_diags, CMA_stmt_then(nodes, s), d, thread_scope, sub, u_r, d_r);
+    res := CMA_set_merge(wk, div, sub, s.name, true);
+    st[0].str_top = saved_top;
+    return res;
+  }
+  if s.kind == AG_TAG_STMT_EACH {
+    cma_ws_expr(nodes, st, wk, out_diags, s.a, divergent, thread_scope, div, u_r, d_r);
+    d := divergent || !CMA_ws_uniform(nodes, wk, s.a, div, thread_scope);
+    saved_top := st[0].str_top;
+    sub := CMA_set_clone(st, wk, div);
+    _ = CMA_ws_stmt(nodes, st, wk, out_diags, CMA_stmt_then(nodes, s), d, thread_scope, sub, u_r, d_r);
+    st[0].str_top = saved_top;
+    return div;
+  }
+  cma_ws_expr(nodes, st, wk, out_diags, s.a, divergent, thread_scope, div, u_r, d_r);
+  cma_ws_expr(nodes, st, wk, out_diags, s.b, divergent, thread_scope, div, u_r, d_r);
+  cma_ws_expr(nodes, st, wk, out_diags, CMA_stmt_target(nodes, s), divergent, thread_scope, div, u_r, d_r);
+  _ = CMA_ws_stmt(nodes, st, wk, out_diags, CMA_stmt_then(nodes, s), divergent, thread_scope, div, u_r, d_r);
+  _ = CMA_ws_stmt(nodes, st, wk, out_diags, CMA_stmt_else(nodes, s), divergent, thread_scope, div, u_r, d_r);
+  return div;
+}
+
+#test "CMA_msg_put, CMA_warp_mark, CMA_warp_helper, and CMA_grp_helper cover every branch" {
+  buf: [7]u8;
+  m := CMA_msg_put(buf[..], 0, "abc");
+  m = CMA_msg_put(buf[..], m, "defgh");
+  #assert m == 7 && cast(string)buf[0..<m] == "abcdefg";
+
+  ts: [20]AG_Type;
+  ns: [96]AG_Node;
+  for i: 0..<16 { ts[i] = CMA_TEST_TYPES[i]; }
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 6, length = 128};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 6};
+
+  dprocs: [8]int; aprocs: [8]int; sprocs: [8]int; stypes: [20]bool;
+  arrs: [8]CMA_ArrayUse; rngs: [8]CMA_Range; srngs: [8]CMA_Range;
+  gidx: [8]CMA_GroupIdx; parts: [8]int; spool: [256]string;
+  wk := CMA_Work.{
+    done_procs = dprocs[..], active_procs = aprocs[..], seen_procs = sprocs[..], seen_types = stypes[..],
+    arrays = arrs[..], ranges = rngs[..], saved_ranges = srngs[..], group_idx = gidx[..], parts = parts[..], str_pool = spool[..],
+  };
+  st: [1]CMA_State;
+  diags: [16]CMA_DiagItem;
+
+  // CMA_warp_mark: var decls (array vs scalar), lane index vs non-lane index, MMA slice vs non-slice, all expr/stmt children
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 32};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "lane"};
+  ns[4] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a0", type = 16, next = 5}; // ai=0
+  ns[5] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a1", type = 16, next = 6}; // ai=1
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a2", type = 16, next = 35}; // ai=2
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a3", type = 16, next = 7}; // ai=3
+  ns[7] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sc", type = 6, next = 8};  // scalar ignored
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a0", type = 16};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a1", type = 16};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a2", type = 16};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "unk", type = 16};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a3", type = 16};
+  // Outside lane loop: indexing a2[lane] does NOT mark a2!
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 12, b = 3};
+  ns[8] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 14, next = 9};
+  // Inside lane loop: a3[lane] marks a3 ONLY via else_ -> s.b -> e.c -> ARRAY arg[1]!
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 36, b = 3, next = 0};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 12, b = 1, next = 15};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 16};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 1, b = 1, c = 17};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_RANGE, a = 1, b = 18, c = 20};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 0};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_IF, a = 1, c = 20, d = 19, next = 0};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lane", a = 1, b = 2, c = 21, next = 22};
+  // MMA call: slice(a0 at ai=0), slice(a1 at ai=1), INT, slice(unk) -> marks a0 & a1!
+  ns[23] = AG_Node.{kind = AG_TAG_PROC, name = "cu_mma_bf16_16x8x16"};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 11, next = 0};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 13, next = 26};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, next = 24};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 10, next = 25};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 23, head = 34};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 27, a = 1, next = 0};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 4};
+
+  CMA_warp_mark(ns[..], ts[..], st[..], wk, 28, false);
+  #assert st[0].array_n == 4 && !wk.arrays[0].top && wk.arrays[0].in_thread && wk.arrays[1].in_thread && !wk.arrays[2].in_thread && wk.arrays[3].in_thread;
+  // Also test e.a, e.b, then_ branch
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 10, b = 3, next = 0};
+  wk.arrays[0].in_thread = false; wk.arrays[2].in_thread = false;
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 15, b = 1, c = 1};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 12, b = 3};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 1, b = 29, c = 1};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 30};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_IF, a = 18, c = 31, d = 20};
+  CMA_warp_mark(ns[..], ts[..], st[..], wk, 9, false);
+  #assert wk.arrays[0].in_thread && wk.arrays[2].in_thread;
+  // Non-call with .proc=23 ignored
+  wk.arrays[1].in_thread = false;
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_INT, proc = 23, head = 26};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 32};
+  CMA_warp_mark(ns[..], ts[..], st[..], wk, 33, false);
+  #assert !wk.arrays[1].in_thread;
+
+  // CMA_warp_helper & CMA_grp_helper across clean stmts, individual refusals, block, then, else, expr a/b/c/args
+  st[0].warp_ok = true; st[0].diag_n = 0;
+  CMA_warp_helper(ns[..], st[..], diags[..], 20);
+  #assert st[0].warp_ok && st[0].diag_n == 0;
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lane", a = 1, b = 2, c = 20};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 1, next = 42};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_IF, a = 1, c = 20, d = 40, next = 0};
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 41};
+  CMA_warp_helper(ns[..], st[..], diags[..], 43);
+  #assert !st[0].warp_ok && st[0].diag_n == 1 && diags[0].reason == 21;
+  st[0].warp_ok = true; st[0].diag_n = 0;
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_IF, a = 1, c = 40, d = 20};
+  CMA_warp_helper(ns[..], st[..], diags[..], 42);
+  #assert !st[0].warp_ok && st[0].diag_n == 1;
+
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "thread", a = 1, b = 2, c = 20};
+  ns[45] = AG_Node.{kind = AG_TAG_PROC, name = "am_sg_zero_64x32"};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 45, next = 0};
+  ns[47] = AG_Node.{kind = AG_TAG_EXPR_INT, proc = 23, next = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 47};
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 1, b = 1, c = 48};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 27, b = 1, c = 1};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 1, b = 27, c = 1};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_RANGE, a = 50, b = 49, c = 44, next = 0};
+  ns[53] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 51, a = 1, next = 52};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 53};
+  ns[55] = AG_Node.{kind = AG_TAG_STMT_IF, a = 1, c = 20, d = 54};
+  st[0].metal = true; st[0].group_ok = true; st[0].diag_n = 0;
+  CMA_grp_helper(ns[..], st[..], diags[..], 20);
+  #assert st[0].group_ok && st[0].diag_n == 0;
+  CMA_grp_helper(ns[..], st[..], diags[..], 44);
+  #assert !st[0].group_ok && st[0].diag_n == 1 && diags[0].reason == 32;
+  ns[56] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 46};
+  st[0].group_ok = true; st[0].diag_n = 0;
+  CMA_grp_helper(ns[..], st[..], diags[..], 56);
+  #assert !st[0].group_ok && st[0].diag_n == 1 && diags[0].reason == 41;
+  ns[56] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 27};
+  st[0].group_ok = true; st[0].diag_n = 0;
+  CMA_grp_helper(ns[..], st[..], diags[..], 56);
+  #assert !st[0].group_ok && st[0].diag_n == 1 && diags[0].reason == 45;
+  st[0].metal = false; st[0].group_ok = true; st[0].diag_n = 0;
+  CMA_grp_helper(ns[..], st[..], diags[..], 55);
+  #assert !st[0].group_ok && st[0].diag_n == 3 && diags[0].reason == 45 && diags[1].reason == 45 && diags[2].reason == 32;
+  st[0].metal = true; st[0].group_ok = true; st[0].diag_n = 0;
+  CMA_grp_helper(ns[..], st[..], diags[..], 55);
+  #assert !st[0].group_ok && st[0].diag_n == 4 && diags[2].reason == 41;
+}
+
+#test "CMA_ws_stmt tracks divergent variables across scopes, loops, branches, and calls" {
+  ns: [120]AG_Node;
+  dprocs: [8]int; aprocs: [8]int; sprocs: [8]int; stypes: [8]bool;
+  arrs: [8]CMA_ArrayUse; rngs: [8]CMA_Range; srngs: [8]CMA_Range;
+  gidx: [8]CMA_GroupIdx; parts: [8]int; spool: [512]string;
+  wk := CMA_Work.{
+    done_procs = dprocs[..], active_procs = aprocs[..], seen_procs = sprocs[..], seen_types = stypes[..],
+    arrays = arrs[..], ranges = rngs[..], saved_ranges = srngs[..], group_idx = gidx[..], parts = parts[..], str_pool = spool[..],
+  };
+  st: [1]CMA_State;
+  diags: [16]CMA_DiagItem;
+
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 32};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "lane"};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "thread"};
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, name = "cu_shfl_xor_f32"};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5, head = 0}; // warp-sync call!
+
+  // Helper call: 2 params (p0, p1), body checks `if p1 { shfl(); }`
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_PARAM, name = "p1", next = 0};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p1"};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 6};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_IF, a = 12, c = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, name = "hlp", head = 10, b = 14};
+
+  // Lane loop & thread loop scopes + str_top restoration
+  st[0].str_top = 0; st[0].wsync_ok = true;
+  base := CMA_set_alloc(st[..], wk);
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_IF, a = 3, c = 13}; // if lane { shfl(); }
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lane", a = 1, b = 2, c = 16};
+  _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 17, false, false, base, 0, 45);
+  #assert !st[0].wsync_ok && st[0].diag_n == 1 && diags[0].reason == 45 && st[0].str_top == 64;
+
+  // Uniform call with non-zero u_r (e.g. scalar kernel u_r=45, d_r=46) vs warp kernel (u_r=0, d_r=45)
+  st[0].wsync_ok = true; st[0].diag_n = 0;
+  _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 13, false, false, base, 44, 45);
+  #assert !st[0].wsync_ok && st[0].diag_n == 1 && diags[0].reason == 44;
+
+  // Thread loop + VAR divergent add, VAR uniform erase, VAR shadow thread, IF cond/then/else union, BLOCK union
+  st[0].wsync_ok = true; st[0].diag_n = 0;
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "x", a = 4, next = 21};     // x = thread (divergent)
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "x", a = 1, next = 23};     // x = 0 (erases x!)
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x"};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_IF, a = 22, c = 13, next = 24};         // uniform if -> ok!
+  // If `4` (divergent): then assigns `y = 0`, else assigns `z = 0`, plus cond has `shfl` (`u_r = 0`)
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "y"};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "z"};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 25, a = 1};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 26, a = 1};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 4, b = 6};         // cond visits shfl uniformly
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_IF, a = 29, c = 27, d = 28, next = 0};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 20};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "thread", a = 1, b = 2, c = 30};
+  _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 31, false, false, base, 0, 45);
+  #assert st[0].wsync_ok && st[0].diag_n == 0 && st[0].str_top == 64;
+
+  // Directly run block 30 in thread_scope=true and verify both `y` and `z` merged into returned set, while `x` erased!
+  base_t := CMA_set_add(wk, base, "thread");
+  rset := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 30, false, true, base_t, 0, 45);
+  #assert !CMA_set_has(wk, rset, "x") && CMA_set_has(wk, rset, "y") && CMA_set_has(wk, rset, "z") && st[0].str_top == 64;
+
+  // Shadow `thread` in thread_scope=true (vs thread_scope=false), ASSIGN tgt/rhs expr visits & non-ident target
+  st[0].str_top = 0; base = CMA_set_alloc(st[..], wk);
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "thread", a = 6}; // visits shfl in `s.a` too!
+  s_sh := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 32, false, true, base, 9, 45);
+  #assert st[0].diag_n == 1 && diags[0].reason == 9 && CMA_set_has(wk, s_sh, "__shadow_thread");
+  st[0].str_top = 0; st[0].diag_n = 0; base = CMA_set_alloc(st[..], wk);
+  s_nosh := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 32, false, false, base, 0, 45);
+  #assert !CMA_set_has(wk, s_nosh, "__shadow_thread");
+
+  // ASSIGN: visits `tgt` and `s.a` expressions; index target `arr[0] = thread` does NOT add "" to div!
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 6, b = 1};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 33, a = 6};
+  st[0].diag_n = 0;
+  s_asgn := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 34, false, true, base, 7, 45);
+  #assert st[0].diag_n == 2 && s_asgn.count == 0;
+
+  // RANGE: visits `s.a` & `s.b`, divergent `s.a` or `s.b` marks loop var inside body ONLY (skipped on merge!), uniform erases shadowed loop var!
+  st[0].str_top = 0; st[0].diag_n = 0; base = CMA_set_alloc(st[..], wk);
+  base = CMA_set_add(wk, base, "r");
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "r"};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_IF, a = 35, c = 13, next = 27}; // if r { shfl(); }; y = 0;
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 36};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r", a = 6, b = 6, c = 37}; // uniform bounds (0..0) erase `r` inside!
+  s_rng_u := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 38, false, false, base, 5, 45);
+  // 2 shfl in a & b (reason 5) + 1 uniform shfl inside body (reason 5, NOT 45!)
+  #assert st[0].diag_n == 3 && diags[0].reason == 5 && diags[1].reason == 5 && diags[2].reason == 5 && st[0].str_top == 64;
+  st[0].str_top = 0; st[0].diag_n = 0; base = CMA_set_alloc(st[..], wk);
+  base = CMA_set_add(wk, base, "src_d");
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "src_d"};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r", a = 39, b = 1, c = 37};
+  s_rng_d := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 38, false, false, base, 0, 45);
+  #assert st[0].diag_n == 1 && diags[0].reason == 45 && CMA_set_has(wk, s_rng_d, "y") && !CMA_set_has(wk, s_rng_d, "r") && st[0].str_top == 64;
+  // Also verify uniform-bounds RANGE where body assigns `r = src_d` skips `r` on merge (`true` on CMA_set_merge)!
+  ns[74] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 35, a = 39};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r", a = 1, b = 2, c = 74};
+  s_rng_skip := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 38, false, false, base, 0, 45);
+  #assert !CMA_set_has(wk, s_rng_skip, "r");
+
+  // EACH: visits `s.a`, divergent adds `name` and `name2` (when non-empty), uniform does not!
+  st[0].diag_n = 0;
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ix"};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_IF, a = 40, c = 13};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "ix", a = 39, c = 41};
+  _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 42, false, false, base, 0, 45);
+  #assert st[0].diag_n == 1 && diags[0].reason == 45 && st[0].str_top == 64;
+  st[0].diag_n = 0;
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "el"};
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_IF, a = 41, c = 13};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "", a = 6, c = 43}; // uniform `s.a` (visits shfl=5), `el` stays uniform (shfl=5)!
+  _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 42, false, false, base, 5, 45);
+  #assert st[0].diag_n == 2 && diags[0].reason == 5 && diags[1].reason == 5 && st[0].str_top == 64;
+
+  // Helper call param propagation, IFX a/b/c, &&/||, call args, device prim skip, b==1, prm/arg length mismatch, thread_scope=false in helper/lane, thread_scope=true in thread loop, VAR/IF/ASSIGN edges
+  st[0].diag_n = 0;
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5, next = 51};          // arg[0] visits shfl (reason 3)!
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 39, b = 6, next = 0}; // arg[1] visits shfl (3) & makes p1 divergent!
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 15, head = 50};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 51, b = 6, c = 6};          // visits shfl in `e.a` (3), then b & c divergent (45, 45)
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 50, a = 51, b = 6};     // visits shfl in `e.a` (3), then b divergent (45)
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 51, a = 39, b = 6, next = 0};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_INT, proc = 5, value = 0, next = 55};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 56};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_UNARY, a = 52, b = 53, c = 54};
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 58, b = 57, d = 6, c = 13};
+  _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 59, false, false, base, 3, 45);
+  #assert st[0].diag_n == 11 && diags[0].reason == 3 && diags[1].reason == 3 && diags[2].reason == 45 && diags[3].reason == 3 && diags[4].reason == 45 && st[0].str_top == 64;
+
+  // Empty base on IF (24): kills `0 -> 1` in `cma_set_union` AND `st[0].str_top = saved_top` in IF!
+  st[0].str_top = 0; st[0].diag_n = 0; base = CMA_set_alloc(st[..], wk);
+  s_if := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 24, true, false, base, 2, 45);
+  #assert st[0].diag_n == 1 && diags[0].reason == 45 && CMA_set_has(wk, s_if, "y") && CMA_set_has(wk, s_if, "z") && st[0].str_top == 64;
+
+  // VAR: divergent add observed directly, AND `divergent=true` with uniform `a=1` adds `s.name`, AND uniform `ASSIGN` to ident leaves `w` uniform!
+  st[0].str_top = 0; st[0].diag_n = 0; base = CMA_set_alloc(st[..], wk);
+  s_vd := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 20, true, false, base, 0, 45);
+  #assert CMA_set_has(wk, s_vd, "x");
+  st[0].str_top = 0; base = CMA_set_alloc(st[..], wk); base = CMA_set_add(wk, base, "thread");
+  s_vd2 := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 20, false, true, base, 0, 45);
+  #assert CMA_set_has(wk, s_vd2, "x");
+  st[0].str_top = 0; base = CMA_set_alloc(st[..], wk);
+  s_au := CMA_ws_stmt(ns[..], st[..], wk, diags[..], 27, false, false, base, 0, 45);
+  #assert !CMA_set_has(wk, s_au, "y");
+
+  // thread_scope=true in thread loop (`thread / 32` uniform, bare `thread` divergent) vs thread_scope=false in lane loop & helper (`thread / 32` divergent!)
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 37, a = 4, b = 2}; // thread / 32
+  ns[61] = AG_Node.{kind = AG_TAG_STMT_IF, a = 60, c = 13, next = 62};
+  ns[62] = AG_Node.{kind = AG_TAG_STMT_IF, a = 4, c = 13, next = 0};
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 61};
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "thread", a = 1, b = 2, c = 63};
+  st[0].str_top = 0; st[0].diag_n = 0; base = CMA_set_alloc(st[..], wk);
+  _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 64, false, false, base, 0, 45); // `thread/32` -> 0, bare `thread` -> 45 (exact 1 diag!)
+  #assert st[0].diag_n == 1 && diags[0].reason == 45 && st[0].str_top == 64;
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_IF, a = 60, c = 13};
+  ns[65] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lane", a = 1, b = 2, c = 63};
+  st[0].str_top = 0; st[0].diag_n = 0; base = CMA_set_alloc(st[..], wk); base = CMA_set_add(wk, base, "thread");
+  _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 65, false, true, base, 0, 45); // lane loop resets thread_scope=false -> 45!
+  #assert st[0].diag_n == 1 && diags[0].reason == 45;
+
+  // Helper with `thread` param (next = -1 to trap `&& -> ||` when called with 2 args!), body at ns[1] (`b == 1`)!
+  ns[66] = AG_Node.{kind = AG_TAG_PARAM, name = "thread", next = -1};
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_IF, a = 60, c = 13};
+  ns[67] = AG_Node.{kind = AG_TAG_PROC, name = "hlp_t", head = 66, b = 1};
+  ns[68] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "thread", next = 69};
+  ns[69] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, next = 0};
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 67, head = 68};
+  ns[71] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 70};
+  st[0].diag_n = 0;
+  _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 71, false, true, base, 0, 45); // helper resets thread_scope=false -> 45!
+  #assert st[0].diag_n == 1 && diags[0].reason == 45;
+  // Device primitive with `.b = 1` skipped (even with u_r=9!); foreign proc with `b = 0` skipped; &&/||/non-binary op=50/2nd call arg
+  ns[72] = AG_Node.{kind = AG_TAG_PROC, name = "cu_dp4a", b = 1};
+  ns[73] = AG_Node.{kind = AG_TAG_PROC, name = "ext_fn", b = 0};
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 72};
+  st[0].diag_n = 0; _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 71, false, true, base, 9, 45);
+  #assert st[0].diag_n == 0;
+  ns[75] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, next = 76};
+  ns[76] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5, next = 0}; // shfl ONLY in 2nd call arg!
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 73, head = 75};
+  st[0].diag_n = 0; _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 71, false, true, base, 9, 45);
+  #assert st[0].diag_n == 1 && diags[0].reason == 9;
+  // op=50 (&&), op=51 (||), op=34 (+), UNARY op=50, and `divergent=true` on `0 && shfl()`
+  ns[77] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 50, a = 4, b = 6}; // thread && shfl -> 45
+  ns[71] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 77};
+  st[0].diag_n = 0; _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 71, false, true, base, 9, 45);
+  #assert st[0].diag_n == 1 && diags[0].reason == 45;
+  ns[77].op = 51; // thread || shfl -> 45
+  st[0].diag_n = 0; _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 71, false, true, base, 9, 45);
+  #assert st[0].diag_n == 1 && diags[0].reason == 45;
+  ns[77].op = 34; // thread + shfl -> 9 (NOT short-circuit!)
+  st[0].diag_n = 0; _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 71, false, true, base, 9, 45);
+  #assert st[0].diag_n == 1 && diags[0].reason == 9;
+  ns[77] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 50, a = 4, b = 6}; // UNARY op=50 -> 9!
+  st[0].diag_n = 0; _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 71, false, true, base, 9, 45);
+  #assert st[0].diag_n == 1 && diags[0].reason == 9;
+  ns[77] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 50, a = 75, b = 6}; // 0 && shfl when divergent=true -> 45!
+  st[0].diag_n = 0; _ = CMA_ws_stmt(ns[..], st[..], wk, diags[..], 71, true, true, base, 9, 45);
+  #assert st[0].diag_n == 1 && diags[0].reason == 45;
+}
+
+CMA_note_range :: (nodes: [] const AG_Node, st: [] CMA_State, wk: CMA_Work, s: AG_Node) #export_c #effects(reads, writes, traps) {
+  if s.kind == AG_TAG_STMT_RANGE {
+    lo := CMA_constant_of(nodes, s.a);
+    hi := CMA_constant_of(nodes, s.b);
+    if lo != 0 && hi != 0 {
+      CMA_upsert_range(st, wk, s.name, cast,trunc(int)nodes[lo].value, cast,trunc(int)nodes[hi].value);
+    }
+  }
+}
+
+CMA_note_local :: (wk: CMA_Work, inner: CMA_StrSet, s: AG_Node) -> CMA_StrSet #export_c #effects(reads, writes, traps) {
+  res := inner;
+  if s.kind == AG_TAG_STMT_VAR || s.kind == AG_TAG_STMT_RANGE || s.kind == AG_TAG_STMT_EACH {
+    res = CMA_set_add(wk, res, s.name);
+    if s.name2.count > 0 { res = CMA_set_add(wk, res, s.name2); }
+  }
+  return res;
+}
+
+CMA_is_loop_stmt :: (s: AG_Node) -> bool #export_c #pure {
+  return s.kind == AG_TAG_STMT_RANGE || s.kind == AG_TAG_STMT_EACH || s.kind == AG_TAG_STMT_WHILE;
+}
+
+CMA_lane_assign_info :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  wk: CMA_Work,
+  array_n: int,
+  inner: CMA_StrSet,
+  orig_t: int,
+  out_flags: [] bool
+) #export_c #effects(reads, writes, traps) {
+  t := orig_t;
+  while nodes[t].kind == AG_TAG_EXPR_INDEX || nodes[t].kind == AG_TAG_EXPR_FIELD {
+    la := CMA_expr_of(nodes, nodes[t].a);
+    if nodes[t].kind == AG_TAG_EXPR_INDEX {
+      if CMA_type_code(types, nodes[la].type) == 16 { break; }
+      ai := CMA_warp_array_of(nodes, wk, array_n, la);
+      if ai >= 0 && wk.arrays[ai].in_thread { break; }
+    }
+    t = la;
+  }
+  la2 := CMA_expr_of(nodes, nodes[t].a);
+  view_store := nodes[t].kind == AG_TAG_EXPR_INDEX && CMA_type_code(types, nodes[la2].type) == 16;
+  out_flags[0] = nodes[t].kind == AG_TAG_EXPR_IDENT && !CMA_set_has(wk, inner, nodes[t].name);
+  out_flags[1] = nodes[t].kind == AG_TAG_EXPR_INDEX && !view_store;
+}
+
+CMA_thread_assign_info :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  wk: CMA_Work,
+  inner: CMA_StrSet,
+  orig_t: int,
+  out_flags: [] bool
+) #export_c #effects(reads, writes, traps) {
+  t := orig_t;
+  while nodes[t].kind == AG_TAG_EXPR_INDEX || nodes[t].kind == AG_TAG_EXPR_FIELD {
+    la := CMA_expr_of(nodes, nodes[t].a);
+    if nodes[t].kind == AG_TAG_EXPR_INDEX && CMA_type_code(types, nodes[la].type) == 16 { break; }
+    t = la;
+  }
+  out_flags[0] = nodes[t].kind == AG_TAG_EXPR_IDENT && !CMA_set_has(wk, inner, nodes[t].name);
+  out_flags[1] = nodes[orig_t].kind == AG_TAG_EXPR_INDEX;
+}
+
+CMA_shared_assign_reason :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  wk: CMA_Work,
+  array_n: int,
+  orig_t: int
+) -> u32 #export_c #effects(reads, traps) {
+  t := orig_t;
+  while nodes[t].kind == AG_TAG_EXPR_INDEX || nodes[t].kind == AG_TAG_EXPR_FIELD {
+    la := CMA_expr_of(nodes, nodes[t].a);
+    if nodes[t].kind == AG_TAG_EXPR_INDEX {
+      if CMA_type_code(types, nodes[la].type) == 16 { return 44; }
+      ai := CMA_warp_array_of(nodes, wk, array_n, la);
+      if ai >= 0 && wk.arrays[ai].is_shared { return 38; }
+    }
+    t = la;
+  }
+  return 0;
+}
+
+CMA_warp_mma_args :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  wk: CMA_Work,
+  array_n: int,
+  head: int,
+  out_lens: [] int,
+  out_codes: [] u32
+) -> bool #export_c #effects(reads, writes, traps) {
+  if AG_list_count(nodes, head, nodes.count) != 3 { return false; }
+  a := head;
+  for i: 0..<3 {
+    ai := ifx nodes[a].kind == AG_TAG_EXPR_SLICE && CMA_expr_of(nodes, nodes[a].b) == 0
+          then CMA_warp_array_of(nodes, wk, array_n, nodes[a].a) else -1;
+    if ai < 0 { return false; }
+    dt := nodes[wk.arrays[ai].decl].type;
+    out_lens[i] = types[dt].length;
+    out_codes[i] = CMA_type_code(types, types[dt].elem);
+    a = nodes[a].next;
+  }
+  return true;
+}
+
+CMA_grp_mma_args :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  wk: CMA_Work,
+  array_n: int,
+  grp_size: int,
+  in_thread: bool,
+  inner: CMA_StrSet,
+  head: int,
+  out_lens: [] int,
+  out_codes: [] u32
+) -> bool #export_c #effects(reads, writes, traps) {
+  if AG_list_count(nodes, head, nodes.count) != 3 || grp_size < 32 || grp_size % 32 != 0 { return false; }
+  warps := grp_size / 32;
+  a := head;
+  for i: 0..<3 {
+    if !CMA_is_whole_array_slice(nodes, types, a) { return false; }
+    la := CMA_expr_of(nodes, nodes[a].a);
+    if nodes[la].kind != AG_TAG_EXPR_IDENT || CMA_has_node(nodes[la].constant, nodes.count) { return false; }
+    ai := CMA_grp_array_of(nodes, wk, array_n, inner, la);
+    if ai >= 0 {
+      alen := types[nodes[wk.arrays[ai].decl].type].length;
+      if !wk.arrays[ai].is_thread_arr || alen % warps != 0 { return false; }
+      out_lens[i] = alen / warps;
+    } else if in_thread {
+      out_lens[i] = types[nodes[la].type].length * 32;
+    } else {
+      return false;
+    }
+    out_codes[i] = CMA_type_code(types, types[nodes[la].type].elem);
+    a = nodes[a].next;
+  }
+  return true;
+}
+
+CMA_grp_slice_array :: (nodes: [] const AG_Node, wk: CMA_Work, array_n: int, inner: CMA_StrSet, eid: int) -> int #export_c #effects(reads, traps) {
+  if nodes[eid].kind == AG_TAG_EXPR_SLICE && CMA_expr_of(nodes, nodes[eid].b) == 0 {
+    return CMA_grp_array_of(nodes, wk, array_n, inner, nodes[eid].a);
+  }
+  return -1;
+}
+
+CMA_grp_mark_mma_arg :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  grp_size: int,
+  wk: CMA_Work,
+  ai: int,
+  arg_i: int
+) #export_c #effects(reads, writes, traps) {
+  want_k := ifx arg_i == 1 then 2 else 4;
+  wk.arrays[ai].in_thread = true;
+  alen := types[nodes[wk.arrays[ai].decl].type].length;
+  if (wk.arrays[ai].k != 0 && wk.arrays[ai].k != want_k) || (grp_size > 0 && alen != grp_size * want_k) {
+    wk.arrays[ai].own = false;
+  }
+  wk.arrays[ai].k = want_k;
+}
+
+CMA_grp_mark_apple_arg :: (wk: CMA_Work, ai: int, ak: int, arg_i: int) #export_c #effects(reads, writes, traps) {
+  if !CMA_is_apple_matmul_kind(ak) && arg_i == 0 {
+    wk.arrays[ai].accumulator = true;
+  } else {
+    wk.arrays[ai].elsewhere = true;
+  }
+}
+
+CMA_grp_mark_index :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] CMA_State,
+  wk: CMA_Work,
+  cur: int,
+  idx_expr: int,
+  ai: int,
+  in_thread: bool
+) #export_c #effects(reads, writes, traps) {
+  if !in_thread {
+    wk.arrays[ai].elsewhere = true;
+    return;
+  }
+  wk.arrays[ai].in_thread = true;
+  klh: [3]int;
+  fl: [2]bool;
+  _ = CMA_grp_owned(nodes, wk, st[0].range_n, st[0].grp_size, idx_expr, klh[..], fl[..]);
+  alen := types[nodes[wk.arrays[ai].decl].type].length;
+  own := fl[0] && !fl[1] && st[0].grp_size > 0 && alen == st[0].grp_size * klh[0] && klh[2] < klh[0];
+  if !own || (wk.arrays[ai].k != 0 && wk.arrays[ai].k != klh[0]) {
+    wk.arrays[ai].own = false;
+  }
+  wk.arrays[ai].k = klh[0];
+  if st[0].group_idx_n < wk.group_idx.count {
+    wk.group_idx[st[0].group_idx_n] = CMA_GroupIdx.{expr = cur, k = klh[0]};
+    st[0].group_idx_n += 1;
+  }
+}
+
+#test "CMA_note_range, CMA_note_local, CMA_is_loop_stmt, assign target peelers, MMA args, and grp_mark_index" {
+  ts: [28]AG_Type;
+  ns: [96]AG_Node;
+  for i: 0..<16 { ts[i] = CMA_TEST_TYPES[i]; }
+  ts[16] = AG_Type.{kind = AG_KIND_VIEW, elem = 6};                 // []f32
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 14};                // []u32
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 128}; // [128]u32
+  ts[19] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 64};  // [64]u32
+  ts[20] = AG_Type.{kind = AG_KIND_ARRAY, elem = 6, length = 128};  // [128]f32
+  ts[21] = AG_Type.{kind = AG_KIND_ARRAY, elem = 6, length = 4};    // [4]f32
+  ts[22] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 256}; // [256]u32
+  ts[23] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 261}; // [261]u32 (not % warps)
+  ts[24] = AG_Type.{kind = AG_KIND_STRUCT};
+
+  dprocs: [8]int; aprocs: [8]int; sprocs: [8]int; stypes: [28]bool;
+  arrs: [8]CMA_ArrayUse; rngs: [8]CMA_Range; srngs: [8]CMA_Range;
+  gidx: [2]CMA_GroupIdx; parts: [16]int; spool: [256]string;
+  wk := CMA_Work.{
+    done_procs = dprocs[..], active_procs = aprocs[..], seen_procs = sprocs[..], seen_types = stypes[..],
+    arrays = arrs[..], ranges = rngs[..], saved_ranges = srngs[..], group_idx = gidx[..], parts = parts[..], str_pool = spool[..],
+  };
+  st: [1]CMA_State;
+
+  // 1) CMA_note_range: lo=1, hi=1 (`value=7`), lo=0, hi=0, non-RANGE
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 7};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "dyn"};
+  CMA_note_range(ns[..], st[..], wk, AG_Node.{kind = AG_TAG_STMT_VAR, name = "v", a = 1, b = 1});
+  #assert st[0].range_n == 0;
+  CMA_note_range(ns[..], st[..], wk, AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r", a = 2, b = 1});
+  #assert st[0].range_n == 0;
+  CMA_note_range(ns[..], st[..], wk, AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r", a = 1, b = 2});
+  #assert st[0].range_n == 0;
+  CMA_note_range(ns[..], st[..], wk, AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r", a = 1, b = 1});
+  #assert st[0].range_n == 1 && wk.ranges[0].lo == 7 && wk.ranges[0].hi == 7;
+
+  // 2) CMA_note_local & CMA_is_loop_stmt
+  loc_s := CMA_set_alloc(st[..], wk);
+  loc_s = CMA_note_local(wk, loc_s, AG_Node.{kind = AG_TAG_STMT_IF, name = "no", name2 = "no2"});
+  #assert loc_s.count == 0;
+  loc_s = CMA_note_local(wk, loc_s, AG_Node.{kind = AG_TAG_STMT_VAR, name = "lv"});
+  loc_s = CMA_note_local(wk, loc_s, AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lr"});
+  loc_s = CMA_note_local(wk, loc_s, AG_Node.{kind = AG_TAG_STMT_EACH, name = "le", name2 = "k"});
+  loc_s = CMA_note_local(wk, loc_s, AG_Node.{kind = AG_TAG_STMT_EACH, name = "le2", name2 = ""});
+  #assert loc_s.count == 5 && CMA_set_has(wk, loc_s, "lv") && CMA_set_has(wk, loc_s, "lr") && CMA_set_has(wk, loc_s, "le") && CMA_set_has(wk, loc_s, "k") && CMA_set_has(wk, loc_s, "le2") && !CMA_set_has(wk, loc_s, "");
+  #assert CMA_is_loop_stmt(AG_Node.{kind = AG_TAG_STMT_RANGE}) && CMA_is_loop_stmt(AG_Node.{kind = AG_TAG_STMT_EACH}) && CMA_is_loop_stmt(AG_Node.{kind = AG_TAG_STMT_WHILE});
+  #assert !CMA_is_loop_stmt(AG_Node.{kind = AG_TAG_STMT_IF}) && !CMA_is_loop_stmt(AG_Node.{kind = AG_TAG_STMT_BLOCK});
+
+  // 3) Target peelers: lane, thread, shared
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "fa", type = 18};
+  ns[4] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sh", type = 20};
+  ns[5] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "oth", type = 19};
+  CMA_upsert_array(st[..], wk, "fa", 3, true);
+  CMA_upsert_array(st[..], wk, "sh", 4, true);
+  CMA_upsert_array(st[..], wk, "oth", 5, true);
+  wk.arrays[0].in_thread = true; // ai=0 ("fa") lane & shared
+  wk.arrays[0].is_shared = true;
+  wk.arrays[1].in_thread = false; // ai=1 ("oth") neither lane nor shared
+  wk.arrays[1].is_shared = false;
+  wk.arrays[2].is_shared = true; // ai=2 ("sh") shared
+
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "vw", type = 16};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 10, b = 1, type = 24}; // vw[i]
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 11, type = 6};         // vw[i].f
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "fa", type = 18};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 13, b = 1, type = 24}; // fa[i] (ai=0)
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 14, type = 6};         // fa[i].f
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "oth", type = 19};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 16, b = 1, type = 14}; // oth[i] (ai=2, in_thread=false)
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "lv", type = 24};   // in `loc_s`
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 18, type = 6};         // lv.f
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "out_s", type = 24};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 20, type = 6};         // out_s.f
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 18, b = 1, type = 6};  // lv[i]
+
+  fl: [2]bool;
+  CMA_lane_assign_info(ns[..], ts[..], wk, st[0].array_n, loc_s, 11, fl[..]); #assert !fl[0] && !fl[1];
+  CMA_lane_assign_info(ns[..], ts[..], wk, st[0].array_n, loc_s, 12, fl[..]); #assert !fl[0] && !fl[1];
+  CMA_lane_assign_info(ns[..], ts[..], wk, st[0].array_n, loc_s, 14, fl[..]); #assert !fl[0] && fl[1];
+  CMA_lane_assign_info(ns[..], ts[..], wk, st[0].array_n, loc_s, 15, fl[..]); #assert !fl[0] && fl[1];
+  CMA_lane_assign_info(ns[..], ts[..], wk, st[0].array_n, loc_s, 17, fl[..]); #assert fl[0] && !fl[1];
+  CMA_lane_assign_info(ns[..], ts[..], wk, st[0].array_n, loc_s, 19, fl[..]); #assert !fl[0] && !fl[1];
+  CMA_lane_assign_info(ns[..], ts[..], wk, st[0].array_n, loc_s, 21, fl[..]); #assert fl[0] && !fl[1];
+
+  CMA_thread_assign_info(ns[..], ts[..], wk, loc_s, 11, fl[..]); #assert !fl[0] && fl[1];
+  CMA_thread_assign_info(ns[..], ts[..], wk, loc_s, 12, fl[..]); #assert !fl[0] && !fl[1];
+  CMA_thread_assign_info(ns[..], ts[..], wk, loc_s, 17, fl[..]); #assert fl[0] && fl[1];
+  CMA_thread_assign_info(ns[..], ts[..], wk, loc_s, 22, fl[..]); #assert !fl[0] && fl[1];
+  CMA_thread_assign_info(ns[..], ts[..], wk, loc_s, 19, fl[..]); #assert !fl[0] && !fl[1];
+  CMA_thread_assign_info(ns[..], ts[..], wk, loc_s, 21, fl[..]); #assert fl[0] && !fl[1];
+
+  #assert CMA_shared_assign_reason(ns[..], ts[..], wk, st[0].array_n, 11) == 44;
+  #assert CMA_shared_assign_reason(ns[..], ts[..], wk, st[0].array_n, 12) == 44;
+  #assert CMA_shared_assign_reason(ns[..], ts[..], wk, st[0].array_n, 14) == 38;
+  #assert CMA_shared_assign_reason(ns[..], ts[..], wk, st[0].array_n, 15) == 38;
+  #assert CMA_shared_assign_reason(ns[..], ts[..], wk, st[0].array_n, 17) == 0;
+  #assert CMA_shared_assign_reason(ns[..], ts[..], wk, st[0].array_n, 21) == 0;
+
+  // 4) CMA_warp_mma_args & CMA_grp_mma_args
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "sh", type = 20};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 13, type = 17, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 16, type = 17, next = 33};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 30, type = 16, next = 0};
+  lens: [3]int; codes: [3]u32;
+  #assert CMA_warp_mma_args(ns[..], ts[..], wk, st[0].array_n, 31, lens[..], codes[..]);
+  #assert lens[0] == 128 && lens[1] == 64 && lens[2] == 128 && codes[0] == 10 && codes[1] == 10 && codes[2] == 2;
+  #assert !CMA_warp_mma_args(ns[..], ts[..], wk, st[0].array_n, 32, lens[..], codes[..]); // 2 args
+  ns[32].b = 1; #assert !CMA_warp_mma_args(ns[..], ts[..], wk, st[0].array_n, 31, lens[..], codes[..]); // sub-slice
+  ns[32].b = 0; ns[32].kind = AG_TAG_EXPR_IDENT; #assert !CMA_warp_mma_args(ns[..], ts[..], wk, st[0].array_n, 31, lens[..], codes[..]);
+  ns[32].kind = AG_TAG_EXPR_SLICE; ns[32].a = 20; #assert !CMA_warp_mma_args(ns[..], ts[..], wk, st[0].array_n, 31, lens[..], codes[..]); // unknown array
+  ns[32].a = 16;
+
+  // Group MMA: shared thread_arr (grp_size=64 -> warps=2 -> lens=64,32,64; also grp_size=32 -> warps=1!) vs thread-local (`in_thread=true` -> len*32)
+  wk.arrays[0].is_thread_arr = true; wk.arrays[1].is_thread_arr = true; wk.arrays[2].is_thread_arr = true;
+  lens = [3]int.[0, 0, 0]; codes = [3]u32.[0, 0, 0];
+  #assert CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 64, false, CMA_StrSet.{}, 31, lens[..], codes[..]) && lens[0] == 64 && lens[1] == 32 && lens[2] == 64 && codes[0] == 10 && codes[2] == 2;
+  #assert CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 32, false, CMA_StrSet.{}, 31, lens[..], codes[..]) && lens[0] == 128;
+  #assert !CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 0, false, CMA_StrSet.{}, 31, lens[..], codes[..]);
+  #assert !CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 48, false, CMA_StrSet.{}, 31, lens[..], codes[..]);
+  #assert !CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 64, false, CMA_StrSet.{}, 32, lens[..], codes[..]);
+  wk.arrays[1].is_thread_arr = false;
+  #assert !CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 64, false, CMA_StrSet.{}, 31, lens[..], codes[..]);
+  wk.arrays[1].is_thread_arr = true; ns[5].type = 23; // 260 % 2 != 0
+  #assert !CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 64, false, CMA_StrSet.{}, 31, lens[..], codes[..]);
+  ns[5].type = 19;
+  // Local array in thread loop (not in wk.arrays -> `in_thread` multiplies by 32; `in_thread=false` refuses!)
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "loc_f", type = 21};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 34, type = 16, next = 0};
+  ns[32].next = 35;
+  #assert !CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 64, false, CMA_StrSet.{}, 31, lens[..], codes[..]);
+  lens = [3]int.[0, 0, 0]; codes = [3]u32.[0, 0, 0];
+  #assert CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 64, true, CMA_StrSet.{}, 31, lens[..], codes[..]) && lens[2] == 128 && codes[2] == 2;
+  ns[34].constant = 1; // constant ident refused!
+  #assert !CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 64, true, CMA_StrSet.{}, 31, lens[..], codes[..]);
+  ns[34].constant = 0; ns[35].b = 1; // non-whole slice refused!
+  #assert !CMA_grp_mma_args(ns[..], ts[..], wk, st[0].array_n, 64, true, CMA_StrSet.{}, 31, lens[..], codes[..]);
+
+  // 5) CMA_grp_mark_index: !in_thread marks elsewhere; in_thread checks all 7 `own` conjuncts, k mismatch, and group_idx cap!
+  st[0].array_n = 0; st[0].range_n = 0; st[0].group_idx_n = 0; st[0].grp_size = 64;
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "ga", type = 18}; // [128]u32 -> 64 * 2
+  CMA_upsert_array(st[..], wk, "ga", 40, true);
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 50, 1, 0, false);
+  #assert wk.arrays[0].elsewhere && !wk.arrays[0].in_thread && wk.arrays[0].own;
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "thread"};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1};
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 36, a = 41, b = 42}; // thread * 2
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 44, b = 43}; // thread * 2 + 1 (k=2, lo=1, hi=1)
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 50, 45, 0, true);
+  #assert wk.arrays[0].in_thread && wk.arrays[0].own && wk.arrays[0].k == 2 && st[0].group_idx_n == 1 && wk.group_idx[0].k == 2;
+  // Second owned index with k=2, lo=0, hi=0 (`thread * 2`) stays own; 3rd exceeds gidx cap (2) safely!
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 51, 44, 0, true);
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 52, 44, 0, true);
+  #assert wk.arrays[0].own && st[0].group_idx_n == 2;
+  // Different k (wk.arrays[0].k=4 vs owned k=2!)
+  wk.arrays[0].k = 4;
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 50, 45, 0, true);
+  #assert !wk.arrays[0].own && wk.arrays[0].k == 2;
+  // Each `own` conjunct failing individually: hi == k (lo=2, hi=2), lo=-1/hi=0, stride (`!fl[1]`), unbounded (`fl[0]`), !form, grp_size==0 on [0]u32, grp_size==1 on [2]u32
+  wk.arrays[0].own = true; wk.arrays[0].k = 0;
+  ns[45].b = 42; // thread*2 + 2 -> hi=2 == k -> !own!
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 50, 45, 0, true); #assert !wk.arrays[0].own;
+  CMA_upsert_range(st[..], wk, "neg_r", 0, 2); // neg_r - 1 in [-1, 0] -> lo=-1, hi=0!
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "neg_r"};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 35, a = 55, b = 43};
+  wk.arrays[0].own = true; wk.arrays[0].k = 0; ns[46] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 44, b = 56};
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 50, 46, 0, true); #assert !wk.arrays[0].own;
+  wk.arrays[0].own = true; wk.arrays[0].k = 0; ns[47] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 128};
+  ns[48] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 36, a = 2, b = 47}; // dyn * 128 -> fl[0]=false AND fl[1]=true
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 44, b = 48};
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 50, 49, 0, true); #assert !wk.arrays[0].own;
+  CMA_upsert_range(st[..], wk, "dyn", 0, 2); // now fl[0]=true, fl[1]=true -> tests `!fl[1]` alone!
+  wk.arrays[0].own = true; wk.arrays[0].k = 0;
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 50, 49, 0, true); #assert !wk.arrays[0].own;
+  ts[25] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 0}; // [0]u32 -> tests `grp_size > 0` (`> -> >=`)!
+  ns[40].type = 25; wk.arrays[0].own = true; wk.arrays[0].k = 0; st[0].grp_size = 0;
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 50, 44, 0, true); #assert !wk.arrays[0].own;
+  ts[26] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 2}; // [2]u32 with grp_size=1 -> tests `grp_size > 0` (`0 -> 1`)!
+  ns[40].type = 26; wk.arrays[0].own = true; wk.arrays[0].k = 0; st[0].grp_size = 1;
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 50, 44, 0, true); #assert wk.arrays[0].own;
+  ns[40].type = 18; wk.arrays[0].own = true; wk.arrays[0].k = 0; st[0].grp_size = 64;
+  CMA_grp_mark_index(ns[..], ts[..], st[..], wk, 50, 43, 0, true); #assert !wk.arrays[0].own; // !form (no `thread`)
+
+  // 6) CMA_grp_slice_array, CMA_grp_mark_mma_arg, CMA_grp_mark_apple_arg
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ga"};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 60, b = 0};
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 60, b = 43};
+  #assert CMA_grp_slice_array(ns[..], wk, st[0].array_n, CMA_StrSet.{}, 61) == 0;
+  #assert CMA_grp_slice_array(ns[..], wk, st[0].array_n, CMA_StrSet.{}, 62) == -1;
+  #assert CMA_grp_slice_array(ns[..], wk, st[0].array_n, CMA_StrSet.{}, 60) == -1;
+
+  wk.arrays[0] = CMA_ArrayUse.{name = "ga", decl = 40, own = true};
+  CMA_grp_mark_mma_arg(ns[..], ts[..], 32, wk, 0, 0); // [128]u32, grp_size=32, arg 0 -> want_k=4, 32*4==128 -> own!
+  #assert wk.arrays[0].in_thread && wk.arrays[0].own && wk.arrays[0].k == 4;
+  CMA_grp_mark_mma_arg(ns[..], ts[..], 32, wk, 0, 2); // arg 2 -> want_k=4 matches existing k=4 -> still own!
+  #assert wk.arrays[0].own && wk.arrays[0].k == 4;
+  ns[40].type = 19; // [64]u32, grp_size=32, arg 1 -> want_k=2, 32*2==64, BUT existing k=4 != 2 -> !own!
+  CMA_grp_mark_mma_arg(ns[..], ts[..], 32, wk, 0, 1);
+  #assert !wk.arrays[0].own && wk.arrays[0].k == 2;
+  wk.arrays[0].own = true; wk.arrays[0].k = 0; CMA_grp_mark_mma_arg(ns[..], ts[..], 0, wk, 0, 1); // grp_size=0 -> own stays true!
+  #assert wk.arrays[0].own && wk.arrays[0].k == 2;
+  wk.arrays[0].own = true; wk.arrays[0].k = 0; CMA_grp_mark_mma_arg(ns[..], ts[..], 1, wk, 0, 1); // grp_size=1 -> 64 != 2 -> !own!
+  #assert !wk.arrays[0].own;
+
+  wk.arrays[0] = CMA_ArrayUse.{name = "ga", decl = 40, own = true};
+  CMA_grp_mark_apple_arg(wk, 0, 1, 0); #assert wk.arrays[0].accumulator && !wk.arrays[0].elsewhere;
+  wk.arrays[0] = CMA_ArrayUse.{name = "ga", decl = 40, own = true};
+  CMA_grp_mark_apple_arg(wk, 0, 1, 1); #assert !wk.arrays[0].accumulator && wk.arrays[0].elsewhere;
+  wk.arrays[0] = CMA_ArrayUse.{name = "ga", decl = 40, own = true};
+  CMA_grp_mark_apple_arg(wk, 0, 7, 0); #assert !wk.arrays[0].accumulator && wk.arrays[0].elsewhere; // matmul arg 0 is NOT accumulator!
+}

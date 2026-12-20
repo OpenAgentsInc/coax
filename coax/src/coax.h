@@ -930,6 +930,7 @@ bool check(Arena *arena, File *file, bool mutation_lowering = false);
 void *file_ag_object(const File *file, int64_t id);
 int64_t file_ag_node_count(const File *file);
 int64_t file_ag_type_count(const File *file);
+void file_ag_sync_expr(File *file, const Expr *e);
 // Bounded, side-effect-free AST evaluation; no host I/O or foreign calls.
 bool evaluate(File *file, uint64_t max_steps, uint64_t *used = nullptr, uint64_t *traversed = nullptr);
 // Whether an expression contains a procedure call (whose effects order can observe).

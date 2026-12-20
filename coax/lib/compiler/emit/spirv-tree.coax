@@ -1,0 +1,804 @@
+// #authority tree-code v1 encoder over AG_Node/AG_Type for `coax spirv` (R25, #34).
+// Observes the Metal-scalar-checked AST graph, enforces contract refusals (E0704),
+// and emits tree-code v1 words consumed by lib/compiler/spirv.coax (SV_lower).
+#authority;
+
+#load "../ast-graph.coax";
+
+SVT_NO_KERNEL :: cast(u32)0xFFFFFFFF;
+SVT_FILL      :: cast(u32)0xFFFFFFFE;
+SVT_STROKE    :: cast(u32)0xFFFFFFFD;
+SVT_ROOT_LOC  :: AG_Loc.{line = 1, column = 1, offset = 0};
+
+SVT_Scope :: struct {
+  node_id: int;
+  id: u32;
+}
+
+SVT_State :: struct {
+  n: int;
+  bn: int;
+  locals: u32;
+  scope_n: int;
+  ok: bool;
+  err_missing: bool;
+  err_loc: AG_Loc;
+  err_what: string;
+  err_flag: string;
+}
+
+SVT_has_node :: (id: int, count: int) -> bool #export_c #pure {
+  return id >= 1 && id < count;
+}
+
+SVT_type_code :: (tid: int) -> u32 #export_c #pure {
+  if tid == 1 { return 0; }
+  if tid == 2 { return 1; }
+  if tid == 6 { return 2; }
+  return 99;
+}
+
+SVT_binop :: (tok: u32) -> u32 #export_c #effects(traps) {
+  ops := [13]u32.[34, 35, 36, 37, 38, 46, 47, 48, 49, 44, 45, 50, 51];
+  for i: 0..<13 {
+    if ops[i] == tok { return cast(u32)(i + 1); }
+  }
+  return 0;
+}
+
+SVT_assign_op :: (tok: u32) -> u32 #export_c #effects(traps) {
+  if tok >= 23 && tok <= 28 { return tok - 23; }
+  return 99;
+}
+
+SVT_f32_from_f64_bits :: (flt_bits: u64) -> u32 #export_c #effects(reads, writes, traps) {
+  return f32_bits(cast(f32)f64_from_bits(flt_bits));
+}
+
+SVT_f32_from_int_bits :: (is_neg: bool, int_val: u64) -> u32 #export_c #effects(reads, writes, traps) {
+  v: f64 = ifx is_neg then cast(f64)cast,trunc(s64)int_val else cast(f64)int_val;
+  return f32_bits(cast(f32)v);
+}
+
+svt_refuse :: (st: [] SVT_State, loc: AG_Loc, what: string) #effects(reads, writes, traps) {
+  if st[0].ok {
+    st[0].ok = false;
+    st[0].err_loc = loc;
+    st[0].err_what = what;
+  }
+}
+
+svt_push_out :: (st: [] SVT_State, out: [] u32, w: u32) #effects(reads, writes, traps) {
+  if st[0].n >= out.count {
+    svt_refuse(st, SVT_ROOT_LOC, "a module larger than its buffer");
+    return;
+  }
+  out[st[0].n] = w;
+  st[0].n += 1;
+}
+
+svt_push_body :: (st: [] SVT_State, body: [] u32, w: u32) #effects(reads, writes, traps) {
+  if st[0].bn >= body.count {
+    svt_refuse(st, SVT_ROOT_LOC, "a module larger than its buffer");
+    return;
+  }
+  body[st[0].bn] = w;
+  st[0].bn += 1;
+}
+
+svt_declare :: (
+  st: [] SVT_State,
+  local_types: [] u32,
+  scope: [] SVT_Scope,
+  node_id: int,
+  tid: int
+) #effects(reads, writes, traps) {
+  idx := cast(int)st[0].locals;
+  if idx >= local_types.count || st[0].scope_n >= scope.count {
+    svt_refuse(st, SVT_ROOT_LOC, "a module larger than its buffer");
+    return;
+  }
+  scope[st[0].scope_n] = SVT_Scope.{node_id = node_id, id = st[0].locals};
+  st[0].scope_n += 1;
+  local_types[idx] = SVT_type_code(tid);
+  st[0].locals += 1;
+}
+
+svt_find :: (
+  nodes: [] const AG_Node,
+  scope: [] const SVT_Scope,
+  scope_n: int,
+  name: string,
+  out_id: [] u32
+) -> bool #effects(reads, writes, traps) {
+  i := scope_n;
+  while i > 0 {
+    i -= 1;
+    if nodes[scope[i].node_id].name == name {
+      out_id[0] = scope[i].id;
+      return true;
+    }
+  }
+  return false;
+}
+
+svt_find_proc :: (nodes: [] const AG_Node, procs: [] const int, name: string, out_idx: [] u32) -> bool #effects(reads, writes, traps) {
+  for i: 0..<procs.count {
+    if nodes[procs[i]].name == name {
+      out_idx[0] = cast(u32)i;
+      return true;
+    }
+  }
+  return false;
+}
+
+svt_proc_index :: (procs: [] const int, target_id: int) -> u32 #effects(reads, traps) {
+  for i: 1..<procs.count {
+    if procs[i] == target_id { return cast(u32)i; }
+  }
+  return 0;
+}
+
+svt_literal :: (
+  nodes: [] const AG_Node,
+  st: [] SVT_State,
+  body: [] u32,
+  eid: int,
+  tid: int
+) #effects(reads, writes, traps) {
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_BOOL {
+    svt_push_body(st, body, 17);
+    svt_push_body(st, body, ifx e.value != 0 then 1 else 0);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_FLOAT && tid == 6 {
+    svt_push_body(st, body, 16);
+    svt_push_body(st, body, SVT_f32_from_f64_bits(e.floating));
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_INT && tid == 6 {
+    svt_push_body(st, body, 16);
+    svt_push_body(st, body, SVT_f32_from_int_bits(AG_has_flag(e.flags, AG_F_NEGATIVE), e.value));
+    return;
+  }
+  svt_refuse(st, e.loc, "this constant");
+}
+
+svt_expr :: (
+  nodes: [] const AG_Node,
+  procs: [] const int,
+  st: [] SVT_State,
+  body: [] u32,
+  scope: [] const SVT_Scope,
+  eid: int
+) #effects(reads, writes, traps) {
+  if !SVT_has_node(eid, nodes.count) {
+    svt_refuse(st, SVT_ROOT_LOC, "this expression");
+    return;
+  }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_INT || e.kind == AG_TAG_EXPR_FLOAT || e.kind == AG_TAG_EXPR_BOOL {
+    svt_literal(nodes, st, body, eid, e.type);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_IDENT {
+    if SVT_has_node(e.constant, nodes.count) && SVT_has_node(nodes[e.constant].a, nodes.count) {
+      svt_literal(nodes, st, body, nodes[e.constant].a, e.type);
+      return;
+    }
+    id_box: [1]u32;
+    if !svt_find(nodes, scope, st[0].scope_n, e.name, id_box[..]) {
+      svt_refuse(st, e.loc, "this name");
+      return;
+    }
+    svt_push_body(st, body, 18);
+    svt_push_body(st, body, id_box[0]);
+    return;
+  }
+  if e.kind == AG_TAG_EXPR_UNARY {
+    if e.op == 34 { svt_expr(nodes, procs, st, body, scope, e.a); return; }
+    if e.op == 35 || e.op == 52 {
+      svt_push_body(st, body, ifx e.op == 35 then 20 else 21);
+      svt_expr(nodes, procs, st, body, scope, e.a);
+      return;
+    }
+  } else if e.kind == AG_TAG_EXPR_BINARY {
+    op := SVT_binop(e.op);
+    if op != 0 {
+      svt_push_body(st, body, 19);
+      svt_push_body(st, body, op);
+      svt_expr(nodes, procs, st, body, scope, e.a);
+      svt_expr(nodes, procs, st, body, scope, e.b);
+      return;
+    }
+  } else if e.kind == AG_TAG_EXPR_CALL {
+    matched := false;
+    if e.intrinsic != 0 {
+      svt_push_body(st, body, 23);
+      svt_push_body(st, body, e.intrinsic);
+      matched = true;
+    } else if SVT_has_node(e.proc, nodes.count) && !AG_has_flag(e.flags, AG_F_BUILTIN_PRINT) && e.byte_intrinsic == 0 {
+      svt_push_body(st, body, 22);
+      svt_push_body(st, body, svt_proc_index(procs, e.proc));
+      matched = true;
+    }
+    if matched {
+      cnt := AG_list_count(nodes, e.head, nodes.count);
+      svt_push_body(st, body, cast(u32)cnt);
+      cur := e.head;
+      for k: 0..<cnt {
+        svt_expr(nodes, procs, st, body, scope, cur);
+        cur = nodes[cur].next;
+      }
+      return;
+    }
+  } else if e.kind == AG_TAG_EXPR_IFX {
+    svt_push_body(st, body, 24);
+    svt_expr(nodes, procs, st, body, scope, e.a);
+    svt_expr(nodes, procs, st, body, scope, e.b);
+    svt_expr(nodes, procs, st, body, scope, e.c);
+    return;
+  } else if e.kind == AG_TAG_EXPR_CAST {
+    if SVT_has_node(e.a, nodes.count) && e.type == nodes[e.a].type {
+      svt_expr(nodes, procs, st, body, scope, e.a);
+      return;
+    }
+  }
+  svt_refuse(st, e.loc, "this expression");
+}
+
+svt_stmt :: (
+  nodes: [] const AG_Node,
+  procs: [] const int,
+  st: [] SVT_State,
+  body: [] u32,
+  local_types: [] u32,
+  scope: [] SVT_Scope,
+  sid: int
+) #effects(reads, writes, traps) {
+  if !SVT_has_node(sid, nodes.count) {
+    svt_refuse(st, SVT_ROOT_LOC, "this statement");
+    return;
+  }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_BLOCK {
+    depth := st[0].scope_n;
+    cnt := AG_list_count(nodes, s.head, nodes.count);
+    svt_push_body(st, body, 1);
+    svt_push_body(st, body, cast(u32)cnt);
+    cur := s.head;
+    for k: 0..<cnt {
+      svt_stmt(nodes, procs, st, body, local_types, scope, cur);
+      cur = nodes[cur].next;
+    }
+    st[0].scope_n = depth;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_EXPR {
+    svt_push_body(st, body, 2);
+    svt_expr(nodes, procs, st, body, scope, s.a);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_VAR {
+    if AG_has_flag(s.flags, AG_F_FLAG) {
+      svt_declare(st, local_types, scope, sid, s.type);
+      svt_push_body(st, body, 1);
+      svt_push_body(st, body, 0);
+      return;
+    }
+    svt_push_body(st, body, 3);
+    svt_push_body(st, body, st[0].locals);
+    svt_push_body(st, body, 0);
+    if SVT_has_node(s.a, nodes.count) {
+      svt_expr(nodes, procs, st, body, scope, s.a);
+    } else if s.type == 2 {
+      svt_push_body(st, body, 17);
+      svt_push_body(st, body, 0);
+    } else {
+      svt_push_body(st, body, 16);
+      svt_push_body(st, body, 0);
+    }
+    svt_declare(st, local_types, scope, sid, s.type);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    op := SVT_assign_op(s.op);
+    id_box: [1]u32;
+    if op != 99 && SVT_has_node(s.c, nodes.count) && nodes[s.c].kind == AG_TAG_EXPR_IDENT &&
+       svt_find(nodes, scope, st[0].scope_n, nodes[s.c].name, id_box[..]) {
+      svt_push_body(st, body, 3);
+      svt_push_body(st, body, id_box[0]);
+      svt_push_body(st, body, op);
+      svt_expr(nodes, procs, st, body, scope, s.a);
+      return;
+    }
+  } else if s.kind == AG_TAG_STMT_RETURN {
+    if SVT_has_node(s.a, nodes.count) {
+      svt_push_body(st, body, 4);
+      svt_expr(nodes, procs, st, body, scope, s.a);
+    } else {
+      svt_push_body(st, body, 5);
+    }
+    return;
+  } else if s.kind == AG_TAG_STMT_IF {
+    has_else := SVT_has_node(s.d, nodes.count);
+    svt_push_body(st, body, 6);
+    svt_push_body(st, body, ifx has_else then 1 else 0);
+    svt_expr(nodes, procs, st, body, scope, s.a);
+    svt_stmt(nodes, procs, st, body, local_types, scope, s.c);
+    if has_else {
+      svt_stmt(nodes, procs, st, body, local_types, scope, s.d);
+    }
+    return;
+  }
+  svt_refuse(st, s.loc, "this statement");
+}
+
+svt_missing_proc :: (st: [] SVT_State, name: string, flag: string) -> int #effects(reads, writes, traps) {
+  st[0].ok = false;
+  st[0].err_missing = true;
+  st[0].err_loc = SVT_ROOT_LOC;
+  st[0].err_what = name;
+  st[0].err_flag = flag;
+  return -1;
+}
+
+SVT_encode :: (
+  nodes: [] const AG_Node,
+  procs: [] const int,
+  structs: [] const int,
+  kernel: string,
+  fill: string,
+  stroke: string,
+  out: [] u32,
+  body_buf: [] u32,
+  local_types: [] u32,
+  scope: [] SVT_Scope,
+  st: [] SVT_State
+) -> int #export_c #effects(reads, writes, traps) {
+  st[0] = SVT_State.{ok = true};
+  svt_push_out(st, out, cast(u32)procs.count);
+  svt_push_out(st, out, SVT_NO_KERNEL);
+  if !st[0].ok { return -1; }
+
+  p_box: [1]u32;
+  if kernel.count > 0 {
+    if !svt_find_proc(nodes, procs, kernel, p_box[..]) {
+      return svt_missing_proc(st, kernel, "--kernel");
+    }
+    out[1] = p_box[0];
+  }
+  if stroke.count > 0 {
+    if !svt_find_proc(nodes, procs, stroke, p_box[..]) {
+      return svt_missing_proc(st, stroke, "--stroke");
+    }
+    out[1] = SVT_STROKE;
+    svt_push_out(st, out, p_box[0]);
+  }
+  if fill.count > 0 {
+    out[1] = SVT_FILL;
+    fill_cnt: u32 = 1;
+    for ch: fill {
+      if ch == ',' { fill_cnt += 1; }
+    }
+    svt_push_out(st, out, fill_cnt);
+    at := 0;
+    done := false;
+    while !done {
+      end := at;
+      while end < fill.count && fill[end] != ',' { end += 1; }
+      part := fill[at..<end];
+      if !svt_find_proc(nodes, procs, part, p_box[..]) {
+        return svt_missing_proc(st, part, "--fill");
+      }
+      svt_push_out(st, out, p_box[0]);
+      if end == fill.count {
+        done = true;
+      } else {
+        at = end + 1;
+      }
+    }
+  }
+
+  for i: 0..<structs.count {
+    d := nodes[structs[i]];
+    if SVT_has_node(d.contract_head, nodes.count) {
+      svt_refuse(st, nodes[d.contract_head].loc, "a struct #invariant");
+    }
+  }
+
+  for i: 0..<procs.count {
+    p := nodes[procs[i]];
+    svt_push_out(st, out, SVT_type_code(p.type));
+    pcnt := AG_list_count(nodes, p.head, nodes.count);
+    svt_push_out(st, out, cast(u32)pcnt);
+    prm := p.head;
+    for k: 0..<pcnt {
+      svt_push_out(st, out, SVT_type_code(nodes[prm].type));
+      prm = nodes[prm].next;
+    }
+  }
+
+  for i: 0..<procs.count {
+    p := nodes[procs[i]];
+    has_ch := SVT_has_node(p.contract_head, nodes.count);
+    has_dh := SVT_has_node(p.decreases_head, nodes.count);
+    if has_ch || AG_has_flag(p.flags, AG_F_REFUSAL_ONLY) || AG_has_flag(p.flags, AG_F_HAS_STACK_BOUND) ||
+       AG_has_flag(p.flags, AG_F_SYSCALLS_PRESENT) || AG_has_flag(p.flags, AG_F_TOTAL_DECL) || has_dh {
+      cloc := ifx has_ch then nodes[p.contract_head].loc
+              else ifx AG_has_flag(p.flags, AG_F_HAS_STACK_BOUND) then p.stack_bound_loc
+              else ifx AG_has_flag(p.flags, AG_F_SYSCALLS_PRESENT) then p.syscalls_loc
+              else ifx AG_has_flag(p.flags, AG_F_TOTAL_DECL) then p.total_loc
+              else ifx has_dh then p.decreases_loc
+              else p.loc;
+      svt_refuse(st, cloc, "a procedure contract");
+    }
+    st[0].scope_n = 0;
+    st[0].locals = 0;
+    st[0].bn = 0;
+    pcnt := AG_list_count(nodes, p.head, nodes.count);
+    prm := p.head;
+    for k: 0..<pcnt {
+      svt_declare(st, local_types, scope, prm, nodes[prm].type);
+      prm = nodes[prm].next;
+    }
+    svt_stmt(nodes, procs, st, body_buf, local_types, scope, p.b);
+    svt_push_out(st, out, st[0].locals);
+    for k: 0..<cast(int)st[0].locals {
+      svt_push_out(st, out, local_types[k]);
+    }
+    for k: 0..<st[0].bn {
+      svt_push_out(st, out, body_buf[k]);
+    }
+  }
+
+  if !st[0].ok { return -1; }
+  return st[0].n;
+}
+
+svt_append_str :: (buf: [] u8, at: int, s: string) -> int #effects(reads, writes, traps) {
+  pos := at;
+  for i: 0..<s.count {
+    if pos < buf.count {
+      buf[pos] = s[i];
+      pos += 1;
+    }
+  }
+  return pos;
+}
+
+SVT_format_diag :: (st: SVT_State, msg_buf: [] u8, fix_buf: [] u8) -> AG_Diag #export_c #effects(reads, writes, traps) {
+  if st.err_missing {
+    m := svt_append_str(msg_buf, 0, "no procedure named '");
+    m = svt_append_str(msg_buf, m, st.err_what);
+    m = svt_append_str(msg_buf, m, "' for ");
+    m = svt_append_str(msg_buf, m, st.err_flag);
+    f := svt_append_str(fix_buf, 0, st.err_flag);
+    f = svt_append_str(fix_buf, f, " names procedures of the file");
+    return AG_Diag.{
+      loc = st.err_loc,
+      code = "E0704",
+      message = cast(string)msg_buf[0..<m],
+      fix = cast(string)fix_buf[0..<f],
+    };
+  }
+  m := svt_append_str(msg_buf, 0, st.err_what);
+  m = svt_append_str(msg_buf, m, " is outside the SPIR-V lowering");
+  return AG_Diag.{
+    loc = st.err_loc,
+    code = "E0704",
+    message = cast(string)msg_buf[0..<m],
+    fix = "coax spirv lowers what coax metal accepts: f32 and bool, if/else and calls",
+  };
+}
+
+#test "SVT_has_node, SVT_type_code, SVT_binop, SVT_assign_op, and f32 bit helpers cover exact boundaries" {
+  #assert !SVT_has_node(-1, 5) && !SVT_has_node(0, 5) && SVT_has_node(1, 5) && SVT_has_node(4, 5) && !SVT_has_node(5, 5);
+  #assert SVT_type_code(0) == 99 && SVT_type_code(1) == 0 && SVT_type_code(2) == 1;
+  #assert SVT_type_code(3) == 99 && SVT_type_code(6) == 2 && SVT_type_code(7) == 99 && SVT_type_code(-1) == 99;
+
+  want_toks := [13]u32.[34, 35, 36, 37, 38, 46, 47, 48, 49, 44, 45, 50, 51];
+  for i: 0..<13 {
+    #assert SVT_binop(want_toks[i]) == cast(u32)(i + 1);
+  }
+  #assert SVT_binop(0) == 0 && SVT_binop(33) == 0 && SVT_binop(39) == 0 && SVT_binop(52) == 0;
+
+  for t: 0..<32 {
+    want_a: u32 = ifx t >= 23 && t <= 28 then cast(u32)(t - 23) else 99;
+    #assert SVT_assign_op(cast(u32)t) == want_a;
+  }
+
+  #assert SVT_f32_from_f64_bits(0x3FF8000000000000) == 0x3FC00000;
+  #assert SVT_f32_from_int_bits(false, 2) == 0x40000000;
+  #assert SVT_f32_from_int_bits(true, 0xFFFFFFFFFFFFFFFE) == 0xC0000000;
+
+  ps := [2]int.[10, 20];
+  #assert svt_proc_index(ps[..], 10) == 0 && svt_proc_index(ps[..], 20) == 1 && svt_proc_index(ps[..], 99) == 0;
+}
+
+#test "SVT_encode emits exact word-for-word tree-code v1 across library, kernel, stroke, and fill modes" {
+  ns: [48]AG_Node;
+  // p0 (node 1): h(a: f32, b: bool) -> f32
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 6, head = 2, b = 4};
+  ns[2] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 6, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 2, next = 0};
+  // { x: f32; y: bool; z: f32 = ---; x += +a; if b { w := -x; x = ifx !b then 1.5f32 else cast(f32)w; } return sin(x); }
+  ns[4] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "x", type = 6, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "y", type = 2, next = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "z", type = 6, flags = AG_F_FLAG, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 24, c = 12, a = 13, next = 9};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 6};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 34, a = 14, type = 6};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 6};
+
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_IF, a = 15, c = 16, d = 0, next = 10};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 2};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 17};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "w", type = 6, a = 18, next = 19};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 35, a = 12, type = 6};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 23, c = 12, a = 20, next = 0};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 21, b = 22, c = 23, type = 6};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 52, a = 15, type = 2};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0x3FF8000000000000, type = 6};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 24, type = 6};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "w", type = 6};
+
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 25, next = 0};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_CALL, intrinsic = 1, head = 12, type = 6};
+
+  // p1 (node 26): g(u: f32) -> void { C :: -2; if true { _ = h(u + C, false); _ = g(2); } else { return; } }
+  ns[26] = AG_Node.{kind = AG_TAG_PROC, name = "g", type = 1, head = 27, b = 28};
+  ns[27] = AG_Node.{kind = AG_TAG_PARAM, name = "u", type = 6};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 29};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_IF, a = 30, c = 31, d = 32};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 1, type = 2};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 41};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 33, next = 42};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 43, next = 0};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 26, head = 44, type = 1};
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = 6};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 0};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, head = 34, type = 6};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 35, b = 36, type = 6, next = 37};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "u", type = 6};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "C", constant = 38, type = 6};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 0, type = 2, next = 0};
+  ns[38] = AG_Node.{kind = AG_TAG_CONSTANT, name = "C", a = 39};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0xFFFFFFFFFFFFFFFE, flags = AG_F_NEGATIVE, type = 4};
+  ns[40] = AG_Node.{kind = AG_TAG_STRUCT, name = "Plain"};
+
+  procs := [2]int.[1, 26];
+  structs := [1]int.[40];
+  out: [128]u32;
+  body: [128]u32;
+  ltypes: [32]u32;
+  scope: [32]SVT_Scope;
+  st: [1]SVT_State;
+
+  want := [93]u32.[
+    2, SVT_NO_KERNEL,
+    2, 2, 2, 1,
+    0, 1, 2,
+    // p0: 6 locals (a:2, b:1, x:2, y:1, z:2, w:2)
+    6, 2, 1, 2, 1, 2, 2,
+    1, 6,
+    3, 2, 0, 16, 0,
+    3, 3, 0, 17, 0,
+    1, 0,
+    3, 2, 1, 18, 0,
+    6, 0, 18, 1,
+    1, 2,
+    3, 5, 0, 20, 18, 2,
+    3, 2, 0, 24, 21, 18, 1, 16, 0x3FC00000, 18, 5,
+    4, 23, 1, 1, 18, 2,
+    // p1: 1 local (u:2)
+    1, 2,
+    1, 1,
+    6, 1, 17, 1,
+    1, 2,
+    2, 22, 0, 2, 19, 1, 18, 0, 16, 0xC0000000, 17, 0,
+    2, 22, 1, 1, 16, 0x40000000,
+    5
+  ];
+
+  n_lib := SVT_encode(ns[..], procs[..], structs[..], "", "", "", out[..], body[..], ltypes[..], scope[0..<6], st[..]);
+  #assert n_lib == 93 && st[0].ok;
+  for k: 0..<93 {
+    #assert out[k] == want[k];
+  }
+
+  // Single-char names for --kernel, --stroke, and --fill (single and comma-separated)
+  #assert SVT_encode(ns[..], procs[..], structs[..], "g", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == 93;
+  #assert out[1] == 1;
+  #assert SVT_encode(ns[..], procs[..], structs[..], "", "", "h", out[..], body[..], ltypes[..], scope[..], st[..]) == 94;
+  #assert out[1] == SVT_STROKE && out[2] == 0 && out[3] == 2;
+  #assert SVT_encode(ns[..], procs[..], structs[..], "", "g", "", out[..], body[..], ltypes[..], scope[..], st[..]) == 95;
+  #assert out[1] == SVT_FILL && out[2] == 1 && out[3] == 1;
+  #assert SVT_encode(ns[..], procs[..], structs[..], "", "g,h", "", out[..], body[..], ltypes[..], scope[..], st[..]) == 96;
+  #assert out[1] == SVT_FILL && out[2] == 2 && out[3] == 1 && out[4] == 0;
+}
+
+#test "SVT_encode and SVT_format_diag enforce exact E0704 refusals, contract locations, scoping, and buffer bounds" {
+  ns: [20]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "f", type = 6, b = 2, loc = AG_Loc.{line = 10, column = 1, offset = 9}};
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 3, loc = AG_Loc.{line = 11, column = 3, offset = 15}};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 6, loc = AG_Loc.{line = 11, column = 10, offset = 22}};
+  procs := [1]int.[1];
+  empty_structs: [1]int;
+  out: [64]u32;
+  body: [64]u32;
+  ltypes: [16]u32;
+  scope: [16]SVT_Scope;
+  st: [1]SVT_State;
+  mbuf: [128]u8;
+  fbuf: [128]u8;
+
+  // Missing entry points (--kernel, --stroke, --fill) + truncated message buffer check
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "nope", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert !st[0].ok;
+  d0 := SVT_format_diag(st[0], mbuf[..], fbuf[..]);
+  #assert d0.code == "E0704" && d0.message == "no procedure named 'nope' for --kernel" && d0.fix == "--kernel names procedures of the file";
+  #assert d0.loc.line == 1 && d0.loc.column == 1 && d0.loc.offset == 0;
+  d_short := SVT_format_diag(st[0], mbuf[0..<5], fbuf[0..<4]);
+  #assert d_short.message == "no pr" && d_short.fix == "--ke";
+
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "bad_s", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  d1 := SVT_format_diag(st[0], mbuf[..], fbuf[..]);
+  #assert d1.message == "no procedure named 'bad_s' for --stroke" && d1.fix == "--stroke names procedures of the file";
+
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "f,", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  d2 := SVT_format_diag(st[0], mbuf[..], fbuf[..]);
+  #assert d2.message == "no procedure named '' for --fill" && d2.fix == "--fill names procedures of the file";
+
+  // Struct #invariant refusal
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "S", contract_head = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, loc = AG_Loc.{line = 3, column = 2, offset = 5}};
+  structs1 := [1]int.[4];
+  #assert SVT_encode(ns[..], procs[..], structs1[..], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  d3 := SVT_format_diag(st[0], mbuf[..], fbuf[..]);
+  #assert d3.loc.line == 3 && d3.message == "a struct #invariant is outside the SPIR-V lowering";
+  #assert d3.fix == "coax spirv lowers what coax metal accepts: f32 and bool, if/else and calls";
+
+  // All 6 procedure contract flags & priority order of locations
+  ns[1].contract_head = 5;
+  ns[1].flags = AG_F_HAS_STACK_BOUND;
+  ns[1].stack_bound_loc = AG_Loc.{line = 20, column = 1, offset = 20};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_loc.line == 3 && st[0].err_what == "a procedure contract";
+
+  ns[1].contract_head = 0;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_loc.line == 20;
+
+  ns[1].flags = AG_F_SYSCALLS_PRESENT;
+  ns[1].syscalls_loc = AG_Loc.{line = 21, column = 1, offset = 21};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_loc.line == 21;
+
+  ns[1].flags = AG_F_TOTAL_DECL;
+  ns[1].total_loc = AG_Loc.{line = 22, column = 1, offset = 22};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_loc.line == 22;
+
+  ns[1].flags = 0;
+  ns[1].decreases_head = 3;
+  ns[1].decreases_loc = AG_Loc.{line = 23, column = 1, offset = 23};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_loc.line == 23;
+
+  ns[1].decreases_head = 0;
+  ns[1].flags = AG_F_REFUSAL_ONLY;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_loc.line == 10;
+  ns[1].flags = 0;
+
+  // Missing body & missing expr node refusals
+  ns[1].b = 0;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this statement" && st[0].err_loc.line == 1 && st[0].err_loc.column == 1 && st[0].err_loc.offset == 0;
+  ns[1].b = 19;
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 0};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this expression" && st[0].err_loc.line == 1;
+
+  // Self-referencing initializer `x := x`, constant without expr, and block scope rewind
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "x", type = 6, a = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 6, loc = AG_Loc.{line = 30, column = 5, offset = 30}};
+  ns[1].b = 6;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this name" && st[0].err_loc.line == 30;
+
+  ns[8].constant = 18;
+  ns[18] = AG_Node.{kind = AG_TAG_CONSTANT, name = "C", a = 0};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this name";
+
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10, next = 11};
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "inner", type = 6, flags = AG_F_FLAG};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "inner", type = 6, loc = AG_Loc.{line = 31, column = 2, offset = 31}};
+  ns[6].head = 9;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this name" && st[0].err_loc.line == 31;
+
+  // Assign target checks: bad op, missing target, non-ident target, undeclared ident target
+  ns[6].head = 15;
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 29, c = 16, a = 3, loc = AG_Loc.{line = 35, column = 1, offset = 35}};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p", type = 6};
+  ns[1].head = 17;
+  ns[17] = AG_Node.{kind = AG_TAG_PARAM, name = "p", type = 6};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this statement" && st[0].err_loc.line == 35;
+  ns[15].op = 28;
+  ns[15].c = 0;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  ns[15].c = 3;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  ns[15].c = 12;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  ns[1].head = 0;
+
+  // Constant, unary, binary, cast, call, stmt, and exact buffer capacity boundaries
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11, loc = AG_Loc.{line = 40, column = 1, offset = 40}};
+  ns[1].b = 2;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this constant" && st[0].err_loc.line == 40;
+
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, floating = 0, type = 7, loc = AG_Loc.{line = 41, column = 1, offset = 41}};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this constant" && st[0].err_loc.line == 41;
+
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_STRING, name = "s", type = 3, loc = AG_Loc.{line = 41, column = 2, offset = 41}};
+  ns[18] = AG_Node.{kind = AG_TAG_CONSTANT, name = "S", a = 3};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "S", constant = 18, type = 3};
+  ns[2].a = 12;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this constant" && st[0].err_loc.column == 2;
+  ns[2].a = 3;
+
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 36, a = 13, loc = AG_Loc.{line = 42, column = 1, offset = 42}};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 6};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 39, a = 13, b = 13, loc = AG_Loc.{line = 42, column = 2, offset = 42}};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 0, type = 0, loc = AG_Loc.{line = 42, column = 3, offset = 42}};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_loc.line == 42;
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 14, type = 6, loc = AG_Loc.{line = 42, column = 4, offset = 42}};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0, loc = AG_Loc.{line = 43, column = 1, offset = 43}};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, flags = AG_F_BUILTIN_PRINT, loc = AG_Loc.{line = 43, column = 2, offset = 43}};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, byte_intrinsic = 4, loc = AG_Loc.{line = 44, column = 1, offset = 44}};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_WHILE, loc = AG_Loc.{line = 45, column = 1, offset = 45}};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this statement" && st[0].err_loc.line == 45;
+
+  // Buffer capacity boundaries: out (exact 9 vs 8), body (exact 3 vs 2), local_types (1 vs 0), scope (1 vs 0)
+  ns[1].head = 17;
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 13};
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[0..<10], body[0..<3], ltypes[0..<1], scope[0..<1], st[..]) == 10;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[0..<1], body[0..<3], ltypes[0..<1], scope[0..<1], st[..]) == -1;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[0..<9], body[0..<3], ltypes[0..<1], scope[0..<1], st[..]) == -1;
+  #assert st[0].err_what == "a module larger than its buffer";
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[0..<10], body[0..<2], ltypes[0..<1], scope[0..<1], st[..]) == -1;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[0..<10], body[0..<3], ltypes[0..<0], scope[0..<1], st[..]) == -1;
+  #assert SVT_encode(ns[..], procs[..], empty_structs[0..<0], "", "", "", out[0..<10], body[0..<3], ltypes[0..<1], scope[0..<0], st[..]) == -1;
+
+  // Cross-procedure scope isolation: p1 cannot resolve p0's parameter 'p'
+  ns[18] = AG_Node.{kind = AG_TAG_PROC, name = "p1", type = 6, b = 19};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 16};
+  procs2 := [2]int.[1, 18];
+  #assert SVT_encode(ns[..], procs2[..], empty_structs[0..<0], "", "", "", out[..], body[..], ltypes[..], scope[..], st[..]) == -1;
+  #assert st[0].err_what == "this name";
+}

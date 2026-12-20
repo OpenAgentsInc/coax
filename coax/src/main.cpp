@@ -1187,9 +1187,265 @@ static bool eff_bpf_admit(const File *file, const EmitOptions &opts) {
 #endif
 } // namespace coax
 #include "trap_elide.cpp"
-#include "compute.cpp"
-#include "spirv.cpp"
-#include "shader.cpp"
+namespace coax {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+static void ag_report_diag(const Source *src, coax_t_AG_Diag d) {
+  std::string code(d.code.data, (size_t)d.code.count);
+  error_at(src, {(int32_t)d.loc.line, (int32_t)d.loc.column, (int32_t)d.loc.offset}, code.c_str(),
+           std::string(d.message.data, (size_t)d.message.count), std::string(d.fix.data, (size_t)d.fix.count));
+}
+static coax_string ag_str(const std::string &s) { return {s.data(), (int64_t)s.size()}; }
+
+struct ShaderEncodeBufs {
+  std::vector<int64_t> procs, reach_p, res_names, all_lnames;
+  std::vector<coax_t_SHT_TypeSlot> tslots;
+  std::vector<uint32_t> twords, all_bodies, body_buf, ltypes, tree;
+  std::vector<coax_t_SHT_Entry> entries;
+  std::vector<coax_t_SHT_ProcNames> pnames;
+  std::vector<coax_t_SHT_Scope> scope;
+  coax_t_SHT_State st{};
+  coax_t_SHT_Work wk{};
+  int64_t tn = -1;
+
+  bool encode(const File *file, uint32_t mode, const std::string &v, const std::string &f, const std::string &c) {
+    for (const ProcDecl *p : file->procs) procs.push_back(p->ck_id);
+    tslots.resize(16384); twords.resize(131072); reach_p.resize(std::max<size_t>(procs.size() + 16, 1024));
+    entries.resize(1024); res_names.resize(4096); pnames.resize(reach_p.size());
+    all_lnames.resize(131072); all_bodies.resize(1u << 20); body_buf.resize(1u << 19);
+    ltypes.resize(65536); scope.resize(65536); tree.resize(1u << 20);
+    wk = {
+      {tslots.data(), (int64_t)tslots.size()}, {twords.data(), (int64_t)twords.size()},
+      {reach_p.data(), (int64_t)reach_p.size()}, {entries.data(), (int64_t)entries.size()},
+      {res_names.data(), (int64_t)res_names.size()}, {pnames.data(), (int64_t)pnames.size()},
+      {all_lnames.data(), (int64_t)all_lnames.size()}, {all_bodies.data(), (int64_t)all_bodies.size()},
+      {body_buf.data(), (int64_t)body_buf.size()}, {ltypes.data(), (int64_t)ltypes.size()},
+      {scope.data(), (int64_t)scope.size()},
+    };
+    tn = SHT_encode(file_ag_nodes(file), file_ag_types(file), {procs.data(), (int64_t)procs.size()},
+                    mode, ag_str(v), ag_str(f), ag_str(c), {tree.data(), (int64_t)tree.size()}, wk, {&st, 1});
+    if (tn < 0) {
+      uint8_t mbuf[512];
+      ag_report_diag(file->src, SHT_format_diag(st, {mbuf, sizeof mbuf}));
+      return false;
+    }
+    return true;
+  }
+};
+#endif
+
+bool compute_admit(const File *file, bool metal) {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)file; (void)metal;
+  fprintf(stderr, "coax: coax cuda and coax metal-compute require the final compiler, not build-only stage0\n");
+  return false;
+#else
+  g_warp = WarpInfo{};
+  auto nodes = file_ag_nodes(file);
+  auto types = file_ag_types(file);
+  std::vector<int64_t> procs;
+  procs.reserve((size_t)file->procs.count);
+  for (const ProcDecl *p : file->procs) procs.push_back(p->ck_id);
+  const size_t nc = std::max<size_t>((size_t)nodes.count, 64), tc = std::max<size_t>((size_t)types.count, 32);
+  const size_t pc = std::max<size_t>(procs.size() + 16, 64);
+  std::vector<coax_t_CMA_Fact> facts(std::max<size_t>(nc * 4, 1024));
+  std::vector<coax_t_CMA_DiagItem> diags(std::max<size_t>(nc * 4, 1024));
+  std::vector<int64_t> done_p(pc), active_p(pc), seen_p(pc), parts(4096);
+  std::unique_ptr<bool[]> seen_t(new bool[tc]());
+  std::vector<coax_t_CMA_ArrayUse> arrays(std::max<size_t>(nc / 2, 256));
+  std::vector<coax_t_CMA_Range> ranges(std::max<size_t>(nc / 2, 256)), saved_ranges(std::max<size_t>(nc / 2, 256));
+  std::vector<coax_t_CMA_GroupIdx> group_idx(nc);
+  std::vector<coax_string> str_pool(std::max<size_t>(nc * 4, 65536));
+  coax_t_CMA_Work wk{
+    {done_p.data(), (int64_t)done_p.size()}, {active_p.data(), (int64_t)active_p.size()},
+    {seen_p.data(), (int64_t)seen_p.size()}, {seen_t.get(), (int64_t)tc},
+    {arrays.data(), (int64_t)arrays.size()}, {ranges.data(), (int64_t)ranges.size()},
+    {saved_ranges.data(), (int64_t)saved_ranges.size()}, {group_idx.data(), (int64_t)group_idx.size()},
+    {parts.data(), (int64_t)parts.size()}, {str_pool.data(), (int64_t)str_pool.size()},
+  };
+  coax_t_CMA_State st{};
+  bool ok = CMA_admit(nodes, types, {procs.data(), (int64_t)procs.size()}, metal,
+                      {facts.data(), (int64_t)facts.size()}, {diags.data(), (int64_t)diags.size()}, wk, {&st, 1});
+  for (int64_t i = 0; i < st.fact_n; i++) {
+    const auto &f = facts[(size_t)i];
+    void *obj = file_ag_object(file, f.id);
+    switch (f.kind) {
+      case 1: g_warp.lane_loops.insert((const Stmt *)obj); break;
+      case 2: g_warp.lane_arrays.insert((const Stmt *)obj); break;
+      case 3: g_warp.lane_index[(const Expr *)obj] = f.aux; break;
+      case 4: g_warp.warp_kernels.insert((const ProcDecl *)obj); break;
+      case 5: g_warp.mma_calls.insert((const Expr *)obj); break;
+      case 6: g_warp.thread_loops[(const Stmt *)obj] = f.aux; break;
+      case 7: g_warp.thread_arrays[(const Stmt *)obj] = f.aux; break;
+      case 8: g_warp.thread_index[(const Expr *)obj] = f.aux; break;
+      case 9: g_warp.group_kernels[(const ProcDecl *)obj] = f.aux; break;
+      case 10: {
+        auto *d = (const Stmt *)file_ag_object(file, f.aux);
+        g_warp.shared_arrays[(const ProcDecl *)obj].push_back(d);
+        g_warp.shared_decls.insert(d);
+        break;
+      }
+      case 11: g_warp.accumulators.insert((const Stmt *)obj); break;
+      case 12: g_warp.apple_calls[(const Expr *)obj] = (int)f.aux; break;
+    }
+  }
+  uint8_t mbuf[512];
+  for (int64_t i = 0; i < st.diag_n; i++)
+    ag_report_diag(file->src, CMA_format_diag(diags[(size_t)i], metal, {mbuf, sizeof mbuf}));
+  return ok;
+#endif
+}
+
+bool emit_spirv(const File *file, const std::string &kernel, const std::string &fill, const std::string &stroke, std::string *out) {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)file; (void)kernel; (void)fill; (void)stroke; (void)out;
+  fprintf(stderr, "coax: coax spirv requires the final compiler, not build-only stage0\n");
+  return false;
+#else
+  std::vector<int64_t> procs, structs;
+  for (const ProcDecl *p : file->procs) procs.push_back(p->ck_id);
+  for (const StructDecl *d : file->structs) structs.push_back(d->ck_id);
+  std::vector<uint32_t> tree(1u << 20), body(1u << 20), ltypes(65536);
+  std::vector<coax_t_SVT_Scope> scope(65536);
+  coax_t_SVT_State st{};
+  int64_t tn = SVT_encode(file_ag_nodes(file), {procs.data(), (int64_t)procs.size()}, {structs.data(), (int64_t)structs.size()},
+                          ag_str(kernel), ag_str(fill), ag_str(stroke),
+                          {tree.data(), (int64_t)tree.size()}, {body.data(), (int64_t)body.size()},
+                          {ltypes.data(), (int64_t)ltypes.size()}, {scope.data(), (int64_t)scope.size()}, {&st, 1});
+  if (tn < 0) {
+    uint8_t mbuf[512], fbuf[256];
+    ag_report_diag(file->src, SVT_format_diag(st, {mbuf, sizeof mbuf}, {fbuf, sizeof fbuf}));
+    return false;
+  }
+  std::vector<uint32_t> words(1u << 20), work(1u << 20);
+  int64_t n = SV_lower({tree.data(), tn}, {words.data(), (int64_t)words.size()}, {work.data(), (int64_t)work.size()});
+  if (n <= 0) {
+    coax_string text = SV_reason_text((uint32_t)-n);
+    error_at(file->src, {1, 1, 0}, "E0704", std::string(text.data, (size_t)text.count) + " is outside the SPIR-V lowering",
+             "coax spirv lowers what coax metal accepts: f32 and bool, if/else and calls");
+    return false;
+  }
+  out->assign((const char *)words.data(), (size_t)n * 4);
+  return true;
+#endif
+}
+
+bool emit_shader(const File *file, const std::string &vertex, const std::string &fragment, bool tree_text, std::string *out, std::string *report) {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)file; (void)vertex; (void)fragment; (void)tree_text; (void)out; (void)report;
+  fprintf(stderr, "coax: coax spirv requires the final compiler, not build-only stage0\n");
+  return false;
+#else
+  ShaderEncodeBufs b;
+  if (!b.encode(file, 0, vertex, fragment, "")) return false;
+  if (tree_text) {
+    std::vector<uint8_t> tbuf((size_t)b.tn * 12 + 16);
+    int64_t m = SHT_format_tree({b.tree.data(), b.tn}, {nullptr, 0}, false, {tbuf.data(), (int64_t)tbuf.size()});
+    out->assign((const char *)tbuf.data(), (size_t)m);
+    return true;
+  }
+  std::vector<uint32_t> words((size_t)SH_out_words()), work((size_t)SH_work_words());
+  int64_t n = SH_lower({b.tree.data(), b.tn}, {words.data(), (int64_t)words.size()}, {work.data(), (int64_t)work.size()});
+  if (n < 0) {
+    coax_string why = SH_reason_text((uint32_t)-n);
+    error_at(file->src, {1, 1, 0}, "E0704", std::string(why.data, (size_t)why.count) + " is outside the SPIR-V lowering",
+             "coax spirv --vertex/--fragment lowers the shader subset of lib/compiler/shader.coax");
+    return false;
+  }
+  out->assign((const char *)words.data(), (size_t)n * 4);
+  std::vector<uint8_t> rbuf(1u << 18);
+  int64_t rn = SHT_reflect(file_ag_nodes(file), file_ag_types(file), b.st, b.wk, {work.data(), (int64_t)work.size()}, {rbuf.data(), (int64_t)rbuf.size()});
+  report->assign((const char *)rbuf.data(), (size_t)rn);
+  return true;
+#endif
+}
+
+bool emit_wgsl_module(const File *file, const std::string &vertices, const std::string &fragments, const std::string &bindings,
+                      const std::string &strip, bool tree_text, std::string *out, bool metal = false, std::string *report = nullptr,
+                      const std::string &computes = "") {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)file; (void)vertices; (void)fragments; (void)bindings; (void)strip; (void)tree_text; (void)out; (void)metal; (void)report; (void)computes;
+  fprintf(stderr, "coax: coax wgsl requires the final compiler, not build-only stage0\n");
+  return false;
+#else
+  ShaderEncodeBufs b;
+  if (!b.encode(file, 1, vertices, fragments, computes)) return false;
+  std::string btext;
+  if (!bindings.empty()) {
+    FILE *f = fopen(bindings.c_str(), "rb");
+    if (!f) {
+      error_at(file->src, {1, 1, 0}, "E0705", "cannot read the bindings " + bindings, "--bindings names a file of `NAME GROUP BINDING` lines");
+      return false;
+    }
+    char buf[4096];
+    size_t got;
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0) btext.append(buf, got);
+    fclose(f);
+  }
+  std::vector<uint8_t> nbuf(std::max<size_t>(btext.size() * 2 + 65536, 1u << 18));
+  int64_t nm = SHT_build_names(file_ag_nodes(file), b.st, b.wk, true, ag_str(strip), ag_str(btext), {nbuf.data(), (int64_t)nbuf.size()});
+  coax_string names_cs{(const char *)nbuf.data(), nm};
+  if (tree_text) {
+    std::vector<uint8_t> tbuf((size_t)b.tn * 12 + (size_t)nm + 16);
+    int64_t m = SHT_format_tree({b.tree.data(), b.tn}, names_cs, true, {tbuf.data(), (int64_t)tbuf.size()});
+    out->assign((const char *)tbuf.data(), (size_t)m);
+    return true;
+  }
+  std::vector<uint8_t> text((size_t)(metal ? MS_out_bytes() : WG_out_bytes()));
+  std::vector<uint32_t> work((size_t)(metal ? MS_work_words() : WG_work_words()));
+  int64_t n = metal ? MS_emit({b.tree.data(), b.tn}, names_cs, {text.data(), (int64_t)text.size()}, {work.data(), (int64_t)work.size()})
+                    : WG_module({b.tree.data(), b.tn}, names_cs, {text.data(), (int64_t)text.size()}, {work.data(), (int64_t)work.size()});
+  if (n < 0) {
+    coax_string why = metal ? MS_reason_text((uint32_t)-n) : WG_reason_text((uint32_t)-n);
+    error_at(file->src, {1, 1, 0}, metal ? "E0707" : "E0706",
+             std::string(why.data, (size_t)why.count) + (metal ? " is outside the Metal graphics writer" : " is outside the WGSL writer"),
+             metal ? "coax metal --vertex/--fragment writes lib/compiler/metal-shader.coax's graphics subset" : "coax wgsl writes modules as lib/compiler/wgsl.coax does");
+    return false;
+  }
+  out->assign((const char *)text.data(), (size_t)n);
+  if (metal && report) {
+    n = MS_reflection({b.tree.data(), b.tn}, names_cs, {text.data(), (int64_t)text.size()}, {work.data(), (int64_t)work.size()});
+    if (n < 0) {
+      coax_string why = MS_reason_text((uint32_t)-n);
+      error_at(file->src, {1, 1, 0}, "E0707", std::string(why.data, (size_t)why.count), "the Metal reflection must describe the complete admitted interface");
+      return false;
+    }
+    report->assign((const char *)text.data(), (size_t)n);
+  }
+  return true;
+#endif
+}
+
+bool emit_wgsl(const File *file, const std::string &functions, bool tree_text, std::string *out) {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)file; (void)functions; (void)tree_text; (void)out;
+  fprintf(stderr, "coax: coax wgsl requires the final compiler, not build-only stage0\n");
+  return false;
+#else
+  ShaderEncodeBufs b;
+  if (!b.encode(file, 2, functions, "", "")) return false;
+  std::vector<uint8_t> nbuf(1u << 18);
+  int64_t nm = SHT_build_names(file_ag_nodes(file), b.st, b.wk, false, {nullptr, 0}, {nullptr, 0}, {nbuf.data(), (int64_t)nbuf.size()});
+  coax_string names_cs{(const char *)nbuf.data(), nm};
+  if (tree_text) {
+    std::vector<uint8_t> tbuf((size_t)b.tn * 12 + (size_t)nm + 16);
+    int64_t m = SHT_format_tree({b.tree.data(), b.tn}, names_cs, true, {tbuf.data(), (int64_t)tbuf.size()});
+    out->assign((const char *)tbuf.data(), (size_t)m);
+    return true;
+  }
+  std::vector<uint8_t> text((size_t)WG_out_bytes());
+  std::vector<uint32_t> work((size_t)WG_work_words());
+  int64_t n = WG_emit({b.tree.data(), b.tn}, names_cs, {text.data(), (int64_t)text.size()}, {work.data(), (int64_t)work.size()});
+  if (n < 0) {
+    coax_string why = WG_reason_text((uint32_t)-n);
+    error_at(file->src, {1, 1, 0}, "E0706", std::string(why.data, (size_t)why.count) + " is outside the WGSL writer",
+             "coax wgsl writes the scalar functions of lib/compiler/wgsl.coax");
+    return false;
+  }
+  out->assign((const char *)text.data(), (size_t)n);
+  return true;
+#endif
+}
+}  // namespace coax
 #include "lex.cpp"
 #include "parse.cpp"
 #include "jobs.cpp"

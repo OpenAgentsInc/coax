@@ -1294,6 +1294,7 @@ struct Evaluator {
         e->ct = saved;
         break;
     }
+    file_ag_sync_expr(file, e);
   }
 
   void field_defaults(StructDecl *d) {
@@ -3762,6 +3763,7 @@ struct Evaluator {
         e->ct = file->frozen_values.back().get();
         break;
     }
+    file_ag_sync_expr(file, e);
   }
 
   bool try_load_cached_const(ConstDecl *c, const std::string &key) {

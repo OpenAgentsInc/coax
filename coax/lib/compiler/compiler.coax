@@ -25,6 +25,11 @@
 #load "ctir/tv_ptx.coax";
 #load "ctir/tv_spirv.coax";
 #load "ast-graph.coax";
+#load "emit/spirv-tree.coax";
+#load "emit/shader-tree.coax";
+#load "emit/compute-common.coax";
+#load "emit/compute-scan.coax";
+#load "emit/compute-admit.coax";
 #load "contracts.coax";
 #load "ref-of.coax";
 #load "passes/ref-of-pass.coax";

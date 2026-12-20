@@ -181,6 +181,24 @@ int64_t file_ag_type_count(const File *file) {
   (void)file; return 0;
 #endif
 }
+void file_ag_sync_expr(File *file, const Expr *e) {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  if (!file || !file->check_input || !e || e->ck_id <= 0 || (size_t)e->ck_id >= file->check_input->ag_nodes.size()) return;
+  auto &an = file->check_input->ag_nodes[(size_t)e->ck_id];
+  an.kind = e->kind == ExprKind::hole ? 87u : (uint32_t)e->kind + 16u;
+  an.type = e->type ? e->type->ck_id : 0;
+  an.a = e->lhs ? e->lhs->ck_id : 0;
+  an.b = e->rhs ? e->rhs->ck_id : 0;
+  an.c = e->third ? e->third->ck_id : 0;
+  if (!e->args.count && !e->fields.count) an.head = an.tail = 0;
+  an.value = e->int_value;
+  memcpy(&an.floating, &e->float_value, 8);
+  if (e->kind == ExprKind::string_lit) an.name = {e->text.data, e->text.count};
+  if (e->negative) an.flags |= 4ull; else an.flags &= ~4ull;
+#else
+  (void)file; (void)e;
+#endif
+}
 #ifndef COAX_BOOTSTRAP_IMPORTER
 static std::vector<const File *> g_ag_files;
 static inline void ag_push_file(const File *file) {
