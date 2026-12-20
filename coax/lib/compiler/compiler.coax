@@ -24,6 +24,7 @@
 #load "prover/vcg.coax";
 #load "ctir/tv_ptx.coax";
 #load "ctir/tv_spirv.coax";
+#load "ctir/driver.coax";
 #load "ast-graph.coax";
 #load "emit/spirv-tree.coax";
 #load "emit/shader-tree.coax";

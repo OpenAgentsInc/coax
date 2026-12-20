@@ -201,6 +201,17 @@ class SoundnessGateTests(unittest.TestCase):
             "coax/lib/compiler/emit/compute-common.coax",
             "coax/lib/compiler/emit/compute-scan.coax",
             "coax/lib/compiler/emit/compute-admit.coax",
+            "coax/lib/compiler/ctir/parse_common.coax",
+            "coax/lib/compiler/ctir/parse_llvm.coax",
+            "coax/lib/compiler/ctir/parse_arm64.coax",
+            "coax/lib/compiler/ctir/parse_x86_64.coax",
+            "coax/lib/compiler/ctir/parse_ptx.coax",
+            "coax/lib/compiler/ctir/ast_lower.coax",
+            "coax/lib/compiler/ctir/emit_c_harness.coax",
+            "coax/lib/compiler/ctir/emit_spirv.coax",
+            "coax/lib/compiler/ctir/emit_ptx.coax",
+            "coax/lib/compiler/ctir/lockstep.coax",
+            "coax/lib/compiler/ctir/driver.coax",
         ]
         for rel in kernels:
             with self.subTest(kernel=rel):

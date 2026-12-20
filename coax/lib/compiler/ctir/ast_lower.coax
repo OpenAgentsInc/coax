@@ -1,0 +1,2152 @@
+// AST/Type graph (`AG_Node[]` / `AG_Type[]`) -> `CTIR_Module` lowering, BFS call-closure,
+// bounded loop unrolling / inlining, `CTIR_ExactInt` constant folding, and sabotage hook (#34, R25).
+// Every top-level declaration carries the CTAL_ prefix.
+#load "parse_common.coax";
+#load "lower.coax";
+#authority;
+
+CTAL_TOK_EQUAL    :: cast(u32) 23;
+CTAL_TOK_PLUS_EQ  :: cast(u32) 24;
+CTAL_TOK_SHR_EQ   :: cast(u32) 33;
+CTAL_TOK_PLUS     :: cast(u32) 34;
+CTAL_TOK_MINUS    :: cast(u32) 35;
+CTAL_TOK_STAR     :: cast(u32) 36;
+CTAL_TOK_SLASH    :: cast(u32) 37;
+CTAL_TOK_PERCENT  :: cast(u32) 38;
+CTAL_TOK_AMP      :: cast(u32) 39;
+CTAL_TOK_PIPE     :: cast(u32) 40;
+CTAL_TOK_CARET    :: cast(u32) 41;
+CTAL_TOK_SHL      :: cast(u32) 42;
+CTAL_TOK_SHR      :: cast(u32) 43;
+CTAL_TOK_EQEQ     :: cast(u32) 44;
+CTAL_TOK_NOTEQ    :: cast(u32) 45;
+CTAL_TOK_LT       :: cast(u32) 46;
+CTAL_TOK_LE       :: cast(u32) 47;
+CTAL_TOK_GT       :: cast(u32) 48;
+CTAL_TOK_GE       :: cast(u32) 49;
+CTAL_TOK_ANDAND   :: cast(u32) 50;
+CTAL_TOK_OROR     :: cast(u32) 51;
+CTAL_TOK_BANG     :: cast(u32) 52;
+
+CTAL_BI_ADD_WRAP :: cast(u32) 7;
+CTAL_BI_SUB_WRAP :: cast(u32) 8;
+CTAL_BI_MUL_WRAP :: cast(u32) 9;
+CTAL_BI_ROTL     :: cast(u32) 10;
+CTAL_BI_ROTR     :: cast(u32) 11;
+CTAL_MAX_STEPS   :: 8192;
+
+CTAL_Local :: struct {
+  name: string;
+  reg: int;
+}
+
+CTAL_LoopBr :: struct {
+  is_cont: bool;
+  pc: int;
+}
+
+CTAL_Scratch :: struct {
+  locals: [] CTAL_Local;
+  defers: [] int;
+  inline_exits: [] int;
+  loop_defer_floors: [] int;
+  loop_brs: [] CTAL_LoopBr;
+  proc_queue: [] int;
+}
+
+CTAL_GlobalState :: struct {
+  wrapping: bool;
+  unroll_loops: bool;
+  steps: int;
+  max_steps: int = 8192;
+  proc_cnt: int;
+}
+
+CTAL_ProcState :: struct {
+  local_top: int;
+  defer_top: int;
+  exit_top: int;
+  inline_depth: int;
+  loop_depth: int;
+  loop_br_top: int;
+  tx_depth: int;
+  cur_ret_tag: CTIR_TypeTag;
+  inline_mode: bool;
+  inline_ret_reg: int = -1;
+}
+
+CTAL_node_ok :: (nodes: [] const AG_Node, nid: int) -> bool #export_c #pure {
+  return nid >= 1 && nid < nodes.count;
+}
+
+CTAL_proc_lowerable :: (nodes: [] const AG_Node, pid: int) -> bool #export_c #effects(reads, traps) {
+  if !CTAL_node_ok(nodes, pid) { return false; }
+  pn := nodes[pid];
+  return pn.kind == AG_TAG_PROC && pn.b != 0 && !AG_has_flag(pn.flags, AG_F_FLAG2) && !AG_has_flag(pn.flags, AG_F_GENERIC);
+}
+
+CTAL_enter_node :: (b: CTIR_Builder, nodes: [] const AG_Node, gs: [] CTAL_GlobalState, nid: int) -> bool #effects(all) {
+  if !CTIR_build_active(b) { return false; }
+  if !CTAL_node_ok(nodes, nid) || gs[0].steps >= gs[0].max_steps {
+    CTIR_build_fail(b);
+    return false;
+  }
+  gs[0].steps += 1;
+  return true;
+}
+
+CTAL_fail :: (b: CTIR_Builder) -> int #effects(all) {
+  CTIR_build_fail(b);
+  return -1;
+}
+
+CTAL_lookup :: (sc: CTAL_Scratch, ps: [] const CTAL_ProcState, nm: string) -> int #effects(reads, traps) {
+  i := ps[0].local_top;
+  while i > 0 {
+    i -= 1;
+    if sc.locals[i].name == nm { return sc.locals[i].reg; }
+  }
+  return -1;
+}
+
+CTAL_push_local :: (b: CTIR_Builder, sc: CTAL_Scratch, ps: [] CTAL_ProcState, nm: string, r: int) #effects(all) {
+  if ps[0].local_top >= sc.locals.count {
+    CTIR_build_fail(b);
+    return;
+  }
+  sc.locals[ps[0].local_top] = CTAL_Local.{ name = nm, reg = r };
+  ps[0].local_top += 1;
+}
+
+CTAL_intern_proc :: (nodes: [] const AG_Node, sc: CTAL_Scratch, gs: [] CTAL_GlobalState, ag_id: int) -> int #effects(reads, writes, traps) {
+  if !CTAL_proc_lowerable(nodes, ag_id) { return -1; }
+  cnt := gs[0].proc_cnt;
+  for i: 0..<cnt {
+    if sc.proc_queue[i] == ag_id { return i; }
+  }
+  if cnt >= sc.proc_queue.count { return -1; }
+  sc.proc_queue[cnt] = ag_id;
+  gs[0].proc_cnt = cnt + 1;
+  return cnt;
+}
+
+CTAL_emit0 :: (b: CTIR_Builder, op: CTIR_Op) -> int #effects(all) {
+  return CTIR_emit(b, CTIR_Inst.{ op = op, type = CTIR_TypeTag.VOID });
+}
+
+CTAL_emit_void1 :: (b: CTIR_Builder, op: CTIR_Op, a: int) -> int #effects(all) {
+  return CTIR_emit(b, CTIR_Inst.{ op = op, type = CTIR_TypeTag.VOID, a = a });
+}
+
+CTAL_emit_br_to :: (b: CTIR_Builder, target_pc: int) -> int #effects(all) {
+  return CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.BR, type = CTIR_TypeTag.VOID, b = target_pc });
+}
+
+CTAL_emit1 :: (b: CTIR_Builder, op: CTIR_Op, ty: CTIR_TypeTag, dst: int, a: int) -> int #effects(all) {
+  return CTIR_emit(b, CTIR_Inst.{ op = op, type = ty, dst = dst, a = a });
+}
+
+CTAL_emit_op :: (b: CTIR_Builder, op: CTIR_Op, ty: CTIR_TypeTag, dst: int, a: int, b_reg: int) -> int #effects(all) {
+  return CTIR_emit(b, CTIR_Inst.{ op = op, type = ty, dst = dst, a = a, b = b_reg });
+}
+
+CTAL_emit_imm :: (b: CTIR_Builder, op: CTIR_Op, ty: CTIR_TypeTag, dst: int, imm: u64) -> int #effects(all) {
+  return CTIR_emit(b, CTIR_Inst.{ op = op, type = ty, dst = dst, imm = imm });
+}
+
+CTAL_lower_binary_op :: (
+  b: CTIR_Builder,
+  types: [] const AG_Type,
+  wrapping: bool,
+  op: u32,
+  res_tid: int,
+  op_tid: int,
+  ra: int,
+  rb: int
+) -> int #effects(all) {
+  rtag := CTP_type_to_ctir(types, res_tid);
+  otag := CTP_type_to_ctir(types, op_tid);
+  if rtag == CTIR_TypeTag.INVALID || otag == CTIR_TypeTag.INVALID { return CTAL_fail(b); }
+  dst := CTIR_alloc_reg(b, rtag);
+  flt := CTIR_type_is_float(otag);
+  if op == CTAL_TOK_PLUS {
+    _ = CTAL_emit_op(b, ifx flt then CTIR_Op.FADD else (ifx wrapping then CTIR_Op.ADD_WRAP else CTIR_Op.ADD_CHK), rtag, dst, ra, rb);
+    return dst;
+  }
+  if op == CTAL_TOK_MINUS {
+    _ = CTAL_emit_op(b, ifx flt then CTIR_Op.FSUB else (ifx wrapping then CTIR_Op.SUB_WRAP else CTIR_Op.SUB_CHK), rtag, dst, ra, rb);
+    return dst;
+  }
+  if op == CTAL_TOK_STAR {
+    _ = CTAL_emit_op(b, ifx flt then CTIR_Op.FMUL else (ifx wrapping then CTIR_Op.MUL_WRAP else CTIR_Op.MUL_CHK), rtag, dst, ra, rb);
+    return dst;
+  }
+  if op == CTAL_TOK_SLASH {
+    _ = CTAL_emit_op(b, ifx flt then CTIR_Op.FDIV else CTIR_Op.DIV, rtag, dst, ra, rb);
+    return dst;
+  }
+  if op == CTAL_TOK_PERCENT {
+    if flt { return CTAL_fail(b); }
+    _ = CTAL_emit_op(b, CTIR_Op.REM, rtag, dst, ra, rb);
+    return dst;
+  }
+  if op == CTAL_TOK_AMP   { _ = CTAL_emit_op(b, CTIR_Op.BIT_AND, rtag, dst, ra, rb); return dst; }
+  if op == CTAL_TOK_PIPE  { _ = CTAL_emit_op(b, CTIR_Op.BIT_OR,  rtag, dst, ra, rb); return dst; }
+  if op == CTAL_TOK_CARET { _ = CTAL_emit_op(b, CTIR_Op.BIT_XOR, rtag, dst, ra, rb); return dst; }
+  if op == CTAL_TOK_SHL   { _ = CTAL_emit_op(b, CTIR_Op.SHL,     rtag, dst, ra, rb); return dst; }
+  if op == CTAL_TOK_SHR   { _ = CTAL_emit_op(b, CTIR_Op.SHR,     rtag, dst, ra, rb); return dst; }
+  if op >= CTAL_TOK_EQEQ && op <= CTAL_TOK_GE {
+    if flt {
+      _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.FCMP, type = rtag, dst = dst, a = ra, b = rb, imm = cast(u64) (op - CTAL_TOK_EQEQ) });
+      return dst;
+    }
+    if op == CTAL_TOK_EQEQ  { _ = CTAL_emit_op(b, CTIR_Op.CMP_EQ, rtag, dst, ra, rb); return dst; }
+    if op == CTAL_TOK_NOTEQ { _ = CTAL_emit_op(b, CTIR_Op.CMP_NE, rtag, dst, ra, rb); return dst; }
+    if op == CTAL_TOK_LT    { _ = CTAL_emit_op(b, CTIR_Op.CMP_LT, rtag, dst, ra, rb); return dst; }
+    if op == CTAL_TOK_LE    { _ = CTAL_emit_op(b, CTIR_Op.CMP_LE, rtag, dst, ra, rb); return dst; }
+    if op == CTAL_TOK_GT    { _ = CTAL_emit_op(b, CTIR_Op.CMP_LT, rtag, dst, rb, ra); return dst; }
+    _ = CTAL_emit_op(b, CTIR_Op.CMP_LE, rtag, dst, rb, ra);
+    return dst;
+  }
+  return CTAL_fail(b);
+}
+
+CTAL_collect_list :: (b: CTIR_Builder, nodes: [] const AG_Node, head: int, out: [] int) -> int #effects(all) {
+  cnt := 0;
+  cur := head;
+  while cur != 0 {
+    if !CTAL_node_ok(nodes, cur) || cnt >= out.count { return CTAL_fail(b); }
+    out[cnt] = cur;
+    cnt += 1;
+    cur = nodes[cur].next;
+  }
+  return cnt;
+}
+
+CTAL_lower_expr :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sc: CTAL_Scratch,
+  gs: [] CTAL_GlobalState,
+  ps: [] CTAL_ProcState,
+  eid: int
+) -> int #effects(all) {
+  if !CTAL_enter_node(b, nodes, gs, eid) { return -1; }
+  n := nodes[eid];
+  tag := CTP_type_to_ctir(types, n.type);
+  if tag == CTIR_TypeTag.INVALID { return CTAL_fail(b); }
+
+  if n.kind == AG_TAG_EXPR_INT || n.kind == AG_TAG_EXPR_ENUM {
+    r := CTIR_alloc_reg(b, tag);
+    _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, tag, r, n.value & CTIR_width_mask(CTIR_type_bits(tag)));
+    return r;
+  }
+  if n.kind == AG_TAG_EXPR_BOOL {
+    r := CTIR_alloc_reg(b, CTIR_TypeTag.BOOL);
+    _ = CTAL_emit_imm(b, CTIR_Op.CONST_BOOL, CTIR_TypeTag.BOOL, r, ifx n.value != 0 then cast(u64) 1 else cast(u64) 0);
+    return r;
+  }
+  if n.kind == AG_TAG_EXPR_FLOAT {
+    r := CTIR_alloc_reg(b, tag);
+    raw := ifx tag == CTIR_TypeTag.F32 then cast(u64) f32_bits(cast(f32) f64_from_bits(n.floating)) else n.floating;
+    _ = CTAL_emit_imm(b, CTIR_Op.CONST_F64, tag, r, raw);
+    return r;
+  }
+  if n.kind == AG_TAG_EXPR_STRING {
+    wmid := CTIR_alloc_mem(b, CTIR_TypeTag.U8, n.name.count, false);
+    sreg := CTIR_alloc_reg(b, CTIR_TypeTag.SLICE);
+    _ = CTAL_emit1(b, CTIR_Op.SLICE_MAKE, CTIR_TypeTag.SLICE, sreg, wmid);
+    for i: 0..<n.name.count {
+      ir := CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+      vr := CTIR_alloc_reg(b, CTIR_TypeTag.U8);
+      _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, CTIR_TypeTag.S64, ir, cast(u64) i);
+      _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, CTIR_TypeTag.U8, vr, cast(u64) n.name[i]);
+      _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, type = CTIR_TypeTag.VOID, a = sreg, b = ir, c = vr });
+    }
+    return sreg;
+  }
+  if n.kind == AG_TAG_EXPR_IDENT {
+    if CTAL_node_ok(nodes, n.constant) {
+      return CTAL_lower_expr(b, nodes, types, sc, gs, ps, nodes[n.constant].a);
+    }
+    r := CTAL_lookup(sc, ps, n.name);
+    if r == -1 { return CTAL_fail(b); }
+    return r;
+  }
+  if n.kind == AG_TAG_EXPR_UNARY {
+    if n.op == CTAL_TOK_PLUS {
+      return CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.a);
+    }
+    ra := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.a);
+    dst := CTIR_alloc_reg(b, tag);
+    if n.op == CTAL_TOK_BANG && !AG_has_flag(n.flags, AG_F_FLAG) {
+      _ = CTAL_emit1(b, CTIR_Op.BOOL_NOT, CTIR_TypeTag.BOOL, dst, ra);
+      return dst;
+    }
+    if n.op == CTAL_TOK_MINUS {
+      uop := ifx CTIR_type_is_float(tag) then CTIR_Op.FNEG else (ifx gs[0].wrapping then CTIR_Op.NEG_WRAP else CTIR_Op.NEG_CHK);
+      _ = CTAL_emit1(b, uop, tag, dst, ra);
+      return dst;
+    }
+    return CTAL_fail(b);
+  }
+  if n.kind == AG_TAG_EXPR_BINARY {
+    if n.op == CTAL_TOK_ANDAND || n.op == CTAL_TOK_OROR {
+      ra := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.a);
+      dst := CTIR_alloc_reg(b, CTIR_TypeTag.BOOL);
+      br_c := CTAL_emit_void1(b, CTIR_Op.BR_COND, ra);
+      if n.op == CTAL_TOK_ANDAND {
+        rhs_pc := CTIR_cur_pc(b);
+        rb := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.b);
+        _ = CTAL_emit1(b, CTIR_Op.MOV, CTIR_TypeTag.BOOL, dst, rb);
+        br_end := CTAL_emit0(b, CTIR_Op.BR);
+        f_pc := CTIR_cur_pc(b);
+        _ = CTAL_emit_imm(b, CTIR_Op.CONST_BOOL, CTIR_TypeTag.BOOL, dst, 0);
+        _ = CTIR_patch_br_cond(b, br_c, rhs_pc, f_pc);
+        _ = CTIR_patch_br(b, br_end, CTIR_cur_pc(b));
+      } else {
+        t_pc := CTIR_cur_pc(b);
+        _ = CTAL_emit_imm(b, CTIR_Op.CONST_BOOL, CTIR_TypeTag.BOOL, dst, 1);
+        br_end := CTAL_emit0(b, CTIR_Op.BR);
+        rhs_pc := CTIR_cur_pc(b);
+        rb := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.b);
+        _ = CTAL_emit1(b, CTIR_Op.MOV, CTIR_TypeTag.BOOL, dst, rb);
+        _ = CTIR_patch_br_cond(b, br_c, t_pc, rhs_pc);
+        _ = CTIR_patch_br(b, br_end, CTIR_cur_pc(b));
+      }
+      return dst;
+    }
+    ra := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.a);
+    rb := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.b);
+    if rb < 0 { return -1; }
+    return CTAL_lower_binary_op(b, types, gs[0].wrapping, n.op, n.type, nodes[n.a].type, ra, rb);
+  }
+  if n.kind == AG_TAG_EXPR_IFX {
+    rc := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.a);
+    dst := CTIR_alloc_reg(b, tag);
+    br_c := CTAL_emit_void1(b, CTIR_Op.BR_COND, rc);
+    t_pc := CTIR_cur_pc(b);
+    rt := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.b);
+    _ = CTAL_emit1(b, CTIR_Op.MOV, tag, dst, rt);
+    br_e := CTAL_emit0(b, CTIR_Op.BR);
+    f_pc := CTIR_cur_pc(b);
+    rf := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.c);
+    _ = CTAL_emit1(b, CTIR_Op.MOV, tag, dst, rf);
+    _ = CTIR_patch_br_cond(b, br_c, t_pc, f_pc);
+    _ = CTIR_patch_br(b, br_e, CTIR_cur_pc(b));
+    return dst;
+  }
+  if n.kind == AG_TAG_EXPR_CAST {
+    ra := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.a);
+    if ra < 0 { return -1; }
+    stag := CTP_type_to_ctir(types, nodes[n.a].type);
+    if stag == tag { return ra; }
+    if !CTIR_type_is_number(stag) || !CTIR_type_is_number(tag) { return CTAL_fail(b); }
+    dst := CTIR_alloc_reg(b, tag);
+    cop := ifx AG_has_flag(n.flags, AG_F_FLAG) then CTIR_Op.CAST_TRUNC else CTIR_Op.CAST_CHK;
+    _ = CTAL_emit1(b, cop, tag, dst, ra);
+    return dst;
+  }
+  if n.kind == AG_TAG_EXPR_FIELD {
+    if n.name != "count" || !CTAL_node_ok(nodes, n.a) { return CTAL_fail(b); }
+    if CTP_type_to_ctir(types, nodes[n.a].type) != CTIR_TypeTag.SLICE { return CTAL_fail(b); }
+    ltid := AG_physical_type(types, nodes[n.a].type);
+    if types[ltid].kind == AG_KIND_ARRAY {
+      dst := CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+      _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, CTIR_TypeTag.S64, dst, cast(u64) types[ltid].length);
+      return dst;
+    }
+    rs := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.a);
+    dst := CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+    _ = CTAL_emit1(b, CTIR_Op.SLICE_LEN, CTIR_TypeTag.S64, dst, rs);
+    return dst;
+  }
+  if n.kind == AG_TAG_EXPR_INDEX {
+    rs := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.a);
+    ri := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.b);
+    dst := CTIR_alloc_reg(b, tag);
+    _ = CTAL_emit_op(b, CTIR_Op.SLICE_LOAD, tag, dst, rs, ri);
+    return dst;
+  }
+  if n.kind == AG_TAG_EXPR_SLICE {
+    rs := CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.a);
+    if n.b == 0 && n.c == 0 { return rs; }
+    rlo := ifx n.b != 0 then CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.b) else CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+    if n.b == 0 { _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, CTIR_TypeTag.S64, rlo, 0); }
+    rhi := ifx n.c != 0 then CTAL_lower_expr(b, nodes, types, sc, gs, ps, n.c) else CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+    if n.c == 0 { _ = CTAL_emit1(b, CTIR_Op.SLICE_LEN, CTIR_TypeTag.S64, rhi, rs); }
+    dst := CTIR_alloc_reg(b, CTIR_TypeTag.SLICE);
+    _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.SLICE_SUB, type = CTIR_TypeTag.SLICE, dst = dst, a = rs, b = rlo, c = rhi });
+    return dst;
+  }
+  if n.kind == AG_TAG_EXPR_CALL {
+    return CTAL_lower_call(b, nodes, types, sc, gs, ps, n, tag);
+  }
+  return CTAL_fail(b);
+}
+
+CTAL_lower_call :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sc: CTAL_Scratch,
+  gs: [] CTAL_GlobalState,
+  ps: [] CTAL_ProcState,
+  n: AG_Node,
+  tag: CTIR_TypeTag
+) -> int #effects(all) {
+  arg_nids: [32] int;
+  acnt := CTAL_collect_list(b, nodes, n.head, arg_nids[..]);
+  if acnt < 0 { return -1; }
+
+  if n.byte_intrinsic >= CTAL_BI_ADD_WRAP && n.byte_intrinsic <= CTAL_BI_MUL_WRAP && acnt == 2 {
+    ra := CTAL_lower_expr(b, nodes, types, sc, gs, ps, arg_nids[0]);
+    rb := CTAL_lower_expr(b, nodes, types, sc, gs, ps, arg_nids[1]);
+    dst := CTIR_alloc_reg(b, tag);
+    wop := ifx n.byte_intrinsic == CTAL_BI_ADD_WRAP then CTIR_Op.ADD_WRAP else (ifx n.byte_intrinsic == CTAL_BI_SUB_WRAP then CTIR_Op.SUB_WRAP else CTIR_Op.MUL_WRAP);
+    _ = CTAL_emit_op(b, wop, tag, dst, ra, rb);
+    return dst;
+  }
+
+  if (n.byte_intrinsic == CTAL_BI_ROTL || n.byte_intrinsic == CTAL_BI_ROTR) && acnt == 2 {
+    rx := CTAL_lower_expr(b, nodes, types, sc, gs, ps, arg_nids[0]);
+    rn := CTAL_lower_expr(b, nodes, types, sc, gs, ps, arg_nids[1]);
+    w := CTIR_type_bits(tag);
+    mw := CTIR_alloc_reg(b, tag);
+    m1 := CTIR_alloc_reg(b, tag);
+    sh := CTIR_alloc_reg(b, tag);
+    csh := CTIR_alloc_reg(b, tag);
+    rn_w := rn;
+    ntag := CTP_type_to_ctir(types, nodes[arg_nids[1]].type);
+    if ntag != tag {
+      rn_w = CTIR_alloc_reg(b, tag);
+      _ = CTAL_emit1(b, CTIR_Op.CAST_TRUNC, tag, rn_w, rn);
+    }
+    _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, tag, m1, cast(u64) (w - 1));
+    _ = CTAL_emit_op(b, CTIR_Op.BIT_AND, tag, sh, rn_w, m1);
+    _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, tag, mw, cast(u64) w);
+    diff := CTIR_alloc_reg(b, tag);
+    _ = CTAL_emit_op(b, CTIR_Op.SUB_WRAP, tag, diff, mw, sh);
+    _ = CTAL_emit_op(b, CTIR_Op.BIT_AND, tag, csh, diff, m1);
+    p1 := CTIR_alloc_reg(b, tag);
+    p2 := CTIR_alloc_reg(b, tag);
+    dst := CTIR_alloc_reg(b, tag);
+    if n.byte_intrinsic == CTAL_BI_ROTL {
+      _ = CTAL_emit_op(b, CTIR_Op.SHL, tag, p1, rx, sh);
+      _ = CTAL_emit_op(b, CTIR_Op.SHR, tag, p2, rx, csh);
+    } else {
+      _ = CTAL_emit_op(b, CTIR_Op.SHR, tag, p1, rx, sh);
+      _ = CTAL_emit_op(b, CTIR_Op.SHL, tag, p2, rx, csh);
+    }
+    _ = CTAL_emit_op(b, CTIR_Op.BIT_OR, tag, dst, p1, p2);
+    return dst;
+  }
+
+  if n.byte_intrinsic == 0 && !AG_has_flag(n.flags, AG_F_BUILTIN_PRINT) && CTAL_proc_lowerable(nodes, n.proc) {
+    pn := nodes[n.proc];
+    arg_regs: [32] int;
+    for ai: 0..<acnt {
+      arg_regs[ai] = CTAL_lower_expr(b, nodes, types, sc, gs, ps, arg_nids[ai]);
+    }
+    if gs[0].unroll_loops {
+      if ps[0].inline_depth >= 6 { return CTAL_fail(b); }
+      param_nids: [32] int;
+      pcnt := CTAL_collect_list(b, nodes, pn.head, param_nids[..]);
+      if pcnt != acnt { return CTAL_fail(b); }
+      rtag := CTP_type_to_ctir(types, pn.type);
+      if rtag == CTIR_TypeTag.INVALID { return CTAL_fail(b); }
+      csc := CTAL_Scratch.{
+        locals = sc.locals[ps[0].local_top..<sc.locals.count],
+        defers = sc.defers[ps[0].defer_top..<sc.defers.count],
+        inline_exits = sc.inline_exits[ps[0].exit_top..<sc.inline_exits.count],
+        loop_defer_floors = sc.loop_defer_floors,
+        loop_brs = sc.loop_brs,
+        proc_queue = sc.proc_queue
+      };
+      res_reg := ifx rtag == CTIR_TypeTag.VOID then -1 else CTIR_alloc_reg(b, rtag);
+      cps := [1] CTAL_ProcState.[CTAL_ProcState.{
+        inline_depth = ps[0].inline_depth + 1,
+        cur_ret_tag = rtag,
+        inline_mode = true,
+        inline_ret_reg = res_reg
+      }];
+      for pi: 0..<pcnt {
+        prm := nodes[param_nids[pi]];
+        ptag := CTP_type_to_ctir(types, prm.type);
+        pr := CTIR_alloc_reg(b, ptag);
+        _ = CTAL_emit1(b, CTIR_Op.MOV, ptag, pr, arg_regs[pi]);
+        CTAL_push_local(b, csc, cps[..], prm.name, pr);
+      }
+      CTAL_lower_stmt(b, nodes, types, csc, gs, cps[..], pn.b);
+      end_pc := CTIR_cur_pc(b);
+      for ei: 0..<cps[0].exit_top {
+        _ = CTIR_patch_br(b, csc.inline_exits[ei], end_pc);
+      }
+      return res_reg;
+    }
+    cid := CTAL_intern_proc(nodes, sc, gs, n.proc);
+    if cid == -1 { return CTAL_fail(b); }
+    dst := ifx tag == CTIR_TypeTag.VOID then -1 else CTIR_alloc_reg(b, tag);
+    _ = CTIR_emit_call(b, cid, tag, dst, arg_regs[0..<acnt]);
+    return dst;
+  }
+  return CTAL_fail(b);
+}
+
+CTAL_emit_defers_from :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sc: CTAL_Scratch,
+  gs: [] CTAL_GlobalState,
+  ps: [] CTAL_ProcState,
+  d_floor: int
+) #effects(all) {
+  i := ps[0].defer_top;
+  while i > d_floor {
+    i -= 1;
+    CTAL_lower_stmt(b, nodes, types, sc, gs, ps, sc.defers[i]);
+  }
+}
+
+CTAL_push_loop_br :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sc: CTAL_Scratch,
+  gs: [] CTAL_GlobalState,
+  ps: [] CTAL_ProcState,
+  is_cont: bool
+) #effects(all) {
+  if ps[0].loop_depth < 1 || ps[0].loop_br_top >= sc.loop_brs.count {
+    CTIR_build_fail(b);
+    return;
+  }
+  CTAL_emit_defers_from(b, nodes, types, sc, gs, ps, sc.loop_defer_floors[ps[0].loop_depth - 1]);
+  pc := CTAL_emit0(b, CTIR_Op.BR);
+  sc.loop_brs[ps[0].loop_br_top] = CTAL_LoopBr.{ is_cont = is_cont, pc = pc };
+  ps[0].loop_br_top += 1;
+}
+
+CTAL_run_loop_body :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sc: CTAL_Scratch,
+  gs: [] CTAL_GlobalState,
+  ps: [] CTAL_ProcState,
+  body_sid: int
+) #effects(all) {
+  if ps[0].loop_depth >= sc.loop_defer_floors.count {
+    CTIR_build_fail(b);
+    return;
+  }
+  sc.loop_defer_floors[ps[0].loop_depth] = ps[0].defer_top;
+  ps[0].loop_depth += 1;
+  CTAL_lower_stmt(b, nodes, types, sc, gs, ps, body_sid);
+  ps[0].loop_depth -= 1;
+}
+
+CTAL_patch_loop_exits :: (b: CTIR_Builder, sc: CTAL_Scratch, ps: [] CTAL_ProcState, br_floor: int, cont_pc: int, exit_pc: int) #effects(all) {
+  for k: br_floor..<ps[0].loop_br_top {
+    _ = CTIR_patch_br(b, sc.loop_brs[k].pc, ifx sc.loop_brs[k].is_cont then cont_pc else exit_pc);
+  }
+  ps[0].loop_br_top = br_floor;
+}
+
+CTAL_lower_loop_stmt :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sc: CTAL_Scratch,
+  gs: [] CTAL_GlobalState,
+  ps: [] CTAL_ProcState,
+  s: AG_Node
+) #effects(all) {
+  if s.kind == AG_TAG_STMT_WHILE {
+    if gs[0].unroll_loops { CTIR_build_fail(b); return; }
+    hdr_pc := CTIR_cur_pc(b);
+    rc := CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a);
+    br_c := CTAL_emit_void1(b, CTIR_Op.BR_COND, rc);
+    body_pc := CTIR_cur_pc(b);
+    br_floor := ps[0].loop_br_top;
+    CTAL_run_loop_body(b, nodes, types, sc, gs, ps, s.c);
+    _ = CTAL_emit_br_to(b, hdr_pc);
+    exit_pc := CTIR_cur_pc(b);
+    _ = CTIR_patch_br_cond(b, br_c, body_pc, exit_pc);
+    CTAL_patch_loop_exits(b, sc, ps, br_floor, hdr_pc, exit_pc);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_RANGE {
+    itag := CTP_type_to_ctir(types, s.type);
+    if !CTIR_type_is_int(itag) { CTIR_build_fail(b); return; }
+    if gs[0].unroll_loops {
+      if !CTAL_node_ok(nodes, s.a) || !CTAL_node_ok(nodes, s.b) ||
+         nodes[s.a].kind != AG_TAG_EXPR_INT || nodes[s.b].kind != AG_TAG_EXPR_INT {
+        CTIR_build_fail(b);
+        return;
+      }
+      lo := cast,trunc(s64) nodes[s.a].value;
+      hi := cast,trunc(s64) nodes[s.b].value;
+      if hi < lo || sub_wrap(cast(u64) hi, cast(u64) lo) > 32 {
+        CTIR_build_fail(b);
+        return;
+      }
+      l_floor := ps[0].local_top;
+      ir := CTIR_alloc_reg(b, itag);
+      CTAL_push_local(b, sc, ps, s.name, ir);
+      mask := CTIR_width_mask(CTIR_type_bits(itag));
+      cnt := cast(int) sub_wrap(cast(u64) hi, cast(u64) lo);
+      for step: 0..<cnt {
+        kv := add_wrap(cast(u64) lo, cast(u64) step) & mask;
+        _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, itag, ir, kv);
+        CTAL_lower_stmt(b, nodes, types, sc, gs, ps, s.c);
+      }
+      ps[0].local_top = l_floor;
+      return;
+    }
+    rlo := CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a);
+    rhi := CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.b);
+    ir := CTIR_alloc_reg(b, itag);
+    _ = CTAL_emit1(b, CTIR_Op.MOV, itag, ir, rlo);
+    l_floor := ps[0].local_top;
+    CTAL_push_local(b, sc, ps, s.name, ir);
+    hdr_pc := CTIR_cur_pc(b);
+    rc := CTIR_alloc_reg(b, CTIR_TypeTag.BOOL);
+    _ = CTAL_emit_op(b, CTIR_Op.CMP_LT, CTIR_TypeTag.BOOL, rc, ir, rhi);
+    br_c := CTAL_emit_void1(b, CTIR_Op.BR_COND, rc);
+    body_pc := CTIR_cur_pc(b);
+    br_floor := ps[0].loop_br_top;
+    CTAL_run_loop_body(b, nodes, types, sc, gs, ps, s.c);
+    step_pc := CTIR_cur_pc(b);
+    r1 := CTIR_alloc_reg(b, itag);
+    _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, itag, r1, 1);
+    _ = CTAL_emit_op(b, CTIR_Op.ADD_WRAP, itag, ir, ir, r1);
+    _ = CTAL_emit_br_to(b, hdr_pc);
+    exit_pc := CTIR_cur_pc(b);
+    _ = CTIR_patch_br_cond(b, br_c, body_pc, exit_pc);
+    CTAL_patch_loop_exits(b, sc, ps, br_floor, step_pc, exit_pc);
+    ps[0].local_top = l_floor;
+    return;
+  }
+
+  // AG_TAG_STMT_EACH
+  vtag := CTP_type_to_ctir(types, s.type);
+  if gs[0].unroll_loops || !CTIR_type_is_scalar(vtag) {
+    CTIR_build_fail(b);
+    return;
+  }
+  rcoll := CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a);
+  rlen := CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+  _ = CTAL_emit1(b, CTIR_Op.SLICE_LEN, CTIR_TypeTag.S64, rlen, rcoll);
+  ir := CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+  _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, CTIR_TypeTag.S64, ir, 0);
+  vr := CTIR_alloc_reg(b, vtag);
+  l_floor := ps[0].local_top;
+  CTAL_push_local(b, sc, ps, s.name, vr);
+  if s.name2.count != 0 { CTAL_push_local(b, sc, ps, s.name2, ir); }
+  hdr_pc := CTIR_cur_pc(b);
+  rc := CTIR_alloc_reg(b, CTIR_TypeTag.BOOL);
+  _ = CTAL_emit_op(b, CTIR_Op.CMP_LT, CTIR_TypeTag.BOOL, rc, ir, rlen);
+  br_c := CTAL_emit_void1(b, CTIR_Op.BR_COND, rc);
+  body_pc := CTIR_cur_pc(b);
+  _ = CTAL_emit_op(b, CTIR_Op.SLICE_LOAD, vtag, vr, rcoll, ir);
+  br_floor := ps[0].loop_br_top;
+  CTAL_run_loop_body(b, nodes, types, sc, gs, ps, s.c);
+  step_pc := CTIR_cur_pc(b);
+  r1 := CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+  _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, CTIR_TypeTag.S64, r1, 1);
+  _ = CTAL_emit_op(b, CTIR_Op.ADD_WRAP, CTIR_TypeTag.S64, ir, ir, r1);
+  _ = CTAL_emit_br_to(b, hdr_pc);
+  exit_pc := CTIR_cur_pc(b);
+  _ = CTIR_patch_br_cond(b, br_c, body_pc, exit_pc);
+  CTAL_patch_loop_exits(b, sc, ps, br_floor, step_pc, exit_pc);
+  ps[0].local_top = l_floor;
+}
+
+CTAL_lower_stmt :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sc: CTAL_Scratch,
+  gs: [] CTAL_GlobalState,
+  ps: [] CTAL_ProcState,
+  sid: int
+) #effects(all) {
+  if !CTAL_enter_node(b, nodes, gs, sid) { return; }
+  s := nodes[sid];
+
+  if s.kind == AG_TAG_STMT_BLOCK {
+    l_floor := ps[0].local_top;
+    d_floor := ps[0].defer_top;
+    cur := s.head;
+    while cur != 0 {
+      if !CTAL_node_ok(nodes, cur) { CTIR_build_fail(b); break; }
+      CTAL_lower_stmt(b, nodes, types, sc, gs, ps, cur);
+      cur = nodes[cur].next;
+    }
+    CTAL_emit_defers_from(b, nodes, types, sc, gs, ps, d_floor);
+    ps[0].defer_top = d_floor;
+    ps[0].local_top = l_floor;
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_DEFER {
+    if ps[0].defer_top >= sc.defers.count { CTIR_build_fail(b); return; }
+    sc.defers[ps[0].defer_top] = s.c;
+    ps[0].defer_top += 1;
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_EXPR {
+    _ = CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_VAR {
+    vtag := CTP_type_to_ctir(types, s.type);
+    if vtag == CTIR_TypeTag.INVALID { CTIR_build_fail(b); return; }
+    vtid := AG_physical_type(types, s.type);
+    if types[vtid].kind == AG_KIND_ARRAY {
+      if gs[0].unroll_loops { CTIR_build_fail(b); return; }
+      etag := CTP_type_to_ctir(types, types[vtid].elem);
+      mid := CTIR_alloc_mem(b, etag, types[vtid].length, false);
+      sreg := CTIR_alloc_reg(b, CTIR_TypeTag.SLICE);
+      _ = CTAL_emit1(b, CTIR_Op.SLICE_MAKE, CTIR_TypeTag.SLICE, sreg, mid);
+      if s.a != 0 {
+        if !CTAL_node_ok(nodes, s.a) || nodes[s.a].kind != AG_TAG_EXPR_ARRAY { CTIR_build_fail(b); return; }
+        cur := nodes[s.a].head;
+        idx := 0;
+        while cur != 0 {
+          if !CTAL_node_ok(nodes, cur) { CTIR_build_fail(b); return; }
+          vr := CTAL_lower_expr(b, nodes, types, sc, gs, ps, cur);
+          ir := CTIR_alloc_reg(b, CTIR_TypeTag.S64);
+          _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, CTIR_TypeTag.S64, ir, cast(u64) idx);
+          _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, type = CTIR_TypeTag.VOID, a = sreg, b = ir, c = vr });
+          idx += 1;
+          cur = nodes[cur].next;
+        }
+      }
+      CTAL_push_local(b, sc, ps, s.name, sreg);
+      return;
+    }
+    r := CTIR_alloc_reg(b, vtag);
+    if s.a != 0 {
+      rv := CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a);
+      _ = CTAL_emit1(b, CTIR_Op.MOV, vtag, r, rv);
+    } else if vtag == CTIR_TypeTag.BOOL {
+      _ = CTAL_emit_imm(b, CTIR_Op.CONST_BOOL, vtag, r, 0);
+    } else if CTIR_type_is_float(vtag) {
+      _ = CTAL_emit_imm(b, CTIR_Op.CONST_F64, vtag, r, 0);
+    } else if CTIR_type_is_int(vtag) {
+      _ = CTAL_emit_imm(b, CTIR_Op.CONST_INT, vtag, r, 0);
+    } else {
+      CTIR_build_fail(b);
+      return;
+    }
+    CTAL_push_local(b, sc, ps, s.name, r);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    if !CTAL_node_ok(nodes, s.c) || s.op < CTAL_TOK_EQUAL || s.op > CTAL_TOK_SHR_EQ {
+      CTIR_build_fail(b);
+      return;
+    }
+    tn := nodes[s.c];
+    is_eq := s.op == CTAL_TOK_EQUAL;
+    bop: u32 = s.op + 10;
+    ttag := CTP_type_to_ctir(types, tn.type);
+    if ttag == CTIR_TypeTag.INVALID { CTIR_build_fail(b); return; }
+    if tn.kind == AG_TAG_EXPR_IDENT {
+      r := CTAL_lookup(sc, ps, tn.name);
+      if r == -1 { CTIR_build_fail(b); return; }
+      rhs := CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a);
+      src_r := ifx is_eq then rhs else CTAL_lower_binary_op(b, types, gs[0].wrapping, bop, tn.type, tn.type, r, rhs);
+      _ = CTAL_emit1(b, CTIR_Op.MOV, ttag, r, src_r);
+      return;
+    }
+    if tn.kind == AG_TAG_EXPR_INDEX {
+      rs := CTAL_lower_expr(b, nodes, types, sc, gs, ps, tn.a);
+      ri := CTAL_lower_expr(b, nodes, types, sc, gs, ps, tn.b);
+      if is_eq {
+        rv := CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a);
+        _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, type = CTIR_TypeTag.VOID, a = rs, b = ri, c = rv });
+      } else {
+        cur_r := CTIR_alloc_reg(b, ttag);
+        _ = CTAL_emit_op(b, CTIR_Op.SLICE_LOAD, ttag, cur_r, rs, ri);
+        rhs := CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a);
+        nxt := CTAL_lower_binary_op(b, types, gs[0].wrapping, bop, tn.type, tn.type, cur_r, rhs);
+        _ = CTIR_emit(b, CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, type = CTIR_TypeTag.VOID, a = rs, b = ri, c = nxt });
+      }
+      return;
+    }
+    CTIR_build_fail(b);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_IF {
+    rc := CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a);
+    br_c := CTAL_emit_void1(b, CTIR_Op.BR_COND, rc);
+    t_pc := CTIR_cur_pc(b);
+    CTAL_lower_stmt(b, nodes, types, sc, gs, ps, s.c);
+    if s.d != 0 {
+      t_end := CTIR_cur_pc(b);
+      has_join := CTIR_build_active(b) && (t_end == t_pc || !CTIR_is_terminator(b.insts[b.procs[b.state[0].cur_proc].inst_start + t_end - 1].op));
+      br_e: int;
+      if has_join { br_e = CTAL_emit0(b, CTIR_Op.BR); }
+      f_pc := CTIR_cur_pc(b);
+      CTAL_lower_stmt(b, nodes, types, sc, gs, ps, s.d);
+      _ = CTIR_patch_br_cond(b, br_c, t_pc, f_pc);
+      if has_join { _ = CTIR_patch_br(b, br_e, CTIR_cur_pc(b)); }
+    } else {
+      _ = CTIR_patch_br_cond(b, br_c, t_pc, CTIR_cur_pc(b));
+    }
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_ASSERT {
+    rc := CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a);
+    _ = CTAL_emit_void1(b, CTIR_Op.ASSERT, rc);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_TRANSACTION {
+    if gs[0].unroll_loops { CTIR_build_fail(b); return; }
+    _ = CTAL_emit0(b, CTIR_Op.TX_BEGIN);
+    ps[0].tx_depth += 1;
+    CTAL_lower_stmt(b, nodes, types, sc, gs, ps, s.c);
+    ps[0].tx_depth -= 1;
+    _ = CTAL_emit0(b, CTIR_Op.TX_COMMIT);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_RETURN {
+    rv := ifx s.a != 0 then CTAL_lower_expr(b, nodes, types, sc, gs, ps, s.a) else -1;
+    CTAL_emit_defers_from(b, nodes, types, sc, gs, ps, 0);
+    if ps[0].inline_mode {
+      if ps[0].exit_top >= sc.inline_exits.count { CTIR_build_fail(b); return; }
+      if ps[0].cur_ret_tag != CTIR_TypeTag.VOID {
+        _ = CTAL_emit1(b, CTIR_Op.MOV, ps[0].cur_ret_tag, ps[0].inline_ret_reg, rv);
+      }
+      sc.inline_exits[ps[0].exit_top] = CTAL_emit0(b, CTIR_Op.BR);
+      ps[0].exit_top += 1;
+      return;
+    }
+    for d: 0..<ps[0].tx_depth {
+      _ = CTAL_emit0(b, CTIR_Op.TX_COMMIT);
+    }
+    _ = CTAL_emit_void1(b, CTIR_Op.RET, rv);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_BREAK {
+    CTAL_push_loop_br(b, nodes, types, sc, gs, ps, false);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_CONTINUE {
+    CTAL_push_loop_br(b, nodes, types, sc, gs, ps, true);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_WHILE || s.kind == AG_TAG_STMT_RANGE || s.kind == AG_TAG_STMT_EACH {
+    CTAL_lower_loop_stmt(b, nodes, types, sc, gs, ps, s);
+    return;
+  }
+
+  CTIR_build_fail(b);
+}
+
+CTAL_lower_proc_body :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sc: CTAL_Scratch,
+  gs: [] CTAL_GlobalState,
+  proc_nid: int
+) -> bool #effects(all) {
+  if !CTAL_proc_lowerable(nodes, proc_nid) { return false; }
+  pn := nodes[proc_nid];
+  rtag := CTP_type_to_ctir(types, pn.type);
+  if rtag == CTIR_TypeTag.INVALID { return false; }
+  ptags: [32] CTIR_TypeTag;
+  pnames: [32] string;
+  pcnt := 0;
+  cur := pn.head;
+  while cur != 0 {
+    if !CTAL_node_ok(nodes, cur) || pcnt >= 32 { return false; }
+    prm := nodes[cur];
+    if prm.kind != AG_TAG_PARAM || prm.op != 0 { return false; }
+    pt := CTP_type_to_ctir(types, prm.type);
+    if !CTIR_type_valid(pt) { return false; }
+    ptags[pcnt] = pt;
+    pnames[pcnt] = prm.name;
+    pcnt += 1;
+    cur = prm.next;
+  }
+  if CTIR_begin_proc(b, rtag, ptags[0..<pcnt]) == -1 { return false; }
+
+  ps := [1] CTAL_ProcState.[CTAL_ProcState.{ cur_ret_tag = rtag }];
+  for i: 0..<pcnt {
+    CTAL_push_local(b, sc, ps[..], pnames[i], i);
+  }
+  CTAL_lower_stmt(b, nodes, types, sc, gs, ps[..], pn.b);
+  if rtag == CTIR_TypeTag.VOID {
+    _ = CTAL_emit_void1(b, CTIR_Op.RET, -1);
+  } else if CTIR_build_active(b) {
+    cur_pc := CTIR_cur_pc(b);
+    if cur_pc == 0 || !CTIR_is_terminator(b.insts[b.procs[b.state[0].cur_proc].inst_start + cur_pc - 1].op) {
+      _ = CTAL_emit_imm(b, CTIR_Op.TRAP, CTIR_TypeTag.VOID, -1, cast(u64) CTIR_TrapKind.UNREACHABLE);
+    }
+  }
+  return CTIR_end_proc(b);
+}
+
+CTAL_fold_unrolled_consts :: (b: CTIR_Builder, proc_id: int) #export_c #effects(all) {
+  if proc_id < 0 || proc_id >= b.state[0].proc_count { return; }
+  p := b.procs[proc_id];
+  for pc: 0..<p.inst_count {
+    op := b.insts[p.inst_start + pc].op;
+    if op == CTIR_Op.BR || op == CTIR_Op.BR_COND { return; }
+  }
+  kc: [CTIR_MAX_REGS] bool;
+  kv: [CTIR_MAX_REGS] u64;
+  for pc: 0..<p.inst_count {
+    idx := p.inst_start + pc;
+    ins := b.insts[idx];
+    if ins.dst < 0 || !CTIR_type_is_int(ins.type) { continue; }
+    k := cast(u8) ins.op;
+    mask := CTIR_width_mask(CTIR_type_bits(ins.type));
+    if k == 1 {
+      kc[ins.dst] = true;
+      kv[ins.dst] = ins.imm & mask;
+      continue;
+    }
+    if k == 4 && kc[ins.a] {
+      res := kv[ins.a] & mask;
+      b.insts[idx] = CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = ins.type, dst = ins.dst, imm = res };
+      kc[ins.dst] = true;
+      kv[ins.dst] = res;
+      continue;
+    }
+    if (k == 33 || k == 34) && kc[ins.a] {
+      st_tag := b.reg_types[p.reg_start + ins.a];
+      if CTIR_type_is_int(st_tag) {
+        ex := CTIR_unpack_int(st_tag, kv[ins.a]);
+        if k == 34 || CTIR_fits_int(ex, ins.type) {
+          res := CTIR_pack_wrap(ex, ins.type);
+          b.insts[idx] = CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = ins.type, dst = ins.dst, imm = res };
+          kc[ins.dst] = true;
+          kv[ins.dst] = res;
+          continue;
+        }
+      }
+    }
+    if (k == 5 || k == 6 || k == 7 || k == 9 || k == 10 || k == 11) && kc[ins.a] && kc[ins.b] {
+      ea := CTIR_unpack_int(ins.type, kv[ins.a]);
+      eb := CTIR_unpack_int(ins.type, kv[ins.b]);
+      er := ifx (k == 5 || k == 9) then CTIR_exact_add(ea, eb) else (ifx (k == 6 || k == 10) then CTIR_exact_sub(ea, eb) else CTIR_exact_mul(ea, eb));
+      if k >= 9 || CTIR_fits_int(er, ins.type) {
+        res := CTIR_pack_wrap(er, ins.type);
+        b.insts[idx] = CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = ins.type, dst = ins.dst, imm = res };
+        kc[ins.dst] = true;
+        kv[ins.dst] = res;
+        continue;
+      }
+    }
+    kc[ins.dst] = false;
+  }
+}
+
+CTAL_sabotage_ctir :: (b: CTIR_Builder, proc_id: int, sab: string) #export_c #effects(all) {
+  if sab.count == 0 || sab == "0" || proc_id < 0 || proc_id >= b.state[0].proc_count { return; }
+  p := b.procs[proc_id];
+  for pc: 0..<p.inst_count {
+    idx := p.inst_start + pc;
+    op := b.insts[idx].op;
+    if op == CTIR_Op.CONST_INT || op == CTIR_Op.CONST_BOOL {
+      b.insts[idx].imm = b.insts[idx].imm ^ 1;
+      return;
+    }
+    if op == CTIR_Op.ADD_CHK || op == CTIR_Op.ADD_WRAP {
+      b.insts[idx].op = CTIR_Op.SUB_WRAP;
+      return;
+    }
+  }
+}
+
+CTAL_lower_closure_buf :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  root_proc_nid: int,
+  wrapping: bool,
+  unroll_for_tv: bool,
+  sc: CTAL_Scratch
+) -> bool #export_c #effects(all) {
+  if !CTIR_builder_init(b) { return false; }
+  gs := [1] CTAL_GlobalState.[CTAL_GlobalState.{ wrapping = wrapping, unroll_loops = unroll_for_tv }];
+  if unroll_for_tv {
+    if !CTAL_lower_proc_body(b, nodes, types, sc, gs[..], root_proc_nid) { return false; }
+    CTAL_fold_unrolled_consts(b, 0);
+  } else {
+    if CTAL_intern_proc(nodes, sc, gs[..], root_proc_nid) == -1 { return false; }
+    qi := 0;
+    while qi < gs[0].proc_cnt {
+      if !CTAL_lower_proc_body(b, nodes, types, sc, gs[..], sc.proc_queue[qi]) { return false; }
+      qi += 1;
+    }
+  }
+  m := CTIR_built_module(b);
+  return m.procs.count >= 1 && CTIR_validate_module(m).ok;
+}
+
+CTAL_lower_proc_closure :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  root_proc_nid: int,
+  wrapping: bool,
+  unroll_for_tv: bool
+) -> bool #export_c #effects(all) {
+  locs: [256] CTAL_Local;
+  defs: [64] int;
+  exits: [64] int;
+  lfloors: [32] int;
+  lbrs: [128] CTAL_LoopBr;
+  pqueue: [256] int;
+  sc := CTAL_Scratch.{
+    locals = locs[..],
+    defers = defs[..],
+    inline_exits = exits[..],
+    loop_defer_floors = lfloors[..],
+    loop_brs = lbrs[..],
+    proc_queue = pqueue[..]
+  };
+  return CTAL_lower_closure_buf(b, nodes, types, root_proc_nid, wrapping, unroll_for_tv, sc);
+}
+
+#test "CTAL_lower_proc_closure lowers transactions, defers, arrays, slices, loops, calls, and short-circuiting" {
+  ty: [20] AG_Type;
+  ty[1]  = AG_Type.{ kind = AG_KIND_VOID };
+  ty[2]  = AG_Type.{ kind = AG_KIND_BOOL, bits = 1 };
+  ty[3]  = AG_Type.{ kind = AG_KIND_STRING };
+  ty[6]  = AG_Type.{ kind = AG_KIND_FLOATING, bits = 32 };
+  ty[7]  = AG_Type.{ kind = AG_KIND_FLOATING, bits = 64 };
+  ty[8]  = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 8 };
+  ty[9]  = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 16 };
+  ty[10] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 32 };
+  ty[11] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 64 };
+  ty[12] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = false, bits = 8 };
+  ty[14] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = false, bits = 32 };
+  ty[16] = AG_Type.{ kind = AG_KIND_ARRAY, elem = 10, length = 4 };
+  ty[17] = AG_Type.{ kind = AG_KIND_VIEW, elem = 10 };
+
+  procs: [16] CTIR_Proc;
+  insts: [512] CTIR_Inst;
+  rtypes: [256] CTIR_TypeTag;
+  mslots: [32] CTIR_MemSlot;
+  cargs: [64] int;
+  bst: [1] CTIR_BuildState;
+  bld := CTIR_Builder.{ procs = procs[..], insts = insts[..], reg_types = rtypes[..], mem_slots = mslots[..], call_args = cargs[..], state = bst[..] };
+
+  // Callee (node 1): tx_fn(s: []s32, x: s32) -> s32: #transaction { #transaction { s[0] = 99; if x < 0 { return -1; } } } return s[0];
+  nd: [80] AG_Node;
+  nd[1]  = AG_Node.{ kind = AG_TAG_PROC, type = 10, head = 2, b = 4, name = "tx_fn" };
+  nd[2]  = AG_Node.{ kind = AG_TAG_PARAM, type = 17, next = 3, name = "s" };
+  nd[3]  = AG_Node.{ kind = AG_TAG_PARAM, type = 10, name = "x" };
+  nd[4]  = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 5 };
+  nd[5]  = AG_Node.{ kind = AG_TAG_STMT_TRANSACTION, c = 20, next = 18 };
+  nd[20] = AG_Node.{ kind = AG_TAG_STMT_TRANSACTION, c = 6 };
+  nd[6]  = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 7 };
+  nd[7]  = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_EQUAL, a = 11, c = 8, next = 12 };
+  nd[8]  = AG_Node.{ kind = AG_TAG_EXPR_INDEX, type = 10, a = 9, b = 10 };
+  nd[9]  = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 17, name = "s" };
+  nd[10] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 11, value = 0 };
+  nd[11] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 99 };
+  nd[12] = AG_Node.{ kind = AG_TAG_STMT_IF, a = 13, c = 15 };
+  nd[13] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_LT, type = 2, a = 14, b = 17 };
+  nd[14] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "x" };
+  nd[15] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 16 };
+  nd[16] = AG_Node.{ kind = AG_TAG_EXPR_UNARY, op = CTAL_TOK_MINUS, type = 10, a = 21 };
+  nd[17] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 0 };
+  nd[18] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 8 };
+  nd[21] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 1 };
+
+  // Caller (node 22): step(x: s32) -> s32:
+  // buf := [4]s32.[10, 20, 30, 40]; r := tx_fn(buf[..], x) + tx_fn(buf[..], x);
+  // { defer { buf[1] += 5; } }
+  // for v, idx: buf[..] { defer { r += 1; } if idx == 2 { break; } r += v; }
+  // defer { buf[0] += 1; } return r + buf[1];
+  nd[22] = AG_Node.{ kind = AG_TAG_PROC, type = 10, head = 23, b = 24, name = "step" };
+  nd[23] = AG_Node.{ kind = AG_TAG_PARAM, type = 10, name = "x" };
+  nd[24] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 25 };
+  nd[25] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 16, a = 26, name = "buf", next = 36 };
+  nd[26] = AG_Node.{ kind = AG_TAG_EXPR_ARRAY, type = 16, head = 27 };
+  nd[27] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 10, next = 28 };
+  nd[28] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 20, next = 29 };
+  nd[29] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 30, next = 30 };
+  nd[30] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 40 };
+  nd[31] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 32, next = 40 };
+  nd[32] = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 55 };
+  nd[55] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 56, c = 33 };
+  nd[56] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 5 };
+  nd[33] = AG_Node.{ kind = AG_TAG_EXPR_INDEX, type = 10, a = 34, b = 35 };
+  nd[34] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 16, name = "buf" };
+  nd[35] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 11, value = 1 };
+  nd[36] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, a = 57, name = "r", next = 31 };
+  nd[57] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 10, a = 37, b = 37 };
+  nd[37] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 10, proc = 1, head = 38 };
+  nd[38] = AG_Node.{ kind = AG_TAG_EXPR_SLICE, type = 17, a = 34, next = 39 };
+  nd[39] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "x" };
+  // for v, idx: buf[..] { defer { r += 1; } if idx == 2 { break; } r += v; }
+  nd[40] = AG_Node.{ kind = AG_TAG_STMT_EACH, type = 10, a = 38, c = 45, name = "v", name2 = "idx", next = 60 };
+  nd[45] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 46 };
+  nd[46] = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 47, next = 48 };
+  nd[47] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 21, c = 43 };
+  nd[48] = AG_Node.{ kind = AG_TAG_STMT_IF, a = 49, c = 52, next = 41 };
+  nd[49] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_EQEQ, type = 2, a = 50, b = 51 };
+  nd[50] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 11, name = "idx" };
+  nd[51] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 11, value = 2 };
+  nd[52] = AG_Node.{ kind = AG_TAG_STMT_BREAK };
+  nd[41] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 42, c = 43 };
+  nd[42] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "v" };
+  nd[43] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "r" };
+  nd[60] = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 61, next = 44 };
+  nd[61] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 21, c = 43 };
+  nd[44] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 62 };
+  nd[62] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 10, a = 43, b = 33 };
+
+  #assert CTAL_lower_proc_closure(bld, nd[..], ty[..], 22, false, false);
+  m := CTIR_built_module(bld);
+  ew: [1] u64;
+  es: [1] CTIR_MemSlot;
+  // x=5: r=99+99=198; block defer buf[1]=25; idx=0: r+=99+1=298; idx=1: r+=25+1=324; idx=2: break runs loop defer (r+=1 -> 325), NOT proc defer (nd[60] runs after return expr eval!); return 325 + 25 = 350!
+  a5 := [1] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.S32, 5)];
+  am := [1] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.S32, 0xffffffff)];
+  #assert CTIR_eval_proc(m, 0, a5[..], es[0..<0], ew[0..<0], 50000).ret_val.bits == 350;
+  #assert CTIR_eval_proc(m, 0, am[..], es[0..<0], ew[0..<0], 50000).ret_val.bits == 150;
+
+  // All 4 truth-table rows of && and || + bool literals true/false
+  ndb: [20] AG_Node;
+  ndb[1] = AG_Node.{ kind = AG_TAG_PROC, type = 2, head = 2, b = 4, name = "and_fn" };
+  ndb[2] = AG_Node.{ kind = AG_TAG_PARAM, type = 2, next = 3, name = "a" };
+  ndb[3] = AG_Node.{ kind = AG_TAG_PARAM, type = 2, name = "b" };
+  ndb[4] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 5 };
+  ndb[5] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_ANDAND, type = 2, a = 6, b = 7 };
+  ndb[6] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 2, name = "a" };
+  ndb[7] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 2, name = "b" };
+  #assert CTAL_lower_proc_closure(bld, ndb[..], ty[..], 1, false, false);
+  tt := [2] CTIR_Val.[CTIR_val_bool(true), CTIR_val_bool(true)];
+  tf := [2] CTIR_Val.[CTIR_val_bool(true), CTIR_val_bool(false)];
+  ft := [2] CTIR_Val.[CTIR_val_bool(false), CTIR_val_bool(true)];
+  ff := [2] CTIR_Val.[CTIR_val_bool(false), CTIR_val_bool(false)];
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, tt[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 1;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, tf[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 0;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ft[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 0;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ff[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 0;
+
+  ndb[5].op = CTAL_TOK_OROR;
+  #assert CTAL_lower_proc_closure(bld, ndb[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, tt[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 1;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, tf[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 1;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ft[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 1;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ff[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 0;
+
+  // Bool literal false vs true
+  ndb[5] = AG_Node.{ kind = AG_TAG_EXPR_BOOL, type = 2, value = 0 };
+  #assert CTAL_lower_proc_closure(bld, ndb[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ff[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 0;
+  ndb[5].value = 1;
+  #assert CTAL_lower_proc_closure(bld, ndb[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ff[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 1;
+}
+
+#test "CTAL byte intrinsics, TV unrolling, inlining depth 6, slices, strings, loops, and binary ops" {
+  ty: [20] AG_Type;
+  ty[1]  = AG_Type.{ kind = AG_KIND_VOID };
+  ty[2]  = AG_Type.{ kind = AG_KIND_BOOL, bits = 1 };
+  ty[3]  = AG_Type.{ kind = AG_KIND_STRING };
+  ty[6]  = AG_Type.{ kind = AG_KIND_FLOATING, bits = 32 };
+  ty[7]  = AG_Type.{ kind = AG_KIND_FLOATING, bits = 64 };
+  ty[8]  = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 8 };
+  ty[10] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 32 };
+  ty[11] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 64 };
+  ty[12] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = false, bits = 8 };
+  ty[14] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = false, bits = 32 };
+  ty[16] = AG_Type.{ kind = AG_KIND_ARRAY, elem = 10, length = 5 };
+
+  procs: [16] CTIR_Proc;
+  insts: [512] CTIR_Inst;
+  rtypes: [256] CTIR_TypeTag;
+  mslots: [32] CTIR_MemSlot;
+  cargs: [64] int;
+  bst: [1] CTIR_BuildState;
+  bld := CTIR_Builder.{ procs = procs[..], insts = insts[..], reg_types = rtypes[..], mem_slots = mslots[..], call_args = cargs[..], state = bst[..] };
+  ew: [1] u64;
+  es: [1] CTIR_MemSlot;
+
+  // 1. Separate tests for add_wrap, sub_wrap, mul_wrap, rotl(u32, u8), rotr(u32, u32)
+  ndi: [16] AG_Node;
+  ndi[1] = AG_Node.{ kind = AG_TAG_PROC, type = 14, head = 2, b = 4, name = "bi" };
+  ndi[2] = AG_Node.{ kind = AG_TAG_PARAM, type = 14, next = 3, name = "a" };
+  ndi[3] = AG_Node.{ kind = AG_TAG_PARAM, type = 14, name = "b" };
+  ndi[4] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 5 };
+  ndi[5] = AG_Node.{ kind = AG_TAG_EXPR_CALL, byte_intrinsic = CTAL_BI_SUB_WRAP, type = 14, head = 6 };
+  ndi[6] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 14, name = "a", next = 7 };
+  ndi[7] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 14, name = "b" };
+  ab := [2] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.U32, 0x10000), CTIR_val_int(CTIR_TypeTag.U32, 0x10003)];
+  #assert CTAL_lower_proc_closure(bld, ndi[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ab[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 0xfffffffd;
+  ndi[5].byte_intrinsic = CTAL_BI_ADD_WRAP;
+  #assert CTAL_lower_proc_closure(bld, ndi[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ab[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 0x20003;
+  ndi[5].byte_intrinsic = CTAL_BI_MUL_WRAP;
+  #assert CTAL_lower_proc_closure(bld, ndi[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ab[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 0x30000;
+  ndi[5].byte_intrinsic = CTAL_BI_ROTR;
+  sh_args := [2] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.U32, 8), CTIR_val_int(CTIR_TypeTag.U32, 3)];
+  #assert CTAL_lower_proc_closure(bld, ndi[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, sh_args[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 1;
+  ndi[3].type = 12;
+  ndi[7].type = 12;
+  ndi[5].byte_intrinsic = CTAL_BI_ROTL;
+  sh_u8 := [2] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.U32, 1), CTIR_val_int(CTIR_TypeTag.U8, 3)];
+  #assert CTAL_lower_proc_closure(bld, ndi[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, sh_u8[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 8;
+
+  // 2. Inline depth chain: 6 nested inline calls succeed (depth 0..5), 7th fails (depth 6 >= 6)!
+  // Also exercises void inline call, early inline return, and inline defer!
+  ndc: [48] AG_Node;
+  // void_inl (node 40): defer {}; return;
+  ndc[40] = AG_Node.{ kind = AG_TAG_PROC, type = 1, b = 41, name = "vinl" };
+  ndc[41] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 42 };
+  ndc[42] = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 46, next = 43 };
+  ndc[43] = AG_Node.{ kind = AG_TAG_STMT_RETURN };
+  ndc[46] = AG_Node.{ kind = AG_TAG_STMT_BLOCK };
+  // p0..p6: p_k(x: s32) -> s32 calls p_{k-1}(x) + 1; p0(x) -> { vinl(); return x + K; }
+  ndc[44] = AG_Node.{ kind = AG_TAG_CONSTANT, type = 10, a = 45 };
+  ndc[45] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 10 };
+  ndc[1]  = AG_Node.{ kind = AG_TAG_PROC, type = 10, head = 2, b = 3, name = "p0" };
+  ndc[2]  = AG_Node.{ kind = AG_TAG_PARAM, type = 10, name = "x" };
+  ndc[3]  = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 4 };
+  ndc[4]  = AG_Node.{ kind = AG_TAG_STMT_EXPR, a = 5, next = 6 };
+  ndc[5]  = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 1, proc = 40 };
+  ndc[6]  = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 7 };
+  ndc[7]  = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 10, a = 8, b = 9 };
+  ndc[8]  = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "x" };
+  ndc[9]  = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, constant = 44, name = "K" };
+  for k: 1..<7 {
+    base := 10 + (k - 1) * 5;
+    prev := ifx k == 1 then 1 else (10 + (k - 2) * 5);
+    ndc[base]     = AG_Node.{ kind = AG_TAG_PROC, type = 10, head = base + 1, b = base + 2, name = "pk" };
+    ndc[base + 1] = AG_Node.{ kind = AG_TAG_PARAM, type = 10, name = "x" };
+    ndc[base + 2] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = base + 3 };
+    ndc[base + 3] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 10, proc = prev, head = base + 4 };
+    ndc[base + 4] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "x" };
+  }
+  // k=5 (base=30): vinl at depth 5 -> succeeds! k=6 (base=35): vinl at depth 6 -> fails!
+  #assert CTAL_lower_proc_closure(bld, ndc[..], ty[..], 30, false, true);
+  ax := [1] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.S32, 7)];
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ax[..], es[0..<0], ew[0..<0], 5000).ret_val.bits == 17;
+  #assert !CTAL_lower_proc_closure(bld, ndc[..], ty[..], 35, false, true);
+
+  // 3. Unrolled for i: 0..<32 succeeds, 0..<33 and 3..<2 fail!
+  ndu: [16] AG_Node;
+  ndu[1] = AG_Node.{ kind = AG_TAG_PROC, type = 10, b = 2, name = "unr" };
+  ndu[2] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 3 };
+  ndu[3] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, name = "s", next = 4 };
+  ndu[4] = AG_Node.{ kind = AG_TAG_STMT_RANGE, type = 10, a = 5, b = 6, c = 7, name = "i", next = 10 };
+  ndu[5] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 0 };
+  ndu[6] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 32 };
+  ndu[7] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 8, c = 9 };
+  ndu[8] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "i" };
+  ndu[9] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "s" };
+  ndu[10] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 9 };
+  #assert CTAL_lower_proc_closure(bld, ndu[..], ty[..], 1, false, true);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ax[0..<0], es[0..<0], ew[0..<0], 5000).ret_val.bits == 496;
+  ndu[6].value = 0; // 0..<0 empty unroll succeeds -> sum == 0
+  #assert CTAL_lower_proc_closure(bld, ndu[..], ty[..], 1, false, true);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ax[0..<0], es[0..<0], ew[0..<0], 5000).ret_val.bits == 0;
+  ndu[6].value = 33;
+  #assert !CTAL_lower_proc_closure(bld, ndu[..], ty[..], 1, false, true);
+  ndu[5].value = 3;
+  ndu[6].value = 2;
+  #assert !CTAL_lower_proc_closure(bld, ndu[..], ty[..], 1, false, true);
+
+  // 4. Strings & slices: s[0], s[..], s[1..], s[..<2], s[1..<3], arr.count, ifx, while/for_range + nested continue/break + >>=
+  nds: [72] AG_Node;
+  nds[1]  = AG_Node.{ kind = AG_TAG_PROC, type = 11, head = 2, b = 3, name = "sl" };
+  nds[2]  = AG_Node.{ kind = AG_TAG_PARAM, type = 10, name = "n" };
+  nds[3]  = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 4 };
+  nds[4]  = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 3, a = 5, name = "s", next = 6 };
+  nds[5]  = AG_Node.{ kind = AG_TAG_EXPR_STRING, type = 3, name = "abcd" };
+  nds[6]  = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 16, name = "arr", next = 7 };
+  nds[7]  = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 11, a = 8, name = "acc", next = 28 };
+  nds[28] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, a = 29, name = "w", next = 30 };
+  nds[29] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "n" };
+  // acc = cast(s64) s[..][0] + s[1..].count + s[..<2].count + s[1..<3].count + arr.count  -> 97 + 3 + 2 + 2 + 5 = 109
+  nds[8]  = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 11, a = 9, b = 15 };
+  nds[9]  = AG_Node.{ kind = AG_TAG_EXPR_CAST, type = 11, a = 10 };
+  nds[10] = AG_Node.{ kind = AG_TAG_EXPR_INDEX, type = 12, a = 11, b = 12 };
+  nds[11] = AG_Node.{ kind = AG_TAG_EXPR_SLICE, type = 3, a = 13 };
+  nds[12] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 11, value = 0 };
+  nds[13] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 3, name = "s" };
+  nds[14] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 11, value = 1 };
+  nds[15] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 11, a = 16, b = 20 };
+  nds[16] = AG_Node.{ kind = AG_TAG_EXPR_FIELD, type = 11, a = 17, name = "count" };
+  nds[17] = AG_Node.{ kind = AG_TAG_EXPR_SLICE, type = 3, a = 13, b = 14 };
+  nds[18] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 11, value = 2 };
+  nds[19] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 11, value = 3 };
+  nds[20] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 11, a = 21, b = 23 };
+  nds[21] = AG_Node.{ kind = AG_TAG_EXPR_FIELD, type = 11, a = 22, name = "count" };
+  nds[22] = AG_Node.{ kind = AG_TAG_EXPR_SLICE, type = 3, a = 13, c = 18 };
+  nds[23] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 11, a = 24, b = 26 };
+  nds[24] = AG_Node.{ kind = AG_TAG_EXPR_FIELD, type = 11, a = 25, name = "count" };
+  nds[25] = AG_Node.{ kind = AG_TAG_EXPR_SLICE, type = 3, a = 13, b = 14, c = 19 };
+  nds[26] = AG_Node.{ kind = AG_TAG_EXPR_FIELD, type = 11, a = 27, name = "count" };
+  nds[27] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 16, name = "arr" };
+  // while w > 0 { for i: 0..<3 { if i == 1 { continue; } acc += cast(s64) (+i); } w >>= 1; if w == 1 { break; } }
+  nds[30] = AG_Node.{ kind = AG_TAG_STMT_WHILE, a = 31, c = 34, next = 55 };
+  nds[31] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_GT, type = 2, a = 32, b = 33 };
+  nds[32] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "w" };
+  nds[33] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 0 };
+  nds[34] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 35 };
+  nds[35] = AG_Node.{ kind = AG_TAG_STMT_RANGE, type = 10, a = 33, b = 36, c = 50, name = "i", next = 46 };
+  nds[36] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 3 };
+  nds[50] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 37 };
+  nds[37] = AG_Node.{ kind = AG_TAG_STMT_IF, a = 38, c = 41, next = 42 };
+  nds[38] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_EQEQ, type = 2, a = 39, b = 40 };
+  nds[39] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "i" };
+  nds[40] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 1 };
+  nds[41] = AG_Node.{ kind = AG_TAG_STMT_CONTINUE };
+  nds[42] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 43, c = 45 };
+  nds[43] = AG_Node.{ kind = AG_TAG_EXPR_CAST, type = 11, a = 44 };
+  nds[44] = AG_Node.{ kind = AG_TAG_EXPR_UNARY, op = CTAL_TOK_PLUS, type = 10, a = 39 };
+  nds[45] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 11, name = "acc" };
+  nds[46] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_SHR_EQ, a = 40, c = 32, next = 47 };
+  nds[47] = AG_Node.{ kind = AG_TAG_STMT_IF, a = 48, c = 49 };
+  nds[48] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_EQEQ, type = 2, a = 32, b = 40 };
+  nds[49] = AG_Node.{ kind = AG_TAG_STMT_BREAK };
+  nds[55] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 56 };
+  nds[56] = AG_Node.{ kind = AG_TAG_EXPR_IFX, type = 11, a = 31, b = 45, c = 12 };
+  #assert CTAL_lower_proc_closure(bld, nds[..], ty[..], 1, false, false);
+  an4 := [1] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.S32, 4)];
+  an0 := [1] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.S32, 0)];
+  // n=4: iter1 adds 0+2=2, n=2; iter2 adds 0+2=2, n=1 -> break; n>0 true -> 109 + 4 = 113!
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, an4[..], es[0..<0], ew[0..<0], 50000).ret_val.bits == 113;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, an0[..], es[0..<0], ew[0..<0], 50000).ret_val.bits == 0;
+}
+
+#test "CTAL binary ops, const folding, sabotage, floats, casts, fallthrough, and negative/capacity boundaries" {
+  ty: [20] AG_Type;
+  ty[1]  = AG_Type.{ kind = AG_KIND_VOID };
+  ty[2]  = AG_Type.{ kind = AG_KIND_BOOL, bits = 1 };
+  ty[3]  = AG_Type.{ kind = AG_KIND_STRING };
+  ty[6]  = AG_Type.{ kind = AG_KIND_FLOATING, bits = 32 };
+  ty[7]  = AG_Type.{ kind = AG_KIND_FLOATING, bits = 64 };
+  ty[8]  = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 8 };
+  ty[9]  = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 16 };
+  ty[10] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 32 };
+  ty[11] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 64 };
+  ty[14] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = false, bits = 32 };
+  ty[16] = AG_Type.{ kind = AG_KIND_ARRAY, elem = 10, length = 2 };
+  ty[17] = AG_Type.{ kind = AG_KIND_VIEW, elem = 10 };
+
+  procs: [8] CTIR_Proc;
+  insts: [256] CTIR_Inst;
+  rtypes: [128] CTIR_TypeTag;
+  mslots: [16] CTIR_MemSlot;
+  cargs: [32] int;
+  bst: [1] CTIR_BuildState;
+  bld := CTIR_Builder.{ procs = procs[..], insts = insts[..], reg_types = rtypes[..], mem_slots = mslots[..], call_args = cargs[..], state = bst[..] };
+
+  // 1. Direct binary_op exhaustiveness & invalid type/op checks
+  _ = CTIR_builder_init(bld);
+  pt2 := [2] CTIR_TypeTag.[CTIR_TypeTag.S32, CTIR_TypeTag.F64];
+  _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt2[..]);
+  for fi: 0..<6 {
+    _ = CTAL_lower_binary_op(bld, ty[..], false, cast(u32) (44 + fi), 2, 7, 1, 1);
+    #assert insts[fi].op == CTIR_Op.FCMP && insts[fi].imm == cast(u64) fi;
+  }
+  for op_i: 34..<50 {
+    #assert CTAL_lower_binary_op(bld, ty[..], false, cast(u32) op_i, ifx op_i >= 44 then 2 else 10, 10, 0, 0) >= 2;
+    #assert CTAL_lower_binary_op(bld, ty[..], true,  cast(u32) op_i, ifx op_i >= 44 then 2 else 10, 10, 0, 0) >= 2;
+  }
+  for fop: 34..<38 {
+    #assert CTAL_lower_binary_op(bld, ty[..], false, cast(u32) fop, 7, 7, 1, 1) >= 2;
+  }
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt2[..]);
+  #assert CTAL_lower_binary_op(bld, ty[..], false, CTAL_TOK_PERCENT, 7, 7, 1, 1) == -1 && !bst[0].ok;
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt2[..]);
+  #assert CTAL_lower_binary_op(bld, ty[..], false, CTAL_TOK_PLUS, 0, 10, 0, 0) == -1 && !bst[0].ok;
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt2[..]);
+  #assert CTAL_lower_binary_op(bld, ty[..], false, CTAL_TOK_PLUS, 10, 0, 0, 0) == -1 && !bst[0].ok;
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt2[..]);
+  #assert CTAL_lower_binary_op(bld, ty[..], false, 99, 10, 10, 0, 0) == -1 && !bst[0].ok;
+
+  // 2. Direct CTAL_fold_unrolled_consts: all 9 opcodes, overflow skip, CAST_TRUNC out-of-range, reg overwrite kill, BR & BR_COND skip
+  _ = CTIR_builder_init(bld);
+  fp := CTIR_begin_proc(bld, CTIR_TypeTag.S8, pt2[..]);
+  rb0 := CTIR_alloc_reg(bld, CTIR_TypeTag.BOOL);
+  r0 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  r1 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  r2 := CTIR_alloc_reg(bld, CTIR_TypeTag.S16);
+  r3 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  r4 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  r5 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  r6 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  r7 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  r8 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  r9 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  r10 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  r11 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  _ = CTAL_emit_imm(bld, CTIR_Op.CONST_BOOL, CTIR_TypeTag.BOOL, rb0, 1);    // 0: non-int dst >= 0 skipped
+  _ = CTAL_emit_imm(bld, CTIR_Op.CONST_INT, CTIR_TypeTag.S8, r0, 10);       // 1: 10
+  _ = CTAL_emit1(bld, CTIR_Op.MOV, CTIR_TypeTag.S8, r1, r0);                // 2: MOV -> 10
+  _ = CTAL_emit_imm(bld, CTIR_Op.CONST_INT, CTIR_TypeTag.S16, r2, 200);     // 3: 200
+  _ = CTAL_emit1(bld, CTIR_Op.CAST_CHK, CTIR_TypeTag.S8, r3, r2);           // 4: 200 overflows S8 -> NOT folded!
+  _ = CTAL_emit1(bld, CTIR_Op.CAST_TRUNC, CTIR_TypeTag.S8, r4, r2);         // 5: 200 truncates to 0xc8 (-56)!
+  _ = CTAL_emit_op(bld, CTIR_Op.ADD_CHK, CTIR_TypeTag.S8, r5, r1, r1);      // 6: 10+10 = 20
+  _ = CTAL_emit_op(bld, CTIR_Op.SUB_CHK, CTIR_TypeTag.S8, r6, r5, r0);      // 7: 20-10 = 10 (reads folded r5!)
+  _ = CTAL_emit_op(bld, CTIR_Op.MUL_CHK, CTIR_TypeTag.S8, r7, r6, r0);      // 8: 10*10 = 100
+  _ = CTAL_emit_op(bld, CTIR_Op.ADD_CHK, CTIR_TypeTag.S8, r8, r7, r7);      // 9: 100+100 overflows -> NOT folded!
+  _ = CTAL_emit_op(bld, CTIR_Op.ADD_WRAP, CTIR_TypeTag.S8, r9, r7, r7);     // 10: 100+100 wraps -> 0xc8
+  _ = CTAL_emit_op(bld, CTIR_Op.SUB_WRAP, CTIR_TypeTag.S8, r10, r4, r7);    // 11: -56 - 100 wraps -> 100
+  _ = CTAL_emit_op(bld, CTIR_Op.MUL_WRAP, CTIR_TypeTag.S8, r11, r10, r0);   // 12: 100 * 10 wraps -> 0xe8 (-24)
+  _ = CTAL_emit1(bld, CTIR_Op.CAST_TRUNC, CTIR_TypeTag.S8, r0, 0);          // 13: overwrite r0 with non-const param 0 -> kc[r0]=false!
+  _ = CTAL_emit1(bld, CTIR_Op.MOV, CTIR_TypeTag.S8, r1, r0);                // 14: MUST NOT fold since r0 was clobbered!
+  _ = CTAL_emit_void1(bld, CTIR_Op.RET, r1);                                // 15: dst == -1 skipped
+  _ = CTIR_end_proc(bld);
+  CTAL_fold_unrolled_consts(bld, -1);
+  CTAL_fold_unrolled_consts(bld, 1);
+  CTAL_fold_unrolled_consts(bld, fp);
+  #assert insts[2].op == CTIR_Op.CONST_INT && insts[2].imm == 10;
+  #assert insts[4].op == CTIR_Op.CAST_CHK;
+  #assert insts[5].op == CTIR_Op.CONST_INT && insts[5].imm == 0xc8;
+  #assert insts[6].op == CTIR_Op.CONST_INT && insts[6].imm == 20;
+  #assert insts[7].op == CTIR_Op.CONST_INT && insts[7].imm == 10;
+  #assert insts[8].op == CTIR_Op.CONST_INT && insts[8].imm == 100;
+  #assert insts[9].op == CTIR_Op.ADD_CHK;
+  #assert insts[10].op == CTIR_Op.CONST_INT && insts[10].imm == 0xc8;
+  #assert insts[11].op == CTIR_Op.CONST_INT && insts[11].imm == 100;
+  #assert insts[12].op == CTIR_Op.CONST_INT && insts[12].imm == 0xe8;
+  #assert insts[14].op == CTIR_Op.MOV;
+
+  // Branch skip at pc==0 for BR and BR_COND
+  _ = CTIR_builder_init(bld);
+  bp1 := CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt2[..]);
+  bx := CTIR_alloc_reg(bld, CTIR_TypeTag.S32);
+  by := CTIR_alloc_reg(bld, CTIR_TypeTag.S32);
+  _ = CTAL_emit_br_to(bld, 1);
+  _ = CTAL_emit_imm(bld, CTIR_Op.CONST_INT, CTIR_TypeTag.S32, bx, 5);
+  _ = CTAL_emit1(bld, CTIR_Op.MOV, CTIR_TypeTag.S32, by, bx);
+  _ = CTAL_emit_void1(bld, CTIR_Op.RET, -1);
+  _ = CTIR_end_proc(bld);
+  CTAL_fold_unrolled_consts(bld, bp1);
+  #assert insts[2].op == CTIR_Op.MOV;
+
+  _ = CTIR_builder_init(bld);
+  bp2 := CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt2[..]);
+  bc := CTIR_alloc_reg(bld, CTIR_TypeTag.BOOL);
+  bx2 := CTIR_alloc_reg(bld, CTIR_TypeTag.S32);
+  by2 := CTIR_alloc_reg(bld, CTIR_TypeTag.S32);
+  _ = CTAL_emit_imm(bld, CTIR_Op.CONST_BOOL, CTIR_TypeTag.BOOL, bc, 1);
+  _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.BR_COND, type = CTIR_TypeTag.VOID, a = bc, b = 2, c = 2 });
+  _ = CTAL_emit_imm(bld, CTIR_Op.CONST_INT, CTIR_TypeTag.S32, bx2, 5);
+  _ = CTAL_emit1(bld, CTIR_Op.MOV, CTIR_TypeTag.S32, by2, bx2);
+  _ = CTAL_emit_void1(bld, CTIR_Op.RET, -1);
+  _ = CTIR_end_proc(bld);
+  CTAL_fold_unrolled_consts(bld, bp2);
+  #assert insts[3].op == CTIR_Op.MOV;
+  CTAL_sabotage_ctir(bld, bp2, "");
+  CTAL_sabotage_ctir(bld, bp2, "0");
+  CTAL_sabotage_ctir(bld, -1, "1");
+  CTAL_sabotage_ctir(bld, 1, "1");
+  #assert insts[0].imm == 1;
+  CTAL_sabotage_ctir(bld, bp2, "1");
+  #assert insts[0].imm == 0;
+
+  _ = CTIR_builder_init(bld);
+  sp := CTIR_begin_proc(bld, CTIR_TypeTag.S32, pt2[..]);
+  sr := CTIR_alloc_reg(bld, CTIR_TypeTag.S32);
+  _ = CTAL_emit_op(bld, CTIR_Op.ADD_CHK, CTIR_TypeTag.S32, sr, 0, 0);
+  _ = CTAL_emit_void1(bld, CTIR_Op.RET, sr);
+  _ = CTIR_end_proc(bld);
+  CTAL_sabotage_ctir(bld, sp, "1");
+  #assert insts[0].op == CTIR_Op.SUB_WRAP;
+  insts[0].op = CTIR_Op.ADD_WRAP;
+  CTAL_sabotage_ctir(bld, sp, "1");
+  #assert insts[0].op == CTIR_Op.SUB_WRAP;
+}
+
+#test "CTAL floats, casts, fallthrough, and negative/scratch-capacity refusal pin-down" {
+  ty: [20] AG_Type;
+  ty[1]  = AG_Type.{ kind = AG_KIND_VOID };
+  ty[2]  = AG_Type.{ kind = AG_KIND_BOOL, bits = 1 };
+  ty[3]  = AG_Type.{ kind = AG_KIND_STRING };
+  ty[6]  = AG_Type.{ kind = AG_KIND_FLOATING, bits = 32 };
+  ty[7]  = AG_Type.{ kind = AG_KIND_FLOATING, bits = 64 };
+  ty[10] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 32 };
+  ty[11] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 64 };
+  ty[16] = AG_Type.{ kind = AG_KIND_ARRAY, elem = 10, length = 2 };
+  ty[17] = AG_Type.{ kind = AG_KIND_VIEW, elem = 10 };
+
+  procs: [8] CTIR_Proc;
+  insts: [256] CTIR_Inst;
+  rtypes: [128] CTIR_TypeTag;
+  mslots: [16] CTIR_MemSlot;
+  cargs: [32] int;
+  bst: [1] CTIR_BuildState;
+  bld := CTIR_Builder.{ procs = procs[..], insts = insts[..], reg_types = rtypes[..], mem_slots = mslots[..], call_args = cargs[..], state = bst[..] };
+  ew: [1] u64;
+  es: [1] CTIR_MemSlot;
+  av := [1] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.S32, 7)];
+
+  // 1. Float literals (f32, f64), uninit vars (bool, f64, s32), unary -f64, wrapping -s32, same-type cast, assert, identity 1-inst proc, 0-inst fallthrough proc
+  nd: [32] AG_Node;
+  nd[1] = AG_Node.{ kind = AG_TAG_PROC, type = 7, head = 2, b = 3, name = "fl" };
+  nd[2] = AG_Node.{ kind = AG_TAG_PARAM, type = 10, name = "x" };
+  nd[3] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 4 };
+  nd[4] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 2, name = "ub", next = 5 };
+  nd[5] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 7, name = "uf", next = 6 };
+  nd[6] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 6, a = 7, name = "f32v", next = 8 };
+  nd[7] = AG_Node.{ kind = AG_TAG_EXPR_FLOAT, type = 6, floating = 0x3ff8000000000000 };
+  nd[8] = AG_Node.{ kind = AG_TAG_STMT_ASSERT, a = 9, next = 12 };
+  nd[9] = AG_Node.{ kind = AG_TAG_EXPR_UNARY, op = CTAL_TOK_BANG, type = 2, a = 10 };
+  nd[10] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 2, name = "ub" };
+  nd[12] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, a = 13, name = "nx", next = 16 };
+  nd[13] = AG_Node.{ kind = AG_TAG_EXPR_UNARY, op = CTAL_TOK_MINUS, type = 10, a = 14 };
+  nd[14] = AG_Node.{ kind = AG_TAG_EXPR_CAST, type = 10, a = 15 }; // same-type cast s32 -> s32
+  nd[15] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "x" };
+  nd[16] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 17 };
+  nd[17] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 7, a = 18, b = 20 };
+  nd[18] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 7, name = "uf" };
+  nd[20] = AG_Node.{ kind = AG_TAG_EXPR_UNARY, op = CTAL_TOK_MINUS, type = 7, a = 21 };
+  nd[21] = AG_Node.{ kind = AG_TAG_EXPR_FLOAT, type = 7, floating = 0x4000000000000000 };
+  #assert CTAL_lower_proc_closure(bld, nd[..], ty[..], 1, true, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, av[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 0xc000000000000000;
+
+  // Identity proc `id(x: s32) -> s32 { return x; }` has cur_pc == 1 (terminates with RET, no extra TRAP!)
+  ndi: [8] AG_Node;
+  ndi[1] = AG_Node.{ kind = AG_TAG_PROC, type = 10, head = 2, b = 3, name = "id" };
+  ndi[2] = AG_Node.{ kind = AG_TAG_PARAM, type = 10, name = "x" };
+  ndi[3] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 4 };
+  ndi[4] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "x" };
+  #assert CTAL_lower_proc_closure(bld, ndi[..], ty[..], 1, false, false) && procs[0].inst_count == 1;
+
+  // Empty-block non-void proc `ft() -> s32 {}` has cur_pc == 0 -> emits 1 UNREACHABLE TRAP!
+  ndf: [8] AG_Node;
+  ndf[1] = AG_Node.{ kind = AG_TAG_PROC, type = 10, b = 2, name = "ft" };
+  ndf[2] = AG_Node.{ kind = AG_TAG_STMT_BLOCK };
+  #assert CTAL_lower_proc_closure(bld, ndf[..], ty[..], 1, false, false) && procs[0].inst_count == 1;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, av[0..<0], es[0..<0], ew[0..<0], 100).trap == CTIR_TrapKind.UNREACHABLE;
+
+  // 2. Direct helper & capacity & negative AST refusal boundaries
+  loc1: [1] CTAL_Local;
+  def1: [1] int;
+  ex1: [1] int;
+  lf1: [1] int;
+  lb1: [1] CTAL_LoopBr;
+  pq1: [1] int;
+  sc1 := CTAL_Scratch.{ locals = loc1[..], defers = def1[..], inline_exits = ex1[..], loop_defer_floors = lf1[..], loop_brs = lb1[..], proc_queue = pq1[..] };
+
+  #assert !CTAL_node_ok(ndf[..], 0) && CTAL_node_ok(ndf[..], 1) && CTAL_node_ok(ndf[..], 7) && !CTAL_node_ok(ndf[..], 8);
+  ndf[3] = AG_Node.{ kind = AG_TAG_PROC, b = 0 };
+  ndf[4] = AG_Node.{ kind = AG_TAG_PROC, b = 2, flags = AG_F_FLAG2 };
+  ndf[5] = AG_Node.{ kind = AG_TAG_PROC, b = 2, flags = AG_F_GENERIC };
+  ndf[6] = AG_Node.{ kind = AG_TAG_CONSTANT, b = 2 };
+  #assert CTAL_proc_lowerable(ndf[..], 1) && !CTAL_proc_lowerable(ndf[..], 0);
+  #assert !CTAL_proc_lowerable(ndf[..], 3) && !CTAL_proc_lowerable(ndf[..], 4) && !CTAL_proc_lowerable(ndf[..], 5) && !CTAL_proc_lowerable(ndf[..], 6);
+
+  gs1 := [1] CTAL_GlobalState.[CTAL_GlobalState.{ max_steps = 1 }];
+  _ = CTIR_builder_init(bld);
+  pt0: [1] CTIR_TypeTag;
+  _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt0[0..<0]);
+  #assert CTAL_enter_node(bld, ndf[..], gs1[..], 1) && gs1[0].steps == 1;
+  #assert !CTAL_enter_node(bld, ndf[..], gs1[..], 1) && !bst[0].ok;
+  #assert !CTAL_enter_node(bld, ndf[..], gs1[..], 1) && gs1[0].steps == 1; // inactive b does not increment steps
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt0[0..<0]);
+  gs1[0].steps = 0;
+  #assert !CTAL_enter_node(bld, ndf[..], gs1[..], 0) && !bst[0].ok;
+
+  gs1[0] = CTAL_GlobalState.{};
+  #assert CTAL_intern_proc(ndf[..], sc1, gs1[..], 0) == -1;
+  #assert CTAL_intern_proc(ndf[..], sc1, gs1[..], 1) == 0 && CTAL_intern_proc(ndf[..], sc1, gs1[..], 1) == 0;
+  ndf[7] = AG_Node.{ kind = AG_TAG_PROC, b = 2 };
+  #assert CTAL_intern_proc(ndf[..], sc1, gs1[..], 7) == -1;
+
+  // Negative statement/expression cases
+  ndn: [16] AG_Node;
+  ndn[1] = AG_Node.{ kind = AG_TAG_PROC, type = 1, b = 2, name = "neg" };
+  // break outside loop
+  ndn[2] = AG_Node.{ kind = AG_TAG_STMT_BREAK };
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, false);
+  // while / each / array / transaction rejected in unroll_for_tv
+  ndn[2] = AG_Node.{ kind = AG_TAG_STMT_WHILE, a = 3, c = 4 };
+  ndn[3] = AG_Node.{ kind = AG_TAG_EXPR_BOOL, type = 2, value = 0 };
+  ndn[4] = AG_Node.{ kind = AG_TAG_STMT_BLOCK };
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, true);
+  ndn[2] = AG_Node.{ kind = AG_TAG_STMT_TRANSACTION, c = 4 };
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, true);
+  ndn[2] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 16, name = "a" };
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, true);
+  // uninit slice var rejected; bad assign op (22, 34), unknown ident, bad cast bool->s32 & s32->bool, bad field
+  ndn[2] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 17, name = "sv" };
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, false);
+  ndn[2] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = 22, a = 3, c = 5 };
+  ndn[5] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 2, name = "nope" };
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, false);
+  ndn[2].op = 34;
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, false);
+  ndn[2].op = CTAL_TOK_EQUAL;
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, false);
+  ndn[2] = AG_Node.{ kind = AG_TAG_STMT_EXPR, a = 6 };
+  ndn[6] = AG_Node.{ kind = AG_TAG_EXPR_CAST, type = 10, a = 3 };
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, false);
+  ndn[6] = AG_Node.{ kind = AG_TAG_EXPR_CAST, type = 2, a = 7 };
+  ndn[7] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 1 };
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, false);
+  ndn[6] = AG_Node.{ kind = AG_TAG_EXPR_FIELD, type = 11, a = 7, name = "count" };
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, false);
+  ndn[6] = AG_Node.{ kind = AG_TAG_EXPR_FIELD, type = 11, a = 8, name = "len" };
+  ndn[8] = AG_Node.{ kind = AG_TAG_EXPR_STRING, type = 3, name = "hi" };
+  #assert !CTAL_lower_proc_closure(bld, ndn[..], ty[..], 1, false, false);
+}
+
+#test "Zero-mutant pin-down for CTAL scratch limits, lexical pop, loop defers, void procs, folding, and refusals" {
+  ty: [20] AG_Type;
+  ty[1]  = AG_Type.{ kind = AG_KIND_VOID };
+  ty[2]  = AG_Type.{ kind = AG_KIND_BOOL, bits = 1 };
+  ty[3]  = AG_Type.{ kind = AG_KIND_STRING };
+  ty[7]  = AG_Type.{ kind = AG_KIND_FLOATING, bits = 64 };
+  ty[8]  = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 8 };
+  ty[9]  = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 16 };
+  ty[10] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 32 };
+  ty[11] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 64 };
+  ty[14] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = false, bits = 32 };
+  ty[16] = AG_Type.{ kind = AG_KIND_ARRAY, elem = 10, length = 2 };
+  ty[17] = AG_Type.{ kind = AG_KIND_VIEW, elem = 10 };
+
+  procs: [8] CTIR_Proc;
+  insts: [256] CTIR_Inst;
+  rtypes: [128] CTIR_TypeTag;
+  mslots: [16] CTIR_MemSlot;
+  cargs: [32] int;
+  bst: [1] CTIR_BuildState;
+  bld := CTIR_Builder.{ procs = procs[..], insts = insts[..], reg_types = rtypes[..], mem_slots = mslots[..], call_args = cargs[..], state = bst[..] };
+  ew: [1] u64;
+  es: [1] CTIR_MemSlot;
+
+  // 1. Non-inlined void proc (early return + fallthrough + proc defer), void call, uninit f64 == 0, b + a (rb == 0)
+  ndv: [32] AG_Node;
+  ndv[1]  = AG_Node.{ kind = AG_TAG_PROC, type = 1, head = 2, b = 3, name = "vp" };
+  ndv[2]  = AG_Node.{ kind = AG_TAG_PARAM, type = 2, name = "c" };
+  ndv[3]  = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 4 };
+  ndv[4]  = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 5, next = 6 };
+  ndv[5]  = AG_Node.{ kind = AG_TAG_STMT_BLOCK };
+  ndv[6]  = AG_Node.{ kind = AG_TAG_STMT_IF, a = 7, c = 8 };
+  ndv[7]  = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 2, name = "c" };
+  ndv[8]  = AG_Node.{ kind = AG_TAG_STMT_RETURN };
+  ndv[10] = AG_Node.{ kind = AG_TAG_PROC, type = 7, head = 11, b = 13, name = "caller" };
+  ndv[11] = AG_Node.{ kind = AG_TAG_PARAM, type = 10, next = 12, name = "a" };
+  ndv[12] = AG_Node.{ kind = AG_TAG_PARAM, type = 10, name = "b" };
+  ndv[13] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 14 };
+  ndv[14] = AG_Node.{ kind = AG_TAG_STMT_EXPR, a = 15, next = 17 };
+  ndv[15] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 1, proc = 1, head = 16 };
+  ndv[16] = AG_Node.{ kind = AG_TAG_EXPR_BOOL, type = 2, value = 1 };
+  ndv[17] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, a = 18, name = "s", next = 21 };
+  ndv[18] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 10, a = 19, b = 20 }; // b + a -> rb == 0!
+  ndv[19] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "b" };
+  ndv[20] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "a" };
+  ndv[21] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 7, name = "zf", next = 22 };
+  ndv[22] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 23 };
+  ndv[23] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 7, name = "zf" };
+  #assert CTAL_lower_proc_closure(bld, ndv[..], ty[..], 10, false, false);
+  ab := [2] CTIR_Val.[CTIR_val_int(CTIR_TypeTag.S32, 3), CTIR_val_int(CTIR_TypeTag.S32, 4)];
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ab[..], es[0..<0], ew[0..<0], 2000).ret_val.bits == 0;
+  // Also inline fallthrough void proc with 1 defer (no return stmt!)
+  ndv[6] = AG_Node.{ kind = AG_TAG_STMT_BLOCK };
+  #assert CTAL_lower_proc_closure(bld, ndv[..], ty[..], 10, false, true);
+
+  // 2. Lexical pop on block / for_range / unrolled for_range / for_each + step=1 & unrolled 1..<4 + const folding check + nested loop defers!
+  ndl: [64] AG_Node;
+  ndl[1]  = AG_Node.{ kind = AG_TAG_PROC, type = 10, b = 2, name = "lex" };
+  ndl[2]  = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 3 };
+  // Unrolled 1..<4 -> 1+2+3 = 6; inner i shadows outer i=100; after loop outer i is still 100! Also folded to CONST_INT!
+  ndl[3]  = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, a = 4, name = "i", next = 5 };
+  ndl[4]  = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 100 };
+  ndl[5]  = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, name = "s", next = 6 };
+  ndl[6]  = AG_Node.{ kind = AG_TAG_STMT_RANGE, type = 10, a = 7, b = 8, c = 9, name = "i", next = 12 };
+  ndl[7]  = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 1 };
+  ndl[8]  = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 4 };
+  ndl[9]  = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 10, c = 11 };
+  ndl[10] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "i" };
+  ndl[11] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "s" };
+  ndl[12] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 13 };
+  ndl[13] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 10, a = 10, b = 11 };
+  #assert CTAL_lower_proc_closure(bld, ndl[..], ty[..], 1, false, true);
+  // Folded: last value before RET must be CONST_INT 106!
+  #assert insts[procs[0].inst_count - 2].op == CTIR_Op.CONST_INT && insts[procs[0].inst_count - 2].imm == 106;
+  // Non-unrolled 1..<4 -> 1+2+3 + 100 == 106 (proves step == 1 and outer `i` restored!)
+  #assert CTAL_lower_proc_closure(bld, ndl[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ab[0..<0], es[0..<0], ew[0..<0], 5000).ret_val.bits == 106;
+
+  // Block shadow + for_each (no name2) shadow + nested loop defer floor isolation!
+  // i := 50; { i := 9; } buf := [2]s32.[3, 4]; for i: buf[..] { defer { s += 10; } while true { defer { s += 1; } break; } break; }
+  // Inner break adds 1 (NOT 10!), outer break adds 10 -> s = 11, outer i = 50 -> 61!
+  ndl[4].value = 50;
+  ndl[5].next = 14;
+  ndl[14] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 15, next = 17 };
+  ndl[15] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, a = 16, name = "i" };
+  ndl[16] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 9 };
+  ndl[17] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 16, a = 18, name = "buf", next = 21 };
+  ndl[18] = AG_Node.{ kind = AG_TAG_EXPR_ARRAY, type = 16, head = 19 };
+  ndl[19] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 3, next = 20 };
+  ndl[20] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 4 };
+  ndl[21] = AG_Node.{ kind = AG_TAG_STMT_EACH, type = 10, a = 22, c = 24, name = "i", next = 12 }; // name2 == ""!
+  ndl[22] = AG_Node.{ kind = AG_TAG_EXPR_SLICE, type = 17, a = 23 };
+  ndl[23] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 16, name = "buf" };
+  ndl[24] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 25 };
+  ndl[25] = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 26, next = 28 };
+  ndl[26] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 27, c = 11 };
+  ndl[27] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 10 };
+  ndl[28] = AG_Node.{ kind = AG_TAG_STMT_WHILE, a = 29, c = 30, next = 34 };
+  ndl[29] = AG_Node.{ kind = AG_TAG_EXPR_BOOL, type = 2, value = 1 };
+  ndl[30] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 31 };
+  ndl[31] = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 32, next = 34 };
+  ndl[32] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 7, c = 11 };
+  ndl[34] = AG_Node.{ kind = AG_TAG_STMT_BREAK };
+  #assert CTAL_lower_proc_closure(bld, ndl[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, ab[0..<0], es[0..<0], ew[0..<0], 5000).ret_val.bits == 61;
+
+  // 3. Nested transaction early return: #transaction { #transaction {} return 1; }
+  ndt: [12] AG_Node;
+  ndt[1] = AG_Node.{ kind = AG_TAG_PROC, type = 10, b = 2, name = "ntx" };
+  ndt[2] = AG_Node.{ kind = AG_TAG_STMT_TRANSACTION, c = 3 };
+  ndt[3] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 4 };
+  ndt[4] = AG_Node.{ kind = AG_TAG_STMT_TRANSACTION, c = 5, next = 6 };
+  ndt[5] = AG_Node.{ kind = AG_TAG_STMT_BLOCK };
+  ndt[6] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 7 };
+  ndt[7] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 1 };
+  #assert CTAL_lower_proc_closure(bld, ndt[..], ty[..], 1, false, false);
+
+  // 4. Slice inst_count checks (s[..] vs s[..<1]) & rotr(u32, u32) inst_count
+  ndsl: [16] AG_Node;
+  ndsl[1] = AG_Node.{ kind = AG_TAG_PROC, type = 3, head = 2, b = 3, name = "sfull" };
+  ndsl[2] = AG_Node.{ kind = AG_TAG_PARAM, type = 3, name = "s" };
+  ndsl[3] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 4 };
+  ndsl[4] = AG_Node.{ kind = AG_TAG_EXPR_SLICE, type = 3, a = 5 };
+  ndsl[5] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 3, name = "s" };
+  #assert CTAL_lower_proc_closure(bld, ndsl[..], ty[..], 1, false, false) && procs[0].inst_count == 1;
+  ndsl[4].c = 6;
+  ndsl[6] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 11, value = 1 };
+  #assert CTAL_lower_proc_closure(bld, ndsl[..], ty[..], 1, false, false) && procs[0].inst_count == 4 && insts[0].op == CTIR_Op.CONST_INT;
+
+  // 5. Direct fold_unrolled_consts (pc==0, dst==0, CAST_CHK ok, dst==-1+int, proc_id==proc_count) & sabotage_ctir
+  _ = CTIR_builder_init(bld);
+  pt0: [1] CTIR_TypeTag;
+  fp0 := CTIR_begin_proc(bld, CTIR_TypeTag.S16, pt0[0..<0]);
+  z0 := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  z1 := CTIR_alloc_reg(bld, CTIR_TypeTag.S16);
+  _ = CTAL_emit_imm(bld, CTIR_Op.CONST_INT, CTIR_TypeTag.S8, z0, 7);   // pc=0, dst=0!
+  _ = CTAL_emit1(bld, CTIR_Op.CAST_CHK, CTIR_TypeTag.S16, z1, z0);     // pc=1, k=33 fits -> CONST_INT 7!
+  _ = CTIR_emit(bld, CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.S16, dst = -1, a = z1 }); // dst==-1 with int type!
+  _ = CTIR_end_proc(bld);
+  procs[1] = CTIR_Proc.{ inst_start = 0, inst_count = 2, reg_start = 0, reg_count = 2 };
+  CTAL_fold_unrolled_consts(bld, 1); // proc_id == proc_count (1) MUST NOT fold!
+  #assert insts[1].op == CTIR_Op.CAST_CHK;
+  CTAL_fold_unrolled_consts(bld, fp0);
+  #assert insts[1].op == CTIR_Op.CONST_INT && insts[1].imm == 7;
+
+  // Sabotage separate "" vs "0", proc_id == 1 (inst_start > 0, pc > 0), and proc_id == proc_count
+  _ = CTIR_builder_init(bld);
+  _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt0[0..<0]);
+  _ = CTAL_emit_void1(bld, CTIR_Op.RET, -1);
+  _ = CTIR_end_proc(bld);
+  sp1 := CTIR_begin_proc(bld, CTIR_TypeTag.S8, pt0[0..<0]);
+  sz := CTIR_alloc_reg(bld, CTIR_TypeTag.S8);
+  _ = CTAL_emit0(bld, CTIR_Op.TX_BEGIN);
+  _ = CTAL_emit_imm(bld, CTIR_Op.CONST_INT, CTIR_TypeTag.S8, sz, 4);
+  _ = CTAL_emit0(bld, CTIR_Op.TX_COMMIT);
+  _ = CTAL_emit_void1(bld, CTIR_Op.RET, sz);
+  _ = CTIR_end_proc(bld);
+  procs[2] = procs[1];
+  CTAL_sabotage_ctir(bld, sp1, "");
+  #assert insts[2].imm == 4;
+  CTAL_sabotage_ctir(bld, sp1, "0");
+  #assert insts[2].imm == 4;
+  CTAL_sabotage_ctir(bld, 2, "1");
+  #assert insts[2].imm == 4;
+  CTAL_sabotage_ctir(bld, sp1, "1");
+  #assert insts[2].imm == 5;
+}
+
+#test "Exhaustive pin-down of observable defers, scratch capacities, direct expr errors, and AST refusals" {
+  ty: [20] AG_Type;
+  ty[1]  = AG_Type.{ kind = AG_KIND_VOID };
+  ty[2]  = AG_Type.{ kind = AG_KIND_BOOL, bits = 1 };
+  ty[3]  = AG_Type.{ kind = AG_KIND_STRING };
+  ty[7]  = AG_Type.{ kind = AG_KIND_FLOATING, bits = 64 };
+  ty[10] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 32 };
+  ty[11] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 64 };
+  ty[12] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = false, bits = 8 };
+  ty[14] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = false, bits = 32 };
+  ty[16] = AG_Type.{ kind = AG_KIND_ARRAY, elem = 10, length = 2 };
+  ty[17] = AG_Type.{ kind = AG_KIND_VIEW, elem = 10 };
+
+  procs: [8] CTIR_Proc;
+  insts: [256] CTIR_Inst;
+  rtypes: [128] CTIR_TypeTag;
+  mslots: [16] CTIR_MemSlot;
+  cargs: [32] int;
+  bst: [1] CTIR_BuildState;
+  bld := CTIR_Builder.{ procs = procs[..], insts = insts[..], reg_types = rtypes[..], mem_slots = mslots[..], call_args = cargs[..], state = bst[..] };
+  ew: [1] u64;
+  es: [1] CTIR_MemSlot;
+
+  // 1. Observable 2-defer LIFO order on (a) early return, (b) proc fallthrough, (c) inline fallthrough + 1-char each index `k`!
+  ndd: [48] AG_Node;
+  // vp(s: []s32, early: bool) -> void { defer { s[0] = s[0] * 2; } defer { s[0] += 3; } if early { return; } }
+  // Starting from s[0]=5: +3 -> 8, *2 -> 16! (If first defer skipped, s[0]==8; if all skipped, s[0]==5!)
+  ndd[1]  = AG_Node.{ kind = AG_TAG_PROC, type = 1, head = 2, b = 4, name = "vp" };
+  ndd[2]  = AG_Node.{ kind = AG_TAG_PARAM, type = 17, next = 3, name = "s" };
+  ndd[3]  = AG_Node.{ kind = AG_TAG_PARAM, type = 2, name = "early" };
+  ndd[4]  = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 5 };
+  ndd[5]  = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 6, next = 12 };
+  ndd[6]  = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_EQUAL, a = 10, c = 7 };
+  ndd[7]  = AG_Node.{ kind = AG_TAG_EXPR_INDEX, type = 10, a = 8, b = 9 };
+  ndd[8]  = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 17, name = "s" };
+  ndd[9]  = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 11, value = 0 };
+  ndd[10] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_STAR, type = 10, a = 7, b = 11 };
+  ndd[11] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 2 };
+  ndd[12] = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 13, next = 15 };
+  ndd[13] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 14, c = 7 };
+  ndd[14] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 3 };
+  ndd[15] = AG_Node.{ kind = AG_TAG_STMT_IF, a = 16, c = 17 };
+  ndd[16] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 2, name = "early" };
+  ndd[17] = AG_Node.{ kind = AG_TAG_STMT_RETURN };
+
+  // drv(early: bool) -> s32 { a := [2]s32.[5, 1]; vp(a[..], early); acc: s32; for v, k: a[..] { acc += v + cast(s32) k; } return acc; }
+  ndd[20] = AG_Node.{ kind = AG_TAG_PROC, type = 10, head = 21, b = 22, name = "drv" };
+  ndd[21] = AG_Node.{ kind = AG_TAG_PARAM, type = 2, name = "early" };
+  ndd[22] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 23 };
+  ndd[23] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 16, a = 24, name = "a", next = 27 };
+  ndd[24] = AG_Node.{ kind = AG_TAG_EXPR_ARRAY, type = 16, head = 25 };
+  ndd[25] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 5, next = 26 };
+  ndd[26] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 1 };
+  ndd[27] = AG_Node.{ kind = AG_TAG_STMT_EXPR, a = 28, next = 31 };
+  ndd[28] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 1, proc = 1, head = 29 };
+  ndd[29] = AG_Node.{ kind = AG_TAG_EXPR_SLICE, type = 17, a = 30, next = 16 };
+  ndd[30] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 16, name = "a" };
+  ndd[31] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, name = "acc", next = 32 };
+  ndd[32] = AG_Node.{ kind = AG_TAG_STMT_EACH, type = 10, a = 29, c = 33, name = "v", name2 = "k", next = 40 }; // 1-char name2="k"!
+  ndd[33] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_PLUS_EQ, a = 34, c = 39 };
+  ndd[34] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 10, a = 35, b = 36 };
+  ndd[35] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "v" };
+  ndd[36] = AG_Node.{ kind = AG_TAG_EXPR_CAST, type = 10, a = 37 };
+  ndd[37] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 11, name = "k" };
+  ndd[39] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "acc" };
+  ndd[40] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 39 };
+  #assert CTAL_lower_proc_closure(bld, ndd[..], ty[..], 20, false, false);
+  bt := [1] CTIR_Val.[CTIR_val_bool(true)];
+  bf := [1] CTIR_Val.[CTIR_val_bool(false)];
+  // a = [16, 1]: k=0 -> 16+0, k=1 -> 1+1 => 18!
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, bt[..], es[0..<0], ew[0..<0], 5000).ret_val.bits == 18;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, bf[..], es[0..<0], ew[0..<0], 5000).ret_val.bits == 18;
+
+  // Inline fallthrough 2-defer LIFO on scalar slice param `inl_ caller(s: []s32) -> s32 { vp_fall(s, false); return s[0]; }`
+  ndd[15] = AG_Node.{ kind = AG_TAG_STMT_BLOCK }; // remove `if early { return; }` so vp falls through!
+  ndd[41] = AG_Node.{ kind = AG_TAG_PROC, type = 10, head = 42, b = 43, name = "ic" };
+  ndd[42] = AG_Node.{ kind = AG_TAG_PARAM, type = 17, name = "s" };
+  ndd[43] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 44 };
+  ndd[44] = AG_Node.{ kind = AG_TAG_STMT_EXPR, a = 45, next = 47 };
+  ndd[45] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 1, proc = 1, head = 46 };
+  ndd[46] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 17, name = "s", next = 38 };
+  ndd[38] = AG_Node.{ kind = AG_TAG_EXPR_BOOL, type = 2, value = 0 };
+  ndd[47] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 7 };
+  #assert CTAL_lower_proc_closure(bld, ndd[..], ty[..], 41, false, true);
+  ms1 := [1] CTIR_MemSlot.[CTIR_MemSlot.{ elem_type = CTIR_TypeTag.S32, len = 1 }];
+  mw1 := [1] u64.[5];
+  as1 := [1] CTIR_Val.[CTIR_val_slice(0, 0, 1, CTIR_TypeTag.S32, false)];
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, as1[..], ms1[..], mw1[..], 5000).ret_val.bits == 16;
+
+  // 2. Direct CTAL_lower_expr -1 checks, rotr inst_count, collect_list, and tight scratch boundaries
+  loc2: [2] CTAL_Local;
+  def1: [1] int;
+  ex1: [1] int;
+  lf2: [2] int;
+  lb1: [1] CTAL_LoopBr;
+  pq1: [1] int;
+  sc2 := CTAL_Scratch.{ locals = loc2[..], defers = def1[..], inline_exits = ex1[..], loop_defer_floors = lf2[..], loop_brs = lb1[..], proc_queue = pq1[..] };
+  gs0 := [1] CTAL_GlobalState.[CTAL_GlobalState.{ unroll_loops = true }];
+  ps0 := [1] CTAL_ProcState.[CTAL_ProcState.{}];
+  _ = CTIR_builder_init(bld);
+  pt1 := [1] CTIR_TypeTag.[CTIR_TypeTag.S32];
+  _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt1[..]);
+  nde: [16] AG_Node;
+  nde[10] = AG_Node.{ kind = AG_TAG_PROC, type = 1, b = 11, name = "v0" };
+  nde[11] = AG_Node.{ kind = AG_TAG_STMT_BLOCK };
+  nde[12] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 1, proc = 10 };
+  #assert CTAL_lower_expr(bld, nde[..], ty[..], sc2, gs0[..], ps0[..], 12) == -1 && bst[0].ok;
+  // Inactive builder returns -1
+  CTIR_build_fail(bld);
+  #assert CTAL_lower_expr(bld, ndd[..], ty[..], sc2, gs0[..], ps0[..], 9) == -1;
+  // BINARY with bad rhs -> -1; CAST with bad lhs -> -1; CAST s32->slice -> !bst[0].ok; CALL with bad head=99 -> -1
+  nde[1] = AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 10, a = 2, b = 99 };
+  nde[2] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 1 };
+  nde[3] = AG_Node.{ kind = AG_TAG_EXPR_CAST, type = 10, a = 99 };
+  nde[4] = AG_Node.{ kind = AG_TAG_EXPR_CAST, type = 17, a = 2 };
+  nde[5] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 10, head = 99 };
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt1[..]);
+  #assert CTAL_lower_expr(bld, nde[..], ty[..], sc2, gs0[..], ps0[..], 1) == -1;
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt1[..]);
+  #assert CTAL_lower_expr(bld, nde[..], ty[..], sc2, gs0[..], ps0[..], 3) == -1;
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt1[..]);
+  #assert CTAL_lower_expr(bld, nde[..], ty[..], sc2, gs0[..], ps0[..], 4) == -1 && !bst[0].ok;
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt1[..]);
+  #assert CTAL_lower_expr(bld, nde[..], ty[..], sc2, gs0[..], ps0[..], 5) == -1;
+  // collect_list overflow (2 valid nodes into 1-slot buffer)
+  nde[6] = AG_Node.{ next = 7 };
+  nde[7] = AG_Node.{ next = 0 };
+  out1: [1] int;
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt1[..]);
+  #assert CTAL_collect_list(bld, nde[..], 6, out1[..]) == -1 && !bst[0].ok;
+
+  // rotr(u32, u32) emits 11 insts (no CAST_TRUNC), rotl(u32, u8) emits 12 insts (with CAST_TRUNC)
+  ndr: [8] AG_Node;
+  ndr[1] = AG_Node.{ kind = AG_TAG_PROC, type = 14, head = 2, b = 4, name = "r" };
+  ndr[2] = AG_Node.{ kind = AG_TAG_PARAM, type = 14, next = 3, name = "a" };
+  ndr[3] = AG_Node.{ kind = AG_TAG_PARAM, type = 14, name = "b" };
+  ndr[4] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 5 };
+  ndr[5] = AG_Node.{ kind = AG_TAG_EXPR_CALL, byte_intrinsic = CTAL_BI_ROTR, type = 14, head = 6 };
+  ndr[6] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 14, name = "a", next = 7 };
+  ndr[7] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 14, name = "b" };
+  #assert CTAL_lower_proc_closure(bld, ndr[..], ty[..], 1, false, false) && procs[0].inst_count == 9;
+}
+
+#test "Tight scratch overflow and malformed AST/proc refusal pin-down" {
+  ty: [20] AG_Type;
+  ty[1]  = AG_Type.{ kind = AG_KIND_VOID };
+  ty[2]  = AG_Type.{ kind = AG_KIND_BOOL, bits = 1 };
+  ty[3]  = AG_Type.{ kind = AG_KIND_STRING };
+  ty[10] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 32 };
+  ty[11] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 64 };
+  ty[12] = AG_Type.{ kind = AG_KIND_INTEGER, is_signed = false, bits = 8 };
+  ty[16] = AG_Type.{ kind = AG_KIND_ARRAY, elem = 10, length = 2 };
+  ty[17] = AG_Type.{ kind = AG_KIND_VIEW, elem = 10 };
+  ty[18] = AG_Type.{ kind = AG_KIND_VIEW, elem = 17 }; // [][]s32 -> element is SLICE (non-scalar)!
+
+  procs: [8] CTIR_Proc;
+  insts: [256] CTIR_Inst;
+  rtypes: [128] CTIR_TypeTag;
+  mslots: [16] CTIR_MemSlot;
+  cargs: [32] int;
+  bst: [1] CTIR_BuildState;
+  bld := CTIR_Builder.{ procs = procs[..], insts = insts[..], reg_types = rtypes[..], mem_slots = mslots[..], call_args = cargs[..], state = bst[..] };
+
+  loc2: [2] CTAL_Local;
+  def1: [1] int;
+  ex1: [1] int;
+  lf2: [2] int;
+  lb1: [1] CTAL_LoopBr;
+  pq1: [1] int;
+  sc2 := CTAL_Scratch.{ locals = loc2[..], defers = def1[..], inline_exits = ex1[..], loop_defer_floors = lf2[..], loop_brs = lb1[..], proc_queue = pq1[..] };
+
+  // Empty builder state fails CTIR_builder_init; empty proc_queue fails CTAL_intern_proc; 0-len procs fails CTIR_begin_proc
+  bld_empty := CTIR_Builder.{ procs = procs[..], insts = insts[..], reg_types = rtypes[..], mem_slots = mslots[..], call_args = cargs[..], state = bst[0..<0] };
+  nd: [48] AG_Node;
+  nd[1] = AG_Node.{ kind = AG_TAG_PROC, type = 1, b = 2, name = "p" };
+  nd[2] = AG_Node.{ kind = AG_TAG_STMT_BLOCK };
+  #assert !CTAL_lower_closure_buf(bld_empty, nd[..], ty[..], 1, false, false, sc2);
+  sc_nopq := CTAL_Scratch.{ locals = loc2[..], defers = def1[..], inline_exits = ex1[..], loop_defer_floors = lf2[..], loop_brs = lb1[..], proc_queue = pq1[0..<0] };
+  #assert !CTAL_lower_closure_buf(bld, nd[..], ty[..], 1, false, false, sc_nopq);
+  #assert !CTAL_lower_closure_buf(bld, nd[..], ty[..], 0, false, true, sc2); // !proc_lowerable in unroll_for_tv
+  bld_nopr := CTIR_Builder.{ procs = procs[0..<0], insts = insts[..], reg_types = rtypes[..], mem_slots = mslots[..], call_args = cargs[..], state = bst[..] };
+  #assert !CTAL_lower_closure_buf(bld_nopr, nd[..], ty[..], 1, false, true, sc2);
+
+  // Caller -> callee with proc_queue len 1 fails cid == -1; wrong arg count fails CTIR_validate_module (m.procs.count >= 1 && !ok)!
+  nd[3] = AG_Node.{ kind = AG_TAG_PROC, type = 1, b = 4, name = "caller" };
+  nd[4] = AG_Node.{ kind = AG_TAG_STMT_EXPR, a = 5 };
+  nd[5] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 1, proc = 1 };
+  #assert !CTAL_lower_closure_buf(bld, nd[..], ty[..], 3, false, false, sc2);
+  nd[1].head = 6;
+  nd[6] = AG_Node.{ kind = AG_TAG_PARAM, type = 10, name = "x" };
+  #assert !CTAL_lower_proc_closure(bld, nd[..], ty[..], 3, false, false); // caller passes 0 args to 1-param vp!
+
+  // Bad call flags: byte_intrinsic=99 with valid proc, BUILTIN_PRINT with valid proc, proc=0
+  nd[1].head = 0;
+  nd[5] = AG_Node.{ kind = AG_TAG_EXPR_CALL, byte_intrinsic = 99, type = 1, proc = 1 };
+  #assert !CTAL_lower_proc_closure(bld, nd[..], ty[..], 3, false, false);
+  nd[5] = AG_Node.{ kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, type = 1, proc = 1 };
+  #assert !CTAL_lower_proc_closure(bld, nd[..], ty[..], 3, false, false);
+  nd[5] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 1, proc = 0 };
+  #assert !CTAL_lower_proc_closure(bld, nd[..], ty[..], 3, false, false);
+
+  // locals len 2: 2 vars succeed (kills += 2), 3 vars fail (kills >= -> > and fail removal)!
+  nd[3] = AG_Node.{ kind = AG_TAG_PROC, type = 1, b = 7, name = "loc" };
+  nd[7] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 8 };
+  nd[8] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, name = "v1", next = 9 };
+  nd[9] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, name = "v2" };
+  #assert CTAL_lower_closure_buf(bld, nd[..], ty[..], 3, false, false, sc2);
+  nd[9].next = 10;
+  nd[10] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, name = "v3" };
+  #assert !CTAL_lower_closure_buf(bld, nd[..], ty[..], 3, false, false, sc2);
+
+  // defers len 1: 2 defers fail; inline_exits len 1: 2 inline returns fail; loop_brs len 1: 2 breaks fail
+  nd[8] = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 2, next = 9 };
+  nd[9] = AG_Node.{ kind = AG_TAG_STMT_DEFER, c = 2 };
+  #assert !CTAL_lower_closure_buf(bld, nd[..], ty[..], 3, false, false, sc2);
+
+  nd[1] = AG_Node.{ kind = AG_TAG_PROC, type = 1, head = 6, b = 11, name = "ir2" };
+  nd[6] = AG_Node.{ kind = AG_TAG_PARAM, type = 2, name = "c" };
+  nd[11] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 12 };
+  nd[12] = AG_Node.{ kind = AG_TAG_STMT_IF, a = 13, c = 14, next = 14 };
+  nd[13] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 2, name = "c" };
+  nd[14] = AG_Node.{ kind = AG_TAG_STMT_RETURN };
+  nd[8] = AG_Node.{ kind = AG_TAG_STMT_EXPR, a = 15 };
+  nd[15] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 1, proc = 1, head = 16 };
+  nd[16] = AG_Node.{ kind = AG_TAG_EXPR_BOOL, type = 2, value = 1 };
+  #assert !CTAL_lower_closure_buf(bld, nd[..], ty[..], 3, false, true, sc2);
+
+  // loop_brs len 1: 2 breaks fail; loop_defer_floors len 2: 2 sequential 2-deep loops succeed (kills +=2 and -=->+=), 3-deep fails!
+  nd[8] = AG_Node.{ kind = AG_TAG_STMT_WHILE, a = 16, c = 17 };
+  nd[17] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 18 };
+  nd[18] = AG_Node.{ kind = AG_TAG_STMT_IF, a = 16, c = 19, next = 19 };
+  nd[19] = AG_Node.{ kind = AG_TAG_STMT_BREAK };
+  #assert !CTAL_lower_closure_buf(bld, nd[..], ty[..], 3, false, false, sc2);
+
+  nd[8] = AG_Node.{ kind = AG_TAG_STMT_WHILE, a = 16, c = 20, next = 21 };
+  nd[20] = AG_Node.{ kind = AG_TAG_STMT_WHILE, a = 16, c = 2 };
+  nd[21] = AG_Node.{ kind = AG_TAG_STMT_WHILE, a = 16, c = 20 };
+  #assert CTAL_lower_closure_buf(bld, nd[..], ty[..], 3, false, false, sc2);
+  sc_lf1 := CTAL_Scratch.{ locals = loc2[..], defers = def1[..], inline_exits = ex1[..], loop_defer_floors = lf2[0..<1], loop_brs = lb1[..], proc_queue = pq1[..] };
+  #assert !CTAL_lower_closure_buf(bld, nd[..], ty[..], 3, false, false, sc_lf1);
+
+  // Proc header refusals directly on CTAL_lower_proc_body
+  gs_tv := [1] CTAL_GlobalState.[CTAL_GlobalState.{ unroll_loops = true }];
+  ndp: [40] AG_Node;
+  ndp[1] = AG_Node.{ kind = AG_TAG_PROC, type = 0, b = 2 };
+  ndp[2] = AG_Node.{ kind = AG_TAG_STMT_BLOCK };
+  _ = CTIR_builder_init(bld);
+  #assert !CTAL_lower_proc_body(bld, ndp[..], ty[..], sc2, gs_tv[..], 0);
+  _ = CTIR_builder_init(bld);
+  #assert !CTAL_lower_proc_body(bld, ndp[..], ty[..], sc2, gs_tv[..], 1);
+  ndp[1] = AG_Node.{ kind = AG_TAG_PROC, type = 1, head = 99, b = 2 };
+  _ = CTIR_builder_init(bld);
+  #assert !CTAL_lower_proc_body(bld, ndp[..], ty[..], sc2, gs_tv[..], 1);
+  for pi: 0..<33 {
+    ndp[3 + pi] = AG_Node.{ kind = AG_TAG_PARAM, type = 10, next = ifx pi < 31 then (4 + pi) else 0, name = "p" };
+  }
+  ndp[1].head = 3;
+  #assert CTAL_lower_proc_closure(bld, ndp[..], ty[..], 1, false, true);
+  ndp[34].next = 35;
+  _ = CTIR_builder_init(bld);
+  #assert !CTAL_lower_proc_body(bld, ndp[..], ty[..], sc2, gs_tv[..], 1);
+  ndp[1].head = 36;
+  ndp[36] = AG_Node.{ kind = AG_TAG_FIELD, type = 10 };
+  _ = CTIR_builder_init(bld);
+  #assert !CTAL_lower_proc_body(bld, ndp[..], ty[..], sc2, gs_tv[..], 1);
+  ndp[36] = AG_Node.{ kind = AG_TAG_PARAM, op = 1, type = 10 };
+  _ = CTIR_builder_init(bld);
+  #assert !CTAL_lower_proc_body(bld, ndp[..], ty[..], sc2, gs_tv[..], 1);
+  ndp[36] = AG_Node.{ kind = AG_TAG_PARAM, type = 1 };
+  _ = CTIR_builder_init(bld);
+  #assert !CTAL_lower_proc_body(bld, ndp[..], ty[..], sc2, gs_tv[..], 1);
+  ndp[1].head = 0;
+  _ = CTIR_builder_init(bld_nopr);
+  #assert !CTAL_lower_proc_body(bld_nopr, ndp[..], ty[..], sc2, gs_tv[..], 1);
+
+  // if/else (`s.d != 0`), cid == -1 builder fail, s.a = -1 in unrolled range, s.c = -1 in assign, direct STMT_EACH !bst[0].ok
+  ps_tmp := [1] CTAL_ProcState.[CTAL_ProcState.{}];
+  gs_reg := [1] CTAL_GlobalState.[CTAL_GlobalState.{ proc_cnt = 1 }];
+  pt0: [1] CTIR_TypeTag;
+  pq1[0] = 99;
+  ndp[37] = AG_Node.{ kind = AG_TAG_EXPR_CALL, type = 1, proc = 1 };
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt0[0..<0]);
+  #assert CTAL_lower_expr(bld, ndp[..], ty[..], sc2, gs_reg[..], ps_tmp[..], 37) == -1 && !bst[0].ok;
+
+  nd_ie: [16] AG_Node;
+  nd_ie[1] = AG_Node.{ kind = AG_TAG_PROC, type = 10, head = 2, b = 3, name = "ie" };
+  nd_ie[2] = AG_Node.{ kind = AG_TAG_PARAM, type = 2, name = "c" };
+  nd_ie[3] = AG_Node.{ kind = AG_TAG_STMT_IF, a = 4, c = 5, d = 7 };
+  nd_ie[4] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 2, name = "c" };
+  nd_ie[5] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 6 };
+  nd_ie[6] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 11 };
+  nd_ie[7] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 8 };
+  nd_ie[8] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 22 };
+  #assert CTAL_lower_proc_closure(bld, nd_ie[..], ty[..], 1, false, false);
+  bt := [1] CTIR_Val.[CTIR_val_bool(true)];
+  bf := [1] CTIR_Val.[CTIR_val_bool(false)];
+  ew: [1] u64;
+  es: [1] CTIR_MemSlot;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, bt[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 11;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, bf[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 22;
+  // Also fallthrough if/else (`has_join == true`): { x := 0; if c { x = 11; } else { x = 22; } return x; } and empty-then `if c {} else { x = 22; }`
+  nd_ie[3]  = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 9 };
+  nd_ie[9]  = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 10, name = "x", next = 10 };
+  nd_ie[10] = AG_Node.{ kind = AG_TAG_STMT_IF, a = 4, c = 11, d = 12, next = 14 };
+  nd_ie[11] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_EQUAL, a = 6, c = 13 };
+  nd_ie[12] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_EQUAL, a = 8, c = 13 };
+  nd_ie[13] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 10, name = "x" };
+  nd_ie[14] = AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 13 };
+  #assert CTAL_lower_proc_closure(bld, nd_ie[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, bt[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 11;
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, bf[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 22;
+  nd_ie[11] = AG_Node.{ kind = AG_TAG_STMT_BLOCK }; // t_end == t_pc!
+  #assert CTAL_lower_proc_closure(bld, nd_ie[..], ty[..], 1, false, false);
+  #assert CTIR_eval_proc(CTIR_built_module(bld), 0, bt[..], es[0..<0], ew[0..<0], 1000).ret_val.bits == 0;
+
+  // Malformed loop/block/var/assign/switch stmt refusals
+  nds2: [16] AG_Node;
+  nds2[1] = AG_Node.{ kind = AG_TAG_PROC, type = 1, b = 2 };
+  nds2[3] = AG_Node.{ kind = AG_TAG_EXPR_INT, type = 10, value = 0 };
+  nds2[4] = AG_Node.{ kind = AG_TAG_EXPR_BOOL, type = 2, value = 0 };
+  nds2[5] = AG_Node.{ kind = AG_TAG_STMT_BLOCK };
+  nds2[8] = AG_Node.{ kind = AG_TAG_EXPR_ARRAY, type = 16 };
+  nds2[9] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 16, name = "arr", next = 10 };
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_RANGE, type = 2, a = 3, b = 3, c = 5 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_RANGE, type = 10, a = -1, b = 3, c = 5 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, true);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_RANGE, type = 10, a = 3, b = -1, c = 5 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, true);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_RANGE, type = 10, a = 4, b = 3, c = 5 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, true);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_RANGE, type = 10, a = 3, b = 4, c = 5 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, true);
+  nds2[10] = AG_Node.{ kind = AG_TAG_EXPR_STRING, type = 3, name = "a" };
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_EACH, type = 12, a = 10, c = 5 };
+  gs_tv[0] = CTAL_GlobalState.{ unroll_loops = true };
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt0[0..<0]);
+  CTAL_lower_stmt(bld, nds2[..], ty[..], sc2, gs_tv[..], ps_tmp[..], 2);
+  #assert !bst[0].ok;
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_EACH, type = 17, a = 10, c = 5 };
+  gs_reg[0] = CTAL_GlobalState.{};
+  _ = CTIR_builder_init(bld); _ = CTIR_begin_proc(bld, CTIR_TypeTag.VOID, pt0[0..<0]);
+  CTAL_lower_stmt(bld, nds2[..], ty[..], sc2, gs_reg[..], ps_tmp[..], 2);
+  #assert !bst[0].ok;
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_EQUAL, a = 3, c = -1 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_BLOCK, head = 99 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 0 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 16, a = 99 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 16, a = 3 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+  nds2[6] = AG_Node.{ kind = AG_TAG_EXPR_ARRAY, type = 16, head = 99 };
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_VAR, type = 16, a = 6 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_EQUAL, a = 3, c = 0 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+  nds2[7] = AG_Node.{ kind = AG_TAG_EXPR_IDENT, type = 0, name = "x" };
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_EQUAL, a = 3, c = 7 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_ASSIGN, op = CTAL_TOK_EQUAL, a = 3, c = 3 };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+  nds2[2] = AG_Node.{ kind = AG_TAG_STMT_SWITCH };
+  #assert !CTAL_lower_proc_closure(bld, nds2[..], ty[..], 1, false, false);
+}

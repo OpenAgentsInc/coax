@@ -1,0 +1,417 @@
+// Bounded byte-buffer string/JSON formatters, C symbol mangler, C11 target-asm preparer,
+// C11 lockstep harness builder, and IEEE-754 bit equivalence for CTIR TV (#34, R25).
+// Every top-level declaration carries the CTET_ prefix.
+#load "parse_common.coax";
+#authority;
+
+CTET_StrBuf :: struct {
+  buf: [] u8;
+  pos: [] int;
+}
+
+CTET_sb_init :: (sb: CTET_StrBuf) #export_c #effects(writes, traps) {
+  sb.pos[0] = 0;
+}
+
+CTET_sb_ok :: (sb: CTET_StrBuf) -> bool #export_c #effects(reads, traps) {
+  return sb.pos[0] >= 0;
+}
+
+CTET_sb_view :: (sb: CTET_StrBuf) -> string #export_c #effects(reads, traps) {
+  if !CTET_sb_ok(sb) { return ""; }
+  return cast(string) sb.buf[0..<sb.pos[0]];
+}
+
+CTET_sb_byte :: (sb: CTET_StrBuf, ch: u8) #export_c #effects(reads, writes, traps) {
+  p := sb.pos[0];
+  if p < 0 { return; }
+  if p >= sb.buf.count {
+    sb.pos[0] = -1;
+    return;
+  }
+  sb.buf[p] = ch;
+  sb.pos[0] = p + 1;
+}
+
+CTET_sb_str :: (sb: CTET_StrBuf, s: string) #export_c #effects(reads, writes, traps) {
+  p := sb.pos[0];
+  if p < 0 { return; }
+  if s.count > sb.buf.count - p {
+    sb.pos[0] = -1;
+    return;
+  }
+  for i: 0..<s.count {
+    sb.buf[p + i] = s[i];
+  }
+  sb.pos[0] = p + s.count;
+}
+
+CTET_hex_char :: (nib: u64) -> u8 #effects(traps) {
+  d := nib & 15;
+  return ifx d < 10 then cast(u8) ('0' + d) else cast(u8) ('a' + (d - 10));
+}
+
+CTET_sb_u64 :: (sb: CTET_StrBuf, v: u64) #export_c #effects(reads, writes, traps) {
+  if v == 0 {
+    CTET_sb_byte(sb, '0');
+    return;
+  }
+  tmp: [20] u8;
+  n := 0;
+  x := v;
+  while x != 0 {
+    tmp[n] = cast(u8) ('0' + (x % 10));
+    n += 1;
+    x = x / 10;
+  }
+  while n > 0 {
+    n -= 1;
+    CTET_sb_byte(sb, tmp[n]);
+  }
+}
+
+CTET_sb_s64 :: (sb: CTET_StrBuf, v: s64) #export_c #effects(reads, writes, traps) {
+  if v < 0 {
+    CTET_sb_byte(sb, '-');
+    CTET_sb_u64(sb, sub_wrap(0, cast,trunc(u64) v));
+    return;
+  }
+  CTET_sb_u64(sb, cast(u64) v);
+}
+
+CTET_sb_hex_pad :: (sb: CTET_StrBuf, v: u64, digits: int) #export_c #effects(reads, writes, traps) {
+  i := digits;
+  while i > 0 {
+    i -= 1;
+    CTET_sb_byte(sb, CTET_hex_char(v >> (i * 4)));
+  }
+}
+
+CTET_sb_hex :: (sb: CTET_StrBuf, v: u64) #export_c #effects(reads, writes, traps) {
+  if v == 0 {
+    CTET_sb_byte(sb, '0');
+    return;
+  }
+  tmp: [16] u8;
+  n := 0;
+  x := v;
+  while x != 0 {
+    tmp[n] = CTET_hex_char(x);
+    n += 1;
+    x = x >> 4;
+  }
+  while n > 0 {
+    n -= 1;
+    CTET_sb_byte(sb, tmp[n]);
+  }
+}
+
+CTET_sb_json_str :: (sb: CTET_StrBuf, s: string) #export_c #effects(reads, writes, traps) {
+  CTET_sb_byte(sb, '"');
+  for i: 0..<s.count {
+    c := s[i];
+    if c == '"' {
+      CTET_sb_str(sb, "\\\"");
+    } else if c == '\\' {
+      CTET_sb_str(sb, "\\\\");
+    } else if c == '\n' {
+      CTET_sb_str(sb, "\\n");
+    } else if c == '\r' {
+      CTET_sb_str(sb, "\\r");
+    } else if c == '\t' {
+      CTET_sb_str(sb, "\\t");
+    } else if c < 32 {
+      CTET_sb_str(sb, "\\u00");
+      CTET_sb_hex_pad(sb, cast(u64) c, 2);
+    } else {
+      CTET_sb_byte(sb, c);
+    }
+  }
+  CTET_sb_byte(sb, '"');
+}
+
+CTET_proc_c_symbol :: (pn: AG_Node, sb: CTET_StrBuf) -> bool #export_c #effects(reads, writes, traps) {
+  if AG_has_flag(pn.flags, AG_F_FLAG) || AG_has_flag(pn.flags, AG_F_FLAG2) || pn.name2.count != 0 {
+    CTET_sb_str(sb, pn.name);
+    return CTET_sb_ok(sb);
+  }
+  if AG_has_flag(pn.flags, AG_F_COLLIDES) && pn.scope > 0 {
+    CTET_sb_str(sb, "coax_q");
+    CTET_sb_u64(sb, cast(u64) pn.scope);
+    CTET_sb_str(sb, "p_");
+  } else {
+    CTET_sb_str(sb, "coax_p_");
+  }
+  CTET_sb_str(sb, pn.name);
+  if pn.origin != 0 {
+    CTET_sb_str(sb, "__");
+    CTET_sb_str(sb, pn.key);
+  }
+  return CTET_sb_ok(sb);
+}
+
+CTET_find_coax_trap_span :: (c_src: string, out_span: [] int) -> bool #effects(reads, writes, traps) {
+  tp := CTP_find_str(c_src, "static void coax_trap(", 0);
+  if tp == -1 { tp = CTP_find_str(c_src, "static _Noreturn void coax_trap(", 0); }
+  if tp == -1 { return false; }
+  bo := CTP_find_byte(c_src, '{', tp);
+  if bo == -1 { return false; }
+  depth := 0;
+  for i: bo..<c_src.count {
+    if c_src[i] == '{' {
+      depth += 1;
+    } else if c_src[i] == '}' {
+      depth -= 1;
+      if depth == 0 {
+        out_span[0] = tp;
+        out_span[1] = i + 1;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+CTET_emit_unstatic_chunk :: (c_src: string, fn_sym: string, sb: CTET_StrBuf) #effects(reads, writes, traps) {
+  pos := 0;
+  while pos < c_src.count {
+    nl := CTP_find_byte(c_src, '\n', pos);
+    lend := ifx nl == -1 then c_src.count else (nl + 1);
+    line := c_src[pos..<lend];
+    if CTP_starts_with(line, "static ") {
+      rest := line[7..<line.count];
+      lp := CTP_find_byte(rest, '(', 0);
+      ns := lp - fn_sym.count;
+      if ns >= 2 && rest[ns - 1] == ' ' && rest[ns..<lp] == fn_sym {
+        line = rest;
+      }
+    }
+    CTET_sb_str(sb, line);
+    pos = lend;
+  }
+}
+
+CTET_prepare_target_c :: (c_src: string, fn_sym: string, sb: CTET_StrBuf) -> bool #export_c #effects(reads, writes, traps) {
+  span: [2] int;
+  if CTET_find_coax_trap_span(c_src, span[..]) {
+    CTET_emit_unstatic_chunk(c_src[0..<span[0]], fn_sym, sb);
+    CTET_sb_str(sb, "extern _Noreturn void coax_trap(const char *what, int32_t line);");
+    CTET_emit_unstatic_chunk(c_src[span[1]..<c_src.count], fn_sym, sb);
+  } else {
+    CTET_emit_unstatic_chunk(c_src, fn_sym, sb);
+  }
+  return CTET_sb_ok(sb);
+}
+
+CTET_prepare_lockstep_c_prefix :: (c_src: string, sb: CTET_StrBuf) -> bool #export_c #effects(reads, writes, traps) {
+  span: [2] int;
+  CTET_sb_str(sb, "#include <setjmp.h>\nstatic jmp_buf coax_ls_jb;\n");
+  if CTET_find_coax_trap_span(c_src, span[..]) {
+    CTET_sb_str(sb, c_src[0..<span[0]]);
+    CTET_sb_str(sb, "static _Noreturn void coax_trap(const char *what, int32_t line) { (void)what; (void)line; longjmp(coax_ls_jb, 1); }");
+    CTET_sb_str(sb, c_src[span[1]..<c_src.count]);
+  } else {
+    CTET_sb_str(sb, c_src);
+  }
+  CTET_sb_str(sb, "\nstatic float coax_ls_f32(uint32_t u){float f;memcpy(&f,&u,4);return f;}\n");
+  CTET_sb_str(sb, "static double coax_ls_f64(uint64_t u){double d;memcpy(&d,&u,8);return d;}\n");
+  CTET_sb_str(sb, "int main(void) {\n");
+  return CTET_sb_ok(sb);
+}
+
+CTET_c_int_type :: (t: CTIR_TypeTag) -> string #export_c #pure {
+  if t == CTIR_TypeTag.S8  { return "int8_t"; }
+  if t == CTIR_TypeTag.U8  { return "uint8_t"; }
+  if t == CTIR_TypeTag.S16 { return "int16_t"; }
+  if t == CTIR_TypeTag.U16 { return "uint16_t"; }
+  if t == CTIR_TypeTag.S32 { return "int32_t"; }
+  if t == CTIR_TypeTag.U32 { return "uint32_t"; }
+  if t == CTIR_TypeTag.S64 { return "int64_t"; }
+  return "uint64_t";
+}
+
+CTET_sb_c_scalar :: (sb: CTET_StrBuf, t: CTIR_TypeTag, raw: u64) #effects(reads, writes, traps) {
+  if t == CTIR_TypeTag.BOOL {
+    CTET_sb_str(sb, ifx raw != 0 then "(_Bool)1" else "(_Bool)0");
+    return;
+  }
+  if t == CTIR_TypeTag.F32 {
+    CTET_sb_str(sb, "coax_ls_f32(0x");
+    CTET_sb_hex_pad(sb, raw, 8);
+    CTET_sb_str(sb, "U)");
+    return;
+  }
+  if t == CTIR_TypeTag.F64 {
+    CTET_sb_str(sb, "coax_ls_f64(0x");
+    CTET_sb_hex_pad(sb, raw, 16);
+    CTET_sb_str(sb, "ULL)");
+    return;
+  }
+  CTET_sb_byte(sb, '(');
+  CTET_sb_str(sb, CTET_c_int_type(t));
+  CTET_sb_str(sb, ")0x");
+  CTET_sb_hex(sb, raw);
+  CTET_sb_str(sb, "ULL");
+}
+
+CTET_sb_call_expr :: (sb: CTET_StrBuf, fn_sym: string, ptags: [] const CTIR_TypeTag, args: [] const u64) #effects(reads, writes, traps) {
+  CTET_sb_str(sb, fn_sym);
+  CTET_sb_byte(sb, '(');
+  for a: 0..<args.count {
+    if a != 0 { CTET_sb_str(sb, ", "); }
+    CTET_sb_c_scalar(sb, ptags[a], args[a]);
+  }
+  CTET_sb_byte(sb, ')');
+}
+
+CTET_append_lockstep_probe :: (
+  sb: CTET_StrBuf,
+  fn_sym: string,
+  rtag: CTIR_TypeTag,
+  ptags: [] const CTIR_TypeTag,
+  args: [] const u64
+) -> bool #export_c #effects(reads, writes, traps) {
+  if ptags.count != args.count { return false; }
+  CTET_sb_str(sb, "  if (setjmp(coax_ls_jb) == 0) {\n    ");
+  if rtag == CTIR_TypeTag.VOID {
+    CTET_sb_call_expr(sb, fn_sym, ptags, args);
+    CTET_sb_str(sb, "; printf(\"0 0\\n\");\n");
+  } else if rtag == CTIR_TypeTag.F32 {
+    CTET_sb_str(sb, "float r = ");
+    CTET_sb_call_expr(sb, fn_sym, ptags, args);
+    CTET_sb_str(sb, "; uint32_t u = 0; memcpy(&u, &r, 4); printf(\"0 %llu\\n\", (unsigned long long)u);\n");
+  } else if rtag == CTIR_TypeTag.F64 {
+    CTET_sb_str(sb, "double r = ");
+    CTET_sb_call_expr(sb, fn_sym, ptags, args);
+    CTET_sb_str(sb, "; uint64_t u = 0; memcpy(&u, &r, 8); printf(\"0 %llu\\n\", (unsigned long long)u);\n");
+  } else {
+    CTET_sb_str(sb, "uint64_t r = ((uint64_t)(");
+    CTET_sb_call_expr(sb, fn_sym, ptags, args);
+    CTET_sb_str(sb, ")) & ");
+    CTET_sb_u64(sb, CTIR_width_mask(CTIR_type_bits(rtag)));
+    CTET_sb_str(sb, "ULL; printf(\"0 %llu\\n\", (unsigned long long)r);\n");
+  }
+  CTET_sb_str(sb, "  } else { printf(\"1 0\\n\"); }\n");
+  return CTET_sb_ok(sb);
+}
+
+CTET_finish_lockstep_c :: (sb: CTET_StrBuf) -> bool #export_c #effects(reads, writes, traps) {
+  CTET_sb_str(sb, "  return 0;\n}\n");
+  return CTET_sb_ok(sb);
+}
+
+CTET_is_nan_bits :: (is_f32: bool, bits: u64) -> bool #export_c #pure {
+  if is_f32 {
+    return (bits & 0x7f800000) == 0x7f800000 && (bits & 0x7fffff) != 0;
+  }
+  return (bits & 0x7ff0000000000000) == 0x7ff0000000000000 && (bits & 0xfffffffffffff) != 0;
+}
+
+CTET_bits_equiv :: (rtag: CTIR_TypeTag, a: u64, b_bits: u64) -> bool #export_c #effects(all) {
+  if rtag == CTIR_TypeTag.VOID { return true; }
+  if CTIR_type_is_float(rtag) {
+    f32_p := rtag == CTIR_TypeTag.F32;
+    return a == b_bits || (CTET_is_nan_bits(f32_p, a) && CTET_is_nan_bits(f32_p, b_bits));
+  }
+  return a == b_bits;
+}
+
+#test "Exact output and boundary pin-down for CTET_StrBuf, C symbol/preparer/lockstep, and NaN equivalence" {
+  buf: [4096] u8;
+  pos: [1] int;
+  sb := CTET_StrBuf.{ buf = buf[..], pos = pos[..] };
+
+  CTET_sb_init(sb);
+  #assert CTET_sb_ok(sb) && CTET_sb_view(sb) == "";
+  CTET_sb_u64(sb, 0); CTET_sb_byte(sb, ',');
+  CTET_sb_u64(sb, 10987654321); CTET_sb_byte(sb, ',');
+  CTET_sb_s64(sb, 0); CTET_sb_byte(sb, ',');
+  CTET_sb_s64(sb, -9223372036854775807 - 1); CTET_sb_byte(sb, ',');
+  CTET_sb_hex(sb, 0); CTET_sb_byte(sb, ',');
+  CTET_sb_hex(sb, 0x9abcdef012345678); CTET_sb_byte(sb, ',');
+  CTET_sb_hex_pad(sb, 0, 0);
+  CTET_sb_hex_pad(sb, 0xa9, 4);
+  #assert CTET_sb_view(sb) == "0,10987654321,0,-9223372036854775808,0,9abcdef012345678,00a9";
+
+  // JSON escaping exact string check
+  CTET_sb_init(sb);
+  raw_j: [9] u8;
+  raw_j[0] = '"'; raw_j[1] = '\\'; raw_j[2] = '\n'; raw_j[3] = '\r';
+  raw_j[4] = '\t'; raw_j[5] = 0; raw_j[6] = 31; raw_j[7] = 32; raw_j[8] = 'Z';
+  CTET_sb_json_str(sb, cast(string) raw_j[..]);
+  #assert CTET_sb_view(sb) == "\"\\\"\\\\\\n\\r\\t\\u0000\\u001f Z\"";
+
+  // Exact overflow checks
+  tb: [3] u8;
+  tp := [1] int.[0];
+  tsb := CTET_StrBuf.{ buf = tb[..], pos = tp[..] };
+  CTET_sb_str(tsb, "abc");
+  #assert CTET_sb_ok(tsb) && CTET_sb_view(tsb) == "abc";
+  CTET_sb_byte(tsb, 'x');
+  #assert !CTET_sb_ok(tsb) && tp[0] == -1 && CTET_sb_view(tsb) == "";
+  CTET_sb_byte(tsb, 'y');
+  CTET_sb_str(tsb, "z");
+  #assert tp[0] == -1;
+  CTET_sb_init(tsb);
+  CTET_sb_str(tsb, "ab");
+  CTET_sb_str(tsb, "cd");
+  #assert !CTET_sb_ok(tsb) && tp[0] == -1;
+
+  // C symbol mangling + overflow check
+  CTET_sb_init(sb);
+  #assert CTET_proc_c_symbol(AG_Node.{ flags = AG_F_FLAG, name = "e1" }, sb) && CTET_sb_view(sb) == "e1";
+  CTET_sb_init(sb);
+  #assert CTET_proc_c_symbol(AG_Node.{ flags = AG_F_FLAG2, name = "e2" }, sb) && CTET_sb_view(sb) == "e2";
+  CTET_sb_init(sb);
+  #assert CTET_proc_c_symbol(AG_Node.{ name = "e3", name2 = "s" }, sb) && CTET_sb_view(sb) == "e3";
+  CTET_sb_init(sb);
+  #assert CTET_proc_c_symbol(AG_Node.{ flags = AG_F_COLLIDES, scope = 0, name = "p0" }, sb) && CTET_sb_view(sb) == "coax_p_p0";
+  CTET_sb_init(sb);
+  #assert CTET_proc_c_symbol(AG_Node.{ scope = 2, name = "p1" }, sb) && CTET_sb_view(sb) == "coax_p_p1";
+  CTET_sb_init(sb);
+  #assert CTET_proc_c_symbol(AG_Node.{ flags = AG_F_COLLIDES, scope = 1, origin = 4, name = "g", key = "u8" }, sb) && CTET_sb_view(sb) == "coax_q1p_g__u8";
+  CTET_sb_init(tsb);
+  #assert !CTET_proc_c_symbol(AG_Node.{ name = "toolong" }, tsb);
+
+  // Target C preparer exact output (at index 0 for both trap headers, leading \n, sp==9 boundary, nested braces, EOF without \n)
+  c1 := "\nint a; static void coax_trap(const char *w, int32_t l) { if (w) { abort(); } }\nstatic t t(void){}\nstatic int t(void){}\nstatic  t(void){}\nstatic ( t(void){}\nstatic txt(void){}\nstatic t tx(void){}\nstatic t t";
+  CTET_sb_init(sb);
+  #assert CTET_prepare_target_c(c1, "t", sb);
+  #assert CTET_sb_view(sb) == "\nint a; extern _Noreturn void coax_trap(const char *what, int32_t line);\nt t(void){}\nint t(void){}\nstatic  t(void){}\nstatic ( t(void){}\nstatic txt(void){}\nstatic t tx(void){}\nstatic t t";
+  CTET_sb_init(sb);
+  #assert CTET_prepare_target_c("static void coax_trap(int x){}", "t", sb) && CTET_sb_view(sb) == "extern _Noreturn void coax_trap(const char *what, int32_t line);";
+  CTET_sb_init(sb);
+  #assert CTET_prepare_target_c("static _Noreturn void coax_trap(int x){}", "t", sb) && CTET_sb_view(sb) == "extern _Noreturn void coax_trap(const char *what, int32_t line);";
+  // Malformed coax_trap (no '{' and unclosed '{') leaves source untouched
+  CTET_sb_init(sb);
+  #assert CTET_prepare_target_c("static void coax_trap(int x);", "fn", sb) && CTET_sb_view(sb) == "static void coax_trap(int x);";
+  CTET_sb_init(sb);
+  #assert CTET_prepare_target_c("static void coax_trap(int x) { abort();", "fn", sb) && CTET_sb_view(sb) == "static void coax_trap(int x) { abort();";
+
+  // Exact lockstep C output
+  CTET_sb_init(sb);
+  #assert CTET_prepare_lockstep_c_prefix("A;static _Noreturn void coax_trap(int x){abort();}B;", sb);
+  pt := [9] CTIR_TypeTag.[CTIR_TypeTag.BOOL, CTIR_TypeTag.BOOL, CTIR_TypeTag.S8, CTIR_TypeTag.U8, CTIR_TypeTag.S16, CTIR_TypeTag.U16, CTIR_TypeTag.S32, CTIR_TypeTag.U32, CTIR_TypeTag.S64];
+  av := [9] u64.[0, 2, 1, 2, 3, 4, 5, 6, 7];
+  #assert !CTET_append_lockstep_probe(sb, "f", CTIR_TypeTag.VOID, pt[0..<1], av[0..<2]);
+  #assert CTET_append_lockstep_probe(sb, "fv", CTIR_TypeTag.VOID, pt[..], av[..]);
+  pt2 := [3] CTIR_TypeTag.[CTIR_TypeTag.U64, CTIR_TypeTag.F32, CTIR_TypeTag.F64];
+  av2 := [3] u64.[0x10, 0x3fc00000, 0x3ff8000000000000];
+  #assert CTET_append_lockstep_probe(sb, "ff32", CTIR_TypeTag.F32, pt2[..], av2[..]);
+  #assert CTET_append_lockstep_probe(sb, "ff64", CTIR_TypeTag.F64, pt2[0..<0], av2[0..<0]);
+  #assert CTET_append_lockstep_probe(sb, "fu8", CTIR_TypeTag.U8, pt2[0..<0], av2[0..<0]);
+  #assert CTET_finish_lockstep_c(sb);
+  exp_ls := "#include <setjmp.h>\nstatic jmp_buf coax_ls_jb;\nA;static _Noreturn void coax_trap(const char *what, int32_t line) { (void)what; (void)line; longjmp(coax_ls_jb, 1); }B;\nstatic float coax_ls_f32(uint32_t u){float f;memcpy(&f,&u,4);return f;}\nstatic double coax_ls_f64(uint64_t u){double d;memcpy(&d,&u,8);return d;}\nint main(void) {\n  if (setjmp(coax_ls_jb) == 0) {\n    fv((_Bool)0, (_Bool)1, (int8_t)0x1ULL, (uint8_t)0x2ULL, (int16_t)0x3ULL, (uint16_t)0x4ULL, (int32_t)0x5ULL, (uint32_t)0x6ULL, (int64_t)0x7ULL); printf(\"0 0\\n\");\n  } else { printf(\"1 0\\n\"); }\n  if (setjmp(coax_ls_jb) == 0) {\n    float r = ff32((uint64_t)0x10ULL, coax_ls_f32(0x3fc00000U), coax_ls_f64(0x3ff8000000000000ULL)); uint32_t u = 0; memcpy(&u, &r, 4); printf(\"0 %llu\\n\", (unsigned long long)u);\n  } else { printf(\"1 0\\n\"); }\n  if (setjmp(coax_ls_jb) == 0) {\n    double r = ff64(); uint64_t u = 0; memcpy(&u, &r, 8); printf(\"0 %llu\\n\", (unsigned long long)u);\n  } else { printf(\"1 0\\n\"); }\n  if (setjmp(coax_ls_jb) == 0) {\n    uint64_t r = ((uint64_t)(fu8())) & 255ULL; printf(\"0 %llu\\n\", (unsigned long long)r);\n  } else { printf(\"1 0\\n\"); }\n  return 0;\n}\n";
+  #assert CTET_sb_view(sb) == exp_ls;
+
+  CTET_sb_init(sb);
+  #assert CTET_prepare_lockstep_c_prefix("Z;", sb) && CTP_starts_with(CTET_sb_view(sb), "#include <setjmp.h>\nstatic jmp_buf coax_ls_jb;\nZ;\n");
+
+  // NaN & bit equivalence exact exponent/mantissa boundaries
+  #assert !CTET_is_nan_bits(true, 0x7f800000) && !CTET_is_nan_bits(true, 0x7f000001) && CTET_is_nan_bits(true, 0x7f800001) && CTET_is_nan_bits(true, 0xffc00000);
+  #assert !CTET_is_nan_bits(false, 0x7ff0000000000000) && !CTET_is_nan_bits(false, 0x7fe0000000000001) && CTET_is_nan_bits(false, 0x7ff0000000000001) && CTET_is_nan_bits(false, 0xfff8000000000000);
+  #assert CTET_bits_equiv(CTIR_TypeTag.VOID, 1, 2) && CTET_bits_equiv(CTIR_TypeTag.S32, 9, 9) && !CTET_bits_equiv(CTIR_TypeTag.S32, 9, 8);
+  #assert CTET_bits_equiv(CTIR_TypeTag.F32, 0x3f800000, 0x3f800000) && !CTET_bits_equiv(CTIR_TypeTag.F32, 0x3f800000, 0xbf800000);
+  #assert CTET_bits_equiv(CTIR_TypeTag.F32, 0x7f800001, 0xffc00000) && !CTET_bits_equiv(CTIR_TypeTag.F32, 0x7f800001, 0x7f800000) && !CTET_bits_equiv(CTIR_TypeTag.F32, 0x7f800000, 0x7f800001);
+  #assert CTET_bits_equiv(CTIR_TypeTag.F64, 0x7ff0000000000001, 0xfff8000000000000) && !CTET_bits_equiv(CTIR_TypeTag.F64, 0x7ff0000000000001, 0x7ff0000000000000);
+}

@@ -301,6 +301,7 @@ unit_concurrency() {
 unit_ctir_tv() {
   "$COAX" test lib/compiler/ctir/tv_ptx.coax --library &&
     "$COAX" test lib/compiler/ctir/tv_spirv.coax --library &&
+    "$COAX" test lib/compiler/ctir/driver.coax --library &&
     COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/ctir_tv.py
 }
 unit_wire_checks() { "$COAX" test tests/proto/runtime.coax; }

@@ -4433,9 +4433,96 @@ static void report_stale_compiler() {
           root.string().c_str(), root.string().c_str());
 }
 
-}  // namespace coax
-#include "ctir_tv.cpp"
-namespace coax {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+namespace ctir_tv {
+struct CtirBuf {
+  std::vector<coax_t_CTIR_Proc> p; std::vector<coax_t_CTIR_Inst> i; std::vector<coax_t_CTIR_TypeTag> r; std::vector<coax_t_CTIR_MemSlot> m; std::vector<int64_t> c; coax_t_CTIR_BuildState st{};
+  CtirBuf() : p(128), i(4096), r(4096), m(128), c(1024) {}
+  coax_t_CTIR_Builder b() { return {{p.data(), 128}, {i.data(), 4096}, {r.data(), 4096}, {m.data(), 128}, {c.data(), 1024}, {&st, 1}}; }
+};
+struct DynSb {
+  std::vector<uint8_t> buf; int64_t pos = 0; explicit DynSb(size_t n = 4096) : buf(n) {}
+  coax_t_CTET_StrBuf sb() { return {{buf.data(), (int64_t)buf.size()}, {&pos, 1}}; } coax_string view() { return CTET_sb_view(sb()); }
+  std::string str() { coax_string v = view(); return v.count > 0 ? std::string(v.data, (size_t)v.count) : std::string(); }
+};
+static coax_string cs(const std::string &s) { return {s.data(), (int64_t)s.size()}; } static coax_string cs(Str s) { return {s.data, s.count}; }
+static std::string ss(coax_string s) { return s.count > 0 ? std::string(s.data, (size_t)s.count) : std::string(); }
+static coax_string env_cs(const char *k) { const char *v = getenv(k); return v ? coax_string{v, (int64_t)strlen(v)} : coax_string{nullptr, 0}; }
+static std::string tv_tmp() { const char *t = getenv("TMPDIR"); std::string d = std::string(t && *t ? t : "/tmp") + "/coax-tv-XXXXXX"; return mkdtemp(&d[0]) ? d : ""; }
+static double bits_to_fp(uint32_t w, uint64_t raw) { if (w == 32) { uint32_t u = (uint32_t)raw; float f = 0; memcpy(&f, &u, 4); return f; } double d = 0; memcpy(&d, &raw, 8); return d; }
+static uint64_t fp_to_bits(uint32_t w, double d) { if (w == 32) { float f = (float)d; uint32_t u = 0; memcpy(&u, &f, 4); return u; } uint64_t u = 0; memcpy(&u, &d, 8); return u; }
+static bool run_cap(const std::vector<std::string> &args, const std::string &in_p, std::string *out) {
+  std::string op = in_p + ".cap"; std::vector<char *> av; for (const auto &a : args) av.push_back((char *)a.c_str()); av.push_back(nullptr);
+  posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa); posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, op.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600); posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  pid_t pid = 0; int err = posix_spawnp(&pid, av[0], &fa, nullptr, av.data(), environ), st = 0; posix_spawn_file_actions_destroy(&fa);
+  if (!err) while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) { err = 1; break; }
+  bool ok = !err && WIFEXITED(st) && WEXITSTATUS(st) == 0 && read_record(op, out); unlink(op.c_str()); return ok;
+}
+static void sync_ag(File *f) {
+  auto *in = f ? f->check_input.get() : nullptr; if (!in) return;
+  for (size_t id = 1; id < in->objects.size() && id < in->ag_nodes.size(); ++id) {
+    auto &an = in->ag_nodes[id]; if (an.kind < 16 || an.kind > 39 || !in->objects[id]) continue;
+    const auto *e = (const Expr *)in->objects[id]; uint32_t nk = e->kind == ExprKind::hole ? 87u : (uint32_t)e->kind + 16u;
+    if (nk != an.kind || an.value != e->int_value || (e->type && an.type != e->type->ck_id)) { if (nk != an.kind) an.a = an.b = an.c = 0; an.kind = nk; an.value = e->int_value; if (e->type) an.type = e->type->ck_id; memcpy(&an.floating, &e->float_value, 8); an.name = {e->text.data, e->text.count}; }
+  } }
+static bool verify_ctir_lockstep_file(File *file, EmitOptions opts, bool run_c11) {
+  opts.wrapping = false; sync_ag(file); auto nodes = file_ag_nodes(file); auto types = file_ag_types(file);
+  coax_string sab = env_cs("COAX_SABOTAGE_CTIR"); if (!sab.count) sab = env_cs("COAX_CTIR_SABOTAGE");
+  CtirBuf cb; DynSb msg(1024); bool all_ok = true, any_w = false; std::vector<bool> want((size_t)file->checks.count, false);
+  for (int32_t i = 0; i < file->checks.count; ++i) if (!file->checks[i]->forall) want[(size_t)i] = any_w = true;
+  if (any_w && run_c11 && (g_native.file != file || g_native.results.size() != (size_t)file->checks.count)) native_run(file, want, TEST_STEPS, true);
+  for (int32_t i = 0; i < file->checks.count; ++i) {
+    CheckDecl *c = file->checks[i]; if (c->forall || !c->proc) continue;
+    CheckOutcome ev = run_check(file, c, c->steps ? c->steps : TEST_STEPS, false); if (ev.over_budget) continue;
+    bool hc = g_native.file == file && (size_t)i < g_native.results.size() && (g_native.results[(size_t)i].state == NativeResult::passed || g_native.results[(size_t)i].state == NativeResult::trapped);
+    if (!CTVD_check_test_lockstep(cb.b(), nodes, types, c->proc->ck_id, cs(c->name), sab, ev.passed, hc, hc && g_native.results[(size_t)i].state == NativeResult::passed, 1000000, msg.sb())) { error_at(file->src, c->loc, "E0720", msg.str()); all_ok = false; } }
+  EmitOptions copts = opts; copts.library = true; std::string base_c = run_c11 ? emit_c(file, copts) : ""; DynSb ls_c(base_c.size() + 65536); if (run_c11) CTET_prepare_lockstep_c_prefix(cs(base_c), ls_c.sb());
+  size_t cap = (size_t)file->procs.count * 4 + 4; std::vector<coax_t_CTIR_TypeTag> prt(cap); std::unique_ptr<bool[]> ptr(new bool[cap]()); std::vector<uint64_t> pbt(cap); std::vector<int64_t> pnd(cap); int64_t pcnt = 0;
+  coax_t_CTVD_ProbeStore store{{prt.data(), (int64_t)cap}, {ptr.get(), (int64_t)cap}, {pbt.data(), (int64_t)cap}, {pnd.data(), (int64_t)cap}, {&pcnt, 1}};
+  for (ProcDecl *p : file->procs) {
+    coax_t_CTP_ProcSig sig{}; int64_t np = CTVD_prep_probe_proc(cb.b(), nodes, types, p->ck_id, sab, {&sig, 1});
+    for (int64_t pi = 0; pi < np; ++pi) {
+      Evaluator ev{file}; ev.quiet = true; ev.max_steps = 200000; ev.ensure_slots(p); CtFrame fr; fr.procedure = p;
+      for (int64_t ai = 0; ai < sig.param_count; ++ai) { coax_t_CTIR_TypeTag pt = sig.param_tags.e[ai]; uint64_t raw = CTVD_probe_arg_bits(pt, pi, ai); Value v; if (CTIR_type_is_float(pt)) { v.type = p->params[(int32_t)ai].type; v.f = bits_to_fp(CTIR_type_bits(pt), raw); } else v = ev.scalar(p->params[(int32_t)ai].type, CTVD_probe_sbits(pt, raw)); fr.locals.push_back({p->params[(int32_t)ai].name, v, true}); }
+      Value rv; try { ev.stmt(p->body, fr, &rv); } catch (...) { ev.failed = true; } if (ev.failed && ev.fail_code == "E0400") continue;
+      uint32_t rw = CTIR_type_bits(sig.ret_tag); uint64_t eb = (ev.failed || !rw) ? 0 : (CTIR_type_is_float(sig.ret_tag) ? fp_to_bits(rw, rv.f) : (rv.bits & CTIR_width_mask(rw)));
+      if (CTVD_eval_and_record_probe(CTIR_built_module(cb.b()), nodes.data[p->ck_id], p->ck_id, sig, pi, ev.failed, eb, 200000, ls_c.sb(), store, msg.sb()) < 0) { error_at(file->src, p->loc, "E0720", msg.str()); all_ok = false; } } }
+  std::string dir = (run_c11 && pcnt > 0 && all_ok && CTET_finish_lockstep_c(ls_c.sb())) ? tv_tmp() : "", out_txt, cc_b = getenv("COAX_CC") && *getenv("COAX_CC") ? getenv("COAX_CC") : "cc";
+  if (!dir.empty()) { std::string cp = dir + "/ls.c", bp = dir + "/ls"; if (write_file(cp, ls_c.str()) && run_cap({cc_b, "-std=c11", "-O1", cp, "-lm", "-o", bp}, cp, &out_txt) && run_cap({bp}, bp, &out_txt)) { int64_t bad = CTVD_verify_c11_stdout(nodes, cs(out_txt), store, msg.sb()); if (bad >= 0) { auto l = nodes.data[pnd[(size_t)bad]].loc; error_at(file->src, {(int32_t)l.line, (int32_t)l.column, (int32_t)l.offset}, "E0720", msg.str()); all_ok = false; } } run_process({"rm", "-rf", dir}); }
+  return all_ok; }
+static int verify_codegen_cmd(const char *input, EmitOptions opts, const std::string &tv_tgt, const std::string &tv_proc, const std::string &emit_art, const std::string &art_in, const std::string &rec_path, int slice_len, bool fastmath, bool allow_fastmath) {
+  opts.library = true; Source src; Arena arena; File file;
+  if (!front_end(input, &src, &arena, &file, opts, 1)) { if (g_error_count && !g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s"); return 1; }
+  uint32_t tgts[5]{}; DynSb bad(256), msg(2048), rows(262144); int64_t nt = CTVD_parse_targets(cs(tv_tgt), {tgts, 5}, bad.sb());
+  if (nt <= 0 || ((!emit_art.empty() || !art_in.empty()) && nt != 1)) { fprintf(stderr, nt == 0 ? "coax: verify-codegen requires at least one --target\n" : (nt < 0 ? "coax: unknown verify-codegen target '%s' (expected llvm, arm64, x86_64, ptx, spirv, or all)\n" : "coax: --artifact / --emit-artifact requires a single --target\n"), bad.str().c_str()); return 1; }
+  bool ls_ok = verify_ctir_lockstep_file(&file, opts, true), all_ok = ls_ok, first_row = true, apple = false;
+#ifdef __APPLE__
+  apple = true;
+#endif
+  auto nodes = file_ag_nodes(&file); auto types = file_ag_types(&file); std::vector<ProcDecl *> procs;
+  for (ProcDecl *p : file.procs) if (p->ck_id > 0 && CTVD_proc_eligible(nodes.data[p->ck_id], cs(tv_proc))) procs.push_back(p);
+  if (procs.empty()) { error_at(&src, {1, 1, 0}, "E0721", tv_proc.empty() ? "no procedures eligible for translation validation" : "procedure '" + tv_proc + "' not found for translation validation"); return 1; }
+  std::string full_c = emit_c(&file, opts), tmp_dir = tv_tmp(), opt_fl = "-O" + std::to_string(CTVD_clamp_opt(opts.optimization)), clang_bin = ss(CTVD_pick_clang(env_cs("COAX_TV_CLANG"), env_cs("COAX_CC"), access("/usr/bin/clang", X_OK) == 0, access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0));
+  uint64_t max_steps = opts.prove_steps ? opts.prove_steps : 250000ULL; CtirBuf cb;
+  for (ProcDecl *p : procs) {
+    if (!CTAL_lower_proc_closure(cb.b(), nodes, types, p->ck_id, opts.wrapping, true)) { if (!tv_proc.empty()) { error_at(&src, p->loc, "E0721", "procedure '" + to_std(p->name) + "' exceeds bounded CTIR translation-validation subset"); all_ok = false; } continue; }
+    coax_t_CTIR_Module mod = CTIR_built_module(cb.b()); coax_t_CTP_ProcSig sig = CTP_proc_sig(nodes, types, p->ck_id, slice_len);
+    DynSb sym_s(512), prep_s(full_c.size() + 1024); CTET_proc_c_symbol(nodes.data[p->ck_id], sym_s.sb()); CTET_prepare_target_c(cs(full_c), sym_s.view(), prep_s.sb());
+    std::string c_path = tmp_dir + "/" + sym_s.str() + ".c"; write_file(c_path, prep_s.str());
+    for (int64_t ti = 0; ti < nt; ++ti) {
+      uint32_t t = tgts[ti]; std::string art; bool got = !art_in.empty() && read_record(art_in, &art);
+      if (art_in.empty() && t <= 2) { std::vector<std::string> cmd = {clang_bin, "-std=c11", opt_fl, "-fno-vectorize", "-fno-slp-vectorize", "-fno-stack-protector"}; if (fastmath) cmd.push_back("-ffast-math"); cmd.insert(cmd.end(), {ss(CTVD_clang_flag(t, apple)), "-S", c_path, "-o", "-"}); got = run_cap(cmd, c_path, &art); }
+      DynSb em_s(art.size() + 65536); bool ok = CTVD_run_tv_step(nodes, mod, sig, p->ck_id, t, !art_in.empty() || t <= 2, got, cs(art), sym_s.view(), fastmath, allow_fastmath, max_steps, opts.optimization, first_row, em_s.sb(), rows.sb(), msg.sb());
+      if (!emit_art.empty() && em_s.pos > 0) write_file(emit_art, em_s.str());
+      first_row = false; if (!ok) { all_ok = false; error_at(&src, p->loc, "E0721", msg.str()); } else if (!g_json_errors) fputs(msg.str().c_str(), stdout); } }
+  if (!tmp_dir.empty()) run_process({"rm", "-rf", tmp_dir});
+  DynSb rec(rows.str().size() + 1024); CTVD_finish_receipt(cs(std::string(input)), all_ok, ls_ok, opts.optimization, rows.view(), rec.sb());
+  if (!rec_path.empty()) write_file(rec_path, rec.str());
+  if (g_json_errors && !g_diagnostics_json) fwrite(rec.buf.data(), 1, (size_t)rec.pos, stdout);
+  if (!all_ok && g_error_count && !g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");
+  return all_ok ? 0 : 1; }
+}  // namespace ctir_tv
+#endif
 
 static int main_impl(int argc, char **argv) {
   g_cli_packages.clear();
@@ -5024,16 +5111,7 @@ static int main_impl(int argc, char **argv) {
   }
 #ifndef COAX_BOOTSTRAP_IMPORTER
   if (cmd == "verify-codegen") {
-    ctir_tv::TvCliOptions tvo;
-    tvo.target = tv_target;
-    tvo.proc_filter = tv_proc;
-    tvo.emit_artifact = tv_emit_art;
-    tvo.artifact_in = tv_art_in;
-    tvo.receipt_path = tv_receipt;
-    tvo.slice_len = tv_slice_len;
-    tvo.fastmath = tv_fastmath;
-    tvo.allow_fastmath = tv_allow_fastmath;
-    return ctir_tv::verify_codegen_cmd(input, opts, tvo);
+    return ctir_tv::verify_codegen_cmd(input, opts, tv_target, tv_proc, tv_emit_art, tv_art_in, tv_receipt, tv_slice_len, tv_fastmath, tv_allow_fastmath);
   }
 #endif
   if (cmd == "query") {

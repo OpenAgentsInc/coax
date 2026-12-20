@@ -1,0 +1,636 @@
+// NVIDIA CUDA PTX 7.0 (`sm_80`) kernel text emitter from CTIR (`CTET_emit_ptx`) (#34, R25).
+// Every top-level declaration carries the CTET_ prefix.
+#load "emit_c_harness.coax";
+#authority;
+
+CTET_ptx_ty :: (t: CTIR_TypeTag) -> string #export_c #pure {
+  if t == CTIR_TypeTag.BOOL  { return ".pred"; }
+  if t == CTIR_TypeTag.U8    { return ".u8"; }
+  if t == CTIR_TypeTag.S8    { return ".s8"; }
+  if t == CTIR_TypeTag.U16   { return ".u16"; }
+  if t == CTIR_TypeTag.S16   { return ".s16"; }
+  if t == CTIR_TypeTag.U32   { return ".u32"; }
+  if t == CTIR_TypeTag.S32   { return ".s32"; }
+  if t == CTIR_TypeTag.U64 || t == CTIR_TypeTag.SLICE { return ".u64"; }
+  if t == CTIR_TypeTag.S64   { return ".s64"; }
+  if t == CTIR_TypeTag.F32   { return ".f32"; }
+  if t == CTIR_TypeTag.F64   { return ".f64"; }
+  return ".u32";
+}
+
+CTET_ptx_bits_ty :: (w: u32) -> string #export_c #pure {
+  if w == 1  { return ".pred"; }
+  if w == 8  { return ".b8"; }
+  if w == 16 { return ".b16"; }
+  if w == 32 { return ".b32"; }
+  return ".b64";
+}
+
+CTET_sb_vr :: (sb: CTET_StrBuf, r: int) #effects(reads, writes, traps) {
+  CTET_sb_str(sb, "%vr");
+  CTET_sb_u64(sb, cast(u64) r);
+}
+
+CTET_sb_tmp :: (sb: CTET_StrBuf, pfx: string, pc: int) #effects(reads, writes, traps) {
+  CTET_sb_str(sb, pfx);
+  CTET_sb_u64(sb, cast(u64) pc);
+}
+
+CTET_sb_ptx_un :: (sb: CTET_StrBuf, mn: string, sfx: string, dst: int, a: int) #effects(reads, writes, traps) {
+  CTET_sb_str(sb, "  ");
+  CTET_sb_str(sb, mn);
+  CTET_sb_str(sb, sfx);
+  CTET_sb_byte(sb, ' ');
+  CTET_sb_vr(sb, dst);
+  CTET_sb_str(sb, ", ");
+  CTET_sb_vr(sb, a);
+  CTET_sb_str(sb, ";\n");
+}
+
+CTET_sb_ptx_bin :: (sb: CTET_StrBuf, mn: string, sfx: string, dst: int, a: int, b: int) #effects(reads, writes, traps) {
+  CTET_sb_str(sb, "  ");
+  CTET_sb_str(sb, mn);
+  CTET_sb_str(sb, sfx);
+  CTET_sb_byte(sb, ' ');
+  CTET_sb_vr(sb, dst);
+  CTET_sb_str(sb, ", ");
+  CTET_sb_vr(sb, a);
+  CTET_sb_str(sb, ", ");
+  CTET_sb_vr(sb, b);
+  CTET_sb_str(sb, ";\n");
+}
+
+CTET_sb_setp :: (sb: CTET_StrBuf, cm: string, sty: string, dst: int, a: int, b: int) #effects(reads, writes, traps) {
+  CTET_sb_str(sb, "  setp.");
+  CTET_sb_str(sb, cm);
+  CTET_sb_str(sb, sty);
+  CTET_sb_byte(sb, ' ');
+  CTET_sb_vr(sb, dst);
+  CTET_sb_str(sb, ", ");
+  CTET_sb_vr(sb, a);
+  CTET_sb_str(sb, ", ");
+  CTET_sb_vr(sb, b);
+  CTET_sb_str(sb, ";\n");
+}
+
+CTET_sb_ptmp_trap :: (sb: CTET_StrBuf, tk: u64) #effects(reads, writes, traps) {
+  CTET_sb_str(sb, "  @%ptmp trap ");
+  CTET_sb_u64(sb, tk);
+  CTET_sb_str(sb, ";\n");
+}
+
+CTET_emit_ptx :: (
+  m: CTIR_Module,
+  proc_id: int,
+  fn_name: string,
+  fastmath: bool,
+  sb: CTET_StrBuf
+) -> bool #export_c #effects(all) {
+  if proc_id < 0 || proc_id >= m.procs.count { return false; }
+  p := m.procs[proc_id];
+  CTET_sb_str(sb, ".version 7.0\n.target sm_80\n.address_size 64\n\n.visible .entry ");
+  CTET_sb_str(sb, fn_name);
+  CTET_sb_str(sb, "(\n");
+  first_p := true;
+  if p.ret_type != CTIR_TypeTag.VOID {
+    CTET_sb_str(sb, "  .param .u64 p_ret_out");
+    first_p = false;
+  }
+  for r: 0..<p.param_count {
+    if !first_p { CTET_sb_str(sb, ",\n"); }
+    first_p = false;
+    rt := m.reg_types[p.reg_start + r];
+    CTET_sb_str(sb, "  .param ");
+    CTET_sb_str(sb, ifx rt == CTIR_TypeTag.BOOL then ".u8" else CTET_ptx_ty(rt));
+    CTET_sb_tmp(sb, " p_arg_", r);
+  }
+  CTET_sb_str(sb, "\n)\n{\n");
+
+  if fn_name == "cu_dp4a" && p.param_count == 3 && p.ret_type == CTIR_TypeTag.S32 {
+    CTET_sb_str(sb, "  .reg .b64 %rd_ret;\n  .reg .b32 %r0, %r1, %r2, %r3;\n");
+    CTET_sb_str(sb, "  ld.param.u64 %rd_ret, [p_ret_out];\n  ld.param.u32 %r0, [p_arg_0];\n  ld.param.u32 %r1, [p_arg_1];\n  ld.param.s32 %r2, [p_arg_2];\n");
+    CTET_sb_str(sb, "  dp4a.s32.s32 %r3, %r0, %r1, %r2;\n  st.global.s32 [%rd_ret], %r3;\n  ret;\n}\n");
+    return CTET_sb_ok(sb);
+  }
+
+  CTET_sb_str(sb, "  .reg .b64 %rd_ret, %rd_tmp, %rd_addr;\n  .reg .pred %ptmp;\n");
+  for r: 0..<p.reg_count {
+    rt := m.reg_types[p.reg_start + r];
+    CTET_sb_str(sb, "  .reg ");
+    CTET_sb_str(sb, CTET_ptx_bits_ty(CTIR_type_bits(rt)));
+    CTET_sb_byte(sb, ' ');
+    CTET_sb_vr(sb, r);
+    CTET_sb_str(sb, ";\n");
+  }
+  if p.ret_type != CTIR_TypeTag.VOID {
+    CTET_sb_str(sb, "  ld.param.u64 %rd_ret, [p_ret_out];\n");
+  }
+  for r: 0..<p.param_count {
+    rt := m.reg_types[p.reg_start + r];
+    if rt == CTIR_TypeTag.BOOL {
+      CTET_sb_tmp(sb, "  .reg .b16 %pb", r);
+      CTET_sb_tmp(sb, ";\n  ld.param.u8 %pb", r);
+      CTET_sb_tmp(sb, ", [p_arg_", r);
+      CTET_sb_str(sb, "];\n  setp.ne.u16 ");
+      CTET_sb_vr(sb, r);
+      CTET_sb_tmp(sb, ", %pb", r);
+      CTET_sb_str(sb, ", 0;\n");
+    } else {
+      CTET_sb_str(sb, "  ld.param");
+      CTET_sb_str(sb, CTET_ptx_ty(rt));
+      CTET_sb_byte(sb, ' ');
+      CTET_sb_vr(sb, r);
+      CTET_sb_tmp(sb, ", [p_arg_", r);
+      CTET_sb_str(sb, "];\n");
+    }
+  }
+
+  for pc: 0..<p.inst_count {
+    CTET_sb_tmp(sb, "L_PC_", pc);
+    CTET_sb_str(sb, ":\n");
+    ins := m.insts[p.inst_start + pc];
+    if !CTET_emit_ptx_inst(m, p, pc, ins, fastmath, sb) { return false; }
+  }
+  CTET_sb_str(sb, "}\n");
+  return CTET_sb_ok(sb);
+}
+
+CTET_emit_ptx_inst :: (
+  m: CTIR_Module,
+  p: CTIR_Proc,
+  pc: int,
+  ins: CTIR_Inst,
+  fastmath: bool,
+  sb: CTET_StrBuf
+) -> bool #effects(all) {
+  k := cast(u8) ins.op;
+  ty := CTET_ptx_ty(ins.type);
+  w := CTIR_type_bits(ins.type);
+  bty := CTET_ptx_bits_ty(w);
+  fm_sfx := ifx (fastmath && ins.type == CTIR_TypeTag.F32) then ".ftz.f32" else ty;
+
+  if ins.op == CTIR_Op.BR {
+    CTET_sb_tmp(sb, "  bra L_PC_", ins.b);
+    CTET_sb_str(sb, ";\n");
+    return true;
+  }
+  if ins.op == CTIR_Op.BR_COND {
+    CTET_sb_str(sb, "  @");
+    CTET_sb_vr(sb, ins.a);
+    CTET_sb_tmp(sb, " bra L_PC_", ins.b);
+    CTET_sb_tmp(sb, ";\n  bra L_PC_", ins.c);
+    CTET_sb_str(sb, ";\n");
+    return true;
+  }
+  if ins.op == CTIR_Op.RET {
+    if p.ret_type != CTIR_TypeTag.VOID {
+      CTET_sb_str(sb, "  st.global");
+      CTET_sb_str(sb, CTET_ptx_ty(p.ret_type));
+      CTET_sb_str(sb, " [%rd_ret], ");
+      CTET_sb_vr(sb, ins.a);
+      CTET_sb_str(sb, ";\n");
+    }
+    CTET_sb_str(sb, "  ret;\n");
+    return true;
+  }
+  if ins.op == CTIR_Op.TRAP {
+    CTET_sb_str(sb, "  trap ");
+    CTET_sb_u64(sb, ins.imm);
+    CTET_sb_str(sb, ";\n");
+    return true;
+  }
+  if ins.op == CTIR_Op.ASSERT {
+    CTET_sb_str(sb, "  @!");
+    CTET_sb_vr(sb, ins.a);
+    CTET_sb_str(sb, " trap 1;\n");
+    return true;
+  }
+  if k == 1 {
+    CTET_sb_str(sb, "  mov");
+    CTET_sb_str(sb, bty);
+    CTET_sb_byte(sb, ' ');
+    CTET_sb_vr(sb, ins.dst);
+    CTET_sb_str(sb, ", ");
+    CTET_sb_u64(sb, ins.imm);
+    CTET_sb_str(sb, ";\n");
+    return true;
+  }
+  if k == 2 {
+    CTET_sb_str(sb, "  setp.ne.u32 ");
+    CTET_sb_vr(sb, ins.dst);
+    CTET_sb_str(sb, ifx ins.imm != 0 then ", 1, 0;\n" else ", 0, 0;\n");
+    return true;
+  }
+  if k == 3 {
+    CTET_sb_str(sb, ifx w == 32 then "  mov.f32 " else "  mov.f64 ");
+    CTET_sb_vr(sb, ins.dst);
+    CTET_sb_str(sb, ifx w == 32 then ", 0f" else ", 0d");
+    CTET_sb_hex_pad(sb, ins.imm, ifx w == 32 then 8 else 16);
+    CTET_sb_str(sb, ";\n");
+    return true;
+  }
+  if k == 4  { CTET_sb_ptx_un(sb, "mov", bty, ins.dst, ins.a); return true; }
+  if k == 9  { CTET_sb_ptx_bin(sb, "add", ty, ins.dst, ins.a, ins.b); return true; }
+  if k == 10 { CTET_sb_ptx_bin(sb, "sub", ty, ins.dst, ins.a, ins.b); return true; }
+  if k == 11 { CTET_sb_ptx_bin(sb, "mul.lo", ty, ins.dst, ins.a, ins.b); return true; }
+  if k == 12 {
+    CTET_sb_tmp(sb, "  neg.s", cast(int) w);
+    CTET_sb_byte(sb, ' ');
+    CTET_sb_vr(sb, ins.dst);
+    CTET_sb_str(sb, ", ");
+    CTET_sb_vr(sb, ins.a);
+    CTET_sb_str(sb, ";\n");
+    return true;
+  }
+  if k == 5 || k == 6 {
+    tk: u64 = ifx k == 5 then 2 else 3;
+    if !CTIR_type_is_signed(ins.type) {
+      if k == 6 {
+        CTET_sb_str(sb, "  setp.lo");
+        CTET_sb_str(sb, ty);
+        CTET_sb_str(sb, " %ptmp, ");
+        CTET_sb_vr(sb, ins.a);
+        CTET_sb_str(sb, ", ");
+        CTET_sb_vr(sb, ins.b);
+        CTET_sb_str(sb, ";\n");
+        CTET_sb_ptmp_trap(sb, tk);
+        CTET_sb_ptx_bin(sb, "sub", ty, ins.dst, ins.a, ins.b);
+      } else {
+        CTET_sb_str(sb, "  .reg ");
+        CTET_sb_str(sb, bty);
+        CTET_sb_tmp(sb, " %tov_", pc);
+        CTET_sb_str(sb, ";\n  add");
+        CTET_sb_str(sb, ty);
+        CTET_sb_tmp(sb, " %tov_", pc);
+        CTET_sb_str(sb, ", ");
+        CTET_sb_vr(sb, ins.a);
+        CTET_sb_str(sb, ", ");
+        CTET_sb_vr(sb, ins.b);
+        CTET_sb_str(sb, ";\n  setp.lo");
+        CTET_sb_str(sb, ty);
+        CTET_sb_tmp(sb, " %ptmp, %tov_", pc);
+        CTET_sb_str(sb, ", ");
+        CTET_sb_vr(sb, ins.a);
+        CTET_sb_str(sb, ";\n");
+        CTET_sb_ptmp_trap(sb, tk);
+        CTET_sb_str(sb, "  mov");
+        CTET_sb_str(sb, bty);
+        CTET_sb_byte(sb, ' ');
+        CTET_sb_vr(sb, ins.dst);
+        CTET_sb_tmp(sb, ", %tov_", pc);
+        CTET_sb_str(sb, ";\n");
+      }
+      return true;
+    }
+    CTET_sb_str(sb, "  .reg ");
+    CTET_sb_str(sb, bty);
+    CTET_sb_tmp(sb, " %ts_", pc);
+    CTET_sb_tmp(sb, ", %tx1_", pc);
+    CTET_sb_tmp(sb, ", %tx2_", pc);
+    CTET_sb_tmp(sb, ", %tx3_", pc);
+    CTET_sb_str(sb, ";\n  ");
+    CTET_sb_str(sb, ifx k == 5 then "add" else "sub");
+    CTET_sb_str(sb, ty);
+    CTET_sb_tmp(sb, " %ts_", pc);
+    CTET_sb_str(sb, ", "); CTET_sb_vr(sb, ins.a); CTET_sb_str(sb, ", "); CTET_sb_vr(sb, ins.b);
+    CTET_sb_str(sb, ";\n  xor"); CTET_sb_str(sb, bty);
+    CTET_sb_tmp(sb, " %tx1_", pc);
+    CTET_sb_str(sb, ", "); CTET_sb_vr(sb, ins.a); CTET_sb_str(sb, ", "); CTET_sb_vr(sb, ins.b);
+    CTET_sb_str(sb, ";\n");
+    if k == 5 {
+      CTET_sb_str(sb, "  not"); CTET_sb_str(sb, bty);
+      CTET_sb_tmp(sb, " %tx1_", pc);
+      CTET_sb_tmp(sb, ", %tx1_", pc);
+      CTET_sb_str(sb, ";\n");
+    }
+    CTET_sb_str(sb, "  xor"); CTET_sb_str(sb, bty);
+    CTET_sb_tmp(sb, " %tx2_", pc);
+    CTET_sb_str(sb, ", "); CTET_sb_vr(sb, ins.a);
+    CTET_sb_tmp(sb, ", %ts_", pc);
+    CTET_sb_str(sb, ";\n  and"); CTET_sb_str(sb, bty);
+    CTET_sb_tmp(sb, " %tx3_", pc);
+    CTET_sb_tmp(sb, ", %tx1_", pc);
+    CTET_sb_tmp(sb, ", %tx2_", pc);
+    CTET_sb_str(sb, ";\n  setp.lt"); CTET_sb_str(sb, ty);
+    CTET_sb_tmp(sb, " %ptmp, %tx3_", pc);
+    CTET_sb_str(sb, ", 0;\n");
+    CTET_sb_ptmp_trap(sb, tk);
+    CTET_sb_str(sb, "  mov"); CTET_sb_str(sb, bty); CTET_sb_byte(sb, ' ');
+    CTET_sb_vr(sb, ins.dst);
+    CTET_sb_tmp(sb, ", %ts_", pc);
+    CTET_sb_str(sb, ";\n");
+    return true;
+  }
+  return CTET_emit_ptx_inst_rest(m, p, pc, ins, k, ty, w, bty, fm_sfx, fastmath, sb);
+}
+
+CTET_emit_ptx_inst_rest :: (
+  m: CTIR_Module,
+  p: CTIR_Proc,
+  pc: int,
+  ins: CTIR_Inst,
+  k: u8,
+  ty: string,
+  w: u32,
+  bty: string,
+  fm_sfx: string,
+  fastmath: bool,
+  sb: CTET_StrBuf
+) -> bool #effects(all) {
+  if k == 7 && w != 64 {
+    is_s := CTIR_type_is_signed(ins.type);
+    ww := w * 2;
+    wty := ifx is_s then (ifx ww == 16 then ".s16" else (ifx ww == 32 then ".s32" else ".s64"))
+                    else (ifx ww == 16 then ".u16" else (ifx ww == 32 then ".u32" else ".u64"));
+    CTET_sb_tmp(sb, "  .reg .b", cast(int) ww);
+    CTET_sb_tmp(sb, " %mw1_", pc);
+    CTET_sb_tmp(sb, ", %mw2_", pc);
+    CTET_sb_tmp(sb, ", %mwp_", pc);
+    CTET_sb_tmp(sb, ", %mwc_", pc);
+    CTET_sb_str(sb, ";\n  .reg "); CTET_sb_str(sb, bty);
+    CTET_sb_tmp(sb, " %mwl_", pc);
+    CTET_sb_str(sb, ";\n  cvt"); CTET_sb_str(sb, wty); CTET_sb_str(sb, ty);
+    CTET_sb_tmp(sb, " %mw1_", pc); CTET_sb_str(sb, ", "); CTET_sb_vr(sb, ins.a);
+    CTET_sb_str(sb, ";\n  cvt"); CTET_sb_str(sb, wty); CTET_sb_str(sb, ty);
+    CTET_sb_tmp(sb, " %mw2_", pc); CTET_sb_str(sb, ", "); CTET_sb_vr(sb, ins.b);
+    CTET_sb_str(sb, ";\n  mul.lo"); CTET_sb_str(sb, wty);
+    CTET_sb_tmp(sb, " %mwp_", pc);
+    CTET_sb_tmp(sb, ", %mw1_", pc);
+    CTET_sb_tmp(sb, ", %mw2_", pc);
+    CTET_sb_str(sb, ";\n  cvt"); CTET_sb_str(sb, ty); CTET_sb_str(sb, wty);
+    CTET_sb_tmp(sb, " %mwl_", pc);
+    CTET_sb_tmp(sb, ", %mwp_", pc);
+    CTET_sb_str(sb, ";\n  cvt"); CTET_sb_str(sb, wty); CTET_sb_str(sb, ty);
+    CTET_sb_tmp(sb, " %mwc_", pc);
+    CTET_sb_tmp(sb, ", %mwl_", pc);
+    CTET_sb_str(sb, ";\n  setp.ne"); CTET_sb_str(sb, wty);
+    CTET_sb_tmp(sb, " %ptmp, %mwp_", pc);
+    CTET_sb_tmp(sb, ", %mwc_", pc);
+    CTET_sb_str(sb, ";\n");
+    CTET_sb_ptmp_trap(sb, 4);
+    CTET_sb_str(sb, "  mov"); CTET_sb_str(sb, bty); CTET_sb_byte(sb, ' ');
+    CTET_sb_vr(sb, ins.dst);
+    CTET_sb_tmp(sb, ", %mwl_", pc);
+    CTET_sb_str(sb, ";\n");
+    return true;
+  }
+  if k == 8 {
+    if CTIR_type_is_signed(ins.type) {
+      imin := cast(u64) 1 << cast(int) (w - 1);
+      CTET_sb_tmp(sb, "  setp.eq.u", cast(int) w);
+      CTET_sb_str(sb, " %ptmp, "); CTET_sb_vr(sb, ins.a); CTET_sb_str(sb, ", "); CTET_sb_u64(sb, imin); CTET_sb_str(sb, ";\n");
+      CTET_sb_ptmp_trap(sb, 5);
+      CTET_sb_tmp(sb, "  neg.s", cast(int) w); CTET_sb_byte(sb, ' ');
+      CTET_sb_vr(sb, ins.dst); CTET_sb_str(sb, ", "); CTET_sb_vr(sb, ins.a); CTET_sb_str(sb, ";\n");
+    } else {
+      CTET_sb_tmp(sb, "  setp.ne.u", cast(int) w);
+      CTET_sb_str(sb, " %ptmp, "); CTET_sb_vr(sb, ins.a); CTET_sb_str(sb, ", 0;\n");
+      CTET_sb_ptmp_trap(sb, 5);
+      CTET_sb_str(sb, "  mov"); CTET_sb_str(sb, bty); CTET_sb_byte(sb, ' ');
+      CTET_sb_vr(sb, ins.dst); CTET_sb_str(sb, ", 0;\n");
+    }
+    return true;
+  }
+  if (k == 13 || k == 14) && !CTIR_type_is_signed(ins.type) {
+    CTET_sb_str(sb, "  setp.eq"); CTET_sb_str(sb, ty);
+    CTET_sb_str(sb, " %ptmp, "); CTET_sb_vr(sb, ins.b); CTET_sb_str(sb, ", 0;\n");
+    CTET_sb_ptmp_trap(sb, ifx k == 13 then 7 else 8);
+    CTET_sb_ptx_bin(sb, ifx k == 13 then "div" else "rem", ty, ins.dst, ins.a, ins.b);
+    return true;
+  }
+  if k == 15 || k == 16 {
+    tb := m.reg_types[p.reg_start + ins.b];
+    wb := CTIR_type_bits(tb);
+    CTET_sb_tmp(sb, "  setp.hs.u", cast(int) wb);
+    CTET_sb_str(sb, " %ptmp, "); CTET_sb_vr(sb, ins.b); CTET_sb_str(sb, ", "); CTET_sb_u64(sb, cast(u64) w); CTET_sb_str(sb, ";\n");
+    CTET_sb_ptmp_trap(sb, 9);
+    CTET_sb_ptx_bin(sb, ifx k == 15 then "shl" else "shr", ifx k == 15 then bty else ty, ins.dst, ins.a, ins.b);
+    return true;
+  }
+  if k >= 17 && k <= 19 {
+    CTET_sb_ptx_bin(sb, ifx k == 17 then "and" else (ifx k == 18 then "or" else "xor"), bty, ins.dst, ins.a, ins.b);
+    return true;
+  }
+  if k == 20 || k == 21 {
+    CTET_sb_ptx_un(sb, "not", bty, ins.dst, ins.a);
+    return true;
+  }
+  if k == 22 {
+    CTET_sb_str(sb, "  selp"); CTET_sb_str(sb, bty); CTET_sb_byte(sb, ' ');
+    CTET_sb_vr(sb, ins.dst); CTET_sb_str(sb, ", ");
+    CTET_sb_vr(sb, ins.b); CTET_sb_str(sb, ", ");
+    CTET_sb_vr(sb, ins.c); CTET_sb_str(sb, ", ");
+    CTET_sb_vr(sb, ins.a); CTET_sb_str(sb, ";\n");
+    return true;
+  }
+  if k >= 23 && k <= 26 {
+    mn := ifx k == 23 then "add" else (ifx k == 24 then "sub" else (ifx k == 25 then "mul" else (ifx (w == 32 && fastmath) then "div.approx" else "div.rn")));
+    CTET_sb_ptx_bin(sb, mn, ifx k == 26 then ty else fm_sfx, ins.dst, ins.a, ins.b);
+    return true;
+  }
+  if k == 27 {
+    CTET_sb_ptx_un(sb, "neg", fm_sfx, ins.dst, ins.a);
+    return true;
+  }
+  return CTET_emit_ptx_tail(m, p, ins, k, ty, sb);
+}
+
+CTET_emit_ptx_tail :: (m: CTIR_Module, p: CTIR_Proc, ins: CTIR_Inst, k: u8, ty: string, sb: CTET_StrBuf) -> bool #effects(all) {
+  if k == 28 {
+    ta := m.reg_types[p.reg_start + ins.a];
+    cm := ifx ins.imm == 0 then "eq" else (ifx ins.imm == 1 then "neu" else (ifx ins.imm == 2 then "lt" else (ifx ins.imm == 3 then "le" else (ifx ins.imm == 4 then "gt" else "ge"))));
+    CTET_sb_setp(sb, cm, CTET_ptx_ty(ta), ins.dst, ins.a, ins.b);
+    return true;
+  }
+  if k >= 29 && k <= 32 {
+    ta := m.reg_types[p.reg_start + ins.a];
+    sa := CTIR_type_is_signed(ta);
+    cm := ifx k == 29 then "eq" else (ifx k == 30 then "ne" else (ifx k == 31 then (ifx sa then "lt" else "lo") else (ifx sa then "le" else "ls")));
+    CTET_sb_setp(sb, cm, CTET_ptx_ty(ta), ins.dst, ins.a, ins.b);
+    return true;
+  }
+  if k == 33 || k == 34 {
+    ta := m.reg_types[p.reg_start + ins.a];
+    CTET_sb_str(sb, "  cvt"); CTET_sb_str(sb, ty); CTET_sb_str(sb, CTET_ptx_ty(ta)); CTET_sb_byte(sb, ' ');
+    CTET_sb_vr(sb, ins.dst); CTET_sb_str(sb, ", "); CTET_sb_vr(sb, ins.a); CTET_sb_str(sb, ";\n");
+    return true;
+  }
+  if k == 37 || k == 38 {
+    et := ifx k == 37 then ins.type else m.reg_types[p.reg_start + ins.c];
+    bsz := CTIR_type_bits(et) / 8;
+    CTET_sb_str(sb, "  mul.lo.u64 %rd_tmp, "); CTET_sb_vr(sb, ins.b);
+    CTET_sb_tmp(sb, ", ", cast(int) bsz);
+    CTET_sb_str(sb, ";\n  add.u64 %rd_addr, "); CTET_sb_vr(sb, ins.a); CTET_sb_str(sb, ", %rd_tmp;\n");
+    if k == 37 {
+      CTET_sb_str(sb, "  ld.global"); CTET_sb_str(sb, CTET_ptx_ty(et)); CTET_sb_byte(sb, ' ');
+      CTET_sb_vr(sb, ins.dst); CTET_sb_str(sb, ", [%rd_addr];\n");
+    } else {
+      CTET_sb_str(sb, "  st.global"); CTET_sb_str(sb, CTET_ptx_ty(et)); CTET_sb_str(sb, " [%rd_addr], ");
+      CTET_sb_vr(sb, ins.c); CTET_sb_str(sb, ";\n");
+    }
+    return true;
+  }
+  return false;
+}
+
+#test "Exact byte-level verification of CTET_ptx_ty, CTET_ptx_bits_ty, cu_dp4a, void/param headers, and all PTX opcodes" {
+  #assert CTET_ptx_ty(CTIR_TypeTag.BOOL) == ".pred" && CTET_ptx_ty(CTIR_TypeTag.U8) == ".u8" && CTET_ptx_ty(CTIR_TypeTag.S8) == ".s8";
+  #assert CTET_ptx_ty(CTIR_TypeTag.U16) == ".u16" && CTET_ptx_ty(CTIR_TypeTag.S16) == ".s16" && CTET_ptx_ty(CTIR_TypeTag.U32) == ".u32" && CTET_ptx_ty(CTIR_TypeTag.S32) == ".s32";
+  #assert CTET_ptx_ty(CTIR_TypeTag.U64) == ".u64" && CTET_ptx_ty(CTIR_TypeTag.SLICE) == ".u64" && CTET_ptx_ty(CTIR_TypeTag.S64) == ".s64";
+  #assert CTET_ptx_ty(CTIR_TypeTag.F32) == ".f32" && CTET_ptx_ty(CTIR_TypeTag.F64) == ".f64" && CTET_ptx_ty(CTIR_TypeTag.VOID) == ".u32";
+  #assert CTET_ptx_bits_ty(1) == ".pred" && CTET_ptx_bits_ty(8) == ".b8" && CTET_ptx_bits_ty(16) == ".b16" && CTET_ptx_bits_ty(32) == ".b32" && CTET_ptx_bits_ty(64) == ".b64";
+
+  buf: [16384] u8;
+  pos: [1] int;
+  sb := CTET_StrBuf.{ buf = buf[..], pos = pos[..] };
+  ms: [1] CTIR_MemSlot;
+  ca: [1] int;
+
+  // 1. Exact string check on cu_dp4a + non-matching cu_dp4a + void 2-param proc + buffer overflow
+  dp_r := [3] CTIR_TypeTag.[CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.S32];
+  dp_i := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID, a = 2 }];
+  dp_p := [2] CTIR_Proc.[
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 3, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 1 },
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.U32, param_count = 3, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 1 }
+  ];
+  dp_m := CTIR_Module.{ procs = dp_p[..], insts = dp_i[..], reg_types = dp_r[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  CTET_sb_init(sb);
+  #assert CTET_emit_ptx(dp_m, 0, "cu_dp4a", false, sb);
+  exp_dp := ".version 7.0\n.target sm_80\n.address_size 64\n\n.visible .entry cu_dp4a(\n  .param .u64 p_ret_out,\n  .param .u32 p_arg_0,\n  .param .u32 p_arg_1,\n  .param .s32 p_arg_2\n)\n{\n  .reg .b64 %rd_ret;\n  .reg .b32 %r0, %r1, %r2, %r3;\n  ld.param.u64 %rd_ret, [p_ret_out];\n  ld.param.u32 %r0, [p_arg_0];\n  ld.param.u32 %r1, [p_arg_1];\n  ld.param.s32 %r2, [p_arg_2];\n  dp4a.s32.s32 %r3, %r0, %r1, %r2;\n  st.global.s32 [%rd_ret], %r3;\n  ret;\n}\n";
+  #assert CTET_sb_view(sb) == exp_dp;
+  // Non-S32 ret or param_count != 3 on "cu_dp4a" does NOT use dp4a intrinsic!
+  CTET_sb_init(sb);
+  #assert CTET_emit_ptx(dp_m, 1, "cu_dp4a", false, sb) && !CTP_contains(CTET_sb_view(sb), "dp4a.s32.s32");
+  dp_p[0].param_count = 2;
+  CTET_sb_init(sb);
+  #assert CTET_emit_ptx(dp_m, 0, "cu_dp4a", false, sb) && !CTP_contains(CTET_sb_view(sb), "dp4a.s32.s32");
+  #assert !CTET_emit_ptx(dp_m, -1, "f", false, sb) && !CTET_emit_ptx(dp_m, 2, "f", false, sb);
+  tsb := CTET_StrBuf.{ buf = buf[0..<20], pos = pos[..] };
+  CTET_sb_init(tsb);
+  #assert !CTET_emit_ptx(dp_m, 0, "cu_dp4a", false, tsb);
+  dp_p[0].param_count = 3;
+  CTET_sb_init(tsb);
+  #assert !CTET_emit_ptx(dp_m, 0, "cu_dp4a", false, tsb);
+
+  // Void proc with 2 params (verifies first_p comma separation when p.ret_type == VOID!)
+  vp_r := [2] CTIR_TypeTag.[CTIR_TypeTag.BOOL, CTIR_TypeTag.U16];
+  vp_i := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID }];
+  vp_p := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 2, reg_start = 0, reg_count = 2, inst_start = 0, inst_count = 1 }];
+  vp_m := CTIR_Module.{ procs = vp_p[..], insts = vp_i[..], reg_types = vp_r[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  CTET_sb_init(sb);
+  #assert CTET_emit_ptx(vp_m, 0, "vk", false, sb);
+  exp_vk := ".version 7.0\n.target sm_80\n.address_size 64\n\n.visible .entry vk(\n  .param .u8 p_arg_0,\n  .param .u16 p_arg_1\n)\n{\n  .reg .b64 %rd_ret, %rd_tmp, %rd_addr;\n  .reg .pred %ptmp;\n  .reg .pred %vr0;\n  .reg .b16 %vr1;\n  .reg .b16 %pb0;\n  ld.param.u8 %pb0, [p_arg_0];\n  setp.ne.u16 %vr0, %pb0, 0;\n  ld.param.u16 %vr1, [p_arg_1];\nL_PC_0:\n  ret;\n}\n";
+  #assert CTET_sb_view(sb) == exp_vk;
+
+  // 2. Comprehensive PTX opcode kernel verified by exact byte-by-byte digest (strict & fastmath) + refusal cases
+  kr := [15] CTIR_TypeTag.[
+    CTIR_TypeTag.SLICE, CTIR_TypeTag.BOOL, CTIR_TypeTag.S32, CTIR_TypeTag.U32, CTIR_TypeTag.F32,
+    CTIR_TypeTag.S8, CTIR_TypeTag.U8, CTIR_TypeTag.S16, CTIR_TypeTag.U16, CTIR_TypeTag.S32,
+    CTIR_TypeTag.U32, CTIR_TypeTag.S64, CTIR_TypeTag.F32, CTIR_TypeTag.F64, CTIR_TypeTag.BOOL
+  ];
+  ki := [60] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S64, dst = 11, imm = 3 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = 14, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_BOOL, type = CTIR_TypeTag.BOOL, dst = 14, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = CTIR_TypeTag.F32, dst = 12, imm = 0x3f800000 },
+    CTIR_Inst.{ op = CTIR_Op.CONST_F64, type = CTIR_TypeTag.F64, dst = 13, imm = 0x3ff0000000000000 },
+    CTIR_Inst.{ op = CTIR_Op.MOV, type = CTIR_TypeTag.S32, dst = 9, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_WRAP, type = CTIR_TypeTag.S32, dst = 9, a = 9, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.SUB_WRAP, type = CTIR_TypeTag.S32, dst = 9, a = 9, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.MUL_WRAP, type = CTIR_TypeTag.S32, dst = 9, a = 9, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_WRAP, type = CTIR_TypeTag.S32, dst = 9, a = 9 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S32, dst = 9, a = 9, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.SUB_CHK, type = CTIR_TypeTag.S32, dst = 9, a = 9, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.U32, dst = 10, a = 3, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.SUB_CHK, type = CTIR_TypeTag.U32, dst = 10, a = 3, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.S8, dst = 5, a = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.U8, dst = 6, a = 3 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_CHK, type = CTIR_TypeTag.S16, dst = 7, a = 5 },
+    CTIR_Inst.{ op = CTIR_Op.CAST_TRUNC, type = CTIR_TypeTag.U16, dst = 8, a = 6 },
+    CTIR_Inst.{ op = CTIR_Op.MUL_CHK, type = CTIR_TypeTag.S8, dst = 5, a = 5, b = 5 },
+    CTIR_Inst.{ op = CTIR_Op.MUL_CHK, type = CTIR_TypeTag.S16, dst = 7, a = 7, b = 7 },
+    CTIR_Inst.{ op = CTIR_Op.MUL_CHK, type = CTIR_TypeTag.S32, dst = 9, a = 9, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.MUL_CHK, type = CTIR_TypeTag.U8, dst = 6, a = 6, b = 6 },
+    CTIR_Inst.{ op = CTIR_Op.MUL_CHK, type = CTIR_TypeTag.U16, dst = 8, a = 8, b = 8 },
+    CTIR_Inst.{ op = CTIR_Op.MUL_CHK, type = CTIR_TypeTag.U32, dst = 10, a = 10, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.S32, dst = 9, a = 9 },
+    CTIR_Inst.{ op = CTIR_Op.NEG_CHK, type = CTIR_TypeTag.U32, dst = 10, a = 10 },
+    CTIR_Inst.{ op = CTIR_Op.DIV, type = CTIR_TypeTag.U32, dst = 10, a = 10, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.REM, type = CTIR_TypeTag.U32, dst = 10, a = 10, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.SHL, type = CTIR_TypeTag.U32, dst = 10, a = 10, b = 6 },
+    CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.S32, dst = 9, a = 9, b = 6 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_AND, type = CTIR_TypeTag.U32, dst = 10, a = 10, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_OR, type = CTIR_TypeTag.U32, dst = 10, a = 10, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_XOR, type = CTIR_TypeTag.U32, dst = 10, a = 10, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.BIT_NOT, type = CTIR_TypeTag.U32, dst = 10, a = 10 },
+    CTIR_Inst.{ op = CTIR_Op.BOOL_NOT, type = CTIR_TypeTag.BOOL, dst = 14, a = 1 },
+    CTIR_Inst.{ op = CTIR_Op.SELECT, type = CTIR_TypeTag.S32, dst = 9, a = 14, b = 9, c = 2 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 12, a = 4, b = 12 },
+    CTIR_Inst.{ op = CTIR_Op.FSUB, type = CTIR_TypeTag.F32, dst = 12, a = 4, b = 12 },
+    CTIR_Inst.{ op = CTIR_Op.FMUL, type = CTIR_TypeTag.F32, dst = 12, a = 4, b = 12 },
+    CTIR_Inst.{ op = CTIR_Op.FDIV, type = CTIR_TypeTag.F32, dst = 12, a = 4, b = 12 },
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F64, dst = 13, a = 13, b = 13 },
+    CTIR_Inst.{ op = CTIR_Op.FDIV, type = CTIR_TypeTag.F64, dst = 13, a = 13, b = 13 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F32, dst = 12, a = 12 },
+    CTIR_Inst.{ op = CTIR_Op.FNEG, type = CTIR_TypeTag.F64, dst = 13, a = 13 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 14, a = 4, b = 12, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 14, a = 4, b = 12, imm = 1 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 14, a = 4, b = 12, imm = 2 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 14, a = 4, b = 12, imm = 3 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 14, a = 4, b = 12, imm = 4 },
+    CTIR_Inst.{ op = CTIR_Op.FCMP, type = CTIR_TypeTag.BOOL, dst = 14, a = 13, b = 13, imm = 5 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_EQ, type = CTIR_TypeTag.BOOL, dst = 14, a = 9, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_NE, type = CTIR_TypeTag.BOOL, dst = 14, a = 9, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, dst = 14, a = 9, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_LE, type = CTIR_TypeTag.BOOL, dst = 14, a = 9, b = 2 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_LT, type = CTIR_TypeTag.BOOL, dst = 14, a = 10, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.CMP_LE, type = CTIR_TypeTag.BOOL, dst = 14, a = 10, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.ASSERT, type = CTIR_TypeTag.VOID, a = 14 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.S16, dst = 7, a = 0, b = 11 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_STORE, type = CTIR_TypeTag.VOID, a = 0, b = 11, c = 9 },
+    CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID, a = 9 }
+  ];
+  kp := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 5, reg_start = 0, reg_count = 15, inst_start = 0, inst_count = 60 }];
+  km := CTIR_Module.{ procs = kp[..], insts = ki[..], reg_types = kr[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+
+  CTET_sb_init(sb);
+  #assert CTET_emit_ptx(km, 0, "kern", false, sb);
+  s0 := CTET_sb_view(sb);
+  h0: u64 = cast(u64) s0.count;
+  for i: 0..<s0.count { h0 = add_wrap(mul_wrap(h0, 1099511628211), cast(u64) s0[i] + cast(u64) i); }
+  #assert s0.count == 5821 && h0 == 13263475021574179399;
+
+  CTET_sb_init(sb);
+  #assert CTET_emit_ptx(km, 0, "kern", true, sb);
+  s1 := CTET_sb_view(sb);
+  h1: u64 = cast(u64) s1.count;
+  for i: 0..<s1.count { h1 = add_wrap(mul_wrap(h1, 1099511628211), cast(u64) s1[i] + cast(u64) i); }
+  #assert s1.count == 5841 && h1 == 12594754124936587423;
+
+  // Also test BR_COND + TRAP + BR exact text + refusal opcodes (64-bit MUL_CHK, signed DIV, signed REM, TX_BEGIN)
+  bi := [4] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.BR_COND, type = CTIR_TypeTag.VOID, a = 0, b = 1, c = 2 },
+    CTIR_Inst.{ op = CTIR_Op.TRAP, type = CTIR_TypeTag.VOID, imm = 7 },
+    CTIR_Inst.{ op = CTIR_Op.BR, type = CTIR_TypeTag.VOID, b = 3 },
+    CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID }
+  ];
+  bp := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 1, reg_start = 0, reg_count = 1, inst_start = 0, inst_count = 4 }];
+  bm := CTIR_Module.{ procs = bp[..], insts = bi[..], reg_types = vp_r[0..<1], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  CTET_sb_init(sb);
+  #assert CTET_emit_ptx(bm, 0, "br_k", false, sb);
+  #assert CTP_contains(CTET_sb_view(sb), "L_PC_0:\n  @%vr0 bra L_PC_1;\n  bra L_PC_2;\nL_PC_1:\n  trap 7;\nL_PC_2:\n  bra L_PC_3;\nL_PC_3:\n  ret;\n}\n");
+
+  ri := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.MUL_CHK, type = CTIR_TypeTag.S64, dst = 11, a = 11, b = 11 },
+    CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID, a = 9 }
+  ];
+  rp := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 5, reg_start = 0, reg_count = 15, inst_start = 0, inst_count = 2 }];
+  rm := CTIR_Module.{ procs = rp[..], insts = ri[..], reg_types = kr[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  CTET_sb_init(sb); #assert !CTET_emit_ptx(rm, 0, "k", false, sb);
+  ri[0] = CTIR_Inst.{ op = CTIR_Op.DIV, type = CTIR_TypeTag.S32, dst = 9, a = 2, b = 2 };
+  CTET_sb_init(sb); #assert !CTET_emit_ptx(rm, 0, "k", false, sb);
+  ri[0] = CTIR_Inst.{ op = CTIR_Op.REM, type = CTIR_TypeTag.S32, dst = 9, a = 2, b = 2 };
+  CTET_sb_init(sb); #assert !CTET_emit_ptx(rm, 0, "k", false, sb);
+  ri[0] = CTIR_Inst.{ op = CTIR_Op.TX_BEGIN, type = CTIR_TypeTag.VOID };
+  CTET_sb_init(sb); #assert !CTET_emit_ptx(rm, 0, "k", false, sb);
+}

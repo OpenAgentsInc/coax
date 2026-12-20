@@ -1,0 +1,1167 @@
+// NVIDIA CUDA PTX (.ptx) kernel/function parser -> CTP_PtxInst[] for translation validation (#34, R25).
+// Every top-level declaration carries the CTPP_ prefix.
+#load "parse_common.coax";
+#authority;
+
+CTPP_MAX_LINES  :: 512;
+CTPP_MAX_REGS   :: 256;
+CTPP_MAX_LABELS :: 128;
+
+CTPP_TypeInfo :: struct {
+  w: u32;
+  is_signed: bool;
+  is_float: bool;
+}
+
+CTPP_Patch :: struct {
+  pc: int;
+  label: string;
+}
+
+CTPP_RegEntry :: struct {
+  name: string;
+  id: int;
+  w: u32;
+}
+
+CTPP_KvInt :: struct {
+  key: string;
+  val: int;
+}
+
+CTPP_Scratch :: struct {
+  param_names: [] string;
+  body: [] string;
+  regs: [] CTPP_RegEntry;
+  ret_ptr_regs: [] string;
+  slice_base_regs: [] string;
+  slice_idxs: [] CTPP_KvInt;
+  labels: [] CTPP_KvInt;
+  patches: [] CTPP_Patch;
+}
+
+CTPP_State :: struct {
+  param_name_cnt: int;
+  body_cnt: int;
+  reg_cnt: int;
+  ret_ptr_cnt: int;
+  slice_base_cnt: int;
+  slice_idx_cnt: int;
+  label_cnt: int;
+  patch_cnt: int;
+  next_reg: int;
+  ret_val_reg: int = -1;
+  inst_cnt: int;
+  ok: bool;
+}
+
+CTPP_ProgMeta :: struct {
+  ok: bool;
+  param_count: int;
+  reg_count: int;
+  inst_count: int;
+  ret_width: u32;
+  mem_elem_width: u32;
+  mem_len: int;
+}
+
+CTPP_type_info :: (pt: string) -> CTPP_TypeInfo #export_c #effects(reads, traps) {
+  if pt == "pred" { return CTPP_TypeInfo.{ w = 1 }; }
+  if pt.count < 2 { return CTPP_TypeInfo.{}; }
+  c0 := pt[0];
+  tail := pt[1..<pt.count];
+  if c0 == 's' || c0 == 'u' || c0 == 'b' {
+    is_s := c0 == 's';
+    if tail == "8" { return CTPP_TypeInfo.{ w = 8, is_signed = is_s }; }
+    if tail == "16" { return CTPP_TypeInfo.{ w = 16, is_signed = is_s }; }
+    if tail == "32" { return CTPP_TypeInfo.{ w = 32, is_signed = is_s }; }
+    if tail == "64" { return CTPP_TypeInfo.{ w = 64, is_signed = is_s }; }
+    return CTPP_TypeInfo.{};
+  }
+  if c0 == 'f' {
+    if tail == "32" { return CTPP_TypeInfo.{ w = 32, is_float = true }; }
+    if tail == "64" { return CTPP_TypeInfo.{ w = 64, is_float = true }; }
+  }
+  return CTPP_TypeInfo.{};
+}
+
+CTPP_split_dots :: (s: string, out: [] string) -> int #export_c #effects(reads, writes, traps) {
+  if s.count == 0 { return 0; }
+  n := 0;
+  st := 0;
+  for i: 0..<s.count {
+    if s[i] == '.' {
+      if n >= out.count { return -1; }
+      out[n] = s[st..<i];
+      n += 1;
+      st = i + 1;
+    }
+  }
+  if n >= out.count { return -1; }
+  out[n] = s[st..<s.count];
+  return n + 1;
+}
+
+CTPP_strip_brackets :: (s: string) -> string #export_c #effects(reads, traps) {
+  t := CTP_trim_ws(s);
+  if t.count >= 2 && t[0] == '[' && t[t.count - 1] == ']' {
+    return CTP_trim_ws(t[1..<(t.count - 1)]);
+  }
+  return t;
+}
+
+CTPP_find_ws :: (s: string) -> int #export_c #effects(reads, traps) {
+  for i: 0..<s.count {
+    if CTP_is_ws(s[i]) { return i; }
+  }
+  return -1;
+}
+
+CTPP_has_str :: (arr: [] const string, n: int, s: string) -> bool #effects(reads, traps) {
+  for i: 0..<n {
+    if arr[i] == s { return true; }
+  }
+  return false;
+}
+
+CTPP_add_str :: (arr: [] string, cnt: [] int, s: string) -> bool #effects(reads, writes, traps) {
+  if CTPP_has_str(arr, cnt[0], s) { return true; }
+  if cnt[0] >= arr.count { return false; }
+  arr[cnt[0]] = s;
+  cnt[0] += 1;
+  return true;
+}
+
+CTPP_put_kv_int :: (arr: [] CTPP_KvInt, cnt: [] int, k: string, v: int) -> bool #effects(reads, writes, traps) {
+  for i: 0..<cnt[0] {
+    if arr[i].key == k {
+      arr[i].val = v;
+      return true;
+    }
+  }
+  if cnt[0] >= arr.count { return false; }
+  arr[cnt[0]] = CTPP_KvInt.{ key = k, val = v };
+  cnt[0] += 1;
+  return true;
+}
+
+CTPP_get_kv_int :: (arr: [] const CTPP_KvInt, n: int, k: string) -> int #effects(reads, traps) {
+  for i: 0..<n {
+    if arr[i].key == k { return arr[i].val; }
+  }
+  return -1;
+}
+
+CTPP_find_reg :: (sc: CTPP_Scratch, reg_cnt: int, nm: string) -> int #effects(reads, traps) {
+  for i: 0..<reg_cnt {
+    if sc.regs[i].name == nm { return i; }
+  }
+  return -1;
+}
+
+CTPP_emit_raw :: (out_insts: [] CTP_PtxInst, st: [] CTPP_State, ins: CTP_PtxInst) #effects(reads, writes, traps) {
+  if !st[0].ok { return; }
+  if st[0].inst_cnt >= out_insts.count {
+    st[0].ok = false;
+    return;
+  }
+  out_insts[st[0].inst_cnt] = ins;
+  st[0].inst_cnt += 1;
+}
+
+CTPP_emit_const :: (out_insts: [] CTP_PtxInst, st: [] CTPP_State, w: u32, imm: u64) -> int #effects(reads, writes, traps) {
+  nr := st[0].next_reg;
+  st[0].next_reg = nr + 1;
+  CTPP_emit_raw(out_insts, st, CTP_PtxInst.{ op = CTP_POP_CONST, width = w, dst = nr, imm = imm });
+  return nr;
+}
+
+CTPP_emit_cvt :: (out_insts: [] CTP_PtxInst, st: [] CTPP_State, dw: u32, dr: int, sr: int, sw: u32, is_s: bool) #effects(reads, writes, traps) {
+  fl := ifx is_s then CTP_PTX_SIGNED else cast(u32) 0;
+  CTPP_emit_raw(out_insts, st, CTP_PtxInst.{ op = CTP_POP_CVT, width = dw, src_width = sw, flags = fl, dst = dr, a = sr });
+}
+
+CTPP_emit_u1 :: (out_insts: [] CTP_PtxInst, st: [] CTPP_State, op: u32, w: u32, dr: int, a: int, fl: u32) #effects(reads, writes, traps) {
+  CTPP_emit_raw(out_insts, st, CTP_PtxInst.{ op = op, width = w, flags = fl, dst = dr, a = a });
+}
+
+CTPP_emit_mov :: (out_insts: [] CTP_PtxInst, st: [] CTPP_State, w: u32, dr: int, a: int) #effects(reads, writes, traps) {
+  CTPP_emit_raw(out_insts, st, CTP_PtxInst.{ op = CTP_POP_MOV, width = w, dst = dr, a = a });
+}
+
+CTPP_emit_bin :: (out_insts: [] CTP_PtxInst, st: [] CTPP_State, op: u32, w: u32, dr: int, a: int, b: int) #effects(reads, writes, traps) {
+  CTPP_emit_raw(out_insts, st, CTP_PtxInst.{ op = op, width = w, dst = dr, a = a, b = b });
+}
+
+CTPP_emit_b2 :: (out_insts: [] CTP_PtxInst, st: [] CTPP_State, op: u32, w: u32, dr: int, a: int, b: int, fl: u32, imm: u64) #effects(reads, writes, traps) {
+  CTPP_emit_raw(out_insts, st, CTP_PtxInst.{ op = op, width = w, flags = fl, dst = dr, a = a, b = b, imm = imm });
+}
+
+CTPP_emit_t3 :: (out_insts: [] CTP_PtxInst, st: [] CTPP_State, op: u32, w: u32, dr: int, a: int, b: int, c: int) #effects(reads, writes, traps) {
+  CTPP_emit_raw(out_insts, st, CTP_PtxInst.{ op = op, width = w, dst = dr, a = a, b = b, c = c });
+}
+
+CTPP_alloc_reg :: (raw: string, w: u32, sc: CTPP_Scratch, st: [] CTPP_State) -> int #effects(reads, writes, traps) {
+  nm := CTP_trim_ws(raw);
+  idx := CTPP_find_reg(sc, st[0].reg_cnt, nm);
+  if idx >= 0 {
+    if sc.regs[idx].w == w { return sc.regs[idx].id; }
+    r := st[0].next_reg;
+    st[0].next_reg = r + 1;
+    sc.regs[idx].id = r;
+    sc.regs[idx].w = w;
+    return r;
+  }
+  if st[0].reg_cnt >= sc.regs.count {
+    st[0].ok = false;
+    return -1;
+  }
+  r := st[0].next_reg;
+  st[0].next_reg = r + 1;
+  sc.regs[st[0].reg_cnt] = CTPP_RegEntry.{ name = nm, id = r, w = w };
+  st[0].reg_cnt += 1;
+  return r;
+}
+
+CTPP_get_opnd :: (raw: string, w: u32, sc: CTPP_Scratch, st: [] CTPP_State, out_insts: [] CTP_PtxInst) -> int #effects(reads, writes, traps) {
+  s := CTP_trim_ws(raw);
+  ri := CTPP_find_reg(sc, st[0].reg_cnt, s);
+  if ri >= 0 {
+    r := sc.regs[ri].id;
+    rw := sc.regs[ri].w;
+    if rw == w { return r; }
+    nr := st[0].next_reg;
+    st[0].next_reg = nr + 1;
+    CTPP_emit_cvt(out_insts, st, w, nr, r, rw, false);
+    return nr;
+  }
+  if CTP_starts_with(s, "0f") || CTP_starts_with(s, "0F") {
+    hv32: [1] u64;
+    if !CTP_parse_hex_u64(s[2..<s.count], hv32[..]) { st[0].ok = false; return -1; }
+    return CTPP_emit_const(out_insts, st, 32, hv32[0] & 0xffffffff);
+  }
+  if CTP_starts_with(s, "0d") || CTP_starts_with(s, "0D") {
+    hv64: [1] u64;
+    if !CTP_parse_hex_u64(s[2..<s.count], hv64[..]) { st[0].ok = false; return -1; }
+    return CTPP_emit_const(out_insts, st, 64, hv64[0]);
+  }
+  cv: [1] u64;
+  if CTP_parse_int_const(s, w, cv[..]) {
+    return CTPP_emit_const(out_insts, st, w, cv[0]);
+  }
+  st[0].ok = false;
+  return -1;
+}
+
+CTPP_global_elem_idx :: (addr: string, mem_ew: u32, sc: CTPP_Scratch, st: [] CTPP_State, out_insts: [] CTP_PtxInst) -> int #effects(reads, writes, traps) {
+  if CTPP_has_str(sc.slice_base_regs, st[0].slice_base_cnt, addr) {
+    return CTPP_emit_const(out_insts, st, 64, 0);
+  }
+  pl := CTP_find_byte(addr, '+', 1);
+  if pl >= 1 {
+    base := CTP_trim_ws(addr[0..<pl]);
+    off: [1] u64;
+    if !CTPP_has_str(sc.slice_base_regs, st[0].slice_base_cnt, base) ||
+       !CTP_parse_int_const(CTP_trim_ws(addr[(pl + 1)..<addr.count]), 64, off[..]) {
+      st[0].ok = false;
+      return -1;
+    }
+    return CTPP_emit_const(out_insts, st, 64, off[0] / cast(u64) (mem_ew / 8));
+  }
+  idx := CTPP_get_kv_int(sc.slice_idxs, st[0].slice_idx_cnt, addr);
+  if idx < 0 { st[0].ok = false; }
+  return idx;
+}
+
+CTPP_fcmp_imm :: (cmp: string) -> int #export_c #effects(reads, traps) {
+  if cmp == "eq" || cmp == "equ" { return 0; }
+  if cmp == "ne" || cmp == "neu" { return 1; }
+  if cmp == "lt" || cmp == "ltu" { return 2; }
+  if cmp == "le" || cmp == "leu" { return 3; }
+  if cmp == "gt" || cmp == "gtu" { return 4; }
+  if cmp == "ge" || cmp == "geu" { return 5; }
+  return -1;
+}
+
+CTPP_bin_op :: (op0: string, is_f: bool) -> u32 #export_c #effects(reads, traps) {
+  if op0 == "add" { return ifx is_f then CTP_POP_FADD else CTP_POP_ADD; }
+  if op0 == "sub" { return ifx is_f then CTP_POP_FSUB else CTP_POP_SUB; }
+  if op0 == "mul" { return ifx is_f then CTP_POP_FMUL else CTP_POP_MUL_LO; }
+  if op0 == "div" { return ifx is_f then CTP_POP_FDIV else CTP_POP_DIV; }
+  if is_f { return 0; }
+  if op0 == "rem" { return CTP_POP_REM; }
+  if op0 == "shl" { return CTP_POP_SHL; }
+  if op0 == "shr" { return CTP_POP_SHR; }
+  if op0 == "and" { return CTP_POP_AND; }
+  if op0 == "or"  { return CTP_POP_OR; }
+  if op0 == "xor" { return CTP_POP_XOR; }
+  return 0;
+}
+
+CTPP_find_param_idx :: (sc: CTPP_Scratch, param_name_cnt: int, p_off: int, param_count: int, src: string) -> int #effects(reads, traps) {
+  for pi: 0..<param_count {
+    if p_off + pi < param_name_cnt && sc.param_names[p_off + pi] == src {
+      return pi;
+    }
+  }
+  return -1;
+}
+
+CTPP_parse_inst :: (
+  mn: string,
+  ops: [] const string,
+  sig: CTP_ProcSig,
+  p_off: int,
+  ret_ptr_param: string,
+  sc: CTPP_Scratch,
+  st: [] CTPP_State,
+  out_insts: [] CTP_PtxInst
+) -> bool #effects(reads, writes, traps) {
+  parts: [16] string;
+  pn := CTPP_split_dots(mn, parts[..]);
+  if pn < 1 { return false; }
+  op0 := parts[0];
+  ti := CTPP_type_info(parts[pn - 1]);
+  fm: u32 = ifx (CTP_contains(mn, ".ftz") || CTP_contains(mn, ".approx")) then CTP_PTX_FTZ_APPROX else cast(u32) 0;
+  opn := ops.count;
+
+  if op0 == "ld" && pn >= 3 && parts[1] == "param" && opn == 2 {
+    dst := CTP_trim_ws(ops[0]);
+    src := CTPP_strip_brackets(ops[1]);
+    if ret_ptr_param.count != 0 && src == ret_ptr_param {
+      cnt := [1] int.[st[0].ret_ptr_cnt];
+      ok := CTPP_add_str(sc.ret_ptr_regs, cnt[..], dst);
+      st[0].ret_ptr_cnt = cnt[0];
+      return ok;
+    }
+    pi := CTPP_find_param_idx(sc, st[0].param_name_cnt, p_off, sig.param_count, src);
+    if pi < 0 { return false; }
+    pt := sig.param_tags[pi];
+    if pt == CTIR_TypeTag.SLICE {
+      cnt := [1] int.[st[0].slice_base_cnt];
+      ok := CTPP_add_str(sc.slice_base_regs, cnt[..], dst);
+      st[0].slice_base_cnt = cnt[0];
+      return ok;
+    }
+    if ti.w == 0 { return false; }
+    pw := sig.param_widths[pi];
+    dr := CTPP_alloc_reg(dst, ti.w, sc, st);
+    if pw == ti.w {
+      CTPP_emit_mov(out_insts, st, ti.w, dr, pi);
+    } else {
+      CTPP_emit_cvt(out_insts, st, ti.w, dr, pi, pw, CTIR_type_is_signed(pt));
+    }
+    return true;
+  }
+
+  if op0 == "cvta" && opn == 2 {
+    dst := CTP_trim_ws(ops[0]);
+    src := CTP_trim_ws(ops[1]);
+    if CTPP_has_str(sc.ret_ptr_regs, st[0].ret_ptr_cnt, src) {
+      cnt := [1] int.[st[0].ret_ptr_cnt];
+      ok := CTPP_add_str(sc.ret_ptr_regs, cnt[..], dst);
+      st[0].ret_ptr_cnt = cnt[0];
+      return ok;
+    }
+    if CTPP_has_str(sc.slice_base_regs, st[0].slice_base_cnt, src) {
+      cnt := [1] int.[st[0].slice_base_cnt];
+      ok := CTPP_add_str(sc.slice_base_regs, cnt[..], dst);
+      st[0].slice_base_cnt = cnt[0];
+      return ok;
+    }
+    return false;
+  }
+
+  if op0 == "st" && pn >= 3 && parts[1] == "global" && opn == 2 {
+    addr := CTPP_strip_brackets(ops[0]);
+    if CTPP_has_str(sc.ret_ptr_regs, st[0].ret_ptr_cnt, addr) {
+      st[0].ret_val_reg = CTPP_get_opnd(ops[1], sig.ret_width, sc, st, out_insts);
+      return true;
+    }
+    if sig.mem_elem_width == 0 { return false; }
+    eidx := CTPP_global_elem_idx(addr, sig.mem_elem_width, sc, st, out_insts);
+    vr := CTPP_get_opnd(ops[1], sig.mem_elem_width, sc, st, out_insts);
+    CTPP_emit_raw(out_insts, st, CTP_PtxInst.{ op = CTP_POP_ST_GLOBAL, width = sig.mem_elem_width, a = 0, b = eidx, c = vr });
+    return true;
+  }
+
+  if op0 == "ld" && pn >= 3 && parts[1] == "global" && opn == 2 {
+    if sig.mem_elem_width == 0 || ti.w < sig.mem_elem_width { return false; }
+    addr := CTPP_strip_brackets(ops[1]);
+    eidx := CTPP_global_elem_idx(addr, sig.mem_elem_width, sc, st, out_insts);
+    dr := CTPP_alloc_reg(ops[0], sig.mem_elem_width, sc, st);
+    CTPP_emit_bin(out_insts, st, CTP_POP_LD_GLOBAL, sig.mem_elem_width, dr, 0, eidx);
+    if ti.w > sig.mem_elem_width {
+      wr := CTPP_alloc_reg(ops[0], ti.w, sc, st);
+      CTPP_emit_cvt(out_insts, st, ti.w, wr, dr, sig.mem_elem_width, ti.is_signed);
+    }
+    return true;
+  }
+
+  if op0 == "add" && ti.w == 64 && opn == 3 {
+    b1 := CTPP_has_str(sc.slice_base_regs, st[0].slice_base_cnt, ops[1]);
+    b2 := CTPP_has_str(sc.slice_base_regs, st[0].slice_base_cnt, ops[2]);
+    if b1 || b2 {
+      offr := CTPP_get_opnd(ifx b1 then ops[2] else ops[1], 64, sc, st, out_insts);
+      bsz := sig.mem_elem_width / 8;
+      idxr := offr;
+      if bsz > 1 {
+        sh_amt: u64 = ifx bsz == 2 then 1 else (ifx bsz == 4 then 2 else 3);
+        sh := CTPP_emit_const(out_insts, st, 64, sh_amt);
+        idxr = st[0].next_reg;
+        st[0].next_reg = idxr + 1;
+        CTPP_emit_bin(out_insts, st, CTP_POP_SHR, 64, idxr, offr, sh);
+      }
+      cnt := [1] int.[st[0].slice_idx_cnt];
+      ok := CTPP_put_kv_int(sc.slice_idxs, cnt[..], ops[0], idxr);
+      st[0].slice_idx_cnt = cnt[0];
+      return ok;
+    }
+  }
+
+  if op0 == "mov" && opn == 2 && ti.w != 0 {
+    sr := CTPP_get_opnd(ops[1], ti.w, sc, st, out_insts);
+    dr := CTPP_alloc_reg(ops[0], ti.w, sc, st);
+    CTPP_emit_mov(out_insts, st, ti.w, dr, sr);
+    return true;
+  }
+
+  if op0 == "cvt" && pn >= 3 && opn == 2 {
+    dti := CTPP_type_info(parts[pn - 2]);
+    if dti.w == 0 || ti.w == 0 { return false; }
+    sr := CTPP_get_opnd(ops[1], ti.w, sc, st, out_insts);
+    dr := CTPP_alloc_reg(ops[0], dti.w, sc, st);
+    CTPP_emit_cvt(out_insts, st, dti.w, dr, sr, ti.w, ti.is_signed);
+    return true;
+  }
+
+  if op0 == "bfe" && opn == 4 && ti.w >= 32 {
+    sr := CTPP_get_opnd(ops[1], ti.w, sc, st, out_insts);
+    lsb: [1] u64;
+    blen: [1] u64;
+    if !CTP_parse_int_const(ops[2], 64, lsb[..]) || !CTP_parse_int_const(ops[3], 64, blen[..]) {
+      return false;
+    }
+    if blen[0] != 8 && blen[0] != 16 { return false; }
+    cur := sr;
+    if lsb[0] != 0 {
+      amt := CTPP_emit_const(out_insts, st, ti.w, lsb[0] & CTIR_width_mask(ti.w));
+      shr_r := st[0].next_reg;
+      st[0].next_reg = shr_r + 1;
+      CTPP_emit_bin(out_insts, st, CTP_POP_SHR, ti.w, shr_r, sr, amt);
+      cur = shr_r;
+    }
+    lw := cast(u32) blen[0];
+    tr := st[0].next_reg;
+    st[0].next_reg = tr + 1;
+    CTPP_emit_cvt(out_insts, st, lw, tr, cur, ti.w, false);
+    dr := CTPP_alloc_reg(ops[0], ti.w, sc, st);
+    CTPP_emit_cvt(out_insts, st, ti.w, dr, tr, lw, ti.is_signed);
+    return true;
+  }
+
+  if op0 == "shf" && opn == 4 && ti.w == 32 {
+    if parts[1] != "r" && parts[1] != "l" { return false; }
+    is_r := parts[1] == "r";
+    rlo := CTPP_get_opnd(ops[1], 32, sc, st, out_insts);
+    rhi := CTPP_get_opnd(ops[2], 32, sc, st, out_insts);
+    rc := CTPP_get_opnd(ops[3], 32, sc, st, out_insts);
+    c31 := CTPP_emit_const(out_insts, st, 32, 31);
+    sh := st[0].next_reg;
+    d32 := sh + 1;
+    p1 := sh + 2;
+    p2 := sh + 3;
+    st[0].next_reg = sh + 4;
+    CTPP_emit_bin(out_insts, st, CTP_POP_AND, 32, sh, rc, c31);
+    c32 := CTPP_emit_const(out_insts, st, 32, 32);
+    CTPP_emit_bin(out_insts, st, CTP_POP_SUB, 32, d32, c32, sh);
+    if is_r {
+      CTPP_emit_bin(out_insts, st, CTP_POP_SHR, 32, p1, rlo, sh);
+      CTPP_emit_bin(out_insts, st, CTP_POP_SHL, 32, p2, rhi, d32);
+    } else {
+      CTPP_emit_bin(out_insts, st, CTP_POP_SHL, 32, p1, rhi, sh);
+      CTPP_emit_bin(out_insts, st, CTP_POP_SHR, 32, p2, rlo, d32);
+    }
+    dr := CTPP_alloc_reg(ops[0], 32, sc, st);
+    CTPP_emit_bin(out_insts, st, CTP_POP_OR, 32, dr, p1, p2);
+    return true;
+  }
+
+  if (op0 == "dp4a" || op0 == "mad" || op0 == "selp") && opn == 4 && ti.w >= 8 {
+    if op0 == "dp4a" && ti.w != 32 { return false; }
+    cw: u32 = ifx op0 == "selp" then cast(u32) 1 else ti.w;
+    ra := CTPP_get_opnd(ops[1], ti.w, sc, st, out_insts);
+    rb := CTPP_get_opnd(ops[2], ti.w, sc, st, out_insts);
+    rc := CTPP_get_opnd(ops[3], cw, sc, st, out_insts);
+    dr := CTPP_alloc_reg(ops[0], ti.w, sc, st);
+    if op0 == "selp" {
+      CTPP_emit_t3(out_insts, st, CTP_POP_SELP, ti.w, dr, rc, ra, rb);
+    } else {
+      CTPP_emit_t3(out_insts, st, ifx op0 == "dp4a" then CTP_POP_DP4A_S32 else CTP_POP_MAD_LO, ti.w, dr, ra, rb, rc);
+    }
+    return true;
+  }
+
+  if op0 == "setp" && pn >= 3 && opn == 3 && ti.w != 0 {
+    cmp := parts[1];
+    ra := CTPP_get_opnd(ops[1], ti.w, sc, st, out_insts);
+    rb := CTPP_get_opnd(ops[2], ti.w, sc, st, out_insts);
+    if ti.is_float {
+      fi := CTPP_fcmp_imm(cmp);
+      if fi < 0 { return false; }
+      dr := CTPP_alloc_reg(ops[0], 1, sc, st);
+      CTPP_emit_b2(out_insts, st, CTP_POP_FCMP, 1, dr, ra, rb, fm, cast(u64) fi);
+      return true;
+    }
+    swp := false;
+    imm: u64 = 0;
+    if cmp != "eq" {
+      if cmp == "ne" {
+        imm = 1;
+      } else if cmp == "lt" || cmp == "lo" {
+        imm = ifx ti.is_signed then 4 else 2;
+      } else if cmp == "le" || cmp == "ls" {
+        imm = ifx ti.is_signed then 5 else 3;
+      } else if cmp == "gt" || cmp == "hi" {
+        imm = ifx ti.is_signed then 4 else 2;
+        swp = true;
+      } else if cmp == "ge" || cmp == "hs" {
+        imm = ifx ti.is_signed then 5 else 3;
+        swp = true;
+      } else {
+        return false;
+      }
+    }
+    dr := CTPP_alloc_reg(ops[0], 1, sc, st);
+    CTPP_emit_raw(out_insts, st, CTP_PtxInst.{ op = CTP_POP_SETP, width = 1, dst = dr, a = ifx swp then rb else ra, b = ifx swp then ra else rb, imm = imm });
+    return true;
+  }
+
+  if (op0 == "neg" || op0 == "not" || op0 == "cnot") && opn == 2 && ti.w != 0 {
+    if ti.is_float && op0 != "neg" { return false; }
+    ra := CTPP_get_opnd(ops[1], ti.w, sc, st, out_insts);
+    dr := CTPP_alloc_reg(ops[0], ti.w, sc, st);
+    uop := ifx op0 == "not" then CTP_POP_NOT else (ifx op0 == "cnot" then CTP_POP_CNOT else (ifx ti.is_float then CTP_POP_FNEG else CTP_POP_NEG));
+    CTPP_emit_u1(out_insts, st, uop, ti.w, dr, ra, fm);
+    return true;
+  }
+
+  if opn == 3 && ti.w != 0 {
+    bop := CTPP_bin_op(op0, ti.is_float);
+    if bop == 0 { return false; }
+    sw_b: u32 = ifx (op0 == "shl" || op0 == "shr") then cast(u32) 32 else ti.w;
+    ra := CTPP_get_opnd(ops[1], ti.w, sc, st, out_insts);
+    rb := CTPP_get_opnd(ops[2], sw_b, sc, st, out_insts);
+    if sw_b != ti.w {
+      nr := st[0].next_reg;
+      st[0].next_reg = nr + 1;
+      CTPP_emit_cvt(out_insts, st, ti.w, nr, rb, sw_b, false);
+      rb = nr;
+    }
+    dr := CTPP_alloc_reg(ops[0], ti.w, sc, st);
+    fl := (ifx ti.is_signed then CTP_PTX_SIGNED else cast(u32) 0) | fm;
+    CTPP_emit_raw(out_insts, st, CTP_PtxInst.{ op = bop, width = ti.w, flags = fl, dst = dr, a = ra, b = rb });
+    return true;
+  }
+
+  return false;
+}
+
+CTPP_parse_func_buf :: (
+  ptx_text: string,
+  sig: CTP_ProcSig,
+  sc: CTPP_Scratch,
+  out_insts: [] CTP_PtxInst
+) -> CTPP_ProgMeta #export_c #effects(reads, writes, traps) {
+  if !sig.ok { return CTPP_ProgMeta.{}; }
+  st := [1] CTPP_State.[CTPP_State.{ next_reg = sig.param_count, ok = true }];
+  pos := [1] int.[0];
+  seen_entry := false;
+  in_body := false;
+
+  while pos[0] < ptx_text.count {
+    line := CTP_next_line(ptx_text, pos[..]);
+    sl := CTP_find_str(line, "//", 0);
+    if sl >= 0 { line = line[0..<sl]; }
+    t := CTP_trim_ws(line);
+    if t.count == 0 { continue; }
+    if !seen_entry {
+      if !CTP_contains(t, ".entry ") && !CTP_contains(t, ".func ") { continue; }
+      seen_entry = true;
+    }
+    if !in_body {
+      if CTP_starts_with(t, ".param ") {
+        wtoks: [16] string;
+        wn := CTP_split_ws(t, wtoks[..]);
+        if wn == -1 || st[0].param_name_cnt >= sc.param_names.count { return CTPP_ProgMeta.{}; }
+        last := wtoks[wn - 1];
+        if CTP_ends_with(last, ";") { last = last[0..<(last.count - 1)]; }
+        pnm := CTP_clean_tok(last);
+        if pnm.count == 0 { return CTPP_ProgMeta.{}; }
+        sc.param_names[st[0].param_name_cnt] = pnm;
+        st[0].param_name_cnt += 1;
+      }
+      if CTP_find_byte(t, '{', 0) >= 0 { in_body = true; }
+      continue;
+    }
+    if t[0] == '}' { break; }
+    if CTP_starts_with(t, ".reg ") || CTP_starts_with(t, ".loc ") || CTP_starts_with(t, ".pragma ") { continue; }
+    if st[0].body_cnt >= sc.body.count { return CTPP_ProgMeta.{}; }
+    sc.body[st[0].body_cnt] = t;
+    st[0].body_cnt += 1;
+  }
+  if st[0].body_cnt == 0 { return CTPP_ProgMeta.{}; }
+
+  ret_w := sig.ret_width;
+  has_ret_out_ptr := ret_w != 0 && st[0].param_name_cnt == sig.param_count + 1;
+  p_off := ifx has_ret_out_ptr then 1 else 0;
+  ret_ptr_param := ifx has_ret_out_ptr then sc.param_names[0] else "";
+
+  for bi: 0..<st[0].body_cnt {
+    l := sc.body[bi];
+    if CTP_ends_with(l, ":") {
+      if l.count < 2 { return CTPP_ProgMeta.{}; }
+      lcnt := [1] int.[st[0].label_cnt];
+      if !CTPP_put_kv_int(sc.labels, lcnt[..], l[0..<(l.count - 1)], st[0].inst_cnt) { return CTPP_ProgMeta.{}; }
+      st[0].label_cnt = lcnt[0];
+      continue;
+    }
+    if CTP_ends_with(l, ";") {
+      l = CTP_trim_ws(l[0..<(l.count - 1)]);
+      if l.count == 0 { continue; }
+    }
+    has_pred := false;
+    pred_reg := -1;
+    if l[0] == '@' {
+      has_pred = true;
+      sp0 := CTPP_find_ws(l);
+      if sp0 < 2 { return CTPP_ProgMeta.{}; }
+      ptok := l[1..<sp0];
+      pred_neg := CTP_starts_with(ptok, "!");
+      if pred_neg { ptok = ptok[1..<ptok.count]; }
+      pri := CTPP_find_reg(sc, st[0].reg_cnt, ptok);
+      if pri < 0 { return CTPP_ProgMeta.{}; }
+      pred_reg = sc.regs[pri].id;
+      if pred_neg {
+        nr := st[0].next_reg;
+        st[0].next_reg = nr + 1;
+        CTPP_emit_raw(out_insts, st[..], CTP_PtxInst.{ op = CTP_POP_NOT, width = 1, dst = nr, a = pred_reg });
+        pred_reg = nr;
+      }
+      l = CTP_trim_ws(l[(sp0 + 1)..<l.count]);
+    }
+    sp := 0; // mutant: equivalent (l is trimmed and non-empty so l[0] is never whitespace)
+    while sp < l.count && !CTP_is_ws(l[sp]) { sp += 1; }
+    mn := l[0..<sp];
+    ops: [8] string;
+    opn := CTP_split_asm_ops(l[sp..<l.count], ops[..]);
+    if opn < 0 { return CTPP_ProgMeta.{}; }
+    if mn == "ret" {
+      if has_pred { return CTPP_ProgMeta.{}; }
+      CTPP_emit_raw(out_insts, st[..], CTP_PtxInst.{ op = CTP_POP_RET, a = st[0].ret_val_reg });
+    } else if CTP_starts_with(mn, "trap") {
+      pr := ifx has_pred then pred_reg else CTPP_emit_const(out_insts, st[..], 1, 1);
+      tk: u64 = cast(u64) CTIR_TrapKind.ASSERT_FAILED;
+      if opn >= 1 {
+        uv: [1] u64;
+        if CTP_parse_dec_u64(ops[0], uv[..]) && uv[0] != 0 { tk = uv[0]; }
+      }
+      CTPP_emit_raw(out_insts, st[..], CTP_PtxInst.{ op = CTP_POP_TRAP_IF, a = pr, imm = tk });
+    } else if mn == "bra" || mn == "bra.uni" {
+      if opn != 1 || st[0].patch_cnt >= sc.patches.count { return CTPP_ProgMeta.{}; }
+      pc := st[0].inst_cnt;
+      CTPP_emit_raw(out_insts, st[..], CTP_PtxInst.{ op = CTP_POP_BRA, a = pred_reg });
+      sc.patches[st[0].patch_cnt] = CTPP_Patch.{ pc = pc, label = ops[0] };
+      st[0].patch_cnt += 1;
+    } else {
+      if has_pred { return CTPP_ProgMeta.{}; }
+      if !CTPP_parse_inst(mn, ops[0..<opn], sig, p_off, ret_ptr_param, sc, st[..], out_insts) {
+        return CTPP_ProgMeta.{};
+      }
+    }
+    if !st[0].ok { return CTPP_ProgMeta.{}; }
+  }
+
+  for pi: 0..<st[0].patch_cnt {
+    tpc := CTPP_get_kv_int(sc.labels, st[0].label_cnt, sc.patches[pi].label);
+    if tpc < 0 { return CTPP_ProgMeta.{}; }
+    out_insts[sc.patches[pi].pc].b = tpc;
+  }
+  if st[0].inst_cnt == 0 { return CTPP_ProgMeta.{}; }
+  return CTPP_ProgMeta.{
+    ok = true,
+    param_count = sig.param_count,
+    reg_count = st[0].next_reg,
+    inst_count = st[0].inst_cnt,
+    ret_width = ret_w,
+    mem_elem_width = sig.mem_elem_width,
+    mem_len = ifx sig.mem_elem_width != 0 then sig.mem_len else 0
+  };
+}
+
+CTPP_parse_func :: (
+  ptx_text: string,
+  sig: CTP_ProcSig,
+  out_insts: [] CTP_PtxInst
+) -> CTPP_ProgMeta #export_c #effects(reads, writes, traps) {
+  pnames: [64] string;
+  body: [CTPP_MAX_LINES] string;
+  regs: [CTPP_MAX_REGS] CTPP_RegEntry;
+  ret_ptrs: [16] string;
+  slice_bases: [16] string;
+  slice_idxs: [64] CTPP_KvInt;
+  labels: [CTPP_MAX_LABELS] CTPP_KvInt;
+  patches: [CTPP_MAX_LABELS] CTPP_Patch;
+  sc := CTPP_Scratch.{
+    param_names = pnames[..],
+    body = body[..],
+    regs = regs[..],
+    ret_ptr_regs = ret_ptrs[..],
+    slice_base_regs = slice_bases[..],
+    slice_idxs = slice_idxs[..],
+    labels = labels[..],
+    patches = patches[..]
+  };
+  return CTPP_parse_func_buf(ptx_text, sig, sc, out_insts);
+}
+
+#test "CTPP_type_info, split_dots, strip_brackets, fcmp_imm, and bin_op cover all cases" {
+  #assert CTPP_type_info("pred").w == 1 && !CTPP_type_info("pred").is_signed && !CTPP_type_info("pred").is_float;
+  #assert CTPP_type_info("s8").w == 8 && CTPP_type_info("s8").is_signed;
+  #assert CTPP_type_info("u8").w == 8 && !CTPP_type_info("u8").is_signed;
+  #assert CTPP_type_info("b16").w == 16 && !CTPP_type_info("b16").is_signed;
+  #assert CTPP_type_info("s16").w == 16 && CTPP_type_info("s16").is_signed;
+  #assert CTPP_type_info("u32").w == 32 && !CTPP_type_info("u32").is_signed && !CTPP_type_info("u32").is_float;
+  #assert CTPP_type_info("s64").w == 64 && CTPP_type_info("s64").is_signed;
+  #assert CTPP_type_info("b64").w == 64 && !CTPP_type_info("b64").is_signed;
+  #assert CTPP_type_info("f32").w == 32 && CTPP_type_info("f32").is_float && !CTPP_type_info("f32").is_signed;
+  #assert CTPP_type_info("f64").w == 64 && CTPP_type_info("f64").is_float;
+  #assert CTPP_type_info("").w == 0 && CTPP_type_info("s").w == 0 && CTPP_type_info("s7").w == 0;
+  #assert CTPP_type_info("f16").w == 0 && CTPP_type_info("x32").w == 0;
+
+  d3: [3] string;
+  #assert CTPP_split_dots("", d3[..]) == 0;
+  #assert CTPP_split_dots("ret", d3[..]) == 1 && d3[0] == "ret";
+  #assert CTPP_split_dots("add.ftz.f32", d3[..]) == 3 && d3[0] == "add" && d3[1] == "ftz" && d3[2] == "f32";
+  d2: [2] string;
+  #assert CTPP_split_dots("a.b.c", d2[..]) == -1;
+  d1: [1] string;
+  #assert CTPP_split_dots("a.b", d1[..]) == -1;
+
+  #assert CTPP_strip_brackets(" [%rd0] ") == "%rd0";
+  #assert CTPP_strip_brackets("[ %rd0 + 8 ]") == "%rd0 + 8";
+  #assert CTPP_strip_brackets("%rd0") == "%rd0";
+  #assert CTPP_strip_brackets("[") == "[";
+  #assert CTPP_strip_brackets("[a") == "[a";
+  #assert CTPP_strip_brackets("a]") == "a]";
+
+  #assert CTPP_find_ws("a b") == 1 && CTPP_find_ws("ab\tc") == 2 && CTPP_find_ws("abc") == -1 && CTPP_find_ws("") == -1;
+
+  #assert CTPP_fcmp_imm("eq") == 0 && CTPP_fcmp_imm("equ") == 0;
+  #assert CTPP_fcmp_imm("ne") == 1 && CTPP_fcmp_imm("neu") == 1;
+  #assert CTPP_fcmp_imm("lt") == 2 && CTPP_fcmp_imm("ltu") == 2;
+  #assert CTPP_fcmp_imm("le") == 3 && CTPP_fcmp_imm("leu") == 3;
+  #assert CTPP_fcmp_imm("gt") == 4 && CTPP_fcmp_imm("gtu") == 4;
+  #assert CTPP_fcmp_imm("ge") == 5 && CTPP_fcmp_imm("geu") == 5;
+  #assert CTPP_fcmp_imm("nan") == -1;
+
+  #assert CTPP_bin_op("add", false) == CTP_POP_ADD && CTPP_bin_op("add", true) == CTP_POP_FADD;
+  #assert CTPP_bin_op("sub", false) == CTP_POP_SUB && CTPP_bin_op("sub", true) == CTP_POP_FSUB;
+  #assert CTPP_bin_op("mul", false) == CTP_POP_MUL_LO && CTPP_bin_op("mul", true) == CTP_POP_FMUL;
+  #assert CTPP_bin_op("div", false) == CTP_POP_DIV && CTPP_bin_op("div", true) == CTP_POP_FDIV;
+  #assert CTPP_bin_op("rem", false) == CTP_POP_REM && CTPP_bin_op("rem", true) == 0;
+  #assert CTPP_bin_op("shl", false) == CTP_POP_SHL && CTPP_bin_op("shr", false) == CTP_POP_SHR;
+  #assert CTPP_bin_op("and", false) == CTP_POP_AND && CTPP_bin_op("or", false) == CTP_POP_OR && CTPP_bin_op("xor", false) == CTP_POP_XOR;
+  #assert CTPP_bin_op("bad", false) == 0;
+}
+
+#test "CTPP_parse_func parses scalar ALU, cvt, bfe, shf, dp4a, mad, selp, setp, float, predication, and traps" {
+  sig := CTP_ProcSig.{
+    ok = true,
+    param_count = 3,
+    ret_tag = CTIR_TypeTag.S32,
+    ret_width = 32
+  };
+  sig.param_tags[0] = CTIR_TypeTag.S8;
+  sig.param_widths[0] = 8;
+  sig.param_tags[1] = CTIR_TypeTag.U8;
+  sig.param_widths[1] = 8;
+  sig.param_tags[2] = CTIR_TypeTag.S32;
+  sig.param_widths[2] = 32;
+
+  ptx := ".version 7.0\n// hdr\n.visible .entry kern(\n  .param .u64 p_ret,\n  .param .s8 p0;\n  .param .u8 p1,\n  .param .s32 p2\n)\n{\n  .reg .b32 %r<20>;\n  .loc 1 2 0\n  .pragma \"nounroll\";\n  ;\n  ld.param.u64 %rd_ret, [p_ret];\n  cvta.to.global.u64 %rd_g, %rd_ret;\n  ld.param.s32 %r0, [p0];\n  ld.param.u32 %r1, [p1];\n  ld.param.s32 %r2, [p2];\n  bfe.s32 %r3, %r2, 0, 8;\n  bfe.u32 %r4, %r2, 4, 16;\n  shf.r.wrap.b32 %r5, %r3, %r4, %r2;\n  shf.l.wrap.b32 %r6, %r3, %r4, 5;\n  dp4a.s32.s32 %r7, %r5, %r6, %r0;\n  mad.lo.s32 %r8, %r7, %r1, %r2;\n  setp.lt.s32 %p0, %r8, 0;\n  setp.lo.u32 %p1, %r1, 10;\n  setp.le.s32 %p2, %r8, 5;\n  setp.ls.u32 %p3, %r1, 5;\n  setp.gt.s32 %p4, %r8, 1;\n  setp.hi.u32 %p5, %r1, 1;\n  setp.ge.s32 %p6, %r8, 2;\n  setp.hs.u32 %p7, %r1, 2;\n  setp.eq.u32 %p8, %r1, 0;\n  setp.ne.u32 %p9, %r1, 0;\n  @%p8 trap 2;\n  @!%p9 bra L_A;\n  bra.uni L_B;\nL_A:\n  trap;\nL_B:\n  selp.b32 %r9, %r7, %r8, %p0;\n  neg.s32 %r10, %r9;\n  not.b32 %r11, %r10;\n  cnot.b32 %r12, %r11;\n  cvt.s64.s32 %rd2, %r12;\n  shl.b64 %rd3, %rd2, %r1;\n  shr.s64 %rd4, %rd3, 2;\n  cvt.u32.u64 %r13, %rd4;\n  mov.f32 %f0, 0f3f800000;\n  mov.f32 %f1, 0F40000000;\n  add.ftz.f32 %f2, %f0, %f1;\n  neg.approx.f32 %f3, %f2;\n  setp.lt.ftz.f32 %pf, %f3, %f0;\n  mov.f64 %fd0, 0d3ff0000000000000;\n  mov.f64 %fd1, 0D4000000000000000;\n  setp.ge.f64 %pfd, %fd0, %fd1;\n  st.global.s32 [%rd_g], %r13;\n  ret;\n}\nignored_after_brace\n";
+  insts: [128] CTP_PtxInst;
+  m := CTPP_parse_func(ptx, sig, insts[..]);
+  #assert m.ok && m.param_count == 3 && m.ret_width == 32 && m.inst_count > 40;
+  #assert insts[0].op == CTP_POP_CVT && insts[0].width == 32 && insts[0].src_width == 8 && insts[0].flags == CTP_PTX_SIGNED;
+  #assert insts[1].op == CTP_POP_CVT && insts[1].width == 32 && insts[1].src_width == 8 && insts[1].flags == 0;
+  #assert insts[2].op == CTP_POP_MOV && insts[2].width == 32 && insts[2].a == 2;
+  #assert insts[m.inst_count - 1].op == CTP_POP_RET && insts[m.inst_count - 1].a >= 3;
+}
+
+#test "CTPP_parse_func handles global slices across element widths and rejects malformed inputs" {
+  for ew_i: 0..<4 {
+    ew: u32 = ifx ew_i == 0 then cast(u32) 8 else (ifx ew_i == 1 then cast(u32) 16 else (ifx ew_i == 2 then cast(u32) 32 else cast(u32) 64));
+    etag := ifx ew == 8 then CTIR_TypeTag.S8 else (ifx ew == 16 then CTIR_TypeTag.S16 else (ifx ew == 32 then CTIR_TypeTag.S32 else CTIR_TypeTag.S64));
+    ssig := CTP_ProcSig.{
+      ok = true,
+      param_count = 2,
+      ret_tag = CTIR_TypeTag.VOID,
+      ret_width = 0,
+      mem_elem_tag = etag,
+      mem_elem_width = ew,
+      mem_len = 4
+    };
+    ssig.param_tags[0] = CTIR_TypeTag.SLICE;
+    ssig.param_widths[0] = 64;
+    ssig.param_tags[1] = CTIR_TypeTag.U64;
+    ssig.param_widths[1] = 64;
+
+    sptx := ifx ew == 8 then
+      ".func sl(\n .param .u64 ps,\n .param .u64 pi\n)\n{\n ld.param.u64 %rd0, [ps];\n cvta.to.global.u64 %rd1, %rd0;\n ld.param.u64 %rd2, [pi];\n add.u64 %rd3, %rd1, %rd2;\n add.u64 %rd4, %rd2, %rd1;\n ld.global.s64 %v0, [%rd3];\n st.global.s8 [%rd1 + 8], %v0;\n st.global.s8 [%rd4], %v0;\n trap 0;\n trap bad;\n ret;\n}\n"
+    else (ifx ew == 16 then
+      ".func sl(\n .param .u64 ps,\n .param .u64 pi\n)\n{\n ld.param.u64 %rd0, [ps];\n cvta.to.global.u64 %rd1, %rd0;\n ld.param.u64 %rd2, [pi];\n add.u64 %rd3, %rd1, %rd2;\n add.u64 %rd4, %rd2, %rd1;\n ld.global.s64 %v0, [%rd3];\n st.global.s16 [%rd1 + 8], %v0;\n st.global.s16 [%rd4], %v0;\n ret;\n}\n"
+    else (ifx ew == 32 then
+      ".func sl(\n .param .u64 ps,\n .param .u64 pi\n)\n{\n ld.param.u64 %rd0, [ps];\n cvta.to.global.u64 %rd1, %rd0;\n ld.param.u64 %rd2, [pi];\n add.u64 %rd3, %rd1, %rd2;\n add.u64 %rd4, %rd2, %rd1;\n ld.global.s64 %v0, [%rd3];\n st.global.s32 [%rd1 + 8], %v0;\n st.global.s32 [%rd4], %v0;\n ret;\n}\n"
+    else
+      ".func sl(\n .param .u64 ps,\n .param .u64 pi\n)\n{\n ld.param.u64 %rd0, [ps];\n cvta.to.global.u64 %rd1, %rd0;\n ld.param.u64 %rd2, [pi];\n add.u64 %rd3, %rd1, %rd2;\n add.u64 %rd4, %rd2, %rd1;\n ld.global.s64 %v0, [%rd3];\n st.global.s64 [%rd1 + 8], %v0;\n st.global.s64 [%rd4], %v0;\n ret;\n}\n"));
+    ins: [64] CTP_PtxInst;
+    sm := CTPP_parse_func(sptx, ssig, ins[..]);
+    #assert sm.ok && sm.mem_elem_width == ew && sm.mem_len == 4 && sm.ret_width == 0;
+    #assert ins[sm.inst_count - 1].op == CTP_POP_RET && ins[sm.inst_count - 1].a == -1;
+  }
+
+  vsig := CTP_ProcSig.{ ok = true, ret_tag = CTIR_TypeTag.VOID };
+  ins2: [16] CTP_PtxInst;
+  #assert !CTPP_parse_func("", vsig, ins2[..]).ok;
+  #assert !CTPP_parse_func(".entry f() { }", vsig, ins2[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n L0:\n }\n", vsig, ins2[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n :\n ret;\n}\n", vsig, ins2[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n @%p0\n}\n", vsig, ins2[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n @%p0 ret;\n}\n", vsig, ins2[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n bra NO_SUCH;\n}\n", vsig, ins2[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n ret;\n}\n", CTP_ProcSig.{ ok = false }, ins2[..]).ok;
+}
+
+#test "Exact instruction field and register allocation pin-down across all PTX opcodes" {
+  // 1. Helper sets & maps: add_str duplicate/capacity, put_kv_int update/capacity, get_kv_int missing
+  sa: [2] string;
+  scnt := [1] int.[0];
+  #assert CTPP_add_str(sa[..], scnt[..], "a") && scnt[0] == 1;
+  #assert CTPP_add_str(sa[..], scnt[..], "a") && scnt[0] == 1;
+  #assert CTPP_add_str(sa[..], scnt[..], "b") && scnt[0] == 2;
+  #assert !CTPP_add_str(sa[..], scnt[..], "c") && scnt[0] == 2;
+
+  kv: [2] CTPP_KvInt;
+  kcnt := [1] int.[0];
+  #assert CTPP_put_kv_int(kv[..], kcnt[..], "x", 10) && kcnt[0] == 1;
+  #assert CTPP_put_kv_int(kv[..], kcnt[..], "y", 20) && kcnt[0] == 2;
+  #assert CTPP_put_kv_int(kv[..], kcnt[..], "x", 30) && kcnt[0] == 2;
+  #assert !CTPP_put_kv_int(kv[..], kcnt[..], "z", 40) && kcnt[0] == 2;
+  #assert CTPP_get_kv_int(kv[..], kcnt[0], "x") == 30 && CTPP_get_kv_int(kv[..], kcnt[0], "y") == 20;
+  #assert CTPP_get_kv_int(kv[..], kcnt[0], "w") == -1;
+
+  // 2. Minimal 1-inst ret + label at pc 0 + mem_len = 0 when mem_elem_width == 0 even if sig.mem_len > 0
+  vsig := CTP_ProcSig.{ ok = true, ret_tag = CTIR_TypeTag.VOID, mem_len = 7 };
+  ins: [64] CTP_PtxInst;
+  m1 := CTPP_parse_func(".entry e() {\n L0:\n bra L0;\n}\n", vsig, ins[..]);
+  #assert m1.ok && m1.inst_count == 1 && m1.reg_count == 0 && m1.mem_len == 0;
+  #assert ins[0].op == CTP_POP_BRA && ins[0].a == -1 && ins[0].b == 0 && ins[0].dst == -1;
+
+  // 3. Register width re-allocation + operand width auto-CVT + direct param (no ret_out_ptr when param_name_cnt == param_count)
+  sig1 := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.U32, ret_width = 32 };
+  sig1.param_tags[0] = CTIR_TypeTag.U16;
+  sig1.param_widths[0] = 16;
+  ptx_re := ".entry f(\n .param .u16 p0\n)\n{\n ld.param.u16 %r0, [p0];\n add.u32 %r1, %r0, 5;\n mov.u32 %r0, %r1;\n add.u32 %r2, %r0, %r1;\n ret;\n}\n";
+  mr := CTPP_parse_func(ptx_re, sig1, ins[..]);
+  #assert mr.ok && mr.param_count == 1 && mr.inst_count == 7 && mr.reg_count == 7;
+  #assert ins[0].op == CTP_POP_MOV && ins[0].width == 16 && ins[0].dst == 1 && ins[0].a == 0;
+  #assert ins[1].op == CTP_POP_CVT && ins[1].width == 32 && ins[1].src_width == 16 && ins[1].flags == 0 && ins[1].dst == 2 && ins[1].a == 1;
+  #assert ins[2].op == CTP_POP_CONST && ins[2].width == 32 && ins[2].dst == 3 && ins[2].imm == 5;
+  #assert ins[3].op == CTP_POP_ADD && ins[3].width == 32 && ins[3].dst == 4 && ins[3].a == 2 && ins[3].b == 3 && ins[3].flags == 0;
+  #assert ins[4].op == CTP_POP_MOV && ins[4].width == 32 && ins[4].dst == 5 && ins[4].a == 4;
+  #assert ins[5].op == CTP_POP_ADD && ins[5].width == 32 && ins[5].dst == 6 && ins[5].a == 5 && ins[5].b == 4;
+  #assert ins[6].op == CTP_POP_RET && ins[6].a == -1;
+
+  // 4. Exact bfe (lsb=0 & lsb=8, s32 & u32), shf.r & shf.l, dp4a, mad, selp
+  sig2 := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.U32, ret_width = 32 };
+  sig2.param_tags[0] = CTIR_TypeTag.U32;
+  sig2.param_widths[0] = 32;
+  sig2.param_tags[1] = CTIR_TypeTag.U32;
+  sig2.param_widths[1] = 32;
+  ptx_ops := ".entry g(\n .param .u64 pr,\n .param .u32 a,\n .param .u32 b\n)\n{\n ld.param.u64 %rd0, [pr];\n ld.param.u32 %a, [a];\n ld.param.u32 %b, [b];\n bfe.s32 %x0, %a, 0, 8;\n bfe.u32 %x1, %a, 8, 16;\n shf.r.wrap.b32 %s0, %a, %b, %x1;\n shf.l.wrap.b32 %s1, %a, %b, %x1;\n dp4a.s32.s32 %d0, %a, %b, %s0;\n mad.lo.u32 %m0, %a, %b, %s1;\n setp.eq.u32 %p0, %a, %b;\n selp.u32 %z0, %d0, %m0, %p0;\n st.global.u32 [%rd0], %z0;\n ret;\n}\n";
+  mo := CTPP_parse_func(ptx_ops, sig2, ins[..]);
+  #assert mo.ok && mo.inst_count == 27 && mo.reg_count == 28;
+  // ld.param a->2, b->3; bfe.s32 lsb=0: CVT(8,4,2,32,0), CVT(32,5,4,8,SIGNED)
+  #assert ins[2].op == CTP_POP_CVT && ins[2].width == 8 && ins[2].src_width == 32 && ins[2].flags == 0 && ins[2].dst == 4 && ins[2].a == 2;
+  #assert ins[3].op == CTP_POP_CVT && ins[3].width == 32 && ins[3].src_width == 8 && ins[3].flags == CTP_PTX_SIGNED && ins[3].dst == 5 && ins[3].a == 4;
+  // bfe.u32 lsb=8, len=16: CONST(32,6,8), SHR(32,7,2,6), CVT(16,8,7,32,0), CVT(32,9,8,16,0)
+  #assert ins[4].op == CTP_POP_CONST && ins[4].width == 32 && ins[4].dst == 6 && ins[4].imm == 8;
+  #assert ins[5].op == CTP_POP_SHR && ins[5].width == 32 && ins[5].dst == 7 && ins[5].a == 2 && ins[5].b == 6;
+  #assert ins[6].op == CTP_POP_CVT && ins[6].width == 16 && ins[6].src_width == 32 && ins[6].dst == 8 && ins[6].a == 7;
+  #assert ins[7].op == CTP_POP_CVT && ins[7].width == 32 && ins[7].src_width == 16 && ins[7].flags == 0 && ins[7].dst == 9 && ins[7].a == 8;
+  // shf.r (ins 8..14): c31=10, sh=11, d32=12, p1=13, p2=14, c32=15, dr=16
+  #assert ins[8].op == CTP_POP_CONST && ins[8].imm == 31 && ins[8].dst == 10;
+  #assert ins[9].op == CTP_POP_AND && ins[9].dst == 11 && ins[9].a == 9 && ins[9].b == 10;
+  #assert ins[10].op == CTP_POP_CONST && ins[10].imm == 32 && ins[10].dst == 15;
+  #assert ins[11].op == CTP_POP_SUB && ins[11].dst == 12 && ins[11].a == 15 && ins[11].b == 11;
+  #assert ins[12].op == CTP_POP_SHR && ins[12].dst == 13 && ins[12].a == 2 && ins[12].b == 11;
+  #assert ins[13].op == CTP_POP_SHL && ins[13].dst == 14 && ins[13].a == 3 && ins[13].b == 12;
+  #assert ins[14].op == CTP_POP_OR && ins[14].dst == 16 && ins[14].a == 13 && ins[14].b == 14;
+  // shf.l (ins 15..21): p1=SHL(rhi=3, sh), p2=SHR(rlo=2, d32)
+  #assert ins[19].op == CTP_POP_SHL && ins[19].a == 3 && ins[20].op == CTP_POP_SHR && ins[20].a == 2;
+  // dp4a (ins 22), mad (ins 23), setp (ins 24), selp (ins 25), ret (ins 26)
+  #assert ins[22].op == CTP_POP_DP4A_S32 && ins[22].width == 32 && ins[22].dst == 24 && ins[22].a == 2 && ins[22].b == 3 && ins[22].c == 16;
+  #assert ins[23].op == CTP_POP_MAD_LO && ins[23].width == 32 && ins[23].dst == 25 && ins[23].a == 2 && ins[23].b == 3 && ins[23].c == 23;
+  #assert ins[24].op == CTP_POP_SETP && ins[24].width == 1 && ins[24].dst == 26 && ins[24].a == 2 && ins[24].b == 3 && ins[24].imm == 0;
+  #assert ins[25].op == CTP_POP_SELP && ins[25].width == 32 && ins[25].dst == 27 && ins[25].a == 26 && ins[25].b == 24 && ins[25].c == 25;
+  #assert ins[26].op == CTP_POP_RET && ins[26].a == 27;
+}
+
+#test "Complete boundary pin-down for setp, unary, binary, hex-float, global memory, predication, and scratch limits" {
+  d3: [3] string;
+  d2: [2] string;
+  #assert CTPP_split_dots(".a", d3[..]) == 2 && d3[0] == "" && d3[1] == "a";
+  #assert CTPP_split_dots("a.b.c.d", d2[..]) == -1;
+  #assert CTPP_strip_brackets("[]") == "";
+  #assert CTPP_find_ws(" a") == 0;
+
+  // 1. Exact setp (signed, unsigned, pred, float ftz/approx), unary, binary, hex floats,predicated trap/bra
+  bsig := CTP_ProcSig.{ ok = true, param_count = 0, ret_tag = CTIR_TypeTag.BOOL, ret_width = 1 };
+  ins: [128] CTP_PtxInst;
+  ptx_cmp := "//col0\n.entry k(\n .param .u64 pr;\n)\n{\n ld.param.u64 %rr, [pr]; //inline\n mov.f32 %f0, 0f13f800000;\n mov.f64 %d0, 0d3ff0000000000000;\n setp.lt.ftz.f32 %pf0, %f0, %f0;\n setp.ge.approx.f64 %pf1, %d0, %d0;\n mov.s32 %a, 10;\n mov.s32 %b, 20;\n setp.eq.pred p, %pf0, %pf1;\n setp.ne.s32 %p1, %a, %b;\n setp.lt.s32 %p2, %a, %b;\n setp.lo.u32 %p3, %a, %b;\n setp.le.s32 %p4, %a, %b;\n setp.ls.u32 %p5, %a, %b;\n setp.gt.s32 %p6, %a, %b;\n setp.hi.u32 %p7, %a, %b;\n setp.ge.s32 %p8, %a, %b;\n setp.hs.u32 %p9, %a, %b;\n @p trap 5;\n @!p bra.uni L1;\n trap;\n trap 0;\n trap xyz;\nL1:\n not.pred %pn, p;\n cnot.b32 %cn, %a;\n neg.s32 %ng, %a;\n neg.ftz.f32 %nf, %f0;\n and.pred %ap, p, %pn;\n shl.b64 %sh64, 3, 2;\n shr.s64 %sr64, %sh64, 1;\n selp.b8 %sb, 1, 2, p;\n st.global.u8 [%rr], %ap;\n ret;\n}\n";
+  mc := CTPP_parse_func(ptx_cmp, bsig, ins[..]);
+  #assert mc.ok && mc.ret_width == 1;
+  // ins[0]: CONST(32, 0x3f800000), ins[1]: MOV(32, %f0, 0), ins[2]: CONST(64, 0x3ff0000000000000), ins[3]: MOV(64)
+  #assert ins[0].op == CTP_POP_CONST && ins[0].width == 32 && ins[0].imm == 0x3f800000;
+  #assert ins[2].op == CTP_POP_CONST && ins[2].width == 64 && ins[2].imm == 0x3ff0000000000000;
+  #assert ins[4].op == CTP_POP_FCMP && ins[4].width == 1 && ins[4].flags == CTP_PTX_FTZ_APPROX && ins[4].imm == 2;
+  #assert ins[5].op == CTP_POP_FCMP && ins[5].width == 1 && ins[5].flags == CTP_PTX_FTZ_APPROX && ins[5].imm == 5;
+  // %a is dst of ins[7] (reg 7), %b is dst of ins[9] (reg 9)
+  ra := ins[7].dst;
+  rb := ins[9].dst;
+  #assert ins[10].op == CTP_POP_SETP && ins[10].imm == 0 && ins[10].flags == 0;
+  #assert ins[11].op == CTP_POP_SETP && ins[11].imm == 1 && ins[11].a == ra && ins[11].b == rb;
+  #assert ins[12].op == CTP_POP_SETP && ins[12].imm == 4 && ins[12].a == ra && ins[12].b == rb;
+  #assert ins[13].op == CTP_POP_SETP && ins[13].imm == 2 && ins[13].a == ra && ins[13].b == rb;
+  #assert ins[14].op == CTP_POP_SETP && ins[14].imm == 5 && ins[14].a == ra && ins[14].b == rb;
+  #assert ins[15].op == CTP_POP_SETP && ins[15].imm == 3 && ins[15].a == ra && ins[15].b == rb;
+  #assert ins[16].op == CTP_POP_SETP && ins[16].imm == 4 && ins[16].a == rb && ins[16].b == ra;
+  #assert ins[17].op == CTP_POP_SETP && ins[17].imm == 2 && ins[17].a == rb && ins[17].b == ra;
+  #assert ins[18].op == CTP_POP_SETP && ins[18].imm == 5 && ins[18].a == rb && ins[18].b == ra;
+  #assert ins[19].op == CTP_POP_SETP && ins[19].imm == 3 && ins[19].a == rb && ins[19].b == ra;
+  // @p trap 5 -> ins[20]; @!p bra.uni L1 -> ins[21]=NOT(1), ins[22]=BRA(a=ins[21].dst, b=29)
+  #assert ins[20].op == CTP_POP_TRAP_IF && ins[20].a == ins[10].dst && ins[20].imm == 5;
+  #assert ins[21].op == CTP_POP_NOT && ins[21].width == 1 && ins[21].a == ins[10].dst;
+  #assert ins[22].op == CTP_POP_BRA && ins[22].a == ins[21].dst && ins[22].b == 29;
+  // unpredicated trap; trap 0; trap xyz; -> each emits CONST(1, 1) + TRAP_IF(imm=1)
+  #assert ins[23].op == CTP_POP_CONST && ins[23].width == 1 && ins[23].imm == 1;
+  #assert ins[24].op == CTP_POP_TRAP_IF && ins[24].a == ins[23].dst && ins[24].imm == 1;
+  #assert ins[26].op == CTP_POP_TRAP_IF && ins[26].imm == 1 && ins[28].op == CTP_POP_TRAP_IF && ins[28].imm == 1;
+  // unary & shl.b64 / shr.s64
+  #assert ins[29].op == CTP_POP_NOT && ins[29].width == 1 && ins[29].flags == 0;
+  #assert ins[30].op == CTP_POP_CNOT && ins[30].width == 32;
+  #assert ins[31].op == CTP_POP_NEG && ins[31].width == 32 && ins[31].flags == 0;
+  #assert ins[32].op == CTP_POP_FNEG && ins[32].width == 32 && ins[32].flags == CTP_PTX_FTZ_APPROX;
+  #assert ins[33].op == CTP_POP_AND && ins[33].width == 1;
+  // shl.b64 3, 2: CONST(64,3), CONST(32,2), CVT(64,sw=32,flags=0), SHL(64,flags=0)
+  #assert ins[35].op == CTP_POP_CONST && ins[35].width == 32 && ins[35].imm == 2;
+  #assert ins[36].op == CTP_POP_CVT && ins[36].width == 64 && ins[36].src_width == 32 && ins[36].flags == 0 && ins[36].a == ins[35].dst;
+  #assert ins[37].op == CTP_POP_SHL && ins[37].width == 64 && ins[37].b == ins[36].dst && ins[37].flags == 0;
+  // shr.s64 %sh64, 1: CONST(32,1), CVT(64,sw=32), SHR(64,flags=SIGNED)
+  #assert ins[40].op == CTP_POP_SHR && ins[40].width == 64 && ins[40].flags == CTP_PTX_SIGNED;
+  // add.ftz.f32 / sub.s32 flags combination
+  vs := CTP_ProcSig.{ ok = true, ret_tag = CTIR_TypeTag.VOID };
+  #assert CTPP_parse_func(".entry f() {\n sub.s32 %x, 4, 1;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert ins[2].op == CTP_POP_SUB && ins[2].flags == CTP_PTX_SIGNED;
+
+  // 2. Exact slice element shifts (bsz=1,2,4,8), [r], [r+16], exact-width & widening signed/unsigned ld.global
+  for k: 0..<4 {
+    ew: u32 = ifx k == 0 then cast(u32) 8 else (ifx k == 1 then cast(u32) 16 else (ifx k == 2 then cast(u32) 32 else cast(u32) 64));
+    ss := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.VOID, mem_elem_tag = CTIR_TypeTag.U32, mem_elem_width = ew, mem_len = 4 };
+    ss.param_tags[0] = CTIR_TypeTag.SLICE;
+    ss.param_widths[0] = 64;
+    sp := ".entry s(\n .param .u64 ps\n)\n{\n ld.param.u64 r, [ps];\n add.u64 %a, r, 16;\n ld.global.u64 %v, [%a];\n st.global.u64 [r], 1;\n st.global.u64 [r+16], 2;\n ret;\n}\n";
+    ms := CTPP_parse_func(sp, ss, ins[..]);
+    #assert ms.ok;
+    if ew == 8 {
+      #assert ins[0].op == CTP_POP_CONST && ins[0].width == 64 && ins[0].imm == 16;
+      #assert ins[1].op == CTP_POP_LD_GLOBAL && ins[1].width == 8 && ins[1].a == 0 && ins[1].b == ins[0].dst;
+      #assert ins[2].op == CTP_POP_CVT && ins[2].width == 64 && ins[2].src_width == 8 && ins[2].flags == 0 && ins[2].a == ins[1].dst;
+    } else {
+      want_sh: u64 = ifx ew == 16 then 1 else (ifx ew == 32 then 2 else 3);
+      #assert ins[1].op == CTP_POP_CONST && ins[1].width == 64 && ins[1].imm == want_sh;
+      #assert ins[2].op == CTP_POP_SHR && ins[2].width == 64 && ins[2].a == ins[0].dst && ins[2].b == ins[1].dst;
+      #assert ins[3].op == CTP_POP_LD_GLOBAL && ins[3].width == ew && ins[3].b == ins[2].dst;
+      if ew == 64 {
+        #assert ins[4].op == CTP_POP_CONST && ins[4].imm == 0;
+        #assert ins[6].op == CTP_POP_ST_GLOBAL && ins[6].width == 64 && ins[6].a == 0 && ins[6].b == ins[4].dst && ins[6].c == ins[5].dst;
+        #assert ins[7].op == CTP_POP_CONST && ins[7].width == 64 && ins[7].imm == 2;
+      }
+    }
+  }
+}
+
+#test "Negative error paths and CTPP_parse_func_buf scratch capacities reject cleanly" {
+  vs := CTP_ProcSig.{ ok = true, ret_tag = CTIR_TypeTag.VOID };
+  ps := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.U32, ret_width = 32 };
+  ps.param_tags[0] = CTIR_TypeTag.U32;
+  ps.param_widths[0] = 32;
+  ss := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.VOID, mem_elem_tag = CTIR_TypeTag.U16, mem_elem_width = 16, mem_len = 2 };
+  ss.param_tags[0] = CTIR_TypeTag.SLICE;
+  ss.param_widths[0] = 64;
+  ins: [32] CTP_PtxInst;
+
+  // Malformed instructions, bad types, bad operands, predicated non-bra/trap, too many dots/ops
+  #assert !CTPP_parse_func("mov.u32 %r0, 1;\nret;\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param ;\n) {\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n) {\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param .u32 p0\n) {\n ld.param.u32 %r0, [missing];\n ret;\n}\n", ps, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param .u32 p0\n) {\n ld.param.bad %r0, [p0];\n ret;\n}\n", ps, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n cvta.to.global.u64 %r1, %r0;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param .u64 pr\n) {\n ld.param.u64 %rr, [pr];\n st.global.u32 [%rr], 1;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n st.global.u32 [%r0], 1;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n ld.global.u32 %r1, [%r0];\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param .u64 ps\n) {\n ld.param.u64 r, [ps];\n ld.global.u8 %v, [r];\n ret;\n}\n", ss, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param .u64 ps\n) {\n ld.param.u64 r, [ps];\n ld.global.u16 %v, [bad];\n ret;\n}\n", ss, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param .u64 ps\n) {\n ld.param.u64 r, [ps];\n ld.global.u16 %v, [r+bad];\n ret;\n}\n", ss, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param .u64 ps\n) {\n ld.param.u64 r, [ps];\n ld.global.u16 %v, [x+4];\n ret;\n}\n", ss, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n mov.f32 %f0, 0fZZ;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n mov.f64 %d0, 0dZZ;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n mov.u32 %r0, ???;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n mov.bad %r0, 1;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n cvt.bad.u32 %r0, 1;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n cvt.u32.bad %r0, 1;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n bfe.s16 %r0, 1, 0, 8;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n bfe.s32 %r0, 1, x, 8;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n bfe.s32 %r0, 1, 0, x;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n bfe.s32 %r0, 1, 0, 4;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n shf.x.b32 %r0, 1, 2, 3;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n shf.b32 %r0, 1, 2, 3;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n dp4a.s64 %r0, 1, 2, 3;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n selp.pred %p0, 1, 0, 1;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n setp.nan.f32 %p0, 0f00000000, 0f00000000;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n setp.bad.u32 %p0, 1, 2;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n setp.eq.bad %p0, 1, 2;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n not.f32 %f0, 0f00000000;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n neg.bad %r0, 1;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n bad.u32 %r0, 1, 2;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n add.bad %r0, 1, 2;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q %r0;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n x 1,2,3,4,5,6,7,8,9;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n @ bra L;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n @%undef bra L;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n mov.pred %p0, 1;\n @%p0 mov.u32 %r0, 1;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n bra L1, L2;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n A:\n ret;\n}\n", vs, ins[0..<0]).ok;
+
+  // Scratch capacity limits via CTPP_parse_func_buf
+  pn1: [1] string;
+  bd2: [2] string;
+  rg1: [1] CTPP_RegEntry;
+  rp1: [1] string;
+  sb1: [1] string;
+  si1: [1] CTPP_KvInt;
+  lb1: [1] CTPP_KvInt;
+  pa1: [1] CTPP_Patch;
+  sc := CTPP_Scratch.{
+    param_names = pn1[..], body = bd2[..], regs = rg1[..],
+    ret_ptr_regs = rp1[..], slice_base_regs = sb1[..], slice_idxs = si1[..],
+    labels = lb1[..], patches = pa1[..]
+  };
+  #assert CTPP_parse_func_buf(".entry f(\n .param .u32 a\n) {\n A:\n bra A;\n}\n", vs, sc, ins[..]).ok;
+  #assert !CTPP_parse_func_buf(".entry f(\n .param .u32 a,\n .param .u32 b\n) {\n ret;\n}\n", vs, sc, ins[..]).ok;
+  #assert !CTPP_parse_func_buf(".entry f() {\n ret;\n ret;\n ret;\n}\n", vs, sc, ins[..]).ok;
+  #assert !CTPP_parse_func_buf(".entry f() {\n mov.u32 %a, 1;\n mov.u32 %b, 2;\n}\n", vs, sc, ins[..]).ok;
+  #assert !CTPP_parse_func_buf(".entry f() {\n A:\n B:\n}\n", vs, sc, ins[..]).ok;
+  #assert !CTPP_parse_func_buf(".entry f() {\n bra A;\n bra A;\n}\n", vs, sc, ins[..]).ok;
+  ins1: [1] CTP_PtxInst;
+  #assert !CTPP_parse_func_buf(".entry f() {\n mov.u32 %a, 1;\n}\n", vs, sc, ins1[..]).ok;
+}
+
+#test "Zero-mutant pin-down for helper return codes, shf widths, slice bounds, comments, and pri==0" {
+  // 1. Direct -1 / false checks on alloc_reg, get_opnd, global_elem_idx (incl. idx == 0), find_param_idx, parse_inst("")
+  pn0: [1] string;
+  bd0: [1] string;
+  rg0: [1] CTPP_RegEntry;
+  rp0: [1] string;
+  sb0: [1] string;
+  si0 := [1] CTPP_KvInt.[CTPP_KvInt.{ key = "z0", val = 0 }];
+  lb0: [1] CTPP_KvInt;
+  pa0: [1] CTPP_Patch;
+  sc0 := CTPP_Scratch.{
+    param_names = pn0[0..<0], body = bd0[..], regs = rg0[0..<0],
+    ret_ptr_regs = rp0[..], slice_base_regs = sb0[..], slice_idxs = si0[..],
+    labels = lb0[..], patches = pa0[..]
+  };
+  st0 := [1] CTPP_State.[CTPP_State.{ slice_idx_cnt = 1, ok = true }];
+  ins: [64] CTP_PtxInst;
+  #assert CTPP_alloc_reg("%x", 32, sc0, st0[..]) == -1 && !st0[0].ok;
+  st0[0].ok = true;
+  #assert CTPP_get_opnd("0fZZ", 32, sc0, st0[..], ins[..]) == -1 && !st0[0].ok;
+  st0[0].ok = true;
+  #assert CTPP_get_opnd("0dZZ", 64, sc0, st0[..], ins[..]) == -1 && !st0[0].ok;
+  st0[0].ok = true;
+  #assert CTPP_get_opnd("???", 32, sc0, st0[..], ins[..]) == -1 && !st0[0].ok;
+  st0[0].ok = true;
+  #assert CTPP_global_elem_idx("z0", 32, sc0, st0[..], ins[..]) == 0 && st0[0].ok;
+  #assert CTPP_global_elem_idx("a+bad", 32, sc0, st0[..], ins[..]) == -1 && !st0[0].ok;
+  #assert CTPP_find_param_idx(sc0, 0, 0, 1, "p0") == -1;
+  vs := CTP_ProcSig.{ ok = true, ret_tag = CTIR_TypeTag.VOID };
+  st0[0].ok = true;
+  #assert !CTPP_parse_inst("", pn0[0..<0], vs, 0, "", sc0, st0[..], ins[..]);
+
+  // 2. 0ff0000000, setp.eq.f32 (fi==0), cvt exact op, shf exact 32-bit widths, shl.b64 reg_count, pri==0 + @!p nr+1
+  m_hx := CTPP_parse_func(".entry f() {\n//bad_inst\n mov.f32 %f0, 0ff0000000;\n setp.eq.f32 %p0, %f0, %f0;\n @%p0 trap;\n @!%p0 trap;\n cvt.u32.u16 %c0, 7;\n shl.b64 %s0, 3, 2;\n mov.u64 %s1, %s0;\n shf.r.wrap.b32 %h0, 1, 2, 3;\n shf.l.wrap.b32 %h1, 1, 2, 3;\n ret;\n}\n", vs, ins[..]);
+  #assert m_hx.ok;
+  #assert ins[0].op == CTP_POP_CONST && ins[0].imm == 0xf0000000;
+  #assert ins[2].op == CTP_POP_FCMP && ins[2].imm == 0 && ins[2].dst == 2;
+  // @%p0 trap -> ins[3]; @!%p0 trap -> ins[4]=NOT(dst=3,a=2), ins[5]=TRAP_IF(a=3); cvt.u32.u16 %c0, 7 -> ins[6]=CONST(dst=4), ins[7]=CVT(dst=5)
+  #assert ins[4].op == CTP_POP_NOT && ins[4].dst == 3 && ins[5].a == 3;
+  #assert ins[6].op == CTP_POP_CONST && ins[6].dst == 4;
+  #assert ins[7].op == CTP_POP_CVT && ins[7].width == 32 && ins[7].src_width == 16 && ins[7].dst == 5 && ins[7].a == 4;
+  // shl.b64: ins[8]=CONST(64,dst=6), ins[9]=CONST(32,dst=7), ins[10]=CVT(64,dst=8,a=7), ins[11]=SHL(dst=9,a=6,b=8), ins[12]=MOV(dst=10,a=9)
+  #assert ins[10].dst == 8 && ins[11].dst == 9 && ins[11].b == 8 && ins[12].dst == 10 && ins[12].a == 9;
+  // shf.r (ins[13..22]: 3 consts + 7 ops) & shf.l (ins[23..32]): all widths == 32!
+  for si: 13..<33 {
+    #assert ins[si].width == 32;
+  }
+
+  // 3. 1-line body, 2-token .param p0;, p_off==1 + 2nd param, 1-part cvta, slice widening read + [r] width==64 + idxr reg_count
+  #assert CTPP_parse_func(".entry e() {\n trap;\n}\n", vs, ins[..]).ok;
+  s2 := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.U32, ret_width = 32 };
+  s2.param_tags[0] = CTIR_TypeTag.U32; s2.param_widths[0] = 32;
+  s2.param_tags[1] = CTIR_TypeTag.U32; s2.param_widths[1] = 32;
+  mp2 := CTPP_parse_func(".entry e(\n .param pr;\n .param a;\n .param b;\n)\n{\n ld.param.u64 %r0, [pr];\n cvta %r1, %r0;\n ld.param.u32 %x, [b];\n st.global.u32 [%r1], %x;\n ret;\n}\n", s2, ins[..]);
+  #assert mp2.ok && ins[0].op == CTP_POP_MOV && ins[0].a == 1 && ins[1].a == ins[0].dst;
+
+  ss := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.VOID, mem_elem_tag = CTIR_TypeTag.U16, mem_elem_width = 16, mem_len = 4 };
+  ss.param_tags[0] = CTIR_TypeTag.SLICE; ss.param_widths[0] = 64;
+  msw := CTPP_parse_func(".entry s(\n .param ps;\n)\n{\n ld.param.u64 r, [ps];\n add.u64 %a, r, 4;\n ld.global.u64 %v, [%a];\n add.u64 %u, %v, 1;\n st.global.u16 [r], %u;\n ret;\n}\n", ss, ins[..]);
+  #assert msw.ok && msw.reg_count == 10;
+  // ins[0]=CONST(4,dst=1), ins[1]=CONST(1,dst=2), ins[2]=SHR(dst=3), ins[3]=LD(dst=4,b=3), ins[4]=CVT(dst=5,a=4), ins[5]=CONST(1,dst=6), ins[6]=ADD(dst=7,a=5,b=6), ins[7]=CONST(64,0,dst=8)
+  #assert ins[3].dst == 4 && ins[3].b == 3 && ins[4].dst == 5 && ins[6].a == 5 && ins[7].width == 64 && ins[7].imm == 0;
+
+  // 4. Remaining negative edges: no .entry with {, st.param, ld.param [], SLICE with mem_elem_width==0, xx.global, ld.x, add.u32 slice_base, mov.u64 slice_base, neg 3 ops
+  pn_one := [1] string.["a"];
+  sc_p1 := sc0;
+  sc_p1.param_names = pn_one[..];
+  #assert CTPP_find_param_idx(sc_p1, 1, 0, 2, "b") == -1;
+  #assert CTPP_parse_func(".entry e() {\n mov.pred %p0, 1;\n @%p0 trap;\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func("{\n ret;\n}\n", vs, ins[..]).ok;
+  ps1 := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.VOID };
+  ps1.param_tags[0] = CTIR_TypeTag.U32; ps1.param_widths[0] = 32;
+  #assert !CTPP_parse_func(".entry f(\n .param p0;\n) {\n st.param.u32 %a, [p0];\n ret;\n}\n", ps1, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param ps;\n) {\n ld.param.u64 r, [ps];\n xx.global.u16 %a, [r];\n ret;\n}\n", ss, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param ps;\n) {\n ld.param.u64 r, [ps];\n xx.global %a, [r];\n ret;\n}\n", ss, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n ld.param.u32 %a, [];\n ret;\n}\n", vs, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n xx.global.u32 %a, [r];\n ret;\n}\n", ss, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n ld.x %a, [r];\n ret;\n}\n", ss, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param ps;\n) {\n ld.param.u64 r, [ps];\n add.u32 %z, r, 1;\n ret;\n}\n", ss, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param ps;\n) {\n ld.param.u64 r, [ps];\n mov.u64 %z, r;\n ret;\n}\n", ss, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f() {\n neg.s32 %a, 1, 2;\n ret;\n}\n", vs, ins[..]).ok;
+  bad_sl := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.VOID };
+  bad_sl.param_tags[0] = CTIR_TypeTag.SLICE; bad_sl.param_widths[0] = 64;
+  #assert !CTPP_parse_func(".entry f(\n .param ps;\n) {\n ld.param.u64 r, [ps];\n st.global.u32 [r+8], 1;\n ret;\n}\n", bad_sl, ins[..]).ok;
+  #assert !CTPP_parse_func(".entry f(\n .param ps;\n) {\n ld.param.u64 r, [ps];\n ld.global.u32 %v, [r+8];\n ret;\n}\n", bad_sl, ins[..]).ok;
+}

@@ -1,0 +1,1601 @@
+// Shared text/token/number/trap-string utilities, AG_Type/AG_Node signature adapters,
+// and TargetIrBuild SSA/register compaction for CTIR translation validation (#34, R25).
+// Every top-level declaration carries the CTP_ prefix.
+#load "../ast-graph.coax";
+#load "ir.coax";
+#authority;
+
+CTP_MAX_TRAPS       :: 64;
+CTP_MAX_PROC_PARAMS :: 32;
+CTP_BUILD_MAX_REGS  :: 1024;
+CTP_BUILD_MAX_INSTS :: 1024;
+CTP_OUT_MAX_REGS    :: 128;
+CTP_OUT_MAX_INSTS   :: 256;
+
+CTP_TARGET_LLVM   :: cast(u32) 0;
+CTP_TARGET_ARM64  :: cast(u32) 1;
+CTP_TARGET_X86_64 :: cast(u32) 2;
+CTP_TARGET_PTX    :: cast(u32) 3;
+CTP_TARGET_SPIRV  :: cast(u32) 4;
+
+CTP_FLAG_NSW       :: cast(u32) 1;
+CTP_FLAG_NUW       :: cast(u32) 2;
+CTP_FLAG_TOTAL_DIV :: cast(u32) 4;
+CTP_FLAG_X86_IDIV  :: cast(u32) 8;
+CTP_FLAG_MASK_W    :: cast(u32) 16;
+CTP_FLAG_MASK_X86  :: cast(u32) 32;
+CTP_FLAG_CLAMP_PTX :: cast(u32) 64;
+CTP_FLAG_FASTMATH  :: cast(u32) 128;
+
+CTP_TOP_CONST    :: cast(u32) 1;
+CTP_TOP_MOV      :: cast(u32) 2;
+CTP_TOP_ADD      :: cast(u32) 3;
+CTP_TOP_SUB      :: cast(u32) 4;
+CTP_TOP_MUL      :: cast(u32) 5;
+CTP_TOP_NEG      :: cast(u32) 6;
+CTP_TOP_UDIV     :: cast(u32) 7;
+CTP_TOP_SDIV     :: cast(u32) 8;
+CTP_TOP_UREM     :: cast(u32) 9;
+CTP_TOP_SREM     :: cast(u32) 10;
+CTP_TOP_SHL      :: cast(u32) 11;
+CTP_TOP_LSHR     :: cast(u32) 12;
+CTP_TOP_ASHR     :: cast(u32) 13;
+CTP_TOP_AND      :: cast(u32) 14;
+CTP_TOP_OR       :: cast(u32) 15;
+CTP_TOP_XOR      :: cast(u32) 16;
+CTP_TOP_NOT      :: cast(u32) 17;
+CTP_TOP_ZEXT     :: cast(u32) 18;
+CTP_TOP_SEXT     :: cast(u32) 19;
+CTP_TOP_TRUNC    :: cast(u32) 20;
+CTP_TOP_ICMP     :: cast(u32) 21;
+CTP_TOP_SELECT   :: cast(u32) 22;
+CTP_TOP_OVF_S    :: cast(u32) 23;
+CTP_TOP_OVF_U    :: cast(u32) 24;
+CTP_TOP_LOAD     :: cast(u32) 25;
+CTP_TOP_STORE    :: cast(u32) 26;
+CTP_TOP_TRAP_IF  :: cast(u32) 27;
+CTP_TOP_FP_OP    :: cast(u32) 28;
+CTP_TOP_DP4A_S32 :: cast(u32) 29;
+CTP_TOP_BR       :: cast(u32) 30;
+CTP_TOP_BR_COND  :: cast(u32) 31;
+CTP_TOP_RET      :: cast(u32) 32;
+
+CTP_PTX_SIGNED     :: cast(u32) 1;
+CTP_PTX_FTZ_APPROX :: cast(u32) 2;
+
+CTP_POP_CONST     :: cast(u32) 1;
+CTP_POP_MOV       :: cast(u32) 2;
+CTP_POP_ADD       :: cast(u32) 3;
+CTP_POP_SUB       :: cast(u32) 4;
+CTP_POP_MUL_LO    :: cast(u32) 5;
+CTP_POP_MAD_LO    :: cast(u32) 6;
+CTP_POP_NEG       :: cast(u32) 7;
+CTP_POP_DIV       :: cast(u32) 8;
+CTP_POP_REM       :: cast(u32) 9;
+CTP_POP_SHL       :: cast(u32) 10;
+CTP_POP_SHR       :: cast(u32) 11;
+CTP_POP_AND       :: cast(u32) 12;
+CTP_POP_OR        :: cast(u32) 13;
+CTP_POP_XOR       :: cast(u32) 14;
+CTP_POP_NOT       :: cast(u32) 15;
+CTP_POP_CNOT      :: cast(u32) 16;
+CTP_POP_CVT       :: cast(u32) 17;
+CTP_POP_SETP      :: cast(u32) 18;
+CTP_POP_SELP      :: cast(u32) 19;
+CTP_POP_DP4A_S32  :: cast(u32) 20;
+CTP_POP_FADD      :: cast(u32) 21;
+CTP_POP_FSUB      :: cast(u32) 22;
+CTP_POP_FMUL      :: cast(u32) 23;
+CTP_POP_FDIV      :: cast(u32) 24;
+CTP_POP_FNEG      :: cast(u32) 25;
+CTP_POP_FCMP      :: cast(u32) 26;
+CTP_POP_LD_GLOBAL :: cast(u32) 27;
+CTP_POP_ST_GLOBAL :: cast(u32) 28;
+CTP_POP_TRAP_IF   :: cast(u32) 29;
+CTP_POP_BRA       :: cast(u32) 30;
+CTP_POP_RET       :: cast(u32) 31;
+
+CTP_Inst :: struct {
+  op: u32;
+  width: u32;
+  flags: u32;
+  dst: int = -1;
+  a: int = -1;
+  b: int = -1;
+  c: int = -1;
+  imm: u64;
+}
+
+CTP_PtxInst :: struct {
+  op: u32;
+  width: u32;
+  src_width: u32;
+  flags: u32;
+  dst: int = -1;
+  a: int = -1;
+  b: int = -1;
+  c: int = -1;
+  imm: u64;
+}
+
+CTP_TrapEntry :: struct {
+  sym: string;
+  kind: u64;
+}
+
+CTP_SliceElem :: struct {
+  ok: bool;
+  elem: CTIR_TypeTag;
+  read_only: bool;
+}
+
+CTP_ProcSig :: struct {
+  ok: bool;
+  param_count: int;
+  param_tags: [32] CTIR_TypeTag;
+  param_widths: [32] u32;
+  ret_tag: CTIR_TypeTag;
+  ret_width: u32;
+  mem_elem_tag: CTIR_TypeTag;
+  mem_elem_width: u32;
+  mem_len: int;
+  proved_no_traps: bool;
+}
+
+CTP_BuildState :: struct {
+  target: u32;
+  param_count: int;
+  reg_count: int;
+  inst_count: int;
+  ret_width: u32;
+  mem_elem_width: u32;
+  mem_len: int;
+  ok: bool;
+}
+
+CTP_Build :: struct {
+  reg_widths: [] u32;
+  insts: [] CTP_Inst;
+  state: [] CTP_BuildState;
+}
+
+CTP_is_ws :: (c: u8) -> bool #export_c #pure {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+CTP_trim_ws :: (s: string) -> string #export_c #effects(reads, traps) {
+  a := 0;
+  b := s.count;
+  while a < b && CTP_is_ws(s[a]) { a += 1; }
+  while b > a && CTP_is_ws(s[b - 1]) { b -= 1; }
+  return s[a..<b];
+}
+
+CTP_starts_with :: (s: string, pfx: string) -> bool #export_c #effects(reads, traps) {
+  if s.count < pfx.count { return false; }
+  return s[0..<pfx.count] == pfx;
+}
+
+CTP_ends_with :: (s: string, sfx: string) -> bool #export_c #effects(reads, traps) {
+  if s.count < sfx.count { return false; }
+  return s[(s.count - sfx.count)..<s.count] == sfx;
+}
+
+CTP_find_byte :: (s: string, ch: u8, from: int) -> int #export_c #effects(reads, traps) {
+  if from < 0 { return -1; }
+  for i: from..<s.count {
+    if s[i] == ch { return i; }
+  }
+  return -1;
+}
+
+CTP_rfind_byte :: (s: string, ch: u8) -> int #export_c #effects(reads, traps) {
+  i := s.count;
+  while i > 0 {
+    i -= 1;
+    if s[i] == ch { return i; }
+  }
+  return -1;
+}
+
+CTP_find_str :: (s: string, needle: string, from: int) -> int #export_c #effects(reads, traps) {
+  if from < 0 || needle.count <= 0 || needle.count > s.count { return -1; }
+  lim := s.count - needle.count + 1;
+  for i: from..<lim {
+    if s[i..<(i + needle.count)] == needle { return i; }
+  }
+  return -1;
+}
+
+CTP_contains :: (s: string, needle: string) -> bool #export_c #effects(reads, traps) {
+  return CTP_find_str(s, needle, 0) >= 0;
+}
+
+CTP_next_line :: (text: string, pos: [] int) -> string #export_c #effects(reads, writes, traps) {
+  start := pos[0];
+  if start >= text.count { return ""; } // mutant: equivalent (at start == text.count slice is "")
+  nl := CTP_find_byte(text, '\n', start);
+  if nl < 0 {
+    pos[0] = text.count;
+    return text[start..<text.count];
+  }
+  pos[0] = nl + 1;
+  return text[start..<nl];
+}
+
+CTP_clean_tok :: (s: string) -> string #export_c #effects(reads, traps) {
+  b := s.count;
+  while b > 0 && (s[b - 1] == ',' || s[b - 1] == ')' || s[b - 1] == '(') { b -= 1; }
+  a := 0;
+  while a < b && s[a] == '(' { a += 1; }
+  return s[a..<b];
+}
+
+CTP_split_ws :: (s: string, out: [] string) -> int #export_c #effects(reads, writes, traps) {
+  n := 0;
+  at := 0;
+  while at < s.count { // mutant: equivalent (at == s.count breaks on line 239)
+    while at < s.count && CTP_is_ws(s[at]) { at += 1; }
+    if at >= s.count { break; }
+    st := at;
+    while at < s.count && !CTP_is_ws(s[at]) { at += 1; }
+    if n >= out.count { return -1; }
+    out[n] = s[st..<at];
+    n += 1;
+  }
+  return n;
+}
+
+CTP_split_asm_ops :: (s: string, out: [] string) -> int #export_c #effects(reads, writes, traps) {
+  n := 0;
+  brk := 0;
+  st := 0;
+  for i: 0..<s.count {
+    ch := s[i];
+    if ch == '[' || ch == '(' || ch == '{' {
+      brk += 1;
+    } else if ch == ']' || ch == ')' || ch == '}' {
+      brk -= 1;
+    } else if ch == ',' && brk == 0 {
+      if n >= out.count { return -1; }
+      out[n] = CTP_trim_ws(s[st..<i]);
+      n += 1;
+      st = i + 1;
+    }
+  }
+  tail := CTP_trim_ws(s[st..<s.count]);
+  if tail.count > 0 {
+    if n >= out.count { return -1; }
+    out[n] = tail;
+    n += 1;
+  }
+  return n;
+}
+
+CTP_hex_digit :: (c: u8) -> int #export_c #effects(traps) {
+  if c >= '0' && c <= '9' { return cast(int) (c - '0'); }
+  if c >= 'a' && c <= 'f' { return cast(int) (c - 'a') + 10; }
+  if c >= 'A' && c <= 'F' { return cast(int) (c - 'A') + 10; }
+  return -1;
+}
+
+CTP_parse_hex_u64 :: (s: string, out: [] u64) -> bool #export_c #effects(reads, writes, traps) {
+  if s.count < 1 || s.count > 16 { return false; }
+  acc: u64 = 0;
+  for i: 0..<s.count {
+    d := CTP_hex_digit(s[i]);
+    if d < 0 { return false; }
+    acc = (acc << 4) | cast(u64) d;
+  }
+  out[0] = acc;
+  return true;
+}
+
+CTP_parse_dec_u64 :: (s: string, out: [] u64) -> bool #export_c #effects(reads, writes, traps) {
+  if s.count < 1 { return false; }
+  acc: u64 = 0;
+  for i: 0..<s.count {
+    c := s[i];
+    if c < '0' || c > '9' { return false; }
+    d := cast(u64) (c - '0');
+    if acc > (0xffffffffffffffff - d) / 10 { return false; }
+    acc = acc * 10 + d;
+  }
+  out[0] = acc;
+  return true;
+}
+
+CTP_parse_s64 :: (s: string, out: [] s64) -> bool #export_c #effects(reads, writes, traps) {
+  if s.count < 1 { return false; }
+  neg := s[0] == '-';
+  body := ifx neg then s[1..<s.count] else s;
+  uv: [1] u64;
+  is_hex := CTP_starts_with(body, "0x") || CTP_starts_with(body, "0X");
+  ok := ifx is_hex then CTP_parse_hex_u64(body[2..<body.count], uv[..]) else CTP_parse_dec_u64(body, uv[..]);
+  if !ok { return false; }
+  lim := ifx neg then cast(u64) 0x8000000000000000 else cast(u64) 0x7fffffffffffffff;
+  if uv[0] > lim { return false; }
+  raw := ifx neg then sub_wrap(0, uv[0]) else uv[0];
+  out[0] = cast,trunc(s64) raw;
+  return true;
+}
+
+CTP_parse_dec_float :: (tok: string, w: u32, out: [] u64) -> bool #export_c #effects(reads, writes, traps) {
+  if tok.count < 2 { return false; }
+  at := 0;
+  neg := false;
+  if tok[0] == '-' {
+    neg = true;
+    at = 1;
+  }
+  mant: u64 = 0;
+  has_digit := false;
+  exp10 := 0;
+  after_dot := false;
+  while at < tok.count {
+    c := tok[at];
+    if c == 'e' || c == 'E' { break; }
+    if c == '.' {
+      if after_dot { return false; }
+      after_dot = true;
+      at += 1;
+      continue;
+    }
+    if c < '0' || c > '9' { return false; }
+    has_digit = true;
+    d := cast(u64) (c - '0');
+    if mant <= 99999999999999999 { // mutant: equivalent (at mant == 10^17, 10^17*10+d for d<=9 is within 9 < 0.5 ULP=64 of 10^18 in f64)
+      mant = mant * 10 + d;
+      if after_dot { exp10 -= 1; } // mutant: equivalent (when mant stays 0 handled below; non-zero tested by 0.05)
+    } else if !after_dot {
+      exp10 += 1;
+    }
+    at += 1;
+  }
+  has_exp := false;
+  if at < tok.count {
+    has_exp = true;
+    at += 1;
+    exp_neg := false;
+    if at < tok.count && (tok[at] == '+' || tok[at] == '-') {
+      exp_neg = tok[at] == '-';
+      at += 1;
+    }
+    ev: [1] u64;
+    if !CTP_parse_dec_u64(tok[at..<tok.count], ev[..]) || ev[0] > 308 { return false; }
+    exp10 += ifx exp_neg then -cast(int) ev[0] else cast(int) ev[0];
+  }
+  if !has_digit || (!after_dot && !has_exp) { return false; }
+  if mant == 0 {
+    out[0] = ifx !neg then cast(u64) 0 else (ifx w == 32 then (cast(u64) 1 << 31) else (cast(u64) 1 << 63));
+    return true;
+  }
+  val := cast(f64) mant;
+  if exp10 > 0 { // mutant: equivalent (at exp10 == 0, 0..<0 executes 0 iterations)
+    for _: 0..<exp10 { val = val * 10.0; }
+  } else {
+    for _: 0..<(-exp10) { val = val / 10.0; }
+  }
+  if neg { val = -val; }
+  out[0] = ifx w == 32 then cast(u64) f32_bits(cast(f32) val) else f64_bits(val);
+  return true;
+}
+
+CTP_parse_int_const :: (tok: string, w: u32, out: [] u64) -> bool #export_c #effects(reads, writes, traps) {
+  if tok == "true" { out[0] = 1; return true; }
+  if tok == "false" || tok == "zeroinitializer" || tok == "null" { out[0] = 0; return true; }
+  if CTP_starts_with(tok, "0x") || CTP_starts_with(tok, "0X") {
+    hv: [1] u64;
+    if !CTP_parse_hex_u64(tok[2..<tok.count], hv[..]) { return false; }
+    if w == 32 && tok.count == 18 && hv[0] > 0xffffffff { // mutant: equivalent (at hv == 0x100000000 both f32 subnormal conversion and low-32 mask yield 0)
+      out[0] = cast(u64) f32_bits(cast(f32) f64_from_bits(hv[0]));
+    } else {
+      out[0] = hv[0] & CTIR_width_mask(w);
+    }
+    return true;
+  }
+  if CTP_starts_with(tok, "-") {
+    uv_neg: [1] u64;
+    if CTP_parse_dec_u64(tok[1..<tok.count], uv_neg[..]) {
+      if uv_neg[0] > 0x8000000000000000 { return false; }
+      out[0] = sub_wrap(0, uv_neg[0]) & CTIR_width_mask(w);
+      return true;
+    }
+  } else {
+    uv: [1] u64;
+    if CTP_parse_dec_u64(tok, uv[..]) {
+      out[0] = uv[0] & CTIR_width_mask(w);
+      return true;
+    }
+  }
+  return CTP_parse_dec_float(tok, w, out);
+}
+
+CTP_trap_kind_from_text :: (msg: string) -> u64 #export_c #effects(reads, traps) {
+  if CTP_contains(msg, "assertion failed") { return cast(u64) CTIR_TrapKind.ASSERT_FAILED; }
+  if CTP_contains(msg, "overflow in '+'") { return cast(u64) CTIR_TrapKind.OVERFLOW_ADD; }
+  if CTP_contains(msg, "overflow in '-'") { return cast(u64) CTIR_TrapKind.OVERFLOW_SUB; }
+  if CTP_contains(msg, "overflow in '*'") { return cast(u64) CTIR_TrapKind.OVERFLOW_MUL; }
+  if CTP_contains(msg, "unary '-'") { return cast(u64) CTIR_TrapKind.OVERFLOW_NEG; }
+  if CTP_contains(msg, "overflow in '/'") { return cast(u64) CTIR_TrapKind.OVERFLOW_DIV; }
+  if CTP_contains(msg, "in '%'") || CTP_contains(msg, "remainder by zero") { return cast(u64) CTIR_TrapKind.REM_BY_ZERO; }
+  if CTP_contains(msg, "division by zero") { return cast(u64) CTIR_TrapKind.DIV_BY_ZERO; }
+  if CTP_contains(msg, "shift") { return cast(u64) CTIR_TrapKind.SHIFT_OUT_OF_RANGE; }
+  if CTP_contains(msg, "index out of bounds") { return cast(u64) CTIR_TrapKind.INDEX_OUT_OF_BOUNDS; }
+  if CTP_contains(msg, "slice") { return cast(u64) CTIR_TrapKind.SLICE_OUT_OF_BOUNDS; }
+  if CTP_contains(msg, "cast") { return cast(u64) CTIR_TrapKind.CAST_OUT_OF_RANGE; }
+  return cast(u64) CTIR_TrapKind.ASSERT_FAILED;
+}
+
+CTP_put_trap :: (out: [] CTP_TrapEntry, cnt: [] int, sym: string, kind: u64) #effects(reads, writes, traps) {
+  for i: 0..<cnt[0] {
+    if out[i].sym == sym {
+      out[i].kind = kind;
+      return;
+    }
+  }
+  if cnt[0] < out.count {
+    out[cnt[0]] = CTP_TrapEntry.{ sym = sym, kind = kind };
+    cnt[0] += 1;
+  }
+}
+
+CTP_collect_trap_strings :: (text: string, out: [] CTP_TrapEntry) -> int #export_c #effects(reads, writes, traps) {
+  cnt := [1] int.[0];
+  pos := [1] int.[0];
+  cur_label := "";
+  has_label := false;
+  while pos[0] < text.count {
+    line := CTP_next_line(text, pos[..]);
+    t := CTP_trim_ws(line);
+    if CTP_starts_with(t, "@") {
+      eq := CTP_find_byte(t[1..<t.count], '=', 0);
+      if eq > 0 {
+        rhs := CTP_trim_ws(t[(eq + 2)..<t.count]);
+        q1 := CTP_find_str(rhs, "c\"", 0);
+        q2 := CTP_rfind_byte(rhs, '"');
+        if q1 >= 0 && q2 > q1 + 2 {
+          CTP_put_trap(out, cnt[..], CTP_trim_ws(t[0..<(eq + 1)]), CTP_trap_kind_from_text(rhs[(q1 + 2)..<q2]));
+        }
+      }
+    } else if CTP_starts_with(t, "l_.str") || CTP_starts_with(t, "L_.str") || CTP_starts_with(t, ".L.str") {
+      colon := CTP_find_byte(t, ':', 6);
+      if colon >= 6 {
+        cur_label = t[0..<colon];
+        has_label = true;
+      }
+    } else if has_label && (CTP_starts_with(t, ".asciz") || CTP_starts_with(t, ".string")) {
+      q1 := CTP_find_byte(t, '"', 6);
+      if q1 >= 6 {
+        arg := t[q1..<t.count];
+        q2 := CTP_rfind_byte(arg, '"');
+        if q2 >= 1 {
+          CTP_put_trap(out, cnt[..], cur_label, CTP_trap_kind_from_text(arg[1..<q2]));
+        }
+      }
+      has_label = false;
+    }
+  }
+  return cnt[0];
+}
+
+CTP_lookup_trap :: (entries: [] const CTP_TrapEntry, sym: string) -> u64 #export_c #effects(reads, traps) {
+  for i: 0..<entries.count {
+    if entries[i].sym == sym { return entries[i].kind; }
+  }
+  return 0;
+}
+
+CTP_type_to_ctir :: (types: [] const AG_Type, tid: int) -> CTIR_TypeTag #export_c #effects(reads, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur == 0 { return CTIR_TypeTag.INVALID; }
+  t := types[cur];
+  if t.kind == AG_KIND_ENUM && t.elem >= 1 && t.elem < types.count {
+    t = types[t.elem];
+  }
+  if t.kind == AG_KIND_VOID { return CTIR_TypeTag.VOID; }
+  if t.kind == AG_KIND_BOOL { return CTIR_TypeTag.BOOL; }
+  if t.kind == AG_KIND_INTEGER {
+    if t.is_signed {
+      if t.bits == 8 { return CTIR_TypeTag.S8; }
+      if t.bits == 16 { return CTIR_TypeTag.S16; }
+      if t.bits == 32 { return CTIR_TypeTag.S32; }
+      if t.bits == 64 { return CTIR_TypeTag.S64; }
+      return CTIR_TypeTag.INVALID;
+    }
+    if t.bits == 8 { return CTIR_TypeTag.U8; }
+    if t.bits == 16 { return CTIR_TypeTag.U16; }
+    if t.bits == 32 { return CTIR_TypeTag.U32; }
+    if t.bits == 64 { return CTIR_TypeTag.U64; }
+    return CTIR_TypeTag.INVALID;
+  }
+  if t.kind == AG_KIND_FLOATING {
+    if t.bits == 32 { return CTIR_TypeTag.F32; }
+    if t.bits == 64 { return CTIR_TypeTag.F64; }
+    return CTIR_TypeTag.INVALID;
+  }
+  if t.kind == AG_KIND_STRING { return CTIR_TypeTag.SLICE; }
+  if t.kind == AG_KIND_VIEW || t.kind == AG_KIND_ARRAY {
+    et := CTP_type_to_ctir(types, t.elem);
+    if CTIR_type_is_scalar(et) { return CTIR_TypeTag.SLICE; }
+  }
+  return CTIR_TypeTag.INVALID;
+}
+
+CTP_slice_elem_ctir :: (types: [] const AG_Type, tid: int) -> CTP_SliceElem #export_c #effects(reads, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur == 0 { return CTP_SliceElem.{}; }
+  t := types[cur];
+  if t.kind == AG_KIND_STRING {
+    return CTP_SliceElem.{ ok = true, elem = CTIR_TypeTag.U8, read_only = true };
+  }
+  if t.kind == AG_KIND_VIEW || t.kind == AG_KIND_ARRAY {
+    et := CTP_type_to_ctir(types, t.elem);
+    if !CTIR_type_is_scalar(et) { return CTP_SliceElem.{}; }
+    return CTP_SliceElem.{ ok = true, elem = et, read_only = (t.kind == AG_KIND_VIEW && t.length != 0) };
+  }
+  return CTP_SliceElem.{};
+}
+
+CTP_proc_sig :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  proc_nid: int,
+  slice_len: int
+) -> CTP_ProcSig #export_c #effects(reads, traps) {
+  if proc_nid < 1 || proc_nid >= nodes.count || nodes[proc_nid].kind != AG_TAG_PROC || slice_len < 0 {
+    return CTP_ProcSig.{};
+  }
+  pn := nodes[proc_nid];
+  rtag := CTP_type_to_ctir(types, pn.type);
+  if rtag == CTIR_TypeTag.INVALID { return CTP_ProcSig.{}; }
+  sig := CTP_ProcSig.{
+    ok = true,
+    ret_tag = rtag,
+    ret_width = ifx rtag == CTIR_TypeTag.VOID then cast(u32) 0 else CTIR_type_bits(rtag),
+    proved_no_traps = AG_has_flag(pn.flags, AG_F_NO_TRAPS)
+  };
+  cur := pn.head;
+  while cur >= 1 && cur < nodes.count {
+    if sig.param_count >= CTP_MAX_PROC_PARAMS { return CTP_ProcSig.{}; }
+    prm := nodes[cur];
+    if prm.kind != AG_TAG_PARAM || prm.op != 0 { return CTP_ProcSig.{}; }
+    pt := CTP_type_to_ctir(types, prm.type);
+    if !CTIR_type_valid(pt) { return CTP_ProcSig.{}; }
+    idx := sig.param_count;
+    sig.param_tags[idx] = pt;
+    if pt == CTIR_TypeTag.SLICE {
+      sig.param_widths[idx] = 64;
+      se := CTP_slice_elem_ctir(types, prm.type);
+      if se.ok && sig.mem_elem_width == 0 {
+        sig.mem_elem_tag = se.elem;
+        sig.mem_elem_width = CTIR_type_bits(se.elem);
+        sig.mem_len = slice_len;
+      }
+    } else {
+      sig.param_widths[idx] = CTIR_type_bits(pt);
+    }
+    sig.param_count = idx + 1;
+    cur = prm.next;
+  }
+  return sig;
+}
+
+CTP_init_sig :: (tb: CTP_Build, target: u32, sig: CTP_ProcSig) -> bool #export_c #effects(reads, writes, traps) {
+  if tb.state.count < 1 || !sig.ok || sig.param_count < 0 || sig.param_count > tb.reg_widths.count {
+    if tb.state.count >= 1 { tb.state[0].ok = false; }
+    return false;
+  }
+  for i: 0..<sig.param_count {
+    tb.reg_widths[i] = sig.param_widths[i];
+  }
+  tb.state[0] = CTP_BuildState.{
+    target = target,
+    param_count = sig.param_count,
+    reg_count = sig.param_count,
+    inst_count = 0,
+    ret_width = sig.ret_width,
+    mem_elem_width = sig.mem_elem_width,
+    mem_len = ifx sig.mem_elem_width > 0 then sig.mem_len else 0,
+    ok = true
+  };
+  return true;
+}
+
+CTP_alloc_reg :: (tb: CTP_Build, w: u32) -> int #export_c #effects(reads, writes, traps) {
+  if !tb.state[0].ok || tb.state[0].reg_count >= tb.reg_widths.count {
+    tb.state[0].ok = false;
+    return -1;
+  }
+  r := tb.state[0].reg_count;
+  tb.reg_widths[r] = w;
+  tb.state[0].reg_count = r + 1;
+  return r;
+}
+
+CTP_emit_raw :: (tb: CTP_Build, ins: CTP_Inst) -> int #export_c #effects(reads, writes, traps) {
+  if !tb.state[0].ok || tb.state[0].inst_count >= tb.insts.count {
+    tb.state[0].ok = false;
+    return -1;
+  }
+  pc := tb.state[0].inst_count;
+  tb.insts[pc] = ins;
+  tb.state[0].inst_count = pc + 1;
+  return pc;
+}
+
+CTP_emit_const :: (tb: CTP_Build, w: u32, imm: u64) -> int #export_c #effects(reads, writes, traps) {
+  r := CTP_alloc_reg(tb, w);
+  if CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_CONST, width = w, dst = r, imm = imm & CTIR_width_mask(w) }) < 0 { return -1; }
+  return r;
+}
+
+CTP_emit_mov_to :: (tb: CTP_Build, w: u32, dst: int, src: int) #export_c #effects(reads, writes, traps) {
+  _ = CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_MOV, width = w, dst = dst, a = src });
+}
+
+CTP_emit_void :: (tb: CTP_Build, op: u32, a: int, b: int, c: int, imm: u64, w: u32) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_raw(tb, CTP_Inst.{ op = op, width = w, dst = -1, a = a, b = b, c = c, imm = imm });
+}
+
+CTP_find_last_def :: (tb: CTP_Build, r: int, before_pc: int) -> int #effects(reads, traps) {
+  i := before_pc;
+  while i > 0 {
+    i -= 1;
+    ins := tb.insts[i];
+    if ins.op == CTP_TOP_BR || ins.op == CTP_TOP_BR_COND { return -1; }
+    if ins.dst == r { return i; }
+  }
+  return -1;
+}
+
+CTP_overwritten_after :: (tb: CTP_Build, r: int, def_pc: int, cur_pc: int) -> bool #effects(reads, traps) {
+  for i: (def_pc + 1)..<cur_pc {
+    if tb.insts[i].dst == r { return true; }
+  }
+  return false;
+}
+
+CTP_has_any_br :: (tb: CTP_Build) -> bool #effects(reads, traps) {
+  for i: 0..<tb.state[0].inst_count {
+    op := tb.insts[i].op;
+    if op == CTP_TOP_BR || op == CTP_TOP_BR_COND { return true; }
+  }
+  return false;
+}
+
+CTP_unwrap_narrow_src :: (tb: CTP_Build, r: int, dst_w: u32) -> int #effects(reads, traps) {
+  if CTP_has_any_br(tb) { return r; }
+  orig_n := tb.state[0].inst_count;
+  best := r;
+  cur := r;
+  bound_pc := orig_n;
+  for _: 0..<12 { // mutant: equivalent (SSA chain depth in single-block target IR is <= 8; 11 vs 12 converges identically)
+    di := CTP_find_last_def(tb, cur, bound_pc);
+    if di < 0 { break; }
+    ins := tb.insts[di];
+    if (ins.op == CTP_TOP_MOV || ((ins.op == CTP_TOP_ZEXT || ins.op == CTP_TOP_SEXT) && ins.a >= 0 && tb.reg_widths[ins.a] >= dst_w)) && ins.a >= 0 {
+      cur = ins.a;
+      bound_pc = di;
+      if !CTP_overwritten_after(tb, cur, di, orig_n) { best = cur; }
+      continue;
+    }
+    break;
+  }
+  return best;
+}
+
+CTP_collect_add_leaves :: (tb: CTP_Build, w: u32, a: int, b: int, leaves_out: [] int) -> int #effects(reads, writes, traps) {
+  n := tb.state[0].inst_count;
+  stk_r: [16] int;
+  stk_p: [16] int;
+  stk_r[0] = b;
+  stk_p[0] = n;
+  stk_r[1] = a;
+  stk_p[1] = n;
+  sp := 2;
+  lc := 0;
+  while sp > 0 {
+    sp -= 1;
+    cur := stk_r[sp];
+    cur_bpc := stk_p[sp];
+    while true {
+      di := CTP_find_last_def(tb, cur, cur_bpc);
+      if di >= 0 && tb.insts[di].op == CTP_TOP_MOV && tb.insts[di].a >= 0 &&
+         !CTP_overwritten_after(tb, tb.insts[di].a, di, cur_bpc) {
+        cur = tb.insts[di].a;
+        cur_bpc = di;
+      } else {
+        break;
+      }
+    }
+    di2 := CTP_find_last_def(tb, cur, cur_bpc);
+    if di2 >= 0 && tb.insts[di2].op == CTP_TOP_ADD && tb.insts[di2].flags == 0 && tb.insts[di2].width == w &&
+       !CTP_overwritten_after(tb, tb.insts[di2].a, di2, cur_bpc) &&
+       !CTP_overwritten_after(tb, tb.insts[di2].b, di2, cur_bpc) && sp + 2 <= stk_r.count {
+      stk_r[sp] = tb.insts[di2].b;
+      stk_p[sp] = di2;
+      stk_r[sp + 1] = tb.insts[di2].a;
+      stk_p[sp + 1] = di2;
+      sp += 2;
+    } else if CTP_overwritten_after(tb, cur, cur_bpc, n) || lc >= leaves_out.count {
+      return -1;
+    } else {
+      leaves_out[lc] = cur;
+      lc += 1;
+    }
+  }
+  return lc;
+}
+
+CTP_emit_op :: (
+  tb: CTP_Build,
+  op: u32,
+  w: u32,
+  a: int,
+  b: int,
+  c: int,
+  flags: u32,
+  imm: u64
+) -> int #export_c #effects(reads, writes, traps) {
+  ub := b;
+  ufl := flags;
+  cur_n := tb.state[0].inst_count;
+  if op >= CTP_TOP_SHL && op <= CTP_TOP_ASHR && ub >= 0 &&
+     ((ufl & CTP_FLAG_MASK_W) != 0 || (ufl & CTP_FLAG_MASK_X86) != 0) {
+    bi := CTP_find_last_def(tb, ub, cur_n);
+    if bi >= 0 && tb.insts[bi].op == CTP_TOP_CONST && !CTP_overwritten_after(tb, ub, bi, cur_n) {
+      m := ifx (ufl & CTP_FLAG_MASK_X86) != 0 then (ifx w == 64 then cast(u64) 63 else cast(u64) 31) else cast(u64) (w - 1);
+      sh := tb.insts[bi].imm & m;
+      if sh < cast(u64) w {
+        ub = CTP_emit_const(tb, w, sh);
+        ufl = CTP_FLAG_CLAMP_PTX;
+      }
+    }
+  }
+  if op == CTP_TOP_ADD && ufl == 0 && a >= 0 && ub >= 0 && !CTP_has_any_br(tb) {
+    leaves: [16] int;
+    lc := CTP_collect_add_leaves(tb, w, a, ub, leaves[..]);
+    if lc > 2 {
+      for i: 1..<lc {
+        key := leaves[i];
+        j := i;
+        while j > 0 && leaves[j - 1] > key { // mutant: equivalent (equal register IDs sort identically)
+          leaves[j] = leaves[j - 1];
+          j -= 1;
+        }
+        leaves[j] = key;
+      }
+      acc := leaves[0];
+      for i: 1..<lc {
+        nr := CTP_alloc_reg(tb, w);
+        _ = CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_ADD, width = w, dst = nr, a = acc, b = leaves[i] });
+        acc = nr;
+      }
+      return acc;
+    }
+  }
+  r := CTP_alloc_reg(tb, w);
+  if CTP_emit_raw(tb, CTP_Inst.{ op = op, width = w, flags = ufl, dst = r, a = a, b = ub, c = c, imm = imm }) < 0 { return -1; }
+  return r;
+}
+
+CTP_emit_unary :: (tb: CTP_Build, op: u32, w: u32, a: int) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_op(tb, op, w, a, -1, -1, 0, 0);
+}
+
+CTP_emit_bin :: (tb: CTP_Build, op: u32, w: u32, a: int, b: int) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_op(tb, op, w, a, b, -1, 0, 0);
+}
+
+CTP_emit_bin_fl :: (tb: CTP_Build, op: u32, w: u32, a: int, b: int, flags: u32) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_op(tb, op, w, a, b, -1, flags, 0);
+}
+
+CTP_emit_cmp :: (tb: CTP_Build, op: u32, a: int, b: int, imm: u64) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_op(tb, op, 1, a, b, -1, 0, imm);
+}
+
+CTP_emit_sel :: (tb: CTP_Build, w: u32, cond: int, t_val: int, f_val: int) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_op(tb, CTP_TOP_SELECT, w, cond, t_val, f_val, 0, 0);
+}
+
+CTP_emit_load :: (tb: CTP_Build, w: u32, idx: int) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_op(tb, CTP_TOP_LOAD, w, 0, idx, -1, 0, 0);
+}
+
+CTP_emit_fp1 :: (tb: CTP_Build, w: u32, a: int, flags: u32, fimm: u64) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_op(tb, CTP_TOP_FP_OP, w, a, -1, -1, flags, fimm);
+}
+
+CTP_emit_fp2 :: (tb: CTP_Build, w: u32, a: int, b: int, flags: u32, fimm: u64) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_op(tb, CTP_TOP_FP_OP, w, a, b, -1, flags, fimm);
+}
+
+CTP_emit_ret :: (tb: CTP_Build, a: int) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_void(tb, CTP_TOP_RET, a, -1, -1, 0, 0);
+}
+
+CTP_emit_br :: (tb: CTP_Build, target_pc: int) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_void(tb, CTP_TOP_BR, -1, target_pc, -1, 0, 0);
+}
+
+CTP_emit_br_cond :: (tb: CTP_Build, cond: int, t_pc: int, f_pc: int) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_void(tb, CTP_TOP_BR_COND, cond, t_pc, f_pc, 0, 0);
+}
+
+CTP_emit_trap_if :: (tb: CTP_Build, cond: int, kind: u64) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_void(tb, CTP_TOP_TRAP_IF, cond, -1, -1, kind, 0);
+}
+
+CTP_emit_store :: (tb: CTP_Build, w: u32, idx: int, val: int) -> int #export_c #effects(reads, writes, traps) {
+  return CTP_emit_void(tb, CTP_TOP_STORE, 0, idx, val, 0, w);
+}
+
+CTP_ensure_width :: (tb: CTP_Build, r: int, dst_w: u32, is_signed: bool) -> int #export_c #effects(reads, writes, traps) {
+  if r < 0 || r >= tb.state[0].reg_count { return -1; }
+  sw := tb.reg_widths[r];
+  if sw == dst_w { return r; }
+  if dst_w < sw { // mutant: equivalent (sw == dst_w returned above)
+    ur := CTP_unwrap_narrow_src(tb, r, dst_w);
+    if tb.reg_widths[ur] == dst_w { return ur; }
+    return CTP_emit_unary(tb, CTP_TOP_TRUNC, dst_w, ur);
+  }
+  return CTP_emit_unary(tb, ifx is_signed then CTP_TOP_SEXT else CTP_TOP_ZEXT, dst_w, r);
+}
+
+CTP_is_side_effect :: (ins: CTP_Inst) -> bool #pure {
+  op := ins.op;
+  return op == CTP_TOP_LOAD || op == CTP_TOP_UDIV || op == CTP_TOP_SDIV ||
+         op == CTP_TOP_UREM || op == CTP_TOP_SREM || ins.flags != 0;
+}
+
+CTP_set_bool :: (arr: [] bool, r: int, v: bool) #effects(writes, traps) {
+  if r >= 0 { arr[r] = v; }
+}
+
+CTP_remap_reg :: (rmap: [] const int, r: int) -> int #effects(reads, traps) {
+  return ifx r >= 0 then rmap[r] else r;
+}
+
+CTP_touch_reg :: (rmap: [] int, next_rw: [] u32, orig_rw: [] const u32, param_cnt: int, next_cnt: [] int, r: int) #effects(reads, writes, traps) {
+  if r >= param_cnt && rmap[r] < 0 {
+    id := next_cnt[0];
+    rmap[r] = id;
+    next_rw[id] = orig_rw[r];
+    next_cnt[0] = id + 1;
+  }
+}
+
+CTP_compact :: (tb: CTP_Build) -> bool #export_c #effects(reads, writes, traps) {
+  if !tb.state[0].ok || tb.state[0].reg_count > CTP_BUILD_MAX_REGS || tb.state[0].inst_count > CTP_BUILD_MAX_INSTS {
+    return false;
+  }
+  p_cnt := tb.state[0].param_count;
+  r_cnt := tb.state[0].reg_count;
+  changed := true;
+  while changed {
+    changed = false;
+    n := tb.state[0].inst_count;
+    has_jumps := CTP_has_any_br(tb);
+    keep: [CTP_BUILD_MAX_INSTS] bool;
+    for i: 0..<n { keep[i] = true; }
+    if !has_jumps {
+      live: [CTP_BUILD_MAX_REGS] bool;
+      pc := n;
+      while pc > 0 {
+        pc -= 1;
+        ins := tb.insts[pc];
+        if ins.dst >= p_cnt && !CTP_is_side_effect(ins) && !live[ins.dst] {
+          keep[pc] = false;
+          changed = true;
+          continue;
+        }
+        CTP_set_bool(live[..], ins.dst, false);
+        CTP_set_bool(live[..], ins.a, true);
+        CTP_set_bool(live[..], ins.b, true);
+        CTP_set_bool(live[..], ins.c, true);
+      }
+    } else {
+      ever_read: [CTP_BUILD_MAX_REGS] bool;
+      for pc: 0..<n {
+        ins := tb.insts[pc];
+        if ins.op == CTP_TOP_BR { continue; }
+        if ins.op == CTP_TOP_BR_COND {
+          CTP_set_bool(ever_read[..], ins.a, true);
+          continue;
+        }
+        CTP_set_bool(ever_read[..], ins.a, true);
+        CTP_set_bool(ever_read[..], ins.b, true);
+        CTP_set_bool(ever_read[..], ins.c, true);
+      }
+      for pc: 0..<n {
+        ins := tb.insts[pc];
+        if ins.dst >= p_cnt && !CTP_is_side_effect(ins) && !ever_read[ins.dst] {
+          keep[pc] = false;
+          changed = true;
+        }
+      }
+    }
+    if changed {
+      new_pc: [1025] int;
+      out_n := 0;
+      for pc: 0..<n {
+        new_pc[pc] = out_n;
+        if keep[pc] {
+          tb.insts[out_n] = tb.insts[pc];
+          out_n += 1;
+        }
+      }
+      new_pc[n] = out_n;
+      for pc: 0..<out_n {
+        if tb.insts[pc].op == CTP_TOP_BR {
+          tb.insts[pc].b = new_pc[tb.insts[pc].b];
+        } else if tb.insts[pc].op == CTP_TOP_BR_COND {
+          tb.insts[pc].b = new_pc[tb.insts[pc].b];
+          tb.insts[pc].c = new_pc[tb.insts[pc].c];
+        }
+      }
+      tb.state[0].inst_count = out_n;
+    }
+  }
+  rmap: [CTP_BUILD_MAX_REGS] int;
+  next_rw: [CTP_BUILD_MAX_REGS] u32;
+  for r: 0..<r_cnt { rmap[r] = -1; }
+  for r: 0..<p_cnt {
+    rmap[r] = r;
+    next_rw[r] = tb.reg_widths[r];
+  }
+  next_cnt := [1] int.[p_cnt];
+  n_final := tb.state[0].inst_count;
+  for pc: 0..<n_final {
+    ins := tb.insts[pc];
+    CTP_touch_reg(rmap[..], next_rw[..], tb.reg_widths, p_cnt, next_cnt[..], ins.dst);
+    if ins.op == CTP_TOP_BR { continue; }
+    if ins.op == CTP_TOP_BR_COND {
+      CTP_touch_reg(rmap[..], next_rw[..], tb.reg_widths, p_cnt, next_cnt[..], ins.a);
+      continue;
+    }
+    CTP_touch_reg(rmap[..], next_rw[..], tb.reg_widths, p_cnt, next_cnt[..], ins.a);
+    CTP_touch_reg(rmap[..], next_rw[..], tb.reg_widths, p_cnt, next_cnt[..], ins.b);
+    CTP_touch_reg(rmap[..], next_rw[..], tb.reg_widths, p_cnt, next_cnt[..], ins.c);
+  }
+  for pc: 0..<n_final {
+    tb.insts[pc].dst = CTP_remap_reg(rmap[..], tb.insts[pc].dst);
+    if tb.insts[pc].op == CTP_TOP_BR { continue; }
+    if tb.insts[pc].op == CTP_TOP_BR_COND {
+      tb.insts[pc].a = CTP_remap_reg(rmap[..], tb.insts[pc].a);
+      continue;
+    }
+    tb.insts[pc].a = CTP_remap_reg(rmap[..], tb.insts[pc].a);
+    tb.insts[pc].b = CTP_remap_reg(rmap[..], tb.insts[pc].b);
+    tb.insts[pc].c = CTP_remap_reg(rmap[..], tb.insts[pc].c);
+  }
+  for r: 0..<next_cnt[0] { tb.reg_widths[r] = next_rw[r]; }
+  tb.state[0].reg_count = next_cnt[0];
+  return next_cnt[0] <= CTP_OUT_MAX_REGS && n_final <= CTP_OUT_MAX_INSTS;
+}
+
+#test "CTP string, whitespace, token splitting, hex/dec/float constant, and trap string helpers cover all boundaries" {
+  #assert CTP_is_ws(' ') && CTP_is_ws('\t') && CTP_is_ws('\r') && CTP_is_ws('\n') && !CTP_is_ws('!') && !CTP_is_ws(31);
+  #assert CTP_trim_ws("  \t\r\n hello \n ") == "hello" && CTP_trim_ws("   ") == "" && CTP_trim_ws("") == "" && CTP_trim_ws("x") == "x";
+  #assert CTP_starts_with("abc", "ab") && CTP_starts_with("abc", "abc") && CTP_starts_with("abc", "") && !CTP_starts_with("ab", "abc") && !CTP_starts_with("abc", "ac");
+  #assert CTP_ends_with("abc", "bc") && CTP_ends_with("abc", "abc") && CTP_ends_with("abc", "") && !CTP_ends_with("bc", "abc") && !CTP_ends_with("abc", "ab");
+  #assert CTP_find_byte("abca", 'a', -1) == -1 && CTP_find_byte("abca", 'a', 0) == 0 && CTP_find_byte("abca", 'a', 1) == 3 && CTP_find_byte("abca", 'z', 0) == -1;
+  #assert CTP_rfind_byte("abca", 'a') == 3 && CTP_rfind_byte("xyz", 'x') == 0 && CTP_rfind_byte("xyz", 'q') == -1 && CTP_rfind_byte("", 'a') == -1;
+  #assert CTP_find_str("abcdef", "", 0) == -1 && CTP_find_str("abcdef", "abc", -1) == -1 && CTP_find_str("ab", "abc", 0) == -1;
+  #assert CTP_find_str("abc", "abc", 0) == 0 && CTP_find_str("abcdef", "def", 0) == 3 && CTP_find_str("abcdef", "def", 4) == -1;
+  #assert CTP_contains("hello world", "world") && !CTP_contains("hello", "world");
+
+  pos := [1] int.[0];
+  #assert CTP_next_line("a\n\nbc", pos[..]) == "a" && pos[0] == 2;
+  #assert CTP_next_line("a\n\nbc", pos[..]) == "" && pos[0] == 3;
+  #assert CTP_next_line("a\n\nbc", pos[..]) == "bc" && pos[0] == 5;
+  #assert CTP_next_line("a\n\nbc", pos[..]) == "";
+
+  #assert CTP_clean_tok("((%x)),)") == "%x" && CTP_clean_tok("((") == "" && CTP_clean_tok("plain") == "plain";
+
+  tks: [4] string;
+  #assert CTP_split_ws("  a\tb \r\n c  ", tks[..]) == 3 && tks[0] == "a" && tks[1] == "b" && tks[2] == "c";
+  #assert CTP_split_ws("   ", tks[..]) == 0 && CTP_split_ws("a b c d e", tks[..]) == -1;
+
+  ops: [3] string;
+  #assert CTP_split_asm_ops("x0, [x1, #8], lsl #2", ops[..]) == 3 && ops[0] == "x0" && ops[1] == "[x1, #8]" && ops[2] == "lsl #2";
+  #assert CTP_split_asm_ops("4(%rdi,%rsi,4), %eax", ops[..]) == 2 && ops[0] == "4(%rdi,%rsi,4)" && ops[1] == "%eax";
+  #assert CTP_split_asm_ops("   ", ops[..]) == 0 && CTP_split_asm_ops("a, b, c, d", ops[..]) == -1 && CTP_split_asm_ops("a, b, c,", ops[0..<2]) == -1;
+
+  #assert CTP_hex_digit('0') == 0 && CTP_hex_digit('9') == 9 && CTP_hex_digit('/') == -1 && CTP_hex_digit(':') == -1;
+  #assert CTP_hex_digit('a') == 10 && CTP_hex_digit('f') == 15 && CTP_hex_digit('`') == -1 && CTP_hex_digit('g') == -1;
+  #assert CTP_hex_digit('A') == 10 && CTP_hex_digit('F') == 15 && CTP_hex_digit('@') == -1 && CTP_hex_digit('G') == -1;
+
+  uv: [1] u64;
+  #assert !CTP_parse_hex_u64("", uv[..]) && !CTP_parse_hex_u64("1234567890abcdef0", uv[..]) && !CTP_parse_hex_u64("1g", uv[..]);
+  #assert CTP_parse_hex_u64("ffffffffffffffff", uv[..]) && uv[0] == 0xffffffffffffffff;
+  #assert !CTP_parse_dec_u64("", uv[..]) && !CTP_parse_dec_u64("1/", uv[..]) && !CTP_parse_dec_u64("1:", uv[..]);
+  #assert CTP_parse_dec_u64("18446744073709551615", uv[..]) && uv[0] == 0xffffffffffffffff;
+  #assert !CTP_parse_dec_u64("18446744073709551616", uv[..]);
+
+  sv: [1] s64;
+  #assert !CTP_parse_s64("", sv[..]) && !CTP_parse_s64("-", sv[..]) && !CTP_parse_s64("9223372036854775808", sv[..]) && !CTP_parse_s64("-9223372036854775809", sv[..]);
+  #assert CTP_parse_s64("9223372036854775807", sv[..]) && sv[0] == 9223372036854775807;
+  #assert CTP_parse_s64("-9223372036854775808", sv[..]) && cast,trunc(u64) sv[0] == 0x8000000000000000;
+  #assert CTP_parse_s64("-0x10", sv[..]) && sv[0] == -16 && CTP_parse_s64("0X20", sv[..]) && sv[0] == 32;
+
+  #assert CTP_parse_int_const("true", 1, uv[..]) && uv[0] == 1;
+  #assert CTP_parse_int_const("false", 1, uv[..]) && uv[0] == 0;
+  #assert CTP_parse_int_const("zeroinitializer", 32, uv[..]) && uv[0] == 0;
+  #assert CTP_parse_int_const("null", 64, uv[..]) && uv[0] == 0;
+  #assert CTP_parse_int_const("0x3FF8000000000000", 32, uv[..]) && uv[0] == 0x3fc00000;
+  #assert CTP_parse_int_const("0x00000000ffffffff", 32, uv[..]) && uv[0] == 0xffffffff;
+  #assert CTP_parse_int_const("0X1ff", 8, uv[..]) && uv[0] == 0xff;
+  #assert !CTP_parse_int_const("0xzz", 32, uv[..]) && !CTP_parse_int_const("abc", 32, uv[..]) && !CTP_parse_int_const("", 32, uv[..]);
+  #assert CTP_parse_int_const("-1", 8, uv[..]) && uv[0] == 255 && !CTP_parse_int_const("-99999999999999999999", 64, uv[..]);
+  #assert CTP_parse_int_const("257", 8, uv[..]) && uv[0] == 1 && !CTP_parse_int_const("9a", 32, uv[..]);
+  #assert CTP_parse_int_const("1.5", 32, uv[..]) && uv[0] == 0x3fc00000;
+  #assert CTP_parse_int_const("-2.5e+01", 64, uv[..]) && uv[0] == f64_bits(-25.0);
+  #assert CTP_parse_int_const("15E-1", 64, uv[..]) && uv[0] == f64_bits(1.5);
+  #assert CTP_parse_int_const("-0.0", 32, uv[..]) && uv[0] == 0x80000000;
+  #assert CTP_parse_int_const("-0.0", 64, uv[..]) && uv[0] == 0x8000000000000000;
+  #assert CTP_parse_int_const("0.0", 64, uv[..]) && uv[0] == 0;
+  #assert CTP_parse_dec_float("1234567890123456789.0", 64, uv[..]);
+  #assert !CTP_parse_dec_float("1", 64, uv[..]) && !CTP_parse_dec_float(".", 64, uv[..]) && !CTP_parse_dec_float("1..2", 64, uv[..]);
+  #assert !CTP_parse_dec_float("1.0e", 64, uv[..]) && !CTP_parse_dec_float("1.0e309", 64, uv[..]) && !CTP_parse_dec_float("1.a", 64, uv[..]) && !CTP_parse_dec_float("1./", 64, uv[..]);
+  #assert CTP_parse_dec_float("1.0e308", 64, uv[..]);
+
+  #assert CTP_trap_kind_from_text("assertion failed") == 1 && CTP_trap_kind_from_text("overflow in '+'") == 2;
+  #assert CTP_trap_kind_from_text("overflow in '-'") == 3 && CTP_trap_kind_from_text("overflow in '*'") == 4;
+  #assert CTP_trap_kind_from_text("unary '-'") == 5 && CTP_trap_kind_from_text("overflow in '/'") == 6;
+  #assert CTP_trap_kind_from_text("division by zero") == 7 && CTP_trap_kind_from_text("in '%'") == 8 && CTP_trap_kind_from_text("remainder by zero") == 8;
+  #assert CTP_trap_kind_from_text("shift") == 9 && CTP_trap_kind_from_text("index out of bounds") == 10;
+  #assert CTP_trap_kind_from_text("slice") == 11 && CTP_trap_kind_from_text("cast") == 12 && CTP_trap_kind_from_text("other") == 1;
+
+  traps: [4] CTP_TrapEntry;
+  sample := "@.str.1 = private constant c\"shift out\\00\"\n@.str.1 = private constant c\"cast out\\00\"\nl_.str.2: ; comment\n.asciz \"overflow in '+'\"\nL_.str.3: # cmt\n.string \"in '%'\"\n.L.str.4:\n.asciz \"slice bad\"\n";
+  nt := CTP_collect_trap_strings(sample, traps[..]);
+  #assert nt == 4 && CTP_lookup_trap(traps[0..<nt], "@.str.1") == 12 && CTP_lookup_trap(traps[0..<nt], "l_.str.2") == 2;
+  #assert CTP_lookup_trap(traps[0..<nt], "L_.str.3") == 8 && CTP_lookup_trap(traps[0..<nt], ".L.str.4") == 11 && CTP_lookup_trap(traps[0..<nt], "missing") == 0;
+}
+
+#test "CTP_type_to_ctir, CTP_slice_elem_ctir, CTP_proc_sig, and CTP_Build / CTP_compact cover all SSA & compaction cases" {
+  ts: [26] AG_Type;
+  ts[1] = AG_Type.{ kind = AG_KIND_VOID };
+  ts[2] = AG_Type.{ kind = AG_KIND_BOOL };
+  ts[3] = AG_Type.{ kind = AG_KIND_STRING };
+  ts[6] = AG_Type.{ kind = AG_KIND_FLOATING, bits = 32 };
+  ts[7] = AG_Type.{ kind = AG_KIND_FLOATING, bits = 64 };
+  ts[8] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 8, is_signed = true };
+  ts[9] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 16, is_signed = true };
+  ts[10] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 32, is_signed = true };
+  ts[11] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 64, is_signed = true };
+  ts[12] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 8 };
+  ts[13] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 16 };
+  ts[14] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 32 };
+  ts[15] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 64 };
+  ts[16] = AG_Type.{ kind = AG_KIND_ENUM, elem = 12 };
+  ts[17] = AG_Type.{ kind = AG_KIND_STRUCT, carrier = 10 };
+  ts[18] = AG_Type.{ kind = AG_KIND_VIEW, elem = 10, length = 0 };
+  ts[19] = AG_Type.{ kind = AG_KIND_VIEW, elem = 10, length = 1 };
+  ts[20] = AG_Type.{ kind = AG_KIND_ARRAY, elem = 12, length = 4 };
+  ts[21] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 24, is_signed = true };
+  ts[22] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 24 };
+  ts[23] = AG_Type.{ kind = AG_KIND_FLOATING, bits = 16 };
+  ts[24] = AG_Type.{ kind = AG_KIND_STRUCT };
+  ts[25] = AG_Type.{ kind = AG_KIND_VIEW, elem = 24 };
+
+  #assert CTP_type_to_ctir(ts[..], 0) == CTIR_TypeTag.INVALID && CTP_type_to_ctir(ts[..], 1) == CTIR_TypeTag.VOID;
+  #assert CTP_type_to_ctir(ts[..], 2) == CTIR_TypeTag.BOOL && CTP_type_to_ctir(ts[..], 3) == CTIR_TypeTag.SLICE;
+  #assert CTP_type_to_ctir(ts[..], 6) == CTIR_TypeTag.F32 && CTP_type_to_ctir(ts[..], 7) == CTIR_TypeTag.F64;
+  #assert CTP_type_to_ctir(ts[..], 8) == CTIR_TypeTag.S8 && CTP_type_to_ctir(ts[..], 9) == CTIR_TypeTag.S16;
+  #assert CTP_type_to_ctir(ts[..], 10) == CTIR_TypeTag.S32 && CTP_type_to_ctir(ts[..], 11) == CTIR_TypeTag.S64;
+  #assert CTP_type_to_ctir(ts[..], 12) == CTIR_TypeTag.U8 && CTP_type_to_ctir(ts[..], 13) == CTIR_TypeTag.U16;
+  #assert CTP_type_to_ctir(ts[..], 14) == CTIR_TypeTag.U32 && CTP_type_to_ctir(ts[..], 15) == CTIR_TypeTag.U64;
+  #assert CTP_type_to_ctir(ts[..], 16) == CTIR_TypeTag.U8 && CTP_type_to_ctir(ts[..], 17) == CTIR_TypeTag.S32;
+  #assert CTP_type_to_ctir(ts[..], 18) == CTIR_TypeTag.SLICE && CTP_type_to_ctir(ts[..], 20) == CTIR_TypeTag.SLICE;
+  #assert CTP_type_to_ctir(ts[..], 21) == CTIR_TypeTag.INVALID && CTP_type_to_ctir(ts[..], 22) == CTIR_TypeTag.INVALID;
+  #assert CTP_type_to_ctir(ts[..], 23) == CTIR_TypeTag.INVALID && CTP_type_to_ctir(ts[..], 25) == CTIR_TypeTag.INVALID;
+
+  se_str := CTP_slice_elem_ctir(ts[..], 3);
+  se_mut := CTP_slice_elem_ctir(ts[..], 18);
+  se_ro  := CTP_slice_elem_ctir(ts[..], 19);
+  se_arr := CTP_slice_elem_ctir(ts[..], 20);
+  #assert se_str.ok && se_str.elem == CTIR_TypeTag.U8 && se_str.read_only;
+  #assert se_mut.ok && se_mut.elem == CTIR_TypeTag.S32 && !se_mut.read_only;
+  #assert se_ro.ok && se_ro.elem == CTIR_TypeTag.S32 && se_ro.read_only;
+  #assert se_arr.ok && se_arr.elem == CTIR_TypeTag.U8 && !se_arr.read_only;
+  #assert !CTP_slice_elem_ctir(ts[..], 0).ok && !CTP_slice_elem_ctir(ts[..], 10).ok && !CTP_slice_elem_ctir(ts[..], 25).ok;
+
+  ns: [6] AG_Node;
+  ns[1] = AG_Node.{ kind = AG_TAG_PROC, type = 10, head = 2, flags = AG_F_NO_TRAPS };
+  ns[2] = AG_Node.{ kind = AG_TAG_PARAM, type = 18, next = 3 };
+  ns[3] = AG_Node.{ kind = AG_TAG_PARAM, type = 14, next = 0 };
+  ns[4] = AG_Node.{ kind = AG_TAG_PROC, type = 1 };
+  sig := CTP_proc_sig(ns[..], ts[..], 1, 8);
+  #assert sig.ok && sig.param_count == 2 && sig.ret_width == 32 && sig.mem_elem_width == 32 && sig.mem_len == 8 && sig.proved_no_traps;
+  #assert sig.param_widths[0] == 64 && sig.param_widths[1] == 32;
+  sig_v := CTP_proc_sig(ns[..], ts[..], 4, 0);
+  #assert sig_v.ok && sig_v.ret_width == 0 && sig_v.mem_len == 0 && !sig_v.proved_no_traps;
+  #assert !CTP_proc_sig(ns[..], ts[..], 0, 8).ok && !CTP_proc_sig(ns[..], ts[..], 2, 8).ok && !CTP_proc_sig(ns[..], ts[..], 1, -1).ok;
+
+  rw: [1024] u32;
+  ins: [1024] CTP_Inst;
+  st: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = st[..] };
+  #assert CTP_init_sig(tb, CTP_TARGET_ARM64, sig);
+
+  // Narrow unwrap across ZEXT + MOV, associative 4-leaf ADD canonicalization, shift const canonicalization, and dead-def compaction
+  p1 := 1;
+  ext64 := CTP_ensure_width(tb, p1, 64, false);
+  mv64 := CTP_emit_op(tb, CTP_TOP_MOV, 64, ext64, -1, -1, 0, 0);
+  unw := CTP_ensure_width(tb, mv64, 32, false);
+  #assert unw == p1;
+  c3 := CTP_emit_const(tb, 32, 3);
+  sh1 := CTP_emit_op(tb, CTP_TOP_ASHR, 32, p1, c3, -1, CTP_FLAG_MASK_W, 0);
+  c67 := CTP_emit_const(tb, 64, 67);
+  sh2 := CTP_emit_op(tb, CTP_TOP_SHL, 64, ext64, c67, -1, CTP_FLAG_MASK_X86, 0);
+  _ = sh2;
+  dead := CTP_emit_const(tb, 32, 999);
+  CTP_emit_mov_to(tb, 32, dead, p1);
+  s12 := CTP_emit_op(tb, CTP_TOP_ADD, 32, c3, p1, -1, 0, 0);
+  s34 := CTP_emit_op(tb, CTP_TOP_ADD, 32, sh1, s12, -1, 0, 0);
+  _ = CTP_emit_void(tb, CTP_TOP_RET, s34, -1, -1, 0, 0);
+  #assert CTP_compact(tb);
+  #assert tb.state[0].inst_count == 9 && tb.state[0].reg_count == 10;
+
+  // Jump-aware compaction remaps BR and BR_COND PCs while dropping dead registers
+  #assert CTP_init_sig(tb, CTP_TARGET_LLVM, sig_v);
+  r_cond := CTP_emit_const(tb, 1, 1);
+  r_dead := CTP_emit_const(tb, 32, 42);
+  _ = r_dead;
+  brc := CTP_emit_void(tb, CTP_TOP_BR_COND, r_cond, 3, 4, 0, 0);
+  _ = brc;
+  _ = CTP_emit_void(tb, CTP_TOP_BR, -1, 4, -1, 0, 0);
+  _ = CTP_emit_void(tb, CTP_TOP_RET, -1, -1, -1, 0, 0);
+  #assert CTP_compact(tb) && tb.state[0].inst_count == 4 && tb.insts[1].b == 2 && tb.insts[1].c == 3 && tb.insts[2].b == 3;
+}
+
+#test "Complete boundary pin-down for CTP number/trap parsers, CTP_proc_sig, CTP_emit_op, and CTP_compact" {
+  #assert CTP_find_str("abc", "a", 0) == 0;
+  pos := [1] int.[0];
+  #assert CTP_next_line("\nx", pos[..]) == "" && pos[0] == 1;
+  #assert CTP_clean_tok(")") == "" && CTP_clean_tok("(") == "" && CTP_clean_tok("(a") == "a" && CTP_clean_tok(",") == "";
+
+  ops: [3] string;
+  #assert CTP_split_asm_ops(", b", ops[..]) == 2 && ops[0] == "" && ops[1] == "b";
+  #assert CTP_split_asm_ops("{e,f},(c,d),[a,b]", ops[..]) == 3 && ops[0] == "{e,f}" && ops[1] == "(c,d)" && ops[2] == "[a,b]";
+
+  uv: [1] u64;
+  sv: [1] s64;
+  #assert CTP_parse_hex_u64("a", uv[..]) && uv[0] == 10;
+  #assert CTP_parse_s64("0", sv[..]) && sv[0] == 0;
+  #assert CTP_parse_dec_float(".5", 64, uv[..]) && uv[0] == f64_bits(0.5);
+  #assert CTP_parse_dec_float("0.05", 64, uv[..]) && uv[0] == f64_bits(0.05);
+  #assert CTP_parse_dec_float("1e1", 64, uv[..]) && uv[0] == f64_bits(10.0);
+  #assert CTP_parse_dec_float("1e-1", 64, uv[..]) && uv[0] == f64_bits(0.1);
+  #assert CTP_parse_dec_float("123456789012345678.0", 64, uv[..]) && uv[0] == f64_bits(123456789012345678.0);
+  #assert CTP_parse_dec_float("12345678901234567800.0", 64, uv[..]) && uv[0] == f64_bits(12345678901234567800.0);
+  #assert !CTP_parse_dec_float("0", 64, uv[..]) && !CTP_parse_dec_float("-5", 64, uv[..]);
+  #assert CTP_parse_int_const("0x0000000100000001", 32, uv[..]) && uv[0] == 0;
+  #assert CTP_parse_int_const("0x0000000100000000", 32, uv[..]) && uv[0] == 0;
+  #assert CTP_parse_int_const("0x3FF8000000000000", 64, uv[..]) && uv[0] == 0x3FF8000000000000;
+  #assert CTP_parse_int_const("-9223372036854775808", 64, uv[..]) && uv[0] == 0x8000000000000000;
+  #assert !CTP_parse_int_const("-9223372036854775809", 64, uv[..]);
+
+  traps: [2] CTP_TrapEntry;
+  #assert CTP_collect_trap_strings("x@.str = c\"shift\"\n@.str\n@.str = 1\n@.str = c\"\"\n", traps[..]) == 0;
+  #assert CTP_collect_trap_strings("l_.str.1:\n.asciz \"a;shift\"\nl_.str.2:\n.string \"b#cast\"\nl_.str.3:\n.asciz \"slice\"\n", traps[..]) == 2;
+  #assert traps[0].kind == 9 && traps[1].kind == 12;
+
+  ts: [4] AG_Type;
+  ts[1] = AG_Type.{ kind = AG_KIND_VOID };
+  ts[2] = AG_Type.{ kind = AG_KIND_ENUM, elem = 0 };
+  ts[3] = AG_Type.{ kind = AG_KIND_ENUM, elem = 4 };
+  #assert CTP_type_to_ctir(ts[..], 2) == CTIR_TypeTag.INVALID && CTP_type_to_ctir(ts[..], 3) == CTIR_TypeTag.INVALID;
+
+  // CTP_proc_sig boundaries: 32 params ok, 33 fails, bad param op/kind/void, 2 slices keep first mem_elem
+  ts2: [6] AG_Type;
+  ts2[1] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 32, is_signed = true };
+  ts2[2] = AG_Type.{ kind = AG_KIND_VIEW, elem = 1 };
+  ts2[3] = AG_Type.{ kind = AG_KIND_STRING };
+  ts2[4] = AG_Type.{ kind = AG_KIND_VOID };
+  ts2[5] = AG_Type.{ kind = AG_KIND_STRUCT };
+  pns: [36] AG_Node;
+  pns[1] = AG_Node.{ kind = AG_TAG_PROC, type = 1, head = 2 };
+  for i: 0..<32 {
+    pns[2 + i] = AG_Node.{ kind = AG_TAG_PARAM, type = 1, next = ifx i < 31 then (3 + i) else 0 };
+  }
+  #assert CTP_proc_sig(pns[..], ts2[..], 1, 4).param_count == 32;
+  pns[33].next = 34;
+  pns[34] = AG_Node.{ kind = AG_TAG_PARAM, type = 1 };
+  #assert !CTP_proc_sig(pns[..], ts2[..], 1, 4).ok;
+  #assert !CTP_proc_sig(pns[..], ts2[..], 36, 4).ok;
+  pns[1].type = 5;
+  #assert !CTP_proc_sig(pns[..], ts2[..], 1, 4).ok;
+  pns[1].type = 1;
+  pns[2] = AG_Node.{ kind = AG_TAG_PARAM, op = 1, type = 1 };
+  #assert !CTP_proc_sig(pns[..], ts2[..], 1, 4).ok;
+  pns[2] = AG_Node.{ kind = AG_TAG_FIELD, type = 1 };
+  #assert !CTP_proc_sig(pns[..], ts2[..], 1, 4).ok;
+  pns[2] = AG_Node.{ kind = AG_TAG_PARAM, type = 4 };
+  #assert !CTP_proc_sig(pns[..], ts2[..], 1, 4).ok;
+  pns[2] = AG_Node.{ kind = AG_TAG_PARAM, type = 2, next = 3 };
+  pns[3] = AG_Node.{ kind = AG_TAG_PARAM, type = 3, next = 0 };
+  s2 := CTP_proc_sig(pns[..], ts2[..], 1, 8);
+  #assert s2.ok && s2.mem_elem_tag == CTIR_TypeTag.S32 && s2.mem_elem_width == 32 && s2.mem_len == 8;
+  pns[3].next = 36;
+  #assert CTP_proc_sig(pns[..], ts2[..], 1, 8).param_count == 2;
+}
+
+#test "CTP_Build capacity, overwrite, side-effect, and CTP_compact exact remap pin-down" {
+  rw: [1028] u32;
+  ins: [1028] CTP_Inst;
+  st: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[0..<1024], insts = ins[0..<1024], state = st[..] };
+  empty_st: [1] CTP_BuildState;
+
+  bad_sig := CTP_ProcSig.{ ok = false };
+  ok_sig := CTP_ProcSig.{ ok = true, param_count = 2, ret_width = 32 };
+  ok_sig.param_widths[0] = 1;
+  ok_sig.param_widths[1] = 32;
+  #assert !CTP_init_sig(CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = empty_st[0..<0] }, 0, ok_sig);
+  st[0].ok = true;
+  #assert !CTP_init_sig(tb, 0, bad_sig) && !st[0].ok;
+  neg_sig := CTP_ProcSig.{ ok = true, param_count = -1 };
+  #assert !CTP_init_sig(tb, 0, neg_sig);
+  #assert !CTP_init_sig(CTP_Build.{ reg_widths = rw[0..<1], insts = ins[..], state = st[..] }, 0, ok_sig);
+  #assert CTP_init_sig(CTP_Build.{ reg_widths = rw[0..<2], insts = ins[..], state = st[..] }, 0, ok_sig);
+  #assert CTP_alloc_reg(CTP_Build.{ reg_widths = rw[0..<2], insts = ins[..], state = st[..] }, 32) == -1 && !st[0].ok;
+  #assert CTP_emit_const(tb, 32, 1) == -1;
+
+  #assert CTP_init_sig(CTP_Build.{ reg_widths = rw[..], insts = ins[0..<1], state = st[..] }, 0, ok_sig);
+  #assert CTP_emit_void(CTP_Build.{ reg_widths = rw[..], insts = ins[0..<1], state = st[..] }, CTP_TOP_RET, -1, -1, -1, 0, 0) == 0;
+  #assert CTP_emit_op(CTP_Build.{ reg_widths = rw[..], insts = ins[0..<1], state = st[..] }, CTP_TOP_MOV, 32, 1, -1, -1, 0, 0) == -1;
+  #assert !CTP_compact(tb);
+
+  // Overwritten def stops unwrap_narrow_src and collect_add_leaves; SEXT unwrap + TRUNC fallback
+  #assert CTP_init_sig(tb, CTP_TARGET_X86_64, ok_sig);
+  #assert CTP_ensure_width(tb, -1, 32, false) == -1 && CTP_ensure_width(tb, 2, 32, false) == -1;
+  #assert CTP_ensure_width(tb, 1, 32, false) == 1;
+  s64_r := CTP_ensure_width(tb, 1, 64, true);
+  #assert tb.insts[tb.state[0].inst_count - 1].op == CTP_TOP_SEXT;
+  #assert CTP_ensure_width(tb, s64_r, 32, false) == 1;
+  tr8 := CTP_ensure_width(tb, s64_r, 8, false);
+  #assert tb.insts[tb.state[0].inst_count - 1].op == CTP_TOP_TRUNC && tb.reg_widths[tr8] == 8;
+
+  // Overwrite prevents narrow unwrap and shift const fold
+  #assert CTP_init_sig(tb, CTP_TARGET_X86_64, ok_sig);
+  c_sh := CTP_emit_const(tb, 32, 35); // x86 32-bit mask 31 -> sh = 3 < 32
+  sh32 := CTP_emit_op(tb, CTP_TOP_LSHR, 32, 1, c_sh, -1, CTP_FLAG_MASK_X86, 0);
+  #assert tb.insts[tb.state[0].inst_count - 1].flags == CTP_FLAG_CLAMP_PTX && tb.insts[tb.state[0].inst_count - 2].imm == 3;
+  c_big := CTP_emit_const(tb, 8, 9); // x86 mask 31 -> sh = 9 >= 8 (not < w!)
+  t8 := CTP_ensure_width(tb, 1, 8, false);
+  sh8 := CTP_emit_op(tb, CTP_TOP_SHL, 8, t8, c_big, -1, CTP_FLAG_MASK_X86, 0);
+  #assert tb.insts[tb.state[0].inst_count - 1].flags == CTP_FLAG_MASK_X86;
+  _ = sh32;
+  _ = sh8;
+  CTP_emit_mov_to(tb, 8, c_big, t8); // overwrite c_big!
+  sh8_ov := CTP_emit_op(tb, CTP_TOP_SHL, 8, t8, c_big, -1, CTP_FLAG_MASK_W, 0);
+  #assert tb.insts[tb.state[0].inst_count - 1].flags == CTP_FLAG_MASK_W;
+  _ = sh8_ov;
+
+  // Side-effect opcodes preserved + SELECT (a, b, c) remapping in both non-jump and jump modes
+  #assert CTP_init_sig(tb, CTP_TARGET_LLVM, ok_sig);
+  dead1 := CTP_emit_const(tb, 32, 77);
+  _ = dead1;
+  r_ud := CTP_emit_op(tb, CTP_TOP_UDIV, 32, 1, 1, -1, 0, 0);
+  r_sd := CTP_emit_op(tb, CTP_TOP_SDIV, 32, 1, 1, -1, 0, 0);
+  r_ur := CTP_emit_op(tb, CTP_TOP_UREM, 32, 1, 1, -1, 0, 0);
+  r_sr := CTP_emit_op(tb, CTP_TOP_SREM, 32, 1, 1, -1, 0, 0);
+  r_ld := CTP_emit_op(tb, CTP_TOP_LOAD, 32, 0, 1, -1, 0, 0);
+  _ = r_ud; _ = r_sd; _ = r_ur; _ = r_sr;
+  _ = CTP_emit_void(tb, CTP_TOP_STORE, 0, 1, r_ld, 0, 32);
+  _ = CTP_emit_void(tb, CTP_TOP_TRAP_IF, 0, -1, -1, 1, 0);
+  c_alt := CTP_emit_const(tb, 32, 5);
+  sel := CTP_emit_op(tb, CTP_TOP_SELECT, 32, 0, 1, c_alt, 0, 0);
+  _ = CTP_emit_void(tb, CTP_TOP_RET, sel, -1, -1, 0, 0);
+  #assert CTP_compact(tb) && tb.state[0].inst_count == 10 && tb.state[0].reg_count == 9;
+  #assert tb.insts[8].op == CTP_TOP_SELECT && tb.insts[8].a == 0 && tb.insts[8].b == 1 && tb.insts[8].c == 7 && tb.insts[8].dst == 8;
+  #assert tb.reg_widths[0] == 1 && tb.reg_widths[8] == 32;
+
+  // Jump mode with SELECT reading b and c + BR_COND reading non-param reg
+  #assert CTP_init_sig(tb, CTP_TARGET_LLVM, ok_sig);
+  dead_j := CTP_emit_const(tb, 32, 11);
+  _ = dead_j;
+  cond_j := CTP_emit_const(tb, 1, 1);
+  v_b := CTP_emit_const(tb, 32, 22);
+  v_c := CTP_emit_const(tb, 32, 33);
+  _ = CTP_emit_void(tb, CTP_TOP_BR_COND, cond_j, 5, 6, 0, 0);
+  sel_j := CTP_emit_op(tb, CTP_TOP_SELECT, 32, 0, v_b, v_c, 0, 0);
+  _ = CTP_emit_void(tb, CTP_TOP_RET, sel_j, -1, -1, 0, 0);
+  #assert CTP_compact(tb) && tb.state[0].inst_count == 6 && tb.insts[3].a == 2 && tb.insts[4].b == 3 && tb.insts[4].c == 4;
+
+  // Max reg (128 vs 129) and max inst (256 vs 257) boundaries in CTP_compact
+  z_sig := CTP_ProcSig.{ ok = true, param_count = 0, ret_width = 0 };
+  #assert CTP_init_sig(tb, 0, z_sig);
+  for i: 0..<128 { _ = CTP_emit_op(tb, CTP_TOP_CONST, 32, -1, -1, -1, CTP_FLAG_NSW, cast(u64) i); }
+  #assert CTP_compact(tb);
+  _ = CTP_emit_op(tb, CTP_TOP_CONST, 32, -1, -1, -1, CTP_FLAG_NSW, 999);
+  #assert !CTP_compact(tb);
+
+  #assert CTP_init_sig(tb, 0, z_sig);
+  for i: 0..<256 { _ = CTP_emit_void(tb, CTP_TOP_RET, -1, -1, -1, 0, 0); }
+  #assert CTP_compact(tb);
+  _ = CTP_emit_void(tb, CTP_TOP_RET, -1, -1, -1, 0, 0);
+  #assert !CTP_compact(tb);
+
+  tb_big := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = st[..] };
+  st[0] = CTP_BuildState.{ ok = true, reg_count = 1025, inst_count = 0 };
+  #assert !CTP_compact(tb_big);
+  st[0] = CTP_BuildState.{ ok = true, reg_count = 0, inst_count = 1025 };
+  #assert !CTP_compact(tb_big);
+}
+
+#test "Exhaustive pin-down of CTP_collect_add_leaves, CTP_emit_*, CTP_collect_trap_strings, and CTP_compact" {
+  #assert CTP_clean_tok("a(") == "a";
+  uv: [1] u64;
+  #assert !CTP_parse_dec_float(".e0", 64, uv[..]) && !CTP_parse_dec_float("e0", 64, uv[..]) && !CTP_parse_dec_float("1.:0", 64, uv[..]);
+  #assert CTP_parse_dec_float("0.0", 64, uv[..]) && uv[0] == 0;
+
+  // Trap strings: ; / # at index 0, label clearing after .asciz, missing quotes, 1-char message
+  traps: [4] CTP_TrapEntry;
+  tsrc := "; comment\n# comment\n@=c\"shift\"\n@s1=c\"x\"\nl_.str.1:\n.asciz \"shift\"\n.asciz \"cast\"\nl_.str.2:\n.asciz bad\nl_.str.3:\n.asciz \"\"\n";
+  tn := CTP_collect_trap_strings(tsrc, traps[..]);
+  #assert tn == 3 && traps[0].sym == "@s1" && traps[0].kind == 1 && traps[1].sym == "l_.str.1" && traps[1].kind == 9 && traps[2].sym == "l_.str.3";
+
+  // Enum elem == 1 (VOID) and CTP_slice_elem_ctir on tid == 1 (STRING)
+  tys: [4] AG_Type;
+  tys[1] = AG_Type.{ kind = AG_KIND_STRING };
+  tys[2] = AG_Type.{ kind = AG_KIND_VOID };
+  tys[3] = AG_Type.{ kind = AG_KIND_ENUM, elem = 2 };
+  #assert CTP_slice_elem_ctir(tys[..], 1).ok && !CTP_slice_elem_ctir(tys[..], 2).ok;
+  #assert CTP_type_to_ctir(tys[..], 3) == CTIR_TypeTag.VOID;
+  tys2: [3] AG_Type;
+  tys2[1] = AG_Type.{ kind = AG_KIND_INTEGER, bits = 8 };
+  tys2[2] = AG_Type.{ kind = AG_KIND_ENUM, elem = 1 };
+  #assert CTP_type_to_ctir(tys2[..], 2) == CTIR_TypeTag.U8;
+  pns: [3] AG_Node;
+  pns[1] = AG_Node.{ kind = AG_TAG_PARAM, type = 1, next = 0 };
+  pns[2] = AG_Node.{ kind = AG_TAG_PROC, type = 1, head = 1 };
+  ps := CTP_proc_sig(pns[..], tys2[..], 2, 4);
+  #assert ps.ok && ps.param_count == 1 && ps.param_tags[0] == CTIR_TypeTag.U8;
+
+  rw: [64] u32;
+  ins: [64] CTP_Inst;
+  st: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = st[..] };
+
+  // mem_len zeroed when mem_elem_width == 0 vs kept when > 0
+  sig_nomem := CTP_ProcSig.{ ok = true, param_count = 4, ret_width = 32, mem_elem_width = 0, mem_len = 8 };
+  for i: 0..<4 { sig_nomem.param_widths[i] = 32; }
+  #assert CTP_init_sig(tb, CTP_TARGET_LLVM, sig_nomem) && tb.state[0].mem_len == 0 && tb.state[0].target == CTP_TARGET_LLVM;
+  sig_mem := CTP_ProcSig.{ ok = true, param_count = 1, ret_width = 32, mem_elem_width = 8, mem_len = 8 };
+  sig_mem.param_widths[0] = 64;
+  #assert CTP_init_sig(tb, CTP_TARGET_ARM64, sig_mem) && tb.state[0].mem_len == 8 && tb.state[0].target == CTP_TARGET_ARM64;
+
+  // CTP_emit_unary / bin / bin_fl / cmp / sel default unused fields to -1 / 0
+  #assert CTP_init_sig(tb, 0, sig_nomem);
+  ru := CTP_emit_unary(tb, CTP_TOP_NOT, 32, 0);
+  #assert tb.insts[0].a == 0 && tb.insts[0].b == -1 && tb.insts[0].c == -1 && tb.insts[0].flags == 0 && tb.insts[0].imm == 0;
+  rb := CTP_emit_bin(tb, CTP_TOP_SUB, 32, ru, 1);
+  #assert tb.insts[1].a == ru && tb.insts[1].b == 1 && tb.insts[1].c == -1 && tb.insts[1].flags == 0 && tb.insts[1].imm == 0;
+  rbf := CTP_emit_bin_fl(tb, CTP_TOP_ADD, 32, rb, 2, CTP_FLAG_NSW);
+  #assert tb.insts[2].flags == CTP_FLAG_NSW && tb.insts[2].c == -1 && tb.insts[2].imm == 0;
+  rc := CTP_emit_cmp(tb, CTP_TOP_ICMP, rbf, 3, 4);
+  #assert tb.insts[3].width == 1 && tb.insts[3].c == -1 && tb.insts[3].flags == 0 && tb.insts[3].imm == 4;
+  rs := CTP_emit_sel(tb, 32, rc, 0, 1);
+  #assert tb.insts[4].a == rc && tb.insts[4].b == 0 && tb.insts[4].c == 1 && tb.insts[4].flags == 0 && tb.insts[4].imm == 0;
+  rld := CTP_emit_load(tb, 32, 0);
+  #assert tb.insts[5].op == CTP_TOP_LOAD && tb.insts[5].width == 32 && tb.insts[5].a == 0 && tb.insts[5].b == 0 && tb.insts[5].c == -1 && tb.insts[5].flags == 0 && tb.insts[5].imm == 0;
+  rf1 := CTP_emit_fp1(tb, 32, rld, CTP_FLAG_FASTMATH, 4);
+  #assert tb.insts[6].op == CTP_TOP_FP_OP && tb.insts[6].width == 32 && tb.insts[6].a == rld && tb.insts[6].b == -1 && tb.insts[6].c == -1 && tb.insts[6].flags == CTP_FLAG_FASTMATH && tb.insts[6].imm == 4;
+  rf2 := CTP_emit_fp2(tb, 32, rf1, rs, CTP_FLAG_FASTMATH, 2);
+  #assert tb.insts[7].op == CTP_TOP_FP_OP && tb.insts[7].width == 32 && tb.insts[7].a == rf1 && tb.insts[7].b == rs && tb.insts[7].c == -1 && tb.insts[7].flags == CTP_FLAG_FASTMATH && tb.insts[7].imm == 2;
+  #assert CTP_emit_store(tb, 32, 1, rf2) == 8 && tb.insts[8].op == CTP_TOP_STORE && tb.insts[8].width == 32 && tb.insts[8].a == 0 && tb.insts[8].b == 1 && tb.insts[8].c == rf2 && tb.insts[8].imm == 0;
+  #assert CTP_emit_trap_if(tb, rc, 9) == 9 && tb.insts[9].op == CTP_TOP_TRAP_IF && tb.insts[9].width == 0 && tb.insts[9].a == rc && tb.insts[9].b == -1 && tb.insts[9].c == -1 && tb.insts[9].imm == 9;
+  #assert CTP_emit_br_cond(tb, rc, 11, 12) == 10 && tb.insts[10].op == CTP_TOP_BR_COND && tb.insts[10].width == 0 && tb.insts[10].a == rc && tb.insts[10].b == 11 && tb.insts[10].c == 12 && tb.insts[10].imm == 0;
+  #assert CTP_emit_br(tb, 12) == 11 && tb.insts[11].op == CTP_TOP_BR && tb.insts[11].width == 0 && tb.insts[11].a == -1 && tb.insts[11].b == 12 && tb.insts[11].c == -1 && tb.insts[11].imm == 0;
+  #assert CTP_emit_ret(tb, rf2) == 12 && tb.insts[12].op == CTP_TOP_RET && tb.insts[12].width == 0 && tb.insts[12].a == rf2 && tb.insts[12].b == -1 && tb.insts[12].c == -1 && tb.insts[12].imm == 0;
+
+  // Associative 4-leaf ADD tree flatten + MOV unwrap + 2-leaf non-flatten + overwrite abort + flagged non-flatten
+  #assert CTP_init_sig(tb, 0, sig_nomem);
+  a2 := CTP_emit_bin(tb, CTP_TOP_ADD, 32, 3, 2); // 2 leaves -> single inst at pc 0
+  #assert tb.state[0].inst_count == 1 && tb.insts[0].a == 3 && tb.insts[0].b == 2;
+  mv_a2 := CTP_emit_unary(tb, CTP_TOP_MOV, 32, a2);
+  a10 := CTP_emit_bin(tb, CTP_TOP_ADD, 32, 1, 0);
+  top4 := CTP_emit_bin(tb, CTP_TOP_ADD, 32, mv_a2, a10);
+  _ = CTP_emit_void(tb, CTP_TOP_RET, top4, -1, -1, 0, 0);
+  #assert CTP_compact(tb) && tb.state[0].inst_count == 4;
+  #assert tb.insts[0].a == 0 && tb.insts[0].b == 1 && tb.insts[1].b == 2 && tb.insts[2].b == 3;
+
+  // Overwritten leaf aborts flatten; BR stops find_last_def and unwrap_narrow_src
+  #assert CTP_init_sig(tb, 0, sig_nomem);
+  t_init := CTP_emit_const(tb, 32, 10);
+  t_sum := CTP_emit_bin(tb, CTP_TOP_ADD, 32, t_init, 1);
+  CTP_emit_mov_to(tb, 32, t_init, 2);
+  t_noflat := CTP_emit_bin(tb, CTP_TOP_ADD, 32, t_sum, 0);
+  #assert tb.insts[tb.state[0].inst_count - 1].a == t_sum && tb.insts[tb.state[0].inst_count - 1].b == 0;
+  _ = t_noflat;
+  leaves_small: [2] int;
+  #assert CTP_init_sig(tb, 0, sig_nomem);
+  q1 := CTP_emit_bin(tb, CTP_TOP_ADD, 32, 0, 1);
+  #assert CTP_collect_add_leaves(tb, 32, q1, 2, leaves_small[..]) == -1;
+
+  // BR stops find_last_def and unwrap_narrow_src; 0-param compact exercises r == 0 remapping & overwrite DCE
+  z_sig := CTP_ProcSig.{ ok = true, param_count = 0, ret_width = 8 };
+  #assert CTP_init_sig(tb, 0, z_sig);
+  r0 := CTP_emit_const(tb, 8, 1);
+  CTP_emit_mov_to(tb, 8, r0, r0); // overwritten next!
+  CTP_emit_mov_to(tb, 8, r0, r0); // wait: r0 read on RHS! Test pure overwrite:
+  r_ov := CTP_emit_const(tb, 8, 2);
+  r_src := CTP_emit_const(tb, 8, 3);
+  CTP_emit_mov_to(tb, 8, r_ov, r_src); // overwrites r_ov without reading r_ov!
+  _ = CTP_emit_void(tb, CTP_TOP_RET, r_ov, -1, -1, 0, 0);
+  #assert CTP_compact(tb) && tb.state[0].inst_count == 3 && tb.state[0].reg_count == 2;
+  #assert tb.insts[0].dst == 0 && tb.insts[0].imm == 3 && tb.insts[1].dst == 1 && tb.insts[1].a == 0 && tb.insts[2].a == 1;
+}
+
+#test "Zero-mutant boundary pin-down for trap labels, narrow unwrap, shift const fold, add tree stack, and jump compaction" {
+  // Trap string edge cases: = at index 1 (@=a=...), 1-char @a=, c" right after =, colon at 6, quote at 6, unclosed quote
+  traps: [6] CTP_TrapEntry;
+  tsrc := ".asciz \"shift\"\n@=a=c\"shift\"\n@a=c\"cast\"\n@ac\"=c\"shift\"\nl_.str:\n.asciz\"cast\"\nl_.str.u:\n.asciz \"x\n.L.str:\n.string \"slice\"\n";
+  tn := CTP_collect_trap_strings(tsrc, traps[..]);
+  #assert tn == 4 && traps[0].sym == "@a" && traps[0].kind == 12 && traps[1].sym == "@ac\"" && traps[1].kind == 9;
+  #assert traps[2].sym == "l_.str" && traps[2].kind == 12 && traps[3].sym == ".L.str" && traps[3].kind == 11;
+
+  rw: [64] u32;
+  ins: [64] CTP_Inst;
+  st: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = st[..] };
+
+  // mem_elem_width == 1 preserves mem_len; alloc_reg sequential IDs
+  sig_b := CTP_ProcSig.{ ok = true, param_count = 0, ret_width = 32, mem_elem_width = 1, mem_len = 8 };
+  #assert CTP_init_sig(tb, 0, sig_b) && tb.state[0].mem_len == 8;
+  #assert CTP_alloc_reg(tb, 8) == 0 && CTP_alloc_reg(tb, 32) == 1;
+
+  // Narrow unwrap: r == 0, ins.a == 0, self-MOV, self-ZEXT, a == -1, BR at pc=0, BR_COND at pc=0
+  sig_p := CTP_ProcSig.{ ok = true, param_count = 2, ret_width = 32 };
+  sig_p.param_widths[0] = 32;
+  sig_p.param_widths[1] = 32;
+  #assert CTP_init_sig(tb, 0, sig_p) && CTP_ensure_width(tb, 0, 32, false) == 0;
+  z0 := CTP_ensure_width(tb, 0, 64, false);
+  _ = CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_ZEXT, width = 64, dst = z0, a = z0 });
+  CTP_emit_mov_to(tb, 64, z0, z0);
+  #assert CTP_ensure_width(tb, z0, 32, false) == 0;
+  mv0 := CTP_emit_unary(tb, CTP_TOP_MOV, 64, 0);
+  #assert CTP_ensure_width(tb, mv0, 32, false) == 0;
+  bad_m := CTP_alloc_reg(tb, 64);
+  _ = CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_MOV, width = 64, dst = bad_m, a = -1 });
+  #assert CTP_ensure_width(tb, bad_m, 32, false) != 0;
+  bad_z := CTP_alloc_reg(tb, 64);
+  _ = CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_ZEXT, width = 64, dst = bad_z, a = -1 });
+  #assert CTP_ensure_width(tb, bad_z, 32, false) != 0;
+
+  #assert CTP_init_sig(tb, 0, sig_p);
+  _ = CTP_emit_void(tb, CTP_TOP_BR, -1, 1, -1, 0, 0);
+  z_br := CTP_ensure_width(tb, 0, 64, false);
+  #assert CTP_ensure_width(tb, z_br, 32, false) != 0;
+  #assert CTP_init_sig(tb, 0, sig_p);
+  _ = CTP_emit_void(tb, CTP_TOP_BR_COND, 0, 1, 1, 0, 0);
+  z_brc := CTP_ensure_width(tb, 0, 64, false);
+  #assert CTP_ensure_width(tb, z_brc, 32, false) != 0;
+
+  // Shift const fold boundaries: ub == 0 at pc=0, ub == -1, w == 64 (mask 63), w == 8 (MASK_W mask 7 vs MASK_X86 sh==8), non-shift ops, NSW flag, BR/BR_COND barriers
+  z_sig := CTP_ProcSig.{ ok = true, param_count = 0, ret_width = 64 };
+  #assert CTP_init_sig(tb, 0, z_sig);
+  c0 := CTP_emit_const(tb, 64, 63);
+  x64 := CTP_emit_const(tb, 64, 1);
+  _ = CTP_emit_bin_fl(tb, CTP_TOP_SHL, 64, x64, c0, CTP_FLAG_MASK_X86);
+  #assert tb.insts[2].imm == 63 && tb.insts[3].flags == CTP_FLAG_CLAMP_PTX;
+  _ = CTP_emit_op(tb, CTP_TOP_SHL, 64, x64, -1, -1, CTP_FLAG_MASK_X86, 0);
+  #assert tb.insts[4].flags == CTP_FLAG_MASK_X86;
+  _ = CTP_emit_bin_fl(tb, CTP_TOP_SHL, 64, x64, c0, CTP_FLAG_NSW);
+  #assert tb.insts[5].flags == CTP_FLAG_NSW;
+  _ = CTP_emit_bin_fl(tb, CTP_TOP_SREM, 64, x64, c0, CTP_FLAG_MASK_W);
+  #assert tb.insts[6].flags == CTP_FLAG_MASK_W;
+  _ = CTP_emit_bin_fl(tb, CTP_TOP_AND, 64, x64, c0, CTP_FLAG_MASK_W);
+  #assert tb.insts[7].flags == CTP_FLAG_MASK_W;
+  c15 := CTP_emit_const(tb, 8, 15);
+  x8 := CTP_emit_const(tb, 8, 1);
+  _ = CTP_emit_bin_fl(tb, CTP_TOP_SHL, 8, x8, c15, CTP_FLAG_MASK_W);
+  #assert tb.insts[10].imm == 7 && tb.insts[11].flags == CTP_FLAG_CLAMP_PTX;
+  c8 := CTP_emit_const(tb, 8, 8);
+  _ = CTP_emit_bin_fl(tb, CTP_TOP_SHL, 8, x8, c8, CTP_FLAG_MASK_X86);
+  #assert tb.insts[13].flags == CTP_FLAG_MASK_X86;
+
+  #assert CTP_init_sig(tb, 0, z_sig);
+  cb0 := CTP_emit_const(tb, 64, 3);
+  _ = CTP_emit_void(tb, CTP_TOP_BR, -1, 2, -1, 0, 0);
+  _ = CTP_emit_bin_fl(tb, CTP_TOP_SHL, 64, cb0, cb0, CTP_FLAG_MASK_W);
+  #assert tb.insts[2].flags == CTP_FLAG_MASK_W;
+  #assert CTP_init_sig(tb, 0, z_sig);
+  cbc0 := CTP_emit_const(tb, 64, 3);
+  _ = CTP_emit_void(tb, CTP_TOP_BR_COND, cbc0, 2, 2, 0, 0);
+  _ = CTP_emit_bin_fl(tb, CTP_TOP_SHL, 64, cbc0, cbc0, CTP_FLAG_MASK_W);
+  #assert tb.insts[2].flags == CTP_FLAG_MASK_W;
+
+  // ADD tree flatten: di==0 MOV from reg 0, self-MOV, in-place dst reuse on both .a and .b, 16-leaf stack boundary, negative operands, NSW flag
+  #assert CTP_init_sig(tb, 0, sig_p);
+  m_at0 := CTP_emit_unary(tb, CTP_TOP_MOV, 32, 0);
+  CTP_emit_mov_to(tb, 32, m_at0, m_at0);
+  acc_ip := CTP_emit_bin(tb, CTP_TOP_ADD, 32, 1, m_at0);
+  _ = CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_ADD, width = 32, dst = acc_ip, a = acc_ip, b = 0 });
+  _ = CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_ADD, width = 32, dst = acc_ip, a = 1, b = acc_ip });
+  _ = CTP_emit_bin(tb, CTP_TOP_ADD, 32, acc_ip, 0);
+  #assert tb.insts[tb.state[0].inst_count - 1].b == 1;
+  _ = CTP_emit_op(tb, CTP_TOP_ADD, 32, -1, 0, -1, 0, 0);
+  _ = CTP_emit_op(tb, CTP_TOP_ADD, 32, 0, -1, -1, 0, 0);
+  _ = CTP_emit_bin_fl(tb, CTP_TOP_ADD, 32, acc_ip, 0, CTP_FLAG_NSW);
+  #assert tb.insts[tb.state[0].inst_count - 1].flags == CTP_FLAG_NSW;
+
+  // Left-leaning raw 16-leaf chain hits sp + 2 == 16; 17-leaf chain hits sp + 2 > 16 and aborts flatten
+  #assert CTP_init_sig(tb, 0, sig_p);
+  ch := 0;
+  for _: 0..<14 {
+    nr := CTP_alloc_reg(tb, 32);
+    _ = CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_ADD, width = 32, dst = nr, a = ch, b = 1 });
+    ch = nr;
+  }
+  leaves16: [16] int;
+  #assert CTP_collect_add_leaves(tb, 32, ch, 1, leaves16[..]) == 16;
+  nr17 := CTP_alloc_reg(tb, 32);
+  _ = CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_ADD, width = 32, dst = nr17, a = ch, b = 1 });
+  leaves17: [20] int;
+  #assert CTP_collect_add_leaves(tb, 32, nr17, 1, leaves17[..]) == 16;
+
+  // 3-leaf ADD flatten with a == 0 on outer ADD (kills a >= 0 and lc > 2)
+  #assert CTP_init_sig(tb, 0, sig_p);
+  sub2 := CTP_emit_bin(tb, CTP_TOP_ADD, 32, 1, 1);
+  top3 := CTP_emit_bin(tb, CTP_TOP_ADD, 32, 0, sub2);
+  #assert tb.insts[tb.state[0].inst_count - 2].a == 0 && tb.insts[tb.state[0].inst_count - 1].b == 1;
+  _ = top3;
+
+  // Jump compaction: pc=0 read, pc=0 BR remapped, new_pc[n] end target, undef reg touch on BR_COND/SELECT, rmap[0]==1!=0, 1024 capacity
+  #assert CTP_init_sig(tb, 0, z_sig);
+  u0 := CTP_alloc_reg(tb, 1);
+  u1 := CTP_alloc_reg(tb, 32);
+  u2 := CTP_alloc_reg(tb, 32);
+  u3 := CTP_alloc_reg(tb, 1);
+  _ = CTP_alloc_reg(tb, 16);
+  _ = CTP_alloc_reg(tb, 16);
+  _ = CTP_emit_void(tb, CTP_TOP_BR, -1, 2, -1, 0, 0);
+  _ = CTP_emit_const(tb, 8, 99);
+  _ = CTP_emit_void(tb, CTP_TOP_BR_COND, u0, 3, 5, 0, 0);
+  s_u := CTP_emit_sel(tb, 32, u3, u1, u2);
+  _ = CTP_emit_void(tb, CTP_TOP_RET, s_u, -1, -1, 0, 0);
+  #assert CTP_compact(tb) && tb.state[0].inst_count == 4 && tb.state[0].reg_count == 5;
+  #assert tb.insts[0].b == 1 && tb.insts[1].b == 2 && tb.insts[1].c == 4;
+  #assert tb.insts[2].a == 2 && tb.insts[2].b == 3 && tb.insts[2].c == 4;
+
+  // rmap[0] == 1 != 0 (undef r0 read after Live flag-bearing r1 defined) + pc == 0 only reader in jump mode + 1024 capacity
+  #assert CTP_init_sig(tb, 0, z_sig);
+  r_u0 := CTP_alloc_reg(tb, 64);
+  _ = CTP_emit_op(tb, CTP_TOP_CONST, 64, -1, -1, -1, CTP_FLAG_NSW, 123);
+  _ = CTP_emit_void(tb, CTP_TOP_RET, r_u0, -1, -1, 0, 0);
+  #assert CTP_compact(tb) && tb.insts[1].a == 1;
+
+  #assert CTP_init_sig(tb, 0, z_sig);
+  r_def_later := CTP_alloc_reg(tb, 64);
+  _ = CTP_emit_void(tb, CTP_TOP_TRAP_IF, r_def_later, -1, -1, 1, 0);
+  _ = CTP_emit_raw(tb, CTP_Inst.{ op = CTP_TOP_CONST, width = 64, dst = r_def_later, imm = 7 });
+  _ = CTP_emit_void(tb, CTP_TOP_BR, -1, 0, -1, 0, 0);
+  #assert CTP_compact(tb) && tb.state[0].inst_count == 3;
+
+  rw1024: [1024] u32;
+  ins1024: [1024] CTP_Inst;
+  tb1024 := CTP_Build.{ reg_widths = rw1024[..], insts = ins1024[..], state = st[..] };
+  #assert CTP_init_sig(tb1024, 0, z_sig);
+  for i: 0..<1024 { _ = CTP_emit_const(tb1024, 32, cast(u64) i); }
+  #assert CTP_compact(tb1024) && st[0].inst_count == 0 && st[0].reg_count == 0;
+
+  #assert CTP_init_sig(tb, 0, z_sig);
+  r_first := CTP_alloc_reg(tb, 32);
+  _ = CTP_emit_void(tb, CTP_TOP_RET, r_first, -1, -1, 0, 0);
+  _ = CTP_emit_const(tb, 8, 55); // dead at pc=1
+  _ = CTP_emit_void(tb, CTP_TOP_BR, -1, 0, -1, 0, 0);
+  #assert CTP_compact(tb) && tb.state[0].inst_count == 2 && tb.reg_widths[0] == 32;
+
+  #assert CTP_init_sig(tb, 0, z_sig);
+  _ = CTP_emit_const(tb, 8, 77); // dead width-8 at r=0
+  r_w32 := CTP_emit_const(tb, 32, 88); // live width-32 at r=1 -> compacts to r=0!
+  _ = CTP_emit_void(tb, CTP_TOP_RET, r_w32, -1, -1, 0, 0);
+  #assert CTP_compact(tb) && tb.state[0].reg_count == 1 && tb.reg_widths[0] == 32;
+}

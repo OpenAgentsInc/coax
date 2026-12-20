@@ -1,0 +1,473 @@
+// CTIR target/clang configuration, procedure eligibility filters, 3-way operational
+// lockstep (E0720), and coax.tv.v1 top-level receipt assembly (#34, R25).
+// Every top-level declaration carries the CTVD_ prefix.
+#load "ast_lower.coax";
+#load "emit_c_harness.coax";
+#authority;
+
+CTVD_ProbeStore :: struct {
+  rtags: [] CTIR_TypeTag;
+  traps: [] bool;
+  bits: [] u64;
+  proc_nids: [] int;
+  count: [] int;
+}
+
+CTVD_clamp_opt :: (opt_level: int) -> int #export_c #pure {
+  return ifx opt_level >= 1 then opt_level else 0; // mutant: equivalent (1->0 yields 0 at opt_level==0)
+}
+
+CTVD_target_id :: (name: string) -> int #export_c #effects(reads, traps) {
+  if name == "llvm"   { return 0; }
+  if name == "arm64"  { return 1; }
+  if name == "x86_64" { return 2; }
+  if name == "ptx"    { return 3; }
+  if name == "spirv"  { return 4; }
+  return -1;
+}
+
+CTVD_target_name :: (t: u32) -> string #export_c #pure {
+  if t == 0 { return "llvm"; }
+  if t == 1 { return "arm64"; }
+  if t == 2 { return "x86_64"; }
+  if t == 3 { return "ptx"; }
+  if t == 4 { return "spirv"; }
+  return "unknown";
+}
+
+CTVD_engine_name :: (eng: u32) -> string #export_c #pure {
+  if eng == 1 { return "egraph"; }
+  if eng == 2 { return "omega"; }
+  if eng == 3 { return "bitblast"; }
+  return "none";
+}
+
+CTVD_clang_flag :: (t: u32, is_apple: bool) -> string #export_c #pure {
+  if t == 0 { return "-emit-llvm"; }
+  if t == 1 {
+    return ifx is_apple then "--target=arm64-apple-macosx14.0" else "--target=aarch64-unknown-linux-gnu";
+  }
+  if t == 2 {
+    return ifx is_apple then "--target=x86_64-apple-macosx14.0" else "--target=x86_64-unknown-linux-gnu";
+  }
+  return "";
+}
+
+CTVD_pick_clang :: (tv_clang: string, cc_env: string, has_usr: bool, has_brew: bool) -> string #export_c #effects(reads, traps) {
+  if tv_clang != "" { return tv_clang; }
+  if CTP_contains(cc_env, "clang") { return cc_env; }
+  if has_usr { return "/usr/bin/clang"; }
+  if has_brew { return "/opt/homebrew/opt/llvm/bin/clang"; }
+  return "clang";
+}
+
+CTVD_parse_targets :: (spec: string, out_targets: [] u32, bad_sb: CTET_StrBuf) -> int #export_c #effects(reads, writes, traps) {
+  CTET_sb_init(bad_sb);
+  if out_targets.count < 5 { return -1; }
+  if spec == "all" {
+    for i: 0..<5 { out_targets[i] = cast(u32) i; }
+    return 5;
+  }
+  if spec == "" { return 0; }
+  cnt := 0;
+  pos := 0;
+  while pos <= spec.count {
+    cm := CTP_find_byte(spec, ',', pos);
+    end := ifx cm == -1 then spec.count else cm;
+    item := CTP_trim_ws(spec[pos..<end]);
+    tid := CTVD_target_id(item);
+    if tid < 0 || cnt >= out_targets.count {
+      CTET_sb_str(bad_sb, item);
+      return -1;
+    }
+    out_targets[cnt] = cast(u32) tid;
+    cnt += 1;
+    if cm == -1 { break; }
+    pos = cm + 1;
+  }
+  return cnt;
+}
+
+CTVD_proc_eligible :: (pn: AG_Node, proc_filter: string) -> bool #export_c #effects(reads, traps) {
+  if pn.kind != AG_TAG_PROC || pn.b == 0 || pn.name == "main" { return false; }
+  if !AG_has_flag(pn.flags, AG_F_ROOT_SOURCE) || AG_has_flag(pn.flags, AG_F_CHECK_UNIT) ||
+     AG_has_flag(pn.flags, AG_F_FLAG2) || AG_has_flag(pn.flags, AG_F_GENERIC) {
+    return false;
+  }
+  return proc_filter == "" || pn.name == proc_filter;
+}
+
+CTVD_scalar_probe_eligible :: (pn: AG_Node, sig: CTP_ProcSig) -> bool #export_c #effects(reads, traps) {
+  if !CTVD_proc_eligible(pn, "") || !sig.ok || sig.param_count > 4 || sig.ret_tag == CTIR_TypeTag.SLICE {
+    return false;
+  }
+  for i: 0..<sig.param_count {
+    if !CTIR_type_is_scalar(sig.param_tags[i]) { return false; }
+  }
+  return true;
+}
+
+CTVD_probe_arg_bits :: (pt: CTIR_TypeTag, pi: int, ai: int) -> u64 #export_c #effects(all) {
+  if pt == CTIR_TypeTag.BOOL { return cast(u64) ((pi ^ ai) & 1); }
+  if pt == CTIR_TypeTag.F32  { return 0x3fc00000; }
+  if pt == CTIR_TypeTag.F64  { return 0x3ff8000000000000; }
+  seeds := [4] u64.[0, 1, 0xffffffffffffffff, 7];
+  return seeds[(pi + ai) & 3] & CTIR_width_mask(CTIR_type_bits(pt));
+}
+
+CTVD_probe_sbits :: (pt: CTIR_TypeTag, raw: u64) -> u64 #export_c #effects(all) {
+  wb := CTIR_type_bits(pt);
+  if CTIR_type_is_signed(pt) && wb < 64 && (raw & (cast(u64) 1 << (wb - 1))) != 0 {
+    return raw | (0xffffffffffffffff << wb);
+  }
+  return raw;
+}
+
+CTVD_ok_label :: (ok: bool) -> string #pure {
+  return ifx ok then "ok" else "trapped";
+}
+
+CTVD_check_test_lockstep :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  proc_nid: int,
+  check_name: string,
+  sab: string,
+  ev_pass: bool,
+  has_c11: bool,
+  c11_state_pass: bool,
+  step_budget: u64,
+  msg_sb: CTET_StrBuf
+) -> bool #export_c #effects(all) {
+  if !CTAL_lower_proc_closure(b, nodes, types, proc_nid, false, false) { return true; }
+  CTAL_sabotage_ctir(b, 0, sab);
+  ev_args: [1] CTIR_Val;
+  ev_ms: [1] CTIR_MemSlot;
+  ev_w: [1] u64;
+  co := CTIR_eval_proc(CTIR_built_module(b), 0, ev_args[0..<0], ev_ms[0..<0], ev_w[0..<0], step_budget);
+  if co.status == CTIR_Status.STEP_BUDGET { return true; }
+  ctir_pass := co.status == CTIR_Status.OK;
+  c11_pass := ifx has_c11 then c11_state_pass else ev_pass;
+  if ev_pass == ctir_pass && ctir_pass == c11_pass { return true; }
+  CTET_sb_init(msg_sb);
+  CTET_sb_str(msg_sb, "CTIR operational semantics diverged in #test '");
+  CTET_sb_str(msg_sb, check_name);
+  CTET_sb_str(msg_sb, "': evaluator=");
+  CTET_sb_str(msg_sb, CTVD_ok_label(ev_pass));
+  CTET_sb_str(msg_sb, ", ctir=");
+  CTET_sb_str(msg_sb, CTVD_ok_label(ctir_pass));
+  CTET_sb_str(msg_sb, ", c11=");
+  CTET_sb_str(msg_sb, CTVD_ok_label(c11_pass));
+  return false;
+}
+
+CTVD_prep_probe_proc :: (
+  b: CTIR_Builder,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  proc_nid: int,
+  sab: string,
+  out_sig: [] CTP_ProcSig
+) -> int #export_c #effects(all) {
+  if !CTAL_node_ok(nodes, proc_nid) || out_sig.count < 1 { return 0; }
+  pn := nodes[proc_nid];
+  sig := CTP_proc_sig(nodes, types, proc_nid, 0); // mutant: equivalent (scalar_probe_eligible rejects SLICE params so slice_len is unused)
+  if !CTVD_scalar_probe_eligible(pn, sig) { return 0; }
+  if !CTAL_lower_proc_closure(b, nodes, types, proc_nid, false, false) { return 0; }
+  CTAL_sabotage_ctir(b, 0, sab);
+  out_sig[0] = sig;
+  return ifx sig.param_count == 0 then 1 else 4;
+}
+
+CTVD_eval_and_record_probe :: (
+  m: CTIR_Module,
+  pn: AG_Node,
+  proc_nid: int,
+  sig: CTP_ProcSig,
+  pi: int,
+  ev_trap: bool,
+  ev_bits: u64,
+  step_budget: u64,
+  ls_c_sb: CTET_StrBuf,
+  store: CTVD_ProbeStore,
+  msg_sb: CTET_StrBuf
+) -> int #export_c #effects(all) {
+  raw_args: [4] u64;
+  cargs: [4] CTIR_Val;
+  for ai: 0..<sig.param_count {
+    pt := sig.param_tags[ai];
+    raw := CTVD_probe_arg_bits(pt, pi, ai);
+    raw_args[ai] = raw;
+    cargs[ai] = CTIR_Val.{ tag = pt, bits = raw };
+  }
+  ev_ms: [1] CTIR_MemSlot;
+  ev_w: [1] u64;
+  co := CTIR_eval_proc(m, 0, cargs[0..<sig.param_count], ev_ms[0..<0], ev_w[0..<0], step_budget);
+  if co.status == CTIR_Status.STEP_BUDGET { return 0; }
+  ctir_trap := co.status != CTIR_Status.OK;
+  ctir_bits := ifx ctir_trap then cast(u64) 0 else (co.ret_val.bits & CTIR_width_mask(CTIR_type_bits(sig.ret_tag)));
+  if ev_trap != ctir_trap || (!ev_trap && !CTET_bits_equiv(sig.ret_tag, ev_bits, ctir_bits)) {
+    CTET_sb_init(msg_sb);
+    CTET_sb_str(msg_sb, "CTIR operational semantics diverged from evaluator on '");
+    CTET_sb_str(msg_sb, pn.name);
+    CTET_sb_byte(msg_sb, '\'');
+    return -1;
+  }
+  idx := store.count[0];
+  if idx < 0 || idx >= store.rtags.count { return 0; }
+  sym_buf: [256] u8;
+  sym_pos: [1] int;
+  sym_sb := CTET_StrBuf.{ buf = sym_buf[..], pos = sym_pos[..] };
+  if !CTET_proc_c_symbol(pn, sym_sb) { return 0; }
+  if !CTET_append_lockstep_probe(ls_c_sb, CTET_sb_view(sym_sb), sig.ret_tag, sig.param_tags[0..<sig.param_count], raw_args[0..<sig.param_count]) {
+    return 0;
+  }
+  store.rtags[idx] = sig.ret_tag;
+  store.traps[idx] = ctir_trap;
+  store.bits[idx] = ctir_bits;
+  store.proc_nids[idx] = proc_nid;
+  store.count[0] = idx + 1;
+  return 1;
+}
+
+CTVD_next_ws_tok :: (s: string, pos: [] int) -> string #effects(reads, writes, traps) {
+  p := pos[0];
+  while p < s.count && CTP_is_ws(s[p]) { p += 1; }
+  start := p;
+  while p < s.count && !CTP_is_ws(s[p]) { p += 1; }
+  pos[0] = p;
+  return s[start..<p];
+}
+
+CTVD_verify_c11_stdout :: (
+  nodes: [] const AG_Node,
+  out_txt: string,
+  store: CTVD_ProbeStore,
+  msg_sb: CTET_StrBuf
+) -> int #export_c #effects(all) {
+  pos := [1] int.[0];
+  n := store.count[0];
+  for idx: 0..<n {
+    t_tok := CTVD_next_ws_tok(out_txt, pos[..]);
+    b_tok := CTVD_next_ws_tok(out_txt, pos[..]);
+    if b_tok == "" { break; }
+    tv: [1] u64;
+    bv: [1] u64;
+    if !CTP_parse_dec_u64(t_tok, tv[..]) || !CTP_parse_dec_u64(b_tok, bv[..]) { break; }
+    c11_tr := tv[0] != 0;
+    if c11_tr != store.traps[idx] || (!c11_tr && !CTET_bits_equiv(store.rtags[idx], bv[0], store.bits[idx])) {
+      nid := store.proc_nids[idx];
+      CTET_sb_init(msg_sb);
+      CTET_sb_str(msg_sb, "CTIR operational semantics diverged from lowered C11 on '");
+      if CTAL_node_ok(nodes, nid) { CTET_sb_str(msg_sb, nodes[nid].name); }
+      CTET_sb_byte(msg_sb, '\'');
+      return idx;
+    }
+  }
+  return -1;
+}
+
+CTVD_finish_receipt :: (
+  source_path: string,
+  overall_ok: bool,
+  lockstep_ok: bool,
+  opt_level: int,
+  rows_json: string,
+  out_sb: CTET_StrBuf
+) -> bool #export_c #effects(reads, writes, traps) {
+  CTET_sb_init(out_sb);
+  CTET_sb_str(out_sb, "{\n  \"schema\": \"coax.tv.v1\",\n  \"source\": ");
+  CTET_sb_json_str(out_sb, source_path);
+  CTET_sb_str(out_sb, ",\n  \"ok\": ");
+  CTET_sb_str(out_sb, ifx overall_ok then "true" else "false");
+  CTET_sb_str(out_sb, ",\n  \"lockstep_ok\": ");
+  CTET_sb_str(out_sb, ifx lockstep_ok then "true" else "false");
+  CTET_sb_str(out_sb, ",\n  \"opt_level\": ");
+  CTET_sb_s64(out_sb, cast(s64) CTVD_clamp_opt(opt_level));
+  CTET_sb_str(out_sb, ",\n  \"results\": [");
+  CTET_sb_str(out_sb, rows_json);
+  CTET_sb_str(out_sb, "\n  ]\n}\n");
+  return CTET_sb_ok(out_sb);
+}
+
+#test "CTVD target parsing, clang/engine flags, opt clamping, eligibility filters, and probe seed/sign-extension boundaries" {
+  buf: [512] u8;
+  pos: [1] int;
+  bad_sb := CTET_StrBuf.{ buf = buf[..], pos = pos[..] };
+  tgts: [5] u32;
+
+  #assert CTVD_clamp_opt(-2) == 0 && CTVD_clamp_opt(-1) == 0 && CTVD_clamp_opt(0) == 0 && CTVD_clamp_opt(1) == 1 && CTVD_clamp_opt(3) == 3;
+  #assert CTVD_target_id("llvm") == 0 && CTVD_target_id("arm64") == 1 && CTVD_target_id("x86_64") == 2 && CTVD_target_id("ptx") == 3 && CTVD_target_id("spirv") == 4 && CTVD_target_id("wasm") == -1;
+  #assert CTVD_target_name(0) == "llvm" && CTVD_target_name(1) == "arm64" && CTVD_target_name(2) == "x86_64" && CTVD_target_name(3) == "ptx" && CTVD_target_name(4) == "spirv" && CTVD_target_name(5) == "unknown";
+  #assert CTVD_engine_name(0) == "none" && CTVD_engine_name(1) == "egraph" && CTVD_engine_name(2) == "omega" && CTVD_engine_name(3) == "bitblast" && CTVD_engine_name(4) == "none";
+  #assert CTVD_clang_flag(0, true) == "-emit-llvm" && CTVD_clang_flag(0, false) == "-emit-llvm";
+  #assert CTVD_clang_flag(1, true) == "--target=arm64-apple-macosx14.0" && CTVD_clang_flag(1, false) == "--target=aarch64-unknown-linux-gnu";
+  #assert CTVD_clang_flag(2, true) == "--target=x86_64-apple-macosx14.0" && CTVD_clang_flag(2, false) == "--target=x86_64-unknown-linux-gnu" && CTVD_clang_flag(3, true) == "";
+  #assert CTVD_pick_clang("/my/clang", "gcc", true, true) == "/my/clang";
+  #assert CTVD_pick_clang("", "clang-18", true, true) == "clang-18";
+  #assert CTVD_pick_clang("", "gcc", true, true) == "/usr/bin/clang";
+  #assert CTVD_pick_clang("", "gcc", false, true) == "/opt/homebrew/opt/llvm/bin/clang";
+  #assert CTVD_pick_clang("", "gcc", false, false) == "clang";
+
+  #assert CTVD_parse_targets("all", tgts[0..<4], bad_sb) == -1;
+  #assert CTVD_parse_targets("", tgts[..], bad_sb) == 0;
+  tgts[0] = 99;
+  #assert CTVD_parse_targets("all", tgts[..], bad_sb) == 5 && tgts[0] == 0 && tgts[1] == 1 && tgts[2] == 2 && tgts[3] == 3 && tgts[4] == 4;
+  #assert CTVD_parse_targets(" ptx , spirv , llvm ", tgts[..], bad_sb) == 3 && tgts[0] == 3 && tgts[1] == 4 && tgts[2] == 0 && CTET_sb_view(bad_sb) == "";
+  #assert CTVD_parse_targets("llvm,bogus", tgts[..], bad_sb) == -1 && CTET_sb_view(bad_sb) == "bogus";
+  #assert CTVD_parse_targets(",llvm", tgts[..], bad_sb) == -1 && CTET_sb_view(bad_sb) == "";
+  #assert CTVD_parse_targets("llvm,", tgts[..], bad_sb) == -1 && CTET_sb_view(bad_sb) == "";
+  #assert CTVD_parse_targets("llvm,arm64,x86_64,ptx,spirv,llvm", tgts[..], bad_sb) == -1 && CTET_sb_view(bad_sb) == "llvm";
+
+  pn_ok := AG_Node.{ kind = AG_TAG_PROC, name = "f", b = 1, flags = AG_F_ROOT_SOURCE };
+  #assert CTVD_proc_eligible(pn_ok, "") && CTVD_proc_eligible(pn_ok, "f") && !CTVD_proc_eligible(pn_ok, "g");
+  #assert !CTVD_proc_eligible(AG_Node.{ kind = AG_TAG_PARAM, name = "f", b = 1, flags = AG_F_ROOT_SOURCE }, "");
+  #assert !CTVD_proc_eligible(AG_Node.{ kind = AG_TAG_PROC, name = "f", b = 0, flags = AG_F_ROOT_SOURCE }, "");
+  #assert !CTVD_proc_eligible(AG_Node.{ kind = AG_TAG_PROC, name = "main", b = 1, flags = AG_F_ROOT_SOURCE }, "");
+  #assert !CTVD_proc_eligible(AG_Node.{ kind = AG_TAG_PROC, name = "f", b = 1, flags = 0 }, "");
+  #assert !CTVD_proc_eligible(AG_Node.{ kind = AG_TAG_PROC, name = "f", b = 1, flags = AG_F_ROOT_SOURCE | AG_F_CHECK_UNIT }, "");
+  #assert !CTVD_proc_eligible(AG_Node.{ kind = AG_TAG_PROC, name = "f", b = 1, flags = AG_F_ROOT_SOURCE | AG_F_FLAG2 }, "");
+  #assert !CTVD_proc_eligible(AG_Node.{ kind = AG_TAG_PROC, name = "f", b = 1, flags = AG_F_ROOT_SOURCE | AG_F_GENERIC }, "");
+
+  sig4 := CTP_ProcSig.{ ok = true, param_count = 4, ret_tag = CTIR_TypeTag.S32 };
+  for k: 0..<4 { sig4.param_tags[k] = CTIR_TypeTag.S32; }
+  #assert CTVD_scalar_probe_eligible(pn_ok, sig4);
+  #assert !CTVD_scalar_probe_eligible(AG_Node.{ kind = AG_TAG_PROC, name = "main", b = 1, flags = AG_F_ROOT_SOURCE }, sig4);
+  #assert !CTVD_scalar_probe_eligible(pn_ok, CTP_ProcSig.{ ok = false });
+  sig5 := sig4; sig5.param_count = 5; sig5.param_tags[4] = CTIR_TypeTag.S32;
+  #assert !CTVD_scalar_probe_eligible(pn_ok, sig5);
+  sig_sl_ret := sig4; sig_sl_ret.ret_tag = CTIR_TypeTag.SLICE;
+  #assert !CTVD_scalar_probe_eligible(pn_ok, sig_sl_ret);
+  sig_sl_prm := sig4; sig_sl_prm.param_tags[0] = CTIR_TypeTag.SLICE;
+  #assert !CTVD_scalar_probe_eligible(pn_ok, sig_sl_prm);
+  sig_sl_prm3 := sig4; sig_sl_prm3.param_tags[3] = CTIR_TypeTag.SLICE;
+  #assert !CTVD_scalar_probe_eligible(pn_ok, sig_sl_prm3);
+
+  #assert CTVD_probe_arg_bits(CTIR_TypeTag.BOOL, 0, 0) == 0 && CTVD_probe_arg_bits(CTIR_TypeTag.BOOL, 1, 0) == 1 && CTVD_probe_arg_bits(CTIR_TypeTag.BOOL, 1, 1) == 0;
+  #assert CTVD_probe_arg_bits(CTIR_TypeTag.F32, 2, 1) == 0x3fc00000 && CTVD_probe_arg_bits(CTIR_TypeTag.F64, 2, 1) == 0x3ff8000000000000;
+  #assert CTVD_probe_arg_bits(CTIR_TypeTag.S8, 0, 0) == 0 && CTVD_probe_arg_bits(CTIR_TypeTag.S8, 1, 0) == 1 && CTVD_probe_arg_bits(CTIR_TypeTag.S8, 1, 1) == 0xff && CTVD_probe_arg_bits(CTIR_TypeTag.S8, 3, 0) == 7 && CTVD_probe_arg_bits(CTIR_TypeTag.S8, 3, 1) == 0;
+  #assert CTVD_probe_sbits(CTIR_TypeTag.U8, 0xff) == 0xff && CTVD_probe_sbits(CTIR_TypeTag.S8, 0x7f) == 0x7f && CTVD_probe_sbits(CTIR_TypeTag.S8, 0x80) == 0xffffffffffffff80 && CTVD_probe_sbits(CTIR_TypeTag.S8, 0x81) == 0xffffffffffffff81;
+  #assert CTVD_probe_sbits(CTIR_TypeTag.S64, 0x8000000000000000) == 0x8000000000000000;
+}
+
+#test "CTVD three-way #test lockstep, scalar probe evaluation, C11 stdout verification, and receipt finish" {
+  types := [6] AG_Type.[
+    AG_Type.{ kind = AG_KIND_INVALID },
+    AG_Type.{ kind = AG_KIND_VOID },
+    AG_Type.{ kind = AG_KIND_BOOL, bits = 1 },
+    AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 32 },
+    AG_Type.{ kind = AG_KIND_FLOATING, bits = 32 },
+    AG_Type.{ kind = AG_KIND_INTEGER, is_signed = true, bits = 8 }
+  ];
+  nodes := [26] AG_Node.[
+    AG_Node.{},
+    AG_Node.{ kind = AG_TAG_PROC, name = "chk_ok", type = 1, b = 2, flags = AG_F_ROOT_SOURCE | AG_F_CHECK_UNIT },
+    AG_Node.{ kind = AG_TAG_STMT_ASSERT, a = 3 },
+    AG_Node.{ kind = AG_TAG_EXPR_BOOL, type = 2, value = 1 },
+    AG_Node.{ kind = AG_TAG_PROC, name = "add2", type = 5, head = 5, b = 7, flags = AG_F_ROOT_SOURCE },
+    AG_Node.{ kind = AG_TAG_PARAM, name = "x", type = 5, next = 6 },
+    AG_Node.{ kind = AG_TAG_PARAM, name = "b", type = 2, next = 0 },
+    AG_Node.{ kind = AG_TAG_STMT_IF, a = 8, c = 11, d = 9 },
+    AG_Node.{ kind = AG_TAG_EXPR_IDENT, name = "b", type = 2 },
+    AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 10 },
+    AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 5, a = 16, b = 17 },
+    AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 16 },
+    AG_Node.{ kind = AG_TAG_PROC, name = "fadd", type = 4, head = 18, b = 13, flags = AG_F_ROOT_SOURCE },
+    AG_Node.{ kind = AG_TAG_STMT_RETURN, a = 14 },
+    AG_Node.{ kind = AG_TAG_EXPR_IDENT, name = "fx", type = 4 },
+    AG_Node.{ kind = AG_TAG_PROC, name = "bad_body", type = 1, b = 99, flags = AG_F_ROOT_SOURCE },
+    AG_Node.{ kind = AG_TAG_EXPR_IDENT, name = "x", type = 5 },
+    AG_Node.{ kind = AG_TAG_EXPR_INT, type = 5, value = 127 },
+    AG_Node.{ kind = AG_TAG_PARAM, name = "fx", type = 4, next = 0 },
+    AG_Node.{ kind = AG_TAG_PROC, name = "nop0", type = 1, b = 20, flags = AG_F_ROOT_SOURCE },
+    AG_Node.{ kind = AG_TAG_STMT_WHILE, a = 21, c = 22 },
+    AG_Node.{ kind = AG_TAG_EXPR_BOOL, type = 2, value = 0 },
+    AG_Node.{ kind = AG_TAG_STMT_RETURN },
+    AG_Node.{ kind = AG_TAG_PROC, name = "chk_ovf", type = 1, b = 24, flags = AG_F_ROOT_SOURCE | AG_F_CHECK_UNIT },
+    AG_Node.{ kind = AG_TAG_STMT_EXPR, a = 25 },
+    AG_Node.{ kind = AG_TAG_EXPR_BINARY, op = CTAL_TOK_PLUS, type = 5, a = 17, b = 17 }
+  ];
+
+  bp: [8] CTIR_Proc; bi: [64] CTIR_Inst; br: [64] CTIR_TypeTag; bm: [4] CTIR_MemSlot; bc: [16] int; bst: [1] CTIR_BuildState;
+  b := CTIR_Builder.{ procs = bp[..], insts = bi[..], reg_types = br[..], mem_slots = bm[..], call_args = bc[..], state = bst[..] };
+  mbuf: [512] u8; mpos: [1] int; msg_sb := CTET_StrBuf.{ buf = mbuf[..], pos = mpos[..] };
+
+  #assert CTVD_check_test_lockstep(b, nodes[..], types[..], 0, "c0", "", false, true, true, 100, msg_sb);
+  // Checked overflow in chk_ovf (127 + 127 on s8 traps in checked mode; wrapping=true would NOT trap!)
+  #assert CTVD_check_test_lockstep(b, nodes[..], types[..], 23, "t_ovf", "", false, false, false, 100, msg_sb);
+  // While-loop check unit nop0 (unroll_for_tv=true would fail to lower STMT_WHILE and skip instead of catching mismatch!)
+  #assert !CTVD_check_test_lockstep(b, nodes[..], types[..], 19, "t_wh", "", false, false, false, 100, msg_sb);
+  #assert CTVD_check_test_lockstep(b, nodes[..], types[..], 1, "t1", "", true, false, false, 100, msg_sb);
+  #assert CTVD_check_test_lockstep(b, nodes[..], types[..], 1, "t1", "", true, true, true, 100, msg_sb);
+  #assert CTVD_check_test_lockstep(b, nodes[..], types[..], 1, "t1", "", false, false, false, 1, msg_sb);
+  #assert !CTVD_check_test_lockstep(b, nodes[..], types[..], 1, "t_sab", "1", true, false, false, 100, msg_sb);
+  #assert CTET_sb_view(msg_sb) == "CTIR operational semantics diverged in #test 't_sab': evaluator=ok, ctir=trapped, c11=ok";
+  #assert !CTVD_check_test_lockstep(b, nodes[..], types[..], 1, "t_c11", "", true, true, false, 100, msg_sb);
+  #assert CTET_sb_view(msg_sb) == "CTIR operational semantics diverged in #test 't_c11': evaluator=ok, ctir=ok, c11=trapped";
+
+  osig: [1] CTP_ProcSig;
+  #assert CTVD_prep_probe_proc(b, nodes[..], types[..], 0, "", osig[..]) == 0;
+  #assert CTVD_prep_probe_proc(b, nodes[..], types[..], 4, "", osig[0..<0]) == 0;
+  #assert CTVD_prep_probe_proc(b, nodes[..], types[..], 1, "", osig[..]) == 0;
+  #assert CTVD_prep_probe_proc(b, nodes[..], types[..], 15, "", osig[..]) == 0;
+  #assert CTVD_prep_probe_proc(b, nodes[..], types[..], 19, "", osig[..]) == 1;
+
+  ls_buf: [2048] u8; ls_pos: [1] int; ls_sb := CTET_StrBuf.{ buf = ls_buf[..], pos = ls_pos[..] };
+  CTET_sb_init(ls_sb);
+  rtags: [8] CTIR_TypeTag; traps: [8] bool; pbits: [8] u64; pnids: [8] int; pcnt := [1] int.[0];
+  store := CTVD_ProbeStore.{ rtags = rtags[..], traps = traps[..], bits = pbits[..], proc_nids = pnids[..], count = pcnt[..] };
+
+  // Float param & return probe (fadd(fx: f32) -> f32)
+  #assert CTVD_prep_probe_proc(b, nodes[..], types[..], 12, "", osig[..]) == 4;
+  #assert CTVD_eval_and_record_probe(CTIR_built_module(b), nodes[12], 12, osig[0], 0, false, 0x3fc00000, 100, ls_sb, store, msg_sb) == 1;
+
+  // s8 + bool probe: if b { return x; } else { return x + 127; }
+  // pi=0 -> x=0,b=true -> 0; pi=1 -> x=1,b=false -> 1+127 TRAPS!; pi=2 -> x=-1(0xff),b=true -> 0xff
+  #assert CTVD_prep_probe_proc(b, nodes[..], types[..], 4, "", osig[..]) == 4;
+  m_add := CTIR_built_module(b);
+  #assert CTVD_eval_and_record_probe(m_add, nodes[4], 4, osig[0], 1, false, 0, 1, ls_sb, store, msg_sb) == 0;
+  #assert CTVD_eval_and_record_probe(m_add, nodes[4], 4, osig[0], 0, false, 0, 100, ls_sb, store, msg_sb) == 1;
+  #assert CTVD_eval_and_record_probe(m_add, nodes[4], 4, osig[0], 2, false, 99, 100, ls_sb, store, msg_sb) == -1;
+  #assert CTET_sb_view(msg_sb) == "CTIR operational semantics diverged from evaluator on 'add2'";
+  #assert CTVD_eval_and_record_probe(m_add, nodes[4], 4, osig[0], 2, false, 0xff, 100, ls_sb, store, msg_sb) == 1;
+  #assert CTP_contains(CTET_sb_view(ls_sb), "coax_ls_f32(0x3fc00000U)") && CTP_contains(CTET_sb_view(ls_sb), "((int8_t)0xffULL, (_Bool)1)");
+  // Trapping probe (pi=1: 1 + 127 overflows s8!): both trap -> ok (ctir_bits == 0!), ev_trap=false -> -1!
+  #assert CTVD_eval_and_record_probe(m_add, nodes[4], 4, osig[0], 1, true, 999, 100, ls_sb, store, msg_sb) == 1;
+  #assert traps[3] && pbits[3] == 0;
+  #assert CTVD_eval_and_record_probe(m_add, nodes[4], 4, osig[0], 1, false, 0, 100, ls_sb, store, msg_sb) == -1;
+  #assert CTVD_eval_and_record_probe(m_add, nodes[4], 4, osig[0], 0, true, 0, 100, ls_sb, store, msg_sb) == -1;
+  #assert CTVD_prep_probe_proc(b, nodes[..], types[..], 4, "1", osig[..]) == 4;
+  #assert CTVD_eval_and_record_probe(CTIR_built_module(b), nodes[4], 4, osig[0], 1, true, 0, 100, ls_sb, store, msg_sb) == -1;
+
+  bad_cnt := [1] int.[-1];
+  #assert CTVD_eval_and_record_probe(m_add, nodes[4], 4, osig[0], 2, false, 0xff, 100, ls_sb, CTVD_ProbeStore.{ rtags = rtags[..], traps = traps[..], bits = pbits[..], proc_nids = pnids[..], count = bad_cnt[..] }, msg_sb) == 0;
+  full_cnt := [1] int.[8];
+  #assert CTVD_eval_and_record_probe(m_add, nodes[4], 4, osig[0], 2, false, 0xff, 100, ls_sb, CTVD_ProbeStore.{ rtags = rtags[..], traps = traps[..], bits = pbits[..], proc_nids = pnids[..], count = full_cnt[..] }, msg_sb) == 0;
+  tiny_ls := CTET_StrBuf.{ buf = ls_buf[0..<4], pos = ls_pos[..] }; CTET_sb_init(tiny_ls);
+  #assert CTVD_eval_and_record_probe(m_add, nodes[4], 4, osig[0], 2, false, 0xff, 100, tiny_ls, store, msg_sb) == 0;
+  long_nm: [260] u8; for k: 0..<260 { long_nm[k] = 'a'; }
+  pn_long := nodes[4]; pn_long.name = cast(string) long_nm[..];
+  CTET_sb_init(ls_sb);
+  #assert CTVD_eval_and_record_probe(m_add, pn_long, 4, osig[0], 2, false, 0xff, 100, ls_sb, store, msg_sb) == 0;
+
+  // Verify C11 stdout across all 4 stored probes (0: fadd=1069547520, 1: add2=0, 2: add2=255, 3: add2=trapped)
+  #assert CTVD_verify_c11_stdout(nodes[..], "  0  1069547520 \t 0 0\n0 255\n1 999\n", store, msg_sb) == -1;
+  #assert CTVD_verify_c11_stdout(nodes[..], "0 1069547520\n0", store, msg_sb) == -1;
+  #assert CTVD_verify_c11_stdout(nodes[..], "bad 0\n", store, msg_sb) == -1;
+  #assert CTVD_verify_c11_stdout(nodes[..], "0 bad\n", store, msg_sb) == -1;
+  #assert CTVD_verify_c11_stdout(nodes[..], "0 1069547520\n0 1\n0 255\n1 0\n", store, msg_sb) == 1;
+  #assert CTET_sb_view(msg_sb) == "CTIR operational semantics diverged from lowered C11 on 'add2'";
+  #assert CTVD_verify_c11_stdout(nodes[..], "0 1069547520\n0 0\n0 255\n0 0\n", store, msg_sb) == 3;
+  #assert CTVD_verify_c11_stdout(nodes[..], "1 0\n", store, msg_sb) == 0 && CTET_sb_view(msg_sb) == "CTIR operational semantics diverged from lowered C11 on 'fadd'";
+  pnids[0] = 0;
+  #assert CTVD_verify_c11_stdout(nodes[..], "1 0\n", store, msg_sb) == 0 && CTET_sb_view(msg_sb) == "CTIR operational semantics diverged from lowered C11 on ''";
+
+  out_buf: [512] u8; opos: [1] int; out_sb := CTET_StrBuf.{ buf = out_buf[..], pos = opos[..] };
+  #assert CTVD_finish_receipt("a.coax", false, true, -2, "\n    {\"ok\":false}", out_sb);
+  #assert CTET_sb_view(out_sb) == "{\n  \"schema\": \"coax.tv.v1\",\n  \"source\": \"a.coax\",\n  \"ok\": false,\n  \"lockstep_ok\": true,\n  \"opt_level\": 0,\n  \"results\": [\n    {\"ok\":false}\n  ]\n}\n";
+  #assert CTVD_finish_receipt("b.coax", true, false, 1, "", out_sb);
+  #assert CTET_sb_view(out_sb) == "{\n  \"schema\": \"coax.tv.v1\",\n  \"source\": \"b.coax\",\n  \"ok\": true,\n  \"lockstep_ok\": false,\n  \"opt_level\": 1,\n  \"results\": [\n  ]\n}\n";
+  tiny_o := CTET_StrBuf.{ buf = out_buf[0..<10], pos = opos[..] };
+  #assert !CTVD_finish_receipt("b.coax", true, true, 1, "", tiny_o);
+}

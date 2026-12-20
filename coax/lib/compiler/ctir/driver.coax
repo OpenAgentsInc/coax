@@ -1,0 +1,575 @@
+// Multi-target Translation Validation dispatcher (LLVM, ARM64, x86_64, PTX, SPIR-V),
+// counterexample witness formatter, and coax.tv.v1 row/diagnostic emitter (#34, R25).
+// Every top-level declaration carries the CTVD_ prefix.
+#load "lockstep.coax";
+#load "emit_spirv.coax";
+#load "emit_ptx.coax";
+#load "parse_llvm.coax";
+#load "parse_arm64.coax";
+#load "parse_x86_64.coax";
+#load "parse_ptx.coax";
+#load "tv_ptx.coax";
+#load "tv_spirv.coax";
+#authority;
+
+CTVD_TargetRun :: struct {
+  vd: TV_Verdict;
+  target_insts: int;
+}
+
+CTVD_to_tv_inst :: (ins: CTP_Inst) -> TV_TargetInst #pure {
+  return TV_TargetInst.{
+    op = ins.op, width = ins.width, flags = ins.flags,
+    dst = ins.dst, a = ins.a, b = ins.b, c = ins.c, imm = ins.imm
+  };
+}
+
+CTVD_to_tvp_inst :: (ins: CTP_PtxInst) -> TVP_Inst #pure {
+  return TVP_Inst.{
+    op = ins.op, width = ins.width, src_width = ins.src_width, flags = ins.flags,
+    dst = ins.dst, a = ins.a, b = ins.b, c = ins.c, imm = ins.imm
+  };
+}
+
+CTVD_verify_target :: (
+  m: CTIR_Module,
+  sig: CTP_ProcSig,
+  tgt: u32,
+  got_art: bool,
+  art_txt: string,
+  spv_words: [] const u32,
+  fn_sym: string,
+  allow_fastmath: bool,
+  max_steps: u64,
+  cex_v: [] u64,
+  cex_r: [] PV_ReadWitness
+) -> CTVD_TargetRun #export_c #effects(reads, writes, traps) {
+  inv := TV_Verdict.{ ok = false, fail_code = TV_FAIL_INVALID };
+  if tgt == CTP_TARGET_SPIRV {
+    n_spv := spv_words.count;
+    if !got_art { return CTVD_TargetRun.{ vd = inv, target_insts = n_spv }; }
+    vd := TVS_verify_spirv(m, 0, spv_words, 0, sig.mem_elem_tag, sig.mem_len, sig.proved_no_traps, allow_fastmath, max_steps, cex_v, cex_r);
+    return CTVD_TargetRun.{ vd = vd, target_insts = n_spv };
+  }
+  if !got_art { return CTVD_TargetRun.{ vd = inv }; }
+  if tgt == CTP_TARGET_PTX {
+    p_raw: [128] CTP_PtxInst;
+    meta := CTPP_parse_func(art_txt, sig, p_raw[..]);
+    if !meta.ok { return CTVD_TargetRun.{ vd = inv }; }
+    p_tv: [128] TVP_Inst;
+    for i: 0..<meta.inst_count { p_tv[i] = CTVD_to_tvp_inst(p_raw[i]); }
+    pprog := TVP_Prog.{
+      param_count = meta.param_count,
+      reg_count = meta.reg_count,
+      ret_width = meta.ret_width,
+      mem_elem_width = meta.mem_elem_width,
+      mem_len = meta.mem_len,
+      proved_no_traps = sig.proved_no_traps,
+      allow_fastmath = allow_fastmath,
+      insts = p_tv[0..<meta.inst_count]
+    };
+    vd := TVP_verify_ptx(m, 0, pprog, sig.mem_elem_tag, max_steps, cex_v, cex_r);
+    return CTVD_TargetRun.{ vd = vd, target_insts = meta.inst_count };
+  }
+  if tgt > CTP_TARGET_X86_64 { return CTVD_TargetRun.{ vd = inv }; }
+  rw: [CTP_BUILD_MAX_REGS] u32;
+  ti: [CTP_BUILD_MAX_INSTS] CTP_Inst;
+  tst: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ti[..], state = tst[..] };
+  parsed := ifx tgt == CTP_TARGET_LLVM then CTPL_parse_func(art_txt, fn_sym, sig, tb)
+            else (ifx tgt == CTP_TARGET_ARM64 then CTPA_parse_func(art_txt, fn_sym, sig, tb)
+                  else CTPX_parse_func(art_txt, fn_sym, sig, tb));
+  if !parsed || !CTP_compact(tb) {
+    return CTVD_TargetRun.{ vd = inv };
+  }
+  n_inst := tst[0].inst_count;
+  tv_i: [TV_MAX_INSTS] TV_TargetInst;
+  for i: 0..<n_inst { tv_i[i] = CTVD_to_tv_inst(ti[i]); }
+  tprog := TV_TargetProg.{
+    target = tgt,
+    param_count = tst[0].param_count,
+    reg_count = tst[0].reg_count,
+    ret_width = tst[0].ret_width,
+    mem_elem_width = tst[0].mem_elem_width,
+    mem_len = tst[0].mem_len,
+    proved_no_traps = sig.proved_no_traps,
+    allow_fastmath = allow_fastmath,
+    insts = tv_i[0..<n_inst]
+  };
+  vd := TV_verify_refinement(m, 0, tprog, sig.mem_elem_tag, max_steps, cex_v, cex_r);
+  return CTVD_TargetRun.{ vd = vd, target_insts = n_inst };
+}
+
+CTVD_format_cex :: (
+  nodes: [] const AG_Node,
+  sig: CTP_ProcSig,
+  proc_nid: int,
+  vd: TV_Verdict,
+  cex_v: [] const u64,
+  cex_r: [] const PV_ReadWitness,
+  sb: CTET_StrBuf
+) #export_c #effects(all) {
+  CTET_sb_init(sb);
+  if vd.ok || vd.fail_code == TV_FAIL_INVALID || vd.fail_code == TV_FAIL_BUDGET || vd.fail_code == TV_FAIL_FASTMATH_STRICT {
+    return;
+  }
+  cur := ifx CTAL_node_ok(nodes, proc_nid) then nodes[proc_nid].head else 0;
+  i := 0;
+  while i < sig.param_count && i < cex_v.count && CTAL_node_ok(nodes, cur) {
+    if i > 0 { CTET_sb_str(sb, ", "); }
+    CTET_sb_str(sb, nodes[cur].name);
+    CTET_sb_str(sb, " = ");
+    pt := sig.param_tags[i];
+    if pt == CTIR_TypeTag.SLICE {
+      CTET_sb_str(sb, "slice[..]");
+    } else if pt == CTIR_TypeTag.BOOL {
+      CTET_sb_str(sb, ifx cex_v[i] != 0 then "true" else "false");
+    } else if CTIR_type_is_signed(pt) {
+      raw := cex_v[i] & CTIR_width_mask(CTIR_type_bits(pt));
+      CTET_sb_s64(sb, cast,trunc(s64) CTVD_probe_sbits(pt, raw));
+      CTET_sb_str(sb, " (0x");
+      CTET_sb_hex(sb, raw);
+      CTET_sb_byte(sb, ')');
+    } else {
+      CTET_sb_u64(sb, cex_v[i]);
+      CTET_sb_str(sb, " (0x");
+      CTET_sb_hex(sb, cex_v[i]);
+      CTET_sb_byte(sb, ')');
+    }
+    cur = nodes[cur].next;
+    i += 1;
+  }
+  wrote_any := i != 0;
+  for r: 0..<cex_r.count {
+    rw := cex_r[r];
+    if rw.arr_id >= 0 && rw.idx_bits < 64 {
+      if wrote_any { CTET_sb_str(sb, ", "); }
+      wrote_any = true;
+      CTET_sb_str(sb, "mem[");
+      CTET_sb_u64(sb, rw.idx_bits);
+      CTET_sb_str(sb, "] = 0x");
+      CTET_sb_hex(sb, rw.val_bits);
+    }
+  }
+}
+
+CTVD_record_outcome :: (
+  nodes: [] const AG_Node,
+  sig: CTP_ProcSig,
+  proc_nid: int,
+  tgt: u32,
+  opt_level: int,
+  ctir_insts: int,
+  run: CTVD_TargetRun,
+  cex_v: [] const u64,
+  cex_r: [] const PV_ReadWitness,
+  first_row: bool,
+  rows_sb: CTET_StrBuf,
+  msg_sb: CTET_StrBuf
+) -> bool #export_c #effects(all) {
+  proc_name := ifx CTAL_node_ok(nodes, proc_nid) then nodes[proc_nid].name else "";
+  tgt_name := CTVD_target_name(tgt);
+  vd := run.vd;
+  eng_name := CTVD_engine_name(vd.engine);
+  reason := TV_fail_text(vd.fail_code);
+  cex_buf: [1024] u8;
+  cex_pos: [1] int;
+  cex_sb := CTET_StrBuf.{ buf = cex_buf[..], pos = cex_pos[..] };
+  CTVD_format_cex(nodes, sig, proc_nid, vd, cex_v, cex_r, cex_sb);
+  cex_str := CTET_sb_view(cex_sb);
+
+  if !first_row { CTET_sb_byte(rows_sb, ','); }
+  CTET_sb_str(rows_sb, "\n    {\"procedure\":");
+  CTET_sb_json_str(rows_sb, proc_name);
+  CTET_sb_str(rows_sb, ",\"target\":");
+  CTET_sb_json_str(rows_sb, tgt_name);
+  CTET_sb_str(rows_sb, ",\"ok\":");
+  CTET_sb_str(rows_sb, ifx vd.ok then "true" else "false");
+  CTET_sb_str(rows_sb, ",\"engine\":");
+  CTET_sb_json_str(rows_sb, eng_name);
+  CTET_sb_str(rows_sb, ",\"steps_used\":");
+  CTET_sb_u64(rows_sb, vd.steps_used);
+  CTET_sb_str(rows_sb, ",\"ctir_insts\":");
+  CTET_sb_s64(rows_sb, cast(s64) ctir_insts);
+  CTET_sb_str(rows_sb, ",\"target_insts\":");
+  CTET_sb_s64(rows_sb, cast(s64) run.target_insts);
+  CTET_sb_str(rows_sb, ",\"proof_hash\":\"0x");
+  CTET_sb_hex_pad(rows_sb, vd.proof_hash, 16);
+  CTET_sb_byte(rows_sb, '"');
+  if !vd.ok {
+    CTET_sb_str(rows_sb, ",\"fail_code\":");
+    CTET_sb_u64(rows_sb, cast(u64) vd.fail_code);
+    CTET_sb_str(rows_sb, ",\"bad_pc\":");
+    CTET_sb_s64(rows_sb, cast(s64) vd.bad_pc);
+    CTET_sb_str(rows_sb, ",\"reason\":");
+    CTET_sb_json_str(rows_sb, reason);
+    CTET_sb_str(rows_sb, ",\"counterexample\":");
+    CTET_sb_json_str(rows_sb, cex_str);
+  }
+  CTET_sb_byte(rows_sb, '}');
+
+  CTET_sb_init(msg_sb);
+  if !vd.ok {
+    CTET_sb_str(msg_sb, "translation validation failed for '");
+    CTET_sb_str(msg_sb, proc_name);
+    CTET_sb_str(msg_sb, "' on target '");
+    CTET_sb_str(msg_sb, tgt_name);
+    CTET_sb_str(msg_sb, "': ");
+    CTET_sb_str(msg_sb, reason);
+    if vd.bad_pc >= 0 {
+      CTET_sb_str(msg_sb, " (target inst #");
+      CTET_sb_s64(msg_sb, cast(s64) vd.bad_pc);
+      CTET_sb_byte(msg_sb, ')');
+    }
+    if cex_str != "" {
+      CTET_sb_str(msg_sb, "; counterexample: ");
+      CTET_sb_str(msg_sb, cex_str);
+    }
+  } else {
+    CTET_sb_str(msg_sb, "ok   verify-codegen ");
+    CTET_sb_str(msg_sb, proc_name);
+    CTET_sb_str(msg_sb, " [");
+    CTET_sb_str(msg_sb, tgt_name);
+    CTET_sb_str(msg_sb, " -O");
+    CTET_sb_s64(msg_sb, cast(s64) CTVD_clamp_opt(opt_level));
+    CTET_sb_str(msg_sb, "] (");
+    CTET_sb_str(msg_sb, eng_name);
+    CTET_sb_str(msg_sb, ", ");
+    CTET_sb_u64(msg_sb, vd.steps_used);
+    CTET_sb_str(msg_sb, " steps, proof 0x");
+    CTET_sb_hex_pad(msg_sb, vd.proof_hash, 16);
+    CTET_sb_str(msg_sb, ")\n");
+  }
+  return CTET_sb_ok(rows_sb) && CTET_sb_ok(msg_sb);
+}
+
+CTVD_run_tv_step :: (
+  nodes: [] const AG_Node,
+  m: CTIR_Module,
+  sig: CTP_ProcSig,
+  proc_nid: int,
+  tgt: u32,
+  use_ext_art: bool,
+  got_ext: bool,
+  ext_art: string,
+  fn_sym: string,
+  fastmath: bool,
+  allow_fastmath: bool,
+  max_steps: u64,
+  opt_level: int,
+  first_row: bool,
+  emit_sb: CTET_StrBuf,
+  rows_sb: CTET_StrBuf,
+  msg_sb: CTET_StrBuf
+) -> bool #export_c #effects(all) {
+  CTET_sb_init(emit_sb);
+  spv: [2048] u32;
+  nw := 0;
+  got: bool;
+  proc_name := ifx CTAL_node_ok(nodes, proc_nid) then nodes[proc_nid].name else "";
+  if tgt == CTP_TARGET_SPIRV {
+    if use_ext_art {
+      if got_ext && ext_art.count >= 20 && (ext_art.count & 3) == 0 && (ext_art.count >> 2) <= spv.count {
+        nw = ext_art.count >> 2;
+        for i: 0..<nw {
+          b := i << 2;
+          spv[i] = cast(u32) ext_art[b] | (cast(u32) ext_art[b + 1] << 8) | (cast(u32) ext_art[b + 2] << 16) | (cast(u32) ext_art[b + 3] << 24);
+        }
+        got = true;
+      }
+    } else {
+      ew := CTET_emit_spirv_words(m, 0, fastmath, spv[..]);
+      if ew != -1 {
+        nw = ew;
+        got = true;
+        for i: 0..<nw {
+          w := spv[i];
+          CTET_sb_byte(emit_sb, cast,trunc(u8) w);
+          CTET_sb_byte(emit_sb, cast,trunc(u8) (w >> 8));
+          CTET_sb_byte(emit_sb, cast,trunc(u8) (w >> 16));
+          CTET_sb_byte(emit_sb, cast,trunc(u8) (w >> 24));
+        }
+      }
+    }
+  } else if !use_ext_art && tgt == CTP_TARGET_PTX {
+    got = CTET_emit_ptx(m, 0, proc_name, fastmath, emit_sb);
+    if !got { CTET_sb_init(emit_sb); }
+  } else if got_ext {
+    CTET_sb_str(emit_sb, ext_art);
+    got = CTET_sb_ok(emit_sb);
+  }
+  cex_v: [64] u64;
+  cex_r: [64] PV_ReadWitness;
+  for k: 0..<64 { cex_r[k] = PV_ReadWitness.{ arr_id = -1 }; }
+  run := CTVD_verify_target(m, sig, tgt, got, CTET_sb_view(emit_sb), spv[0..<nw], fn_sym, allow_fastmath, max_steps, cex_v[..], cex_r[..]);
+  _ = CTVD_record_outcome(nodes, sig, proc_nid, tgt, opt_level, m.procs[0].inst_count, run, cex_v[..], cex_r[..], first_row, rows_sb, msg_sb);
+  return run.vd.ok;
+}
+
+#test "CTVD multi-target verification, struct field forwarding, counterexamples, and exact coax.tv.v1 row JSON" {
+  // CTIR module with 2 procs (proc 0: shr3(x: s32) -> s32 { return x >> 3; }; proc 1: invalid/different so proc_id=0->1 fails!)
+  rt := [3] CTIR_TypeTag.[CTIR_TypeTag.S32, CTIR_TypeTag.S32, CTIR_TypeTag.S32];
+  ins := [3] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S32, dst = 1, imm = 3 },
+    CTIR_Inst.{ op = CTIR_Op.SHR, type = CTIR_TypeTag.S32, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID, a = 2 }
+  ];
+  pr := [2] CTIR_Proc.[
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 1, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 3 },
+    CTIR_Proc.{ ret_type = CTIR_TypeTag.VOID, param_count = 0, reg_start = 0, reg_count = 0, inst_start = 0, inst_count = 0 }
+  ];
+  ms: [1] CTIR_MemSlot; ca: [1] int;
+  m := CTIR_Module.{ procs = pr[..], insts = ins[..], reg_types = rt[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+
+  sig := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.S32, ret_width = 32 };
+  sig.param_tags[0] = CTIR_TypeTag.S32;
+  sig.param_widths[0] = 32;
+  sig_nt := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.S8, ret_width = 8, proved_no_traps = true };
+  sig_nt.param_tags[0] = CTIR_TypeTag.S8; sig_nt.param_widths[0] = 8;
+
+  // Trapping 8-bit CTIR module for proved_no_traps=true refusal (ADD_CHK x + x -> UNSOUND_NO_TRAPS in <30 CDCL steps!)
+  rt_tr := [2] CTIR_TypeTag.[CTIR_TypeTag.S8, CTIR_TypeTag.S8];
+  ins_tr := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.ADD_CHK, type = CTIR_TypeTag.S8, dst = 1, a = 0, b = 0 },
+    CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID, a = 1 }
+  ];
+  pr_tr := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S8, param_count = 1, reg_start = 0, reg_count = 2, inst_start = 0, inst_count = 2 }];
+  m_tr := CTIR_Module.{ procs = pr_tr[..], insts = ins_tr[..], reg_types = rt_tr[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+
+  rt_f := [3] CTIR_TypeTag.[CTIR_TypeTag.F32, CTIR_TypeTag.F32, CTIR_TypeTag.F32];
+  ins_f := [2] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID, a = 2 }
+  ];
+  pr_f := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.F32, param_count = 2, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 2 }];
+  m_f := CTIR_Module.{ procs = pr_f[..], insts = ins_f[..], reg_types = rt_f[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  sig_f := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.F32, ret_width = 32 };
+  sig_f.param_tags[0] = CTIR_TypeTag.F32; sig_f.param_tags[1] = CTIR_TypeTag.F32;
+  sig_f.param_widths[0] = 32; sig_f.param_widths[1] = 32;
+
+  cex_v: [16] u64;
+  cex_r: [16] PV_ReadWitness;
+  for k: 0..<16 { cex_r[k] = PV_ReadWitness.{ arr_id = -1 }; }
+
+  // 1. SPIR-V: ok, got_art=false, max_steps=0->BUDGET, fastmath strict vs allow, proved_no_traps->UNSOUND_NO_TRAPS
+  spv: [512] u32;
+  nspv := CTET_emit_spirv_words(m, 0, false, spv[..]);
+  #assert nspv > 5;
+  r_spv := CTVD_verify_target(m, sig, CTP_TARGET_SPIRV, true, "", spv[0..<nspv], "shr3", false, 5000, cex_v[..], cex_r[..]);
+  #assert r_spv.vd.ok && r_spv.target_insts == nspv;
+  #assert CTVD_verify_target(m, sig, CTP_TARGET_SPIRV, true, "", spv[0..<nspv], "shr3", false, 0, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_BUDGET;
+  r_spv_no := CTVD_verify_target(m, sig, CTP_TARGET_SPIRV, false, "", spv[0..<nspv], "shr3", false, 5000, cex_v[..], cex_r[..]);
+  #assert !r_spv_no.vd.ok && r_spv_no.vd.fail_code == TV_FAIL_INVALID && r_spv_no.target_insts == nspv;
+  nspv_fm := CTET_emit_spirv_words(m_f, 0, true, spv[..]);
+  #assert CTVD_verify_target(m_f, sig_f, CTP_TARGET_SPIRV, true, "", spv[0..<nspv_fm], "fadd", false, 5000, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_FASTMATH_STRICT;
+  #assert CTVD_verify_target(m_f, sig_f, CTP_TARGET_SPIRV, true, "", spv[0..<nspv_fm], "fadd", true, 5000, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_RET_MISMATCH;
+  nspv_tr := CTET_emit_spirv_words(m_tr, 0, false, spv[..]);
+  #assert nspv_tr > 5 && CTVD_verify_target(m_tr, sig_nt, CTP_TARGET_SPIRV, true, "", spv[0..<nspv_tr], "add_s8", false, 5000, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_UNSOUND_NO_TRAPS;
+
+  // 2. PTX: ok, got_art=false, bad ptx, budget=0, fastmath strict vs allow, proved_no_traps, cvt+selp (src_width & c!)
+  pbuf: [2048] u8; ppos: [1] int; psb := CTET_StrBuf.{ buf = pbuf[..], pos = ppos[..] };
+  CTET_sb_init(psb);
+  #assert CTET_emit_ptx(m_tr, 0, "add_s8", false, psb);
+  #assert CTVD_verify_target(m_tr, sig_nt, CTP_TARGET_PTX, true, CTET_sb_view(psb), spv[0..<0], "add_s8", false, 5000, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_UNSOUND_NO_TRAPS;
+  CTET_sb_init(psb);
+  #assert CTET_emit_ptx(m, 0, "shr3", false, psb);
+  r_ptx := CTVD_verify_target(m, sig, CTP_TARGET_PTX, true, CTET_sb_view(psb), spv[0..<0], "shr3", false, 5000, cex_v[..], cex_r[..]);
+  #assert r_ptx.vd.ok && r_ptx.target_insts > 0;
+  #assert CTVD_verify_target(m, sig, CTP_TARGET_PTX, true, CTET_sb_view(psb), spv[0..<0], "shr3", false, 0, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_BUDGET;
+  #assert !CTVD_verify_target(m, sig, CTP_TARGET_PTX, false, "", spv[0..<0], "shr3", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+  #assert !CTVD_verify_target(m, sig, CTP_TARGET_PTX, true, "bad ptx", spv[0..<0], "shr3", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+  CTET_sb_init(psb);
+  #assert CTET_emit_ptx(m_f, 0, "fadd", true, psb);
+  #assert CTVD_verify_target(m_f, sig_f, CTP_TARGET_PTX, true, CTET_sb_view(psb), spv[0..<0], "fadd", false, 5000, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_FASTMATH_STRICT;
+  #assert CTVD_verify_target(m_f, sig_f, CTP_TARGET_PTX, true, CTET_sb_view(psb), spv[0..<0], "fadd", true, 5000, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_RET_MISMATCH;
+
+  // Direct field check on CTVD_to_tv_inst and CTVD_to_tvp_inst (kills every field copy mutant in 0 ms!)
+  ti0 := CTVD_to_tv_inst(CTP_Inst.{ op = 22, width = 32, flags = 1, dst = 4, a = 1, b = 2, c = 3, imm = 99 });
+  #assert ti0.op == 22 && ti0.width == 32 && ti0.flags == 1 && ti0.dst == 4 && ti0.a == 1 && ti0.b == 2 && ti0.c == 3 && ti0.imm == 99;
+  pi0 := CTVD_to_tvp_inst(CTP_PtxInst.{ op = 19, width = 32, src_width = 8, flags = 1, dst = 5, a = 1, b = 2, c = 3, imm = 77 });
+  #assert pi0.op == 19 && pi0.width == 32 && pi0.src_width == 8 && pi0.flags == 1 && pi0.dst == 5 && pi0.a == 1 && pi0.b == 2 && pi0.c == 3 && pi0.imm == 77;
+
+  // 3. LLVM / ARM64 / x86_64: ok, bad_target=5, parse fail, CTP_compact >128 regs fail, budget=0, fastmath, proved_no_traps, slice load!
+  ll_ok := "define i32 @coax_u_shr3(i32 %0) {\n  %2 = ashr i32 %0, 3\n  ret i32 %2\n}\n";
+  ll_bad := "define i32 @coax_u_shr3(i32 %0) {\n  %2 = lshr i32 %0, 3\n  ret i32 %2\n}\n";
+  arm_ok := "_coax_u_shr3:\n  asr w0, w0, #3\n  ret\n";
+  x86_ok := "_coax_u_shr3:\n  movl %edi, %eax\n  sarl $3, %eax\n  retq\n";
+  #assert CTVD_verify_target(m, sig, CTP_TARGET_LLVM, true, ll_ok, spv[0..<0], "coax_u_shr3", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+  #assert CTVD_verify_target(m, sig, CTP_TARGET_ARM64, true, arm_ok, spv[0..<0], "coax_u_shr3", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+  #assert CTVD_verify_target(m, sig, CTP_TARGET_X86_64, true, x86_ok, spv[0..<0], "coax_u_shr3", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+  #assert CTVD_verify_target(m, sig, CTP_TARGET_LLVM, true, ll_ok, spv[0..<0], "coax_u_shr3", false, 0, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_BUDGET;
+  ll_nt := "define i8 @coax_u_add_s8(i8 %0) {\n  %2 = add i8 %0, %0\n  ret i8 %2\n}\n";
+  #assert CTVD_verify_target(m_tr, sig_nt, CTP_TARGET_LLVM, true, ll_nt, spv[0..<0], "coax_u_add_s8", false, 5000, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_UNSOUND_NO_TRAPS;
+  #assert !CTVD_verify_target(m, sig, 5, true, ll_ok, spv[0..<0], "coax_u_shr3", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+  #assert !CTVD_verify_target(m, sig, CTP_TARGET_LLVM, true, "broken", spv[0..<0], "coax_u_shr3", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+  ll_fm := "define float @coax_u_fadd(float %0, float %1) {\n  %3 = fadd fast float %0, %1\n  ret float %3\n}\n";
+  #assert CTVD_verify_target(m_f, sig_f, CTP_TARGET_LLVM, true, ll_fm, spv[0..<0], "coax_u_fadd", false, 5000, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_FASTMATH_STRICT;
+  #assert CTVD_verify_target(m_f, sig_f, CTP_TARGET_LLVM, true, ll_fm, spv[0..<0], "coax_u_fadd", true, 5000, cex_v[..], cex_r[..]).vd.fail_code == TV_FAIL_RET_MISMATCH;
+  // Build 130-reg live xor chain in .ll so CTPL_parse_func succeeds in O(N) and CTP_compact fails (> 128 regs)!
+  big_buf: [4096] u8; big_pos: [1] int; big_sb := CTET_StrBuf.{ buf = big_buf[..], pos = big_pos[..] };
+  CTET_sb_init(big_sb);
+  CTET_sb_str(big_sb, "define i32 @coax_u_shr3(i32 %0) {\n  %r1 = xor i32 %0, 1\n");
+  for k: 2..<132 {
+    CTET_sb_str(big_sb, "  %r"); CTET_sb_s64(big_sb, cast(s64) k);
+    CTET_sb_str(big_sb, " = xor i32 %r"); CTET_sb_s64(big_sb, cast(s64) (k - 1)); CTET_sb_str(big_sb, ", %0\n");
+  }
+  CTET_sb_str(big_sb, "  ret i32 %r131\n}\n");
+  r_big := CTVD_verify_target(m, sig, CTP_TARGET_LLVM, true, CTET_sb_view(big_sb), spv[0..<0], "coax_u_shr3", false, 5000, cex_v[..], cex_r[..]);
+  #assert !r_big.vd.ok && r_big.target_insts == 0;
+  #assert !CTVD_verify_target(m, sig, CTP_TARGET_LLVM, true, ll_bad, spv[0..<0], "coax_u_shr3", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+}
+
+#test "CTVD counterexample formatting, coax.tv.v1 row JSON, and slice memory forwarding" {
+  ms: [1] CTIR_MemSlot; ca: [1] int;
+  cex_v: [16] u64;
+  cex_r: [16] PV_ReadWitness;
+  for k: 0..<16 { cex_r[k] = PV_ReadWitness.{ arr_id = -1 }; }
+  spv: [512] u32;
+
+  // 4. Counterexample & JSON row formatting across all loop termination boundaries & bad_pc == 0
+  nodes := [7] AG_Node.[
+    AG_Node.{},
+    AG_Node.{ kind = AG_TAG_PROC, name = "mix", head = 2 },
+    AG_Node.{ kind = AG_TAG_PARAM, name = "s", next = 3 },
+    AG_Node.{ kind = AG_TAG_PARAM, name = "fl", next = 4 },
+    AG_Node.{ kind = AG_TAG_PARAM, name = "b2", next = 5 },
+    AG_Node.{ kind = AG_TAG_PARAM, name = "sv", next = 6 },
+    AG_Node.{ kind = AG_TAG_PARAM, name = "uv", next = 0 }
+  ];
+  csig := CTP_ProcSig.{ ok = true, param_count = 5 };
+  csig.param_tags[0] = CTIR_TypeTag.SLICE;
+  csig.param_tags[1] = CTIR_TypeTag.BOOL;
+  csig.param_tags[2] = CTIR_TypeTag.BOOL;
+  csig.param_tags[3] = CTIR_TypeTag.S8;
+  csig.param_tags[4] = CTIR_TypeTag.U16;
+  cv := [5] u64.[0, 1, 0, 0xfe, 0x1234];
+  cr := [4] PV_ReadWitness.[
+    PV_ReadWitness.{ arr_id = 0, idx_bits = 63, val_bits = 0xab },
+    PV_ReadWitness.{ arr_id = -1, idx_bits = 0, val_bits = 1 },
+    PV_ReadWitness.{ arr_id = 0, idx_bits = 64, val_bits = 2 },
+    PV_ReadWitness.{ arr_id = 1, idx_bits = 0, val_bits = 0 }
+  ];
+  cbuf: [512] u8; cpos: [1] int; csb := CTET_StrBuf.{ buf = cbuf[..], pos = cpos[..] };
+  vd_err := TV_Verdict.{ ok = false, fail_code = TV_FAIL_RET_MISMATCH, engine = 3, bad_pc = 0, steps_used = 42, proof_hash = 0x0123456789abcdef };
+  CTVD_format_cex(nodes[..], csig, 1, vd_err, cv[..], cr[..], csb);
+  #assert CTET_sb_view(csb) == "s = slice[..], fl = true, b2 = false, sv = -2 (0xfe), uv = 4660 (0x1234), mem[63] = 0xab, mem[0] = 0x0";
+  // Independent loop stops: (a) sig.param_count=2 < 5, (b) cex_v.count=2 < 5, (c) node chain ends after 1 param + cex_r
+  csig2 := csig; csig2.param_count = 2;
+  CTVD_format_cex(nodes[..], csig2, 1, vd_err, cv[..], cr[0..<0], csb);
+  #assert CTET_sb_view(csb) == "s = slice[..], fl = true";
+  CTVD_format_cex(nodes[..], csig, 1, vd_err, cv[0..<2], cr[0..<0], csb);
+  #assert CTET_sb_view(csb) == "s = slice[..], fl = true";
+  nodes[2].next = 0;
+  CTVD_format_cex(nodes[..], csig, 1, vd_err, cv[..], cr[0..<1], csb);
+  #assert CTET_sb_view(csb) == "s = slice[..], mem[63] = 0xab";
+  nodes[2].next = 3;
+  // 0-param and invalid proc_nid=0 (with param_count=5!) + 2 valid read witnesses
+  CTVD_format_cex(nodes[..], csig, 0, vd_err, cv[..], cr[..], csb);
+  #assert CTET_sb_view(csb) == "mem[63] = 0xab, mem[0] = 0x0";
+  CTVD_format_cex(nodes[..], csig, 1, TV_Verdict.{ ok = true }, cv[..], cr[..], csb);
+  #assert CTET_sb_view(csb) == "";
+  CTVD_format_cex(nodes[..], csig, 1, TV_Verdict.{ fail_code = TV_FAIL_INVALID }, cv[..], cr[..], csb);
+  #assert CTET_sb_view(csb) == "";
+  CTVD_format_cex(nodes[..], csig, 1, TV_Verdict.{ fail_code = TV_FAIL_BUDGET }, cv[..], cr[..], csb);
+  #assert CTET_sb_view(csb) == "";
+  CTVD_format_cex(nodes[..], csig, 1, TV_Verdict.{ fail_code = TV_FAIL_FASTMATH_STRICT }, cv[..], cr[..], csb);
+  #assert CTET_sb_view(csb) == "";
+
+  rbuf: [2048] u8; rpos: [1] int; rows_sb := CTET_StrBuf.{ buf = rbuf[..], pos = rpos[..] };
+  mbuf: [1024] u8; mpos: [1] int; msg_sb := CTET_StrBuf.{ buf = mbuf[..], pos = mpos[..] };
+  CTET_sb_init(rows_sb);
+  vd_ok := TV_Verdict.{ ok = true, engine = 1, steps_used = 7, proof_hash = 0xfeedfacecafebeef };
+  #assert CTVD_record_outcome(nodes[..], csig, 1, 0, 2, 3, CTVD_TargetRun.{ vd = vd_ok, target_insts = 4 }, cv[..], cr[..], true, rows_sb, msg_sb);
+  #assert CTET_sb_view(msg_sb) == "ok   verify-codegen mix [llvm -O2] (egraph, 7 steps, proof 0xfeedfacecafebeef)\n";
+  #assert CTVD_record_outcome(nodes[..], csig, 0, 1, -1, 3, CTVD_TargetRun.{ vd = vd_ok, target_insts = 4 }, cv[..], cr[..], false, rows_sb, msg_sb);
+  #assert CTET_sb_view(msg_sb) == "ok   verify-codegen  [arm64 -O0] (egraph, 7 steps, proof 0xfeedfacecafebeef)\n";
+  #assert CTVD_record_outcome(nodes[..], csig, 1, 0, 2, 3, CTVD_TargetRun.{ vd = vd_err, target_insts = 5 }, cv[..], cr[0..<1], false, rows_sb, msg_sb);
+  #assert CTET_sb_view(msg_sb) == "translation validation failed for 'mix' on target 'llvm': target return value diverges from CTIR semantics (target inst #0); counterexample: s = slice[..], fl = true, b2 = false, sv = -2 (0xfe), uv = 4660 (0x1234), mem[63] = 0xab";
+  vd_fm := TV_Verdict.{ ok = false, fail_code = TV_FAIL_FASTMATH_STRICT, bad_pc = -1 };
+  #assert CTVD_record_outcome(nodes[..], csig, 1, 3, 0, 3, CTVD_TargetRun.{ vd = vd_fm, target_insts = 2 }, cv[..], cr[..], false, rows_sb, msg_sb);
+  #assert CTET_sb_view(msg_sb) == "translation validation failed for 'mix' on target 'ptx': fast-math floating-point instruction violates strict IEEE-754 refinement";
+  exp_rows := "\n    {\"procedure\":\"mix\",\"target\":\"llvm\",\"ok\":true,\"engine\":\"egraph\",\"steps_used\":7,\"ctir_insts\":3,\"target_insts\":4,\"proof_hash\":\"0xfeedfacecafebeef\"},\n    {\"procedure\":\"\",\"target\":\"arm64\",\"ok\":true,\"engine\":\"egraph\",\"steps_used\":7,\"ctir_insts\":3,\"target_insts\":4,\"proof_hash\":\"0xfeedfacecafebeef\"},\n    {\"procedure\":\"mix\",\"target\":\"llvm\",\"ok\":false,\"engine\":\"bitblast\",\"steps_used\":42,\"ctir_insts\":3,\"target_insts\":5,\"proof_hash\":\"0x0123456789abcdef\",\"fail_code\":5,\"bad_pc\":0,\"reason\":\"target return value diverges from CTIR semantics\",\"counterexample\":\"s = slice[..], fl = true, b2 = false, sv = -2 (0xfe), uv = 4660 (0x1234), mem[63] = 0xab\"},\n    {\"procedure\":\"mix\",\"target\":\"ptx\",\"ok\":false,\"engine\":\"none\",\"steps_used\":0,\"ctir_insts\":3,\"target_insts\":2,\"proof_hash\":\"0x0000000000000000\",\"fail_code\":9,\"bad_pc\":-1,\"reason\":\"fast-math floating-point instruction violates strict IEEE-754 refinement\",\"counterexample\":\"\"}";
+  #assert CTET_sb_view(rows_sb) == exp_rows;
+
+  tiny_r := CTET_StrBuf.{ buf = rbuf[0..<10], pos = rpos[..] }; CTET_sb_init(tiny_r);
+  #assert !CTVD_record_outcome(nodes[..], csig, 1, 0, 2, 3, CTVD_TargetRun.{ vd = vd_ok, target_insts = 4 }, cv[..], cr[..], true, tiny_r, msg_sb);
+  CTET_sb_init(rows_sb);
+  tiny_m := CTET_StrBuf.{ buf = mbuf[0..<10], pos = mpos[..] };
+  #assert !CTVD_record_outcome(nodes[..], csig, 1, 0, 2, 3, CTVD_TargetRun.{ vd = vd_ok, target_insts = 4 }, cv[..], cr[..], true, rows_sb, tiny_m);
+
+  // Slice memory kernel (head0(s: [] u8) -> u8 { return s[0]; } with mem_len=4) across SPIR-V, PTX, LLVM
+  sig_s := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.U8, ret_width = 8, mem_elem_tag = CTIR_TypeTag.U8, mem_elem_width = 8, mem_len = 4 };
+  sig_s.param_tags[0] = CTIR_TypeTag.SLICE; sig_s.param_widths[0] = 64;
+  rt_su := [3] CTIR_TypeTag.[CTIR_TypeTag.SLICE, CTIR_TypeTag.S64, CTIR_TypeTag.U8];
+  ins_su := [3] CTIR_Inst.[
+    CTIR_Inst.{ op = CTIR_Op.CONST_INT, type = CTIR_TypeTag.S64, dst = 1, imm = 0 },
+    CTIR_Inst.{ op = CTIR_Op.SLICE_LOAD, type = CTIR_TypeTag.U8, dst = 2, a = 0, b = 1 },
+    CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID, a = 2 }
+  ];
+  pr_su := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 1, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 3 }];
+  m_su := CTIR_Module.{ procs = pr_su[..], insts = ins_su[..], reg_types = rt_su[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  nspv_s := CTET_emit_spirv_words(m_su, 0, false, spv[..]);
+  #assert nspv_s > 5 && CTVD_verify_target(m_su, sig_s, CTP_TARGET_SPIRV, true, "", spv[0..<nspv_s], "head0", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+  ptx_s := ".visible .entry head0(\n  .param .u64 pr,\n  .param .u64 ps\n)\n{\n  ld.param.u64 %rd_ret, [pr];\n  ld.param.u64 %rd0, [ps];\n  ld.global.u8 %r0, [%rd0];\n  st.global.u8 [%rd_ret], %r0;\n  ret;\n}\n";
+  #assert CTVD_verify_target(m_su, sig_s, CTP_TARGET_PTX, true, ptx_s, spv[0..<0], "head0", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+  ll_s := "define i8 @coax_u_head0(i8* %0, i64 %1) {\n  %3 = load i8, i8* %0\n  ret i8 %3\n}\n";
+  #assert CTVD_verify_target(m_su, sig_s, CTP_TARGET_LLVM, true, ll_s, spv[0..<0], "coax_u_head0", false, 5000, cex_v[..], cex_r[..]).vd.ok;
+
+  // CTVD_run_tv_step end-to-end across SPIR-V binary pack/unpack roundtrip, PTX emit, LLVM ext_art, and invalid bounds
+  ebuf: [4096] u8; epos: [1] int; em_sb := CTET_StrBuf.{ buf = ebuf[..], pos = epos[..] };
+  CTET_sb_init(rows_sb);
+  nodes_h := [2] AG_Node.[AG_Node.{}, AG_Node.{ kind = AG_TAG_PROC, name = "head0" }];
+  #assert CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_SPIRV, false, false, "", "coax_u_head0", false, false, 5000, 2, true, em_sb, rows_sb, msg_sb);
+  spv_bytes := CTET_sb_view(em_sb);
+  #assert spv_bytes.count >= 24 && (spv_bytes.count & 3) == 0;
+  ebuf2: [4096] u8; epos2: [1] int; em_sb2 := CTET_StrBuf.{ buf = ebuf2[..], pos = epos2[..] };
+  #assert CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_SPIRV, true, true, spv_bytes, "coax_u_head0", false, false, 5000, 2, false, em_sb2, rows_sb, msg_sb);
+  // Rejects SPIR-V ext_art when !got_ext, < 20 bytes, non-multiple of 4, > 8192 bytes, or unemittable CTIR (TRAP)
+  #assert !CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_SPIRV, true, false, spv_bytes, "coax_u_head0", false, false, 5000, 2, false, em_sb2, rows_sb, msg_sb);
+  #assert !CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_SPIRV, true, true, spv_bytes[0..<16], "coax_u_head0", false, false, 5000, 2, true, em_sb2, rows_sb, msg_sb) && CTP_contains(CTET_sb_view(rows_sb), "\"target_insts\":0");
+  CTET_sb_init(rows_sb);
+  #assert !CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_SPIRV, true, true, "01234567890123456789", "coax_u_head0", false, false, 5000, 2, true, em_sb2, rows_sb, msg_sb) && CTP_contains(CTET_sb_view(rows_sb), "\"target_insts\":5");
+  #assert !CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_SPIRV, true, true, spv_bytes[0..<21], "coax_u_head0", false, false, 5000, 2, false, em_sb2, rows_sb, msg_sb);
+  max_spv: [8192] u8;
+  CTET_sb_init(rows_sb);
+  #assert !CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_SPIRV, true, true, cast(string) max_spv[..], "coax_u_head0", false, false, 5000, 2, true, em_sb2, rows_sb, msg_sb) && CTP_contains(CTET_sb_view(rows_sb), "\"target_insts\":2048");
+  huge_spv: [8196] u8;
+  CTET_sb_init(rows_sb);
+  #assert !CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_SPIRV, true, true, cast(string) huge_spv[..], "coax_u_head0", false, false, 5000, 2, true, em_sb2, rows_sb, msg_sb) && CTP_contains(CTET_sb_view(rows_sb), "\"target_insts\":0");
+  ins_bad_spv := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.TRAP, type = CTIR_TypeTag.VOID, imm = 1 }];
+  pr_bad_spv := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.U8, param_count = 1, reg_start = 0, reg_count = 1, inst_start = 0, inst_count = 1 }];
+  m_bad_spv := CTIR_Module.{ procs = pr_bad_spv[..], insts = ins_bad_spv[..], reg_types = rt_su[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  #assert !CTVD_run_tv_step(nodes_h[..], m_bad_spv, sig_s, 0, CTP_TARGET_SPIRV, false, false, "", "h", false, false, 5000, 0, false, em_sb2, rows_sb, msg_sb) && CTET_sb_view(em_sb2) == "";
+  // PTX auto-emit (cu_dp4a on proc_name!) + PTX emit failure clears emit_sb + LLVM ext_art ok / !got_ext / tiny emit_sb
+  rt_dp := [3] CTIR_TypeTag.[CTIR_TypeTag.U32, CTIR_TypeTag.U32, CTIR_TypeTag.S32];
+  ins_dp := [1] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID, a = 2 }];
+  pr_dp := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.S32, param_count = 3, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 1 }];
+  m_dp := CTIR_Module.{ procs = pr_dp[..], insts = ins_dp[..], reg_types = rt_dp[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  sig_dp := CTP_ProcSig.{ ok = true, param_count = 3, ret_tag = CTIR_TypeTag.S32, ret_width = 32 };
+  sig_dp.param_tags[0] = CTIR_TypeTag.U32; sig_dp.param_tags[1] = CTIR_TypeTag.U32; sig_dp.param_tags[2] = CTIR_TypeTag.S32;
+  sig_dp.param_widths[0] = 32; sig_dp.param_widths[1] = 32; sig_dp.param_widths[2] = 32;
+  nodes_dp := [2] AG_Node.[AG_Node.{}, AG_Node.{ kind = AG_TAG_PROC, name = "cu_dp4a" }];
+  // Test PTX emit failure (tiny_em) resets emit_sb to empty!
+  tiny_em := CTET_StrBuf.{ buf = ebuf2[0..<12], pos = epos2[..] };
+  #assert !CTVD_run_tv_step(nodes_dp[..], m_dp, sig_dp, 1, CTP_TARGET_PTX, false, false, "", "cu_dp4a", false, false, 5000, 0, false, tiny_em, rows_sb, msg_sb) && CTET_sb_ok(tiny_em) && CTET_sb_view(tiny_em) == "";
+  // Valid PTX emit & verify + PTX use_ext_art=true with bad PTX (pins !use_ext_art && tgt==PTX):
+  #assert CTVD_run_tv_step(nodes_h[..], m_dp, sig_dp, 1, CTP_TARGET_PTX, false, false, "", "head0", false, false, 5000, 0, false, em_sb2, rows_sb, msg_sb) && CTP_contains(CTET_sb_view(em_sb2), ".entry head0");
+  #assert !CTVD_run_tv_step(nodes_h[..], m_dp, sig_dp, 1, CTP_TARGET_PTX, true, true, "broken ptx", "head0", false, false, 5000, 0, false, em_sb2, rows_sb, msg_sb);
+  // LLVM ext_art ok, !got_ext (even if ext_art is valid ll_s, pins got:=false!), and tiny_em overflow
+  #assert CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_LLVM, true, true, ll_s, "coax_u_head0", false, false, 5000, 2, false, em_sb2, rows_sb, msg_sb) && CTET_sb_view(em_sb2) == ll_s;
+  #assert !CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_LLVM, true, false, ll_s, "coax_u_head0", false, false, 5000, 2, false, em_sb2, rows_sb, msg_sb);
+  #assert !CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_LLVM, true, true, ll_s, "coax_u_head0", false, false, 5000, 2, false, tiny_em, rows_sb, msg_sb);
+  #assert !CTVD_run_tv_step(nodes_h[..], m_su, sig_s, 1, CTP_TARGET_LLVM, true, true, ll_s, "coax_u_head0", false, false, 0, 2, false, em_sb2, rows_sb, msg_sb) && CTP_contains(CTET_sb_view(msg_sb), "budget");
+  rt_fp := [3] CTIR_TypeTag.[CTIR_TypeTag.F32, CTIR_TypeTag.F32, CTIR_TypeTag.F32];
+  ins_fp := [2] CTIR_Inst.[CTIR_Inst.{ op = CTIR_Op.FADD, type = CTIR_TypeTag.F32, dst = 2, a = 0, b = 1 }, CTIR_Inst.{ op = CTIR_Op.RET, type = CTIR_TypeTag.VOID, a = 2 }];
+  pr_fp := [1] CTIR_Proc.[CTIR_Proc.{ ret_type = CTIR_TypeTag.F32, param_count = 2, reg_start = 0, reg_count = 3, inst_start = 0, inst_count = 2 }];
+  m_fp := CTIR_Module.{ procs = pr_fp[..], insts = ins_fp[..], reg_types = rt_fp[..], mem_slots = ms[0..<0], call_args = ca[0..<0] };
+  sig_fp := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.F32, ret_width = 32 };
+  sig_fp.param_tags[0] = CTIR_TypeTag.F32; sig_fp.param_tags[1] = CTIR_TypeTag.F32; sig_fp.param_widths[0] = 32; sig_fp.param_widths[1] = 32;
+  CTET_sb_init(rows_sb);
+  #assert CTVD_run_tv_step(nodes_h[..], m_fp, sig_fp, 1, CTP_TARGET_PTX, false, false, "", "head0", false, false, 5000, 3, true, em_sb2, rows_sb, msg_sb);
+  #assert CTP_starts_with(CTET_sb_view(rows_sb), "\n") && CTP_contains(CTET_sb_view(msg_sb), "-O3]");
+  #assert !CTVD_run_tv_step(nodes_h[..], m_fp, sig_fp, 1, CTP_TARGET_PTX, false, false, "", "head0", true, false, 5000, 3, false, em_sb2, rows_sb, msg_sb) && CTP_contains(CTET_sb_view(msg_sb), "fast-math");
+  #assert !CTVD_run_tv_step(nodes_h[..], m_fp, sig_fp, 1, CTP_TARGET_PTX, false, false, "", "head0", true, true, 5000, 3, false, em_sb2, rows_sb, msg_sb) && CTP_contains(CTET_sb_view(msg_sb), "return value") && !CTP_contains(CTET_sb_view(msg_sb), "mem[");
+  #assert !CTVD_run_tv_step(nodes_h[..], m_fp, sig_fp, 1, CTP_TARGET_SPIRV, false, false, "", "head0", true, false, 5000, 3, false, em_sb2, rows_sb, msg_sb) && CTP_contains(CTET_sb_view(msg_sb), "fast-math");
+}

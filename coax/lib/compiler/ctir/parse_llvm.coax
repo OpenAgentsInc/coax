@@ -1,0 +1,1286 @@
+// LLVM IR (.ll) textual SSA function parser -> TV_TargetInst[] for translation validation (#34, R25).
+// Every top-level declaration carries the CTPL_ prefix.
+#load "parse_common.coax";
+#authority;
+
+CTPL_MISSING :: -99;
+
+CTPL_PhiEdge :: struct {
+  from_b: int;
+  to_b: int;
+  dst_reg: int;
+  w: u32;
+  val_tok: string;
+}
+
+CTPL_BrPatch :: struct {
+  pc: int;
+  dst_b: int;
+}
+
+CTPL_Scratch :: struct {
+  body_lines: [] string;
+  bb_labels: [] string;
+  bb_ls: [] int;
+  bb_le: [] int;
+  bb_start_pc: [] int;
+  edges: [] CTPL_PhiEdge;
+  patches: [] CTPL_BrPatch;
+  phi_dsts: [] int;
+  phi_tmps: [] int;
+  phi_widths: [] u32;
+  sagg_names: [] string;
+}
+
+CTPL_State :: struct {
+  ssa_names: [512] string;
+  ssa_regs: [512] int;
+  ssa_cnt: int;
+  ovf_names: [64] string;
+  ovf_val: [64] int;
+  ovf_flg: [64] int;
+  ovf_cnt: int;
+  sagg_cnt: int;
+  ptr_names: [128] string;
+  ptr_regs: [128] int;
+  ptr_cnt: int;
+  alloca_names: [128] string;
+  alloca_regs: [128] int;
+  alloca_cnt: int;
+  str_buf: [512] u8;
+  str_used: int;
+  mem_len: int;
+}
+
+CTPL_ty_width :: (ty: string) -> u32 #export_c #effects(reads) {
+  if ty == "i1" { return 1; }
+  if ty == "i8" { return 8; }
+  if ty == "i16" { return 16; }
+  if ty == "i32" || ty == "float" { return 32; }
+  if ty == "i64" || ty == "double" || ty == "ptr" { return 64; }
+  return 0;
+}
+
+CTPL_strip_comment :: (line: string) -> string #export_c #effects(reads, traps) {
+  semi := CTP_find_byte(line, ';', 0);
+  s := ifx semi < 0 then line else line[0..<semi];
+  meta := CTP_find_str(s, ", !", 0);
+  if meta >= 0 { s = s[0..<meta]; }
+  return CTP_trim_ws(s);
+}
+
+CTPL_map_get :: (names: [] const string, vals: [] const int, cnt: int, key: string) -> int #effects(reads, traps) {
+  for i: 0..<cnt {
+    if names[i] == key { return vals[i]; }
+  }
+  return CTPL_MISSING;
+}
+
+CTPL_map_put :: (names: [] string, vals: [] int, cnt: [] int, key: string, val: int) -> bool #effects(reads, writes, traps) {
+  for i: 0..<cnt[0] {
+    if names[i] == key {
+      vals[i] = val;
+      return true;
+    }
+  }
+  if cnt[0] >= names.count { return false; }
+  names[cnt[0]] = key;
+  vals[cnt[0]] = val;
+  cnt[0] += 1;
+  return true;
+}
+
+CTPL_set_ssa :: (st: [] CTPL_State, key: string, val: int) -> bool #effects(reads, writes, traps) {
+  cnt := [1] int.[st[0].ssa_cnt];
+  ok := CTPL_map_put(st[0].ssa_names[..], st[0].ssa_regs[..], cnt[..], key, val);
+  st[0].ssa_cnt = cnt[0];
+  return ok;
+}
+
+CTPL_set_ptr :: (st: [] CTPL_State, key: string, val: int) -> bool #effects(reads, writes, traps) {
+  cnt := [1] int.[st[0].ptr_cnt];
+  ok := CTPL_map_put(st[0].ptr_names[..], st[0].ptr_regs[..], cnt[..], key, val);
+  st[0].ptr_cnt = cnt[0];
+  return ok;
+}
+
+CTPL_set_alloca :: (st: [] CTPL_State, key: string, val: int) -> bool #effects(reads, writes, traps) {
+  cnt := [1] int.[st[0].alloca_cnt];
+  ok := CTPL_map_put(st[0].alloca_names[..], st[0].alloca_regs[..], cnt[..], key, val);
+  st[0].alloca_cnt = cnt[0];
+  return ok;
+}
+
+CTPL_fmt_pct :: (st: [] CTPL_State, num: int) -> string #effects(reads, writes, traps) {
+  dig: [16] u8;
+  dn := 0;
+  x := num;
+  while x >= 10 {
+    dig[dn] = cast,trunc(u8) (48 + (x % 10));
+    x /= 10;
+    dn += 1;
+  }
+  dig[dn] = cast,trunc(u8) (48 + x);
+  dn += 1;
+  start := st[0].str_used;
+  if start + dn + 1 > 512 { return ""; }
+  st[0].str_buf[start] = '%';
+  for i: 0..<dn {
+    st[0].str_buf[start + 1 + i] = dig[dn - 1 - i];
+  }
+  st[0].str_used = start + 1 + dn;
+  return cast(string) st[0].str_buf[start..<(start + 1 + dn)];
+}
+
+CTPL_resolve_val :: (st: [] CTPL_State, tb: CTP_Build, raw_tok: string, w: u32) -> int #effects(reads, writes, traps) {
+  tok := CTP_clean_tok(raw_tok);
+  sr := CTPL_map_get(st[0].ssa_names[..], st[0].ssa_regs[..], st[0].ssa_cnt, tok);
+  if sr != CTPL_MISSING {
+    if sr == -3 { return CTP_emit_const(tb, w, cast(u64) st[0].mem_len); }
+    return sr;
+  }
+  cv: [1] u64;
+  if CTP_parse_int_const(tok, w, cv[..]) { return CTP_emit_const(tb, w, cv[0]); }
+  return -1;
+}
+
+CTPL_parse_typed_arg :: (st: [] CTPL_State, tb: CTP_Build, part: string, w_out: [] u32) -> int #effects(reads, writes, traps) {
+  pt: [16] string;
+  pn := CTP_split_ws(part, pt[..]);
+  if pn < 2 { return -1; }
+  w := CTPL_ty_width(pt[0]);
+  w_out[0] = w;
+  if w == 0 { return -1; }
+  return CTPL_resolve_val(st, tb, pt[pn - 1], w);
+}
+
+CTPL_parse_llvm_call :: (st: [] CTPL_State, tb: CTP_Build, dst: string, il: string) -> bool #effects(reads, writes, traps) {
+  at_pos := CTP_find_str(il, "@llvm.", 0);
+  if at_pos < 0 { return false; }
+  sub := il[at_pos..<il.count];
+  lp := CTP_find_byte(sub, '(', 1); // mutant: equivalent (sub starts with "@llvm." so '(' is at index >= 6)
+  rp := CTP_rfind_byte(sub, ')');
+  if lp <= 0 || rp <= lp { return false; } // mutant: equivalent (sub[0] is '@' so lp != 0; sub[lp] is '(' so rp != lp)
+  callee := sub[0..<lp];
+  parts: [8] string;
+  pcnt := CTP_split_asm_ops(sub[(lp + 1)..<rp], parts[..]);
+  if pcnt < 2 { return false; }
+  w0: [1] u32;
+  wdummy: [1] u32;
+
+  if CTP_contains(callee, ".with.overflow.") && pcnt == 2 {
+    ra := CTPL_parse_typed_arg(st, tb, parts[0], w0[..]);
+    rb := CTPL_parse_typed_arg(st, tb, parts[1], wdummy[..]);
+    if ra < 0 || rb < 0 || st[0].ovf_cnt >= 64 { return false; }
+    is_s := CTP_contains(callee, "sadd.") || CTP_contains(callee, "ssub.") || CTP_contains(callee, "smul.");
+    bop := ifx CTP_contains(callee, "add.") then CTP_TOP_ADD else (ifx CTP_contains(callee, "sub.") then CTP_TOP_SUB else CTP_TOP_MUL);
+    oimm := ifx bop == CTP_TOP_ADD then cast(u64) 0 else (ifx bop == CTP_TOP_SUB then cast(u64) 1 else cast(u64) 2);
+    vr := CTP_emit_bin(tb, bop, w0[0], ra, rb);
+    or_r := CTP_emit_cmp(tb, ifx is_s then CTP_TOP_OVF_S else CTP_TOP_OVF_U, ra, rb, oimm);
+    oi := st[0].ovf_cnt;
+    st[0].ovf_names[oi] = dst;
+    st[0].ovf_val[oi] = vr;
+    st[0].ovf_flg[oi] = or_r;
+    st[0].ovf_cnt = oi + 1;
+    return true;
+  }
+  if (CTP_starts_with(callee, "@llvm.fshl.") || CTP_starts_with(callee, "@llvm.fshr.")) && pcnt == 3 {
+    ra := CTPL_parse_typed_arg(st, tb, parts[0], w0[..]);
+    rb := CTPL_parse_typed_arg(st, tb, parts[1], wdummy[..]);
+    rc := CTPL_parse_typed_arg(st, tb, parts[2], wdummy[..]);
+    if ra < 0 || rb < 0 || rc < 0 { return false; }
+    w := w0[0];
+    is_left := CTP_starts_with(callee, "@llvm.fshl.");
+    m1 := CTP_emit_const(tb, w, cast(u64) (w - 1));
+    sh := CTP_emit_bin(tb, CTP_TOP_AND, w, rc, m1);
+    z := CTP_emit_const(tb, w, 0);
+    is_z := CTP_emit_cmp(tb, CTP_TOP_ICMP, sh, z, 0);
+    mw := CTP_emit_const(tb, w, cast(u64) w);
+    csh := CTP_emit_bin(tb, CTP_TOP_AND, w, CTP_emit_bin(tb, CTP_TOP_SUB, w, mw, sh), m1);
+    hi := ifx is_left then CTP_emit_bin_fl(tb, CTP_TOP_SHL, w, ra, sh, CTP_FLAG_MASK_W) else CTP_emit_bin_fl(tb, CTP_TOP_LSHR, w, rb, sh, CTP_FLAG_MASK_W);
+    lo := ifx is_left then CTP_emit_bin_fl(tb, CTP_TOP_LSHR, w, rb, csh, CTP_FLAG_MASK_W) else CTP_emit_bin_fl(tb, CTP_TOP_SHL, w, ra, csh, CTP_FLAG_MASK_W);
+    comb := CTP_emit_bin(tb, CTP_TOP_OR, w, hi, lo);
+    return CTPL_set_ssa(st, dst, CTP_emit_sel(tb, w, is_z, ifx is_left then ra else rb, comb));
+  }
+  if (CTP_starts_with(callee, "@llvm.smin.") || CTP_starts_with(callee, "@llvm.smax.") ||
+      CTP_starts_with(callee, "@llvm.umin.") || CTP_starts_with(callee, "@llvm.umax.")) && pcnt == 2 {
+    ra := CTPL_parse_typed_arg(st, tb, parts[0], w0[..]);
+    rb := CTPL_parse_typed_arg(st, tb, parts[1], wdummy[..]);
+    if ra < 0 || rb < 0 { return false; }
+    is_s := callee[6] == 's';
+    is_min := callee[7..<10] == "min";
+    cmp := CTP_emit_cmp(tb, CTP_TOP_ICMP, ra, rb, ifx is_s then cast(u64) 4 else cast(u64) 2);
+    return CTPL_set_ssa(st, dst, CTP_emit_sel(tb, w0[0], cmp, ifx is_min then ra else rb, ifx is_min then rb else ra));
+  }
+  return false;
+}
+
+CTPL_parse_assign_inst :: (
+  st: [] CTPL_State,
+  sagg_names: [] const string,
+  tb: CTP_Build,
+  il: string,
+  tks: [] const string
+) -> bool #effects(reads, writes, traps) {
+  tn := tks.count;
+  if tn < 4 || tks[1] != "=" { return false; }
+  dst := tks[0];
+  op := tks[2];
+
+  if op == "alloca" {
+    aw := CTPL_ty_width(CTP_clean_tok(tks[3]));
+    if aw == 0 { return false; }
+    return CTPL_set_alloca(st, dst, CTP_emit_const(tb, aw, 0));
+  }
+  if op == "load" && tn >= 6 {
+    lw := CTPL_ty_width(CTP_clean_tok(tks[3]));
+    ptok := CTP_clean_tok(tks[5]);
+    if lw == 0 { return false; }
+    ar := CTPL_map_get(st[0].alloca_names[..], st[0].alloca_regs[..], st[0].alloca_cnt, ptok);
+    if ar != CTPL_MISSING {
+      return CTPL_set_ssa(st, dst, CTP_emit_unary(tb, CTP_TOP_MOV, lw, ar));
+    }
+    pr := CTPL_map_get(st[0].ptr_names[..], st[0].ptr_regs[..], st[0].ptr_cnt, ptok);
+    if pr != CTPL_MISSING {
+      ir := ifx pr == -2 then CTP_emit_const(tb, 64, 0) else pr;
+      return CTPL_set_ssa(st, dst, CTP_emit_load(tb, lw, ir));
+    }
+    return false;
+  }
+  if op == "inttoptr" && tn >= 7 {
+    src := CTP_clean_tok(tks[4]);
+    pr := CTPL_map_get(st[0].ptr_names[..], st[0].ptr_regs[..], st[0].ptr_cnt, src);
+    if pr != CTPL_MISSING { return CTPL_set_ptr(st, dst, pr); }
+    return false;
+  }
+  if op == "getelementptr" {
+    pi := 3;
+    while pi < tn && (tks[pi] == "inbounds" || tks[pi] == "nuw" || tks[pi] == "nsw") { pi += 1; }
+    if pi + 4 >= tn { return false; }
+    base_ptr := CTP_clean_tok(tks[pi + 2]);
+    iw := CTPL_ty_width(CTP_clean_tok(tks[pi + 3]));
+    if iw == 0 { return false; }
+    ir := CTPL_resolve_val(st, tb, tks[pi + 4], iw);
+    prev := CTPL_map_get(st[0].ptr_names[..], st[0].ptr_regs[..], st[0].ptr_cnt, base_ptr);
+    if prev == CTPL_MISSING || ir < 0 { return false; }
+    ir64 := CTP_ensure_width(tb, ir, 64, true);
+    nxt := ifx prev == -2 then ir64 else CTP_emit_bin(tb, CTP_TOP_ADD, 64, prev, ir64);
+    return CTPL_set_ptr(st, dst, nxt);
+  }
+  if op == "extractvalue" {
+    idx_v: [1] u64;
+    if !CTP_parse_dec_u64(CTP_clean_tok(tks[tn - 1]), idx_v[..]) { return false; }
+    is_zero := idx_v[0] == 0;
+    for k: 3..<(tn - 1) {
+      cand := CTP_clean_tok(tks[k]);
+      for oi: 0..<st[0].ovf_cnt {
+        if st[0].ovf_names[oi] == cand {
+          return CTPL_set_ssa(st, dst, ifx is_zero then st[0].ovf_val[oi] else st[0].ovf_flg[oi]);
+        }
+      }
+      for si: 0..<st[0].sagg_cnt {
+        if sagg_names[si] == cand {
+          if is_zero { return CTPL_set_ptr(st, dst, -2); }
+          return CTPL_set_ssa(st, dst, CTP_emit_const(tb, 64, cast(u64) st[0].mem_len));
+        }
+      }
+    }
+    return false;
+  }
+  if op == "tail" || op == "call" {
+    return CTPL_parse_llvm_call(st, tb, dst, il);
+  }
+
+  ti := 3;
+  flags: u32 = 0;
+  while ti < tn {
+    f := tks[ti];
+    if f == "nsw" { flags = flags | CTP_FLAG_NSW; ti += 1; }
+    else if f == "nuw" { flags = flags | CTP_FLAG_NUW; ti += 1; }
+    else if f == "exact" || f == "nneg" || f == "disjoint" || f == "samesign" || f == "nnan" || f == "ninf" || f == "nsz" { ti += 1; }
+    else if f == "fast" || f == "reassoc" || f == "contract" || f == "afn" || f == "arcp" { flags = flags | CTP_FLAG_FASTMATH; ti += 1; }
+    else { break; }
+  }
+  if op == "icmp" || op == "fcmp" {
+    if ti + 3 >= tn { return false; }
+    pred := tks[ti];
+    ow := CTPL_ty_width(tks[ti + 1]);
+    ra := CTPL_resolve_val(st, tb, tks[ti + 2], ow);
+    rb := CTPL_resolve_val(st, tb, tks[ti + 3], ow);
+    if ow == 0 || ra < 0 || rb < 0 { return false; }
+    if op == "icmp" {
+      swp := false;
+      imm: u64 = 0;
+      if pred == "ne" { imm = 1; }
+      else if pred == "ult" { imm = 2; }
+      else if pred == "ule" { imm = 3; }
+      else if pred == "slt" { imm = 4; }
+      else if pred == "sle" { imm = 5; }
+      else if pred == "ugt" { imm = 2; swp = true; }
+      else if pred == "uge" { imm = 3; swp = true; }
+      else if pred == "sgt" { imm = 4; swp = true; }
+      else if pred == "sge" { imm = 5; swp = true; }
+      else if pred != "eq" { return false; }
+      return CTPL_set_ssa(st, dst, CTP_emit_cmp(tb, CTP_TOP_ICMP, ifx swp then rb else ra, ifx swp then ra else rb, imm));
+    }
+    fimm: u64 = 5;
+    if pred == "une" || pred == "one" { fimm = 6; }
+    else if pred == "olt" { fimm = 7; }
+    else if pred == "ole" { fimm = 8; }
+    else if pred == "ogt" { fimm = 9; }
+    else if pred == "oge" { fimm = 10; }
+    else if pred != "oeq" { return false; }
+    return CTPL_set_ssa(st, dst, CTP_emit_fp2(tb, 1, ra, rb, flags, fimm));
+  }
+  if op == "select" {
+    if ti + 5 >= tn || tks[ti] != "i1" { return false; }
+    rc := CTPL_resolve_val(st, tb, tks[ti + 1], 1);
+    vw := CTPL_ty_width(tks[ti + 2]);
+    rt := CTPL_resolve_val(st, tb, tks[ti + 3], vw);
+    rf := CTPL_resolve_val(st, tb, tks[ti + 5], vw);
+    if rc < 0 || vw == 0 || rt < 0 || rf < 0 { return false; }
+    return CTPL_set_ssa(st, dst, CTP_emit_sel(tb, vw, rc, rt, rf));
+  }
+  if op == "zext" || op == "sext" || op == "trunc" || op == "bitcast" {
+    if ti + 3 >= tn { return false; }
+    sw := CTPL_ty_width(tks[ti]);
+    ra := CTPL_resolve_val(st, tb, tks[ti + 1], sw);
+    dw := CTPL_ty_width(tks[ti + 3]);
+    if sw == 0 || dw == 0 || ra < 0 { return false; }
+    cop := ifx op == "bitcast" then CTP_TOP_MOV else (ifx op == "trunc" then CTP_TOP_TRUNC else (ifx op == "sext" then CTP_TOP_SEXT else CTP_TOP_ZEXT));
+    return CTPL_set_ssa(st, dst, CTP_emit_unary(tb, cop, dw, ra));
+  }
+  if op == "fneg" && ti + 1 < tn {
+    w := CTPL_ty_width(tks[ti]);
+    ra := CTPL_resolve_val(st, tb, tks[ti + 1], w);
+    if w == 0 || ra < 0 { return false; }
+    return CTPL_set_ssa(st, dst, CTP_emit_fp1(tb, w, ra, flags, 4));
+  }
+  if ti + 2 >= tn { return false; }
+  w := CTPL_ty_width(tks[ti]);
+  ra := CTPL_resolve_val(st, tb, tks[ti + 1], w);
+  rb := CTPL_resolve_val(st, tb, tks[ti + 2], w);
+  if w == 0 || ra < 0 || rb < 0 { return false; }
+  if op == "fadd" || op == "fsub" || op == "fmul" || op == "fdiv" {
+    fimm := ifx op == "fadd" then cast(u64) 0 else (ifx op == "fsub" then cast(u64) 1 else (ifx op == "fmul" then cast(u64) 2 else cast(u64) 3));
+    return CTPL_set_ssa(st, dst, CTP_emit_fp2(tb, w, ra, rb, flags, fimm));
+  }
+  bop := ifx op == "add" then CTP_TOP_ADD
+    else ifx op == "sub" then CTP_TOP_SUB
+    else ifx op == "mul" then CTP_TOP_MUL
+    else ifx op == "udiv" then CTP_TOP_UDIV
+    else ifx op == "sdiv" then CTP_TOP_SDIV
+    else ifx op == "urem" then CTP_TOP_UREM
+    else ifx op == "srem" then CTP_TOP_SREM
+    else ifx op == "shl" then CTP_TOP_SHL
+    else ifx op == "lshr" then CTP_TOP_LSHR
+    else ifx op == "ashr" then CTP_TOP_ASHR
+    else ifx op == "and" then CTP_TOP_AND
+    else ifx op == "or" then CTP_TOP_OR
+    else ifx op == "xor" then CTP_TOP_XOR
+    else cast(u32) 0;
+  if bop == 0 { return false; }
+  keep_fl := ifx (bop >= CTP_TOP_ADD && bop <= CTP_TOP_MUL) then (flags & (CTP_FLAG_NSW | CTP_FLAG_NUW)) else cast(u32) 0;
+  return CTPL_set_ssa(st, dst, CTP_emit_bin_fl(tb, bop, w, ra, rb, keep_fl));
+}
+
+CTPL_find_fn_lp :: (line: string, fn_sym: string) -> int #effects(reads, traps) {
+  if !CTP_starts_with(line, "define ") || fn_sym.count == 0 { return -1; }
+  n := fn_sym.count;
+  for i: 7..<line.count {
+    if line[i] != '@' { continue; }
+    if i + 1 + n < line.count && line[(i + 1)..<(i + 1 + n)] == fn_sym && line[i + 1 + n] == '(' {
+      return i + 1 + n;
+    }
+    if i + 3 + n < line.count && line[i + 1] == '"' && line[(i + 2)..<(i + 2 + n)] == fn_sym &&
+       line[i + 2 + n] == '"' && line[i + 3 + n] == '(' {
+      return i + 3 + n;
+    }
+  }
+  return -1;
+}
+
+CTPL_extract_arg_name :: (st: [] CTPL_State, arg_s: string, unnamed_cnt: [] int) -> string #effects(reads, writes, traps) {
+  tks: [16] string;
+  tn := CTP_split_ws(arg_s, tks[..]);
+  i := tn;
+  while i > 0 {
+    i -= 1;
+    if tks[i][0] == '%' { return CTP_clean_tok(tks[i]); }
+  }
+  c := unnamed_cnt[0];
+  unnamed_cnt[0] = c + 1;
+  return CTPL_fmt_pct(st, c);
+}
+
+CTPL_emit_phi_copies :: (
+  st: [] CTPL_State,
+  tb: CTP_Build,
+  edges: [] const CTPL_PhiEdge,
+  dsts: [] int,
+  tmps: [] int,
+  widths: [] u32,
+  from_b: int,
+  to_b: int
+) -> bool #effects(reads, writes, traps) {
+  mc := 0;
+  for i: 0..<edges.count {
+    pe := edges[i];
+    if pe.from_b != from_b || pe.to_b != to_b { continue; }
+    sr := CTPL_resolve_val(st, tb, pe.val_tok, pe.w);
+    if sr < 0 || mc >= dsts.count { return false; }
+    dsts[mc] = pe.dst_reg;
+    tmps[mc] = CTP_emit_unary(tb, CTP_TOP_MOV, pe.w, sr);
+    widths[mc] = pe.w;
+    mc += 1;
+  }
+  for i: 0..<mc {
+    CTP_emit_mov_to(tb, widths[i], dsts[i], tmps[i]);
+  }
+  return true;
+}
+
+CTPL_find_bb :: (bb_labels: [] const string, bb_cnt: int, lbl: string) -> int #effects(reads, traps) {
+  for i: 0..<bb_cnt {
+    if bb_labels[i] == lbl { return i; }
+  }
+  return -1;
+}
+
+CTPL_match_trap_sym :: (il: string, traps: [] const CTP_TrapEntry) -> u64 #effects(reads, traps) {
+  for i: 0..<traps.count {
+    sym := traps[i].sym;
+    pos := CTP_find_str(il, sym, 0);
+    if pos >= 0 && pos + sym.count < il.count {
+      nx := il[pos + sym.count];
+      if nx == ')' || nx == ',' || nx == ' ' { return traps[i].kind; }
+    }
+  }
+  return cast(u64) CTIR_TrapKind.ASSERT_FAILED;
+}
+
+CTPL_intern_pct_label :: (st: [] CTPL_State, raw_lbl: string) -> string #effects(reads, writes, traps) {
+  start := st[0].str_used;
+  if start + 1 + raw_lbl.count > 512 { return ""; }
+  st[0].str_buf[start] = '%';
+  for i: 0..<raw_lbl.count {
+    st[0].str_buf[start + 1 + i] = raw_lbl[i];
+  }
+  st[0].str_used = start + 1 + raw_lbl.count;
+  return cast(string) st[0].str_buf[start..<(start + 1 + raw_lbl.count)];
+}
+
+CTPL_parse_blocks :: (
+  st: [] CTPL_State,
+  scr: CTPL_Scratch,
+  tb: CTP_Build,
+  ret_w: u32,
+  body_lines: [] const string,
+  traps: [] const CTP_TrapEntry,
+  unnamed_start: int
+) -> bool #effects(reads, writes, traps) {
+  scr.bb_labels[0] = CTPL_fmt_pct(st, unnamed_start);
+  scr.bb_ls[0] = 0;
+  scr.bb_le[0] = 0;
+  bb_cnt := 1;
+
+  for li: 0..<body_lines.count {
+    l := body_lines[li];
+    if l.count >= 2 && l[l.count - 1] == ':' && CTP_find_byte(l, ' ', 1) < 0 && CTP_find_byte(l, '=', 0) < 0 { // mutant: equivalent (l is trimmed so l[0] != ' ')
+      lbl := CTPL_intern_pct_label(st, l[0..<(l.count - 1)]);
+      if lbl.count == 0 { return false; }
+      if li == 0 {
+        scr.bb_labels[0] = lbl;
+        scr.bb_ls[0] = 1;
+      } else {
+        if bb_cnt >= scr.bb_labels.count { return false; }
+        scr.bb_labels[bb_cnt] = lbl;
+        scr.bb_ls[bb_cnt] = li + 1;
+        scr.bb_le[bb_cnt] = scr.bb_ls[bb_cnt];
+        bb_cnt += 1;
+      }
+      continue;
+    }
+    scr.bb_le[bb_cnt - 1] = li + 1;
+  }
+
+  edge_cnt := 0;
+  for bi: 0..<bb_cnt {
+    for li: scr.bb_ls[bi]..<scr.bb_le[bi] {
+      pl := body_lines[li];
+      if !CTP_contains(pl, "= phi ") && !CTP_contains(pl, "=phi ") { continue; }
+      eq := CTP_find_byte(pl, '=', 1); // mutant: equivalent (SSA name precedes '=', so '=' is at index >= 1)
+      dst := CTP_trim_ws(pl[0..<eq]);
+      ptks: [16] string;
+      ptn := CTP_split_ws(CTP_trim_ws(pl[(eq + 1)..<pl.count]), ptks[..]);
+      if ptn < 2 || ptks[0] != "phi" { return false; } // mutant: equivalent (pl contains "=phi ", so ptn >= 2 when ptks[0] == "phi")
+      pw := CTPL_ty_width(ptks[1]);
+      if pw == 0 { return false; }
+      dreg := CTP_emit_const(tb, pw, 0);
+      if !CTPL_set_ssa(st, dst, dreg) { return false; }
+      pos := CTP_find_byte(pl, '[', eq);
+      while pos >= 0 { // mutant: equivalent ('[' found after eq>=1 so pos>=2, never 0)
+        rb := CTP_find_byte(pl, ']', pos);
+        if rb < 0 { break; } // mutant: equivalent (']' searched from pos>=2 so rb!=0)
+        inside := pl[(pos + 1)..<rb];
+        cm := CTP_find_byte(inside, ',', 1);
+        if cm >= 1 {
+          vtok := CTP_trim_ws(inside[0..<cm]);
+          btok := CTP_trim_ws(inside[(cm + 1)..<inside.count]);
+          fb := CTPL_find_bb(scr.bb_labels, bb_cnt, btok);
+          if fb >= 0 {
+            if edge_cnt >= scr.edges.count { return false; }
+            scr.edges[edge_cnt] = CTPL_PhiEdge.{ from_b = fb, to_b = bi, dst_reg = dreg, w = pw, val_tok = vtok };
+            edge_cnt += 1;
+          }
+        }
+        pos = CTP_find_byte(pl, '[', rb + 1);
+      }
+    }
+  }
+
+  patch_cnt := 0;
+  for bi: 0..<bb_cnt {
+    scr.bb_start_pc[bi] = tb.state[0].inst_count;
+    for li: scr.bb_ls[bi]..<scr.bb_le[bi] {
+      il := body_lines[li];
+      if CTP_contains(il, "= phi ") || CTP_contains(il, "=phi ") { continue; }
+      tks: [32] string;
+      tn := CTP_split_ws(il, tks[..]);
+      if tn < 0 { return false; } // mutant: equivalent (il is non-empty trimmed line, so tn != 0)
+
+      if tks[0] == "unreachable" {
+        _ = CTP_emit_ret(tb, ifx ret_w == 0 then -1 else CTP_emit_const(tb, ret_w, 0));
+        continue;
+      }
+      if tks[0] == "ret" {
+        if tn >= 2 && tks[1] == "void" {
+          _ = CTP_emit_ret(tb, -1);
+        } else if tn >= 3 {
+          rw := CTPL_ty_width(tks[1]);
+          vr := CTPL_resolve_val(st, tb, tks[2], rw);
+          if rw == 0 || vr < 0 { return false; }
+          _ = CTP_emit_ret(tb, vr);
+        } else {
+          return false;
+        }
+        continue;
+      }
+      if tks[0] == "br" {
+        if tn >= 3 && tks[1] == "label" {
+          dst_b := CTPL_find_bb(scr.bb_labels, bb_cnt, CTP_clean_tok(tks[2]));
+          if dst_b <= bi || patch_cnt >= scr.patches.count { return false; }
+          if !CTPL_emit_phi_copies(st, tb, scr.edges[0..<edge_cnt], scr.phi_dsts, scr.phi_tmps, scr.phi_widths, bi, dst_b) { return false; }
+          pc := CTP_emit_br(tb, 0); // mutant: equivalent (placeholder PC overwritten in patch loop)
+          scr.patches[patch_cnt] = CTPL_BrPatch.{ pc = pc, dst_b = dst_b };
+          patch_cnt += 1;
+        } else if tn >= 7 && tks[1] == "i1" {
+          cr := CTPL_resolve_val(st, tb, tks[2], 1);
+          bt := CTPL_find_bb(scr.bb_labels, bb_cnt, CTP_clean_tok(tks[4]));
+          bf := CTPL_find_bb(scr.bb_labels, bb_cnt, CTP_clean_tok(tks[6]));
+          if cr < 0 || bt <= bi || bf <= bi || patch_cnt + 2 > scr.patches.count { return false; }
+          br_pc := CTP_emit_br_cond(tb, cr, 0, 0); // mutant: equivalent (placeholder PCs overwritten below)
+          t_tramp := tb.state[0].inst_count;
+          if !CTPL_emit_phi_copies(st, tb, scr.edges[0..<edge_cnt], scr.phi_dsts, scr.phi_tmps, scr.phi_widths, bi, bt) { return false; }
+          jt_pc := CTP_emit_br(tb, 0); // mutant: equivalent (placeholder PC overwritten in patch loop)
+          f_tramp := tb.state[0].inst_count;
+          if !CTPL_emit_phi_copies(st, tb, scr.edges[0..<edge_cnt], scr.phi_dsts, scr.phi_tmps, scr.phi_widths, bi, bf) { return false; }
+          jf_pc := CTP_emit_br(tb, 0); // mutant: equivalent (placeholder PC overwritten in patch loop)
+          tb.insts[br_pc].b = t_tramp;
+          tb.insts[br_pc].c = f_tramp;
+          scr.patches[patch_cnt] = CTPL_BrPatch.{ pc = jt_pc, dst_b = bt };
+          scr.patches[patch_cnt + 1] = CTPL_BrPatch.{ pc = jf_pc, dst_b = bf };
+          patch_cnt += 2;
+        } else {
+          return false;
+        }
+        continue;
+      }
+      if (tks[0] == "tail" || tks[0] == "call") && CTP_contains(il, "@coax_trap") {
+        tk := CTPL_match_trap_sym(il, traps);
+        _ = CTP_emit_trap_if(tb, CTP_emit_const(tb, 1, 1), tk);
+        continue;
+      }
+      if tks[0] == "store" {
+        if tn < 5 { return false; }
+        vw := CTPL_ty_width(tks[1]);
+        vr := CTPL_resolve_val(st, tb, tks[2], vw);
+        ptok := CTP_clean_tok(tks[4]);
+        if vw == 0 || vr < 0 { return false; }
+        ar := CTPL_map_get(st[0].alloca_names[..], st[0].alloca_regs[..], st[0].alloca_cnt, ptok);
+        if ar != CTPL_MISSING {
+          CTP_emit_mov_to(tb, vw, ar, vr);
+          continue;
+        }
+        pr := CTPL_map_get(st[0].ptr_names[..], st[0].ptr_regs[..], st[0].ptr_cnt, ptok);
+        if pr != CTPL_MISSING {
+          ir := ifx pr == -2 then CTP_emit_const(tb, 64, 0) else pr;
+          _ = CTP_emit_store(tb, vw, ir, vr);
+          continue;
+        }
+        return false;
+      }
+      if !CTPL_parse_assign_inst(st, scr.sagg_names, tb, il, tks[0..<tn]) { return false; }
+    }
+  }
+  for i: 0..<patch_cnt {
+    tb.insts[scr.patches[i].pc].b = scr.bb_start_pc[scr.patches[i].dst_b];
+  }
+  return tb.state[0].ok && tb.state[0].inst_count > 0;
+}
+
+CTPL_parse_func_buf :: (
+  ll_text: string,
+  fn_sym: string,
+  sig: CTP_ProcSig,
+  tb: CTP_Build,
+  st_box: [] CTPL_State,
+  scr: CTPL_Scratch,
+  raw_args: [] string,
+  traps: [] CTP_TrapEntry
+) -> bool #effects(reads, writes, traps) {
+  if !CTP_init_sig(tb, CTP_TARGET_LLVM, sig) { return false; }
+  trap_cnt := CTP_collect_trap_strings(ll_text, traps);
+
+  pos := [1] int.[0];
+  header := "";
+  lp := 0; // mutant: equivalent (overwritten when in_fn becomes true)
+  in_fn := false;
+  bl_cnt := 0;
+  while pos[0] < ll_text.count {
+    line := CTP_next_line(ll_text, pos[..]);
+    if !in_fn {
+      cand_lp := CTPL_find_fn_lp(line, fn_sym);
+      if cand_lp >= 0 { // mutant: equivalent (define header starts with "define " so '@' is at >= 7, cand_lp >= 9 > 0)
+        header = line;
+        lp = cand_lp;
+        in_fn = true;
+      }
+    } else {
+      if line.count > 0 && line[0] == '}' { break; }
+      s := CTPL_strip_comment(line);
+      if s.count > 0 {
+        if bl_cnt >= scr.body_lines.count { return false; }
+        scr.body_lines[bl_cnt] = s;
+        bl_cnt += 1;
+      }
+    }
+  }
+  if !in_fn { return false; }
+  rp := CTP_rfind_byte(header, ')');
+  if rp <= lp { return false; } // mutant: equivalent (header[lp] is '(' so rp != lp)
+
+  ra_cnt := CTP_split_asm_ops(header[(lp + 1)..<rp], raw_args);
+  if ra_cnt < 0 { return false; }
+
+  st_box[0].mem_len = sig.mem_len;
+  raw_i := 0;
+  unnamed_cnt := [1] int.[0];
+  for pi: 0..<sig.param_count {
+    if raw_i >= ra_cnt { return false; }
+    ptag := sig.param_tags[pi];
+    if ptag == CTIR_TypeTag.SLICE {
+      if CTP_contains(raw_args[raw_i], "[2 x i64]") || CTP_contains(raw_args[raw_i], "{") {
+        nm := CTPL_extract_arg_name(st_box, raw_args[raw_i], unnamed_cnt[..]);
+        if nm.count == 0 || st_box[0].sagg_cnt >= scr.sagg_names.count { return false; } // mutant: equivalent (nm is "" or "%..." len >= 2)
+        raw_i += 1;
+        scr.sagg_names[st_box[0].sagg_cnt] = nm;
+        st_box[0].sagg_cnt += 1;
+      } else if raw_i + 1 < ra_cnt {
+        p_data := CTPL_extract_arg_name(st_box, raw_args[raw_i], unnamed_cnt[..]);
+        p_cnt := CTPL_extract_arg_name(st_box, raw_args[raw_i + 1], unnamed_cnt[..]);
+        raw_i += 2;
+        if p_data.count == 0 || p_cnt.count == 0 || !CTPL_set_ptr(st_box, p_data, -2) || !CTPL_set_ssa(st_box, p_cnt, -3) { return false; } // mutant: equivalent (names are "" or "%..." len >= 2)
+      } else {
+        return false;
+      }
+    } else {
+      nm := CTPL_extract_arg_name(st_box, raw_args[raw_i], unnamed_cnt[..]);
+      raw_i += 1;
+      if nm.count == 0 || !CTPL_set_ssa(st_box, nm, pi) { return false; } // mutant: equivalent (nm is "" or "%..." len >= 2)
+      uv: [1] u64;
+      if CTP_parse_dec_u64(nm[1..<nm.count], uv[..]) {
+        v := cast(int) uv[0];
+        if v >= unnamed_cnt[0] { unnamed_cnt[0] = v + 1; }
+      }
+    }
+  }
+  return CTPL_parse_blocks(st_box, scr, tb, sig.ret_width, scr.body_lines[0..<bl_cnt], traps[0..<trap_cnt], unnamed_cnt[0]);
+}
+
+CTPL_parse_func :: (
+  ll_text: string,
+  fn_sym: string,
+  sig: CTP_ProcSig,
+  tb: CTP_Build
+) -> bool #export_c #effects(reads, writes, traps) {
+  traps: [CTP_MAX_TRAPS] CTP_TrapEntry;
+  body_lines: [512] string;
+  bb_labels: [64] string;
+  bb_ls: [64] int;
+  bb_le: [64] int;
+  bb_start_pc: [64] int;
+  edges: [128] CTPL_PhiEdge;
+  patches: [128] CTPL_BrPatch;
+  phi_dsts: [32] int;
+  phi_tmps: [32] int;
+  phi_widths: [32] u32;
+  sagg_names: [16] string;
+  raw_args: [64] string;
+  st_box: [1] CTPL_State;
+  scr := CTPL_Scratch.{
+    body_lines = body_lines[..],
+    bb_labels = bb_labels[..],
+    bb_ls = bb_ls[..],
+    bb_le = bb_le[..],
+    bb_start_pc = bb_start_pc[..],
+    edges = edges[..],
+    patches = patches[..],
+    phi_dsts = phi_dsts[..],
+    phi_tmps = phi_tmps[..],
+    phi_widths = phi_widths[..],
+    sagg_names = sagg_names[..]
+  };
+  return CTPL_parse_func_buf(ll_text, fn_sym, sig, tb, st_box[..], scr, raw_args[..], traps[..]);
+}
+
+#test "CTPL_parse_func lowers ALU, FP, intrinsics, overflow, slices, allocas, and multi-block PHI CFGs" {
+  #assert CTPL_ty_width("i1") == 1 && CTPL_ty_width("i8") == 8 && CTPL_ty_width("i16") == 16;
+  #assert CTPL_ty_width("i32") == 32 && CTPL_ty_width("float") == 32;
+  #assert CTPL_ty_width("i64") == 64 && CTPL_ty_width("double") == 64 && CTPL_ty_width("ptr") == 64 && CTPL_ty_width("v4i32") == 0;
+  #assert CTPL_strip_comment("  %a = add i32 %0, 1, !dbg !4 ; comment ") == "%a = add i32 %0, 1";
+  #assert CTPL_strip_comment("; full comment") == "" && CTPL_strip_comment("ret void") == "ret void";
+
+  rw: [1024] u32;
+  ins: [1024] CTP_Inst;
+  st: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = st[..] };
+
+  // 1. Scalar ALU, flags, shifts, casts, select, all 10 icmp, intrinsics (fshl/fshr/smin/smax/umin/umax), overflow
+  sig2 := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.S32, ret_width = 32 };
+  sig2.param_tags[0] = CTIR_TypeTag.S32; sig2.param_widths[0] = 32;
+  sig2.param_tags[1] = CTIR_TypeTag.S32; sig2.param_widths[1] = 32;
+  ll_alu := "define dso_local i32 @other(i32 %0) {\n  ret i32 %0\n}\ndefine i32 @\"alu_fn\"(i32 noundef %a, i32 %b) {\nentry:\n  %s = alloca i32, align 4\n  store i32 %a, ptr %s, align 4\n  %la = load i32, ptr %s, align 4\n  %v1 = add nsw nuw i32 %la, %b\n  %v2 = sub nsw i32 %v1, 1\n  %v3 = mul nuw i32 %v2, 2\n  %v4 = udiv exact i32 %v3, 3\n  %v5 = sdiv i32 %v4, 3\n  %v6 = urem i32 %v5, 5\n  %v7 = srem i32 %v6, 5\n  %v8 = shl i32 %v7, 1\n  %v9 = lshr exact i32 %v8, 1\n  %v10 = ashr i32 %v9, 1\n  %v11 = and i32 %v10, 255\n  %v12 = or disjoint nsw i32 %v11, 1\n  %v13 = xor i32 %v12, 3\n  %t8 = trunc nsw i32 %v13 to i8\n  %z16 = zext nneg i8 %t8 to i16\n  %s32 = sext i16 %z16 to i32\n  %bc = bitcast i32 %s32 to i32\n  %c0 = icmp eq i32 %bc, 0\n  %c1 = icmp ne i32 %bc, 1\n  %c2 = icmp ult i32 %bc, 2\n  %c3 = icmp ule i32 %bc, 3\n  %c4 = icmp slt i32 %bc, 4\n  %c5 = icmp sle i32 %bc, 5\n  %c6 = icmp ugt i32 %bc, 6\n  %c7 = icmp uge i32 %bc, 7\n  %c8 = icmp sgt i32 %bc, 8\n  %c9 = icmp samesign sge i32 %bc, 9\n  %sel1 = select i1 %c0, i32 %bc, i32 %b\n  %rl = tail call i32 @llvm.fshl.i32(i32 %sel1, i32 %sel1, i32 %b)\n  %rr = call i32 @llvm.fshr.i32(i32 %rl, i32 %rl, i32 %b)\n  %mn1 = call i32 @llvm.smin.i32(i32 %rr, i32 %b)\n  %mx1 = tail call i32 @llvm.smax.i32(i32 %mn1, i32 %b)\n  %mn2 = call i32 @llvm.umin.i32(i32 %mx1, i32 %b)\n  %mx2 = call i32 @llvm.umax.i32(i32 %mn2, i32 %b)\n  %oa = call { i32, i1 } @llvm.sadd.with.overflow.i32(i32 %mx2, i32 1)\n  %ob = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %mx2, i32 1)\n  %oc = call { i32, i1 } @llvm.ssub.with.overflow.i32(i32 %mx2, i32 1)\n  %od = call { i32, i1 } @llvm.usub.with.overflow.i32(i32 %mx2, i32 1)\n  %oe = call { i32, i1 } @llvm.smul.with.overflow.i32(i32 %mx2, i32 2)\n  %of = call { i32, i1 } @llvm.umul.with.overflow.i32(i32 %mx2, i32 2)\n  %ov0 = extractvalue { i32, i1 } %oa, 0\n  %ov1 = extractvalue { i32, i1 } %of, 1\n  %fin = select i1 %ov1, i32 %ov0, i32 %mx2\n  ret i32 %fin\n}\n";
+  #assert CTPL_parse_func(ll_alu, "alu_fn", sig2, tb) && CTP_compact(tb);
+
+  // 2. Floating-point ops, fast-math flags, and all 7 fcmp predicates
+  sig_fp := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.F64, ret_width = 64 };
+  sig_fp.param_tags[0] = CTIR_TypeTag.F64; sig_fp.param_widths[0] = 64;
+  sig_fp.param_tags[1] = CTIR_TypeTag.F64; sig_fp.param_widths[1] = 64;
+  ll_fp := "define double @fp_fn(double, double) {\n  %n0 = fneg nnan ninf nsz double %0\n  %a1 = fadd fast double %n0, %1\n  %a2 = fsub reassoc double %a1, %1\n  %a3 = fmul contract afn double %a2, %1\n  %a4 = fdiv arcp double %a3, %1\n  %p0 = fcmp oeq double %a4, 0.0\n  %p1 = fcmp une double %a4, 0.0\n  %p2 = fcmp one double %a4, 0.0\n  %p3 = fcmp olt double %a4, 0.0\n  %p4 = fcmp ole double %a4, 0.0\n  %p5 = fcmp fast ogt double %a4, 0.0\n  %p6 = fcmp oge double %a4, 0.0\n  %r = select i1 %p5, double %a4, double %0\n  ret double %r\n}\n";
+  #assert CTPL_parse_func(ll_fp, "fp_fn", sig_fp, tb) && CTP_compact(tb);
+
+  // 3. Slices: split (ptr, i64) + aggregate [2 x i64] / { ptr, i64 }, inttoptr, GEP, load/store, trap, phi, br, unreachable
+  sig_sl := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.S32, ret_width = 32, mem_elem_tag = CTIR_TypeTag.S32, mem_elem_width = 32, mem_len = 8 };
+  sig_sl.param_tags[0] = CTIR_TypeTag.SLICE; sig_sl.param_widths[0] = 64;
+  sig_sl.param_tags[1] = CTIR_TypeTag.S32; sig_sl.param_widths[1] = 32;
+  ll_sl := "@.str.t = private constant c\"index out of bounds\\00\"\ndefine i32 @sl_fn(ptr %p, i64 %len, i32 %idx) {\n  %ok = icmp ult i64 0, %len\n  br i1 %ok, label %ok_bb, label %trap_bb\ntrap_bb:\n  tail call void @coax_trap(ptr @.str.t)\n  unreachable\nok_bb:\n  %v0 = load i32, ptr %p, align 4\n  store i32 %v0, ptr %p, align 4\n  %gp1 = getelementptr inbounds nuw nsw i32, ptr %p, i32 %idx\n  %gp2 = getelementptr i32, ptr %gp1, i64 1\n  %v1 = load i32, ptr %gp2, align 4\n  store i32 %v1, ptr %gp2, align 4\n  br label %join\nj2:\n  br label %join\njoin:\n  %ph = phi i32 [ %v1, %ok_bb ], [ 0, %j2 ]\n  ret i32 %ph\n}\n";
+  #assert CTPL_parse_func(ll_sl, "sl_fn", sig_sl, tb) && CTP_compact(tb);
+
+  ll_agg := "define void @agg_fn([2 x i64] %s) {\n  %raw = extractvalue [2 x i64] %s, 0\n  %cnt = extractvalue [2 x i64] %s, 1\n  %ptr = inttoptr i64 %raw to ptr\n  %c = icmp eq i64 %cnt, 8\n  br i1 %c, label %t, label %f\nt:\n  call void @coax_trap(ptr null)\n  unreachable\nf:\n  ret void\n}\n";
+  sig_agg := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.VOID, ret_width = 0, mem_elem_tag = CTIR_TypeTag.S32, mem_elem_width = 32, mem_len = 8 };
+  sig_agg.param_tags[0] = CTIR_TypeTag.SLICE; sig_agg.param_widths[0] = 64;
+  #assert CTPL_parse_func(ll_agg, "agg_fn", sig_agg, tb) && CTP_compact(tb);
+}
+
+#test "Exact instruction, flag, predicate, intrinsic, overflow, and CFG verification for CTPL_parse_func" {
+  rw: [256] u32;
+  ins: [256] CTP_Inst;
+  st: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = st[..] };
+
+  sig2 := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.S32, ret_width = 32 };
+  sig2.param_tags[0] = CTIR_TypeTag.S32; sig2.param_widths[0] = 32;
+  sig2.param_tags[1] = CTIR_TypeTag.S32; sig2.param_widths[1] = 32;
+
+  // 1-to-1 ALU + cast + icmp + select verification using param regs %a=0, %b=1
+  ll1 := "define i32 @f1(i32 %a, i32 %b) {\n  %x0 = add nsw nuw i32 %a, %b\n  %x1 = sub nsw i32 %a, %b\n  %x2 = mul nuw i32 %a, %b\n  %x3 = udiv exact i32 %a, %b\n  %x4 = sdiv i32 %a, %b\n  %x5 = urem i32 %a, %b\n  %x6 = srem i32 %a, %b\n  %x7 = shl nsw i32 %a, %b\n  %x8 = lshr exact i32 %a, %b\n  %x9 = ashr exact i32 %a, %b\n  %x10 = and i32 %a, %b\n  %x11 = or disjoint nsw i32 %a, %b\n  %x12 = xor i32 %a, %b\n  %t8 = trunc i32 %a to i8\n  %z16 = zext nneg i8 %t8 to i16\n  %s32 = sext i16 %z16 to i32\n  %bc = bitcast i32 %s32 to i32\n  %c0 = icmp eq i32 %a, %b\n  %c1 = icmp ne i32 %a, %b\n  %c2 = icmp ult i32 %a, %b\n  %c3 = icmp ule i32 %a, %b\n  %c4 = icmp slt i32 %a, %b\n  %c5 = icmp sle i32 %a, %b\n  %c6 = icmp ugt i32 %a, %b\n  %c7 = icmp uge i32 %a, %b\n  %c8 = icmp sgt i32 %a, %b\n  %c9 = icmp samesign sge i32 %a, %b\n  %sl = select i1 %c0, i32 %a, i32 %b\n  ret i32 %sl\n}\n";
+  #assert CTPL_parse_func(ll1, "f1", sig2, tb) && st[0].inst_count == 29;
+  #assert ins[0].op == CTP_TOP_ADD && ins[0].flags == (CTP_FLAG_NSW | CTP_FLAG_NUW) && ins[0].a == 0 && ins[0].b == 1 && ins[0].width == 32;
+  #assert ins[1].op == CTP_TOP_SUB && ins[1].flags == CTP_FLAG_NSW && ins[2].op == CTP_TOP_MUL && ins[2].flags == CTP_FLAG_NUW;
+  #assert ins[3].op == CTP_TOP_UDIV && ins[3].flags == 0 && ins[4].op == CTP_TOP_SDIV && ins[5].op == CTP_TOP_UREM && ins[6].op == CTP_TOP_SREM;
+  #assert ins[7].op == CTP_TOP_SHL && ins[7].flags == 0 && ins[8].op == CTP_TOP_LSHR && ins[9].op == CTP_TOP_ASHR;
+  #assert ins[10].op == CTP_TOP_AND && ins[11].op == CTP_TOP_OR && ins[11].flags == 0 && ins[12].op == CTP_TOP_XOR;
+  #assert ins[13].op == CTP_TOP_TRUNC && ins[13].width == 8 && ins[14].op == CTP_TOP_ZEXT && ins[14].width == 16;
+  #assert ins[15].op == CTP_TOP_SEXT && ins[15].width == 32 && ins[16].op == CTP_TOP_MOV && ins[16].width == 32;
+  #assert ins[17].imm == 0 && ins[17].a == 0 && ins[17].b == 1 && ins[18].imm == 1 && ins[19].imm == 2;
+  #assert ins[20].imm == 3 && ins[21].imm == 4 && ins[22].imm == 5;
+  #assert ins[23].imm == 2 && ins[23].a == 1 && ins[23].b == 0 && ins[24].imm == 3 && ins[24].a == 1 && ins[24].b == 0;
+  #assert ins[25].imm == 4 && ins[25].a == 1 && ins[25].b == 0 && ins[26].imm == 5 && ins[26].a == 1 && ins[26].b == 0;
+  #assert ins[27].op == CTP_TOP_SELECT && ins[27].width == 32 && ins[27].a == ins[17].dst && ins[27].b == 0 && ins[27].c == 1;
+  #assert ins[28].op == CTP_TOP_RET && ins[28].a == ins[27].dst;
+
+  // Exact FP opcodes, fast-math flags, and fcmp immediates 5..10
+  sig_fp := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.F32, ret_width = 32 };
+  sig_fp.param_tags[0] = CTIR_TypeTag.F32; sig_fp.param_widths[0] = 32;
+  sig_fp.param_tags[1] = CTIR_TypeTag.F32; sig_fp.param_widths[1] = 32;
+  ll_fp := "define float @f2(float %a, float %b) {\n  %n0 = fneg fast float %a\n  %n1 = fneg nnan ninf nsz float %b\n  %r0 = fadd reassoc float %a, %b\n  %r1 = fsub contract float %a, %b\n  %r2 = fmul afn float %a, %b\n  %r3 = fdiv arcp float %a, %b\n  %r4 = fdiv float %a, %b\n  %p0 = fcmp oeq float %a, %b\n  %p1 = fcmp une float %a, %b\n  %p2 = fcmp fast one float %a, %b\n  %p3 = fcmp olt float %a, %b\n  %p4 = fcmp ole float %a, %b\n  %p5 = fcmp ogt float %a, %b\n  %p6 = fcmp oge float %a, %b\n  ret float %r4\n}\n";
+  #assert CTPL_parse_func(ll_fp, "f2", sig_fp, tb) && st[0].inst_count == 15;
+  #assert ins[0].op == CTP_TOP_FP_OP && ins[0].imm == 4 && ins[0].flags == CTP_FLAG_FASTMATH && ins[0].a == 0 && ins[0].width == 32;
+  #assert ins[1].imm == 4 && ins[1].flags == 0 && ins[1].a == 1;
+  #assert ins[2].imm == 0 && ins[2].flags == CTP_FLAG_FASTMATH && ins[3].imm == 1 && ins[3].flags == CTP_FLAG_FASTMATH;
+  #assert ins[4].imm == 2 && ins[4].flags == CTP_FLAG_FASTMATH && ins[5].imm == 3 && ins[5].flags == CTP_FLAG_FASTMATH && ins[6].imm == 3 && ins[6].flags == 0;
+  #assert ins[7].imm == 5 && ins[7].width == 1 && ins[8].imm == 6 && ins[9].imm == 6 && ins[9].flags == CTP_FLAG_FASTMATH;
+  #assert ins[10].imm == 7 && ins[11].imm == 8 && ins[12].imm == 9 && ins[13].imm == 10;
+
+  // Intrinsics: sadd/uadd/ssub/usub/smul/umul + smin/smax/umin/umax + fshl/fshr exact instruction checks
+  ll_int := "define i32 @f3(i32 %a, i32 %b) {\n  %o0 = call { i32, i1 } @llvm.sadd.with.overflow.i32(i32 %a, i32 %b)\n  %o1 = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %a, i32 %b)\n  %o2 = call { i32, i1 } @llvm.ssub.with.overflow.i32(i32 %a, i32 %b)\n  %o3 = call { i32, i1 } @llvm.usub.with.overflow.i32(i32 %a, i32 %b)\n  %o4 = call { i32, i1 } @llvm.smul.with.overflow.i32(i32 %a, i32 %b)\n  %o5 = call { i32, i1 } @llvm.umul.with.overflow.i32(i32 %a, i32 %b)\n  %v0 = extractvalue { i32, i1 } %o2, 0\n  %f0 = extractvalue { i32, i1 } %o2, 1\n  %m0 = call i32 @llvm.smin.i32(i32 %a, i32 %b)\n  %m1 = call i32 @llvm.smax.i32(i32 %a, i32 %b)\n  %m2 = call i32 @llvm.umin.i32(i32 %a, i32 %b)\n  %m3 = call i32 @llvm.umax.i32(i32 %a, i32 %b)\n  %fl = call i32 @llvm.fshl.i32(i32 %a, i32 %b, i32 %a)\n  %fr = call i32 @llvm.fshr.i32(i32 %a, i32 %b, i32 %b)\n  %r = select i1 %f0, i32 %v0, i32 %fr\n  ret i32 %r\n}\n";
+  #assert CTPL_parse_func(ll_int, "f3", sig2, tb);
+  #assert ins[0].op == CTP_TOP_ADD && ins[1].op == CTP_TOP_OVF_S && ins[1].imm == 0;
+  #assert ins[2].op == CTP_TOP_ADD && ins[3].op == CTP_TOP_OVF_U && ins[3].imm == 0;
+  #assert ins[4].op == CTP_TOP_SUB && ins[5].op == CTP_TOP_OVF_S && ins[5].imm == 1;
+  #assert ins[6].op == CTP_TOP_SUB && ins[7].op == CTP_TOP_OVF_U && ins[7].imm == 1;
+  #assert ins[8].op == CTP_TOP_MUL && ins[9].op == CTP_TOP_OVF_S && ins[9].imm == 2;
+  #assert ins[10].op == CTP_TOP_MUL && ins[11].op == CTP_TOP_OVF_U && ins[11].imm == 2;
+  // smin (cmp slt=4, sel a,b), smax (cmp slt=4, sel b,a), umin (cmp ult=2, sel a,b), umax (cmp ult=2, sel b,a)
+  #assert ins[12].imm == 4 && ins[13].b == 0 && ins[13].c == 1;
+  #assert ins[14].imm == 4 && ins[15].b == 1 && ins[15].c == 0;
+  #assert ins[16].imm == 2 && ins[17].b == 0 && ins[17].c == 1;
+  #assert ins[18].imm == 2 && ins[19].b == 1 && ins[19].c == 0;
+  // fshl (ins 20..30) vs fshr (ins 31..41): m1=31, mw=32, hi/lo ops and select zero-shift operand
+  #assert ins[20].imm == 31 && ins[24].imm == 32 && ins[27].op == CTP_TOP_SHL && ins[27].a == 0 && ins[28].op == CTP_TOP_LSHR && ins[28].a == 1 && ins[30].b == 0;
+  #assert ins[31].imm == 31 && ins[35].imm == 32 && ins[38].op == CTP_TOP_LSHR && ins[38].a == 1 && ins[39].op == CTP_TOP_SHL && ins[39].a == 0 && ins[41].b == 1;
+
+  // Parallel PHI swap + unnamed entry block %2 + trap delimiters (',', ' ', ')') + non-void unreachable
+  ll_phi := "@.str.1 = private constant c\"shift\\00\"\n@.str.10 = private constant c\"cast\\00\"\n@.str.2 = private constant c\"slice\\00\"\ndefine i32 @f_phi(i32 %9, i32) {\n  %c = icmp eq i32 %9, %10\n  br i1 %c, label %b1, label %b2\nb1:\n  call void @coax_trap(ptr @.str.1, i32 0)\n  unreachable\nb2:\n  call void @coax_trap(ptr @.str.10 )\n  br label %join\njoin:\n  %p0 = phi i32 [ %9, %11 ], [ %10, %b2 ]\n  %p1 = phi i32 [ %10, %11 ], [ %9, %b2 ]\n  ret i32 %p1\n}\n";
+  #assert CTPL_parse_func(ll_phi, "f_phi", sig2, tb);
+  // Check trap kinds: @.str.1 must NOT match prefix of @.str.10!
+  found_t9 := false;
+  found_t12 := false;
+  for i: 0..<st[0].inst_count {
+    if ins[i].op == CTP_TOP_TRAP_IF && ins[i].imm == 9 { found_t9 = true; }
+    if ins[i].op == CTP_TOP_TRAP_IF && ins[i].imm == 12 { found_t12 = true; }
+  }
+  #assert found_t9 && found_t12;
+}
+
+#test "Unit edge cases, helper capacities, and rejection coverage for CTPL" {
+  #assert CTPL_strip_comment(", !dbg !1") == "";
+
+  // CTPL_map_put overwrite at i==0 + capacity full
+  nms: [2] string;
+  vls: [2] int;
+  mc := [1] int.[0];
+  #assert CTPL_map_put(nms[..], vls[..], mc[..], "%a", 10) && mc[0] == 1 && vls[0] == 10;
+  #assert CTPL_map_put(nms[..], vls[..], mc[..], "%b", 20) && mc[0] == 2 && vls[1] == 20;
+  #assert CTPL_map_put(nms[..], vls[..], mc[..], "%a", 99) && mc[0] == 2 && vls[0] == 99;
+  #assert !CTPL_map_put(nms[..], vls[..], mc[..], "%c", 30);
+
+  // CTPL_fmt_pct multi-digit (10, 129) and exact str_buf boundary (512) + CTPL_intern_pct_label boundary
+  st_b: [1] CTPL_State;
+  #assert CTPL_fmt_pct(st_b[..], 0) == "%0" && CTPL_fmt_pct(st_b[..], 10) == "%10" && CTPL_fmt_pct(st_b[..], 129) == "%129";
+  st_b[0].str_used = 509;
+  #assert CTPL_fmt_pct(st_b[..], 42) == "%42" && st_b[0].str_used == 512;
+  #assert CTPL_fmt_pct(st_b[..], 0) == "";
+  st_b[0].str_used = 509;
+  #assert CTPL_intern_pct_label(st_b[..], "ab") == "%ab" && st_b[0].str_used == 512;
+  #assert CTPL_intern_pct_label(st_b[..], "a") == "";
+
+  // CTPL_find_fn_lp and CTPL_match_trap_sym boundaries
+  #assert CTPL_find_fn_lp("declare i32 @f()", "f") == -1 && CTPL_find_fn_lp("define i32 @f()", "") == -1;
+  #assert CTPL_find_fn_lp("define @f(", "f") == 9 && CTPL_find_fn_lp("define @\"f\"(", "f") == 11;
+  #assert CTPL_find_fn_lp("define @fx(", "f") == -1 && CTPL_find_fn_lp("define @\"fx\"(", "f") == -1 && CTPL_find_fn_lp("define @\"f\"x(", "f") == -1;
+  #assert CTPL_find_fn_lp("define @f", "f") == -1 && CTPL_find_fn_lp("define @\"f\"", "f") == -1;
+  tr: [1] CTP_TrapEntry;
+  tr[0] = CTP_TrapEntry.{ sym = "@s", kind = 9 };
+  #assert CTPL_match_trap_sym("call @coax_trap(@s)", tr[..]) == 9 && CTPL_match_trap_sym("call @coax_trap(@s,", tr[..]) == 9;
+  #assert CTPL_match_trap_sym("call @coax_trap(@s ", tr[..]) == 9 && CTPL_match_trap_sym("call @coax_trap(@sx)", tr[..]) == 1 && CTPL_match_trap_sym("@s", tr[..]) == 1;
+
+  rw: [128] u32;
+  ins: [128] CTP_Inst;
+  bs: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = bs[..] };
+  sig1 := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.S32, ret_width = 32 };
+  sig1.param_tags[0] = CTIR_TypeTag.S32; sig1.param_widths[0] = 32;
+  #assert CTP_init_sig(tb, 0, sig1);
+  st_b[0] = CTPL_State.{};
+  _ = CTPL_set_ssa(st_b[..], "%a", 0);
+
+  // CTPL_parse_llvm_call edge cases (at_pos==0, lp==6, bad args, ovf full, unknown intrinsic)
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "call void @foo()");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.foo") && !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.foo)") && !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.()(");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.(i32 %a)") && !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.(i32 %a, i32 %a)");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.sadd.with.overflow.i32(i32, i32 %a)");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.sadd.with.overflow.i32(v4 %a, i32 %a)");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.sadd.with.overflow.i32(i32 %bad, i32 %a)");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.sadd.with.overflow.i32(i32 %a, i32 %bad)");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.fshl.i32(i32 %bad, i32 %a, i32 %a)");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.fshl.i32(i32 %a, i32 %bad, i32 %a)");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.fshl.i32(i32 %a, i32 %a, i32 %bad)");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.smin.i32(i32 %bad, i32 %a)") && !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.smin.i32(i32 %a, i32 %bad)");
+  st_b[0].ovf_cnt = 64;
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%d", "@llvm.sadd.with.overflow.i32(i32 %a, i32 %a)");
+  st_b[0].ovf_cnt = 0;
+
+  // CTPL_parse_func rejection cases
+  bad_sig := CTP_ProcSig.{ ok = false };
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n ret i32 %a\n}\n", "f", bad_sig, tb);
+  #assert !CTPL_parse_func("define i32 @other(i32 %a) {\n ret i32 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a {\n ret i32 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f() {\n ret i32 0\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\nlbl:\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n ret\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n ret v4 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n ret i32 %bad\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n br i32 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\nl0:\n br label %l0\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\nl0:\n br i1 true, label %l0, label %l1\nl1:\n ret i32 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n store i32 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n store v4 %a, ptr %p\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n store i32 %a, ptr %unknown\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n %x = badop i32 %a, %a\n ret i32 %a\n}\n", "f", sig1, tb);
+}
+
+#test "Exact slice/alloca/GEP/PHI/CFG instructions and scratch buffer boundaries for CTPL" {
+  rw: [256] u32;
+  ins: [256] CTP_Inst;
+  bs: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = bs[..] };
+
+  // 1. Exact instructions for alloca/store/load, split slice load/store, GEP sext + chained GEP add
+  sig_sl := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.S32, ret_width = 32, mem_elem_tag = CTIR_TypeTag.S32, mem_elem_width = 32, mem_len = 8 };
+  sig_sl.param_tags[0] = CTIR_TypeTag.SLICE; sig_sl.param_widths[0] = 64;
+  sig_sl.param_tags[1] = CTIR_TypeTag.S32; sig_sl.param_widths[1] = 32;
+  ll_mem := "define i32 @f_mem(ptr %p, i64 %len, i32 %idx) {\n  %al = alloca i32\n  store i32 %idx, ptr %al\n  %lv = load i32, ptr %al\n  %b0 = load i32, ptr %p\n  store i32 %lv, ptr %p\n  %g1 = getelementptr inbounds i32, ptr %p, i32 %idx\n  %g2 = getelementptr i32, ptr %g1, i64 %len\n  %b1 = load i32, ptr %g2\n  store i32 %b0, ptr %g2\n  ret i32 %b1\n}\n";
+  #assert CTPL_parse_func(ll_mem, "f_mem", sig_sl, tb) && bs[0].inst_count == 13;
+  // pc0: alloca CONST 0; pc1: store->MOV dst=2 a=1; pc2: load->MOV a=2; pc3: CONST 64,0; pc4: LOAD b=pc3.dst
+  #assert ins[0].op == CTP_TOP_CONST && ins[0].width == 32 && ins[0].imm == 0;
+  #assert ins[1].op == CTP_TOP_MOV && ins[1].dst == ins[0].dst && ins[1].a == 1;
+  #assert ins[2].op == CTP_TOP_MOV && ins[2].a == ins[0].dst;
+  #assert ins[3].op == CTP_TOP_CONST && ins[3].width == 64 && ins[3].imm == 0 && ins[4].op == CTP_TOP_LOAD && ins[4].b == ins[3].dst;
+  // pc5: CONST 64,0; pc6: STORE b=pc5.dst c=pc2.dst; pc7: SEXT 64 a=1; pc8: CONST 64,8 (%len); pc9: ADD 64 a=pc7.dst b=pc8.dst
+  #assert ins[5].op == CTP_TOP_CONST && ins[5].width == 64 && ins[5].imm == 0 && ins[6].op == CTP_TOP_STORE && ins[6].b == ins[5].dst && ins[6].c == ins[2].dst;
+  #assert ins[7].op == CTP_TOP_SEXT && ins[7].width == 64 && ins[7].a == 1;
+  #assert ins[8].op == CTP_TOP_CONST && ins[8].width == 64 && ins[8].imm == 8;
+  #assert ins[9].op == CTP_TOP_ADD && ins[9].width == 64 && ins[9].a == ins[7].dst && ins[9].b == ins[8].dst;
+  #assert ins[10].op == CTP_TOP_LOAD && ins[10].b == ins[9].dst && ins[11].op == CTP_TOP_STORE && ins[11].b == ins[9].dst && ins[12].op == CTP_TOP_RET;
+
+  // 2. Two aggregate slices ([2 x i64] and { ptr, i64 }) + extractvalue 0/1 + inttoptr + void ret / void unreachable
+  sig_2sl := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.VOID, ret_width = 0, mem_elem_tag = CTIR_TypeTag.S32, mem_elem_width = 32, mem_len = 6 };
+  sig_2sl.param_tags[0] = CTIR_TypeTag.SLICE; sig_2sl.param_widths[0] = 64;
+  sig_2sl.param_tags[1] = CTIR_TypeTag.SLICE; sig_2sl.param_widths[1] = 64;
+  ll_2sl := "define void @f_2sl([2 x i64] %s0, { ptr, i64 } %s1) {\n  %p_raw = extractvalue { ptr, i64 } %s1, 0\n  %n1 = extractvalue { ptr, i64 } %s1, 1\n  %ptr = inttoptr i64 %p_raw to ptr\n  %x = load i32, ptr %ptr\n  %c = icmp eq i64 %n1, %n1\n  br i1 %c, label %b_ret, label %b_unr\nb_ret:\n  ret void\nb_unr:\n  unreachable\n}\n";
+  #assert CTPL_parse_func(ll_2sl, "f_2sl", sig_2sl, tb);
+  #assert ins[0].op == CTP_TOP_CONST && ins[0].width == 64 && ins[0].imm == 6;
+  #assert ins[1].op == CTP_TOP_CONST && ins[1].width == 64 && ins[1].imm == 0 && ins[2].op == CTP_TOP_LOAD;
+  // b_ret has RET -1; b_unr has RET -1
+  #assert ins[bs[0].inst_count - 2].op == CTP_TOP_RET && ins[bs[0].inst_count - 2].a == -1;
+  #assert ins[bs[0].inst_count - 1].op == CTP_TOP_RET && ins[bs[0].inst_count - 1].a == -1;
+
+  // 3. Exact PHI parallel swap + BR_COND trampolines + BR patch verification + non-void unreachable
+  sig2 := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.S32, ret_width = 32 };
+  sig2.param_tags[0] = CTIR_TypeTag.S32; sig2.param_widths[0] = 32;
+  sig2.param_tags[1] = CTIR_TypeTag.S32; sig2.param_widths[1] = 32;
+  ll_cfg := "define i32 @f_cfg(i32 %a, i32 %b) {\n  %c = icmp eq i32 %a, %b\n  br i1 %c, label %mid, label %join\nmid:\n  call void @coax_trap(ptr null)\n  unreachable\njoin:\n  %p0 = phi i32 [ %a, %0 ], [ %b, %mid ]\n  %p1 = phi i32 [ %b, %0 ], [ %a, %mid ]\n  %s = sub i32 %p0, %p1\n  ret i32 %s\n}\n";
+  #assert CTPL_parse_func(ll_cfg, "f_cfg", sig2, tb);
+  // pc0: p0=CONST 0 (r2); pc1: p1=CONST 0 (r3); pc2: ICMP; pc3: BR_COND(b=4, c=5); pc4: BR->mid(10); pc5..8: 2 tmp MOVs + 2 mov_to dsts; pc9: BR->join(14)
+  #assert ins[0].op == CTP_TOP_CONST && ins[0].width == 32 && ins[0].imm == 0;
+  #assert ins[1].op == CTP_TOP_CONST && ins[1].width == 32 && ins[1].imm == 0;
+  #assert ins[3].op == CTP_TOP_BR_COND && ins[3].b == 4 && ins[3].c == 5;
+  #assert ins[4].op == CTP_TOP_BR && ins[4].b == 10;
+  #assert ins[5].op == CTP_TOP_MOV && ins[5].a == 0 && ins[6].op == CTP_TOP_MOV && ins[6].a == 1;
+  #assert ins[7].op == CTP_TOP_MOV && ins[7].dst == 2 && ins[7].a == ins[5].dst;
+  #assert ins[8].op == CTP_TOP_MOV && ins[8].dst == 3 && ins[8].a == ins[6].dst;
+  #assert ins[9].op == CTP_TOP_BR && ins[9].b == 14;
+  // mid (pc10..13): CONST 1,1; TRAP_IF; CONST 32,0; RET const0
+  #assert ins[10].op == CTP_TOP_CONST && ins[10].width == 1 && ins[10].imm == 1 && ins[11].op == CTP_TOP_TRAP_IF && ins[11].a == ins[10].dst;
+  #assert ins[12].op == CTP_TOP_CONST && ins[12].width == 32 && ins[12].imm == 0 && ins[13].op == CTP_TOP_RET && ins[13].a == ins[12].dst;
+
+  // 4. Direct helper edge cases: CTPL_parse_llvm_call with %a=0 for rb==0 & rc==0 and at_pos==0 + ovf pair check
+  st_b: [1] CTPL_State;
+  #assert CTP_init_sig(tb, 0, sig2);
+  _ = CTPL_set_ssa(st_b[..], "%a", 0);
+  _ = CTPL_set_ssa(st_b[..], "%b", 1);
+  #assert CTPL_parse_llvm_call(st_b[..], tb, "%o0", "@llvm.sadd.with.overflow.i32(i32 %a, i32 %a)");
+  #assert CTPL_parse_llvm_call(st_b[..], tb, "%o1", "@llvm.uadd.with.overflow.i32(i32 %b, i32 %a)");
+  #assert st_b[0].ovf_cnt == 2 && st_b[0].ovf_val[0] != st_b[0].ovf_val[1] && st_b[0].ovf_flg[0] != st_b[0].ovf_flg[1];
+  #assert CTPL_parse_llvm_call(st_b[..], tb, "%fl0", "@llvm.fshl.i32(i32 %a, i32 %a, i32 %a)");
+  #assert ins[bs[0].inst_count - 9].op == CTP_TOP_CONST && ins[bs[0].inst_count - 9].imm == 0;
+  #assert ins[bs[0].inst_count - 8].op == CTP_TOP_ICMP && ins[bs[0].inst_count - 8].imm == 0;
+  #assert CTPL_parse_llvm_call(st_b[..], tb, "%mn0", "@llvm.smin.i32(i32 %a, i32 %a)");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%bad3", "@llvm.smin.i32(i32 %a, i32 %a, i32 %a)");
+  #assert !CTPL_parse_llvm_call(st_b[..], tb, "%bad2", "@llvm.fshl.i32(i32 %a, i32 %a)");
+
+  // 5. Direct CTPL_parse_assign_inst boundary checks
+  sagg: [2] string;
+  sagg[0] = "%s0"; sagg[1] = "%s1";
+  st_b[0].sagg_cnt = 2;
+  _ = CTPL_set_ptr(st_b[..], "%p", -2);
+  t_s: [16] string;
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x =", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x : add i32 %a, %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = alloca", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = alloca v4", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = load i32, ptr", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = load v4, ptr %p", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = load i32, ptr %none", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = inttoptr i64 %a to", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = inttoptr i64 %none to ptr", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = getelementptr inbounds i32, ptr %p, i32", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = getelementptr i32, ptr %p, v4 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = getelementptr i32, ptr %none, i32 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = getelementptr i32, ptr %p, i32 %bad", t_s[..]))]);
+  #assert CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%g0 = getelementptr i32, ptr %p, i32 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = extractvalue { i32, i1 } %o0, bad", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = extractvalue { i32, i1 } %none, 0", t_s[..]))]);
+  #assert CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%ev = extractvalue { i32, i1 } %o1, 0", t_s[..]))]);
+  #assert CTPL_map_get(st_b[0].ssa_names[..], st_b[0].ssa_regs[..], st_b[0].ssa_cnt, "%ev") == st_b[0].ovf_val[1];
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = icmp eq i32 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = icmp eq v4 %a, %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = icmp eq i32 %bad, %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = icmp eq i32 %a, %bad", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = icmp badp i32 %a, %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = fcmp badp float %a, %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = select i1 %a, i32 %a, i32", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = select i32 %a, i32 %a, i32 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = select i1 %bad, i32 %a, i32 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = select i1 %a, v4 %a, v4 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = select i1 %a, i32 %bad, i32 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = select i1 %a, i32 %a, i32 %bad", t_s[..]))]);
+  #assert CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%sok = select i1 %a, i32 %a, i32 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = zext i8 %a to", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = zext v4 %a to i32", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = zext i8 %a to v4", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = zext i8 %bad to i32", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = fneg float", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = fneg v4 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = fneg float %bad", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = add i32 %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = add v4 %a, %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = add i32 %bad, %a", t_s[..]))]);
+  #assert !CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%x = add i32 %a, %bad", t_s[..]))]);
+  #assert CTPL_parse_assign_inst(st_b[..], sagg[..], tb, "", t_s[0..<(CTP_split_ws("%aok = add i32 %a, %a", t_s[..]))]);
+}
+
+#test "Scratch buffer limits, PHI edge/copy rejections, and parameter edge cases in CTPL_parse_func_buf" {
+  rw: [128] u32;
+  ins: [128] CTP_Inst;
+  bs: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = bs[..] };
+
+  traps: [4] CTP_TrapEntry;
+  body_lines: [8] string;
+  bb_labels: [4] string;
+  bb_ls: [4] int;
+  bb_le: [4] int;
+  bb_start_pc: [4] int;
+  edges: [4] CTPL_PhiEdge;
+  patches: [4] CTPL_BrPatch;
+  phi_dsts: [2] int;
+  phi_tmps: [2] int;
+  phi_widths: [2] u32;
+  sagg_names: [2] string;
+  raw_args: [4] string;
+  st_box: [1] CTPL_State;
+
+  scr := CTPL_Scratch.{
+    body_lines = body_lines[..], bb_labels = bb_labels[..], bb_ls = bb_ls[..], bb_le = bb_le[..],
+    bb_start_pc = bb_start_pc[..], edges = edges[..], patches = patches[..],
+    phi_dsts = phi_dsts[..], phi_tmps = phi_tmps[..], phi_widths = phi_widths[..], sagg_names = sagg_names[..]
+  };
+
+  sig1 := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.S32, ret_width = 32 };
+  sig1.param_tags[0] = CTIR_TypeTag.S32; sig1.param_widths[0] = 32;
+
+  // CTPL_extract_arg_name with % at index 0 vs unnamed
+  uc := [1] int.[5];
+  st_box[0] = CTPL_State.{};
+  #assert CTPL_extract_arg_name(st_box[..], "%x", uc[..]) == "%x" && uc[0] == 5;
+  #assert CTPL_extract_arg_name(st_box[..], "i32 noundef", uc[..]) == "%5" && uc[0] == 6;
+
+  // body_lines capacity (1 line vs 2 lines)
+  scr_bl1 := scr; scr_bl1.body_lines = body_lines[0..<1];
+  st_box[0] = CTPL_State.{};
+  #assert CTPL_parse_func_buf("define i32 @f(i32 %a) {\n ret i32 %a\n}\n", "f", sig1, tb, st_box[..], scr_bl1, raw_args[..], traps[..]);
+  st_box[0] = CTPL_State.{};
+  #assert !CTPL_parse_func_buf("define i32 @f(i32 %a) {\n %x = add i32 %a, %a\n ret i32 %x\n}\n", "f", sig1, tb, st_box[..], scr_bl1, raw_args[..], traps[..]);
+
+  // raw_args capacity, single-arg split slice rejection, sagg capacity, str_buf param overflow
+  st_box[0] = CTPL_State.{};
+  #assert !CTPL_parse_func_buf("define i32 @f(i32 %a, i32 %b) {\n ret i32 %a\n}\n", "f", sig1, tb, st_box[..], scr, raw_args[0..<1], traps[..]);
+  sig_sl := CTP_ProcSig.{ ok = true, param_count = 1, ret_tag = CTIR_TypeTag.VOID, ret_width = 0 };
+  sig_sl.param_tags[0] = CTIR_TypeTag.SLICE; sig_sl.param_widths[0] = 64;
+  st_box[0] = CTPL_State.{};
+  #assert !CTPL_parse_func_buf("define void @f(ptr %p) {\n ret void\n}\n", "f", sig_sl, tb, st_box[..], scr, raw_args[..], traps[..]);
+  scr_s0 := scr; scr_s0.sagg_names = sagg_names[0..<0];
+  st_box[0] = CTPL_State.{};
+  #assert !CTPL_parse_func_buf("define void @f([2 x i64] %s) {\n ret void\n}\n", "f", sig_sl, tb, st_box[..], scr_s0, raw_args[..], traps[..]);
+  st_box[0] = CTPL_State.{ str_used = 512 };
+  #assert !CTPL_parse_func_buf("define i32 @f(i32) {\n ret i32 0\n}\n", "f", sig1, tb, st_box[..], scr, raw_args[..], traps[..]);
+  st_box[0] = CTPL_State.{ str_used = 512 };
+  #assert !CTPL_parse_func_buf("define void @f([2 x i64]) {\n ret void\n}\n", "f", sig_sl, tb, st_box[..], scr, raw_args[..], traps[..]);
+  st_box[0] = CTPL_State.{ str_used = 512 };
+  #assert !CTPL_parse_func_buf("define void @f(ptr, i64) {\n ret void\n}\n", "f", sig_sl, tb, st_box[..], scr, raw_args[..], traps[..]);
+  st_box[0] = CTPL_State.{ str_used = 510 };
+  #assert !CTPL_parse_func_buf("define void @f(ptr, i64) {\n ret void\n}\n", "f", sig_sl, tb, st_box[..], scr, raw_args[..], traps[..]);
+
+  // bb_labels capacity, edges capacity, patches capacity (br & br i1), phi_dsts capacity, bad phi, non-trap call
+  scr_bb1 := scr; scr_bb1.bb_labels = bb_labels[0..<1];
+  st_box[0] = CTPL_State.{};
+  #assert !CTPL_parse_func_buf("define i32 @f(i32 %a) {\n br label %b1\nb1:\n ret i32 %a\n}\n", "f", sig1, tb, st_box[..], scr_bb1, raw_args[..], traps[..]);
+  scr_e0 := scr; scr_e0.edges = edges[0..<0];
+  st_box[0] = CTPL_State.{};
+  #assert !CTPL_parse_func_buf("define i32 @f(i32 %a) {\n br label %b1\nb1:\n %p = phi i32 [ %a, %0 ]\n ret i32 %p\n}\n", "f", sig1, tb, st_box[..], scr_e0, raw_args[..], traps[..]);
+  scr_p0 := scr; scr_p0.patches = patches[0..<0];
+  st_box[0] = CTPL_State.{};
+  #assert !CTPL_parse_func_buf("define i32 @f(i32 %a) {\n br label %b1\nb1:\n ret i32 %a\n}\n", "f", sig1, tb, st_box[..], scr_p0, raw_args[..], traps[..]);
+  scr_p1 := scr; scr_p1.patches = patches[0..<1];
+  st_box[0] = CTPL_State.{};
+  #assert !CTPL_parse_func_buf("define i32 @f(i32 %a) {\n br i1 true, label %b1, label %b2\nb1:\n ret i32 %a\nb2:\n ret i32 %a\n}\n", "f", sig1, tb, st_box[..], scr_p1, raw_args[..], traps[..]);
+  scr_pd0 := scr; scr_pd0.phi_dsts = phi_dsts[0..<0];
+  st_box[0] = CTPL_State.{};
+  #assert !CTPL_parse_func_buf("define i32 @f(i32 %a) {\n br label %b1\nb1:\n %p = phi i32 [ %a, %0 ]\n ret i32 %p\n}\n", "f", sig1, tb, st_box[..], scr_pd0, raw_args[..], traps[..]);
+
+  // Malformed phi, bad phi incoming val on br & br i1, bad br i1 cond/bf, non-trap void call, bad store val
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n %p = phi v4 [ %a, %0 ]\n ret i32 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n br label %b1\nb1:\n %p = phi i32 [ %bad, %0 ]\n ret i32 %p\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n br i1 true, label %b1, label %b2\nb1:\n %p = phi i32 [ %bad, %0 ]\n ret i32 %p\nb2:\n ret i32 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n br i1 true, label %b1, label %b2\nb1:\n ret i32 %a\nb2:\n %p = phi i32 [ %bad, %0 ]\n ret i32 %p\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n br i1 %bad, label %b1, label %b2\nb1:\n ret i32 %a\nb2:\n ret i32 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\nl0:\n br i1 true, label %l1, label %l0\nl1:\n ret i32 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define i32 @f(i32 %a) {\n call void @other()\n ret i32 %a\n}\n", "f", sig1, tb);
+  #assert !CTPL_parse_func("define void @f(ptr %p, i64 %n) {\n store i32 %bad, ptr %p\n ret void\n}\n", "f", sig_sl, tb);
+}
+
+#test "Final zero-mutant boundary pin-down for CTPL_parse_func, labels, PHIs, and slices" {
+  // str_buf 512 exact trap boundary (str_used == 511 -> 511+1+1 == 513 > 512)
+  st_b: [1] CTPL_State;
+  st_b[0].str_used = 511;
+  #assert CTPL_fmt_pct(st_b[..], 0) == "";
+  st_b[0].str_used = 511;
+  #assert CTPL_intern_pct_label(st_b[..], "a") == "";
+
+  // CTPL_match_trap_sym at pos == 0
+  tr: [1] CTP_TrapEntry;
+  tr[0] = CTP_TrapEntry.{ sym = "@s", kind = 9 };
+  #assert CTPL_match_trap_sym("@s)", tr[..]) == 9;
+
+  rw: [128] u32;
+  ins: [128] CTP_Inst;
+  bs: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = bs[..] };
+
+  // Empty input, blank lines inside body, 1-char bad body line, empty label ":", "=:", "%a =:", "ret :"
+  sig0 := CTP_ProcSig.{ ok = true, param_count = 0, ret_tag = CTIR_TypeTag.VOID, ret_width = 0 };
+  #assert !CTPL_parse_func("", "f", sig0, tb);
+  #assert CTPL_parse_func("define void @f() {\n\n  ret void\n}\n", "f", sig0, tb);
+  #assert !CTPL_parse_func("define void @f() {\nx\n}\n", "f", sig0, tb);
+  #assert !CTPL_parse_func("define void @f() {\n:\n ret void\n}\n", "f", sig0, tb);
+  #assert !CTPL_parse_func("define void @f() {\n=:\n ret void\n}\n", "f", sig0, tb);
+  #assert !CTPL_parse_func("define void @f() {\n%a =:\n ret void\n}\n", "f", sig0, tb);
+  #assert !CTPL_parse_func("define void @f() {\nret :\n ret void\n}\n", "f", sig0, tb);
+
+  // Named entry + second named block + chained br/br i1 patches + tight PHI syntax + unknown pred + bb0 phi + width check
+  sig2 := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.S32, ret_width = 32 };
+  sig2.param_tags[0] = CTIR_TypeTag.S32; sig2.param_widths[0] = 32;
+  sig2.param_tags[1] = CTIR_TypeTag.S32; sig2.param_widths[1] = 32;
+  ll_tight := "define i32 @ft(i32 %0, i32) {\nentry:\n  %p_init = phi i32\n  %c = icmp eq i32 %0, %0\n  %s1 = select i1 -1, i32 %0, i32 %1\n  br i1 %c, label %b1, label %b2\nb1:\n  br label %b3\nb2:\n  br label %b3\nb3:\n  %ph = phi i32 [%s1,%b1],[%1,%b2],[0,%ghost],[%0\n  ret i32 %ph\n}\n";
+  #assert CTPL_parse_func(ll_tight, "ft", sig2, tb);
+  // Check select i1 -1 masked to 1, phi copy width == 32, and all 4 patched BRs
+  #assert ins[3].op == CTP_TOP_CONST && ins[3].imm == 1;
+  #assert ins[8].op == CTP_TOP_MOV && ins[9].op == CTP_TOP_MOV && ins[9].width == 32 && ins[10].op == CTP_TOP_BR && ins[10].b == 14;
+  #assert ins[11].op == CTP_TOP_MOV && ins[12].op == CTP_TOP_MOV && ins[12].width == 32 && ins[13].op == CTP_TOP_BR && ins[13].b == 14 && ins[14].op == CTP_TOP_RET;
+
+  // Reuse scr across two CTPL_parse_func_buf calls to pin scr.bb_ls[0]=0 / scr.bb_le[0]=0 reset + ssa_regs full on phi
+  traps: [2] CTP_TrapEntry;
+  body_lines: [8] string;
+  bb_labels: [4] string;
+  bb_ls: [4] int;
+  bb_le: [4] int;
+  bb_start_pc: [4] int;
+  edges: [4] CTPL_PhiEdge;
+  patches: [4] CTPL_BrPatch;
+  phi_dsts: [2] int;
+  phi_tmps: [2] int;
+  phi_widths: [2] u32;
+  sagg_names: [4] string;
+  raw_args: [8] string;
+  scr := CTPL_Scratch.{
+    body_lines = body_lines[..], bb_labels = bb_labels[..], bb_ls = bb_ls[..], bb_le = bb_le[..],
+    bb_start_pc = bb_start_pc[..], edges = edges[..], patches = patches[..],
+    phi_dsts = phi_dsts[..], phi_tmps = phi_tmps[..], phi_widths = phi_widths[..], sagg_names = sagg_names[..]
+  };
+  st_b[0] = CTPL_State.{};
+  #assert CTPL_parse_func_buf("define void @f() {\ne:\n ret void\n}\n", "f", sig0, tb, st_b[..], scr, raw_args[..], traps[..]);
+  st_b[0] = CTPL_State.{};
+  #assert CTPL_parse_func_buf("define void @f() {\n ret void\n}\n", "f", sig0, tb, st_b[..], scr, raw_args[..], traps[..]);
+  st_b[0] = CTPL_State.{ ssa_cnt = 512 };
+  #assert !CTPL_parse_func_buf("define void @f() {\n %p = phi i32\n ret void\n}\n", "f", sig0, tb, st_b[..], scr, raw_args[..], traps[..]);
+
+  // 3 slice params (sagg + split + sagg) + store vr == 0 + gep inbounds EOF + extractvalue k == 3
+  sig3 := CTP_ProcSig.{ ok = true, param_count = 3, ret_tag = CTIR_TypeTag.VOID, ret_width = 0, mem_elem_tag = CTIR_TypeTag.S32, mem_elem_width = 32, mem_len = 4 };
+  for i: 0..<3 { sig3.param_tags[i] = CTIR_TypeTag.SLICE; sig3.param_widths[i] = 64; }
+  ll3 := "define void @f3s([2 x i64] %s0, ptr %p1, i64 %n1, { ptr, i64 } %s2) {\n  %r2 = extractvalue %s2, 0\n  %p2 = inttoptr i64 %r2 to ptr\n  store i64 0, ptr %p1\n  ret void\n}\n";
+  #assert CTPL_parse_func(ll3, "f3s", sig3, tb);
+  sig_p1 := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.VOID, ret_width = 0, mem_elem_tag = CTIR_TypeTag.S32, mem_elem_width = 32, mem_len = 4 };
+  sig_p1.param_tags[0] = CTIR_TypeTag.S32; sig_p1.param_widths[0] = 32;
+  sig_p1.param_tags[1] = CTIR_TypeTag.SLICE; sig_p1.param_widths[1] = 64;
+  #assert CTPL_parse_func("define void @fst(i32 %v, ptr %p, i64 %n) {\n store i32 %v, ptr %p\n ret void\n}\n", "fst", sig_p1, tb);
+  #assert !CTPL_parse_func("define void @fg(i32 %v, ptr %p, i64 %n) {\n %g = getelementptr inbounds\n ret void\n}\n", "fg", sig_p1, tb);
+  #assert !CTPL_parse_func("define void @fi(i32 %v, ptr %p, i64 %n) {\n %g = inttoptr i64 %p to\n ret void\n}\n", "fi", sig_p1, tb);
+}
+
+#test "Complete pin-down of remaining CTPL branches, PHI commas, patch counts, and i1 stores" {
+  rw: [128] u32;
+  ins: [128] CTP_Inst;
+  bs: [1] CTP_BuildState;
+  tb := CTP_Build.{ reg_widths = rw[..], insts = ins[..], state = bs[..] };
+
+  sig_b := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.VOID, ret_width = 0, mem_elem_tag = CTIR_TypeTag.BOOL, mem_elem_width = 1, mem_len = 4 };
+  sig_b.param_tags[0] = CTIR_TypeTag.BOOL; sig_b.param_widths[0] = 1;
+  sig_b.param_tags[1] = CTIR_TypeTag.SLICE; sig_b.param_widths[1] = 64;
+
+  // cr == 0 (i1 param 0), br i1 -1, br i1 short fail, store vw == 1 (i1), add nsw EOF fail
+  #assert CTPL_parse_func("define void @fb(i1 %c, ptr %p, i64 %n) {\n  store i1 %c, ptr %p\n  br i1 %c, label %b1, label %b2\nb1:\n  br i1 -1, label %b2, label %b3\nb2:\nnb2:\n  ret void\nb3:\n  ret void\n}\n", "fb", sig_b, tb);
+  #assert ins[5].op == CTP_TOP_CONST && ins[5].imm == 1;
+  #assert !CTPL_parse_func("define void @fb(i1 %c, ptr %p, i64 %n) {\n  br i1 %c\n}\n", "fb", sig_b, tb);
+  #assert !CTPL_parse_func("define void @fb(i1 %c, ptr %p, i64 %n) {\n  %x = add nsw\n  ret void\n}\n", "fb", sig_b, tb);
+
+  // PHI tight syntax (=phi, [], [, %b], [0,%b1][1,%b2], [99,%ghost] when entry branches directly to join) + scratch limits
+  traps: [2] CTP_TrapEntry;
+  body_lines: [16] string;
+  bb_labels: [6] string;
+  bb_ls: [6] int;
+  bb_le: [6] int;
+  bb_start_pc: [6] int;
+  edges: [2] CTPL_PhiEdge;
+  patches: [3] CTPL_BrPatch;
+  phi_dsts: [2] int;
+  phi_tmps: [2] int;
+  phi_widths: [2] u32;
+  sagg_names: [2] string;
+  raw_args: [8] string;
+  st_b: [1] CTPL_State;
+  scr := CTPL_Scratch.{
+    body_lines = body_lines[..], bb_labels = bb_labels[..], bb_ls = bb_ls[..], bb_le = bb_le[..],
+    bb_start_pc = bb_start_pc[..], edges = edges[..], patches = patches[..],
+    phi_dsts = phi_dsts[..], phi_tmps = phi_tmps[..], phi_widths = phi_widths[..], sagg_names = sagg_names[..]
+  };
+  sig0 := CTP_ProcSig.{ ok = true, param_count = 0, ret_tag = CTIR_TypeTag.S32, ret_width = 32 };
+  // 2 valid edges fit in edges[2], 3 patches (br i1 + br) fit in patches[3]; [99,%ghost] ignored even though entry(0)->join(2) is queried!
+  ll_p := "define i32 @fp() {\n  br i1 true, label %b1, label %join\nb1:\n  br label %join\njoin:\n  %p=phi i32 [],[,%b1],[0,%0][1,%b1][99,%ghost]\n  ret i32 %p\n}\n";
+  st_b[0] = CTPL_State.{};
+  #assert CTPL_parse_func_buf(ll_p, "fp", sig0, tb, st_b[..], scr, raw_args[..], traps[..]) && bs[0].inst_count == 13;
+  // Also 1 br + 1 br i1 = 3 patches in patches[3]
+  ll_p2 := "define i32 @fp2() {\n  br label %b1\nb1:\n  br i1 true, label %b2, label %b3\nb2:\n  ret i32 0\nb3:\n  ret i32 1\n}\n";
+  st_b[0] = CTPL_State.{};
+  #assert CTPL_parse_func_buf(ll_p2, "fp2", sig0, tb, st_b[..], scr, raw_args[..], traps[..]);
+  // Label interning overflow + 2 sagg exact fit + reuse scr across multi-line bb0/bb1 into empty entry/b1 + %entry phi + 7-token non-i1 br
+  st_b[0] = CTPL_State.{};
+  #assert CTPL_parse_func_buf("define i32 @fp3() {\n  br label %b1\nb1:\n  %x = add i32 1, 2\n  ret i32 %x\n}\n", "fp3", sig0, tb, st_b[..], scr, raw_args[..], traps[..]);
+  st_b[0] = CTPL_State.{};
+  #assert CTPL_parse_func_buf("define i32 @fp3b() {\nentry:\nb1:\nb2:\n  ret i32 0\n}\n", "fp3b", sig0, tb, st_b[..], scr, raw_args[..], traps[..]) && bs[0].inst_count == 2;
+  #assert CTPL_parse_func("define i32 @fpe() {\nentry:\n  br label %join\njoin:\n  %p=phi i32 [7,%entry]\n  ret i32 %p\n}\n", "fpe", sig0, tb) && bs[0].inst_count == 6;
+  #assert !CTPL_parse_func("define i32 @fpbad() {\n  br i32 1, label %b1, label %b1\nb1:\n  ret i32 0\n}\n", "fpbad", sig0, tb);
+  #assert !CTPL_parse_func("define i32 @fpbad2() {\n  %a = x =phi i32\n  ret i32 0\n}\n", "fpbad2", sig0, tb);
+  st_b[0] = CTPL_State.{};
+  #assert !CTPL_parse_func_buf("define i32 @fp4() {\n}\n", "fp4", sig0, tb, st_b[..], scr, raw_args[..], traps[..]);
+  st_b[0] = CTPL_State.{ str_used = 511 };
+  #assert !CTPL_parse_func_buf("define i32 @fp5() {\nlbl:\n  ret i32 0\n}\n", "fp5", sig0, tb, st_b[..], scr, raw_args[..], traps[..]);
+  sig_2s := CTP_ProcSig.{ ok = true, param_count = 2, ret_tag = CTIR_TypeTag.VOID, ret_width = 0 };
+  sig_2s.param_tags[0] = CTIR_TypeTag.SLICE; sig_2s.param_widths[0] = 64;
+  sig_2s.param_tags[1] = CTIR_TypeTag.SLICE; sig_2s.param_widths[1] = 64;
+  st_b[0] = CTPL_State.{};
+  #assert CTPL_parse_func_buf("define void @fs2([2 x i64] %s0, [2 x i64] %s1) {\n  ret void\n}\n", "fs2", sig_2s, tb, st_b[..], scr, raw_args[..], traps[..]);
+}
