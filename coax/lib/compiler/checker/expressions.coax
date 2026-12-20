@@ -24,11 +24,38 @@ CK_convert_fix :: (c:CK_Context,id:int,want:int)->string #effects(all) {
   if want==b {parts:=[4] string.["convert the left side: cast(",c.types[b].name,") ",CK_operand(c,e.a)];return CK_text(c,parts[..]);}
   parts:=[4] string.["convert the right side: cast(",c.types[a].name,") ",CK_operand(c,e.b)];return CK_text(c,parts[..]);
 }
+CK_binary_hole :: (c:CK_Context,id:int,want:CK_Hint,a:int,b:int)->int #effects(all) {
+  e:=c.nodes[id];
+  if CK_is_hole_ty(c,a) && CK_is_hole_ty(c,b) {
+    if e.op==50 || e.op==51 {if c.nodes[e.a].kind==CK_Tag.expr_hole {c.nodes[e.a].type=2;}if c.nodes[e.b].kind==CK_Tag.expr_hole {c.nodes[e.b].type=2;}return 2;}
+    if e.op>=44 {return 2;}
+    return ifx want.type!=CK_NONE && !CK_is_hole_ty(c,want.type) then want.type else CK_hole_type(c);
+  }
+  la:=c.nodes[e.a].kind==CK_Tag.expr_hole || CK_is_hole_ty(c,a);
+  hole_id:=ifx la then e.a else e.b;other_id:=ifx la then e.b else e.a;other:=ifx la then b else a;
+  if CK_untyped(c,other) {to:=CK_default(other);if CK_numeric(c,want.type) {to=want.type;}CK_coerce(c,other_id,to);other=c.nodes[other_id].type;}
+  ht:int;rt:int;
+  if e.op==50 || e.op==51 {ht=2;rt=2;}
+  else if e.op==42 || e.op==43 {if !la {ht=11;rt=other;}else {ht=ifx CK_integer(c,want.type) then want.type else 11;rt=ht;}}
+  else if e.op>=44 {ht=other;rt=2;}
+  else if (e.op==36 || e.op==37) && c.types[want.type].carrier!=0 && c.types[other].carrier==c.types[want.type].carrier {
+    u:=ifx e.op==36 then CK_unit_compose(c,c.types[want.type].unit,c.types[other].unit,true,e.loc) else ifx la then CK_unit_compose(c,c.types[want.type].unit,c.types[other].unit,false,e.loc) else CK_unit_compose(c,c.types[other].unit,c.types[want.type].unit,true,e.loc);
+    if u==0 {return 0;}
+    ht=ifx c.types[u].name=="UnitOne" then c.types[want.type].carrier else CK_quantity_target(c,want.type,u,e.loc);rt=want.type;
+  }
+  else if c.types[other].space.kind==SP_Kind.point && e.op==34 {
+    ht=CK_spatial_intern(c,SP_Kind.vector,c.types[other].space.frame,c.types[other].space.unit,ifx c.types[other].space.rep==32 then 6 else 7,e.loc);rt=other;
+  }
+  else {ht=other;rt=ifx want.type!=CK_NONE && !CK_is_hole_ty(c,want.type) then want.type else other;}
+  if c.nodes[hole_id].kind==CK_Tag.expr_hole {c.nodes[hole_id].type=ht;}
+  return rt;
+}
 CK_binary :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
   e:=c.nodes[id];if c.nodes[e.a].kind==CK_Tag.expr_null || c.nodes[e.b].kind==CK_Tag.expr_null {return CK_null_comparison(c,id);}
   comparison:=e.op>=44;shift:=e.op==42 || e.op==43;hint:=want;
   if comparison {hint=CK_Hint.{};}rhint:=hint;if shift {rhint=CK_Hint.{};}
   a:=CK_expr(c,e.a,hint);b:=CK_expr(c,e.b,rhint);if a==CK_NONE || b==CK_NONE {return CK_NONE;}
+  if c.nodes[e.a].kind==CK_Tag.expr_hole || c.nodes[e.b].kind==CK_Tag.expr_hole || CK_is_hole_ty(c,a) || CK_is_hole_ty(c,b) {return CK_binary_hole(c,id,want,a,b);}
   if CK_id_mode(c,a)!=0 || CK_id_mode(c,b)!=0 {return CK_id_binary(c,id,a,b);}
   if c.types[a].space.kind!=SP_Kind.raw || c.types[b].space.kind!=SP_Kind.raw {return CK_spatial_binary(c,id,a,b);}
   if CK_untyped(c,a) && CK_untyped(c,b) {return CK_fold_binary(c,id);}
@@ -69,6 +96,10 @@ CK_prechecked :: (node:CK_Node)->bool #effects(all) {
 }
 CK_expr_inner :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
   kind:=c.nodes[id].kind;
+  if kind==CK_Tag.expr_hole {
+    if want.type!=CK_NONE && !CK_is_hole_ty(c,want.type) && !(CK_generic(c,want.type) && !c.nodes[c.state[0].current].generic) {return want.type;}
+    return CK_hole_type(c);
+  }
   if kind==CK_Tag.expr_sum || kind==CK_Tag.expr_null || kind==CK_Tag.expr_some || kind==CK_Tag.expr_try || kind==CK_Tag.expr_or_else {return CK_sum_expression(c,id,want);}
   if CK_has(c.nodes[id].mark) {if CK_prechecked(c.nodes[id]) {return c.nodes[id].type;}}
   if kind==CK_Tag.expr_int {t:=c.nodes[id].type;if t==0 {return 4;}return t;}
@@ -160,15 +191,17 @@ CK_expr_inner :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
   }
   if e.kind==CK_Tag.expr_cast {return CK_cast(c,id);}
   if e.kind==CK_Tag.expr_ifx {
-    condition:=CK_value(c,e.a,CK_Hint.{});if condition!=0 && condition!=2 {CK_error(c,c.nodes[e.a].loc,"E0331",CK_join2(c,"condition must be bool, found ",c.types[condition].name),"");}
+    condition:=CK_value(c,e.a,CK_Hint.{type=2});if condition!=0 && condition!=2 && !CK_is_hole_ty(c,condition) {CK_error(c,c.nodes[e.a].loc,"E0331",CK_join2(c,"condition must be bool, found ",c.types[condition].name),"");}
     a:=CK_expr(c,e.b,want);b:=CK_expr(c,e.c,want);
     if CK_untyped(c,a) && !CK_untyped(c,b) {CK_coerce(c,e.b,b);}else if CK_untyped(c,b) && !CK_untyped(c,a) {CK_coerce(c,e.c,a);}
     else if CK_untyped(c,a) {t:=11;if CK_numeric(c,want.type) {t=want.type;}else if a==5 || b==5 {t=7;}CK_coerce(c,e.b,t);CK_coerce(c,e.c,t);}
     if CK_readonly_conversion(c,a,b) {CK_readonly_coerce(c,e.b,b);}else if CK_readonly_conversion(c,b,a) {CK_readonly_coerce(c,e.c,a);}
     CK_readonly_coerce(c,e.b,want.type);CK_readonly_coerce(c,e.c,want.type);
     a=c.nodes[e.b].type;b=c.nodes[e.c].type;if a==CK_NONE || b==CK_NONE {return CK_NONE;}
-    if a!=b {parts:=[4] string.["ifx branches must have one type, found ",c.types[a].name," and ",c.types[b].name];CK_error(c,e.loc,"E0365",CK_text(c,parts[..]),"");return CK_NONE;}
-    if a==1 {CK_error(c,e.loc,"E0365","ifx branches must produce values","");return CK_NONE;}return a;
+    if c.nodes[e.b].kind==CK_Tag.expr_hole && CK_is_hole_ty(c,a) {c.nodes[e.b].type=b;}
+    if c.nodes[e.c].kind==CK_Tag.expr_hole && CK_is_hole_ty(c,b) {c.nodes[e.c].type=a;}
+    if a!=b && !CK_is_hole_ty(c,a) && !CK_is_hole_ty(c,b) {parts:=[4] string.["ifx branches must have one type, found ",c.types[a].name," and ",c.types[b].name];CK_error(c,e.loc,"E0365",CK_text(c,parts[..]),"");return CK_NONE;}
+    if a==1 {CK_error(c,e.loc,"E0365","ifx branches must produce values","");return CK_NONE;}return ifx CK_is_hole_ty(c,a) then b else a;
   }return CK_NONE;
 }
 
@@ -563,7 +596,7 @@ CK_call :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
 // One argument against a concrete formal type: E0317 when they differ.
 CK_argument :: (c:CK_Context,proc:int,a:int,formal:int,i:int) #effects(all) {CK_mismatch(c,proc,a,formal,CK_value(c,a,CK_Hint.{type=formal}),i);}
 CK_mismatch :: (c:CK_Context,proc:int,a:int,formal:int,t:int,i:int) #effects(all) {
-  if formal!=CK_NONE && t!=CK_NONE && t!=formal {fix:="";if c.types[t].kind==CK_Kind.array && c.types[formal].kind==CK_Kind.view {fix="pass a view of it: name[..]";}
+  if formal!=CK_NONE && t!=CK_NONE && t!=formal && !CK_is_hole_ty(c,formal) && !CK_is_hole_ty(c,t) {fix:="";if c.types[t].kind==CK_Kind.array && c.types[formal].kind==CK_Kind.view {fix="pass a view of it: name[..]";}
     parts:=[7] string.["argument ",CK_count(c,i+1)," of '",c.nodes[proc].name,"' is ",c.types[formal].name,CK_join2(c,", given ",c.types[t].name)];CK_error(c,c.nodes[a].loc,"E0317",CK_text(c,parts[..]),fix);
   }
 }

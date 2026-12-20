@@ -127,6 +127,7 @@ struct NativeCheckFacts {
         if (expr->constant) expression(expr->constant->expr);
         return;
       case ExprKind::run:
+      case ExprKind::hole:
         hazard(8, expr->loc);
         return;
       case ExprKind::call:

@@ -183,7 +183,7 @@ CK_instance :: (c:CK_Context,id:int,proc:int)->int #effects(all) {
   a:=e.head;param:=t.head;i:=0;
   while a!=CK_NONE {prm:=c.nodes[param];
     if CK_has_param(c,prm.a) {at:=CK_expr(c,a,CK_Hint.{type=prm.type});
-      if !CK_untyped(c,at) || c.nodes[prm.a].kind!=CK_Tag.type_param {CK_coerce(c,a,CK_default(at));at=c.nodes[a].type;before:=c.state[0].error_count;CK_bind(c,inst,prm.a,at,a,i);
+      if (!CK_untyped(c,at) || c.nodes[prm.a].kind!=CK_Tag.type_param) && !CK_is_hole_ty(c,at) {CK_coerce(c,a,CK_default(at));at=c.nodes[a].type;before:=c.state[0].error_count;CK_bind(c,inst,prm.a,at,a,i);
         if c.state[0].error_count==before {to:=CK_subst(c,inst,prm.type);CK_readonly_coerce(c,a,to);CK_mismatch(c,proc,a,to,c.nodes[a].type,i);}}}
     else {CK_argument(c,proc,a,prm.type,i);}
     a=c.nodes[a].next;param=prm.next;i+=1;
@@ -192,6 +192,7 @@ CK_instance :: (c:CK_Context,id:int,proc:int)->int #effects(all) {
   while a!=CK_NONE {prm:=c.nodes[param];
     if CK_untyped(c,c.nodes[a].type) {r:=CK_param_record(c,inst,CK_join2(c,"$",c.nodes[prm.a].name));to:=CK_default(c.nodes[a].type);if r!=CK_NONE {to=c.types[r].elem;}
       CK_coerce(c,a,to);CK_bind(c,inst,prm.a,c.nodes[a].type,a,i);}
+    else if CK_is_hole_ty(c,c.nodes[a].type) {to:=CK_subst(c,inst,prm.type);if to!=CK_NONE {if c.nodes[a].kind==CK_Tag.expr_hole {c.nodes[a].type=to;}}else {CK_bind(c,inst,prm.a,c.nodes[a].type,a,i);}}
     a=c.nodes[a].next;param=prm.next;i+=1;
   }
   if c.state[0].error_count!=errors {c.nodes[inst].kind=CK_Tag.invalid;return CK_NONE;}
@@ -236,7 +237,7 @@ CK_constraint_name :: (need:int)->string #effects(all) {if need==1 {return "copy
 // Whether t can stand for a placeholder that needs `need`. @linear types do
 // not satisfy copyable/equatable/ordered/numeric, only unconstrained $T.
 CK_meets :: (c:CK_Context,t:int,need:int)->bool #effects(all) {
-  if need<=0 {return true;}
+  if need<=0 || CK_is_hole_ty(c,t) {return true;}
   if CK_linear_type(c,t) {return false;}
   if need==1 {return true;}
   r:=c.types[t];if r.kind==CK_Kind.param {return r.need>=need;}

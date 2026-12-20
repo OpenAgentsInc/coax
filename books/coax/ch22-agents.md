@@ -673,6 +673,41 @@ and `coax/lib/encoding/lz_planner.coax`):
    final byte or emitting an unchecked offset), verify that `coax test` fails
    with a counterexample, and revert the defect before committing.
 
+## Hole-driven synthesis and minimal counterexample shrinking
+
+Two compiler workflows eliminate guesswork when an agent is filling in an
+unfinished obligation or diagnosing a property failure.
+
+First, write `?_` in any expression or type-annotation slot and run
+`coax check FILE.coax --goals --json` (also served through `coax serve`):
+
+```jai
+step_frame :: (pos: Quantity(Meter, f64), dt: Quantity(Second, f64), vel: ?_) -> Quantity(Meter, f64) #effects(computes) {
+  return pos + ?_;
+}
+```
+
+Instead of cascading downstream type errors, `--goals --json` emits a
+deterministic `coax.goals.v1` JSON report listing each hole's `hole_id`,
+`expected_type` (including concrete generic arguments, physical units and
+dimensions, spatial coordinate frames, and view mutability), sorted
+`in_scope` bindings, dominating branch and loop `facts` (`0 <= i`,
+`i < buf.count`), `effects_allowed`, and live `unconsumed_linear` bindings
+that must still be discharged before scope exit. Every non-`--goals` command
+(`coax check`, `coax build`, `coax c`, `coax test`, `coax prove`) refuses any
+remaining `?_` hole with `E0952`, so unfinished placeholders never ship.
+
+Second, parenthesized `#forall (a: s64, b: s64, xs: [16]u8) { ... }` (and
+`#cases N` / `#seed S`) runs deterministic SplitMix64 property sampling over
+wide scalars, slices, fixed arrays, floats, optionals, and structs. Whenever
+a `#forall` check or `#ref_of` differential twin fails, the runner executes a
+bounded coordinate-wise shrink pass (`--shrink-steps N`, default `256`, or
+`--no-shrink` for raw first-hit reporting) that reduces integers toward `0`
+and `+x`, floats toward `0.0`, `1.0`, `-1.0`, integers, and minimal ULP
+witnesses, and arrays or slices to minimal active prefixes and zeroed
+non-essential elements, printing both the initial seed/case and a
+ready-to-paste `#test` regression block.
+
 ## Writing Coax well, as an agent
 
 Here are the habits this chapter has been building, short enough to keep

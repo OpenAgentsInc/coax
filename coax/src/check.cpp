@@ -69,6 +69,7 @@ static_assert(COAX_CK_Tag_check == COAX_PS_Tag_decl_check, "checker/parser decla
 static_assert((uint8_t)TypeKind::union_ == COAX_CK_Kind_union_, "checker type ABI: union_");
 static_assert((uint8_t)TypeKind::result == COAX_CK_Kind_result, "checker type ABI: result");
 static_assert((uint8_t)TypeKind::optional == COAX_CK_Kind_optional, "checker type ABI: optional");
+static_assert((uint8_t)TypeKind::hole == COAX_CK_Kind_hole, "checker type ABI: hole");
 static_assert((uint8_t)ExprKind::sum == COAX_CK_Tag_expr_sum-16, "checker expression ABI: sum");
 static_assert((uint8_t)ExprKind::null_ == COAX_CK_Tag_expr_null-16, "checker expression ABI: null_");
 static_assert((uint8_t)ExprKind::some == COAX_CK_Tag_expr_some-16, "checker expression ABI: some");
@@ -94,12 +95,15 @@ static_assert(COAX_CK_Tag_effect_name == COAX_PS_Tag_effect_name, "checker/parse
 static_assert(COAX_CK_Tag_expr_old == COAX_PS_Tag_expr_old, "checker/parser ABI: expr_old");
 static_assert(COAX_CK_Tag_contract_clause == COAX_PS_Tag_contract_clause, "checker/parser ABI: contract_clause");
 static_assert(COAX_CK_Tag_ref_of_spec == COAX_PS_Tag_ref_of_spec, "checker/parser ABI: ref_of_spec");
+static_assert((uint8_t)TypeExpr::hole == COAX_CK_Tag_type_hole-1, "checker type syntax ABI: hole");
+static_assert(COAX_CK_Tag_type_hole == COAX_PS_Tag_type_hole, "checker/parser ABI: type_hole");
+static_assert(COAX_CK_Tag_expr_hole == COAX_PS_Tag_expr_hole, "checker/parser ABI: expr_hole");
 static bool checked_type_tag(uint32_t kind) { switch(kind) {
-  case COAX_CK_Tag_type_named:case COAX_CK_Tag_type_array:case COAX_CK_Tag_type_view:case COAX_CK_Tag_type_dynamic:case COAX_CK_Tag_type_param:case COAX_CK_Tag_type_optional:return true;
+  case COAX_CK_Tag_type_named:case COAX_CK_Tag_type_array:case COAX_CK_Tag_type_view:case COAX_CK_Tag_type_dynamic:case COAX_CK_Tag_type_param:case COAX_CK_Tag_type_optional:case COAX_CK_Tag_type_hole:return true;
   default:return false;
 }}
 static bool checked_expr_tag(uint32_t kind) { switch(kind) {
-  case COAX_CK_Tag_expr_int:case COAX_CK_Tag_expr_float:case COAX_CK_Tag_expr_bool:case COAX_CK_Tag_expr_string:case COAX_CK_Tag_expr_ident:case COAX_CK_Tag_expr_call:case COAX_CK_Tag_expr_unary:case COAX_CK_Tag_expr_binary:case COAX_CK_Tag_expr_run:case COAX_CK_Tag_expr_field:case COAX_CK_Tag_expr_index:case COAX_CK_Tag_expr_slice:case COAX_CK_Tag_expr_struct:case COAX_CK_Tag_expr_array:case COAX_CK_Tag_expr_cast:case COAX_CK_Tag_expr_ifx:case COAX_CK_Tag_expr_enum:case COAX_CK_Tag_expr_ct:case COAX_CK_Tag_expr_sum:case COAX_CK_Tag_expr_null:case COAX_CK_Tag_expr_some:case COAX_CK_Tag_expr_try:case COAX_CK_Tag_expr_or_else:case COAX_CK_Tag_expr_old:return true;
+  case COAX_CK_Tag_expr_int:case COAX_CK_Tag_expr_float:case COAX_CK_Tag_expr_bool:case COAX_CK_Tag_expr_string:case COAX_CK_Tag_expr_ident:case COAX_CK_Tag_expr_call:case COAX_CK_Tag_expr_unary:case COAX_CK_Tag_expr_binary:case COAX_CK_Tag_expr_run:case COAX_CK_Tag_expr_field:case COAX_CK_Tag_expr_index:case COAX_CK_Tag_expr_slice:case COAX_CK_Tag_expr_struct:case COAX_CK_Tag_expr_array:case COAX_CK_Tag_expr_cast:case COAX_CK_Tag_expr_ifx:case COAX_CK_Tag_expr_enum:case COAX_CK_Tag_expr_ct:case COAX_CK_Tag_expr_sum:case COAX_CK_Tag_expr_null:case COAX_CK_Tag_expr_some:case COAX_CK_Tag_expr_try:case COAX_CK_Tag_expr_or_else:case COAX_CK_Tag_expr_old:case COAX_CK_Tag_expr_hole:return true;
   default:return false;
 }}
 static bool checked_stmt_tag(uint32_t kind) { switch(kind) {
@@ -163,7 +167,7 @@ static void check_input_nodes(const File *file,CheckInput *input,bool release_pa
   // A node's record is made from the parser's same node and the units alone: slices of nodes on threads (burst, main.cpp).
   burst((size_t)input->used+1,16384,[&](size_t begin,size_t end,unsigned){
   for(int64_t id=(int64_t)begin;id<(int64_t)end;id++){
-    const auto &v=nodes[(size_t)id];auto &n=input->nodes[(size_t)id];n.kind=v.kind>=84?COAX_CK_Tag_invalid:v.kind;n.loc=checked_loc(v.loc);n.name=v.name;n.name2=v.name2;n.loc2=checked_loc(v.loc2);
+    const auto &v=nodes[(size_t)id];auto &n=input->nodes[(size_t)id];n.kind=(v.kind>=84 && v.kind!=COAX_PS_Tag_expr_hole)?COAX_CK_Tag_invalid:v.kind;n.loc=checked_loc(v.loc);n.name=v.name;n.name2=v.name2;n.loc2=checked_loc(v.loc2);
     n.a=v.a;n.b=v.b;n.c=v.c;n.d=v.d;n.head=v.head;n.tail=v.tail;n.next=v.next;n.op=v.op;n.flag=v.flag;n.flag2=v.flag2;n.value=v.value;memcpy(&n.floating,&v.floating,8);n.field_index=-1;n.sum_variant=-1;const int32_t at=source_unit_index(file->src,Loc{(int32_t)v.loc.line,(int32_t)v.loc.column,(int32_t)v.loc.offset});
     const SourceUnit *unit=at<0?nullptr:file->src->units[(size_t)at].get();
     n.skip_authority=!file->src->units.empty() && !(unit && unit->authority);
@@ -358,6 +362,9 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
   for(int64_t i=16;i<state.type_count;i++){
     const auto &r=records[(size_t)i];auto *t=types[(size_t)i];t->kind=(TypeKind)r.kind;t->name=checked_text(r.name);t->size=(int32_t)r.size;t->align=(int32_t)r.alignment;t->bits=(int32_t)r.bits;t->is_signed=r.is_signed;t->length=r.length;t->id=(int32_t)r.id;t->scope=(int32_t)r.scope;t->elem=types[(size_t)r.elem];
     t->physical=r.carrier?types[(size_t)r.carrier]:nullptr;
+    t->unit_type=r.unit?types[(size_t)r.unit]:(r.space.unit?types[(size_t)r.space.unit]:nullptr);
+    t->frame_type=r.space.frame?types[(size_t)r.space.frame]:nullptr;
+    t->space_kind=(uint8_t)r.space.kind;
     if(r.kind==COAX_CK_Kind_struct_)t->struct_decl=checked_ref<StructDecl>(objects,r.decl);
     if(r.kind==COAX_CK_Kind_enum_)t->enum_decl=checked_ref<EnumDecl>(objects,r.decl);
     if(r.kind==COAX_CK_Kind_union_)t->union_decl=checked_ref<UnionDecl>(objects,r.decl);
@@ -372,7 +379,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
     bool placeholder=false;std::vector<int64_t> todo{i};
     while(!todo.empty()){
       const auto at=todo.back();todo.pop_back();if(visited_types[(size_t)at]==i)continue;visited_types[(size_t)at]=i;const auto &r=records[(size_t)at];
-      placeholder=placeholder || r.kind==COAX_CK_Kind_param || ((r.kind==COAX_CK_Kind_array || r.kind==COAX_CK_Kind_view) && r.length<0) || (r.kind==COAX_CK_Kind_struct_ && nodes[(size_t)r.decl].generic);
+      placeholder=placeholder || r.kind==COAX_CK_Kind_param || r.kind==COAX_CK_Kind_hole || ((r.kind==COAX_CK_Kind_array || r.kind==COAX_CK_Kind_view) && r.length<0) || (r.kind==COAX_CK_Kind_struct_ && nodes[(size_t)r.decl].generic);
       if(r.kind==COAX_CK_Kind_array || r.kind==COAX_CK_Kind_view || r.kind==COAX_CK_Kind_result || r.kind==COAX_CK_Kind_optional)todo.push_back(r.elem);
       if(r.kind==COAX_CK_Kind_result)todo.push_back(r.sum_error);
     }
@@ -394,7 +401,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
   for(int64_t id=(int64_t)begin+1;id<=(int64_t)end;id++){
     const auto &v=nodes[(size_t)id];const auto loc=checked_loc(v.loc);const auto name=fast_str(v.name);const auto ty=types[(size_t)v.type];
     if(checked_type_tag(v.kind)){auto *p=checked_ref<TypeExpr>(objects,id);p->kind=(TypeExpr::Kind)(v.kind-1);p->loc=loc;p->name=name;p->read_only=v.flag;p->length=v.a && nodes[(size_t)v.a].kind==COAX_CK_Tag_type_param?nullptr:checked_ref<Expr>(objects,v.a);p->elem=checked_ref<TypeExpr>(objects,v.b);}
-    else if(checked_expr_tag(v.kind)){auto *p=checked_ref<Expr>(objects,id);p->kind=(ExprKind)(v.kind-16);p->loc=loc;p->text=name;p->type=ty;p->int_value=v.value;memcpy(&p->float_value,&v.floating,8);p->op=(Tok)v.op;
+    else if(checked_expr_tag(v.kind)){auto *p=checked_ref<Expr>(objects,id);p->kind=v.kind==COAX_CK_Tag_expr_hole?ExprKind::hole:(ExprKind)(v.kind-16);p->loc=loc;p->text=name;p->type=ty;p->int_value=v.value;memcpy(&p->float_value,&v.floating,8);p->op=(Tok)v.op;
       p->effects=v.effects;p->own_effects=v.own_effects;p->lhs=checked_ref<Expr>(objects,v.a);p->rhs=checked_ref<Expr>(objects,v.b);p->third=checked_ref<Expr>(objects,v.c);p->type_expr=checked_ref<TypeExpr>(objects,v.d);p->trunc=v.flag;p->negative=v.negative;p->folded=v.folded;p->compiler_generated=CK_generated(v.mark);p->lowering=v.lowering;p->mutation_status=v.mutation_status;p->mutation_op=(Tok)v.mutation_op;p->mutation_proc=checked_ref<ProcDecl>(objects,v.mutation_proc);p->field_index=(int32_t)v.field_index;p->proc=checked_ref<ProcDecl>(objects,v.proc);p->constant=checked_ref<ConstDecl>(objects,v.constant);p->builtin_print=v.builtin_print;p->byte_intrinsic=(ByteIntrinsic)v.byte_intrinsic;p->intrinsic=(Intrinsic)v.intrinsic;p->args={};p->fields={};p->sum_variant=(int32_t)v.sum_variant;p->propagate_type=v.propagate_type?types[(size_t)v.propagate_type]:nullptr;}
     else if(checked_stmt_tag(v.kind)){auto *p=checked_ref<Stmt>(objects,id);p->kind=(StmtKind)(v.kind-40);p->own_effects=v.own_effects;p->loc=loc;p->name=name;p->name2=fast_str(v.name2);p->name2_loc=checked_loc(v.loc2);p->decreases_loc=checked_loc(v.decreases_loc);p->type=ty;p->expr=checked_ref<Expr>(objects,v.a);p->expr2=checked_ref<Expr>(objects,v.b);p->target=nullptr;p->type_expr=nullptr;p->then_=nullptr;p->else_=nullptr;p->uninit=v.kind==COAX_CK_Tag_stmt_lease?false:v.flag;p->lease_write=v.kind==COAX_CK_Tag_stmt_lease?v.flag:false;
       if(v.kind==COAX_CK_Tag_stmt_var)p->type_expr=checked_ref<TypeExpr>(objects,v.d);
@@ -418,7 +425,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
       case COAX_CK_Tag_contract_clause:{auto *p=checked_ref<ContractClause>(objects,id);p->ensures=v.flag;p->loc=loc;p->expr=checked_ref<Expr>(objects,v.a);break;}
       case COAX_CK_Tag_ref_of_spec:{auto *p=checked_ref<RefOfSpec>(objects,id);p->name=name;p->module_alias=fast_str(v.name2);p->target=checked_ref<ProcDecl>(objects,v.proc);break;}
       case COAX_CK_Tag_import_:{auto *p=checked_ref<Import>(objects,id);p->loc=loc;p->module=name;break;}
-      case COAX_CK_Tag_check:{auto *p=checked_ref<CheckDecl>(objects,id);p->loc=loc;p->name=name;p->forall=v.flag;p->proc=checked_ref<ProcDecl>(objects,v.a);break;}
+      case COAX_CK_Tag_check:{auto *p=checked_ref<CheckDecl>(objects,id);p->loc=loc;p->name=name;p->forall=v.flag;p->sampled=v.flag2;p->proc=checked_ref<ProcDecl>(objects,v.a);break;}
     }
   }
   });

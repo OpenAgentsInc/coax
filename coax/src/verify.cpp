@@ -314,7 +314,16 @@ static bool run_all_checks(File *file, uint64_t max_steps, bool verbose, std::ve
       message = "compile-time evaluation exceeded " + std::to_string(r.budget) + " steps, the check's budget (" +
                 (c->steps ? "its own #steps" : "the file's: coax test --steps N, or #steps N on the check for its own") + ")";
     diagnostic_note(file->src, c->loc, true, "in " + std::string(kind) + " " + name);
+    std::string init_line;
+    if (r.has_seed_info) {
+      init_line = "seed = " + std::to_string(r.fail_seed) + ", case = " + std::to_string(r.fail_case_index);
+      if (!r.initial_counterexample.empty()) init_line += ": " + r.initial_counterexample;
+    } else if (!r.initial_counterexample.empty()) {
+      init_line = r.initial_counterexample;
+    }
+    if (!init_line.empty()) diagnostic_note(file->src, c->loc, false, "initial counterexample: " + init_line);
     if (!r.counterexample.empty()) diagnostic_note(file->src, c->loc, false, "counterexample: " + r.counterexample);
+    if (!r.reproducer.empty()) diagnostic_note(file->src, c->loc, false, "reproduce with:\n" + r.reproducer);
     // A check that passes only as native code fails this way on a busy host (#13392).
     if (native_timed_out(file, (size_t)index)) {
       char limit[32];
@@ -327,10 +336,12 @@ static bool run_all_checks(File *file, uint64_t max_steps, bool verbose, std::ve
       if (!r.counterexample.empty()) message += "; counterexample: " + r.counterexample;
     }
     if (r.capacity) capacity_refusal(*r.capacity);
-    error_at(file->src, r.loc, r.code.c_str(), message);
+    error_at(file->src, r.loc, r.code.c_str(), message, g_json_errors ? r.reproducer : "");
     if (!g_json_errors) {
       fprintf(stderr, "  note: in %s %s\n", kind, name.c_str());
+      if (!init_line.empty()) fprintf(stderr, "  initial counterexample: %s\n", init_line.c_str());
       if (!r.counterexample.empty()) fprintf(stderr, "  counterexample: %s\n", r.counterexample.c_str());
+      if (!r.reproducer.empty()) fprintf(stderr, "  reproduce with:\n%s\n", r.reproducer.c_str());
       if (native_timed_out(file, (size_t)index))
         fprintf(stderr, "  note: its native run stopped at the %g s wall-time limit (COAX_CHECK_SECONDS), so the evaluator ran it: this failure is the evaluator's, and the check may pass as native code on an idle host\n", g_native.limit);
     }

@@ -278,7 +278,7 @@ CK_some :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
 CK_sum_expression :: (c:CK_Context,id:int,want:CK_Hint)->int #effects(all) {
  e:=c.nodes[id];if e.kind==CK_Tag.expr_null {if c.types[want.type].kind!=CK_Kind.optional {CK_error(c,e.loc,"E0910","null requires an optional type context","");return 0;}c.nodes[id].sum_variant=0;return want.type;}
  if e.kind==CK_Tag.expr_sum || e.kind==CK_Tag.expr_some {return e.type;}
- t:=CK_value(c,e.a,CK_Hint.{});if t==0 {return 0;}r:=c.types[t];
+ t:=CK_value(c,e.a,ifx e.kind==CK_Tag.expr_try then CK_Hint.{type=c.nodes[c.state[0].current].type} else CK_Hint.{});if t==0 {return 0;}r:=c.types[t];
  if r.kind!=CK_Kind.result && r.kind!=CK_Kind.optional {CK_error(c,e.loc,"E0905","try and or_else require Result or optional","");return 0;}
  if e.kind==CK_Tag.expr_or_else {f:=CK_value(c,e.b,CK_Hint.{type=r.elem});if f!=0 && f!=r.elem {CK_error(c,c.nodes[e.b].loc,"E0906","or_else fallback must have the success payload type","");return 0;}return r.elem;}
  if c.state[0].defer_depth!=0 {CK_error(c,e.loc,"E0361","try cannot leave a deferred block","");return 0;}
@@ -313,3 +313,14 @@ CK_null_comparison :: (c:CK_Context,id:int)->int #effects(all) {
  null_id:=e.b;if left {null_id=e.a;}ignored:=CK_value(c,null_id,CK_Hint.{type=t});return 2;
 }
 CK_sum_contains_bounded :: (c:CK_Context,t:int,results:bool,limit:int)->bool #effects(all) {return CK_sum_scan(c,t,ifx results then 0 else 1,limit);}
+
+#test "R2 sum try hole expression adopts enclosing Result return type" {
+ nodes:[8]CK_Node;types:[24]CK_Type;errors:[4]CK_Error;bytes:[512]u8;state:=[1]CK_State.[CK_State.{used=5,type_count=17,current=2}];
+ c:=CK_Context.{nodes=nodes[..],types=types[..],errors=errors[..],bytes=bytes[..],state=state[..]};for i:0..<16 {types[i]=CK_builtin(i);}
+ types[16]=CK_Type.{kind=CK_Kind.result,name="Result(int, u8)",elem=11,sum_error=12,size=16,alignment=8,sum_payload_offset=8};
+ nodes[2]=CK_Node.{kind=CK_Tag.proc,type=16};nodes[3]=CK_Node.{kind=CK_Tag.expr_try,a=4};nodes[4]=CK_Node.{kind=CK_Tag.expr_hole};
+ t:=CK_value(c,3,CK_Hint.{});#assert t==11 && !state[0].fatal && state[0].error_count==0 && nodes[4].type==16;
+ // or_else scrutinee does NOT push enclosing return type into e.a
+ nodes[5]=CK_Node.{kind=CK_Tag.expr_or_else,a=6,b=7};nodes[6]=CK_Node.{kind=CK_Tag.expr_hole};nodes[7]=CK_Node.{kind=CK_Tag.expr_int,type=11};
+ t2:=CK_value(c,5,CK_Hint.{});#assert t2==0 && state[0].error_count==1 && errors[0].code=="E0905" && types[nodes[6].type].kind==CK_Kind.hole;
+}

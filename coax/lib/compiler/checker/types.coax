@@ -66,8 +66,14 @@ CK_const_int_depth :: (c:CK_Context,id:int,depth:int)->CM_Int #effects(all) {
   }return value;
 }
 CK_const_int :: (c:CK_Context,id:int)->CM_Int #effects(all) {return CK_const_int_depth(c,id,0);}
+CK_hole_type :: (c:CK_Context)->int #effects(all) {
+  for i:16..<c.state[0].type_count {if c.types[i].kind==CK_Kind.hole {return i;}}
+  return CK_new_type(c,CK_Type.{kind=CK_Kind.hole,name="?_"});
+}
+CK_is_hole_ty :: (c:CK_Context,t:int)->bool #effects(all) {return c.types[t].kind==CK_Kind.hole;}
 CK_resolve :: (c:CK_Context,id:int,by_value:CK_Access)->int #effects(all) {
   if id<2 {return CK_NONE;}e:=c.nodes[id];if !CK_enter(c,e.loc) {return CK_NONE;}defer CK_leave(c);
+  if e.kind==CK_Tag.type_hole {return CK_hole_type(c);}
   if e.kind==CK_Tag.type_optional {return CK_sum_type(c,CK_Kind.optional,CK_sum_inner(c,e.b),0,e.loc);}
   if e.kind==CK_Tag.type_named {
     if e.name=="Result" && e.name2.count==0 {return CK_result_syntax(c,id);}

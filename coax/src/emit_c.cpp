@@ -3019,6 +3019,9 @@ struct Emitter {
       case ExprKind::string_lit: return "COAX_STR(" + c_string_text(e->text) + ", " + std::to_string(e->text.count) + ")";
       case ExprKind::ct_value: return ct_name(e);
       case ExprKind::old_: return "coax_old_" + std::to_string(e->old_index);
+      case ExprKind::hole:
+        fputs("coax: internal error: unfinished ?_ hole reached the C emitter\n", stderr);
+        abort();
       case ExprKind::ident:
         if (e->constant) return ex(e->constant->expr);
         if (!ensures_result_expr.empty() && str_eq(e->text, "result")) return ensures_result_expr;

@@ -918,7 +918,7 @@ static bool import_protos(Source *src, const EmitOptions &opts, std::vector<Toke
   return true;
 }
 
-enum class Output : uint8_t { none, c, header, layout, deps, declarations, modules, lowering, effects, trust, stack, script, script_face };
+enum class Output : uint8_t { none, c, header, layout, deps, declarations, modules, lowering, effects, trust, stack, script, script_face, goals };
 
 // `coax deps --declarations` (schema coax.declarations.v1): each unit's
 // logical owner, every top-level declaration's nominal ID and every resolved
@@ -1793,8 +1793,11 @@ static std::string library_key(const Source *src, int32_t at, const EmitOptions 
 }  // namespace coax
 #include "cache_cutoff.cpp"
 #include "prove.cpp"
+#include "goals.cpp"
 namespace coax {
 
+uint64_t g_shrink_steps = 256;
+bool g_no_shrink = false;
 static std::string g_prove_only;
 static bool g_prove_verbose = false;
 static bool g_prove_json = false;
@@ -2503,7 +2506,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
   // alone when only bodies changed since a compile that passed (skeleton.cpp).
   SkeletonNow skeleton;
   SkeletonJob changed_bodies;
-  if (ok && serve_request() && !check_cache_disabled() && !parsed && !mutation_lowering && !g_timings.on() && g_semantic.path.empty() && g_evidence.path.empty() && !opts.lock_syscalls && opts.emit_sandbox_dir.empty() && opts.sandbox_target.empty() && !skeleton_off()) {
+  if (ok && serve_request() && !check_cache_disabled() && !parsed && !mutation_lowering && !g_timings.on() && g_semantic.path.empty() && g_evidence.path.empty() && !opts.goals && !opts.lock_syscalls && opts.emit_sandbox_dir.empty() && opts.sandbox_target.empty() && !skeleton_off()) {
     const std::string options = "library=" + std::to_string(library) + " metal=" + std::to_string(opts.metal) + " quantity_device=" + std::to_string(opts.quantity_device) +
                                 " freestanding=" + std::to_string(opts.freestanding) + " no_float=" + std::to_string(opts.no_float) +
                                 " bpf=" + std::to_string(opts.bpf) +
@@ -2549,15 +2552,16 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     else {TimedPhase phase{"check"};ok=check(arena,file,mutation_lowering);}
     g_before_checker = nullptr;
     changed_bodies.stop();
-    if(ok && skeleton.made) {skeleton_passed(&skeleton,tokens,file);serve_keep_passed(tree_path(src->units[0]->canonical),std::make_shared<PassedSkeleton>(std::move(skeleton.skeleton)));}
+    if(ok && !opts.goals && !file->has_holes && skeleton.made) {skeleton_passed(&skeleton,tokens,file);serve_keep_passed(tree_path(src->units[0]->canonical),std::make_shared<PassedSkeleton>(std::move(skeleton.skeleton)));}
     if(ok)ok=check_unit_calls(file);
     if(ok)ok=inline_notes(file);
     if(ok)ok=script_profile(file);
     if(ok)ok=lease_admit(file);
-    if(ok)ok=linear_admit(file);
+    if(ok)ok=linear_admit(file,opts.goals);
     if(ok)ok=contract_admit(file,opts);
     if(ok)ok=trap_elide_admit(file,opts);
-    if(ok && !parsed && (file->has_prove || g_prove_verbose || g_prove_json || !g_prove_only.empty())){
+    if(ok && !opts.goals && file->has_holes) ok=goals_admit_or_report(src,file,opts,false,nullptr);
+    if(ok && !parsed && !opts.goals && (file->has_prove || g_prove_verbose || g_prove_json || !g_prove_only.empty())){
       if (!check_cache_disabled()) { compiler_hash_start(); (void)compiler_hash(); }
       TimedPhase phase{"prove"};
       ok=prove_admit(file,opts,g_prove_only,g_prove_verbose,g_prove_json);
@@ -2569,10 +2573,10 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     if(ok)record_tree_costs(file);
     // --run-steps overrides the entry file's #run_steps; either replaces the default.
     if(opts.run_steps_given || !file->run_steps) file->run_steps=opts.run_steps;
-    if(ok && !parsed && !mutation_lowering) cutoff_snapshot_file(file);
-    if(ok && !parsed) {TimedPhase phase{"evaluate"};g_timings.run_steps=file->run_steps;ok=evaluate(file,file->run_steps,&g_timings.evaluated_steps,&g_timings.traversal_work);g_timings.peak_slots=file->ct_memory->peak_slots;g_timings.peak_containers=file->ct_memory->peak_containers;g_timings.peak_string_bytes=file->ct_memory->string_peak_bytes;}
+    if(ok && !parsed && !mutation_lowering && !file->has_holes) cutoff_snapshot_file(file);
+    if(ok && !parsed && !file->has_holes) {TimedPhase phase{"evaluate"};g_timings.run_steps=file->run_steps;ok=evaluate(file,file->run_steps,&g_timings.evaluated_steps,&g_timings.traversal_work);g_timings.peak_slots=file->ct_memory->peak_slots;g_timings.peak_containers=file->ct_memory->peak_containers;g_timings.peak_string_bytes=file->ct_memory->string_peak_bytes;}
   }
-  if (ok && !parsed) {TimedPhase phase{"authority"};if(run_checks && file->authority)ok=authority_checks(src,file,opts,dropped,mutation_lowering,tokens);}
+  if (ok && !parsed && !file->has_holes) {TimedPhase phase{"authority"};if(run_checks && file->authority)ok=authority_checks(src,file,opts,dropped,mutation_lowering,tokens);}
   if (!ok && !g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");
   return ok;
 }
@@ -2627,6 +2631,7 @@ static bool compile(const char *path, const EmitOptions &opts, Output what, std:
       (void)emit_c(&file, note_opts);
     }
   }
+  else if (what == Output::goals) {if(!goals_admit_or_report(&src,&file,opts,g_json_errors,text))return false;}
   else if (what == Output::header) *text = emit_header(&file);
   else if (what == Output::layout) *text = layout_report(&file);
   else if (what == Output::declarations) *text = declarations_report(&src, &file);
@@ -2980,6 +2985,8 @@ static int main_impl(int argc, char **argv) {
   g_prove_only.clear();
   g_prove_verbose = false;
   g_prove_json = false;
+  g_shrink_steps = 256;
+  g_no_shrink = false;
   g_emitted_opt_notes.clear();
   if (argc < 2) return usage();
   std::string cmd = argv[1];
@@ -3216,6 +3223,19 @@ static int main_impl(int argc, char **argv) {
       g_json_errors = g_diagnostics_json;   // no text trailers or notes between the JSON lines
     }
     else if (a == "--lib" || a == "--library") opts.library = true;
+    else if (a == "--goals" && cmd == "check") opts.goals = true;
+    else if (a == "--no-shrink" && (cmd == "test" || cmd == "c" || cmd == "build" || cmd == "run")) g_no_shrink = true;
+    else if (a == "--shrink-steps" && i + 1 < argc && (cmd == "test" || cmd == "c" || cmd == "build" || cmd == "run")) {
+      const char *value = argv[++i];
+      bool digits = *value != '\0';
+      for (const char *p = value; *p; p++) digits = digits && *p >= '0' && *p <= '9';
+      errno = 0;
+      g_shrink_steps = strtoull(value, nullptr, 10);
+      if (!digits || errno == ERANGE || g_shrink_steps > 1000000) {
+        fprintf(stderr, "coax: --shrink-steps requires a uint64 integer from 0 to 1000000\n");
+        return 1;
+      }
+    }
     else if (a == "--freestanding" && (cmd == "c" || cmd == "check")) opts.freestanding = true;
     else if (a == "--no-float" && (cmd == "c" || cmd == "check")) opts.no_float = true;
     else if (a == "--bpf" && (cmd == "c" || cmd == "check")) { opts.bpf = true; opts.freestanding = true; opts.no_float = true; opts.library = true; }
@@ -3490,7 +3510,12 @@ static int main_impl(int argc, char **argv) {
     g_prove_json = g_json_errors && !g_diagnostics_json;
     return front_end(input, &src, &arena, &file, opts, opts.library ? 1 : 2, /*run_checks=*/false) ? 0 : 1;
   }
-  if (cmd == "check") return compile(input, opts, Output::none, &text, opts.library ? 1 : 2, nullptr, false, sandbox_stem_for(input, out)) ? 0 : 1;
+  if (cmd == "check") {
+    if (!compile(input, opts, opts.goals ? Output::goals : Output::none, &text, opts.library ? 1 : 2, nullptr, false, sandbox_stem_for(input, out)))
+      return 1;
+    if (opts.goals) fwrite(text.data(), 1, text.size(), stdout);
+    return 0;
+  }
   if (cmd == "script") {
     if (!compile(input, opts, script_face ? Output::script_face : Output::script, &text, 1)) return 1;
     if (out.empty()) fwrite(text.data(), 1, text.size(), stdout);

@@ -9,6 +9,7 @@ PS_Tag :: enum u32 {
   type_dynamic = 4;
   type_param = 5;
   type_optional = 6;
+  type_hole = 7;
   expr_int_lit = 16;
   expr_float_lit = 17;
   expr_bool_lit = 18;
@@ -69,10 +70,11 @@ PS_Tag :: enum u32 {
   syscall_name = 84;
   decl_boundary = 85;
   decl_sandbox_strict = 86;
+  expr_hole = 87;
 }
 PS_Loc :: struct {line:int;column:int;offset:int;}
 PS_Token :: struct {kind:u32;text:string;loc:PS_Loc;value:u64;floating:f64;width:int;raw_count:int;}
-PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;has_stack_bound:bool;stack_bound:int;stack_bound_loc:PS_Loc;no_traps:bool;no_traps_loc:PS_Loc;total_decl:bool;total_loc:PS_Loc;decreases_head:int;decreases_loc:PS_Loc;linear_decl:bool;linear_loc:PS_Loc;syscalls_present:bool;syscall_head:int;syscalls_loc:PS_Loc;prove_decl:bool;prove_loc:PS_Loc;}
+PS_Node :: struct {kind:PS_Tag;loc:PS_Loc;name:string;name2:string;loc2:PS_Loc;a:int;b:int;c:int;d:int;head:int;tail:int;next:int;op:u32;flag:bool;flag2:bool;value:u64;seed_val:u64;floating:f64;width:int;end:int;quantity:u8;unit:[6]int;frame_decl:bool;frame:[4]int;effect_present:bool;pure_decl:bool;effect_head:int;effect_loc:PS_Loc;contract_head:int;refusal_only:bool;ref_of:int;has_stack_bound:bool;stack_bound:int;stack_bound_loc:PS_Loc;no_traps:bool;no_traps_loc:PS_Loc;total_decl:bool;total_loc:PS_Loc;decreases_head:int;decreases_loc:PS_Loc;linear_decl:bool;linear_loc:PS_Loc;syscalls_present:bool;syscall_head:int;syscalls_loc:PS_Loc;prove_decl:bool;prove_loc:PS_Loc;}
 // peak: the deepest nesting entered, so a build near PS_DEPTH_LIMIT is reported before it fails.
 PS_State :: struct {pos:int;used:int;depth:int;code:string;loc:PS_Loc;fix:string;length:int;development:bool;peak:int;}
 PS_Result :: struct {ok:bool;root:int;}
@@ -151,8 +153,13 @@ PS_type :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8)->int #effects(al
   while s[0].code=="" && PS_at(t,s,54) {v:=PS_take(t,s);id:=PS_new(n,s,out,PS_Tag.type_optional,v.loc);n[id].b=inner;inner=id;}
   return inner;
 }
+PS_is_hole :: (t:[] PS_Token,s:[] PS_State)->bool #effects(all) {
+  v:=PS_peek(t,s,0);w:=PS_peek(t,s,1);
+  return v.kind==54 && w.kind==1 && w.text=="_" && w.loc.offset==v.loc.offset+1;
+}
 PS_type_base :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8)->int #effects(all) {
   v:=PS_peek(t,s,0);if !PS_enter(s,out,v.loc) {return 0;}defer PS_leave(s);
+  if PS_is_hole(t,s) {PS_skip(t,s);PS_skip(t,s);return PS_new(n,s,out,PS_Tag.type_hole,v.loc);}
   if v.kind==8 {PS_skip(t,s);inner:=PS_type(t,n,s,out);PS_expect(t,s,out,9,"to close the parenthesized type");return PS_valid(s,inner);}
   id:=PS_new(n,s,out,PS_Tag.type_named,v.loc);
   if v.kind==12 {
@@ -341,6 +348,7 @@ PS_wide_type :: (n:[]PS_Node,s:[]PS_State,out:[]u8,root:int) #effects(all) {
 
 PS_primary :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8)->int #effects(all) {
   v:=PS_peek(t,s,0);id:=PS_new(n,s,out,PS_Tag.expr_int_lit,v.loc);
+  if PS_is_hole(t,s) {n[id].kind=PS_Tag.expr_hole;PS_skip(t,s);PS_skip(t,s);return PS_valid(s,id);}
   if v.kind==3 {n[id].value=v.value;PS_skip(t,s);return PS_valid(s,id);}
   if v.kind==4 {n[id].kind=PS_Tag.expr_float_lit;n[id].floating=v.floating;n[id].width=v.width;if v.width==32 {n[id].floating=cast(f64)cast(f32)v.floating;}PS_skip(t,s);return PS_valid(s,id);}
   if v.kind==5 {n[id].kind=PS_Tag.expr_string_lit;n[id].name=v.text;PS_skip(t,s);return PS_valid(s,id);}
@@ -923,6 +931,11 @@ PS_trim_name :: (source:string,start:int,stop:int)->string #effects(all) {end:=s
 // One budget directive after a check's name, if there is one; a malformed one fails the parse.
 // #steps N: the check's own step budget, which replaces the file's (value).
 // #traversal N: its own aggregate traversal budget, which replaces the default (width).
+PS_CASES_MAX :: 1048576;
+PS_forall_type :: (t:[] PS_Token,s:[] PS_State)->bool #effects(all) {
+  k0:=PS_peek(t,s,0).kind;k1:=PS_peek(t,s,1).kind;
+  return k0==12 || k1==14 || k1==10 || k1==9 || k1==6 || (k0==1 && (k1==8 || k1==20 || k1==54));
+}
 PS_check_budget :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,id:int) #effects(all) {
   at:=PS_peek(t,s,0);if at.kind!=6 {return;}
   if at.text=="steps" && n[id].value==0 {
@@ -935,25 +948,39 @@ PS_check_budget :: (t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,id:int) #
     if v.kind!=3 || v.value==0 || v.value>PS_TRAVERSAL_MAX {PS_fail(s,out,v.loc,"E0220","#traversal needs a whole number of value and field visits from 1 through 68719476736","#test \"the world builds\" #traversal 1000000000 { ... }");return;}
     PS_skip(t,s);n[id].width=cast(int)v.value;
   }
+  else if n[id].flag && at.text=="cases" && n[id].b==0 {
+    PS_skip(t,s);v:=PS_peek(t,s,0);
+    if v.kind!=3 || v.value==0 || v.value>PS_CASES_MAX {PS_fail(s,out,v.loc,"E0220","#cases needs a whole number of cases from 1 through 1048576","#forall (a: s64) #cases 256 { ... }");return;}
+    PS_skip(t,s);n[id].b=cast(int)v.value;n[id].flag2=true;
+  }
+  else if n[id].flag && at.text=="seed" && n[id].c==0 {
+    PS_skip(t,s);v:=PS_peek(t,s,0);
+    if v.kind!=3 {PS_fail(s,out,v.loc,"E0220","#seed needs a non-negative integer literal","#forall (a: s64) #seed 42 { ... }");return;}
+    PS_skip(t,s);n[id].c=1;n[id].seed_val=v.value;n[id].flag2=true;
+  }
 }
 PS_check :: (source:string,t:[] PS_Token,n:[] PS_Node,s:[] PS_State,out:[] u8,d:PS_Token)->int #effects(all) {
   id:=PS_new(n,s,out,PS_Tag.decl_check,d.loc);n[id].flag=d.text=="forall";p:=PS_new(n,s,out,PS_Tag.decl_proc,d.loc);n[id].a=p;
   if PS_at(t,s,5) {n[id].name=PS_take(t,s).text;}
   else if !n[id].flag {PS_fail(s,out,PS_peek(t,s,0).loc,"E0220","#test needs a name string","#test \"refunds never exceed payment\" { ... }");return 0;}
   start:=PS_peek(t,s,0).loc.offset;
-  while n[id].flag && !PS_at(t,s,10) && s[0].code=="" {
+  parens:=n[id].flag && PS_at(t,s,8);
+  if parens {PS_skip(t,s);n[id].flag2=true;}
+  stop:u32=ifx parens then 9 else 10;
+  while n[id].flag && !PS_at(t,s,stop) && !PS_at(t,s,6) && s[0].code=="" {
     v:=PS_ident(t,s,out,"a binding name");PS_expect(t,s,out,16,"after the binding name");
-    b:=PS_new(n,s,out,PS_Tag.decl_param,v.loc);n[b].name=v.text;k:=PS_peek(t,s,1).kind;
-    if k==14 || k==10 {n[b].a=PS_type(t,n,s,out);}
+    b:=PS_new(n,s,out,PS_Tag.decl_param,v.loc);n[b].name=v.text;
+    if PS_forall_type(t,s) {n[b].a=PS_type(t,n,s,out);}
     else {n[b].b=PS_expression(t,n,s,out);PS_expect(t,s,out,22,"in the range; a #forall binding is a type or lo..<hi");n[b].c=PS_expression(t,n,s,out);}
     PS_link(n,p,b);if !PS_at(t,s,14) {break;}PS_skip(t,s);
   }
+  if parens {PS_expect(t,s,out,9,"to close '('");}
   if n[id].flag && n[p].head==0 {PS_fail(s,out,PS_peek(t,s,0).loc,"E0220","#forall needs at least one binding","#forall a: u8, b: bool { ... }");return 0;}
   if n[id].flag && n[id].name.count==0 {
     n[id].name=PS_trim_name(source,start,PS_peek(t,s,0).loc.offset);
   }
-  // #steps N and #traversal N, in either order: the check's own budgets.
-  PS_check_budget(t,n,s,out,id);PS_check_budget(t,n,s,out,id);
+  // #steps N, #traversal N, #cases N, and #seed N in any order.
+  PS_check_budget(t,n,s,out,id);PS_check_budget(t,n,s,out,id);PS_check_budget(t,n,s,out,id);PS_check_budget(t,n,s,out,id);
   n[p].name=n[id].name;n[p].b=PS_block(t,n,s,out);return PS_valid(s,id);
 }
 // Tokens for `#test "a" #steps N {}` with the budget token's kind and value.
@@ -6257,4 +6284,101 @@ PS_frame_test_tokens :: ()->[19]PS_Token #effects(all) {
   utok:=[4] PS_Token.[PS_Token.{kind=1,text="x"},PS_Token.{kind=52,text="!",loc=PS_Loc.{line=12,column=6}},PS_Token.{kind=15},PS_Token.{}];
   state[0]=PS_State.{};uid:=PS_expression(utok[..],nodes[..],state[..],message[..]);
   #assert uid!=0 && state[0].code=="" && nodes[uid].kind==PS_Tag.expr_unary && nodes[uid].op==52 && nodes[uid].flag && nodes[uid].loc.line==12 && nodes[uid].loc.column==6 && nodes[nodes[uid].a].kind==PS_Tag.expr_ident;
+}
+
+#test "typed holes ?_ parse in type and expression positions and require adjacent '?' and '_'" {
+  nodes:[64] PS_Node;state:[1] PS_State;message:[4096] u8;
+  htok:=[4] PS_Token.[PS_Token.{kind=54,text="?",loc=PS_Loc.{line=3,column=7,offset=10}},PS_Token.{kind=1,text="_",loc=PS_Loc.{line=3,column=8,offset=11}},PS_Token.{kind=15},PS_Token.{}];
+  tid:=PS_type(htok[..],nodes[..],state[..],message[..]);
+  #assert tid!=0 && state[0].code=="" && state[0].pos==2 && nodes[tid].kind==PS_Tag.type_hole && cast(u32)nodes[tid].kind==7 && nodes[tid].loc.line==3 && nodes[tid].loc.column==7;
+  state[0]=PS_State.{};eid:=PS_expression(htok[..],nodes[..],state[..],message[..]);
+  #assert eid!=0 && state[0].code=="" && state[0].pos==2 && nodes[eid].kind==PS_Tag.expr_hole && cast(u32)nodes[eid].kind==87 && nodes[eid].loc.line==3 && nodes[eid].loc.column==7;
+  // Exhausted node store returns 0 via PS_valid / PS_new
+  small:[1] PS_Node;state[0]=PS_State.{};#assert PS_primary(htok[..],small[..],state[..],message[..])==0 && state[0].code=="E0221";
+  state[0]=PS_State.{};#assert PS_type(htok[..],small[..],state[..],message[..])==0 && state[0].code=="E0221";
+
+  // Adjacent-token and kind boundaries on PS_is_hole
+  bad:=htok;bad[0].kind=53;state[0]=PS_State.{};#assert !PS_is_hole(bad[..],state[..]);
+  bad=htok;bad[0].kind=55;state[0]=PS_State.{};#assert !PS_is_hole(bad[..],state[..]);
+  bad=htok;bad[1].kind=0;state[0]=PS_State.{};#assert !PS_is_hole(bad[..],state[..]);
+  bad=htok;bad[1].kind=2;state[0]=PS_State.{};#assert !PS_is_hole(bad[..],state[..]);
+  bad=htok;bad[1].text="x";state[0]=PS_State.{};#assert !PS_is_hole(bad[..],state[..]);
+  bad=htok;bad[1].loc.offset=10;state[0]=PS_State.{};#assert !PS_is_hole(bad[..],state[..]);
+  bad=htok;bad[1].loc.offset=12;state[0]=PS_State.{};#assert !PS_is_hole(bad[..],state[..]) && PS_primary(bad[..],nodes[..],state[..],message[..])==0 && state[0].code=="E0205";
+}
+
+#test "sampled #forall parenthesized bindings, compound types, #cases and #seed budgets" {
+  nodes:[96] PS_Node;state:[1] PS_State;message:[4096] u8;
+  // Parenthesized #forall (a: s64, xs: [16]u8, opt: s32?, p: Pair(s32), q: M.S) #steps 9 #traversal 8 #cases 7 #seed 6 {}
+  src:="(a: s64, xs: [16]u8) {}";
+  ptok:=[36] PS_Token.[
+    PS_Token.{kind=8,loc=PS_Loc.{offset=0}},
+    PS_Token.{kind=1,text="a"},PS_Token.{kind=16},PS_Token.{kind=1,text="s64"},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="xs"},PS_Token.{kind=16},PS_Token.{kind=12},PS_Token.{kind=3,value=16},PS_Token.{kind=13},PS_Token.{kind=1,text="u8"},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="opt"},PS_Token.{kind=16},PS_Token.{kind=1,text="s32"},PS_Token.{kind=54},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="p"},PS_Token.{kind=16},PS_Token.{kind=1,text="Pair"},PS_Token.{kind=8},PS_Token.{kind=1,text="s32"},PS_Token.{kind=9},PS_Token.{kind=14},
+    PS_Token.{kind=1,text="q"},PS_Token.{kind=16},PS_Token.{kind=1,text="M"},PS_Token.{kind=20},PS_Token.{kind=1,text="S"},
+    PS_Token.{kind=9},
+    PS_Token.{kind=6,text="steps",loc=PS_Loc.{offset=20}},PS_Token.{kind=3,value=9},
+    PS_Token.{kind=6,text="traversal"},PS_Token.{kind=3,value=8},
+    PS_Token.{kind=10},PS_Token.{kind=11}];
+  ext:[42] PS_Token;for i:0..<34 {ext[i]=ptok[i];}
+  ext[34]=PS_Token.{kind=6,text="cases"};ext[35]=PS_Token.{kind=3,value=7};
+  ext[36]=PS_Token.{kind=6,text="seed"};ext[37]=PS_Token.{kind=3,value=6};
+  ext[38]=PS_Token.{kind=10};ext[39]=PS_Token.{kind=11};
+  cid:=PS_check(src,ext[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"});
+  #assert cid!=0 && state[0].code=="" && nodes[cid].flag && nodes[cid].flag2 && nodes[cid].value==9 && nodes[cid].width==8 && nodes[cid].b==7 && nodes[cid].c==1 && nodes[cid].seed_val==6 && nodes[cid].name=="(a: s64, xs: [16]u8)";
+  b1:=nodes[nodes[cid].a].head;b2:=nodes[b1].next;b3:=nodes[b2].next;b4:=nodes[b3].next;b5:=nodes[b4].next;
+  #assert b1!=0 && nodes[b1].a!=0 && b2!=0 && nodes[nodes[b2].a].kind==PS_Tag.type_array && b3!=0 && nodes[nodes[b3].a].kind==PS_Tag.type_optional && b4!=0 && nodes[nodes[b4].a].head!=0 && b5!=0 && nodes[nodes[b5].a].name2=="M";
+
+  // Single parenthesized binding (k1==9) and unparenthesized #cases alone / #seed=0 alone (k1==6, trailing comma before directive)
+  onep:=[9] PS_Token.[PS_Token.{kind=5,text="p"},PS_Token.{kind=8},PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="s64"},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};oc:=PS_check("\"p\" (x: s64) {}",onep[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"});
+  #assert oc!=0 && state[0].code=="" && nodes[oc].flag2 && nodes[nodes[nodes[oc].a].head].a!=0;
+  unpc:=[9] PS_Token.[PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="s64"},PS_Token.{kind=14},PS_Token.{kind=6,text="cases"},PS_Token.{kind=3,value=1},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};ucc:=PS_check("x: s64, {}",unpc[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"});
+  #assert ucc!=0 && state[0].code=="" && nodes[ucc].flag2 && nodes[ucc].b==1 && nodes[ucc].c==0;
+  unps:=[8] PS_Token.[PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="s64"},PS_Token.{kind=6,text="seed"},PS_Token.{kind=3,value=0},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};ucs:=PS_check("x: s64 {}",unps[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"});
+  #assert ucs!=0 && state[0].code=="" && nodes[ucs].flag2 && nodes[ucs].b==0 && nodes[ucs].c==1 && nodes[ucs].seed_val==0;
+  badann:=[7] PS_Token.[PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="u8"},PS_Token.{kind=14},PS_Token.{kind=7,text="linear"},PS_Token.{kind=10},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_check("x: u8, @linear {",badann[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"})==0 && state[0].code=="E0208";
+
+  // Range expressions starting with '-', '-(1)', and '0' are not misclassified as types
+  rng1:=[9] PS_Token.[PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=35,text="-"},PS_Token.{kind=3,value=2},PS_Token.{kind=22},PS_Token.{kind=3,value=3},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};rc1:=PS_check("x: -2..<3 {}",rng1[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"});
+  #assert rc1!=0 && state[0].code=="" && !nodes[rc1].flag2 && nodes[nodes[nodes[rc1].a].head].a==0 && nodes[nodes[nodes[rc1].a].head].b!=0;
+  rng2:=[11] PS_Token.[PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=35,text="-"},PS_Token.{kind=8},PS_Token.{kind=3,value=1},PS_Token.{kind=9},PS_Token.{kind=22},PS_Token.{kind=3,value=3},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};rc2:=PS_check("x: -(1)..<3 {}",rng2[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"});
+  #assert rc2!=0 && state[0].code=="" && nodes[nodes[nodes[rc2].a].head].a==0;
+  // PS_forall_type boundary probes
+  ft:=[3] PS_Token.[PS_Token.{kind=11},PS_Token.{kind=22},PS_Token.{}];state[0]=PS_State.{};#assert !PS_forall_type(ft[..],state[..]);
+  ft[0].kind=13;#assert !PS_forall_type(ft[..],state[..]);
+  ft[0].kind=2;ft[1].kind=8;#assert !PS_forall_type(ft[..],state[..]);
+  ft[0].kind=1;ft[1].kind=7;#assert !PS_forall_type(ft[..],state[..]);
+  ft[0].kind=1;ft[1].kind=19;#assert !PS_forall_type(ft[..],state[..]);
+  ft[0].kind=1;ft[1].kind=21;#assert !PS_forall_type(ft[..],state[..]);
+  ft[0].kind=1;ft[1].kind=53;#assert !PS_forall_type(ft[..],state[..]);
+  ft[0].kind=1;ft[1].kind=55;#assert !PS_forall_type(ft[..],state[..]);
+
+  // Error boundaries: empty (), missing ')', #cases 0 / 1048576 / 1048577 / non-int / dup, #seed non-int / dup, #test #cases / #seed
+  emp:=[5] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_check("() {}",emp[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"})==0 && state[0].code=="E0220";
+  unclosed:=[7] PS_Token.[PS_Token.{kind=8},PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="s64"},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_check("(x: s64 {}",unclosed[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"})==0 && state[0].code=="E0201";
+  for lim:[3] u64.[0,1048576,1048577] {
+    ct:=[8] PS_Token.[PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="s64"},PS_Token.{kind=6,text="cases"},PS_Token.{kind=3,value=lim},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+    state[0]=PS_State.{};cid2:=PS_check("x: s64 {}",ct[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"});
+    if lim==1048576 {#assert cid2!=0 && state[0].code=="" && nodes[cid2].b==1048576;}else {#assert cid2==0 && state[0].code=="E0220";}
+  }
+  badc:=[8] PS_Token.[PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="s64"},PS_Token.{kind=6,text="cases"},PS_Token.{kind=1,text="n"},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_check("x: s64 {}",badc[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"})==0 && state[0].code=="E0220";
+  bads:=badc;bads[3].text="seed";state[0]=PS_State.{};#assert PS_check("x: s64 {}",bads[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"})==0 && state[0].code=="E0220";
+  dupc:=[10] PS_Token.[PS_Token.{kind=1,text="x"},PS_Token.{kind=16},PS_Token.{kind=1,text="s64"},PS_Token.{kind=6,text="cases"},PS_Token.{kind=3,value=4},PS_Token.{kind=6,text="cases"},PS_Token.{kind=3,value=8},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_check("x: s64 {}",dupc[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"})==0 && state[0].code=="E0201";
+  dups:=dupc;dups[3].text="seed";dups[5].text="seed";state[0]=PS_State.{};#assert PS_check("x: s64 {}",dups[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="forall"})==0 && state[0].code=="E0201";
+  tc:=PS_steps_tokens(3,8,"cases");state[0]=PS_State.{};#assert PS_check("\"a\" #cases 8 {}",tc[0..<6],nodes[..],state[..],message[..],PS_Token.{kind=6,text="test"})==0 && state[0].code=="E0201";
+  ts:=PS_steps_tokens(3,8,"seed");state[0]=PS_State.{};#assert PS_check("\"a\" #seed 8 {}",ts[0..<6],nodes[..],state[..],message[..],PS_Token.{kind=6,text="test"})==0 && state[0].code=="E0201";
+  tp:=[7] PS_Token.[PS_Token.{kind=5,text="a"},PS_Token.{kind=8},PS_Token.{kind=1,text="x"},PS_Token.{kind=9},PS_Token.{kind=10},PS_Token.{kind=11},PS_Token.{}];
+  state[0]=PS_State.{};#assert PS_check("\"a\" (x) {}",tp[..],nodes[..],state[..],message[..],PS_Token.{kind=6,text="test"})==0 && state[0].code=="E0201";
 }

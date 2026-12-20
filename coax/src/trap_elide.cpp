@@ -1236,6 +1236,9 @@ struct ProcTrapAnalyzer {
         (void)eval_expr(e->lhs, dom, record_sites, in_loop);
         return res;
 
+      case ExprKind::hole:
+        return res;
+
       case ExprKind::struct_lit:
         for (const FieldInit &fi : e->fields) (void)eval_expr(fi.value, dom, record_sites, in_loop);
         return res;
@@ -2904,6 +2907,7 @@ bool trap_elide_admit(File *file, const EmitOptions &opts) {
   bool ok = true;
   if (file->has_verification_contracts) {
     for (const ProcDecl *gp : file->generics) {
+      if (opts.goals && proc_has_hole(gp)) continue;
       if (!validate_decreases_and_total(file, gp, opts, *plan, true)) ok = false;
     }
   }
@@ -2912,12 +2916,14 @@ bool trap_elide_admit(File *file, const EmitOptions &opts) {
   for (const ProcDecl *p : file->procs) {
     if (!p) continue;
     if (p->origin && failed_origins.count(p->origin)) continue;
+    const bool skip_goal_traps = opts.goals && proc_has_hole(p);
     bool proc_ok = true;
-    if (file->has_verification_contracts) {
+    if (file->has_verification_contracts && !skip_goal_traps) {
       if (!validate_decreases_and_total(file, p, opts, *plan, false)) proc_ok = false;
     }
     if (proc_ok && !p->foreign && p->body) {
       ProcTrapAnalyzer analyzer{file, p, opts, *plan};
+      if (skip_goal_traps) analyzer.enforce_no_traps = false;
       if (!analyzer.run()) proc_ok = false;
     }
     if (!proc_ok) {

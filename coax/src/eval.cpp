@@ -517,6 +517,10 @@ struct Evaluator {
   // An exhausted step budget outside a check is printed once the calls have
   // unwound and charged their steps, with its consumers (held_failure).
   bool held_failure = false;
+  bool in_forall_check = false;
+  bool in_shrink_probe = false;
+  std::string shrunk_cex, shrunk_init_cex, shrunk_repro;
+  uint64_t shrunk_probes = 0;
   std::vector<Loc> held_trace;
   uint64_t steps_needed = 0;
 
@@ -2277,6 +2281,9 @@ struct Evaluator {
         return literal(e);
       case ExprKind::old_:
         return clone(frame.old_values[(size_t)e->old_index]);
+      case ExprKind::hole:
+        err(e->loc, "E0952", "unfinished typed hole '?_'");
+        return {};
       case ExprKind::ident:
       case ExprKind::field:
       case ExprKind::index: {
@@ -2630,6 +2637,12 @@ struct Evaluator {
         calls.pop_back();
         if (!failed && shadow_ref) {
           ProcDecl *ref_proc = called->ref_of->target;
+          std::vector<Value> pre_ref_args;
+          if (quiet && !in_shrink_probe && !in_forall_check && !g_no_shrink && g_shrink_steps > 0) {
+            pre_ref_args.reserve(shadow_ref_locals.size());
+            for (const CtLocal &loc_v : shadow_ref_locals)
+              pre_ref_args.push_back(deep_clone_probe_arg(loc_v.value, e->loc));
+          }
           CtFrame ref_callee;
           ref_callee.procedure = ref_proc;
           ref_callee.locals = std::move(shadow_ref_locals);
@@ -2710,6 +2723,10 @@ struct Evaluator {
             }
             if (!failed && called->ret != &T_VOID) {
               ref_of_verify_value(e->loc, called, result, ref_result, "return");
+            }
+            if (failed && quiet && !in_shrink_probe && !in_forall_check && !pre_ref_args.empty() &&
+                fail_code == "E0406" && fail_message.rfind("#ref_of mismatch", 0) == 0) {
+              shrink_ref_of_call(e->loc, called, pre_ref_args);
             }
           }
         }
@@ -3814,11 +3831,78 @@ struct Evaluator {
     std::stable_sort(out->profile.begin(), out->profile.end(), [](const StepProfileRow &a, const StepProfileRow &b) { return a.own > b.own; });
   }
 
+#include "shrink.cpp"
+
   CheckOutcome check(CheckDecl *c) {
     CheckOutcome out;
     ProcDecl *p = c->proc;
+    in_forall_check = c->forall;
     ensure_slots(p);
     begin_site(c, std::string(c->forall ? "#forall" : "#test") + " '" + to_std(c->name) + "' itself", c->loc);
+    if (c->sampled) {
+      const size_t np = (size_t)p->params.count;
+      std::vector<bool> has_b(np, false);
+      std::vector<int64_t> lo_b(np, 0), hi_b(np, 0);
+      for (size_t i = 0; i < np && !failed; i++) {
+        const Param &prm = p->params[(int32_t)i];
+        const Binding &b = c->domains[(int32_t)i];
+        if (b.lo) {
+          Domain dom;
+          if (!domain(prm, b, &dom)) break;
+          has_b[i] = true;
+          lo_b[i] = dom.fact.first;
+          hi_b[i] = dom.fact.first + (int64_t)dom.fact.count - 1;
+        } else if (!can_sample_type(prm.type)) {
+          err(prm.loc, "E0379", "#forall cannot sample " + std::string(prm.type ? prm.type->name : "invalid"));
+        }
+      }
+      const uint64_t seed = c->has_seed ? c->seed : default_forall_seed(c->name);
+      const uint64_t num_cases = c->cases ? c->cases : 256;
+      SplitMix64 rng(seed);
+      for (uint64_t ci = 0; ci < num_cases && !failed; ci++) {
+        std::vector<Value> vals(np);
+        CtFrame frame;
+        frame.procedure = p;
+        for (size_t i = 0; i < np && !failed; i++) {
+          if (has_b[i]) {
+            uint64_t span = (uint64_t)(hi_b[i] - lo_b[i]) + 1ULL;
+            int64_t v = lo_b[i] + (int64_t)rng.bounded(span);
+            vals[i] = scalar(p->params[(int32_t)i].type, (uint64_t)v);
+          } else {
+            vals[i] = sample_value(p->params[(int32_t)i].type, rng, (size_t)ci, c->loc);
+          }
+          frame.locals.push_back({p->params[(int32_t)i].name, deep_clone_probe_arg(vals[i], c->loc), true});
+        }
+        if (failed) break;
+        Value ignored;
+        stmt(p->body, frame, &ignored);
+        out.cases++;
+        if (failed) {
+          out.loc = fail_loc;
+          out.code = fail_code;
+          out.message = fail_message;
+          out.has_seed_info = true;
+          out.fail_seed = seed;
+          out.fail_case_index = ci;
+          if (!steps_exceeded) shrink_forall_failure(c, vals, has_b, lo_b, hi_b, &out);
+          else out.counterexample = format_tuple_cex(p, vals);
+          break;
+        }
+      }
+      out.executed = std::move(executed);
+      out.committed = std::move(committed);
+      out.passed = !failed;
+      out.steps = steps;
+      out.budget = max_steps;
+      out.over_budget = failed && out.code == "E0400" && steps_exceeded;
+      profile_rows(&out);
+      if (out.code.empty()) {
+        out.loc = fail_loc;
+        out.code = fail_code;
+        out.message = fail_message;
+      }
+      return out;
+    }
     std::vector<Domain> bound;
     uint64_t total = 1;
     domains(c, &bound, &total);
@@ -3837,8 +3921,31 @@ struct Evaluator {
       stmt(p->body, frame, &ignored);
       out.cases++;
       if (failed) {
-        for (size_t i = 0; i < bound.size(); i++)
-          out.counterexample += (i ? ", " : "") + to_std(p->params[(int32_t)i].name) + " = " + show(scalar(bound[i].type, words[i]));
+        out.loc = fail_loc;
+        out.code = fail_code;
+        out.message = fail_message;
+        if (c->forall && !bound.empty() && !steps_exceeded) {
+          std::vector<Value> cur_vals(bound.size());
+          std::vector<bool> has_b(bound.size(), false);
+          std::vector<int64_t> lo_b(bound.size(), 0), hi_b(bound.size(), 0);
+          for (size_t i = 0; i < bound.size(); i++) {
+            cur_vals[i] = scalar(bound[i].type, words[i]);
+            if (bound[i].fact.kind == 5) {
+              has_b[i] = true;
+              lo_b[i] = bound[i].fact.first;
+              hi_b[i] = bound[i].fact.first + (int64_t)bound[i].fact.count - 1;
+            }
+          }
+          shrink_forall_failure(c, cur_vals, has_b, lo_b, hi_b, &out);
+        } else if (c->forall) {
+          for (size_t i = 0; i < bound.size(); i++)
+            out.counterexample += (i ? ", " : "") + to_std(p->params[(int32_t)i].name) + " = " + show(scalar(bound[i].type, words[i]));
+        } else if (!shrunk_cex.empty()) {
+          out.counterexample = shrunk_cex;
+          out.initial_counterexample = shrunk_init_cex;
+          out.reproducer = shrunk_repro;
+          out.shrink_probes = shrunk_probes;
+        }
         break;
       }
       cursor = FD_advance(cursor);
@@ -3851,9 +3958,11 @@ struct Evaluator {
     out.budget = max_steps;
     out.over_budget = failed && fail_code == "E0400" && steps_exceeded;
     profile_rows(&out);
-    out.loc = fail_loc;
-    out.code = fail_code;
-    out.message = fail_message;
+    if (out.code.empty()) {
+      out.loc = fail_loc;
+      out.code = fail_code;
+      out.message = fail_message;
+    }
     return out;
   }
 };
@@ -3934,6 +4043,10 @@ bool prepare_native_check_domains(File *file, NativeCheckCPlan *plan, uint64_t s
       return false;
     }
     CheckDecl *check = file->checks[(int32_t)entry.declaration_index];
+    if (check->sampled) {
+      error_at(file->src, check->loc, "E0413", "sampled #forall check is outside static native-check domain C emission");
+      return false;
+    }
     Evaluator evaluator{file};
     evaluator.max_steps = check->steps ? check->steps : steps;
     if (check->traversal) evaluator.traversal_limit = check->traversal;
@@ -3973,6 +4086,7 @@ bool prepare_native_check_domains(File *file, NativeCheckCPlan *plan, uint64_t s
 
 bool native_check_domains_quiet(File *file, NativeCheckCEntry *entry, uint64_t steps) {
   CheckDecl *check = const_cast<CheckDecl *>(entry->check);
+  if (check->sampled) return false;
   Evaluator evaluator{file};
   evaluator.max_steps = check->steps ? check->steps : steps;
   if (check->traversal) evaluator.traversal_limit = check->traversal;

@@ -356,7 +356,7 @@ enum class TypeKind : uint8_t {
   invalid, void_, integer, floating, bool_, string_, untyped_int, untyped_float,
   struct_, enum_, array, view,
   param,  // a type parameter's placeholder ($T): checked, never laid out or emitted
-  union_, result, optional,
+  union_, result, optional, hole,
 };
 
 struct StructDecl;
@@ -375,6 +375,9 @@ struct TypeInfo {
   StructDecl *struct_decl = nullptr;
   EnumDecl *enum_decl = nullptr;
   const TypeInfo *physical = nullptr; // compiler-selected transparent quantity carrier
+  const TypeInfo *unit_type = nullptr; // nominal @unit tag type for Quantity / Spatial
+  const TypeInfo *frame_type = nullptr; // nominal @frame tag type for Spatial
+  uint8_t space_kind = 0;    // SP_Kind (0 raw, 1 point, 2 vector, 3 transform)
   int32_t id = 0;            // generated C names for arrays and views
   UnionDecl *union_decl = nullptr;
   const TypeInfo *sum_error = nullptr;
@@ -526,7 +529,7 @@ struct TypeArgument {
 };
 
 struct TypeExpr {
-  enum Kind : uint8_t { named, array, view, dynamic, param, optional } kind = named;
+  enum Kind : uint8_t { named, array, view, dynamic, param, optional, hole } kind = named;
   Loc loc;
   Str name;                  // named
   Expr *length = nullptr;    // array
@@ -538,7 +541,7 @@ struct TypeExpr {
 enum class ExprKind : uint8_t {
   int_lit, float_lit, bool_lit, string_lit, ident, call, unary, binary, run,
   field, index, slice, struct_lit, array_lit, cast, ifx, enum_value, ct_value,
-  sum, null_, some, try_, or_else, old_,
+  sum, null_, some, try_, or_else, old_, hole,
 };
 
 // Built-in math, the same in C, Metal and compile-time evaluation.
@@ -809,6 +812,10 @@ struct CheckDecl {
   Str name;               // the #test's string, or the bindings' text for an unnamed #forall
   Loc loc;
   bool forall = false;
+  bool sampled = false;   // parenthesized #forall (...) or #cases / #seed: deterministic property sampling
+  bool has_seed = false;
+  uint64_t cases = 0;     // #cases N (0: default 256 when sampled)
+  uint64_t seed = 0;      // #seed S
   Slice<Binding> domains;  // one per parameter of proc
   ProcDecl *proc = nullptr;
   uint64_t steps = 0;      // #steps N: this check's own step budget (0: the file's, coax test --steps)
@@ -868,6 +875,7 @@ struct File {
   std::vector<uint8_t> unit_boundary;
   std::vector<uint8_t> unit_sandbox_strict;
   bool has_prove = false;
+  bool has_holes = false;
   std::shared_ptr<struct TrapElidePlan> trap_elide;
   Str bpf_license;       // #bpf_license "..."; (defaults to "GPL" under --bpf)
   ~File();
@@ -930,13 +938,19 @@ struct EmitOptions {
   int32_t split = 0;  // --split N: a --library unit's C as N translation units and a shared one (#12938)
   uint64_t split_unit = 512 << 10;  // --split-unit BYTES: one translation unit per this many bytes of procedures' C
   uint64_t prove_steps = 500000;  // --prove-steps N: deterministic solver budget per #prove procedure
+  bool goals = false;     // coax check --goals: emit coax.goals.v1 instead of refusing ?_ with E0952
 };
+extern uint64_t g_shrink_steps;
+extern bool g_no_shrink;
+bool proc_has_hole(const ProcDecl *p);
+bool goals_admit_or_report(const Source *src, const File *file, const EmitOptions &opts,
+                           bool json_mode, std::string *out_report);
 extern bool g_opt_notes;
 void emit_opt_note(const Source *src, Loc loc, const char *code, const char *pass,
                    const std::string &proc, const std::string &reason);
 bool lease_admit(const File *file);
 bool type_is_linear(Type t);
-bool linear_admit(const File *file);
+bool linear_admit(const File *file, bool goals_mode = false);
 bool type_has_struct_invariant(Type t);
 bool proc_checks_view_param_invariants(const ProcDecl *p, int32_t param_idx);
 bool contract_admit(File *file, const EmitOptions &opts);
@@ -1041,6 +1055,12 @@ struct CheckOutcome {
   Loc loc;                     // the failure
   std::string code, message;   // the failure's error code and message
   std::string counterexample;  // #forall: "a = 3, b = true"
+  std::string initial_counterexample;  // raw unshrunk witness when shrinking reduced it
+  std::string reproducer;      // ready-to-paste #test regression block
+  uint64_t shrink_probes = 0;
+  uint64_t fail_seed = 0;
+  uint64_t fail_case_index = 0;
+  bool has_seed_info = false;
   std::vector<const ProcDecl *> executed; // procedures actually entered by this check
   std::vector<const ProcDecl *> committed; // procedures completing a non-refusal normal return in this check
   // A capacity the check exhausted (#12926): resource, limit, use, consumers, fix.

@@ -114,9 +114,9 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
     if ek!=CK_Tag.expr_call && t!=CK_NONE {CK_error(c,c.nodes[id].loc,"E0322","this expression's value is not used","assign it, or remove it");}
     else if ek==CK_Tag.expr_call && t!=1 && t!=CK_NONE {en:=c.nodes[sa].name;parts:=[5] string.["the result of '",en,"' (",c.types[t].name,") is not used"];fix:=[5] string.["use it: result := ",en,"(...); or drop it: _ = ",en,"(...);"];CK_error(c,c.nodes[id].loc,"E0323",CK_text(c,parts[..]),CK_text(c,fix[..]));}return;
   }
-  if kind==CK_Tag.stmt_assert {sa:=c.nodes[id].a;t:=CK_value(c,sa,CK_Hint.{});if t!=CK_NONE && t!=2 {CK_error(c,c.nodes[sa].loc,"E0346","#assert requires bool","");}return;}
+  if kind==CK_Tag.stmt_assert {sa:=c.nodes[id].a;t:=CK_value(c,sa,CK_Hint.{type=2});if t!=CK_NONE && t!=2 && !CK_is_hole_ty(c,t) {CK_error(c,c.nodes[sa].loc,"E0346","#assert requires bool","");}return;}
   if kind==CK_Tag.stmt_if || kind==CK_Tag.stmt_while {
-    sa:=c.nodes[id].a;t:=CK_value(c,sa,CK_Hint.{});if t!=CK_NONE && t!=2 {fix:="";if CK_numeric(c,t) {fix="compare it: x != 0";}CK_error(c,c.nodes[sa].loc,"E0331",CK_join2(c,"condition must be bool, found ",c.types[t].name),fix);}
+    sa:=c.nodes[id].a;t:=CK_value(c,sa,CK_Hint.{type=2});if t!=CK_NONE && t!=2 && !CK_is_hole_ty(c,t) {fix:="";if CK_numeric(c,t) {fix="compare it: x != 0";}CK_error(c,c.nodes[sa].loc,"E0331",CK_join2(c,"condition must be bool, found ",c.types[t].name),fix);}
     if kind==CK_Tag.stmt_while {CK_loop_invariants(c,id);CK_decreases(c,id);CK_loop(c,c.nodes[id].c);}else {CK_stmt(c,c.nodes[id].c);sd:=c.nodes[id].d;if CK_has(sd) {CK_stmt(c,sd);}}return;
   }
   s:=c.nodes[id];
@@ -156,10 +156,11 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
   if s.kind==CK_Tag.stmt_var {
     declared:=CK_resolve(c,s.d,CK_Access.value);
     // A type that failed to resolve (0) is neither an inline sum nor nondefaultable.
-    if s.a==0 && ((s.flag && CK_inline_sum(c,declared)) || (!s.flag && !CK_defaultable(c,declared))) {CK_error(c,s.loc,"E0902","this sum or containing value requires valid initialized storage","");return;}
+    if s.a==0 && !CK_is_hole_ty(c,declared) && ((s.flag && CK_inline_sum(c,declared)) || (!s.flag && !CK_defaultable(c,declared))) {CK_error(c,s.loc,"E0902","this sum or containing value requires valid initialized storage","");return;}
     init:=CK_value(c,s.a,CK_Hint.{type=declared});
     if init==1 {CK_error(c,c.nodes[s.a].loc,"E0324","this call returns nothing, so it cannot initialize a variable","");init=0;}
-    if declared!=CK_NONE && init!=CK_NONE && declared!=init {
+    if CK_is_hole_ty(c,declared) && init!=CK_NONE {declared=init;c.nodes[s.d].type=init;}
+    if declared!=CK_NONE && init!=CK_NONE && declared!=init && !CK_is_hole_ty(c,init) {
       fix:="";if CK_numeric(c,declared) && CK_numeric(c,init) {fix=CK_join3(c,"convert it: cast(",c.types[declared].name,") x");}else if c.types[init].kind==CK_Kind.array && c.types[declared].kind==CK_Kind.view {fix="take a view: name[..]";}
       parts:=[5] string.["'",s.name,"' is ",c.types[declared].name,CK_join2(c," but is initialized with ",c.types[init].name)];CK_error(c,c.nodes[s.a].loc,"E0325",CK_text(c,parts[..]),fix);
     }
@@ -176,7 +177,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
       if bad {need:="a number";if int_only {need="an integer";}parts:=[5] string.[CK_op(s.op)," needs ",need," target, this is ",c.types[target].name];CK_error(c,s.loc,"E0326",CK_text(c,parts[..]),CK_constrain_fix(c,target,"numeric"));}
       else {mismatch:=t!=target;if shift {mismatch=!CK_integer(c,t);}if mismatch {parts:=[4] string.["the target is ",c.types[target].name,", given ",c.types[t].name];CK_error(c,c.nodes[s.a].loc,"E0327",CK_text(c,parts[..]),"");}
         else if CK_integer(c,target) {CK_counter_arithmetic(c,s.loc,op,s.c,CK_NONE);}}
-    }else if t!=target {fix:="";if CK_numeric(c,target) && CK_numeric(c,t) {fix=CK_join3(c,"convert it: cast(",c.types[target].name,") x");}parts:=[4] string.["the target is ",c.types[target].name,", assigned ",c.types[t].name];CK_error(c,c.nodes[s.a].loc,"E0327",CK_text(c,parts[..]),fix);}
+    }else if t!=target && !CK_is_hole_ty(c,target) && !CK_is_hole_ty(c,t) {fix:="";if CK_numeric(c,target) && CK_numeric(c,t) {fix=CK_join3(c,"convert it: cast(",c.types[target].name,") x");}parts:=[4] string.["the target is ",c.types[target].name,", assigned ",c.types[t].name];CK_error(c,c.nodes[s.a].loc,"E0327",CK_text(c,parts[..]),fix);}
     CK_borrow_write(c,id);if target_expr.kind==CK_Tag.expr_ident {CK_taint_borrow(c,target_expr.name,s.a);if CK_read_leased(c,s.a) {CK_mark_read_lease(c,target_expr.name);}}return;
   }
   if s.kind==CK_Tag.stmt_return {
@@ -185,7 +186,7 @@ CK_stmt :: (c:CK_Context,id:int) #effects(all) {
     if s.a==CK_NONE {if want!=1 && want!=0 {parts:=[4] string.["'",current.name,"' must return ",c.types[want].name];CK_error(c,s.loc,"E0328",CK_text(c,parts[..]),"");}return;}
     t:=CK_value(c,s.a,CK_Hint.{type=want});
     if want==1 {CK_error(c,c.nodes[s.a].loc,"E0329",CK_join3(c,"'",current.name,"' returns nothing, but a value is returned"),CK_join3(c,"add '-> ",c.types[t].name,"' to its declaration"));}
-    else if t!=CK_NONE && want!=0 && t!=want {parts:=[5] string.["'",current.name,"' returns ",c.types[want].name,CK_join2(c,", given ",c.types[t].name)];CK_error(c,c.nodes[s.a].loc,"E0330",CK_text(c,parts[..]),"");}
+    else if t!=CK_NONE && want!=0 && t!=want && !CK_is_hole_ty(c,want) && !CK_is_hole_ty(c,t) {parts:=[5] string.["'",current.name,"' returns ",c.types[want].name,CK_join2(c,", given ",c.types[t].name)];CK_error(c,c.nodes[s.a].loc,"E0330",CK_text(c,parts[..]),"");}
     else if (t==3 || c.types[t].kind==CK_Kind.view) && CK_local_backed(c,s.a) {CK_error(c,c.nodes[s.a].loc,"E0383","returned borrow may refer to a local fixed array","return the fixed array value, or use caller-owned storage passed as a view");}return;
   }
   if s.kind==CK_Tag.stmt_range {
@@ -342,7 +343,7 @@ CK_check :: (c:CK_Context,id:int) #effects(all) {
   while param!=CK_NONE && !c.state[0].fatal {
     prm:=c.nodes[param];if prm.a!=CK_NONE {
       t:=CK_resolve(c,prm.a,CK_Access.value);c.nodes[param].type=t;
-      if t!=CK_NONE && t!=2 && c.types[t].kind!=CK_Kind.enum_ && !(t==8 || t==9 || t==12 || t==13) {CK_error(c,prm.loc,"E0379",CK_join2(c,"#forall cannot enumerate ",c.types[t].name),CK_join3(c,"bind bool, an enum, an integer of at most 16 bits, or a range: ",prm.name,": 0..<100"));}
+      if !d.flag2 && t!=CK_NONE && t!=2 && c.types[t].kind!=CK_Kind.enum_ && !(t==8 || t==9 || t==12 || t==13) {CK_error(c,prm.loc,"E0379",CK_join2(c,"#forall cannot enumerate ",c.types[t].name),CK_join3(c,"bind bool, an enum, an integer of at most 16 bits, or a range: ",prm.name,": 0..<100"));}
     }else {
       c.nodes[param].type=11;bounds:=[2] int.[prm.b,prm.c];
       for bound:bounds {t:=CK_value(c,bound,CK_Hint.{type=11});
@@ -453,8 +454,8 @@ CK_contracts :: (c:CK_Context,proc:int) #effects(all) {
       if prev>=0 {parts:=[3] string.["'result' is already declared at line ",CK_count(c,c.locals[prev].loc.line),"; Coax does not allow shadowing"];CK_error(c,cl.loc,"E0303",CK_text(c,parts[..]),"pick another parameter name");}
     }
     c.state[0].contract_mode=ifx cl.flag then 2 else 1;
-    t:=CK_value(c,cl.a,CK_Hint.{});
-    if t!=CK_NONE && t!=2 {CK_error(c,c.nodes[cl.a].loc,"E0944","contract clause requires bool","");}
+    t:=CK_value(c,cl.a,CK_Hint.{type=2});
+    if t!=CK_NONE && t!=2 && !CK_is_hole_ty(c,t) {CK_error(c,c.nodes[cl.a].loc,"E0944","contract clause requires bool","");}
     at=cl.next;
   }
   c.state[0].contract_mode=0;
@@ -478,8 +479,8 @@ CK_loop_invariants :: (c:CK_Context,id:int) #effects(all) {
   at:=c.nodes[id].contract_head;
   while at!=CK_NONE {
     cl:=c.nodes[at];c.state[0].contract_mode=5;
-    t:=CK_value(c,cl.a,CK_Hint.{});
-    if t!=CK_NONE && t!=2 {CK_error(c,c.nodes[cl.a].loc,"E0934","loop #invariant clause requires bool","");}
+    t:=CK_value(c,cl.a,CK_Hint.{type=2});
+    if t!=CK_NONE && t!=2 && !CK_is_hole_ty(c,t) {CK_error(c,c.nodes[cl.a].loc,"E0934","loop #invariant clause requires bool","");}
     at=cl.next;
   }
   c.state[0].contract_mode=0;
@@ -1007,3 +1008,169 @@ CK_ref_of :: (c:CK_Context,id:int) #effects(all) {
   #assert !locals[0].read_lease && !locals[1].read_lease && state[0].error_count==0;
 }
 
+
+#test "typed holes ?_ infer contextual, binary, unit, spatial, generic, and statement types without cascading errors" {
+  nodes:[128]CK_Node;types:[48]CK_Type;locals:[12]CK_Local;errors:[8]CK_Error;bytes:[4096]u8;
+  state:=[1]CK_State.[CK_State.{type_count=16,used=1}];
+  c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],state=state[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  nodes[1]=CK_Node.{kind=CK_Tag.file,head=2};
+  ht:=CK_hole_type(c);#assert ht>=16 && CK_hole_type(c)==ht && CK_is_hole_ty(c,ht) && !CK_is_hole_ty(c,0) && !CK_is_hole_ty(c,11);
+  nodes[2]=CK_Node.{kind=CK_Tag.type_hole};#assert CK_resolve(c,2,CK_Access.value)==ht;
+
+  // Statement & condition holes: assert, if, while, var, assign, return, contracts, loop invariants
+  nodes[3]=CK_Node.{kind=CK_Tag.proc,name="f",type=11,b=4};state[0].current=3;state[0].used=60;
+  nodes[4]=CK_Node.{kind=CK_Tag.stmt_block};
+  nodes[5]=CK_Node.{kind=CK_Tag.expr_hole};nodes[6]=CK_Node.{kind=CK_Tag.stmt_assert,a=5};CK_stmt(c,6);
+  #assert state[0].error_count==0 && nodes[5].type==2;
+  nodes[7]=CK_Node.{kind=CK_Tag.expr_ident,name="hv"};CK_declare(c,"hv",ht,CK_Loc.{},"");
+  nodes[8]=CK_Node.{kind=CK_Tag.stmt_assert,a=7};CK_stmt(c,8);
+  nodes[9]=CK_Node.{kind=CK_Tag.expr_hole};nodes[10]=CK_Node.{kind=CK_Tag.stmt_if,a=9,c=4};CK_stmt(c,10);
+  nodes[11]=CK_Node.{kind=CK_Tag.stmt_if,a=7,c=4};CK_stmt(c,11);
+  nodes[12]=CK_Node.{kind=CK_Tag.expr_hole};nodes[13]=CK_Node.{kind=CK_Tag.contract_clause,a=12,next=14};
+  nodes[14]=CK_Node.{kind=CK_Tag.contract_clause,a=7};nodes[3].contract_head=13;CK_contracts(c,3);
+  nodes[15]=CK_Node.{kind=CK_Tag.expr_hole};nodes[16]=CK_Node.{kind=CK_Tag.contract_clause,a=15,next=17};
+  nodes[17]=CK_Node.{kind=CK_Tag.contract_clause,a=7};nodes[18]=CK_Node.{kind=CK_Tag.stmt_while,a=9,c=4,contract_head=16};CK_stmt(c,18);
+  #assert state[0].error_count==0 && nodes[9].type==2 && nodes[12].type==2 && nodes[15].type==2;
+
+  // stmt_var: uninitialized x: ?_; initialized x: ?_ = 42; initialized y: int = hv;
+  nodes[19]=CK_Node.{kind=CK_Tag.type_hole};nodes[20]=CK_Node.{kind=CK_Tag.stmt_var,name="u_hole",d=19};CK_stmt(c,20);
+  nodes[21]=CK_Node.{kind=CK_Tag.type_hole};nodes[22]=CK_Node.{kind=CK_Tag.expr_int,value=42};nodes[23]=CK_Node.{kind=CK_Tag.stmt_var,name="i_hole",d=21,a=22};CK_stmt(c,23);
+  nodes[24]=CK_Node.{kind=CK_Tag.type_named,name="u32"};nodes[25]=CK_Node.{kind=CK_Tag.stmt_var,name="from_hv",d=24,a=7};CK_stmt(c,25);
+  #assert state[0].error_count==0 && nodes[20].type==ht && nodes[23].type==11 && nodes[21].type==11 && nodes[25].type==14;
+
+  // stmt_assign, stmt_return, CK_mismatch, expr_ifx with holes
+  nodes[26]=CK_Node.{kind=CK_Tag.expr_ident,name="from_hv"};nodes[27]=CK_Node.{kind=CK_Tag.stmt_assign,op=23,c=26,a=7};CK_stmt(c,27);
+  nodes[28]=CK_Node.{kind=CK_Tag.expr_ident,name="u_hole"};nodes[29]=CK_Node.{kind=CK_Tag.expr_int,value=5};nodes[30]=CK_Node.{kind=CK_Tag.stmt_assign,op=23,c=28,a=29};CK_stmt(c,30);
+  nodes[31]=CK_Node.{kind=CK_Tag.stmt_return,a=7};CK_stmt(c,31);
+  nodes[3].type=ht;nodes[32]=CK_Node.{kind=CK_Tag.stmt_return,a=29};CK_stmt(c,32);nodes[3].type=11;
+  CK_mismatch(c,3,7,14,ht,0);CK_mismatch(c,3,29,ht,11,0);
+  nodes[33]=CK_Node.{kind=CK_Tag.expr_hole};nodes[34]=CK_Node.{kind=CK_Tag.expr_hole};nodes[35]=CK_Node.{kind=CK_Tag.expr_int,type=14,value=9};
+  nodes[36]=CK_Node.{kind=CK_Tag.expr_ifx,a=33,b=34,c=35};#assert CK_expr(c,36,CK_Hint.{})==14 && nodes[33].type==2 && nodes[34].type==14;
+  nodes[37]=CK_Node.{kind=CK_Tag.expr_hole};nodes[38]=CK_Node.{kind=CK_Tag.expr_ifx,a=7,b=35,c=37};#assert CK_expr(c,38,CK_Hint.{})==14 && nodes[37].type==14;
+  nodes[39]=CK_Node.{kind=CK_Tag.expr_ifx,a=7,b=7,c=35};#assert CK_expr(c,39,CK_Hint.{})==14 && nodes[7].type==ht;
+  nodes[39]=CK_Node.{kind=CK_Tag.expr_ifx,a=7,b=35,c=7};#assert CK_expr(c,39,CK_Hint.{})==14 && nodes[7].type==ht;
+  nodes[39]=CK_Node.{kind=CK_Tag.expr_ifx,a=7,b=7,c=7};#assert CK_expr(c,39,CK_Hint.{})==ht;
+  #assert state[0].error_count==0;
+  nodes[34]=CK_Node.{kind=CK_Tag.expr_hole};nodes[37]=CK_Node.{kind=CK_Tag.expr_bool,type=2};
+  nodes[39]=CK_Node.{kind=CK_Tag.expr_ifx,a=37,b=34,c=37};#assert CK_expr(c,39,CK_Hint.{type=14})==0 && state[0].error_count==1 && errors[0].code=="E0365";state[0].error_count=0;
+  nodes[34]=CK_Node.{kind=CK_Tag.expr_hole};
+  nodes[39]=CK_Node.{kind=CK_Tag.expr_ifx,a=37,b=37,c=34};#assert CK_expr(c,39,CK_Hint.{type=14})==0 && state[0].error_count==1 && errors[0].code=="E0365";state[0].error_count=0;
+
+  // CK_binary_hole: hole&&hole, hole||hole, hole==hole, hole+hole, logical, shift, compare, untyped coercion, want propagation
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_hole};nodes[41]=CK_Node.{kind=CK_Tag.expr_hole};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=50,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{})==2 && nodes[40].type==2 && nodes[41].type==2;
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_hole};nodes[41]=CK_Node.{kind=CK_Tag.expr_hole};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=51,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{})==2 && nodes[40].type==2 && nodes[41].type==2;
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_hole};nodes[41]=CK_Node.{kind=CK_Tag.expr_hole};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=44,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{})==2;
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=34,a=7,b=7};#assert CK_expr(c,42,CK_Hint.{type=14})==14 && CK_expr(c,42,CK_Hint.{type=ht})==ht && CK_expr(c,42,CK_Hint.{})==ht;
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_int,type=14,value=1};nodes[41]=CK_Node.{kind=CK_Tag.expr_hole};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=50,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{})==2 && nodes[41].type==2;
+  nodes[41]=CK_Node.{kind=CK_Tag.expr_hole};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=51,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{})==2 && nodes[41].type==2;
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_int,type=14,value=1};nodes[41]=CK_Node.{kind=CK_Tag.expr_hole};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=42,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{})==14 && nodes[41].type==11;
+  nodes[41]=CK_Node.{kind=CK_Tag.expr_hole};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=43,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{})==14 && nodes[41].type==11;
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_hole};nodes[41]=CK_Node.{kind=CK_Tag.expr_int,type=14,value=2};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=42,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{type=13})==13 && nodes[40].type==13;
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_hole};nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=43,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{})==11 && nodes[40].type==11;
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_int,type=14,value=7};nodes[41]=CK_Node.{kind=CK_Tag.expr_hole};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=44,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{})==2 && nodes[41].type==14;
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=49,a=40,b=7};#assert CK_expr(c,42,CK_Hint.{})==2 && nodes[7].type==ht;
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_int,value=7};nodes[41]=CK_Node.{kind=CK_Tag.expr_hole};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=46,a=40,b=41};#assert CK_expr(c,42,CK_Hint.{})==2 && nodes[41].type==11;
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_int,value=7};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=34,a=40,b=7};#assert CK_expr(c,42,CK_Hint.{type=14})==14 && nodes[40].type==14;
+  nodes[40]=CK_Node.{kind=CK_Tag.expr_int,type=12,value=3};
+  nodes[42]=CK_Node.{kind=CK_Tag.expr_binary,op=36,a=40,b=7};#assert CK_expr(c,42,CK_Hint.{type=14})==14 && CK_expr(c,42,CK_Hint.{type=ht})==12 && CK_expr(c,42,CK_Hint.{})==12;
+  #assert state[0].error_count==0;
+
+  // CK_meets and sampled #forall flag2 in CK_check
+  #assert CK_meets(c,ht,4);
+  nodes[50]=CK_Node.{kind=CK_Tag.check,flag=true,flag2=true,a=51};
+  nodes[51]=CK_Node.{kind=CK_Tag.proc,head=52,b=4};nodes[52]=CK_Node.{kind=CK_Tag.param,name="big",a=53};nodes[53]=CK_Node.{kind=CK_Tag.type_named,name="s64"};
+  CK_check(c,50);#assert state[0].error_count==0 && nodes[52].type==11;
+  nodes[50].flag2=false;CK_check(c,50);#assert state[0].error_count==1 && errors[0].code=="E0379";
+}
+
+#test "typed holes ?_ deduce derived physical units, spatial vectors, and generic call parameters" {
+  nodes:[192]CK_Node;types:[96]CK_Type;locals:[12]CK_Local;errors:[8]CK_Error;bytes:[4096]u8;
+  state:=[1]CK_State.[CK_State.{type_count=26,used=30,instance_limit=16}];
+  c:=CK_Context.{nodes=nodes[..],types=types[..],locals=locals[..],errors=errors[..],bytes=bytes[..],state=state[..]};
+  for i:0..<16 {types[i]=CK_builtin(i);}
+  nodes[1]=CK_Node.{kind=CK_Tag.file,head=2};
+  nodes[2]=CK_Node.{kind=CK_Tag.struct_,name="Meter",quantity=1,type=16,next=3,unit=Q_Unit.{length=1,numerator=1,denominator=1}};
+  types[16]=CK_Type.{kind=CK_Kind.struct_,name="Meter",decl=2,size=1,alignment=1};
+  nodes[3]=CK_Node.{kind=CK_Tag.struct_,name="Second",quantity=1,type=17,next=4,unit=Q_Unit.{time=1,numerator=1,denominator=1}};
+  types[17]=CK_Type.{kind=CK_Kind.struct_,name="Second",decl=3,size=1,alignment=1};
+  nodes[4]=CK_Node.{kind=CK_Tag.struct_,name="Quantity",quantity=2,generic=true,type=18,d=5,head=7,mark=2,next=20};
+  nodes[5]=CK_Node.{kind=CK_Tag.type_param,name="U",next=6};nodes[6]=CK_Node.{kind=CK_Tag.type_param,name="R"};
+  nodes[7]=CK_Node.{kind=CK_Tag.field,name="value",a=8,type=19};nodes[8]=CK_Node.{kind=CK_Tag.type_param,name="R"};
+  types[18]=CK_Type.{kind=CK_Kind.struct_,name="Quantity",decl=4};types[19]=CK_Type.{kind=CK_Kind.param,name="$R",decl=4,need=4};
+  nodes[9]=CK_Node.{kind=CK_Tag.struct_,name="Quantity",quantity=2,origin=4,head=10,type=20};nodes[10]=CK_Node.{kind=CK_Tag.field,name="value",type=7};
+  types[20]=CK_Type.{kind=CK_Kind.struct_,name="Quantity(Meter,f64)",decl=9};types[21]=CK_Type.{kind=CK_Kind.param,name="$U",decl=9,elem=16};types[22]=CK_Type.{kind=CK_Kind.param,name="$R",decl=9,elem=7};
+  nodes[11]=CK_Node.{kind=CK_Tag.struct_,name="Quantity",quantity=2,origin=4,head=12,type=23};nodes[12]=CK_Node.{kind=CK_Tag.field,name="value",type=7};
+  types[23]=CK_Type.{kind=CK_Kind.struct_,name="Quantity(Second,f64)",decl=11};types[24]=CK_Type.{kind=CK_Kind.param,name="$U",decl=11,elem=17};types[25]=CK_Type.{kind=CK_Kind.param,name="$R",decl=11,elem=7};
+  CK_quantity_layout(c,4);CK_quantity_layout(c,9);CK_quantity_layout(c,11);
+  meters:=20;seconds:=23;
+
+  // Generic proc scale :: (xs: [] $T, v: $T) -> $T
+  t_param:=CK_new_type(c,CK_Type.{kind=CK_Kind.param,name="$T",decl=20});
+  v_param:=CK_intern(c,CK_Kind.view,t_param,0);
+  nodes[20]=CK_Node.{kind=CK_Tag.proc,name="scale",generic=true,a=25,head=21,b=26,type=t_param};
+  nodes[21]=CK_Node.{kind=CK_Tag.param,name="xs",a=22,type=v_param,next=24};nodes[22]=CK_Node.{kind=CK_Tag.type_view,b=23};nodes[23]=CK_Node.{kind=CK_Tag.type_param,name="T"};
+  nodes[24]=CK_Node.{kind=CK_Tag.param,name="v",a=25,type=t_param};nodes[25]=CK_Node.{kind=CK_Tag.type_param,name="T"};
+  nodes[26]=CK_Node.{kind=CK_Tag.stmt_block,head=27};nodes[27]=CK_Node.{kind=CK_Tag.stmt_return,a=28};nodes[28]=CK_Node.{kind=CK_Tag.expr_hole};
+  state[0].current=20;CK_stmt(c,26);
+  #assert state[0].error_count==0 && nodes[28].type==t_param;
+  nodes[20].pristine=CK_clone(c,20);
+  state[0].current=2;CK_declare(c,"dt",seconds,CK_Loc.{},"");CK_declare(c,"pos",meters,CK_Loc.{},"");
+
+  // dt * ?_ : Meters -> ?_ is Meter^1*Second^-1; ?_ / dt : Meters -> ?_ is Meter^1*Second^1; pos / ?_ : Meters -> ?_ is f64 (UnitOne); pos + ?_ : Meters
+  e_dt:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[e_dt].name="dt";h1:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});
+  mul1:=CK_new(c,CK_Tag.expr_binary,CK_Loc.{});nodes[mul1].op=36;nodes[mul1].a=e_dt;nodes[mul1].b=h1;
+  #assert CK_expr(c,mul1,CK_Hint.{type=meters})==meters && types[nodes[h1].type].carrier==7 && nodes[types[types[nodes[h1].type].unit].decl].unit.length==1 && nodes[types[types[nodes[h1].type].unit].decl].unit.time== -1;
+  h2:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});e_dt2:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[e_dt2].name="dt";
+  div1:=CK_new(c,CK_Tag.expr_binary,CK_Loc.{});nodes[div1].op=37;nodes[div1].a=h2;nodes[div1].b=e_dt2;
+  #assert CK_expr(c,div1,CK_Hint.{type=meters})==meters && nodes[types[types[nodes[h2].type].unit].decl].unit.length==1 && nodes[types[types[nodes[h2].type].unit].decl].unit.time==1;
+  e_pos:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[e_pos].name="pos";h3:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});
+  div2:=CK_new(c,CK_Tag.expr_binary,CK_Loc.{});nodes[div2].op=37;nodes[div2].a=e_pos;nodes[div2].b=h3;
+  #assert CK_expr(c,div2,CK_Hint.{type=meters})==meters && nodes[h3].type==7;
+  h4:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});add_q:=CK_new(c,CK_Tag.expr_binary,CK_Loc.{});nodes[add_q].op=34;nodes[add_q].a=e_pos;nodes[add_q].b=h4;
+  #assert CK_expr(c,add_q,CK_Hint.{type=meters})==meters && nodes[h4].type==meters;
+
+  // Spatial Point3 + ?_ -> ?_ is Vector3 (both f64 and f32); Point3 - ?_ with no hint keeps Point3
+  wf_decl:=CK_new(c,CK_Tag.struct_,CK_Loc.{});wf_ty:=CK_new_type(c,CK_Type.{kind=CK_Kind.struct_,name="World",decl=wf_decl,size=1,alignment=1});
+  nodes[wf_decl]=CK_Node.{kind=CK_Tag.struct_,name="World",type=wf_ty,frame_decl=true,frame=SP_Frame.{handedness=1,convention=cast(SP_Convention)1,continuity=cast(SP_Continuity)1,min_rep=32}};
+  pt64:=CK_spatial_intern(c,SP_Kind.point,wf_ty,16,7,CK_Loc.{});
+  pt32:=CK_spatial_intern(c,SP_Kind.point,wf_ty,16,6,CK_Loc.{});
+  CK_declare(c,"p64",pt64,CK_Loc.{},"");CK_declare(c,"p32",pt32,CK_Loc.{},"");
+  ep64:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[ep64].name="p64";hs64:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});
+  sp1:=CK_new(c,CK_Tag.expr_binary,CK_Loc.{});nodes[sp1].op=34;nodes[sp1].a=ep64;nodes[sp1].b=hs64;
+  #assert CK_expr(c,sp1,CK_Hint.{type=pt64})==pt64 && types[nodes[hs64].type].space.kind==SP_Kind.vector && types[nodes[hs64].type].space.rep==64;
+  hs_sub:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});sp_sub:=CK_new(c,CK_Tag.expr_binary,CK_Loc.{});nodes[sp_sub].op=35;nodes[sp_sub].a=ep64;nodes[sp_sub].b=hs_sub;
+  #assert CK_expr(c,sp_sub,CK_Hint.{})==pt64 && nodes[hs_sub].type==pt64;
+  ep32:=CK_new(c,CK_Tag.expr_ident,CK_Loc.{});nodes[ep32].name="p32";hs32:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});
+  sp2:=CK_new(c,CK_Tag.expr_binary,CK_Loc.{});nodes[sp2].op=34;nodes[sp2].a=ep32;nodes[sp2].b=hs32;
+  #assert CK_expr(c,sp2,CK_Hint.{})==pt32 && types[nodes[hs32].type].space.kind==SP_Kind.vector && types[nodes[hs32].type].space.rep==32;
+
+  // Generic scale(?_, 3.5f32) -> first arg ?_ gets [] f32; 1-arg generic id_gen(?_) binds $T to hole in pass 2
+  hg1:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});farg:=CK_new(c,CK_Tag.expr_float,CK_Loc.{});nodes[farg].type=6;nodes[hg1].next=farg;
+  call1:=CK_new(c,CK_Tag.expr_call,CK_Loc.{});nodes[call1].name="scale";nodes[call1].head=hg1;
+  #assert CK_instance(c,call1,20)==6 && types[nodes[hg1].type].kind==CK_Kind.view && types[nodes[hg1].type].elem==6;
+  id_proc:=CK_new(c,CK_Tag.proc,CK_Loc.{});id_tp:=CK_new_type(c,CK_Type.{kind=CK_Kind.param,name="$U",decl=id_proc});
+  id_prm:=CK_new(c,CK_Tag.param,CK_Loc.{});id_tpe:=CK_new(c,CK_Tag.type_param,CK_Loc.{});nodes[id_tpe].name="U";
+  nodes[id_prm]=CK_Node.{kind=CK_Tag.param,name="x",a=id_tpe,type=id_tp};
+  nodes[id_proc]=CK_Node.{kind=CK_Tag.proc,name="id_gen",generic=true,a=id_tpe,head=id_prm,b=26,type=id_tp};nodes[id_proc].pristine=CK_clone(c,id_proc);
+  hg_solo:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});call_id:=CK_new(c,CK_Tag.expr_call,CK_Loc.{});nodes[call_id].name="id_gen";nodes[call_id].head=hg_solo;
+  #assert CK_is_hole_ty(c,CK_instance(c,call_id,id_proc)) && state[0].error_count==0;
+
+  // Unit dimension overflow in CK_binary_hole (u==0 -> returns 0 with E0829)
+  big_u:=CK_new(c,CK_Tag.struct_,CK_Loc.{});big_ut:=CK_new_type(c,CK_Type.{kind=CK_Kind.struct_,name="M8",decl=big_u,size=1,alignment=1});
+  nodes[big_u]=CK_Node.{kind=CK_Tag.struct_,name="M8",quantity=1,type=big_ut,unit=Q_Unit.{length=8,numerator=1,denominator=1}};
+  big_q:=CK_quantity_target(c,meters,big_ut,CK_Loc.{});
+  hb:=CK_new(c,CK_Tag.expr_hole,CK_Loc.{});ovf_div:=CK_new(c,CK_Tag.expr_binary,CK_Loc.{});nodes[ovf_div].op=37;nodes[ovf_div].a=hb;nodes[ovf_div].b=e_pos;
+  #assert CK_expr(c,ovf_div,CK_Hint.{type=big_q})==0 && state[0].error_count==1 && errors[0].code=="E0829";
+}

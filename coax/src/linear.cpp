@@ -108,9 +108,11 @@ struct FlowState {
 struct LinearChecker {
   const File *file = nullptr;
   bool ok = true;
+  bool suppress_unconsumed = false;
   std::set<std::pair<int32_t, std::string>> reported;
 
   void fail(Loc loc, const char *code, const std::string &msg, const std::string &fix = "") {
+    if (suppress_unconsumed && std::strcmp(code, "E0926") == 0) return;
     if (!reported.insert({loc.offset, code}).second) return;
     error_at(file->src, loc, code, msg, fix);
     ok = false;
@@ -1178,7 +1180,7 @@ bool type_is_linear(Type t) {
   return type_is_linear_rec(t, seen);
 }
 
-bool linear_admit(const File *file) {
+bool linear_admit(const File *file, bool goals_mode) {
   if (!file) return true;
   bool any_linear = file->has_linear;
   if (!any_linear) {
@@ -1197,6 +1199,7 @@ bool linear_admit(const File *file) {
   std::unordered_set<const ProcDecl *> failed_origins;
   for (const ProcDecl *p : file->procs) {
     if (p->origin && failed_origins.count(p->origin)) continue;
+    checker.suppress_unconsumed = goals_mode && proc_has_hole(p);
     bool before = checker.ok;
     size_t prev_rep = checker.reported.size();
     checker.check_proc(p);
@@ -1205,8 +1208,12 @@ bool linear_admit(const File *file) {
     }
   }
   for (const CheckDecl *c : file->checks) {
-    if (c && c->proc) checker.check_proc(c->proc);
+    if (c && c->proc) {
+      checker.suppress_unconsumed = goals_mode && proc_has_hole(c->proc);
+      checker.check_proc(c->proc);
+    }
   }
+  checker.suppress_unconsumed = false;
   return checker.ok;
 }
 

@@ -138,6 +138,8 @@ struct EffectFacts {
         if(!language)site(3,e->loc);expression(e->lhs);expression(e->rhs);return;
       case ExprKind::old_:
         expression(e->lhs);return;
+      case ExprKind::hole:
+        return;
     }
     site(3,e->loc);
   }

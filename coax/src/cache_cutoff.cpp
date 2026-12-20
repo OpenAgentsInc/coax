@@ -990,6 +990,10 @@ struct DeclHashTable {
       const CheckDecl *c = file->checks[(int32_t)i];
       CanonBuf own("coax.check-own.v1");
       own.b(c->forall);
+      own.b(c->sampled);
+      own.u64(c->cases);
+      own.b(c->has_seed);
+      own.u64(c->seed);
       own.str(c->name);
       own.u64(c->steps);
       own.u64(c->traversal);
