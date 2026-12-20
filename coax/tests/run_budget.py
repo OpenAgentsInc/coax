@@ -151,12 +151,17 @@ class RunBudgetTests(unittest.TestCase):
         # stage-zero seeds. ASan/UBSan detect invalid lifetime accounting.
         directory = Path(self.tmp.name)
         objects = []
-        for name in ('budget', 'check-domains', 'mutation-schedule', 'profiles', 'lexer', 'parser', 'checker', 'sources'):
+        for name in ('budget', 'check-domains', 'mutation-schedule', 'profiles', 'lexer', 'parser', 'checker', 'sources', 'errors-pass'):
             obj = directory / (name + '.o')
             subprocess.run(['cc', '-std=c11', '-O1', '-g', '-fsanitize=address,undefined',
                             '-c', str(ROOT / 'bootstrap' / (name + '.c')), '-o', str(obj)],
                            check=True, capture_output=True, timeout=120)
             objects.append(str(obj))
+        shim_obj = directory / 'host_shim.o'
+        subprocess.run(['cc', '-std=c11', '-O1', '-g', '-fsanitize=address,undefined',
+                        '-c', str(ROOT / 'src/host_shim.c'), '-o', str(shim_obj)],
+                       check=True, capture_output=True, timeout=120)
+        objects.append(str(shim_obj))
         exe = directory / 'storage-test'
         built = subprocess.run(['c++', '-std=c++20', '-O1', '-g', '-fsanitize=address,undefined',
                         '-DCOAX_BOOTSTRAP_IMPORTER', '-I', str(ROOT / 'bootstrap'),

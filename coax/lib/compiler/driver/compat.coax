@@ -1,0 +1,1648 @@
+// Published-surface extraction, manifest I/O, and CLI comparison driver for
+// `coax compat` over AG_Type[]/AG_Node[] + compatibility.coax (R25, #34).
+#load "../ast-graph.coax";
+#load "../compatibility.coax";
+#load "../effects.coax";
+#load "../effect-contract.coax";
+#load "../../crypto/sha256-kernel.coax";
+#authority;
+
+DRC_MAX_ROWS      :: 100000;
+DRC_MAX_LINE_LEN  :: 1048576;
+DRC_U32_MAX       :: 4294967295;
+DRC_I64_MAX_DIV10 :: 922337203685477580;
+
+DRC_Args :: struct {
+  valid: bool;
+  emit: bool;
+  legacy: bool;
+  has_baseline: bool;
+  first_arg: int;
+  second_arg: int;
+  base_arg: int;
+}
+
+DRC_Val :: struct {
+  type_id: int;
+  bits: u64;
+  sum_tag: int;
+  str_val: string;
+  child_start: int;
+  child_count: int;
+  invalid: bool;
+}
+
+DRC_FieldDefault :: struct {
+  field_node: int;
+  val_root: int = -1;
+}
+
+DRC_ManifestResult :: struct {
+  ok: bool;
+  overflow: bool;
+  row_count: int;
+  arena_used: int;
+}
+
+DRC_RenderResult :: struct {
+  ok: bool;
+  overflow: bool;
+  written: int;
+}
+
+DRC_CollectResult :: struct {
+  ok: bool;
+  overflow: bool;
+  row_count: int;
+  arena_used: int;
+  err_len: int;
+}
+
+DRC_CompareResult :: struct {
+  compatible: bool;
+  overflow: bool;
+  failures: int;
+  out_len: int;
+  err_len: int;
+}
+
+DRC_Arena :: struct {
+  buf: []u8;
+  at: int;
+  overflow: bool;
+}
+
+DRC_ParseInt :: struct {
+  ok: bool;
+  val: s64;
+}
+
+DRC_a_byte :: (a: []DRC_Arena, b: u8) #effects(reads, writes, traps) {
+  if a[0].overflow { return; }
+  if a[0].at >= a[0].buf.count { a[0].overflow = true; return; }
+  a[0].buf[a[0].at] = b;
+  a[0].at += 1;
+}
+
+DRC_a_str :: (a: []DRC_Arena, s: string) #effects(reads, writes, traps) {
+  if a[0].overflow { return; }
+  if s.count > a[0].buf.count - a[0].at { a[0].overflow = true; return; }
+  for i: 0..<s.count { a[0].buf[a[0].at + i] = s[i]; }
+  a[0].at += s.count;
+}
+
+DRC_a_u64 :: (a: []DRC_Arena, v: u64) #effects(reads, writes, traps) {
+  digits: [20]u8;
+  at := 20;
+  cur := v;
+  while true {
+    at -= 1;
+    digits[at] = cast(u8)(cur % 10) + 48;
+    cur = cur / 10;
+    if cur == 0 { break; }
+  }
+  DRC_a_str(a, cast(string)digits[at..<20]);
+}
+
+DRC_a_s64 :: (a: []DRC_Arena, n: s64) #effects(reads, writes, traps) {
+  if n < 0 {
+    DRC_a_byte(a, 45);
+    DRC_a_u64(a, cast(u64)(-(n + 1)) + 1);
+    return;
+  }
+  DRC_a_u64(a, cast(u64)n);
+}
+
+DRC_a_sha256 :: (a: []DRC_Arena, text: string) #effects(all) {
+  hex: [64]u8;
+  _ = S_hex(S_hash(text), hex[..]);
+  DRC_a_str(a, cast(string)hex[..]);
+}
+
+DRC_a_escaped :: (a: []DRC_Arena, s: string) #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 92 { DRC_a_str(a, "\\\\"); }
+    else if c == 9 { DRC_a_str(a, "\\t"); }
+    else if c == 10 { DRC_a_str(a, "\\n"); }
+    else { DRC_a_byte(a, c); }
+  }
+}
+
+DRC_unescape :: (a: []DRC_Arena, s: string) -> string #effects(reads, writes, traps) {
+  start := a[0].at;
+  i := 0;
+  while i < s.count {
+    if s[i] != 92 || i + 1 == s.count {
+      DRC_a_byte(a, s[i]);
+      i += 1;
+      continue;
+    }
+    i += 1;
+    c := s[i];
+    out_c := ifx c == 116 then cast(u8)9 else ifx c == 110 then cast(u8)10 else c;
+    DRC_a_byte(a, out_c);
+    i += 1;
+  }
+  if a[0].overflow { return ""; }
+  return cast(string)a[0].buf[start..<a[0].at];
+}
+
+DRC_parse_i64 :: (s: string) -> DRC_ParseInt #effects(reads, traps) {
+  if s.count == 0 { return DRC_ParseInt.{}; }
+  neg := s[0] == 45;
+  pos := ifx neg then 1 else 0;
+  if pos == s.count { return DRC_ParseInt.{}; }
+  limit_rem: u64 = ifx neg then 8 else 7;
+  acc: u64 = 0;
+  for i: pos..<s.count {
+    c := s[i];
+    if c < 48 || c > 57 { return DRC_ParseInt.{}; }
+    d := cast(u64)(c - 48);
+    if acc > cast(u64)DRC_I64_MAX_DIV10 || (acc == cast(u64)DRC_I64_MAX_DIV10 && d > limit_rem) {
+      return DRC_ParseInt.{};
+    }
+    acc = acc * 10 + d;
+  }
+  if neg {
+    if acc == 0 { return DRC_ParseInt.{ok = true, val = 0}; }
+    return DRC_ParseInt.{ok = true, val = -cast(s64)(acc - 1) - 1};
+  }
+  return DRC_ParseInt.{ok = true, val = cast(s64)acc};
+}
+
+DRC_parse_args :: (args: [] const string) -> DRC_Args #export_c #effects(reads, traps) {
+  if (args.count == 2 || (args.count == 3 && args[2] == "--legacy")) && args[0] == "--emit" {
+    return DRC_Args.{valid = true, emit = true, legacy = args.count == 3, first_arg = 1};
+  }
+  if args.count == 2 {
+    return DRC_Args.{valid = true, first_arg = 0, second_arg = 1};
+  }
+  if args.count == 4 && args[2] == "--baseline" {
+    return DRC_Args.{valid = true, has_baseline = true, first_arg = 0, second_arg = 1, base_arg = 3};
+  }
+  return DRC_Args.{};
+}
+
+DRC_is_manifest :: (raw: string) -> bool #export_c #effects(reads, traps) {
+  end := 0;
+  while end < raw.count && raw[end] != 10 { end += 1; }
+  return raw[0..<end] == "coax.compat.v1";
+}
+
+DRC_row_admitted :: (count: int) -> bool #pure {
+  return count >= 0 && count < DRC_MAX_ROWS;
+}
+
+DRC_line_admitted :: (n: int) -> bool #pure {
+  return n >= 0 && n <= DRC_MAX_LINE_LEN;
+}
+
+DRC_parse_manifest :: (
+  raw: string,
+  arena_buf: []u8,
+  rows_out: []KC_Row
+) -> DRC_ManifestResult #export_c #effects(all) {
+  if !DRC_is_manifest(raw) { return DRC_ManifestResult.{}; }
+  ar := [1]DRC_Arena.[DRC_Arena.{buf = arena_buf}];
+  pos := 15;
+  count := 0;
+  while pos < raw.count {
+    line_end := pos;
+    while line_end < raw.count && raw[line_end] != 10 { line_end += 1; }
+    line := raw[pos..<line_end];
+    pos = line_end + 1;
+    if !DRC_row_admitted(count) { return DRC_ManifestResult.{}; }
+    if !DRC_line_admitted(line.count) { return DRC_ManifestResult.{}; }
+    cols: [11]string;
+    cpos := 0;
+    for col: 0..<11 {
+      cend := cpos;
+      while cend < line.count && line[cend] != 9 { cend += 1; }
+      if (col < 10) != (cend < line.count) { return DRC_ManifestResult.{}; }
+      cols[col] = line[cpos..<cend];
+      cpos = cend + 1;
+    }
+    k := DRC_parse_i64(cols[0]);
+    ord := DRC_parse_i64(cols[3]);
+    sz := DRC_parse_i64(cols[5]);
+    al := DRC_parse_i64(cols[6]);
+    dv := DRC_parse_i64(cols[7]);
+    pv := DRC_parse_i64(cols[8]);
+    av := DRC_parse_i64(cols[9]);
+    ev := DRC_parse_i64(cols[10]);
+    if !k.ok || !ord.ok || !sz.ok || !al.ok || !dv.ok || !pv.ok || !av.ok || !ev.ok {
+      return DRC_ManifestResult.{};
+    }
+    if dv.val < 0 || dv.val > 1 || pv.val < 0 || pv.val > 1 || av.val < 0 || av.val > 1 || ev.val < 0 || ev.val > DRC_U32_MAX {
+      return DRC_ManifestResult.{};
+    }
+    if count >= rows_out.count { return DRC_ManifestResult.{overflow = true}; }
+    owner := DRC_unescape(ar[..], cols[1]);
+    name := DRC_unescape(ar[..], cols[2]);
+    shape := DRC_unescape(ar[..], cols[4]);
+    if ar[0].overflow { return DRC_ManifestResult.{overflow = true}; }
+    rows_out[count] = KC_Row.{
+      kind = k.val,
+      owner = owner,
+      name = name,
+      ordinal = ord.val,
+      shape = shape,
+      size = sz.val,
+      alignment = al.val,
+      defaulted = dv.val == 1,
+      persisted = pv.val == 1,
+      abi = av.val == 1,
+      effects = cast(u32)ev.val,
+    };
+    count += 1;
+  }
+  if !KC_valid(rows_out[0..<count]) { return DRC_ManifestResult.{}; }
+  return DRC_ManifestResult.{ok = true, row_count = count, arena_used = ar[0].at};
+}
+
+DRC_render_manifest :: (rows: [] const KC_Row, out_buf: []u8) -> DRC_RenderResult #export_c #effects(reads, writes, traps) {
+  ar := [1]DRC_Arena.[DRC_Arena.{buf = out_buf}];
+  DRC_a_str(ar[..], "coax.compat.v1\n");
+  for i: 0..<rows.count {
+    r := rows[i];
+    DRC_a_s64(ar[..], r.kind);
+    DRC_a_byte(ar[..], 9);
+    DRC_a_escaped(ar[..], r.owner);
+    DRC_a_byte(ar[..], 9);
+    DRC_a_escaped(ar[..], r.name);
+    DRC_a_byte(ar[..], 9);
+    DRC_a_s64(ar[..], r.ordinal);
+    DRC_a_byte(ar[..], 9);
+    DRC_a_escaped(ar[..], r.shape);
+    DRC_a_byte(ar[..], 9);
+    DRC_a_s64(ar[..], r.size);
+    DRC_a_byte(ar[..], 9);
+    DRC_a_s64(ar[..], r.alignment);
+    DRC_a_byte(ar[..], 9);
+    DRC_a_byte(ar[..], ifx r.defaulted then cast(u8)49 else cast(u8)48);
+    DRC_a_byte(ar[..], 9);
+    DRC_a_byte(ar[..], ifx r.persisted then cast(u8)49 else cast(u8)48);
+    DRC_a_byte(ar[..], 9);
+    DRC_a_byte(ar[..], ifx r.abi then cast(u8)49 else cast(u8)48);
+    DRC_a_byte(ar[..], 9);
+    DRC_a_u64(ar[..], cast(u64)r.effects);
+    DRC_a_byte(ar[..], 10);
+  }
+  if ar[0].overflow { return DRC_RenderResult.{overflow = true}; }
+  return DRC_RenderResult.{ok = true, written = ar[0].at};
+}
+
+DRC_report_problem :: (err_a: []DRC_Arena, r: KC_Row, code: int) #effects(reads, writes, traps) {
+  DRC_a_str(err_a, "coax compat: incompatible ");
+  if r.owner != "" {
+    DRC_a_str(err_a, r.owner);
+    DRC_a_byte(err_a, 46);
+  }
+  DRC_a_str(err_a, r.name);
+  DRC_a_str(err_a, " (reason ");
+  DRC_a_s64(err_a, code);
+  DRC_a_str(err_a, ")\n");
+}
+
+DRC_compare :: (
+  old_rows: [] const KC_Row,
+  fresh_rows: [] const KC_Row,
+  base_rows: [] const KC_Row,
+  has_baseline: bool,
+  out_buf: []u8,
+  err_buf: []u8
+) -> DRC_CompareResult #export_c #effects(all) {
+  out_a := [1]DRC_Arena.[DRC_Arena.{buf = out_buf}];
+  err_a := [1]DRC_Arena.[DRC_Arena.{buf = err_buf}];
+  failures := 0;
+  for i: 0..<old_rows.count {
+    prob := KC_problem(old_rows, fresh_rows, i);
+    if prob != 0 && (!has_baseline || KC_regression(old_rows, base_rows, fresh_rows, i)) {
+      DRC_report_problem(err_a[..], old_rows[i], prob);
+      failures += 1;
+    }
+  }
+  for i: 0..<fresh_rows.count {
+    prob := KC_added(old_rows, fresh_rows, i);
+    if prob != 0 && (!has_baseline || KC_added_regression(old_rows, base_rows, fresh_rows, i)) {
+      DRC_report_problem(err_a[..], fresh_rows[i], prob);
+      failures += 1;
+    }
+  }
+  if failures == 0 {
+    DRC_a_str(out_a[..], "compat: compatible\n");
+  }
+  if out_a[0].overflow || err_a[0].overflow {
+    return DRC_CompareResult.{overflow = true};
+  }
+  return DRC_CompareResult.{
+    compatible = failures == 0,
+    failures = failures,
+    out_len = out_a[0].at,
+    err_len = err_a[0].at,
+  };
+}
+
+DRC_unit_at :: (units: [] const AG_Unit, offset: int) -> int #effects(reads, traps) {
+  for i: 0..<units.count {
+    if offset >= units[i].begin && offset < units[i].end_offset { return i; }
+  }
+  return -1;
+}
+
+DRC_basename :: (p: string) -> string #effects(reads, traps) {
+  last := -1;
+  for i: 0..<p.count {
+    if p[i] == 47 { last = i; }
+  }
+  return p[last + 1..<p.count];
+}
+
+DRC_published :: (
+  units: [] const AG_Unit,
+  entry_unit: int,
+  exp_start: [] const int,
+  exp_count: [] const int,
+  exp_names: [] const string,
+  name: string,
+  offset: int
+) -> bool #effects(reads, traps) {
+  u := DRC_unit_at(units, offset);
+  if u < 0 { return false; }
+  entry_mod := units[entry_unit].module_name;
+  if entry_mod == "" {
+    if u != entry_unit { return false; }
+  } else if units[u].module_name != entry_mod {
+    return false;
+  }
+  cnt := exp_count[u];
+  if cnt == 0 { return true; }
+  st := exp_start[u];
+  for i: 0..<cnt {
+    if exp_names[st + i] == name { return true; }
+  }
+  return false;
+}
+
+DRC_Ctx :: struct {
+  types: [] const AG_Type;
+  nodes: [] const AG_Node;
+  units: [] const AG_Unit;
+  entry_unit: int;
+  exp_start: [] const int;
+  exp_count: [] const int;
+  exp_names: [] const string;
+  defaults: [] const DRC_FieldDefault;
+  vals: [] const DRC_Val;
+  type_state: []u8;
+  type_row_idx: []int;
+  rows: []KC_Row;
+  row_count: int;
+  max_rows: int = DRC_MAX_ROWS;
+  arena: DRC_Arena;
+  complete: bool;
+  rows_overflow: bool;
+}
+
+DRC_ctx_overflow :: (ctx: []DRC_Ctx) -> bool #effects(reads, traps) {
+  return ctx[0].rows_overflow || ctx[0].arena.overflow;
+}
+
+DRC_push_row :: (ctx: []DRC_Ctx, row: KC_Row) #effects(reads, writes, traps) {
+  if !ctx[0].complete { return; }
+  if DRC_ctx_overflow(ctx) { return; }
+  if !DRC_row_admitted(ctx[0].row_count) {
+    ctx[0].complete = false;
+    return;
+  }
+  if ctx[0].row_count >= ctx[0].rows.count {
+    ctx[0].rows_overflow = true;
+    return;
+  }
+  ctx[0].rows[ctx[0].row_count] = row;
+  ctx[0].row_count += 1;
+}
+
+DRC_c_byte :: (ctx: []DRC_Ctx, b: u8) #effects(reads, writes, traps) {
+  ar := [1]DRC_Arena.[ctx[0].arena];
+  DRC_a_byte(ar[..], b);
+  ctx[0].arena = ar[0];
+}
+
+DRC_c_str :: (ctx: []DRC_Ctx, s: string) #effects(reads, writes, traps) {
+  ar := [1]DRC_Arena.[ctx[0].arena];
+  DRC_a_str(ar[..], s);
+  ctx[0].arena = ar[0];
+}
+
+DRC_c_u64 :: (ctx: []DRC_Ctx, v: u64) #effects(reads, writes, traps) {
+  ar := [1]DRC_Arena.[ctx[0].arena];
+  DRC_a_u64(ar[..], v);
+  ctx[0].arena = ar[0];
+}
+
+DRC_c_s64 :: (ctx: []DRC_Ctx, n: s64) #effects(reads, writes, traps) {
+  ar := [1]DRC_Arena.[ctx[0].arena];
+  DRC_a_s64(ar[..], n);
+  ctx[0].arena = ar[0];
+}
+
+DRC_c_sha256 :: (ctx: []DRC_Ctx, text: string) #effects(all) {
+  ar := [1]DRC_Arena.[ctx[0].arena];
+  DRC_a_sha256(ar[..], text);
+  ctx[0].arena = ar[0];
+}
+
+DRC_slice_from :: (ctx: []DRC_Ctx, start: int) -> string #effects(reads, traps) {
+  if ctx[0].arena.overflow { return ""; }
+  return cast(string)ctx[0].arena.buf[start..<ctx[0].arena.at];
+}
+
+DRC_qualified_str :: (ctx: []DRC_Ctx, name: string, offset: int, key: string) -> string #effects(reads, writes, traps) {
+  u := DRC_unit_at(ctx[0].units, offset);
+  start := ctx[0].arena.at;
+  if u >= 0 && ctx[0].units[u].module_name != "" {
+    DRC_c_str(ctx, ctx[0].units[u].module_name);
+    DRC_c_str(ctx, "::");
+  } else if u >= 0 && u != ctx[0].entry_unit {
+    DRC_c_str(ctx, DRC_basename(ctx[0].units[u].canonical));
+    DRC_c_str(ctx, "::");
+  }
+  DRC_c_str(ctx, name);
+  if key != "" {
+    DRC_c_byte(ctx, 60);
+    DRC_c_str(ctx, key);
+    DRC_c_byte(ctx, 62);
+  }
+  return DRC_slice_from(ctx, start);
+}
+
+DRC_write_compat_meta :: (ctx: []DRC_Ctx, dn: AG_Node) #effects(reads, writes, traps) {
+  DRC_c_str(ctx, ";quantity=");
+  DRC_c_u64(ctx, cast(u64)dn.quantity);
+  for i: 0..<6 {
+    DRC_c_byte(ctx, 44);
+    DRC_c_s64(ctx, dn.unit_vec[i]);
+  }
+  DRC_c_str(ctx, ";frame=");
+  DRC_c_byte(ctx, ifx AG_has_flag(dn.flags, AG_F_FRAME_DECL) then cast(u8)49 else cast(u8)48);
+  for i: 0..<4 {
+    DRC_c_byte(ctx, 44);
+    DRC_c_s64(ctx, dn.frame_vec[i]);
+  }
+}
+
+DRC_c_type_str :: (ctx: []DRC_Ctx, tid: int) -> string #effects(reads, writes, traps) {
+  t := ctx[0].types[tid];
+  dn := ctx[0].nodes[t.decl];
+  start := ctx[0].arena.at;
+  DRC_c_str(ctx, "coax_");
+  if t.scope != 0 {
+    DRC_c_byte(ctx, 113);
+    DRC_c_s64(ctx, t.scope);
+  }
+  DRC_c_str(ctx, ifx t.kind == AG_KIND_UNION then "u_" else "t_");
+  DRC_c_str(ctx, dn.name);
+  if t.kind == AG_KIND_STRUCT && dn.key != "" {
+    DRC_c_str(ctx, "__");
+    DRC_c_str(ctx, dn.key);
+  }
+  return DRC_slice_from(ctx, start);
+}
+
+DRC_sig_str :: (ctx: []DRC_Ctx, tid: int) -> string #effects(reads, writes, traps) {
+  t := ctx[0].types[tid];
+  if t.carrier != 0 {
+    dn := ctx[0].nodes[t.decl];
+    q := DRC_qualified_str(ctx, dn.name, dn.loc.offset, dn.key);
+    inner := DRC_sig_str(ctx, t.carrier);
+    start := ctx[0].arena.at;
+    DRC_c_str(ctx, "Physical(");
+    DRC_c_str(ctx, q);
+    DRC_c_str(ctx, ",[");
+    DRC_write_compat_meta(ctx, dn);
+    DRC_c_str(ctx, "]=");
+    DRC_c_str(ctx, inner);
+    DRC_c_byte(ctx, 41);
+    return DRC_slice_from(ctx, start);
+  }
+  if t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_ENUM || t.kind == AG_KIND_UNION {
+    dn := ctx[0].nodes[t.decl];
+    key := ifx t.kind == AG_KIND_STRUCT then dn.key else "";
+    return DRC_qualified_str(ctx, dn.name, dn.loc.offset, key);
+  }
+  if t.kind == AG_KIND_ARRAY {
+    el := DRC_sig_str(ctx, t.elem);
+    start := ctx[0].arena.at;
+    DRC_c_byte(ctx, 91);
+    DRC_c_s64(ctx, t.length);
+    DRC_c_byte(ctx, 93);
+    DRC_c_str(ctx, el);
+    return DRC_slice_from(ctx, start);
+  }
+  if t.kind == AG_KIND_VIEW {
+    el := DRC_sig_str(ctx, t.elem);
+    start := ctx[0].arena.at;
+    DRC_c_str(ctx, ifx t.length != 0 then "[]const " else "[]");
+    DRC_c_str(ctx, el);
+    return DRC_slice_from(ctx, start);
+  }
+  if t.kind == AG_KIND_OPTIONAL {
+    el := DRC_sig_str(ctx, t.elem);
+    start := ctx[0].arena.at;
+    DRC_c_str(ctx, "Optional(");
+    DRC_c_str(ctx, el);
+    DRC_c_byte(ctx, 41);
+    return DRC_slice_from(ctx, start);
+  }
+  if t.kind == AG_KIND_RESULT {
+    ok_s := DRC_sig_str(ctx, t.elem);
+    err_s := DRC_sig_str(ctx, t.sum_error);
+    start := ctx[0].arena.at;
+    DRC_c_str(ctx, "Result(");
+    DRC_c_str(ctx, ok_s);
+    DRC_c_byte(ctx, 44);
+    DRC_c_str(ctx, err_s);
+    DRC_c_byte(ctx, 41);
+    return DRC_slice_from(ctx, start);
+  }
+  return t.name;
+}
+
+DRC_find_default :: (defaults: [] const DRC_FieldDefault, field_node: int) -> int #effects(reads, traps) {
+  for i: 0..<defaults.count {
+    if defaults[i].field_node == field_node { return defaults[i].val_root; }
+  }
+  return -1;
+}
+
+DRC_u64_temp :: (ctx: []DRC_Ctx, v: u64) -> string #effects(reads, writes, traps) {
+  start := ctx[0].arena.at;
+  DRC_c_u64(ctx, v);
+  return DRC_slice_from(ctx, start);
+}
+
+DRC_emit_default :: (
+  ctx: []DRC_Ctx,
+  owner: string,
+  path: string,
+  v_idx: int,
+  durable: bool
+) #effects(all) {
+  if !ctx[0].complete { return; }
+  if DRC_ctx_overflow(ctx) { return; }
+  if v_idx < 0 || v_idx >= ctx[0].vals.count || ctx[0].vals[v_idx].invalid {
+    ctx[0].complete = false;
+    return;
+  }
+  v := ctx[0].vals[v_idx];
+  t := ctx[0].types[v.type_id];
+  if t.carrier != 0 {
+    DRC_emit_default(ctx, owner, path, v.child_start, durable);
+    return;
+  }
+  shape := "";
+  if t.kind == AG_KIND_INTEGER || t.kind == AG_KIND_ENUM {
+    scalar := ifx t.kind == AG_KIND_ENUM then ctx[0].types[t.elem] else t;
+    bits := v.bits;
+    if scalar.bits < 64 {
+      bits = bits & ((cast(u64)1 << cast(u64)scalar.bits) - 1);
+    }
+    ns := DRC_u64_temp(ctx, bits);
+    start := ctx[0].arena.at;
+    DRC_c_str(ctx, "integer:");
+    DRC_c_s64(ctx, scalar.bits);
+    DRC_c_byte(ctx, 58);
+    DRC_c_sha256(ctx, ns);
+    shape = DRC_slice_from(ctx, start);
+  } else if t.kind == AG_KIND_FLOATING {
+    ns := DRC_u64_temp(ctx, v.bits);
+    start := ctx[0].arena.at;
+    DRC_c_str(ctx, "float:");
+    DRC_c_s64(ctx, t.bits);
+    DRC_c_byte(ctx, 58);
+    DRC_c_sha256(ctx, ns);
+    shape = DRC_slice_from(ctx, start);
+  } else if t.kind == AG_KIND_BOOL {
+    shape = ifx v.bits != 0 then "bool:1" else "bool:0";
+  } else if t.kind == AG_KIND_STRING {
+    start := ctx[0].arena.at;
+    DRC_c_str(ctx, "string:");
+    DRC_c_s64(ctx, v.str_val.count);
+    DRC_c_byte(ctx, 58);
+    DRC_c_sha256(ctx, v.str_val);
+    shape = DRC_slice_from(ctx, start);
+  } else if t.kind == AG_KIND_STRUCT {
+    shape = "record";
+  } else if t.kind == AG_KIND_ARRAY {
+    start := ctx[0].arena.at;
+    DRC_c_str(ctx, "array:");
+    DRC_c_s64(ctx, t.length);
+    shape = DRC_slice_from(ctx, start);
+  } else if t.kind == AG_KIND_UNION || t.kind == AG_KIND_RESULT || t.kind == AG_KIND_OPTIONAL {
+    start := ctx[0].arena.at;
+    DRC_c_str(ctx, "sum:");
+    DRC_c_s64(ctx, v.sum_tag);
+    shape = DRC_slice_from(ctx, start);
+  } else if t.kind == AG_KIND_VIEW {
+    shape = "borrowed";
+  } else if t.kind == AG_KIND_VOID {
+    shape = "void";
+  } else {
+    ctx[0].complete = false;
+    return;
+  }
+  DRC_push_row(ctx, KC_Row.{kind = 3, owner = owner, name = path, shape = shape, persisted = durable});
+  if t.kind == AG_KIND_STRUCT {
+    cur := ctx[0].nodes[t.decl].head;
+    idx := 0;
+    while cur != 0 {
+      start := ctx[0].arena.at;
+      DRC_c_str(ctx, path);
+      DRC_c_byte(ctx, 46);
+      DRC_c_str(ctx, ctx[0].nodes[cur].name);
+      sub := DRC_slice_from(ctx, start);
+      DRC_emit_default(ctx, owner, sub, v.child_start + idx, durable);
+      idx += 1;
+      cur = ctx[0].nodes[cur].next;
+    }
+  } else if t.kind == AG_KIND_ARRAY {
+    for i: 0..<v.child_count {
+      start := ctx[0].arena.at;
+      DRC_c_str(ctx, path);
+      DRC_c_byte(ctx, 91);
+      DRC_c_s64(ctx, i);
+      DRC_c_byte(ctx, 93);
+      sub := DRC_slice_from(ctx, start);
+      DRC_emit_default(ctx, owner, sub, v.child_start + i, durable);
+    }
+  } else if (t.kind == AG_KIND_UNION || t.kind == AG_KIND_RESULT || t.kind == AG_KIND_OPTIONAL) && v.child_count != 0 {
+    start := ctx[0].arena.at;
+    DRC_c_str(ctx, path);
+    DRC_c_str(ctx, ".@payload");
+    sub := DRC_slice_from(ctx, start);
+    DRC_emit_default(ctx, owner, sub, v.child_start, durable);
+  }
+}
+
+DRC_observe_type :: (ctx: []DRC_Ctx, tid: int, abi_in: bool, persisted_in: bool) #effects(all) {
+  if tid <= 0 { return; }
+  if !ctx[0].complete { return; }
+  if DRC_ctx_overflow(ctx) { return; }
+  t := ctx[0].types[tid];
+  persisted := persisted_in || (t.kind == AG_KIND_STRUCT && AG_has_flag(ctx[0].nodes[t.decl].flags, AG_F_FLAG));
+  sb := tid * 3;
+  first := ctx[0].type_state[sb] != 1;
+  newly_abi := abi_in && ctx[0].type_state[sb + 1] != 1;
+  newly_persisted := persisted && ctx[0].type_state[sb + 2] != 1;
+  if !first && !newly_abi && !newly_persisted { return; }
+  ctx[0].type_state[sb] = 1;
+  if abi_in { ctx[0].type_state[sb + 1] = 1; }
+  if persisted { ctx[0].type_state[sb + 2] = 1; }
+  if t.carrier != 0 {
+    DRC_observe_type(ctx, t.carrier, abi_in, persisted);
+    return;
+  }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_VIEW || t.kind == AG_KIND_OPTIONAL || t.kind == AG_KIND_RESULT {
+    DRC_observe_type(ctx, t.elem, abi_in, persisted);
+    if t.kind == AG_KIND_RESULT {
+      DRC_observe_type(ctx, t.sum_error, abi_in, persisted);
+    }
+    return;
+  }
+  if t.kind != AG_KIND_STRUCT && t.kind != AG_KIND_ENUM && t.kind != AG_KIND_UNION {
+    return;
+  }
+  name := DRC_sig_str(ctx, tid);
+  dn := ctx[0].nodes[t.decl];
+  if first {
+    ct := DRC_c_type_str(ctx, tid);
+    elem_sig := ifx t.kind == AG_KIND_ENUM then DRC_sig_str(ctx, t.elem) else "";
+    start := ctx[0].arena.at;
+    if t.kind == AG_KIND_STRUCT {
+      DRC_c_str(ctx, "struct;c=");
+      DRC_c_str(ctx, ct);
+      DRC_c_str(ctx, ":id=");
+      ident := ifx dn.quantity == 3 then 1 else ifx dn.quantity == 4 then 2 else 0;
+      DRC_c_s64(ctx, ident);
+      DRC_write_compat_meta(ctx, dn);
+    } else if t.kind == AG_KIND_ENUM {
+      DRC_c_str(ctx, "enum:");
+      DRC_c_str(ctx, elem_sig);
+      DRC_c_str(ctx, ";c=");
+      DRC_c_str(ctx, ct);
+      DRC_c_str(ctx, ";flags=");
+      DRC_c_byte(ctx, ifx AG_has_flag(dn.flags, AG_F_FLAG) then cast(u8)49 else cast(u8)48);
+      mcur := dn.head;
+      while mcur != 0 {
+        mn := ctx[0].nodes[mcur];
+        DRC_c_byte(ctx, 59);
+        DRC_c_str(ctx, mn.name);
+        DRC_c_byte(ctx, 61);
+        DRC_c_u64(ctx, mn.value);
+        mcur = mn.next;
+      }
+    } else {
+      vcnt := AG_list_count(ctx[0].nodes, dn.head, ctx[0].nodes.count);
+      DRC_c_str(ctx, "union:");
+      DRC_c_s64(ctx, vcnt);
+      DRC_c_str(ctx, ":default=");
+      DRC_c_s64(ctx, t.sum_default);
+      DRC_c_str(ctx, ";c=");
+      DRC_c_str(ctx, ct);
+    }
+    tshape := DRC_slice_from(ctx, start);
+    ctx[0].type_row_idx[tid] = ctx[0].row_count;
+    DRC_push_row(ctx, KC_Row.{kind = 0, name = name, shape = tshape, size = t.size, alignment = t.alignment});
+    ord := 0;
+    if t.kind == AG_KIND_STRUCT {
+      fcur := dn.head;
+      while fcur != 0 {
+        fn := ctx[0].nodes[fcur];
+        fsig := DRC_sig_str(ctx, fn.type);
+        fstart := ctx[0].arena.at;
+        DRC_c_str(ctx, fsig);
+        DRC_c_str(ctx, ";counter=");
+        DRC_c_byte(ctx, ifx fn.op == 1 then cast(u8)49 else cast(u8)48);
+        fshape := DRC_slice_from(ctx, fstart);
+        DRC_push_row(ctx, KC_Row.{
+          kind = 1,
+          owner = name,
+          name = fn.name,
+          ordinal = ord,
+          shape = fshape,
+          size = fn.field_index,
+          alignment = ctx[0].types[fn.type].size,
+          defaulted = fn.b != 0,
+        });
+        ord += 1;
+        if fn.b != 0 {
+          vroot := DRC_find_default(ctx[0].defaults, fcur);
+          DRC_emit_default(ctx, name, fn.name, vroot, persisted);
+        }
+        fcur = fn.next;
+      }
+    } else if t.kind == AG_KIND_UNION {
+      vcur := dn.head;
+      while vcur != 0 {
+        vn := ctx[0].nodes[vcur];
+        vsig := DRC_sig_str(ctx, vn.type);
+        DRC_push_row(ctx, KC_Row.{
+          kind = 1,
+          owner = name,
+          name = vn.name,
+          ordinal = ord,
+          shape = vsig,
+          size = t.sum_payload_offset,
+          alignment = ctx[0].types[vn.type].size,
+        });
+        ord += 1;
+        vcur = vn.next;
+      }
+    }
+  }
+  if abi_in && ctx[0].complete && !DRC_ctx_overflow(ctx) {
+    trow := ctx[0].type_row_idx[tid];
+    ctx[0].rows[trow].abi = true;
+    for i: trow + 1..<ctx[0].row_count {
+      if ctx[0].rows[i].kind == 1 && ctx[0].rows[i].owner == name {
+        ctx[0].rows[i].abi = true;
+      }
+    }
+  }
+  if persisted && ctx[0].complete && !DRC_ctx_overflow(ctx) {
+    trow := ctx[0].type_row_idx[tid];
+    ctx[0].rows[trow].persisted = true;
+    for i: trow + 1..<ctx[0].row_count {
+      if ctx[0].rows[i].owner == name {
+        ctx[0].rows[i].persisted = true;
+      }
+    }
+  }
+  if t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_UNION {
+    cur := dn.head;
+    while cur != 0 {
+      DRC_observe_type(ctx, ctx[0].nodes[cur].type, abi_in, persisted);
+      cur = ctx[0].nodes[cur].next;
+    }
+  }
+}
+
+DRC_generic_error :: (err_a: []DRC_Arena, name: string) #effects(reads, writes, traps) {
+  DRC_a_str(err_a, "coax compat: '");
+  DRC_a_str(err_a, name);
+  DRC_a_str(err_a, "' needs a concrete published facade; generic surfaces are not qualified\n");
+}
+
+DRC_observe_proc :: (
+  ctx: []DRC_Ctx,
+  pid: int,
+  node_to_proc: [] const int,
+  ec_procs: []EC_Procedure,
+  ec_edges: []EC_Edge,
+  ec_sites: []EC_Site,
+  bfs_parent: []int,
+  bfs_via: []int,
+  bfs_queue: []int,
+  err_a: []DRC_Arena
+) -> bool #effects(all) {
+  dn := ctx[0].nodes[pid];
+  if dn.origin != 0 || !DRC_published(ctx[0].units, ctx[0].entry_unit, ctx[0].exp_start, ctx[0].exp_count, ctx[0].exp_names, dn.name, dn.loc.offset) {
+    return true;
+  }
+  if AG_has_flag(dn.flags, AG_F_GENERIC) {
+    DRC_generic_error(err_a, dn.name);
+    return false;
+  }
+  is_foreign := AG_has_flag(dn.flags, AG_F_FLAG2);
+  is_export_c := AG_has_flag(dn.flags, AG_F_FLAG);
+  abi := is_export_c || is_foreign;
+  owner := DRC_qualified_str(ctx, dn.name, dn.loc.offset, "");
+  pshape := ifx is_foreign then "foreignC" else ifx is_export_c then "C" else "Coax";
+  ord := 0;
+  pcur := dn.head;
+  while pcur != 0 {
+    pn := ctx[0].nodes[pcur];
+    asig := DRC_sig_str(ctx, pn.type);
+    DRC_push_row(ctx, KC_Row.{kind = 4, owner = owner, name = "argument", ordinal = ord, shape = asig});
+    ord += 1;
+    DRC_observe_type(ctx, pn.type, abi, false);
+    pcur = pn.next;
+  }
+  rsig := DRC_sig_str(ctx, dn.type);
+  DRC_push_row(ctx, KC_Row.{kind = 5, owner = owner, name = "return", shape = rsig});
+  DRC_observe_type(ctx, dn.type, abi, false);
+  eff_idx := node_to_proc[pid];
+  effs: u32 = cast(u32)EC_ALL;
+  if eff_idx >= 0 {
+    tr := EC_trace(ec_procs, ec_edges, ec_sites, eff_idx, bfs_parent, bfs_via, bfs_queue);
+    if tr.status == 1 || tr.status == 2 { return false; }
+    effs = tr.inferred;
+  }
+  DRC_push_row(ctx, KC_Row.{kind = 2, name = owner, shape = pshape, size = ord, effects = effs});
+  return true;
+}
+
+DRC_collect_surface :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  entry_unit: int,
+  exp_start: [] const int,
+  exp_count: [] const int,
+  exp_names: [] const string,
+  generic_struct_ids: [] const int,
+  struct_ids: [] const int,
+  enum_ids: [] const int,
+  union_ids: [] const int,
+  proc_ids: [] const int,
+  generic_proc_ids: [] const int,
+  ef_proc_ids: [] const int,
+  ef_proc_tx: [] const bool,
+  ef_edges: [] const EF_Edge,
+  ef_sites: [] const EF_Site,
+  wrapping: bool,
+  defaults: [] const DRC_FieldDefault,
+  vals: [] const DRC_Val,
+  type_state: []u8,
+  type_row_idx: []int,
+  node_to_proc: []int,
+  ec_procs: []EC_Procedure,
+  ec_edges: []EC_Edge,
+  ec_sites: []EC_Site,
+  bfs_parent: []int,
+  bfs_via: []int,
+  bfs_queue: []int,
+  arena_buf: []u8,
+  rows_out: []KC_Row,
+  err_buf: []u8
+) -> DRC_CollectResult #export_c #effects(all) {
+  err_a := [1]DRC_Arena.[DRC_Arena.{buf = err_buf}];
+  if entry_unit < 0 || entry_unit >= units.count {
+    return DRC_CollectResult.{};
+  }
+  st_len := types.count * 3;
+  for i: 3..<st_len {
+    type_state[i] = 0;
+  }
+  for i: 1..<nodes.count {
+    node_to_proc[i] = -1;
+  }
+  pcount := ef_proc_ids.count;
+  for i: 0..<pcount {
+    ec_procs[i] = EC_Procedure.{};
+    if !ef_proc_tx[i] {
+      pid := ef_proc_ids[i];
+      node_to_proc[pid] = i;
+      an := nodes[pid];
+      allowed: u32 = 0;
+      eh := an.effect_head;
+      while eh != 0 {
+        bits := EC_name(nodes[eh].name);
+        if bits != -1 { allowed = allowed | cast(u32)bits; }
+        eh = nodes[eh].next;
+      }
+      ec_procs[i] = EC_Procedure.{
+        declared = AG_has_flag(an.flags, AG_F_EFFECT_PRESENT),
+        foreign = AG_has_flag(an.flags, AG_F_FLAG2),
+        allowed = allowed,
+      };
+    }
+  }
+  for k: 0..<ef_edges.count {
+    ec_edges[k] = EC_Edge.{from = ef_edges[k].from, to = ef_edges[k].to};
+  }
+  for k: 0..<ef_sites.count {
+    ec_sites[k] = EC_Site.{procedure = ef_sites[k].procedure, effects = EC_observe(ef_sites[k].kind, wrapping)};
+  }
+  ctx := [1]DRC_Ctx.[DRC_Ctx.{
+    types = types,
+    nodes = nodes,
+    units = units,
+    entry_unit = entry_unit,
+    exp_start = exp_start,
+    exp_count = exp_count,
+    exp_names = exp_names,
+    defaults = defaults,
+    vals = vals,
+    type_state = type_state,
+    type_row_idx = type_row_idx,
+    rows = rows_out,
+    arena = DRC_Arena.{buf = arena_buf},
+    complete = true,
+  }];
+  for i: 0..<generic_struct_ids.count {
+    dn := nodes[generic_struct_ids[i]];
+    if DRC_published(units, entry_unit, exp_start, exp_count, exp_names, dn.name, dn.loc.offset) {
+      DRC_generic_error(err_a[..], dn.name);
+      if err_a[0].overflow { return DRC_CollectResult.{overflow = true}; }
+      return DRC_CollectResult.{err_len = err_a[0].at};
+    }
+  }
+  for i: 0..<struct_ids.count {
+    dn := nodes[struct_ids[i]];
+    if DRC_published(units, entry_unit, exp_start, exp_count, exp_names, dn.name, dn.loc.offset) || AG_has_flag(dn.flags, AG_F_FLAG) {
+      DRC_observe_type(ctx[..], dn.type, false, false);
+    }
+  }
+  for i: 0..<enum_ids.count {
+    dn := nodes[enum_ids[i]];
+    if DRC_published(units, entry_unit, exp_start, exp_count, exp_names, dn.name, dn.loc.offset) {
+      DRC_observe_type(ctx[..], dn.type, false, false);
+    }
+  }
+  for i: 0..<union_ids.count {
+    dn := nodes[union_ids[i]];
+    if DRC_published(units, entry_unit, exp_start, exp_count, exp_names, dn.name, dn.loc.offset) {
+      DRC_observe_type(ctx[..], dn.type, false, false);
+    }
+  }
+  ec_p := ec_procs[0..<pcount];
+  ec_e := ec_edges[0..<ef_edges.count];
+  ec_s := ec_sites[0..<ef_sites.count];
+  bp := bfs_parent[0..<pcount];
+  bv := bfs_via[0..<pcount];
+  bq := bfs_queue[0..<pcount];
+  for i: 0..<proc_ids.count {
+    if !DRC_observe_proc(ctx[..], proc_ids[i], node_to_proc, ec_p, ec_e, ec_s, bp, bv, bq, err_a[..]) {
+      if err_a[0].overflow { return DRC_CollectResult.{overflow = true}; }
+      return DRC_CollectResult.{err_len = err_a[0].at};
+    }
+  }
+  for i: 0..<generic_proc_ids.count {
+    if !DRC_observe_proc(ctx[..], generic_proc_ids[i], node_to_proc, ec_p, ec_e, ec_s, bp, bv, bq, err_a[..]) {
+      if err_a[0].overflow { return DRC_CollectResult.{overflow = true}; }
+      return DRC_CollectResult.{err_len = err_a[0].at};
+    }
+  }
+  if DRC_ctx_overflow(ctx[..]) {
+    return DRC_CollectResult.{overflow = true};
+  }
+  if !ctx[0].complete || !KC_valid(rows_out[0..<ctx[0].row_count]) {
+    return DRC_CollectResult.{};
+  }
+  return DRC_CollectResult.{ok = true, row_count = ctx[0].row_count, arena_used = ctx[0].arena.at};
+}
+
+#test "drc_args_numbers_manifest_and_compare" {
+  a2 := [2]string.["old.coax", "new.coax"];
+  pa := DRC_parse_args(a2[..]);
+  #assert pa.valid && !pa.emit && !pa.legacy && !pa.has_baseline && pa.first_arg == 0 && pa.second_arg == 1;
+
+  ae := [2]string.["--emit", "mod.coax"];
+  pa = DRC_parse_args(ae[..]);
+  #assert pa.valid && pa.emit && !pa.legacy && pa.first_arg == 1;
+
+  ael := [3]string.["--emit", "mod.coax", "--legacy"];
+  pa = DRC_parse_args(ael[..]);
+  #assert pa.valid && pa.emit && pa.legacy && pa.first_arg == 1;
+
+  ab := [4]string.["old.coax", "new.coax", "--baseline", "base.coax"];
+  pa = DRC_parse_args(ab[..]);
+  #assert pa.valid && !pa.emit && pa.has_baseline && pa.first_arg == 0 && pa.second_arg == 1 && pa.base_arg == 3;
+
+  #assert !DRC_parse_args(a2[0..<1]).valid;
+  bad3 := [3]string.["--emit", "mod.coax", "--other"];
+  #assert !DRC_parse_args(bad3[..]).valid;
+  not_emit := [3]string.["old.coax", "mod.coax", "--legacy"];
+  #assert !DRC_parse_args(not_emit[..]).valid;
+  bad4 := [4]string.["old", "new", "--other", "base"];
+  #assert !DRC_parse_args(bad4[..]).valid;
+
+  #assert !DRC_row_admitted(-1) && DRC_row_admitted(0) && DRC_row_admitted(99999) && !DRC_row_admitted(100000);
+  #assert !DRC_line_admitted(-1) && DRC_line_admitted(0) && DRC_line_admitted(1048576) && !DRC_line_admitted(1048577);
+
+  #assert !DRC_parse_i64("").ok && !DRC_parse_i64("-").ok && !DRC_parse_i64("/").ok && !DRC_parse_i64(":").ok;
+  #assert DRC_parse_i64("0").ok && DRC_parse_i64("0").val == 0;
+  #assert DRC_parse_i64("-0").ok && DRC_parse_i64("-0").val == 0;
+  #assert DRC_parse_i64("-10").ok && DRC_parse_i64("-10").val == -10;
+  #assert DRC_parse_i64("9223372036854775807").ok && DRC_parse_i64("9223372036854775807").val == 9223372036854775807;
+  #assert !DRC_parse_i64("9223372036854775808").ok;
+  #assert !DRC_parse_i64("9223372036854775810").ok;
+  #assert DRC_parse_i64("-9223372036854775808").ok && DRC_parse_i64("-9223372036854775808").val == -9223372036854775807 - 1;
+  #assert !DRC_parse_i64("-9223372036854775809").ok;
+  #assert !DRC_parse_i64("99999999999999999999").ok;
+
+  sbuf: [64]u8;
+  sa := [1]DRC_Arena.[DRC_Arena.{buf = sbuf[..]}];
+  DRC_a_s64(sa[..], -9223372036854775807 - 1);
+  DRC_a_byte(sa[..], 44);
+  DRC_a_s64(sa[..], -10);
+  #assert cast(string)sbuf[0..<sa[0].at] == "-9223372036854775808,-10";
+
+  #assert DRC_basename("dir/sub/mod.coax") == "mod.coax";
+  #assert DRC_basename("mod.coax") == "mod.coax";
+
+  ubuf: [32]u8;
+  ua := [1]DRC_Arena.[DRC_Arena.{buf = ubuf[..]}];
+  #assert DRC_unescape(ua[..], "a\\\\b\\tc\\nd\\") == "a\\b\tc\nd\\";
+
+  #assert DRC_is_manifest("coax.compat.v1") && DRC_is_manifest("coax.compat.v1\n");
+  #assert !DRC_is_manifest("other\n") && !DRC_is_manifest("");
+
+  rows := [3]KC_Row.[
+    KC_Row.{kind = 0, name = "A\\B\tC\nD", shape = "struct", size = 8, alignment = 8, persisted = true, abi = true},
+    KC_Row.{kind = 1, owner = "A\\B\tC\nD", name = "x", ordinal = 0, shape = "int", size = 0, alignment = 8, defaulted = true, persisted = true, abi = true},
+    KC_Row.{kind = 3, owner = "A\\B\tC\nD", name = "x", shape = "integer:64:abc", persisted = true, effects = 16},
+  ];
+  mbuf: [1024]u8;
+  rr := DRC_render_manifest(rows[..], mbuf[..]);
+  #assert rr.ok && !rr.overflow && rr.written > 20;
+  #assert DRC_render_manifest(rows[..], mbuf[0..<rr.written - 1]).overflow;
+  #assert DRC_render_manifest(rows[..], mbuf[0..<rr.written]).ok;
+
+  p_arena: [1024]u8;
+  p_rows: [8]KC_Row;
+  pm := DRC_parse_manifest(cast(string)mbuf[0..<rr.written], p_arena[..], p_rows[..]);
+  #assert pm.ok && !pm.overflow && pm.row_count == 3;
+  #assert KC_same(p_rows[0], rows[0]) && KC_same(p_rows[1], rows[1]) && KC_same(p_rows[2], rows[2]);
+  // Without trailing newline
+  pm2 := DRC_parse_manifest(cast(string)mbuf[0..<rr.written - 1], p_arena[..], p_rows[..]);
+  #assert pm2.ok && pm2.row_count == 3;
+  #assert DRC_parse_manifest(cast(string)mbuf[0..<rr.written], p_arena[..], p_rows[0..<2]).overflow;
+  #assert DRC_parse_manifest(cast(string)mbuf[0..<rr.written], p_arena[0..<2], p_rows[..]).overflow;
+  #assert DRC_parse_manifest("coax.compat.v1", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("bad", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n0\ta\tb\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n0\t\tA\t0\tstruct\t8\t8\t0\t0\t0\t0\textra\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\nx\t\tA\t0\tstruct\t8\t8\t0\t0\t0\t0\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n0\t\tA\t0\tstruct\t8\t8\t2\t0\t0\t0\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n0\t\tA\t0\tstruct\t8\t8\t-1\t0\t0\t0\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n0\t\tA\t0\tstruct\t8\t8\t0\t2\t0\t0\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n0\t\tA\t0\tstruct\t8\t8\t0\t-1\t0\t0\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n0\t\tA\t0\tstruct\t8\t8\t0\t0\t2\t0\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n0\t\tA\t0\tstruct\t8\t8\t0\t0\t-1\t0\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n0\t\tA\t0\tstruct\t8\t8\t0\t0\t0\t-1\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n0\t\tA\t0\tstruct\t8\t8\t0\t0\t0\t4294967296\n", p_arena[..], p_rows[..]).ok;
+  #assert !DRC_parse_manifest("coax.compat.v1\n1\tmissing\tx\t0\tint\t0\t8\t0\t0\t0\t0\n", p_arena[..], p_rows[..]).ok;
+
+  #assert DRC_parse_manifest("coax.compat.v1\n0\t\tA\t0\tstruct\t8\t8\t0\t0\t0\t4294967295\n", p_arena[..], p_rows[..]).ok;
+
+  obuf: [256]u8;
+  ebuf: [256]u8;
+  cmp_ok := DRC_compare(rows[..], rows[..], rows[0..<0], false, obuf[..], ebuf[..]);
+  #assert cmp_ok.compatible && cmp_ok.failures == 0 && cast(string)obuf[0..<cmp_ok.out_len] == "compat: compatible\n";
+  #assert DRC_compare(rows[..], rows[..], rows[0..<0], false, obuf[0..<5], ebuf[..]).overflow;
+
+  added := [4]KC_Row.[rows[0], rows[1], rows[2], KC_Row.{kind = 1, owner = "A\\B\tC\nD", name = "y", ordinal = 1, shape = "int", persisted = true}];
+  added[0].size = 16;
+  cmp_bad := DRC_compare(rows[..], added[..], rows[0..<0], false, obuf[..], ebuf[..]);
+  #assert !cmp_bad.compatible && cmp_bad.failures == 2 && cmp_bad.out_len == 0;
+  #assert cast(string)ebuf[0..<cmp_bad.err_len] ==
+    "coax compat: incompatible A\\B\tC\nD (reason 2)\ncoax compat: incompatible A\\B\tC\nD.y (reason 2)\n";
+  #assert DRC_compare(rows[..], added[..], rows[0..<0], false, obuf[..], ebuf[0..<5]).overflow;
+  cmp_sup := DRC_compare(rows[..], added[..], added[..], true, obuf[..], ebuf[..]);
+  #assert cmp_sup.compatible && cmp_sup.failures == 0;
+  cmp_reg := DRC_compare(rows[..], added[..], rows[..], true, obuf[..], ebuf[..]);
+  #assert !cmp_reg.compatible && cmp_reg.failures == 2;
+}
+
+#test "drc_collect_surface_comprehensive" {
+  // Units: 0 = entry ("entry.coax"), 1 = helper ("sub/dep.coax"), 2 = named module ("pkg.mod")
+  units := [3]AG_Unit.[
+    AG_Unit.{canonical = "dir/entry.coax", begin = 0, end_offset = 100},
+    AG_Unit.{canonical = "dir/dep.coax", begin = 100, end_offset = 200},
+    AG_Unit.{canonical = "dir/mod.coax", module_name = "pkg.mod", begin = 200, end_offset = 300},
+  ];
+  exp_start := [3]int.[0, 0, 0];
+  exp_count := [3]int.[0, 0, 1];
+  exp_names := [1]string.["PubM"];
+  #assert DRC_published(units[..], 0, exp_start[..], exp_count[..], exp_names[..], "X", 10);
+  #assert !DRC_published(units[..], 0, exp_start[..], exp_count[..], exp_names[..], "X", 110);
+  #assert !DRC_published(units[..], 0, exp_start[..], exp_count[..], exp_names[..], "X", 500);
+  #assert DRC_published(units[..], 2, exp_start[..], exp_count[..], exp_names[..], "PubM", 210);
+  #assert !DRC_published(units[..], 2, exp_start[..], exp_count[..], exp_names[..], "PrivM", 210);
+  #assert !DRC_published(units[..], 2, exp_start[..], exp_count[..], exp_names[..], "PubM", 10);
+
+  // Types:
+  // 1=void, 2=int(64), 3=u8(8), 4=f64, 5=bool, 6=string, 7=Enum(dep), 8=Child(struct),
+  // 9=Box(persisted struct), 10=Choice(union), 11=Meters(Physical->f64), 12=[2]u8, 13=[]const u8,
+  // 14=[]u8, 15=Optional(u8), 16=Result(Child,Choice), 17=Hole(invalid default)
+  types: [18]AG_Type;
+  types[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  types[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, size = 8, alignment = 8, is_signed = true, name = "int"};
+  types[3] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, size = 1, alignment = 1, name = "u8"};
+  types[4] = AG_Type.{kind = AG_KIND_FLOATING, bits = 64, size = 8, alignment = 8, name = "f64"};
+  types[5] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  types[6] = AG_Type.{kind = AG_KIND_STRING, size = 16, alignment = 8, name = "string"};
+  types[7] = AG_Type.{kind = AG_KIND_ENUM, elem = 3, decl = 1, size = 1, alignment = 1, scope = 2, name = "Mode"};
+  types[8] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, size = 8, alignment = 8, name = "Child"};
+  types[9] = AG_Type.{kind = AG_KIND_STRUCT, decl = 5, size = 64, alignment = 8, name = "Box"};
+  types[10] = AG_Type.{kind = AG_KIND_UNION, decl = 14, size = 16, alignment = 8, sum_payload_offset = 8, sum_default = 0, name = "Choice"};
+  types[11] = AG_Type.{kind = AG_KIND_STRUCT, decl = 16, carrier = 4, size = 8, alignment = 8, name = "Meters"};
+  types[12] = AG_Type.{kind = AG_KIND_ARRAY, elem = 3, length = 2, size = 2, alignment = 1};
+  types[13] = AG_Type.{kind = AG_KIND_VIEW, elem = 3, length = 1, size = 16, alignment = 8};
+  types[14] = AG_Type.{kind = AG_KIND_VIEW, elem = 3, length = 0, size = 16, alignment = 8};
+  types[15] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 3, size = 2, alignment = 1};
+  types[16] = AG_Type.{kind = AG_KIND_RESULT, elem = 8, sum_error = 10, size = 24, alignment = 8};
+  types[17] = AG_Type.{kind = AG_KIND_HOLE};
+
+  nodes: [26]AG_Node;
+  // 1: Enum Mode (in dep unit 1, flags=true), 2: member a=1
+  nodes[1] = AG_Node.{kind = AG_TAG_ENUM, type = 7, head = 2, flags = AG_F_FLAG, loc = AG_Loc.{offset = 110}, name = "Mode"};
+  nodes[2] = AG_Node.{kind = AG_TAG_MEMBER, value = 1, name = "a"};
+  // 3: Struct Child (quantity=3 -> id=1, key="int"), 4: field c:int=7 (counter=1)
+  nodes[3] = AG_Node.{kind = AG_TAG_STRUCT, type = 8, head = 4, quantity = 3, flags = AG_F_FRAME_DECL, loc = AG_Loc.{offset = 10}, name = "Child", key = "int"};
+  nodes[4] = AG_Node.{kind = AG_TAG_FIELD, type = 2, op = 1, b = 99, field_index = 0, name = "c"};
+  // 5: Struct Box (#persisted, quantity=4 -> id=2), fields 6..13
+  nodes[5] = AG_Node.{kind = AG_TAG_STRUCT, type = 9, head = 6, quantity = 4, flags = AG_F_FLAG, loc = AG_Loc.{offset = 20}, name = "Box"};
+  nodes[6] = AG_Node.{kind = AG_TAG_FIELD, type = 7, next = 7, b = 99, field_index = 0, name = "m"};
+  nodes[7] = AG_Node.{kind = AG_TAG_FIELD, type = 11, next = 8, b = 99, field_index = 8, name = "dist"};
+  nodes[8] = AG_Node.{kind = AG_TAG_FIELD, type = 5, next = 9, b = 99, field_index = 16, name = "flag"};
+  nodes[9] = AG_Node.{kind = AG_TAG_FIELD, type = 6, next = 10, b = 99, field_index = 24, name = "label"};
+  nodes[10] = AG_Node.{kind = AG_TAG_FIELD, type = 8, next = 11, b = 99, field_index = 40, name = "kid"};
+  nodes[11] = AG_Node.{kind = AG_TAG_FIELD, type = 12, next = 12, b = 99, field_index = 48, name = "arr"};
+  nodes[12] = AG_Node.{kind = AG_TAG_FIELD, type = 15, next = 13, b = 99, field_index = 50, name = "opt"};
+  nodes[13] = AG_Node.{kind = AG_TAG_FIELD, type = 13, next = 24, b = 99, field_index = 56, name = "ro"};
+  nodes[24] = AG_Node.{kind = AG_TAG_FIELD, type = 1, b = 99, field_index = 64, name = "vd"};
+  // 14: Union Choice, 15: variant v0:u8
+  nodes[14] = AG_Node.{kind = AG_TAG_UNION, type = 10, head = 15, loc = AG_Loc.{offset = 210}, name = "Choice"};
+  nodes[15] = AG_Node.{kind = AG_TAG_VARIANT, type = 3, name = "v0"};
+  // 16: Meters carrier struct
+  nodes[16] = AG_Node.{kind = AG_TAG_STRUCT, type = 11, quantity = 1, loc = AG_Loc.{offset = 30}, name = "Meters"};
+  // 17: Proc f (#export_c): (p: []u8) -> Result(Child, Choice), effect_head=19 ("reads")
+  nodes[17] = AG_Node.{kind = AG_TAG_PROC, type = 16, head = 18, effect_head = 19, flags = AG_F_FLAG | AG_F_EFFECT_PRESENT, loc = AG_Loc.{offset = 40}, name = "f"};
+  nodes[18] = AG_Node.{kind = AG_TAG_PARAM, type = 14, name = "p"};
+  nodes[19] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "reads"};
+  // 20: Foreign proc ext (#foreign): () -> void (unmapped in ef_proc_ids -> EC_expand(4))
+  nodes[20] = AG_Node.{kind = AG_TAG_PROC, type = 1, flags = AG_F_FLAG2, loc = AG_Loc.{offset = 50}, name = "ext"};
+  // 21: Coax proc local_fn: () -> bool, 22: instantiated proc (origin != 0 -> skipped), 23: generic template
+  nodes[21] = AG_Node.{kind = AG_TAG_PROC, type = 5, loc = AG_Loc.{offset = 60}, name = "local_fn"};
+  nodes[22] = AG_Node.{kind = AG_TAG_PROC, type = 1, origin = 21, loc = AG_Loc.{offset = 65}, name = "inst"};
+  nodes[23] = AG_Node.{kind = AG_TAG_PROC, type = 1, flags = AG_F_GENERIC, loc = AG_Loc.{offset = 150}, name = "dep_gen"};
+  nodes[25] = AG_Node.{kind = AG_TAG_STRUCT, type = 8, flags = AG_F_GENERIC, loc = AG_Loc.{offset = 70}, name = "GenS"};
+
+  // Defaults & values:
+  // 0: Child.c = 7, 1: Box.m = 257 (masked to 1 for u8!), 2: Box.dist = Physical->f64(val 3),
+  // 4: Box.flag = 0, 5: Box.label = "hi", 6: Box.kid = record(child 0), 7: Box.arr = [10,11] (8,9),
+  // 10: Box.opt = sum:1 payload(8), 11: Box.ro = borrowed, 12: Box.vd = void, 13: bool:1
+  vals := [14]DRC_Val.[
+    DRC_Val.{type_id = 2, bits = 7},
+    DRC_Val.{type_id = 7, bits = 257},
+    DRC_Val.{type_id = 11, child_start = 3, child_count = 1},
+    DRC_Val.{type_id = 4, bits = 4607182418800017408},
+    DRC_Val.{type_id = 5, bits = 0},
+    DRC_Val.{type_id = 6, str_val = "hi"},
+    DRC_Val.{type_id = 8, child_start = 0, child_count = 1},
+    DRC_Val.{type_id = 12, child_start = 8, child_count = 2},
+    DRC_Val.{type_id = 3, bits = 10},
+    DRC_Val.{type_id = 3, bits = 11},
+    DRC_Val.{type_id = 15, sum_tag = 1, child_start = 8, child_count = 1},
+    DRC_Val.{type_id = 13},
+    DRC_Val.{type_id = 1},
+    DRC_Val.{type_id = 5, bits = 1},
+  ];
+  defs := [10]DRC_FieldDefault.[
+    DRC_FieldDefault.{field_node = 4, val_root = 0},
+    DRC_FieldDefault.{field_node = 6, val_root = 1},
+    DRC_FieldDefault.{field_node = 7, val_root = 2},
+    DRC_FieldDefault.{field_node = 8, val_root = 4},
+    DRC_FieldDefault.{field_node = 9, val_root = 5},
+    DRC_FieldDefault.{field_node = 10, val_root = 6},
+    DRC_FieldDefault.{field_node = 11, val_root = 7},
+    DRC_FieldDefault.{field_node = 12, val_root = 10},
+    DRC_FieldDefault.{field_node = 13, val_root = 11},
+    DRC_FieldDefault.{field_node = 24, val_root = 12},
+  ];
+
+  s_ids := [2]int.[3, 5];
+  e_ids := [1]int.[1];
+  u_ids := [1]int.[14];
+  p_ids := [4]int.[17, 20, 21, 22];
+  gp_ids := [1]int.[23];
+  ef_pids := [3]int.[0, 17, 21];
+  ef_tx := [3]bool.[true, false, false];
+  ef_edges := [1]EF_Edge.[EF_Edge.{from = 1, to = 2}];
+  ef_sites := [1]EF_Site.[EF_Site.{procedure = 2, kind = 5}];
+
+  tstate: [54]u8;
+  trow: [18]int;
+  n2p: [26]int;
+  ec_p: [3]EC_Procedure;
+  ec_e: [1]EC_Edge;
+  ec_s: [1]EC_Site;
+  bp: [3]int;
+  bv: [3]int;
+  bq: [3]int;
+  abuf: [8192]u8;
+  rout: [64]KC_Row;
+  ebuf: [256]u8;
+  empty_i: [1]int;
+
+  // Invalid entry_unit
+  #assert !DRC_collect_surface(types[..], nodes[..], units[..], -1, exp_start[..], exp_count[..], exp_names[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], p_ids[..], gp_ids[..], ef_pids[..], ef_tx[..], ef_edges[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e[..], ec_s[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[..]).ok;
+  #assert !DRC_collect_surface(types[..], nodes[..], units[..], 3, exp_start[..], exp_count[..], exp_names[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], p_ids[..], gp_ids[..], ef_pids[..], ef_tx[..], ef_edges[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e[..], ec_s[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[..]).ok;
+
+  // Published generic struct refused
+  gs_pub := [1]int.[25];
+  r_gs := DRC_collect_surface(types[..], nodes[..], units[..], 0, exp_start[..], exp_count[..], exp_names[..],
+    gs_pub[..], s_ids[..], e_ids[..], u_ids[..], p_ids[..], gp_ids[..], ef_pids[..], ef_tx[..], ef_edges[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e[..], ec_s[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[..]);
+  #assert !r_gs.ok && cast(string)ebuf[0..<r_gs.err_len] == "coax compat: 'GenS' needs a concrete published facade; generic surfaces are not qualified\n";
+  #assert DRC_collect_surface(types[..], nodes[..], units[..], 0, exp_start[..], exp_count[..], exp_names[..],
+    gs_pub[..], s_ids[..], e_ids[..], u_ids[..], p_ids[..], gp_ids[..], ef_pids[..], ef_tx[..], ef_edges[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e[..], ec_s[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[0..<5]).overflow;
+
+  // Published generic proc refused (in both proc_ids and generic_proc_ids)
+  nodes[23].loc.offset = 75;
+  r_gp := DRC_collect_surface(types[..], nodes[..], units[..], 0, exp_start[..], exp_count[..], exp_names[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], p_ids[..], gp_ids[..], ef_pids[..], ef_tx[..], ef_edges[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e[..], ec_s[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[..]);
+  #assert !r_gp.ok && cast(string)ebuf[0..<r_gp.err_len] == "coax compat: 'dep_gen' needs a concrete published facade; generic surfaces are not qualified\n";
+  #assert DRC_collect_surface(types[..], nodes[..], units[..], 0, exp_start[..], exp_count[..], exp_names[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], p_ids[..], gp_ids[..], ef_pids[..], ef_tx[..], ef_edges[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e[..], ec_s[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[0..<5]).overflow;
+  #assert DRC_collect_surface(types[..], nodes[..], units[..], 0, exp_start[..], exp_count[..], exp_names[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], gp_ids[..], empty_i[0..<0], ef_pids[..], ef_tx[..], ef_edges[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e[..], ec_s[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[0..<5]).overflow;
+  #assert DRC_collect_surface(types[..], nodes[..], units[..], 0, exp_start[..], exp_count[..], exp_names[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], gp_ids[..], empty_i[0..<0], ef_pids[..], ef_tx[..], ef_edges[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e[..], ec_s[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[..]).err_len > 20;
+  nodes[23].loc.offset = 150;
+
+  // Full valid surface collection!
+  // Dirty ec_p[0] (tx entry) and test tid=1 / pid=1 zeroing boundaries
+  ec_p[0] = EC_Procedure.{foreign = true};
+  ef_edges_tx := [2]EF_Edge.[EF_Edge.{from = 1, to = 2}, EF_Edge.{from = 1, to = 0}];
+  ec_e2: [2]EC_Edge;
+  res := DRC_collect_surface(types[..], nodes[..], units[..], 0, exp_start[..], exp_count[..], exp_names[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], p_ids[..], gp_ids[..], ef_pids[..], ef_tx[..], ef_edges_tx[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e2[..], ec_s[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[..]);
+  #assert res.ok && !res.overflow && res.row_count == 36;
+  #assert rout[0].name == "Child<int>" && rout[0].persisted && rout[0].abi;
+  #assert rout[0].shape == "struct;c=coax_t_Child__int:id=1;quantity=3,0,0,0,0,0,0;frame=1,0,0,0,0";
+  #assert rout[1].owner == "Child<int>" && rout[1].shape == "int;counter=1" && rout[1].persisted && rout[1].abi;
+  #assert rout[2].owner == "Child<int>" && rout[2].name == "c" && rout[2].persisted && !rout[2].abi;
+  #assert rout[3].name == "Box" && rout[3].shape == "struct;c=coax_t_Box:id=2;quantity=4,0,0,0,0,0,0;frame=0,0,0,0,0";
+  #assert rout[4].shape == "dep.coax::Mode;counter=0";
+  #assert rout[5].shape == "integer:8:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b";
+  #assert rout[6].shape == "Physical(Meters,[;quantity=1,0,0,0,0,0,0;frame=0,0,0,0,0]=f64);counter=0";
+  #assert rout[7].shape == "float:64:434eab0508f93d81600e6220df43c7ee9d848f6427d4edeeb5d15911ed49abd0";
+  #assert rout[9].shape == "bool:0";
+  #assert rout[11].shape == "string:2:8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4";
+  #assert rout[13].shape == "record" && rout[14].name == "kid.c";
+  #assert rout[15].shape == "[2]u8;counter=0" && rout[16].shape == "array:2" && rout[17].name == "arr[0]" && rout[18].name == "arr[1]";
+  #assert rout[19].shape == "Optional(u8);counter=0" && rout[20].shape == "sum:1" && rout[21].name == "opt.@payload";
+  #assert rout[22].shape == "[]const u8;counter=0" && rout[23].shape == "borrowed";
+  #assert rout[25].shape == "void";
+  #assert rout[26].name == "dep.coax::Mode" && rout[26].shape == "enum:u8;c=coax_q2t_Mode;flags=1;a=1";
+  #assert rout[27].owner == "f" && rout[27].shape == "[]u8" && rout[28].shape == "Result(Child<int>,pkg.mod::Choice)";
+  #assert rout[29].name == "pkg.mod::Choice" && rout[29].shape == "union:1:default=0;c=coax_u_Choice" && rout[29].abi;
+  #assert rout[30].owner == "pkg.mod::Choice" && rout[30].name == "v0" && rout[30].shape == "u8" && rout[30].size == 8 && rout[30].abi;
+  #assert rout[31].name == "f" && rout[31].shape == "C" && rout[31].size == 1 && rout[31].effects == 16;
+  #assert rout[33].name == "ext" && rout[33].shape == "foreignC" && rout[33].effects == cast(u32)EC_ALL;
+  #assert rout[35].name == "local_fn" && rout[35].shape == "Coax" && rout[35].effects == 16;
+
+  // Overflow on rows_out and arena_buf
+  #assert DRC_collect_surface(types[..], nodes[..], units[..], 0, exp_start[..], exp_count[..], exp_names[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], p_ids[..], gp_ids[..], ef_pids[..], ef_tx[..], ef_edges[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e[..], ec_s[..], bp[..], bv[..], bq[..], abuf[..], rout[0..<5], ebuf[..]).overflow;
+  #assert DRC_collect_surface(types[..], nodes[..], units[..], 0, exp_start[..], exp_count[..], exp_names[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], p_ids[..], gp_ids[..], ef_pids[..], ef_tx[..], ef_edges[..], ef_sites[..], false,
+    defs[..], vals[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_e[..], ec_s[..], bp[..], bv[..], bq[..], abuf[0..<10], rout[..], ebuf[..]).overflow;
+}
+
+#test "drc_edge_and_mutant_boundaries" {
+  // DRC_a_str exact full boundary with empty string
+  wbuf: [2]u8;
+  wa := [1]DRC_Arena.[DRC_Arena.{buf = wbuf[..]}];
+  DRC_a_str(wa[..], "ab");
+  #assert !wa[0].overflow && wa[0].at == 2;
+  DRC_a_str(wa[..], "");
+  #assert !wa[0].overflow && wa[0].at == 2;
+  DRC_a_str(wa[..], "c");
+  #assert wa[0].overflow;
+  DRC_a_str(wa[..], "");
+  #assert wa[0].overflow;
+  DRC_a_byte(wa[..], 65);
+  #assert wa[0].overflow;
+
+  // DRC_render_manifest with persisted = false
+  r_np := [1]KC_Row.[KC_Row.{kind = 0, name = "Plain", shape = "struct", size = 4, alignment = 4}];
+  mbuf: [128]u8;
+  rr := DRC_render_manifest(r_np[..], mbuf[..]);
+  #assert rr.ok;
+  p_arena: [128]u8;
+  p_rows: [2]KC_Row;
+  pm := DRC_parse_manifest(cast(string)mbuf[0..<rr.written], p_arena[..], p_rows[..]);
+  #assert pm.ok && !p_rows[0].persisted && !p_rows[0].abi && !p_rows[0].defaulted;
+
+  // DRC_compare with fresh_rows[0] being the incompatible added field
+  old_t := [1]KC_Row.[KC_Row.{kind = 0, name = "S", shape = "struct", persisted = true}];
+  fresh_first := [2]KC_Row.[
+    KC_Row.{kind = 1, owner = "S", name = "f0", ordinal = 0, shape = "int", persisted = true},
+    KC_Row.{kind = 0, name = "S", shape = "struct", persisted = true},
+  ];
+  obuf: [128]u8;
+  ebuf: [128]u8;
+  cf := DRC_compare(old_t[..], fresh_first[..], old_t[0..<0], false, obuf[..], ebuf[..]);
+  #assert !cf.compatible && cf.failures == 1;
+
+  // DRC_unit_at, DRC_basename, DRC_published boundaries
+  us := [2]AG_Unit.[
+    AG_Unit.{canonical = "/root.coax", begin = 10, end_offset = 20},
+    AG_Unit.{canonical = "a/b.coax", begin = 20, end_offset = 30},
+  ];
+  #assert DRC_unit_at(us[..], 9) == -1 && DRC_unit_at(us[..], 10) == 0 && DRC_unit_at(us[..], 19) == 0;
+  #assert DRC_unit_at(us[..], 20) == 1 && DRC_unit_at(us[..], 30) == -1;
+  #assert DRC_basename("/root.coax") == "root.coax";
+  es := [2]int.[0, 1];
+  ec := [2]int.[0, 2];
+  en := [3]string.["skip", "First", "Second"];
+  #assert DRC_published(us[..], 1, es[..], ec[..], en[..], "First", 25);
+  #assert DRC_published(us[..], 1, es[..], ec[..], en[..], "Second", 25);
+  #assert !DRC_published(us[..], 1, es[..], ec[..], en[..], "skip", 25);
+
+  // DRC_push_row, DRC_qualified_str, DRC_emit_default, and DRC_observe_type edge cases
+  types: [12]AG_Type;
+  types[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  types[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, size = 8, alignment = 8, name = "int"};
+  types[3] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  types[4] = AG_Type.{kind = AG_KIND_ENUM, elem = 2, decl = 1, size = 8, alignment = 8, name = "PlainE"};
+  types[5] = AG_Type.{kind = AG_KIND_UNION, decl = 2, size = 16, alignment = 8, scope = 5, sum_default = 0, name = "TwoU"};
+  types[6] = AG_Type.{kind = AG_KIND_STRUCT, decl = 5, size = 16, alignment = 8, scope = 7, name = "TwoF"};
+  types[7] = AG_Type.{kind = AG_KIND_STRUCT, decl = 8, carrier = 2, size = 8, alignment = 8, name = "Wrap"};
+  types[8] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 2, size = 16, alignment = 8};
+  types[9] = AG_Type.{kind = AG_KIND_RESULT, elem = 2, sum_error = 3, size = 16, alignment = 8};
+  types[10] = AG_Type.{kind = AG_KIND_HOLE};
+
+  nodes: [16]AG_Node;
+  nodes[1] = AG_Node.{kind = AG_TAG_ENUM, type = 4, loc = AG_Loc.{offset = 12}, name = "PlainE"};
+  nodes[2] = AG_Node.{kind = AG_TAG_UNION, type = 5, head = 3, loc = AG_Loc.{offset = 13}, name = "TwoU"};
+  nodes[3] = AG_Node.{kind = AG_TAG_VARIANT, type = 2, next = 4, name = "a"};
+  nodes[4] = AG_Node.{kind = AG_TAG_VARIANT, type = 3, name = "b"};
+  nodes[5] = AG_Node.{kind = AG_TAG_STRUCT, type = 6, head = 6, quantity = 0, loc = AG_Loc.{offset = 14}, name = "TwoF"};
+  nodes[6] = AG_Node.{kind = AG_TAG_FIELD, type = 2, next = 7, b = 0, field_index = 0, name = "f0"};
+  nodes[7] = AG_Node.{kind = AG_TAG_FIELD, type = 3, b = 99, field_index = 8, name = "f1"};
+  nodes[8] = AG_Node.{kind = AG_TAG_STRUCT, type = 7, loc = AG_Loc.{offset = 15}, name = "Wrap"};
+  // Proc with multi-effect chain ("computes" -> 0, "bad" -> -1, "reads" -> 16, "writes" -> 32)
+  nodes[9] = AG_Node.{kind = AG_TAG_PROC, type = 1, effect_head = 10, flags = AG_F_EFFECT_PRESENT, loc = AG_Loc.{offset = 16}, name = "p"};
+  nodes[10] = AG_Node.{kind = AG_TAG_EFFECT_NAME, next = 11, name = "computes"};
+  nodes[11] = AG_Node.{kind = AG_TAG_EFFECT_NAME, next = 12, name = "bad"};
+  nodes[12] = AG_Node.{kind = AG_TAG_EFFECT_NAME, next = 13, name = "reads"};
+  nodes[13] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "writes"};
+
+  vals := [6]DRC_Val.[
+    DRC_Val.{type_id = 3, bits = 1},
+    DRC_Val.{type_id = 8, sum_tag = 0, child_count = 0},
+    DRC_Val.{type_id = 9, sum_tag = 0, child_start = 3, child_count = 1},
+    DRC_Val.{type_id = 2, bits = 42},
+    DRC_Val.{type_id = 5, sum_tag = 1, child_start = 0, child_count = 1},
+    DRC_Val.{type_id = 6, child_start = 3, child_count = 2},
+  ];
+  // Note vals[3]=int(42), vals[4]=union, let's put vals[0]=bool(1) right after vals[3] for 2-field struct test:
+  vals2 := [6]DRC_Val.[
+    DRC_Val.{type_id = 8, sum_tag = 0, child_count = 0},
+    DRC_Val.{type_id = 9, sum_tag = 0, child_start = 2, child_count = 1},
+    DRC_Val.{type_id = 2, bits = 42},
+    DRC_Val.{type_id = 3, bits = 1},
+    DRC_Val.{type_id = 5, sum_tag = 1, child_start = 3, child_count = 1},
+    DRC_Val.{type_id = 6, child_start = 2, child_count = 2},
+  ];
+  defs := [1]DRC_FieldDefault.[DRC_FieldDefault.{field_node = 7, val_root = 3}];
+
+  tstate: [36]u8;
+  for k: 0..<36 { tstate[k] = 1; }
+  trow: [12]int;
+  for k: 0..<12 { trow[k] = 99; }
+  n2p: [16]int;
+  for k: 0..<16 { n2p[k] = 0; }
+  ec_p: [2]EC_Procedure;
+  ec_e: [1]EF_Edge;
+  ec_ee: [1]EC_Edge;
+  ec_s := [1]EF_Site.[EF_Site.{procedure = 0, kind = 10}];
+  ec_es: [1]EC_Site;
+  bp: [2]int;
+  bv: [2]int;
+  bq: [2]int;
+  abuf: [4096]u8;
+  rout: [32]KC_Row;
+  empty_i: [1]int;
+  s_ids := [2]int.[5, 8];
+  e_ids := [1]int.[1];
+  u_ids := [1]int.[2];
+  p_ids := [1]int.[9];
+  ef_pids := [1]int.[9];
+  ef_tx := [1]bool.[false];
+
+  r_nw := DRC_collect_surface(types[..], nodes[..], us[..], 0, es[..], ec[..], en[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], p_ids[..], empty_i[0..<0], ef_pids[..], ef_tx[..], ec_e[0..<0], ec_s[..], false,
+    defs[..], vals2[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_ee[..], ec_es[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[..]);
+  #assert r_nw.ok && ec_p[0].allowed == 48;
+  #assert !rout[0].abi && !rout[0].persisted && rout[0].shape == "struct;c=coax_q7t_TwoF:id=0;quantity=0,0,0,0,0,0,0;frame=0,0,0,0,0";
+  #assert !rout[1].defaulted && rout[2].defaulted && rout[3].shape == "bool:1";
+  #assert !rout[4].abi && !rout[4].persisted && rout[4].shape == "enum:int;c=coax_t_PlainE;flags=0";
+  #assert !rout[5].abi && !rout[5].persisted && rout[5].shape == "union:2:default=0;c=coax_q5u_TwoU" && rout[6].ordinal == 0 && rout[7].ordinal == 1;
+  #assert rout[9].effects == 8;
+
+  // Missing default in defs[] -> DRC_find_default returns -1 -> complete = false -> !ok
+  #assert !DRC_collect_surface(types[..], nodes[..], us[..], 0, es[..], ec[..], en[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], p_ids[..], empty_i[0..<0], ef_pids[..], ef_tx[..], ec_e[0..<0], ec_s[..], false,
+    defs[0..<0], vals2[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_ee[..], ec_es[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[..]).ok;
+  // Duplicate proc in p_ids -> complete = true, KC_valid = false -> !ok
+  dup_p := [2]int.[9, 9];
+  #assert !DRC_collect_surface(types[..], nodes[..], us[..], 0, es[..], ec[..], en[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], dup_p[..], empty_i[0..<0], ef_pids[..], ef_tx[..], ec_e[0..<0], ec_s[..], false,
+    defs[..], vals2[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_ee[..], ec_es[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[..]).ok;
+
+  r_wr := DRC_collect_surface(types[..], nodes[..], us[..], 0, es[..], ec[..], en[..],
+    empty_i[0..<0], s_ids[..], e_ids[..], u_ids[..], p_ids[..], empty_i[0..<0], ef_pids[..], ef_tx[..], ec_e[0..<0], ec_s[..], true,
+    defs[..], vals2[..], tstate[..], trow[..], n2p[..], ec_p[..], ec_ee[..], ec_es[..], bp[..], bv[..], bq[..], abuf[..], rout[..], ebuf[..]);
+  #assert r_wr.ok && rout[9].effects == 0;
+
+  // Direct DRC_Ctx tests for edge branches
+  for k: 0..<36 { tstate[k] = 0; }
+  ctx := [1]DRC_Ctx.[DRC_Ctx.{
+    types = types[..], nodes = nodes[..], units = us[..], entry_unit = 1,
+    exp_start = es[..], exp_count = ec[..], exp_names = en[..],
+    defaults = defs[..], vals = vals2[..], type_state = tstate[..], type_row_idx = trow[..],
+    rows = rout[..], arena = DRC_Arena.{buf = abuf[..]}, complete = true,
+  }];
+  #assert DRC_qualified_str(ctx[..], "Out", 999, "") == "Out";
+  #assert DRC_qualified_str(ctx[..], "In0", 15, "") == "root.coax::In0";
+  us0 := [2]AG_Unit.[
+    AG_Unit.{canonical = "/m.coax", module_name = "m0", begin = 0, end_offset = 10},
+    AG_Unit.{canonical = "/e.coax", begin = 10, end_offset = 20},
+  ];
+  ctx[0].units = us0[..];
+  #assert DRC_qualified_str(ctx[..], "InM0", 5, "") == "m0::InM0";
+
+  // Observe tid <= 0 vs tid == 1, enum with AG_F_FLAG not persisted, carrier->struct, array/view/optional/union->struct
+  ot: [10]AG_Type;
+  on: [12]AG_Node;
+  ot[0] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, size = 4, alignment = 4, name = "Dummy0"};
+  ot[1] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, size = 4, alignment = 4, name = "S1"};
+  ot[2] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, size = 4, alignment = 4, name = "S2"};
+  ot[3] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, carrier = 2, size = 4, alignment = 4, name = "CarryS2"};
+  ot[4] = AG_Type.{kind = AG_KIND_ARRAY, elem = 1, length = 2};
+  ot[5] = AG_Type.{kind = AG_KIND_VIEW, elem = 1};
+  ot[6] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 1};
+  ot[7] = AG_Type.{kind = AG_KIND_ENUM, elem = 1, decl = 4, size = 4, alignment = 4, name = "FlagE"};
+  ot[8] = AG_Type.{kind = AG_KIND_UNION, decl = 5, size = 8, alignment = 4, sum_default = 0, name = "UWrap"};
+  ot[9] = AG_Type.{kind = AG_KIND_STRUCT, decl = 7, size = 4, alignment = 4, name = "SubU"};
+  on[1] = AG_Node.{kind = AG_TAG_STRUCT, type = 1, head = 8, loc = AG_Loc.{offset = 12}, name = "S1"};
+  on[8] = AG_Node.{kind = AG_TAG_FIELD, type = 2, field_index = 0, name = "sub"};
+  on[2] = AG_Node.{kind = AG_TAG_STRUCT, type = 2, loc = AG_Loc.{offset = 12}, name = "S2"};
+  on[3] = AG_Node.{kind = AG_TAG_STRUCT, type = 3, loc = AG_Loc.{offset = 12}, name = "CarryS2"};
+  on[4] = AG_Node.{kind = AG_TAG_ENUM, type = 7, flags = AG_F_FLAG, loc = AG_Loc.{offset = 12}, name = "FlagE"};
+  on[5] = AG_Node.{kind = AG_TAG_UNION, type = 8, head = 6, loc = AG_Loc.{offset = 12}, name = "UWrap"};
+  on[6] = AG_Node.{kind = AG_TAG_VARIANT, type = 9, name = "v"};
+  on[7] = AG_Node.{kind = AG_TAG_STRUCT, type = 9, loc = AG_Loc.{offset = 12}, name = "SubU"};
+  on[9] = AG_Node.{kind = AG_TAG_PROC, type = 9, head = 10, loc = AG_Loc.{offset = 12}, name = "coax_p"};
+  on[10] = AG_Node.{kind = AG_TAG_PARAM, type = 2, name = "arg"};
+
+  ctx[0].types = ot[..];
+  ctx[0].nodes = on[..];
+  ctx[0].units = us[..];
+  ctx[0].entry_unit = 0;
+  for k: 0..<36 { tstate[k] = 0; }
+  DRC_observe_type(ctx[..], 0, true, true);
+  DRC_observe_type(ctx[..], -1, true, true);
+  #assert ctx[0].row_count == 0;
+  DRC_observe_type(ctx[..], 7, false, false);
+  #assert ctx[0].row_count == 1 && !rout[0].persisted;
+  DRC_observe_type(ctx[..], 3, false, false);
+  #assert ctx[0].row_count == 2 && rout[1].name == "S2" && !rout[1].abi && !rout[1].persisted;
+  DRC_observe_type(ctx[..], 4, false, false);
+  #assert ctx[0].row_count == 4 && rout[2].name == "S1" && !rout[2].abi && !rout[3].abi;
+  a_before := ctx[0].arena.at;
+  DRC_observe_type(ctx[..], 5, false, false);
+  DRC_observe_type(ctx[..], 6, false, false);
+  #assert ctx[0].arena.at == a_before;
+  // Promote S1 to abi, verify FlagE (rout[0]) stays !abi, and repeat abi call is a no-op
+  DRC_observe_type(ctx[..], 5, true, false);
+  #assert !rout[0].abi && rout[2].abi && rout[3].abi && rout[1].abi;
+  a_after_abi := ctx[0].arena.at;
+  DRC_observe_type(ctx[..], 1, true, false);
+  #assert ctx[0].arena.at == a_after_abi;
+  // Promote S1 to persisted, verify FlagE (rout[0]) stays !persisted, and repeat persisted call is a no-op
+  DRC_observe_type(ctx[..], 6, false, true);
+  #assert !rout[0].persisted && rout[2].persisted && rout[3].persisted && rout[1].persisted;
+  a_after_pers := ctx[0].arena.at;
+  DRC_observe_type(ctx[..], 1, false, true);
+  #assert ctx[0].arena.at == a_after_pers;
+  // Union variant observes SubU
+  DRC_observe_type(ctx[..], 8, false, false);
+  #assert ctx[0].row_count == 7 && rout[6].name == "SubU";
+
+  // Non-ABI proc observes param & return types with abi=false; EC_trace status 1 and 2 return false
+  for k: 0..<36 { tstate[k] = 0; }
+  ctx[0].row_count = 0;
+  for k: 0..<16 { n2p[k] = -1; }
+  n2p[9] = 0;
+  ec_p[0] = EC_Procedure.{};
+  err_a := [1]DRC_Arena.[DRC_Arena.{buf = ebuf[..]}];
+  #assert DRC_observe_proc(ctx[..], 9, n2p[0..<12], ec_p[0..<1], ec_ee[0..<0], ec_es[0..<0], bp[0..<1], bv[0..<1], bq[0..<1], err_a[..]);
+  #assert rout[1].name == "S2" && !rout[1].abi && !rout[1].persisted && rout[3].name == "SubU" && !rout[3].abi && !rout[3].persisted;
+
+  // Verify i=3 in type_state (tid=1) and i=1 in node_to_proc (pid=1) are cleared by DRC_collect_surface
+  min_t: [2]AG_Type;
+  min_t[1] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, size = 4, alignment = 4, name = "T1"};
+  min_n: [3]AG_Node;
+  min_n[1] = AG_Node.{kind = AG_TAG_PROC, type = 1, flags = AG_F_FLAG2, loc = AG_Loc.{offset = 12}, name = "p1"};
+  min_n[2] = AG_Node.{kind = AG_TAG_STRUCT, type = 1, loc = AG_Loc.{offset = 12}, name = "T1"};
+  for k: 0..<6 { tstate[k] = 1; }
+  n2p[1] = 0;
+  ec_p[0] = EC_Procedure.{declared = true, foreign = true, allowed = 16};
+  p1_ids := [1]int.[1];
+  ef_p2 := [1]int.[2];
+  r_min := DRC_collect_surface(min_t[..], min_n[..], us[..], 0, es[..], ec[..], en[..],
+    empty_i[0..<0], empty_i[0..<0], empty_i[0..<0], empty_i[0..<0], p1_ids[..], empty_i[0..<0],
+    ef_p2[..], ef_tx[..], ec_e[0..<0], ec_s[0..<0], false, defs[0..<0], vals2[..],
+    tstate[0..<6], trow[0..<2], n2p[0..<3], ec_p[0..<1], ec_ee[0..<0], ec_es[0..<0],
+    bp[0..<1], bv[0..<1], bq[0..<1], abuf[..], rout[..], ebuf[..]);
+  #assert r_min.ok && r_min.row_count == 3 && rout[1].name == "T1" && rout[2].effects == cast(u32)EC_ALL;
+  // Status 1 (empty ec_procs) and Status 2 (required && !declared)
+  #assert !DRC_observe_proc(ctx[..], 9, n2p[0..<12], ec_p[0..<0], ec_ee[0..<0], ec_es[0..<0], bp[0..<1], bv[0..<1], bq[0..<1], err_a[..]);
+  ec_p[0] = EC_Procedure.{required = true, declared = false};
+  #assert !DRC_observe_proc(ctx[..], 9, n2p[0..<12], ec_p[0..<1], ec_ee[0..<0], ec_es[0..<0], bp[0..<1], bv[0..<1], bq[0..<1], err_a[..]);
+
+  // Emit defaults for optional(none), result(ok), union(v1), and 2-field struct
+  ctx[0].types = types[..];
+  ctx[0].nodes = nodes[..];
+  ctx[0].row_count = 0;
+  DRC_emit_default(ctx[..], "O", "opt0", 0, false);
+  DRC_emit_default(ctx[..], "O", "res0", 1, false);
+  DRC_emit_default(ctx[..], "O", "uni1", 4, false);
+  DRC_emit_default(ctx[..], "O", "st2", 5, false);
+  #assert ctx[0].complete && ctx[0].row_count == 8;
+  #assert rout[0].shape == "sum:0" && rout[1].shape == "sum:0" && rout[2].name == "res0.@payload";
+  #assert rout[3].shape == "sum:1" && rout[4].name == "uni1.@payload";
+  #assert rout[5].shape == "record" && rout[6].name == "st2.f0" && rout[7].name == "st2.f1" && rout[7].shape == "bool:1";
+
+  // Failure & early-return branches in DRC_emit_default, DRC_observe_type, and DRC_push_row
+  ctx[0].complete = false;
+  DRC_push_row(ctx[..], KC_Row.{});
+  DRC_emit_default(ctx[..], "O", "x", 0, false);
+  DRC_observe_type(ctx[..], 6, false, false);
+  #assert ctx[0].row_count == 8;
+  ctx[0].complete = true;
+  ctx[0].rows_overflow = true;
+  DRC_push_row(ctx[..], KC_Row.{});
+  DRC_emit_default(ctx[..], "O", "x", 0, false);
+  DRC_observe_type(ctx[..], 6, false, false);
+  #assert ctx[0].row_count == 8;
+  ctx[0].rows_overflow = false;
+  DRC_emit_default(ctx[..], "O", "bad", -1, false);
+  #assert !ctx[0].complete;
+  ctx[0].complete = true;
+  DRC_emit_default(ctx[..], "O", "bad", 6, false);
+  #assert !ctx[0].complete;
+  bad_vals := [2]DRC_Val.[DRC_Val.{type_id = 2, invalid = true}, DRC_Val.{type_id = 10}];
+  ctx[0].vals = bad_vals[..];
+  ctx[0].complete = true;
+  DRC_emit_default(ctx[..], "O", "bad", 0, false);
+  #assert !ctx[0].complete;
+  ctx[0].complete = true;
+  DRC_emit_default(ctx[..], "O", "bad", 1, false);
+  #assert !ctx[0].complete;
+  ctx[0].complete = true;
+  ctx[0].row_count = DRC_MAX_ROWS;
+  DRC_push_row(ctx[..], KC_Row.{});
+  #assert !ctx[0].complete;
+}

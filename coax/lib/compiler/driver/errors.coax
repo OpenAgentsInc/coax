@@ -1,0 +1,1259 @@
+// Every error code coax0 can report, with what it means and what to do,
+// plus foreign-language idiom diagnostics & E0225 repairs (R25, #34).
+// `coax explain CODE` prints one; `coax explain --all` prints them all, and
+// the book's Appendix B is generated from it. A code keeps its meaning
+// forever; a retired code is listed and never reused.
+#authority;
+
+DRE_Error :: struct {
+  code: string;
+  title: string;
+  explanation: string;
+}
+
+DRE_Idiom :: struct {
+  spelling: string;
+  note: string;
+  fix: string;
+}
+
+DRE_ExplainResult :: struct {
+  status: int;
+  written: int;
+}
+
+DRE_Repair :: struct {
+  applied: bool;
+  recode: bool;
+  overflow: bool;
+  msg_len: int;
+  fix_len: int;
+}
+
+DRE_Writer :: struct {
+  out: []u8;
+  at: int;
+  overflow: bool;
+}
+
+DRE_Span :: struct {
+  lo: int;
+  hi: int;
+}
+
+DRE_CharAt :: struct {
+  ch: u8;
+  pos: int;
+}
+
+DRE_ERROR_COUNT :: 279;
+DRE_ERRORS :: [279]DRE_Error.[
+  // ---- E01xx: lexer ----
+  DRE_Error.{code = "E0101", title = "block comment is never closed", explanation = "A /* comment has no matching */ before the end of the file. Block comments nest, so every /* inside needs its own */."},
+  DRE_Error.{code = "E0102", title = "retired in 0.3.0", explanation = "Was: floating-point literals are not supported. Floats arrived in 0.3.0."},
+  DRE_Error.{code = "E0103", title = "number has no digits after its base prefix", explanation = "0x and 0b must be followed by at least one digit of that base."},
+  DRE_Error.{code = "E0104", title = "integer literal does not fit in 64 bits", explanation = "Integer literals go up to 18446744073709551615 (the u64 maximum). Where the literal is used, it must also fit that type."},
+  DRE_Error.{code = "E0105", title = "unknown escape in a string", explanation = "Strings support \\n \\t \\r \\0 \\\\ \\\" and two-digit \\xHH hex escapes."},
+  DRE_Error.{code = "E0106", title = "string is never closed", explanation = "A string ends with a \" on the same line. Strings cannot span lines yet."},
+  DRE_Error.{code = "E0107", title = "non-ASCII character outside a string or comment", explanation = "Identifiers and operators are ASCII. UTF-8 text belongs in strings and comments."},
+  DRE_Error.{code = "E0108", title = "unexpected character", explanation = "The character starts no token in Coax."},
+  DRE_Error.{code = "E0109", title = "bad floating-point literal", explanation = "The literal rounds to infinity (the largest f64 is about 1.8e308, the largest f32 about 3.4e38), or it is followed by something other than an f32 or f64 suffix."},
+  DRE_Error.{code = "E0110", title = "invalid character literal", explanation = "A character literal is one ASCII character or escape in single quotes ('a', '\\n', '\\''). It is an integer literal holding that byte, so it fits u8."},
+  DRE_Error.{code = "E0111", title = "lexer source or storage limit", explanation = "Source must fit signed 32-bit byte offsets and one-based EOF locations. Native lexer buffers must meet the Coax capacity contract."},
+  DRE_Error.{code = "E0112", title = "bidirectional Unicode control character in source", explanation = "Trojan Source UTF-8 bidirectional override, embedding, isolate and Arabic Letter Mark bytes (U+202A..U+202E, U+2066..U+2069, U+061C) are rejected everywhere in Coax source, including inside comments and raw string literals, so visual order never diverges from parsed tokens. Remove the control bytes, or write literal bytes explicitly with \\x.. hex escapes."},
+
+  // ---- E02xx: parser ----
+  DRE_Error.{code = "E0201", title = "expected a token", explanation = "The parser needed a specific token here, usually ';', ')' or '}'. For a missing ';' the caret points right after the previous token."},
+  DRE_Error.{code = "E0202", title = "expected a type", explanation = "A type is a name, a fixed array '[N] T', a view '[] T', an optional 'T?', or an admitted parameterized type such as Result(T,E). Parentheses group a type before an optional suffix."},
+  DRE_Error.{code = "E0203", title = "comparisons cannot be chained", explanation = "a < b < c is rejected rather than given a surprising meaning. Write a < b && b < c."},
+  DRE_Error.{code = "E0204", title = "reserved word not supported yet", explanation = "The word is reserved for a planned feature, such as using or enum_flags. coax0 refuses it rather than guessing what it means."},
+  DRE_Error.{code = "E0205", title = "expected an expression", explanation = "A value was needed here: a literal, a name, a call, or a parenthesized expression."},
+  DRE_Error.{code = "E0206", title = "local declarations with :: are not supported", explanation = "Constants, procedures and types are declared at the top level in coax0."},
+  DRE_Error.{code = "E0207", title = "cannot assign to this expression", explanation = "Only a variable, a struct field or an element (a[i]) can be assigned."},
+  DRE_Error.{code = "E0208", title = "expected a name", explanation = "A parameter, field, member or loop variable name was expected here."},
+  DRE_Error.{code = "E0209", title = "expected a module name after #import", explanation = "Write #import \"Basic\";"},
+  DRE_Error.{code = "E0210", title = "directive not supported here", explanation = "The directive is unknown or not implemented in this position. Procedures accept #export_c, #foreign and #inline; #inline is refused with either of the other two and on main and recursive procedures. Files accept #import and #assert; expressions accept #run."},
+  DRE_Error.{code = "E0211", title = "retired in 0.2.0", explanation = "Was: only procedures can be declared at the top level. Top-level constants arrived in 0.2.0."},
+  DRE_Error.{code = "E0212", title = "global variables are not supported", explanation = "Top-level mutable state is not part of coax0. Use constants, or pass state explicitly."},
+  DRE_Error.{code = "E0213", title = "expected a top-level declaration", explanation = "The top level holds #import, #assert and declarations 'name :: ...'."},
+  DRE_Error.{code = "E0214", title = "unknown cast modifier", explanation = "The only modifier is trunc: cast,trunc(u8) x keeps the low bits instead of checking that the value fits."},
+  DRE_Error.{code = "E0215", title = "struct literal needs a struct name", explanation = "Write the struct's name before .{ }: Point.{x = 1, y = 2}. Inferred literals are planned."},
+  DRE_Error.{code = "E0216", title = "ranges are half-open", explanation = "Coax ranges are written lo..<hi and include lo but not hi. '..' alone is not a range."},
+  DRE_Error.{code = "E0217", title = "array literal needs a fixed array type", explanation = "Write the type first: [3] int.[1, 2, 3]."},
+  DRE_Error.{code = "E0218", title = "a range loop has one variable", explanation = "for i: 0..<n { } has a counter only. Index variables belong to loops over arrays, views and strings."},
+  DRE_Error.{code = "E0219", title = "enum needs an underlying type", explanation = "An enum names its integer width: Outcome :: enum u8 { ... }. The width is part of its layout."},
+  DRE_Error.{code = "E0220", title = "malformed check", explanation = "#test takes a name string and a block: #test \"refunds never exceed payment\" { ... }. #forall takes one or more bindings, each a type or a lo..<hi range, then a block: #forall a: u8, b: 0..<10 { ... }. #steps N before the block gives the check its own budget of N steps, a positive integer literal: #test \"the world builds\" #steps 150000000 { ... }."},
+  DRE_Error.{code = "E0221", title = "parser resource limit", explanation = "The Coax parser requires an EOF-terminated lexer token stream, caller-owned indexed-tree storage and at most 128 active recursive grammar entries. Reduce syntax nesting or supply the capacities returned by PS_caps. No partial syntax tree is admitted after a failure. A build above 96 entries gets a near-limit note."},
+  DRE_Error.{code = "E0223", title = "malformed struct parameter list", explanation = "A generic struct lists its parameters as $NAME, each once, separated by ',': Pair :: struct($T) { a: $T; b: $T; } or Box :: struct($T, $N) { items: [$N] $T; }."},
+  DRE_Error.{code = "E0222", title = "qualified name reaches through an alias", explanation = "A qualified name is one module alias and one declaration: hud.Slot, hud.frame(x). Aliases are not reexported, so a.b.Name is refused; load that module with its own alias."},
+  DRE_Error.{code = "E0224", title = "malformed #run_steps", explanation = "#run_steps N; declares the compile-time step budget of the whole compilation, N a whole number from 1 through 250000000: #run_steps 250000000;. A file declares it at most once, and only the entry file's applies: a loaded file's is ignored, so a library declares what it needs when checked alone and never raises the budget of a program that loads it. --run-steps N on the command line overrides it."},
+  DRE_Error.{code = "E0225", title = "a spelling from another language", explanation = "The code uses a spelling from C, C++, Rust, Go, JavaScript, Python or Jai that Coax writes another way, and the message names the Coax spelling. Locals are declared with x := 1; or x: int = 1; (no let, var or const), procedures with add :: (a: int) -> int { }, types with Point :: struct { x: int; }, constants with N :: 3;. Casts are cast(T) x, the conditional expression is ifx c then a else b, loops are for i: 0..<n { } and while c { }, and x += 1 replaces x++. There are no pointers: pass an array as a view with name[..]. Integers are s8..s64 and u8..u64 (int is s64), floats f32 and f64, booleans true and false, an empty optional null. print(\"%\\n\", x) prints with #import \"Basic\";, and #assert c; asserts. coax vocab WORD prints the Coax spelling of a word from another language."},
+
+  // ---- E03xx: checker ----
+  DRE_Error.{code = "E0301", title = "type not supported yet", explanation = "The type is in the plan (spec 6.2) but coax0 does not implement it, for example dynamic arrays '[..] T' or vectors."},
+  DRE_Error.{code = "E0302", title = "unknown type", explanation = "No built-in type, struct or enum has this name."},
+  DRE_Error.{code = "E0303", title = "name already declared; no shadowing", explanation = "Every local name in a procedure is unique among the names in scope. Coax has no shadowing, so a name always means one thing."},
+  DRE_Error.{code = "E0304", title = "retired in 0.52.0", explanation = "Was: name is already a procedure. A local, parameter or loop variable may share a procedure's name: procedures are not values, so name(...) calls the procedure and a bare name is the local."},
+  DRE_Error.{code = "E0305", title = "procedures are not values", explanation = "Procedure values, callbacks and procedure types such as (int) -> int are planned. Call the procedure instead: a bare name is a local, parameter or constant, never a procedure. To pick a procedure at run time, pass an enum that names the choice and branch on it where the call happens: Op :: enum u8 { add; mul; } apply :: (op: Op, a: int, b: int) -> int { if op == Op.add { return a + b; } return a * b; }."},
+  DRE_Error.{code = "E0306", title = "name is not declared", explanation = "No local, parameter or constant with this name is in scope here."},
+  DRE_Error.{code = "E0307", title = "'-' needs a signed integer or a float", explanation = "Unsigned integers have no negation. Subtract from a value, or use a signed type."},
+  DRE_Error.{code = "E0308", title = "'!' needs a bool", explanation = "There is no truthiness. Compare instead: x == 0."},
+  DRE_Error.{code = "E0309", title = "arithmetic needs two numbers of one type", explanation = "+ - * / need two integers or two floats of the same type; % needs integers. There are no implicit conversions, so f32 and f64 (or s32 and int) do not mix: cast one side. The fix line names the cast, such as cast(f32) b; when the result's type is known, it keeps the side that already has it. An untyped literal takes the other side's type by itself."},
+  DRE_Error.{code = "E0310", title = "ordering needs two numbers of one type", explanation = "< <= > >= compare two integers or two floats of the same type."},
+  DRE_Error.{code = "E0311", title = "cannot compare these values", explanation = "== and != need two values of one type. Structs, arrays and views are compared field by field or element by element, by you."},
+  DRE_Error.{code = "E0312", title = "boolean operator needs two bools", explanation = "&& and || take bools and short-circuit."},
+  DRE_Error.{code = "E0313", title = "retired in 0.52.0", explanation = "Was: print needs Basic. Basic is imported by default, so print needs no #import; #import \"Basic\"; is still accepted."},
+  DRE_Error.{code = "E0314", title = "not a procedure", explanation = "A constant or variable was called like a procedure."},
+  DRE_Error.{code = "E0315", title = "procedure is not declared", explanation = "No procedure has this name. Procedures may be declared after they are used."},
+  DRE_Error.{code = "E0316", title = "wrong number of arguments", explanation = "The call passes a different number of arguments than the procedure declares."},
+  DRE_Error.{code = "E0317", title = "argument has the wrong type", explanation = "Each argument must have its parameter's type exactly. An array is passed as a view with name[..]."},
+  DRE_Error.{code = "E0318", title = "print needs a format string", explanation = "print(\"text\\n\"); the format comes first."},
+  DRE_Error.{code = "E0319", title = "print's format must be a literal", explanation = "The format is checked while compiling, so it must be a string literal."},
+  DRE_Error.{code = "E0320", title = "format slots and values differ", explanation = "Each % in the format takes one value. Write %% for a percent sign."},
+  DRE_Error.{code = "E0321", title = "cannot print nothing", explanation = "This call returns no value, so there is nothing to print."},
+  DRE_Error.{code = "E0322", title = "value is not used", explanation = "An expression statement must do something: call a procedure, or assign its value. To evaluate an expression and drop its value on purpose, write _ = expression;."},
+  DRE_Error.{code = "E0323", title = "result is not used", explanation = "The procedure returns a value that is dropped. Use it, store it, or drop it on purpose with _ = f(...);. '_' names nothing: _ = e; and _ := e; evaluate e and drop the value, as often as you like. A Result is never dropped this way; handle it."},
+  DRE_Error.{code = "E0324", title = "cannot initialize from nothing", explanation = "The call returns no value, so it cannot initialize a variable."},
+  DRE_Error.{code = "E0325", title = "initializer has the wrong type", explanation = "The variable's declared type and its initializer differ. There are no implicit conversions."},
+  DRE_Error.{code = "E0326", title = "compound assignment needs a number", explanation = "+= -= *= /= need a number target; %= &= |= ^= <<= >>= need an integer."},
+  DRE_Error.{code = "E0327", title = "assigned value has the wrong type", explanation = "The value's type differs from the target's."},
+  DRE_Error.{code = "E0328", title = "missing return value", explanation = "The procedure declares a result, so return needs a value."},
+  DRE_Error.{code = "E0329", title = "procedure returns nothing", explanation = "A value is returned from a procedure without '-> T'."},
+  DRE_Error.{code = "E0330", title = "returned value has the wrong type", explanation = "The value differs from the declared result type."},
+  DRE_Error.{code = "E0331", title = "condition must be bool", explanation = "if, while and ifx take a bool. Compare explicitly: x != 0."},
+  DRE_Error.{code = "E0332", title = "module imported twice", explanation = "Remove the second #import."},
+  DRE_Error.{code = "E0333", title = "unknown module", explanation = "coax0 has one module, Basic."},
+  DRE_Error.{code = "E0334", title = "procedure declared twice", explanation = "There are no overloads yet; every procedure name is unique."},
+  DRE_Error.{code = "E0335", title = "name is a builtin", explanation = "print (with Basic) and type_name are reserved by the compiler."},
+  DRE_Error.{code = "E0336", title = "no main", explanation = "coax run and coax build make a program, which needs main :: () { }. A file with no main is a library: coax test, coax check, coax mutate and coax c take it as one without --library, and coax lib builds it."},
+  DRE_Error.{code = "E0337", title = "main has the wrong signature", explanation = "main takes no parameters and returns nothing in coax0."},
+  DRE_Error.{code = "E0338", title = "missing return", explanation = "Some path reaches the end of a procedure that must return a value."},
+  DRE_Error.{code = "E0339", title = "too many generic instances", explanation = "A program may make 256 generic instances, or one per 8 syntax nodes in a program of more than 2056: one per generic procedure or struct and distinct binding of its parameters. The message names the limit and lists the generics with the most instances, at their declarations; a build above three quarters of it gets a near-limit note with the same list. A chain of generic uses that binds ever larger types never ends; break it with a concrete type."},
+  DRE_Error.{code = "E0340", title = "constant dependency cycle", explanation = "Constants may refer to each other in any order, but not in a circle."},
+  DRE_Error.{code = "E0341", title = "constant has no value", explanation = "A constant or #run must produce a value; a call returning nothing cannot."},
+  DRE_Error.{code = "E0342", title = "name is a constant, type or intrinsic", explanation = "A local cannot take the name of a constant, struct, enum or intrinsic."},
+  DRE_Error.{code = "E0343", title = "type_name needs one value", explanation = "type_name(x) takes exactly one expression with a value. It is checked but never run."},
+  DRE_Error.{code = "E0344", title = "cannot assign a constant or parameter", explanation = "Constants never change. Parameters are immutable: copy one into a local to update it."},
+  DRE_Error.{code = "E0345", title = "duplicate or conflicting constant", explanation = "The constant's name is already a constant, procedure or intrinsic."},
+  DRE_Error.{code = "E0346", title = "#assert needs bool", explanation = "The asserted expression must be a bool, at the top level and in a statement."},
+  DRE_Error.{code = "E0347", title = "constant dependencies too deep", explanation = "Constant type resolution is bounded at depth 64."},
+  DRE_Error.{code = "E0348", title = "type parameter bound twice", explanation = "The arguments of one call bind each $T once: the first typed argument whose type uses $T binds it, and every other one must have that same type; an untyped literal for a bare $T takes the bound type. Pass the same type, or convert one with cast."},
+  DRE_Error.{code = "E0349", title = "argument does not have the parameter's shape", explanation = "A parameter written [] $T binds $T from a view, so its argument must be a view (pass name[..] for an array); one written [$N] T or [4] T binds or checks a fixed array's length, so its argument must be a fixed array of that length."},
+  DRE_Error.{code = "E0350", title = "value does not fit its type", explanation = "Untyped literals take the type their use needs, if the value fits: x: u8 = 300 does not. A float literal cannot become an integer. Use a wider type, or cast,trunc to keep the low bits."},
+  DRE_Error.{code = "E0351", title = "no such field or member", explanation = "The struct has no field, or the enum no member, with this name. Arrays, views and strings have .count."},
+  DRE_Error.{code = "E0352", title = "duplicate field or member", explanation = "A field or member name appears twice in a declaration or a literal."},
+  DRE_Error.{code = "E0353", title = "struct contains itself", explanation = "A struct cannot hold itself by value; its size would be infinite. Hold it through a view, or by index."},
+  DRE_Error.{code = "E0354", title = "a type is not a value", explanation = "A struct or enum name was used as a value. Make a struct with Name.{ }, or name an enum member with Name.member."},
+  DRE_Error.{code = "E0355", title = "cannot index or slice this", explanation = "Only arrays, views and strings can be indexed and sliced."},
+  DRE_Error.{code = "E0356", title = "index must be an integer", explanation = "Indices and slice bounds are integers of any width. They are checked against the length at run time."},
+  DRE_Error.{code = "E0357", title = "array length not known while checking", explanation = "An array length is a positive integer known while checking: a literal, a constant, size_of, or arithmetic on them. Lengths computed by #run are planned."},
+  DRE_Error.{code = "E0358", title = "array literal has the wrong count", explanation = "[N] T.[...] gives exactly N elements."},
+  DRE_Error.{code = "E0359", title = "cannot assign this", explanation = "The target is a loop variable, a string byte, .count, or a temporary. Strings are immutable; copy the bytes into [N] u8 to change them."},
+  DRE_Error.{code = "E0360", title = "break or continue outside a loop", explanation = "break and continue belong inside while and for."},
+  DRE_Error.{code = "E0361", title = "deferred code cannot leave its block", explanation = "A deferred statement runs while its block exits, so it cannot return, break or continue out of it."},
+  DRE_Error.{code = "E0362", title = "invalid cast", explanation = "cast converts between numbers, and between enums and integers. cast,trunc converts between integer types only."},
+  DRE_Error.{code = "E0363", title = "invalid enum value", explanation = "Enum values are integers known while checking, fit the underlying type, and are distinct."},
+  DRE_Error.{code = "E0364", title = "cannot loop over this", explanation = "for takes a half-open range lo..<hi of one integer type, an array, a view, or a string."},
+  DRE_Error.{code = "E0365", title = "ifx branches differ", explanation = "Both branches of ifx produce a value of the same type."},
+  DRE_Error.{code = "E0366", title = "a view needs a variable array", explanation = "A view [] T borrows an array's storage and may write through it, so the array must be a local variable. To only read a constant or a parameter, borrow it as a read-only view: type the receiving parameter or variable [] const T, as in sum :: (v: [] const int) -> int and sum(K[..]). To write, copy it into a local first. A temporary (a call's result or an array literal) has no storage to borrow: put it in a local, then take its view."},
+  DRE_Error.{code = "E0367", title = "field or element has the wrong type", explanation = "The value given for a struct field, field default or array element has a different type."},
+  DRE_Error.{code = "E0368", title = "type and value parameters share a name", explanation = "A $NAME is either a type parameter ($T, written as a type) or a value parameter ($N, written as a fixed array length [$N] T) in one procedure, not both. Give the length its own name."},
+  DRE_Error.{code = "E0369", title = "invalid export", explanation = "main cannot be exported, and exported names cannot start with coax_, which the generated runtime uses."},
+  DRE_Error.{code = "E0370", title = "bit operation needs integers", explanation = "& | ^ need two integers of one type; << >> shift an integer by an integer amount from 0 to its width minus one."},
+  DRE_Error.{code = "E0371", title = "field name is reserved in C", explanation = "Struct fields keep their names in generated C and headers, so they cannot be C or C++ keywords or start with '_'."},
+  DRE_Error.{code = "E0372", title = "type name conflicts", explanation = "A struct or enum name is already used by another type, a procedure, a constant, or a built-in."},
+  DRE_Error.{code = "E0373", title = "enum base must be an integer", explanation = "An enum's underlying type is one of s8..s64 or u8..u64."},
+  DRE_Error.{code = "E0374", title = "constant index out of bounds", explanation = "An index written as a constant must be inside a fixed array's length. Indexes computed at run time are checked when they run."},
+  DRE_Error.{code = "E0375", title = "math or string intrinsic misused", explanation = "sin cos tan exp log sqrt floor abs take one float, pow two floats of one type; len takes a string, array or view; byte_at takes a string and an index. Convert integers first: f64(x)."},
+  DRE_Error.{code = "E0376", title = "procedure cannot cross the C boundary", explanation = "A #foreign procedure passes integers, floats, bool and borrowed views of them, returns a scalar or nothing, and its name must be a valid C symbol that is not main and does not start with coax_."},
+  DRE_Error.{code = "E0377", title = "outside the Metal scalar profile", explanation = "coax metal accepts f32 and bool values, if/else, locals and acyclic calls. Loops, strings, integers, f64, print, #assert and #foreign calls stay in the C library."},
+
+  DRE_Error.{code = "E0378", title = "byte intrinsic argument mismatch", explanation = "bytes_overlap takes byte views or strings. Float bit conversions take their matching f32/u32 or f64/u64 type. add_wrap, sub_wrap, mul_wrap, add_checked, sub_checked, mul_checked, add_sat, sub_sat and mul_sat take two integers of one type; rotl and rotr two u32 or two u64."},
+  DRE_Error.{code = "E0379", title = "#forall domain cannot be enumerated", explanation = "A #forall binding must be nonempty: bool, a nonempty enum, an integer of at most 16 bits, or an increasing lo..<hi range of int constants. Test a wider type on a small instance: write the code so a smaller type or range exercises the same paths."},
+  DRE_Error.{code = "E0380", title = "procedure not exercised by a check", explanation = "Every procedure except main and #foreign imports must actually execute during an #authority check. Dead branches and pre-folded #run results do not count. Execution coverage is not a proof of the assertions."},
+
+  DRE_Error.{code = "E0381", title = "type checker resource limit", explanation = "The Coax checker needs its caller-owned graph, type, local, diagnostic and text capacities and at most 256 active semantic entries. Reduce nesting or use CK_caps. When generic instances fill the node store (16 times the program's own nodes), the error lists the generics whose instances copied the most nodes. Failed checking never admits a partial typed tree. A build above 192 entries gets a near-limit note. Borrow analysis gives each declaration 2097152 steps in each pass and names the one that runs out; split it into smaller procedures. A declaration above three quarters of that gets a near-limit note."},
+
+  DRE_Error.{code = "E0382", title = "invalid reflection category", explanation = "field_info takes a struct type and enum_info an enum type. The type must have a field or member to select. Use type_info for scalar, array or view layout."},
+
+  DRE_Error.{code = "E0383", title = "borrow may outlive its backing storage", explanation = "A returned descriptor or retained store can carry local backing beyond its frame, including through helpers, aggregates and active sum payloads. Return an owned value or use caller-owned backing. The bounded A1/B1 checks retain known local witnesses even with incomplete alternatives; general region lifetimes, B2 local-carrier composition and B3 request ownership remain separate work."},
+  DRE_Error.{code = "E0384", title = "unknown module alias", explanation = "A qualified name's alias must be bound in this module by #load \"FILE.coax\" as NAME;. Aliases belong to the logical module that loads them."},
+  DRE_Error.{code = "E0385", title = "module has no such declaration", explanation = "A qualified name sees only the declarations of the alias's module. Check the spelling, or load the module that declares it."},
+  DRE_Error.{code = "E0386", title = "ambiguous unqualified name", explanation = "Two modules declare this name and the use's own module does not. Qualify it with the alias of the module you mean: alias.Name. A file with no #module is in the unowned program. When it loads a module's file with no alias and uses a name that module offers (the module has no #export list, or exports the name) while another file with no #module declares the name too, the use is ambiguous: it would mean the other file's in silence. Rename one, load the module as an alias and qualify the name, or keep the module's behind an #export list."},
+  DRE_Error.{code = "E0389", title = "private to its module", explanation = "A module with an #export list keeps every other declaration private. Use an exported name, or add the declaration to its module's #export list."},
+  DRE_Error.{code = "E0390", title = "export of an undeclared name", explanation = "An #export list names declarations of its own logical module. Reexports of another module's names are not supported."},
+  DRE_Error.{code = "E0391", title = "name exported twice", explanation = "List each exported name once across a module's #export lists."},
+  DRE_Error.{code = "E0392", title = "type parameter appears only in the result", explanation = "A $T in a procedure's result type must first appear in one of its parameter types, which binds it at each call. Add a parameter whose type uses $T, or return a concrete type."},
+  DRE_Error.{code = "E0393", title = "type parameter is not bound here", explanation = "Only a procedure's parameter types bind a type parameter. A $T first written in a procedure body, or in a constant, check or other declaration outside a procedure signature, has nothing to bind it."},
+  DRE_Error.{code = "E0394", title = "nested generic type", explanation = "A placeholder is accepted as $T, as a view [] $T and as a fixed array [N] $T or [$N] $T. A view or array of a composite that holds a placeholder, such as [] [] $T, [] [$N] T or [4] [] $T, is not supported yet."},
+  DRE_Error.{code = "E0395", title = "type parameter in a struct field", explanation = "A struct field may use only the parameters its struct lists: Pair :: struct($T) { a: $T; b: $T; }. A plain struct lists none, so its fields have concrete types."},
+  DRE_Error.{code = "E0396", title = "recursion through a generic procedure", explanation = "A generic procedure cannot call itself: each instance would need a bounded specialization budget, which is not implemented. Write the recursion in a concrete procedure."},
+  DRE_Error.{code = "E0397", title = "argument has no value to bind a type parameter", explanation = "A call's argument binds $T to its type, and a call that returns nothing has none. Pass a value of the type the procedure should work on."},
+  DRE_Error.{code = "E0398", title = "generic procedure cannot be exported", explanation = "#export_c gives a procedure one C name and signature, which a procedure with type parameters does not have. Export a concrete procedure."},
+  DRE_Error.{code = "E0399", title = "query depends on the instance", explanation = "size_of, type_info, field_info, enum_info and type_name of a type parameter (or a view of one) depend on the type each call binds, and generic instantiation is not supported yet."},
+  DRE_Error.{code = "E0387", title = "C cannot spell a module collision", explanation = "Two modules may each declare a name, and their private C spellings are qualified. An #export_c or #foreign symbol, or a type in a C library header, is one global C name, so a collision there is refused, never merged. Rename one."},
+  DRE_Error.{code = "E0388", title = "alias is not reexported", explanation = "alias.Name cannot name another module's alias. Load the module you mean here with its own alias."},
+
+  DRE_Error.{code = "E0820", title = "invalid unit annotation", explanation = "@unit takes all six literal metadata fields and annotates an empty nongeneric tag. Exponents are -8..8 and positive rational factors are 1..1048576. An annotation is checked metadata, not runtime storage."},
+  DRE_Error.{code = "E0821", title = "invalid quantity family or carrier", explanation = "@builtin_quantity requires two parameters and a single value field of the second numeric parameter, with no default. Concrete units must carry @unit metadata; the initial carrier profile is f32 or f64."},
+  DRE_Error.{code = "E0822", title = "quantity units differ", explanation = "Addition, subtraction and comparison require the same nominal unit. Write an explicit supported convert_unit(TargetUnit, value); equal dimensions do not imply an implicit conversion."},
+  DRE_Error.{code = "E0823", title = "quantity representations differ", explanation = "Quantity arithmetic and scalar scaling use one f32 or f64 carrier. Convert the raw representation explicitly before constructing a different quantity carrier."},
+  DRE_Error.{code = "E0824", title = "quantity operator is outside the initial profile", explanation = "The initial profile admits matching quantity addition/subtraction/comparison and dimensionless scalar scaling. Quantity products and quotients use checked derived units. Raw scalar divided by quantity, compound updates and affine/frame operators remain pending."},
+  DRE_Error.{code = "E0825", title = "invalid explicit quantity conversion", explanation = "convert_unit takes a concrete declared target unit and one quantity with matching mass/length/time/angle dimensions. Initial conversions require concrete unit metadata."},
+  DRE_Error.{code = "E0826", title = "unit ratio needs a later rounding profile", explanation = "The initial conversion profile admits only an exact power-of-two scale ratio. Normal representable results are exact; subnormal rounding and overflow follow carrier IEEE arithmetic. Other unit ratios are refused."},
+  DRE_Error.{code = "E0827", title = "quantity reflection is not in schema1", explanation = "Transparent quantities erase to scalar C carriers. Existing schema1 type_info/field_info records do not describe that semantic-to-physical relation; use size_of and type_name until versioned metadata is qualified."},
+
+  DRE_Error.{code = "E0828", title = "quantity device profile is unqualified", explanation = "This initial quantity slice qualifies transparent scalar carriers on the C backend only. Metal, CUDA, SPIR-V and WGSL quantity output is explicitly refused until its own representation/ABI evidence exists."},
+  DRE_Error.{code = "E0829", title = "derived physical metadata is outside the profile", explanation = "Each intermediate unit must have mass/length/time/angle exponents -8..8 and reduced rational scale factors 1..1048576. Exact cancellation happens before the scale bound. Convert operands explicitly when needed."},
+  DRE_Error.{code = "E0830", title = "invalid derived unit type expression", explanation = "UnitOne takes no arguments; UnitProduct and UnitQuotient take two concrete unit types. These reserved forms are types, not runtime calls. Symbolic generic unit operands are a later profile."},
+  DRE_Error.{code = "E0831", title = "derived nominal unit expression is too complex", explanation = "Canonical forms contain at most eight nominal atoms with nonzero powers from -2147483647 through 2147483647. Matching atoms cancel before the capacity check; no partial unit is admitted."},
+  DRE_Error.{code = "E0832", title = "invalid frame metadata or declaration", explanation = "Declare one empty nongeneric frame tag with explicit handedness, convention, continuity and minimum precision. Optical is right-handed X-right/Y-down/Z-forward."},
+  DRE_Error.{code = "E0833", title = "invalid spatial type", explanation = "Point3 and Vector3 require an admitted concrete frame, unit and f32/f64; points require length units and all coordinates meet the frame precision floor."},
+  DRE_Error.{code = "E0834", title = "spatial operation refused", explanation = "Use the admitted affine point/vector operations with identical frame, unit and carrier. Only matching raw f32/f64 values scale vectors; transforms and implicit conversions are not provided."},
+  DRE_Error.{code = "E0835", title = "spatial reflection profile unavailable", explanation = "Schema1 does not describe spatial semantics. Use size_of, physical layout or type_name until versioned frame metadata is qualified."},
+  DRE_Error.{code = "E0836", title = "spatial device profile unavailable", explanation = "The initial Point3/Vector3 representation and operator profile is qualified only for native C."},
+  DRE_Error.{code = "E0840", title = "plain arithmetic on a counter", explanation = "A struct field declared #counter changes only through the named integer operations, which do the same in every build: add_checked, sub_checked and mul_checked return none when the result does not fit, add_sat, sub_sat and mul_sat stop at the type's bound, add_wrap, sub_wrap and mul_wrap wrap. Plain +, -, * and their compound assignments on it are refused; /, % and comparisons are not."},
+
+  // ---- E04xx: compile-time evaluation ----
+  DRE_Error.{code = "E0400", title = "compile-time resource budget exceeded", explanation = "Compile-time evaluation defaults to 100000 shared steps; #run_steps N; in the entry file or --run-steps N (which overrides it) selects a positive limit up to 250000000. Aggregate storage has an independent fixed cap (1572864 value slots, 131072 arrays and structs; coax test and mutate allow 33554432 and 2097152), and the error names which limit, what was needed and the limit. Each #test and #forall has its own budget, 20000000 steps by default (coax test --steps N). Aggregate traversal is 134217728 value and field visits per compilation or check; --traversal N, or #traversal N on a check, selects up to 68719476736. The error names the resource, what was needed and the limit, its top five users with their locations (procedures, call sites that copy arguments, constants and checks; the arrays and structs holding value slots) and one reduction, also as a capacity object in both JSON formats. A compilation that uses more than three quarters of a limit (--near-limit P or COAX_NEAR_LIMIT selects another percent) gets a near-limit note with the same breakdown."},
+  DRE_Error.{code = "E0401", title = "compile-time code cannot capture a runtime value", explanation = "#run code and constants see only constants and their own locals."},
+  DRE_Error.{code = "E0402", title = "compile-time cycle", explanation = "A constant, or a struct's field defaults, depend on themselves while being evaluated."},
+  DRE_Error.{code = "E0403", title = "compile-time depth exceeded", explanation = "Compile-time calls and dependencies are bounded at depth 64. A compilation above depth 48 gets a near-limit note."},
+  DRE_Error.{code = "E0404", title = "compile-time code cannot do I/O", explanation = "print and other host effects are refused while compiling, so builds cannot depend on hidden effects."},
+  DRE_Error.{code = "E0405", title = "compile-time read of an uninitialized variable", explanation = "A variable declared with = --- was read before anything was assigned to it."},
+  DRE_Error.{code = "E0406", title = "assertion failed", explanation = "An #assert condition evaluated to false: at the top level while compiling, or as a statement inside a #test, a #forall or code they call. At run time the same statement traps in debug and release builds."},
+  DRE_Error.{code = "E0407", title = "compile-time overflow or division by zero", explanation = "Compile-time arithmetic is checked in every build mode, so release settings cannot change generated constants."},
+  DRE_Error.{code = "E0408", title = "constant call needs #run", explanation = "A constant that calls a procedure must say so: VALUE :: #run compute();"},
+  DRE_Error.{code = "E0409", title = "compile-time result contains a view", explanation = "A view points at memory that exists only while compiling, so it cannot be baked into the program. Return the array itself."},
+  DRE_Error.{code = "E0410", title = "compile-time index out of bounds", explanation = "An index or slice evaluated while compiling is outside its array, view or string."},
+  DRE_Error.{code = "E0411", title = "compile-time cast or shift out of range", explanation = "A cast evaluated while compiling does not fit its target, a value is not a member of the enum, or a shift amount is out of range."},
+  DRE_Error.{code = "E0412", title = "compile-time math has no finite result", explanation = "A math intrinsic evaluated while compiling gave infinity or NaN, such as sqrt(-1.0) or log(0.0). Compile-time results must be finite."},
+  DRE_Error.{code = "E0413", title = "native check emission is not qualified", explanation = "The verification-only checks-c command supports selected zero-argument #test bodies and their admitted checked callees. Selected #forall bodies, host effects, product main and unsupported representation/lifetime forms refuse at their original source location. This does not change ordinary product emission or waive authority checks."},
+  DRE_Error.{code = "E0414", title = "mutant survived", explanation = "coax mutate changed this code and every check still passed, so no check depends on what it does. Add a check that fails for the change, or end the line with // mutant: equivalent when the change can't alter behavior. Printed by coax mutate --diagnostics json."},
+  DRE_Error.{code = "E0415", title = "procedure not reached by any check", explanation = "coax mutate found no check that calls this procedure, so none of its mutants can be killed. Call it from a #test or #forall. Printed by coax mutate --diagnostics json."},
+  // ---- E05xx: proto imports ----
+  DRE_Error.{code = "E0501", title = "invalid proto import", explanation = "Use #import_proto \"profile.pb\" as Prefix; with an exact FileDescriptorSet path relative to the source file."},
+  DRE_Error.{code = "E0502", title = "proto descriptor rejected", explanation = "The descriptor is malformed, outside importer limits or uses an unsupported shape. The importer reports the exact reason; no placeholder types are generated."},
+  DRE_Error.{code = "E0503", title = "retired in 0.6.0", explanation = "Was: external proto importer unavailable. The compiled Coax descriptor parser, generator and wire runtime are linked into coax0."},
+  DRE_Error.{code = "E0504", title = "proto imports are CPU-only", explanation = "Generated binary codecs are CPU code and cannot be compiled as Metal shaders."},
+  // ---- E06xx: source units ----
+  DRE_Error.{code = "E0600", title = "invalid source load", explanation = "Use #load \"part.coax\"; at file scope with a nonempty, NUL-free path, #load \"part.coax\" as name; to bind its module to an alias, or #load \"part-checks.coax\" #test; to load a unit's checks. Loads are literal source inputs, never compile-time effects."},
+  DRE_Error.{code = "E0601", title = "source unit cannot be read", explanation = "The resolved source must be a readable regular file. Relative paths are resolved beside the unit containing #load."},
+  DRE_Error.{code = "E0602", title = "source load cycle", explanation = "A source unit loaded a canonical path that is still active. Break the cycle; completed shared dependencies load only once."},
+  DRE_Error.{code = "E0603", title = "source graph budget exceeded", explanation = "One compilation admits at most 4096 distinct source units, 32 active units, 64 MiB of source bytes and 512 loads per unit. Source I/O is bounded before allocation and while reading. A build above three quarters of any of these gets a near-limit note."},
+  DRE_Error.{code = "E0604", title = "unbalanced source unit", explanation = "In a composed program every physical source must balance its own parentheses, brackets and braces within depth 128. Declarations cannot cross a source boundary."},
+  DRE_Error.{code = "E0605", title = "invalid logical module", explanation = "Write #module \"engine.hud\"; once per source unit, at file scope. An ID is 1 to 128 bytes of lowercase dotted segments; each segment starts with a-z and continues with a-z, 0-9 or _."},
+  DRE_Error.{code = "E0606", title = "logical module claimed twice", explanation = "Two different canonical source units claimed one logical module ID. A module has one authored owner unit; its other files are #load members of it."},
+  DRE_Error.{code = "E0607", title = "source unit under two logical modules", explanation = "A unit without its own #module is a member of the modules whose units load it, and it may belong to only one. Give the shared unit its own #module, or load it under one module."},
+  DRE_Error.{code = "E0608", title = "module parameters are not supported", explanation = "An aliased #load takes the module as written: #load \"hud.coax\" as hud;. Configured or parameterized modules are not part of coax0."},
+  DRE_Error.{code = "E0609", title = "package search is not supported", explanation = "An aliased #load names a .coax file by its path, relative to the loading unit. Nothing searches packages or installs dependencies."},
+  DRE_Error.{code = "E0610", title = "alias target has no logical module", explanation = "An alias binds to a logical module ID, so the loaded unit must claim one with #module \"some.id\";. Load a member file without an alias."},
+  DRE_Error.{code = "E0611", title = "alias names two modules", explanation = "Within one logical module an alias names one module. Pick another alias for the second module."},
+  DRE_Error.{code = "E0612", title = "unsupported layout target", explanation = "Layout facts are qualified only for the named native-lp64 target. coax layout and coax deps refuse any other --target instead of reporting LP64 values under its name."},
+  DRE_Error.{code = "E0613", title = "malformed export list", explanation = "#export takes file-scope identifiers separated by ',' and ends with ';': #export hud_slot, HudRect; A unit exports at most 512 names."},
+  DRE_Error.{code = "E0614", title = "reexport in an export list", explanation = "An export list names only its module's own declarations; alias.Name is a reexport, which is not supported."},
+  DRE_Error.{code = "E0615", title = "export outside a logical module", explanation = "#export belongs to a unit under a logical module. Claim one with #module, or load the file from a unit that does."},
+  DRE_Error.{code = "E0616", title = "emitted code calls a check unit", explanation = "A unit reached only through #load \"FILE.coax\" #test; is a check unit: its procedures are checked and counted for coverage and never emitted, and neither is a procedure that calls one. main and an #export_c procedure are always emitted, so they may not reach one. Load the file without #test, or move the procedure."},
+  // ---- E07xx: device code ----
+  DRE_Error.{code = "E0700", title = "outside the CUDA compute subset", explanation = "coax cuda accepts bool, f32, f64 and sized integers, fixed arrays of at most 4096 scalars, views of numbers, if/else, for loops, break, continue and acyclic calls. Strings, structs, enums, while loops, defer, #assert, print and #foreign calls stay in the C library. Every #export_c procedure is a kernel: it returns nothing and its first parameter is its int work item. A kernel with for thread: 0..<T loops (T a multiple of 32 up to 1024) runs T threads per item: a thread loop writes a shared array only at the elements its thread owns, code between thread loops never writes one, and shared arrays fit in 32 KiB."},
+  DRE_Error.{code = "E0701", title = "CUDA module has no kernel", explanation = "coax cuda compiles the #export_c procedures of a file as kernels, with what they call. Mark at least one procedure #export_c."},
+  DRE_Error.{code = "E0702", title = "outside the Metal compute subset", explanation = "coax metal-compute accepts what coax cuda accepts (E0700). Apple GPUs have no binary64, so f64 is a float-float pair: f64_bits, f64_from_bits, sin, cos, tan and pow of an f64 and conversion of an f64 to an integer are refused. A view points into device memory, so a slice of a kernel's fixed array is refused except as a whole argument to a device primitive. The Apple matrix primitives (am_sg_mma_64x32x32, am_sg_spill_64x32, am_matmul_bf16) belong to group kernels of 128 threads (64, 128 or 256 for am_matmul_bf16), called between thread loops."},
+  DRE_Error.{code = "E0703", title = "Metal compute module has no kernel", explanation = "coax metal-compute compiles the #export_c procedures of a file as kernels, with what they call. Mark at least one procedure #export_c."},
+  DRE_Error.{code = "E0704", title = "outside the SPIR-V lowering", explanation = "coax spirv lowers what coax metal accepts (f32 and bool, if/else and acyclic calls) to SPIR-V 1.3 for Vulkan. --kernel NAME wraps one procedure of f32 parameters, returning f32 or bool, in a GLCompute entry point; without it the module is a library. A module has at most 256 procedures, 1024 locals in one procedure, 1024 constants and 32 arguments in one call."},
+  DRE_Error.{code = "E0705", title = "shader entry point not found", explanation = "coax spirv --vertex NAME and --fragment NAME make entry points of procedures declared in the file or the units it loads. Name one of them, spelled as declared."},
+  DRE_Error.{code = "E0706", title = "outside the WGSL writer", explanation = "coax wgsl writes a whole module the way lib/compiler/wgsl.coax does. The construct named in the message is one that writer doesn't accept; rewrite it with what coax spirv lowers, or keep it in the C library."},
+  DRE_Error.{code = "E0707", title = "outside the Metal graphics writer", explanation = "coax metal --vertex/--fragment writes the checked graphics subset in lib/compiler/metal-shader.coax. Keep portable storage layouts, stage interfaces and the reported resource slot limits."},
+  DRE_Error.{code = "E0708", title = "outside the freestanding C11 profile", explanation = "coax c --freestanding emits ISO C11 freestanding code with zero libc dependencies (only <stddef.h>, <stdint.h>, <stdbool.h> and extern coax_os_trap). print(...) and #transaction are refused under --freestanding; with --no-float, f32/f64 types, float literals and floating-point operations are also refused."},
+  DRE_Error.{code = "E0709", title = "recursion is not allowed under --bpf", explanation = "Linux eBPF programs require a statically bounded call graph with no direct or mutual recursion. Replace recursive calls with a statically bounded for loop."},
+  DRE_Error.{code = "E0710", title = "unbounded loop is not allowed under --bpf", explanation = "Linux eBPF programs require statically bounded loops so the verifier can prove termination. Use 'for i: 0..<N' with compile-time constant bounds or 'for x: fixed_array'; while loops and dynamically bounded loops are refused."},
+  DRE_Error.{code = "E0711", title = "heap allocation or dynamic memory is not allowed under --bpf", explanation = "coax c --bpf forbids dynamic memory, #transaction, print(...), #effects(allocates), and runtime string operations. Use fixed-size stack arrays within the 512-byte budget or BPF maps via #bpf_helper."},
+  DRE_Error.{code = "E0712", title = "stack frame exceeds BPF 512-byte limit", explanation = "Each eBPF function frame (including inlined helpers) is limited to 512 bytes of stack. Reduce local array/struct sizes or move state into BPF maps."},
+  DRE_Error.{code = "E0713", title = "effect or foreign call is not allowed under --bpf", explanation = "coax c --bpf admits only #effects(reads, writes, traps) (or #pure) on BPF procedures and #foreign #bpf_helper declarations whose effects stay within foreign, reads, writes and traps. Arbitrary #foreign, io, unsafe, clock, suspends, allocates, and all effects are refused."},
+  DRE_Error.{code = "E0714", title = "invalid #ref_of reference twin signature or target", explanation = "Write #ref_of(scalar_proc [, ulp = U] [, abs_tol = A] [, rel_tol = R]) on a concrete non-#foreign Coax procedure. The named scalar_proc must exist, be distinct from the specialized procedure, not itself declare #ref_of, and match parameter count, parameter types and mutability, and return type identically. Tolerances (ulp, abs_tol, rel_tol) must be unique, non-negative, and used only when the procedure returns or writes floating-point values."},
+  DRE_Error.{code = "E0715", title = "#ref_of reference twin is not a pure portable procedure", explanation = "A #ref_of scalar reference twin must be a portable Coax procedure bounded by #effects(computes, reads, writes, traps) with no #foreign declarations, host I/O or print, clock, unsafe '= ---', #transaction, #lease, or target-only device primitives."},
+  DRE_Error.{code = "E0716", title = "floating-point #ref_of kernel under relaxed GPU fast-math requires explicit tolerance", explanation = "Default #ref_of equivalence is bit-exact (ulp = 0). When compiling a floating-point #ref_of procedure for relaxed GPU fast-math (--release on coax metal-compute or coax cuda) or calling non-IEEE-ordered tensor/MMA primitives, state at least one explicit tolerance (ulp, abs_tol, or rel_tol)."},
+  DRE_Error.{code = "E0717", title = "reachable #foreign declaration lacks #syscalls(...) summary", explanation = "Under --emit-sandbox, --lock-syscalls, or #sandbox_strict, every #foreign declaration transitively reachable from the program's roots must state its allowed OS syscalls with #syscalls(name1, name2, ...) (or #syscalls() when it makes zero syscalls) so the kernel confinement profile is closed."},
+  DRE_Error.{code = "E0718", title = "invalid, unknown, or target-incompatible syscall in #syscalls(...)", explanation = "Write #syscalls(name1, name2, ...) once on host C11 #foreign declarations using unique canonical syscall names from SY_TABLE (linux-x86_64, linux-aarch64, darwin-arm64). Unknown syscall names, duplicate entries, misplaced #syscalls on non-#foreign or device procedures, and syscalls unavailable on the selected target architecture are refused."},
+  DRE_Error.{code = "E0719", title = "ambient filesystem or network operation without capability handle", explanation = "In a capability-confined unit (loading coax.sys.capabilities or declaring #sandbox_strict, outside a #boundary; unit), raw #foreign filesystem/network declarations and ambient path or socket calls without a @linear capability handle (ReadOnlyFile, AppendOnlyFile, DirCap, BoundSocket, or SandboxTicket) are refused."},
+  DRE_Error.{code = "E0720", title = "CTIR operational semantics divergence against evaluator or lowered C11 oracle", explanation = "Three-way differential lockstep verification requires the small-step CTIR reference machine (lib/compiler/ctir/semantics.coax) to match both the compile-time evaluator and lowered C11 execution on return values, observable slice writes, and trap reasons (and requires #no_traps procedures never to trap in CTIR). Inspect the reported procedure and diverging input."},
+  DRE_Error.{code = "E0721", title = "translation validation refinement failure against CTIR", explanation = "coax verify-codegen requires the lowered target artifact (LLVM IR, ARM64, x86-64, CUDA PTX, or Vulkan SPIR-V) to refine the procedure's CTIR semantics (zero target UB or leaked poison, identical return value and post-state memory on non-trapping inputs, and trap preservation prior to observable stores). Inspect the reported concrete counterexample inputs and diverging target instruction."},
+
+  // ---- E08xx: generic structs ----
+  DRE_Error.{code = "E0800", title = "generic struct without arguments", explanation = "A type that names a generic struct gives an argument for each parameter: Pair(int), Box(f64, 4). A literal Pair.{a = 1, b = 2} deduces them from its fields instead."},
+  DRE_Error.{code = "E0801", title = "wrong number of struct arguments", explanation = "A generic struct takes one argument for each parameter it lists: Box :: struct($T, $N) is written Box(int, 4)."},
+  DRE_Error.{code = "E0802", title = "generic struct over a borrow", explanation = "A generic struct holds fixed storage only. Binding a parameter to a view, or to a struct or array that holds one, would carry a borrow past the rule that a view does not outlive its array. Store the array itself, or an index into it."},
+  DRE_Error.{code = "E0803", title = "arguments on a type that takes none", explanation = "Type arguments require a generic struct or a compiler-owned parameterized family such as Result(T,E). Other builtin types, enums and structs without parameters are written by name alone."},
+  DRE_Error.{code = "E0804", title = "struct parameter not deduced", explanation = "A literal of a generic struct deduces each parameter from a field given in it. Give a field that uses the parameter, or declare the variable's type: x: Pair(int) = Pair.{...}."},
+  DRE_Error.{code = "E0805", title = "unknown constraint", explanation = "A type parameter's constraint is one of equatable (== and !=), ordered (also < <= > >=), numeric (also + - * / and integer literals) or copyable (assignment, which every coax0 type allows). A length parameter $N takes no constraint."},
+  DRE_Error.{code = "E0806", title = "binding outside a constraint", explanation = "A call or instance gives a constrained parameter a type that does not meet its constraint. The error is at the use and names the generic declaration and the constraint. Ordered and numeric types are integers and floats; equatable types are scalars, strings and enums."},
+  DRE_Error.{code = "E0807", title = "instantiation failed", explanation = "A generic body checked against its constraints can still fail for one instance, for example a literal too large for u8. The instance's errors come first; this one is at the call that made the instance and lists its bindings."},
+  DRE_Error.{code = "E0808", title = "misplaced constraint", explanation = "A constraint is written once, where the parameter is bound: on its first $T in a procedure's parameters, or in a struct's parameter list. Elsewhere, and a second different constraint on one parameter, are refused."},
+  // ---- E09xx: tagged results and effect admission ----
+  DRE_Error.{code = "E0900", title = "invalid tagged type or Result containment", explanation = "A nominal union has1 to64 unique alternatives. Result(T,E) has explicit success and non-void error types; a Result cannot be hidden transitively in another Result, optional, array, view, record or union in the initial handling profile."},
+  DRE_Error.{code = "E0901", title = "invalid active alternative constructor", explanation = "Construct exactly one declared alternative with its checked payload, or a unit alternative with no payload. Result constructors spell both type arguments."},
+  DRE_Error.{code = "E0902", title = "tagged value needs valid construction", explanation = "Union and Result values have no implicit default. Optional defaults to none. Explicit =--- is refused for all sums and by-value arrays or records containing them; supply a valid constructor."},
+  DRE_Error.{code = "E0903", title = "tagged payload needs elimination", explanation = "A sum's payload cannot be read as an ordinary field. Use an exhaustive switch, try, or or_else so only the active alternative is accessed."},
+  DRE_Error.{code = "E0904", title = "invalid or nonexhaustive switch", explanation = "Switch a union, Result, optional or enum and cover every alternative exactly once. Payload alternatives bind one immutable local; unit and enum cases bind none. There is no default, fallthrough or guarded case in this profile."},
+  DRE_Error.{code = "E0905", title = "propagation family or error type differs", explanation = "try requires Result(T,E) inside a procedure returning Result(U,E), with the exact same nominal E, or T? inside a procedure returning U?. Map other families explicitly with switch."},
+  DRE_Error.{code = "E0906", title = "fallback has the wrong payload type", explanation = "The lazy right side of or_else must have the success payload type. A unit success needs a void fallback expression."},
+  DRE_Error.{code = "E0907", title = "Result would leave without handling", explanation = "Naming or assigning an error does not handle it. Consume or transfer each direct Result before every scope exit, including an implicit error return from try and a later failing call argument."},
+  DRE_Error.{code = "E0908", title = "Result has already transferred or cannot be reassigned", explanation = "Direct Result bindings are immutable handling obligations. Transfer into a new local, direct Result parameter or return only once; the old binding cannot be read again."},
+  DRE_Error.{code = "E0909", title = "Result handling paths do not agree", explanation = "Continuing branches must agree on pending and consumed Results. An outer Result cannot be consumed in a loop or captured by a deferred block in the initial structured-flow profile."},
+  DRE_Error.{code = "E0910", title = "optional has no valid context or operation", explanation = "null needs an expected optional type. Wrap explicitly with some(value); there is no implicit payload-to-optional conversion, truthiness or arbitrary sum equality."},
+  DRE_Error.{code = "E0911", title = "inspection profile has no tagged-value records", explanation = "The requested published inspection profile cannot describe sums, propagation or exhaustive switches. Use an explicitly sum-capable profile when available; no partial successful inventory or cached query is produced."},
+  DRE_Error.{code = "E0950", title = "read-only element contains a writable descriptor", explanation = "Read-only views may contain scalar values, inline aggregates, strings and read-only descriptors, but cannot expose an embedded writable view. Borrow individual fields or use read-only descriptors in the element."},
+  DRE_Error.{code = "E0951", title = "read-only view target is not qualified", explanation = "Read-only views are supported by the evaluator and C output. Device output profiles refuse them until their access, layout and resource semantics are qualified."},
+  DRE_Error.{code = "E0960", title = "invalid nominal ID declaration", explanation = "Use struct @id with one concrete integer field named value and no initializer. Phantom generic parameters preserve distinct domains. @id(ordered) explicitly opts into ordering. Construction and extraction remain explicit."},
+  DRE_Error.{code = "E0961", title = "invalid nominal ID operation", explanation = "Equality requires the same ID declaration on both sides. Ordering additionally requires @id(ordered). Arithmetic, bit operations, shifts and implicit conversions are unavailable: explicitly extract .value for integer arithmetic or codec conversion."},
+  DRE_Error.{code = "E0962", title = "nominal IDs in device output", explanation = "The initial nominal integer ID profile supports the evaluator and C output, including C-to-Wasm. Extract an integer in a host-side adapter before using a device profile."},
+  DRE_Error.{code = "E0920", title = "unproved runtime trap in #no_traps or #total procedure", explanation = "Every reachable operation inside a #no_traps or #total procedure (including its contract and #decreases expressions) must be statically proved non-trapping: bounds on indexing and slicing, checked integer overflow, division or modulo by zero and signed MIN / -1, shift counts, narrowing casts, union active-variant field reads, #assert, #transaction, and callee #no_traps / #requires obligations. Guard inputs with dominating branches, bounded for loops, or #requires(...) preconditions."},
+  DRE_Error.{code = "E0921", title = "invalid or non-decreasing #decreases termination measure", explanation = "Write #decreases(e1, ...) on while loops or procedure declarations with one or more integer expressions staying within #effects(computes, reads). Measures must be non-negative before each step and strictly decrease lexicographically on every loop back-edge (including continue) and recursive call; inside #no_traps and #total procedures, non-negativity and strict decrease must be statically discharged."},
+  DRE_Error.{code = "E0922", title = "procedure violates #total contract", explanation = "A #total procedure must simultaneously satisfy four totality pillars: (1) #no_traps (zero reachable runtime panics or unproved traps), (2) termination (bounded for loops or while loops with proved #decreases, an acyclic or #decreases-proved call graph, and #total-admissible callees), (3) effect confinement within #effects(computes, reads, writes) (refusing traps, io, foreign, clock, suspends, allocates, and unsafe), and (4) an explicit host #stack_bound(bytes) ceiling."},
+  DRE_Error.{code = "E0925", title = "use-after-move or implicit copy of @linear value", explanation = "Values of a @linear struct (and any struct, union, Result, T?, or fixed array transitively containing one) have move-only ownership: passing by value, returning, or assigning transfers ownership and invalidates the source binding. Inspect non-linear fields directly or borrow via a 'ref' parameter without moving."},
+  DRE_Error.{code = "E0926", title = "unconsumed @linear value on control-flow exit", explanation = "Every live @linear binding and temporary must be consumed exactly once on all reachable paths—moved into a consumer, returned, unpacked across every switch arm, or discharged across block/try/return/loop exits via defer."},
+  DRE_Error.{code = "E0927", title = "invalid @linear placement or capture", explanation = "Move-only @linear types cannot be marked #persisted or @id, stored in global constants or copyable slice views ([] T), default-initialized (including omitted fields or array fills), captured or moved across a #transaction rollback boundary, or snapshotted as a whole value in old(expr) (inspect non-linear fields such as old(ticket.slot) instead)."},
+  DRE_Error.{code = "E0928", title = "view-holding aggregate escapes shortest backing region", explanation = "A view or aggregate (struct, union, Result, T?, or fixed array) holding [] T or string views inherits the shortest region of its constituent borrows and cannot escape an inner stack block or #lease block or survive an Arena rewind/reset."},
+  DRE_Error.{code = "E0930", title = "invalid struct #invariant(...) clause", explanation = "Every #invariant(expr) inside a struct body binds read-only 'self' of that struct type (without conflicting with an existing 'self' declaration in scope), must have type bool, cannot use result, old(...), try, #run, or uninitialized '= ---' construction, and must stay within #effects(computes, reads, traps)."},
+  DRE_Error.{code = "E0931", title = "struct #invariant(...) violated at compile time", explanation = "A struct definition's field defaults, default initialization (x: T;), or compile-time constant / #run value violated a declared struct #invariant(...) clause."},
+  DRE_Error.{code = "E0934", title = "invalid #prove or loop #invariant(...) declaration", explanation = "Write #prove once on a non-#foreign Coax procedure staying within #effects(computes, reads, writes, traps, borrows), and write repeatable #invariant(expr) clauses on while or for loops with bool expressions staying within #effects(computes, reads, traps) without result, old(...), try, or #run."},
+  DRE_Error.{code = "E0935", title = "inductive loop #invariant(...) fails on entry or across iteration", explanation = "A loop #invariant(expr) in a #prove procedure either failed to hold on loop entry from the preconditions or failed to be preserved across an arbitrary loop iteration (assuming the loop guard and invariant). Inspect the reported concrete counterexample and strengthen or repair the invariant or loop body."},
+  DRE_Error.{code = "E0936", title = "#prove obligation falsified with concrete counterexample", explanation = "Unbounded symbolic verification found a concrete input assignment falsifying a #prove obligation (#ensures postcondition, #assert, callee #requires, #decreases, struct #invariant restoration, or #no_traps arithmetic/bounds/unwrap check). Copy the emitted #test counterexample snippet to reproduce and debug it directly."},
+  DRE_Error.{code = "E0937", title = "#prove obligation outside decidable fragment or exceeded --prove-steps budget", explanation = "A #prove procedure used a construct outside the decidable QF_UFBV + Presburger + read-over-write array fragment (such as floating-point arithmetic, dynamic recursion without modular contracts, or unsupported aggregates) or exceeded --prove-steps; refactor into modular #prove lemmas, raise --prove-steps, or use #forall instead of silently downgrading."},
+  DRE_Error.{code = "E0940", title = "invalid effect declaration", explanation = "Use one well-formed #pure or #effects declaration with unique known capability names."},
+  DRE_Error.{code = "E0941", title = "declared effect bound is exceeded", explanation = "A concrete procedure's direct or transitive capability exceeds its declared upper bound. Inspect the original site and call path; include the capability or remove its effect."},
+  DRE_Error.{code = "E0942", title = "required effect declaration is missing", explanation = "Exported procedures, authority procedures and foreign declarations require #effects. Unannotated foreign behavior remains unknown and cannot satisfy a restricted caller."},
+  DRE_Error.{code = "E0943", title = "effect graph or workspace limit", explanation = "Effect admission could not validate its complete bounded graph and scratch storage. No partial successful contract is published."},
+  DRE_Error.{code = "E0944", title = "invalid procedure contract or #refusal_only declaration", explanation = "Every #requires and #ensures clause must have type bool. #refusal_only applies only to Coax procedures that can trap or return a Result/optional refusal, not #foreign declarations, main, or void procedures without traps."},
+  DRE_Error.{code = "E0945", title = "misplaced old(...) or result in contract", explanation = "old(expr) is valid with one argument directly inside #ensures(...) and cannot nest or reference result. result is bound only inside #ensures(...) on procedures with a non-void return type."},
+  DRE_Error.{code = "E0946", title = "old(...) requires an owned value snapshot type", explanation = "old(expr) snapshots a value on procedure entry and accepts scalars, enums, and inline structs, fixed arrays, optionals, Results, and unions containing no borrowed views ([] T) or strings."},
+  DRE_Error.{code = "E0947", title = "contract expression exceeds observer effect bound", explanation = "Every #requires, #ensures, and old(...) expression must stay within #effects(computes, reads, traps): state writes, I/O or print, #foreign calls, clock, unsafe, #transaction, and #lease are refused."},
+  DRE_Error.{code = "E0948", title = "authority procedure never completed a commit path", explanation = "In an #authority unit, every checked procedure that is entered must complete at least one normal non-refusal return (ok for Result, some for optional, or normal return otherwise) in some #test or #forall, unless marked #refusal_only."},
+  DRE_Error.{code = "E0949", title = "procedure stack bound is invalid or exceeded", explanation = "Write #stack_bound(bytes) with a non-negative 64-bit integer byte limit on host C11 Coax procedures or #foreign declarations. During coax build, coax lib, and coax deps --stack, every concrete Coax procedure carrying #stack_bound(bytes) must have an acyclic transitive call closure, zero dynamic stack frames, #stack_bound summaries on all reachable #foreign callees, and worst-case target-ABI stack consumption (-fstack-usage) at most bytes."},
+  DRE_Error.{code = "E0952", title = "unfinished typed hole ?_", explanation = "A typed hole ?_ is a placeholder for goal-directed synthesis and cannot be compiled, tested, proved, or checked without --goals. Run coax check FILE.coax --goals [--json] to inspect the expected type, physical unit/frame, narrowed branch facts, #effects budget, in-scope bindings, and live @linear obligations, then replace ?_ with concrete code."},
+  DRE_Error.{code = "E0955", title = "parallel_for worker violates disjoint-slice determinism contract", explanation = "A parallel_for statement partitions a writable slice '[] T' into provably disjoint per-worker chunks and requires its worker body to stay within #effects(computes, reads, writes, traps) under strict IEEE math. Workers cannot mutate outer variables, capture aliased or writable outer views (pass shared inputs as '[] const T'), access mutable globals, move outer @linear values, return from the enclosing procedure, or reach io, clock, foreign, unsafe, suspends, or allocates."},
+  DRE_Error.{code = "E0956", title = "lock-order inversion or re-entrant deadlock along call path", explanation = "Leveled Mutex(T, $Level) acquisitions enforce a strict partial order across concrete call paths: when holding a MutexGuard at level L_held, every direct or transitive blocking lock acquisition must satisfy L_next > L_held. Acquire locks in strictly ascending $Level order or release the higher-level guard before acquiring a lower- or equal-level lock."},
+  DRE_Error.{code = "E0957", title = "MutexGuard held across forbidden control-flow or effect boundary", explanation = "A @linear MutexGuard must stay lexically scoped to a bounded critical section: holding a live MutexGuard across suspends, blocking io, an unbounded while loop without #decreases, or a procedure return boundary is refused. Release the guard via unlock or 'defer unlock(m, guard)' within the critical section."},
+  DRE_Error.{code = "E0970", title = "persisted field does not own its value", explanation = "Saved and wire records may contain scalar values, IDs, fixed arrays and owned optional or sum payloads. Views, strings and process-local handles need an owned encoding or a stable ID."},
+  DRE_Error.{code = "E0971", title = "transaction output profile is not qualified", explanation = "Undo scopes are supported by the evaluator and C output, including C-to-Wasm. Device output refuses them until its undo storage and control-flow rules are qualified."},
+  DRE_Error.{code = "E0974", title = "transaction error would publish a rolled-back reference", explanation = "A failing transaction cannot return a typed ID, handle or borrowed view in its Result error. Return an enum or owned ordinary error data, and return references only on success. Optional none carries no payload."},
+  DRE_Error.{code = "E0980", title = "realm-script directive is malformed or misplaced", explanation = "`#script \"name\";` marks its unit a realm script and `#script_api;` marks a unit that declares the script API's imports. A unit has one directive, at file scope. A script's name is 1 to 48 lowercase letters, digits and hyphens and starts with a letter. A script is the entry file of its own compilation: no other unit loads it. See coax/script-profile.md."},
+  DRE_Error.{code = "E0981", title = "realm script reaches an effect outside its profile", explanation = "Every procedure a realm script declares may only read, write and trap, directly and through what it calls: no printing, clock, native call or unchecked storage. The message names the effect and the call path that reaches it. Time and random draws come from the engine as arguments and script API calls."},
+  DRE_Error.{code = "E0982", title = "native call outside the script API", explanation = "A realm script reaches native code only through `#foreign` procedures declared in a `#script_api;` unit, each with `#effects` within foreign, reads, writes and traps. A `#foreign` in the script or in a library it loads is refused."},
+  DRE_Error.{code = "E0983", title = "realm script reaches recursion", explanation = "A realm script's stack has a known bound, so no procedure it declares may call itself, directly or through others. Use a loop over a fixed array."},
+  DRE_Error.{code = "E0984", title = "realm script exports are its handlers", explanation = "A realm script exports only handlers from its own unit: on_tick, on_enter, on_leave, on_notice, on_hit, on_use and on_timer, at least one, each taking `(me: u64, mind: [] State, ...)` with the handler's own parameters and returning nothing. It has no `main`."},
+  DRE_Error.{code = "E0985", title = "realm script state is one fixed-size record", explanation = "Every handler takes its state as a writable view of the same `#persisted` struct declared in the script: scalars, enums, IDs and fixed arrays. The engine owns the memory and keeps it across a code swap field by field."},
+  DRE_Error.{code = "E0990", title = "invalid #lease block", explanation = "Write '#lease view read|write = acquire_expr release release_expr { ... }'. The acquire expression must produce a view ([] T or [] const T), and the release expression cannot discard an unhandled Result."},
+  DRE_Error.{code = "E0991", title = "leased view escapes its #lease block", explanation = "A leased view, any subslice derived from it, or any local, record, array, or sum holding it cannot leave its #lease block via return, outer variable assignment, outer struct/slice store, or an escape-sink call. Copy scalar/owned data out before the block ends."},
+  DRE_Error.{code = "E0992", title = "cannot write through a read lease", explanation = "A read #lease binds a read-only view ([] const T): assigning through it or its aliases, opening a write lease on a read-only view, or reassigning a lease view binding is refused. Use '#lease view write = ...' when mutation is intended."},
+  DRE_Error.{code = "E0993", title = "conflicting operation on an active #lease target", explanation = "While a #lease is active on a target, code inside the block cannot call its release procedure, pass the target to a mutating/requeue/submit/foreign procedure, mutate the target directly, or open a conflicting nested #lease (any nested lease inside a write lease, or a nested write lease inside a read lease)."},
+];
+
+// One row per line: coax/web/vocab.coax reads these rows as data, so a
+// spelling here is also what `coax vocab SPELLING` explains.
+DRE_IDIOM_COUNT :: 97;
+DRE_IDIOMS :: [97]DRE_Idiom.[
+  DRE_Idiom.{spelling = "let", note = "declare a local with ':=', or with its type", fix = "x := 1;  or  x: int = 1;"},
+  DRE_Idiom.{spelling = "var", note = "declare a local with ':=', or with its type", fix = "x := 1;  or  x: int = 1;"},
+  DRE_Idiom.{spelling = "const", note = "declare a local with ':='; a constant is 'N :: value;' at the top level", fix = "x := 1;  or, at the top level,  N :: 1;"},
+  DRE_Idiom.{spelling = "auto", note = "declare a local with ':=', which infers its type", fix = "x := 1;"},
+  DRE_Idiom.{spelling = "mut", note = "every local can be assigned; declare it with ':='", fix = "x := 1;"},
+  DRE_Idiom.{spelling = "val", note = "declare a local with ':=', or with its type", fix = "x := 1;  or  x: int = 1;"},
+  DRE_Idiom.{spelling = "TYPE NAME", note = "the type follows the name", fix = "x: int = 1;"},
+  DRE_Idiom.{spelling = "elif", note = "write 'else if'", fix = "if a { } else if b { }"},
+  DRE_Idiom.{spelling = "elsif", note = "write 'else if'", fix = "if a { } else if b { }"},
+  DRE_Idiom.{spelling = "elseif", note = "write 'else if'", fix = "if a { } else if b { }"},
+  DRE_Idiom.{spelling = "match", note = "select with switch, one case per alternative", fix = "switch k { case Kind.a { } case Kind.b { } }"},
+  DRE_Idiom.{spelling = "loop", note = "write 'while true'", fix = "while true { ... }"},
+  DRE_Idiom.{spelling = "do", note = "there is no do-while loop", fix = "while true { ...; if !c { break; } }"},
+  DRE_Idiom.{spelling = "and", note = "write '&&'", fix = "a && b"},
+  DRE_Idiom.{spelling = "or", note = "write '||'", fix = "a || b"},
+  DRE_Idiom.{spelling = "not", note = "write '!'", fix = "!b"},
+  DRE_Idiom.{spelling = "as", note = "convert with cast(T) x", fix = "cast(int) x  (cast,trunc(u8) x keeps the low bits)"},
+  DRE_Idiom.{spelling = "(T) x", note = "convert with cast(T) x", fix = "cast(int) x  (cast,trunc(u8) x keeps the low bits)"},
+  DRE_Idiom.{spelling = "?:", note = "the conditional expression is ifx", fix = "ifx c then a else b"},
+  DRE_Idiom.{spelling = "->", note = "there are no pointers, so a field is always 'x.f'", fix = "x.f"},
+  DRE_Idiom.{spelling = "(T) -> R", note = "a procedure is not a value, so there is no procedure type; pass an enum that names the choice and branch on it", fix = "Op :: enum u8 { add; mul; }  apply :: (op: Op, a: int, b: int) -> int { if op == Op.add { return a + b; } return a * b; }"},
+  DRE_Idiom.{spelling = "++", note = "there is no '++'", fix = "x += 1;"},
+  DRE_Idiom.{spelling = "--", note = "there is no '--'", fix = "x -= 1;"},
+  DRE_Idiom.{spelling = "&&=", note = "write the assignment out", fix = "b = b && c;"},
+  DRE_Idiom.{spelling = "||=", note = "write the assignment out", fix = "b = b || c;"},
+  DRE_Idiom.{spelling = "===", note = "compare with '=='; values of different types never compare", fix = "a == b"},
+  DRE_Idiom.{spelling = "!==", note = "compare with '!='; values of different types never compare", fix = "a != b"},
+  DRE_Idiom.{spelling = "&x", note = "there are no pointers or address-of", fix = "pass an array as a view, name[..]; to write a struct through a call, keep it in a one-element array x: [1] T and pass x[..]"},
+  DRE_Idiom.{spelling = "*p", note = "there are no pointers or dereference", fix = "pass an array as a view, name[..], and index it"},
+  DRE_Idiom.{spelling = "~", note = "there is no '~'; flip bits with '^' and an all-ones mask of the width", fix = "x ^ 0xFFFFFFFF  (a u32);  x & ~3 is  x & 0xFFFFFFFC"},
+  DRE_Idiom.{spelling = "for (;;)", note = "a loop runs over a half-open range or a collection", fix = "for i: 0..<n { }  or  for x, i: items { }  or  while c { }"},
+  DRE_Idiom.{spelling = "for in", note = "a loop names its variable, then ':'", fix = "for i: 0..<n { }  or  for x, i: items { }"},
+  DRE_Idiom.{spelling = "for 0..n", note = "a loop names its counter, and ranges are half-open", fix = "for i: 0..<n { }"},
+  DRE_Idiom.{spelling = "it", note = "a loop names its element and index", fix = "for x, i: items { }"},
+  DRE_Idiom.{spelling = "it_index", note = "a loop names its element and index", fix = "for x, i: items { }"},
+  DRE_Idiom.{spelling = "xx", note = "convert with cast(T) x", fix = "cast(int) x"},
+  DRE_Idiom.{spelling = "fn", note = "a procedure is 'name :: (parameters) -> result { }'", fix = "add :: (a: int, b: int) -> int { return a + b; }"},
+  DRE_Idiom.{spelling = "func", note = "a procedure is 'name :: (parameters) -> result { }'", fix = "add :: (a: int, b: int) -> int { return a + b; }"},
+  DRE_Idiom.{spelling = "function", note = "a procedure is 'name :: (parameters) -> result { }'", fix = "add :: (a: int, b: int) -> int { return a + b; }"},
+  DRE_Idiom.{spelling = "def", note = "a procedure is 'name :: (parameters) -> result { }'", fix = "add :: (a: int, b: int) -> int { return a + b; }"},
+  DRE_Idiom.{spelling = "fun", note = "a procedure is 'name :: (parameters) -> result { }'", fix = "add :: (a: int, b: int) -> int { return a + b; }"},
+  DRE_Idiom.{spelling = "TYPE NAME(", note = "a procedure is 'name :: (parameters) -> result { }'", fix = "add :: (a: int, b: int) -> int { return a + b; }"},
+  DRE_Idiom.{spelling = "struct", note = "a type is 'Name :: struct { }'", fix = "Point :: struct { x: int; y: int; }"},
+  DRE_Idiom.{spelling = "class", note = "a type is 'Name :: struct { }'; procedures take the struct as a parameter", fix = "Point :: struct { x: int; y: int; }"},
+  DRE_Idiom.{spelling = "type", note = "a type is 'Name :: struct { }'", fix = "Point :: struct { x: int; y: int; }"},
+  DRE_Idiom.{spelling = "interface", note = "there are no interfaces; a generic procedure takes $T", fix = "largest :: (xs: [] $T) -> $T { }"},
+  DRE_Idiom.{spelling = "enum", note = "an enum is 'Name :: enum WIDTH { }'", fix = "Color :: enum u8 { red; green; }"},
+  DRE_Idiom.{spelling = "static", note = "a constant is 'N :: value;'; there are no global variables", fix = "N :: 3;"},
+  DRE_Idiom.{spelling = "#define", note = "a constant is 'N :: value;'", fix = "N :: 3;"},
+  DRE_Idiom.{spelling = "import", note = "load code with #import or #load", fix = "#import \"Basic\";  or  #load \"FILE.coax\" as name;"},
+  DRE_Idiom.{spelling = "use", note = "load code with #import or #load", fix = "#import \"Basic\";  or  #load \"FILE.coax\" as name;"},
+  DRE_Idiom.{spelling = "package", note = "a file needs no package line; load code with #import or #load", fix = "#import \"Basic\";  or  #load \"FILE.coax\" as name;"},
+  DRE_Idiom.{spelling = "from", note = "load code with #import or #load", fix = "#import \"Basic\";  or  #load \"FILE.coax\" as name;"},
+  DRE_Idiom.{spelling = "#include", note = "load code with #import or #load", fix = "#import \"Basic\";  or  #load \"FILE.coax\" as name;"},
+  DRE_Idiom.{spelling = "pub", note = "every top-level name is visible to the files that load it; '#export NAME;' limits a module, '#export_c' exports to C", fix = "add :: (a: int) -> int #export_c { return a; }"},
+  DRE_Idiom.{spelling = "export", note = "every top-level name is visible to the files that load it; '#export NAME;' limits a module, '#export_c' exports to C", fix = "add :: (a: int) -> int #export_c { return a; }"},
+  DRE_Idiom.{spelling = "assert", note = "an assertion is the #assert statement", fix = "#assert x == 1;"},
+  DRE_Idiom.{spelling = "printf", note = "print formats each % with the next value, from #import \"Basic\";", fix = "print(\"x = %\\n\", x);"},
+  DRE_Idiom.{spelling = "println", note = "print formats each % with the next value, from #import \"Basic\";", fix = "print(\"x = %\\n\", x);"},
+  DRE_Idiom.{spelling = "puts", note = "print formats each % with the next value, from #import \"Basic\";", fix = "print(\"x = %\\n\", x);"},
+  DRE_Idiom.{spelling = "console", note = "print formats each % with the next value, from #import \"Basic\";", fix = "print(\"x = %\\n\", x);"},
+  DRE_Idiom.{spelling = "strlen", note = "a string's length is its .count", fix = "s.count"},
+  DRE_Idiom.{spelling = ".len()", note = "there are no methods; a length is .count", fix = "s.count"},
+  DRE_Idiom.{spelling = ".length()", note = "there are no methods; a length is .count", fix = "s.count"},
+  DRE_Idiom.{spelling = ".size()", note = "there are no methods; a length is .count", fix = "s.count"},
+  DRE_Idiom.{spelling = ".push()", note = "fixed arrays do not grow; coax/lib/bounded.coax keeps a count in caller-owned storage", fix = "bounded_push(b[..], v)"},
+  DRE_Idiom.{spelling = ".append()", note = "fixed arrays do not grow; coax/lib/bounded.coax keeps a count in caller-owned storage", fix = "bounded_push(b[..], v)"},
+  DRE_Idiom.{spelling = "malloc", note = "there is no heap; storage is a fixed array the caller owns", fix = "buf: [4096] u8;  and pass buf[..]"},
+  DRE_Idiom.{spelling = "free", note = "there is no heap; storage is a fixed array the caller owns", fix = "buf: [4096] u8;  and pass buf[..]"},
+  DRE_Idiom.{spelling = "new", note = "there is no heap; storage is a fixed array the caller owns", fix = "buf: [4096] u8;  and pass buf[..]"},
+  DRE_Idiom.{spelling = "True", note = "booleans are lower case", fix = "true"},
+  DRE_Idiom.{spelling = "False", note = "booleans are lower case", fix = "false"},
+  DRE_Idiom.{spelling = "nil", note = "an empty optional is null, for a T? value", fix = "x: int? = null;"},
+  DRE_Idiom.{spelling = "None", note = "an empty optional is null, for a T? value", fix = "x: int? = null;"},
+  DRE_Idiom.{spelling = "NULL", note = "an empty optional is null, for a T? value", fix = "x: int? = null;"},
+  DRE_Idiom.{spelling = "nullptr", note = "an empty optional is null, for a T? value", fix = "x: int? = null;"},
+  DRE_Idiom.{spelling = "undefined", note = "an empty optional is null, for a T? value; an uninitialized local is '= ---'", fix = "x: int? = null;  or  buf: [64] u8 = ---;"},
+  DRE_Idiom.{spelling = "self", note = "there are no methods; pass the struct as a parameter", fix = "area :: (r: Rect) -> int { return r.w * r.h; }"},
+  DRE_Idiom.{spelling = "this", note = "there are no methods; pass the struct as a parameter", fix = "area :: (r: Rect) -> int { return r.w * r.h; }"},
+  DRE_Idiom.{spelling = "i8", note = "signed integers are s8, s16, s32 and s64; int is s64", fix = "s8"},
+  DRE_Idiom.{spelling = "i16", note = "signed integers are s8, s16, s32 and s64; int is s64", fix = "s16"},
+  DRE_Idiom.{spelling = "i32", note = "signed integers are s8, s16, s32 and s64; int is s64", fix = "s32"},
+  DRE_Idiom.{spelling = "i64", note = "signed integers are s8, s16, s32 and s64; int is s64", fix = "s64"},
+  DRE_Idiom.{spelling = "usize", note = "counts and indices are int (s64); uint is u64", fix = "int"},
+  DRE_Idiom.{spelling = "isize", note = "counts and indices are int (s64)", fix = "int"},
+  DRE_Idiom.{spelling = "size_t", note = "counts and indices are int (s64); uint is u64", fix = "int"},
+  DRE_Idiom.{spelling = "long", note = "int is s64", fix = "int"},
+  DRE_Idiom.{spelling = "uint8_t", note = "unsigned integers are u8, u16, u32 and u64", fix = "u8"},
+  DRE_Idiom.{spelling = "uint32_t", note = "unsigned integers are u8, u16, u32 and u64", fix = "u32"},
+  DRE_Idiom.{spelling = "int32_t", note = "signed integers are s8, s16, s32 and s64", fix = "s32"},
+  DRE_Idiom.{spelling = "float", note = "floats are f32 and f64", fix = "f32"},
+  DRE_Idiom.{spelling = "double", note = "floats are f32 and f64", fix = "f64"},
+  DRE_Idiom.{spelling = "boolean", note = "the boolean type is bool", fix = "bool"},
+  DRE_Idiom.{spelling = "String", note = "the string type is string, an immutable view of bytes", fix = "string"},
+  DRE_Idiom.{spelling = "str", note = "the string type is string, an immutable view of bytes", fix = "string"},
+  DRE_Idiom.{spelling = "char", note = "a character literal 'a' is a u8", fix = "u8"},
+  DRE_Idiom.{spelling = "void", note = "a procedure without a result has no '->'", fix = "reset :: (x: [] int) { }"},
+];
+
+DRE_error_count :: () -> int #export_c #pure {
+  return DRE_ERROR_COUNT;
+}
+
+DRE_error_at :: (idx: int) -> DRE_Error #export_c #effects(reads, traps) {
+  if idx < 0 || idx >= DRE_ERROR_COUNT { return DRE_Error.{}; }
+  return DRE_ERRORS[idx];
+}
+
+DRE_idiom_count :: () -> int #export_c #pure {
+  return DRE_IDIOM_COUNT;
+}
+
+DRE_idiom_at :: (idx: int) -> DRE_Idiom #export_c #effects(reads, traps) {
+  if idx < 0 || idx >= DRE_IDIOM_COUNT { return DRE_Idiom.{}; }
+  return DRE_IDIOMS[idx];
+}
+
+DRE_w_byte :: (w: []DRE_Writer, b: u8) #effects(reads, writes, traps) {
+  if w[0].overflow { return; }
+  if w[0].at >= w[0].out.count { w[0].overflow = true; return; }
+  w[0].out[w[0].at] = b;
+  w[0].at += 1;
+}
+
+DRE_w_str :: (w: []DRE_Writer, s: string) #effects(reads, writes, traps) {
+  if w[0].overflow { return; }
+  if s.count > w[0].out.count - w[0].at { w[0].overflow = true; return; }
+  for i: 0..<s.count {
+    w[0].out[w[0].at + i] = s[i];
+  }
+  w[0].at += s.count;
+}
+
+DRE_stage_header :: (c: u8) -> string #pure {
+  if c == 49 { return "E01xx: lexer"; }
+  if c == 50 { return "E02xx: parser"; }
+  if c == 51 { return "E03xx: checker"; }
+  if c == 52 { return "E04xx: compile-time evaluation"; }
+  if c == 53 { return "E05xx: proto imports"; }
+  if c == 54 { return "E06xx: source units"; }
+  if c == 55 { return "E07xx: device code"; }
+  if c == 56 { return "E08xx: generic structs"; }
+  if c == 57 { return "E09xx: tagged values and effect declarations"; }
+  return "Other stages";
+}
+
+DRE_explain_render :: (
+  all: bool,
+  markdown: bool,
+  code: string,
+  out_buf: []u8
+) -> DRE_ExplainResult #export_c #effects(reads, writes, traps) {
+  if !all && code.count == 0 { return DRE_ExplainResult.{status = 2}; }
+  w := [1]DRE_Writer.[DRE_Writer.{out = out_buf}];
+  if markdown {
+    prev := "";
+    for i: 0..<DRE_ERROR_COUNT {
+      e := DRE_ERRORS[i];
+      s := DRE_stage_header(e.code[2]);
+      if s != prev {
+        DRE_w_str(w[..], "\n## ");
+        DRE_w_str(w[..], s);
+        DRE_w_str(w[..], "\n\n| Code | Meaning | What to do |\n| --- | --- | --- |\n");
+        prev = s;
+      }
+      DRE_w_str(w[..], "| `");
+      DRE_w_str(w[..], e.code);
+      DRE_w_str(w[..], "` | ");
+      DRE_w_str(w[..], e.title);
+      DRE_w_str(w[..], " | ");
+      for k: 0..<e.explanation.count {
+        ch := e.explanation[k];
+        if ch == 124 { DRE_w_str(w[..], "\\|"); }
+        else { DRE_w_byte(w[..], ch); }
+      }
+      DRE_w_str(w[..], " |\n");
+    }
+    if w[0].overflow { return DRE_ExplainResult.{status = -1}; }
+    return DRE_ExplainResult.{status = 0, written = w[0].at};
+  }
+  found := false;
+  for i: 0..<DRE_ERROR_COUNT {
+    e := DRE_ERRORS[i];
+    if !all && e.code != code { continue; }
+    DRE_w_str(w[..], e.code);
+    DRE_w_str(w[..], ": ");
+    DRE_w_str(w[..], e.title);
+    DRE_w_str(w[..], "\n  ");
+    DRE_w_str(w[..], e.explanation);
+    DRE_w_byte(w[..], 10);
+    found = true;
+  }
+  if !found { return DRE_ExplainResult.{status = 1}; }
+  if w[0].overflow { return DRE_ExplainResult.{status = -1}; }
+  return DRE_ExplainResult.{status = 0, written = w[0].at};
+}
+
+DRE_TYPE_WORDS :: [34]string.[
+  "int", "uint", "float", "double", "char", "long", "short", "unsigned", "signed",
+  "void", "bool", "boolean", "string", "String", "s8", "s16", "s32", "s64",
+  "u8", "u16", "u32", "u64", "f32", "f64", "i8", "i16", "i32", "i64",
+  "usize", "isize", "size_t", "uint8_t", "uint32_t", "int32_t"
+];
+DRE_LOCAL_DECL_WORDS :: [6]string.["let", "var", "const", "auto", "mut", "val"];
+DRE_BRANCH_WORDS     :: [4]string.["elif", "elsif", "elseif", "match"];
+DRE_TOP_WORDS        :: [17]string.[
+  "fn", "func", "function", "def", "fun", "struct", "class", "type",
+  "interface", "enum", "import", "use", "package", "from", "pub", "export", "static"
+];
+DRE_TOP_STATIC_WORDS :: [4]string.["const", "let", "var", "val"];
+DRE_E0204_WORDS      :: [3]string.["it", "it_index", "xx"];
+DRE_E0315_WORDS      :: [8]string.["assert", "printf", "println", "puts", "strlen", "malloc", "free", "new"];
+DRE_E0306_WORDS      :: [9]string.["True", "False", "nil", "None", "NULL", "nullptr", "undefined", "self", "this"];
+DRE_INTRINSIC_WORDS  :: [13]string.["len", "log", "floor", "sin", "cos", "tan", "exp", "sqrt", "abs", "pow", "byte_at", "size_of", "type_name"];
+DRE_METHOD_PREFIXES  :: [5]string.[".len(", ".length(", ".size(", ".push(", ".append("];
+DRE_METHOD_SPELLINGS :: [5]string.[".len()", ".length()", ".size()", ".push()", ".append()"];
+
+DRE_word_char :: (c: u8) -> bool #pure {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+}
+
+DRE_space :: (c: u8) -> bool #pure {
+  return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+DRE_in_list :: (w: string, items: [] const string) -> bool #effects(reads, traps) {
+  for i: 0..<items.count {
+    if items[i] == w { return true; }
+  }
+  return false;
+}
+
+DRE_type_word :: (w: string) -> bool #effects(reads, traps) {
+  return DRE_in_list(w, DRE_TYPE_WORDS[..]);
+}
+
+DRE_word_before :: (t: string, at: int) -> DRE_Span #effects(reads, traps) {
+  e := at;
+  while e > 0 && DRE_space(t[e - 1]) { e -= 1; }
+  b := e;
+  while b > 0 && DRE_word_char(t[b - 1]) { b -= 1; }
+  return DRE_Span.{lo = b, hi = e};
+}
+
+DRE_word_after :: (t: string, at: int) -> DRE_Span #effects(reads, traps) {
+  b := at;
+  while b < t.count && DRE_space(t[b]) { b += 1; }
+  e := b;
+  while e < t.count && DRE_word_char(t[e]) { e += 1; }
+  return DRE_Span.{lo = b, hi = e};
+}
+
+DRE_char_after :: (t: string, at: int) -> u8 #effects(reads, traps) {
+  i := at;
+  while i < t.count && DRE_space(t[i]) { i += 1; }
+  return ifx i < t.count then t[i] else cast(u8)0;
+}
+
+DRE_char_before :: (t: string, at: int) -> DRE_CharAt #effects(reads, traps) {
+  e := at;
+  while e > 0 && DRE_space(t[e - 1]) { e -= 1; }
+  if e == 0 { return DRE_CharAt.{}; }
+  return DRE_CharAt.{ch = t[e - 1], pos = e - 1};
+}
+
+DRE_statement_start :: (t: string, b: int) -> bool #effects(reads, traps) {
+  i := b;
+  while i > 0 && (t[i - 1] == 32 || t[i - 1] == 9) { i -= 1; }
+  if i == 0 || t[i - 1] == 10 { return true; }
+  c := DRE_char_before(t, b).ch;
+  return c == 59 || c == 123 || c == 125;
+}
+
+DRE_contains :: (hay: string, needle: string) -> bool #effects(reads, traps) {
+  if needle.count > hay.count { return false; }
+  lim := hay.count - needle.count + 1;
+  for i: 0..<lim {
+    if hay[i..<i + needle.count] == needle { return true; }
+  }
+  return false;
+}
+
+DRE_quoted :: (m: string) -> string #effects(reads, traps) {
+  for i: 0..<m.count {
+    if m[i] == 39 {
+      for j: i + 1..<m.count {
+        if m[j] == 39 { return m[i + 1..<j]; }
+      }
+      return "";
+    }
+  }
+  return "";
+}
+
+DRE_find_idiom :: (spelling: string) -> int #effects(reads, traps) {
+  for i: 0..<DRE_IDIOM_COUNT {
+    if DRE_IDIOMS[i].spelling == spelling { return i; }
+  }
+  return -1;
+}
+
+DRE_use4 :: (
+  spelling: string,
+  s0: string,
+  s1: string,
+  s2: string,
+  s3: string,
+  msg_buf: []u8,
+  fix_buf: []u8
+) -> DRE_Repair #effects(reads, writes, traps) {
+  idx := DRE_find_idiom(spelling);
+  if idx < 0 { return DRE_Repair.{}; }
+  row := DRE_IDIOMS[idx];
+  mw := [1]DRE_Writer.[DRE_Writer.{out = msg_buf}];
+  fw := [1]DRE_Writer.[DRE_Writer.{out = fix_buf}];
+  DRE_w_byte(mw[..], 39);
+  DRE_w_str(mw[..], s0);
+  DRE_w_str(mw[..], s1);
+  DRE_w_str(mw[..], s2);
+  DRE_w_str(mw[..], s3);
+  DRE_w_str(mw[..], "' is not Coax: ");
+  DRE_w_str(mw[..], row.note);
+  DRE_w_str(fw[..], row.fix);
+  if mw[0].overflow || fw[0].overflow { return DRE_Repair.{overflow = true}; }
+  return DRE_Repair.{applied = true, recode = true, msg_len = mw[0].at, fix_len = fw[0].at};
+}
+
+DRE_use1 :: (spelling: string, s0: string, msg_buf: []u8, fix_buf: []u8) -> DRE_Repair #effects(reads, writes, traps) {
+  return DRE_use4(spelling, s0, "", "", "", msg_buf, fix_buf);
+}
+
+DRE_fix5 :: (s0: string, s1: string, s2: string, s3: string, s4: string, fix_buf: []u8) -> DRE_Repair #effects(reads, writes, traps) {
+  fw := [1]DRE_Writer.[DRE_Writer.{out = fix_buf}];
+  DRE_w_str(fw[..], s0);
+  DRE_w_str(fw[..], s1);
+  DRE_w_str(fw[..], s2);
+  DRE_w_str(fw[..], s3);
+  DRE_w_str(fw[..], s4);
+  if fw[0].overflow { return DRE_Repair.{overflow = true}; }
+  return DRE_Repair.{applied = true, recode = false, fix_len = fw[0].at};
+}
+
+DRE_fix1 :: (s0: string, fix_buf: []u8) -> DRE_Repair #effects(reads, writes, traps) {
+  return DRE_fix5(s0, "", "", "", "", fix_buf);
+}
+
+DRE_repair_e0201 :: (
+  t: string,
+  o: int,
+  wb: int,
+  before: string,
+  we: int,
+  after: string,
+  message: string,
+  msg_buf: []u8,
+  fix_buf: []u8
+) -> DRE_Repair #effects(reads, writes, traps) {
+  if DRE_contains(message, "loop variable") {
+    if after == "in" { return DRE_use4("for in", "for ", before, " in", "", msg_buf, fix_buf); }
+    if DRE_char_after(t, o) == 58 && DRE_char_after(t, o + 1) == 61 {
+      return DRE_use4("for (;;)", "for ", before, " := ...;", "", msg_buf, fix_buf);
+    }
+    return DRE_Repair.{};
+  }
+  stmt := DRE_statement_start(t, wb);
+  has_after := after.count != 0;
+  if stmt && has_after && DRE_in_list(before, DRE_LOCAL_DECL_WORDS[..]) {
+    return DRE_use1(before, before, msg_buf, fix_buf);
+  }
+  if stmt && has_after && DRE_type_word(before) && DRE_char_after(t, we) != 40 {
+    return DRE_use4("TYPE NAME", before, " ", after, "", msg_buf, fix_buf);
+  }
+  if stmt && has_after && DRE_in_list(before, DRE_BRANCH_WORDS[..]) {
+    return DRE_use1(before, before, msg_buf, fix_buf);
+  }
+  if stmt && (before == "loop" || before == "do") && DRE_char_after(t, o) == 123 {
+    return DRE_use1(before, before, msg_buf, fix_buf);
+  }
+  if before == "not" && has_after { return DRE_use1("not", "not", msg_buf, fix_buf); }
+  if after == "and" || after == "or" { return DRE_use1(after, after, msg_buf, fix_buf); }
+  if after == "as" { return DRE_use1("as", "as", msg_buf, fix_buf); }
+  next := DRE_char_after(t, o);
+  if next == 63 { return DRE_use1("?:", "c ? a : b", msg_buf, fix_buf); }
+  n := o;
+  while n < t.count && DRE_space(t[n]) { n += 1; }
+  if n + 1 < t.count && t[n] == 45 && t[n + 1] == 62 {
+    if DRE_char_before(t, n).ch == 41 {
+      return DRE_use1("(T) -> R", "(...) -> R", msg_buf, fix_buf);
+    }
+    return DRE_use1("->", "->", msg_buf, fix_buf);
+  }
+  if DRE_contains(message, "parenthesized type") {
+    return DRE_use1("(T) -> R", "(name: T) -> R", msg_buf, fix_buf);
+  }
+  cb := DRE_char_before(t, o);
+  if cb.ch == 41 && (DRE_word_char(next) || next == 40) {
+    isp := DRE_word_before(t, cb.pos);
+    inner := t[isp.lo..<isp.hi];
+    ob := DRE_char_before(t, isp.lo);
+    if inner.count != 0 && ob.ch == 40 {
+      lc := DRE_char_before(t, ob.pos).ch;
+      lw_sp := DRE_word_before(t, ob.pos);
+      if lc == 61 || lc == 40 || lc == 44 || t[lw_sp.lo..<lw_sp.hi] == "return" {
+        return DRE_use4("(T) x", "(", inner, ") ", after, msg_buf, fix_buf);
+      }
+    }
+  }
+  ls := o;
+  while ls > 0 && t[ls - 1] != 10 { ls -= 1; }
+  head := t[ls..<o];
+  if DRE_contains(message, "to start a block, found '") && has_after &&
+     (DRE_contains(head, "if ") || DRE_contains(head, "while ")) {
+    return DRE_fix1("a block always has braces: if c { ... }", fix_buf);
+  }
+  return DRE_Repair.{};
+}
+
+DRE_at :: (t: string, o: int, ch: u8) -> bool #effects(reads, traps) {
+  return o < t.count && t[o] == ch;
+}
+
+DRE_repair_e0205 :: (
+  t: string,
+  o: int,
+  msg_buf: []u8,
+  fix_buf: []u8
+) -> DRE_Repair #effects(reads, writes, traps) {
+  if DRE_at(t, o, 43) && ((o > 0 && t[o - 1] == 43) || DRE_at(t, o + 1, 43)) {
+    return DRE_use1("++", "++", msg_buf, fix_buf);
+  }
+  cb := DRE_char_before(t, o);
+  if cb.ch == 45 && cb.pos > 0 && t[cb.pos - 1] == 45 {
+    return DRE_use1("--", "--", msg_buf, fix_buf);
+  }
+  if DRE_at(t, o, 61) && o >= 2 {
+    prev := t[o - 1];
+    if (prev == 38 || prev == 124) && t[o - 2] == prev {
+      sp := ifx prev == 38 then "&&=" else "||=";
+      return DRE_use1(sp, sp, msg_buf, fix_buf);
+    }
+    if prev == 61 && (t[o - 2] == 61 || t[o - 2] == 33) {
+      sp := ifx t[o - 2] == 61 then "===" else "!==";
+      return DRE_use1(sp, sp, msg_buf, fix_buf);
+    }
+  }
+  if o + 1 < t.count && (t[o] == 38 || t[o] == 42) && DRE_word_char(t[o + 1]) && !(o > 0 && t[o - 1] == t[o]) {
+    wsp := DRE_word_after(t, o + 1);
+    op_s := ifx t[o] == 38 then "&" else "*";
+    sp := ifx t[o] == 38 then "&x" else "*p";
+    return DRE_use4(sp, op_s, t[wsp.lo..<wsp.hi], "", "", msg_buf, fix_buf);
+  }
+  return DRE_Repair.{};
+}
+
+DRE_idiom_repair :: (
+  t: string,
+  o: int,
+  code: string,
+  message: string,
+  msg_buf: []u8,
+  fix_buf: []u8
+) -> DRE_Repair #export_c #effects(reads, writes, traps) {
+  if o < 0 || o > t.count { return DRE_Repair.{}; }
+  bsp := DRE_word_before(t, o);
+  before := t[bsp.lo..<bsp.hi];
+  asp := DRE_word_after(t, o);
+  after := t[asp.lo..<asp.hi];
+  name := DRE_quoted(message);
+  if code == "E0201" {
+    return DRE_repair_e0201(t, o, bsp.lo, before, asp.hi, after, message, msg_buf, fix_buf);
+  }
+  if code == "E0205" {
+    return DRE_repair_e0205(t, o, msg_buf, fix_buf);
+  }
+  if code == "E0108" {
+    if DRE_at(t, o, 126) { return DRE_use1("~", "~", msg_buf, fix_buf); }
+    return DRE_Repair.{};
+  }
+  if code == "E0208" && before == "for" {
+    if DRE_at(t, o, 40) { return DRE_use1("for (;;)", "for (", msg_buf, fix_buf); }
+    if o < t.count && t[o] >= 48 && t[o] <= 57 { return DRE_use1("for 0..n", "for 0..n", msg_buf, fix_buf); }
+    return DRE_Repair.{};
+  }
+  if code == "E0213" {
+    if DRE_in_list(after, DRE_TOP_WORDS[..]) { return DRE_use1(after, after, msg_buf, fix_buf); }
+    if DRE_in_list(after, DRE_TOP_STATIC_WORDS[..]) { return DRE_use1("static", after, msg_buf, fix_buf); }
+    if DRE_type_word(after) {
+      sp2 := DRE_word_after(t, asp.hi);
+      second := t[sp2.lo..<sp2.hi];
+      if second.count != 0 && DRE_char_after(t, sp2.hi) == 40 {
+        return DRE_use4("TYPE NAME(", after, " ", second, "(", msg_buf, fix_buf);
+      }
+    }
+    return DRE_Repair.{};
+  }
+  if code == "E0210" {
+    if DRE_at(t, o, 35) {
+      dsp := DRE_word_after(t, o + 1);
+      dir := t[dsp.lo..<dsp.hi];
+      if dir == "include" { return DRE_use1("#include", "#include", msg_buf, fix_buf); }
+      if dir == "define" { return DRE_use1("#define", "#define", msg_buf, fix_buf); }
+    }
+    return DRE_Repair.{};
+  }
+  if code == "E0204" {
+    if name == "for" { return DRE_use1("for 0..n", "for 0..n", msg_buf, fix_buf); }
+    if DRE_in_list(name, DRE_E0204_WORDS[..]) { return DRE_use1(name, name, msg_buf, fix_buf); }
+    return DRE_Repair.{};
+  }
+  if code == "E0315" {
+    if DRE_in_list(name, DRE_E0315_WORDS[..]) { return DRE_use1(name, name, msg_buf, fix_buf); }
+    if name.count == 0 { return DRE_Repair.{}; }
+    return DRE_fix5("find where it is declared: coax vocab ", name, "", "", "", fix_buf);
+  }
+  if code == "E0302" {
+    if DRE_type_word(name) || name == "str" {
+      ur := DRE_use1(name, name, msg_buf, fix_buf);
+      if ur.applied || ur.overflow { return ur; }
+    }
+    if name.count == 0 { return DRE_Repair.{}; }
+    return DRE_fix5("find where it is declared: coax vocab ", name, "", "", "", fix_buf);
+  }
+  if code == "E0202" && DRE_at(t, o, 41) && DRE_char_before(t, o).ch == 40 {
+    return DRE_use1("(T) -> R", "() -> R", msg_buf, fix_buf);
+  }
+  if code == "E0306" {
+    if name == "_" {
+      return DRE_fix1("'_' only drops a value: _ = e; or _ := e;. It is not a variable, so it can't be read or updated", fix_buf);
+    }
+    if DRE_in_list(name, DRE_E0306_WORDS[..]) { return DRE_use1(name, name, msg_buf, fix_buf); }
+    if DRE_in_list(name, DRE_INTRINSIC_WORDS[..]) && DRE_char_after(t, o + name.count) != 40 {
+      return DRE_fix5("'", name, "' is the intrinsic ", name, "(...), so it can't name a local: rename the local", fix_buf);
+    }
+    return DRE_Repair.{};
+  }
+  if code == "E0384" {
+    if name == "console" { return DRE_use1("console", "console.log", msg_buf, fix_buf); }
+    rest_off := o + name.count;
+    for i: 0..<5 {
+      p := DRE_METHOD_PREFIXES[i];
+      if rest_off + p.count <= t.count && t[rest_off..<rest_off + p.count] == p {
+        return DRE_use4(DRE_METHOD_SPELLINGS[i], name, p, ")", "", msg_buf, fix_buf);
+      }
+    }
+    return DRE_Repair.{};
+  }
+  return DRE_Repair.{};
+}
+
+DRE_buf_eq :: (buf: [] const u8, n: int, s: string) -> bool #effects(reads, traps) {
+  if n != s.count { return false; }
+  for i: 0..<n {
+    if buf[i] != s[i] { return false; }
+  }
+  return true;
+}
+
+DRE_buf_has :: (buf: [] const u8, needle: string) -> bool #effects(reads, traps) {
+  if needle.count > buf.count { return false; }
+  lim := buf.count - needle.count + 1;
+  for i: 0..<lim {
+    if DRE_buf_eq(buf[i..<i + needle.count], needle.count, needle) { return true; }
+  }
+  return false;
+}
+
+#test "explain_render_and_helpers" {
+  #assert DRE_error_count() == 279;
+  #assert DRE_error_at(-1).code == "";
+  #assert DRE_error_at(0).code == "E0101";
+  #assert DRE_error_at(278).code == "E0993";
+  #assert DRE_error_at(279).code == "";
+  #assert DRE_idiom_count() == 97;
+  #assert DRE_idiom_at(-1).spelling == "";
+  #assert DRE_idiom_at(0).spelling == "let";
+  #assert DRE_idiom_at(96).spelling == "void";
+  #assert DRE_idiom_at(97).spelling == "";
+
+  small: [3]u8;
+  #assert DRE_buf_eq(small[..], 0, "");
+  #assert !DRE_buf_eq(small[..], 1, "");
+  small[0] = 65;
+  small[1] = 66;
+  small[2] = 67;
+  #assert !DRE_buf_eq(small[..], 1, "B");
+  #assert DRE_buf_eq(small[..], 1, "A");
+  #assert !DRE_buf_has(small[0..<2], "ABC");
+  #assert DRE_buf_has(small[..], "ABC");
+  #assert DRE_buf_has(small[..], "BC");
+  #assert !DRE_buf_has(small[..], "BD");
+
+  #assert DRE_stage_header(48) == "Other stages";
+  #assert DRE_stage_header(49) == "E01xx: lexer";
+  #assert DRE_stage_header(50) == "E02xx: parser";
+  #assert DRE_stage_header(51) == "E03xx: checker";
+  #assert DRE_stage_header(52) == "E04xx: compile-time evaluation";
+  #assert DRE_stage_header(53) == "E05xx: proto imports";
+  #assert DRE_stage_header(54) == "E06xx: source units";
+  #assert DRE_stage_header(55) == "E07xx: device code";
+  #assert DRE_stage_header(56) == "E08xx: generic structs";
+  #assert DRE_stage_header(57) == "E09xx: tagged values and effect declarations";
+
+  #assert DRE_word_before("  ", 2).lo == 0 && DRE_word_before("  ", 2).hi == 0;
+  #assert DRE_char_after(" ?", 0) == 63;
+  #assert DRE_char_after("   ?", 0) == 63;
+  #assert DRE_char_after(" ", 0) == 0;
+  #assert DRE_char_before("  ", 2).ch == 0;
+  #assert DRE_statement_start("a\n  b", 4);
+  #assert !DRE_statement_start("a\x0b  b", 4);
+  #assert DRE_quoted("'a'") == "a";
+  #assert DRE_quoted("''a'") == "";
+
+  #assert !DRE_word_char(96);
+  #assert DRE_word_char(97);
+  #assert DRE_word_char(122);
+  #assert !DRE_word_char(123);
+  #assert !DRE_word_char(64);
+  #assert DRE_word_char(65);
+  #assert DRE_word_char(90);
+  #assert !DRE_word_char(91);
+  #assert !DRE_word_char(47);
+  #assert DRE_word_char(48);
+  #assert DRE_word_char(57);
+  #assert !DRE_word_char(58);
+  #assert DRE_word_char(95);
+  #assert !DRE_word_char(45);
+
+  #assert DRE_space(32);
+  #assert DRE_space(9);
+  #assert DRE_space(10);
+  #assert DRE_space(13);
+  #assert !DRE_space(65);
+
+  #assert !DRE_contains("ab", "abc");
+  #assert DRE_contains("abc", "abc");
+  #assert DRE_contains("xabc", "abc");
+  #assert !DRE_contains("xabd", "abc");
+  #assert DRE_quoted("no quotes") == "";
+  #assert DRE_quoted("unclosed 'abc") == "";
+  #assert DRE_quoted("say 'hi' ok") == "hi";
+
+  wbuf: [2]u8;
+  wr := [1]DRE_Writer.[DRE_Writer.{out = wbuf[..]}];
+  DRE_w_byte(wr[..], 65);
+  DRE_w_byte(wr[..], 66);
+  #assert !wr[0].overflow && wr[0].at == 2;
+  DRE_w_byte(wr[..], 67);
+  #assert wr[0].overflow && wr[0].at == 2;
+  DRE_w_byte(wr[..], 68);
+  DRE_w_str(wr[..], "x");
+  #assert wr[0].overflow && wr[0].at == 2;
+
+  wr2 := [1]DRE_Writer.[DRE_Writer.{out = wbuf[..]}];
+  DRE_w_str(wr2[..], "ab");
+  #assert !wr2[0].overflow && wr2[0].at == 2;
+  DRE_w_str(wr2[..], "c");
+  #assert wr2[0].overflow;
+
+  mbuf: [128]u8;
+  fbuf: [128]u8;
+  #assert !DRE_use1("not-an-idiom", "x", mbuf[..], fbuf[..]).applied;
+  tiny: [2]u8;
+  #assert DRE_use1("let", "let", tiny[..], fbuf[..]).overflow;
+  #assert DRE_use1("let", "let", mbuf[..], tiny[..]).overflow;
+  #assert DRE_fix1("abcdef", tiny[..]).overflow;
+
+  ebuf: [131072]u8;
+  r_usage := DRE_explain_render(false, false, "", ebuf[..]);
+  #assert r_usage.status == 2 && r_usage.written == 0;
+  r_miss := DRE_explain_render(false, false, "E9999", ebuf[..]);
+  #assert r_miss.status == 1 && r_miss.written == 0;
+  r_one := DRE_explain_render(false, false, "E0302", ebuf[..]);
+  #assert r_one.status == 0 && DRE_buf_eq(ebuf[..], r_one.written,
+    "E0302: unknown type\n  No built-in type, struct or enum has this name.\n");
+  #assert DRE_explain_render(false, false, "E0302", ebuf[0..<r_one.written - 1]).status == -1;
+  #assert DRE_explain_render(false, false, "E0302", ebuf[0..<r_one.written]).status == 0;
+  r_all := DRE_explain_render(true, false, "", ebuf[..]);
+  #assert r_all.status == 0 && DRE_buf_eq(ebuf[0..<6], 6, "E0101:");
+  r_md := DRE_explain_render(true, true, "", ebuf[..]);
+  #assert r_md.status == 0;
+  md_s := ebuf[0..<r_md.written];
+  pre := "\n## E01xx: lexer\n\n| Code | Meaning | What to do |\n| --- | --- | --- |\n| `E0101` | block comment is never closed | A /*";
+  #assert DRE_buf_eq(ebuf[0..<pre.count], pre.count, pre);
+  #assert DRE_buf_has(md_s, "\n## E02xx: parser\n");
+  #assert DRE_buf_has(md_s, "\n## E09xx: tagged values and effect declarations\n");
+  #assert DRE_buf_has(md_s, "read\\|write");
+  #assert !DRE_buf_has(ebuf[20..<r_md.written], "## E01xx: lexer");
+  #assert DRE_buf_eq(ebuf[r_md.written - 3..<r_md.written], 3, " |\n");
+  #assert DRE_explain_render(true, true, "", ebuf[0..<r_md.written - 1]).status == -1;
+}
+
+#test "idiom_repair_branches" {
+  mb: [256]u8;
+  fb: [256]u8;
+
+  #assert !DRE_idiom_repair("abc", -1, "E0201", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("abc", 4, "E0201", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("abc", 0, "E9999", "", mb[..], fb[..]).applied;
+
+  // E0201 loop variable
+  r := DRE_idiom_repair("for x in xs", 6, "E0201", "expected ':' after loop variable", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'for x in' is not Coax: a loop names its variable, then ':'");
+  r = DRE_idiom_repair("for i :=", 6, "E0201", "expected ':' after loop variable", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'for i := ...;' is not Coax: a loop runs over a half-open range or a collection");
+  #assert !DRE_idiom_repair("for i :", 6, "E0201", "expected ':' after loop variable", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("for i x=", 6, "E0201", "expected ':' after loop variable", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("for i :x=", 6, "E0201", "expected ':' after loop variable", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("for i = 0;", 6, "E0201", "expected ':' after loop variable", mb[..], fb[..]).applied;
+
+  // E0201 statement start & local decls / type / branch / loop
+  r = DRE_idiom_repair("  let x = 1;", 6, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "x := 1;  or  x: int = 1;");
+  r = DRE_idiom_repair("\tlet x = 1;", 5, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("a;\nlet x = 1;", 7, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("{ let x = 1; }", 6, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("if c { } elif b { }", 14, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "if a { } else if b { }");
+  r = DRE_idiom_repair("a; mut x = 1;", 7, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  #assert !DRE_idiom_repair("x + let y", 8, "E0201", "expected ';'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("let ", 4, "E0201", "expected ';'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("y = int x", 7, "E0201", "expected ';'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("int ", 4, "E0201", "expected ';'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("y = elif x", 8, "E0201", "expected ';'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("elif ", 5, "E0201", "expected ';'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("y = loop {", 8, "E0201", "expected ';'", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("int x = 1;", 4, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'int x' is not Coax: the type follows the name");
+  #assert !DRE_idiom_repair("int x(1);", 4, "E0201", "expected ';'", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("loop { }", 5, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("do { }", 3, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  #assert !DRE_idiom_repair("loop x", 5, "E0201", "expected ';'", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("if not b", 7, "E0201", "expected '{'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "!b");
+  #assert !DRE_idiom_repair("if not ", 7, "E0201", "expected '{'", mb[..], fb[..]).applied;
+  r = DRE_idiom_repair("a and b", 2, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "a && b");
+  r = DRE_idiom_repair("a or b", 2, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "a || b");
+  r = DRE_idiom_repair("x as int", 2, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("c ? a : b", 2, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'c ? a : b' is not Coax: the conditional expression is ifx");
+
+  r = DRE_idiom_repair("f: (int) -> int", 8, "E0201", "expected type", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'(...) -> R' is not Coax: a procedure is not a value, so there is no procedure type; pass an enum that names the choice and branch on it");
+  r = DRE_idiom_repair("p->", 1, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "x.f");
+  #assert !DRE_idiom_repair("p-", 1, "E0201", "expected ';'", mb[..], fb[..]).applied;
+  r = DRE_idiom_repair("(int)", 4, "E0201", "parenthesized type is not valid", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'(name: T) -> R' is not Coax: a procedure is not a value, so there is no procedure type; pass an enum that names the choice and branch on it");
+
+  // (T) x casts
+  r = DRE_idiom_repair("y = (t) x;", 8, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'(t) x' is not Coax: convert with cast(T) x");
+  r = DRE_idiom_repair("f((int) (a))", 8, "E0201", "expected ')'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("f(1, (int) x)", 11, "E0201", "expected ')'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("return (int) x;", 13, "E0201", "expected ';'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  #assert !DRE_idiom_repair("y = (int] x;", 10, "E0201", "expected ';'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("foo(int) x;", 9, "E0201", "expected ';'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("y = () x;", 7, "E0201", "expected ';'", mb[..], fb[..]).applied;
+
+  // Braceless if / while
+  r = DRE_idiom_repair("a;\nif c x();", 8, "E0201", "expected '{' to start a block, found 'x'", mb[..], fb[..]);
+  #assert r.applied && !r.recode && DRE_buf_eq(fb[..], r.fix_len, "a block always has braces: if c { ... }");
+  r = DRE_idiom_repair("while c x();", 8, "E0201", "expected '{' to start a block, found 'x'", mb[..], fb[..]);
+  #assert r.applied && !r.recode;
+  #assert !DRE_idiom_repair("if a {}\nfoo x();", 12, "E0201", "expected '{' to start a block, found 'x'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("if c ;", 5, "E0201", "expected '{' to start a block, found ';'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("if c x();", 5, "E0201", "expected ';'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("for c x();", 6, "E0201", "expected '{' to start a block, found 'x'", mb[..], fb[..]).applied;
+}
+
+#test "idiom_repair_other_codes" {
+  mb: [256]u8;
+  fb: [256]u8;
+
+  // E0205
+  r := DRE_idiom_repair("x++", 1, "E0205", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "x += 1;");
+  r = DRE_idiom_repair("++", 1, "E0205", "", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  #assert !DRE_idiom_repair("+", 0, "E0205", "", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("--", 2, "E0205", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "x -= 1;");
+  #assert !DRE_idiom_repair("-;", 1, "E0205", "", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("&&=", 2, "E0205", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "b = b && c;");
+  r = DRE_idiom_repair("||=", 2, "E0205", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "b = b || c;");
+  #assert !DRE_idiom_repair("&x=", 2, "E0205", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("b &|= c", 4, "E0205", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("&=", 1, "E0205", "", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("===", 2, "E0205", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "a == b");
+  r = DRE_idiom_repair("!==", 2, "E0205", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(fb[..], r.fix_len, "a != b");
+  #assert !DRE_idiom_repair("=x=", 2, "E0205", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("a <== b", 4, "E0205", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("==", 1, "E0205", "", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("&a", 0, "E0205", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'&a' is not Coax: there are no pointers or address-of");
+  r = DRE_idiom_repair("*p", 0, "E0205", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'*p' is not Coax: there are no pointers or dereference");
+  #assert !DRE_idiom_repair("&&a", 1, "E0205", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("&", 0, "E0205", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("&+", 0, "E0205", "", mb[..], fb[..]).applied;
+
+  // E0108, E0208, E0213, E0210, E0204, E0315, E0302, E0202, E0306, E0384
+  r = DRE_idiom_repair("~x", 0, "E0108", "", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  #assert !DRE_idiom_repair("@x", 0, "E0108", "", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("for (i=0)", 4, "E0208", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'for (' is not Coax: a loop runs over a half-open range or a collection");
+  r = DRE_idiom_repair("for 0..9", 4, "E0208", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'for 0..n' is not Coax: a loop names its counter, and ranges are half-open");
+  r = DRE_idiom_repair("for 9..10", 4, "E0208", "", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  #assert !DRE_idiom_repair("for ", 4, "E0208", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("for /", 4, "E0208", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("for : 9", 4, "E0208", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("while (1)", 6, "E0208", "", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("fn add()", 0, "E0213", "", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("const N = 1;", 0, "E0213", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'const' is not Coax: a constant is 'N :: value;'; there are no global variables");
+  r = DRE_idiom_repair("int f()", 0, "E0213", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'int f(' is not Coax: a procedure is 'name :: (parameters) -> result { }'");
+  #assert !DRE_idiom_repair("int ()", 0, "E0213", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("int main;", 0, "E0213", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("int ", 0, "E0213", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("weird x", 0, "E0213", "", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("#include <x>", 0, "E0210", "", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("#define X 1", 0, "E0210", "", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  #assert !DRE_idiom_repair("#pragma", 0, "E0210", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("include", 0, "E0210", "", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("for", 0, "E0204", "keyword 'for'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("it", 0, "E0204", "bad 'it'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  #assert !DRE_idiom_repair("foo", 0, "E0204", "bad 'foo'", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("printf()", 0, "E0315", "undeclared 'printf'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("myfn()", 0, "E0315", "undeclared 'myfn'", mb[..], fb[..]);
+  #assert r.applied && !r.recode && DRE_buf_eq(fb[..], r.fix_len, "find where it is declared: coax vocab myfn");
+  #assert !DRE_idiom_repair("myfn()", 0, "E0315", "no quote", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("String", 0, "E0302", "unknown type 'String'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  #assert DRE_idiom_repair("String", 0, "E0302", "unknown type 'String'", mb[0..<2], fb[..]).overflow;
+  r = DRE_idiom_repair("str", 0, "E0302", "unknown type 'str'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("int", 0, "E0302", "unknown type 'int'", mb[..], fb[..]);
+  #assert r.applied && !r.recode && DRE_buf_eq(fb[..], r.fix_len, "find where it is declared: coax vocab int");
+  r = DRE_idiom_repair("let", 0, "E0302", "unknown type 'let'", mb[..], fb[..]);
+  #assert r.applied && !r.recode && DRE_buf_eq(fb[..], r.fix_len, "find where it is declared: coax vocab let");
+  #assert !DRE_idiom_repair("int32_t", 0, "E0302", "no quote", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("() -> int", 1, "E0202", "", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'() -> R' is not Coax: a procedure is not a value, so there is no procedure type; pass an enum that names the choice and branch on it");
+  #assert !DRE_idiom_repair("() -> int", 1, "E9999", "", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("x) -> int", 1, "E0202", "", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("_ + 1", 0, "E0306", "undeclared '_'", mb[..], fb[..]);
+  #assert r.applied && !r.recode && DRE_buf_eq(fb[..], r.fix_len, "'_' only drops a value: _ = e; or _ := e;. It is not a variable, so it can't be read or updated");
+  r = DRE_idiom_repair("None", 0, "E0306", "undeclared 'None'", mb[..], fb[..]);
+  #assert r.applied && r.recode;
+  r = DRE_idiom_repair("len + 1", 0, "E0306", "undeclared 'len'", mb[..], fb[..]);
+  #assert r.applied && !r.recode && DRE_buf_eq(fb[..], r.fix_len, "'len' is the intrinsic len(...), so it can't name a local: rename the local");
+  r = DRE_idiom_repair("le", 0, "E0306", "undeclared 'len'", mb[..], fb[..]);
+  #assert r.applied && !r.recode;
+  #assert !DRE_idiom_repair("len(x)", 0, "E0306", "undeclared 'len'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("foo", 0, "E0306", "undeclared 'foo'", mb[..], fb[..]).applied;
+
+  r = DRE_idiom_repair("console.log(1)", 0, "E0384", "on 'console'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'console.log' is not Coax: print formats each % with the next value, from #import \"Basic\";");
+  r = DRE_idiom_repair("y = xs.len(", 4, "E0384", "on 'xs'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'xs.len()' is not Coax: there are no methods; a length is .count");
+  r = DRE_idiom_repair("xs.push(1)", 0, "E0384", "on 'xs'", mb[..], fb[..]);
+  #assert r.applied && r.recode && DRE_buf_eq(mb[..], r.msg_len, "'xs.push()' is not Coax: fixed arrays do not grow; coax/lib/bounded.coax keeps a count in caller-owned storage");
+  #assert !DRE_idiom_repair("xs.pop(1)", 0, "E0384", "on 'xs'", mb[..], fb[..]).applied;
+  #assert !DRE_idiom_repair("x", 0, "E0384", "on 'xs'", mb[..], fb[..]).applied;
+}

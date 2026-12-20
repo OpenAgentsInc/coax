@@ -848,7 +848,7 @@
       ],
       "source": [
         "coax/src/serve.cpp",
-        "coax/src/skeleton.cpp",
+        "coax/lib/compiler/driver/skeleton.coax",
         "coax/tests/serve.coax"
       ],
       "qualified_targets": [

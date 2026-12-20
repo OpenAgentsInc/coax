@@ -46,6 +46,11 @@
 #load "verify.coax";
 #load "emit-c.coax";
 #load "driver.coax";
+#load "driver/errors.coax";
+#load "driver/proto.coax";
+#load "driver/compat.coax";
+#load "driver/query.coax";
+#load "driver/skeleton.coax";
 #load "passes/concurrency-pass.coax";
 #load "passes/effects-facts.coax";
 #load "passes/effects-render.coax";

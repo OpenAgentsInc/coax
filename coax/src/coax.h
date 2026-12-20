@@ -259,28 +259,9 @@ constexpr uint64_t MAX_TRAVERSAL_LIMIT = UINT64_C(68719476736);  // 2^36, 512 ti
 // once that reporting stopped there.
 bool error_limit();
 
-// Explanations for every error code, shared by `coax explain` and the book.
-struct ErrorInfo {
-  const char *code;
-  const char *title;
-  const char *explanation;
-};
-extern const ErrorInfo ERRORS[];
-extern const int32_t ERROR_COUNT;
-
-// Idiom repairs (errors.cpp): a spelling an agent brings from C, C++, Rust,
-// Go, JavaScript, Python or Jai, what Coax does instead, and the Coax
-// spelling. coax/web/vocab.coax reads the same rows.
-struct Idiom {
-  const char *spelling;
-  const char *note;
-  const char *fix;
-};
-extern const Idiom IDIOMS[];
-extern const int32_t IDIOM_COUNT;
-// What error_at reports in place of a diagnostic that a foreign spelling
-// caused. recode: report E0225 (a spelling from another language) with
-// message and fix; otherwise keep the code and message and add fix.
+// Idiom repairs (lib/compiler/driver/errors.coax): a spelling an agent brings
+// from C, C++, Rust, Go, JavaScript, Python or Jai, what Coax does instead,
+// and the Coax spelling. coax/web/vocab.coax reads the same rows.
 struct IdiomRepair {
   bool recode = false;
   std::string message, fix;
@@ -335,14 +316,14 @@ std::string compiler_executable_hash();
 std::string const_cache_compiler_hash();
 bool const_cache_read(const std::string &key, std::string *out);
 void const_cache_write(const std::string &key, const std::string &data);
-// The last compiles of an entry unit whose type check passed (skeleton.cpp),
+// The last compiles of an entry unit whose type check passed (driver/skeleton.coax),
 // newest first; a resident's request keeps the one it made when it ends.
 struct PassedSkeleton;
 std::vector<std::shared_ptr<const PassedSkeleton>> serve_passed(const std::string &entry);
 void serve_keep_passed(const std::string &entry, const std::shared_ptr<const PassedSkeleton> &passed);
 // This process is a resident's request (a compile that may use and add to its memo).
 bool serve_request();
-// A request reported the errors of its changed bodies' check (skeleton.cpp): counted in `coax serve status`.
+// A request reported the errors of its changed bodies' check (driver/skeleton.coax): counted in `coax serve status`.
 void serve_answered();
 // A child a request forked for a side computation: it reports nothing and answers no client.
 void serve_detach();

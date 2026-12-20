@@ -37,10 +37,10 @@ class Tools(unittest.TestCase):
     def test_every_error_code_is_explained(self):
         used = set()
         for source in (ROOT / "src").glob("*.cpp"):
-            if source.name == "errors.cpp":
-                continue
             used |= set(re.findall(r'"(E0\d{3})"', source.read_text()))
         for source in (ROOT / "lib").rglob("*.coax"):
+            if source.name == "errors.coax" and source.parent.name == "driver":
+                continue
             # A negated SM_diagnostic argument is a stand-in for "not this
             # code" and is never reported. Only that argument is skipped; any
             # other use of a code, E0000 included, needs an explanation.

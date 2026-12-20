@@ -30,9 +30,10 @@ compare() {  # compare ROOT: build stage0 from ROOT's seeds, emit, compare
     printf ')COAX_FP";\n'
   } > "$w/proto_runtime.inc"
   local objs=()
-  for s in budget check-domains profiles mutation-schedule lexer parser checker sources; do
+  for s in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass; do
     "${CC:-cc}" -std=c11 -O1 -c "bootstrap/$s.c" -o "$w/seed-$s.o" & objs+=("$w/seed-$s.o")
   done
+  "${CC:-cc}" -std=c11 -O1 -c src/host_shim.c -o "$w/host_shim.o" & objs+=("$w/host_shim.o")
   wait
   "${CXX:-c++}" -std=c++20 -O1 -w -DCOAX_BOOTSTRAP_IMPORTER -I bootstrap -I "$w" -o "$w/stage0" src/main.cpp "${objs[@]}"
   for s in "${seeds[@]}"; do
@@ -40,11 +41,14 @@ compare() {  # compare ROOT: build stage0 from ROOT's seeds, emit, compare
     if cmp -s "bootstrap/$s.c" "$w/$s.c" && cmp -s "bootstrap/$s.h" "$w/$s.h"; then echo "$s: matches"
     else echo "$s: DIFFERS from what stage0 emits"; diff "bootstrap/$s.c" "$w/$s.c" | head -20 || true; rc=1; fi
   done
+  "$w/stage0" c lib/compiler/driver/errors.coax --library --header "$w/errors-pass.h" > "$w/errors-pass.c"
+  if cmp -s bootstrap/errors-pass.c "$w/errors-pass.c" && cmp -s bootstrap/errors-pass.h "$w/errors-pass.h"; then echo "errors-pass: matches"
+  else echo "errors-pass: DIFFERS from what stage0 emits"; diff bootstrap/errors-pass.c "$w/errors-pass.c" | head -20 || true; rc=1; fi
   # checks-c needs the native-check kernels in the final compiler. Stage0
   # remains the seed comparator; it deliberately refuses native check output.
   "$w/stage0" c lib/compiler/compiler.coax --library --header "$w/proto_importer.h" > "$w/proto_importer.c"
   "${CC:-cc}" -std=c11 -O1 -c "$w/proto_importer.c" -o "$w/proto_importer.o"
-  "${CXX:-c++}" -std=c++20 -O1 -w -I "$w" -o "$w/final" src/main.cpp "$w/proto_importer.o"
+  "${CXX:-c++}" -std=c++20 -O1 -w -I "$w" -o "$w/final" src/main.cpp "$w/proto_importer.o" "$w/host_shim.o"
   COAX_TEST_COMPILER="$w/final" python3 tests/strict_math.py || rc=1
   rm -rf "$w"
   return $rc

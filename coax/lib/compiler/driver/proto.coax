@@ -1,0 +1,252 @@
+// Protobuf descriptor import orchestration & diagnostics (R25, #34).
+// Wraps lib/proto/importer.coax and lib/proto/fingerprint.coax so the C11 host
+// performs only file reads and buffer allocation.
+#load "../../proto/fingerprint.coax";
+#load "../../proto/importer.coax";
+#authority;
+
+DRP_Caps :: struct {
+  descriptor: int;
+  runtime: int;
+  source: int;
+  types: int;
+  fields: int;
+  values: int;
+  groups: int;
+  files: int;
+  deps: int;
+  symbols: int;
+  arena_max: int;
+  output: int;
+}
+
+DRP_ReadCheck :: struct {
+  ok: bool;
+  overflow: bool;
+  err_len: int;
+}
+
+DRP_Attempt :: struct {
+  body_len: int;
+  retry_arena: int;
+  error: string;
+}
+
+DRP_Result :: struct {
+  source_len: int;
+  provenance_len: int;
+  sha_len: int;
+  error: string;
+}
+
+DRP_caps :: () -> DRP_Caps #export_c #effects(all) {
+  d := D_capacities();
+  f := F_capacities();
+  return DRP_Caps.{
+    descriptor = f.descriptor,
+    runtime = f.runtime,
+    source = f.source,
+    types = d.types,
+    fields = d.fields,
+    values = d.values,
+    groups = d.groups,
+    files = d.files,
+    deps = d.deps,
+    symbols = d.symbols,
+    arena_max = d.arena,
+    output = d.output,
+  };
+}
+
+DRP_first_arena :: (raw_len: int) -> int #export_c #effects(all) {
+  if raw_len < 0 { return 0; }
+  return D_arena_first(raw_len);
+}
+
+DRP_chunk_fits :: (used: int, chunk: int, cap: int) -> bool #export_c #effects(traps) {
+  return used >= 0 && chunk >= 0 && used <= cap && chunk <= cap - used;
+}
+
+DRP_put2 :: (s0: string, s1: string, out: []u8) -> DRP_ReadCheck #effects(reads, writes, traps) {
+  if s0.count > out.count || s1.count > out.count - s0.count {
+    return DRP_ReadCheck.{overflow = true};
+  }
+  for i: 0..<s0.count { out[i] = s0[i]; }
+  for j: 0..<s1.count { out[s0.count + j] = s1[j]; }
+  return DRP_ReadCheck.{err_len = s0.count + s1.count};
+}
+
+DRP_read_verdict :: (
+  opened: bool,
+  over_budget: bool,
+  io_ok: bool,
+  path: string,
+  err_buf: []u8
+) -> DRP_ReadCheck #export_c #effects(reads, writes, traps) {
+  if !opened || !io_ok {
+    return DRP_put2("cannot read proto descriptor: ", path, err_buf);
+  }
+  if over_budget {
+    return DRP_put2("descriptor byte budget exceeded", "", err_buf);
+  }
+  return DRP_ReadCheck.{ok = true};
+}
+
+DRP_prepare_runtime :: (core_src: string, memory_src: string, runtime_buf: []u8) -> F_Result #export_c #effects(all) {
+  return F_runtime(core_src, memory_src, runtime_buf);
+}
+
+DRP_import_attempt :: (
+  types: []D_Type,
+  enums: []D_Type,
+  fields: []D_Field,
+  values: []D_Value,
+  groups: []string,
+  files: []string,
+  deps: []string,
+  symbols: []string,
+  arena: []u8,
+  output: []u8,
+  raw: string,
+  prefix: string,
+  runtime_src: string
+) -> DRP_Attempt #export_c #effects(all) {
+  state := [1]D_State.[D_State.{
+    types = types,
+    enums = enums,
+    fields = fields,
+    values = values,
+    groups = groups,
+    files = files,
+    deps = deps,
+    arena = arena,
+    output = output,
+    symbols = symbols,
+  }];
+  D_forget(state[..]);
+  n := G_generate(state[..], raw, prefix, runtime_src);
+  retry := D_arena_retry(state[0].error, arena.count);
+  if retry != 0 { return DRP_Attempt.{retry_arena = retry}; }
+  if state[0].error != "" { return DRP_Attempt.{error = state[0].error}; }
+  return DRP_Attempt.{body_len = n};
+}
+
+DRP_import_package :: (
+  raw: string,
+  prefix: string,
+  compiler: string,
+  runtime_src: string,
+  importer_src: string,
+  fingerprint_src: string,
+  body: string,
+  capture_descriptor: bool,
+  source_out: []u8,
+  sha_out: []u8
+) -> DRP_Result #export_c #effects(all) {
+  pkg := F_package(raw, prefix, compiler, runtime_src, importer_src, fingerprint_src, body, source_out);
+  if pkg.error != "" { return DRP_Result.{error = pkg.error}; }
+  if capture_descriptor {
+    if !S_hex(S_hash(raw), sha_out) {
+      return DRP_Result.{error = "cannot record consumed descriptor hash"};
+    }
+    return DRP_Result.{source_len = pkg.written, provenance_len = pkg.provenance, sha_len = 64};
+  }
+  return DRP_Result.{source_len = pkg.written, provenance_len = pkg.provenance};
+}
+
+#test "drp_caps_and_read_checks" {
+  c := DRP_caps();
+  #assert c.descriptor == 8388608 && c.runtime == 1048576 && c.source == 16777216;
+  #assert c.types == 2048 && c.fields == 16384 && c.values == 8192 && c.groups == 65536;
+  #assert c.files == 256 && c.deps == 8192 && c.symbols == 65536 && c.arena_max == 134217728 && c.output == 16777216;
+
+  #assert DRP_first_arena(-1) == 0;
+  #assert DRP_first_arena(0) == 1048576;
+  #assert DRP_first_arena(1) == 1048640;
+
+  #assert DRP_chunk_fits(0, 0, 0);
+  #assert DRP_chunk_fits(3, 7, 10);
+  #assert !DRP_chunk_fits(-1, 0, 10);
+  #assert !DRP_chunk_fits(0, -1, 10);
+  #assert !DRP_chunk_fits(11, 0, 10);
+  #assert !DRP_chunk_fits(4, 7, 10);
+
+  ebuf: [64]u8;
+  v := DRP_read_verdict(true, false, true, "a.pb", ebuf[..]);
+  #assert v.ok && !v.overflow && v.err_len == 0;
+  v = DRP_read_verdict(false, false, true, "a.pb", ebuf[..]);
+  #assert !v.ok && !v.overflow && cast(string)ebuf[0..<v.err_len] == "cannot read proto descriptor: a.pb";
+  v = DRP_read_verdict(true, false, false, "b.pb", ebuf[..]);
+  #assert !v.ok && !v.overflow && cast(string)ebuf[0..<v.err_len] == "cannot read proto descriptor: b.pb";
+  v = DRP_read_verdict(true, true, true, "a.pb", ebuf[..]);
+  #assert !v.ok && !v.overflow && cast(string)ebuf[0..<v.err_len] == "descriptor byte budget exceeded";
+  #assert DRP_read_verdict(true, true, true, "a.pb", ebuf[0..<31]).err_len == 31;
+  #assert DRP_read_verdict(true, true, true, "a.pb", ebuf[0..<30]).overflow;
+  #assert DRP_read_verdict(false, false, true, "abcd", ebuf[0..<34]).err_len == 34;
+  #assert DRP_read_verdict(false, false, true, "abcd", ebuf[0..<33]).overflow;
+}
+
+#test "drp_import_attempt_and_package" {
+  rt_buf: [64]u8;
+  rt := DRP_prepare_runtime("PB_rt\n// @proto-runtime-checks\nx", "PB_mem", rt_buf[..]);
+  #assert rt.error == "" && cast(string)rt_buf[0..<rt.written] == "PB_rt\nPB_mem";
+  #assert DRP_prepare_runtime("missing", "", rt_buf[..]).error == "missing wire runtime check boundary";
+
+  // Minimal valid proto3 descriptor: file "t.proto", package "t", message M { int32 x = 1; }
+  raw_bytes := [38]u8.[10,36,10,7,116,46,112,114,111,116,111,18,1,116,34,14,10,1,77,18,9,10,1,120,24,1,32,1,40,5,98,6,112,114,111,116,111,51];
+  raw := cast(string)raw_bytes[..];
+
+  types: [8]D_Type;
+  enums: [8]D_Type;
+  fields: [16]D_Field;
+  values: [8]D_Value;
+  groups: [16]string;
+  files: [4]string;
+  deps: [4]string;
+  symbols: [64]string;
+  symbols[0] = "P_M";
+  tiny_arena: [2]u8;
+  big_arena: [8192]u8;
+  out_buf: [8192]u8;
+
+  att_retry := DRP_import_attempt(
+    types[..], enums[..], fields[..], values[..], groups[..], files[..], deps[..], symbols[..],
+    tiny_arena[..], out_buf[..], raw, "P", cast(string)rt_buf[0..<rt.written]);
+  #assert att_retry.retry_arena == 134217728 && att_retry.body_len == 0 && att_retry.error == "";
+  #assert symbols[0] == "";
+
+  symbols[0] = "P_M";
+  att_err := DRP_import_attempt(
+    types[..], enums[..], fields[..], values[..], groups[..], files[..], deps[..], symbols[..],
+    big_arena[..], out_buf[..], "", "P", "");
+  #assert att_err.retry_arena == 0 && att_err.body_len == 0 && att_err.error == "no runtime messages in descriptor";
+
+  symbols[0] = "P_M";
+  att_ok := DRP_import_attempt(
+    types[..], enums[..], fields[..], values[..], groups[..], files[..], deps[..], symbols[..],
+    big_arena[..], out_buf[..], raw, "P", cast(string)rt_buf[0..<rt.written]);
+  #assert att_ok.error == "" && att_ok.retry_arena == 0 && att_ok.body_len > 100;
+
+  src_out: [16384]u8;
+  sha_out: [64]u8;
+  pkg_no_sha := DRP_import_package(
+    raw, "P", "coax0", cast(string)rt_buf[0..<rt.written], "imp", "fp",
+    cast(string)out_buf[0..<att_ok.body_len], false, src_out[..], sha_out[0..<0]);
+  #assert pkg_no_sha.error == "" && pkg_no_sha.source_len > pkg_no_sha.provenance_len && pkg_no_sha.provenance_len > 100 && pkg_no_sha.sha_len == 0;
+
+  pkg_sha := DRP_import_package(
+    raw, "P", "coax0", cast(string)rt_buf[0..<rt.written], "imp", "fp",
+    cast(string)out_buf[0..<att_ok.body_len], true, src_out[..], sha_out[..]);
+  #assert pkg_sha.error == "" && pkg_sha.source_len == pkg_no_sha.source_len && pkg_sha.provenance_len == pkg_no_sha.provenance_len && pkg_sha.sha_len == 64;
+  #assert cast(string)sha_out[0..<8] != "00000000";
+
+  pkg_bad_sha := DRP_import_package(
+    raw, "P", "coax0", cast(string)rt_buf[0..<rt.written], "imp", "fp",
+    cast(string)out_buf[0..<att_ok.body_len], true, src_out[..], sha_out[0..<63]);
+  #assert pkg_bad_sha.error == "cannot record consumed descriptor hash" && pkg_bad_sha.source_len == 0;
+
+  pkg_small := DRP_import_package(
+    raw, "P", "coax0", cast(string)rt_buf[0..<rt.written], "imp", "fp",
+    cast(string)out_buf[0..<att_ok.body_len], false, src_out[0..<10], sha_out[..]);
+  #assert pkg_small.error == "fingerprint output budget" && pkg_small.source_len == 0;
+}

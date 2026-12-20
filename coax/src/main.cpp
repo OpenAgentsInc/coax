@@ -39,6 +39,7 @@
 #include "budget.h"
 #include "profiles.h"
 #include "check-domains.h"
+#include "errors-pass.h"
 #else
 #include "proto_importer.h"
 #endif
@@ -150,7 +151,23 @@ template <class F> static void burst(size_t count, size_t grain, F &&work) {
 }  // namespace coax
 
 #include "check.cpp"
-#include "errors.cpp"
+namespace coax {
+bool idiom_repair(const std::string &text, size_t offset, const char *code, const std::string &message, IdiomRepair *out) {
+  if (offset > (size_t)INT64_MAX) return false;
+  const std::string_view cv(code ? code : "");
+  for (size_t cap = 512;; cap *= 2) {
+    std::vector<uint8_t> mb(cap), fb(cap);
+    const auto r = DRE_idiom_repair({text.data(), (int64_t)text.size()}, (int64_t)offset, {cv.data(), (int64_t)cv.size()},
+                                    {message.data(), (int64_t)message.size()}, {mb.data(), (int64_t)cap}, {fb.data(), (int64_t)cap});
+    if (r.overflow) continue;
+    if (!r.applied) return false;
+    out->recode = r.recode;
+    out->message.assign((const char *)mb.data(), (size_t)r.msg_len);
+    out->fix.assign((const char *)fb.data(), (size_t)r.fix_len);
+    return true;
+  }
+}
+}  // namespace coax
 #include "eval.cpp"
 #include "emit_c.cpp"
 #include "native_checks.cpp"
@@ -1451,7 +1468,81 @@ bool emit_wgsl(const File *file, const std::string &functions, bool tree_text, s
 #include "jobs.cpp"
 #include "native_run.cpp"
 #include "verify.cpp"
-#include "proto.cpp"
+namespace coax::proto {
+using View = std::string_view;
+#include "proto_runtime.inc"
+struct Result { std::string source, provenance, error, descriptor_sha256; };
+static Result import_descriptor(View raw, const std::string &prefix, const std::string &compiler, bool capture_descriptor = false) {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)raw; (void)prefix; (void)compiler; (void)capture_descriptor;
+  return {{}, {}, "proto imports are disabled in the build-only stage0 compiler"};
+#else
+  Result result;
+  try {
+    const auto caps = DRP_caps();
+    std::unique_ptr<uint8_t[]> rt(new uint8_t[(size_t)caps.runtime]), out(new uint8_t[(size_t)caps.output]), final_src(new uint8_t[(size_t)caps.source]);
+    uint8_t sha[64];
+    const auto rr = DRP_prepare_runtime({PROTO_CORE_SOURCE, (int64_t)sizeof(PROTO_CORE_SOURCE) - 1},
+                                        {PROTO_MEMORY_SOURCE, (int64_t)sizeof(PROTO_MEMORY_SOURCE) - 1}, {rt.get(), caps.runtime});
+    if (rr.error.count) { result.error.assign(rr.error.data, (size_t)rr.error.count); return result; }
+    const coax_string rt_s{(const char *)rt.get(), rr.written}, raw_s{raw.data(), (int64_t)raw.size()}, pref_s{prefix.data(), (int64_t)prefix.size()};
+    std::vector<coax_t_D_Type> types((size_t)caps.types), enums((size_t)caps.types);
+    std::vector<coax_t_D_Field> fields((size_t)caps.fields);
+    std::vector<coax_t_D_Value> values((size_t)caps.values);
+    std::vector<coax_string> groups((size_t)caps.groups), files((size_t)caps.files), deps((size_t)caps.deps), symbols((size_t)caps.symbols);
+    coax_t_DRP_Attempt att{};
+    for (int64_t asz = DRP_first_arena(raw_s.count); asz > 0; asz = att.retry_arena) {
+      std::unique_ptr<uint8_t[]> arena(new uint8_t[(size_t)asz]);
+      att = DRP_import_attempt({types.data(), caps.types}, {enums.data(), caps.types}, {fields.data(), caps.fields}, {values.data(), caps.values},
+                               {groups.data(), caps.groups}, {files.data(), caps.files}, {deps.data(), caps.deps}, {symbols.data(), caps.symbols},
+                               {arena.get(), asz}, {out.get(), caps.output}, raw_s, pref_s, rt_s);
+    }
+    if (att.error.count) { result.error.assign(att.error.data, (size_t)att.error.count); return result; }
+    const auto pkg = DRP_import_package(raw_s, pref_s, {compiler.data(), (int64_t)compiler.size()}, rt_s,
+                                        {PROTO_IMPORTER_SOURCE, (int64_t)sizeof(PROTO_IMPORTER_SOURCE) - 1},
+                                        {PROTO_FINGERPRINT_SOURCE, (int64_t)sizeof(PROTO_FINGERPRINT_SOURCE) - 1},
+                                        {(const char *)out.get(), att.body_len}, capture_descriptor, {final_src.get(), caps.source}, {sha, 64});
+    if (pkg.error.count) { result.error.assign(pkg.error.data, (size_t)pkg.error.count); return result; }
+    result.source.assign((const char *)final_src.get(), (size_t)pkg.source_len);
+    result.provenance.assign((const char *)final_src.get(), (size_t)pkg.provenance_len);
+    if (capture_descriptor && pkg.sha_len == 64) result.descriptor_sha256.assign((const char *)sha, 64);
+  } catch (const std::bad_alloc &) { result.source.clear(); result.provenance.clear(); result.error = "descriptor allocation failed"; }
+  return result;
+#endif
+}
+static Result import_file(const std::string &path, const std::string &prefix, const std::string &compiler, bool capture_descriptor = false, std::string *raw_out = nullptr) {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)path; (void)raw_out;
+  return import_descriptor({}, prefix, compiler, capture_descriptor);
+#else
+  const auto caps = DRP_caps();
+  auto fail_io = [&](bool opened, bool over, bool io_ok) -> Result {
+    for (size_t cap = 256;; cap *= 2) {
+      std::vector<uint8_t> eb(cap);
+      const auto rv = DRP_read_verdict(opened, over, io_ok, {path.data(), (int64_t)path.size()}, {eb.data(), (int64_t)cap});
+      if (!rv.overflow) return {{}, {}, std::string((const char *)eb.data(), (size_t)rv.err_len)};
+    }
+  };
+  FILE *file = fopen(path.c_str(), "rb");
+  if (!file) return fail_io(false, false, false);
+  std::string raw;
+  char buffer[65536];
+  size_t count;
+  while ((count = fread(buffer, 1, sizeof buffer, file)) != 0) {
+    if (!DRP_chunk_fits((int64_t)raw.size(), (int64_t)count, caps.descriptor)) {
+      fclose(file);
+      return fail_io(true, true, true);
+    }
+    raw.append(buffer, count);
+  }
+  const bool ok = !ferror(file);
+  fclose(file);
+  if (!ok) return fail_io(true, false, false);
+  if (raw_out) *raw_out = raw;
+  return import_descriptor(raw, prefix, compiler, capture_descriptor);
+#endif
+}
+}  // namespace coax::proto
 #include "sources.cpp"
 
 #include <filesystem>
@@ -3892,7 +3983,362 @@ static void check_options(File *file, const EmitOptions &opts, int library) {
   file->execution_profile=std::to_string(opts.profile_identity);
 }
 }  // namespace coax
-#include "skeleton.cpp"
+namespace coax {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+struct PassedSkeleton { std::string options; };
+bool passed_same_options(const PassedSkeleton &a, const PassedSkeleton &b) { return a.options == b.options; }
+std::string passed_record(const std::string &, const PassedSkeleton &) { return {}; }
+std::shared_ptr<const PassedSkeleton> passed_parse(const std::string &, std::string *) { return nullptr; }
+struct SkeletonNow { PassedSkeleton skeleton; bool made = false; };
+struct SkeletonJob {
+  pid_t pid = -1;
+  std::vector<CheckCapture::Error> errors;
+  bool answer(int = 0) { return false; }
+  void stop() {}
+};
+static bool skeleton_off() { return true; }
+static bool skeleton_make(const Source *, const std::vector<Token> &, const std::string &, SkeletonNow *) { return false; }
+static void skeleton_passed(SkeletonNow *, const std::vector<Token> &, const File *) {}
+static void skeleton_start(SkeletonJob *, const Source *, const std::vector<Token> &, const SkeletonNow &, const EmitOptions &, int) {}
+#else
+struct PassedSkeleton {
+  std::string options, units, bytes;
+  std::vector<coax_t_DRS_Item> items;
+  bool settled = false;
+  CheckUsage used;
+};
+static coax_t_DRS_Usage drs_usage_of(const CheckUsage &u) {
+  return {u.nodes, u.input, u.instances, u.instance_limit, u.types, u.type_limit, u.bytes, u.byte_limit};
+}
+bool passed_same_options(const PassedSkeleton &a, const PassedSkeleton &b) {
+  return DRS_same_options({a.options.data(), (int64_t)a.options.size()}, {b.options.data(), (int64_t)b.options.size()});
+}
+std::string passed_record(const std::string &entry, const PassedSkeleton &p) {
+  size_t cap = p.bytes.size() + p.items.size() * 64 + p.units.size() + entry.size() + p.options.size() + 512;
+  for (;; cap *= 2) {
+    std::vector<uint8_t> buf(cap);
+    const auto r = DRS_passed_encode({entry.data(), (int64_t)entry.size()}, {p.options.data(), (int64_t)p.options.size()},
+                                     {p.units.data(), (int64_t)p.units.size()}, p.settled, drs_usage_of(p.used),
+                                     {p.items.data(), (int64_t)p.items.size()}, {p.bytes.data(), (int64_t)p.bytes.size()}, {buf.data(), (int64_t)cap});
+    if (!r.overflow) return r.ok ? std::string((const char *)buf.data(), (size_t)r.written) : std::string();
+  }
+}
+std::shared_ptr<const PassedSkeleton> passed_parse(const std::string &record, std::string *entry) {
+  for (size_t cap = std::max<size_t>(64, record.size() / 48 + 4);; cap *= 2) {
+    auto p = std::make_shared<PassedSkeleton>();
+    p->items.resize(cap);
+    const auto r = DRS_passed_decode({record.data(), (int64_t)record.size()}, {p->items.data(), (int64_t)cap});
+    if (r.overflow) continue;
+    if (!r.ok) return nullptr;
+    p->items.resize((size_t)r.item_count);
+    *entry = std::string(r.entry.data ? r.entry.data : "", (size_t)r.entry.count);
+    p->options.assign(r.options.data ? r.options.data : "", (size_t)r.options.count);
+    p->units.assign(r.units.data ? r.units.data : "", (size_t)r.units.count);
+    p->settled = r.settled;
+    p->used = {r.used.nodes, r.used.input, r.used.instances, r.used.instance_limit, r.used.types, r.used.type_limit, r.used.bytes, r.used.byte_limit};
+    p->bytes.assign(r.bytes.data ? r.bytes.data : "", (size_t)r.bytes.count);
+    return p;
+  }
+}
+static bool skeleton_off() {
+  const char *env = getenv("COAX_SKELETON");
+  return env && DRS_is_off({env, (int64_t)strlen(env)});
+}
+static std::vector<coax_t_DRS_Tok> drs_tokens(const std::vector<Token> &tk) {
+  std::vector<coax_t_DRS_Tok> out(tk.size());
+  for (size_t i = 0; i < tk.size(); i++) {
+    const Token &t = tk[i];
+    uint64_t fbits = 0;
+    memcpy(&fbits, &t.float_value, 8);
+    out[i] = {(uint8_t)t.kind, t.loc.offset, {t.text.data, t.text.count}, t.int_value, fbits, t.float_bits, {t.string_value.data, t.string_value.count}};
+  }
+  return out;
+}
+static std::vector<coax_t_DRS_Decl> drs_decls(const File *file) {
+  std::vector<coax_t_DRS_Decl> out;
+  auto other = [&](Loc loc) {
+    coax_t_DRS_Decl d{};
+    d.kind = 0;
+    d.offset = loc.offset;
+    out.push_back(d);
+  };
+  for (const StructDecl *d : file->structs) if (!d->origin && !is_builtin_meta_struct(d)) other(d->loc);
+  for (const StructDecl *d : file->generic_structs) other(d->loc);
+  for (const EnumDecl *d : file->enums) other(d->loc);
+  for (const UnionDecl *d : file->unions) other(d->loc);
+  for (const ConstDecl *d : file->constants) other(d->loc);
+  for (const CheckDecl *c : file->checks) {
+    const ProcDecl *p = c->proc;
+    const bool hb = p && p->body && p->body->kind == StmtKind::block;
+    coax_t_DRS_Decl d{};
+    d.kind = 1;
+    d.offset = c->loc.offset;
+    d.has_proc = p != nullptr;
+    d.proc_offset = p ? p->loc.offset : 0;
+    d.proc_name = p ? coax_string{p->name.data, p->name.count} : coax_string{nullptr, 0};
+    d.proc_generic = p && (p->generic || p->origin != nullptr);
+    d.proc_foreign = p && p->foreign;
+    d.has_block_body = hb;
+    d.body_offset = hb ? p->body->loc.offset : 0;
+    out.push_back(d);
+  }
+  auto add_proc = [&](const ProcDecl *p) {
+    if (p->origin) return;
+    const bool hb = p->body && p->body->kind == StmtKind::block;
+    coax_t_DRS_Decl d{};
+    d.kind = 2;
+    d.offset = p->loc.offset;
+    d.has_proc = true;
+    d.proc_offset = p->loc.offset;
+    d.proc_name = {p->name.data, p->name.count};
+    d.proc_generic = p->generic;
+    d.proc_foreign = p->foreign;
+    d.has_block_body = hb;
+    d.body_offset = hb ? p->body->loc.offset : 0;
+    out.push_back(d);
+  };
+  for (const ProcDecl *p : file->procs) add_proc(p);
+  for (const ProcDecl *p : file->generics) add_proc(p);
+  return out;
+}
+struct SkeletonNow {
+  std::vector<coax_t_DRS_Range> ranges;
+  PassedSkeleton skeleton;
+  bool made = false;
+};
+static bool skeleton_make(const Source *src, const std::vector<Token> &tk, const std::string &options, SkeletonNow *out) {
+  if (src->units.empty() || tk.empty()) return false;
+  const auto dtk = drs_tokens(tk);
+  std::vector<coax_t_DRS_UnitSpan> spans(src->units.size());
+  for (size_t u = 0; u < src->units.size(); u++) spans[u] = {src->units[u]->begin, src->units[u]->end};
+  std::vector<int64_t> uord(src->units.size());
+  for (size_t rcap = std::max<size_t>(64, tk.size() / 4 + 4);; rcap *= 2) {
+    out->ranges.resize(rcap);
+    const auto sr = DRS_split_items({spans.data(), (int64_t)spans.size()}, {dtk.data(), (int64_t)dtk.size()}, {uord.data(), (int64_t)uord.size()}, {out->ranges.data(), (int64_t)rcap});
+    if (sr.overflow) continue;
+    if (!sr.ok) return false;
+    out->ranges.resize((size_t)sr.count);
+    break;
+  }
+  std::vector<std::string> tpaths(src->units.size());
+  std::vector<coax_t_DRS_UnitMeta> umeta(src->units.size());
+  std::vector<int64_t> loads, atargets;
+  std::vector<bool> cloads;
+  std::vector<coax_string> anames, enames;
+  for (size_t u = 0; u < src->units.size(); u++) {
+    const SourceUnit &su = *src->units[u];
+    tpaths[u] = tree_path(su.canonical);
+    const int64_t ls = (int64_t)loads.size(), as = (int64_t)anames.size(), es = (int64_t)enames.size();
+    for (size_t l = 0; l < su.loads.size(); l++) { loads.push_back(su.loads[l]); cloads.push_back(su.check_loads[l]); }
+    for (const auto &a : su.aliases) { anames.push_back({a.name.data(), (int64_t)a.name.size()}); atargets.push_back(a.target); }
+    for (const auto &e : su.exports) enames.push_back({e.name.data(), (int64_t)e.name.size()});
+    umeta[u] = {{tpaths[u].data(), (int64_t)tpaths[u].size()}, {su.module.data(), (int64_t)su.module.size()}, su.claims, su.authority,
+                ls, (int64_t)su.loads.size(), as, (int64_t)su.aliases.size(), es, (int64_t)su.exports.size()};
+  }
+  std::unique_ptr<bool[]> cl_raw(new bool[std::max<size_t>(1, cloads.size())]);
+  for (size_t i = 0; i < cloads.size(); i++) cl_raw[i] = cloads[i];
+  for (size_t ucap = 1024;; ucap *= 2) {
+    std::vector<uint8_t> ubuf(ucap);
+    const auto ur = DRS_format_units({umeta.data(), (int64_t)umeta.size()}, {loads.data(), (int64_t)loads.size()}, {cl_raw.get(), (int64_t)cloads.size()},
+                                     {anames.data(), (int64_t)anames.size()}, {atargets.data(), (int64_t)atargets.size()}, {enames.data(), (int64_t)enames.size()}, {ubuf.data(), (int64_t)ucap});
+    if (!ur.overflow) { out->skeleton.units.assign((const char *)ubuf.data(), (size_t)ur.written); break; }
+  }
+  out->skeleton.options = options;
+  out->skeleton.items.resize(out->ranges.size());
+  for (size_t bcap = std::max<size_t>(512, dtk.size() * 16);; bcap *= 2) {
+    std::vector<uint8_t> bbuf(bcap);
+    const auto er = DRS_encode_items({dtk.data(), (int64_t)dtk.size()}, {out->ranges.data(), (int64_t)out->ranges.size()},
+                                     {out->skeleton.items.data(), (int64_t)out->skeleton.items.size()}, {bbuf.data(), (int64_t)bcap});
+    if (!er.overflow) { out->skeleton.bytes.assign((const char *)bbuf.data(), (size_t)er.written); break; }
+  }
+  out->made = true;
+  return true;
+}
+static void skeleton_passed(SkeletonNow *now, const std::vector<Token> &tk, const File *file) {
+  const auto dtk = drs_tokens(tk);
+  const auto decls = drs_decls(file);
+  const size_t n = now->ranges.size();
+  std::vector<int64_t> by_item(n);
+  std::vector<uint8_t> claims(n);
+  std::unique_ptr<bool[]> elid(new bool[std::max<size_t>(1, n)]);
+  if (DRS_mark_bodies({dtk.data(), (int64_t)dtk.size()}, {now->ranges.data(), (int64_t)n}, {decls.data(), (int64_t)decls.size()},
+                      {by_item.data(), (int64_t)n}, {claims.data(), (int64_t)n}, {elid.get(), (int64_t)n})) {
+    for (size_t k = 0; k < n; k++) now->skeleton.items[k].elidable = elid[k];
+  }
+  now->skeleton.used = g_check_usage;
+  now->skeleton.settled = true;
+  const uint32_t np = capacity_near_percent();
+  for (const auto &[name, c] : g_capacity) if (DRS_near(c.used, c.limit, np)) now->skeleton.settled = false;
+}
+struct SkeletonJob {
+  pid_t pid = -1;
+  int fd = -1;
+  bool asked = false, definite = false;
+  std::vector<CheckCapture::Error> errors;
+  std::string in;
+  std::chrono::steady_clock::time_point began;
+  ~SkeletonJob() { stop(); }
+  void stop() {
+    if (fd >= 0) { close(fd); fd = -1; }
+    if (pid > 0) { kill(pid, SIGKILL); int st; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {} pid = -1; }
+  }
+  bool answer(int wait_ms = 0) {
+    if (asked) return definite;
+    if (pid <= 0) return false;
+    const bool debug = getenv("COAX_SKELETON_DEBUG") != nullptr;
+    char buffer[1 << 14];
+    for (;;) {
+      pollfd p{fd, POLLIN, 0};
+      const int ready = poll(&p, 1, wait_ms);
+      if (ready < 0 && errno == EINTR) continue;
+      if (ready <= 0) { if (debug) fprintf(stderr, "coax skeleton: no answer yet after %.3f s\n", seconds_since(began)); return false; }
+      const ssize_t n = read(fd, buffer, sizeof buffer);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      in.append(buffer, (size_t)n);
+    }
+    asked = true;
+    close(fd); fd = -1;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    pid = -1;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+    for (size_t ecap = 16;; ecap *= 2) {
+      std::vector<coax_t_DRS_Error> eout(ecap);
+      const auto dr = DRS_decode_child_reply({in.data(), (int64_t)in.size()}, {eout.data(), (int64_t)ecap});
+      if (dr.overflow) continue;
+      if (!dr.ok) return false;
+      for (int64_t i = 0; i < dr.error_count; i++) {
+        const auto &e = eout[(size_t)i];
+        errors.push_back({{(int32_t)e.line, (int32_t)e.col, (int32_t)e.offset},
+                          std::string(e.code.data ? e.code.data : "", (size_t)e.code.count),
+                          std::string(e.message.data ? e.message.data : "", (size_t)e.message.count),
+                          std::string(e.fix.data ? e.fix.data : "", (size_t)e.fix.count)});
+      }
+      if (debug) fprintf(stderr, "coax skeleton: %.*s, read at %.3f s\n", (int)dr.why.count, dr.why.data ? dr.why.data : "", seconds_since(began));
+      return definite = !errors.empty();
+    }
+  }
+};
+[[noreturn]] static void skeleton_child(int out, const Source *src, const std::vector<Token> &tk, const SkeletonNow &now, const PassedSkeleton &was,
+                                        const std::vector<int64_t> &changed, const EmitOptions &opts, int library) {
+  const auto began = std::chrono::steady_clock::now();
+  double parsed = 0;
+  const int null = open("/dev/null", O_RDWR);
+  if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); }
+  auto leave = [&](const std::string &why, const std::vector<coax_t_DRS_Error> &errs) {
+    char took[96];
+    snprintf(took, sizeof took, " (the child took %.3f s, its parse %.3f s)", seconds_since(began), parsed);
+    const std::string full = why + took;
+    for (size_t cap = std::max<size_t>(512, full.size() + errs.size() * 256);; cap *= 2) {
+      std::vector<uint8_t> buf(cap);
+      const auto r = DRS_encode_child_reply({full.data(), (int64_t)full.size()}, {errs.data(), (int64_t)errs.size()}, {buf.data(), (int64_t)cap});
+      if (r.overflow) continue;
+      size_t sent = 0;
+      while (sent < (size_t)r.written) {
+        const ssize_t n = write(out, buf.data() + sent, (size_t)r.written - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        sent += (size_t)n;
+      }
+      _exit(0);
+    }
+  };
+  const std::vector<coax_t_DRS_Error> none;
+  const size_t nr = now.ranges.size();
+  std::vector<uint8_t> is_ch(std::max<size_t>(1, nr), 0);
+  std::vector<int64_t> kidx(std::max<size_t>(1, tk.size()));
+  const int64_t kn = DRS_filter_kept((int64_t)tk.size(), {now.ranges.data(), (int64_t)nr}, {was.items.data(), (int64_t)was.items.size()},
+                                     {changed.data(), (int64_t)changed.size()}, {is_ch.data(), (int64_t)nr}, {kidx.data(), (int64_t)kidx.size()});
+  if (kn < 0) leave("the emptied program does not parse", none);
+  std::vector<Token> kept((size_t)kn);
+  for (int64_t i = 0; i < kn; i++) kept[(size_t)i] = tk[(size_t)kidx[(size_t)i]];
+  Arena arena;
+  File file;
+  if (!parse(&arena, src, kept, &file, opts.development)) leave("the emptied program does not parse", none);
+  parsed = seconds_since(began);
+  check_options(&file, opts, library);
+  const auto dtk = drs_tokens(tk);
+  const auto decls = drs_decls(&file);
+  std::vector<int64_t> by_item(std::max<size_t>(1, nr));
+  std::vector<uint8_t> claims(std::max<size_t>(1, nr));
+  std::unique_ptr<bool[]> elid(new bool[std::max<size_t>(1, nr)]);
+  if (!DRS_mark_bodies({dtk.data(), (int64_t)dtk.size()}, {now.ranges.data(), (int64_t)nr}, {decls.data(), (int64_t)decls.size()},
+                       {by_item.data(), (int64_t)nr}, {claims.data(), (int64_t)nr}, {elid.get(), (int64_t)nr}) ||
+      !DRS_bodies_agree({was.items.data(), (int64_t)was.items.size()}, {elid.get(), (int64_t)nr})) {
+    leave("an item's brace group is no longer a body", none);
+  }
+  CheckCapture capture;
+  g_check_capture = &capture;
+  const bool passed = check(&arena, &file, false);
+  std::vector<coax_t_DRS_CapEntry> caps;
+  for (const auto &[name, c] : g_capacity) caps.push_back({{name.data(), (int64_t)name.size()}, c.used, c.limit});
+  std::vector<coax_t_DRS_Error> cerrs(capture.errors.size()), eout(std::max<size_t>(1, capture.errors.size()));
+  for (size_t i = 0; i < capture.errors.size(); i++) {
+    const auto &e = capture.errors[i];
+    cerrs[i] = {e.loc.line, e.loc.col, e.loc.offset, {e.code.data(), (int64_t)e.code.size()}, {e.message.data(), (int64_t)e.message.size()}, {e.fix.data(), (int64_t)e.fix.size()}};
+  }
+  for (size_t wcap = 512;; wcap *= 2) {
+    std::vector<uint8_t> wbuf(wcap);
+    const auto v = DRS_judge_child(passed, capture.refused, capacity_near_percent(), {caps.data(), (int64_t)caps.size()},
+                                   drs_usage_of(g_check_usage), drs_usage_of(was.used), {dtk.data(), (int64_t)dtk.size()},
+                                   {now.ranges.data(), (int64_t)nr}, {was.items.data(), (int64_t)was.items.size()}, {is_ch.data(), (int64_t)nr},
+                                   (int64_t)changed.size(), kn, {cerrs.data(), (int64_t)cerrs.size()}, {eout.data(), (int64_t)eout.size()}, {wbuf.data(), (int64_t)wcap});
+    if (v.overflow) continue;
+    eout.resize(v.definite ? (size_t)v.error_count : 0);
+    leave(std::string((const char *)wbuf.data(), (size_t)v.why_len), eout);
+  }
+}
+static void skeleton_start(SkeletonJob *job, const Source *src, const std::vector<Token> &tk, const SkeletonNow &now, const EmitOptions &opts, int library) {
+  if (!now.made || skeleton_off()) return;
+  std::shared_ptr<const PassedSkeleton> was;
+  std::vector<int64_t> changed;
+  const bool debug = getenv("COAX_SKELETON_DEBUG") != nullptr;
+  const auto remembered = serve_passed(tree_path(src->units[0]->canonical));
+  if (debug && remembered.empty()) fprintf(stderr, "coax skeleton: no compile of this entry is remembered\n");
+  for (const auto &p : remembered) {
+    changed.resize(std::max<size_t>(1, now.skeleton.items.size()));
+    std::string why;
+    bool ok = false;
+    for (size_t wcap = 256;; wcap *= 2) {
+      std::vector<uint8_t> wbuf(wcap);
+      const auto cr = DRS_changed(p->settled, {p->options.data(), (int64_t)p->options.size()}, {p->units.data(), (int64_t)p->units.size()},
+                                  {p->items.data(), (int64_t)p->items.size()}, {p->bytes.data(), (int64_t)p->bytes.size()},
+                                  {now.skeleton.options.data(), (int64_t)now.skeleton.options.size()}, {now.skeleton.units.data(), (int64_t)now.skeleton.units.size()},
+                                  {now.skeleton.items.data(), (int64_t)now.skeleton.items.size()}, {now.skeleton.bytes.data(), (int64_t)now.skeleton.bytes.size()},
+                                  {changed.data(), (int64_t)changed.size()}, {wbuf.data(), (int64_t)wcap});
+      if (cr.overflow) continue;
+      ok = cr.ok;
+      if (ok) changed.resize((size_t)cr.count);
+      else why.assign((const char *)wbuf.data(), (size_t)cr.why_len);
+      break;
+    }
+    if (ok) { was = p; break; }
+    if (debug) fprintf(stderr, "coax skeleton: a remembered compile is not used: %s\n", why.c_str());
+  }
+  if (debug && was && changed.empty()) fprintf(stderr, "coax skeleton: no body changed\n");
+  if (!was || changed.empty()) return;
+  int ends[2];
+  if (pipe(ends) != 0) return;
+  fflush(stdout);
+  fflush(stderr);
+  const pid_t parent = getpid();
+  const pid_t pid = fork();
+  if (pid < 0) { close(ends[0]); close(ends[1]); return; }
+  if (pid == 0) {
+    close(ends[0]);
+    job_child(parent);
+    serve_detach();
+    skeleton_child(ends[1], src, tk, now, *was, changed, opts, library);
+  }
+  close(ends[1]);
+  fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+  job->pid = pid;
+  job->fd = ends[0];
+  job->began = std::chrono::steady_clock::now();
+}
+#endif
+}  // namespace coax
 namespace coax {
 static bool front_end(const char *path, Source *src, Arena *arena, File *file, const EmitOptions &opts, int library,
                       bool run_checks = true, bool mutation_lowering = false, QueryParsed *parsed = nullptr);
@@ -4247,37 +4693,16 @@ static int explain(int argc, char **argv) {
     else code = argv[i];
   }
   if (!all && !code) return usage();
-  if (markdown) {
-    const char *stage = "";
-    for (int32_t i = 0; i < ERROR_COUNT; i++) {
-      const ErrorInfo &e = ERRORS[i];
-      const char *s = e.code[2] == '1' ? "E01xx: lexer" : e.code[2] == '2' ? "E02xx: parser"
-                    : e.code[2] == '3' ? "E03xx: checker" : e.code[2] == '4' ? "E04xx: compile-time evaluation"
-                    : e.code[2] == '5' ? "E05xx: proto imports" : e.code[2] == '6' ? "E06xx: source units"
-                    : e.code[2] == '7' ? "E07xx: device code" : e.code[2] == '8' ? "E08xx: generic structs"
-                    : e.code[2] == '9' ? "E09xx: tagged values and effect declarations" : "Other stages";
-      if (strcmp(s, stage) != 0) {
-        printf("\n## %s\n\n| Code | Meaning | What to do |\n| --- | --- | --- |\n", s);
-        stage = s;
-      }
-      std::string text = e.explanation;
-      for (size_t at = 0; (at = text.find('|', at)) != std::string::npos; at += 2) text.replace(at, 1, "\\|");
-      printf("| `%s` | %s | %s |\n", e.code, e.title, text.c_str());
-    }
+  const std::string_view cv(code ? code : "");
+  for (size_t cap = 131072;; cap *= 2) {
+    std::vector<uint8_t> buf(cap);
+    const auto r = DRE_explain_render(all, markdown, {cv.data(), (int64_t)cv.size()}, {buf.data(), (int64_t)cap});
+    if (r.status == -1) continue;
+    if (r.status == 2) return usage();
+    if (r.status == 1) { fprintf(stderr, "coax: no error code '%s'\n", code ? code : ""); return 1; }
+    if (r.written > 0) fwrite(buf.data(), 1, (size_t)r.written, stdout);
     return 0;
   }
-  bool found = false;
-  for (int32_t i = 0; i < ERROR_COUNT; i++) {
-    const ErrorInfo &e = ERRORS[i];
-    if (!all && strcmp(e.code, code) != 0) continue;
-    printf("%s: %s\n  %s\n", e.code, e.title, e.explanation);
-    found = true;
-  }
-  if (!found) {
-    fprintf(stderr, "coax: no error code '%s'\n", code);
-    return 1;
-  }
-  return 0;
 }
 
 // The compiler's own sources in a checkout: every regular file under
@@ -4351,9 +4776,246 @@ static int vocab_command(int argc, char **argv) {
   return 2;
 }
 
-#include "query.cpp"
-#include "compat.cpp"
+struct QueryRequest {
+  std::string form, name;
+  bool json = false, fresh = false;
+};
+struct QueryParsed {
+  struct Node { std::string ident; std::vector<const Expr *> kids; };
+  std::map<const Expr *, Node> nodes;
+  void expr(const Expr *e) {
+    if (!e || nodes.count(e)) return;
+    Node &n = nodes[e];
+    if (e->kind == ExprKind::ident) n.ident = to_std(e->text);
+    for (const Expr *k : {e->lhs, e->rhs, e->third}) if (k) n.kids.push_back(k);
+    for (const Expr *k : e->args) n.kids.push_back(k);
+    for (const FieldInit &f : e->fields) if (f.value) n.kids.push_back(f.value);
+    for (const Expr *k : std::vector<const Expr *>(n.kids)) expr(k);
+    type(e->type_expr);
+  }
+  void type(const TypeExpr *t) { for (; t; t = t->elem) expr(t->length); }
+  void stmt(const Stmt *s) {
+    if (!s) return;
+    expr(s->expr); expr(s->expr2); expr(s->target);
+    type(s->type_expr);
+    for (const Stmt *b : s->body) stmt(b);
+    stmt(s->then_); stmt(s->else_);
+  }
+  void proc(const ProcDecl *p) {
+    for (const Param &x : p->params) type(x.type_expr);
+    type(p->ret_expr);
+    stmt(p->body);
+  }
+  void file(const File *f) {
+    for (const StructDecl *d : f->structs) for (const Field &x : d->fields) { type(x.type_expr); expr(x.init); }
+    for (const StructDecl *d : f->generic_structs) for (const Field &x : d->fields) { type(x.type_expr); expr(x.init); }
+    for (const EnumDecl *d : f->enums) for (const EnumMember &m : d->members) expr(m.value);
+    for (const ConstDecl *d : f->constants) expr(d->expr);
+    for (const ProcDecl *d : f->procs) proc(d);
+    for (const ProcDecl *d : f->generics) proc(d);
+    for (const CheckDecl *c : f->checks) if (c->proc) proc(c->proc);
+    for (const Expr *a : f->assertions) expr(a);
+  }
+};
 static void query_snapshot(QueryParsed *parsed, const File *file) { parsed->file(file); }
+
+#ifdef COAX_BOOTSTRAP_IMPORTER
+static int compat_command(int, char **) {
+  fprintf(stderr, "coax: compat is unavailable in the bootstrap compiler\n");
+  return 1;
+}
+static int query_command(const char *, const EmitOptions &, QueryRequest) {
+  fprintf(stderr, "coax: query needs the final compiler, which can hash itself; build-only stage0 cannot\n");
+  return 1;
+}
+#else
+struct CompatSurface {
+  std::vector<uint8_t> arena;
+  std::vector<coax_t_KC_Row> rows;
+  coax_rv_t_KC_Row view() const { return {rows.data(), (int64_t)rows.size()}; }
+};
+static void marshal_drc_val_into(const Value &v, int64_t slot, std::vector<coax_t_DRC_Val> *vals, std::vector<std::string> *strs) {
+  Type t = v.type;
+  if (!t || !t->ck_id) { (*vals)[(size_t)slot].invalid = true; return; }
+  if (t->physical) {
+    if (!v.agg || v.agg->empty()) { (*vals)[(size_t)slot] = {t->ck_id, 0, 0, {nullptr, 0}, -1, 1, true}; return; }
+    const int64_t cs = (int64_t)vals->size();
+    vals->push_back({});
+    marshal_drc_val_into((*v.agg)[0], cs, vals, strs);
+    (*vals)[(size_t)slot] = {t->ck_id, 0, 0, {nullptr, 0}, cs, 1, false};
+    return;
+  }
+  uint64_t bits = v.bits;
+  coax_string sv{nullptr, 0};
+  int64_t cs = 0, cc = 0;
+  bool inv = false;
+  switch (t->kind) {
+    case TypeKind::integer: case TypeKind::enum_: case TypeKind::bool_: case TypeKind::view: case TypeKind::void_: break;
+    case TypeKind::floating: {
+      bits = 0;
+      if (t->bits == 32) { float f = (float)v.f; uint32_t w = 0; memcpy(&w, &f, 4); bits = w; }
+      else memcpy(&bits, &v.f, 8);
+      break;
+    }
+    case TypeKind::string_: {
+      strs->emplace_back(v.s.count ? v.s.data : "", (size_t)v.s.count);
+      sv = {strs->back().data(), (int64_t)strs->back().size()};
+      break;
+    }
+    case TypeKind::struct_: {
+      const int32_t fc = (t->struct_decl && v.agg) ? t->struct_decl->fields.count : 0;
+      cs = (int64_t)vals->size(); cc = fc;
+      vals->resize((size_t)(cs + cc));
+      for (int32_t i = 0; i < fc; i++) marshal_drc_val_into((*v.agg)[(size_t)i], cs + i, vals, strs);
+      break;
+    }
+    case TypeKind::array: {
+      const size_t ac = v.agg ? v.agg->size() : 0;
+      cs = (int64_t)vals->size(); cc = (int64_t)ac;
+      vals->resize((size_t)cs + ac);
+      for (size_t i = 0; i < ac; i++) marshal_drc_val_into((*v.agg)[i], cs + (int64_t)i, vals, strs);
+      break;
+    }
+    case TypeKind::union_: case TypeKind::result: case TypeKind::optional: {
+      if (v.agg && !v.agg->empty()) {
+        cs = (int64_t)vals->size(); cc = 1;
+        vals->push_back({});
+        marshal_drc_val_into((*v.agg)[0], cs, vals, strs);
+      }
+      break;
+    }
+    default: inv = true; break;
+  }
+  (*vals)[(size_t)slot] = {t->ck_id, bits, (int64_t)v.sum_tag, sv, cs, cc, inv};
+}
+static bool surface_load(const char *path, const EmitOptions &opts, CompatSurface *surf, bool require_declarations = true) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) { fprintf(stderr, "coax compat: cannot read '%s'\n", path); return false; }
+  std::string raw((std::istreambuf_iterator<char>(in)), {});
+  if (DRC_is_manifest({raw.data(), (int64_t)raw.size()})) {
+    for (size_t acap = std::max<size_t>(1024, raw.size() + 64), rcap = 256;; acap *= 2, rcap *= 2) {
+      surf->arena.resize(acap);
+      surf->rows.resize(rcap);
+      const auto mr = DRC_parse_manifest({raw.data(), (int64_t)raw.size()}, {surf->arena.data(), (int64_t)acap}, {surf->rows.data(), (int64_t)rcap});
+      if (mr.overflow) continue;
+      if (!mr.ok) return false;
+      surf->rows.resize((size_t)mr.row_count);
+      return true;
+    }
+  }
+  struct Restore { bool v; ~Restore() { g_require_effect_declarations = v; } } restore{g_require_effect_declarations};
+  g_require_effect_declarations = require_declarations;
+  Source src; Arena arena; File file;
+  if (!front_end(path, &src, &arena, &file, opts, 1, false)) return false;
+  const std::string canon = std::filesystem::weakly_canonical(path).string();
+  int64_t entry_u = -1;
+  for (size_t u = 0; u < src.units.size(); u++) if (src.units[u]->canonical == canon) entry_u = (int64_t)u;
+  PassInput pin; PassFacts facts;
+  if (entry_u < 0 || !build_pass_input(&file, false, &pin) || !collect_pass_facts(&file, pin, true, &facts)) return false;
+  std::vector<int64_t> estart(src.units.size()), ecount(src.units.size());
+  std::vector<coax_string> enames;
+  for (size_t u = 0; u < src.units.size(); u++) {
+    estart[u] = (int64_t)enames.size();
+    ecount[u] = (int64_t)src.units[u]->exports.size();
+    for (const auto &e : src.units[u]->exports) enames.push_back({e.name.data(), (int64_t)e.name.size()});
+  }
+  std::vector<int64_t> gs_ids, s_ids, e_ids, u_ids, pr_ids, gp_ids;
+  for (const auto *d : file.generic_structs) gs_ids.push_back(d->ck_id);
+  for (const auto *d : file.structs) if (!is_builtin_meta_struct(d)) s_ids.push_back(d->ck_id);
+  for (const auto *d : file.enums) e_ids.push_back(d->ck_id);
+  for (const auto *d : file.unions) u_ids.push_back(d->ck_id);
+  for (const auto *d : file.procs) pr_ids.push_back(d->ck_id);
+  for (const auto *d : file.generics) gp_ids.push_back(d->ck_id);
+  std::vector<int64_t> efp_ids(facts.procs.size());
+  std::unique_ptr<bool[]> efp_tx(new bool[std::max<size_t>(1, facts.procs.size())]);
+  for (size_t i = 0; i < facts.procs.size(); i++) { efp_ids[i] = facts.procs[i].proc_id; efp_tx[i] = facts.procs[i].is_tx; }
+  std::vector<coax_t_DRC_FieldDefault> defs;
+  std::vector<coax_t_DRC_Val> vals;
+  std::vector<std::string> vstrs;
+  vstrs.reserve(256);
+  for (const StructDecl *d : file.structs) {
+    int64_t fcur = pin.nodes.data[d->ck_id].head;
+    for (int32_t fi = 0; fi < d->fields.count && fcur > 0; fi++, fcur = pin.nodes.data[fcur].next) {
+      const Expr *ie = d->fields[fi].init;
+      if (!ie) continue;
+      Value v; v.type = ie->type; bool ok_v = true;
+      if (ie->kind == ExprKind::ct_value) v = *ie->ct;
+      else if (ie->kind == ExprKind::int_lit || ie->kind == ExprKind::bool_lit || ie->kind == ExprKind::enum_value) v.bits = ie->int_value;
+      else if (ie->kind == ExprKind::float_lit) v.f = ie->float_value;
+      else if (ie->kind == ExprKind::string_lit) v.s = ie->text;
+      else ok_v = false;
+      if (!ok_v) { defs.push_back({fcur, -1}); continue; }
+      const int64_t vr = (int64_t)vals.size();
+      vals.push_back({});
+      marshal_drc_val_into(v, vr, &vals, &vstrs);
+      defs.push_back({fcur, vr});
+    }
+  }
+  const size_t tc = (size_t)pin.types.count, nc = (size_t)pin.nodes.count, pc = std::max<size_t>(1, facts.procs.size());
+  std::vector<uint8_t> tstate(tc * 3 + 3), ebuf(512);
+  std::vector<int64_t> trow(tc + 1), n2p(nc + 1), bp(pc), bv(pc), bq(pc);
+  std::vector<coax_t_EC_Procedure> ecp(pc);
+  std::vector<coax_t_EC_Edge> ece(std::max<size_t>(1, (size_t)facts.counts.edge_count));
+  std::vector<coax_t_EC_Site> ecs(std::max<size_t>(1, (size_t)facts.counts.site_count));
+  for (size_t acap = 16384, rcap = 256;; acap *= 2, rcap *= 2, ebuf.resize(ebuf.size() * 2)) {
+    surf->arena.resize(acap);
+    surf->rows.resize(rcap);
+    const auto cr = DRC_collect_surface(pin.types, pin.nodes, {pin.units.data(), (int64_t)pin.units.size()}, entry_u,
+        {estart.data(), (int64_t)estart.size()}, {ecount.data(), (int64_t)ecount.size()}, {enames.data(), (int64_t)enames.size()},
+        {gs_ids.data(), (int64_t)gs_ids.size()}, {s_ids.data(), (int64_t)s_ids.size()}, {e_ids.data(), (int64_t)e_ids.size()},
+        {u_ids.data(), (int64_t)u_ids.size()}, {pr_ids.data(), (int64_t)pr_ids.size()}, {gp_ids.data(), (int64_t)gp_ids.size()},
+        {efp_ids.data(), (int64_t)facts.procs.size()}, {efp_tx.get(), (int64_t)facts.procs.size()},
+        {facts.edges.data(), facts.counts.edge_count}, {facts.sites.data(), facts.counts.site_count}, opts.wrapping,
+        {defs.data(), (int64_t)defs.size()}, {vals.data(), (int64_t)vals.size()},
+        {tstate.data(), (int64_t)tstate.size()}, {trow.data(), (int64_t)trow.size()}, {n2p.data(), (int64_t)n2p.size()},
+        {ecp.data(), (int64_t)facts.procs.size()}, {ece.data(), facts.counts.edge_count}, {ecs.data(), facts.counts.site_count},
+        {bp.data(), (int64_t)pc}, {bv.data(), (int64_t)pc}, {bq.data(), (int64_t)pc},
+        {surf->arena.data(), (int64_t)acap}, {surf->rows.data(), (int64_t)rcap}, {ebuf.data(), (int64_t)ebuf.size()});
+    if (cr.overflow) continue;
+    if (cr.err_len > 0) fwrite(ebuf.data(), 1, (size_t)cr.err_len, stderr);
+    if (!cr.ok) return false;
+    surf->rows.resize((size_t)cr.row_count);
+    return KC_valid(surf->view());
+  }
+}
+static int compat_command(int argc, char **argv) {
+  std::vector<coax_string> args;
+  for (int i = 2; i < argc; i++) args.push_back({argv[i], (int64_t)strlen(argv[i])});
+  const auto a = DRC_parse_args({args.data(), (int64_t)args.size()});
+  if (!a.valid) {
+    fprintf(stderr, "usage: coax compat OLD NEW [--baseline BASE]\n       coax compat --emit MODULE.coax\n");
+    return 1;
+  }
+  EmitOptions opts;
+  CompatSurface old_s, fresh_s, base_s;
+  if (a.emit) {
+    if (!surface_load(argv[2 + a.first_arg], opts, &fresh_s, !a.legacy)) { fprintf(stderr, "coax compat: invalid surface\n"); return 1; }
+    for (size_t cap = 4096;; cap *= 2) {
+      std::vector<uint8_t> out(cap);
+      const auto rr = DRC_render_manifest(fresh_s.view(), {out.data(), (int64_t)cap});
+      if (!rr.overflow) { fwrite(out.data(), 1, (size_t)rr.written, stdout); return 0; }
+    }
+  }
+  if (!surface_load(argv[2 + a.first_arg], opts, &old_s, false) || !surface_load(argv[2 + a.second_arg], opts, &fresh_s, true) ||
+      (a.has_baseline && !surface_load(argv[2 + a.base_arg], opts, &base_s, false))) {
+    fprintf(stderr, "coax compat: invalid or incomplete surface\n");
+    return 1;
+  }
+  for (size_t ocap = 256, ecap = 4096;; ocap *= 2, ecap *= 2) {
+    std::vector<uint8_t> obuf(ocap), ebuf(ecap);
+    const auto cr = DRC_compare(old_s.view(), fresh_s.view(), base_s.view(), a.has_baseline, {obuf.data(), (int64_t)ocap}, {ebuf.data(), (int64_t)ecap});
+    if (cr.overflow) continue;
+    if (cr.err_len > 0) fwrite(ebuf.data(), 1, (size_t)cr.err_len, stderr);
+    if (cr.out_len > 0) fwrite(obuf.data(), 1, (size_t)cr.out_len, stdout);
+    return cr.compatible ? 0 : 1;
+  }
+}
+static std::string query_cache_dir() {
+  const char *dir = getenv("COAX_QUERY_CACHE");
+  if (dir && *dir) return dir;
+  const char *home = getenv("HOME");
+  return std::string(home && *home ? home : "/tmp") + "/.cache/coax-query";
+}
 
 // coax query FILE defines NAME | uses NAME | exports [MODULE] [--json] [--fresh]
 static int query_command(const char *input, const EmitOptions &opts, QueryRequest request) {
@@ -4364,49 +5026,193 @@ static int query_command(const char *input, const EmitOptions &opts, QueryReques
     return 1;
   }
   std::error_code ec;
-  const fs::path entry = fs::canonical(input, ec);
+  const fs::path entry_p = fs::canonical(input, ec);
   if (ec) {
     fprintf(stderr, "coax: query: cannot read '%s'\n", input);
     return 1;
   }
+  const std::string entry = entry_p.string();
   const std::string dir = query_cache_dir();
-  // One file per entry unit: a different compiler's index for it is replaced.
-  const std::string cache = dir + "/" + debug_source_hash(entry.string()) + ".index";
-  QueryIndex index;
+  const std::string cache = dir + "/" + debug_source_hash(entry) + ".index";
+  std::vector<uint8_t> q_arena;
+  std::vector<coax_t_DRQ_Unit> q_units;
+  std::vector<coax_t_DRQ_Desc> q_descs;
+  std::vector<coax_t_DRQ_Decl> q_decls;
+  std::vector<coax_t_DRQ_Ref> q_refs;
+  Source cold_src;
+  Arena cold_arena;
+  File cold_file;
+  std::vector<std::string> abs_owned, dshas;
   std::string text;
   bool warm = false;
   if (!request.fresh && read_record(cache, &text)) {
-    warm = query_parse(text, &index) && query_current(index, compiler, entry.string(), opts);
-    if (!warm) index = QueryIndex{};
+    for (size_t acap = std::max<size_t>(4096, text.size() + 64), ucap = 32, dscap = 16, dcap = 256, rcap = 512;;
+         acap *= 2, ucap *= 2, dscap *= 2, dcap *= 2, rcap *= 2) {
+      q_arena.resize(acap); q_units.resize(ucap); q_descs.resize(dscap); q_decls.resize(dcap); q_refs.resize(rcap);
+      const auto pr = DRQ_parse_index({text.data(), (int64_t)text.size()}, {q_arena.data(), (int64_t)acap},
+                                      {q_units.data(), (int64_t)ucap}, {q_descs.data(), (int64_t)dscap},
+                                      {q_decls.data(), (int64_t)dcap}, {q_refs.data(), (int64_t)rcap});
+      if (pr.overflow) continue;
+      if (pr.ok && DRQ_index_meta_ok(pr.compiler, pr.entry, pr.profile, pr.library, pr.unit_count,
+                                     {compiler.data(), (int64_t)compiler.size()}, {entry.data(), (int64_t)entry.size()},
+                                     opts.profile_identity, opts.library)) {
+        q_units.resize((size_t)pr.unit_count); q_descs.resize((size_t)pr.desc_count);
+        q_decls.resize((size_t)pr.decl_count); q_refs.resize((size_t)pr.ref_count);
+        warm = true;
+        for (const auto &u : q_units) {
+          std::error_code uec;
+          const std::string up(u.path.data ? u.path.data : "", (size_t)u.path.count);
+          const std::string uc(u.canonical.data ? u.canonical.data : "", (size_t)u.canonical.count);
+          const std::string us(u.sha256.data ? u.sha256.data : "", (size_t)u.sha256.count);
+          const auto now_c = fs::canonical(up, uec);
+          if (uec || now_c.string() != uc || profile_file_hash(uc) != us) { warm = false; break; }
+        }
+        for (const auto &ds : q_descs) {
+          if (!warm) break;
+          const std::string dp(ds.path.data ? ds.path.data : "", (size_t)ds.path.count);
+          const std::string dh(ds.sha256.data ? ds.sha256.data : "", (size_t)ds.sha256.count);
+          if (dh.empty() || profile_file_hash(dp) != dh) warm = false;
+        }
+      }
+      break;
+    }
   }
   if (!warm) {
-    Source src;
-    Arena arena;
-    File file;
-    QueryParsed parsed;
+    Source &src = cold_src; Arena &arena = cold_arena; File &file = cold_file; QueryParsed parsed;
     if (!front_end(input, &src, &arena, &file, opts, opts.library ? 1 : 2, false, false, &parsed)) return 1;
     LegacySumInventory inventory;
     if (inventory.file(&file)) {
       error_at(&src, inventory.witness, "E0911", "coax.query.v1 has no tagged-value or switch inventory; no index was published");
       return 1;
     }
-    index.compiler = compiler;
-    index.entry = entry.string();
-    index.profile = opts.profile_identity;
-    index.library = opts.library;
-    QueryBuilder{&src, &file, &parsed, &index}.build();
-    // A stale or unwritable cache only costs time; the answer comes from the fresh index.
+    const auto types = file_ag_types(&file);
+    const auto nodes = file_ag_nodes(&file);
+    const size_t uc = src.units.size(), nc = (size_t)nodes.count;
+    std::vector<coax_t_AG_Unit> ag_units(uc);
+    std::vector<int64_t> first_lines(uc), estart(uc), ecount(uc);
+    abs_owned.resize(uc);
+    std::vector<coax_string> utexts(uc), uabs(uc), enames;
+    std::unique_ptr<bool[]> uclaims(new bool[std::max<size_t>(1, uc)]);
+    for (size_t u = 0; u < uc; u++) {
+      const SourceUnit &su = *src.units[u];
+      std::error_code aec;
+      auto ap = fs::absolute(su.path, aec);
+      abs_owned[u] = aec ? su.path : ap.lexically_normal().string();
+      coax_t_AG_Unit au{};
+      au.path = {su.path.data(), (int64_t)su.path.size()};
+      au.canonical = {su.canonical.data(), (int64_t)su.canonical.size()};
+      au.module_name = {su.module.data(), (int64_t)su.module.size()};
+      au.begin = su.begin;
+      au.end_offset = su.end;
+      au.authority = su.authority;
+      au.check_unit = su.check_unit;
+      ag_units[u] = au;
+      first_lines[u] = su.first_line;
+      utexts[u] = {su.text.data(), (int64_t)su.text.size()};
+      uabs[u] = {abs_owned[u].data(), (int64_t)abs_owned[u].size()};
+      uclaims[u] = su.claims;
+      estart[u] = (int64_t)enames.size();
+      ecount[u] = (int64_t)su.exports.size();
+      for (const auto &e : su.exports) enames.push_back({e.name.data(), (int64_t)e.name.size()});
+    }
+    std::vector<coax_t_DRQ_Gen> gens(src.generated.size());
+    for (size_t i = 0; i < src.generated.size(); i++) {
+      const auto &g = src.generated[i];
+      gens[i] = {g.start, g.end, {g.directive.line, g.directive.col, g.directive.offset}};
+    }
+    std::vector<int64_t> gs_ids, s_ids, e_ids, c_ids, pr_ids, gp_ids, chk_ids, ast_ids;
+    for (const auto *d : file.generic_structs) gs_ids.push_back(d->ck_id);
+    for (const auto *d : file.structs) if (!is_builtin_meta_struct(d)) s_ids.push_back(d->ck_id);
+    for (const auto *d : file.enums) e_ids.push_back(d->ck_id);
+    for (const auto *d : file.constants) c_ids.push_back(d->ck_id);
+    for (const auto *d : file.procs) pr_ids.push_back(d->ck_id);
+    for (const auto *d : file.generics) gp_ids.push_back(d->ck_id);
+    for (const auto *c : file.checks) if (c->proc) chk_ids.push_back(c->ck_id);
+    for (const auto *a : file.assertions) ast_ids.push_back(a->ck_id);
+    std::vector<coax_string> pident(nc, {nullptr, 0});
+    std::vector<int64_t> pkstart(nc, 0), pkcount(nc, 0), pkids;
+    for (const auto &[e, pn] : parsed.nodes) {
+      if (e->ck_id <= 0 || (size_t)e->ck_id >= nc) continue;
+      const size_t id = (size_t)e->ck_id;
+      pident[id] = {pn.ident.data(), (int64_t)pn.ident.size()};
+      pkstart[id] = (int64_t)pkids.size();
+      for (const Expr *k : pn.kids) if (k && k->ck_id > 0 && (size_t)k->ck_id < nc) pkids.push_back(k->ck_id);
+      pkcount[id] = (int64_t)pkids.size() - pkstart[id];
+    }
+    const size_t dmax = gs_ids.size() + s_ids.size() + e_ids.size() + c_ids.size() + pr_ids.size() + gp_ids.size() + 8;
+    const size_t dht_cap = std::max<size_t>(64, dmax * 4), cht_cap = std::max<size_t>(64, c_ids.size() * 2 + 8);
+    q_units.resize(std::max<size_t>(1, uc));
+    q_decls.resize(dmax);
+    std::vector<int64_t> dht_k(dht_cap), dht_v(dht_cap), cht_h(cht_cap), cnxt(std::max<size_t>(1, c_ids.size())), estmp(std::max<size_t>(1, nc));
+    std::vector<int64_t> sints(dmax * 2 + 4);
+    std::vector<coax_t_DRQ_Decl> stdc(dmax);
+    for (size_t rcap = 1024, ocap = std::max<size_t>(128, dmax * 4), acap = 32768;; rcap *= 2, ocap *= 2, acap *= 2) {
+      q_refs.resize(rcap); q_arena.resize(acap);
+      std::vector<coax_string> onames(ocap), sfroms(rcap * 4);
+      std::vector<int64_t> oids(ocap), soffs(rcap * 4), stos(rcap * 4);
+      const auto br = DRQ_build_index(types, nodes, {ag_units.data(), (int64_t)uc}, {first_lines.data(), (int64_t)uc},
+          {utexts.data(), (int64_t)uc}, {uabs.data(), (int64_t)uc}, {uclaims.get(), (int64_t)uc},
+          {estart.data(), (int64_t)uc}, {ecount.data(), (int64_t)uc}, {enames.data(), (int64_t)enames.size()}, {gens.data(), (int64_t)gens.size()},
+          {gs_ids.data(), (int64_t)gs_ids.size()}, {s_ids.data(), (int64_t)s_ids.size()}, {e_ids.data(), (int64_t)e_ids.size()},
+          {c_ids.data(), (int64_t)c_ids.size()}, {pr_ids.data(), (int64_t)pr_ids.size()}, {gp_ids.data(), (int64_t)gp_ids.size()},
+          {chk_ids.data(), (int64_t)chk_ids.size()}, {ast_ids.data(), (int64_t)ast_ids.size()},
+          {pident.data(), (int64_t)nc}, {pkstart.data(), (int64_t)nc}, {pkcount.data(), (int64_t)nc}, {pkids.data(), (int64_t)pkids.size()},
+          {q_units.data(), (int64_t)uc}, {q_decls.data(), (int64_t)dmax}, {q_refs.data(), (int64_t)rcap},
+          {dht_k.data(), (int64_t)dht_cap}, {dht_v.data(), (int64_t)dht_cap}, {cht_h.data(), (int64_t)cht_cap}, {cnxt.data(), (int64_t)cnxt.size()},
+          {onames.data(), (int64_t)ocap}, {oids.data(), (int64_t)ocap}, {estmp.data(), (int64_t)estmp.size()},
+          {soffs.data(), (int64_t)soffs.size()}, {stos.data(), (int64_t)stos.size()}, {sfroms.data(), (int64_t)sfroms.size()},
+          {sints.data(), (int64_t)sints.size()}, {stdc.data(), (int64_t)dmax}, {q_arena.data(), (int64_t)acap});
+      if (br.overflow) continue;
+      q_units.resize(uc); q_decls.resize((size_t)br.decl_count); q_refs.resize((size_t)br.ref_count);
+      break;
+    }
+    dshas.resize(src.descriptor_inputs.size());
+    q_descs.resize(src.descriptor_inputs.size());
+    for (size_t i = 0; i < src.descriptor_inputs.size(); i++) {
+      std::string bytes;
+      dshas[i] = read_record(src.descriptor_inputs[i], &bytes) ? debug_source_hash(bytes) : "";
+      q_descs[i] = {{src.descriptor_inputs[i].data(), (int64_t)src.descriptor_inputs[i].size()}, {dshas[i].data(), (int64_t)dshas[i].size()}};
+    }
     fs::create_directories(dir, ec);
-    const std::string temp = cache + "." + std::to_string(getpid()) + ".tmp";
-    if (!ec && write_file(temp, query_serialize(index))) {
-      if (rename(temp.c_str(), cache.c_str()) != 0) unlink(temp.c_str());
+    if (!ec) {
+      for (size_t scap = 16384;; scap *= 2) {
+        std::vector<uint8_t> sbuf(scap);
+        const auto sr = DRQ_serialize_index({compiler.data(), (int64_t)compiler.size()}, {entry.data(), (int64_t)entry.size()},
+                                            opts.profile_identity, opts.library, {q_units.data(), (int64_t)q_units.size()},
+                                            {q_descs.data(), (int64_t)q_descs.size()}, {q_decls.data(), (int64_t)q_decls.size()},
+                                            {q_refs.data(), (int64_t)q_refs.size()}, {sbuf.data(), (int64_t)scap});
+        if (sr.overflow) continue;
+        if (sr.ok) {
+          const std::string temp = cache + "." + std::to_string(getpid()) + ".tmp";
+          if (write_file(temp, std::string((const char *)sbuf.data(), (size_t)sr.written))) {
+            if (rename(temp.c_str(), cache.c_str()) != 0) unlink(temp.c_str());
+          }
+        }
+        break;
+      }
     }
   }
-  std::string out;
-  if (!query_answer(index, request, &out)) return 1;
-  fwrite(out.data(), 1, out.size(), stdout);
-  return 0;
+  std::error_code cec;
+  const auto cwd_p = fs::current_path(cec);
+  const std::string cwd = cec ? "" : cwd_p.string();
+  std::vector<uint8_t> wflags(std::max<size_t>(1, q_decls.size()));
+  for (size_t ocap = 8192, ecap = 512;; ocap *= 2, ecap *= 2) {
+    std::vector<uint8_t> obuf(ocap), ebuf(ecap);
+    const auto ar = DRQ_answer({entry.data(), (int64_t)entry.size()}, {cwd.data(), (int64_t)cwd.size()},
+                               {q_units.data(), (int64_t)q_units.size()}, {q_decls.data(), (int64_t)q_decls.size()},
+                               {q_refs.data(), (int64_t)q_refs.size()}, {request.form.data(), (int64_t)request.form.size()},
+                               {request.name.data(), (int64_t)request.name.size()}, request.json,
+                               {wflags.data(), (int64_t)wflags.size()}, {obuf.data(), (int64_t)ocap}, {ebuf.data(), (int64_t)ecap});
+    if (ar.overflow) continue;
+    if (!ar.ok) {
+      if (ar.err_len > 0) fwrite(ebuf.data(), 1, (size_t)ar.err_len, stderr);
+      return 1;
+    }
+    if (ar.written > 0) fwrite(obuf.data(), 1, (size_t)ar.written, stdout);
+    return 0;
+  }
 }
+#endif
 
 // After a failed command: when this compiler sits at ROOT/coax/bin/coax with
 // the digest coax/build.sh wrote, and ROOT's compiler sources no longer match

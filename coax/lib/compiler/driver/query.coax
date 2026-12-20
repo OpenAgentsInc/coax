@@ -1,0 +1,2638 @@
+// Checked-graph declaration/reference indexer, cache codec (`coax.query-index.v2`),
+// and `coax query` (`defines` / `uses` / `exports`) renderer (R25, #34).
+#load "../ast-graph.coax";
+#load "../sources.coax";
+#load "../../crypto/sha256-kernel.coax";
+#authority;
+
+DRQ_I32_MIN :: -2147483648;
+DRQ_I32_MAX :: 2147483647;
+
+DRQ_Unit :: struct {
+  path: string;
+  canonical: string;
+  sha256: string;
+  module_name: string;
+  claims: bool;
+  sealed: bool;
+}
+
+DRQ_Desc :: struct {
+  path: string;
+  sha256: string;
+}
+
+DRQ_Decl :: struct {
+  kind: string;
+  name: string;
+  id: string;
+  unit: int = -1;
+  line: int;
+  col: int;
+  end_line: int;
+  generated: bool;
+  exported: bool;
+}
+
+DRQ_Ref :: struct {
+  to: int = -1;
+  unit: int = -1;
+  line: int;
+  col: int;
+  from: string;
+  generated: bool;
+}
+
+DRQ_Gen :: struct {
+  start: int;
+  end_offset: int;
+  directive: AG_Loc;
+}
+
+DRQ_BuildResult :: struct {
+  ok: bool;
+  overflow: bool;
+  decl_count: int;
+  ref_count: int;
+  arena_used: int;
+}
+
+DRQ_ParseResult :: struct {
+  ok: bool;
+  overflow: bool;
+  profile: int = -1;
+  library: bool;
+  compiler: string;
+  entry: string;
+  unit_count: int;
+  desc_count: int;
+  decl_count: int;
+  ref_count: int;
+  arena_used: int;
+}
+
+DRQ_RenderResult :: struct {
+  ok: bool;
+  overflow: bool;
+  written: int;
+  err_len: int;
+}
+
+DRQ_Arena :: struct {
+  buf: []u8;
+  at: int;
+  overflow: bool;
+}
+
+DRQ_ParseInt :: struct {
+  ok: bool;
+  val: int;
+}
+
+DRQ_a_byte :: (a: []DRQ_Arena, b: u8) #effects(reads, writes, traps) {
+  if a[0].overflow { return; }
+  if a[0].at >= a[0].buf.count { a[0].overflow = true; return; }
+  a[0].buf[a[0].at] = b;
+  a[0].at += 1;
+}
+
+DRQ_a_str :: (a: []DRQ_Arena, s: string) #effects(reads, writes, traps) {
+  if a[0].overflow { return; }
+  if s.count > a[0].buf.count - a[0].at { a[0].overflow = true; return; }
+  for i: 0..<s.count { a[0].buf[a[0].at + i] = s[i]; }
+  a[0].at += s.count;
+}
+
+DRQ_a_u64 :: (a: []DRQ_Arena, v: u64) #effects(reads, writes, traps) {
+  digits: [20]u8;
+  at := 20;
+  cur := v;
+  while true {
+    at -= 1;
+    digits[at] = cast(u8)(cur % 10) + 48;
+    cur = cur / 10;
+    if cur == 0 { break; }
+  }
+  DRQ_a_str(a, cast(string)digits[at..<20]);
+}
+
+DRQ_a_s64 :: (a: []DRQ_Arena, n: s64) #effects(reads, writes, traps) {
+  if n < 0 {
+    DRQ_a_byte(a, 45);
+    DRQ_a_u64(a, cast(u64)(-(n + 1)) + 1);
+    return;
+  }
+  DRQ_a_u64(a, cast(u64)n);
+}
+
+DRQ_a_escaped :: (a: []DRQ_Arena, s: string) #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 92 { DRQ_a_str(a, "\\\\"); }
+    else if c == 9 { DRQ_a_str(a, "\\t"); }
+    else if c == 10 { DRQ_a_str(a, "\\n"); }
+    else { DRQ_a_byte(a, c); }
+  }
+}
+
+DRQ_unescape :: (a: []DRQ_Arena, s: string) -> string #effects(reads, writes, traps) {
+  start := a[0].at;
+  i := 0;
+  while i < s.count {
+    if s[i] != 92 || i + 1 == s.count {
+      DRQ_a_byte(a, s[i]);
+      i += 1;
+      continue;
+    }
+    i += 1;
+    c := s[i];
+    out_c := ifx c == 116 then cast(u8)9 else ifx c == 110 then cast(u8)10 else c;
+    DRQ_a_byte(a, out_c);
+    i += 1;
+  }
+  if a[0].overflow { return ""; }
+  return cast(string)a[0].buf[start..<a[0].at];
+}
+
+DRQ_hex_digit :: (v: u8) -> u8 #effects(traps) {
+  return ifx v < 10 then v + 48 else v - 10 + 97;
+}
+
+DRQ_a_json :: (a: []DRQ_Arena, s: string) #effects(reads, writes, traps) {
+  DRQ_a_byte(a, 34);
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 34 || c == 92 {
+      DRQ_a_byte(a, 92);
+      DRQ_a_byte(a, c);
+    } else if c == 10 {
+      DRQ_a_str(a, "\\n");
+    } else if c < 32 {
+      DRQ_a_str(a, "\\u00");
+      DRQ_a_byte(a, DRQ_hex_digit(c >> 4));
+      DRQ_a_byte(a, DRQ_hex_digit(c & 15));
+    } else {
+      DRQ_a_byte(a, c);
+    }
+  }
+  DRQ_a_byte(a, 34);
+}
+
+DRQ_is_hex64 :: (s: string) -> bool #effects(reads, traps) {
+  if s.count != 64 { return false; }
+  for i: 0..<64 {
+    c := s[i];
+    ok := (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+    if !ok { return false; }
+  }
+  return true;
+}
+
+DRQ_is_flag :: (s: string) -> bool #effects(reads, traps) {
+  return s == "0" || s == "1";
+}
+
+DRQ_field_valid :: (s: string) -> bool #effects(reads, traps) {
+  i := 0;
+  while i < s.count {
+    c := s[i];
+    if c == 9 || c == 10 { return false; }
+    if c == 92 {
+      if i + 1 == s.count { return false; }
+      nx := s[i + 1];
+      if nx != 92 && nx != 116 && nx != 110 { return false; }
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return true;
+}
+
+DRQ_parse_i32 :: (s: string) -> DRQ_ParseInt #effects(reads, traps) {
+  if s.count == 0 || s.count > 11 { return DRQ_ParseInt.{}; }
+  neg := s[0] == 45;
+  pos := ifx neg then 1 else 0;
+  if pos == s.count { return DRQ_ParseInt.{}; }
+  v: s64 = 0;
+  for i: pos..<s.count {
+    c := s[i];
+    if c < 48 || c > 57 { return DRQ_ParseInt.{}; }
+    v = v * 10 + cast(s64)(c - 48);
+  }
+  if neg { v = -v; }
+  if v < DRQ_I32_MIN || v > DRQ_I32_MAX { return DRQ_ParseInt.{}; }
+  return DRQ_ParseInt.{ok = true, val = cast(int)v};
+}
+
+DRQ_coords_ok :: (line: int, col: int, end_line: int) -> bool #pure {
+  return line > 0 && col > 0 && end_line >= line;
+}
+
+DRQ_serialize_index :: (
+  compiler: string,
+  entry: string,
+  profile: int,
+  library: bool,
+  units: [] const DRQ_Unit,
+  descs: [] const DRQ_Desc,
+  decls: [] const DRQ_Decl,
+  refs: [] const DRQ_Ref,
+  out_buf: []u8
+) -> DRQ_RenderResult #export_c #effects(all) {
+  ar := [1]DRQ_Arena.[DRQ_Arena.{buf = out_buf}];
+  DRQ_a_str(ar[..], "coax.query-index.v2\ncompiler\t");
+  DRQ_a_str(ar[..], compiler);
+  DRQ_a_str(ar[..], "\nentry\t");
+  DRQ_a_escaped(ar[..], entry);
+  DRQ_a_str(ar[..], "\nmode\t");
+  DRQ_a_s64(ar[..], profile);
+  DRQ_a_byte(ar[..], 9);
+  DRQ_a_byte(ar[..], ifx library then cast(u8)49 else cast(u8)48);
+  DRQ_a_byte(ar[..], 10);
+  for i: 0..<units.count {
+    u := units[i];
+    DRQ_a_str(ar[..], "unit\t");
+    DRQ_a_escaped(ar[..], u.path);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_escaped(ar[..], u.canonical);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_str(ar[..], u.sha256);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_escaped(ar[..], u.module_name);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_byte(ar[..], ifx u.claims then cast(u8)49 else cast(u8)48);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_byte(ar[..], ifx u.sealed then cast(u8)49 else cast(u8)48);
+    DRQ_a_byte(ar[..], 10);
+  }
+  for i: 0..<descs.count {
+    ds := descs[i];
+    DRQ_a_str(ar[..], "descriptor\t");
+    DRQ_a_escaped(ar[..], ds.path);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_str(ar[..], ds.sha256);
+    DRQ_a_byte(ar[..], 10);
+  }
+  for i: 0..<decls.count {
+    d := decls[i];
+    DRQ_a_str(ar[..], "decl\t");
+    DRQ_a_str(ar[..], d.kind);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_escaped(ar[..], d.name);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_escaped(ar[..], d.id);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_s64(ar[..], d.unit);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_s64(ar[..], d.line);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_s64(ar[..], d.col);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_s64(ar[..], d.end_line);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_byte(ar[..], ifx d.generated then cast(u8)49 else cast(u8)48);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_byte(ar[..], ifx d.exported then cast(u8)49 else cast(u8)48);
+    DRQ_a_byte(ar[..], 10);
+  }
+  for i: 0..<refs.count {
+    rf := refs[i];
+    DRQ_a_str(ar[..], "ref\t");
+    DRQ_a_s64(ar[..], rf.to);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_s64(ar[..], rf.unit);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_s64(ar[..], rf.line);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_s64(ar[..], rf.col);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_escaped(ar[..], rf.from);
+    DRQ_a_byte(ar[..], 9);
+    DRQ_a_byte(ar[..], ifx rf.generated then cast(u8)49 else cast(u8)48);
+    DRQ_a_byte(ar[..], 10);
+  }
+  DRQ_a_str(ar[..], "end\n");
+  if ar[0].overflow { return DRQ_RenderResult.{overflow = true}; }
+  body_len := ar[0].at;
+  hex: [64]u8;
+  _ = S_hex(S_hash(cast(string)out_buf[0..<body_len]), hex[..]);
+  DRQ_a_str(ar[..], "checksum\t");
+  DRQ_a_str(ar[..], cast(string)hex[..]);
+  DRQ_a_byte(ar[..], 10);
+  if ar[0].overflow { return DRQ_RenderResult.{overflow = true}; }
+  return DRQ_RenderResult.{ok = true, written = ar[0].at};
+}
+
+DRQ_split_tabs :: (line: string, cols: []string) -> int #effects(reads, writes, traps) {
+  n: int;
+  start: int;
+  while true {
+    end := start;
+    while end < line.count && line[end] != 9 { end += 1; }
+    if n >= cols.count { return 0; }
+    cols[n] = line[start..<end];
+    n += 1;
+    if end == line.count { break; }
+    start = end + 1;
+  }
+  return n;
+}
+
+DRQ_parse_index :: (
+  sealed: string,
+  arena_buf: []u8,
+  units_out: []DRQ_Unit,
+  descs_out: []DRQ_Desc,
+  decls_out: []DRQ_Decl,
+  refs_out: []DRQ_Ref
+) -> DRQ_ParseResult #export_c #effects(all) {
+  ar := [1]DRQ_Arena.[DRQ_Arena.{buf = arena_buf}];
+  at: int;
+  seen_hdr: bool;
+  seen_comp: bool;
+  seen_entry: bool;
+  seen_mode: bool;
+  seen_desc: bool;
+  seen_decl: bool;
+  seen_ref: bool;
+  compiler: string;
+  entry: string;
+  profile: int;
+  library: bool;
+  uc: int;
+  dsc: int;
+  dc: int;
+  rc: int;
+  cols: [10]string;
+
+  while true {
+    nl := at;
+    while nl < sealed.count && sealed[nl] != 10 { nl += 1; }
+    if nl == sealed.count { return DRQ_ParseResult.{}; }
+    line := sealed[at..<nl];
+    at = nl + 1;
+    if !seen_hdr {
+      if line != "coax.query-index.v2" { return DRQ_ParseResult.{}; }
+      seen_hdr = true;
+      continue;
+    }
+    fc := DRQ_split_tabs(line, cols[..]);
+    if fc == 0 { return DRQ_ParseResult.{}; }
+    kind := cols[0];
+    if !seen_comp {
+      if kind != "compiler" || fc != 2 || !DRQ_is_hex64(cols[1]) { return DRQ_ParseResult.{}; }
+      compiler = cols[1];
+      seen_comp = true;
+    } else if !seen_entry {
+      if kind != "entry" || fc != 2 || cols[1] == "" || !DRQ_field_valid(cols[1]) { return DRQ_ParseResult.{}; }
+      entry = DRQ_unescape(ar[..], cols[1]);
+      if ar[0].overflow { return DRQ_ParseResult.{overflow = true}; }
+      seen_entry = true;
+    } else if !seen_mode {
+      if kind != "mode" || fc != 3 || !DRQ_is_flag(cols[2]) { return DRQ_ParseResult.{}; }
+      pn := DRQ_parse_i32(cols[1]);
+      if !pn.ok || pn.val < 0 { return DRQ_ParseResult.{}; }
+      profile = pn.val;
+      library = cols[2] == "1";
+      seen_mode = true;
+    } else if kind == "end" {
+      if fc != 1 { return DRQ_ParseResult.{}; }
+      exp_buf: [74]u8;
+      exp_ar := [1]DRQ_Arena.[DRQ_Arena.{buf = exp_buf[..]}];
+      hex: [64]u8;
+      _ = S_hex(S_hash(sealed[0..<at]), hex[..]);
+      DRQ_a_str(exp_ar[..], "checksum\t");
+      DRQ_a_str(exp_ar[..], cast(string)hex[..]);
+      DRQ_a_byte(exp_ar[..], 10);
+      if sealed[at..<sealed.count] != cast(string)exp_buf[..] { return DRQ_ParseResult.{}; }
+      has_entry_canon := false;
+      for k: 0..<uc {
+        if units_out[k].canonical == entry { has_entry_canon = true; }
+      }
+      if !has_entry_canon { return DRQ_ParseResult.{}; }
+      return DRQ_ParseResult.{
+        ok = true,
+        profile = profile,
+        library = library,
+        compiler = compiler,
+        entry = entry,
+        unit_count = uc,
+        desc_count = dsc,
+        decl_count = dc,
+        ref_count = rc,
+        arena_used = ar[0].at,
+      };
+    } else if kind == "unit" {
+      if seen_desc || seen_decl || fc != 7 || cols[1] == "" || cols[2] == "" || !DRQ_field_valid(cols[1]) || !DRQ_field_valid(cols[2]) || !DRQ_field_valid(cols[4]) || !DRQ_is_hex64(cols[3]) || !DRQ_is_flag(cols[5]) || !DRQ_is_flag(cols[6]) {
+        return DRQ_ParseResult.{};
+      }
+      upath := DRQ_unescape(ar[..], cols[1]);
+      ucanon := DRQ_unescape(ar[..], cols[2]);
+      umod := DRQ_unescape(ar[..], cols[4]);
+      if ar[0].overflow { return DRQ_ParseResult.{overflow = true}; }
+      for k: 0..<uc {
+        if units_out[k].path == upath || units_out[k].canonical == ucanon { return DRQ_ParseResult.{}; }
+      }
+      if uc >= units_out.count { return DRQ_ParseResult.{overflow = true}; }
+      units_out[uc] = DRQ_Unit.{path = upath, canonical = ucanon, sha256 = cols[3], module_name = umod, claims = cols[5] == "1", sealed = cols[6] == "1"};
+      uc += 1;
+    } else if kind == "descriptor" {
+      if uc == 0 || seen_decl || fc != 3 || cols[1] == "" || !DRQ_field_valid(cols[1]) || !DRQ_is_hex64(cols[2]) {
+        return DRQ_ParseResult.{};
+      }
+      dpath := DRQ_unescape(ar[..], cols[1]);
+      if ar[0].overflow || dsc >= descs_out.count { return DRQ_ParseResult.{overflow = true}; }
+      descs_out[dsc] = DRQ_Desc.{path = dpath, sha256 = cols[2]};
+      dsc += 1;
+      seen_desc = true;
+    } else if kind == "decl" {
+      dk := ifx fc == 10 then cols[1] else "";
+      if uc == 0 || seen_ref || (dk != "proc" && dk != "struct" && dk != "enum" && dk != "const") || cols[2] == "" || !DRQ_field_valid(cols[2]) || !DRQ_field_valid(cols[3]) || !DRQ_is_flag(cols[8]) || !DRQ_is_flag(cols[9]) {
+        return DRQ_ParseResult.{};
+      }
+      u_n := DRQ_parse_i32(cols[4]);
+      l_n := DRQ_parse_i32(cols[5]);
+      c_n := DRQ_parse_i32(cols[6]);
+      e_n := DRQ_parse_i32(cols[7]);
+      if !u_n.ok || !l_n.ok || !c_n.ok || !e_n.ok || u_n.val < -1 || u_n.val >= uc || !DRQ_coords_ok(l_n.val, c_n.val, e_n.val) {
+        return DRQ_ParseResult.{};
+      }
+      gen := cols[8] == "1";
+      if u_n.val == -1 && !gen { return DRQ_ParseResult.{}; }
+      dname := DRQ_unescape(ar[..], cols[2]);
+      did := DRQ_unescape(ar[..], cols[3]);
+      if ar[0].overflow || dc >= decls_out.count { return DRQ_ParseResult.{overflow = true}; }
+      decls_out[dc] = DRQ_Decl.{kind = dk, name = dname, id = did, unit = u_n.val, line = l_n.val, col = c_n.val, end_line = e_n.val, generated = gen, exported = cols[9] == "1"};
+      dc += 1;
+      seen_decl = true;
+    } else if kind == "ref" {
+      if fc != 7 || !DRQ_field_valid(cols[5]) || !DRQ_is_flag(cols[6]) { return DRQ_ParseResult.{}; }
+      t_n := DRQ_parse_i32(cols[1]);
+      u_n := DRQ_parse_i32(cols[2]);
+      l_n := DRQ_parse_i32(cols[3]);
+      c_n := DRQ_parse_i32(cols[4]);
+      if !t_n.ok || !u_n.ok || !l_n.ok || !c_n.ok || t_n.val < 0 || t_n.val >= dc || u_n.val < -1 || u_n.val >= uc || !DRQ_coords_ok(l_n.val, c_n.val, l_n.val) {
+        return DRQ_ParseResult.{};
+      }
+      gen := cols[6] == "1";
+      if u_n.val == -1 && !gen { return DRQ_ParseResult.{}; }
+      rfrom := DRQ_unescape(ar[..], cols[5]);
+      if ar[0].overflow || rc >= refs_out.count { return DRQ_ParseResult.{overflow = true}; }
+      refs_out[rc] = DRQ_Ref.{to = t_n.val, unit = u_n.val, line = l_n.val, col = c_n.val, from = rfrom, generated = gen};
+      rc += 1;
+      seen_ref = true;
+    } else {
+      return DRQ_ParseResult.{};
+    }
+  }
+  return DRQ_ParseResult.{};
+}
+
+DRQ_index_meta_ok :: (
+  compiler: string,
+  entry: string,
+  profile: int,
+  library: bool,
+  unit_count: int,
+  want_compiler: string,
+  want_entry: string,
+  want_profile: int,
+  want_library: bool
+) -> bool #export_c #effects(reads, traps) {
+  return compiler == want_compiler && entry == want_entry && profile == want_profile && library == want_library && unit_count > 0;
+}
+
+DRQ_display_path :: (canonical: string, cwd: string) -> string #export_c #effects(reads, traps) {
+  if cwd == "" { return canonical; }
+  if cwd[cwd.count - 1] == 47 {
+    if canonical.count >= cwd.count && canonical[0..<cwd.count] == cwd {
+      return canonical[cwd.count..<canonical.count];
+    }
+    return canonical;
+  }
+  if canonical.count > cwd.count && canonical[0..<cwd.count] == cwd && canonical[cwd.count] == 47 {
+    return canonical[cwd.count + 1..<canonical.count];
+  }
+  return canonical;
+}
+
+DRQ_write_loc_json :: (ar: []DRQ_Arena, units: [] const DRQ_Unit, unit: int, line: int, col: int) #effects(reads, writes, traps) {
+  DRQ_a_str(ar, "\"file\":");
+  if unit >= 0 {
+    DRQ_a_json(ar, units[unit].canonical);
+  } else {
+    DRQ_a_str(ar, "null");
+  }
+  DRQ_a_str(ar, ",\"line\":");
+  DRQ_a_s64(ar, line);
+  DRQ_a_str(ar, ",\"column\":");
+  DRQ_a_s64(ar, col);
+}
+
+DRQ_write_decl_json :: (ar: []DRQ_Arena, units: [] const DRQ_Unit, d: DRQ_Decl) #effects(reads, writes, traps) {
+  mod_s := ifx d.unit >= 0 then units[d.unit].module_name else "";
+  DRQ_a_str(ar, "{\"kind\":");
+  DRQ_a_json(ar, d.kind);
+  DRQ_a_str(ar, ",\"name\":");
+  DRQ_a_json(ar, d.name);
+  DRQ_a_str(ar, ",\"id\":");
+  if d.id == "" { DRQ_a_str(ar, "null"); } else { DRQ_a_json(ar, d.id); }
+  DRQ_a_str(ar, ",\"module\":");
+  if mod_s == "" { DRQ_a_str(ar, "null"); } else { DRQ_a_json(ar, mod_s); }
+  DRQ_a_byte(ar, 44);
+  DRQ_write_loc_json(ar, units, d.unit, d.line, d.col);
+  DRQ_a_str(ar, ",\"end_line\":");
+  DRQ_a_s64(ar, d.end_line);
+  DRQ_a_str(ar, ",\"generated\":");
+  DRQ_a_str(ar, ifx d.generated then "true" else "false");
+  DRQ_a_str(ar, ",\"exported\":");
+  DRQ_a_str(ar, ifx d.exported then "true" else "false");
+  DRQ_a_byte(ar, 125);
+}
+
+DRQ_write_where :: (ar: []DRQ_Arena, units: [] const DRQ_Unit, cwd: string, unit: int, line: int, col: int) #effects(reads, writes, traps) {
+  if unit >= 0 {
+    DRQ_a_str(ar, DRQ_display_path(units[unit].canonical, cwd));
+  } else {
+    DRQ_a_byte(ar, 63);
+  }
+  DRQ_a_byte(ar, 58);
+  DRQ_a_s64(ar, line);
+  DRQ_a_byte(ar, 58);
+  DRQ_a_s64(ar, col);
+}
+
+DRQ_answer :: (
+  entry: string,
+  cwd: string,
+  units: [] const DRQ_Unit,
+  decls: [] const DRQ_Decl,
+  refs: [] const DRQ_Ref,
+  form: string,
+  name: string,
+  json: bool,
+  wanted_flags: []u8,
+  out_buf: []u8,
+  err_buf: []u8
+) -> DRQ_RenderResult #export_c #effects(reads, writes, traps) {
+  ar := [1]DRQ_Arena.[DRQ_Arena.{buf = out_buf}];
+  er := [1]DRQ_Arena.[DRQ_Arena.{buf = err_buf}];
+  if form == "defines" {
+    if json {
+      DRQ_a_str(ar[..], "{\"schema\":\"coax.query.v1\",\"query\":\"defines\",\"name\":");
+      DRQ_a_json(ar[..], name);
+      DRQ_a_str(ar[..], ",\"definitions\":[");
+      first := true;
+      for i: 0..<decls.count {
+        if decls[i].name != name { continue; }
+        if !first { DRQ_a_byte(ar[..], 44); }
+        DRQ_write_decl_json(ar[..], units, decls[i]);
+        first = false;
+      }
+      DRQ_a_str(ar[..], "]}\n");
+    } else {
+      for i: 0..<decls.count {
+        d := decls[i];
+        if d.name != name { continue; }
+        DRQ_write_where(ar[..], units, cwd, d.unit, d.line, d.col);
+        DRQ_a_str(ar[..], ": ");
+        DRQ_a_str(ar[..], d.kind);
+        DRQ_a_byte(ar[..], 32);
+        DRQ_a_str(ar[..], d.name);
+        if d.generated { DRQ_a_str(ar[..], " (generated)"); }
+        DRQ_a_byte(ar[..], 10);
+      }
+    }
+    if ar[0].overflow { return DRQ_RenderResult.{overflow = true}; }
+    return DRQ_RenderResult.{ok = true, written = ar[0].at};
+  }
+  if form == "uses" {
+    for i: 0..<decls.count {
+      wanted_flags[i] = ifx decls[i].name == name then cast(u8)1 else cast(u8)0;
+    }
+    if json {
+      DRQ_a_str(ar[..], "{\"schema\":\"coax.query.v1\",\"query\":\"uses\",\"name\":");
+      DRQ_a_json(ar[..], name);
+      DRQ_a_str(ar[..], ",\"definitions\":[");
+      dfirst := true;
+      for i: 0..<decls.count {
+        if wanted_flags[i] != 1 { continue; }
+        if !dfirst { DRQ_a_byte(ar[..], 44); }
+        DRQ_write_decl_json(ar[..], units, decls[i]);
+        dfirst = false;
+      }
+      DRQ_a_str(ar[..], "],\"uses\":[");
+      ufirst := true;
+      for i: 0..<refs.count {
+        rf := refs[i];
+        if wanted_flags[rf.to] != 1 { continue; }
+        d := decls[rf.to];
+        if !ufirst { DRQ_a_byte(ar[..], 44); }
+        DRQ_a_byte(ar[..], 123);
+        DRQ_write_loc_json(ar[..], units, rf.unit, rf.line, rf.col);
+        DRQ_a_str(ar[..], ",\"from\":");
+        DRQ_a_json(ar[..], rf.from);
+        DRQ_a_str(ar[..], ",\"kind\":");
+        DRQ_a_json(ar[..], d.kind);
+        DRQ_a_str(ar[..], ",\"to\":");
+        if d.id == "" { DRQ_a_str(ar[..], "null"); } else { DRQ_a_json(ar[..], d.id); }
+        DRQ_a_str(ar[..], ",\"generated\":");
+        DRQ_a_str(ar[..], ifx rf.generated then "true" else "false");
+        DRQ_a_byte(ar[..], 125);
+        ufirst = false;
+      }
+      DRQ_a_str(ar[..], "]}\n");
+    } else {
+      for i: 0..<refs.count {
+        rf := refs[i];
+        if wanted_flags[rf.to] != 1 { continue; }
+        DRQ_write_where(ar[..], units, cwd, rf.unit, rf.line, rf.col);
+        DRQ_a_str(ar[..], ": ");
+        DRQ_a_str(ar[..], rf.from);
+        if rf.generated { DRQ_a_str(ar[..], " (generated)"); }
+        DRQ_a_byte(ar[..], 10);
+      }
+    }
+    if ar[0].overflow { return DRQ_RenderResult.{overflow = true}; }
+    return DRQ_RenderResult.{ok = true, written = ar[0].at};
+  }
+  mod_name := name;
+  entry_u := -1;
+  if mod_name == "" {
+    for i: 0..<units.count {
+      if units[i].canonical == entry { entry_u = i; }
+    }
+    if entry_u >= 0 { mod_name = units[entry_u].module_name; }
+  } else {
+    known := false;
+    for i: 0..<units.count {
+      if units[i].module_name == mod_name { known = true; }
+    }
+    if !known {
+      DRQ_a_str(er[..], "coax: query: no module '");
+      DRQ_a_str(er[..], mod_name);
+      DRQ_a_str(er[..], "' in this program\n");
+      if er[0].overflow { return DRQ_RenderResult.{overflow = true}; }
+      return DRQ_RenderResult.{err_len = er[0].at};
+    }
+  }
+  sealed := false;
+  if mod_name != "" {
+    for i: 0..<units.count {
+      if units[i].module_name == mod_name && units[i].sealed { sealed = true; }
+    }
+  }
+  if json {
+    DRQ_a_str(ar[..], "{\"schema\":\"coax.query.v1\",\"query\":\"exports\",\"module\":");
+    if mod_name == "" { DRQ_a_str(ar[..], "null"); } else { DRQ_a_json(ar[..], mod_name); }
+    DRQ_a_str(ar[..], ",\"sealed\":");
+    DRQ_a_str(ar[..], ifx sealed then "true" else "false");
+    DRQ_a_str(ar[..], ",\"exports\":[");
+    efirst := true;
+    for i: 0..<decls.count {
+      d := decls[i];
+      member := ifx mod_name == "" then d.unit == entry_u else (d.unit >= 0 && units[d.unit].module_name == mod_name);
+      if !member || !d.exported { continue; }
+      if !efirst { DRQ_a_byte(ar[..], 44); }
+      DRQ_write_decl_json(ar[..], units, d);
+      efirst = false;
+    }
+    DRQ_a_str(ar[..], "]}\n");
+  } else {
+    for i: 0..<decls.count {
+      d := decls[i];
+      member := ifx mod_name == "" then d.unit == entry_u else (d.unit >= 0 && units[d.unit].module_name == mod_name);
+      if !member || !d.exported { continue; }
+      DRQ_write_where(ar[..], units, cwd, d.unit, d.line, d.col);
+      DRQ_a_str(ar[..], ": ");
+      DRQ_a_str(ar[..], d.kind);
+      DRQ_a_byte(ar[..], 32);
+      DRQ_a_str(ar[..], d.name);
+      DRQ_a_byte(ar[..], 10);
+    }
+  }
+  if ar[0].overflow { return DRQ_RenderResult.{overflow = true}; }
+  return DRQ_RenderResult.{ok = true, written = ar[0].at};
+}
+
+DRQ_Anchor :: struct {
+  ok: bool;
+  delta: int;
+}
+
+DRQ_Ctx :: struct {
+  types: [] const AG_Type;
+  nodes: [] const AG_Node;
+  units: [] const AG_Unit;
+  first_lines: [] const int;
+  unit_texts: [] const string;
+  gens: [] const DRQ_Gen;
+  const_ids: [] const int;
+  parsed_ident: [] const string;
+  parsed_kid_start: [] const int;
+  parsed_kid_count: [] const int;
+  parsed_kids: [] const int;
+  q_units: []DRQ_Unit;
+  decls: []DRQ_Decl;
+  decl_count: int;
+  refs: []DRQ_Ref;
+  ref_count: int;
+  decl_ht_keys: []int;
+  decl_ht_vals: []int;
+  const_ht_head: []int;
+  const_next: []int;
+  owner_ht_names: []string;
+  owner_ht_ids: []int;
+  owner_next_id: int;
+  expr_stamp: []int;
+  seen_offs: []int;
+  seen_tos: []int;
+  seen_froms: []string;
+  arena: DRQ_Arena;
+}
+
+DRQ_word_char :: (c: u8) -> bool #pure {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+}
+
+DRQ_hash_str :: (s: string) -> u64 #effects(reads, traps) {
+  h: u64 = 5381;
+  for i: 0..<s.count {
+    h = ((h & 0x07FFFFFFFFFFFFFF) << 5) ^ (h >> 2) ^ cast(u64)s[i];
+  }
+  return h;
+}
+
+DRQ_hash_int :: (v: int) -> u64 #effects(traps) {
+  x := cast,trunc(u64)v ^ 0x9E3779B97F4A7C15;
+  return x ^ (x >> 17) ^ ((x & 0x0001FFFFFFFFFFFF) << 15);
+}
+
+DRQ_generated_at :: (gens: [] const DRQ_Gen, offset: int) -> bool #effects(reads, traps) {
+  for i: 0..<gens.count {
+    if offset >= gens[i].start && offset < gens[i].end_offset { return true; }
+  }
+  return false;
+}
+
+DRQ_diag_loc :: (gens: [] const DRQ_Gen, loc: AG_Loc) -> AG_Loc #effects(reads, traps) {
+  for i: 0..<gens.count {
+    if loc.offset >= gens[i].start && loc.offset < gens[i].end_offset {
+      return gens[i].directive;
+    }
+  }
+  return loc;
+}
+
+DRQ_raw_unit_at :: (units: [] const AG_Unit, offset: int) -> int #effects(reads, traps) {
+  lo: int;
+  hi := units.count;
+  while lo < hi {
+    mid := (lo + hi) >> 1;
+    if units[mid].begin <= offset { lo = mid + 1; }
+    else { hi = mid; }
+  }
+  if lo == 0 { return -1; }
+  u := units[lo - 1];
+  if offset < u.end_offset { return lo - 1; }
+  return -1;
+}
+
+DRQ_unit_of :: (units: [] const AG_Unit, gens: [] const DRQ_Gen, loc: AG_Loc) -> int #effects(reads, traps) {
+  return DRQ_raw_unit_at(units, DRQ_diag_loc(gens, loc).offset);
+}
+
+DRQ_source_point :: (units: [] const AG_Unit, first_lines: [] const int, gens: [] const DRQ_Gen, loc: AG_Loc) -> AG_Loc #effects(reads, traps) {
+  dl := DRQ_diag_loc(gens, loc);
+  at := DRQ_raw_unit_at(units, dl.offset);
+  if at < 0 {
+    if units.count == 0 || dl.offset != units[units.count - 1].end_offset { return dl; }
+    at = units.count - 1;
+  }
+  return AG_Loc.{
+    line = dl.line - (first_lines[at] - 1),
+    column = dl.column,
+    offset = dl.offset - units[at].begin,
+  };
+}
+
+DRQ_module_at :: (ctx: []DRQ_Ctx, loc: AG_Loc) -> string #effects(reads, traps) {
+  u := DRQ_unit_of(ctx[0].units, ctx[0].gens, loc);
+  if u < 0 { return ""; }
+  return ctx[0].units[u].module_name;
+}
+
+DRQ_written_at :: (t: string, pos: int, name: string) -> bool #effects(reads, traps) {
+  if pos < 0 || pos + name.count > t.count { return false; }
+  if t[pos..<pos + name.count] != name { return false; }
+  if pos > 0 && DRQ_word_char(t[pos - 1]) { return false; }
+  if pos + name.count < t.count && DRQ_word_char(t[pos + name.count]) { return false; }
+  return true;
+}
+
+DRQ_anchor :: (ctx: []DRQ_Ctx, at: AG_Loc, name: string) -> DRQ_Anchor #effects(reads, traps) {
+  u := DRQ_unit_of(ctx[0].units, ctx[0].gens, at);
+  if u < 0 { return DRQ_Anchor.{}; }
+  t := ctx[0].unit_texts[u];
+  start := at.offset - ctx[0].units[u].begin;
+  pos := start;
+  hops: int;
+  while hops < 4 {
+    if DRQ_written_at(t, pos, name) {
+      return DRQ_Anchor.{ok = true, delta = pos - start};
+    }
+    j := pos;
+    while j < t.count && DRQ_word_char(t[j]) { j += 1; }
+    if j == pos || j >= t.count || t[j] != 46 { break; }
+    pos = j + 1;
+    hops += 1;
+  }
+  if DRQ_written_at(t, start - name.count, name) {
+    return DRQ_Anchor.{ok = true, delta = -name.count};
+  }
+  return DRQ_Anchor.{};
+}
+
+DRQ_c_str :: (ctx: []DRQ_Ctx, s: string) #effects(reads, writes, traps) {
+  ar := [1]DRQ_Arena.[ctx[0].arena];
+  DRQ_a_str(ar[..], s);
+  ctx[0].arena = ar[0];
+}
+
+DRQ_decl_id_str :: (ctx: []DRQ_Ctx, id_kind: u8, name: string, loc: AG_Loc) -> string #effects(all) {
+  mod_s := DRQ_module_at(ctx, loc);
+  if mod_s == "" { return ""; }
+  tmp: [512]u8;
+  n := SU_decl_id(mod_s, id_kind, name, tmp[..]);
+  if n == -1 { return ""; }
+  start := ctx[0].arena.at;
+  DRQ_c_str(ctx, cast(string)tmp[0..<n]);
+  if ctx[0].arena.overflow { return ""; }
+  return cast(string)ctx[0].arena.buf[start..<ctx[0].arena.at];
+}
+
+DRQ_decl_ht_put :: (ctx: []DRQ_Ctx, offset: int, decl_idx: int) #effects(reads, writes, traps) {
+  cap := ctx[0].decl_ht_vals.count;
+  if (ctx[0].decl_count + 1) * 2 > cap {
+    ctx[0].arena.overflow = true;
+    return;
+  }
+  slot := cast(int)(DRQ_hash_int(offset) % cast(u64)cap);
+  while ctx[0].decl_ht_vals[slot] >= 0 && ctx[0].decl_ht_keys[slot] != offset {
+    slot += 1;
+    if slot == cap { slot = 0; }
+  }
+  ctx[0].decl_ht_keys[slot] = offset;
+  ctx[0].decl_ht_vals[slot] = decl_idx;
+}
+
+DRQ_decl_ht_get :: (ctx: []DRQ_Ctx, offset: int) -> int #effects(reads, traps) {
+  cap := ctx[0].decl_ht_vals.count;
+  slot := cast(int)(DRQ_hash_int(offset) % cast(u64)cap);
+  while ctx[0].decl_ht_vals[slot] >= 0 {
+    if ctx[0].decl_ht_keys[slot] == offset { return ctx[0].decl_ht_vals[slot]; }
+    slot += 1;
+    if slot == cap { slot = 0; }
+  }
+  return -1;
+}
+
+DRQ_owner_stamp :: (ctx: []DRQ_Ctx, from: string) -> int #effects(reads, writes, traps) {
+  if ctx[0].arena.overflow { return 0; }
+  cap := ctx[0].owner_ht_ids.count;
+  slot := cast(int)(DRQ_hash_str(from) % cast(u64)cap);
+  while ctx[0].owner_ht_ids[slot] != 0 {
+    if ctx[0].owner_ht_names[slot] == from { return ctx[0].owner_ht_ids[slot]; }
+    slot += 1;
+    if slot == cap { slot = 0; }
+  }
+  if (ctx[0].owner_next_id + 1) * 2 > cap {
+    ctx[0].arena.overflow = true;
+    return 0;
+  }
+  ctx[0].owner_next_id += 1;
+  id := ctx[0].owner_next_id;
+  ctx[0].owner_ht_names[slot] = from;
+  ctx[0].owner_ht_ids[slot] = id;
+  return id;
+}
+
+DRQ_seen_insert :: (ctx: []DRQ_Ctx, site_off: int, to_idx: int, from: string) -> bool #effects(reads, writes, traps) {
+  cap := ctx[0].seen_tos.count;
+  h := DRQ_hash_int(site_off) ^ DRQ_hash_int(to_idx) ^ DRQ_hash_str(from);
+  slot := cast(int)(h % cast(u64)cap);
+  while ctx[0].seen_tos[slot] >= 0 {
+    if ctx[0].seen_offs[slot] == site_off && ctx[0].seen_tos[slot] == to_idx && ctx[0].seen_froms[slot] == from {
+      return false;
+    }
+    slot += 1;
+    if slot == cap { slot = 0; }
+  }
+  if (ctx[0].ref_count + 1) * 2 > cap {
+    ctx[0].arena.overflow = true;
+    return false;
+  }
+  ctx[0].seen_offs[slot] = site_off;
+  ctx[0].seen_tos[slot] = to_idx;
+  ctx[0].seen_froms[slot] = from;
+  return true;
+}
+
+DRQ_add_decl :: (ctx: []DRQ_Ctx, kind_s: string, name: string, loc: AG_Loc, end_off: int, id_kind: u8) #effects(all) {
+  if ctx[0].arena.overflow { return; }
+  if ctx[0].decl_count >= ctx[0].decls.count {
+    ctx[0].arena.overflow = true;
+    return;
+  }
+  did := DRQ_decl_id_str(ctx, id_kind, name, loc);
+  u := DRQ_unit_of(ctx[0].units, ctx[0].gens, loc);
+  gen := DRQ_generated_at(ctx[0].gens, loc.offset);
+  pt := DRQ_source_point(ctx[0].units, ctx[0].first_lines, ctx[0].gens, loc);
+  end_line := pt.line;
+  if !gen && u >= 0 && end_off <= ctx[0].units[u].end_offset {
+    txt := ctx[0].unit_texts[u];
+    ubeg := ctx[0].units[u].begin;
+    lim := end_off - ubeg;
+    lines := 0;
+    for i: loc.offset - ubeg..<lim {
+      if txt[i] == 10 { lines += 1; }
+    }
+    end_line = pt.line + lines;
+  }
+  idx := ctx[0].decl_count;
+  DRQ_decl_ht_put(ctx, loc.offset, idx);
+  if ctx[0].arena.overflow { return; }
+  ctx[0].decls[idx] = DRQ_Decl.{
+    kind = kind_s,
+    name = name,
+    id = did,
+    unit = u,
+    line = pt.line,
+    col = pt.column,
+    end_line = end_line,
+    generated = gen,
+  };
+  ctx[0].decl_count += 1;
+}
+
+DRQ_reference :: (ctx: []DRQ_Ctx, from: string, decl_loc: AG_Loc, at_loc: AG_Loc) #effects(reads, writes, traps) {
+  if ctx[0].arena.overflow { return; }
+  to_idx := DRQ_decl_ht_get(ctx, decl_loc.offset);
+  if to_idx < 0 { return; }
+  u := DRQ_unit_of(ctx[0].units, ctx[0].gens, at_loc);
+  gen := DRQ_generated_at(ctx[0].gens, at_loc.offset);
+  pt := DRQ_source_point(ctx[0].units, ctx[0].first_lines, ctx[0].gens, at_loc);
+  delta := 0;
+  if !gen {
+    anc := DRQ_anchor(ctx, at_loc, ctx[0].decls[to_idx].name);
+    if !anc.ok { return; }
+    delta = anc.delta;
+  }
+  if !DRQ_seen_insert(ctx, at_loc.offset + delta, to_idx, from) { return; }
+  if ctx[0].ref_count >= ctx[0].refs.count {
+    ctx[0].arena.overflow = true;
+    return;
+  }
+  ctx[0].refs[ctx[0].ref_count] = DRQ_Ref.{
+    to = to_idx,
+    unit = u,
+    line = pt.line,
+    col = pt.column + delta,
+    from = from,
+    generated = gen,
+  };
+  ctx[0].ref_count += 1;
+}
+
+DRQ_walk_lengths :: (ctx: []DRQ_Ctx, from: string, stamp: int, te_id: int) #effects(reads, writes, traps) {
+  cur := te_id;
+  while cur != 0 {
+    DRQ_walk_expr(ctx, from, stamp, ctx[0].nodes[cur].a);
+    cur = ctx[0].nodes[cur].b;
+  }
+}
+
+DRQ_walk_type :: (ctx: []DRQ_Ctx, from: string, stamp: int, tid_in: int, te_in: int) #effects(reads, writes, traps) {
+  DRQ_walk_lengths(ctx, from, stamp, te_in);
+  tid := tid_in;
+  while tid != 0 && (ctx[0].types[tid].kind == AG_KIND_ARRAY || ctx[0].types[tid].kind == AG_KIND_VIEW) {
+    tid = ctx[0].types[tid].elem;
+  }
+  te := te_in;
+  while te != 0 && ctx[0].nodes[te].kind != AG_TAG_TYPE_NAMED {
+    te = ctx[0].nodes[te].b;
+  }
+  if tid == 0 || te == 0 { return; }
+  t := ctx[0].types[tid];
+  if (t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_ENUM) && t.decl != 0 {
+    d_id := t.decl;
+    if t.kind == AG_KIND_STRUCT && ctx[0].nodes[d_id].origin != 0 {
+      d_id = ctx[0].nodes[d_id].origin;
+    }
+    DRQ_reference(ctx, from, ctx[0].nodes[d_id].loc, ctx[0].nodes[te].loc);
+  }
+}
+
+DRQ_walk_expr :: (ctx: []DRQ_Ctx, from: string, stamp: int, eid: int) #effects(reads, writes, traps) {
+  if eid == 0 || !AG_is_expr_tag(ctx[0].nodes[eid].kind) { return; }
+  if ctx[0].expr_stamp[eid] == stamp { return; }
+  ctx[0].expr_stamp[eid] = stamp;  // mutant: equivalent (DAG memoization; DRQ_seen_insert already deduplicates every site per owner)
+  en := ctx[0].nodes[eid];
+  if en.kind == AG_TAG_EXPR_CALL && en.proc != 0 {
+    pd := en.proc;
+    if ctx[0].nodes[pd].origin != 0 { pd = ctx[0].nodes[pd].origin; }
+    DRQ_reference(ctx, from, ctx[0].nodes[pd].loc, en.loc);
+  }
+  if en.kind == AG_TAG_EXPR_IDENT && en.constant != 0 {
+    DRQ_reference(ctx, from, ctx[0].nodes[en.constant].loc, en.loc);
+  }
+  if eid < ctx[0].parsed_ident.count && en.kind != AG_TAG_EXPR_IDENT && ctx[0].parsed_ident[eid] != "" {
+    was_id := ctx[0].parsed_ident[eid];
+    use_mod := DRQ_module_at(ctx, en.loc);
+    ccap := ctx[0].const_ht_head.count;
+    cslot := cast(int)(DRQ_hash_str(was_id) % cast(u64)ccap);
+    cidx := ctx[0].const_ht_head[cslot];
+    cnt: int;
+    only_cid: int;
+    mod_cid: int;
+    while cidx >= 0 {
+      cid := ctx[0].const_ids[cidx];
+      if ctx[0].nodes[cid].name == was_id {
+        cnt += 1;
+        only_cid = cid;
+        if DRQ_module_at(ctx, ctx[0].nodes[cid].loc) == use_mod {
+          mod_cid = cid;
+        }
+      }
+      cidx = ctx[0].const_next[cidx];
+    }
+    pick := ifx cnt == 1 then only_cid else mod_cid;
+    if pick != 0 {
+      DRQ_reference(ctx, from, ctx[0].nodes[pick].loc, en.loc);
+    }
+  }
+  if en.kind == AG_TAG_EXPR_STRUCT || en.kind == AG_TAG_EXPR_CAST || en.kind == AG_TAG_EXPR_ARRAY {
+    DRQ_walk_type(ctx, from, stamp, en.type, en.d);
+  } else {
+    DRQ_walk_lengths(ctx, from, stamp, en.d);
+  }
+  if en.kind == AG_TAG_EXPR_ENUM && en.type != 0 && ctx[0].types[en.type].kind == AG_KIND_ENUM && ctx[0].types[en.type].decl != 0 {
+    DRQ_reference(ctx, from, ctx[0].nodes[ctx[0].types[en.type].decl].loc, en.loc);
+  }
+  DRQ_walk_expr(ctx, from, stamp, en.a);
+  DRQ_walk_expr(ctx, from, stamp, en.b);
+  DRQ_walk_expr(ctx, from, stamp, en.c);
+  if en.kind == AG_TAG_EXPR_CALL || en.kind == AG_TAG_EXPR_ARRAY {
+    acur := en.head;
+    while acur != 0 {
+      DRQ_walk_expr(ctx, from, stamp, acur);
+      acur = ctx[0].nodes[acur].next;
+    }
+  } else if en.kind == AG_TAG_EXPR_STRUCT {
+    fcur := en.head;
+    while fcur != 0 {
+      DRQ_walk_expr(ctx, from, stamp, ctx[0].nodes[fcur].a);
+      fcur = ctx[0].nodes[fcur].next;
+    }
+  }
+  if eid < ctx[0].parsed_kid_count.count {
+    kst := ctx[0].parsed_kid_start[eid];
+    kcnt := ctx[0].parsed_kid_count[eid];
+    for k: 0..<kcnt {
+      DRQ_walk_expr(ctx, from, stamp, ctx[0].parsed_kids[kst + k]);
+    }
+  }
+}
+
+DRQ_walk_stmt :: (ctx: []DRQ_Ctx, from: string, stamp: int, sid: int) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  sn := ctx[0].nodes[sid];
+  if sn.kind == AG_TAG_STMT_VAR {
+    DRQ_walk_type(ctx, from, stamp, sn.type, sn.d);
+  }
+  DRQ_walk_expr(ctx, from, stamp, sn.a);
+  DRQ_walk_expr(ctx, from, stamp, sn.b);
+  if sn.kind == AG_TAG_STMT_ASSIGN {
+    DRQ_walk_expr(ctx, from, stamp, sn.c);
+  } else if sn.kind == AG_TAG_STMT_PARALLEL_FOR {
+    DRQ_walk_expr(ctx, from, stamp, sn.d);
+    DRQ_walk_stmt(ctx, from, stamp, sn.c);
+  } else if sn.kind != AG_TAG_STMT_VAR {
+    DRQ_walk_stmt(ctx, from, stamp, sn.c);
+    DRQ_walk_stmt(ctx, from, stamp, sn.d);
+  }
+  if sn.kind == AG_TAG_STMT_BLOCK || sn.kind == AG_TAG_STMT_PARALLEL_FOR {
+    bcur := sn.head;
+    while bcur != 0 {
+      DRQ_walk_stmt(ctx, from, stamp, bcur);
+      bcur = ctx[0].nodes[bcur].next;
+    }
+  }
+}
+
+DRQ_walk_struct :: (ctx: []DRQ_Ctx, sid: int) #effects(reads, writes, traps) {
+  dn := ctx[0].nodes[sid];
+  from := DRQ_owner_str(ctx, "struct ", dn.name, "");
+  st := DRQ_owner_stamp(ctx, from);
+  fcur := dn.head;
+  while fcur != 0 {
+    fn := ctx[0].nodes[fcur];
+    DRQ_walk_type(ctx, from, st, fn.type, fn.a);
+    DRQ_walk_expr(ctx, from, st, fn.b);
+    fcur = fn.next;
+  }
+}
+
+DRQ_walk_proc :: (ctx: []DRQ_Ctx, from: string, stamp: int, pid: int) #effects(reads, writes, traps) {
+  dn := ctx[0].nodes[pid];
+  pcur := dn.head;
+  while pcur != 0 {
+    pn := ctx[0].nodes[pcur];
+    DRQ_walk_type(ctx, from, stamp, pn.type, pn.a);
+    pcur = pn.next;
+  }
+  DRQ_walk_type(ctx, from, stamp, dn.type, dn.a);
+  DRQ_walk_stmt(ctx, from, stamp, dn.b);
+}
+
+DRQ_owner_str :: (ctx: []DRQ_Ctx, s0: string, s1: string, s2: string) -> string #effects(reads, writes, traps) {
+  start := ctx[0].arena.at;
+  DRQ_c_str(ctx, s0);
+  DRQ_c_str(ctx, s1);
+  DRQ_c_str(ctx, s2);
+  if ctx[0].arena.overflow { return ""; }
+  return cast(string)ctx[0].arena.buf[start..<ctx[0].arena.at];
+}
+
+DRQ_decl_le :: (a: DRQ_Decl, b: DRQ_Decl) -> bool #pure {
+  if a.unit < b.unit { return true; }
+  if a.unit > b.unit { return false; }
+  if a.line < b.line { return true; }
+  if a.line > b.line { return false; }
+  return a.col <= b.col;
+}
+
+DRQ_ref_le :: (a: DRQ_Ref, b: DRQ_Ref) -> bool #pure {
+  if a.unit < b.unit { return true; }
+  if a.unit > b.unit { return false; }
+  if a.line < b.line { return true; }
+  if a.line > b.line { return false; }
+  if a.col < b.col { return true; }
+  if a.col > b.col { return false; }
+  return a.to <= b.to;
+}
+
+DRQ_sort_decls :: (
+  decls: []DRQ_Decl,
+  n: int,
+  order: []int,
+  moved: []int,
+  tmp_decls: []DRQ_Decl
+) #effects(reads, writes, traps) {
+  for i: 0..<n { order[i] = i; }
+  for i: 1..<n {
+    cur := order[i];
+    j := i;
+    while j > 0 && !DRQ_decl_le(decls[order[j - 1]], decls[cur]) {
+      order[j] = order[j - 1];
+      j -= 1;
+    }
+    order[j] = cur;
+  }
+  for i: 0..<n {
+    idx := order[i];
+    moved[idx] = i;
+    tmp_decls[i] = decls[idx];
+  }
+  for i: 0..<n { decls[i] = tmp_decls[i]; }
+}
+
+DRQ_sort_refs :: (refs: []DRQ_Ref, n: int) #effects(reads, writes, traps) {
+  for i: 1..<n {
+    cur := refs[i];
+    j := i;
+    while j > 0 && !DRQ_ref_le(refs[j - 1], cur) {
+      refs[j] = refs[j - 1];
+      j -= 1;
+    }
+    refs[j] = cur;
+  }
+}
+
+DRQ_build_index :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  first_lines: [] const int,
+  unit_texts: [] const string,
+  unit_abs_paths: [] const string,
+  unit_claims: [] const bool,
+  exp_start: [] const int,
+  exp_count: [] const int,
+  exp_names: [] const string,
+  gens: [] const DRQ_Gen,
+  generic_struct_ids: [] const int,
+  struct_ids: [] const int,
+  enum_ids: [] const int,
+  const_ids: [] const int,
+  proc_ids: [] const int,
+  generic_proc_ids: [] const int,
+  check_ids: [] const int,
+  assert_ids: [] const int,
+  parsed_ident: [] const string,
+  parsed_kid_start: [] const int,
+  parsed_kid_count: [] const int,
+  parsed_kids: [] const int,
+  q_units_out: []DRQ_Unit,
+  decls_out: []DRQ_Decl,
+  refs_out: []DRQ_Ref,
+  decl_ht_keys: []int,
+  decl_ht_vals: []int,
+  const_ht_head: []int,
+  const_next: []int,
+  owner_ht_names: []string,
+  owner_ht_ids: []int,
+  expr_stamp: []int,
+  seen_offs: []int,
+  seen_tos: []int,
+  seen_froms: []string,
+  sort_ints: []int,
+  sort_tmp_decls: []DRQ_Decl,
+  arena_buf: []u8
+) -> DRQ_BuildResult #export_c #effects(all) {
+  if q_units_out.count < units.count || const_ht_head.count == 0 || decl_ht_vals.count == 0 || owner_ht_ids.count == 0 || seen_tos.count == 0 {
+    return DRQ_BuildResult.{overflow = true};
+  }
+  for i: 0..<decl_ht_vals.count { decl_ht_vals[i] = -1; }
+  for i: 0..<const_ht_head.count { const_ht_head[i] = -1; }
+  for i: 0..<owner_ht_ids.count { owner_ht_ids[i] = 0; }
+  for i: 0..<seen_tos.count { seen_tos[i] = -1; }
+  for i: 1..<nodes.count { expr_stamp[i] = 0; }
+
+  ctx := [1]DRQ_Ctx.[DRQ_Ctx.{
+    types = types,
+    nodes = nodes,
+    units = units,
+    first_lines = first_lines,
+    unit_texts = unit_texts,
+    gens = gens,
+    const_ids = const_ids,
+    parsed_ident = parsed_ident,
+    parsed_kid_start = parsed_kid_start,
+    parsed_kid_count = parsed_kid_count,
+    parsed_kids = parsed_kids,
+    q_units = q_units_out,
+    decls = decls_out,
+    refs = refs_out,
+    decl_ht_keys = decl_ht_keys,
+    decl_ht_vals = decl_ht_vals,
+    const_ht_head = const_ht_head,
+    const_next = const_next,
+    owner_ht_names = owner_ht_names,
+    owner_ht_ids = owner_ht_ids,
+    expr_stamp = expr_stamp,
+    seen_offs = seen_offs,
+    seen_tos = seen_tos,
+    seen_froms = seen_froms,
+    arena = DRQ_Arena.{buf = arena_buf},
+  }];
+
+  for u: 0..<units.count {
+    hex: [64]u8;
+    _ = S_hex(S_hash(unit_texts[u]), hex[..]);
+    hstart := ctx[0].arena.at;
+    DRQ_c_str(ctx[..], cast(string)hex[..]);
+    sha := ifx ctx[0].arena.overflow then "" else cast(string)ctx[0].arena.buf[hstart..<ctx[0].arena.at];
+    q_units_out[u] = DRQ_Unit.{
+      path = unit_abs_paths[u],
+      canonical = units[u].canonical,
+      sha256 = sha,
+      module_name = units[u].module_name,
+      claims = unit_claims[u],
+    };
+  }
+  for u: 0..<units.count {
+    if exp_count[u] > 0 && units[u].module_name != "" {
+      for q: 0..<units.count {
+        if q_units_out[q].module_name == units[u].module_name {
+          q_units_out[q].sealed = true;
+        }
+      }
+    }
+  }
+
+  for i: 0..<struct_ids.count {
+    dn := nodes[struct_ids[i]];
+    if dn.origin == 0 { DRQ_add_decl(ctx[..], "struct", dn.name, dn.loc, dn.end_offset, 1); }
+  }
+  for i: 0..<generic_struct_ids.count {
+    dn := nodes[generic_struct_ids[i]];
+    DRQ_add_decl(ctx[..], "struct", dn.name, dn.loc, dn.end_offset, 1);
+  }
+  for i: 0..<enum_ids.count {
+    dn := nodes[enum_ids[i]];
+    DRQ_add_decl(ctx[..], "enum", dn.name, dn.loc, dn.end_offset, 2);
+  }
+  for i: 0..<const_ids.count {
+    dn := nodes[const_ids[i]];
+    DRQ_add_decl(ctx[..], "const", dn.name, dn.loc, dn.end_offset, 3);
+  }
+  ccap := const_ht_head.count;
+  ci := const_ids.count;
+  while ci > 0 {
+    ci -= 1;
+    slot := cast(int)(DRQ_hash_str(nodes[const_ids[ci]].name) % cast(u64)ccap);
+    const_next[ci] = const_ht_head[slot];
+    const_ht_head[slot] = ci;
+  }
+  for i: 0..<proc_ids.count {
+    dn := nodes[proc_ids[i]];
+    if dn.origin == 0 { DRQ_add_decl(ctx[..], "proc", dn.name, dn.loc, dn.end_offset, 0); }
+  }
+  for i: 0..<generic_proc_ids.count {
+    dn := nodes[generic_proc_ids[i]];
+    DRQ_add_decl(ctx[..], "proc", dn.name, dn.loc, dn.end_offset, 0);
+  }
+  if ctx[0].arena.overflow {
+    return DRQ_BuildResult.{overflow = true};
+  }
+
+  for i: 0..<ctx[0].decl_count {
+    du := ctx[0].decls[i].unit;
+    mod_s := ifx du >= 0 then q_units_out[du].module_name else "";
+    if mod_s == "" || !q_units_out[du].sealed {
+      ctx[0].decls[i].exported = true;
+    } else {
+      listed := false;
+      for u: 0..<units.count {
+        if units[u].module_name == mod_s {
+          st := exp_start[u];
+          cnt := exp_count[u];
+          for k: 0..<cnt {
+            if exp_names[st + k] == ctx[0].decls[i].name { listed = true; }
+          }
+        }
+      }
+      ctx[0].decls[i].exported = listed;
+    }
+  }
+
+  for i: 0..<generic_struct_ids.count {
+    DRQ_walk_struct(ctx[..], generic_struct_ids[i]);
+  }
+  for i: 0..<struct_ids.count {
+    if nodes[struct_ids[i]].origin == 0 { DRQ_walk_struct(ctx[..], struct_ids[i]); }
+  }
+  for i: 0..<enum_ids.count {
+    dn := nodes[enum_ids[i]];
+    from := DRQ_owner_str(ctx[..], "enum ", dn.name, "");
+    st := DRQ_owner_stamp(ctx[..], from);
+    mcur := dn.head;
+    while mcur != 0 {
+      DRQ_walk_expr(ctx[..], from, st, nodes[mcur].a);
+      mcur = nodes[mcur].next;
+    }
+  }
+  for i: 0..<const_ids.count {
+    dn := nodes[const_ids[i]];
+    from := DRQ_owner_str(ctx[..], "const ", dn.name, "");
+    st := DRQ_owner_stamp(ctx[..], from);
+    DRQ_walk_expr(ctx[..], from, st, dn.a);
+  }
+  for i: 0..<proc_ids.count {
+    pid := proc_ids[i];
+    dn := nodes[pid];
+    oname := ifx dn.origin != 0 then nodes[dn.origin].name else dn.name;
+    from := DRQ_owner_str(ctx[..], "proc ", oname, "");
+    st := DRQ_owner_stamp(ctx[..], from);
+    DRQ_walk_proc(ctx[..], from, st, pid);
+  }
+  for i: 0..<generic_proc_ids.count {
+    pid := generic_proc_ids[i];
+    dn := nodes[pid];
+    from := DRQ_owner_str(ctx[..], "proc ", dn.name, "");
+    st := DRQ_owner_stamp(ctx[..], from);
+    DRQ_walk_proc(ctx[..], from, st, pid);
+  }
+  for i: 0..<check_ids.count {
+    cn := nodes[check_ids[i]];
+    pref := ifx AG_has_flag(cn.flags, AG_F_FLAG) then "#forall \"" else "#test \"";
+    from := DRQ_owner_str(ctx[..], pref, cn.name, "\"");
+    DRQ_walk_proc(ctx[..], from, DRQ_owner_stamp(ctx[..], from), cn.a);
+  }
+  for i: 0..<assert_ids.count {
+    DRQ_walk_expr(ctx[..], "#assert", DRQ_owner_stamp(ctx[..], "#assert"), assert_ids[i]);
+  }
+
+  if ctx[0].arena.overflow {
+    return DRQ_BuildResult.{overflow = true};
+  }
+  dc := ctx[0].decl_count;
+  rc := ctx[0].ref_count;
+  if sort_ints.count < dc * 2 || sort_tmp_decls.count < dc {
+    return DRQ_BuildResult.{overflow = true};
+  }
+  s_order := sort_ints[0..<dc];
+  s_moved := sort_ints[dc..<dc * 2];
+  DRQ_sort_decls(decls_out, dc, s_order, s_moved, sort_tmp_decls);
+  for i: 0..<rc {
+    refs_out[i].to = s_moved[refs_out[i].to];
+  }
+  DRQ_sort_refs(refs_out, rc);
+  return DRQ_BuildResult.{
+    ok = true,
+    decl_count = dc,
+    ref_count = rc,
+    arena_used = ctx[0].arena.at,
+  };
+}
+
+#test "drq_codecs_cache_and_answers" {
+  jbuf: [128]u8;
+  ja := [1]DRQ_Arena.[DRQ_Arena.{buf = jbuf[..]}];
+  DRQ_a_json(ja[..], "a\"b\\c\nd\x00\x09\x0f\x10\x1f ");
+  #assert cast(string)jbuf[0..<ja[0].at] == "\"a\\\"b\\\\c\\nd\\u0000\\u0009\\u000f\\u0010\\u001f \"";
+  ja[0] = DRQ_Arena.{buf = jbuf[..]};
+  DRQ_a_s64(ja[..], -2147483648);
+  DRQ_a_byte(ja[..], 44);
+  DRQ_a_s64(ja[..], 0);
+  DRQ_a_byte(ja[..], 44);
+  DRQ_a_s64(ja[..], -1);
+  #assert cast(string)jbuf[0..<ja[0].at] == "-2147483648,0,-1";
+  ja[0] = DRQ_Arena.{buf = jbuf[0..<2]};
+  DRQ_a_byte(ja[..], 65);
+  DRQ_a_byte(ja[..], 66);
+  DRQ_a_byte(ja[..], 67);
+  #assert ja[0].overflow && ja[0].at == 2;
+  DRQ_a_byte(ja[..], 68);
+  DRQ_a_str(ja[..], "x");
+  #assert ja[0].at == 2;
+  ja[0] = DRQ_Arena.{buf = jbuf[..]};
+  #assert DRQ_unescape(ja[..], "a\\\\b\\tc\\nd\\") == "a\\b\tc\nd\\";
+
+  h64 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  #assert DRQ_is_hex64(h64) && !DRQ_is_hex64("short") && !DRQ_is_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0");
+  hbad: [64]u8;
+  for i: 0..<64 { hbad[i] = 48; }
+  hbad[0] = 47; #assert !DRQ_is_hex64(cast(string)hbad[..]);
+  hbad[0] = 58; #assert !DRQ_is_hex64(cast(string)hbad[..]);
+  hbad[0] = 96; #assert !DRQ_is_hex64(cast(string)hbad[..]);
+  hbad[0] = 103; #assert !DRQ_is_hex64(cast(string)hbad[..]);
+  hbad[0] = 48; hbad[63] = 102; #assert DRQ_is_hex64(cast(string)hbad[..]);
+  hbad[63] = 57; #assert DRQ_is_hex64(cast(string)hbad[..]);
+  hbad[63] = 97; #assert DRQ_is_hex64(cast(string)hbad[..]);
+
+  #assert DRQ_is_flag("0") && DRQ_is_flag("1") && !DRQ_is_flag("2") && !DRQ_is_flag("");
+  #assert DRQ_field_valid("") && DRQ_field_valid("a\\\\b\\tc\\nd");
+  #assert !DRQ_field_valid("a\tb") && !DRQ_field_valid("a\nb") && !DRQ_field_valid("a\\") && !DRQ_field_valid("a\\x");
+
+  #assert !DRQ_parse_i32("").ok && !DRQ_parse_i32("-").ok && !DRQ_parse_i32("123456789012").ok;
+  #assert !DRQ_parse_i32("/").ok && !DRQ_parse_i32(":").ok;
+  #assert DRQ_parse_i32("0").ok && DRQ_parse_i32("0").val == 0;
+  #assert DRQ_parse_i32("-2147483648").ok && DRQ_parse_i32("-2147483648").val == -2147483648;
+  #assert !DRQ_parse_i32("-2147483649").ok;
+  #assert DRQ_parse_i32("2147483647").ok && DRQ_parse_i32("2147483647").val == 2147483647;
+  #assert !DRQ_parse_i32("2147483648").ok;
+  #assert DRQ_coords_ok(1, 1, 1) && DRQ_coords_ok(1, 1, 2) && !DRQ_coords_ok(0, 1, 1) && !DRQ_coords_ok(1, 0, 1) && !DRQ_coords_ok(2, 1, 1);
+
+  #assert DRQ_display_path("/a/b/c.coax", "") == "/a/b/c.coax";
+  #assert DRQ_display_path("/a/b/", "/a/b/") == "";
+  #assert DRQ_display_path("/a/b", "/a/b/") == "/a/b";
+  #assert DRQ_display_path("/a/b/c.coax", "/a/b/") == "c.coax";
+  #assert DRQ_display_path("/x/c.coax", "/a/b/") == "/x/c.coax";
+  #assert DRQ_display_path("/a/b", "/a/b") == "/a/b";
+  #assert DRQ_display_path("/a/b/c.coax", "/a/b") == "c.coax";
+  #assert DRQ_display_path("/a/bc.coax", "/a/b") == "/a/bc.coax";
+
+  units := [2]DRQ_Unit.[
+    DRQ_Unit.{path = "/p/m\\1\t\n.coax", canonical = "/c/main.coax", sha256 = h64, module_name = "", claims = false, sealed = false},
+    DRQ_Unit.{path = "/p/mod.coax", canonical = "/c/mod.coax", sha256 = h64, module_name = "demo.m", claims = true, sealed = true},
+  ];
+  descs := [1]DRQ_Desc.[DRQ_Desc.{path = "/p/t.pb", sha256 = h64}];
+  decls := [4]DRQ_Decl.[
+    DRQ_Decl.{kind = "proc", name = "f", id = "", unit = 0, line = 1, col = 1, end_line = 2, generated = false, exported = true},
+    DRQ_Decl.{kind = "struct", name = "S", id = "idS", unit = 1, line = 3, col = 4, end_line = 5, generated = false, exported = true},
+    DRQ_Decl.{kind = "enum", name = "E", id = "idE", unit = 1, line = 6, col = 2, end_line = 6, generated = false, exported = false},
+    DRQ_Decl.{kind = "const", name = "f", id = "", unit = -1, line = 1, col = 1, end_line = 1, generated = true, exported = true},
+  ];
+  refs := [3]DRQ_Ref.[
+    DRQ_Ref.{to = 0, unit = 0, line = 2, col = 3, from = "proc main", generated = false},
+    DRQ_Ref.{to = 3, unit = -1, line = 1, col = 1, from = "proc g", generated = true},
+    DRQ_Ref.{to = 1, unit = 0, line = 4, col = 5, from = "proc main", generated = false},
+  ];
+
+  sbuf: [4096]u8;
+  sbuf2: [4096]u8;
+  sr := DRQ_serialize_index(h64, "/c/main.coax", 2, true, units[..], descs[..], decls[..], refs[..], sbuf[..]);
+  #assert sr.ok && !sr.overflow;
+  #assert DRQ_serialize_index(h64, "/c/main.coax", 2, false, units[..], descs[..], decls[..], refs[..], sbuf2[0..<20]).overflow;
+  #assert DRQ_serialize_index(h64, "/c/main.coax", 2, false, units[..], descs[..], decls[..], refs[..], sbuf2[0..<sr.written - 1]).overflow;
+  #assert DRQ_serialize_index(h64, "/c/main.coax", 2, false, units[..], descs[..], decls[..], refs[..], sbuf2[0..<sr.written - 75]).overflow;
+  sr0 := DRQ_serialize_index(h64, "/c/main.coax", 0, false, units[0..<1], descs[0..<0], decls[0..<0], refs[0..<0], sbuf2[..]);
+  #assert sr0.ok && !sr0.overflow;
+
+  pa: [2048]u8;
+  pu: [4]DRQ_Unit;
+  pds: [2]DRQ_Desc;
+  pdc: [6]DRQ_Decl;
+  prf: [4]DRQ_Ref;
+  sealed_str := cast(string)sbuf[0..<sr.written];
+  pr := DRQ_parse_index(sealed_str, pa[..], pu[..], pds[..], pdc[..], prf[..]);
+  #assert pr.ok && !pr.overflow && pr.profile == 2 && pr.library && pr.compiler == h64 && pr.entry == "/c/main.coax";
+  #assert pr.unit_count == 2 && pr.desc_count == 1 && pr.decl_count == 4 && pr.ref_count == 3 && pr.arena_used > 0;
+  #assert pu[0].path == "/p/m\\1\t\n.coax" && pu[0].canonical == "/c/main.coax" && pu[0].sha256 == h64 && pu[0].module_name == "" && !pu[0].claims && !pu[0].sealed;
+  #assert pu[1].path == "/p/mod.coax" && pu[1].canonical == "/c/mod.coax" && pu[1].module_name == "demo.m" && pu[1].claims && pu[1].sealed;
+  #assert pds[0].path == "/p/t.pb" && pds[0].sha256 == h64;
+  #assert pdc[0].kind == "proc" && pdc[0].name == "f" && pdc[0].id == "" && pdc[0].unit == 0 && pdc[0].line == 1 && pdc[0].col == 1 && pdc[0].end_line == 2 && !pdc[0].generated && pdc[0].exported;
+  #assert pdc[1].kind == "struct" && pdc[1].name == "S" && pdc[1].id == "idS" && pdc[1].unit == 1 && pdc[1].line == 3 && pdc[1].col == 4 && pdc[1].end_line == 5 && !pdc[1].generated && pdc[1].exported;
+  #assert pdc[2].kind == "enum" && pdc[2].name == "E" && pdc[2].id == "idE" && !pdc[2].exported;
+  #assert pdc[3].kind == "const" && pdc[3].unit == -1 && pdc[3].generated && pdc[3].exported;
+  #assert prf[0].to == 0 && prf[0].unit == 0 && prf[0].line == 2 && prf[0].col == 3 && prf[0].from == "proc main" && !prf[0].generated;
+  #assert prf[1].to == 3 && prf[1].unit == -1 && prf[1].line == 1 && prf[1].col == 1 && prf[1].from == "proc g" && prf[1].generated;
+  #assert prf[2].to == 1 && prf[2].unit == 0 && prf[2].line == 4 && prf[2].col == 5;
+
+  pr0 := DRQ_parse_index(cast(string)sbuf2[0..<sr0.written], pa[..], pu[..], pds[..], pdc[..], prf[..]);
+  #assert pr0.ok && pr0.profile == 0 && !pr0.library && pr0.unit_count == 1 && pr0.desc_count == 0 && pr0.decl_count == 0 && pr0.ref_count == 0;
+
+  #assert DRQ_index_meta_ok(pr.compiler, pr.entry, pr.profile, pr.library, pr.unit_count, h64, "/c/main.coax", 2, true);
+  #assert !DRQ_index_meta_ok("x", pr.entry, 2, true, 1, h64, "/c/main.coax", 2, true);
+  #assert !DRQ_index_meta_ok(h64, "x", 2, true, 1, h64, "/c/main.coax", 2, true);
+  #assert !DRQ_index_meta_ok(h64, pr.entry, 3, true, 1, h64, "/c/main.coax", 2, true);
+  #assert !DRQ_index_meta_ok(h64, pr.entry, 2, false, 1, h64, "/c/main.coax", 2, true);
+  #assert !DRQ_index_meta_ok(h64, pr.entry, 2, true, 0, h64, "/c/main.coax", 2, true);
+
+  #assert DRQ_parse_index(sealed_str, pa[0..<5], pu[..], pds[..], pdc[..], prf[..]).overflow;
+  #assert DRQ_parse_index(sealed_str, pa[0..<12], pu[..], pds[..], pdc[..], prf[..]).overflow;
+  #assert DRQ_parse_index(sealed_str, pa[0..<28], pu[..], pds[..], pdc[..], prf[..]).overflow;
+  #assert DRQ_parse_index(sealed_str, pa[0..<42], pu[..], pds[..], pdc[..], prf[..]).overflow;
+  #assert DRQ_parse_index(sealed_str, pa[0..<50], pu[..], pds[..], pdc[..], prf[..]).overflow;
+  #assert DRQ_parse_index(sealed_str, pa[0..<pr.arena_used - 1], pu[..], pds[..], pdc[..], prf[..]).overflow;
+  #assert DRQ_parse_index(sealed_str, pa[..], pu[0..<1], pds[..], pdc[..], prf[..]).overflow;
+  #assert DRQ_parse_index(sealed_str, pa[..], pu[..], pds[0..<0], pdc[..], prf[..]).overflow;
+  #assert DRQ_parse_index(sealed_str, pa[..], pu[..], pds[..], pdc[0..<1], prf[..]).overflow;
+  #assert DRQ_parse_index(sealed_str, pa[..], pu[..], pds[..], pdc[..], prf[0..<1]).overflow;
+  #assert !DRQ_parse_index("short", pa[..], pu[..], pds[..], pdc[..], prf[..]).ok;
+  #assert !DRQ_parse_index("012345678901234567890123456789012345678901234567890123456789012345678901234", pa[..], pu[..], pds[..], pdc[..], prf[..]).ok;
+  // Tamper checksum byte and trailing newline
+  sbuf[sr.written - 2] = ifx sbuf[sr.written - 2] == 48 then cast(u8)49 else cast(u8)48;
+  #assert !DRQ_parse_index(cast(string)sbuf[0..<sr.written], pa[..], pu[..], pds[..], pdc[..], prf[..]).ok;
+  sbuf[sr.written - 2] = 90;
+  #assert !DRQ_parse_index(cast(string)sbuf[0..<sr.written], pa[..], pu[..], pds[..], pdc[..], prf[..]).ok;
+  sbuf[sr.written - 1] = 32;
+  #assert !DRQ_parse_index(cast(string)sbuf[0..<sr.written], pa[..], pu[..], pds[..], pdc[..], prf[..]).ok;
+
+  // Answer modes: defines, uses, exports (text + JSON + unknown module + overflows)
+  wf: [6]u8;
+  obuf: [4096]u8;
+  ebuf: [256]u8;
+  ans := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "defines", "f", false, wf[..], obuf[..], ebuf[..]);
+  #assert ans.ok && cast(string)obuf[0..<ans.written] == "main.coax:1:1: proc f\n?:1:1: const f (generated)\n";
+  #assert DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "defines", "f", false, wf[..], obuf[0..<5], ebuf[..]).overflow;
+  ans_dj := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "defines", "S", true, wf[..], obuf[..], ebuf[..]);
+  #assert ans_dj.ok && cast(string)obuf[0..<ans_dj.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"defines\",\"name\":\"S\",\"definitions\":[{\"kind\":\"struct\",\"name\":\"S\",\"id\":\"idS\",\"module\":\"demo.m\",\"file\":\"/c/mod.coax\",\"line\":3,\"column\":4,\"end_line\":5,\"generated\":false,\"exported\":true}]}\n";
+  ans_dje := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "defines", "E", true, wf[..], obuf[..], ebuf[..]);
+  #assert ans_dje.ok && cast(string)obuf[0..<ans_dje.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"defines\",\"name\":\"E\",\"definitions\":[{\"kind\":\"enum\",\"name\":\"E\",\"id\":\"idE\",\"module\":\"demo.m\",\"file\":\"/c/mod.coax\",\"line\":6,\"column\":2,\"end_line\":6,\"generated\":false,\"exported\":false}]}\n";
+  ans_dj2 := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "defines", "f", true, wf[..], obuf[..], ebuf[..]);
+  #assert ans_dj2.ok && cast(string)obuf[0..<ans_dj2.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"defines\",\"name\":\"f\",\"definitions\":[{\"kind\":\"proc\",\"name\":\"f\",\"id\":null,\"module\":null,\"file\":\"/c/main.coax\",\"line\":1,\"column\":1,\"end_line\":2,\"generated\":false,\"exported\":true},{\"kind\":\"const\",\"name\":\"f\",\"id\":null,\"module\":null,\"file\":null,\"line\":1,\"column\":1,\"end_line\":1,\"generated\":true,\"exported\":true}]}\n";
+
+  ans_u := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "uses", "f", false, wf[..], obuf[..], ebuf[..]);
+  #assert ans_u.ok && cast(string)obuf[0..<ans_u.written] == "main.coax:2:3: proc main\n?:1:1: proc g (generated)\n";
+  #assert DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "uses", "f", false, wf[..], obuf[0..<5], ebuf[..]).overflow;
+  ans_uj := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "uses", "f", true, wf[..], obuf[..], ebuf[..]);
+  #assert ans_uj.ok && cast(string)obuf[0..<ans_uj.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"uses\",\"name\":\"f\",\"definitions\":[{\"kind\":\"proc\",\"name\":\"f\",\"id\":null,\"module\":null,\"file\":\"/c/main.coax\",\"line\":1,\"column\":1,\"end_line\":2,\"generated\":false,\"exported\":true},{\"kind\":\"const\",\"name\":\"f\",\"id\":null,\"module\":null,\"file\":null,\"line\":1,\"column\":1,\"end_line\":1,\"generated\":true,\"exported\":true}],\"uses\":[{\"file\":\"/c/main.coax\",\"line\":2,\"column\":3,\"from\":\"proc main\",\"kind\":\"proc\",\"to\":null,\"generated\":false},{\"file\":null,\"line\":1,\"column\":1,\"from\":\"proc g\",\"kind\":\"const\",\"to\":null,\"generated\":true}]}\n";
+  ans_ujs := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "uses", "S", true, wf[..], obuf[..], ebuf[..]);
+  #assert ans_ujs.ok && cast(string)obuf[0..<ans_ujs.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"uses\",\"name\":\"S\",\"definitions\":[{\"kind\":\"struct\",\"name\":\"S\",\"id\":\"idS\",\"module\":\"demo.m\",\"file\":\"/c/mod.coax\",\"line\":3,\"column\":4,\"end_line\":5,\"generated\":false,\"exported\":true}],\"uses\":[{\"file\":\"/c/main.coax\",\"line\":4,\"column\":5,\"from\":\"proc main\",\"kind\":\"struct\",\"to\":\"idS\",\"generated\":false}]}\n";
+
+  ans_e0 := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "exports", "", false, wf[..], obuf[..], ebuf[..]);
+  #assert ans_e0.ok && cast(string)obuf[0..<ans_e0.written] == "main.coax:1:1: proc f\n";
+  ans_e1 := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "exports", "demo.m", false, wf[..], obuf[..], ebuf[..]);
+  #assert ans_e1.ok && cast(string)obuf[0..<ans_e1.written] == "mod.coax:3:4: struct S\n";
+  ans_enone := DRQ_answer("/c/none.coax", "/c", units[..], decls[0..<1], refs[..], "exports", "", true, wf[..], obuf[..], ebuf[..]);
+  #assert ans_enone.ok && cast(string)obuf[0..<ans_enone.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"exports\",\"module\":null,\"sealed\":false,\"exports\":[]}\n";
+  ans_ej0 := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "exports", "", true, wf[..], obuf[..], ebuf[..]);
+  #assert ans_ej0.ok && cast(string)obuf[0..<ans_ej0.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"exports\",\"module\":null,\"sealed\":false,\"exports\":[{\"kind\":\"proc\",\"name\":\"f\",\"id\":null,\"module\":null,\"file\":\"/c/main.coax\",\"line\":1,\"column\":1,\"end_line\":2,\"generated\":false,\"exported\":true}]}\n";
+  ans_em := DRQ_answer("/c/mod.coax", "/c", units[..], decls[..], refs[..], "exports", "", true, wf[..], obuf[..], ebuf[..]);
+  #assert ans_em.ok && cast(string)obuf[0..<ans_em.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"exports\",\"module\":\"demo.m\",\"sealed\":true,\"exports\":[{\"kind\":\"struct\",\"name\":\"S\",\"id\":\"idS\",\"module\":\"demo.m\",\"file\":\"/c/mod.coax\",\"line\":3,\"column\":4,\"end_line\":5,\"generated\":false,\"exported\":true}]}\n";
+  ans_bad := DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "exports", "nope", false, wf[..], obuf[..], ebuf[..]);
+  #assert !ans_bad.ok && cast(string)ebuf[0..<ans_bad.err_len] == "coax: query: no module 'nope' in this program\n";
+  #assert DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "exports", "nope", false, wf[..], obuf[..], ebuf[0..<5]).overflow;
+  #assert DRQ_answer("/c/main.coax", "/c", units[..], decls[..], refs[..], "exports", "", false, wf[..], obuf[0..<5], ebuf[..]).overflow;
+}
+
+#test "drq_build_index_and_sort" {
+  // Two units + 1 generated region:
+  // Unit 0 (0..<80, module "m.a", sealed via export "PubS"):
+  //   0..20:  "PubS :: struct {\n}\n\n"
+  //   20..40: "K :: 10;\nPriv :: 1;\n"
+  //   40..80: "use_fn :: (p: m.PubS) { x: K.v; }\n     \n"
+  // Unit 1 (80..<140, module "m.b", unsealed):
+  //   80..140: "K :: 20;\nE :: enum u8 { a; }\nf :: () { a := E.a; b := K; }\n\n"
+  // Gen region (140..<160, directive at offset 10 line 1 col 1)
+  u0_txt := "PubS :: struct {\n}\n\nK :: 10;\nPriv :: 1;\nuse_fn :: (p: m.PubS) { x := K; }      \n";
+  u1_txt := "K :: 20;\nE :: enum u8 { a; }\nf :: () { a := E.a; b := K; } \n";
+  units := [2]AG_Unit.[
+    AG_Unit.{canonical = "/c/a.coax", module_name = "m.a", begin = 0, end_offset = 80},
+    AG_Unit.{canonical = "/c/b.coax", module_name = "m.b", begin = 80, end_offset = 140},
+  ];
+  first_lines := [2]int.[1, 10];
+  unit_texts := [2]string.[u0_txt, u1_txt];
+  abs_paths := [2]string.["/p/a.coax", "/p/b.coax"];
+  claims := [2]bool.[true, false];
+  exp_start := [2]int.[0, 1];
+  exp_count := [2]int.[1, 0];
+  exp_names := [1]string.["PubS"];
+  gens := [1]DRQ_Gen.[DRQ_Gen.{start = 140, end_offset = 160, directive = AG_Loc.{line = 1, column = 1, offset = 0}}];
+
+  // Types: 1=void, 2=int, 3=PubS(struct decl=1), 4=PubS_inst(origin->1, decl=2), 5=E(enum decl=3), 6=[]PubS
+  types: [7]AG_Type;
+  types[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  types[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, name = "int"};
+  types[3] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, name = "PubS"};
+  types[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2, name = "PubS"};
+  types[5] = AG_Type.{kind = AG_KIND_ENUM, decl = 3, elem = 2, name = "E"};
+  types[6] = AG_Type.{kind = AG_KIND_VIEW, elem = 4};
+
+  nodes: [32]AG_Node;
+  // 1: Struct PubS at off 0..18 (1 newline -> end_line 2!), 2: struct instance (origin=1)
+  nodes[1] = AG_Node.{kind = AG_TAG_STRUCT, type = 3, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 18, name = "PubS"};
+  nodes[2] = AG_Node.{kind = AG_TAG_STRUCT, type = 4, origin = 1, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 18, name = "PubS"};
+  // 3: Enum E in unit 1 at off 89 ("E :: enum..."), member 4 ("a" = expr 25)
+  nodes[3] = AG_Node.{kind = AG_TAG_ENUM, type = 5, head = 4, loc = AG_Loc.{line = 11, column = 1, offset = 89}, end_offset = 108, name = "E"};
+  nodes[4] = AG_Node.{kind = AG_TAG_MEMBER, a = 25, name = "a"};
+  // 5: Const K in unit 0 at off 20, 6: Const Priv in unit 0 at off 29, 7: Const K in unit 1 at off 80, 29: SingleConst in gen at off 145
+  nodes[5] = AG_Node.{kind = AG_TAG_CONSTANT, type = 2, a = 15, loc = AG_Loc.{line = 4, column = 1, offset = 20}, end_offset = 28, name = "K"};
+  nodes[6] = AG_Node.{kind = AG_TAG_CONSTANT, type = 2, loc = AG_Loc.{line = 5, column = 1, offset = 29}, end_offset = 38, name = "Priv"};
+  nodes[7] = AG_Node.{kind = AG_TAG_CONSTANT, type = 2, loc = AG_Loc.{line = 10, column = 1, offset = 80}, end_offset = 88, name = "K"};
+  nodes[29] = AG_Node.{kind = AG_TAG_CONSTANT, type = 2, loc = AG_Loc.{line = 1, column = 1, offset = 145}, end_offset = 155, name = "GenC"};
+  // 8: Generic struct GS with field 9 (type_expr 10 -> m.PubS at off 54)
+  nodes[8] = AG_Node.{kind = AG_TAG_STRUCT, type = 3, head = 9, flags = AG_F_GENERIC, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 5, name = "PubS"};
+  nodes[9] = AG_Node.{kind = AG_TAG_FIELD, type = 6, a = 11, b = 15, name = "fld"};
+  // 10: TypeNamed "PubS" at off 54 ("m.PubS" in u0_txt: u0_txt[54..60] == "m.PubS", 1 hop -> delta +2!), 11: TypeView -> b=10, a=15 (length expr!)
+  nodes[10] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 6, column = 15, offset = 54}, name = "PubS"};
+  nodes[11] = AG_Node.{kind = AG_TAG_TYPE_VIEW, a = 15, b = 10};
+  // 12: Proc use_fn at off 40, param 13 (type=6, a=11), body=14 (STMT_BLOCK -> 16)
+  nodes[12] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 13, b = 14, loc = AG_Loc.{line = 6, column = 1, offset = 40}, end_offset = 73, name = "use_fn"};
+  nodes[13] = AG_Node.{kind = AG_TAG_PARAM, type = 6, a = 11, name = "p"};
+  nodes[14] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 16};
+  // 15: Folded EXPR_INT at off 69 ("K" in u0_txt: u0_txt[69] == 'K'), parsed_ident[15] = "K" (disambiguated to unit 0's K = node 5!)
+  nodes[15] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 2, loc = AG_Loc.{line = 6, column = 30, offset = 69}};
+  // 16: STMT_VAR (type=3, d=10, a=15, next=17), 17: STMT_ASSIGN (c=18), 18: EXPR_ENUM at off 125 ('.' in "E.a" in u1_txt: u1_txt[44..47] == "E.a", off=80+45=125 -> delta -1!)
+  nodes[16] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 3, d = 10, a = 15, next = 17};
+  nodes[17] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 18, next = 19};
+  nodes[18] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 5, loc = AG_Loc.{line = 12, column = 16, offset = 125}};
+  // 19: STMT_PARALLEL_FOR (d=20, head=21), 20: EXPR_CALL (proc=22 instance of 12, head=23, at off 40 "use_fn"), 21: STMT_EXPR (a=24)
+  nodes[19] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 20, head = 21};
+  nodes[21] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 24};
+  nodes[22] = AG_Node.{kind = AG_TAG_PROC, type = 1, origin = 12, b = 14, loc = AG_Loc.{line = 6, column = 1, offset = 40}, name = "use_fn_i"};
+  nodes[20] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 22, head = 23, loc = AG_Loc.{line = 6, column = 1, offset = 40}};
+  nodes[23] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 6, loc = AG_Loc.{line = 5, column = 1, offset = 29}};
+  // 24: EXPR_STRUCT (type=3, d=10, head=26 FIELD_INIT a=27), 27: EXPR_CAST (type=3, d=10, a=28), 28: EXPR_ARRAY (type=3, d=10, head=30)
+  nodes[24] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 3, d = 10, head = 26};
+  nodes[26] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 27};
+  nodes[27] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 3, d = 10, a = 28};
+  nodes[28] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 3, d = 10, head = 30};
+  // 30: Folded EXPR_INT in gen region at off 145, parsed_ident[30] = "GenC" (unique const -> node 29!)
+  nodes[30] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 2, loc = AG_Loc.{line = 1, column = 1, offset = 145}};
+  // 25: Folded EXPR_INT in unit 1 at off 134 ("K" in u1_txt: 80 + 54 = 134), parsed_ident[25] = "K", parsed_kids -> [23]
+  nodes[25] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 2, loc = AG_Loc.{line = 12, column = 25, offset = 134}};
+  // 31: CheckDecl (#forall, a=12)
+  nodes[31] = AG_Node.{kind = AG_TAG_CHECK, a = 12, flags = AG_F_FLAG, name = "prop"};
+
+  p_ident: [32]string;
+  p_ident[15] = "K";
+  p_ident[25] = "K";
+  p_ident[30] = "GenC";
+  p_kstart: [32]int;
+  p_kcount: [32]int;
+  p_kcount[25] = 1;
+  p_kids := [1]int.[23];
+
+  gs_ids := [1]int.[8];
+  s_ids := [2]int.[1, 2];
+  e_ids := [1]int.[3];
+  c_ids := [4]int.[5, 6, 7, 29];
+  pr_ids := [2]int.[12, 22];
+  gp_ids := [1]int.[12];
+  chk_ids := [1]int.[31];
+  ast_ids := [1]int.[25];
+
+  qu_out: [4]DRQ_Unit;
+  dc_out: [16]DRQ_Decl;
+  rf_out: [32]DRQ_Ref;
+  dht_k: [32]int;
+  dht_v: [32]int;
+  cht_h: [16]int;
+  c_nxt: [8]int;
+  oht_n: [32]string;
+  oht_i: [32]int;
+  estmp: [32]int;
+  sn_o: [64]int;
+  sn_t: [64]int;
+  sn_f: [64]string;
+  s_ints: [48]int;
+  s_tdc: [16]DRQ_Decl;
+  s_trf: [32]DRQ_Ref;
+  abuf: [8192]u8;
+
+  //Note gs_ids[0]=8 had same offset 0 as struct 1, let's give 8 its own offset 2 so decls are distinct
+  nodes[8].loc = AG_Loc.{line = 1, column = 3, offset = 2};
+  nodes[8].name = "GS";
+  gp_only: [1]int;
+
+  br := DRQ_build_index(
+    types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..],
+    exp_start[..], exp_count[..], exp_names[..], gens[..],
+    gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..],
+    p_ident[..], p_kstart[..], p_kcount[..], p_kids[..],
+    qu_out[..], dc_out[..], rf_out[..], dht_k[..], dht_v[..], cht_h[..], c_nxt[..],
+    oht_n[..], oht_i[..], estmp[..], sn_o[..], sn_t[..], sn_f[..],
+    s_ints[..], s_tdc[..], abuf[..]);
+  #assert br.ok && !br.overflow && br.decl_count == 8 && br.ref_count > 10 && br.arena_used > 128;
+  // Exact-capacity call kills '<' -> '<=' and multiplier mutants on sort scratch & hash tables
+  br_exact := DRQ_build_index(
+    types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..],
+    exp_start[..], exp_count[..], exp_names[..], gens[..],
+    gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..],
+    p_ident[..], p_kstart[..], p_kcount[..], p_kids[..],
+    qu_out[0..<2], dc_out[0..<8], rf_out[0..<br.ref_count], dht_k[0..<16], dht_v[0..<16], cht_h[0..<2], c_nxt[0..<4],
+    oht_n[0..<18], oht_i[0..<18], estmp[..], sn_o[0..<br.ref_count * 2], sn_t[0..<br.ref_count * 2], sn_f[0..<br.ref_count * 2],
+    s_ints[0..<16], s_tdc[0..<8], abuf[0..<br.arena_used]);
+  #assert br_exact.ok && !br_exact.overflow && br_exact.decl_count == 8 && br_exact.ref_count == br.ref_count;
+  // Check every ref's remapped target, coordinates, owner, and sort order
+  rc := br_exact.ref_count;
+  for i: 0..<rc {
+    #assert rf_out[i].to >= 0 && rf_out[i].to < 8 && rf_out[i].from != "";
+    if i > 0 { #assert DRQ_ref_le(rf_out[i - 1], rf_out[i]); }
+  }
+  wf: [16]u8;
+  obuf: [4096]u8;
+  ebuf: [128]u8;
+  u_pubs := DRQ_answer("/c/a.coax", "/c", qu_out[0..<2], dc_out[0..<8], rf_out[0..<rc], "uses", "PubS", false, wf[..], obuf[..], ebuf[..]);
+  #assert u_pubs.ok && cast(string)obuf[0..<u_pubs.written] == "a.coax:6:17: struct GS\na.coax:6:17: proc use_fn\na.coax:6:17: #forall \"prop\"\n";
+  u_genc := DRQ_answer("/c/a.coax", "/c", qu_out[0..<2], dc_out[0..<8], rf_out[0..<rc], "uses", "GenC", false, wf[..], obuf[..], ebuf[..]);
+  #assert u_genc.ok && cast(string)obuf[0..<u_genc.written] == "a.coax:1:1: proc use_fn (generated)\na.coax:1:1: #forall \"prop\" (generated)\n";
+  u_priv := DRQ_answer("/c/a.coax", "/c", qu_out[0..<2], dc_out[0..<8], rf_out[0..<rc], "uses", "Priv", false, wf[..], obuf[..], ebuf[..]);
+  #assert u_priv.ok && cast(string)obuf[0..<u_priv.written] == "a.coax:5:1: enum E\na.coax:5:1: proc use_fn\na.coax:5:1: #forall \"prop\"\na.coax:5:1: #assert\n";
+  u_fn := DRQ_answer("/c/a.coax", "/c", qu_out[0..<2], dc_out[0..<8], rf_out[0..<rc], "uses", "use_fn", false, wf[..], obuf[..], ebuf[..]);
+  #assert u_fn.ok && cast(string)obuf[0..<u_fn.written] == "a.coax:6:1: proc use_fn\na.coax:6:1: #forall \"prop\"\n";
+  u_k := DRQ_answer("/c/a.coax", "/c", qu_out[0..<2], dc_out[0..<8], rf_out[0..<rc], "uses", "K", false, wf[..], obuf[..], ebuf[..]);
+  #assert u_k.ok && cast(string)obuf[0..<u_k.written] == "a.coax:6:30: struct GS\na.coax:6:30: const K\na.coax:6:30: proc use_fn\na.coax:6:30: #forall \"prop\"\nb.coax:3:25: enum E\nb.coax:3:25: #assert\n";
+  u_e := DRQ_answer("/c/a.coax", "/c", qu_out[0..<2], dc_out[0..<8], rf_out[0..<rc], "uses", "E", false, wf[..], obuf[..], ebuf[..]);
+  #assert u_e.ok && cast(string)obuf[0..<u_e.written] == "b.coax:3:15: proc use_fn\nb.coax:3:15: #forall \"prop\"\n";
+
+  // Direct boundary tests on DRQ_source_point, DRQ_anchor, DRQ_written_at
+  sp_eof := DRQ_source_point(units[..], first_lines[..], gens[0..<0], AG_Loc.{line = 13, column = 1, offset = 140});
+  #assert sp_eof.line == 4 && sp_eof.offset == 60;
+  sp_out := DRQ_source_point(units[..], first_lines[..], gens[..], AG_Loc.{line = 99, column = 2, offset = 200});
+  #assert sp_out.line == 99 && sp_out.offset == 200;
+  #assert !DRQ_written_at("xPubS", 1, "PubS") && !DRQ_written_at("PubSx", 0, "PubS");
+  #assert DRQ_written_at("PubS", 0, "PubS") && !DRQ_written_at("PubS", -1, "PubS") && !DRQ_written_at("PubS", 1, "PubS");
+  #assert qu_out[0].path == "/p/a.coax" && qu_out[0].canonical == "/c/a.coax" && qu_out[0].sha256.count == 64 && qu_out[0].module_name == "m.a" && qu_out[0].claims && qu_out[0].sealed;
+  #assert qu_out[1].path == "/p/b.coax" && qu_out[1].canonical == "/c/b.coax" && qu_out[1].sha256.count == 64 && qu_out[1].module_name == "m.b" && !qu_out[1].claims && !qu_out[1].sealed;
+  #assert dc_out[0].kind == "struct" && dc_out[0].name == "PubS" && dc_out[0].id != "" && dc_out[0].unit == 0 && dc_out[0].line == 1 && dc_out[0].col == 1 && dc_out[0].end_line == 2 && !dc_out[0].generated && dc_out[0].exported;
+  #assert dc_out[1].kind == "const" && dc_out[1].name == "GenC" && dc_out[1].unit == 0 && dc_out[1].line == 1 && dc_out[1].col == 1 && dc_out[1].end_line == 1 && dc_out[1].generated && !dc_out[1].exported;
+  #assert dc_out[2].kind == "struct" && dc_out[2].name == "GS" && dc_out[2].unit == 0 && dc_out[2].line == 1 && dc_out[2].col == 3 && !dc_out[2].exported;
+  #assert dc_out[3].kind == "const" && dc_out[3].name == "K" && dc_out[3].unit == 0 && dc_out[3].line == 4 && dc_out[3].col == 1 && !dc_out[3].exported;
+  #assert dc_out[4].kind == "const" && dc_out[4].name == "Priv" && dc_out[4].unit == 0 && dc_out[4].line == 5 && dc_out[4].col == 1 && !dc_out[4].exported;
+  #assert dc_out[5].kind == "proc" && dc_out[5].name == "use_fn" && dc_out[5].unit == 0 && dc_out[5].line == 6 && dc_out[5].col == 1 && !dc_out[5].exported;
+  #assert dc_out[6].kind == "const" && dc_out[6].name == "K" && dc_out[6].unit == 1 && dc_out[6].exported && dc_out[6].line == 1 && dc_out[6].col == 1;
+  #assert dc_out[7].kind == "enum" && dc_out[7].name == "E" && dc_out[7].unit == 1 && dc_out[7].line == 2 && dc_out[7].col == 1 && dc_out[7].exported;
+
+  // Check overflow guards on DRQ_build_index
+  _ = s_trf;
+  #assert DRQ_build_index(types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..], exp_start[..], exp_count[..], exp_names[..], gens[..], gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..], p_ident[..], p_kstart[..], p_kcount[..], p_kids[..], qu_out[0..<1], dc_out[..], rf_out[..], dht_k[..], dht_v[..], cht_h[..], c_nxt[..], oht_n[..], oht_i[..], estmp[..], sn_o[..], sn_t[..], sn_f[..], s_ints[..], s_tdc[..], abuf[..]).overflow;
+  #assert DRQ_build_index(types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..], exp_start[..], exp_count[..], exp_names[..], gens[..], gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..], p_ident[..], p_kstart[..], p_kcount[..], p_kids[..], qu_out[..], dc_out[0..<3], rf_out[..], dht_k[..], dht_v[..], cht_h[..], c_nxt[..], oht_n[..], oht_i[..], estmp[..], sn_o[..], sn_t[..], sn_f[..], s_ints[..], s_tdc[..], abuf[..]).overflow;
+  #assert DRQ_build_index(types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..], exp_start[..], exp_count[..], exp_names[..], gens[..], gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..], p_ident[..], p_kstart[..], p_kcount[..], p_kids[..], qu_out[..], dc_out[..], rf_out[0..<3], dht_k[..], dht_v[..], cht_h[..], c_nxt[..], oht_n[..], oht_i[..], estmp[..], sn_o[..], sn_t[..], sn_f[..], s_ints[..], s_tdc[..], abuf[..]).overflow;
+  #assert DRQ_build_index(types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..], exp_start[..], exp_count[..], exp_names[..], gens[..], gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..], p_ident[..], p_kstart[..], p_kcount[..], p_kids[..], qu_out[..], dc_out[..], rf_out[..], dht_k[0..<4], dht_v[0..<4], cht_h[..], c_nxt[..], oht_n[..], oht_i[..], estmp[..], sn_o[..], sn_t[..], sn_f[..], s_ints[..], s_tdc[..], abuf[..]).overflow;
+  #assert DRQ_build_index(types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..], exp_start[..], exp_count[..], exp_names[..], gens[..], gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..], p_ident[..], p_kstart[..], p_kcount[..], p_kids[..], qu_out[..], dc_out[..], rf_out[..], dht_k[..], dht_v[..], cht_h[..], c_nxt[..], oht_n[0..<4], oht_i[0..<4], estmp[..], sn_o[..], sn_t[..], sn_f[..], s_ints[..], s_tdc[..], abuf[..]).overflow;
+  #assert DRQ_build_index(types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..], exp_start[..], exp_count[..], exp_names[..], gens[..], gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..], p_ident[..], p_kstart[..], p_kcount[..], p_kids[..], qu_out[..], dc_out[..], rf_out[..], dht_k[..], dht_v[..], cht_h[..], c_nxt[..], oht_n[..], oht_i[..], estmp[..], sn_o[0..<4], sn_t[0..<4], sn_f[0..<4], s_ints[..], s_tdc[..], abuf[..]).overflow;
+  #assert DRQ_build_index(types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..], exp_start[..], exp_count[..], exp_names[..], gens[..], gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..], p_ident[..], p_kstart[..], p_kcount[..], p_kids[..], qu_out[..], dc_out[..], rf_out[..], dht_k[..], dht_v[..], cht_h[..], c_nxt[..], oht_n[..], oht_i[..], estmp[..], sn_o[..], sn_t[..], sn_f[..], s_ints[0..<15], s_tdc[..], abuf[..]).overflow;
+  #assert DRQ_build_index(types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..], exp_start[..], exp_count[..], exp_names[..], gens[..], gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..], p_ident[..], p_kstart[..], p_kcount[..], p_kids[..], qu_out[..], dc_out[..], rf_out[..], dht_k[..], dht_v[..], cht_h[..], c_nxt[..], oht_n[..], oht_i[..], estmp[..], sn_o[..], sn_t[..], sn_f[..], s_ints[..], s_tdc[0..<7], abuf[..]).overflow;
+  #assert DRQ_build_index(types[..], nodes[..], units[..], first_lines[..], unit_texts[..], abs_paths[..], claims[..], exp_start[..], exp_count[..], exp_names[..], gens[..], gs_ids[..], s_ids[..], e_ids[..], c_ids[..], pr_ids[..], gp_only[0..<0], chk_ids[..], ast_ids[..], p_ident[..], p_kstart[..], p_kcount[..], p_kids[..], qu_out[..], dc_out[..], rf_out[..], dht_k[..], dht_v[..], cht_h[..], c_nxt[..], oht_n[..], oht_i[..], estmp[..], sn_o[..], sn_t[..], sn_f[..], s_ints[..], s_tdc[..], abuf[0..<60]).overflow;
+
+  // Sort tie-breakers directly
+  d_arr := [4]DRQ_Decl.[
+    DRQ_Decl.{name = "d", unit = 1, line = 1, col = 2},
+    DRQ_Decl.{name = "c", unit = 0, line = 2, col = 1},
+    DRQ_Decl.{name = "b", unit = 0, line = 1, col = 3},
+    DRQ_Decl.{name = "a", unit = 0, line = 1, col = 1},
+  ];
+  DRQ_sort_decls(d_arr[..], 4, s_ints[0..<4], s_ints[4..<8], s_tdc[..]);
+  #assert d_arr[0].name == "a" && d_arr[1].name == "b" && d_arr[2].name == "c" && d_arr[3].name == "d";
+
+  r_arr := [5]DRQ_Ref.[
+    DRQ_Ref.{unit = 1, line = 1, col = 1, to = 0},
+    DRQ_Ref.{unit = 0, line = 2, col = 1, to = 0},
+    DRQ_Ref.{unit = 0, line = 1, col = 2, to = 0},
+    DRQ_Ref.{unit = 0, line = 1, col = 1, to = 2},
+    DRQ_Ref.{unit = 0, line = 1, col = 1, to = 1},
+  ];
+  DRQ_sort_refs(r_arr[..], 5);
+  #assert r_arr[0].to == 1 && r_arr[1].to == 2 && r_arr[2].col == 2 && r_arr[3].line == 2 && r_arr[4].unit == 1;
+}
+
+#test "drq_parse_index_rejections" {
+  h := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  hdr := "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\nmode\t0\t0\n";
+  u0 := "unit\t/p/m.coax\t/c/m.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\n";
+  d0 := "decl\tproc\tf\t\t0\t1\t1\t1\t0\t1\n";
+  r0 := "ref\t0\t0\t1\t1\tp\t0\n";
+  ds0 := "descriptor\t/p/t.pb\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+
+  bads := [17]string.[
+    "coax.query-index.v1\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\nmode\t0\t0\n",
+    "coax.query-index.v2\nentry\t/c/m.coax\nmode\t0\t0\n",
+    "coax.query-index.v2\ncompiler\tbad\nentry\t/c/m.coax\nmode\t0\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t1\nentry\t/c/m.coax\nmode\t0\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\nmode\t0\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t\nmode\t0\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/\\xm.coax\nmode\t0\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\t1\nmode\t0\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\nentry\t/c/m.coax\nmode\t0\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nmode\t0\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\nmode\t-1\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\nmode\tx\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\nmode\t0\t2\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\nmode\t0\t0\t0\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\n",
+    "coax.query-index.v2\ncompiler\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nentry\t/c/m.coax\nmode\t0\t0\nunit\t/p/m.coax\t/c/m.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\ta\tb\tc\td\te\tf\tg\th\ti\tj\n",
+    "",
+  ];
+  pa: [1024]u8;
+  pu: [4]DRQ_Unit;
+  pds: [2]DRQ_Desc;
+  pdc: [4]DRQ_Decl;
+  prf: [4]DRQ_Ref;
+  buf: [2048]u8;
+
+  // Test post-header malformed records built with hdr + tail
+  tails := [36]string.[
+    "mode\t0\t0\nend\n",
+    "end\n",
+    "end\t1\n",
+    "unit\t/p/m.coax\t/c/m.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\n",
+    "unit\t/p/x.coax\t/c/x.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\n",
+    "unit\t\t/c/m.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\n",
+    "unit\t/p/m.coax\t\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\n",
+    "unit\t\\x\t/c/m.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\n",
+    "unit\t/p/m.coax\t\\x\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\n",
+    "unit\t/p/m.coax\t/c/m.coax\tbad\t\t0\t0\nend\n",
+    "unit\t/p/m.coax\t/c/m.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\\x\t0\t0\nend\n",
+    "unit\t/p/m.coax\t/c/m.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t2\t0\nend\n",
+    "unit\t/p/m.coax\t/c/m.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t2\nend\n",
+    "unit\t/p/m.coax\t/c/m.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nend\n",
+    "descriptor\t/p/t.pb\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+    "decl\tproc\tf\t\t0\t1\t1\t1\t0\t1\n",
+    "ref\t0\t0\t1\t1\tp\t0\n",
+    "bogus\t1\n",
+    // Ordering & dup violations after valid u0 (built below in loop when k >= 18)
+    "unit\t/p/m.coax\t/c/2.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\n",
+    "unit\t/p/2.coax\t/c/m.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\n",
+    "descriptor\t\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nend\n",
+    "descriptor\t\\x\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nend\n",
+    "descriptor\t/p/t.pb\tbad\nend\n",
+    "descriptor\t/p/t.pb\nend\n",
+    "decl\tbad\tf\t\t0\t1\t1\t1\t0\t1\nend\n",
+    "decl\tproc\t\t\t0\t1\t1\t1\t0\t1\nend\n",
+    "decl\tproc\t\\x\t\t0\t1\t1\t1\t0\t1\nend\n",
+    "decl\tproc\tf\t\\x\t0\t1\t1\t1\t0\t1\nend\n",
+    "decl\tproc\tf\t\t0\t1\t1\t1\t2\t1\nend\n",
+    "decl\tproc\tf\t\t0\t1\t1\t1\t0\t2\nend\n",
+    "decl\tproc\tf\t\t-2\t1\t1\t1\t1\t1\nend\n",
+    "decl\tproc\tf\t\t1\t1\t1\t1\t0\t1\nend\n",
+    "decl\tproc\tf\t\t-1\t1\t1\t1\t0\t1\nend\n",
+    "decl\tproc\tf\t\t0\t0\t1\t1\t0\t1\nend\n",
+    "decl\tproc\tf\t\tx\t1\t1\t1\t0\t1\nend\n",
+    "end\nextra\n",
+  ];
+  _ = h;
+  for k: 0..<17 {
+    ar := [1]DRQ_Arena.[DRQ_Arena.{buf = buf[..]}];
+    DRQ_a_str(ar[..], bads[k]);
+    if k == 6 {
+      DRQ_a_str(ar[..], "unit\t/p/m.coax\t/c/xm.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\n");
+    } else if k < 15 {
+      DRQ_a_str(ar[..], u0);
+      DRQ_a_str(ar[..], "end\n");
+    }
+    bl := ar[0].at;
+    hx: [64]u8;
+    _ = S_hex(S_hash(cast(string)buf[0..<bl]), hx[..]);
+    DRQ_a_str(ar[..], "checksum\t");
+    DRQ_a_str(ar[..], cast(string)hx[..]);
+    DRQ_a_byte(ar[..], 10);
+    #assert !DRQ_parse_index(cast(string)buf[0..<ar[0].at], pa[..], pu[..], pds[..], pdc[..], prf[..]).ok;
+  }
+  #assert !DRQ_parse_index("no-newline", pa[..], pu[..], pds[..], pdc[..], prf[..]).ok;
+  for k: 0..<36 {
+    ar := [1]DRQ_Arena.[DRQ_Arena.{buf = buf[..]}];
+    DRQ_a_str(ar[..], hdr);
+    if k >= 18 { DRQ_a_str(ar[..], u0); }
+    DRQ_a_str(ar[..], tails[k]);
+    if k >= 14 && k <= 17 { DRQ_a_str(ar[..], u0); DRQ_a_str(ar[..], "end\n"); }
+    bl := ar[0].at;
+    hx: [64]u8;
+    _ = S_hex(S_hash(cast(string)buf[0..<bl]), hx[..]);
+    DRQ_a_str(ar[..], "checksum\t");
+    DRQ_a_str(ar[..], cast(string)hx[..]);
+    DRQ_a_byte(ar[..], 10);
+    #assert !DRQ_parse_index(cast(string)buf[0..<ar[0].at], pa[..], pu[..], pds[..], pdc[..], prf[..]).ok;
+  }
+  // Section ordering & ref validation cases after hdr + u0 + ds0 + d0 + r0
+  u1 := "unit\t/p/2.coax\t/c/2.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\n";
+  rtails := [20]string.[
+    ds0,
+    d0,
+    u1,
+    "ref\t0\t0\t1\t1\t\\x\t0\nend\n",
+    "ref\t0\t0\t1\t1\tp\t2\nend\n",
+    "ref\t-1\t0\t1\t1\tp\t0\nend\n",
+    "ref\t1\t0\t1\t1\tp\t0\nend\n",
+    "ref\t0\t-2\t1\t1\tp\t1\nend\n",
+    "ref\t0\t1\t1\t1\tp\t0\nend\n",
+    "ref\t0\t-1\t1\t1\tp\t0\nend\n",
+    "ref\t0\t0\t0\t1\tp\t0\nend\n",
+    "ref\tx\t0\t1\t1\tp\t0\nend\n",
+    "ref\t0\tx\t1\t1\tp\t0\nend\n",
+    "ref\t0\t0\tx\t1\tp\t0\nend\n",
+    "ref\t0\t0\t1\tx\tp\t0\nend\n",
+    "ref\t0\t0\t1\nend\n",
+    "decl\tproc\tf\t\t0\tx\t1\t1\t0\t1\nend\n",
+    "decl\tproc\tf\t\t0\t1\tx\t1\t0\t1\nend\n",
+    "decl\tproc\tf\t\t0\t1\t1\tx\t0\t1\nend\n",
+    u1,
+  ];
+  for k: 0..<20 {
+    ar := [1]DRQ_Arena.[DRQ_Arena.{buf = buf[..]}];
+    DRQ_a_str(ar[..], hdr);
+    DRQ_a_str(ar[..], u0);
+    if k == 0 { DRQ_a_str(ar[..], d0); DRQ_a_str(ar[..], ds0); DRQ_a_str(ar[..], "end\n"); }
+    else if k == 1 { DRQ_a_str(ar[..], d0); DRQ_a_str(ar[..], r0); DRQ_a_str(ar[..], d0); DRQ_a_str(ar[..], "end\n"); }
+    else if k == 2 { DRQ_a_str(ar[..], ds0); DRQ_a_str(ar[..], u1); DRQ_a_str(ar[..], "end\n"); }
+    else if k == 19 { DRQ_a_str(ar[..], d0); DRQ_a_str(ar[..], u1); DRQ_a_str(ar[..], "end\n"); }
+    else { DRQ_a_str(ar[..], d0); DRQ_a_str(ar[..], rtails[k]); }
+    bl := ar[0].at;
+    hx: [64]u8;
+    _ = S_hex(S_hash(cast(string)buf[0..<bl]), hx[..]);
+    DRQ_a_str(ar[..], "checksum\t");
+    DRQ_a_str(ar[..], cast(string)hx[..]);
+    DRQ_a_byte(ar[..], 10);
+    #assert !DRQ_parse_index(cast(string)buf[0..<ar[0].at], pa[..], pu[..], pds[..], pdc[..], prf[..]).ok;
+  }
+  // Extra 2nd-unit empty/invalid canonical checks
+  u2_bads := [2]string.[
+    "unit\t/p/2.coax\t\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\n",
+    "unit\t/p/2.coax\t/c/\\x2.coax\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t\t0\t0\nend\n",
+  ];
+  for k: 0..<2 {
+    ar := [1]DRQ_Arena.[DRQ_Arena.{buf = buf[..]}];
+    DRQ_a_str(ar[..], hdr); DRQ_a_str(ar[..], u0); DRQ_a_str(ar[..], u2_bads[k]);
+    bl := ar[0].at; hx: [64]u8; _ = S_hex(S_hash(cast(string)buf[0..<bl]), hx[..]);
+    DRQ_a_str(ar[..], "checksum\t"); DRQ_a_str(ar[..], cast(string)hx[..]); DRQ_a_byte(ar[..], 10);
+    #assert !DRQ_parse_index(cast(string)buf[0..<ar[0].at], pa[..], pu[..], pds[..], pdc[..], prf[..]).ok;
+  }
+}
+
+#test "drq_helpers_and_walk_branches" {
+  // 1. Hex nibble 10, field_valid += 2, parse_i32 '9' & 12-char, word_char boundaries, hashes
+  jb: [32]u8;
+  ja := [1]DRQ_Arena.[DRQ_Arena.{buf = jb[..]}];
+  DRQ_a_json(ja[..], "\x1a");
+  #assert cast(string)jb[0..<ja[0].at] == "\"\\u001a\"";
+  #assert !DRQ_field_valid("\\\\\\x");
+  #assert DRQ_parse_i32("9").ok && DRQ_parse_i32("9").val == 9;
+  #assert !DRQ_parse_i32("000000000001").ok;
+  #assert DRQ_word_char(97) && DRQ_word_char(122) && !DRQ_word_char(96) && !DRQ_word_char(123);
+  #assert DRQ_word_char(65) && DRQ_word_char(90) && !DRQ_word_char(64) && !DRQ_word_char(91);
+  #assert DRQ_word_char(48) && DRQ_word_char(57) && !DRQ_word_char(47) && !DRQ_word_char(58);
+  #assert DRQ_word_char(95) && !DRQ_word_char(94);
+  // Exact hash values kill every bitmask/shift/constant mutant in DRQ_hash_str & DRQ_hash_int
+  hs := DRQ_hash_str("Az");
+  expected_h0 := ((cast(u64)5381 & 0x07FFFFFFFFFFFFFF) << 5) ^ (cast(u64)5381 >> 2) ^ 65;
+  expected_hs := ((expected_h0 & 0x07FFFFFFFFFFFFFF) << 5) ^ (expected_h0 >> 2) ^ 122;
+  #assert hs == expected_hs && DRQ_hash_str("\x80\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff") != DRQ_hash_str("z");
+  hx: u64 = 0xFFFFFFFFFFFFFFFF ^ 0x9E3779B97F4A7C15;
+  #assert DRQ_hash_int(-1) == (hx ^ (hx >> 17) ^ ((hx & 0x0001FFFFFFFFFFFF) << 15));
+
+  // 2. Serialize/parse claims != sealed, distinct desc sha, meta_ok unit_count==1, unit 0 module JSON/exports
+  h1 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  h2 := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+  us := [2]DRQ_Unit.[
+    DRQ_Unit.{path = "/p/a.coax", canonical = "/c/a.coax", sha256 = h1, module_name = "m.a", claims = true, sealed = false},
+    DRQ_Unit.{path = "/p/b.coax", canonical = "/c/b.coax", sha256 = h1, module_name = "m.b", claims = false, sealed = true},
+  ];
+  dss := [1]DRQ_Desc.[DRQ_Desc.{path = "/p/d.pb", sha256 = h2}];
+  dcs := [3]DRQ_Decl.[
+    DRQ_Decl.{kind = "proc", name = "fa", id = "id0", unit = 0, line = 1, col = 1, end_line = 1, exported = true},
+    DRQ_Decl.{kind = "proc", name = "fa2", id = "id1", unit = 0, line = 2, col = 1, end_line = 2, exported = true},
+    DRQ_Decl.{kind = "const", name = "gc", id = "", unit = -1, line = 1, col = 1, end_line = 1, generated = true, exported = true},
+  ];
+  rfs: [1]DRQ_Ref;
+  sb: [2048]u8;
+  pa: [1024]u8;
+  pu: [2]DRQ_Unit;
+  pds: [1]DRQ_Desc;
+  pdc: [3]DRQ_Decl;
+  prf: [1]DRQ_Ref;
+  sr := DRQ_serialize_index(h1, "/c/a.coax", 1, false, us[..], dss[..], dcs[..], rfs[0..<0], sb[..]);
+  pr := DRQ_parse_index(cast(string)sb[0..<sr.written], pa[..], pu[..], pds[..], pdc[..], prf[..]);
+  #assert pr.ok && pu[0].claims && !pu[0].sealed && !pu[1].claims && pu[1].sealed && pds[0].sha256 == h2;
+  #assert DRQ_index_meta_ok(h1, "/c/a.coax", 1, false, 1, h1, "/c/a.coax", 1, false);
+
+  dss2 := [2]DRQ_Desc.[DRQ_Desc.{path = "/p/d.pb", sha256 = h2}, DRQ_Desc.{path = "/p/e.pb", sha256 = h1}];
+  pds2: [2]DRQ_Desc;
+  us_s0 := [1]DRQ_Unit.[DRQ_Unit.{path = "/p/a.coax", canonical = "/c/a.coax", sha256 = h1, module_name = "m.a", claims = true, sealed = true}];
+  sr_2ds := DRQ_serialize_index(h1, "/c/a.coax", 1, false, us[..], dss2[..], dcs[..], rfs[0..<0], sb[..]);
+  #assert DRQ_parse_index(cast(string)sb[0..<sr_2ds.written], pa[..], pu[..], pds2[..], pdc[..], prf[..]).ok;
+  sr_0ds := DRQ_serialize_index(h1, "/c/a.coax", 1, false, us[..], dss2[0..<0], dcs[..], rfs[0..<0], sb[..]);
+  #assert DRQ_parse_index(cast(string)sb[0..<sr_0ds.written], pa[..], pu[..], pds2[..], pdc[..], prf[..]).ok;
+
+  wf: [4]u8;
+  ob: [2048]u8;
+  eb: [128]u8;
+  ex_s0 := DRQ_answer("/c/a.coax", "/c", us_s0[..], dcs[0..<0], rfs[0..<0], "exports", "m.a", true, wf[..], ob[..], eb[..]);
+  #assert ex_s0.ok && cast(string)ob[0..<ex_s0.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"exports\",\"module\":\"m.a\",\"sealed\":true,\"exports\":[]}\n";
+  ex_j := DRQ_answer("/c/a.coax", "/c", us[..], dcs[..], rfs[0..<0], "exports", "", true, wf[..], ob[..], eb[..]);
+  #assert ex_j.ok && cast(string)ob[0..<ex_j.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"exports\",\"module\":\"m.a\",\"sealed\":false,\"exports\":[{\"kind\":\"proc\",\"name\":\"fa\",\"id\":\"id0\",\"module\":\"m.a\",\"file\":\"/c/a.coax\",\"line\":1,\"column\":1,\"end_line\":1,\"generated\":false,\"exported\":true},{\"kind\":\"proc\",\"name\":\"fa2\",\"id\":\"id1\",\"module\":\"m.a\",\"file\":\"/c/a.coax\",\"line\":2,\"column\":1,\"end_line\":2,\"generated\":false,\"exported\":true}]}\n";
+  ex_t := DRQ_answer("/c/b.coax", "/c", us[..], dcs[..], rfs[0..<0], "exports", "m.a", false, wf[..], ob[..], eb[..]);
+  #assert ex_t.ok && cast(string)ob[0..<ex_t.written] == "a.coax:1:1: proc fa\na.coax:2:1: proc fa2\n";
+  ex_b := DRQ_answer("/c/b.coax", "/c", us[..], dcs[..], rfs[0..<0], "exports", "m.b", true, wf[..], ob[..], eb[..]);
+  #assert ex_b.ok && cast(string)ob[0..<ex_b.written] == "{\"schema\":\"coax.query.v1\",\"query\":\"exports\",\"module\":\"m.b\",\"sealed\":true,\"exports\":[]}\n";
+
+  // 3. Generated/unit/source_point/anchor/hash-table/decl_id direct boundary tests
+  gs := [1]DRQ_Gen.[DRQ_Gen.{start = 10, end_offset = 20, directive = AG_Loc.{line = 2, column = 3, offset = 5}}];
+  #assert !DRQ_generated_at(gs[..], 9) && DRQ_generated_at(gs[..], 10) && DRQ_generated_at(gs[..], 19) && !DRQ_generated_at(gs[..], 20);
+  #assert DRQ_diag_loc(gs[..], AG_Loc.{offset = 9}).offset == 9 && DRQ_diag_loc(gs[..], AG_Loc.{offset = 10}).offset == 5;
+  #assert DRQ_diag_loc(gs[..], AG_Loc.{offset = 19}).offset == 5 && DRQ_diag_loc(gs[..], AG_Loc.{offset = 20}).offset == 20;
+
+  agu := [4]AG_Unit.[
+    AG_Unit.{begin = 10, end_offset = 20, module_name = "m.x"},
+    AG_Unit.{begin = 30, end_offset = 40, module_name = "m.y"},
+    AG_Unit.{begin = 50, end_offset = 60, module_name = "m.z"},
+    AG_Unit.{begin = 70, end_offset = 80, module_name = "m.w"},
+  ];
+  fls := [4]int.[5, 10, 15, 20];
+  #assert DRQ_raw_unit_at(agu[..], 9) == -1 && DRQ_raw_unit_at(agu[..], 10) == 0 && DRQ_raw_unit_at(agu[..], 19) == 0 && DRQ_raw_unit_at(agu[..], 20) == -1;
+  #assert DRQ_raw_unit_at(agu[..], 35) == 1 && DRQ_raw_unit_at(agu[..], 55) == 2 && DRQ_raw_unit_at(agu[..], 75) == 3 && DRQ_raw_unit_at(agu[..], 80) == -1;
+  #assert DRQ_source_point(agu[0..<0], fls[0..<0], gs[0..<0], AG_Loc.{line = 7, column = 2, offset = 0}).line == 7;
+  #assert DRQ_source_point(agu[..], fls[..], gs[0..<0], AG_Loc.{line = 6, column = 2, offset = 12}).line == 2;
+  #assert DRQ_source_point(agu[..], fls[..], gs[0..<0], AG_Loc.{line = 6, column = 2, offset = 12}).offset == 2;
+
+  // Direct DRQ_Ctx tests: anchor 3 vs 4 hops, non-dot, leading dot, out-of-unit, hash wrap & *2 overflow, long decl_id
+  utxt := [4]string.["a.b.c.T   ", "a.b.c.d.T ", ".T a+T ab", "x"];
+  dk_arr := [6]int.[0, 0, 0, 0, 0, 0];
+  dv_arr := [6]int.[-1, -1, -1, -1, -1, -1];
+  on_arr: [6]string;
+  oi_arr: [6]int;
+  so_arr: [6]int;
+  st_arr := [6]int.[-1, -1, -1, -1, -1, -1];
+  sf_arr: [6]string;
+  dc_arr: [8]DRQ_Decl;
+  rf_arr: [8]DRQ_Ref;
+  ab_arr: [1024]u8;
+  ctx := [1]DRQ_Ctx.[DRQ_Ctx.{
+    units = agu[..], first_lines = fls[..], unit_texts = utxt[..], gens = gs[0..<0],
+    decls = dc_arr[..], refs = rf_arr[..], decl_ht_keys = dk_arr[..], decl_ht_vals = dv_arr[..],
+    owner_ht_names = on_arr[..], owner_ht_ids = oi_arr[..],
+    seen_offs = so_arr[..], seen_tos = st_arr[..], seen_froms = sf_arr[..],
+    arena = DRQ_Arena.{buf = ab_arr[..]},
+  }];
+  #assert !DRQ_anchor(ctx[..], AG_Loc.{offset = 0}, "T").ok;
+  a3 := DRQ_anchor(ctx[..], AG_Loc.{offset = 10}, "T");
+  #assert a3.ok && a3.delta == 6;
+  #assert !DRQ_anchor(ctx[..], AG_Loc.{offset = 30}, "T").ok;
+  #assert !DRQ_anchor(ctx[..], AG_Loc.{offset = 50}, "T").ok;
+  #assert !DRQ_anchor(ctx[..], AG_Loc.{offset = 53}, "T").ok;
+  #assert !DRQ_anchor(ctx[..], AG_Loc.{offset = 57}, "T").ok;
+
+  long_b: [505]u8;
+  for i: 0..<505 { long_b[i] = 97; }
+  #assert DRQ_decl_id_str(ctx[..], 0, cast(string)long_b[..], AG_Loc.{offset = 10}) == "";
+  id_p := DRQ_decl_id_str(ctx[..], 0, "fn", AG_Loc.{offset = 10});
+  id_s := DRQ_decl_id_str(ctx[..], 1, "fn", AG_Loc.{offset = 10});
+  id_e := DRQ_decl_id_str(ctx[..], 2, "fn", AG_Loc.{offset = 10});
+  id_c := DRQ_decl_id_str(ctx[..], 3, "fn", AG_Loc.{offset = 10});
+  #assert id_p[0..<5] == "coax." && id_p != id_s && id_s != id_e && id_e != id_c;
+
+  // Test cap=6 load-factor (count=3 -> (3+1)*2=8 > 6 overflows, whereas +2=6 does not!) and probe wraparound
+  for k: 0..<3 {
+    DRQ_decl_ht_put(ctx[..], k * 6 + 1, k + 10);
+    ctx[0].decl_count += 1;
+    #assert DRQ_owner_stamp(ctx[..], ifx k == 0 then "o0" else ifx k == 1 then "o1" else "o2") == k + 1;
+    #assert DRQ_seen_insert(ctx[..], k, 0, "f");
+    ctx[0].ref_count += 1;
+  }
+  #assert !ctx[0].arena.overflow;
+  #assert DRQ_decl_ht_get(ctx[..], 1) == 10 && DRQ_decl_ht_get(ctx[..], 7) == 11 && DRQ_decl_ht_get(ctx[..], 13) == 12 && DRQ_decl_ht_get(ctx[..], 99) == -1;
+  DRQ_decl_ht_put(ctx[..], 99, 13);
+  #assert ctx[0].arena.overflow;
+  ctx[0].arena.overflow = false;
+  #assert DRQ_owner_stamp(ctx[..], "o3") == 0 && ctx[0].arena.overflow;
+  #assert DRQ_owner_stamp(ctx[..], "o0") == 0;
+  ctx[0].arena.overflow = false;
+  #assert !DRQ_seen_insert(ctx[..], 99, 0, "f") && ctx[0].arena.overflow;
+
+  // Force wraparound from slot == cap - 1 -> slot = 0 on cap = 4 (leaving empty slots so probe terminates!)
+  dk4 := [4]int.[0, 0, 0, 10];
+  dv4 := [4]int.[-1, -1, -1, 5];
+  on4 := [4]string.["", "", "", "x"];
+  oi4 := [4]int.[0, 0, 0, 1];
+  so4 := [4]int.[0, 0, 0, 7];
+  st4 := [4]int.[-1, -1, -1, 2];
+  sf4 := [4]string.["", "", "", "g"];
+  ctx[0].decl_count = 1; ctx[0].owner_next_id = 1; ctx[0].ref_count = 1; ctx[0].arena.overflow = false;
+  ctx[0].decl_ht_keys = dk4[..]; ctx[0].decl_ht_vals = dv4[..];
+  ctx[0].owner_ht_names = on4[..]; ctx[0].owner_ht_ids = oi4[..];
+  ctx[0].seen_offs = so4[..]; ctx[0].seen_tos = st4[..]; ctx[0].seen_froms = sf4[..];
+  for k: 0..<32 {
+    if cast(int)(DRQ_hash_int(k) % 4) == 3 && k != 10 {
+      DRQ_decl_ht_put(ctx[..], k, 9);
+      #assert DRQ_decl_ht_get(ctx[..], k) == 9 && DRQ_decl_ht_get(ctx[..], k + 100) == -1;
+      break;
+    }
+  }
+  b1: [1]u8;
+  for k: 0..<64 {
+    b1[0] = cast(u8)(33 + k);
+    cand := cast(string)b1[..];
+    if (DRQ_hash_str(cand) % 4) == 3 && cand != "x" {
+      #assert DRQ_owner_stamp(ctx[..], cand) == 2 && DRQ_owner_stamp(ctx[..], cand) == 2;
+      break;
+    }
+  }
+  so4[0] = 8; st4[0] = 2; sf4[0] = "g";
+  #assert DRQ_seen_insert(ctx[..], 7, 3, "g") && DRQ_seen_insert(ctx[..], 7, 2, "h");
+  ctx[0].ref_count = 1; ctx[0].arena.overflow = false;
+  st4[0] = 2; st4[1] = -1; st4[2] = -1; st4[3] = 2;
+  so4[0] = 8; so4[3] = 7; sf4[0] = "g"; sf4[3] = "g";
+  for k: 0..<64 {
+    if ((DRQ_hash_int(k) ^ DRQ_hash_int(0) ^ DRQ_hash_str("z")) % 4) == 3 {
+      #assert DRQ_seen_insert(ctx[..], k, 0, "z") && !DRQ_seen_insert(ctx[..], k, 0, "z");
+      #assert !DRQ_seen_insert(ctx[..], 7, 2, "g") && !DRQ_seen_insert(ctx[..], 8, 2, "g");
+      break;
+    }
+  }
+
+  // 4. Sort n=5 ascending + mixed
+  da5 := [5]DRQ_Decl.[
+    DRQ_Decl.{name = "1", unit = 0, line = 1, col = 1},
+    DRQ_Decl.{name = "2", unit = 0, line = 1, col = 2},
+    DRQ_Decl.{name = "3", unit = 0, line = 2, col = 1},
+    DRQ_Decl.{name = "4", unit = 1, line = 1, col = 1},
+    DRQ_Decl.{name = "5", unit = 1, line = 1, col = 1},
+  ];
+  si5: [10]int;
+  td5: [5]DRQ_Decl;
+  DRQ_sort_decls(da5[..], 5, si5[0..<5], si5[5..<10], td5[..]);
+  #assert da5[0].name == "1" && da5[1].name == "2" && da5[2].name == "3" && da5[3].name == "4" && da5[4].name == "5";
+  ra5 := [5]DRQ_Ref.[
+    DRQ_Ref.{unit = 0, line = 1, col = 1, to = 1},
+    DRQ_Ref.{unit = 0, line = 1, col = 1, to = 2},
+    DRQ_Ref.{unit = 0, line = 1, col = 2, to = 1},
+    DRQ_Ref.{unit = 0, line = 2, col = 1, to = 1},
+    DRQ_Ref.{unit = 1, line = 1, col = 1, to = 1},
+  ];
+  DRQ_sort_refs(ra5[..], 5);
+  #assert ra5[0].to == 1 && ra5[1].to == 2 && ra5[2].col == 2 && ra5[3].line == 2 && ra5[4].unit == 1;
+}
+
+#test "drq_walk_distinct_sites" {
+  // Unit 0 (0..<50, module "m.u0"): "S :: struct {}\nE :: enum u8 { a; }\nC :: 1;\nP :: () {}\n"
+  // Unit 1 (60..<180, module "m.u1", sealed with exp_start=1):
+  // Distinct reference offsets in u1 (begin=60, first_line=10):
+  // 00: "S " (60)   03: "S " (63)   06: "S " (66)   09: "S " (69)   12: "S " (72)
+  // 15: "S " (75)   18: "S " (78)   21: "C " (81)   24: "C " (84)   27: "C " (87)
+  // 30: "C " (90)   33: "C " (93)   36: "C " (96)   39: "C " (99)   42: "C " (102)
+  // 45: "C " (105)  48: "C " (108)  51: "P " (111)  54: "P " (114)  57: "E.a" (118 at '.')
+  // 61: "Gp :: () {\n}\n" (121..<134)
+  u0_t := "S :: struct {}\nE :: enum u8 { a; }\nC :: 1;\nP :: () {}\n";
+  u1_t := "S  S  S  S  S  S  S  C  C  C  C  C  C  C  C  C  C  P  P  E.a Gp :: () {\n}\n";
+  // Note u1_t.count == 74, while units[1].end_offset = 140 (60 + 80 > 60 + 74, exercising lim > txt.count!)
+  units := [2]AG_Unit.[
+    AG_Unit.{canonical = "/c/0.coax", module_name = "m.u0", begin = 0, end_offset = 54},
+    AG_Unit.{canonical = "/c/1.coax", module_name = "m.u1", begin = 60, end_offset = 134},
+  ];
+  fls := [2]int.[1, 10];
+  txts := [2]string.[u0_t, u1_t];
+  absp := [2]string.["/p/0.coax", "/p/1.coax"];
+  clms := [2]bool.[false, true];
+  est := [2]int.[0, 1];
+  ecnt := [2]int.[0, 1];
+  enms := [2]string.["S", "Gp"];
+  gens: [1]DRQ_Gen;
+
+  types: [8]AG_Type;
+  types[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64};
+  types[2] = AG_Type.{kind = AG_KIND_STRUCT, decl = 24};
+  types[3] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2}; // instance -> origin 24
+  types[4] = AG_Type.{kind = AG_KIND_ARRAY, elem = 3};
+  types[5] = AG_Type.{kind = AG_KIND_ENUM, decl = 3};
+  types[6] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+
+  n: [52]AG_Node;
+  // n[1] is EXPR_IDENT so expr_stamp[1] clearing is verified; n[24] is Struct S!
+  n[1]  = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 10, column = 22, offset = 81}};
+  n[24] = AG_Node.{kind = AG_TAG_STRUCT, type = 2, head = 9, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 14, name = "S"};
+  n[2]  = AG_Node.{kind = AG_TAG_STRUCT, type = 3, origin = 24, head = 9, loc = AG_Loc.{line = 1, column = 1, offset = 999}, name = "S_i"};
+  n[3]  = AG_Node.{kind = AG_TAG_ENUM, type = 5, loc = AG_Loc.{line = 2, column = 1, offset = 15}, end_offset = 15, name = "E"};
+  n[4]  = AG_Node.{kind = AG_TAG_CONSTANT, type = 1, loc = AG_Loc.{line = 3, column = 1, offset = 35}, end_offset = 200, name = "C"};
+  n[5]  = AG_Node.{kind = AG_TAG_PROC, type = 2, a = 11, head = 10, b = 22, loc = AG_Loc.{line = 4, column = 1, offset = 43}, end_offset = 53, name = "P"};
+  n[6]  = AG_Node.{kind = AG_TAG_PROC, type = 1, origin = 5, b = 45, loc = AG_Loc.{line = 4, column = 1, offset = 998}, name = "P_i"};
+  n[7]  = AG_Node.{kind = AG_TAG_STRUCT, type = 2, flags = AG_F_GENERIC, loc = AG_Loc.{line = 1, column = 3, offset = 2}, end_offset = 4, name = "Gs"};
+  n[8]  = AG_Node.{kind = AG_TAG_PROC, type = 1, flags = AG_F_GENERIC, b = 47, loc = AG_Loc.{line = 10, column = 62, offset = 121}, end_offset = 134, name = "Gp"};
+
+  // Distinct TypeNamed S nodes at 60, 63, 66, 69, 72, 75, 78 + TypeArray(a=type_param 19, b=TypeNamed 60) + TypeArray(a=C@81, b=TypeNamed 63)
+  n[9]  = AG_Node.{kind = AG_TAG_FIELD, type = 4, a = 18, b = 25, name = "f"}; // Struct S field: type_expr 18 -> S@60 & length C@81, init C@84!
+  n[10] = AG_Node.{kind = AG_TAG_PARAM, type = 2, a = 12, name = "x"}; // Proc P param: S@63
+  n[11] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 10, column = 7, offset = 66}, name = "S"}; // Proc P ret: S@66
+  n[12] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 10, column = 4, offset = 63}, name = "S"};
+  n[13] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 10, column = 10, offset = 69}, name = "S"}; // STMT_VAR: S@69
+  n[14] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 10, column = 13, offset = 72}, name = "S"}; // EXPR_STRUCT: S@72
+  n[15] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 10, column = 16, offset = 75}, name = "S"}; // EXPR_CAST: S@75
+  n[16] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 10, column = 19, offset = 78}, name = "S"}; // EXPR_ARRAY: S@78
+  n[17] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 10, column = 1, offset = 60}, name = "S"};
+  n[18] = AG_Node.{kind = AG_TAG_TYPE_ARRAY, a = 1, b = 17}; // length C@81 (node 1!), elem S@60
+  n[19] = AG_Node.{kind = AG_TAG_TYPE_PARAM, name = "N"};
+  n[20] = AG_Node.{kind = AG_TAG_TYPE_ARRAY, a = 19, b = 0}; // type_param in .a, b=0 (te==0!)
+  n[21] = AG_Node.{kind = AG_TAG_TYPE_ARRAY, a = 26, b = 0}; // for size_of EXPR_CALL .d length C@87!
+
+  // Distinct C ident nodes at 84..108
+  n[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 10, column = 25, offset = 84}};
+  n[26] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 10, column = 28, offset = 87}};
+  n[27] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 10, column = 31, offset = 90}}; // en.b
+  n[28] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 10, column = 34, offset = 93}}; // en.c
+  n[29] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 10, column = 37, offset = 96}}; // sn.b (STMT_RANGE)
+  n[30] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 10, column = 40, offset = 99}}; // STMT_IF .c
+  n[31] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 10, column = 43, offset = 102}}; // STMT_IF .d
+  n[32] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 10, column = 46, offset = 105}}; // PARALLEL_FOR .c
+  n[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 10, column = 49, offset = 108}}; // parsed_kids[kst+0] with kst=1!
+
+  // Proc P body (22): STMT_BLOCK -> 23(VAR S@69) -> 34(EXPR_STRUCT S@72) -> 35(EXPR_CAST S@75) -> 36(EXPR_ARRAY S@78) -> 37(IFX b=27,c=28 & size_of d=21) -> 38(RANGE b=29, c=39 IF c=40, d=41) -> 42(PFOR c=43, d=44 CALL P@111)
+  n[22] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 23};
+  n[23] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 2, d = 13, next = 34};
+  n[34] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 2, d = 14};
+  n[35] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 2, d = 15, a = 34};
+  n[36] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 2, d = 16, a = 35};
+  n[37] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 36, b = 27, c = 28};
+  n[38] = AG_Node.{kind = AG_TAG_STMT_RANGE, a = 37, b = 29, c = 39, next = 42};
+  n[34].next = 0;
+  // Link 23 -> 38 via a STMT_VAR with d=20 (type_param!) and a=44 (CALL P@111 with d=21!)
+  n[23].a = 44;
+  n[23].next = 49;
+  n[49] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 6, d = 20, next = 38};
+  n[39] = AG_Node.{kind = AG_TAG_STMT_IF, c = 40, d = 41};
+  n[40] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 30};
+  n[41] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 31};
+  n[42] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 43, d = 50};
+  n[43] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 32};
+  n[44] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5, d = 21, loc = AG_Loc.{line = 10, column = 52, offset = 111}};
+  // Proc P_inst (6, origin=5) body 45 -> calls P_inst (6) at 114!
+  n[45] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 46};
+  n[46] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 6, loc = AG_Loc.{line = 10, column = 55, offset = 114}};
+  // GenProc Gp (8) body 47 -> EXPR_ENUM E.a at 118 ('.' in "E.a", parsed_kids[1] -> 33 C@108!)
+  n[47] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 48};
+  n[48] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 5, loc = AG_Loc.{line = 10, column = 59, offset = 118}};
+  // Extra edge cases: CALL proc=0, IDENT constant=0, ENUM type=0 / non-enum / decl=0, folded unknown ident
+  n[50] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0, a = 51, loc = AG_Loc.{line = 10, column = 1, offset = 60}};
+  n[51] = AG_Node.{kind = AG_TAG_EXPR_INT, loc = AG_Loc.{line = 10, column = 1, offset = 60}};
+  // CheckDecl #test (non-#forall!)
+  chk_n := [2]int.[0, 0];
+  _ = chk_n;
+
+  pi: [52]string;
+  pi[51] = "UnknownConst";
+  pks: [52]int;
+  pkc: [52]int;
+  pks[48] = 1;
+  pkc[48] = 1;
+  pkids := [2]int.[0, 33];
+
+  gs_i := [1]int.[7];
+  s_i := [2]int.[2, 24]; // instance FIRST (i=0 has origin!=0, i=1 has origin==0! Also Gs is added AFTER S in decls unless Gs is at off 0 and S at off 2!)
+  e_i := [1]int.[3];
+  c_i := [1]int.[4];
+  p_i := [2]int.[6, 5]; // instance FIRST!
+  gp_i := [1]int.[8];
+  ck_i: [1]int;
+  as_i: [1]int;
+  // Swap S (off 2) and Gs (off 0) so S moves from decl_idx 0 -> 1 and Gs moves from 1 -> 0 (testing s_moved[refs[0].to] on i=0!)
+  n[24].loc = AG_Loc.{line = 1, column = 3, offset = 2};
+  n[7].loc = AG_Loc.{line = 1, column = 1, offset = 0};
+
+  qu: [2]DRQ_Unit;
+  dc: [8]DRQ_Decl;
+  rf: [32]DRQ_Ref;
+  dk: [16]int;
+  dv: [16]int;
+  ch: [1]int;
+  cn: [2]int;
+  on: [16]string;
+  oi: [16]int;
+  es: [52]int;
+  so: [64]int;
+  st: [64]int;
+  sf: [64]string;
+  si: [16]int;
+  td: [8]DRQ_Decl;
+  ab: [4096]u8;
+
+  // Empty hash-table cap=0 guards
+  #assert DRQ_build_index(types[..], n[..], units[..], fls[..], txts[..], absp[..], clms[..], est[..], ecnt[..], enms[..], gens[0..<0], gs_i[..], s_i[..], e_i[..], c_i[..], p_i[..], gp_i[..], ck_i[0..<0], as_i[0..<0], pi[..], pks[..], pkc[..], pkids[..], qu[..], dc[..], rf[..], dk[..], dv[..], ch[0..<0], cn[..], on[..], oi[..], es[..], so[..], st[..], sf[..], si[..], td[..], ab[..]).overflow;
+  #assert DRQ_build_index(types[..], n[..], units[..], fls[..], txts[..], absp[..], clms[..], est[..], ecnt[..], enms[..], gens[0..<0], gs_i[..], s_i[..], e_i[..], c_i[..], p_i[..], gp_i[..], ck_i[0..<0], as_i[0..<0], pi[..], pks[..], pkc[..], pkids[..], qu[..], dc[..], rf[..], dk[..], dv[0..<0], ch[..], cn[..], on[..], oi[..], es[..], so[..], st[..], sf[..], si[..], td[..], ab[..]).overflow;
+  #assert DRQ_build_index(types[..], n[..], units[..], fls[..], txts[..], absp[..], clms[..], est[..], ecnt[..], enms[..], gens[0..<0], gs_i[..], s_i[..], e_i[..], c_i[..], p_i[..], gp_i[..], ck_i[0..<0], as_i[0..<0], pi[..], pks[..], pkc[..], pkids[..], qu[..], dc[..], rf[..], dk[..], dv[..], ch[..], cn[..], on[..], oi[0..<0], es[..], so[..], st[..], sf[..], si[..], td[..], ab[..]).overflow;
+  #assert DRQ_build_index(types[..], n[..], units[..], fls[..], txts[..], absp[..], clms[..], est[..], ecnt[..], enms[..], gens[0..<0], gs_i[..], s_i[..], e_i[..], c_i[..], p_i[..], gp_i[..], ck_i[0..<0], as_i[0..<0], pi[..], pks[..], pkc[..], pkids[..], qu[..], dc[..], rf[..], dk[..], dv[..], ch[..], cn[..], on[..], oi[..], es[..], so[..], st[0..<0], sf[..], si[..], td[..], ab[..]).overflow;
+
+  // Dirty expr_stamp[1..51] beforehand so clearing loop 1..<nodes.count is tested!
+  for i: 1..<52 { es[i] = 1; }
+  br := DRQ_build_index(
+    types[..], n[..], units[..], fls[..], txts[..], absp[..], clms[..], est[..], ecnt[..], enms[..], gens[0..<0],
+    gs_i[..], s_i[..], e_i[..], c_i[..], p_i[..], gp_i[..], ck_i[0..<0], as_i[0..<0],
+    pi[..], pks[..], pkc[..], pkids[..],
+    qu[..], dc[..], rf[..], dk[..], dv[..], ch[..], cn[..], on[..], oi[..], es[..], so[..], st[..], sf[..],
+    si[..], td[..], ab[..]);
+  // 6 decls sorted: Gs(0), S(1), E(2), C(3), P(4), Gp(5)
+  #assert br.ok && br.decl_count == 6 && br.ref_count == 20;
+  #assert rf[0].to == 1 && rf[0].col == 1 && rf[0].from == "struct S" && rf[19].to == 2 && rf[19].col == 58 && rf[19].from == "proc Gp";
+  #assert dc[0].id[dc[0].id.count - 9..<dc[0].id.count] == "struct:Gs";
+  #assert dc[1].id[dc[1].id.count - 8..<dc[1].id.count] == "struct:S";
+  #assert dc[2].id[dc[2].id.count - 6..<dc[2].id.count] == "enum:E";
+  #assert dc[3].id[dc[3].id.count - 7..<dc[3].id.count] == "const:C";
+  #assert dc[4].id[dc[4].id.count - 6..<dc[4].id.count] == "proc:P";
+  #assert dc[5].id[dc[5].id.count - 7..<dc[5].id.count] == "proc:Gp";
+  #assert dc[5].name == "Gp" && dc[5].exported && dc[5].line == 1 && dc[5].end_line == 3;
+  #assert dc[2].name == "E" && dc[2].line == 2 && dc[2].end_line == 2;
+  #assert dc[3].name == "C" && dc[3].line == 3 && dc[3].end_line == 3;
+}
+
+#test "drq_final_mutant_killers" {
+  // 1. 1-unit (uc==1) valid parse with descriptor + decl (kills uc==0 -> uc==1!)
+  h := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  u1 := [1]DRQ_Unit.[DRQ_Unit.{path = "/p/a.coax", canonical = "/c/a.coax", sha256 = h, module_name = "m.a"}];
+  ds1 := [1]DRQ_Desc.[DRQ_Desc.{path = "/p/d.pb", sha256 = h}];
+  dc1 := [1]DRQ_Decl.[DRQ_Decl.{kind = "proc", name = "f", id = "id0", unit = 0, line = 1, col = 1, end_line = 1, exported = true}];
+  rf0: [1]DRQ_Ref;
+  sb: [1024]u8;
+  pa: [512]u8;
+  pu: [1]DRQ_Unit;
+  pds: [1]DRQ_Desc;
+  pdc: [1]DRQ_Decl;
+  sr := DRQ_serialize_index(h, "/c/a.coax", 0, false, u1[..], ds1[..], dc1[..], rf0[0..<0], sb[..]);
+  #assert DRQ_parse_index(cast(string)sb[0..<sr.written], pa[..], pu[..], pds[..], pdc[..], rf0[0..<0]).ok;
+
+  // 2. owner_stamp & seen_insert wraparound where slot 0 holds target and slot 1 is ALSO occupied (kills slot = 0 -> slot = 1!)
+  on6 := [6]string.["target_o", "occ1", "", "", "", "occ5"];
+  oi6 := [6]int.[7, 2, 0, 0, 0, 1];
+  so6 := [6]int.[42, 99, 0, 0, 0, 7];
+  st6 := [6]int.[3, 4, -1, -1, -1, 2];
+  sf6 := [6]string.["f0", "f1", "", "", "", "g"];
+  dk6 := [6]int.[0, 0, 0, 0, 0, 0];
+  dv6 := [6]int.[-1, -1, -1, -1, -1, -1];
+  dc_tmp: [4]DRQ_Decl;
+  rf_tmp: [4]DRQ_Ref;
+  agu0: [1]AG_Unit;
+  fl0: [1]int;
+  ut0: [1]string;
+  gn0: [1]DRQ_Gen;
+  ab: [512]u8;
+  ctx := [1]DRQ_Ctx.[DRQ_Ctx.{
+    units = agu0[0..<0], first_lines = fl0[0..<0], unit_texts = ut0[0..<0], gens = gn0[0..<0],
+    decls = dc_tmp[..], refs = rf_tmp[..], decl_ht_keys = dk6[..], decl_ht_vals = dv6[..],
+    owner_ht_names = on6[..], owner_ht_ids = oi6[..], owner_next_id = 3,
+    seen_offs = so6[..], seen_tos = st6[..], seen_froms = sf6[..], ref_count = 3,
+    arena = DRQ_Arena.{buf = ab[..]},
+  }];
+  // Find a string hashing to slot 5 (% 6 == 5) and place it at slot 0 so lookup wraps 5 -> 0!
+  b1: [1]u8;
+  for k: 0..<90 {
+    b1[0] = cast(u8)(33 + k);
+    s := cast(string)b1[..];
+    if (DRQ_hash_str(s) % 6) == 5 && s != "occ5" && s != "occ1" {
+      on6[0] = s;
+      #assert DRQ_owner_stamp(ctx[..], s) == 7;
+      break;
+    }
+  }
+  ctx[0].ref_count = 1;
+  for k: 0..<90 {
+    if ((DRQ_hash_int(k) ^ DRQ_hash_int(3) ^ DRQ_hash_str("f0")) % 6) == 5 {
+      so6[0] = k;
+      #assert !DRQ_seen_insert(ctx[..], k, 3, "f0") && !ctx[0].arena.overflow;
+      break;
+    }
+  }
+  // Exact same-slot partial match on seen_insert (kills && -> || on line 920!)
+  s_hit := cast(int)((DRQ_hash_int(7) ^ DRQ_hash_int(3) ^ DRQ_hash_str("g")) % 6);
+  st6 = [6]int.[-1, -1, -1, -1, -1, -1];
+  ctx[0].seen_tos = st6[..];
+  ctx[0].ref_count = 1;
+  so6[s_hit] = 7; st6[s_hit] = 2; sf6[s_hit] = "g";
+  #assert DRQ_seen_insert(ctx[..], 7, 3, "g");
+  st6[s_hit] = 2; so6[s_hit] = 8; sf6[s_hit] = "g";
+  s_hit2 := cast(int)((DRQ_hash_int(7) ^ DRQ_hash_int(2) ^ DRQ_hash_str("g")) % 6);
+  so6[s_hit2] = 8; st6[s_hit2] = 2; sf6[s_hit2] = "g";
+  ctx[0].ref_count = 1;
+  #assert DRQ_seen_insert(ctx[..], 7, 2, "g");
+
+  // 3. DRQ_add_decl with !gen vs gen inside multiline unit & u < 0 (outside units)
+  agu2 := [3]AG_Unit.[
+    AG_Unit.{canonical = "/c/0.coax", module_name = "m.a", begin = 0, end_offset = 40},
+    AG_Unit.{canonical = "/c/1.coax", module_name = "m.b", begin = 50, end_offset = 90},
+    AG_Unit.{canonical = "/c/2.coax", module_name = "m.c", begin = 100, end_offset = 120},
+  ];
+  fl2 := [3]int.[1, 1, 1];
+  // Unit 0: "Gs :: struct {}\nS :: struct {}\nC :: 1;  " (len 40)
+  // Unit 1: "Gs S m.S C C C                          " (len 40: "Gs" at 50, "S" at 53, "m.S" at 55 -> S at 57, "C" at 59,61,63)
+  // Unit 2: "C :: 2;\n                                " (len 20: 2nd K/C in m.c)
+  ut2 := [3]string.[
+    "Gs :: struct {}\nS :: struct {}\nC :: 1;  ",
+    "Gs S m.S C C C S S Ex2 Ex2 Out          ",
+    "C :: 2;\n                                ",
+  ];
+  ap2 := [3]string.["/p/0", "/p/1", "/p/2"];
+  cl2 := [3]bool.[false, true, false];
+  es2 := [3]int.[0, 1, 3];
+  ec2 := [3]int.[0, 2, 0];
+  en2 := [3]string.["bad", "Ex1", "Ex2"];
+  gn2 := [1]DRQ_Gen.[DRQ_Gen.{start = 12, end_offset = 16, directive = AG_Loc.{line = 1, column = 1, offset = 0}}];
+
+  tys: [7]AG_Type;
+  tys[0] = AG_Type.{kind = AG_KIND_ENUM, decl = 4};
+  tys[1] = AG_Type.{kind = AG_KIND_VIEW, elem = 2};
+  tys[2] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2};
+  tys[3] = AG_Type.{kind = AG_KIND_ENUM, decl = 0};
+  tys[4] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, decl = 2};
+  tys[5] = AG_Type.{kind = AG_KIND_ENUM, decl = 10};
+  tys[6] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+
+  nd: [37]AG_Node;
+  nd[0]  = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 10, loc = AG_Loc.{line = 1, column = 20, offset = 69}};
+  nd[1]  = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 1, column = 10, offset = 59}};
+  nd[2]  = AG_Node.{kind = AG_TAG_STRUCT, type = 2, head = 28, loc = AG_Loc.{line = 2, column = 1, offset = 16}, end_offset = 30, name = "S"};
+  nd[3]  = AG_Node.{kind = AG_TAG_STRUCT, type = 2, head = 7, flags = AG_F_GENERIC, loc = AG_Loc.{line = 1, column = 1, offset = 0}, name = "Gs"};
+  nd[4]  = AG_Node.{kind = AG_TAG_CONSTANT, type = 4, loc = AG_Loc.{line = 3, column = 1, offset = 31}, name = "C"};
+  nd[5]  = AG_Node.{kind = AG_TAG_CONSTANT, type = 4, loc = AG_Loc.{line = 1, column = 1, offset = 100}, name = "C"};
+  nd[6]  = AG_Node.{kind = AG_TAG_CONSTANT, type = 4, loc = AG_Loc.{line = 1, column = 1, offset = 102}, name = "C"};
+  nd[7]  = AG_Node.{kind = AG_TAG_FIELD, type = 4, b = 1, name = "gf"};
+  nd[8]  = AG_Node.{kind = AG_TAG_CONSTANT, type = 4, loc = AG_Loc.{line = 1, column = 1, offset = 13}, end_offset = 16, name = "Ex2"};
+  nd[9]  = AG_Node.{kind = AG_TAG_CONSTANT, type = 4, loc = AG_Loc.{line = 9, column = 1, offset = 200}, end_offset = 210, name = "Out"};
+  nd[10] = AG_Node.{kind = AG_TAG_CONSTANT, type = 4, loc = AG_Loc.{line = 1, column = 20, offset = 69}, name = "Ex2"};
+  nd[11] = AG_Node.{kind = AG_TAG_PROC, type = 5, a = 0, head = 12, b = 15, loc = AG_Loc.{line = 3, column = 5, offset = 35}, name = "fn"};
+  nd[12] = AG_Node.{kind = AG_TAG_PARAM, type = 0, a = 31, next = 13, name = "p0"};
+  nd[13] = AG_Node.{kind = AG_TAG_PARAM, type = 6, a = 35, name = "p1"};
+  nd[14] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 1, column = 1, offset = 50}, name = "Gs"};
+  nd[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 16};
+  nd[16] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 1, d = 30, a = 19, next = 18};
+  nd[17] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 1, column = 16, offset = 65}, name = "S"};
+  nd[18] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 2, d = 20, a = 21, next = 25};
+  nd[20] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 1, column = 6, offset = 55}, name = "S"};
+  nd[19] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0, a = 22, b = 23, c = 32, loc = AG_Loc.{line = 1, column = 24, offset = 73}};
+  nd[21] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 5, constant = 33, loc = AG_Loc.{line = 1, column = 16, offset = 65}};
+  nd[22] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 0, loc = AG_Loc.{line = 1, column = 14, offset = 63}};
+  nd[23] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 4, proc = 10, constant = 10, a = 24, b = 34, loc = AG_Loc.{line = 1, column = 24, offset = 73}};
+  nd[24] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 3, loc = AG_Loc.{line = 1, column = 24, offset = 73}};
+  nd[25] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 4, d = 17, a = 26, next = 0};
+  nd[26] = AG_Node.{kind = AG_TAG_EXPR_INT, loc = AG_Loc.{line = 3, column = 1, offset = 31}, a = 27};
+  nd[27] = AG_Node.{kind = AG_TAG_EXPR_INT, loc = AG_Loc.{line = 1, column = 14, offset = 63}, a = 36};
+  nd[28] = AG_Node.{kind = AG_TAG_FIELD, type = 4, b = 29, name = "sf"};
+  nd[29] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 4, loc = AG_Loc.{line = 1, column = 12, offset = 61}};
+  nd[30] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 1, column = 4, offset = 53}, name = "S"};
+  nd[31] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 1, column = 14, offset = 63}, name = "C"};
+  nd[32] = AG_Node.{kind = AG_TAG_FIELD, a = 1};
+  nd[34] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 5, constant = 0, loc = AG_Loc.{line = 1, column = 24, offset = 73}};
+  nd[35] = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 1, column = 24, offset = 73}, name = "Ex2"};
+  nd[36] = AG_Node.{kind = AG_TAG_EXPR_INT, loc = AG_Loc.{line = 1, column = 24, offset = 73}};
+
+  p_id: [37]string;
+  p_id[21] = "Gs";
+  p_id[26] = "C";
+  p_id[27] = "C";
+  p_id[36] = "C";
+  p_ks: [27]int;
+  p_kc: [27]int;
+  p_ks[26] = 1;
+  p_kc[26] = 2;
+  p_kd := [3]int.[1, 0, 27];
+
+  gs_l := [1]int.[3];
+  s_l := [1]int.[2];
+  e_l: [1]int;
+  c_l := [6]int.[4, 5, 6, 8, 9, 10];
+  pr_l := [1]int.[11];
+  gp_l: [1]int;
+  ck_l: [2]int;
+  as_l: [1]int;
+
+  qu: [3]DRQ_Unit;
+  dc: [12]DRQ_Decl;
+  rf: [16]DRQ_Ref;
+  dk := [32]int.[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  dv: [32]int;
+  ch: [2]int;
+  cn: [8]int;
+  on: [16]string;
+  oi: [16]int;
+  es: [37]int;
+  so: [32]int;
+  st: [32]int;
+  sf: [32]string;
+  si: [24]int;
+  td: [12]DRQ_Decl;
+  ab2: [4096]u8;
+
+  for k: 0..<90 {
+    if (DRQ_hash_int(300 + k) % 32) == 0 {
+      nd[33] = AG_Node.{loc = AG_Loc.{offset = 300 + k}};
+      dv[0] = 0; dk[0] = 300 + k;
+      break;
+    }
+  }
+  for i: 1..<37 { es[i] = 1; }
+
+  br := DRQ_build_index(
+    tys[..], nd[..], agu2[..], fl2[..], ut2[..], ap2[..], cl2[..], es2[..], ec2[..], en2[..], gn2[..],
+    gs_l[..], s_l[..], e_l[0..<0], c_l[..], pr_l[..], gp_l[0..<0], ck_l[0..<0], as_l[0..<0],
+    p_id[0..<27], p_ks[..], p_kc[..], p_kd[..],
+    qu[..], dc[..], rf[..], dk[..], dv[..], ch[..], cn[..], on[..], oi[..], es[..], so[..], st[..], sf[..],
+    si[..], td[..], ab2[..]);
+  #assert br.ok && br.decl_count == 9 && br.ref_count == 5 && rf[0].to == 4 && rf[1].to == 3 && rf[2].to == 3 && rf[3].to == 4 && rf[4].to == 4;
+
+  br2 := DRQ_build_index(
+    tys[..], nd[..], agu2[..], fl2[..], ut2[..], ap2[..], cl2[..], es2[..], ec2[..], en2[..], gn2[..],
+    gs_l[..], s_l[..], e_l[0..<0], c_l[..], pr_l[..], gp_l[0..<0], ck_l[0..<0], as_l[0..<0],
+    p_id[..], p_ks[..], p_kc[..], p_kd[..],
+    qu[..], dc[..], rf[..], dk[..], dv[..], ch[..], cn[..], on[..], oi[..], es[..], so[..], st[..], sf[..],
+    si[..], td[..], ab2[..]);
+  #assert br2.ok && br2.ref_count == 5 && rf[0].to == 4 && rf[3].to == 4;
+  #assert dc[0].name == "Out" && dc[0].unit == -1 && dc[0].end_line == 9;
+  #assert dc[2].name == "Ex2" && dc[2].generated && dc[2].end_line == 1;
+  #assert dc[6].name == "Ex2" && dc[6].unit == 1 && dc[6].exported;
+
+  // 3rd call: te==1 (nd[1]=TYPE_NAMED S@53, nd[11].type=0 so te==0 doesn't +1!), folded unique "Out" (cnt==1), EXPR_ENUM type=1, dirty oi[0] & st[0]
+  tys3 := tys;
+  tys3[1] = AG_Type.{kind = AG_KIND_ENUM, decl = 10};
+  nd3 := nd;
+  nd3[1]  = AG_Node.{kind = AG_TAG_TYPE_NAMED, loc = AG_Loc.{line = 1, column = 4, offset = 53}, name = "S"};
+  nd3[7]  = AG_Node.{kind = AG_TAG_FIELD, type = 4, b = 29, name = "gf"}; // Gs -> C@61 (stamp 1 on nd3[29]!)
+  nd3[11].type = 3; // ENUM decl=0 so te==0 emits 0 refs even if te==0 mutates to te==1!
+  nd3[16].type = 2;
+  nd3[16].d = 1; // te == 1!
+  nd3[19].c = 0;
+  nd3[21].constant = 0;
+  nd3[24].type = 1; // EXPR_ENUM type=1 -> Ex2@73!
+  nd3[27].loc = AG_Loc.{line = 1, column = 28, offset = 77};
+  p_id3 := p_id;
+  p_id3[27] = "Out";
+  tb_n1 := [1]u8.[65];
+  tb_f1 := [9]u8.[35, 116, 101, 115, 116, 32, 34, 65, 34];
+  ran_oi := false;
+  for k: 0..<90 {
+    tb_n1[0] = cast(u8)(35 + k);
+    tb_f1[7] = tb_n1[0];
+    if (DRQ_hash_str(cast(string)tb_f1[..]) % 16) == 0 {
+      on[0] = cast(string)tb_f1[..];
+      oi[0] = 2;
+      ran_oi = true;
+      break;
+    }
+  }
+  tb_n2 := [2]u8.[65, 65];
+  tb_f2 := [10]u8.[35, 116, 101, 115, 116, 32, 34, 65, 65, 34];
+  ran_st := false;
+  for j: 0..<16 {
+    for k: 0..<64 {
+      if !ran_st {
+        tb_n2[0] = cast(u8)(65 + j);
+        tb_n2[1] = cast(u8)(48 + k);
+        tb_f2[7] = tb_n2[0];
+        tb_f2[8] = tb_n2[1];
+        if ((DRQ_hash_int(61) ^ DRQ_hash_int(2) ^ DRQ_hash_str(cast(string)tb_f2[..])) % 32) == 0 {
+          st[0] = 2; so[0] = 61; sf[0] = cast(string)tb_f2[..];
+          ran_st = true;
+        }
+      }
+    }
+  }
+  #assert ran_oi && ran_st;
+  nd3[23].b = 0;
+  nd3[32] = AG_Node.{kind = AG_TAG_CHECK, a = 33, name = cast(string)tb_n1[..]};
+  nd3[33] = AG_Node.{kind = AG_TAG_PROC, b = 34};
+  nd3[34] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 29};
+  nd3[35] = AG_Node.{kind = AG_TAG_CHECK, a = 33, name = cast(string)tb_n2[..]};
+  ck_l[0] = 32;
+  ck_l[1] = 35;
+  br3 := DRQ_build_index(
+    tys3[..], nd3[..], agu2[..], fl2[..], ut2[..], ap2[..], cl2[..], es2[..], ec2[..], en2[..], gn2[..],
+    gs_l[..], s_l[..], e_l[0..<0], c_l[..], pr_l[..], gp_l[0..<0], ck_l[..], as_l[0..<0],
+    p_id3[..], p_ks[0..<0], p_kc[0..<0], p_kd[0..<0],
+    qu[..], dc[..], rf[..], dk[..], dv[..], ch[..], cn[..], on[..], oi[..], es[..], so[..], st[..], sf[..],
+    si[..], td[..], ab2[..]);
+  #assert br3.ok && br3.ref_count == 9;
+  // 0-decl call with decl_ht_vals of length 1
+  #assert DRQ_build_index(
+    tys[..], nd[..], agu2[..], fl2[..], ut2[..], ap2[..], cl2[..], es2[..], ec2[..], en2[..], gn2[..],
+    gs_l[0..<0], s_l[0..<0], e_l[0..<0], c_l[0..<0], pr_l[0..<0], gp_l[0..<0], ck_l[0..<0], as_l[0..<0],
+    p_id[0..<0], p_ks[0..<0], p_kc[0..<0], p_kd[0..<0],
+    qu[..], dc[..], rf[..], dk[0..<1], dv[0..<1], ch[..], cn[..], on[..], oi[..], es[..], so[..], st[..], sf[..],
+    si[..], td[..], ab2[..]).ok;
+}

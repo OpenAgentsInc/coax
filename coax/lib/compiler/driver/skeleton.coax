@@ -1,0 +1,1441 @@
+// Changed-procedure-bodies-first skeleton splitter, binary codec, body
+// classifier, diff matcher, and child verdict/wire protocol (#13142, R25 #34).
+#authority;
+
+DRS_TOK_EOF        :: cast(u8)0;
+DRS_TOK_IDENT      :: cast(u8)1;
+DRS_TOK_INT_LIT    :: cast(u8)3;
+DRS_TOK_FLOAT_LIT  :: cast(u8)4;
+DRS_TOK_STRING_LIT :: cast(u8)5;
+DRS_TOK_DIRECTIVE  :: cast(u8)6;
+DRS_TOK_LPAREN     :: cast(u8)8;
+DRS_TOK_RPAREN     :: cast(u8)9;
+DRS_TOK_LBRACE     :: cast(u8)10;
+DRS_TOK_RBRACE     :: cast(u8)11;
+DRS_TOK_LBRACKET   :: cast(u8)12;
+DRS_TOK_RBRACKET   :: cast(u8)13;
+DRS_TOK_SEMICOLON  :: cast(u8)15;
+
+DRS_DECL_OTHER :: cast(u8)0;
+DRS_DECL_CHECK :: cast(u8)1;
+DRS_DECL_PROC  :: cast(u8)2;
+
+DRS_MAGIC_SKEL :: cast(u64)0x534B454C45544F4E;
+DRS_MAGIC_END  :: cast(u64)0x454E44;
+DRS_U64_MAX    :: cast(u64)0xFFFFFFFFFFFFFFFF;
+
+DRS_Tok :: struct {
+  kind: u8;
+  offset: int;
+  text: string;
+  int_val: u64;
+  float_bits_val: u64;
+  float_bits_width: u8;
+  str_val: string;
+}
+
+DRS_Usage :: struct {
+  nodes: u64;
+  input: u64;
+  instances: u64;
+  instance_limit: u64;
+  types: u64;
+  type_limit: u64;
+  bytes: u64;
+  byte_limit: u64;
+}
+
+DRS_Item :: struct {
+  candidate: bool;
+  elidable: bool;
+  unit: int = -1;
+  outside: u64;
+  outside_size: u64;
+  body: u64;
+  body_size: u64;
+}
+
+DRS_Range :: struct {
+  first: int;
+  last: int = -1;
+  open: int = -1;
+  close: int = -1;
+  unit: int = -1;
+}
+
+DRS_UnitSpan :: struct {
+  begin: int;
+  end_offset: int;
+}
+
+DRS_UnitMeta :: struct {
+  tree_path: string;
+  module_name: string;
+  claims: bool;
+  authority: bool;
+  load_start: int;
+  load_count: int;
+  alias_start: int;
+  alias_count: int;
+  exp_start: int;
+  exp_count: int;
+}
+
+DRS_Decl :: struct {
+  kind: u8;
+  offset: int;
+  has_proc: bool;
+  proc_offset: int;
+  proc_name: string;
+  proc_generic: bool;
+  proc_foreign: bool;
+  has_block_body: bool;
+  body_offset: int;
+}
+
+DRS_CapEntry :: struct {
+  name: string;
+  used: u64;
+  limit: u64;
+}
+
+DRS_Error :: struct {
+  line: int;
+  col: int;
+  offset: int;
+  code: string;
+  message: string;
+  fix: string;
+}
+
+DRS_Buf :: struct {
+  buf: []u8;
+  at: int;
+  overflow: bool;
+}
+
+DRS_Reader :: struct {
+  src: string;
+  at: int;
+  bad: bool;
+}
+
+DRS_EncodeResult :: struct {
+  ok: bool;
+  overflow: bool;
+  written: int;
+}
+
+DRS_DecodePassed :: struct {
+  ok: bool;
+  overflow: bool;
+  entry: string;
+  options: string;
+  units: string;
+  settled: bool;
+  used: DRS_Usage;
+  item_count: int;
+  bytes: string;
+}
+
+DRS_SplitResult :: struct {
+  ok: bool;
+  overflow: bool;
+  count: int;
+}
+
+DRS_ChangedResult :: struct {
+  ok: bool;
+  overflow: bool;
+  count: int;
+  why_len: int;
+}
+
+DRS_ChildVerdict :: struct {
+  definite: bool;
+  overflow: bool;
+  error_count: int;
+  why_len: int;
+}
+
+DRS_DecodeReply :: struct {
+  ok: bool;
+  overflow: bool;
+  why: string;
+  error_count: int;
+}
+
+DRS_is_off :: (env_val: string) -> bool #export_c #effects(reads, traps) {
+  return env_val == "0" || env_val == "off";
+}
+
+DRS_same_options :: (a: string, b: string) -> bool #export_c #effects(reads, traps) {
+  return a == b;
+}
+
+DRS_near :: (used: u64, limit: u64, near_pct: u32) -> bool #export_c #effects(traps) {
+  if limit == 0 { return false; }
+  if near_pct >= 100 { return used >= limit; }
+  p := cast(u64)near_pct;
+  thresh := (limit / 100) * p + ((limit % 100) * p) / 100;
+  return used > thresh;
+}
+
+DRS_b_byte :: (b: []DRS_Buf, v: u8) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if b[0].at >= b[0].buf.count { b[0].overflow = true; return; }
+  b[0].buf[b[0].at] = v;
+  b[0].at += 1;
+}
+
+DRS_b_str :: (b: []DRS_Buf, s: string) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if s.count > b[0].buf.count - b[0].at { b[0].overflow = true; return; }
+  for i: 0..<s.count { b[0].buf[b[0].at + i] = s[i]; }
+  b[0].at += s.count;
+}
+
+DRS_b_u32_le :: (b: []DRS_Buf, v: u32) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if 4 > b[0].buf.count - b[0].at { b[0].overflow = true; return; }
+  for k: 0..<4 {
+    b[0].buf[b[0].at + k] = cast,trunc(u8)(v >> cast(u32)(k * 8));
+  }
+  b[0].at += 4;
+}
+
+DRS_b_u64_le :: (b: []DRS_Buf, v: u64) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if 8 > b[0].buf.count - b[0].at { b[0].overflow = true; return; }
+  for k: 0..<8 {
+    b[0].buf[b[0].at + k] = cast,trunc(u8)(v >> cast(u64)(k * 8));
+  }
+  b[0].at += 8;
+}
+
+DRS_b_dec_u64 :: (b: []DRS_Buf, v: u64) #effects(reads, writes, traps) {
+  digits: [20]u8;
+  at := 20;
+  cur := v;
+  while true {
+    at -= 1;
+    digits[at] = cast(u8)(cur % 10) + 48;
+    cur = cur / 10;
+    if cur == 0 { break; }
+  }
+  DRS_b_str(b, cast(string)digits[at..<20]);
+}
+
+DRS_b_dec_s64 :: (b: []DRS_Buf, n: s64) #effects(reads, writes, traps) {
+  if n < 0 {
+    DRS_b_byte(b, 45);
+    DRS_b_dec_u64(b, cast(u64)(-(n + 1)) + 1);
+    return;
+  }
+  DRS_b_dec_u64(b, cast(u64)n);
+}
+
+DRS_b_lp_str :: (b: []DRS_Buf, s: string) #effects(reads, writes, traps) {
+  DRS_b_u64_le(b, cast(u64)s.count);
+  DRS_b_str(b, s);
+}
+
+DRS_r_u64 :: (r: []DRS_Reader) -> u64 #effects(reads, writes, traps) {
+  if r[0].bad { return 0; }
+  if 8 > r[0].src.count - r[0].at { r[0].bad = true; return 0; }
+  v: u64;
+  for k: 0..<8 {
+    v |= cast(u64)r[0].src[r[0].at + k] << cast(u64)(k * 8);
+  }
+  r[0].at += 8;
+  return v;
+}
+
+DRS_r_str :: (r: []DRS_Reader) -> string #effects(reads, writes, traps) {
+  n := DRS_r_u64(r);
+  if r[0].bad { return ""; }
+  rem := cast(u64)(r[0].src.count - r[0].at);
+  if n > rem { r[0].bad = true; return ""; }
+  ni := cast(int)n;
+  s := r[0].src[r[0].at..<r[0].at + ni];
+  r[0].at += ni;
+  return s;
+}
+
+DRS_passed_encode :: (
+  entry: string,
+  options: string,
+  units: string,
+  settled: bool,
+  used: DRS_Usage,
+  items: [] const DRS_Item,
+  bytes: string,
+  out_buf: []u8
+) -> DRS_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRS_Buf.[DRS_Buf.{buf = out_buf}];
+  DRS_b_lp_str(b[..], entry);
+  DRS_b_lp_str(b[..], options);
+  DRS_b_lp_str(b[..], units);
+  DRS_b_u64_le(b[..], ifx settled then cast(u64)1 else cast(u64)0);
+  DRS_b_u64_le(b[..], used.nodes);
+  DRS_b_u64_le(b[..], used.input);
+  DRS_b_u64_le(b[..], used.instances);
+  DRS_b_u64_le(b[..], used.instance_limit);
+  DRS_b_u64_le(b[..], used.types);
+  DRS_b_u64_le(b[..], used.type_limit);
+  DRS_b_u64_le(b[..], used.bytes);
+  DRS_b_u64_le(b[..], used.byte_limit);
+  DRS_b_u64_le(b[..], cast(u64)items.count);
+  for i: 0..<items.count {
+    itm := items[i];
+    DRS_b_u64_le(b[..], ifx itm.candidate then cast(u64)1 else cast(u64)0);
+    DRS_b_u64_le(b[..], ifx itm.elidable then cast(u64)1 else cast(u64)0);
+    DRS_b_u64_le(b[..], cast,trunc(u64)itm.unit);
+    DRS_b_u64_le(b[..], itm.outside);
+    DRS_b_u64_le(b[..], itm.outside_size);
+    DRS_b_u64_le(b[..], itm.body);
+    DRS_b_u64_le(b[..], itm.body_size);
+  }
+  DRS_b_lp_str(b[..], bytes);
+  if b[0].overflow { return DRS_EncodeResult.{overflow = true}; }
+  return DRS_EncodeResult.{ok = true, written = b[0].at};
+}
+
+DRS_passed_decode :: (
+  record: string,
+  items_out: []DRS_Item
+) -> DRS_DecodePassed #export_c #effects(reads, writes, traps) {
+  r := [1]DRS_Reader.[DRS_Reader.{src = record}];
+  entry := DRS_r_str(r[..]);
+  opts := DRS_r_str(r[..]);
+  units := DRS_r_str(r[..]);
+  settled := DRS_r_u64(r[..]) != 0;
+  u := DRS_Usage.{
+    nodes = DRS_r_u64(r[..]),
+    input = DRS_r_u64(r[..]),
+    instances = DRS_r_u64(r[..]),
+    instance_limit = DRS_r_u64(r[..]),
+    types = DRS_r_u64(r[..]),
+    type_limit = DRS_r_u64(r[..]),
+    bytes = DRS_r_u64(r[..]),
+    byte_limit = DRS_r_u64(r[..]),
+  };
+  cnt_u := DRS_r_u64(r[..]);
+  if r[0].bad { return DRS_DecodePassed.{}; }
+  rem_items := cast(u64)(record.count - r[0].at) / 56;
+  if cnt_u > rem_items { return DRS_DecodePassed.{}; }
+  cnt := cast(int)cnt_u;
+  if cnt > items_out.count { return DRS_DecodePassed.{overflow = true}; }
+  for i: 0..<cnt {
+    cand := DRS_r_u64(r[..]) != 0;
+    elid := DRS_r_u64(r[..]) != 0;
+    unit_v := cast,trunc(s32)DRS_r_u64(r[..]);
+    o_off := DRS_r_u64(r[..]);
+    o_sz := DRS_r_u64(r[..]);
+    b_off := DRS_r_u64(r[..]);
+    b_sz := DRS_r_u64(r[..]);
+    items_out[i] = DRS_Item.{
+      candidate = cand,
+      elidable = elid,
+      unit = cast(int)unit_v,
+      outside = o_off,
+      outside_size = o_sz,
+      body = b_off,
+      body_size = b_sz,
+    };
+  }
+  bytes := DRS_r_str(r[..]);
+  if r[0].bad || r[0].at != record.count { return DRS_DecodePassed.{}; }
+  bsz := cast(u64)bytes.count;
+  for i: 0..<cnt {
+    itm := items_out[i];
+    if itm.outside > bsz || itm.outside_size > bsz - itm.outside || itm.body > bsz || itm.body_size > bsz - itm.body {
+      return DRS_DecodePassed.{};
+    }
+  }
+  return DRS_DecodePassed.{
+    ok = true,
+    entry = entry,
+    options = opts,
+    units = units,
+    settled = settled,
+    used = u,
+    item_count = cnt,
+    bytes = bytes,
+  };
+}
+
+DRS_put_tok :: (b: []DRS_Buf, t: DRS_Tok) #effects(reads, writes, traps) {
+  DRS_b_byte(b, t.kind);
+  DRS_b_u32_le(b, cast,trunc(u32)t.text.count);
+  DRS_b_str(b, t.text);
+  if t.kind == DRS_TOK_INT_LIT || t.kind == DRS_TOK_FLOAT_LIT || t.kind == DRS_TOK_STRING_LIT {
+    DRS_b_u64_le(b, t.int_val);
+    DRS_b_u64_le(b, t.float_bits_val);
+    DRS_b_byte(b, t.float_bits_width);
+    DRS_b_u32_le(b, cast,trunc(u32)t.str_val.count);
+    DRS_b_str(b, t.str_val);
+  }
+}
+
+DRS_unit_of :: (units: [] const DRS_UnitSpan, order: [] const int, offset: int) -> int #effects(reads, traps) {
+  lo: int;
+  hi := order.count;
+  while lo < hi {
+    mid := (lo + hi) >> 1;
+    if units[order[mid]].begin <= offset { lo = mid + 1; }
+    else { hi = mid; }
+  }
+  if lo == 0 { return -1; }
+  u := order[lo - 1];
+  if offset < units[u].end_offset { return u; }
+  return -1;
+}
+
+DRS_open_delta :: (k: u8) -> int #pure {
+  if k == DRS_TOK_LPAREN || k == DRS_TOK_LBRACKET || k == DRS_TOK_LBRACE { return 1; }
+  if k == DRS_TOK_RPAREN || k == DRS_TOK_RBRACKET || k == DRS_TOK_RBRACE { return -1; }
+  return 0;
+}
+
+DRS_split_items :: (
+  units: [] const DRS_UnitSpan,
+  tk: [] const DRS_Tok,
+  unit_order: []int,
+  ranges_out: []DRS_Range
+) -> DRS_SplitResult #export_c #effects(reads, writes, traps) {
+  if units.count == 0 || tk.count == 0 { return DRS_SplitResult.{}; }
+  if unit_order.count < units.count { return DRS_SplitResult.{overflow = true}; }
+  for u: 0..<units.count {
+    pos := u;
+    while pos > 0 && units[unit_order[pos - 1]].begin > units[u].begin {
+      unit_order[pos] = unit_order[pos - 1];
+      pos -= 1;
+    }
+    unit_order[pos] = u;
+  }
+  ord := unit_order[0..<units.count];
+  last_off := -1;
+  rc: int;
+  i: int;
+  while i < tk.count {
+    if tk[i].kind == DRS_TOK_EOF { i += 1; continue; }
+    r := DRS_Range.{first = i, unit = DRS_unit_of(units, ord, tk[i].offset)};
+    depth: int;
+    j := i;
+    while j < tk.count {
+      t := tk[j];
+      if t.kind == DRS_TOK_EOF || DRS_unit_of(units, ord, t.offset) != r.unit { break; }
+      if t.offset <= last_off { return DRS_SplitResult.{}; }
+      last_off = t.offset;
+      depth += DRS_open_delta(t.kind);
+      if depth < 0 { return DRS_SplitResult.{}; }
+      if depth == 0 && t.kind == DRS_TOK_SEMICOLON { j += 1; break; }
+      if depth == 0 && t.kind == DRS_TOK_RBRACE {
+        j += 1;
+        if j < tk.count && tk[j].kind == DRS_TOK_SEMICOLON && DRS_unit_of(units, ord, tk[j].offset) == r.unit {
+          if tk[j].offset <= last_off { return DRS_SplitResult.{}; }
+          last_off = tk[j].offset;
+          j += 1;
+        }
+        break;
+      }
+      j += 1;
+    }
+    if depth != 0 { return DRS_SplitResult.{}; }
+    r.last = j - 1;
+    close := r.last;
+    if tk[close].kind == DRS_TOK_SEMICOLON { close -= 1; }
+    head := tk[r.first];
+    begins := head.kind == DRS_TOK_IDENT || (head.kind == DRS_TOK_DIRECTIVE && (head.text == "test" || head.text == "forall"));
+    if begins && tk[close].kind == DRS_TOK_RBRACE {
+      inner := 1;
+      t := close;
+      while inner > 0 {
+        t -= 1;
+        inner -= DRS_open_delta(tk[t].kind);
+      }
+      if tk[t].kind == DRS_TOK_LBRACE { r.open = t; r.close = close; }
+    }
+    if rc >= ranges_out.count { return DRS_SplitResult.{overflow = true}; }
+    ranges_out[rc] = r;
+    rc += 1;
+    i = j;
+  }
+  return DRS_SplitResult.{ok = true, count = rc};
+}
+
+DRS_item_at :: (tk: [] const DRS_Tok, ranges: [] const DRS_Range, offset: int) -> int #export_c #effects(reads, traps) {
+  lo: int;
+  hi := ranges.count;
+  while lo < hi {
+    mid := (lo + hi) >> 1;
+    if tk[ranges[mid].first].offset <= offset { lo = mid + 1; }
+    else { hi = mid; }
+  }
+  if lo == 0 { return -1; }
+  last := tk[ranges[lo - 1].last];
+  span := ifx last.text.count == 0 then 1 else last.text.count;
+  if offset < last.offset + span { return lo - 1; }
+  return -1;
+}
+
+DRS_format_units :: (
+  units: [] const DRS_UnitMeta,
+  loads: [] const int,
+  check_loads: [] const bool,
+  alias_names: [] const string,
+  alias_targets: [] const int,
+  exp_names: [] const string,
+  out_buf: []u8
+) -> DRS_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRS_Buf.[DRS_Buf.{buf = out_buf}];
+  DRS_b_str(b[..], "coax.skeleton-units.v1\n");
+  for u: 0..<units.count {
+    um := units[u];
+    DRS_b_str(b[..], um.tree_path);
+    DRS_b_byte(b[..], 31);
+    DRS_b_str(b[..], um.module_name);
+    DRS_b_byte(b[..], 31);
+    DRS_b_byte(b[..], ifx um.claims then cast(u8)99 else cast(u8)45);
+    DRS_b_byte(b[..], ifx um.authority then cast(u8)97 else cast(u8)45);
+    for k: 0..<um.load_count {
+      idx := um.load_start + k;
+      DRS_b_str(b[..], ifx check_loads[idx] then "\x1fcheck load " else "\x1fload ");
+      DRS_b_dec_s64(b[..], loads[idx]);
+    }
+    for k: 0..<um.alias_count {
+      idx := um.alias_start + k;
+      DRS_b_str(b[..], "\x1falias ");
+      DRS_b_str(b[..], alias_names[idx]);
+      DRS_b_byte(b[..], 32);
+      DRS_b_dec_s64(b[..], alias_targets[idx]);
+    }
+    for k: 0..<um.exp_count {
+      DRS_b_str(b[..], "\x1fexport ");
+      DRS_b_str(b[..], exp_names[um.exp_start + k]);
+    }
+    DRS_b_byte(b[..], 10);
+  }
+  if b[0].overflow { return DRS_EncodeResult.{overflow = true}; }
+  return DRS_EncodeResult.{ok = true, written = b[0].at};
+}
+
+DRS_encode_items :: (
+  tk: [] const DRS_Tok,
+  ranges: [] const DRS_Range,
+  items_out: []DRS_Item,
+  bytes_out: []u8
+) -> DRS_EncodeResult #export_c #effects(reads, writes, traps) {
+  if items_out.count < ranges.count { return DRS_EncodeResult.{overflow = true}; }
+  b := [1]DRS_Buf.[DRS_Buf.{buf = bytes_out}];
+  for k: 0..<ranges.count {
+    r := ranges[k];
+    o_start := cast(u64)b[0].at;
+    out_end := ifx r.open >= 0 then r.open else r.last;
+    for t: r.first..<out_end + 1 { DRS_put_tok(b[..], tk[t]); }
+    if r.open >= 0 {
+      for t: r.close..<r.last + 1 { DRS_put_tok(b[..], tk[t]); }
+    }
+    o_sz := cast(u64)b[0].at - o_start;
+    b_start := cast(u64)b[0].at;
+    if r.open >= 0 {
+      for t: r.open + 1..<r.close { DRS_put_tok(b[..], tk[t]); }
+    }
+    b_sz := cast(u64)b[0].at - b_start;
+    items_out[k] = DRS_Item.{
+      candidate = r.open >= 0,
+      unit = r.unit,
+      outside = o_start,
+      outside_size = o_sz,
+      body = b_start,
+      body_size = b_sz,
+    };
+  }
+  if b[0].overflow { return DRS_EncodeResult.{overflow = true}; }
+  return DRS_EncodeResult.{ok = true, written = b[0].at};
+}
+
+DRS_mark_bodies :: (
+  tk: [] const DRS_Tok,
+  ranges: [] const DRS_Range,
+  decls: [] const DRS_Decl,
+  by_item: []int,
+  claims: []u8,
+  elidable_out: []bool
+) -> bool #export_c #effects(reads, writes, traps) {
+  n := ranges.count;
+  if by_item.count < n || claims.count < n || elidable_out.count < n { return false; }
+  for k: 0..<n {
+    by_item[k] = -1;
+    claims[k] = 0;
+  }
+  for i: 0..<decls.count {
+    d := decls[i];
+    k := DRS_item_at(tk, ranges, d.offset);
+    if k < 0 { continue; }
+    if claims[k] < 2 { claims[k] += 1; }
+    if d.kind == DRS_DECL_PROC {
+      by_item[k] = i;
+    } else if d.kind == DRS_DECL_CHECK && d.has_proc {
+      head := tk[ranges[k].first];
+      if head.kind == DRS_TOK_DIRECTIVE && d.offset == head.offset {
+        by_item[k] = i;
+      }
+    }
+  }
+  for k: 0..<n {
+    r := ranges[k];
+    di := by_item[k];
+    ok := false;
+    if di >= 0 && claims[k] == 1 && r.open >= 0 {
+      d := decls[di];
+      if !d.proc_generic && !d.proc_foreign && d.has_block_body {
+        head := tk[r.first];
+        head_ok := ifx head.kind == DRS_TOK_IDENT then (d.proc_offset == head.offset && d.proc_name == head.text) else true;
+        if head_ok && d.body_offset == tk[r.open].offset { ok = true; }
+      }
+    }
+    elidable_out[k] = ok;
+  }
+  return true;
+}
+
+DRS_bodies_agree :: (was_items: [] const DRS_Item, now_elidable: [] const bool) -> bool #export_c #effects(reads, traps) {
+  if now_elidable.count < was_items.count { return false; }
+  for k: 0..<was_items.count {
+    if was_items[k].elidable && !now_elidable[k] { return false; }
+  }
+  return true;
+}
+
+DRS_why :: (wb: []DRS_Buf, msg: string) -> DRS_ChangedResult #effects(reads, writes, traps) {
+  DRS_b_str(wb, msg);
+  return DRS_ChangedResult.{overflow = wb[0].overflow, why_len = wb[0].at};
+}
+
+DRS_changed :: (
+  was_settled: bool,
+  was_opts: string,
+  was_units: string,
+  was_items: [] const DRS_Item,
+  was_bytes: string,
+  now_opts: string,
+  now_units: string,
+  now_items: [] const DRS_Item,
+  now_bytes: string,
+  changed_out: []int,
+  why_buf: []u8
+) -> DRS_ChangedResult #export_c #effects(reads, writes, traps) {
+  wb := [1]DRS_Buf.[DRS_Buf.{buf = why_buf}];
+  if !was_settled { return DRS_why(wb[..], "a use was near its limit when it passed"); }
+  if was_opts != now_opts { return DRS_why(wb[..], "other options"); }
+  if was_units != now_units { return DRS_why(wb[..], "other units, modules, loads, aliases or exports"); }
+  if was_items.count != now_items.count {
+    DRS_b_str(wb[..], "it had ");
+    DRS_b_dec_s64(wb[..], was_items.count);
+    DRS_b_str(wb[..], " items and this has ");
+    DRS_b_dec_s64(wb[..], now_items.count);
+    return DRS_why(wb[..], "");
+  }
+  cc: int;
+  for k: 0..<now_items.count {
+    a := was_items[k];
+    b := now_items[k];
+    ao_i := cast(int)a.outside;
+    ao_n := cast(int)a.outside_size;
+    bo_i := cast(int)b.outside;
+    bo_n := cast(int)b.outside_size;
+    if a.candidate != b.candidate || a.unit != b.unit || ao_n != bo_n || was_bytes[ao_i..<ao_i + ao_n] != now_bytes[bo_i..<bo_i + bo_n] {
+      DRS_b_str(wb[..], "item ");
+      DRS_b_dec_s64(wb[..], k);
+      return DRS_why(wb[..], " differs outside a body");
+    }
+    ab_i := cast(int)a.body;
+    ab_n := cast(int)a.body_size;
+    bb_i := cast(int)b.body;
+    bb_n := cast(int)b.body_size;
+    if ab_n == bb_n && was_bytes[ab_i..<ab_i + ab_n] == now_bytes[bb_i..<bb_i + bb_n] {
+      continue;
+    }
+    if !a.elidable {
+      DRS_b_str(wb[..], "item ");
+      DRS_b_dec_s64(wb[..], k);
+      return DRS_why(wb[..], " differs, and is no procedure's or check's body");
+    }
+    if cc >= changed_out.count { return DRS_ChangedResult.{overflow = true}; }
+    changed_out[cc] = k;
+    cc += 1;
+  }
+  return DRS_ChangedResult.{ok = true, count = cc};
+}
+
+DRS_filter_kept :: (
+  tk_count: int,
+  ranges: [] const DRS_Range,
+  was_items: [] const DRS_Item,
+  changed: [] const int,
+  is_changed_buf: []u8,
+  kept_indices_out: []int
+) -> int #export_c #effects(reads, writes, traps) {
+  n := ranges.count;
+  if is_changed_buf.count < n || was_items.count < n { return -1; }
+  for k: 0..<n { is_changed_buf[k] = 0; }
+  for i: 0..<changed.count {
+    idx := changed[i];
+    if idx >= 0 && idx < n { is_changed_buf[idx] = 1; }
+  }
+  k: int;
+  kept: int;
+  for t: 0..<tk_count {
+    while k < n && ranges[k].last < t { k += 1; }
+    if k < n && was_items[k].elidable && is_changed_buf[k] == 0 && t > ranges[k].open && t < ranges[k].close {
+      continue;
+    }
+    if kept >= kept_indices_out.count { return -1; }
+    kept_indices_out[kept] = t;
+    kept += 1;
+  }
+  return kept;
+}
+
+DRS_reject :: (wb: []DRS_Buf, s0: string, s1: string) -> DRS_ChildVerdict #effects(reads, writes, traps) {
+  DRS_b_str(wb, s0);
+  DRS_b_str(wb, s1);
+  return DRS_ChildVerdict.{overflow = wb[0].overflow, why_len = wb[0].at};
+}
+
+DRS_judge_child :: (
+  child_passed: bool,
+  capture_refused: bool,
+  near_pct: u32,
+  caps: [] const DRS_CapEntry,
+  child_used: DRS_Usage,
+  was_used: DRS_Usage,
+  tk: [] const DRS_Tok,
+  ranges: [] const DRS_Range,
+  was_items: [] const DRS_Item,
+  is_changed: [] const u8,
+  changed_count: int,
+  kept_count: int,
+  capture_errors: [] const DRS_Error,
+  errors_out: []DRS_Error,
+  why_buf: []u8
+) -> DRS_ChildVerdict #export_c #effects(reads, writes, traps) {
+  wb := [1]DRS_Buf.[DRS_Buf.{buf = why_buf}];
+  if child_passed { return DRS_reject(wb[..], "the changed bodies pass", ""); }
+  if capture_refused { return DRS_reject(wb[..], "the check stopped on storage", ""); }
+  for i: 0..<caps.count {
+    if DRS_near(caps[i].used, caps[i].limit, near_pct) {
+      return DRS_reject(wb[..], "a use is near its limit: ", caps[i].name);
+    }
+  }
+  if near_pct < 50 ||
+     DRS_near(child_used.input + child_used.nodes + was_used.nodes, child_used.input * 3, near_pct) ||
+     DRS_near(child_used.instances + was_used.instances, child_used.instance_limit, near_pct) ||
+     DRS_near(child_used.types + was_used.types, child_used.type_limit, near_pct) ||
+     DRS_near(child_used.bytes + was_used.bytes, child_used.byte_limit, near_pct) {
+    return DRS_reject(wb[..], "the whole check may come near a limit", "");
+  }
+  ec: int;
+  emptied: int;
+  for i: 0..<capture_errors.count {
+    e := capture_errors[i];
+    if e.code == "E0339" || e.code == "E0381" { return DRS_reject(wb[..], "a storage error", ""); }
+    if e.code == "E0380" { return DRS_reject(wb[..], "a coverage error: it reads other checks' bodies", ""); }
+    k := DRS_item_at(tk, ranges, e.offset);
+    if k < 0 { return DRS_reject(wb[..], "an error outside every item: ", e.code); }
+    if is_changed[k] == 0 {
+      if e.code == "E0338" && was_items[k].elidable && e.offset == tk[ranges[k].first].offset {
+        emptied += 1;
+        continue;
+      }
+      DRS_b_str(wb[..], "an error outside the changed bodies: ");
+      DRS_b_str(wb[..], e.code);
+      DRS_b_str(wb[..], " at offset ");
+      DRS_b_dec_s64(wb[..], e.offset);
+      return DRS_reject(wb[..], "", "");
+    }
+    if ec >= errors_out.count { return DRS_ChildVerdict.{overflow = true}; }
+    errors_out[ec] = e;
+    ec += 1;
+  }
+  if ec == 0 { return DRS_reject(wb[..], "the changed bodies pass", ""); }
+  DRS_b_dec_s64(wb[..], ec);
+  DRS_b_str(wb[..], " error(s) in ");
+  DRS_b_dec_s64(wb[..], changed_count);
+  DRS_b_str(wb[..], " changed bodies, ");
+  DRS_b_dec_s64(wb[..], emptied);
+  DRS_b_str(wb[..], " emptied bodies must return, ");
+  DRS_b_dec_s64(wb[..], kept_count);
+  DRS_b_str(wb[..], " of ");
+  DRS_b_dec_s64(wb[..], tk.count);
+  DRS_b_str(wb[..], " tokens checked");
+  if wb[0].overflow { return DRS_ChildVerdict.{overflow = true}; }
+  return DRS_ChildVerdict.{definite = true, error_count = ec, why_len = wb[0].at};
+}
+
+DRS_encode_child_reply :: (
+  why_full: string,
+  errors: [] const DRS_Error,
+  out_buf: []u8
+) -> DRS_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRS_Buf.[DRS_Buf.{buf = out_buf}];
+  DRS_b_u64_le(b[..], DRS_MAGIC_SKEL);
+  DRS_b_lp_str(b[..], why_full);
+  DRS_b_u64_le(b[..], cast(u64)errors.count);
+  for i: 0..<errors.count {
+    e := errors[i];
+    DRS_b_u64_le(b[..], cast,trunc(u64)e.line);
+    DRS_b_u64_le(b[..], cast,trunc(u64)e.col);
+    DRS_b_u64_le(b[..], cast,trunc(u64)e.offset);
+    DRS_b_lp_str(b[..], e.code);
+    DRS_b_lp_str(b[..], e.message);
+    DRS_b_lp_str(b[..], e.fix);
+  }
+  DRS_b_u64_le(b[..], DRS_MAGIC_END);
+  if b[0].overflow { return DRS_EncodeResult.{overflow = true}; }
+  return DRS_EncodeResult.{ok = true, written = b[0].at};
+}
+
+DRS_decode_child_reply :: (
+  wire: string,
+  errors_out: []DRS_Error
+) -> DRS_DecodeReply #export_c #effects(reads, writes, traps) {
+  r := [1]DRS_Reader.[DRS_Reader.{src = wire}];
+  if DRS_r_u64(r[..]) != DRS_MAGIC_SKEL { return DRS_DecodeReply.{}; }
+  why := DRS_r_str(r[..]);
+  cnt_u := DRS_r_u64(r[..]);
+  if r[0].bad { return DRS_DecodeReply.{}; }
+  rem_max := cast(u64)(wire.count - r[0].at) / 48;
+  if cnt_u > rem_max { return DRS_DecodeReply.{}; }
+  cnt := cast(int)cnt_u;
+  if cnt > errors_out.count { return DRS_DecodeReply.{overflow = true}; }
+  for i: 0..<cnt {
+    ln := cast,trunc(s32)DRS_r_u64(r[..]);
+    cl := cast,trunc(s32)DRS_r_u64(r[..]);
+    of := cast,trunc(s32)DRS_r_u64(r[..]);
+    cd := DRS_r_str(r[..]);
+    ms := DRS_r_str(r[..]);
+    fx := DRS_r_str(r[..]);
+    errors_out[i] = DRS_Error.{line = cast(int)ln, col = cast(int)cl, offset = cast(int)of, code = cd, message = ms, fix = fx};
+  }
+  tail := DRS_r_u64(r[..]);
+  if r[0].bad || tail != DRS_MAGIC_END || r[0].at != wire.count {
+    return DRS_DecodeReply.{};
+  }
+  return DRS_DecodeReply.{ok = true, why = why, error_count = cnt};
+}
+
+#forall "drs_near_matches_exact_percent" (used: 0..<300, limit: 0..<250, pct: 1..<101) {
+  u := cast(u64)used;
+  l := cast(u64)limit;
+  p := cast(u32)pct;
+  want := ifx l == 0 then false else ifx p == 100 then u >= l else u * 100 > l * cast(u64)p;
+  #assert DRS_near(u, l, p) == want;
+}
+
+#test "drs_codecs_and_saturation" {
+  #assert DRS_is_off("0") && DRS_is_off("off") && !DRS_is_off("1") && !DRS_is_off("");
+  #assert DRS_same_options("a=1", "a=1") && !DRS_same_options("a=1", "a=2");
+  #assert !DRS_near(10, 0, 75) && DRS_near(5, 5, 100) && !DRS_near(4, 5, 100) && DRS_near(5, 5, 99);
+  #assert !DRS_near(98, 99, 99) && DRS_near(99, 99, 99) && DRS_near(DRS_U64_MAX, DRS_U64_MAX, 99) && !DRS_near(0, DRS_U64_MAX, 1) && DRS_near(5, 5, 101);
+
+  tb: [64]u8;
+  tba := [1]DRS_Buf.[DRS_Buf.{buf = tb[..]}];
+  DRS_b_dec_s64(tba[..], -2147483648);
+  DRS_b_byte(tba[..], 44);
+  DRS_b_dec_s64(tba[..], 0);
+  #assert cast(string)tb[0..<tba[0].at] == "-2147483648,0";
+  tba[0] = DRS_Buf.{buf = tb[0..<3]};
+  DRS_b_u32_le(tba[..], 1);
+  #assert tba[0].overflow;
+  DRS_b_u32_le(tba[..], 2);
+  DRS_b_u64_le(tba[..], 3);
+  DRS_b_byte(tba[..], 4);
+  DRS_b_str(tba[..], "x");
+  #assert tba[0].at == 0;
+
+  used := DRS_Usage.{nodes = 11, input = 22, instances = 3, instance_limit = 44, types = 5, type_limit = 66, bytes = 7, byte_limit = 88};
+  items := [2]DRS_Item.[
+    DRS_Item.{candidate = true, elidable = true, unit = 0, outside = 0, outside_size = 3, body = 3, body_size = 2},
+    DRS_Item.{candidate = false, elidable = false, unit = -1, outside = 5, outside_size = 1, body = 6, body_size = 0},
+  ];
+  pbuf: [512]u8;
+  er := DRS_passed_encode("e.coax", "opt=1", "units\n", true, used, items[..], "abcdef", pbuf[..]);
+  #assert er.ok && !er.overflow;
+  er0 := DRS_passed_encode("e.coax", "opt=1", "units\n", false, used, items[0..<0], "", pbuf[256..<512]);
+  #assert er0.ok && !DRS_passed_decode(cast(string)pbuf[256..<256 + er0.written], items[0..<0]).settled;
+  #assert DRS_passed_encode("e.coax", "opt=1", "units\n", true, used, items[..], "abcdef", pbuf[256..<256 + er.written - 1]).overflow;
+
+  dout: [4]DRS_Item;
+  rec := cast(string)pbuf[0..<er.written];
+  dp := DRS_passed_decode(rec, dout[..]);
+  #assert dp.ok && !dp.overflow && dp.entry == "e.coax" && dp.options == "opt=1" && dp.units == "units\n" && dp.settled;
+  #assert dp.used.nodes == 11 && dp.used.input == 22 && dp.used.instances == 3 && dp.used.instance_limit == 44;
+  #assert dp.used.types == 5 && dp.used.type_limit == 66 && dp.used.bytes == 7 && dp.used.byte_limit == 88;
+  #assert dp.item_count == 2 && dp.bytes == "abcdef";
+  #assert dout[0].candidate && dout[0].elidable && dout[0].unit == 0 && dout[0].outside == 0 && dout[0].outside_size == 3 && dout[0].body == 3 && dout[0].body_size == 2;
+  #assert !dout[1].candidate && !dout[1].elidable && dout[1].unit == -1 && dout[1].outside == 5 && dout[1].outside_size == 1 && dout[1].body == 6 && dout[1].body_size == 0;
+  #assert DRS_passed_decode(rec, dout[0..<1]).overflow;
+  #assert !DRS_passed_decode(rec[0..<10], dout[..]).ok;
+  #assert !DRS_passed_decode(rec[0..<er.written - 1], dout[..]).ok;
+  // Trailing extra byte rejected
+  pbuf[er.written] = 0;
+  #assert !DRS_passed_decode(cast(string)pbuf[0..<er.written + 1], dout[..]).ok;
+  // Tamper item count and item bounds inside record
+  bad_items := [4]DRS_Item.[
+    DRS_Item.{outside = 7, outside_size = 0, body = 0, body_size = 0},
+    DRS_Item.{outside = 5, outside_size = 2, body = 0, body_size = 0},
+    DRS_Item.{outside = 0, outside_size = 0, body = 7, body_size = 0},
+    DRS_Item.{outside = 0, outside_size = 0, body = 5, body_size = 2},
+  ];
+  for k: 0..<4 {
+    eb := DRS_passed_encode("e", "o", "u", true, used, bad_items[k..<k + 1], "abcdef", pbuf[..]);
+    #assert !DRS_passed_decode(cast(string)pbuf[0..<eb.written], dout[..]).ok;
+  }
+
+  // Child reply wire codec
+  errs := [2]DRS_Error.[
+    DRS_Error.{line = 3, col = 5, offset = 42, code = "E0311", message = "mismatch", fix = "cast"},
+    DRS_Error.{line = 9, col = 1, offset = -1, code = "E0406", message = "assert", fix = ""},
+  ];
+  wbuf: [512]u8;
+  wr := DRS_encode_child_reply("2 error(s)", errs[..], wbuf[..]);
+  #assert wr.ok && !wr.overflow;
+  #assert DRS_encode_child_reply("2 error(s)", errs[..], wbuf[256..<256 + wr.written - 1]).overflow;
+  eout: [3]DRS_Error;
+  wstr := cast(string)wbuf[0..<wr.written];
+  dr := DRS_decode_child_reply(wstr, eout[..]);
+  #assert dr.ok && !dr.overflow && dr.why == "2 error(s)" && dr.error_count == 2;
+  #assert eout[0].line == 3 && eout[0].col == 5 && eout[0].offset == 42 && eout[0].code == "E0311" && eout[0].message == "mismatch" && eout[0].fix == "cast";
+  #assert eout[1].line == 9 && eout[1].col == 1 && eout[1].offset == -1 && eout[1].code == "E0406" && eout[1].message == "assert" && eout[1].fix == "";
+  #assert DRS_decode_child_reply(wstr, eout[0..<1]).overflow;
+  #assert !DRS_decode_child_reply("badmagic", eout[..]).ok;
+  #assert !DRS_decode_child_reply(wstr[0..<12], eout[..]).ok;
+  #assert !DRS_decode_child_reply(wstr[0..<wr.written - 1], eout[..]).ok;
+  wbuf[wr.written] = 0;
+  #assert !DRS_decode_child_reply(cast(string)wbuf[0..<wr.written + 1], eout[..]).ok;
+  wbuf[wr.written - 8] = 0;
+  #assert !DRS_decode_child_reply(cast(string)wbuf[0..<wr.written], eout[..]).ok;
+}
+
+#test "drs_split_encode_bodies_changed_and_judge" {
+  // Unsorted unit spans (unit 0 at 100..<200, unit 1 at 0..<80) to exercise insertion sort!
+  uspans := [2]DRS_UnitSpan.[
+    DRS_UnitSpan.{begin = 100, end_offset = 200},
+    DRS_UnitSpan.{begin = 0, end_offset = 80},
+  ];
+  // Unit 1 (0..<80):
+  //   item 0: f :: (x: int) { return 1; };  (ident + brace + trailing ';')
+  //   item 1: #test "t" { x := 1.5; }       (directive test + brace)
+  // Unit 0 (100..<200):
+  //   item 2: K :: "hi";                    (semicolon item, no brace)
+  //   item 3: #forall (v: [2]int) { }       (directive forall + brackets + brace) + EOF
+  tk := [23]DRS_Tok.[
+    DRS_Tok.{kind = DRS_TOK_IDENT, offset = 0, text = "f"},
+    DRS_Tok.{kind = DRS_TOK_LPAREN, offset = 5, text = "("},
+    DRS_Tok.{kind = DRS_TOK_RPAREN, offset = 12, text = ")"},
+    DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 14, text = "{"},
+    DRS_Tok.{kind = DRS_TOK_INT_LIT, offset = 23, text = "1", int_val = 1},
+    DRS_Tok.{kind = DRS_TOK_SEMICOLON, offset = 24, text = ";"},
+    DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 26, text = "}"},
+    DRS_Tok.{kind = DRS_TOK_SEMICOLON, offset = 27, text = ";"},
+
+    DRS_Tok.{kind = DRS_TOK_DIRECTIVE, offset = 30, text = "test"},
+    DRS_Tok.{kind = DRS_TOK_STRING_LIT, offset = 36, text = "\"t\"", str_val = "t"},
+    DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 40, text = "{"},
+    DRS_Tok.{kind = DRS_TOK_FLOAT_LIT, offset = 47, text = "1.5", float_bits_val = 0x3FF8000000000000, float_bits_width = 64},
+    DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 52, text = "}"},
+
+    DRS_Tok.{kind = DRS_TOK_IDENT, offset = 100, text = "K"},
+    DRS_Tok.{kind = DRS_TOK_STRING_LIT, offset = 105, text = "\"hi\"", str_val = "hi"},
+    DRS_Tok.{kind = DRS_TOK_SEMICOLON, offset = 109, text = ";"},
+
+    DRS_Tok.{kind = DRS_TOK_DIRECTIVE, offset = 112, text = "forall"},
+    DRS_Tok.{kind = DRS_TOK_LPAREN, offset = 120, text = "("},
+    DRS_Tok.{kind = DRS_TOK_LBRACKET, offset = 124, text = "["},
+    DRS_Tok.{kind = DRS_TOK_RBRACKET, offset = 126, text = "]"},
+    DRS_Tok.{kind = DRS_TOK_RPAREN, offset = 130, text = ")"},
+    DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 132, text = "{"},
+    DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 134, text = "}"},
+  ];
+  uord: [2]int;
+  rngs: [6]DRS_Range;
+  sp := DRS_split_items(uspans[..], tk[..], uord[..], rngs[..]);
+  #assert sp.ok && !sp.overflow && sp.count == 4 && uord[0] == 1 && uord[1] == 0;
+  #assert rngs[0].first == 0 && rngs[0].last == 7 && rngs[0].open == 3 && rngs[0].close == 6 && rngs[0].unit == 1;
+  #assert rngs[1].first == 8 && rngs[1].last == 12 && rngs[1].open == 10 && rngs[1].close == 12 && rngs[1].unit == 1;
+  #assert rngs[2].first == 13 && rngs[2].last == 15 && rngs[2].open == -1 && rngs[2].close == -1 && rngs[2].unit == 0;
+  #assert rngs[3].first == 16 && rngs[3].last == 22 && rngs[3].open == 21 && rngs[3].close == 22 && rngs[3].unit == 0;
+
+  #assert DRS_item_at(tk[..], rngs[0..<4], -1) == -1 && DRS_item_at(tk[..], rngs[0..<4], 0) == 0 && DRS_item_at(tk[..], rngs[0..<4], 27) == 0 && DRS_item_at(tk[..], rngs[0..<4], 28) == -1;
+  #assert DRS_item_at(tk[..], rngs[0..<4], 30) == 1 && DRS_item_at(tk[..], rngs[0..<4], 52) == 1 && DRS_item_at(tk[..], rngs[0..<4], 100) == 2 && DRS_item_at(tk[..], rngs[0..<4], 134) == 3;
+
+  // Format units
+  umeta := [2]DRS_UnitMeta.[
+    DRS_UnitMeta.{tree_path = "a.coax", module_name = "m.a", claims = true, authority = true, load_start = 0, load_count = 2, alias_start = 0, alias_count = 1, exp_start = 0, exp_count = 1},
+    DRS_UnitMeta.{tree_path = "b.coax", module_name = "", claims = false, authority = false, load_start = 2, load_count = 0, alias_start = 1, alias_count = 0, exp_start = 1, exp_count = 0},
+  ];
+  lds := [2]int.[1, 2];
+  clds := [2]bool.[false, true];
+  aln := [1]string.["al"];
+  alt := [1]int.[1];
+  exn := [1]string.["Pub"];
+  ubuf: [256]u8;
+  fu := DRS_format_units(umeta[..], lds[..], clds[..], aln[..], alt[..], exn[..], ubuf[..]);
+  #assert fu.ok && cast(string)ubuf[0..<fu.written] == "coax.skeleton-units.v1\na.coax\x1fm.a\x1fca\x1fload 1\x1fcheck load 2\x1falias al 1\x1fexport Pub\nb.coax\x1f\x1f--\n";
+  #assert DRS_format_units(umeta[..], lds[..], clds[..], aln[..], alt[..], exn[..], ubuf[0..<10]).overflow;
+
+  // Encode items (was vs now where item 0's int literal changed 1 -> 2!)
+  was_it: [4]DRS_Item;
+  was_by: [1024]u8;
+  ei1 := DRS_encode_items(tk[..], rngs[0..<4], was_it[..], was_by[..]);
+  #assert ei1.ok && was_it[0].candidate && was_it[0].body_size > 0 && !was_it[2].candidate && was_it[2].body_size == 0 && was_it[3].body_size == 0;
+
+  decls := [4]DRS_Decl.[
+    DRS_Decl.{kind = DRS_DECL_PROC, offset = 0, has_proc = true, proc_offset = 0, proc_name = "f", has_block_body = true, body_offset = 14},
+    DRS_Decl.{kind = DRS_DECL_CHECK, offset = 30, has_proc = true, has_block_body = true, body_offset = 40},
+    DRS_Decl.{kind = DRS_DECL_OTHER, offset = 100},
+    DRS_Decl.{kind = DRS_DECL_CHECK, offset = 112, has_proc = true, has_block_body = true, body_offset = 132},
+  ];
+  by_i: [4]int;
+  cl_i: [4]u8;
+  elid: [4]bool;
+  #assert DRS_mark_bodies(tk[..], rngs[0..<4], decls[..], by_i[..], cl_i[..], elid[..]);
+  #assert elid[0] && elid[1] && !elid[2] && elid[3];
+  for k: 0..<4 { was_it[k].elidable = elid[k]; }
+  #assert DRS_bodies_agree(was_it[..], elid[..]);
+  elid[1] = false;
+  #assert !DRS_bodies_agree(was_it[..], elid[..]);
+
+  // Modify item 0 body (tk[4].int_val = 2) -> DRS_changed finds [0]!
+  tk2 := tk;
+  tk2[4].int_val = 2;
+  now_it: [4]DRS_Item;
+  now_by: [1024]u8;
+  ei2 := DRS_encode_items(tk2[..], rngs[0..<4], now_it[..], now_by[..]);
+  chg: [4]int;
+  wbf: [128]u8;
+  cr := DRS_changed(true, "o", "u", was_it[..], cast(string)was_by[0..<ei1.written], "o", "u", now_it[..], cast(string)now_by[0..<ei2.written], chg[..], wbf[..]);
+  #assert cr.ok && cr.count == 1 && chg[0] == 0;
+
+  // Filter kept tokens: item 0 is changed (kept!), item 1 is unchanged elidable (tok 11 skipped!), item 3 has empty body
+  isch: [4]u8;
+  kept_idx: [23]int;
+  kc := DRS_filter_kept(23, rngs[0..<4], was_it[..], chg[0..<1], isch[..], kept_idx[..]);
+  #assert kc == 22 && isch[0] == 1 && isch[1] == 0;
+
+  // Judge child: E0338 at item 1's head (offset 30) is dropped as emptied body, E0311 inside item 0 (offset 23) is reported!
+  caps := [1]DRS_CapEntry.[DRS_CapEntry.{name = "slots", used = 10, limit = 100}];
+  cu := DRS_Usage.{nodes = 10, input = 100, instances = 1, instance_limit = 50, types = 5, type_limit = 50, bytes = 20, byte_limit = 200};
+  wu := DRS_Usage.{nodes = 10, input = 100, instances = 2, instance_limit = 50, types = 5, type_limit = 50, bytes = 20, byte_limit = 200};
+  cerrs := [2]DRS_Error.[
+    DRS_Error.{line = 2, col = 1, offset = 30, code = "E0338", message = "must return"},
+    DRS_Error.{line = 1, col = 24, offset = 23, code = "E0311", message = "bad type"},
+  ];
+  e_out: [4]DRS_Error;
+  jv := DRS_judge_child(false, false, 75, caps[..], cu, wu, tk2[..], rngs[0..<4], was_it[..], isch[..], 1, kc, cerrs[..], e_out[..], wbf[..]);
+  #assert jv.definite && !jv.overflow && jv.error_count == 1 && e_out[0].code == "E0311";
+  #assert cast(string)wbf[0..<jv.why_len] == "1 error(s) in 1 changed bodies, 1 emptied bodies must return, 22 of 23 tokens checked";
+}
+
+#test "drs_negative_why_and_edge_branches" {
+  // 1. Exact buffer boundaries on DRS_b_byte, DRS_b_str, DRS_b_u32_le, DRS_b_u64_le, DRS_r_str, DRS_put_tok
+  b8: [8]u8;
+  ba := [1]DRS_Buf.[DRS_Buf.{buf = b8[0..<1]}];
+  DRS_b_byte(ba[..], 77);
+  #assert !ba[0].overflow && b8[0] == 77;
+  DRS_b_byte(ba[..], 78);
+  #assert ba[0].overflow && b8[0] == 77;
+
+  ba[0] = DRS_Buf.{buf = b8[0..<2]};
+  DRS_b_str(ba[..], "xy");
+  #assert !ba[0].overflow && cast(string)b8[0..<2] == "xy";
+  DRS_b_str(ba[..], "z");
+  #assert ba[0].overflow;
+
+  ba[0] = DRS_Buf.{buf = b8[0..<4]};
+  DRS_b_u32_le(ba[..], 0x04030201);
+  #assert !ba[0].overflow && ba[0].at == 4 && b8[0] == 1 && b8[1] == 2 && b8[2] == 3 && b8[3] == 4;
+  ba[0] = DRS_Buf.{buf = b8[0..<5], at = 2};
+  DRS_b_u32_le(ba[..], 1);
+  #assert ba[0].overflow;
+
+  ba[0] = DRS_Buf.{buf = b8[..]};
+  DRS_b_u64_le(ba[..], 0x0807060504030201);
+  #assert !ba[0].overflow && ba[0].at == 8 && b8[0] == 1 && b8[7] == 8;
+
+  // DRS_put_tok exact byte layout on ident (non-lit) and float_lit / string_lit
+  tbuf: [64]u8;
+  tba := [1]DRS_Buf.[DRS_Buf.{buf = tbuf[..]}];
+  DRS_put_tok(tba[..], DRS_Tok.{kind = DRS_TOK_IDENT, text = "ab", int_val = 99, float_bits_val = 99, float_bits_width = 32, str_val = "ignored"});
+  #assert tba[0].at == 7 && tbuf[0] == 1 && tbuf[1] == 2 && tbuf[2] == 0 && tbuf[5] == 97 && tbuf[6] == 98;
+  tba[0] = DRS_Buf.{buf = tbuf[..]};
+  DRS_put_tok(tba[..], DRS_Tok.{kind = DRS_TOK_FLOAT_LIT, text = "1.0", int_val = 7, float_bits_val = 9, float_bits_width = 32, str_val = "s"});
+  #assert tba[0].at == 30 && tbuf[0] == 4 && tbuf[8] == 7 && tbuf[16] == 9 && tbuf[24] == 32 && tbuf[25] == 1 && tbuf[29] == 115;
+
+  // 2. DRS_passed_encode exact bool bytes (1 not 2!) + 9-item rem_items & bogus count rejection
+  used := DRS_Usage.{};
+  it9: [9]DRS_Item;
+  it9[0] = DRS_Item.{candidate = true, elidable = true};
+  pb9: [1024]u8;
+  e9 := DRS_passed_encode("", "", "", true, used, it9[..], "", pb9[..]);
+  #assert e9.ok && pb9[24] == 1 && pb9[104] == 1 && pb9[112] == 1;
+  out9: [9]DRS_Item;
+  d9 := DRS_passed_decode(cast(string)pb9[0..<e9.written], out9[..]);
+  #assert d9.ok && d9.item_count == 9;
+  // Inflate item count at offset 96 to 100 on small record -> must reject with !ok && !overflow (not overflow!)
+  pb9[96] = 100;
+  d9_bad := DRS_passed_decode(cast(string)pb9[0..<e9.written], out9[0..<2]);
+  #assert !d9_bad.ok && !d9_bad.overflow;
+  // Inflate string length at offset 8 (options) so DRS_r_str sets bad=true and subsequent reads return 0/""
+  pb9[8] = 250;
+  #assert !DRS_passed_decode(cast(string)pb9[0..<e9.written], out9[..]).ok;
+  // Item outside_size == bsz boundary (exact fit vs +1)
+  it_fit := [1]DRS_Item.[DRS_Item.{outside = 3, outside_size = 0, body = 3, body_size = 0}];
+  efit := DRS_passed_encode("e", "o", "u", true, used, it_fit[..], "abc", pb9[..]);
+  #assert DRS_passed_decode(cast(string)pb9[0..<efit.written], out9[..]).ok;
+
+  // 9-error DRS_encode_child_reply / DRS_decode_child_reply exact rem_max boundary
+  er9: [9]DRS_Error;
+  wb9: [1024]u8;
+  we9 := DRS_encode_child_reply("", er9[..], wb9[..]);
+  eo9: [9]DRS_Error;
+  #assert DRS_decode_child_reply(cast(string)wb9[0..<we9.written], eo9[..]).ok;
+  wb9[16] = 100;
+  dr_bad := DRS_decode_child_reply(cast(string)wb9[0..<we9.written], eo9[0..<2]);
+  #assert !dr_bad.ok && !dr_bad.overflow;
+
+  // 3. DRS_unit_of (4 units) & DRS_split_items edge/rejection cases & DRS_item_at multi-char last token
+  us4 := [4]DRS_UnitSpan.[
+    DRS_UnitSpan.{begin = 30, end_offset = 35},
+    DRS_UnitSpan.{begin = 10, end_offset = 15},
+    DRS_UnitSpan.{begin = 10, end_offset = 12},
+    DRS_UnitSpan.{begin = 20, end_offset = 25},
+  ];
+  uo4: [4]int;
+  rg4: [8]DRS_Range;
+  tk1: [1]DRS_Tok;
+  #assert !DRS_split_items(us4[0..<0], tk1[..], uo4[..], rg4[..]).ok;
+  #assert !DRS_split_items(us4[..], tk1[0..<0], uo4[..], rg4[..]).ok;
+  #assert DRS_split_items(us4[..], tk1[..], uo4[0..<2], rg4[..]).overflow;
+  // Leading EOF + token outside units + cross-unit break + directive non-test with brace + multi-char last token
+  tk_mix := [8]DRS_Tok.[
+    DRS_Tok.{kind = DRS_TOK_EOF, offset = 0},
+    DRS_Tok.{kind = DRS_TOK_IDENT, offset = 5, text = "pre"},
+    DRS_Tok.{kind = DRS_TOK_IDENT, offset = 10, text = "u1"},
+    DRS_Tok.{kind = DRS_TOK_DIRECTIVE, offset = 20, text = "other"},
+    DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 21, text = "{"},
+    DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 22, text = "}"},
+    DRS_Tok.{kind = DRS_TOK_IDENT, offset = 30, text = "endword"},
+    DRS_Tok.{kind = DRS_TOK_EOF, offset = 37},
+  ];
+  sm := DRS_split_items(us4[..], tk_mix[..], uo4[..], rg4[..]);
+  #assert sm.ok && sm.count == 4 && rg4[0].unit == -1 && rg4[1].unit == 2 && rg4[2].unit == 3 && rg4[2].open == -1 && rg4[3].unit == 0;
+  #assert DRS_split_items(us4[..], tk_mix[..], uo4[..], rg4[0..<3]).overflow;
+  // Multi-char last token "endword" at offset 30..37: offset 36 is in item 3, offset 37 is -1!
+  #assert DRS_item_at(tk_mix[..], rg4[0..<4], 36) == 3 && DRS_item_at(tk_mix[..], rg4[0..<4], 37) == -1;
+  // Unbalanced / out-of-order token rejections in DRS_split_items
+  tk_dup := [2]DRS_Tok.[DRS_Tok.{kind = DRS_TOK_IDENT, offset = 10}, DRS_Tok.{kind = DRS_TOK_IDENT, offset = 10}];
+  tk_rb := [1]DRS_Tok.[DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 10}];
+  tk_lb := [1]DRS_Tok.[DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 10}];
+  tk_bs := [3]DRS_Tok.[DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 10}, DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 11}, DRS_Tok.{kind = DRS_TOK_SEMICOLON, offset = 11}];
+  #assert !DRS_split_items(us4[..], tk_dup[..], uo4[..], rg4[..]).ok;
+  #assert !DRS_split_items(us4[..], tk_rb[..], uo4[..], rg4[..]).ok;
+  #assert !DRS_split_items(us4[..], tk_lb[..], uo4[..], rg4[..]).ok;
+  #assert !DRS_split_items(us4[..], tk_bs[..], uo4[..], rg4[..]).ok;
+  // Ident followed by 2 brace groups `a {} {}` -> inner hits 0 before r.first, open is the SECOND `{`!
+  tk_2b := [5]DRS_Tok.[
+    DRS_Tok.{kind = DRS_TOK_IDENT, offset = 30, text = "a"},
+    DRS_Tok.{kind = DRS_TOK_LPAREN, offset = 31, text = "("},
+    DRS_Tok.{kind = DRS_TOK_RPAREN, offset = 32, text = ")"},
+    DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 33, text = "{"},
+    DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 34, text = "}"},
+  ];
+  s2b := DRS_split_items(us4[..], tk_2b[..], uo4[..], rg4[..]);
+  #assert s2b.ok && s2b.count == 1 && rg4[0].open == 3 && rg4[0].close == 4;
+
+  // 4. Format units with non-zero alias_start & exp_start + DRS_encode_items overflows
+  um2 := [1]DRS_UnitMeta.[DRS_UnitMeta.{tree_path = "x", module_name = "m", alias_start = 1, alias_count = 1, exp_start = 1, exp_count = 1}];
+  an2 := [2]string.["bad", "good"];
+  at2 := [2]int.[0, 3];
+  en2 := [2]string.["bad", "Ex"];
+  ub2: [128]u8;
+  ld0: [1]int;
+  cl0: [1]bool;
+  fu2 := DRS_format_units(um2[..], ld0[0..<0], cl0[0..<0], an2[..], at2[..], en2[..], ub2[..]);
+  #assert fu2.ok && cast(string)ub2[0..<fu2.written] == "coax.skeleton-units.v1\nx\x1fm\x1f--\x1falias good 3\x1fexport Ex\n";
+  #assert DRS_encode_items(tk_2b[..], rg4[0..<1], out9[0..<0], ub2[..]).overflow;
+  #assert DRS_encode_items(tk_2b[..], rg4[0..<1], out9[..], ub2[0..<4]).overflow;
+
+  // 5. DRS_mark_bodies & DRS_bodies_agree negative cases
+  bi: [4]int;
+  cl: [4]u8;
+  el: [4]bool;
+  d_empty: [1]DRS_Decl;
+  #assert !DRS_mark_bodies(tk_2b[..], rg4[0..<1], d_empty[0..<0], bi[0..<0], cl[..], el[..]);
+  #assert !DRS_mark_bodies(tk_2b[..], rg4[0..<1], d_empty[0..<0], bi[..], cl[0..<0], el[..]);
+  #assert !DRS_mark_bodies(tk_2b[..], rg4[0..<1], d_empty[0..<0], bi[..], cl[..], el[0..<0]);
+  #assert !DRS_bodies_agree(out9[0..<2], el[0..<1]);
+  // Check generic, foreign, no-block, wrong name, wrong offset, 2+ claims, out-of-item decl, check without proc / wrong offset
+  bad_decls := [8]DRS_Decl.[
+    DRS_Decl.{kind = DRS_DECL_PROC, offset = 30, has_proc = true, proc_offset = 30, proc_name = "a", proc_generic = true, has_block_body = true, body_offset = 33},
+    DRS_Decl.{kind = DRS_DECL_PROC, offset = 30, has_proc = true, proc_offset = 30, proc_name = "a", proc_foreign = true, has_block_body = true, body_offset = 33},
+    DRS_Decl.{kind = DRS_DECL_PROC, offset = 30, has_proc = true, proc_offset = 30, proc_name = "a", has_block_body = false, body_offset = 33},
+    DRS_Decl.{kind = DRS_DECL_PROC, offset = 30, has_proc = true, proc_offset = 31, proc_name = "a", has_block_body = true, body_offset = 33},
+    DRS_Decl.{kind = DRS_DECL_PROC, offset = 30, has_proc = true, proc_offset = 30, proc_name = "b", has_block_body = true, body_offset = 33},
+    DRS_Decl.{kind = DRS_DECL_PROC, offset = 30, has_proc = true, proc_offset = 30, proc_name = "a", has_block_body = true, body_offset = 31},
+    DRS_Decl.{kind = DRS_DECL_CHECK, offset = 30, has_proc = false},
+    DRS_Decl.{kind = DRS_DECL_OTHER, offset = 999},
+  ];
+  for k: 0..<8 {
+    bi[0] = 0; cl[0] = 9; el[0] = true;
+    #assert DRS_mark_bodies(tk_2b[..], rg4[0..<1], bad_decls[k..<k + 1], bi[..], cl[..], el[..]) && !el[0];
+  }
+  // 3 claims on same item -> claims capped at 2 != 1 -> !el[0]
+  ok_d := DRS_Decl.{kind = DRS_DECL_PROC, offset = 30, has_proc = true, proc_offset = 30, proc_name = "a", has_block_body = true, body_offset = 33};
+  ok_d3 := [3]DRS_Decl.[ok_d, ok_d, ok_d];
+  #assert DRS_mark_bodies(tk_2b[..], rg4[0..<1], ok_d3[0..<1], bi[..], cl[..], el[..]) && el[0];
+  #assert DRS_mark_bodies(tk_2b[..], rg4[0..<1], ok_d3[..], bi[..], cl[..], el[..]) && !el[0] && cl[0] == 2;
+
+  // 6. DRS_changed all why strings + overflow
+  wi := [1]DRS_Item.[DRS_Item.{candidate = true, elidable = true, unit = 0, outside = 0, outside_size = 2, body = 2, body_size = 1}];
+  ni := [1]DRS_Item.[DRS_Item.{candidate = true, elidable = true, unit = 0, outside = 0, outside_size = 2, body = 2, body_size = 1}];
+  co: [2]int;
+  wb: [128]u8;
+  r_ns := DRS_changed(false, "o", "u", wi[..], "abc", "o", "u", ni[..], "abc", co[..], wb[..]);
+  #assert !r_ns.ok && cast(string)wb[0..<r_ns.why_len] == "a use was near its limit when it passed";
+  r_op := DRS_changed(true, "o1", "u", wi[..], "abc", "o2", "u", ni[..], "abc", co[..], wb[..]);
+  #assert !r_op.ok && cast(string)wb[0..<r_op.why_len] == "other options";
+  r_un := DRS_changed(true, "o", "u1", wi[..], "abc", "o", "u2", ni[..], "abc", co[..], wb[..]);
+  #assert !r_un.ok && cast(string)wb[0..<r_un.why_len] == "other units, modules, loads, aliases or exports";
+  r_ct := DRS_changed(true, "o", "u", wi[..], "abc", "o", "u", ni[0..<0], "abc", co[..], wb[..]);
+  #assert !r_ct.ok && cast(string)wb[0..<r_ct.why_len] == "it had 1 items and this has 0";
+  #assert DRS_changed(false, "o", "u", wi[..], "abc", "o", "u", ni[..], "abc", co[..], wb[0..<5]).overflow;
+  // Outside diffs: candidate, unit, outside_size, outside bytes
+  ni_c := [1]DRS_Item.[DRS_Item.{candidate = false, unit = 0, outside = 0, outside_size = 2}];
+  ni_u := [1]DRS_Item.[DRS_Item.{candidate = true, unit = 1, outside = 0, outside_size = 2}];
+  ni_s := [1]DRS_Item.[DRS_Item.{candidate = true, unit = 0, outside = 0, outside_size = 1}];
+  for m: 0..<4 {
+    cur_n := ifx m == 0 then ni_c[..] else ifx m == 1 then ni_u[..] else ifx m == 2 then ni_s[..] else ni[..];
+    nb := ifx m == 3 then "axc" else "abc";
+    ro := DRS_changed(true, "o", "u", wi[..], "abc", "o", "u", cur_n, nb, co[..], wb[..]);
+    #assert !ro.ok && cast(string)wb[0..<ro.why_len] == "item 0 differs outside a body";
+  }
+  wi_ne := [1]DRS_Item.[DRS_Item.{candidate = true, elidable = false, unit = 0, outside = 0, outside_size = 2, body = 2, body_size = 1}];
+  r_ne := DRS_changed(true, "o", "u", wi_ne[..], "abc", "o", "u", ni[..], "abz", co[..], wb[..]);
+  #assert !r_ne.ok && cast(string)wb[0..<r_ne.why_len] == "item 0 differs, and is no procedure's or check's body";
+  #assert DRS_changed(true, "o", "u", wi[..], "abc", "o", "u", ni[..], "abz", co[0..<0], wb[..]).overflow;
+
+  // 7. DRS_filter_kept boundaries & DRS_judge_child all why branches
+  icb := [2]u8.[9, 9];
+  ki: [8]int;
+  ch0 := [1]int.[0];
+  ch_oob := [2]int.[-1, 5];
+  #assert DRS_filter_kept(5, rg4[0..<1], wi[..], ch0[..], icb[0..<0], ki[..]) == -1;
+  #assert DRS_filter_kept(5, rg4[0..<1], wi[0..<0], ch0[..], icb[..], ki[..]) == -1;
+  #assert DRS_filter_kept(5, rg4[0..<1], wi[..], ch_oob[..], icb[..], ki[0..<4]) == -1;
+  #assert DRS_filter_kept(5, rg4[0..<1], wi[..], ch_oob[..], icb[..], ki[0..<5]) == 5 && icb[0] == 0;
+
+  cps := [1]DRS_CapEntry.[DRS_CapEntry.{name = "mem", used = 80, limit = 100}];
+  cps_ok := [1]DRS_CapEntry.[DRS_CapEntry.{name = "mem", used = 10, limit = 100}];
+  u_ok := DRS_Usage.{nodes = 5, input = 100, instances = 1, instance_limit = 50, types = 1, type_limit = 50, bytes = 1, byte_limit = 50};
+  eo: [2]DRS_Error;
+  #assert !DRS_judge_child(true, false, 75, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, eo[0..<0], eo[..], wb[..]).definite;
+  #assert cast(string)wb[0..<23] == "the changed bodies pass";
+  jv_rf := DRS_judge_child(false, true, 75, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, eo[0..<0], eo[..], wb[..]);
+  #assert !jv_rf.definite && cast(string)wb[0..<jv_rf.why_len] == "the check stopped on storage";
+  jv_cp := DRS_judge_child(false, false, 75, cps[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, eo[0..<0], eo[..], wb[..]);
+  #assert !jv_cp.definite && cast(string)wb[0..<jv_cp.why_len] == "a use is near its limit: mem";
+  // near_pct < 50 (49 vs 50!), nodes, instances, types, bytes near limits
+  jv_49 := DRS_judge_child(false, false, 49, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, eo[0..<0], eo[..], wb[..]);
+  #assert !jv_49.definite && cast(string)wb[0..<jv_49.why_len] == "the whole check may come near a limit";
+  u_nd := DRS_Usage.{nodes = 150, input = 100, instance_limit = 50, type_limit = 50, byte_limit = 50};
+  u_in := DRS_Usage.{input = 100, instances = 30, instance_limit = 50, type_limit = 50, byte_limit = 50};
+  u_ty := DRS_Usage.{input = 100, instance_limit = 50, types = 30, type_limit = 50, byte_limit = 50};
+  u_by := DRS_Usage.{input = 100, instance_limit = 50, type_limit = 50, bytes = 30, byte_limit = 50};
+  for m: 0..<4 {
+    cu_m := ifx m == 0 then u_nd else ifx m == 1 then u_in else ifx m == 2 then u_ty else u_by;
+    jv_m := DRS_judge_child(false, false, 50, cps_ok[..], cu_m, cu_m, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, eo[0..<0], eo[..], wb[..]);
+    #assert !jv_m.definite && cast(string)wb[0..<jv_m.why_len] == "the whole check may come near a limit";
+  }
+  // E0339, E0381, E0380, outside every item, outside changed bodies (non-E0338, !elidable, wrong offset), only E0338 -> pass, errors_out & why_buf overflow
+  e_339 := [1]DRS_Error.[DRS_Error.{offset = 30, code = "E0339"}];
+  e_381 := [1]DRS_Error.[DRS_Error.{offset = 30, code = "E0381"}];
+  e_380 := [1]DRS_Error.[DRS_Error.{offset = 30, code = "E0380"}];
+  e_out := [1]DRS_Error.[DRS_Error.{offset = 5, code = "E0311"}];
+  e_uch := [1]DRS_Error.[DRS_Error.{offset = 31, code = "E0338"}];
+  e_338_head := [1]DRS_Error.[DRS_Error.{offset = 30, code = "E0338"}];
+  #assert cast(string)wb[0..<DRS_judge_child(false, false, 50, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, e_339[..], eo[..], wb[..]).why_len] == "a storage error";
+  #assert cast(string)wb[0..<DRS_judge_child(false, false, 50, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, e_381[..], eo[..], wb[..]).why_len] == "a storage error";
+  #assert cast(string)wb[0..<DRS_judge_child(false, false, 50, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, e_380[..], eo[..], wb[..]).why_len] == "a coverage error: it reads other checks' bodies";
+  #assert cast(string)wb[0..<DRS_judge_child(false, false, 50, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, e_out[..], eo[..], wb[..]).why_len] == "an error outside every item: E0311";
+  #assert cast(string)wb[0..<DRS_judge_child(false, false, 50, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, e_uch[..], eo[..], wb[..]).why_len] == "an error outside the changed bodies: E0338 at offset 31";
+  #assert cast(string)wb[0..<DRS_judge_child(false, false, 50, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi_ne[..], icb[..], 1, 5, e_338_head[..], eo[..], wb[..]).why_len] == "an error outside the changed bodies: E0338 at offset 30";
+  #assert cast(string)wb[0..<DRS_judge_child(false, false, 50, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb[..], 1, 5, e_338_head[..], eo[..], wb[..]).why_len] == "the changed bodies pass";
+  icb1 := [1]u8.[1];
+  e_ok := [1]DRS_Error.[DRS_Error.{offset = 33, code = "E0311"}];
+  #assert DRS_judge_child(false, false, 50, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb1[..], 1, 5, e_ok[..], eo[0..<0], wb[..]).overflow;
+  #assert DRS_judge_child(false, false, 50, cps_ok[..], u_ok, u_ok, tk_2b[..], rg4[0..<1], wi[..], icb1[..], 1, 5, e_ok[..], eo[..], wb[0..<10]).overflow;
+}
+
+#test "drs_final_mutant_killers" {
+  // 1. DRS_r_u64 & DRS_r_str direct bad=true & 0 returns + exact rem_items/rem_max '-' vs '+'
+  rd := [1]DRS_Reader.[DRS_Reader.{src = "short"}];
+  #assert DRS_r_u64(rd[..]) == 0 && rd[0].bad && DRS_r_u64(rd[..]) == 0;
+  rd2 := [1]DRS_Reader.[DRS_Reader.{src = "\x01\x00\x00\x00\x00\x00\x00\x00"}];
+  #assert DRS_r_str(rd2[..]) == "" && rd2[0].bad;
+
+  used := DRS_Usage.{};
+  it9: [9]DRS_Item;
+  pb: [1024]u8;
+  e9 := DRS_passed_encode("", "", "", true, used, it9[..], "", pb[..]);
+  out9: [9]DRS_Item;
+  pb[96] = 10;
+  d_sub := DRS_passed_decode(cast(string)pb[0..<e9.written], out9[0..<2]);
+  #assert !d_sub.ok && !d_sub.overflow;
+
+  er9: [9]DRS_Error;
+  wb: [1024]u8;
+  we9 := DRS_encode_child_reply("", er9[..], wb[..]);
+  eo9: [9]DRS_Error;
+  wb[16] = 10;
+  dr_sub := DRS_decode_child_reply(cast(string)wb[0..<we9.written], eo9[0..<2]);
+  #assert !dr_sub.ok && !dr_sub.overflow;
+
+  // 2. DRS_unit_of boundary & descending 3-unit insertion sort + nested braces + post-{}; offset check
+  u3 := [3]DRS_UnitSpan.[
+    DRS_UnitSpan.{begin = 30, end_offset = 40},
+    DRS_UnitSpan.{begin = 20, end_offset = 25},
+    DRS_UnitSpan.{begin = 10, end_offset = 15},
+  ];
+  ord3 := [3]int.[2, 1, 0];
+  #assert DRS_unit_of(u3[..], ord3[..], 14) == 2 && DRS_unit_of(u3[..], ord3[..], 15) == -1 && DRS_unit_of(u3[..], ord3[..], 9) == -1;
+  uo3: [3]int;
+  rg: [8]DRS_Range;
+  tk_nest := [8]DRS_Tok.[
+    DRS_Tok.{kind = DRS_TOK_IDENT, offset = 10, text = "a"},
+    DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 11, text = "{"},
+    DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 12, text = "{"},
+    DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 13, text = "}"},
+    DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 14, text = "}"},
+    DRS_Tok.{kind = DRS_TOK_SEMICOLON, offset = 20, text = ";"},
+    DRS_Tok.{kind = DRS_TOK_IDENT, offset = 21, text = "x"},
+    DRS_Tok.{kind = DRS_TOK_IDENT, offset = 30, text = ""},
+  ];
+  uo3[0] = 99;
+  sn := DRS_split_items(u3[..], tk_nest[..], uo3[..], rg[..]);
+  #assert sn.ok && uo3[0] == 2 && uo3[1] == 1 && uo3[2] == 0 && sn.count == 4 && rg[0].open == 1 && rg[0].close == 4;
+  // 1-char last token ("x" at 21): 21 is in item 2, 22 is -1! 0-char last token ("" at 30): 30 is in item 3, 31 is -1!
+  #assert DRS_item_at(tk_nest[..], rg[0..<4], 21) == 2 && DRS_item_at(tk_nest[..], rg[0..<4], 22) == -1;
+  #assert DRS_item_at(tk_nest[..], rg[0..<4], 30) == 3 && DRS_item_at(tk_nest[..], rg[0..<4], 31) == -1;
+  tk_sp2 := [1]DRS_Tok.[DRS_Tok.{kind = DRS_TOK_IDENT, offset = 5, text = "ab"}];
+  rg_sp2 := [1]DRS_Range.[DRS_Range.{first = 0, last = 0}];
+  #assert DRS_item_at(tk_sp2[..], rg_sp2[..], 6) == 0 && DRS_item_at(tk_sp2[..], rg_sp2[..], 7) == -1;
+  // Post-{}; last_off check: next token at same offset as `;` (12) must fail!
+  tk_same := [4]DRS_Tok.[
+    DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 10, text = "{"},
+    DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 11, text = "}"},
+    DRS_Tok.{kind = DRS_TOK_SEMICOLON, offset = 12, text = ";"},
+    DRS_Tok.{kind = DRS_TOK_IDENT, offset = 12, text = "b"},
+  ];
+  #assert !DRS_split_items(u3[..], tk_same[..], uo3[..], rg[..]).ok;
+
+  // 3. Format units with alias_count=2 & exp_count=2 (k > 0 with start > 0!)
+  um := [1]DRS_UnitMeta.[DRS_UnitMeta.{tree_path = "p", module_name = "m", alias_start = 1, alias_count = 2, exp_start = 1, exp_count = 2}];
+  an := [3]string.["x", "a1", "a2"];
+  at := [3]int.[0, 1, 2];
+  en := [3]string.["x", "E1", "E2"];
+  clb0: [1]bool;
+  fu := DRS_format_units(um[..], uo3[0..<0], clb0[0..<0], an[..], at[..], en[..], wb[..]);
+  #assert fu.ok && cast(string)wb[0..<fu.written] == "coax.skeleton-units.v1\np\x1fm\x1f--\x1falias a1 1\x1falias a2 2\x1fexport E1\x1fexport E2\n";
+
+  // 4. DRS_encode_items with open == 0, open == -1, and trailing token after close!
+  tk_e := [4]DRS_Tok.[
+    DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 0, text = "{"},
+    DRS_Tok.{kind = DRS_TOK_INT_LIT, offset = 1, text = "1", int_val = 1},
+    DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 2, text = "}"},
+    DRS_Tok.{kind = DRS_TOK_SEMICOLON, offset = 3, text = ";"},
+  ];
+  rg_e := [2]DRS_Range.[
+    DRS_Range.{first = 0, last = 3, open = 0, close = 2, unit = 0},
+    DRS_Range.{first = 1, last = 3, open = -1, close = -1, unit = 0},
+  ];
+  it_e1: [2]DRS_Item;
+  it_e2: [2]DRS_Item;
+  by1: [256]u8;
+  by2: [256]u8;
+  ee1 := DRS_encode_items(tk_e[..], rg_e[..], it_e1[..], by1[..]);
+  #assert ee1.ok && it_e1[0].candidate && it_e1[0].outside_size == 18 && it_e1[0].body_size == 27 && !it_e1[1].candidate && it_e1[1].outside_size == 39 && it_e1[1].body_size == 0;
+  // Mutating trailing `;` (tk_e[3]) changes outside bytes of BOTH items!
+  tk_e2 := tk_e;
+  tk_e2[3].text = ",";
+  ee2 := DRS_encode_items(tk_e2[..], rg_e[..], it_e2[..], by2[..]);
+  co: [2]int;
+  #assert !DRS_changed(true, "o", "u", it_e1[0..<1], cast(string)by1[0..<ee1.written], "o", "u", it_e2[0..<1], cast(string)by2[0..<ee2.written], co[..], wb[..]).ok;
+  #assert !DRS_changed(true, "o", "u", it_e1[1..<2], cast(string)by1[0..<ee1.written], "o", "u", it_e2[1..<2], cast(string)by2[0..<ee2.written], co[..], wb[..]).ok;
+
+  // 5. DRS_mark_bodies: by_item[k] = -1 reset, check at wrong offset / non-directive, open == 0, DRS_bodies_agree k=0
+  rg_m := [2]DRS_Range.[
+    DRS_Range.{first = 0, last = 2, open = 0, close = 2, unit = 0},
+    DRS_Range.{first = 3, last = 3, open = -1, close = -1, unit = 0},
+  ];
+  d_m := [3]DRS_Decl.[
+    DRS_Decl.{kind = DRS_DECL_PROC, offset = 3, has_proc = true, has_block_body = true, body_offset = 0},
+    DRS_Decl.{kind = DRS_DECL_OTHER, offset = 0},
+    DRS_Decl.{kind = DRS_DECL_CHECK, offset = 1, has_proc = true, has_block_body = true, body_offset = 0},
+  ];
+  bi: [2]int;
+  cl: [2]u8;
+  el: [2]bool;
+  #assert DRS_mark_bodies(tk_e[..], rg_m[..], d_m[0..<2], bi[..], cl[..], el[..]) && !el[0] && !el[1];
+  // Check decl with head == LBRACE (not DIRECTIVE) and check decl on DIRECTIVE with wrong offset
+  #assert DRS_mark_bodies(tk_e[..], rg_m[0..<1], d_m[2..<3], bi[..], cl[..], el[..]) && !el[0];
+  tk_dir := [3]DRS_Tok.[
+    DRS_Tok.{kind = DRS_TOK_DIRECTIVE, offset = 10, text = "test"},
+    DRS_Tok.{kind = DRS_TOK_LBRACE, offset = 15, text = "{"},
+    DRS_Tok.{kind = DRS_TOK_RBRACE, offset = 16, text = "}"},
+  ];
+  rg_dir := [1]DRS_Range.[DRS_Range.{first = 0, last = 2, open = 1, close = 2}];
+  d_dir_wrong := [1]DRS_Decl.[DRS_Decl.{kind = DRS_DECL_CHECK, offset = 11, has_proc = true, has_block_body = true, body_offset = 15}];
+  #assert DRS_mark_bodies(tk_dir[..], rg_dir[..], d_dir_wrong[..], bi[..], cl[..], el[..]) && !el[0];
+  d_dir_other := [1]DRS_Decl.[DRS_Decl.{kind = DRS_DECL_OTHER, offset = 10, has_proc = true, has_block_body = true, body_offset = 15}];
+  #assert DRS_mark_bodies(tk_dir[..], rg_dir[..], d_dir_other[..], bi[..], cl[..], el[..]) && !el[0];
+  // Open == 0 with valid proc on non-ident head -> el[0] == true!
+  d_open0 := [1]DRS_Decl.[DRS_Decl.{kind = DRS_DECL_PROC, offset = 0, has_proc = true, has_block_body = true, body_offset = 0}];
+  #assert DRS_mark_bodies(tk_e[..], rg_m[0..<1], d_open0[..], bi[..], cl[..], el[..]) && el[0];
+  it_e1[0].elidable = true;
+  el[0] = false;
+  #assert !DRS_bodies_agree(it_e1[0..<1], el[0..<1]);
+
+  // 6. DRS_changed setting changed_out[0] = 1 (k != 0!), DRS_filter_kept exact indices + trailing EOF past last range, DRS_judge_child input*3
+  it_2 := [2]DRS_Item.[
+    DRS_Item.{candidate = true, elidable = true, unit = 0, outside = 0, outside_size = 1, body = 1, body_size = 1},
+    DRS_Item.{candidate = true, elidable = true, unit = 0, outside = 2, outside_size = 1, body = 3, body_size = 1},
+  ];
+  cr2 := DRS_changed(true, "o", "u", it_2[..], "abcd", "o", "u", it_2[..], "abcz", co[..], wb[..]);
+  #assert cr2.ok && cr2.count == 1 && co[0] == 1;
+
+  rg_fk := [2]DRS_Range.[
+    DRS_Range.{first = 0, last = 2, open = 0, close = 2},
+    DRS_Range.{first = 3, last = 5, open = 3, close = 5},
+  ];
+  ic_fk: [2]u8;
+  ki_fk: [8]int;
+  ch_fk := [3]int.[-1, 1, 2]; // item 0 elided (tok 1 dropped), item 1 changed (kept), idx -1 & 2 ignored, tok 6 trailing EOF!
+  n_fk := DRS_filter_kept(7, rg_fk[..], it_2[..], ch_fk[..], ic_fk[..], ki_fk[..]);
+  #assert n_fk == 6 && ki_fk[0] == 0 && ki_fk[1] == 2 && ki_fk[2] == 3 && ki_fk[3] == 4 && ki_fk[4] == 5 && ki_fk[5] == 6;
+  rg_adj := [2]DRS_Range.[
+    DRS_Range.{first = 0, last = 2, open = 0, close = 2},
+    DRS_Range.{first = 2, last = 4, open = 1, close = 3},
+  ];
+  #assert DRS_filter_kept(5, rg_adj[..], it_2[..], ch_fk[0..<1], ic_fk[..], ki_fk[..]) == 4;
+
+  // input=10, child.nodes=5, was.nodes=10 -> sum=25 vs 10*3=30 (near at 75%!) vs 10*4=40 (not near at 75%!)
+  cps0: [1]DRS_CapEntry;
+  cu3 := DRS_Usage.{input = 10, nodes = 5, instance_limit = 50, type_limit = 50, byte_limit = 50};
+  wu3 := DRS_Usage.{nodes = 10};
+  jv3 := DRS_judge_child(false, false, 75, cps0[0..<0], cu3, wu3, tk_e[..], rg_m[0..<1], it_2[0..<1], ic_fk[..], 1, 4, eo9[0..<0], eo9[..], wb[..]);
+  #assert !jv3.definite && cast(string)wb[0..<jv3.why_len] == "the whole check may come near a limit";
+}

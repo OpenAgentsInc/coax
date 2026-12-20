@@ -78,12 +78,17 @@ main :: () {}
     def test_actual_evaluator_under_sanitizers(self):
         with tempfile.TemporaryDirectory(prefix='coax-traversal-asan-') as d:
             directory=Path(d); objects=[]
-            for name in ('budget','check-domains','profiles','mutation-schedule','lexer','parser','checker','sources'):
+            for name in ('budget','check-domains','profiles','mutation-schedule','lexer','parser','checker','sources','errors-pass'):
                 obj=directory/(name+'.o')
                 subprocess.run(['cc','-std=c11','-O1','-g','-fsanitize=address,undefined',
                                 '-c',str(ROOT/'bootstrap'/(name+'.c')),'-o',str(obj)],
                                check=True,capture_output=True,timeout=120)
                 objects.append(str(obj))
+            shim_obj=directory/'host_shim.o'
+            subprocess.run(['cc','-std=c11','-O1','-g','-fsanitize=address,undefined',
+                            '-c',str(ROOT/'src/host_shim.c'),'-o',str(shim_obj)],
+                           check=True,capture_output=True,timeout=120)
+            objects.append(str(shim_obj))
             exe=directory/'traversal-test'
             runtime=os.environ.get('COAX_TEST_RUNTIME_DIR',str(ROOT/'bin'))
             subprocess.run(['c++','-std=c++20','-O1','-g','-fsanitize=address,undefined',

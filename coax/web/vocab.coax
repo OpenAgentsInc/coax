@@ -2,10 +2,10 @@
 //   coax/web/tool.sh vocab NAME...      (coax vocab NAME... runs this)
 // For each NAME it prints every entry it finds:
 //   - an error code (E0225): its title and explanation, from the compiler's
-//     table in coax/src/errors.cpp (what `coax explain` prints);
+//     table in coax/lib/compiler/driver/errors.coax (what `coax explain` prints);
 //   - a spelling from another language (let, printf, i32, ++): what Coax
-//     does instead and the Coax spelling, from the IDIOMS rows in
-//     coax/src/errors.cpp (the rows the compiler's E0225 repairs use);
+//     does instead and the Coax spelling, from the DRE_IDIOMS rows in
+//     coax/lib/compiler/driver/errors.coax (the rows E0225 repairs use);
 //   - a keyword, directive, literal or built-in type: its row in
 //     coax/book/appendix-a-keywords.md;
 //   - a library procedure, struct, enum or constant declared at the top level
@@ -23,7 +23,7 @@ VC_FILE :: 16777216;      // the largest source file read
 VC_NAMES :: 8388608;      // every declaration name, one per line
 VC_SHOWN :: 8;            // declarations printed for one name
 VC_SUGGEST :: 5;          // nearest names printed for an unknown one
-VC_ERRORS :: "coax/src/errors.cpp";
+VC_ERRORS :: "coax/lib/compiler/driver/errors.coax";
 VC_KEYWORDS :: "books/coax/appendix-a-keywords.md";
 VC_LIBRARIES :: "coax/LIBRARIES.md";
 VC_ROOTS :: [3] string.["coax/lib/*.coax", "metaverse/engine/*.coax", "psionic/lib/*.coax"];
@@ -73,7 +73,7 @@ vc_find :: (s: string, part: string) -> int {
   return -1;
 }
 
-// ---- the compiler's tables: ERRORS and IDIOMS rows in errors.cpp --------
+// ---- the compiler's tables: DRE_ERRORS and DRE_IDIOMS rows in errors.coax ----
 
 VcRow :: struct { ok: bool; a: string; b: string; c: string; }
 #test "a row of three C strings, unescaped" {
@@ -86,18 +86,34 @@ VcRow :: struct { ok: bool; a: string; b: string; c: string; }
   small: [4] u8;
   #assert !vc_row("{\"abc\", \"def\", \"g\"},", small[..]).ok;
 }
-// `{"A", "B", "C"},` (after spaces): the three strings with \" \\ \n \t
-// unescaped into buf. ok false when the line is not such a row or buf is too small.
+#test "a row of three Coax struct fields, unescaped" {
+  buf: [256] u8;
+  r := vc_row("  DRE_Error.{code = \"E0216\", title = \"ranges are half-open\", explanation = \"write lo..<hi, not \\\"..\\\"\"},", buf[..]);
+  #assert r.ok && r.a == "E0216" && r.b == "ranges are half-open" && r.c == "write lo..<hi, not \"..\"";
+  s := vc_row("DRE_Idiom.{spelling = \"printf\", note = \"print formats\", fix = \"print(\\\"x = %\\\\n\\\", x);\"},", buf[..]);
+  #assert s.ok && s.a == "printf" && s.c == "print(\"x = %\\n\", x);";
+  #assert !vc_row("DRE_Error.{code = \"a\", title = \"b\"},", buf[..]).ok && !vc_row("X :: 1;", buf[..]).ok && !vc_row("DRE_Idiom.{spelling = \"a\", note = \"b\", fix = \"c", buf[..]).ok;
+}
+// `DRE_Error.{code = "A", title = "B", explanation = "C"},`, `DRE_Idiom.{...}`,
+// or `{"A", "B", "C"},`: the three strings with \" \\ \n \t unescaped into buf.
 vc_row :: (line: string, buf: [] u8) -> VcRow {
   r: VcRow;
   t := vc_trim(line);
-  if !vc_starts(t, "{\"") { return r; }
-  i := 1; n := 0;
+  i := 0; named := false;
+  if vc_starts(t, "DRE_Error.{") || vc_starts(t, "DRE_Idiom.{") { i = 11; named = true; }
+  else if vc_starts(t, "{\"") { i = 1; }
+  else { return r; }
+  n := 0;
   starts: [3] int; ends: [3] int;
   for f: 0..<3 {
     if f > 0 {
       if i + 1 >= t.count || t[i] != ',' || t[i + 1] != ' ' { return r; }
       i += 2;
+    }
+    if named {
+      while i < t.count && vc_word_byte(t[i]) { i += 1; }
+      if i + 3 > t.count || t[i..<i + 3] != " = " { return r; }
+      i += 3;
     }
     if i >= t.count || t[i] != '"' { return r; }
     i += 1; starts[f] = n;
@@ -117,6 +133,7 @@ vc_row :: (line: string, buf: [] u8) -> VcRow {
     if !closed { return r; }
     ends[f] = n;
   }
+  if i >= t.count || t[i] != '}' { return r; }
   r.ok = true;
   r.a = cast(string) buf[starts[0]..<ends[0]];
   r.b = cast(string) buf[starts[1]..<ends[1]];
@@ -129,9 +146,11 @@ vc_row :: (line: string, buf: [] u8) -> VcRow {
   buf: [128] u8;
   #assert vc_table(t, "IDIOMS[]", "var", buf[..]).c == "f2" && vc_table(t, "IDIOMS[]", "let", buf[..]).b == "n1";
   #assert !vc_table(t, "IDIOMS[]", "late", buf[..]).ok && !vc_table(t, "IDIOMS[]", "le", buf[..]).ok && !vc_table(t, "NOPE[]", "let", buf[..]).ok;
+  tc := "x\nDRE_IDIOMS :: [2]DRE_Idiom.[\n  DRE_Idiom.{spelling = \"let\", note = \"n1\", fix = \"f1\"},\n  DRE_Idiom.{spelling = \"var\", note = \"n2\", fix = \"f2\"},\n];\nDRE_Idiom.{spelling = \"late\", note = \"a\", fix = \"b\"},\n";
+  #assert vc_table(tc, "DRE_IDIOMS ::", "var", buf[..]).c == "f2" && !vc_table(tc, "DRE_IDIOMS ::", "late", buf[..]).ok;
 }
 // The row whose first string is key, in the table that starts after the
-// line containing marker and ends at its "};" line.
+// line containing marker and ends at its "};" or "];" line.
 vc_table :: (t: string, marker: string, key: string, buf: [] u8) -> VcRow {
   none: VcRow;
   i := 0; inside := false;
@@ -139,7 +158,8 @@ vc_table :: (t: string, marker: string, key: string, buf: [] u8) -> VcRow {
     e := vc_line_end(t, i);
     line := t[i..<e]; i = e + 1;
     if !inside { if vc_find(line, marker) >= 0 { inside = true; } continue; }
-    if vc_trim(line) == "};" { return none; }
+    tr := vc_trim(line);
+    if tr == "};" || tr == "];" { return none; }
     r := vc_row(line, buf);
     if r.ok && r.a == key { return r; }
   }
@@ -373,13 +393,13 @@ vc_lookup :: (root: string, name: string, errors: string, keywords: string, libr
   found := false;
   buf: [65536] u8;
   if vc_code(name) {
-    r := vc_table(errors, "const ErrorInfo ERRORS[]", name, buf[..]);
+    r := vc_table(errors, "DRE_ERRORS ::", name, buf[..]);
     if r.ok {
       print("%: diagnostic (coax explain %)\n  %\n  %\n", name, name, r.b, r.c);
       found = true;
     }
   }
-  idiom := vc_table(errors, "const Idiom IDIOMS[]", name, buf[..]);
+  idiom := vc_table(errors, "DRE_IDIOMS ::", name, buf[..]);
   if idiom.ok {
     print("%: not Coax; % (the compiler's E0225 repair)\n  write: %\n", name, idiom.b, idiom.c);
     found = true;
@@ -464,9 +484,10 @@ vc_suggest :: (root: string, name: string, errors: string, keywords: string, hit
   while i < errors.count {
     e := vc_line_end(errors, i);
     line := vc_trim(errors[i..<e]); i = e + 1;
-    if vc_starts(line, "{\"") {
-      q := vc_find(line[2..<line.count], "\"");
-      if q > 0 { vc_offer(near, name, line[2..<2 + q]); }
+    p := ifx vc_starts(line, "DRE_Error.{code = \"") then 19 else ifx vc_starts(line, "DRE_Idiom.{spelling = \"") then 23 else 0;
+    if p > 0 {
+      q := vc_find(line[p..<line.count], "\"");
+      if q > 0 { vc_offer(near, name, line[p..<p + q]); }
     }
   }
   k := 0;
@@ -516,7 +537,7 @@ tool_main :: () -> int #export_c #effects(all) {
   errors := vc_read(root, VC_ERRORS, eb[..]);
   keywords := vc_read(root, VC_KEYWORDS, kb[..]);
   libraries := vc_read(root, VC_LIBRARIES, lb[..]);
-  if errors.count == 0 || keywords.count == 0 { tool_errln("vocab: coax/src/errors.cpp or coax/book/appendix-a-keywords.md is missing; run inside the openagents checkout"); return 2; }
+  if errors.count == 0 || keywords.count == 0 { tool_errln("vocab: coax/lib/compiler/driver/errors.coax or books/coax/appendix-a-keywords.md is missing; run inside the checkout"); return 2; }
   file: [VC_FILE] u8; hits: [VC_NAMES] u8;
   missing := 0;
   for i: 0..<args_count(a[..]) {

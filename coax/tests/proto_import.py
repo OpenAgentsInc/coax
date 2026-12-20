@@ -136,15 +136,18 @@ class ProtoImportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp=tempfile.TemporaryDirectory(prefix='coax proto ');cls.d=Path(cls.temp.name)
+        cls.lib=None;cls.release=None;cls.event=b''
+        nostr=ROOT/'proto/descriptors/nostr.pb';verse=ROOT/'proto/descriptors/verse.pb';ev=ROOT/'proto/nostr/fixtures/owner-attested.event.pb'
+        if not (nostr.is_file() and verse.is_file() and ev.is_file()):return
         cls.source=cls.d/'wire.coax'
-        cls.source.write_text(SOURCE.replace('NOSTR',str(ROOT/'proto/descriptors/nostr.pb')).replace('TYPES',str(ROOT/'coax/tests/proto/types.pb')).replace('VERSE',str(ROOT/'proto/descriptors/verse.pb')))
+        cls.source.write_text(SOURCE.replace('NOSTR',str(nostr)).replace('TYPES',str(ROOT/'coax/tests/proto/types.pb')).replace('VERSE',str(verse)))
         (cls.d/'wire.c').write_bytes(checked([COAX,'c',cls.source,'--library','--header',cls.d/'wire.h']))
         (cls.d/'host.c').write_text(HOST)
         checked(['cc','-std=c11','-pedantic-errors','-O2','-shared','-fPIC',cls.d/'wire.c',cls.d/'host.c','-lm','-o',cls.d/'wire.dylib'])
         cls.lib=C.CDLL(str(cls.d/'wire.dylib'))
         cls.lib.inspect.argtypes=[C.c_void_p,C.c_int64,C.c_uint32];cls.lib.inspect.restype=C.c_uint64
         cls.lib.transform.argtypes=[C.c_void_p,C.c_int64,C.c_void_p,C.c_int64,C.c_uint32];cls.lib.transform.restype=C.c_int64
-        cls.event=(ROOT/'proto/nostr/fixtures/owner-attested.event.pb').read_bytes()
+        cls.event=ev.read_bytes()
         (cls.d/'release.c').write_bytes(checked([COAX,'c',cls.source,'--library','--release']))
         checked(['cc','-std=c11','-pedantic-errors','-O2','-shared','-fPIC',cls.d/'release.c',cls.d/'host.c','-lm','-o',cls.d/'release.dylib'])
         cls.release=C.CDLL(str(cls.d/'release.dylib'))
@@ -152,8 +155,13 @@ class ProtoImportTests(unittest.TestCase):
         cls.release.transform.argtypes=cls.lib.transform.argtypes;cls.release.transform.restype=C.c_int64
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
-    def inspect(self,data,op):return self.lib.inspect(C.c_char_p(data),len(data),op)
+    def require_wire(self):
+        if self.lib is None:self.skipTest('standalone coax checkout: proto descriptors absent')
+    def inspect(self,data,op):
+        self.require_wire()
+        return self.lib.inspect(C.c_char_p(data),len(data),op)
     def transform(self,data,op,capacity=4096):
+        self.require_wire()
         buf=C.create_string_buffer(capacity+16);buf.raw=b'Z'*(capacity+16)
         count=self.lib.transform(C.c_char_p(data),len(data),buf,capacity,op)
         self.assertEqual(buf.raw[capacity:],b'Z'*16)
@@ -268,6 +276,7 @@ main :: () {a:[4] u8;b:[4] u8;
         self.assertEqual(self.inspect(self.transform(b'',2)[1],23),0)
 
     def test_aliased_and_small_output(self):
+        self.require_wire()
         buf=C.create_string_buffer(self.event,4096);before=buf.raw
         self.assertEqual(self.lib.transform(buf,len(self.event),buf,4096,0),-6)
         self.assertEqual(buf.raw,before)
@@ -277,7 +286,9 @@ main :: () {a:[4] u8;b:[4] u8;
             self.assertEqual(lib.inspect(buf,1048577,0),2)
     def test_all_profiles_and_driver_diagnostics(self):
         for name in ('nostr-event','block-agent','block-identity','block-channel','coax-foundation','phone-agent','ios-home','metareal','verse'):
-            src=self.d/'profile.coax';src.write_text('#import_proto "'+str(ROOT/'proto/descriptors'/f'{name}.pb')+'" as P;\nmain :: () {}')
+            desc=ROOT/'proto/descriptors'/f'{name}.pb'
+            if not desc.is_file():continue
+            src=self.d/'profile.coax';src.write_text('#import_proto "'+str(desc)+'" as P;\nmain :: () {}')
             r=run([COAX,'check',src]);self.assertEqual(r.returncode,0,r.stderr.decode())
         for source,code in [('#import_proto "missing.pb" as P;','E0502'),('#import_proto "a";','E0501'),('#import_proto "a" as P; #import_proto "a" as P;','E0501')]:
             src=self.d/'bad.coax';src.write_text(source+'\nmain :: () {}')
@@ -338,6 +349,7 @@ main :: () {a:[4] u8;b:[4] u8;
         self.assertEqual(current['reference_prefix'],baseline['prefix'])
         for name,expected in baseline['profiles'].items():
             descriptor=ROOT/expected.get('descriptor_fixture',name)
+            if not descriptor.is_file():continue
             self.assertEqual(hashlib.sha256(descriptor.read_bytes()).hexdigest(),expected['descriptor_sha256'],name)
             source=checked([COAX,'proto',descriptor,'--prefix',baseline['prefix']])
             body=source.split(b'// @proto-descriptor-declarations\n',1)[1]
@@ -370,7 +382,9 @@ main :: () {a:[4] u8;b:[4] u8;
     def test_current_owned_profile_includes_voice(self):
         # The legacy parity fixture remains frozen when the live profile grows.
         # Exercise today's full profile independently instead of blessing a new hash.
-        source=checked([COAX,'proto',ROOT/'proto/descriptors/owned.pb','--prefix','Live'])
+        owned=ROOT/'proto/descriptors/owned.pb'
+        if not owned.is_file():self.skipTest('standalone coax checkout: owned.pb absent')
+        source=checked([COAX,'proto',owned,'--prefix','Live'])
         self.assertTrue(b'Live_FrameFeatures' in source, 'current owned profile lost FrameFeatures')
         self.assertTrue(b'Live_FrameDecision' in source, 'current owned profile lost FrameDecision')
         # JSON-mapped messages (the json option) call the mapper's runtime, which
@@ -387,14 +401,17 @@ main :: () {a:[4] u8;b:[4] u8;
         # Actual iOS source, not just a synthetic empty message. Both C and
         # header generation must work from the relocated binary with PATH empty.
         source=ROOT/'metaverse/worlds/home.coax';header=isolated/'Home.h'
-        r=run([executable,'c',source,'--library','--header',header],env=env)
-        self.assertEqual(r.returncode,0,r.stderr.decode())
-        self.assertIn(b'generator=coax0-coax-v1',r.stdout)
-        self.assertIn(b'metaverse_home_init',header.read_bytes())
+        expected_files={'coax','empty','types.coax'}
+        if source.is_file():
+            r=run([executable,'c',source,'--library','--header',header],env=env)
+            self.assertEqual(r.returncode,0,r.stderr.decode())
+            self.assertIn(b'generator=coax0-coax-v1',r.stdout)
+            self.assertIn(b'metaverse_home_init',header.read_bytes())
+            expected_files.add('Home.h')
         fixture=ROOT/'coax/tests/proto/types.pb';generated=isolated/'types.coax'
         r=run([executable,'proto',fixture,'--prefix','Alone','-o',generated],env=env)
         self.assertEqual(r.returncode,0,r.stderr.decode());self.assertIn(b'Alone_Scalars',generated.read_bytes())
-        self.assertEqual(set(x.name for x in isolated.iterdir()),{'coax','empty','Home.h','types.coax'})
+        self.assertEqual(set(x.name for x in isolated.iterdir()),expected_files)
 
     def test_importer_rejects_unsupported_descriptors(self):
         # Descriptor fixtures are built with the wire format itself, no host protobuf dependency.
@@ -463,7 +480,51 @@ main :: () {a:[4] u8;b:[4] u8;
         # runs the full sweep. The harness reports its import count and cost.
         full=os.environ.get('COAX_PROTO_SANITIZER_FULL')=='1'
         harness=self.d/'native.cpp'
-        code='#include '+json.dumps(str(ROOT/'coax/src/proto.cpp'))+'\n#include <cassert>\n#include <chrono>\n#include <cstring>\n#include <fstream>\n#include <iterator>\nint main(int argc,char **argv){\n'
+        code='''#include "proto_importer.h"
+#include <cassert>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+namespace coax::proto {
+#include "proto_runtime.inc"
+struct Result { std::string source, error; };
+static Result import_descriptor(std::string_view raw, const std::string &prefix, const std::string &compiler) {
+  Result res;
+  const auto caps = DRP_caps();
+  std::unique_ptr<uint8_t[]> rt(new uint8_t[(size_t)caps.runtime]), out(new uint8_t[(size_t)caps.output]), src(new uint8_t[(size_t)caps.source]);
+  uint8_t sha[64];
+  const auto rr = DRP_prepare_runtime({PROTO_CORE_SOURCE, (int64_t)sizeof(PROTO_CORE_SOURCE) - 1},
+      {PROTO_MEMORY_SOURCE, (int64_t)sizeof(PROTO_MEMORY_SOURCE) - 1}, {rt.get(), caps.runtime});
+  if (rr.error.count) { res.error.assign(rr.error.data, (size_t)rr.error.count); return res; }
+  const coax_string rt_s{(const char *)rt.get(), rr.written}, raw_s{raw.data(), (int64_t)raw.size()}, pref_s{prefix.data(), (int64_t)prefix.size()};
+  std::vector<coax_t_D_Type> types((size_t)caps.types), enums((size_t)caps.types);
+  std::vector<coax_t_D_Field> fields((size_t)caps.fields);
+  std::vector<coax_t_D_Value> values((size_t)caps.values);
+  std::vector<coax_string> groups((size_t)caps.groups), files((size_t)caps.files), deps((size_t)caps.deps), symbols((size_t)caps.symbols);
+  coax_t_DRP_Attempt att{};
+  for (int64_t asz = DRP_first_arena(raw_s.count); asz > 0; asz = att.retry_arena) {
+    std::unique_ptr<uint8_t[]> arena(new uint8_t[(size_t)asz]);
+    att = DRP_import_attempt({types.data(), caps.types}, {enums.data(), caps.types}, {fields.data(), caps.fields}, {values.data(), caps.values},
+        {groups.data(), caps.groups}, {files.data(), caps.files}, {deps.data(), caps.deps}, {symbols.data(), caps.symbols},
+        {arena.get(), asz}, {out.get(), caps.output}, raw_s, pref_s, rt_s);
+  }
+  if (att.error.count) { res.error.assign(att.error.data, (size_t)att.error.count); return res; }
+  const auto pkg = DRP_import_package(raw_s, pref_s, {compiler.data(), (int64_t)compiler.size()}, rt_s,
+      {PROTO_IMPORTER_SOURCE, (int64_t)sizeof(PROTO_IMPORTER_SOURCE) - 1},
+      {PROTO_FINGERPRINT_SOURCE, (int64_t)sizeof(PROTO_FINGERPRINT_SOURCE) - 1},
+      {(const char *)out.get(), att.body_len}, false, {src.get(), caps.source}, {sha, 64});
+  if (pkg.error.count) { res.error.assign(pkg.error.data, (size_t)pkg.error.count); return res; }
+  res.source.assign((const char *)src.get(), (size_t)pkg.source_len);
+  return res;
+}
+}
+int main(int argc,char **argv){
+'''
         code+='assert(S_hash({nullptr,-1}).error==1);assert(S_hash({nullptr,2305843009213693952LL}).error==1);\n'
         # Independent hashlib oracle, including both SHA padding boundaries.
         for size in (0,3,55,56,57,63,64,65,1000):
@@ -488,7 +549,7 @@ return 0;}'''
         native=self.d/'importer.o'
         checked([os.environ.get('CC','cc'),'-std=c11','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer','-c',ARTIFACTS/'proto_importer.c','-o',native])
         checked([os.environ.get('CXX','c++'),'-std=c++20','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',ARTIFACTS,harness,native,'-o',executable])
-        descriptors=sorted((ROOT/'proto/descriptors').glob('*.pb'))+[ROOT/'coax/tests/proto/types.pb']
+        descriptors=sorted((ROOT/'proto/descriptors').glob('*.pb'))+[d for d in sorted((ROOT/'coax/tests/proto').glob('*.pb')) if 'invalid' not in d.name and 'collision' not in d.name]
         r=S.run(list(map(str,[executable,'full' if full else 'sampled',*descriptors])),capture_output=True,timeout=900 if full else 60,
                 env=dict(os.environ,ASAN_OPTIONS='detect_leaks=0',UBSAN_OPTIONS='halt_on_error=1'))
         self.assertEqual(r.returncode,0,r.stderr.decode())
@@ -499,6 +560,7 @@ return 0;}'''
 
     def test_sanitizer_target_and_fuzz(self):
         # Run generated C, not the host importer, under ASan+UBSan.
+        self.require_wire()
         host=self.d/'san.c';host.write_text(HOST+'''
 #include <assert.h>
 int main(void){uint8_t w[512],out[4096];uint32_t state=17;
