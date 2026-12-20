@@ -1,0 +1,495 @@
+// Canonical indexed AST & type graph representation for self-hosted compiler passes (R25, #34).
+// Standalone #authority module with zero heavy dependencies so every compiler pass
+// under coax/lib/compiler/ compiles and mutation-tests in sub-second time.
+#authority;
+
+AG_NONE :: 0;
+
+AG_KIND_INVALID       :: cast(u8)0;
+AG_KIND_VOID          :: cast(u8)1;
+AG_KIND_INTEGER       :: cast(u8)2;
+AG_KIND_FLOATING      :: cast(u8)3;
+AG_KIND_BOOL          :: cast(u8)4;
+AG_KIND_STRING        :: cast(u8)5;
+AG_KIND_UNTYPED_INT   :: cast(u8)6;
+AG_KIND_UNTYPED_FLOAT :: cast(u8)7;
+AG_KIND_STRUCT        :: cast(u8)8;
+AG_KIND_ENUM          :: cast(u8)9;
+AG_KIND_ARRAY         :: cast(u8)10;
+AG_KIND_VIEW          :: cast(u8)11;
+AG_KIND_PARAM         :: cast(u8)12;
+AG_KIND_UNION         :: cast(u8)13;
+AG_KIND_RESULT        :: cast(u8)14;
+AG_KIND_OPTIONAL      :: cast(u8)15;
+AG_KIND_HOLE          :: cast(u8)16;
+
+AG_TAG_INVALID         :: cast(u32)0;
+AG_TAG_TYPE_NAMED      :: cast(u32)1;
+AG_TAG_TYPE_ARRAY      :: cast(u32)2;
+AG_TAG_TYPE_VIEW       :: cast(u32)3;
+AG_TAG_TYPE_DYNAMIC    :: cast(u32)4;
+AG_TAG_TYPE_PARAM      :: cast(u32)5;
+AG_TAG_TYPE_OPTIONAL   :: cast(u32)6;
+AG_TAG_TYPE_HOLE       :: cast(u32)7;
+
+AG_TAG_EXPR_INT        :: cast(u32)16;
+AG_TAG_EXPR_FLOAT      :: cast(u32)17;
+AG_TAG_EXPR_BOOL       :: cast(u32)18;
+AG_TAG_EXPR_STRING     :: cast(u32)19;
+AG_TAG_EXPR_IDENT      :: cast(u32)20;
+AG_TAG_EXPR_CALL       :: cast(u32)21;
+AG_TAG_EXPR_UNARY      :: cast(u32)22;
+AG_TAG_EXPR_BINARY     :: cast(u32)23;
+AG_TAG_EXPR_RUN        :: cast(u32)24;
+AG_TAG_EXPR_FIELD      :: cast(u32)25;
+AG_TAG_EXPR_INDEX      :: cast(u32)26;
+AG_TAG_EXPR_SLICE      :: cast(u32)27;
+AG_TAG_EXPR_STRUCT     :: cast(u32)28;
+AG_TAG_EXPR_ARRAY      :: cast(u32)29;
+AG_TAG_EXPR_CAST       :: cast(u32)30;
+AG_TAG_EXPR_IFX        :: cast(u32)31;
+AG_TAG_EXPR_ENUM       :: cast(u32)32;
+AG_TAG_EXPR_CT         :: cast(u32)33;
+AG_TAG_EXPR_SUM        :: cast(u32)34;
+AG_TAG_EXPR_NULL       :: cast(u32)35;
+AG_TAG_EXPR_SOME       :: cast(u32)36;
+AG_TAG_EXPR_TRY        :: cast(u32)37;
+AG_TAG_EXPR_OR_ELSE    :: cast(u32)38;
+AG_TAG_EXPR_OLD        :: cast(u32)39;
+AG_TAG_EXPR_HOLE       :: cast(u32)87;
+
+AG_TAG_STMT_BLOCK        :: cast(u32)40;
+AG_TAG_STMT_EXPR         :: cast(u32)41;
+AG_TAG_STMT_VAR          :: cast(u32)42;
+AG_TAG_STMT_ASSIGN       :: cast(u32)43;
+AG_TAG_STMT_RETURN       :: cast(u32)44;
+AG_TAG_STMT_IF           :: cast(u32)45;
+AG_TAG_STMT_WHILE        :: cast(u32)46;
+AG_TAG_STMT_RANGE        :: cast(u32)47;
+AG_TAG_STMT_EACH         :: cast(u32)48;
+AG_TAG_STMT_BREAK        :: cast(u32)49;
+AG_TAG_STMT_CONTINUE     :: cast(u32)50;
+AG_TAG_STMT_DEFER        :: cast(u32)51;
+AG_TAG_STMT_ASSERT       :: cast(u32)52;
+AG_TAG_STMT_SWITCH       :: cast(u32)53;
+AG_TAG_STMT_TRANSACTION  :: cast(u32)54;
+AG_TAG_STMT_LEASE        :: cast(u32)55;
+AG_TAG_STMT_PARALLEL_FOR :: cast(u32)56;
+
+AG_TAG_PROC            :: cast(u32)64;
+AG_TAG_CONSTANT        :: cast(u32)65;
+AG_TAG_STRUCT          :: cast(u32)66;
+AG_TAG_ENUM            :: cast(u32)67;
+AG_TAG_PARAM           :: cast(u32)68;
+AG_TAG_FIELD           :: cast(u32)69;
+AG_TAG_MEMBER          :: cast(u32)70;
+AG_TAG_FIELD_INIT      :: cast(u32)71;
+AG_TAG_IMPORT          :: cast(u32)72;
+AG_TAG_CHECK           :: cast(u32)73;
+AG_TAG_FILE            :: cast(u32)74;
+AG_TAG_ASSERT_DECL     :: cast(u32)75;
+AG_TAG_UNIT_FACTOR     :: cast(u32)76;
+AG_TAG_UNION           :: cast(u32)77;
+AG_TAG_VARIANT         :: cast(u32)78;
+AG_TAG_SWITCH_CASE     :: cast(u32)79;
+AG_TAG_EFFECT_NAME     :: cast(u32)80;
+AG_TAG_CASE_BINDING    :: cast(u32)81;
+AG_TAG_CONTRACT_CLAUSE :: cast(u32)82;
+AG_TAG_REF_OF_SPEC     :: cast(u32)83;
+AG_TAG_SYSCALL_NAME    :: cast(u32)84;
+
+AG_F_FLAG             :: cast(u64)1;
+AG_F_FLAG2            :: cast(u64)2;
+AG_F_NEGATIVE         :: cast(u64)4;
+AG_F_FOLDED           :: cast(u64)8;
+AG_F_BUILTIN_PRINT    :: cast(u64)16;
+AG_F_UNIT_GENERATED   :: cast(u64)32;
+AG_F_GENERIC          :: cast(u64)64;
+AG_F_AUTHORITY        :: cast(u64)128;
+AG_F_ROOT_SOURCE      :: cast(u64)256;
+AG_F_CHECK_UNIT       :: cast(u64)512;
+AG_F_INLINE_C         :: cast(u64)1024;
+AG_F_BPF_HELPER       :: cast(u64)2048;
+AG_F_BPF_HELPER_ID    :: cast(u64)4096;
+AG_F_EFFECT_PRESENT   :: cast(u64)8192;
+AG_F_PURE_DECL        :: cast(u64)16384;
+AG_F_SYSCALLS_PRESENT :: cast(u64)32768;
+AG_F_REFUSAL_ONLY     :: cast(u64)65536;
+AG_F_HAS_STACK_BOUND  :: cast(u64)131072;
+AG_F_NO_TRAPS         :: cast(u64)262144;
+AG_F_TOTAL_DECL       :: cast(u64)524288;
+AG_F_PROVE_DECL       :: cast(u64)1048576;
+AG_F_LINEAR_DECL      :: cast(u64)2097152;
+AG_F_COLLIDES         :: cast(u64)4194304;
+AG_F_HAS_REL_TOL      :: cast(u64)8388608;
+AG_F_HAS_SEED         :: cast(u64)16777216;
+AG_F_FRAME_DECL       :: cast(u64)33554432;
+
+AG_Loc :: struct {
+  line: int;
+  column: int;
+  offset: int;
+}
+
+AG_Diag :: struct {
+  loc: AG_Loc;
+  code: string;
+  message: string;
+  fix: string;
+  has_cause: bool;
+  cause_loc: AG_Loc;
+}
+
+AG_Unit :: struct {
+  path: string;
+  canonical: string;
+  tree_path: string;
+  module_name: string;
+  begin: int;
+  end_offset: int;
+  authority: bool;
+  check_unit: bool;
+  boundary: bool;
+  sandbox_strict: bool;
+  script_mode: u8;
+  script_name: string;
+}
+
+AG_Type :: struct {
+  kind: u8;
+  space_kind: u8;
+  is_signed: bool;
+  emitted_composite: bool;
+  size: int;
+  alignment: int = 1;
+  bits: int;
+  elem: int;
+  length: int;
+  decl: int;
+  id: int;
+  scope: int;
+  carrier: int;
+  unit_type: int;
+  frame_type: int;
+  sum_error: int;
+  sum_payload_offset: int;
+  sum_default: int = -1;
+  name: string;
+}
+
+AG_Node :: struct {
+  kind: u32;
+  op: u32;
+  intrinsic: u32;
+  byte_intrinsic: u32;
+  mutation_op: u32;
+  width: u32;
+  lowering: u8;
+  mutation_status: u8;
+  effects: u8;
+  own_effects: u8;
+  quantity: u8;
+  a: int;
+  b: int;
+  c: int;
+  d: int;
+  head: int;
+  tail: int;
+  next: int;
+  type: int;
+  proc: int;
+  constant: int;
+  scope: int;
+  origin: int;
+  chain: int;
+  propagate_type: int;
+  source_unit: int;
+  mutation_proc: int;
+  mark: int;
+  effect_head: int;
+  contract_head: int;
+  decreases_head: int;
+  syscalls_head: int;
+  ref_of: int;
+  field_index: int = -1;
+  sum_variant: int = -1;
+  old_index: int = -1;
+  ct_id: int = -1;
+  end_offset: int;
+  flags: u64;
+  value: u64;
+  floating: u64;
+  rel_tol_bits: u64;
+  seed_val: u64;
+  stack_bound: s64;
+  unit_vec: [6]int;
+  frame_vec: [4]int;
+  loc: AG_Loc;
+  loc2: AG_Loc;
+  effect_loc: AG_Loc;
+  decreases_loc: AG_Loc;
+  no_traps_loc: AG_Loc;
+  total_loc: AG_Loc;
+  prove_loc: AG_Loc;
+  linear_loc: AG_Loc;
+  stack_bound_loc: AG_Loc;
+  syscalls_loc: AG_Loc;
+  name: string;
+  name2: string;
+  key: string;
+}
+
+AG_has_flag :: (flags: u64, mask: u64) -> bool #export_c #pure {
+  return (flags & mask) != 0;
+}
+
+AG_with_flag :: (flags: u64, mask: u64, on: bool) -> u64 #export_c #pure {
+  if on { return flags | mask; }
+  return flags & (mask ^ 0xFFFFFFFFFFFFFFFF);
+}
+
+AG_physical_type :: (types: [] const AG_Type, tid: int) -> int #export_c #effects(reads, traps) {
+  cur := tid;
+  steps := 0;
+  while cur >= 1 && cur < types.count && types[cur].carrier != 0 && steps < 8 {
+    cur = types[cur].carrier;
+    steps += 1;
+  }
+  if cur < 1 || cur >= types.count { return 0; }
+  return cur;
+}
+
+AG_list_count :: (nodes: [] const AG_Node, head: int, limit: int) -> int #export_c #effects(reads, traps) {
+  count := 0;
+  cur := head;
+  while cur > 0 && cur < nodes.count && count < limit {
+    count += 1;
+    cur = nodes[cur].next;
+  }
+  return count;
+}
+
+AG_is_expr_tag :: (k: u32) -> bool #export_c #pure {
+  return (k >= AG_TAG_EXPR_INT && k <= AG_TAG_EXPR_OLD) || k == AG_TAG_EXPR_HOLE;
+}
+
+AG_is_stmt_tag :: (k: u32) -> bool #export_c #pure {
+  return k >= AG_TAG_STMT_BLOCK && k <= AG_TAG_STMT_PARALLEL_FOR;
+}
+
+AG_is_type_tag :: (k: u32) -> bool #export_c #pure {
+  return k >= AG_TAG_TYPE_NAMED && k <= AG_TAG_TYPE_HOLE;
+}
+
+#test "AG_has_flag, AG_with_flag, AG_physical_type, AG_list_count, and tag classifiers" {
+  f0: u64 = AG_F_FLAG;
+  f1 := AG_with_flag(f0, AG_F_NO_TRAPS, true);
+  #assert AG_has_flag(f1, AG_F_FLAG) && AG_has_flag(f1, AG_F_NO_TRAPS) && !AG_has_flag(f1, AG_F_PROVE_DECL);
+  f2 := AG_with_flag(f1, AG_F_PROVE_DECL, true);
+  #assert AG_has_flag(f2, AG_F_FLAG) && AG_has_flag(f2, AG_F_NO_TRAPS) && AG_has_flag(f2, AG_F_PROVE_DECL);
+  f3 := AG_with_flag(f2, AG_F_NO_TRAPS, false);
+  #assert AG_has_flag(f3, AG_F_FLAG) && !AG_has_flag(f3, AG_F_NO_TRAPS) && AG_has_flag(f3, AG_F_PROVE_DECL);
+  f4 := AG_with_flag(f3, AG_F_FLAG, false);
+  #assert !AG_has_flag(f4, AG_F_FLAG) && AG_has_flag(f4, AG_F_PROVE_DECL);
+
+  ts: [12]AG_Type;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, carrier = 1};
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[2] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 2};
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 0};
+  ts[5] = AG_Type.{kind = AG_KIND_STRUCT, carrier = -2};
+  ts[6] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 12};
+  ts[7] = AG_Type.{kind = AG_KIND_STRUCT, carrier = -1};
+  #assert AG_physical_type(ts[..], 1) == 1;
+  #assert AG_physical_type(ts[..], 2) == 1;
+  #assert AG_physical_type(ts[..], 3) == 1;
+  #assert AG_physical_type(ts[..], 4) == 4;
+  #assert AG_physical_type(ts[..], 5) == 0 && AG_physical_type(ts[..], 6) == 0 && AG_physical_type(ts[..], 7) == 0;
+  #assert AG_physical_type(ts[..], 0) == 0 && AG_physical_type(ts[..], -1) == 0 && AG_physical_type(ts[..], 12) == 0;
+  for k: 1..<10 {
+    ts[k] = AG_Type.{kind = AG_KIND_STRUCT, carrier = k + 1};
+  }
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, carrier = 0};
+  #assert AG_physical_type(ts[..], 1) == 9;
+  #assert AG_physical_type(ts[..], 2) == 10;
+
+  ns: [5]AG_Node;
+  ns[0] = AG_Node.{kind = AG_TAG_PARAM, next = 1};
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, next = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_PARAM, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, next = 0};
+  ns[4] = AG_Node.{kind = AG_TAG_PARAM, next = 4};
+  #assert AG_list_count(ns[..], 0, 10) == 0;
+  #assert AG_list_count(ns[..], -1, 10) == 0;
+  #assert AG_list_count(ns[..], 5, 10) == 0;
+  #assert AG_list_count(ns[..], 1, 0) == 0 && AG_list_count(ns[..], 1, -1) == 0;
+  #assert AG_list_count(ns[..], 1, 10) == 3 && AG_list_count(ns[..], 1, 2) == 2;
+  #assert AG_list_count(ns[..], 4, 5) == 5;
+
+  #assert !AG_is_type_tag(0) && AG_is_type_tag(1) && AG_is_type_tag(7) && !AG_is_type_tag(8);
+  #assert !AG_is_expr_tag(15) && AG_is_expr_tag(16) && AG_is_expr_tag(39) && !AG_is_expr_tag(40);
+  #assert AG_is_expr_tag(87) && !AG_is_expr_tag(86) && !AG_is_expr_tag(88);
+  #assert !AG_is_stmt_tag(39) && AG_is_stmt_tag(40) && AG_is_stmt_tag(56) && !AG_is_stmt_tag(57);
+}
+
+AG_is_composite_kind :: (k: u8) -> bool #export_c #pure {
+  return k == AG_KIND_ARRAY || k == AG_KIND_VIEW || k == AG_KIND_RESULT || k == AG_KIND_OPTIONAL;
+}
+
+AG_type_has_placeholder :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  tid: int,
+  visited: [] int,
+  todo: [] int
+) -> bool #effects(reads, writes, traps) {
+  if todo.count < 1 || visited.count < types.count { return true; }
+  todo[0] = tid;
+  sp := 1;
+  while sp >= 1 {
+    sp -= 1;
+    at := todo[sp];
+    if at < 1 || at >= types.count { return true; }
+    if visited[at] == tid { continue; }
+    visited[at] = tid;
+    r := types[at];
+    if r.kind == AG_KIND_PARAM || r.kind == AG_KIND_HOLE { return true; }
+    if (r.kind == AG_KIND_ARRAY || r.kind == AG_KIND_VIEW) && r.length < 0 { return true; }
+    if r.kind == AG_KIND_STRUCT && r.decl >= 1 && r.decl < nodes.count && AG_has_flag(nodes[r.decl].flags, AG_F_GENERIC) {
+      return true;
+    }
+    if AG_is_composite_kind(r.kind) {
+      todo[sp] = r.elem;
+      sp += 1;
+    }
+    if r.kind == AG_KIND_RESULT {
+      if sp >= todo.count { return true; }
+      todo[sp] = r.sum_error;
+      sp += 1;
+    }
+  }
+  return false;
+}
+
+AG_mark_emitted_composites :: (
+  types: [] AG_Type,
+  nodes: [] const AG_Node,
+  visited: [] int,
+  todo: [] int
+) -> int #export_c #effects(reads, writes, traps) {
+  if types.count < 16 || visited.count < types.count || todo.count < 1 { return -1; }
+  for i: 0..<types.count {
+    visited[i] = 0; // mutant: equivalent (loop queries tid >= 16, so 0 and 1 are both unvisited)
+    types[i].emitted_composite = false;
+  }
+  emitted := 0;
+  for i: 16..<types.count {
+    if AG_is_composite_kind(types[i].kind) {
+      if !AG_type_has_placeholder(types, nodes, i, visited, todo) {
+        types[i].emitted_composite = true;
+        emitted += 1;
+      }
+    }
+  }
+  return emitted;
+}
+
+AG_root_origin :: (nodes: [] const AG_Node, start_id: int) -> int #export_c #effects(reads, traps) {
+  cur := start_id;
+  steps := 0;
+  while cur >= 1 && cur < nodes.count && nodes[cur].origin >= 1 && nodes[cur].origin != cur && steps < 16 {
+    cur = nodes[cur].origin;
+    steps += 1;
+  }
+  if cur < 1 || cur >= nodes.count { return 0; }
+  return cur;
+}
+
+#test "AG_mark_emitted_composites and AG_root_origin classify placeholders and instance chains" {
+  for k: 0..<18 {
+    want_c := k == 10 || k == 11 || k == 14 || k == 15;
+    #assert AG_is_composite_kind(cast(u8)k) == want_c;
+  }
+  ts: [25]AG_Type;
+  ns: [20]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, emitted_composite = true};
+  for i: 1..<16 { ts[i] = AG_Type.{kind = AG_KIND_INTEGER}; }
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 1, length = 4, emitted_composite = true};
+  ts[17] = AG_Type.{kind = AG_KIND_PARAM};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 17, length = 0};
+  ts[19] = AG_Type.{kind = AG_KIND_ARRAY, elem = 1, length = -17};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, flags = AG_F_GENERIC};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2};
+  ts[21] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 20};
+  ts[22] = AG_Type.{kind = AG_KIND_RESULT, elem = 16, sum_error = 16};
+  ts[23] = AG_Type.{kind = AG_KIND_HOLE};
+  // Writable view (length == 0) with non-zero decl (ignored because kind != STRUCT)
+  ts[24] = AG_Type.{kind = AG_KIND_VIEW, elem = 1, length = 0, decl = 2};
+  vis: [25]int;
+  for j: 0..<25 { vis[j] = 16; }
+  todo: [8]int;
+
+  #assert AG_mark_emitted_composites(ts[0..<15], ns[..], vis[..], todo[..]) == -1;
+  #assert AG_mark_emitted_composites(ts[0..<16], ns[..], vis[..], todo[..]) == 0;
+  #assert !ts[0].emitted_composite;
+  ts[0].emitted_composite = true;
+  #assert AG_mark_emitted_composites(ts[..], ns[..], vis[0..<20], todo[..]) == -1;
+  #assert AG_mark_emitted_composites(ts[..], ns[..], vis[..], todo[0..<0]) == -1;
+
+  #assert AG_mark_emitted_composites(ts[..], ns[..], vis[..], todo[..]) == 3;
+  #assert !ts[0].emitted_composite && !ts[15].emitted_composite;
+  #assert ts[16].emitted_composite && ts[22].emitted_composite && ts[24].emitted_composite;
+  #assert !ts[18].emitted_composite && !ts[19].emitted_composite && !ts[21].emitted_composite;
+
+  // Cycle termination relies on visited[at] = tid
+  ts[16].elem = 16;
+  #assert AG_mark_emitted_composites(ts[..], ns[..], vis[..], todo[..]) == 3 && ts[16].emitted_composite;
+  ts[16].elem = 1;
+
+  vis_small: [25]int;
+  #assert !AG_type_has_placeholder(ts[..], ns[..], 1, vis_small[..], todo[0..<1]);
+  #assert AG_type_has_placeholder(ts[..], ns[..], 22, vis_small[..], todo[0..<1]);
+  #assert AG_mark_emitted_composites(ts[0..<17], ns[..], vis[..], todo[0..<1]) == 1;
+
+  ts[22].elem = 1;
+  ts[22].sum_error = 23;
+  #assert AG_mark_emitted_composites(ts[..], ns[..], vis[..], todo[..]) == 2 && !ts[22].emitted_composite;
+  ts[16].elem = 0;
+  #assert AG_mark_emitted_composites(ts[..], ns[..], vis[..], todo[..]) == 1 && !ts[16].emitted_composite;
+  ts[16].elem = 25;
+  #assert AG_mark_emitted_composites(ts[..], ns[..], vis[..], todo[..]) == 1 && !ts[16].emitted_composite;
+  #assert AG_type_has_placeholder(ts[..], ns[..], 1, vis[0..<10], todo[..]);
+  #assert AG_type_has_placeholder(ts[..], ns[..], 1, vis[..], todo[0..<0]);
+
+  // View with negative length + struct decl boundary cases
+  vis2: [25]int;
+  ts[18].elem = 1;
+  ts[18].length = -1;
+  #assert AG_type_has_placeholder(ts[..], ns[..], 18, vis2[..], todo[..]);
+  for j: 0..<25 { vis2[j] = 0; }
+  ts[20].decl = 0;
+  #assert !AG_type_has_placeholder(ts[..], ns[..], 20, vis2[..], todo[..]);
+  for j: 0..<25 { vis2[j] = 0; }
+  ts[20].decl = 20;
+  #assert !AG_type_has_placeholder(ts[..], ns[..], 20, vis2[..], todo[..]);
+  for j: 0..<25 { vis2[j] = 0; }
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, flags = AG_F_GENERIC};
+  ts[20].decl = 1;
+  #assert AG_type_has_placeholder(ts[..], ns[..], 20, vis2[..], todo[..]);
+
+  // AG_root_origin chain + origin == 1 + self-loop + 16-step cap + out-of-bounds
+  ns[0] = AG_Node.{origin = 2};
+  ns[1] = AG_Node.{origin = 0};
+  ns[2] = AG_Node.{origin = 1};
+  ns[3] = AG_Node.{origin = 2};
+  ns[6] = AG_Node.{origin = 6};
+  #assert AG_root_origin(ns[..], 0) == 0 && AG_root_origin(ns[..], -1) == 0 && AG_root_origin(ns[..], 20) == 0;
+  #assert AG_root_origin(ns[..], 1) == 1 && AG_root_origin(ns[..], 2) == 1 && AG_root_origin(ns[..], 3) == 1 && AG_root_origin(ns[..], 6) == 6;
+  ns[7] = AG_Node.{origin = 20};
+  #assert AG_root_origin(ns[..], 7) == 0;
+  for k: 1..<19 { ns[k].origin = k + 1; }
+  ns[19].origin = 0;
+  #assert AG_root_origin(ns[..], 1) == 17;
+  #assert AG_root_origin(ns[..], 3) == 19;
+}

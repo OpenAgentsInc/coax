@@ -168,6 +168,7 @@ class SoundnessGateTests(unittest.TestCase):
 
     def test_authority_soundness_kernels_have_zero_surviving_mutants(self):
         kernels = [
+            "coax/lib/compiler/ast-graph.coax",
             "coax/lib/compiler/contracts.coax",
             "coax/lib/compiler/ref-of.coax",
             "coax/lib/compiler/stack-bound.coax",

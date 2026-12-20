@@ -364,6 +364,7 @@ struct EnumDecl;
 struct UnionDecl;
 
 struct TypeInfo {
+  int32_t ck_id = 0;
   TypeKind kind = TypeKind::invalid;
   std::string name;          // as Coax spells it: "s32", "Vec2", "[4] int", "[] u8"
   int32_t size = 0, align = 1;  // host C layout (LP64)
@@ -529,6 +530,7 @@ struct TypeArgument {
 };
 
 struct TypeExpr {
+  int32_t ck_id = 0;
   enum Kind : uint8_t { named, array, view, dynamic, param, optional, hole } kind = named;
   Loc loc;
   Str name;                  // named
@@ -559,6 +561,7 @@ struct FieldInit {
 };
 
 struct Expr {
+  int32_t ck_id = 0;
   ExprKind kind;
   uint8_t effects = 0;  // CK_effects: 1 call, 2 trap, 4 overflow, 8 current-frame propagation
   uint8_t own_effects = 0;  // the same bits for this operation alone, without its operands
@@ -605,6 +608,7 @@ struct ContractClause {
 };
 
 struct Stmt {
+  int32_t ck_id = 0;
   StmtKind kind;
   Loc loc;
   Slice<Stmt *> body;          // block
@@ -656,8 +660,9 @@ struct SwitchCase {
   uint64_t tag_value = 0;
 };
 struct EffectName { Str name; Loc loc; };
-struct SyscallName { Str name; Loc loc; };
+struct SyscallName { Str name; Loc loc; int32_t next_id = 0; bool is_syscall_node = false; };
 struct RefOfSpec {
+  int32_t ck_id = 0;
   Loc loc;
   Loc target_loc;
   Str name;
@@ -672,6 +677,7 @@ struct RefOfSpec {
 };
 
 struct ProcDecl {
+  int32_t ck_id = 0;
   uint64_t ct_executed_mark = 0;  // the evaluator that last recorded entering it (Evaluator::executed)
   uint64_t ct_committed_mark = 0; // the evaluator that last recorded a normal commit return (Evaluator::committed)
   uint64_t ct_cost_mark = 0;      // the evaluator whose cost row ct_cost_row is (Evaluator::costs, #12926)
@@ -705,6 +711,7 @@ struct ProcDecl {
   Loc effect_loc;
   Slice<EffectName> effect_names;
   bool syscalls_present = false;
+  int32_t syscalls_head = 0;
   Loc syscalls_loc;
   Slice<SyscallName> syscall_names;
   bool refusal_only = false;  // #refusal_only: dedicated error/abort helper exempt from E0948
@@ -737,6 +744,7 @@ struct Field {
 };
 
 struct StructDecl {
+  int32_t ck_id = 0;
   Str compatibility_metadata;
   uint8_t identity = 0;  // checked @id: 1 equality, 2 explicit ordering
   bool persisted = false;
@@ -769,6 +777,7 @@ struct EnumMember {
 };
 
 struct EnumDecl {
+  int32_t ck_id = 0;
   bool flags = false;
   Str name;
   Loc loc;
@@ -786,6 +795,7 @@ struct UnionVariant {
   uint32_t ordinal = 0;
 };
 struct UnionDecl {
+  int32_t ck_id = 0;
   Str name;
   Loc loc;
   int32_t end = 0;
@@ -799,6 +809,7 @@ struct Import {
 };
 
 struct ConstDecl {
+  int32_t ck_id = 0;
   Str name;
   Loc loc;
   int32_t end = 0;  // offset just past the item's last authored token (0: unknown)
@@ -816,6 +827,7 @@ struct Binding {
 };
 
 struct CheckDecl {
+  int32_t ck_id = 0;
   Str name;               // the #test's string, or the bindings' text for an unnamed #forall
   Loc loc;
   bool forall = false;
@@ -915,6 +927,9 @@ bool parse(Arena *arena, const Source *src, const std::vector<Token> &tokens, Fi
 // ---- Checker, evaluator and C emitter ----
 
 bool check(Arena *arena, File *file, bool mutation_lowering = false);
+void *file_ag_object(const File *file, int64_t id);
+int64_t file_ag_node_count(const File *file);
+int64_t file_ag_type_count(const File *file);
 // Bounded, side-effect-free AST evaluation; no host I/O or foreign calls.
 bool evaluate(File *file, uint64_t max_steps, uint64_t *used = nullptr, uint64_t *traversed = nullptr);
 // Whether an expression contains a procedure call (whose effects order can observe).

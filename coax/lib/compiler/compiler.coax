@@ -24,6 +24,7 @@
 #load "prover/vcg.coax";
 #load "ctir/tv_ptx.coax";
 #load "ctir/tv_spirv.coax";
+#load "ast-graph.coax";
 #load "contracts.coax";
 #load "ref-of.coax";
 #load "stack-bound.coax";

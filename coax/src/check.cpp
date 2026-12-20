@@ -114,7 +114,7 @@ static bool checked_stmt_tag(uint32_t kind) { switch(kind) {
 }}
 static std::string checked_text(coax_string s) {return std::string(s.data?s.data:"",(size_t)s.count);}
 static TypeInfo checked_scalar(int64_t id) {
-  const auto v=CK_builtin(id);TypeInfo t;t.kind=(TypeKind)v.kind;t.name=checked_text(v.name);t.size=(int32_t)v.size;t.align=(int32_t)v.alignment;t.bits=(int32_t)v.bits;t.is_signed=v.is_signed;return t;
+  const auto v=CK_builtin(id);TypeInfo t;t.ck_id=(int32_t)id;t.kind=(TypeKind)v.kind;t.name=checked_text(v.name);t.size=(int32_t)v.size;t.align=(int32_t)v.alignment;t.bits=(int32_t)v.bits;t.is_signed=v.is_signed;return t;
 }
 TypeInfo T_INVALID=checked_scalar(0),T_VOID=checked_scalar(1),T_BOOL=checked_scalar(2),T_STRING=checked_scalar(3);
 TypeInfo T_UNTYPED_INT=checked_scalar(4),T_UNTYPED_FLOAT=checked_scalar(5),T_F32=checked_scalar(6),T_F64=checked_scalar(7);
@@ -157,7 +157,40 @@ struct CheckInput {
   // loaded one, 1-based as a node's source_unit is, the loaded unit's module scope, and whether the
   // loaded unit is the one that claims the module.
   std::vector<coax_t_CK_Load> loads;
+  std::unordered_set<int64_t> syscall_ids;
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  zvec<coax_t_AG_Node> ag_nodes;
+  zvec<coax_t_AG_Type> ag_types;
+#endif
 };
+void *file_ag_object(const File *file, int64_t id) {
+  if (!file || !file->check_input || id <= 0 || (size_t)id >= file->check_input->objects.size()) return nullptr;
+  return file->check_input->objects[(size_t)id];
+}
+int64_t file_ag_node_count(const File *file) {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  return (file && file->check_input) ? (int64_t)file->check_input->ag_nodes.size() : 0;
+#else
+  (void)file; return 0;
+#endif
+}
+int64_t file_ag_type_count(const File *file) {
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  return (file && file->check_input) ? (int64_t)file->check_input->ag_types.size() : 0;
+#else
+  (void)file; return 0;
+#endif
+}
+#ifndef COAX_BOOTSTRAP_IMPORTER
+static inline coax_rv_t_AG_Node file_ag_nodes(const File *file) {
+  if (!file || !file->check_input) return {nullptr, 0};
+  return {file->check_input->ag_nodes.data(), (int64_t)file->check_input->ag_nodes.size()};
+}
+static inline coax_rv_t_AG_Type file_ag_types(const File *file) {
+  if (!file || !file->check_input) return {nullptr, 0};
+  return {file->check_input->ag_types.data(), (int64_t)file->check_input->ag_types.size()};
+}
+#endif
 static int64_t module_scope(CheckInput *input,const SourceUnit *unit){
   if(!unit || unit->module.empty())return 0;
   for(size_t i=1;i<input->modules.size();i++)if(input->modules[i]==unit->module)return (int64_t)i;
@@ -207,6 +240,7 @@ static void attach_check_input(File *file,zvec<coax_t_PS_Node> &&nodes,const std
   // Room for the store check() sizes it to (CK_caps and CK_meta_capacity), so that resize moves nothing; untouched pages cost nothing.
   input->nodes.reserve((size_t)CK_caps(used+1,(int64_t)file->src->text.size()).nodes+65536);
   input->nodes.resize((size_t)used+1);
+  if(file->has_syscalls){for(int64_t id=1;id<=used;id++)if(nodes[(size_t)id].kind==COAX_PS_Tag_syscall_name)input->syscall_ids.insert(id);}
   input->modules.push_back("");
   for(const auto &u:file->src->units)module_scope(input.get(),u.get());
   for(const auto &u:file->src->units)for(const auto &a:u->aliases)input->alias_names.push_back(a.name);
@@ -362,7 +396,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
   for(int64_t i=16;i<state.type_count;i++)types.push_back(make<TypeInfo>(arena));
   g_composite_list.clear();
   for(int64_t i=16;i<state.type_count;i++){
-    const auto &r=records[(size_t)i];auto *t=types[(size_t)i];t->kind=(TypeKind)r.kind;t->name=checked_text(r.name);t->size=(int32_t)r.size;t->align=(int32_t)r.alignment;t->bits=(int32_t)r.bits;t->is_signed=r.is_signed;t->length=r.length;t->id=(int32_t)r.id;t->scope=(int32_t)r.scope;t->elem=types[(size_t)r.elem];
+    const auto &r=records[(size_t)i];auto *t=types[(size_t)i];t->ck_id=(int32_t)i;t->kind=(TypeKind)r.kind;t->name=checked_text(r.name);t->size=(int32_t)r.size;t->align=(int32_t)r.alignment;t->bits=(int32_t)r.bits;t->is_signed=r.is_signed;t->length=r.length;t->id=(int32_t)r.id;t->scope=(int32_t)r.scope;t->elem=types[(size_t)r.elem];
     t->physical=r.carrier?types[(size_t)r.carrier]:nullptr;
     t->unit_type=r.unit?types[(size_t)r.unit]:(r.space.unit?types[(size_t)r.space.unit]:nullptr);
     t->frame_type=r.space.frame?types[(size_t)r.space.frame]:nullptr;
@@ -402,33 +436,33 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
   burst((size_t)state.used,16384,[&](size_t begin,size_t end,unsigned){
   for(int64_t id=(int64_t)begin+1;id<=(int64_t)end;id++){
     const auto &v=nodes[(size_t)id];const auto loc=checked_loc(v.loc);const auto name=fast_str(v.name);const auto ty=types[(size_t)v.type];
-    if(checked_type_tag(v.kind)){auto *p=checked_ref<TypeExpr>(objects,id);p->kind=(TypeExpr::Kind)(v.kind-1);p->loc=loc;p->name=name;p->read_only=v.flag;p->length=v.a && nodes[(size_t)v.a].kind==COAX_CK_Tag_type_param?nullptr:checked_ref<Expr>(objects,v.a);p->elem=checked_ref<TypeExpr>(objects,v.b);}
-    else if(checked_expr_tag(v.kind)){auto *p=checked_ref<Expr>(objects,id);p->kind=v.kind==COAX_CK_Tag_expr_hole?ExprKind::hole:(ExprKind)(v.kind-16);p->loc=loc;p->text=name;p->type=ty;p->int_value=v.value;memcpy(&p->float_value,&v.floating,8);p->op=(Tok)v.op;
+    if(checked_type_tag(v.kind)){auto *p=checked_ref<TypeExpr>(objects,id);p->ck_id=(int32_t)id;p->kind=(TypeExpr::Kind)(v.kind-1);p->loc=loc;p->name=name;p->read_only=v.flag;p->length=v.a && nodes[(size_t)v.a].kind==COAX_CK_Tag_type_param?nullptr:checked_ref<Expr>(objects,v.a);p->elem=checked_ref<TypeExpr>(objects,v.b);}
+    else if(checked_expr_tag(v.kind)){auto *p=checked_ref<Expr>(objects,id);p->ck_id=(int32_t)id;p->kind=v.kind==COAX_CK_Tag_expr_hole?ExprKind::hole:(ExprKind)(v.kind-16);p->loc=loc;p->text=name;p->type=ty;p->int_value=v.value;memcpy(&p->float_value,&v.floating,8);p->op=(Tok)v.op;
       p->effects=v.effects;p->own_effects=v.own_effects;p->lhs=checked_ref<Expr>(objects,v.a);p->rhs=checked_ref<Expr>(objects,v.b);p->third=checked_ref<Expr>(objects,v.c);p->type_expr=checked_ref<TypeExpr>(objects,v.d);p->trunc=v.flag;p->negative=v.negative;p->folded=v.folded;p->compiler_generated=CK_generated(v.mark);p->lowering=v.lowering;p->mutation_status=v.mutation_status;p->mutation_op=(Tok)v.mutation_op;p->mutation_proc=checked_ref<ProcDecl>(objects,v.mutation_proc);p->field_index=(int32_t)v.field_index;p->proc=checked_ref<ProcDecl>(objects,v.proc);p->constant=checked_ref<ConstDecl>(objects,v.constant);p->builtin_print=v.builtin_print;p->byte_intrinsic=(ByteIntrinsic)v.byte_intrinsic;p->intrinsic=(Intrinsic)v.intrinsic;p->args={};p->fields={};p->sum_variant=(int32_t)v.sum_variant;p->propagate_type=v.propagate_type?types[(size_t)v.propagate_type]:nullptr;}
-    else if(checked_stmt_tag(v.kind)){auto *p=checked_ref<Stmt>(objects,id);p->kind=(StmtKind)(v.kind-40);p->own_effects=v.own_effects;p->loc=loc;p->name=name;p->name2=fast_str(v.name2);p->name2_loc=checked_loc(v.loc2);p->decreases_loc=checked_loc(v.decreases_loc);p->type=ty;p->expr=checked_ref<Expr>(objects,v.a);p->expr2=checked_ref<Expr>(objects,v.b);p->target=nullptr;p->type_expr=nullptr;p->then_=nullptr;p->else_=nullptr;p->uninit=v.kind==COAX_CK_Tag_stmt_lease?false:v.flag;p->lease_write=v.kind==COAX_CK_Tag_stmt_lease?v.flag:false;
+    else if(checked_stmt_tag(v.kind)){auto *p=checked_ref<Stmt>(objects,id);p->ck_id=(int32_t)id;p->kind=(StmtKind)(v.kind-40);p->own_effects=v.own_effects;p->loc=loc;p->name=name;p->name2=fast_str(v.name2);p->name2_loc=checked_loc(v.loc2);p->decreases_loc=checked_loc(v.decreases_loc);p->type=ty;p->expr=checked_ref<Expr>(objects,v.a);p->expr2=checked_ref<Expr>(objects,v.b);p->target=nullptr;p->type_expr=nullptr;p->then_=nullptr;p->else_=nullptr;p->uninit=v.kind==COAX_CK_Tag_stmt_lease?false:v.flag;p->lease_write=v.kind==COAX_CK_Tag_stmt_lease?v.flag:false;
       if(v.kind==COAX_CK_Tag_stmt_var)p->type_expr=checked_ref<TypeExpr>(objects,v.d);
       else if(v.kind==COAX_CK_Tag_stmt_assign){p->target=checked_ref<Expr>(objects,v.c);p->op=(Tok)v.op;}
       else if(v.kind==COAX_CK_Tag_stmt_parallel_for){p->then_=checked_ref<Stmt>(objects,v.c);p->target=checked_ref<Expr>(objects,v.d);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);}
       else {p->then_=checked_ref<Stmt>(objects,v.c);p->else_=checked_ref<Stmt>(objects,v.d);}}
     else switch(v.kind){
-      case COAX_CK_Tag_proc:{auto *p=checked_ref<ProcDecl>(objects,id);p->loc=loc;p->name=name;p->ret_expr=checked_ref<TypeExpr>(objects,v.a);p->body=checked_ref<Stmt>(objects,v.b);p->ret=ty;p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=fast_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->generic=v.generic;p->scope=v.collides?(int32_t)v.scope:0;p->key=fast_str(v.key);p->origin=checked_ref<ProcDecl>(objects,v.origin);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);p->refusal_only=v.refusal_only;p->ref_of=checked_ref<RefOfSpec>(objects,v.ref_of);p->no_traps=v.no_traps;p->no_traps_loc=checked_loc(v.no_traps_loc);p->total=v.total_decl;p->total_loc=checked_loc(v.total_loc);p->prove=v.prove_decl;p->prove_loc=checked_loc(v.prove_loc);p->decreases_loc=checked_loc(v.decreases_loc);break;}
-      case COAX_CK_Tag_constant:{auto *p=checked_ref<ConstDecl>(objects,id);p->loc=loc;p->name=name;p->expr=checked_ref<Expr>(objects,v.a);p->type=ty;p->checked=(uint8_t)v.mark;break;}
-      case COAX_CK_Tag_struct_:{auto *p=checked_ref<StructDecl>(objects,id);p->identity=v.quantity==3?1:v.quantity==4?2:0;p->loc=loc;p->persisted=v.flag;p->linear=v.linear_decl;p->linear_loc=checked_loc(v.linear_loc);
+      case COAX_CK_Tag_proc:{auto *p=checked_ref<ProcDecl>(objects,id);p->ck_id=(int32_t)id;p->loc=loc;p->name=name;p->ret_expr=checked_ref<TypeExpr>(objects,v.a);p->body=checked_ref<Stmt>(objects,v.b);p->ret=ty;p->export_c=v.flag;p->inline_c=v.op==1;p->foreign=v.flag2;p->bpf_sec=fast_str(v.name2);p->bpf_helper=(v.op==2||v.op==3);p->bpf_helper_has_id=(v.op==3);p->bpf_helper_id=v.value;p->generic=v.generic;p->scope=v.collides?(int32_t)v.scope:0;p->key=fast_str(v.key);p->origin=checked_ref<ProcDecl>(objects,v.origin);p->effect_present=v.effect_present;p->pure_decl=v.pure_decl;p->effect_loc=checked_loc(v.effect_loc);p->refusal_only=v.refusal_only;p->ref_of=checked_ref<RefOfSpec>(objects,v.ref_of);p->no_traps=v.no_traps;p->no_traps_loc=checked_loc(v.no_traps_loc);p->total=v.total_decl;p->total_loc=checked_loc(v.total_loc);p->prove=v.prove_decl;p->prove_loc=checked_loc(v.prove_loc);p->decreases_loc=checked_loc(v.decreases_loc);break;}
+      case COAX_CK_Tag_constant:{auto *p=checked_ref<ConstDecl>(objects,id);p->ck_id=(int32_t)id;p->loc=loc;p->name=name;p->expr=checked_ref<Expr>(objects,v.a);p->type=ty;p->checked=(uint8_t)v.mark;break;}
+      case COAX_CK_Tag_struct_:{auto *p=checked_ref<StructDecl>(objects,id);p->ck_id=(int32_t)id;p->identity=v.quantity==3?1:v.quantity==4?2:0;p->loc=loc;p->persisted=v.flag;p->linear=v.linear_decl;p->linear_loc=checked_loc(v.linear_loc);
         p->name=name;p->type=types[(size_t)v.type];p->state=(uint8_t)v.mark;p->generic=v.generic;p->key=fast_str(v.key);p->origin=checked_ref<StructDecl>(objects,v.origin);break;}
-      case COAX_CK_Tag_enum_:{auto *p=checked_ref<EnumDecl>(objects,id);p->flags=v.flag;p->loc=loc;p->name=name;p->type=types[(size_t)v.type];p->base_expr=checked_ref<TypeExpr>(objects,v.a);break;}
+      case COAX_CK_Tag_enum_:{auto *p=checked_ref<EnumDecl>(objects,id);p->ck_id=(int32_t)id;p->flags=v.flag;p->loc=loc;p->name=name;p->type=types[(size_t)v.type];p->base_expr=checked_ref<TypeExpr>(objects,v.a);break;}
       case COAX_CK_Tag_param:{auto *p=checked_ref<Param>(objects,id);p->loc=loc;p->name=name;p->type_expr=checked_ref<TypeExpr>(objects,v.a);p->type=ty;p->mode=(uint8_t)v.op;break;}
       case COAX_CK_Tag_field:{auto *p=checked_ref<Field>(objects,id);p->counter=v.op==1;p->loc=loc;p->name=name;p->type_expr=checked_ref<TypeExpr>(objects,v.a);p->init=checked_ref<Expr>(objects,v.b);p->type=ty;p->offset=(int32_t)v.field_index;break;}
       case COAX_CK_Tag_member:{auto *p=checked_ref<EnumMember>(objects,id);p->loc=loc;p->name=name;p->value=checked_ref<Expr>(objects,v.a);p->bits=v.value;break;}
       case COAX_CK_Tag_field_init:{auto *p=checked_ref<FieldInit>(objects,id);p->loc=loc;p->name=name;p->value=checked_ref<Expr>(objects,v.a);p->field=(int32_t)v.field_index;break;}
-      case COAX_CK_Tag_union_:{auto *p=checked_ref<UnionDecl>(objects,id);p->loc=loc;p->name=name;p->type=types[(size_t)v.type];break;}
+      case COAX_CK_Tag_union_:{auto *p=checked_ref<UnionDecl>(objects,id);p->ck_id=(int32_t)id;p->loc=loc;p->name=name;p->type=types[(size_t)v.type];break;}
       case COAX_CK_Tag_variant:{auto *p=checked_ref<UnionVariant>(objects,id);p->loc=loc;p->name=name;p->type_expr=checked_ref<TypeExpr>(objects,v.a);p->type=ty;p->ordinal=(uint32_t)v.value;break;}
       case COAX_CK_Tag_switch_case:{auto *p=checked_ref<SwitchCase>(objects,id);p->loc=loc;p->name=name;p->enum_pattern=checked_ref<Expr>(objects,v.d);p->binding=checked_ref<CaseBinding>(objects,v.a);p->body=checked_ref<Stmt>(objects,v.b);p->tag_value=v.sum_variant>=0?(uint64_t)v.sum_variant:v.value;break;}
       case COAX_CK_Tag_case_binding:{auto *p=checked_ref<CaseBinding>(objects,id);p->name=name;p->loc=loc;p->type=ty;break;}
       case COAX_CK_Tag_effect_name:{auto *p=checked_ref<EffectName>(objects,id);p->name=name;p->loc=loc;break;}
       case COAX_CK_Tag_contract_clause:{auto *p=checked_ref<ContractClause>(objects,id);p->ensures=v.flag;p->loc=loc;p->expr=checked_ref<Expr>(objects,v.a);break;}
-      case COAX_CK_Tag_ref_of_spec:{auto *p=checked_ref<RefOfSpec>(objects,id);p->name=name;p->module_alias=fast_str(v.name2);p->target=checked_ref<ProcDecl>(objects,v.proc);break;}
+      case COAX_CK_Tag_ref_of_spec:{auto *p=checked_ref<RefOfSpec>(objects,id);p->ck_id=(int32_t)id;p->name=name;p->module_alias=fast_str(v.name2);p->target=checked_ref<ProcDecl>(objects,v.proc);break;}
       case COAX_CK_Tag_import_:{auto *p=checked_ref<Import>(objects,id);p->loc=loc;p->module=name;break;}
-      case COAX_CK_Tag_check:{auto *p=checked_ref<CheckDecl>(objects,id);p->loc=loc;p->name=name;p->forall=v.flag;p->sampled=v.flag2;p->proc=checked_ref<ProcDecl>(objects,v.a);break;}
+      case COAX_CK_Tag_check:{auto *p=checked_ref<CheckDecl>(objects,id);p->ck_id=(int32_t)id;p->loc=loc;p->name=name;p->forall=v.flag;p->sampled=v.flag2;p->proc=checked_ref<ProcDecl>(objects,v.a);break;}
     }
   }
   });
@@ -507,6 +541,89 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
     if(nodes[(size_t)id].kind==COAX_CK_Tag_struct_){auto *d=checked_ref<StructDecl>(objects,id);d->end=d->origin->end;if(d->linear)file->has_linear=true;if(d->invariants.count>0)file->has_contracts=true;if(!d->generic)structs.push_back(d);continue;}
     auto *p=checked_ref<ProcDecl>(objects,id);const auto *o=p->origin;p->end=o->end;p->inline_c=o->inline_c;p->authority=nodes[(size_t)id].origin==id?false:o->authority;p->root_source=nodes[(size_t)id].origin==id?false:o->root_source;p->check_unit=nodes[(size_t)id].origin==id?false:o->check_unit;if(!p->ref_of&&o->ref_of)p->ref_of=o->ref_of;const auto *so=o;while(so&&so->origin&&so->origin!=so)so=so->origin;if(nodes[(size_t)id].origin!=id&&!p->has_stack_bound&&so&&so->has_stack_bound){p->has_stack_bound=true;p->stack_bound=so->stack_bound;p->stack_bound_loc=so->stack_bound_loc;file->has_stack_bounds=true;}if(p->prove){file->has_prove=true;file->has_contracts=true;file->has_verification_contracts=true;}if(p->no_traps||p->total||p->decreases.count>0)file->has_verification_contracts=true;concrete.push_back(p);}
   file->procs=to_slice(arena,concrete);file->generics=to_slice(arena,generic);file->structs=to_slice(arena,structs);file->generic_structs=to_slice(arena,templates);
-  file->check_input.reset();laps.lap("check.transfer");return true;
+#ifndef COAX_BOOTSTRAP_IMPORTER
+  auto ag_cstr=[&](Str s)->coax_string{return {s.data,s.count};};
+  auto ag_rebase=[&](coax_string s)->coax_string{
+    if(!s.count)return {nullptr,0};
+    if(bytes_copy && s.data>=bytes_begin && s.data<bytes_end)return {bytes_copy+(s.data-bytes_begin),s.count};
+    return s;
+  };
+  auto ag_loc_of=[](Loc l)->coax_t_AG_Loc{return {l.line,l.col,l.offset};};
+  auto ag_ckloc_of=[](coax_t_CK_Loc l)->coax_t_AG_Loc{return {l.line,l.column,l.offset};};
+  input->ag_types.resize((size_t)state.type_count);
+  for(int64_t i=0;i<state.type_count;i++){
+    const auto r=i<16?CK_builtin(i):records[(size_t)i];
+    auto &at=input->ag_types[(size_t)i];
+    at.kind=(uint8_t)r.kind;at.space_kind=(uint8_t)r.space.kind;at.is_signed=r.is_signed;at.emitted_composite=false;
+    at.size=r.size;at.alignment=r.alignment>=1?r.alignment:1;at.bits=r.bits;at.elem=r.elem;at.length=r.length;
+    at.decl=r.decl;at.id=r.id;at.scope=r.scope;at.carrier=r.carrier;
+    at.unit_type=r.unit?r.unit:r.space.unit;at.frame_type=r.space.frame;
+    at.sum_error=r.sum_error;at.sum_payload_offset=r.sum_payload_offset;at.sum_default=r.sum_default;
+    const TypeInfo *ti=types[(size_t)i];
+    at.name={ti->name.data(),(int64_t)ti->name.size()};
+  }
+  input->ag_nodes.resize((size_t)state.used+1);
+  burst((size_t)state.used,16384,[&](size_t begin,size_t end,unsigned){
+    for(int64_t id=(int64_t)begin+1;id<=(int64_t)end;id++){
+      const auto &v=nodes[(size_t)id];auto &an=input->ag_nodes[(size_t)id];
+      if(v.kind==COAX_CK_Tag_invalid && !input->syscall_ids.empty() && input->syscall_ids.count(id)){
+        const auto *sn=checked_ref<SyscallName>(objects,id);
+        an.kind=84;an.next=sn->next_id;an.loc=ag_loc_of(sn->loc);an.name=ag_cstr(sn->name);continue;
+      }
+      an.kind=v.kind;an.op=v.op;an.intrinsic=v.intrinsic;an.byte_intrinsic=v.byte_intrinsic;
+      an.mutation_op=v.mutation_op;an.lowering=v.lowering;an.mutation_status=v.mutation_status;
+      an.effects=v.effects;an.own_effects=v.own_effects;an.quantity=v.quantity;
+      an.a=v.a;an.b=v.b;an.c=v.c;an.d=v.d;an.head=v.head;an.tail=v.tail;an.next=v.next;
+      an.type=v.type;an.proc=v.proc;an.constant=v.constant;an.scope=v.scope;an.origin=v.origin;an.chain=v.chain;
+      an.propagate_type=v.propagate_type;an.source_unit=v.source_unit;an.mutation_proc=v.mutation_proc;an.mark=v.mark;
+      an.effect_head=v.effect_head;an.contract_head=v.contract_head;an.decreases_head=v.decreases_head;an.ref_of=v.ref_of;
+      an.field_index=v.field_index;an.sum_variant=v.sum_variant;an.old_index=-1;an.ct_id=-1;
+      an.value=v.value;an.floating=v.floating;
+      an.unit_vec={{v.unit.mass,v.unit.length,v.unit.time,v.unit.angle,v.unit.numerator,v.unit.denominator}};
+      an.frame_vec={{v.frame.handedness,(int64_t)v.frame.convention,(int64_t)v.frame.continuity,v.frame.min_rep}};
+      an.loc=ag_ckloc_of(v.loc);an.loc2=ag_ckloc_of(v.loc2);an.effect_loc=ag_ckloc_of(v.effect_loc);
+      an.decreases_loc=ag_ckloc_of(v.decreases_loc);an.no_traps_loc=ag_ckloc_of(v.no_traps_loc);
+      an.total_loc=ag_ckloc_of(v.total_loc);an.prove_loc=ag_ckloc_of(v.prove_loc);an.linear_loc=ag_ckloc_of(v.linear_loc);
+      an.name=ag_rebase(v.name);an.name2=ag_rebase(v.name2);an.key=ag_rebase(v.key);
+      uint64_t fl=0;
+      if(v.flag)fl|=1ull;if(v.flag2)fl|=2ull;if(v.negative)fl|=4ull;if(v.folded)fl|=8ull;
+      if(v.builtin_print)fl|=16ull;if(v.unit_generated)fl|=32ull;if(v.generic)fl|=64ull;
+      if(v.collides)fl|=4194304ull;if(v.effect_present)fl|=8192ull;if(v.pure_decl)fl|=16384ull;
+      if(v.refusal_only)fl|=65536ull;if(v.no_traps)fl|=262144ull;if(v.total_decl)fl|=524288ull;
+      if(v.prove_decl)fl|=1048576ull;if(v.linear_decl)fl|=2097152ull;if(v.frame_decl)fl|=33554432ull;
+      if(v.kind==COAX_CK_Tag_proc){
+        const auto *p=checked_ref<ProcDecl>(objects,id);
+        an.end_offset=p->end;an.stack_bound=p->stack_bound;an.stack_bound_loc=ag_loc_of(p->stack_bound_loc);
+        an.syscalls_head=p->syscalls_head;an.syscalls_loc=ag_loc_of(p->syscalls_loc);
+        if(p->ref_of)an.ref_of=p->ref_of->ck_id;
+        if(p->authority)fl|=128ull;if(p->root_source)fl|=256ull;if(p->check_unit)fl|=512ull;
+        if(p->inline_c)fl|=1024ull;if(p->bpf_helper)fl|=2048ull;if(p->bpf_helper_has_id)fl|=4096ull;
+        if(p->syscalls_present)fl|=32768ull;if(p->has_stack_bound)fl|=131072ull;
+      }else if(v.kind==COAX_CK_Tag_stmt_parallel_for){
+        const auto *s=checked_ref<Stmt>(objects,id);
+        if(s->has_stack_bound){fl|=131072ull;an.stack_bound=s->stack_bound;an.stack_bound_loc=ag_loc_of(s->stack_bound_loc);}
+      }else if(v.kind==COAX_CK_Tag_struct_){an.end_offset=checked_ref<StructDecl>(objects,id)->end;}
+      else if(v.kind==COAX_CK_Tag_enum_){an.end_offset=checked_ref<EnumDecl>(objects,id)->end;}
+      else if(v.kind==COAX_CK_Tag_union_){an.end_offset=checked_ref<UnionDecl>(objects,id)->end;}
+      else if(v.kind==COAX_CK_Tag_constant){an.end_offset=checked_ref<ConstDecl>(objects,id)->end;}
+      else if(v.kind==COAX_CK_Tag_ref_of_spec){
+        const auto *rs=checked_ref<RefOfSpec>(objects,id);
+        if(rs->has_rel_tol){fl|=8388608ull;memcpy(&an.rel_tol_bits,&rs->rel_tol,8);}
+      }else if(v.kind==COAX_CK_Tag_check){
+        const auto *cd=checked_ref<CheckDecl>(objects,id);
+        if(cd->has_seed)fl|=16777216ull;
+        an.seed_val=cd->seed;an.width=(uint32_t)cd->traversal;
+      }
+      an.flags=fl;
+    }
+  });
+  std::vector<int64_t> ag_vis((size_t)state.type_count,0),ag_todo((size_t)state.type_count+8,0);
+  const int64_t ag_em=AG_mark_emitted_composites({input->ag_types.data(),state.type_count},
+      {input->ag_nodes.data(),state.used+1},{ag_vis.data(),(int64_t)ag_vis.size()},{ag_todo.data(),(int64_t)ag_todo.size()});
+  if(ag_em!=(int64_t)g_composite_list.size()){fprintf(stderr,"coax: AG_mark_emitted_composites lockstep mismatch (%lld vs %zu)\n",(long long)ag_em,g_composite_list.size());abort();}
+#endif
+  zvec<coax_t_PS_Node>().swap(input->parsed);
+  zvec<coax_t_CK_Node>().swap(input->nodes);
+  laps.lap("check.transfer");return true;
 }
 } // namespace coax
