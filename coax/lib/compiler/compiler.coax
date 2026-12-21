@@ -45,6 +45,7 @@
 #load "cache/canon-hash.coax";
 #load "cache/records.coax";
 #load "eval.coax";
+#load "eval/exec.coax";
 #load "verify.coax";
 #load "verify/plan.coax";
 #load "verify/mutants.coax";

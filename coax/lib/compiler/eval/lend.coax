@@ -1,0 +1,1793 @@
+// Compile-time evaluator type/contract queries, aggregate argument lending (#13609),
+// finite-domain check enumeration, transaction undo rules, and CXCT0001 serialization (R25, #34).
+#authority;
+
+#load "../ast-graph.coax";
+#load "memory.coax";
+#load "ops.coax";
+#load "shrink.coax";
+#load "../check-domains.coax" #test;
+#load "../transaction-runtime.coax" #test;
+
+EVL_LEND_SMALL :: 8;
+EVL_FD_CAP     :: cast(u64)16777216;
+EVL_FD_SIGN    :: cast(u64)9223372036854775808;
+EVL_FD_LAST    :: cast(u64)18446744073709551615;
+
+EVL_Shape :: struct {
+  ok: bool;
+  visits: u64;
+  storages: u64;
+  slots: u64;
+}
+
+EVL_FD_Domain :: struct {
+  kind: u32;
+  bits: u32;
+  is_signed: bool;
+  first: int;
+  count: u64;
+  val_off: int;
+  val_len: int;
+}
+
+EVL_FD_Res :: struct {
+  reason: u32;
+  dom: EVL_FD_Domain;
+}
+
+EVL_FD_Prod :: struct {
+  reason: u32;
+  total: u64;
+}
+
+EVL_is_agg :: (k: u8) -> bool #pure {
+  return k == AG_KIND_STRUCT || k == AG_KIND_ARRAY;
+}
+
+EVL_is_sum :: (k: u8) -> bool #pure {
+  return k == AG_KIND_OPTIONAL || k == AG_KIND_RESULT || k == AG_KIND_UNION;
+}
+
+EVL_is_scalar :: (k: u8) -> bool #pure {
+  return k == AG_KIND_INTEGER || k == AG_KIND_FLOATING || k == AG_KIND_BOOL || k == AG_KIND_ENUM;
+}
+
+EVL_is_leaf :: (k: u8) -> bool #pure {
+  return EVL_is_scalar(k) || k == AG_KIND_STRING || k == AG_KIND_VIEW;
+}
+
+EVL_add_seen :: (seen: [] int, sn: [] int, id: int) -> int #effects(reads, writes, traps) {
+  for i: 0..<sn[0] {
+    if seen[i] == id { return 0; }
+  }
+  if sn[0] >= seen.count { return -1; }
+  seen[sn[0]] = id;
+  sn[0] += 1;
+  return 1;
+}
+
+EVL_type_is_linear_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur == 0 { return false; }
+  t := types[cur];
+  if !EVL_is_agg(t.kind) && !EVL_is_sum(t.kind) { return false; }
+  st := EVL_add_seen(seen, sn, cur);
+  if st <= 0 { return st < 0; }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL {
+    return EVL_type_is_linear_rec(nodes, types, t.elem, seen, sn);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return EVL_type_is_linear_rec(nodes, types, t.elem, seen, sn) || EVL_type_is_linear_rec(nodes, types, t.sum_error, seen, sn);
+  }
+  if t.decl < 1 || t.decl >= nodes.count { return false; }
+  if t.kind == AG_KIND_STRUCT && AG_has_flag(nodes[t.decl].flags, AG_F_LINEAR_DECL) { return true; }
+  m := nodes[t.decl].head;
+  while m != 0 {
+    if EVL_type_is_linear_rec(nodes, types, nodes[m].type, seen, sn) { return true; }
+    m = nodes[m].next;
+  }
+  return false;
+}
+
+EVL_type_is_linear :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return EVL_type_is_linear_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+EVL_type_has_inv_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur == 0 { return false; }
+  t := types[cur];
+  if !EVL_is_agg(t.kind) && !EVL_is_sum(t.kind) { return false; }
+  st := EVL_add_seen(seen, sn, cur);
+  if st <= 0 { return st < 0; }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL {
+    return EVL_type_has_inv_rec(nodes, types, t.elem, seen, sn);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return EVL_type_has_inv_rec(nodes, types, t.elem, seen, sn) || EVL_type_has_inv_rec(nodes, types, t.sum_error, seen, sn);
+  }
+  if t.decl < 1 || t.decl >= nodes.count { return false; }
+  if t.kind == AG_KIND_STRUCT && nodes[t.decl].contract_head != 0 { return true; }
+  m := nodes[t.decl].head;
+  while m != 0 {
+    if EVL_type_has_inv_rec(nodes, types, nodes[m].type, seen, sn) { return true; }
+    m = nodes[m].next;
+  }
+  return false;
+}
+
+EVL_type_has_inv :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return EVL_type_has_inv_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+EVL_proc_checks_view_inv :: (nodes: [] const AG_Node, types: [] const AG_Type, pid: int, param_idx: int) -> bool #effects(reads, writes, traps) {
+  if pid < 1 || pid >= nodes.count || param_idx < 0 { return false; }
+  p := nodes[pid];
+  if AG_has_flag(p.flags, AG_F_FLAG2) { return false; }
+  prm := p.head;
+  idx := 0;
+  while prm != 0 && idx < param_idx {
+    prm = nodes[prm].next;
+    idx += 1;
+  }
+  if prm == 0 { return false; }
+  pt := types[nodes[prm].type];
+  if pt.kind != AG_KIND_VIEW || pt.length != 0 { return false; }
+  if !EVL_type_has_inv(nodes, types, pt.elem) { return false; }
+  if AG_has_flag(p.flags, AG_F_EFFECT_PRESENT) {
+    if AG_has_flag(p.flags, AG_F_PURE_DECL) { return false; }
+    has_writes := false;
+    en := p.effect_head;
+    while en != 0 {
+      nm := nodes[en].name;
+      if nm == "writes" || nm == "all" { has_writes = true; }
+      en = nodes[en].next;
+    }
+    if !has_writes { return false; }
+  }
+  return true;
+}
+
+EVL_inline_sum_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur == 0 { return false; }
+  t := types[cur];
+  if EVL_is_sum(t.kind) { return true; }
+  if !EVL_is_agg(t.kind) { return false; }
+  if EVL_add_seen(seen, sn, cur) != 1 { return false; }
+  if t.kind == AG_KIND_ARRAY { return EVL_inline_sum_rec(nodes, types, t.elem, seen, sn); }
+  if t.decl < 1 || t.decl >= nodes.count { return false; }
+  f := nodes[t.decl].head;
+  while f != 0 {
+    if EVL_inline_sum_rec(nodes, types, nodes[f].type, seen, sn) { return true; }
+    f = nodes[f].next;
+  }
+  return false;
+}
+
+EVL_inline_sum :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return EVL_inline_sum_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+EVL_has_explicit_default_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, did: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  if did < 1 || did >= nodes.count { return false; }
+  if EVL_add_seen(seen, sn, did) != 1 { return false; }
+  f := nodes[did].head;
+  while f != 0 {
+    if nodes[f].b != 0 { return true; }
+    ft := AG_physical_type(types, nodes[f].type);
+    if types[ft].kind == AG_KIND_STRUCT &&
+       EVL_has_explicit_default_rec(nodes, types, types[ft].decl, seen, sn) {
+      return true;
+    }
+    f = nodes[f].next;
+  }
+  return false;
+}
+
+EVL_has_explicit_default :: (nodes: [] const AG_Node, types: [] const AG_Type, did: int) -> bool #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return EVL_has_explicit_default_rec(nodes, types, did, seen[..], sn[..]);
+}
+
+EVL_can_zero_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur == 0 { return false; }
+  if EVL_type_is_linear(nodes, types, cur) { return false; }
+  t := types[cur];
+  if EVL_is_sum(t.kind) { return t.sum_default >= 0; }
+  st := EVL_add_seen(seen, sn, cur);
+  if st <= 0 { return st == 0; }
+  if t.kind == AG_KIND_ARRAY { return EVL_can_zero_rec(nodes, types, t.elem, seen, sn); }
+  if t.kind == AG_KIND_STRUCT && t.decl >= 1 && t.decl < nodes.count {
+    f := nodes[t.decl].head;
+    while f != 0 {
+      if nodes[f].b == 0 && !EVL_can_zero_rec(nodes, types, nodes[f].type, seen, sn) { return false; }
+      f = nodes[f].next;
+    }
+  }
+  return true;
+}
+
+EVL_can_zero_type :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return EVL_can_zero_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+EVL_tx_views_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur == 0 { return false; }
+  t := types[cur];
+  if t.kind == AG_KIND_VIEW { return t.length == 0; }
+  if !EVL_is_agg(t.kind) && !EVL_is_sum(t.kind) { return false; }
+  if EVL_add_seen(seen, sn, cur) != 1 { return false; }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL { return EVL_tx_views_rec(nodes, types, t.elem, seen, sn); }
+  if t.kind == AG_KIND_RESULT {
+    return EVL_tx_views_rec(nodes, types, t.elem, seen, sn) || EVL_tx_views_rec(nodes, types, t.sum_error, seen, sn);
+  }
+  if t.decl < 1 || t.decl >= nodes.count { return false; }
+  m := nodes[t.decl].head;
+  while m != 0 {
+    if EVL_tx_views_rec(nodes, types, nodes[m].type, seen, sn) { return true; }
+    m = nodes[m].next;
+  }
+  return false;
+}
+EVL_tx_views :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return EVL_tx_views_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+EVL_tx_depth_ok :: (depth: int) -> bool #pure {
+  return depth >= 0 && depth <= 256;
+}
+
+EVL_tx_abort :: (category: int, tag: u32, returning: bool) -> bool #pure {
+  return returning && ((category == 1 && tag == 1) || (category == 2 && tag == 0));
+}
+
+EVL_writable_rec :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, seen: [] int, sn: [] int) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur == 0 { return true; }
+  t := types[cur];
+  if EVL_is_scalar(t.kind) || t.kind == AG_KIND_STRING || t.kind == AG_KIND_VOID {
+    return false;
+  }
+  st := EVL_add_seen(seen, sn, cur);
+  if st <= 0 { return st < 0; }
+  if t.kind == AG_KIND_VIEW { return t.length == 0 || EVL_writable_rec(nodes, types, t.elem, seen, sn); }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL { return EVL_writable_rec(nodes, types, t.elem, seen, sn); }
+  if t.kind == AG_KIND_RESULT {
+    return EVL_writable_rec(nodes, types, t.elem, seen, sn) || EVL_writable_rec(nodes, types, t.sum_error, seen, sn);
+  }
+  if t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_UNION {
+    if t.decl < 1 || t.decl >= nodes.count { return true; }
+    m := nodes[t.decl].head;
+    while m != 0 {
+      if EVL_writable_rec(nodes, types, nodes[m].type, seen, sn) { return true; }
+      m = nodes[m].next;
+    }
+    return false;
+  }
+  return true;
+}
+
+EVL_writable :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #effects(reads, writes, traps) {
+  seen: [64]int;
+  sn: [1]int;
+  return EVL_writable_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+EVL_small :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #effects(reads, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur == 0 { return false; }
+  t := types[cur];
+  if t.kind == AG_KIND_ARRAY {
+    et := AG_physical_type(types, t.elem);
+    return t.length <= EVL_LEND_SMALL && EVL_is_leaf(types[et].kind);
+  }
+  if t.kind != AG_KIND_STRUCT || t.decl < 1 || t.decl >= nodes.count { return false; }
+  cnt := 0;
+  f := nodes[t.decl].head;
+  while f != 0 {
+    cnt += 1;
+    if cnt > EVL_LEND_SMALL { return false; }
+    ft := AG_physical_type(types, nodes[f].type);
+    if !EVL_is_leaf(types[ft].kind) { return false; }
+    f = nodes[f].next;
+  }
+  return true;
+}
+
+EVL_lend_drop :: (nodes: [] const AG_Node, place_id: int, proc_id: int, bits: [] u64) #effects(reads, writes, traps) {
+  cur := place_id;
+  while cur != 0 {
+    k := nodes[cur].kind;
+    if k == AG_TAG_EXPR_FIELD || k == AG_TAG_EXPR_INDEX || k == AG_TAG_EXPR_SLICE || k == AG_TAG_EXPR_CAST {
+      cur = nodes[cur].a;
+    } else {
+      break;
+    }
+  }
+  if cur == 0 || nodes[cur].kind != AG_TAG_EXPR_IDENT { return; }
+  nm := nodes[cur].name;
+  prm := nodes[proc_id].head;
+  idx := 0;
+  while prm != 0 && idx < 64 {
+    if nodes[prm].name == nm {
+      bits[0] &= (cast(u64)1 << idx) ^ 0xFFFFFFFFFFFFFFFF;
+    }
+    prm = nodes[prm].next;
+    idx += 1;
+  }
+}
+
+EVL_lend_scan_expr :: (nodes: [] const AG_Node, eid: int, proc_id: int, bits: [] u64) #effects(reads, writes, traps) {
+  if eid == 0 { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_SLICE { EVL_lend_drop(nodes, e.a, proc_id, bits); }
+  EVL_lend_scan_expr(nodes, e.a, proc_id, bits);
+  EVL_lend_scan_expr(nodes, e.b, proc_id, bits);
+  EVL_lend_scan_expr(nodes, e.c, proc_id, bits);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    ch := e.head;
+    while ch != 0 {
+      EVL_lend_scan_expr(nodes, ch, proc_id, bits);
+      ch = nodes[ch].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      EVL_lend_scan_expr(nodes, nodes[fi].a, proc_id, bits);
+      fi = nodes[fi].next;
+    }
+  }
+}
+
+EVL_lend_scan_stmt :: (nodes: [] const AG_Node, sid: int, proc_id: int, rm_stmt_id: int, bits: [] u64) #effects(reads, writes, traps) {
+  if sid == 0 || sid == rm_stmt_id { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_TRANSACTION || s.kind == AG_TAG_STMT_LEASE || s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    bits[0] = 0;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    EVL_lend_drop(nodes, s.c, proc_id, bits);
+    EVL_lend_scan_expr(nodes, s.a, proc_id, bits);
+    EVL_lend_scan_expr(nodes, s.c, proc_id, bits);
+    return;
+  }
+  EVL_lend_scan_expr(nodes, s.a, proc_id, bits);
+  EVL_lend_scan_expr(nodes, s.b, proc_id, bits);
+  dec := s.decreases_head;
+  while dec != 0 {
+    EVL_lend_scan_expr(nodes, dec, proc_id, bits);
+    dec = nodes[dec].next;
+  }
+  inv := s.contract_head;
+  while inv != 0 {
+    EVL_lend_scan_expr(nodes, nodes[inv].a, proc_id, bits);
+    inv = nodes[inv].next;
+  }
+  if s.kind == AG_TAG_STMT_BLOCK {
+    ch := s.head;
+    while ch != 0 {
+      EVL_lend_scan_stmt(nodes, ch, proc_id, rm_stmt_id, bits);
+      ch = nodes[ch].next;
+    }
+  } else if s.kind == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 {
+      EVL_lend_scan_stmt(nodes, nodes[arm].b, proc_id, rm_stmt_id, bits);
+      arm = nodes[arm].next;
+    }
+  } else if s.kind != AG_TAG_STMT_VAR {
+    EVL_lend_scan_stmt(nodes, s.c, proc_id, rm_stmt_id, bits);
+    EVL_lend_scan_stmt(nodes, s.d, proc_id, rm_stmt_id, bits);
+  }
+}
+
+EVL_lendable :: (nodes: [] const AG_Node, types: [] const AG_Type, proc_id: int, rm_stmt_id: int) -> u64 #effects(reads, writes, traps) {
+  if proc_id < 1 || proc_id >= nodes.count { return 0; }
+  p := nodes[proc_id];
+  bits: [1]u64;
+  prm := p.head;
+  idx := 0;
+  while prm != 0 {
+    pt := AG_physical_type(types, nodes[prm].type);
+    if EVL_writable(nodes, types, pt) { return 0; }
+    if idx < 64 && EVL_is_agg(types[pt].kind) && !EVL_small(nodes, types, pt) {
+      bits[0] |= cast(u64)1 << idx;
+    }
+    prm = nodes[prm].next;
+    idx += 1;
+  }
+  cl := p.contract_head;
+  while cl != 0 {
+    EVL_lend_scan_expr(nodes, nodes[cl].a, proc_id, bits[..]);
+    cl = nodes[cl].next;
+  }
+  dec := p.decreases_head;
+  while dec != 0 {
+    EVL_lend_scan_expr(nodes, dec, proc_id, bits[..]);
+    dec = nodes[dec].next;
+  }
+  EVL_lend_scan_stmt(nodes, p.b, proc_id, rm_stmt_id, bits[..]);
+  return bits[0];
+}
+
+EVL_may_write :: (nodes: [] const AG_Node, types: [] const AG_Type, eid: int, mut_node: int, mut_proc: int) -> bool #effects(reads, writes, traps) {
+  if eid == 0 { return false; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_CALL {
+    if e.byte_intrinsic == EVO_BI_SECURE_ZERO { return true; }
+    pid := ifx eid == mut_node && mut_proc > 0 then mut_proc else e.proc;
+    if pid > 0 {
+      prm := nodes[pid].head;
+      while prm != 0 {
+        if EVL_writable(nodes, types, nodes[prm].type) { return true; }
+        prm = nodes[prm].next;
+      }
+    }
+  }
+  if EVL_may_write(nodes, types, e.a, mut_node, mut_proc) ||
+     EVL_may_write(nodes, types, e.b, mut_node, mut_proc) ||
+     EVL_may_write(nodes, types, e.c, mut_node, mut_proc) {
+    return true;
+  }
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    ch := e.head;
+    while ch != 0 {
+      if EVL_may_write(nodes, types, ch, mut_node, mut_proc) { return true; }
+      ch = nodes[ch].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      if EVL_may_write(nodes, types, nodes[fi].a, mut_node, mut_proc) { return true; }
+      fi = nodes[fi].next;
+    }
+  }
+  return false;
+}
+
+EVL_lend_from :: (nodes: [] const AG_Node, types: [] const AG_Type, call_id: int, mut_node: int, mut_proc: int) -> int #effects(reads, writes, traps) {
+  from := 0;
+  arg := nodes[call_id].head;
+  idx := 0;
+  while arg != 0 {
+    if EVL_may_write(nodes, types, arg, mut_node, mut_proc) { from = idx; }
+    arg = nodes[arg].next;
+    idx += 1;
+  }
+  return from;
+}
+EVL_payload_type_quiet :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int, tag: u32) -> int #effects(reads, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur == 0 { return 0; }
+  t := types[cur];
+  if t.kind == AG_KIND_RESULT {
+    if tag < 2 { return ifx tag == 0 then t.elem else t.sum_error; }
+    return 0;
+  }
+  if t.kind == AG_KIND_OPTIONAL {
+    if tag < 2 { return ifx tag == 0 then EVO_T_VOID else t.elem; }
+    return 0;
+  }
+  if t.kind == AG_KIND_UNION && t.decl >= 1 && t.decl < nodes.count {
+    v := nodes[t.decl].head;
+    idx: u32 = 0;
+    while v != 0 {
+      if idx == tag {
+        if cast(u32)nodes[v].value == tag { return nodes[v].type; }
+        return 0;
+      }
+      v = nodes[v].next;
+      idx += 1;
+    }
+  }
+  return 0;
+}
+
+EVL_shape_below :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  v: EVM_Val,
+  s: [] EVL_Shape
+) -> bool #effects(reads, writes, traps) {
+  if v.agg_id < 1 || v.agg_id >= storages.count { return false; }
+  st := storages[v.agg_id];
+  n := st.len;
+  s[0].storages += 1;
+  s[0].slots += cast(u64)n;
+  s[0].visits += cast(u64)n;
+  t := types[AG_physical_type(types, v.type)];
+  if t.kind == AG_KIND_STRUCT {
+    if t.decl < 1 || t.decl >= nodes.count { return false; }
+    f := nodes[t.decl].head;
+    i := 0;
+    while f != 0 {
+      if i >= n { return false; }
+      ft := AG_physical_type(types, nodes[f].type);
+      if !EVL_is_leaf(types[ft].kind) && !EVL_shape_of(nodes, types, storages, slots_buf, slots_buf[st.off + i], s) {
+        return false;
+      }
+      f = nodes[f].next;
+      i += 1;
+    }
+    return i == n;
+  }
+  if t.kind == AG_KIND_ARRAY {
+    if n != t.length { return false; }
+    et := AG_physical_type(types, t.elem);
+    if EVL_is_leaf(types[et].kind) { return true; }
+  }
+  for i: 0..<n {
+    if !EVL_shape_of(nodes, types, storages, slots_buf, slots_buf[st.off + i], s) { return false; }
+  }
+  return true;
+}
+
+EVL_shape_of :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  v: EVM_Val,
+  s: [] EVL_Shape
+) -> bool #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, v.type);
+  if cur == 0 { return false; }
+  tk := types[cur].kind;
+  if EVL_is_agg(tk) {
+    return EVL_shape_below(nodes, types, storages, slots_buf, v, s);
+  }
+  if EVL_is_sum(tk) {
+    pt := EVL_payload_type_quiet(nodes, types, cur, v.sum_tag);
+    if pt == 0 { return false; }
+    if pt == EVO_T_VOID { return v.agg_id == 0; }
+    if v.agg_id < 1 || v.agg_id >= storages.count || storages[v.agg_id].len != 1 { return false; }
+    if slots_buf[storages[v.agg_id].off].type != pt { return false; }
+    return EVL_shape_below(nodes, types, storages, slots_buf, v, s);
+  }
+  return true;
+}
+
+EVL_same_value :: (
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  a: EVM_Val,
+  b: EVM_Val
+) -> bool #effects(reads, traps) {
+  if a.type != b.type || a.bits != b.bits || a.f_bits != b.f_bits || a.sum_tag != b.sum_tag ||
+     a.offset != b.offset || a.count != b.count || a.str_id != b.str_id {
+    return false;
+  }
+  cur := AG_physical_type(types, a.type);
+  tk := types[cur].kind;
+  if !EVL_is_agg(tk) && !EVL_is_sum(tk) { return a.agg_id == b.agg_id; }
+  if a.agg_id == 0 || b.agg_id == 0 { return a.agg_id == b.agg_id; }
+  sa := storages[a.agg_id];
+  sb := storages[b.agg_id];
+  if sa.len != sb.len { return false; }
+  for i: 0..<sa.len {
+    if !EVL_same_value(types, storages, slots_buf, slots_buf[sa.off + i], slots_buf[sb.off + i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+EVL_val_bits_eq :: (
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  a: EVM_Val,
+  b: EVM_Val
+) -> bool #effects(reads, traps) {
+  if a.type != b.type { return false; }
+  cur := AG_physical_type(types, a.type);
+  if cur == 0 { return true; }
+  t := types[cur];
+  if t.kind == AG_KIND_FLOATING {
+    if t.bits == 32 {
+      return EVO_f64_to_f32_bits(a.f_bits) == EVO_f64_to_f32_bits(b.f_bits);
+    }
+    return a.f_bits == b.f_bits;
+  }
+  if EVL_is_sum(t.kind) || EVL_is_agg(t.kind) {
+    if EVL_is_sum(t.kind) && a.sum_tag != b.sum_tag { return false; }
+    if a.agg_id == 0 || b.agg_id == 0 { return a.agg_id == b.agg_id; }
+    if storages[a.agg_id].len != storages[b.agg_id].len { return false; }
+    for i: 0..<storages[a.agg_id].len {
+      if !EVL_val_bits_eq(types, storages, slots_buf, slots_buf[storages[a.agg_id].off + i], slots_buf[storages[b.agg_id].off + i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return a.bits == b.bits;
+}
+
+EVL_fd_domain :: (kind: u32, bits: u32, is_signed: bool, first: int, last: int, members: int) -> EVL_FD_Res #effects(traps) {
+  d := EVL_FD_Domain.{kind = kind};
+  if kind == 1 {
+    d.bits = 8;
+    d.count = 2;
+    return EVL_FD_Res.{reason = 0, dom = d};
+  }
+  if kind == 2 || kind == 3 {
+    if (bits != 8 && bits != 16) || is_signed != (kind == 2) { return EVL_FD_Res.{reason = 1}; }
+    d.bits = bits;
+    d.is_signed = is_signed;
+    d.count = cast(u64)1 << cast(int)bits;
+    if is_signed { d.first = -(cast(int)1 << (cast(int)bits - 1)); }
+    return EVL_FD_Res.{reason = 0, dom = d};
+  }
+  if kind == 4 {
+    if members <= 0 { return EVL_FD_Res.{reason = 3}; }
+    if bits != 8 && bits != 16 && bits != 32 && bits != 64 { return EVL_FD_Res.{reason = 1}; }
+    d.bits = bits;
+    d.is_signed = is_signed;
+    d.count = cast(u64)members;
+    return EVL_FD_Res.{reason = 0, dom = d};
+  }
+  if kind == 5 {
+    if last <= first { return EVL_FD_Res.{reason = 2}; }
+    span := (cast,trunc(u64)last ^ EVL_FD_SIGN) - (cast,trunc(u64)first ^ EVL_FD_SIGN);
+    if span > EVL_FD_CAP { return EVL_FD_Res.{reason = 4}; }
+    d.bits = 64;
+    d.is_signed = true;
+    d.first = first;
+    d.count = span;
+    return EVL_FD_Res.{reason = 0, dom = d};
+  }
+  return EVL_FD_Res.{reason = 1};
+}
+
+EVL_fd_combine :: (total: u64, next: u64) -> EVL_FD_Prod #effects(traps) {
+  if total == 0 || total > EVL_FD_CAP || next == 0 { return EVL_FD_Prod.{reason = 6}; }
+  if next > EVL_FD_CAP / total { return EVL_FD_Prod.{reason = 5}; }
+  return EVL_FD_Prod.{reason = 0, total = total * next};
+}
+
+EVL_fd_tuple :: (ds: [] const EVL_FD_Domain, enum_words: [] const u64, ordinal: u64, out: [] u64) -> u32 #effects(reads, writes, traps) {
+  if out.count != ds.count { return 7; }
+  total: u64 = 1;
+  for d: ds {
+    p := EVL_fd_combine(total, d.count);
+    if p.reason != 0 { return p.reason; }
+    total = p.total;
+  }
+  if ordinal >= total { return 7; }
+  rem := ordinal;
+  i := ds.count;
+  while i > 0 {
+    i -= 1;
+    d := ds[i];
+    idx := rem % d.count;
+    rem = rem / d.count;
+    if d.kind == 1 || d.kind == 3 {
+      out[i] = idx;
+    } else if d.kind == 2 || d.kind == 5 {
+      out[i] = ((cast,trunc(u64)d.first ^ EVL_FD_SIGN) + idx) ^ EVL_FD_SIGN;
+    } else {
+      out[i] = enum_words[d.val_off + cast(int)idx];
+    }
+  }
+  return 0;
+}
+EVL_put_u8 :: (out: [] u8, pos: [] int, x: u8) -> bool #effects(reads, writes, traps) {
+  if pos[0] >= out.count { return false; }
+  out[pos[0]] = x;
+  pos[0] += 1;
+  return true;
+}
+
+EVL_put_u32_le :: (out: [] u8, pos: [] int, x: u32) -> bool #effects(reads, writes, traps) {
+  if pos[0] > out.count - 4 { return false; }
+  for i: 0..<4 {
+    out[pos[0] + i] = cast(u8)((x >> (i * 8)) & 255);
+  }
+  pos[0] += 4;
+  return true;
+}
+
+EVL_put_u64_le :: (out: [] u8, pos: [] int, x: u64) -> bool #effects(reads, writes, traps) {
+  if pos[0] > out.count - 8 { return false; }
+  for i: 0..<8 {
+    out[pos[0] + i] = cast(u8)((x >> (i * 8)) & 255);
+  }
+  pos[0] += 8;
+  return true;
+}
+
+EVL_write_ct_value :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  strs: [] const EVM_Str,
+  str_bytes: [] const u8,
+  v: EVM_Val,
+  out: [] u8,
+  pos: [] int
+) -> bool #effects(reads, writes, traps) {
+  if v.type < 1 || v.type >= types.count { return false; }
+  k := types[v.type].kind;
+  if k == AG_KIND_INTEGER || k == AG_KIND_BOOL || k == AG_KIND_ENUM {
+    return EVL_put_u8(out, pos, 1) && EVL_put_u64_le(out, pos, v.bits);
+  }
+  if k == AG_KIND_FLOATING {
+    return EVL_put_u8(out, pos, 2) && EVL_put_u64_le(out, pos, v.f_bits);
+  }
+  if k == AG_KIND_STRING {
+    if v.agg_id > 0 || v.count < 0 { return false; }
+    if !EVL_put_u8(out, pos, 3) || !EVL_put_u32_le(out, pos, cast(u32)v.count) { return false; }
+    if v.count > out.count - pos[0] { return false; }
+    for i: 0..<v.count {
+      out[pos[0] + i] = EVS_text_byte(nodes, storages, slots_buf, strs, str_bytes, v, i);
+    }
+    pos[0] += v.count;
+    return true;
+  }
+  if k == AG_KIND_STRUCT || k == AG_KIND_ARRAY {
+    if v.agg_id == 0 { return false; }
+    st := storages[v.agg_id];
+    tag: u8 = ifx k == AG_KIND_STRUCT then 4 else 5;
+    if !EVL_put_u8(out, pos, tag) || !EVL_put_u32_le(out, pos, cast(u32)st.len) { return false; }
+    for i: 0..<st.len {
+      if !EVL_write_ct_value(nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[st.off + i], out, pos) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if EVL_is_sum(k) {
+    has_p: u8 = ifx v.agg_id != 0 && storages[v.agg_id].len != 0 then 1 else 0;
+    if !EVL_put_u8(out, pos, 6) || !EVL_put_u32_le(out, pos, v.sum_tag) || !EVL_put_u8(out, pos, has_p) {
+      return false;
+    }
+    if has_p == 1 {
+      return EVL_write_ct_value(nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[storages[v.agg_id].off], out, pos);
+    }
+    return true;
+  }
+  return false;
+}
+
+EVL_take_u32_le :: (blob: [] const u8, pos: [] int, out: [] u32) -> bool #effects(reads, writes, traps) {
+  if pos[0] > blob.count - 4 { return false; }
+  v: u32 = 0;
+  for i: 0..<4 {
+    v |= cast(u32)blob[pos[0] + i] << (i * 8);
+  }
+  pos[0] += 4;
+  out[0] = v;
+  return true;
+}
+
+EVL_take_u64_le :: (blob: [] const u8, pos: [] int, out: [] u64) -> bool #effects(reads, writes, traps) {
+  if pos[0] > blob.count - 8 { return false; }
+  v: u64 = 0;
+  for i: 0..<8 {
+    v |= cast(u64)blob[pos[0] + i] << (i * 8);
+  }
+  pos[0] += 8;
+  out[0] = v;
+  return true;
+}
+
+EVL_read_ct_value :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  m: [] EVM_Mem,
+  storages: [] EVM_Storage,
+  slots_buf: [] EVM_Val,
+  strs: [] EVM_Str,
+  str_bytes: [] u8,
+  ht: [] EVM_Holder,
+  blob: [] const u8,
+  pos: [] int,
+  tid: int,
+  loc: AG_Loc,
+  out_val: [] EVM_Val
+) -> bool #effects(reads, writes, traps) {
+  if pos[0] >= blob.count || tid < 1 || tid >= types.count { return false; }
+  tag := blob[pos[0]];
+  pos[0] += 1;
+  t := types[tid];
+  k := t.kind;
+  if tag == 1 && (k == AG_KIND_INTEGER || k == AG_KIND_BOOL || k == AG_KIND_ENUM) {
+    bits: [1]u64;
+    if !EVL_take_u64_le(blob, pos, bits[..]) { return false; }
+    out_val[0] = EVM_Val.{type = tid, bits = bits[0]};
+    return true;
+  }
+  if tag == 2 && k == AG_KIND_FLOATING {
+    fb: [1]u64;
+    if !EVL_take_u64_le(blob, pos, fb[..]) { return false; }
+    out_val[0] = EVM_Val.{type = tid, f_bits = EVO_round_float_bits(t.bits == 32, fb[0])};
+    return true;
+  }
+  if tag == 3 && k == AG_KIND_STRING {
+    nb: [1]u32;
+    if !EVL_take_u32_le(blob, pos, nb[..]) { return false; }
+    n := cast(int)nb[0];
+    if n > blob.count - pos[0] { return false; }
+    sid := EVM_new_str(m, strs, str_bytes, n + 1);
+    if sid < 1 { return false; }
+    off := strs[sid].off;
+    for i: 0..<n { str_bytes[off + i] = blob[pos[0] + i]; }
+    pos[0] += n;
+    out_val[0] = EVM_Val.{type = tid, str_id = sid, offset = 0, count = n};
+    return true;
+  }
+  if (tag == 4 && k == AG_KIND_STRUCT && t.decl >= 1 && t.decl < nodes.count) || (tag == 5 && k == AG_KIND_ARRAY) {
+    nb: [1]u32;
+    if !EVL_take_u32_le(blob, pos, nb[..]) { return false; }
+    expect_n := ifx tag == 4 then AG_list_count(nodes, nodes[t.decl].head, nodes.count) else t.length;
+    n := cast(int)nb[0];
+    if n != expect_n { return false; }
+    sid := EVM_new_storage(m, storages, ht, loc, 0);
+    if sid < 1 { return false; }
+    if EVM_reserve(m, storages, slots_buf, ht, sid, n) != EV_OK {
+      EVM_dec_storage(m, storages, slots_buf, strs, sid);
+      return false;
+    }
+    f := nodes[t.decl].head;
+    for i: 0..<n {
+      et := ifx tag == 4 then nodes[f].type else t.elem;
+      el: [1]EVM_Val;
+      if !EVL_read_ct_value(nodes, types, m, storages, slots_buf, strs, str_bytes, ht, blob, pos, et, loc, el[..]) {
+        EVM_dec_storage(m, storages, slots_buf, strs, sid);
+        return false;
+      }
+      slots_buf[storages[sid].off + i] = el[0];
+      storages[sid].len = i + 1;
+      if tag == 4 { f = nodes[f].next; }
+    }
+    out_val[0] = EVM_Val.{type = tid, agg_id = sid};
+    return true;
+  }
+  if tag == 6 && EVL_is_sum(k) {
+    stag: [1]u32;
+    if !EVL_take_u32_le(blob, pos, stag[..]) || pos[0] >= blob.count { return false; }
+    has_p := blob[pos[0]];
+    pos[0] += 1;
+    pt := EVL_payload_type_quiet(nodes, types, tid, stag[0]);
+    if pt == 0 { return false; }
+    if has_p != 0 {
+      if pt == EVO_T_VOID { return false; }
+      sid := EVM_new_storage(m, storages, ht, loc, 0);
+      if sid < 1 { return false; }
+      if EVM_reserve(m, storages, slots_buf, ht, sid, 1) != EV_OK {
+        EVM_dec_storage(m, storages, slots_buf, strs, sid);
+        return false;
+      }
+      pl: [1]EVM_Val;
+      if !EVL_read_ct_value(nodes, types, m, storages, slots_buf, strs, str_bytes, ht, blob, pos, pt, loc, pl[..]) {
+        EVM_dec_storage(m, storages, slots_buf, strs, sid);
+        return false;
+      }
+      slots_buf[storages[sid].off] = pl[0];
+      storages[sid].len = 1;
+      out_val[0] = EVM_Val.{type = tid, sum_tag = stag[0], agg_id = sid};
+      return true;
+    }
+    if pt != EVO_T_VOID { return false; }
+    out_val[0] = EVM_Val.{type = tid, sum_tag = stag[0]};
+    return true;
+  }
+  return false;
+}
+#forall "EVL_tx_abort and EVL_tx_depth_ok match TX_abort and TX_depth" kind: 0..<3, tag: 0..<2, ret: bool {
+  #assert EVL_tx_abort(kind, cast(u32)tag, ret) == TX_abort(kind, cast(u32)tag, ret);
+  #assert EVL_tx_depth_ok(-1) == TX_depth(-1) && EVL_tx_depth_ok(0) == TX_depth(0);
+  #assert EVL_tx_depth_ok(256) == TX_depth(256) && EVL_tx_depth_ok(257) == TX_depth(257);
+}
+
+#forall "EVL_fd_domain and EVL_fd_combine match FD_domain and FD_combine" kind: 0..<6, w: 0..<5, sgn: bool {
+  ws := [5]u32.[8, 16, 32, 64, 7];
+  a := EVL_fd_domain(cast(u32)kind, ws[w], sgn, -2, 3, 2);
+  b := FD_domain(cast(u32)kind, ws[w], sgn, -2, 3, 2);
+  #assert a.reason == b.reason;
+  if a.reason == 0 {
+    #assert a.dom.kind == b.domain.kind && a.dom.bits == b.domain.bits && a.dom.is_signed == b.domain.is_signed;
+    #assert a.dom.first == b.domain.first && a.dom.count == b.domain.count;
+  }
+}
+
+#test "EVL_fd_domain, EVL_fd_combine, and EVL_fd_tuple boundary cases" {
+  #assert EVL_fd_domain(4, 7, false, 0, 0, 0).reason == 3 && EVL_fd_domain(4, 7, false, 0, 0, 1).reason == 1;
+  #assert EVL_fd_domain(4, 8, false, 0, 0, -1).reason == 3 && EVL_fd_domain(4, 8, false, 0, 0, 1).reason == 0;
+  #assert EVL_fd_domain(5, 0, false, 0, 0, 0).reason == 2 && EVL_fd_domain(5, 0, false, 2, 1, 0).reason == 2;
+  #assert EVL_fd_domain(5, 0, false, 0, 16777216, 0).reason == 0 && EVL_fd_domain(5, 0, false, 0, 16777217, 0).reason == 4;
+  #assert EVL_fd_domain(5, 0, false, -9223372036854775808, 9223372036854775807, 0).reason == 4;
+  rmin := EVL_fd_domain(5, 0, false, -9223372036854775808, -9223372036854775807, 0);
+  #assert rmin.reason == 0 && rmin.dom.count == 1 && rmin.dom.first == -9223372036854775808;
+
+  #assert EVL_fd_combine(0, 1).reason == 6 && EVL_fd_combine(16777217, 1).reason == 6 && EVL_fd_combine(1, 0).reason == 6;
+  #assert EVL_fd_combine(16777216, 1).reason == 0 && EVL_fd_combine(16777216, 1).total == 16777216;
+  #assert EVL_fd_combine(16777216, 2).reason == 5 && EVL_fd_combine(256, 65536).total == 16777216;
+
+  words := [3]u64.[7, 18446744073709551615, 9];
+  d0 := EVL_fd_domain(1, 0, false, 0, 0, 0).dom;
+  d1 := EVL_fd_domain(4, 8, true, 0, 0, 3).dom;
+  d1.val_off = 0; d1.val_len = 3;
+  d2 := EVL_fd_domain(5, 0, false, -1, 1, 0).dom;
+  ds := [3]EVL_FD_Domain.[d0, d1, d2];
+  out: [3]u64;
+  bad_out: [2]u64;
+  #assert EVL_fd_tuple(ds[..], words[..], 0, bad_out[..]) == 7;
+  #assert EVL_fd_tuple(ds[..], words[..], 12, out[..]) == 7;
+  for ord: 0..<12 {
+    #assert EVL_fd_tuple(ds[..], words[..], cast(u64)ord, out[..]) == 0;
+    #assert out[0] == cast(u64)(ord / 6) && out[1] == words[(ord / 2) % 3];
+    #assert out[2] == (ifx ord % 2 == 0 then 18446744073709551615 else cast(u64)0);
+  }
+  ds1 := [2]EVL_FD_Domain.[EVL_fd_domain(2, 8, true, 0, 0, 0).dom, EVL_fd_domain(3, 8, false, 0, 0, 0).dom];
+  out2: [2]u64;
+  #assert EVL_fd_tuple(ds1[..], words[..], 0, out2[..]) == 0 && out2[0] == 18446744073709551488 && out2[1] == 0;
+  #assert EVL_fd_tuple(ds1[..], words[..], 255, out2[..]) == 0 && out2[0] == 18446744073709551488 && out2[1] == 255;
+  bad_ds := [1]EVL_FD_Domain.[EVL_FD_Domain.{kind = 1, count = 0}];
+  out1: [1]u64;
+  #assert EVL_fd_tuple(bad_ds[..], words[..], 0, out1[..]) == 6;
+}
+
+#test "EVL type queries: linear, invariants, view inv, inline_sum, defaults, can_zero, tx_views, writable, small" {
+  ns: [64]AG_Node;
+  ts: [40]AG_Type;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, bits = 32};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, bits = 64};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64};
+
+  #assert EVL_is_agg(AG_KIND_STRUCT) && EVL_is_agg(AG_KIND_ARRAY) && !EVL_is_agg(AG_KIND_VIEW);
+  #assert EVL_is_sum(AG_KIND_OPTIONAL) && EVL_is_sum(AG_KIND_RESULT) && EVL_is_sum(AG_KIND_UNION) && !EVL_is_sum(AG_KIND_STRUCT);
+  #assert EVL_is_scalar(AG_KIND_INTEGER) && EVL_is_scalar(AG_KIND_FLOATING) && EVL_is_scalar(AG_KIND_BOOL) && EVL_is_scalar(AG_KIND_ENUM) && !EVL_is_scalar(AG_KIND_STRING);
+  #assert EVL_is_leaf(AG_KIND_STRING) && EVL_is_leaf(AG_KIND_VIEW) && EVL_is_leaf(AG_KIND_BOOL) && !EVL_is_leaf(AG_KIND_STRUCT);
+
+  seen0: [1]int; sn0: [1]int;
+  #assert EVL_add_seen(seen0[..], sn0[..], 5) == 1 && EVL_add_seen(seen0[..], sn0[..], 5) == 0 && EVL_add_seen(seen0[..], sn0[..], 6) == -1;
+
+  // Structs: 16 = LinearS, 17 = InvS, 18 = PlainS (with default), 19 = BigS (9 fields), 20 = NestedAggS
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, flags = AG_F_LINEAR_DECL};
+  ns[3] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, type = 11};
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, head = 4, contract_head = 3};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD, type = 11, b = 6};
+  ns[8] = AG_Node.{kind = AG_TAG_STRUCT, head = 7};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 5};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, decl = 8};
+  ts[19] = AG_Type.{kind = AG_KIND_ARRAY, elem = 16, length = 2};
+  ts[20] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 17, sum_default = 0};
+  ts[21] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 17, sum_default = -1};
+  ts[22] = AG_Type.{kind = AG_KIND_RESULT, elem = 16, sum_error = 11, sum_default = -1};
+  ts[23] = AG_Type.{kind = AG_KIND_VIEW, elem = 17, length = 0};
+  ts[24] = AG_Type.{kind = AG_KIND_VIEW, elem = 17, length = 1};
+  ts[25] = AG_Type.{kind = AG_KIND_ENUM, bits = 8};
+  ns[9] = AG_Node.{kind = AG_TAG_VARIANT, type = 1, value = 0, next = 10};
+  ns[10] = AG_Node.{kind = AG_TAG_VARIANT, type = 17, value = 1};
+  ns[11] = AG_Node.{kind = AG_TAG_UNION, head = 9};
+  ts[26] = AG_Type.{kind = AG_KIND_UNION, decl = 11, sum_default = -1};
+  ts[27] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+  ts[28] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 28, sum_default = 0}; // cyclic optional
+  ts[29] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 17};
+
+  #assert !EVL_type_is_linear(ns[..], ts[..], 0) && !EVL_type_is_linear(ns[..], ts[..], 11);
+  #assert EVL_type_is_linear(ns[..], ts[..], 16) && EVL_type_is_linear(ns[..], ts[..], 19) && EVL_type_is_linear(ns[..], ts[..], 22);
+  #assert !EVL_type_is_linear(ns[..], ts[..], 17) && !EVL_type_is_linear(ns[..], ts[..], 27) && !EVL_type_is_linear(ns[..], ts[..], 28);
+  sn0[0] = 0;
+  #assert EVL_type_is_linear_rec(ns[..], ts[..], 28, seen0[0..<0], sn0[..]);
+
+  #assert !EVL_type_has_inv(ns[..], ts[..], 0) && !EVL_type_has_inv(ns[..], ts[..], 11) && !EVL_type_has_inv(ns[..], ts[..], 27);
+  #assert EVL_type_has_inv(ns[..], ts[..], 17) && EVL_type_has_inv(ns[..], ts[..], 20) && EVL_type_has_inv(ns[..], ts[..], 21);
+  #assert EVL_type_has_inv(ns[..], ts[..], 26) && EVL_type_has_inv(ns[..], ts[..], 29) && !EVL_type_has_inv(ns[..], ts[..], 28);
+  sn0[0] = 0;
+  #assert EVL_type_has_inv_rec(ns[..], ts[..], 28, seen0[0..<0], sn0[..]);
+
+  // EVL_proc_checks_view_inv
+  ns[12] = AG_Node.{kind = AG_TAG_PARAM, type = 23, next = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_PARAM, type = 24, next = 14};
+  ns[14] = AG_Node.{kind = AG_TAG_PARAM, type = 11};
+  ns[15] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "reads", next = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "writes"};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, head = 12, flags = AG_F_EFFECT_PRESENT, effect_head = 15};
+  #assert !EVL_proc_checks_view_inv(ns[..], ts[..], 0, 0) && !EVL_proc_checks_view_inv(ns[..], ts[..], 64, 0);
+  #assert !EVL_proc_checks_view_inv(ns[..], ts[..], 1, -1) && !EVL_proc_checks_view_inv(ns[..], ts[..], 1, 3);
+  #assert EVL_proc_checks_view_inv(ns[..], ts[..], 1, 0);
+  #assert !EVL_proc_checks_view_inv(ns[..], ts[..], 1, 1) && !EVL_proc_checks_view_inv(ns[..], ts[..], 1, 2);
+  ns[16].name = "all";
+  #assert EVL_proc_checks_view_inv(ns[..], ts[..], 1, 0);
+  ns[16].name = "computes";
+  #assert !EVL_proc_checks_view_inv(ns[..], ts[..], 1, 0);
+  ns[1].flags = AG_F_EFFECT_PRESENT | AG_F_PURE_DECL;
+  #assert !EVL_proc_checks_view_inv(ns[..], ts[..], 1, 0);
+  ns[1].flags = 0;
+  #assert EVL_proc_checks_view_inv(ns[..], ts[..], 1, 0);
+  ns[1].flags = AG_F_FLAG2;
+  #assert !EVL_proc_checks_view_inv(ns[..], ts[..], 1, 0);
+
+  // inline_sum, has_explicit_default, can_zero_type, tx_views, writable, small
+  ns[17] = AG_Node.{kind = AG_TAG_FIELD, type = 20};
+  ns[18] = AG_Node.{kind = AG_TAG_STRUCT, head = 17};
+  ts[30] = AG_Type.{kind = AG_KIND_STRUCT, decl = 18};
+  ts[31] = AG_Type.{kind = AG_KIND_ARRAY, elem = 20, length = 4};
+  #assert !EVL_inline_sum(ns[..], ts[..], 0) && !EVL_inline_sum(ns[..], ts[..], 64) && !EVL_inline_sum(ns[..], ts[..], 27);
+  #assert EVL_inline_sum(ns[..], ts[..], 20) && EVL_inline_sum(ns[..], ts[..], 30) && EVL_inline_sum(ns[..], ts[..], 31) && !EVL_inline_sum(ns[..], ts[..], 17);
+
+  ns[19] = AG_Node.{kind = AG_TAG_FIELD, type = 18};
+  ns[20] = AG_Node.{kind = AG_TAG_STRUCT, head = 19};
+  #assert !EVL_has_explicit_default(ns[..], ts[..], 0) && !EVL_has_explicit_default(ns[..], ts[..], 64);
+  #assert EVL_has_explicit_default(ns[..], ts[..], 8) && EVL_has_explicit_default(ns[..], ts[..], 20) && !EVL_has_explicit_default(ns[..], ts[..], 5);
+
+  #assert !EVL_can_zero_type(ns[..], ts[..], 0) && !EVL_can_zero_type(ns[..], ts[..], 16) && !EVL_can_zero_type(ns[..], ts[..], 21);
+  #assert EVL_can_zero_type(ns[..], ts[..], 20) && EVL_can_zero_type(ns[..], ts[..], 17) && EVL_can_zero_type(ns[..], ts[..], 28);
+  ns[21] = AG_Node.{kind = AG_TAG_FIELD, type = 21, b = 0};
+  ns[22] = AG_Node.{kind = AG_TAG_STRUCT, head = 21};
+  ts[32] = AG_Type.{kind = AG_KIND_STRUCT, decl = 22};
+  #assert !EVL_can_zero_type(ns[..], ts[..], 32);
+  ns[21].b = 6;
+  #assert EVL_can_zero_type(ns[..], ts[..], 32);
+
+  ts[33] = AG_Type.{kind = AG_KIND_ARRAY, elem = 23, length = 2};
+  ts[34] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 23};
+  #assert !EVL_tx_views(ns[..], ts[..], 0) && !EVL_tx_views(ns[..], ts[..], 64) && !EVL_tx_views(ns[..], ts[..], 24) && !EVL_tx_views(ns[..], ts[..], 27);
+  #assert EVL_tx_views(ns[..], ts[..], 23) && EVL_tx_views(ns[..], ts[..], 33) && EVL_tx_views(ns[..], ts[..], 34) && !EVL_tx_views(ns[..], ts[..], 28);
+
+  #assert EVL_writable(ns[..], ts[..], 0) && EVL_writable(ns[..], ts[..], 64) && EVL_writable(ns[..], ts[..], 27);
+  #assert !EVL_writable(ns[..], ts[..], 1) && !EVL_writable(ns[..], ts[..], 2) && !EVL_writable(ns[..], ts[..], 3);
+  #assert !EVL_writable(ns[..], ts[..], 6) && !EVL_writable(ns[..], ts[..], 11) && !EVL_writable(ns[..], ts[..], 25);
+  #assert EVL_writable(ns[..], ts[..], 23) && !EVL_writable(ns[..], ts[..], 24) && EVL_writable(ns[..], ts[..], 33) && EVL_writable(ns[..], ts[..], 34);
+  ts[35] = AG_Type.{kind = AG_KIND_VIEW, elem = 23, length = 1}; // const view of writable view!
+  #assert EVL_writable(ns[..], ts[..], 35) && !EVL_writable(ns[..], ts[..], 28);
+  ts[36] = AG_Type.{kind = AG_KIND_HOLE};
+  #assert EVL_writable(ns[..], ts[..], 36);
+  sn0[0] = 0;
+  #assert EVL_writable_rec(ns[..], ts[..], 28, seen0[0..<0], sn0[..]);
+
+  ts[37] = AG_Type.{kind = AG_KIND_ARRAY, elem = 11, length = 8};
+  ts[38] = AG_Type.{kind = AG_KIND_ARRAY, elem = 11, length = 9};
+  ts[39] = AG_Type.{kind = AG_KIND_ARRAY, elem = 17, length = 2};
+  #assert !EVL_small(ns[..], ts[..], 0) && !EVL_small(ns[..], ts[..], 64) && !EVL_small(ns[..], ts[..], 11) && !EVL_small(ns[..], ts[..], 27);
+  #assert EVL_small(ns[..], ts[..], 37) && !EVL_small(ns[..], ts[..], 38) && !EVL_small(ns[..], ts[..], 39);
+  #assert EVL_small(ns[..], ts[..], 17) && !EVL_small(ns[..], ts[..], 30);
+}
+#test "EVL_lendable, EVL_may_write, EVL_lend_from, shapes, value equality, and CXCT0001 round-trips" {
+  ns: [80]AG_Node;
+  ts: [32]AG_Type;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, bits = 32};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, bits = 64};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 11, length = 10}; // lendable large array!
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 11, length = 0};   // writable view
+
+  ns[2] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 16, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 16, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_PARAM, name = "c", type = 11};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 16};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 5, type = 11};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 6, type = 11};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 7, type = 11};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 8, type = 17}; // slices param a -> drops bit 0!
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 9};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, head = 2, b = 11};
+
+  #assert EVL_lendable(ns[..], ts[..], 0, -1) == 0 && EVL_lendable(ns[..], ts[..], 80, -1) == 0;
+  #assert EVL_lendable(ns[..], ts[..], 1, -1) == 2; // bit 1 (b) kept, bit 0 (a) dropped!
+  #assert EVL_lendable(ns[..], ts[..], 1, 10) == 3; // stmt 10 removed -> both bits kept!
+
+  // Assignment to b drops bit 1; transaction/lease/parallel_for drops all bits
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 16};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 12, a = 5};
+  ns[10].next = 13;
+  #assert EVL_lendable(ns[..], ts[..], 1, -1) == 0;
+  ns[10].next = 0;
+  for sk: 0..<3 {
+    ns[14] = AG_Node.{kind = ifx sk == 0 then AG_TAG_STMT_TRANSACTION else ifx sk == 1 then AG_TAG_STMT_LEASE else AG_TAG_STMT_PARALLEL_FOR};
+    ns[1].b = 14;
+    #assert EVL_lendable(ns[..], ts[..], 1, -1) == 0;
+  }
+  // Writable param disables all lending
+  ns[4].type = 17;
+  ns[1].b = 0;
+  #assert EVL_lendable(ns[..], ts[..], 1, -1) == 0;
+
+  // EVL_may_write & EVL_lend_from (secure_zero, writable callee, mut_proc override, struct/array/call children)
+  ns[15] = AG_Node.{kind = AG_TAG_PARAM, type = 17};
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, head = 15}; // writable proc 16
+  ns[17] = AG_Node.{kind = AG_TAG_PROC, head = 0};  // pure proc 17
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11, next = 19};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 17, next = 20};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = 11};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 18};
+  #assert EVL_lend_from(ns[..], ts[..], 21, -1, 0) == 0;
+  #assert EVL_lend_from(ns[..], ts[..], 21, 19, 16) == 1; // mut_proc swaps arg 1 to writable proc 16!
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = EVO_BI_SECURE_ZERO};
+  #assert EVL_may_write(ns[..], ts[..], 22, -1, 0);
+  ns[23] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 22};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 23};
+  #assert EVL_may_write(ns[..], ts[..], 24, -1, 0);
+
+  // Shapes, payload_type_quiet, same_value, val_bits_eq, and CXCT0001 write/read
+  ts[18] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 11, sum_default = 0};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 3};
+  ns[25] = AG_Node.{kind = AG_TAG_VARIANT, type = 1, value = 0, next = 26};
+  ns[26] = AG_Node.{kind = AG_TAG_VARIANT, type = 11, value = 1};
+  ns[27] = AG_Node.{kind = AG_TAG_UNION, head = 25};
+  ts[20] = AG_Type.{kind = AG_KIND_UNION, decl = 27};
+  ns[28] = AG_Node.{kind = AG_TAG_FIELD, type = 11, next = 29};
+  ns[29] = AG_Node.{kind = AG_TAG_FIELD, type = 18};
+  ns[30] = AG_Node.{kind = AG_TAG_STRUCT, head = 28};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, decl = 30};
+  ts[22] = AG_Type.{kind = AG_KIND_ARRAY, elem = 21, length = 2};
+
+  #assert EVL_payload_type_quiet(ns[..], ts[..], 0, 0) == 0 && EVL_payload_type_quiet(ns[..], ts[..], 64, 0) == 0;
+  #assert EVL_payload_type_quiet(ns[..], ts[..], 18, 0) == 1 && EVL_payload_type_quiet(ns[..], ts[..], 18, 1) == 11 && EVL_payload_type_quiet(ns[..], ts[..], 18, 2) == 0;
+  #assert EVL_payload_type_quiet(ns[..], ts[..], 19, 0) == 11 && EVL_payload_type_quiet(ns[..], ts[..], 19, 1) == 3 && EVL_payload_type_quiet(ns[..], ts[..], 19, 2) == 0;
+  #assert EVL_payload_type_quiet(ns[..], ts[..], 20, 0) == 1 && EVL_payload_type_quiet(ns[..], ts[..], 20, 1) == 11 && EVL_payload_type_quiet(ns[..], ts[..], 20, 2) == 0;
+
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [32]EVM_Storage;
+  sbuf: [64]EVM_Val;
+  strs: [16]EVM_Str;
+  sbytes: [128]u8;
+  ht: [16]EVM_Holder;
+
+  // Build Struct(42, some(7)) x 2 inside Array[2]Struct
+  sid_opt := EVM_new_storage(mem[..], sts[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(mem[..], sts[..], sbuf[..], strs[..], ht[..], sid_opt, EVM_Val.{type = 11, bits = 7});
+  v_opt := EVM_Val.{type = 18, sum_tag = 1, agg_id = sid_opt};
+
+  sid_s0 := EVM_new_storage(mem[..], sts[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(mem[..], sts[..], sbuf[..], strs[..], ht[..], sid_s0, EVM_Val.{type = 11, bits = 42});
+  _ = EVM_push(mem[..], sts[..], sbuf[..], strs[..], ht[..], sid_s0, v_opt);
+  v_s0 := EVM_Val.{type = 21, agg_id = sid_s0};
+
+  sid_s1 := EVM_new_storage(mem[..], sts[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(mem[..], sts[..], sbuf[..], strs[..], ht[..], sid_s1, EVM_Val.{type = 11, bits = 99});
+  _ = EVM_push(mem[..], sts[..], sbuf[..], strs[..], ht[..], sid_s1, EVM_Val.{type = 18, sum_tag = 0});
+  v_s1 := EVM_Val.{type = 21, agg_id = sid_s1};
+
+  sid_arr := EVM_new_storage(mem[..], sts[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(mem[..], sts[..], sbuf[..], strs[..], ht[..], sid_arr, v_s0);
+  _ = EVM_push(mem[..], sts[..], sbuf[..], strs[..], ht[..], sid_arr, v_s1);
+  v_arr := EVM_Val.{type = 22, agg_id = sid_arr};
+
+  sh := [1]EVL_Shape.[EVL_Shape.{visits = 1}];
+  #assert EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], v_arr, sh[..]);
+  #assert sh[0].storages == 4 && sh[0].slots == 7 && sh[0].visits == 8;
+  #assert EVL_same_value(ts[..], sts[..], sbuf[..], v_arr, v_arr);
+  #assert EVL_val_bits_eq(ts[..], sts[..], sbuf[..], v_arr, v_arr);
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], v_s0, v_s1);
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], v_s0, v_s1);
+
+  // Round-trip array/struct/sum, float, and string through CXCT0001 serializer!
+  blob: [256]u8;
+  wpos: [1]int;
+  #assert EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], v_arr, blob[..], wpos[..]);
+  rpos: [1]int;
+  rval: [1]EVM_Val;
+  #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<wpos[0]], rpos[..], 22, AG_Loc.{}, rval[..]);
+  #assert rpos[0] == wpos[0] && EVL_val_bits_eq(ts[..], sts[..], sbuf[..], v_arr, rval[0]);
+
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_STRING, name = "hi"};
+  v_str := EVM_Val.{type = 3, str_id = -31, count = 2};
+  v_flt := EVM_Val.{type = 6, f_bits = f64_bits(1.5)};
+  wpos[0] = 0;
+  #assert EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], v_str, blob[..], wpos[..]);
+  #assert EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], v_flt, blob[..], wpos[..]);
+  rpos[0] = 0;
+  rstr: [1]EVM_Val; rflt: [1]EVM_Val;
+  #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<wpos[0]], rpos[..], 3, AG_Loc.{}, rstr[..]);
+  #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<wpos[0]], rpos[..], 6, AG_Loc.{}, rflt[..]);
+  #assert rstr[0].str_id > 0 && rstr[0].count == 2 && EVS_text_byte(ns[..], sts[..], sbuf[..], strs[..], sbytes[..], rstr[0], 0) == 104;
+  #assert EVL_val_bits_eq(ts[..], sts[..], sbuf[..], v_flt, rflt[0]);
+}
+
+#test "EVL boundary indices (id=1, count-1, count), 2nd-member loops, and full lend/may_write AST coverage" {
+  // Minimal 2-slot tables so id == 1 and id == count - 1 are active structs/procs!
+  ns2: [4]AG_Node;
+  ts2: [3]AG_Type;
+  ts2[0] = AG_Type.{kind = AG_KIND_INVALID};
+  ns2[1] = AG_Node.{kind = AG_TAG_STRUCT, flags = AG_F_LINEAR_DECL, contract_head = 2};
+  ns2[2] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE};
+  ts2[1] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ts2[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  #assert EVL_type_is_linear(ns2[..], ts2[..], 1) && !EVL_type_is_linear(ns2[..], ts2[..], 3);
+  #assert EVL_type_has_inv(ns2[..], ts2[..], 1) && !EVL_type_has_inv(ns2[..], ts2[..], 3);
+  #assert EVL_small(ns2[..], ts2[..], 1) && !EVL_small(ns2[..], ts2[..], 3);
+  #assert !EVL_writable(ns2[..], ts2[..], 1) && !EVL_writable(ns2[..], ts2[..], 2) && EVL_writable(ns2[..], ts2[..], 3);
+  ns2[3] = AG_Node.{kind = AG_TAG_STRUCT};
+  ts_oob := [2]AG_Type.[AG_Type.{kind = AG_KIND_INVALID}, AG_Type.{kind = AG_KIND_STRUCT, decl = 4}];
+  #assert !EVL_type_is_linear(ns2[..], ts_oob[..], 1) && !EVL_type_has_inv(ns2[..], ts_oob[..], 1);
+  #assert !EVL_inline_sum(ns2[..], ts_oob[..], 1) && !EVL_tx_views(ns2[..], ts_oob[..], 1);
+  #assert EVL_can_zero_type(ns2[..], ts_oob[..], 1) && EVL_writable(ns2[..], ts_oob[..], 1) && !EVL_small(ns2[..], ts_oob[..], 1);
+
+  // 2nd-field traversal + union non-struct flags + cycles + seen overflow
+  ns: [96]AG_Node;
+  ts: [32]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[3] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, flags = AG_F_LINEAR_DECL};
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1}; // linear
+  ns[2] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 2};
+  ts[5] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3}; // inv
+  ts[6] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 2, sum_default = 0}; // sum
+
+  // Struct with 1st field scalar (ts[2]), 2nd field linear/inv/sum/default/view
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, type = 2, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, type = 4};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, head = 4};
+  ts[7] = AG_Type.{kind = AG_KIND_STRUCT, decl = 6};
+  #assert EVL_type_is_linear(ns[..], ts[..], 7);
+  ns[5].type = 5;
+  #assert !EVL_type_is_linear(ns[..], ts[..], 7) && EVL_type_has_inv(ns[..], ts[..], 7);
+  ns[5].type = 6;
+  #assert EVL_inline_sum(ns[..], ts[..], 7);
+  ns[5].type = 3;
+  #assert EVL_tx_views(ns[..], ts[..], 7) && EVL_writable(ns[..], ts[..], 7);
+  ts[8] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 3, sum_default = 0};
+  ts[9] = AG_Type.{kind = AG_KIND_RESULT, elem = 3, sum_error = 2};
+  #assert EVL_tx_views(ns[..], ts[..], 8) && EVL_tx_views(ns[..], ts[..], 9) && EVL_writable(ns[..], ts[..], 9);
+
+  // Union with AG_F_LINEAR_DECL or contract_head set on node (must NOT trigger struct-only shortcut!)
+  ns[7] = AG_Node.{kind = AG_TAG_VARIANT, type = 2};
+  ns[8] = AG_Node.{kind = AG_TAG_UNION, head = 7, flags = AG_F_LINEAR_DECL, contract_head = 2};
+  ts[10] = AG_Type.{kind = AG_KIND_UNION, decl = 8};
+  #assert !EVL_type_is_linear(ns[..], ts[..], 10) && !EVL_type_has_inv(ns[..], ts[..], 10);
+
+  // Cyclic struct for inline_sum, has_explicit_default, tx_views, and can_zero seen-overflow
+  ns[9] = AG_Node.{kind = AG_TAG_FIELD, type = 11};
+  ns[10] = AG_Node.{kind = AG_TAG_STRUCT, head = 9};
+  ts[11] = AG_Type.{kind = AG_KIND_STRUCT, decl = 10};
+  #assert !EVL_inline_sum(ns[..], ts[..], 11) && !EVL_has_explicit_default(ns[..], ts[..], 10) && !EVL_tx_views(ns[..], ts[..], 11);
+  sn0: [1]int;
+  seen_empty: [1]int;
+  #assert !EVL_can_zero_rec(ns[..], ts[..], 11, seen_empty[0..<0], sn0[..]);
+  // 2nd field explicit default & proc_checks_view_inv 2nd param
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, type = 2, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, type = 2, b = 1};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 11};
+  #assert EVL_has_explicit_default(ns[..], ts[..], 1);
+  ts[12] = AG_Type.{kind = AG_KIND_VIEW, elem = 5, length = 0};
+  ns[13] = AG_Node.{kind = AG_TAG_PARAM, type = 2, next = 14};
+  ns[14] = AG_Node.{kind = AG_TAG_PARAM, type = 12};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, head = 13};
+  #assert !EVL_proc_checks_view_inv(ns[..], ts[..], 15, 0) && EVL_proc_checks_view_inv(ns[..], ts[..], 15, 1);
+
+  // EVL_small: 8 fields vs 9 fields, invalid array elem, invalid field type
+  for k: 0..<9 {
+    ns[20 + k] = AG_Node.{kind = AG_TAG_FIELD, type = 2, next = ifx k < 8 then 21 + k else 0};
+  }
+  ns[30] = AG_Node.{kind = AG_TAG_STRUCT, head = 20};
+  ts[13] = AG_Type.{kind = AG_KIND_STRUCT, decl = 30};
+  #assert !EVL_small(ns[..], ts[..], 13); // 9 fields -> false!
+  ns[27].next = 0;
+  #assert EVL_small(ns[..], ts[..], 13);  // 8 fields -> true!
+  ns[21].type = 0;
+  #assert !EVL_small(ns[..], ts[..], 13);
+  ts[14] = AG_Type.{kind = AG_KIND_ARRAY, elem = 0, length = 2};
+  #assert !EVL_small(ns[..], ts[..], 14);
+
+  // Full EVL_lend_scan_expr / EVL_lend_scan_stmt / EVL_lendable / EVL_may_write AST child coverage
+  ts[15] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 10}; // large agg
+  ns[40] = AG_Node.{kind = AG_TAG_PARAM, name = "p", type = 15};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p", type = 15};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 41, type = 3}; // drops bit 0!
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 2, next = 42};
+  // Test expr b, expr c, CALL 2nd arg, ARRAY 2nd elem, STRUCT 2nd field_init
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_BINARY, b = 42};
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 42};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 43};
+  ns[47] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 43};
+  ns[48] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 43, next = 49};
+  ns[49] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 42};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 48};
+  for ei: 44..<51 {
+    if ei != 48 && ei != 49 {
+      ns[51] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = ei};
+      ns[52] = AG_Node.{kind = AG_TAG_PROC, head = 40, b = 51};
+      #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+    }
+  }
+  // Test stmt b, decreases_head, contract_head, SWITCH 2nd arm, IF c & d, VAR skipping c & d, ASSIGN a & c subexprs, proc contract/decreases
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "local", type = 2};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 53, a = 42};
+  ns[52] = AG_Node.{kind = AG_TAG_PROC, head = 40, b = 54};
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 53, b = 42};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 55, a = 43};
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+  ns[56] = AG_Node.{kind = AG_TAG_STMT_RANGE, b = 42};
+  ns[52].b = 56;
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+  ns[57] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 43, next = 58};
+  ns[58] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 42};
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_WHILE, contract_head = 57};
+  ns[52].b = 59;
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_WHILE, decreases_head = 43};
+  ns[52].b = 59;
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 42};
+  ns[61] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 0, next = 62};
+  ns[62] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 60};
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 61};
+  ns[52].b = 63;
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_IF, c = 60};
+  ns[52].b = 64;
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_IF, d = 60};
+  ns[52].b = 64;
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_VAR, c = 60, d = 60}; // VAR must NOT scan c/d as stmts!
+  ns[52].b = 64;
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 1;
+  ns[52] = AG_Node.{kind = AG_TAG_PROC, head = 40, contract_head = 57};
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+  ns[52] = AG_Node.{kind = AG_TAG_PROC, head = 40, decreases_head = 43};
+  #assert EVL_lendable(ns[..], ts[..], 52, -1) == 0;
+}
+
+#test "EVL 65-param cap, may_write subtrees, shape/equality edge cases, and CXCT0001 error paths" {
+  ns: [128]AG_Node;
+  ts: [16]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[4] = AG_Type.{kind = AG_KIND_FLOATING, bits = 32};
+  ts[5] = AG_Type.{kind = AG_KIND_FLOATING, bits = 64};
+  ts[6] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0};
+  ts[7] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 10};
+
+  // 65 params -> bits 0..63 set (0xFFFFFFFFFFFFFFFF), 65th param p64 ignored without shift trap!
+  for k: 0..<65 {
+    ns[2 + k] = AG_Node.{kind = AG_TAG_PARAM, name = ifx k == 64 then "p64" else "p", type = 7, next = ifx k < 64 then 3 + k else 0};
+  }
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p64", type = 7};
+  ns[71] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 70, type = 6};
+  ns[72] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 71};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, head = 2, b = 72};
+  #assert EVL_lendable(ns[..], ts[..], 1, -1) == 18446744073709551615;
+  bits0: [1]u64;
+  bits0[0] = 1;
+  EVL_lend_drop(ns[..], 0, 1, bits0[..]);
+  EVL_lend_drop(ns[..], 71, 1, bits0[..]); // 71->70 ("p64", idx 64 -> not dropped)
+  #assert bits0[0] == 1;
+
+  // EVL_may_write: 2nd param writable, mut_proc == 0 fallback, e.a/e.b/e.c, ARRAY, STRUCT 2nd field
+  ns[75] = AG_Node.{kind = AG_TAG_PARAM, type = 2, next = 76};
+  ns[76] = AG_Node.{kind = AG_TAG_PARAM, type = 6}; // 2nd param writable
+  ns[77] = AG_Node.{kind = AG_TAG_PROC, head = 75};
+  ns[78] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 77};
+  #assert EVL_may_write(ns[..], ts[..], 78, 78, 0) && !EVL_may_write(ns[..], ts[..], 0, -1, 0);
+  ns[79] = AG_Node.{kind = AG_TAG_EXPR_UNARY, a = 78};
+  ns[80] = AG_Node.{kind = AG_TAG_EXPR_BINARY, b = 78};
+  ns[81] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 78};
+  ns[82] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 78};
+  ns[83] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 82};
+  ns[84] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 0, next = 85};
+  ns[85] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 78};
+  ns[86] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 84};
+  #assert EVL_may_write(ns[..], ts[..], 79, -1, 0) && EVL_may_write(ns[..], ts[..], 80, -1, 0) && EVL_may_write(ns[..], ts[..], 81, -1, 0);
+  #assert EVL_may_write(ns[..], ts[..], 83, -1, 0) && EVL_may_write(ns[..], ts[..], 86, -1, 0) && !EVL_may_write(ns[..], ts[..], 82, -1, 0);
+
+  // Union variant value mismatch & shape/equality negative cases
+  ns[90] = AG_Node.{kind = AG_TAG_VARIANT, type = 2, value = 5}; // value != idx 0!
+  ns[91] = AG_Node.{kind = AG_TAG_UNION, head = 90};
+  ts[8] = AG_Type.{kind = AG_KIND_UNION, decl = 91};
+  #assert EVL_payload_type_quiet(ns[..], ts[..], 8, 0) == 0;
+
+  ts[9] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 2, sum_default = 0};
+  ns[92] = AG_Node.{kind = AG_TAG_FIELD, type = 2, next = 93};
+  ns[93] = AG_Node.{kind = AG_TAG_FIELD, type = 9};
+  ns[94] = AG_Node.{kind = AG_TAG_STRUCT, head = 92};
+  ts[10] = AG_Type.{kind = AG_KIND_STRUCT, decl = 94};
+  ts[11] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+  ts[12] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 2};
+
+  sts: [8]EVM_Storage;
+  sbuf: [16]EVM_Val;
+  sh: [1]EVL_Shape;
+  #assert !EVL_shape_of(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 0}, sh[..]);
+  #assert EVL_shape_of(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 2, bits = 5}, sh[..]);
+  #assert !EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 10, agg_id = 0}, sh[..]);
+  #assert !EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 10, agg_id = 8}, sh[..]);
+  sts[1] = EVM_Storage.{off = 0, len = 2};
+  #assert !EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 11, agg_id = 1}, sh[..]); // decl == 0
+  sts[2] = EVM_Storage.{off = 0, len = 1};
+  #assert !EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 10, agg_id = 2}, sh[..]); // i >= n (too few slots)
+  sts[3] = EVM_Storage.{off = 0, len = 3};
+  sbuf[0] = EVM_Val.{type = 2}; sbuf[1] = EVM_Val.{type = 9, sum_tag = 0};
+  #assert !EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 10, agg_id = 3}, sh[..]); // i != n (too many slots)
+  #assert !EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 12, agg_id = 3}, sh[..]); // array n != length
+  #assert EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 12, agg_id = 1}, sh[..]);  // array of leaves!
+  #assert !EVL_shape_of(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 9, sum_tag = 2}, sh[..]);     // bad sum_tag
+  #assert !EVL_shape_of(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 9, sum_tag = 0, agg_id = 1}, sh[..]); // void sum w/ agg_id != 0
+  #assert !EVL_shape_of(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 9, sum_tag = 1, agg_id = 0}, sh[..]); // payload sum w/ agg_id == 0
+  #assert !EVL_shape_of(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 9, sum_tag = 1, agg_id = 1}, sh[..]); // payload sum w/ len == 2 != 1
+  sbuf[4] = EVM_Val.{type = 3};
+  sts[4] = EVM_Storage.{off = 4, len = 1};
+  #assert !EVL_shape_of(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 9, sum_tag = 1, agg_id = 4}, sh[..]); // wrong payload type!
+
+  // EVL_same_value and EVL_val_bits_eq field-by-field differences
+  va := EVM_Val.{type = 2, bits = 1};
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], va, EVM_Val.{type = 3, bits = 1});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], va, EVM_Val.{type = 2, bits = 2});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], va, EVM_Val.{type = 2, bits = 1, f_bits = 1});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], va, EVM_Val.{type = 2, bits = 1, sum_tag = 1});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], va, EVM_Val.{type = 2, bits = 1, offset = 1});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], va, EVM_Val.{type = 2, bits = 1, count = 1});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], va, EVM_Val.{type = 2, bits = 1, str_id = 1});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], va, EVM_Val.{type = 2, bits = 1, agg_id = 1});
+  #assert EVL_same_value(ts[..], sts[..], sbuf[..], EVM_Val.{type = 0, agg_id = 2}, EVM_Val.{type = 0, agg_id = 2});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], EVM_Val.{type = 12, agg_id = 0}, EVM_Val.{type = 12, agg_id = 1});
+  #assert EVL_same_value(ts[..], sts[..], sbuf[..], EVM_Val.{type = 12, agg_id = 0}, EVM_Val.{type = 12, agg_id = 0});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], EVM_Val.{type = 12, agg_id = 1}, EVM_Val.{type = 12, agg_id = 2});
+
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 2}, EVM_Val.{type = 3});
+  #assert EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 0, bits = 1}, EVM_Val.{type = 0, bits = 9});
+  // f32 sub-ULP rounding vs f64 exact bits
+  f_a := f64_bits(1.0);
+  f_b := f64_bits(1.0) + 1;
+  #assert EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 4, f_bits = f_a}, EVM_Val.{type = 4, f_bits = f_b});
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 5, f_bits = f_a}, EVM_Val.{type = 5, f_bits = f_b});
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 9, sum_tag = 0}, EVM_Val.{type = 9, sum_tag = 1});
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 9, sum_tag = 1, agg_id = 0}, EVM_Val.{type = 9, sum_tag = 1, agg_id = 1});
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 12, agg_id = 1}, EVM_Val.{type = 12, agg_id = 2});
+  #assert EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 3, bits = 5}, EVM_Val.{type = 3, bits = 5});
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 3, bits = 5}, EVM_Val.{type = 3, bits = 6});
+
+  // CXCT0001 write/read truncation & OOM boundaries
+  small: [8]u8;
+  strs: [4]EVM_Str;
+  sbytes: [16]u8;
+  p: [1]int;
+  #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 0}, small[..], p[..]);
+  #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 6}, small[..], p[..]);
+  p[0] = 0; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 2}, small[..], p[..]); // 8 < 9
+  p[0] = 0; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 5}, small[..], p[..]); // 8 < 9
+  p[0] = 0; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 3, agg_id = 1}, small[..], p[..]);
+  p[0] = 0; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 3, count = -1}, small[..], p[..]);
+  p[0] = 0; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 3, count = 4}, small[..], p[..]); // 5+4 > 8
+  p[0] = 5; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 3, count = 1}, small[..], p[..]); // put_u32 fails
+  p[0] = 0; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 12, agg_id = 0}, small[..], p[..]);
+  p[0] = 5; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 12, agg_id = 1}, small[..], p[..]);
+  p[0] = 0; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 12, agg_id = 1}, small[..], p[..]); // elem fails
+  p[0] = 4; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 9, sum_tag = 0}, small[..], p[..]); // sum header 6 > 4
+  p[0] = 8; #assert !EVL_put_u8(small[..], p[..], 1);
+
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  ht: [4]EVM_Holder;
+  rv: [1]EVM_Val;
+  p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[0..<0], p[..], 2, AG_Loc.{}, rv[..]);
+  p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 0, AG_Loc.{}, rv[..]);
+  small = [8]u8.[1, 0, 0, 0, 0, 0, 0, 0];
+  p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 2, AG_Loc.{}, rv[..]); // 8 < 9
+  small[0] = 2; p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 5, AG_Loc.{}, rv[..]);
+  small = [8]u8.[3, 5, 0, 0, 0, 65, 66, 67];
+  p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 3, AG_Loc.{}, rv[..]); // n=5 > 3
+  small = [8]u8.[3, 2, 0, 0, 0, 65, 66, 0];
+  p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[0..<1], sbytes[..], ht[..], small[..], p[..], 3, AG_Loc.{}, rv[..]); // str OOM!
+  small = [8]u8.[5, 1, 0, 0, 0, 0, 0, 0];
+  p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 12, AG_Loc.{}, rv[..]); // n=1 != length=2
+  small = [8]u8.[5, 2, 0, 0, 0, 0, 0, 0];
+  mem[0] = EVM_Mem.{}; p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[0..<1], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 12, AG_Loc.{}, rv[..]); // storage OOM
+  mem[0] = EVM_Mem.{}; p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[0..<1], strs[..], sbytes[..], ht[..], small[..], p[..], 12, AG_Loc.{}, rv[..]); // reserve OOM
+  mem[0] = EVM_Mem.{}; p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 12, AG_Loc.{}, rv[..]); // elem truncated!
+  // Sum read errors: bad tag, void with has_p=1, non-void with has_p=0, payload OOM & truncated
+  small = [8]u8.[6, 2, 0, 0, 0, 0, 0, 0];
+  p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 9, AG_Loc.{}, rv[..]);
+  small = [8]u8.[6, 0, 0, 0, 0, 1, 0, 0];
+  p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 9, AG_Loc.{}, rv[..]);
+  small = [8]u8.[6, 1, 0, 0, 0, 0, 0, 0];
+  p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 9, AG_Loc.{}, rv[..]);
+  small = [8]u8.[6, 1, 0, 0, 0, 1, 1, 0];
+  mem[0] = EVM_Mem.{}; p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[0..<1], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 9, AG_Loc.{}, rv[..]);
+  mem[0] = EVM_Mem.{}; p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[0..<0], strs[..], sbytes[..], ht[..], small[..], p[..], 9, AG_Loc.{}, rv[..]);
+  mem[0] = EVM_Mem.{}; p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 9, AG_Loc.{}, rv[..]);
+  small = [8]u8.[9, 0, 0, 0, 0, 0, 0, 0];
+  p[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], small[..], p[..], 9, AG_Loc.{}, rv[..]);
+}
+
+#test "EVL exact 1-based boundaries, LE multi-byte shifts, sum/struct shapes, and CXCT0001 cleanup" {
+  // 1. contract_head == 1, decl == 1, prm == 1, tid == 1
+  ns: [24]AG_Node;
+  ts: [10]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 2, sum_default = 0}; // sum at tid = 1!
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[3] = AG_Type.{kind = AG_KIND_VIEW, elem = 2, length = 0}; // writable view of non-inv scalar
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 1, head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, type = 1};
+  #assert EVL_type_has_inv(ns[..], ts[..], 4);
+  #assert EVL_inline_sum(ns[..], ts[..], 1) && EVL_inline_sum(ns[..], ts[..], 4);
+  ns[2].type = 3;
+  #assert !EVL_tx_views(ns[..], ts[..], 2) && EVL_tx_views(ns[..], ts[..], 4);
+  tv1 := [2]AG_Type.[AG_Type.{}, AG_Type.{kind = AG_KIND_VIEW, elem = 1, length = 0}];
+  #assert EVL_tx_views(ns[..], tv1[..], 1);
+
+  // proc_checks_view_inv: prm == 1, param_idx == 2, view of non-inv type
+  ts[5] = AG_Type.{kind = AG_KIND_VIEW, elem = 4, length = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 1};
+  ts[4].decl = 3;
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, type = 3, next = 4}; // prm == 1, view of scalar (no inv -> false!)
+  ns[4] = AG_Node.{kind = AG_TAG_PARAM, type = 5, next = 5}; // prm == 4, view of inv struct -> true!
+  ns[5] = AG_Node.{kind = AG_TAG_PARAM, type = 5};           // prm == 5, param_idx == 2 -> true!
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, head = 1};
+  #assert !EVL_proc_checks_view_inv(ns[..], ts[..], 6, 0);
+  #assert EVL_proc_checks_view_inv(ns[..], ts[..], 6, 1) && EVL_proc_checks_view_inv(ns[..], ts[..], 6, 2) && !EVL_proc_checks_view_inv(ns[..], ts[..], 6, 3);
+
+  // can_zero_type: cyclic struct, decl == 1 with unzeroable field, decl == ns.count
+  ts[6] = AG_Type.{kind = AG_KIND_RESULT, elem = 2, sum_error = 2, sum_default = -1}; // unzeroable sum
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD, type = 6};
+  ts[7] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  #assert !EVL_can_zero_type(ns[..], ts[..], 7);
+  ns[7].type = 7; // cyclic struct!
+  #assert EVL_can_zero_type(ns[..], ts[..], 7);
+  ts[8] = AG_Type.{kind = AG_KIND_STRUCT, decl = 24};
+  #assert EVL_can_zero_type(ns[..], ts[..], 8);
+
+  // writable: union of non-writable variants
+  ns[8] = AG_Node.{kind = AG_TAG_VARIANT, type = 2, value = 0};
+  ns[9] = AG_Node.{kind = AG_TAG_UNION, head = 8};
+  ts[9] = AG_Type.{kind = AG_KIND_UNION, decl = 9};
+  #assert !EVL_writable(ns[..], ts[..], 9);
+
+  // lend_drop: cur == 1, prm == 1, non-ident place; lend_scan_expr: EXPR_UNARY e.a
+  ts[6] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 10};
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 6};
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, head = 1, b = 13};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 6};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 11, type = 3};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 14};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_UNARY, a = 12};
+  #assert EVL_lendable(ns[..], ts[..], 10, -1) == 0;
+  b1: [1]u64; b1[0] = 1;
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  EVL_lend_drop(ns[..], 15, 10, b1[..]); // non-ident cur != 0
+  #assert b1[0] == 1;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 6};
+  ns[16] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 6};
+  ns[10].head = 16;
+  EVL_lend_drop(ns[..], 1, 10, b1[..]); // cur == 1!
+  #assert b1[0] == 0;
+
+  // may_write: pid == 1, mut_proc == 1, CALL with writable arg vs non-writable, fi == 1
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, head = 17};
+  ns[17] = AG_Node.{kind = AG_TAG_PARAM, type = 3}; // writable
+  ns[18] = AG_Node.{kind = AG_TAG_PROC, head = 0};  // pure
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1};
+  #assert EVL_may_write(ns[..], ts[..], 19, -1, 0) && !EVL_may_write(ns[..], ts[..], 20, -1, 0);
+  ns[19].proc = 18;
+  #assert !EVL_may_write(ns[..], ts[..], 19, -1, 0) && EVL_may_write(ns[..], ts[..], 19, 19, 1);
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 18, head = 21}; // pure call w/ writable arg!
+  #assert EVL_may_write(ns[..], ts[..], 22, -1, 0);
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 15};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 1}; // fi == 1, non-writable
+  #assert !EVL_may_write(ns[..], ts[..], 23, -1, 0);
+
+  // payload_type_quiet & shapes: tid = 1, decl = 1, decl = 24, v = 1, nested bad shapes
+  #assert EVL_payload_type_quiet(ns[..], ts[..], 1, 0) == 1;
+  ns[1] = AG_Node.{kind = AG_TAG_VARIANT, type = 2, value = 0};
+  ns[2] = AG_Node.{kind = AG_TAG_UNION, head = 1};
+  ts[9] = AG_Type.{kind = AG_KIND_UNION, decl = 2};
+  #assert EVL_payload_type_quiet(ns[..], ts[..], 9, 0) == 2;
+  ns[1] = AG_Node.{kind = AG_TAG_UNION, head = 8};
+  ts[9].decl = 1;
+  #assert EVL_payload_type_quiet(ns[..], ts[..], 9, 0) == 2;
+  ts[9].decl = 24;
+  #assert EVL_payload_type_quiet(ns[..], ts[..], 9, 0) == 0;
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1}; // non-union with decl = 1 -> 0!
+  #assert EVL_payload_type_quiet(ns[..], ts[..], 4, 0) == 0;
+
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, type = 1}; // field is optional!
+  sts: [4]EVM_Storage;
+  sbuf: [4]EVM_Val;
+  sh: [1]EVL_Shape;
+  sts[1] = EVM_Storage.{off = 0, len = 1};
+  sbuf[0] = EVM_Val.{type = 1, sum_tag = 5}; // bad optional inside struct & inside array!
+  #assert !EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 4, agg_id = 1}, sh[..]);
+  ts[8] = AG_Type.{kind = AG_KIND_STRUCT, decl = 24};
+  #assert !EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 8, agg_id = 1}, sh[..]);
+  ts[5] = AG_Type.{kind = AG_KIND_ARRAY, elem = 1, length = 1};
+  #assert !EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 5, agg_id = 1}, sh[..]);
+  #assert !EVL_shape_of(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 1, sum_tag = 1, agg_id = 4}, sh[..]);
+
+  // same_value & val_bits_eq on 1-slot agg_id == 1 and sums
+  sts[1] = EVM_Storage.{off = 0, len = 1};
+  sts[2] = EVM_Storage.{off = 1, len = 1};
+  sbuf[0] = EVM_Val.{type = 2, bits = 10};
+  sbuf[1] = EVM_Val.{type = 2, bits = 20};
+  #assert EVL_same_value(ts[..], sts[..], sbuf[..], EVM_Val.{type = 1, sum_tag = 1, agg_id = 1}, EVM_Val.{type = 1, sum_tag = 1, agg_id = 1});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], EVM_Val.{type = 1, sum_tag = 1, agg_id = 1}, EVM_Val.{type = 1, sum_tag = 1, agg_id = 2});
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 1, sum_tag = 1, agg_id = 1}, EVM_Val.{type = 1, sum_tag = 1, agg_id = 2});
+
+  // LE multi-byte u32/u64 exact buffer boundaries & CXCT0001 tag/type mismatches + cleanup
+  b4: [4]u8; b8: [8]u8; pos: [1]int; u32o: [1]u32; u64o: [1]u64;
+  pos[0] = 1; #assert !EVL_put_u32_le(b4[..], pos[..], 1) && !EVL_take_u32_le(b4[..], pos[..], u32o[..]);
+  pos[0] = 0; #assert EVL_put_u32_le(b4[..], pos[..], 305419896);
+  pos[0] = 0; #assert EVL_take_u32_le(b4[..], pos[..], u32o[..]) && u32o[0] == 305419896;
+  pos[0] = 1; #assert !EVL_put_u64_le(b8[..], pos[..], 1) && !EVL_take_u64_le(b8[..], pos[..], u64o[..]);
+  pos[0] = 0; #assert EVL_put_u64_le(b8[..], pos[..], 72623859790382856);
+  pos[0] = 0; #assert EVL_take_u64_le(b8[..], pos[..], u64o[..]) && u64o[0] == 72623859790382856;
+
+  // Write/read exact edges & refcount leak verification
+  ts[1] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[3] = AG_Type.{kind = AG_KIND_ENUM, bits = 8};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, bits = 64};
+  ts[7] = AG_Type.{kind = AG_KIND_STRING};
+  ts[8] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 2, sum_default = 0};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, type = 2};
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  blob: [32]u8; strs: [4]EVM_Str; sbytes: [16]u8; ht: [4]EVM_Holder;
+  pos[0] = 0; #assert !EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 10}, blob[..], pos[..]);
+  pos[0] = 0; #assert EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 1, bits = 1}, blob[..], pos[..]);
+  rpos: [1]int; rv: [1]EVM_Val; mem := [1]EVM_Mem.[EVM_Mem.{}];
+  #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 1, AG_Loc.{}, rv[..]) && rv[0].bits == 1;
+  rpos[0] = 0; #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 3, AG_Loc.{}, rv[..]);
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 7, AG_Loc.{}, rv[..]); // tag 1 != STRING
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 10, AG_Loc.{}, rv[..]); // tid == count
+
+  // f64 round-trip (must NOT round to f32!)
+  pos[0] = 0; _ = EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 6, f_bits = f64_bits(1.0) + 1}, blob[..], pos[..]);
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 2, AG_Loc.{}, rv[..]); // tag 2 != INT
+  rpos[0] = 0; #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 6, AG_Loc.{}, rv[..]) && rv[0].f_bits == f64_bits(1.0) + 1;
+
+  // String exact fit (5 + count == 7), empty string (count == 0), null terminator, type preservation
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_STRING, name = "ab"};
+  pos[0] = 0; #assert EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 7, str_id = -12, count = 0}, blob[0..<5], pos[..]);
+  pos[0] = 0; #assert EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 7, str_id = -12, count = 2}, blob[0..<7], pos[..]);
+  sbytes[2] = 99;
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<3], rpos[..], 7, AG_Loc.{}, rv[..]); // take_u32 fails
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<7], rpos[..], 2, AG_Loc.{}, rv[..]); // tag 3 != INT
+  rpos[0] = 0; #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<7], rpos[..], 7, AG_Loc.{}, rv[..]);
+  #assert rv[0].type == 7 && rv[0].str_id == 1 && sbytes[0] == 97 && sbytes[1] == 98 && sbytes[2] == 0;
+
+  // Struct decl == 1 round-trip, stand_in == 0, tag/kind mismatches, and container leak checks on OOM/error!
+  sts[1] = EVM_Storage.{off = 0, len = 1}; sbuf[0] = EVM_Val.{type = 2, bits = 77};
+  pos[0] = 0; #assert EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 4, agg_id = 1}, blob[..], pos[..]);
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<3], rpos[..], 4, AG_Loc.{}, rv[..]); // take_u32 fails
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 5, AG_Loc.{}, rv[..]); // tag 4 != ARRAY
+  ts_bad := [5]AG_Type.[AG_Type.{}, AG_Type.{}, AG_Type.{}, AG_Type.{}, AG_Type.{kind = AG_KIND_STRUCT, decl = 0}];
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts_bad[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 4, AG_Loc.{}, rv[..]);
+  ts_bad[4].decl = 24;
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts_bad[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 4, AG_Loc.{}, rv[..]);
+  // Check reserve failure and elem failure release sid (containers == 0!)
+  mem[0] = EVM_Mem.{}; rpos[0] = 0;
+  #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[0..<0], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 4, AG_Loc.{}, rv[..]) && mem[0].containers == 0;
+  mem[0] = EVM_Mem.{}; rpos[0] = 0;
+  #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<8], rpos[..], 4, AG_Loc.{}, rv[..]) && mem[0].containers == 0;
+  mem[0] = EVM_Mem.{}; rpos[0] = 0;
+  #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 4, AG_Loc.{}, rv[..]);
+  #assert rv[0].agg_id == 1 && !sts[1].stand_in && sts[1].origin_proc == 0;
+  blob[0] = 5; rpos[0] = 0;
+  #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 4, AG_Loc.{}, rv[..]); // tag 5 != STRUCT
+
+  // Sum truncated at Stag vs has_p, empty storage write (len == 0), sbuf[0..<1] vs sbuf[0..<0], proc == 0, container leak check!
+  sts[1] = EVM_Storage.{off = 0, len = 0};
+  pos[0] = 0; #assert EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 8, sum_tag = 0, agg_id = 1}, blob[..], pos[..]) && blob[5] == 0;
+  sts[1] = EVM_Storage.{off = 0, len = 1}; sbuf[0] = EVM_Val.{type = 2, bits = 55};
+  pos[0] = 0; #assert EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 8, sum_tag = 1, agg_id = 1}, blob[..], pos[..]);
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<3], rpos[..], 8, AG_Loc.{}, rv[..]); // take_u32 fails
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<5], rpos[..], 8, AG_Loc.{}, rv[..]); // pos == count at has_p!
+  mem[0] = EVM_Mem.{}; rpos[0] = 0;
+  #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[0..<0], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 8, AG_Loc.{}, rv[..]) && mem[0].containers == 0;
+  mem[0] = EVM_Mem.{}; rpos[0] = 0;
+  #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[0..<1], strs[..], sbytes[..], ht[..], blob[0..<9], rpos[..], 8, AG_Loc.{}, rv[..]) && mem[0].containers == 0;
+  mem[0] = EVM_Mem.{}; rpos[0] = 0;
+  #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[0..<1], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 8, AG_Loc.{}, rv[..]);
+  #assert rv[0].agg_id == 1 && !sts[1].stand_in && sts[1].origin_proc == 0;
+
+  // Final boundary pins: prm==1 true, enum decl!=0 can_zero, lend_drop cur==1 step & cur==0 guard,
+  // may_write pid==0 & fi==1 true, shape_below decl==1 true & empty sbuf i>=n, distinct-agg same_value, f32 round, tag/kind matrix
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 2};
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3};
+  ts[5] = AG_Type.{kind = AG_KIND_VIEW, elem = 4, length = 0};
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, type = 5}; // prm == 1 with inv!
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, head = 1};
+  #assert EVL_proc_checks_view_inv(ns[..], ts[..], 6, 0);
+
+  ns[1] = AG_Node.{kind = AG_TAG_ENUM, head = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_MEMBER, type = 0}; // unzeroable type 0 if treated as struct!
+  ts[3] = AG_Type.{kind = AG_KIND_ENUM, bits = 8, decl = 1};
+  #assert EVL_can_zero_type(ns[..], ts[..], 3);
+
+  ts[6] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 10};
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x"}; // cur == 0 guard must NOT inspect nodes[0]!
+  ns[16] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 6};
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, head = 16};
+  b1[0] = 1;
+  EVL_lend_drop(ns[..], 0, 10, b1[..]);
+  #assert b1[0] == 1;
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 6};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 11}; // cur == 1 steps through while cur != 0!
+  EVL_lend_drop(ns[..], 1, 10, b1[..]);
+  #assert b1[0] == 0;
+  ns[0] = AG_Node.{head = 17}; // pid == 0 guard must NOT inspect nodes[0].head!
+  ns[17] = AG_Node.{kind = AG_TAG_PARAM, type = 5}; // writable
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0};
+  #assert !EVL_may_write(ns[..], ts[..], 19, -1, 0);
+  ns[0] = AG_Node.{};
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, head = 17};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 20};
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 19}; // fi == 1 writable!
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 1};
+  #assert EVL_may_write(ns[..], ts[..], 23, -1, 0);
+
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, type = 8}; // optional field
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  sts[1] = EVM_Storage.{off = 0, len = 1};
+  sbuf[0] = EVM_Val.{type = 8, sum_tag = 0}; // valid none optional!
+  #assert EVL_shape_below(ns[..], ts[..], sts[..], sbuf[..], EVM_Val.{type = 4, agg_id = 1}, sh[..]);
+  sts[2] = EVM_Storage.{off = 0, len = 0};
+  #assert !EVL_shape_below(ns[..], ts[..], sts[..], sbuf[0..<0], EVM_Val.{type = 4, agg_id = 2}, sh[..]); // i=0 >= n=0 before reading sbuf[0]!
+
+  // Distinct agg_id 1 vs 2 with identical contents -> EVL_same_value == true; 0 vs 1 -> false even if sts[0] matches sts[1]!
+  sts[0] = EVM_Storage.{off = 0, len = 1};
+  sts[1] = EVM_Storage.{off = 0, len = 1}; sbuf[0] = EVM_Val.{type = 8, sum_tag = 0};
+  sts[2] = EVM_Storage.{off = 1, len = 1}; sbuf[1] = EVM_Val.{type = 8, sum_tag = 0};
+  #assert EVL_same_value(ts[..], sts[..], sbuf[..], EVM_Val.{type = 4, agg_id = 1}, EVM_Val.{type = 4, agg_id = 2});
+  #assert EVL_same_value(ts[..], sts[..], sbuf[..], EVM_Val.{type = 4, agg_id = 2}, EVM_Val.{type = 4, agg_id = 1});
+  #assert !EVL_same_value(ts[..], sts[..], sbuf[..], EVM_Val.{type = 4, agg_id = 1}, EVM_Val.{type = 4, agg_id = 0});
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 4, agg_id = 2}, EVM_Val.{type = 4, agg_id = 1}) == false;
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 4, agg_id = 1}, EVM_Val.{type = 4, agg_id = 0});
+  #assert !EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 4, agg_id = 0}, EVM_Val.{type = 4, agg_id = 1});
+  #assert EVL_val_bits_eq(ts[..], sts[..], sbuf[..], EVM_Val.{type = 4, agg_id = 0}, EVM_Val.{type = 4, agg_id = 0});
+
+  // f32 rounding on read_ct_value, exact sbytes[0..<2] for 2-byte string, and tag 4/5/9 matrix
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, bits = 32};
+  pos[0] = 0; _ = EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 6, f_bits = f64_bits(1.0) + 1}, blob[..], pos[..]);
+  rpos[0] = 0; #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[0..<pos[0]], rpos[..], 6, AG_Loc.{}, rv[..]) && rv[0].f_bits == f64_bits(1.0);
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_STRING, name = "ab"};
+  pos[0] = 0; _ = EVL_write_ct_value(ns[..], ts[..], sts[..], sbuf[..], strs[..], sbytes[..], EVM_Val.{type = 7, str_id = -12, count = 2}, blob[..], pos[..]);
+  mem[0] = EVM_Mem.{}; rpos[0] = 0;
+  #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[0..<2], ht[..], blob[0..<pos[0]], rpos[..], 7, AG_Loc.{}, rv[..]);
+  mem[0] = EVM_Mem.{}; rpos[0] = 0;
+  #assert EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[0..<3], ht[..], blob[0..<pos[0]], rpos[..], 7, AG_Loc.{}, rv[..]) && mem[0].string_bytes == 3;
+  blob = [32]u8.[4, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, decl = 1};
+  ns[3].type = 2;
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1, length = 1, elem = 2};
+  ts[5] = AG_Type.{kind = AG_KIND_ARRAY, elem = 2, length = 1};
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[..], rpos[..], 2, AG_Loc.{}, rv[..]); // tag 4, kind INT w/ decl=1!
+  blob[0] = 9;
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[..], rpos[..], 4, AG_Loc.{}, rv[..]); // tag 9, kind STRUCT!
+  rpos[0] = 0; #assert !EVL_read_ct_value(ns[..], ts[..], mem[..], sts[..], sbuf[..], strs[..], sbytes[..], ht[..], blob[..], rpos[..], 5, AG_Loc.{}, rv[..]); // tag 9, kind ARRAY!
+}

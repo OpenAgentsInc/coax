@@ -1,0 +1,1056 @@
+// Compile-time evaluator memory, container, slot, string, and traversal budgets (R25, #34).
+// Arena/pool-backed storage with iterative non-recursive scope release and cycle reclamation.
+#authority;
+
+#load "../ast-graph.coax";
+#load "../eval.coax";
+#load "../budget.coax" #test;
+
+EVM_DEFAULT_STEPS       :: cast(u64)100000;
+EVM_MAX_RUN_STEPS       :: cast(u64)250000000;
+EVM_MAX_SLOTS           :: cast(u64)1572864;
+EVM_MAX_CONTAINERS      :: cast(u64)131072;
+EVM_MAX_TEST_SLOTS      :: cast(u64)33554432;
+EVM_MAX_TEST_CONTAINERS :: cast(u64)2097152;
+EVM_MAX_STRING_LIVE     :: cast(u64)67108864;
+EVM_MAX_STRING_WORK     :: cast(u64)268435456;
+EVM_MAX_TRAVERSAL       :: cast(u64)134217728;
+EVM_CAPACITY_TOP        :: 5;
+
+// Pure scalar compile-time value descriptor (never holds host pointers or Coax views).
+// String payloads:
+//   - agg_id > 0: borrowed []u8 window in storages[agg_id] at [offset ..< offset + count]
+//   - str_id > 0: owned CtString window in strs[str_id] at [strs[str_id].off + offset ..< + count]
+//   - str_id < 0: immutable AST literal window in nodes[-str_id].name[offset ..< offset + count]
+//   - agg_id == 0 && str_id == 0: empty "" (count == 0)
+EVM_Val :: struct {
+  type: int;
+  sum_tag: u32;
+  bits: u64;
+  f_bits: u64;
+  agg_id: int;
+  str_id: int;
+  offset: int;
+  count: int;
+}
+
+EVM_Storage :: struct {
+  rc: int;
+  off: int;
+  len: int;
+  cap: int;
+  live_prev: int;
+  live_next: int;
+  pending_next: int;
+  pin_next: int;
+  linked: bool;
+  stand_in: bool;
+  stand_slots: u64;
+  stand_storages: u64;
+  origin: AG_Loc;
+  origin_proc: int;
+}
+
+EVM_Str :: struct {
+  rc: int;
+  off: int;
+  len: int;
+  cap: int;
+  next_free: int;
+}
+
+EVM_Holder :: struct {
+  used: bool;
+  origin: AG_Loc;
+  proc_id: int;
+  slots: u64;
+  storages: u64;
+}
+
+EVM_Mem :: struct {
+  slot_limit: u64 = EVM_MAX_SLOTS;
+  container_limit: u64 = EVM_MAX_CONTAINERS;
+  string_limit: u64 = EVM_MAX_STRING_LIVE;
+  near_pct: u32 = 75;
+  slots: u64;
+  containers: u64;
+  peak_slots: u64;
+  peak_containers: u64;
+  string_bytes: u64;
+  string_peak_bytes: u64;
+  live_head: int;
+  live_count: u64;
+  pending_head: int;
+  storage_bump: int = 1;
+  free_storage_head: int;
+  slot_bump: int;
+  free_slot_head: int = -1;
+  str_bump: int = 1;
+  free_str_head: int;
+  free_sized_str_head: int;
+  str_byte_bump: int;
+  has_where: bool;
+  where_loc: AG_Loc;
+  active_proc: int;
+  at_peak: [5]EVM_Holder;
+  at_peak_count: int;
+  at_failure: [5]EVM_Holder;
+  at_failure_count: int;
+  at_peak_slots: u64;
+  snapshot_from: u64;
+}
+
+EVM_admit :: (current: u64, extra: u64, maximum: u64) -> bool #effects(traps) {
+  return current <= maximum && extra <= maximum - current;
+}
+
+EVM_near_pct :: (used: u64, limit: u64, pct: u32) -> bool #effects(reads, writes, traps) {
+  if limit == 0 { return false; }
+  if pct >= 100 { return used >= limit; }
+  lhs := mul_wide(used, 100);
+  rhs := mul_wide(limit, cast(u64)pct);
+  if lhs.hi > rhs.hi { return true; }
+  if lhs.hi < rhs.hi { return false; }
+  return lhs.lo > rhs.lo;
+}
+
+EVM_snapshot_threshold :: (slot_limit: u64, near_pct: u32) -> u64 #effects(reads, writes, traps) {
+  if slot_limit == 0 { return 1; } // mutant: equivalent (slot_limit == 1 also exits loop with lo == 1)
+  lo: u64 = 1;
+  hi: u64 = slot_limit;
+  while lo < hi {
+    mid := lo + (hi - lo) / 2; // mutant: equivalent (monotone binary vs ternary step converges to identical least near-limit integer)
+    if EVM_near_pct(mid, slot_limit, near_pct) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return lo;
+}
+
+EVM_admits_quietly :: (m: EVM_Mem, containers_wanted: u64, slots_wanted: u64) -> bool #effects(reads, writes, traps) {
+  if !EVM_admit(m.containers, containers_wanted, m.container_limit) { return false; }
+  if !EVM_admit(m.slots, slots_wanted, m.slot_limit) { return false; }
+  peak := m.slots + slots_wanted;
+  thresh := ifx m.snapshot_from != 0 then m.snapshot_from else EVM_snapshot_threshold(m.slot_limit, m.near_pct);
+  return peak <= m.peak_slots || peak < thresh;
+}
+
+EVM_holder_add :: (
+  ht: []EVM_Holder,
+  origin: AG_Loc,
+  proc_id: int,
+  add_slots: u64,
+  add_storages: u64
+) #effects(reads, writes, traps) {
+  if ht.count < 1 { return; }
+  hval := cast(u64)cast,trunc(u32)origin.offset * 2654435761; // mutant: equivalent (hash multiplier only shifts probe start in open-addressed table)
+  idx := cast(int)(hval % cast(u64)ht.count);
+  for step: 0..<ht.count {
+    if !ht[idx].used {
+      ht[idx] = EVM_Holder.{
+        used = true,
+        origin = origin,
+        proc_id = proc_id,
+        slots = add_slots,
+        storages = add_storages
+      };
+      return;
+    }
+    if ht[idx].origin.offset == origin.offset {
+      ht[idx].origin = origin;
+      if ht[idx].proc_id == 0 { ht[idx].proc_id = proc_id; }
+      ht[idx].slots += add_slots;
+      ht[idx].storages += add_storages;
+      return;
+    }
+    idx = ifx idx + 1 == ht.count then 0 else idx + 1;
+  }
+}
+
+EVM_holder_better :: (a: EVM_Holder, b: EVM_Holder, by_storages: bool) -> bool #pure {
+  va := ifx by_storages then a.storages else a.slots;
+  vb := ifx by_storages then b.storages else b.slots;
+  if va > vb { return true; }
+  if va < vb { return false; }
+  return a.origin.offset < b.origin.offset;
+}
+
+EVM_max_u64 :: (a: u64, b: u64) -> u64 #pure {
+  return ifx a > b then a else b; // mutant: equivalent (at a == b, both branches return a)
+}
+
+EVM_holders :: (
+  m: EVM_Mem,
+  storages: [] const EVM_Storage,
+  ht: []EVM_Holder,
+  by_storages: bool,
+  request: u64,
+  out: []EVM_Holder
+) -> int #effects(reads, writes, traps) {
+  for i: 0..<ht.count { ht[i].used = false; }
+  if request > 0 && m.has_where {
+    req_slots := ifx by_storages then cast(u64)0 else request;
+    req_st := ifx by_storages then request else cast(u64)0;
+    EVM_holder_add(ht, m.where_loc, m.active_proc, req_slots, req_st);
+  }
+  cur := m.live_head;
+  while cur >= 1 {
+    s := storages[cur];
+    s_slots := cast(u64)s.cap + (ifx s.stand_in then s.stand_slots else cast(u64)0);
+    s_st := cast(u64)1 + (ifx s.stand_in then s.stand_storages else cast(u64)0);
+    EVM_holder_add(ht, s.origin, s.origin_proc, s_slots, s_st);
+    cur = s.live_next;
+  }
+  cap_out := ifx out.count < EVM_CAPACITY_TOP then out.count else EVM_CAPACITY_TOP; // mutant: equivalent (min(c, 5) == (c < 6 ? c : 5) == (c <= 5 ? c : 5))
+  n := 0;
+  for i: 0..<ht.count {
+    if !ht[i].used { continue; }
+    cand := ht[i];
+    pos := n;
+    while pos > 0 && EVM_holder_better(cand, out[pos - 1], by_storages) {
+      if pos < cap_out { out[pos] = out[pos - 1]; }
+      pos -= 1;
+    }
+    if pos < cap_out {
+      out[pos] = cand;
+      if n < cap_out { n += 1; }
+    }
+  }
+  return n;
+}
+
+EVM_reset_peaks :: (
+  m: []EVM_Mem,
+  storages: [] const EVM_Storage,
+  ht: []EVM_Holder
+) #effects(reads, writes, traps) {
+  m[0].peak_slots = m[0].slots;
+  m[0].peak_containers = m[0].containers;
+  m[0].string_peak_bytes = m[0].string_bytes;
+  m[0].at_peak_count = 0;
+  m[0].at_failure_count = 0;
+  m[0].at_peak_slots = 0;
+  m[0].snapshot_from = 0;
+  if EVM_near_pct(m[0].slots, m[0].slot_limit, m[0].near_pct) {
+    m[0].at_peak_count = EVM_holders(m[0], storages, ht, false, 0, m[0].at_peak[..]);
+    m[0].at_peak_slots = m[0].slots;
+  }
+}
+
+EVM_take_slots :: (
+  m: []EVM_Mem,
+  storages: [] const EVM_Storage,
+  ht: []EVM_Holder,
+  n: u64
+) -> bool #effects(reads, writes, traps) {
+  if !EVM_admit(m[0].slots, n, m[0].slot_limit) {
+    m[0].at_failure_count = EVM_holders(m[0], storages, ht, false, n, m[0].at_failure[..]);
+    return false;
+  }
+  m[0].slots += n;
+  if m[0].slots > m[0].peak_slots {
+    m[0].peak_slots = m[0].slots;
+    if m[0].snapshot_from == 0 {
+      m[0].snapshot_from = EVM_snapshot_threshold(m[0].slot_limit, m[0].near_pct);
+    }
+    if m[0].peak_slots >= m[0].snapshot_from {
+      m[0].at_peak_count = EVM_holders(m[0], storages, ht, false, n, m[0].at_peak[..]);
+      m[0].at_peak_slots = m[0].peak_slots;
+      step := EVM_max_u64(m[0].slot_limit / 32, 1);
+      m[0].snapshot_from = m[0].peak_slots + step;
+    }
+  }
+  return true;
+}
+
+EVM_link_live :: (m: []EVM_Mem, storages: []EVM_Storage, sid: int) #effects(reads, writes, traps) {
+  head := m[0].live_head;
+  storages[sid].live_next = head;
+  if head >= 1 { storages[head].live_prev = sid; }
+  m[0].live_head = sid;
+  storages[sid].linked = true;
+  m[0].live_count += 1;
+}
+
+EVM_alloc_storage_node :: (m: []EVM_Mem, storages: []EVM_Storage) -> int #effects(reads, writes, traps) {
+  if m[0].free_storage_head >= 1 {
+    sid := m[0].free_storage_head;
+    m[0].free_storage_head = storages[sid].pending_next;
+    return sid;
+  }
+  if m[0].storage_bump >= storages.count { return 0; }
+  sid := m[0].storage_bump;
+  m[0].storage_bump = sid + 1;
+  return sid;
+}
+
+EVM_new_storage :: (
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  ht: []EVM_Holder,
+  origin: AG_Loc,
+  origin_proc: int
+) -> int #effects(reads, writes, traps) {
+  if !EVM_admit(m[0].containers, 1, m[0].container_limit) {
+    m[0].at_failure_count = EVM_holders(m[0], storages, ht, true, 1, m[0].at_failure[..]);
+    return -EV_ERR_CONTAIN;
+  }
+  sid := EVM_alloc_storage_node(m, storages);
+  if sid == 0 { return -EV_ERR_INVALID; }
+  m[0].containers += 1;
+  m[0].peak_containers = EVM_max_u64(m[0].peak_containers, m[0].containers);
+  storages[sid] = EVM_Storage.{rc = 1, origin = origin, origin_proc = origin_proc};
+  EVM_link_live(m, storages, sid);
+  return sid;
+}
+
+EVM_stand_in :: (
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  ht: []EVM_Holder,
+  shape_storages: u64,
+  shape_slots: u64,
+  origin: AG_Loc,
+  origin_proc: int
+) -> int #effects(reads, writes, traps) {
+  if shape_storages < 1 { return -EV_ERR_INVALID; }
+  sid := EVM_alloc_storage_node(m, storages);
+  if sid == 0 { return -EV_ERR_INVALID; }
+  m[0].containers += shape_storages;
+  m[0].peak_containers = EVM_max_u64(m[0].peak_containers, m[0].containers);
+  storages[sid] = EVM_Storage.{
+    rc = 1,
+    stand_in = true,
+    stand_slots = shape_slots,
+    stand_storages = shape_storages - 1,
+    origin = origin,
+    origin_proc = origin_proc
+  };
+  EVM_link_live(m, storages, sid);
+  _ = EVM_take_slots(m, storages, ht, shape_slots);
+  return sid;
+}
+
+EVM_alloc_slots_raw :: (m: []EVM_Mem, slots_buf: []EVM_Val, cap: int) -> int #effects(reads, writes, traps) {
+  prev := -1;
+  cur := m[0].free_slot_head;
+  probes := 0;
+  while cur >= 0 && probes < 16 {
+    rcap := slots_buf[cur].count;
+    nxt := slots_buf[cur].offset;
+    if rcap >= cap {
+      if prev < 0 { m[0].free_slot_head = nxt; } else { slots_buf[prev].offset = nxt; }
+      rem := rcap - cap;
+      if rem > 0 {
+        tail := cur + cap;
+        slots_buf[tail] = EVM_Val.{offset = m[0].free_slot_head, count = rem};
+        m[0].free_slot_head = tail;
+      }
+      return cur;
+    }
+    prev = cur;
+    cur = nxt;
+    probes += 1;
+  }
+  if m[0].slot_bump > slots_buf.count - cap { return -1; }
+  off := m[0].slot_bump;
+  m[0].slot_bump = off + cap;
+  return off;
+}
+
+EVM_free_slots_raw :: (m: []EVM_Mem, slots_buf: []EVM_Val, off: int, cap: int) #effects(reads, writes, traps) {
+  m[0].slots -= cast(u64)cap;
+  if m[0].slots == 0 {
+    m[0].slot_bump = 0;
+    m[0].free_slot_head = -1;
+    return;
+  }
+  if off + cap == m[0].slot_bump {
+    m[0].slot_bump = off;
+    return;
+  }
+  slots_buf[off] = EVM_Val.{offset = m[0].free_slot_head, count = cap};
+  m[0].free_slot_head = off;
+}
+
+EVM_inc_str :: (strs: []EVM_Str, sid: int) #effects(reads, writes, traps) {
+  if sid >= 1 { strs[sid].rc += 1; }
+}
+
+EVM_push_free_str :: (m: []EVM_Mem, strs: []EVM_Str, sid: int) #effects(reads, writes, traps) {
+  strs[sid] = EVM_Str.{next_free = m[0].free_str_head};
+  m[0].free_str_head = sid;
+}
+
+EVM_dec_str :: (m: []EVM_Mem, strs: []EVM_Str, sid: int) #effects(reads, writes, traps) {
+  if sid < 1 { return; }
+  if strs[sid].rc <= 0 { return; }
+  strs[sid].rc -= 1;
+  if strs[sid].rc > 0 { return; }
+  m[0].string_bytes -= cast(u64)strs[sid].len;
+  if m[0].string_bytes == 0 {
+    m[0].str_byte_bump = 0;
+    cur := m[0].free_sized_str_head;
+    while cur >= 1 {
+      nxt := strs[cur].next_free;
+      EVM_push_free_str(m, strs, cur);
+      cur = nxt;
+    }
+    m[0].free_sized_str_head = 0;
+    EVM_push_free_str(m, strs, sid);
+    return;
+  }
+  if strs[sid].off + strs[sid].cap == m[0].str_byte_bump {
+    m[0].str_byte_bump = strs[sid].off;
+    EVM_push_free_str(m, strs, sid);
+    return;
+  }
+  if strs[sid].cap == 0 {
+    EVM_push_free_str(m, strs, sid);
+    return;
+  }
+  strs[sid].next_free = m[0].free_sized_str_head;
+  m[0].free_sized_str_head = sid;
+}
+
+EVM_new_str :: (m: []EVM_Mem, strs: []EVM_Str, str_bytes: []u8, n: int) -> int #effects(reads, writes, traps) {
+  if n < 0 { return -EV_ERR_INVALID; }
+  if !EVM_admit(m[0].string_bytes, cast(u64)n, m[0].string_limit) {
+    return -EV_ERR_STRINGS;
+  }
+  prev := 0;
+  cur := m[0].free_sized_str_head;
+  while cur >= 1 && n > 0 {
+    nxt := strs[cur].next_free;
+    if strs[cur].cap >= n {
+      if prev == 0 { m[0].free_sized_str_head = nxt; } else { strs[prev].next_free = nxt; }
+      m[0].string_bytes += cast(u64)n;
+      m[0].string_peak_bytes = EVM_max_u64(m[0].string_peak_bytes, m[0].string_bytes);
+      strs[cur].rc = 1;
+      strs[cur].len = n;
+      strs[cur].next_free = 0;
+      for i: 0..<n { str_bytes[strs[cur].off + i] = 0; }
+      return cur;
+    }
+    prev = cur;
+    cur = nxt;
+  }
+  if m[0].str_byte_bump > str_bytes.count - n { return -EV_ERR_INVALID; }
+  if m[0].free_str_head < 1 && m[0].str_bump >= strs.count { return -EV_ERR_INVALID; }
+  sid := ifx m[0].free_str_head >= 1 then m[0].free_str_head else m[0].str_bump;
+  if m[0].free_str_head >= 1 {
+    m[0].free_str_head = strs[sid].next_free;
+  } else {
+    m[0].str_bump = sid + 1;
+  }
+  off := m[0].str_byte_bump;
+  m[0].str_byte_bump = off + n;
+  m[0].string_bytes += cast(u64)n;
+  m[0].string_peak_bytes = EVM_max_u64(m[0].string_peak_bytes, m[0].string_bytes);
+  strs[sid] = EVM_Str.{rc = 1, off = off, len = n, cap = n};
+  for i: 0..<n { str_bytes[off + i] = 0; }
+  return sid;
+}
+
+EVM_inc_storage :: (storages: []EVM_Storage, sid: int) #effects(reads, writes, traps) {
+  if sid >= 1 { storages[sid].rc += 1; }
+}
+
+EVM_inc_val :: (storages: []EVM_Storage, strs: []EVM_Str, v: EVM_Val) #effects(reads, writes, traps) {
+  if v.agg_id >= 1 { storages[v.agg_id].rc += 1; }
+  if v.str_id >= 1 { strs[v.str_id].rc += 1; }
+}
+
+EVM_dec_storage :: (
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  strs: []EVM_Str,
+  sid: int
+) #effects(reads, writes, traps) {
+  if sid < 1 { return; }
+  if storages[sid].rc <= 0 { return; }
+  storages[sid].rc -= 1;
+  if storages[sid].rc > 0 { return; }
+  m[0].pending_head = sid;
+  while m[0].pending_head >= 1 {
+    cur := m[0].pending_head;
+    m[0].pending_head = storages[cur].pending_next;
+    if storages[cur].linked {
+      prev := storages[cur].live_prev;
+      nxt := storages[cur].live_next;
+      if prev >= 1 { storages[prev].live_next = nxt; } else { m[0].live_head = nxt; }
+      if nxt >= 1 { storages[nxt].live_prev = prev; }
+      m[0].live_count -= 1;
+    }
+    for i: 0..<storages[cur].len {
+      ev := slots_buf[storages[cur].off + i];
+      if ev.str_id >= 1 { EVM_dec_str(m, strs, ev.str_id); }
+      if ev.agg_id >= 1 {
+        storages[ev.agg_id].rc -= 1;
+        if storages[ev.agg_id].rc == 0 {
+          storages[ev.agg_id].pending_next = m[0].pending_head;
+          m[0].pending_head = ev.agg_id;
+        }
+      }
+    }
+    if storages[cur].stand_in {
+      m[0].slots -= storages[cur].stand_slots;
+      if m[0].slots == 0 {
+        m[0].slot_bump = 0;
+        m[0].free_slot_head = -1;
+      }
+      m[0].containers -= 1 + storages[cur].stand_storages;
+    } else {
+      if storages[cur].cap > 0 {
+        EVM_free_slots_raw(m, slots_buf, storages[cur].off, storages[cur].cap);
+      }
+      m[0].containers -= 1;
+    }
+    storages[cur] = EVM_Storage.{pending_next = m[0].free_storage_head};
+    m[0].free_storage_head = cur;
+  }
+}
+
+EVM_dec_val :: (
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  strs: []EVM_Str,
+  v: EVM_Val
+) #effects(reads, writes, traps) {
+  if v.str_id >= 1 { EVM_dec_str(m, strs, v.str_id); }
+  if v.agg_id >= 1 { EVM_dec_storage(m, storages, slots_buf, strs, v.agg_id); }
+}
+
+EVM_clear_cycles :: (
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  strs: []EVM_Str
+) #effects(reads, writes, traps) {
+  pin_head := 0;
+  cur := m[0].live_head;
+  while cur >= 1 {
+    storages[cur].rc += 1;
+    storages[cur].pin_next = pin_head;
+    pin_head = cur;
+    cur = storages[cur].live_next;
+  }
+  cur = pin_head;
+  while cur >= 1 {
+    slen := storages[cur].len;
+    storages[cur].len = 0;
+    for i: 0..<slen {
+      EVM_dec_val(m, storages, slots_buf, strs, slots_buf[storages[cur].off + i]);
+    }
+    cur = storages[cur].pin_next;
+  }
+  cur = pin_head;
+  while cur >= 1 {
+    nxt := storages[cur].pin_next;
+    storages[cur].pin_next = 0;
+    EVM_dec_storage(m, storages, slots_buf, strs, cur);
+    cur = nxt;
+  }
+}
+
+EVM_reserve :: (
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  ht: []EVM_Holder,
+  sid: int,
+  want_cap: int
+) -> int #effects(reads, writes, traps) {
+  if sid < 1 { return EV_ERR_INVALID; }
+  if want_cap < 0 { return EV_ERR_INVALID; }
+  if want_cap <= storages[sid].cap { return EV_OK; }
+  if !EVM_take_slots(m, storages, ht, cast(u64)want_cap) { return EV_ERR_SLOTS; }
+  new_off := EVM_alloc_slots_raw(m, slots_buf, want_cap);
+  if new_off < 0 {
+    m[0].slots -= cast(u64)want_cap;
+    return EV_ERR_INVALID;
+  }
+  old_off := storages[sid].off;
+  old_cap := storages[sid].cap;
+  slen := storages[sid].len;
+  for i: 0..<slen { slots_buf[new_off + i] = slots_buf[old_off + i]; }
+  if old_cap > 0 { EVM_free_slots_raw(m, slots_buf, old_off, old_cap); }
+  storages[sid].off = new_off;
+  storages[sid].cap = want_cap;
+  return EV_OK;
+}
+
+EVM_push :: (
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  strs: []EVM_Str,
+  ht: []EVM_Holder,
+  sid: int,
+  val: EVM_Val
+) -> int #effects(reads, writes, traps) {
+  if sid < 1 { return EV_ERR_INVALID; }
+  if storages[sid].len == storages[sid].cap {
+    nc := ifx storages[sid].cap == 0 then 1 else storages[sid].cap * 2;
+    rc := EVM_reserve(m, storages, slots_buf, ht, sid, nc);
+    if rc != EV_OK { return rc; }
+  }
+  slots_buf[storages[sid].off + storages[sid].len] = val;
+  EVM_inc_val(storages, strs, val);
+  storages[sid].len += 1;
+  return EV_OK;
+}
+
+EVM_resize_zero :: (
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  ht: []EVM_Holder,
+  sid: int,
+  n: int,
+  elem_tid: int
+) -> int #effects(reads, writes, traps) {
+  if sid < 1 { return EV_ERR_INVALID; }
+  if n < 0 { return EV_ERR_INVALID; }
+  if n == 0 { return EV_OK; }
+  rc := EVM_reserve(m, storages, slots_buf, ht, sid, n);
+  if rc != EV_OK { return rc; }
+  off := storages[sid].off;
+  for i: 0..<n { slots_buf[off + i] = EVM_Val.{type = elem_tid}; }
+  storages[sid].len = n;
+  return EV_OK;
+}
+
+#forall "EVM_admit and EVM_near_pct lockstep with budget.coax" cur: 0..<7, ext: 0..<7, lim: 0..<7 {
+  u_cur := cast(u64)cur;
+  u_ext := cast(u64)ext;
+  u_lim := cast(u64)lim;
+  #assert EVM_admit(u_cur, u_ext, u_lim) == CB_admit(u_cur, u_ext, u_lim);
+  #assert EVM_near_pct(u_cur, u_lim, 75) == (u_lim != 0 && CB_near(u_cur, u_lim));
+}
+
+#test "published limits, near_pct wide limbs, snapshot_threshold, and admits_quietly" {
+  #assert EVM_DEFAULT_STEPS == CB_default_steps();
+  #assert EVM_MAX_SLOTS == CB_slot_limit() && EVM_MAX_CONTAINERS == CB_container_limit();
+  #assert EVM_MAX_TEST_SLOTS == CB_test_slot_limit() && EVM_MAX_TEST_CONTAINERS == CB_test_container_limit();
+  #assert EVM_MAX_STRING_LIVE == CB_string_live_limit() && EVM_MAX_STRING_WORK == CB_string_work_limit();
+  #assert EVM_MAX_TRAVERSAL == CB_traversal_limit();
+  #assert EVM_MAX_RUN_STEPS == 250000000 && EVM_CAPACITY_TOP == 5;
+
+  umax: u64 = 18446744073709551615;
+  #assert EVM_admit(umax, 0, umax) && !EVM_admit(umax, 1, umax) && !EVM_admit(5, 0, 4);
+  #assert !EVM_near_pct(10, 0, 75) && !EVM_near_pct(0, 0, 100);
+  #assert !EVM_near_pct(9, 10, 100) && EVM_near_pct(10, 10, 100) && EVM_near_pct(10, 10, 120);
+  #assert !EVM_near_pct(50, 100, 50) && EVM_near_pct(51, 100, 50);
+  #assert !EVM_near_pct(13835058055282163711, umax, 75);
+  #assert EVM_near_pct(13835058055282163712, umax, 75);
+  // Same hi limb, differing lo limb:
+  big_lim: u64 = 0x0400000000000004;
+  #assert !EVM_near_pct(0x0300000000000003, big_lim, 75);
+  #assert EVM_near_pct(0x0300000000000004, big_lim, 75);
+  #assert !EVM_near_pct(0x0200000000000000, big_lim, 75);
+
+  #assert EVM_snapshot_threshold(0, 75) == 1;
+  #assert EVM_snapshot_threshold(1, 75) == 1;
+  #assert EVM_snapshot_threshold(4, 75) == 4;
+  #assert EVM_snapshot_threshold(100, 75) == 76;
+  #assert EVM_snapshot_threshold(4096, 75) == 3073;
+  #assert EVM_snapshot_threshold(10, 100) == 10;
+
+  m := EVM_Mem.{slot_limit = 100, container_limit = 10, near_pct = 75, slots = 50, containers = 9, peak_slots = 60};
+  #assert EVM_admits_quietly(m, 1, 25);
+  #assert !EVM_admits_quietly(m, 2, 1);
+  #assert !EVM_admits_quietly(m, 1, 51);
+  #assert !EVM_admits_quietly(m, 1, 26);
+  m.peak_slots = 80;
+  #assert EVM_admits_quietly(m, 1, 30) && !EVM_admits_quietly(m, 1, 31);
+  m.peak_slots = 50;
+  m.snapshot_from = 70;
+  #assert EVM_admits_quietly(m, 1, 19) && !EVM_admits_quietly(m, 1, 20);
+}
+
+#test "holders grouping, linear probing, top-5 ranking, tie-breaking, and peak/failure snapshots" {
+  m: [1]EVM_Mem;
+  m[0] = EVM_Mem.{slot_limit = 20, container_limit = 8, near_pct = 75};
+  st: [12]EVM_Storage;
+  sl: [64]EVM_Val;
+  ht: [8]EVM_Holder;
+  out: [6]EVM_Holder;
+
+  #assert EVM_holders(m[0], st[..], ht[0..<0], false, 0, out[..]) == 0;
+  #assert EVM_holders(m[0], st[..], ht[..], false, 0, out[0..<0]) == 0;
+  EVM_holder_add(ht[0..<0], AG_Loc.{offset = 1}, 1, 1, 1);
+
+  // Exercise wraparound & saturation in EVM_holder_add + single-slot ht/out + equal-holder comparison
+  ht1: [1]EVM_Holder;
+  out1: [1]EVM_Holder;
+  out5: [5]EVM_Holder;
+  #assert !EVM_holder_better(EVM_Holder.{origin = AG_Loc.{offset = 5}, slots = 3}, EVM_Holder.{origin = AG_Loc.{offset = 5}, slots = 3}, false);
+  for i: 0..<8 { ht[i].used = false; }
+  for i: 0..<9 { EVM_holder_add(ht[..], AG_Loc.{line = i + 1, offset = i * 8 + 3}, i + 1, cast(u64)(i + 1), 1); }
+  used_cnt := 0;
+  for i: 0..<8 { if ht[i].used { used_cnt += 1; } }
+  #assert used_cnt == 8;
+  EVM_holder_add(ht1[..], AG_Loc.{line = 7, offset = 7}, 9, 2, 1);
+  #assert ht1[0].used && ht1[0].origin.line == 7;
+  m[0].has_where = false;
+  #assert EVM_holders(m[0], st[..], ht1[..], false, 4, out1[..]) == 0;
+  m[0].has_where = true;
+  m[0].where_loc = AG_Loc.{line = 9, offset = 99};
+  m[0].active_proc = 5;
+  #assert EVM_holders(m[0], st[..], ht1[..], false, 0, out1[..]) == 0;
+  #assert EVM_holders(m[0], st[..], ht1[..], false, 1, out1[..]) == 1 && out1[0].slots == 1 && out1[0].storages == 0;
+  #assert EVM_holders(m[0], st[..], ht1[..], true, 1, out1[..]) == 1 && out1[0].slots == 0 && out1[0].storages == 1;
+
+  // Create 6 distinct origins + merge same offset + stand_in + proc_id fallback
+  m[0].has_where = true;
+  m[0].where_loc = AG_Loc.{line = 10, offset = 100};
+  m[0].active_proc = 0;
+  s1 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{line = 1, offset = 50}, 11);
+  #assert s1 == 1 && m[0].peak_containers == 1;
+  s2 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{line = 2, offset = 20}, 22);
+  s3 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{line = 99, offset = 50}, 0);
+  s4 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{line = 3, offset = 30}, 33);
+  s5 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{line = 4, offset = 40}, 44);
+  s6 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{line = 5, offset = 60}, 66);
+  s7 := EVM_stand_in(m[..], st[..], ht[..], 1, 4, AG_Loc.{line = 6, offset = 10}, 77);
+  s8 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{line = 8, offset = 10}, 77);
+  #assert s2 > 0 && s3 > 0 && s4 > 0 && s5 > 0 && s6 > 0 && s7 > 0 && s8 > 0 && m[0].peak_containers == 8;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], s1, 3) == EV_OK;
+  #assert m[0].at_peak_count == 0 && m[0].snapshot_from == 16;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], s2, 4) == EV_OK;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], s3, 1) == EV_OK;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], s4, 2) == EV_OK;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], s5, 5) == EV_OK;
+  // slots=19, slot_limit=20 (threshold=16 -> at_peak captured with step=max(20/32,1)=1)
+  #assert m[0].at_peak_count == 5 && m[0].at_peak_slots == 19 && m[0].snapshot_from == 20;
+  #assert m[0].at_peak[0].slots == 5;
+
+  // Tie-breaking: offsets 10 (stand_in=4), 20 (cap=4), 50 (cap 3+1=4, line updated to 1 from older s1), 40 (cap=5)
+  out[5] = EVM_Holder.{slots = 777};
+  got := EVM_holders(m[0], st[..], ht[..], false, 0, out[..]);
+  #assert got == 5 && out[5].slots == 777;
+  #assert EVM_holders(m[0], st[..], ht[..], false, 0, out5[..]) == 5 && out5[4].slots == 2;
+  #assert out[0].origin.offset == 40 && out[0].slots == 5;
+  #assert out[1].origin.offset == 10 && out[1].slots == 4 && out[1].storages == 2;
+  #assert out[2].origin.offset == 20 && out[2].slots == 4;
+  #assert out[3].origin.offset == 50 && out[3].slots == 4 && out[3].proc_id == 11 && out[3].origin.line == 1;
+  #assert out[4].origin.offset == 30 && out[4].slots == 2;
+
+  got2 := EVM_holders(m[0], st[..], ht[..], false, 0, out[0..<2]);
+  #assert got2 == 2 && out[0].origin.offset == 40 && out[1].origin.offset == 10;
+
+  // By storages with active request at offset 50 (already has 2 storages -> becomes 5)
+  m[0].where_loc = AG_Loc.{line = 1, offset = 50};
+  m[0].active_proc = 0;
+  got_st := EVM_holders(m[0], st[..], ht[..], true, 3, out[..]);
+  #assert got_st == 5 && out[0].origin.offset == 50 && out[0].storages == 5 && out[0].proc_id == 11;
+
+  // Container failure & slot failure populate at_failure; reset_peaks snapshots when near limit (ignoring where_loc since request=0)
+  m[0].where_loc = AG_Loc.{line = 1, offset = 50};
+  #assert EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{offset = 90}, 99) == -EV_ERR_CONTAIN;
+  #assert m[0].at_failure_count == 5 && m[0].at_failure[0].storages == 3;
+  // Stand-in with stand_storages == 1 (shape_storages == 2) verifies 1 + stand_storages in EVM_holders!
+  st[s7].stand_storages = 1;
+  #assert EVM_holders(m[0], st[..], ht[..], true, 0, out[..]) == 5 && out[0].storages == 3;
+  st[s7].stand_storages = 0;
+  m[0].where_loc = AG_Loc.{line = 88, offset = 888};
+  m[0].peak_slots = 99;
+  m[0].peak_containers = 99;
+  m[0].string_peak_bytes = 99;
+  // Temporarily hide s2..s8 from live_head so only s1 is live: if request=0 mutated to 1, at_peak_count would become 2 instead of 1!
+  saved_head := m[0].live_head;
+  m[0].live_head = s1;
+  m[0].slots = 16;
+  EVM_reset_peaks(m[..], st[..], ht[..]);
+  #assert m[0].at_peak_count == 1;
+  m[0].live_head = saved_head;
+  m[0].slots = 19;
+  EVM_reset_peaks(m[..], st[..], ht[..]);
+  #assert m[0].peak_slots == 19 && m[0].peak_containers == 8 && m[0].string_peak_bytes == 0 && m[0].snapshot_from == 0;
+  #assert m[0].at_peak_slots == 19 && m[0].at_peak_count == 5 && m[0].at_peak[0].slots == 5 && m[0].at_peak[4].origin.offset == 30 && m[0].at_failure_count == 0;
+  m[0].where_loc = AG_Loc.{line = 1, offset = 50};
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], s6, 2) == EV_ERR_SLOTS;
+  #assert m[0].at_failure_count == 5 && m[0].at_failure[0].slots == 6 && m[0].slots == 19;
+  // Test slot_limit = 32 (step = 32 / 32 == 1) AND slot_limit = 64 (step = 2) AND zero-slot take_slots
+  m[0].slot_limit = 32;
+  EVM_reset_peaks(m[..], st[..], ht[..]);
+  #assert EVM_take_slots(m[..], st[..], ht[..], 6) && m[0].at_peak_slots == 25 && m[0].snapshot_from == 26;
+  m[0].snapshot_from = 25;
+  m[0].where_loc = AG_Loc.{offset = 777};
+  #assert EVM_take_slots(m[..], st[..], ht[..], 0) && m[0].snapshot_from == 25;
+  m[0].slots -= 6;
+  m[0].slot_limit = 64;
+  EVM_reset_peaks(m[..], st[..], ht[..]);
+  #assert m[0].at_peak_count == 0 && m[0].at_peak_slots == 0 && m[0].snapshot_from == 0;
+  // Exact threshold hit: slot_limit=64 -> threshold=49; 19 + 30 == 49!
+  m[0].where_loc = AG_Loc.{line = 1, offset = 50};
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], s6, 30) == EV_OK;
+  #assert m[0].at_peak_slots == 49 && m[0].snapshot_from == 51 && m[0].at_peak[0].slots == 34;
+  // Below snapshot_from (50 < 51) does not re-snapshot
+  s8_fail := ifx EVM_take_slots(m[..], st[..], ht[..], 1) then EV_OK else EV_ERR_SLOTS;
+  #assert s8_fail == EV_OK && m[0].peak_slots == 50 && m[0].at_peak_slots == 49;
+  strs0: [1]EVM_Str;
+  EVM_dec_storage(m[..], st[..], sl[..], strs0[..], s8);
+}
+
+#test "slot recycling, splitting, strings, push/resize, and stand-in release" {
+  m: [1]EVM_Mem;
+  m[0] = EVM_Mem.{slot_limit = 100, container_limit = 20, string_limit = 20};
+  st: [8]EVM_Storage;
+  sl: [16]EVM_Val;
+  strs: [6]EVM_Str;
+  sb: [24]u8;
+  ht: [8]EVM_Holder;
+
+  // Invalid bounds checks
+  #assert EVM_stand_in(m[..], st[..], ht[..], 0, 0, AG_Loc.{}, 0) == -EV_ERR_INVALID;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], 0, 1) == EV_ERR_INVALID;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], 1, -1) == EV_ERR_INVALID;
+  #assert EVM_push(m[..], st[..], sl[..], strs[..], ht[..], 0, EVM_Val.{}) == EV_ERR_INVALID;
+  #assert EVM_resize_zero(m[..], st[..], sl[..], ht[..], 0, 1, 1) == EV_ERR_INVALID;
+  #assert EVM_resize_zero(m[..], st[..], sl[..], ht[..], 1, -1, 1) == EV_ERR_INVALID;
+
+  // Physical storage table exhaustion
+  m_tiny: [1]EVM_Mem;
+  m_tiny[0] = EVM_Mem.{};
+  st_tiny: [2]EVM_Storage;
+  #assert EVM_new_storage(m_tiny[..], st_tiny[..], ht[..], AG_Loc.{}, 0) == 1;
+  #assert EVM_new_storage(m_tiny[..], st_tiny[..], ht[..], AG_Loc.{}, 0) == -EV_ERR_INVALID;
+  #assert EVM_stand_in(m_tiny[..], st_tiny[..], ht[..], 1, 0, AG_Loc.{}, 0) == -EV_ERR_INVALID;
+
+  // Slot LIFO pop, non-LIFO free list, middle unlink, split, exact fit, and physical exhaustion rollback
+  a := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  b := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  c := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  d := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  #assert EVM_resize_zero(m[..], st[..], sl[..], ht[..], a, 0, 1) == EV_OK && st[a].cap == 0 && st[a].len == 0;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], a, 0) == EV_OK && st[a].cap == 0;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], a, 2) == EV_OK;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], a, 2) == EV_OK && st[a].cap == 2;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], b, 6) == EV_OK;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], c, 2) == EV_OK;
+  // LIFO pop of c (off=8, cap=2 == slot_bump=10 -> slot_bump=8)
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], c);
+  #assert m[0].slot_bump == 8 && m[0].slots == 8;
+  // Re-allocate c (recycles storage node) and push b + a onto free_slot_head in non-LIFO order
+  c = EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], c, 2) == EV_OK;
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], b); // free_slot_head: off=2(cap=6)
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], a); // free_slot_head: off=0(cap=2) -> off=2(cap=6)
+  // Request 4 slots on d: skips off=0(cap=2), unlinks middle off=2(cap=6) and splits rem=2 at off=6!
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], d, 4) == EV_OK && st[d].off == 2 && m[0].free_slot_head == 6 && sl[6].count == 2;
+  // Split rem == 1 (off=6(cap=2) -> take 1, leaves rem=1 at off=7), then take 1 exact!
+  a = EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  b = EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  #assert EVM_resize_zero(m[..], st[..], sl[..], ht[..], a, 1, 7) == EV_OK && st[a].off == 6 && sl[6].type == 7 && m[0].free_slot_head == 7 && sl[7].count == 1;
+  #assert EVM_resize_zero(m[..], st[..], sl[..], ht[..], b, 1, 8) == EV_OK && st[b].off == 7 && sl[7].type == 8 && m[0].free_slot_head == 0;
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], b);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], a);
+  // Reuse off=7(cap=1) doesn't fit 2 -> skips to off=0(cap=2) exact-fit!
+  a = EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  sl[0].type = 99;
+  sl[1].type = 99;
+  #assert EVM_resize_zero(m[..], st[..], sl[..], ht[..], a, 2, 7) == EV_OK && st[a].off == 0 && st[a].len == 2;
+  #assert sl[0].type == 7 && sl[1].type == 7;
+  // Consume remaining free block at off=6..7 so free_slot_head is empty before bump test
+  e1 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  e2 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], e1, 1) == EV_OK;
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], e2, 1) == EV_OK;
+  b = EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  #assert EVM_resize_zero(m[..], st[..], sl[..], ht[..], b, 95, 7) == EV_ERR_SLOTS;
+  // Exact bump-end allocation (slot_bump=10, sl.count=16 -> 6 slots fit!)
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], b, 6) == EV_OK && m[0].slot_bump == 16;
+  // Physical sl[16] exhaustion rollback
+  #assert EVM_reserve(m[..], st[..], sl[..], ht[..], c, 3) == EV_ERR_INVALID && m[0].slots == 16;
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], e1);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], e2);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], b);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], a);
+  // Push growth 0 -> 1 -> 2 -> 4 (verifying copied elements [0..2]) and stand-in release
+  a = EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  #assert EVM_push(m[..], st[..], sl[..], strs[..], ht[..], a, EVM_Val.{type = 1, bits = 10}) == EV_OK && st[a].cap == 1;
+  #assert EVM_push(m[..], st[..], sl[..], strs[..], ht[..], a, EVM_Val.{type = 1, bits = 11}) == EV_OK && st[a].cap == 2;
+  #assert EVM_push(m[..], st[..], sl[..], strs[..], ht[..], a, EVM_Val.{type = 1, bits = 12}) == EV_OK && st[a].cap == 4;
+  #assert st[a].len == 3 && sl[st[a].off].bits == 10 && sl[st[a].off + 1].bits == 11 && sl[st[a].off + 2].bits == 12;
+  m[0].peak_containers = 3;
+  si_zero := EVM_stand_in(m[..], st[..], ht[..], 2, 0, AG_Loc.{}, 0);
+  #assert si_zero > 0 && m[0].slots == 10 && m[0].peak_containers == 5;
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], si_zero);
+  si_one := EVM_stand_in(m[..], st[..], ht[..], 1, 1, AG_Loc.{}, 0);
+  #assert si_one > 0 && m[0].slots == 11;
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], si_one);
+  si := EVM_stand_in(m[..], st[..], ht[..], 3, 5, AG_Loc.{}, 0);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], si);
+  #assert m[0].slot_bump > 0;
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], a);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], c);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], d);
+  #assert m[0].slots == 0 && m[0].containers == 0 && m[0].slot_bump == 0 && m[0].free_slot_head == -1;
+  // Stand-in releasing last slots resets slot_bump & free_slot_head
+  m[0].slot_bump = 5;
+  m[0].free_slot_head = 3;
+  m[0].free_storage_head = 0;
+  m[0].storage_bump = 1;
+  si0 := EVM_stand_in(m[..], st[..], ht[..], 1, 4, AG_Loc.{}, 0);
+  EVM_inc_storage(st[..], 0);
+  EVM_inc_storage(st[..], 1);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], 1);
+  #assert st[1].rc == 1 && m[0].slots == 4;
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], si0);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], 0);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], si0);
+  #assert m[0].slots == 0 && m[0].containers == 0 && m[0].slot_bump == 0 && m[0].free_slot_head == -1;
+
+  // Test prev == 1 in live_head unlink (head=1 -> 2, unlink 2!) + cap == 0 storage release while slots > 0
+  m[0].free_storage_head = 0;
+  m[0].storage_bump = 1;
+  u2 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  u2 = EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], 1); // frees sid=1
+  _ = EVM_reserve(m[..], st[..], sl[..], ht[..], u2, 2);
+  sl[0].count = 777;
+  u1 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0); // sid=1 is now head, u2(sid=2) has live_prev == 1!
+  #assert u1 == 1 && st[u2].live_prev == 1;
+  // Also test cap == 0 release while slots > 0 (must NOT clobber sl[0]!)
+  u3 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], u3);
+  #assert sl[0].count == 777;
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], u2); // unlinks u2 with prev == 1!
+  #assert m[0].live_head == 1 && st[1].live_next == 0;
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], u1); // cap == 0 storage release!
+  #assert m[0].slots == 0 && m[0].containers == 0;
+
+  // Strings: limits, zero-len, LIFO pop, non-LIFO sized reuse, and full drain on zero
+  m[0].str_bump = 1;
+  m[0].free_str_head = 0;
+  m[0].free_sized_str_head = 0;
+  #assert EVM_new_str(m[..], strs[..], sb[..], -1) == -EV_ERR_INVALID;
+  #assert EVM_new_str(m[..], strs[..], sb[..], 21) == -EV_ERR_STRINGS;
+  m[0].string_limit = 30;
+  #assert EVM_new_str(m[..], strs[..], sb[..], 25) == -EV_ERR_INVALID && m[0].string_bytes == 0;
+  for i: 0..<24 { sb[i] = 88; }
+  s_a := EVM_new_str(m[..], strs[..], sb[..], 3); // sid == 1!
+  s_zero := EVM_new_str(m[..], strs[..], sb[..], 0); // sid == 2!
+  #assert s_a == 1 && s_zero == 2 && sb[0] == 0 && sb[2] == 0 && m[0].string_peak_bytes == 3;
+  EVM_inc_str(strs[..], 0);
+  EVM_inc_str(strs[..], 1);
+  EVM_dec_val(m[..], st[..], sl[..], strs[..], EVM_Val.{str_id = 0});
+  EVM_dec_val(m[..], st[..], sl[..], strs[..], EVM_Val.{str_id = 1});
+  #assert strs[1].rc == 1;
+  s_b := EVM_new_str(m[..], strs[..], sb[..], 6);
+  s_c := EVM_new_str(m[..], strs[..], sb[..], 4);
+  s_d := EVM_new_str(m[..], strs[..], sb[..], 11); // exact fit: 3+6+4+11 == 24!
+  #assert s_b == 3 && s_c == 4 && s_d == 5 && m[0].str_byte_bump == 24 && m[0].string_peak_bytes == 24;
+  #assert EVM_new_str(m[..], strs[..], sb[..], 0) == -EV_ERR_INVALID; // strs[6] full!
+  EVM_dec_str(m[..], strs[..], s_d); // LIFO pop of s_d -> str_byte_bump == 13!
+  EVM_dec_str(m[..], strs[..], s_d); // rc == 0 guard!
+  #assert strs[s_d].rc == 0 && strs[s_d].next_free == 0 && m[0].str_byte_bump == 13 && m[0].free_str_head == s_d;
+  EVM_dec_str(m[..], strs[..], s_zero); // cap == 0 free_str_head path (s_zero=2 -> s_d=5)
+  sb[strs[s_b].off] = 99;
+  sb[strs[s_b].off + 4] = 99;
+  EVM_dec_str(m[..], strs[..], s_b); // free_sized_str_head: s_b(cap=6)
+  EVM_dec_val(m[..], st[..], sl[..], strs[..], EVM_Val.{str_id = 1}); // s_a(sid=1, cap=3) -> s_b(cap=6)!
+  // Verify n == 0 does NOT steal a sized buffer from free_sized_str_head (s_a=1 stays in free_sized_str_head!)
+  s_z2 := EVM_new_str(m[..], strs[..], sb[..], 0);
+  #assert s_z2 == 2 && m[0].free_sized_str_head == 1;
+  EVM_dec_str(m[..], strs[..], s_z2);
+  m[0].string_peak_bytes = 4;
+  // Reuse cur == 1 with n == 1 (kills cur >= 1 && n > 0 boundaries + strs[cur].len = n)!
+  s_head := EVM_new_str(m[..], strs[..], sb[..], 1);
+  #assert s_head == 1 && m[0].free_sized_str_head == s_b && strs[s_head].next_free == 0 && m[0].string_bytes == 5 && m[0].string_peak_bytes == 5;
+  EVM_dec_str(m[..], strs[..], s_head); // string_bytes: 5 - 1 == 4 (proves strs[1].len was set to 1, not 3!), puts sid=1 back in free_sized_str_head!
+  #assert m[0].string_bytes == 4 && m[0].free_sized_str_head == 1;
+  s_re := EVM_new_str(m[..], strs[..], sb[..], 6); // skips s_a(3), reuses s_b(6) with prev!=0 & zeroes [0..5]!
+  #assert s_re == s_b && strs[1].next_free == 0 && sb[strs[s_re].off] == 0 && sb[strs[s_re].off + 4] == 0 && m[0].string_peak_bytes == 10;
+  EVM_dec_str(m[..], strs[..], s_re); // s_b(3) -> s_a(1) in free_sized_str_head!
+  EVM_dec_str(m[..], strs[..], s_c); // string_bytes hits 0 -> drains BOTH s_b(3) and s_a(1) into free_str_head!
+  #assert m[0].string_bytes == 0 && m[0].str_byte_bump == 0 && m[0].free_sized_str_head == 0;
+  // Allocate ALL 5 string slots (strs[1..5]) and verify distinct IDs (bitmask 0x3E) + rc < 0 guard!
+  strs[1].rc = -1;
+  EVM_dec_str(m[..], strs[..], 1);
+  #assert strs[1].rc == -1;
+  strs[1].rc = 0;
+  seen: u32 = 0;
+  for k: 0..<5 {
+    got_sid := EVM_new_str(m[..], strs[..], sb[..], 1);
+    #assert got_sid >= 1;
+    seen |= cast(u32)1 << cast(u32)got_sid;
+  }
+  #assert seen == 0x3E;
+  for k: 1..<6 { EVM_dec_str(m[..], strs[..], k); }
+
+  // Bounded 16-probe free-list scan: 16th node (idx 15) hits, 17th node (idx 16) falls back to bump!
+  slp: [48]EVM_Val;
+  mp := [1]EVM_Mem.[EVM_Mem.{slot_bump = 40, free_slot_head = 0}];
+  for k: 0..<16 { slp[k] = EVM_Val.{offset = k + 1, count = 1}; }
+  slp[16] = EVM_Val.{offset = -1, count = 4};
+  #assert EVM_alloc_slots_raw(mp[..], slp[..], 4) == 40 && mp[0].slot_bump == 44;
+  slp[15] = EVM_Val.{offset = -1, count = 4};
+  #assert EVM_alloc_slots_raw(mp[..], slp[..], 4) == 15 && mp[0].slot_bump == 44 && slp[14].offset == -1;
+}
+
+#test "iterative deep chain release and cycle reclamation" #steps 200000 {
+  m: [1]EVM_Mem;
+  m[0] = EVM_Mem.{slot_limit = 500, container_limit = 500, string_limit = 1000};
+  st: [70]EVM_Storage;
+  sl: [70]EVM_Val;
+  strs: [4]EVM_Str;
+  sb: [16]u8;
+  ht: [8]EVM_Holder;
+
+  // 64-deep chain released iteratively via EVM_dec_storage without recursion
+  chain := 0;
+  s_txt := EVM_new_str(m[..], strs[..], sb[..], 3);
+  for i: 0..<64 {
+    nxt := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{offset = i}, 0);
+    _ = EVM_reserve(m[..], st[..], sl[..], ht[..], nxt, 1);
+    v := EVM_Val.{type = 1, agg_id = chain, str_id = ifx i == 0 then s_txt else 0};
+    _ = EVM_push(m[..], st[..], sl[..], strs[..], ht[..], nxt, v);
+    if chain > 0 { EVM_dec_storage(m[..], st[..], sl[..], strs[..], chain); }
+    chain = nxt;
+  }
+  EVM_dec_str(m[..], strs[..], s_txt);
+  #assert m[0].containers == 64 && m[0].slots == 64 && m[0].string_bytes == 3;
+  EVM_dec_val(m[..], st[..], sl[..], strs[..], EVM_Val.{agg_id = chain});
+  #assert m[0].containers == 0 && m[0].slots == 0 && m[0].string_bytes == 0 && m[0].live_count == 0;
+
+  // 64-node cycle reclaimed cleanly by EVM_clear_cycles, plus externally retained root & multi-child pending queue
+  root := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  c1 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  c2 := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(m[..], st[..], sl[..], strs[..], ht[..], root, EVM_Val.{agg_id = c1});
+  _ = EVM_push(m[..], st[..], sl[..], strs[..], ht[..], root, EVM_Val.{agg_id = c2});
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], c1);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], c2);
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], root);
+  #assert m[0].containers == 0 && m[0].slots == 0;
+
+  m[0].free_storage_head = 0;
+  m[0].storage_bump = 1;
+  first := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+  #assert first == 1;
+  _ = EVM_reserve(m[..], st[..], sl[..], ht[..], first, 2);
+  cur := first;
+  for i: 1..<64 {
+    nxt := EVM_new_storage(m[..], st[..], ht[..], AG_Loc.{}, 0);
+    _ = EVM_reserve(m[..], st[..], sl[..], ht[..], nxt, 1);
+    _ = EVM_push(m[..], st[..], sl[..], strs[..], ht[..], nxt, EVM_Val.{agg_id = cur});
+    if cur != first { EVM_dec_storage(m[..], st[..], sl[..], strs[..], cur); }
+    cur = nxt;
+  }
+  _ = EVM_push(m[..], st[..], sl[..], strs[..], ht[..], first, EVM_Val.{});
+  _ = EVM_push(m[..], st[..], sl[..], strs[..], ht[..], first, EVM_Val.{agg_id = cur});
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], cur);
+  // Keep `first` externally retained (rc == 2: external + cycle back-edge) across EVM_clear_cycles!
+  #assert m[0].containers == 64 && m[0].live_count == 64;
+  EVM_clear_cycles(m[..], st[..], sl[..], strs[..]);
+  #assert m[0].containers == 1 && st[first].rc == 1 && st[first].len == 0 && st[first].pin_next == 0;
+  EVM_dec_storage(m[..], st[..], sl[..], strs[..], first);
+  #assert m[0].containers == 0 && m[0].slots == 0 && m[0].live_count == 0 && m[0].live_head == 0;
+}

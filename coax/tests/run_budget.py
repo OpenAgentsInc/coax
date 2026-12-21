@@ -151,7 +151,7 @@ class RunBudgetTests(unittest.TestCase):
         # stage-zero seeds. ASan/UBSan detect invalid lifetime accounting.
         directory = Path(self.tmp.name)
         objects = []
-        for name in ('budget', 'check-domains', 'mutation-schedule', 'profiles', 'lexer', 'parser', 'checker', 'sources', 'errors-pass', 'verify-pass', 'jobs-pass', 'trap-elide', 'cli-args-pass', 'diagnostics-pass', 'emit-c-pass'):
+        for name in ('budget', 'check-domains', 'mutation-schedule', 'profiles', 'lexer', 'parser', 'checker', 'sources', 'errors-pass', 'verify-pass', 'jobs-pass', 'trap-elide', 'cli-args-pass', 'diagnostics-pass', 'emit-c-pass', 'eval-pass'):
             obj = directory / (name + '.o')
             subprocess.run(['cc', '-std=c11', '-O1', '-g', '-fsanitize=address,undefined',
                             '-c', str(ROOT / 'bootstrap' / (name + '.c')), '-o', str(obj)],

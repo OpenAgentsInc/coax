@@ -159,6 +159,7 @@ struct CheckInput {
   // loaded unit is the one that claims the module.
   std::vector<coax_t_CK_Load> loads;
   std::unordered_set<int64_t> syscall_ids;
+  std::vector<Type> type_objects;
   zvec<coax_t_AG_Node> ag_nodes;
   zvec<coax_t_AG_Type> ag_types;
 };
@@ -185,6 +186,10 @@ void file_ag_sync_expr(File *file, const Expr *e) {
   memcpy(&an.floating, &e->float_value, 8);
   if (e->kind == ExprKind::string_lit) an.name = {e->text.data, e->text.count};
   if (e->negative) an.flags |= 4ull; else an.flags &= ~4ull;
+}
+Type file_ag_type(const File *file, int64_t tid) {
+  if (!file || !file->check_input || tid < 0 || (size_t)tid >= file->check_input->type_objects.size()) return &T_INVALID;
+  return file->check_input->type_objects[(size_t)tid];
 }
 static std::vector<const File *> g_ag_files;
 static inline void ag_push_file(const File *file) {
@@ -561,6 +566,7 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
     if(nodes[(size_t)id].kind==COAX_CK_Tag_struct_){auto *d=checked_ref<StructDecl>(objects,id);d->end=d->origin->end;if(d->linear)file->has_linear=true;if(d->invariants.count>0)file->has_contracts=true;if(!d->generic)structs.push_back(d);continue;}
     auto *p=checked_ref<ProcDecl>(objects,id);const auto *o=p->origin;p->end=o->end;p->inline_c=o->inline_c;p->authority=nodes[(size_t)id].origin==id?false:o->authority;p->root_source=nodes[(size_t)id].origin==id?false:o->root_source;p->check_unit=nodes[(size_t)id].origin==id?false:o->check_unit;if(!p->ref_of&&o->ref_of)p->ref_of=o->ref_of;const auto *so=o;while(so&&so->origin&&so->origin!=so)so=so->origin;if(nodes[(size_t)id].origin!=id&&!p->has_stack_bound&&so&&so->has_stack_bound){p->has_stack_bound=true;p->stack_bound=so->stack_bound;p->stack_bound_loc=so->stack_bound_loc;file->has_stack_bounds=true;}if(p->prove){file->has_prove=true;file->has_contracts=true;file->has_verification_contracts=true;}if(p->no_traps||p->total||p->decreases.count>0)file->has_verification_contracts=true;concrete.push_back(p);}
   file->procs=to_slice(arena,concrete);file->generics=to_slice(arena,generic);file->structs=to_slice(arena,structs);file->generic_structs=to_slice(arena,templates);
+  input->type_objects.assign(types.begin(),types.end());
   auto ag_cstr=[&](Str s)->coax_string{return {s.data,s.count};};
   auto ag_rebase=[&](coax_string s)->coax_string{
     if(!s.count)return {nullptr,0};

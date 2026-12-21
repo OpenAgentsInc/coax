@@ -1,0 +1,1905 @@
+// Deterministic property sampling (#forall / #cases / #seed), value cloning,
+// counterexample formatting, and #test regression reproducer generation (R25, #34).
+#authority;
+
+#load "memory.coax";
+#load "ops.coax";
+
+EVS_Buf :: struct {
+  pos: int;
+  overflow: bool;
+}
+
+EVS_rng_init :: (seed: u64) -> u64 #pure {
+  return ifx seed != 0 then seed else 0x9E3779B97F4A7C15;
+}
+
+EVS_rng_next :: (state: []u64) -> u64 #effects(reads, writes, traps) {
+  z := add_wrap(state[0], 0x9E3779B97F4A7C15);
+  state[0] = z;
+  z = mul_wrap(z ^ (z >> 30), 0xBF58476D1CE4E5B9);
+  z = mul_wrap(z ^ (z >> 27), 0x94D049BB133111EB);
+  return z ^ (z >> 31);
+}
+
+EVS_rng_bounded :: (state: []u64, n: u64) -> u64 #effects(reads, writes, traps) {
+  if n == 0 { return 0; }
+  return EVS_rng_next(state) % n;
+}
+
+EVS_default_seed :: (name: string) -> u64 #effects(reads, writes, traps) {
+  h: u64 = 14695981039346656037;
+  for c: name {
+    h = mul_wrap(h ^ cast(u64)c, 1099511628211);
+  }
+  return ifx h != 0 then h else 0x517CC1B727220A95; // mutant: equivalent (FNV-1a 64-bit has no short ASCII zero preimage; guard preserves total non-zero seed contract)
+}
+
+EVS_can_sample_type :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  root_tid: int,
+  vis: []bool,
+  stack: []int
+) -> bool #effects(reads, writes, traps) {
+  if vis.count < types.count || stack.count <= 0 {
+    return false;
+  }
+  for i: 0..<types.count { vis[i] = false; }
+  stack[0] = root_tid;
+  sp := 1;
+  while sp > 0 {
+    sp -= 1;
+    tid := AG_physical_type(types, stack[sp]);
+    if tid == 0 { return false; }
+    if vis[tid] { continue; }
+    vis[tid] = true;
+    t := types[tid];
+    k := t.kind;
+    if k == AG_KIND_BOOL || k == AG_KIND_INTEGER || k == AG_KIND_FLOATING || k == AG_KIND_STRING {
+      continue;
+    }
+    if k == AG_KIND_ENUM {
+      if t.decl == 0 || nodes[t.decl].head == 0 { return false; }
+      continue;
+    }
+    if k == AG_KIND_ARRAY {
+      if t.length < 1 || t.length > 4096 { return false; }
+      stack[sp] = t.elem;
+      sp += 1;
+      continue;
+    }
+    if k == AG_KIND_VIEW || k == AG_KIND_OPTIONAL {
+      stack[sp] = t.elem;
+      sp += 1;
+      continue;
+    }
+    if k == AG_KIND_STRUCT {
+      if t.decl == 0 || AG_has_flag(nodes[t.decl].flags, AG_F_LINEAR_DECL) { return false; }
+      f := nodes[t.decl].head;
+      while f > 0 {
+        if sp >= stack.count { return false; }
+        stack[sp] = nodes[f].type;
+        sp += 1;
+        f = nodes[f].next;
+      }
+      continue;
+    }
+    if k == AG_KIND_UNION {
+      if t.decl == 0 || AG_has_flag(nodes[t.decl].flags, AG_F_LINEAR_DECL) || nodes[t.decl].head == 0 {
+        return false;
+      }
+      vr := nodes[t.decl].head;
+      while vr > 0 {
+        vt := nodes[vr].type;
+        if vt > 0 && types[vt].kind != AG_KIND_VOID {
+          if sp >= stack.count { return false; }
+          stack[sp] = vt;
+          sp += 1;
+        }
+        vr = nodes[vr].next;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+EVS_value_is_zero :: (
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  v: EVM_Val
+) -> bool #effects(reads, traps) {
+  if v.type == 0 { return true; }
+  pt := AG_physical_type(types, v.type);
+  k := types[pt].kind;
+  if k == AG_KIND_BOOL || k == AG_KIND_INTEGER { return v.bits == 0; }
+  if k == AG_KIND_FLOATING { return v.f_bits == 0; }
+  if k == AG_KIND_STRING { return v.count == 0; }
+  if k == AG_KIND_OPTIONAL { return v.sum_tag == 0; }
+  if k == AG_KIND_ARRAY && v.agg_id != 0 {
+    s := storages[v.agg_id];
+    for i: 0..<s.len {
+      if !EVS_value_is_zero(types, storages, slots_buf, slots_buf[s.off + i]) { return false; }
+    }
+    return true;
+  }
+  return false;
+}
+
+EVS_is_owned_agg :: (k: u8) -> bool #pure {
+  return k == AG_KIND_ARRAY || k == AG_KIND_STRUCT || k == AG_KIND_UNION || k == AG_KIND_RESULT || k == AG_KIND_OPTIONAL;
+}
+
+EVS_clone_val :: (
+  types: [] const AG_Type,
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  strs: []EVM_Str,
+  ht: []EVM_Holder,
+  v: EVM_Val,
+  origin: AG_Loc,
+  origin_proc: int,
+  err_out: []int
+) -> EVM_Val #effects(reads, writes, traps) {
+  if err_out[0] != EV_OK || v.type < 1 { return EVM_Val.{}; }
+  pt := AG_physical_type(types, v.type);
+  k := types[pt].kind;
+  if !EVS_is_owned_agg(k) {
+    EVM_inc_val(storages, strs, v);
+    return v;
+  }
+  if v.agg_id < 1 {
+    return EVM_Val.{type = v.type, sum_tag = v.sum_tag};
+  }
+  sid := EVM_new_storage(m, storages, ht, origin, origin_proc);
+  if sid < 1 {
+    err_out[0] = -sid;
+    return EVM_Val.{};
+  }
+  src_len := storages[v.agg_id].len;
+  rc := EVM_reserve(m, storages, slots_buf, ht, sid, src_len);
+  if rc != EV_OK {
+    EVM_dec_storage(m, storages, slots_buf, strs, sid);
+    err_out[0] = rc;
+    return EVM_Val.{};
+  }
+  for i: 0..<src_len {
+    child := EVS_clone_val(types, m, storages, slots_buf, strs, ht, slots_buf[storages[v.agg_id].off + i], origin, origin_proc, err_out);
+    if err_out[0] != EV_OK {
+      EVM_dec_storage(m, storages, slots_buf, strs, sid);
+      return EVM_Val.{};
+    }
+    slots_buf[storages[sid].off + i] = child;
+    storages[sid].len = i + 1;
+  }
+  return EVM_Val.{type = v.type, sum_tag = v.sum_tag, agg_id = sid};
+}
+
+EVS_deep_clone_probe_arg :: (
+  types: [] const AG_Type,
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  strs: []EVM_Str,
+  ht: []EVM_Holder,
+  v: EVM_Val,
+  origin: AG_Loc,
+  origin_proc: int,
+  err_out: []int
+) -> EVM_Val #effects(reads, writes, traps) {
+  if err_out[0] != EV_OK || v.type < 1 { return EVM_Val.{}; }
+  pt := AG_physical_type(types, v.type);
+  if types[pt].kind == AG_KIND_VIEW {
+    if v.agg_id < 1 || v.count <= 0 {
+      return EVM_Val.{type = v.type, count = v.count};
+    }
+    sid := EVM_new_storage(m, storages, ht, origin, origin_proc);
+    if sid < 1 {
+      err_out[0] = -sid;
+      return EVM_Val.{};
+    }
+    rc := EVM_reserve(m, storages, slots_buf, ht, sid, v.count);
+    if rc != EV_OK {
+      EVM_dec_storage(m, storages, slots_buf, strs, sid);
+      err_out[0] = rc;
+      return EVM_Val.{};
+    }
+    for k: 0..<v.count {
+      child := EVS_deep_clone_probe_arg(types, m, storages, slots_buf, strs, ht, slots_buf[storages[v.agg_id].off + v.offset + k], origin, origin_proc, err_out);
+      if err_out[0] != EV_OK {
+        EVM_dec_storage(m, storages, slots_buf, strs, sid);
+        return EVM_Val.{};
+      }
+      slots_buf[storages[sid].off + k] = child;
+      storages[sid].len = k + 1;
+    }
+    return EVM_Val.{type = v.type, agg_id = sid, count = v.count};
+  }
+  return EVS_clone_val(types, m, storages, slots_buf, strs, ht, v, origin, origin_proc, err_out);
+}
+
+EVS_sum_val :: (
+  types: [] const AG_Type,
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  strs: []EVM_Str,
+  ht: []EVM_Holder,
+  tid: int,
+  tag: u32,
+  has_payload: bool,
+  payload: EVM_Val,
+  origin: AG_Loc,
+  origin_proc: int,
+  err_out: []int
+) -> EVM_Val #effects(reads, writes, traps) {
+  _ = types;
+  if !has_payload {
+    return EVM_Val.{type = tid, sum_tag = tag};
+  }
+  sid := EVM_new_storage(m, storages, ht, origin, origin_proc);
+  if sid < 1 {
+    EVM_dec_val(m, storages, slots_buf, strs, payload);
+    err_out[0] = -sid;
+    return EVM_Val.{};
+  }
+  rc := EVM_reserve(m, storages, slots_buf, ht, sid, 1);
+  if rc != EV_OK {
+    EVM_dec_val(m, storages, slots_buf, strs, payload);
+    EVM_dec_storage(m, storages, slots_buf, strs, sid);
+    err_out[0] = rc;
+    return EVM_Val.{};
+  }
+  slots_buf[storages[sid].off] = payload;
+  storages[sid].len = 1;
+  return EVM_Val.{type = tid, sum_tag = tag, agg_id = sid};
+}
+
+EVS_sample_value :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  strs: []EVM_Str,
+  str_bytes: []u8,
+  ht: []EVM_Holder,
+  tid: int,
+  rng: []u64,
+  case_idx: u64,
+  origin: AG_Loc,
+  err_out: []int
+) -> EVM_Val #effects(reads, writes, traps) {
+  if err_out[0] != EV_OK || tid < 1 { return EVM_Val.{}; }
+  pt := AG_physical_type(types, tid);
+  t := types[pt];
+  k := t.kind;
+  if k == AG_KIND_BOOL {
+    return EVM_Val.{type = tid, bits = EVS_rng_next(rng) & 1};
+  }
+  if k == AG_KIND_ENUM {
+    mc := AG_list_count(nodes, nodes[t.decl].head, nodes.count);
+    pick := cast(int)EVS_rng_bounded(rng, cast(u64)mc);
+    cur := nodes[t.decl].head;
+    for _: 0..<pick { cur = nodes[cur].next; }
+    return EVM_Val.{type = tid, bits = nodes[cur].value};
+  }
+  if k == AG_KIND_INTEGER {
+    mode := EVS_rng_bounded(rng, 8);
+    if t.is_signed {
+      hi := cast(s64)((cast(u64)1 << cast(u32)(t.bits - 1)) - 1);
+      span_s := ifx t.bits == 8 || t.bits == 16 then hi else 1000000;
+      corners := [10]s64.[0, 1, -1, 2, -2, 100, 101, -100, 127, -128];
+      ext := [5]s64.[0, 1, -1, 2147483647, -2147483648];
+      v := ifx mode == 0 then corners[cast(int)EVS_rng_bounded(rng, 10)]
+           else ifx mode <= 3 then (cast(s64)EVS_rng_bounded(rng, cast(u64)(2 * span_s + 1)) - span_s)
+           else ifx (mode <= 6 || case_idx < 128) then (cast(s64)(EVS_rng_next(rng) % cast(u64)(ifx t.bits >= 64 then (cast(s64)1 << 40) else hi)) * (ifx (EVS_rng_next(rng) & 1) != 0 then cast(s64)1 else -1))
+           else (ifx (EVS_rng_next(rng) & 1) != 0 then ext[cast(int)EVS_rng_bounded(rng, 5)] else cast,trunc(s64)EVS_rng_next(rng));
+      if t.bits < 64 {
+        lo := -(cast(s64)1 << cast(u32)(t.bits - 1));
+        if v < lo { v = lo; } // mutant: equivalent (min/max clamp: v == lo assigns lo)
+        if v > hi { v = hi; } // mutant: equivalent (min/max clamp: v == hi assigns hi)
+      }
+      return EVM_Val.{type = tid, bits = EVO_canon_bits(t.bits, true, cast,trunc(u64)v)};
+    }
+    hi := ifx t.bits >= 64 then cast(u64)0xFFFFFFFFFFFFFFFF else (cast(u64)1 << cast(u32)t.bits) - 1;
+    b8 := [8]u64.[0, 1, 2, 127, 128, 254, 255, 255];
+    ucorn := [8]u64.[0, 1, 2, 100, 101, 255, 256, 65535];
+    cap := ifx t.bits == 64 then (cast(u64)1 << 40) else hi;
+    raw := ifx t.bits == 8 then (ifx mode <= 2 then b8[cast(int)EVS_rng_bounded(rng, 8)] else EVS_rng_bounded(rng, 256))
+           else ifx mode == 0 then (ucorn[cast(int)EVS_rng_bounded(rng, 8)] & hi)
+           else ifx (mode <= 5 || case_idx < 128) then EVS_rng_bounded(rng, cap + 1)
+           else (ifx (EVS_rng_next(rng) & 1) != 0 then hi else (EVS_rng_next(rng) & hi));
+    return EVM_Val.{type = tid, bits = raw};
+  }
+  if k == AG_KIND_FLOATING {
+    fm := EVS_rng_bounded(rng, 8);
+    fcorn := [8]u64.[0, 0x8000000000000000, f64_bits(1.0), f64_bits(-1.0), f64_bits(0.5), f64_bits(-0.5), f64_bits(100.0), f64_bits(-100.0)];
+    fb := ifx fm == 0 then fcorn[cast(int)EVS_rng_bounded(rng, 8)]
+          else ifx fm <= 5 then f64_bits((cast(f64)cast(s64)EVS_rng_bounded(rng, 200001) - 100000.0) / 16.0)
+          else f64_bits((cast(f64)cast(s64)EVS_rng_bounded(rng, 20000001) - 10000000.0) * 0.001);
+    return EVM_Val.{type = tid, f_bits = EVO_round_float_bits(t.bits == 32, fb)};
+  }
+  if k == AG_KIND_STRING {
+    slen := cast(int)EVS_rng_bounded(rng, 17);
+    if slen == 0 { return EVM_Val.{type = tid}; }
+    sid := EVM_new_str(m, strs, str_bytes, slen);
+    if sid < 1 {
+      err_out[0] = -sid;
+      return EVM_Val.{};
+    }
+    alpha := "ab01_xyz\n ";
+    for i: 0..<slen {
+      ch := ifx EVS_rng_bounded(rng, 4) == 0 then cast(u8)(32 + EVS_rng_bounded(rng, 95)) else alpha[cast(int)EVS_rng_bounded(rng, 10)];
+      str_bytes[strs[sid].off + i] = ch;
+    }
+    return EVM_Val.{type = tid, str_id = sid, count = slen};
+  }
+  if k == AG_KIND_ARRAY || k == AG_KIND_VIEW {
+    alen := ifx k == AG_KIND_ARRAY then t.length else cast(int)EVS_rng_bounded(rng, 17);
+    if alen == 0 { return EVM_Val.{type = tid}; }
+    sid := EVM_new_storage(m, storages, ht, origin, 0);
+    if sid < 1 { err_out[0] = -sid; return EVM_Val.{}; }
+    rc := EVM_reserve(m, storages, slots_buf, ht, sid, alen);
+    if rc != EV_OK { EVM_dec_storage(m, storages, slots_buf, strs, sid); err_out[0] = rc; return EVM_Val.{}; }
+    for i: 0..<alen {
+      el := EVS_sample_value(nodes, types, m, storages, slots_buf, strs, str_bytes, ht, t.elem, rng, case_idx, origin, err_out);
+      if err_out[0] != EV_OK { EVM_dec_storage(m, storages, slots_buf, strs, sid); return EVM_Val.{}; }
+      slots_buf[storages[sid].off + i] = el;
+      storages[sid].len = i + 1;
+    }
+    return EVM_Val.{type = tid, agg_id = sid, count = ifx k == AG_KIND_VIEW then alen else 0};
+  }
+  if k == AG_KIND_OPTIONAL {
+    if EVS_rng_bounded(rng, 4) == 0 { return EVM_Val.{type = tid, sum_tag = 0}; }
+    pay := EVS_sample_value(nodes, types, m, storages, slots_buf, strs, str_bytes, ht, t.elem, rng, case_idx, origin, err_out);
+    if err_out[0] != EV_OK { return EVM_Val.{}; }
+    return EVS_sum_val(types, m, storages, slots_buf, strs, ht, tid, 1, true, pay, origin, 0, err_out);
+  }
+  if k == AG_KIND_STRUCT {
+    sid := EVM_new_storage(m, storages, ht, origin, 0);
+    if sid < 1 { err_out[0] = -sid; return EVM_Val.{}; }
+    fc := AG_list_count(nodes, nodes[t.decl].head, nodes.count);
+    rc := EVM_reserve(m, storages, slots_buf, ht, sid, fc);
+    if rc != EV_OK { EVM_dec_storage(m, storages, slots_buf, strs, sid); err_out[0] = rc; return EVM_Val.{}; }
+    f := nodes[t.decl].head;
+    idx := 0;
+    while f >= 1 {
+      fv := EVS_sample_value(nodes, types, m, storages, slots_buf, strs, str_bytes, ht, nodes[f].type, rng, case_idx, origin, err_out);
+      if err_out[0] != EV_OK { EVM_dec_storage(m, storages, slots_buf, strs, sid); return EVM_Val.{}; }
+      slots_buf[storages[sid].off + idx] = fv;
+      idx += 1;
+      storages[sid].len = idx;
+      f = nodes[f].next;
+    }
+    return EVM_Val.{type = tid, agg_id = sid};
+  }
+  vc := AG_list_count(nodes, nodes[t.decl].head, nodes.count);
+  ord := cast(u32)EVS_rng_bounded(rng, cast(u64)vc);
+  vr := nodes[t.decl].head;
+  for _: 0..<cast(int)ord { vr = nodes[vr].next; }
+  vt := nodes[vr].type;
+  has_pay := types[vt].kind != AG_KIND_VOID;
+  pay := ifx has_pay then EVS_sample_value(nodes, types, m, storages, slots_buf, strs, str_bytes, ht, vt, rng, case_idx, origin, err_out) else EVM_Val.{};
+  if err_out[0] != EV_OK { return EVM_Val.{}; }
+  return EVS_sum_val(types, m, storages, slots_buf, strs, ht, tid, ord, has_pay, pay, origin, 0, err_out);
+}
+
+EVS_text_byte :: (
+  nodes: [] const AG_Node,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  strs: [] const EVM_Str,
+  str_bytes: [] const u8,
+  v: EVM_Val,
+  idx: int
+) -> u8 #effects(reads, traps) {
+  if v.agg_id >= 1 {
+    return cast,trunc(u8)slots_buf[storages[v.agg_id].off + v.offset + idx].bits;
+  }
+  if v.str_id >= 1 {
+    return str_bytes[strs[v.str_id].off + v.offset + idx];
+  }
+  return nodes[-v.str_id].name[v.offset + idx];
+}
+
+EVS_put_byte :: (out: []u8, st: []EVS_Buf, b: u8) #effects(reads, writes, traps) {
+  if st[0].pos >= out.count {
+    st[0].overflow = true;
+    return;
+  }
+  out[st[0].pos] = b;
+  st[0].pos += 1;
+}
+
+EVS_put_str :: (out: []u8, st: []EVS_Buf, s: string) #effects(reads, writes, traps) {
+  for c: s { EVS_put_byte(out, st, c); }
+}
+
+EVS_put_u64 :: (out: []u8, st: []EVS_Buf, v: u64) #effects(reads, writes, traps) {
+  if v == 0 {
+    EVS_put_byte(out, st, 48);
+    return;
+  }
+  tmp: [20]u8;
+  n := 0;
+  cur := v;
+  while cur != 0 {
+    tmp[n] = cast(u8)(48 + (cur % 10));
+    cur /= 10;
+    n += 1;
+  }
+  for j: 0..<n {
+    EVS_put_byte(out, st, tmp[n - 1 - j]);
+  }
+}
+
+EVS_put_s64 :: (out: []u8, st: []EVS_Buf, v: s64) #effects(reads, writes, traps) {
+  if v < 0 {
+    EVS_put_byte(out, st, 45);
+    EVS_put_u64(out, st, sub_wrap(0, cast,trunc(u64)v));
+    return;
+  }
+  EVS_put_u64(out, st, cast(u64)v);
+}
+
+EVS_escape_str_val :: (
+  out: []u8,
+  st: []EVS_Buf,
+  nodes: [] const AG_Node,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  strs: [] const EVM_Str,
+  str_bytes: [] const u8,
+  v: EVM_Val
+) #effects(reads, writes, traps) {
+  hex := "0123456789abcdef";
+  EVS_put_byte(out, st, 34);
+  for i: 0..<v.count {
+    c := EVS_text_byte(nodes, storages, slots_buf, strs, str_bytes, v, i);
+    if c == 34 { EVS_put_str(out, st, "\\\""); }
+    else if c == 92 { EVS_put_str(out, st, "\\\\"); }
+    else if c == 10 { EVS_put_str(out, st, "\\n"); }
+    else if c == 13 { EVS_put_str(out, st, "\\r"); }
+    else if c == 9 { EVS_put_str(out, st, "\\t"); }
+    else if c < 32 || c >= 127 {
+      EVS_put_str(out, st, "\\x");
+      EVS_put_byte(out, st, hex[cast(int)(c >> 4)]);
+      EVS_put_byte(out, st, hex[cast(int)(c & 15)]);
+    } else {
+      EVS_put_byte(out, st, c);
+    }
+  }
+  EVS_put_byte(out, st, 34);
+}
+
+EVS_escape_title :: (out: []u8, st: []EVS_Buf, s: string) #effects(reads, writes, traps) {
+  for c: s {
+    if c == 34 || c == 92 { EVS_put_byte(out, st, 92); }
+    if c == 10 || c == 13 { EVS_put_byte(out, st, 32); }
+    else { EVS_put_byte(out, st, c); }
+  }
+}
+
+EVS_fmt_float_show :: (out: []u8, st: []EVS_Buf, is_f32: bool, f_bits: u64) #effects(reads, writes, traps) {
+  if EVO_f64_bits_nan(f_bits) { EVS_put_str(out, st, "NaN"); return; }
+  if !EVO_f64_bits_finite(f_bits) {
+    EVS_put_str(out, st, ifx (f_bits >> 63) != 0 then "-Inf" else "Inf");
+    return;
+  }
+  if (f_bits & 0x7FFFFFFFFFFFFFFF) == 0 {
+    EVS_put_str(out, st, ifx (f_bits >> 63) != 0 then "-0.0" else "0.0");
+    return;
+  }
+  if (f_bits >> 63) != 0 { EVS_put_byte(out, st, 45); }
+  v := abs(f64_from_bits(f_bits));
+  exp10 := 0;
+  while v >= 1e16 { v /= 1e16; exp10 += 16; } // mutant: equivalent (at v == 1e16, sixteen /= 10 steps reach v == 1.0, exp10 += 16)
+  while v >= 10.0 { v /= 10.0; exp10 += 1; } // mutant: equivalent (at v == 10.0, sig == lim_carry normalizes /= 10, exp10 += 1)
+  while v < 1e-15 { v *= 1e16; exp10 -= 16; } // mutant: equivalent (at v == 1e-15, v *= 1e16 == 10.0 normalizes via lim_carry)
+  while v < 1.0 { v *= 10.0; exp10 -= 1; } // mutant: equivalent (at v == 1.0, v *= 10.0 == 10.0 normalizes via lim_carry)
+  prec := ifx is_f32 then 7 else 15;
+  scale := ifx is_f32 then 1000000.0 else 100000000000000.0;
+  lim_carry := ifx is_f32 then cast(u64)10000000 else cast(u64)1000000000000000;
+  sig := cast(u64)floor(v * scale + 0.5);
+  if sig >= lim_carry {
+    sig /= 10;
+    exp10 += 1;
+  }
+  digs: [16]u8;
+  for j: 0..<prec {
+    digs[prec - 1 - j] = cast(u8)(48 + (sig % 10));
+    sig /= 10;
+  }
+  kept := prec;
+  while kept > 1 && digs[kept - 1] == 48 { kept -= 1; } // mutant: equivalent (digs[0] >= '1' since v >= 1.0, so digs[0] != 48)
+  if exp10 >= -4 && exp10 < prec {
+    if exp10 < 0 {
+      EVS_put_str(out, st, "0.");
+      for _: 0..<(-1 - exp10) { EVS_put_byte(out, st, 48); }
+      for i: 0..<kept { EVS_put_byte(out, st, digs[i]); }
+      return;
+    }
+    int_digs := exp10 + 1;
+    for i: 0..<int_digs {
+      EVS_put_byte(out, st, ifx i < kept then digs[i] else cast(u8)48); // mutant: equivalent (digs[kept] == 48 by trailing-zero strip)
+    }
+    EVS_put_byte(out, st, 46);
+    if kept > int_digs {
+      for i: int_digs..<kept { EVS_put_byte(out, st, digs[i]); }
+    } else {
+      EVS_put_byte(out, st, 48);
+    }
+    return;
+  }
+  EVS_put_byte(out, st, digs[0]);
+  if kept > 1 {
+    EVS_put_byte(out, st, 46);
+    for i: 1..<kept { EVS_put_byte(out, st, digs[i]); }
+  }
+  EVS_put_byte(out, st, 101);
+  EVS_put_byte(out, st, ifx exp10 < 0 then cast(u8)45 else cast(u8)43); // mutant: equivalent (exp10 in [-4, prec) returned above, so |exp10| >= 5)
+  ae := ifx exp10 < 0 then -exp10 else exp10; // mutant: equivalent (exp10 in [-4, prec) returned above, so |exp10| >= 5)
+  if ae < 10 { EVS_put_byte(out, st, 48); }
+  EVS_put_u64(out, st, cast(u64)ae);
+}
+
+EVS_fmt_float_lit :: (out: []u8, st: []EVS_Buf, is_f32: bool, f_bits: u64) #effects(reads, writes, traps) {
+  canon := EVO_round_float_bits(is_f32, f_bits);
+  if canon == 0 {
+    EVS_put_str(out, st, ifx is_f32 then "0.0f32" else "0.0");
+    return;
+  }
+  if EVO_f64_bits_finite(canon) {
+    av := abs(f64_from_bits(canon));
+    if av >= 0.0001 && av < 1e12 {
+      mult: u64 = 1;
+      for dp: 0..<7 {
+        sc := cast(u64)floor(av * cast(f64)mult + 0.5);
+        cand := ifx (canon >> 63) != 0 then -(cast(f64)sc / cast(f64)mult) else (cast(f64)sc / cast(f64)mult);
+        if EVO_round_float_bits(is_f32, f64_bits(cand)) == canon {
+          if (canon >> 63) != 0 { EVS_put_byte(out, st, 45); }
+          EVS_put_u64(out, st, sc / mult);
+          EVS_put_byte(out, st, 46);
+          if dp == 0 {
+            EVS_put_byte(out, st, 48);
+          } else {
+            rem := sc % mult;
+            fdigs: [6]u8;
+            for j: 0..<dp {
+              fdigs[dp - 1 - j] = cast(u8)(48 + (rem % 10));
+              rem /= 10;
+            }
+            for j: 0..<dp { EVS_put_byte(out, st, fdigs[j]); }
+          }
+          if is_f32 { EVS_put_str(out, st, "f32"); }
+          return;
+        }
+        mult *= 10;
+      }
+    }
+  }
+  if is_f32 {
+    EVS_put_str(out, st, "f32_from_bits(");
+    EVS_put_u64(out, st, cast(u64)EVO_f64_to_f32_bits(canon));
+    EVS_put_byte(out, st, 41);
+    return;
+  }
+  EVS_put_str(out, st, "f64_from_bits(");
+  EVS_put_u64(out, st, canon);
+  EVS_put_byte(out, st, 41);
+}
+
+EVS_show_val :: (
+  out: []u8,
+  st: []EVS_Buf,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  strs: [] const EVM_Str,
+  str_bytes: [] const u8,
+  v: EVM_Val
+) #effects(reads, writes, traps) {
+  if v.type == 0 { EVS_put_str(out, st, "void"); return; }
+  pt := AG_physical_type(types, v.type);
+  t := types[pt];
+  k := t.kind;
+  if k == AG_KIND_BOOL {
+    EVS_put_str(out, st, ifx v.bits != 0 then "true" else "false");
+    return;
+  }
+  if k == AG_KIND_ENUM {
+    cur := nodes[t.decl].head;
+    while cur > 0 {
+      if nodes[cur].value == v.bits {
+        EVS_put_str(out, st, nodes[t.decl].name);
+        EVS_put_byte(out, st, 46);
+        EVS_put_str(out, st, nodes[cur].name);
+        return;
+      }
+      cur = nodes[cur].next;
+    }
+    if t.is_signed { EVS_put_s64(out, st, cast,trunc(s64)EVO_canon_bits(t.bits, true, v.bits)); }
+    else { EVS_put_u64(out, st, EVO_canon_bits(t.bits, false, v.bits)); }
+    return;
+  }
+  if k == AG_KIND_INTEGER {
+    if t.is_signed { EVS_put_s64(out, st, cast,trunc(s64)EVO_canon_bits(t.bits, true, v.bits)); }
+    else { EVS_put_u64(out, st, EVO_canon_bits(t.bits, false, v.bits)); }
+    return;
+  }
+  if k == AG_KIND_FLOATING {
+    EVS_fmt_float_show(out, st, t.bits == 32, v.f_bits);
+    return;
+  }
+  if k == AG_KIND_STRING {
+    EVS_escape_str_val(out, st, nodes, storages, slots_buf, strs, str_bytes, v);
+    return;
+  }
+  if k == AG_KIND_ARRAY || k == AG_KIND_VIEW {
+    EVS_put_byte(out, st, 91);
+    if v.agg_id != 0 {
+      cnt := ifx k == AG_KIND_VIEW then v.count else storages[v.agg_id].len;
+      base := storages[v.agg_id].off + (ifx k == AG_KIND_VIEW then v.offset else 0);
+      for i: 0..<cnt {
+        if i > 0 { EVS_put_str(out, st, ", "); }
+        EVS_show_val(out, st, nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[base + i]);
+      }
+    }
+    EVS_put_byte(out, st, 93);
+    return;
+  }
+  if k == AG_KIND_OPTIONAL {
+    if v.sum_tag == 0 { EVS_put_str(out, st, "null"); return; }
+    EVS_put_str(out, st, "some(");
+    EVS_show_val(out, st, nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[storages[v.agg_id].off]);
+    EVS_put_byte(out, st, 41);
+    return;
+  }
+  if k == AG_KIND_STRUCT {
+    EVS_put_str(out, st, types[v.type].name);
+    EVS_put_str(out, st, ".{");
+    if v.agg_id != 0 {
+      f := nodes[t.decl].head;
+      idx := 0;
+      while f > 0 {
+        if idx > 0 { EVS_put_str(out, st, ", "); }
+        EVS_put_str(out, st, nodes[f].name);
+        EVS_put_str(out, st, " = ");
+        EVS_show_val(out, st, nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[storages[v.agg_id].off + idx]);
+        idx += 1;
+        f = nodes[f].next;
+      }
+    }
+    EVS_put_byte(out, st, 125);
+    return;
+  }
+  if k == AG_KIND_UNION {
+    vr := nodes[t.decl].head;
+    for _: 0..<cast(int)v.sum_tag { vr = nodes[vr].next; }
+    EVS_put_str(out, st, types[v.type].name);
+    EVS_put_str(out, st, ".{");
+    EVS_put_str(out, st, nodes[vr].name);
+    if types[nodes[vr].type].kind != AG_KIND_VOID {
+      EVS_put_str(out, st, " = ");
+      EVS_show_val(out, st, nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[storages[v.agg_id].off]);
+    }
+    EVS_put_byte(out, st, 125);
+    return;
+  }
+  EVS_put_u64(out, st, v.bits);
+}
+
+EVS_coax_lit :: (
+  out: []u8,
+  st: []EVS_Buf,
+  setup_buf: []u8,
+  setup_st: []EVS_Buf,
+  tmp_id: []int,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  strs: [] const EVM_Str,
+  str_bytes: [] const u8,
+  v: EVM_Val
+) #effects(reads, writes, traps) {
+  if v.type == 0 { EVS_put_byte(out, st, 48); return; }
+  pt := AG_physical_type(types, v.type);
+  t := types[pt];
+  tname := types[v.type].name;
+  k := t.kind;
+  if k == AG_KIND_BOOL {
+    EVS_put_str(out, st, ifx v.bits != 0 then "true" else "false");
+    return;
+  }
+  if k == AG_KIND_ENUM {
+    cur := nodes[t.decl].head;
+    while cur > 0 {
+      if nodes[cur].value == v.bits {
+        EVS_put_str(out, st, nodes[t.decl].name);
+        EVS_put_byte(out, st, 46);
+        EVS_put_str(out, st, nodes[cur].name);
+        return;
+      }
+      cur = nodes[cur].next;
+    }
+    EVS_put_str(out, st, "cast(");
+    EVS_put_str(out, st, tname);
+    EVS_put_str(out, st, ") ");
+    EVS_put_u64(out, st, v.bits);
+    return;
+  }
+  if k == AG_KIND_INTEGER {
+    if t.is_signed {
+      sv := cast,trunc(s64)EVO_canon_bits(t.bits, true, v.bits);
+      min_s64: s64 = -9223372036854775807 - 1;
+      if sv == min_s64 {
+        EVS_put_str(out, st, "(-9223372036854775807 - 1)");
+      } else {
+        EVS_put_s64(out, st, sv);
+      }
+    } else {
+      EVS_put_u64(out, st, EVO_canon_bits(t.bits, false, v.bits));
+    }
+    return;
+  }
+  if k == AG_KIND_FLOATING {
+    EVS_fmt_float_lit(out, st, t.bits == 32, v.f_bits);
+    return;
+  }
+  if k == AG_KIND_STRING {
+    EVS_escape_str_val(out, st, nodes, storages, slots_buf, strs, str_bytes, v);
+    return;
+  }
+  if k == AG_KIND_ARRAY {
+    EVS_put_str(out, st, tname);
+    EVS_put_str(out, st, ".[");
+    if v.agg_id != 0 {
+      for i: 0..<storages[v.agg_id].len {
+        if i > 0 { EVS_put_str(out, st, ", "); }
+        EVS_coax_lit(out, st, setup_buf, setup_st, tmp_id, nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[storages[v.agg_id].off + i]);
+      }
+    }
+    EVS_put_byte(out, st, 93);
+    return;
+  }
+  if k == AG_KIND_VIEW {
+    id := tmp_id[0];
+    tmp_id[0] = id + 1;
+    ename := types[t.elem].name;
+    if v.count <= 0 || v.agg_id == 0 {
+      EVS_put_str(setup_buf, setup_st, "  coax_sbuf_");
+      EVS_put_u64(setup_buf, setup_st, cast(u64)id);
+      EVS_put_str(setup_buf, setup_st, ": [1] ");
+      EVS_put_str(setup_buf, setup_st, ename);
+      EVS_put_str(setup_buf, setup_st, ";\n");
+      EVS_put_str(out, st, "coax_sbuf_");
+      EVS_put_u64(out, st, cast(u64)id);
+      EVS_put_str(out, st, "[0..<0]");
+      return;
+    }
+    mark := st[0].pos;
+    for i: 0..<v.count {
+      if i > 0 { EVS_put_str(out, st, ", "); }
+      EVS_coax_lit(out, st, setup_buf, setup_st, tmp_id, nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[storages[v.agg_id].off + v.offset + i]);
+    }
+    end_pos := st[0].pos;
+    EVS_put_str(setup_buf, setup_st, "  coax_sbuf_");
+    EVS_put_u64(setup_buf, setup_st, cast(u64)id);
+    EVS_put_str(setup_buf, setup_st, ": [");
+    EVS_put_u64(setup_buf, setup_st, cast(u64)v.count);
+    EVS_put_str(setup_buf, setup_st, "] ");
+    EVS_put_str(setup_buf, setup_st, ename);
+    EVS_put_str(setup_buf, setup_st, " = [");
+    EVS_put_u64(setup_buf, setup_st, cast(u64)v.count);
+    EVS_put_str(setup_buf, setup_st, "] ");
+    EVS_put_str(setup_buf, setup_st, ename);
+    EVS_put_str(setup_buf, setup_st, ".[");
+    for p: mark..<end_pos { EVS_put_byte(setup_buf, setup_st, out[p]); }
+    EVS_put_str(setup_buf, setup_st, "];\n");
+    st[0].pos = mark;
+    EVS_put_str(out, st, "coax_sbuf_");
+    EVS_put_u64(out, st, cast(u64)id);
+    EVS_put_str(out, st, "[..]");
+    return;
+  }
+  if k == AG_KIND_OPTIONAL {
+    if v.sum_tag == 0 { EVS_put_str(out, st, "null"); return; }
+    EVS_put_str(out, st, "some(");
+    EVS_coax_lit(out, st, setup_buf, setup_st, tmp_id, nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[storages[v.agg_id].off]);
+    EVS_put_byte(out, st, 41);
+    return;
+  }
+  if k == AG_KIND_STRUCT {
+    EVS_put_str(out, st, tname);
+    EVS_put_str(out, st, ".{");
+    if v.agg_id != 0 {
+      f := nodes[t.decl].head;
+      idx := 0;
+      while f > 0 {
+        if idx > 0 { EVS_put_str(out, st, ", "); }
+        EVS_put_str(out, st, nodes[f].name);
+        EVS_put_str(out, st, " = ");
+        EVS_coax_lit(out, st, setup_buf, setup_st, tmp_id, nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[storages[v.agg_id].off + idx]);
+        idx += 1;
+        f = nodes[f].next;
+      }
+    }
+    EVS_put_byte(out, st, 125);
+    return;
+  }
+  if k == AG_KIND_UNION {
+    vr := nodes[t.decl].head;
+    for _: 0..<cast(int)v.sum_tag { vr = nodes[vr].next; }
+    EVS_put_str(out, st, tname);
+    EVS_put_str(out, st, ".{");
+    EVS_put_str(out, st, nodes[vr].name);
+    if types[nodes[vr].type].kind != AG_KIND_VOID {
+      EVS_put_str(out, st, " = ");
+      EVS_coax_lit(out, st, setup_buf, setup_st, tmp_id, nodes, types, storages, slots_buf, strs, str_bytes, slots_buf[storages[v.agg_id].off]);
+    }
+    EVS_put_byte(out, st, 125);
+    return;
+  }
+  EVS_put_byte(out, st, 48);
+}
+
+EVS_extract_body_source :: (
+  out: []u8,
+  st: []EVS_Buf,
+  src_text: string,
+  body_offset: int
+) #effects(reads, writes, traps) {
+  if body_offset < 0 {
+    EVS_put_str(out, st, "  #assert false;\n");
+    return;
+  }
+  pos := body_offset;
+  while pos < src_text.count && src_text[pos] != 123 { pos += 1; }
+  open_idx := pos;
+  depth := 0;
+  i := open_idx;
+  while i < src_text.count {
+    c := src_text[i];
+    if c == 47 && i + 1 < src_text.count && src_text[i + 1] == 47 { // mutant: equivalent (1->2 at i==count-2 leaves last two '//' bytes, neither '{' nor '}')
+      while i < src_text.count && src_text[i] != 10 { i += 1; }
+    } else if c == 47 && i + 1 < src_text.count && src_text[i + 1] == 42 { // mutant: equivalent (1->2 at i==count-2 leaves last two '/*' bytes, neither '{' nor '}')
+      i += 2;
+      while i + 1 < src_text.count && !(src_text[i] == 42 && src_text[i + 1] == 47) { i += 1; } // mutant: equivalent (1->2 at i==count-2 stops 1 byte before EOF where '*/' cannot start, exiting to #assert false)
+      i += 2;
+      continue;
+    } else if c == 34 {
+      i += 1;
+      while i < src_text.count && src_text[i] != 34 {
+        if src_text[i] == 92 { i += 1; }
+        i += 1;
+      }
+    } else if c == 123 {
+      depth += 1;
+    } else if c == 125 {
+      depth -= 1;
+      if depth == 0 {
+        lo := open_idx + 1;
+        hi := i;
+        while lo < hi && (src_text[lo] == 10 || src_text[lo] == 13) { lo += 1; } // mutant: equivalent (at lo == hi, src_text[hi] == '}' == 125)
+        while hi > lo && (src_text[hi - 1] == 32 || src_text[hi - 1] == 9 || src_text[hi - 1] == 10 || src_text[hi - 1] == 13) { // mutant: equivalent (at hi == lo, preceding loop stopped so hi - 1 is non-newline or '{')
+          hi -= 1;
+        }
+        if lo < hi {
+          EVS_put_str(out, st, "  ");
+          for k: lo..<hi { EVS_put_byte(out, st, src_text[k]); }
+          EVS_put_byte(out, st, 10);
+        }
+        return;
+      }
+    }
+    i += 1;
+  }
+  EVS_put_str(out, st, "  #assert false;\n");
+}
+
+EVS_format_tuple_cex :: (
+  out: []u8,
+  st: []EVS_Buf,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  strs: [] const EVM_Str,
+  str_bytes: [] const u8,
+  proc_id: int,
+  vals: [] const EVM_Val
+) #effects(reads, writes, traps) {
+  prm := nodes[proc_id].head;
+  idx := 0;
+  while prm > 0 && idx < vals.count {
+    if idx > 0 { EVS_put_str(out, st, ", "); }
+    EVS_put_str(out, st, nodes[prm].name);
+    EVS_put_str(out, st, " = ");
+    EVS_show_val(out, st, nodes, types, storages, slots_buf, strs, str_bytes, vals[idx]);
+    idx += 1;
+    prm = nodes[prm].next;
+  }
+}
+
+EVS_build_forall_repro :: (
+  out: []u8,
+  st: []EVS_Buf,
+  setup_buf: []u8,
+  binds_buf: []u8,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  strs: [] const EVM_Str,
+  str_bytes: [] const u8,
+  src_text: string,
+  check_id: int,
+  vals: [] const EVM_Val
+) #effects(reads, writes, traps) {
+  proc_id := nodes[check_id].a;
+  setup_st: [1]EVS_Buf;
+  binds_st: [1]EVS_Buf;
+  tmp_id: [1]int;
+  prm := nodes[proc_id].head;
+  idx := 0;
+  while prm > 0 && idx < vals.count {
+    EVS_put_str(binds_buf, binds_st[..], "  ");
+    EVS_put_str(binds_buf, binds_st[..], nodes[prm].name);
+    EVS_put_str(binds_buf, binds_st[..], ": ");
+    EVS_put_str(binds_buf, binds_st[..], types[nodes[prm].type].name);
+    EVS_put_str(binds_buf, binds_st[..], " = ");
+    EVS_coax_lit(binds_buf, binds_st[..], setup_buf, setup_st[..], tmp_id[..], nodes, types, storages, slots_buf, strs, str_bytes, vals[idx]);
+    EVS_put_str(binds_buf, binds_st[..], ";\n");
+    idx += 1;
+    prm = nodes[prm].next;
+  }
+  EVS_put_str(out, st, "#test \"regression: ");
+  EVS_escape_title(out, st, nodes[check_id].name);
+  EVS_put_str(out, st, "\" {\n");
+  for k: 0..<setup_st[0].pos { EVS_put_byte(out, st, setup_buf[k]); }
+  for k: 0..<binds_st[0].pos { EVS_put_byte(out, st, binds_buf[k]); }
+  body_id := nodes[proc_id].b;
+  body_off := ifx body_id > 0 then nodes[body_id].loc.offset else -1;
+  EVS_extract_body_source(out, st, src_text, body_off);
+  EVS_put_byte(out, st, 125);
+  if setup_st[0].overflow || binds_st[0].overflow { st[0].overflow = true; }
+}
+
+EVS_build_ref_of_repro :: (
+  out: []u8,
+  st: []EVS_Buf,
+  setup_buf: []u8,
+  args_buf: []u8,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  strs: [] const EVM_Str,
+  str_bytes: [] const u8,
+  proc_id: int,
+  vals: [] const EVM_Val
+) #effects(reads, writes, traps) {
+  setup_st: [1]EVS_Buf;
+  args_st: [1]EVS_Buf;
+  tmp_id: [1]int;
+  prm := nodes[proc_id].head;
+  idx := 0;
+  while prm > 0 && idx < vals.count {
+    if idx > 0 { EVS_put_str(args_buf, args_st[..], ", "); }
+    ptid := nodes[prm].type;
+    if types[AG_physical_type(types, ptid)].kind == AG_KIND_INTEGER && ptid != EVO_T_S64 {
+      EVS_put_str(args_buf, args_st[..], "cast(");
+      EVS_put_str(args_buf, args_st[..], types[ptid].name);
+      EVS_put_str(args_buf, args_st[..], ") ");
+    }
+    EVS_coax_lit(args_buf, args_st[..], setup_buf, setup_st[..], tmp_id[..], nodes, types, storages, slots_buf, strs, str_bytes, vals[idx]);
+    idx += 1;
+    prm = nodes[prm].next;
+  }
+  EVS_put_str(out, st, "#test \"regression: ");
+  EVS_escape_title(out, st, nodes[proc_id].name);
+  EVS_put_str(out, st, "\" {\n");
+  for k: 0..<setup_st[0].pos { EVS_put_byte(out, st, setup_buf[k]); }
+  ret_tid := nodes[proc_id].type;
+  if ret_tid > 0 && types[ret_tid].kind != AG_KIND_VOID {
+    EVS_put_str(out, st, "  _ := ");
+  } else {
+    EVS_put_str(out, st, "  ");
+  }
+  EVS_put_str(out, st, nodes[proc_id].name);
+  EVS_put_byte(out, st, 40);
+  for k: 0..<args_st[0].pos { EVS_put_byte(out, st, args_buf[k]); }
+  EVS_put_str(out, st, ");\n}");
+  if setup_st[0].overflow || args_st[0].overflow { st[0].overflow = true; }
+}
+
+EVS_int_shrink_zero :: (has_bounds: bool, dom_lo: s64, dom_hi: s64) -> s64 #pure {
+  if !has_bounds { return 0; }
+  m := ifx dom_hi < 0 then dom_hi else 0; // mutant: equivalent (min(dom_hi, 0): at dom_hi == 0 both branches equal 0)
+  return ifx dom_lo > m then dom_lo else m; // mutant: equivalent (max(dom_lo, m): at dom_lo == m both branches equal m)
+}
+
+EVS_int_shrink_pos :: (
+  bits: u16,
+  cur: s64,
+  has_bounds: bool,
+  dom_lo: s64,
+  dom_hi: s64,
+  ok_out: []bool
+) -> s64 #effects(writes, traps) {
+  if cur >= 0 {
+    ok_out[0] = false;
+    return 0;
+  }
+  min_s64: s64 = -9223372036854775807 - 1;
+  max_s64: s64 = 9223372036854775807;
+  t_hi := ifx bits >= 64 then max_s64 else (cast(s64)1 << cast(u32)(bits - 1)) - 1;
+  pos := ifx cur == min_s64 then t_hi else -cur;
+  if pos <= t_hi && (!has_bounds || (pos >= dom_lo && pos <= dom_hi)) {
+    ok_out[0] = true;
+    return pos;
+  }
+  ok_out[0] = false;
+  return 0;
+}
+
+EVS_float_trunc_bits :: (is_f32: bool, f_bits: u64) -> u64 #effects(reads, writes, traps) {
+  d := f64_from_bits(f_bits);
+  tr := ifx (f_bits >> 63) != 0 then -floor(-d) else floor(d);
+  return EVO_round_float_bits(is_f32, f64_bits(tr));
+}
+
+EVS_float_mid_bits :: (is_f32: bool, pass_bits: u64, fail_bits: u64) -> u64 #effects(reads, writes, traps) {
+  pb := f64_from_bits(pass_bits);
+  fb := f64_from_bits(fail_bits);
+  return EVO_round_float_bits(is_f32, f64_bits(pb + (fb - pb) * 0.5));
+}
+
+EVS_mk_str_cand :: (
+  nodes: [] const AG_Node,
+  storages: [] const EVM_Storage,
+  slots_buf: [] const EVM_Val,
+  m: []EVM_Mem,
+  strs: []EVM_Str,
+  str_bytes: []u8,
+  src: EVM_Val,
+  slen: int,
+  replace_idx: int,
+  replace_ch: u8,
+  err_out: []int
+) -> EVM_Val #effects(reads, writes, traps) {
+  if err_out[0] != EV_OK { return EVM_Val.{}; }
+  if slen <= 0 { return EVM_Val.{type = src.type}; }
+  sid := EVM_new_str(m, strs, str_bytes, slen);
+  if sid < 1 {
+    err_out[0] = -sid;
+    return EVM_Val.{};
+  }
+  for i: 0..<slen {
+    str_bytes[strs[sid].off + i] = EVS_text_byte(nodes, storages, slots_buf, strs, str_bytes, src, i);
+  }
+  if replace_idx >= 0 && replace_idx < slen {
+    str_bytes[strs[sid].off + replace_idx] = replace_ch;
+  }
+  return EVM_Val.{type = src.type, str_id = sid, count = slen};
+}
+
+EVS_mk_view_prefix :: (
+  types: [] const AG_Type,
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  strs: []EVM_Str,
+  ht: []EVM_Holder,
+  val: EVM_Val,
+  n: int,
+  origin: AG_Loc,
+  err_out: []int
+) -> EVM_Val #effects(reads, writes, traps) {
+  if err_out[0] != EV_OK { return EVM_Val.{}; }
+  if n <= 0 || val.agg_id < 1 {
+    return EVM_Val.{type = val.type, count = 0};
+  }
+  sid := EVM_new_storage(m, storages, ht, origin, 0);
+  if sid < 1 {
+    err_out[0] = -sid;
+    return EVM_Val.{};
+  }
+  rc := EVM_reserve(m, storages, slots_buf, ht, sid, n);
+  if rc != EV_OK {
+    EVM_dec_storage(m, storages, slots_buf, strs, sid);
+    err_out[0] = rc;
+    return EVM_Val.{};
+  }
+  for i: 0..<n {
+    el := EVS_clone_val(types, m, storages, slots_buf, strs, ht, slots_buf[storages[val.agg_id].off + val.offset + i], origin, 0, err_out);
+    if err_out[0] != EV_OK {
+      EVM_dec_storage(m, storages, slots_buf, strs, sid);
+      return EVM_Val.{};
+    }
+    slots_buf[storages[sid].off + i] = el;
+    storages[sid].len = i + 1;
+  }
+  return EVM_Val.{type = val.type, agg_id = sid, count = n};
+}
+
+EVS_mk_zero_chunk_cand :: (
+  types: [] const AG_Type,
+  m: []EVM_Mem,
+  storages: []EVM_Storage,
+  slots_buf: []EVM_Val,
+  strs: []EVM_Str,
+  ht: []EVM_Holder,
+  val: EVM_Val,
+  is_view: bool,
+  lo: int,
+  hi: int,
+  z_el: EVM_Val,
+  origin: AG_Loc,
+  any_nz_out: []bool,
+  err_out: []int
+) -> EVM_Val #effects(reads, writes, traps) {
+  any_nz_out[0] = false;
+  if err_out[0] != EV_OK || val.agg_id < 1 { return EVM_Val.{}; }
+  base := storages[val.agg_id].off + (ifx is_view then val.offset else 0);
+  nz := false;
+  for i: lo..<hi {
+    if !EVS_value_is_zero(types, storages, slots_buf, slots_buf[base + i]) {
+      nz = true;
+      break;
+    }
+  }
+  if !nz { return EVM_Val.{}; }
+  any_nz_out[0] = true;
+  cand := ifx is_view then EVS_deep_clone_probe_arg(types, m, storages, slots_buf, strs, ht, val, origin, 0, err_out)
+          else EVS_clone_val(types, m, storages, slots_buf, strs, ht, val, origin, 0, err_out);
+  if err_out[0] != EV_OK { return EVM_Val.{}; }
+  for i: lo..<hi {
+    zc := EVS_clone_val(types, m, storages, slots_buf, strs, ht, z_el, origin, 0, err_out);
+    if err_out[0] != EV_OK {
+      EVM_dec_val(m, storages, slots_buf, strs, cand);
+      return EVM_Val.{};
+    }
+    EVM_dec_val(m, storages, slots_buf, strs, slots_buf[storages[cand.agg_id].off + i]);
+    slots_buf[storages[cand.agg_id].off + i] = zc;
+  }
+  return cand;
+}
+
+
+#test "SplitMix64, default_seed, can_sample_type, value_is_zero, clone, sum_val, and sample_value" #steps 8000000 {
+  r0: [1]u64;
+  r0[0] = EVS_rng_init(0);
+  #assert r0[0] == 0x9E3779B97F4A7C15 && EVS_rng_init(42) == 42;
+  #assert EVS_rng_next(r0[..]) == 7960286522194355700 && r0[0] == 4354685564936845354;
+  #assert EVS_rng_next(r0[..]) == 487617019471545679 && r0[0] == 15755400384260043839;
+  #assert EVS_rng_bounded(r0[..], 0) == 0 && r0[0] == 15755400384260043839;
+  r_cp := [1]u64.[15755400384260043839];
+  #assert EVS_rng_bounded(r0[..], 7) == (EVS_rng_next(r_cp[..]) % 7);
+  #assert EVS_default_seed("") == 14695981039346656037 && EVS_default_seed("abc") == 16654208175385433931;
+
+  ts: [36]AG_Type;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[EVO_T_VOID] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[EVO_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", size = 1};
+  ts[EVO_T_STRING] = AG_Type.{kind = AG_KIND_STRING, name = "string", size = 16};
+  ts[EVO_T_F32] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32, size = 4};
+  ts[EVO_T_F64] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64, size = 8};
+  ts[EVO_T_S8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true, size = 1};
+  ts[EVO_T_S16] = AG_Type.{kind = AG_KIND_INTEGER, name = "s16", bits = 16, is_signed = true, size = 2};
+  ts[EVO_T_S32] = AG_Type.{kind = AG_KIND_INTEGER, name = "s32", bits = 32, is_signed = true, size = 4};
+  ts[EVO_T_S64] = AG_Type.{kind = AG_KIND_INTEGER, name = "s64", bits = 64, is_signed = true, size = 8};
+  ts[EVO_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8, is_signed = false, size = 1};
+  ts[EVO_T_U16] = AG_Type.{kind = AG_KIND_INTEGER, name = "u16", bits = 16, is_signed = false, size = 2};
+  ts[EVO_T_U32] = AG_Type.{kind = AG_KIND_INTEGER, name = "u32", bits = 32, is_signed = false, size = 4};
+  ts[EVO_T_U64] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64, is_signed = false, size = 8};
+
+  ns: [32]AG_Node;
+  vis: [36]bool;
+  stk: [16]int;
+
+  ns[1] = AG_Node.{kind = AG_TAG_MEMBER, name = "a", value = 10, next = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "b", value = 20, next = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_ENUM, name = "Mode", head = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_ENUM, name = "EmptyEnum", head = 0};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, decl = 3, bits = 8, name = "Mode"};
+  ts[17] = AG_Type.{kind = AG_KIND_ENUM, decl = 4, bits = 8, name = "EmptyEnum"};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = EVO_T_U8, length = 4, name = "[4] u8"};
+  ts[19] = AG_Type.{kind = AG_KIND_ARRAY, elem = EVO_T_BOOL, length = 4096, name = "[4096] bool"};
+  ts[20] = AG_Type.{kind = AG_KIND_ARRAY, elem = EVO_T_BOOL, length = 4097, name = "[4097] bool"};
+  ts[21] = AG_Type.{kind = AG_KIND_ARRAY, elem = EVO_T_BOOL, length = 0, name = "[0] bool"};
+  ts[22] = AG_Type.{kind = AG_KIND_VIEW, elem = EVO_T_S32, name = "[] s32"};
+  ts[23] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = EVO_T_S32, name = "s32?"};
+  ts[25] = AG_Type.{kind = AG_KIND_VIEW, elem = 24, name = "[] Node"};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = EVO_T_F32, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_FIELD, name = "kids", type = 25, next = 0};
+  ns[7] = AG_Node.{kind = AG_TAG_STRUCT, name = "Node", head = 5};
+  ts[24] = AG_Type.{kind = AG_KIND_STRUCT, decl = 7, name = "Node"};
+  ns[8] = AG_Node.{kind = AG_TAG_STRUCT, name = "Lin", flags = AG_F_LINEAR_DECL};
+  ts[26] = AG_Type.{kind = AG_KIND_STRUCT, decl = 8, name = "Lin"};
+  ns[9] = AG_Node.{kind = AG_TAG_VARIANT, name = "empty", type = EVO_T_VOID, value = 0, next = 10};
+  ns[10] = AG_Node.{kind = AG_TAG_VARIANT, name = "val", type = EVO_T_S16, value = 1, next = 14};
+  ns[14] = AG_Node.{kind = AG_TAG_VARIANT, name = "val2", type = EVO_T_S32, value = 2, next = 0};
+  ns[11] = AG_Node.{kind = AG_TAG_UNION, name = "Choice", head = 9};
+  ts[27] = AG_Type.{kind = AG_KIND_UNION, decl = 11, name = "Choice"};
+  ns[12] = AG_Node.{kind = AG_TAG_UNION, name = "LinU", head = 9, flags = AG_F_LINEAR_DECL};
+  ts[28] = AG_Type.{kind = AG_KIND_UNION, decl = 12, name = "LinU"};
+  ts[29] = AG_Type.{kind = AG_KIND_RESULT, elem = EVO_T_S32, sum_error = EVO_T_S32, name = "Result"};
+  ns[13] = AG_Node.{kind = AG_TAG_UNION, name = "EmptyU", head = 0};
+  ts[30] = AG_Type.{kind = AG_KIND_UNION, decl = 13, name = "EmptyU"};
+  ts[31] = AG_Type.{kind = AG_KIND_STRUCT, carrier = -5};
+  ts[32] = AG_Type.{kind = AG_KIND_ENUM, decl = 0};
+  ts[33] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+  ts[34] = AG_Type.{kind = AG_KIND_UNION, decl = 0};
+  ts[35] = AG_Type.{kind = AG_KIND_ARRAY, elem = EVO_T_BOOL, length = 1, name = "[1] bool"};
+
+  for i: 0..<vis.count { vis[i] = true; }
+  #assert !EVS_can_sample_type(ns[..], ts[..], 0, vis[..], stk[..]) && !EVS_can_sample_type(ns[..], ts[..], -1, vis[..], stk[..]);
+  #assert !EVS_can_sample_type(ns[..], ts[..], 36, vis[..], stk[..]);
+  #assert !EVS_can_sample_type(ns[..], ts[..], EVO_T_BOOL, vis[0..<35], stk[..]);
+  #assert !EVS_can_sample_type(ns[..], ts[..], EVO_T_BOOL, vis[..], stk[0..<0]);
+  #assert !EVS_can_sample_type(ns[..], ts[..], EVO_T_VOID, vis[..], stk[..]);
+  #assert !EVS_can_sample_type(ns[..], ts[..], 31, vis[..], stk[..]);
+  #assert !EVS_can_sample_type(ns[..], ts[..], 32, vis[..], stk[..]) && !EVS_can_sample_type(ns[..], ts[..], 33, vis[..], stk[..]) && !EVS_can_sample_type(ns[..], ts[..], 34, vis[..], stk[..]);
+  #assert EVS_can_sample_type(ns[..], ts[..], EVO_T_BOOL, vis[..], stk[0..<1]);
+  #assert EVS_can_sample_type(ns[..], ts[..], EVO_T_S64, vis[..], stk[..]) && EVS_can_sample_type(ns[..], ts[..], EVO_T_F64, vis[..], stk[..]) && EVS_can_sample_type(ns[..], ts[..], EVO_T_STRING, vis[..], stk[..]);
+  #assert EVS_can_sample_type(ns[..], ts[..], 16, vis[..], stk[..]) && !EVS_can_sample_type(ns[..], ts[..], 17, vis[..], stk[..]);
+  #assert EVS_can_sample_type(ns[..], ts[..], 18, vis[..], stk[..]) && EVS_can_sample_type(ns[..], ts[..], 19, vis[..], stk[..]) && EVS_can_sample_type(ns[..], ts[..], 35, vis[..], stk[..]);
+  #assert !EVS_can_sample_type(ns[..], ts[..], 20, vis[..], stk[..]) && !EVS_can_sample_type(ns[..], ts[..], 21, vis[..], stk[..]);
+  #assert EVS_can_sample_type(ns[..], ts[..], 22, vis[..], stk[..]) && EVS_can_sample_type(ns[..], ts[..], 23, vis[..], stk[..]);
+  #assert EVS_can_sample_type(ns[..], ts[..], 24, vis[..], stk[..]) && !EVS_can_sample_type(ns[..], ts[..], 26, vis[..], stk[..]);
+  #assert EVS_can_sample_type(ns[..], ts[..], 27, vis[..], stk[..]) && !EVS_can_sample_type(ns[..], ts[..], 28, vis[..], stk[..]);
+  #assert !EVS_can_sample_type(ns[..], ts[..], 29, vis[..], stk[..]) && !EVS_can_sample_type(ns[..], ts[..], 30, vis[..], stk[..]);
+  // Stack capacity bounds on struct (2 fields -> needs 2 slots) and union (2 payload variants -> needs 2 slots) and array/view inside struct
+  #assert !EVS_can_sample_type(ns[..], ts[..], 24, vis[..], stk[0..<1]) && EVS_can_sample_type(ns[..], ts[..], 24, vis[..], stk[0..<2]);
+  #assert !EVS_can_sample_type(ns[..], ts[..], 27, vis[..], stk[0..<1]) && EVS_can_sample_type(ns[..], ts[..], 27, vis[..], stk[0..<2]);
+  // Array/view/optional of void must return false via stack push of t.elem; decl at node 1 also exercised
+  ts[32] = AG_Type.{kind = AG_KIND_ARRAY, elem = EVO_T_VOID, length = 2};
+  ts[33] = AG_Type.{kind = AG_KIND_VIEW, elem = EVO_T_VOID};
+  ts[34] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = EVO_T_VOID};
+  #assert !EVS_can_sample_type(ns[..], ts[..], 32, vis[..], stk[..]) && !EVS_can_sample_type(ns[..], ts[..], 33, vis[..], stk[..]) && !EVS_can_sample_type(ns[..], ts[..], 34, vis[..], stk[..]);
+  // Check vis[0] = false reset, root_tid == 35, and index-1 decl/field/variant/type coverage
+  vis[0] = true;
+  #assert EVS_can_sample_type(ns[..], ts[..], 35, vis[..], stk[..]) && !vis[0];
+  ts1: [4]AG_Type; ns1: [4]AG_Node; vis1: [4]bool;
+  ts1[1] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", size = 1};
+  ns1[1] = AG_Node.{kind = AG_TAG_ENUM, name = "E1", head = 2};
+  ns1[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "m", value = 1};
+  ts1[2] = AG_Type.{kind = AG_KIND_ENUM, decl = 1, bits = 8, name = "E1"};
+  #assert EVS_can_sample_type(ns1[..], ts1[..], 1, vis1[..], stk[..]) && EVS_can_sample_type(ns1[..], ts1[..], 2, vis1[..], stk[..]);
+  ns1[1] = AG_Node.{kind = AG_TAG_FIELD, name = "f", type = 1, next = 0};
+  ns1[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "S1", head = 1};
+  ts1[3] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "S1"};
+  #assert EVS_can_sample_type(ns1[..], ts1[..], 3, vis1[..], stk[..]);
+  ns1[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "S1b", head = 0};
+  ts1[3].decl = 1;
+  #assert EVS_can_sample_type(ns1[..], ts1[..], 3, vis1[..], stk[..]);
+  ns1[1] = AG_Node.{kind = AG_TAG_VARIANT, name = "v", type = 1, next = 0};
+  ns1[3] = AG_Node.{kind = AG_TAG_UNION, name = "U1", head = 1};
+  ts1[3] = AG_Type.{kind = AG_KIND_UNION, decl = 3, name = "U1"};
+  #assert EVS_can_sample_type(ns1[..], ts1[..], 3, vis1[..], stk[..]);
+  ns1[2] = AG_Node.{kind = AG_TAG_VARIANT, name = "v", type = 1, next = 0};
+  ns1[1] = AG_Node.{kind = AG_TAG_UNION, name = "U1b", head = 2};
+  ts1[3].decl = 1;
+  #assert EVS_can_sample_type(ns1[..], ts1[..], 3, vis1[..], stk[..]);
+  ns1[2].type = 0;
+  #assert EVS_can_sample_type(ns1[..], ts1[..], 3, vis1[..], stk[..]);
+  // Unsampleable field/variant at node 1 & type 1 (AG_KIND_RESULT) so skipping 1 wrongly returns true
+  ts1[1] = AG_Type.{kind = AG_KIND_RESULT};
+  ns1[1] = AG_Node.{kind = AG_TAG_FIELD, name = "f", type = 1, next = 0};
+  ns1[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "BadS", head = 1};
+  ts1[3] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3};
+  #assert !EVS_can_sample_type(ns1[..], ts1[..], 3, vis1[..], stk[..]);
+  ns1[1] = AG_Node.{kind = AG_TAG_VARIANT, name = "v", type = 1, next = 0};
+  ns1[3] = AG_Node.{kind = AG_TAG_UNION, name = "BadU", head = 1};
+  ts1[3] = AG_Type.{kind = AG_KIND_UNION, decl = 3};
+  #assert !EVS_can_sample_type(ns1[..], ts1[..], 3, vis1[..], stk[..]);
+  ts1[1] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", size = 1};
+
+  m: [1]EVM_Mem;
+  m[0] = EVM_Mem.{slot_limit = 50000, container_limit = 10000, string_limit = 50000};
+  st_pool: [512]EVM_Storage;
+  sl_pool: [2048]EVM_Val;
+  str_pool: [256]EVM_Str;
+  sb_pool: [2048]u8;
+  ht: [8]EVM_Holder;
+  err: [1]int;
+
+  // EVS_value_is_zero exhaustive true/false checks
+  #assert EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{});
+  #assert EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = EVO_T_BOOL, bits = 0}) && !EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = EVO_T_BOOL, bits = 1});
+  #assert EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = EVO_T_S32, bits = 0}) && !EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = EVO_T_S32, bits = 5});
+  #assert EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = EVO_T_F64, f_bits = 0}) && !EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = EVO_T_F64, f_bits = 0x8000000000000000});
+  #assert EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = EVO_T_STRING, count = 0}) && !EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = EVO_T_STRING, count = 1});
+  #assert EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = 23, sum_tag = 0}) && !EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = 23, sum_tag = 1});
+  #assert !EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = 18, agg_id = 0}) && !EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = 24});
+  z_arr := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], z_arr, EVM_Val.{type = EVO_T_U8, bits = 0});
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], z_arr, EVM_Val.{type = EVO_T_U8, bits = 0});
+  #assert EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = 18, agg_id = z_arr});
+  sl_pool[st_pool[z_arr].off + 1].bits = 1;
+  #assert !EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], EVM_Val.{type = 18, agg_id = z_arr});
+  EVM_dec_storage(m[..], st_pool[..], sl_pool[..], str_pool[..], z_arr);
+
+  // Sample across all 16 kinds (both case_idx < 128 and >= 128), exercise show_val & coax_lit
+  ns[6].type = 22;
+  rng: [1]u64;
+  rng[0] = EVS_rng_init(42);
+  out: [512]u8;
+  setup_b: [512]u8;
+  st: [1]EVS_Buf;
+  sst: [1]EVS_Buf;
+  tmp: [1]int;
+  acc: u64 = 0;
+  sample_tids := [18]int.[EVO_T_BOOL, 16, EVO_T_S8, EVO_T_S16, EVO_T_S32, EVO_T_S64, EVO_T_U8, EVO_T_U16, EVO_T_U32, EVO_T_U64, EVO_T_F32, EVO_T_F64, EVO_T_STRING, 18, 22, 23, 24, 27];
+  for cidx: 0..<64 {
+    ci := ifx cidx < 32 then cast(u64)127 else cast(u64)128;
+    for tid: sample_tids {
+      sv := EVS_sample_value(ns[..], ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], tid, rng[..], ci, AG_Loc.{}, err[..]);
+      #assert err[0] == EV_OK && sv.type == tid;
+      if tid == 18 { #assert sv.count == 0; }
+      if sv.agg_id != 0 { #assert st_pool[sv.agg_id].origin_proc == 0; }
+      cp := EVS_deep_clone_probe_arg(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], sv, AG_Loc.{}, 7, err[..]);
+      #assert err[0] == EV_OK;
+      if cp.agg_id != 0 { #assert st_pool[cp.agg_id].origin_proc == 7; }
+      if tid == 22 && cp.agg_id != 0 { #assert st_pool[cp.agg_id].len == cp.count; }
+      st[0] = EVS_Buf.{};
+      EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], cp);
+      acc = mul_wrap(acc ^ sv.bits ^ sv.f_bits ^ cast(u64)sv.sum_tag ^ EVS_default_seed(cast(string)out[0..<st[0].pos]), 0x9E3779B97F4A7C15);
+      st[0] = EVS_Buf.{}; sst[0] = EVS_Buf.{}; tmp[0] = 0;
+      EVS_coax_lit(out[..], st[..], setup_b[..], sst[..], tmp[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], cp);
+      acc = mul_wrap(acc ^ EVS_default_seed(cast(string)out[0..<st[0].pos]) ^ EVS_default_seed(cast(string)setup_b[0..<sst[0].pos]), 0xBF58476D1CE4E5B9);
+      EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], cp);
+      EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], sv);
+    }
+  }
+  for k_ex: 0..<400 {
+    sv64 := EVS_sample_value(ns[..], ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], EVO_T_S64, rng[..], 128, AG_Loc.{}, err[..]);
+    svf := EVS_sample_value(ns[..], ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], EVO_T_F64, rng[..], 128, AG_Loc.{}, err[..]);
+    acc = mul_wrap(acc ^ sv64.bits ^ svf.f_bits ^ cast(u64)k_ex, 0x9E3779B97F4A7C15);
+  }
+  // Entry tid == 1 & err_out != EV_OK checks on clone_val, deep_clone_probe_arg, sample_value, coax_lit
+  #assert EVS_clone_val(ts1[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], EVM_Val.{type = 1, bits = 1}, AG_Loc.{}, 0, err[..]).bits == 1;
+  #assert EVS_deep_clone_probe_arg(ts1[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], EVM_Val.{type = 1, bits = 1}, AG_Loc.{}, 0, err[..]).bits == 1;
+  #assert EVS_sample_value(ns1[..], ts1[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], 1, rng[..], 0, AG_Loc.{}, err[..]).type == 1;
+  #assert EVS_clone_val(ts1[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], EVM_Val.{}, AG_Loc.{}, 0, err[..]).type == 0;
+  #assert EVS_deep_clone_probe_arg(ts1[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], EVM_Val.{}, AG_Loc.{}, 0, err[..]).type == 0;
+  #assert EVS_sample_value(ns1[..], ts1[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], 0, rng[..], 0, AG_Loc.{}, err[..]).type == 0;
+  m[0].container_limit = 0;
+  err[0] = EV_ERR_SLOTS;
+  #assert EVS_clone_val(ts1[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], EVM_Val.{type = 1, bits = 1}, AG_Loc.{}, 0, err[..]).type == 0;
+  #assert EVS_deep_clone_probe_arg(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], EVM_Val.{type = 22, agg_id = 1, count = 1}, AG_Loc.{}, 0, err[..]).type == 0 && err[0] == EV_ERR_SLOTS;
+  #assert EVS_sample_value(ns1[..], ts1[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], 1, rng[..], 0, AG_Loc.{}, err[..]).type == 0;
+  m[0].container_limit = 10000;
+  err[0] = EV_OK;
+  st[0] = EVS_Buf.{}; sst[0] = EVS_Buf.{};
+  EVS_coax_lit(out[..], st[..], setup_b[..], sst[..], tmp[..], ns1[..], ts1[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = 1, bits = 1});
+  #assert cast(string)out[0..<st[0].pos] == "true";
+  #assert acc == 14930933033506040339 && m[0].slots == 0 && m[0].containers == 0 && m[0].string_bytes == 0;
+}
+
+#test "formatting, escapes, float literals, reproducers, shrink candidates, and error rollbacks" #steps 1000000 {
+  ts: [28]AG_Type;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[EVO_T_VOID] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[EVO_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", size = 1};
+  ts[EVO_T_STRING] = AG_Type.{kind = AG_KIND_STRING, name = "string", size = 16};
+  ts[EVO_T_F32] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32, size = 4};
+  ts[EVO_T_F64] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64, size = 8};
+  ts[EVO_T_S8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true, size = 1};
+  ts[EVO_T_S16] = AG_Type.{kind = AG_KIND_INTEGER, name = "s16", bits = 16, is_signed = true, size = 2};
+  ts[EVO_T_S32] = AG_Type.{kind = AG_KIND_INTEGER, name = "s32", bits = 32, is_signed = true, size = 4};
+  ts[EVO_T_S64] = AG_Type.{kind = AG_KIND_INTEGER, name = "s64", bits = 64, is_signed = true, size = 8};
+  ts[EVO_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8, is_signed = false, size = 1};
+  ts[EVO_T_U16] = AG_Type.{kind = AG_KIND_INTEGER, name = "u16", bits = 16, is_signed = false, size = 2};
+  ts[EVO_T_U32] = AG_Type.{kind = AG_KIND_INTEGER, name = "u32", bits = 32, is_signed = false, size = 4};
+  ts[EVO_T_U64] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64, is_signed = false, size = 8};
+
+  ns: [28]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_MEMBER, name = "ok", value = 0, next = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "bad", value = 7, next = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_ENUM, name = "Status", head = 1};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, decl = 3, bits = 8, is_signed = false, name = "Status"};
+  ts[17] = AG_Type.{kind = AG_KIND_ENUM, decl = 3, bits = 8, is_signed = true, name = "SStatus"};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = EVO_T_U8, length = 2, name = "[2] u8"};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = EVO_T_S32, name = "[] s32"};
+  ts[20] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = EVO_T_S32, name = "s32?"};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = EVO_T_F64, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "tag", type = EVO_T_S32, next = 0};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 4};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, decl = 6, name = "Pair"};
+  ns[7] = AG_Node.{kind = AG_TAG_VARIANT, name = "none", type = EVO_T_VOID, value = 0, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_VARIANT, name = "val", type = EVO_T_S32, value = 1, next = 0};
+  ns[9] = AG_Node.{kind = AG_TAG_UNION, name = "OptU", head = 7};
+  ts[22] = AG_Type.{kind = AG_KIND_UNION, decl = 9, name = "OptU"};
+  ts[23] = AG_Type.{kind = AG_KIND_RESULT, elem = EVO_T_S32, sum_error = EVO_T_S32, name = "Result"};
+
+  m: [1]EVM_Mem;
+  m[0] = EVM_Mem.{slot_limit = 500, container_limit = 100, string_limit = 500};
+  st_pool: [32]EVM_Storage;
+  sl_pool: [64]EVM_Val;
+  str_pool: [16]EVM_Str;
+  sb_pool: [128]u8;
+  ht: [8]EVM_Holder;
+  out: [512]u8;
+  setup_b: [256]u8;
+  binds_b: [256]u8;
+  st: [1]EVS_Buf;
+  sst: [1]EVS_Buf;
+  tmp: [1]int;
+  err: [1]int;
+
+  // Buffer overflow flag (including propagation from setup/binds in reproducers)
+  tiny: [2]u8;
+  st[0] = EVS_Buf.{};
+  EVS_put_str(tiny[..], st[..], "abc");
+  #assert st[0].overflow && st[0].pos == 2 && cast(string)tiny[0..<2] == "ab";
+
+  // Float show & lit edge cases
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, 0x7FF8000000000000); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "NaN";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, 0x7FF0000000000000); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "Inf";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, 0xFFF0000000000000); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "-Inf";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, 0); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "0.0";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, 0x8000000000000000); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "-0.0";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(-3.5)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "-3.5";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(0.0625)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "0.0625";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(0.0001)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "0.0001";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(0.00009)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "9e-05";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(100.0)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "100.0";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(1e15)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "1e+15";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(1e20)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "1e+20";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(1.5e-20)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "1.5e-20";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(1.0)); #assert cast(string)out[0..<st[0].pos] == "1.0";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(10.0)); #assert cast(string)out[0..<st[0].pos] == "10.0";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(1e16)); #assert cast(string)out[0..<st[0].pos] == "1e+16";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(1e-15)); #assert cast(string)out[0..<st[0].pos] == "1e-15";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, f64_bits(1e-10)); #assert cast(string)out[0..<st[0].pos] == "1e-10";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], true, f64_bits(1e10)); #assert cast(string)out[0..<st[0].pos] == "1e+10";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], false, 0x3FEFFFFFFFFFFFFF); #assert cast(string)out[0..<st[0].pos] == "1.0";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_show(out[..], st[..], true, f64_bits(9.9999999)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "10.0";
+
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], false, 0); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "0.0";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], true, 0); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "0.0f32";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], true, f64_bits(2.5)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "2.5f32";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], false, f64_bits(-12.0)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "-12.0";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], false, f64_bits(0.0001)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "0.0001";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], false, f64_bits(0.000125)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "0.000125";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], false, f64_bits(1e12)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "f64_from_bits(4786511204640096256)";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], true, EVO_f32_bits_to_f64_bits(1039977194)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "f32_from_bits(1039977194)";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], false, 0x7FF0000000000000); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "f64_from_bits(9218868437227405312)";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], false, 0x8000000000000000); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "f64_from_bits(9223372036854775808)";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], true, 0x8000000000000000); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "f32_from_bits(2147483648)";
+  st[0] = EVS_Buf.{}; EVS_fmt_float_lit(out[..], st[..], false, f64_bits(1.0 / 3.0)); #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "f64_from_bits(4599676419421066581)";
+
+  // Strings from all 3 sources + escape chars (\x1f, \x20, \x7e, \x7f)
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_STRING, name = "\"\\\n\r\t\x1f ~"};
+  st[0] = EVS_Buf.{};
+  EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = EVO_T_STRING, str_id = -10, count = 9});
+  #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "\"\\\"\\\\\\n\\r\\t\\x1f ~\\x7f\"";
+  sid_b := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], sid_b, EVM_Val.{type = EVO_T_U8, bits = 65});
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], sid_b, EVM_Val.{type = EVO_T_U8, bits = 66});
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], sid_b, EVM_Val.{type = EVO_T_U8, bits = 67});
+  st[0] = EVS_Buf.{};
+  EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = EVO_T_STRING, agg_id = sid_b, offset = 1, count = 2});
+  #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "\"BC\"";
+  hs_id := EVM_new_str(m[..], str_pool[..], sb_pool[..], 3);
+  sb_pool[str_pool[hs_id].off] = 80; sb_pool[str_pool[hs_id].off + 1] = 81; sb_pool[str_pool[hs_id].off + 2] = 82;
+  st[0] = EVS_Buf.{};
+  EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = EVO_T_STRING, str_id = hs_id, offset = 1, count = 2});
+  #assert cast(string)out[0..<st[0].pos] == "\"QR\"";
+  EVM_dec_str(m[..], str_pool[..], hs_id);
+  // Enum unmatched u8 high bits (0x1FF -> 255)
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = 16, bits = 0x1FF});
+  #assert cast(string)out[0..<st[0].pos] == "255";
+
+  // Enum matched & unmatched, void, fallback result bits, INT64_MIN
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{}); #assert cast(string)out[0..<st[0].pos] == "void";
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = 23, bits = 77}); #assert cast(string)out[0..<st[0].pos] == "77";
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = 16, bits = 7}); #assert cast(string)out[0..<st[0].pos] == "Status.bad";
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = 16, bits = 9}); #assert cast(string)out[0..<st[0].pos] == "9";
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = 17, bits = 0xFF}); #assert cast(string)out[0..<st[0].pos] == "-1";
+  st[0] = EVS_Buf.{}; sst[0] = EVS_Buf.{}; tmp[0] = 0;
+  EVS_coax_lit(out[..], st[..], setup_b[..], sst[..], tmp[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{}); #assert cast(string)out[0..<st[0].pos] == "0";
+  st[0] = EVS_Buf.{}; sst[0] = EVS_Buf.{};
+  EVS_coax_lit(out[..], st[..], setup_b[..], sst[..], tmp[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = 23}); #assert cast(string)out[0..<st[0].pos] == "0";
+  st[0] = EVS_Buf.{}; sst[0] = EVS_Buf.{};
+  EVS_coax_lit(out[..], st[..], setup_b[..], sst[..], tmp[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = 16, bits = 9});
+  #assert cast(string)out[0..<st[0].pos] == "cast(Status) 9";
+  st[0] = EVS_Buf.{}; sst[0] = EVS_Buf.{};
+  EVS_coax_lit(out[..], st[..], setup_b[..], sst[..], tmp[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = EVO_T_S64, bits = 0x8000000000000000});
+  #assert cast(string)out[0..<st[0].pos] == "(-9223372036854775807 - 1)";
+
+  // Body source extraction + #forall & #ref_of reproducers
+  src_txt := "prefix {\r\n//}}}}\n  /*}}}} * / */ s := \"a\\\"}}}}\"; q := 8 / 2;\n  if true { #assert x > 0; } \r\n\t} tail";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], src_txt, 5);
+  #assert cast(string)out[0..<st[0].pos] == "  //}}}}\n  /*}}}} * / */ s := \"a\\\"}}}}\"; q := 8 / 2;\n  if true { #assert x > 0; }\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{//}\nOK}", 0); #assert cast(string)out[0..<st[0].pos] == "  //}\nOK\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{/*}*/OK}", 0); #assert cast(string)out[0..<st[0].pos] == "  /*}*/OK\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{/**/}", 0); #assert cast(string)out[0..<st[0].pos] == "  /**/\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{/* * / } */OK}", 0); #assert cast(string)out[0..<st[0].pos] == "  /* * / } */OK\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{/**//}\nOK}", 0); #assert cast(string)out[0..<st[0].pos] == "  /**//\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{\"a\\\"}\"OK}", 0); #assert cast(string)out[0..<st[0].pos] == "  \"a\\\"}\"OK\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{\"\\\\\"}", 0); #assert cast(string)out[0..<st[0].pos] == "  \"\\\\\"\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{//}\n{/*}**/{\"\\\"}\"}/1}}", 0);
+  #assert cast(string)out[0..<st[0].pos] == "  //}\n{/*}**/{\"\\\"}\"}/1}\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "a{xy}", 0);
+  #assert cast(string)out[0..<st[0].pos] == "  xy\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "a{}", 1); #assert st[0].pos == 0;
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "empty { \n\t }", 0); #assert st[0].pos == 0;
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "no brace", 0); #assert cast(string)out[0..<st[0].pos] == "  #assert false;\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "unclosed {", 0); #assert cast(string)out[0..<st[0].pos] == "  #assert false;\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "x", -1); #assert cast(string)out[0..<st[0].pos] == "  #assert false;\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "x", 1); #assert cast(string)out[0..<st[0].pos] == "  #assert false;\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{ // eof", 0); #assert cast(string)out[0..<st[0].pos] == "  #assert false;\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{ /* eof*", 0); #assert cast(string)out[0..<st[0].pos] == "  #assert false;\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{ \"eof\\", 0); #assert cast(string)out[0..<st[0].pos] == "  #assert false;\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{\"eof", 0); #assert cast(string)out[0..<st[0].pos] == "  #assert false;\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{/*/}", 0); #assert cast(string)out[0..<st[0].pos] == "  #assert false;\n";
+  st[0] = EVS_Buf.{}; EVS_extract_body_source(out[..], st[..], "{ /", 0); #assert cast(string)out[0..<st[0].pos] == "  #assert false;\n";
+
+  sid_v := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], sid_v, EVM_Val.{type = EVO_T_S32, bits = 5});
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], sid_v, EVM_Val.{type = EVO_T_S32, bits = 9});
+  ns[12] = AG_Node.{kind = AG_TAG_PARAM, name = "xs", type = 19, next = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_PARAM, name = "ys", type = 19, next = 18};
+  ns[18] = AG_Node.{kind = AG_TAG_PARAM, name = "k", type = EVO_T_S32, next = 19};
+  ns[19] = AG_Node.{kind = AG_TAG_PARAM, name = "n", type = EVO_T_S64, next = 0};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_BLOCK, loc = AG_Loc.{offset = 0}};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, name = "fast", head = 12, b = 14, type = EVO_T_S32};
+  ns[16] = AG_Node.{kind = AG_TAG_CHECK, name = "prop\"1\\2\r\n3", a = 15};
+  vals := [4]EVM_Val.[EVM_Val.{type = 19, agg_id = sid_v, offset = 1, count = 1}, EVM_Val.{type = 19, agg_id = sid_v, count = 0}, EVM_Val.{type = EVO_T_S32, bits = 3}, EVM_Val.{type = EVO_T_S64, bits = 4}];
+
+  st[0] = EVS_Buf.{};
+  EVS_format_tuple_cex(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], 15, vals[0..<2]);
+  #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "xs = [9], ys = []";
+  st[0] = EVS_Buf.{};
+  EVS_format_tuple_cex(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], 15, vals[..]);
+  #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "xs = [9], ys = [], k = 3, n = 4";
+
+  st[0] = EVS_Buf.{};
+  EVS_build_forall_repro(out[..], st[..], setup_b[..], binds_b[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], "{\n  #assert xs[0] != k;\n}", 16, vals[..]);
+  #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "#test \"regression: prop\\\"1\\\\2  3\" {\n  coax_sbuf_0: [1] s32 = [1] s32.[9];\n  coax_sbuf_1: [1] s32;\n  xs: [] s32 = coax_sbuf_0[..];\n  ys: [] s32 = coax_sbuf_1[0..<0];\n  k: s32 = 3;\n  n: s64 = 4;\n    #assert xs[0] != k;\n}";
+  // Shorter vals than params + body_id == 0
+  ns[15].b = 0;
+  st[0] = EVS_Buf.{};
+  EVS_build_forall_repro(out[..], st[..], setup_b[..], binds_b[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], "{}", 16, vals[0..<1]);
+  #assert cast(string)out[0..<st[0].pos] == "#test \"regression: prop\\\"1\\\\2  3\" {\n  coax_sbuf_0: [1] s32 = [1] s32.[9];\n  xs: [] s32 = coax_sbuf_0[..];\n  #assert false;\n}";
+  st[0] = EVS_Buf.{}; EVS_build_forall_repro(out[..], st[..], tiny[..], binds_b[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], "{}", 16, vals[..]); #assert st[0].overflow;
+  st[0] = EVS_Buf.{}; EVS_build_forall_repro(out[..], st[..], setup_b[..], tiny[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], "{}", 16, vals[..]); #assert st[0].overflow;
+
+  vals_empty := [4]EVM_Val.[EVM_Val.{type = 19, count = 0}, EVM_Val.{type = 19, agg_id = sid_v, count = 0}, EVM_Val.{type = EVO_T_S32, bits = 3}, EVM_Val.{type = EVO_T_S64, bits = 4}];
+  st[0] = EVS_Buf.{};
+  EVS_build_ref_of_repro(out[..], st[..], setup_b[..], binds_b[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], 15, vals_empty[..]);
+  #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "#test \"regression: fast\" {\n  coax_sbuf_0: [1] s32;\n  coax_sbuf_1: [1] s32;\n  _ := fast(coax_sbuf_0[0..<0], coax_sbuf_1[0..<0], cast(s32) 3, 4);\n}";
+  st[0] = EVS_Buf.{}; EVS_build_ref_of_repro(out[..], st[..], setup_b[..], binds_b[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], 15, vals_empty[0..<1]);
+  #assert cast(string)out[0..<st[0].pos] == "#test \"regression: fast\" {\n  coax_sbuf_0: [1] s32;\n  _ := fast(coax_sbuf_0[0..<0]);\n}";
+  st[0] = EVS_Buf.{}; EVS_build_ref_of_repro(out[..], st[..], tiny[..], binds_b[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], 15, vals_empty[..]); #assert st[0].overflow;
+  st[0] = EVS_Buf.{}; EVS_build_ref_of_repro(out[..], st[..], setup_b[..], tiny[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], 15, vals_empty[..]); #assert st[0].overflow;
+  ns[15].type = 0;
+  st[0] = EVS_Buf.{}; EVS_build_ref_of_repro(out[..], st[..], setup_b[..], binds_b[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], 15, vals_empty[0..<1]);
+  #assert cast(string)out[0..<st[0].pos] == "#test \"regression: fast\" {\n  coax_sbuf_0: [1] s32;\n  fast(coax_sbuf_0[0..<0]);\n}";
+  ns[15].type = EVO_T_VOID;
+  st[0] = EVS_Buf.{};
+  EVS_build_ref_of_repro(out[..], st[..], setup_b[..], binds_b[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], 15, vals_empty[..]);
+  #assert !st[0].overflow && cast(string)out[0..<st[0].pos] == "#test \"regression: fast\" {\n  coax_sbuf_0: [1] s32;\n  coax_sbuf_1: [1] s32;\n  fast(coax_sbuf_0[0..<0], coax_sbuf_1[0..<0], cast(s32) 3, 4);\n}";
+  // Index-1 param, body_id == 1, ret_tid == 1 (non-void), field == 1, and vals longer than params
+  ns1p: [6]AG_Node; ts1p: [4]AG_Type;
+  ts1p[1] = AG_Type.{kind = AG_KIND_INTEGER, name = "s64", bits = 64, is_signed = true};
+  ts1p[2] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "S"};
+  ns1p[1] = AG_Node.{kind = AG_TAG_FIELD, name = "f", type = 1, next = 0};
+  ns1p[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "S", head = 1};
+  sid_s1 := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], sid_s1, EVM_Val.{type = 1, bits = 9});
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns1p[..], ts1p[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = 2, agg_id = sid_s1});
+  #assert cast(string)out[0..<st[0].pos] == "S.{f = 9}";
+  st[0] = EVS_Buf.{}; sst[0] = EVS_Buf.{}; tmp[0] = 0;
+  EVS_coax_lit(out[..], st[..], setup_b[..], sst[..], tmp[..], ns1p[..], ts1p[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], EVM_Val.{type = 2, agg_id = sid_s1});
+  #assert cast(string)out[0..<st[0].pos] == "S.{f = 9}";
+  EVM_dec_storage(m[..], st_pool[..], sl_pool[..], str_pool[..], sid_s1);
+  ns1p[1] = AG_Node.{kind = AG_TAG_PARAM, name = "p", type = 1, next = 0};
+  ns1p[2] = AG_Node.{kind = AG_TAG_STMT_BLOCK, loc = AG_Loc.{offset = 0}};
+  ns1p[4] = AG_Node.{kind = AG_TAG_PROC, name = "fn", head = 1, b = 2, type = 1};
+  ns1p[5] = AG_Node.{kind = AG_TAG_CHECK, name = "ch", a = 4};
+  vals2 := [2]EVM_Val.[EVM_Val.{type = 1, bits = 5}, EVM_Val.{type = 1, bits = 6}];
+  st[0] = EVS_Buf.{}; EVS_format_tuple_cex(out[..], st[..], ns1p[..], ts1p[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], 4, vals2[..]);
+  #assert cast(string)out[0..<st[0].pos] == "p = 5";
+  st[0] = EVS_Buf.{}; EVS_build_forall_repro(out[..], st[..], setup_b[..], binds_b[..], ns1p[..], ts1p[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], "{ok;}", 5, vals2[..]);
+  #assert cast(string)out[0..<st[0].pos] == "#test \"regression: ch\" {\n  p: s64 = 5;\n  ok;\n}";
+  ns1p[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK, loc = AG_Loc.{offset = 0}};
+  ns1p[2] = AG_Node.{kind = AG_TAG_PARAM, name = "p", type = 1, next = 0};
+  ns1p[4].head = 2; ns1p[4].b = 1;
+  st[0] = EVS_Buf.{}; EVS_build_forall_repro(out[..], st[..], setup_b[..], binds_b[..], ns1p[..], ts1p[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], "{ok;}", 5, vals2[..]);
+  #assert cast(string)out[0..<st[0].pos] == "#test \"regression: ch\" {\n  p: s64 = 5;\n  ok;\n}";
+  ns1p[1] = AG_Node.{kind = AG_TAG_PARAM, name = "p", type = 1, next = 0};
+  ns1p[4].head = 1;
+  st[0] = EVS_Buf.{}; EVS_build_ref_of_repro(out[..], st[..], setup_b[..], binds_b[..], ns1p[..], ts1p[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], 4, vals2[..]);
+  #assert cast(string)out[0..<st[0].pos] == "#test \"regression: fn\" {\n  _ := fn(cast(s64) 5);\n}";
+  EVM_dec_storage(m[..], st_pool[..], sl_pool[..], str_pool[..], sid_b);
+  EVM_dec_storage(m[..], st_pool[..], sl_pool[..], str_pool[..], sid_v);
+  _ = err;
+}
+
+#test "shrink candidate builders and allocation rollback paths" #steps 500000 {
+  ts: [28]AG_Type;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[EVO_T_VOID] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[EVO_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", size = 1};
+  ts[EVO_T_STRING] = AG_Type.{kind = AG_KIND_STRING, name = "string", size = 16};
+  ts[EVO_T_F32] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32, size = 4};
+  ts[EVO_T_F64] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64, size = 8};
+  ts[EVO_T_S8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true, size = 1};
+  ts[EVO_T_S32] = AG_Type.{kind = AG_KIND_INTEGER, name = "s32", bits = 32, is_signed = true, size = 4};
+  ts[EVO_T_S64] = AG_Type.{kind = AG_KIND_INTEGER, name = "s64", bits = 64, is_signed = true, size = 8};
+  ts[EVO_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8, is_signed = false, size = 1};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = EVO_T_S32, length = 3, name = "[3] s32"};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = 18, name = "[] [3] s32"};
+  ts[20] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = EVO_T_STRING, name = "string?"};
+  ns: [16]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 18, next = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 18, next = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "TwoArr", head = 1};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3, name = "TwoArr"};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_STRING, name = "xyz"};
+
+  // Scalar shrink candidate helpers
+  #assert EVS_int_shrink_zero(false, 5, 10) == 0;
+  #assert EVS_int_shrink_zero(true, 5, 10) == 5 && EVS_int_shrink_zero(true, 0, 10) == 0;
+  #assert EVS_int_shrink_zero(true, -10, -3) == -3 && EVS_int_shrink_zero(true, -10, 0) == 0;
+  #assert EVS_int_shrink_zero(true, -10, 10) == 0;
+
+  ok: [1]bool;
+  min_s64: s64 = -9223372036854775807 - 1;
+  ok[0] = true; #assert EVS_int_shrink_pos(8, 0, false, 0, 0, ok[..]) == 0 && !ok[0];
+  #assert EVS_int_shrink_pos(8, -5, false, 0, 0, ok[..]) == 5 && ok[0];
+  #assert EVS_int_shrink_pos(8, -127, false, 0, 0, ok[..]) == 127 && ok[0];
+  #assert EVS_int_shrink_pos(8, -128, false, 0, 0, ok[..]) == 0 && !ok[0];
+  #assert EVS_int_shrink_pos(64, min_s64, false, 0, 0, ok[..]) == 9223372036854775807 && ok[0];
+  #assert EVS_int_shrink_pos(32, -5, true, -10, 4, ok[..]) == 0 && !ok[0];
+  #assert EVS_int_shrink_pos(32, -5, true, -10, 5, ok[..]) == 5 && ok[0];
+  #assert EVS_int_shrink_pos(32, -5, true, 5, 10, ok[..]) == 5 && ok[0];
+  #assert EVS_int_shrink_pos(32, -5, true, 6, 10, ok[..]) == 0 && !ok[0];
+
+  #assert EVS_float_trunc_bits(false, f64_bits(-3.75)) == f64_bits(-3.0);
+  #assert EVS_float_trunc_bits(false, f64_bits(-0.5)) == 0x8000000000000000;
+  #assert EVS_float_trunc_bits(true, f64_bits(2.75)) == f64_bits(2.0);
+  #assert EVS_float_mid_bits(false, f64_bits(1.0), f64_bits(2.0)) == f64_bits(1.5);
+  #assert EVS_float_mid_bits(true, f64_bits(1.0), f64_bits(2.0)) == f64_bits(1.5);
+
+  // String, view prefix, and zero_chunk candidate builders
+  m: [1]EVM_Mem;
+  m[0] = EVM_Mem.{slot_limit = 500, container_limit = 100, string_limit = 500};
+  st_pool: [32]EVM_Storage;
+  sl_pool: [64]EVM_Val;
+  str_pool: [16]EVM_Str;
+  sb_pool: [64]u8;
+  ht: [8]EVM_Holder;
+  err: [1]int;
+  out: [128]u8;
+  st: [1]EVS_Buf;
+
+  // First storage id == 1 for mk_view_prefix
+  ts[19].elem = EVO_T_S32;
+  sl_pool[0] = EVM_Val.{type = EVO_T_S32, bits = 42};
+  st_pool[2] = EVM_Storage.{rc = 1, off = 0, len = 1, cap = 1};
+  vp_sid1 := EVS_mk_view_prefix(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], EVM_Val.{type = 19, agg_id = 2, count = 1}, 1, AG_Loc.{}, err[..]);
+  #assert vp_sid1.agg_id == 1;
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], vp_sid1);
+  st_pool[2] = EVM_Storage.{};
+
+  src_s := EVM_Val.{type = EVO_T_STRING, str_id = -4, count = 3};
+  c0 := EVS_mk_str_cand(ns[..], st_pool[..], sl_pool[..], m[..], str_pool[..], sb_pool[..], src_s, 0, -1, 97, err[..]);
+  #assert err[0] == EV_OK && c0.count == 0 && c0.str_id == 0;
+  c1 := EVS_mk_str_cand(ns[..], st_pool[..], sl_pool[..], m[..], str_pool[..], sb_pool[..], src_s, 1, 0, 97, err[..]);
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], c1);
+  #assert cast(string)out[0..<st[0].pos] == "\"a\"";
+  c2_neg := EVS_mk_str_cand(ns[..], st_pool[..], sl_pool[..], m[..], str_pool[..], sb_pool[..], src_s, 2, -1, 97, err[..]);
+  c2 := EVS_mk_str_cand(ns[..], st_pool[..], sl_pool[..], m[..], str_pool[..], sb_pool[0..<5], src_s, 2, 2, 97, err[..]);
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], c2_neg);
+  #assert cast(string)out[0..<st[0].pos] == "\"xy\"";
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], c2);
+  #assert cast(string)out[0..<st[0].pos] == "\"xy\"";
+  ca := EVS_mk_str_cand(ns[..], st_pool[..], sl_pool[..], m[..], str_pool[..], sb_pool[..], src_s, 3, 1, 97, err[..]);
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ca);
+  #assert cast(string)out[0..<st[0].pos] == "\"xaz\"";
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], c1);
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], c2_neg);
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], c2);
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], ca);
+  m[0].string_limit = 0; err[0] = EV_OK;
+  _ = EVS_mk_str_cand(ns[..], st_pool[..], sl_pool[..], m[..], str_pool[..], sb_pool[..], src_s, 2, 0, 97, err[..]);
+  #assert err[0] == EV_ERR_STRINGS;
+  m[0].string_limit = 500;
+  #assert EVS_mk_str_cand(ns[..], st_pool[..], sl_pool[..], m[..], str_pool[..], sb_pool[..], src_s, 2, 0, 97, err[..]).count == 0;
+  err[0] = EV_OK;
+
+  // Pad slot_bump > 0 so storages[a_sid].off > 0!
+  pad_sid := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], pad_sid, EVM_Val.{type = EVO_T_S32, bits = 99});
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], pad_sid, EVM_Val.{type = EVO_T_S32, bits = 99});
+  a_sid := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], a_sid, EVM_Val.{type = EVO_T_S32, bits = 0});
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], a_sid, EVM_Val.{type = EVO_T_S32, bits = 7});
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], a_sid, EVM_Val.{type = EVO_T_S32, bits = 8});
+  arr_v := EVM_Val.{type = 18, agg_id = a_sid};
+  vw_v := EVM_Val.{type = 19, agg_id = a_sid, offset = 1, count = 2};
+  ts[19].elem = EVO_T_S32;
+  #assert EVS_deep_clone_probe_arg(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], EVM_Val.{type = 19, agg_id = 0, count = 2}, AG_Loc.{}, 0, err[..]).agg_id == 0;
+  #assert EVS_deep_clone_probe_arg(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], EVM_Val.{type = 19, agg_id = a_sid, count = 0}, AG_Loc.{}, 0, err[..]).agg_id == 0;
+
+  vp0 := EVS_mk_view_prefix(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_v, 0, AG_Loc.{}, err[..]);
+  #assert vp0.count == 0 && vp0.agg_id == 0;
+  vp1 := EVS_mk_view_prefix(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_v, 1, AG_Loc.{}, err[..]);
+  #assert vp1.count == 1 && st_pool[vp1.agg_id].len == 1;
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], vp1);
+  vp2 := EVS_mk_view_prefix(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_v, 2, AG_Loc.{}, err[..]);
+  #assert st_pool[vp2.agg_id].origin_proc == 0 && st_pool[vp2.agg_id].len == 2;
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], vp2);
+  #assert cast(string)out[0..<st[0].pos] == "[7, 8]";
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], vp2);
+
+  nz_out: [1]bool;
+  z_s32 := EVM_Val.{type = EVO_T_S32, bits = 0};
+  nz_out[0] = true; _ = EVS_mk_zero_chunk_cand(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], arr_v, false, 1, 1, z_s32, AG_Loc.{}, nz_out[..], err[..]); #assert !nz_out[0];
+  nz_out[0] = true; _ = EVS_mk_zero_chunk_cand(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], arr_v, false, 2, 1, z_s32, AG_Loc.{}, nz_out[..], err[..]); #assert !nz_out[0];
+  nz_out[0] = true; _ = EVS_mk_zero_chunk_cand(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], EVM_Val.{type = 18}, false, 0, 1, z_s32, AG_Loc.{}, nz_out[..], err[..]); #assert !nz_out[0];
+  err[0] = EV_ERR_SLOTS; nz_out[0] = true; _ = EVS_mk_zero_chunk_cand(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], arr_v, false, 1, 3, z_s32, AG_Loc.{}, nz_out[..], err[..]); #assert !nz_out[0]; err[0] = EV_OK;
+  zc_skip := EVS_mk_zero_chunk_cand(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], arr_v, false, 0, 1, z_s32, AG_Loc.{}, nz_out[..], err[..]);
+  #assert !nz_out[0] && zc_skip.agg_id == 0;
+  zc_arr := EVS_mk_zero_chunk_cand(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], arr_v, false, 1, 3, z_s32, AG_Loc.{}, nz_out[..], err[..]);
+  #assert nz_out[0] && st_pool[zc_arr.agg_id].origin_proc == 0 && EVS_value_is_zero(ts[..], st_pool[..], sl_pool[..], zc_arr);
+  zc_vw := EVS_mk_zero_chunk_cand(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_v, true, 0, 1, z_s32, AG_Loc.{}, nz_out[..], err[..]);
+  st[0] = EVS_Buf.{}; EVS_show_val(out[..], st[..], ns[..], ts[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], zc_vw);
+  #assert nz_out[0] && st_pool[zc_vw.agg_id].origin_proc == 0 && cast(string)out[0..<st[0].pos] == "[0, 8]";
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], zc_arr);
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], zc_vw);
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], arr_v);
+  EVM_dec_storage(m[..], st_pool[..], sl_pool[..], str_pool[..], pad_sid);
+
+  // Allocation failure & rollback checks: sum_val, clone_val, deep_clone_probe_arg, mk_view_prefix, mk_zero_chunk_cand, sample_value
+  #assert m[0].slots == 0 && m[0].containers == 0 && m[0].string_bytes == 0;
+  s_pay_id := EVM_new_str(m[..], str_pool[..], sb_pool[..], 4);
+  s_pay := EVM_Val.{type = EVO_T_STRING, str_id = s_pay_id, count = 4};
+  m[0].container_limit = 0; err[0] = EV_OK;
+  _ = EVS_sum_val(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], 20, 1, true, s_pay, AG_Loc.{}, 0, err[..]);
+  #assert err[0] == EV_ERR_CONTAIN && m[0].string_bytes == 0 && m[0].containers == 0;
+  #assert EVS_sum_val(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], 20, 0, false, EVM_Val.{}, AG_Loc.{}, 0, err[..]).sum_tag == 0;
+
+  s_pay_id2 := EVM_new_str(m[..], str_pool[..], sb_pool[..], 4);
+  s_pay2 := EVM_Val.{type = EVO_T_STRING, str_id = s_pay_id2, count = 4};
+  m[0].container_limit = 10; m[0].slot_limit = 0; err[0] = EV_OK;
+  _ = EVS_sum_val(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], 20, 1, true, s_pay2, AG_Loc.{}, 0, err[..]);
+  #assert err[0] == EV_ERR_SLOTS && m[0].string_bytes == 0 && m[0].containers == 0 && m[0].slots == 0;
+
+  // Build TwoArr value, then test clone_val, deep_clone_probe_arg, mk_view_prefix, mk_zero_chunk_cand rollbacks!
+  m[0].container_limit = 20; m[0].slot_limit = 50; err[0] = EV_OK;
+  rng: [1]u64; rng[0] = EVS_rng_init(7);
+  two_v := EVS_sample_value(ns[..], ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], 21, rng[..], 0, AG_Loc.{}, err[..]);
+  #assert err[0] == EV_OK;
+  c_base := m[0].containers; s_base := m[0].slots;
+  // clone_val: container fail at root, slot fail at root, container fail at 2nd child
+  m[0].container_limit = c_base; err[0] = EV_OK;
+  _ = EVS_clone_val(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], two_v, AG_Loc.{}, 0, err[..]);
+  #assert err[0] == EV_ERR_CONTAIN && m[0].containers == c_base && m[0].slots == s_base;
+  m[0].container_limit = c_base + 10; m[0].slot_limit = s_base; err[0] = EV_OK;
+  _ = EVS_clone_val(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], two_v, AG_Loc.{}, 0, err[..]);
+  #assert err[0] == EV_ERR_SLOTS && m[0].containers == c_base && m[0].slots == s_base;
+  m[0].container_limit = c_base + 2; m[0].slot_limit = s_base + 50; err[0] = EV_OK;
+  _ = EVS_clone_val(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], two_v, AG_Loc.{}, 0, err[..]);
+  #assert err[0] == EV_ERR_CONTAIN && m[0].containers == c_base && m[0].slots == s_base;
+
+  // deep_clone_probe_arg & mk_view_prefix on view of [3]s32 (type 19 -> elem 18)
+  ts[19].elem = 18;
+  vw_two := EVM_Val.{type = 19, agg_id = two_v.agg_id, offset = 0, count = 2};
+  m[0].container_limit = c_base; err[0] = EV_OK;
+  _ = EVS_deep_clone_probe_arg(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_two, AG_Loc.{}, 0, err[..]);
+  #assert err[0] == EV_ERR_CONTAIN && m[0].containers == c_base;
+  err[0] = EV_OK;
+  _ = EVS_mk_view_prefix(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_two, 2, AG_Loc.{}, err[..]);
+  #assert err[0] == EV_ERR_CONTAIN && m[0].containers == c_base;
+  m[0].container_limit = c_base + 10; m[0].slot_limit = s_base + 10; err[0] = EV_OK;
+  vp_agg := EVS_mk_view_prefix(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_two, 1, AG_Loc.{}, err[..]);
+  #assert err[0] == EV_OK && st_pool[sl_pool[st_pool[vp_agg.agg_id].off].agg_id].origin_proc == 0;
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], vp_agg);
+  m[0].container_limit = c_base + 10; m[0].slot_limit = s_base; err[0] = EV_OK;
+  _ = EVS_deep_clone_probe_arg(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_two, AG_Loc.{}, 0, err[..]);
+  #assert err[0] == EV_ERR_SLOTS && m[0].containers == c_base && m[0].slots == s_base;
+  err[0] = EV_OK;
+  _ = EVS_mk_view_prefix(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_two, 2, AG_Loc.{}, err[..]);
+  #assert err[0] == EV_ERR_SLOTS && m[0].containers == c_base && m[0].slots == s_base;
+  m[0].container_limit = c_base + 2; m[0].slot_limit = s_base + 50; err[0] = EV_OK;
+  _ = EVS_deep_clone_probe_arg(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_two, AG_Loc.{}, 0, err[..]);
+  #assert err[0] == EV_ERR_CONTAIN && m[0].containers == c_base && m[0].slots == s_base;
+  err[0] = EV_OK;
+  _ = EVS_mk_view_prefix(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_two, 2, AG_Loc.{}, err[..]);
+  #assert err[0] == EV_ERR_CONTAIN && m[0].containers == c_base && m[0].slots == s_base;
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], two_v);
+
+  // sum_val exact len=1 & slots=1, sample_value string/array/struct failure rollbacks
+  m[0].container_limit = 10; m[0].slot_limit = 10; m[0].string_limit = 0; err[0] = EV_OK;
+  for _: 0..<30 {
+    err[0] = EV_OK;
+    _ = EVS_sample_value(ns[..], ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], EVO_T_STRING, rng[..], 0, AG_Loc.{}, err[..]);
+    if err[0] == EV_ERR_STRINGS { break; }
+  }
+  #assert err[0] == EV_ERR_STRINGS;
+  m[0].container_limit = 0; err[0] = EV_OK;
+  _ = EVS_sample_value(ns[..], ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], 21, rng[..], 0, AG_Loc.{}, err[..]);
+  #assert err[0] == EV_ERR_CONTAIN;
+  ts[25] = AG_Type.{kind = AG_KIND_ARRAY, elem = 18, length = 2};
+  m[0].container_limit = 2; m[0].slot_limit = 100; err[0] = EV_OK;
+  _ = EVS_sample_value(ns[..], ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], 25, rng[..], 0, AG_Loc.{}, err[..]);
+  #assert err[0] == EV_ERR_CONTAIN && m[0].containers == 0 && m[0].slots == 0;
+  m[0].container_limit = 100; m[0].slot_limit = 100; m[0].string_limit = 100; err[0] = EV_OK;
+  sv_ok := EVS_sum_val(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], 20, 1, true, EVM_Val.{type = EVO_T_STRING}, AG_Loc.{}, 0, err[..]);
+  #assert st_pool[sv_ok.agg_id].len == 1 && m[0].slots == 1;
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], sv_ok);
+
+  // Nested struct TwoArr sample failure mid-way + slot fail + string clone refcount + zero_chunk rollback
+  m[0].container_limit = 2; m[0].slot_limit = 100; err[0] = EV_OK;
+  _ = EVS_sample_value(ns[..], ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], 21, rng[..], 0, AG_Loc.{}, err[..]);
+  #assert err[0] == EV_ERR_CONTAIN && m[0].containers == 0 && m[0].slots == 0;
+  m[0].container_limit = 100; m[0].slot_limit = 1; err[0] = EV_OK;
+  _ = EVS_sample_value(ns[..], ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], 21, rng[..], 0, AG_Loc.{}, err[..]);
+  #assert err[0] == EV_ERR_SLOTS && m[0].containers == 0 && m[0].slots == 0;
+  m[0].slot_limit = 1; err[0] = EV_OK;
+  _ = EVS_sample_value(ns[..], ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], sb_pool[..], ht[..], 18, rng[..], 0, AG_Loc.{}, err[..]);
+  #assert err[0] == EV_ERR_SLOTS && m[0].containers == 0 && m[0].slots == 0;
+
+  // String clone refcount + zero_chunk string dec & z_el clone rollback
+  m[0].slot_limit = 100; m[0].container_limit = 100; m[0].string_limit = 100; err[0] = EV_OK;
+  hs2 := EVM_new_str(m[..], str_pool[..], sb_pool[..], 3);
+  hv := EVM_Val.{type = EVO_T_STRING, str_id = hs2, count = 3};
+  hv_cp := EVS_clone_val(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], hv, AG_Loc.{}, 0, err[..]);
+  #assert str_pool[hs2].rc == 2;
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], hv_cp);
+  #assert str_pool[hs2].rc == 1 && m[0].string_bytes == 3;
+  // Array of 2 distinct heap strings with padded slots -> zero_chunk [1..<2] must dec str_pool[hs2] cleanly
+  hs_a := EVM_new_str(m[..], str_pool[..], sb_pool[..], 2);
+  ts[24] = AG_Type.{kind = AG_KIND_ARRAY, elem = EVO_T_STRING, length = 2, name = "[2] string"};
+  sa_id := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_reserve(m[..], st_pool[..], sl_pool[..], ht[..], sa_id, 2);
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], sa_id, EVM_Val.{type = EVO_T_STRING, str_id = hs_a, count = 2});
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], sa_id, hv);
+  EVM_dec_str(m[..], str_pool[..], hs_a);
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], hv);
+  pad2_sid := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_reserve(m[..], st_pool[..], sl_pool[..], ht[..], pad2_sid, 4);
+  #assert str_pool[hs2].rc == 1 && str_pool[hs_a].rc == 1;
+  sa_v := EVM_Val.{type = 24, agg_id = sa_id};
+  zc_s := EVS_mk_zero_chunk_cand(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], sa_v, false, 1, 2, EVM_Val.{type = EVO_T_STRING}, AG_Loc.{}, nz_out[..], err[..]);
+  #assert err[0] == EV_OK && nz_out[0] && str_pool[hs2].rc == 1 && str_pool[hs_a].rc == 2;
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], zc_s);
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], sa_v);
+  EVM_dec_storage(m[..], st_pool[..], sl_pool[..], str_pool[..], pad2_sid);
+  #assert m[0].string_bytes == 0 && m[0].containers == 0 && m[0].slots == 0;
+
+  // zero_chunk rollback when z_el is an aggregate ([3]s32) and container_limit runs out on z_el clone
+  z_a_sid := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], z_a_sid, EVM_Val.{type = EVO_T_S32, bits = 0});
+  z_a_val := EVM_Val.{type = 18, agg_id = z_a_sid};
+  nz_a_sid := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], nz_a_sid, EVM_Val.{type = EVO_T_S32, bits = 9});
+  outer_sid := EVM_new_storage(m[..], st_pool[..], ht[..], AG_Loc.{}, 0);
+  _ = EVM_push(m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], outer_sid, EVM_Val.{type = 18, agg_id = nz_a_sid});
+  EVM_dec_storage(m[..], st_pool[..], sl_pool[..], str_pool[..], nz_a_sid);
+  vw_agg := EVM_Val.{type = 19, agg_id = outer_sid, offset = 0, count = 1};
+  cb2 := m[0].containers; sb2 := m[0].slots;
+  m[0].container_limit = cb2 + 2; err[0] = EV_OK;
+  _ = EVS_mk_zero_chunk_cand(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_agg, true, 0, 1, z_a_val, AG_Loc.{}, nz_out[..], err[..]);
+  #assert err[0] == EV_ERR_CONTAIN && m[0].containers == cb2 && m[0].slots == sb2;
+  m[0].container_limit = 100; err[0] = EV_OK;
+  zc_agg_ok := EVS_mk_zero_chunk_cand(ts[..], m[..], st_pool[..], sl_pool[..], str_pool[..], ht[..], vw_agg, true, 0, 1, z_a_val, AG_Loc.{}, nz_out[..], err[..]);
+  #assert err[0] == EV_OK && st_pool[sl_pool[st_pool[zc_agg_ok.agg_id].off].agg_id].origin_proc == 0;
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], zc_agg_ok);
+  EVM_dec_storage(m[..], st_pool[..], sl_pool[..], str_pool[..], outer_sid);
+  EVM_dec_val(m[..], st_pool[..], sl_pool[..], str_pool[..], z_a_val);
+  #assert m[0].containers == 0 && m[0].slots == 0;
+}

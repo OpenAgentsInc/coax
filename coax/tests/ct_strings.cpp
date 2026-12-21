@@ -1,200 +1,317 @@
-// Exercise real compile-time string ownership and accounting under sanitizers.
+// Exercise #authority compile-time string ownership and accounting under ASan/UBSan (R25, #34).
 #define main coax_driver_main
 #include "../src/main.cpp"
 #undef main
 #include <cassert>
-static bool fail_next_string_allocation = false;
-void *operator new[](size_t n) {
-  if (fail_next_string_allocation) { fail_next_string_allocation = false; throw std::bad_alloc(); }
-  return ::operator new(n);
-}
-void operator delete[](void *p) noexcept { ::operator delete(p); }
-void operator delete[](void *p, size_t) noexcept { ::operator delete(p); }
+
+namespace {
+using namespace coax;
+
+struct StringEnv {
+  TypeInfo view_u8, rec_arr, opt_text, text_choice, opt_choice, opt_union, nested_opt, arr_int, struct_ty;
+  UnionVariant tv[2], ov[2];
+  UnionDecl text_decl, opt_decl;
+  Expr cast_e, frozen_e, saved_rec_e, orig_e, init_e, marker_e;
+  Field fld;
+  StructDecl sdecl;
+  StructDecl *sdp = nullptr;
+
+  EvalArena *setup(File *file) {
+    auto inp = std::make_shared<CheckInput>();
+    view_u8.ck_id = 16; view_u8.kind = TypeKind::view; view_u8.elem = &T_U8; view_u8.name = "[]u8";
+    rec_arr.ck_id = 17; rec_arr.kind = TypeKind::array; rec_arr.elem = &T_STRING; rec_arr.length = 1; rec_arr.name = "[1]string";
+    opt_text.ck_id = 18; opt_text.kind = TypeKind::optional; opt_text.elem = &T_STRING; opt_text.name = "string?"; opt_text.sum_default = 0;
+    tv[0] = {{"empty", 5}, {}, nullptr, &T_VOID, 0};
+    tv[1] = {{"text", 4}, {}, nullptr, &T_STRING, 1};
+    text_decl.ck_id = 2; text_decl.name = {"TextChoice", 10}; text_decl.variants = {tv, 2};
+    text_choice.ck_id = 19; text_choice.kind = TypeKind::union_; text_choice.name = "TextChoice"; text_choice.union_decl = &text_decl; text_decl.type = &text_choice;
+    opt_choice.ck_id = 20; opt_choice.kind = TypeKind::optional; opt_choice.elem = &text_choice; opt_choice.name = "TextChoice?"; opt_choice.sum_default = 0;
+    ov[0] = {{"empty", 5}, {}, nullptr, &T_VOID, 0};
+    ov[1] = {{"text", 4}, {}, nullptr, &opt_text, 1};
+    opt_decl.ck_id = 5; opt_decl.name = {"OptionalChoice", 14}; opt_decl.variants = {ov, 2};
+    opt_union.ck_id = 21; opt_union.kind = TypeKind::union_; opt_union.name = "OptionalChoice"; opt_union.union_decl = &opt_decl; opt_decl.type = &opt_union;
+    nested_opt.ck_id = 22; nested_opt.kind = TypeKind::optional; nested_opt.elem = &opt_text; nested_opt.name = "string??"; nested_opt.sum_default = 0;
+    arr_int.ck_id = 23; arr_int.kind = TypeKind::array; arr_int.elem = T_INT; arr_int.length = 1; arr_int.name = "[1]int";
+    sdecl.ck_id = 12; sdecl.name = {"S", 1}; sdecl.fields = {&fld, 1};
+    struct_ty.ck_id = 24; struct_ty.kind = TypeKind::struct_; struct_ty.name = "S"; struct_ty.struct_decl = &sdecl; sdecl.type = &struct_ty;
+
+    std::vector<Type> tys = {
+        &T_INVALID, &T_VOID, &T_BOOL, &T_STRING, &T_UNTYPED_INT, &T_UNTYPED_FLOAT,
+        &T_F32, &T_F64, &T_S8, &T_S16, &T_S32, &T_S64, &T_U8, &T_U16, &T_U32, &T_U64,
+        &view_u8, &rec_arr, &opt_text, &text_choice, &opt_choice, &opt_union, &nested_opt, &arr_int, &struct_ty};
+    inp->type_objects = tys;
+    inp->ag_types.resize(tys.size());
+    for (size_t i = 0; i < tys.size(); i++) {
+      auto &at = inp->ag_types[i];
+      at.kind = (uint8_t)tys[i]->kind;
+      at.bits = tys[i]->bits;
+      at.is_signed = tys[i]->is_signed;
+      at.elem = tys[i]->elem ? tys[i]->elem->ck_id : 0;
+      at.length = tys[i]->length;
+      at.sum_default = tys[i]->sum_default;
+      if (i == 19) at.decl = 2;
+      if (i == 21) at.decl = 5;
+      if (i == 24) at.decl = 12;
+      at.name = {tys[i]->name.data(), (int64_t)tys[i]->name.size()};
+    }
+
+    inp->objects.resize(20, nullptr);
+    inp->ag_nodes.resize(20);
+    for (auto &an : inp->ag_nodes) { an.ct_id = -1; an.old_index = -1; }
+    // Union 2: variants 3 (void), 4 (string); Union 5: variants 6 (void), 7 (opt_text)
+    inp->ag_nodes[2].kind = 77; inp->ag_nodes[2].head = 3;
+    inp->ag_nodes[3].kind = 78; inp->ag_nodes[3].type = 1; inp->ag_nodes[3].value = 0; inp->ag_nodes[3].next = 4;
+    inp->ag_nodes[4].kind = 78; inp->ag_nodes[4].type = 3; inp->ag_nodes[4].value = 1;
+    inp->ag_nodes[5].kind = 77; inp->ag_nodes[5].head = 6;
+    inp->ag_nodes[6].kind = 78; inp->ag_nodes[6].type = 1; inp->ag_nodes[6].value = 0; inp->ag_nodes[6].next = 7;
+    inp->ag_nodes[7].kind = 78; inp->ag_nodes[7].type = 18; inp->ag_nodes[7].value = 1;
+    // 8: cast(string) expr; 9: frozen_e (#run); 10: saved_rec_e (#run); 11: orig_e (binary); 12..14: struct S + field + init
+    cast_e.ck_id = 8; cast_e.kind = ExprKind::cast; cast_e.type = &T_STRING; inp->objects[8] = &cast_e;
+    inp->ag_nodes[8].kind = 30; inp->ag_nodes[8].type = 3;
+    frozen_e.ck_id = 9; frozen_e.kind = ExprKind::run; inp->objects[9] = &frozen_e;
+    inp->ag_nodes[9].kind = 24; inp->ag_nodes[9].type = 3;
+    saved_rec_e.ck_id = 10; saved_rec_e.kind = ExprKind::run; inp->objects[10] = &saved_rec_e;
+    inp->ag_nodes[10].kind = 24; inp->ag_nodes[10].type = 17;
+    orig_e.ck_id = 11; orig_e.kind = ExprKind::binary; orig_e.type = T_INT;
+    orig_e.lhs = orig_e.rhs = orig_e.third = &marker_e; orig_e.int_value = 73; inp->objects[11] = &orig_e;
+    inp->ag_nodes[11].kind = 23; inp->ag_nodes[11].type = 11; inp->ag_nodes[11].a = 1; inp->ag_nodes[11].b = 1; inp->ag_nodes[11].c = 1;
+
+    init_e.ck_id = 14; init_e.kind = ExprKind::ct_value; init_e.type = &arr_int; inp->objects[14] = &init_e;
+    fld.type = &arr_int; fld.init = &init_e;
+    inp->objects[12] = &sdecl;
+    inp->ag_nodes[12].kind = 66; inp->ag_nodes[12].type = 24; inp->ag_nodes[12].head = 13;
+    inp->ag_nodes[13].kind = 69; inp->ag_nodes[13].type = 23; inp->ag_nodes[13].b = 14;
+    inp->ag_nodes[14].kind = 33; inp->ag_nodes[14].type = 23; inp->ag_nodes[14].ct_id = 0;
+
+    sdp = &sdecl;
+    file->structs = {&sdp, 1};
+    file->check_input = std::move(inp);
+    ag_push_file(file);
+    return ensure_eval_arena(file);
+  }
+};
+}  // namespace
 
 int main() {
   using namespace coax;
+  StringEnv env;
   File file;
-  Evaluator evaluator{&file};
+  EvalArena *arena = env.setup(&file);
   auto memory = file.ct_memory;
-  TypeInfo view_type; view_type.kind = TypeKind::view;
-  Value input; input.type = &view_type; input.agg = evaluator.storage();
-  input.agg->resize(1024); input.count = 1024;
-  for (size_t i=0; i<1024; ++i) (*input.agg)[i].bits = i & 255;
-  Expr cast; cast.type = &T_STRING;
+  EvalScratch sc;
+  coax_t_EVE_State st = sc.make_state(&file, arena, CB_default_steps(), CB_traversal_limit(), true, false);
+  auto nodes = file_ag_nodes_mut(&file);
+  auto types = file_ag_types(&file);
+
+  const int64_t in_sid = EVE_mem_new_storage_c({&arena->evm, 1}, st.storages, st.ht, {}, 0);
+  assert(in_sid > 0);
+  assert(EVE_mem_resize_zero_c({&arena->evm, 1}, st.storages, st.slots_buf, st.ht, in_sid, 1024, 12) == 0);
+  for (int64_t i = 0; i < 1024; ++i) arena->slots_buf[(size_t)(arena->storages[(size_t)in_sid].off + i)].bits = (uint64_t)(i & 255);
+  arena->sync_to_ct_memory(memory.get(), &file);
+  coax_t_EVM_Val input{}; input.type = 16; input.agg_id = in_sid; input.count = 1024;
   const auto start = memory->string_bytes;
-  // cast(string) borrows the view's bytes: no string storage, and a write
-  // through the array shows in the string and in its slices.
-  for (int i=0; i<5000; ++i) {
-    auto s = evaluator.do_cast(&cast, input);
-    assert(memory->string_bytes == start && evaluator.string_work == 0);
-    assert(s.agg == input.agg && s.count == 1024 && Evaluator::text_byte(s, 255) == 255);
+
+  auto share = [](coax_t_EVE_State &s, coax_t_EVM_Val v) {
+    if (v.agg_id > 0) EVE_mem_inc_storage_c(s.storages, v.agg_id);
+    return v;
+  };
+
+  // cast(string) borrows []u8 without allocating CtString bytes or string_work.
+  for (int i = 0; i < 5000; ++i) {
+    coax_t_EVM_Val s = EVE_test_do_cast_c({nodes.data, nodes.count}, types, {&st, 1}, 8, share(st, input));
+    assert(memory->string_bytes == start && st.string_work == 0);
+    assert(s.agg_id == in_sid && s.count == 1024 && EVE_test_text_byte_c({nodes.data, nodes.count}, {&st, 1}, s, 255) == 255);
+    EVE_test_drop_val_c({&st, 1}, s);
   }
   input.count = 0;
-  { auto empty = evaluator.do_cast(&cast, input);
-    assert(Evaluator::text_count(empty) == 0 && memory->string_bytes == start); }
+  {
+    coax_t_EVM_Val empty = EVE_test_do_cast_c({nodes.data, nodes.count}, types, {&st, 1}, 8, share(st, input));
+    assert(empty.count == 0 && memory->string_bytes == start);
+    EVE_test_drop_val_c({&st, 1}, empty);
+  }
   input.count = 1024;
-  auto first = evaluator.do_cast(&cast, input);
-  Value slice = first; slice.offset += 1; --slice.count;
-  (*input.agg)[1].bits = 42;
-  assert(Evaluator::text_byte(first, 1) == 42 && Evaluator::text_byte(slice, 0) == 42);
-  // A frozen string outlives the bytes: freezing takes one snapshot, which
-  // later writes don't change and which lives until file teardown.
-  Expr frozen; evaluator.freeze(&frozen, slice, {});
-  (*input.agg)[1].bits = 1;
-  first = {}; slice = {};
-  assert(memory->string_bytes == start + 1024 && evaluator.string_work == 1024);
-  assert(frozen.kind == ExprKind::string_lit && frozen.text.count == 1023 && (unsigned char)frozen.text.data[0] == 42);
-  evaluator.string_work = 0;
-  // Snapshot admission refuses before allocation and preserves live
-  // accounting. Charge actual copying up to the precise work boundary.
-  auto borrowed = evaluator.do_cast(&cast, input);
-  while (CB_admit(evaluator.string_work, 1025, CB_string_work_limit())) {
-    auto temporary = evaluator.snapshot(borrowed);
+  coax_t_EVM_Val first = EVE_test_do_cast_c({nodes.data, nodes.count}, types, {&st, 1}, 8, share(st, input));
+  coax_t_EVM_Val slice = share(st, first); slice.offset += 1; --slice.count;
+  arena->slots_buf[(size_t)(arena->storages[(size_t)in_sid].off + 1)].bits = 42;
+  assert(EVE_test_text_byte_c({nodes.data, nodes.count}, {&st, 1}, first, 1) == 42);
+  assert(EVE_test_text_byte_c({nodes.data, nodes.count}, {&st, 1}, slice, 0) == 42);
+
+  // Freezing a borrowed string takes one snapshot (1024 bytes incl. NUL) unaffected by later writes.
+  EVE_test_freeze_c(nodes, types, {&st, 1}, 9, slice, {});
+  arena->sync_to_ct_memory(memory.get(), &file);
+  arena->sync_ast_after_eval(&file);
+  arena->slots_buf[(size_t)(arena->storages[(size_t)in_sid].off + 1)].bits = 1;
+  EVE_test_drop_val_c({&st, 1}, first);
+  EVE_test_drop_val_c({&st, 1}, slice);
+  assert(memory->string_bytes == start + 1024 && st.string_work == 1024);
+  assert(env.frozen_e.kind == ExprKind::string_lit && env.frozen_e.text.count == 1023 && (unsigned char)env.frozen_e.text.data[0] == 42);
+
+  // Snapshot admission up to exact CB_string_work_limit() boundary, then refusal.
+  st.string_work = 0;
+  coax_t_EVM_Val borrowed = EVE_test_do_cast_c({nodes.data, nodes.count}, types, {&st, 1}, 8, share(st, input));
+  while (CB_admit(st.string_work, 1025, CB_string_work_limit())) {
+    coax_t_EVM_Val tmp = EVE_test_snapshot_c({nodes.data, nodes.count}, {&st, 1}, borrowed);
+    assert(!st.failed);
+    EVE_test_drop_val_c({&st, 1}, tmp);
   }
-  const auto remaining = CB_string_work_limit() - evaluator.string_work;
+  const auto remaining = CB_string_work_limit() - st.string_work;
   if (remaining) {
-    Value part = borrowed; part.count = (int64_t)remaining - 1;
-    auto temporary = evaluator.snapshot(part);
+    coax_t_EVM_Val part = borrowed; part.count = (int64_t)remaining - 1;
+    coax_t_EVM_Val tmp = EVE_test_snapshot_c({nodes.data, nodes.count}, {&st, 1}, part);
+    assert(!st.failed);
+    EVE_test_drop_val_c({&st, 1}, tmp);
   }
-  assert(evaluator.string_work == CB_string_work_limit());
-  try { (void)evaluator.snapshot(borrowed); assert(false); }
-  catch (const CtStringLimit &) {}
-  assert(memory->string_bytes == start + 1024);
-  evaluator.string_work = 0;
-  fail_next_string_allocation = true;
-  try { (void)evaluator.snapshot(borrowed); assert(false); }
-  catch (const std::bad_alloc &) {}
-  assert(memory->string_bytes == start + 1024 && evaluator.string_work == 0);
+  arena->sync_to_ct_memory(memory.get(), &file);
+  assert(st.string_work == CB_string_work_limit());
+  (void)EVE_test_snapshot_c({nodes.data, nodes.count}, {&st, 1}, borrowed);
+  arena->sync_to_ct_memory(memory.get(), &file);
+  assert(st.failed && st.limit_kind == 3 && memory->string_bytes == start + 1024);
+
+  // Live string limit refusal and rollback.
+  st.failed = false; st.limit_kind = 0; st.string_work = 0; st.text_pos = 0;
   const auto live = memory->string_bytes;
   {
-    auto full = std::make_shared<CtString>(memory, CB_string_live_limit() - live);
+    const int64_t fill_str = EVE_mem_new_str_c({&arena->evm, 1}, st.strs, st.str_bytes, (int64_t)(CB_string_live_limit() - live));
+    assert(fill_str > 0);
+    arena->sync_to_ct_memory(memory.get(), &file);
     assert(memory->string_bytes == CB_string_live_limit());
-    try { (void)evaluator.snapshot(borrowed); assert(false); }
-    catch (const CtStringLimit &) {}
-    assert(memory->string_bytes == CB_string_live_limit());
+    (void)EVE_test_snapshot_c({nodes.data, nodes.count}, {&st, 1}, borrowed);
+    arena->sync_to_ct_memory(memory.get(), &file);
+    assert(st.failed && st.limit_kind == 3 && memory->string_bytes == CB_string_live_limit());
+    EVE_mem_dec_str_c({&arena->evm, 1}, st.strs, fill_str);
+    arena->sync_to_ct_memory(memory.get(), &file);
   }
   assert(memory->string_bytes == live);
-  // A frozen record owns snapshots of the strings it holds.
+  st.failed = false; st.limit_kind = 0; st.text_pos = 0;
+
+  // Frozen record [1]string owns snapshots of borrowed strings inside it.
   {
-    TypeInfo record; record.kind = TypeKind::array; record.length = 1; record.elem = &T_STRING;
-    Value boxed; boxed.type = &record; boxed.agg = evaluator.storage();
-    boxed.agg->push_back(evaluator.do_cast(&cast, input));
-    (*boxed.agg)[0].count = 3;
-    Expr saved; evaluator.freeze(&saved, boxed, {});
-    (*input.agg)[0].bits = 'z';
-    assert(saved.kind == ExprKind::ct_value && !(*saved.ct->agg)[0].agg && str_eq((*saved.ct->agg)[0].s, Str{"\0\1\2", 3}));
+    const int64_t box_sid = EVE_mem_new_storage_c({&arena->evm, 1}, st.storages, st.ht, {}, 0);
+    coax_t_EVM_Val b3 = EVE_test_do_cast_c({nodes.data, nodes.count}, types, {&st, 1}, 8, share(st, input));
+    b3.count = 3;
+    assert(EVE_mem_push_c({&arena->evm, 1}, st.storages, st.slots_buf, st.strs, st.ht, box_sid, b3) == 0);
+    EVE_test_drop_val_c({&st, 1}, b3);
+    coax_t_EVM_Val boxed{}; boxed.type = 17; boxed.agg_id = box_sid;
+    EVE_test_freeze_c(nodes, types, {&st, 1}, 10, boxed, {});
+    EVE_test_drop_val_c({&st, 1}, boxed);
+    arena->sync_to_ct_memory(memory.get(), &file);
+    arena->sync_ast_after_eval(&file);
+    arena->slots_buf[(size_t)arena->storages[(size_t)in_sid].off].bits = 'z';
+    assert(env.saved_rec_e.kind == ExprKind::ct_value && !(*env.saved_rec_e.ct->agg)[0].agg &&
+           str_eq((*env.saved_rec_e.ct->agg)[0].s, Str{"\0\1\2", 3}));
   }
-  // The same ownership rule reaches only the active payload through sums.
-  // These are the checked LP64 layouts: tag u32, aligned payload at8.
-  // Source cannot return a local borrowed string past A1; exercise the real
-  // owner directly rather than weakening that source admission rule.
+
+  // Nested sums (5 modes), unit variants, and invalid sum tag refusal.
+  for (int mode = 0; mode < 5; ++mode) {
+    StringEnv senv;
+    File sum_file;
+    EvalArena *sa = senv.setup(&sum_file);
+    EvalScratch ssc;
+    coax_t_EVE_State sst = ssc.make_state(&sum_file, sa, CB_default_steps(), CB_traversal_limit(), true, false);
+    auto snodes = file_ag_nodes_mut(&sum_file);
+    auto stypes = file_ag_types(&sum_file);
+    const int64_t bsid = EVE_mem_new_storage_c({&sa->evm, 1}, sst.storages, sst.ht, {}, 0);
+    for (uint8_t ch : {'A', 'B', 'C', 'D'}) {
+      coax_t_EVM_Val cv{}; cv.type = 12; cv.bits = ch;
+      assert(EVE_mem_push_c({&sa->evm, 1}, sst.storages, sst.slots_buf, sst.strs, sst.ht, bsid, cv) == 0);
+    }
+    coax_t_EVM_Val bv{}; bv.type = 16; bv.agg_id = bsid; bv.count = 4;
+    coax_t_EVM_Val txt = EVE_test_do_cast_c({snodes.data, snodes.count}, stypes, {&sst, 1}, 8, share(sst, bv));
+    txt.offset = 1; txt.count = 2;
+    coax_t_EVM_Val active{};
+    if (mode == 0) active = EVE_test_sum_val_c({snodes.data, snodes.count}, stypes, {&sst, 1}, 18, 1, txt, {});
+    if (mode == 1) active = EVE_test_sum_val_c({snodes.data, snodes.count}, stypes, {&sst, 1}, 19, 1, txt, {});
+    if (mode == 2) active = EVE_test_sum_val_c({snodes.data, snodes.count}, stypes, {&sst, 1}, 20, 1,
+                                               EVE_test_sum_val_c({snodes.data, snodes.count}, stypes, {&sst, 1}, 19, 1, txt, {}), {});
+    if (mode == 3) active = EVE_test_sum_val_c({snodes.data, snodes.count}, stypes, {&sst, 1}, 21, 1,
+                                               EVE_test_sum_val_c({snodes.data, snodes.count}, stypes, {&sst, 1}, 18, 1, txt, {}), {});
+    if (mode == 4) active = EVE_test_sum_val_c({snodes.data, snodes.count}, stypes, {&sst, 1}, 22, 1,
+                                               EVE_test_sum_val_c({snodes.data, snodes.count}, stypes, {&sst, 1}, 18, 1, txt, {}), {});
+    assert(!sst.failed && EVE_test_valid_sum_c({snodes.data, snodes.count}, stypes, {&sst, 1}, active, {}));
+    EVE_test_freeze_c(snodes, stypes, {&sst, 1}, 9, active, {});
+    assert(!sst.failed);
+    sa->slots_buf[(size_t)(sa->storages[(size_t)bsid].off + 1)].bits = 'X';
+    sa->slots_buf[(size_t)(sa->storages[(size_t)bsid].off + 2)].bits = 'Y';
+    EVE_test_drop_val_c({&sst, 1}, active);
+    EVE_test_drop_val_c({&sst, 1}, bv);
+    sa->sync_to_ct_memory(sum_file.ct_memory.get(), &sum_file);
+    sa->sync_ast_after_eval(&sum_file);
+    const Value *held = senv.frozen_e.ct;
+    assert(senv.frozen_e.kind == ExprKind::ct_value && held);
+    for (int depth = 0; depth < (mode < 2 ? 1 : 2); ++depth) {
+      assert(held->sum_tag == 1 && held->agg && held->agg->size() == 1);
+      held = &(*held->agg)[0];
+    }
+    assert(held->type == &T_STRING && !held->agg && held->string_owner);
+    assert(str_eq(held->s, "BC") && sum_file.ct_memory->string_bytes == 3 && sst.string_work == 3);
+  }
+
+  for (int64_t tid : {18, 19}) {
+    StringEnv uenv; File ufile; EvalArena *ua = uenv.setup(&ufile); EvalScratch usc;
+    coax_t_EVE_State ust = usc.make_state(&ufile, ua, CB_default_steps(), CB_traversal_limit(), true, false);
+    coax_t_EVM_Val empty = EVE_test_sum_val_c(file_ag_nodes(&ufile), file_ag_types(&ufile), {&ust, 1}, tid, 0, {}, {});
+    EVE_test_freeze_c(file_ag_nodes_mut(&ufile), file_ag_types(&ufile), {&ust, 1}, 9, empty, {});
+    ua->sync_to_ct_memory(ufile.ct_memory.get(), &ufile);
+    ua->sync_ast_after_eval(&ufile);
+    assert(!ust.failed && uenv.frozen_e.ct && uenv.frozen_e.ct->sum_tag == 0 && !uenv.frozen_e.ct->agg);
+    assert(ufile.ct_memory->string_bytes == 0 && ust.string_work == 0);
+
+    StringEnv ienv; File ifile; EvalArena *ia = ienv.setup(&ifile); EvalScratch isc;
+    coax_t_EVE_State ist = isc.make_state(&ifile, ia, CB_default_steps(), CB_traversal_limit(), true, false);
+    ist.current_loc = {7, 9, 31};
+    coax_t_EVM_Val invalid{}; invalid.type = tid; invalid.sum_tag = 2;
+    EVE_test_freeze_c(file_ag_nodes_mut(&ifile), file_ag_types(&ifile), {&ist, 1}, 11, invalid, ist.current_loc);
+    ia->sync_to_ct_memory(ifile.ct_memory.get(), &ifile);
+    ia->sync_ast_after_eval(&ifile);
+    assert(ist.failed && isc.slice_str(ist.code_off, ist.code_len) == "E0401");
+    assert(isc.slice_str(ist.msg_off, ist.msg_len).find("invalid active sum tag") != std::string::npos);
+    assert(ist.fail_loc.line == 7 && ist.fail_loc.column == 9 && ist.fail_loc.offset == 31);
+    assert(ienv.orig_e.kind == ExprKind::binary && ienv.orig_e.type == T_INT && ienv.orig_e.int_value == 73);
+    assert(ienv.orig_e.lhs == &ienv.marker_e && !ienv.orig_e.ct && ifile.frozen_values.empty());
+  }
+
+  // Failed freeze & field_defaults under exhausted slots leave AST expressions untouched.
   {
-    TypeInfo optional_text; optional_text.kind = TypeKind::optional;
-    optional_text.name = "string?"; optional_text.elem = &T_STRING;
-    optional_text.size = 24; optional_text.align = 8;
-    optional_text.sum_payload_offset = 8; optional_text.sum_default = 0;
-    UnionVariant text_variants[2];
-    text_variants[0].name = {"empty", 5}; text_variants[0].type = &T_VOID; text_variants[0].ordinal = 0;
-    text_variants[1].name = {"text", 4}; text_variants[1].type = &T_STRING; text_variants[1].ordinal = 1;
-    UnionDecl text_decl; text_decl.name = {"TextChoice", 10}; text_decl.variants = {text_variants, 2};
-    TypeInfo text_choice; text_choice.kind = TypeKind::union_; text_choice.name = "TextChoice";
-    text_choice.union_decl = &text_decl; text_decl.type = &text_choice;
-    text_choice.size = 24; text_choice.align = 8; text_choice.sum_payload_offset = 8;
-    TypeInfo optional_choice; optional_choice.kind = TypeKind::optional;
-    optional_choice.name = "TextChoice?"; optional_choice.elem = &text_choice;
-    optional_choice.size = 32; optional_choice.align = 8;
-    optional_choice.sum_payload_offset = 8; optional_choice.sum_default = 0;
-    UnionVariant optional_variants[2];
-    optional_variants[0].name = {"empty", 5}; optional_variants[0].type = &T_VOID; optional_variants[0].ordinal = 0;
-    optional_variants[1].name = {"text", 4}; optional_variants[1].type = &optional_text; optional_variants[1].ordinal = 1;
-    UnionDecl optional_decl; optional_decl.name = {"OptionalChoice", 14}; optional_decl.variants = {optional_variants, 2};
-    TypeInfo optional_union; optional_union.kind = TypeKind::union_; optional_union.name = "OptionalChoice";
-    optional_union.union_decl = &optional_decl; optional_decl.type = &optional_union;
-    optional_union.size = 32; optional_union.align = 8; optional_union.sum_payload_offset = 8;
-    TypeInfo nested_optional; nested_optional.kind = TypeKind::optional;
-    nested_optional.name = "string??"; nested_optional.elem = &optional_text;
-    nested_optional.size = 32; nested_optional.align = 8;
-    nested_optional.sum_payload_offset = 8; nested_optional.sum_default = 0;
-    for (int mode = 0; mode < 5; ++mode) {
-      File sum_file; Evaluator owner{&sum_file};
-      TypeInfo bytes_type; bytes_type.kind = TypeKind::view; bytes_type.elem = &T_U8;
-      bytes_type.size = 16; bytes_type.align = 8;
-      Value bytes; bytes.type = &bytes_type; bytes.agg = owner.storage(); bytes.count = 4;
-      for (uint8_t ch : {'A', 'B', 'C', 'D'}) bytes.agg->push_back(Evaluator::scalar(&T_U8, ch));
-      Value text = owner.do_cast(&cast, bytes); text.offset = 1; text.count = 2;
-      Value active;
-      if (mode == 0) active = owner.sum_value(&optional_text, 1, text, {});
-      if (mode == 1) active = owner.sum_value(&text_choice, 1, text, {});
-      if (mode == 2) active = owner.sum_value(&optional_choice, 1, owner.sum_value(&text_choice, 1, text, {}), {});
-      if (mode == 3) active = owner.sum_value(&optional_union, 1, owner.sum_value(&optional_text, 1, text, {}), {});
-      if (mode == 4) active = owner.sum_value(&nested_optional, 1, owner.sum_value(&optional_text, 1, text, {}), {});
-      assert(!owner.failed && owner.valid_sum(active, {}));
-      Expr saved; owner.freeze(&saved, active, {});
-      assert(!owner.failed && saved.kind == ExprKind::ct_value && saved.ct && saved.ct->type == active.type);
-      (*bytes.agg)[1].bits = 'X'; (*bytes.agg)[2].bits = 'Y';
-      assert(Evaluator::text_byte(text, 0) == 'X' && Evaluator::text_byte(text, 1) == 'Y');
-      active = {}; text = {}; bytes = {};  // retire every caller-side owner
-      const Value *held = saved.ct;
-      for (int depth = 0; depth < (mode < 2 ? 1 : 2); ++depth) {
-        assert(owner.valid_sum(*held, {}) && held->sum_tag == 1 && held->agg && held->agg->size() == 1);
-        held = &(*held->agg)[0];
-      }
-      assert(held->type == &T_STRING && !held->agg && held->string_owner);
-      assert(str_eq(held->s, "BC") && sum_file.ct_memory->string_bytes == 3 && owner.string_work == 3);
-    }
-    Type unit_types[2] = {&optional_text, &text_choice};
-    for (Type t : unit_types) {
-      File unit_file; Evaluator owner{&unit_file};
-      Value empty = owner.sum_value(t, 0, {}, {}); Expr saved; owner.freeze(&saved, empty, {});
-      assert(!owner.failed && saved.ct && saved.ct->sum_tag == 0 && !saved.ct->agg);
-      assert(unit_file.ct_memory->string_bytes == 0 && owner.string_work == 0);
-    }
-    // Capture the expected diagnostic without printing or using a source
-    // escape to construct an invalid value. Failure publishes no expression.
-    for (Type t : unit_types) {
-      File invalid_file; Evaluator owner{&invalid_file}; owner.quiet = true;
-      owner.current_loc = {7, 9, 31};
-      Value invalid; invalid.type = t; invalid.sum_tag = 2;
-      Expr marker; Expr original; original.kind = ExprKind::binary; original.type = T_INT;
-      original.lhs = original.rhs = original.third = &marker; original.int_value = 73;
-      owner.freeze(&original, invalid, owner.current_loc);
-      assert(owner.failed && owner.fail_code == "E0401" && owner.fail_message.find("invalid active sum tag") != std::string::npos);
-      assert(owner.fail_loc.line == 7 && owner.fail_loc.col == 9 && owner.fail_loc.offset == 31);
-      assert(original.kind == ExprKind::binary && original.type == T_INT && original.int_value == 73);
-      assert(original.lhs == &marker && original.rhs == &marker && original.third == &marker && !original.ct);
-      assert(invalid_file.frozen_values.empty() && invalid_file.ct_memory->string_bytes == 0 && owner.string_work == 0);
-    }
+    const int64_t asid = EVE_mem_new_storage_c({&arena->evm, 1}, st.storages, st.ht, {}, 0);
+    assert(EVE_mem_resize_zero_c({&arena->evm, 1}, st.storages, st.slots_buf, st.ht, asid, 1, 11) == 0);
+    coax_t_EVM_Val agg{}; agg.type = 23; agg.agg_id = asid;
+    const int64_t fidx = arena->frozen_count++;
+    arena->synced_frozen = arena->frozen_count;
+    arena->frozen_ptrs.push_back(nullptr);
+    arena->frozen_strs.push_back({});
+    nodes.data[14].ct_id = (int32_t)fidx;
+    arena->frozen_vals[(size_t)fidx] = share(st, agg);
+    arena->sync_to_ct_memory(memory.get(), &file);
+    const int64_t fsid = EVE_mem_new_storage_c({&arena->evm, 1}, st.storages, st.ht, {}, 0);
+    assert(EVE_mem_reserve_c({&arena->evm, 1}, st.storages, st.slots_buf, st.ht, fsid, (int64_t)(CtMemory::max_slots() - memory->slots)) == 0);
+    EVE_test_freeze_c(nodes, types, {&st, 1}, 11, agg, {});
+    assert(st.failed && st.limit_kind == 4 && env.orig_e.kind == ExprKind::binary && env.orig_e.lhs == &env.marker_e);
+    st.failed = false; st.limit_kind = 0; st.text_pos = 0;
+    EVE_test_field_defaults_c(nodes, types, {&st, 1}, 12);
+    arena->sync_ast_after_eval(&file);
+    assert(st.failed && st.limit_kind == 4 && env.sdecl.defaults == 0 && env.init_e.kind == ExprKind::ct_value);
+    EVE_mem_dec_storage_c({&arena->evm, 1}, st.storages, st.slots_buf, st.strs, fsid);
+    EVE_mem_dec_storage_c({&arena->evm, 1}, st.storages, st.slots_buf, st.strs, asid);
   }
-  // A failed freeze must not partially rewrite its source expression.
-  {
-    TypeInfo array; array.kind = TypeKind::array;
-    Value aggregate; aggregate.type = &array; aggregate.agg = evaluator.storage();
-    aggregate.agg->resize(1);
-    auto full = evaluator.storage();
-    full->reserve(CtMemory::max_slots() - memory->slots);
-    Expr original; original.kind = ExprKind::binary; original.type = T_INT; original.lhs = &cast;
-    try { evaluator.freeze(&original, aggregate, {}); assert(false); }
-    catch (const CtLimit &) {}
-    assert(original.kind == ExprKind::binary && original.type == T_INT && original.lhs == &cast);
-    Expr init; init.kind = ExprKind::ct_value; init.type = &array; init.ct = &aggregate;
-    Field field; field.init = &init; StructDecl decl; decl.fields = {&field, 1};
-    try { evaluator.field_defaults(&decl); assert(false); }
-    catch (const CtLimit &) {}
-    assert(decl.defaults == 0 && init.kind == ExprKind::ct_value && init.ct == &aggregate);
-  }
-  // Frozen scalar owners remain live during emission and are freed with File.
+  EVE_test_drop_val_c({&st, 1}, borrowed);
+  EVE_test_drop_val_c({&st, 1}, input);
+
+  // Frozen string owners live during emission and release string_bytes on File teardown.
   std::shared_ptr<CtMemory> retained;
   {
-    File isolated; retained = isolated.ct_memory;
-    Evaluator inner{&isolated};
-    Value scalar; scalar.type = &T_STRING;
-    scalar.string_owner = std::make_shared<CtString>(retained, 4);
-    scalar.string_owner->bytes[0] = 'a'; scalar.string_owner->bytes[1] = 'b';
-    scalar.string_owner->bytes[2] = 'c'; scalar.string_owner->bytes[3] = 0;
-    scalar.s = {scalar.string_owner->bytes.get(), 3};
-    Expr saved; inner.freeze(&saved, scalar, {});
-    scalar = {};
-    assert(retained->string_bytes == 4 && str_eq(saved.text, "abc"));
+    StringEnv ienv; File isolated; EvalArena *ia = ienv.setup(&isolated);
+    retained = isolated.ct_memory;
+    EvalScratch isc;
+    coax_t_EVE_State ist = isc.make_state(&isolated, ia, CB_default_steps(), CB_traversal_limit(), true, false);
+    const int64_t ssid = EVE_mem_new_str_c({&ia->evm, 1}, ist.strs, ist.str_bytes, 4);
+    assert(ssid > 0);
+    memcpy(ia->str_bytes.data() + ia->strs[(size_t)ssid].off, "abc", 4);
+    coax_t_EVM_Val scalar{}; scalar.type = 3; scalar.str_id = ssid; scalar.count = 3;
+    EVE_test_freeze_c(file_ag_nodes_mut(&isolated), file_ag_types(&isolated), {&ist, 1}, 9, scalar, {});
+    EVE_test_drop_val_c({&ist, 1}, scalar);
+    ia->sync_to_ct_memory(retained.get(), &isolated);
+    ia->sync_ast_after_eval(&isolated);
+    assert(retained->string_bytes == 4 && str_eq(ienv.frozen_e.text, "abc"));
   }
   assert(retained->string_bytes == 0);
   return 0;

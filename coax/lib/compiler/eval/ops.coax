@@ -1,0 +1,944 @@
+// Compile-time scalar arithmetic, casts, comparisons, strict math, byte intrinsics,
+// #ref_of ULP tolerances, and call-presence AST inspection (R25, #34).
+#authority;
+
+#load "../ast-graph.coax";
+#load "../strict-math.coax";
+
+EVO_T_VOID   :: 1;
+EVO_T_BOOL   :: 2;
+EVO_T_STRING :: 3;
+EVO_T_F32    :: 6;
+EVO_T_F64    :: 7;
+EVO_T_S8     :: 8;
+EVO_T_S16    :: 9;
+EVO_T_S32    :: 10;
+EVO_T_S64    :: 11;
+EVO_T_U8     :: 12;
+EVO_T_U16    :: 13;
+EVO_T_U32    :: 14;
+EVO_T_U64    :: 15;
+
+EVO_TOK_EQUAL    :: cast(u32)23;
+EVO_TOK_PLUS_EQ  :: cast(u32)24;
+EVO_TOK_MINUS_EQ :: cast(u32)25;
+EVO_TOK_STAR_EQ  :: cast(u32)26;
+EVO_TOK_SLASH_EQ :: cast(u32)27;
+EVO_TOK_PCT_EQ   :: cast(u32)28;
+EVO_TOK_AMP_EQ   :: cast(u32)29;
+EVO_TOK_PIPE_EQ  :: cast(u32)30;
+EVO_TOK_CARET_EQ :: cast(u32)31;
+EVO_TOK_SHL_EQ   :: cast(u32)32;
+EVO_TOK_SHR_EQ   :: cast(u32)33;
+EVO_TOK_PLUS     :: cast(u32)34;
+EVO_TOK_MINUS    :: cast(u32)35;
+EVO_TOK_STAR     :: cast(u32)36;
+EVO_TOK_SLASH    :: cast(u32)37;
+EVO_TOK_PERCENT  :: cast(u32)38;
+EVO_TOK_AMP      :: cast(u32)39;
+EVO_TOK_PIPE     :: cast(u32)40;
+EVO_TOK_CARET    :: cast(u32)41;
+EVO_TOK_SHL      :: cast(u32)42;
+EVO_TOK_SHR      :: cast(u32)43;
+EVO_TOK_EQEQ     :: cast(u32)44;
+EVO_TOK_NOTEQ    :: cast(u32)45;
+EVO_TOK_LT       :: cast(u32)46;
+EVO_TOK_LE       :: cast(u32)47;
+EVO_TOK_GT       :: cast(u32)48;
+EVO_TOK_GE       :: cast(u32)49;
+EVO_TOK_ANDAND   :: cast(u32)50;
+EVO_TOK_OROR     :: cast(u32)51;
+EVO_TOK_BANG     :: cast(u32)52;
+
+EVO_INTR_SIN   :: cast(u32)1;
+EVO_INTR_COS   :: cast(u32)2;
+EVO_INTR_TAN   :: cast(u32)3;
+EVO_INTR_EXP   :: cast(u32)4;
+EVO_INTR_LOG   :: cast(u32)5;
+EVO_INTR_SQRT  :: cast(u32)6;
+EVO_INTR_FLOOR :: cast(u32)7;
+EVO_INTR_ABS   :: cast(u32)8;
+EVO_INTR_POW   :: cast(u32)9;
+EVO_INTR_FMA   :: cast(u32)10;
+
+EVO_BI_BYTES_OVERLAP :: cast(u32)1;
+EVO_BI_F32_FROM_BITS :: cast(u32)2;
+EVO_BI_F64_FROM_BITS :: cast(u32)3;
+EVO_BI_F32_BITS      :: cast(u32)4;
+EVO_BI_F64_BITS      :: cast(u32)5;
+EVO_BI_VALUE_BARRIER :: cast(u32)6;
+EVO_BI_ADD_WRAP      :: cast(u32)7;
+EVO_BI_SUB_WRAP      :: cast(u32)8;
+EVO_BI_MUL_WRAP      :: cast(u32)9;
+EVO_BI_ROTL          :: cast(u32)10;
+EVO_BI_ROTR          :: cast(u32)11;
+EVO_BI_MUL_WIDE      :: cast(u32)12;
+EVO_BI_SECURE_ZERO   :: cast(u32)13;
+EVO_BI_ADD_CHECKED   :: cast(u32)14;
+EVO_BI_SUB_CHECKED   :: cast(u32)15;
+EVO_BI_MUL_CHECKED   :: cast(u32)16;
+EVO_BI_ADD_SAT       :: cast(u32)17;
+EVO_BI_SUB_SAT       :: cast(u32)18;
+EVO_BI_MUL_SAT       :: cast(u32)19;
+EVO_BI_IS_OK         :: cast(u32)20;
+EVO_BI_IS_ERR        :: cast(u32)21;
+
+EVO_OK             :: 0;
+EVO_ERR_DIV_ZERO   :: 1;
+EVO_ERR_INT_OVER   :: 2;
+EVO_ERR_SHIFT      :: 3;
+EVO_ERR_CAST       :: 4;
+EVO_ERR_NON_FINITE :: 5;
+EVO_ERR_OVERLAP    :: 6;
+
+EVO_ArithRes :: struct {
+  ok: bool;
+  bits: u64;
+  sat_bits: u64;
+}
+
+EVO_Res :: struct {
+  err: int;
+  bits: u64;
+  f_bits: u64;
+  hi_bits: u64;
+  sum_tag: u32;
+}
+
+EVO_canon_bits :: (bits_width: int, is_signed: bool, raw: u64) -> u64 #effects(traps) {
+  if bits_width >= 64 { return raw; }
+  mask := (cast(u64)1 << cast(u32)bits_width) - 1;
+  masked := raw & mask;
+  if is_signed && ((masked >> cast(u32)(bits_width - 1)) & 1) != 0 {
+    return masked | (mask ^ 0xFFFFFFFFFFFFFFFF);
+  }
+  return masked;
+}
+
+EVO_assign_base_op :: (op: u32) -> u32 #effects(traps) {
+  if op >= EVO_TOK_PLUS_EQ && op <= EVO_TOK_SHR_EQ { return op + 10; }
+  return op;
+}
+
+EVO_f64_bits_finite :: (b: u64) -> bool #pure {
+  return (b & 0x7FFFFFFFFFFFFFFF) < 0x7FF0000000000000;
+}
+
+EVO_f64_bits_nan :: (b: u64) -> bool #pure {
+  return (b & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000;
+}
+
+EVO_f32_bits_finite :: (b: u32) -> bool #pure {
+  return (b & 0x7FFFFFFF) < 0x7F800000;
+}
+
+EVO_f32_bits_nan :: (b: u32) -> bool #pure {
+  return (b & 0x7FFFFFFF) > 0x7F800000;
+}
+
+EVO_f64_to_f32_bits :: (b: u64) -> u32 #effects(traps) {
+  sign := cast,trunc(u32)(b >> 63) << 31;
+  exp64 := cast(int)((b >> 52) & 0x7FF);
+  mant64 := b & 0x000FFFFFFFFFFFFF;
+  if exp64 == 0x7FF {
+    if mant64 != 0 { return sign | 0x7FC00000; }
+    return sign | 0x7F800000;
+  }
+  e32 := exp64 - 1023 + 127;
+  if e32 >= 255 { return sign | 0x7F800000; }
+  sig := mant64 | 0x0010000000000000;
+  if e32 >= 2 {
+    q := sig >> 29;
+    rem := sig & 0x1FFFFFFF;
+    if rem > 0x10000000 || (rem == 0x10000000 && (q & 1) != 0) { q += 1; }
+    if q == 0x01000000 { e32 += 1; }
+    return sign | (cast,trunc(u32)e32 << 23) | (cast,trunc(u32)q & 0x7FFFFF);
+  }
+  sh := 30 - e32;
+  if sh > 53 { return sign; } // mutant: equivalent (for sh == 54, sig < 2^53 == half so rounding also yields 0)
+  q := sig >> cast(u32)sh;
+  half := cast(u64)1 << cast(u32)(sh - 1);
+  rem := sig & ((half << 1) - 1);
+  if rem > half || (rem == half && (q & 1) != 0) { q += 1; }
+  return sign | cast,trunc(u32)q;
+}
+
+EVO_f32_bits_to_f64_bits :: (u: u32) -> u64 #effects(traps) {
+  sign := cast(u64)(u >> 31) << 63;
+  exp32 := cast(int)((u >> 23) & 0xFF);
+  mant32 := cast(u64)(u & 0x7FFFFF);
+  if exp32 == 0xFF {
+    if mant32 != 0 { return sign | 0x7FF8000000000000; }
+    return sign | 0x7FF0000000000000;
+  }
+  if exp32 == 0 {
+    if mant32 == 0 { return sign; }
+    e := -126;
+    m := mant32;
+    while (m & 0x800000) == 0 {
+      m = m << 1;
+      e -= 1;
+    }
+    return sign | (cast(u64)(e + 1023) << 52) | ((m & 0x7FFFFF) << 29);
+  }
+  return sign | (cast(u64)(exp32 - 127 + 1023) << 52) | (mant32 << 29);
+}
+
+EVO_round_float_bits :: (is_f32: bool, b: u64) -> u64 #effects(traps) {
+  if is_f32 { return EVO_f32_bits_to_f64_bits(EVO_f64_to_f32_bits(b)); }
+  return b;
+}
+
+EVO_bits_to_f64 :: (b: u64) -> f64 #effects(reads, writes, traps) {
+  if EVO_f64_bits_finite(b) { return f64_from_bits(b); }
+  zf := f64_from_bits(value_barrier(cast(u64)0));
+  if (b & 0x000FFFFFFFFFFFFF) != 0 { return zf / zf; }
+  if (b >> 63) != 0 { return -1.0 / zf; }
+  return 1.0 / zf;
+}
+
+EVO_arith_exact :: (
+  op_idx: int,
+  bits_width: int,
+  is_signed: bool,
+  a: u64,
+  b: u64
+) -> EVO_ArithRes #effects(reads, writes, traps) {
+  if !is_signed {
+    ua := EVO_canon_bits(bits_width, false, a);
+    ub := EVO_canon_bits(bits_width, false, b);
+    hi := ifx bits_width >= 64 then cast(u64)0xFFFFFFFFFFFFFFFF else (cast(u64)1 << cast(u32)bits_width) - 1;
+    if op_idx == 0 {
+      r := add_wrap(ua, ub);
+      if r < ua || r > hi { return EVO_ArithRes.{sat_bits = hi}; }
+      return EVO_ArithRes.{ok = true, bits = r};
+    }
+    if op_idx == 1 {
+      if ub > ua { return EVO_ArithRes.{sat_bits = 0}; }
+      return EVO_ArithRes.{ok = true, bits = sub_wrap(ua, ub)};
+    }
+    p := mul_wide(ua, ub);
+    if p.hi != 0 || p.lo > hi { return EVO_ArithRes.{sat_bits = hi}; }
+    return EVO_ArithRes.{ok = true, bits = p.lo};
+  }
+  sa := cast,trunc(s64)EVO_canon_bits(bits_width, true, a);
+  sb := cast,trunc(s64)EVO_canon_bits(bits_width, true, b);
+  min_s64: s64 = -9223372036854775807 - 1;
+  max_s64: s64 = 9223372036854775807;
+  lo_s := ifx bits_width >= 64 then min_s64 else -(cast(s64)1 << cast(u32)(bits_width - 1));
+  hi_s := ifx bits_width >= 64 then max_s64 else (cast(s64)1 << cast(u32)(bits_width - 1)) - 1;
+  lo_u := EVO_canon_bits(bits_width, true, cast,trunc(u64)lo_s);
+  hi_u := cast,trunc(u64)hi_s;
+  if op_idx == 0 {
+    if sb > 0 && sa > hi_s - sb { return EVO_ArithRes.{sat_bits = hi_u}; } // mutant: equivalent (at sb == 0, sa <= hi_s so sa > hi_s - 0 is false)
+    if sb < 0 && sa < lo_s - sb { return EVO_ArithRes.{sat_bits = lo_u}; } // mutant: equivalent (at sb == 0, sa >= lo_s so sa < lo_s - 0 is false)
+    return EVO_ArithRes.{ok = true, bits = EVO_canon_bits(bits_width, true, add_wrap(cast,trunc(u64)sa, cast,trunc(u64)sb))};
+  }
+  if op_idx == 1 {
+    if sb < 0 && sa > hi_s + sb { return EVO_ArithRes.{sat_bits = hi_u}; } // mutant: equivalent (at sb == 0, sa <= hi_s so sa > hi_s + 0 is false)
+    if sb > 0 && sa < lo_s + sb { return EVO_ArithRes.{sat_bits = lo_u}; } // mutant: equivalent (at sb == 0, sa >= lo_s so sa < lo_s + 0 is false)
+    return EVO_ArithRes.{ok = true, bits = EVO_canon_bits(bits_width, true, sub_wrap(cast,trunc(u64)sa, cast,trunc(u64)sb))};
+  }
+  neg_a := sa < 0; // mutant: equivalent (at sa == 0, sub_wrap(0, 0) == 0 and product p.lo == 0 so +0 == -0)
+  neg_b := sb < 0; // mutant: equivalent (at sb == 0, sub_wrap(0, 0) == 0 and product p.lo == 0 so +0 == -0)
+  ma := ifx neg_a then sub_wrap(0, cast,trunc(u64)sa) else cast,trunc(u64)sa;
+  mb := ifx neg_b then sub_wrap(0, cast,trunc(u64)sb) else cast,trunc(u64)sb;
+  neg := neg_a != neg_b;
+  lim := ifx neg then sub_wrap(0, cast,trunc(u64)lo_s) else hi_u;
+  p := mul_wide(ma, mb);
+  if p.hi != 0 || p.lo > lim { return EVO_ArithRes.{sat_bits = ifx neg then lo_u else hi_u}; }
+  raw := ifx neg then sub_wrap(0, p.lo) else p.lo;
+  return EVO_ArithRes.{ok = true, bits = EVO_canon_bits(bits_width, true, raw)};
+}
+
+EVO_int_op :: (
+  op: u32,
+  bits_width: int,
+  is_signed: bool,
+  a: u64,
+  b: u64,
+  rhs_signed: bool
+) -> EVO_Res #effects(reads, writes, traps) {
+  _ = rhs_signed;
+  if op == EVO_TOK_AMP { return EVO_Res.{bits = EVO_canon_bits(bits_width, is_signed, a & b)}; }
+  if op == EVO_TOK_PIPE { return EVO_Res.{bits = EVO_canon_bits(bits_width, is_signed, a | b)}; }
+  if op == EVO_TOK_CARET { return EVO_Res.{bits = EVO_canon_bits(bits_width, is_signed, a ^ b)}; }
+  if op == EVO_TOK_SHL || op == EVO_TOK_SHR {
+    if b >= cast(u64)bits_width { return EVO_Res.{err = EVO_ERR_SHIFT}; }
+    sh := cast(u32)b;
+    if op == EVO_TOK_SHL { return EVO_Res.{bits = EVO_canon_bits(bits_width, is_signed, a << sh)}; }
+    if is_signed {
+      sa := cast,trunc(s64)EVO_canon_bits(bits_width, true, a);
+      return EVO_Res.{bits = EVO_canon_bits(bits_width, true, cast,trunc(u64)(sa >> sh))};
+    }
+    return EVO_Res.{bits = EVO_canon_bits(bits_width, false, a) >> sh};
+  }
+  if op == EVO_TOK_PLUS || op == EVO_TOK_MINUS || op == EVO_TOK_STAR {
+    ar := EVO_arith_exact(cast(int)(op - EVO_TOK_PLUS), bits_width, is_signed, a, b);
+    if !ar.ok { return EVO_Res.{err = EVO_ERR_INT_OVER}; }
+    return EVO_Res.{bits = ar.bits};
+  }
+  if !is_signed {
+    ua := EVO_canon_bits(bits_width, false, a);
+    ub := EVO_canon_bits(bits_width, false, b);
+    if ub == 0 { return EVO_Res.{err = EVO_ERR_DIV_ZERO}; }
+    return EVO_Res.{bits = ifx op == EVO_TOK_SLASH then ua / ub else ua % ub};
+  }
+  sa := cast,trunc(s64)EVO_canon_bits(bits_width, true, a);
+  sb := cast,trunc(s64)EVO_canon_bits(bits_width, true, b);
+  if sb == 0 { return EVO_Res.{err = EVO_ERR_DIV_ZERO}; }
+  min_s64: s64 = -9223372036854775807 - 1;
+  lo_s := ifx bits_width >= 64 then min_s64 else -(cast(s64)1 << cast(u32)(bits_width - 1));
+  if sa == lo_s && sb == -1 {
+    if op == EVO_TOK_SLASH { return EVO_Res.{err = EVO_ERR_INT_OVER}; }
+    return EVO_Res.{bits = 0};
+  }
+  rv := ifx op == EVO_TOK_SLASH then sa / sb else sa % sb;
+  return EVO_Res.{bits = EVO_canon_bits(bits_width, true, cast,trunc(u64)rv)};
+}
+
+EVO_float_op :: (op: u32, bits_width: int, a_fbits: u64, b_fbits: u64) -> u64 #effects(reads, writes, traps) {
+  a := EVO_bits_to_f64(a_fbits);
+  b := EVO_bits_to_f64(b_fbits);
+  r := ifx op == EVO_TOK_PLUS then a + b
+       else ifx op == EVO_TOK_MINUS then a - b
+       else ifx op == EVO_TOK_STAR then a * b
+       else a / b;
+  return EVO_round_float_bits(bits_width == 32, f64_bits(r));
+}
+
+EVO_cmp_scalar :: (
+  op: u32,
+  is_float: bool,
+  is_signed: bool,
+  a_bits: u64,
+  b_bits: u64,
+  a_fbits: u64,
+  b_fbits: u64
+) -> bool #effects(reads, writes, traps) {
+  if is_float {
+    a := EVO_bits_to_f64(a_fbits);
+    b := EVO_bits_to_f64(b_fbits);
+    if op == EVO_TOK_EQEQ { return a == b; }
+    if op == EVO_TOK_NOTEQ { return a != b; }
+    if op == EVO_TOK_LT { return a < b; }
+    if op == EVO_TOK_LE { return a <= b; }
+    if op == EVO_TOK_GT { return a > b; }
+    return a >= b;
+  }
+  if is_signed {
+    x := cast,trunc(s64)a_bits;
+    y := cast,trunc(s64)b_bits;
+    if op == EVO_TOK_EQEQ { return x == y; }
+    if op == EVO_TOK_NOTEQ { return x != y; }
+    if op == EVO_TOK_LT { return x < y; }
+    if op == EVO_TOK_LE { return x <= y; }
+    if op == EVO_TOK_GT { return x > y; }
+    return x >= y;
+  }
+  if op == EVO_TOK_EQEQ { return a_bits == b_bits; }
+  if op == EVO_TOK_NOTEQ { return a_bits != b_bits; }
+  if op == EVO_TOK_LT { return a_bits < b_bits; }
+  if op == EVO_TOK_LE { return a_bits <= b_bits; }
+  if op == EVO_TOK_GT { return a_bits > b_bits; }
+  return a_bits >= b_bits;
+}
+
+EVO_fits_int :: (from_signed: bool, raw: u64, to_bits: int, to_signed: bool) -> bool #effects(traps) {
+  if from_signed {
+    sv := cast,trunc(s64)raw;
+    if to_signed {
+      if to_bits >= 64 { return true; }
+      lo := -(cast(s64)1 << cast(u32)(to_bits - 1));
+      hi := (cast(s64)1 << cast(u32)(to_bits - 1)) - 1;
+      return sv >= lo && sv <= hi;
+    }
+    if sv < 0 { return false; }
+    if to_bits >= 64 { return true; }
+    hi := (cast(u64)1 << cast(u32)to_bits) - 1;
+    return cast(u64)sv <= hi;
+  }
+  if to_signed {
+    hi := (cast(u64)1 << cast(u32)(to_bits - 1)) - 1;
+    return raw <= hi;
+  }
+  if to_bits >= 64 { return true; }
+  hi := (cast(u64)1 << cast(u32)to_bits) - 1;
+  return raw <= hi;
+}
+
+EVO_cast_scalar :: (
+  from_float: bool,
+  from_signed: bool,
+  to_float: bool,
+  to_bits: int,
+  to_signed: bool,
+  is_trunc: bool,
+  v_bits: u64,
+  v_fbits: u64
+) -> EVO_Res #effects(reads, writes, traps) {
+  if to_float {
+    if from_float {
+      if to_bits == 32 {
+        u := EVO_f64_to_f32_bits(v_fbits);
+        if EVO_f64_bits_finite(v_fbits) && !EVO_f32_bits_finite(u) {
+          return EVO_Res.{err = EVO_ERR_CAST};
+        }
+        return EVO_Res.{f_bits = EVO_f32_bits_to_f64_bits(u)};
+      }
+      return EVO_Res.{f_bits = v_fbits};
+    }
+    if from_signed {
+      sv := cast,trunc(s64)v_bits;
+      f := ifx to_bits == 32 then cast(f64)cast(f32)sv else cast(f64)sv;
+      return EVO_Res.{f_bits = f64_bits(f)};
+    }
+    f := ifx to_bits == 32 then cast(f64)cast(f32)v_bits else cast(f64)v_bits;
+    return EVO_Res.{f_bits = f64_bits(f)};
+  }
+  if from_float {
+    exp64 := cast(int)((v_fbits >> 52) & 0x7FF);
+    e := exp64 - 1023;
+    if e < 0 { return EVO_Res.{bits = 0}; }
+    neg := (v_fbits >> 63) != 0;
+    if (!to_signed && neg) || e >= to_bits { return EVO_Res.{err = EVO_ERR_CAST}; }
+    sig := (v_fbits & 0x000FFFFFFFFFFFFF) | 0x0010000000000000;
+    mag := ifx e > 52 then (sig << cast(u32)(e - 52)) else (sig >> cast(u32)(52 - e)); // mutant: equivalent (at e == 52, sig << 0 and sig >> 0 both equal sig)
+    if !to_signed {
+      return EVO_Res.{bits = mag};
+    }
+    lim := cast(u64)1 << cast(u32)(to_bits - 1);
+    if neg {
+      if mag > lim { return EVO_Res.{err = EVO_ERR_CAST}; }
+      return EVO_Res.{bits = EVO_canon_bits(to_bits, true, sub_wrap(0, mag))};
+    }
+    if mag >= lim { return EVO_Res.{err = EVO_ERR_CAST}; }
+    return EVO_Res.{bits = mag};
+  }
+  if is_trunc {
+    return EVO_Res.{bits = EVO_canon_bits(to_bits, to_signed, v_bits)};
+  }
+  if !EVO_fits_int(from_signed, v_bits, to_bits, to_signed) {
+    return EVO_Res.{err = EVO_ERR_CAST};
+  }
+  return EVO_Res.{bits = EVO_canon_bits(to_bits, to_signed, v_bits)};
+}
+
+EVO_finish_math :: (res_bits: u64) -> EVO_Res #effects(traps) {
+  if !EVO_f64_bits_finite(res_bits) { return EVO_Res.{err = EVO_ERR_NON_FINITE}; }
+  return EVO_Res.{f_bits = res_bits};
+}
+
+EVO_math :: (
+  intr: u32,
+  is_f32: bool,
+  a_fbits: u64,
+  b_fbits: u64,
+  c_fbits: u64
+) -> EVO_Res #effects(reads, writes, traps) {
+  if !EVO_f64_bits_finite(a_fbits) { return EVO_Res.{err = EVO_ERR_NON_FINITE}; }
+  if intr == EVO_INTR_ABS {
+    return EVO_Res.{f_bits = EVO_round_float_bits(is_f32, a_fbits & 0x7FFFFFFFFFFFFFFF)};
+  }
+  a := f64_from_bits(a_fbits);
+  if intr == EVO_INTR_SIN {
+    return EVO_finish_math(EVO_round_float_bits(is_f32, f64_bits(SM_sin(a))));
+  }
+  if intr == EVO_INTR_COS {
+    return EVO_finish_math(EVO_round_float_bits(is_f32, f64_bits(SM_cos(a))));
+  }
+  if intr == EVO_INTR_EXP {
+    if a > SM_EXP_OVER { return EVO_Res.{err = EVO_ERR_NON_FINITE}; } // mutant: equivalent (SM_EXP_OVER itself is finite in IEEE-754 binary64 and strictly < overflow boundary)
+    return EVO_finish_math(EVO_round_float_bits(is_f32, f64_bits(SM_exp(a))));
+  }
+  if intr == EVO_INTR_LOG {
+    if a <= 0.0 { return EVO_Res.{err = EVO_ERR_NON_FINITE}; }
+    return EVO_finish_math(EVO_round_float_bits(is_f32, f64_bits(SM_log(a))));
+  }
+  if intr == EVO_INTR_TAN {
+    if is_f32 {
+      xf := f32_from_bits(EVO_f64_to_f32_bits(a_fbits));
+      return EVO_finish_math(EVO_f32_bits_to_f64_bits(f32_bits(tan(xf))));
+    }
+    return EVO_finish_math(f64_bits(tan(a)));
+  }
+  if intr == EVO_INTR_SQRT {
+    if a < 0.0 { return EVO_Res.{err = EVO_ERR_NON_FINITE}; }
+    if is_f32 {
+      xf := f32_from_bits(EVO_f64_to_f32_bits(a_fbits));
+      return EVO_finish_math(EVO_f32_bits_to_f64_bits(f32_bits(sqrt(xf))));
+    }
+    return EVO_finish_math(f64_bits(sqrt(a)));
+  }
+  if intr == EVO_INTR_FLOOR {
+    if is_f32 {
+      xf := f32_from_bits(EVO_f64_to_f32_bits(a_fbits));
+      return EVO_finish_math(EVO_f32_bits_to_f64_bits(f32_bits(floor(xf))));
+    }
+    return EVO_finish_math(f64_bits(floor(a)));
+  }
+  if intr == EVO_INTR_POW {
+    if !EVO_f64_bits_finite(b_fbits) { return EVO_Res.{err = EVO_ERR_NON_FINITE}; }
+    b := f64_from_bits(b_fbits);
+    if (a == 0.0 && b < 0.0) || (a < 0.0 && floor(b) != b) {
+      return EVO_Res.{err = EVO_ERR_NON_FINITE};
+    }
+    if is_f32 {
+      xf := f32_from_bits(EVO_f64_to_f32_bits(a_fbits));
+      yf := f32_from_bits(EVO_f64_to_f32_bits(b_fbits));
+      return EVO_finish_math(EVO_f32_bits_to_f64_bits(f32_bits(pow(xf, yf))));
+    }
+    return EVO_finish_math(f64_bits(pow(a, b)));
+  }
+  if !EVO_f64_bits_finite(b_fbits) || !EVO_f64_bits_finite(c_fbits) {
+    return EVO_Res.{err = EVO_ERR_NON_FINITE};
+  }
+  if is_f32 {
+    xf := f32_from_bits(EVO_f64_to_f32_bits(a_fbits));
+    yf := f32_from_bits(EVO_f64_to_f32_bits(b_fbits));
+    zf := f32_from_bits(EVO_f64_to_f32_bits(c_fbits));
+    return EVO_finish_math(EVO_f32_bits_to_f64_bits(f32_bits(fma(xf, yf, zf))));
+  }
+  return EVO_finish_math(f64_bits(fma(a, f64_from_bits(b_fbits), f64_from_bits(c_fbits))));
+}
+
+EVO_byte_intrinsic :: (
+  bk: u32,
+  bits_width: int,
+  is_signed: bool,
+  a_bits: u64,
+  a_fbits: u64,
+  b_bits: u64
+) -> EVO_Res #effects(reads, writes, traps) {
+  if bk == EVO_BI_BYTES_OVERLAP { return EVO_Res.{err = EVO_ERR_OVERLAP}; }
+  if bk == EVO_BI_F32_FROM_BITS {
+    u := cast,trunc(u32)a_bits;
+    if !EVO_f32_bits_finite(u) { return EVO_Res.{err = EVO_ERR_NON_FINITE}; }
+    return EVO_Res.{f_bits = EVO_f32_bits_to_f64_bits(u)};
+  }
+  if bk == EVO_BI_F64_FROM_BITS {
+    if !EVO_f64_bits_finite(a_bits) { return EVO_Res.{err = EVO_ERR_NON_FINITE}; }
+    return EVO_Res.{f_bits = a_bits};
+  }
+  if bk == EVO_BI_F32_BITS { return EVO_Res.{bits = cast(u64)EVO_f64_to_f32_bits(a_fbits)}; }
+  if bk == EVO_BI_F64_BITS { return EVO_Res.{bits = a_fbits}; }
+  if bk == EVO_BI_VALUE_BARRIER { return EVO_Res.{bits = a_bits}; }
+  if bk == EVO_BI_ADD_WRAP { return EVO_Res.{bits = EVO_canon_bits(bits_width, is_signed, add_wrap(a_bits, b_bits))}; }
+  if bk == EVO_BI_SUB_WRAP { return EVO_Res.{bits = EVO_canon_bits(bits_width, is_signed, sub_wrap(a_bits, b_bits))}; }
+  if bk == EVO_BI_MUL_WRAP { return EVO_Res.{bits = EVO_canon_bits(bits_width, is_signed, mul_wrap(a_bits, b_bits))}; }
+  if bk == EVO_BI_ROTL || bk == EVO_BI_ROTR {
+    w := ifx bits_width == 32 then cast(u32)32 else cast(u32)64;
+    k := cast(u32)(b_bits & cast(u64)(w - 1));
+    rk := (w - k) & (w - 1);
+    ua := ifx w == 32 then (a_bits & 0xFFFFFFFF) else a_bits;
+    v := ifx bk == EVO_BI_ROTL then ((ua << k) | (ua >> rk)) else ((ua >> k) | (ua << rk));
+    return EVO_Res.{bits = ifx w == 32 then (v & 0xFFFFFFFF) else v};
+  }
+  if bk == EVO_BI_MUL_WIDE {
+    p := mul_wide(a_bits, b_bits);
+    return EVO_Res.{bits = p.lo, hi_bits = p.hi};
+  }
+  if bk >= EVO_BI_ADD_CHECKED && bk <= EVO_BI_MUL_CHECKED {
+    ar := EVO_arith_exact(cast(int)(bk - EVO_BI_ADD_CHECKED), bits_width, is_signed, a_bits, b_bits);
+    if ar.ok { return EVO_Res.{bits = ar.bits, sum_tag = 1}; }
+    return EVO_Res.{sum_tag = 0};
+  }
+  ar := EVO_arith_exact(cast(int)(bk - EVO_BI_ADD_SAT), bits_width, is_signed, a_bits, b_bits);
+  return EVO_Res.{bits = ifx ar.ok then ar.bits else ar.sat_bits};
+}
+
+EVO_ulp_f32 :: (ua: u32, ub: u32) -> u64 #effects(reads, writes, traps) {
+  if EVO_f32_bits_nan(ua) && EVO_f32_bits_nan(ub) { return 0; }
+  if !EVO_f32_bits_finite(ua) || !EVO_f32_bits_finite(ub) {
+    if !EVO_f32_bits_nan(ua) && ua == ub { return 0; }
+    return 0xFFFFFFFFFFFFFFFF;
+  }
+  oa := ifx (ua >> 31) != 0 then (add_wrap(cast(u64)(ua ^ 0xFFFFFFFF), 1) & 0xFFFFFFFF) else cast(u64)(ua | 0x80000000);
+  ob := ifx (ub >> 31) != 0 then (add_wrap(cast(u64)(ub ^ 0xFFFFFFFF), 1) & 0xFFFFFFFF) else cast(u64)(ub | 0x80000000);
+  return ifx oa > ob then oa - ob else ob - oa; // mutant: equivalent (at oa == ob, both oa - ob and ob - oa equal 0)
+}
+
+EVO_ulp_f64 :: (ua: u64, ub: u64) -> u64 #effects(reads, writes, traps) {
+  if EVO_f64_bits_nan(ua) && EVO_f64_bits_nan(ub) { return 0; }
+  if !EVO_f64_bits_finite(ua) || !EVO_f64_bits_finite(ub) {
+    if !EVO_f64_bits_nan(ua) && ua == ub { return 0; }
+    return 0xFFFFFFFFFFFFFFFF;
+  }
+  oa := ifx (ua >> 63) != 0 then add_wrap(ua ^ 0xFFFFFFFFFFFFFFFF, 1) else (ua | 0x8000000000000000);
+  ob := ifx (ub >> 63) != 0 then add_wrap(ub ^ 0xFFFFFFFFFFFFFFFF, 1) else (ub | 0x8000000000000000);
+  return ifx oa > ob then oa - ob else ob - oa; // mutant: equivalent (at oa == ob, both oa - ob and ob - oa equal 0)
+}
+
+EVO_ref_of_fp_ok :: (
+  actual_fbits: u64,
+  expected_fbits: u64,
+  ulp_err: u64,
+  has_ulp: bool,
+  max_ulp: u64,
+  has_abs_tol: bool,
+  abs_tol_fbits: u64,
+  has_rel_tol: bool,
+  rel_tol_fbits: u64
+) -> bool #effects(reads, writes, traps) {
+  if ulp_err == 0 { return true; }
+  if !EVO_f64_bits_finite(actual_fbits) || !EVO_f64_bits_finite(expected_fbits) { return false; }
+  if has_ulp && ulp_err <= max_ulp { return true; }
+  a := f64_from_bits(actual_fbits);
+  b := f64_from_bits(expected_fbits);
+  abs_err := abs(a - b);
+  if has_abs_tol && abs_err <= f64_from_bits(abs_tol_fbits) { return true; }
+  if has_rel_tol && abs_err <= f64_from_bits(rel_tol_fbits) * abs(b) { return true; }
+  return false;
+}
+
+EVO_push_expr :: (stack: []int, sp: []int, id: int) -> bool #effects(reads, writes, traps) {
+  if id < 1 { return false; }
+  if sp[0] >= stack.count { return true; }
+  stack[sp[0]] = id;
+  sp[0] += 1;
+  return false;
+}
+
+EVO_has_call :: (nodes: [] const AG_Node, root_id: int, stack: []int) -> bool #effects(reads, writes, traps) {
+  if root_id < 1 || root_id >= nodes.count { return false; }
+  sp: [1]int;
+  if EVO_push_expr(stack, sp[..], root_id) { return true; }
+  while sp[0] >= 1 {
+    sp[0] -= 1;
+    at := stack[sp[0]];
+    e := nodes[at];
+    if e.kind == AG_TAG_EXPR_CALL { return true; }
+    if EVO_push_expr(stack, sp[..], e.a) || EVO_push_expr(stack, sp[..], e.b) || EVO_push_expr(stack, sp[..], e.c) {
+      return true;
+    }
+    if e.kind == AG_TAG_EXPR_ARRAY {
+      cur := e.head;
+      while cur >= 1 {
+        if EVO_push_expr(stack, sp[..], cur) { return true; }
+        cur = nodes[cur].next;
+      }
+    } else if e.kind == AG_TAG_EXPR_STRUCT {
+      cur := e.head;
+      while cur >= 1 {
+        if EVO_push_expr(stack, sp[..], nodes[cur].a) { return true; }
+        cur = nodes[cur].next;
+      }
+    }
+  }
+  return false;
+}
+
+#test "canon_bits, assign_base_op, IEEE-754 f32<->f64 bit conversions, and bits_to_f64" {
+  #assert EVO_T_VOID == 1 && EVO_T_BOOL == 2 && EVO_T_STRING == 3 && EVO_T_F32 == 6 && EVO_T_F64 == 7;
+  #assert EVO_T_S8 == 8 && EVO_T_S16 == 9 && EVO_T_S32 == 10 && EVO_T_S64 == 11;
+  #assert EVO_T_U8 == 12 && EVO_T_U16 == 13 && EVO_T_U32 == 14 && EVO_T_U64 == 15;
+  #assert EVO_TOK_EQUAL == 23 && EVO_TOK_BANG == 52 && EVO_TOK_ANDAND == 50 && EVO_TOK_OROR == 51;
+  #assert EVO_TOK_PLUS_EQ == 24 && EVO_TOK_MINUS_EQ == 25 && EVO_TOK_STAR_EQ == 26 && EVO_TOK_SLASH_EQ == 27;
+  #assert EVO_TOK_PCT_EQ == 28 && EVO_TOK_AMP_EQ == 29 && EVO_TOK_PIPE_EQ == 30 && EVO_TOK_CARET_EQ == 31 && EVO_TOK_SHL_EQ == 32;
+  #assert EVO_BI_SECURE_ZERO == 13 && EVO_BI_IS_OK == 20 && EVO_BI_IS_ERR == 21;
+
+  #assert EVO_canon_bits(64, true, 0x8000000000000000) == 0x8000000000000000;
+  #assert EVO_canon_bits(8, false, 0x1FF) == 0xFF;
+  #assert EVO_canon_bits(8, true, 0x7F) == 0x7F;
+  #assert EVO_canon_bits(8, true, 0x80) == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_canon_bits(16, true, 0x8000) == 0xFFFFFFFFFFFF8000;
+
+  #assert EVO_assign_base_op(23) == 23;
+  #assert EVO_assign_base_op(24) == 34 && EVO_assign_base_op(33) == 43;
+  #assert EVO_assign_base_op(34) == 34;
+
+  #assert EVO_f64_bits_finite(0) && EVO_f64_bits_finite(0x7FEFFFFFFFFFFFFF);
+  #assert !EVO_f64_bits_finite(0x7FF0000000000000) && !EVO_f64_bits_finite(0xFFF0000000000000);
+  #assert !EVO_f64_bits_nan(0x7FF0000000000000) && EVO_f64_bits_nan(0x7FF0000000000001);
+  #assert EVO_f32_bits_finite(0) && EVO_f32_bits_finite(0x7F7FFFFF);
+  #assert !EVO_f32_bits_finite(0x7F800000) && !EVO_f32_bits_nan(0x7F800000) && EVO_f32_bits_nan(0x7F800001);
+
+  // Special f64 -> f32 & f32 -> f64 cases: +-0, f64 subnormal->0, +-Inf, NaN, normal tie-to-even, mantissa carry, f32 subnormal
+  #assert EVO_f64_to_f32_bits(0) == 0 && EVO_f64_to_f32_bits(0x8000000000000000) == 0x80000000;
+  #assert EVO_f64_to_f32_bits(1) == 0 && EVO_f64_to_f32_bits(0x8000000000000001) == 0x80000000;
+  #assert EVO_f64_to_f32_bits(0x7FF0000000000000) == 0x7F800000 && EVO_f64_to_f32_bits(0xFFF0000000000000) == 0xFF800000;
+  #assert EVO_f64_to_f32_bits(0x7FF0000000000001) == 0x7FC00000 && EVO_f64_to_f32_bits(0xFFF0000000000001) == 0xFFC00000;
+  // Normal halfway tie-to-even (rem == 0x10000000 with q even vs odd, plus rem > 0x10000000)
+  #assert EVO_f64_to_f32_bits(0x3FF0000010000000) == 0x3F800000; // q even -> stays
+  #assert EVO_f64_to_f32_bits(0x3FF0000030000000) == 0x3F800002; // q odd -> rounds up
+  #assert EVO_f64_to_f32_bits(0x3FF0000010000001) == 0x3F800001; // rem > half -> rounds up
+  // Mantissa carry into exponent (q == 0x01000000): normal carry (e32=127 -> 128), e32==1, AND overflow carry (e32=254 -> 255 Inf!)
+  #assert EVO_f64_to_f32_bits(0x3FFFFFFFF0000000) == 0x40000000;
+  #assert EVO_f64_to_f32_bits(0x47EFFFFFEFFFFFFF) == 0x7F7FFFFF;
+  #assert EVO_f64_to_f32_bits(0x47EFFFFFF0000000) == 0x7F800000;
+  #assert EVO_f64_to_f32_bits(0x47F0000000000000) == 0x7F800000;
+  #assert EVO_f64_to_f32_bits(0x47F8000000000000) == 0x7F800000;
+  #assert EVO_f64_to_f32_bits(0x3818000000000000) == 0x00C00000;
+  #assert EVO_f64_to_f32_bits(0x3828000000000000) == 0x01400000;
+  // Subnormal f32 range (e32 <= 0): e32 == 0 carry to min normal, sh == 52, sh == 53 tie-to-even (0) vs > half (1), sh == 54 (0)
+  #assert EVO_f64_to_f32_bits(0x380FFFFFF0000000) == 0x00800000; // e32 == 0 carry into exp=1!
+  #assert EVO_f64_to_f32_bits(0x36A0000000000000) == 1;          // 2^-149 -> min subnormal (sh == 52)
+  #assert EVO_f64_to_f32_bits(0x3690000000000000) == 0;          // 2^-150 exact half with q=0 even -> 0 (sh == 53)
+  #assert EVO_f64_to_f32_bits(0x3690000000000001) == 1;          // slightly > 2^-150 -> 1 (sh == 53, rem > half)
+  #assert EVO_f64_to_f32_bits(0x36A8000000000000) == 2;          // 1.5 * 2^-149: q=1 odd, rem == half -> 2!
+  #assert EVO_f64_to_f32_bits(0x368FFFFFFFFFFFFF) == 0;          // sh == 54 -> 0
+
+  // f32 -> f64: +-0, Inf, NaN, min subnormal (1), larger subnormal, normal
+  #assert EVO_f32_bits_to_f64_bits(0) == 0 && EVO_f32_bits_to_f64_bits(0x80000000) == 0x8000000000000000;
+  #assert EVO_f32_bits_to_f64_bits(0x7F800000) == 0x7FF0000000000000 && EVO_f32_bits_to_f64_bits(0xFF800000) == 0xFFF0000000000000;
+  #assert EVO_f32_bits_to_f64_bits(0x7F800001) == 0x7FF8000000000000 && EVO_f32_bits_to_f64_bits(0xFF800001) == 0xFFF8000000000000;
+  #assert EVO_f32_bits_to_f64_bits(1) == 0x36A0000000000000;
+  #assert EVO_f32_bits_to_f64_bits(0x00400001) == f64_bits(cast(f64)f32_from_bits(0x00400001));
+  #assert EVO_f32_bits_to_f64_bits(0xBF800000) == f64_bits(-1.0);
+  #assert EVO_round_float_bits(false, f64_bits(1.1)) == f64_bits(1.1);
+  #assert EVO_round_float_bits(true, f64_bits(1.5)) == f64_bits(1.5);
+
+  // EVO_bits_to_f64 on finite, +Inf, -Inf, NaN
+  #assert EVO_bits_to_f64(f64_bits(-2.5)) == -2.5;
+  pos_inf := EVO_bits_to_f64(0x7FF0000000000000);
+  neg_inf := EVO_bits_to_f64(0xFFF0000000000000);
+  nan_v := EVO_bits_to_f64(0x7FF8000000000000);
+  #assert f64_bits(pos_inf) == 0x7FF0000000000000 && f64_bits(neg_inf) == 0xFFF0000000000000 && nan_v != nan_v;
+}
+
+#test "integer arithmetic, shifts, float_op, comparisons, fits_int, and scalar casts" {
+  umax: u64 = 0xFFFFFFFFFFFFFFFF;
+  smin_u: u64 = 0x8000000000000000;
+  smax_u: u64 = 0x7FFFFFFFFFFFFFFF;
+
+  // Bitwise & shifts
+  #assert EVO_int_op(EVO_TOK_AMP, 8, false, 0xF0, 0x3C, false).bits == 0x30;
+  #assert EVO_int_op(EVO_TOK_PIPE, 8, true, 0x80, 0x01, false).bits == 0xFFFFFFFFFFFFFF81;
+  #assert EVO_int_op(EVO_TOK_CARET, 64, false, 0xAA, 0xFF, false).bits == 0x55;
+  #assert EVO_int_op(EVO_TOK_SHL, 8, false, 1, 7, true).bits == 128;
+  #assert EVO_int_op(EVO_TOK_SHL, 8, false, 1, 8, true).err == EVO_ERR_SHIFT;
+  #assert EVO_int_op(EVO_TOK_SHL, 8, false, 1, umax, true).err == EVO_ERR_SHIFT;
+  #assert EVO_int_op(EVO_TOK_SHR, 8, false, 0x180, 7, false).bits == 1;
+  #assert EVO_int_op(EVO_TOK_SHR, 8, false, 1, 8, false).err == EVO_ERR_SHIFT;
+  #assert EVO_int_op(EVO_TOK_SHR, 8, true, 0xFFFFFFFFFFFFFF80, 2, true).bits == 0xFFFFFFFFFFFFFFE0;
+
+  // Unsigned & signed +, -, *, /, % across narrow & 64-bit boundaries
+  #assert EVO_int_op(EVO_TOK_PLUS, 8, false, 0, 0, false).err == EVO_OK;
+  #assert EVO_int_op(EVO_TOK_PLUS, 8, false, 1, 0x80, false).bits == 129;
+  #assert EVO_int_op(EVO_TOK_PLUS, 64, false, umax - 1, 1, false).bits == umax;
+  #assert EVO_int_op(EVO_TOK_PLUS, 8, false, 200, 55, false).bits == 255;
+  #assert EVO_int_op(EVO_TOK_PLUS, 8, false, 200, 56, false).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_PLUS, 64, false, umax, 1, false).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_MINUS, 8, false, 5, 5, false).err == EVO_OK && EVO_int_op(EVO_TOK_MINUS, 8, false, 5, 5, false).bits == 0;
+  #assert EVO_int_op(EVO_TOK_MINUS, 8, false, 5, 6, false).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_STAR, 8, false, 15, 17, false).bits == 255;
+  #assert EVO_int_op(EVO_TOK_STAR, 8, false, 16, 16, false).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_STAR, 64, false, 0x100000000, 0x100000000, false).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_SLASH, 8, false, 10, 0, false).err == EVO_ERR_DIV_ZERO;
+  #assert EVO_int_op(EVO_TOK_PERCENT, 8, false, 10, 0, false).err == EVO_ERR_DIV_ZERO;
+  #assert EVO_int_op(EVO_TOK_SLASH, 8, false, 0x80, 0x80, false).bits == 1;
+  #assert EVO_int_op(EVO_TOK_SLASH, 8, false, 250, 10, false).bits == 25;
+  #assert EVO_int_op(EVO_TOK_PERCENT, 8, false, 253, 10, false).bits == 3;
+
+  #assert EVO_int_op(EVO_TOK_PLUS, 64, true, smax_u - 1, 1, true).bits == smax_u;
+  #assert EVO_int_op(EVO_TOK_PLUS, 8, true, 126, 1, true).bits == 127 && EVO_int_op(EVO_TOK_PLUS, 8, true, 127, 0, true).bits == 127;
+  #assert EVO_int_op(EVO_TOK_PLUS, 8, true, 120, 7, true).bits == 127;
+  #assert EVO_int_op(EVO_TOK_PLUS, 8, true, 120, 8, true).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_PLUS, 8, true, 0xFFFFFFFFFFFFFF81, umax, true).bits == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_int_op(EVO_TOK_PLUS, 8, true, 0xFFFFFFFFFFFFFF80, 0, true).bits == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_int_op(EVO_TOK_PLUS, 8, true, 0xFFFFFFFFFFFFFF80, umax, true).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_MINUS, 8, true, 126, umax, true).bits == 127 && EVO_int_op(EVO_TOK_MINUS, 8, true, 127, 0, true).bits == 127;
+  #assert EVO_int_op(EVO_TOK_MINUS, 8, true, 127, umax, true).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_MINUS, 8, true, 0xFFFFFFFFFFFFFF81, 1, true).bits == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_int_op(EVO_TOK_MINUS, 8, true, 0xFFFFFFFFFFFFFF80, 0, true).bits == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_int_op(EVO_TOK_MINUS, 8, true, 0xFFFFFFFFFFFFFF80, 1, true).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_STAR, 8, true, 0, 127, true).err == EVO_OK && EVO_int_op(EVO_TOK_STAR, 8, true, 127, 0, true).err == EVO_OK;
+  #assert EVO_int_op(EVO_TOK_STAR, 8, true, 1, 2, true).bits == 2 && EVO_int_op(EVO_TOK_STAR, 8, true, umax, umax, true).bits == 1;
+  #assert EVO_int_op(EVO_TOK_STAR, 8, true, 1, 0xFFFFFFFFFFFFFFFE, true).bits == 0xFFFFFFFFFFFFFFFE;
+  #assert EVO_int_op(EVO_TOK_STAR, 8, true, umax, 2, true).bits == 0xFFFFFFFFFFFFFFFE;
+  #assert EVO_int_op(EVO_TOK_STAR, 8, true, 0xFFFFFFFFFFFFFFF0, 8, true).bits == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_int_op(EVO_TOK_STAR, 8, true, 43, 0xFFFFFFFFFFFFFFFD, true).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_STAR, 64, true, smin_u, 1, true).bits == smin_u;
+  #assert EVO_int_op(EVO_TOK_STAR, 64, true, smin_u, umax, true).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_STAR, 64, true, 0x100000000, 0x80000000, true).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_SLASH, 64, true, 10, 0, true).err == EVO_ERR_DIV_ZERO;
+  #assert EVO_int_op(EVO_TOK_SLASH, 64, true, 10, umax, true).bits == 0xFFFFFFFFFFFFFFF6;
+  #assert EVO_int_op(EVO_TOK_SLASH, 64, true, smin_u, umax, true).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_PERCENT, 64, true, smin_u, umax, true).bits == 0;
+  #assert EVO_int_op(EVO_TOK_SLASH, 8, true, 0xFFFFFFFFFFFFFF80, umax, true).err == EVO_ERR_INT_OVER;
+  #assert EVO_int_op(EVO_TOK_PERCENT, 8, true, 0xFFFFFFFFFFFFFF80, umax, true).bits == 0;
+  #assert EVO_int_op(EVO_TOK_SLASH, 8, true, 0xFFFFFFFFFFFFFFFB, 2, true).bits == 0xFFFFFFFFFFFFFFFE;
+  #assert EVO_int_op(EVO_TOK_PERCENT, 8, true, 0xFFFFFFFFFFFFFFFB, 2, true).bits == umax;
+
+  // float_op & cmp_scalar
+  b3 := f64_bits(3.0);
+  b2 := f64_bits(2.0);
+  #assert EVO_float_op(EVO_TOK_PLUS, 64, b3, b2) == f64_bits(5.0);
+  #assert EVO_float_op(EVO_TOK_MINUS, 64, b3, b2) == f64_bits(1.0);
+  #assert EVO_float_op(EVO_TOK_STAR, 64, b3, b2) == f64_bits(6.0);
+  #assert EVO_float_op(EVO_TOK_SLASH, 32, f64_bits(1.0), b3) == EVO_round_float_bits(true, f64_bits(1.0 / 3.0));
+  #assert EVO_cmp_scalar(EVO_TOK_EQEQ, true, false, 0, 0, b3, b3) && !EVO_cmp_scalar(EVO_TOK_EQEQ, true, false, 0, 0, b3, b2);
+  #assert EVO_cmp_scalar(EVO_TOK_NOTEQ, true, false, 0, 0, b3, b2) && EVO_cmp_scalar(EVO_TOK_LT, true, false, 0, 0, b2, b3) && !EVO_cmp_scalar(EVO_TOK_LT, true, false, 0, 0, b2, b2);
+  #assert EVO_cmp_scalar(EVO_TOK_LE, true, false, 0, 0, b2, b2) && EVO_cmp_scalar(EVO_TOK_GT, true, false, 0, 0, b3, b2) && !EVO_cmp_scalar(EVO_TOK_GT, true, false, 0, 0, b2, b2);
+  #assert EVO_cmp_scalar(EVO_TOK_GE, true, false, 0, 0, b3, b3) && !EVO_cmp_scalar(EVO_TOK_GE, true, false, 0, 0, b2, b3);
+  #assert EVO_cmp_scalar(EVO_TOK_LT, false, true, umax, 0, 0, 0) && !EVO_cmp_scalar(EVO_TOK_LT, false, true, 0, 0, 0, 0) && !EVO_cmp_scalar(EVO_TOK_LT, false, false, umax, 0, 0, 0);
+  #assert EVO_cmp_scalar(EVO_TOK_EQEQ, false, true, 5, 5, 0, 0) && EVO_cmp_scalar(EVO_TOK_NOTEQ, false, true, 5, 6, 0, 0);
+  #assert EVO_cmp_scalar(EVO_TOK_LE, false, true, umax, umax, 0, 0) && EVO_cmp_scalar(EVO_TOK_GT, false, true, 0, umax, 0, 0) && !EVO_cmp_scalar(EVO_TOK_GT, false, true, 0, 0, 0, 0) && EVO_cmp_scalar(EVO_TOK_GE, false, true, 0, 0, 0, 0);
+  #assert EVO_cmp_scalar(EVO_TOK_EQEQ, false, false, 5, 5, 0, 0) && EVO_cmp_scalar(EVO_TOK_NOTEQ, false, false, 5, 6, 0, 0);
+  #assert EVO_cmp_scalar(EVO_TOK_LT, false, false, 1, 2, 0, 0) && !EVO_cmp_scalar(EVO_TOK_LT, false, false, 2, 2, 0, 0) && EVO_cmp_scalar(EVO_TOK_LE, false, false, 2, 2, 0, 0);
+  #assert EVO_cmp_scalar(EVO_TOK_GT, false, false, umax, 0, 0, 0) && !EVO_cmp_scalar(EVO_TOK_GT, false, false, 2, 2, 0, 0) && EVO_cmp_scalar(EVO_TOK_GE, false, false, 2, 2, 0, 0);
+
+  // fits_int & scalar casts
+  #assert EVO_fits_int(true, umax, 64, true) && !EVO_fits_int(true, umax, 64, false) && EVO_fits_int(true, 0, 8, false);
+  #assert EVO_fits_int(true, smax_u, 64, false) && EVO_fits_int(true, 255, 8, false) && !EVO_fits_int(true, 256, 8, false);
+  #assert EVO_fits_int(true, 0xFFFFFFFFFFFFFF80, 8, true) && !EVO_fits_int(true, 0xFFFFFFFFFFFFFF7F, 8, true);
+  #assert EVO_fits_int(true, 127, 8, true) && !EVO_fits_int(true, 128, 8, true);
+  #assert EVO_fits_int(false, smax_u, 64, true) && !EVO_fits_int(false, smin_u, 64, true);
+  #assert EVO_fits_int(false, umax, 64, false) && EVO_fits_int(false, 255, 8, false) && !EVO_fits_int(false, 256, 8, false);
+
+  #assert EVO_cast_scalar(true, false, true, 64, true, false, 0, b3).f_bits == b3;
+  #assert EVO_cast_scalar(true, false, true, 32, true, false, 0, b3).f_bits == b3;
+  #assert EVO_cast_scalar(true, false, true, 32, true, false, 0, 0x47F0000000000000).err == EVO_ERR_CAST;
+  #assert EVO_cast_scalar(true, false, true, 32, true, false, 0, 0x7FF0000000000000).f_bits == 0x7FF0000000000000;
+  #assert EVO_cast_scalar(false, true, true, 64, true, false, umax, 0).f_bits == f64_bits(-1.0);
+  #assert EVO_cast_scalar(false, true, true, 32, true, false, 0x1000001, 0).f_bits == f64_bits(16777216.0);
+  #assert EVO_cast_scalar(false, true, true, 64, true, false, 0x1000001, 0).f_bits == f64_bits(16777217.0);
+  #assert EVO_cast_scalar(false, false, true, 32, true, false, 0x1000001, 0).f_bits == f64_bits(16777216.0);
+  #assert EVO_cast_scalar(false, false, true, 64, true, false, 0x1000001, 0).f_bits == f64_bits(16777217.0);
+
+  #assert EVO_cast_scalar(true, false, false, 64, true, false, 0, 0x7FF0000000000000).err == EVO_ERR_CAST;
+  #assert EVO_cast_scalar(true, false, false, 8, false, false, 0, f64_bits(-0.9)).bits == 0;
+  #assert EVO_cast_scalar(true, false, false, 8, false, false, 0, f64_bits(-1.0)).err == EVO_ERR_CAST;
+  #assert EVO_cast_scalar(true, false, false, 8, false, false, 0, f64_bits(255.9)).bits == 255;
+  #assert EVO_cast_scalar(true, false, false, 8, false, false, 0, f64_bits(256.0)).err == EVO_ERR_CAST;
+  #assert EVO_cast_scalar(true, false, false, 64, false, false, 0, 0x43EFFFFFFFFFFFFF).bits == 0xFFFFFFFFFFFFF800;
+  #assert EVO_cast_scalar(true, false, false, 64, false, false, 0, 0x43F0000000000000).err == EVO_ERR_CAST;
+  #assert EVO_cast_scalar(true, false, false, 8, true, false, 0, f64_bits(-128.9)).bits == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_cast_scalar(true, false, false, 8, true, false, 0, f64_bits(-129.0)).err == EVO_ERR_CAST;
+  #assert EVO_cast_scalar(true, false, false, 8, true, false, 0, f64_bits(127.9)).bits == 127;
+  #assert EVO_cast_scalar(true, false, false, 8, true, false, 0, f64_bits(128.0)).err == EVO_ERR_CAST;
+  #assert EVO_cast_scalar(true, false, false, 64, true, false, 0, 0xC3E0000000000000).bits == smin_u;
+  #assert EVO_cast_scalar(true, false, false, 64, true, false, 0, 0x43E0000000000000).err == EVO_ERR_CAST;
+  #assert EVO_cast_scalar(true, false, false, 64, true, false, 0, 0xC3F0000000000000).err == EVO_ERR_CAST;
+  #assert EVO_cast_scalar(false, false, false, 8, true, true, 0x180, 0).bits == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_cast_scalar(false, false, false, 8, true, false, 0x180, 0).err == EVO_ERR_CAST;
+  #assert EVO_cast_scalar(false, false, false, 8, true, false, 127, 0).bits == 127;
+}
+
+#test "math intrinsics, byte intrinsics, ULP/tolerances, and iterative EVO_has_call" {
+  umax: u64 = 0xFFFFFFFFFFFFFFFF;
+  inf64: u64 = 0x7FF0000000000000;
+  nan64: u64 = 0x7FF8000000000000;
+
+  // Math intrinsics (f64 and f32 + E0412 non-finite domain/range refusals)
+  #assert EVO_math(EVO_INTR_SIN, false, inf64, 0, 0).err == EVO_ERR_NON_FINITE;
+  #assert EVO_math(EVO_INTR_ABS, false, f64_bits(-3.5), 0, 0).f_bits == f64_bits(3.5);
+  #assert EVO_math(EVO_INTR_ABS, true, f64_bits(-3.5), 0, 0).f_bits == f64_bits(3.5);
+  #assert EVO_math(EVO_INTR_SIN, false, f64_bits(4.0), 0, 0).f_bits == f64_bits(SM_sin(4.0));
+  #assert EVO_math(EVO_INTR_SIN, true, f64_bits(4.0), 0, 0).f_bits == EVO_round_float_bits(true, f64_bits(SM_sin(4.0)));
+  #assert EVO_math(EVO_INTR_COS, false, f64_bits(4.0), 0, 0).f_bits == f64_bits(SM_cos(4.0));
+  #assert EVO_math(EVO_INTR_COS, true, f64_bits(4.0), 0, 0).f_bits == EVO_round_float_bits(true, f64_bits(SM_cos(4.0)));
+  #assert EVO_math(EVO_INTR_EXP, false, f64_bits(1.0), 0, 0).f_bits == f64_bits(SM_exp(1.0));
+  #assert EVO_math(EVO_INTR_EXP, false, f64_bits(710.0), 0, 0).err == EVO_ERR_NON_FINITE;
+  #assert EVO_math(EVO_INTR_EXP, true, f64_bits(100.0), 0, 0).err == EVO_ERR_NON_FINITE; // overflows f32 -> post-op !finite!
+  #assert EVO_math(EVO_INTR_LOG, false, f64_bits(3.0), 0, 0).f_bits == f64_bits(SM_log(3.0));
+  #assert EVO_math(EVO_INTR_LOG, true, f64_bits(3.0), 0, 0).f_bits == EVO_round_float_bits(true, f64_bits(SM_log(3.0)));
+  #assert EVO_math(EVO_INTR_LOG, false, 0, 0, 0).err == EVO_ERR_NON_FINITE;
+  #assert EVO_math(EVO_INTR_TAN, false, f64_bits(1.0), 0, 0).f_bits == f64_bits(tan(1.0));
+  #assert EVO_math(EVO_INTR_TAN, true, f64_bits(1.0), 0, 0).f_bits == EVO_f32_bits_to_f64_bits(f32_bits(tan(cast(f32)1.0)));
+  #assert EVO_math(EVO_INTR_SQRT, false, f64_bits(2.0), 0, 0).f_bits == f64_bits(sqrt(2.0));
+  #assert EVO_math(EVO_INTR_SQRT, true, f64_bits(2.0), 0, 0).f_bits == EVO_f32_bits_to_f64_bits(f32_bits(sqrt(cast(f32)2.0)));
+  #assert EVO_math(EVO_INTR_SQRT, false, f64_bits(-0.0), 0, 0).f_bits == f64_bits(-0.0);
+  #assert EVO_math(EVO_INTR_SQRT, false, f64_bits(-1.0), 0, 0).err == EVO_ERR_NON_FINITE;
+  #assert EVO_math(EVO_INTR_FLOOR, false, f64_bits(16777217.5), 0, 0).f_bits == f64_bits(16777217.0);
+  #assert EVO_math(EVO_INTR_FLOOR, true, f64_bits(16777217.5), 0, 0).f_bits == f64_bits(16777218.0);
+  #assert EVO_math(EVO_INTR_POW, false, f64_bits(2.0), inf64, 0).err == EVO_ERR_NON_FINITE;
+  #assert EVO_math(EVO_INTR_POW, false, 0, f64_bits(-1.0), 0).err == EVO_ERR_NON_FINITE;
+  #assert EVO_math(EVO_INTR_POW, false, 0, 0, 0).f_bits == f64_bits(1.0);
+  #assert EVO_math(EVO_INTR_POW, false, 0, f64_bits(0.5), 0).err == EVO_OK && EVO_math(EVO_INTR_POW, false, 0, f64_bits(0.5), 0).f_bits == 0;
+  #assert EVO_math(EVO_INTR_POW, false, f64_bits(2.0), f64_bits(0.5), 0).f_bits == f64_bits(pow(2.0, 0.5));
+  #assert EVO_math(EVO_INTR_POW, false, f64_bits(-2.0), f64_bits(0.5), 0).err == EVO_ERR_NON_FINITE;
+  #assert EVO_math(EVO_INTR_POW, false, f64_bits(1.25), f64_bits(5.0), 0).f_bits == f64_bits(pow(1.25, 5.0));
+  #assert EVO_math(EVO_INTR_POW, true, f64_bits(1.25), f64_bits(5.0), 0).f_bits == EVO_f32_bits_to_f64_bits(f32_bits(pow(cast(f32)1.25, cast(f32)5.0)));
+  #assert EVO_math(EVO_INTR_FMA, false, f64_bits(2.0), inf64, 0).err == EVO_ERR_NON_FINITE;
+  #assert EVO_math(EVO_INTR_FMA, false, f64_bits(2.0), f64_bits(3.0), nan64).err == EVO_ERR_NON_FINITE;
+  #assert EVO_math(EVO_INTR_FMA, false, f64_bits(1.1), f64_bits(1.1), f64_bits(1.1)).f_bits == f64_bits(fma(1.1, 1.1, 1.1));
+  #assert EVO_math(EVO_INTR_FMA, true, f64_bits(1.1), f64_bits(1.1), f64_bits(1.1)).f_bits == EVO_f32_bits_to_f64_bits(f32_bits(fma(cast(f32)1.1, cast(f32)1.1, cast(f32)1.1)));
+
+  // Byte intrinsics
+  #assert EVO_byte_intrinsic(EVO_BI_BYTES_OVERLAP, 64, false, 0, 0, 0).err == EVO_ERR_OVERLAP;
+  #assert EVO_byte_intrinsic(EVO_BI_F32_FROM_BITS, 32, false, 0x3F800000, 0, 0).f_bits == f64_bits(1.0);
+  #assert EVO_byte_intrinsic(EVO_BI_F32_FROM_BITS, 32, false, 0x7F800000, 0, 0).err == EVO_ERR_NON_FINITE;
+  #assert EVO_byte_intrinsic(EVO_BI_F64_FROM_BITS, 64, false, f64_bits(2.5), 0, 0).f_bits == f64_bits(2.5);
+  #assert EVO_byte_intrinsic(EVO_BI_F64_FROM_BITS, 64, false, inf64, 0, 0).err == EVO_ERR_NON_FINITE;
+  #assert EVO_byte_intrinsic(EVO_BI_F32_BITS, 32, false, 0, f64_bits(1.0), 0).bits == 0x3F800000;
+  #assert EVO_byte_intrinsic(EVO_BI_F64_BITS, 64, false, 0, f64_bits(2.5), 0).bits == f64_bits(2.5);
+  #assert EVO_byte_intrinsic(EVO_BI_VALUE_BARRIER, 64, false, 42, 0, 0).bits == 42;
+  #assert EVO_byte_intrinsic(EVO_BI_ADD_WRAP, 8, false, 250, 0, 10).bits == 4;
+  #assert EVO_byte_intrinsic(EVO_BI_SUB_WRAP, 8, false, 4, 0, 10).bits == 250;
+  #assert EVO_byte_intrinsic(EVO_BI_MUL_WRAP, 8, true, 16, 0, 8).bits == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_byte_intrinsic(EVO_BI_ROTL, 32, false, 0x80000001, 0, 33).bits == 3;
+  #assert EVO_byte_intrinsic(EVO_BI_ROTL, 32, false, 0x100000005, 0, 0).bits == 5;
+  #assert EVO_byte_intrinsic(EVO_BI_ROTR, 32, false, 0x100000002, 0, 1).bits == 1;
+  #assert EVO_byte_intrinsic(EVO_BI_ROTL, 64, false, 0x8000000000000001, 0, 65).bits == 3;
+  #assert EVO_byte_intrinsic(EVO_BI_ROTR, 64, false, 3, 0, 0).bits == 3;
+  #assert EVO_byte_intrinsic(EVO_BI_ROTR, 64, false, 3, 0, 1).bits == 0x8000000000000001;
+  mw := EVO_byte_intrinsic(EVO_BI_MUL_WIDE, 64, false, 0x8000000000000000, 0, 4);
+  #assert mw.hi_bits == 2 && mw.bits == 0;
+
+  // Checked & saturating
+  c_ok := EVO_byte_intrinsic(EVO_BI_ADD_CHECKED, 8, false, 200, 0, 55);
+  c_no := EVO_byte_intrinsic(EVO_BI_ADD_CHECKED, 8, false, 200, 0, 56);
+  #assert c_ok.sum_tag == 1 && c_ok.bits == 255 && c_no.sum_tag == 0;
+  #assert EVO_byte_intrinsic(EVO_BI_SUB_CHECKED, 8, false, 5, 0, 6).sum_tag == 0;
+  #assert EVO_byte_intrinsic(EVO_BI_MUL_CHECKED, 8, false, 16, 0, 16).sum_tag == 0;
+  #assert EVO_byte_intrinsic(EVO_BI_ADD_SAT, 8, false, 200, 0, 99).bits == 255;
+  #assert EVO_byte_intrinsic(EVO_BI_ADD_SAT, 8, false, 200, 0, 10).bits == 210;
+  #assert EVO_byte_intrinsic(EVO_BI_SUB_SAT, 8, false, 5, 0, 9).bits == 0;
+  #assert EVO_byte_intrinsic(EVO_BI_MUL_SAT, 8, false, 20, 0, 20).bits == 255;
+  #assert EVO_byte_intrinsic(EVO_BI_ADD_SAT, 8, true, 100, 0, 50).bits == 127;
+  #assert EVO_byte_intrinsic(EVO_BI_ADD_SAT, 8, true, 0xFFFFFFFFFFFFFF9C, 0, 0xFFFFFFFFFFFFFFCE).bits == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_byte_intrinsic(EVO_BI_SUB_SAT, 8, true, 100, 0, 0xFFFFFFFFFFFFFFCE).bits == 127;
+  #assert EVO_byte_intrinsic(EVO_BI_SUB_SAT, 8, true, 0xFFFFFFFFFFFFFF9C, 0, 50).bits == 0xFFFFFFFFFFFFFF80;
+  #assert EVO_byte_intrinsic(EVO_BI_MUL_SAT, 8, true, 20, 0, 20).bits == 127;
+  #assert EVO_byte_intrinsic(EVO_BI_MUL_SAT, 8, true, 20, 0, 0xFFFFFFFFFFFFFFEC).bits == 0xFFFFFFFFFFFFFF80;
+
+  // ULP & #ref_of tolerances
+  #assert EVO_ulp_f32(0x7FC00000, 0x7FC00001) == 0 && EVO_ulp_f32(0x7FC00000, 0x7FC00000) == 0;
+  #assert EVO_ulp_f32(0x7F800000, 0x7F800000) == 0 && EVO_ulp_f32(0x7F800000, 0xFF800000) == umax;
+  #assert EVO_ulp_f32(0x7FC00000, 0) == umax && EVO_ulp_f32(0, 0x7FC00000) == umax;
+  #assert EVO_ulp_f32(0, 0x80000000) == 0 && EVO_ulp_f32(0x7F800000, 0) == umax && EVO_ulp_f32(0, 0x7F800000) == umax;
+  #assert EVO_ulp_f32(2, 0) == 2 && EVO_ulp_f32(0, 2) == 2;
+  #assert EVO_ulp_f32(2, 0x80000002) == 4 && EVO_ulp_f32(0x80000002, 2) == 4;
+  #assert EVO_ulp_f64(nan64, nan64 | 1) == 0 && EVO_ulp_f64(nan64, nan64) == 0;
+  #assert EVO_ulp_f64(inf64, inf64) == 0 && EVO_ulp_f64(inf64, 0xFFF0000000000000) == umax;
+  #assert EVO_ulp_f64(nan64, 0) == umax && EVO_ulp_f64(0, nan64) == umax;
+  #assert EVO_ulp_f64(0, 0x8000000000000000) == 0 && EVO_ulp_f64(inf64, 0) == umax && EVO_ulp_f64(0, inf64) == umax;
+  #assert EVO_ulp_f64(2, 0) == 2 && EVO_ulp_f64(0, 2) == 2;
+  #assert EVO_ulp_f64(2, 0x8000000000000002) == 4 && EVO_ulp_f64(0x8000000000000002, 2) == 4;
+
+  #assert EVO_ref_of_fp_ok(nan64, nan64, 0, false, 0, false, 0, false, 0);
+  #assert !EVO_ref_of_fp_ok(inf64, f64_bits(1.0), umax, true, umax, true, f64_bits(10.0), true, f64_bits(10.0));
+  #assert !EVO_ref_of_fp_ok(f64_bits(1.0), inf64, umax, true, umax, true, f64_bits(10.0), true, f64_bits(10.0));
+  #assert EVO_ref_of_fp_ok(f64_bits(1.0) + 2, f64_bits(1.0), 2, true, 2, false, 0, false, 0);
+  #assert !EVO_ref_of_fp_ok(f64_bits(1.0) + 3, f64_bits(1.0), 3, true, 2, false, 0, false, 0);
+  #assert EVO_ref_of_fp_ok(f64_bits(1.25), f64_bits(1.0), 99, false, 0, true, f64_bits(0.25), false, 0);
+  #assert !EVO_ref_of_fp_ok(f64_bits(1.5), f64_bits(1.0), 99, false, 0, true, f64_bits(0.25), false, 0);
+  #assert EVO_ref_of_fp_ok(f64_bits(-1.5), f64_bits(-2.0), 99, false, 0, false, 0, true, f64_bits(0.25));
+  #assert !EVO_ref_of_fp_ok(f64_bits(-1.25), f64_bits(-2.0), 99, false, 0, false, 0, true, f64_bits(0.25));
+
+  // Iterative EVO_has_call over ifx, array_lit, struct_lit, cur == 1, and stack overflow fallback
+  ns: [12]AG_Node;
+  stk: [8]int;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, next = 0};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 2, b = 2, c = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 1};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 2, b = 2, c = 0};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 4};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 2, next = 1};
+  ns[8] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 2, next = 7};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 8};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_CALL};
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 10, next = 0};
+  #assert EVO_has_call(ns[..], 9, stk[..]);
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, next = 0};
+  #assert EVO_has_call(ns[..], 1, stk[..]) && !EVO_has_call(ns[..], 0, stk[..]) && !EVO_has_call(ns[..], 12, stk[..]);
+  #assert !EVO_has_call(ns[..], 2, stk[..]) && !EVO_has_call(ns[..], 5, stk[..]);
+  #assert EVO_has_call(ns[..], 3, stk[..]) && EVO_has_call(ns[..], 6, stk[..]);
+  #assert EVO_has_call(ns[..], 2, stk[0..<0]) && EVO_has_call(ns[..], 5, stk[0..<1]) && EVO_has_call(ns[..], 3, stk[0..<2]);
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 0};
+  #assert !EVO_has_call(ns[..], 6, stk[..]) && EVO_has_call(ns[..], 6, stk[0..<1]);
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 2, next = 0};
+  #assert !EVO_has_call(ns[..], 9, stk[..]) && EVO_has_call(ns[..], 9, stk[0..<1]);
+}

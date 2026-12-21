@@ -1,0 +1,2059 @@
+// Counterexample shrinking probes and value/aggregate/#ref_of shrinkers (R25, #34).
+#authority;
+
+#load "core.coax";
+
+EVE_ProbeSpec :: struct {
+  is_ref_of: bool;
+  proc_id: int;
+  call_loc: AG_Loc;
+  step_cap: u64;
+  trav_cap: u64;
+  target_code: [16]u8;
+  target_code_len: int;
+  best_loc: AG_Loc;
+  best_msg: [512]u8;
+  best_msg_len: int;
+  probes: u64;
+  max_probes: u64;
+}
+
+EVE_run_shrink_probe :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  cur_vals: [] const EVM_Val,
+  spec: [] EVE_ProbeSpec
+) -> bool #effects(reads, writes, traps) {
+  saved := st[0];
+  st[0] = EVE_State.{
+    mem = saved.mem, storages = saved.storages, slots_buf = saved.slots_buf, strs = saved.strs,
+    str_bytes = saved.str_bytes, ht = saved.ht, frozen_vals = saved.frozen_vals, frozen_count = saved.frozen_count,
+    const_state = saved.const_state, struct_defs = saved.struct_defs, slot_resolved = saved.slot_resolved,
+    local_slots = saved.local_slots, scc_reps = saved.scc_reps, workers = saved.workers, src_text = saved.src_text,
+    locals = saved.locals, loc_top = saved.loc_top, old_vals = saved.old_vals, dec_vals = saved.dec_vals,
+    calls = saved.calls, active_procs = saved.active_procs, open_costs = saved.open_costs, costs = saved.costs,
+    executed = saved.executed, committed = saved.committed, text_buf = saved.text_buf, text_pos = saved.text_pos,
+    tx_logs = saved.tx_logs, tx_seen = saved.tx_seen, tx_work = saved.tx_work, lent_checks = saved.lent_checks,
+    ast_stack = saved.ast_stack, max_steps = spec[0].step_cap, traversal_limit = spec[0].trav_cap,
+    lend_mode = saved.lend_mode, eval_workers = saved.eval_workers, eval_rev_workers = saved.eval_rev_workers,
+    in_shrink_probe = true
+  };
+
+  base := st[0].loc_top;
+  fr := [1]EVE_Frame.[EVE_Frame.{proc_id = spec[0].proc_id, loc_base = base, loc_end = base}];
+  prm := nodes[spec[0].proc_id].head;
+  ok_clone := true;
+  for i: 0..<cur_vals.count {
+    err_dc: [1]int;
+    dcv := EVS_deep_clone_probe_arg(types, st[0].mem, st[0].storages, st[0].slots_buf, st[0].strs, st[0].ht, cur_vals[i], spec[0].call_loc, 0, err_dc[..]);
+    if err_dc[0] != EV_OK { ok_clone = false; break; }
+    _ = EVE_push_local(st, fr[..], nodes[prm].name, dcv, true, false);
+    prm = nodes[prm].next;
+  }
+  if ok_clone && !st[0].failed {
+    if spec[0].is_ref_of {
+      rv := EVE_invoke_proc_with_args(nodes, types, st, spec[0].call_loc, spec[0].proc_id, EVE_Frame.{}, fr[..], true);
+      EVE_drop_val(st, rv);
+    } else {
+      ign := [1]EVM_Val.[EVM_Val.{}];
+      _ = EVE_stmt(nodes, types, st, nodes[spec[0].proc_id].b, fr[..], ign[..]);
+      EVE_drop_val(st, ign[0]);
+    }
+  }
+  EVE_pop_locals(st, fr[..], base);
+
+  matched := ok_clone && st[0].failed && !st[0].overflow && !st[0].steps_exceeded && st[0].limit_kind == EVE_LIM_NONE &&
+             st[0].code_len == spec[0].target_code_len;
+  if matched {
+    for k: 0..<spec[0].target_code_len {
+      if st[0].text_buf[st[0].code_off + k] != spec[0].target_code[k] { matched = false; break; }
+    }
+  }
+  if matched && spec[0].is_ref_of && !EVE_starts_with_ref_of(st, st[0].msg_off, st[0].msg_len) {
+    matched = false;
+  }
+  if matched {
+    spec[0].best_loc = st[0].fail_loc;
+    mlen := ifx st[0].msg_len <= spec[0].best_msg.count then st[0].msg_len else spec[0].best_msg.count; // mutant: equivalent (min(a, b): when a == b, both branches return b)
+    for k: 0..<mlen { spec[0].best_msg[k] = st[0].text_buf[st[0].msg_off + k]; }
+    spec[0].best_msg_len = mlen;
+  }
+
+  if !st[0].overflow {
+    st[0] = saved;
+  }
+  return matched;
+}
+
+EVE_read_shrink_slot :: (st: [] EVE_State, cur_vals: [] EVM_Val, is_slot: bool, slot_sid: int, slot_idx: int, root_idx: int) -> EVM_Val #effects(reads, traps) {
+  if is_slot { return st[0].slots_buf[st[0].storages[slot_sid].off + slot_idx]; }
+  return cur_vals[root_idx];
+}
+
+EVE_write_shrink_slot :: (st: [] EVE_State, cur_vals: [] EVM_Val, is_slot: bool, slot_sid: int, slot_idx: int, root_idx: int, nv: EVM_Val) #effects(reads, writes, traps) {
+  if is_slot {
+    old_v := st[0].slots_buf[st[0].storages[slot_sid].off + slot_idx];
+    st[0].slots_buf[st[0].storages[slot_sid].off + slot_idx] = nv;
+    EVE_drop_val(st, old_v);
+  } else {
+    old_v := cur_vals[root_idx];
+    cur_vals[root_idx] = nv;
+    EVE_drop_val(st, old_v);
+  }
+}
+
+EVE_more_probes :: (spec: [] const EVE_ProbeSpec) -> bool #effects(reads, traps) {
+  return spec[0].probes < spec[0].max_probes;
+}
+
+EVE_try_shrink_cand :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  cur_vals: [] EVM_Val,
+  is_slot: bool,
+  slot_sid: int,
+  slot_idx: int,
+  root_idx: int,
+  cand: EVM_Val,
+  spec: [] EVE_ProbeSpec,
+  changed: [] bool
+) -> bool #effects(reads, writes, traps) {
+  if !EVE_more_probes(spec) || st[0].overflow {
+    EVE_drop_val(st, cand);
+    return false;
+  }
+  cur := EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+  err_cl: [1]int;
+  saved_v := EVS_clone_val(types, st[0].mem, st[0].storages, st[0].slots_buf, st[0].strs, st[0].ht, cur, spec[0].call_loc, 0, err_cl[..]);
+  if err_cl[0] != EV_OK {
+    EVE_drop_val(st, cand);
+    return false;
+  }
+  EVE_write_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, cand);
+  spec[0].probes += 1;
+  if EVE_run_shrink_probe(nodes, types, st, cur_vals, spec) {
+    EVE_drop_val(st, saved_v);
+    changed[0] = true;
+    return true;
+  }
+  EVE_write_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, saved_v);
+  return false;
+}
+EVE_zero_chunk_shrink :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  cur_vals: [] EVM_Val,
+  is_slot: bool,
+  slot_sid: int,
+  slot_idx: int,
+  root_idx: int,
+  z_el: EVM_Val,
+  lo: int,
+  hi: int,
+  spec: [] EVE_ProbeSpec,
+  changed: [] bool
+) #effects(reads, writes, traps) {
+  if !EVE_more_probes(spec) || st[0].overflow { return; }
+  if lo >= hi { return; } // mutant: equivalent (lo == hi has empty [lo, hi) so !any_nz returns too)
+  cur := EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+  if cur.agg_id == 0 { return; }
+  is_view := types[cur.type].kind == AG_KIND_VIEW;
+  any_nz: [1]bool;
+  err_zc: [1]int;
+  cand_z := EVS_mk_zero_chunk_cand(types, st[0].mem, st[0].storages, st[0].slots_buf, st[0].strs, st[0].ht, cur, is_view, lo, hi, z_el, spec[0].call_loc, any_nz[..], err_zc[..]);
+  if err_zc[0] != EV_OK || !any_nz[0] { return; }
+  if EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, cand_z, spec, changed) { return; }
+  if hi - lo > 1 {
+    mid := lo + (hi - lo) / 2; // mutant: equivalent (monotone bisection split over [lo, hi))
+    EVE_zero_chunk_shrink(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, z_el, mid, hi, spec, changed);
+    EVE_zero_chunk_shrink(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, z_el, lo, mid, spec, changed);
+  }
+}
+
+EVE_ShrinkTarget :: struct {
+  is_slot: bool;
+  sid: int;
+  idx: int;
+  has_bounds: bool;
+  dom_lo: s64;
+  dom_hi: s64;
+}
+
+EVE_shrink_target :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  cur_vals: [] EVM_Val,
+  tgt: EVE_ShrinkTarget,
+  spec: [] EVE_ProbeSpec
+) -> bool #effects(reads, writes, traps) {
+  val := EVE_read_shrink_slot(st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx);
+  if !EVE_more_probes(spec) || val.type < EVO_T_BOOL || st[0].overflow { return false; }
+  changed := [1]bool.[false];
+  tid := val.type;
+  t := types[tid];
+
+  if tid == EVO_T_BOOL {
+    if val.bits != 0 {
+      _ = EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = EVO_T_BOOL, bits = 0}, spec, changed[..]);
+    }
+    return changed[0];
+  }
+  if t.kind == AG_KIND_ENUM && t.decl != 0 && nodes[t.decl].head != 0 {
+    m := nodes[t.decl].head;
+    first_b := nodes[m].value;
+    cur_i := 0;
+    idx := 0;
+    while m != 0 {
+      if nodes[m].value == val.bits { cur_i = idx; break; }
+      m = nodes[m].next;
+      idx += 1;
+    }
+    if cur_i > 0 && !EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = tid, bits = first_b}, spec, changed[..]) {
+      lo := 0;
+      hi := cur_i;
+      while hi - lo > 1 && EVE_more_probes(spec) {
+        mid := lo + (hi - lo) / 2; // mutant: equivalent (monotone bisection step)
+        mm := nodes[t.decl].head;
+        for _: 0..<mid { mm = nodes[mm].next; }
+        if EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = tid, bits = nodes[mm].value}, spec, changed[..]) {
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+    }
+    return changed[0];
+  }
+  if t.kind == AG_KIND_INTEGER {
+    if t.is_signed {
+      cur := cast,trunc(s64)val.bits;
+      z := EVS_int_shrink_zero(tgt.has_bounds, tgt.dom_lo, tgt.dom_hi);
+      if cur == z { return false; }
+      if EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = tid, bits = cast,trunc(u64)z}, spec, changed[..]) {
+        return true;
+      }
+      if cur < 0 { // mutant: equivalent (when cur == 0, either z == 0 returned above or 0 is outside [dom_lo, dom_hi] so ok_p is false)
+        ok_p: [1]bool;
+        pos_v := EVS_int_shrink_pos(cast(u16)t.bits, cur, tgt.has_bounds, tgt.dom_lo, tgt.dom_hi, ok_p[..]);
+        if ok_p[0] && EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = tid, bits = cast,trunc(u64)pos_v}, spec, changed[..]) {
+          cur = pos_v;
+        }
+      }
+      gt_z1 := cur > z + 1; // mutant: equivalent (for cur == z + 2, first bisection mid below is also z + 1)
+      if gt_z1 && (!tgt.has_bounds || z + 1 <= tgt.dom_hi) {
+        if EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = tid, bits = cast,trunc(u64)(z + 1)}, spec, changed[..]) {
+          return true;
+        }
+      }
+      if cur > z { // mutant: equivalent (when cur == z, hi - lo == 0 so loop runs 0 times)
+        lo := z; hi := cur;
+        while hi - lo > 1 && EVE_more_probes(spec) {
+          mid := lo + (hi - lo) / 2; // mutant: equivalent (monotone bisection step)
+          if EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = tid, bits = cast,trunc(u64)mid}, spec, changed[..]) { hi = mid; }
+          else { lo = mid; }
+        }
+      } else if cur < z { // mutant: equivalent (when cur == z, hi - lo == 0 so loop runs 0 times)
+        lo := cur; hi := z;
+        while hi - lo > 1 && EVE_more_probes(spec) {
+          mid := lo + (hi - lo + 1) / 2; // mutant: equivalent (monotone bisection step)
+          if EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = tid, bits = cast,trunc(u64)mid}, spec, changed[..]) { lo = mid; }
+          else { hi = mid; }
+        }
+      }
+    } else {
+      cur_u := val.bits;
+      if cur_u == 0 { return false; }
+      if EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = tid, bits = 0}, spec, changed[..]) { return true; }
+      gt_u1 := cur_u > 1; // mutant: equivalent (for cur_u == 2, first bisection mid_u below is also 1)
+      if gt_u1 && EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = tid, bits = 1}, spec, changed[..]) { return true; }
+      lo_u: u64 = 0; hi_u := cur_u;
+      while hi_u - lo_u > 1 && EVE_more_probes(spec) {
+        mid_u := lo_u + (hi_u - lo_u) / 2; // mutant: equivalent (monotone bisection step)
+        if EVE_try_shrink_cand(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, EVM_Val.{type = tid, bits = mid_u}, spec, changed[..]) { hi_u = mid_u; }
+        else { lo_u = mid_u; }
+      }
+    }
+    return changed[0];
+  }
+  return EVE_shrink_value_agg(nodes, types, st, cur_vals, tgt.is_slot, tgt.sid, tgt.idx, tgt.idx, spec, changed[..]);
+}
+
+EVE_shrink_value_rec :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  cur_vals: [] EVM_Val,
+  is_slot: bool,
+  slot_sid: int,
+  slot_idx: int,
+  root_idx: int,
+  has_bounds: bool,
+  dom_lo: s64,
+  dom_hi: s64,
+  spec: [] EVE_ProbeSpec
+) -> bool #effects(reads, writes, traps) {
+  return EVE_shrink_target(nodes, types, st, cur_vals, EVE_ShrinkTarget.{
+    is_slot = is_slot, sid = slot_sid, idx = ifx is_slot then slot_idx else root_idx,
+    has_bounds = has_bounds, dom_lo = dom_lo, dom_hi = dom_hi
+  }, spec);
+}
+
+EVE_shrink_value_agg :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  cur_vals: [] EVM_Val,
+  is_slot: bool,
+  slot_sid: int,
+  slot_idx: int,
+  root_idx: int,
+  spec: [] EVE_ProbeSpec,
+  changed: [] bool
+) -> bool #effects(reads, writes, traps) {
+  val := EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+  tid := val.type;
+  t := types[tid];
+  if t.kind == AG_KIND_FLOATING {
+    is32 := t.bits == 32;
+    if val.f_bits == 0 { return false; }
+    if EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, EVM_Val.{type = tid, f_bits = 0}, spec, changed) { return true; }
+    cur_fb := EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx).f_bits;
+    fin := EVO_f64_bits_finite(cur_fb);
+    if fin && (cur_fb >> 63) != 0 {
+      if EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, EVM_Val.{type = tid, f_bits = cur_fb & 0x7FFFFFFFFFFFFFFF}, spec, changed) {
+        cur_fb = EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx).f_bits;
+      }
+    }
+    if fin {
+      tr_b := EVS_float_trunc_bits(is32, cur_fb);
+      if tr_b != cur_fb && EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, EVM_Val.{type = tid, f_bits = tr_b}, spec, changed) {
+        cur_fb = EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx).f_bits;
+      }
+      cf := EVO_bits_to_f64(cur_fb);
+      acf := abs(cf);
+      if acf >= 2.0 && acf <= 1e15 {
+        sgn: s64 = ifx cf < 0.0 then -1 else 1; // mutant: equivalent (acf >= 2.0 excludes cf == 0.0)
+        lo: s64 = 0;
+        hi: s64 = cast(s64)acf;
+        for _: 0..<20 {
+          if hi - lo <= 1 || !EVE_more_probes(spec) { break; }
+          mid := lo + (hi - lo) / 2; // mutant: equivalent (monotone bisection step)
+          mb := EVO_round_float_bits(is32, f64_bits(cast(f64)(sgn * mid)));
+          if EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, EVM_Val.{type = tid, f_bits = mb}, spec, changed) { hi = mid; }
+          else { lo = mid; }
+        }
+        cur_fb = EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx).f_bits;
+      }
+      pass_b := EVS_float_trunc_bits(is32, cur_fb);
+      if pass_b != cur_fb {
+        fail_b := cur_fb;
+        for _: 0..<16 {
+          if !EVE_more_probes(spec) { break; }
+          mid_b := EVS_float_mid_bits(is32, pass_b, fail_b);
+          if mid_b == pass_b || mid_b == fail_b { break; }
+          if EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, EVM_Val.{type = tid, f_bits = mid_b}, spec, changed) { fail_b = mid_b; }
+          else { pass_b = mid_b; }
+        }
+      }
+    }
+    return changed[0];
+  }
+  if tid == EVO_T_STRING {
+    if val.count == 0 { return false; }
+    if EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, EVM_Val.{type = EVO_T_STRING}, spec, changed) { return true; }
+    lo := 0;
+    hi := val.count;
+    while hi - lo > 1 && EVE_more_probes(spec) {
+      mid := lo + (hi - lo) / 2; // mutant: equivalent (monotone bisection step)
+      cur_s := EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+      err_sc: [1]int;
+      sv_c := EVS_mk_str_cand(nodes, st[0].storages, st[0].slots_buf, st[0].mem, st[0].strs, st[0].str_bytes, cur_s, mid, -1, 97, err_sc[..]); // mutant: equivalent (replace_ch unused when replace_idx < 0)
+      if err_sc[0] != EV_OK { break; }
+      if EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, sv_c, spec, changed) { hi = mid; }
+      else { lo = mid; }
+    }
+    cur_s := EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+    for i: 0..<cur_s.count {
+      if !EVE_more_probes(spec) { break; }
+      cur_s = EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+      if EVE_text_byte(nodes, st, cur_s, i) != 97 {
+        err_sc: [1]int;
+        sv_c := EVS_mk_str_cand(nodes, st[0].storages, st[0].slots_buf, st[0].mem, st[0].strs, st[0].str_bytes, cur_s, cur_s.count, i, 97, err_sc[..]);
+        if err_sc[0] == EV_OK { _ = EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, sv_c, spec, changed); }
+      }
+    }
+    return changed[0];
+  }
+  if t.kind == AG_KIND_VIEW {
+    if val.count > 0 && val.agg_id != 0 {
+      if !EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, EVM_Val.{type = tid}, spec, changed) {
+        lo := 0; hi := val.count;
+        while hi - lo > 1 && EVE_more_probes(spec) {
+          mid := lo + (hi - lo) / 2; // mutant: equivalent (monotone bisection step)
+          cur_v := EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+          err_vp: [1]int;
+          vv_c := EVS_mk_view_prefix(types, st[0].mem, st[0].storages, st[0].slots_buf, st[0].strs, st[0].ht, cur_v, mid, spec[0].call_loc, err_vp[..]);
+          if err_vp[0] != EV_OK { break; }
+          if EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, vv_c, spec, changed) { hi = mid; }
+          else { lo = mid; }
+        }
+      }
+    }
+    cur_v := EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+    if cur_v.count > 0 && cur_v.agg_id != 0 {
+      s_fail := st[0].failed;
+      st[0].failed = false;
+      z_el := EVE_zero(nodes, types, st, t.elem, spec[0].call_loc);
+      z_ok := !st[0].failed;
+      st[0].failed = s_fail;
+      if z_ok {
+        EVE_zero_chunk_shrink(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, z_el, 0, cur_v.count, spec, changed);
+      }
+      EVE_drop_val(st, z_el);
+      cur_v = EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+      for i: 0..<cur_v.count {
+        if !EVE_more_probes(spec) { break; }
+        if EVE_shrink_target(nodes, types, st, cur_vals, EVE_ShrinkTarget.{is_slot = true, sid = cur_v.agg_id, idx = cur_v.offset + i}, spec) {
+          changed[0] = true;
+        }
+      }
+    }
+    return changed[0];
+  }
+  if t.kind == AG_KIND_ARRAY && val.agg_id != 0 {
+    slen := st[0].storages[val.agg_id].len;
+    s_fail := st[0].failed;
+    st[0].failed = false;
+    z_el := EVE_zero(nodes, types, st, t.elem, spec[0].call_loc);
+    z_ok := !st[0].failed;
+    st[0].failed = s_fail;
+    if z_ok {
+      EVE_zero_chunk_shrink(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, z_el, 0, slen, spec, changed);
+    }
+    EVE_drop_val(st, z_el);
+    cur_a := EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+    for i: 0..<slen {
+      if !EVE_more_probes(spec) { break; }
+      if EVE_shrink_target(nodes, types, st, cur_vals, EVE_ShrinkTarget.{is_slot = true, sid = cur_a.agg_id, idx = i}, spec) {
+        changed[0] = true;
+      }
+    }
+    return changed[0];
+  }
+  if t.kind == AG_KIND_OPTIONAL {
+    if val.sum_tag == 1 {
+      if EVE_try_shrink_cand(nodes, types, st, cur_vals, is_slot, slot_sid, slot_idx, root_idx, EVM_Val.{type = tid, sum_tag = 0}, spec, changed) { return true; }
+      cur_o := EVE_read_shrink_slot(st, cur_vals, is_slot, slot_sid, slot_idx, root_idx);
+      if cur_o.agg_id != 0 {
+        if EVE_shrink_target(nodes, types, st, cur_vals, EVE_ShrinkTarget.{is_slot = true, sid = cur_o.agg_id}, spec) { changed[0] = true; }
+      }
+    }
+    return changed[0];
+  }
+  if t.kind == AG_KIND_STRUCT && val.agg_id != 0 {
+    slen := st[0].storages[val.agg_id].len;
+    for i: 0..<slen {
+      if !EVE_more_probes(spec) { break; }
+      if EVE_shrink_target(nodes, types, st, cur_vals, EVE_ShrinkTarget.{is_slot = true, sid = val.agg_id, idx = i}, spec) { changed[0] = true; }
+    }
+    return changed[0];
+  }
+  if t.kind == AG_KIND_UNION && val.agg_id != 0 {
+    if EVE_shrink_target(nodes, types, st, cur_vals, EVE_ShrinkTarget.{is_slot = true, sid = val.agg_id}, spec) { changed[0] = true; }
+  }
+  return changed[0];
+}
+
+EVE_shrink_ref_of_call :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  call_loc: AG_Loc,
+  called: int,
+  pre_args: [] const EVM_Val
+) #effects(reads, writes, traps) {
+  pcnt := AG_list_count(nodes, nodes[called].head, nodes.count);
+  if pre_args.count != pcnt || pcnt > 64 { return; }
+  vis_s: [512]bool;
+  stk_s: [128]int;
+  if types.count > vis_s.count { return; }
+  for i: 0..<pcnt {
+    if !EVS_can_sample_type(nodes, types, pre_args[i].type, vis_s[..], stk_s[..]) { return; }
+  }
+  cur_vals: [64]EVM_Val;
+  for i: 0..<pcnt {
+    err_dc: [1]int;
+    dcv := EVS_deep_clone_probe_arg(types, st[0].mem, st[0].storages, st[0].slots_buf, st[0].strs, st[0].ht, pre_args[i], call_loc, 0, err_dc[..]);
+    if err_dc[0] != EV_OK {
+      for j: 0..<i { EVE_drop_val(st, cur_vals[j]); }
+      return;
+    }
+    cur_vals[i] = dcv;
+  }
+  init_off := st[0].text_pos;
+  bs := [1]EVS_Buf.[EVS_Buf.{pos = init_off}];
+  EVS_format_tuple_cex(st[0].text_buf, bs[..], nodes, types, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, called, cur_vals[0..<pcnt]);
+  st[0].text_pos = bs[0].pos;
+  if bs[0].overflow {
+    st[0].overflow = true;
+    for i: 0..<pcnt { EVE_drop_val(st, cur_vals[i]); }
+    return;
+  }
+  init_len := st[0].text_pos - init_off;
+
+  st[0].shrunk_probes = 0;
+  if !st[0].no_shrink && st[0].shrink_steps != 0 {
+    cap := ifx st[0].max_steps < 2000000 then st[0].max_steps else 2000000; // mutant: equivalent (clamp(max_steps, 65536, 2000000): boundary agrees)
+    if cap < 65536 { cap = 65536; } // mutant: equivalent (clamp(max_steps, 65536, 2000000): boundary agrees)
+    spec := [1]EVE_ProbeSpec.[EVE_ProbeSpec.{
+      is_ref_of = true, proc_id = called, call_loc = call_loc, step_cap = cap, trav_cap = st[0].traversal_limit,
+      target_code_len = 5, max_probes = st[0].shrink_steps
+    }];
+    c_e406 := "E0406";
+    for k: 0..<5 { spec[0].target_code[k] = c_e406[k]; }
+    for _: 0..<2 {
+      if !EVE_more_probes(spec[..]) { break; }
+      any_ch := false;
+      for i: 0..<pcnt {
+        if !EVE_more_probes(spec[..]) { break; }
+        if EVE_shrink_target(nodes, types, st, cur_vals[0..<pcnt], EVE_ShrinkTarget.{idx = i}, spec[..]) {
+          any_ch = true;
+        }
+      }
+      if !any_ch { break; }
+    }
+    st[0].shrunk_probes = spec[0].probes;
+  }
+
+  cex_off := bs[0].pos;
+  EVS_format_tuple_cex(st[0].text_buf, bs[..], nodes, types, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, called, cur_vals[0..<pcnt]);
+  cex_len := bs[0].pos - cex_off;
+
+  rep_off := bs[0].pos;
+  setup_buf: [2048]u8;
+  args_buf: [2048]u8;
+  EVS_build_ref_of_repro(st[0].text_buf, bs[..], setup_buf[..], args_buf[..], nodes, types, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, called, cur_vals[0..<pcnt]);
+  st[0].text_pos = bs[0].pos;
+  rep_len := bs[0].pos - rep_off;
+
+  if bs[0].overflow {
+    st[0].overflow = true;
+  } else {
+    st[0].shrunk_cex_off = cex_off;
+    st[0].shrunk_cex_len = cex_len;
+    same_cex := cex_len == init_len && cast(string)st[0].text_buf[cex_off ..< cex_off + cex_len] == cast(string)st[0].text_buf[init_off ..< init_off + init_len];
+    st[0].shrunk_init_off = init_off;
+    st[0].shrunk_init_len = ifx same_cex then 0 else init_len;
+    st[0].shrunk_repro_off = rep_off;
+    st[0].shrunk_repro_len = rep_len;
+  }
+  for i: 0..<pcnt { EVE_drop_val(st, cur_vals[i]); }
+}
+
+#test "EVE_run_shrink_probe, EVE_shrink_value_rec/agg across all types, and EVE_shrink_ref_of_call" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [128]EVM_Storage;
+  sbuf: [512]EVM_Val;
+  strs: [64]EVM_Str;
+  sbytes: [512]u8;
+  ht: [32]EVM_Holder;
+  tbuf: [4096]u8;
+  sres: [80]u8;
+  lslots: [128]s32;
+  locs: [64]EVE_Local;
+  calls: [32]AG_Loc;
+  aprocs: [8]int;
+  ocosts: [8]EVE_OpenCost;
+  costs: [16]EVE_CostRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  ast_stk: [32]int;
+  ns: [128]AG_Node;
+  ts: [28]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, name = "En", elem = 11, decl = 1, bits = 64, is_signed = true};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, name = "[]int", elem = 11};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, name = "[4]int", elem = 11, length = 4};
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, name = "?int", elem = 11, sum_default = 0};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, name = "Pair", decl = 6};
+  ts[21] = AG_Type.{kind = AG_KIND_UNION, name = "Un", decl = 9, sum_default = 0};
+
+  // En { A=0, B=10, C=20, D=30 }
+  ns[1] = AG_Node.{kind = AG_TAG_ENUM, name = "En", head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "A", value = 0, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "B", value = 10, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_MEMBER, name = "C", value = 20, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_MEMBER, name = "D", value = 30};
+  // Pair { a: int, b: int }; Un { v: int }
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 11, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 11};
+  ns[9] = AG_Node.{kind = AG_TAG_UNION, name = "Un", head = 10};
+  ns[10] = AG_Node.{kind = AG_TAG_VARIANT, name = "v", type = 11};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 2, slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    executed = exec_p[..], committed = comm_p[..], ast_stack = ast_stk[..], max_steps = 100000, traversal_limit = 5000, shrink_steps = 200
+  }];
+
+  spec := [1]EVE_ProbeSpec.[EVE_ProbeSpec.{step_cap = 5000, trav_cap = 1000, target_code_len = 5, max_probes = 200}];
+  e406 := "E0406";
+  for k: 0..<5 { spec[0].target_code[k] = e406[k]; }
+
+  // 1. Bool + Enum + Signed (pos flip + neg bisection) + Unsigned shrinking
+  // Check proc p1(b: bool, en: En, si: int, ui: u64): #assert b || (en >= 20 && si <= -5 && ui >= 7) -> fails when !b && ...?
+  // Simpler: test each via a dedicated 1-param check proc!
+  // Bool: #assert !b (fails when b == true -> shrinks to false? No, fails when b == false if #assert b; fails on BOTH if #assert false -> shrinks true -> false!)
+  ns[11] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 2};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 12};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, head = 11, b = 14};
+  spec[0].proc_id = 15; spec[0].probes = 0;
+  cv := [1]EVM_Val.[EVM_Val.{type = 2, bits = 1}];
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 0;
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+
+  // Enum: #assert cast(int)x < 20 -> fails for C(20), D(30); shrinks D(30) -> C(20)!
+  ns[11] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 16};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 16, value = 20};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 16, b = 17};
+  ns[13].a = 18; sres[15] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 16, bits = 30};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 20;
+
+  // Signed int: (a) |x| < 5 (#assert x > -5 && x < 5) -> shrinks -100 -> +5! (b) #assert x > -5 -> shrinks -100 -> -5!
+  ns[11].type = 11; ns[16].type = 11;
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 18446744073709551611}; // -5
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 5};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GT, type = 2, a = 16, b = 19}; // x > -5
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 16, b = 20}; // x < 5
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_ANDAND, type = 2, a = 21, b = 22};
+  ns[13].a = 23; sres[15] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 11, bits = cast,trunc(u64)cast(s64)(-100)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 5;
+  ns[13].a = 21; sres[15] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 11, bits = cast,trunc(u64)cast(s64)(-100)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cast,trunc(s64)cv[0].bits == -5;
+
+  // Unsigned u64: #assert x < 7 -> shrinks 100 -> 7!
+  ns[11].type = 15; ns[16].type = 15;
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 15, value = 7};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 16, b = 24};
+  ns[13].a = 25; sres[15] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 15, bits = 100};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 7;
+
+  // 2. Float f64: #assert x > -3.25 && x < 3.25 -> shrinks -20.75 -> >= 3.25 (sign flip + int bisect + frac bisect)!
+  ns[11].type = 7; ns[16].type = 7;
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 7, floating = f64_bits(-3.25)};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 7, floating = f64_bits(3.25)};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GT, type = 2, a = 16, b = 26};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 16, b = 27};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_ANDAND, type = 2, a = 28, b = 29};
+  ns[13].a = 30; sres[15] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 7, f_bits = f64_bits(-20.75)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].f_bits == f64_bits(4.0);
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 7, f_bits = f64_bits(-3.75)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  sf := f64_from_bits(cv[0].f_bits);
+  #assert sf >= 3.25 && sf < 3.3;
+
+  // 3. String: #assert x.count < 2 || x[1] == 'a' -> shrinks "xyzzy" -> "ab" (or "aa"? if x[1]=='a' passes, fails when count >= 2 && x[1] != 'a' -> "ab"? 'b'->'a' passes, so keeps 'z' at [1]: "az"!)
+  ns[11].type = 3; ns[16].type = 3;
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 16, type = 11, field_index = -2}; // x.count
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 2};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 31, b = 32}; // x.count < 2
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 16, b = 34, type = 12}; // x[1]
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 12, value = 97}; // 'a'
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 35, b = 36};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_OROR, type = 2, a = 33, b = 37};
+  ns[13].a = 38; sres[15] = 0; spec[0].probes = 0;
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, name = "xyzzy"};
+  cv[0] = EVM_Val.{type = 3, str_id = -39, count = 5};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  #assert cv[0].count == 2 && EVE_text_byte(ns[..], st[..], cv[0], 0) == 97 && EVE_text_byte(ns[..], st[..], cv[0], 1) == 121;
+  EVE_drop_val(st[..], cv[0]);
+
+  // 4. View, Array, Optional, Struct, Union shrinking
+  // View: #assert x.count < 2 || x[1] < 4 -> shrinks [9, 20, 30, 40] -> [0, 4]!
+  ns[11].type = 17; ns[16].type = 17;
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 16, b = 34, type = 11}; // x[1]
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 4};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 40, b = 41};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_OROR, type = 2, a = 33, b = 42};
+  ns[13].a = 43; sres[15] = 0; spec[0].probes = 0;
+  vs := EVE_storage(st[..], AG_Loc.{});
+  for i: 0..<4 { _ = EVE_push_owned(st[..], vs, EVM_Val.{type = 11, bits = cast(u64)((i + 1) * 10)}); }
+  cv[0] = EVM_Val.{type = 17, agg_id = vs, offset = 0, count = 4};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  #assert cv[0].count == 2 && sbuf[sts[cv[0].agg_id].off].bits == 0 && sbuf[sts[cv[0].agg_id].off + 1].bits == 4;
+  EVE_drop_val(st[..], cv[0]);
+
+  // Array [4]int: #assert x[2] < 3 -> shrinks [10, 20, 30, 40] -> [0, 0, 3, 0]!
+  ns[11].type = 18; ns[16].type = 18;
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 16, b = 32, type = 11}; // x[2]
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 3};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 44, b = 45};
+  ns[13].a = 46; sres[15] = 0; spec[0].probes = 0;
+  asid := EVE_storage(st[..], AG_Loc.{});
+  for i: 0..<4 { _ = EVE_push_owned(st[..], asid, EVM_Val.{type = 11, bits = cast(u64)((i + 1) * 10)}); }
+  cv[0] = EVM_Val.{type = 18, agg_id = asid};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  #assert sbuf[sts[cv[0].agg_id].off].bits == 0 && sbuf[sts[cv[0].agg_id].off + 2].bits == 3 && sbuf[sts[cv[0].agg_id].off + 3].bits == 0;
+  EVE_drop_val(st[..], cv[0]);
+
+  // Optional ?int (#assert x == null || x! < 3 -> Some(20) shrinks to Some(3)), Pair (#assert x.b < 3 -> {0, 3}), Union
+  ns[11].type = 19; ns[16].type = 19;
+  ns[47] = AG_Node.{kind = AG_TAG_EXPR_NULL, type = 19};
+  ns[48] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 16, b = 47};
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = EVO_TOK_BANG, flags = AG_F_FLAG, type = 11, a = 16};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 49, b = 45};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_OROR, type = 2, a = 48, b = 50};
+  ns[13].a = 51; sres[15] = 0; spec[0].probes = 0;
+  cv[0] = EVE_sum_value(ns[..], ts[..], st[..], 19, 1, EVM_Val.{type = 11, bits = 20}, AG_Loc.{});
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  #assert cv[0].sum_tag == 1 && sbuf[sts[cv[0].agg_id].off].bits == 3;
+  EVE_drop_val(st[..], cv[0]);
+
+  ns[11].type = 20; ns[16].type = 20;
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 16, type = 11, field_index = 1};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 52, b = 45};
+  ns[13].a = 53; sres[15] = 0; spec[0].probes = 0;
+  psid := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], psid, EVM_Val.{type = 11, bits = 15});
+  _ = EVE_push_owned(st[..], psid, EVM_Val.{type = 11, bits = 25});
+  cv[0] = EVM_Val.{type = 20, agg_id = psid};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  #assert sbuf[sts[cv[0].agg_id].off].bits == 0 && sbuf[sts[cv[0].agg_id].off + 1].bits == 3;
+  EVE_drop_val(st[..], cv[0]);
+
+  // 5. EVE_shrink_ref_of_call: ref_fn(x) returns 0, fast_fn(x) returns ifx x >= 10 then 1 else 0 -> shrinks 100 down to 10!
+  ns[60] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 11};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[62] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 61};
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 62};
+  ns[64] = AG_Node.{kind = AG_TAG_PROC, name = "ref_fn", type = 11, head = 60, b = 63};
+  ns[65] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 64};
+  ns[66] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 11};
+  ns[67] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 10};
+  ns[68] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GE, type = 2, a = 66, b = 67};
+  ns[69] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 11, a = 68, b = 34, c = 61};
+  ns[70] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 69};
+  ns[71] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 70};
+  ns[72] = AG_Node.{kind = AG_TAG_PROC, name = "fast_fn", type = 11, head = 60, ref_of = 65, b = 71};
+
+  pargs := [1]EVM_Val.[EVM_Val.{type = 11, bits = 100}];
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 72, pargs[..]);
+  #assert cast(string)tbuf[st[0].shrunk_cex_off ..< st[0].shrunk_cex_off + st[0].shrunk_cex_len] == "x = 10";
+  #assert cast(string)tbuf[st[0].shrunk_init_off ..< st[0].shrunk_init_off + st[0].shrunk_init_len] == "x = 100";
+  #assert st[0].shrunk_repro_len > 0 && st[0].shrunk_probes > 0;
+}
+
+#test "EVE probe edge cases, budget caps, rollbacks, union/f32/bounded-int, and ref_of_call boundaries" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [64]EVM_Storage;
+  sbuf: [256]EVM_Val;
+  strs: [32]EVM_Str;
+  sbytes: [256]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [4096]u8;
+  sres: [64]u8;
+  lslots: [128]s32;
+  locs: [32]EVE_Local;
+  calls: [16]AG_Loc;
+  aprocs: [8]int;
+  ocosts: [8]EVE_OpenCost;
+  costs: [16]EVE_CostRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  ast_stk: [32]int;
+  ns: [96]AG_Node;
+  ts: [520]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, name = "En", elem = 11, decl = 1, bits = 64, is_signed = true};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, name = "[]int", elem = 11};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, name = "?int", elem = 11, sum_default = 0};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, name = "Pair", decl = 4};
+  ts[21] = AG_Type.{kind = AG_KIND_UNION, name = "Un", decl = 7, sum_default = 0};
+  ts[22] = AG_Type.{kind = AG_KIND_RESULT, name = "int!int", elem = 11, sum_error = 11, sum_default = -1};
+  ts[23] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2](int!int)", elem = 22, length = 2};
+  ts[24] = AG_Type.{kind = AG_KIND_VIEW, name = "[](int!int)", elem = 22};
+
+  ns[1] = AG_Node.{kind = AG_TAG_ENUM, name = "En", head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "A", value = 0, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "B", value = 10};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 11, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 11};
+  ns[7] = AG_Node.{kind = AG_TAG_UNION, name = "Un", head = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_VARIANT, name = "v", type = 11, next = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_VARIANT, name = "empty", type = 1};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 4, slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    executed = exec_p[..], committed = comm_p[..], ast_stack = ast_stk[..],
+    max_steps = 50000, traversal_limit = 5000, shrink_steps = 100
+  }];
+
+  // 1. EVE_run_shrink_probe: dirty caller state, 2 params, return-val drop, step/limit/code/ref_of mismatches, clone failure!
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "p", type = 18, next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_PARAM, name = "q", type = 11};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "q", type = 11};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 12, b = 13}; // q < 0
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 14, loc = AG_Loc.{line = 42}, next = 17};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p", type = 18};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 16};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 15};
+  ns[19] = AG_Node.{kind = AG_TAG_PROC, name = "chk2", type = 18, head = 10, b = 18};
+
+  p_sid := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], p_sid, EVM_Val.{type = 11, bits = 1});
+  _ = EVE_push_owned(st[..], p_sid, EVM_Val.{type = 11, bits = 2});
+  args2 := [2]EVM_Val.[EVM_Val.{type = 18, agg_id = p_sid}, EVM_Val.{type = 11, bits = 5}];
+  spec := [1]EVE_ProbeSpec.[EVE_ProbeSpec.{proc_id = 19, step_cap = 1000, trav_cap = 500, target_code_len = 5, max_probes = 50}];
+  e406 := "E0406";
+  for k: 0..<5 { spec[0].target_code[k] = e406[k]; }
+
+  st[0].failed = true; st[0].steps = 9999; st[0].steps_exceeded = true; st[0].limit_kind = EVE_LIM_SLOTS; st[0].call_depth = 64;
+  c_before := mem[0].containers;
+  #assert EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], args2[..], spec[..]);
+  #assert st[0].failed && st[0].steps == 9999 && spec[0].best_loc.line == 42 && spec[0].best_msg_len == 16 && mem[0].containers == c_before;
+  st[0].failed = false; st[0].steps = 0; st[0].steps_exceeded = false; st[0].limit_kind = EVE_LIM_NONE; st[0].call_depth = 0;
+
+  // Passing probe (q = -1 returns p, EVE_drop_val(ign[0]) drops cloned p!):
+  args2[1].bits = 18446744073709551615;
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], args2[..], spec[..]) && mem[0].containers == c_before;
+  args2[1].bits = 5;
+  // Step cap exceeded -> false; wrong code at k=0 ("F0406") & k=4 ("E0407") -> false; is_ref_of without "#ref_of mismatch" -> false; clone failure -> false!
+  spec[0].step_cap = 1;
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], args2[..], spec[..]);
+  spec[0].step_cap = 1000; spec[0].target_code[0] = 70;
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], args2[..], spec[..]);
+  spec[0].target_code[0] = 69; spec[0].target_code[4] = 55;
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], args2[..], spec[..]);
+  spec[0].target_code[4] = 54; spec[0].is_ref_of = true;
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], args2[..], spec[..]) && mem[0].containers == c_before;
+  spec[0].is_ref_of = false;
+  mem[0].slot_limit = 2; // p already uses 2 slots -> clone fails!
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], args2[..], spec[..]);
+  mem[0].slot_limit = EVM_MAX_SLOTS;
+
+  // 2. EVE_try_shrink_cand & EVE_zero_chunk_shrink & EVE_shrink_value_rec/agg edge cases
+  // Always-failing 1-param proc p_fail(x) { #assert false; }
+  ns[20] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 11};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 21};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 22};
+  ns[24] = AG_Node.{kind = AG_TAG_PROC, name = "pf", type = 1, head = 20, b = 23};
+  spec[0].proc_id = 24;
+
+  // max_probes == probes drops cand; clone error drops cand; enum->0, int->0, bounded int z+1, u64->0 & 2->1, f32->0 & -Inf & neg bisect, str->"", view->[], opt->None, union!
+  ch := [1]bool.[false];
+  cv := [1]EVM_Val.[EVM_Val.{type = 11, bits = 10}];
+  spec[0].probes = 50; spec[0].max_probes = 50;
+  cand_s := EVE_storage(st[..], AG_Loc.{});
+  #assert !EVE_try_shrink_cand(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, EVM_Val.{type = 18, agg_id = cand_s}, spec[..], ch[..]);
+  #assert mem[0].containers == c_before;
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  spec[0].probes = 0;
+  cv0 := [1]EVM_Val.[EVM_Val.{type = 0}];
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv0[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  cv_void := [1]EVM_Val.[EVM_Val.{type = 1}];
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv_void[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+
+  // Enum B(10) -> A(0), A(0) -> false; s8 -5 -> 0, 0 -> false; bounded [5, 20] where x == 5 passes -> 10 shrinks to z+1 == 6!
+  ns[20].type = 16; sres[24] = 0; cv[0] = EVM_Val.{type = 16, bits = 10};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 0;
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+
+  ns[20].type = 8; sres[24] = 0; cv[0] = EVM_Val.{type = 8, bits = 251}; // -5 in s8 -> shrinks straight to 0!
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 0;
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+
+  // Bounded [5, 20] with #assert x <= 5 (passes at z=5, fails at z+1=6 -> fast-path returns true at 6!):
+  ns[20].type = 11;
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 11};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 5};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LE, type = 2, a = 25, b = 26};
+  ns[22].a = 27; sres[24] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 11, bits = 15};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, true, 5, 20, spec[..]) && cv[0].bits == 6;
+  // Bounded [5, 5] -> z == 5, cur == 5 -> false; cur == 6 with dom_hi == 5 skips z+1!
+  cv[0] = EVM_Val.{type = 11, bits = 5};
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, true, 5, 5, spec[..]);
+
+  // u64: 5 -> 0, 0 -> false, and #assert x == 0 (fails at 1 -> 5 shrinks to 1 via fast-path!)
+  ns[20].type = 15; ns[25].type = 15; ns[22].a = 21; sres[24] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 15, bits = 5};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 0;
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 15, value = 0};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 25, b = 28};
+  ns[22].a = 29; sres[24] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 15, bits = 5};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 1;
+
+  // f32: -> 0.0, 0.0 -> false, -Inf, and negative-only #assert x > -4.0f32 (-10.5f32 -> -4.0f32 with sgn == -1!)
+  ns[20].type = 6; ns[25].type = 6; ns[22].a = 21; sres[24] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 6, f_bits = f64_bits(2.5)};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].f_bits == 0;
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 6, floating = f64_bits(-4.0)};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GT, type = 2, a = 25, b = 30};
+  ns[22].a = 31; sres[24] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 6, f_bits = 0xFFF0000000000000}; // -Inf fails, doesn't enter fin!
+  _ = EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 6, f_bits = f64_bits(-10.5)};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].f_bits == f64_bits(-4.0);
+
+  // String -> "", "" -> false; View -> []; Optional Some -> None, None -> false; Union Un.v(10) -> Un.v(0) & Un.empty -> false!
+  ns[20].type = 3; ns[22].a = 21; sres[24] = 0; spec[0].probes = 0;
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, name = "z"};
+  cv[0] = EVM_Val.{type = 3, str_id = -32, count = 1};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].count == 0;
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+
+  ns[20].type = 17; sres[24] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 17, agg_id = p_sid, count = 2};
+  EVM_inc_storage(sts[..], p_sid);
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].count == 0;
+
+  ns[20].type = 19; sres[24] = 0; spec[0].probes = 0;
+  cv[0] = EVE_sum_value(ns[..], ts[0..<28], st[..], 19, 1, EVM_Val.{type = 11, bits = 9}, AG_Loc.{});
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].sum_tag == 0;
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+
+  ns[20].type = 21; sres[24] = 0; spec[0].probes = 0;
+  cv[0] = EVE_sum_value(ns[..], ts[0..<28], st[..], 21, 0, EVM_Val.{type = 11, bits = 9}, AG_Loc.{});
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && sbuf[sts[cv[0].agg_id].off].bits == 0;
+  EVE_drop_val(st[..], cv[0]);
+  cv[0] = EVM_Val.{type = 21, sum_tag = 1};
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+
+  // 3. EVE_shrink_ref_of_call: count mismatch, >512 types, unsampleable type, text_buf overflows, no_shrink/already-minimal same_cex!
+  ns[40] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 11};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 41};
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 42};
+  ns[44] = AG_Node.{kind = AG_TAG_PROC, name = "r0", type = 11, head = 40, b = 43};
+  ns[45] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 44};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 47};
+  ns[49] = AG_Node.{kind = AG_TAG_PROC, name = "f0", type = 11, head = 40, ref_of = 45, b = 48};
+
+  EVE_shrink_ref_of_call(ns[..], ts[0..<28], st[..], AG_Loc.{}, 49, args2[..]); // 2 != 1 -> return
+  pa1 := [1]EVM_Val.[EVM_Val.{type = 11, bits = 0}];
+  EVE_shrink_ref_of_call(ns[..], ts[0..<513], st[..], AG_Loc.{}, 49, pa1[..]); // 513 > 512 -> return
+  pa_v := [1]EVM_Val.[EVM_Val.{type = 1}];
+  EVE_shrink_ref_of_call(ns[..], ts[0..<28], st[..], AG_Loc.{}, 49, pa_v[..]); // void unsampleable -> return
+
+  // Already minimal (x = 0) -> same_cex == true -> shrunk_init_len == 0, and exact shrunk_repro check!
+  st[0].text_pos = 5;
+  EVE_shrink_ref_of_call(ns[..], ts[0..<28], st[..], AG_Loc.{}, 49, pa1[..]);
+  #assert st[0].shrunk_init_len == 0 && cast(string)tbuf[st[0].shrunk_cex_off ..< st[0].shrunk_cex_off + st[0].shrunk_cex_len] == "x = 0";
+  #assert cast(string)tbuf[st[0].shrunk_repro_off ..< st[0].shrunk_repro_off + st[0].shrunk_repro_len] == "#test \"regression: f0\" {\n  _ := f0(0);\n}";
+
+  // Overflow at init_off and at rep_off:
+  st[0].text_buf = tbuf[0..<2]; st[0].text_pos = 0; st[0].overflow = false;
+  EVE_shrink_ref_of_call(ns[..], ts[0..<28], st[..], AG_Loc.{}, 49, pa1[..]);
+  #assert st[0].overflow;
+  st[0].text_buf = tbuf[0..<20]; st[0].text_pos = 0; st[0].overflow = false; st[0].no_shrink = true;
+  EVE_shrink_ref_of_call(ns[..], ts[0..<28], st[..], AG_Loc.{}, 49, pa1[..]);
+  #assert st[0].overflow;
+}
+
+#test "EVE probe remaining 200-mutant precision kill pass" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [64]EVM_Storage;
+  sbuf: [256]EVM_Val;
+  strs: [32]EVM_Str;
+  sbytes: [256]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [4096]u8;
+  sres: [80]u8;
+  lslots: [128]s32;
+  locs: [32]EVE_Local;
+  calls: [16]AG_Loc;
+  aprocs: [8]int;
+  ocosts: [8]EVE_OpenCost;
+  costs: [16]EVE_CostRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  wkrs := [1]int.[2];
+  ast_stk: [32]int;
+  ns: [110]AG_Node;
+  ts: [512]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, name = "En", elem = 11, decl = 1, bits = 64, is_signed = true};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, name = "[]int", elem = 11};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, name = "?int", elem = 11, sum_default = 0};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, name = "Pair", decl = 5};
+  ts[21] = AG_Type.{kind = AG_KIND_UNION, name = "Un", decl = 8, sum_default = 0};
+  ts[22] = AG_Type.{kind = AG_KIND_RESULT, name = "int!int", elem = 11, sum_error = 11, sum_default = -1};
+  ts[23] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2](int!int)", elem = 22, length = 2};
+  ts[24] = AG_Type.{kind = AG_KIND_VIEW, name = "[](int!int)", elem = 22};
+  ts[25] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]string", elem = 3, length = 2};
+
+  ns[1] = AG_Node.{kind = AG_TAG_ENUM, name = "En", head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "A", value = 0, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "B", value = 10, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_MEMBER, name = "C", value = 20};
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 11, next = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 11};
+  ns[8] = AG_Node.{kind = AG_TAG_UNION, name = "Un", head = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_VARIANT, name = "v", type = 11};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 4, slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    executed = exec_p[..], committed = comm_p[..], workers = wkrs[..], eval_workers = 1, ast_stack = ast_stk[..],
+    max_steps = 50000, traversal_limit = 5000, shrink_steps = 100
+  }];
+
+  mp0 := [1]EVE_ProbeSpec.[EVE_ProbeSpec.{probes = 0, max_probes = 1}];
+  mp1 := [1]EVE_ProbeSpec.[EVE_ProbeSpec.{probes = 1, max_probes = 1}];
+  #assert EVE_more_probes(mp0[..]) && !EVE_more_probes(mp1[..]);
+
+  // 1. EVE_run_shrink_probe: quiet=true (no at_failure), in_shrink_probe=true (skips pfor E0955), lent=false (allows p[0]=9),
+  //    ok_clone=false on #assert false, rv drop on is_ref_of, target_code_len=0, E0400 step/slot mismatch, overflow mismatch, best_msg!
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "p", type = 18};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p", type = 18};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11, a = 11, b = 12};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 9};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EVO_TOK_EQUAL, c = 13, a = 14, next = 24}; // p[0] = 9 (requires lent == false!)
+  // Divergent pfor inside probe: only reaches #assert false if in_shrink_probe == true!
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_SLICE, type = 17, a = 11};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 2};
+  ns[18] = AG_Node.{kind = AG_TAG_PARAM, name = "wi", next = 19};
+  ns[19] = AG_Node.{kind = AG_TAG_PARAM, name = "ch"};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ch", type = 17};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11, a = 20, b = 12};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EVO_TOK_PLUS_EQ, c = 13, a = 14, next = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EVO_TOK_EQUAL, c = 21, a = 13};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 22};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 12, b = 17, d = 16, head = 18, c = 25, next = 27};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 26};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 15};
+  ns[29] = AG_Node.{kind = AG_TAG_PROC, name = "p_mut", type = 1, head = 10, b = 28};
+
+  ps := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], ps, EVM_Val.{type = 11, bits = 1});
+  _ = EVE_push_owned(st[..], ps, EVM_Val.{type = 11, bits = 2});
+  a1 := [1]EVM_Val.[EVM_Val.{type = 18, agg_id = ps}];
+  spec := [1]EVE_ProbeSpec.[EVE_ProbeSpec.{proc_id = 29, step_cap = 2000, trav_cap = 500, target_code_len = 5, max_probes = 50}];
+  e406 := "E0406"; for k: 0..<5 { spec[0].target_code[k] = e406[k]; }
+  #assert EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], a1[..], spec[..]);
+  #assert cast(string)spec[0].best_msg[0 ..< spec[0].best_msg_len] == "assertion failed";
+
+  // ok_clone == false on #assert false proc -> MUST return false!
+  mem[0].slot_limit = 2;
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], a1[..], spec[..]);
+  // target_code_len == 0 -> false; target_code == "E0400" with steps_exceeded or slot limit -> false AND at_failure_count == 0; text_buf overflow -> false!
+  mem[0].slot_limit = EVM_MAX_SLOTS;
+  spec[0].target_code_len = 0;
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], a1[..], spec[..]);
+  e400 := "E0400"; for k: 0..<5 { spec[0].target_code[k] = e400[k]; }
+  mem[0].at_failure_count = 0;
+  spec[0].target_code_len = 5; spec[0].step_cap = 1;
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], a1[..], spec[..]) && mem[0].at_failure_count == 0;
+  spec[0].step_cap = 2000;
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "tmp", type = 18};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 30};
+  ns[32] = AG_Node.{kind = AG_TAG_PROC, name = "p_oom", type = 1, head = 10, b = 31};
+  spec[0].proc_id = 32; mem[0].slot_limit = 4; // clone uses 2 -> 4, then var tmp fails slot_limit!
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], a1[..], spec[..]) && mem[0].at_failure_count > 0;
+  mem[0].slot_limit = EVM_MAX_SLOTS;
+  for k: 0..<5 { spec[0].target_code[k] = e406[k]; }
+  spec[0].proc_id = 29; st[0].text_buf = tbuf[0..<0];
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], a1[..], spec[..]);
+  st[0].text_buf = tbuf[..]; st[0].overflow = false; st[0].failed = false;
+
+  // is_ref_of returning owned [2]int drops rv!
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 11};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 33};
+  ns[35] = AG_Node.{kind = AG_TAG_PROC, name = "ra", type = 18, head = 10, b = 34};
+  ns[36] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 35};
+  ns[37] = AG_Node.{kind = AG_TAG_PROC, name = "fa", type = 18, head = 10, ref_of = 36, b = 34};
+  spec[0].proc_id = 37; spec[0].is_ref_of = true;
+  cb0 := mem[0].containers;
+  #assert !EVE_run_shrink_probe(ns[..], ts[0..<28], st[..], a1[..], spec[..]) && mem[0].containers == cb0;
+  spec[0].is_ref_of = false;
+
+  // 2. EVE_write_shrink_slot (CtString drop in slot & root), EVE_try_shrink_cand (clone fail drop, probes==1, saved_v drop),
+  //    and EVE_zero_chunk_shrink (#assert x[0] != x[1] on [5, 5] & [0, 0, 5, 5]!)
+  str_a := EVM_new_str(mem[..], strs[..], sbytes[..], 3);
+  str_b := EVM_new_str(mem[..], strs[..], sbytes[..], 3);
+  sa2 := EVE_storage(st[..], AG_Loc.{}); // off > 0!
+  _ = EVE_push_owned(st[..], sa2, EVM_Val.{type = 3});
+  _ = EVE_push_owned(st[..], sa2, EVM_Val.{type = 3, str_id = str_a, count = 2});
+  r_str := [1]EVM_Val.[EVM_Val.{type = 3, str_id = str_b, count = 2}];
+  EVE_write_shrink_slot(st[..], r_str[..], true, sa2, 1, 0, EVM_Val.{type = 3});
+  EVE_write_shrink_slot(st[..], r_str[..], false, 0, 0, 0, EVM_Val.{type = 3});
+  #assert mem[0].string_bytes == 0;
+
+  // EVE_try_shrink_cand: clone error drops cand; success increments probes by 1 and drops saved_v!
+  cand2 := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], cand2, EVM_Val.{type = 11, bits = 0});
+  _ = EVE_push_owned(st[..], cand2, EVM_Val.{type = 11, bits = 0});
+  ch := [1]bool.[false]; spec[0].proc_id = 29; spec[0].probes = 0;
+  mem[0].slot_limit = mem[0].slots; // no room for saved_v clone!
+  #assert !EVE_try_shrink_cand(ns[..], ts[0..<28], st[..], a1[..], false, 0, 0, 0, EVM_Val.{type = 18, agg_id = cand2}, spec[..], ch[..]);
+  #assert sts[cand2].rc == 0;
+  mem[0].slot_limit = EVM_MAX_SLOTS;
+  cand3 := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], cand3, EVM_Val.{type = 11, bits = 0});
+  _ = EVE_push_owned(st[..], cand3, EVM_Val.{type = 11, bits = 0});
+  EVM_inc_storage(sts[..], ps); // keep ps alive for comparison
+  #assert EVE_try_shrink_cand(ns[..], ts[0..<28], st[..], a1[..], false, 0, 0, 0, EVM_Val.{type = 18, agg_id = cand3}, spec[..], ch[..]);
+  #assert spec[0].probes == 1 && sts[ps].rc == 1;
+
+  // Coupled #assert p[0] != p[1] -> ONLY EVE_zero_chunk_shrink can shrink [5, 5] -> [0, 0]!
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11, a = 11, b = 38}; // p[1]
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_NOTEQ, type = 2, a = 13, b = 39}; // p[0] != p[1]
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 41};
+  ns[43] = AG_Node.{kind = AG_TAG_PROC, name = "p_eq", type = 1, head = 10, b = 42};
+  spec[0].proc_id = 43; spec[0].probes = 0;
+  eq_s := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], eq_s, EVM_Val.{type = 11, bits = 5});
+  _ = EVE_push_owned(st[..], eq_s, EVM_Val.{type = 11, bits = 5});
+  a_eq := [1]EVM_Val.[EVM_Val.{type = 18, agg_id = eq_s}];
+  st[0].failed = true; // verify st[0].failed saved & restored around EVE_zero!
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], a_eq[..], false, 0, 0, 0, false, 0, 0, spec[..]) && st[0].failed;
+  #assert sbuf[sts[a_eq[0].agg_id].off].bits == 0 && sbuf[sts[a_eq[0].agg_id].off + 1].bits == 0;
+  st[0].failed = false;
+
+  // Direct EVE_zero_chunk_shrink edges: lo >= hi, agg_id == 0, all-zero (!any_nz), slot_limit error, and bisection!
+  EVE_zero_chunk_shrink(ns[..], ts[0..<28], st[..], a_eq[..], false, 0, 0, 0, EVM_Val.{type = 11}, 1, 1, spec[..], ch[..]);
+  EVE_zero_chunk_shrink(ns[..], ts[0..<28], st[..], a_eq[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]); // all-zero!
+  z0_v := [1]EVM_Val.[EVM_Val.{type = 18, agg_id = 0}];
+  EVE_zero_chunk_shrink(ns[..], ts[0..<28], st[..], z0_v[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]);
+  // Bisection on [5, 0] with #assert p[0] != 5 (whole [0, 0] passes, right [5, 0] !any_nz, left [0, 0] passes; on [5, 7] with #assert p[0] == 0: [0,0] passes, [5,0] FAILS!):
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 13, b = 12}; // p[0] == 0
+  ns[41].a = 44; sres[43] = 0; spec[0].probes = 0;
+  sbuf[sts[a_eq[0].agg_id].off].bits = 5; sbuf[sts[a_eq[0].agg_id].off + 1].bits = 7;
+  mem[0].slot_limit = mem[0].slots;
+  EVE_zero_chunk_shrink(ns[..], ts[0..<28], st[..], a_eq[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]); // err_zc != EV_OK!
+  mem[0].slot_limit = EVM_MAX_SLOTS;
+  EVE_zero_chunk_shrink(ns[..], ts[0..<28], st[..], a_eq[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]);
+  #assert sbuf[sts[a_eq[0].agg_id].off].bits == 5 && sbuf[sts[a_eq[0].agg_id].off + 1].bits == 0;
+
+  // Non-defaultable element [2](int!int) & [](int!int) (z_ok == false!) + agg_id == 1 on opt/struct/union/array/view!
+  res_ok := EVE_sum_value(ns[..], ts[0..<28], st[..], 22, 0, EVM_Val.{type = 11, bits = 1}, AG_Loc.{});
+  nd_s := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], nd_s, EVE_share_val(st[..], res_ok));
+  _ = EVE_push_owned(st[..], nd_s, res_ok);
+  ns[45] = AG_Node.{kind = AG_TAG_PARAM, name = "r", type = 23};
+  ns[46] = AG_Node.{kind = AG_TAG_PROC, name = "p_nd", type = 1, head = 45, b = 42};
+  ns[41].a = 26; spec[0].proc_id = 46; spec[0].probes = 0;
+  a_nd := [1]EVM_Val.[EVM_Val.{type = 23, agg_id = nd_s}];
+  _ = EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], a_nd[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  ns[45].type = 24; sres[46] = 0; spec[0].probes = 0; spec[0].max_probes = 1; // empty view fails? No, #assert false shrinks to [] unless count >= 1!
+  a_ndv := [1]EVM_Val.[EVM_Val.{type = 24, agg_id = nd_s, count = 0}];
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], a_ndv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+
+  // 3. s8 canon_bits, max_probes=2 z+1 fast-path, f32 rounding + -Inf + 2.0 + 1e16, string -1/'a', and 2-pass EVE_shrink_ref_of_call!
+  spec[0].max_probes = 50;
+  ns[47] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 8};
+  ns[48] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 8};
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 0xFFFFFFFFFFFFFFFD}; // -3 in s8
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GT, type = 2, a = 48, b = 49}; // x > -3
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 50};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 51};
+  ns[53] = AG_Node.{kind = AG_TAG_PROC, name = "ps8", type = 1, head = 47, b = 52};
+  spec[0].proc_id = 53; spec[0].is_ref_of = false; spec[0].probes = 0;
+  cv8 := [1]EVM_Val.[EVM_Val.{type = 8, bits = 0xFFFFFFFFFFFFFFF6}]; // -10 -> -3 (0xFFFFFFFFFFFFFFFD)!
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv8[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv8[0].bits == 0xFFFFFFFFFFFFFFFD;
+
+  // max_probes = 2 forces z+1 fast-path on s8 (x <= 0 from 16 -> 1) and u64 (x == 0 from 16 -> 1)!
+  ns[49].value = 0; ns[50].op = EVO_TOK_LE; sres[53] = 0; spec[0].probes = 0; spec[0].max_probes = 2;
+  cv8[0] = EVM_Val.{type = 8, bits = 16};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv8[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv8[0].bits == 1;
+  spec[0].probes = 0; cv8[0] = EVM_Val.{type = 8, bits = 16};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv8[..], false, 0, 0, 0, true, 0, 20, spec[..]) && cv8[0].bits == 1;
+  ns[47].type = 15; ns[48].type = 15; ns[49].type = 15; ns[50].op = EVO_TOK_EQEQ; sres[53] = 0; spec[0].probes = 0;
+  cv8[0] = EVM_Val.{type = 15, bits = 16};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv8[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv8[0].bits == 1;
+
+  // f32: #assert x == 0.0f32 keeps -Inf (-Inf NOT sign-flipped!), shrinks 2.0f32 -> 1.0f32, skips int bisect on 1e16, and rounds f32 frac!
+  ns[47].type = 6; ns[48].type = 6; ns[49] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 6, floating = 0};
+  ns[50].op = EVO_TOK_EQEQ; sres[53] = 0; spec[0].probes = 0; spec[0].max_probes = 50;
+  cv8[0] = EVM_Val.{type = 6, f_bits = 0xFFF0000000000000};
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv8[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv8[0].f_bits == 0xFFF0000000000000;
+  spec[0].probes = 0; cv8[0] = EVM_Val.{type = 6, f_bits = f64_bits(2.5)}; // trunc 2.0 -> int bisect 1.0!
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv8[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv8[0].f_bits == f64_bits(1.0);
+  ns[47].type = 7; ns[48].type = 7; ns[49].type = 7; sres[53] = 0; spec[0].probes = 0; spec[0].max_probes = 3;
+  cv8[0] = EVM_Val.{type = 7, f_bits = f64_bits(1e16)};
+  #assert !EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv8[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv8[0].f_bits == f64_bits(1e16);
+
+  // String with max_probes = 2 on "bb" (#assert x.count == 0): probe 1 "" passes, probe 2 "b" fails -> keeps 'b' (not 'a')!
+  ns[47].type = 3; ns[48].type = 3;
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 48, type = 11, field_index = -2};
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 54, b = 12}; // x.count == 0
+  ns[51].a = 55; sres[53] = 0; spec[0].probes = 0; spec[0].max_probes = 2;
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, name = "bb"};
+  cv8[0] = EVM_Val.{type = 3, str_id = -56, count = 2};
+  #assert EVE_shrink_value_rec(ns[..], ts[0..<28], st[..], cv8[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv8[0].count == 1 && EVE_text_byte(ns[..], st[..], cv8[0], 0) == 98;
+  EVE_drop_val(st[..], cv8[0]);
+
+  // 2-pass EVE_shrink_ref_of_call: ref(a,b)=0, fast(a,b) = ifx (ifx b==0 then a>=2 else a>=5) then 1 else 0; (5,5) -> pass1 (5,0) -> pass2 (2,0)!
+  ns[60] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 11, next = 61};
+  ns[61] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 11};
+  ns[62] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 12};
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 62};
+  ns[64] = AG_Node.{kind = AG_TAG_PROC, name = "r2", type = 11, head = 60, b = 63};
+  ns[65] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 64};
+  ns[66] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 11};
+  ns[67] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 11};
+  ns[68] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 67, b = 12}; // b == 0
+  ns[69] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GE, type = 2, a = 66, b = 17}; // a >= 2
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 5};
+  ns[71] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GE, type = 2, a = 66, b = 70}; // a >= 5
+  ns[72] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 2, a = 68, b = 69, c = 71};
+  ns[73] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 11, a = 72, b = 38, c = 12};
+  ns[74] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 73};
+  ns[75] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 74};
+  ns[76] = AG_Node.{kind = AG_TAG_PROC, name = "f2", type = 11, head = 60, ref_of = 65, b = 75};
+
+  st[0].no_shrink = false; st[0].shrink_steps = 100; st[0].text_pos = 4;
+  pa2 := [2]EVM_Val.[EVM_Val.{type = 11, bits = 5}, EVM_Val.{type = 11, bits = 5}];
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 76, pa2[..]); // ts.count == 512!
+  #assert st[0].text_pos > 4 && st[0].shrunk_init_len > 0;
+  #assert cast(string)tbuf[st[0].shrunk_cex_off ..< st[0].shrunk_cex_off + st[0].shrunk_cex_len] == "a = 2, b = 0";
+}
+
+#test "EVE probe final zero-survivor sweep across depth, bounds, aggregates, and ref_of" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [256]EVM_Storage;
+  sbuf: [1024]EVM_Val;
+  strs: [64]EVM_Str;
+  sbytes: [1024]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [16384]u8;
+  sres: [200]u8;
+  lslots: [200]s32;
+  locs: [128]EVE_Local;
+  calls: [32]AG_Loc;
+  aprocs: [32]int;
+  ocosts: [32]EVE_OpenCost;
+  costs: [16]EVE_CostRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  wkrs := [1]int.[1];
+  ast_stk: [64]int;
+  ns: [220]AG_Node;
+  ts: [64]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, name = "En", elem = 11, decl = 2, bits = 64, is_signed = true};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, name = "[]int", elem = 11};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, name = "?int", elem = 11, sum_default = 0};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, name = "Pair", decl = 6};
+  ts[21] = AG_Type.{kind = AG_KIND_UNION, name = "Un", decl = 9, sum_default = 0};
+  ts[22] = AG_Type.{kind = AG_KIND_RESULT, name = "int!int", elem = 11, sum_error = 11, sum_default = -1};
+  ts[25] = AG_Type.{kind = AG_KIND_ENUM, name = "EmptyEn", elem = 11, decl = 11, bits = 64, is_signed = true};
+  ts[26] = AG_Type.{kind = AG_KIND_VIEW, name = "VV", elem = 26};
+  ts[27] = AG_Type.{kind = AG_KIND_ENUM, name = "En1", elem = 11, decl = 12, bits = 64, is_signed = true};
+
+  // Node 1 is an EnumMember so head==1 is exercised!
+  ns[1] = AG_Node.{kind = AG_TAG_MEMBER, name = "Only", value = 7};
+  ns[12] = AG_Node.{kind = AG_TAG_ENUM, name = "En1", head = 1};
+  ns[11] = AG_Node.{kind = AG_TAG_ENUM, name = "EmptyEn", head = 0};
+  ns[2] = AG_Node.{kind = AG_TAG_ENUM, name = "En", head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "A", value = 0, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_MEMBER, name = "B", value = 10, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_MEMBER, name = "C", value = 20};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 11, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 11};
+  ns[9] = AG_Node.{kind = AG_TAG_UNION, name = "Un", head = 10};
+  ns[10] = AG_Node.{kind = AG_TAG_VARIANT, name = "v", type = 11};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 4, slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    executed = exec_p[..], committed = comm_p[..], workers = wkrs[..], eval_workers = 1, ast_stack = ast_stk[..],
+    max_steps = 100000, traversal_limit = 10000, shrink_steps = 100
+  }];
+
+  // Make sts[1] FIRST so agg_id == 1 tests kill != 0 -> != 1 everywhere!
+  sid1 := EVE_storage(st[..], AG_Loc.{});
+  #assert sid1 == 1;
+  _ = EVE_push_owned(st[..], sid1, EVM_Val.{type = 11, bits = 10});
+  _ = EVE_push_owned(st[..], sid1, EVM_Val.{type = 11, bits = 20});
+
+  ar2 := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], ar2, EVM_Val.{type = 11, bits = 3});
+  _ = EVE_push_owned(st[..], ar2, EVM_Val.{type = 11, bits = 4});
+
+  // Proc 14: helper() {}; Proc 21: takes [2]int, calls helper(), #assert false!
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "hlp", type = 1, b = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 18};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 14, type = 1};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 16, next = 19};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 18};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 17};
+  ns[21] = AG_Node.{kind = AG_TAG_PROC, name = "p_vv", type = 1, head = 15, b = 20};
+
+  spec := [1]EVE_ProbeSpec.[EVE_ProbeSpec.{proc_id = 21, step_cap = 5000, trav_cap = 5000, target_code_len = 5, max_probes = 50}];
+  e406 := "E0406"; for k: 0..<5 { spec[0].target_code[k] = e406[k]; }
+  exec_p[0] = 999; st[0].exec_count = 1;
+  av64 := [1]EVM_Val.[EVM_Val.{type = 18, agg_id = ar2}];
+  #assert EVE_run_shrink_probe(ns[..], ts[..], st[..], av64[..], spec[..]) && exec_p[0] == 999;
+  // slot_limit == mem[0].slots fails EVS_deep_clone_probe_arg (origin_proc == 0!) on zero-alloc #assert false body -> MUST be false!
+  mem[0].slot_limit = mem[0].slots; mem[0].at_failure_count = 0;
+  #assert !EVE_run_shrink_probe(ns[..], ts[..], st[..], av64[..], spec[..]) && mem[0].at_failure[0].proc_id == 0;
+  mem[0].slot_limit = EVM_MAX_SLOTS;
+  // locals capacity 0 sets st[0].failed ("E0403") while ok_clone == true -> MUST NOT run body or match E0406!
+  st[0].locals = locs[0..<0];
+  #assert !EVE_run_shrink_probe(ns[..], ts[..], st[..], av64[..], spec[..]);
+  st[0].locals = locs[..];
+  // Passing proc (#assert true) with target_code_len == 0 -> st[0].failed == false -> MUST be false!
+  ns[18].value = 1; spec[0].target_code_len = 0;
+  #assert !EVE_run_shrink_probe(ns[..], ts[..], st[..], av64[..], spec[..]);
+  // Overflow AFTER writing 5-byte "E0406" code (tbuf[0..<10] from text_pos=4) -> st[0].overflow == true -> MUST be false!
+  ns[18].value = 0; spec[0].target_code_len = 5; st[0].text_buf = tbuf[0..<10]; st[0].text_pos = 4;
+  #assert !EVE_run_shrink_probe(ns[..], ts[..], st[..], av64[..], spec[..]);
+  st[0].text_buf = tbuf[..]; st[0].text_pos = 4; st[0].overflow = false; st[0].failed = false;
+
+  // EVE_try_shrink_cand: non-reproducing probe restores saved_v (origin_proc == 0!); reproducing probe drops saved_v!
+  ch := [1]bool.[false];
+  ns[18].value = 1; // #assert true -> probe does NOT reproduce -> saved_v written back to av64[0]!
+  cand_tmp := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], cand_tmp, EVM_Val.{type = 11}); _ = EVE_push_owned(st[..], cand_tmp, EVM_Val.{type = 11});
+  sts[ar2].origin_proc = 77;
+  #assert !EVE_try_shrink_cand(ns[..], ts[..], st[..], av64[..], false, 0, 0, 0, EVM_Val.{type = 18, agg_id = cand_tmp}, spec[..], ch[..]);
+  #assert sts[av64[0].agg_id].origin_proc == 0;
+  ns[18].value = 0; // #assert false -> probe reproduces -> saved_v dropped!
+  cand_ok := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], cand_ok, EVM_Val.{type = 11}); _ = EVE_push_owned(st[..], cand_ok, EVM_Val.{type = 11});
+  c_before := mem[0].containers;
+  #assert EVE_try_shrink_cand(ns[..], ts[..], st[..], av64[..], false, 0, 0, 0, EVM_Val.{type = 18, agg_id = cand_ok}, spec[..], ch[..]);
+  #assert mem[0].containers == c_before - 1;
+  EVE_drop_val(st[..], av64[0]);
+
+  // EVE_zero_chunk_shrink: !more_probes, overflow, agg_id==1, all-zero probes==0, and left-half [7, 5] -> [0, 5]!
+  ns[22] = AG_Node.{kind = AG_TAG_PARAM, name = "p", type = 18};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p", type = 18};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11, a = 23, b = 24}; // p[0]
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11, a = 23, b = 25}; // p[1]
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_NOTEQ, type = 2, a = 26, b = 27};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 28};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 29};
+  ns[31] = AG_Node.{kind = AG_TAG_PROC, name = "p_arr", type = 1, head = 22, b = 30};
+  spec[0].proc_id = 31;
+  a_s1 := [1]EVM_Val.[EVM_Val.{type = 18, agg_id = 1}];
+  sbuf[sts[1].off].bits = 5; sbuf[sts[1].off + 1].bits = 5;
+  spec[0].probes = 1; spec[0].max_probes = 1;
+  EVE_zero_chunk_shrink(ns[..], ts[..], st[..], a_s1[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]);
+  #assert sbuf[sts[a_s1[0].agg_id].off].bits == 5 && spec[0].probes == 1;
+  spec[0].probes = 0; spec[0].max_probes = 20; st[0].overflow = true;
+  EVE_zero_chunk_shrink(ns[..], ts[..], st[..], a_s1[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]);
+  #assert spec[0].probes == 0;
+  st[0].overflow = false;
+  EVE_zero_chunk_shrink(ns[..], ts[..], st[..], a_s1[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]);
+  #assert sbuf[sts[a_s1[0].agg_id].off].bits == 0 && sbuf[sts[a_s1[0].agg_id].off + 1].bits == 0;
+  p_az := spec[0].probes;
+  EVE_zero_chunk_shrink(ns[..], ts[..], st[..], a_s1[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]);
+  #assert spec[0].probes == p_az;
+  // Left-half bisection: [7, 5] with #assert p[1] == 0 -> [0, 0] passes, [7, 0] passes, [0, 5] FAILS!
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 27, b = 24};
+  ns[29].a = 32; sres[31] = 0; spec[0].probes = 0;
+  sbuf[sts[a_s1[0].agg_id].off].bits = 7; sbuf[sts[a_s1[0].agg_id].off + 1].bits = 5;
+  EVE_zero_chunk_shrink(ns[..], ts[..], st[..], a_s1[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]);
+  #assert sbuf[sts[a_s1[0].agg_id].off].bits == 0 && sbuf[sts[a_s1[0].agg_id].off + 1].bits == 5;
+  EVE_drop_val(st[..], a_s1[0]);
+
+  // Scalar shrink: type 0, type 1 (void), bool (!more_probes, overflow, true->false), EmptyEn, En1 (head==1), En (C->B & max_probes=1)!
+  ns[33] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 2};
+  ns[34] = AG_Node.{kind = AG_TAG_PROC, name = "p_f", type = 1, head = 33, b = 30};
+  ns[29].a = 18; spec[0].proc_id = 34; spec[0].probes = 0; spec[0].max_probes = 20;
+  cv := [1]EVM_Val.[EVM_Val.{type = 0}];
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  cv[0] = EVM_Val.{type = 1};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  cv[0] = EVM_Val.{type = 2, bits = 1};
+  spec[0].probes = 1; spec[0].max_probes = 1;
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  spec[0].probes = 0; spec[0].max_probes = 20; st[0].overflow = true;
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  st[0].overflow = false;
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].type == 2 && cv[0].bits == 0;
+
+  ns[33].type = 25; sres[34] = 0; cv[0] = EVM_Val.{type = 25, bits = 0};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  ns[33].type = 27; sres[34] = 0; cv[0] = EVM_Val.{type = 27, bits = 7};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  // En: #assert e == En.A (0) -> C(20) shrinks to B(10)! With max_probes=1, stops at C(20)!
+  ns[33].type = 16; ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 16};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 16, value = 0};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 35, b = 36};
+  ns[29].a = 37; sres[34] = 0; spec[0].probes = 0; spec[0].max_probes = 1;
+  cv[0] = EVM_Val.{type = 16, bits = 20};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 20;
+  spec[0].probes = 0; spec[0].max_probes = 20;
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 10;
+
+  // Signed int: cur=0 with dom [-5,-2] (#assert b < -1 -> -1), sign-flip -10->+10, cur==1, cur==2, z+1 bounds, cur<z max_probes!
+  ns[33].type = 11; ns[35].type = 11; ns[36] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0xFFFFFFFFFFFFFFFF};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 35, b = 36}; // b < -1
+  ns[29].a = 37; sres[34] = 0; spec[0].probes = 0; spec[0].max_probes = 20;
+  cv[0] = EVM_Val.{type = 11, bits = 0};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, true, -5, -2, spec[..]) && cv[0].bits == 0xFFFFFFFFFFFFFFFF && spec[0].probes == 2;
+  // Sign-flip: #assert b == 0 from -10 with max_probes=2 -> probe1 0 passes, probe2 +10 fails!
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 35, b = 24}; ns[29].a = 37; sres[34] = 0; spec[0].probes = 0; spec[0].max_probes = 2;
+  cv[0] = EVM_Val.{type = 11, bits = 0xFFFFFFFFFFFFFFF6};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 10;
+  // cur == 1 on #assert b == 0 -> tries 0 only (probes == 1)! cur == 2 -> tries 0, then z+1=1 (probes == 2, bits == 1)!
+  spec[0].probes = 0; spec[0].max_probes = 20; cv[0] = EVM_Val.{type = 11, bits = 1};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && spec[0].probes == 1;
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 11, bits = 2};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 1 && spec[0].probes == 2;
+  // has_bounds dom [0, 0] with cur = 5 and max_probes = 2 -> z=0 passes, z+1=1 skipped (> dom_hi), bisect mid=2 fails!
+  spec[0].probes = 0; spec[0].max_probes = 2; cv[0] = EVM_Val.{type = 11, bits = 5};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, true, 0, 0, spec[..]) && cv[0].bits == 2;
+  // has_bounds dom [1, 5] with cur = 5 and #assert b <= 1, max_probes = 2 -> z=1 passes, z+1=2 fails!
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LE, type = 2, a = 35, b = 25}; ns[29].a = 37; sres[34] = 0;
+  spec[0].probes = 0; spec[0].max_probes = 2; cv[0] = EVM_Val.{type = 11, bits = 5};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, true, 1, 5, spec[..]) && cv[0].bits == 2;
+  // cur < z with max_probes = 2 on #assert b >= 0 from -10 -> probe1 0 passes, probe2 +10 passes, stops before bisect!
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GE, type = 2, a = 35, b = 24}; ns[29].a = 37; sres[34] = 0;
+  spec[0].probes = 0; spec[0].max_probes = 2; cv[0] = EVM_Val.{type = 11, bits = 0xFFFFFFFFFFFFFFF6};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && spec[0].probes == 2;
+
+  // Unsigned u64: cur_u=1 (probes==1), cur_u=2 (shrinks->1, probes==2), cur_u=16 on #assert u < 5 (bisects->5 & max_probes=3->8)!
+  ns[33].type = 15; ns[35].type = 15; ns[38] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 15, value = 0};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 35, b = 38}; ns[29].a = 37; sres[34] = 0;
+  spec[0].probes = 0; spec[0].max_probes = 20; cv[0] = EVM_Val.{type = 15, bits = 1};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && spec[0].probes == 1;
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 15, bits = 2};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 1 && spec[0].probes == 2;
+  ns[38].value = 5; ns[37].op = EVO_TOK_LT; sres[34] = 0;
+  spec[0].probes = 0; spec[0].max_probes = 3; cv[0] = EVM_Val.{type = 15, bits = 16};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 8;
+  spec[0].probes = 0; spec[0].max_probes = 20; cv[0] = EVM_Val.{type = 15, bits = 16};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 5;
+
+  // Floats: f32 16-step frac bisection (low 29 f64 bits == 0, exact probes==18), f64 -2097152.5 20-step int bisection, acf == 1e15!
+  ns[33].type = 6; ns[35].type = 6;
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 6, floating = f64_bits(1.25)};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 35, b = 39}; ns[29].a = 37; sres[34] = 0;
+  spec[0].probes = 0; spec[0].max_probes = 50; cv[0] = EVM_Val.{type = 6, f_bits = f64_bits(1.75)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && (cv[0].f_bits & 0x1FFFFFFF) == 0 && spec[0].probes == 18;
+  // f32 ULP convergence hits mid_b == pass_b || mid_b == fail_b before 16 steps when 1 ULP apart (1.0 vs next f32)!
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 6, f_bits = EVO_f32_bits_to_f64_bits(0x3F800002)}; // 2 ULPs above 1.0f32!
+  ns[39].floating = f64_bits(1.0); ns[37].op = EVO_TOK_LE; sres[34] = 0;
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && spec[0].probes == 3;
+  // f64 -2097152.5 on #assert x > -3.0: trunc -2097152.0 reproduces, then 20 halvings reach -4.0 (19 reaches -6.0, 21 reaches -3.0)!
+  ns[33].type = 7; ns[35].type = 7; ns[39] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 7, floating = f64_bits(-3.0)};
+  ns[37].op = EVO_TOK_GT; sres[34] = 0; spec[0].probes = 0; spec[0].max_probes = 50;
+  cv[0] = EVM_Val.{type = 7, f_bits = f64_bits(-2097152.5)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].f_bits == f64_bits(-4.0) && spec[0].probes == 23;
+  // acf == 1e15 shrinks!
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 7, f_bits = f64_bits(1e15)}; ns[39].floating = f64_bits(5.0); ns[37].op = EVO_TOK_LT; sres[34] = 0;
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && EVO_bits_to_f64(cv[0].f_bits) < 1e15;
+
+  // String: "hi" -> "" (type == 3), and "bc" on #assert s.count < 2 -> "aa"!
+  ns[33].type = 3; ns[35].type = 3; ns[29].a = 18; sres[34] = 0; spec[0].probes = 0;
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, name = "bc"};
+  cv[0] = EVM_Val.{type = 3, str_id = -40, count = 2};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].type == 3 && cv[0].count == 0;
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 35, type = 11, field_index = -2};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 2};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 41, b = 42}; // s.count < 2
+  ns[29].a = 43; sres[34] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 3, str_id = -40, count = 2};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && EVE_text_byte(ns[..], st[..], cv[0], 0) == 97 && EVE_text_byte(ns[..], st[..], cv[0], 1) == 97;
+  EVE_drop_val(st[..], cv[0]);
+}
+
+#test "EVE probe aggregates at agg_id 1 and EVE_shrink_ref_of_call full coverage" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [256]EVM_Storage;
+  sbuf: [1024]EVM_Val;
+  strs: [32]EVM_Str;
+  sbytes: [512]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [16384]u8;
+  sres: [220]u8;
+  lslots: [220]s32;
+  locs: [128]EVE_Local;
+  calls: [32]AG_Loc;
+  aprocs: [32]int;
+  ocosts: [32]EVE_OpenCost;
+  costs: [16]EVE_CostRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  wkrs := [1]int.[1];
+  ast_stk: [64]int;
+  ns: [240]AG_Node;
+  ts: [64]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, name = "[]int", elem = 11};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, name = "?int", elem = 11, sum_default = 0};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, name = "Pair", decl = 2};
+  ts[21] = AG_Type.{kind = AG_KIND_UNION, name = "Un", decl = 5, sum_default = 0};
+  ts[22] = AG_Type.{kind = AG_KIND_RESULT, name = "int!int", elem = 11, sum_error = 11, sum_default = -1};
+  ts[23] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2][2]int", elem = 18, length = 2};
+  ts[24] = AG_Type.{kind = AG_KIND_VIEW, name = "[][2]int", elem = 18};
+  ts[26] = AG_Type.{kind = AG_KIND_VIEW, name = "VV", elem = 26};
+
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 11, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 11};
+  ns[5] = AG_Node.{kind = AG_TAG_UNION, name = "Un", head = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_VARIANT, name = "v", type = 11};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 4, slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    executed = exec_p[..], committed = comm_p[..], workers = wkrs[..], eval_workers = 1, ast_stack = ast_stk[..],
+    max_steps = 100000, traversal_limit = 10000, shrink_steps = 100
+  }];
+
+  spec := [1]EVE_ProbeSpec.[EVE_ProbeSpec.{step_cap = 5000, trav_cap = 5000, target_code_len = 5, max_probes = 80}];
+  e406 := "E0406"; for k: 0..<5 { spec[0].target_code[k] = e406[k]; }
+
+  // 1. View at agg_id == 1 (count=0, count=1, and offset=1 count=3 [99, 10, 20, 30] on #assert v.count < 2 || v[0]+v[1] < 5 -> [5, 0])!
+  s1 := EVE_storage(st[..], AG_Loc.{});
+  #assert s1 == 1;
+  _ = EVE_push_owned(st[..], s1, EVM_Val.{type = 11, bits = 99});
+  _ = EVE_push_owned(st[..], s1, EVM_Val.{type = 11, bits = 10});
+  _ = EVE_push_owned(st[..], s1, EVM_Val.{type = 11, bits = 20});
+  _ = EVE_push_owned(st[..], s1, EVM_Val.{type = 11, bits = 30});
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 17};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 11, type = 11, field_index = -2}; // v.count
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 2};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 12, b = 13}; // v.count < 2
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11, a = 11, b = 15}; // v[0]
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11, a = 11, b = 16}; // v[1]
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_PLUS, type = 11, a = 17, b = 18};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 5};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 19, b = 20};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_OROR, type = 2, a = 14, b = 21};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 22};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 23};
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "p_vw", type = 1, head = 10, b = 24};
+  spec[0].proc_id = 25;
+  cv := [1]EVM_Val.[EVM_Val.{type = 17, agg_id = 1, count = 0}];
+  EVM_inc_storage(sts[..], 1);
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  cv[0] = EVM_Val.{type = 17, agg_id = 0, count = 2};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  cv[0] = EVM_Val.{type = 17, agg_id = 1, offset = 1, count = 3};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  #assert cv[0].count == 2 && sbuf[sts[cv[0].agg_id].off].bits == 5 && sbuf[sts[cv[0].agg_id].off + 1].bits == 0;
+  EVE_drop_val(st[..], cv[0]);
+  // count == 1 view of [2]int (z_el owns a container -> tests z_el drop AND hi-lo==1 skip!):
+  ns[10].type = 24; ns[11].type = 24; ns[12] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 11, type = 11, field_index = -2};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 12, b = 15}; // v.count == 0
+  ns[23].a = 26; sres[25] = 0; spec[0].probes = 0;
+  sub_a := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], sub_a, EVM_Val.{type = 11, bits = 0});
+  _ = EVE_push_owned(st[..], sub_a, EVM_Val.{type = 11, bits = 0});
+  vw_a := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], vw_a, EVM_Val.{type = 18, agg_id = sub_a});
+  cv[0] = EVM_Val.{type = 24, agg_id = vw_a, count = 1};
+  cb_vw := mem[0].containers;
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && mem[0].containers == cb_vw;
+  EVE_drop_val(st[..], cv[0]);
+  // Same for [2][2]int array (z_el owns a container -> tests z_el drop on ARRAY!):
+  ns[10].type = 23; ns[23].a = 26;
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0}; ns[23].a = 27; sres[25] = 0; spec[0].probes = 0;
+  sa1 := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], sa1, EVM_Val.{type = 11}); _ = EVE_push_owned(st[..], sa1, EVM_Val.{type = 11});
+  sa2 := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], sa2, EVM_Val.{type = 11}); _ = EVE_push_owned(st[..], sa2, EVM_Val.{type = 11});
+  oa := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], oa, EVM_Val.{type = 18, agg_id = sa1}); _ = EVE_push_owned(st[..], oa, EVM_Val.{type = 18, agg_id = sa2});
+  cv[0] = EVM_Val.{type = 23, agg_id = oa};
+  cb_ar := mem[0].containers;
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && mem[0].containers == cb_ar;
+  EVE_drop_val(st[..], cv[0]);
+
+  // 2. Array, Optional, Struct, Union element-wise shrinking (10 -> 5, changed == true) AND agg_id == 1!
+  // Array [10, 20] on #assert p[0] + p[1] < 5 -> [5, 0]! Keep extra ref on sts[1] so sts[1] stays alive!
+  EVM_inc_storage(sts[..], 1);
+  ns[10].type = 18; ns[11].type = 18; ns[23].a = 21; sres[25] = 0; spec[0].probes = 0;
+  sts[1].len = 2; sbuf[sts[1].off].bits = 10; sbuf[sts[1].off + 1].bits = 20;
+  cv[0] = EVM_Val.{type = 18, agg_id = 1};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  #assert sbuf[sts[cv[0].agg_id].off].bits == 5 && sbuf[sts[cv[0].agg_id].off + 1].bits == 0;
+  EVE_drop_val(st[..], cv[0]);
+  // Struct Pair{10, 20} at agg_id == 1 (and agg_id == 0) on #assert p.a + p.b < 5 -> Pair{5, 0}!
+  sts[1].len = 2; sbuf[sts[1].off].bits = 10; sbuf[sts[1].off + 1].bits = 20;
+  ns[10].type = 20; ns[11].type = 20;
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 11, type = 11, field_index = 0};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 11, type = 11, field_index = 1};
+  ns[19].a = 28; ns[19].b = 29; sres[25] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 20, agg_id = 0};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  cv[0] = EVM_Val.{type = 20, agg_id = 1};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  #assert sbuf[sts[1].off].bits == 0 && sbuf[sts[1].off + 1].bits == 5;
+  // Optional some(10) at agg_id == 1 (and agg_id == 0) on #assert (v or_else 0) < 5 -> some(5)!
+  sts[1].len = 1; sbuf[sts[1].off].bits = 10;
+  ns[10].type = 19; ns[11].type = 19;
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, type = 11, a = 11, b = 15};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 30, b = 20};
+  ns[23].a = 31; sres[25] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 19, sum_tag = 1, agg_id = 0};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 19, sum_tag = 1, agg_id = 1};
+  EVM_inc_storage(sts[..], 1);
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && sbuf[sts[cv[0].agg_id].off].bits == 5;
+  EVE_drop_val(st[..], cv[0]);
+  // Union Un.v(10) at agg_id == 1 (and agg_id == 0) on #assert switch u { .v(x) => x < 5 } -> Un.v(5)!
+  sbuf[sts[1].off].bits = 10;
+  ns[10].type = 21; ns[11].type = 21;
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ux", type = 11};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 32, b = 20};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 33};
+  ns[37] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "ux"};
+  ns[35] = AG_Node.{kind = AG_TAG_SWITCH_CASE, sum_variant = 0, a = 37, b = 34};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 11, head = 35};
+  ns[24].head = 36; sres[25] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 21, sum_tag = 0, agg_id = 0};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]);
+  cv[0] = EVM_Val.{type = 21, sum_tag = 0, agg_id = 1};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && sbuf[sts[1].off].bits == 5;
+  EVE_drop_val(st[..], cv[0]);
+
+  // 3. EVE_shrink_ref_of_call: count mismatch, pcnt=65 vs 64, unsampleable arg0, i=1 slot_limit fail cleanup (origin_proc==0!), cex overflow cleanup, no_shrink, shrink_steps=0, exact probes & cleanup!
+  ns[40] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 18, next = 41};
+  ns[41] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 18};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 15};
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 42};
+  ns[44] = AG_Node.{kind = AG_TAG_PROC, name = "r_ab", type = 11, head = 40, b = 43};
+  ns[45] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 44};
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 16};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_PROC, name = "f_ab", type = 11, head = 40, ref_of = 45, b = 47};
+
+  ar0 := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], ar0, EVM_Val.{type = 11, bits = 3}); _ = EVE_push_owned(st[..], ar0, EVM_Val.{type = 11, bits = 4});
+  ar1 := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], ar1, EVM_Val.{type = 11, bits = 5}); _ = EVE_push_owned(st[..], ar1, EVM_Val.{type = 11, bits = 0});
+
+  c_base := mem[0].containers;
+  st[0].shrunk_cex_len = 0; st[0].text_pos = 4;
+  // Count mismatch (1 != 2):
+  one_a := [1]EVM_Val.[EVM_Val.{type = 18, agg_id = ar0}];
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 48, one_a[..]);
+  #assert st[0].shrunk_cex_len == 0;
+  // Unsampleable arg0 (int!int):
+  bad_a := [2]EVM_Val.[EVM_Val.{type = 22}, EVM_Val.{type = 18, agg_id = ar1}];
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 48, bad_a[..]);
+  #assert st[0].shrunk_cex_len == 0;
+  // Clone failure at i=1 (slot_limit = mem[0].slots + 2: ar0 clones 2 slots with origin_proc==0, ar1 fails!) drops cur_vals[0]!
+  ok_a := [2]EVM_Val.[EVM_Val.{type = 18, agg_id = ar0}, EVM_Val.{type = 18, agg_id = ar1}];
+  mem[0].slot_limit = mem[0].slots + 2; mem[0].at_failure_count = 0;
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 48, ok_a[..]);
+  #assert mem[0].at_failure[0].proc_id == 0 && mem[0].containers == c_base && st[0].shrunk_cex_len == 0;
+  mem[0].slot_limit = EVM_MAX_SLOTS;
+  // Initial cex overflow drops cloned cur_vals[0] & cur_vals[1]!
+  st[0].text_buf = tbuf[0..<6]; st[0].text_pos = 4;
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 48, ok_a[..]);
+  #assert st[0].overflow && mem[0].containers == c_base;
+  st[0].text_buf = tbuf[..]; st[0].overflow = false; st[0].text_pos = 4;
+  // no_shrink=true and shrink_steps=0 + full shrink & final cur_vals cleanup!
+  st[0].no_shrink = true; st[0].shrunk_probes = 99;
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 48, ok_a[..]);
+  #assert st[0].shrunk_probes == 0 && st[0].shrunk_init_len == 0 && st[0].text_pos == st[0].shrunk_repro_off + st[0].shrunk_repro_len && mem[0].containers == c_base;
+  st[0].no_shrink = false; st[0].shrink_steps = 0; st[0].text_pos = 4;
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 48, ok_a[..]);
+  #assert st[0].shrunk_probes == 0 && mem[0].containers == c_base;
+  st[0].shrink_steps = 100; st[0].text_pos = 4;
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 48, ok_a[..]);
+  #assert st[0].shrunk_probes == 2 && st[0].shrunk_init_len > 0 && st[0].text_pos == st[0].shrunk_repro_off + st[0].shrunk_repro_len && mem[0].containers == c_base;
+  // Already-minimal [0, 0] + [0, 0] makes 0 changes on pass 0 -> stops after pass 0 (shrunk_probes == 0)!
+  sbuf[sts[ar0].off].bits = 0; sbuf[sts[ar0].off + 1].bits = 0;
+  sbuf[sts[ar1].off].bits = 0;
+  min_a := [2]EVM_Val.[EVM_Val.{type = 18, agg_id = ar0}, EVM_Val.{type = 18, agg_id = ar1}];
+  st[0].text_pos = 4;
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 48, min_a[..]);
+  #assert st[0].shrunk_probes == 0 && st[0].shrunk_init_len == 0;
+
+  // pcnt == 65 returns early, pcnt == 64 runs!
+  for k: 0..<65 {
+    ns[100 + k] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 11, next = ifx k < 64 then 101 + k else 0};
+  }
+  ns[170] = AG_Node.{kind = AG_TAG_PROC, name = "r65", type = 11, head = 100, b = 43};
+  ns[171] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 170};
+  ns[172] = AG_Node.{kind = AG_TAG_PROC, name = "f65", type = 11, head = 100, ref_of = 171, b = 47};
+  a65: [65]EVM_Val;
+  for k: 0..<65 { a65[k] = EVM_Val.{type = 11}; }
+  st[0].shrunk_cex_len = 0; st[0].text_pos = 4;
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 172, a65[..]);
+  #assert st[0].shrunk_cex_len == 0;
+  ns[163].next = 0; // now 64 params (100..163)!
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 172, a65[0..<64]);
+  #assert st[0].shrunk_cex_len > 0;
+}
+
+#test "EVE probe final remaining edge precision assertions" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [128]EVM_Storage;
+  sbuf: [512]EVM_Val;
+  strs: [32]EVM_Str;
+  sbytes: [512]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [8192]u8;
+  sres: [128]u8;
+  lslots: [128]s32;
+  locs: [64]EVE_Local;
+  calls: [32]AG_Loc;
+  aprocs: [32]int;
+  ocosts: [32]EVE_OpenCost;
+  costs: [16]EVE_CostRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  wkrs := [1]int.[1];
+  ast_stk: [64]int;
+  ns: [120]AG_Node;
+  ts: [32]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, name = "En5", elem = 11, decl = 3, bits = 64, is_signed = true};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, name = "[]int", elem = 11};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, name = "?int", elem = 11, sum_default = 0};
+  ts[20] = AG_Type.{kind = AG_KIND_ARRAY, name = "[1]int", elem = 11, length = 1};
+  ts[21] = AG_Type.{kind = AG_KIND_VIEW, name = "[][1]int", elem = 20};
+  ts[22] = AG_Type.{kind = AG_KIND_RESULT, name = "int!int", elem = 11, sum_error = 11, sum_default = -1};
+  ts[23] = AG_Type.{kind = AG_KIND_STRUCT, name = "DefS", decl = 70};
+  ts[24] = AG_Type.{kind = AG_KIND_VIEW, name = "[]DefS", elem = 23};
+  ts[27] = AG_Type.{kind = AG_KIND_ENUM, name = "En1", elem = 11, decl = 2, bits = 64, is_signed = true};
+
+  // DefS has field default (calls EVE_expr -> EVE_tick, which fails if st[0].failed wasn't cleared!)
+  ns[72] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[71] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 11, a = 72};
+  ns[70] = AG_Node.{kind = AG_TAG_STRUCT, name = "DefS", head = 71};
+
+  // En1 has head == 1 with 2 members (7, 20) so head==1 shrinks 20 -> 7!
+  ns[1] = AG_Node.{kind = AG_TAG_MEMBER, name = "M0", value = 7, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_MEMBER, name = "M1", value = 20};
+  ns[2] = AG_Node.{kind = AG_TAG_ENUM, name = "En1", head = 1};
+  // En5 has 5 members: 0, 10, 20, 30, 40!
+  ns[5] = AG_Node.{kind = AG_TAG_MEMBER, name = "E0", value = 0, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_MEMBER, name = "E1", value = 10, next = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_MEMBER, name = "E2", value = 20, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_MEMBER, name = "E3", value = 30, next = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_MEMBER, name = "E4", value = 40};
+  ns[3] = AG_Node.{kind = AG_TAG_ENUM, name = "En5", head = 5};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 4, slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    executed = exec_p[..], committed = comm_p[..], workers = wkrs[..], eval_workers = 1, ast_stack = ast_stk[..],
+    max_steps = 100000, traversal_limit = 10000, shrink_steps = 100
+  }];
+
+  spec := [1]EVE_ProbeSpec.[EVE_ProbeSpec.{step_cap = 5000, trav_cap = 5000, target_code_len = 5, max_probes = 50}];
+  e406 := "E0406"; for k: 0..<5 { spec[0].target_code[k] = e406[k]; }
+
+  // 1. Line 54 (ok_clone && !st[0].failed): body allocates [1]int.[7] -> when ok_clone == false on [2]int (slot_limit = slots + 1), peak_slots MUST stay == slots!
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 18};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 7};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 20, head = 11};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "tmp", type = 20, a = 13, next = 16};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 15};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  ns[18] = AG_Node.{kind = AG_TAG_PROC, name = "p_str", type = 1, head = 10, b = 17};
+  spec[0].proc_id = 18;
+
+  // Allocate sid1 FIRST, then sid2 so we can free sid1 later for Optional cur_o.agg_id == 1!
+  sid1 := EVE_storage(st[..], AG_Loc.{});
+  #assert sid1 == 1;
+  _ = EVE_push_owned(st[..], sid1, EVM_Val.{type = 11, bits = 5});
+  _ = EVE_push_owned(st[..], sid1, EVM_Val.{type = 11, bits = 5});
+  a1 := [1]EVM_Val.[EVM_Val.{type = 18, agg_id = sid1}];
+  EVM_reset_peaks(mem[..], sts[..], ht[..]);
+  mem[0].slot_limit = mem[0].slots + 1;
+  #assert !EVE_run_shrink_probe(ns[..], ts[..], st[..], a1[..], spec[..]) && mem[0].peak_slots == mem[0].slots;
+  mem[0].slot_limit = EVM_MAX_SLOTS;
+
+  // 2. Line 160 & 194: peak_containers == containers on EVE_zero_chunk_shrink & EVE_shrink_target (!more_probes) early exits!
+  ch := [1]bool.[false];
+  EVM_reset_peaks(mem[..], sts[..], ht[..]);
+  spec[0].probes = 1; spec[0].max_probes = 1;
+  EVE_zero_chunk_shrink(ns[..], ts[..], st[..], a1[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]);
+  #assert mem[0].peak_containers == mem[0].containers;
+  spec[0].probes = 0; spec[0].max_probes = 10; st[0].overflow = true;
+  EVE_zero_chunk_shrink(ns[..], ts[..], st[..], a1[..], false, 0, 0, 0, EVM_Val.{type = 11}, 0, 2, spec[..], ch[..]);
+  #assert mem[0].peak_containers == mem[0].containers;
+  st[0].overflow = false;
+
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, name = "bc"};
+  ns[20] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 16};
+  ns[22] = AG_Node.{kind = AG_TAG_PROC, name = "p_x", type = 1, head = 20, b = 21};
+  ns[15].value = 1;
+  spec[0].proc_id = 22;
+  sub1 := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], sub1, EVM_Val.{type = 11, bits = 1});
+  vw1 := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], vw1, EVM_Val.{type = 20, agg_id = sub1});
+  cv := [1]EVM_Val.[EVM_Val.{type = 21, agg_id = vw1, count = 1}];
+  EVM_reset_peaks(mem[..], sts[..], ht[..]);
+  spec[0].probes = 1; spec[0].max_probes = 1;
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && mem[0].peak_containers == mem[0].containers;
+  // Also count=0, agg_id != 0 and count=1, agg_id == 0 on [][1]int MUST NOT enter cur_v.count > 0 && cur_v.agg_id != 0!
+  spec[0].probes = 0; spec[0].max_probes = 10;
+  cv0a := [1]EVM_Val.[EVM_Val.{type = 21, agg_id = vw1, count = 0}];
+  EVM_reset_peaks(mem[..], sts[..], ht[..]);
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv0a[..], false, 0, 0, 0, false, 0, 0, spec[..]) && mem[0].peak_containers == mem[0].containers;
+  cv0b := [1]EVM_Val.[EVM_Val.{type = 21, agg_id = 0, count = 1}];
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv0b[..], false, 0, 0, 0, false, 0, 0, spec[..]) && mem[0].peak_containers == mem[0].containers;
+  EVE_drop_val(st[..], cv[0]);
+  ns[15].value = 0;
+
+  // 3. En1 (head == 1: 20 -> 7) and En5 (cur_i==1 probes==1; cur_i==4 shrinks 40->10 in probes==3; max_probes==2 stops at 20)!
+  ns[20].type = 27; sres[22] = 0; spec[0].probes = 0; spec[0].max_probes = 20;
+  cv[0] = EVM_Val.{type = 27, bits = 20};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 7;
+  ns[20].type = 16; ns[23] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 16};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 16, value = 0};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 23, b = 24}; // x == E0
+  ns[16].a = 25; sres[22] = 0;
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 16, bits = 10}; // cur_i == 1 -> hi - lo == 1 -> 1 probe!
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && spec[0].probes == 1;
+  spec[0].probes = 0; spec[0].max_probes = 2; cv[0] = EVM_Val.{type = 16, bits = 40}; // stops at E2=20!
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 20 && spec[0].probes == 2;
+  spec[0].probes = 0; spec[0].max_probes = 20; cv[0] = EVM_Val.{type = 16, bits = 40}; // hi=mid shrinks 40 -> 20 -> 10 in 3 probes!
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 10 && spec[0].probes == 3;
+  // Unlisted enum value 999 keeps cur_i == 0 (probes == 0), and E4=40 on #assert x != E3 && x != E4 shrinks to E3=30 with lo=2, hi=3 (4 probes, NOT 20)!
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 16, bits = 999};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && spec[0].probes == 0;
+  ns[24].value = 30; ns[25].op = EVO_TOK_LT; sres[22] = 0; // x < 30 (E0,E1,E2 pass; E3,E4 fail -> shrinks 40->30 in 3 probes with lo=2,hi=3!)
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 16, bits = 40};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 30 && spec[0].probes == 3;
+  ns[20].type = 11; ns[23].type = 11;
+
+  // 4. Signed z+1 <= dom_hi boundary (dom [0, 1], cur = 5, max_probes = 2 -> shrinks to 1!), cur < z (-16 -> -5 & max_probes=3 -> -8 & -1 probes==2), and u64 cur_u = 3 -> 2 in 4 probes!
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LE, type = 2, a = 23, b = 26}; // x <= 0
+  ns[16].a = 25; sres[22] = 0;
+  spec[0].probes = 0; spec[0].max_probes = 2; cv[0] = EVM_Val.{type = 11, bits = 5};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, true, 0, 1, spec[..]) && cv[0].bits == 1;
+  // cur = -16 on #assert x > -5 (0xFFFFFFFFFFFFFFFB):
+  ns[26].value = 0xFFFFFFFFFFFFFFFB; ns[25].op = EVO_TOK_GT; sres[22] = 0;
+  spec[0].probes = 0; spec[0].max_probes = 3; cv[0] = EVM_Val.{type = 11, bits = 0xFFFFFFFFFFFFFFF0};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 0xFFFFFFFFFFFFFFF8;
+  spec[0].probes = 0; spec[0].max_probes = 20; cv[0] = EVM_Val.{type = 11, bits = 0xFFFFFFFFFFFFFFF0};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 0xFFFFFFFFFFFFFFFB && spec[0].probes == 6;
+  // cur = -1 on #assert x >= 0 -> hi - lo == 1 exits immediately (probes == 2)!
+  ns[26].value = 0; ns[25].op = EVO_TOK_GE; sres[22] = 0;
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 11, bits = 0xFFFFFFFFFFFFFFFF};
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && spec[0].probes == 2;
+  // Unsigned u64: cur_u = 3 on #assert x < 2u64 -> 0 passes, 1 passes, mid=1 passes, mid=2 fails -> 4 probes!
+  ns[20].type = 15; ns[23].type = 15; ns[26] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 15, value = 2};
+  ns[25].op = EVO_TOK_LT; sres[22] = 0;
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 15, bits = 3};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].bits == 2 && spec[0].probes == 4;
+
+  // 5. Float: -3.75 on #assert x > -3.25 (tr_b=-3.0 passes -> frac bisect!), -5.75 on #assert x > -3.25 (tr_b=-5.0 fails -> int bisect -4.0 -> 0 frac probes, probes == 6!), max_probes=5 during int bisect!
+  ns[20].type = 7; ns[23].type = 7; ns[27] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 7, floating = f64_bits(-3.25)};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GT, type = 2, a = 23, b = 27}; ns[16].a = 25; sres[22] = 0;
+  spec[0].probes = 0; spec[0].max_probes = 50; cv[0] = EVM_Val.{type = 7, f_bits = f64_bits(-3.75)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && EVO_bits_to_f64(cv[0].f_bits) > -3.26;
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 7, f_bits = f64_bits(-5.75)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].f_bits == f64_bits(-4.0) && spec[0].probes == 6;
+  spec[0].probes = 0; spec[0].max_probes = 5; cv[0] = EVM_Val.{type = 7, f_bits = f64_bits(-2097152.5)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && spec[0].probes == 5;
+  // Exact integer 5.0 skips tr_b != cur_fb (probes == 3 on #assert x < 3.0), -1.75 on #assert x > -1.0 updates cur_fb at 334 (probes == 3!), 5.5 on #assert x == 0.0 || x == 5.0 updates cur_fb at 349 -> 1.0!
+  ns[27].floating = f64_bits(3.0); ns[25].op = EVO_TOK_LT; sres[22] = 0;
+  spec[0].probes = 0; spec[0].max_probes = 50; cv[0] = EVM_Val.{type = 7, f_bits = f64_bits(5.0)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].f_bits == f64_bits(3.0) && spec[0].probes == 3;
+  ns[27].floating = f64_bits(-1.0); ns[25].op = EVO_TOK_GT; sres[22] = 0;
+  spec[0].probes = 0; cv[0] = EVM_Val.{type = 7, f_bits = f64_bits(-1.75)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].f_bits == f64_bits(-1.0) && spec[0].probes == 3;
+  ns[73] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 7, floating = 0};
+  ns[74] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 23, b = 73}; // x == 0.0
+  ns[27].floating = f64_bits(5.0); ns[25].op = EVO_TOK_EQEQ; // x == 5.0
+  ns[75] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_OROR, type = 2, a = 74, b = 25};
+  ns[16].a = 75; sres[22] = 0; spec[0].probes = 0; cv[0] = EVM_Val.{type = 7, f_bits = f64_bits(5.5)};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].f_bits == f64_bits(1.0);
+
+  // 6. View (count=1->0, st[0].failed save/restore, count=3->1, [5,5]->[0,0], [-10]->[+10]), Array ([5,0]->[3,0] & offset=1), Optional cur_o.agg_id==1, Result probes==0, ref_of shrink_steps=1 & 2-pass probes!
+  ns[20].type = 17; ns[23].type = 17; ns[16].a = 15; ns[15].value = 0; sres[22] = 0; // #assert false
+  spec[0].probes = 0; spec[0].max_probes = 50;
+  cv[0] = EVM_Val.{type = 17, agg_id = sid1, count = 1}; EVM_inc_storage(sts[..], sid1);
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].count == 0 && cv[0].agg_id == 0;
+  // View count=3 -> count=1 on #assert x.count == 0, AND st[0].failed saved/restored!
+  sv3 := EVE_storage(st[..], AG_Loc.{});
+  _ = EVE_push_owned(st[..], sv3, EVM_Val.{type = 11, bits = 10}); _ = EVE_push_owned(st[..], sv3, EVM_Val.{type = 11, bits = 20}); _ = EVE_push_owned(st[..], sv3, EVM_Val.{type = 11, bits = 30});
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 23, type = 11, field_index = -2}; // x.count
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 28, b = 26}; // x.count == 0
+  ns[16].a = 25; sres[22] = 0; spec[0].probes = 0; st[0].failed = true;
+  cv[0] = EVM_Val.{type = 17, agg_id = sv3, count = 3};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].count == 1 && st[0].failed;
+  st[0].failed = false; EVE_drop_val(st[..], cv[0]);
+  // View [5, 5] on #assert x.count < 2 || x[0] != x[1] -> zero-chunk zeroes [5, 5] to [0, 0]!
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 2};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 28, b = 29}; // x.count < 2
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11, a = 23, b = 26}; // x[0]
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11, a = 23, b = 31}; // x[1]
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_NOTEQ, type = 2, a = 32, b = 33}; // x[0] != x[1]
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_OROR, type = 2, a = 30, b = 34};
+  ns[16].a = 35; sres[22] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 17, agg_id = sid1, count = 2}; EVM_inc_storage(sts[..], sid1);
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && sbuf[sts[cv[0].agg_id].off].bits == 0 && sbuf[sts[cv[0].agg_id].off + 1].bits == 0;
+  EVE_drop_val(st[..], cv[0]);
+  // View [-10] on #assert x.count == 0 || x[0] == 0 with max_probes=4 -> [] passes, [0] zero-chunk passes, elem 0 passes, elem +10 fails (changed==true)!
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 32, b = 26}; // x[0] == 0
+  ns[35].a = 25; ns[35].b = 36; sres[22] = 0; spec[0].probes = 0; spec[0].max_probes = 4;
+  sv_neg := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], sv_neg, EVM_Val.{type = 11, bits = 0xFFFFFFFFFFFFFFF6});
+  cv[0] = EVM_Val.{type = 17, agg_id = sv_neg, count = 1};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && sbuf[sts[cv[0].agg_id].off].bits == 10;
+  EVE_drop_val(st[..], cv[0]);
+
+  // Array [5, 5] with offset=1 on #assert p[0] != p[1] (kills is_view false->true!), and [5, 0] on #assert p[0] < 3 -> [3, 0] (changed==true from elem shrink alone!)
+  ns[20].type = 18; ns[23].type = 18; ns[16].a = 34; sres[22] = 0; spec[0].probes = 0; spec[0].max_probes = 50;
+  cv[0] = EVM_Val.{type = 18, agg_id = sid1, offset = 1}; EVM_inc_storage(sts[..], sid1);
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && sbuf[sts[cv[0].agg_id].off].bits == 0;
+  sbuf[sts[cv[0].agg_id].off].bits = 5; sbuf[sts[cv[0].agg_id].off + 1].bits = 0;
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 3};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 32, b = 37}; // p[0] < 3
+  ns[16].a = 38; sres[22] = 0; spec[0].probes = 0;
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && sbuf[sts[cv[0].agg_id].off].bits == 3;
+  EVE_drop_val(st[..], cv[0]);
+
+  // Free sid1 NOW so free_storage_head == 1; Optional some(10) in sid_opt clones saved_v into sts[1] (cur_o.agg_id == 1)!
+  sid_opt := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], sid_opt, EVM_Val.{type = 11, bits = 10});
+  EVM_dec_storage(mem[..], sts[..], sbuf[..], strs[..], sid1);
+  ns[20].type = 19; ns[23].type = 19;
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, type = 11, a = 23, b = 26};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 39, b = 37}; // (x or_else 0) < 3
+  ns[16].a = 40; sres[22] = 0; spec[0].probes = 0;
+  cv[0] = EVM_Val.{type = 19, sum_tag = 1, agg_id = sid_opt};
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && cv[0].agg_id == 1 && sbuf[sts[1].off].bits == 3;
+  EVE_drop_val(st[..], cv[0]);
+
+  // Result ok(10) has agg_id != 0 and MUST NOT enter STRUCT or UNION branches (probes == 0)!
+  rv := EVE_sum_value(ns[..], ts[..], st[..], 22, 0, EVM_Val.{type = 11, bits = 10}, AG_Loc.{});
+  ns[20].type = 22; ns[16].a = 15; sres[22] = 0; spec[0].probes = 0;
+  cv[0] = rv;
+  #assert !EVE_shrink_value_rec(ns[..], ts[..], st[..], cv[..], false, 0, 0, 0, false, 0, 0, spec[..]) && spec[0].probes == 0;
+  EVE_drop_val(st[..], cv[0]);
+
+  // EVE_shrink_ref_of_call: shrink_steps = 1 (probes == 1) and 2-pass exact shrunk_probes!
+  ns[50] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 11, next = 51};
+  ns[51] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 11};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 26};
+  ns[53] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 52};
+  ns[54] = AG_Node.{kind = AG_TAG_PROC, name = "r2", type = 11, head = 50, b = 53};
+  ns[55] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 54};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 11};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 11};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 57, b = 26}; // b == 0
+  ns[59] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GE, type = 2, a = 56, b = 29}; // a >= 2
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 5};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GE, type = 2, a = 56, b = 60}; // a >= 5
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 2, a = 58, b = 59, c = 61};
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 11, a = 62, b = 31, c = 26};
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 63};
+  ns[65] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 64};
+  ns[66] = AG_Node.{kind = AG_TAG_PROC, name = "f2", type = 11, head = 50, ref_of = 55, b = 65};
+
+  pa := [2]EVM_Val.[EVM_Val.{type = 11, bits = 5}, EVM_Val.{type = 11, bits = 5}];
+  st[0].no_shrink = false; st[0].shrink_steps = 1; st[0].text_pos = 4;
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 66, pa[..]);
+  #assert st[0].shrunk_probes == 1;
+  // View of DefS [DefS{5}, DefS{5}] with st[0].failed = true: EVE_zero(DefS) ONLY succeeds if st[0].failed = false was set!
+  ds1 := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], ds1, EVM_Val.{type = 11, bits = 5});
+  ds2 := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], ds2, EVM_Val.{type = 11, bits = 5});
+  vds := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], vds, EVM_Val.{type = 23, agg_id = ds1}); _ = EVE_push_owned(st[..], vds, EVM_Val.{type = 23, agg_id = ds2});
+  ns[76] = AG_Node.{kind = AG_TAG_PARAM, name = "dv", type = 24};
+  ns[77] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "dv", type = 24};
+  ns[78] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 77, type = 11, field_index = -2}; // dv.count
+  ns[79] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 78, b = 29}; // dv.count < 2
+  ns[80] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 23, a = 77, b = 26}; // dv[0]
+  ns[81] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 23, a = 77, b = 31}; // dv[1]
+  ns[82] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 80, type = 11, field_index = 0}; // dv[0].x
+  ns[83] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 81, type = 11, field_index = 0}; // dv[1].x
+  ns[84] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_NOTEQ, type = 2, a = 82, b = 83};
+  ns[85] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_OROR, type = 2, a = 79, b = 84};
+  ns[86] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 85};
+  ns[87] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 86};
+  ns[88] = AG_Node.{kind = AG_TAG_PROC, name = "p_ds", type = 1, head = 76, b = 87};
+  spec[0].proc_id = 88; spec[0].probes = 0; spec[0].max_probes = 50; st[0].failed = true;
+  cv_ds := [1]EVM_Val.[EVM_Val.{type = 24, agg_id = vds, count = 2}];
+  #assert EVE_shrink_value_rec(ns[..], ts[..], st[..], cv_ds[..], false, 0, 0, 0, false, 0, 0, spec[..]) && st[0].failed;
+  #assert sbuf[sts[sbuf[sts[cv_ds[0].agg_id].off].agg_id].off].bits == 0;
+  st[0].failed = false; EVE_drop_val(st[..], cv_ds[0]);
+
+  pa_min := [2]EVM_Val.[EVM_Val.{type = 11, bits = 2}, EVM_Val.{type = 11, bits = 0}];
+  st[0].shrink_steps = 100; st[0].text_pos = 4;
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 66, pa_min[..]);
+  #assert st[0].shrunk_probes == 3;
+  st[0].text_pos = 4;
+  EVE_shrink_ref_of_call(ns[..], ts[..], st[..], AG_Loc.{}, 66, pa[..]);
+  #assert st[0].shrunk_probes == 10;
+}

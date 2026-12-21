@@ -1,0 +1,2371 @@
+// Top-level #authority compile-time evaluation, #test/#forall execution, domain admission,
+// CXCT0001 constant cache wire transport, and #export_c host entrypoints (R25, #34).
+#authority;
+
+#load "probe.coax";
+
+EVE_domain :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  prm_id: int,
+  lo_id: int,
+  hi_id: int,
+  enum_words: [] u64,
+  ew_pos: [] int,
+  out_dom: [] EVL_FD_Domain
+) -> bool #effects(reads, writes, traps) {
+  prm := nodes[prm_id];
+  tid := prm.type;
+  t := types[tid];
+  base_t := ifx t.kind == AG_KIND_ENUM && t.elem != 0 then types[t.elem] else t;
+  kind: u32 = ifx lo_id != 0 then 5
+              else ifx tid == EVO_T_BOOL then 1
+              else ifx t.kind == AG_KIND_ENUM then 4
+              else ifx t.kind == AG_KIND_INTEGER then (ifx t.is_signed then cast(u32)2 else cast(u32)3)
+              else 0;
+  first := 0; // mutant: equivalent (overwritten when lo_id != 0; ignored by EVL_fd_domain when kind != 5)
+  last := 0; // mutant: equivalent (overwritten when lo_id != 0; ignored by EVL_fd_domain when kind != 5)
+  if lo_id != 0 {
+    empty := EVE_Frame.{loc_base = st[0].loc_top, loc_end = st[0].loc_top};
+    lv := EVE_expr(nodes, types, st, lo_id, empty, false);
+    EVE_drop_val(st, lv);
+    if st[0].failed { return false; }
+    hv := EVE_expr(nodes, types, st, hi_id, empty, false);
+    EVE_drop_val(st, hv);
+    if st[0].failed { return false; }
+    first = cast,trunc(int)lv.bits;
+    last = cast,trunc(int)hv.bits;
+  }
+  members := ifx t.kind == AG_KIND_ENUM && t.decl != 0 then AG_list_count(nodes, nodes[t.decl].head, nodes.count) else 0;
+  adm := EVL_fd_domain(kind, cast(u32)base_t.bits, base_t.is_signed, first, last, members);
+  if adm.reason != 0 {
+    at := ifx lo_id != 0 then nodes[lo_id].loc else prm.loc;
+    if adm.reason == 2 { EVE_err(st, at, "E0379", "#forall requires a nonempty increasing range"); }
+    else if adm.reason == 3 { EVE_err(st, at, "E0379", "#forall cannot enumerate an empty enum"); }
+    else if adm.reason == 4 { EVE_err(st, at, "E0400", "#forall range has more than 16777216 values"); }
+    else { EVE_err(st, at, "E0379", "#forall cannot enumerate this domain"); }
+    return false;
+  }
+  dom := adm.dom;
+  if t.kind == AG_KIND_ENUM && t.decl != 0 {
+    if ew_pos[0] + members > enum_words.count {
+      st[0].overflow = true;
+      st[0].failed = true;
+      return false;
+    }
+    dom.val_off = ew_pos[0];
+    dom.val_len = members;
+    m := nodes[t.decl].head;
+    while m != 0 {
+      enum_words[ew_pos[0]] = nodes[m].value;
+      ew_pos[0] += 1;
+      m = nodes[m].next;
+    }
+  }
+  out_dom[0] = dom;
+  return true;
+}
+
+EVE_domains :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  check_id: int,
+  enum_words: [] u64,
+  out_doms: [] EVL_FD_Domain,
+  out_cnt: [] int,
+  out_total: [] u64
+) -> bool #effects(reads, writes, traps) {
+  c := nodes[check_id];
+  pid := c.a;
+  ew_pos: [1]int;
+  total: u64 = 1;
+  idx := 0;
+  prm := nodes[pid].head;
+  while prm != 0 && !st[0].failed {
+    if idx >= out_doms.count {
+      st[0].overflow = true;
+      st[0].failed = true;
+      return false;
+    }
+    d1: [1]EVL_FD_Domain;
+    if !EVE_domain(nodes, types, st, prm, nodes[prm].b, nodes[prm].c, enum_words, ew_pos[..], d1[..]) {
+      return false;
+    }
+    out_doms[idx] = d1[0];
+    prod := EVL_fd_combine(total, d1[0].count);
+    if prod.reason != 0 {
+      EVE_err(st, c.loc, "E0400", "#forall has more than 16777216 cases");
+      return false;
+    }
+    total = prod.total;
+    idx += 1;
+    prm = nodes[prm].next;
+  }
+  if st[0].failed { return false; }
+  out_cnt[0] = idx;
+  out_total[0] = total;
+  return true;
+}
+
+EVE_shrink_forall_failure :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  check_id: int,
+  cur_vals: [] EVM_Val,
+  has_b: [] const bool,
+  lo_b: [] const s64,
+  hi_b: [] const s64,
+  out: [] EVE_CheckOut
+) #effects(reads, writes, traps) {
+  c := nodes[check_id];
+  pid := c.a;
+  init_off := st[0].text_pos;
+  bs := [1]EVS_Buf.[EVS_Buf.{pos = init_off}];
+  EVS_format_tuple_cex(st[0].text_buf, bs[..], nodes, types, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, pid, cur_vals);
+  st[0].text_pos = bs[0].pos;
+  if bs[0].overflow { st[0].overflow = true; return; }
+  init_len := st[0].text_pos - init_off;
+  out[0].init_cex_off = init_off;
+  out[0].init_cex_len = init_len;
+
+  is_e400 := out[0].code_len == 5 && cast(string)st[0].text_buf[out[0].code_off ..< out[0].code_off + 5] == "E0400";
+  if !st[0].no_shrink && st[0].shrink_steps != 0 && !is_e400 && out[0].code_len > 0 && out[0].code_len <= 16 {
+    cap := ifx st[0].max_steps < 2000000 then st[0].max_steps else 2000000; // mutant: equivalent (clamp(max_steps, 65536, 2000000): boundary agrees)
+    if cap < 65536 { cap = 65536; } // mutant: equivalent (clamp(max_steps, 65536, 2000000): boundary agrees)
+    tcap := ifx c.rel_tol_bits != 0 then c.rel_tol_bits else st[0].traversal_limit;
+    spec := [1]EVE_ProbeSpec.[EVE_ProbeSpec.{
+      is_ref_of = false, proc_id = pid, call_loc = c.loc, step_cap = cap, trav_cap = tcap,
+      target_code_len = out[0].code_len, best_loc = out[0].loc, max_probes = st[0].shrink_steps
+    }];
+    for k: 0..<out[0].code_len { spec[0].target_code[k] = st[0].text_buf[out[0].code_off + k]; }
+    mlen0 := ifx out[0].msg_len <= spec[0].best_msg.count then out[0].msg_len else spec[0].best_msg.count; // mutant: equivalent (min(a, b): when a == b, both branches return b)
+    for k: 0..<mlen0 { spec[0].best_msg[k] = st[0].text_buf[out[0].msg_off + k]; }
+    spec[0].best_msg_len = mlen0;
+
+    for _: 0..<2 {
+      if !EVE_more_probes(spec[..]) { break; }
+      any_ch := false;
+      for i: 0..<cur_vals.count {
+        if !EVE_more_probes(spec[..]) { break; }
+        hb := i < has_b.count && has_b[i];
+        dl: s64 = ifx hb then lo_b[i] else 0; // mutant: equivalent (dl unused when !hb)
+        dh: s64 = ifx hb then hi_b[i] else 0; // mutant: equivalent (dh unused when !hb)
+        if EVE_shrink_target(nodes, types, st, cur_vals, EVE_ShrinkTarget.{idx = i, has_bounds = hb, dom_lo = dl, dom_hi = dh}, spec[..]) {
+          any_ch = true;
+        }
+      }
+      if !any_ch { break; }
+    }
+    out[0].shrink_probes = spec[0].probes;
+    out[0].loc = spec[0].best_loc;
+    if spec[0].probes != 0 {
+      nmoff := st[0].text_pos;
+      if spec[0].best_msg_len > st[0].text_buf.count - nmoff { st[0].overflow = true; return; }
+      for k: 0..<spec[0].best_msg_len { st[0].text_buf[nmoff + k] = spec[0].best_msg[k]; }
+      st[0].text_pos = nmoff + spec[0].best_msg_len;
+      out[0].msg_off = nmoff;
+      out[0].msg_len = spec[0].best_msg_len;
+    }
+  }
+
+  cex_off := st[0].text_pos;
+  bs[0] = EVS_Buf.{pos = cex_off};
+  EVS_format_tuple_cex(st[0].text_buf, bs[..], nodes, types, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, pid, cur_vals);
+  out[0].cex_off = cex_off;
+  out[0].cex_len = bs[0].pos - cex_off;
+  if out[0].cex_len == init_len &&
+     cast(string)st[0].text_buf[cex_off ..< cex_off + out[0].cex_len] == cast(string)st[0].text_buf[init_off ..< init_off + init_len] &&
+     !out[0].has_seed_info {
+    out[0].init_cex_len = 0;
+  }
+
+  rep_off := bs[0].pos;
+  setup_buf: [2048]u8;
+  binds_buf: [2048]u8;
+  EVS_build_forall_repro(st[0].text_buf, bs[..], setup_buf[..], binds_buf[..], nodes, types, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, st[0].src_text, check_id, cur_vals);
+  st[0].text_pos = bs[0].pos;
+  out[0].repro_off = rep_off;
+  out[0].repro_len = bs[0].pos - rep_off;
+  if bs[0].overflow { st[0].overflow = true; }
+}
+EVE_sort_prof_rows :: (st: [] EVE_State) #effects(reads, writes, traps) {
+  if !st[0].profile { return; }
+  n := st[0].prof_count;
+  for i: 0..<n {
+    if st[0].prof_rows[i].proc_id == 0 { st[0].prof_rows[i].total = st[0].steps; }
+  }
+  for i: 1..<n {
+    cur := st[0].prof_rows[i];
+    j := i;
+    while j > 0 && cur.own > st[0].prof_rows[j - 1].own {
+      st[0].prof_rows[j] = st[0].prof_rows[j - 1];
+      j -= 1;
+    }
+    st[0].prof_rows[j] = cur;
+  }
+}
+
+EVE_finish_check_out :: (st: [] EVE_State, out: [] EVE_CheckOut) -> EVE_CheckOut #effects(reads, writes, traps) {
+  EVE_end_site(st);
+  EVE_sort_prof_rows(st);
+  if out[0].code_len == 0 && st[0].failed {
+    out[0].loc = st[0].fail_loc;
+    out[0].code_off = st[0].code_off;
+    out[0].code_len = st[0].code_len;
+    out[0].msg_off = st[0].msg_off;
+    out[0].msg_len = st[0].msg_len;
+  }
+  is_e400 := out[0].code_len == 5 && !st[0].overflow &&
+             cast(string)st[0].text_buf[out[0].code_off ..< out[0].code_off + 5] == "E0400";
+  out[0].passed = !st[0].failed && !st[0].overflow;
+  out[0].steps = st[0].steps;
+  out[0].budget = st[0].max_steps;
+  out[0].traversal_used = st[0].traversal_work;
+  out[0].traversal_limit = st[0].traversal_limit;
+  out[0].over_budget = st[0].failed && is_e400 && st[0].steps_exceeded;
+  out[0].exec_count = st[0].exec_count;
+  out[0].comm_count = st[0].comm_count;
+  out[0].prof_count = st[0].prof_count;
+  out[0].cost_count = st[0].cost_count;
+  out[0].limit_kind = ifx st[0].steps_exceeded then EVE_LIM_STEPS else st[0].limit_kind;
+  out[0].limit_used = ifx st[0].steps_exceeded then EVM_max_u64(st[0].steps_needed, st[0].steps) else st[0].limit_used;
+  out[0].limit_max = ifx st[0].steps_exceeded then st[0].max_steps else st[0].limit_max;
+  out[0].capacity_exceeded = st[0].overflow;
+  return out[0];
+}
+
+EVE_check_alloc_err :: (st: [] EVE_State, err: int) #effects(reads, writes, traps) {
+  if err == EV_OK { return; }
+  if err == EV_ERR_SLOTS { EVE_limit_fail(st, EVE_LIM_SLOTS, st[0].mem[0].slots + 1, st[0].mem[0].slot_limit); }
+  else if err == EV_ERR_CONTAIN { EVE_limit_fail(st, EVE_LIM_CONTAIN, st[0].mem[0].containers + 1, st[0].mem[0].container_limit); }
+  else if err == EV_ERR_STRINGS { EVE_limit_fail(st, EVE_LIM_STR, 0, st[0].mem[0].string_limit); }
+  else { st[0].overflow = true; st[0].failed = true; }
+}
+
+EVE_format_unshrunk_cex :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  pid: int,
+  vals: [] const EVM_Val,
+  out: [] EVE_CheckOut
+) #effects(reads, writes, traps) {
+  coff := st[0].text_pos;
+  bs := [1]EVS_Buf.[EVS_Buf.{pos = coff}];
+  EVS_format_tuple_cex(st[0].text_buf, bs[..], nodes, types, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, pid, vals);
+  st[0].text_pos = bs[0].pos;
+  out[0].cex_off = coff;
+  out[0].cex_len = st[0].text_pos - coff;
+  if bs[0].overflow { st[0].overflow = true; }
+}
+
+EVE_run_check_state :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, check_id: int) -> EVE_CheckOut #effects(reads, writes, traps) {
+  out: [1]EVE_CheckOut;
+  c := nodes[check_id];
+  pid := c.a;
+  forall := AG_has_flag(c.flags, AG_F_FLAG);
+  sampled := AG_has_flag(c.flags, AG_F_FLAG2);
+  st[0].quiet = true;
+  st[0].in_forall_check = forall;
+  if c.rel_tol_bits != 0 { st[0].traversal_limit = c.rel_tol_bits; }
+  EVE_ensure_slots(nodes, st, pid);
+  w0 := st[0].text_pos;
+  _ = EVE_buf_str(st, ifx forall then "#forall '" else "#test '");
+  _ = EVE_buf_str(st, c.name);
+  _ = EVE_buf_str(st, "' itself");
+  EVE_begin_site(st, 6, check_id, w0, st[0].text_pos - w0, c.loc);
+
+  if sampled {
+    np := AG_list_count(nodes, nodes[pid].head, nodes.count);
+    if np > 64 || types.count > 4096 {
+      st[0].overflow = true;
+      st[0].failed = true;
+      return EVE_finish_check_out(st, out[..]);
+    }
+    has_b: [64]bool;
+    lo_b: [64]s64;
+    hi_b: [64]s64;
+    ew_tmp: [256]u64;
+    vis_s: [4096]bool;
+    stk_s: [256]int;
+    prm := nodes[pid].head;
+    idx := 0;
+    while prm != 0 && !st[0].failed {
+      if nodes[prm].b != 0 {
+        d1: [1]EVL_FD_Domain;
+        ew_pos: [1]int;
+        if !EVE_domain(nodes, types, st, prm, nodes[prm].b, nodes[prm].c, ew_tmp[..], ew_pos[..], d1[..]) { break; }
+        has_b[idx] = true;
+        lo_b[idx] = cast(s64)d1[0].first;
+        hi_b[idx] = cast(s64)d1[0].first + cast(s64)d1[0].count - 1;
+      } else if !EVS_can_sample_type(nodes, types, nodes[prm].type, vis_s[..], stk_s[..]) {
+        tname := ifx nodes[prm].type >= 1 then types[nodes[prm].type].name else "invalid";
+        EVE_err3(st, nodes[prm].loc, "E0379", "#forall cannot sample ", tname, "");
+      }
+      prm = nodes[prm].next;
+      idx += 1;
+    }
+    seed := ifx AG_has_flag(c.flags, AG_F_HAS_SEED) then c.seed_val else EVS_default_seed(c.name);
+    ncases := ifx c.b > 0 then cast(u64)c.b else 256;
+    rng := [1]u64.[EVS_rng_init(seed)];
+    ci: u64 = 0;
+    while ci < ncases && !st[0].failed {
+      vals: [64]EVM_Val;
+      base := st[0].loc_top;
+      fr := [1]EVE_Frame.[EVE_Frame.{proc_id = pid, loc_base = base, loc_end = base}];
+      prm = nodes[pid].head;
+      for i: 0..<np {
+        if st[0].failed { break; }
+        if has_b[i] {
+          span := cast(u64)(hi_b[i] - lo_b[i]) + 1;
+          sv := lo_b[i] + cast(s64)EVS_rng_bounded(rng[..], span);
+          pt := types[nodes[prm].type];
+          vals[i] = EVM_Val.{type = nodes[prm].type, bits = EVO_canon_bits(pt.bits, pt.is_signed, cast,trunc(u64)sv)};
+        } else {
+          serr: [1]int;
+          vals[i] = EVS_sample_value(nodes, types, st[0].mem, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, st[0].ht, nodes[prm].type, rng[..], ci, c.loc, serr[..]);
+          EVE_check_alloc_err(st, serr[0]);
+        }
+        if !st[0].failed {
+          err_dc: [1]int;
+          dcv := EVS_deep_clone_probe_arg(types, st[0].mem, st[0].storages, st[0].slots_buf, st[0].strs, st[0].ht, vals[i], c.loc, 0, err_dc[..]);
+          EVE_check_alloc_err(st, err_dc[0]);
+          if !st[0].failed { _ = EVE_push_local(st, fr[..], nodes[prm].name, dcv, true, false); }
+        }
+        prm = nodes[prm].next;
+      }
+      if st[0].failed {
+        EVE_pop_locals(st, fr[..], base);
+        for i: 0..<np { EVE_drop_val(st, vals[i]); }
+        break;
+      }
+      ign := [1]EVM_Val.[EVM_Val.{}];
+      _ = EVE_stmt(nodes, types, st, nodes[pid].b, fr[..], ign[..]);
+      EVE_drop_val(st, ign[0]);
+      EVE_pop_locals(st, fr[..], base);
+      out[0].cases += 1;
+      if st[0].failed {
+        out[0].loc = st[0].fail_loc;
+        out[0].code_off = st[0].code_off;
+        out[0].code_len = st[0].code_len;
+        out[0].msg_off = st[0].msg_off;
+        out[0].msg_len = st[0].msg_len;
+        out[0].has_seed_info = true;
+        out[0].fail_seed = seed;
+        out[0].fail_case_index = ci;
+        if !st[0].steps_exceeded && st[0].limit_kind == EVE_LIM_NONE && !st[0].overflow {
+          EVE_shrink_forall_failure(nodes, types, st, check_id, vals[0..<np], has_b[0..<np], lo_b[0..<np], hi_b[0..<np], out[..]);
+        } else if !st[0].overflow {
+          EVE_format_unshrunk_cex(nodes, types, st, pid, vals[0..<np], out[..]);
+        }
+        for i: 0..<np { EVE_drop_val(st, vals[i]); }
+        break;
+      }
+      for i: 0..<np { EVE_drop_val(st, vals[i]); }
+      ci += 1;
+    }
+    return EVE_finish_check_out(st, out[..]);
+  }
+
+  doms: [64]EVL_FD_Domain;
+  enum_words: [1024]u64;
+  dcnt: [1]int;
+  total: [1]u64;
+  if !EVE_domains(nodes, types, st, check_id, enum_words[..], doms[..], dcnt[..], total[..]) {
+    return EVE_finish_check_out(st, out[..]);
+  }
+  words: [64]u64;
+  ord: u64 = 0;
+  while ord < total[0] && !st[0].failed {
+    rc := EVL_fd_tuple(doms[0..<dcnt[0]], enum_words[..], ord, words[0..<dcnt[0]]);
+    if rc != 0 { EVE_err(st, c.loc, "E0400", "invalid finite-domain traversal facts"); break; } // mutant: equivalent (EVL_fd_domain + EVL_fd_combine guarantee rc == 0 for ord < total)
+    base := st[0].loc_top;
+    fr := [1]EVE_Frame.[EVE_Frame.{proc_id = pid, loc_base = base, loc_end = base}];
+    prm := nodes[pid].head;
+    for i: 0..<dcnt[0] {
+      _ = EVE_push_local(st, fr[..], nodes[prm].name, EVM_Val.{type = nodes[prm].type, bits = words[i]}, true, false);
+      prm = nodes[prm].next;
+    }
+    ign := [1]EVM_Val.[EVM_Val.{}];
+    _ = EVE_stmt(nodes, types, st, nodes[pid].b, fr[..], ign[..]);
+    EVE_drop_val(st, ign[0]);
+    EVE_pop_locals(st, fr[..], base);
+    out[0].cases += 1;
+    if st[0].failed {
+      if !forall && st[0].ref_fail_proc != 0 {
+        rcnt := st[0].ref_fail_cnt;
+        rargs: [64]EVM_Val;
+        for i: 0..<rcnt {
+          rargs[i] = st[0].ref_fail_args[i];
+          st[0].ref_fail_args[i] = EVM_Val.{};
+        }
+        rproc := st[0].ref_fail_proc;
+        rloc := st[0].ref_fail_loc;
+        st[0].ref_fail_proc = 0;
+        st[0].ref_fail_cnt = 0;
+        EVE_shrink_ref_of_call(nodes, types, st, rloc, rproc, rargs[0..<rcnt]);
+        for i: 0..<rcnt { EVE_drop_val(st, rargs[i]); }
+      }
+      out[0].loc = st[0].fail_loc;
+      out[0].code_off = st[0].code_off;
+      out[0].code_len = st[0].code_len;
+      out[0].msg_off = st[0].msg_off;
+      out[0].msg_len = st[0].msg_len;
+      if forall && dcnt[0] != 0 && !st[0].steps_exceeded && st[0].limit_kind == EVE_LIM_NONE && !st[0].overflow {
+        cur_vals: [64]EVM_Val;
+        has_b: [64]bool;
+        lo_b: [64]s64;
+        hi_b: [64]s64;
+        prm = nodes[pid].head;
+        for i: 0..<dcnt[0] {
+          cur_vals[i] = EVM_Val.{type = nodes[prm].type, bits = words[i]};
+          if doms[i].kind == 5 {
+            has_b[i] = true;
+            lo_b[i] = cast(s64)doms[i].first;
+            hi_b[i] = cast(s64)doms[i].first + cast(s64)doms[i].count - 1;
+          }
+          prm = nodes[prm].next;
+        }
+        EVE_shrink_forall_failure(nodes, types, st, check_id, cur_vals[0..<dcnt[0]], has_b[0..<dcnt[0]], lo_b[0..<dcnt[0]], hi_b[0..<dcnt[0]], out[..]);
+      } else if forall && !st[0].overflow {
+        cur_vals: [64]EVM_Val;
+        prm = nodes[pid].head;
+        for i: 0..<dcnt[0] {
+          cur_vals[i] = EVM_Val.{type = nodes[prm].type, bits = words[i]};
+          prm = nodes[prm].next;
+        }
+        EVE_format_unshrunk_cex(nodes, types, st, pid, cur_vals[0..<dcnt[0]], out[..]);
+      } else if st[0].shrunk_cex_len != 0 {
+        out[0].cex_off = st[0].shrunk_cex_off;
+        out[0].cex_len = st[0].shrunk_cex_len;
+        out[0].init_cex_off = st[0].shrunk_init_off;
+        out[0].init_cex_len = st[0].shrunk_init_len;
+        out[0].repro_off = st[0].shrunk_repro_off;
+        out[0].repro_len = st[0].shrunk_repro_len;
+        out[0].shrink_probes = st[0].shrunk_probes;
+      }
+      break;
+    }
+    ord += 1;
+  }
+  return EVE_finish_check_out(st, out[..]);
+}
+EVE_fold_expr :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, eid: int) #effects(reads, writes, traps) {
+  if eid == 0 || st[0].failed { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_RUN {
+    w0 := st[0].text_pos;
+    _ = EVE_buf_str(st, "#run");
+    if st[0].fold_owner != 0 {
+      _ = EVE_buf_str(st, " in '");
+      _ = EVE_buf_str(st, nodes[st[0].fold_owner].name);
+      _ = EVE_buf_str(st, "'");
+    }
+    EVE_begin_site(st, 7, eid, w0, st[0].text_pos - w0, e.loc);
+    empty := EVE_Frame.{loc_base = st[0].loc_top, loc_end = st[0].loc_top};
+    v := EVE_expr(nodes, types, st, eid, empty, true); // mutant: equivalent (eid is AG_TAG_EXPR_RUN, which unconditionally sets allow_calls = true)
+    EVE_drop_val(st, v);
+    return;
+  }
+  EVE_fold_expr(nodes, types, st, e.a);
+  EVE_fold_expr(nodes, types, st, e.b);
+  EVE_fold_expr(nodes, types, st, e.c);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    ch := e.head;
+    while ch != 0 && !st[0].failed { EVE_fold_expr(nodes, types, st, ch); ch = nodes[ch].next; }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 && !st[0].failed { EVE_fold_expr(nodes, types, st, nodes[fi].a); fi = nodes[fi].next; }
+  }
+}
+
+EVE_fold_stmt :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, sid: int) #effects(reads, writes, traps) {
+  if sid == 0 || st[0].failed { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_VAR && s.a == 0 && !AG_has_flag(s.flags, AG_F_FLAG) && EVL_type_has_inv(nodes, types, s.type) {
+    if EVL_can_zero_type(nodes, types, s.type) {
+      w0 := st[0].text_pos;
+      _ = EVE_buf_str(st, "default initialization of '");
+      _ = EVE_buf_str(st, s.name);
+      _ = EVE_buf_str(st, "'");
+      EVE_begin_site(st, 8, sid, w0, st[0].text_pos - w0, s.loc);
+      dv := EVE_zero(nodes, types, st, s.type, s.loc);
+      if !st[0].failed { EVE_check_value_invariants(nodes, types, st, dv, s.loc, true); }
+      EVE_drop_val(st, dv);
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    EVE_fold_expr(nodes, types, st, s.a);
+    EVE_fold_expr(nodes, types, st, s.c);
+    return;
+  }
+  EVE_fold_expr(nodes, types, st, s.a);
+  EVE_fold_expr(nodes, types, st, s.b);
+  if s.kind == AG_TAG_STMT_PARALLEL_FOR { EVE_fold_expr(nodes, types, st, s.d); }
+  dec := s.decreases_head;
+  while dec != 0 && !st[0].failed { EVE_fold_expr(nodes, types, st, dec); dec = nodes[dec].next; }
+  inv := s.contract_head;
+  while inv != 0 && !st[0].failed { EVE_fold_expr(nodes, types, st, nodes[inv].a); inv = nodes[inv].next; }
+  if s.kind == AG_TAG_STMT_BLOCK {
+    ch := s.head;
+    while ch != 0 && !st[0].failed { EVE_fold_stmt(nodes, types, st, ch); ch = nodes[ch].next; }
+  } else if s.kind == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 && !st[0].failed { EVE_fold_stmt(nodes, types, st, nodes[arm].b); arm = nodes[arm].next; }
+  } else if s.kind != AG_TAG_STMT_VAR {
+    EVE_fold_stmt(nodes, types, st, s.c);
+    if s.kind != AG_TAG_STMT_PARALLEL_FOR { EVE_fold_stmt(nodes, types, st, s.d); }
+  }
+}
+
+EVE_expr_has_run :: (nodes: [] const AG_Node, eid: int) -> bool #effects(reads, traps) {
+  if eid == 0 { return false; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_RUN { return true; }
+  if EVE_expr_has_run(nodes, e.a) || EVE_expr_has_run(nodes, e.b) || EVE_expr_has_run(nodes, e.c) { return true; }
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    ch := e.head;
+    while ch != 0 {
+      if EVE_expr_has_run(nodes, ch) { return true; }
+      ch = nodes[ch].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      if EVE_expr_has_run(nodes, nodes[fi].a) { return true; }
+      fi = nodes[fi].next;
+    }
+  }
+  return false;
+}
+
+EVE_mark_emitted_composites :: (
+  types: [] AG_Type,
+  nodes: [] const AG_Node,
+  visited: [] int,
+  todo: [] int
+) -> int #export_c #effects(reads, writes, traps) {
+  return AG_mark_emitted_composites(types, nodes, visited, todo);
+}
+
+EVE_has_call_c :: (nodes: [] const AG_Node, root_id: int, stack: [] int) -> bool #export_c #effects(reads, writes, traps) {
+  return EVO_has_call(nodes, root_id, stack);
+}
+
+EVE_const_has_run_c :: (nodes: [] const AG_Node, cid: int) -> bool #export_c #effects(reads, traps) {
+  if cid < 1 || cid >= nodes.count { return false; }
+  return EVE_expr_has_run(nodes, nodes[cid].a);
+}
+
+EVE_eval_step_c :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, op_kind: int, node_id: int) -> bool #export_c #effects(reads, writes, traps) {
+  if st[0].failed { return false; }
+  if op_kind == 1 {
+    st[0].compile_time_phase = true;
+    w0 := st[0].text_pos;
+    _ = EVE_buf_str(st, "field defaults of '");
+    _ = EVE_buf_str(st, nodes[node_id].name);
+    _ = EVE_buf_str(st, "'");
+    EVE_begin_site(st, 3, node_id, w0, st[0].text_pos - w0, nodes[node_id].loc);
+    EVE_field_defaults(nodes, types, st, node_id);
+  } else if op_kind == 2 {
+    st[0].compile_time_phase = true;
+    tid := nodes[node_id].type;
+    if EVL_type_has_inv(nodes, types, tid) && EVL_has_explicit_default(nodes, types, node_id) && EVL_can_zero_type(nodes, types, tid) {
+      w0 := st[0].text_pos;
+      _ = EVE_buf_str(st, "default struct #invariant of '");
+      _ = EVE_buf_str(st, nodes[node_id].name);
+      _ = EVE_buf_str(st, "'");
+      EVE_begin_site(st, 3, node_id, w0, st[0].text_pos - w0, nodes[node_id].loc);
+      dv := EVE_zero(nodes, types, st, tid, nodes[node_id].loc);
+      if !st[0].failed { EVE_check_value_invariants(nodes, types, st, dv, nodes[node_id].loc, true); }
+      EVE_drop_val(st, dv);
+    }
+  } else if op_kind == 3 {
+    st[0].compile_time_phase = true;
+    w0 := st[0].text_pos;
+    _ = EVE_buf_str(st, "constant '");
+    _ = EVE_buf_str(st, nodes[node_id].name);
+    _ = EVE_buf_str(st, "'");
+    EVE_begin_site(st, 4, node_id, w0, st[0].text_pos - w0, nodes[node_id].loc);
+    ct := types[nodes[node_id].type].kind;
+    if ct != AG_KIND_UNTYPED_INT && ct != AG_KIND_UNTYPED_FLOAT {
+      cv := EVE_constant(nodes, types, st, node_id);
+      EVE_drop_val(st, cv);
+    }
+  } else if op_kind == 4 {
+    st[0].compile_time_phase = false;
+    eid := nodes[node_id].a;
+    w0 := EVE_buf_str(st, "#assert");
+    EVE_begin_site(st, 5, eid, w0, 7, nodes[eid].loc);
+    empty := EVE_Frame.{loc_base = st[0].loc_top, loc_end = st[0].loc_top};
+    cond := EVE_expr(nodes, types, st, eid, empty, false);
+    EVE_drop_val(st, cond);
+    if !st[0].failed && cond.bits == 0 {
+      EVE_err(st, nodes[eid].loc, "E0406", "compile-time assertion failed");
+    }
+  } else if op_kind == 5 {
+    st[0].compile_time_phase = true;
+    st[0].fold_owner = node_id;
+    EVE_fold_stmt(nodes, types, st, nodes[node_id].b);
+    st[0].fold_owner = 0;
+  } else if op_kind == 6 {
+    st[0].compile_time_phase = true;
+    st[0].fold_owner = 0;
+    EVE_fold_stmt(nodes, types, st, nodes[nodes[node_id].a].b);
+  } else {
+    EVE_end_site(st);
+  }
+  return !st[0].failed && !st[0].overflow;
+}
+
+EVE_cache_load_const_c :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, cid: int, blob: [] const u8) -> bool #export_c #effects(reads, writes, traps) {
+  if blob.count < 8 { return false; } // mutant: equivalent (for count == 8, EVL_take_u64_le below also returns false with no side effects)
+  if cast(string)blob[0..<8] != "CXCT0001" { return false; }
+  pos := [1]int.[8];
+  h: [7]u64;
+  for i: 0..<7 {
+    u: [1]u64;
+    if !EVL_take_u64_le(blob, pos[..], u[..]) { return false; }
+    h[i] = u[0];
+  }
+  d_steps := h[0]; d_trav := h[1]; d_slots := h[2]; d_cont := h[3]; d_str := h[4]; d_calls := h[5]; d_deps := h[6];
+  m := st[0].mem[0];
+  if st[0].steps > st[0].max_steps || d_steps > st[0].max_steps - st[0].steps { return false; }
+  if !EVM_admit(st[0].traversal_work, d_trav, st[0].traversal_limit) { return false; }
+  if !EVM_admit(m.slots, d_slots, m.slot_limit) || !EVM_admit(m.containers, d_cont, m.container_limit) ||
+     !EVM_admit(m.string_bytes, d_str, m.string_limit) {
+    return false;
+  }
+  if d_calls > cast(u64)EVE_MAX_DEPTH || d_deps > cast(u64)EVE_MAX_DEPTH { return false; }
+  pct := m.near_pct;
+  if EVM_near_pct(st[0].steps + d_steps, st[0].max_steps, pct) ||
+     EVM_near_pct(st[0].traversal_work + d_trav, st[0].traversal_limit, pct) ||
+     EVM_near_pct(m.slots + d_slots, m.slot_limit, pct) ||
+     EVM_near_pct(m.containers + d_cont, m.container_limit, pct) ||
+     EVM_near_pct(m.string_bytes + d_str, m.string_limit, pct) {
+    return false;
+  }
+  s0 := m.slots; c0 := m.containers; str0 := m.string_bytes;
+  val: [1]EVM_Val;
+  ok := EVL_read_ct_value(nodes, types, st[0].mem, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, st[0].ht, blob, pos[..], nodes[cid].type, nodes[cid].loc, val[..]);
+  if !ok || pos[0] != blob.count {
+    EVE_drop_val(st, val[0]);
+    return false;
+  }
+  eid := nodes[cid].a;
+  tk := types[val[0].type].kind;
+  nodes[eid].type = val[0].type;
+  nodes[eid].a = 0; nodes[eid].b = 0; nodes[eid].c = 0;
+  if tk == AG_KIND_INTEGER { nodes[eid].kind = AG_TAG_EXPR_INT; nodes[eid].value = val[0].bits; }
+  else if tk == AG_KIND_BOOL { nodes[eid].kind = AG_TAG_EXPR_BOOL; nodes[eid].value = val[0].bits; }
+  else if tk == AG_KIND_ENUM { nodes[eid].kind = AG_TAG_EXPR_ENUM; nodes[eid].value = val[0].bits; }
+  else if tk == AG_KIND_FLOATING { nodes[eid].kind = AG_TAG_EXPR_FLOAT; nodes[eid].floating = val[0].f_bits; }
+  else {
+    fid := EVE_push_frozen(st, val[0]);
+    if st[0].failed { st[0].failed = false; return false; }
+    nodes[eid].kind = ifx tk == AG_KIND_STRING then AG_TAG_EXPR_STRING else AG_TAG_EXPR_CT;
+    nodes[eid].ct_id = fid;
+  }
+  st[0].const_state[cid] = 2;
+  st[0].steps += d_steps;
+  st[0].traversal_work += d_trav;
+  if cast(int)d_calls > st[0].peak_calls { st[0].peak_calls = cast(int)d_calls; } // mutant: equivalent (max update: when equal, assignment is a no-op)
+  if cast(int)d_deps > st[0].peak_deps { st[0].peak_deps = cast(int)d_deps; } // mutant: equivalent (max update: when equal, assignment is a no-op)
+  st[0].mem[0].peak_slots = EVM_max_u64(st[0].mem[0].peak_slots, s0 + d_slots);
+  st[0].mem[0].peak_containers = EVM_max_u64(st[0].mem[0].peak_containers, c0 + d_cont);
+  st[0].mem[0].string_peak_bytes = EVM_max_u64(st[0].mem[0].string_peak_bytes, str0 + d_str);
+  return true;
+}
+
+EVE_cache_save_const_c :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  cid: int,
+  d_steps: u64,
+  d_trav: u64,
+  d_slots: u64,
+  d_cont: u64,
+  d_str: u64,
+  d_calls: u64,
+  d_deps: u64,
+  out_blob: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  if st[0].failed || st[0].const_state[cid] != 2 || d_steps < 200000 || out_blob.count < 8 { return 0; }
+  hdr := "CXCT0001";
+  for i: 0..<8 { out_blob[i] = hdr[i]; }
+  pos := [1]int.[8];
+  hs := [7]u64.[d_steps, d_trav, d_slots, d_cont, d_str, d_calls, d_deps];
+  for i: 0..<7 {
+    if !EVL_put_u64_le(out_blob, pos[..], hs[i]) { return 0; }
+  }
+  e := nodes[nodes[cid].a];
+  v := EVM_Val.{type = e.type};
+  if e.kind == AG_TAG_EXPR_CT && e.ct_id >= 0 { v = st[0].frozen_vals[e.ct_id]; }
+  else if e.kind == AG_TAG_EXPR_STRING {
+    if e.ct_id >= 0 { v = st[0].frozen_vals[e.ct_id]; }
+    else { v = EVM_Val.{type = EVO_T_STRING, str_id = -nodes[cid].a, count = e.name.count}; }
+  } else if e.kind == AG_TAG_EXPR_INT || e.kind == AG_TAG_EXPR_BOOL || e.kind == AG_TAG_EXPR_ENUM {
+    v.bits = e.value;
+  } else if e.kind == AG_TAG_EXPR_FLOAT {
+    v.f_bits = e.floating;
+  } else {
+    return 0;
+  }
+  if !EVL_write_ct_value(nodes, types, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, v, out_blob, pos[..]) {
+    return 0;
+  }
+  return pos[0];
+}
+EVE_run_check_c :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, check_id: int) -> EVE_CheckOut #export_c #effects(reads, writes, traps) {
+  return EVE_run_check_state(nodes, types, st, check_id);
+}
+
+EVE_prepare_domains_c :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  check_id: int,
+  enum_words: [] u64,
+  out_doms: [] EVL_FD_Domain,
+  out_total: [] u64
+) -> int #export_c #effects(reads, writes, traps) {
+  st[0].quiet = true;
+  if nodes[check_id].rel_tol_bits != 0 { st[0].traversal_limit = nodes[check_id].rel_tol_bits; }
+  dcnt: [1]int;
+  if !EVE_domains(nodes, types, st, check_id, enum_words, out_doms, dcnt[..], out_total) {
+    return -1;
+  }
+  return dcnt[0];
+}
+
+EVE_mem_reset_peaks_c :: (m: [] EVM_Mem, storages: [] const EVM_Storage, ht: [] EVM_Holder) #export_c #effects(reads, writes, traps) {
+  EVM_reset_peaks(m, storages, ht);
+}
+
+EVE_mem_clear_cycles_c :: (m: [] EVM_Mem, storages: [] EVM_Storage, slots_buf: [] EVM_Val, strs: [] EVM_Str) #export_c #effects(reads, writes, traps) {
+  EVM_clear_cycles(m, storages, slots_buf, strs);
+}
+
+EVE_mem_new_storage_c :: (m: [] EVM_Mem, storages: [] EVM_Storage, ht: [] EVM_Holder, origin: AG_Loc, origin_proc: int) -> int #export_c #effects(reads, writes, traps) {
+  return EVM_new_storage(m, storages, ht, origin, origin_proc);
+}
+
+EVE_mem_reserve_c :: (m: [] EVM_Mem, storages: [] EVM_Storage, slots_buf: [] EVM_Val, ht: [] EVM_Holder, sid: int, want_cap: int) -> int #export_c #effects(reads, writes, traps) {
+  return EVM_reserve(m, storages, slots_buf, ht, sid, want_cap);
+}
+
+EVE_mem_push_c :: (m: [] EVM_Mem, storages: [] EVM_Storage, slots_buf: [] EVM_Val, strs: [] EVM_Str, ht: [] EVM_Holder, sid: int, val: EVM_Val) -> int #export_c #effects(reads, writes, traps) {
+  return EVM_push(m, storages, slots_buf, strs, ht, sid, val);
+}
+
+EVE_mem_resize_zero_c :: (m: [] EVM_Mem, storages: [] EVM_Storage, slots_buf: [] EVM_Val, ht: [] EVM_Holder, sid: int, n: int, elem_tid: int) -> int #export_c #effects(reads, writes, traps) {
+  return EVM_resize_zero(m, storages, slots_buf, ht, sid, n, elem_tid);
+}
+
+EVE_mem_inc_storage_c :: (storages: [] EVM_Storage, sid: int) #export_c #effects(reads, writes, traps) {
+  EVM_inc_storage(storages, sid);
+}
+
+EVE_mem_dec_storage_c :: (m: [] EVM_Mem, storages: [] EVM_Storage, slots_buf: [] EVM_Val, strs: [] EVM_Str, sid: int) #export_c #effects(reads, writes, traps) {
+  EVM_dec_storage(m, storages, slots_buf, strs, sid);
+}
+
+EVE_mem_new_str_c :: (m: [] EVM_Mem, strs: [] EVM_Str, str_bytes: [] u8, n: int) -> int #export_c #effects(reads, writes, traps) {
+  return EVM_new_str(m, strs, str_bytes, n);
+}
+
+EVE_mem_dec_str_c :: (m: [] EVM_Mem, strs: [] EVM_Str, sid: int) #export_c #effects(reads, writes, traps) {
+  EVM_dec_str(m, strs, sid);
+}
+
+EVE_test_clone_c :: (nodes: [] const AG_Node, types: [] const AG_Type, st: [] EVE_State, v: EVM_Val) -> EVM_Val #export_c #effects(reads, writes, traps) {
+  return EVE_clone(nodes, types, st, v, false);
+}
+
+EVE_test_assign_c :: (nodes: [] const AG_Node, types: [] const AG_Type, st: [] EVE_State, dst: [] EVM_Val, src: EVM_Val) #export_c #effects(reads, writes, traps) {
+  EVE_assign_into(nodes, types, st, dst, src, false);
+}
+
+EVE_test_contains_view_c :: (nodes: [] const AG_Node, types: [] const AG_Type, st: [] EVE_State, v: EVM_Val) -> bool #export_c #effects(reads, writes, traps) {
+  return EVE_contains_view(nodes, types, st, v, false);
+}
+
+EVE_test_freeze_c :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, eid: int, val: EVM_Val, loc: AG_Loc) #export_c #effects(reads, writes, traps) {
+  EVE_freeze(nodes, types, st, eid, val, loc);
+}
+
+EVE_test_snapshot_c :: (nodes: [] const AG_Node, st: [] EVE_State, v: EVM_Val) -> EVM_Val #export_c #effects(reads, writes, traps) {
+  return EVE_snapshot(nodes, st, v);
+}
+
+EVE_test_zero_c :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, tid: int, loc: AG_Loc) -> EVM_Val #export_c #effects(reads, writes, traps) {
+  return EVE_zero(nodes, types, st, tid, loc);
+}
+
+EVE_test_expr_c :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, eid: int, allow_calls: bool) -> EVM_Val #export_c #effects(reads, writes, traps) {
+  empty := EVE_Frame.{loc_base = st[0].loc_top, loc_end = st[0].loc_top};
+  return EVE_expr(nodes, types, st, eid, empty, allow_calls);
+}
+
+EVE_test_sum_val_c :: (nodes: [] const AG_Node, types: [] const AG_Type, st: [] EVE_State, tid: int, tag: u32, payload: EVM_Val, loc: AG_Loc) -> EVM_Val #export_c #effects(reads, writes, traps) {
+  return EVE_sum_value(nodes, types, st, tid, tag, payload, loc);
+}
+
+EVE_test_valid_sum_c :: (nodes: [] const AG_Node, types: [] const AG_Type, st: [] EVE_State, v: EVM_Val, loc: AG_Loc) -> bool #export_c #effects(reads, writes, traps) {
+  return EVE_valid_sum(nodes, types, st, v, loc);
+}
+
+EVE_test_do_cast_c :: (nodes: [] const AG_Node, types: [] const AG_Type, st: [] EVE_State, eid: int, v: EVM_Val) -> EVM_Val #export_c #effects(reads, writes, traps) {
+  return EVE_do_cast(nodes, types, st, eid, v);
+}
+
+EVE_test_field_defaults_c :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, did: int) #export_c #effects(reads, writes, traps) {
+  EVE_field_defaults(nodes, types, st, did);
+}
+
+EVE_test_text_byte_c :: (nodes: [] const AG_Node, st: [] EVE_State, v: EVM_Val, i: int) -> u8 #export_c #effects(reads, traps) {
+  return EVE_text_byte(nodes, st, v, i);
+}
+
+EVE_test_drop_val_c :: (st: [] EVE_State, v: EVM_Val) #export_c #effects(reads, writes, traps) {
+  EVE_drop_val(st, v);
+}
+
+EVE_probe_scalar_proc_c :: (
+  nodes: [] AG_Node,
+  types: [] const AG_Type,
+  st: [] EVE_State,
+  pid: int,
+  args: [] const EVM_Val
+) -> EVM_Val #export_c #effects(reads, writes, traps) {
+  EVE_ensure_slots(nodes, st, pid);
+  base := st[0].loc_top;
+  fr := [1]EVE_Frame.[EVE_Frame.{proc_id = pid, loc_base = base, loc_end = base}];
+  prm := nodes[pid].head;
+  for i: 0..<args.count {
+    _ = EVE_push_local(st, fr[..], nodes[prm].name, args[i], true, false);
+    prm = nodes[prm].next;
+  }
+  ret := [1]EVM_Val.[EVM_Val.{type = nodes[pid].type}];
+  _ = EVE_stmt(nodes, types, st, nodes[pid].b, fr[..], ret[..]);
+  EVE_pop_locals(st, fr[..], base);
+  return ret[0];
+}
+
+#test "EVE_domain, EVE_domains, EVE_shrink_forall_failure, EVE_sort_prof_rows, and EVE_run_check_state" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [128]EVM_Storage;
+  sbuf: [512]EVM_Val;
+  strs: [64]EVM_Str;
+  sbytes: [512]u8;
+  ht: [32]EVM_Holder;
+  tbuf: [8192]u8;
+  sres: [64]u8;
+  lslots: [128]s32;
+  locs: [64]EVE_Local;
+  calls: [32]AG_Loc;
+  aprocs: [16]int;
+  ocosts: [16]EVE_OpenCost;
+  costs: [32]EVE_CostRow;
+  pframes: [16]int;
+  prows: [16]EVE_ProfRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  ast_stk: [32]int;
+  ns: [128]AG_Node;
+  ts: [28]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER, name = "u16", bits = 16};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, name = "En", elem = 12, decl = 1, bits = 8};
+  ts[17] = AG_Type.{kind = AG_KIND_ENUM, name = "EmptyEn", elem = 12, decl = 4, bits = 8};
+
+  ns[1] = AG_Node.{kind = AG_TAG_ENUM, name = "En", head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "A", value = 10, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "B", value = 20};
+  ns[4] = AG_Node.{kind = AG_TAG_ENUM, name = "EmptyEn", head = 0};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 4, slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    prof_frames = pframes[..], prof_rows = prows[..], executed = exec_p[..], committed = comm_p[..],
+    ast_stack = ast_stk[..], src_text = "{ #assert false; }", max_steps = 100000, traversal_limit = 5000, shrink_steps = 100
+  }];
+
+  // 1. EVE_domain & EVE_domains: bool, s8, u8, Enum, range, and all 4 error reasons (2, 3, 4, 1) + product > 16M!
+  ew: [16]u64; ew_pos: [1]int; d1: [1]EVL_FD_Domain;
+  ns[5] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 2, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_PARAM, name = "e", type = 16};
+  #assert EVE_domain(ns[..], ts[..], st[..], 5, 0, 0, ew[..], ew_pos[..], d1[..]) && d1[0].count == 2;
+  #assert EVE_domain(ns[..], ts[..], st[..], 6, 0, 0, ew[..], ew_pos[..], d1[..]) && d1[0].count == 2 && ew[0] == 10 && ew[1] == 20;
+
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 4};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[9] = AG_Node.{kind = AG_TAG_PARAM, name = "r", type = 11};
+  #assert !EVE_domain(ns[..], ts[..], st[..], 9, 7, 8, ew[..], ew_pos[..], d1[..]) && cast(string)tbuf[st[0].code_off ..< st[0].code_off + 5] == "E0379";
+  st[0].failed = false; st[0].text_pos = 4;
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "ee", type = 17};
+  #assert !EVE_domain(ns[..], ts[..], st[..], 10, 0, 0, ew[..], ew_pos[..], d1[..]) && cast(string)tbuf[st[0].code_off ..< st[0].code_off + 5] == "E0379";
+  st[0].failed = false; st[0].text_pos = 4;
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 20000000};
+  #assert !EVE_domain(ns[..], ts[..], st[..], 9, 8, 11, ew[..], ew_pos[..], d1[..]) && cast(string)tbuf[st[0].code_off ..< st[0].code_off + 5] == "E0400";
+  st[0].failed = false; st[0].text_pos = 4;
+  #assert !EVE_domain(ns[..], ts[..], st[..], 9, 0, 0, ew[..], ew_pos[..], d1[..]) && cast(string)tbuf[st[0].code_off ..< st[0].code_off + 5] == "E0379";
+  st[0].failed = false; st[0].text_pos = 4;
+
+  // Product > 16777216: two u16 params (65536 * 65536 == 4294967296 > 16777216 -> E0400)
+  ns[12] = AG_Node.{kind = AG_TAG_PARAM, name = "p1", type = 13, next = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_PARAM, name = "p2", type = 13};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, head = 12};
+  ns[15] = AG_Node.{kind = AG_TAG_CHECK, a = 14};
+  doms: [8]EVL_FD_Domain; dcnt: [1]int; dtot: [1]u64;
+  #assert !EVE_domains(ns[..], ts[..], st[..], 15, ew[..], doms[..], dcnt[..], dtot[..]) && cast(string)tbuf[st[0].code_off ..< st[0].code_off + 5] == "E0400";
+  st[0].failed = false; st[0].text_pos = 4;
+
+  // 2. EVE_sort_prof_rows: descending by own + proc_id == 0 total = steps
+  st[0].profile = true; st[0].steps = 777; st[0].prof_count = 3;
+  prows[0] = EVE_ProfRow.{proc_id = 0, own = 10};
+  prows[1] = EVE_ProfRow.{proc_id = 2, own = 50};
+  prows[2] = EVE_ProfRow.{proc_id = 3, own = 30};
+  EVE_sort_prof_rows(st[..]);
+  #assert prows[0].own == 50 && prows[1].own == 30 && prows[2].own == 10 && prows[2].total == 777;
+  st[0].profile = false; st[0].prof_count = 0; st[0].steps = 0;
+
+  // 3. EVE_run_check_c: (a) passing #test, (b) #test with #ref_of failure + shrink, (c) exhaustive #forall failure + shrink, (d) sampled #forall failure + shrink!
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 20};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 21};
+  ns[23] = AG_Node.{kind = AG_TAG_PROC, name = "t_ok", type = 1, b = 22};
+  ns[24] = AG_Node.{kind = AG_TAG_CHECK, name = "ok_test", a = 23};
+  co_ok := EVE_run_check_c(ns[..], ts[..], st[..], 24);
+  #assert co_ok.passed && co_ok.cases == 1;
+
+  // #test calling #ref_of mismatching fast_fn(100) -> shrinks to 10!
+  ns[25] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 11};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 26};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 27};
+  ns[29] = AG_Node.{kind = AG_TAG_PROC, name = "rf", type = 11, head = 25, b = 28};
+  ns[30] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 29};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 11};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 10};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GE, type = 2, a = 31, b = 32};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 11, a = 33, b = 8, c = 26};
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 34};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 35};
+  ns[37] = AG_Node.{kind = AG_TAG_PROC, name = "ff", type = 11, head = 25, ref_of = 30, b = 36};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 100};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 37, type = 11, head = 38};
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 39};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_PROC, name = "t_ref", type = 1, b = 41};
+  ns[43] = AG_Node.{kind = AG_TAG_CHECK, name = "ref_test", a = 42};
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  co_ref := EVE_run_check_c(ns[..], ts[..], st[..], 43);
+  #assert !co_ref.passed && cast(string)tbuf[co_ref.cex_off ..< co_ref.cex_off + co_ref.cex_len] == "x = 10" && co_ref.repro_len > 0;
+
+  // Exhaustive #forall (x: 1..10): #assert x < 4 -> fails at x = 4!
+  ns[44] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 11, b = 8, c = 32}; // 1..10
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 11};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 45, b = 7}; // x < 4
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 47};
+  ns[49] = AG_Node.{kind = AG_TAG_PROC, name = "fa_p", type = 1, head = 44, b = 48};
+  ns[50] = AG_Node.{kind = AG_TAG_CHECK, name = "fa", flags = AG_F_FLAG, a = 49, rel_tol_bits = 1000};
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  co_fa := EVE_run_check_c(ns[..], ts[..], st[..], 50);
+  #assert !co_fa.passed && co_fa.cases == 4 && cast(string)tbuf[co_fa.cex_off ..< co_fa.cex_off + co_fa.cex_len] == "x = 4";
+
+  // Sampled #forall (x: 1..10, y: int) #seed 9 #cases 32: #assert x < 2 -> fails & shrinks!
+  ns[51] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 11, b = 8, c = 32, next = 52};
+  ns[52] = AG_Node.{kind = AG_TAG_PARAM, name = "y", type = 11};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 2};
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 45, b = 53}; // x < 2
+  ns[55] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 54};
+  ns[56] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 55};
+  ns[57] = AG_Node.{kind = AG_TAG_PROC, name = "fs_p", type = 1, head = 51, b = 56};
+  ns[58] = AG_Node.{kind = AG_TAG_CHECK, name = "fs", flags = AG_F_FLAG | AG_F_FLAG2 | AG_F_HAS_SEED, seed_val = 9, b = 32, a = 57};
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  co_fs := EVE_run_check_c(ns[..], ts[..], st[..], 58);
+  #assert !co_fs.passed && co_fs.has_seed_info && co_fs.fail_seed == 9 && cast(string)tbuf[co_fs.cex_off ..< co_fs.cex_off + co_fs.cex_len] == "x = 2, y = 0";
+}
+
+#test "EVE_fold_*, EVE_expr_has_run, EVE_eval_step_c, CXCT0001 cache load/save, and #export_c entrypoints" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [64]EVM_Storage;
+  sbuf: [256]EVM_Val;
+  strs: [32]EVM_Str;
+  sbytes: [256]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [4096]u8;
+  fvals: [16]EVM_Val;
+  fcnt: [1]int;
+  cstate: [32]u8;
+  sdefs: [16]u8;
+  sres: [32]u8;
+  lslots: [64]s32;
+  locs: [32]EVE_Local;
+  calls: [16]AG_Loc;
+  aprocs: [8]int;
+  ocosts: [8]EVE_OpenCost;
+  costs: [16]EVE_CostRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  ast_stk: [32]int;
+  ns: [64]AG_Node;
+  ts: [24]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[4] = AG_Type.{kind = AG_KIND_UNTYPED_INT, name = "untyped_int"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[17] = AG_Type.{kind = AG_KIND_ENUM, name = "En", elem = 11, decl = 1, bits = 64, is_signed = true};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, name = "InvS", decl = 3};
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, name = "?int", elem = 11, sum_default = 0};
+
+  ns[1] = AG_Node.{kind = AG_TAG_ENUM, name = "En", head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "M", value = 5};
+  // InvS { x: int = 5 } #invariant self.x > 0
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "InvS", type = 18, head = 4, contract_head = 6};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 5};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 11, b = 5};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self", type = 18};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 7, type = 11, field_index = 0};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GT, type = 2, a = 8, b = 9};
+  ns[6] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 2, frozen_vals = fvals[..], frozen_count = fcnt[..],
+    const_state = cstate[..], struct_defs = sdefs[..], slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    executed = exec_p[..], committed = comm_p[..], ast_stack = ast_stk[..],
+    max_steps = 1000000, traversal_limit = 50000
+  }];
+
+  // 1. EVE_eval_step_c (1..7), EVE_fold_expr/stmt, EVE_const_has_run_c
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 1, 3) && sdefs[3] == 2;
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 2, 3);
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 5};
+  ns[12] = AG_Node.{kind = AG_TAG_CONSTANT, name = "C1", type = 11, a = 11};
+  #assert !EVE_const_has_run_c(ns[..], 0) && EVE_const_has_run_c(ns[..], 12);
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 3, 12) && cstate[12] == 2 && ns[11].kind == AG_TAG_EXPR_INT;
+  ns[13] = AG_Node.{kind = AG_TAG_CONSTANT, name = "CU", type = 4, a = 5};
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 3, 13);
+
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns[15] = AG_Node.{kind = AG_TAG_ASSERT_DECL, a = 14};
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 4, 15);
+  ns[14].value = 0;
+  #assert !EVE_eval_step_c(ns[..], ts[..], st[..], 4, 15);
+  st[0].failed = false; st[0].text_pos = 2;
+
+  // Proc body fold (op_kind 5) with default InvS var & nested #run, Check body fold (op_kind 6), and end_site (op_kind 7)
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 5};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "iv", type = 18, next = 18};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 16};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 17};
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, name = "pf", b = 19};
+  ns[21] = AG_Node.{kind = AG_TAG_CHECK, a = 20};
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 5, 20) && ns[16].kind == AG_TAG_EXPR_INT;
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 6, 21);
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 7, 0);
+
+  // 2. CXCT0001 cache save & load round-trip (int, float, string, aggregate [2]int) + admission/near_pct refusals!
+  blob: [256]u8;
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 10, next = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 20};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 16, head = 22};
+  ns[25] = AG_Node.{kind = AG_TAG_CONSTANT, name = "CArr", type = 16, a = 24};
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 3, 25) && cstate[25] == 2;
+  #assert EVE_cache_save_const_c(ns[..], ts[..], st[..], 25, 199999, 3, 2, 1, 0, 1, 1, blob[..]) == 0;
+  blen := EVE_cache_save_const_c(ns[..], ts[..], st[..], 25, 200000, 3, 2, 1, 0, 2, 3, blob[..]);
+  #assert blen > 64;
+
+  // Load into fresh constant node 26: near_pct refusal when max_steps == 250000 (200000/250000 == 80% > 75%), then pass at 1000000!
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 16};
+  ns[27] = AG_Node.{kind = AG_TAG_CONSTANT, name = "CArr2", type = 16, a = 26};
+  st[0].steps = 0; st[0].max_steps = 250000;
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 27, blob[0..<blen]);
+  st[0].max_steps = 1000000;
+  #assert EVE_cache_load_const_c(ns[..], ts[..], st[..], 27, blob[0..<blen]);
+  #assert cstate[27] == 2 && ns[26].kind == AG_TAG_EXPR_CT && st[0].steps == 200000 && st[0].peak_calls == 2 && st[0].peak_deps == 3;
+
+  // 3. Exercise all #export_c host/test entrypoints!
+  vis_c: [24]int; todo_c: [24]int;
+  _ = EVE_mark_emitted_composites(ts[..], ns[..], vis_c[..], todo_c[..]);
+  #assert !EVE_has_call_c(ns[..], 5, ast_stk[..]);
+
+  ns[28] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 2};
+  ns[29] = AG_Node.{kind = AG_TAG_PROC, head = 28};
+  ns[30] = AG_Node.{kind = AG_TAG_CHECK, a = 29, rel_tol_bits = 777};
+  ew_c: [8]u64; doms_c: [4]EVL_FD_Domain; tot_c: [1]u64;
+  #assert EVE_prepare_domains_c(ns[..], ts[..], st[..], 30, ew_c[..], doms_c[..], tot_c[..]) == 1 && tot_c[0] == 2 && st[0].traversal_limit == 777;
+
+  msid := EVE_mem_new_storage_c(mem[..], sts[..], ht[..], AG_Loc.{}, 0);
+  #assert msid >= 1 && EVE_mem_reserve_c(mem[..], sts[..], sbuf[..], ht[..], msid, 4) == EV_OK;
+  #assert EVE_mem_resize_zero_c(mem[..], sts[..], sbuf[..], ht[..], msid, 1, 12) == EV_OK;
+  #assert EVE_mem_push_c(mem[..], sts[..], sbuf[..], strs[..], ht[..], msid, EVM_Val.{type = 12, bits = 65}) == EV_OK;
+  EVE_mem_inc_storage_c(sts[..], msid);
+  EVE_mem_dec_storage_c(mem[..], sts[..], sbuf[..], strs[..], msid);
+  EVE_mem_reset_peaks_c(mem[..], sts[..], ht[..]);
+  str_c := EVE_mem_new_str_c(mem[..], strs[..], sbytes[..], 4);
+  EVE_mem_dec_str_c(mem[..], strs[..], str_c);
+
+  zv := EVE_test_zero_c(ns[..], ts[..], st[..], 16, AG_Loc.{});
+  clv := EVE_test_clone_c(ns[..], ts[..], st[..], zv);
+  dst_v := [1]EVM_Val.[zv];
+  EVE_test_assign_c(ns[..], ts[..], st[..], dst_v[..], clv);
+  #assert !EVE_test_contains_view_c(ns[..], ts[..], st[..], clv);
+  ns[31] = AG_Node.{type = 11};
+  EVE_test_freeze_c(ns[..], ts[..], st[..], 31, EVM_Val.{type = 11, bits = 9}, AG_Loc.{});
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 3};
+  cast_s := EVE_test_do_cast_c(ns[..], ts[..], st[..], 32, EVM_Val.{type = 12, agg_id = msid, offset = 1, count = 1});
+  #assert EVE_test_text_byte_c(ns[..], st[..], cast_s, 0) == 65;
+  snap_s := EVE_test_snapshot_c(ns[..], st[..], cast_s);
+  EVE_test_drop_val_c(st[..], snap_s);
+  sv_opt := EVE_test_sum_val_c(ns[..], ts[..], st[..], 19, 0, EVM_Val.{}, AG_Loc.{});
+  #assert EVE_test_valid_sum_c(ns[..], ts[..], st[..], sv_opt, AG_Loc.{});
+  #assert EVE_test_expr_c(ns[..], ts[..], st[..], 5, false).bits == 5;
+  EVE_test_field_defaults_c(ns[..], ts[..], st[..], 3);
+  EVE_test_drop_val_c(st[..], dst_v[0]);
+  EVE_test_drop_val_c(st[..], clv);
+  EVE_mem_dec_storage_c(mem[..], sts[..], sbuf[..], strs[..], msid);
+  EVE_mem_clear_cycles_c(mem[..], sts[..], sbuf[..], strs[..]);
+}
+
+#test "EVE_domain, EVE_domains, EVE_shrink_forall_failure, EVE_finish_check_out, and EVE_run_check_state edges" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [128]EVM_Storage;
+  sbuf: [512]EVM_Val;
+  strs: [32]EVM_Str;
+  sbytes: [512]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [16384]u8;
+  sres: [220]u8;
+  lslots: [220]s32;
+  locs: [128]EVE_Local;
+  calls: [32]AG_Loc;
+  aprocs: [32]int;
+  ocosts: [32]EVE_OpenCost;
+  costs: [32]EVE_CostRow;
+  pframes: [16]int;
+  prows: [16]EVE_ProfRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  ast_stk: [64]int;
+  ns: [220]AG_Node;
+  ts: [4097]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, name = "En8", elem = 12, decl = 2, bits = 64}; // t.bits=64, base_t=ts[12] bits=8!
+  ts[17] = AG_Type.{kind = AG_KIND_ENUM, name = "EnNoElem", elem = 0, decl = 2, bits = 8};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, name = "int!int", elem = 11, sum_error = 11, sum_default = -1};
+  ts[20] = AG_Type.{kind = AG_KIND_ENUM, name = "EnVoidElem", elem = 1, decl = 2, bits = 8};
+  ts[21] = AG_Type.{kind = AG_KIND_ENUM, name = "EmptyEn", elem = 12, decl = 5, bits = 8};
+
+  // Node 1 is EXPR_INT(1) with loc.line = 11 so lo_id == 1 tests != 0 -> != 1!
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1, loc = AG_Loc.{line = 11}};
+  ns[2] = AG_Node.{kind = AG_TAG_ENUM, name = "En8", head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "A", value = 10, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_MEMBER, name = "B", value = 20};
+  ns[5] = AG_Node.{kind = AG_TAG_ENUM, name = "EmptyEn", head = 0};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 4, loc = AG_Loc.{line = 12}};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 4, slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    prof_frames = pframes[..], prof_rows = prows[..], executed = exec_p[..], committed = comm_p[..],
+    ast_stack = ast_stk[..], src_text = "{ #assert false; }", max_steps = 100000, traversal_limit = 5000, shrink_steps = 100
+  }];
+
+  // 1. EVE_domain: s8 (kind 2, first -128), u8 (kind 3, first 0), En8 (base_t via elem!=0), EnNoElem (elem==0), EnVoidElem (elem==1 fails!), lo_id==1!
+  ew: [4]u64; ew_pos := [1]int.[1]; d1: [1]EVL_FD_Domain;
+  ns[7] = AG_Node.{kind = AG_TAG_PARAM, name = "ps8", type = 8, loc = AG_Loc.{line = 21}};
+  ns[8] = AG_Node.{kind = AG_TAG_PARAM, name = "pu8", type = 12, loc = AG_Loc.{line = 22}};
+  #assert EVE_domain(ns[..], ts[0..<24], st[..], 7, 0, 0, ew[..], ew_pos[..], d1[..]) && d1[0].kind == 2 && d1[0].first == -128 && d1[0].count == 256;
+  #assert EVE_domain(ns[..], ts[0..<24], st[..], 8, 0, 0, ew[..], ew_pos[..], d1[..]) && d1[0].kind == 3 && d1[0].first == 0 && d1[0].count == 256;
+  ns[9] = AG_Node.{kind = AG_TAG_PARAM, name = "pe", type = 16, loc = AG_Loc.{line = 23}};
+  #assert EVE_domain(ns[..], ts[0..<24], st[..], 9, 0, 0, ew[0..<3], ew_pos[..], d1[..]) && d1[0].val_off == 1 && d1[0].val_len == 2 && ew_pos[0] == 3;
+  // enum_words overflow (3 + 2 > 4):
+  #assert !EVE_domain(ns[..], ts[0..<24], st[..], 9, 0, 0, ew[..], ew_pos[..], d1[..]) && st[0].overflow && st[0].failed;
+  st[0].overflow = false; st[0].failed = false; ew_pos[0] = 0;
+  ns[9].type = 17;
+  #assert EVE_domain(ns[..], ts[0..<24], st[..], 9, 0, 0, ew[..], ew_pos[..], d1[..]) && d1[0].val_off == 0 && d1[0].val_len == 2;
+  ns[9].type = 20;
+  #assert !EVE_domain(ns[..], ts[0..<24], st[..], 9, 0, 0, ew[..], ew_pos[..], d1[..]) && st[0].fail_loc.line == 23;
+  st[0].failed = false; st[0].text_pos = 4;
+  // lo_id == 1: valid 1..4 AND invalid 4..1 / 1..0 (at = ns[1].loc.line == 11!) + allow_calls=false + lv/hv failure & drop!
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "pr", type = 11, loc = AG_Loc.{line = 30}};
+  #assert EVE_domain(ns[..], ts[0..<24], st[..], 10, 1, 6, ew[..], ew_pos[..], d1[..]) && d1[0].kind == 5 && d1[0].first == 1 && d1[0].count == 3;
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  #assert !EVE_domain(ns[..], ts[0..<24], st[..], 10, 1, 11, ew[..], ew_pos[..], d1[..]) && st[0].fail_loc.line == 11 && cast(string)tbuf[st[0].msg_off ..< st[0].msg_off + st[0].msg_len] == "#forall requires a nonempty increasing range";
+  st[0].failed = false; st[0].text_pos = 4;
+  ns[9].type = 21;
+  #assert !EVE_domain(ns[..], ts[0..<24], st[..], 9, 0, 0, ew[..], ew_pos[..], d1[..]) && cast(string)tbuf[st[0].msg_off ..< st[0].msg_off + st[0].msg_len] == "#forall cannot enumerate an empty enum";
+  st[0].failed = false; st[0].text_pos = 4;
+  #assert !EVE_domain(ns[..], ts[0..<24], st[..], 10, 0, 0, ew[..], ew_pos[..], d1[..]) && cast(string)tbuf[st[0].msg_off ..< st[0].msg_off + st[0].msg_len] == "#forall cannot enumerate this domain";
+  st[0].failed = false; st[0].text_pos = 4;
+  // Call in lo_id & hi_id rejected by allow_calls = false!
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 1};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 12};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "fn1", type = 11, b = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 14, type = 11};
+  #assert !EVE_domain(ns[..], ts[0..<24], st[..], 10, 15, 6, ew[..], ew_pos[..], d1[..]) && cast(string)tbuf[st[0].code_off ..< st[0].code_off + 5] == "E0408";
+  st[0].failed = false; st[0].text_pos = 4;
+  #assert !EVE_domain(ns[..], ts[0..<24], st[..], 10, 1, 15, ew[..], ew_pos[..], d1[..]) && cast(string)tbuf[st[0].code_off ..< st[0].code_off + 5] == "E0408";
+  st[0].failed = false; st[0].text_pos = 4;
+
+  // EVE_domains: exact out_doms boundary (1 ok, >1 overflow), domain error false, pre-failed false!
+  ns[16] = AG_Node.{kind = AG_TAG_PARAM, name = "b1", type = 2};
+  ns[17] = AG_Node.{kind = AG_TAG_PROC, head = 16};
+  ns[18] = AG_Node.{kind = AG_TAG_CHECK, a = 17};
+  od1: [1]EVL_FD_Domain; oc1: [1]int; ot1: [1]u64; ew_pos[0] = 0;
+  #assert EVE_domains(ns[..], ts[0..<24], st[..], 18, ew[..], od1[..], oc1[..], ot1[..]) && oc1[0] == 1 && ot1[0] == 2;
+  ns[16].next = 8; // 2 params into 1-elem od1 -> overflow!
+  #assert !EVE_domains(ns[..], ts[0..<24], st[..], 18, ew[..], od1[..], oc1[..], ot1[..]) && st[0].overflow && st[0].failed;
+  st[0].overflow = false;
+  #assert !EVE_domains(ns[..], ts[0..<24], st[..], 18, ew[..], od1[..], oc1[..], ot1[..]); // st[0].failed on entry!
+  st[0].failed = false;
+
+  // 2. EVE_check_alloc_err & EVE_format_unshrunk_cex & EVE_sort_prof_rows tie stability & EVE_finish_check_out all fields!
+  EVE_check_alloc_err(st[..], EV_OK);
+  #assert !st[0].failed;
+  mem[0].slots = 3; mem[0].slot_limit = 10;
+  EVE_check_alloc_err(st[..], EV_ERR_SLOTS);
+  #assert st[0].limit_kind == EVE_LIM_SLOTS && st[0].limit_used == 4 && st[0].limit_max == 10;
+  st[0].failed = false; st[0].text_pos = 4; mem[0].containers = 2; mem[0].container_limit = 8;
+  EVE_check_alloc_err(st[..], EV_ERR_CONTAIN);
+  #assert st[0].limit_kind == EVE_LIM_CONTAIN && st[0].limit_used == 3 && st[0].limit_max == 8;
+  st[0].failed = false; st[0].text_pos = 4; mem[0].string_limit = 99;
+  EVE_check_alloc_err(st[..], EV_ERR_STRINGS);
+  #assert st[0].limit_kind == EVE_LIM_STR && st[0].limit_used == 0 && st[0].limit_max == 99;
+  st[0].failed = false; st[0].text_pos = 4; st[0].limit_kind = EVE_LIM_NONE;
+  EVE_check_alloc_err(st[..], EV_ERR_DEPTH);
+  #assert st[0].overflow && st[0].failed;
+  st[0].overflow = false; st[0].failed = false; mem[0].slots = 0; mem[0].containers = 0; mem[0].slot_limit = EVM_MAX_SLOTS; mem[0].container_limit = EVM_MAX_CONTAINERS; mem[0].string_limit = EVM_MAX_STRING_LIVE;
+
+  ns[16].next = 0;
+  co_u: [1]EVE_CheckOut;
+  uv := [1]EVM_Val.[EVM_Val.{type = 2, bits = 1}];
+  st[0].text_pos = 4;
+  EVE_format_unshrunk_cex(ns[..], ts[0..<24], st[..], 17, uv[..], co_u[..]);
+  #assert co_u[0].cex_off == 4 && co_u[0].cex_len == 8 && st[0].text_pos == 12 && cast(string)tbuf[4..<12] == "b1 = true"[0..<0] || cast(string)tbuf[4..<12] == "b1 = true"[0..<8];
+  #assert cast(string)tbuf[co_u[0].cex_off ..< co_u[0].cex_off + co_u[0].cex_len] == "b1 = true";
+  st[0].text_buf = tbuf[0..<6]; st[0].text_pos = 4;
+  EVE_format_unshrunk_cex(ns[..], ts[0..<24], st[..], 17, uv[..], co_u[..]);
+  #assert st[0].overflow;
+  st[0].text_buf = tbuf[..]; st[0].overflow = false; st[0].text_pos = 4;
+
+  // Tie stability in EVE_sort_prof_rows (own == 30 keeps proc 14 before proc 17!) + EVE_finish_check_out fields!
+  st[0].profile = true; st[0].steps = 50; st[0].max_steps = 50; st[0].traversal_work = 12; st[0].traversal_limit = 900;
+  st[0].exec_count = 2; st[0].comm_count = 1; st[0].prof_count = 3; st[0].cost_count = 0;
+  prows[0] = EVE_ProfRow.{proc_id = 14, own = 30};
+  prows[1] = EVE_ProfRow.{proc_id = 17, own = 30};
+  prows[2] = EVE_ProfRow.{proc_id = 0, own = 10};
+  EVE_begin_site(st[..], 6, 18, 4, 2, AG_Loc.{line = 5});
+  st[0].steps = 55; st[0].steps_exceeded = true; st[0].steps_needed = 60;
+  EVE_err(st[..], AG_Loc.{line = 9}, "E0400", "budget");
+  co_f: [1]EVE_CheckOut;
+  fin := EVE_finish_check_out(st[..], co_f[..]);
+  #assert prows[0].proc_id == 14 && prows[1].proc_id == 17 && prows[2].total == 55;
+  #assert !fin.passed && fin.over_budget && fin.steps == 55 && fin.budget == 50 && fin.traversal_used == 12 && fin.traversal_limit == 900;
+  #assert fin.exec_count == 2 && fin.comm_count == 1 && fin.prof_count == 3 && fin.cost_count == 1;
+  #assert fin.limit_kind == EVE_LIM_STEPS && fin.limit_used == 60 && fin.limit_max == 50 && !fin.capacity_exceeded && fin.loc.line == 9;
+  // Also: E0400 WITHOUT steps_exceeded (slot limit) has over_budget == false; E0406 has over_budget == false; overflow sets capacity_exceeded && !over_budget!
+  st[0].steps_exceeded = false; st[0].limit_kind = EVE_LIM_SLOTS; st[0].limit_used = 7; st[0].limit_max = 6;
+  co_f[0] = EVE_CheckOut.{code_off = fin.code_off, code_len = 5, loc = AG_Loc.{line = 77}}; // pre-populated code_len != 0 preserved!
+  fin2 := EVE_finish_check_out(st[..], co_f[..]);
+  #assert !fin2.over_budget && fin2.limit_kind == EVE_LIM_SLOTS && fin2.limit_used == 7 && fin2.limit_max == 6 && fin2.loc.line == 77;
+  st[0].overflow = true; st[0].steps_exceeded = true;
+  fin3 := EVE_finish_check_out(st[..], co_f[..]);
+  #assert fin3.capacity_exceeded && !fin3.over_budget && !fin3.passed;
+  st[0].overflow = false; st[0].steps_exceeded = false; st[0].failed = false; st[0].profile = false; st[0].limit_kind = EVE_LIM_NONE;
+  st[0].steps = 0; st[0].max_steps = 100000; st[0].traversal_work = 0; st[0].traversal_limit = 5000; st[0].cost_count = 0; st[0].prof_count = 0; st[0].text_pos = 4;
+
+  // 3. EVE_shrink_forall_failure direct edge cases:
+  // (a) 2-pass cross-param shrink (a in [2, 10], b unbounded) -> (5, 5) shrinks to (2, 0) in 7 probes, updates loc & msg, text_pos == repro_off + repro_len!
+  ns[30] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 11, next = 31};
+  ns[31] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 11};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 11};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 11};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 2};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 5};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 33, b = 34}; // b == 0
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 32, b = 35}; // a < 2
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 32, b = 36}; // a < 5
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 2, a = 37, b = 38, c = 39};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 40, loc = AG_Loc.{line = 88}};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 41};
+  ns[43] = AG_Node.{kind = AG_TAG_PROC, name = "p_fa2", type = 1, head = 30, b = 42};
+  ns[44] = AG_Node.{kind = AG_TAG_CHECK, name = "c_fa2", flags = AG_F_FLAG, a = 43};
+  c_off := EVE_buf_str(st[..], "E0406");
+  m_off := EVE_buf_str(st[..], "orig");
+  co_s := [1]EVE_CheckOut.[EVE_CheckOut.{code_off = c_off, code_len = 5, msg_off = m_off, msg_len = 4, loc = AG_Loc.{line = 1}}];
+  cv2 := [2]EVM_Val.[EVM_Val.{type = 11, bits = 5}, EVM_Val.{type = 11, bits = 5}];
+  hb1 := [1]bool.[true]; lob1 := [1]s64.[2]; hib1 := [1]s64.[10]; // count=1 < 2 tests i < has_b.count!
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes == 6 && co_s[0].loc.line == 88 && co_s[0].init_cex_len > 0 && st[0].text_pos == co_s[0].repro_off + co_s[0].repro_len;
+  #assert cast(string)tbuf[co_s[0].init_cex_off ..< co_s[0].init_cex_off + co_s[0].init_cex_len] == "a = 5, b = 5";
+  #assert cast(string)tbuf[co_s[0].cex_off ..< co_s[0].cex_off + co_s[0].cex_len] == "a = 2, b = 0";
+  #assert cast(string)tbuf[co_s[0].msg_off ..< co_s[0].msg_off + co_s[0].msg_len] == "assertion failed";
+  // Already minimal (2, 0): 1 probe (tries b already 0, a already z=2 -> 0 probes!) clears init_cex_len when !has_seed_info, keeps it when has_seed_info!
+  co_s[0] = EVE_CheckOut.{code_off = c_off, code_len = 5, msg_off = m_off, msg_len = 4};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes == 0 && co_s[0].init_cex_len == 0 && co_s[0].msg_off == m_off;
+  // 1 non-reproducing probe (a=3 -> tries z=2 which reproduces if a<2, wait on a<3: z=2 passes -> 1 probe, 0 changes!): preserves "orig" via spec.best_msg!
+  ns[38].b = 36; sres[43] = 0; // b==0 ? a<5 : a<5; with dom [4, 10] and cv=(5, 0): tries z=4 (fails? 4<5 passes! So 1 probe, 0 changes!)
+  lob1[0] = 4; cv2[0].bits = 5; cv2[1].bits = 0;
+  co_s[0] = EVE_CheckOut.{code_off = c_off, code_len = 5, msg_off = m_off, msg_len = 4, has_seed_info = true};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes == 1 && co_s[0].init_cex_len > 0 && cast(string)tbuf[co_s[0].msg_off ..< co_s[0].msg_off + co_s[0].msg_len] == "orig";
+  // Skip conditions: E0400, code_len==0, code_len==17, no_shrink=true, shrink_steps=0; allow 16-byte code & E0400X (6-byte)!
+  e400_off := EVE_buf_str(st[..], "E0400X01234567890");
+  lob1[0] = 2; cv2[0].bits = 8;
+  co_s[0] = EVE_CheckOut.{code_off = e400_off, code_len = 5, msg_off = m_off, msg_len = 4};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes == 0;
+  co_s[0] = EVE_CheckOut.{code_off = e400_off, code_len = 0};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes == 0;
+  co_s[0] = EVE_CheckOut.{code_off = e400_off, code_len = 17};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes == 0;
+  co_s[0] = EVE_CheckOut.{code_off = e400_off, code_len = 16};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes > 0;
+  co_s[0] = EVE_CheckOut.{code_off = e400_off, code_len = 6}; // "E0400X" is NOT E0400 -> runs probes!
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes > 0;
+  st[0].no_shrink = true; co_s[0] = EVE_CheckOut.{code_off = c_off, code_len = 5};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes == 0;
+  st[0].no_shrink = false; st[0].shrink_steps = 0;
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes == 0;
+  st[0].shrink_steps = 1;
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert co_s[0].shrink_probes == 1;
+  // Init cex overflow, best_msg overflow, and repro overflow!
+  st[0].shrink_steps = 100;
+  p_cur := st[0].text_pos;
+  st[0].text_buf = tbuf[0 ..< p_cur + 3];
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert st[0].overflow;
+  st[0].overflow = false; st[0].text_pos = p_cur; st[0].text_buf = tbuf[0 ..< p_cur + 14]; // fits "a = 8, b = 0" (12B), overflows 4B best_msg!
+  co_s[0] = EVE_CheckOut.{code_off = c_off, code_len = 5, msg_off = m_off, msg_len = 4};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert st[0].overflow;
+  st[0].overflow = false; st[0].text_pos = p_cur; st[0].text_buf = tbuf[0 ..< p_cur + 32]; // fits init_cex + best_msg + cex, overflows repro!
+  co_s[0] = EVE_CheckOut.{code_off = c_off, code_len = 5, msg_off = m_off, msg_len = 4};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 44, cv2[..], hb1[..], lob1[..], hib1[..], co_s[..]);
+  #assert st[0].overflow;
+  st[0].overflow = false; st[0].text_buf = tbuf[..]; st[0].text_pos = 4;
+}
+
+#test "EVE_run_check_state sampled, exhaustive, and #test edge cases" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [256]EVM_Storage;
+  sbuf: [1024]EVM_Val;
+  strs: [64]EVM_Str;
+  sbytes: [1024]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [16384]u8;
+  sres: [240]u8;
+  lslots: [240]s32;
+  locs: [128]EVE_Local;
+  calls: [32]AG_Loc;
+  aprocs: [32]int;
+  ocosts: [32]EVE_OpenCost;
+  costs: [32]EVE_CostRow;
+  pframes: [16]int;
+  prows: [16]EVE_ProfRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  ast_stk: [64]int;
+  ns: [240]AG_Node;
+  ts: [4098]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, name = "int!int", elem = 11, sum_error = 11, sum_default = -1};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 4, slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    prof_frames = pframes[..], prof_rows = prows[..], executed = exec_p[..], committed = comm_p[..],
+    ast_stack = ast_stk[..], src_text = "{ #assert false; }", max_steps = 500000, traversal_limit = 5000, shrink_steps = 100
+  }];
+
+  // 1. Sampled #forall: np=65 vs 64, types.count=4097 vs 4096, default 256 cases (c.b==0) vs c.b==1, site kind 6 & name!
+  for k: 0..<65 {
+    ns[100 + k] = AG_Node.{kind = AG_TAG_PARAM, name = "p", type = 2, next = ifx k < 64 then 101 + k else 0};
+  }
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 1};
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 2};
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, name = "p65", type = 1, head = 100, b = 3};
+  ns[5] = AG_Node.{kind = AG_TAG_CHECK, name = "s65", flags = AG_F_FLAG | AG_F_FLAG2, b = 1, a = 4};
+  r65 := EVE_run_check_state(ns[..], ts[0..<32], st[..], 5);
+  #assert !r65.passed && r65.capacity_exceeded;
+  st[0].overflow = false; st[0].failed = false; st[0].text_pos = 4; st[0].cost_count = 0;
+  ns[163].next = 0; // 64 params!
+  r4097 := EVE_run_check_state(ns[..], ts[0..<4097], st[..], 5);
+  #assert !r4097.passed && r4097.capacity_exceeded;
+  st[0].overflow = false; st[0].failed = false; st[0].text_pos = 4; st[0].cost_count = 0;
+  r64 := EVE_run_check_state(ns[..], ts[0..<4096], st[..], 5);
+  #assert r64.passed && r64.cases == 1 && costs[0].key_kind == 6 && cast(string)tbuf[costs[0].what_off ..< costs[0].what_off + costs[0].what_len] == "#forall 's65' itself";
+  // Default c.b == 0 runs 256 cases!
+  ns[6] = AG_Node.{kind = AG_TAG_PARAM, name = "b0", type = 2};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "pb0", type = 1, head = 6, b = 3};
+  ns[8] = AG_Node.{kind = AG_TAG_CHECK, name = "sb0", flags = AG_F_FLAG | AG_F_FLAG2, b = 0, a = 7};
+  st[0].steps = 0; st[0].cost_count = 0; st[0].text_pos = 4;
+  rb0 := EVE_run_check_state(ns[..], ts[0..<32], st[..], 8);
+  #assert rb0.passed && rb0.cases == 256 && rb0.traversal_limit == 5000;
+
+  // Unsampleable param types: type=0 ("invalid"), type=1 ("void"), type=19 ("int!int"), and invalid range domain in sampled #forall!
+  ns[6].type = 0; st[0].steps = 0; st[0].text_pos = 4;
+  ru0 := EVE_run_check_state(ns[..], ts[0..<32], st[..], 8);
+  #assert !ru0.passed && cast(string)tbuf[ru0.msg_off ..< ru0.msg_off + ru0.msg_len] == "#forall cannot sample invalid";
+  ns[6].type = 1; st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  ru1 := EVE_run_check_state(ns[..], ts[0..<32], st[..], 8);
+  #assert !ru1.passed && cast(string)tbuf[ru1.msg_off ..< ru1.msg_off + ru1.msg_len] == "#forall cannot sample void";
+  ns[6].type = 19; st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  ru19 := EVE_run_check_state(ns[..], ts[0..<32], st[..], 8);
+  #assert !ru19.passed && cast(string)tbuf[ru19.msg_off ..< ru19.msg_off + ru19.msg_len] == "#forall cannot sample int!int";
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 5};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[6] = AG_Node.{kind = AG_TAG_PARAM, name = "br", type = 11, b = 9, c = 10}; // 5..1 invalid!
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  rbad := EVE_run_check_state(ns[..], ts[0..<32], st[..], 8);
+  #assert !rbad.passed && cast(string)tbuf[rbad.code_off ..< rbad.code_off + 5] == "E0379";
+
+  // Sampled #forall: 2 range params + [2]int param -> tests ew_pos reset, sample_value slot fail, deep_clone slot fail (origin_proc==0 & cleanup), body returning owned [2]int (ign drop!), and steps_exceeded unshrunk cex!
+  ns[11] = AG_Node.{kind = AG_TAG_PARAM, name = "r1", type = 11, b = 10, c = 9, next = 12}; // 1..5
+  ns[12] = AG_Node.{kind = AG_TAG_PARAM, name = "arr", type = 18};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "arr", type = 18};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, name = "parr", type = 18, head = 11, b = 15};
+  ns[17] = AG_Node.{kind = AG_TAG_CHECK, name = "sarr", flags = AG_F_FLAG | AG_F_FLAG2, b = 3, a = 16};
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  rarr_ok := EVE_run_check_state(ns[..], ts[0..<32], st[..], 17);
+  #assert rarr_ok.passed && rarr_ok.cases == 3 && mem[0].containers == 0 && st[0].loc_top == 0;
+  // slot_limit = 1 -> EVS_sample_value([2]int) fails!
+  mem[0].slot_limit = 1; st[0].steps = 0; st[0].text_pos = 4;
+  rsmp_oom := EVE_run_check_state(ns[..], ts[0..<32], st[..], 17);
+  #assert !rsmp_oom.passed && rsmp_oom.limit_kind == EVE_LIM_SLOTS && mem[0].containers == 0 && st[0].loc_top == 0;
+  // slot_limit = 3 -> EVS_sample_value([2]int) uses 2 slots, then EVS_deep_clone_probe_arg fails (origin_proc==0!) and drops vals[1] & pops locals!
+  mem[0].slot_limit = 3; mem[0].at_failure_count = 0; st[0].failed = false; st[0].limit_kind = EVE_LIM_NONE; st[0].steps = 0; st[0].text_pos = 4;
+  rdc_oom := EVE_run_check_state(ns[..], ts[0..<32], st[..], 17);
+  #assert !rdc_oom.passed && rdc_oom.limit_kind == EVE_LIM_SLOTS && mem[0].at_failure[0].proc_id == 0 && mem[0].containers == 0 && st[0].loc_top == 0;
+  mem[0].slot_limit = EVM_MAX_SLOTS; st[0].limit_kind = EVE_LIM_NONE;
+  // Sampled #forall failing with steps_exceeded -> formats unshrunk cex!
+  st[0].failed = false; st[0].steps = 0; st[0].max_steps = 3; st[0].text_pos = 4;
+  rsmp_step := EVE_run_check_state(ns[..], ts[0..<32], st[..], 17);
+  #assert !rsmp_step.passed && rsmp_step.over_budget && rsmp_step.cex_len > 0 && rsmp_step.shrink_probes == 0 && mem[0].containers == 0;
+  st[0].steps_exceeded = false; st[0].max_steps = 500000;
+
+  // 2. Exhaustive #forall & #test:
+  // (a) #test with local var (EVE_ensure_slots!), site name "#test 't_var' itself", returning owned [2]int (ign drop!), failing #assert false (dcnt==0 -> cex_len==0)!
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 7, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 8};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 18, head = 20};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "lv", type = 18, a = 22, next = 25};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "lv", type = 18};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 24};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 23};
+  ns[27] = AG_Node.{kind = AG_TAG_PROC, name = "p_tv", type = 18, b = 26};
+  ns[28] = AG_Node.{kind = AG_TAG_CHECK, name = "t_var", a = 27};
+  st[0].failed = false; st[0].steps = 0; st[0].cost_count = 0; st[0].text_pos = 4;
+  rtv := EVE_run_check_state(ns[..], ts[0..<32], st[..], 28);
+  #assert rtv.passed && mem[0].containers == 0 && st[0].loc_top == 0 && cast(string)tbuf[costs[0].what_off ..< costs[0].what_off + costs[0].what_len] == "#test 't_var' itself";
+  // #test failing #assert false -> cex_len == 0!
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 29, loc = AG_Loc.{line = 44}};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 30};
+  ns[32] = AG_Node.{kind = AG_TAG_PROC, name = "p_tf", type = 1, b = 31};
+  ns[33] = AG_Node.{kind = AG_TAG_CHECK, name = "t_fail", a = 32};
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  rtf := EVE_run_check_state(ns[..], ts[0..<32], st[..], 33);
+  #assert !rtf.passed && rtf.loc.line == 44 && rtf.cex_len == 0 && cast(string)tbuf[rtf.code_off ..< rtf.code_off + 5] == "E0406";
+
+  // (b) 2-param exhaustive #forall (x: 1..5, flag: bool): fails when x >= 3 && flag -> shrinks, AND with max_steps=1 formats unshrunk cex!
+  // Also calls a #ref_of mismatch when x == 4 inside #forall: in_forall_check==true suppresses #ref_of shrinking!
+  ns[34] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 11, b = 10, c = 9, next = 35}; // 1..5
+  ns[35] = AG_Node.{kind = AG_TAG_PARAM, name = "fl", type = 2};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 11};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "fl", type = 2};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 3};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 36, b = 38}; // x < 3
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = EVO_TOK_BANG, type = 2, a = 37}; // !fl
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_OROR, type = 2, a = 39, b = 40}; // x < 3 || !fl
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 41, loc = AG_Loc.{line = 55}};
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 42};
+  ns[44] = AG_Node.{kind = AG_TAG_PROC, name = "p_ef2", type = 1, head = 34, b = 43};
+  ns[45] = AG_Node.{kind = AG_TAG_CHECK, name = "c_ef2", flags = AG_F_FLAG, a = 44};
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  ref2 := EVE_run_check_state(ns[..], ts[0..<32], st[..], 45);
+  #assert !ref2.passed && ref2.loc.line == 55 && cast(string)tbuf[ref2.cex_off ..< ref2.cex_off + ref2.cex_len] == "x = 3, fl = true";
+  // Same with max_steps = 3 -> steps_exceeded unshrunk cex!
+  st[0].failed = false; st[0].steps = 0; st[0].max_steps = 3; st[0].text_pos = 4;
+  ref2_s := EVE_run_check_state(ns[..], ts[0..<32], st[..], 45);
+  #assert !ref2_s.passed && ref2_s.over_budget && cast(string)tbuf[ref2_s.cex_off ..< ref2_s.cex_off + ref2_s.cex_len] == "x = 1, fl = false";
+  st[0].steps_exceeded = false; st[0].max_steps = 500000;
+
+  // (c) #test calling #ref_of proc taking owned [2]int ([5, 5] -> [0, 0]): verifies ref_fail_proc/cnt/args cleared, rargs dropped, init_cex & shrink_probes copied!
+  // Plus proc at node 1? Put ref_of fast proc at node 52 with owned [2]int arg!
+  ns[50] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 18};
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 10}; // returns 1
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 51};
+  ns[53] = AG_Node.{kind = AG_TAG_PROC, name = "r_arr", type = 11, head = 50, b = 52};
+  ns[54] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 53};
+  ns[55] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 9}; // returns 5 != 1!
+  ns[56] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 55};
+  ns[57] = AG_Node.{kind = AG_TAG_PROC, name = "f_arr", type = 11, head = 50, ref_of = 54, b = 56};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 57, type = 11, head = 22}; // f_arr([7, 8])
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 58};
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 59};
+  ns[61] = AG_Node.{kind = AG_TAG_PROC, name = "p_tref", type = 1, b = 60};
+  ns[62] = AG_Node.{kind = AG_TAG_CHECK, name = "t_ref_arr", a = 61};
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4; st[0].in_forall_check = true;
+  rtref := EVE_run_check_state(ns[..], ts[0..<32], st[..], 62);
+  #assert !rtref.passed && !st[0].in_forall_check && st[0].ref_fail_proc == 0 && st[0].ref_fail_cnt == 0 && st[0].ref_fail_args[0].agg_id == 0 && mem[0].containers == 0;
+  #assert rtref.init_cex_len > 0 && rtref.repro_len > 0 && rtref.shrink_probes > 0;
+  #assert cast(string)tbuf[rtref.init_cex_off ..< rtref.init_cex_off + rtref.init_cex_len] == "a = [7, 8]";
+  #assert cast(string)tbuf[rtref.cex_off ..< rtref.cex_off + rtref.cex_len] == "a = [0, 0]";
+  // Also #forall calling f_arr([7, 8]): in_forall_check == true MUST NOT populate ref_fail_proc!
+  ns[63] = AG_Node.{kind = AG_TAG_PROC, name = "p_fref", type = 1, head = 6, b = 60};
+  ns[6].type = 2; ns[6].b = 0; ns[6].c = 0;
+  ns[64] = AG_Node.{kind = AG_TAG_CHECK, name = "f_ref_arr", flags = AG_F_FLAG, a = 63};
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4; st[0].in_forall_check = false; st[0].ref_fail_proc = 0;
+  rfref := EVE_run_check_state(ns[..], ts[0..<32], st[..], 64);
+  #assert !rfref.passed && st[0].in_forall_check && st[0].ref_fail_proc == 0 && cast(string)tbuf[rfref.cex_off ..< rfref.cex_off + rfref.cex_len] == "br = false";
+  // And pre-existing ref_fail_proc != 0 when forall == true MUST NOT enter #test #ref_of shrink block!
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4; st[0].ref_fail_proc = 57;
+  rfref2 := EVE_run_check_state(ns[..], ts[0..<32], st[..], 64);
+  #assert !rfref2.passed && st[0].ref_fail_proc == 57;
+  st[0].ref_fail_proc = 0;
+}
+
+#test "EVE_fold_*, EVE_expr_has_run, EVE_eval_step_c, CXCT0001 cache edges, and #export_c post-states" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [128]EVM_Storage;
+  sbuf: [512]EVM_Val;
+  strs: [32]EVM_Str;
+  sbytes: [512]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [16384]u8;
+  fvals: [8]EVM_Val;
+  fcnt: [1]int;
+  cstate: [96]u8;
+  sdefs: [64]u8;
+  sres: [96]u8;
+  lslots: [128]s32;
+  locs: [64]EVE_Local;
+  calls: [32]AG_Loc;
+  aprocs: [16]int;
+  ocosts: [16]EVE_OpenCost;
+  costs: [32]EVE_CostRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  ast_stk: [32]int;
+  notes: [8]EVE_OptNote;
+  ns: [96]AG_Node;
+  ts: [28]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[4] = AG_Type.{kind = AG_KIND_UNTYPED_INT, name = "untyped_int"};
+  ts[5] = AG_Type.{kind = AG_KIND_UNTYPED_FLOAT, name = "untyped_float"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[17] = AG_Type.{kind = AG_KIND_ENUM, name = "En", elem = 11, decl = 2, bits = 64, is_signed = true};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, name = "BadInv", decl = 4};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, name = "int!int", elem = 11, sum_error = 11, sum_default = -1};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, name = "NonZeroInv", decl = 11};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, name = "NoDefInv", decl = 13};
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, name = "PlainS", decl = 15};
+
+  // Node 1 is CONSTANT with #run so cid == 1 & eid == 1 tests < 1 -> <= 1 and == 0 -> == 1!
+  ns[1] = AG_Node.{kind = AG_TAG_CONSTANT, name = "CAt1", type = 11, a = 17};
+  ns[2] = AG_Node.{kind = AG_TAG_ENUM, name = "En", head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "M", value = 5};
+  // BadInv { x: int = 0 } #invariant self.x > 0 -> fails E0931 on default init!
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "BadInv", type = 18, head = 5, contract_head = 7};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 11, b = 6};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self", type = 18};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 8, type = 11, field_index = 0};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_GT, type = 2, a = 9, b = 6};
+  ns[7] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10};
+  // NonZeroInv { r: int!int = ... } #invariant true; NoDefInv { x: int } #invariant self.x > 0; PlainS { x: int = 0 }
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, name = "r", type = 19};
+  ns[11] = AG_Node.{kind = AG_TAG_STRUCT, name = "NonZeroInv", type = 20, head = 12, contract_head = 7};
+  ns[14] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 11};
+  ns[13] = AG_Node.{kind = AG_TAG_STRUCT, name = "NoDefInv", type = 21, head = 14, contract_head = 7};
+  ns[16] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 11, b = 6};
+  ns[15] = AG_Node.{kind = AG_TAG_STRUCT, name = "PlainS", type = 22, head = 16};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 2, frozen_vals = fvals[..], frozen_count = fcnt[..],
+    const_state = cstate[..], struct_defs = sdefs[..], slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    executed = exec_p[..], committed = comm_p[..], ast_stack = ast_stk[..], notes = notes[..],
+    max_steps = 1000000, traversal_limit = 50000
+  }];
+
+  // 1. EVE_const_has_run_c & EVE_expr_has_run across a, b, c, CALL, ARRAY, STRUCT, and none!
+  ns[95] = AG_Node.{kind = AG_TAG_CONSTANT, name = "CLast", type = 11, a = 6};
+  #assert !EVE_const_has_run_c(ns[..], 0) && !EVE_const_has_run_c(ns[..], 96);
+  #assert EVE_const_has_run_c(ns[..], 1) && !EVE_const_has_run_c(ns[..], 95);
+  #assert !EVE_expr_has_run(ns[..], 0) && !EVE_expr_has_run(ns[..], 6) && EVE_expr_has_run(ns[..], 17);
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 17, b = 6, c = 6};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 6, b = 17, c = 6};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 6, b = 6, c = 17};
+  #assert EVE_expr_has_run(ns[..], 18) && EVE_expr_has_run(ns[..], 19) && EVE_expr_has_run(ns[..], 20);
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1, next = 17};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 21};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 21};
+  ns[24] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 6, next = 25};
+  ns[25] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 17};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 24};
+  #assert EVE_expr_has_run(ns[..], 22) && EVE_expr_has_run(ns[..], 23) && EVE_expr_has_run(ns[..], 26);
+  ns[21].next = 0; ns[24].next = 0;
+  #assert !EVE_expr_has_run(ns[..], 22) && !EVE_expr_has_run(ns[..], 23) && !EVE_expr_has_run(ns[..], 26);
+
+  // 2. EVE_fold_expr & EVE_fold_stmt across all AST shapes + #run owned drop + BadInv E0931!
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 9, next = 28};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 8};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 16, head = 27};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 16, a = 29}; // #run returning owned [2]int!
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 30, b = 31, c = 32};
+  EVE_fold_expr(ns[..], ts[..], st[..], 33);
+  #assert ns[30].kind == AG_TAG_EXPR_CT && ns[31].kind == AG_TAG_EXPR_INT && ns[32].kind == AG_TAG_EXPR_INT && mem[0].containers == 1; // 1 frozen!
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1, next = 34};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 35};
+  EVE_fold_expr(ns[..], ts[..], st[..], 36);
+  #assert ns[34].kind == AG_TAG_EXPR_INT;
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[35].next = 37; ns[36].kind = AG_TAG_EXPR_ARRAY;
+  EVE_fold_expr(ns[..], ts[..], st[..], 36);
+  #assert ns[37].kind == AG_TAG_EXPR_INT;
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[24].next = 25; ns[25].a = 38;
+  EVE_fold_expr(ns[..], ts[..], st[..], 26);
+  #assert ns[38].kind == AG_TAG_EXPR_INT;
+
+  // EVE_fold_stmt: ASSIGN (a & c), PARALLEL_FOR (a, b, d, body c), IF (a, b, decs, invs, c, d), SWITCH (2 arms), VAR (explicit init, ---, PlainS, NonZeroInv, BadInv -> E0931)!
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, a = 40, c = 41};
+  EVE_fold_stmt(ns[..], ts[..], st[..], 42);
+  #assert ns[40].kind == AG_TAG_EXPR_INT && ns[41].kind == AG_TAG_EXPR_INT;
+
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 43, b = 44, d = 45, c = 47};
+  EVE_fold_stmt(ns[..], ts[..], st[..], 48);
+  #assert ns[43].kind == AG_TAG_EXPR_INT && ns[44].kind == AG_TAG_EXPR_INT && ns[45].kind == AG_TAG_EXPR_INT && ns[46].kind == AG_TAG_EXPR_INT;
+
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6, next = 50};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[53] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 51, next = 54};
+  ns[54] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 52};
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[57] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 55};
+  ns[58] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 56};
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_IF, decreases_head = 49, contract_head = 53, c = 57, d = 58};
+  EVE_fold_stmt(ns[..], ts[..], st[..], 59);
+  #assert ns[49].kind == AG_TAG_EXPR_INT && ns[50].kind == AG_TAG_EXPR_INT && ns[51].kind == AG_TAG_EXPR_INT && ns[52].kind == AG_TAG_EXPR_INT && ns[55].kind == AG_TAG_EXPR_INT && ns[56].kind == AG_TAG_EXPR_INT;
+
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[62] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 60};
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 61};
+  ns[64] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 62, next = 65};
+  ns[65] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 63};
+  ns[66] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 64};
+  EVE_fold_stmt(ns[..], ts[..], st[..], 66);
+  #assert ns[60].kind == AG_TAG_EXPR_INT && ns[61].kind == AG_TAG_EXPR_INT;
+
+  // STMT_VAR cases: explicit init #run, uninit ---, PlainS, NonZeroInv, and BadInv -> E0931 & site kind 8!
+  ns[67] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[68] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v_init", type = 18, a = 67};
+  EVE_fold_stmt(ns[..], ts[..], st[..], 68);
+  #assert !st[0].failed && ns[67].kind == AG_TAG_EXPR_INT;
+  ns[68] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v_un", type = 18, flags = AG_F_FLAG};
+  EVE_fold_stmt(ns[..], ts[..], st[..], 68);
+  #assert !st[0].failed;
+  ns[68] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v_pl", type = 22};
+  EVE_fold_stmt(ns[..], ts[..], st[..], 68);
+  #assert !st[0].failed;
+  ns[68] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v_nz", type = 20};
+  EVE_fold_stmt(ns[..], ts[..], st[..], 68);
+  #assert !st[0].failed;
+  EVE_field_defaults(ns[..], ts[..], st[..], 4);
+  st[0].cost_count = 0;
+  c_pre_bad := mem[0].containers;
+  ns[68] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v_bad", type = 18};
+  EVE_fold_stmt(ns[..], ts[..], st[..], 68);
+  EVE_end_site(st[..]);
+  #assert st[0].failed && cast(string)tbuf[st[0].code_off ..< st[0].code_off + 5] == "E0931" && mem[0].containers == c_pre_bad;
+  #assert costs[0].key_kind == 8 && cast(string)tbuf[costs[0].what_off ..< costs[0].what_off + costs[0].what_len] == "default initialization of 'v_bad'";
+
+  // 3. EVE_eval_step_c edges: pre-failed -> false, op_kind 1..7 sites/names/compile_time_phase, op_kind 2 BadInv E0931 + PlainS/NoDefInv/NonZeroInv, UNTYPED_FLOAT, allow_calls=false on #assert!
+  #assert !EVE_eval_step_c(ns[..], ts[..], st[..], 1, 15);
+  st[0].failed = false; st[0].cost_count = 0; st[0].text_pos = 2;
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 1, 15) && st[0].compile_time_phase;
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 2, 15) && EVE_eval_step_c(ns[..], ts[..], st[..], 2, 13) && EVE_eval_step_c(ns[..], ts[..], st[..], 2, 11);
+  #assert !EVE_eval_step_c(ns[..], ts[..], st[..], 2, 4) && cast(string)tbuf[st[0].code_off ..< st[0].code_off + 5] == "E0931" && mem[0].containers == c_pre_bad;
+  _ = EVE_eval_step_c(ns[..], ts[..], st[..], 7, 0); // while failed -> false!
+  st[0].failed = false;
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 7, 0);
+  #assert costs[0].key_kind == 3 && cast(string)tbuf[costs[0].what_off ..< costs[0].what_off + costs[0].what_len] == "field defaults of 'PlainS'";
+  #assert costs[1].key_kind == 3 && cast(string)tbuf[costs[1].what_off ..< costs[1].what_off + costs[1].what_len] == "default struct #invariant of 'BadInv'";
+
+  // op_kind 3: UNTYPED_FLOAT skipped, owned [2]int constant drops cv & records site kind 4 "constant 'CA'"!
+  st[0].cost_count = 0; st[0].text_pos = 2; st[0].compile_time_phase = false;
+  ns[69] = AG_Node.{kind = AG_TAG_CONSTANT, name = "CUF", type = 5, a = 6};
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 3, 69) && cstate[69] == 0 && st[0].compile_time_phase;
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 16, head = 27};
+  ns[71] = AG_Node.{kind = AG_TAG_CONSTANT, name = "CA", type = 16, a = 70};
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 3, 71) && mem[0].containers == c_pre_bad + 1;
+  _ = EVE_eval_step_c(ns[..], ts[..], st[..], 7, 0);
+  #assert costs[1].key_kind == 4 && cast(string)tbuf[costs[1].what_off ..< costs[1].what_off + costs[1].what_len] == "constant 'CA'";
+
+  // op_kind 4: compile_time_phase == false, site kind 5 "#assert", allow_calls == false!
+  st[0].cost_count = 0; st[0].text_pos = 2;
+  ns[72] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 6};
+  ns[73] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 72};
+  ns[74] = AG_Node.{kind = AG_TAG_PROC, name = "fc", type = 2, b = 73};
+  ns[75] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 74, type = 2};
+  ns[76] = AG_Node.{kind = AG_TAG_ASSERT_DECL, a = 75};
+  #assert !EVE_eval_step_c(ns[..], ts[..], st[..], 4, 76) && !st[0].compile_time_phase && cast(string)tbuf[st[0].code_off ..< st[0].code_off + 5] == "E0408";
+  st[0].failed = false; _ = EVE_eval_step_c(ns[..], ts[..], st[..], 7, 0);
+  #assert costs[0].key_kind == 5 && cast(string)tbuf[costs[0].what_off ..< costs[0].what_off + costs[0].what_len] == "#assert";
+
+  // op_kind 5 vs 6: "#run in 'pf2'" vs "#run" (fold_owner reset to 0!)
+  st[0].cost_count = 0; st[0].text_pos = 2; st[0].fold_owner = 99;
+  ns[77] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[78] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 77};
+  ns[79] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 78};
+  ns[80] = AG_Node.{kind = AG_TAG_PROC, name = "pf2", b = 79};
+  ns[81] = AG_Node.{kind = AG_TAG_CHECK, a = 80};
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 5, 80) && st[0].fold_owner == 0 && st[0].compile_time_phase;
+  ns[82] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 6};
+  ns[78].a = 82;
+  st[0].compile_time_phase = false; st[0].fold_owner = 80;
+  #assert EVE_eval_step_c(ns[..], ts[..], st[..], 6, 81) && st[0].fold_owner == 0 && st[0].compile_time_phase;
+  _ = EVE_eval_step_c(ns[..], ts[..], st[..], 7, 0);
+  #assert costs[0].key_kind == 7 && cast(string)tbuf[costs[0].what_off ..< costs[0].what_off + costs[0].what_len] == "#run in 'pf2'";
+  #assert costs[1].key_kind == 7 && cast(string)tbuf[costs[1].what_off ..< costs[1].what_off + costs[1].what_len] == "#run";
+}
+
+#test "EVE_cache_save_const_c, EVE_cache_load_const_c, EVE_prepare_domains_c, and #export_c post-states" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [64]EVM_Storage;
+  sbuf: [256]EVM_Val;
+  strs: [32]EVM_Str;
+  sbytes: [256]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [4096]u8;
+  fvals: [4]EVM_Val;
+  fcnt: [1]int;
+  cstate: [32]u8;
+  sdefs: [16]u8;
+  sres: [32]u8;
+  lslots: [64]s32;
+  locs: [32]EVE_Local;
+  calls: [16]AG_Loc;
+  aprocs: [8]int;
+  ocosts: [8]EVE_OpenCost;
+  costs: [16]EVE_CostRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  ast_stk: [32]int;
+  ns: [48]AG_Node;
+  ts: [24]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[17] = AG_Type.{kind = AG_KIND_ENUM, name = "En", elem = 11, decl = 1, bits = 64, is_signed = true};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, name = "DefS", decl = 3};
+
+  ns[1] = AG_Node.{kind = AG_TAG_ENUM, name = "En", head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "M", value = 42};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 99};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 11, b = 5};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "DefS", type = 18, head = 4};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 2, frozen_vals = fvals[..], frozen_count = fcnt[..],
+    const_state = cstate[..], struct_defs = sdefs[..], slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    executed = exec_p[..], committed = comm_p[..], ast_stack = ast_stk[..],
+    max_steps = 1000000, traversal_limit = 50000
+  }];
+
+  // 1. Save & load INT, BOOL, ENUM, FLOAT, literal STRING (ct_id = -1), owned STRING (ct_id = 0), and EXPR_CT!
+  blob: [256]u8;
+  // Owned string at fvals[0] (ct_id == 0!):
+  osid := EVM_new_str(mem[..], strs[..], sbytes[..], 3);
+  sbytes[strs[osid].off] = 72; sbytes[strs[osid].off + 1] = 73;
+  fvals[0] = EVM_Val.{type = 3, str_id = osid, count = 2}; fcnt[0] = 1;
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, ct_id = 0};
+  ns[11] = AG_Node.{kind = AG_TAG_CONSTANT, type = 3, a = 10}; cstate[11] = 2;
+  // Save refusal checks: st.failed, const_state != 2, out_blob < 64, value write overflow, invalid e.kind!
+  st[0].failed = true;
+  #assert EVE_cache_save_const_c(ns[..], ts[..], st[..], 11, 200000, 1, 1, 1, 1, 1, 1, blob[..]) == 0;
+  st[0].failed = false; cstate[11] = 1;
+  #assert EVE_cache_save_const_c(ns[..], ts[..], st[..], 11, 200000, 1, 1, 1, 1, 1, 1, blob[..]) == 0;
+  cstate[11] = 2;
+  #assert EVE_cache_save_const_c(ns[..], ts[..], st[..], 11, 200000, 1, 1, 1, 1, 1, 1, blob[0..<63]) == 0;
+  #assert EVE_cache_save_const_c(ns[..], ts[..], st[..], 11, 200000, 1, 1, 1, 1, 1, 1, blob[0..<64]) == 0; // header fits 64B, value write fails!
+  ns[10].kind = AG_TAG_EXPR_BINARY;
+  #assert EVE_cache_save_const_c(ns[..], ts[..], st[..], 11, 200000, 1, 1, 1, 1, 1, 1, blob[..]) == 0;
+  ns[10].kind = AG_TAG_EXPR_CT; ns[10].ct_id = -1; // ct_id < 0 on EXPR_CT -> v.type=3, invalid for CT? No, v=EVM_Val.{type=3} writes empty str; test type=0 invalid -> write fails!
+  ns[10].type = 0;
+  #assert EVE_cache_save_const_c(ns[..], ts[..], st[..], 11, 200000, 1, 1, 1, 1, 1, 1, blob[..]) == 0;
+  // Owned string (ct_id == 0):
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, ct_id = 0};
+  n_os := EVE_cache_save_const_c(ns[..], ts[..], st[..], 11, 200000, 11, 22, 33, 44, 64, 64, blob[..]);
+  #assert n_os > 64;
+  // Load refusal checks: count < 64, bad magic at count == 64, truncated value at count == 64, trailing extra byte (drops val[0]!), frozen_vals full!
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_BINARY, type = 3, a = 9, b = 9, c = 9};
+  ns[13] = AG_Node.{kind = AG_TAG_CONSTANT, type = 3, a = 12};
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<63]);
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<64]);
+  blob[0] = 88;
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<64]);
+  blob[0] = 67; // restore 'C'
+  sb_pre := mem[0].string_bytes;
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0 ..< n_os + 1]) && mem[0].string_bytes == sb_pre; // trailing byte drops val[0]!
+  // frozen_vals full (fcnt == 4 == fvals.count) -> EVE_push_frozen fails, resets st[0].failed = false, returns false!
+  fcnt[0] = 4;
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]) && !st[0].failed;
+  fcnt[0] = 1;
+  // Admission & near_pct refusals on steps, trav, slots, containers, strings, d_calls=65, d_deps=65!
+  st[0].steps = 1000001;
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]);
+  st[0].steps = 800001; // 800001 + 200000 > 1000000!
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]);
+  st[0].steps = 10; st[0].traversal_limit = 10; // d_trav=11 > 10!
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]);
+  st[0].traversal_limit = 20; st[0].traversal_work = 6; // 6 + 11 = 17 > 75% of 20!
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]);
+  st[0].traversal_work = 0; st[0].traversal_limit = 50000;
+  mem[0].slot_limit = 21; // d_slots=22 > 21!
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]);
+  mem[0].slot_limit = 40; mem[0].slots = 10; // 10 + 22 = 32 > 75% of 40!
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]);
+  mem[0].slots = 0; mem[0].slot_limit = EVM_MAX_SLOTS;
+  mem[0].container_limit = 32; // d_cont=33 > 32!
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]);
+  mem[0].container_limit = 50; mem[0].containers = 10; // 10 + 33 = 43 > 75% of 50!
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]);
+  mem[0].containers = 0; mem[0].container_limit = EVM_MAX_CONTAINERS;
+  mem[0].string_limit = 43; // d_str=44 > 43!
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]);
+  mem[0].string_limit = 70; mem[0].string_bytes = 12; // 12 + 44 = 56 > 75% of 70!
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_os]);
+  mem[0].string_bytes = 3; mem[0].string_limit = EVM_MAX_STRING_LIVE;
+  // d_calls = 65 & d_deps = 65 rejected; 64 & 64 accepted!
+  n_c65 := EVE_cache_save_const_c(ns[..], ts[..], st[..], 11, 200000, 11, 22, 33, 44, 65, 64, blob[..]);
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_c65]);
+  n_d65 := EVE_cache_save_const_c(ns[..], ts[..], st[..], 11, 200000, 11, 22, 33, 44, 64, 65, blob[..]);
+  #assert !EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_d65]);
+  n_ok := EVE_cache_save_const_c(ns[..], ts[..], st[..], 11, 200000, 11, 22, 33, 44, 64, 64, blob[..]);
+  mem[0].slots = 5; mem[0].containers = 4; mem[0].string_bytes = 3;
+  mem[0].peak_slots = 0; mem[0].peak_containers = 0; mem[0].string_peak_bytes = 0;
+  st[0].steps = 10; st[0].traversal_work = 7;
+  #assert EVE_cache_load_const_c(ns[..], ts[..], st[..], 13, blob[0..<n_ok]);
+  #assert ns[12].kind == AG_TAG_EXPR_STRING && ns[12].ct_id == 1 && ns[12].a == 0 && ns[12].b == 0 && ns[12].c == 0;
+  #assert st[0].steps == 200010 && st[0].traversal_work == 18 && st[0].peak_calls == 64 && st[0].peak_deps == 64;
+  #assert mem[0].peak_slots == 27 && mem[0].peak_containers == 37 && mem[0].string_peak_bytes == 47;
+  mem[0].slots = 0; mem[0].containers = 0; mem[0].string_bytes = 3;
+
+  // Literal STRING (ct_id = -1), INT, BOOL, ENUM, FLOAT save + load round-trips!
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, ct_id = -1, name = "abc"};
+  ns[15] = AG_Node.{kind = AG_TAG_CONSTANT, type = 3, a = 14}; cstate[15] = 2;
+  n_ls := EVE_cache_save_const_c(ns[..], ts[..], st[..], 15, 200000, 0, 0, 0, 0, 0, 0, blob[..]);
+  ns[16] = AG_Node.{type = 3}; ns[17] = AG_Node.{kind = AG_TAG_CONSTANT, type = 3, a = 16};
+  st[0].steps = 0;
+  #assert EVE_cache_load_const_c(ns[..], ts[..], st[..], 17, blob[0..<n_ls]) && ns[16].kind == AG_TAG_EXPR_STRING && fvals[ns[16].ct_id].count == 3;
+
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 777};
+  ns[19] = AG_Node.{kind = AG_TAG_CONSTANT, type = 11, a = 18}; cstate[19] = 2;
+  n_int := EVE_cache_save_const_c(ns[..], ts[..], st[..], 19, 200000, 0, 0, 0, 0, 0, 0, blob[..]);
+  ns[20] = AG_Node.{type = 0, a = 5, b = 5, c = 5}; ns[21] = AG_Node.{kind = AG_TAG_CONSTANT, type = 11, a = 20};
+  st[0].steps = 0;
+  #assert EVE_cache_load_const_c(ns[..], ts[..], st[..], 21, blob[0..<n_int]) && ns[20].kind == AG_TAG_EXPR_INT && ns[20].type == 11 && ns[20].value == 777 && ns[20].a == 0 && ns[20].b == 0 && ns[20].c == 0;
+
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1}; ns[19].type = 2;
+  n_bl := EVE_cache_save_const_c(ns[..], ts[..], st[..], 19, 200000, 0, 0, 0, 0, 0, 0, blob[..]);
+  ns[20] = AG_Node.{}; ns[21].type = 2; st[0].steps = 0;
+  #assert EVE_cache_load_const_c(ns[..], ts[..], st[..], 21, blob[0..<n_bl]) && ns[20].kind == AG_TAG_EXPR_BOOL && ns[20].value == 1;
+
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 17, value = 42}; ns[19].type = 17;
+  n_en := EVE_cache_save_const_c(ns[..], ts[..], st[..], 19, 200000, 0, 0, 0, 0, 0, 0, blob[..]);
+  ns[20] = AG_Node.{}; ns[21].type = 17; st[0].steps = 0;
+  #assert EVE_cache_load_const_c(ns[..], ts[..], st[..], 21, blob[0..<n_en]) && ns[20].kind == AG_TAG_EXPR_ENUM && ns[20].value == 42;
+
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 7, floating = f64_bits(3.5)}; ns[19].type = 7;
+  n_fl := EVE_cache_save_const_c(ns[..], ts[..], st[..], 19, 200000, 0, 0, 0, 0, 0, 0, blob[..]);
+  ns[20] = AG_Node.{}; ns[21].type = 7; st[0].steps = 0;
+  #assert EVE_cache_load_const_c(ns[..], ts[..], st[..], 21, blob[0..<n_fl]) && ns[20].kind == AG_TAG_EXPR_FLOAT && ns[20].floating == f64_bits(3.5);
+
+  // 2. EVE_prepare_domains_c (quiet=true, rel_tol_bits==0 preserves traversal_limit, failure returns -1) & #export_c post-state assertions!
+  ns[25] = AG_Node.{kind = AG_TAG_PARAM, name = "bad", type = 11};
+  ns[26] = AG_Node.{kind = AG_TAG_PROC, head = 25};
+  ns[27] = AG_Node.{kind = AG_TAG_CHECK, a = 26, rel_tol_bits = 0};
+  ew_p: [4]u64; dom_p: [4]EVL_FD_Domain; tot_p: [1]u64;
+  st[0].quiet = false; st[0].traversal_limit = 1234;
+  #assert EVE_prepare_domains_c(ns[..], ts[..], st[..], 27, ew_p[..], dom_p[..], tot_p[..]) == -1 && st[0].quiet && st[0].traversal_limit == 1234;
+  st[0].failed = false; st[0].traversal_limit = 50000;
+
+  // Post-state assertions for EVE_mem_*_c and EVE_test_*_c!
+  mem[0] = EVM_Mem.{}; sts[1] = EVM_Storage.{}; sts[2] = EVM_Storage.{};
+  ms1 := EVE_mem_new_storage_c(mem[..], sts[..], ht[..], AG_Loc.{}, 0);
+  _ = EVE_mem_push_c(mem[..], sts[..], sbuf[..], strs[..], ht[..], ms1, EVM_Val.{type = 11, bits = 7});
+  EVE_mem_inc_storage_c(sts[..], ms1);
+  #assert sts[ms1].rc == 2;
+  EVE_mem_dec_storage_c(mem[..], sts[..], sbuf[..], strs[..], ms1);
+  #assert sts[ms1].rc == 1;
+  mem[0].peak_slots = 999;
+  EVE_mem_reset_peaks_c(mem[..], sts[..], ht[..]);
+  #assert mem[0].peak_slots == mem[0].slots;
+  sc1 := EVE_mem_new_str_c(mem[..], strs[..], sbytes[..], 5);
+  #assert mem[0].string_bytes == 5;
+  EVE_mem_dec_str_c(mem[..], strs[..], sc1);
+  #assert mem[0].string_bytes == 0;
+
+  // Cycle reclamation via EVE_mem_clear_cycles_c!
+  cyc := EVE_mem_new_storage_c(mem[..], sts[..], ht[..], AG_Loc.{}, 0);
+  _ = EVE_mem_push_c(mem[..], sts[..], sbuf[..], strs[..], ht[..], cyc, EVM_Val.{type = 16, agg_id = cyc});
+  EVE_mem_dec_storage_c(mem[..], sts[..], sbuf[..], strs[..], ms1);
+  EVE_mem_dec_storage_c(mem[..], sts[..], sbuf[..], strs[..], cyc);
+  #assert mem[0].containers == 1;
+  EVE_mem_clear_cycles_c(mem[..], sts[..], sbuf[..], strs[..]);
+  #assert mem[0].containers == 0;
+
+  // EVE_test_clone_c, EVE_test_assign_c, EVE_test_contains_view_c charge traversal_work (counted == false)!
+  zv := EVE_test_zero_c(ns[..], ts[..], st[..], 16, AG_Loc.{});
+  sbuf[sts[zv.agg_id].off].bits = 42;
+  st[0].traversal_work = 0;
+  clv := EVE_test_clone_c(ns[..], ts[..], st[..], zv);
+  #assert st[0].traversal_work > 0 && sbuf[sts[clv.agg_id].off].bits == 42;
+  tw1 := st[0].traversal_work;
+  dst := [1]EVM_Val.[EVM_Val.{type = 16}];
+  EVE_test_assign_c(ns[..], ts[..], st[..], dst[..], clv);
+  #assert st[0].traversal_work > tw1 && sbuf[sts[dst[0].agg_id].off].bits == 42;
+  tw2 := st[0].traversal_work;
+  #assert !EVE_test_contains_view_c(ns[..], ts[..], st[..], clv) && st[0].traversal_work > tw2;
+  ns[30] = AG_Node.{type = 11};
+  EVE_test_freeze_c(ns[..], ts[..], st[..], 30, EVM_Val.{type = 11, bits = 123}, AG_Loc.{});
+  #assert ns[30].kind == AG_TAG_EXPR_INT && ns[30].value == 123;
+  EVE_test_field_defaults_c(ns[..], ts[..], st[..], 3);
+  #assert sdefs[3] == 2;
+  EVE_test_drop_val_c(st[..], zv);
+  EVE_test_drop_val_c(st[..], clv);
+  EVE_test_drop_val_c(st[..], dst[0]);
+  #assert mem[0].containers == 0;
+}
+
+#test "EVE exec final zero-survivor precision pass" {
+  mem := [1]EVM_Mem.[EVM_Mem.{}];
+  sts: [128]EVM_Storage;
+  sbuf: [512]EVM_Val;
+  strs: [32]EVM_Str;
+  sbytes: [512]u8;
+  ht: [16]EVM_Holder;
+  tbuf: [16384]u8;
+  fvals: [8]EVM_Val;
+  fcnt: [1]int;
+  cstate: [120]u8;
+  sdefs: [120]u8;
+  sres: [128]u8;
+  lslots: [128]s32;
+  locs: [64]EVE_Local;
+  calls: [32]AG_Loc;
+  aprocs: [16]int;
+  ocosts: [16]EVE_OpenCost;
+  costs: [32]EVE_CostRow;
+  exec_p: [16]int;
+  comm_p: [16]int;
+  ast_stk: [32]int;
+  ns: [120]AG_Node;
+  ts: [4098]AG_Type;
+
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1, decl = 2}; // decl=2 tests t.kind == AG_KIND_ENUM && t.decl != 0!
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, name = "[2]int", elem = 11, length = 2};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, name = "S1Bit", bits = 1}; // bits=1 rejects unless kind==0 became 1!
+  ts[18] = AG_Type.{kind = AG_KIND_ENUM, name = "EnNoDecl", elem = 12, decl = 0, bits = 8};
+
+  // Node 2: Enum En with 2 members so ts[2].decl = 2 would increment ew_pos if && -> ||!
+  ns[2] = AG_Node.{kind = AG_TAG_ENUM, name = "En", head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "A", value = 10, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_MEMBER, name = "B", value = 20};
+
+  st := [1]EVE_State.[EVE_State.{
+    mem = mem[..], storages = sts[..], slots_buf = sbuf[..], strs = strs[..], str_bytes = sbytes[..], ht = ht[..],
+    text_buf = tbuf[..], text_pos = 4, frozen_vals = fvals[..], frozen_count = fcnt[..],
+    const_state = cstate[..], struct_defs = sdefs[..], slot_resolved = sres[..], local_slots = lslots[..],
+    locals = locs[..], calls = calls[..], active_procs = aprocs[..], open_costs = ocosts[..], costs = costs[..],
+    executed = exec_p[..], committed = comm_p[..], ast_stack = ast_stk[..],
+    src_text = "{ #assert false; }", max_steps = 500000, traversal_limit = 5000, shrink_steps = 100
+  }];
+
+  // 1. EVE_domain: S1Bit (else 0 -> 1 rejected!), BOOL with decl=2 (ew_pos stays 0!), EnNoDecl (decl==0 rejected!), EXPR_CT lv/hv drop!
+  ew: [8]u64; ew_pos: [1]int; d1: [1]EVL_FD_Domain;
+  ns[5] = AG_Node.{kind = AG_TAG_PARAM, name = "s1", type = 17};
+  #assert !EVE_domain(ns[..], ts[0..<24], st[..], 5, 0, 0, ew[..], ew_pos[..], d1[..]);
+  st[0].failed = false; st[0].text_pos = 4;
+  ns[5].type = 2;
+  #assert EVE_domain(ns[..], ts[0..<24], st[..], 5, 0, 0, ew[..], ew_pos[..], d1[..]) && ew_pos[0] == 0;
+  ns[0].head = 3;
+  ns[5].type = 18;
+  #assert !EVE_domain(ns[..], ts[0..<24], st[..], 5, 0, 0, ew[..], ew_pos[..], d1[..]) && ew_pos[0] == 0;
+  ns[0].head = 0;
+  st[0].failed = false; st[0].text_pos = 4;
+  // EXPR_CT carrying owned string sid so EVE_drop_val(st, lv) and EVE_drop_val(st, hv) drop cloned refs!
+  lstr := EVM_new_str(mem[..], strs[..], sbytes[..], 2);
+  hstr := EVM_new_str(mem[..], strs[..], sbytes[..], 2);
+  fvals[0] = EVM_Val.{type = 11, bits = 1, str_id = lstr};
+  fvals[1] = EVM_Val.{type = 11, bits = 4, str_id = hstr};
+  fcnt[0] = 2;
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 11, ct_id = 0};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 11, ct_id = 1};
+  ns[5].type = 11;
+  #assert EVE_domain(ns[..], ts[0..<24], st[..], 5, 6, 7, ew[..], ew_pos[..], d1[..]) && strs[lstr].rc == 1 && strs[hstr].rc == 1;
+
+  // 2. EVE_shrink_forall_failure: code_len==1, c.rel_tol_bits!=0 vs 0, unbounded 2-pass probes==10, best_msg exact fit vs overflow (40B msg!), repro "#test" & overflow!
+  // Proc 20: takes arr: [2]int, #assert arr[0] == 99 -> clone of arr in body uses traversal! With rel_tol_bits=1 (trav_cap=1), shrink probe fails trav_cap so [5,5] does NOT shrink!
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "ar", type = 16};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ar", type = 16};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "cp", type = 16, a = 11, next = 14}; // clones [2]int -> 3 trav steps!
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 12};
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, name = "p_tr", type = 1, head = 10, b = 15};
+  ns[17] = AG_Node.{kind = AG_TAG_CHECK, name = "c_tr", flags = AG_F_FLAG, a = 16, rel_tol_bits = 1};
+  sa := EVE_storage(st[..], AG_Loc.{}); _ = EVE_push_owned(st[..], sa, EVM_Val.{type = 11, bits = 5}); _ = EVE_push_owned(st[..], sa, EVM_Val.{type = 11, bits = 5});
+  cva := [1]EVM_Val.[EVM_Val.{type = 16, agg_id = sa}];
+  e406_o := EVE_buf_str(st[..], "E0406");
+  long_m := EVE_buf_str(st[..], "0123456789012345678901234567890123456789"); // 40B msg!
+  co := [1]EVE_CheckOut.[EVE_CheckOut.{code_off = e406_o, code_len = 5, msg_off = long_m, msg_len = 40}];
+  hb0: [1]bool; lob0: [1]s64; hib0: [1]s64;
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 17, cva[..], hb0[0..<0], lob0[0..<0], hib0[0..<0], co[..]);
+  #assert sbuf[sts[cva[0].agg_id].off].bits == 5 && cast(string)tbuf[co[0].repro_off ..< co[0].repro_off + 5] == "#test";
+  // With rel_tol_bits == 0, uses st[0].traversal_limit (5000) -> shrinks [5, 5] to [0, 0]!
+  ns[17].rel_tol_bits = 0;
+  co[0] = EVE_CheckOut.{code_off = e406_o, code_len = 5, msg_off = long_m, msg_len = 40};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 17, cva[..], hb0[0..<0], lob0[0..<0], hib0[0..<0], co[..]);
+  #assert sbuf[sts[cva[0].agg_id].off].bits == 0;
+  EVE_drop_val(st[..], cva[0]);
+
+  // code_len == 1 shrinks, unbounded 2-pass (5, 5) -> (2, 0) takes 10 probes (3rd pass would take 13!), best_msg exact fit & 40B overflow, repro overflow!
+  ns[20] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 11, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 11};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 11};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 11};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 2};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 5};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 23, b = 24}; // b == 0
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 22, b = 25}; // a < 2
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_LT, type = 2, a = 22, b = 26}; // a < 5
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 2, a = 27, b = 28, c = 29};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 30};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 31};
+  ns[33] = AG_Node.{kind = AG_TAG_PROC, name = "p2p", type = 1, head = 20, b = 32};
+  ns[34] = AG_Node.{kind = AG_TAG_CHECK, name = "c2p", flags = AG_F_FLAG, a = 33};
+  cv2 := [2]EVM_Val.[EVM_Val.{type = 11, bits = 5}, EVM_Val.{type = 11, bits = 5}];
+  co[0] = EVE_CheckOut.{code_off = e406_o, code_len = 1, msg_off = long_m, msg_len = 40}; // 1-byte code "E" runs 1 probe (0 bytes written in probe because (0, 5) passes a<5!)
+  st[0].shrink_steps = 1;
+  p0 := st[0].text_pos;
+  st[0].text_buf = tbuf[0 ..< p0 + 12 + 39]; // "a = 5, b = 5" is 12B, 39B left < 40B best_msg -> overflows ONLY at line 166!
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 34, cv2[..], hb0[0..<0], lob0[0..<0], hib0[0..<0], co[..]);
+  #assert st[0].overflow && co[0].shrink_probes == 1;
+  st[0].overflow = false; st[0].text_pos = p0;
+  st[0].text_buf = tbuf[0 ..< p0 + 12 + 40]; // exact fit for 40B best_msg (sets msg_off = p0 + 12!), then overflows at cex/repro line 192!
+  co[0] = EVE_CheckOut.{code_off = e406_o, code_len = 1, msg_off = long_m, msg_len = 40};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 34, cv2[..], hb0[0..<0], lob0[0..<0], hib0[0..<0], co[..]);
+  #assert co[0].msg_off == p0 + 12 && st[0].overflow;
+  st[0].overflow = false; st[0].text_buf = tbuf[..]; st[0].text_pos = p0; st[0].shrink_steps = 100;
+  co[0] = EVE_CheckOut.{code_off = e406_o, code_len = 5, msg_off = long_m, msg_len = 4};
+  EVE_shrink_forall_failure(ns[..], ts[0..<24], st[..], 34, cv2[..], hb0[0..<0], lob0[0..<0], hib0[0..<0], co[..]);
+  #assert co[0].shrink_probes == 10;
+
+  // 3. EVE_finish_check_out EVE_end_site steps + EVE_run_check_state: sres[pid]==1, rel_tol_bits, st.failed on 65/4097,
+  //    sampled 2-range span==1 (3..4, 7..8) + param 0 [2]int mutation & cleanup + fail on ci==1 + body slot limit unshrunk cex!
+  st[0].cost_count = 0; st[0].steps = 10;
+  EVE_begin_site(st[..], 6, 34, 4, 2, AG_Loc.{});
+  st[0].steps = 17;
+  co_end: [1]EVE_CheckOut;
+  _ = EVE_finish_check_out(st[..], co_end[..]);
+  #assert costs[0].steps == 7;
+  st[0].steps = 0; st[0].cost_count = 0;
+
+  // Put fast #ref_of proc at node 1 so ref_fail_proc == 1 kills != 0 -> != 1!
+  ns[35] = AG_Node.{kind = AG_TAG_PARAM, name = "rx", type = 11};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 24}; // 0
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 36};
+  ns[38] = AG_Node.{kind = AG_TAG_PROC, name = "r_n1", type = 11, head = 35, b = 37};
+  ns[39] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 38};
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 25}; // 2 != 0!
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 40};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "f_n1", type = 11, head = 35, ref_of = 39, b = 41};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, type = 11, head = 26}; // f_n1(5)
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 42};
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 43};
+  ns[45] = AG_Node.{kind = AG_TAG_PROC, name = "t_n1", type = 1, b = 44};
+  ns[46] = AG_Node.{kind = AG_TAG_CHECK, name = "c_n1", a = 45, rel_tol_bits = 777};
+  st[0].failed = false; st[0].text_pos = 4;
+  rn1 := EVE_run_check_state(ns[..], ts[0..<24], st[..], 46);
+  #assert !rn1.passed && sres[45] == 1 && rn1.traversal_limit == 777 && cast(string)tbuf[rn1.repro_off ..< rn1.repro_off + 5] == "#test";
+  // shrunk_cex_len == 0 with non-zero shrunk_cex_off MUST NOT copy shrunk_cex_off into out.cex_off!
+  st[0].failed = false; st[0].shrunk_cex_off = 99; st[0].shrunk_cex_len = 0; st[0].text_pos = 4;
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 13}; sres[45] = 0;
+  rn0 := EVE_run_check_state(ns[..], ts[0..<24], st[..], 46);
+  #assert rn0.cex_off == 0;
+
+  // np=65 & types.count=4097 set st[0].failed == true!
+  for k: 0..<65 { ns[50 + k] = AG_Node.{kind = AG_TAG_PARAM, name = "q", type = 2, next = ifx k < 64 then 51 + k else 0}; }
+  ns[116] = AG_Node.{kind = AG_TAG_PROC, name = "q65", type = 1, head = 50, b = 44};
+  ns[117] = AG_Node.{kind = AG_TAG_CHECK, name = "sq65", flags = AG_F_FLAG | AG_F_FLAG2, b = 1, a = 116};
+  st[0].failed = false; st[0].overflow = false;
+  _ = EVE_run_check_state(ns[..], ts[0..<24], st[..], 117);
+  #assert st[0].failed && st[0].overflow;
+  ns[113].next = 0; st[0].failed = false; st[0].overflow = false;
+  _ = EVE_run_check_state(ns[..], ts[0..<4097], st[..], 117);
+  #assert st[0].failed && st[0].overflow;
+  st[0].failed = false; st[0].overflow = false;
+
+  // Sampled #forall with param 0: [2]int (mutated a0[0] = 9!), param 1: 3..4 (only 3!), param 2: 7..8 (only 7!)!
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 3};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 4};
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 7};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 8};
+  ns[54] = AG_Node.{kind = AG_TAG_PARAM, name = "a0", type = 16, next = 55};
+  ns[55] = AG_Node.{kind = AG_TAG_PARAM, name = "r1", type = 11, b = 50, c = 51, next = 56}; // 3..4 -> 3!
+  ns[56] = AG_Node.{kind = AG_TAG_PARAM, name = "r2", type = 11, b = 52, c = 53}; // 7..8 -> 7!
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a0", type = 16};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 11, a = 57, b = 24}; // a0[0]
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EVO_TOK_EQUAL, c = 58, a = 50, next = 64}; // a0[0] = 3 (lent==false!)
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "r1", type = 11};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "r2", type = 11};
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 60, b = 50}; // r1 == 3
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 61, b = 52}; // r2 == 7
+  ns[65] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_ANDAND, type = 2, a = 62, b = 63};
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 65, loc = AG_Loc.{line = 66}};
+  ns[66] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 59};
+  ns[67] = AG_Node.{kind = AG_TAG_PROC, name = "p_smp3", type = 1, head = 54, b = 66};
+  ns[68] = AG_Node.{kind = AG_TAG_CHECK, name = "c_smp3", flags = AG_F_FLAG | AG_F_FLAG2, b = 4, a = 67};
+  st[0].steps = 0; st[0].text_pos = 4;
+  rs3 := EVE_run_check_state(ns[..], ts[0..<24], st[..], 68);
+  #assert rs3.passed && rs3.cases == 4 && mem[0].containers == 0;
+  // Param 0 [2]int cleanup on clone fail (slot_limit = 2 -> sample [2]int uses 2 slots, clone fails -> drops vals[0]!)
+  mem[0].slot_limit = 2; st[0].steps = 0; st[0].text_pos = 4;
+  rs3_dc := EVE_run_check_state(ns[..], ts[0..<24], st[..], 68);
+  #assert !rs3_dc.passed && mem[0].containers == 0;
+  mem[0].slot_limit = EVM_MAX_SLOTS; st[0].failed = false; st[0].limit_kind = EVE_LIM_NONE;
+  // Pigeonhole: r1 in 1..3 is 1 or 2 on ci==0, so one of #assert r1==1 or #assert r1==2 passes ci==0 and fails on ci >= 1!
+  ns[69] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[55].b = 69; ns[55].c = 50; // 1..3 -> {1, 2}!
+  ns[71] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_EQEQ, type = 2, a = 60, b = 69}; // r1 == 1
+  ns[64].a = 71; ns[68].b = 32; sres[67] = 0; st[0].no_shrink = true; st[0].steps = 0; st[0].text_pos = 4;
+  rs3_f1 := EVE_run_check_state(ns[..], ts[0..<24], st[..], 68);
+  ns[71].b = 25; sres[67] = 0; st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4; // r1 == 2
+  rs3_f2 := EVE_run_check_state(ns[..], ts[0..<24], st[..], 68);
+  rs3_f := ifx rs3_f1.fail_case_index >= 1 then rs3_f1 else rs3_f2;
+  #assert !rs3_f.passed && rs3_f.loc.line == 66 && rs3_f.fail_case_index >= 1 && cast(string)tbuf[rs3_f.msg_off ..< rs3_f.msg_off + rs3_f.msg_len] == "assertion failed" && mem[0].containers == 0;
+  ns[55].b = 50; ns[55].c = 51;
+  // Shrink on #assert false with bounded r1: 3..4, r2: 7..8 -> shrinks to a0 = [0, 0], r1 = 3, r2 = 7 (verifies has_b[0..<np], lo_b[0..<np], hi_b[0..<np])!
+  ns[64].a = 13; sres[67] = 0; st[0].no_shrink = false; st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  rs3_sh := EVE_run_check_state(ns[..], ts[0..<24], st[..], 68);
+  #assert cast(string)tbuf[rs3_sh.cex_off ..< rs3_sh.cex_off + rs3_sh.cex_len] == "a0 = [0, 0], r1 = 3, r2 = 7" && mem[0].containers == 0;
+  // Body hitting EVE_LIM_SLOTS in sampled #forall (var tmp: [2]int with slot_limit = 4) -> unshrunk cex starting with "a0 = "!
+  ns[72] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "vt", type = 16};
+  ns[66].head = 72; sres[67] = 0; mem[0].slot_limit = 4; st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  rs3_lim := EVE_run_check_state(ns[..], ts[0..<24], st[..], 68);
+  #assert !rs3_lim.passed && rs3_lim.shrink_probes == 0 && rs3_lim.repro_len == 0 && rs3_lim.cex_len > 22 && cast(string)tbuf[rs3_lim.cex_off ..< rs3_lim.cex_off + 5] == "a0 = " && mem[0].containers == 0;
+  mem[0].slot_limit = EVM_MAX_SLOTS; st[0].limit_kind = EVE_LIM_NONE;
+
+  // 4. Exhaustive #forall: passing 2-case pops locals, mutating param allowed (lent==false), negative range -5..-2 shrinks -5 -> -3, dcnt==0 #forall, and body slot limit!
+  ns[73] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0xFFFFFFFFFFFFFFFB}; // -5
+  ns[74] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0xFFFFFFFFFFFFFFFE}; // -2
+  ns[75] = AG_Node.{kind = AG_TAG_PARAM, name = "nx", type = 11, b = 73, c = 74}; // -5..-2 (first=-5, count=3, hi_b=-3!)
+  ns[76] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "nx", type = 11};
+  ns[77] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EVO_TOK_EQUAL, c = 76, a = 24}; // nx = 0 (mutates param!)
+  ns[78] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 77};
+  ns[79] = AG_Node.{kind = AG_TAG_PROC, name = "p_neg", type = 1, head = 75, b = 78};
+  ns[80] = AG_Node.{kind = AG_TAG_CHECK, name = "c_neg", flags = AG_F_FLAG, a = 79};
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  rneg_ok := EVE_run_check_state(ns[..], ts[0..<24], st[..], 80);
+  #assert rneg_ok.passed && rneg_ok.cases == 3 && st[0].loc_top == 0;
+  // Fail #assert false on -5..-2: shrinks -5 -> -3 (with no_shrink=true stays -5 and sets code_len/msg)!
+  ns[78].head = 14; sres[79] = 0; st[0].no_shrink = true; st[0].steps = 0; st[0].text_pos = 4;
+  rneg_ns := EVE_run_check_state(ns[..], ts[0..<24], st[..], 80);
+  #assert rneg_ns.code_len == 5 && cast(string)tbuf[rneg_ns.msg_off ..< rneg_ns.msg_off + rneg_ns.msg_len] == "assertion failed" && cast(string)tbuf[rneg_ns.cex_off ..< rneg_ns.cex_off + rneg_ns.cex_len] == "nx = -5";
+  st[0].no_shrink = false; st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  rneg_sh := EVE_run_check_state(ns[..], ts[0..<24], st[..], 80);
+  #assert cast(string)tbuf[rneg_sh.cex_off ..< rneg_sh.cex_off + rneg_sh.cex_len] == "nx = -3";
+  // Body slot limit in exhaustive #forall -> unshrunk cex!
+  ns[78].head = 72; sres[79] = 0; mem[0].slot_limit = 0; st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  rneg_lim := EVE_run_check_state(ns[..], ts[0..<24], st[..], 80);
+  #assert rneg_lim.shrink_probes == 0 && cast(string)tbuf[rneg_lim.cex_off ..< rneg_lim.cex_off + rneg_lim.cex_len] == "nx = -5";
+  mem[0].slot_limit = EVM_MAX_SLOTS; st[0].limit_kind = EVE_LIM_NONE;
+  // 0-param #forall failing #assert false -> dcnt == 0 skips shrink_forall_failure (repro_len == 0)!
+  ns[79].head = 0; ns[78].head = 14; sres[79] = 0; st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  rfa0 := EVE_run_check_state(ns[..], ts[0..<24], st[..], 80);
+  #assert !rfa0.passed && rfa0.repro_len == 0;
+
+  // 5. #run call (allow_calls==true), op_kind 1/2 compile_time_phase, op_kind 4 cond drop, op_kind 7 end_site steps, CXCT0001 <8/take/put/limit==0/owned str, scalar traversal==0!
+  st[0].failed = false; st[0].steps = 0; st[0].text_pos = 4;
+  ns[81] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 69}; // returns 1
+  ns[82] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 81};
+  ns[83] = AG_Node.{kind = AG_TAG_PROC, name = "rcall", type = 11, b = 82};
+  ns[84] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 83, type = 11};
+  ns[85] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 11, a = 84};
+  EVE_fold_expr(ns[..], ts[0..<24], st[..], 85);
+  #assert !st[0].failed && ns[85].kind == AG_TAG_EXPR_INT && ns[85].value == 1;
+
+  ns[86] = AG_Node.{kind = AG_TAG_STRUCT, name = "S0", type = 17};
+  st[0].compile_time_phase = false;
+  #assert EVE_eval_step_c(ns[..], ts[0..<24], st[..], 1, 86) && st[0].compile_time_phase;
+  st[0].compile_time_phase = false;
+  #assert EVE_eval_step_c(ns[..], ts[0..<24], st[..], 2, 86) && st[0].compile_time_phase;
+  // op_kind 4 cond drop + op_kind 7 end_site steps:
+  cstr := EVM_new_str(mem[..], strs[..], sbytes[..], 2);
+  fvals[2] = EVM_Val.{type = 2, bits = 1, str_id = cstr}; fcnt[0] = 3;
+  ns[87] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 2, ct_id = 2};
+  ns[88] = AG_Node.{kind = AG_TAG_ASSERT_DECL, a = 87};
+  st[0].cost_count = 0; st[0].steps = 0;
+  #assert EVE_eval_step_c(ns[..], ts[0..<24], st[..], 4, 88) && strs[cstr].rc == 1;
+  st[0].steps += 9;
+  #assert EVE_eval_step_c(ns[..], ts[0..<24], st[..], 7, 0) && costs[0].steps == 10;
+
+  // CXCT0001: count < 8 vs == 8 (bad magic & truncated header), out_blob == 7 vs == 12 (EVL_put_u64_le fails!), steps==max_steps, limit==0, owned string content!
+  blob: [256]u8;
+  os2 := EVM_new_str(mem[..], strs[..], sbytes[..], 3);
+  sbytes[strs[os2].off] = 88; sbytes[strs[os2].off + 1] = 89;
+  fvals[0] = EVM_Val.{type = 3, str_id = os2, count = 2}; fcnt[0] = 3;
+  ns[90] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, ct_id = 0};
+  ns[91] = AG_Node.{kind = AG_TAG_CONSTANT, type = 3, a = 90}; cstate[91] = 2;
+  blob[0] = 0;
+  #assert EVE_cache_save_const_c(ns[..], ts[0..<24], st[..], 91, 200000, 0, 0, 0, 0, 0, 0, blob[0..<7]) == 0 && blob[0] == 0;
+  #assert EVE_cache_save_const_c(ns[..], ts[0..<24], st[..], 91, 200000, 0, 0, 0, 0, 0, 0, blob[0..<8]) == 0 && blob[0] == 67;
+  #assert EVE_cache_save_const_c(ns[..], ts[0..<24], st[..], 91, 200000, 0, 0, 0, 0, 0, 0, blob[0..<12]) == 0; // EVL_put_u64_le fails!
+  n_s2 := EVE_cache_save_const_c(ns[..], ts[0..<24], st[..], 91, 200000, 0, 0, 0, 0, 0, 0, blob[..]);
+  ns[92] = AG_Node.{type = 3}; ns[93] = AG_Node.{kind = AG_TAG_CONSTANT, type = 3, a = 92};
+  #assert !EVE_cache_load_const_c(ns[..], ts[0..<24], st[..], 93, blob[0..<7]);
+  #assert !EVE_cache_load_const_c(ns[..], ts[0..<24], st[..], 93, blob[0..<12]); // EVL_take_u64_le fails!
+  blob[0] = 90;
+  #assert !EVE_cache_load_const_c(ns[..], ts[0..<24], st[..], 93, blob[0..<8]);
+  blob[0] = 67;
+  st[0].steps = 0; st[0].max_steps = 1000000;
+  #assert EVE_cache_load_const_c(ns[..], ts[0..<24], st[..], 93, blob[0..<n_s2]) && fvals[ns[92].ct_id].count == 2;
+  // Scalar INT constant with exact steps == max_steps (near_pct = 100 vs limit == 0 on slots/containers/strings)!
+  ns[94] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 42};
+  ns[95] = AG_Node.{kind = AG_TAG_CONSTANT, type = 11, a = 94}; cstate[95] = 2;
+  n_i1 := EVE_cache_save_const_c(ns[..], ts[0..<24], st[..], 95, 200000, 0, 1, 0, 0, 0, 0, blob[..]);
+  ns[96] = AG_Node.{type = 11}; ns[97] = AG_Node.{kind = AG_TAG_CONSTANT, type = 11, a = 96};
+  mem[0].slot_limit = 0; st[0].steps = 0;
+  #assert !EVE_cache_load_const_c(ns[..], ts[0..<24], st[..], 97, blob[0..<n_i1]);
+  mem[0].slot_limit = EVM_MAX_SLOTS;
+  n_i2 := EVE_cache_save_const_c(ns[..], ts[0..<24], st[..], 95, 200000, 0, 0, 1, 0, 0, 0, blob[..]);
+  mem[0].container_limit = 0;
+  #assert !EVE_cache_load_const_c(ns[..], ts[0..<24], st[..], 97, blob[0..<n_i2]);
+  mem[0].container_limit = EVM_MAX_CONTAINERS;
+  n_i3 := EVE_cache_save_const_c(ns[..], ts[0..<24], st[..], 95, 200000, 0, 0, 0, 1, 0, 0, blob[..]);
+  mem[0].string_limit = 0;
+  #assert !EVE_cache_load_const_c(ns[..], ts[0..<24], st[..], 97, blob[0..<n_i3]);
+  mem[0].string_limit = EVM_MAX_STRING_LIVE;
+  // Exact d_steps == max_steps - steps (200000 == 1000000 - 800000, with near_pct = 101? No: 200000 == 300000 - 100000? 200000/300000=66% <= 75% -> max_steps=300000, steps=100000 => 100000+200000=300000 > 75%; with near_pct=100, <100% passes? 300000>=300000 fails! With near_pct=100 & d_steps=200000, steps=799999, max_steps=1000000 -> 999999 < 1000000 passes, 800001 fails; with max_steps=0 & steps=0, d_steps=0 via forged blob!):
+  for k: 8..<64 { blob[k] = 0; } // d_steps = 0!
+  st[0].steps = 500; st[0].max_steps = 500; // steps == max_steps AND d_steps == max_steps - steps (0) AND near_pct(500, 500, 75) -> set max_steps=0, steps=0 so near_pct(0, 0) is false!
+  st[0].steps = 0; st[0].max_steps = 0;
+  #assert EVE_cache_load_const_c(ns[..], ts[0..<24], st[..], 97, blob[0..<n_i3]);
+  // Also steps = 10, d_steps = 200000, max_steps = 300000 with near_pct = 100 (210000 < 300000 passes; if max_steps - steps became +, 200000 > 300010 is false, wait: steps = 150000, d_steps = 200000, max_steps = 300000 -> 200000 > 150000 rejects, whereas 300000 + 150000 = 450000 ADMITS if - became +!!):
+  n_i0 := EVE_cache_save_const_c(ns[..], ts[0..<24], st[..], 95, 200000, 0, 0, 0, 0, 0, 0, blob[..]);
+  mem[0].near_pct = 100; st[0].steps = 150000; st[0].max_steps = 300000;
+  #assert !EVE_cache_load_const_c(ns[..], ts[0..<24], st[..], 97, blob[0..<n_i0]);
+  st[0].max_steps = 0xFFFFFFFFFFFFFFF0; st[0].steps = 32;
+  #assert EVE_cache_load_const_c(ns[..], ts[0..<24], st[..], 97, blob[0..<n_i0]);
+
+  // Scalar top-level EVE_test_clone_c, EVE_test_assign_c, EVE_test_contains_view_c MUST charge 0 traversal_work!
+  st[0].traversal_work = 0; st[0].failed = false;
+  sc_v := EVE_test_clone_c(ns[..], ts[0..<24], st[..], EVM_Val.{type = 11, bits = 7});
+  sc_dst := [1]EVM_Val.[EVM_Val.{type = 11, bits = 1}];
+  EVE_test_assign_c(ns[..], ts[0..<24], st[..], sc_dst[..], sc_v);
+  #assert !EVE_test_contains_view_c(ns[..], ts[0..<24], st[..], sc_v) && st[0].traversal_work == 0 && sc_dst[0].bits == 7;
+
+  // EVE_probe_scalar_proc_c: 2-arg proc sub2(a, b) { a = a; return a - b; } with loc_top = 1 & lent=false check
+  ns[100] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 11, next = 101};
+  ns[101] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 11};
+  ns[102] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 11};
+  ns[103] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 11};
+  ns[104] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EVO_TOK_MINUS, type = 11, a = 102, b = 103};
+  ns[105] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EVO_TOK_PLUS_EQ, c = 102, a = 102, next = 106};
+  ns[106] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 104};
+  ns[107] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 105};
+  ns[108] = AG_Node.{kind = AG_TAG_PROC, name = "sub2", type = 11, head = 100, b = 107};
+  st[0].max_steps = 1000; st[0].steps = 0; st[0].loc_top = 1; sres[108] = 0;
+  pargs := [2]EVM_Val.[EVM_Val.{type = 11, bits = 30}, EVM_Val.{type = 11, bits = 12}];
+  prv := EVE_probe_scalar_proc_c(ns[..], ts[0..<24], st[..], 108, pargs[..]);
+  #assert !st[0].failed && prv.type == 11 && prv.bits == 48 && sres[108] == 1 && lslots[103] == 2 && st[0].loc_top == 1;
+  st[0].loc_top = 0;
+}

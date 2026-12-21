@@ -48,6 +48,7 @@
 #include "jobs-pass.h"
 #include "trap-elide.h"
 #include "emit-c-pass.h"
+#include "eval-pass.h"
 #else
 #include "proto_importer.h"
 #endif
@@ -176,7 +177,1284 @@ bool idiom_repair(const std::string &text, size_t offset, const char *code, cons
   }
 }
 }  // namespace coax
-#include "eval.cpp"
+// Host C++ bridge to the self-hosted #authority Coax evaluator & counterexample
+// shrinker (coax/lib/compiler/eval/{memory,ops,shrink,lend,state,core,probe,exec}.coax, R25 #34).
+#include "coax.h"
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace coax {
+
+thread_local ActiveEvalMutant g_eval_mutant{};
+
+// Physical graph observation shared with the C envelope's capture helpers (emit_c.cpp).
+static bool transaction_views(Type t) {
+  if (!t) return false;
+  if (t->transaction_presence) return t->transaction_presence == 2;
+  bool yes = t->kind == TypeKind::view && t->length == 0;
+  if (t->kind == TypeKind::array) yes = transaction_views(t->elem);
+  if (t->kind == TypeKind::struct_) for (const auto &f : t->struct_decl->fields) yes = yes || transaction_views(f.type);
+  if (t->kind == TypeKind::optional || t->kind == TypeKind::result) yes = transaction_views(t->elem);
+  if (t->kind == TypeKind::result) yes = yes || transaction_views(t->sum_error);
+  if (t->kind == TypeKind::union_) for (const auto &v : t->union_decl->variants) yes = yes || transaction_views(v.type);
+  t->transaction_presence = yes ? 2 : 1;
+  return yes;
+}
+
+static inline Loc ag_loc_to_loc(coax_t_AG_Loc l) { return {(int32_t)l.line, (int32_t)l.column, (int32_t)l.offset}; }
+static inline coax_t_AG_Loc loc_to_ag_loc(Loc l) { return {l.line, l.col, l.offset}; }
+
+static int64_t lend_mode_env() {
+  const char *s = getenv("COAX_LEND_ARGS");
+  if (!s) return 1;
+  if (strcmp(s, "0") == 0) return 0;
+  if (strcmp(s, "check") == 0) return 2;
+  return 1;
+}
+
+static const ProcDecl *proc_from_input(const CheckInput *inp, int64_t pid) {
+  if (!inp || pid <= 0 || (size_t)pid >= inp->objects.size() || (size_t)pid >= inp->ag_nodes.size()) return nullptr;
+  if (inp->ag_nodes[(size_t)pid].kind != 64u) return nullptr;
+  return static_cast<const ProcDecl *>(inp->objects[(size_t)pid]);
+}
+
+struct EvalArena {
+  std::weak_ptr<CheckInput> weak_input;
+  std::shared_ptr<CtMemory> emit_mem;
+  coax_t_EVM_Mem evm{};
+  zvec<coax_t_EVM_Storage> storages;
+  zvec<coax_t_EVM_Val> slots_buf;
+  zvec<coax_t_EVM_Str> strs;
+  zvec<uint8_t> str_bytes;
+  zvec<coax_t_EVM_Holder> ht;
+  zvec<coax_t_EVM_Val> frozen_vals;
+  int64_t frozen_count = 0, synced_frozen = 0;
+  std::vector<Value *> frozen_ptrs;
+  std::vector<Str> frozen_strs;
+  zvec<uint8_t> const_state, struct_defs, slot_resolved;
+  zvec<int32_t> local_slots;
+  zvec<int64_t> scc_reps;
+  bool scc_from_trap_elide = false;
+  std::vector<int32_t> run_expr_ids, assert_decl_ids;
+
+  ~EvalArena() {
+    if (emit_mem) emit_mem->clear_cycles();
+  }
+
+  void ensure_capacities(uint64_t want_slots, uint64_t want_containers) {
+    const size_t min_cont = (size_t)evm.storage_bump + (size_t)std::min<uint64_t>(want_containers, 4194304ull) + 1024;
+    if (storages.size() < min_cont) {
+      zvec<coax_t_EVM_Storage> next(std::max<size_t>(min_cont, storages.size() * 2));
+      if (!storages.empty() && evm.storage_bump > 0)
+        memcpy(next.data(), storages.data(), std::min<size_t>((size_t)evm.storage_bump, storages.size()) * sizeof(coax_t_EVM_Storage));
+      storages.swap(next);
+    }
+    const uint64_t capped_slots = std::min<uint64_t>(want_slots, 67108864ull);
+    const size_t mult = capped_slots <= (1ull << 20) ? 4 : 2;
+    const size_t min_slots = (size_t)evm.slot_bump + (size_t)capped_slots * mult + 4096;
+    if (slots_buf.size() < min_slots) {
+      zvec<coax_t_EVM_Val> next(std::max<size_t>(min_slots, slots_buf.size() * 2));
+      if (!slots_buf.empty() && evm.slot_bump > 0)
+        memcpy(next.data(), slots_buf.data(), std::min<size_t>((size_t)evm.slot_bump, slots_buf.size()) * sizeof(coax_t_EVM_Val));
+      slots_buf.swap(next);
+    }
+    const size_t min_strs = (size_t)evm.str_bump + 262144;
+    if (strs.size() < min_strs) {
+      zvec<coax_t_EVM_Str> next(std::max<size_t>(min_strs, strs.size() * 2));
+      if (!strs.empty() && evm.str_bump > 0)
+        memcpy(next.data(), strs.data(), std::min<size_t>((size_t)evm.str_bump, strs.size()) * sizeof(coax_t_EVM_Str));
+      strs.swap(next);
+    }
+    const size_t min_sbytes = (size_t)evm.str_byte_bump + (size_t)CB_string_live_limit() + 65536;
+    if (str_bytes.size() < min_sbytes) {
+      zvec<uint8_t> next(min_sbytes);
+      if (!str_bytes.empty() && evm.str_byte_bump > 0)
+        memcpy(next.data(), str_bytes.data(), std::min<size_t>((size_t)evm.str_byte_bump, str_bytes.size()));
+      str_bytes.swap(next);
+    }
+  }
+
+  void sync_from_ct_memory(const CtMemory *m) {
+    evm.slot_limit = m->slot_limit;
+    evm.container_limit = m->container_limit;
+    evm.string_limit = CB_string_live_limit();
+    evm.near_pct = capacity_near_percent();
+    evm.peak_slots = m->peak_slots;
+    evm.peak_containers = m->peak_containers;
+    evm.string_peak_bytes = m->string_peak_bytes;
+    evm.at_peak_slots = m->at_peak_slots;
+    evm.snapshot_from = m->snapshot_from;
+    ensure_capacities(m->slot_limit, m->container_limit);
+  }
+
+  void sync_to_ct_memory(CtMemory *m, const File *file = nullptr) const {
+    const CheckInput *inp = file ? file->check_input.get() : nullptr;
+    std::shared_ptr<CheckInput> locked;
+    if (!inp) { locked = weak_input.lock(); inp = locked.get(); }
+    m->slots = evm.slots;
+    m->containers = evm.containers;
+    m->string_bytes = evm.string_bytes;
+    m->peak_slots = evm.peak_slots;
+    m->peak_containers = evm.peak_containers;
+    m->string_peak_bytes = evm.string_peak_bytes;
+    m->at_peak_slots = evm.at_peak_slots;
+    m->snapshot_from = evm.snapshot_from;
+    m->at_peak.clear();
+    for (int64_t i = 0; i < evm.at_peak_count && i < 5; i++) {
+      const auto &h = evm.at_peak.e[i];
+      m->at_peak.push_back({ag_loc_to_loc(h.origin), proc_from_input(inp, h.proc_id), h.slots, h.storages});
+    }
+    m->at_failure.clear();
+    for (int64_t i = 0; i < evm.at_failure_count && i < 5; i++) {
+      const auto &h = evm.at_failure.e[i];
+      m->at_failure.push_back({ag_loc_to_loc(h.origin), proc_from_input(inp, h.proc_id), h.slots, h.storages});
+    }
+  }
+
+  void reset_peaks(CtMemory *m) noexcept {
+    evm.slot_limit = m->slot_limit;
+    evm.container_limit = m->container_limit;
+    evm.string_limit = CB_string_live_limit();
+    evm.near_pct = capacity_near_percent();
+    EVE_mem_reset_peaks_c({&evm, 1}, {storages.data(), (int64_t)storages.size()}, {ht.data(), (int64_t)ht.size()});
+    try { sync_to_ct_memory(m, nullptr); } catch (...) {}
+  }
+
+  void release_file_roots(CtMemory *m) noexcept {
+    for (int64_t i = 0; i < frozen_count; i++) {
+      const auto fv = frozen_vals[(size_t)i];
+      if (fv.agg_id > 0)
+        EVE_mem_dec_storage_c({&evm, 1}, {storages.data(), (int64_t)storages.size()},
+                              {slots_buf.data(), (int64_t)slots_buf.size()}, {strs.data(), (int64_t)strs.size()}, fv.agg_id);
+      if (fv.str_id > 0)
+        EVE_mem_dec_str_c({&evm, 1}, {strs.data(), (int64_t)strs.size()}, fv.str_id);
+      frozen_vals[(size_t)i] = {};
+    }
+    frozen_count = 0;
+    synced_frozen = 0;
+    m->slots = evm.slots;
+    m->containers = evm.containers;
+    m->string_bytes = evm.string_bytes;
+    m->live_count = (uint64_t)evm.live_count;
+  }
+
+  void clear_cycles(CtMemory *m) noexcept {
+    EVE_mem_clear_cycles_c({&evm, 1}, {storages.data(), (int64_t)storages.size()},
+                           {slots_buf.data(), (int64_t)slots_buf.size()}, {strs.data(), (int64_t)strs.size()});
+    m->slots = evm.slots;
+    m->containers = evm.containers;
+    m->string_bytes = evm.string_bytes;
+    m->live_count = (uint64_t)evm.live_count;
+  }
+
+  std::shared_ptr<CtStorage> make_emit_storage() {
+    CtStorage *raw = new CtStorage(emit_mem);
+    std::shared_ptr<CtStorage> res(raw, [mem = emit_mem](CtStorage *p) { mem->dispose(p); });
+    emit_mem->remember(res);
+    return res;
+  }
+
+  Value materialize_val(const File *file, const coax_t_EVM_Val &v) {
+    Type t = file_ag_type(file, v.type);
+    Value out;
+    out.type = t;
+    switch (t->kind) {
+      case TypeKind::integer: case TypeKind::bool_: case TypeKind::enum_:
+        out.bits = v.bits;
+        return out;
+      case TypeKind::floating:
+        memcpy(&out.f, &v.f_bits, 8);
+        if (t == &T_F32) out.f = (double)(float)out.f;
+        return out;
+      case TypeKind::string_: {
+        if (v.str_id < 0) {
+          const auto &sn = file_ag_nodes(file).data[(size_t)(-v.str_id)];
+          out.s = Str{sn.name.count ? sn.name.data + v.offset : "", (int32_t)v.count};
+        } else if (v.str_id > 0) {
+          const auto &hs = strs[(size_t)v.str_id];
+          const int64_t off = hs.off + v.offset, n = v.count;
+          auto st = std::make_shared<CtString>(emit_mem, (size_t)n + 1);
+          if (n > 0) memcpy(st->bytes.get(), str_bytes.data() + off, (size_t)n);
+          st->bytes[(size_t)n] = 0;
+          out.s = Str{st->bytes.get(), (int32_t)n};
+          out.string_owner = std::move(st);
+        } else {
+          out.s = Str{"", 0};
+        }
+        return out;
+      }
+      case TypeKind::struct_: case TypeKind::array: {
+        auto agg = make_emit_storage();
+        if (v.agg_id > 0) {
+          const auto &sn = storages[(size_t)v.agg_id];
+          agg->reserve((size_t)sn.len);
+          for (int64_t i = 0; i < sn.len; i++) agg->push_back(materialize_val(file, slots_buf[(size_t)(sn.off + i)]));
+        }
+        out.agg = std::move(agg);
+        return out;
+      }
+      case TypeKind::union_: case TypeKind::result: case TypeKind::optional: {
+        out.sum_tag = v.sum_tag;
+        if (v.agg_id > 0 && storages[(size_t)v.agg_id].len > 0) {
+          auto agg = make_emit_storage();
+          agg->reserve(1);
+          agg->push_back(materialize_val(file, slots_buf[(size_t)storages[(size_t)v.agg_id].off]));
+          out.agg = std::move(agg);
+        }
+        return out;
+      }
+      default:
+        return out;
+    }
+  }
+  void sync_expr_from_ag(File *file, Expr *e) {
+    if (!e || e->ck_id <= 0) return;
+    const auto &an = file_ag_nodes(file).data[(size_t)e->ck_id];
+    e->type = file_ag_type(file, an.type);
+    e->lhs = e->rhs = e->third = nullptr;
+    e->negative = false;
+    switch (an.kind) {
+      case 16u: e->kind = ExprKind::int_lit; e->int_value = an.value; break;
+      case 18u: e->kind = ExprKind::bool_lit; e->int_value = an.value; break;
+      case 32u: e->kind = ExprKind::enum_value; e->int_value = an.value; break;
+      case 17u: e->kind = ExprKind::float_lit; memcpy(&e->float_value, &an.floating, 8); break;
+      case 19u:
+        e->kind = ExprKind::string_lit;
+        if (an.ct_id >= 0 && (size_t)an.ct_id < frozen_strs.size()) e->text = frozen_strs[(size_t)an.ct_id];
+        break;
+      case 33u:
+        e->kind = ExprKind::ct_value;
+        if (an.ct_id >= 0 && (size_t)an.ct_id < frozen_ptrs.size()) e->ct = frozen_ptrs[(size_t)an.ct_id];
+        break;
+      default: break;
+    }
+  }
+
+  void sync_ast_after_eval(File *file) {
+    if (!file || !file->check_input) return;
+    while (synced_frozen < frozen_count) {
+      const coax_t_EVM_Val &fv = frozen_vals[(size_t)synced_frozen];
+      Value mat = materialize_val(file, fv);
+      if (mat.type == &T_STRING) {
+        frozen_strs.push_back(mat.s);
+        if (mat.string_owner) {
+          file->frozen_values.push_back(std::make_unique<Value>(std::move(mat)));
+          frozen_ptrs.push_back(file->frozen_values.back().get());
+        } else {
+          frozen_ptrs.push_back(nullptr);
+        }
+      } else {
+        frozen_strs.push_back({});
+        file->frozen_values.push_back(std::make_unique<Value>(std::move(mat)));
+        frozen_ptrs.push_back(file->frozen_values.back().get());
+      }
+      ++synced_frozen;
+    }
+    for (StructDecl *d : file->structs) {
+      if (!d || d->ck_id <= 0 || (size_t)d->ck_id >= struct_defs.size()) continue;
+      const uint8_t st = struct_defs[(size_t)d->ck_id];
+      if (st == 2 && d->defaults != 2) {
+        for (Field &f : d->fields) if (f.init && f.init->ck_id > 0) sync_expr_from_ag(file, f.init);
+      }
+      d->defaults = st;
+    }
+    for (ConstDecl *c : file->constants) {
+      if (!c || c->ck_id <= 0 || (size_t)c->ck_id >= const_state.size()) continue;
+      const uint8_t st = const_state[(size_t)c->ck_id];
+      if (st == 2 && c->evaluated != 2 && c->expr && c->expr->ck_id > 0) sync_expr_from_ag(file, c->expr);
+      c->evaluated = st;
+    }
+    const auto nodes = file_ag_nodes(file);
+    for (int32_t eid : run_expr_ids) {
+      if (eid > 0 && eid < nodes.count && nodes.data[(size_t)eid].kind != 24u) {
+        if (Expr *e = static_cast<Expr *>(file_ag_object(file, eid))) {
+          if (e->kind == ExprKind::run) sync_expr_from_ag(file, e);
+        }
+      }
+    }
+  }
+
+  void refresh_scc(const File *file) {
+    if (!file || scc_from_trap_elide || !file->trap_elide) return;
+    scc_from_trap_elide = true;
+    std::fill(scc_reps.begin(), scc_reps.end(), 0);
+    for (const auto &[p, rep] : file->trap_elide->scc_rep) {
+      if (p && rep && p->ck_id > 0 && rep->ck_id > 0 && (size_t)p->ck_id < scc_reps.size())
+        scc_reps[(size_t)p->ck_id] = rep->ck_id;
+    }
+  }
+};
+
+CtStorage::CtStorage(std::shared_ptr<CtMemory> memory)
+    : std::vector<Value, CtAllocator<Value>>(CtAllocator<Value>(memory)), owner(std::move(memory)) {}
+CtStorage::~CtStorage() { owner->forget(this); owner->release_container(); }
+
+CtString::CtString(std::shared_ptr<CtMemory> memory, size_t n)
+    : owner(std::move(memory)), size(n) {
+  owner->take_string(size);
+  try { bytes.reset(new char[size]); }
+  catch (...) { owner->release_string(size); throw; }
+}
+CtString::~CtString() { owner->release_string(size); }
+
+void CtMemory::dispose(CtStorage *storage) noexcept {
+  storage->pending_next = pending;
+  pending = storage;
+  if (draining) return;
+  draining = true;
+  while (pending) {
+    CtStorage *next = pending;
+    pending = next->pending_next;
+    delete next;
+  }
+  draining = false;
+}
+
+void CtMemory::remember(const std::shared_ptr<CtStorage> &storage) { remember(storage.get()); }
+void CtMemory::remember(CtStorage *s) noexcept {
+  s->live_prev = nullptr;
+  s->live_next = live;
+  if (live) live->live_prev = s;
+  live = s;
+  s->linked = true;
+  ++live_count;
+}
+void CtMemory::forget(CtStorage *s) noexcept {
+  if (!s->linked) return;
+  if (s->live_prev) s->live_prev->live_next = s->live_next;
+  else live = s->live_next;
+  if (s->live_next) s->live_next->live_prev = s->live_prev;
+  s->linked = false;
+  --live_count;
+}
+void CtMemory::clear_cycles() noexcept {
+  std::vector<std::shared_ptr<CtStorage>> all;
+  try { all.reserve(live_count); } catch (...) {}
+  for (CtStorage *s = live; s; s = s->live_next)
+    if (auto storage = s->weak_from_this().lock()) all.push_back(std::move(storage));
+  for (auto &storage : all) storage->clear();
+  if (arena) arena->clear_cycles(this);
+}
+File::~File() {
+  ag_pop_file(this);
+  if (ct_memory) {
+    if (ct_memory->arena) ct_memory->arena->release_file_roots(ct_memory.get());
+    ct_memory->clear_cycles();
+  }
+}
+
+std::vector<CtMemory::Holder> CtMemory::holders(bool by_storages, uint64_t request) const {
+  std::map<int32_t, Holder> at;
+  if (request && where) {
+    Holder &h = at[where->offset];
+    h.origin = *where;
+    h.proc = active && !active->empty() ? active->back() : nullptr;
+    if (by_storages) h.storages += request; else h.slots += request;
+  }
+  for (const CtStorage *s = live; s; s = s->live_next) {
+    Holder &h = at[s->origin.offset];
+    h.origin = s->origin;
+    if (!h.proc) h.proc = s->origin_proc;
+    h.slots += s->capacity();
+    h.storages++;
+    if (s->stand_in) {
+      const CtStandIn *stand = static_cast<const CtStandIn *>(s);
+      h.slots += stand->slots;
+      h.storages += stand->storages;
+    }
+  }
+  std::vector<Holder> out;
+  for (auto &[offset, h] : at) out.push_back(h);
+  std::stable_sort(out.begin(), out.end(), [by_storages](const Holder &a, const Holder &b) {
+    return by_storages ? a.storages > b.storages : a.slots > b.slots;
+  });
+  if (out.size() > CAPACITY_TOP) out.resize(CAPACITY_TOP);
+  return out;
+}
+
+void CtMemory::reset_peaks() noexcept {
+  if (arena) { arena->reset_peaks(this); return; }
+  peak_slots = slots;
+  peak_containers = containers;
+  string_peak_bytes = string_bytes;
+  at_peak.clear();
+  at_failure.clear();
+  at_peak_slots = 0;
+  snapshot_from = 0;
+  if (capacity_near(slots, slot_limit)) {
+    try { at_peak = holders(false, 0); at_peak_slots = slots; } catch (...) {}
+  }
+}
+
+uint64_t CtMemory::snapshot_threshold() const {
+  uint64_t lo = 0, hi = slot_limit;
+  while (lo < hi) { const uint64_t mid = lo + (hi - lo) / 2; if (capacity_near(mid, slot_limit)) hi = mid; else lo = mid + 1; }
+  return lo ? lo : 1;
+}
+
+bool CtMemory::admits_quietly(uint64_t containers_wanted, uint64_t slots_wanted) const {
+  if (!CB_admit(containers, containers_wanted, container_limit) || !CB_admit(slots, slots_wanted, slot_limit)) return false;
+  const uint64_t peak = slots + slots_wanted;
+  return peak <= peak_slots || peak < (snapshot_from ? snapshot_from : snapshot_threshold());
+}
+
+void CtMemory::take_slots(size_t n) {
+  if (!CB_admit(slots, n, slot_limit)) {
+    try { at_failure = holders(false, n); } catch (...) { at_failure.clear(); }
+    throw CtLimit{"value slots", slots + (uint64_t)n, slot_limit};
+  }
+  slots += n;
+  if (slots > peak_slots) {
+    peak_slots = slots;
+    if (!snapshot_from) snapshot_from = snapshot_threshold();
+    if (peak_slots >= snapshot_from) {
+      try { at_peak = holders(false, n); at_peak_slots = peak_slots; } catch (...) {}
+      snapshot_from = peak_slots + std::max<uint64_t>(slot_limit / 32, 1);
+    }
+  }
+}
+
+void CtMemory::take_string(size_t n) {
+  if (!CB_admit(string_bytes, n, CB_string_live_limit())) throw CtStringLimit{};
+  string_bytes += n;
+  if (string_bytes > string_peak_bytes) string_peak_bytes = string_bytes;
+}
+
+void CtMemory::take_container() {
+  if (!CB_admit(containers, 1, container_limit)) {
+    try { at_failure = holders(true, 1); } catch (...) { at_failure.clear(); }
+    throw CtLimit{"arrays and structs", containers + 1, container_limit};
+  }
+  ++containers;
+  if (containers > peak_containers) peak_containers = containers;
+}
+bool has_call(const Expr *e) {
+  if (!e) return false;
+  if (e->ck_id > 0) {
+    if (const File *f = ag_active_file()) {
+      const auto nodes = file_ag_nodes(f);
+      if (e->ck_id < nodes.count) {
+        thread_local std::vector<int64_t> stk;
+        if (stk.size() < (size_t)nodes.count + 16) stk.resize((size_t)nodes.count + 16);
+        return EVE_has_call_c(nodes, e->ck_id, {stk.data(), (int64_t)stk.size()});
+      }
+    }
+  }
+  if (e->kind == ExprKind::call) return true;
+  if (has_call(e->lhs) || has_call(e->rhs) || has_call(e->third)) return true;
+  for (const Expr *a : e->args) if (has_call(a)) return true;
+  for (const FieldInit &f : e->fields) if (has_call(f.value)) return true;
+  return false;
+}
+
+static void compute_fallback_scc(const File *file, zvec<int64_t> *scc_reps) {
+  if (!file || file->procs.count <= 0) return;
+  const size_t n = (size_t)file->procs.count;
+  std::unordered_map<const ProcDecl *, size_t> idx_of;
+  for (size_t i = 0; i < n; i++) if (file->procs[(int32_t)i]) idx_of[file->procs[(int32_t)i]] = i;
+  std::vector<std::vector<size_t>> adj(n);
+  for (size_t i = 0; i < n; i++) {
+    const ProcDecl *p = file->procs[(int32_t)i];
+    if (!p || !p->body) continue;
+    std::function<void(const Expr *)> we;
+    std::function<void(const Stmt *)> ws;
+    we = [&](const Expr *e) {
+      if (!e) return;
+      if (e->proc) { auto it = idx_of.find(e->proc); if (it != idx_of.end()) adj[i].push_back(it->second); }
+      we(e->lhs); we(e->rhs); we(e->third);
+      for (const Expr *a : e->args) we(a);
+      for (const FieldInit &f : e->fields) we(f.value);
+    };
+    ws = [&](const Stmt *s) {
+      if (!s) return;
+      we(s->expr); we(s->expr2); we(s->target);
+      for (const Expr *d : s->decreases) we(d);
+      for (const ContractClause &inv : s->invariants) we(inv.expr);
+      for (const Stmt *c : s->body) ws(c);
+      ws(s->then_); ws(s->else_);
+      for (const SwitchCase *arm : s->cases) { we(arm->enum_pattern); ws(arm->body); }
+    };
+    for (const ContractClause &c : p->contracts) we(c.expr);
+    for (const Expr *d : p->decreases) we(d);
+    ws(p->body);
+  }
+  std::vector<int32_t> dfn(n, -1), low(n, 0), stk;
+  std::vector<uint8_t> on_stk(n, 0);
+  int32_t timer = 0;
+  std::function<void(size_t)> dfs = [&](size_t u) {
+    dfn[u] = low[u] = timer++;
+    stk.push_back((int32_t)u);
+    on_stk[u] = 1;
+    for (size_t v : adj[u]) {
+      if (dfn[v] < 0) { dfs(v); low[u] = std::min(low[u], low[v]); }
+      else if (on_stk[v]) low[u] = std::min(low[u], dfn[v]);
+    }
+    if (low[u] == dfn[u]) {
+      std::vector<size_t> comp;
+      for (;;) {
+        size_t w = (size_t)stk.back(); stk.pop_back(); on_stk[w] = 0;
+        comp.push_back(w);
+        if (w == u) break;
+      }
+      const int64_t rep_id = file->procs[(int32_t)comp[0]]->ck_id;
+      if (rep_id > 0) {
+        for (size_t m : comp) {
+          const int32_t pid = file->procs[(int32_t)m]->ck_id;
+          if (pid > 0 && (size_t)pid < scc_reps->size()) (*scc_reps)[(size_t)pid] = rep_id;
+        }
+      }
+    }
+  };
+  for (size_t i = 0; i < n; i++) if (dfn[i] < 0) dfs(i);
+}
+
+static EvalArena *ensure_eval_arena(File *file) {
+  if (!file || !file->ct_memory) return nullptr;
+  if (!file->ct_memory->arena) {
+    auto a = std::make_shared<EvalArena>();
+    coax_default_t_EVM_Mem(&a->evm);
+    a->weak_input = file->check_input;
+    a->emit_mem = std::make_shared<CtMemory>();
+    a->emit_mem->slot_limit = UINT64_MAX;
+    a->emit_mem->container_limit = UINT64_MAX;
+    const size_t nc = (size_t)std::max<int64_t>(file_ag_node_count(file), 16);
+    a->ht = zvec<coax_t_EVM_Holder>(std::max<size_t>(4096, std::min<size_t>(nc * 2, 65536)));
+    a->frozen_vals = zvec<coax_t_EVM_Val>(nc + 256);
+    a->const_state = zvec<uint8_t>(nc);
+    a->struct_defs = zvec<uint8_t>(nc);
+    a->slot_resolved = zvec<uint8_t>(nc);
+    a->local_slots = zvec<int32_t>(nc);
+    a->scc_reps = zvec<int64_t>(nc);
+    const auto nodes = file_ag_nodes(file);
+    for (int64_t id = 1; id < nodes.count; id++) {
+      if (nodes.data[(size_t)id].kind == 24u) a->run_expr_ids.push_back((int32_t)id);
+    }
+    if (nodes.count > 1) {
+      for (int64_t d = nodes.data[1].head; d > 0 && d < nodes.count; d = nodes.data[(size_t)d].next) {
+        if (nodes.data[(size_t)d].kind == 75u) a->assert_decl_ids.push_back((int32_t)d);
+      }
+    }
+    if (file->trap_elide) a->refresh_scc(file);
+    else compute_fallback_scc(file, &a->scc_reps);
+    file->ct_memory->arena = std::move(a);
+  }
+  EvalArena *a = file->ct_memory->arena.get();
+  a->refresh_scc(file);
+  a->sync_from_ct_memory(file->ct_memory.get());
+  return a;
+}
+
+struct EvalScratch {
+  zvec<coax_t_EVE_Local> locals = zvec<coax_t_EVE_Local>(65536);
+  zvec<coax_t_EVM_Val> old_vals = zvec<coax_t_EVM_Val>(8192);
+  zvec<coax_t_EVE_DecVal> dec_vals = zvec<coax_t_EVE_DecVal>(4096);
+  zvec<coax_t_AG_Loc> calls = zvec<coax_t_AG_Loc>(128);
+  zvec<int64_t> active_procs = zvec<int64_t>(256);
+  zvec<coax_t_EVE_OpenCost> open_costs = zvec<coax_t_EVE_OpenCost>(256);
+  zvec<coax_t_EVE_CostRow> costs;
+  zvec<int64_t> prof_frames = zvec<int64_t>(256);
+  zvec<coax_t_EVE_ProfRow> prof_rows;
+  zvec<int64_t> executed, committed;
+  zvec<coax_t_EVE_OptNote> notes = zvec<coax_t_EVE_OptNote>(4096);
+  zvec<uint8_t> text_buf = zvec<uint8_t>(1 << 20);
+  zvec<coax_t_EVE_TxLog> tx_logs = zvec<coax_t_EVE_TxLog>(65536);
+  zvec<coax_t_EVE_TxSeen> tx_seen = zvec<coax_t_EVE_TxSeen>(65536);
+  zvec<coax_t_EVE_TxWork> tx_work = zvec<coax_t_EVE_TxWork>(65536);
+  zvec<coax_t_EVE_LentCheck> lent_checks = zvec<coax_t_EVE_LentCheck>(8192);
+  zvec<int64_t> ast_stack;
+  std::vector<int64_t> workers64;
+
+  coax_t_EVE_State make_state(File *file, EvalArena *a, uint64_t max_steps, uint64_t trav_lim, bool quiet, bool profile) {
+    const size_t nc = (size_t)std::max<int64_t>(file_ag_node_count(file), 64);
+    const size_t pc = (size_t)std::max<int32_t>(file ? file->procs.count : 0, 0) + 128;
+    if (costs.size() < std::max<size_t>(nc, 4096)) costs = zvec<coax_t_EVE_CostRow>(std::max<size_t>(nc, 4096));
+    if (prof_rows.size() < pc) prof_rows = zvec<coax_t_EVE_ProfRow>(pc);
+    if (executed.size() < pc) executed = zvec<int64_t>(pc);
+    if (committed.size() < pc) committed = zvec<int64_t>(pc);
+    if (ast_stack.size() < nc + 256) ast_stack = zvec<int64_t>(nc + 256);
+    workers64.assign(g_worker_schedule.begin(), g_worker_schedule.end());
+
+    coax_t_EVE_State st{};
+    coax_default_t_EVE_State(&st);
+    st.mem = {&a->evm, 1};
+    st.storages = {a->storages.data(), (int64_t)a->storages.size()};
+    st.slots_buf = {a->slots_buf.data(), (int64_t)a->slots_buf.size()};
+    st.strs = {a->strs.data(), (int64_t)a->strs.size()};
+    st.str_bytes = {a->str_bytes.data(), (int64_t)a->str_bytes.size()};
+    st.ht = {a->ht.data(), (int64_t)a->ht.size()};
+    st.frozen_vals = {a->frozen_vals.data(), (int64_t)a->frozen_vals.size()};
+    st.frozen_count = {&a->frozen_count, 1};
+    st.const_state = {a->const_state.data(), (int64_t)a->const_state.size()};
+    st.struct_defs = {a->struct_defs.data(), (int64_t)a->struct_defs.size()};
+    st.slot_resolved = {a->slot_resolved.data(), (int64_t)a->slot_resolved.size()};
+    st.local_slots = {a->local_slots.data(), (int64_t)a->local_slots.size()};
+    st.scc_reps = {a->scc_reps.data(), (int64_t)a->scc_reps.size()};
+    st.workers = {workers64.data(), (int64_t)workers64.size()};
+    st.src_text = {file && file->src ? file->src->text.data() : nullptr, file && file->src ? (int64_t)file->src->text.size() : 0};
+    st.locals = {locals.data(), (int64_t)locals.size()};
+    st.old_vals = {old_vals.data(), (int64_t)old_vals.size()};
+    st.dec_vals = {dec_vals.data(), (int64_t)dec_vals.size()};
+    st.calls = {calls.data(), (int64_t)calls.size()};
+    st.active_procs = {active_procs.data(), (int64_t)active_procs.size()};
+    st.open_costs = {open_costs.data(), (int64_t)open_costs.size()};
+    st.costs = {costs.data(), (int64_t)costs.size()};
+    st.prof_frames = {prof_frames.data(), (int64_t)prof_frames.size()};
+    st.prof_rows = {prof_rows.data(), (int64_t)prof_rows.size()};
+    st.executed = {executed.data(), (int64_t)executed.size()};
+    st.committed = {committed.data(), (int64_t)committed.size()};
+    st.notes = {notes.data(), (int64_t)notes.size()};
+    st.text_buf = {text_buf.data(), (int64_t)text_buf.size()};
+    st.tx_logs = {tx_logs.data(), (int64_t)tx_logs.size()};
+    st.tx_seen = {tx_seen.data(), (int64_t)tx_seen.size()};
+    st.tx_work = {tx_work.data(), (int64_t)tx_work.size()};
+    st.lent_checks = {lent_checks.data(), (int64_t)lent_checks.size()};
+    st.ast_stack = {ast_stack.data(), (int64_t)ast_stack.size()};
+    st.max_steps = max_steps;
+    st.traversal_limit = trav_lim;
+    st.shrink_steps = g_shrink_steps;
+    st.no_shrink = g_no_shrink;
+    st.opt_notes = g_opt_notes;
+    st.lend_mode = lend_mode_env();
+    st.eval_workers = g_eval_worker_count;
+    st.eval_rev_workers = g_eval_reverse_workers;
+    st.quiet = quiet;
+    st.profile = profile;
+    st.mutant = {g_eval_mutant.kind, g_eval_mutant.node_id, g_eval_mutant.op, g_eval_mutant.proc_id, g_eval_mutant.bits};
+    return st;
+  }
+
+  std::string slice_str(int64_t off, int64_t len) const {
+    if (len <= 0 || off < 0 || (size_t)(off + len) > text_buf.size()) return "";
+    return std::string((const char *)text_buf.data() + off, (size_t)len);
+  }
+};
+static void finish_eval_effects(const File *file, const EvalScratch &sc, const coax_t_EVE_State &st) {
+  if (st.lend_trap_kind != 0) {
+    const SourcePoint at = source_point(file ? file->src : nullptr, ag_loc_to_loc(st.lend_trap_loc));
+    fprintf(stderr, "coax: internal error: an argument passed without a copy %s at %s:%d:%d (COAX_LEND_ARGS=check, #13609)\n",
+            st.lend_trap_kind == 1 ? "was charged differently from its copy" : "changed while its callee ran",
+            at.path.c_str(), at.loc.line, at.loc.col);
+    abort();
+  }
+  if (g_opt_notes && st.note_count > 0 && file && file->src) {
+    const auto nodes = file_ag_nodes(file);
+    auto nname = [&](int64_t id) -> std::string {
+      if (id <= 0 || id >= nodes.count) return "";
+      const auto s = nodes.data[(size_t)id].name;
+      return s.count > 0 ? std::string(s.data, (size_t)s.count) : std::string();
+    };
+    for (int64_t i = 0; i < st.note_count && (size_t)i < sc.notes.size(); i++) {
+      const auto &nt = sc.notes[(size_t)i];
+      const std::string pname = nname(nt.proc_id), tname = nname(nt.twin_id);
+      const std::string cname = nt.caller_id > 0 ? nname(nt.caller_id) : pname;
+      emit_opt_note(file->src, ag_loc_to_loc(nt.loc), "N0401", "ref-of-run", cname,
+                    "compile-time #run delegates '" + pname + "' to #ref_of twin '" + tname + "'");
+    }
+  }
+}
+
+static void print_failure_from_state(const File *file, const EvalScratch &sc, const coax_t_EVE_State &st) {
+  const std::string code = sc.slice_str(st.code_off, st.code_len);
+  const std::string msg = sc.slice_str(st.msg_off, st.msg_len);
+  error_at(file->src, ag_loc_to_loc(st.fail_loc), code.empty() ? "E0400" : code.c_str(), msg);
+  for (int64_t i = st.held_depth; i-- > 0;) {
+    const SourcePoint at = source_point(file->src, ag_loc_to_loc(st.held_calls.e[i]));
+    fprintf(stderr, "  note: compile-time call at %s:%d:%d\n", at.path.c_str(), at.loc.line, at.loc.col);
+  }
+}
+
+static void close_open_site(EvalScratch &sc, coax_t_EVE_State &st) {
+  if (st.site_kind == 0) return;
+  for (int64_t i = 0; i < st.cost_count && (size_t)i < sc.costs.size(); i++) {
+    auto &r = sc.costs[(size_t)i];
+    if (r.key_kind == st.site_kind && r.key_id == st.site_id) {
+      const uint64_t ds = st.steps - st.site_steps, dt = st.traversal_work - st.site_trav;
+      r.steps += ds - std::min(st.site_inner.steps, ds);
+      r.traversal += dt - std::min(st.site_inner.traversal, dt);
+      r.calls++;
+      break;
+    }
+  }
+  st.site_kind = 0;
+  st.site_id = 0;
+}
+
+static CapacityDetail cost_detail_from_state(const File *file, EvalScratch &sc, coax_t_EVE_State &st,
+                                             bool traversal, std::string *top_what = nullptr, bool *top_copies = nullptr) {
+  close_open_site(sc, st);
+  CapacityDetail d;
+  d.src = file->src;
+  d.unit = traversal ? "visits" : "steps";
+  std::vector<std::pair<uint64_t, const coax_t_EVE_CostRow *>> rows;
+  for (int64_t i = 0; i < st.cost_count && (size_t)i < sc.costs.size(); i++) {
+    const auto &r = sc.costs[(size_t)i];
+    if (const uint64_t amount = traversal ? r.traversal : r.steps) rows.push_back({amount, &r});
+  }
+  std::stable_sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+  if (!rows.empty()) {
+    if (top_what) *top_what = sc.slice_str(rows[0].second->what_off, rows[0].second->what_len);
+    if (top_copies) *top_copies = rows[0].second->copies;
+  }
+  for (const auto &[amount, r] : rows) {
+    const std::string raw = sc.slice_str(r->what_off, r->what_len);
+    std::string what = (!raw.empty() && raw[0] == '\'') ? "in " + raw : raw;
+    if (r->calls > 1) what += " (" + std::to_string(r->calls) + (r->copies ? " calls" : " times") + ")";
+    d.consumers.push_back({what, ag_loc_to_loc(r->loc), true, amount});
+    if (d.consumers.size() == CAPACITY_TOP) break;
+  }
+  return d;
+}
+
+static CapacityRefusal steps_capacity_from_state(const File *file, EvalScratch &sc, coax_t_EVE_State &st, bool check, bool own) {
+  std::string top;
+  CapacityDetail det = cost_detail_from_state(file, sc, st, false, &top, nullptr);
+  const uint64_t used = st.steps_exceeded && st.steps_needed > st.steps ? st.steps_needed : st.steps;
+  CapacityRefusal r{"compile-time steps", used, st.max_steps, std::move(det)};
+  if (check)
+    r.detail.fix = (!top.empty() ? "do less work " + std::string(top[0] == '\'' ? "in " : "") + top + ", " : std::string()) +
+                   "split the check, or give it a larger budget with " +
+                   (own ? "a larger #steps N on the check" : "#steps N on the check (or coax test --steps N for every check)");
+  else
+    r.detail.fix = (!top.empty() ? "compute " + top + " at run time or load it as data instead of at compile time, or " : std::string()) +
+                   "raise the compilation's budget with #run_steps N; in the entry file (or --run-steps N)";
+  return r;
+}
+
+static CapacityRefusal traversal_capacity_from_state(const File *file, EvalScratch &sc, coax_t_EVE_State &st, bool check) {
+  std::string top;
+  bool top_copies = false;
+  CapacityDetail det = cost_detail_from_state(file, sc, st, true, &top, &top_copies);
+  const uint64_t used = st.trav_exceeded ? st.traversal_work + 1 : st.traversal_work;
+  CapacityRefusal r{"compile-time traversal work", used, st.traversal_limit, std::move(det)};
+  std::string fix;
+  if (!top.empty() && top_copies)
+    fix = "pass a view, an index or only the fields it needs instead of " + top + " by value";
+  else if (!top.empty())
+    fix = "copy fewer whole arrays and structs " + std::string(top[0] == '\'' ? "in " : "") + top +
+          " (pass a view or an index, assign single fields)";
+  else fix = "copy fewer whole arrays and structs (pass a view or an index, assign single fields)";
+  r.detail.fix = fix + (check ? "; or split the check (each check has its own traversal budget), or raise its budget with #traversal N on the check (or --traversal N for every check)"
+                              : "; or raise the compilation's traversal budget with --traversal N");
+  return r;
+}
+
+static CapacityDetail storage_detail_from_holders(const File *file, const std::vector<CtMemory::Holder> &holders, bool slots) {
+  CapacityDetail d;
+  d.src = file->src;
+  d.unit = slots ? "slots" : "arrays and structs";
+  for (const CtMemory::Holder &h : holders) {
+    std::string what = h.storages == 0 ? std::string("requested here")
+                       : std::string(h.storages == 1 ? "1 array or struct" : std::to_string(h.storages) + " arrays and structs") + " made here";
+    if (h.proc) what += " in '" + to_std(h.proc->name) + "'";
+    d.consumers.push_back({what, h.origin, true, slots ? h.slots : h.storages});
+  }
+  capacity_rank(&d.consumers);
+  return d;
+}
+
+static std::string storage_fix_str(const CapacityDetail &d, bool slots, bool check) {
+  std::string where = "the values";
+  if (!d.consumers.empty()) {
+    const SourcePoint at = source_point(d.src, d.consumers[0].loc);
+    where = "the " + std::string(slots ? "array" : "values") + " made at " + at.path + ":" + std::to_string(at.loc.line);
+  }
+  if (check) return "make " + where + " smaller, or split the check so fewer values are live at once (each value slot is one array element or field)";
+  return "make " + where + " smaller, or build the table at run time (or load it as data) instead of at compile time";
+}
+
+static CapacityRefusal storage_capacity_from_state(const File *file, bool slots, uint64_t needed, uint64_t limit, bool check) {
+  CapacityRefusal r{slots ? "compile-time value slots" : "compile-time arrays and structs", needed, limit, {}};
+  r.detail = storage_detail_from_holders(file, file->ct_memory->at_failure, slots);
+  r.detail.fix = storage_fix_str(r.detail, slots, check);
+  return r;
+}
+
+CapacityDetail check_slot_holders(File *file, const std::vector<CtMemory::Holder> &holders) {
+  CapacityDetail d = storage_detail_from_holders(file, holders, true);
+  d.fix = storage_fix_str(d, true, true);
+  return d;
+}
+
+static std::string const_cache_key_for(const File *file, const ConstDecl *root_c, const EvalArena &arena) {
+  if (!file || !file->src || !root_c) return "";
+  const std::string comp = const_cache_compiler_hash();
+  if (comp.empty()) return "";
+  std::unordered_set<const void *> visited;
+  std::vector<std::pair<int32_t, int32_t>> spans;
+  std::vector<std::string> extras;
+  bool ok = true;
+  const int32_t text_sz = (int32_t)file->src->text.size();
+  auto add_span = [&](Loc loc, int32_t end) {
+    if (loc.offset < 0 || end <= loc.offset || end > text_sz) { ok = false; return; }
+    spans.push_back({loc.offset, end});
+  };
+  std::function<void(const Expr *)> walk_e;
+  std::function<void(const Stmt *)> walk_s;
+  std::function<void(const ProcDecl *)> walk_p;
+  std::function<void(Type)> walk_t;
+  walk_t = [&](Type t) {
+    if (!t || !ok || !visited.insert(t).second) return;
+    if (t->kind == TypeKind::array || t->kind == TypeKind::view || t->kind == TypeKind::optional) { walk_t(t->elem); return; }
+    if (t->kind == TypeKind::result) { walk_t(t->elem); walk_t(t->sum_error); return; }
+    if (t->kind == TypeKind::struct_ && t->struct_decl) {
+      const StructDecl *d = t->struct_decl;
+      if (visited.insert(d).second) {
+        if (is_builtin_meta_struct(d)) extras.push_back("meta:" + to_std(d->name));
+        else {
+          const uint8_t defs = (d->ck_id > 0 && (size_t)d->ck_id < arena.struct_defs.size()) ? arena.struct_defs[(size_t)d->ck_id] : d->defaults;
+          if (defs != 2) { ok = false; return; }
+          const StructDecl *src_d = d->origin ? d->origin : d;
+          add_span(src_d->loc, src_d->end);
+        }
+        for (const Field &f : d->fields) { walk_t(f.type); walk_e(f.init); }
+        for (const ContractClause &inv : d->invariants) walk_e(inv.expr);
+      }
+      return;
+    }
+    if (t->kind == TypeKind::enum_ && t->enum_decl) {
+      const EnumDecl *d = t->enum_decl;
+      if (visited.insert(d).second) { add_span(d->loc, d->end); for (const EnumMember &m : d->members) walk_e(m.value); }
+      return;
+    }
+    if (t->kind == TypeKind::union_ && t->union_decl) {
+      const UnionDecl *d = t->union_decl;
+      if (visited.insert(d).second) { add_span(d->loc, d->end); for (const UnionVariant &v : d->variants) walk_t(v.type); }
+      return;
+    }
+  };
+  walk_p = [&](const ProcDecl *p) {
+    if (!p || !ok || !visited.insert(p).second) return;
+    const ProcDecl *src_p = p->origin ? p->origin : p;
+    add_span(src_p->loc, src_p->end);
+    walk_t(p->ret);
+    for (const Param &prm : p->params) walk_t(prm.type);
+    if (p->ref_of && p->ref_of->target) walk_p(p->ref_of->target);
+    for (const ContractClause &c : p->contracts) walk_e(c.expr);
+    for (const Expr *dec : p->decreases) walk_e(dec);
+    walk_s(p->body);
+  };
+  walk_e = [&](const Expr *e) {
+    if (!e || !ok) return;
+    walk_t(e->type);
+    if (e->proc) walk_p(e->proc);
+    if (e->mutation_proc) walk_p(e->mutation_proc);
+    if (e->kind == ExprKind::ident && e->constant) {
+      const ConstDecl *dep = e->constant;
+      if (visited.insert(dep).second) { add_span(dep->loc, dep->end); walk_t(dep->type); walk_e(dep->expr); }
+    }
+    walk_e(e->lhs); walk_e(e->rhs); walk_e(e->third);
+    for (const Expr *a : e->args) walk_e(a);
+    for (const FieldInit &f : e->fields) walk_e(f.value);
+  };
+  walk_s = [&](const Stmt *s) {
+    if (!s || !ok) return;
+    walk_t(s->type);
+    walk_e(s->expr); walk_e(s->expr2); walk_e(s->target);
+    for (const Expr *dec : s->decreases) walk_e(dec);
+    for (const ContractClause &inv : s->invariants) walk_e(inv.expr);
+    for (const Stmt *ch : s->body) walk_s(ch);
+    walk_s(s->then_); walk_s(s->else_);
+    for (const SwitchCase *arm : s->cases) { walk_e(arm->enum_pattern); walk_s(arm->body); }
+  };
+  visited.insert(root_c);
+  add_span(root_c->loc, root_c->end);
+  walk_t(root_c->type);
+  walk_e(root_c->expr);
+  if (!ok) return "";
+  std::sort(spans.begin(), spans.end());
+  spans.erase(std::unique(spans.begin(), spans.end()), spans.end());
+  std::vector<std::string> decl_texts;
+  decl_texts.reserve(spans.size());
+  for (const auto &[lo, hi] : spans) decl_texts.emplace_back(file->src->text.data() + lo, (size_t)(hi - lo));
+  std::sort(decl_texts.begin(), decl_texts.end());
+  decl_texts.erase(std::unique(decl_texts.begin(), decl_texts.end()), decl_texts.end());
+  std::sort(extras.begin(), extras.end());
+  std::string payload = "coax.const-cache.v1\n" + comp + "\n" + to_std(root_c->name) + "\n" + type_name(root_c->type) + "\n";
+  for (const std::string &ex : extras) payload += ex + "\n";
+  for (const std::string &txt : decl_texts) payload += std::to_string(txt.size()) + ":" + txt + "\n";
+  return debug_source_hash(payload);
+}
+bool evaluate(File *file, uint64_t max_steps, uint64_t *used, uint64_t *traversed) {
+  EvalArena *arena = ensure_eval_arena(file);
+  if (!arena) return false;
+  thread_local EvalScratch sc;
+  const uint64_t trav_lim = g_traversal_limit ? g_traversal_limit : CB_traversal_limit();
+  coax_t_EVE_State st = sc.make_state(file, arena, max_steps, trav_lim, false, false);
+  const auto nodes = file_ag_nodes_mut(file);
+  const auto types = file_ag_types(file);
+
+  struct Uses {
+    File *f;
+    EvalArena *a;
+    EvalScratch &sc;
+    coax_t_EVE_State &st;
+    ~Uses() {
+      try {
+        capacity_use("compile-time call depth", "E0403", (uint64_t)st.peak_calls, 64);
+        capacity_use("compile-time dependency depth", "E0403", (uint64_t)st.peak_deps, 64);
+        capacity_use("compile-time steps", "E0400", st.steps, st.max_steps,
+                     capacity_near(st.steps, st.max_steps) ? steps_capacity_from_state(f, sc, st, false, false).detail : CapacityDetail{});
+        capacity_use("compile-time traversal work", "E0400", st.traversal_work, st.traversal_limit,
+                     capacity_near(st.traversal_work, st.traversal_limit) ? traversal_capacity_from_state(f, sc, st, false).detail : CapacityDetail{});
+        if (const auto &m = f->ct_memory) {
+          CapacityDetail slots;
+          if (capacity_near(m->peak_slots, m->slot_limit) && m->at_peak_slots == m->peak_slots) {
+            slots = storage_detail_from_holders(f, m->at_peak, true);
+            slots.fix = storage_fix_str(slots, true, false);
+          }
+          capacity_use("compile-time value slots", "E0400", m->peak_slots, m->slot_limit, slots);
+          capacity_use("compile-time arrays and structs", "E0400", m->peak_containers, m->container_limit);
+          capacity_use("compile-time string bytes", "E0400", m->string_peak_bytes, CB_string_live_limit());
+        }
+      } catch (const std::bad_alloc &) {}
+    }
+  } uses{file, arena, sc, st};
+
+  auto charge = [&](const void *decl, const char *kind, Str name, Loc loc, auto &&work) {
+    DeclCost *cost = g_decl_costs.at(file, decl, kind, name, loc);
+    const uint64_t before = st.steps;
+    { DeclClock clock{cost ? &cost->eval_seconds : nullptr}; work(); }
+    if (cost) cost->eval_steps += st.steps - before;
+  };
+
+  for (StructDecl *d : file->structs) {
+    if (st.failed) break;
+    const StructDecl *o = d->origin ? d->origin : d;
+    charge(o, "struct", o->name, o->loc, [&] { EVE_eval_step_c(nodes, types, {&st, 1}, 1, d->ck_id); });
+  }
+  for (StructDecl *d : file->structs) {
+    if (st.failed) break;
+    EVE_eval_step_c(nodes, types, {&st, 1}, 2, d->ck_id);
+  }
+  for (ConstDecl *c : file->constants) {
+    if (st.failed) break;
+    if (is_untyped(c->type)) {
+      EVE_eval_step_c(nodes, types, {&st, 1}, 3, c->ck_id);
+      continue;
+    }
+    charge(c, "constant", c->name, c->loc, [&] {
+      const int64_t cid = c->ck_id;
+      if (cid > 0 && (size_t)cid < arena->const_state.size() && arena->const_state[(size_t)cid] == 0 &&
+          EVE_const_has_run_c({nodes.data, nodes.count}, cid)) {
+        const std::string key = const_cache_key_for(file, c, *arena);
+        if (!key.empty()) {
+          std::string blob;
+          if (const_cache_read(key, &blob) && blob.size() >= 64) {
+            EVE_eval_step_c(nodes, types, {&st, 1}, 7, 0);
+            const uint64_t s_pre = st.steps, t_pre = st.traversal_work;
+            if (EVE_cache_load_const_c(nodes, types, {&st, 1}, cid, {(const uint8_t *)blob.data(), (int64_t)blob.size()})) {
+              const std::string w = "constant '" + to_std(c->name) + "'";
+              if ((size_t)st.cost_count < sc.costs.size() && (size_t)(st.text_pos + (int64_t)w.size()) <= sc.text_buf.size()) {
+                memcpy(sc.text_buf.data() + st.text_pos, w.data(), w.size());
+                sc.costs[(size_t)st.cost_count++] = {4, cid, st.text_pos, (int64_t)w.size(), loc_to_ag_loc(c->loc), st.steps - s_pre, st.traversal_work - t_pre, 1, false};
+                st.text_pos += (int64_t)w.size();
+              }
+              return;
+            }
+          }
+        }
+        const uint64_t s0 = st.steps, t0 = st.traversal_work;
+        const uint64_t sl0 = arena->evm.slots, co0 = arena->evm.containers, st0 = arena->evm.string_bytes;
+        const uint64_t psl0 = arena->evm.peak_slots, pco0 = arena->evm.peak_containers, pst0 = arena->evm.string_peak_bytes;
+        arena->evm.peak_slots = sl0; arena->evm.peak_containers = co0; arena->evm.string_peak_bytes = st0;
+        const int64_t pc0 = st.peak_calls, pd0 = st.peak_deps;
+        st.peak_calls = 0; st.peak_deps = 0;
+        st.nested_const_steps = 0; st.nested_const_trav = 0;
+        EVE_eval_step_c(nodes, types, {&st, 1}, 3, cid);
+        const uint64_t own_steps = (st.steps - s0) > st.nested_const_steps ? (st.steps - s0) - st.nested_const_steps : 0;
+        const uint64_t own_trav = (st.traversal_work - t0) > st.nested_const_trav ? (st.traversal_work - t0) - st.nested_const_trav : 0;
+        const uint64_t d_slots = arena->evm.peak_slots > sl0 ? arena->evm.peak_slots - sl0 : 0;
+        const uint64_t d_cont = arena->evm.peak_containers > co0 ? arena->evm.peak_containers - co0 : 0;
+        const uint64_t d_str = arena->evm.string_peak_bytes > st0 ? arena->evm.string_peak_bytes - st0 : 0;
+        const uint64_t d_calls = (uint64_t)st.peak_calls, d_deps = (uint64_t)st.peak_deps;
+        arena->evm.peak_slots = std::max(psl0, arena->evm.peak_slots);
+        arena->evm.peak_containers = std::max(pco0, arena->evm.peak_containers);
+        arena->evm.string_peak_bytes = std::max(pst0, arena->evm.string_peak_bytes);
+        st.peak_calls = std::max(pc0, st.peak_calls);
+        st.peak_deps = std::max(pd0, st.peak_deps);
+        if (!st.failed && !st.overflow && !key.empty() && own_steps >= 200000) {
+          const size_t cap = std::max<size_t>(65536, 128 + (size_t)arena->evm.slots * 16 + (size_t)arena->evm.string_bytes);
+          std::vector<uint8_t> out_blob(cap);
+          const int64_t n = EVE_cache_save_const_c({nodes.data, nodes.count}, types, {&st, 1}, cid,
+                                                   own_steps, own_trav, d_slots, d_cont, d_str, d_calls, d_deps,
+                                                   {out_blob.data(), (int64_t)out_blob.size()});
+          if (n > 0) const_cache_write(key, std::string((const char *)out_blob.data(), (size_t)n));
+        }
+        return;
+      }
+      EVE_eval_step_c(nodes, types, {&st, 1}, 3, cid);
+    });
+  }
+  for (int32_t aid : arena->assert_decl_ids) {
+    if (st.failed) break;
+    EVE_eval_step_c(nodes, types, {&st, 1}, 4, aid);
+  }
+  for (ProcDecl *p : file->procs) {
+    if (st.failed) break;
+    const ProcDecl *o = p->origin ? p->origin : p;
+    charge(o, "procedure", o->name, o->loc, [&] { EVE_eval_step_c(nodes, types, {&st, 1}, 5, p->ck_id); });
+  }
+  for (CheckDecl *c : file->checks) {
+    if (st.failed) break;
+    EVE_eval_step_c(nodes, types, {&st, 1}, 6, c->ck_id);
+  }
+  if (!st.failed) EVE_eval_step_c(nodes, types, {&st, 1}, 7, 0);
+
+  finish_eval_effects(file, sc, st);
+  arena->sync_to_ct_memory(file->ct_memory.get(), file);
+  arena->sync_ast_after_eval(file);
+
+  if (st.overflow) {
+    error_at(file->src, ag_loc_to_loc(st.current_loc), "E0400", "compile-time allocation failed");
+  } else if (st.failed) {
+    if (st.held_failure || st.steps_exceeded)
+      capacity_refusal(steps_capacity_from_state(file, sc, st, false, false));
+    else if (st.limit_kind == 2)
+      capacity_refusal(traversal_capacity_from_state(file, sc, st, false));
+    else if (st.limit_kind == 4 || st.limit_kind == 5)
+      capacity_refusal(storage_capacity_from_state(file, st.limit_kind == 4, st.limit_used, st.limit_max, false));
+    print_failure_from_state(file, sc, st);
+  }
+
+  if (used) *used = st.steps;
+  if (traversed) *traversed = st.traversal_work;
+  return !st.failed && !st.overflow;
+}
+CheckOutcome run_check(File *file, CheckDecl *check, uint64_t max_steps, bool profile) {
+  CheckOutcome out;
+  EvalArena *arena = ensure_eval_arena(file);
+  if (!arena || !check || !check->proc) return out;
+  thread_local EvalScratch sc;
+  const uint64_t trav_lim = check->traversal ? check->traversal : (g_traversal_limit ? g_traversal_limit : CB_traversal_limit());
+  coax_t_EVE_State st = sc.make_state(file, arena, max_steps, trav_lim, true, profile);
+  const auto nodes = file_ag_nodes_mut(file);
+  const auto types = file_ag_types(file);
+
+  const coax_t_EVE_CheckOut co = EVE_run_check_c(nodes, types, {&st, 1}, check->ck_id);
+  finish_eval_effects(file, sc, st);
+  arena->sync_to_ct_memory(file->ct_memory.get(), file);
+  arena->sync_ast_after_eval(file);
+
+  const CheckInput *inp = file->check_input.get();
+  out.passed = co.passed;
+  out.cases = co.cases;
+  out.steps = co.steps;
+  out.budget = co.budget;
+  out.over_budget = co.over_budget;
+  out.has_seed_info = co.has_seed_info;
+  out.fail_seed = co.fail_seed;
+  out.fail_case_index = co.fail_case_index;
+  out.shrink_probes = co.shrink_probes;
+
+  for (int64_t i = 0; i < co.exec_count && (size_t)i < sc.executed.size(); i++) {
+    if (const ProcDecl *p = proc_from_input(inp, sc.executed[(size_t)i])) out.executed.push_back(p);
+  }
+  for (int64_t i = 0; i < co.comm_count && (size_t)i < sc.committed.size(); i++) {
+    if (const ProcDecl *p = proc_from_input(inp, sc.committed[(size_t)i])) out.committed.push_back(p);
+  }
+  if (profile) {
+    for (int64_t i = 0; i < co.prof_count && (size_t)i < sc.prof_rows.size(); i++) {
+      const auto &pr = sc.prof_rows[(size_t)i];
+      out.profile.push_back({proc_from_input(inp, pr.proc_id), pr.own, pr.total, pr.calls});
+    }
+  }
+
+  if (co.capacity_exceeded) {
+    out.passed = false;
+    out.loc = ag_loc_to_loc(st.current_loc);
+    out.code = "E0400";
+    out.message = "compile-time allocation failed";
+    return out;
+  }
+
+  if (!out.passed) {
+    out.loc = ag_loc_to_loc(co.loc);
+    out.code = sc.slice_str(co.code_off, co.code_len);
+    out.message = sc.slice_str(co.msg_off, co.msg_len);
+    out.counterexample = sc.slice_str(co.cex_off, co.cex_len);
+    out.initial_counterexample = sc.slice_str(co.init_cex_off, co.init_cex_len);
+    out.reproducer = sc.slice_str(co.repro_off, co.repro_len);
+    if (out.over_budget || co.limit_kind == 1)
+      out.capacity = std::make_shared<CapacityRefusal>(steps_capacity_from_state(file, sc, st, true, check->steps != 0));
+    else if (co.limit_kind == 2)
+      out.capacity = std::make_shared<CapacityRefusal>(traversal_capacity_from_state(file, sc, st, true));
+    else if (co.limit_kind == 4 || co.limit_kind == 5)
+      out.capacity = std::make_shared<CapacityRefusal>(storage_capacity_from_state(file, co.limit_kind == 4, co.limit_used, co.limit_max, true));
+  } else {
+    try {
+      if (capacity_near(st.steps, st.max_steps))
+        out.near.push_back({"compile-time steps", steps_capacity_from_state(file, sc, st, true, check->steps != 0)});
+      if (capacity_near(st.traversal_work, st.traversal_limit))
+        out.near.push_back({"compile-time traversal work", traversal_capacity_from_state(file, sc, st, true)});
+    } catch (const std::bad_alloc &) {}
+  }
+  return out;
+}
+
+bool prepare_native_check_domains(File *file, NativeCheckCPlan *plan, uint64_t steps) {
+  file->ct_memory->slot_limit = CB_test_slot_limit();
+  file->ct_memory->container_limit = CB_test_container_limit();
+  file->ct_memory->reset_peaks();
+  for (auto &entry : plan->checks) {
+    if (entry.declaration_index < 0 || entry.declaration_index >= file->checks.count ||
+        file->checks[(int32_t)entry.declaration_index] != entry.check) {
+      error_at(file->src, {}, "E0413", "native check plan does not name the original checked declaration");
+      return false;
+    }
+    CheckDecl *check = file->checks[(int32_t)entry.declaration_index];
+    if (check->sampled) {
+      error_at(file->src, check->loc, "E0413", "sampled #forall check is outside static native-check domain C emission");
+      return false;
+    }
+    EvalArena *arena = ensure_eval_arena(file);
+    if (!arena) return false;
+    thread_local EvalScratch sc;
+    const uint64_t max_s = check->steps ? check->steps : steps;
+    const uint64_t trav_lim = check->traversal ? check->traversal : (g_traversal_limit ? g_traversal_limit : CB_traversal_limit());
+    coax_t_EVE_State st = sc.make_state(file, arena, max_s, trav_lim, true, false);
+    std::vector<uint64_t> enum_words(65536, 0);
+    std::vector<coax_t_EVL_FD_Domain> doms((size_t)check->proc->params.count + 8);
+    uint64_t total = 1;
+    const int64_t dcnt = EVE_prepare_domains_c(file_ag_nodes_mut(file), file_ag_types(file), {&st, 1}, check->ck_id,
+                                               {enum_words.data(), (int64_t)enum_words.size()},
+                                               {doms.data(), (int64_t)doms.size()}, {&total, 1});
+    finish_eval_effects(file, sc, st);
+    arena->sync_to_ct_memory(file->ct_memory.get(), file);
+    arena->sync_ast_after_eval(file);
+    if (st.overflow) {
+      error_at(file->src, ag_loc_to_loc(st.current_loc), "E0400", "compile-time allocation failed");
+      return false;
+    }
+    if (dcnt < 0 || st.failed) {
+      if (st.failed) {
+        if (st.steps_exceeded)
+          capacity_refusal(steps_capacity_from_state(file, sc, st, true, check->steps != 0));
+        else if (st.limit_kind == 2)
+          capacity_refusal(traversal_capacity_from_state(file, sc, st, true));
+        else if (st.limit_kind == 4 || st.limit_kind == 5)
+          capacity_refusal(storage_capacity_from_state(file, st.limit_kind == 4, st.limit_used, st.limit_max, true));
+        print_failure_from_state(file, sc, st);
+      }
+      return false;
+    }
+    entry.domains.clear();
+    entry.case_count = total;
+    for (int64_t i = 0; i < dcnt; i++) {
+      const auto &dm = doms[(size_t)i];
+      NativeCheckDomain observed;
+      observed.kind = dm.kind;
+      observed.type = check->proc->params[(int32_t)i].type;
+      observed.first = dm.first;
+      observed.count = dm.count;
+      observed.values.assign(enum_words.begin() + dm.val_off, enum_words.begin() + dm.val_off + dm.val_len);
+      if (observed.type->kind == TypeKind::enum_)
+        for (const EnumMember &member : observed.type->enum_decl->members) observed.labels.push_back(member.name);
+      entry.domains.push_back(std::move(observed));
+    }
+  }
+  return true;
+}
+
+bool native_check_domains_quiet(File *file, NativeCheckCEntry *entry, uint64_t steps) {
+  CheckDecl *check = const_cast<CheckDecl *>(entry->check);
+  if (!check || check->sampled) return false;
+  EvalArena *arena = ensure_eval_arena(file);
+  if (!arena) return false;
+  thread_local EvalScratch sc;
+  const uint64_t max_s = check->steps ? check->steps : steps;
+  const uint64_t trav_lim = check->traversal ? check->traversal : (g_traversal_limit ? g_traversal_limit : CB_traversal_limit());
+  coax_t_EVE_State st = sc.make_state(file, arena, max_s, trav_lim, true, false);
+  std::vector<uint64_t> enum_words(65536, 0);
+  std::vector<coax_t_EVL_FD_Domain> doms((size_t)check->proc->params.count + 8);
+  uint64_t total = 1;
+  const int64_t dcnt = EVE_prepare_domains_c(file_ag_nodes_mut(file), file_ag_types(file), {&st, 1}, check->ck_id,
+                                             {enum_words.data(), (int64_t)enum_words.size()},
+                                             {doms.data(), (int64_t)doms.size()}, {&total, 1});
+  finish_eval_effects(file, sc, st);
+  arena->sync_to_ct_memory(file->ct_memory.get(), file);
+  arena->sync_ast_after_eval(file);
+  if (dcnt < 0 || st.failed || st.overflow) return false;
+  entry->domains.clear();
+  entry->case_count = total;
+  for (int64_t i = 0; i < dcnt; i++) {
+    const auto &dm = doms[(size_t)i];
+    NativeCheckDomain observed;
+    observed.kind = dm.kind;
+    observed.type = check->proc->params[(int32_t)i].type;
+    observed.first = dm.first;
+    observed.count = dm.count;
+    observed.values.assign(enum_words.begin() + dm.val_off, enum_words.begin() + dm.val_off + dm.val_len);
+    if (observed.type->kind == TypeKind::enum_)
+      for (const EnumMember &member : observed.type->enum_decl->members) observed.labels.push_back(member.name);
+    entry->domains.push_back(std::move(observed));
+  }
+  return true;
+}
+
+int eval_scalar_proc_probe(File *file, const ProcDecl *p, const uint64_t *arg_bits, const bool *arg_is_float,
+                           const uint32_t *arg_width, size_t n_args, uint64_t max_steps, bool *out_trap, uint64_t *out_bits) {
+  EvalArena *arena = ensure_eval_arena(file);
+  if (!arena || !p || p->ck_id <= 0) return 1;
+  thread_local EvalScratch sc;
+  const uint64_t trav_lim = g_traversal_limit ? g_traversal_limit : CB_traversal_limit();
+  coax_t_EVE_State st = sc.make_state(file, arena, max_steps, trav_lim, true, false);
+  std::vector<coax_t_EVM_Val> args(n_args);
+  for (size_t i = 0; i < n_args; i++) {
+    coax_t_EVM_Val v{};
+    v.type = p->params[(int32_t)i].type->ck_id;
+    if (arg_is_float[i]) {
+      if (arg_width[i] == 32) {
+        uint32_t u = (uint32_t)arg_bits[i];
+        float f = 0;
+        memcpy(&f, &u, 4);
+        double d = (double)f;
+        memcpy(&v.f_bits, &d, 8);
+      } else {
+        v.f_bits = arg_bits[i];
+      }
+    } else {
+      v.bits = arg_bits[i];
+    }
+    args[i] = v;
+  }
+  coax_t_EVM_Val ret_v = EVE_probe_scalar_proc_c(file_ag_nodes_mut(file), file_ag_types(file), {&st, 1},
+                                                 p->ck_id, {args.data(), (int64_t)args.size()});
+  EVE_test_drop_val_c({&st, 1}, ret_v);
+  finish_eval_effects(file, sc, st);
+  arena->sync_to_ct_memory(file->ct_memory.get(), file);
+  arena->sync_ast_after_eval(file);
+  if (st.overflow || (st.failed && sc.slice_str(st.code_off, st.code_len) == "E0400")) return 1;
+  *out_trap = st.failed;
+  *out_bits = 0;
+  if (!st.failed && p->ret != &T_VOID) {
+    if (p->ret->kind == TypeKind::floating) {
+      if (p->ret->bits == 32) {
+        double d = 0;
+        memcpy(&d, &ret_v.f_bits, 8);
+        float f = (float)d;
+        uint32_t u = 0;
+        memcpy(&u, &f, 4);
+        *out_bits = u;
+      } else {
+        *out_bits = ret_v.f_bits;
+      }
+    } else {
+      *out_bits = ret_v.bits;
+    }
+  }
+  return 0;
+}
+
+}  // namespace coax
+
 namespace coax {
 static std::vector<coax_t_AG_Node> vr_sync_nodes(const File *file) {
   if (!file || !file->check_input) return {};
@@ -1124,8 +2402,8 @@ static bool build_pass_input(const File *file, bool need_shas, PassInput *out) {
   }
   for (size_t id = 1; id < ag_nodes.size() && id < objs.size(); id++) {
     const uint32_t k = ag_nodes[id].kind;
-    if (k >= 16u && k <= 39u && k != 32u && objs[id] && static_cast<const Expr *>(objs[id])->kind == ExprKind::ct_value)
-      ag_nodes[id].kind = 32u;
+    if (k >= 16u && k <= 39u && k != 33u && objs[id] && static_cast<const Expr *>(objs[id])->kind == ExprKind::ct_value)
+      ag_nodes[id].kind = 33u;
   }
   out->types = file_ag_types(file);
   out->nodes = file_ag_nodes(file);
@@ -3481,23 +4759,34 @@ static Mutant vr_bind_mutant(Arena *arena, const File *file, const coax_t_VRM_Mu
   if (vm.action == 1) {
     auto *e = (Expr *)obj; ProcDecl *fp = e->proc, *tp = e->mutation_proc;
     mu.from = (Tok)vm.from_val; mu.to = (Tok)vm.to_val; mu.site_expr = e;
-    mu.apply = [e, tp] { e->proc = tp; }; mu.undo = [e, fp] { e->proc = fp; };
+    mu.apply = [e, tp] { e->proc = tp; g_eval_mutant = {1, e->ck_id, 0, tp->ck_id, 0}; };
+    mu.undo = [e, fp] { e->proc = fp; g_eval_mutant = {}; };
   } else if (vm.action == 2) {
     auto *e = (Expr *)obj; Tok fo = (Tok)vm.from_val, to_op = (Tok)vm.to_val;
-    mu.site_expr = e; mu.apply = [e, to_op] { e->op = to_op; }; mu.undo = [e, fo] { e->op = fo; };
+    mu.site_expr = e;
+    mu.apply = [e, to_op] { e->op = to_op; g_eval_mutant = {2, e->ck_id, (uint32_t)to_op, 0, 0}; };
+    mu.undo = [e, fo] { e->op = fo; g_eval_mutant = {}; };
   } else if (vm.action == 3) {
     auto *e = (Expr *)obj; uint64_t fv = vm.from_val, tv = vm.to_val;
-    mu.site_expr = e; mu.apply = [e, tv] { e->int_value = tv; }; mu.undo = [e, fv] { e->int_value = fv; };
+    mu.site_expr = e;
+    mu.apply = [e, tv] { e->int_value = tv; g_eval_mutant = {3, e->ck_id, 0, 0, tv}; };
+    mu.undo = [e, fv] { e->int_value = fv; g_eval_mutant = {}; };
   } else if (vm.action == 4) {
     auto *s = (Stmt *)obj; Expr *cond = s->expr, *neg = make<Expr>(arena);
     neg->kind = ExprKind::unary; neg->op = Tok::bang; neg->loc = cond->loc; neg->type = &T_BOOL; neg->lhs = cond;
-    mu.site_stmt = s; mu.apply = [s, neg] { s->expr = neg; }; mu.undo = [s, cond] { s->expr = cond; };
+    mu.site_stmt = s;
+    mu.apply = [s, neg] { s->expr = neg; g_eval_mutant = {4, s->ck_id, 0, 0, 0}; };
+    mu.undo = [s, cond] { s->expr = cond; g_eval_mutant = {}; };
   } else if (vm.action == 5) {
     auto *s = (Stmt *)obj; StmtKind k = s->kind;
-    mu.site_stmt = s; mu.apply = [s] { s->kind = StmtKind::block; }; mu.undo = [s, k] { s->kind = k; };
+    mu.site_stmt = s;
+    mu.apply = [s] { s->kind = StmtKind::block; g_eval_mutant = {5, s->ck_id, 0, 0, 0}; };
+    mu.undo = [s, k] { s->kind = k; g_eval_mutant = {}; };
   } else if (vm.action == 6) {
     auto *s = (Stmt *)obj; Tok fo = (Tok)vm.from_val, to_op = (Tok)vm.to_val;
-    mu.site_stmt = s; mu.apply = [s, to_op] { s->op = to_op; }; mu.undo = [s, fo] { s->op = fo; };
+    mu.site_stmt = s;
+    mu.apply = [s, to_op] { s->op = to_op; g_eval_mutant = {6, s->ck_id, (uint32_t)to_op, 0, 0}; };
+    mu.undo = [s, fo] { s->op = fo; g_eval_mutant = {}; };
   }
   return mu;
 }
@@ -9009,11 +10298,22 @@ static bool verify_ctir_lockstep_file(File *file, EmitOptions opts, bool run_c11
   for (ProcDecl *p : file->procs) {
     coax_t_CTP_ProcSig sig{}; int64_t np = CTVD_prep_probe_proc(cb.b(), nodes, types, p->ck_id, sab, {&sig, 1});
     for (int64_t pi = 0; pi < np; ++pi) {
-      Evaluator ev{file}; ev.quiet = true; ev.max_steps = 200000; ev.ensure_slots(p); CtFrame fr; fr.procedure = p;
-      for (int64_t ai = 0; ai < sig.param_count; ++ai) { coax_t_CTIR_TypeTag pt = sig.param_tags.e[ai]; uint64_t raw = CTVD_probe_arg_bits(pt, pi, ai); Value v; if (CTIR_type_is_float(pt)) { v.type = p->params[(int32_t)ai].type; v.f = bits_to_fp(CTIR_type_bits(pt), raw); } else v = ev.scalar(p->params[(int32_t)ai].type, CTVD_probe_sbits(pt, raw)); fr.locals.push_back({p->params[(int32_t)ai].name, v, true}); }
-      Value rv; try { ev.stmt(p->body, fr, &rv); } catch (...) { ev.failed = true; } if (ev.failed && ev.fail_code == "E0400") continue;
-      uint32_t rw = CTIR_type_bits(sig.ret_tag); uint64_t eb = (ev.failed || !rw) ? 0 : (CTIR_type_is_float(sig.ret_tag) ? fp_to_bits(rw, rv.f) : (rv.bits & CTIR_width_mask(rw)));
-      if (CTVD_eval_and_record_probe(CTIR_built_module(cb.b()), nodes.data[p->ck_id], p->ck_id, sig, pi, ev.failed, eb, 200000, ls_c.sb(), store, msg.sb()) < 0) { error_at(file->src, p->loc, "E0720", msg.str()); all_ok = false; } } }
+      uint64_t arg_bits[4] = {}; bool arg_is_f[4] = {}; uint32_t arg_w[4] = {};
+      for (int64_t ai = 0; ai < sig.param_count; ++ai) {
+        coax_t_CTIR_TypeTag pt = sig.param_tags.e[ai];
+        uint32_t wb = CTIR_type_bits(pt);
+        uint64_t raw = CTVD_probe_arg_bits(pt, pi, ai);
+        arg_is_f[ai] = CTIR_type_is_float(pt);
+        arg_w[ai] = wb;
+        arg_bits[ai] = arg_is_f[ai] ? raw : CTVD_probe_sbits(pt, raw);
+      }
+      bool ev_trap = false; uint64_t ev_raw_bits = 0;
+      if (eval_scalar_proc_probe(file, p, arg_bits, arg_is_f, arg_w, (size_t)sig.param_count, 200000, &ev_trap, &ev_raw_bits) != 0) continue;
+      uint32_t rw = CTIR_type_bits(sig.ret_tag);
+      uint64_t eb = (ev_trap || !rw) ? 0 : (CTIR_type_is_float(sig.ret_tag) ? ev_raw_bits : (ev_raw_bits & CTIR_width_mask(rw)));
+      if (CTVD_eval_and_record_probe(CTIR_built_module(cb.b()), nodes.data[p->ck_id], p->ck_id, sig, pi, ev_trap, eb, 200000, ls_c.sb(), store, msg.sb()) < 0) { error_at(file->src, p->loc, "E0720", msg.str()); all_ok = false; }
+    }
+  }
   std::string dir = (run_c11 && pcnt > 0 && all_ok && CTET_finish_lockstep_c(ls_c.sb())) ? tv_tmp() : "", out_txt, cc_b = getenv("COAX_CC") && *getenv("COAX_CC") ? getenv("COAX_CC") : "cc";
   if (!dir.empty()) { std::string cp = dir + "/ls.c", bp = dir + "/ls"; if (write_file(cp, ls_c.str()) && run_cap({cc_b, "-std=c11", "-O1", cp, "-lm", "-o", bp}, cp, &out_txt) && run_cap({bp}, bp, &out_txt)) { int64_t bad = CTVD_verify_c11_stdout(nodes, cs(out_txt), store, msg.sb()); if (bad >= 0) { auto l = nodes.data[pnd[(size_t)bad]].loc; error_at(file->src, {(int32_t)l.line, (int32_t)l.column, (int32_t)l.offset}, "E0720", msg.str()); all_ok = false; } } run_process({"rm", "-rf", dir}); }
   return all_ok; }

@@ -65,7 +65,7 @@ class ProvenanceTests(unittest.TestCase):
   duplicate=Path(self.tmp.name)/'other';shutil.copytree(self.tree,duplicate)
   self.run_script('verify',duplicate,self.binary,self.helper_copy,self.record,success=True)
  def test_source_seed_and_added_input_are_rejected(self):
-  for relative in ('coax/src/eval.cpp','coax/bootstrap/budget.c','coax/lib/compiler/budget.coax','coax/build.sh','coax/bootstrap-mutation-shards.sh'):
+  for relative in ('coax/src/host_shim.c','coax/bootstrap/budget.c','coax/lib/compiler/budget.coax','coax/build.sh','coax/bootstrap-mutation-shards.sh'):
    path=self.tree/relative;old=path.read_bytes();path.write_bytes(old+b'\n');self.verify(False);path.write_bytes(old)
   extra=self.tree/'coax/src/new.cpp';extra.write_text('// new compiler source\n');self.verify(False);extra.unlink();self.verify()
  def test_binary_helper_record_substitution_and_malformed_records_refuse(self):
@@ -93,7 +93,7 @@ class ProvenanceTests(unittest.TestCase):
   shutil.copy2(ROOT/'web/release.sh',caller/'coax/web/release.sh')
   for name in ('release-lib.sh','smoke-compare.sh'): shutil.copy2(ROOT/'web'/name,caller/'coax/web'/name)
   shutil.copy2(self.binary,caller/'coax/bin/coax');shutil.copy2(self.helper_copy,caller/'coax/bin/provenance-check');shutil.copy2(self.record,caller/'coax/bin/provenance.record')
-  (self.tree/'coax/src/eval.cpp').write_text('changed target source')
+  (self.tree/'coax/src/host_shim.c').write_text('changed target source')
   fake=Path(self.tmp.name)/'fake';fake.mkdir()
   git=fake/'git';git.write_text("""#!/usr/bin/env python3
 import os,shutil,sys,tarfile
@@ -184,7 +184,7 @@ exit 99
   candidate=Path(self.tmp.name)/'late-record'
   self.run_script('write',self.tree,self.binary,self.helper_copy,candidate,old,success=True)
   candidate.unlink()
-  (self.tree/'coax/src/eval.cpp').write_text('changed after build began')
+  (self.tree/'coax/src/host_shim.c').write_text('changed after build began')
   self.run_script('write',self.tree,self.binary,self.helper_copy,candidate,old,success=False)
   self.assertFalse(candidate.exists())
  def test_bootstrap_consumes_private_snapshot_during_transient_edit(self):
@@ -196,7 +196,7 @@ mkdir -p bin
 touch "$TEST_READY"
 while [[ ! -e "$TEST_START" ]]; do sleep 0.05; done
 printf 'compiler fixture\\n' > bin/coax
-cat src/eval.cpp >> bin/coax
+cat src/host_shim.c >> bin/coax
 chmod +x bin/coax
 cp "$TEST_HELPER" bin/provenance-check
 for name in check-domains.c check-domains.h lexer.c lexer.h parser.c parser.h checker.c checker.h sources.c sources.h proto_runtime.inc proto_importer.c proto_importer.h; do : > "bin/$name"; done
@@ -206,7 +206,7 @@ touch "$TEST_READ"
 while [[ ! -e "$TEST_FINISH" ]]; do sleep 0.05; done
 """);bootstrap.chmod(0o755)
   ready=Path(self.tmp.name)/'ready';start=Path(self.tmp.name)/'start';read=Path(self.tmp.name)/'read';finish=Path(self.tmp.name)/'finish'
-  source=self.tree/'coax/src/eval.cpp';original=source.read_bytes()
+  source=self.tree/'coax/src/host_shim.c';original=source.read_bytes()
   cache=Path(self.tmp.name)/'cache'
   env={**os.environ,'TEST_READY':str(ready),'TEST_START':str(start),'TEST_READ':str(read),
        'TEST_FINISH':str(finish),'TEST_HELPER':str(self.helper_copy),'COAX_RELEASE_CACHE':str(cache),

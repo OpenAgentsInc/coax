@@ -404,7 +404,9 @@ struct CtStringLimit {};
 struct CtTraversalLimit {};
 struct CtStorage;
 struct CtString;
+struct EvalArena;
 struct CtMemory {
+  std::shared_ptr<EvalArena> arena;
   // Counts vector capacity slots and aggregate containers, not total RSS.
   // A compile's limits (budget.coax); coax test and mutate raise them to the test limits.
   uint64_t slot_limit = CB_slot_limit(), container_limit = CB_container_limit();
@@ -921,8 +923,11 @@ void *file_ag_object(const File *file, int64_t id);
 int64_t file_ag_node_count(const File *file);
 int64_t file_ag_type_count(const File *file);
 void file_ag_sync_expr(File *file, const Expr *e);
+Type file_ag_type(const File *file, int64_t tid);
 // Bounded, side-effect-free AST evaluation; no host I/O or foreign calls.
 bool evaluate(File *file, uint64_t max_steps, uint64_t *used = nullptr, uint64_t *traversed = nullptr);
+int eval_scalar_proc_probe(File *file, const ProcDecl *p, const uint64_t *arg_bits, const bool *arg_is_float,
+                           const uint32_t *arg_width, size_t n_args, uint64_t max_steps, bool *out_trap, uint64_t *out_bits);
 // Whether an expression contains a procedure call (whose effects order can observe).
 bool has_call(const Expr *e);
 
@@ -959,6 +964,14 @@ extern bool g_no_shrink;
 extern std::vector<int> g_worker_schedule;
 extern int g_eval_worker_count;
 extern bool g_eval_reverse_workers;
+struct ActiveEvalMutant {
+  uint8_t kind = 0;
+  int64_t node_id = 0;
+  uint32_t op = 0;
+  int64_t proc_id = 0;
+  uint64_t bits = 0;
+};
+extern thread_local ActiveEvalMutant g_eval_mutant;
 bool proc_has_hole(const ProcDecl *p);
 bool goals_admit_or_report(const Source *src, const File *file, const EmitOptions &opts,
                            bool json_mode, std::string *out_report);
