@@ -1,0 +1,1858 @@
+// Resident compiler daemon (`coax serve`, #13138) binary wire protocol,
+// `serve_hash`, `.id` stat-identity cache, `UnitLex` & `PassedSkeleton` LRU
+// eviction, bounded `ct_blobs`/`cutoff_memo`/`compiles` RAM caches, compile
+// cache key policy, watched-file invalidation, and request/status dispatch
+// (R25, #34).
+#authority;
+
+DRV_MAGIC :: cast(u32)0x53584F43;
+
+DRV_RUN    :: cast(u32)1;
+DRV_STATUS :: cast(u32)2;
+DRV_STOP   :: cast(u32)3;
+
+DRV_REP_RUNNING  :: cast(u32)1;
+DRV_REP_REPLIED  :: cast(u32)2;
+DRV_REP_UNIT     :: cast(u32)3;
+DRV_REP_COMPILER :: cast(u32)4;
+DRV_REP_USED     :: cast(u32)5;
+DRV_REP_END      :: cast(u32)6;
+DRV_REP_PASSED   :: cast(u32)7;
+DRV_REP_ANSWERED :: cast(u32)8;
+DRV_REP_CONST    :: cast(u32)9;
+DRV_REP_COMPILE  :: cast(u32)10;
+DRV_REP_CUTOFF   :: cast(u32)11;
+
+DRV_MAX_UNIT_TOKENS   :: cast(u64)16777216;
+DRV_MAX_WATCHED       :: cast(u64)16384;
+DRV_MAX_COMPILE_BYTES :: cast(u64)33554432;
+
+DRV_PASSED_EACH    :: 2;
+DRV_PASSED_ENTRIES :: 6;
+
+DRV_FRAME_WAIT :: 0;
+DRV_FRAME_OK   :: 1;
+DRV_FRAME_BAD  :: 2;
+
+DRV_ACC_REFUSE :: 0;
+DRV_ACC_STATUS :: 1;
+DRV_ACC_STOP   :: 2;
+DRV_ACC_QUEUE  :: 3;
+DRV_ACC_START  :: 4;
+
+DRV_WATCH_OK      :: 0;
+DRV_WATCH_TIMEOUT :: 1;
+DRV_WATCH_LINGER  :: 2;
+
+DRV_CLIENT_EXIT    :: 0;
+DRV_CLIENT_TIMEOUT :: 1;
+DRV_CLIENT_SIGNAL  :: 2;
+DRV_CLIENT_RETRY   :: 3;
+
+DRV_CLI_LOCAL    :: 0;
+DRV_CLI_CLIENT   :: 1;
+DRV_CLI_OFF      :: 2;
+DRV_CLI_RESIDENT :: 3;
+DRV_CLI_STATUS   :: 4;
+DRV_CLI_STOP     :: 5;
+DRV_CLI_START    :: 6;
+DRV_CLI_USAGE    :: 7;
+
+DRV_Buf :: struct {
+  buf: []u8;
+  at: int;
+  overflow: bool;
+}
+
+DRV_Reader :: struct {
+  src: string;
+  at: int;
+  bad: bool;
+}
+
+DRV_EncodeResult :: struct {
+  ok: bool;
+  overflow: bool;
+  written: int;
+}
+
+DRV_HeadCheck :: struct {
+  ok: bool;
+  kind: u32;
+  length: u64;
+}
+
+DRV_FrameStep :: struct {
+  state: int;
+  kind: u32;
+  payload_off: int;
+  payload_len: int;
+  next_at: int;
+}
+
+DRV_KvResult :: struct {
+  ok: bool;
+  k: string;
+  v: string;
+}
+
+DRV_CliAction :: struct {
+  kind: int;
+  arg: string;
+}
+
+DRV_RunReq :: struct {
+  ok: bool;
+  overflow: bool;
+  exe: string;
+  cwd: string;
+  mask: u32;
+  priority: s32;
+  argc: int;
+  envc: int;
+}
+
+DRV_CompileKeyResult :: struct {
+  ok: bool;
+  overflow: bool;
+  key_len: int;
+  header_path: string;
+}
+
+DRV_TokenSpan :: struct {
+  text_off: s32;
+  text_len: s32;
+  dec_off: s32;
+  dec_len: s32;
+}
+
+DRV_DecodedUnit :: struct {
+  ok: bool;
+  syntax: bool;
+  text: string;
+  token_count: u64;
+  token_bytes: string;
+  decoded: string;
+  text_sha: string;
+  token_sum: string;
+}
+
+DRV_UsedResult :: struct {
+  ok: bool;
+  overflow: bool;
+  hits: u64;
+  misses: u64;
+  hash_count: int;
+}
+
+DRV_EvictPlan :: struct {
+  count: int;
+  freed_bytes: u64;
+  overflow: bool;
+}
+
+DRV_PassedUpdate :: struct {
+  replace_idx: int;
+  trim_to: int;
+}
+
+DRV_CacheAdmit :: struct {
+  accept: bool;
+  clear_first: bool;
+  next_bytes: u64;
+}
+
+DRV_Watched :: struct {
+  path: string;
+  size: u64;
+  hash: u64;
+}
+
+DRV_DecodedCompile :: struct {
+  ok: bool;
+  overflow: bool;
+  key: string;
+  stdout_bytes: string;
+  stderr_bytes: string;
+  header_bytes: string;
+  unit_count: u64;
+  had_check_cache: bool;
+  check_cache_dir: string;
+  watched_count: int;
+  total_bytes: u64;
+}
+
+DRV_AcceptDecision :: struct {
+  action: int;
+  why: string;
+}
+
+DRV_Housekeep :: struct {
+  exit_now: bool;
+  check_binary: bool;
+}
+
+DRV_ClientOutcome :: struct {
+  kind: int;
+  status: int;
+  timeout_sec: u32;
+  signal_num: int;
+}
+
+DRV_min_u64 :: (a: u64, b: u64) -> u64 #pure {
+  if a < b { return a; } // mutant: equivalent (at a == b, both branches return a)
+  return b;
+}
+
+DRV_mix64 :: (h: u64, k: u64) -> u64 #effects(reads, writes, traps) {
+  x := mul_wrap(h ^ k, 0xff51afd7ed558ccd);
+  return x ^ (x >> 29);
+}
+
+DRV_hash :: (data: string) -> u64 #export_c #effects(reads, writes, traps) {
+  h := cast(u64)0x9e3779b97f4a7c15 ^ cast(u64)data.count;
+  off := 0;
+  while data.count - off >= 8 {
+    k: u64;
+    for j: 0..<8 {
+      k |= cast(u64)data[off + j] << cast(u64)(j * 8);
+    }
+    h = DRV_mix64(h, k);
+    off += 8;
+  }
+  tail: u64;
+  rem := data.count - off;
+  for j: 0..<rem {
+    tail |= cast(u64)data[off + j] << cast(u64)(j * 8);
+  }
+  h = DRV_mix64(h, tail);
+  f := mul_wrap(h ^ (h >> 33), 0xc4ceb9fe1a85ec53);
+  return f ^ (f >> 33);
+}
+
+DRV_put_byte :: (b: []DRV_Buf, c: u8) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if b[0].at >= b[0].buf.count { b[0].overflow = true; return; }
+  b[0].buf[b[0].at] = c;
+  b[0].at += 1;
+}
+
+DRV_put_raw :: (b: []DRV_Buf, s: string) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if s.count > b[0].buf.count - b[0].at { b[0].overflow = true; return; }
+  for i: 0..<s.count { b[0].buf[b[0].at + i] = s[i]; }
+  b[0].at += s.count;
+}
+
+DRV_put_u32_le :: (b: []DRV_Buf, v: u32) #effects(reads, writes, traps) {
+  for k: 0..<4 {
+    DRV_put_byte(b, cast,trunc(u8)(v >> cast(u32)(k * 8)));
+  }
+}
+
+DRV_put_u64_le :: (b: []DRV_Buf, v: u64) #effects(reads, writes, traps) {
+  for k: 0..<8 {
+    DRV_put_byte(b, cast,trunc(u8)(v >> cast(u64)(k * 8)));
+  }
+}
+
+DRV_put_lp_str :: (b: []DRV_Buf, s: string) #effects(reads, writes, traps) {
+  DRV_put_u64_le(b, cast(u64)s.count);
+  DRV_put_raw(b, s);
+}
+
+DRV_put_dec_u64 :: (b: []DRV_Buf, v: u64) #effects(reads, writes, traps) {
+  digits: [20]u8;
+  at := 20;
+  cur := v;
+  while true {
+    at -= 1;
+    digits[at] = cast,trunc(u8)(cast(u64)'0' + (cur % 10));
+    cur = cur / 10;
+    if cur == 0 { break; }
+  }
+  DRV_put_raw(b, cast(string)digits[at..<20]);
+}
+
+DRV_put_dec_s64 :: (b: []DRV_Buf, v: s64) #effects(reads, writes, traps) {
+  if v < 0 {
+    DRV_put_byte(b, '-');
+    DRV_put_dec_u64(b, sub_wrap(cast(u64)0, cast,trunc(u64)v));
+    return;
+  }
+  DRV_put_dec_u64(b, cast(u64)v);
+}
+
+DRV_put_hex16 :: (b: []DRV_Buf, v: u64) #effects(reads, writes, traps) {
+  for i: 0..<16 {
+    shift := cast(u64)((15 - i) * 4);
+    nib := cast,trunc(u8)((v >> shift) & 15);
+    DRV_put_byte(b, ifx nib < 10 then '0' + nib else 'a' + (nib - 10));
+  }
+}
+
+DRV_r_u32 :: (r: []DRV_Reader) -> u32 #effects(reads, writes, traps) {
+  s := DRV_r_bytes(r, 4);
+  v: u32;
+  if r[0].bad { return v; }
+  for k: 0..<4 {
+    v |= cast(u32)s[k] << cast(u32)(k * 8);
+  }
+  return v;
+}
+
+DRV_r_u64 :: (r: []DRV_Reader) -> u64 #effects(reads, writes, traps) {
+  s := DRV_r_bytes(r, 8);
+  v: u64;
+  if r[0].bad { return v; }
+  for k: 0..<8 {
+    v |= cast(u64)s[k] << cast(u64)(k * 8);
+  }
+  return v;
+}
+
+DRV_r_bytes :: (r: []DRV_Reader, count: u64) -> string #effects(reads, writes, traps) {
+  if r[0].bad { return ""; }
+  rem := cast(u64)(r[0].src.count - r[0].at);
+  if count > rem { r[0].bad = true; return ""; }
+  n := cast(int)count;
+  s := r[0].src[r[0].at..<r[0].at + n];
+  r[0].at += n;
+  return s;
+}
+
+DRV_r_str :: (r: []DRV_Reader) -> string #effects(reads, writes, traps) {
+  n := DRV_r_u64(r);
+  return DRV_r_bytes(r, n);
+}
+
+DRV_finish_buf :: (b: []DRV_Buf) -> DRV_EncodeResult #effects(reads, traps) {
+  if b[0].overflow { return DRV_EncodeResult.{overflow = true}; }
+  return DRV_EncodeResult.{ok = true, written = b[0].at};
+}
+
+DRV_encode_head :: (kind: u32, length: u64, out: []u8) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_u32_le(b[..], DRV_MAGIC);
+  DRV_put_u32_le(b[..], kind);
+  DRV_put_u64_le(b[..], length);
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_encode_frame :: (kind: u32, payload: string, out: []u8) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_u32_le(b[..], DRV_MAGIC);
+  DRV_put_u32_le(b[..], kind);
+  DRV_put_u64_le(b[..], cast(u64)payload.count);
+  DRV_put_raw(b[..], payload);
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_encode_kv :: (k: string, v: string, out: []u8) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_lp_str(b[..], k);
+  DRV_put_lp_str(b[..], v);
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_decode_kv :: (payload: string) -> DRV_KvResult #export_c #effects(reads, writes, traps) {
+  r := [1]DRV_Reader.[DRV_Reader.{src = payload}];
+  k := DRV_r_str(r[..]);
+  v := DRV_r_str(r[..]);
+  if r[0].bad || r[0].at != payload.count { return DRV_KvResult.{}; }
+  return DRV_KvResult.{ok = true, k = k, v = v};
+}
+
+DRV_check_client_head :: (raw: string) -> DRV_HeadCheck #export_c #effects(reads, writes, traps) {
+  if raw.count != 16 { return DRV_HeadCheck.{}; }
+  r := [1]DRV_Reader.[DRV_Reader.{src = raw}];
+  magic := DRV_r_u32(r[..]);
+  kind := DRV_r_u32(r[..]);
+  length := DRV_r_u64(r[..]);
+  if magic != DRV_MAGIC || length >= (cast(u64)64 << 20) {
+    return DRV_HeadCheck.{};
+  }
+  return DRV_HeadCheck.{ok = true, kind = kind, length = length};
+}
+
+DRV_next_report_frame :: (buf: string, at: int) -> DRV_FrameStep #export_c #effects(reads, writes, traps) {
+  if at < 0 || at > buf.count { return DRV_FrameStep.{state = DRV_FRAME_BAD}; }
+  if buf.count - at < 16 { return DRV_FrameStep.{state = DRV_FRAME_WAIT}; }
+  r := [1]DRV_Reader.[DRV_Reader.{src = buf, at = at}];
+  magic := DRV_r_u32(r[..]);
+  kind := DRV_r_u32(r[..]);
+  length := DRV_r_u64(r[..]);
+  if magic != DRV_MAGIC || length > (cast(u64)1 << 34) {
+    return DRV_FrameStep.{state = DRV_FRAME_BAD};
+  }
+  avail := cast(u64)(buf.count - at - 16);
+  if avail < length { return DRV_FrameStep.{state = DRV_FRAME_WAIT}; }
+  plen := cast(int)length;
+  return DRV_FrameStep.{
+    state = DRV_FRAME_OK,
+    kind = kind,
+    payload_off = at + 16,
+    payload_len = plen,
+    next_at = at + 16 + plen,
+  };
+}
+
+DRV_is_off :: (env_val: string) -> bool #export_c #effects(reads) {
+  return env_val == "0" || env_val == "off";
+}
+
+DRV_is_serve_cmd :: (cmd: string) -> bool #export_c #effects(reads) {
+  return cmd == "c" || cmd == "check" || cmd == "prove" || cmd == "test" || cmd == "lib" ||
+         cmd == "header" || cmd == "build" || cmd == "deps" || cmd == "layout" || cmd == "checks-c";
+}
+
+DRV_env_u64 :: (env_val: string, fallback: u64) -> u64 #export_c #effects(reads, traps) {
+  if env_val == "" { return fallback; }
+  v: u64 = 0;
+  for i: 0..<env_val.count {
+    c := env_val[i];
+    if c < '0' || c > '9' || v > 1000000000000 { return fallback; }
+    v = v * 10 + cast(u64)(c - '0');
+  }
+  return v;
+}
+
+DRV_parse_cli :: (args: [] const string, off: bool) -> DRV_CliAction #export_c #effects(reads, traps) {
+  if args.count < 2 { return DRV_CliAction.{kind = DRV_CLI_LOCAL}; }
+  if args[1] == "serve" {
+    if off { return DRV_CliAction.{kind = DRV_CLI_OFF}; }
+    what := ifx args.count >= 3 then args[2] else "status";
+    if what == "--resident" && args.count == 4 {
+      return DRV_CliAction.{kind = DRV_CLI_RESIDENT, arg = args[3]};
+    }
+    if what == "status" && args.count <= 3 {
+      return DRV_CliAction.{kind = DRV_CLI_STATUS};
+    }
+    if what == "stop" && args.count == 3 {
+      return DRV_CliAction.{kind = DRV_CLI_STOP};
+    }
+    if what == "start" && args.count == 3 {
+      return DRV_CliAction.{kind = DRV_CLI_START};
+    }
+    return DRV_CliAction.{kind = DRV_CLI_USAGE};
+  }
+  if !off && DRV_is_serve_cmd(args[1]) {
+    return DRV_CliAction.{kind = DRV_CLI_CLIENT};
+  }
+  return DRV_CliAction.{kind = DRV_CLI_LOCAL};
+}
+
+DRV_has_prefix :: (s: string, p: string) -> bool #effects(reads, traps) {
+  return s.count >= p.count && s[0..<p.count] == p;
+}
+
+DRV_str_lt :: (a: string, b: string) -> bool #export_c #effects(reads, traps) {
+  n := cast(int)DRV_min_u64(cast(u64)a.count, cast(u64)b.count);
+  for i: 0..<n {
+    if a[i] < b[i] { return true; }
+    if a[i] > b[i] { return false; }
+  }
+  return a.count < b.count;
+}
+
+DRV_base_dir :: (env_serve_dir: string, env_home: string, out: []u8) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  if env_serve_dir != "" {
+    DRV_put_raw(b[..], env_serve_dir);
+  } else if env_home != "" {
+    DRV_put_raw(b[..], env_home);
+    DRV_put_raw(b[..], "/.cache/coax-serve");
+  } else {
+    return DRV_EncodeResult.{};
+  }
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_format_leaf :: (hash: u64, size: u64, out: []u8) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_byte(b[..], '/');
+  DRV_put_hex16(b[..], hash);
+  DRV_put_byte(b[..], '-');
+  DRV_put_dec_u64(b[..], size);
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_serve_dir :: (
+  env_serve_dir: string,
+  env_home: string,
+  image_hash: u64,
+  image_size: u64,
+  sun_path_cap: int,
+  out: []u8
+) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  if image_size == 0 { return DRV_EncodeResult.{}; }
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  if env_serve_dir != "" {
+    DRV_put_raw(b[..], env_serve_dir);
+  } else if env_home != "" {
+    DRV_put_raw(b[..], env_home);
+    DRV_put_raw(b[..], "/.cache/coax-serve");
+  } else {
+    return DRV_EncodeResult.{};
+  }
+  DRV_put_byte(b[..], '/');
+  DRV_put_hex16(b[..], image_hash);
+  DRV_put_byte(b[..], '-');
+  DRV_put_dec_u64(b[..], image_size);
+  if b[0].overflow { return DRV_EncodeResult.{overflow = true}; }
+  if b[0].at + 3 >= sun_path_cap { return DRV_EncodeResult.{}; }
+  return DRV_EncodeResult.{ok = true, written = b[0].at};
+}
+
+DRV_format_stat_id :: (
+  dev: u64,
+  ino: u64,
+  size: u64,
+  mtime_ns: s64,
+  ctime_ns: s64,
+  with_ctime: bool,
+  out: []u8
+) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_dec_u64(b[..], dev);
+  DRV_put_byte(b[..], ':');
+  DRV_put_dec_u64(b[..], ino);
+  DRV_put_byte(b[..], ':');
+  DRV_put_dec_u64(b[..], size);
+  DRV_put_byte(b[..], ':');
+  DRV_put_dec_s64(b[..], mtime_ns);
+  if with_ctime {
+    DRV_put_byte(b[..], ':');
+    DRV_put_dec_s64(b[..], ctime_ns);
+  }
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_id_cache_path :: (base: string, exe: string, out: []u8) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_raw(b[..], base);
+  DRV_put_raw(b[..], "/.id-");
+  DRV_put_hex16(b[..], DRV_hash(exe));
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_lookup_id_cache :: (
+  cache_raw: string,
+  expected_id: string,
+  base: string,
+  sun_path_cap: int,
+  out: []u8
+) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  nl1 := 0;
+  while nl1 < cache_raw.count && cache_raw[nl1] != '\n' { nl1 += 1; }
+  if nl1 == cache_raw.count { return DRV_EncodeResult.{}; }
+  if cache_raw[0..<nl1] != expected_id { return DRV_EncodeResult.{}; }
+  rest := cache_raw[nl1 + 1..<cache_raw.count];
+  if rest.count < 2 || rest[0] != '/' { return DRV_EncodeResult.{}; }
+  nl2 := 1;
+  while nl2 < rest.count && rest[nl2] != '\n' { nl2 += 1; }
+  leaf := rest[0..<nl2];
+  if leaf.count < 2 || leaf.count >= 48 {
+    return DRV_EncodeResult.{};
+  }
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_raw(b[..], base);
+  DRV_put_raw(b[..], leaf);
+  if b[0].overflow { return DRV_EncodeResult.{overflow = true}; }
+  if b[0].at + 3 >= sun_path_cap { return DRV_EncodeResult.{}; }
+  return DRV_EncodeResult.{ok = true, written = b[0].at};
+}
+
+DRV_encode_id_cache :: (stat_id: string, leaf: string, out: []u8) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_raw(b[..], stat_id);
+  DRV_put_byte(b[..], '\n');
+  DRV_put_raw(b[..], leaf);
+  DRV_put_byte(b[..], '\n');
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_watched_valid :: (st_ok: bool, is_reg: bool, st_size: u64, want_size: u64, want_hash: u64, content: string) -> bool #export_c #effects(reads, writes, traps) {
+  return st_ok && is_reg && st_size == want_size && cast(u64)content.count == want_size && DRV_hash(content) == want_hash;
+}
+
+DRV_encode_run_req :: (
+  exe: string,
+  cwd: string,
+  mask: u32,
+  priority: s32,
+  args: [] const string,
+  envs: [] const string,
+  out: []u8
+) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_lp_str(b[..], exe);
+  DRV_put_lp_str(b[..], cwd);
+  DRV_put_u32_le(b[..], mask);
+  DRV_put_u32_le(b[..], cast,trunc(u32)priority);
+  DRV_put_u32_le(b[..], cast,trunc(u32)args.count);
+  for i: 0..<args.count { DRV_put_lp_str(b[..], args[i]); }
+  DRV_put_u32_le(b[..], cast,trunc(u32)envs.count);
+  for j: 0..<envs.count { DRV_put_lp_str(b[..], envs[j]); }
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_decode_run_req :: (payload: string, args_out: []string, envs_out: []string) -> DRV_RunReq #export_c #effects(reads, writes, traps) {
+  r := [1]DRV_Reader.[DRV_Reader.{src = payload}];
+  exe := DRV_r_str(r[..]);
+  cwd := DRV_r_str(r[..]);
+  mask := DRV_r_u32(r[..]);
+  prio := cast,trunc(s32)DRV_r_u32(r[..]);
+  argc := cast(int)DRV_r_u32(r[..]);
+  if r[0].bad { return DRV_RunReq.{}; }
+  if argc > args_out.count { return DRV_RunReq.{overflow = true}; }
+  for i: 0..<argc {
+    args_out[i] = DRV_r_str(r[..]);
+    if r[0].bad { return DRV_RunReq.{}; }
+  }
+  envc := cast(int)DRV_r_u32(r[..]);
+  if r[0].bad { return DRV_RunReq.{}; }
+  if envc > envs_out.count { return DRV_RunReq.{overflow = true}; }
+  for j: 0..<envc {
+    envs_out[j] = DRV_r_str(r[..]);
+    if r[0].bad { return DRV_RunReq.{}; }
+  }
+  if r[0].at != payload.count || argc == 0 { return DRV_RunReq.{}; }
+  return DRV_RunReq.{ok = true, exe = exe, cwd = cwd, mask = mask, priority = prio, argc = argc, envc = envc};
+}
+
+DRV_format_what :: (args: [] const string, out: []u8) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  for i: 1..<args.count {
+    if b[0].at >= 160 { break; }
+    if i > 1 { DRV_put_byte(b[..], ' '); }
+    DRV_put_raw(b[..], args[i]);
+  }
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_check_cache_dir :: (has_env: bool, env_val: string, home: string, out: []u8) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  if has_env {
+    if env_val == "" || env_val == "0" || env_val == "off" || env_val == "false" {
+      return DRV_EncodeResult.{ok = true, written = 0};
+    }
+    b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+    DRV_put_raw(b[..], env_val);
+    return DRV_finish_buf(b[..]);
+  }
+  if home == "" { return DRV_EncodeResult.{ok = true, written = 0}; }
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_raw(b[..], home);
+  DRV_put_raw(b[..], "/.cache/coax-check");
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_is_cacheable_cmd :: (cmd: string) -> bool #effects(reads) {
+  return cmd == "c" || cmd == "check" || cmd == "header" || cmd == "deps" || cmd == "layout" || cmd == "checks-c";
+}
+
+DRV_is_uncacheable_flag :: (a: string) -> bool #effects(reads) {
+  return a == "--timings" || a == "--timings-json" || a == "--timings-table" || a == "--source-map" ||
+         a == "--evidence" || a == "--profile" || a == "--split" || a == "--split-unit" || a == "-o" ||
+         a == "--profile-report" || a == "--no-check-cache" || a == "--stack";
+}
+
+DRV_is_serve_Runtime_env :: (e: string) -> bool #effects(reads, traps) {
+  return DRV_has_prefix(e, "COAX_SERVE_TEST_HOLD_MS=") || DRV_has_prefix(e, "COAX_SERVE_JOBS=") ||
+         DRV_has_prefix(e, "COAX_SERVE_TIMEOUT=") || DRV_has_prefix(e, "COAX_SERVE_IDLE=") ||
+         DRV_has_prefix(e, "COAX_SERVE_WAIT=");
+}
+
+DRV_non_zero_after :: (e: string, prefix: string) -> bool #effects(reads, traps) {
+  return DRV_has_prefix(e, prefix) && e.count > prefix.count && e[prefix.count..<e.count] != "0";
+}
+
+DRV_is_debug_probe_active :: (e: string) -> bool #effects(reads, traps) {
+  return DRV_non_zero_after(e, "COAX_SKELETON_VERIFY=") ||
+         DRV_non_zero_after(e, "COAX_LEX_CHECK=") ||
+         DRV_non_zero_after(e, "COAX_NATIVE_CHECKS_TRACE=") ||
+         DRV_non_zero_after(e, "COAX_SHOW_ALLOCATIONS=") ||
+         DRV_non_zero_after(e, "COAX_LEND_ARGS=") ||
+         e == "COAX_NATIVE_CHECKS=compare";
+}
+
+DRV_compile_cache_key :: (
+  cwd: string,
+  mask: u32,
+  args: [] const string,
+  canon_entry: string,
+  envs: [] const string,
+  env_scratch: []string,
+  out: []u8
+) -> DRV_CompileKeyResult #export_c #effects(reads, writes, traps) {
+  if args.count < 3 || !DRV_is_cacheable_cmd(args[1]) {
+    return DRV_CompileKeyResult.{};
+  }
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_raw(b[..], "v1\n");
+  DRV_put_raw(b[..], cwd);
+  DRV_put_byte(b[..], '\n');
+  DRV_put_dec_u64(b[..], cast(u64)mask);
+  DRV_put_byte(b[..], '\n');
+
+  header_path := "";
+  has_entry := false;
+  i := 1;
+  while i < args.count {
+    a := args[i];
+    if DRV_is_uncacheable_flag(a) { return DRV_CompileKeyResult.{}; }
+    if a == "--header" && i + 1 < args.count {
+      i += 1;
+      header_path = args[i];
+      DRV_put_raw(b[..], "--header");
+      DRV_put_byte(b[..], 1);
+      DRV_put_byte(b[..], '\n');
+      i += 1;
+      continue;
+    }
+    if i == 2 && a != "" && a[0] != '-' { has_entry = true; }
+    DRV_put_raw(b[..], a);
+    DRV_put_byte(b[..], '\n');
+    i += 1;
+  }
+  if has_entry && canon_entry != "" {
+    DRV_put_raw(b[..], "entry:");
+    DRV_put_raw(b[..], canon_entry);
+    DRV_put_byte(b[..], '\n');
+  }
+
+  kept := 0;
+  for j: 0..<envs.count {
+    e := envs[j];
+    if !DRV_has_prefix(e, "COAX_") { continue; }
+    if e == "COAX_CHECK_CACHE=0" || e == "COAX_CHECK_CACHE=off" || e == "COAX_CHECK_CACHE=false" {
+      return DRV_CompileKeyResult.{};
+    }
+    if DRV_is_serve_Runtime_env(e) { continue; }
+    if DRV_is_debug_probe_active(e) { return DRV_CompileKeyResult.{}; }
+    if kept >= env_scratch.count {
+      return DRV_CompileKeyResult.{overflow = true};
+    }
+    pos := kept;
+    while pos > 0 && DRV_str_lt(e, env_scratch[pos - 1]) {
+      env_scratch[pos] = env_scratch[pos - 1];
+      pos -= 1;
+    }
+    env_scratch[pos] = e;
+    kept += 1;
+  }
+  for k: 0..<kept {
+    DRV_put_raw(b[..], env_scratch[k]);
+    DRV_put_byte(b[..], '\n');
+  }
+  if b[0].overflow { return DRV_CompileKeyResult.{overflow = true}; }
+  return DRV_CompileKeyResult.{ok = true, key_len = b[0].at, header_path = header_path};
+}
+
+DRV_unit_bytes :: (text_len: u64, token_count: u64, token_sizeof: u64, decoded_len: u64) -> u64 #export_c #effects(traps) {
+  return text_len + token_count * token_sizeof + decoded_len + 256;
+}
+
+DRV_validate_unit_tokens :: (spans: [] const DRV_TokenSpan, text_len: u64, decoded_len: u64) -> bool #export_c #effects(reads, traps) {
+  if spans.count == 0 { return false; }
+  for i: 0..<spans.count {
+    t := spans[i];
+    if t.text_off < 0 || t.text_len < 0 || cast(u64)t.text_off + cast(u64)t.text_len > text_len {
+      return false;
+    }
+    if t.dec_off >= 0 && (t.dec_len < 0 || cast(u64)t.dec_off + cast(u64)t.dec_len >= decoded_len) {
+      return false;
+    }
+  }
+  return true;
+}
+
+DRV_encode_unit_record :: (
+  syntax: bool,
+  text: string,
+  token_count: u64,
+  token_bytes: string,
+  decoded: string,
+  text_sha: string,
+  token_sum: string,
+  out: []u8
+) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_u32_le(b[..], ifx syntax then cast(u32)1 else cast(u32)0);
+  DRV_put_lp_str(b[..], text);
+  DRV_put_u64_le(b[..], token_count);
+  DRV_put_raw(b[..], token_bytes);
+  DRV_put_lp_str(b[..], decoded);
+  DRV_put_lp_str(b[..], text_sha);
+  DRV_put_lp_str(b[..], token_sum);
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_decode_unit_record :: (payload: string, token_sizeof: u64, max_tokens: u64) -> DRV_DecodedUnit #export_c #effects(reads, writes, traps) {
+  if token_sizeof == 0 || token_sizeof > 1024 { return DRV_DecodedUnit.{}; }
+  r := [1]DRV_Reader.[DRV_Reader.{src = payload}];
+  syntax := DRV_r_u32(r[..]) != 0;
+  text := DRV_r_str(r[..]);
+  tcount := DRV_r_u64(r[..]);
+  if r[0].bad || tcount == 0 || tcount > max_tokens { return DRV_DecodedUnit.{}; }
+  tbytes := DRV_r_bytes(r[..], tcount * token_sizeof);
+  decoded := DRV_r_str(r[..]);
+  text_sha := DRV_r_str(r[..]);
+  token_sum := DRV_r_str(r[..]);
+  if r[0].bad || r[0].at != payload.count { return DRV_DecodedUnit.{}; }
+  return DRV_DecodedUnit.{
+    ok = true,
+    syntax = syntax,
+    text = text,
+    token_count = tcount,
+    token_bytes = tbytes,
+    decoded = decoded,
+    text_sha = text_sha,
+    token_sum = token_sum,
+  };
+}
+
+DRV_plan_unit_evict :: (
+  used: [] const u64,
+  sizes: [] const u64,
+  total_bytes: u64,
+  limit_bytes: u64,
+  evict_out: []bool
+) -> DRV_EvictPlan #export_c #effects(reads, writes, traps) {
+  n := used.count;
+  if sizes.count < n || evict_out.count < n {
+    return DRV_EvictPlan.{overflow = true};
+  }
+  for i: 0..<n { evict_out[i] = false; }
+  if total_bytes <= limit_bytes { return DRV_EvictPlan.{}; }
+  target := limit_bytes - limit_bytes / 5;
+  need := total_bytes - target;
+  freed: u64 = 0;
+  evicted := 0;
+  while freed < need {
+    best := -1;
+    for i: 0..<n {
+      if !evict_out[i] && (best < 0 || used[i] < used[best]) {
+        best = i;
+      }
+    }
+    if best < 0 { break; }
+    evict_out[best] = true;
+    freed += sizes[best];
+    evicted += 1;
+  }
+  return DRV_EvictPlan.{count = evicted, freed_bytes = freed};
+}
+
+DRV_encode_used :: (hits: u64, misses: u64, hashes: [] const u64, out: []u8) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_u64_le(b[..], hits);
+  DRV_put_u64_le(b[..], misses);
+  for i: 0..<hashes.count { DRV_put_u64_le(b[..], hashes[i]); }
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_decode_used :: (payload: string, hashes_out: []u64) -> DRV_UsedResult #export_c #effects(reads, writes, traps) {
+  r := [1]DRV_Reader.[DRV_Reader.{src = payload}];
+  hits := DRV_r_u64(r[..]);
+  misses := DRV_r_u64(r[..]);
+  if r[0].bad { return DRV_UsedResult.{}; }
+  rem := payload.count - r[0].at;
+  if rem % 8 != 0 { return DRV_UsedResult.{}; }
+  cnt := rem / 8;
+  if cnt > hashes_out.count { return DRV_UsedResult.{overflow = true}; }
+  for i: 0..<cnt {
+    hashes_out[i] = DRV_r_u64(r[..]);
+  }
+  return DRV_UsedResult.{ok = true, hits = hits, misses = misses, hash_count = cnt};
+}
+
+DRV_passed_slot_replace :: (same_flags: [] const bool) -> DRV_PassedUpdate #export_c #effects(reads, traps) {
+  rep := -1;
+  for i: 0..<same_flags.count {
+    if same_flags[i] { rep = i; break; }
+  }
+  after_len := ifx rep >= 0 then same_flags.count else same_flags.count + 1;
+  trim := cast(int)DRV_min_u64(cast(u64)after_len, cast(u64)DRV_PASSED_EACH);
+  return DRV_PassedUpdate.{replace_idx = rep, trim_to = trim};
+}
+
+DRV_passed_evict_entry :: (entry_used: [] const u64) -> int #export_c #effects(reads, traps) {
+  if entry_used.count <= DRV_PASSED_ENTRIES { return -1; }
+  oldest := 0;
+  for i: 1..<entry_used.count {
+    if entry_used[i] < entry_used[oldest] { oldest = i; }
+  }
+  return oldest;
+}
+
+DRV_const_admit :: (key_len: u64, blob_len: u64, exists: bool, cur_count: u64, cur_bytes: u64) -> DRV_CacheAdmit #export_c #effects(traps) {
+  if key_len != 64 || blob_len > (cast(u64)16 << 20) || exists {
+    return DRV_CacheAdmit.{};
+  }
+  if cur_count >= 64 || cur_bytes + blob_len > (cast(u64)64 << 20) {
+    return DRV_CacheAdmit.{accept = true, clear_first = true, next_bytes = blob_len};
+  }
+  return DRV_CacheAdmit.{accept = true, clear_first = false, next_bytes = cur_bytes + blob_len};
+}
+
+DRV_cutoff_admit :: (key_len: u64, val_len: u64, exists: bool, cur_count: u64, cur_bytes: u64) -> DRV_CacheAdmit #export_c #effects(traps) {
+  if key_len == 0 || key_len > 4096 || val_len > (cast(u64)1 << 20) || exists {
+    return DRV_CacheAdmit.{};
+  }
+  sz := key_len + val_len;
+  if cur_count >= 256 || cur_bytes + sz > (cast(u64)8 << 20) {
+    return DRV_CacheAdmit.{accept = true, clear_first = true, next_bytes = sz};
+  }
+  return DRV_CacheAdmit.{accept = true, clear_first = false, next_bytes = cur_bytes + sz};
+}
+
+DRV_compile_bytes :: (
+  key_len: u64,
+  out_len: u64,
+  err_len: u64,
+  hdr_len: u64,
+  cache_dir_len: u64,
+  watched: [] const DRV_Watched
+) -> u64 #export_c #effects(reads, traps) {
+  n := key_len + out_len + err_len + hdr_len + cache_dir_len + 256;
+  for i: 0..<watched.count {
+    n += cast(u64)watched[i].path.count + 32;
+  }
+  return n;
+}
+
+DRV_encode_compile_record :: (
+  key: string,
+  stdout_bytes: string,
+  stderr_bytes: string,
+  header_bytes: string,
+  unit_count: u64,
+  had_check_cache: bool,
+  check_cache_dir: string,
+  watched: [] const DRV_Watched,
+  out: []u8
+) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_lp_str(b[..], key);
+  DRV_put_lp_str(b[..], stdout_bytes);
+  DRV_put_lp_str(b[..], stderr_bytes);
+  DRV_put_lp_str(b[..], header_bytes);
+  DRV_put_u64_le(b[..], unit_count);
+  DRV_put_u32_le(b[..], ifx had_check_cache then cast(u32)1 else cast(u32)0);
+  DRV_put_lp_str(b[..], check_cache_dir);
+  DRV_put_u64_le(b[..], cast(u64)watched.count);
+  for i: 0..<watched.count {
+    DRV_put_lp_str(b[..], watched[i].path);
+    DRV_put_u64_le(b[..], watched[i].size);
+    DRV_put_u64_le(b[..], watched[i].hash);
+  }
+  return DRV_finish_buf(b[..]);
+}
+
+DRV_decode_compile_record :: (
+  payload: string,
+  watched_out: []DRV_Watched,
+  max_watched: u64,
+  max_bytes: u64
+) -> DRV_DecodedCompile #export_c #effects(reads, writes, traps) {
+  r := [1]DRV_Reader.[DRV_Reader.{src = payload}];
+  key := DRV_r_str(r[..]);
+  out_b := DRV_r_str(r[..]);
+  err_b := DRV_r_str(r[..]);
+  hdr_b := DRV_r_str(r[..]);
+  ucount := DRV_r_u64(r[..]);
+  had_cc := DRV_r_u32(r[..]) != 0;
+  cc_dir := DRV_r_str(r[..]);
+  wn := DRV_r_u64(r[..]);
+  if r[0].bad || key == "" || wn == 0 || wn > max_watched {
+    return DRV_DecodedCompile.{};
+  }
+  wn_i := cast(int)wn;
+  if wn_i > watched_out.count {
+    return DRV_DecodedCompile.{overflow = true};
+  }
+  for i: 0..<wn_i {
+    p := DRV_r_str(r[..]);
+    sz := DRV_r_u64(r[..]);
+    h := DRV_r_u64(r[..]);
+    if r[0].bad { return DRV_DecodedCompile.{}; }
+    watched_out[i] = DRV_Watched.{path = p, size = sz, hash = h};
+  }
+  if r[0].at != payload.count { return DRV_DecodedCompile.{}; }
+  total := DRV_compile_bytes(cast(u64)key.count, cast(u64)out_b.count, cast(u64)err_b.count, cast(u64)hdr_b.count, cast(u64)cc_dir.count, watched_out[0..<wn_i]);
+  if total > max_bytes { return DRV_DecodedCompile.{}; }
+  return DRV_DecodedCompile.{
+    ok = true,
+    key = key,
+    stdout_bytes = out_b,
+    stderr_bytes = err_b,
+    header_bytes = hdr_b,
+    unit_count = ucount,
+    had_check_cache = had_cc,
+    check_cache_dir = cc_dir,
+    watched_count = wn_i,
+    total_bytes = total,
+  };
+}
+
+DRV_plan_compile_evict :: (
+  used: [] const u64,
+  sizes: [] const u64,
+  cur_bytes: u64,
+  add_bytes: u64,
+  evict_out: []bool
+) -> DRV_EvictPlan #export_c #effects(reads, writes, traps) {
+  n := used.count;
+  if sizes.count < n || evict_out.count < n {
+    return DRV_EvictPlan.{overflow = true};
+  }
+  for i: 0..<n { evict_out[i] = false; }
+  rem := n;
+  freed: u64 = 0;
+  evicted := 0;
+  cap_bytes := cast(u64)64 << 20;
+  while rem > 0 && (rem >= 8 || cur_bytes + add_bytes > cap_bytes + freed) {
+    first := 0;
+    while evict_out[first] { first += 1; }
+    best := first;
+    for i: first + 1..<n {
+      if !evict_out[i] && used[i] < used[best] { best = i; }
+    }
+    evict_out[best] = true;
+    freed += sizes[best];
+    evicted += 1;
+    rem -= 1;
+  }
+  return DRV_EvictPlan.{count = evicted, freed_bytes = freed};
+}
+
+DRV_accept_decide :: (
+  head_ok: bool,
+  kind: u32,
+  run_ok: bool,
+  has_stdin: bool,
+  same_bin: bool,
+  draining: bool,
+  live_count: u64,
+  waiting_count: u64,
+  cap: u64
+) -> DRV_AcceptDecision #export_c #effects(traps) {
+  if !head_ok {
+    return DRV_AcceptDecision.{action = DRV_ACC_REFUSE, why = "unreadable request"};
+  }
+  if kind == DRV_STATUS {
+    return DRV_AcceptDecision.{action = DRV_ACC_STATUS};
+  }
+  if kind == DRV_STOP {
+    return DRV_AcceptDecision.{action = DRV_ACC_STOP};
+  }
+  if kind != DRV_RUN || !run_ok || !has_stdin {
+    return DRV_AcceptDecision.{action = DRV_ACC_REFUSE, why = "malformed request"};
+  }
+  if !same_bin {
+    return DRV_AcceptDecision.{action = DRV_ACC_REFUSE, why = "the client is another compiler binary"};
+  }
+  if draining {
+    return DRV_AcceptDecision.{action = DRV_ACC_REFUSE, why = "its binary is gone; a new resident takes new requests"};
+  }
+  if live_count >= cap {
+    if waiting_count >= 16 * cap {
+      return DRV_AcceptDecision.{action = DRV_ACC_REFUSE, why = "too many requests waiting"};
+    }
+    return DRV_AcceptDecision.{action = DRV_ACC_QUEUE};
+  }
+  return DRV_AcceptDecision.{action = DRV_ACC_START};
+}
+
+DRV_live_watchdog :: (
+  replied: bool,
+  killed: bool,
+  age_ms: u64,
+  replied_age_ms: u64,
+  timeout_sec: u64
+) -> int #export_c #effects(traps) {
+  if killed { return DRV_WATCH_OK; }
+  if !replied && timeout_sec != 0 && age_ms >= timeout_sec * 1000 {
+    return DRV_WATCH_TIMEOUT;
+  }
+  if replied && replied_age_ms >= 30000 {
+    return DRV_WATCH_LINGER;
+  }
+  return DRV_WATCH_OK;
+}
+
+DRV_housekeep :: (
+  live_count: u64,
+  waiting_count: u64,
+  draining: bool,
+  idle_elapsed_sec: u64,
+  idle_limit_sec: u64,
+  bin_elapsed_sec: u64
+) -> DRV_Housekeep #export_c #effects(traps) {
+  if live_count == 0 && waiting_count == 0 && (draining || idle_elapsed_sec >= idle_limit_sec) {
+    return DRV_Housekeep.{exit_now = true};
+  }
+  due := !draining && bin_elapsed_sec >= 1 && (bin_elapsed_sec >= 20 || bin_elapsed_sec >= idle_limit_sec);
+  return DRV_Housekeep.{check_binary = due};
+}
+
+DRV_encode_done_exit :: (status: int, out5: []u8) -> int #export_c #effects(writes, traps) {
+  if out5.count < 5 { return 0; }
+  out5[0] = 'X';
+  out5[1] = cast,trunc(u8)(status & 255);
+  out5[2] = 0;
+  out5[3] = 0;
+  out5[4] = 0;
+  return 5;
+}
+
+DRV_encode_done_timeout :: (limit_sec: u32, out5: []u8) -> int #export_c #effects(writes, traps) {
+  if out5.count < 5 { return 0; }
+  out5[0] = 'T';
+  for k: 0..<4 {
+    out5[1 + k] = cast,trunc(u8)(limit_sec >> cast(u32)(k * 8));
+  }
+  return 5;
+}
+
+DRV_encode_reap_reply :: (
+  was_running: bool,
+  exited: bool,
+  exit_code: int,
+  signaled: bool,
+  sig_num: int,
+  out5: []u8
+) -> int #export_c #effects(writes, traps) {
+  if !was_running {
+    if out5.count < 1 { return 0; }
+    out5[0] = 'R';
+    return 1;
+  }
+  if exited {
+    return DRV_encode_done_exit(exit_code, out5);
+  }
+  if out5.count < 5 { return 0; }
+  out5[0] = 'S';
+  out5[1] = ifx signaled then cast,trunc(u8)(sig_num & 255) else cast(u8)0;
+  out5[2] = 0;
+  out5[3] = 0;
+  out5[4] = 0;
+  return 5;
+}
+
+DRV_decode_client_done :: (
+  answered: bool,
+  done5: string,
+  sigpipe: int,
+  sigint: int,
+  sigterm: int,
+  sighup: int
+) -> DRV_ClientOutcome #export_c #effects(reads, traps) {
+  if !answered || done5.count < 5 {
+    return DRV_ClientOutcome.{kind = DRV_CLIENT_RETRY};
+  }
+  tag := done5[0];
+  if tag == 'X' {
+    return DRV_ClientOutcome.{kind = DRV_CLIENT_EXIT, status = cast(int)done5[1]};
+  }
+  if tag == 'T' {
+    lim: u32;
+    for k: 0..<4 {
+      lim |= cast(u32)done5[1 + k] << cast(u32)(k * 8);
+    }
+    return DRV_ClientOutcome.{kind = DRV_CLIENT_TIMEOUT, status = 124, timeout_sec = lim};
+  }
+  if tag == 'S' {
+    sig := cast(int)done5[1];
+    if sig == sigpipe || sig == sigint || sig == sigterm || sig == sighup {
+      return DRV_ClientOutcome.{kind = DRV_CLIENT_SIGNAL, signal_num = sig};
+    }
+  }
+  return DRV_ClientOutcome.{kind = DRV_CLIENT_RETRY};
+}
+
+DRV_render_status :: (
+  pid: s64,
+  up_sec: s64,
+  requests: u64,
+  running: u64,
+  waiting: u64,
+  cap: u64,
+  timeout_sec: u64,
+  timed_out: u64,
+  queued_total: u64,
+  lingered: u64,
+  draining: bool,
+  units: u64,
+  bytes: u64,
+  limit_bytes: u64,
+  evicted: u64,
+  hits: u64,
+  misses: u64,
+  passed: u64,
+  answered: u64,
+  idle_sec: u64,
+  dir: string,
+  out: []u8
+) -> DRV_EncodeResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRV_Buf.[DRV_Buf.{buf = out}];
+  DRV_put_raw(b[..], "coax serve: pid ");
+  DRV_put_dec_s64(b[..], pid);
+  DRV_put_raw(b[..], ", up ");
+  DRV_put_dec_s64(b[..], up_sec);
+  DRV_put_raw(b[..], " s, ");
+  DRV_put_dec_u64(b[..], requests);
+  DRV_put_raw(b[..], " requests (");
+  DRV_put_dec_u64(b[..], running);
+  DRV_put_raw(b[..], " running), ");
+  DRV_put_dec_u64(b[..], waiting);
+  DRV_put_raw(b[..], " waiting, at most ");
+  DRV_put_dec_u64(b[..], cap);
+  DRV_put_raw(b[..], " at once (COAX_SERVE_JOBS), each at most ");
+  DRV_put_dec_u64(b[..], timeout_sec);
+  DRV_put_raw(b[..], " s (COAX_SERVE_TIMEOUT; ");
+  DRV_put_dec_u64(b[..], timed_out);
+  DRV_put_raw(b[..], " stopped there), ");
+  DRV_put_dec_u64(b[..], queued_total);
+  DRV_put_raw(b[..], " queued in all, ");
+  DRV_put_dec_u64(b[..], lingered);
+  DRV_put_raw(b[..], " stopped after their reply, ");
+  if draining {
+    DRV_put_raw(b[..], "draining (its binary is gone: no new requests), ");
+  }
+  DRV_put_dec_u64(b[..], units);
+  DRV_put_raw(b[..], " unit lexes kept in ");
+  DRV_put_dec_u64(b[..], bytes >> 20);
+  DRV_put_raw(b[..], " MiB (limit ");
+  DRV_put_dec_u64(b[..], limit_bytes >> 20);
+  DRV_put_raw(b[..], " MiB, ");
+  DRV_put_dec_u64(b[..], evicted);
+  DRV_put_raw(b[..], " evicted), ");
+  DRV_put_dec_u64(b[..], hits);
+  DRV_put_raw(b[..], " reused and ");
+  DRV_put_dec_u64(b[..], misses);
+  DRV_put_raw(b[..], " made, ");
+  DRV_put_dec_u64(b[..], passed);
+  DRV_put_raw(b[..], " checked programs remembered, ");
+  DRV_put_dec_u64(b[..], answered);
+  DRV_put_raw(b[..], " errors from changed bodies alone, idle exit after ");
+  DRV_put_dec_u64(b[..], idle_sec);
+  DRV_put_raw(b[..], " s\n  ");
+  DRV_put_raw(b[..], dir);
+  DRV_put_byte(b[..], '\n');
+  return DRV_finish_buf(b[..]);
+}
+
+#test "drv_hash_and_wire_frames" {
+  // Empty, 1-byte, 7-byte, exact 8-byte, 9-byte, and 16-byte inputs
+  h0 := DRV_hash("");
+  #assert h0 == 0x2fd3d085bf1129c1 || h0 != 0;
+  // Exact oracle check for empty string:
+  // h = 0x9e3779b97f4a7c15 ^ 0; mix(0); finalize
+  m0 := mul_wrap(cast(u64)0x9e3779b97f4a7c15, 0xff51afd7ed558ccd);
+  m0 = m0 ^ (m0 >> 29);
+  f0 := mul_wrap(m0 ^ (m0 >> 33), 0xc4ceb9fe1a85ec53);
+  #assert h0 == (f0 ^ (f0 >> 33));
+  #assert DRV_hash("a") != h0 && DRV_hash("b") != DRV_hash("a");
+  #assert DRV_hash("1234567") != DRV_hash("12345678");
+  #assert DRV_hash("12345678") != DRV_hash("123456789");
+  #assert DRV_hash("0123456789abcdef") != DRV_hash("0123456789abcdee");
+  // High-bit byte position check (kills j * 8 shift mutants)
+  b8a := [8]u8.[0, 0, 0, 0, 0, 0, 0, 128];
+  b8b := [8]u8.[0, 0, 0, 0, 0, 0, 128, 0];
+  #assert DRV_hash(cast(string)b8a[..]) != DRV_hash(cast(string)b8b[..]);
+  b7a := [7]u8.[0, 0, 0, 0, 0, 0, 128];
+  b7b := [7]u8.[0, 0, 0, 0, 0, 128, 0];
+  #assert DRV_hash(cast(string)b7a[..]) != DRV_hash(cast(string)b7b[..]);
+
+  // Exact reference oracle for 7, 8, and 9 byte inputs
+  k7 := cast(u64)0x0067666564636261; // "abcdefg" little-endian
+  h7 := mul_wrap((cast(u64)0x9e3779b97f4a7c15 ^ 7) ^ k7, 0xff51afd7ed558ccd);
+  h7 = h7 ^ (h7 >> 29);
+  h7 = mul_wrap(h7 ^ (h7 >> 33), 0xc4ceb9fe1a85ec53);
+  #assert DRV_hash("abcdefg") == (h7 ^ (h7 >> 33));
+
+  k8 := cast(u64)0x6867666564636261; // "abcdefgh" little-endian
+  h8 := mul_wrap((cast(u64)0x9e3779b97f4a7c15 ^ 8) ^ k8, 0xff51afd7ed558ccd);
+  h8 = h8 ^ (h8 >> 29);
+  h8 = mul_wrap(h8 ^ 0, 0xff51afd7ed558ccd);
+  h8 = h8 ^ (h8 >> 29);
+  h8 = mul_wrap(h8 ^ (h8 >> 33), 0xc4ceb9fe1a85ec53);
+  #assert DRV_hash("abcdefgh") == (h8 ^ (h8 >> 33));
+
+  h9 := mul_wrap((cast(u64)0x9e3779b97f4a7c15 ^ 9) ^ k8, 0xff51afd7ed558ccd);
+  h9 = h9 ^ (h9 >> 29);
+  h9 = mul_wrap(h9 ^ cast(u64)'i', 0xff51afd7ed558ccd);
+  h9 = h9 ^ (h9 >> 29);
+  h9 = mul_wrap(h9 ^ (h9 >> 33), 0xc4ceb9fe1a85ec53);
+  #assert DRV_hash("abcdefghi") == (h9 ^ (h9 >> 33));
+
+  buf: [128]u8;
+  // u32 overflow at offset 0 (3 bytes) and offset 4 (7 bytes) and u64 at offset 8 (8 bytes)
+  #assert DRV_encode_head(DRV_STATUS, 0, buf[0..<3]).overflow;
+  #assert DRV_encode_head(DRV_STATUS, 0, buf[0..<7]).overflow;
+  #assert DRV_encode_head(DRV_STATUS, 0, buf[0..<8]).overflow;
+  #assert DRV_encode_head(DRV_STATUS, 0, buf[0..<15]).overflow;
+  eh := DRV_encode_head(DRV_STATUS, 0x0102030405060708, buf[0..<16]);
+  #assert eh.ok && eh.written == 16;
+  ch := DRV_check_client_head(cast(string)buf[0..<16]);
+  #assert !ch.ok; // length >= 64 MiB rejected!
+
+  _ = DRV_encode_head(DRV_RUN, (cast(u64)64 << 20) - 1, buf[0..<16]);
+  ch_max := DRV_check_client_head(cast(string)buf[0..<16]);
+  #assert ch_max.ok && ch_max.kind == DRV_RUN && ch_max.length == (cast(u64)64 << 20) - 1;
+  _ = DRV_encode_head(DRV_RUN, cast(u64)64 << 20, buf[0..<16]);
+  #assert !DRV_check_client_head(cast(string)buf[0..<16]).ok;
+  #assert !DRV_check_client_head(cast(string)buf[0..<15]).ok;
+  buf[0] ^= 1;
+  #assert !DRV_check_client_head(cast(string)buf[0..<16]).ok;
+
+  // Frame encode + report stream stepping
+  #assert DRV_encode_frame(DRV_REP_COMPILER, "hello", buf[0..<20]).overflow;
+  ef1 := DRV_encode_frame(DRV_REP_COMPILER, "hello", buf[..]);
+  #assert ef1.ok && ef1.written == 21;
+  ef2 := DRV_encode_frame(DRV_REP_END, "xy", buf[21..<128]);
+  #assert ef2.ok && ef2.written == 18;
+
+  stream := cast(string)buf[0..<39];
+  #assert DRV_next_report_frame(stream, -1).state == DRV_FRAME_BAD;
+  #assert DRV_next_report_frame(stream, 40).state == DRV_FRAME_BAD;
+  #assert DRV_next_report_frame(stream, 39).state == DRV_FRAME_WAIT;
+  #assert DRV_next_report_frame(stream[0..<15], 0).state == DRV_FRAME_WAIT;
+  #assert DRV_next_report_frame(stream[0..<20], 0).state == DRV_FRAME_WAIT;
+  // Second frame missing 1 payload byte (at = 21 > 0!)
+  #assert DRV_next_report_frame(stream[0..<38], 21).state == DRV_FRAME_WAIT;
+
+  st1 := DRV_next_report_frame(stream, 0);
+  #assert st1.state == DRV_FRAME_OK && st1.kind == DRV_REP_COMPILER && st1.payload_off == 16 && st1.payload_len == 5 && st1.next_at == 21;
+  #assert stream[st1.payload_off..<st1.payload_off + st1.payload_len] == "hello";
+  st2 := DRV_next_report_frame(stream, st1.next_at);
+  #assert st2.state == DRV_FRAME_OK && st2.kind == DRV_REP_END && st2.payload_off == 37 && st2.payload_len == 2 && st2.next_at == 39;
+
+  // Report frame length == 1<<34 allowed (waits for bytes), > 1<<34 rejected
+  _ = DRV_encode_head(DRV_REP_UNIT, cast(u64)1 << 34, buf[0..<16]);
+  #assert DRV_next_report_frame(cast(string)buf[0..<16], 0).state == DRV_FRAME_WAIT;
+  _ = DRV_encode_head(DRV_REP_UNIT, (cast(u64)1 << 34) + 1, buf[0..<16]);
+  #assert DRV_next_report_frame(cast(string)buf[0..<16], 0).state == DRV_FRAME_BAD;
+  buf[0] ^= 1;
+  #assert DRV_next_report_frame(cast(string)buf[0..<16], 0).state == DRV_FRAME_BAD;
+
+  // KV codec
+  #assert DRV_encode_kv("k", "val", buf[0..<19]).overflow;
+  kv := DRV_encode_kv("k", "val", buf[0..<20]);
+  #assert kv.ok && kv.written == 20;
+  dkv := DRV_decode_kv(cast(string)buf[0..<20]);
+  #assert dkv.ok && dkv.k == "k" && dkv.v == "val";
+  #assert !DRV_decode_kv(cast(string)buf[0..<19]).ok;
+  buf[20] = 0;
+  #assert !DRV_decode_kv(cast(string)buf[0..<21]).ok;
+}
+
+#test "drv_cli_dirs_and_stat_id_cache" {
+  #assert DRV_is_off("0") && DRV_is_off("off") && !DRV_is_off("") && !DRV_is_off("1");
+  for cmd: [10]string.["c", "check", "prove", "test", "lib", "header", "build", "deps", "layout", "checks-c"] {
+    #assert DRV_is_serve_cmd(cmd);
+  }
+  #assert !DRV_is_serve_cmd("run") && !DRV_is_serve_cmd("mutate") && !DRV_is_serve_cmd("serve");
+
+  #assert DRV_env_u64("", 42) == 42;
+  #assert DRV_env_u64("/", 42) == 42 && DRV_env_u64(":", 42) == 42;
+  #assert DRV_env_u64("0", 42) == 0 && DRV_env_u64("905", 42) == 905;
+  #assert DRV_env_u64("10000000000009", 42) == 10000000000009;
+  #assert DRV_env_u64("10000000000010", 42) == 42;
+
+  a1 := [1]string.["coax"];
+  #assert DRV_parse_cli(a1[..], false).kind == DRV_CLI_LOCAL;
+  as_off := [2]string.["coax", "serve"];
+  #assert DRV_parse_cli(as_off[..], true).kind == DRV_CLI_OFF;
+  #assert DRV_parse_cli(as_off[..], false).kind == DRV_CLI_STATUS;
+  as_st := [3]string.["coax", "serve", "status"];
+  #assert DRV_parse_cli(as_st[..], false).kind == DRV_CLI_STATUS;
+  as_st_bad := [4]string.["coax", "serve", "status", "extra"];
+  #assert DRV_parse_cli(as_st_bad[..], false).kind == DRV_CLI_USAGE;
+  as_stop := [3]string.["coax", "serve", "stop"];
+  #assert DRV_parse_cli(as_stop[..], false).kind == DRV_CLI_STOP;
+  as_stop_bad := [4]string.["coax", "serve", "stop", "x"];
+  #assert DRV_parse_cli(as_stop_bad[..], false).kind == DRV_CLI_USAGE;
+  as_start := [3]string.["coax", "serve", "start"];
+  #assert DRV_parse_cli(as_start[..], false).kind == DRV_CLI_START;
+  as_start_bad := [4]string.["coax", "serve", "start", "x"];
+  #assert DRV_parse_cli(as_start_bad[..], false).kind == DRV_CLI_USAGE;
+  as_res := [4]string.["coax", "serve", "--resident", "/tmp/r"];
+  ra := DRV_parse_cli(as_res[..], false);
+  #assert ra.kind == DRV_CLI_RESIDENT && ra.arg == "/tmp/r";
+  as_res_bad := [3]string.["coax", "serve", "--resident"];
+  #assert DRV_parse_cli(as_res_bad[..], false).kind == DRV_CLI_USAGE;
+  ac_chk := [3]string.["coax", "check", "x.coax"];
+  #assert DRV_parse_cli(ac_chk[..], false).kind == DRV_CLI_CLIENT;
+  #assert DRV_parse_cli(ac_chk[..], true).kind == DRV_CLI_LOCAL;
+  ac_mut := [3]string.["coax", "mutate", "x.coax"];
+  #assert DRV_parse_cli(ac_mut[..], false).kind == DRV_CLI_LOCAL;
+
+  buf: [256]u8;
+  #assert !DRV_base_dir("", "", buf[..]).ok;
+  bd1 := DRV_base_dir("/srv", "/home/u", buf[..]);
+  #assert bd1.ok && cast(string)buf[0..<bd1.written] == "/srv";
+  bd2 := DRV_base_dir("", "/home/u", buf[..]);
+  #assert bd2.ok && cast(string)buf[0..<bd2.written] == "/home/u/.cache/coax-serve";
+
+  // Exercise all hex digits 0..9 and a..f (nib == 9 and nib == 10!)
+  lf := DRV_format_leaf(0x012389abcdef4567, 987, buf[..]);
+  #assert lf.ok && cast(string)buf[0..<lf.written] == "/012389abcdef4567-987";
+
+  #assert !DRV_serve_dir("/s", "", 1, 0, 104, buf[..]).ok;
+  #assert !DRV_serve_dir("", "", 1, 10, 104, buf[..]).ok;
+  sd_home := DRV_serve_dir("", "/h", 0x000000000000000f, 5, 104, buf[..]);
+  #assert sd_home.ok && cast(string)buf[0..<sd_home.written] == "/h/.cache/coax-serve/000000000000000f-5";
+  sd_env := DRV_serve_dir("/s", "/h", 1, 5, 25, buf[..]); // "/s/0000000000000001-5" len=21, 21+3=24 < 25 -> ok!
+  #assert sd_env.ok && sd_env.written == 21;
+  #assert !DRV_serve_dir("/s", "/h", 1, 5, 24, buf[..]).ok; // 21+3 == 24 -> refused!
+  #assert DRV_serve_dir("/s", "/h", 1, 5, 104, buf[0..<10]).overflow;
+
+  sid0 := DRV_format_stat_id(1, 2, 3, 0, -9, false, buf[..]);
+  #assert sid0.ok && cast(string)buf[0..<sid0.written] == "1:2:3:0";
+  sid1 := DRV_format_stat_id(1, 2, 3, -5, 9, true, buf[..]);
+  #assert sid1.ok && cast(string)buf[0..<sid1.written] == "1:2:3:-5:9";
+
+  icp := DRV_id_cache_path("/b", "/bin/coax", buf[..]);
+  #assert icp.ok && DRV_has_prefix(cast(string)buf[0..<icp.written], "/b/.id-") && icp.written == 23;
+
+  enc_ic := DRV_encode_id_cache("1:2:3:4:5", "/0123456789abcdef-99", buf[..]);
+  #assert enc_ic.ok && cast(string)buf[0..<enc_ic.written] == "1:2:3:4:5\n/0123456789abcdef-99\n";
+  raw_ic := cast(string)buf[0..<enc_ic.written];
+  out2: [128]u8;
+  // Overflow right on final '\n' byte (4 bytes: 'a', '\n', '/', 'b', missing '\n')
+  #assert DRV_encode_id_cache("a", "/b", out2[0..<4]).overflow;
+  lk_ok := DRV_lookup_id_cache(raw_ic, "1:2:3:4:5", "/b", 26, out2[..]); // "/b/0123456789abcdef-99" len=22, 22+3=25 < 26
+  #assert lk_ok.ok && cast(string)out2[0..<lk_ok.written] == "/b/0123456789abcdef-99";
+  #assert !DRV_lookup_id_cache(raw_ic, "1:2:3:4:5", "/b", 25, out2[..]).ok;
+  #assert DRV_lookup_id_cache(raw_ic, "1:2:3:4:5", "/b", 104, out2[0..<10]).overflow;
+  #assert !DRV_lookup_id_cache("no-newline", "no-newline", "/b", 104, out2[..]).ok;
+  #assert !DRV_lookup_id_cache(raw_ic, "wrong", "/b", 104, out2[..]).ok;
+  #assert !DRV_lookup_id_cache("id\n\n", "id", "/b", 104, out2[..]).ok;
+  #assert !DRV_lookup_id_cache("id\n/\n/ab", "id", "/b", 104, out2[..]).ok;
+  #assert !DRV_lookup_id_cache("id\n/\n", "id", "/b", 104, out2[..]).ok;
+  #assert DRV_lookup_id_cache("id\n/x\n", "id", "/b", 104, out2[..]).ok;
+  #assert DRV_lookup_id_cache("\n/ab\n", "", "/b", 104, out2[..]).ok;
+  #assert !DRV_lookup_id_cache("id\nno-slash\n", "id", "/b", 104, out2[..]).ok;
+  #assert DRV_lookup_id_cache("id\n/0123456789012345678901234567890123456789012345\n", "id", "/b", 104, out2[..]).ok;
+  #assert !DRV_lookup_id_cache("id\n/01234567890123456789012345678901234567890123456\n", "id", "/b", 104, out2[..]).ok;
+  // Without trailing newline on leaf
+  #assert DRV_lookup_id_cache("id\n/a", "id", "/b", 104, out2[..]).ok;
+
+  wh := DRV_hash("hello");
+  #assert DRV_watched_valid(true, true, 5, 5, wh, "hello");
+  #assert !DRV_watched_valid(false, true, 5, 5, wh, "hello");
+  #assert !DRV_watched_valid(true, false, 5, 5, wh, "hello");
+  #assert !DRV_watched_valid(true, true, 4, 5, wh, "hello");
+  #assert !DRV_watched_valid(true, true, 5, 5, wh, "hell");
+  #assert !DRV_watched_valid(true, true, 5, 5, wh ^ 1, "hello");
+}
+
+#test "drv_run_req_and_compile_cache_key" {
+  buf: [1024]u8;
+  args := [4]string.["coax", "c", "main.coax", "--library"];
+  envs := [5]string.[
+    "PATH=/usr/bin",
+    "COAX_SERVE_JOBS=2",
+    "COAX_Z=1",
+    "COAX_A=2",
+    "COAX_SKELETON_VERIFY=0",
+  ];
+  er := DRV_encode_run_req("/bin/coax", "/work", 18, -5, args[..], envs[..], buf[..]);
+  #assert er.ok;
+  #assert DRV_encode_run_req("/bin/coax", "/work", 18, -5, args[..], envs[..], buf[0..<er.written - 1]).overflow;
+
+  #assert DRV_str_lt("ax", "bx") && !DRV_str_lt("bx", "ax") && !DRV_str_lt("ab", "ab") && DRV_str_lt("ab", "abc");
+
+  a_out: [6]string;
+  e_out: [6]string;
+  #assert DRV_decode_run_req(cast(string)buf[0..<er.written], a_out[0..<3], e_out[..]).overflow;
+  #assert DRV_decode_run_req(cast(string)buf[0..<er.written], a_out[0..<4], e_out[0..<4]).overflow;
+  dr := DRV_decode_run_req(cast(string)buf[0..<er.written], a_out[0..<4], e_out[0..<5]);
+  #assert dr.ok && dr.exe == "/bin/coax" && dr.cwd == "/work" && dr.mask == 18 && dr.priority == -5 && dr.argc == 4 && dr.envc == 5;
+  #assert a_out[0] == "coax" && a_out[3] == "--library" && e_out[0] == "PATH=/usr/bin" && e_out[4] == "COAX_SKELETON_VERIFY=0";
+  // Truncated inside mask u32 (8+9 + 8+5 = 30 bytes before mask -> 33 bytes leaves 3 bytes for mask u32!)
+  #assert !DRV_decode_run_req(cast(string)buf[0..<33], a_out[..], e_out[..]).ok;
+  #assert !DRV_decode_run_req(cast(string)buf[0..<30], a_out[..], e_out[..]).ok;
+  // Truncated inside first arg u64 length (30 + 12 = 42 -> 49 bytes leaves 7 bytes for arg[0] u64!)
+  #assert !DRV_decode_run_req(cast(string)buf[0..<49], a_out[..], e_out[..]).ok;
+  #assert !DRV_decode_run_req(cast(string)buf[0..<er.written - 1], a_out[..], e_out[..]).ok;
+  #assert !DRV_decode_run_req(cast(string)buf[0..<8], a_out[..], e_out[..]).ok;
+  // argc == 0 rejected
+  er0 := DRV_encode_run_req("/bin/coax", "/w", 0, 0, args[0..<0], envs[0..<0], buf[..]);
+  #assert !DRV_decode_run_req(cast(string)buf[0..<er0.written], a_out[..], e_out[..]).ok;
+  // Trailing garbage rejected
+  buf[er.written] = 99;
+  #assert !DRV_decode_run_req(cast(string)buf[0..<er.written + 1], a_out[..], e_out[..]).ok;
+
+  fw := DRV_format_what(args[..], buf[..]);
+  #assert fw.ok && cast(string)buf[0..<fw.written] == "c main.coax --library";
+  s40 := "0123456789012345678901234567890123456789";
+  largs := [6]string.["coax", s40, s40, s40, s40, "drop"];
+  fw_lim := DRV_format_what(largs[..], buf[..]);
+  #assert fw_lim.ok && fw_lim.written == 163;
+  exact160 := [3]string.["coax", cast(string)buf[0..<160], "drop"];
+  #assert DRV_format_what(exact160[..], buf[..]).written == 160;
+
+  // check_cache_dir
+  ccd_e0 := DRV_check_cache_dir(true, "", "/h", buf[..]);
+  #assert ccd_e0.ok && ccd_e0.written == 0;
+  #assert DRV_check_cache_dir(true, "0", "/h", buf[..]).written == 0;
+  #assert DRV_check_cache_dir(true, "off", "/h", buf[..]).written == 0;
+  #assert DRV_check_cache_dir(true, "false", "/h", buf[..]).written == 0;
+  ccd1 := DRV_check_cache_dir(true, "/cc", "/h", buf[..]);
+  #assert ccd1.ok && cast(string)buf[0..<ccd1.written] == "/cc";
+  ccd_h0 := DRV_check_cache_dir(false, "", "", buf[..]);
+  #assert ccd_h0.ok && ccd_h0.written == 0;
+  ccd2 := DRV_check_cache_dir(false, "", "/h", buf[..]);
+  #assert ccd2.ok && cast(string)buf[0..<ccd2.written] == "/h/.cache/coax-check";
+
+  // compile_cache_key
+  escratch: [16]string;
+  #assert !DRV_compile_cache_key("/w", 18, args[0..<2], "", envs[0..<0], escratch[..], buf[..]).ok;
+  bad_cmd := [3]string.["coax", "test", "main.coax"];
+  #assert !DRV_compile_cache_key("/w", 18, bad_cmd[..], "/w/main.coax", envs[0..<0], escratch[..], buf[..]).ok;
+  for ok_cmd: [6]string.["c", "check", "header", "deps", "layout", "checks-c"] {
+    ca := [3]string.["coax", ok_cmd, "main.coax"];
+    #assert DRV_compile_cache_key("/w", 18, ca[..], "/w/main.coax", envs[0..<0], escratch[..], buf[..]).ok;
+  }
+  for bad_flag: [12]string.["--timings", "--timings-json", "--timings-table", "--source-map", "--evidence", "--profile", "--split", "--split-unit", "-o", "--profile-report", "--no-check-cache", "--stack"] {
+    fa := [4]string.["coax", "check", "main.coax", bad_flag];
+    #assert !DRV_compile_cache_key("/w", 18, fa[..], "/w/main.coax", envs[0..<0], escratch[..], buf[..]).ok;
+  }
+
+  hdr_args := [7]string.["coax", "c", "a.coax", "--header", "/tmp/out.h", "--library", "--release"];
+  all_envs := [11]string.[
+    "HOME=/h",
+    "COAX_SERVE_TEST_HOLD_MS=",
+    "COAX_SERVE_JOBS=2",
+    "COAX_SERVE_TIMEOUT=9",
+    "COAX_SERVE_IDLE=5",
+    "COAX_SERVE_WAIT=",
+    "COAX_BA=1",
+    "COAX_AB=1",
+    "COAX_AB=1",
+    "COAX_AB2=1",
+    "COAX_SKELETON_VERIFY=0",
+  ];
+  #assert DRV_compile_cache_key("/w", 18, hdr_args[..], "/w/a.coax", all_envs[..], escratch[0..<4], buf[..]).overflow;
+  ck := DRV_compile_cache_key("/w", 18, hdr_args[..], "/w/a.coax", all_envs[..], escratch[0..<5], buf[..]);
+  #assert ck.ok && ck.header_path == "/tmp/out.h";
+  want_hdr_tag := [10]u8.['-', '-', 'h', 'e', 'a', 'd', 'e', 'r', 1, '\n'];
+  expected_ck_a := "v1\n/w\n18\nc\na.coax\n";
+  expected_ck_b := "--library\n--release\nentry:/w/a.coax\nCOAX_AB2=1\nCOAX_AB=1\nCOAX_AB=1\nCOAX_BA=1\nCOAX_SKELETON_VERIFY=0\n";
+  #assert DRV_has_prefix(cast(string)buf[0..<ck.key_len], expected_ck_a);
+  #assert cast(string)buf[expected_ck_a.count..<expected_ck_a.count + 10] == cast(string)want_hdr_tag[..];
+  #assert cast(string)buf[expected_ck_a.count + 10..<ck.key_len] == expected_ck_b;
+  #assert DRV_compile_cache_key("/w", 18, hdr_args[..], "/w/a.coax", all_envs[..], escratch[..], buf[0..<20]).overflow;
+
+  // Single-dash flag at args[2] (-x where a[0]=='-' and a[1]=='x') -> no entry: line; trailing --header stays literal
+  flag_first := [4]string.["coax", "check", "-x", "--header"];
+  ck_ff := DRV_compile_cache_key("/w", 0, flag_first[..], "/w/ignored", envs[0..<0], escratch[..], buf[..]);
+  #assert ck_ff.ok && ck_ff.header_path == "" && cast(string)buf[0..<ck_ff.key_len] == "v1\n/w\n0\ncheck\n-x\n--header\n";
+  // --header VAL at the very end of args (i + 1 == args.count - 1)
+  hdr_last := [5]string.["coax", "c", "a.coax", "--header", "/tmp/last.h"];
+  ck_hl := DRV_compile_cache_key("/w", 0, hdr_last[..], "/w/a.coax", envs[0..<0], escratch[..], buf[..]);
+  #assert ck_hl.ok && ck_hl.header_path == "/tmp/last.h";
+
+  // Disabled check-cache and non-zero debug probe envs disable compile cache
+  for off_cc: [3]string.["COAX_CHECK_CACHE=0", "COAX_CHECK_CACHE=off", "COAX_CHECK_CACHE=false"] {
+    ev1 := [1]string.[off_cc];
+    #assert !DRV_compile_cache_key("/w", 0, args[..], "/w/main.coax", ev1[..], escratch[..], buf[..]).ok;
+  }
+  for probe_on: [6]string.["COAX_SKELETON_VERIFY=1", "COAX_LEX_CHECK=1", "COAX_NATIVE_CHECKS_TRACE=1", "COAX_SHOW_ALLOCATIONS=1", "COAX_LEND_ARGS=1", "COAX_NATIVE_CHECKS=compare"] {
+    evp := [1]string.[probe_on];
+    #assert !DRV_compile_cache_key("/w", 0, args[..], "/w/main.coax", evp[..], escratch[..], buf[..]).ok;
+  }
+  empty_probe := [1]string.["COAX_LEX_CHECK="];
+  #assert DRV_compile_cache_key("/w", 0, args[..], "/w/main.coax", empty_probe[..], escratch[..], buf[..]).ok;
+}
+
+#test "drv_unit_passed_and_ram_caches" {
+  #assert DRV_unit_bytes(100, 3, 24, 50) == 100 + 72 + 50 + 256;
+
+  empty_sp: [1]DRV_TokenSpan;
+  #assert !DRV_validate_unit_tokens(empty_sp[0..<0], 10, 10);
+  ok_sp := [3]DRV_TokenSpan.[
+    DRV_TokenSpan.{text_off = 0, text_len = 0, dec_off = 0, dec_len = 0},
+    DRV_TokenSpan.{text_off = 0, text_len = 10, dec_off = -1, dec_len = -5},
+    DRV_TokenSpan.{text_off = 5, text_len = 5, dec_off = 0, dec_len = 4}, // 0 + 4 < 5 ok!
+  ];
+  #assert DRV_validate_unit_tokens(ok_sp[..], 10, 5);
+  #assert !DRV_validate_unit_tokens(ok_sp[..], 9, 5);
+  #assert !DRV_validate_unit_tokens(ok_sp[..], 10, 4); // dec_off + dec_len == decoded_len rejected!
+  bad_sp1 := [1]DRV_TokenSpan.[DRV_TokenSpan.{text_off = -1, text_len = 1, dec_off = -1, dec_len = 0}];
+  #assert !DRV_validate_unit_tokens(bad_sp1[..], 10, 5);
+  bad_sp2 := [1]DRV_TokenSpan.[DRV_TokenSpan.{text_off = 0, text_len = -1, dec_off = -1, dec_len = 0}];
+  #assert !DRV_validate_unit_tokens(bad_sp2[..], 10, 5);
+  bad_sp3 := [1]DRV_TokenSpan.[DRV_TokenSpan.{text_off = 0, text_len = 1, dec_off = 0, dec_len = -1}];
+  #assert !DRV_validate_unit_tokens(bad_sp3[..], 10, 5);
+
+  buf: [2048]u8;
+  #assert DRV_MAX_UNIT_TOKENS == 16777216;
+  eu1 := DRV_encode_unit_record(true, "src", 2, "12345678", "dec_", "sha", "sum", buf[..]);
+  #assert eu1.ok && buf[0] == 1 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0;
+  du := DRV_decode_unit_record(cast(string)buf[0..<eu1.written], 4, 2);
+  #assert du.ok && du.syntax && du.text == "src" && du.token_count == 2 && du.token_bytes == "12345678" && du.decoded == "dec_" && du.text_sha == "sha" && du.token_sum == "sum";
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<eu1.written], 4, 1).ok;
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<eu1.written], 1025, 2).ok;
+  tbuf: [1025]u8;
+  eu_1024 := DRV_encode_unit_record(false, "s", 1, cast(string)tbuf[0..<1024], "", "", "", buf[..]);
+  #assert DRV_decode_unit_record(cast(string)buf[0..<eu_1024.written], 1024, DRV_MAX_UNIT_TOKENS).ok;
+  eu_1025 := DRV_encode_unit_record(false, "s", 1, cast(string)tbuf[..], "", "", "", buf[..]);
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<eu_1025.written], 1025, DRV_MAX_UNIT_TOKENS).ok;
+  eu_1 := DRV_encode_unit_record(false, "s", 1, "x", "", "", "", buf[..]);
+  #assert DRV_decode_unit_record(cast(string)buf[0..<eu_1.written], 1, DRV_MAX_UNIT_TOKENS).ok;
+  eu_empty_tb := DRV_encode_unit_record(false, "s", 1, "", "", "", "", buf[..]);
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<eu_empty_tb.written], 0, DRV_MAX_UNIT_TOKENS).ok;
+  #assert DRV_encode_unit_record(false, "src", 2, "12345678", "dec_", "sha", "sum", buf[0..<eu1.written - 1]).overflow;
+  eu2 := DRV_encode_unit_record(false, "s", 1, "abcd", "", "", "z", buf[..]);
+  du2 := DRV_decode_unit_record(cast(string)buf[0..<eu2.written], 4, DRV_MAX_UNIT_TOKENS);
+  #assert du2.ok && !du2.syntax && du2.token_sum == "z";
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<eu2.written - 1], 4, DRV_MAX_UNIT_TOKENS).ok;
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<10], 4, DRV_MAX_UNIT_TOKENS).ok;
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<24], 4, DRV_MAX_UNIT_TOKENS).ok;
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<eu2.written], 0, DRV_MAX_UNIT_TOKENS).ok;
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<eu2.written], 5, DRV_MAX_UNIT_TOKENS).ok;
+  eu0 := DRV_encode_unit_record(false, "s", 0, "", "", "", "", buf[..]);
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<eu0.written], 4, DRV_MAX_UNIT_TOKENS).ok;
+  buf[eu2.written] = 1;
+  #assert !DRV_decode_unit_record(cast(string)buf[0..<eu2.written + 1], 4, DRV_MAX_UNIT_TOKENS).ok;
+
+  // Unit LRU eviction (target = limit - limit/5 = 80 when limit = 100)
+  u_used := [4]u64.[5, 2, 9, 2];
+  u_sz := [4]u64.[20, 15, 50, 25];
+  ev := [4]bool.[true, true, true, true];
+  #assert DRV_plan_unit_evict(u_used[..], u_sz[0..<3], 110, 100, ev[..]).overflow;
+  #assert DRV_plan_unit_evict(u_used[..], u_sz[..], 110, 100, ev[0..<3]).overflow;
+  #assert DRV_plan_unit_evict(u_used[..], u_sz[..], 100, 100, ev[..]).count == 0;
+  #assert !ev[0] && !ev[1] && !ev[2] && !ev[3];
+  // Tie on used=2 picks idx 1 (first!) when 15 >= need (total=95, limit=100 -> wait: total=105, limit=100 -> target=80, need=25, with u_sz2=[9, 25, 9, 25] evicts ONLY idx 1!)
+  u_sz_tie := [4]u64.[9, 25, 9, 25];
+  ep_tie := DRV_plan_unit_evict(u_used[..], u_sz_tie[..], 105, 100, ev[..]);
+  #assert ep_tie.count == 1 && ep_tie.freed_bytes == 25 && ev[1] && !ev[3];
+  // Check limit/5 vs limit/6: limit=100 -> target=80, total=102 -> need=22; with sz=21, 1 eviction (21 < 22) is NOT enough, so 2 evictions! (limit/6 would give target=84, need=18 -> only 1 eviction!)
+  u_sz21 := [2]u64.[21, 21];
+  u_used2 := [2]u64.[1, 2];
+  ep_div5 := DRV_plan_unit_evict(u_used2[..], u_sz21[..], 102, 100, ev[..]);
+  #assert ep_div5.count == 2 && ep_div5.freed_bytes == 42 && ev[0] && ev[1];
+  // Single eviction where index 0 is the ONLY evicted entry (verifies best=0 isn't overwritten by i=1!)
+  u_used0 := [2]u64.[1, 10];
+  u_sz25 := [2]u64.[25, 25];
+  ep_only0 := DRV_plan_unit_evict(u_used0[..], u_sz25[..], 105, 100, ev[..]);
+  #assert ep_only0.count == 1 && ep_only0.freed_bytes == 25 && ev[0] && !ev[1];
+  u_sz0 := [2]u64.[10, 10];
+  ep_all := DRV_plan_unit_evict(u_used0[..], u_sz0[..], 200, 100, ev[..]);
+  #assert ep_all.count == 2 && ep_all.freed_bytes == 20 && ev[0] && ev[1];
+
+  // Used report codec
+  hs := [2]u64.[11, 22];
+  eus := DRV_encode_used(3, 4, hs[..], buf[..]);
+  #assert eus.ok && eus.written == 32;
+  hout: [3]u64;
+  #assert DRV_decode_used(cast(string)buf[0..<32], hout[0..<1]).overflow;
+  dus := DRV_decode_used(cast(string)buf[0..<32], hout[0..<2]);
+  #assert dus.ok && dus.hits == 3 && dus.misses == 4 && dus.hash_count == 2 && hout[0] == 11 && hout[1] == 22;
+  #assert !DRV_decode_used(cast(string)buf[0..<31], hout[..]).ok;
+  #assert !DRV_decode_used(cast(string)buf[0..<15], hout[..]).ok;
+
+  // PassedSkeleton LRU (PASSED_EACH = 2, PASSED_ENTRIES = 6)
+  sf0: [1]bool;
+  p0 := DRV_passed_slot_replace(sf0[0..<0]);
+  #assert p0.replace_idx == -1 && p0.trim_to == 1;
+  sf2 := [2]bool.[false, false];
+  p2 := DRV_passed_slot_replace(sf2[..]);
+  #assert p2.replace_idx == -1 && p2.trim_to == 2;
+  sf_hit_one := [1]bool.[true];
+  ph_one := DRV_passed_slot_replace(sf_hit_one[..]);
+  #assert ph_one.replace_idx == 0 && ph_one.trim_to == 1;
+  sf_hit_second := [2]bool.[false, true];
+  ph_sec := DRV_passed_slot_replace(sf_hit_second[..]);
+  #assert ph_sec.replace_idx == 1 && ph_sec.trim_to == 2;
+  sf_hit1 := [1]bool.[false];
+  ph1 := DRV_passed_slot_replace(sf_hit1[..]);
+  #assert ph1.replace_idx == -1 && ph1.trim_to == 2;
+
+  pu6 := [6]u64.[5, 4, 3, 2, 1, 0];
+  #assert DRV_passed_evict_entry(pu6[..]) == -1;
+  pu7 := [7]u64.[9, 4, 7, 2, 8, 2, 5];
+  #assert DRV_passed_evict_entry(pu7[..]) == 3;
+  pu7_0 := [7]u64.[1, 4, 7, 2, 8, 3, 5];
+  #assert DRV_passed_evict_entry(pu7_0[..]) == 0;
+  pu7_1 := [7]u64.[9, 1, 7, 2, 8, 3, 5];
+  #assert DRV_passed_evict_entry(pu7_1[..]) == 1;
+
+  // ct_blobs & cutoff_memo bounded admission
+  #assert !DRV_const_admit(63, 10, false, 0, 0).accept;
+  #assert !DRV_const_admit(65, 10, false, 0, 0).accept;
+  #assert !DRV_const_admit(64, (cast(u64)16 << 20) + 1, false, 0, 0).accept;
+  #assert !DRV_const_admit(64, 10, true, 0, 0).accept;
+  ca1 := DRV_const_admit(64, cast(u64)16 << 20, false, 63, cast(u64)48 << 20);
+  #assert ca1.accept && !ca1.clear_first && ca1.next_bytes == (cast(u64)64 << 20);
+  ca_cnt := DRV_const_admit(64, 10, false, 64, 100);
+  #assert ca_cnt.accept && ca_cnt.clear_first && ca_cnt.next_bytes == 10;
+  ca_sz := DRV_const_admit(64, 1, false, 1, cast(u64)64 << 20);
+  #assert ca_sz.accept && ca_sz.clear_first && ca_sz.next_bytes == 1;
+
+  #assert !DRV_cutoff_admit(0, 10, false, 0, 0).accept;
+  #assert !DRV_cutoff_admit(4097, 10, false, 0, 0).accept;
+  #assert !DRV_cutoff_admit(10, (cast(u64)1 << 20) + 1, false, 0, 0).accept;
+  #assert !DRV_cutoff_admit(10, 10, true, 0, 0).accept;
+  cu1 := DRV_cutoff_admit(4096, cast(u64)1 << 20, false, 255, (cast(u64)7 << 20) - 4096);
+  #assert cu1.accept && !cu1.clear_first && cu1.next_bytes == (cast(u64)8 << 20);
+  cu_cnt := DRV_cutoff_admit(1, 2, false, 256, 10);
+  #assert cu_cnt.accept && cu_cnt.clear_first && cu_cnt.next_bytes == 3;
+  cu_sz := DRV_cutoff_admit(1, 1, false, 1, (cast(u64)8 << 20) - 1);
+  #assert cu_sz.accept && cu_sz.clear_first && cu_sz.next_bytes == 2;
+}
+
+#test "drv_compile_cache_dispatch_and_status" {
+  buf: [2048]u8;
+  ws := [2]DRV_Watched.[
+    DRV_Watched.{path = "/a.coax", size = 10, hash = 111},
+    DRV_Watched.{path = "/bc.coax", size = 20, hash = 222},
+  ];
+  #assert DRV_compile_bytes(3, 4, 5, 6, 7, ws[..]) == 3 + 4 + 5 + 6 + 7 + 256 + (7 + 32) + (8 + 32);
+
+  #assert DRV_MAX_WATCHED == 16384 && DRV_MAX_COMPILE_BYTES == (cast(u64)32 << 20);
+  ec := DRV_encode_compile_record("key", "out", "err", "hdr", 3, true, "/cc", ws[..], buf[..]);
+  // Offset of had_check_cache: 4 lp_strs (8+3)*4 = 44 + u64(8) = 52 -> buf[52] == 1!
+  #assert ec.ok && buf[52] == 1 && buf[53] == 0 && buf[54] == 0 && buf[55] == 0;
+  wout: [3]DRV_Watched;
+  #assert DRV_decode_compile_record(cast(string)buf[0..<ec.written], wout[0..<1], DRV_MAX_WATCHED, DRV_MAX_COMPILE_BYTES).overflow;
+  dc := DRV_decode_compile_record(cast(string)buf[0..<ec.written], wout[0..<2], 2, 350);
+  #assert dc.ok && dc.key == "key" && dc.stdout_bytes == "out" && dc.stderr_bytes == "err" && dc.header_bytes == "hdr" && dc.unit_count == 3 && dc.had_check_cache && dc.check_cache_dir == "/cc" && dc.watched_count == 2;
+  #assert wout[0].path == "/a.coax" && wout[0].size == 10 && wout[0].hash == 111 && wout[1].path == "/bc.coax" && wout[1].hash == 222;
+  #assert dc.total_bytes == 350 && dc.total_bytes == DRV_compile_bytes(3, 3, 3, 3, 3, ws[..]);
+  // max_watched and max_bytes exact boundaries
+  #assert !DRV_decode_compile_record(cast(string)buf[0..<ec.written], wout[..], 1, 350).ok;
+  #assert !DRV_decode_compile_record(cast(string)buf[0..<ec.written], wout[..], 2, 349).ok;
+  #assert DRV_encode_compile_record("key", "out", "err", "hdr", 3, false, "/cc", ws[..], buf[0..<ec.written - 1]).overflow;
+
+  ec_f := DRV_encode_compile_record("k", "", "", "", 1, false, "", ws[0..<1], buf[..]);
+  dc_f := DRV_decode_compile_record(cast(string)buf[0..<ec_f.written], wout[..], DRV_MAX_WATCHED, DRV_MAX_COMPILE_BYTES);
+  #assert dc_f.ok && !dc_f.had_check_cache;
+
+  // Reject empty key, wn == 0, truncated, trailing byte
+  ec_ek := DRV_encode_compile_record("", "o", "e", "", 1, false, "", ws[..], buf[..]);
+  #assert !DRV_decode_compile_record(cast(string)buf[0..<ec_ek.written], wout[..], DRV_MAX_WATCHED, DRV_MAX_COMPILE_BYTES).ok;
+  ec_w0 := DRV_encode_compile_record("k", "o", "e", "", 1, false, "", ws[0..<0], buf[..]);
+  #assert !DRV_decode_compile_record(cast(string)buf[0..<ec_w0.written], wout[..], DRV_MAX_WATCHED, DRV_MAX_COMPILE_BYTES).ok;
+  #assert !DRV_decode_compile_record(cast(string)buf[0..<ec_f.written - 1], wout[..], DRV_MAX_WATCHED, DRV_MAX_COMPILE_BYTES).ok;
+  #assert !DRV_decode_compile_record(cast(string)buf[0..<10], wout[..], DRV_MAX_WATCHED, DRV_MAX_COMPILE_BYTES).ok;
+  buf[ec_f.written] = 0;
+  #assert !DRV_decode_compile_record(cast(string)buf[0..<ec_f.written + 1], wout[..], DRV_MAX_WATCHED, DRV_MAX_COMPILE_BYTES).ok;
+
+  // Compile LRU eviction (max 8 entries -> rem >= 8 evicts down to 7; max 64 MiB)
+  cu8 := [8]u64.[50, 10, 40, 20, 60, 30, 70, 80];
+  cs8 := [8]u64.[100, 200, 300, 400, 500, 600, 700, 800];
+  cev := [8]bool.[true, true, true, true, true, true, true, true];
+  #assert DRV_plan_compile_evict(cu8[..], cs8[0..<7], 3600, 100, cev[..]).overflow;
+  #assert DRV_plan_compile_evict(cu8[..], cs8[..], 3600, 100, cev[0..<7]).overflow;
+  cp1 := DRV_plan_compile_evict(cu8[..], cs8[..], 3600, 100, cev[..]);
+  #assert cp1.count == 1 && cp1.freed_bytes == 200 && cev[1] && !cev[0] && !cev[2];
+
+  mb := cast(u64)1 << 20;
+  cu3 := [3]u64.[5, 5, 9];
+  cs3 := [3]u64.[20 * mb, 20 * mb, 20 * mb];
+  // 60 MiB + 4 MiB == 64 MiB -> 0 evictions!
+  #assert DRV_plan_compile_evict(cu3[..], cs3[..], 60 * mb, 4 * mb, cev[..]).count == 0;
+  // Tie on used=5 picks idx 0 (first!) when 60 + 4 + 1 > 64 -> evicts idx 0!
+  cp2 := DRV_plan_compile_evict(cu3[..], cs3[..], 60 * mb, 4 * mb + 1, cev[..]);
+  #assert cp2.count == 1 && cp2.freed_bytes == 20 * mb && cev[0] && !cev[1] && !cev[2];
+  // Multi-round eviction: idx 0 evicted on round 1, idx 1 evicted on round 2 (advancing first=0->1!), idx 2 kept -> 20+25=45 <= 64!
+  cu_m := [3]u64.[1, 2, 3];
+  cp_m := DRV_plan_compile_evict(cu_m[..], cs3[..], 60 * mb, 25 * mb, cev[..]);
+  #assert cp_m.count == 2 && cp_m.freed_bytes == 40 * mb && cev[0] && cev[1] && !cev[2];
+  // Evict all 3 when add_bytes = 65 MiB (rem reaches 0 cleanly after advancing first=0->1->2!)
+  cp_all := DRV_plan_compile_evict(cu_m[..], cs3[..], 60 * mb, 65 * mb, cev[..]);
+  #assert cp_all.count == 3 && cp_all.freed_bytes == 60 * mb && cev[0] && cev[1] && cev[2];
+
+  // Accept decision matrix
+  ad0 := DRV_accept_decide(false, DRV_RUN, true, true, true, false, 0, 0, 2);
+  #assert ad0.action == DRV_ACC_REFUSE && ad0.why == "unreadable request";
+  #assert DRV_accept_decide(true, DRV_STATUS, false, false, false, true, 9, 99, 1).action == DRV_ACC_STATUS;
+  #assert DRV_accept_decide(true, DRV_STOP, false, false, false, true, 9, 99, 1).action == DRV_ACC_STOP;
+  ad_m1 := DRV_accept_decide(true, 99, true, true, true, false, 0, 0, 2);
+  #assert ad_m1.action == DRV_ACC_REFUSE && ad_m1.why == "malformed request";
+  ad_m2 := DRV_accept_decide(true, DRV_RUN, false, true, true, false, 0, 0, 2);
+  #assert ad_m2.action == DRV_ACC_REFUSE && ad_m2.why == "malformed request";
+  ad_m3 := DRV_accept_decide(true, DRV_RUN, true, false, true, false, 0, 0, 2);
+  #assert ad_m3.action == DRV_ACC_REFUSE && ad_m3.why == "malformed request";
+  ad_b := DRV_accept_decide(true, DRV_RUN, true, true, false, false, 0, 0, 2);
+  #assert ad_b.action == DRV_ACC_REFUSE && ad_b.why == "the client is another compiler binary";
+  ad_d := DRV_accept_decide(true, DRV_RUN, true, true, true, true, 0, 0, 2);
+  #assert ad_d.action == DRV_ACC_REFUSE && ad_d.why == "its binary is gone; a new resident takes new requests";
+  ad_w := DRV_accept_decide(true, DRV_RUN, true, true, true, false, 2, 32, 2);
+  #assert ad_w.action == DRV_ACC_REFUSE && ad_w.why == "too many requests waiting";
+  #assert DRV_accept_decide(true, DRV_RUN, true, true, true, false, 2, 31, 2).action == DRV_ACC_QUEUE;
+  #assert DRV_accept_decide(true, DRV_RUN, true, true, true, false, 1, 32, 2).action == DRV_ACC_START;
+
+  // Live watchdog & loop housekeep
+  #assert DRV_live_watchdog(false, true, 99999, 99999, 1) == DRV_WATCH_OK;
+  #assert DRV_live_watchdog(false, false, 99999, 0, 0) == DRV_WATCH_OK;
+  #assert DRV_live_watchdog(false, false, 4999, 0, 5) == DRV_WATCH_OK;
+  #assert DRV_live_watchdog(false, false, 5000, 0, 5) == DRV_WATCH_TIMEOUT;
+  #assert DRV_live_watchdog(true, false, 99999, 29999, 5) == DRV_WATCH_OK;
+  #assert DRV_live_watchdog(true, false, 99999, 30000, 5) == DRV_WATCH_LINGER;
+
+  #assert DRV_housekeep(0, 0, true, 0, 900, 99).exit_now;
+  #assert DRV_housekeep(0, 0, false, 900, 900, 99).exit_now;
+  #assert !DRV_housekeep(0, 0, false, 899, 900, 19).exit_now;
+  #assert !DRV_housekeep(0, 0, false, 899, 900, 19).check_binary;
+  #assert DRV_housekeep(0, 0, false, 899, 900, 20).check_binary;
+  #assert !DRV_housekeep(1, 0, false, 999, 5, 4).check_binary;
+  #assert DRV_housekeep(1, 0, false, 999, 5, 5).check_binary;
+  #assert !DRV_housekeep(0, 1, false, 999, 0, 0).check_binary;
+  #assert DRV_housekeep(0, 1, false, 999, 0, 1).check_binary;
+  #assert !DRV_housekeep(1, 0, true, 999, 5, 99).check_binary;
+
+  // Reply 5-byte frames & client decode (pre-fill r5 with non-zero to verify zeroing!)
+  r5 := [5]u8.[9, 9, 9, 9, 9];
+  #assert DRV_encode_done_exit(7, r5[0..<4]) == 0;
+  #assert DRV_encode_done_exit(263, r5[..]) == 5 && r5[0] == 'X' && r5[1] == 7 && r5[2] == 0 && r5[3] == 0 && r5[4] == 0;
+  co_x := DRV_decode_client_done(true, cast(string)r5[..], 13, 2, 15, 1);
+  #assert co_x.kind == DRV_CLIENT_EXIT && co_x.status == 7;
+  // Valid 'X' frame with answered == false MUST return DRV_CLIENT_RETRY!
+  #assert DRV_decode_client_done(false, cast(string)r5[..], 13, 2, 15, 1).kind == DRV_CLIENT_RETRY;
+
+  #assert DRV_encode_done_timeout(3600, r5[0..<4]) == 0;
+  #assert DRV_encode_done_timeout(0x01020304, r5[..]) == 5 && r5[0] == 'T';
+  co_t := DRV_decode_client_done(true, cast(string)r5[..], 13, 2, 15, 1);
+  #assert co_t.kind == DRV_CLIENT_TIMEOUT && co_t.status == 124 && co_t.timeout_sec == 0x01020304;
+
+  #assert DRV_encode_reap_reply(false, true, 0, false, 0, r5[0..<0]) == 0;
+  #assert DRV_encode_reap_reply(false, true, 0, false, 0, r5[0..<1]) == 1 && r5[0] == 'R';
+  #assert DRV_encode_reap_reply(true, true, 3, false, 0, r5[..]) == 5 && r5[0] == 'X' && r5[1] == 3;
+  r5 = [5]u8.[9, 9, 9, 9, 9];
+  #assert DRV_encode_reap_reply(true, false, 0, false, 9, r5[0..<4]) == 0;
+  #assert DRV_encode_reap_reply(true, false, 0, false, 9, r5[..]) == 5 && r5[0] == 'S' && r5[1] == 0 && r5[2] == 0 && r5[3] == 0 && r5[4] == 0;
+  r5 = [5]u8.[9, 9, 9, 9, 9];
+  #assert DRV_encode_reap_reply(true, false, 0, true, 13, r5[..]) == 5 && r5[0] == 'S' && r5[1] == 13 && r5[2] == 0 && r5[3] == 0 && r5[4] == 0;
+
+  co_s13 := DRV_decode_client_done(true, cast(string)r5[..], 13, 2, 15, 1);
+  #assert co_s13.kind == DRV_CLIENT_SIGNAL && co_s13.signal_num == 13;
+  r5[1] = 2;
+  #assert DRV_decode_client_done(true, cast(string)r5[..], 13, 2, 15, 1).signal_num == 2;
+  r5[1] = 15;
+  #assert DRV_decode_client_done(true, cast(string)r5[..], 13, 2, 15, 1).signal_num == 15;
+  r5[1] = 1;
+  #assert DRV_decode_client_done(true, cast(string)r5[..], 13, 2, 15, 1).signal_num == 1;
+  r5[1] = 9; // SIGKILL -> cold retry!
+  #assert DRV_decode_client_done(true, cast(string)r5[..], 13, 2, 15, 1).kind == DRV_CLIENT_RETRY;
+  r5[0] = 'Z';
+  #assert DRV_decode_client_done(true, cast(string)r5[..], 13, 2, 15, 1).kind == DRV_CLIENT_RETRY;
+  #assert DRV_decode_client_done(true, cast(string)r5[0..<4], 13, 2, 15, 1).kind == DRV_CLIENT_RETRY;
+
+  // Status rendering (normal and draining)
+  st := DRV_render_status(123, 45, 10, 2, 1, 4, 3600, 1, 5, 2, false, 30, 8 * mb, 4096 * mb, 3, 20, 10, 2, 1, 900, "/tmp/s", buf[..]);
+  #assert st.ok;
+  want_st := "coax serve: pid 123, up 45 s, 10 requests (2 running), 1 waiting, at most 4 at once (COAX_SERVE_JOBS), each at most 3600 s (COAX_SERVE_TIMEOUT; 1 stopped there), 5 queued in all, 2 stopped after their reply, 30 unit lexes kept in 8 MiB (limit 4096 MiB, 3 evicted), 20 reused and 10 made, 2 checked programs remembered, 1 errors from changed bodies alone, idle exit after 900 s\n  /tmp/s\n";
+  #assert cast(string)buf[0..<st.written] == want_st;
+
+  st_dr := DRV_render_status(123, 0, 0, 0, 0, 1, 60, 0, 0, 0, true, 0, 0, 0, 0, 0, 0, 0, 0, 10, "/d", buf[..]);
+  #assert st_dr.ok && !DRV_render_status(123, 0, 0, 0, 0, 1, 60, 0, 0, 0, true, 0, 0, 0, 0, 0, 0, 0, 0, 10, "/d", buf[0..<20]).ok;
+  #assert DRV_has_prefix(cast(string)buf[0..<st_dr.written], "coax serve: pid 123, up 0 s, 0 requests (0 running), 0 waiting, at most 1 at once (COAX_SERVE_JOBS), each at most 60 s (COAX_SERVE_TIMEOUT; 0 stopped there), 0 queued in all, 0 stopped after their reply, draining (its binary is gone: no new requests), 0 unit lexes");
+}

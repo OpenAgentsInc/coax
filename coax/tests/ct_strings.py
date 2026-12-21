@@ -104,7 +104,7 @@ class StringTests(unittest.TestCase):
             # compile side by side (sanitized_build.py, #13145).
             flags = ['-O1', '-g', '-fsanitize=address,undefined']
             units = [('cc', ['-std=c11', *flags], ROOT / 'bootstrap' / (name + '.c'))
-                     for name in ('budget', 'check-domains', 'profiles', 'mutation-schedule', 'lexer', 'parser', 'checker', 'sources', 'errors-pass', 'verify-pass')]
+                     for name in ('budget', 'check-domains', 'profiles', 'mutation-schedule', 'lexer', 'parser', 'checker', 'sources', 'errors-pass', 'verify-pass', 'jobs-pass')]
             units.append(('cc', ['-std=c11', *flags], ROOT / 'src/host_shim.c'))
             units.insert(0, ('c++', ['-std=c++20', *flags, '-DCOAX_BOOTSTRAP_IMPORTER', '-I', ROOT / 'bootstrap', '-I', runtime],
                              ROOT / 'tests/ct_strings.cpp'))

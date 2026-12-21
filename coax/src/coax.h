@@ -127,7 +127,7 @@ struct GeneratedRegion {
 // What a unit's own lex produced (load_sources lexes each unit alone before
 // the program is composed): its tokens with positions inside the unit, and
 // other facts about its bytes. All of it is a pure function of `text`, which
-// is why a resident compiler (serve.cpp) keeps it between compiles, keyed by
+// is why a resident compiler (driver/serve.coax) keeps it between compiles, keyed by
 // those bytes.
 struct UnitToken {
   uint64_t int_value = 0;
@@ -300,7 +300,7 @@ void lex_check(Arena *arena, const Source *src, const std::vector<Token> &compos
 // A unit's tokens as lex() of its text alone leaves them (text is the bytes they index).
 void unit_tokens(const UnitLex &unit, const char *text, std::vector<Token> *out);
 std::shared_ptr<UnitLex> unit_lex(const std::string &text, const std::vector<Token> &tokens);
-// The resident compiler's memo of unit lexes (serve.cpp). find: the lex kept
+// The resident compiler's memo of unit lexes (driver/serve.coax). find: the lex kept
 // for exactly these bytes, or null (always null outside a resident's request).
 // keep: a lex this process made, or learned another fact about, for the
 // resident to keep.

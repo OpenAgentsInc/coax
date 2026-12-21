@@ -54,6 +54,8 @@
 #load "driver/compat.coax";
 #load "driver/query.coax";
 #load "driver/skeleton.coax";
+#load "driver/jobs.coax";
+#load "driver/serve.coax";
 #load "passes/concurrency-pass.coax";
 #load "passes/effects-facts.coax";
 #load "passes/effects-render.coax";

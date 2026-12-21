@@ -43,6 +43,7 @@
 #include "mutation-schedule.h"
 #include "sources.h"
 #include "verify-pass.h"
+#include "jobs-pass.h"
 #else
 #include "proto_importer.h"
 #endif
@@ -1548,7 +1549,145 @@ bool emit_wgsl(const File *file, const std::string &functions, bool tree_text, s
 }  // namespace coax
 #include "lex.cpp"
 #include "parse.cpp"
-#include "jobs.cpp"
+#include <csignal>
+#include <dirent.h>
+namespace coax {
+static coax_string drj_sv(const std::string &s) { return {s.data(), (int64_t)s.size()}; }
+static coax_string drj_env(const char *n) { const char *v = n ? getenv(n) : nullptr; return v ? coax_string{v, (int64_t)strlen(v)} : coax_string{"", 0}; }
+static uint64_t available_cores() { return cxhost_available_cores(); }
+static bool parse_count(const char *t, uint64_t *out) {
+  if (!t) return false;
+  const auto r = DRJ_parse_count({t, (int64_t)strlen(t)});
+  if (r.ok) *out = r.val;
+  return r.ok;
+}
+struct JobPool {
+  bool configured = false, shared = false, budget_from_env = false, inherited = false, told_wait = false, told_load = false;
+  uint64_t cores = 1, reserve = 0, budget = 1, load_limit = 0, override_jobs = 0;
+  std::string dir, why, command;
+  std::vector<int> held;
+} static g_jobs;
+static JobPool &job_pool() {
+  JobPool &p = g_jobs;
+  if (p.configured) return p;
+  p.configured = true;
+  for (size_t cap = 512;; cap *= 2) {
+    std::vector<uint8_t> db(cap);
+    const auto c = DRJ_configure(cxhost_performance_cores(), drj_env("COAX_JOBS_RESERVE"), drj_env("COAX_JOBS_BUDGET"), drj_env("COAX_JOBS_LOAD"),
+                                 drj_env("COAX_JOBS_QUIET"), isatty(STDERR_FILENO) != 0, drj_env("COAX_JOBS_DIR"), drj_env("HOME"), {db.data(), (int64_t)cap});
+    if (c.overflow) continue;
+    p.cores = c.cores; p.reserve = c.reserve; p.budget = c.budget; p.budget_from_env = c.budget_from_env; p.load_limit = c.load_limit;
+    if (c.suppress_notices) p.told_wait = p.told_load = true;
+    p.dir.assign((const char *)db.data(), (size_t)c.dir_len); break;
+  }
+  if (!p.dir.empty() && cxhost_mkdir_p(p.dir.c_str(), 0755) == 0 && cxhost_dir_usable(p.dir.c_str())) { p.shared = true; return p; }
+  for (size_t cap = 256;; cap *= 2) {
+    std::vector<uint8_t> wb(cap); const auto w = DRJ_pool_why(drj_sv(p.dir), {wb.data(), (int64_t)cap});
+    if (!w.overflow) { p.why.assign((const char *)wb.data(), (size_t)w.len); break; }
+  }
+  return p;
+}
+static std::string job_path_str(bool over, uint64_t k, int64_t pid) {
+  const JobPool &p = job_pool();
+  for (size_t cap = p.dir.size() + 64;; cap *= 2) {
+    std::vector<uint8_t> pb(cap);
+    const auto r = over ? DRJ_over_path(drj_sv(p.dir), pid, {pb.data(), (int64_t)cap}) : DRJ_token_path(drj_sv(p.dir), k, {pb.data(), (int64_t)cap});
+    if (!r.overflow) return std::string((const char *)pb.data(), (size_t)r.len);
+  }
+}
+static int job_lock_file(const std::string &path) {
+  JobPool &p = job_pool(); uint8_t line[512];
+  const auto lr = DRJ_format_holder_line((int64_t)getpid(), (int64_t)getppid(), drj_sv(p.command), {line, 512});
+  int fd = cxhost_token_try_lock(path.c_str(), line, lr.overflow ? 0 : lr.len);
+  if (fd >= 0) p.held.push_back(fd);
+  return fd;
+}
+static int job_take() {
+  JobPool &p = job_pool(); if (!p.shared) return -1;
+  for (uint64_t k = 0; k < p.budget; k++) { int fd = job_lock_file(job_path_str(false, k, 0)); if (fd >= 0) return fd; }
+  return -1;
+}
+static int job_over() { return job_pool().shared ? job_lock_file(job_path_str(true, 0, (int64_t)getpid())) : -1; }
+static void job_give(int fd) {
+  if (fd < 0) return;
+  for (size_t i = 0; i < g_jobs.held.size(); i++) if (g_jobs.held[i] == fd) { g_jobs.held.erase(g_jobs.held.begin() + (std::ptrdiff_t)i); break; }
+  close(fd);
+}
+static void job_child(pid_t parent) {
+  cxhost_die_with_parent((int32_t)parent);
+  for (int fd : g_jobs.held) close(fd);
+  g_jobs.held.clear(); g_jobs.inherited = g_jobs.told_wait = g_jobs.told_load = true;
+}
+static coax_t_DRJ_HolderSummary job_collect_holders(std::vector<coax_t_DRJ_HolderRow> *rows, std::vector<std::string> *raws) {
+  JobPool &p = job_pool(); rows->clear(); raws->clear();
+  if (!p.shared) return {};
+  std::vector<coax_t_DRJ_RawHolder> list; raws->reserve(p.budget + 16);
+  auto probe = [&](const std::string &path, bool over) -> bool {
+    uint8_t buf[512]; int64_t n = cxhost_token_read_locked(path.c_str(), buf, sizeof(buf));
+    if (n < 0) return false;
+    raws->emplace_back((const char *)buf, (size_t)n);
+    auto h = DRJ_parse_holder_line(drj_sv(raws->back())); h.is_over = over; list.push_back(h); return true;
+  };
+  for (uint64_t k = 0; k < p.budget; k++) probe(job_path_str(false, k, 0), false);
+  if (DIR *d = opendir(p.dir.c_str())) {
+    while (dirent *e = readdir(d)) {
+      const auto ov = DRJ_parse_over_name({e->d_name, (int64_t)strlen(e->d_name)});
+      if (ov.is_over) { std::string pt = p.dir + "/" + e->d_name; if (!probe(pt, true) && ov.pid != (int64_t)getpid()) unlink(pt.c_str()); }
+    }
+    closedir(d);
+  }
+  rows->resize(std::max<size_t>(1, list.size()));
+  const auto sum = DRJ_aggregate_holders({list.data(), (int64_t)list.size()}, {rows->data(), (int64_t)rows->size()});
+  rows->resize((size_t)sum.count); return sum;
+}
+static uint64_t job_load_milli() { return DRJ_parse_load_milli(drj_env("COAX_JOBS_LOAD_NOW"), cxhost_loadavg_milli()); }
+static uint64_t job_cap(const char *sp, uint64_t most) { JobPool &p = job_pool(); return DRJ_cap(p.override_jobs, drj_env(sp), drj_env("COAX_JOBS"), p.budget, most); }
+struct JobSlots {
+  uint64_t cap = 1; std::vector<int32_t> slots; int over = -1;
+  explicit JobSlots(uint64_t most) : cap(std::max<uint64_t>(1, most)) {}
+  ~JobSlots() { for (int32_t fd : slots) job_give(fd); drop_over(); }
+  void drop_over() { if (over >= 0) { unlink(job_path_str(true, 0, (int64_t)getpid()).c_str()); job_give(over); over = -1; } }
+  size_t running() const { return slots.size(); }
+  bool start() {
+    JobPool &p = job_pool();
+    const uint64_t lm = (slots.size() >= 1 && p.load_limit > 0) ? job_load_milli() : 0;
+    const int64_t act = DRJ_slot_plan(cap, slots.size(), p.inherited, p.shared, p.load_limit, lm);
+    if (act == 0) return false;
+    if (act == 1 || act == 2 || act == 5) { slots.push_back(-1); return true; }
+    if (act == 3) { int fd = job_take(); slots.push_back(fd); if (fd < 0) { over = job_over(); tell_wait(); } return true; }
+    if (act == 4) { tell_load(lm); return false; }
+    int fd = job_take(); if (fd < 0) { tell_wait(); return false; }
+    slots.push_back(fd); return true;
+  }
+  void stop() {
+    const auto sp = DRJ_slot_pick_stop({slots.data(), (int64_t)slots.size()});
+    if (!sp.ok) return;
+    if (!sp.drop_over) { job_give(slots[(size_t)sp.idx]); slots.erase(slots.begin() + (std::ptrdiff_t)sp.idx); }
+    else { slots.pop_back(); drop_over(); }
+  }
+  void tell_wait() {
+    JobPool &p = job_pool(); if (p.told_wait || !p.shared || g_json_errors) return;
+    std::vector<coax_t_DRJ_HolderRow> rows; std::vector<std::string> raws; job_collect_holders(&rows, &raws); uint8_t nb[512];
+    const auto nr = DRJ_format_wait_notice(p.told_wait, p.shared, g_json_errors, (int64_t)getpid(), cap, slots.size(), p.budget, {rows.data(), (int64_t)rows.size()}, {nb, sizeof(nb)});
+    p.told_wait = nr.mark_told; if (nr.emit) fwrite(nb, 1, (size_t)nr.len, stderr);
+  }
+  void tell_load(uint64_t lm) {
+    JobPool &p = job_pool(); uint8_t nb[512];
+    const auto nr = DRJ_format_load_notice(p.told_load, g_json_errors, lm, p.load_limit, slots.size(), cap, {nb, sizeof(nb)});
+    p.told_load = nr.mark_told; if (nr.emit) fwrite(nb, 1, (size_t)nr.len, stderr);
+  }
+};
+static void job_status(FILE *out, bool json) {
+  JobPool &p = job_pool(); std::vector<coax_t_DRJ_HolderRow> rows; std::vector<std::string> raws;
+  const auto sum = job_collect_holders(&rows, &raws); const uint64_t lm = job_load_milli();
+  for (size_t cap = 2048 + rows.size() * 256;; cap *= 2) {
+    std::vector<uint8_t> ob(cap);
+    const auto rr = DRJ_render_status(json, p.budget, p.cores, p.reserve, p.budget_from_env, sum.held_total, sum.over_total,
+                                      p.shared, drj_sv(p.dir), drj_sv(p.why), lm, p.load_limit, {rows.data(), (int64_t)rows.size()}, {ob.data(), (int64_t)cap});
+    if (!rr.overflow) { fwrite(ob.data(), 1, (size_t)rr.len, out); return; }
+  }
+}
+}  // namespace coax
 namespace coax::proto {
 using View = std::string_view;
 #include "proto_runtime.inc"
@@ -7951,7 +8090,15 @@ static int main_impl(int argc, char **argv) {
   if (argc < 2) return usage();
   std::string cmd = argv[1];
   // What `coax status` shows for the build-worker tokens this process holds.
-  for (int i = 1; i < argc && g_jobs.command.size() < 200; i++) g_jobs.command += std::string(i > 1 ? " " : "") + argv[i];
+  {
+    std::vector<coax_string> cargs;
+    for (int i = 1; i < argc; i++) cargs.push_back({argv[i], (int64_t)strlen(argv[i])});
+    for (size_t cap = 512;; cap *= 2) {
+      std::vector<uint8_t> cb(cap);
+      const auto cr = DRJ_format_command({cargs.data(), (int64_t)cargs.size()}, {cb.data(), (int64_t)cap});
+      if (!cr.overflow) { g_jobs.command.assign((const char *)cb.data(), (size_t)cr.len); break; }
+    }
+  }
   if (cmd == "version" || cmd == "--version") {
     puts(VERSION);
     return 0;
@@ -8598,7 +8745,671 @@ static int main_impl(int argc, char **argv) {
 
 }  // namespace coax
 
-#include "serve.cpp"
+#include <cstdarg>
+namespace coax {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+std::shared_ptr<const UnitLex> serve_find_unit(const std::string &) { return nullptr; }
+void serve_keep_unit(const std::shared_ptr<const UnitLex> &) {}
+void serve_seed_local_units(const Source *) {}
+bool serve_find_const(const std::string &, std::string *) { return false; }
+void serve_keep_const(const std::string &, const std::string &) {}
+static bool serve_find_cutoff(const std::string &, std::string *) { return false; }
+static void serve_keep_cutoff(const std::string &, const std::string &) {}
+void serve_watch_file(const std::string &, const std::string &, bool) {}
+void serve_record_header(const std::string &) {}
+std::vector<std::shared_ptr<const PassedSkeleton>> serve_passed(const std::string &) { return {}; }
+void serve_keep_passed(const std::string &, const std::shared_ptr<const PassedSkeleton> &) {}
+bool serve_request() { return false; }
+void serve_answered() {}
+void serve_detach() {}
+static const std::string &serve_executable() { static const std::string e; return e; }
+static const std::string &serve_compiler() { static const std::string e; return e; }
+static void serve_compiler_known(const std::string &) {}
+static bool serve_main(int argc, char **argv, int *status) {
+  if (argc >= 2 && strcmp(argv[1], "serve") == 0) { fprintf(stderr, "coax serve: off (COAX_SERVE=0, or the build-only stage0)\n"); *status = 1; return true; }
+  return false;
+}
+#else
+namespace {
+static coax_string drv_sv(const std::string &s) { return {s.data(), (int64_t)s.size()}; }
+static std::string drv_str(coax_string s) { return s.data && s.count > 0 ? std::string(s.data, (size_t)s.count) : std::string(); }
+struct CompiledResult {
+  std::string key, stdout_bytes, stderr_bytes, header_bytes, check_cache_dir;
+  std::vector<coax_t_DRV_Watched> wview; std::vector<std::string> wpaths;
+  uint64_t unit_count = 0, used = 0, total_bytes = 0; bool had_check_cache = false;
+};
+struct ServeEntry { std::shared_ptr<const UnitLex> unit; uint64_t used = 0; };
+struct ServeState {
+  bool request = false, local_memo = false, has_captured_header = false, answered = false, compiler_fresh = false;
+  std::unordered_map<uint64_t, std::vector<ServeEntry>> units;
+  uint64_t bytes = 0, ct_bytes = 0, cutoff_bytes = 0, compile_bytes = 0, watched_units = 0, hits = 0, misses = 0;
+  std::string compiler, captured_header, executable;
+  struct Passed { std::vector<std::shared_ptr<const PassedSkeleton>> last; uint64_t used = 0; };
+  std::map<std::string, Passed> passed;
+  std::vector<std::pair<std::string, std::shared_ptr<const PassedSkeleton>>> passed_fresh;
+  std::unordered_map<std::string, std::string> ct_blobs, cutoff_memo;
+  std::vector<std::pair<std::string, std::string>> ct_fresh, cutoff_fresh;
+  std::unordered_map<std::string, std::shared_ptr<CompiledResult>> compiles;
+  std::vector<std::string> watched_paths; std::vector<coax_t_DRV_Watched> watched;
+  std::shared_ptr<CompiledResult> compile_fresh; std::vector<std::shared_ptr<const UnitLex>> fresh;
+  std::vector<uint64_t> used; int report = -1, client = -1;
+};
+ServeState &serve_state() { static ServeState *s = new ServeState; return *s; }
+std::string drv_read_bytes(const std::string &path) {
+  int64_t sz = cxhost_read_path(path.c_str(), nullptr, 0); if (sz <= 0) return {};
+  std::string out((size_t)sz, '\0'); int64_t got = cxhost_read_path(path.c_str(), (uint8_t *)out.data(), sz);
+  if (got < 0) return {}; out.resize((size_t)got); return out;
+}
+bool drv_send_frame(int fd, uint32_t kind, const std::string &payload) {
+  uint8_t head[16]; const auto hr = DRV_encode_head(kind, payload.size(), {head, 16});
+  return hr.ok && cxhost_write_all(fd, head, 16) && cxhost_write_all(fd, (const uint8_t *)payload.data(), (int64_t)payload.size());
+}
+void report_send(uint32_t kind, const std::string &payload) {
+  ServeState &s = serve_state();
+  if (s.report >= 0 && !drv_send_frame(s.report, kind, payload)) { close(s.report); s.report = -1; }
+}
+std::string serve_dir_of_image(const std::string &image) {
+  uint8_t out[512];
+  const auto r = DRV_serve_dir(drj_env("COAX_SERVE_DIR"), drj_env("HOME"), DRV_hash(drv_sv(image)), image.size(), cxhost_unix_path_cap(), {out, sizeof(out)});
+  return r.ok ? std::string((const char *)out, (size_t)r.written) : std::string();
+}
+std::string drv_stat_id(const std::string &path, bool with_ctime, uint64_t *sz_out = nullptr) {
+  uint64_t dev = 0, ino = 0, sz = 0; int64_t mt = 0, ct = 0;
+  if (cxhost_stat_file(path.c_str(), &dev, &ino, &sz, &mt, &ct) != 0) return {};
+  if (sz_out) *sz_out = sz;
+  uint8_t buf[160]; const auto r = DRV_format_stat_id(dev, ino, sz, mt, ct, with_ctime, {buf, sizeof(buf)});
+  return r.ok ? std::string((const char *)buf, (size_t)r.written) : std::string();
+}
+std::string serve_dir_for_exe(const std::string &exe) {
+  uint8_t bbuf[512], cpath[512], out[512]; uint64_t sz = 0;
+  const auto br = DRV_base_dir(drj_env("COAX_SERVE_DIR"), drj_env("HOME"), {bbuf, sizeof(bbuf)});
+  const std::string id = br.ok ? drv_stat_id(exe, true, &sz) : std::string();
+  if (id.empty() || sz == 0) return {};
+  const std::string base((const char *)bbuf, (size_t)br.written);
+  const auto pr = DRV_id_cache_path(drv_sv(base), drv_sv(exe), {cpath, sizeof(cpath)});
+  if (!pr.ok) return {};
+  const std::string cache_file((const char *)cpath, (size_t)pr.written);
+  uint8_t raw_ic[256]; int64_t ic_n = cxhost_read_path(cache_file.c_str(), raw_ic, sizeof(raw_ic) - 1);
+  if (ic_n > 0) {
+    const auto lk = DRV_lookup_id_cache({(const char *)raw_ic, ic_n}, drv_sv(id), drv_sv(base), cxhost_unix_path_cap(), {out, sizeof(out)});
+    if (lk.ok) return std::string((const char *)out, (size_t)lk.written);
+  }
+  const std::string img = drv_read_bytes(exe); if (img.empty()) return {};
+  const uint64_t h = DRV_hash(drv_sv(img)); uint8_t lbuf[64], rec[384];
+  const auto lr = DRV_format_leaf(h, img.size(), {lbuf, sizeof(lbuf)});
+  if (lr.ok && cxhost_dir_usable(base.c_str())) {
+    const auto er = DRV_encode_id_cache(drv_sv(id), {(const char *)lbuf, lr.written}, {rec, sizeof(rec)});
+    if (er.ok) cxhost_write_rename_atomic_path(cache_file.c_str(), (cache_file + "." + std::to_string((long long)getpid())).c_str(), rec, er.written);
+  }
+  const auto sr = DRV_serve_dir(drj_env("COAX_SERVE_DIR"), drj_env("HOME"), h, img.size(), cxhost_unix_path_cap(), {out, sizeof(out)});
+  return sr.ok ? std::string((const char *)out, (size_t)sr.written) : std::string();
+}
+uint64_t unit_bytes_of(const UnitLex &u) { return DRV_unit_bytes(u.text.size(), u.tokens.size(), sizeof(UnitToken), u.decoded.size()); }
+std::string encode_unit_lex(const UnitLex &u) {
+  const coax_string tb{(const char *)u.tokens.data(), (int64_t)(u.tokens.size() * sizeof(UnitToken))};
+  for (size_t cap = (size_t)unit_bytes_of(u) + 128;; cap *= 2) {
+    std::vector<uint8_t> buf(cap);
+    const auto r = DRV_encode_unit_record(u.syntax, drv_sv(u.text), u.tokens.size(), tb, drv_sv(u.decoded), drv_sv(u.text_sha), drv_sv(u.token_sum), {buf.data(), (int64_t)cap});
+    if (!r.overflow) return r.ok ? std::string((const char *)buf.data(), (size_t)r.written) : std::string();
+  }
+}
+std::string encode_kv_pair(const std::string &k, const std::string &v) {
+  std::vector<uint8_t> buf(k.size() + v.size() + 32);
+  const auto r = DRV_encode_kv(drv_sv(k), drv_sv(v), {buf.data(), (int64_t)buf.size()});
+  return r.ok ? std::string((const char *)buf.data(), (size_t)r.written) : std::string();
+}
+std::string encode_compiled(const CompiledResult &c) {
+  for (size_t cap = (size_t)c.total_bytes + 512;; cap *= 2) {
+    std::vector<uint8_t> buf(cap);
+    const auto r = DRV_encode_compile_record(drv_sv(c.key), drv_sv(c.stdout_bytes), drv_sv(c.stderr_bytes), drv_sv(c.header_bytes), c.unit_count,
+                                             c.had_check_cache, drv_sv(c.check_cache_dir), {c.wview.data(), (int64_t)c.wview.size()}, {buf.data(), (int64_t)cap});
+    if (!r.overflow) return r.ok ? std::string((const char *)buf.data(), (size_t)r.written) : std::string();
+  }
+}
+void request_finish(int status) {
+  ServeState &s = serve_state(); fflush(stdout); fflush(stderr); report_send(2, "");
+  if (s.client >= 0) { uint8_t rep[5]; DRV_encode_done_exit(status, {rep, 5}); cxhost_write_all(s.client, rep, 5); close(s.client); s.client = -1; }
+  int dn = open("/dev/null", O_RDWR); if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+  if (s.report >= 0) cxhost_set_sock_timeout(s.report, 1, 10);
+  if (s.compiler_fresh) report_send(4, s.compiler);
+  for (const auto &u : s.fresh) report_send(3, encode_unit_lex(*u));
+  for (const auto &[ent, ps] : s.passed_fresh) report_send(7, passed_record(ent, *ps));
+  for (const auto &[k, b] : s.ct_fresh) report_send(9, encode_kv_pair(k, b));
+  for (const auto &[k, v] : s.cutoff_fresh) report_send(11, encode_kv_pair(k, v));
+  if (s.compile_fresh) report_send(10, encode_compiled(*s.compile_fresh));
+  if (s.answered) report_send(8, "");
+  std::vector<uint8_t> ubuf(16 + s.used.size() * 8);
+  const auto ur = DRV_encode_used(s.hits, s.misses, {s.used.data(), (int64_t)s.used.size()}, {ubuf.data(), (int64_t)ubuf.size()});
+  if (ur.ok) report_send(5, std::string((const char *)ubuf.data(), (size_t)ur.written));
+  report_send(6, "");
+}
+struct RunRequest { std::string executable, directory; std::vector<std::string> args, env; uint32_t mask = 022; int32_t priority = 0; };
+bool parse_run_req(const std::string &payload, RunRequest *out) {
+  for (size_t acap = 32, ecap = 128;; acap *= 2, ecap *= 2) {
+    std::vector<coax_string> av(acap), ev(ecap);
+    const auto r = DRV_decode_run_req(drv_sv(payload), {av.data(), (int64_t)acap}, {ev.data(), (int64_t)ecap});
+    if (r.overflow) continue;
+    if (!r.ok) return false;
+    out->executable = drv_str(r.exe); out->directory = drv_str(r.cwd); out->mask = r.mask; out->priority = r.priority;
+    out->args.clear(); out->env.clear();
+    for (int64_t i = 0; i < r.argc; i++) out->args.push_back(drv_str(av[(size_t)i]));
+    for (int64_t j = 0; j < r.envc; j++) out->env.push_back(drv_str(ev[(size_t)j]));
+    return true;
+  }
+}
+static bool drv_write_fd_sigpipe(int fd, const std::string &data) {
+  for (size_t at = 0; at < data.size();) {
+    ssize_t n = write(fd, data.data() + at, data.size() - at);
+    if (n < 0) { if (errno == EINTR) continue; if (errno == EPIPE) raise(SIGPIPE); return false; }
+    at += (size_t)n;
+  }
+  return true;
+}
+[[noreturn]] void request_run(const RunRequest &run, int streams[3], int client, int report, pid_t resident) {
+  ServeState &s = serve_state(); s.request = true; s.report = report; s.client = client; s.executable = run.executable;
+  setpgid(0, 0); cxhost_die_with_parent((int32_t)resident);
+  for (int sig : {SIGPIPE, SIGCHLD, SIGTERM, SIGINT, SIGHUP}) signal(sig, SIG_DFL);
+  bool ok = chdir(run.directory.c_str()) == 0;
+  for (int i = 0; ok && i < 3; i++) ok = dup2(streams[i], i) == i;
+  for (int i = 0; i < 3; i++) if (streams[i] > 2) close(streams[i]);
+  if (!ok) _exit(125);
+  umask((mode_t)run.mask); errno = 0; int prio = getpriority(PRIO_PROCESS, 0);
+  if (errno == 0 && run.priority > prio) setpriority(PRIO_PROCESS, 0, run.priority);
+  g_timings.start = std::chrono::steady_clock::now();
+  std::vector<std::string> names;
+  for (char **e = environ; e && *e; e++) { const char *eq = strchr(*e, '='); names.push_back(eq ? std::string(*e, (size_t)(eq - *e)) : std::string(*e)); }
+  for (const auto &nm : names) unsetenv(nm.c_str());
+  for (const auto &ent : run.env) { size_t eq = ent.find('='); if (eq != std::string::npos && eq > 0) setenv(ent.substr(0, eq).c_str(), ent.c_str() + eq + 1, 1); }
+  std::vector<char *> argv; for (const auto &a : run.args) argv.push_back((char *)a.c_str()); argv.push_back(nullptr);
+  uint8_t started = 'A', go = 0;
+  if (!cxhost_write_all(client, &started, 1) || !cxhost_read_all(client, &go, 1) || go != 'G') _exit(125);
+  report_send(1, "");
+  if (const char *hold = getenv("COAX_SERVE_TEST_HOLD_MS")) {
+    uint64_t ms = std::min<uint64_t>(60000, DRV_env_u64({hold, (int64_t)strlen(hold)}, 0));
+    timespec wt{(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L}; while (nanosleep(&wt, &wt) != 0 && errno == EINTR) {}
+  }
+  std::vector<coax_string> av(run.args.size()), ev(run.env.size());
+  for (size_t i = 0; i < run.args.size(); i++) av[i] = drv_sv(run.args[i]);
+  for (size_t i = 0; i < run.env.size(); i++) ev[i] = drv_sv(run.env[i]);
+  std::string canon_entry, ckey, header_path;
+  if (run.args.size() >= 3 && !run.args[2].empty() && run.args[2][0] != '-') {
+    std::error_code ec; auto cp = std::filesystem::weakly_canonical(run.args[2], ec); canon_entry = ec ? run.args[2] : cp.string();
+  }
+  for (size_t kcap = 1024;; kcap *= 2) {
+    std::vector<uint8_t> kb(kcap); std::vector<coax_string> esc(std::max<size_t>(1, ev.size()));
+    const auto kr = DRV_compile_cache_key(drv_sv(run.directory), run.mask, {av.data(), (int64_t)av.size()}, drv_sv(canon_entry),
+                                          {ev.data(), (int64_t)ev.size()}, {esc.data(), (int64_t)esc.size()}, {kb.data(), (int64_t)kcap});
+    if (kr.overflow) continue;
+    if (kr.ok) { ckey.assign((const char *)kb.data(), (size_t)kr.key_len); header_path = drv_str(kr.header_path); }
+    break;
+  }
+  if (!ckey.empty()) {
+    auto it = s.compiles.find(ckey);
+    if (it != s.compiles.end()) {
+      const CompiledResult &ce = *it->second;
+      bool valid = !ce.wview.empty() && (!ce.had_check_cache || cxhost_dir_nonempty(ce.check_cache_dir.c_str()));
+      std::string scratch;
+      for (size_t i = 0; valid && i < ce.wview.size(); i++) {
+        uint64_t st_sz = 0; bool st_ok = cxhost_stat_file(ce.wpaths[i].c_str(), nullptr, nullptr, &st_sz, nullptr, nullptr) == 0;
+        if (!st_ok || st_sz != ce.wview[i].size) { valid = false; break; }
+        scratch.resize((size_t)st_sz);
+        if (st_sz > 0 && cxhost_read_path(ce.wpaths[i].c_str(), (uint8_t *)scratch.data(), (int64_t)st_sz) != (int64_t)st_sz) { valid = false; break; }
+        valid = DRV_watched_valid(st_ok, true, st_sz, ce.wview[i].size, ce.wview[i].hash, drv_sv(scratch));
+      }
+      if (valid && !header_path.empty() && !write_file(header_path, ce.header_bytes)) valid = false;
+      if (valid) { drv_write_fd_sigpipe(1, ce.stdout_bytes); drv_write_fd_sigpipe(2, ce.stderr_bytes); s.hits += ce.unit_count; request_finish(0); exit(0); }
+    }
+  }
+  auto mk_tmp = []() -> int { char tpl[] = "/tmp/coax-sc-XXXXXX"; int fd = mkstemp(tpl); if (fd >= 0) { unlink(tpl); fcntl(fd, F_SETFD, FD_CLOEXEC); } return fd; };
+  int orig_out = -1, orig_err = -1, cap_out = -1, cap_err = -1;
+  if (!ckey.empty()) {
+    cap_out = mk_tmp(); cap_err = mk_tmp();
+    if (cap_out >= 0 && cap_err >= 0 && (orig_out = dup(1)) >= 0 && (orig_err = dup(2)) >= 0) {
+      fcntl(orig_out, F_SETFD, FD_CLOEXEC); fcntl(orig_err, F_SETFD, FD_CLOEXEC); dup2(cap_out, 1); dup2(cap_err, 2);
+    } else for (int *fp : {&orig_out, &orig_err, &cap_out, &cap_err}) if (*fp >= 0) { close(*fp); *fp = -1; }
+  }
+  int status = finish_profile(main_impl((int)run.args.size(), argv.data()));
+  if (orig_out >= 0) {
+    fflush(stdout); fflush(stderr); dup2(orig_out, 1); dup2(orig_err, 2); close(orig_out); close(orig_err);
+    auto read_cap = [](int fd, std::string *out, bool *big) {
+      struct stat st; if (fstat(fd, &st) != 0 || st.st_size < 0) return;
+      if ((uint64_t)st.st_size > (24u << 20)) { *big = true; return; }
+      out->resize((size_t)st.st_size); lseek(fd, 0, SEEK_SET);
+      if (st.st_size > 0 && !cxhost_read_all(fd, (uint8_t *)out->data(), st.st_size)) *big = true;
+    };
+    auto fwd = [](int sfd, int dfd) {
+      lseek(sfd, 0, SEEK_SET); char buf[65536];
+      for (;;) { ssize_t n = read(sfd, buf, sizeof(buf)); if (n < 0) { if (errno == EINTR) continue; break; } if (n == 0) break; drv_write_fd_sigpipe(dfd, std::string(buf, (size_t)n)); }
+    };
+    bool big = false; std::string out_s, err_s;
+    if (status == 0 && !s.watched.empty() && header_path.empty() != s.has_captured_header) {
+      read_cap(cap_out, &out_s, &big); read_cap(cap_err, &err_s, &big);
+      if (!big && out_s.size() + err_s.size() + s.captured_header.size() <= (24u << 20)) {
+        drv_write_fd_sigpipe(1, out_s); drv_write_fd_sigpipe(2, err_s);
+        auto res = std::make_shared<CompiledResult>();
+        res->key = ckey; res->stdout_bytes = std::move(out_s); res->stderr_bytes = std::move(err_s);
+        res->header_bytes = std::move(s.captured_header); res->unit_count = s.watched_units;
+        res->wpaths = std::move(s.watched_paths); res->wview.resize(res->wpaths.size());
+        for (size_t i = 0; i < res->wpaths.size(); i++) res->wview[i] = {drv_sv(res->wpaths[i]), s.watched[i].size, s.watched[i].hash};
+        const char *cce = getenv("COAX_CHECK_CACHE"); uint8_t ccb[512];
+        const auto ccr = DRV_check_cache_dir(cce != nullptr, drj_env("COAX_CHECK_CACHE"), drj_env("HOME"), {ccb, sizeof(ccb)});
+        if (ccr.ok && ccr.written > 0) res->check_cache_dir.assign((const char *)ccb, (size_t)ccr.written);
+        res->had_check_cache = !res->check_cache_dir.empty() && cxhost_dir_nonempty(res->check_cache_dir.c_str());
+        res->total_bytes = DRV_compile_bytes(res->key.size(), res->stdout_bytes.size(), res->stderr_bytes.size(), res->header_bytes.size(), res->check_cache_dir.size(), {res->wview.data(), (int64_t)res->wview.size()});
+        s.compile_fresh = std::move(res);
+      } else { fwd(cap_out, 1); fwd(cap_err, 2); }
+    } else { fwd(cap_out, 1); fwd(cap_err, 2); }
+    close(cap_out); close(cap_err);
+  }
+  if (status != 0) report_stale_compiler();
+  request_finish(status); exit(status);
+}
+struct Resident {
+  std::string dir, image; int log = -1, listener = -1, lock = -1, wake_fd = -1;
+  uint64_t requests = 0, hits = 0, misses = 0, evicted = 0, limit = 0, idle = 0, answered = 0;
+  uint64_t cap = 1, timeout = 0, queued_total = 0, timed_out = 0, lingered = 0, log_lines = 0;
+  bool draining = false, stop = false;
+  std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now(), active = began, binary_checked = began;
+  struct Live { pid_t pid = -1; int client = -1, report = -1; std::string in, what; bool running = false, replied = false, ended = false, killed = false; std::chrono::steady_clock::time_point began, replied_at; };
+  struct Waiting { int client = -1; int streams[3] = {-1, -1, -1}; RunRequest run; std::string what; };
+  std::vector<Live> live; std::vector<Waiting> waiting; std::map<std::string, std::string> verified;
+};
+void resident_log_open(Resident &r, bool keep_last) {
+  const std::string path = r.dir + "/log"; uint64_t sz = 0;
+  if (keep_last && cxhost_stat_file(path.c_str(), nullptr, nullptr, &sz, nullptr, nullptr) == 0 && sz > 0) rename(path.c_str(), (path + ".1").c_str());
+  if (r.log >= 0) close(r.log);
+  r.log = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+}
+void resident_log(Resident &r, const char *fmt, ...) {
+  if (r.log < 0) return;
+  struct stat st; if (++r.log_lines % 256 == 0 && fstat(r.log, &st) == 0 && st.st_size > (4 << 20)) resident_log_open(r, true);
+  char msg[960]; va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof(msg), fmt, ap); va_end(ap); cxhost_log_line(r.log, msg);
+}
+bool same_binary(Resident &r, const std::string &path) {
+  const std::string id = drv_stat_id(path, false); if (id.empty()) return false;
+  auto kn = r.verified.find(path); if (kn != r.verified.end() && kn->second == id) return true;
+  if (drv_read_bytes(path) != r.image || drv_stat_id(path, false) != id) return false;
+  r.verified[path] = id; return true;
+}
+void resident_evict(Resident &r) {
+  ServeState &s = serve_state(); if (s.bytes <= r.limit) return;
+  struct Slot { uint64_t hash; const UnitLex *ptr; };
+  std::vector<Slot> refs; std::vector<uint64_t> used, sizes;
+  for (const auto &[h, b] : s.units) for (const auto &e : b) { refs.push_back({h, e.unit.get()}); used.push_back(e.used); sizes.push_back(unit_bytes_of(*e.unit)); }
+  if (refs.empty()) return;
+  std::unique_ptr<bool[]> ev(new bool[refs.size()]);
+  const auto plan = DRV_plan_unit_evict({used.data(), (int64_t)used.size()}, {sizes.data(), (int64_t)sizes.size()}, s.bytes, r.limit, {ev.get(), (int64_t)refs.size()});
+  for (size_t k = 0; k < refs.size(); k++) if (ev[k]) {
+    auto &b = s.units[refs[k].hash];
+    for (size_t i = 0; i < b.size(); i++) if (b[i].unit.get() == refs[k].ptr) { b.erase(b.begin() + (std::ptrdiff_t)i); break; }
+    if (b.empty()) s.units.erase(refs[k].hash);
+  }
+  s.bytes = s.bytes >= plan.freed_bytes ? s.bytes - plan.freed_bytes : 0; r.evicted += (uint64_t)plan.count;
+}
+void resident_keep_unit(Resident &r, const std::string &payload) {
+  ServeState &s = serve_state(); const auto du = DRV_decode_unit_record(drv_sv(payload), sizeof(UnitToken), 16777216);
+  if (!du.ok) return;
+  auto unit = std::make_shared<UnitLex>(); unit->syntax = du.syntax; unit->text = drv_str(du.text);
+  unit->tokens.resize((size_t)du.token_count); memcpy(unit->tokens.data(), du.token_bytes.data, (size_t)du.token_count * sizeof(UnitToken));
+  unit->decoded = drv_str(du.decoded); unit->text_sha = drv_str(du.text_sha); unit->token_sum = drv_str(du.token_sum);
+  std::vector<coax_t_DRV_TokenSpan> sp(unit->tokens.size());
+  for (size_t i = 0; i < unit->tokens.size(); i++) sp[i] = {unit->tokens[i].text, unit->tokens[i].count, unit->tokens[i].decoded, unit->tokens[i].decoded_count};
+  if (!DRV_validate_unit_tokens({sp.data(), (int64_t)sp.size()}, unit->text.size(), unit->decoded.size())) return;
+  auto &bucket = s.units[DRV_hash(drv_sv(unit->text))];
+  for (auto &e : bucket) if (e.unit->text == unit->text) {
+    if (unit->syntax) e.unit->syntax = true;
+    if (e.unit->text_sha.empty()) e.unit->text_sha = unit->text_sha;
+    if (e.unit->token_sum.empty()) e.unit->token_sum = unit->token_sum;
+    e.used = r.requests; return;
+  }
+  s.bytes += unit_bytes_of(*unit); bucket.push_back({unit, r.requests}); resident_evict(r);
+}
+void resident_report(Resident &r, Resident::Live &live, uint32_t kind, const std::string &payload) {
+  ServeState &s = serve_state();
+  if (kind == 1) { live.running = true; return; }
+  if (kind == 2) { live.replied = true; if (live.client >= 0) { close(live.client); live.client = -1; } return; }
+  if (kind == 3) { resident_keep_unit(r, payload); return; }
+  if (kind == 4) { if (payload.size() == 64 && s.compiler.empty()) s.compiler = payload; return; }
+  if (kind == 8) { r.answered++; return; }
+  if (kind == 6) { live.ended = true; return; }
+  if (kind == 7) {
+    std::string entry; const auto ps = passed_parse(payload, &entry); if (!ps || entry.empty()) return;
+    auto &kept = s.passed[entry]; kept.used = r.requests; bool sf[4] = {};
+    for (size_t i = 0; i < kept.last.size() && i < 4; i++) sf[i] = passed_same_options(*kept.last[i], *ps);
+    const auto upd = DRV_passed_slot_replace({sf, (int64_t)kept.last.size()});
+    if (upd.replace_idx >= 0) kept.last.erase(kept.last.begin() + (std::ptrdiff_t)upd.replace_idx);
+    kept.last.insert(kept.last.begin(), ps);
+    if ((int64_t)kept.last.size() > upd.trim_to) kept.last.resize((size_t)upd.trim_to);
+    for (;;) {
+      std::vector<std::string> keys; std::vector<uint64_t> used;
+      for (const auto &[k, v] : s.passed) { keys.push_back(k); used.push_back(v.used); }
+      int64_t idx = DRV_passed_evict_entry({used.data(), (int64_t)used.size()}); if (idx < 0) break;
+      s.passed.erase(keys[(size_t)idx]);
+    }
+    return;
+  }
+  if (kind == 5) {
+    for (size_t cap = std::max<size_t>(16, payload.size() / 8 + 1);; cap *= 2) {
+      std::vector<uint64_t> hs(cap); const auto ur = DRV_decode_used(drv_sv(payload), {hs.data(), (int64_t)cap});
+      if (ur.overflow) continue;
+      if (ur.ok) {
+        r.hits += ur.hits; r.misses += ur.misses;
+        for (int64_t i = 0; i < ur.hash_count; i++) { auto it = s.units.find(hs[(size_t)i]); if (it != s.units.end()) for (auto &e : it->second) e.used = r.requests; }
+        resident_log(r, "pid %lld: %llu unit lexes reused, %llu made; memo %llu MiB", (long long)live.pid, (unsigned long long)ur.hits, (unsigned long long)ur.misses, (unsigned long long)(s.bytes >> 20));
+      }
+      break;
+    }
+    return;
+  }
+  if (kind == 9 || kind == 11) {
+    const auto kv = DRV_decode_kv(drv_sv(payload)); if (!kv.ok) return;
+    std::string k = drv_str(kv.k), v = drv_str(kv.v);
+    if (kind == 9) {
+      const auto ad = DRV_const_admit(k.size(), v.size(), s.ct_blobs.count(k) != 0, s.ct_blobs.size(), s.ct_bytes);
+      if (ad.accept) { if (ad.clear_first) s.ct_blobs.clear(); s.ct_bytes = ad.next_bytes; s.ct_blobs.emplace(std::move(k), std::move(v)); }
+    } else {
+      const auto ad = DRV_cutoff_admit(k.size(), v.size(), s.cutoff_memo.count(k) != 0, s.cutoff_memo.size(), s.cutoff_bytes);
+      if (ad.accept) { if (ad.clear_first) s.cutoff_memo.clear(); s.cutoff_bytes = ad.next_bytes; s.cutoff_memo.emplace(std::move(k), std::move(v)); }
+    }
+    return;
+  }
+  if (kind == 10) {
+    for (size_t wcap = 32;; wcap *= 2) {
+      std::vector<coax_t_DRV_Watched> wv(wcap);
+      const auto dc = DRV_decode_compile_record(drv_sv(payload), {wv.data(), (int64_t)wcap}, 16384, 32ull << 20);
+      if (dc.overflow) continue;
+      if (!dc.ok) break;
+      auto rec = std::make_shared<CompiledResult>();
+      rec->key = drv_str(dc.key); rec->stdout_bytes = drv_str(dc.stdout_bytes); rec->stderr_bytes = drv_str(dc.stderr_bytes);
+      rec->header_bytes = drv_str(dc.header_bytes); rec->unit_count = dc.unit_count; rec->had_check_cache = dc.had_check_cache;
+      rec->check_cache_dir = drv_str(dc.check_cache_dir); rec->used = r.requests; rec->total_bytes = dc.total_bytes;
+      rec->wpaths.resize((size_t)dc.watched_count); rec->wview.resize((size_t)dc.watched_count);
+      for (int64_t i = 0; i < dc.watched_count; i++) { rec->wpaths[(size_t)i] = drv_str(wv[(size_t)i].path); rec->wview[(size_t)i] = {drv_sv(rec->wpaths[(size_t)i]), wv[(size_t)i].size, wv[(size_t)i].hash}; }
+      auto ex = s.compiles.find(rec->key); if (ex != s.compiles.end()) { s.compile_bytes -= ex->second->total_bytes; s.compiles.erase(ex); }
+      if (!s.compiles.empty()) {
+        std::vector<std::string> keys; std::vector<uint64_t> used, sizes;
+        for (const auto &[ck, cv] : s.compiles) { keys.push_back(ck); used.push_back(cv->used); sizes.push_back(cv->total_bytes); }
+        std::unique_ptr<bool[]> ev(new bool[keys.size()]);
+        const auto ep = DRV_plan_compile_evict({used.data(), (int64_t)used.size()}, {sizes.data(), (int64_t)sizes.size()}, s.compile_bytes, rec->total_bytes, {ev.get(), (int64_t)keys.size()});
+        for (size_t i = 0; i < keys.size(); i++) if (ev[i]) s.compiles.erase(keys[i]);
+        s.compile_bytes = s.compile_bytes >= ep.freed_bytes ? s.compile_bytes - ep.freed_bytes : 0;
+      }
+      s.compile_bytes += rec->total_bytes; const std::string rk = rec->key; s.compiles.emplace(rk, std::move(rec)); break;
+    }
+  }
+}
+bool resident_read(Resident &r, Resident::Live &live) {
+  uint8_t buf[65536];
+  for (;;) {
+    int64_t n = cxhost_recv_nonblock(live.report, buf, sizeof(buf));
+    if (n <= 0) { if (n < 0) live.ended = true; break; }
+    live.in.append((const char *)buf, (size_t)n); if ((size_t)n < sizeof(buf)) break;
+  }
+  int64_t at = 0;
+  for (;;) {
+    const auto st = DRV_next_report_frame(drv_sv(live.in), at);
+    if (st.state != 1) { if (st.state == 2) live.ended = true; break; }
+    resident_report(r, live, st.kind, live.in.substr((size_t)st.payload_off, (size_t)st.payload_len)); at = st.next_at;
+  }
+  if (at > 0) live.in.erase(0, (size_t)at);
+  if (live.ended && live.report >= 0) { close(live.report); live.report = -1; }
+  return !live.ended;
+}
+void close_streams3(int s[3]) { for (int i = 0; i < 3; i++) if (s[i] >= 0) close(s[i]); }
+std::string resident_status_text(const Resident &r) {
+  const ServeState &s = serve_state(); uint64_t units = 0, passed = 0;
+  for (const auto &[h, b] : s.units) units += b.size();
+  for (const auto &[e, k] : s.passed) passed += k.last.size();
+  const int64_t up = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - r.began).count();
+  uint8_t buf[1536];
+  const auto sr = DRV_render_status((int64_t)getpid(), up, r.requests, r.live.size(), r.waiting.size(), r.cap, r.timeout, r.timed_out, r.queued_total,
+                                    r.lingered, r.draining, units, s.bytes, r.limit, r.evicted, r.hits, r.misses, passed, r.answered, r.idle, drv_sv(r.dir), {buf, sizeof(buf)});
+  return sr.ok ? std::string((const char *)buf, (size_t)sr.written) : std::string();
+}
+void resident_start(Resident &r, int fd, int streams[3], const RunRequest &run, const std::string &what) {
+  auto refuse = [&](const char *why) { uint8_t rep = 'R'; cxhost_write_all(fd, &rep, 1); close(fd); close_streams3(streams); resident_log(r, "refused: %s", why); };
+  int32_t rep_pair[2] = {-1, -1}; if (cxhost_report_pair(rep_pair) != 0) return refuse("no socket pair");
+  r.requests++; const pid_t res_pid = getpid(), pid = fork();
+  if (pid < 0) { close(rep_pair[0]); close(rep_pair[1]); return refuse("fork failed"); }
+  if (pid == 0) {
+    close(rep_pair[0]);
+    for (int f : {r.listener, r.lock, r.log}) if (f >= 0) close(f);
+    cxhost_resident_signals_close_child();
+    for (const auto &o : r.live) { if (o.client >= 0) close(o.client); if (o.report >= 0) close(o.report); }
+    for (const auto &o : r.waiting) { close(o.client); for (int f : o.streams) if (f >= 0) close(f); }
+    fcntl(rep_pair[1], F_SETFD, FD_CLOEXEC); cxhost_set_sock_timeout(fd, 0, 0);
+    request_run(run, streams, fd, rep_pair[1], res_pid);
+  }
+  close(rep_pair[1]); close_streams3(streams); fcntl(rep_pair[0], F_SETFD, FD_CLOEXEC);
+  Resident::Live lv; lv.pid = pid; lv.client = fd; lv.report = rep_pair[0]; lv.began = std::chrono::steady_clock::now(); lv.what = what;
+  resident_log(r, "pid %lld: %s (in %s)", (long long)pid, lv.what.c_str(), run.directory.c_str());
+  r.live.push_back(std::move(lv));
+}
+void resident_accept(Resident &r) {
+  int fd = cxhost_unix_accept(r.listener, 2); if (fd < 0) return;
+  uint8_t hraw[16]; int32_t streams[3]; bool rcv_ok = cxhost_recv_head(fd, hraw, streams) != 0;
+  const auto hc = rcv_ok ? DRV_check_client_head({(const char *)hraw, 16}) : coax_t_DRV_HeadCheck{};
+  std::string payload; bool head_ok = hc.ok;
+  if (head_ok && hc.length > 0) { payload.resize((size_t)hc.length); head_ok = cxhost_read_all(fd, (uint8_t *)payload.data(), (int64_t)hc.length) != 0; }
+  RunRequest run; bool run_ok = head_ok && hc.kind == 1 ? parse_run_req(payload, &run) : false;
+  const auto dec = DRV_accept_decide(head_ok, hc.kind, run_ok, streams[0] >= 0, run_ok ? same_binary(r, run.executable) : false, r.draining, r.live.size(), r.waiting.size(), r.cap);
+  if (dec.action == 0) { uint8_t rep = 'R'; cxhost_write_all(fd, &rep, 1); close(fd); close_streams3(streams); resident_log(r, "refused: %s", drv_str(dec.why).c_str()); return; }
+  if (dec.action == 1 || dec.action == 2) {
+    const std::string txt = resident_status_text(r); cxhost_write_all(fd, (const uint8_t *)txt.data(), (int64_t)txt.size());
+    close(fd); close_streams3(streams); if (dec.action == 2) r.stop = true; return;
+  }
+  std::vector<coax_string> av(run.args.size()); for (size_t i = 0; i < run.args.size(); i++) av[i] = drv_sv(run.args[i]);
+  uint8_t wbuf[512]; const auto wr = DRV_format_what({av.data(), (int64_t)av.size()}, {wbuf, sizeof(wbuf)});
+  std::string what = wr.ok ? std::string((const char *)wbuf, (size_t)wr.written) : std::string();
+  if (dec.action == 3) {
+    uint8_t q = 'Q'; if (!cxhost_write_all(fd, &q, 1)) { close(fd); close_streams3(streams); return; }
+    Resident::Waiting w; w.client = fd; for (int i = 0; i < 3; i++) w.streams[i] = streams[i]; w.run = std::move(run); w.what = what;
+    r.waiting.push_back(std::move(w)); r.queued_total++;
+    resident_log(r, "waiting (%zu running, %zu waiting): %s", r.live.size(), r.waiting.size(), what.c_str()); return;
+  }
+  int st_fds[3] = {streams[0], streams[1], streams[2]}; resident_start(r, fd, st_fds, run, what);
+}
+void resident_reap(Resident &r) {
+  for (;;) {
+    int32_t exited = 0, code = 0, sigd = 0, signum = 0, pid = cxhost_reap_any(&exited, &code, &sigd, &signum);
+    if (pid <= 0) break;
+    for (size_t i = 0; i < r.live.size(); i++) if (r.live[i].pid == (pid_t)pid) {
+      auto &lv = r.live[i];
+      for (int rd = 0; lv.report >= 0 && rd < 64 && resident_read(r, lv); rd++) {}
+      if (lv.report >= 0) { close(lv.report); lv.report = -1; }
+      if (lv.client >= 0) { uint8_t rep[5]; int64_t rn = DRV_encode_reap_reply(lv.running, exited != 0, code, sigd != 0, signum, {rep, 5}); if (rn > 0) cxhost_write_all(lv.client, rep, rn); close(lv.client); }
+      resident_log(r, "pid %lld: %s %d after %.2f s", (long long)pid, exited ? "exit" : "signal", exited ? (int)code : sigd ? (int)signum : -1, std::chrono::duration<double>(std::chrono::steady_clock::now() - lv.began).count());
+      r.live.erase(r.live.begin() + (std::ptrdiff_t)i); break;
+    }
+  }
+}
+int resident_main(const std::string &dir) {
+  Resident r; r.dir = dir; r.image = drv_read_bytes(executable_path());
+  r.limit = DRV_env_u64(drj_env("COAX_SERVE_MEMORY_MB"), 4096) << 20; r.idle = DRV_env_u64(drj_env("COAX_SERVE_IDLE"), 900);
+  r.cap = std::max<uint64_t>(1, DRV_env_u64(drj_env("COAX_SERVE_JOBS"), available_cores())); r.timeout = DRV_env_u64(drj_env("COAX_SERVE_TIMEOUT"), 3600);
+  cxhost_mkdir_p(dir.c_str(), 0700); const std::string sock_path = dir + "/s";
+  if (r.image.empty() || serve_dir_of_image(r.image) != dir || (int32_t)sock_path.size() >= cxhost_unix_path_cap()) { fprintf(stderr, "coax serve: '%s' is not this compiler's resident directory\n", dir.c_str()); return 1; }
+  if ((r.lock = cxhost_token_try_lock((dir + "/lock").c_str(), nullptr, 0)) < 0) return 0;
+  resident_log_open(r, true);
+  if ((r.listener = cxhost_unix_listen(sock_path.c_str())) < 0) { resident_log(r, "cannot listen at %s: %s", sock_path.c_str(), strerror(errno)); return 1; }
+  if ((r.wake_fd = cxhost_resident_signals_init()) < 0) return 1;
+  write_file(dir + "/pid", std::to_string((long long)getpid()) + "\n");
+  const std::string own = executable_path();
+  resident_log(r, "resident %lld of %s: memory limit %llu MiB, idle exit after %llu s, at most %llu requests at once, each at most %llu s", (long long)getpid(), own.c_str(), (unsigned long long)(r.limit >> 20), (unsigned long long)r.idle, (unsigned long long)r.cap, (unsigned long long)r.timeout);
+  while (!r.stop) {
+    std::vector<int32_t> fds = {r.listener, r.wake_fd}; const size_t first = fds.size();
+    for (const auto &lv : r.live) { fds.push_back(lv.report); fds.push_back(lv.client); }
+    const size_t waiters = fds.size(); for (const auto &w : r.waiting) fds.push_back(w.client);
+    std::vector<uint8_t> rdy(fds.size(), 0); int32_t ready = cxhost_poll_in(fds.data(), rdy.data(), (int32_t)fds.size(), 1000);
+    if (ready == -2) break;
+    if (ready > 0 && rdy[1] && cxhost_resident_wake_drain()) r.stop = true;
+    for (size_t i = 0; ready > 0 && i < r.live.size(); i++) if (r.live[i].report >= 0 && rdy[first + 2 * i]) resident_read(r, r.live[i]);
+    const auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < r.live.size(); i++) {
+      auto &lv = r.live[i];
+      if (lv.replied && lv.replied_at == std::chrono::steady_clock::time_point()) lv.replied_at = now;
+      const uint64_t age_ms = (uint64_t)std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(now - lv.began).count());
+      const uint64_t rep_ms = lv.replied ? (uint64_t)std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(now - lv.replied_at).count()) : 0;
+      const int64_t wd = DRV_live_watchdog(lv.replied, lv.killed, age_ms, rep_ms, r.timeout);
+      if (wd == 1) {
+        resident_log(r, "pid %lld: still running after %llu s (COAX_SERVE_TIMEOUT); stopping it", (long long)lv.pid, (unsigned long long)r.timeout);
+        if (lv.client >= 0) { uint8_t rep[5]; DRV_encode_done_timeout((uint32_t)r.timeout, {rep, 5}); cxhost_write_all(lv.client, rep, 5); close(lv.client); lv.client = -1; }
+        r.timed_out++; lv.killed = true; kill(-lv.pid, SIGKILL); kill(lv.pid, SIGKILL); continue;
+      }
+      if (wd == 2) { resident_log(r, "pid %lld: replied 30 s ago and has not ended; stopping it", (long long)lv.pid); r.lingered++; lv.killed = true; kill(-lv.pid, SIGKILL); kill(lv.pid, SIGKILL); continue; }
+      if (lv.killed || ready <= 0 || lv.client < 0 || !rdy[first + 2 * i + 1]) continue;
+      if (lv.report >= 0) resident_read(r, lv);
+      if (lv.client < 0) continue;
+      int32_t pk = cxhost_peek_state(lv.client);
+      if (pk > 0) { usleep(200); continue; }
+      if (pk == 0) continue;
+      resident_log(r, "pid %lld: its client left; stopping it", (long long)lv.pid);
+      close(lv.client); lv.client = -1; lv.killed = true; kill(-lv.pid, SIGKILL); kill(lv.pid, SIGKILL);
+    }
+    for (size_t i = r.waiting.size(); ready > 0 && i-- > 0;) if (rdy[waiters + i]) {
+      resident_log(r, "a waiting client left: %s", r.waiting[i].what.c_str()); close(r.waiting[i].client); close_streams3(r.waiting[i].streams);
+      r.waiting.erase(r.waiting.begin() + (std::ptrdiff_t)i);
+    }
+    resident_reap(r);
+    while (!r.waiting.empty() && r.live.size() < r.cap) { auto w = std::move(r.waiting.front()); r.waiting.erase(r.waiting.begin()); resident_start(r, w.client, w.streams, w.run, w.what); }
+    if (ready > 0 && r.listener >= 0 && rdy[0]) resident_accept(r);
+    if (!r.live.empty() || !r.waiting.empty()) r.active = now;
+    const uint64_t idle_el = (uint64_t)std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(now - r.active).count());
+    const uint64_t bin_el = (uint64_t)std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(now - r.binary_checked).count());
+    const auto hk = DRV_housekeep(r.live.size(), r.waiting.size(), r.draining, idle_el, r.idle, bin_el);
+    if (hk.exit_now) break;
+    if (hk.check_binary) {
+      r.binary_checked = now;
+      if (!same_binary(r, own)) {
+        if (r.live.empty() && r.waiting.empty()) break;
+        resident_log(r, "its binary is gone or replaced: no new requests; leaving after %zu running and %zu waiting", r.live.size(), r.waiting.size());
+        r.draining = true; close(r.listener); r.listener = -1; unlink(sock_path.c_str()); unlink((dir + "/pid").c_str()); close(r.lock); r.lock = -1;
+      }
+    }
+  }
+  for (const auto &lv : r.live) { kill(-lv.pid, SIGKILL); kill(lv.pid, SIGKILL); }
+  for (auto &w : r.waiting) { uint8_t rep = 'R'; cxhost_write_all(w.client, &rep, 1); close(w.client); close_streams3(w.streams); }
+  if (!r.draining) { unlink(sock_path.c_str()); unlink((dir + "/pid").c_str()); }
+  resident_log(r, "resident %lld leaves after %llu requests", (long long)getpid(), (unsigned long long)r.requests);
+  return 0;
+}
+bool serve_client_run(int argc, char **argv, int *status) {
+  if (serve_state().request) return false;
+  for (int fd = 0; fd < 3; fd++) if (fcntl(fd, F_GETFD) < 0) return false;
+  const std::string exe = executable_path(), dir = serve_dir_for_exe(exe); if (dir.empty()) return false;
+  int fd = cxhost_unix_connect((dir + "/s").c_str());
+  if (fd < 0) { cxhost_spawn_daemon(exe.c_str(), dir.c_str()); return false; }
+  std::error_code ec; const std::string cwd = std::filesystem::current_path(ec).string();
+  if (ec) { close(fd); return false; }
+  const mode_t mask = umask(0); umask(mask); errno = 0; const int prio = getpriority(PRIO_PROCESS, 0);
+  const int32_t prio_val = errno == 0 ? (int32_t)prio : 0;
+  std::vector<coax_string> av((size_t)argc), ev;
+  for (int i = 0; i < argc; i++) av[(size_t)i] = {argv[i], (int64_t)strlen(argv[i])};
+  for (char **e = environ; e && *e; e++) ev.push_back({*e, (int64_t)strlen(*e)});
+  std::vector<uint8_t> payload;
+  for (size_t cap = 4096;; cap *= 2) {
+    payload.resize(cap);
+    const auto er = DRV_encode_run_req(drv_sv(exe), drv_sv(cwd), (uint32_t)mask, prio_val, {av.data(), (int64_t)av.size()}, {ev.data(), (int64_t)ev.size()}, {payload.data(), (int64_t)cap});
+    if (!er.overflow) { payload.resize((size_t)er.written); break; }
+  }
+  struct stat out_st; const bool out_file = fstat(1, &out_st) == 0 && S_ISREG(out_st.st_mode);
+  const off_t out_at = out_file ? lseek(1, 0, SEEK_CUR) : -1;
+  fflush(stdout); fflush(stderr); cxhost_set_sock_timeout(fd, 0, 5);
+  uint8_t head[16], reply = 0; DRV_encode_head(1, payload.size(), {head, 16});
+  bool sent = cxhost_send_head(fd, head, 1) && cxhost_write_all(fd, payload.data(), (int64_t)payload.size()) && cxhost_read_all(fd, &reply, 1);
+  if (sent && reply == 'Q') { cxhost_set_sock_timeout(fd, 0, (int32_t)DRV_env_u64(drj_env("COAX_SERVE_WAIT"), 900)); sent = cxhost_read_all(fd, &reply, 1) != 0; }
+  if (!sent || reply != 'A') { close(fd); return false; }
+  cxhost_set_sock_timeout(fd, 0, 0); uint8_t go = 'G', done[5] = {};
+  const bool ans = cxhost_write_all(fd, &go, 1) && cxhost_read_all(fd, done, 5); close(fd);
+  const auto oc = DRV_decode_client_done(ans, {(const char *)done, 5}, SIGPIPE, SIGINT, SIGTERM, SIGHUP);
+  if (oc.kind == 0) { *status = (int)oc.status; return true; }
+  if (oc.kind == 1) { fprintf(stderr, "coax: stopped after %u s, the resident compiler's limit for one command (COAX_SERVE_TIMEOUT)\n", oc.timeout_sec); *status = 124; return true; }
+  if (oc.kind == 2) { int s = (int)oc.signal_num; signal(s, SIG_DFL); raise(s); _exit(128 + s); }
+  if (out_file && out_at >= 0 && ftruncate(1, out_at) == 0) lseek(1, out_at, SEEK_SET);
+  fprintf(stderr, "coax: the resident compiler's request ended without a result; running the command again without it\n");
+  return false;
+}
+int serve_ask(uint32_t kind) {
+  const std::string dir = serve_dir_for_exe(executable_path());
+  int fd = dir.empty() ? -1 : cxhost_unix_connect((dir + "/s").c_str());
+  if (fd < 0) { puts("coax serve: no resident is running for this compiler"); return kind == 2 ? 1 : 0; }
+  uint8_t head[16]; DRV_encode_head(kind, 0, {head, 16});
+  if (!cxhost_send_head(fd, head, 0)) { close(fd); return 1; }
+  char buf[1024]; ssize_t n; while ((n = read(fd, buf, sizeof(buf))) > 0) fwrite(buf, 1, (size_t)n, stdout);
+  close(fd); if (kind == 3) puts("coax serve: stopped"); return 0;
+}
+}  // namespace
+std::shared_ptr<const UnitLex> serve_find_unit(const std::string &text) {
+  ServeState &s = serve_state(); if (!s.request && !s.local_memo) return nullptr;
+  const uint64_t h = DRV_hash(drv_sv(text)); auto f = s.units.find(h);
+  if (f != s.units.end()) for (const auto &e : f->second) if (e.unit->text == text) { if (s.request) { s.hits++; s.used.push_back(h); } return e.unit; }
+  if (s.request) s.misses++;
+  return nullptr;
+}
+void serve_seed_local_units(const Source *src) {
+  if (!src) return;
+  ServeState &s = serve_state(); s.local_memo = true;
+  for (const auto &u : src->units) if (u && u->lexed) {
+    auto &b = s.units[DRV_hash(drv_sv(u->lexed->text))]; bool have = false;
+    for (const auto &e : b) if (e.unit->text == u->lexed->text) { have = true; break; }
+    if (!have) b.push_back({u->lexed, 0});
+  }
+}
+bool serve_find_const(const std::string &key, std::string *out) {
+  ServeState &s = serve_state(); if (!s.request) return false;
+  auto it = s.ct_blobs.find(key); if (it == s.ct_blobs.end()) return false;
+  *out = it->second; return true;
+}
+void serve_keep_const(const std::string &key, const std::string &blob) {
+  ServeState &s = serve_state(); if (s.request && !key.empty() && blob.size() <= (16u << 20) && !s.ct_blobs.count(key)) s.ct_fresh.emplace_back(key, blob);
+}
+static bool serve_find_cutoff(const std::string &key, std::string *out) {
+  ServeState &s = serve_state(); if (!s.request) return false;
+  auto it = s.cutoff_memo.find(key); if (it == s.cutoff_memo.end()) return false;
+  *out = it->second; return true;
+}
+static void serve_keep_cutoff(const std::string &key, const std::string &val) {
+  ServeState &s = serve_state(); if (s.request && !key.empty() && key.size() <= 4096 && val.size() <= (1u << 20) && !s.cutoff_memo.count(key)) s.cutoff_fresh.emplace_back(key, val);
+}
+void serve_watch_file(const std::string &canonical, const std::string &bytes, bool is_unit) {
+  ServeState &s = serve_state(); if (!s.request || canonical.empty()) return;
+  for (const auto &p : s.watched_paths) if (p == canonical) return;
+  s.watched_paths.push_back(canonical); s.watched.push_back({{"", 0}, bytes.size(), DRV_hash(drv_sv(bytes))});
+  if (is_unit) s.watched_units++;
+}
+void serve_record_header(const std::string &bytes) { ServeState &s = serve_state(); if (s.request) { s.captured_header = bytes; s.has_captured_header = true; } }
+std::vector<std::shared_ptr<const PassedSkeleton>> serve_passed(const std::string &entry) {
+  ServeState &s = serve_state(); if (!s.request) return {};
+  auto f = s.passed.find(entry); return f == s.passed.end() ? std::vector<std::shared_ptr<const PassedSkeleton>>() : f->second.last;
+}
+void serve_keep_passed(const std::string &entry, const std::shared_ptr<const PassedSkeleton> &p) { ServeState &s = serve_state(); if (s.request && p) s.passed_fresh.push_back({entry, p}); }
+bool serve_request() { return serve_state().request; }
+void serve_answered() { serve_state().answered = true; }
+void serve_detach() { ServeState &s = serve_state(); s.request = false; s.report = -1; s.client = -1; }
+void serve_keep_unit(const std::shared_ptr<const UnitLex> &u) { ServeState &s = serve_state(); if (s.request && u && !u->queued) { u->queued = true; s.fresh.push_back(u); } }
+static const std::string &serve_executable() { return serve_state().executable; }
+static const std::string &serve_compiler() { return serve_state().compiler; }
+static void serve_compiler_known(const std::string &sha) { ServeState &s = serve_state(); if (s.request && s.compiler.empty() && sha.size() == 64) { s.compiler = sha; s.compiler_fresh = true; } }
+static bool serve_main(int argc, char **argv, int *status) {
+  std::vector<coax_string> av((size_t)std::max(0, argc));
+  for (int i = 0; i < argc; i++) av[(size_t)i] = {argv[i], (int64_t)strlen(argv[i])};
+  const char *env = getenv("COAX_SERVE");
+  const auto act = DRV_parse_cli({av.data(), (int64_t)av.size()}, env && DRV_is_off({env, (int64_t)strlen(env)}));
+  if (act.kind == 0) return false;
+  if (act.kind == 1) return serve_client_run(argc, argv, status);
+  if (act.kind == 2) { fprintf(stderr, "coax serve: off (COAX_SERVE=0, or the build-only stage0)\n"); *status = 1; return true; }
+  if (act.kind == 3) { *status = resident_main(drv_str(act.arg)); return true; }
+  if (act.kind == 4 || act.kind == 5) { *status = serve_ask(act.kind == 4 ? 2 : 3); return true; }
+  if (act.kind == 6) {
+    const std::string exe = executable_path(), dir = serve_dir_for_exe(exe);
+    if (dir.empty()) { fprintf(stderr, "coax serve: nowhere to keep a resident (set HOME or COAX_SERVE_DIR)\n"); *status = 1; }
+    else { cxhost_spawn_daemon(exe.c_str(), dir.c_str()); printf("coax serve: started in %s\n", dir.c_str()); *status = 0; }
+    return true;
+  }
+  fprintf(stderr, "usage: coax serve [status|start|stop]\n"); *status = 2; return true;
+}
+#endif
+}  // namespace coax
 
 int main(int argc, char **argv) {
   (void)cxhost_clock_monotonic();

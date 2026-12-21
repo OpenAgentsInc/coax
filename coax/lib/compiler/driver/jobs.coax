@@ -1,0 +1,905 @@
+// Machine-wide build-worker pool policy, token/over-budget wire codecs,
+// load-average & per-process caps, stderr notice gating, and `coax status`
+// text/JSON rendering (ax-job-budget, R25 #34).
+#authority;
+
+DRJ_SLOT_AT_CAP          :: 0;
+DRJ_SLOT_FIRST_INHERITED :: 1;
+DRJ_SLOT_FIRST_UNSHARED  :: 2;
+DRJ_SLOT_FIRST_TAKE      :: 3;
+DRJ_SLOT_LOAD_BLOCKED    :: 4;
+DRJ_SLOT_NEXT_UNSHARED   :: 5;
+DRJ_SLOT_NEXT_TAKE       :: 6;
+
+DRJ_Buf :: struct {
+  buf: []u8;
+  at: int;
+  overflow: bool;
+}
+
+DRJ_Count :: struct {
+  ok: bool;
+  val: u64;
+}
+
+DRJ_PoolConfig :: struct {
+  cores: u64;
+  reserve: u64;
+  budget: u64;
+  budget_from_env: bool;
+  load_limit: u64;
+  suppress_notices: bool;
+  dir_len: int;
+  overflow: bool;
+}
+
+DRJ_OverName :: struct {
+  is_over: bool;
+  pid: s64;
+}
+
+DRJ_RawHolder :: struct {
+  pid: s64;
+  parent: s64;
+  command: string;
+  is_over: bool;
+}
+
+DRJ_HolderRow :: struct {
+  pid: s64;
+  parent: s64;
+  command: string;
+  tokens: u64;
+  over: u64;
+}
+
+DRJ_HolderSummary :: struct {
+  count: int;
+  held_total: u64;
+  over_total: u64;
+  overflow: bool;
+}
+
+DRJ_Notice :: struct {
+  emit: bool;
+  mark_told: bool;
+  len: int;
+  overflow: bool;
+}
+
+DRJ_StopPick :: struct {
+  ok: bool;
+  idx: int;
+  drop_over: bool;
+}
+
+DRJ_TextResult :: struct {
+  len: int;
+  overflow: bool;
+}
+
+DRJ_min_u64 :: (a: u64, b: u64) -> u64 #pure {
+  if a < b { return a; } // mutant: equivalent (at a == b, both branches return a)
+  return b;
+}
+
+DRJ_put_byte :: (b: []DRJ_Buf, c: u8) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if b[0].at >= b[0].buf.count { b[0].overflow = true; return; }
+  b[0].buf[b[0].at] = c;
+  b[0].at += 1;
+}
+
+DRJ_put_str :: (b: []DRJ_Buf, s: string) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if s.count > b[0].buf.count - b[0].at { b[0].overflow = true; return; }
+  for i: 0..<s.count {
+    b[0].buf[b[0].at + i] = s[i];
+  }
+  b[0].at += s.count;
+}
+
+DRJ_put_u64 :: (b: []DRJ_Buf, v: u64) #effects(reads, writes, traps) {
+  if v == 0 { DRJ_put_byte(b, '0'); return; }
+  digits: [20]u8;
+  n := 0;
+  x := v;
+  while x > 0 {
+    digits[n] = cast,trunc(u8)(cast(u64)'0' + (x % 10));
+    x = x / 10;
+    n += 1;
+  }
+  for i: 0..<n {
+    DRJ_put_byte(b, digits[n - 1 - i]);
+  }
+}
+
+DRJ_put_s64 :: (b: []DRJ_Buf, v: s64) #effects(reads, writes, traps) {
+  if v < 0 {
+    DRJ_put_byte(b, '-');
+    DRJ_put_u64(b, sub_wrap(cast(u64)0, cast,trunc(u64)v));
+    return;
+  }
+  DRJ_put_u64(b, cast(u64)v);
+}
+
+DRJ_put_pad3_u64 :: (b: []DRJ_Buf, v: u64) #effects(reads, writes, traps) {
+  if v < 100 { DRJ_put_byte(b, '0'); }
+  if v < 10 { DRJ_put_byte(b, '0'); }
+  DRJ_put_u64(b, v);
+}
+
+DRJ_put_load_1f :: (b: []DRJ_Buf, load_milli: u64) #effects(reads, writes, traps) {
+  tenths := (load_milli + 50) / 100;
+  DRJ_put_u64(b, tenths / 10);
+  DRJ_put_byte(b, '.');
+  DRJ_put_byte(b, cast,trunc(u8)(cast(u64)'0' + (tenths % 10)));
+}
+
+DRJ_hex_digit :: (nib: u8) -> u8 #effects(traps) {
+  return ifx nib < 10 then '0' + nib else 'a' + (nib - 10);
+}
+
+DRJ_put_json_escaped :: (b: []DRJ_Buf, s: string) #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    c := s[i];
+    if c == '"' { DRJ_put_str(b, "\\\""); }
+    else if c == '\\' { DRJ_put_str(b, "\\\\"); }
+    else if c == 8 { DRJ_put_str(b, "\\b"); }
+    else if c == 12 { DRJ_put_str(b, "\\f"); }
+    else if c == '\n' { DRJ_put_str(b, "\\n"); }
+    else if c == '\r' { DRJ_put_str(b, "\\r"); }
+    else if c == '\t' { DRJ_put_str(b, "\\t"); }
+    else if c < 32 {
+      DRJ_put_str(b, "\\u00");
+      DRJ_put_byte(b, DRJ_hex_digit(c >> 4));
+      DRJ_put_byte(b, DRJ_hex_digit(c & 15));
+    } else {
+      DRJ_put_byte(b, c);
+    }
+  }
+}
+
+DRJ_parse_count :: (text: string) -> DRJ_Count #export_c #effects(reads, traps) {
+  if text.count == 0 { return DRJ_Count.{}; }
+  v: u64 = 0;
+  for i: 0..<text.count {
+    c := text[i];
+    if c < '0' || c > '9' || v > 100000000 { return DRJ_Count.{}; }
+    v = v * 10 + cast(u64)(c - '0');
+  }
+  return DRJ_Count.{ok = true, val = v};
+}
+
+DRJ_parse_load_milli :: (now_env: string, sys_load_milli: u64) -> u64 #export_c #effects(reads, traps) {
+  if now_env == "" { return sys_load_milli; }
+  whole: u64 = 0;
+  frac: u64 = 0;
+  frac_pos := 0;
+  seen_digit := false;
+  in_frac := false;
+  for i: 0..<now_env.count {
+    c := now_env[i];
+    if c == '.' && !in_frac {
+      in_frac = true;
+      continue;
+    }
+    if c < '0' || c > '9' { return sys_load_milli; }
+    seen_digit = true;
+    d := cast(u64)(c - '0');
+    if !in_frac {
+      if whole > 100000000 { return sys_load_milli; }
+      whole = whole * 10 + d;
+    } else {
+      if frac_pos == 0 { frac += d * 100; }
+      else if frac_pos == 1 { frac += d * 10; }
+      else if frac_pos == 2 { frac += d; }
+      else if frac_pos == 3 && d >= 5 { frac += 1; }
+      frac_pos += 1;
+    }
+  }
+  if !seen_digit { return sys_load_milli; }
+  return whole * 1000 + frac;
+}
+
+DRJ_configure :: (
+  perf_cores_raw: u64,
+  env_reserve: string,
+  env_budget: string,
+  env_load: string,
+  env_quiet: string,
+  stderr_is_tty: bool,
+  env_jobs_dir: string,
+  env_home: string,
+  dir_out: []u8
+) -> DRJ_PoolConfig #export_c #effects(reads, writes, traps) {
+  cores := ifx perf_cores_raw == 0 then cast(u64)1 else perf_cores_raw;
+  rc := DRJ_parse_count(env_reserve);
+  reserve := ifx rc.ok then DRJ_min_u64(rc.val, cores - 1)
+             else ifx cores == 1 then cast(u64)0
+             else ifx cores < 6 then cast(u64)1
+             else cores / 3;
+
+  bc := DRJ_parse_count(env_budget);
+  budget := ifx bc.ok && bc.val != 0 then DRJ_min_u64(bc.val, 1024) else cores - reserve;
+  budget_from_env := bc.ok && budget != cores - reserve;
+
+  lc := DRJ_parse_count(env_load);
+  load_limit := ifx lc.ok then lc.val else budget;
+  suppress := ifx env_quiet == "0" then false else (env_quiet != "" || !stderr_is_tty);
+
+  b := [1]DRJ_Buf.[DRJ_Buf.{buf = dir_out}];
+  if env_jobs_dir != "" {
+    DRJ_put_str(b[..], env_jobs_dir);
+  } else if env_home != "" {
+    DRJ_put_str(b[..], env_home);
+    DRJ_put_str(b[..], "/.cache/coax/jobs");
+  }
+  return DRJ_PoolConfig.{
+    cores = cores,
+    reserve = reserve,
+    budget = budget,
+    budget_from_env = budget_from_env,
+    load_limit = load_limit,
+    suppress_notices = suppress,
+    dir_len = b[0].at,
+    overflow = b[0].overflow,
+  };
+}
+
+DRJ_pool_why :: (dir: string, out: []u8) -> DRJ_TextResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRJ_Buf.[DRJ_Buf.{buf = out}];
+  if dir.count == 0 {
+    DRJ_put_str(b[..], "no $HOME or $COAX_JOBS_DIR");
+  } else {
+    DRJ_put_str(b[..], "can't write ");
+    DRJ_put_str(b[..], dir);
+  }
+  return DRJ_TextResult.{len = b[0].at, overflow = b[0].overflow};
+}
+
+DRJ_cap :: (override_jobs: u64, env_specific: string, env_generic: string, budget: u64, most: u64) -> u64 #export_c #effects(reads, traps) {
+  jobs := override_jobs;
+  if jobs == 0 {
+    sp := DRJ_parse_count(env_specific);
+    if sp.ok { jobs = sp.val; }
+  }
+  if jobs == 0 {
+    gn := DRJ_parse_count(env_generic);
+    if gn.ok { jobs = gn.val; }
+  }
+  if jobs == 0 { jobs = budget; }
+  clamped := DRJ_min_u64(jobs, most);
+  return ifx clamped == 0 then cast(u64)1 else clamped;
+}
+
+DRJ_format_command :: (args: [] const string, out: []u8) -> DRJ_TextResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRJ_Buf.[DRJ_Buf.{buf = out}];
+  for i: 0..<args.count {
+    if b[0].at >= 200 { break; }
+    if i > 0 { DRJ_put_byte(b[..], ' '); }
+    DRJ_put_str(b[..], args[i]);
+  }
+  return DRJ_TextResult.{len = b[0].at, overflow = b[0].overflow};
+}
+
+DRJ_token_path :: (dir: string, k: u64, out: []u8) -> DRJ_TextResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRJ_Buf.[DRJ_Buf.{buf = out}];
+  DRJ_put_str(b[..], dir);
+  DRJ_put_str(b[..], "/worker-");
+  DRJ_put_pad3_u64(b[..], k);
+  return DRJ_TextResult.{len = b[0].at, overflow = b[0].overflow};
+}
+
+DRJ_over_path :: (dir: string, pid: s64, out: []u8) -> DRJ_TextResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRJ_Buf.[DRJ_Buf.{buf = out}];
+  DRJ_put_str(b[..], dir);
+  DRJ_put_str(b[..], "/over-");
+  DRJ_put_s64(b[..], pid);
+  return DRJ_TextResult.{len = b[0].at, overflow = b[0].overflow};
+}
+
+DRJ_parse_nonneg_s64 :: (s: string) -> s64 #effects(reads, traps) {
+  v: s64 = 0;
+  for i: 0..<s.count {
+    c := s[i];
+    if c < '0' || c > '9' { break; }
+    if v <= 900000000000000000 {
+      v = v * 10 + cast(s64)(c - '0');
+    }
+  }
+  return v;
+}
+
+DRJ_parse_over_name :: (name: string) -> DRJ_OverName #export_c #effects(reads, traps) {
+  if name.count < 5 || name[0..<5] != "over-" { return DRJ_OverName.{}; }
+  return DRJ_OverName.{is_over = true, pid = DRJ_parse_nonneg_s64(name[5..<name.count])};
+}
+
+DRJ_format_holder_line :: (pid: s64, parent: s64, command: string, out: []u8) -> DRJ_TextResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRJ_Buf.[DRJ_Buf.{buf = out}];
+  DRJ_put_s64(b[..], pid);
+  DRJ_put_byte(b[..], '\t');
+  DRJ_put_s64(b[..], parent);
+  DRJ_put_byte(b[..], '\t');
+  if !b[0].overflow && b[0].at < out.count {
+    room := out.count - b[0].at - 1;
+    take := cast(int)DRJ_min_u64(cast(u64)command.count, cast(u64)room);
+    DRJ_put_str(b[..], command[0..<take]);
+  }
+  DRJ_put_byte(b[..], '\n');
+  return DRJ_TextResult.{len = b[0].at, overflow = b[0].overflow};
+}
+
+DRJ_parse_holder_line :: (raw: string) -> DRJ_RawHolder #export_c #effects(reads, traps) {
+  tab1 := 0;
+  while tab1 < raw.count && raw[tab1] != '\t' {
+    tab1 += 1;
+  }
+  if tab1 == raw.count {
+    return DRJ_RawHolder.{pid = DRJ_parse_nonneg_s64(raw)};
+  }
+  tab2 := tab1 + 1;
+  while tab2 < raw.count && raw[tab2] != '\t' {
+    tab2 += 1;
+  }
+  pid := DRJ_parse_nonneg_s64(raw[0..<tab1]);
+  if tab2 == raw.count {
+    return DRJ_RawHolder.{pid = pid, parent = DRJ_parse_nonneg_s64(raw[tab1 + 1..<raw.count])};
+  }
+  parent := DRJ_parse_nonneg_s64(raw[tab1 + 1..<tab2]);
+  cmd := raw[tab2 + 1..<raw.count];
+  while cmd.count > 0 && cmd[cmd.count - 1] == '\n' {
+    cmd = cmd[0..<cmd.count - 1];
+  }
+  return DRJ_RawHolder.{pid = pid, parent = parent, command = cmd};
+}
+
+DRJ_aggregate_holders :: (raw: [] const DRJ_RawHolder, rows_out: []DRJ_HolderRow) -> DRJ_HolderSummary #export_c #effects(reads, writes, traps) {
+  used := 0;
+  held_total: u64 = 0;
+  over_total: u64 = 0;
+  for i: 0..<raw.count {
+    r := raw[i];
+    if r.is_over { over_total += 1; } else { held_total += 1; }
+    found := -1;
+    for j: 0..<used {
+      if rows_out[j].pid == r.pid { found = j; break; }
+    }
+    if found < 0 {
+      if used >= rows_out.count {
+        return DRJ_HolderSummary.{overflow = true};
+      }
+      pos := used;
+      while pos > 0 && rows_out[pos - 1].pid > r.pid { // mutant: equivalent (r.pid is distinct from rows_out[0..<used] when found < 0)
+        rows_out[pos] = rows_out[pos - 1];
+        pos -= 1;
+      }
+      rows_out[pos] = DRJ_HolderRow.{pid = r.pid, parent = r.parent, command = r.command};
+      used += 1;
+      found = pos;
+    } else {
+      rows_out[found].parent = r.parent;
+      if rows_out[found].command.count == 0 { rows_out[found].command = r.command; }
+    }
+    if r.is_over { rows_out[found].over += 1; } else { rows_out[found].tokens += 1; }
+  }
+  // Stable insertion sort descending by tokens (ties stay ascending by pid, matching std::map + std::stable_sort).
+  for i: 1..<used {
+    cur := rows_out[i];
+    j := i;
+    while j > 0 && rows_out[j - 1].tokens < cur.tokens {
+      rows_out[j] = rows_out[j - 1];
+      j -= 1;
+    }
+    rows_out[j] = cur;
+  }
+  return DRJ_HolderSummary.{count = used, held_total = held_total, over_total = over_total};
+}
+
+DRJ_slot_plan :: (
+  cap: u64,
+  running: u64,
+  inherited: bool,
+  shared: bool,
+  load_limit: u64,
+  load_milli: u64
+) -> int #export_c #effects(traps) {
+  if running >= cap && running >= 1 { return DRJ_SLOT_AT_CAP; }
+  if running == 0 {
+    if inherited { return DRJ_SLOT_FIRST_INHERITED; }
+    if !shared { return DRJ_SLOT_FIRST_UNSHARED; }
+    return DRJ_SLOT_FIRST_TAKE;
+  }
+  if load_limit != 0 && load_milli >= load_limit * 1000 {
+    return DRJ_SLOT_LOAD_BLOCKED;
+  }
+  if !shared { return DRJ_SLOT_NEXT_UNSHARED; }
+  return DRJ_SLOT_NEXT_TAKE;
+}
+
+DRJ_slot_pick_stop :: (slots: [] const s32) -> DRJ_StopPick #export_c #effects(reads, traps) {
+  if slots.count == 0 { return DRJ_StopPick.{}; }
+  for rev: 0..<slots.count {
+    idx := slots.count - 1 - rev;
+    if slots[idx] >= 0 {
+      return DRJ_StopPick.{ok = true, idx = idx, drop_over = false};
+    }
+  }
+  return DRJ_StopPick.{ok = true, idx = slots.count - 1, drop_over = true};
+}
+
+DRJ_format_wait_notice :: (
+  told_wait: bool,
+  shared: bool,
+  json_errors: bool,
+  self_pid: s64,
+  cap: u64,
+  running: u64,
+  budget: u64,
+  rows: [] const DRJ_HolderRow,
+  out: []u8
+) -> DRJ_Notice #export_c #effects(reads, writes, traps) {
+  if told_wait || !shared || json_errors {
+    return DRJ_Notice.{mark_told = told_wait};
+  }
+  others: u64 = 0;
+  for i: 0..<rows.count {
+    if rows[i].pid != self_pid && rows[i].parent != self_pid {
+      others += 1;
+    }
+  }
+  rem := ifx running < cap then cap - running else cast(u64)0; // mutant: equivalent (at running == cap, cap - running == 0)
+  want := DRJ_min_u64(rem, budget);
+  if want == 0 || others == 0 {
+    return DRJ_Notice.{mark_told = true};
+  }
+  b := [1]DRJ_Buf.[DRJ_Buf.{buf = out}];
+  DRJ_put_str(b[..], "coax jobs: waiting for ");
+  DRJ_put_u64(b[..], want);
+  DRJ_put_str(b[..], " of ");
+  DRJ_put_u64(b[..], budget);
+  DRJ_put_str(b[..], " build workers held by ");
+  DRJ_put_u64(b[..], others);
+  DRJ_put_str(b[..], " other coax process");
+  if others != 1 { DRJ_put_str(b[..], "es"); }
+  DRJ_put_str(b[..], "; running ");
+  DRJ_put_u64(b[..], ifx running == 0 then cast(u64)1 else running);
+  DRJ_put_str(b[..], " now (coax status shows them)\n");
+  return DRJ_Notice.{emit = !b[0].overflow, mark_told = true, len = b[0].at, overflow = b[0].overflow};
+}
+
+DRJ_format_load_notice :: (
+  told_load: bool,
+  json_errors: bool,
+  load_milli: u64,
+  load_limit: u64,
+  running: u64,
+  cap: u64,
+  out: []u8
+) -> DRJ_Notice #export_c #effects(reads, writes, traps) {
+  if told_load || json_errors {
+    return DRJ_Notice.{mark_told = told_load};
+  }
+  b := [1]DRJ_Buf.[DRJ_Buf.{buf = out}];
+  DRJ_put_str(b[..], "coax jobs: the load average is ");
+  DRJ_put_load_1f(b[..], load_milli);
+  DRJ_put_str(b[..], ", at or above ");
+  DRJ_put_u64(b[..], load_limit);
+  DRJ_put_str(b[..], " ($COAX_JOBS_LOAD); running ");
+  DRJ_put_u64(b[..], running);
+  DRJ_put_str(b[..], " build worker");
+  if running != 1 { DRJ_put_byte(b[..], 's'); }
+  DRJ_put_str(b[..], ", not up to ");
+  DRJ_put_u64(b[..], cap);
+  DRJ_put_str(b[..], ", until it drops\n");
+  return DRJ_Notice.{emit = !b[0].overflow, mark_told = true, len = b[0].at, overflow = b[0].overflow};
+}
+
+DRJ_pid_in_rows :: (rows: [] const DRJ_HolderRow, pid: s64) -> bool #effects(reads, traps) {
+  for i: 0..<rows.count {
+    if rows[i].pid == pid { return true; }
+  }
+  return false;
+}
+
+DRJ_render_status :: (
+  json: bool,
+  budget: u64,
+  cores: u64,
+  reserve: u64,
+  budget_from_env: bool,
+  held: u64,
+  over: u64,
+  shared: bool,
+  dir: string,
+  why: string,
+  load_milli: u64,
+  load_limit: u64,
+  rows: [] const DRJ_HolderRow,
+  out: []u8
+) -> DRJ_TextResult #export_c #effects(reads, writes, traps) {
+  b := [1]DRJ_Buf.[DRJ_Buf.{buf = out}];
+  if json {
+    DRJ_put_str(b[..], "{\"budget\":");
+    DRJ_put_u64(b[..], budget);
+    DRJ_put_str(b[..], ",\"performance_cores\":");
+    DRJ_put_u64(b[..], cores);
+    DRJ_put_str(b[..], ",\"reserve\":");
+    DRJ_put_u64(b[..], reserve);
+    DRJ_put_str(b[..], ",\"budget_from_environment\":");
+    DRJ_put_str(b[..], ifx budget_from_env then "true" else "false");
+    DRJ_put_str(b[..], ",\"held\":");
+    DRJ_put_u64(b[..], held);
+    DRJ_put_str(b[..], ",\"over_budget\":");
+    DRJ_put_u64(b[..], over);
+    DRJ_put_str(b[..], ",\"shared\":");
+    DRJ_put_str(b[..], ifx shared then "true" else "false");
+    DRJ_put_str(b[..], ",\"directory\":\"");
+    DRJ_put_json_escaped(b[..], dir);
+    DRJ_put_str(b[..], "\",\"load\":");
+    DRJ_put_load_1f(b[..], load_milli);
+    DRJ_put_str(b[..], ",\"load_limit\":");
+    DRJ_put_u64(b[..], load_limit);
+    DRJ_put_str(b[..], ",\"holders\":[");
+    for i: 0..<rows.count {
+      if i > 0 { DRJ_put_byte(b[..], ','); }
+      DRJ_put_str(b[..], "{\"pid\":");
+      DRJ_put_s64(b[..], rows[i].pid);
+      DRJ_put_str(b[..], ",\"parent\":");
+      DRJ_put_s64(b[..], rows[i].parent);
+      DRJ_put_str(b[..], ",\"tokens\":");
+      DRJ_put_u64(b[..], rows[i].tokens);
+      DRJ_put_str(b[..], ",\"over_budget\":");
+      DRJ_put_u64(b[..], rows[i].over);
+      DRJ_put_str(b[..], ",\"command\":\"");
+      DRJ_put_json_escaped(b[..], rows[i].command);
+      DRJ_put_str(b[..], "\"}");
+    }
+    DRJ_put_str(b[..], "]}\n");
+    return DRJ_TextResult.{len = b[0].at, overflow = b[0].overflow};
+  }
+
+  DRJ_put_str(b[..], "Build workers: ");
+  DRJ_put_u64(b[..], held);
+  DRJ_put_str(b[..], " of ");
+  DRJ_put_u64(b[..], budget);
+  DRJ_put_str(b[..], " in use by ");
+  DRJ_put_u64(b[..], cast(u64)rows.count);
+  DRJ_put_str(b[..], " coax process");
+  if rows.count != 1 { DRJ_put_str(b[..], "es"); }
+  if over > 0 {
+    DRJ_put_str(b[..], ", and ");
+    DRJ_put_u64(b[..], over);
+    DRJ_put_str(b[..], " over the budget (a build's first worker when none was free)");
+  }
+  DRJ_put_byte(b[..], '\n');
+  if budget_from_env {
+    DRJ_put_str(b[..], "  budget ");
+    DRJ_put_u64(b[..], budget);
+    DRJ_put_str(b[..], " from $COAX_JOBS_BUDGET (");
+    DRJ_put_u64(b[..], cores);
+    DRJ_put_str(b[..], " performance cores; the default leaves ");
+    DRJ_put_u64(b[..], reserve);
+    DRJ_put_str(b[..], " for you, $COAX_JOBS_RESERVE)\n");
+  } else {
+    DRJ_put_str(b[..], "  budget ");
+    DRJ_put_u64(b[..], budget);
+    DRJ_put_str(b[..], " = ");
+    DRJ_put_u64(b[..], cores);
+    DRJ_put_str(b[..], " performance cores - ");
+    DRJ_put_u64(b[..], reserve);
+    DRJ_put_str(b[..], " reserved for you ($COAX_JOBS_RESERVE; $COAX_JOBS_BUDGET sets it)\n");
+  }
+  DRJ_put_str(b[..], "  load ");
+  DRJ_put_load_1f(b[..], load_milli);
+  if load_limit != 0 {
+    DRJ_put_str(b[..], "; no new workers past each build's first at ");
+    DRJ_put_u64(b[..], load_limit);
+    DRJ_put_str(b[..], " or above ($COAX_JOBS_LOAD)\n");
+  } else {
+    DRJ_put_str(b[..], "; load backoff off ($COAX_JOBS_LOAD=0)\n");
+  }
+  DRJ_put_str(b[..], "  each build's own cap: --jobs N, $COAX_CHECK_JOBS, $COAX_MUTATE_JOBS, $COAX_JOBS\n");
+  if shared {
+    DRJ_put_str(b[..], "  tokens in ");
+    DRJ_put_str(b[..], dir);
+    DRJ_put_byte(b[..], '\n');
+  } else {
+    DRJ_put_str(b[..], "  no shared pool (");
+    DRJ_put_str(b[..], why);
+    DRJ_put_str(b[..], "): each process runs up to ");
+    DRJ_put_u64(b[..], budget);
+    DRJ_put_str(b[..], " workers\n");
+  }
+  for i: 0..<rows.count {
+    DRJ_put_str(b[..], "  pid ");
+    DRJ_put_s64(b[..], rows[i].pid);
+    DRJ_put_str(b[..], " holds ");
+    DRJ_put_u64(b[..], rows[i].tokens);
+    if rows[i].over > 0 {
+      DRJ_put_str(b[..], " and runs 1 over the budget");
+    }
+    DRJ_put_str(b[..], ": coax ");
+    DRJ_put_str(b[..], rows[i].command);
+    if DRJ_pid_in_rows(rows, rows[i].parent) {
+      DRJ_put_str(b[..], " (a worker of the build above)");
+    }
+    DRJ_put_byte(b[..], '\n');
+  }
+  return DRJ_TextResult.{len = b[0].at, overflow = b[0].overflow};
+}
+
+#test "drj_parse_count_and_load_milli_boundaries" {
+  #assert !DRJ_parse_count("").ok;
+  #assert !DRJ_parse_count("/").ok && !DRJ_parse_count(":").ok && !DRJ_parse_count("12a").ok;
+  c0 := DRJ_parse_count("0");
+  #assert c0.ok && c0.val == 0;
+  c9 := DRJ_parse_count("908");
+  #assert c9.ok && c9.val == 908;
+  cm := DRJ_parse_count("1000000009");
+  #assert cm.ok && cm.val == 1000000009;
+  #assert !DRJ_parse_count("1000000010").ok;
+
+  #assert DRJ_parse_load_milli("", 1234) == 1234;
+  #assert DRJ_parse_load_milli(".", 1234) == 1234;
+  #assert DRJ_parse_load_milli("-1", 1234) == 1234;
+  #assert DRJ_parse_load_milli("1.2.3", 1234) == 1234;
+  #assert DRJ_parse_load_milli("1/2", 1234) == 1234;
+  #assert DRJ_parse_load_milli("1:2", 1234) == 1234;
+  #assert DRJ_parse_load_milli("1000000010", 77) == 77;
+  #assert DRJ_parse_load_milli("1000000009", 77) == 1000000009000;
+  #assert DRJ_parse_load_milli("0", 99) == 0;
+  #assert DRJ_parse_load_milli(".5", 99) == 500;
+  #assert DRJ_parse_load_milli("0.05", 99) == 50;
+  #assert DRJ_parse_load_milli("0.005", 99) == 5;
+  #assert DRJ_parse_load_milli("500", 99) == 500000;
+  #assert DRJ_parse_load_milli("12.3454", 99) == 12345;
+  #assert DRJ_parse_load_milli("12.3455", 99) == 12346;
+  #assert DRJ_parse_load_milli("12.34559", 99) == 12346;
+}
+
+#test "drj_configure_and_cap_policy" {
+  dbuf: [128]u8;
+  // 1 core fallback (0 -> 1), reserve = 0, budget = 1
+  p1 := DRJ_configure(0, "", "", "", "", false, "", "", dbuf[..]);
+  #assert p1.cores == 1 && p1.reserve == 0 && p1.budget == 1 && !p1.budget_from_env && p1.load_limit == 1 && p1.suppress_notices && p1.dir_len == 0 && !p1.overflow;
+
+  // 2 cores: cores/3 == 0 -> def_res = 1, budget = 1
+  p2 := DRJ_configure(2, "", "", "", "", true, "", "/home/u", dbuf[..]);
+  #assert p2.cores == 2 && p2.reserve == 1 && p2.budget == 1 && !p2.suppress_notices;
+  #assert cast(string)dbuf[0..<p2.dir_len] == "/home/u/.cache/coax/jobs";
+
+  // 12 cores: reserve = 4, budget = 8
+  p12 := DRJ_configure(12, "", "", "", "1", true, "/custom/pool", "/home/u", dbuf[..]);
+  #assert p12.cores == 12 && p12.reserve == 4 && p12.budget == 8 && !p12.budget_from_env && p12.load_limit == 8 && p12.suppress_notices;
+  #assert cast(string)dbuf[0..<p12.dir_len] == "/custom/pool";
+
+  // Explicit reserve clamped to cores - 1; explicit budget clamped to 1024; quiet="0" enables notices off tty
+  pe := DRJ_configure(6, "99", "2000", "0", "0", false, "/p", "", dbuf[..]);
+  #assert pe.cores == 6 && pe.reserve == 5 && pe.budget == 1024 && pe.budget_from_env && pe.load_limit == 0 && !pe.suppress_notices;
+
+  // Explicit budget equal to cores - reserve -> budget_from_env is false; budget=0 falls back to cores - reserve
+  peq := DRJ_configure(6, "2", "4", "3", "", true, "/p", "", dbuf[..]);
+  #assert peq.reserve == 2 && peq.budget == 4 && !peq.budget_from_env && peq.load_limit == 3;
+  pz := DRJ_configure(6, "2", "0", "", "", true, "/p", "", dbuf[..]);
+  #assert pz.budget == 4 && !pz.budget_from_env;
+
+  // 1 core explicit & 6 cores default reserve = 2 & budget 1, 1024, 1025
+  p1e := DRJ_configure(1, "", "", "", "", false, "", "", dbuf[..]);
+  #assert p1e.cores == 1 && p1e.reserve == 0 && p1e.budget == 1;
+  p5d := DRJ_configure(5, "", "", "", "", true, "", "", dbuf[..]);
+  #assert p5d.cores == 5 && p5d.reserve == 1 && p5d.budget == 4;
+  p6d := DRJ_configure(6, "", "", "", "", true, "", "", dbuf[..]);
+  #assert p6d.cores == 6 && p6d.reserve == 2 && p6d.budget == 4;
+  p3d := DRJ_configure(3, "", "", "", "", true, "", "", dbuf[..]);
+  #assert p3d.cores == 3 && p3d.reserve == 1 && p3d.budget == 2;
+  pb1 := DRJ_configure(6, "", "1", "", "", true, "", "", dbuf[..]);
+  #assert pb1.budget == 1 && pb1.budget_from_env;
+  pb1024 := DRJ_configure(6, "", "1024", "", "", true, "", "", dbuf[..]);
+  #assert pb1024.budget == 1024;
+  pb1025 := DRJ_configure(6, "", "1025", "", "", true, "", "", dbuf[..]);
+  #assert pb1025.budget == 1024;
+
+  // dir_out exact fit vs overflow
+  #assert !DRJ_configure(4, "", "", "", "", true, "abc", "", dbuf[0..<3]).overflow;
+  #assert DRJ_configure(4, "", "", "", "", true, "abcd", "", dbuf[0..<3]).overflow;
+
+  w0 := DRJ_pool_why("", dbuf[..]);
+  #assert !w0.overflow && cast(string)dbuf[0..<w0.len] == "no $HOME or $COAX_JOBS_DIR";
+  w1 := DRJ_pool_why("/ro", dbuf[..]);
+  #assert !w1.overflow && cast(string)dbuf[0..<w1.len] == "can't write /ro";
+  #assert DRJ_pool_why("/ro", dbuf[0..<14]).overflow;
+
+  // DRJ_cap priority & clamping
+  #assert DRJ_cap(5, "3", "2", 8, 10) == 5;
+  #assert DRJ_cap(0, "3", "2", 8, 10) == 3;
+  #assert DRJ_cap(0, "0", "2", 8, 10) == 2;
+  #assert DRJ_cap(0, "", "0", 8, 10) == 8;
+  #assert DRJ_cap(0, "", "", 8, 4) == 4;
+  #assert DRJ_cap(0, "", "", 0, 0) == 1;
+}
+
+#test "drj_paths_command_and_holders" {
+  buf: [512]u8;
+  t0 := DRJ_token_path("/p", 0, buf[..]);
+  #assert !t0.overflow && cast(string)buf[0..<t0.len] == "/p/worker-000";
+  t9 := DRJ_token_path("/p", 9, buf[..]);
+  #assert cast(string)buf[0..<t9.len] == "/p/worker-009";
+  t10 := DRJ_token_path("/p", 10, buf[..]);
+  #assert cast(string)buf[0..<t10.len] == "/p/worker-010";
+  t99 := DRJ_token_path("/p", 99, buf[..]);
+  #assert cast(string)buf[0..<t99.len] == "/p/worker-099";
+  t100 := DRJ_token_path("/p", 100, buf[..]);
+  #assert cast(string)buf[0..<t100.len] == "/p/worker-100";
+
+  ov0 := DRJ_over_path("/p", 0, buf[..]);
+  #assert cast(string)buf[0..<ov0.len] == "/p/over-0";
+  ov1 := DRJ_over_path("/p", 1, buf[..]);
+  #assert cast(string)buf[0..<ov1.len] == "/p/over-1";
+  ov := DRJ_over_path("/p", 4321, buf[..]);
+  #assert !ov.overflow && cast(string)buf[0..<ov.len] == "/p/over-4321";
+  ovn := DRJ_over_path("/p", -7, buf[..]);
+  #assert cast(string)buf[0..<ovn.len] == "/p/over--7";
+
+  #assert !DRJ_parse_over_name("over").is_over && !DRJ_parse_over_name("work-1").is_over;
+  on0 := DRJ_parse_over_name("over-");
+  #assert on0.is_over && on0.pid == 0;
+  on1 := DRJ_parse_over_name("over-9876:");
+  #assert on1.is_over && on1.pid == 9876;
+  on_exact := DRJ_parse_over_name("over-9000000000000000005");
+  #assert on_exact.pid == 9000000000000000005;
+  on_clamp := DRJ_parse_over_name("over-9000000000000000015");
+  #assert on_clamp.pid == 900000000000000001;
+
+  args := [3]string.["check", "a.coax", "--jobs"];
+  fc := DRJ_format_command(args[..], buf[..]);
+  #assert !fc.overflow && cast(string)buf[0..<fc.len] == "check a.coax --jobs";
+  long_arg := "01234567890123456789012345678901234567890123456789";
+  largs := [5]string.[long_arg, long_arg, long_arg, long_arg, "ignored"];
+  fcl := DRJ_format_command(largs[..], buf[..]);
+  #assert fcl.len == 203;
+  fcl_exact: [4]string = [4]string.[long_arg, long_arg, long_arg, "01234567890123456789012345678901234567890123456"];
+  largs2 := [2]string.[cast(string)buf[0..<200], "tail"];
+  #assert DRJ_format_command(largs2[..], buf[..]).len == 200;
+  _ = fcl_exact;
+
+  hl := DRJ_format_holder_line(101, 50, "check x.coax", buf[..]);
+  #assert !hl.overflow && cast(string)buf[0..<hl.len] == "101\t50\tcheck x.coax\n";
+  // Truncates long command to fit buffer and keep trailing '\n'
+  hlt := DRJ_format_holder_line(10, 5, "abcdefghij", buf[0..<10]);
+  #assert !hlt.overflow && cast(string)buf[0..<hlt.len] == "10\t5\tabcd\n";
+  #assert DRJ_format_holder_line(10, 5, "a", buf[0..<5]).overflow;
+
+  ph := DRJ_parse_holder_line("101\t50\tcheck x.coax\n\n");
+  #assert ph.pid == 101 && ph.parent == 50 && ph.command == "check x.coax";
+  ph_t0 := DRJ_parse_holder_line("\t50\ta\n");
+  #assert ph_t0.pid == 0 && ph_t0.parent == 50 && ph_t0.command == "a";
+  ph_t00 := DRJ_parse_holder_line("\t\t\n");
+  #assert ph_t00.pid == 0 && ph_t00.parent == 0 && ph_t00.command == "";
+  ph_empty_cmd := DRJ_parse_holder_line("9\t\tx");
+  #assert ph_empty_cmd.pid == 9 && ph_empty_cmd.parent == 0 && ph_empty_cmd.command == "x";
+  ph_1d := DRJ_parse_holder_line("9\t5\tx");
+  #assert ph_1d.pid == 9 && ph_1d.parent == 5 && ph_1d.command == "x";
+  ph1 := DRJ_parse_holder_line("77\t33");
+  #assert ph1.pid == 77 && ph1.parent == 33 && ph1.command == "";
+  ph0 := DRJ_parse_holder_line("88");
+  #assert ph0.pid == 88 && ph0.parent == 0 && ph0.command == "";
+
+  dup0 := [2]DRJ_RawHolder.[
+    DRJ_RawHolder.{pid = 10, parent = 1, command = "first", is_over = false},
+    DRJ_RawHolder.{pid = 10, parent = 2, command = "second", is_over = false},
+  ];
+  drows: [2]DRJ_HolderRow;
+  dsum := DRJ_aggregate_holders(dup0[..], drows[..]);
+  #assert dsum.count == 1 && drows[0].tokens == 2 && drows[0].parent == 2 && drows[0].command == "first";
+
+  raw := [5]DRJ_RawHolder.[
+    DRJ_RawHolder.{pid = 300, parent = 1, command = "", is_over = false},
+    DRJ_RawHolder.{pid = 100, parent = 1, command = "c a.coax", is_over = true},
+    DRJ_RawHolder.{pid = 200, parent = 100, command = "test b.coax", is_over = false},
+    DRJ_RawHolder.{pid = 200, parent = 100, command = "ignored", is_over = false},
+    DRJ_RawHolder.{pid = 300, parent = 2, command = "mutate m.coax", is_over = false},
+  ];
+  rows: [3]DRJ_HolderRow;
+  #assert DRJ_aggregate_holders(raw[..], rows[0..<2]).overflow;
+  sum := DRJ_aggregate_holders(raw[..], rows[..]);
+  #assert !sum.overflow && sum.count == 3 && sum.held_total == 4 && sum.over_total == 1;
+  // Both 200 and 300 have 2 tokens; 200 < 300 comes first, then 100 with 0 tokens and 1 over
+  #assert rows[0].pid == 200 && rows[0].tokens == 2 && rows[0].over == 0 && rows[0].command == "test b.coax";
+  #assert rows[1].pid == 300 && rows[1].tokens == 2 && rows[1].parent == 2 && rows[1].command == "mutate m.coax";
+  #assert rows[2].pid == 100 && rows[2].tokens == 0 && rows[2].over == 1 && rows[2].command == "c a.coax";
+}
+
+#test "drj_slots_notices_and_status_rendering" {
+  #assert DRJ_slot_plan(0, 0, false, true, 0, 0) == DRJ_SLOT_FIRST_TAKE;
+  #assert DRJ_slot_plan(0, 1, false, true, 0, 0) == DRJ_SLOT_AT_CAP;
+  #assert DRJ_slot_plan(1, 1, false, true, 0, 0) == DRJ_SLOT_AT_CAP;
+  #assert DRJ_slot_plan(2, 1, false, true, 1, 1000) == DRJ_SLOT_LOAD_BLOCKED;
+  #assert DRJ_slot_plan(3, 3, false, true, 0, 0) == DRJ_SLOT_AT_CAP;
+  #assert DRJ_slot_plan(3, 0, true, true, 1, 5000) == DRJ_SLOT_FIRST_INHERITED;
+  #assert DRJ_slot_plan(3, 0, false, false, 1, 5000) == DRJ_SLOT_FIRST_UNSHARED;
+  #assert DRJ_slot_plan(3, 0, false, true, 1, 5000) == DRJ_SLOT_FIRST_TAKE;
+  #assert DRJ_slot_plan(3, 1, false, true, 2, 1999) == DRJ_SLOT_NEXT_TAKE;
+  #assert DRJ_slot_plan(3, 1, false, true, 2, 2000) == DRJ_SLOT_LOAD_BLOCKED;
+  #assert DRJ_slot_plan(3, 1, false, true, 0, 9000) == DRJ_SLOT_NEXT_TAKE;
+  #assert DRJ_slot_plan(3, 1, false, false, 0, 9000) == DRJ_SLOT_NEXT_UNSHARED;
+
+  empty_s: [1]s32;
+  #assert !DRJ_slot_pick_stop(empty_s[0..<0]).ok;
+  s_tok := [3]s32.[-1, 4, 0];
+  sp1 := DRJ_slot_pick_stop(s_tok[..]);
+  #assert sp1.ok && sp1.idx == 2 && !sp1.drop_over;
+  s_tok2 := [2]s32.[7, -1];
+  sp2 := DRJ_slot_pick_stop(s_tok2[..]);
+  #assert sp2.ok && sp2.idx == 0 && !sp2.drop_over;
+  s_none := [2]s32.[-1, -1];
+  sp3 := DRJ_slot_pick_stop(s_none[..]);
+  #assert sp3.ok && sp3.idx == 1 && sp3.drop_over;
+
+  buf: [2048]u8;
+  cmd_bytes := [13]u8.['q', '"', '\\', '/', 8, 12, '\n', '\r', '\t', 1, 25, 26, 31];
+  rows := [3]DRJ_HolderRow.[
+    DRJ_HolderRow.{pid = 10, parent = 1, command = "check a", tokens = 2, over = 0},
+    DRJ_HolderRow.{pid = 20, parent = 10, command = "check b", tokens = 1, over = 1},
+    DRJ_HolderRow.{pid = 30, parent = 1, command = cast(string)cmd_bytes[..], tokens = 0, over = 1},
+  ];
+
+  // Wait notice gating
+  #assert !DRJ_format_wait_notice(true, true, false, 10, 4, 1, 3, rows[..], buf[..]).emit;
+  #assert DRJ_format_wait_notice(true, true, false, 10, 4, 1, 3, rows[..], buf[..]).mark_told;
+  #assert !DRJ_format_wait_notice(false, false, false, 10, 4, 1, 3, rows[..], buf[..]).mark_told;
+  #assert !DRJ_format_wait_notice(false, true, true, 10, 4, 1, 3, rows[..], buf[..]).mark_told;
+
+  // Self (pid=10) and own child (parent=10) ignored -> only pid=30 is 'other' (1 process, singular)
+  wn1 := DRJ_format_wait_notice(false, true, false, 10, 4, 0, 2, rows[..], buf[..]);
+  #assert wn1.emit && wn1.mark_told && cast(string)buf[0..<wn1.len] == "coax jobs: waiting for 2 of 2 build workers held by 1 other coax process; running 1 now (coax status shows them)\n";
+
+  // Plural others & running > 1 & rem < budget
+  wn2 := DRJ_format_wait_notice(false, true, false, 99, 4, 2, 5, rows[0..<2], buf[..]);
+  #assert wn2.emit && cast(string)buf[0..<wn2.len] == "coax jobs: waiting for 2 of 5 build workers held by 2 other coax processes; running 2 now (coax status shows them)\n";
+
+  // No others or want == 0 -> mark_told = true, emit = false
+  wn_no_other := DRJ_format_wait_notice(false, true, false, 10, 4, 1, 3, rows[0..<2], buf[..]);
+  #assert !wn_no_other.emit && wn_no_other.mark_told;
+  wn_no_want := DRJ_format_wait_notice(false, true, false, 99, 2, 2, 3, rows[..], buf[..]);
+  #assert !wn_no_want.emit && wn_no_want.mark_told;
+  #assert DRJ_format_wait_notice(false, true, false, 99, 4, 2, 5, rows[0..<2], buf[0..<10]).overflow;
+
+  // Load notice gating & formatting
+  #assert !DRJ_format_load_notice(true, false, 500000, 1, 1, 3, buf[..]).emit;
+  #assert DRJ_format_load_notice(true, false, 500000, 1, 1, 3, buf[..]).mark_told;
+  #assert !DRJ_format_load_notice(false, true, 500000, 1, 1, 3, buf[..]).mark_told;
+  ln1 := DRJ_format_load_notice(false, false, 500000, 1, 1, 3, buf[..]);
+  #assert ln1.emit && ln1.mark_told && cast(string)buf[0..<ln1.len] == "coax jobs: the load average is 500.0, at or above 1 ($COAX_JOBS_LOAD); running 1 build worker, not up to 3, until it drops\n";
+  ln2 := DRJ_format_load_notice(false, false, 1250, 2, 2, 4, buf[..]);
+  #assert ln2.emit && cast(string)buf[0..<ln2.len] == "coax jobs: the load average is 1.3, at or above 2 ($COAX_JOBS_LOAD); running 2 build workers, not up to 4, until it drops\n";
+  #assert DRJ_format_load_notice(false, false, 1250, 2, 2, 4, buf[0..<8]).overflow;
+
+  ln149 := DRJ_format_load_notice(false, false, 149, 1, 1, 2, buf[..]);
+  #assert ln149.emit && cast(string)buf[0..<ln149.len] == "coax jobs: the load average is 0.1, at or above 1 ($COAX_JOBS_LOAD); running 1 build worker, not up to 2, until it drops\n";
+  ln150 := DRJ_format_load_notice(false, false, 150, 1, 1, 2, buf[..]);
+  #assert ln150.emit && cast(string)buf[0..<ln150.len] == "coax jobs: the load average is 0.2, at or above 1 ($COAX_JOBS_LOAD); running 1 build worker, not up to 2, until it drops\n";
+
+  // JSON status rendering with escapes
+  js := DRJ_render_status(true, 3, 12, 4, true, 3, 2, true, "/tmp/p", "", 1500, 0, rows[..], buf[..]);
+  #assert !js.overflow;
+  expected_js := "{\"budget\":3,\"performance_cores\":12,\"reserve\":4,\"budget_from_environment\":true,\"held\":3,\"over_budget\":2,\"shared\":true,\"directory\":\"/tmp/p\",\"load\":1.5,\"load_limit\":0,\"holders\":[{\"pid\":10,\"parent\":1,\"tokens\":2,\"over_budget\":0,\"command\":\"check a\"},{\"pid\":20,\"parent\":10,\"tokens\":1,\"over_budget\":1,\"command\":\"check b\"},{\"pid\":30,\"parent\":1,\"tokens\":0,\"over_budget\":1,\"command\":\"q\\\"\\\\/\\b\\f\\n\\r\\t\\u0001\\u0019\\u001a\\u001f\"}]}\n";
+  #assert cast(string)buf[0..<js.len] == expected_js;
+
+  js2 := DRJ_render_status(true, 8, 12, 4, false, 0, 0, false, "", "none", 0, 8, rows[0..<0], buf[..]);
+  #assert !js2.overflow && cast(string)buf[0..<js2.len] == "{\"budget\":8,\"performance_cores\":12,\"reserve\":4,\"budget_from_environment\":false,\"held\":0,\"over_budget\":0,\"shared\":false,\"directory\":\"\",\"load\":0.0,\"load_limit\":8,\"holders\":[]}\n";
+
+  // Text status: budget_from_env + shared + over + load_limit == 0 + parent worker annotation
+  tx1 := DRJ_render_status(false, 3, 12, 4, true, 3, 1, true, "/tmp/p", "", 2000, 0, rows[0..<2], buf[..]);
+  #assert !tx1.overflow;
+  expected_tx1 := "Build workers: 3 of 3 in use by 2 coax processes, and 1 over the budget (a build's first worker when none was free)\n  budget 3 from $COAX_JOBS_BUDGET (12 performance cores; the default leaves 4 for you, $COAX_JOBS_RESERVE)\n  load 2.0; load backoff off ($COAX_JOBS_LOAD=0)\n  each build's own cap: --jobs N, $COAX_CHECK_JOBS, $COAX_MUTATE_JOBS, $COAX_JOBS\n  tokens in /tmp/p\n  pid 10 holds 2: coax check a\n  pid 20 holds 1 and runs 1 over the budget: coax check b (a worker of the build above)\n";
+  #assert cast(string)buf[0..<tx1.len] == expected_tx1;
+
+  // Text status: default budget + unshared + singular process + load_limit > 0
+  tx2 := DRJ_render_status(false, 8, 12, 4, false, 2, 0, false, "", "can't write /x", 500, 1, rows[0..<1], buf[..]);
+  #assert !tx2.overflow;
+  expected_tx2 := "Build workers: 2 of 8 in use by 1 coax process\n  budget 8 = 12 performance cores - 4 reserved for you ($COAX_JOBS_RESERVE; $COAX_JOBS_BUDGET sets it)\n  load 0.5; no new workers past each build's first at 1 or above ($COAX_JOBS_LOAD)\n  each build's own cap: --jobs N, $COAX_CHECK_JOBS, $COAX_MUTATE_JOBS, $COAX_JOBS\n  no shared pool (can't write /x): each process runs up to 8 workers\n  pid 10 holds 2: coax check a\n";
+  #assert cast(string)buf[0..<tx2.len] == expected_tx2;
+  #assert DRJ_render_status(false, 8, 12, 4, false, 2, 0, false, "", "x", 0, 0, rows[0..<0], buf[0..<20]).overflow;
+}

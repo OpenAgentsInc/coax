@@ -30,7 +30,7 @@ compare() {  # compare ROOT: build stage0 from ROOT's seeds, emit, compare
     printf ')COAX_FP";\n'
   } > "$w/proto_runtime.inc"
   local objs=()
-  for s in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass; do
+  for s in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass; do
     "${CC:-cc}" -std=c11 -O1 -c "bootstrap/$s.c" -o "$w/seed-$s.o" & objs+=("$w/seed-$s.o")
   done
   "${CC:-cc}" -std=c11 -O1 -c src/host_shim.c -o "$w/host_shim.o" & objs+=("$w/host_shim.o")
@@ -47,6 +47,9 @@ compare() {  # compare ROOT: build stage0 from ROOT's seeds, emit, compare
   "$w/stage0" c lib/compiler/verify/runner.coax --library --header "$w/verify-pass.h" > "$w/verify-pass.c"
   if cmp -s bootstrap/verify-pass.c "$w/verify-pass.c" && cmp -s bootstrap/verify-pass.h "$w/verify-pass.h"; then echo "verify-pass: matches"
   else echo "verify-pass: DIFFERS from what stage0 emits"; diff bootstrap/verify-pass.c "$w/verify-pass.c" | head -20 || true; rc=1; fi
+  "$w/stage0" c lib/compiler/driver/jobs.coax --library --header "$w/jobs-pass.h" > "$w/jobs-pass.c"
+  if cmp -s bootstrap/jobs-pass.c "$w/jobs-pass.c" && cmp -s bootstrap/jobs-pass.h "$w/jobs-pass.h"; then echo "jobs-pass: matches"
+  else echo "jobs-pass: DIFFERS from what stage0 emits"; diff bootstrap/jobs-pass.c "$w/jobs-pass.c" | head -20 || true; rc=1; fi
   # checks-c needs the native-check kernels in the final compiler. Stage0
   # remains the seed comparator; it deliberately refuses native check output.
   "$w/stage0" c lib/compiler/compiler.coax --library --header "$w/proto_importer.h" > "$w/proto_importer.c"

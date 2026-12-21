@@ -1,5 +1,5 @@
 // Audited OS host-shim bindings for the Coax compiler toolchain (R25, #34).
-// Pairs the 5 C11 OS primitives in coax/src/host_shim.c with the #authority
+// Pairs the C11 OS primitives in coax/src/host_shim.c with the #authority
 // admission policy in coax/lib/compiler/driver.coax so `coax deps --trust`
 // and `coax deps --stack` inventory every host effect and stack bound.
 #load "driver.coax";
@@ -9,6 +9,15 @@ cxhost_write_rename_atomic :: (dest_slot: s32, tmp_slot: s32, byte_len: s64) -> 
 cxhost_flock :: (slot: s32, op: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(512);
 cxhost_spawn_cc :: (slot: s32, timeout_ms: s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(2048);
 cxhost_clock_monotonic :: () -> u64 #foreign #effects(clock, foreign) #stack_bound(128);
+cxhost_available_cores :: () -> u64 #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_performance_cores :: () -> u64 #foreign #effects(foreign, io) #stack_bound(512);
+cxhost_loadavg_milli :: () -> u64 #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_die_with_parent :: (parent_pid: s32) #foreign #effects(foreign, io) #stack_bound(512);
+cxhost_unix_path_cap :: () -> s32 #foreign #effects(foreign) #stack_bound(64);
+cxhost_set_sock_timeout :: (fd: s32, is_send: s32, sec: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_peek_state :: (fd: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_resident_signals_init :: () -> s32 #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_resident_wake_drain :: () -> s32 #foreign #effects(foreign, io) #stack_bound(512);
 
 HS_audit_read :: (path: string, slot: s32, cap: s64) -> int #export_c #effects(foreign, io, reads, writes, traps) #stack_bound(1024) {
   ok := DR_path_valid(path);
@@ -41,4 +50,29 @@ HS_audit_spawn_cc :: (slot: s32, timeout_ms: s32) -> int #export_c #effects(fore
 HS_audit_clock_elapsed :: (start_ns: u64) -> u64 #export_c #effects(clock, foreign, traps) #stack_bound(512) {
   now := cxhost_clock_monotonic();
   return DR_clock_delta_ns(start_ns, now);
+}
+
+HS_audit_jobs_telemetry :: () -> u64 #export_c #effects(foreign, io, traps) #stack_bound(1024) {
+  avail := cxhost_available_cores();
+  perf := cxhost_performance_cores();
+  load := cxhost_loadavg_milli();
+  return ifx perf <= avail then perf + (load & 0) else avail;
+}
+
+HS_audit_parent_watch :: (parent_pid: s32) #export_c #effects(foreign, io) #stack_bound(1024) {
+  if parent_pid > 0 {
+    cxhost_die_with_parent(parent_pid);
+  }
+}
+
+HS_audit_serve_ipc :: (fd: s32, sec: s32) -> int #export_c #effects(foreign, io, traps) #stack_bound(1536) {
+  cap := cxhost_unix_path_cap();
+  if cap <= 0 { return -1; }
+  if fd >= 0 {
+    _ = cxhost_set_sock_timeout(fd, 0, sec);
+    return cast(int)cxhost_peek_state(fd);
+  }
+  wfd := cxhost_resident_signals_init();
+  if wfd < 0 { return -1; }
+  return cast(int)cxhost_resident_wake_drain();
 }

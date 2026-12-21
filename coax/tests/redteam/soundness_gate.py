@@ -188,6 +188,13 @@ class SoundnessGateTests(unittest.TestCase):
             "coax/lib/compiler/verify/runner.coax",
             "coax/lib/compiler/emit-c.coax",
             "coax/lib/compiler/driver.coax",
+            "coax/lib/compiler/driver/errors.coax",
+            "coax/lib/compiler/driver/compat.coax",
+            "coax/lib/compiler/driver/proto.coax",
+            "coax/lib/compiler/driver/query.coax",
+            "coax/lib/compiler/driver/skeleton.coax",
+            "coax/lib/compiler/driver/jobs.coax",
+            "coax/lib/compiler/driver/serve.coax",
             "coax/lib/compiler/borrow-summary.coax",
             "coax/lib/compiler/syscalls.coax",
             "coax/lib/compiler/provenance.coax",
@@ -315,7 +322,22 @@ class SoundnessGateTests(unittest.TestCase):
         foreign_names = {f["name"] for f in trust_doc["foreign_assumptions"]}
         self.assertEqual(
             foreign_names,
-            {"cxhost_clock_monotonic", "cxhost_flock", "cxhost_read_file", "cxhost_spawn_cc", "cxhost_write_rename_atomic"},
+            {
+                "cxhost_available_cores",
+                "cxhost_clock_monotonic",
+                "cxhost_die_with_parent",
+                "cxhost_flock",
+                "cxhost_loadavg_milli",
+                "cxhost_peek_state",
+                "cxhost_performance_cores",
+                "cxhost_read_file",
+                "cxhost_resident_signals_init",
+                "cxhost_resident_wake_drain",
+                "cxhost_set_sock_timeout",
+                "cxhost_spawn_cc",
+                "cxhost_unix_path_cap",
+                "cxhost_write_rename_atomic",
+            },
         )
 
         stack_res = run_cmd([COAX, "deps", str(host_shim_coax), "--library", "--stack"])
