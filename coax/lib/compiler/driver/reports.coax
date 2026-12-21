@@ -1,0 +1,3256 @@
+// Pure #authority semantic reports (coax.modules.v1, coax.lowering.v1,
+// coax.declarations.v1), legacy sum-inventory admission, authority check-cache
+// keys, and library-check token filtering over AG_Node / AG_Type (R25, #34).
+#authority;
+#load "../ast-graph.coax";
+
+DRR_SHA_H0 :: [8]u32.[
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+];
+
+DRR_SHA_K :: [64]u32.[
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+];
+
+DRR_DECL_KINDS :: [4]string.["proc", "struct", "enum", "const"];
+DRR_MOD_OWNED  :: cast(u8)0;
+DRR_MOD_LEGACY :: cast(u8)1;
+DRR_MOD_GEN    :: cast(u8)2;
+
+DRR_TOK_TEXT :: [55]string.[
+  "end of file", "identifier", "keyword", "integer", "float", "string", "directive", "annotation",
+  "(", ")", "{", "}", "[", "]", ",", ";", ":", "::", ":=", "->", ".", "..", "..<",
+  "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+  "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>",
+  "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!", "'$' name", "?"
+];
+
+DRR_Buf :: struct {
+  buf: []u8;
+  at: int;
+  overflow: bool;
+}
+
+DRR_WriteResult :: struct {
+  overflow: bool;
+  written: int;
+}
+
+DRR_UnitMeta :: struct {
+  canonical: string;
+  tree_path: string;
+  module_name: string;
+  text: string;
+  sha256: string;
+  begin: int;
+  end_offset: int;
+  first_line: int;
+  claims: bool;
+  load_offset: int;
+  load_count: int;
+  export_offset: int;
+  export_count: int;
+}
+
+DRR_GenRegion :: struct {
+  start: int;
+  end_offset: int;
+  directive: AG_Loc;
+}
+
+DRR_Scalar :: struct {
+  type_name: string;
+  size: int;
+  align: int;
+}
+
+DRR_Target :: struct {
+  name: string;
+  data_model: string;
+  calling_convention: string;
+  pointer_size: int;
+  pointer_align: int;
+  count_size: int;
+  count_align: int;
+  view_size: int;
+  view_align: int;
+}
+
+DRR_Lists :: struct {
+  structs: [] const int;
+  generic_structs: [] const int;
+  enums: [] const int;
+  constants: [] const int;
+  procs: [] const int;
+  generics: [] const int;
+  unions: [] const int;
+  checks: [] const int;
+  assertions: [] const int;
+}
+
+DRR_SumWitness :: struct {
+  found: bool;
+  loc: AG_Loc;
+}
+
+DRR_AuthOpts :: struct {
+  compiler_hash: string;
+  file_run_steps: u64;
+  opt_run_steps: u64;
+  run_steps_given: bool;
+  development: bool;
+  wrapping: bool;
+  profile_identity: u32;
+  near_percent: u32;
+  library: bool;
+  metal: bool;
+  cuda: bool;
+  metal_compute: bool;
+  quantity_device: bool;
+  native_key: string;
+  check_slots: u64;
+  traversal_limit: u64;
+}
+
+DRR_TokenLite :: struct {
+  kind: u32;
+  text: string;
+  offset: int;
+}
+
+DRR_b_byte :: (b: []DRR_Buf, c: u8) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if b[0].at >= b[0].buf.count { b[0].overflow = true; return; }
+  b[0].buf[b[0].at] = c;
+  b[0].at += 1;
+}
+
+DRR_b_str :: (b: []DRR_Buf, s: string) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if s.count > b[0].buf.count - b[0].at { b[0].overflow = true; return; }
+  for i: 0..<s.count { b[0].buf[b[0].at + i] = s[i]; }
+  b[0].at += s.count;
+}
+
+DRR_b_u64 :: (b: []DRR_Buf, v: u64) #effects(reads, writes, traps) {
+  digits: [20]u8;
+  at := 20;
+  cur := v;
+  while true {
+    at -= 1;
+    digits[at] = cast,trunc(u8)(cur % 10) + 48;
+    cur = cur / 10;
+    if cur == 0 { break; }
+  }
+  DRR_b_str(b, cast(string)digits[at..<20]);
+}
+
+DRR_b_int :: (b: []DRR_Buf, v: int) #effects(reads, writes, traps) {
+  if v < 0 {
+    DRR_b_byte(b, 45);
+    DRR_b_u64(b, (cast,trunc(u64)v ^ 0xFFFFFFFFFFFFFFFF) + 1);
+    return;
+  }
+  DRR_b_u64(b, cast(u64)v);
+}
+
+DRR_hex_nib :: (nib: u8) -> u8 #effects(traps) {
+  return ifx nib < 10 then 48 + nib else 87 + nib;
+}
+
+DRR_b_json_str :: (b: []DRR_Buf, s: string) #effects(reads, writes, traps) {
+  DRR_b_byte(b, 34);
+  for c: s {
+    if c == 34 || c == 92 {
+      DRR_b_byte(b, 92);
+      DRR_b_byte(b, c);
+    } else if c == 10 {
+      DRR_b_str(b, "\\n");
+    } else if c < 32 {
+      DRR_b_str(b, "\\u00");
+      DRR_b_byte(b, DRR_hex_nib(c >> 4));
+      DRR_b_byte(b, DRR_hex_nib(c & 15));
+    } else {
+      DRR_b_byte(b, c);
+    }
+  }
+  DRR_b_byte(b, 34);
+}
+
+DRR_str_less :: (a: string, b: string) -> bool #effects(reads, traps) {
+  for c, i: a {
+    if i >= b.count { return false; }
+    if c < b[i] { return true; }
+    if c > b[i] { return false; }
+  }
+  return a.count < b.count;
+}
+
+DRR_rotr32 :: (x: u32, n: int) -> u32 #effects(traps) {
+  return (x >> n) | (x << (32 - n));
+}
+
+DRR_add32 :: (a: u32, b: u32) -> u32 #effects(traps) {
+  return cast,trunc(u32)(cast(u64)a + cast(u64)b);
+}
+
+DRR_sha256_byte :: (msg: string, idx: int, total: int, bit_len: u64) -> u8 #effects(reads, traps) {
+  if idx < msg.count { return msg[idx]; }
+  if idx == msg.count { return 128; }
+  if idx >= total - 8 {
+    return cast,trunc(u8)(bit_len >> ((total - 1 - idx) * 8));
+  }
+  return 0;
+}
+
+DRR_sha256_hex :: (msg: string, out64: []u8) #export_c #effects(reads, writes, traps) {
+  blocks := msg.count / 64 + 1;
+  if msg.count % 64 >= 56 { blocks += 1; }
+  total := blocks * 64;
+  bit_len := cast(u64)msg.count * 8;
+  h := DRR_SHA_H0;
+  w: [64]u32;
+  for blk: 0..<blocks {
+    base := blk * 64;
+    for i: 0..<16 {
+      off := base + i * 4;
+      b0 := cast(u32)DRR_sha256_byte(msg, off, total, bit_len);
+      b1 := cast(u32)DRR_sha256_byte(msg, off + 1, total, bit_len);
+      b2 := cast(u32)DRR_sha256_byte(msg, off + 2, total, bit_len);
+      b3 := cast(u32)DRR_sha256_byte(msg, off + 3, total, bit_len);
+      w[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+    }
+    for i: 16..<64 {
+      s0 := DRR_rotr32(w[i - 15], 7) ^ DRR_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      s1 := DRR_rotr32(w[i - 2], 17) ^ DRR_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = DRR_add32(DRR_add32(w[i - 16], s0), DRR_add32(w[i - 7], s1));
+    }
+    a := h[0]; b := h[1]; c := h[2]; d := h[3];
+    e := h[4]; f := h[5]; g := h[6]; hh := h[7];
+    for i: 0..<64 {
+      sig1 := DRR_rotr32(e, 6) ^ DRR_rotr32(e, 11) ^ DRR_rotr32(e, 25);
+      ch := (e & f) ^ ((e ^ 0xFFFFFFFF) & g);
+      t1 := DRR_add32(DRR_add32(DRR_add32(hh, sig1), DRR_add32(ch, DRR_SHA_K[i])), w[i]);
+      sig0 := DRR_rotr32(a, 2) ^ DRR_rotr32(a, 13) ^ DRR_rotr32(a, 22);
+      maj := (a & b) ^ (a & c) ^ (b & c);
+      t2 := DRR_add32(sig0, maj);
+      hh = g; g = f; f = e; e = DRR_add32(d, t1);
+      d = c; c = b; b = a; a = DRR_add32(t1, t2);
+    }
+    h[0] = DRR_add32(h[0], a); h[1] = DRR_add32(h[1], b);
+    h[2] = DRR_add32(h[2], c); h[3] = DRR_add32(h[3], d);
+    h[4] = DRR_add32(h[4], e); h[5] = DRR_add32(h[5], f);
+    h[6] = DRR_add32(h[6], g); h[7] = DRR_add32(h[7], hh);
+  }
+  for i: 0..<8 {
+    word := h[i];
+    for nib: 0..<8 {
+      out64[i * 8 + nib] = DRR_hex_nib(cast,trunc(u8)(word >> ((7 - nib) * 4)) & 15);
+    }
+  }
+}
+
+DRR_diag_loc :: (gens: [] const DRR_GenRegion, loc: AG_Loc) -> AG_Loc #effects(reads, traps) {
+  for g: gens {
+    if loc.offset >= g.start && loc.offset < g.end_offset {
+      return g.directive;
+    }
+  }
+  return loc;
+}
+
+DRR_raw_unit_at :: (units: [] const DRR_UnitMeta, offset: int) -> int #effects(reads, traps) {
+  lo := 0;
+  hi := units.count;
+  while lo < hi {
+    mid := lo + (hi - lo) / 2; // mutant: equivalent (any split mid in [lo, hi) preserves binary-search invariant)
+    if units[mid].begin <= offset { lo = mid + 1; }
+    else { hi = mid; }
+  }
+  if lo == 0 { return -1; }
+  if offset < units[lo - 1].end_offset { return lo - 1; }
+  return -1;
+}
+
+DRR_unit_at :: (units: [] const DRR_UnitMeta, gens: [] const DRR_GenRegion, loc: AG_Loc) -> int #effects(reads, traps) {
+  return DRR_raw_unit_at(units, DRR_diag_loc(gens, loc).offset);
+}
+
+DRR_point_loc :: (units: [] const DRR_UnitMeta, gens: [] const DRR_GenRegion, loc: AG_Loc) -> AG_Loc #effects(reads, traps) {
+  mapped := DRR_diag_loc(gens, loc);
+  at := DRR_raw_unit_at(units, mapped.offset);
+  if at < 0 && units.count > 0 {
+    last := units[units.count - 1];
+    if mapped.offset == last.end_offset && mapped.offset >= last.begin {
+      at = units.count - 1;
+    }
+  }
+  if at < 0 { return mapped; }
+  u := units[at];
+  return AG_Loc.{
+    line = mapped.line - (u.first_line - 1),
+    column = mapped.column,
+    offset = mapped.offset - u.begin
+  };
+}
+
+DRR_is_generated :: (gens: [] const DRR_GenRegion, loc: AG_Loc) -> bool #effects(reads, traps) {
+  for g: gens {
+    if loc.offset >= g.start && loc.offset < g.end_offset { return true; }
+  }
+  return false;
+}
+
+DRR_b_unit_json :: (b: []DRR_Buf, units: [] const DRR_UnitMeta, gens: [] const DRR_GenRegion, loc: AG_Loc) #effects(reads, writes, traps) {
+  u := DRR_unit_at(units, gens, loc);
+  if u < 0 { DRR_b_str(b, "null"); return; }
+  DRR_b_json_str(b, units[u].canonical);
+}
+
+DRR_b_decl_id_json :: (
+  b: []DRR_Buf,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  kind: u8,
+  name: string,
+  loc: AG_Loc
+) #effects(reads, writes, traps) {
+  u := DRR_unit_at(units, gens, loc);
+  if u < 0 || units[u].module_name.count == 0 || name.count == 0 {
+    DRR_b_str(b, "null");
+    return;
+  }
+  DRR_b_str(b, "\"coax.decl.v1:");
+  DRR_b_str(b, units[u].module_name);
+  DRR_b_byte(b, 58);
+  DRR_b_str(b, DRR_DECL_KINDS[cast(int)kind]);
+  DRR_b_byte(b, 58);
+  DRR_b_str(b, name);
+  DRR_b_byte(b, 34);
+}
+
+DRR_b_span_json :: (
+  b: []DRR_Buf,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  loc: AG_Loc,
+  end_offset: int
+) #effects(reads, writes, traps) {
+  for g: gens {
+    if loc.offset >= g.start && loc.offset < g.end_offset {
+      DRR_b_str(b, "\"span\":null,\"origin\":{\"directive\":\"#import_proto\",\"unit\":");
+      DRR_b_unit_json(b, units, gens, g.directive);
+      DRR_b_str(b, ",\"line\":");
+      DRR_b_int(b, DRR_point_loc(units, gens, g.directive).line);
+      DRR_b_byte(b, 125);
+      return;
+    }
+  }
+  u := DRR_unit_at(units, gens, loc);
+  if u < 0 || end_offset <= loc.offset || loc.offset < units[u].begin ||
+     end_offset > units[u].end_offset || (end_offset - units[u].begin) > units[u].text.count {
+    DRR_b_str(b, "\"span\":null,\"origin\":{\"unavailable\":\"no exact authored range is recorded for this declaration\"}");
+    return;
+  }
+  start := loc.offset - units[u].begin;
+  stop := end_offset - units[u].begin;
+  end_line := 1;
+  for i: 0..<stop {
+    if units[u].text[i] == 10 { end_line += 1; }
+  }
+  sha: [64]u8;
+  DRR_sha256_hex(units[u].text[start..<stop], sha[..]);
+  DRR_b_str(b, "\"span\":{\"start\":");
+  DRR_b_int(b, start);
+  DRR_b_str(b, ",\"end\":");
+  DRR_b_int(b, stop);
+  DRR_b_str(b, ",\"start_line\":");
+  DRR_b_int(b, DRR_point_loc(units, gens, loc).line);
+  DRR_b_str(b, ",\"end_line\":");
+  DRR_b_int(b, end_line);
+  DRR_b_str(b, ",\"sha256\":\"");
+  DRR_b_str(b, cast(string)sha[..]);
+  DRR_b_str(b, "\"},\"origin\":\"authored\"");
+}
+
+DRR_b_target_json :: (
+  b: []DRR_Buf,
+  target: DRR_Target,
+  scalars: [] const DRR_Scalar
+) #effects(reads, writes, traps) {
+  DRR_b_str(b, "\"target\":{\"name\":");
+  DRR_b_json_str(b, target.name);
+  DRR_b_str(b, ",\"data_model\":");
+  DRR_b_json_str(b, target.data_model);
+  DRR_b_str(b, ",\"pointer\":{\"size\":");
+  DRR_b_int(b, target.pointer_size);
+  DRR_b_str(b, ",\"align\":");
+  DRR_b_int(b, target.pointer_align);
+  DRR_b_str(b, "},\"count\":{\"size\":");
+  DRR_b_int(b, target.count_size);
+  DRR_b_str(b, ",\"align\":");
+  DRR_b_int(b, target.count_align);
+  DRR_b_str(b, "},\"view\":{\"size\":");
+  DRR_b_int(b, target.view_size);
+  DRR_b_str(b, ",\"align\":");
+  DRR_b_int(b, target.view_align);
+  DRR_b_str(b, "},\"scalars\":[");
+  for sc, i: scalars {
+    if i > 0 { DRR_b_byte(b, 44); }
+    DRR_b_str(b, "{\"type\":");
+    DRR_b_json_str(b, sc.type_name);
+    DRR_b_str(b, ",\"size\":");
+    DRR_b_int(b, sc.size);
+    DRR_b_str(b, ",\"align\":");
+    DRR_b_int(b, sc.align);
+    DRR_b_byte(b, 125);
+  }
+  DRR_b_str(b, "],\"calling_convention\":");
+  DRR_b_json_str(b, target.calling_convention);
+  DRR_b_byte(b, 125);
+}
+
+DRR_sum_mark :: (ctx: []DRR_SumWitness, loc: AG_Loc) #effects(reads, writes, traps) {
+  if !ctx[0].found {
+    ctx[0].loc = loc;
+    ctx[0].found = true;
+  }
+}
+
+DRR_sum_type :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  tid: int,
+  loc: AG_Loc,
+  seen: []bool,
+  ctx: []DRR_SumWitness
+) #effects(reads, writes, traps) {
+  if tid <= 0 || tid >= types.count || ctx[0].found || seen[tid] { return; }
+  seen[tid] = true;
+  tk := types[tid].kind;
+  if tk == AG_KIND_UNION || tk == AG_KIND_RESULT || tk == AG_KIND_OPTIONAL {
+    DRR_sum_mark(ctx, loc);
+    return;
+  }
+  if tk == AG_KIND_ARRAY || tk == AG_KIND_VIEW {
+    DRR_sum_type(nodes, types, types[tid].elem, loc, seen, ctx);
+    return;
+  }
+  if tk == AG_KIND_STRUCT && types[tid].decl > 0 {
+    f := nodes[types[tid].decl].head;
+    while f > 0 {
+      DRR_sum_type(nodes, types, nodes[f].type, nodes[f].loc, seen, ctx);
+      f = nodes[f].next;
+    }
+  }
+}
+
+DRR_sum_syntax :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  nid: int,
+  seen: []bool,
+  ctx: []DRR_SumWitness
+) #effects(reads, writes, traps) {
+  if nid <= 0 || ctx[0].found { return; }
+  n := nodes[nid];
+  if n.kind == AG_TAG_TYPE_OPTIONAL || (n.kind == AG_TAG_TYPE_NAMED && n.name == "Result") {
+    DRR_sum_mark(ctx, n.loc);
+    return;
+  }
+  DRR_sum_syntax(nodes, types, n.b, seen, ctx);
+  DRR_sum_expr(nodes, types, n.a, seen, ctx);
+  if n.kind == AG_TAG_TYPE_NAMED {
+    arg := n.head;
+    while arg > 0 {
+      if AG_is_type_tag(nodes[arg].kind) {
+        DRR_sum_syntax(nodes, types, arg, seen, ctx);
+      } else {
+        DRR_sum_expr(nodes, types, arg, seen, ctx);
+      }
+      arg = nodes[arg].next;
+    }
+  }
+}
+
+DRR_sum_expr :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  eid: int,
+  seen: []bool,
+  ctx: []DRR_SumWitness
+) #effects(reads, writes, traps) {
+  if eid <= 0 || ctx[0].found { return; }
+  e := nodes[eid];
+  if e.kind >= AG_TAG_EXPR_SUM && e.kind <= AG_TAG_EXPR_OR_ELSE {
+    DRR_sum_mark(ctx, e.loc);
+    return;
+  }
+  DRR_sum_type(nodes, types, e.type, e.loc, seen, ctx);
+  DRR_sum_syntax(nodes, types, e.d, seen, ctx);
+  DRR_sum_expr(nodes, types, e.a, seen, ctx);
+  DRR_sum_expr(nodes, types, e.b, seen, ctx);
+  DRR_sum_expr(nodes, types, e.c, seen, ctx);
+  nd := e.head;
+  while nd > 0 {
+    if nodes[nd].kind == AG_TAG_FIELD_INIT {
+      DRR_sum_expr(nodes, types, nodes[nd].a, seen, ctx);
+    } else {
+      DRR_sum_expr(nodes, types, nd, seen, ctx);
+    }
+    nd = nodes[nd].next;
+  }
+}
+
+DRR_sum_stmt :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sid: int,
+  seen: []bool,
+  ctx: []DRR_SumWitness
+) #effects(reads, writes, traps) {
+  if sid <= 0 || ctx[0].found { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_SWITCH {
+    DRR_sum_mark(ctx, s.loc);
+    return;
+  }
+  DRR_sum_type(nodes, types, s.type, s.loc, seen, ctx);
+  if s.kind == AG_TAG_STMT_VAR {
+    DRR_sum_syntax(nodes, types, s.d, seen, ctx);
+  }
+  DRR_sum_expr(nodes, types, s.a, seen, ctx);
+  DRR_sum_expr(nodes, types, s.b, seen, ctx);
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    DRR_sum_expr(nodes, types, s.c, seen, ctx);
+  } else if s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    DRR_sum_expr(nodes, types, s.d, seen, ctx);
+  }
+  if s.kind == AG_TAG_STMT_BLOCK || s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    b := s.head;
+    while b > 0 {
+      DRR_sum_stmt(nodes, types, b, seen, ctx);
+      b = nodes[b].next;
+    }
+  }
+  if s.kind != AG_TAG_STMT_VAR && s.kind != AG_TAG_STMT_ASSIGN {
+    DRR_sum_stmt(nodes, types, s.c, seen, ctx);
+    if s.kind != AG_TAG_STMT_PARALLEL_FOR {
+      DRR_sum_stmt(nodes, types, s.d, seen, ctx);
+    }
+  }
+}
+
+DRR_sum_proc :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  pid: int,
+  seen: []bool,
+  ctx: []DRR_SumWitness
+) #effects(reads, writes, traps) {
+  if pid <= 0 || ctx[0].found { return; }
+  p := nodes[pid];
+  DRR_sum_type(nodes, types, p.type, p.loc, seen, ctx);
+  DRR_sum_syntax(nodes, types, p.a, seen, ctx);
+  pa := p.head;
+  while pa > 0 {
+    DRR_sum_type(nodes, types, nodes[pa].type, nodes[pa].loc, seen, ctx);
+    DRR_sum_syntax(nodes, types, nodes[pa].a, seen, ctx);
+    pa = nodes[pa].next;
+  }
+  cc := p.contract_head;
+  while cc > 0 {
+    DRR_sum_expr(nodes, types, nodes[cc].a, seen, ctx);
+    cc = nodes[cc].next;
+  }
+  DRR_sum_stmt(nodes, types, p.b, seen, ctx);
+}
+
+DRR_legacy_sum_proc :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  proc_id: int,
+  seen_types: []bool
+) -> DRR_SumWitness #export_c #effects(reads, writes, traps) {
+  for i: 1..<seen_types.count { seen_types[i] = false; }
+  ctx := [1]DRR_SumWitness.[DRR_SumWitness.{}];
+  DRR_sum_proc(nodes, types, proc_id, seen_types, ctx[..]);
+  return ctx[0];
+}
+
+DRR_legacy_sum_file :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  lists: DRR_Lists,
+  seen_types: []bool
+) -> DRR_SumWitness #export_c #effects(reads, writes, traps) {
+  for i: 1..<seen_types.count { seen_types[i] = false; }
+  ctx := [1]DRR_SumWitness.[DRR_SumWitness.{}];
+  for uid: lists.unions {
+    DRR_sum_mark(ctx[..], nodes[uid].loc);
+  }
+  for sid: lists.structs {
+    f := nodes[sid].head;
+    while f > 0 {
+      DRR_sum_type(nodes, types, nodes[f].type, nodes[f].loc, seen_types, ctx[..]);
+      DRR_sum_syntax(nodes, types, nodes[f].a, seen_types, ctx[..]);
+      DRR_sum_expr(nodes, types, nodes[f].b, seen_types, ctx[..]);
+      f = nodes[f].next;
+    }
+    inv := nodes[sid].contract_head;
+    while inv > 0 {
+      DRR_sum_expr(nodes, types, nodes[inv].a, seen_types, ctx[..]);
+      inv = nodes[inv].next;
+    }
+  }
+  for gsid: lists.generic_structs {
+    f := nodes[gsid].head;
+    while f > 0 {
+      DRR_sum_syntax(nodes, types, nodes[f].a, seen_types, ctx[..]);
+      DRR_sum_expr(nodes, types, nodes[f].b, seen_types, ctx[..]);
+      f = nodes[f].next;
+    }
+    inv := nodes[gsid].contract_head;
+    while inv > 0 {
+      DRR_sum_expr(nodes, types, nodes[inv].a, seen_types, ctx[..]);
+      inv = nodes[inv].next;
+    }
+  }
+  for cid: lists.constants {
+    DRR_sum_expr(nodes, types, nodes[cid].a, seen_types, ctx[..]);
+  }
+  for pid: lists.procs {
+    DRR_sum_proc(nodes, types, pid, seen_types, ctx[..]);
+  }
+  for gpid: lists.generics {
+    DRR_sum_proc(nodes, types, gpid, seen_types, ctx[..]);
+  }
+  for ckid: lists.checks {
+    DRR_sum_proc(nodes, types, nodes[ckid].a, seen_types, ctx[..]);
+  }
+  for aid: lists.assertions {
+    DRR_sum_expr(nodes, types, aid, seen_types, ctx[..]);
+  }
+  return ctx[0];
+}
+
+DRR_ref_emit :: (
+  b: []DRR_Buf,
+  first: []bool,
+  nodes: [] const AG_Node,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  from_kind: u8,
+  from_decl: int,
+  to_kind: u8,
+  to_name: string,
+  to_loc: AG_Loc,
+  at_loc: AG_Loc
+) #effects(reads, writes, traps) {
+  if !first[0] { DRR_b_byte(b, 44); }
+  first[0] = false;
+  DRR_b_str(b, "{\"from\":");
+  DRR_b_decl_id_json(b, units, gens, from_kind, nodes[from_decl].name, nodes[from_decl].loc);
+  DRR_b_str(b, ",\"to\":");
+  DRR_b_decl_id_json(b, units, gens, to_kind, to_name, to_loc);
+  DRR_b_str(b, ",\"kind\":\"");
+  DRR_b_str(b, DRR_DECL_KINDS[cast(int)to_kind]);
+  DRR_b_str(b, "\",\"name\":");
+  DRR_b_json_str(b, to_name);
+  DRR_b_str(b, ",\"unit\":");
+  DRR_b_unit_json(b, units, gens, at_loc);
+  DRR_b_str(b, ",\"line\":");
+  DRR_b_int(b, DRR_point_loc(units, gens, at_loc).line);
+  DRR_b_byte(b, 125);
+}
+
+DRR_ref_type :: (
+  b: []DRR_Buf,
+  first: []bool,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  from_kind: u8,
+  from_decl: int,
+  tid_in: int,
+  at_loc: AG_Loc
+) #effects(reads, writes, traps) {
+  tid := tid_in;
+  while tid > 0 && tid < types.count && (types[tid].kind == AG_KIND_ARRAY || types[tid].kind == AG_KIND_VIEW) {
+    tid = types[tid].elem;
+  }
+  if tid <= 0 || tid >= types.count { return; }
+  t := types[tid];
+  if t.kind == AG_KIND_STRUCT && t.decl > 0 {
+    DRR_ref_emit(b, first, nodes, units, gens, from_kind, from_decl, 1, nodes[t.decl].name, nodes[t.decl].loc, at_loc);
+  } else if t.kind == AG_KIND_ENUM && t.decl > 0 {
+    DRR_ref_emit(b, first, nodes, units, gens, from_kind, from_decl, 2, nodes[t.decl].name, nodes[t.decl].loc, at_loc);
+  }
+}
+
+DRR_ref_expr :: (
+  b: []DRR_Buf,
+  first: []bool,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  from_kind: u8,
+  from_decl: int,
+  eid: int
+) #effects(reads, writes, traps) {
+  if eid <= 0 { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_CALL && e.proc > 0 {
+    DRR_ref_emit(b, first, nodes, units, gens, from_kind, from_decl, 0, nodes[e.proc].name, nodes[e.proc].loc, e.loc);
+  }
+  if e.kind == AG_TAG_EXPR_IDENT && e.constant > 0 {
+    DRR_ref_emit(b, first, nodes, units, gens, from_kind, from_decl, 3, nodes[e.constant].name, nodes[e.constant].loc, e.loc);
+  }
+  if (e.kind >= AG_TAG_EXPR_STRUCT && e.kind <= AG_TAG_EXPR_CAST) || e.kind == AG_TAG_EXPR_ENUM {
+    DRR_ref_type(b, first, nodes, types, units, gens, from_kind, from_decl, e.type, e.loc);
+  }
+  DRR_ref_expr(b, first, nodes, types, units, gens, from_kind, from_decl, e.a);
+  DRR_ref_expr(b, first, nodes, types, units, gens, from_kind, from_decl, e.b);
+  DRR_ref_expr(b, first, nodes, types, units, gens, from_kind, from_decl, e.c);
+  nd := e.head;
+  while nd > 0 {
+    if nodes[nd].kind == AG_TAG_FIELD_INIT {
+      DRR_ref_expr(b, first, nodes, types, units, gens, from_kind, from_decl, nodes[nd].a);
+    } else {
+      DRR_ref_expr(b, first, nodes, types, units, gens, from_kind, from_decl, nd);
+    }
+    nd = nodes[nd].next;
+  }
+}
+
+DRR_ref_stmt :: (
+  b: []DRR_Buf,
+  first: []bool,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  from_kind: u8,
+  from_decl: int,
+  sid: int
+) #effects(reads, writes, traps) {
+  if sid <= 0 { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_VAR || s.kind == AG_TAG_STMT_RANGE || s.kind == AG_TAG_STMT_EACH {
+    DRR_ref_type(b, first, nodes, types, units, gens, from_kind, from_decl, s.type, s.loc);
+  }
+  DRR_ref_expr(b, first, nodes, types, units, gens, from_kind, from_decl, s.a);
+  DRR_ref_expr(b, first, nodes, types, units, gens, from_kind, from_decl, s.b);
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    DRR_ref_expr(b, first, nodes, types, units, gens, from_kind, from_decl, s.c);
+  } else if s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    DRR_ref_expr(b, first, nodes, types, units, gens, from_kind, from_decl, s.d);
+  }
+  if s.kind == AG_TAG_STMT_BLOCK || s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    ch := s.head;
+    while ch > 0 {
+      DRR_ref_stmt(b, first, nodes, types, units, gens, from_kind, from_decl, ch);
+      ch = nodes[ch].next;
+    }
+  }
+  if s.kind != AG_TAG_STMT_VAR && s.kind != AG_TAG_STMT_ASSIGN {
+    DRR_ref_stmt(b, first, nodes, types, units, gens, from_kind, from_decl, s.c);
+    if s.kind != AG_TAG_STMT_PARALLEL_FOR {
+      DRR_ref_stmt(b, first, nodes, types, units, gens, from_kind, from_decl, s.d);
+    }
+  }
+}
+
+DRR_b_decl_row :: (
+  b: []DRR_Buf,
+  first: []bool,
+  nodes: [] const AG_Node,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  kind: u8,
+  did: int
+) #effects(reads, writes, traps) {
+  d := nodes[did];
+  if !first[0] { DRR_b_byte(b, 44); }
+  first[0] = false;
+  DRR_b_str(b, "{\"kind\":\"");
+  DRR_b_str(b, DRR_DECL_KINDS[cast(int)kind]);
+  DRR_b_str(b, "\",\"name\":");
+  DRR_b_json_str(b, d.name);
+  DRR_b_str(b, ",\"id\":");
+  DRR_b_decl_id_json(b, units, gens, kind, d.name, d.loc);
+  DRR_b_str(b, ",\"unit\":");
+  DRR_b_unit_json(b, units, gens, d.loc);
+  DRR_b_str(b, ",\"line\":");
+  DRR_b_int(b, DRR_point_loc(units, gens, d.loc).line);
+  DRR_b_str(b, ",\"generated\":");
+  DRR_b_str(b, ifx DRR_is_generated(gens, d.loc) then "true," else "false,");
+  DRR_b_span_json(b, units, gens, d.loc, d.end_offset);
+  DRR_b_byte(b, 125);
+}
+
+DRR_declarations_report :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  lists: DRR_Lists,
+  target: DRR_Target,
+  scalars: [] const DRR_Scalar,
+  out_buf: []u8
+) -> DRR_WriteResult #export_c #effects(reads, writes, traps) {
+  w := [1]DRR_Buf.[DRR_Buf.{buf = out_buf}];
+  DRR_b_str(w[..], "{\"schema\":\"coax.declarations.v1\",\"units\":[");
+  for u, i: units {
+    if i > 0 { DRR_b_byte(w[..], 44); }
+    DRR_b_str(w[..], "{\"path\":");
+    DRR_b_json_str(w[..], u.canonical);
+    DRR_b_str(w[..], ",\"module\":");
+    if u.module_name.count == 0 { DRR_b_str(w[..], "null"); }
+    else { DRR_b_json_str(w[..], u.module_name); }
+    DRR_b_str(w[..], ifx u.claims then ",\"claims\":true}" else ",\"claims\":false}");
+  }
+  DRR_b_str(w[..], "],\"declarations\":[");
+  first_d := [1]bool.[true];
+  for sid: lists.structs {
+    if nodes[sid].origin == 0 { DRR_b_decl_row(w[..], first_d[..], nodes, units, gens, 1, sid); }
+  }
+  for gsid: lists.generic_structs { DRR_b_decl_row(w[..], first_d[..], nodes, units, gens, 1, gsid); }
+  for eid: lists.enums { DRR_b_decl_row(w[..], first_d[..], nodes, units, gens, 2, eid); }
+  for cid: lists.constants { DRR_b_decl_row(w[..], first_d[..], nodes, units, gens, 3, cid); }
+  for pid: lists.procs {
+    if nodes[pid].origin == 0 { DRR_b_decl_row(w[..], first_d[..], nodes, units, gens, 0, pid); }
+  }
+  for gpid: lists.generics { DRR_b_decl_row(w[..], first_d[..], nodes, units, gens, 0, gpid); }
+
+  DRR_b_str(w[..], "],\"references\":[");
+  first_r := [1]bool.[true];
+  for sid: lists.structs {
+    if nodes[sid].origin != 0 { continue; }
+    f := nodes[sid].head;
+    while f > 0 {
+      DRR_ref_type(w[..], first_r[..], nodes, types, units, gens, 1, sid, nodes[f].type, nodes[f].loc);
+      DRR_ref_expr(w[..], first_r[..], nodes, types, units, gens, 1, sid, nodes[f].b);
+      f = nodes[f].next;
+    }
+    inv := nodes[sid].contract_head;
+    while inv > 0 {
+      DRR_ref_expr(w[..], first_r[..], nodes, types, units, gens, 1, sid, nodes[inv].a);
+      inv = nodes[inv].next;
+    }
+  }
+  for eid: lists.enums {
+    m := nodes[eid].head;
+    while m > 0 {
+      DRR_ref_expr(w[..], first_r[..], nodes, types, units, gens, 2, eid, nodes[m].a);
+      m = nodes[m].next;
+    }
+  }
+  for cid: lists.constants {
+    DRR_ref_type(w[..], first_r[..], nodes, types, units, gens, 3, cid, nodes[cid].type, nodes[cid].loc);
+    DRR_ref_expr(w[..], first_r[..], nodes, types, units, gens, 3, cid, nodes[cid].a);
+  }
+  for pid: lists.procs {
+    if nodes[pid].origin != 0 { continue; }
+    p := nodes[pid];
+    pa := p.head;
+    while pa > 0 {
+      DRR_ref_type(w[..], first_r[..], nodes, types, units, gens, 0, pid, nodes[pa].type, nodes[pa].loc);
+      pa = nodes[pa].next;
+    }
+    DRR_ref_type(w[..], first_r[..], nodes, types, units, gens, 0, pid, p.type, p.loc);
+    if p.ref_of > 0 && nodes[p.ref_of].proc > 0 {
+      spec := nodes[p.ref_of];
+      tgt := nodes[spec.proc];
+      DRR_ref_emit(w[..], first_r[..], nodes, units, gens, 0, pid, 0, tgt.name, tgt.loc, spec.loc2);
+    }
+    cc := p.contract_head;
+    while cc > 0 {
+      DRR_ref_expr(w[..], first_r[..], nodes, types, units, gens, 0, pid, nodes[cc].a);
+      cc = nodes[cc].next;
+    }
+    DRR_ref_stmt(w[..], first_r[..], nodes, types, units, gens, 0, pid, p.b);
+  }
+  DRR_b_str(w[..], "],");
+  DRR_b_target_json(w[..], target, scalars);
+  DRR_b_str(w[..], "}\n");
+  if w[0].overflow { return DRR_WriteResult.{overflow = true}; }
+  return DRR_WriteResult.{written = w[0].at};
+}
+
+DRR_ModEntry :: struct {
+  name: string;
+  owner_unit: int;
+  has_generated: bool;
+  done: bool;
+  content_rev: string;
+  rev: string;
+  dep_start: int;
+  dep_count: int;
+}
+
+DRR_insert_str :: (arr: []string, count: int, s: string) -> bool #effects(reads, writes, traps) {
+  if count >= arr.count { return false; }
+  ins := count;
+  for i: 0..<count {
+    if DRR_str_less(s, arr[i]) { ins = i; break; }
+  }
+  k := count;
+  while k > ins {
+    arr[k] = arr[k - 1];
+    k -= 1;
+  }
+  arr[ins] = s;
+  return true;
+}
+
+DRR_find_mod :: (mods: [] const DRR_ModEntry, count: int, name: string) -> int #effects(reads, traps) {
+  for i: 0..<count {
+    if mods[i].name == name { return i; }
+  }
+  return -1;
+}
+
+DRR_alloc_str :: (ar: []DRR_Buf, src: [] const u8) -> string #effects(reads, writes, traps) {
+  start := ar[0].at;
+  DRR_b_str(ar, cast(string)src);
+  if ar[0].overflow { return ""; }
+  return cast(string)ar[0].buf[start..<ar[0].at];
+}
+
+DRR_make_revision :: (
+  ar: []DRR_Buf,
+  is_module: bool,
+  own: [] const string,
+  deps: [] const string,
+  rev_scratch: []u8
+) -> string #effects(reads, writes, traps) {
+  rw := [1]DRR_Buf.[DRR_Buf.{buf = rev_scratch}];
+  DRR_b_str(rw[..], ifx is_module then "coax.revision.v1:module\n" else "coax.revision.v1:content\n");
+  for d: own {
+    DRR_b_str(rw[..], d);
+    DRR_b_byte(rw[..], 10);
+  }
+  DRR_b_str(rw[..], "-\n");
+  for d: deps {
+    DRR_b_str(rw[..], d);
+    DRR_b_byte(rw[..], 10);
+  }
+  if rw[0].overflow {
+    ar[0].overflow = true;
+    return "";
+  }
+  sha: [64]u8;
+  DRR_sha256_hex(cast(string)rev_scratch[0..<rw[0].at], sha[..]);
+  return DRR_alloc_str(ar, sha[..]);
+}
+
+DRR_mod_deps_ready :: (
+  u: int,
+  mod_name: string,
+  units: [] const DRR_UnitMeta,
+  unit_loads: [] const int,
+  mods: [] const DRR_ModEntry,
+  mod_count: int,
+  seen: []bool
+) -> bool #effects(reads, writes, traps) {
+  off := units[u].load_offset;
+  cnt := units[u].load_count;
+  for k: 0..<cnt {
+    c := unit_loads[off + k];
+    cm := units[c].module_name;
+    if cm == mod_name || seen[c] { continue; }
+    seen[c] = true;
+    if cm.count > 0 {
+      mi := DRR_find_mod(mods, mod_count, cm);
+      if mi >= 0 && !mods[mi].done { return false; }
+    } else {
+      if !DRR_mod_deps_ready(c, mod_name, units, unit_loads, mods, mod_count, seen) { return false; }
+    }
+  }
+  return true;
+}
+
+DRR_mod_walk_unit :: (
+  u: int,
+  mod_name: string,
+  units: [] const DRR_UnitMeta,
+  unit_loads: [] const int,
+  mods: [] const DRR_ModEntry,
+  mod_count: int,
+  seen: []bool,
+  ar: []DRR_Buf,
+  deps: []string,
+  dep_n: []int,
+  rows: []string,
+  row_n: []int
+) #effects(reads, writes, traps) {
+  off := units[u].load_offset;
+  cnt := units[u].load_count;
+  for k: 0..<cnt {
+    c := unit_loads[off + k];
+    cm := units[c].module_name;
+    if cm == mod_name || seen[c] { continue; }
+    seen[c] = true;
+    rstart := ar[0].at;
+    if cm.count > 0 {
+      mi := DRR_find_mod(mods, mod_count, cm);
+      r := ifx mi >= 0 then mods[mi].rev else "";
+      if !DRR_insert_str(deps, dep_n[0], r) { ar[0].overflow = true; return; }
+      dep_n[0] += 1;
+      DRR_b_str(ar, "{\"module\":");
+      DRR_b_json_str(ar, cm);
+      DRR_b_str(ar, ",\"revision\":");
+      DRR_b_json_str(ar, r);
+      DRR_b_byte(ar, 125);
+      row := cast(string)ar[0].buf[rstart..<ar[0].at];
+      if !DRR_insert_str(rows, row_n[0], row) { ar[0].overflow = true; return; }
+      row_n[0] += 1;
+    } else {
+      sh := units[c].sha256;
+      if !DRR_insert_str(deps, dep_n[0], sh) { ar[0].overflow = true; return; }
+      dep_n[0] += 1;
+      DRR_b_str(ar, "{\"unit\":");
+      DRR_b_json_str(ar, units[c].canonical);
+      DRR_b_str(ar, ",\"sha256\":");
+      DRR_b_json_str(ar, sh);
+      DRR_b_byte(ar, 125);
+      row := cast(string)ar[0].buf[rstart..<ar[0].at];
+      if !DRR_insert_str(rows, row_n[0], row) { ar[0].overflow = true; return; }
+      row_n[0] += 1;
+      DRR_mod_walk_unit(c, mod_name, units, unit_loads, mods, mod_count, seen, ar, deps, dep_n, rows, row_n);
+    }
+  }
+}
+
+DRR_mod_emit_decl :: (
+  b: []DRR_Buf,
+  first: []bool,
+  mode: u8,
+  nodes: [] const AG_Node,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  mods: [] const DRR_ModEntry,
+  mod_count: int,
+  kind: u8,
+  did: int
+) #effects(reads, writes, traps) {
+  d := nodes[did];
+  gen := DRR_is_generated(gens, d.loc);
+  if mode == DRR_MOD_GEN {
+    if !gen { return; }
+    if !first[0] { DRR_b_byte(b, 44); }
+    first[0] = false;
+    DRR_b_str(b, "{\"kind\":\"");
+    DRR_b_str(b, DRR_DECL_KINDS[cast(int)kind]);
+    DRR_b_str(b, "\",\"name\":");
+    DRR_b_json_str(b, d.name);
+    DRR_b_byte(b, 44);
+    DRR_b_span_json(b, units, gens, d.loc, d.end_offset);
+    DRR_b_byte(b, 125);
+    return;
+  }
+  u := DRR_unit_at(units, gens, d.loc);
+  owned := u >= 0 && units[u].module_name.count > 0 && d.name.count > 0;
+  if mode == DRR_MOD_OWNED {
+    if !owned { return; }
+    if !first[0] { DRR_b_byte(b, 44); }
+    first[0] = false;
+    mi := DRR_find_mod(mods, mod_count, units[u].module_name);
+    rev := ifx mi >= 0 then mods[mi].rev else "";
+    DRR_b_str(b, "{\"id\":");
+    DRR_b_decl_id_json(b, units, gens, kind, d.name, d.loc);
+    DRR_b_str(b, ",\"module\":");
+    DRR_b_json_str(b, units[u].module_name);
+    DRR_b_str(b, ",\"revision\":");
+    DRR_b_json_str(b, rev);
+    DRR_b_str(b, ifx gen then ",\"generated\":true," else ",\"generated\":false,");
+    DRR_b_span_json(b, units, gens, d.loc, d.end_offset);
+    DRR_b_byte(b, 125);
+    return;
+  }
+  if owned { return; }
+  if !first[0] { DRR_b_byte(b, 44); }
+  first[0] = false;
+  DRR_b_str(b, "{\"kind\":\"");
+  DRR_b_str(b, DRR_DECL_KINDS[cast(int)kind]);
+  DRR_b_str(b, "\",\"name\":");
+  DRR_b_json_str(b, d.name);
+  DRR_b_byte(b, 44);
+  DRR_b_span_json(b, units, gens, d.loc, d.end_offset);
+  DRR_b_str(b, ",\"unit\":");
+  DRR_b_unit_json(b, units, gens, d.loc);
+  DRR_b_byte(b, 125);
+}
+
+DRR_mod_emit_all_decls :: (
+  b: []DRR_Buf,
+  mode: u8,
+  nodes: [] const AG_Node,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  mods: [] const DRR_ModEntry,
+  mod_count: int,
+  lists: DRR_Lists
+) #effects(reads, writes, traps) {
+  first := [1]bool.[true];
+  for sid: lists.structs {
+    if nodes[sid].origin == 0 { DRR_mod_emit_decl(b, first[..], mode, nodes, units, gens, mods, mod_count, 1, sid); }
+  }
+  for gsid: lists.generic_structs { DRR_mod_emit_decl(b, first[..], mode, nodes, units, gens, mods, mod_count, 1, gsid); }
+  for eid: lists.enums { DRR_mod_emit_decl(b, first[..], mode, nodes, units, gens, mods, mod_count, 2, eid); }
+  for cid: lists.constants { DRR_mod_emit_decl(b, first[..], mode, nodes, units, gens, mods, mod_count, 3, cid); }
+  for pid: lists.procs {
+    if nodes[pid].origin == 0 { DRR_mod_emit_decl(b, first[..], mode, nodes, units, gens, mods, mod_count, 0, pid); }
+  }
+  for gpid: lists.generics { DRR_mod_emit_decl(b, first[..], mode, nodes, units, gens, mods, mod_count, 0, gpid); }
+}
+
+DRR_ModScratch :: struct {
+  mods: []DRR_ModEntry;
+  seen: []bool;
+  own: []string;
+  deps: []string;
+  rows: []string;
+  row_pool: []string;
+  rev_buf: []u8;
+  arena: []u8;
+}
+
+DRR_modules_report :: (
+  nodes: [] const AG_Node,
+  units: [] const DRR_UnitMeta,
+  unit_loads: [] const int,
+  unit_exports: [] const string,
+  gens: [] const DRR_GenRegion,
+  desc_paths: [] const string,
+  desc_shas: [] const string,
+  lists: DRR_Lists,
+  target: DRR_Target,
+  scalars: [] const DRR_Scalar,
+  exec_profile: string,
+  run_steps: u64,
+  ws: DRR_ModScratch,
+  out_buf: []u8
+) -> DRR_WriteResult #export_c #effects(reads, writes, traps) {
+  if ws.seen.count < units.count { return DRR_WriteResult.{overflow = true}; }
+  ar := [1]DRR_Buf.[DRR_Buf.{buf = ws.arena}];
+  mod_count := 0;
+  for u, i: units {
+    if !u.claims { continue; }
+    if mod_count >= ws.mods.count { return DRR_WriteResult.{overflow = true}; }
+    ins := mod_count;
+    for j: 0..<mod_count {
+      if DRR_str_less(u.module_name, ws.mods[j].name) { ins = j; break; }
+    }
+    k := mod_count;
+    while k > ins {
+      ws.mods[k] = ws.mods[k - 1];
+      k -= 1;
+    }
+    ws.mods[ins] = DRR_ModEntry.{name = u.module_name, owner_unit = i};
+    mod_count += 1;
+  }
+
+  for g: gens {
+    gu := DRR_unit_at(units, gens, g.directive);
+    if gu >= 0 {
+      gmi := DRR_find_mod(ws.mods, mod_count, units[gu].module_name);
+      if gmi >= 0 { ws.mods[gmi].has_generated = true; }
+    }
+  }
+
+  pool_at := 0;
+  for _: 0..<mod_count {
+    for mi: 0..<mod_count {
+      if ws.mods[mi].done { continue; }
+      mname := ws.mods[mi].name;
+      for z: 0..<units.count { ws.seen[z] = false; }
+      ready := true;
+      for u, ui: units {
+        if u.module_name == mname {
+          if !DRR_mod_deps_ready(ui, mname, units, unit_loads, ws.mods, mod_count, ws.seen) {
+            ready = false;
+            break;
+          }
+        }
+      }
+      if !ready { continue; }
+
+      for z: 0..<units.count { ws.seen[z] = false; }
+      own_n := 0;
+      dep_n := [1]int.[0];
+      row_n := [1]int.[0];
+      for u, ui: units {
+        if u.module_name == mname {
+          if !DRR_insert_str(ws.own, own_n, u.sha256) { return DRR_WriteResult.{overflow = true}; }
+          own_n += 1;
+          DRR_mod_walk_unit(ui, mname, units, unit_loads, ws.mods, mod_count, ws.seen, ar[..], ws.deps, dep_n[..], ws.rows, row_n[..]);
+        }
+      }
+      if ws.mods[mi].has_generated {
+        for dp, di: desc_paths {
+          dsha := desc_shas[di];
+          if !DRR_insert_str(ws.deps, dep_n[0], dsha) { return DRR_WriteResult.{overflow = true}; }
+          dep_n[0] += 1;
+          rstart := ar[0].at;
+          DRR_b_str(ar[..], "{\"descriptor\":");
+          DRR_b_json_str(ar[..], dp);
+          DRR_b_str(ar[..], ",\"sha256\":");
+          DRR_b_json_str(ar[..], dsha);
+          DRR_b_byte(ar[..], 125);
+          drow := cast(string)ar[0].buf[rstart..<ar[0].at];
+          if !DRR_insert_str(ws.rows, row_n[0], drow) { return DRR_WriteResult.{overflow = true}; }
+          row_n[0] += 1;
+        }
+      }
+      empty_d: []string;
+      crev := DRR_make_revision(ar[..], false, ws.own[0..<own_n], empty_d, ws.rev_buf);
+      one_c := [1]string.[crev];
+      mrev := DRR_make_revision(ar[..], true, one_c[..], ws.deps[0..<dep_n[0]], ws.rev_buf);
+      if ar[0].overflow || row_n[0] > ws.row_pool.count - pool_at {
+        return DRR_WriteResult.{overflow = true};
+      }
+      for ri: 0..<row_n[0] { ws.row_pool[pool_at + ri] = ws.rows[ri]; }
+      ws.mods[mi].content_rev = crev;
+      ws.mods[mi].rev = mrev;
+      ws.mods[mi].dep_start = pool_at;
+      ws.mods[mi].dep_count = row_n[0];
+      ws.mods[mi].done = true;
+      pool_at += row_n[0];
+    }
+  }
+
+  w := [1]DRR_Buf.[DRR_Buf.{buf = out_buf}];
+  DRR_b_str(w[..], "{\"schema\":\"coax.modules.v1\",\"profile\":{\"execution_profile\":");
+  DRR_b_json_str(w[..], exec_profile);
+  DRR_b_str(w[..], ",\"run_steps\":");
+  DRR_b_u64(w[..], run_steps);
+  DRR_b_str(w[..], "},\"modules\":[");
+  for mi: 0..<mod_count {
+    md := ws.mods[mi];
+    if mi > 0 { DRR_b_byte(w[..], 44); }
+    DRR_b_str(w[..], "{\"id\":");
+    DRR_b_json_str(w[..], md.name);
+    DRR_b_str(w[..], ",\"owner_unit\":");
+    DRR_b_json_str(w[..], units[md.owner_unit].canonical);
+    DRR_b_str(w[..], ",\"members\":[");
+    fm := true;
+    exp_n := 0;
+    for u: units {
+      if u.module_name == md.name {
+        if !fm { DRR_b_byte(w[..], 44); }
+        fm = false;
+        DRR_b_str(w[..], "{\"path\":");
+        DRR_b_json_str(w[..], u.canonical);
+        DRR_b_str(w[..], ",\"sha256\":");
+        DRR_b_json_str(w[..], u.sha256);
+        DRR_b_byte(w[..], 125);
+        for ei: 0..<u.export_count {
+          if !DRR_insert_str(ws.own, exp_n, unit_exports[u.export_offset + ei]) {
+            return DRR_WriteResult.{overflow = true};
+          }
+          exp_n += 1;
+        }
+      }
+    }
+    DRR_b_str(w[..], "],\"exports\":");
+    if exp_n == 0 {
+      DRR_b_str(w[..], "null");
+    } else {
+      DRR_b_byte(w[..], 91);
+      for ei: 0..<exp_n {
+        if ei > 0 { DRR_b_byte(w[..], 44); }
+        DRR_b_json_str(w[..], ws.own[ei]);
+      }
+      DRR_b_byte(w[..], 93);
+    }
+    DRR_b_str(w[..], ",\"content_revision\":");
+    DRR_b_json_str(w[..], md.content_rev);
+    DRR_b_str(w[..], ",\"dependencies\":[");
+    for di: 0..<md.dep_count {
+      if di > 0 { DRR_b_byte(w[..], 44); }
+      DRR_b_str(w[..], ws.row_pool[md.dep_start + di]);
+    }
+    DRR_b_str(w[..], "],\"revision\":");
+    DRR_b_json_str(w[..], md.rev);
+    DRR_b_byte(w[..], 125);
+  }
+  DRR_b_str(w[..], "],\"declarations\":[");
+  DRR_mod_emit_all_decls(w[..], DRR_MOD_OWNED, nodes, units, gens, ws.mods, mod_count, lists);
+  DRR_b_str(w[..], "],");
+  DRR_b_target_json(w[..], target, scalars);
+  DRR_b_str(w[..], ",\"unavailable\":{\"declaration_revisions\":\"revisions are module-scoped; each declaration's span sha256 is its exact authored content\",\"legacy_units\":[");
+  fl := true;
+  for u: units {
+    if u.module_name.count == 0 {
+      if !fl { DRR_b_byte(w[..], 44); }
+      fl = false;
+      DRR_b_str(w[..], "{\"path\":");
+      DRR_b_json_str(w[..], u.canonical);
+      DRR_b_str(w[..], ",\"sha256\":");
+      DRR_b_json_str(w[..], u.sha256);
+      DRR_b_byte(w[..], 125);
+    }
+  }
+  DRR_b_str(w[..], "],\"legacy_declarations\":[");
+  DRR_mod_emit_all_decls(w[..], DRR_MOD_LEGACY, nodes, units, gens, ws.mods, mod_count, lists);
+  DRR_b_str(w[..], "],\"generated_declarations\":[");
+  DRR_mod_emit_all_decls(w[..], DRR_MOD_GEN, nodes, units, gens, ws.mods, mod_count, lists);
+  DRR_b_str(w[..], "]}}\n");
+  if w[0].overflow { return DRR_WriteResult.{overflow = true}; }
+  return DRR_WriteResult.{written = w[0].at};
+}
+
+DRR_tok_text :: (op: u32) -> string #effects(reads, traps) {
+  if op >= 55 { return "?"; }
+  return DRR_TOK_TEXT[cast(int)op];
+}
+
+DRR_expr_trivial :: (nodes: [] const AG_Node, eid: int) -> bool #effects(reads, traps) {
+  cur := eid;
+  while cur > 0 {
+    k := nodes[cur].kind;
+    if (k >= AG_TAG_EXPR_INT && k <= AG_TAG_EXPR_IDENT) || (k >= AG_TAG_EXPR_ENUM && k <= AG_TAG_EXPR_CT) {
+      return true;
+    }
+    if k == AG_TAG_EXPR_FIELD {
+      cur = nodes[cur].a;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+DRR_expr_has_call :: (nodes: [] const AG_Node, eid: int) -> bool #effects(reads, traps) {
+  if eid <= 0 { return false; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_CALL { return true; }
+  if DRR_expr_has_call(nodes, e.a) || DRR_expr_has_call(nodes, e.b) || DRR_expr_has_call(nodes, e.c) {
+    return true;
+  }
+  nd := e.head;
+  while nd > 0 {
+    sub := ifx nodes[nd].kind == AG_TAG_FIELD_INIT then nodes[nd].a else nd;
+    if DRR_expr_has_call(nodes, sub) { return true; }
+    nd = nodes[nd].next;
+  }
+  return false;
+}
+
+DRR_lowering_may_trap :: (nodes: [] const AG_Node, eid: int, wrapping: bool) -> bool #effects(reads, traps) {
+  if DRR_expr_trivial(nodes, eid) { return false; }
+  mask := ifx wrapping then cast(u8)2 else cast(u8)6;
+  return (nodes[eid].effects & mask) != 0;
+}
+
+DRR_SeqAcc :: struct {
+  count: int;
+  nontrivial: int;
+  traps: int;
+  has_call: bool;
+  eff8: bool;
+}
+
+DRR_seq_add_op :: (acc: []DRR_SeqAcc, nodes: [] const AG_Node, op_id: int, wrapping: bool) #effects(reads, writes, traps) {
+  if op_id <= 0 { return; }
+  acc[0].count += 1;
+  if (nodes[op_id].effects & 8) != 0 { acc[0].eff8 = true; }
+  if DRR_expr_has_call(nodes, op_id) { acc[0].has_call = true; }
+  if !DRR_expr_trivial(nodes, op_id) { acc[0].nontrivial += 1; }
+  if DRR_lowering_may_trap(nodes, op_id, wrapping) { acc[0].traps += 1; }
+}
+
+DRR_expr_seq_acc :: (nodes: [] const AG_Node, eid: int, wrapping: bool) -> DRR_SeqAcc #effects(reads, writes, traps) {
+  acc := [1]DRR_SeqAcc.[DRR_SeqAcc.{}];
+  e := nodes[eid];
+  DRR_seq_add_op(acc[..], nodes, e.a, wrapping);
+  DRR_seq_add_op(acc[..], nodes, e.b, wrapping);
+  DRR_seq_add_op(acc[..], nodes, e.c, wrapping);
+  nd := e.head;
+  while nd > 0 {
+    sub := ifx nodes[nd].kind == AG_TAG_FIELD_INIT then nodes[nd].a else nd;
+    DRR_seq_add_op(acc[..], nodes, sub, wrapping);
+    nd = nodes[nd].next;
+  }
+  return acc[0];
+}
+
+DRR_seq_is_ordered :: (a: DRR_SeqAcc) -> bool #pure {
+  return a.eff8 || (a.has_call && a.nontrivial >= 2) || a.traps >= 2;
+}
+
+DRR_lowering_place_first :: (nodes: [] const AG_Node, target: int, val: int, wrapping: bool) -> bool #effects(reads, traps) {
+  if ((nodes[target].effects | nodes[val].effects) & 8) != 0 { return true; }
+  return (DRR_expr_has_call(nodes, target) && !DRR_expr_trivial(nodes, val)) ||
+         (DRR_expr_has_call(nodes, val) && !DRR_expr_trivial(nodes, target)) ||
+         (DRR_lowering_may_trap(nodes, target, wrapping) && DRR_lowering_may_trap(nodes, val, wrapping));
+}
+
+DRR_lowering_inner_sequenced :: (nodes: [] const AG_Node, eid: int, wrapping: bool) -> bool #effects(reads, writes, traps) {
+  if eid <= 0 { return false; }
+  sa := DRR_expr_seq_acc(nodes, eid, wrapping);
+  if sa.count >= 2 && DRR_seq_is_ordered(sa) { return true; }
+  e := nodes[eid];
+  if DRR_lowering_inner_sequenced(nodes, e.a, wrapping) ||
+     DRR_lowering_inner_sequenced(nodes, e.b, wrapping) ||
+     DRR_lowering_inner_sequenced(nodes, e.c, wrapping) {
+    return true;
+  }
+  nd := e.head;
+  while nd > 0 {
+    sub := ifx nodes[nd].kind == AG_TAG_FIELD_INIT then nodes[nd].a else nd;
+    if DRR_lowering_inner_sequenced(nodes, sub, wrapping) { return true; }
+    nd = nodes[nd].next;
+  }
+  return false;
+}
+
+DRR_lowering_compound_staged :: (nodes: [] const AG_Node, target: int, val: int, wrapping: bool) -> bool #effects(reads, writes, traps) {
+  if ((nodes[target].effects | nodes[val].effects) & 8) != 0 { return true; }
+  return DRR_expr_has_call(nodes, target) || DRR_expr_has_call(nodes, val) ||
+         (DRR_lowering_may_trap(nodes, target, wrapping) && DRR_lowering_may_trap(nodes, val, wrapping)) ||
+         DRR_lowering_inner_sequenced(nodes, target, wrapping);
+}
+
+DRR_LowCtx :: struct {
+  ops: DRR_Buf;
+  first: bool = true;
+  wrapping: bool;
+  depth: int;
+  defer_count: int;
+  unsupported: string;
+}
+
+DRR_b_low_at :: (
+  b: []DRR_Buf,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  loc: AG_Loc
+) #effects(reads, writes, traps) {
+  pt := DRR_point_loc(units, gens, loc);
+  DRR_b_str(b, "\"unit\":");
+  DRR_b_unit_json(b, units, gens, loc);
+  DRR_b_str(b, ",\"line\":");
+  DRR_b_int(b, pt.line);
+  DRR_b_str(b, ",\"col\":");
+  DRR_b_int(b, pt.column);
+}
+
+DRR_b_low_effects :: (b: []DRR_Buf, eff: u8, wrapping: bool) #effects(reads, writes, traps) {
+  DRR_b_byte(b, 91);
+  any := false;
+  if (eff & 1) != 0 {
+    DRR_b_str(b, "\"call\"");
+    any = true;
+  }
+  if (eff & 2) != 0 {
+    if any { DRR_b_byte(b, 44); }
+    DRR_b_str(b, "\"trap\"");
+    any = true;
+  }
+  if (eff & 4) != 0 && !wrapping {
+    if any { DRR_b_byte(b, 44); }
+    DRR_b_str(b, "\"overflow\"");
+  }
+  DRR_b_byte(b, 93);
+}
+
+DRR_low_begin_op :: (
+  ctx: []DRR_LowCtx,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  prefix: string,
+  suffix: string,
+  loc: AG_Loc
+) #effects(reads, writes, traps) {
+  w := [1]DRR_Buf.[ctx[0].ops];
+  if !ctx[0].first { DRR_b_byte(w[..], 44); }
+  ctx[0].first = false;
+  DRR_b_str(w[..], "{\"op\":\"");
+  DRR_b_str(w[..], prefix);
+  DRR_b_str(w[..], suffix);
+  DRR_b_str(w[..], "\",");
+  DRR_b_low_at(w[..], units, gens, loc);
+  ctx[0].ops = w[0];
+}
+
+DRR_Defer :: struct {
+  depth: int;
+  line: int;
+}
+
+DRR_low_cleanup :: (
+  ctx: []DRR_LowCtx,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  defers: [] const DRR_Defer,
+  loc: AG_Loc,
+  down_to: int
+) #effects(reads, writes, traps) {
+  first_l := true;
+  k := ctx[0].defer_count;
+  while k > 0 {
+    k -= 1;
+    if defers[k].depth >= down_to {
+      if first_l {
+        DRR_low_begin_op(ctx, units, gens, "cleanup", "", loc);
+        w0 := [1]DRR_Buf.[ctx[0].ops];
+        DRR_b_str(w0[..], ",\"defers\":[");
+        ctx[0].ops = w0[0];
+        first_l = false;
+      } else {
+        w1 := [1]DRR_Buf.[ctx[0].ops];
+        DRR_b_byte(w1[..], 44);
+        ctx[0].ops = w1[0];
+      }
+      w2 := [1]DRR_Buf.[ctx[0].ops];
+      DRR_b_int(w2[..], defers[k].line);
+      ctx[0].ops = w2[0];
+    }
+  }
+  if !first_l {
+    w3 := [1]DRR_Buf.[ctx[0].ops];
+    DRR_b_str(w3[..], "]}");
+    ctx[0].ops = w3[0];
+  }
+}
+
+DRR_low_expr :: (
+  ctx: []DRR_LowCtx,
+  nodes: [] const AG_Node,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  eid: int
+) #effects(reads, writes, traps) {
+  if eid <= 0 || ctx[0].unsupported.count > 0 { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_RUN {
+    ctx[0].unsupported = "#run expressions are not in the lowering subset";
+    return;
+  }
+  if e.kind >= AG_TAG_EXPR_SUM && e.kind <= AG_TAG_EXPR_OR_ELSE {
+    ctx[0].unsupported = "tagged values and recoverable flow require a sum-capable lowering profile";
+    return;
+  }
+  DRR_low_expr(ctx, nodes, units, gens, e.a);
+  DRR_low_expr(ctx, nodes, units, gens, e.b);
+  DRR_low_expr(ctx, nodes, units, gens, e.c);
+  nd := e.head;
+  while nd > 0 {
+    sub := ifx nodes[nd].kind == AG_TAG_FIELD_INIT then nodes[nd].a else nd;
+    DRR_low_expr(ctx, nodes, units, gens, sub);
+    nd = nodes[nd].next;
+  }
+
+  prefix: string;
+  suffix: string;
+  if e.kind == AG_TAG_EXPR_INDEX { prefix = "index"; }
+  else if e.kind == AG_TAG_EXPR_SLICE { prefix = "slice"; }
+  else if e.kind == AG_TAG_EXPR_CALL { prefix = ifx e.proc > 0 then "call" else "intrinsic"; }
+  else if e.kind == AG_TAG_EXPR_BINARY { prefix = "binary "; suffix = DRR_tok_text(e.op); }
+  else if e.kind == AG_TAG_EXPR_UNARY { prefix = "unary "; suffix = DRR_tok_text(e.op); }
+  else if e.kind == AG_TAG_EXPR_CAST { prefix = "cast"; }
+  else if e.kind == AG_TAG_EXPR_STRUCT { prefix = "struct literal"; }
+  else if e.kind == AG_TAG_EXPR_ARRAY { prefix = "array literal"; }
+  else { return; }
+
+  sa := DRR_expr_seq_acc(nodes, eid, ctx[0].wrapping);
+  if e.own_effects == 0 && sa.count < 2 { return; }
+
+  DRR_low_begin_op(ctx, units, gens, prefix, suffix, e.loc);
+  w := [1]DRR_Buf.[ctx[0].ops];
+  DRR_b_str(w[..], ",\"effects\":");
+  DRR_b_low_effects(w[..], e.own_effects, ctx[0].wrapping);
+  if sa.count >= 2 {
+    DRR_b_str(w[..], ifx DRR_seq_is_ordered(sa) then ",\"sequenced\":true" else ",\"sequenced\":false");
+  }
+  if e.kind == AG_TAG_EXPR_CALL && e.proc > 0 {
+    callee := nodes[e.proc];
+    DRR_b_str(w[..], ",\"calls\":");
+    cu := DRR_unit_at(units, gens, callee.loc);
+    if cu >= 0 && units[cu].module_name.count > 0 && callee.name.count > 0 {
+      DRR_b_decl_id_json(w[..], units, gens, 0, callee.name, callee.loc);
+    } else {
+      DRR_b_json_str(w[..], callee.name);
+    }
+  }
+  DRR_b_byte(w[..], 125);
+  ctx[0].ops = w[0];
+}
+
+DRR_low_stmt :: (
+  ctx: []DRR_LowCtx,
+  nodes: [] const AG_Node,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  defers: []DRR_Defer,
+  sid: int
+) #effects(reads, writes, traps) {
+  if sid <= 0 || ctx[0].unsupported.count > 0 { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_BLOCK {
+    ctx[0].depth += 1;
+    last_kind: u32;
+    ch := s.head;
+    while ch > 0 {
+      DRR_low_stmt(ctx, nodes, units, gens, defers, ch);
+      last_kind = nodes[ch].kind;
+      ch = nodes[ch].next;
+    }
+    if last_kind != AG_TAG_STMT_RETURN {
+      DRR_low_cleanup(ctx, units, gens, defers, s.loc, ctx[0].depth);
+    }
+    while ctx[0].defer_count > 0 && defers[ctx[0].defer_count - 1].depth >= ctx[0].depth {
+      ctx[0].defer_count -= 1;
+    }
+    ctx[0].depth -= 1;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_EXPR {
+    DRR_low_expr(ctx, nodes, units, gens, s.a);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_VAR {
+    DRR_low_expr(ctx, nodes, units, gens, s.a);
+    DRR_low_begin_op(ctx, units, gens, "define", "", s.loc);
+    w := [1]DRR_Buf.[ctx[0].ops];
+    DRR_b_str(w[..], ",\"name\":");
+    DRR_b_json_str(w[..], s.name);
+    DRR_b_byte(w[..], 125);
+    ctx[0].ops = w[0];
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    if s.op == 23 {
+      fp := DRR_lowering_place_first(nodes, s.c, s.a, ctx[0].wrapping);
+      DRR_low_expr(ctx, nodes, units, gens, s.c);
+      DRR_low_expr(ctx, nodes, units, gens, s.a);
+      DRR_low_begin_op(ctx, units, gens, "assign", "", s.loc);
+      w := [1]DRR_Buf.[ctx[0].ops];
+      DRR_b_str(w[..], ifx fp then ",\"place_first\":true}" else ",\"place_first\":false}");
+      ctx[0].ops = w[0];
+    } else {
+      staged := DRR_lowering_compound_staged(nodes, s.c, s.a, ctx[0].wrapping);
+      DRR_low_expr(ctx, nodes, units, gens, s.c);
+      DRR_low_expr(ctx, nodes, units, gens, s.a);
+      DRR_low_begin_op(ctx, units, gens, "compound ", DRR_tok_text(s.op), s.loc);
+      w := [1]DRR_Buf.[ctx[0].ops];
+      DRR_b_str(w[..], ifx staged then ",\"place_once\":true,\"staged\":true,\"effects\":" else ",\"place_once\":true,\"staged\":false,\"effects\":");
+      DRR_b_low_effects(w[..], s.own_effects, ctx[0].wrapping);
+      DRR_b_byte(w[..], 125);
+      ctx[0].ops = w[0];
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_RETURN {
+    DRR_low_expr(ctx, nodes, units, gens, s.a);
+    DRR_low_cleanup(ctx, units, gens, defers, s.loc, 1);
+    DRR_low_begin_op(ctx, units, gens, "return", "", s.loc);
+    w := [1]DRR_Buf.[ctx[0].ops];
+    DRR_b_byte(w[..], 125);
+    ctx[0].ops = w[0];
+    return;
+  }
+  if s.kind == AG_TAG_STMT_IF {
+    DRR_low_expr(ctx, nodes, units, gens, s.a);
+    DRR_low_begin_op(ctx, units, gens, "branch", "", s.loc);
+    w := [1]DRR_Buf.[ctx[0].ops];
+    DRR_b_byte(w[..], 125);
+    ctx[0].ops = w[0];
+    DRR_low_stmt(ctx, nodes, units, gens, defers, s.c);
+    DRR_low_stmt(ctx, nodes, units, gens, defers, s.d);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_WHILE {
+    DRR_low_expr(ctx, nodes, units, gens, s.a);
+    DRR_low_begin_op(ctx, units, gens, "loop", "", s.loc);
+    w := [1]DRR_Buf.[ctx[0].ops];
+    DRR_b_byte(w[..], 125);
+    ctx[0].ops = w[0];
+    DRR_low_stmt(ctx, nodes, units, gens, defers, s.c);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_DEFER {
+    if ctx[0].defer_count >= defers.count {
+      ctx[0].ops.overflow = true;
+      return;
+    }
+    defers[ctx[0].defer_count] = DRR_Defer.{
+      depth = ctx[0].depth,
+      line = DRR_point_loc(units, gens, s.loc).line
+    };
+    ctx[0].defer_count += 1;
+    DRR_low_begin_op(ctx, units, gens, "defer", "", s.loc);
+    w := [1]DRR_Buf.[ctx[0].ops];
+    DRR_b_byte(w[..], 125);
+    ctx[0].ops = w[0];
+    return;
+  }
+  if s.kind == AG_TAG_STMT_BREAK || s.kind == AG_TAG_STMT_CONTINUE {
+    DRR_low_begin_op(ctx, units, gens, ifx s.kind == AG_TAG_STMT_BREAK then "break" else "continue", "", s.loc);
+    w := [1]DRR_Buf.[ctx[0].ops];
+    DRR_b_byte(w[..], 125);
+    ctx[0].ops = w[0];
+    return;
+  }
+  if s.kind == AG_TAG_STMT_RANGE || s.kind == AG_TAG_STMT_EACH {
+    ctx[0].unsupported = "for loops are not in the lowering subset";
+  } else if s.kind == AG_TAG_STMT_ASSERT {
+    ctx[0].unsupported = "#assert statements are not in the lowering subset";
+  } else if s.kind == AG_TAG_STMT_SWITCH {
+    ctx[0].unsupported = "switch requires a sum-capable lowering profile";
+  } else if s.kind == AG_TAG_STMT_TRANSACTION {
+    ctx[0].unsupported = "#transaction requires an undo-aware lowering profile";
+  } else if s.kind == AG_TAG_STMT_LEASE {
+    ctx[0].unsupported = "#lease requires a region-aware lowering profile";
+  } else if s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    ctx[0].unsupported = "parallel_for requires a worker-pool lowering profile";
+  }
+}
+
+DRR_lowering_report :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  procs: [] const int,
+  target: DRR_Target,
+  scalars: [] const DRR_Scalar,
+  wrapping: bool,
+  selected_proc: string,
+  seen_types: []bool,
+  defers: []DRR_Defer,
+  ops_buf: []u8,
+  out_buf: []u8
+) -> DRR_WriteResult #export_c #effects(reads, writes, traps) {
+  if seen_types.count < types.count { return DRR_WriteResult.{overflow = true}; }
+  w := [1]DRR_Buf.[DRR_Buf.{buf = out_buf}];
+  DRR_b_str(w[..], "{\"schema\":\"coax.lowering.v1\",");
+  DRR_b_target_json(w[..], target, scalars);
+  DRR_b_str(w[..], ifx wrapping then ",\"arithmetic\":\"wrapping\",\"procedures\":[" else ",\"arithmetic\":\"checked\",\"procedures\":[");
+  first_p := true;
+  for pid: procs {
+    p := nodes[pid];
+    if p.origin != 0 { continue; }
+    if selected_proc.count > 0 && p.name != selected_proc { continue; }
+    if !first_p { DRR_b_byte(w[..], 44); }
+    first_p = false;
+    DRR_b_str(w[..], "{\"name\":");
+    DRR_b_json_str(w[..], p.name);
+    DRR_b_str(w[..], ",\"id\":");
+    DRR_b_decl_id_json(w[..], units, gens, 0, p.name, p.loc);
+    DRR_b_byte(w[..], 44);
+    DRR_b_span_json(w[..], units, gens, p.loc, p.end_offset);
+    if AG_has_flag(p.flags, AG_F_FLAG2) || p.b <= 0 {
+      DRR_b_str(w[..], ",\"eligible\":false,\"reason\":\"no Coax body\"}");
+      continue;
+    }
+    reason: string;
+    ctx := [1]DRR_LowCtx.[DRR_LowCtx.{
+      ops = DRR_Buf.{buf = ops_buf},
+      wrapping = wrapping
+    }];
+    if DRR_legacy_sum_proc(nodes, types, pid, seen_types).found {
+      reason = "tagged values and exhaustive switch require a sum-capable lowering profile";
+    } else if p.contract_head > 0 {
+      reason = "procedure contracts are not in the lowering subset";
+    } else {
+      DRR_low_stmt(ctx[..], nodes, units, gens, defers, p.b);
+      reason = ctx[0].unsupported;
+      if reason.count == 0 && ctx[0].ops.overflow { return DRR_WriteResult.{overflow = true}; }
+    }
+    if reason.count == 0 {
+      DRR_b_str(w[..], ",\"eligible\":true,\"operations\":[");
+      DRR_b_str(w[..], cast(string)ops_buf[0..<ctx[0].ops.at]);
+      DRR_b_str(w[..], "]}");
+    } else {
+      DRR_b_str(w[..], ",\"eligible\":false,\"reason\":");
+      DRR_b_json_str(w[..], reason);
+      DRR_b_byte(w[..], 125);
+    }
+  }
+  DRR_b_str(w[..], "]}\n");
+  if w[0].overflow { return DRR_WriteResult.{overflow = true}; }
+  return DRR_WriteResult.{written = w[0].at};
+}
+
+DRR_b_bool01 :: (b: []DRR_Buf, v: bool) #effects(reads, writes, traps) {
+  DRR_b_byte(b, ifx v then 49 else 48);
+}
+
+DRR_b_auth_options :: (b: []DRR_Buf, opts: DRR_AuthOpts) #effects(reads, writes, traps) {
+  DRR_b_str(b, opts.compiler_hash);
+  DRR_b_str(b, "\nrun_steps=");
+  DRR_b_u64(b, opts.file_run_steps);
+  DRR_b_str(b, " option_steps=");
+  DRR_b_u64(b, opts.opt_run_steps);
+  DRR_b_str(b, " given=");
+  DRR_b_bool01(b, opts.run_steps_given);
+  DRR_b_str(b, " development=");
+  DRR_b_bool01(b, opts.development);
+  DRR_b_str(b, " wrapping=");
+  DRR_b_bool01(b, opts.wrapping);
+  DRR_b_str(b, " profile=");
+  DRR_b_u64(b, cast(u64)opts.profile_identity);
+  DRR_b_str(b, " near=");
+  DRR_b_u64(b, cast(u64)opts.near_percent);
+  DRR_b_str(b, " library=");
+  DRR_b_bool01(b, opts.library);
+  DRR_b_str(b, " metal=");
+  DRR_b_bool01(b, opts.metal);
+  DRR_b_str(b, " cuda=");
+  DRR_b_bool01(b, opts.cuda);
+  DRR_b_str(b, " metal_compute=");
+  DRR_b_bool01(b, opts.metal_compute);
+  DRR_b_str(b, " quantity_device=");
+  DRR_b_bool01(b, opts.quantity_device);
+  DRR_b_str(b, opts.native_key);
+  DRR_b_str(b, " check_slots=");
+  DRR_b_u64(b, opts.check_slots);
+  if opts.traversal_limit > 0 {
+    DRR_b_str(b, " traversal=");
+    DRR_b_u64(b, opts.traversal_limit);
+  }
+  DRR_b_byte(b, 10);
+}
+
+DRR_authority_options :: (opts: DRR_AuthOpts, out_buf: []u8) -> DRR_WriteResult #export_c #effects(reads, writes, traps) {
+  if opts.compiler_hash.count == 0 { return DRR_WriteResult.{written = 0}; }
+  w := [1]DRR_Buf.[DRR_Buf.{buf = out_buf}];
+  DRR_b_auth_options(w[..], opts);
+  if w[0].overflow { return DRR_WriteResult.{overflow = true}; }
+  return DRR_WriteResult.{written = w[0].at};
+}
+
+DRR_authority_key :: (
+  opts: DRR_AuthOpts,
+  tree_paths: [] const string,
+  unit_shas: [] const string,
+  dropped: [] const bool,
+  has_generated: bool,
+  full_text: string,
+  scratch: []u8,
+  out64: []u8
+) -> DRR_WriteResult #export_c #effects(reads, writes, traps) {
+  if opts.compiler_hash.count == 0 || tree_paths.count != unit_shas.count {
+    return DRR_WriteResult.{written = 0};
+  }
+  if out64.count < 64 { return DRR_WriteResult.{overflow = true}; }
+  w := [1]DRR_Buf.[DRR_Buf.{buf = scratch}];
+  DRR_b_str(w[..], "coax.authority-check.v4\n");
+  DRR_b_auth_options(w[..], opts);
+  for tp, u: tree_paths {
+    sha := unit_shas[u];
+    if sha.count == 0 { return DRR_WriteResult.{written = 0}; }
+    DRR_b_str(w[..], tp);
+    DRR_b_byte(w[..], 9);
+    DRR_b_str(w[..], sha);
+    if u < dropped.count && dropped[u] {
+      DRR_b_str(w[..], "\tlibrary");
+    }
+    DRR_b_byte(w[..], 10);
+  }
+  if has_generated {
+    all_sha: [64]u8;
+    DRR_sha256_hex(full_text, all_sha[..]);
+    DRR_b_str(w[..], "input\t");
+    DRR_b_str(w[..], cast(string)all_sha[..]);
+    DRR_b_byte(w[..], 10);
+  }
+  if w[0].overflow { return DRR_WriteResult.{overflow = true}; }
+  DRR_sha256_hex(cast(string)scratch[0..<w[0].at], out64);
+  return DRR_WriteResult.{written = 64};
+}
+
+DRR_authority_reuse_prefix :: (
+  opts: DRR_AuthOpts,
+  tree_paths: [] const string,
+  dropped: [] const bool,
+  out_buf: []u8
+) -> DRR_WriteResult #export_c #effects(reads, writes, traps) {
+  if opts.compiler_hash.count == 0 { return DRR_WriteResult.{written = 0}; }
+  w := [1]DRR_Buf.[DRR_Buf.{buf = out_buf}];
+  DRR_b_auth_options(w[..], opts);
+  for d, u: dropped {
+    if d && u < tree_paths.count {
+      DRR_b_str(w[..], "library\t");
+      DRR_b_str(w[..], tree_paths[u]);
+      DRR_b_byte(w[..], 10);
+    }
+  }
+  if w[0].overflow { return DRR_WriteResult.{overflow = true}; }
+  return DRR_WriteResult.{written = w[0].at};
+}
+
+DRR_drop_library_checks :: (
+  units: [] const DRR_UnitMeta,
+  gens: [] const DRR_GenRegion,
+  lib_units: [] const bool,
+  tokens: [] const DRR_TokenLite,
+  drop_out: []bool
+) -> bool #export_c #effects(reads, writes, traps) {
+  if drop_out.count < tokens.count { return false; }
+  any := false;
+  for lu: lib_units {
+    if lu { any = true; break; }
+  }
+  if !any { return false; }
+  for i: 0..<tokens.count { drop_out[i] = false; }
+  depth := 0;
+  i := 0;
+  while i < tokens.count {
+    t := tokens[i];
+    if depth == 0 && t.kind == 6 && (t.text == "test" || t.text == "forall") {
+      j := i + 1;
+      inner := 0;
+      while j < tokens.count {
+        if tokens[j].kind == 10 { inner += 1; }
+        if tokens[j].kind == 11 {
+          inner -= 1;
+          if inner == 0 { break; }
+        }
+        j += 1;
+      }
+      if j < tokens.count {
+        u := DRR_unit_at(units, gens, AG_Loc.{offset = t.offset});
+        if u >= 1 && u < lib_units.count && lib_units[u] && tokens[j].offset < units[u].end_offset {
+          for k: i ..< j + 1 { drop_out[k] = true; }
+        }
+        i = j + 1;
+        continue;
+      }
+    }
+    if t.kind == 8 || t.kind == 10 || t.kind == 12 { depth += 1; }
+    else if t.kind == 9 || t.kind == 11 || t.kind == 13 { depth -= 1; }
+    i += 1;
+  }
+  return true;
+}
+
+#forall "drr_insert_str_sorted_order" (m: 0..<64) {
+  pool := [4]string.["d", "b", "a", "c"];
+  arr: [4]string;
+  n := 0;
+  for i: 0..<3 {
+    pick := (m >> (i * 2)) & 3;
+    #assert DRR_insert_str(arr[..], n, pool[pick]);
+    n += 1;
+  }
+  #assert !DRR_str_less(arr[1], arr[0]);
+  #assert !DRR_str_less(arr[2], arr[1]);
+}
+
+#test "drr_primitives_sha256_spans_and_sum_inventory" {
+  // Buffer helpers & integer / JSON formatting
+  b2: [2]u8;
+  wb := [1]DRR_Buf.[DRR_Buf.{buf = b2[..]}];
+  DRR_b_byte(wb[..], 65);
+  DRR_b_byte(wb[..], 66);
+  #assert !wb[0].overflow && wb[0].at == 2 && cast(string)b2[..] == "AB";
+  DRR_b_byte(wb[..], 67);
+  #assert wb[0].overflow && wb[0].at == 2;
+  DRR_b_byte(wb[..], 68);
+  #assert wb[0].overflow && wb[0].at == 2;
+
+  b3: [3]u8;
+  ws := [1]DRR_Buf.[DRR_Buf.{buf = b3[..]}];
+  DRR_b_str(ws[..], "xyz");
+  #assert !ws[0].overflow && ws[0].at == 3 && cast(string)b3[..] == "xyz";
+  DRR_b_str(ws[..], "q");
+  #assert ws[0].overflow && ws[0].at == 3;
+  DRR_b_str(ws[..], "");
+  #assert ws[0].overflow;
+
+  ibuf: [128]u8;
+  wi := [1]DRR_Buf.[DRR_Buf.{buf = ibuf[..]}];
+  DRR_b_int(wi[..], -2147483648);
+  DRR_b_byte(wi[..], 44);
+  DRR_b_int(wi[..], -1);
+  DRR_b_byte(wi[..], 44);
+  DRR_b_int(wi[..], 0);
+  DRR_b_byte(wi[..], 44);
+  DRR_b_int(wi[..], 9);
+  DRR_b_byte(wi[..], 44);
+  DRR_b_int(wi[..], 10);
+  #assert cast(string)ibuf[0..<wi[0].at] == "-2147483648,-1,0,9,10";
+
+  jbuf: [128]u8;
+  wj := [1]DRR_Buf.[DRR_Buf.{buf = jbuf[..]}];
+  jraw := [9]u8.[34, 92, 10, 0, 9, 26, 31, 32, 65];
+  DRR_b_json_str(wj[..], cast(string)jraw[..]);
+  #assert cast(string)jbuf[0..<wj[0].at] == "\"\\\"\\\\\\n\\u0000\\u0009\\u001a\\u001f A\"";
+
+  #assert DRR_str_less("a", "ab") && DRR_str_less("ab", "ac") && !DRR_str_less("ab", "ab") && !DRR_str_less("ab", "a") && !DRR_str_less("b", "a");
+  s1: [1]string;
+  #assert DRR_insert_str(s1[..], 0, "x") && s1[0] == "x" && !DRR_insert_str(s1[..], 1, "y");
+  s4: [4]string;
+  #assert DRR_insert_str(s4[..], 0, "d") && DRR_insert_str(s4[..], 1, "c") && DRR_insert_str(s4[..], 2, "b") && DRR_insert_str(s4[..], 3, "a");
+  #assert s4[0] == "a" && s4[1] == "b" && s4[2] == "c" && s4[3] == "d";
+  m2 := [2]DRR_ModEntry.[DRR_ModEntry.{name = "alpha"}, DRR_ModEntry.{name = "beta"}];
+  #assert DRR_find_mod(m2[..], 2, "alpha") == 0 && DRR_find_mod(m2[..], 2, "beta") == 1 && DRR_find_mod(m2[..], 2, "gamma") == -1;
+
+  // SHA-256 byte boundary (64-bit length top byte) & vectors: empty, "abc", 55B, 56B, 64B
+  #assert DRR_sha256_byte("a", 0, 64, 0x1122334455667788) == 97;
+  #assert DRR_sha256_byte("a", 1, 64, 0x1122334455667788) == 128;
+  #assert DRR_sha256_byte("a", 55, 64, 0x1122334455667788) == 0;
+  #assert DRR_sha256_byte("a", 56, 64, 0x1122334455667788) == 0x11;
+  #assert DRR_sha256_byte("a", 63, 64, 0x1122334455667788) == 0x88;
+  dig: [64]u8;
+  DRR_sha256_hex("", dig[..]);
+  #assert cast(string)dig[..] == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  DRR_sha256_hex("abc", dig[..]);
+  #assert cast(string)dig[..] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  DRR_sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", dig[..]);
+  #assert cast(string)dig[..] == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+  a64: [64]u8;
+  for i: 0..<64 { a64[i] = 97; }
+  DRR_sha256_hex(cast(string)a64[0..<55], dig[..]);
+  d55: [64]u8;
+  for i: 0..<64 { d55[i] = dig[i]; }
+  DRR_sha256_hex(cast(string)a64[..], dig[..]);
+  #assert cast(string)dig[..] == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb";
+  #assert cast(string)d55[..] != cast(string)dig[..];
+
+  // Units, generated regions, point mapping, unit_json, decl_id_json & span_json
+  empty_u: []DRR_UnitMeta;
+  empty_g: []DRR_GenRegion;
+  #assert DRR_unit_at(empty_u, empty_g, AG_Loc.{line = 2, column = 3, offset = 5}) == -1;
+  pt_empty := DRR_point_loc(empty_u, empty_g, AG_Loc.{line = 2, column = 3, offset = 5});
+  #assert pt_empty.line == 2 && pt_empty.column == 3 && pt_empty.offset == 5;
+
+  gens := [1]DRR_GenRegion.[DRR_GenRegion.{start = 100, end_offset = 120, directive = AG_Loc.{line = 4, column = 7, offset = 12}}];
+  #assert DRR_diag_loc(gens[..], AG_Loc.{offset = 99}).offset == 99;
+  #assert DRR_diag_loc(gens[..], AG_Loc.{offset = 100}).offset == 12;
+  #assert DRR_diag_loc(gens[..], AG_Loc.{offset = 119}).offset == 12;
+  #assert DRR_diag_loc(gens[..], AG_Loc.{offset = 120}).offset == 120;
+  #assert !DRR_is_generated(gens[..], AG_Loc.{offset = 99});
+  #assert DRR_is_generated(gens[..], AG_Loc.{offset = 100});
+  #assert DRR_is_generated(gens[..], AG_Loc.{offset = 119});
+  #assert !DRR_is_generated(gens[..], AG_Loc.{offset = 120});
+
+  ugap := [2]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/u0.coax", module_name = "m0", text = "abc\ndef", begin = 10, end_offset = 17, first_line = 3},
+    DRR_UnitMeta.{canonical = "/u1.coax", module_name = "", text = "xy", begin = 20, end_offset = 22, first_line = 10}
+  ];
+  #assert DRR_raw_unit_at(ugap[..], 9) == -1 && DRR_raw_unit_at(ugap[..], 10) == 0 && DRR_raw_unit_at(ugap[..], 16) == 0 && DRR_raw_unit_at(ugap[..], 17) == -1;
+  #assert DRR_raw_unit_at(ugap[..], 19) == -1 && DRR_raw_unit_at(ugap[..], 20) == 1 && DRR_raw_unit_at(ugap[..], 21) == 1 && DRR_raw_unit_at(ugap[..], 22) == -1;
+
+  // Point loc inside unit 0, at exact EOF of last unit (22), past EOF (23), empty last unit (20..20), and inverted (23..22)
+  pt0 := DRR_point_loc(ugap[..], empty_g, AG_Loc.{line = 4, column = 2, offset = 15});
+  #assert pt0.line == 2 && pt0.column == 2 && pt0.offset == 5;
+  pt_eof := DRR_point_loc(ugap[..], empty_g, AG_Loc.{line = 11, column = 3, offset = 22});
+  #assert pt_eof.line == 2 && pt_eof.column == 3 && pt_eof.offset == 2;
+  pt_past := DRR_point_loc(ugap[..], empty_g, AG_Loc.{line = 11, column = 3, offset = 23});
+  #assert pt_past.line == 11 && pt_past.offset == 23;
+
+  u_zlen := [1]DRR_UnitMeta.[DRR_UnitMeta.{canonical = "/z.coax", begin = 10, end_offset = 10, first_line = 5}];
+  pt_z := DRR_point_loc(u_zlen[..], empty_g, AG_Loc.{line = 6, column = 1, offset = 10});
+  #assert pt_z.line == 2 && pt_z.offset == 0;
+  u_inv := [1]DRR_UnitMeta.[DRR_UnitMeta.{canonical = "/bad.coax", begin = 11, end_offset = 10, first_line = 5}];
+  pt_inv := DRR_point_loc(u_inv[..], empty_g, AG_Loc.{line = 6, column = 1, offset = 10});
+  #assert pt_inv.line == 6 && pt_inv.offset == 10;
+
+  sp_buf: [512]u8;
+  wsp := [1]DRR_Buf.[DRR_Buf.{buf = sp_buf[..]}];
+  DRR_b_unit_json(wsp[..], ugap[..], empty_g, AG_Loc.{offset = 5});
+  DRR_b_byte(wsp[..], 44);
+  DRR_b_unit_json(wsp[..], ugap[..], empty_g, AG_Loc.{offset = 10});
+  DRR_b_byte(wsp[..], 44);
+  DRR_b_unit_json(wsp[..], ugap[..], empty_g, AG_Loc.{offset = 20});
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "null,\"/u0.coax\",\"/u1.coax\"";
+
+  wsp[0].at = 0;
+  DRR_b_decl_id_json(wsp[..], ugap[..], empty_g, 0, "f", AG_Loc.{offset = 5});
+  DRR_b_byte(wsp[..], 44);
+  DRR_b_decl_id_json(wsp[..], ugap[..], empty_g, 0, "f", AG_Loc.{offset = 20});
+  DRR_b_byte(wsp[..], 44);
+  DRR_b_decl_id_json(wsp[..], ugap[..], empty_g, 0, "", AG_Loc.{offset = 10});
+  DRR_b_byte(wsp[..], 44);
+  DRR_b_decl_id_json(wsp[..], ugap[..], empty_g, 0, "f", AG_Loc.{offset = 10});
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "null,null,null,\"coax.decl.v1:m0:proc:f\"";
+
+  // DRR_b_span_json boundaries: generated [100, 119], authored exact boundaries, and unavailable cases
+  wsp[0].at = 0;
+  DRR_b_span_json(wsp[..], ugap[..], gens[..], AG_Loc.{line = 9, column = 1, offset = 100}, 110);
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "\"span\":null,\"origin\":{\"directive\":\"#import_proto\",\"unit\":\"/u0.coax\",\"line\":2}";
+  wsp[0].at = 0;
+  DRR_b_span_json(wsp[..], ugap[..], gens[..], AG_Loc.{line = 9, column = 1, offset = 119}, 125);
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "\"span\":null,\"origin\":{\"directive\":\"#import_proto\",\"unit\":\"/u0.coax\",\"line\":2}";
+  wsp[0].at = 0;
+  DRR_b_span_json(wsp[..], ugap[..], gens[..], AG_Loc.{line = 9, column = 1, offset = 120}, 125);
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "\"span\":null,\"origin\":{\"unavailable\":\"no exact authored range is recorded for this declaration\"}";
+  wsp[0].at = 0;
+  DRR_b_span_json(wsp[..], ugap[..], empty_g, AG_Loc.{line = 3, column = 1, offset = 10}, 17);
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "\"span\":{\"start\":0,\"end\":7,\"start_line\":1,\"end_line\":2,\"sha256\":\"d53d6b91af7caf8fe3d8021f116270137c0079d579a1e16965da80c2ed138ffb\"},\"origin\":\"authored\"";
+  wsp[0].at = 0;
+  DRR_b_span_json(wsp[..], ugap[..], empty_g, AG_Loc.{line = 3, column = 2, offset = 11}, 17);
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "\"span\":{\"start\":1,\"end\":7,\"start_line\":1,\"end_line\":2,\"sha256\":\"01d5de77acb9a71ad089169d8b30b4de621ccb6db850b4972ab964b4406ceae5\"},\"origin\":\"authored\"";
+  wsp[0].at = 0;
+  DRR_b_span_json(wsp[..], ugap[..], empty_g, AG_Loc.{line = 3, column = 1, offset = 10}, 10);
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "\"span\":null,\"origin\":{\"unavailable\":\"no exact authored range is recorded for this declaration\"}";
+  wsp[0].at = 0;
+  DRR_b_span_json(wsp[..], ugap[..], empty_g, AG_Loc.{line = 3, column = 1, offset = 10}, 18);
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "\"span\":null,\"origin\":{\"unavailable\":\"no exact authored range is recorded for this declaration\"}";
+  u_short := [1]DRR_UnitMeta.[DRR_UnitMeta.{canonical = "/s.coax", text = "ab", begin = 10, end_offset = 20, first_line = 1}];
+  wsp[0].at = 0;
+  DRR_b_span_json(wsp[..], u_short[..], empty_g, AG_Loc.{line = 1, column = 1, offset = 9}, 11);
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "\"span\":null,\"origin\":{\"unavailable\":\"no exact authored range is recorded for this declaration\"}";
+  wsp[0].at = 0;
+  DRR_b_span_json(wsp[..], u_short[..], empty_g, AG_Loc.{line = 1, column = 1, offset = 10}, 13);
+  #assert cast(string)sp_buf[0..<wsp[0].at] == "\"span\":null,\"origin\":{\"unavailable\":\"no exact authored range is recorded for this declaration\"}";
+}
+
+
+#test "drr_legacy_sum_inventory_exhaustive" {
+  ns: [32]AG_Node;
+  ts: [10]AG_Type;
+  seen: [10]bool;
+  // Poison index 0 with sum markers to prove <= 0 / > 0 guards never read index 0!
+  ts[0] = AG_Type.{kind = AG_KIND_UNION};
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_SUM, head = 1, a = 1, loc = AG_Loc.{line = 99}};
+
+  // Index 1 is used directly as a witness and chain starter to kill 0->1 mutations!
+  ts[1] = AG_Type.{kind = AG_KIND_UNION};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER};
+  ts[3] = AG_Type.{kind = AG_KIND_RESULT};
+  ts[4] = AG_Type.{kind = AG_KIND_OPTIONAL};
+  ts[5] = AG_Type.{kind = AG_KIND_ARRAY, elem = 3};
+  ts[6] = AG_Type.{kind = AG_KIND_VIEW, elem = 4};
+  ts[7] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+
+  // Pre-fill seen with true to verify DRR_legacy_sum_proc resets seen[0..<count] (including seen[1]!)
+  for i: 0..<10 { seen[i] = true; }
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, type = 1, loc = AG_Loc.{line = 10}};
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 0, seen[..]).found;
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], -1, seen[..]).found;
+  for i: 0..<10 { seen[i] = true; }
+  w1 := DRR_legacy_sum_proc(ns[..], ts[..], 1, seen[..]);
+  #assert w1.found && w1.loc.line == 10;
+
+  // Bounds & decl==0 struct & multi-field recursive struct (f=1 -> next=2)
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, type = 10, loc = AG_Loc.{line = 10}};
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 1, seen[..]).found;
+  ns[1].type = -1;
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 1, seen[..]).found;
+  ns[1].type = 7;
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 1, seen[..]).found;
+
+  // Struct decl 3: field 1 (self cycle ts[8]) -> field 4 (ts[1] union)
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, type = 8, next = 4, loc = AG_Loc.{line = 11}};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, head = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, type = 1, loc = AG_Loc.{line = 12}};
+  ts[8] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, type = 8, loc = AG_Loc.{line = 13}};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 12;
+  ns[2].type = 5;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 13;
+  ns[2].type = 6;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 13;
+
+  // Type syntax: nid=1, n.b, n.a=0 vs n.a=1, TYPE_PARAM skipped, TYPE_NAMED arg chain (type + expr)
+  ns[1] = AG_Node.{kind = AG_TAG_TYPE_OPTIONAL, loc = AG_Loc.{line = 21}};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, type = 2, a = 1};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 21;
+  ns[5] = AG_Node.{kind = AG_TAG_TYPE_ARRAY, a = 0, b = 1};
+  ns[2].a = 5;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 21;
+  ns[5] = AG_Node.{kind = AG_TAG_TYPE_ARRAY, a = 0, b = 0};
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).found;
+
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_SUM, loc = AG_Loc.{line = 22}};
+  ns[5] = AG_Node.{kind = AG_TAG_TYPE_ARRAY, a = 1, b = 0};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 22;
+  ns[6] = AG_Node.{kind = AG_TAG_TYPE_PARAM, loc = AG_Loc.{line = 23}};
+  ns[5].a = 6;
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).found;
+
+  ns[7] = AG_Node.{kind = AG_TAG_TYPE_NAMED, name = "Result", loc = AG_Loc.{line = 24}};
+  ns[5] = AG_Node.{kind = AG_TAG_TYPE_HOLE, next = 7};
+  ns[8] = AG_Node.{kind = AG_TAG_TYPE_NAMED, name = "Box", head = 5};
+  ns[2].a = 8;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 24;
+  ns[5].next = 1;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 22;
+
+  // Proc params (pa=1 -> next=9) and contracts (cc=1 -> next=9)
+  ns[2].a = 0;
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, type = 1, loc = AG_Loc.{line = 25}};
+  ns[2].head = 1;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 25;
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, type = 2, next = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_PARAM, type = 2, a = 7};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 24;
+  ns[2].head = 0;
+
+  ns[1] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 2};
+  ns[9] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, loc = AG_Loc.{line = 26}};
+  ns[1].next = 9;
+  ns[2].contract_head = 1;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 26;
+  ns[2].contract_head = 0;
+
+  // Expr children: eid=1, e.type, e.d, e.a, e.b, e.c, head arg (1) -> field_init
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_OLD, type = 1, loc = AG_Loc.{line = 27}};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 1};
+  ns[2].b = 12;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 27;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 2, d = 7};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 24;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 2, a = 11};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 26;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 2, b = 11};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 26;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 2, c = 11};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 26;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, loc = AG_Loc.{line = 28}};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 2, head = 1};
+  ns[12].a = 13;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 28;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 2, next = 14};
+  ns[14] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 11};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 26;
+
+  // Stmt children: sid=1, s.type, s.a, s.b, BLOCK head=1, PARALLEL_FOR head & d, IF c & d, VAR/ASSIGN non-stmt c/d
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_EACH, type = 1, loc = AG_Loc.{line = 29}};
+  ns[2].b = 1;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 29;
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_RANGE, type = 2, a = 10, b = 11};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 26;
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_SWITCH, loc = AG_Loc.{line = 30}};
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 10, next = 15};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 1};
+  ns[2].b = 16;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 30;
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, head = 15};
+  ns[2].b = 17;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 30;
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 0, d = 11};
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 26;
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_IF, c = 15, d = 0};
+  ns[2].b = 18;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 30;
+  // STMT_VAR with clean type_expr (whose .c=15 would trap if mis-walked as stmt) & STMT_ASSIGN with clean target (whose .d=0, .c=10)
+  ns[19] = AG_Node.{kind = AG_TAG_TYPE_HOLE, c = 15};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 2, c = 15, d = 19};
+  ns[2].b = 20;
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).found;
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, type = 2, c = 10, d = 15};
+  ns[2].b = 21;
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).found;
+  ns[21].c = 11;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 2, seen[..]).loc.line == 26;
+
+  // DRR_legacy_sum_file across every list & chain (including seen reset!)
+  ns[2].b = 0;
+  ns[2].type = 1;
+  ns[2].loc = AG_Loc.{line = 40};
+  one2 := [1]int.[2];
+  for i: 0..<10 { seen[i] = true; }
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{procs = one2[..]}, seen[..]).loc.line == 40;
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{generics = one2[..]}, seen[..]).loc.line == 40;
+
+  // Structs & generic_structs field chains (1 -> 22) and invariant chains (1 -> 23)
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, type = 2, next = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_FIELD, type = 1, loc = AG_Loc.{line = 41}};
+  ns[24] = AG_Node.{kind = AG_TAG_STRUCT, head = 1};
+  one24 := [1]int.[24];
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{structs = one24[..]}, seen[..]).loc.line == 41;
+  ns[22] = AG_Node.{kind = AG_TAG_FIELD, type = 2, a = 7};
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{structs = one24[..]}, seen[..]).loc.line == 24;
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{generic_structs = one24[..]}, seen[..]).loc.line == 24;
+  ns[22] = AG_Node.{kind = AG_TAG_FIELD, type = 2, b = 11};
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{structs = one24[..]}, seen[..]).loc.line == 26;
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{generic_structs = one24[..]}, seen[..]).loc.line == 26;
+
+  ns[24].head = 0;
+  ns[1] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10, next = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 11};
+  ns[24].contract_head = 1;
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{structs = one24[..]}, seen[..]).loc.line == 26;
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{generic_structs = one24[..]}, seen[..]).loc.line == 26;
+
+  // Constants, checks (a=0 vs a=1), unions, assertions
+  ns[25] = AG_Node.{kind = AG_TAG_CONSTANT, a = 11};
+  one25 := [1]int.[25];
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{constants = one25[..]}, seen[..]).loc.line == 26;
+
+  ns[0] = AG_Node.{kind = AG_TAG_PROC, type = 1, loc = AG_Loc.{line = 99}};
+  ns[26] = AG_Node.{kind = AG_TAG_CHECK, a = 0};
+  one26 := [1]int.[26];
+  #assert !DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{checks = one26[..]}, seen[..]).found;
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, type = 1, loc = AG_Loc.{line = 42}};
+  ns[26].a = 1;
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{checks = one26[..]}, seen[..]).loc.line == 42;
+
+  ns[27] = AG_Node.{kind = AG_TAG_UNION, loc = AG_Loc.{line = 43}};
+  one27 := [1]int.[27];
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{unions = one27[..]}, seen[..]).loc.line == 43;
+  one11 := [1]int.[11];
+  #assert DRR_legacy_sum_file(ns[..], ts[..], DRR_Lists.{assertions = one11[..]}, seen[..]).loc.line == 26;
+}
+
+#test "drr_declarations_report_exact" {
+  u0_txt := "Vec :: struct {}\nColor :: enum {}\n";
+  u1_txt := "K :: 1;\nf :: () {}\n";
+  u2_txt := "leg :: () {}\n";
+  units := [3]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/m/a.coax", module_name = "mod.a", text = u0_txt, begin = 0, end_offset = 34, first_line = 1, claims = true},
+    DRR_UnitMeta.{canonical = "/m/b.coax", module_name = "mod.b", text = u1_txt, begin = 34, end_offset = 53, first_line = 3, claims = false},
+    DRR_UnitMeta.{canonical = "/m/u.coax", module_name = "", text = u2_txt, begin = 53, end_offset = 66, first_line = 5, claims = false}
+  ];
+  gens := [1]DRR_GenRegion.[DRR_GenRegion.{start = 100, end_offset = 120, directive = AG_Loc.{line = 3, column = 1, offset = 35}}];
+  target := DRR_Target.{
+    name = "native-lp64", data_model = "LP64", calling_convention = "c",
+    pointer_size = 8, pointer_align = 8, count_size = 8, count_align = 8, view_size = 16, view_align = 8
+  };
+  scalars := [2]DRR_Scalar.[
+    DRR_Scalar.{type_name = "bool", size = 1, align = 1},
+    DRR_Scalar.{type_name = "int", size = 8, align = 8}
+  ];
+
+  ns: [44]AG_Node;
+  ts: [8]AG_Type;
+  // Poison index 0 to ensure <= 0 / > 0 guards never dereference index 0!
+  ts[0] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 6, constant = 5, name = "bad0", loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+
+  ts[1] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER};
+  ts[3] = AG_Type.{kind = AG_KIND_ENUM, decl = 4};
+  ts[4] = AG_Type.{kind = AG_KIND_ARRAY, elem = 1};
+  ts[5] = AG_Type.{kind = AG_KIND_VIEW, elem = 3};
+  ts[6] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+  ts[7] = AG_Type.{kind = AG_KIND_ENUM, decl = 0};
+
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "Vec", head = 11, contract_head = 14, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 16};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "InstS", origin = 1, head = 11, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 16};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Box", loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 16};
+  ns[4] = AG_Node.{kind = AG_TAG_ENUM, name = "Color", head = 17, loc = AG_Loc.{line = 2, column = 1, offset = 17}, end_offset = 33};
+  ns[5] = AG_Node.{kind = AG_TAG_CONSTANT, name = "K", type = 4, a = 19, loc = AG_Loc.{line = 3, column = 1, offset = 34}, end_offset = 41};
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "f", type = 1, head = 21, ref_of = 23, contract_head = 24, b = 25, loc = AG_Loc.{line = 4, column = 1, offset = 42}, end_offset = 52};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "leg", type = 2, ref_of = 42, loc = AG_Loc.{line = 5, column = 1, offset = 53}, end_offset = 65};
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "gen_p", type = 2, loc = AG_Loc.{line = 9, column = 1, offset = 105}, end_offset = 115};
+  ns[9] = AG_Node.{kind = AG_TAG_PROC, name = "inst_f", origin = 6, b = 25, loc = AG_Loc.{line = 4, column = 1, offset = 42}, end_offset = 52};
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "g_proc", loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 0};
+
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, type = 5, b = 0, loc = AG_Loc.{line = 1, column = 8, offset = 7}, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, type = 6, b = 13, loc = AG_Loc.{line = 1, column = 9, offset = 8}};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 5, loc = AG_Loc.{line = 3, column = 6, offset = 39}};
+  ns[14] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 0, next = 15};
+  ns[15] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 7, loc = AG_Loc.{line = 4, column = 2, offset = 43}};
+  ns[17] = AG_Node.{kind = AG_TAG_MEMBER, a = 0, next = 18};
+  ns[18] = AG_Node.{kind = AG_TAG_MEMBER, a = 13};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 1, head = 20, loc = AG_Loc.{line = 3, column = 6, offset = 39}};
+  ns[20] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 13};
+  ns[21] = AG_Node.{kind = AG_TAG_PARAM, type = 7, loc = AG_Loc.{line = 4, column = 5, offset = 46}, next = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_PARAM, type = 3, loc = AG_Loc.{line = 4, column = 6, offset = 47}};
+  ns[23] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 6, loc2 = AG_Loc.{line = 4, column = 9, offset = 50}};
+  ns[24] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 13};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 26};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 1, a = 27, c = 35, d = 35, loc = AG_Loc.{line = 4, column = 2, offset = 43}, next = 32};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 3, a = 28, loc = AG_Loc.{line = 4, column = 2, offset = 43}};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 1, a = 29, b = 30, c = 31, loc = AG_Loc.{line = 4, column = 2, offset = 43}};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 1, loc = AG_Loc.{line = 4, column = 2, offset = 43}};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_SLICE, type = 3, loc = AG_Loc.{line = 4, column = 2, offset = 43}};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 3, loc = AG_Loc.{line = 4, column = 2, offset = 43}};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_RANGE, type = 3, a = 33, b = 34, c = 35, loc = AG_Loc.{line = 4, column = 3, offset = 44}, next = 36};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, loc = AG_Loc.{line = 4, column = 3, offset = 44}};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_FIELD, type = 1, loc = AG_Loc.{line = 4, column = 3, offset = 44}};
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_EACH, type = 1, loc = AG_Loc.{line = 4, column = 4, offset = 45}};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, type = 1, c = 13, d = 35, a = 37, loc = AG_Loc.{line = 4, column = 5, offset = 46}, next = 38};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0, head = 13, loc = AG_Loc.{line = 4, column = 5, offset = 46}};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_IF, type = 1, c = 39, d = 40, loc = AG_Loc.{line = 4, column = 6, offset = 47}};
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, type = 1, c = 0, d = 13, head = 35, loc = AG_Loc.{line = 4, column = 6, offset = 47}};
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_EXPR, type = 1, a = 41, loc = AG_Loc.{line = 4, column = 7, offset = 48}};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 0, loc = AG_Loc.{line = 4, column = 7, offset = 48}};
+  ns[42] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 0};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 1, loc = AG_Loc.{line = 4, column = 7, offset = 48}};
+
+  s_list := [2]int.[1, 2];
+  gs_list := [1]int.[3];
+  e_list := [1]int.[4];
+  c_list := [1]int.[5];
+  p_list := [4]int.[6, 7, 8, 9];
+  gp_list := [1]int.[10];
+  lists := DRR_Lists.{
+    structs = s_list[..], generic_structs = gs_list[..], enums = e_list[..],
+    constants = c_list[..], procs = p_list[..], generics = gp_list[..]
+  };
+
+  out: [16384]u8;
+  dr := DRR_declarations_report(ns[..], ts[..], units[..], gens[..], lists, target, scalars[..], out[..]);
+  #assert !dr.overflow;
+  want_decl := "{\"schema\":\"coax.declarations.v1\",\"units\":[{\"path\":\"/m/a.coax\",\"module\":\"mod.a\",\"claims\":true},{\"path\":\"/m/b.coax\",\"module\":\"mod.b\",\"claims\":false},{\"path\":\"/m/u.coax\",\"module\":null,\"claims\":false}],\"declarations\":[{\"kind\":\"struct\",\"name\":\"Vec\",\"id\":\"coax.decl.v1:mod.a:struct:Vec\",\"unit\":\"/m/a.coax\",\"line\":1,\"generated\":false,\"span\":{\"start\":0,\"end\":16,\"start_line\":1,\"end_line\":1,\"sha256\":\"d64888552999aca407ad6ee2eb074e844f1f1bc3a755102ffd2b49556a07678a\"},\"origin\":\"authored\"},{\"kind\":\"struct\",\"name\":\"Box\",\"id\":\"coax.decl.v1:mod.a:struct:Box\",\"unit\":\"/m/a.coax\",\"line\":1,\"generated\":false,\"span\":{\"start\":0,\"end\":16,\"start_line\":1,\"end_line\":1,\"sha256\":\"d64888552999aca407ad6ee2eb074e844f1f1bc3a755102ffd2b49556a07678a\"},\"origin\":\"authored\"},{\"kind\":\"enum\",\"name\":\"Color\",\"id\":\"coax.decl.v1:mod.a:enum:Color\",\"unit\":\"/m/a.coax\",\"line\":2,\"generated\":false,\"span\":{\"start\":17,\"end\":33,\"start_line\":2,\"end_line\":2,\"sha256\":\"3224beadc9d0ee207230b2330f653a487b0502b6d2271c16c81e8756731acc6a\"},\"origin\":\"authored\"},{\"kind\":\"const\",\"name\":\"K\",\"id\":\"coax.decl.v1:mod.b:const:K\",\"unit\":\"/m/b.coax\",\"line\":1,\"generated\":false,\"span\":{\"start\":0,\"end\":7,\"start_line\":1,\"end_line\":1,\"sha256\":\"913ad65772259edd9c8e4d44dbf28dd24e185320be4ae4fce93cc6e1bc04dfbb\"},\"origin\":\"authored\"},{\"kind\":\"proc\",\"name\":\"f\",\"id\":\"coax.decl.v1:mod.b:proc:f\",\"unit\":\"/m/b.coax\",\"line\":2,\"generated\":false,\"span\":{\"start\":8,\"end\":18,\"start_line\":2,\"end_line\":2,\"sha256\":\"b79ef2f08cabab3f583c76a04d44e6930d5777b1010fb9a8b351f2e76404bd29\"},\"origin\":\"authored\"},{\"kind\":\"proc\",\"name\":\"leg\",\"id\":null,\"unit\":\"/m/u.coax\",\"line\":1,\"generated\":false,\"span\":{\"start\":0,\"end\":12,\"start_line\":1,\"end_line\":1,\"sha256\":\"b745e549d56a26643cd8bf84839f13d62835ce8a39c72d9866aa114c67b6b139\"},\"origin\":\"authored\"},{\"kind\":\"proc\",\"name\":\"gen_p\",\"id\":\"coax.decl.v1:mod.b:proc:gen_p\",\"unit\":\"/m/b.coax\",\"line\":1,\"generated\":true,\"span\":null,\"origin\":{\"directive\":\"#import_proto\",\"unit\":\"/m/b.coax\",\"line\":1}},{\"kind\":\"proc\",\"name\":\"g_proc\",\"id\":\"coax.decl.v1:mod.a:proc:g_proc\",\"unit\":\"/m/a.coax\",\"line\":1,\"generated\":false,\"span\":null,\"origin\":{\"unavailable\":\"no exact authored range is recorded for this declaration\"}}],\"references\":[{\"from\":\"coax.decl.v1:mod.a:struct:Vec\",\"to\":\"coax.decl.v1:mod.a:enum:Color\",\"kind\":\"enum\",\"name\":\"Color\",\"unit\":\"/m/a.coax\",\"line\":1},{\"from\":\"coax.decl.v1:mod.a:struct:Vec\",\"to\":\"coax.decl.v1:mod.b:const:K\",\"kind\":\"const\",\"name\":\"K\",\"unit\":\"/m/b.coax\",\"line\":1},{\"from\":\"coax.decl.v1:mod.a:struct:Vec\",\"to\":null,\"kind\":\"proc\",\"name\":\"leg\",\"unit\":\"/m/b.coax\",\"line\":2},{\"from\":\"coax.decl.v1:mod.a:enum:Color\",\"to\":\"coax.decl.v1:mod.b:const:K\",\"kind\":\"const\",\"name\":\"K\",\"unit\":\"/m/b.coax\",\"line\":1},{\"from\":\"coax.decl.v1:mod.b:const:K\",\"to\":\"coax.decl.v1:mod.a:struct:Vec\",\"kind\":\"struct\",\"name\":\"Vec\",\"unit\":\"/m/b.coax\",\"line\":1},{\"from\":\"coax.decl.v1:mod.b:const:K\",\"to\":\"coax.decl.v1:mod.a:struct:Vec\",\"kind\":\"struct\",\"name\":\"Vec\",\"unit\":\"/m/b.coax\",\"line\":1},{\"from\":\"coax.decl.v1:mod.b:const:K\",\"to\":\"coax.decl.v1:mod.b:const:K\",\"kind\":\"const\",\"name\":\"K\",\"unit\":\"/m/b.coax\",\"line\":1},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.a:enum:Color\",\"kind\":\"enum\",\"name\":\"Color\",\"unit\":\"/m/b.coax\",\"line\":2},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.a:struct:Vec\",\"kind\":\"struct\",\"name\":\"Vec\",\"unit\":\"/m/b.coax\",\"line\":2},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.b:proc:f\",\"kind\":\"proc\",\"name\":\"f\",\"unit\":\"/m/b.coax\",\"line\":2},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.b:const:K\",\"kind\":\"const\",\"name\":\"K\",\"unit\":\"/m/b.coax\",\"line\":1},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.a:struct:Vec\",\"kind\":\"struct\",\"name\":\"Vec\",\"unit\":\"/m/b.coax\",\"line\":2},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.a:enum:Color\",\"kind\":\"enum\",\"name\":\"Color\",\"unit\":\"/m/b.coax\",\"line\":2},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.a:struct:Vec\",\"kind\":\"struct\",\"name\":\"Vec\",\"unit\":\"/m/b.coax\",\"line\":2},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.a:enum:Color\",\"kind\":\"enum\",\"name\":\"Color\",\"unit\":\"/m/b.coax\",\"line\":2},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.a:enum:Color\",\"kind\":\"enum\",\"name\":\"Color\",\"unit\":\"/m/b.coax\",\"line\":2},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.a:struct:Vec\",\"kind\":\"struct\",\"name\":\"Vec\",\"unit\":\"/m/b.coax\",\"line\":2},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.b:const:K\",\"kind\":\"const\",\"name\":\"K\",\"unit\":\"/m/b.coax\",\"line\":1},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.b:const:K\",\"kind\":\"const\",\"name\":\"K\",\"unit\":\"/m/b.coax\",\"line\":1},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.b:const:K\",\"kind\":\"const\",\"name\":\"K\",\"unit\":\"/m/b.coax\",\"line\":1},{\"from\":\"coax.decl.v1:mod.b:proc:f\",\"to\":\"coax.decl.v1:mod.a:struct:Vec\",\"kind\":\"struct\",\"name\":\"Vec\",\"unit\":\"/m/b.coax\",\"line\":2}],\"target\":{\"name\":\"native-lp64\",\"data_model\":\"LP64\",\"pointer\":{\"size\":8,\"align\":8},\"count\":{\"size\":8,\"align\":8},\"view\":{\"size\":16,\"align\":8},\"scalars\":[{\"type\":\"bool\",\"size\":1,\"align\":1},{\"type\":\"int\",\"size\":8,\"align\":8}],\"calling_convention\":\"c\"}}\n";
+  #assert cast(string)out[0..<dr.written] == want_decl;
+
+  // Direct DRR_ref_type / DRR_ref_expr / DRR_ref_stmt bounds & index-1 checks
+  rb: [512]u8;
+  rw := [1]DRR_Buf.[DRR_Buf.{buf = rb[..]}];
+  rf := [1]bool.[true];
+  DRR_ref_type(rw[..], rf[..], ns[..], ts[..], units[..], gens[..], 0, 6, 0, AG_Loc.{line = 1, offset = 0});
+  DRR_ref_type(rw[..], rf[..], ns[..], ts[..], units[..], gens[..], 0, 6, -1, AG_Loc.{line = 1, offset = 0});
+  DRR_ref_type(rw[..], rf[..], ns[..], ts[..], units[..], gens[..], 0, 6, 8, AG_Loc.{line = 1, offset = 0});
+  DRR_ref_expr(rw[..], rf[..], ns[..], ts[..], units[..], gens[..], 0, 6, 0);
+  DRR_ref_expr(rw[..], rf[..], ns[..], ts[..], units[..], gens[..], 0, 6, 43);
+  DRR_ref_stmt(rw[..], rf[..], ns[..], ts[..], units[..], gens[..], 0, 6, 0);
+  #assert rw[0].at == 0;
+
+  // Node/target at index 1 in DRR_ref_expr & DRR_ref_stmt
+  ns[1] = AG_Node.{kind = AG_TAG_CONSTANT, name = "C1", loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 1, loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  DRR_ref_expr(rw[..], rf[..], ns[..], ts[..], units[..], gens[..], 0, 6, 2);
+  #assert rw[0].at > 0;
+  rw[0].at = 0; rf[0] = true;
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "p1", loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  DRR_ref_expr(rw[..], rf[..], ns[..], ts[..], units[..], gens[..], 0, 6, 2);
+  #assert rw[0].at > 0;
+  rw[0].at = 0; rf[0] = true;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 6, loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0, head = 1, loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  DRR_ref_expr(rw[..], rf[..], ns[..], ts[..], units[..], gens[..], 0, 6, 2);
+  #assert rw[0].at > 0;
+  rw[0].at = 0; rf[0] = true;
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 16};
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 1};
+  DRR_ref_stmt(rw[..], rf[..], ns[..], ts[..], units[..], gens[..], 0, 6, 2);
+  #assert rw[0].at > 0;
+
+  tiny: [16]u8;
+  #assert DRR_declarations_report(ns[..], ts[..], units[..], gens[..], lists, target, scalars[..], tiny[..]).overflow;
+}
+
+#test "drr_modules_report_exact" {
+  u0_txt := "Vec :: struct {}\n";
+  u1_txt := "V2 :: 2;\n";
+  u2_txt := "M1 :: 0;\n";
+  u3_txt := "leg :: () {}\n";
+  u4_txt := "A1 :: 1;\n";
+  u5_txt := "leg2 :: 3;\n";
+  sh0: [64]u8; sh1: [64]u8; sh2: [64]u8; sh3: [64]u8; sh4: [64]u8; sh5: [64]u8; dsh: [64]u8;
+  DRR_sha256_hex(u0_txt, sh0[..]);
+  DRR_sha256_hex(u1_txt, sh1[..]);
+  DRR_sha256_hex(u2_txt, sh2[..]);
+  DRR_sha256_hex(u3_txt, sh3[..]);
+  DRR_sha256_hex(u4_txt, sh4[..]);
+  DRR_sha256_hex(u5_txt, sh5[..]);
+  DRR_sha256_hex("proto-bytes", dsh[..]);
+
+  units := [6]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/m/z.coax", module_name = "mod.z", text = u0_txt, sha256 = cast(string)sh0[..], begin = 0, end_offset = 17, first_line = 1, claims = true, load_offset = 0, load_count = 3, export_offset = 0, export_count = 2},
+    DRR_UnitMeta.{canonical = "/m/z2.coax", module_name = "mod.z", text = u1_txt, sha256 = cast(string)sh1[..], begin = 17, end_offset = 26, first_line = 2, claims = false, load_offset = 3, load_count = 0, export_offset = 2, export_count = 1},
+    DRR_UnitMeta.{canonical = "/m/m.coax", module_name = "mod.m", text = u2_txt, sha256 = cast(string)sh2[..], begin = 26, end_offset = 35, first_line = 3, claims = true, load_offset = 3, load_count = 1, export_offset = 3, export_count = 0},
+    DRR_UnitMeta.{canonical = "/m/u1.coax", module_name = "", text = u3_txt, sha256 = cast(string)sh3[..], begin = 35, end_offset = 48, first_line = 4, claims = false, load_offset = 4, load_count = 1, export_offset = 3, export_count = 0},
+    DRR_UnitMeta.{canonical = "/m/a.coax", module_name = "mod.a", text = u4_txt, sha256 = cast(string)sh4[..], begin = 48, end_offset = 57, first_line = 5, claims = true, load_offset = 5, load_count = 0, export_offset = 3, export_count = 0},
+    DRR_UnitMeta.{canonical = "/m/u2.coax", module_name = "", text = u5_txt, sha256 = cast(string)sh5[..], begin = 57, end_offset = 68, first_line = 6, claims = false, load_offset = 5, load_count = 1, export_offset = 3, export_count = 0}
+  ];
+  // u0 loads u1 (same mod.z), u3, u3 (duplicate seen); u2 loads u4 (mod.a); u3 loads u5; u5 loads u2 (mod.m)
+  uloads := [6]int.[1, 3, 3, 4, 5, 2];
+  uexps := [3]string.["Vec", "Alpha", "Beta"];
+  gens := [3]DRR_GenRegion.[
+    DRR_GenRegion.{start = 100, end_offset = 120, directive = AG_Loc.{line = 1, column = 1, offset = 5}},
+    DRR_GenRegion.{start = 130, end_offset = 140, directive = AG_Loc.{line = 4, column = 1, offset = 36}},
+    DRR_GenRegion.{start = 150, end_offset = 160, directive = AG_Loc.{line = 9, column = 1, offset = 200}}
+  ];
+  dpaths := [1]string.["/m/msg.desc"];
+  dshas := [1]string.[cast(string)dsh[..]];
+  target := DRR_Target.{
+    name = "native-lp64", data_model = "LP64", calling_convention = "c",
+    pointer_size = 8, pointer_align = 8, count_size = 8, count_align = 8, view_size = 16, view_align = 8
+  };
+  scalars := [1]DRR_Scalar.[DRR_Scalar.{type_name = "int", size = 8, align = 8}];
+
+  ns: [12]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, name = "Vec", loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 16};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "InstS", origin = 1, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 16};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "Box", loc = AG_Loc.{line = 5, column = 1, offset = 48}, end_offset = 56};
+  ns[4] = AG_Node.{kind = AG_TAG_ENUM, name = "Color", loc = AG_Loc.{line = 4, column = 1, offset = 35}, end_offset = 47};
+  ns[5] = AG_Node.{kind = AG_TAG_CONSTANT, name = "V2", loc = AG_Loc.{line = 2, column = 1, offset = 17}, end_offset = 25};
+  ns[6] = AG_Node.{kind = AG_TAG_PROC, name = "gen_z", loc = AG_Loc.{line = 9, column = 1, offset = 105}, end_offset = 115};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, name = "gen_leg", loc = AG_Loc.{line = 9, column = 1, offset = 135}, end_offset = 138};
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "inst_p", origin = 6, loc = AG_Loc.{line = 9, column = 1, offset = 105}, end_offset = 115};
+  ns[9] = AG_Node.{kind = AG_TAG_PROC, name = "g_leg", loc = AG_Loc.{line = 6, column = 1, offset = 57}, end_offset = 67};
+
+  s_list := [2]int.[1, 2];
+  gs_list := [1]int.[3];
+  e_list := [1]int.[4];
+  c_list := [1]int.[5];
+  p_list := [3]int.[6, 7, 8];
+  gp_list := [1]int.[9];
+  lists := DRR_Lists.{
+    structs = s_list[..], generic_structs = gs_list[..], enums = e_list[..],
+    constants = c_list[..], procs = p_list[..], generics = gp_list[..]
+  };
+
+  mods: [6]DRR_ModEntry;
+  seen_u: [6]bool;
+  own_s: [8]string;
+  dep_s: [8]string;
+  row_s: [8]string;
+  // Exact total dependency rows across all 3 modules: mod.a(0) + mod.m(1) + mod.z(4) = 5!
+  pool5: [5]string;
+  rev_b: [2048]u8;
+  ar_b: [8192]u8;
+  out: [16384]u8;
+  for i: 0..<6 { seen_u[i] = true; }
+  ws := DRR_ModScratch.{
+    mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep_s[..],
+    rows = row_s[..], row_pool = pool5[..], rev_buf = rev_b[..], arena = ar_b[..]
+  };
+  mr := DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 100000, ws, out[..]);
+  #assert !mr.overflow;
+  want_mod := "{\"schema\":\"coax.modules.v1\",\"profile\":{\"execution_profile\":\"checked\",\"run_steps\":100000},\"modules\":[{\"id\":\"mod.a\",\"owner_unit\":\"/m/a.coax\",\"members\":[{\"path\":\"/m/a.coax\",\"sha256\":\"981b0bc67a2474bf6f4d20b069876ad8aab39debaf05d5ac8f3b16fea39ef9bd\"}],\"exports\":null,\"content_revision\":\"4014c6a2a73523ba177961eadd2517dfa7d43e373ebb679a78f39853a21c8722\",\"dependencies\":[],\"revision\":\"371f2c5081d48519c09fe932eaa55b867ab1b69118bd57ecc65a23725350bc55\"},{\"id\":\"mod.m\",\"owner_unit\":\"/m/m.coax\",\"members\":[{\"path\":\"/m/m.coax\",\"sha256\":\"e1aaf15ebaee781ed0f4daf72ec920e93195a65ca2ac48234d090cea7e71efd1\"}],\"exports\":null,\"content_revision\":\"c9ecfc41749621d30019ccf3286bdd6a88f00adfa934860e38aa6cc33b3ae35b\",\"dependencies\":[{\"module\":\"mod.m\"";
+  _ = want_mod;
+  want_full := "{\"schema\":\"coax.modules.v1\",\"profile\":{\"execution_profile\":\"checked\",\"run_steps\":100000},\"modules\":[{\"id\":\"mod.a\",\"owner_unit\":\"/m/a.coax\",\"members\":[{\"path\":\"/m/a.coax\",\"sha256\":\"981b0bc67a2474bf6f4d20b069876ad8aab39debaf05d5ac8f3b16fea39ef9bd\"}],\"exports\":null,\"content_revision\":\"4014c6a2a73523ba177961eadd2517dfa7d43e373ebb679a78f39853a21c8722\",\"dependencies\":[],\"revision\":\"371f2c5081d48519c09fe932eaa55b867ab1b69118bd57ecc65a23725350bc55\"},{\"id\":\"mod.m\",\"owner_unit\":\"/m/m.coax\",\"members\":[{\"path\":\"/m/m.coax\",\"sha256\":\"e1aaf15ebaee781ed0f4daf72ec920e93195a65ca2ac48234d090cea7e71efd1\"}],\"exports\":null,\"content_revision\":\"c9ecfc41749621d30019ccf3286bdd6a88f00adfa934860e38aa6cc33b3ae35b\",\"dependencies\":[{\"module\":\"mod.a\",\"revision\":\"371f2c5081d48519c09fe932eaa55b867ab1b69118bd57ecc65a23725350bc55\"}],\"revision\":\"8485682ffc2c73537f2c67a5cb857463138b674ae2270ed189dc504c4f8e3f20\"},{\"id\":\"mod.z\",\"owner_unit\":\"/m/z.coax\",\"members\":[{\"path\":\"/m/z.coax\",\"sha256\":\"6c7c822d5cf8a030e7ce29bbad8a63eff434e2b927913b2f0bd85f9ff1582dd9\"},{\"path\":\"/m/z2.coax\",\"sha256\":\"60377ad1f6f823226dc5b29dad2187c81971e720d1482f9597acb022f452636f\"}],\"exports\":[\"Alpha\",\"Beta\",\"Vec\"],\"content_revision\":\"09cee2d73f8eb68588fe976c90d3ccea7e0a9eec7af4e6e8422ce8db7e3bf151\",\"dependencies\":[{\"descriptor\":\"/m/msg.desc\",\"sha256\":\"e589eb18a9f4d24ca20e674f2ae56be09ff0d058fe255992724615c38aab78f8\"},{\"module\":\"mod.m\",\"revision\":\"8485682ffc2c73537f2c67a5cb857463138b674ae2270ed189dc504c4f8e3f20\"},{\"unit\":\"/m/u1.coax\",\"sha256\":\"a0e4f35d29fe08ae8fe40eb86333fc6967e7598702577bc7b29308ecc580141d\"},{\"unit\":\"/m/u2.coax\",\"sha256\":\"49efa57c00aaf5e8ce5576dca73903e5656039086fc543ff95e040e93f366e0e\"}],\"revision\":\"3a551db2fcdd247c721f74bf29f86d31540dd1fa3e8e2f6c905f48f6bd9137ce\"}],\"declarations\":[{\"id\":\"coax.decl.v1:mod.z:struct:Vec\",\"module\":\"mod.z\",\"revision\":\"3a551db2fcdd247c721f74bf29f86d31540dd1fa3e8e2f6c905f48f6bd9137ce\",\"generated\":false,\"span\":{\"start\":0,\"end\":16,\"start_line\":1,\"end_line\":1,\"sha256\":\"d64888552999aca407ad6ee2eb074e844f1f1bc3a755102ffd2b49556a07678a\"},\"origin\":\"authored\"},{\"id\":\"coax.decl.v1:mod.a:struct:Box\",\"module\":\"mod.a\",\"revision\":\"371f2c5081d48519c09fe932eaa55b867ab1b69118bd57ecc65a23725350bc55\",\"generated\":false,\"span\":{\"start\":0,\"end\":8,\"start_line\":1,\"end_line\":1,\"sha256\":\"f85331940344395c535e7b8c9c8a2f2770c751117ae3b94af4e6c4cdde183214\"},\"origin\":\"authored\"},{\"id\":\"coax.decl.v1:mod.z:const:V2\",\"module\":\"mod.z\",\"revision\":\"3a551db2fcdd247c721f74bf29f86d31540dd1fa3e8e2f6c905f48f6bd9137ce\",\"generated\":false,\"span\":{\"start\":0,\"end\":8,\"start_line\":1,\"end_line\":1,\"sha256\":\"2f77c91931693612343ab03d5a3f22a4880cd9d9f7ab88c0fc50f90c01a237b9\"},\"origin\":\"authored\"},{\"id\":\"coax.decl.v1:mod.z:proc:gen_z\",\"module\":\"mod.z\",\"revision\":\"3a551db2fcdd247c721f74bf29f86d31540dd1fa3e8e2f6c905f48f6bd9137ce\",\"generated\":true,\"span\":null,\"origin\":{\"directive\":\"#import_proto\",\"unit\":\"/m/z.coax\",\"line\":1}}],\"target\":{\"name\":\"native-lp64\",\"data_model\":\"LP64\",\"pointer\":{\"size\":8,\"align\":8},\"count\":{\"size\":8,\"align\":8},\"view\":{\"size\":16,\"align\":8},\"scalars\":[{\"type\":\"int\",\"size\":8,\"align\":8}],\"calling_convention\":\"c\"},\"unavailable\":{\"declaration_revisions\":\"revisions are module-scoped; each declaration's span sha256 is its exact authored content\",\"legacy_units\":[{\"path\":\"/m/u1.coax\",\"sha256\":\"a0e4f35d29fe08ae8fe40eb86333fc6967e7598702577bc7b29308ecc580141d\"},{\"path\":\"/m/u2.coax\",\"sha256\":\"49efa57c00aaf5e8ce5576dca73903e5656039086fc543ff95e040e93f366e0e\"}],\"legacy_declarations\":[{\"kind\":\"enum\",\"name\":\"Color\",\"span\":{\"start\":0,\"end\":12,\"start_line\":1,\"end_line\":1,\"sha256\":\"b745e549d56a26643cd8bf84839f13d62835ce8a39c72d9866aa114c67b6b139\"},\"origin\":\"authored\",\"unit\":\"/m/u1.coax\"},{\"kind\":\"proc\",\"name\":\"gen_leg\",\"span\":null,\"origin\":{\"directive\":\"#import_proto\",\"unit\":\"/m/u1.coax\",\"line\":1},\"unit\":\"/m/u1.coax\"},{\"kind\":\"proc\",\"name\":\"g_leg\",\"span\":{\"start\":0,\"end\":10,\"start_line\":1,\"end_line\":1,\"sha256\":\"819e5cb9b491a2d83de308aae13c4c7d861fcef59ea525ce94fe33282a75d689\"},\"origin\":\"authored\",\"unit\":\"/m/u2.coax\"}],\"generated_declarations\":[{\"kind\":\"proc\",\"name\":\"gen_z\",\"span\":null,\"origin\":{\"directive\":\"#import_proto\",\"unit\":\"/m/z.coax\",\"line\":1}},{\"kind\":\"proc\",\"name\":\"gen_leg\",\"span\":null,\"origin\":{\"directive\":\"#import_proto\",\"unit\":\"/m/u1.coax\",\"line\":1}}]}}\n";
+  #assert cast(string)out[0..<mr.written] == want_full;
+
+  // Scratch capacity boundaries: seen=5 (<6), mods=2 (<3), own=2 (fails on 3rd export!), deps=3 (<4), rows=3 (<4), pool=4 (<5), rev_buf, arena, out
+  seen5: [5]bool;
+  mods2: [2]DRR_ModEntry;
+  own1: [1]string;
+  own2: [2]string;
+  dep0: []string;
+  dep3: [3]string;
+  row0: []string;
+  row3: [3]string;
+  pool4: [4]string;
+  tiny: [16]u8;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen5[..], own = own_s[..], deps = dep_s[..], rows = row_s[..], row_pool = pool5[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods2[..], seen = seen_u[..], own = own_s[..], deps = dep_s[..], rows = row_s[..], row_pool = pool5[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own1[..], deps = dep_s[..], rows = row_s[..], row_pool = pool5[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own2[..], deps = dep_s[..], rows = row_s[..], row_pool = pool5[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep0, rows = row_s[..], row_pool = pool5[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep3[..], rows = row_s[..], row_pool = pool5[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep_s[..], rows = row0, row_pool = pool5[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep_s[..], rows = row3[..], row_pool = pool5[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep_s[..], rows = row_s[..], row_pool = pool4[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep_s[..], rows = row_s[..], row_pool = pool5[..], rev_buf = tiny[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep_s[..], rows = row_s[..], row_pool = pool5[..], rev_buf = rev_b[..], arena = tiny[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], units[..], uloads[..], uexps[..], gens[..], dpaths[..], dshas[..], lists, target, scalars[..], "checked", 1, ws, tiny[..]).overflow;
+
+  // Orphan module_name (claims = false, mi == -1) + 2-module cycle (progressed == false break)
+  u_cyc := [3]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/c/x.coax", module_name = "mod.x", text = u0_txt, sha256 = cast(string)sh0[..], begin = 0, end_offset = 17, first_line = 1, claims = true, load_offset = 0, load_count = 2},
+    DRR_UnitMeta.{canonical = "/c/y.coax", module_name = "mod.y", text = u1_txt, sha256 = cast(string)sh1[..], begin = 17, end_offset = 26, first_line = 2, claims = true, load_offset = 2, load_count = 1},
+    DRR_UnitMeta.{canonical = "/c/o.coax", module_name = "mod.orp", text = u2_txt, sha256 = cast(string)sh2[..], begin = 26, end_offset = 35, first_line = 3, claims = false, load_offset = 3, load_count = 0}
+  ];
+  ul_cyc := [3]int.[1, 2, 0];
+  g_orp := [1]DRR_GenRegion.[DRR_GenRegion.{start = 100, end_offset = 120, directive = AG_Loc.{line = 3, column = 1, offset = 27}}];
+  ns_o: [3]AG_Node;
+  ns_o[1] = AG_Node.{kind = AG_TAG_CONSTANT, name = "O1", loc = AG_Loc.{line = 3, column = 1, offset = 26}, end_offset = 34};
+  ns_o[2] = AG_Node.{kind = AG_TAG_CONSTANT, name = "", loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 8};
+  co_ids := [2]int.[1, 2];
+  mr_c := DRR_modules_report(ns_o[..], u_cyc[..], ul_cyc[..], uexps[0..<0], g_orp[..], dpaths[..], dshas[..], DRR_Lists.{constants = co_ids[..]}, target, scalars[..], "checked", 1, ws, out[..]);
+  #assert !mr_c.overflow && !mods[0].done && !mods[1].done;
+  // Also walk mod.x directly when mod.y is marked done so mod.x records orphan module dep (mi == -1 -> rev "")
+  u_orp := [2]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/c/x.coax", module_name = "mod.x", text = u0_txt, sha256 = cast(string)sh0[..], begin = 0, end_offset = 17, first_line = 1, claims = true, load_offset = 0, load_count = 1},
+    DRR_UnitMeta.{canonical = "/c/o.coax", module_name = "mod.orp", text = u2_txt, sha256 = cast(string)sh2[..], begin = 26, end_offset = 35, first_line = 3, claims = false, load_offset = 1, load_count = 0}
+  ];
+  ul_orp := [1]int.[1];
+  mr_o := DRR_modules_report(ns_o[..], u_orp[..], ul_orp[..], uexps[0..<0], g_orp[..], dpaths[..], dshas[..], DRR_Lists.{constants = co_ids[..]}, target, scalars[..], "checked", 1, ws, out[..]);
+  #assert !mr_o.overflow && mods[0].done && mods[0].dep_count == 1;
+}
+
+#test "drr_lowering_report_exact" {
+  #assert DRR_tok_text(0) == "end of file" && DRR_tok_text(23) == "=" && DRR_tok_text(24) == "+=" && DRR_tok_text(25) == "-=" && DRR_tok_text(34) == "+" && DRR_tok_text(35) == "-" && DRR_tok_text(53) == "'$' name" && DRR_tok_text(54) == "?" && DRR_tok_text(55) == "?";
+
+  ns: [60]AG_Node;
+  ts: [4]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER};
+  ts[2] = AG_Type.{kind = AG_KIND_OPTIONAL};
+  seen_t: [4]bool;
+
+  // Poison index 0 to kill <= 0 / > 0 boundary mutations!
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_CALL, effects = 15, own_effects = 7};
+  #assert !DRR_expr_trivial(ns[..], 0) && !DRR_expr_trivial(ns[..], -1);
+  #assert !DRR_expr_has_call(ns[..], 0) && !DRR_expr_has_call(ns[..], -1);
+  #assert !DRR_lowering_inner_sequenced(ns[..], 0, false);
+
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, effects = 7};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_ENUM};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_CT};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 2};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_STRUCT};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_SUM};
+  ns[8] = AG_Node.{kind = AG_TAG_TYPE_HOLE};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_CALL, effects = 1, own_effects = 1, proc = 30, loc = AG_Loc.{line = 1, column = 2, offset = 1}};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 9};
+  #assert DRR_expr_trivial(ns[..], 1) && DRR_expr_trivial(ns[..], 2) && DRR_expr_trivial(ns[..], 3) && DRR_expr_trivial(ns[..], 4) && DRR_expr_trivial(ns[..], 5);
+  #assert !DRR_expr_trivial(ns[..], 6) && !DRR_expr_trivial(ns[..], 7) && !DRR_expr_trivial(ns[..], 8) && !DRR_expr_trivial(ns[..], 50);
+
+  // DRR_expr_has_call across .a, .b, .c, head arg (index 1) and FIELD_INIT
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, effects = 4, own_effects = 4, a = 1, b = 2, loc = AG_Loc.{line = 1, column = 3, offset = 2}};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_INDEX, effects = 2, own_effects = 2, a = 2, b = 10, loc = AG_Loc.{line = 1, column = 4, offset = 3}};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, effects = 5, own_effects = 4, a = 9, b = 10, loc = AG_Loc.{line = 1, column = 5, offset = 4}};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_INDEX, effects = 2, own_effects = 2, a = 2, b = 12, loc = AG_Loc.{line = 1, column = 4, offset = 3}};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 35, effects = 8, own_effects = 0, a = 1};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 35, effects = 1, own_effects = 4, a = 1, loc = AG_Loc.{line = 1, column = 5, offset = 4}};
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_IFX, b = 9};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 9};
+  #assert DRR_expr_has_call(ns[..], 9) && DRR_expr_has_call(ns[..], 12) && DRR_expr_has_call(ns[..], 52) && DRR_expr_has_call(ns[..], 53) && !DRR_expr_has_call(ns[..], 10);
+
+  // DRR_lowering_may_trap, DRR_seq_is_ordered, DRR_expr_seq_acc, place_first, inner_sequenced, compound_staged
+  #assert !DRR_lowering_may_trap(ns[..], 1, false) && !DRR_lowering_may_trap(ns[..], 9, false) && !DRR_lowering_may_trap(ns[..], 9, true);
+  #assert DRR_lowering_may_trap(ns[..], 10, false) && !DRR_lowering_may_trap(ns[..], 10, true) && DRR_lowering_may_trap(ns[..], 11, true) && !DRR_lowering_may_trap(ns[..], 14, false);
+  #assert !DRR_seq_is_ordered(DRR_SeqAcc.{has_call = true, nontrivial = 1, traps = 1});
+  #assert DRR_seq_is_ordered(DRR_SeqAcc.{has_call = true, nontrivial = 2, traps = 0});
+  #assert !DRR_seq_is_ordered(DRR_SeqAcc.{has_call = false, nontrivial = 2, traps = 1});
+  #assert DRR_seq_is_ordered(DRR_SeqAcc.{has_call = false, nontrivial = 2, traps = 2});
+  #assert DRR_seq_is_ordered(DRR_SeqAcc.{eff8 = true});
+
+  acc0 := [1]DRR_SeqAcc.[DRR_SeqAcc.{}];
+  DRR_seq_add_op(acc0[..], ns[..], 0, false);
+  DRR_seq_add_op(acc0[..], ns[..], -1, false);
+  #assert acc0[0].count == 0;
+  DRR_seq_add_op(acc0[..], ns[..], 51, false);
+  #assert acc0[0].count == 1 && !acc0[0].eff8 && !acc0[0].has_call && acc0[0].nontrivial == 1 && acc0[0].traps == 0;
+  DRR_seq_add_op(acc0[..], ns[..], 14, false);
+  #assert acc0[0].eff8;
+
+  #assert DRR_lowering_place_first(ns[..], 9, 10, false) && DRR_lowering_place_first(ns[..], 10, 9, false);
+  #assert !DRR_lowering_place_first(ns[..], 9, 1, false) && !DRR_lowering_place_first(ns[..], 1, 9, false);
+  #assert DRR_lowering_place_first(ns[..], 10, 11, false) && !DRR_lowering_place_first(ns[..], 10, 11, true);
+  #assert DRR_lowering_place_first(ns[..], 14, 1, true) && !DRR_lowering_place_first(ns[..], 51, 1, true);
+
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 12};
+  ns[55] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 12};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 55};
+  #assert DRR_lowering_inner_sequenced(ns[..], 13, false) && DRR_lowering_inner_sequenced(ns[..], 54, false) && DRR_lowering_inner_sequenced(ns[..], 56, false) && !DRR_lowering_inner_sequenced(ns[..], 11, true);
+  #assert DRR_lowering_compound_staged(ns[..], 13, 1, true) && !DRR_lowering_compound_staged(ns[..], 11, 1, true);
+  #assert DRR_lowering_compound_staged(ns[..], 9, 1, true) && DRR_lowering_compound_staged(ns[..], 1, 9, true);
+  #assert DRR_lowering_compound_staged(ns[..], 11, 11, true) && DRR_lowering_compound_staged(ns[..], 14, 1, true) && !DRR_lowering_compound_staged(ns[..], 51, 1, true);
+
+  // DRR_b_low_effects exact combinations
+  eb: [256]u8;
+  ew := [1]DRR_Buf.[DRR_Buf.{buf = eb[..]}];
+  DRR_b_low_effects(ew[..], 0, false);
+  DRR_b_low_effects(ew[..], 1, false);
+  DRR_b_low_effects(ew[..], 2, false);
+  DRR_b_low_effects(ew[..], 3, false);
+  DRR_b_low_effects(ew[..], 4, false);
+  DRR_b_low_effects(ew[..], 4, true);
+  DRR_b_low_effects(ew[..], 5, false);
+  DRR_b_low_effects(ew[..], 6, false);
+  DRR_b_low_effects(ew[..], 7, false);
+  DRR_b_low_effects(ew[..], 7, true);
+  DRR_b_low_effects(ew[..], 8, false);
+  #assert cast(string)eb[0..<ew[0].at] == "[][\"call\"][\"trap\"][\"call\",\"trap\"][\"overflow\"][][\"call\",\"overflow\"][\"trap\",\"overflow\"][\"call\",\"trap\",\"overflow\"][\"call\",\"trap\"][]";
+
+  // Full DRR_lowering_report exact JSON in checked & wrapping modes
+  u0_txt := "f :: () {\n}\n";
+  u1_txt := "g :: () {}\n";
+  units := [2]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/m/a.coax", module_name = "mod.a", text = u0_txt, begin = 0, end_offset = 12, first_line = 1, claims = true},
+    DRR_UnitMeta.{canonical = "/m/u.coax", module_name = "", text = u1_txt, begin = 12, end_offset = 23, first_line = 3, claims = false}
+  ];
+  empty_g: []DRR_GenRegion;
+  target := DRR_Target.{name = "native-lp64", data_model = "LP64", calling_convention = "c", pointer_size = 8, pointer_align = 8, count_size = 8, count_align = 8, view_size = 16, view_align = 8};
+  scalars := [1]DRR_Scalar.[DRR_Scalar.{type_name = "int", size = 8, align = 8}];
+
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_SLICE, own_effects = 2, a = 2, b = 1, c = 1, loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_CALL, own_effects = 1, proc = 0, a = 15, b = 1, loc = AG_Loc.{line = 1, column = 2, offset = 1}};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CAST, own_effects = 4, a = 16, loc = AG_Loc.{line = 1, column = 3, offset = 2}};
+  ns[18] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 1, next = 19};
+  ns[19] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 17};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, effects = 1, head = 18, loc = AG_Loc.{line = 1, column = 4, offset = 3}};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, effects = 1, own_effects = 1, proc = 31, loc = AG_Loc.{line = 1, column = 5, offset = 4}, next = 20};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 21, loc = AG_Loc.{line = 1, column = 6, offset = 5}};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_DEFER, loc = AG_Loc.{line = 1, column = 1, offset = 0}, next = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v", a = 22, loc = AG_Loc.{line = 1, column = 2, offset = 1}, next = 25};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 23, c = 2, a = 12, loc = AG_Loc.{line = 1, column = 3, offset = 2}, next = 57};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_INDEX, effects = 2, own_effects = 2, a = 2, b = 1, loc = AG_Loc.{line = 1, column = 4, offset = 3}};
+  ns[57] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 23, c = 58, a = 9, loc = AG_Loc.{line = 1, column = 9, offset = 3}, next = 26};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 24, own_effects = 7, c = 58, a = 1, loc = AG_Loc.{line = 1, column = 4, offset = 3}, next = 59};
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = 25, own_effects = 4, c = 58, a = 9, loc = AG_Loc.{line = 1, column = 5, offset = 4}, next = 27};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 51, c = 28, loc = AG_Loc.{line = 1, column = 5, offset = 4}, next = 29};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_IF, a = 1, c = 32, d = 33, loc = AG_Loc.{line = 1, column = 6, offset = 5}};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 34, loc = AG_Loc.{line = 1, column = 7, offset = 6}};
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, name = "f", type = 1, b = 35, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 11};
+  ns[31] = AG_Node.{kind = AG_TAG_PROC, name = "g", flags = AG_F_FLAG2, b = 35, loc = AG_Loc.{line = 3, column = 1, offset = 12}, end_offset = 22};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_BREAK, loc = AG_Loc.{line = 1, column = 6, offset = 5}};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_CONTINUE, loc = AG_Loc.{line = 1, column = 6, offset = 5}};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_DEFER, loc = AG_Loc.{line = 2, column = 1, offset = 10}, next = 36};
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 23, loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 9, loc = AG_Loc.{line = 2, column = 2, offset = 11}};
+  ns[37] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 1, b = 0, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 11};
+  ns[38] = AG_Node.{kind = AG_TAG_PROC, name = "inst_f", origin = 30, b = 35, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 11};
+
+  defers: [16]DRR_Defer;
+  ops_b: [8192]u8;
+  out_b: [16384]u8;
+  p_ids := [4]int.[30, 31, 37, 38];
+  lr := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, p_ids[..], target, scalars[..], false, "", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  want_chk := "{\"schema\":\"coax.lowering.v1\",\"target\":{\"name\":\"native-lp64\",\"data_model\":\"LP64\",\"pointer\":{\"size\":8,\"align\":8},\"count\":{\"size\":8,\"align\":8},\"view\":{\"size\":16,\"align\":8},\"scalars\":[{\"type\":\"int\",\"size\":8,\"align\":8}],\"calling_convention\":\"c\"},\"arithmetic\":\"checked\",\"procedures\":[{\"name\":\"f\",\"id\":\"coax.decl.v1:mod.a:proc:f\",\"span\":{\"start\":0,\"end\":11,\"start_line\":1,\"end_line\":2,\"sha256\":\"929e8fd4c9d5e51a932fcb6cbeb4fa4fd8c1df1ae75688ecdcb98251fdf95c59\"},\"origin\":\"authored\",\"eligible\":true,\"operations\":[{\"op\":\"defer\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":1},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":5,\"effects\":[\"call\"],\"calls\":\"g\"},{\"op\":\"slice\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":1,\"effects\":[\"trap\"],\"sequenced\":false},{\"op\":\"intrinsic\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[\"call\"],\"sequenced\":false},{\"op\":\"cast\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":3,\"effects\":[\"overflow\"]},{\"op\":\"struct literal\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"effects\":[],\"sequenced\":false},{\"op\":\"array literal\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":6,\"effects\":[],\"sequenced\":true},{\"op\":\"define\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"name\":\"v\"},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:mod.a:proc:f\"},{\"op\":\"binary +\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":3,\"effects\":[\"overflow\"],\"sequenced\":false},{\"op\":\"binary +\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":5,\"effects\":[\"overflow\"],\"sequenced\":true},{\"op\":\"assign\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":3,\"place_first\":false},{\"op\":\"index\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"effects\":[\"trap\"],\"sequenced\":false},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:mod.a:proc:f\"},{\"op\":\"assign\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":9,\"place_first\":true},{\"op\":\"index\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"effects\":[\"trap\"],\"sequenced\":false},{\"op\":\"compound +=\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"place_once\":true,\"staged\":false,\"effects\":[\"call\",\"trap\",\"overflow\"]},{\"op\":\"index\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"effects\":[\"trap\"],\"sequenced\":false},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:mod.a:proc:f\"},{\"op\":\"compound -=\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":5,\"place_once\":true,\"staged\":true,\"effects\":[\"overflow\"]},{\"op\":\"unary -\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":5,\"effects\":[\"overflow\"]},{\"op\":\"loop\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":5},{\"op\":\"branch\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":6},{\"op\":\"break\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":6},{\"op\":\"continue\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":6},{\"op\":\"defer\",\"unit\":\"/m/a.coax\",\"line\":2,\"col\":1},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:mod.a:proc:f\"},{\"op\":\"cleanup\",\"unit\":\"/m/a.coax\",\"line\":2,\"col\":2,\"defers\":[2,1]},{\"op\":\"return\",\"unit\":\"/m/a.coax\",\"line\":2,\"col\":2},{\"op\":\"cleanup\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":1,\"defers\":[1]}]},{\"name\":\"g\",\"id\":null,\"span\":{\"start\":0,\"end\":10,\"start_line\":1,\"end_line\":1,\"sha256\":\"4c9d6ad554737fd45e44d7a9bf81767dc942c20b3ec39e212fa49d9afb6c4b4e\"},\"origin\":\"authored\",\"eligible\":false,\"reason\":\"no Coax body\"},{\"name\":\"h\",\"id\":\"coax.decl.v1:mod.a:proc:h\",\"span\":{\"start\":0,\"end\":11,\"start_line\":1,\"end_line\":2,\"sha256\":\"929e8fd4c9d5e51a932fcb6cbeb4fa4fd8c1df1ae75688ecdcb98251fdf95c59\"},\"origin\":\"authored\",\"eligible\":false,\"reason\":\"no Coax body\"}]}\n";
+  #assert !lr.overflow && cast(string)out_b[0..<lr.written] == want_chk;
+
+  lr_w := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, p_ids[..], target, scalars[..], true, "f", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  want_wrp := "{\"schema\":\"coax.lowering.v1\",\"target\":{\"name\":\"native-lp64\",\"data_model\":\"LP64\",\"pointer\":{\"size\":8,\"align\":8},\"count\":{\"size\":8,\"align\":8},\"view\":{\"size\":16,\"align\":8},\"scalars\":[{\"type\":\"int\",\"size\":8,\"align\":8}],\"calling_convention\":\"c\"},\"arithmetic\":\"wrapping\",\"procedures\":[{\"name\":\"f\",\"id\":\"coax.decl.v1:mod.a:proc:f\",\"span\":{\"start\":0,\"end\":11,\"start_line\":1,\"end_line\":2,\"sha256\":\"929e8fd4c9d5e51a932fcb6cbeb4fa4fd8c1df1ae75688ecdcb98251fdf95c59\"},\"origin\":\"authored\",\"eligible\":true,\"operations\":[{\"op\":\"defer\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":1},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":5,\"effects\":[\"call\"],\"calls\":\"g\"},{\"op\":\"slice\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":1,\"effects\":[\"trap\"],\"sequenced\":false},{\"op\":\"intrinsic\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[\"call\"],\"sequenced\":false},{\"op\":\"cast\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":3,\"effects\":[]},{\"op\":\"struct literal\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"effects\":[],\"sequenced\":false},{\"op\":\"array literal\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":6,\"effects\":[],\"sequenced\":true},{\"op\":\"define\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"name\":\"v\"},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:mod.a:proc:f\"},{\"op\":\"binary +\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":3,\"effects\":[],\"sequenced\":false},{\"op\":\"binary +\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":5,\"effects\":[],\"sequenced\":true},{\"op\":\"assign\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":3,\"place_first\":false},{\"op\":\"index\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"effects\":[\"trap\"],\"sequenced\":false},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:mod.a:proc:f\"},{\"op\":\"assign\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":9,\"place_first\":true},{\"op\":\"index\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"effects\":[\"trap\"],\"sequenced\":false},{\"op\":\"compound +=\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"place_once\":true,\"staged\":false,\"effects\":[\"call\",\"trap\"]},{\"op\":\"index\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"effects\":[\"trap\"],\"sequenced\":false},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:mod.a:proc:f\"},{\"op\":\"compound -=\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":5,\"place_once\":true,\"staged\":true,\"effects\":[]},{\"op\":\"unary -\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":5,\"effects\":[]},{\"op\":\"loop\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":5},{\"op\":\"branch\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":6},{\"op\":\"break\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":6},{\"op\":\"continue\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":6},{\"op\":\"defer\",\"unit\":\"/m/a.coax\",\"line\":2,\"col\":1},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:mod.a:proc:f\"},{\"op\":\"cleanup\",\"unit\":\"/m/a.coax\",\"line\":2,\"col\":2,\"defers\":[2,1]},{\"op\":\"return\",\"unit\":\"/m/a.coax\",\"line\":2,\"col\":2},{\"op\":\"cleanup\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":1,\"defers\":[1]}]}]}\n";
+  #assert !lr_w.overflow && cast(string)out_b[0..<lr_w.written] == want_wrp;
+
+  // Overflow guards
+  seen3: [3]bool;
+  dep1: [1]DRR_Defer;
+  tiny: [16]u8;
+  #assert DRR_lowering_report(ns[..], ts[..], units[..], empty_g, p_ids[..], target, scalars[..], false, "", seen3[..], defers[..], ops_b[..], out_b[..]).overflow;
+  #assert DRR_lowering_report(ns[..], ts[..], units[..], empty_g, p_ids[..], target, scalars[..], false, "", seen_t[..], dep1[..], ops_b[..], out_b[..]).overflow;
+  #assert DRR_lowering_report(ns[..], ts[..], units[..], empty_g, p_ids[..], target, scalars[..], false, "", seen_t[..], defers[..], tiny[..], out_b[..]).overflow;
+  #assert DRR_lowering_report(ns[..], ts[..], units[..], empty_g, p_ids[..], target, scalars[..], false, "", seen_t[..], defers[..], ops_b[..], tiny[..]).overflow;
+}
+
+#test "drr_lowering_ineligible_authority_and_drop_checks" {
+  u0_txt := "f :: () {}\n";
+  units := [3]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/m/a.coax", module_name = "mod.a", text = u0_txt, begin = 0, end_offset = 11, first_line = 1, claims = true},
+    DRR_UnitMeta.{canonical = "/m/b.coax", module_name = "mod.b", text = u0_txt, begin = 11, end_offset = 22, first_line = 2, claims = true},
+    DRR_UnitMeta.{canonical = "/m/c.coax", module_name = "", text = u0_txt, begin = 22, end_offset = 33, first_line = 3, claims = false}
+  ];
+  empty_g: []DRR_GenRegion;
+  target := DRR_Target.{name = "t", data_model = "LP64", calling_convention = "c", pointer_size = 8, pointer_align = 8, count_size = 8, count_align = 8, view_size = 16, view_align = 8};
+  empty_sc: []DRR_Scalar;
+
+  // Direct DRR_low_expr & DRR_low_stmt boundary & defensive arms
+  ns: [28]AG_Node;
+  ts: [4]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER};
+  ts[2] = AG_Type.{kind = AG_KIND_OPTIONAL};
+  seen_t: [4]bool;
+  defers: [8]DRR_Defer;
+  ops_b: [4096]u8;
+  out_b: [8192]u8;
+
+  // Poison index 0 with EXPR_RUN / STMT_ASSERT
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_RUN};
+  ctx := [1]DRR_LowCtx.[DRR_LowCtx.{ops = DRR_Buf.{buf = ops_b[..]}}];
+  DRR_low_expr(ctx[..], ns[..], units[..], empty_g, 0);
+  DRR_low_expr(ctx[..], ns[..], units[..], empty_g, -1);
+  #assert ctx[0].unsupported == "" && ctx[0].ops.at == 0;
+
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_SUM};
+  DRR_low_expr(ctx[..], ns[..], units[..], empty_g, 1);
+  #assert ctx[0].unsupported == "tagged values and recoverable flow require a sum-capable lowering profile";
+  // Once unsupported is set, subsequent DRR_low_expr / DRR_low_stmt are no-ops
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_RUN};
+  DRR_low_expr(ctx[..], ns[..], units[..], empty_g, 2);
+  #assert ctx[0].unsupported == "tagged values and recoverable flow require a sum-capable lowering profile";
+
+  ctx[0] = DRR_LowCtx.{ops = DRR_Buf.{buf = ops_b[..]}};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE};
+  DRR_low_expr(ctx[..], ns[..], units[..], empty_g, 1);
+  #assert ctx[0].unsupported == "tagged values and recoverable flow require a sum-capable lowering profile";
+
+  // EXPR_OLD (39), UNARY own_effects=0 (1 op -> skipped), BINARY own_effects=0 (2 ops -> emitted!), CALL proc=1 & nameless proc
+  ctx[0] = DRR_LowCtx.{ops = DRR_Buf.{buf = ops_b[..]}};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "p1", loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "", loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_OLD};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = 35, own_effects = 0, a = 4};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, own_effects = 0, a = 4, b = 4, loc = AG_Loc.{line = 1, column = 2, offset = 1}};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_CALL, own_effects = 1, proc = 1, loc = AG_Loc.{line = 1, column = 3, offset = 2}};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_CALL, own_effects = 1, proc = 2, loc = AG_Loc.{line = 1, column = 4, offset = 3}};
+  DRR_low_expr(ctx[..], ns[..], units[..], empty_g, 3);
+  DRR_low_expr(ctx[..], ns[..], units[..], empty_g, 5);
+  #assert ctx[0].ops.at == 0;
+  DRR_low_expr(ctx[..], ns[..], units[..], empty_g, 6);
+  DRR_low_expr(ctx[..], ns[..], units[..], empty_g, 7);
+  DRR_low_expr(ctx[..], ns[..], units[..], empty_g, 8);
+  #assert cast(string)ops_b[0..<ctx[0].ops.at] == "{\"op\":\"binary +\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2,\"effects\":[],\"sequenced\":false},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":3,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:mod.a:proc:p1\"},{\"op\":\"call\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":4,\"effects\":[\"call\"],\"calls\":\"\"}";
+
+  // Direct DRR_low_stmt: sid=0, STMT_SWITCH, and nested block cleanup without return (outer defer depth=1 < inner depth=2!)
+  ns[0] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+  ctx[0] = DRR_LowCtx.{ops = DRR_Buf.{buf = ops_b[..]}};
+  DRR_low_stmt(ctx[..], ns[..], units[..], empty_g, defers[..], 0);
+  DRR_low_stmt(ctx[..], ns[..], units[..], empty_g, defers[..], -1);
+  #assert ctx[0].unsupported == "" && ctx[0].ops.at == 0;
+
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_SWITCH};
+  DRR_low_stmt(ctx[..], ns[..], units[..], empty_g, defers[..], 9);
+  #assert ctx[0].unsupported == "switch requires a sum-capable lowering profile";
+  DRR_low_stmt(ctx[..], ns[..], units[..], empty_g, defers[..], 0);
+  #assert ctx[0].unsupported == "switch requires a sum-capable lowering profile";
+
+  // Outer block (12) has defer (10 @ line 1) + empty inner block (11 @ line 1 col 5): inner emits no cleanup, outer emits cleanup [1]!
+  ctx[0] = DRR_LowCtx.{ops = DRR_Buf.{buf = ops_b[..]}};
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_DEFER, loc = AG_Loc.{line = 1, column = 2, offset = 1}, next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 0, loc = AG_Loc.{line = 1, column = 5, offset = 4}};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10, loc = AG_Loc.{line = 1, column = 9, offset = 8}};
+  DRR_low_stmt(ctx[..], ns[..], units[..], empty_g, defers[..], 12);
+  #assert ctx[0].defer_count == 0 && ctx[0].depth == 0;
+  #assert cast(string)ops_b[0..<ctx[0].ops.at] == "{\"op\":\"defer\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":2},{\"op\":\"cleanup\",\"unit\":\"/m/a.coax\",\"line\":1,\"col\":9,\"defers\":[1]}";
+
+  // Every ineligible reason in DRR_lowering_report asserted for exact reason text
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "p", type = 2, b = 11, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 0};
+  one13 := [1]int.[13];
+  r_sum := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, one13[..], target, empty_sc, false, "", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  #assert cast(string)out_b[0..<r_sum.written] == "{\"schema\":\"coax.lowering.v1\",\"target\":{\"name\":\"t\",\"data_model\":\"LP64\",\"pointer\":{\"size\":8,\"align\":8},\"count\":{\"size\":8,\"align\":8},\"view\":{\"size\":16,\"align\":8},\"scalars\":[],\"calling_convention\":\"c\"},\"arithmetic\":\"checked\",\"procedures\":[{\"name\":\"p\",\"id\":\"coax.decl.v1:mod.a:proc:p\",\"span\":null,\"origin\":{\"unavailable\":\"no exact authored range is recorded for this declaration\"},\"eligible\":false,\"reason\":\"tagged values and exhaustive switch require a sum-capable lowering profile\"}]}\n";
+
+  ns[14] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 4};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "p", type = 1, contract_head = 14, b = 11, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 0};
+  r_con := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, one13[..], target, empty_sc, false, "", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  #assert cast(string)out_b[r_con.written - 56 ..< r_con.written] == "\"procedure contracts are not in the lowering subset\"}]}\n";
+
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_RUN};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 15};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "p", type = 1, b = 16, loc = AG_Loc.{line = 1, column = 1, offset = 0}, end_offset = 0};
+  r_run := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, one13[..], target, empty_sc, false, "", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  #assert cast(string)out_b[r_run.written - 53 ..< r_run.written] == "\"#run expressions are not in the lowering subset\"}]}\n";
+
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_RANGE};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_EACH};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_LEASE};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR};
+  ns[13].b = 17;
+  r_fr := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, one13[..], target, empty_sc, false, "", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  #assert cast(string)out_b[r_fr.written - 46 ..< r_fr.written] == "\"for loops are not in the lowering subset\"}]}\n";
+  ns[13].b = 18;
+  r_fe := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, one13[..], target, empty_sc, false, "", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  #assert r_fe.written == r_fr.written && cast(string)out_b[0..<r_fe.written] == cast(string)out_b[0..<r_fr.written];
+  ns[13].b = 19;
+  r_as := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, one13[..], target, empty_sc, false, "", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  #assert cast(string)out_b[r_as.written - 55 ..< r_as.written] == "\"#assert statements are not in the lowering subset\"}]}\n";
+  ns[13].b = 20;
+  r_tx := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, one13[..], target, empty_sc, false, "", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  #assert cast(string)out_b[r_tx.written - 58 ..< r_tx.written] == "\"#transaction requires an undo-aware lowering profile\"}]}\n";
+  ns[13].b = 21;
+  r_ls := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, one13[..], target, empty_sc, false, "", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  #assert cast(string)out_b[r_ls.written - 53 ..< r_ls.written] == "\"#lease requires a region-aware lowering profile\"}]}\n";
+  ns[13].b = 22;
+  r_pf := DRR_lowering_report(ns[..], ts[..], units[..], empty_g, one13[..], target, empty_sc, false, "", seen_t[..], defers[..], ops_b[..], out_b[..]);
+  #assert cast(string)out_b[r_pf.written - 58 ..< r_pf.written] == "\"parallel_for requires a worker-pool lowering profile\"}]}\n";
+
+  // DRR_authority_options, DRR_authority_key, DRR_authority_reuse_prefix exact strings & digests
+  tiny: [16]u8;
+  ao0 := DRR_AuthOpts.{};
+  #assert DRR_authority_options(ao0, out_b[..]).written == 0;
+  ao := DRR_AuthOpts.{
+    compiler_hash = "chash", file_run_steps = 100, opt_run_steps = 200,
+    run_steps_given = true, development = true, wrapping = false,
+    profile_identity = 7, near_percent = 75, library = true, metal = false,
+    cuda = true, metal_compute = false, quantity_device = true,
+    native_key = " native=cc", check_slots = 33554432, traversal_limit = 999
+  };
+  ar_opt := DRR_authority_options(ao, out_b[..]);
+  #assert !ar_opt.overflow && cast(string)out_b[0..<ar_opt.written] == "chash\nrun_steps=100 option_steps=200 given=1 development=1 wrapping=0 profile=7 near=75 library=1 metal=0 cuda=1 metal_compute=0 quantity_device=1 native=cc check_slots=33554432 traversal=999\n";
+  #assert DRR_authority_options(ao, tiny[..]).overflow;
+
+  ao_flip := DRR_AuthOpts.{
+    compiler_hash = "c2", file_run_steps = 1, opt_run_steps = 2,
+    run_steps_given = false, development = false, wrapping = true,
+    profile_identity = 0, near_percent = 50, library = false, metal = true,
+    cuda = false, metal_compute = true, quantity_device = false,
+    native_key = "", check_slots = 8, traversal_limit = 1
+  };
+  ar_fl := DRR_authority_options(ao_flip, out_b[..]);
+  #assert !ar_fl.overflow && cast(string)out_b[0..<ar_fl.written] == "c2\nrun_steps=1 option_steps=2 given=0 development=0 wrapping=1 profile=0 near=50 library=0 metal=1 cuda=0 metal_compute=1 quantity_device=0 check_slots=8 traversal=1\n";
+
+  ao_notrav := ao_flip;
+  ao_notrav.traversal_limit = 0;
+  ar_nt := DRR_authority_options(ao_notrav, out_b[..]);
+  #assert !ar_nt.overflow && cast(string)out_b[0..<ar_nt.written] == "c2\nrun_steps=1 option_steps=2 given=0 development=0 wrapping=1 profile=0 near=50 library=0 metal=1 cuda=0 metal_compute=1 quantity_device=0 check_slots=8\n";
+
+  tps := [2]string.["a.coax", "b.coax"];
+  shs := [2]string.["s0", "s1"];
+  drp := [2]bool.[false, true];
+  drp_short := [1]bool.[true];
+  key64: [64]u8;
+  ak1 := DRR_authority_key(ao, tps[..], shs[..], drp[..], false, "full", ops_b[..], key64[..]);
+  #assert !ak1.overflow && ak1.written == 64 && cast(string)key64[..] == "0ce9303b1163bcd898dec9885d8f54612a0ce3d9be0479194e1151f65253e07b";
+  ak2 := DRR_authority_key(ao, tps[..], shs[..], drp[..], true, "full", ops_b[..], key64[..]);
+  #assert !ak2.overflow && ak2.written == 64 && cast(string)key64[..] == "1eddb549cc29d66719ef5410123e311cfb0eb2c9ebf636f083bdddd866e4d78a";
+  ak3 := DRR_authority_key(ao, tps[..], shs[..], drp_short[..], false, "full", ops_b[..], key64[..]);
+  #assert !ak3.overflow && ak3.written == 64 && cast(string)key64[..] == "7a8319a3ac8b127a965e4403490f2e4d8ccdee9b3e0d1ff351789b293917f8e7";
+  key63: [63]u8;
+  #assert DRR_authority_key(ao0, tps[..], shs[..], drp[..], false, "", ops_b[..], key64[..]).written == 0;
+  sh_empty := [2]string.["s0", ""];
+  #assert DRR_authority_key(ao, tps[..], sh_empty[..], drp[..], false, "", ops_b[..], key64[..]).written == 0;
+  #assert DRR_authority_key(ao, tps[0..<1], shs[..], drp[..], false, "", ops_b[..], key64[..]).written == 0;
+  #assert DRR_authority_key(ao, tps[..], shs[..], drp[..], false, "", ops_b[..], key63[..]).overflow;
+  #assert DRR_authority_key(ao, tps[..], shs[..], drp[..], false, "", tiny[..], key64[..]).overflow;
+
+  drp_long := [3]bool.[false, true, true];
+  rp := DRR_authority_reuse_prefix(ao_notrav, tps[..], drp_long[..], out_b[..]);
+  #assert !rp.overflow && cast(string)out_b[0..<rp.written] == "c2\nrun_steps=1 option_steps=2 given=0 development=0 wrapping=1 profile=0 near=50 library=0 metal=1 cuda=0 metal_compute=1 quantity_device=0 check_slots=8\nlibrary\tb.coax\n";
+  #assert DRR_authority_reuse_prefix(ao0, tps[..], drp[..], out_b[..]).written == 0;
+  #assert DRR_authority_reuse_prefix(ao, tps[..], drp[..], tiny[..]).overflow;
+
+  // DRR_drop_library_checks exhaustive token-stream test:
+  // - dout pre-filled with true (verifies clear of index 0..N-1)
+  // - tok[0..2]: #test {} at start of unit 1 (i=0, dropped!)
+  // - tok[3..5]: consecutive #forall {} in unit 1 ending at offset 21 (< end_offset 22, dropped!)
+  // - tok[6..8]: outer () hiding inner test
+  // - tok[9..11]: outer {} hiding inner test
+  // - tok[12..14]: outer [] hiding inner forall
+  // - tok[15..17]: #test {} starting in unit 1 (offset 20) but closing '}' at offset 22 (== unit 1 end_offset -> NOT dropped!)
+  // - tok[18..20]: #test {} in unit 2 where u=2 >= lib_units.count (len 2 -> NOT dropped!)
+  // - tok[21..22]: unclosed #test { at EOF (j == tokens.count -> NOT dropped!)
+  toks := [23]DRR_TokenLite.[
+    DRR_TokenLite.{kind = 6, text = "test", offset = 11},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 12},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 13},
+    DRR_TokenLite.{kind = 6, text = "forall", offset = 14},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 15},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 21},
+    DRR_TokenLite.{kind = 8, text = "(", offset = 16},
+    DRR_TokenLite.{kind = 6, text = "test", offset = 16},
+    DRR_TokenLite.{kind = 9, text = ")", offset = 16},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 17},
+    DRR_TokenLite.{kind = 6, text = "test", offset = 17},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 17},
+    DRR_TokenLite.{kind = 12, text = "[", offset = 18},
+    DRR_TokenLite.{kind = 6, text = "forall", offset = 18},
+    DRR_TokenLite.{kind = 13, text = "]", offset = 18},
+    DRR_TokenLite.{kind = 6, text = "test", offset = 20},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 21},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 22},
+    DRR_TokenLite.{kind = 6, text = "test", offset = 23},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 24},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 25},
+    DRR_TokenLite.{kind = 6, text = "test", offset = 19},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 20}
+  ];
+  dout: [23]bool;
+  no_lib := [2]bool.[false, false];
+  #assert !DRR_drop_library_checks(units[..], empty_g, no_lib[..], toks[..], dout[..]);
+  #assert !DRR_drop_library_checks(units[..], empty_g, drp[..], toks[..], dout[0..<22]);
+  for i: 0..<23 { dout[i] = true; }
+  #assert DRR_drop_library_checks(units[..], empty_g, drp[..], toks[..], dout[..]);
+  for i: 0..<6 { #assert dout[i]; }
+  for i: 6..<23 { #assert !dout[i]; }
+
+  // Also check unit 0 (#test in root unit u == 0 is NEVER dropped even if lib_units[0] == true!)
+  toks_root := [3]DRR_TokenLite.[
+    DRR_TokenLite.{kind = 6, text = "test", offset = 1},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 2},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 3}
+  ];
+  dout_r := [3]bool.[true, true, true];
+  both_lib := [2]bool.[true, true];
+  #assert DRR_drop_library_checks(units[..], empty_g, both_lib[..], toks_root[..], dout_r[..]);
+  #assert !dout_r[0] && !dout_r[1] && !dout_r[2];
+}
+
+#test "drr_boundary_mutants_sweep" {
+  empty_g: []DRR_GenRegion;
+  // 287: at == 0 when mapped.offset == last.end_offset must NOT remap to last!
+  unm := [3]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/u0.coax", text = "\na", begin = 0, end_offset = 20, first_line = 1},
+    DRR_UnitMeta.{canonical = "/u1.coax", text = "b", begin = 16, end_offset = 20, first_line = 3},
+    DRR_UnitMeta.{canonical = "/u2.coax", text = "c", begin = 10, end_offset = 15, first_line = 5}
+  ];
+  #assert DRR_point_loc(unm[..], empty_g, AG_Loc.{line = 2, column = 1, offset = 15}).line == 2;
+
+  // 363: newline at text[0] in DRR_b_span_json
+  sb: [256]u8;
+  sw := [1]DRR_Buf.[DRR_Buf.{buf = sb[..]}];
+  DRR_b_span_json(sw[..], unm[0..<1], empty_g, AG_Loc.{line = 1, column = 1, offset = 0}, 2);
+  #assert cast(string)sb[0..<sw[0].at] == "\"span\":{\"start\":0,\"end\":2,\"start_line\":1,\"end_line\":2,\"sha256\":\"7361a6f4b374745deaf896ac72887d55e04107d1a1ff14e5e4d829fb47e82426\"},\"origin\":\"authored\"";
+
+  // 444, 526-527, 545-546: struct decl=0/1 vs integer with decl!=0, STMT_VAR s.d, STMT_IF s.d vs PARALLEL_FOR s.d
+  ns: [20]AG_Node;
+  ts: [6]AG_Type;
+  seen: [6]bool;
+  ts[0] = AG_Type.{kind = AG_KIND_UNION};
+  ts[1] = AG_Type.{kind = AG_KIND_UNION};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, decl = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ns[0] = AG_Node.{kind = AG_TAG_STRUCT, head = 2};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, type = 1, loc = AG_Loc.{line = 7}};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, type = 0};
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 3, seen[..]).found;
+  ns[3].type = 2;
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 3, seen[..]).found;
+  ns[3].type = 3;
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 3, seen[..]).found;
+  ns[3].type = 4;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 3, seen[..]).loc.line == 7;
+
+  ns[3].type = 2;
+  ns[4] = AG_Node.{kind = AG_TAG_TYPE_OPTIONAL, loc = AG_Loc.{line = 8}};
+  ns[5] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 2, d = 4};
+  ns[3].b = 5;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 3, seen[..]).loc.line == 8;
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_SWITCH, loc = AG_Loc.{line = 9}};
+  ns[7] = AG_Node.{kind = AG_TAG_STMT_IF, c = 0, d = 6};
+  ns[3].b = 7;
+  #assert DRR_legacy_sum_proc(ns[..], ts[..], 3, seen[..]).loc.line == 9;
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_INT, c = 6};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 8};
+  ns[3].b = 9;
+  #assert !DRR_legacy_sum_proc(ns[..], ts[..], 3, seen[..]).found;
+
+  // 689, 696, 724, 754, 769-770, 842, 848, 855, 868, 873, 879: ref_type/expr/stmt & index-1 decl chains
+  ts[0] = AG_Type.{kind = AG_KIND_ARRAY, elem = 3};
+  ts[1] = AG_Type.{kind = AG_KIND_ARRAY, elem = 3};
+  ts[3] = AG_Type.{kind = AG_KIND_ENUM, decl = 1};
+  ns[1] = AG_Node.{kind = AG_TAG_ENUM, name = "E", loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "p", loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  rb: [2048]u8;
+  rw := [1]DRR_Buf.[DRR_Buf.{buf = rb[..]}];
+  rf := [1]bool.[true];
+  DRR_ref_type(rw[..], rf[..], ns[..], ts[..], unm[0..<1], empty_g, 0, 2, 0, AG_Loc.{line = 1, offset = 0});
+  #assert rw[0].at == 0;
+  DRR_ref_type(rw[..], rf[..], ns[..], ts[..], unm[0..<1], empty_g, 0, 2, 1, AG_Loc.{line = 1, offset = 0});
+  #assert rw[0].at > 0;
+
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 1, loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_BINARY, b = 3};
+  rw[0].at = 0; rf[0] = true;
+  DRR_ref_expr(rw[..], rf[..], ns[..], ts[..], unm[0..<1], empty_g, 0, 2, 4);
+  #assert rw[0].at > 0;
+
+  ns[5] = AG_Node.{kind = AG_TAG_STMT_RANGE, type = 2, b = 3};
+  rw[0].at = 0; rf[0] = true;
+  DRR_ref_stmt(rw[..], rf[..], ns[..], ts[..], unm[0..<1], empty_g, 0, 2, 5);
+  #assert rw[0].at > 0;
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_EACH, type = 1, loc = AG_Loc.{line = 1, column = 1, offset = 0}};
+  ns[7] = AG_Node.{kind = AG_TAG_STMT_IF, type = 2, d = 6};
+  rw[0].at = 0; rf[0] = true;
+  DRR_ref_stmt(rw[..], rf[..], ns[..], ts[..], unm[0..<1], empty_g, 0, 2, 7);
+  #assert rw[0].at > 0;
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_INT, c = 6};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, type = 2, d = 8};
+  rw[0].at = 0; rf[0] = true;
+  DRR_ref_stmt(rw[..], rf[..], ns[..], ts[..], unm[0..<1], empty_g, 0, 2, 9);
+  #assert rw[0].at == 0;
+
+  // Index-1 chains in DRR_declarations_report (f=1, inv=1, m=1, pa=1, ref_of=1/proc=1, cc=1)
+  target := DRR_Target.{name = "t", data_model = "LP64", calling_convention = "c", pointer_size = 8, pointer_align = 8, count_size = 8, count_align = 8, view_size = 16, view_align = 8};
+  empty_sc: []DRR_Scalar;
+  out: [4096]u8;
+  one2 := [1]int.[2];
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, type = 1, loc = AG_Loc.{line = 1, offset = 0}};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, name = "S", head = 1, loc = AG_Loc.{line = 1, offset = 0}};
+  dr1 := DRR_declarations_report(ns[..], ts[..], unm[0..<1], empty_g, DRR_Lists.{structs = one2[..]}, target, empty_sc, out[..]);
+  ns[2].head = 0;
+  dr0 := DRR_declarations_report(ns[..], ts[..], unm[0..<1], empty_g, DRR_Lists.{structs = one2[..]}, target, empty_sc, out[..]);
+  #assert dr1.written > dr0.written;
+
+  ns[1] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 3};
+  ns[2].contract_head = 1;
+  #assert DRR_declarations_report(ns[..], ts[..], unm[0..<1], empty_g, DRR_Lists.{structs = one2[..]}, target, empty_sc, out[..]).written > dr0.written;
+
+  ns[1] = AG_Node.{kind = AG_TAG_MEMBER, a = 3};
+  ns[2] = AG_Node.{kind = AG_TAG_ENUM, name = "E", head = 1, loc = AG_Loc.{line = 1, offset = 0}};
+  de1 := DRR_declarations_report(ns[..], ts[..], unm[0..<1], empty_g, DRR_Lists.{enums = one2[..]}, target, empty_sc, out[..]);
+  ns[2].head = 0;
+  de0 := DRR_declarations_report(ns[..], ts[..], unm[0..<1], empty_g, DRR_Lists.{enums = one2[..]}, target, empty_sc, out[..]);
+  #assert de1.written > de0.written;
+
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, type = 1, loc = AG_Loc.{line = 1, offset = 0}};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "P", head = 1, loc = AG_Loc.{line = 1, offset = 0}};
+  dp1 := DRR_declarations_report(ns[..], ts[..], unm[0..<1], empty_g, DRR_Lists.{procs = one2[..]}, target, empty_sc, out[..]);
+  ns[2].head = 0;
+  dp0 := DRR_declarations_report(ns[..], ts[..], unm[0..<1], empty_g, DRR_Lists.{procs = one2[..]}, target, empty_sc, out[..]);
+  #assert dp1.written > dp0.written;
+
+  ns[1] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 3};
+  ns[2].contract_head = 1;
+  #assert DRR_declarations_report(ns[..], ts[..], unm[0..<1], empty_g, DRR_Lists.{procs = one2[..]}, target, empty_sc, out[..]).written > dp0.written;
+  ns[2].contract_head = 0;
+
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "T", ref_of = 1, proc = 1, loc = AG_Loc.{line = 1, offset = 0}, loc2 = AG_Loc.{line = 1, offset = 0}};
+  ns[2].ref_of = 1;
+  #assert DRR_declarations_report(ns[..], ts[..], unm[0..<1], empty_g, DRR_Lists.{procs = one2[..]}, target, empty_sc, out[..]).written > dp0.written;
+
+  // 974, 975, 979, 1007, 1010, 1018, 1022, 1030, 1051, 1170, 1180, 1192:
+  // Unowned cycle u0 <-> u1 at index 0, u1 loads "z" (mi=1), "a" (mi=0, 1-char!) loads u0 and has generated directive (gmi=0!) + 1-char decl "x"
+  sh: [64]u8;
+  DRR_sha256_hex("x", sh[..]);
+  shs := cast(string)sh[..];
+  um := [4]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/u0.coax", module_name = "", text = "x", sha256 = shs, begin = 0, end_offset = 2, first_line = 1, load_offset = 0, load_count = 1},
+    DRR_UnitMeta.{canonical = "/u1.coax", module_name = "", text = "x", sha256 = shs, begin = 2, end_offset = 4, first_line = 2, load_offset = 1, load_count = 2},
+    DRR_UnitMeta.{canonical = "/a.coax", module_name = "a", text = "x", sha256 = shs, begin = 4, end_offset = 6, first_line = 3, claims = true, load_offset = 3, load_count = 1},
+    DRR_UnitMeta.{canonical = "/z.coax", module_name = "z", text = "x", sha256 = shs, begin = 6, end_offset = 8, first_line = 4, claims = true, load_offset = 4, load_count = 0}
+  ];
+  ul := [4]int.[1, 0, 3, 0];
+  gm := [1]DRR_GenRegion.[DRR_GenRegion.{start = 50, end_offset = 60, directive = AG_Loc.{line = 3, offset = 4}}];
+  dp := [1]string.["/d.desc"];
+  ds := [1]string.[shs];
+  ns[1] = AG_Node.{kind = AG_TAG_CONSTANT, name = "x", loc = AG_Loc.{line = 3, offset = 4}, end_offset = 5};
+  ns[3] = AG_Node.{kind = AG_TAG_CONSTANT, name = "", loc = AG_Loc.{line = 3, offset = 4}, end_offset = 5};
+  two_c := [2]int.[1, 3];
+  mods: [4]DRR_ModEntry;
+  seen_u := [4]bool.[true, true, true, true];
+  own_s: [8]string;
+  dep_s: [8]string;
+  row_s: [8]string;
+  pool_s: [8]string;
+  rev_b: [1024]u8;
+  ar_b: [4096]u8;
+  ws := DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep_s[..], rows = row_s[..], row_pool = pool_s[..], rev_buf = rev_b[..], arena = ar_b[..]};
+  mres := DRR_modules_report(ns[..], um[..], ul[..], dp[0..<0], gm[..], dp[..], ds[..], DRR_Lists.{constants = two_c[..]}, target, empty_sc, "checked", 1, ws, out[..]);
+  #assert !mres.overflow && mods[0].name == "a" && mods[0].done && mods[0].has_generated && mods[0].dep_count == 4 && mods[1].done && !mods[1].has_generated;
+  // pool_s[1] MUST be {"module":"z","revision":"<64-char mods[1].rev>"} (len 92), proving "a" waited for "z" and treated 1-char "z" as a module!
+  #assert pool_s[1].count == 92 && pool_s[1][0..<26] == "{\"module\":\"z\",\"revision\":\"" && pool_s[1][26..<90] == mods[1].rev;
+  // And 1-char "x" in 1-char module "a" MUST be in declarations (189B), while "" MUST be in legacy_declarations!
+  mstr := cast(string)out[0..<mres.written];
+  has_owned_x := false;
+  has_legacy_empty := false;
+  for k: 0 ..< mstr.count - 30 {
+    if mstr[k ..< k + 29] == "\"id\":\"coax.decl.v1:a:const:x\"" { has_owned_x = true; }
+    if mstr[k ..< k + 26] == "\"kind\":\"const\",\"name\":\"\",\"" { has_legacy_empty = true; }
+  }
+  #assert has_owned_x && has_legacy_empty;
+
+  // Isolated overflow on 1010/1018 (owned module dep, no descriptors) and 1022/1030 (unowned unit dep, no descriptors)
+  dep0: []string;
+  row0: []string;
+  um_owned := [2]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/a.coax", module_name = "a", text = "x", sha256 = shs, begin = 0, end_offset = 2, first_line = 1, claims = true, load_offset = 0, load_count = 0},
+    DRR_UnitMeta.{canonical = "/b.coax", module_name = "b", text = "x", sha256 = shs, begin = 2, end_offset = 4, first_line = 2, claims = true, load_offset = 0, load_count = 1}
+  ];
+  ul_o := [1]int.[0];
+  #assert DRR_modules_report(ns[..], um_owned[..], ul_o[..], dp[0..<0], empty_g, dp[0..<0], ds[0..<0], DRR_Lists.{}, target, empty_sc, "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep0, rows = row_s[..], row_pool = pool_s[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], um_owned[..], ul_o[..], dp[0..<0], empty_g, dp[0..<0], ds[0..<0], DRR_Lists.{}, target, empty_sc, "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep_s[..], rows = row0, row_pool = pool_s[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+
+  um_unowned := [2]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/u.coax", module_name = "", text = "x", sha256 = shs, begin = 0, end_offset = 2, first_line = 1, load_offset = 0, load_count = 0},
+    DRR_UnitMeta.{canonical = "/b.coax", module_name = "b", text = "x", sha256 = shs, begin = 2, end_offset = 4, first_line = 2, claims = true, load_offset = 0, load_count = 1}
+  ];
+  #assert DRR_modules_report(ns[..], um_unowned[..], ul_o[..], dp[0..<0], empty_g, dp[0..<0], ds[0..<0], DRR_Lists.{}, target, empty_sc, "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep0, rows = row_s[..], row_pool = pool_s[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+  #assert DRR_modules_report(ns[..], um_unowned[..], ul_o[..], dp[0..<0], empty_g, dp[0..<0], ds[0..<0], DRR_Lists.{}, target, empty_sc, "checked", 1, DRR_ModScratch.{mods = mods[..], seen = seen_u[..], own = own_s[..], deps = dep_s[..], rows = row0, row_pool = pool_s[..], rev_buf = rev_b[..], arena = ar_b[..]}, out[..]).overflow;
+
+  // 1326, 1341, 1348-1350, 1376, 1384, 1386, 1406, 1416-1419, 1541, 1553, 1555, 1587, 1605, 1611, 1671, 1760, 1771:
+  ns_t0: [12]AG_Node;
+  ns_t0[0] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  #assert !DRR_expr_trivial(ns_t0[..], 0);
+  ns_t0[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, own_effects = 1, proc = 7, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  #assert DRR_expr_has_call(ns_t0[..], 1);
+  ns_t0[2] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 1};
+  #assert DRR_expr_has_call(ns_t0[..], 2);
+  ns_t0[1] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 3};
+  ns_t0[3] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 4};
+  ns_t0[4] = AG_Node.{kind = AG_TAG_EXPR_CALL, own_effects = 1, proc = 7, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  ns_t0[2] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 1};
+  #assert DRR_expr_has_call(ns_t0[..], 2);
+  ns_t0[4] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  #assert !DRR_expr_has_call(ns_t0[..], 2);
+  ns_t0[4] = AG_Node.{kind = AG_TAG_EXPR_CALL, own_effects = 1, proc = 7, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+
+  // 1 vs 2 trapping non-call operands (1371) + index-1 / head=1 in seq_acc (1381) & inner_sequenced & low_expr & low_stmt
+  ns_t0[10] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns_t0[5] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, effects = 4, own_effects = 4, a = 10, b = 10};
+  ns_t0[1] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 5, b = 5};
+  #assert DRR_lowering_inner_sequenced(ns_t0[..], 1, false) && !DRR_lowering_inner_sequenced(ns_t0[..], 1, true);
+  ns_t0[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 5, b = 10};
+  #assert !DRR_lowering_inner_sequenced(ns_t0[..], 6, false);
+
+  ns_t0[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, a = 5, b = 5};
+  ns_t0[1] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 3};
+  ns_t0[3] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 6};
+  ns_t0[2] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 1};
+  #assert DRR_lowering_inner_sequenced(ns_t0[..], 2, false);
+  ns_t0[1] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 34, effects = 4, own_effects = 4, a = 10, b = 10, next = 5};
+  #assert DRR_lowering_inner_sequenced(ns_t0[..], 2, false);
+  ns_t0[2] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 6};
+  #assert DRR_lowering_inner_sequenced(ns_t0[..], 2, false);
+
+  ns_t0[7] = AG_Node.{kind = AG_TAG_PROC, name = "p", loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  ns_t0[8] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 10, c = 4, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  ns_t0[10] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns_t0[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, own_effects = 1, proc = 7, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  ns_t0[9] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, own_effects = 1, head = 1, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  ops_b: [2048]u8;
+  lctx := [1]DRR_LowCtx.[DRR_LowCtx.{ops = DRR_Buf.{buf = ops_b[..]}, unsupported = "x"}];
+  DRR_low_expr(lctx[..], ns_t0[..], um[..], empty_g, 4);
+  #assert lctx[0].ops.at == 0;
+  lctx[0].unsupported = "";
+  DRR_low_expr(lctx[..], ns_t0[..], um[..], empty_g, 8);
+  DRR_low_expr(lctx[..], ns_t0[..], um[..], empty_g, 9);
+  #assert cast(string)ops_b[0..<lctx[0].ops.at] == "{\"op\":\"call\",\"unit\":\"/a.coax\",\"line\":1,\"col\":1,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:a:proc:p\"},{\"op\":\"slice\",\"unit\":\"/a.coax\",\"line\":1,\"col\":1,\"effects\":[],\"sequenced\":false},{\"op\":\"call\",\"unit\":\"/a.coax\",\"line\":1,\"col\":1,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:a:proc:p\"},{\"op\":\"array literal\",\"unit\":\"/a.coax\",\"line\":1,\"col\":1,\"effects\":[\"call\"]}";
+
+  defers: [4]DRR_Defer;
+  lctx[0] = DRR_LowCtx.{ops = DRR_Buf.{buf = ops_b[..]}, unsupported = "x"};
+  ns_t0[1] = AG_Node.{kind = AG_TAG_STMT_IF, a = 4, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  DRR_low_stmt(lctx[..], ns_t0[..], um[..], empty_g, defers[..], 1);
+  #assert lctx[0].ops.at == 0;
+  lctx[0].unsupported = "";
+  ns_t0[11] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 1, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  DRR_low_stmt(lctx[..], ns_t0[..], um[..], empty_g, defers[..], 11);
+  #assert cast(string)ops_b[0..<lctx[0].ops.at] == "{\"op\":\"call\",\"unit\":\"/a.coax\",\"line\":1,\"col\":1,\"effects\":[\"call\"],\"calls\":\"coax.decl.v1:a:proc:p\"},{\"op\":\"branch\",\"unit\":\"/a.coax\",\"line\":1,\"col\":1}";
+
+  // 1760 (p.b = 1) & 1771 (p.contract_head = 1)
+  ns_t0[1] = AG_Node.{kind = AG_TAG_STMT_BREAK, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  ns_t0[7] = AG_Node.{kind = AG_TAG_PROC, name = "p", b = 1, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  one7 := [1]int.[7];
+  lr1 := DRR_lowering_report(ns_t0[..], ts[0..<1], um[..], empty_g, one7[..], target, empty_sc, false, "", seen[..], defers[..], ops_b[..], out[..]);
+  #assert !lr1.overflow && cast(string)out[lr1.written - 54 ..< lr1.written] == "[{\"op\":\"break\",\"unit\":\"/a.coax\",\"line\":1,\"col\":1}]}]}\n";
+  ns_t0[1] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10};
+  ns_t0[7] = AG_Node.{kind = AG_TAG_PROC, name = "p", contract_head = 1, b = 11, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  ns_t0[11] = AG_Node.{kind = AG_TAG_STMT_BREAK, loc = AG_Loc.{line = 3, column = 1, offset = 4}};
+  lr2 := DRR_lowering_report(ns_t0[..], ts[0..<1], um[..], empty_g, one7[..], target, empty_sc, false, "", seen[..], defers[..], ops_b[..], out[..]);
+  #assert !lr2.overflow && cast(string)out[lr2.written - 56 ..< lr2.written] == "\"procedure contracts are not in the lowering subset\"}]}\n";
+
+  // 1923-1941: nested #test {{}} + consecutive #forall {} + (), {}, [] depth balance + ident i += 1
+  u_lib := [2]DRR_UnitMeta.[
+    DRR_UnitMeta.{canonical = "/r.coax", begin = 0, end_offset = 10, first_line = 1},
+    DRR_UnitMeta.{canonical = "/l.coax", begin = 10, end_offset = 100, first_line = 2}
+  ];
+  lib_f := [2]bool.[false, true];
+  tk := [33]DRR_TokenLite.[
+    DRR_TokenLite.{kind = 6, text = "test", offset = 10},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 11},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 12},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 13},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 14},
+    DRR_TokenLite.{kind = 6, text = "forall", offset = 15},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 16},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 17},
+    DRR_TokenLite.{kind = 8, text = "(", offset = 18},
+    DRR_TokenLite.{kind = 6, text = "test", offset = 19},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 20},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 21},
+    DRR_TokenLite.{kind = 9, text = ")", offset = 22},
+    DRR_TokenLite.{kind = 6, text = "test", offset = 23},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 24},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 25},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 26},
+    DRR_TokenLite.{kind = 6, text = "test", offset = 27},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 28},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 29},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 30},
+    DRR_TokenLite.{kind = 6, text = "test", offset = 31},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 32},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 33},
+    DRR_TokenLite.{kind = 12, text = "[", offset = 34},
+    DRR_TokenLite.{kind = 6, text = "forall", offset = 35},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 36},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 37},
+    DRR_TokenLite.{kind = 13, text = "]", offset = 38},
+    DRR_TokenLite.{kind = 1, text = "id", offset = 39},
+    DRR_TokenLite.{kind = 6, text = "forall", offset = 40},
+    DRR_TokenLite.{kind = 10, text = "{", offset = 41},
+    DRR_TokenLite.{kind = 11, text = "}", offset = 42}
+  ];
+  do2: [33]bool;
+  #assert DRR_drop_library_checks(u_lib[..], empty_g, lib_f[..], tk[..], do2[..]);
+  for i: 0..<8 { #assert do2[i]; }
+  for i: 8..<13 { #assert !do2[i]; }
+  for i: 13..<16 { #assert do2[i]; }
+  for i: 16..<21 { #assert !do2[i]; }
+  for i: 21..<24 { #assert do2[i]; }
+  for i: 24..<30 { #assert !do2[i]; }
+  for i: 30..<33 { #assert do2[i]; }
+}

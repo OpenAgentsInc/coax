@@ -30,7 +30,7 @@ compare() {  # compare ROOT: build stage0 from ROOT's seeds, emit, compare
     printf ')COAX_FP";\n'
   } > "$w/proto_runtime.inc"
   local objs=()
-  for s in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide cli-args-pass diagnostics-pass emit-c-pass eval-pass; do
+  for s in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide cli-args-pass diagnostics-pass emit-c-pass eval-pass manifest-pass; do
     "${CC:-cc}" -std=c11 -O1 -c "bootstrap/$s.c" -o "$w/seed-$s.o" & objs+=("$w/seed-$s.o")
   done
   "${CC:-cc}" -std=c11 -O2 -c src/host_shim.c -o "$w/host_shim.o" &
@@ -65,6 +65,9 @@ compare() {  # compare ROOT: build stage0 from ROOT's seeds, emit, compare
   "$w/stage0" c lib/compiler/eval/exec.coax --library --header "$w/eval-pass.h" > "$w/eval-pass.c"
   if cmp -s bootstrap/eval-pass.c "$w/eval-pass.c" && cmp -s bootstrap/eval-pass.h "$w/eval-pass.h"; then echo "eval-pass: matches"
   else echo "eval-pass: DIFFERS from what stage0 emits"; diff bootstrap/eval-pass.c "$w/eval-pass.c" | head -20 || true; rc=1; fi
+  "$w/stage0" c lib/compiler/driver/manifest.coax --library --header "$w/manifest-pass.h" > "$w/manifest-pass.c"
+  if cmp -s bootstrap/manifest-pass.c "$w/manifest-pass.c" && cmp -s bootstrap/manifest-pass.h "$w/manifest-pass.h"; then echo "manifest-pass: matches"
+  else echo "manifest-pass: DIFFERS from what stage0 emits"; diff bootstrap/manifest-pass.c "$w/manifest-pass.c" | head -20 || true; rc=1; fi
   # checks-c needs the native-check kernels in the final compiler. Stage0
   # remains the seed comparator; it deliberately refuses native check output.
   "$w/stage0" c lib/compiler/compiler.coax --library --header "$w/proto_importer.h" > "$w/proto_importer.c"

@@ -65,6 +65,8 @@
 #load "driver/serve.coax";
 #load "driver/cli-args.coax";
 #load "driver/diagnostics.coax";
+#load "driver/manifest.coax";
+#load "driver/reports.coax";
 #load "driver/ast-build.coax";
 #load "passes/concurrency-pass.coax";
 #load "passes/effects-facts.coax";

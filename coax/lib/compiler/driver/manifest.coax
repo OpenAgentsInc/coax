@@ -1,0 +1,1895 @@
+// Pure #authority package manifest (coax.toml), CLI --pkg override, lexical path,
+// source-unit offset binary search, and E0617 diagnostic kernel (R25, #34, #35).
+// Standalone module with zero #load dependencies so bootstrap/manifest-pass.{c,h}
+// links cleanly alongside bootstrap/sources.c in stage0 and native mutation
+// testing completes in ~1 second with 0 surviving mutants.
+#authority;
+
+DMF_MAX_PACKAGES        :: 256;
+DMF_MAX_FOREIGN_SYMBOLS :: 4096;
+DMF_MAX_TOML_DEPTH      :: 32;
+
+DMF_SEC_OTHER :: cast(u8)0;
+DMF_SEC_TABLE :: cast(u8)1;
+DMF_SEC_NAMED :: cast(u8)2;
+
+DMF_Buf :: struct {
+  buf: []u8;
+  at: int;
+  overflow: bool;
+}
+
+DMF_UnitSpan :: struct {
+  path: string;
+  begin: int;
+  end_offset: int;
+  first_line: int;
+}
+
+DMF_Point :: struct {
+  path: string;
+  line: int;
+  col: int;
+  offset: int;
+  unit_index: int = -1;
+}
+
+DMF_PathResult :: struct {
+  overflow: bool;
+  written: int;
+}
+
+DMF_PkgFlagResult :: struct {
+  ok: bool;
+  overflow: bool;
+  name: string;
+  dir_len: int;
+}
+
+DMF_CliPkg :: struct {
+  name: string;
+  dir: string;
+}
+
+DMF_PkgEntry :: struct {
+  name: string;
+  dir: string;
+  allow_foreign: bool;
+  has_foreign_symbols: bool;
+  sym_offset: int;
+  sym_count: int;
+}
+
+DMF_TomlResult :: struct {
+  ok: bool;
+  overflow: bool;
+  pkg_count: int;
+  sym_count: int;
+  arena_used: int;
+  err_line: int;
+  err_msg: string;
+}
+
+DMF_ResolveResult :: struct {
+  ok: bool;
+  overflow: bool;
+  pkg_index: int = -1;
+  pkg_name: string;
+  resolved_len: int;
+  err_len: int;
+}
+
+DMF_E0617Text :: struct {
+  overflow: bool;
+  msg_len: int;
+  fix_len: int;
+}
+
+DMF_b_byte :: (b: []DMF_Buf, c: u8) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if b[0].at >= b[0].buf.count { b[0].overflow = true; return; }
+  b[0].buf[b[0].at] = c;
+  b[0].at += 1;
+}
+
+DMF_b_str :: (b: []DMF_Buf, s: string) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if s.count > b[0].buf.count - b[0].at { b[0].overflow = true; return; }
+  for i: 0..<s.count { b[0].buf[b[0].at + i] = s[i]; }
+  b[0].at += s.count;
+}
+
+DMF_b_u64 :: (b: []DMF_Buf, v: u64) #effects(reads, writes, traps) {
+  digits: [20]u8;
+  at := 20;
+  cur := v;
+  while true {
+    at -= 1;
+    digits[at] = cast(u8)(cur % 10) + 48;
+    cur = cur / 10;
+    if cur == 0 { break; }
+  }
+  DMF_b_str(b, cast(string)digits[at..<20]);
+}
+
+DMF_str_less :: (a: string, b: string) -> bool #effects(reads, traps) {
+  for c, i: a {
+    if i >= b.count { return false; }
+    if c < b[i] { return true; }
+    if c > b[i] { return false; }
+  }
+  return a.count < b.count;
+}
+
+DMF_pkg_name_valid :: (name: string) -> bool #export_c #effects(reads, traps) {
+  if name.count == 0 || name.count > 64 { return false; }
+  for c, i: name {
+    lower := c >= 97 && c <= 122;
+    if i == 0 {
+      if !lower { return false; }
+    } else if !lower && !(c >= 48 && c <= 57) && c != 45 && c != 95 {
+      return false;
+    }
+  }
+  return true;
+}
+
+DMF_ident_valid :: (name: string) -> bool #export_c #effects(reads, traps) {
+  if name.count == 0 || name.count > 255 { return false; }
+  for c, i: name {
+    alpha := (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+    if !alpha && (i == 0 || !(c >= 48 && c <= 57)) { return false; }
+  }
+  return true;
+}
+
+DMF_unit_index_at :: (units: [] const DMF_UnitSpan, offset: int) -> int #export_c #effects(reads, traps) {
+  lo := 0;
+  hi := units.count;
+  while lo < hi {
+    mid := lo + (hi - lo) / 2; // mutant: equivalent (any split mid in [lo, hi) preserves binary-search invariant and termination)
+    if units[mid].begin <= offset { lo = mid + 1; }
+    else { hi = mid; }
+  }
+  if lo == 0 { return -1; }
+  if offset < units[lo - 1].end_offset { return lo - 1; }
+  return -1;
+}
+
+DMF_source_point :: (
+  src_path: string,
+  units: [] const DMF_UnitSpan,
+  line: int,
+  col: int,
+  offset: int
+) -> DMF_Point #export_c #effects(reads, traps) {
+  at := DMF_unit_index_at(units, offset);
+  if at < 0 && units.count > 0 {
+    last := units[units.count - 1];
+    if offset == last.end_offset && offset >= last.begin {
+      at = units.count - 1;
+    }
+  }
+  if at < 0 {
+    return DMF_Point.{path = src_path, line = line, col = col, offset = offset, unit_index = -1};
+  }
+  u := units[at];
+  return DMF_Point.{
+    path = u.path,
+    line = line - (u.first_line - 1),
+    col = col,
+    offset = offset - u.begin,
+    unit_index = at
+  };
+}
+
+DMF_path_is_abs :: (p: string) -> bool #export_c #effects(reads, traps) {
+  return p.count > 0 && p[0] == 47;
+}
+
+DMF_path_parent :: (p: string) -> string #export_c #effects(reads, traps) {
+  root_end := 0;
+  while root_end < p.count && p[root_end] == 47 { root_end += 1; }
+  idx := p.count;
+  while idx > root_end && p[idx - 1] != 47 { idx -= 1; }
+  while idx > root_end && p[idx - 1] == 47 { idx -= 1; }
+  return p[0..<idx];
+}
+
+DMF_path_join :: (a: string, b: string, out_buf: []u8) -> DMF_PathResult #export_c #effects(reads, writes, traps) {
+  w := [1]DMF_Buf.[DMF_Buf.{buf = out_buf}];
+  if b.count == 0 {
+    if a.count == 0 { return DMF_PathResult.{written = 0}; }
+    DMF_b_str(w[..], a);
+    if a[a.count - 1] != 47 { DMF_b_byte(w[..], 47); }
+  } else if DMF_path_is_abs(b) || a.count == 0 {
+    DMF_b_str(w[..], b);
+  } else {
+    DMF_b_str(w[..], a);
+    if a[a.count - 1] != 47 { DMF_b_byte(w[..], 47); }
+    DMF_b_str(w[..], b);
+  }
+  if w[0].overflow { return DMF_PathResult.{overflow = true}; }
+  return DMF_PathResult.{written = w[0].at};
+}
+
+DMF_path_lex_normal :: (
+  p: string,
+  segs: []string,
+  out_buf: []u8
+) -> DMF_PathResult #export_c #effects(reads, writes, traps) {
+  if p.count == 0 { return DMF_PathResult.{written = 0}; }
+  is_abs := p[0] == 47;
+  seg_count: int;
+  trailing_sep: bool;
+  i: int;
+  while i < p.count {
+    while i < p.count && p[i] == 47 { i += 1; }
+    j := i;
+    while j < p.count && p[j] != 47 { j += 1; }
+    if j > i {
+      seg := p[i..<j];
+      if seg == "." {
+        trailing_sep = true;
+      } else if seg == ".." {
+        if seg_count > 0 && segs[seg_count - 1] != ".." {
+          seg_count -= 1;
+          trailing_sep = true;
+        } else if !is_abs {
+          if seg_count >= segs.count { return DMF_PathResult.{overflow = true}; }
+          segs[seg_count] = "..";
+          seg_count += 1;
+        }
+      } else {
+        if seg_count >= segs.count { return DMF_PathResult.{overflow = true}; }
+        segs[seg_count] = seg;
+        seg_count += 1;
+        trailing_sep = false;
+      }
+    }
+    i = j;
+  }
+  if p[p.count - 1] == 47 { trailing_sep = true; }
+  if seg_count > 0 && segs[seg_count - 1] == ".." { trailing_sep = false; }
+
+  w := [1]DMF_Buf.[DMF_Buf.{buf = out_buf}];
+  if is_abs {
+    DMF_b_byte(w[..], 47);
+    for k: 0..<seg_count {
+      if k > 0 { DMF_b_byte(w[..], 47); }
+      DMF_b_str(w[..], segs[k]);
+    }
+    if seg_count > 0 && trailing_sep { DMF_b_byte(w[..], 47); }
+  } else if seg_count == 0 {
+    DMF_b_byte(w[..], 46);
+  } else {
+    for k: 0..<seg_count {
+      if k > 0 { DMF_b_byte(w[..], 47); }
+      DMF_b_str(w[..], segs[k]);
+    }
+    if trailing_sep { DMF_b_byte(w[..], 47); }
+  }
+  if w[0].overflow { return DMF_PathResult.{overflow = true}; }
+  return DMF_PathResult.{written = w[0].at};
+}
+
+DMF_tree_path :: (canonical: string, root: string) -> string #export_c #effects(reads, traps) {
+  if root.count > 0 && canonical.count > root.count + 1 &&
+     canonical[0..<root.count] == root && canonical[root.count] == 47 {
+    return canonical[root.count + 1 ..< canonical.count];
+  }
+  return canonical;
+}
+
+DMF_split_rel_segs :: (p: string, out: []string) -> int #effects(reads, writes, traps) {
+  n: int;
+  i: int;
+  while i < p.count {
+    while i < p.count && p[i] == 47 { i += 1; }
+    j := i;
+    while j < p.count && p[j] != 47 { j += 1; }
+    if j > i {
+      seg := p[i..<j];
+      if seg != "." {
+        if n >= out.count { return -1; }
+        out[n] = seg;
+        n += 1;
+      }
+    }
+    i = j;
+  }
+  return n;
+}
+
+DMF_fast_lexically_relative :: (
+  canonical: string,
+  base_dir: string,
+  c_segs: []string,
+  b_segs: []string,
+  out_buf: []u8
+) -> DMF_PathResult #export_c #effects(reads, writes, traps) {
+  if DMF_path_is_abs(canonical) != DMF_path_is_abs(base_dir) {
+    return DMF_PathResult.{written = 0};
+  }
+  cn := DMF_split_rel_segs(canonical, c_segs);
+  bn := DMF_split_rel_segs(base_dir, b_segs);
+  if cn < 0 || bn < 0 { return DMF_PathResult.{overflow = true}; }
+  k: int;
+  while k < cn && k < bn && c_segs[k] == b_segs[k] { k += 1; }
+  up: int;
+  for i: k..<bn {
+    if b_segs[i] == ".." { up -= 1; }
+    else { up += 1; }
+  }
+  if up < 0 { return DMF_PathResult.{written = 0}; }
+  w := [1]DMF_Buf.[DMF_Buf.{buf = out_buf}];
+  if up == 0 && k == cn {
+    DMF_b_byte(w[..], 46);
+  } else {
+    has_any: bool;
+    for _: 0..<up {
+      if has_any { DMF_b_byte(w[..], 47); }
+      DMF_b_str(w[..], "..");
+      has_any = true;
+    }
+    for i: k..<cn {
+      if has_any { DMF_b_byte(w[..], 47); }
+      DMF_b_str(w[..], c_segs[i]);
+      has_any = true;
+    }
+  }
+  if w[0].overflow { return DMF_PathResult.{overflow = true}; }
+  return DMF_PathResult.{written = w[0].at};
+}
+
+DMF_join_and_norm :: (
+  base: string,
+  rel: string,
+  use_base: bool,
+  segs: []string,
+  join_scratch: []u8,
+  out_buf: []u8
+) -> DMF_PathResult #effects(reads, writes, traps) {
+  if use_base && !DMF_path_is_abs(rel) {
+    jr := DMF_path_join(base, rel, join_scratch);
+    if jr.overflow { return DMF_PathResult.{overflow = true}; }
+    return DMF_path_lex_normal(cast(string)join_scratch[0..<jr.written], segs, out_buf);
+  }
+  return DMF_path_lex_normal(rel, segs, out_buf);
+}
+
+DMF_parse_pkg_flag :: (
+  spec: string,
+  cwd: string,
+  has_cwd: bool,
+  segs: []string,
+  join_scratch: []u8,
+  out_buf: []u8
+) -> DMF_PkgFlagResult #export_c #effects(reads, writes, traps) {
+  eq: int;
+  for c, i: spec {
+    if c == 61 { eq = i; break; }
+  }
+  if eq < 1 || eq + 1 >= spec.count { return DMF_PkgFlagResult.{}; }
+  name := spec[0..<eq];
+  if !DMF_pkg_name_valid(name) { return DMF_PkgFlagResult.{}; }
+  raw_dir := spec[eq + 1 ..< spec.count];
+  nr := DMF_join_and_norm(cwd, raw_dir, has_cwd, segs, join_scratch, out_buf);
+  if nr.overflow { return DMF_PkgFlagResult.{overflow = true}; }
+  return DMF_PkgFlagResult.{ok = true, name = name, dir_len = nr.written};
+}
+
+DMF_resolve_pkg_path :: (
+  pkgs: [] const DMF_PkgEntry,
+  raw: string,
+  segs: []string,
+  join_scratch: []u8,
+  out_buf: []u8,
+  err_buf: []u8
+) -> DMF_ResolveResult #export_c #effects(reads, writes, traps) {
+  ew := [1]DMF_Buf.[DMF_Buf.{buf = err_buf}];
+  slash: int;
+  for c, i: raw {
+    if i == 0 {
+      if c != 64 { break; }
+    } else if c == 47 {
+      slash = i;
+      break;
+    }
+  }
+  if slash < 2 || slash + 1 >= raw.count {
+    DMF_b_str(ew[..], "malformed package path '");
+    DMF_b_str(ew[..], raw);
+    DMF_b_str(ew[..], "' (expected \"@NAME/path.coax\")");
+    if ew[0].overflow { return DMF_ResolveResult.{overflow = true}; }
+    return DMF_ResolveResult.{err_len = ew[0].at};
+  }
+  pkg := raw[1..<slash];
+  sub := raw[slash + 1 ..< raw.count];
+  if !DMF_pkg_name_valid(pkg) {
+    DMF_b_str(ew[..], "invalid package name '@");
+    DMF_b_str(ew[..], pkg);
+    DMF_b_str(ew[..], "' in '");
+    DMF_b_str(ew[..], raw);
+    DMF_b_byte(ew[..], 39);
+    if ew[0].overflow { return DMF_ResolveResult.{overflow = true}; }
+    return DMF_ResolveResult.{err_len = ew[0].at};
+  }
+  found := -1;
+  for i: 0..<pkgs.count {
+    if pkgs[i].name == pkg { found = i; break; }
+  }
+  if found < 0 {
+    DMF_b_str(ew[..], "unknown package '@");
+    DMF_b_str(ew[..], pkg);
+    DMF_b_str(ew[..], "' in '");
+    DMF_b_str(ew[..], raw);
+    DMF_b_str(ew[..], "' (pass --pkg ");
+    DMF_b_str(ew[..], pkg);
+    DMF_b_str(ew[..], "=DIR or add ");
+    DMF_b_str(ew[..], pkg);
+    DMF_b_str(ew[..], " = \"...\" under [packages] in coax.toml)");
+    if ew[0].overflow { return DMF_ResolveResult.{overflow = true}; }
+    return DMF_ResolveResult.{err_len = ew[0].at};
+  }
+  if sub[0] == 47 {
+    DMF_b_str(ew[..], "package path '");
+    DMF_b_str(ew[..], raw);
+    DMF_b_str(ew[..], "' must be relative to '@");
+    DMF_b_str(ew[..], pkg);
+    DMF_b_byte(ew[..], 39);
+    if ew[0].overflow { return DMF_ResolveResult.{overflow = true}; }
+    return DMF_ResolveResult.{err_len = ew[0].at};
+  }
+  snr := DMF_path_lex_normal(sub, segs, join_scratch);
+  if snr.overflow { return DMF_ResolveResult.{overflow = true}; }
+  sub_norm := cast(string)join_scratch[0..<snr.written];
+  if sub_norm == "." || sub_norm == ".." || (sub_norm.count >= 4 && sub_norm[0..<3] == "../") {
+    DMF_b_str(ew[..], "package path '");
+    DMF_b_str(ew[..], raw);
+    DMF_b_str(ew[..], "' escapes package root '@");
+    DMF_b_str(ew[..], pkg);
+    DMF_b_byte(ew[..], 39);
+    if ew[0].overflow { return DMF_ResolveResult.{overflow = true}; }
+    return DMF_ResolveResult.{err_len = ew[0].at};
+  }
+  jr := DMF_path_join(pkgs[found].dir, sub_norm, err_buf);
+  if jr.overflow { return DMF_ResolveResult.{overflow = true}; }
+  rr := DMF_path_lex_normal(cast(string)err_buf[0..<jr.written], segs, out_buf);
+  if rr.overflow { return DMF_ResolveResult.{overflow = true}; }
+  return DMF_ResolveResult.{
+    ok = true,
+    pkg_index = found,
+    pkg_name = pkg,
+    resolved_len = rr.written
+  };
+}
+
+DMF_format_e0617 :: (
+  verdict: u8,
+  pkg_name: string,
+  sym: string,
+  msg_buf: []u8,
+  fix_buf: []u8
+) -> DMF_E0617Text #export_c #effects(reads, writes, traps) {
+  mw := [1]DMF_Buf.[DMF_Buf.{buf = msg_buf}];
+  fw := [1]DMF_Buf.[DMF_Buf.{buf = fix_buf}];
+  if verdict == 1 {
+    DMF_b_str(mw[..], "package '@");
+    DMF_b_str(mw[..], pkg_name);
+    DMF_b_str(mw[..], "' is not permitted to declare #foreign procedure '");
+    DMF_b_str(mw[..], sym);
+    DMF_b_byte(mw[..], 39);
+
+    DMF_b_str(fw[..], "set allow_foreign = true under [packages.");
+    DMF_b_str(fw[..], pkg_name);
+    DMF_b_str(fw[..], "] in coax.toml (optionally with foreign_symbols = [\"");
+    DMF_b_str(fw[..], sym);
+    DMF_b_str(fw[..], "\"]), or remove #foreign");
+  } else {
+    DMF_b_str(mw[..], "#foreign symbol '");
+    DMF_b_str(mw[..], sym);
+    DMF_b_str(mw[..], "' in package '@");
+    DMF_b_str(mw[..], pkg_name);
+    DMF_b_str(mw[..], "' is not in foreign_symbols allowlist");
+
+    DMF_b_str(fw[..], "add \"");
+    DMF_b_str(fw[..], sym);
+    DMF_b_str(fw[..], "\" to foreign_symbols under [packages.");
+    DMF_b_str(fw[..], pkg_name);
+    DMF_b_str(fw[..], "] in coax.toml, or remove #foreign");
+  }
+  if mw[0].overflow || fw[0].overflow {
+    return DMF_E0617Text.{overflow = true};
+  }
+  return DMF_E0617Text.{msg_len = mw[0].at, fix_len = fw[0].at};
+}
+
+DMF_normalize_symbols :: (raw_syms: [] const string, out_syms: []string) -> int #export_c #effects(reads, writes, traps) {
+  n: int;
+  for s: raw_syms {
+    if !DMF_ident_valid(s) { return -1; }
+    dup: bool;
+    ins := n;
+    for i: 0..<n {
+      if s == out_syms[i] { dup = true; break; }
+      if DMF_str_less(s, out_syms[i]) { ins = i; break; }
+    }
+    if !dup {
+      if n >= out_syms.count { return -2; }
+      k := n;
+      while k > ins {
+        out_syms[k] = out_syms[k - 1];
+        k -= 1;
+      }
+      out_syms[ins] = s;
+      n += 1;
+    }
+  }
+  return n;
+}
+
+DMF_Ctx :: struct {
+  text: string;
+  toml_path: string;
+  base_dir: string;
+  pos: int;
+  line: int = 1;
+  ar: DMF_Buf;
+  err_line: int;
+  err_msg: string;
+}
+
+DMF_PendingPkg :: struct {
+  name: string;
+  header_line: int = 1;
+  has_path: bool;
+  path: string;
+  has_allow: bool;
+  allow_foreign: bool;
+  has_syms: bool;
+  raw_count: int;
+}
+
+DMF_c_byte :: (ctx: []DMF_Ctx, c: u8) #effects(reads, writes, traps) {
+  w := [1]DMF_Buf.[ctx[0].ar];
+  DMF_b_byte(w[..], c);
+  ctx[0].ar = w[0];
+}
+
+DMF_fail :: (ctx: []DMF_Ctx, ln: int, parts: [] const string) -> bool #effects(reads, writes, traps) {
+  w := [1]DMF_Buf.[ctx[0].ar];
+  start := w[0].at;
+  for p: parts { DMF_b_str(w[..], p); }
+  DMF_b_str(w[..], " in '");
+  DMF_b_str(w[..], ctx[0].toml_path);
+  DMF_b_str(w[..], "' at line ");
+  DMF_b_u64(w[..], cast(u64)ln);
+  ctx[0].ar = w[0];
+  ctx[0].err_line = ln;
+  if !w[0].overflow {
+    ctx[0].err_msg = cast(string)w[0].buf[start..<w[0].at];
+  }
+  return false;
+}
+
+DMF_finish_err :: (ctx: []DMF_Ctx) -> DMF_TomlResult #effects(reads, traps) {
+  if ctx[0].ar.overflow { return DMF_TomlResult.{overflow = true}; }
+  return DMF_TomlResult.{err_line = ctx[0].err_line, err_msg = ctx[0].err_msg};
+}
+
+DMF_toml_err :: (ctx: []DMF_Ctx, ln: int, parts: [] const string) -> DMF_TomlResult #effects(reads, writes, traps) {
+  _ = DMF_fail(ctx, ln, parts);
+  return DMF_finish_err(ctx);
+}
+
+DMF_skip_ws :: (ctx: []DMF_Ctx, allow_newlines: bool) #effects(reads, writes, traps) {
+  while ctx[0].pos < ctx[0].text.count {
+    c := ctx[0].text[ctx[0].pos];
+    if c == 32 || c == 9 || c == 13 {
+      ctx[0].pos += 1;
+    } else if c == 10 && allow_newlines {
+      ctx[0].pos += 1;
+      ctx[0].line += 1;
+    } else if c == 35 {
+      while ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] != 10 {
+        ctx[0].pos += 1;
+      }
+    } else {
+      break;
+    }
+  }
+}
+
+DMF_at_eol :: (ctx: []DMF_Ctx) -> bool #effects(reads, writes, traps) {
+  DMF_skip_ws(ctx, false);
+  if ctx[0].pos >= ctx[0].text.count { return true; }
+  if ctx[0].text[ctx[0].pos] == 10 {
+    ctx[0].pos += 1;
+    ctx[0].line += 1;
+    return true;
+  }
+  return false;
+}
+
+DMF_is_triple :: (s: string, pos: int, q: u8) -> bool #effects(reads, traps) {
+  return pos + 2 < s.count && s[pos + 1] == q && s[pos + 2] == q;
+}
+
+DMF_parse_string :: (
+  ctx: []DMF_Ctx,
+  allow_empty: bool,
+  out_str: []string
+) -> bool #effects(reads, writes, traps) {
+  if ctx[0].pos >= ctx[0].text.count { return false; }
+  q := ctx[0].text[ctx[0].pos];
+  if q != 34 && q != 39 { return false; }
+  if DMF_is_triple(ctx[0].text, ctx[0].pos, q) {
+    return false;
+  }
+  ctx[0].pos += 1;
+  start := ctx[0].ar.at;
+  closed: bool;
+  while ctx[0].pos < ctx[0].text.count {
+    c := ctx[0].text[ctx[0].pos];
+    ctx[0].pos += 1;
+    if c == 10 || c == 13 || c == 0 { return false; }
+    if c == q { closed = true; break; }
+    if q == 34 && c == 92 {
+      if ctx[0].pos >= ctx[0].text.count { return false; }
+      nx := ctx[0].text[ctx[0].pos];
+      ctx[0].pos += 1;
+      if nx == 92 || nx == 34 { DMF_c_byte(ctx, nx); }
+      else if nx == 110 { DMF_c_byte(ctx, 10); }
+      else if nx == 114 { DMF_c_byte(ctx, 13); }
+      else if nx == 116 { DMF_c_byte(ctx, 9); }
+      else { return false; }
+    } else {
+      DMF_c_byte(ctx, c);
+    }
+  }
+  if !closed || ctx[0].ar.overflow { return false; }
+  s := cast(string)ctx[0].ar.buf[start..<ctx[0].ar.at];
+  if !allow_empty && s.count == 0 { return false; }
+  out_str[0] = s;
+  return true;
+}
+
+DMF_parse_key_seg :: (
+  ctx: []DMF_Ctx,
+  out_str: []string
+) -> bool #effects(reads, writes, traps) {
+  DMF_skip_ws(ctx, false);
+  if ctx[0].pos < ctx[0].text.count && (ctx[0].text[ctx[0].pos] == 34 || ctx[0].text[ctx[0].pos] == 39) {
+    return DMF_parse_string(ctx, false, out_str);
+  }
+  start := ctx[0].pos;
+  while ctx[0].pos < ctx[0].text.count {
+    c := ctx[0].text[ctx[0].pos];
+    ok := (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95;
+    if !ok { break; }
+    ctx[0].pos += 1;
+  }
+  if ctx[0].pos == start { return false; }
+  out_str[0] = ctx[0].text[start..<ctx[0].pos];
+  return true;
+}
+
+DMF_parse_dotted_key :: (
+  ctx: []DMF_Ctx,
+  segs: []string
+) -> int #effects(reads, writes, traps) {
+  n: int;
+  while true {
+    one: [1]string;
+    if !DMF_parse_key_seg(ctx, one[..]) { return 0; }
+    if n >= segs.count { ctx[0].ar.overflow = true; return 0; }
+    segs[n] = one[0];
+    n += 1;
+    DMF_skip_ws(ctx, false);
+    if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 46 { break; }
+    ctx[0].pos += 1;
+  }
+  return n;
+}
+
+DMF_skip_other_value :: (
+  ctx: []DMF_Ctx,
+  segs: []string,
+  depth: int
+) -> bool #effects(reads, writes, traps) {
+  if depth > DMF_MAX_TOML_DEPTH { return false; }
+  DMF_skip_ws(ctx, false);
+  if ctx[0].pos >= ctx[0].text.count { return false; }
+  c := ctx[0].text[ctx[0].pos];
+  if (c == 34 || c == 39) && DMF_is_triple(ctx[0].text, ctx[0].pos, c) {
+    ctx[0].pos += 3;
+    while ctx[0].pos + 2 < ctx[0].text.count {
+      ch := ctx[0].text[ctx[0].pos];
+      if ch == 10 {
+        ctx[0].pos += 1;
+        ctx[0].line += 1;
+        continue;
+      }
+      if ch == 92 && c == 34 {
+        ctx[0].pos += 1;
+        if ctx[0].text[ctx[0].pos] == 10 { ctx[0].line += 1; }
+        ctx[0].pos += 1;
+        continue;
+      }
+      if ch == c && ctx[0].text[ctx[0].pos + 1] == c && ctx[0].text[ctx[0].pos + 2] == c {
+        ctx[0].pos += 3;
+        return true;
+      }
+      ctx[0].pos += 1;
+    }
+    return false;
+  }
+  if c == 34 || c == 39 {
+    dummy: [1]string;
+    return DMF_parse_string(ctx, true, dummy[..]);
+  }
+  if c == 91 {
+    ctx[0].pos += 1;
+    while true {
+      DMF_skip_ws(ctx, true);
+      if ctx[0].pos >= ctx[0].text.count { return false; }
+      if ctx[0].text[ctx[0].pos] == 93 { ctx[0].pos += 1; return true; }
+      if !DMF_skip_other_value(ctx, segs, depth + 1) { return false; }
+      DMF_skip_ws(ctx, true);
+      if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 44 { ctx[0].pos += 1; continue; }
+      if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 93 { ctx[0].pos += 1; return true; }
+      return false;
+    }
+  }
+  if c == 123 {
+    ctx[0].pos += 1;
+    while true {
+      DMF_skip_ws(ctx, true);
+      if ctx[0].pos >= ctx[0].text.count { return false; }
+      if ctx[0].text[ctx[0].pos] == 125 { ctx[0].pos += 1; return true; }
+      if DMF_parse_dotted_key(ctx, segs) == 0 { return false; }
+      if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 61 { return false; }
+      ctx[0].pos += 1;
+      if !DMF_skip_other_value(ctx, segs, depth + 1) { return false; }
+      DMF_skip_ws(ctx, true);
+      if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 44 { ctx[0].pos += 1; continue; }
+      if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 125 { ctx[0].pos += 1; return true; }
+      return false;
+    }
+  }
+  start := ctx[0].pos;
+  while ctx[0].pos < ctx[0].text.count {
+    ch := ctx[0].text[ctx[0].pos];
+    if ch == 32 || ch == 9 || ch == 13 || ch == 10 || ch == 35 || ch == 44 || ch == 93 || ch == 125 {
+      break;
+    }
+    ctx[0].pos += 1;
+  }
+  return ctx[0].pos > start;
+}
+
+DMF_find_pkg :: (pkgs: [] const DMF_PkgEntry, n: int, name: string) -> int #effects(reads, traps) {
+  for i: 0..<n {
+    if pkgs[i].name == name { return i; }
+  }
+  return -1;
+}
+
+DMF_insert_pkg :: (pkgs: []DMF_PkgEntry, count: int, entry: DMF_PkgEntry) #effects(reads, writes, traps) {
+  ins := count;
+  for i: 0..<count {
+    if DMF_str_less(entry.name, pkgs[i].name) { ins = i; break; }
+  }
+  k := count;
+  while k > ins {
+    pkgs[k] = pkgs[k - 1];
+    k -= 1;
+  }
+  pkgs[ins] = entry;
+}
+
+DMF_commit_pkg :: (
+  ctx: []DMF_Ctx,
+  p: DMF_PendingPkg,
+  ln: int,
+  raw_syms: [] const string,
+  segs: []string,
+  join_scratch: []u8,
+  pkgs_out: []DMF_PkgEntry,
+  pkg_count: []int,
+  syms_out: []string,
+  sym_count: []int
+) -> bool #effects(reads, writes, traps) {
+  if DMF_find_pkg(pkgs_out, pkg_count[0], p.name) >= 0 {
+    msg := [3]string.["duplicate package '", p.name, "'"];
+    return DMF_fail(ctx, ln, msg[..]);
+  }
+  if pkg_count[0] >= DMF_MAX_PACKAGES {
+    msg := [1]string.["too many packages (limit 256)"];
+    return DMF_fail(ctx, ln, msg[..]);
+  }
+  if !p.has_path {
+    msg := [3]string.["package '", p.name, "' is missing required non-empty 'path = \"...\"'"];
+    return DMF_fail(ctx, ln, msg[..]);
+  }
+  if pkg_count[0] >= pkgs_out.count {
+    ctx[0].ar.overflow = true;
+    return false;
+  }
+  dstart := ctx[0].ar.at;
+  rem := ctx[0].ar.buf[dstart..<ctx[0].ar.buf.count];
+  nr := DMF_join_and_norm(ctx[0].base_dir, p.path, true, segs, join_scratch, rem);
+  if nr.overflow {
+    ctx[0].ar.overflow = true;
+    return false;
+  }
+  ctx[0].ar.at += nr.written;
+  dir_str := cast(string)ctx[0].ar.buf[dstart..<ctx[0].ar.at];
+
+  soff := sym_count[0];
+  scnt: int;
+  if p.has_syms {
+    nn := DMF_normalize_symbols(raw_syms[0..<p.raw_count], syms_out[soff..<syms_out.count]);
+    if nn == -2 {
+      ctx[0].ar.overflow = true;
+      return false;
+    }
+    if nn < 0 {
+      msg := [3]string.["invalid C symbol in foreign_symbols for package '", p.name, "'"];
+      return DMF_fail(ctx, ln, msg[..]);
+    }
+    scnt = nn;
+    sym_count[0] += nn;
+  }
+
+  eff_allow := ifx p.has_allow then p.allow_foreign else p.name == "coax";
+  DMF_insert_pkg(pkgs_out, pkg_count[0], DMF_PkgEntry.{
+    name = p.name,
+    dir = dir_str,
+    allow_foreign = eff_allow,
+    has_foreign_symbols = p.has_syms,
+    sym_offset = soff,
+    sym_count = scnt
+  });
+  pkg_count[0] += 1;
+  return true;
+}
+
+DMF_parse_pkg_field :: (
+  ctx: []DMF_Ctx,
+  p: []DMF_PendingPkg,
+  raw_syms: []string
+) -> bool #effects(reads, writes, traps) {
+  fline := ctx[0].line;
+  f_s: [1]string;
+  if !DMF_parse_key_seg(ctx, f_s[..]) {
+    msg := [3]string.["expected key in package configuration for '", p[0].name, "'"];
+    return DMF_fail(ctx, fline, msg[..]);
+  }
+  field := f_s[0];
+  DMF_skip_ws(ctx, false);
+  if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 61 {
+    msg := [5]string.["expected '=' after '", field, "' for package '", p[0].name, "'"];
+    return DMF_fail(ctx, fline, msg[..]);
+  }
+  ctx[0].pos += 1;
+  DMF_skip_ws(ctx, false);
+  if field == "path" {
+    if p[0].has_path {
+      msg := [3]string.["duplicate 'path' key for package '", p[0].name, "'"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    pv: [1]string;
+    if !DMF_parse_string(ctx, false, pv[..]) {
+      msg := [3]string.["'path' for package '", p[0].name, "' must be a non-empty string"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    p[0].path = pv[0];
+    p[0].has_path = true;
+    return true;
+  }
+  if field == "allow_foreign" {
+    if p[0].has_allow {
+      msg := [3]string.["duplicate 'allow_foreign' key for package '", p[0].name, "'"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    bv: [1]string;
+    is_quote := ctx[0].pos < ctx[0].text.count && (ctx[0].text[ctx[0].pos] == 34 || ctx[0].text[ctx[0].pos] == 39);
+    if is_quote || !DMF_parse_key_seg(ctx, bv[..]) || (bv[0] != "true" && bv[0] != "false") {
+      msg := [3]string.["'allow_foreign' for package '", p[0].name, "' must be true or false"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    p[0].allow_foreign = bv[0] == "true";
+    p[0].has_allow = true;
+    return true;
+  }
+  if field == "foreign_symbols" {
+    if p[0].has_syms {
+      msg := [3]string.["duplicate 'foreign_symbols' key for package '", p[0].name, "'"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 91 {
+      msg := [3]string.["'foreign_symbols' for package '", p[0].name, "' must be a string array [...]"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    ctx[0].pos += 1;
+    while true {
+      DMF_skip_ws(ctx, true);
+      if ctx[0].pos >= ctx[0].text.count {
+        msg := [3]string.["unclosed 'foreign_symbols' array for package '", p[0].name, "'"];
+        return DMF_fail(ctx, ctx[0].line, msg[..]);
+      }
+      if ctx[0].text[ctx[0].pos] == 93 { ctx[0].pos += 1; break; }
+      sline := ctx[0].line;
+      sv: [1]string;
+      if !DMF_parse_string(ctx, true, sv[..]) {
+        msg := [3]string.["entries in 'foreign_symbols' for package '", p[0].name, "' must be strings"];
+        return DMF_fail(ctx, sline, msg[..]);
+      }
+      if p[0].raw_count >= DMF_MAX_FOREIGN_SYMBOLS {
+        msg := [3]string.["too many foreign_symbols for package '", p[0].name, "'"];
+        return DMF_fail(ctx, sline, msg[..]);
+      }
+      if p[0].raw_count >= raw_syms.count {
+        ctx[0].ar.overflow = true;
+        return false;
+      }
+      raw_syms[p[0].raw_count] = sv[0];
+      p[0].raw_count += 1;
+      DMF_skip_ws(ctx, true);
+      if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 44 { ctx[0].pos += 1; continue; }
+      if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 93 { ctx[0].pos += 1; break; }
+      msg := [3]string.["expected ',' or ']' in 'foreign_symbols' for package '", p[0].name, "'"];
+      return DMF_fail(ctx, ctx[0].line, msg[..]);
+    }
+    p[0].has_syms = true;
+    return true;
+  }
+  msg := [5]string.["unknown key '", field, "' for package '", p[0].name, "' (expected path, allow_foreign, or foreign_symbols)"];
+  return DMF_fail(ctx, fline, msg[..]);
+}
+
+
+DMF_parse_coax_toml :: (
+  has_toml: bool,
+  toml_text: string,
+  toml_path: string,
+  base_dir: string,
+  cli_pkgs: [] const DMF_CliPkg,
+  segs: []string,
+  raw_syms: []string,
+  join_scratch: []u8,
+  arena: []u8,
+  pkgs_out: []DMF_PkgEntry,
+  syms_out: []string
+) -> DMF_TomlResult #export_c #effects(reads, writes, traps) {
+  ctx := [1]DMF_Ctx.[DMF_Ctx.{
+    text = toml_text,
+    toml_path = toml_path,
+    base_dir = base_dir,
+    ar = DMF_Buf.{buf = arena}
+  }];
+  pkg_count := [1]int.[0];
+  sym_count := [1]int.[0];
+
+  if has_toml {
+    mode := DMF_SEC_OTHER;
+    seen_pkg_table: bool;
+    active := [1]DMF_PendingPkg.[DMF_PendingPkg.{}];
+
+    while true {
+      DMF_skip_ws(ctx[..], true);
+      if ctx[0].pos >= ctx[0].text.count { break; }
+      stmt_line := ctx[0].line;
+      if ctx[0].text[ctx[0].pos] == 91 {
+        if mode == DMF_SEC_NAMED {
+          if !DMF_commit_pkg(ctx[..], active[0], active[0].header_line, raw_syms, segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
+            return DMF_finish_err(ctx[..]);
+          }
+        }
+        ctx[0].pos += 1;
+        arr_table := ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 91;
+        if arr_table { ctx[0].pos += 1; }
+        sn := DMF_parse_dotted_key(ctx[..], segs);
+        if sn == 0 {
+          msg := [1]string.["malformed section header"];
+          return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+        }
+        if arr_table {
+          if ctx[0].pos + 1 >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 93 || ctx[0].text[ctx[0].pos + 1] != 93 {
+            msg := [1]string.["malformed section header"];
+            return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+          }
+          ctx[0].pos += 2;
+        } else {
+          if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 93 {
+            msg := [1]string.["malformed section header"];
+            return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+          }
+          ctx[0].pos += 1;
+        }
+        if !DMF_at_eol(ctx[..]) {
+          msg := [1]string.["malformed section header"];
+          return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+        }
+        if segs[0] == "packages" {
+          if arr_table {
+            msg := [1]string.["[[packages]] array-of-tables is not supported"];
+            return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+          }
+          if sn == 1 {
+            if seen_pkg_table {
+              msg := [1]string.["duplicate [packages] section"];
+              return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+            }
+            seen_pkg_table = true;
+            mode = DMF_SEC_TABLE;
+          } else if sn == 2 {
+            if !DMF_pkg_name_valid(segs[1]) {
+              msg := [3]string.["invalid package name '", segs[1], "' in [packages.<name>]"];
+              return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+            }
+            if DMF_find_pkg(pkgs_out, pkg_count[0], segs[1]) >= 0 {
+              msg := [3]string.["duplicate package '", segs[1], "'"];
+              return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+            }
+            mode = DMF_SEC_NAMED;
+            active[0] = DMF_PendingPkg.{name = segs[1], header_line = stmt_line};
+          } else {
+            msg := [1]string.["unexpected nested section under [packages]"];
+            return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+          }
+        } else {
+          mode = DMF_SEC_OTHER;
+        }
+        continue;
+      }
+
+      if mode == DMF_SEC_OTHER {
+        if DMF_parse_dotted_key(ctx[..], segs) == 0 {
+          msg := [1]string.["malformed key"];
+          return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+        }
+        if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 61 {
+          msg := [1]string.["expected '='"];
+          return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+        }
+        ctx[0].pos += 1;
+        if !DMF_skip_other_value(ctx[..], segs, 0) || !DMF_at_eol(ctx[..]) {
+          msg := [1]string.["malformed value"];
+          return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+        }
+        continue;
+      }
+
+      if mode == DMF_SEC_TABLE {
+        ks: [1]string;
+        if !DMF_parse_key_seg(ctx[..], ks[..]) {
+          msg := [1]string.["invalid package entry under [packages]"];
+          return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+        }
+        key := ks[0];
+        DMF_skip_ws(ctx[..], false);
+        if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 61 {
+          msg := [1]string.["expected 'name = \"dir\"' or inline table under [packages]"];
+          return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+        }
+        ctx[0].pos += 1;
+        DMF_skip_ws(ctx[..], false);
+        if !DMF_pkg_name_valid(key) {
+          msg := [1]string.["invalid package entry under [packages]"];
+          return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+        }
+        if ctx[0].pos < ctx[0].text.count && (ctx[0].text[ctx[0].pos] == 34 || ctx[0].text[ctx[0].pos] == 39) {
+          pv: [1]string;
+          if !DMF_parse_string(ctx[..], false, pv[..]) || !DMF_at_eol(ctx[..]) {
+            msg := [1]string.["invalid package entry under [packages]"];
+            return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+          }
+          sp := DMF_PendingPkg.{name = key, header_line = stmt_line, has_path = true, path = pv[0]};
+          if !DMF_commit_pkg(ctx[..], sp, stmt_line, raw_syms, segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
+            return DMF_finish_err(ctx[..]);
+          }
+        } else if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 123 {
+          ctx[0].pos += 1;
+          ip := [1]DMF_PendingPkg.[DMF_PendingPkg.{name = key, header_line = stmt_line}];
+          while true {
+            DMF_skip_ws(ctx[..], true);
+            if ctx[0].pos >= ctx[0].text.count {
+              msg := [3]string.["unclosed inline table for package '", key, "'"];
+              return DMF_toml_err(ctx[..], ctx[0].line, msg[..]);
+            }
+            if ctx[0].text[ctx[0].pos] == 125 { ctx[0].pos += 1; break; }
+            if !DMF_parse_pkg_field(ctx[..], ip[..], raw_syms) {
+              return DMF_finish_err(ctx[..]);
+            }
+            DMF_skip_ws(ctx[..], true);
+            if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 44 { ctx[0].pos += 1; continue; }
+            if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 125 { ctx[0].pos += 1; break; }
+            msg := [3]string.["expected ',' or '}' in inline table for package '", key, "'"];
+            return DMF_toml_err(ctx[..], ctx[0].line, msg[..]);
+          }
+          if !DMF_at_eol(ctx[..]) {
+            msg := [3]string.["unexpected trailing tokens after inline table for package '", key, "'"];
+            return DMF_toml_err(ctx[..], ctx[0].line, msg[..]);
+          }
+          if !DMF_commit_pkg(ctx[..], ip[0], stmt_line, raw_syms, segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
+            return DMF_finish_err(ctx[..]);
+          }
+        } else {
+          msg := [1]string.["invalid package entry under [packages]"];
+          return DMF_toml_err(ctx[..], stmt_line, msg[..]);
+        }
+        continue;
+      }
+
+      if !DMF_parse_pkg_field(ctx[..], active[..], raw_syms) {
+        return DMF_finish_err(ctx[..]);
+      }
+      if !DMF_at_eol(ctx[..]) {
+        msg := [3]string.["unexpected trailing tokens in [packages.", active[0].name, "]"];
+        return DMF_toml_err(ctx[..], ctx[0].line, msg[..]);
+      }
+    }
+    if mode == DMF_SEC_NAMED {
+      if !DMF_commit_pkg(ctx[..], active[0], active[0].header_line, raw_syms, segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
+        return DMF_finish_err(ctx[..]);
+      }
+    }
+  }
+
+  for cp: cli_pkgs {
+    ex := DMF_find_pkg(pkgs_out, pkg_count[0], cp.name);
+    if ex >= 0 {
+      pkgs_out[ex].dir = cp.dir;
+    } else {
+      if pkg_count[0] >= DMF_MAX_PACKAGES {
+        return DMF_TomlResult.{err_line = 1, err_msg = "too many configured packages (limit 256)"};
+      }
+      if pkg_count[0] >= pkgs_out.count {
+        return DMF_TomlResult.{overflow = true};
+      }
+      DMF_insert_pkg(pkgs_out, pkg_count[0], DMF_PkgEntry.{
+        name = cp.name,
+        dir = cp.dir,
+        allow_foreign = cp.name == "coax"
+      });
+      pkg_count[0] += 1;
+    }
+  }
+
+  return DMF_TomlResult.{
+    ok = true,
+    pkg_count = pkg_count[0],
+    sym_count = sym_count[0],
+    arena_used = ctx[0].ar.at
+  };
+}
+
+
+DMF_check_norm :: (inp: string, want: string) -> bool #effects(reads, writes, traps) {
+  segs: [32]string;
+  buf: [256]u8;
+  r := DMF_path_lex_normal(inp, segs[..], buf[..]);
+  if r.overflow { return false; }
+  return cast(string)buf[0..<r.written] == want;
+}
+
+DMF_check_rel :: (canon: string, base: string, want: string) -> bool #effects(reads, writes, traps) {
+  cs: [32]string;
+  bs: [32]string;
+  buf: [256]u8;
+  r := DMF_fast_lexically_relative(canon, base, cs[..], bs[..], buf[..]);
+  if r.overflow { return false; }
+  return cast(string)buf[0..<r.written] == want;
+}
+
+#test "dmf_buffers_idents_and_units" {
+  // Buffer helpers: exact capacity, overflow, multi-digit u64
+  raw2: [2]u8;
+  wb := [1]DMF_Buf.[DMF_Buf.{buf = raw2[..]}];
+  DMF_b_byte(wb[..], 65);
+  DMF_b_byte(wb[..], 66);
+  #assert !wb[0].overflow && wb[0].at == 2 && cast(string)raw2[0..<2] == "AB";
+  DMF_b_byte(wb[..], 67);
+  #assert wb[0].overflow && wb[0].at == 2;
+  DMF_b_byte(wb[..], 68);
+  #assert wb[0].overflow && wb[0].at == 2;
+
+  raw3: [3]u8;
+  ws := [1]DMF_Buf.[DMF_Buf.{buf = raw3[..]}];
+  DMF_b_str(ws[..], "abc");
+  #assert !ws[0].overflow && ws[0].at == 3 && cast(string)raw3[0..<3] == "abc";
+  DMF_b_str(ws[..], "d");
+  #assert ws[0].overflow && ws[0].at == 3;
+  DMF_b_str(ws[..], "");
+  #assert ws[0].overflow;
+
+  raw_u: [16]u8;
+  wu := [1]DMF_Buf.[DMF_Buf.{buf = raw_u[..]}];
+  DMF_b_u64(wu[..], 0);
+  DMF_b_byte(wu[..], 44);
+  DMF_b_u64(wu[..], 9);
+  DMF_b_byte(wu[..], 44);
+  DMF_b_u64(wu[..], 10);
+  DMF_b_byte(wu[..], 44);
+  DMF_b_u64(wu[..], 256);
+  #assert !wu[0].overflow && cast(string)raw_u[0..<wu[0].at] == "0,9,10,256";
+
+  // Package name & C identifier boundaries
+  #assert !DMF_pkg_name_valid("");
+  #assert DMF_pkg_name_valid("a");
+  #assert DMF_pkg_name_valid("z");
+  #assert DMF_pkg_name_valid("a09-_z");
+  #assert !DMF_pkg_name_valid("`");
+  #assert !DMF_pkg_name_valid("{");
+  #assert !DMF_pkg_name_valid("0pkg");
+  #assert !DMF_pkg_name_valid("-pkg");
+  #assert !DMF_pkg_name_valid("_pkg");
+  #assert !DMF_pkg_name_valid("Pkg");
+  #assert !DMF_pkg_name_valid("a/b");
+  #assert !DMF_pkg_name_valid("a:b");
+  n65: [65]u8;
+  for i: 0..<65 { n65[i] = 97; }
+  #assert DMF_pkg_name_valid(cast(string)n65[0..<64]);
+  #assert !DMF_pkg_name_valid(cast(string)n65[0..<65]);
+
+  #assert !DMF_ident_valid("");
+  #assert DMF_ident_valid("a");
+  #assert DMF_ident_valid("z");
+  #assert DMF_ident_valid("A");
+  #assert DMF_ident_valid("Z");
+  #assert DMF_ident_valid("_");
+  #assert DMF_ident_valid("a09_AZ");
+  #assert !DMF_ident_valid("0a");
+  #assert !DMF_ident_valid("9a");
+  #assert !DMF_ident_valid("@a");
+  #assert !DMF_ident_valid("[a");
+  #assert !DMF_ident_valid("`a");
+  #assert !DMF_ident_valid("{a");
+  #assert !DMF_ident_valid("a/b");
+  #assert !DMF_ident_valid("a:b");
+  #assert !DMF_ident_valid("a-b");
+  id256: [256]u8;
+  for i: 0..<256 { id256[i] = 97; }
+  #assert DMF_ident_valid(cast(string)id256[0..<255]);
+  #assert !DMF_ident_valid(cast(string)id256[0..<256]);
+
+  // Source units & points
+  empty_u: []DMF_UnitSpan;
+  #assert DMF_unit_index_at(empty_u, 0) == -1;
+  p_empty := DMF_source_point("root.coax", empty_u, 3, 4, 12);
+  #assert p_empty.path == "root.coax" && p_empty.line == 3 && p_empty.col == 4 && p_empty.offset == 12 && p_empty.unit_index == -1;
+
+  units := [3]DMF_UnitSpan.[
+    DMF_UnitSpan.{path = "u0.coax", begin = 10, end_offset = 20, first_line = 1},
+    DMF_UnitSpan.{path = "u1.coax", begin = 25, end_offset = 35, first_line = 5},
+    DMF_UnitSpan.{path = "u2.coax", begin = 40, end_offset = 40, first_line = 9}
+  ];
+  #assert DMF_unit_index_at(units[..], 9) == -1;
+  #assert DMF_unit_index_at(units[..], 10) == 0;
+  #assert DMF_unit_index_at(units[..], 19) == 0;
+  #assert DMF_unit_index_at(units[..], 20) == -1;
+  #assert DMF_unit_index_at(units[..], 25) == 1;
+  #assert DMF_unit_index_at(units[..], 34) == 1;
+  #assert DMF_unit_index_at(units[..], 35) == -1;
+  #assert DMF_unit_index_at(units[..], 40) == -1;
+
+  pt0 := DMF_source_point("comp.coax", units[..], 2, 7, 14);
+  #assert pt0.path == "u0.coax" && pt0.line == 2 && pt0.col == 7 && pt0.offset == 4 && pt0.unit_index == 0;
+  pt1 := DMF_source_point("comp.coax", units[..], 7, 3, 28);
+  #assert pt1.path == "u1.coax" && pt1.line == 3 && pt1.col == 3 && pt1.offset == 3 && pt1.unit_index == 1;
+  pt_gap := DMF_source_point("comp.coax", units[..], 4, 1, 20);
+  #assert pt_gap.path == "comp.coax" && pt_gap.line == 4 && pt_gap.offset == 20 && pt_gap.unit_index == -1;
+  pt_eof := DMF_source_point("comp.coax", units[..], 9, 1, 40);
+  #assert pt_eof.path == "u2.coax" && pt_eof.line == 1 && pt_eof.offset == 0 && pt_eof.unit_index == 2;
+  pt_after := DMF_source_point("comp.coax", units[..], 10, 1, 41);
+  #assert pt_after.unit_index == -1;
+
+  inv_u := [1]DMF_UnitSpan.[DMF_UnitSpan.{path = "bad.coax", begin = 10, end_offset = 5, first_line = 1}];
+  #assert DMF_source_point("comp.coax", inv_u[..], 1, 1, 5).unit_index == -1;
+}
+
+
+#test "dmf_lexical_paths_pkg_resolve_and_e0617" {
+  // Lexical path helpers & exact std::filesystem::path parity
+  #assert !DMF_path_is_abs("") && !DMF_path_is_abs("rel/a") && !DMF_path_is_abs(".");
+  #assert DMF_path_is_abs("/") && DMF_path_is_abs("/a/b");
+
+  #assert DMF_path_parent("") == "";
+  #assert DMF_path_parent("/") == "/";
+  #assert DMF_path_parent("///") == "///";
+  #assert DMF_path_parent("/a") == "/";
+  #assert DMF_path_parent("//a") == "//";
+  #assert DMF_path_parent("/a/b") == "/a";
+  #assert DMF_path_parent("/a///b") == "/a";
+  #assert DMF_path_parent("/a/b/") == "/a/b";
+  #assert DMF_path_parent("a") == "";
+  #assert DMF_path_parent("a/b") == "a";
+  #assert DMF_path_parent("a///b") == "a";
+
+  jb: [32]u8;
+  jr0 := DMF_path_join("", "", jb[..]);
+  #assert !jr0.overflow && jr0.written == 0;
+  jr1 := DMF_path_join("/root", "", jb[..]);
+  #assert !jr1.overflow && cast(string)jb[0..<jr1.written] == "/root/";
+  jr2 := DMF_path_join("/root/", "", jb[..]);
+  #assert !jr2.overflow && cast(string)jb[0..<jr2.written] == "/root/";
+  jr3 := DMF_path_join("/root", "/abs", jb[..]);
+  #assert !jr3.overflow && cast(string)jb[0..<jr3.written] == "/abs";
+  jr4 := DMF_path_join("", "rel", jb[..]);
+  #assert !jr4.overflow && cast(string)jb[0..<jr4.written] == "rel";
+  jr5 := DMF_path_join("/root", "sub", jb[..]);
+  #assert !jr5.overflow && cast(string)jb[0..<jr5.written] == "/root/sub";
+  jr6 := DMF_path_join("/root/", "sub", jb[..]);
+  #assert !jr6.overflow && cast(string)jb[0..<jr6.written] == "/root/sub";
+  tiny2: [2]u8;
+  #assert DMF_path_join("/root", "sub", tiny2[..]).overflow;
+
+  #assert DMF_check_norm("", "");
+  #assert DMF_check_norm("/", "/");
+  #assert DMF_check_norm("///", "/");
+  #assert DMF_check_norm("/.", "/");
+  #assert DMF_check_norm("/..", "/");
+  #assert DMF_check_norm("/../a", "/a");
+  #assert DMF_check_norm("/a/b", "/a/b");
+  #assert DMF_check_norm("/a/", "/a/");
+  #assert DMF_check_norm("/a/b/", "/a/b/");
+  #assert DMF_check_norm("/a/b/.", "/a/b/");
+  #assert DMF_check_norm("/a/b/..", "/a/");
+  #assert DMF_check_norm("/a/b/../c", "/a/c");
+  #assert DMF_check_norm(".", ".");
+  #assert DMF_check_norm("./", ".");
+  #assert DMF_check_norm("..", "..");
+  #assert DMF_check_norm("../", "..");
+  #assert DMF_check_norm("../..", "../..");
+  #assert DMF_check_norm("../a/..", "..");
+  #assert DMF_check_norm("a/..", ".");
+  #assert DMF_check_norm("a/b/..", "a/");
+  #assert DMF_check_norm("a/./b//c", "a/b/c");
+  #assert DMF_check_norm("a/b/", "a/b/");
+
+  seg1: [1]string;
+  nbuf: [32]u8;
+  #assert DMF_path_lex_normal("../..", seg1[..], nbuf[..]).overflow;
+  #assert DMF_path_lex_normal("a/b", seg1[..], nbuf[..]).overflow;
+  #assert DMF_path_lex_normal("/abc", seg1[..], tiny2[..]).overflow;
+
+  #assert DMF_tree_path("/repo/lib/a.coax", "/repo") == "lib/a.coax";
+  #assert DMF_tree_path("/repo/", "/repo") == "/repo/";
+  #assert DMF_tree_path("/repo", "/repo") == "/repo";
+  #assert DMF_tree_path("/repository/a.coax", "/repo") == "/repository/a.coax";
+  #assert DMF_tree_path("/repo/a.coax", "") == "/repo/a.coax";
+
+  #assert DMF_check_rel("/a/b/c.coax", "/a/b", "c.coax");
+  #assert DMF_check_rel("/a/b", "/a/b", ".");
+  #assert DMF_check_rel("/a/x/y.coax", "/a/b/c", "../../x/y.coax");
+  #assert DMF_check_rel("/a", "/a/b/c", "../..");
+  #assert DMF_check_rel("/a/b", "rel", "");
+  #assert DMF_check_rel("rel", "/a/b", "");
+  #assert DMF_check_rel("a/./b", "a", "b");
+  #assert DMF_check_rel("x", "a/../../..", "");
+  #assert DMF_check_rel("x/z", "a/..", "x/z");
+
+  #assert DMF_fast_lexically_relative("/a/b", "/a", seg1[..], seg1[..], nbuf[..]).overflow;
+  seg2: [2]string;
+  #assert DMF_fast_lexically_relative("/a", "/a/b", seg2[..], seg1[..], nbuf[..]).overflow;
+  #assert DMF_fast_lexically_relative("/a/bcde", "/a", seg2[..], seg2[..], tiny2[..]).overflow;
+
+  // --pkg NAME=DIR & @pkg/path resolution & E0617 & symbol normalization
+  segs: [32]string;
+  jscr: [128]u8;
+  obuf: [128]u8;
+  ebuf: [256]u8;
+
+  pf_ok := DMF_parse_pkg_flag("core=deps/../vendor/core", "/work/app", true, segs[..], jscr[..], obuf[..]);
+  #assert pf_ok.ok && !pf_ok.overflow && pf_ok.name == "core" && cast(string)obuf[0..<pf_ok.dir_len] == "/work/app/vendor/core";
+  pf_abs := DMF_parse_pkg_flag("core=/opt//core/.", "/work/app", true, segs[..], jscr[..], obuf[..]);
+  #assert pf_abs.ok && cast(string)obuf[0..<pf_abs.dir_len] == "/opt/core/";
+  pf_nocwd := DMF_parse_pkg_flag("core=rel/./dir", "/work/app", false, segs[..], jscr[..], obuf[..]);
+  #assert pf_nocwd.ok && cast(string)obuf[0..<pf_nocwd.dir_len] == "rel/dir";
+  #assert !DMF_parse_pkg_flag("noeq", "/w", true, segs[..], jscr[..], obuf[..]).ok;
+  #assert !DMF_parse_pkg_flag("=dir", "/w", true, segs[..], jscr[..], obuf[..]).ok;
+  #assert !DMF_parse_pkg_flag("core=", "/w", true, segs[..], jscr[..], obuf[..]).ok;
+  #assert !DMF_parse_pkg_flag("Bad=dir", "/w", true, segs[..], jscr[..], obuf[..]).ok;
+  #assert DMF_parse_pkg_flag("core=sub", "/work/app", true, segs[..], tiny2[..], obuf[..]).overflow;
+  #assert DMF_parse_pkg_flag("core=sub", "/work/app", false, segs[..], jscr[..], tiny2[..]).overflow;
+
+  pk_tab := [2]DMF_PkgEntry.[
+    DMF_PkgEntry.{name = "coax", dir = "/sdk/lib", allow_foreign = true},
+    DMF_PkgEntry.{name = "core", dir = "/work/vendor/core"}
+  ];
+  rv_ok := DMF_resolve_pkg_path(pk_tab[..], "@core/math/../vec.coax", segs[..], jscr[..], obuf[..], ebuf[..]);
+  #assert rv_ok.ok && rv_ok.pkg_index == 1 && rv_ok.pkg_name == "core" && cast(string)obuf[0..<rv_ok.resolved_len] == "/work/vendor/core/vec.coax";
+
+  rv_m1 := DMF_resolve_pkg_path(pk_tab[..], "plain.coax", segs[..], jscr[..], obuf[..], ebuf[..]);
+  #assert !rv_m1.ok && cast(string)ebuf[0..<rv_m1.err_len] == "malformed package path 'plain.coax' (expected \"@NAME/path.coax\")";
+  #assert !DMF_resolve_pkg_path(pk_tab[..], "@/a.coax", segs[..], jscr[..], obuf[..], ebuf[..]).ok;
+  #assert !DMF_resolve_pkg_path(pk_tab[..], "@core/", segs[..], jscr[..], obuf[..], ebuf[..]).ok;
+  #assert !DMF_resolve_pkg_path(pk_tab[..], "", segs[..], jscr[..], obuf[..], ebuf[..]).ok;
+  #assert DMF_resolve_pkg_path(pk_tab[..], "plain.coax", segs[..], jscr[..], obuf[..], tiny2[..]).overflow;
+
+  rv_bad := DMF_resolve_pkg_path(pk_tab[..], "@Bad/a.coax", segs[..], jscr[..], obuf[..], ebuf[..]);
+  #assert !rv_bad.ok && cast(string)ebuf[0..<rv_bad.err_len] == "invalid package name '@Bad' in '@Bad/a.coax'";
+  #assert DMF_resolve_pkg_path(pk_tab[..], "@Bad/a.coax", segs[..], jscr[..], obuf[..], tiny2[..]).overflow;
+
+  rv_unk := DMF_resolve_pkg_path(pk_tab[..], "@util/a.coax", segs[..], jscr[..], obuf[..], ebuf[..]);
+  #assert !rv_unk.ok && cast(string)ebuf[0..<rv_unk.err_len] == "unknown package '@util' in '@util/a.coax' (pass --pkg util=DIR or add util = \"...\" under [packages] in coax.toml)";
+  #assert DMF_resolve_pkg_path(pk_tab[..], "@util/a.coax", segs[..], jscr[..], obuf[..], tiny2[..]).overflow;
+
+  rv_abs := DMF_resolve_pkg_path(pk_tab[..], "@core//a.coax", segs[..], jscr[..], obuf[..], ebuf[..]);
+  #assert !rv_abs.ok && cast(string)ebuf[0..<rv_abs.err_len] == "package path '@core//a.coax' must be relative to '@core'";
+  #assert DMF_resolve_pkg_path(pk_tab[..], "@core//a.coax", segs[..], jscr[..], obuf[..], tiny2[..]).overflow;
+
+  rv_esc1 := DMF_resolve_pkg_path(pk_tab[..], "@core/../a", segs[..], jscr[..], obuf[..], ebuf[..]);
+  #assert !rv_esc1.ok && cast(string)ebuf[0..<rv_esc1.err_len] == "package path '@core/../a' escapes package root '@core'";
+  #assert !DMF_resolve_pkg_path(pk_tab[..], "@core/..", segs[..], jscr[..], obuf[..], ebuf[..]).ok;
+  #assert !DMF_resolve_pkg_path(pk_tab[..], "@core/.", segs[..], jscr[..], obuf[..], ebuf[..]).ok;
+  rv_dot2 := DMF_resolve_pkg_path(pk_tab[..], "@core/..a", segs[..], jscr[..], obuf[..], ebuf[..]);
+  #assert rv_dot2.ok && cast(string)obuf[0..<rv_dot2.resolved_len] == "/work/vendor/core/..a";
+  #assert DMF_resolve_pkg_path(pk_tab[..], "@core/../a", segs[..], jscr[..], obuf[..], tiny2[..]).overflow;
+  #assert DMF_resolve_pkg_path(pk_tab[..], "@core/sub.coax", segs[..], tiny2[..], obuf[..], ebuf[..]).overflow;
+  #assert DMF_resolve_pkg_path(pk_tab[..], "@core/a", segs[..], jscr[..], obuf[..], tiny2[..]).overflow;
+  #assert DMF_resolve_pkg_path(pk_tab[..], "@core/a", segs[..], jscr[..], tiny2[..], ebuf[..]).overflow;
+
+  mb: [256]u8;
+  fb: [256]u8;
+  e1 := DMF_format_e0617(1, "ext", "puts", mb[..], fb[..]);
+  #assert !e1.overflow;
+  #assert cast(string)mb[0..<e1.msg_len] == "package '@ext' is not permitted to declare #foreign procedure 'puts'";
+  #assert cast(string)fb[0..<e1.fix_len] == "set allow_foreign = true under [packages.ext] in coax.toml (optionally with foreign_symbols = [\"puts\"]), or remove #foreign";
+
+  e2 := DMF_format_e0617(2, "ext", "system", mb[..], fb[..]);
+  #assert !e2.overflow;
+  #assert cast(string)mb[0..<e2.msg_len] == "#foreign symbol 'system' in package '@ext' is not in foreign_symbols allowlist";
+  #assert cast(string)fb[0..<e2.fix_len] == "add \"system\" to foreign_symbols under [packages.ext] in coax.toml, or remove #foreign";
+  #assert DMF_format_e0617(1, "ext", "puts", tiny2[..], fb[..]).overflow;
+  #assert DMF_format_e0617(1, "ext", "puts", mb[..], tiny2[..]).overflow;
+
+  rs := [5]string.["ab", "a", "ab", "abc", "a"];
+  os3: [3]string;
+  #assert DMF_normalize_symbols(rs[..], os3[..]) == 3;
+  #assert os3[0] == "a" && os3[1] == "ab" && os3[2] == "abc";
+  os2: [2]string;
+  #assert DMF_normalize_symbols(rs[..], os2[..]) == -2;
+  bad_s := [2]string.["ok", "9bad"];
+  #assert DMF_normalize_symbols(bad_s[..], os3[..]) == -1;
+}
+
+#forall "dmf_lex_normal_idempotent" (mask: 0..<256) {
+  raw: [16]u8;
+  n: int;
+  for bit: 0..<4 {
+    code := (mask >> (bit * 2)) & 3;
+    if code == 0 {
+      raw[n] = 47; n += 1;
+    } else if code == 1 {
+      raw[n] = 46; n += 1;
+    } else if code == 2 {
+      raw[n] = 46; raw[n + 1] = 46; n += 2;
+    } else {
+      raw[n] = 97 + cast(u8)(bit & 1); n += 1;
+    }
+  }
+  s1: [32]string;
+  s2: [32]string;
+  b1: [64]u8;
+  b2: [64]u8;
+  r1 := DMF_path_lex_normal(cast(string)raw[0..<n], s1[..], b1[..]);
+  #assert !r1.overflow;
+  p1 := cast(string)b1[0..<r1.written];
+  r2 := DMF_path_lex_normal(p1, s2[..], b2[..]);
+  #assert !r2.overflow;
+  #assert cast(string)b2[0..<r2.written] == p1;
+}
+
+DMF_toml_ok :: (txt: string) -> bool #effects(reads, writes, traps) {
+  cli: []DMF_CliPkg;
+  segs: [64]string;
+  rsyms: [64]string;
+  jscr: [256]u8;
+  arena: [4096]u8;
+  pkgs: [16]DMF_PkgEntry;
+  syms: [64]string;
+  r := DMF_parse_coax_toml(true, txt, "coax.toml", "/repo", cli, segs[..], rsyms[..], jscr[..], arena[..], pkgs[..], syms[..]);
+  return r.ok && !r.overflow;
+}
+
+DMF_toml_fails :: (txt: string, want_line: int, want_msg: string) -> bool #effects(reads, writes, traps) {
+  cli: []DMF_CliPkg;
+  segs: [64]string;
+  rsyms: [64]string;
+  jscr: [256]u8;
+  arena: [4096]u8;
+  pkgs: [16]DMF_PkgEntry;
+  syms: [64]string;
+  r := DMF_parse_coax_toml(true, txt, "coax.toml", "/repo", cli, segs[..], rsyms[..], jscr[..], arena[..], pkgs[..], syms[..]);
+  return !r.ok && r.err_line == want_line && r.err_msg == want_msg;
+}
+
+#test "dmf_parse_coax_toml_and_diagnostics" {
+  // Full coax.toml + CLI --pkg merge + escapes + multiline + sections
+  toml := "# top comment\r\n[workspace]\na.b_0-Z = \"\"\"line1\n\\\"escaped\\\nline2\"\"\"\nlit = '''raw\n\"\"\"inside'''\narr = [1, \"\", [true, {k = 'v', m = 2},], ]\nempty_arr = []\nempty_tbl = {}\n\n[packages]\nzeta = \"deps/zeta\"\n'coax' = { path = 'sdk/coax' }\n\"ext\" = { path = \"deps/ext\", allow_foreign = true, foreign_symbols = [\"puts\", \"abs\", \"puts\",] }\nempty_s = { path = \"deps/es\", allow_foreign = false, foreign_symbols = [] }\n\n[packages.alpha]\npath = \"a\\n\\r\\t\\\"\\\\b\"\nallow_foreign = false\n\n[[items]]\nx = 42 # eof comment";
+
+  cli := [3]DMF_CliPkg.[
+    DMF_CliPkg.{name = "ext", dir = "/override/ext"},
+    DMF_CliPkg.{name = "cli_only", dir = "/cli/pkg"},
+    DMF_CliPkg.{name = "coax_cli", dir = "/tmp"}
+  ];
+  segs: [64]string;
+  rsyms: [64]string;
+  jscr: [512]u8;
+  arena: [4096]u8;
+  pkgs: [16]DMF_PkgEntry;
+  syms: [64]string;
+
+  res := DMF_parse_coax_toml(true, toml, "/repo/coax.toml", "/repo", cli[..], segs[..], rsyms[..], jscr[..], arena[..], pkgs[..], syms[..]);
+  #assert res.ok && !res.overflow && res.pkg_count == 7 && res.sym_count == 2 && res.arena_used > 0;
+  // Sorted ascending: alpha, cli_only, coax, coax_cli, empty_s, ext, zeta
+  #assert pkgs[0].name == "alpha" && pkgs[0].dir == "/repo/a\n\r\t\"\\b" && !pkgs[0].allow_foreign && !pkgs[0].has_foreign_symbols;
+  #assert pkgs[1].name == "cli_only" && pkgs[1].dir == "/cli/pkg" && !pkgs[1].allow_foreign;
+  #assert pkgs[2].name == "coax" && pkgs[2].dir == "/repo/sdk/coax" && pkgs[2].allow_foreign && !pkgs[2].has_foreign_symbols;
+  #assert pkgs[3].name == "coax_cli" && pkgs[3].dir == "/tmp" && !pkgs[3].allow_foreign;
+  #assert pkgs[4].name == "empty_s" && pkgs[4].dir == "/repo/deps/es" && !pkgs[4].allow_foreign && pkgs[4].has_foreign_symbols && pkgs[4].sym_count == 0;
+  #assert pkgs[5].name == "ext" && pkgs[5].dir == "/override/ext" && pkgs[5].allow_foreign && pkgs[5].has_foreign_symbols && pkgs[5].sym_count == 2;
+  #assert syms[pkgs[5].sym_offset] == "abs" && syms[pkgs[5].sym_offset + 1] == "puts";
+  #assert pkgs[6].name == "zeta" && pkgs[6].dir == "/repo/deps/zeta" && !pkgs[6].allow_foreign;
+
+  // has_toml = false (CLI-only mode including default allow_foreign on 'coax' and duplicate CLI override)
+  cli2 := [3]DMF_CliPkg.[
+    DMF_CliPkg.{name = "coax", dir = "/std/coax"},
+    DMF_CliPkg.{name = "app", dir = "/app1"},
+    DMF_CliPkg.{name = "app", dir = "/app2"}
+  ];
+  res_notoml := DMF_parse_coax_toml(false, "[broken", "coax.toml", "", cli2[..], segs[..], rsyms[..], jscr[..], arena[..], pkgs[..], syms[..]);
+  #assert res_notoml.ok && res_notoml.pkg_count == 2;
+  #assert pkgs[0].name == "app" && !pkgs[0].allow_foreign && pkgs[0].dir == "/app2";
+  #assert pkgs[1].name == "coax" && pkgs[1].allow_foreign && pkgs[1].dir == "/std/coax";
+
+  // base_dir empty keeps relative normalized dir
+  cli0: []DMF_CliPkg;
+  res_rel := DMF_parse_coax_toml(true, "[packages]\ncore = \"./deps/core\"\n", "coax.toml", "", cli0, segs[..], rsyms[..], jscr[..], arena[..], pkgs[..], syms[..]);
+  #assert res_rel.ok && pkgs[0].dir == "deps/core";
+
+  // Named section flushed by EOF (not followed by another section)
+  res_eof_sec := DMF_parse_coax_toml(true, "[packages.tail]\npath = \"deps/tail\"", "coax.toml", "/r", cli0, segs[..], rsyms[..], jscr[..], arena[..], pkgs[..], syms[..]);
+  #assert res_eof_sec.ok && pkgs[0].name == "tail" && pkgs[0].dir == "/r/deps/tail";
+
+  // Named section flushed by next section failing missing path at header_line
+  #assert DMF_toml_fails("\n[packages.bad]\nallow_foreign = true\n[other]\nx = 1\n", 2, "package 'bad' is missing required non-empty 'path = \"...\"' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.bad]\nallow_foreign = true", 1, "package 'bad' is missing required non-empty 'path = \"...\"' in 'coax.toml' at line 1");
+
+  // Every TOML error branch & line tracking
+  #assert DMF_toml_fails("[]", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[a.]", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[a", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[[a]", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[[a", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[a] extra", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[[packages]]", 1, "[[packages]] array-of-tables is not supported in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[packages]\n[packages]", 2, "duplicate [packages] section in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.Bad]", 1, "invalid package name 'Bad' in [packages.<name>] in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[packages]\na = \"x\"\n[packages.a]\npath = \"y\"", 3, "duplicate package 'a' in 'coax.toml' at line 3");
+  #assert DMF_toml_fails("[packages.a]\npath = \"x\"\n[packages]\na = \"y\"", 4, "duplicate package 'a' in 'coax.toml' at line 4");
+  #assert DMF_toml_fails("[packages.a.b]", 1, "unexpected nested section under [packages] in 'coax.toml' at line 1");
+
+  #assert DMF_toml_fails("= 1", 1, "malformed key in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("\"\" = 1", 1, "malformed key in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k 1", 1, "expected '=' in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k =", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = 1 2", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = \"\"\"unclosed", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = [1 2]", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = [1", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {a 1}", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {= 1}", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {a = }", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {a = 1 2}", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {a = 1", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = \"bad\\x\"", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = \"unclosed\n\"", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = \"trailing\\", 1, "malformed value in 'coax.toml' at line 1");
+
+  #assert DMF_toml_fails("[packages]\n= \"x\"", 2, "invalid package entry under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na \"x\"", 2, "expected 'name = \"dir\"' or inline table under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\nBad = \"x\"", 2, "invalid package entry under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na = \"\"", 2, "invalid package entry under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na = \"\"\"ml\"\"\"", 2, "invalid package entry under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na = \"x\" extra", 2, "invalid package entry under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na = 123", 2, "invalid package entry under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na = { path = \"x\",", 2, "unclosed inline table for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na = { path = \"x\"", 2, "expected ',' or '}' in inline table for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na = { path = \"x\" allow_foreign = true }", 2, "expected ',' or '}' in inline table for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na = { path = \"x\", } extra", 2, "unexpected trailing tokens after inline table for package 'a' in 'coax.toml' at line 2");
+
+  #assert DMF_toml_fails("[packages.a]\n= 1", 2, "expected key in package configuration for 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath \"x\"", 2, "expected '=' after 'path' for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath = \"x\"\npath = \"y\"", 3, "duplicate 'path' key for package 'a' in 'coax.toml' at line 3");
+  #assert DMF_toml_fails("[packages.a]\npath = \"\"", 2, "'path' for package 'a' must be a non-empty string in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nallow_foreign = true\nallow_foreign = false", 3, "duplicate 'allow_foreign' key for package 'a' in 'coax.toml' at line 3");
+  #assert DMF_toml_fails("[packages.a]\nallow_foreign = \"true\"", 2, "'allow_foreign' for package 'a' must be true or false in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nallow_foreign = 'true'", 2, "'allow_foreign' for package 'a' must be true or false in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nallow_foreign = yes", 2, "'allow_foreign' for package 'a' must be true or false in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nallow_foreign =", 2, "'allow_foreign' for package 'a' must be true or false in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nforeign_symbols = []\nforeign_symbols = []", 3, "duplicate 'foreign_symbols' key for package 'a' in 'coax.toml' at line 3");
+  #assert DMF_toml_fails("[packages.a]\nforeign_symbols = \"x\"", 2, "'foreign_symbols' for package 'a' must be a string array [...] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nforeign_symbols = [\"x\",", 2, "unclosed 'foreign_symbols' array for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nforeign_symbols = [\"x\"", 2, "expected ',' or ']' in 'foreign_symbols' for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nforeign_symbols = [123]", 2, "entries in 'foreign_symbols' for package 'a' must be strings in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nforeign_symbols = [\"x\" \"y\"]", 2, "expected ',' or ']' in 'foreign_symbols' for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath = \"x\"\nforeign_symbols = [\"\"]", 1, "invalid C symbol in foreign_symbols for package 'a' in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[packages.a]\nbogus = 1", 2, "unknown key 'bogus' for package 'a' (expected path, allow_foreign, or foreign_symbols) in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath = \"x\" extra", 2, "unexpected trailing tokens in [packages.a] in 'coax.toml' at line 2");
+}
+
+#test "dmf_limits_and_overflow_guards" {
+  // Hard budget limits (256/257 packages, 4096/4097 symbols, depth 32/33, caller slice overflows)
+  cli0: []DMF_CliPkg;
+  segs: [64]string;
+  jscr: [256]u8;
+
+  // Depth 32 passes, depth 33 fails
+  d32: [128]u8;
+  w32 := [1]DMF_Buf.[DMF_Buf.{buf = d32[..]}];
+  DMF_b_str(w32[..], "x = ");
+  for _: 0..<32 { DMF_b_byte(w32[..], 91); }
+  DMF_b_byte(w32[..], 49);
+  for _: 0..<32 { DMF_b_byte(w32[..], 93); }
+  #assert DMF_toml_ok(cast(string)d32[0..<w32[0].at]);
+
+  d33: [128]u8;
+  w33 := [1]DMF_Buf.[DMF_Buf.{buf = d33[..]}];
+  DMF_b_str(w33[..], "x = ");
+  for _: 0..<33 { DMF_b_byte(w33[..], 91); }
+  DMF_b_byte(w33[..], 49);
+  for _: 0..<33 { DMF_b_byte(w33[..], 93); }
+  #assert DMF_toml_fails(cast(string)d33[0..<w33[0].at], 1, "malformed value in 'coax.toml' at line 1");
+
+  // NUL byte inside string rejected
+  nul_t := [16]u8.[107, 32, 61, 32, 34, 97, 0, 98, 34, 10, 0, 0, 0, 0, 0, 0];
+  #assert DMF_toml_fails(cast(string)nul_t[0..<10], 1, "malformed value in 'coax.toml' at line 1");
+
+  // 256 packages in TOML ok, 257th fails in TOML, 257th via CLI fails with configured message
+  tbuf: [8192]u8;
+  tw := [1]DMF_Buf.[DMF_Buf.{buf = tbuf[..]}];
+  DMF_b_str(tw[..], "[packages]\n");
+  for i: 0..<256 {
+    DMF_b_byte(tw[..], 112);
+    DMF_b_u64(tw[..], cast(u64)i);
+    DMF_b_str(tw[..], " = \"d\"\n");
+  }
+  len256 := tw[0].at;
+  DMF_b_str(tw[..], "p256 = \"d\"\n");
+  len257 := tw[0].at;
+
+  arena_big: [16384]u8;
+  pkgs300: [300]DMF_PkgEntry;
+  rsyms4: [4]string;
+  syms4: [4]string;
+  r256 := DMF_parse_coax_toml(true, cast(string)tbuf[0..<len256], "coax.toml", "/r", cli0, segs[..], rsyms4[..], jscr[..], arena_big[..], pkgs300[..], syms4[..]);
+  #assert r256.ok && r256.pkg_count == 256;
+
+  r257 := DMF_parse_coax_toml(true, cast(string)tbuf[0..<len257], "coax.toml", "/r", cli0, segs[..], rsyms4[..], jscr[..], arena_big[..], pkgs300[..], syms4[..]);
+  #assert !r257.ok && r257.err_line == 258 && r257.err_msg == "too many packages (limit 256) in 'coax.toml' at line 258";
+
+  cli_extra := [1]DMF_CliPkg.[DMF_CliPkg.{name = "extra", dir = "/e"}];
+  r257_cli := DMF_parse_coax_toml(true, cast(string)tbuf[0..<len256], "coax.toml", "/r", cli_extra[..], segs[..], rsyms4[..], jscr[..], arena_big[..], pkgs300[..], syms4[..]);
+  #assert !r257_cli.ok && r257_cli.err_line == 1 && r257_cli.err_msg == "too many configured packages (limit 256)";
+
+  // 4096 foreign_symbols ok, 4097 fails
+  sbuf: [32768]u8;
+  sw := [1]DMF_Buf.[DMF_Buf.{buf = sbuf[..]}];
+  DMF_b_str(sw[..], "[packages.a]\npath = \"x\"\nforeign_symbols = [");
+  for i: 0..<4096 {
+    if i > 0 { DMF_b_byte(sw[..], 44); }
+    DMF_b_str(sw[..], "\"f\"");
+  }
+  pos_close := sw[0].at;
+  DMF_b_str(sw[..], "]\n");
+  len_s4096 := sw[0].at;
+
+  rsyms5k: [4100]string;
+  syms5k: [4100]string;
+  arena_s: [32768]u8;
+  rs_ok := DMF_parse_coax_toml(true, cast(string)sbuf[0..<len_s4096], "coax.toml", "/r", cli0, segs[..], rsyms5k[..], jscr[..], arena_s[..], pkgs300[..], syms5k[..]);
+  #assert rs_ok.ok && rs_ok.sym_count == 1;
+
+  sw[0].at = pos_close;
+  DMF_b_str(sw[..], ",\"g\"]\n");
+  rs_bad := DMF_parse_coax_toml(true, cast(string)sbuf[0..<sw[0].at], "coax.toml", "/r", cli0, segs[..], rsyms5k[..], jscr[..], arena_s[..], pkgs300[..], syms5k[..]);
+  #assert !rs_bad.ok && rs_bad.err_msg == "too many foreign_symbols for package 'a' in 'coax.toml' at line 3";
+
+  // Caller slice & arena overflow guards
+  seg0: []string;
+  seg1: [1]string;
+  pkgs0: []DMF_PkgEntry;
+  rsym0: []string;
+  sym0: []string;
+  tiny_ar: [4]u8;
+  tiny_js: [2]u8;
+  #assert DMF_parse_coax_toml(true, "[a]\nx = 1", "coax.toml", "/r", cli0, seg0, rsyms4[..], jscr[..], arena_big[..], pkgs300[..], syms4[..]).overflow;
+  #assert DMF_parse_coax_toml(true, "[a.b]\nx = 1", "coax.toml", "/r", cli0, seg1[..], rsyms4[..], jscr[..], arena_big[..], pkgs300[..], syms4[..]).overflow;
+  #assert DMF_parse_coax_toml(true, "[packages]\na = \"x\"", "coax.toml", "/r", cli0, segs[..], rsyms4[..], jscr[..], arena_big[..], pkgs0, syms4[..]).overflow;
+  #assert DMF_parse_coax_toml(true, "[packages]\na = \"x\"", "coax.toml", "/repo", cli0, segs[..], rsyms4[..], tiny_js[..], arena_big[..], pkgs300[..], syms4[..]).overflow;
+  #assert DMF_parse_coax_toml(true, "[packages]\na = \"x\"", "coax.toml", "/repo", cli0, segs[..], rsyms4[..], jscr[..], tiny_ar[..], pkgs300[..], syms4[..]).overflow;
+  #assert DMF_parse_coax_toml(true, "[packages.a]\npath = \"x\"\nforeign_symbols = [\"f\"]", "coax.toml", "/r", cli0, segs[..], rsym0, jscr[..], arena_big[..], pkgs300[..], syms4[..]).overflow;
+  #assert DMF_parse_coax_toml(true, "[packages.a]\npath = \"x\"\nforeign_symbols = [\"f\"]", "coax.toml", "/r", cli0, segs[..], rsyms4[..], jscr[..], arena_big[..], pkgs300[..], sym0).overflow;
+  #assert DMF_parse_coax_toml(false, "", "coax.toml", "/r", cli_extra[..], segs[..], rsyms4[..], jscr[..], arena_big[..], pkgs0, syms4[..]).overflow;
+}
+
+#test "dmf_mutant_killers" {
+  // String compare equality & helper negative paths
+  #assert !DMF_str_less("ab", "ab");
+  long300: [300]u8;
+  long300[0] = 47;
+  for i: 1..<300 { long300[i] = 97; }
+  s300 := cast(string)long300[..];
+  #assert !DMF_check_norm(s300, "");
+  #assert !DMF_check_rel(s300, "/a", "");
+  #assert !DMF_toml_ok("[]");
+  #assert !DMF_toml_fails("[a]\nx = 1", 0, "");
+  #assert !DMF_toml_fails("[]", 99, "malformed section header in 'coax.toml' at line 1");
+  #assert !DMF_toml_fails("[]", 1, "wrong");
+
+  // Single-unit EOF & non-monotonic synthetic unit boundary in DMF_source_point
+  u_one := [1]DMF_UnitSpan.[DMF_UnitSpan.{path = "one.coax", begin = 0, end_offset = 5, first_line = 1}];
+  #assert DMF_source_point("c.coax", u_one[..], 1, 6, 5).unit_index == 0;
+  u_nm := [3]DMF_UnitSpan.[
+    DMF_UnitSpan.{path = "u0.coax", begin = 10, end_offset = 20, first_line = 1},
+    DMF_UnitSpan.{path = "u1.coax", begin = 20, end_offset = 25, first_line = 2},
+    DMF_UnitSpan.{path = "u2.coax", begin = 12, end_offset = 14, first_line = 3}
+  ];
+  #assert DMF_source_point("c.coax", u_nm[..], 1, 5, 14).unit_index == 0;
+
+  // Path parent/join/tree_path/relative boundary killers
+  #assert DMF_path_parent("/a//b") == "/a";
+  #assert DMF_path_parent("a/") == "a";
+  jb: [32]u8;
+  jr1 := DMF_path_join("/root", "x", jb[..]);
+  #assert !jr1.overflow && cast(string)jb[0..<jr1.written] == "/root/x";
+  #assert DMF_tree_path("r/x", "r") == "x";
+  #assert DMF_check_rel("/a/b/", "/a/", "b");
+  #assert DMF_check_rel("", "", ".");
+  #assert DMF_check_rel("/a", "/b", "../a");
+  cs1: [1]string;
+  bs2: [2]string;
+  rr_exact := DMF_fast_lexically_relative("/a", "/a/b", cs1[..], bs2[..], jb[..]);
+  #assert !rr_exact.overflow && cast(string)jb[0..<rr_exact.written] == "..";
+
+  // 1-char --pkg flag & @pkg index 0 / 1-char pkg / malformed '@/a/b' & 'a@/b'
+  segs: [64]string;
+  jscr: [128]u8;
+  obuf: [128]u8;
+  ebuf: [256]u8;
+  pf1 := DMF_parse_pkg_flag("a=b", "/w", false, segs[..], jscr[..], obuf[..]);
+  #assert pf1.ok && pf1.name == "a" && cast(string)obuf[0..<pf1.dir_len] == "b";
+
+  pk1 := [2]DMF_PkgEntry.[
+    DMF_PkgEntry.{name = "a", dir = "/da", allow_foreign = true},
+    DMF_PkgEntry.{name = "core", dir = "/dc"}
+  ];
+  rv0 := DMF_resolve_pkg_path(pk1[..], "@a/b", segs[..], jscr[..], obuf[..], ebuf[..]);
+  #assert rv0.ok && rv0.pkg_index == 0 && cast(string)obuf[0..<rv0.resolved_len] == "/da/b";
+  rv_s1 := DMF_resolve_pkg_path(pk1[..], "@/a/b", segs[..], jscr[..], obuf[..], ebuf[..]);
+  #assert !rv_s1.ok && cast(string)ebuf[0..<rv_s1.err_len] == "malformed package path '@/a/b' (expected \"@NAME/path.coax\")";
+  rv_mid := DMF_resolve_pkg_path(pk1[..], "a@/b", segs[..], jscr[..], obuf[..], ebuf[..]);
+  #assert !rv_mid.ok && cast(string)ebuf[0..<rv_mid.err_len] == "malformed package path 'a@/b' (expected \"@NAME/path.coax\")";
+
+  // 2-shift symbol insertion
+  rs3 := [3]string.["c", "b", "a"];
+  os3: [3]string;
+  #assert DMF_normalize_symbols(rs3[..], os3[..]) == 3;
+  #assert os3[0] == "a" && os3[1] == "b" && os3[2] == "c";
+
+  // Arena overflow inside DMF_fail & inside DMF_parse_string & raw_syms EOF overflow
+  cli0: []DMF_CliPkg;
+  rsyms4: [4]string;
+  rsym0: []string;
+  pkgs4: [4]DMF_PkgEntry;
+  syms4: [4]string;
+  ar8: [8]u8;
+  ar4: [4]u8;
+  ar4k: [4096]u8;
+  #assert DMF_parse_coax_toml(true, "[a] extra", "coax.toml", "/r", cli0, segs[..], rsyms4[..], jscr[..], ar8[..], pkgs4[..], syms4[..]).overflow;
+  #assert DMF_parse_coax_toml(true, "[packages.a]\npath = \"abcdefgh\"", "coax.toml", "/r", cli0, segs[..], rsyms4[..], jscr[..], ar4[..], pkgs4[..], syms4[..]).overflow;
+  #assert DMF_parse_coax_toml(true, "[packages.a]\npath = \"x\"\nforeign_symbols = [\"f\"", "coax.toml", "/r", cli0, segs[..], rsym0, jscr[..], ar4k[..], pkgs4[..], syms4[..]).overflow;
+
+  // Byte 14 rejected as ws, accepted inside quoted string
+  b14_ws := [8]u8.[14, 97, 61, 49, 10, 0, 0, 0];
+  #assert DMF_toml_fails(cast(string)b14_ws[0..<5], 1, "malformed key in 'coax.toml' at line 1");
+  b14_str := [16]u8.[97, 61, 34, 14, 34, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  #assert DMF_toml_ok(cast(string)b14_str[0..<6]);
+
+  // Comment pos+=1, CR ws, compact delimiters, key char boundaries, multiline line counts
+  #assert DMF_toml_ok("#\n[ work . sub ]\r\nA='lit'\r\nZ=1\t#c\r\n9=2#c\nz=3\r\narr=[\n1\n,\n{k='v',m=2}\n]\n[ packages ]\na='d1'\nb=\"d2\"\nc={foreign_symbols=[\n\"f\"\n,\n\"g\"\n],path=\"d3\",allow_foreign=true}\nd={\npath=\"d4\"\n,\n}\n[other]\nk=1");
+  #assert DMF_toml_fails("#\n[packages.a]\nallow_foreign = bad", 3, "'allow_foreign' for package 'a' must be true or false in 'coax.toml' at line 3");
+  #assert DMF_toml_fails("x = \"\"\"a\nb\\\nc\\\"d\"\"\"\n[bad", 4, "malformed section header in 'coax.toml' at line 4");
+  #assert DMF_toml_fails("x = '''a\\'''\n[bad", 2, "malformed section header in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("x = \"\"\"", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("x = \"\"\"ab", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("x = \"\"\"  ", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = [", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = [\"\"\"", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {\"", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {a", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {a=", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {a\n= 1}", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k = {\na = 1\n}\n[bad", 4, "malformed section header in 'coax.toml' at line 4");
+  #assert DMF_toml_fails("k = {a = 1,}\n[bad", 2, "malformed section header in 'coax.toml' at line 2");
+
+  // Depth 33 with inner comma so return-true mutant would accept
+  d33c: [128]u8;
+  w33c := [1]DMF_Buf.[DMF_Buf.{buf = d33c[..]}];
+  DMF_b_str(w33c[..], "x = ");
+  for _: 0..<33 { DMF_b_byte(w33c[..], 91); }
+  DMF_b_byte(w33c[..], 44);
+  for _: 0..<33 { DMF_b_byte(w33c[..], 93); }
+  #assert DMF_toml_fails(cast(string)d33c[0..<w33c[0].at], 1, "malformed value in 'coax.toml' at line 1");
+
+  // String & field & section edge cases inside [packages] / [packages.a]
+  #assert DMF_toml_fails("[", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[packages\n]", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[packages.\na]", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[packages\n.a]", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[@]", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[packages]\na = \"x\"\n[packages.a]\nbogus = 1", 3, "duplicate package 'a' in 'coax.toml' at line 3");
+  #assert DMF_toml_fails("k\n= 1", 1, "expected '=' in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k", 1, "expected '=' in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("k =\n1", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("[packages]\na\n= \"x\"", 2, "expected 'name = \"dir\"' or inline table under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na", 2, "expected 'name = \"dir\"' or inline table under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na =\n\"x\"", 2, "invalid package entry under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages]\na =", 2, "invalid package entry under [packages] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\na{ = 1", 2, "expected '=' after 'a' for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nZ[ = 1", 2, "expected '=' after 'Z' for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\n9: = 1", 2, "expected '=' after '9' for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath", 2, "expected '=' after 'path' for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath\n= \"x\"", 2, "expected '=' after 'path' for package 'a' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath =\n\"x\"", 2, "'path' for package 'a' must be a non-empty string in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath =", 2, "'path' for package 'a' must be a non-empty string in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath = \"\"\"", 2, "'path' for package 'a' must be a non-empty string in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath = \"unclosed", 2, "'path' for package 'a' must be a non-empty string in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath = \"a\nb\"", 2, "'path' for package 'a' must be a non-empty string in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath = \"a\rb\"", 2, "'path' for package 'a' must be a non-empty string in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath = \"a\\x\"", 2, "'path' for package 'a' must be a non-empty string in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath = \"a\\", 2, "'path' for package 'a' must be a non-empty string in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nforeign_symbols =", 2, "'foreign_symbols' for package 'a' must be a string array [...] in 'coax.toml' at line 2");
+}
+
+#test "dmf_final_zero_mutants" {
+  // Triple-quote at EOF in allow_empty=true context, empty strings at EOF, multiline escapes & line counts
+  #assert DMF_toml_fails("[packages.a]\nforeign_symbols = [\"\"\"", 2, "entries in 'foreign_symbols' for package 'a' must be strings in 'coax.toml' at line 2");
+  #assert DMF_toml_ok("x=\"\"");
+  #assert DMF_toml_ok("x = \"\"\"\"\"\"");
+  #assert DMF_toml_ok("x = \"\"\"]\"\"\"");
+  #assert DMF_toml_ok("x = \"\"\"\\\"\"\"\"");
+  #assert DMF_toml_ok("x = 'hello world'");
+  #assert DMF_toml_ok("x = [1#] extra\n]");
+  #assert DMF_toml_fails("x = [1#] extra\n] extra", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("x = \"\"\"\"\"", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("x = \"\"\"\"a\"", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("x = \"\"\"\n\n\"\"\"\n[bad", 4, "malformed section header in 'coax.toml' at line 4");
+  #assert DMF_toml_fails("x = \"\"\"\\\"\"\"\n\"\"\"\n[bad", 3, "malformed section header in 'coax.toml' at line 3");
+  #assert DMF_toml_fails("x = \"\"\"a\\\"b\"\"\"\n[bad", 2, "malformed section header in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("x = 1\t2", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_toml_fails("x = 1\r2", 1, "malformed value in 'coax.toml' at line 1");
+
+  // Depth 32 passes and depth 33 fails on nested inline tables {a={a=...}}
+  t32: [256]u8;
+  wt32 := [1]DMF_Buf.[DMF_Buf.{buf = t32[..]}];
+  DMF_b_str(wt32[..], "x = ");
+  for _: 0..<32 { DMF_b_str(wt32[..], "{a="); }
+  DMF_b_byte(wt32[..], 49);
+  for _: 0..<32 { DMF_b_byte(wt32[..], 125); }
+  #assert DMF_toml_ok(cast(string)t32[0..<wt32[0].at]);
+
+  t33: [256]u8;
+  wt33 := [1]DMF_Buf.[DMF_Buf.{buf = t33[..]}];
+  DMF_b_str(wt33[..], "x = ");
+  for _: 0..<33 { DMF_b_str(wt33[..], "{a="); }
+  DMF_b_byte(wt33[..], 49);
+  for _: 0..<33 { DMF_b_byte(wt33[..], 125); }
+  #assert DMF_toml_fails(cast(string)t33[0..<wt33[0].at], 1, "malformed value in 'coax.toml' at line 1");
+}

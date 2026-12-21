@@ -217,6 +217,8 @@ class SoundnessGateTests(unittest.TestCase):
             "coax/lib/compiler/driver/serve.coax",
             "coax/lib/compiler/driver/cli-args.coax",
             "coax/lib/compiler/driver/diagnostics.coax",
+            "coax/lib/compiler/driver/manifest.coax",
+            "coax/lib/compiler/driver/reports.coax",
             "coax/lib/compiler/driver/ast-build.coax",
             "coax/lib/compiler/borrow-summary.coax",
             "coax/lib/compiler/syscalls.coax",

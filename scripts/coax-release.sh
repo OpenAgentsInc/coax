@@ -23,12 +23,12 @@ if [[ ! -x $compiler ]]; then
   # Bootstrap only a temporary generator frontend, never publish an unchecked
   # compiler. The checked-in header is the release seed for this first stage.
   mkdir -p "$work/seed"
-  for part in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide cli-args-pass diagnostics-pass emit-c-pass eval-pass; do
+  for part in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide cli-args-pass diagnostics-pass emit-c-pass eval-pass manifest-pass; do
     "${CC:-cc}" -std=c11 -O1 "${host_flags[@]}" -c "coax/bootstrap/$part.c" -o "$work/seed/$part.o"
   done
   "${CC:-cc}" -std=c11 -O1 "${host_flags[@]}" -c "coax/src/host_shim.c" -o "$work/seed/host_shim.o"
   : > "$work/proto_runtime.inc"
-  "${CXX:-c++}" -std=c++20 -O1 "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I coax/bootstrap -I "$work" coax/src/main.cpp "$work/seed/host_shim.o" "$work/seed/check-domains.o" "$work/seed/mutation-schedule.o" "$work/seed/budget.o" "$work/seed/profiles.o" "$work/seed/lexer.o" "$work/seed/parser.o" "$work/seed/checker.o" "$work/seed/sources.o" "$work/seed/errors-pass.o" "$work/seed/verify-pass.o" "$work/seed/jobs-pass.o" "$work/seed/trap-elide.o" "$work/seed/cli-args-pass.o" "$work/seed/diagnostics-pass.o" "$work/seed/emit-c-pass.o" "$work/seed/eval-pass.o" -o "$work/stage0"
+  "${CXX:-c++}" -std=c++20 -O1 "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I coax/bootstrap -I "$work" coax/src/main.cpp "$work/seed/host_shim.o" "$work/seed/check-domains.o" "$work/seed/mutation-schedule.o" "$work/seed/budget.o" "$work/seed/profiles.o" "$work/seed/lexer.o" "$work/seed/parser.o" "$work/seed/checker.o" "$work/seed/sources.o" "$work/seed/errors-pass.o" "$work/seed/verify-pass.o" "$work/seed/jobs-pass.o" "$work/seed/trap-elide.o" "$work/seed/cli-args-pass.o" "$work/seed/diagnostics-pass.o" "$work/seed/emit-c-pass.o" "$work/seed/eval-pass.o" "$work/seed/manifest-pass.o" -o "$work/stage0"
   compiler=$work/stage0
 fi
 "$compiler" c "$root/coax/release.coax" > "$work/catalogue.c"

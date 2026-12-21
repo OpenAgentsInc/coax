@@ -44,6 +44,7 @@
 #include "diagnostics-pass.h"
 #include "mutation-schedule.h"
 #include "sources.h"
+#include "manifest-pass.h"
 #include "verify-pass.h"
 #include "jobs-pass.h"
 #include "trap-elide.h"
@@ -1769,20 +1770,6 @@ static std::string host_c_type(const File *file, Type t) {
     if (len >= 0) return std::string(reinterpret_cast<const char *>(out.data()), (size_t)len);
   }
   return "void";
-}
-
-struct LoweringPolicy { bool wrapping = false, traps = true; };
-static bool lowering_sequenced(const File *file, const std::vector<const Expr *> &ops, LoweringPolicy p) {
-  std::vector<int64_t> ids;
-  ids.reserve(ops.size());
-  for (const Expr *e : ops) ids.push_back(e ? e->ck_id : 0);
-  return ECB_lowering_sequenced(file_ag_nodes(file), {ids.data(), (int64_t)ids.size()}, p.wrapping, p.traps);
-}
-static bool lowering_place_first(const File *file, const Expr *target, const Expr *value, LoweringPolicy p) {
-  return ECB_lowering_place_first(file_ag_nodes(file), target ? target->ck_id : 0, value ? value->ck_id : 0, p.wrapping, p.traps);
-}
-static bool lowering_compound_staged(const File *file, const Expr *target, const Expr *value, LoweringPolicy p) {
-  return ECB_lowering_compound_staged(file_ag_nodes(file), target ? target->ck_id : 0, value ? value->ck_id : 0, p.wrapping, p.traps);
 }
 
 struct StackProcCInfo {
@@ -7171,13 +7158,11 @@ static bool import_protos(Source *src, const EmitOptions &opts, std::vector<Toke
   }
   src->original_text = src->text;
   std::string generated;
-  std::unordered_map<std::string, PackageConfig> proto_pkgs;
-  for (const auto &pc : src->packages) proto_pkgs[pc.name] = pc;
   for (const Request &r : requests) {
     std::filesystem::path path;
     if (!r.path.empty() && r.path[0] == '@') {
       std::string resolved, pkg_err;
-      if (!resolve_package_path(proto_pkgs, r.path, &resolved, &pkg_err)) {
+      if (!resolve_package_path(src->packages, r.path, &resolved, &pkg_err)) {
         error_at(src, r.loc, "E0502", pkg_err);
         return false;
       }
@@ -7222,56 +7207,15 @@ enum class Output : uint8_t { none, c, header, layout, deps, declarations, modul
 // reference between declarations, from the checked graph. IDs come from the
 // checked tuple encoding (lib/compiler/sources.coax); null means the
 // declaring unit has no #module owner, so no stable identity is claimed.
-struct DeclarationReport {
-  const Source *src;
-  std::string text;
-  bool first = true;
-  std::string id_json(uint8_t kind, Str name, Loc loc) const {
-    std::string id = declaration_id(src, kind, name, loc);
-    return id.empty() ? "null" : json_string(id);
-  }
-  std::string unit_json(Loc loc) const {
-    const SourceUnit *unit = source_unit_at(src, loc);
-    return unit ? json_string(unit->canonical) : "null";
-  }
-  void reference(const std::string &from, uint8_t kind, Str name, Loc decl, Loc at) {
-    static const char *KINDS[] = {"proc", "struct", "enum", "const"};
-    text += std::string(first ? "" : ",") + "{\"from\":" + from + ",\"to\":" + id_json(kind, name, decl) +
-            ",\"kind\":\"" + KINDS[kind] + "\",\"name\":" + json_string(to_std(name)) +
-            ",\"unit\":" + unit_json(at) + ",\"line\":" + std::to_string(source_point(src, at).loc.line) + "}";
-    first = false;
-  }
-  void type(const std::string &from, Type t, Loc at) {
-    while (t && (t->kind == TypeKind::array || t->kind == TypeKind::view)) t = t->elem;
-    if (!t) return;
-    if (t->kind == TypeKind::struct_ && t->struct_decl) reference(from, 1, t->struct_decl->name, t->struct_decl->loc, at);
-    if (t->kind == TypeKind::enum_ && t->enum_decl) reference(from, 2, t->enum_decl->name, t->enum_decl->loc, at);
-  }
-  void expr(const std::string &from, const Expr *e) {
-    if (!e) return;
-    if (e->kind == ExprKind::call && e->proc) reference(from, 0, e->proc->name, e->proc->loc, e->loc);
-    if (e->kind == ExprKind::ident && e->constant) reference(from, 3, e->constant->name, e->constant->loc, e->loc);
-    if (e->kind == ExprKind::struct_lit || e->kind == ExprKind::cast || e->kind == ExprKind::enum_value || e->kind == ExprKind::array_lit) type(from, e->type, e->loc);
-    expr(from, e->lhs); expr(from, e->rhs); expr(from, e->third);
-    for (const Expr *a : e->args) expr(from, a);
-    for (const FieldInit &f : e->fields) expr(from, f.value);
-  }
-  void stmt(const std::string &from, const Stmt *s) {
-    if (!s) return;
-    if (s->kind == StmtKind::var || s->kind == StmtKind::for_range || s->kind == StmtKind::for_each) type(from, s->type, s->loc);
-    expr(from, s->expr); expr(from, s->expr2); expr(from, s->target);
-    for (const Stmt *b : s->body) stmt(from, b);
-    stmt(from, s->then_); stmt(from, s->else_);
-  }
-};
+static std::string g_target = "native-lp64";
+static std::string g_lower_proc;
 
-// `coax deps --modules` (schema coax.modules.v1): conservative module-scoped
-// revisions, separate from nominal IDs, physical source hashes and the
-// selected profile. A module's content revision covers its member units; its
-// revision adds what it depends on: other modules' revisions, the hashes of
-// unowned units it loads (transitively) and, when a member imports a
-// protobuf descriptor, every descriptor input. Canonical revision text and
-// digest order are checked in lib/compiler/sources.coax (SU_revision_text).
+#ifdef COAX_BOOTSTRAP_IMPORTER
+static bool legacy_sum_file_admit(const Source *, const File *, const char *) { return true; }
+static std::string modules_report(const Source *, const File *, const EmitOptions &) { return {}; }
+static std::string lowering_report(const Source *, const File *, const EmitOptions &) { return {}; }
+static std::string declarations_report(const Source *, const File *) { return {}; }
+#else
 static std::string read_bytes(const std::string &path) {
   FILE *f = fopen(path.c_str(), "rb");
   if (!f) return "";
@@ -7280,156 +7224,108 @@ static std::string read_bytes(const std::string &path) {
   fclose(f);
   return out;
 }
-// A declaration's exact authored range: unit-relative byte offsets of its
-// first and one-past-last token, their lines and the sha256 of those bytes.
-// A generated declaration has no authored range; it names its directive.
-static std::string span_json(const Source *src, Loc loc, int32_t end) {
-  for (const GeneratedRegion &region : src->generated)
-    if (loc.offset >= region.start && loc.offset < region.end) {
-      const SourceUnit *u = source_unit_at(src, region.directive);
-      return "\"span\":null,\"origin\":{\"directive\":\"#import_proto\",\"unit\":" + (u ? json_string(u->canonical) : std::string("null")) +
-             ",\"line\":" + std::to_string(source_point(src, region.directive).loc.line) + "}";
+struct DrrEnv {
+  std::vector<std::string> shas, tpaths;
+  std::vector<coax_t_DRR_UnitMeta> units;
+  std::vector<int64_t> loads;
+  std::vector<coax_string> exports;
+  std::vector<coax_t_DRR_GenRegion> gens;
+  std::vector<int64_t> structs, generic_structs, enums, constants, procs, generics, unions, checks, assertions;
+  coax_t_DRR_Target target{};
+  coax_t_DRR_Scalar scalars[11]{};
+
+  void build(const Source *src, const File *file, bool need_shas) {
+    const size_t n = src ? src->units.size() : 0;
+    units.resize(n);
+    if (need_shas) shas.resize(n);
+    tpaths.resize(n);
+    for (size_t i = 0; i < n; i++) {
+      const SourceUnit &u = *src->units[i];
+      if (need_shas) shas[i] = unit_text_sha(u);
+      tpaths[i] = tree_path(u.canonical);
+      const int64_t loff = (int64_t)loads.size();
+      for (int32_t c : u.loads) loads.push_back(c);
+      const int64_t eoff = (int64_t)exports.size();
+      for (const auto &e : u.exports) exports.push_back(pass_cstr(e.name));
+      units[i] = {pass_cstr(u.canonical), pass_cstr(tpaths[i]), pass_cstr(u.module), pass_cstr(u.text),
+                  need_shas ? pass_cstr(shas[i]) : coax_string{nullptr, 0}, u.begin, u.end, u.first_line, u.claims,
+                  loff, (int64_t)u.loads.size(), eoff, (int64_t)u.exports.size()};
     }
-  const SourceUnit *u = source_unit_at(src, loc);
-  if (!u || end <= loc.offset || loc.offset < u->begin || end > u->end || (size_t)(end - u->begin) > u->text.size())
-    return "\"span\":null,\"origin\":{\"unavailable\":\"no exact authored range is recorded for this declaration\"}";
-  const int32_t start = loc.offset - u->begin, stop = end - u->begin;
-  int end_line = 1;
-  for (int32_t i = 0; i < stop; i++) end_line += u->text[(size_t)i] == '\n';
-  const std::string bytes = u->text.substr((size_t)start, (size_t)(stop - start));
-  return "\"span\":{\"start\":" + std::to_string(start) + ",\"end\":" + std::to_string(stop) + ",\"start_line\":" +
-         std::to_string(source_point(src, loc).loc.line) + ",\"end_line\":" + std::to_string(end_line) +
-         ",\"sha256\":" + json_string(debug_source_hash(bytes)) + "},\"origin\":\"authored\"";
+    if (src) {
+      gens.reserve(src->generated.size());
+      for (const GeneratedRegion &r : src->generated)
+        gens.push_back({r.start, r.end, {r.directive.line, r.directive.col, r.directive.offset}});
+    }
+    const auto t = CK_target(pass_cstr(g_target));
+    target = {t.name, t.data_model, t.calling_convention, t.pointer_size, t.pointer_alignment,
+              t.count_size, t.count_alignment, t.view_size, t.view_alignment};
+    static const int SCALAR_IDS[11] = {2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    for (size_t i = 0; i < 11; i++) {
+      const auto b = CK_builtin(SCALAR_IDS[i]);
+      scalars[i] = {b.name, b.size, b.alignment};
+    }
+    if (file) {
+      for (const StructDecl *d : file->structs) structs.push_back(d->ck_id);
+      for (const StructDecl *d : file->generic_structs) generic_structs.push_back(d->ck_id);
+      for (const EnumDecl *d : file->enums) enums.push_back(d->ck_id);
+      for (const ConstDecl *d : file->constants) constants.push_back(d->ck_id);
+      for (const ProcDecl *d : file->procs) procs.push_back(d->ck_id);
+      for (const ProcDecl *d : file->generics) generics.push_back(d->ck_id);
+      for (const UnionDecl *d : file->unions) unions.push_back(d->ck_id);
+      for (const CheckDecl *d : file->checks) checks.push_back(d->ck_id);
+      for (const Expr *d : file->assertions) assertions.push_back(d->ck_id);
+    }
+  }
+  coax_t_DRR_Lists lists() const {
+    return {{structs.data(), (int64_t)structs.size()}, {generic_structs.data(), (int64_t)generic_structs.size()},
+            {enums.data(), (int64_t)enums.size()}, {constants.data(), (int64_t)constants.size()},
+            {procs.data(), (int64_t)procs.size()}, {generics.data(), (int64_t)generics.size()},
+            {unions.data(), (int64_t)unions.size()}, {checks.data(), (int64_t)checks.size()},
+            {assertions.data(), (int64_t)assertions.size()}};
+  }
+};
+
+static bool legacy_sum_file_admit(const Source *src, const File *file, const char *message) {
+  const auto nodes = file_ag_nodes(file);
+  const auto types = file_ag_types(file);
+  DrrEnv env;
+  env.build(nullptr, file, false);
+  std::vector<uint8_t> seen((size_t)types.count + 1, 0);
+  const auto w = DRR_legacy_sum_file(nodes, types, env.lists(), pass_v_bool(seen));
+  if (!w.found) return true;
+  error_at(src, {(int32_t)w.loc.line, (int32_t)w.loc.column, (int32_t)w.loc.offset}, "E0911", message);
+  return false;
 }
-static std::string g_target = "native-lp64";
-static std::string target_json() {
-  const auto t = CK_target({g_target.data(), (int64_t)g_target.size()});
-  auto text = [](coax_string v) { return json_string(std::string(v.data, (size_t)v.count)); };
-  return "\"target\":{\"name\":" + text(t.name) + ",\"data_model\":" + text(t.data_model) + ",\"pointer\":{\"size\":" + std::to_string(t.pointer_size) +
-         ",\"align\":" + std::to_string(t.pointer_alignment) + "},\"count\":{\"size\":" + std::to_string(t.count_size) + ",\"align\":" +
-         std::to_string(t.count_alignment) + "},\"view\":{\"size\":" + std::to_string(t.view_size) + ",\"align\":" + std::to_string(t.view_alignment) +
-         "},\"scalars\":[" + [] {
-           std::string rows;
-           for (int id : {2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}) {
-             const auto b = CK_builtin(id);
-             rows += std::string(rows.empty() ? "" : ",") + "{\"type\":" + json_string(std::string(b.name.data, (size_t)b.name.count)) +
-                     ",\"size\":" + std::to_string(b.size) + ",\"align\":" + std::to_string(b.alignment) + "}";
-           }
-           return rows;
-         }() + "],\"calling_convention\":" + text(t.calling_convention) + "}";
-}
+
 static std::string modules_report(const Source *src, const File *file, const EmitOptions &) {
-  const size_t n = src->units.size();
-  std::vector<std::string> hash(n);
-  for (size_t i = 0; i < n; i++) hash[i] = unit_text_sha(*src->units[i]);
-  auto revision_of = [&](uint8_t kind, std::vector<std::string> own, std::vector<std::string> deps) {
-    std::sort(own.begin(), own.end()); std::sort(deps.begin(), deps.end());
-    std::vector<coax_string> a, b;
-    for (const auto &d : own) a.push_back({d.data(), (int64_t)d.size()});
-    for (const auto &d : deps) b.push_back({d.data(), (int64_t)d.size()});
-    std::vector<uint8_t> out(64 + 65 * (own.size() + deps.size()));
-    int64_t len = SU_revision_text(kind, {a.data(), (int64_t)a.size()}, {b.data(), (int64_t)b.size()}, {out.data(), (int64_t)out.size()});
-    return len < 0 ? std::string() : debug_source_hash(std::string((const char *)out.data(), (size_t)len));
-  };
-  std::vector<std::string> descriptor_hashes;
-  for (const auto &path : src->descriptor_inputs) descriptor_hashes.push_back(debug_source_hash(read_bytes(path)));
-  std::map<std::string, size_t> owner_unit;
-  for (size_t i = 0; i < n; i++) if (src->units[i]->claims) owner_unit[src->units[i]->module] = i;
-  std::map<std::string, bool> generated_in;
-  for (const GeneratedRegion &region : src->generated) {
-    const SourceUnit *u = source_unit_at(src, region.directive);
-    if (u && !u->module.empty()) generated_in[u->module] = true;
+  DrrEnv env;
+  env.build(src, file, true);
+  std::vector<std::string> dsha_store;
+  std::vector<coax_string> dpaths, dshas;
+  dsha_store.reserve(src->descriptor_inputs.size());
+  for (const auto &path : src->descriptor_inputs) {
+    dsha_store.push_back(debug_source_hash(read_bytes(path)));
+    dpaths.push_back(pass_cstr(path));
+    dshas.push_back(pass_cstr(dsha_store.back()));
   }
-  std::map<std::string, std::string> content, revision;
-  std::map<std::string, std::vector<std::string>> dep_json;
-  std::map<std::string, int> state;
-  std::function<std::string(const std::string &)> module_revision = [&](const std::string &m) -> std::string {
-    if (state[m] == 2) return revision[m];
-    if (state[m] == 1) return "";  // unreachable: a module graph cannot cycle (E0602, E0606, E0607)
-    state[m] = 1;
-    std::vector<std::string> own, deps, rows;
-    std::vector<bool> seen(n, false);
-    std::function<void(size_t)> walk = [&](size_t u) {
-      for (int32_t c : src->units[u]->loads) {
-        const SourceUnit *child = src->units[(size_t)c].get();
-        if (child->module == m || seen[(size_t)c]) continue;
-        seen[(size_t)c] = true;
-        if (!child->module.empty()) {
-          std::string r = module_revision(child->module);
-          deps.push_back(r);
-          rows.push_back("{\"module\":" + json_string(child->module) + ",\"revision\":" + json_string(r) + "}");
-        } else {
-          deps.push_back(hash[(size_t)c]);
-          rows.push_back("{\"unit\":" + json_string(child->canonical) + ",\"sha256\":" + json_string(hash[(size_t)c]) + "}");
-          walk((size_t)c);
-        }
-      }
-    };
-    for (size_t i = 0; i < n; i++) if (src->units[i]->module == m) { own.push_back(hash[i]); walk(i); }
-    if (generated_in[m]) for (size_t i = 0; i < descriptor_hashes.size(); i++) {
-      deps.push_back(descriptor_hashes[i]);
-      rows.push_back("{\"descriptor\":" + json_string(src->descriptor_inputs[i]) + ",\"sha256\":" + json_string(descriptor_hashes[i]) + "}");
-    }
-    content[m] = revision_of(0, own, {});
-    revision[m] = revision_of(1, {content[m]}, deps);
-    std::sort(rows.begin(), rows.end());
-    dep_json[m] = rows;
-    state[m] = 2;
-    return revision[m];
-  };
-  std::string out = "{\"schema\":\"coax.modules.v1\",\"profile\":{\"execution_profile\":" + json_string(file->execution_profile) +
-                    ",\"run_steps\":" + std::to_string(file->run_steps) + "},\"modules\":[";
-  bool first = true;
-  for (const auto &entry : owner_unit) {
-    const std::string &m = entry.first;
-    module_revision(m);
-    out += std::string(first ? "" : ",") + "{\"id\":" + json_string(m) + ",\"owner_unit\":" + json_string(src->units[entry.second]->canonical) + ",\"members\":[";
-    first = false;
-    bool f2 = true;
-    for (size_t i = 0; i < n; i++) if (src->units[i]->module == m) {
-      out += std::string(f2 ? "" : ",") + "{\"path\":" + json_string(src->units[i]->canonical) + ",\"sha256\":" + json_string(hash[i]) + "}";
-      f2 = false;
-    }
-    // A sealed module's public API: its #export names, sorted; null when every
-    // declaration stays visible (no list).
-    std::vector<std::string> names;
-    for (size_t i = 0; i < n; i++) if (src->units[i]->module == m) for (const auto &e : src->units[i]->exports) names.push_back(e.name);
-    std::sort(names.begin(), names.end());
-    std::string exports = names.empty() ? "null" : "[";
-    for (size_t i = 0; i < names.size(); i++) exports += (i ? "," : "") + json_string(names[i]);
-    if (!names.empty()) exports += "]";
-    out += "],\"exports\":" + exports + ",\"content_revision\":" + json_string(content[m]) + ",\"dependencies\":[";
-    f2 = true;
-    for (const auto &row : dep_json[m]) { out += std::string(f2 ? "" : ",") + row; f2 = false; }
-    out += "],\"revision\":" + json_string(revision[m]) + "}";
+  const size_t n = env.units.size(), dn = dpaths.size();
+  std::vector<coax_t_DRR_ModEntry> mods(n + 1);
+  std::vector<uint8_t> seen(n + 1, 0);
+  std::vector<coax_string> own(env.exports.size() + n + 8), deps(n + dn + 8), rows(n + dn + 8);
+  size_t pool_cap = std::max<size_t>(16, (n + dn + 1) * 4), rev_cap = 4096, ar_cap = 16384, out_cap = std::max<size_t>(16384, src->text.size() * 4);
+  for (;; pool_cap *= 2, rev_cap *= 2, ar_cap *= 2, out_cap *= 2) {
+    std::vector<coax_string> pool(pool_cap);
+    std::vector<uint8_t> rev_b(rev_cap), ar_b(ar_cap), out_b(out_cap);
+    coax_t_DRR_ModScratch ws{{mods.data(), (int64_t)mods.size()}, pass_v_bool(seen), {own.data(), (int64_t)own.size()},
+                             {deps.data(), (int64_t)deps.size()}, {rows.data(), (int64_t)rows.size()}, {pool.data(), (int64_t)pool.size()},
+                             {rev_b.data(), (int64_t)rev_b.size()}, {ar_b.data(), (int64_t)ar_b.size()}};
+    const auto r = DRR_modules_report(file_ag_nodes(file), {env.units.data(), (int64_t)env.units.size()},
+                                      {env.loads.data(), (int64_t)env.loads.size()}, {env.exports.data(), (int64_t)env.exports.size()},
+                                      {env.gens.data(), (int64_t)env.gens.size()}, {dpaths.data(), (int64_t)dpaths.size()},
+                                      {dshas.data(), (int64_t)dshas.size()}, env.lists(), env.target, {env.scalars, 11},
+                                      pass_cstr(file->execution_profile), file->run_steps, ws, {out_b.data(), (int64_t)out_b.size()});
+    if (!r.overflow) return std::string((const char *)out_b.data(), (size_t)r.written);
   }
-  out += "],\"declarations\":[";
-  std::string legacy, generated;
-  first = true;
-  auto decl = [&](uint8_t kind, Str name, Loc loc, int32_t end) {
-    static const char *KINDS[] = {"proc", "struct", "enum", "const"};
-    const SourceUnit *u = source_unit_at(src, loc);
-    bool gen = false;
-    for (const GeneratedRegion &region : src->generated) gen = gen || (loc.offset >= region.start && loc.offset < region.end);
-    std::string row = "{\"kind\":\"" + std::string(KINDS[kind]) + "\",\"name\":" + json_string(to_std(name)) + "," + span_json(src, loc, end);
-    if (gen) generated += std::string(generated.empty() ? "" : ",") + row + "}";
-    std::string id = declaration_id(src, kind, name, loc);
-    if (id.empty()) { legacy += std::string(legacy.empty() ? "" : ",") + row + ",\"unit\":" + (u ? json_string(u->canonical) : "null") + "}"; return; }
-    out += std::string(first ? "" : ",") + "{\"id\":" + json_string(id) + ",\"module\":" + json_string(u->module) +
-           ",\"revision\":" + json_string(revision[u->module]) + ",\"generated\":" + (gen ? "true" : "false") + "," + span_json(src, loc, end) + "}";
-    first = false;
-  };
-  for (const StructDecl *d : file->structs) if (!d->origin) decl(1, d->name, d->loc, d->end);
-  for (const StructDecl *d : file->generic_structs) decl(1, d->name, d->loc, d->end);
-  for (const EnumDecl *d : file->enums) decl(2, d->name, d->loc, d->end);
-  for (const ConstDecl *d : file->constants) decl(3, d->name, d->loc, d->end);
-  for (const ProcDecl *d : file->procs) if (!d->origin) decl(0, d->name, d->loc, d->end);
-  for (const ProcDecl *d : file->generics) decl(0, d->name, d->loc, d->end);
-  std::string legacy_units;
-  for (size_t i = 0; i < n; i++) if (src->units[i]->module.empty())
-    legacy_units += std::string(legacy_units.empty() ? "" : ",") + "{\"path\":" + json_string(src->units[i]->canonical) + ",\"sha256\":" + json_string(hash[i]) + "}";
-  return out + "]," + target_json() + ",\"unavailable\":{\"declaration_revisions\":\"revisions are module-scoped; each declaration's span sha256 is its exact authored content\"" +
-         ",\"legacy_units\":[" + legacy_units + "],\"legacy_declarations\":[" + legacy + "],\"generated_declarations\":[" + generated + "]}}\n";
 }
 
 // `coax deps FILE --lowering` (schema coax.lowering.v1): the ordered lowering
@@ -7437,196 +7333,41 @@ static std::string modules_report(const Source *src, const File *file, const Emi
 // C emitter makes (lowering_sequenced, lowering_place_first,
 // lowering_compound_staged over the checked graph's CK_effects). Operations
 // are listed in execution order: operands, then the operation and its trap.
-static std::string g_lower_proc;
-static std::string tok_text(Tok t) {
-  auto v = LX_name((uint32_t)t);
-  std::string n(v.data, (size_t)v.count);
-  return n.size() >= 2 && n.front() == '\'' && n.back() == '\'' ? n.substr(1, n.size() - 2) : n;
-}
-static bool legacy_sum_procedure(const ProcDecl *proc);
-struct LoweringReport {
-  const Source *src;
-  const File *file;
-  LoweringPolicy policy;
-  std::string ops, unsupported;
-  bool first = true;
-  std::vector<std::pair<int, int>> defers;  // (block depth, line)
-  int depth = 0;
-  std::string at(Loc loc) {
-    auto p = source_point(src, loc);
-    const SourceUnit *u = source_unit_at(src, loc);
-    return "\"unit\":" + (u ? json_string(u->canonical) : std::string("null")) + ",\"line\":" + std::to_string(p.loc.line) +
-           ",\"col\":" + std::to_string(p.loc.col);
-  }
-  static std::string effects(uint8_t e, LoweringPolicy p) {
-    std::string out = "[";
-    if (e & 1) out += "\"call\"";
-    if (e & 2) out += std::string(out.size() > 1 ? "," : "") + "\"trap\"";
-    if ((e & 4) && !p.wrapping) out += std::string(out.size() > 1 ? "," : "") + "\"overflow\"";
-    return out + "]";
-  }
-  void op(const std::string &what, Loc loc, const std::string &extra = "") {
-    ops += std::string(first ? "" : ",") + "{\"op\":" + json_string(what) + "," + at(loc) + extra + "}";
-    first = false;
-  }
-  void cleanup(Loc loc, int down_to) {
-    std::string lines;
-    for (size_t i = defers.size(); i-- > 0;)
-      if (defers[i].first >= down_to) lines += std::string(lines.empty() ? "" : ",") + std::to_string(defers[i].second);
-    if (!lines.empty()) op("cleanup", loc, ",\"defers\":[" + lines + "]");
-  }
-  void expr(const Expr *e) {
-    if (!e || unsupported.size()) return;
-    if (e->kind == ExprKind::run) { unsupported = "#run expressions are not in the lowering subset"; return; }
-    if (e->kind == ExprKind::sum || e->kind == ExprKind::some ||
-        e->kind == ExprKind::null_ || e->kind == ExprKind::try_ ||
-        e->kind == ExprKind::or_else) {
-      unsupported = "tagged values and recoverable flow require a sum-capable lowering profile";
-      return;
-    }
-    std::vector<const Expr *> operands;
-    for (const Expr *x : {e->lhs, e->rhs, e->third}) if (x) operands.push_back(x);
-    for (const Expr *a : e->args) operands.push_back(a);
-    for (const FieldInit &f : e->fields) if (f.value) operands.push_back(f.value);
-    for (const Expr *x : operands) expr(x);
-    const uint8_t own = e->own_effects;
-    std::string name;
-    switch (e->kind) {
-      case ExprKind::index: name = "index"; break;
-      case ExprKind::slice: name = "slice"; break;
-      case ExprKind::call: name = e->proc ? "call" : "intrinsic"; break;
-      case ExprKind::binary: name = std::string("binary ") + tok_text(e->op); break;
-      case ExprKind::unary: name = std::string("unary ") + tok_text(e->op); break;
-      case ExprKind::cast: name = "cast"; break;
-      case ExprKind::struct_lit: name = "struct literal"; break;
-      case ExprKind::array_lit: name = "array literal"; break;
-      default: return;
-    }
-    if (!own && operands.size() < 2) return;
-    std::string extra = ",\"effects\":" + effects(own, policy);
-    if (operands.size() >= 2) extra += std::string(",\"sequenced\":") + (lowering_sequenced(file, operands, policy) ? "true" : "false");
-    if (e->kind == ExprKind::call && e->proc) {
-      std::string id = declaration_id(src, 0, e->proc->name, e->proc->loc);
-      extra += ",\"calls\":" + (id.empty() ? json_string(to_std(e->proc->name)) : json_string(id));
-    }
-    op(name, e->loc, extra);
-  }
-  void stmt(const Stmt *s) {
-    if (!s || unsupported.size()) return;
-    switch (s->kind) {
-      case StmtKind::block: {
-        depth++;
-        for (const Stmt *x : s->body) stmt(x);
-        // A block that ends in return already ran its cleanup there.
-        if (s->body.count == 0 || s->body[s->body.count - 1]->kind != StmtKind::ret) cleanup(s->loc, depth);
-        while (!defers.empty() && defers.back().first >= depth) defers.pop_back();
-        depth--;
-        break;
-      }
-      case StmtKind::expr: expr(s->expr); break;
-      case StmtKind::var: expr(s->expr); op("define", s->loc, ",\"name\":" + json_string(to_std(s->name))); break;
-      case StmtKind::assign:
-        if (s->op == Tok::equal) {
-          bool first_place = lowering_place_first(file, s->target, s->expr, policy);
-          expr(s->target); expr(s->expr);
-          op("assign", s->loc, std::string(",\"place_first\":") + (first_place ? "true" : "false"));
-        } else {
-          bool staged = lowering_compound_staged(file, s->target, s->expr, policy);
-          expr(s->target); expr(s->expr);
-          op(std::string("compound ") + tok_text(s->op), s->loc,
-             std::string(",\"place_once\":true,\"staged\":") + (staged ? "true" : "false") + ",\"effects\":" +
-             effects(s->own_effects, policy));
-        }
-        break;
-      case StmtKind::ret: expr(s->expr); cleanup(s->loc, 1); op("return", s->loc); break;
-      case StmtKind::if_: expr(s->expr); op("branch", s->loc); stmt(s->then_); stmt(s->else_); break;
-      case StmtKind::while_: expr(s->expr); op("loop", s->loc); stmt(s->then_); break;
-      case StmtKind::defer: defers.push_back({depth, source_point(src, s->loc).loc.line}); op("defer", s->loc); break;
-      case StmtKind::break_: op("break", s->loc); break;
-      case StmtKind::continue_: op("continue", s->loc); break;
-      case StmtKind::for_range: case StmtKind::for_each: unsupported = "for loops are not in the lowering subset"; break;
-      case StmtKind::assert_: unsupported = "#assert statements are not in the lowering subset"; break;
-      case StmtKind::switch_: unsupported = "switch requires a sum-capable lowering profile"; break;
-      case StmtKind::transaction_: unsupported = "#transaction requires an undo-aware lowering profile"; break;
-      case StmtKind::lease_: unsupported = "#lease requires a region-aware lowering profile"; break;
-      case StmtKind::parallel_for: unsupported = "parallel_for requires a worker-pool lowering profile"; break;
-    }
-  }
-};
 static std::string lowering_report(const Source *src, const File *file, const EmitOptions &opts) {
-  const LoweringPolicy policy{opts.wrapping, true};
-  std::string out = "{\"schema\":\"coax.lowering.v1\"," + target_json() + ",\"arithmetic\":" +
-                    json_string(opts.wrapping ? "wrapping" : "checked") + ",\"procedures\":[";
-  bool first = true;
-  for (const ProcDecl *p : file->procs) {
-    if (p->origin) continue;  // instances share their template's name; not reported yet
-    if (!g_lower_proc.empty() && to_std(p->name) != g_lower_proc) continue;
-    std::string id = declaration_id(src, 0, p->name, p->loc);
-    std::string row = "{\"name\":" + json_string(to_std(p->name)) + ",\"id\":" + (id.empty() ? "null" : json_string(id)) + "," +
-                      span_json(src, p->loc, p->end);
-    if (p->foreign || !p->body) row += ",\"eligible\":false,\"reason\":\"no Coax body\"}";
-    else {
-      LoweringReport r{src, file, policy};
-      if (legacy_sum_procedure(p)) r.unsupported = "tagged values and exhaustive switch require a sum-capable lowering profile";
-      else if (p->contracts.count > 0) r.unsupported = "procedure contracts are not in the lowering subset";
-      else r.stmt(p->body);
-      if (r.unsupported.size()) row += ",\"eligible\":false,\"reason\":" + json_string(r.unsupported) + "}";
-      else row += ",\"eligible\":true,\"operations\":[" + r.ops + "]}";
-    }
-    out += std::string(first ? "" : ",") + row;
-    first = false;
+  DrrEnv env;
+  env.build(src, file, false);
+  const auto nodes = file_ag_nodes(file);
+  const auto types = file_ag_types(file);
+  std::vector<uint8_t> seen((size_t)types.count + 1, 0);
+  size_t def_cap = 64, ops_cap = 16384, out_cap = std::max<size_t>(16384, src->text.size() * 4);
+  for (;; def_cap *= 2, ops_cap *= 2, out_cap *= 2) {
+    std::vector<coax_t_DRR_Defer> defers(def_cap);
+    std::vector<uint8_t> ops_b(ops_cap), out_b(out_cap);
+    const auto r = DRR_lowering_report(nodes, types, {env.units.data(), (int64_t)env.units.size()},
+                                       {env.gens.data(), (int64_t)env.gens.size()},
+                                       {env.procs.data(), (int64_t)env.procs.size()},
+                                       env.target, {env.scalars, 11}, opts.wrapping, pass_cstr(g_lower_proc),
+                                       pass_v_bool(seen), {defers.data(), (int64_t)defers.size()},
+                                       {ops_b.data(), (int64_t)ops_b.size()}, {out_b.data(), (int64_t)out_b.size()});
+    if (!r.overflow) return std::string((const char *)out_b.data(), (size_t)r.written);
   }
-  return out + "]}\n";
 }
 
 static std::string declarations_report(const Source *src, const File *file) {
-  std::string out = "{\"schema\":\"coax.declarations.v1\",\"units\":[";
-  bool first = true;
-  for (const auto &unit : src->units) {
-    out += std::string(first ? "" : ",") + "{\"path\":" + json_string(unit->canonical) + ",\"module\":" +
-           (unit->module.empty() ? "null" : json_string(unit->module)) + ",\"claims\":" + (unit->claims ? "true" : "false") + "}";
-    first = false;
+  DrrEnv env;
+  env.build(src, file, false);
+  const auto nodes = file_ag_nodes(file);
+  const auto types = file_ag_types(file);
+  size_t out_cap = std::max<size_t>(16384, src->text.size() * 4);
+  for (;; out_cap *= 2) {
+    std::vector<uint8_t> out_b(out_cap);
+    const auto r = DRR_declarations_report(nodes, types, {env.units.data(), (int64_t)env.units.size()},
+                                           {env.gens.data(), (int64_t)env.gens.size()}, env.lists(),
+                                           env.target, {env.scalars, 11}, {out_b.data(), (int64_t)out_b.size()});
+    if (!r.overflow) return std::string((const char *)out_b.data(), (size_t)r.written);
   }
-  DeclarationReport refs{src};
-  out += "],\"declarations\":[";
-  first = true;
-  auto decl = [&](uint8_t kind, Str name, Loc loc, int32_t end) {
-    static const char *KINDS[] = {"proc", "struct", "enum", "const"};
-    bool generated = false;
-    for (const GeneratedRegion &region : src->generated) generated = generated || (loc.offset >= region.start && loc.offset < region.end);
-    out += std::string(first ? "" : ",") + "{\"kind\":\"" + KINDS[kind] + "\",\"name\":" + json_string(to_std(name)) +
-           ",\"id\":" + refs.id_json(kind, name, loc) + ",\"unit\":" + refs.unit_json(loc) +
-           ",\"line\":" + std::to_string(source_point(src, loc).loc.line) + ",\"generated\":" + (generated ? "true" : "false") + "," + span_json(src, loc, end) + "}";
-    first = false;
-  };
-  for (const StructDecl *d : file->structs) if (!d->origin) decl(1, d->name, d->loc, d->end);
-  for (const StructDecl *d : file->generic_structs) decl(1, d->name, d->loc, d->end);
-  for (const EnumDecl *d : file->enums) decl(2, d->name, d->loc, d->end);
-  for (const ConstDecl *d : file->constants) decl(3, d->name, d->loc, d->end);
-  for (const ProcDecl *d : file->procs) if (!d->origin) decl(0, d->name, d->loc, d->end);
-  for (const ProcDecl *d : file->generics) decl(0, d->name, d->loc, d->end);
-  for (const StructDecl *d : file->structs) {
-    if (d->origin) continue;  // an instance's uses are its template's
-    std::string from = refs.id_json(1, d->name, d->loc);
-    for (const Field &f : d->fields) { refs.type(from, f.type, f.loc); refs.expr(from, f.init); }
-    for (const ContractClause &c : d->invariants) refs.expr(from, c.expr);
-  }
-  for (const EnumDecl *d : file->enums) {
-    std::string from = refs.id_json(2, d->name, d->loc);
-    for (const EnumMember &m : d->members) refs.expr(from, m.value);
-  }
-  for (const ConstDecl *d : file->constants) { std::string from = refs.id_json(3, d->name, d->loc); refs.type(from, d->type, d->loc); refs.expr(from, d->expr); }
-  for (const ProcDecl *d : file->procs) {
-    if (d->origin) continue;  // an instance's uses are its template's
-    std::string from = refs.id_json(0, d->name, d->loc);
-    for (const Param &p : d->params) refs.type(from, p.type, p.loc);
-    refs.type(from, d->ret, d->loc);
-    if (d->ref_of && d->ref_of->target) refs.reference(from, 0, d->ref_of->target->name, d->ref_of->target->loc, d->ref_of->target_loc);
-    for (const ContractClause &c : d->contracts) refs.expr(from, c.expr);
-    refs.stmt(from, d->body);
-  }
-  return out + "],\"references\":[" + refs.text + "]," + target_json() + "}\n";
 }
+#endif
 
 // Library checks (ax-library-check-cache). A compile that emits C, a header
 // or nothing (coax c, header, build, lib, run, check, metal, cuda) checks each
@@ -8041,28 +7782,19 @@ static std::vector<int32_t> library_closure(const Source *src, int32_t at) {
 // ReuseIndex::put), not its bytes, so a comment or a blank line changes no
 // verdict (#13123); sums holds them by unit, "" for none.
 static std::string fast_lexically_relative(const std::string &canonical, const std::string &base_dir) {
-  if (canonical.empty() || base_dir.empty() || canonical[0] != '/' || base_dir[0] != '/') {
+  std::vector<coax_string> c_segs(canonical.size() / 2 + 8);
+  std::vector<coax_string> b_segs(base_dir.size() / 2 + 8);
+  std::vector<uint8_t> out(canonical.size() + base_dir.size() * 3 + 16);
+  const auto res = DMF_fast_lexically_relative(
+      {canonical.data(), (int64_t)canonical.size()},
+      {base_dir.data(), (int64_t)base_dir.size()},
+      {c_segs.data(), (int64_t)c_segs.size()},
+      {b_segs.data(), (int64_t)b_segs.size()},
+      {out.data(), (int64_t)out.size()});
+  if (res.overflow) {
     return std::filesystem::path(canonical).lexically_relative(std::filesystem::path(base_dir)).string();
   }
-  auto split = [](const std::string &p, std::vector<std::string_view> &parts) {
-    size_t i = 0, n = p.size();
-    while (i < n) {
-      while (i < n && p[i] == '/') i++;
-      size_t j = i;
-      while (j < n && p[j] != '/') j++;
-      if (j > i) parts.emplace_back(p.data() + i, j - i);
-      i = j;
-    }
-  };
-  std::vector<std::string_view> cp, bp;
-  split(canonical, cp);
-  split(base_dir, bp);
-  size_t k = 0;
-  while (k < cp.size() && k < bp.size() && cp[k] == bp[k]) k++;
-  std::string out;
-  for (size_t i = k; i < bp.size(); i++) { if (!out.empty()) out += '/'; out += ".."; }
-  for (size_t i = k; i < cp.size(); i++) { if (!out.empty()) out += '/'; out.append(cp[i].data(), cp[i].size()); }
-  return out.empty() ? "." : out;
+  return std::string((const char *)out.data(), (size_t)res.written);
 }
 
 static std::string library_key(const Source *src, int32_t at, const EmitOptions &opts, const std::string &compiler, bool run,
@@ -8634,33 +8366,59 @@ static int library_check_finish(pid_t pid) {
 // mutate and an --evidence record always run the checks.
 // The compiler and the options that change checking, as a key's first lines
 // ("" when this compiler can't hash itself).
+#ifndef COAX_BOOTSTRAP_IMPORTER
+static coax_t_DRR_AuthOpts make_drr_auth_opts(const File *file, const EmitOptions &opts, const std::string &compiler, const std::string &nkey) {
+  return {pass_cstr(compiler), file->run_steps, opts.run_steps, opts.run_steps_given, opts.development, opts.wrapping,
+          static_cast<uint32_t>(opts.profile_identity), static_cast<uint32_t>(capacity_near_percent()),
+          file->library, opts.metal, opts.cuda, opts.metal_compute,
+          opts.quantity_device, pass_cstr(nkey), g_check_slots ? g_check_slots : CB_test_slot_limit(), g_traversal_limit};
+}
+#endif
 static std::string authority_options(const File *file, const EmitOptions &opts) {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)file; (void)opts;
+  return "";
+#else
   const std::string compiler = compiler_hash();
   if (compiler.empty()) return "";
-  return compiler + "\n" + "run_steps=" + std::to_string(file->run_steps) + " option_steps=" + std::to_string(opts.run_steps) +
-         " given=" + std::to_string(opts.run_steps_given) + " development=" + std::to_string(opts.development) +
-         " wrapping=" + std::to_string(opts.wrapping) + " profile=" + std::to_string(opts.profile_identity) +
-         " near=" + std::to_string(capacity_near_percent()) + " library=" + std::to_string(file->library) + " metal=" + std::to_string(opts.metal) + " cuda=" +
-         std::to_string(opts.cuda) + " metal_compute=" + std::to_string(opts.metal_compute) +
-         " quantity_device=" + std::to_string(opts.quantity_device) + native_key() + " check_slots=" +
-         std::to_string(g_check_slots ? g_check_slots : CB_test_slot_limit()) +
-         (g_traversal_limit ? " traversal=" + std::to_string(g_traversal_limit) : std::string()) + "\n";
+  const std::string nkey = native_key();
+  const auto aopts = make_drr_auth_opts(file, opts, compiler, nkey);
+  for (size_t cap = 512;; cap *= 2) {
+    std::vector<uint8_t> out(cap);
+    const auto r = DRR_authority_options(aopts, {out.data(), (int64_t)out.size()});
+    if (!r.overflow) return std::string((const char *)out.data(), (size_t)r.written);
+  }
+#endif
 }
 static std::string authority_key(const Source *src, const File *file, const EmitOptions &opts, const std::vector<bool> &dropped) {
-  const std::string options = authority_options(file, opts);
-  if (options.empty()) return "";
-  std::string text = "coax.authority-check.v4\n" + options;
-  for (size_t u = 0; u < src->units.size(); u++) {
-    const SourceUnit &unit = *src->units[u];
-    const std::string sha = unit_text_sha(unit);
-    if (sha.empty()) return "";
-    text += tree_path(unit.canonical) + "\t" + sha + (u < dropped.size() && dropped[u] ? "\tlibrary" : "") + "\n";
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)src; (void)file; (void)opts; (void)dropped;
+  return "";
+#else
+  const std::string compiler = compiler_hash();
+  if (compiler.empty()) return "";
+  const std::string nkey = native_key();
+  const auto aopts = make_drr_auth_opts(file, opts, compiler, nkey);
+  const size_t n = src->units.size();
+  std::vector<std::string> tp_store(n), sha_store(n);
+  std::vector<coax_string> tps(n), shas(n);
+  for (size_t u = 0; u < n; u++) {
+    tp_store[u] = tree_path(src->units[u]->canonical);
+    sha_store[u] = unit_text_sha(*src->units[u]);
+    tps[u] = pass_cstr(tp_store[u]);
+    shas[u] = pass_cstr(sha_store[u]);
   }
-  // Without generated text the input is the units above, in this order, and nothing else.
-  if (src->generated.empty()) return debug_source_hash(text);
-  const std::string all = debug_source_hash(src->text);
-  if (all.empty()) return "";
-  return debug_source_hash(text + "input\t" + all + "\n");
+  std::vector<uint8_t> drop_u8(dropped.size(), 0);
+  for (size_t i = 0; i < dropped.size(); i++) drop_u8[i] = dropped[i] ? 1 : 0;
+  uint8_t out64[64];
+  for (size_t cap = std::max<size_t>(1024, n * 160 + 512);; cap *= 2) {
+    std::vector<uint8_t> scratch(cap);
+    const auto r = DRR_authority_key(aopts, {tps.data(), (int64_t)tps.size()}, {shas.data(), (int64_t)shas.size()},
+                                     pass_rv_bool(drop_u8), !src->generated.empty(), pass_cstr(src->text),
+                                     {scratch.data(), (int64_t)scratch.size()}, {out64, 64});
+    if (!r.overflow) return r.written == 64 ? std::string((const char *)out64, 64) : std::string();
+  }
+#endif
 }
 
 // When the whole-program verdict isn't cached, parallel_checks may still
@@ -8678,8 +8436,23 @@ static bool authority_checks(const Source *src, File *file, const EmitOptions &o
   }
   const int errors = g_error_count;
   if (!dir.empty() && !key.empty()) {
-    std::string prefix = authority_options(file, opts);
-    for (size_t u = 0; u < dropped.size(); u++) if (dropped[u]) prefix += "library\t" + tree_path(src->units[u]->canonical) + "\n";
+    std::string prefix;
+#ifndef COAX_BOOTSTRAP_IMPORTER
+    const std::string compiler = compiler_hash();
+    const std::string nkey = native_key();
+    const auto aopts = make_drr_auth_opts(file, opts, compiler, nkey);
+    const size_t n = src->units.size();
+    std::vector<std::string> tp_store(n);
+    std::vector<coax_string> tps(n);
+    for (size_t u = 0; u < n; u++) { tp_store[u] = tree_path(src->units[u]->canonical); tps[u] = pass_cstr(tp_store[u]); }
+    std::vector<uint8_t> drop_u8(dropped.size(), 0);
+    for (size_t i = 0; i < dropped.size(); i++) drop_u8[i] = dropped[i] ? 1 : 0;
+    for (size_t cap = std::max<size_t>(1024, n * 128 + 512);; cap *= 2) {
+      std::vector<uint8_t> out(cap);
+      const auto r = DRR_authority_reuse_prefix(aopts, {tps.data(), (int64_t)tps.size()}, pass_rv_bool(drop_u8), {out.data(), (int64_t)out.size()});
+      if (!r.overflow) { prefix.assign((const char *)out.data(), (size_t)r.written); break; }
+    }
+#endif
     g_check_reuse.on = true;
     g_check_reuse.dir = dir;
     g_check_reuse.prefix = prefix;
@@ -8895,6 +8668,7 @@ static void drop_library_checks(const Source *src, const std::vector<bool> &unit
   bool any = false;
   for (bool u : units) any = any || u;
   if (!any) return;
+#ifdef COAX_BOOTSTRAP_IMPORTER
   std::vector<coax_t_SU_Token> records;
   records.reserve(tokens->size());
   for (const Token &t : *tokens) {
@@ -8915,6 +8689,33 @@ static void drop_library_checks(const Source *src, const std::vector<bool> &unit
   kept.reserve(tokens->size());
   for (size_t i = 0; i < tokens->size(); i++) if (!drop[i]) kept.push_back((*tokens)[i]);
   *tokens = std::move(kept);
+#else
+  std::vector<coax_t_DRR_UnitMeta> umeta(src->units.size());
+  for (size_t i = 0; i < src->units.size(); i++) {
+    const SourceUnit &su = *src->units[i];
+    umeta[i] = {{nullptr, 0}, {nullptr, 0}, {nullptr, 0}, {nullptr, 0}, {nullptr, 0}, su.begin, su.end, su.first_line, false, 0, 0, 0, 0};
+  }
+  std::vector<coax_t_DRR_GenRegion> gens;
+  gens.reserve(src->generated.size());
+  for (const GeneratedRegion &r : src->generated)
+    gens.push_back({r.start, r.end, {r.directive.line, r.directive.col, r.directive.offset}});
+  std::vector<uint8_t> lib_u8(units.size(), 0);
+  for (size_t i = 0; i < units.size(); i++) lib_u8[i] = units[i] ? 1 : 0;
+  std::vector<coax_t_DRR_TokenLite> tlite(tokens->size());
+  for (size_t i = 0; i < tokens->size(); i++) {
+    const Token &t = (*tokens)[i];
+    const Str text = t.kind == Tok::string_lit ? t.string_value : t.text;
+    tlite[i] = {(uint32_t)t.kind, {text.data, text.count}, t.loc.offset};
+  }
+  std::vector<uint8_t> drop_u8(tokens->size(), 0);
+  if (!DRR_drop_library_checks({umeta.data(), (int64_t)umeta.size()}, {gens.data(), (int64_t)gens.size()},
+                               pass_rv_bool(lib_u8), {tlite.data(), (int64_t)tlite.size()}, pass_v_bool(drop_u8)))
+    return;
+  std::vector<Token> kept;
+  kept.reserve(tokens->size());
+  for (size_t i = 0; i < tokens->size(); i++) if (!drop_u8[i]) kept.push_back((*tokens)[i]);
+  *tokens = std::move(kept);
+#endif
 }
 
 // lex, parse, check and evaluate; then produce the requested text.
@@ -8927,75 +8728,6 @@ static void drop_library_checks(const Source *src, const std::vector<bool> &unit
 // so constants and defaults keep the expressions their names were written in.
 struct QueryParsed;
 static void query_snapshot(QueryParsed *parsed, const File *file);
-// Published declaration/query inventories have no sum/case records. Refuse the
-// complete requested inventory rather than silently omit new checked facts.
-// This is a transport-profile limit, not type/handling admission in the host.
-struct LegacySumInventory {
-  bool found = false;
-  Loc witness{};
-  std::set<Type> types;
-  void mark(Loc loc) { if (!found) witness = loc; found = true; }
-  void type(Type t, Loc loc) {
-    if (!t || found || !types.insert(t).second) return;
-    if (is_sum(t)) { mark(loc); return; }
-    if (t->kind == TypeKind::array || t->kind == TypeKind::view) type(t->elem, loc);
-    if (t->kind == TypeKind::struct_ && t->struct_decl)
-      for (const Field &f : t->struct_decl->fields) type(f.type, f.loc);
-  }
-  void syntax(const TypeExpr *t) {
-    if (!t || found) return;
-    if (t->kind == TypeExpr::optional ||
-        (t->kind == TypeExpr::named && str_eq(t->name, "Result"))) { mark(t->loc); return; }
-    syntax(t->elem); expr(t->length);
-    for (const TypeArgument &arg : t->args) { syntax(arg.type); expr(arg.length); }
-  }
-  void expr(const Expr *e) {
-    if (!e || found) return;
-    if (e->kind == ExprKind::sum || e->kind == ExprKind::null_ ||
-        e->kind == ExprKind::some || e->kind == ExprKind::try_ ||
-        e->kind == ExprKind::or_else) { mark(e->loc); return; }
-    type(e->type, e->loc); syntax(e->type_expr);
-    expr(e->lhs); expr(e->rhs); expr(e->third);
-    for (const Expr *a : e->args) expr(a);
-    for (const FieldInit &f : e->fields) expr(f.value);
-  }
-  void stmt(const Stmt *s) {
-    if (!s || found) return;
-    if (s->kind == StmtKind::switch_) { mark(s->loc); return; }
-    type(s->type, s->loc); syntax(s->type_expr);
-    expr(s->expr); expr(s->expr2); expr(s->target);
-    for (const Stmt *c : s->body) stmt(c);
-    stmt(s->then_); stmt(s->else_);
-  }
-  void proc(const ProcDecl *p) {
-    type(p->ret, p->loc); syntax(p->ret_expr);
-    for (const Param &a : p->params) { type(a.type, a.loc); syntax(a.type_expr); }
-    for (const ContractClause &c : p->contracts) expr(c.expr);
-    stmt(p->body);
-  }
-  bool file(const File *f) {
-    for (const UnionDecl *d : f->unions) mark(d->loc);
-    for (const StructDecl *d : f->structs) {
-      for (const Field &a : d->fields) { type(a.type, a.loc); syntax(a.type_expr); expr(a.init); }
-      for (const ContractClause &c : d->invariants) expr(c.expr);
-    }
-    for (const StructDecl *d : f->generic_structs) {
-      for (const Field &a : d->fields) { syntax(a.type_expr); expr(a.init); }
-      for (const ContractClause &c : d->invariants) expr(c.expr);
-    }
-    for (const ConstDecl *d : f->constants) expr(d->expr);
-    for (const ProcDecl *p : f->procs) proc(p);
-    for (const ProcDecl *p : f->generics) proc(p);
-    for (const CheckDecl *c : f->checks) if (c->proc) proc(c->proc);
-    for (const Expr *a : f->assertions) expr(a);
-    return found;
-  }
-};
-static bool legacy_sum_procedure(const ProcDecl *proc) {
-  LegacySumInventory inventory;
-  inventory.proc(proc);
-  return inventory.found;
-}
 // Checked tree nodes under a declaration (--timings "declarations" work units).
 static uint64_t tree_nodes(const Expr *e) {
   if (!e) return 0;
@@ -9577,11 +9309,8 @@ static bool compile(const char *path, const EmitOptions &opts, Output what, std:
   if (g_library_checks && !check_cache_disabled()) compiler_hash_start();
   if (!front_end(path, &src, &arena, &file, opts, library)) return false;
   if (what == Output::declarations || what == Output::modules) {
-    LegacySumInventory inventory;
-    if (inventory.file(&file)) {
-      error_at(&src, inventory.witness, "E0911", "the requested legacy inventory has no tagged-value or switch records");
+    if (!legacy_sum_file_admit(&src, &file, "the requested legacy inventory has no tagged-value or switch records"))
       return false;
-    }
   }
   if (opts.cuda || opts.metal_compute) {file.cuda=opts.cuda;if(!compute_admit(&file,opts.metal_compute)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}}
   if (opts.bpf) {if(!eff_bpf_admit(&file, opts)) {if (!g_json_errors) fprintf(stderr, "%d error%s\n", g_error_count, g_error_count == 1 ? "" : "s");return false;}}
@@ -10090,11 +9819,8 @@ static int query_command(const char *input, const EmitOptions &opts, QueryReques
   if (!warm) {
     Source &src = cold_src; Arena &arena = cold_arena; File &file = cold_file; QueryParsed parsed;
     if (!front_end(input, &src, &arena, &file, opts, opts.library ? 1 : 2, false, false, &parsed)) return 1;
-    LegacySumInventory inventory;
-    if (inventory.file(&file)) {
-      error_at(&src, inventory.witness, "E0911", "coax.query.v1 has no tagged-value or switch inventory; no index was published");
+    if (!legacy_sum_file_admit(&src, &file, "coax.query.v1 has no tagged-value or switch inventory; no index was published"))
       return 1;
-    }
     const auto types = file_ag_types(&file);
     const auto nodes = file_ag_nodes(&file);
     const size_t uc = src.units.size(), nc = (size_t)nodes.count;
