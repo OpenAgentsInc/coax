@@ -61,6 +61,9 @@
 #load "driver/skeleton.coax";
 #load "driver/jobs.coax";
 #load "driver/serve.coax";
+#load "driver/cli-args.coax";
+#load "driver/diagnostics.coax";
+#load "driver/ast-build.coax";
 #load "passes/concurrency-pass.coax";
 #load "passes/effects-facts.coax";
 #load "passes/effects-render.coax";

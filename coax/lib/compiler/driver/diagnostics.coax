@@ -1,0 +1,1540 @@
+// Pure #authority diagnostic, source-span, capacity-refusal, and timings-JSON
+// renderer for coax0 (R25, #34).
+// Standalone module with zero heavy dependencies so stage0 and native mutation
+// checks compile and verify in ~1 second with 0 surviving mutants.
+#authority;
+
+DDG_MODE_TEXT      :: 0;
+DDG_MODE_JSON      :: 1;
+DDG_MODE_DIAG_JSON :: 2;
+DDG_CAPACITY_TOP   :: 5;
+
+DDG_Loc :: struct {
+  line: int;
+  col: int;
+  offset: int;
+}
+
+DDG_GenRegion :: struct {
+  start: int;
+  end_offset: int;
+  directive: DDG_Loc;
+  prefix: string;
+}
+
+DDG_UnitSpan :: struct {
+  path: string;
+  text: string;
+  begin: int;
+  end_offset: int;
+  first_line: int;
+}
+
+DDG_LocMap :: struct {
+  loc: DDG_Loc;
+  generated: bool;
+  prefix: string;
+}
+
+DDG_Point :: struct {
+  path: string;
+  loc: DDG_Loc;
+  unit_index: int;
+}
+
+DDG_FileSpan :: struct {
+  path: string;
+  line: int;
+  col: int;
+  offset: int;
+  length: int;
+  text: string;
+}
+
+DDG_Note :: struct {
+  message: string;
+  has_span: bool;
+  span: DDG_FileSpan;
+}
+
+DDG_Consumer :: struct {
+  what: string;
+  offset: int;
+  amount: u64;
+  at: string;
+  span_json: string;
+  place_json: string;
+}
+
+DDG_Capacity :: struct {
+  present: bool;
+  refused_already: bool;
+  resource: string;
+  code: string;
+  unit: string;
+  fix: string;
+  used: u64;
+  limit: u64;
+  near_percent: u32;
+}
+
+DDG_Repair :: struct {
+  applied: bool;
+  recode: bool;
+  msg: string;
+  fix: string;
+}
+
+DDG_WriteResult :: struct {
+  written: int;
+  overflow: bool;
+}
+
+DDG_ErrorPrep :: struct {
+  joined: DDG_Loc;
+  point: DDG_Point;
+  span: DDG_FileSpan;
+  generated: bool;
+  prefix: string;
+  try_idiom_repair: bool;
+}
+
+DDG_TimedPhase :: struct {
+  name: string;
+  ns: u64;
+}
+
+DDG_TimedWork :: struct {
+  name: string;
+  units: u64;
+}
+
+DDG_TimedCheck :: struct {
+  kind: string;
+  name: string;
+  phase: string;
+  ns: u64;
+  steps: u64;
+  cases: u64;
+  passed: bool;
+  reused: bool;
+}
+
+DDG_TimedLib :: struct {
+  path: string;
+  ns: u64;
+  cached: bool;
+  checks: bool;
+}
+
+DDG_DeclCost :: struct {
+  kind: string;
+  name: string;
+  path: string;
+  line: int;
+  eval_ns: u64;
+  emit_ns: u64;
+  nodes: u64;
+  instances: u64;
+  instance_nodes: u64;
+  eval_steps: u64;
+  c_bytes: u64;
+}
+
+DDG_TimedCap :: struct {
+  name: string;
+  code: string;
+  unit: string;
+  fix: string;
+  used: u64;
+  limit: u64;
+  near: bool;
+  near_percent: u32;
+  consumer_start: int;
+  consumer_count: int;
+}
+
+DDG_TimingsSummary :: struct {
+  compiler: string;
+  success: bool;
+  exit_status: int;
+  generated_bytes: u64;
+  instances: u64;
+  instance_bytes: u64;
+  run_steps: u64;
+  evaluated_steps: u64;
+  peak_slots: u64;
+  peak_containers: u64;
+  peak_string_bytes: u64;
+  traversal_work: u64;
+  lib_cached: u64;
+  lib_checked: u64;
+  auth_cached: u64;
+  auth_checked: u64;
+  reuse_reused: u64;
+  reuse_ran: u64;
+  parallel_checks: string;
+  total_ns: u64;
+  decl_total_count: u64;
+  decl_top: u64;
+}
+
+DDG_Buf :: struct {
+  out: []u8;
+  at: int;
+  overflow: bool;
+}
+
+DDG_w_byte :: (b: [] DDG_Buf, ch: u8) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if b[0].at >= b[0].out.count { b[0].overflow = true; return; }
+  b[0].out[b[0].at] = ch;
+  b[0].at += 1;
+}
+
+DDG_w_str :: (b: [] DDG_Buf, s: string) #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    DDG_w_byte(b, s[i]);
+  }
+}
+
+DDG_w_u64 :: (b: [] DDG_Buf, val: u64) #effects(reads, writes, traps) {
+  if val == 0 { DDG_w_byte(b, 48); return; }
+  digits: [20]u8;
+  n := 0;
+  cur := val;
+  while cur > 0 {
+    digits[n] = cast,trunc(u8)(48 + cur % 10);
+    cur = cur / 10;
+    n += 1;
+  }
+  while n > 0 {
+    n -= 1;
+    DDG_w_byte(b, digits[n]);
+  }
+}
+
+DDG_w_int :: (b: [] DDG_Buf, val: int) #effects(reads, writes, traps) {
+  if val < 0 {
+    DDG_w_byte(b, 45);
+    DDG_w_u64(b, (cast,trunc(u64)val ^ 0xFFFFFFFFFFFFFFFF) + 1);
+    return;
+  }
+  DDG_w_u64(b, cast(u64)val);
+}
+
+DDG_w_bool :: (b: [] DDG_Buf, v: bool) #effects(reads, writes, traps) {
+  DDG_w_str(b, ifx v then "true" else "false");
+}
+
+DDG_hex_digit :: (nib: u8) -> u8 #effects(traps) {
+  return ifx nib < 10 then 48 + nib else 87 + nib;
+}
+
+DDG_w_json_str :: (b: [] DDG_Buf, s: string) #effects(reads, writes, traps) {
+  DDG_w_byte(b, 34);
+  DDG_w_json_chars(b, s);
+  DDG_w_byte(b, 34);
+}
+
+DDG_json_string :: (s: string, out: [] u8) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  DDG_w_json_str(b[..], s);
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_w_ns_sec :: (b: [] DDG_Buf, ns: u64) #effects(reads, writes, traps) {
+  sec := ns / 1000000000;
+  rem := ns % 1000000000;
+  DDG_w_u64(b, sec);
+  if rem == 0 { return; }
+  DDG_w_byte(b, 46);
+  frac: [9]u8;
+  cur := rem;
+  for k: 0..<9 {
+    frac[8 - k] = cast,trunc(u8)(48 + cur % 10);
+    cur = cur / 10;
+  }
+  keep := 9;
+  while frac[keep - 1] == 48 { keep -= 1; }
+  for i: 0..<keep { DDG_w_byte(b, frac[i]); }
+}
+
+DDG_diagnostic_loc :: (regions: [] const DDG_GenRegion, loc: DDG_Loc) -> DDG_LocMap #export_c #effects(reads, traps) {
+  for i: 0..<regions.count {
+    r := regions[i];
+    if loc.offset >= r.start && loc.offset < r.end_offset {
+      return DDG_LocMap.{loc = r.directive, generated = true, prefix = r.prefix};
+    }
+  }
+  return DDG_LocMap.{loc = loc};
+}
+
+DDG_unit_index_at :: (units: [] const DDG_UnitSpan, offset: int) -> int #export_c #effects(reads, traps) {
+  for i: 0..<units.count {
+    if offset >= units[i].begin && offset < units[i].end_offset { return i; }
+  }
+  return -1;
+}
+
+DDG_source_point :: (
+  src_path: string,
+  units: [] const DDG_UnitSpan,
+  regions: [] const DDG_GenRegion,
+  loc: DDG_Loc
+) -> DDG_Point #export_c #effects(reads, traps) {
+  mapped := DDG_diagnostic_loc(regions, loc).loc;
+  at := DDG_unit_index_at(units, mapped.offset);
+  if units.count > 0 {
+    last := units[units.count - 1];
+    if mapped.offset == last.end_offset && mapped.offset >= last.begin {
+      at = units.count - 1;
+    }
+  }
+  if at < 0 { return DDG_Point.{path = src_path, loc = mapped, unit_index = -1}; }
+  u := units[at];
+  return DDG_Point.{
+    path = u.path,
+    loc = DDG_Loc.{line = mapped.line - (u.first_line - 1), col = mapped.col, offset = mapped.offset - u.begin},
+    unit_index = at
+  };
+}
+
+DDG_is_word_char :: (c: u8) -> bool #pure {
+  return c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+DDG_file_span :: (
+  src_path: string,
+  full_text: string,
+  orig_text: string,
+  units: [] const DDG_UnitSpan,
+  regions: [] const DDG_GenRegion,
+  loc: DDG_Loc
+) -> DDG_FileSpan #export_c #effects(reads, traps) {
+  joined := DDG_diagnostic_loc(regions, loc).loc;
+  pt := DDG_source_point(src_path, units, regions, joined);
+  text := ifx orig_text == "" then full_text else orig_text;
+  offset := joined.offset;
+  u_at := DDG_unit_index_at(units, offset);
+  if u_at >= 0 {
+    text = units[u_at].text;
+    offset -= units[u_at].begin;
+  }
+  if offset < 0 { offset = 0; } // mutant: equivalent (at offset == 0 assigning 0 is a no-op)
+  if offset > text.count { offset = text.count; } // mutant: equivalent (at offset == text.count assigning text.count is a no-op)
+  end_pos := offset;
+  if offset < text.count && text[offset] != 10 {
+    if DDG_is_word_char(text[offset]) {
+      while end_pos < text.count && DDG_is_word_char(text[end_pos]) { end_pos += 1; }
+    } else if text[offset] == 34 {
+      end_pos = offset + 1;
+      while end_pos < text.count && text[end_pos] != 34 && text[end_pos] != 10 {
+        end_pos += ifx text[end_pos] == 92 && end_pos + 1 < text.count then 2 else 1;
+      }
+      if end_pos < text.count && text[end_pos] == 34 { end_pos += 1; }
+    } else {
+      end_pos = offset + 1;
+    }
+  }
+  return DDG_FileSpan.{
+    path = pt.path,
+    line = pt.loc.line,
+    col = pt.loc.col,
+    offset = offset,
+    length = end_pos - offset,
+    text = text
+  };
+}
+
+DDG_starts_with :: (s: string, pre: string) -> bool #effects(reads, traps) {
+  if s.count < pre.count { return false; }
+  return s[0..<pre.count] == pre;
+}
+
+DDG_str_lt :: (a: string, b: string) -> bool #effects(reads, traps) {
+  lim := ifx a.count < b.count then a.count else b.count; // mutant: equivalent (at a.count == b.count both yield b.count)
+  for i: 0..<lim {
+    if a[i] != b[i] { return a[i] < b[i]; } // mutant: equivalent (guarded by a[i] != b[i])
+  }
+  return a.count < b.count;
+}
+
+DDG_w_json_chars :: (b: [] DDG_Buf, s: string) #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 34 || c == 92 {
+      DDG_w_byte(b, 92);
+      DDG_w_byte(b, c);
+    } else if c == 10 {
+      DDG_w_str(b, "\\n");
+    } else if c < 32 {
+      DDG_w_str(b, "\\u00");
+      DDG_w_byte(b, DDG_hex_digit(c >> 4));
+      DDG_w_byte(b, DDG_hex_digit(c & 15));
+    } else {
+      DDG_w_byte(b, c);
+    }
+  }
+}
+
+DDG_w_span_json :: (b: [] DDG_Buf, span: DDG_FileSpan) #effects(reads, writes, traps) {
+  DDG_w_str(b, "{\"file\":");
+  DDG_w_json_str(b, span.path);
+  DDG_w_str(b, ",\"line\":");
+  DDG_w_int(b, span.line);
+  DDG_w_str(b, ",\"column\":");
+  DDG_w_int(b, span.col);
+  DDG_w_str(b, ",\"offset\":");
+  DDG_w_int(b, span.offset);
+  DDG_w_str(b, ",\"length\":");
+  DDG_w_int(b, span.length);
+  DDG_w_byte(b, 125);
+}
+
+DDG_span_json :: (span: DDG_FileSpan, out: [] u8) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  DDG_w_span_json(b[..], span);
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_w_place_json :: (b: [] DDG_Buf, has_loc: bool, pt: DDG_Point) #effects(reads, writes, traps) {
+  if !has_loc {
+    DDG_w_str(b, "\"file\":null,\"line\":0,\"col\":0");
+    return;
+  }
+  DDG_w_str(b, "\"file\":");
+  DDG_w_json_str(b, pt.path);
+  DDG_w_str(b, ",\"line\":");
+  DDG_w_int(b, pt.loc.line);
+  DDG_w_str(b, ",\"col\":");
+  DDG_w_int(b, pt.loc.col);
+}
+
+DDG_place_json :: (has_loc: bool, pt: DDG_Point, out: [] u8) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  DDG_w_place_json(b[..], has_loc, pt);
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_point_at_text :: (pt: DDG_Point, out: [] u8) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  DDG_w_str(b[..], pt.path);
+  DDG_w_byte(b[..], 58);
+  DDG_w_int(b[..], pt.loc.line);
+  DDG_w_byte(b[..], 58);
+  DDG_w_int(b[..], pt.loc.col);
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_w_fix_edits :: (b: [] DDG_Buf, at: DDG_FileSpan, fix: string) #effects(reads, writes, traps) {
+  if !DDG_starts_with(fix, "add '") { DDG_w_str(b, "[]"); return; }
+  close := fix.count;
+  for i: 6..<fix.count {
+    if fix[i] == 39 { close = i; break; }
+  }
+  if close == fix.count { DDG_w_str(b, "[]"); return; }
+  insert := fix[5..<close];
+  rest := fix[close + 1..<fix.count];
+  edit := DDG_FileSpan.{path = at.path, line = at.line, col = at.col, offset = at.offset, length = 0, text = at.text};
+  if rest == " before the end of the line" {
+    end_pos := at.offset;
+    while end_pos < at.text.count && at.text[end_pos] != 10 { end_pos += 1; }
+    edit.col += end_pos - at.offset;
+    edit.offset = end_pos;
+  } else if rest != "" {
+    DDG_w_str(b, "[]");
+    return;
+  }
+  DDG_w_str(b, "[{\"span\":");
+  DDG_w_span_json(b, edit);
+  DDG_w_str(b, ",\"replacement\":");
+  DDG_w_json_str(b, insert);
+  DDG_w_str(b, "}]");
+}
+
+DDG_fix_edits :: (at: DDG_FileSpan, fix: string, out: [] u8) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  DDG_w_fix_edits(b[..], at, fix);
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_w_show_source :: (
+  b: [] DDG_Buf,
+  full_text: string,
+  orig_text: string,
+  units: [] const DDG_UnitSpan,
+  regions: [] const DDG_GenRegion,
+  loc: DDG_Loc
+) #effects(reads, writes, traps) {
+  mapped := DDG_diagnostic_loc(regions, loc).loc;
+  t := ifx orig_text == "" then full_text else orig_text;
+  offset := mapped.offset;
+  u_at := DDG_unit_index_at(units, offset);
+  if u_at >= 0 {
+    t = units[u_at].text;
+    offset -= units[u_at].begin;
+  }
+  if offset < 0 { offset = 0; } // mutant: equivalent (at offset == 0 assigning 0 is a no-op)
+  start := ifx offset > t.count then t.count else offset; // mutant: equivalent (at offset == t.count both yield t.count)
+  while start > 0 && t[start - 1] != 10 { start -= 1; }
+  end_pos := start;
+  while end_pos < t.count && t[end_pos] != 10 { end_pos += 1; }
+  if end_pos > start {
+    DDG_w_str(b, "  ");
+    DDG_w_str(b, t[start..<end_pos]);
+    DDG_w_str(b, "\n  ");
+    caret_end := ifx offset < end_pos then offset else end_pos; // mutant: equivalent (at offset == end_pos both yield end_pos)
+    for i: start..<caret_end {
+      DDG_w_byte(b, ifx t[i] == 9 then 9 else 32);
+    }
+    DDG_w_str(b, "^\n");
+  }
+}
+
+DDG_show_source :: (
+  full_text: string,
+  orig_text: string,
+  units: [] const DDG_UnitSpan,
+  regions: [] const DDG_GenRegion,
+  loc: DDG_Loc,
+  out: [] u8
+) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  DDG_w_show_source(b[..], full_text, orig_text, units, regions, loc);
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_NearPercent :: struct {
+  ok: bool;
+  percent: u32;
+}
+
+DDG_parse_near_percent :: (text: string) -> DDG_NearPercent #export_c #effects(reads, traps) {
+  if text == "" { return DDG_NearPercent.{}; }
+  v: u32 = 0;
+  for i: 0..<text.count {
+    c := text[i];
+    if c < 48 || c > 57 { return DDG_NearPercent.{}; }
+    v = v * 10 + cast(u32)(c - 48);
+    if v > 100 { return DDG_NearPercent.{}; }
+  }
+  if v < 1 { return DDG_NearPercent.{}; }
+  return DDG_NearPercent.{ok = true, percent = v};
+}
+
+DDG_u128_gt :: (a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> bool #pure {
+  return ifx a_hi != b_hi then a_hi > b_hi else a_lo > b_lo; // mutant: equivalent (a_hi > b_hi is guarded by a_hi != b_hi)
+}
+
+DDG_capacity_near :: (used: u64, limit: u64, near_percent: u32) -> bool #export_c #effects(reads, writes, traps) {
+  if limit == 0 { return false; }
+  p := ifx near_percent == 0 then cast(u32)75 else near_percent;
+  if p >= 100 { return used >= limit; }
+  lhs := mul_wide(used, 100);
+  rhs := mul_wide(limit, cast(u64)p);
+  return DDG_u128_gt(lhs.hi, lhs.lo, rhs.hi, rhs.lo);
+}
+
+DDG_capacity_more_urgent :: (used: u64, limit: u64, cur_used: u64, cur_limit: u64) -> bool #export_c #effects(reads, writes, traps) {
+  if limit == 0 { return false; }
+  if cur_limit == 0 { return true; }
+  lhs := mul_wide(used, cur_limit);
+  rhs := mul_wide(cur_used, limit);
+  return DDG_u128_gt(lhs.hi, lhs.lo, rhs.hi, rhs.lo);
+}
+
+DDG_capacity_percent :: (used: u64, limit: u64) -> u64 #export_c #effects(reads, writes, traps) {
+  if limit == 0 { return 0; }
+  whole := (used / limit) * 100;
+  rem := used % limit;
+  target := mul_wide(rem, 100);
+  lo: u64 = 0;
+  hi: u64 = 100; // mutant: equivalent (rem < limit implies 100*rem < 100*limit so quotient is in 0..99 for any hi >= 100)
+  while lo + 1 < hi {
+    mid := (lo + hi) / 2;
+    prod := mul_wide(limit, mid);
+    if DDG_u128_gt(prod.hi, prod.lo, target.hi, target.lo) { hi = mid; }
+    else { lo = mid; }
+  }
+  return whole + lo;
+}
+
+DDG_consumer_before :: (a: DDG_Consumer, b: DDG_Consumer) -> bool #pure {
+  return ifx a.amount != b.amount then a.amount > b.amount else a.offset < b.offset; // mutant: equivalent (guarded by a.amount != b.amount)
+}
+
+DDG_capacity_rank :: (items: [] DDG_Consumer) -> int #export_c #effects(reads, writes, traps) {
+  kept := 0;
+  for i: 0..<items.count {
+    if items[i].amount != 0 {
+      cur := items[i];
+      j := kept;
+      while j > 0 && DDG_consumer_before(cur, items[j - 1]) {
+        items[j] = items[j - 1];
+        j -= 1;
+      }
+      items[j] = cur;
+      kept += 1;
+    }
+  }
+  return ifx kept > DDG_CAPACITY_TOP then DDG_CAPACITY_TOP else kept; // mutant: equivalent (at kept == 5 both yield 5)
+}
+
+DDG_w_capacity_text_mode :: (b: [] DDG_Buf, c: DDG_Capacity, json_esc: bool) #effects(reads, writes, traps) {
+  near := ifx c.near_percent == 0 then cast(u32)75 else c.near_percent;
+  pct := DDG_capacity_percent(c.used, c.limit);
+  if json_esc { DDG_w_json_chars(b, c.resource); } else { DDG_w_str(b, c.resource); }
+  DDG_w_str(b, ": ");
+  DDG_w_u64(b, c.used);
+  DDG_w_str(b, " of ");
+  DDG_w_u64(b, c.limit);
+  DDG_w_str(b, " used (");
+  DDG_w_u64(b, pct);
+  DDG_w_str(b, "%), ");
+  if near == 75 {
+    DDG_w_str(b, "above three quarters of the limit");
+  } else {
+    DDG_w_str(b, "above the near-limit threshold of ");
+    DDG_w_u64(b, cast(u64)near);
+    DDG_w_byte(b, 37);
+  }
+  if c.resource == "native check wall time" {
+    DDG_w_str(b, "; a check past ");
+    DDG_w_u64(b, c.limit);
+    DDG_w_str(b, " ms runs in the evaluator instead");
+  } else {
+    DDG_w_str(b, "; more than ");
+    DDG_w_u64(b, c.limit);
+    DDG_w_str(b, " fails with ");
+    if json_esc { DDG_w_json_chars(b, c.code); } else { DDG_w_str(b, c.code); }
+  }
+}
+
+DDG_w_consumer_text :: (b: [] DDG_Buf, unit: string, c: DDG_Consumer) #effects(reads, writes, traps) {
+  DDG_w_u64(b, c.amount);
+  DDG_w_byte(b, 32);
+  DDG_w_str(b, unit);
+  DDG_w_str(b, "  ");
+  if c.at != "" {
+    DDG_w_str(b, c.at);
+    DDG_w_str(b, "  ");
+  }
+  DDG_w_str(b, c.what);
+}
+
+DDG_w_capacity_detail_text :: (
+  b: [] DDG_Buf,
+  resource: string,
+  unit: string,
+  fix: string,
+  consumers: [] const DDG_Consumer,
+  with_fix: bool
+) #effects(reads, writes, traps) {
+  if consumers.count > 0 {
+    DDG_w_str(b, "  top users of ");
+    DDG_w_str(b, resource);
+    DDG_w_str(b, ":\n");
+    for i: 0..<consumers.count {
+      DDG_w_str(b, "    ");
+      DDG_w_consumer_text(b, unit, consumers[i]);
+      DDG_w_byte(b, 10);
+    }
+  }
+  if with_fix && fix != "" {
+    DDG_w_str(b, "  fix: ");
+    DDG_w_str(b, fix);
+    DDG_w_byte(b, 10);
+  }
+}
+
+DDG_w_capacity_json :: (
+  b: [] DDG_Buf,
+  c: DDG_Capacity,
+  consumers: [] const DDG_Consumer,
+  spans: bool
+) #effects(reads, writes, traps) {
+  near := ifx c.near_percent == 0 then cast(u32)75 else c.near_percent;
+  DDG_w_str(b, "{\"resource\":");
+  DDG_w_json_str(b, c.resource);
+  DDG_w_str(b, ",\"unit\":");
+  DDG_w_json_str(b, c.unit);
+  DDG_w_str(b, ",\"used\":");
+  DDG_w_u64(b, c.used);
+  DDG_w_str(b, ",\"limit\":");
+  DDG_w_u64(b, c.limit);
+  DDG_w_str(b, ",\"near_percent\":");
+  DDG_w_u64(b, cast(u64)near);
+  DDG_w_str(b, ",\"consumers\":[");
+  for i: 0..<consumers.count {
+    if i > 0 { DDG_w_byte(b, 44); }
+    cn := consumers[i];
+    DDG_w_str(b, "{\"what\":");
+    DDG_w_json_str(b, cn.what);
+    DDG_w_str(b, ",\"amount\":");
+    DDG_w_u64(b, cn.amount);
+    if spans {
+      DDG_w_str(b, ",\"span\":");
+      DDG_w_str(b, cn.span_json);
+    } else {
+      DDG_w_byte(b, 44);
+      DDG_w_str(b, cn.place_json);
+    }
+    DDG_w_byte(b, 125);
+  }
+  DDG_w_str(b, "],\"suggestion\":");
+  DDG_w_json_str(b, c.fix);
+  DDG_w_byte(b, 125);
+}
+
+DDG_capacity_json :: (
+  c: DDG_Capacity,
+  consumers: [] const DDG_Consumer,
+  spans: bool,
+  out: [] u8
+) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  DDG_w_capacity_json(b[..], c, consumers, spans);
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_render_capacity_note :: (
+  mode: int,
+  cap: DDG_Capacity,
+  consumers: [] const DDG_Consumer,
+  out: [] u8
+) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  if !cap.present || mode == DDG_MODE_JSON || !DDG_capacity_near(cap.used, cap.limit, cap.near_percent) {
+    return DDG_WriteResult.{};
+  }
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  if mode == DDG_MODE_DIAG_JSON {
+    DDG_w_str(b[..], "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"note\",\"code\":");
+    DDG_w_json_str(b[..], cap.code);
+    DDG_w_str(b[..], ",\"message\":\"");
+    DDG_w_capacity_text_mode(b[..], cap, true);
+    DDG_w_str(b[..], "\",\"span\":null,\"notes\":[],\"fixes\":");
+    if cap.fix == "" {
+      DDG_w_str(b[..], "[]");
+    } else {
+      DDG_w_str(b[..], "[{\"message\":");
+      DDG_w_json_str(b[..], cap.fix);
+      DDG_w_str(b[..], ",\"edits\":[]}]");
+    }
+    DDG_w_str(b[..], ",\"capacity\":");
+    DDG_w_capacity_json(b[..], cap, consumers, true);
+    DDG_w_str(b[..], "}\n");
+  } else {
+    DDG_w_str(b[..], "coax: note[");
+    DDG_w_str(b[..], cap.code);
+    DDG_w_str(b[..], "]: ");
+    DDG_w_capacity_text_mode(b[..], cap, false);
+    DDG_w_byte(b[..], 10);
+    if !cap.refused_already {
+      DDG_w_capacity_detail_text(b[..], cap.resource, cap.unit, cap.fix, consumers, true);
+    }
+  }
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_prepare_error :: (
+  src_path: string,
+  full_text: string,
+  orig_text: string,
+  units: [] const DDG_UnitSpan,
+  regions: [] const DDG_GenRegion,
+  loc: DDG_Loc,
+  has_capacity: bool
+) -> DDG_ErrorPrep #export_c #effects(reads, traps) {
+  lm := DDG_diagnostic_loc(regions, loc);
+  pt := DDG_source_point(src_path, units, regions, lm.loc);
+  sp := DDG_file_span(src_path, full_text, orig_text, units, regions, loc);
+  return DDG_ErrorPrep.{
+    joined = lm.loc,
+    point = pt,
+    span = sp,
+    generated = lm.generated,
+    prefix = lm.prefix,
+    try_idiom_repair = !has_capacity && !lm.generated
+  };
+}
+
+DDG_w_joined_fix :: (b: [] DDG_Buf, fix_a: string, fix_b: string, json_esc: bool) #effects(reads, writes, traps) {
+  if json_esc {
+    DDG_w_json_chars(b, fix_a);
+    if fix_b != "" {
+      DDG_w_str(b, "; or ");
+      DDG_w_json_chars(b, fix_b);
+    }
+  } else {
+    DDG_w_str(b, fix_a);
+    if fix_b != "" {
+      DDG_w_str(b, "; or ");
+      DDG_w_str(b, fix_b);
+    }
+  }
+}
+
+DDG_render_error :: (
+  mode: int,
+  prep: DDG_ErrorPrep,
+  full_text: string,
+  orig_text: string,
+  units: [] const DDG_UnitSpan,
+  regions: [] const DDG_GenRegion,
+  code: string,
+  message: string,
+  given_fix: string,
+  repair: DDG_Repair,
+  cap: DDG_Capacity,
+  consumers: [] const DDG_Consumer,
+  notes: [] const DDG_Note,
+  out: [] u8
+) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  eff_code := code;
+  eff_msg := message;
+  fix_a := given_fix;
+  fix_b := "";
+  if cap.present {
+    if cap.fix != "" {
+      if fix_a == "" { fix_a = cap.fix; } else { fix_b = cap.fix; }
+    }
+  } else if !prep.generated && repair.applied {
+    if repair.recode {
+      eff_code = "E0225";
+      eff_msg = repair.msg;
+      fix_a = repair.fix;
+    } else if fix_a == "" {
+      fix_a = repair.fix;
+    }
+  }
+
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  if mode == DDG_MODE_DIAG_JSON {
+    DDG_w_str(b[..], "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"error\",\"code\":");
+    DDG_w_json_str(b[..], eff_code);
+    DDG_w_str(b[..], ",\"message\":\"");
+    DDG_w_json_chars(b[..], eff_msg);
+    if prep.generated {
+      DDG_w_str(b[..], " (generated proto import ");
+      DDG_w_json_chars(b[..], prep.prefix);
+      DDG_w_byte(b[..], 41);
+    }
+    DDG_w_str(b[..], "\",\"span\":");
+    DDG_w_span_json(b[..], prep.span);
+    DDG_w_str(b[..], ",\"notes\":[");
+    for i: 0..<notes.count {
+      if i > 0 { DDG_w_byte(b[..], 44); }
+      DDG_w_str(b[..], "{\"message\":");
+      DDG_w_json_str(b[..], notes[i].message);
+      DDG_w_str(b[..], ",\"span\":");
+      if notes[i].has_span { DDG_w_span_json(b[..], notes[i].span); } else { DDG_w_str(b[..], "null"); }
+      DDG_w_byte(b[..], 125);
+    }
+    DDG_w_str(b[..], "],\"fixes\":");
+    if fix_a == "" {
+      DDG_w_str(b[..], "[]");
+    } else {
+      DDG_w_str(b[..], "[{\"message\":\"");
+      DDG_w_joined_fix(b[..], fix_a, fix_b, true);
+      DDG_w_str(b[..], "\",\"edits\":");
+      if fix_b == "" { DDG_w_fix_edits(b[..], prep.span, fix_a); } else { DDG_w_str(b[..], "[]"); }
+      DDG_w_str(b[..], "}]");
+    }
+    if cap.present {
+      DDG_w_str(b[..], ",\"capacity\":");
+      DDG_w_capacity_json(b[..], cap, consumers, true);
+    }
+    DDG_w_str(b[..], "}\n");
+    return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+  }
+
+  if mode == DDG_MODE_JSON {
+    DDG_w_str(b[..], "{\"file\": ");
+    DDG_w_json_str(b[..], prep.point.path);
+    DDG_w_str(b[..], ", \"line\": ");
+    DDG_w_int(b[..], prep.point.loc.line);
+    DDG_w_str(b[..], ", \"col\": ");
+    DDG_w_int(b[..], prep.point.loc.col);
+    DDG_w_str(b[..], ", \"code\": ");
+    DDG_w_json_str(b[..], eff_code);
+    DDG_w_str(b[..], ", \"message\": \"");
+    DDG_w_json_chars(b[..], eff_msg);
+    if prep.generated {
+      DDG_w_str(b[..], " (generated proto import ");
+      DDG_w_json_chars(b[..], prep.prefix);
+      DDG_w_byte(b[..], 41);
+    }
+    DDG_w_str(b[..], "\", \"fix\": \"");
+    DDG_w_joined_fix(b[..], fix_a, fix_b, true);
+    DDG_w_byte(b[..], 34);
+    if cap.present {
+      DDG_w_str(b[..], ", \"capacity\": ");
+      DDG_w_capacity_json(b[..], cap, consumers, false);
+    }
+    DDG_w_str(b[..], "}\n");
+    return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+  }
+
+  DDG_w_str(b[..], prep.point.path);
+  DDG_w_byte(b[..], 58);
+  DDG_w_int(b[..], prep.point.loc.line);
+  DDG_w_byte(b[..], 58);
+  DDG_w_int(b[..], prep.point.loc.col);
+  DDG_w_str(b[..], ": error[");
+  DDG_w_str(b[..], eff_code);
+  DDG_w_str(b[..], "]: ");
+  DDG_w_str(b[..], eff_msg);
+  if prep.generated {
+    DDG_w_str(b[..], " (generated proto import ");
+    DDG_w_str(b[..], prep.prefix);
+    DDG_w_byte(b[..], 41);
+  }
+  DDG_w_byte(b[..], 10);
+  DDG_w_show_source(b[..], full_text, orig_text, units, regions, prep.joined);
+  if cap.present {
+    DDG_w_str(b[..], "  ");
+    DDG_w_str(b[..], cap.resource);
+    DDG_w_str(b[..], ": ");
+    DDG_w_u64(b[..], cap.used);
+    if cap.unit != "" {
+      DDG_w_byte(b[..], 32);
+      DDG_w_str(b[..], cap.unit);
+    }
+    DDG_w_str(b[..], " needed, the limit is ");
+    DDG_w_u64(b[..], cap.limit);
+    DDG_w_byte(b[..], 10);
+    DDG_w_capacity_detail_text(b[..], cap.resource, cap.unit, cap.fix, consumers, false);
+  }
+  if fix_a != "" {
+    DDG_w_str(b[..], "  fix: ");
+    DDG_w_joined_fix(b[..], fix_a, fix_b, false);
+    DDG_w_byte(b[..], 10);
+  }
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_after_note :: (cause_point: DDG_Point, out: [] u8) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  DDG_w_str(b[..], "this may follow from the error at ");
+  DDG_w_str(b[..], cause_point.path);
+  DDG_w_byte(b[..], 58);
+  DDG_w_int(b[..], cause_point.loc.line);
+  DDG_w_byte(b[..], 58);
+  DDG_w_int(b[..], cause_point.loc.col);
+  DDG_w_str(b[..], "; fix that one first");
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_render_opt_note :: (
+  json: bool,
+  path: string,
+  line: int,
+  code: string,
+  pass: string,
+  proc: string,
+  reason: string,
+  out: [] u8
+) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  eff_line := ifx line > 0 then line else 1; // mutant: equivalent (at line == 1 both branches yield 1)
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  if json {
+    DDG_w_str(b[..], "{\"kind\":\"note\",\"code\":");
+    DDG_w_json_str(b[..], code);
+    DDG_w_str(b[..], ",\"pass\":");
+    DDG_w_json_str(b[..], pass);
+    DDG_w_str(b[..], ",\"proc\":");
+    DDG_w_json_str(b[..], proc);
+    DDG_w_str(b[..], ",\"file\":");
+    DDG_w_json_str(b[..], path);
+    DDG_w_str(b[..], ",\"line\":");
+    DDG_w_int(b[..], eff_line);
+    DDG_w_str(b[..], ",\"reason\":");
+    DDG_w_json_str(b[..], reason);
+    DDG_w_str(b[..], "}\n");
+  } else {
+    DDG_w_str(b[..], path);
+    DDG_w_byte(b[..], 58);
+    DDG_w_int(b[..], eff_line);
+    DDG_w_str(b[..], ": note[");
+    DDG_w_str(b[..], pass);
+    DDG_w_str(b[..], "] (");
+    DDG_w_str(b[..], code);
+    DDG_w_str(b[..], "): ");
+    DDG_w_str(b[..], reason);
+    DDG_w_byte(b[..], 10);
+  }
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_render_error_limit :: (mode: int, error_count: int, out: [] u8) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  if mode == DDG_MODE_JSON { return DDG_WriteResult.{}; }
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  if mode == DDG_MODE_DIAG_JSON {
+    DDG_w_str(b[..], "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"note\",\"code\":\"\",\"message\":\"stopped after ");
+    DDG_w_int(b[..], error_count);
+    DDG_w_str(b[..], " errors; fix these and check again\",\"span\":null,\"notes\":[],\"fixes\":[]}\n");
+  } else {
+    DDG_w_str(b[..], "coax: stopped after ");
+    DDG_w_int(b[..], error_count);
+    DDG_w_str(b[..], " errors; fix these and check again\n");
+  }
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+DDG_decl_active :: (c: DDG_DeclCost) -> bool #pure {
+  return c.eval_ns != 0 || c.emit_ns != 0 || c.nodes != 0 || c.instance_nodes != 0 || c.eval_steps != 0 || c.c_bytes != 0;
+}
+
+DDG_decl_before :: (a: DDG_DeclCost, b: DDG_DeclCost, by_work: bool) -> bool #effects(reads, traps) {
+  if by_work {
+    aw := a.nodes + a.instance_nodes + a.eval_steps;
+    bw := b.nodes + b.instance_nodes + b.eval_steps;
+    if aw != bw { return aw > bw; } // mutant: equivalent (guarded by aw != bw)
+  } else {
+    as := a.eval_ns + a.emit_ns;
+    bs := b.eval_ns + b.emit_ns;
+    if as != bs { return as > bs; } // mutant: equivalent (guarded by as != bs)
+  }
+  if a.path != b.path { return DDG_str_lt(a.path, b.path); }
+  if a.line != b.line { return a.line < b.line; } // mutant: equivalent (guarded by a.line != b.line)
+  return DDG_str_lt(a.name, b.name);
+}
+
+DDG_rank_decl_costs :: (
+  decls: [] const DDG_DeclCost,
+  by_work: bool,
+  top: u64,
+  order_out: [] int
+) -> int #export_c #effects(reads, writes, traps) {
+  cap := ifx cast(u64)order_out.count < top then order_out.count else cast,trunc(int)top; // mutant: equivalent (at order_out.count == top both yield top)
+  kept := 0;
+  for i: 0..<decls.count {
+    if DDG_decl_active(decls[i]) {
+      cur := decls[i];
+      pos := kept;
+      while pos > 0 && DDG_decl_before(cur, decls[order_out[pos - 1]], by_work) {
+        if pos < cap { order_out[pos] = order_out[pos - 1]; }
+        pos -= 1;
+      }
+      if pos < cap {
+        order_out[pos] = i;
+        if kept < cap { kept += 1; }
+      }
+    }
+  }
+  return kept;
+}
+
+DDG_w_decl_list_json :: (
+  b: [] DDG_Buf,
+  decls: [] const DDG_DeclCost,
+  indices: [] const int
+) #effects(reads, writes, traps) {
+  DDG_w_byte(b, 91);
+  for i: 0..<indices.count {
+    if i > 0 { DDG_w_byte(b, 44); }
+    c := decls[indices[i]];
+    DDG_w_str(b, "{\"kind\":");
+    DDG_w_json_str(b, c.kind);
+    DDG_w_str(b, ",\"name\":");
+    DDG_w_json_str(b, c.name);
+    DDG_w_str(b, ",\"path\":");
+    DDG_w_json_str(b, c.path);
+    DDG_w_str(b, ",\"line\":");
+    DDG_w_int(b, c.line);
+    DDG_w_str(b, ",\"seconds\":");
+    DDG_w_ns_sec(b, c.eval_ns + c.emit_ns);
+    DDG_w_str(b, ",\"evaluate_seconds\":");
+    DDG_w_ns_sec(b, c.eval_ns);
+    DDG_w_str(b, ",\"emit_seconds\":");
+    DDG_w_ns_sec(b, c.emit_ns);
+    DDG_w_str(b, ",\"work\":");
+    DDG_w_u64(b, c.nodes + c.instance_nodes + c.eval_steps);
+    DDG_w_str(b, ",\"nodes\":");
+    DDG_w_u64(b, c.nodes);
+    DDG_w_str(b, ",\"instances\":");
+    DDG_w_u64(b, c.instances);
+    DDG_w_str(b, ",\"instance_nodes\":");
+    DDG_w_u64(b, c.instance_nodes);
+    DDG_w_str(b, ",\"evaluated_steps\":");
+    DDG_w_u64(b, c.eval_steps);
+    DDG_w_str(b, ",\"c_bytes\":");
+    DDG_w_u64(b, c.c_bytes);
+    DDG_w_byte(b, 125);
+  }
+  DDG_w_byte(b, 93);
+}
+
+DDG_render_timings_json :: (
+  s: DDG_TimingsSummary,
+  phases: [] const DDG_TimedPhase,
+  details: [] const DDG_TimedPhase,
+  works: [] const DDG_TimedWork,
+  checks: [] const DDG_TimedCheck,
+  caps: [] const DDG_TimedCap,
+  all_consumers: [] const DDG_Consumer,
+  decls: [] const DDG_DeclCost,
+  decl_by_sec: [] const int,
+  decl_by_work: [] const int,
+  libs: [] const DDG_TimedLib,
+  out: [] u8
+) -> DDG_WriteResult #export_c #effects(reads, writes, traps) {
+  b := [1]DDG_Buf.[DDG_Buf.{out = out}];
+  DDG_w_str(b[..], "{\"schema_version\":1,\"compiler\":");
+  DDG_w_json_str(b[..], s.compiler);
+  DDG_w_str(b[..], ",\"success\":");
+  DDG_w_bool(b[..], s.success);
+  DDG_w_str(b[..], ",\"exit_status\":");
+  DDG_w_int(b[..], s.exit_status);
+  DDG_w_str(b[..], ",\"generated_bytes\":");
+  DDG_w_u64(b[..], s.generated_bytes);
+  DDG_w_str(b[..], ",\"instances\":");
+  DDG_w_u64(b[..], s.instances);
+  DDG_w_str(b[..], ",\"instance_generated_bytes\":");
+  DDG_w_u64(b[..], s.instance_bytes);
+  DDG_w_str(b[..], ",\"run_steps\":");
+  DDG_w_u64(b[..], s.run_steps);
+  DDG_w_str(b[..], ",\"evaluated_steps\":");
+  DDG_w_u64(b[..], s.evaluated_steps);
+  DDG_w_str(b[..], ",\"aggregate_peak_slots\":");
+  DDG_w_u64(b[..], s.peak_slots);
+  DDG_w_str(b[..], ",\"aggregate_peak_containers\":");
+  DDG_w_u64(b[..], s.peak_containers);
+  DDG_w_str(b[..], ",\"string_peak_bytes\":");
+  DDG_w_u64(b[..], s.peak_string_bytes);
+  DDG_w_str(b[..], ",\"aggregate_traversal_work\":");
+  DDG_w_u64(b[..], s.traversal_work);
+  DDG_w_str(b[..], ",\"library_checks\":{\"cached\":");
+  DDG_w_u64(b[..], s.lib_cached);
+  DDG_w_str(b[..], ",\"checked\":");
+  DDG_w_u64(b[..], s.lib_checked);
+  DDG_w_str(b[..], "},\"authority_checks\":{\"cached\":");
+  DDG_w_u64(b[..], s.auth_cached);
+  DDG_w_str(b[..], ",\"checked\":");
+  DDG_w_u64(b[..], s.auth_checked);
+  DDG_w_str(b[..], "},\"check_reuse\":{\"reused\":");
+  DDG_w_u64(b[..], s.reuse_reused);
+  DDG_w_str(b[..], ",\"run\":");
+  DDG_w_u64(b[..], s.reuse_ran);
+  DDG_w_str(b[..], "},\"parallel_checks\":");
+  DDG_w_json_str(b[..], s.parallel_checks);
+  DDG_w_str(b[..], ",\"seconds\":{");
+  for i: 0..<phases.count {
+    DDG_w_json_str(b[..], phases[i].name);
+    DDG_w_byte(b[..], 58);
+    DDG_w_ns_sec(b[..], phases[i].ns);
+    DDG_w_byte(b[..], 44);
+  }
+  DDG_w_str(b[..], "\"total\":");
+  DDG_w_ns_sec(b[..], s.total_ns);
+  DDG_w_str(b[..], "},\"detail_seconds\":{");
+  for i: 0..<details.count {
+    if i > 0 { DDG_w_byte(b[..], 44); }
+    DDG_w_json_str(b[..], details[i].name);
+    DDG_w_byte(b[..], 58);
+    DDG_w_ns_sec(b[..], details[i].ns);
+  }
+  DDG_w_str(b[..], "},\"work\":{");
+  for i: 0..<works.count {
+    if i > 0 { DDG_w_byte(b[..], 44); }
+    DDG_w_json_str(b[..], works[i].name);
+    DDG_w_byte(b[..], 58);
+    DDG_w_u64(b[..], works[i].units);
+  }
+  DDG_w_str(b[..], "},\"checks\":[");
+  for i: 0..<checks.count {
+    if i > 0 { DDG_w_byte(b[..], 44); }
+    ck := checks[i];
+    DDG_w_str(b[..], "{\"kind\":");
+    DDG_w_json_str(b[..], ck.kind);
+    DDG_w_str(b[..], ",\"name\":");
+    DDG_w_json_str(b[..], ck.name);
+    DDG_w_str(b[..], ",\"phase\":");
+    DDG_w_json_str(b[..], ck.phase);
+    DDG_w_str(b[..], ",\"seconds\":");
+    DDG_w_ns_sec(b[..], ck.ns);
+    DDG_w_str(b[..], ",\"steps\":");
+    DDG_w_u64(b[..], ck.steps);
+    DDG_w_str(b[..], ",\"cases\":");
+    DDG_w_u64(b[..], ck.cases);
+    DDG_w_str(b[..], ",\"passed\":");
+    DDG_w_bool(b[..], ck.passed);
+    DDG_w_str(b[..], ",\"reused\":");
+    DDG_w_bool(b[..], ck.reused);
+    DDG_w_byte(b[..], 125);
+  }
+  DDG_w_str(b[..], "],\"capacities\":[");
+  for i: 0..<caps.count {
+    if i > 0 { DDG_w_byte(b[..], 44); }
+    tc := caps[i];
+    DDG_w_str(b[..], "{\"name\":");
+    DDG_w_json_str(b[..], tc.name);
+    DDG_w_str(b[..], ",\"code\":");
+    DDG_w_json_str(b[..], tc.code);
+    DDG_w_str(b[..], ",\"used\":");
+    DDG_w_u64(b[..], tc.used);
+    DDG_w_str(b[..], ",\"limit\":");
+    DDG_w_u64(b[..], tc.limit);
+    DDG_w_str(b[..], ",\"near\":");
+    DDG_w_bool(b[..], tc.near);
+    DDG_w_str(b[..], ",\"capacity\":");
+    dc := DDG_Capacity.{
+      resource = tc.name,
+      code = tc.code,
+      unit = tc.unit,
+      fix = tc.fix,
+      used = tc.used,
+      limit = tc.limit,
+      near_percent = tc.near_percent
+    };
+    DDG_w_capacity_json(b[..], dc, all_consumers[tc.consumer_start..<tc.consumer_start + tc.consumer_count], false);
+    DDG_w_byte(b[..], 125);
+  }
+  DDG_w_str(b[..], "],\"declarations\":{\"count\":");
+  DDG_w_u64(b[..], s.decl_total_count);
+  DDG_w_str(b[..], ",\"top\":");
+  DDG_w_u64(b[..], s.decl_top);
+  DDG_w_str(b[..], ",\"by_seconds\":");
+  DDG_w_decl_list_json(b[..], decls, decl_by_sec);
+  DDG_w_str(b[..], ",\"by_work\":");
+  DDG_w_decl_list_json(b[..], decls, decl_by_work);
+  DDG_w_str(b[..], "},\"libraries\":[");
+  for i: 0..<libs.count {
+    if i > 0 { DDG_w_byte(b[..], 44); }
+    lb := libs[i];
+    DDG_w_str(b[..], "{\"path\":");
+    DDG_w_json_str(b[..], lb.path);
+    DDG_w_str(b[..], ",\"seconds\":");
+    DDG_w_ns_sec(b[..], lb.ns);
+    DDG_w_str(b[..], ",\"cached\":");
+    DDG_w_bool(b[..], lb.cached);
+    DDG_w_str(b[..], ",\"checks_alone\":");
+    DDG_w_bool(b[..], lb.checks);
+    DDG_w_byte(b[..], 125);
+  }
+  DDG_w_str(b[..], "]}\n");
+  return DDG_WriteResult.{written = b[0].at, overflow = b[0].overflow};
+}
+
+ddg_as_str :: (buf: [] const u8, r: DDG_WriteResult) -> string #effects(reads, traps) {
+  return cast(string)buf[0..<r.written];
+}
+
+#test "ddg_primitives_spans_and_edits" {
+  buf: [2048]u8;
+  r0 := DDG_json_string("a\"b\\c\nd\x01\x19\x1a\x1f\x20", buf[..]);
+  #assert !r0.overflow && ddg_as_str(buf[..], r0) == "\"a\\\"b\\\\c\\nd\\u0001\\u0019\\u001a\\u001f \"";
+  #assert DDG_starts_with("abc", "abc") && !DDG_starts_with("ab", "abc") && !DDG_starts_with("abd", "abc");
+  #assert !DDG_str_lt("ab", "ab") && DDG_str_lt("ab", "abc") && !DDG_str_lt("abc", "ab") && DDG_str_lt("a", "b") && !DDG_str_lt("b", "a");
+  tiny: [3]u8;
+  rt := DDG_json_string("abcd", tiny[..]);
+  #assert rt.overflow;
+  tiny1: [1]u8;
+  #assert DDG_json_string("a", tiny1[..]).overflow;
+  #assert DDG_json_string("", buf[..]).written == 2 && ddg_as_str(buf[..], DDG_json_string("", buf[..])) == "\"\"";
+
+  // DDG_diagnostic_loc, DDG_unit_index_at, DDG_source_point, DDG_file_span
+  regs := [1]DDG_GenRegion.[DDG_GenRegion.{start = 10, end_offset = 20, directive = DDG_Loc.{line = 2, col = 3, offset = 4}, prefix = "pb"}];
+  #assert !DDG_diagnostic_loc(regs[..], DDG_Loc.{line = 1, col = 1, offset = 9}).generated;
+  #assert DDG_diagnostic_loc(regs[..], DDG_Loc.{line = 5, col = 1, offset = 10}).generated && DDG_diagnostic_loc(regs[..], DDG_Loc.{line = 5, col = 1, offset = 10}).loc.offset == 4;
+  #assert DDG_diagnostic_loc(regs[..], DDG_Loc.{line = 5, col = 1, offset = 19}).prefix == "pb";
+  #assert !DDG_diagnostic_loc(regs[..], DDG_Loc.{line = 5, col = 1, offset = 20}).generated;
+
+  units := [2]DDG_UnitSpan.[
+    DDG_UnitSpan.{path = "u0.coax", text = "alpha\nbeta\n", begin = 0, end_offset = 11, first_line = 1},
+    DDG_UnitSpan.{path = "u1.coax", text = "\tfoo_19 + \"s\\\"t\" !\n", begin = 12, end_offset = 31, first_line = 10}
+  ];
+  #assert DDG_unit_index_at(units[..], -1) == -1;
+  #assert DDG_unit_index_at(units[..], 0) == 0 && DDG_unit_index_at(units[..], 10) == 0;
+  #assert DDG_unit_index_at(units[..], 11) == -1;
+  #assert DDG_unit_index_at(units[..], 12) == 1 && DDG_unit_index_at(units[..], 30) == 1 && DDG_unit_index_at(units[..], 31) == -1;
+
+  empty_regs: [1]DDG_GenRegion;
+  no_regs := empty_regs[0..<0];
+  empty_units: [1]DDG_UnitSpan;
+  no_units := empty_units[0..<0];
+
+  p_mid := DDG_source_point("top.coax", units[..], no_regs, DDG_Loc.{line = 10, col = 2, offset = 13});
+  #assert p_mid.unit_index == 1 && p_mid.path == "u1.coax" && p_mid.loc.line == 1 && p_mid.loc.col == 2 && p_mid.loc.offset == 1;
+  p_eof := DDG_source_point("top.coax", units[..], no_regs, DDG_Loc.{line = 11, col = 1, offset = 31});
+  #assert p_eof.unit_index == 1 && p_eof.path == "u1.coax" && p_eof.loc.offset == 19;
+  p_gap := DDG_source_point("top.coax", units[..], no_regs, DDG_Loc.{line = 3, col = 1, offset = 11});
+  #assert p_gap.unit_index == -1 && p_gap.path == "top.coax" && p_gap.loc.line == 3;
+  u_emp1 := [1]DDG_UnitSpan.[DDG_UnitSpan.{path = "e.coax", text = "", begin = 5, end_offset = 5, first_line = 1}];
+  p_empty_u := DDG_source_point("top.coax", u_emp1[..], no_regs, DDG_Loc.{line = 1, col = 1, offset = 5});
+  #assert p_empty_u.unit_index == 0 && p_empty_u.path == "e.coax";
+  u_emp2 := [1]DDG_UnitSpan.[DDG_UnitSpan.{path = "e.coax", text = "", begin = 5, end_offset = 4, first_line = 1}];
+  p_before_empty_u := DDG_source_point("top.coax", u_emp2[..], no_regs, DDG_Loc.{line = 1, col = 1, offset = 4});
+  #assert p_before_empty_u.unit_index == -1;
+
+  // Word char boundaries: '/', '0', '9', ':', '@', 'A', 'Z', '[', '_', '`', 'a', 'z', '{'
+  #assert !DDG_is_word_char(47) && DDG_is_word_char(48) && DDG_is_word_char(57) && !DDG_is_word_char(58);
+  #assert !DDG_is_word_char(64) && DDG_is_word_char(65) && DDG_is_word_char(90) && !DDG_is_word_char(91);
+  #assert DDG_is_word_char(95) && !DDG_is_word_char(96) && DDG_is_word_char(97) && DDG_is_word_char(122) && !DDG_is_word_char(123);
+
+  sp_u0 := DDG_file_span("top.coax", "joined", "", units[..], no_regs, DDG_Loc.{line = 1, col = 1, offset = 0});
+  #assert sp_u0.path == "u0.coax" && sp_u0.offset == 0 && sp_u0.length == 5;
+  sp_word := DDG_file_span("top.coax", "joined", "", units[..], no_regs, DDG_Loc.{line = 10, col = 2, offset = 13});
+  #assert sp_word.path == "u1.coax" && sp_word.line == 1 && sp_word.col == 2 && sp_word.offset == 1 && sp_word.length == 6;
+  sp_emp_str := DDG_file_span("s.coax", "\"\"rest", "", no_units, no_regs, DDG_Loc.{line = 1, col = 1, offset = 0});
+  #assert sp_emp_str.length == 2;
+  sp_str := DDG_file_span("top.coax", "joined", "", units[..], no_regs, DDG_Loc.{line = 10, col = 11, offset = 22});
+  #assert sp_str.offset == 10 && sp_str.length == 6;
+  sp_unclosed := DDG_file_span("s.coax", "\"ab\\\n", "", no_units, no_regs, DDG_Loc.{line = 1, col = 1, offset = 0});
+  #assert sp_unclosed.length == 5;
+  sp_unclosed2 := DDG_file_span("s.coax", "\"ab\nc", "", no_units, no_regs, DDG_Loc.{line = 1, col = 1, offset = 0});
+  #assert sp_unclosed2.length == 3;
+  sp_unclosed_bs := DDG_file_span("s.coax", "\"a\\", "", no_units, no_regs, DDG_Loc.{line = 1, col = 1, offset = 0});
+  #assert sp_unclosed_bs.length == 3;
+  sp_punct := DDG_file_span("top.coax", "joined", "orig!", no_units, no_regs, DDG_Loc.{line = 1, col = 5, offset = 4});
+  #assert sp_punct.text == "orig!" && sp_punct.length == 1;
+  sp_nl := DDG_file_span("top.coax", "a\nb", "", no_units, no_regs, DDG_Loc.{line = 1, col = 2, offset = 1});
+  #assert sp_nl.length == 0;
+  sp_neg := DDG_file_span("top.coax", "ab", "", no_units, no_regs, DDG_Loc.{line = -1, col = 1, offset = -3});
+  #assert sp_neg.offset == 0 && sp_neg.length == 2;
+  sp_past := DDG_file_span("top.coax", "ab", "", no_units, no_regs, DDG_Loc.{line = 1, col = 5, offset = 99});
+  #assert sp_past.offset == 2 && sp_past.length == 0;
+
+  // span_json, place_json, point_at_text, fix_edits, show_source
+  rs := DDG_span_json(sp_neg, buf[..]);
+  #assert ddg_as_str(buf[..], rs) == "{\"file\":\"top.coax\",\"line\":-1,\"column\":1,\"offset\":0,\"length\":2}";
+  rp0 := DDG_place_json(false, p_mid, buf[..]);
+  #assert ddg_as_str(buf[..], rp0) == "\"file\":null,\"line\":0,\"col\":0";
+  rp1 := DDG_place_json(true, p_mid, buf[..]);
+  #assert ddg_as_str(buf[..], rp1) == "\"file\":\"u1.coax\",\"line\":1,\"col\":2";
+  rpa := DDG_point_at_text(p_mid, buf[..]);
+  #assert ddg_as_str(buf[..], rpa) == "u1.coax:1:2";
+
+  at_ed := DDG_FileSpan.{path = "a.coax", line = 2, col = 3, offset = 4, length = 2, text = "x\n  yz := 1\n"};
+  #assert ddg_as_str(buf[..], DDG_fix_edits(at_ed, "", buf[..])) == "[]";
+  #assert ddg_as_str(buf[..], DDG_fix_edits(at_ed, "add '", buf[..])) == "[]";
+  #assert ddg_as_str(buf[..], DDG_fix_edits(at_ed, "add 'x", buf[..])) == "[]";
+  #assert ddg_as_str(buf[..], DDG_fix_edits(at_ed, "use 'x'", buf[..])) == "[]";
+  #assert ddg_as_str(buf[..], DDG_fix_edits(at_ed, "add 'x' extra", buf[..])) == "[]";
+  #assert ddg_as_str(buf[..], DDG_fix_edits(at_ed, "add '''", buf[..])) == "[{\"span\":{\"file\":\"a.coax\",\"line\":2,\"column\":3,\"offset\":4,\"length\":0},\"replacement\":\"'\"}]";
+  #assert ddg_as_str(buf[..], DDG_fix_edits(at_ed, "add ';' before the end of the line", buf[..])) == "[{\"span\":{\"file\":\"a.coax\",\"line\":2,\"column\":10,\"offset\":11,\"length\":0},\"replacement\":\";\"}]";
+  at_eof := DDG_FileSpan.{path = "a.coax", line = 1, col = 1, offset = 0, length = 1, text = "abc"};
+  #assert ddg_as_str(buf[..], DDG_fix_edits(at_eof, "add ';' before the end of the line", buf[..])) == "[{\"span\":{\"file\":\"a.coax\",\"line\":1,\"column\":4,\"offset\":3,\"length\":0},\"replacement\":\";\"}]";
+
+  #assert DDG_show_source("", "", no_units, no_regs, DDG_Loc.{line = 1, col = 1, offset = 0}, buf[..]).written == 0;
+  #assert DDG_show_source("a\n\nb", "", no_units, no_regs, DDG_Loc.{line = 2, col = 1, offset = 2}, buf[..]).written == 0;
+  rss_u0 := DDG_show_source("joined", "", units[..], no_regs, DDG_Loc.{line = 1, col = 1, offset = 0}, buf[..]);
+  #assert ddg_as_str(buf[..], rss_u0) == "  alpha\n  ^\n";
+  rss := DDG_show_source("joined", "", units[..], no_regs, DDG_Loc.{line = 10, col = 4, offset = 15}, buf[..]);
+  #assert ddg_as_str(buf[..], rss) == "  \tfoo_19 + \"s\\\"t\" !\n  \t  ^\n";
+  rss_orig := DDG_show_source("bad", "x = 1", no_units, no_regs, DDG_Loc.{line = 1, col = 1, offset = -2}, buf[..]);
+  #assert ddg_as_str(buf[..], rss_orig) == "  x = 1\n  ^\n";
+  rss_past := DDG_show_source("ab", "", no_units, no_regs, DDG_Loc.{line = 1, col = 9, offset = 9}, buf[..]);
+  #assert ddg_as_str(buf[..], rss_past) == "  ab\n    ^\n";
+}
+
+#test "ddg_capacity_errors_notes_and_timings" {
+  buf: [8192]u8;
+  empty_regs: [1]DDG_GenRegion;
+  no_regs := empty_regs[0..<0];
+  empty_units: [1]DDG_UnitSpan;
+  no_units := empty_units[0..<0];
+  empty_cons: [1]DDG_Consumer;
+  no_cons := empty_cons[0..<0];
+  empty_notes: [1]DDG_Note;
+  no_notes := empty_notes[0..<0];
+
+  #assert !DDG_parse_near_percent("").ok && !DDG_parse_near_percent("0").ok;
+  #assert !DDG_parse_near_percent("/").ok && !DDG_parse_near_percent(":").ok && !DDG_parse_near_percent("101").ok && !DDG_parse_near_percent("9999").ok;
+  #assert DDG_parse_near_percent("1").ok && DDG_parse_near_percent("1").percent == 1;
+  #assert DDG_parse_near_percent("9").ok && DDG_parse_near_percent("9").percent == 9;
+  #assert DDG_parse_near_percent("100").ok && DDG_parse_near_percent("100").percent == 100;
+
+  #assert !DDG_capacity_near(10, 0, 75);
+  #assert !DDG_capacity_near(3, 4, 0) && DDG_capacity_near(4, 4, 0) && DDG_capacity_near(76, 100, 0);
+  #assert !DDG_capacity_near(99, 100, 99) && DDG_capacity_near(100, 100, 99);
+  #assert !DDG_capacity_near(99, 100, 100) && DDG_capacity_near(100, 100, 100) && DDG_capacity_near(101, 100, 100);
+  #assert DDG_capacity_near(0xFFFFFFFFFFFFFFFC, 0xFFFFFFFFFFFFFFFF, 99);
+  #assert !DDG_capacity_near(0x7FFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 50);
+  #assert DDG_capacity_near(0x8000000000000000, 0xFFFFFFFFFFFFFFFF, 50);
+
+  #assert !DDG_capacity_more_urgent(10, 0, 0, 0);
+  #assert DDG_capacity_more_urgent(1, 10, 0, 0);
+  #assert DDG_capacity_more_urgent(4, 5, 3, 4) && !DDG_capacity_more_urgent(3, 4, 3, 4) && !DDG_capacity_more_urgent(2, 4, 3, 4);
+  #assert DDG_capacity_more_urgent(0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF);
+
+  #assert DDG_capacity_percent(5, 0) == 0;
+  #assert DDG_capacity_percent(0, 10) == 0 && DDG_capacity_percent(1, 100) == 1 && DDG_capacity_percent(3, 4) == 75 && DDG_capacity_percent(50, 51) == 98 && DDG_capacity_percent(99, 100) == 99;
+  #assert DDG_capacity_percent(250, 100) == 250;
+  #assert DDG_capacity_percent(0xFFFFFFFFFFFFFFFC, 0xFFFFFFFFFFFFFFFF) == 99;
+
+  items := [7]DDG_Consumer.[
+    DDG_Consumer.{what = "z0", offset = 1, amount = 0},
+    DDG_Consumer.{what = "b", offset = 20, amount = 10},
+    DDG_Consumer.{what = "a1", offset = 5, amount = 10},
+    DDG_Consumer.{what = "a2", offset = 5, amount = 10},
+    DDG_Consumer.{what = "top", offset = 99, amount = 50},
+    DDG_Consumer.{what = "c", offset = 1, amount = 5},
+    DDG_Consumer.{what = "d", offset = 2, amount = 1}
+  ];
+  kept := DDG_capacity_rank(items[..]);
+  #assert kept == 5 && items[0].what == "top" && items[1].what == "a1" && items[2].what == "a2" && items[3].what == "b" && items[4].what == "c";
+  items2 := [1]DDG_Consumer.[DDG_Consumer.{what = "only", offset = 1, amount = 1}];
+  #assert DDG_capacity_rank(items2[..]) == 1;
+
+  cons := [2]DDG_Consumer.[
+    DDG_Consumer.{what = "in 'f'", offset = 1, amount = 80, at = "a.coax:1:1", span_json = "{\"file\":\"a.coax\",\"line\":1,\"column\":1,\"offset\":0,\"length\":1}", place_json = "\"file\":\"a.coax\",\"line\":1,\"col\":1"},
+    DDG_Consumer.{what = "anon", offset = 2, amount = 20, at = "", span_json = "null", place_json = "\"file\":null,\"line\":0,\"col\":0"}
+  ];
+  cap1 := DDG_Capacity.{present = true, resource = "run steps", code = "E0700", unit = "steps", fix = "raise --run-steps", used = 80, limit = 100, near_percent = 0};
+  #assert ddg_as_str(buf[..], DDG_capacity_json(cap1, cons[..], false, buf[..])) == "{\"resource\":\"run steps\",\"unit\":\"steps\",\"used\":80,\"limit\":100,\"near_percent\":75,\"consumers\":[{\"what\":\"in 'f'\",\"amount\":80,\"file\":\"a.coax\",\"line\":1,\"col\":1},{\"what\":\"anon\",\"amount\":20,\"file\":null,\"line\":0,\"col\":0}],\"suggestion\":\"raise --run-steps\"}";
+
+  #assert DDG_render_capacity_note(DDG_MODE_TEXT, DDG_Capacity.{present = false, used = 90, limit = 100}, no_cons, buf[..]).written == 0;
+  #assert DDG_render_capacity_note(DDG_MODE_JSON, cap1, cons[..], buf[..]).written == 0;
+  #assert DDG_render_capacity_note(DDG_MODE_TEXT, DDG_Capacity.{present = true, used = 50, limit = 100}, no_cons, buf[..]).written == 0;
+  cn_txt := DDG_render_capacity_note(DDG_MODE_TEXT, cap1, cons[..], buf[..]);
+  #assert ddg_as_str(buf[..], cn_txt) == "coax: note[E0700]: run steps: 80 of 100 used (80%), above three quarters of the limit; more than 100 fails with E0700\n  top users of run steps:\n    80 steps  a.coax:1:1  in 'f'\n    20 steps  anon\n  fix: raise --run-steps\n";
+  cap_wall := DDG_Capacity.{present = true, refused_already = true, resource = "native check wall time", code = "E0709", unit = "ms", fix = "", used = 90, limit = 100, near_percent = 80};
+  cn_wall := DDG_render_capacity_note(DDG_MODE_TEXT, cap_wall, cons[..], buf[..]);
+  #assert ddg_as_str(buf[..], cn_wall) == "coax: note[E0709]: native check wall time: 90 of 100 used (90%), above the near-limit threshold of 80%; a check past 100 ms runs in the evaluator instead\n";
+  cap_q := DDG_Capacity.{present = true, refused_already = true, resource = "res\"q", code = "E\"9", unit = "u", fix = "", used = 90, limit = 100, near_percent = 80};
+  #assert ddg_as_str(buf[..], DDG_render_capacity_note(DDG_MODE_TEXT, cap_q, no_cons, buf[..])) == "coax: note[E\"9]: res\"q: 90 of 100 used (90%), above the near-limit threshold of 80%; more than 100 fails with E\"9\n";
+  #assert ddg_as_str(buf[..], DDG_render_capacity_note(DDG_MODE_DIAG_JSON, cap_q, no_cons, buf[..])) == "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"note\",\"code\":\"E\\\"9\",\"message\":\"res\\\"q: 90 of 100 used (90%), above the near-limit threshold of 80%; more than 100 fails with E\\\"9\",\"span\":null,\"notes\":[],\"fixes\":[],\"capacity\":{\"resource\":\"res\\\"q\",\"unit\":\"u\",\"used\":90,\"limit\":100,\"near_percent\":80,\"consumers\":[],\"suggestion\":\"\"}}\n";
+  cn_dj_fix := DDG_render_capacity_note(DDG_MODE_DIAG_JSON, cap1, cons[0..<1], buf[..]);
+  #assert ddg_as_str(buf[..], cn_dj_fix) == "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"note\",\"code\":\"E0700\",\"message\":\"run steps: 80 of 100 used (80%), above three quarters of the limit; more than 100 fails with E0700\",\"span\":null,\"notes\":[],\"fixes\":[{\"message\":\"raise --run-steps\",\"edits\":[]}],\"capacity\":{\"resource\":\"run steps\",\"unit\":\"steps\",\"used\":80,\"limit\":100,\"near_percent\":75,\"consumers\":[{\"what\":\"in 'f'\",\"amount\":80,\"span\":{\"file\":\"a.coax\",\"line\":1,\"column\":1,\"offset\":0,\"length\":1}}],\"suggestion\":\"raise --run-steps\"}}\n";
+
+  // prepare_error + render_error across TEXT, JSON, DIAG_JSON
+  src_txt := "x := ~1\n";
+  pr_plain := DDG_prepare_error("a.coax", src_txt, "", no_units, no_regs, DDG_Loc.{line = 1, col = 6, offset = 5}, false);
+  #assert pr_plain.try_idiom_repair && !pr_plain.generated;
+  pr_cap := DDG_prepare_error("a.coax", src_txt, "", no_units, no_regs, DDG_Loc.{line = 1, col = 6, offset = 5}, true);
+  #assert !pr_cap.try_idiom_repair;
+  regs := [1]DDG_GenRegion.[DDG_GenRegion.{start = 4, end_offset = 8, directive = DDG_Loc.{line = 1, col = 1, offset = 0}, prefix = "msg"}];
+  pr_gen := DDG_prepare_error("a.coax", src_txt, "", no_units, regs[..], DDG_Loc.{line = 1, col = 6, offset = 5}, false);
+  #assert pr_gen.generated && !pr_gen.try_idiom_repair && pr_gen.prefix == "msg";
+
+  rep_rec := DDG_Repair.{applied = true, recode = true, msg = "no '~'", fix = "add 'x'"};
+  re_txt := DDG_render_error(DDG_MODE_TEXT, pr_plain, src_txt, "", no_units, no_regs, "E0201", "bad", "orig", rep_rec, DDG_Capacity.{}, no_cons, no_notes, buf[..]);
+  #assert ddg_as_str(buf[..], re_txt) == "a.coax:1:6: error[E0225]: no '~'\n  x := ~1\n       ^\n  fix: add 'x'\n";
+
+  rep_fb := DDG_Repair.{applied = true, recode = false, msg = "unused", fix = "fallback"};
+  re_fb := DDG_render_error(DDG_MODE_TEXT, pr_plain, src_txt, "", no_units, no_regs, "E0201", "bad", "", rep_fb, DDG_Capacity.{}, no_cons, no_notes, buf[..]);
+  #assert ddg_as_str(buf[..], re_fb) == "a.coax:1:6: error[E0201]: bad\n  x := ~1\n       ^\n  fix: fallback\n";
+  re_keep := DDG_render_error(DDG_MODE_TEXT, pr_plain, src_txt, "", no_units, no_regs, "E0201", "bad", "kept", rep_fb, DDG_Capacity.{}, no_cons, no_notes, buf[..]);
+  #assert ddg_as_str(buf[..], re_keep) == "a.coax:1:6: error[E0201]: bad\n  x := ~1\n       ^\n  fix: kept\n";
+
+  re_gen_txt := DDG_render_error(DDG_MODE_TEXT, pr_gen, src_txt, "", no_units, regs[..], "E0302", "undef", "use \"y\"", rep_rec, DDG_Capacity.{}, no_cons, no_notes, buf[..]);
+  #assert ddg_as_str(buf[..], re_gen_txt) == "a.coax:1:1: error[E0302]: undef (generated proto import msg)\n  x := ~1\n  ^\n  fix: use \"y\"\n";
+  re_gen_js := DDG_render_error(DDG_MODE_JSON, pr_gen, src_txt, "", no_units, regs[..], "E0302", "undef", "", rep_rec, DDG_Capacity.{}, no_cons, no_notes, buf[..]);
+  #assert ddg_as_str(buf[..], re_gen_js) == "{\"file\": \"a.coax\", \"line\": 1, \"col\": 1, \"code\": \"E0302\", \"message\": \"undef (generated proto import msg)\", \"fix\": \"\"}\n";
+
+  cap_nou := DDG_Capacity.{present = true, resource = "depth", code = "E0701", unit = "", fix = "flat\"ten", used = 200, limit = 128, near_percent = 75};
+  re_cap_txt := DDG_render_error(DDG_MODE_TEXT, pr_cap, src_txt, "", no_units, no_regs, "E0701", "too deep", "sp\"lit", rep_rec, cap_nou, no_cons, no_notes, buf[..]);
+  #assert ddg_as_str(buf[..], re_cap_txt) == "a.coax:1:6: error[E0701]: too deep\n  x := ~1\n       ^\n  depth: 200 needed, the limit is 128\n  fix: sp\"lit; or flat\"ten\n";
+  re_cap_txt_u := DDG_render_error(DDG_MODE_TEXT, pr_cap, src_txt, "", no_units, no_regs, "E0700", "budget", "", DDG_Repair.{}, cap1, cons[0..<1], no_notes, buf[..]);
+  #assert ddg_as_str(buf[..], re_cap_txt_u) == "a.coax:1:6: error[E0700]: budget\n  x := ~1\n       ^\n  run steps: 80 steps needed, the limit is 100\n  top users of run steps:\n    80 steps  a.coax:1:1  in 'f'\n  fix: raise --run-steps\n";
+
+  re_cap_js := DDG_render_error(DDG_MODE_JSON, pr_cap, src_txt, "", no_units, no_regs, "E0701", "too deep", "sp\"lit", DDG_Repair.{}, cap_nou, cons[0..<1], no_notes, buf[..]);
+  #assert ddg_as_str(buf[..], re_cap_js) == "{\"file\": \"a.coax\", \"line\": 1, \"col\": 6, \"code\": \"E0701\", \"message\": \"too deep\", \"fix\": \"sp\\\"lit; or flat\\\"ten\", \"capacity\": {\"resource\":\"depth\",\"unit\":\"\",\"used\":200,\"limit\":128,\"near_percent\":75,\"consumers\":[{\"what\":\"in 'f'\",\"amount\":80,\"file\":\"a.coax\",\"line\":1,\"col\":1}],\"suggestion\":\"flat\\\"ten\"}}\n";
+
+  notes := [2]DDG_Note.[
+    DDG_Note.{message = "first", has_span = true, span = pr_plain.span},
+    DDG_Note.{message = "second", has_span = false}
+  ];
+  re_dj := DDG_render_error(DDG_MODE_DIAG_JSON, pr_gen, src_txt, "", no_units, regs[..], "E0101", "oops", "add ';'", DDG_Repair.{}, DDG_Capacity.{}, no_cons, notes[..], buf[..]);
+  #assert ddg_as_str(buf[..], re_dj) == "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"error\",\"code\":\"E0101\",\"message\":\"oops (generated proto import msg)\",\"span\":{\"file\":\"a.coax\",\"line\":1,\"column\":1,\"offset\":0,\"length\":1},\"notes\":[{\"message\":\"first\",\"span\":{\"file\":\"a.coax\",\"line\":1,\"column\":6,\"offset\":5,\"length\":1}},{\"message\":\"second\",\"span\":null}],\"fixes\":[{\"message\":\"add ';'\",\"edits\":[{\"span\":{\"file\":\"a.coax\",\"line\":1,\"column\":1,\"offset\":0,\"length\":0},\"replacement\":\";\"}]}]}\n";
+
+  re_dj_cap := DDG_render_error(DDG_MODE_DIAG_JSON, pr_cap, src_txt, "", no_units, no_regs, "E0701", "deep", "sp\"lit", DDG_Repair.{}, cap_nou, cons[0..<1], no_notes, buf[..]);
+  #assert ddg_as_str(buf[..], re_dj_cap) == "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"error\",\"code\":\"E0701\",\"message\":\"deep\",\"span\":{\"file\":\"a.coax\",\"line\":1,\"column\":6,\"offset\":5,\"length\":1},\"notes\":[],\"fixes\":[{\"message\":\"sp\\\"lit; or flat\\\"ten\",\"edits\":[]}],\"capacity\":{\"resource\":\"depth\",\"unit\":\"\",\"used\":200,\"limit\":128,\"near_percent\":75,\"consumers\":[{\"what\":\"in 'f'\",\"amount\":80,\"span\":{\"file\":\"a.coax\",\"line\":1,\"column\":1,\"offset\":0,\"length\":1}}],\"suggestion\":\"flat\\\"ten\"}}\n";
+  re_dj_nofix := DDG_render_error(DDG_MODE_DIAG_JSON, pr_plain, src_txt, "", no_units, no_regs, "E0101", "plain", "", DDG_Repair.{}, DDG_Capacity.{present = true, resource = "r", code = "E0700", used = 1, limit = 1}, no_cons, no_notes, buf[..]);
+  #assert ddg_as_str(buf[..], re_dj_nofix) == "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"error\",\"code\":\"E0101\",\"message\":\"plain\",\"span\":{\"file\":\"a.coax\",\"line\":1,\"column\":6,\"offset\":5,\"length\":1},\"notes\":[],\"fixes\":[],\"capacity\":{\"resource\":\"r\",\"unit\":\"\",\"used\":1,\"limit\":1,\"near_percent\":75,\"consumers\":[],\"suggestion\":\"\"}}\n";
+
+  // after_note, render_opt_note, render_error_limit
+  #assert ddg_as_str(buf[..], DDG_after_note(DDG_Point.{path = "c.coax", loc = DDG_Loc.{line = 4, col = 8}}, buf[..])) == "this may follow from the error at c.coax:4:8; fix that one first";
+  #assert ddg_as_str(buf[..], DDG_render_opt_note(false, "m.coax", 0, "N0001", "simd", "f", "ok", buf[..])) == "m.coax:1: note[simd] (N0001): ok\n";
+  #assert ddg_as_str(buf[..], DDG_render_opt_note(true, "m.coax", 7, "N0001", "simd", "f", "ok", buf[..])) == "{\"kind\":\"note\",\"code\":\"N0001\",\"pass\":\"simd\",\"proc\":\"f\",\"file\":\"m.coax\",\"line\":7,\"reason\":\"ok\"}\n";
+  #assert DDG_render_error_limit(DDG_MODE_JSON, 20, buf[..]).written == 0;
+  #assert ddg_as_str(buf[..], DDG_render_error_limit(DDG_MODE_TEXT, 20, buf[..])) == "coax: stopped after 20 errors; fix these and check again\n";
+  #assert ddg_as_str(buf[..], DDG_render_error_limit(DDG_MODE_DIAG_JSON, 20, buf[..])) == "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"note\",\"code\":\"\",\"message\":\"stopped after 20 errors; fix these and check again\",\"span\":null,\"notes\":[],\"fixes\":[]}\n";
+}
+
+#test "ddg_decl_ranking_and_timings_json" {
+  buf: [8192]u8;
+  // Test each of the 6 DDG_decl_active triggers + inactive zero record
+  #assert !DDG_decl_active(DDG_DeclCost.{});
+  #assert DDG_decl_active(DDG_DeclCost.{eval_ns = 1});
+  #assert DDG_decl_active(DDG_DeclCost.{emit_ns = 1});
+  #assert DDG_decl_active(DDG_DeclCost.{nodes = 1});
+  #assert DDG_decl_active(DDG_DeclCost.{instance_nodes = 1});
+  #assert DDG_decl_active(DDG_DeclCost.{eval_steps = 1});
+  #assert DDG_decl_active(DDG_DeclCost.{c_bytes = 1});
+
+  decls := [6]DDG_DeclCost.[
+    DDG_DeclCost.{kind = "proc", name = "heavy", path = "c.coax", line = 1, eval_ns = 2000000000, emit_ns = 50000000, nodes = 10, instances = 2, instance_nodes = 5, eval_steps = 5, c_bytes = 4096},
+    DDG_DeclCost.{kind = "proc", name = "idle"},
+    DDG_DeclCost.{kind = "proc", name = "z_name", path = "b.coax", line = 10, eval_ns = 500, emit_ns = 500, nodes = 100, instance_nodes = 50, eval_steps = 25},
+    DDG_DeclCost.{kind = "proc", name = "a_name", path = "a.coax", line = 20, eval_ns = 1000, nodes = 5, instance_nodes = 3, eval_steps = 2},
+    DDG_DeclCost.{kind = "const", name = "c_line2", path = "a.coax", line = 5, emit_ns = 1000, nodes = 0, instance_nodes = 172, eval_steps = 5},
+    DDG_DeclCost.{kind = "const", name = "b_line5", path = "a.coax", line = 5, eval_ns = 1000, nodes = 10}
+  ];
+  ord_s: [3]int;
+  ord_w: [6]int;
+  #assert DDG_rank_decl_costs(decls[..], false, 0, ord_s[..]) == 0;
+  ns := DDG_rank_decl_costs(decls[..], false, 3, ord_s[..]);
+  #assert ns == 3 && ord_s[0] == 0 && ord_s[1] == 5 && ord_s[2] == 4;
+  ns_all := DDG_rank_decl_costs(decls[..], false, 10, ord_w[..]);
+  #assert ns_all == 5 && ord_w[0] == 0 && ord_w[1] == 5 && ord_w[2] == 4 && ord_w[3] == 3 && ord_w[4] == 2;
+  nw := DDG_rank_decl_costs(decls[..], true, 3, ord_w[0..<3]);
+  #assert nw == 3 && ord_w[0] == 4 && ord_w[1] == 2 && ord_w[2] == 0;
+
+  phases := [2]DDG_TimedPhase.[
+    DDG_TimedPhase.{name = "parse", ns = 0},
+    DDG_TimedPhase.{name = "check", ns = 1000000007}
+  ];
+  details := [2]DDG_TimedPhase.[
+    DDG_TimedPhase.{name = "check.a", ns = 2000000000},
+    DDG_TimedPhase.{name = "check.b", ns = 125000000}
+  ];
+  works := [2]DDG_TimedWork.[
+    DDG_TimedWork.{name = "nodes", units = 42},
+    DDG_TimedWork.{name = "steps", units = 99}
+  ];
+  checks := [2]DDG_TimedCheck.[
+    DDG_TimedCheck.{kind = "test", name = "t1", phase = "test", ns = 500000000, steps = 12, cases = 1, passed = true, reused = false},
+    DDG_TimedCheck.{kind = "forall", name = "p1", phase = "authority", ns = 0, steps = 0, cases = 64, passed = false, reused = true}
+  ];
+  cons := [1]DDG_Consumer.[
+    DDG_Consumer.{what = "in 'g'", offset = 1, amount = 90, at = "x.coax:2:3", span_json = "null", place_json = "\"file\":\"x.coax\",\"line\":2,\"col\":3"}
+  ];
+  caps := [2]DDG_TimedCap.[
+    DDG_TimedCap.{name = "slots", code = "E0702", unit = "slots", fix = "trim", used = 90, limit = 100, near = true, near_percent = 75, consumer_start = 0, consumer_count = 1},
+    DDG_TimedCap.{name = "depth", code = "E0701", unit = "", fix = "", used = 1, limit = 10, near = false, near_percent = 80, consumer_start = 1, consumer_count = 0}
+  ];
+  libs := [2]DDG_TimedLib.[
+    DDG_TimedLib.{path = "lib/a.coax", ns = 100000000, cached = true, checks = false},
+    DDG_TimedLib.{path = "lib/b.coax", ns = 200000000, cached = false, checks = true}
+  ];
+  sum := DDG_TimingsSummary.{
+    compiler = "0.53.0",
+    success = true,
+    exit_status = 0,
+    generated_bytes = 1024,
+    instances = 3,
+    instance_bytes = 256,
+    run_steps = 100000,
+    evaluated_steps = 77,
+    peak_slots = 16,
+    peak_containers = 4,
+    peak_string_bytes = 64,
+    traversal_work = 512,
+    lib_cached = 1,
+    lib_checked = 2,
+    auth_cached = 3,
+    auth_checked = 4,
+    reuse_reused = 5,
+    reuse_ran = 6,
+    parallel_checks = "4 workers",
+    total_ns = 3000000000,
+    decl_total_count = 6,
+    decl_top = 2
+  };
+  rt := DDG_render_timings_json(sum, phases[..], details[..], works[..], checks[..], caps[..], cons[..], decls[..], ord_s[0..<2], ord_w[1..<2], libs[..], buf[..]);
+  expected := "{\"schema_version\":1,\"compiler\":\"0.53.0\",\"success\":true,\"exit_status\":0,\"generated_bytes\":1024,\"instances\":3,\"instance_generated_bytes\":256,\"run_steps\":100000,\"evaluated_steps\":77,\"aggregate_peak_slots\":16,\"aggregate_peak_containers\":4,\"string_peak_bytes\":64,\"aggregate_traversal_work\":512,\"library_checks\":{\"cached\":1,\"checked\":2},\"authority_checks\":{\"cached\":3,\"checked\":4},\"check_reuse\":{\"reused\":5,\"run\":6},\"parallel_checks\":\"4 workers\",\"seconds\":{\"parse\":0,\"check\":1.000000007,\"total\":3},\"detail_seconds\":{\"check.a\":2,\"check.b\":0.125},\"work\":{\"nodes\":42,\"steps\":99},\"checks\":[{\"kind\":\"test\",\"name\":\"t1\",\"phase\":\"test\",\"seconds\":0.5,\"steps\":12,\"cases\":1,\"passed\":true,\"reused\":false},{\"kind\":\"forall\",\"name\":\"p1\",\"phase\":\"authority\",\"seconds\":0,\"steps\":0,\"cases\":64,\"passed\":false,\"reused\":true}],\"capacities\":[{\"name\":\"slots\",\"code\":\"E0702\",\"used\":90,\"limit\":100,\"near\":true,\"capacity\":{\"resource\":\"slots\",\"unit\":\"slots\",\"used\":90,\"limit\":100,\"near_percent\":75,\"consumers\":[{\"what\":\"in 'g'\",\"amount\":90,\"file\":\"x.coax\",\"line\":2,\"col\":3}],\"suggestion\":\"trim\"}},{\"name\":\"depth\",\"code\":\"E0701\",\"used\":1,\"limit\":10,\"near\":false,\"capacity\":{\"resource\":\"depth\",\"unit\":\"\",\"used\":1,\"limit\":10,\"near_percent\":80,\"consumers\":[],\"suggestion\":\"\"}}],\"declarations\":{\"count\":6,\"top\":2,\"by_seconds\":[{\"kind\":\"proc\",\"name\":\"heavy\",\"path\":\"c.coax\",\"line\":1,\"seconds\":2.05,\"evaluate_seconds\":2,\"emit_seconds\":0.05,\"work\":20,\"nodes\":10,\"instances\":2,\"instance_nodes\":5,\"evaluated_steps\":5,\"c_bytes\":4096},{\"kind\":\"const\",\"name\":\"b_line5\",\"path\":\"a.coax\",\"line\":5,\"seconds\":0.000001,\"evaluate_seconds\":0.000001,\"emit_seconds\":0,\"work\":10,\"nodes\":10,\"instances\":0,\"instance_nodes\":0,\"evaluated_steps\":0,\"c_bytes\":0}],\"by_work\":[{\"kind\":\"proc\",\"name\":\"z_name\",\"path\":\"b.coax\",\"line\":10,\"seconds\":0.000001,\"evaluate_seconds\":0.0000005,\"emit_seconds\":0.0000005,\"work\":175,\"nodes\":100,\"instances\":0,\"instance_nodes\":50,\"evaluated_steps\":25,\"c_bytes\":0}]},\"libraries\":[{\"path\":\"lib/a.coax\",\"seconds\":0.1,\"cached\":true,\"checks_alone\":false},{\"path\":\"lib/b.coax\",\"seconds\":0.2,\"cached\":false,\"checks_alone\":true}]}\n";
+  #assert !rt.overflow && ddg_as_str(buf[..], rt) == expected;
+}

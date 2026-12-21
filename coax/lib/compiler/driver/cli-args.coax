@@ -1,0 +1,1272 @@
+// Pure #authority CLI subcommand & flag parser for coax0 (R25, #34).
+// Standalone module with zero heavy dependencies so stage0 and native mutation
+// checks compile and verify in ~1 second with 0 surviving mutants.
+#authority;
+
+DCA_OUT_OK    :: 0;
+DCA_OUT_ERR   :: 1;
+DCA_OUT_USAGE :: 2;
+
+DCA_CMD_NONE           :: 0;
+DCA_CMD_VERSION        :: 1;
+DCA_CMD_SOURCE_DIGEST  :: 2;
+DCA_CMD_STATUS         :: 3;
+DCA_CMD_COMPAT         :: 4;
+DCA_CMD_EXPLAIN        :: 5;
+DCA_CMD_VOCAB          :: 6;
+DCA_CMD_CHECK_CACHE    :: 7;
+DCA_CMD_SERVE          :: 8;
+DCA_CMD_RUN            :: 9;
+DCA_CMD_BUILD          :: 10;
+DCA_CMD_C              :: 11;
+DCA_CMD_CHECKS_C       :: 12;
+DCA_CMD_CHECK          :: 13;
+DCA_CMD_PROVE          :: 14;
+DCA_CMD_VERIFY_CODEGEN :: 15;
+DCA_CMD_LIB            :: 16;
+DCA_CMD_HEADER         :: 17;
+DCA_CMD_LAYOUT         :: 18;
+DCA_CMD_DEPS           :: 19;
+DCA_CMD_METAL          :: 20;
+DCA_CMD_CUDA           :: 21;
+DCA_CMD_METAL_COMPUTE  :: 22;
+DCA_CMD_SPIRV          :: 23;
+DCA_CMD_WGSL           :: 24;
+DCA_CMD_TEST           :: 25;
+DCA_CMD_MUTATE         :: 26;
+DCA_CMD_PROTO          :: 27;
+DCA_CMD_QUERY          :: 28;
+DCA_CMD_SCRIPT         :: 29;
+
+DCA_DEPS_DEFAULT      :: 0;
+DCA_DEPS_DECLARATIONS :: 1;
+DCA_DEPS_MODULES      :: 2;
+DCA_DEPS_LOWERING     :: 3;
+DCA_DEPS_EFFECTS      :: 4;
+DCA_DEPS_TRUST        :: 5;
+DCA_DEPS_STACK        :: 6;
+
+DCA_MAX_RUN_STEPS   :: cast(u64)250000000;
+DCA_MAX_PROVE_STEPS :: cast(u64)100000000;
+DCA_MAX_TEST_SLOTS  :: cast(u64)33554432;
+DCA_MAX_TRAVERSAL   :: cast(u64)68719476736;
+DCA_MAX_SHRINK      :: cast(u64)1000000;
+DCA_MAX_SPLIT_UNIT  :: cast(u64)1099511627776;
+DCA_MAX_U64         :: cast(u64)18446744073709551615;
+
+DCA_PkgEntry :: struct {
+  name: string;
+  raw_dir: string;
+}
+
+DCA_PkgSpec :: struct {
+  ok: bool;
+  name: string;
+  raw_dir: string;
+}
+
+DCA_U64Parse :: struct {
+  ok: bool;
+  val: u64;
+}
+
+DCA_WorkersParse :: struct {
+  ok: bool;
+  overflow: bool;
+  count: int;
+  err_msg: string;
+}
+
+DCA_Parsed :: struct {
+  outcome: int;
+  exit_code: int;
+  cmd: int;
+  err_msg: string;
+  overflow: bool;
+
+  // Early subcommands (status, explain, check-cache, serve)
+  status_jobs: bool;
+  explain_all: bool;
+  explain_markdown: bool;
+  has_explain_code: bool;
+  explain_code: string;
+  cache_evict: bool;
+  cache_background: bool;
+  has_cache_dir: bool;
+  cache_dir: string;
+  serve_subcmd: string;
+
+  // Pipeline inputs & outputs
+  has_input: bool;
+  input: string;
+  out: string;
+  header: string;
+  proto_prefix: string;
+  has_script_args: bool;
+  script_args_start: int;
+
+  // Profile & optimization flags
+  legacy_release: bool;
+  arithmetic_count: int;
+  arithmetic: string;
+  optimization_count: int;
+  optimization: string;
+  build_profile_count: int;
+  build_profile: string;
+  debug_count: int;
+  debug_info: int = -1;
+  has_source_map: bool;
+  source_map_path: string;
+  has_profile_report: bool;
+  profile_report_path: string;
+
+  // Timings & diagnostics
+  has_timings_path: bool;
+  timings_path: string;
+  timings_table: bool;
+  timings_top: u64 = 20;
+  json: bool;
+  diagnostics_json: bool;
+  has_diagnostics: bool;
+  notes: bool;
+  has_near_percent: bool;
+  near_percent: u32;
+
+  // Budgets & emission modes
+  run_steps: u64 = 100000;
+  run_steps_given: bool;
+  prove_steps: u64 = 500000;
+  steps: u64 = 20000000;
+  test_slots: u64;
+  check_slots: u64;
+  traversal: u64;
+  shrink_steps: u64 = 256;
+  no_shrink: bool;
+  no_check_cache: bool;
+  library: bool;
+  keep_c: bool;
+  goals: bool;
+  freestanding: bool;
+  no_float: bool;
+  bpf: bool;
+  lock_syscalls: bool;
+  emit_sandbox_dir: string;
+  sandbox_target: string;
+  split: int;
+  split_unit: u64 = 524288;
+  verification_abi: u32 = 1;
+
+  // Selection, test, mutate, shader, deps, verify-codegen, query, script
+  has_only: bool;
+  only: string;
+  list: bool;
+  profile_steps: bool;
+  evidence_path: string;
+  jobs: u64;
+  root_only: bool;
+  killers: string;
+  changed: string;
+  source_order: bool;
+  native: bool;
+  mutation_reference: bool;
+  mutation_stats: bool;
+  mutation_trace: bool;
+  shard: u64;
+  shards: u64;
+  unit_count: int;
+  merge_count: int;
+  pkg_count: int;
+  worker_count: int;
+
+  kernel: string;
+  fill: string;
+  stroke: string;
+  vertex: string;
+  fragment: string;
+  shader_tree: bool;
+  functions: string;
+  vertices: string;
+  fragments: string;
+  computes: string;
+  bindings: string;
+  strip: string;
+
+  deps_mode: int;
+  proc_seen: bool;
+  deps_proc: string;
+  layout_target: string = "native-lp64";
+  script_face: bool;
+
+  tv_target: string = "llvm";
+  tv_proc: string;
+  tv_emit_art: string;
+  tv_art_in: string;
+  tv_receipt: string;
+  tv_slice_len: int = 8;
+  tv_fastmath: bool;
+  tv_allow_fastmath: bool;
+
+  query_form: string;
+  query_name: string;
+  query_fresh: bool;
+}
+
+DCA_USAGE_TEXT :: "usage: coax run     file.coax [--release] [--lock-syscalls] [--emit-sandbox DIR] [--sandbox-target ARCH]\n       coax build   file.coax [-o out] [--release] [--keep-c] [--lock-syscalls] [--emit-sandbox DIR] [--sandbox-target ARCH]\n       coax lib     file.coax [-o out.o] [--release] [--keep-c] [--emit-sandbox DIR] [--sandbox-target ARCH]\n       coax header  file.coax [-o out.h]\n       coax c       file.coax [--release] [--freestanding [--no-float]] [--bpf] [--lock-syscalls] [--emit-sandbox DIR] [--library [--header out.h] [--split N [--split-unit BYTES]]]\n       coax checks-c file.coax [--verification-abi 1|2] [--only SUBSTR] [-o checks.c]  verification-only checked C\n       coax metal   file.coax [--vertex V --fragment F [--tree]] [-o out.metal]\n       coax cuda    file.coax [--release]\n       coax metal-compute file.coax [--release]\n       coax spirv   file.coax [--kernel NAME | --fill A[,B,C,D] | --stroke NAME | --vertex V --fragment F [--tree]] [-o out.spv]\n       coax wgsl    file.coax (--functions A,B | --vertices A,B --fragments C,D [--computes E,F] --bindings F [--strip P]) [--tree] [-o out.wgsl]\n       coax check   file.coax [--slots N]  (--slots also on run, build, lib, header, c: a smaller slot limit for #authority checks)\n       coax prove   file.coax [--only SUBSTR] [--prove-steps N] [--library] [--json]  unbounded symbolic verification (#prove)\n       coax verify-codegen file.coax [--target llvm|arm64|x86_64|ptx|spirv|all] [--opt 0|2] [--proc NAME] [--receipt FILE] [--json]\n       coax proto   profile.pb --prefix Name [-o output.coax]\n       coax layout  file.coax\n       coax script  file.coax [--face] [-o out]         a realm script's manifest JSON, or its module's C face\n       coax deps    file.coax                           JSON source/descriptor inputs\n       coax deps    file.coax --declarations            JSON logical owners, declaration IDs, references\n       coax query   file.coax defines NAME | uses NAME | exports [MODULE] [--json] [--fresh]\n       coax deps    file.coax --lowering [--proc NAME]  JSON ordered lowering: operations, traps, sequencing\n       coax deps    file.coax --effects [--proc NAME]   JSON transitive may-effects and witness paths\n       coax deps    file.coax --trust [--proc NAME]     JSON TCB and axiom manifest (coax.trust.v1)\n       coax deps    file.coax --stack [--proc NAME] [--release]  JSON target-ABI call-DAG stack bounds (coax.stack.v1)\n       coax deps    file.coax --modules                 JSON module content and dependency revisions\n       coax compat OLD NEW [--baseline BASE]  compare concrete published surfaces\n       coax compat --emit MODULE.coax           retain native LP64 compatibility manifest\n       coax test    file.coax [--steps N] [--slots N] [--only SUBSTR] [--list] [--profile steps] [--evidence FILE]\n       coax mutate  file.coax [--jobs N] [--slots N] [--shard I/N | --merge RECORD...] [--evidence FILE]\n                    [--root-only | --unit PART.coax...] [--killers FILE] [--source-order]\n                    [--changed [REF]] [--mutation-reference] [--mutation-stats] [--mutation-trace]\n                    [--native]\n                    --root-only mutates entry-source procedures; all baseline checks still run\n                    --unit PART.coax mutates one loaded unit's procedures; every check still runs;\n                    repeated, the checks' unmutated pass runs once and each unit reports in turn\n                    --changed [REF] mutates only procedures whose text differs from REF\n                    (default origin/main); every check still runs; nothing to mutate passes\n                    --native runs each mutant's checks as native code first (one C compile);\n                    the evaluator then confirms each kill with one check and runs its whole\n                    schedule for the rest, so the report is the same with or without it\n                    --killers FILE runs each mutant's last killing check first and records\n                    this run's; the verdicts are the same with or without it\n                    each mutant tries its likely killers first (the file's, then this run's,\n                    then checks entering its procedure, cheapest first); --source-order\n                    (implied by --mutation-trace) runs the rest in source order instead;\n                    only the work changes, never the report\n                    --jobs N evaluates mutants in up to N processes (default: $COAX_MUTATE_JOBS,\n                    $COAX_JOBS or the build-worker budget); the report is the same for every N\n                    --shard I/N runs mutants I-1, I-1+N, ... and prints a record on stdout\n                    --merge RECORD (repeated) combines all N records into the full report\n       coax explain CODE | --all [--markdown]\n       coax vocab NAME...               (a library procedure, type, keyword, error code or foreign spelling)\n       coax version\n       coax source-digest ROOT          (the hash of ROOT/coax's compiler sources)\n       coax status [--json] | --jobs [--json]   (the build-worker budget: on stderr, or alone with --jobs)\n       coax check-cache [evict] [DIR]   (the check cache's records and bytes; evict: down to 7/8 of its limits if over one)\n       coax serve [status|start|stop]   (the resident compiler that c, check, test, lib, header, build and deps use; COAX_SERVE=0 turns it off)\noptions: --arithmetic checked|wrapping selects runtime integer arithmetic\n       --target native-lp64 names the layout target for layout/deps (others: E0612)\n       --opt 0|1|2|3 selects native optimization for run/build/lib\n       --build-profile development|release selects BUILD_DEBUG source/layout\n       --release retains the legacy wrapping/O2/release/no-debug bundle\n       --profile-report FILE records the resolved profile and source/artifact hashes\n       --run-steps N sets the bounded aggregate compile-time work limit\n       --traversal N sets the aggregate traversal limit of the compilation and of each check without #traversal\n       --no-check-cache bypasses reads and writes in $COAX_CHECK_CACHE (same as COAX_CHECK_CACHE=0)\n       --notes emits optimization and lowering fallback notes on stderr (JSONL with --json)\n       --json prints diagnostics as JSON lines\n       --near-limit P notes each limit used above P percent (1 to 100; default 75, or COAX_NEAR_LIMIT)\n       --diagnostics json prints coax.diagnostic.v1 lines: spans, notes and fixes\n       --debug-info maps native code to original Coax source\n       --no-debug-info omits native source debugging independently\n       --source-map FILE writes debugger names/locations (implies --debug-info)\n       --timings FILE writes phase wall times and generated byte count (JSON; --timings-json FILE is the same)\n       --timings-table prints phase, check, library and declaration times on stderr\n       --timings-top N lists the N costliest declarations in those reports (default 20)\n       --pkg NAME=DIR maps #load \"@NAME/...\" to DIR (repeatable; overrides [packages] in coax.toml)\n       --jobs N runs at most N parallel check workers; every coax process shares one build-worker budget (coax status --jobs)\n";
+
+DCA_usage :: () -> string #export_c #pure {
+  return DCA_USAGE_TEXT;
+}
+
+DCA_is_digit :: (ch: u8) -> bool #pure {
+  return ch >= 48 && ch <= 57;
+}
+
+DCA_is_lower :: (ch: u8) -> bool #pure {
+  return ch >= 97 && ch <= 122;
+}
+
+DCA_plain_word :: (s: string) -> bool #effects(reads, traps) {
+  return s != "" && s[0] != 45;
+}
+
+DCA_parse_u64_range :: (text: string, min_val: u64, max_val: u64) -> DCA_U64Parse #export_c #effects(reads, traps) {
+  if text == "" { return DCA_U64Parse.{}; }
+  v: u64 = 0;
+  lim_div := max_val / 10;
+  lim_rem := max_val % 10;
+  for i: 0..<text.count {
+    ch := text[i];
+    if !DCA_is_digit(ch) { return DCA_U64Parse.{}; }
+    d := cast(u64)(ch - 48);
+    if v > lim_div || (v == lim_div && d > lim_rem) { return DCA_U64Parse.{}; }
+    v = v * 10 + d;
+  }
+  if v < min_val { return DCA_U64Parse.{}; }
+  return DCA_U64Parse.{ok = true, val = v};
+}
+
+DCA_parse_pos_u64 :: (text: string, max_val: u64) -> DCA_U64Parse #effects(reads, traps) {
+  return DCA_parse_u64_range(text, 1, max_val);
+}
+
+DCA_pkg_name_valid :: (name: string) -> bool #export_c #effects(reads, traps) {
+  if name.count < 1 || name.count > 64 || !DCA_is_lower(name[0]) { return false; }
+  for i: 1..<name.count {
+    c := name[i];
+    if !(DCA_is_lower(c) || DCA_is_digit(c) || c == 45 || c == 95) { return false; }
+  }
+  return true;
+}
+
+DCA_parse_pkg_spec :: (spec: string) -> DCA_PkgSpec #export_c #effects(reads, traps) {
+  for i: 0..<spec.count { // mutant: equivalent (at i == 0 spec[0..<0] is empty and '=' at 0 invalidates any later prefix)
+    if spec[i] == 61 {
+      raw := spec[i + 1..<spec.count];
+      if raw == "" || !DCA_pkg_name_valid(spec[0..<i]) { return DCA_PkgSpec.{}; }
+      return DCA_PkgSpec.{ok = true, name = spec[0..<i], raw_dir = raw};
+    }
+  }
+  return DCA_PkgSpec.{};
+}
+
+DCA_parse_workers :: (spec: string, out: [] int) -> DCA_WorkersParse #export_c #effects(reads, writes, traps) {
+  if spec == "" {
+    return DCA_WorkersParse.{err_msg = "coax: --workers requires a comma-separated list of positive worker counts (e.g. 1,2,4,8)\n"};
+  }
+  at := 0;
+  count := 0;
+  overflow := false;
+  while at < spec.count {
+    if !DCA_is_digit(spec[at]) {
+      return DCA_WorkersParse.{err_msg = "coax: --workers requires positive integers separated by commas (e.g. 1,2,4,8)\n"};
+    }
+    w: u64 = 0;
+    while at < spec.count && DCA_is_digit(spec[at]) {
+      w = w * 10 + cast(u64)(spec[at] - 48);
+      if w > 64 {
+        return DCA_WorkersParse.{err_msg = "coax: --workers count must be between 1 and 64\n"};
+      }
+      at += 1;
+    }
+    if w < 1 {
+      return DCA_WorkersParse.{err_msg = "coax: --workers count must be between 1 and 64\n"};
+    }
+    if count < out.count { out[count] = cast(int)w; } else { overflow = true; }
+    count += 1;
+    if at < spec.count {
+      if spec[at] == 44 {
+        at += 1;
+        if at >= spec.count {
+          return DCA_WorkersParse.{err_msg = "coax: --workers has trailing comma\n"};
+        }
+      } else {
+        return DCA_WorkersParse.{err_msg = "coax: --workers requires positive integers separated by commas (e.g. 1,2,4,8)\n"};
+      }
+    }
+  }
+  return DCA_WorkersParse.{ok = true, overflow = overflow, count = count};
+}
+
+DCA_ends_with_coax :: (s: string) -> bool #effects(reads, traps) {
+  return s.count > 5 && s[s.count - 5..<s.count] == ".coax";
+}
+
+DCA_pipeline_cmd :: (s: string) -> int #export_c #effects(reads) {
+  if s == "run" { return DCA_CMD_RUN; }
+  if s == "build" { return DCA_CMD_BUILD; }
+  if s == "c" { return DCA_CMD_C; }
+  if s == "checks-c" { return DCA_CMD_CHECKS_C; }
+  if s == "check" { return DCA_CMD_CHECK; }
+  if s == "prove" { return DCA_CMD_PROVE; }
+  if s == "verify-codegen" { return DCA_CMD_VERIFY_CODEGEN; }
+  if s == "lib" { return DCA_CMD_LIB; }
+  if s == "header" { return DCA_CMD_HEADER; }
+  if s == "layout" { return DCA_CMD_LAYOUT; }
+  if s == "deps" { return DCA_CMD_DEPS; }
+  if s == "metal" { return DCA_CMD_METAL; }
+  if s == "cuda" { return DCA_CMD_CUDA; }
+  if s == "metal-compute" { return DCA_CMD_METAL_COMPUTE; }
+  if s == "spirv" { return DCA_CMD_SPIRV; }
+  if s == "wgsl" { return DCA_CMD_WGSL; }
+  if s == "test" { return DCA_CMD_TEST; }
+  if s == "mutate" { return DCA_CMD_MUTATE; }
+  if s == "proto" { return DCA_CMD_PROTO; }
+  if s == "query" { return DCA_CMD_QUERY; }
+  if s == "script" { return DCA_CMD_SCRIPT; }
+  return DCA_CMD_NONE;
+}
+
+DCA_profile_command :: (cmd_name: string, has_shader_entry: bool) -> string #export_c #effects(reads) {
+  if cmd_name == "wgsl" || (cmd_name == "metal" && has_shader_entry) { return "spirv"; }
+  if cmd_name == "query" || cmd_name == "script" { return "deps"; }
+  if cmd_name == "prove" { return "check"; }
+  if cmd_name == "verify-codegen" { return "build"; }
+  return cmd_name;
+}
+
+DCA_backend_name :: (cmd_name: string, profile_native: bool) -> string #export_c #effects(reads) {
+  if profile_native { return "native-c11"; }
+  if cmd_name == "cuda" { return "cuda"; }
+  if cmd_name == "metal" || cmd_name == "metal-compute" { return "metal"; }
+  if cmd_name == "spirv" || cmd_name == "wgsl" { return "spirv"; }
+  if cmd_name == "c" || cmd_name == "checks-c" || cmd_name == "header" { return "c11"; }
+  return "evaluator";
+}
+
+DCA_usage_out :: () -> DCA_Parsed #pure {
+  return DCA_Parsed.{outcome = DCA_OUT_USAGE, exit_code = 2};
+}
+
+DCA_fail_usage :: (p: DCA_Parsed) -> DCA_Parsed #pure {
+  out := p;
+  out.outcome = DCA_OUT_USAGE;
+  out.exit_code = 2;
+  return out;
+}
+
+DCA_fail_err :: (p: DCA_Parsed, msg: string) -> DCA_Parsed #pure {
+  out := p;
+  out.outcome = DCA_OUT_ERR;
+  out.exit_code = 1;
+  out.err_msg = msg;
+  return out;
+}
+
+DCA_accepts_slots :: (cmd: int) -> bool #pure {
+  return cmd == DCA_CMD_TEST || cmd == DCA_CMD_MUTATE || cmd == DCA_CMD_CHECK || cmd == DCA_CMD_C ||
+         cmd == DCA_CMD_BUILD || cmd == DCA_CMD_RUN || cmd == DCA_CMD_LIB || cmd == DCA_CMD_HEADER;
+}
+
+DCA_accepts_no_check_cache :: (cmd: int) -> bool #pure {
+  return cmd == DCA_CMD_TEST || cmd == DCA_CMD_CHECK || cmd == DCA_CMD_PROVE || cmd == DCA_CMD_VERIFY_CODEGEN ||
+         cmd == DCA_CMD_C || cmd == DCA_CMD_BUILD || cmd == DCA_CMD_LIB || cmd == DCA_CMD_RUN ||
+         cmd == DCA_CMD_HEADER || cmd == DCA_CMD_METAL || cmd == DCA_CMD_METAL_COMPUTE || cmd == DCA_CMD_CUDA ||
+         cmd == DCA_CMD_SPIRV || cmd == DCA_CMD_WGSL || cmd == DCA_CMD_CHECKS_C || cmd == DCA_CMD_MUTATE;
+}
+
+DCA_accepts_notes :: (cmd: int) -> bool #pure {
+  return cmd == DCA_CMD_BUILD || cmd == DCA_CMD_C || cmd == DCA_CMD_METAL_COMPUTE ||
+         cmd == DCA_CMD_CUDA || cmd == DCA_CMD_CHECK || cmd == DCA_CMD_TEST;
+}
+
+DCA_accepts_shrink :: (cmd: int) -> bool #pure {
+  return cmd == DCA_CMD_TEST || cmd == DCA_CMD_C || cmd == DCA_CMD_BUILD || cmd == DCA_CMD_RUN;
+}
+
+DCA_accepts_lock_syscalls :: (cmd: int) -> bool #pure {
+  return cmd == DCA_CMD_RUN || cmd == DCA_CMD_BUILD || cmd == DCA_CMD_C || cmd == DCA_CMD_CHECK;
+}
+
+DCA_accepts_emit_sandbox :: (cmd: int) -> bool #pure {
+  return DCA_accepts_lock_syscalls(cmd) || cmd == DCA_CMD_LIB;
+}
+
+DCA_accepts_sandbox_target :: (cmd: int) -> bool #pure {
+  return DCA_accepts_emit_sandbox(cmd) || cmd == DCA_CMD_DEPS;
+}
+
+DCA_accepts_c_or_check :: (cmd: int) -> bool #pure {
+  return cmd == DCA_CMD_C || cmd == DCA_CMD_CHECK;
+}
+
+DCA_accepts_spirv_or_metal :: (cmd: int) -> bool #pure {
+  return cmd == DCA_CMD_SPIRV || cmd == DCA_CMD_METAL;
+}
+
+DCA_deps_flag_mode :: (a: string) -> int #effects(reads) {
+  if a == "--declarations" { return DCA_DEPS_DECLARATIONS; }
+  if a == "--modules" { return DCA_DEPS_MODULES; }
+  if a == "--lowering" { return DCA_DEPS_LOWERING; }
+  if a == "--effects" { return DCA_DEPS_EFFECTS; }
+  if a == "--trust" { return DCA_DEPS_TRUST; }
+  if a == "--stack" { return DCA_DEPS_STACK; }
+  return DCA_DEPS_DEFAULT;
+}
+
+DCA_ShardSpec :: struct {
+  ok: bool;
+  shard: u64;
+  shards: u64;
+}
+
+DCA_parse_shard_spec :: (spec: string) -> DCA_ShardSpec #export_c #effects(reads, traps) {
+  for i: 0..<spec.count { // mutant: equivalent (at i == 0 spec[0..<0] is empty and '/' at 0 invalidates any later prefix)
+    if spec[i] == 47 {
+      sn := DCA_parse_pos_u64(spec[i + 1..<spec.count], 65536);
+      if !sn.ok { return DCA_ShardSpec.{}; }
+      si := DCA_parse_pos_u64(spec[0..<i], sn.val);
+      if !si.ok { return DCA_ShardSpec.{}; }
+      return DCA_ShardSpec.{ok = true, shard = si.val, shards = sn.val};
+    }
+  }
+  return DCA_ShardSpec.{};
+}
+
+DCA_parse_early :: (args: [] const string) -> DCA_Parsed #effects(reads, traps) {
+  s := args[1];
+  if s == "version" || s == "--version" { return DCA_Parsed.{cmd = DCA_CMD_VERSION}; }
+  if s == "source-digest" {
+    if args.count != 3 { return DCA_usage_out(); }
+    return DCA_Parsed.{cmd = DCA_CMD_SOURCE_DIGEST, has_input = true, input = args[2]};
+  }
+  if s == "status" {
+    p := DCA_Parsed.{cmd = DCA_CMD_STATUS};
+    if args.count == 2 { return p; }
+    if args.count == 3 && args[2] == "--json" { p.json = true; return p; }
+    if args.count == 3 && args[2] == "--jobs" { p.status_jobs = true; return p; }
+    if args.count == 4 && args[2] == "--jobs" && args[3] == "--json" { p.status_jobs = true; p.json = true; return p; }
+    return DCA_usage_out();
+  }
+  if s == "compat" { return DCA_Parsed.{cmd = DCA_CMD_COMPAT}; }
+  if s == "explain" {
+    p := DCA_Parsed.{cmd = DCA_CMD_EXPLAIN};
+    for i: 2..<args.count {
+      a := args[i];
+      if a == "--all" { p.explain_all = true; }
+      else if a == "--markdown" { p.explain_markdown = true; }
+      else { p.has_explain_code = true; p.explain_code = a; }
+    }
+    if !p.explain_all && !p.has_explain_code { return DCA_usage_out(); }
+    return p;
+  }
+  if s == "vocab" {
+    if args.count < 3 { return DCA_usage_out(); }
+    return DCA_Parsed.{cmd = DCA_CMD_VOCAB};
+  }
+  if s == "check-cache" {
+    evict := args.count >= 3 && args[2] == "evict";
+    at := ifx evict then 3 else 2;
+    bg := evict && args.count == 5 && args[4] == "--background";
+    if !bg && args.count > at + 1 { return DCA_usage_out(); }
+    has_dir := args.count > at;
+    return DCA_Parsed.{
+      cmd = DCA_CMD_CHECK_CACHE,
+      cache_evict = evict,
+      cache_background = bg,
+      has_cache_dir = has_dir,
+      cache_dir = ifx has_dir then args[at] else ""
+    };
+  }
+  if s == "serve" {
+    p := DCA_Parsed.{cmd = DCA_CMD_SERVE};
+    if args.count == 2 { p.serve_subcmd = "status"; return p; }
+    if args.count == 3 && (args[2] == "status" || args[2] == "start" || args[2] == "stop") {
+      p.serve_subcmd = args[2];
+      return p;
+    }
+    if args.count == 4 && args[2] == "--resident" && args[3] != "" {
+      p.serve_subcmd = "--resident";
+      p.input = args[3];
+      p.has_input = true;
+      return p;
+    }
+    return DCA_Parsed.{outcome = DCA_OUT_ERR, exit_code = 2, err_msg = "usage: coax serve [status|start|stop]\n"};
+  }
+  return DCA_Parsed.{};
+}
+
+DCA_parse :: (
+  args: [] const string,
+  units_out: [] string,
+  merges_out: [] string,
+  pkgs_out: [] DCA_PkgEntry,
+  workers_out: [] int
+) -> DCA_Parsed #export_c #effects(reads, writes, traps) {
+  if args.count < 2 { return DCA_usage_out(); }
+  early := DCA_parse_early(args);
+  if early.outcome != DCA_OUT_OK || early.cmd != DCA_CMD_NONE { return early; }
+  cmd := DCA_pipeline_cmd(args[1]);
+  if cmd < DCA_CMD_RUN { return DCA_usage_out(); }
+
+  p := DCA_Parsed.{cmd = cmd};
+  v_abi_seen := false;
+  i := 2;
+  while i < args.count {
+    a := args[i];
+    has_next := i + 1 < args.count;
+    next := ifx has_next then args[i + 1] else "";
+    next_plain := DCA_plain_word(next);
+    dm := DCA_deps_flag_mode(a);
+    spirv_free := p.kernel == "" && p.fill == "" && p.stroke == "";
+    take_next := false;
+    if a == "--release" {
+      p.legacy_release = true;
+    } else if a == "--arithmetic" {
+      p.arithmetic_count += 1; p.arithmetic = next; take_next = has_next;
+    } else if a == "--opt" {
+      p.optimization_count += 1; p.optimization = next; take_next = has_next;
+    } else if a == "--build-profile" {
+      p.build_profile_count += 1; p.build_profile = next; take_next = has_next;
+    } else if a == "--debug-info" {
+      p.debug_count += 1; p.debug_info = 1;
+    } else if a == "--no-debug-info" {
+      p.debug_count += 1; p.debug_info = 0;
+    } else if a == "--source-map" && has_next {
+      take_next = true; p.has_source_map = true; p.source_map_path = next;
+    } else if a == "--profile-report" {
+      if p.has_profile_report || !next_plain { return DCA_fail_usage(p); }
+      take_next = true; p.has_profile_report = true; p.profile_report_path = next;
+    } else if (a == "--timings" || a == "--timings-json") && has_next {
+      take_next = true; p.has_timings_path = true; p.timings_path = next;
+    } else if a == "--timings-table" {
+      p.timings_table = true;
+    } else if a == "--timings-top" && has_next {
+      take_next = true;
+      tt := DCA_parse_pos_u64(next, 100000);
+      if !tt.ok { return DCA_fail_err(p, "coax: --timings-top needs a count from 1 to 100000\n"); }
+      p.timings_top = tt.val;
+    } else if a == "--run-steps" {
+      rs := DCA_parse_pos_u64(next, DCA_MAX_RUN_STEPS);
+      if p.run_steps_given || cmd == DCA_CMD_PROTO || !rs.ok {
+        return DCA_fail_err(p, "coax: --run-steps requires one positive decimal value at most 250000000\n");
+      }
+      take_next = true; p.run_steps = rs.val; p.run_steps_given = true;
+    } else if a == "--only" && has_next && (cmd == DCA_CMD_TEST || cmd == DCA_CMD_CHECKS_C || cmd == DCA_CMD_PROVE) && !p.has_only {
+      take_next = true; p.has_only = true; p.only = next;
+    } else if a == "--prove-steps" && has_next && cmd != DCA_CMD_PROTO {
+      take_next = true;
+      ps := DCA_parse_pos_u64(next, DCA_MAX_PROVE_STEPS);
+      if !ps.ok { return DCA_fail_err(p, "coax: --prove-steps requires one positive integer at most 100000000\n"); }
+      p.prove_steps = ps.val;
+    } else if a == "--verification-abi" && cmd == DCA_CMD_CHECKS_C && has_next && !v_abi_seen {
+      take_next = true;
+      va := DCA_parse_pos_u64(next, DCA_MAX_RUN_STEPS);
+      if !va.ok { return DCA_fail_usage(p); }
+      p.verification_abi = cast,trunc(u32)va.val;
+      v_abi_seen = true;
+    } else if a == "--list" && cmd == DCA_CMD_TEST {
+      p.list = true;
+    } else if a == "--profile" && cmd == DCA_CMD_TEST && next == "steps" && !p.profile_steps {
+      take_next = true; p.profile_steps = true;
+    } else if a == "--slots" && has_next && DCA_accepts_slots(cmd) {
+      take_next = true;
+      sl := DCA_parse_pos_u64(next, DCA_MAX_TEST_SLOTS);
+      if !sl.ok { return DCA_fail_err(p, "coax: --slots requires a positive count at most 33554432\n"); }
+      p.test_slots = sl.val;
+      if cmd != DCA_CMD_TEST && cmd != DCA_CMD_MUTATE { p.check_slots = sl.val; }
+    } else if a == "--steps" && has_next && cmd == DCA_CMD_TEST {
+      take_next = true;
+      st := DCA_parse_pos_u64(next, DCA_MAX_U64);
+      if !st.ok { return DCA_fail_err(p, "coax: --steps requires a positive uint64 integer\n"); }
+      p.steps = st.val;
+    } else if a == "--no-check-cache" && DCA_accepts_no_check_cache(cmd) {
+      p.no_check_cache = true;
+    } else if a == "--prefix" && has_next && cmd == DCA_CMD_PROTO {
+      take_next = true; p.proto_prefix = next;
+    } else if a == "--kernel" && has_next && cmd == DCA_CMD_SPIRV && spirv_free {
+      take_next = true; p.kernel = next;
+    } else if a == "--fill" && has_next && cmd == DCA_CMD_SPIRV && spirv_free {
+      take_next = true; p.fill = next;
+    } else if a == "--stroke" && has_next && cmd == DCA_CMD_SPIRV && spirv_free {
+      take_next = true; p.stroke = next;
+    } else if a == "--vertex" && has_next && DCA_accepts_spirv_or_metal(cmd) && spirv_free && p.vertex == "" {
+      take_next = true; p.vertex = next;
+    } else if a == "--fragment" && has_next && DCA_accepts_spirv_or_metal(cmd) && spirv_free && p.fragment == "" {
+      take_next = true; p.fragment = next;
+    } else if a == "--tree" && (DCA_accepts_spirv_or_metal(cmd) || cmd == DCA_CMD_WGSL) {
+      p.shader_tree = true;
+    } else if a == "--functions" && has_next && cmd == DCA_CMD_WGSL && p.functions == "" {
+      take_next = true; p.functions = next;
+    } else if a == "--vertices" && has_next && cmd == DCA_CMD_WGSL && p.vertices == "" {
+      take_next = true; p.vertices = next;
+    } else if a == "--fragments" && has_next && cmd == DCA_CMD_WGSL && p.fragments == "" {
+      take_next = true; p.fragments = next;
+    } else if a == "--computes" && has_next && cmd == DCA_CMD_WGSL && p.computes == "" {
+      take_next = true; p.computes = next;
+    } else if a == "--bindings" && has_next && cmd == DCA_CMD_WGSL && p.bindings == "" {
+      take_next = true; p.bindings = next;
+    } else if a == "--strip" && has_next && cmd == DCA_CMD_WGSL && p.strip == "" {
+      take_next = true; p.strip = next;
+    } else if a == "--root-only" && cmd == DCA_CMD_MUTATE && p.unit_count == 0 {
+      p.root_only = true;
+    } else if a == "--unit" && cmd == DCA_CMD_MUTATE && has_next && !p.root_only {
+      take_next = true;
+      if p.unit_count < units_out.count { units_out[p.unit_count] = next; } else { p.overflow = true; }
+      p.unit_count += 1;
+    } else if a == "--killers" && cmd == DCA_CMD_MUTATE && has_next && p.killers == "" {
+      take_next = true; p.killers = next;
+    } else if a == "--changed" && cmd == DCA_CMD_MUTATE && p.changed == "" {
+      if next_plain && !DCA_ends_with_coax(next) { take_next = true; p.changed = next; }
+      else { p.changed = "origin/main"; }
+    } else if a == "--source-order" && cmd == DCA_CMD_MUTATE {
+      p.source_order = true;
+    } else if a == "--native" && cmd == DCA_CMD_MUTATE {
+      p.native = true;
+    } else if a == "--mutation-reference" && cmd == DCA_CMD_MUTATE {
+      p.mutation_reference = true;
+    } else if a == "--mutation-stats" && cmd == DCA_CMD_MUTATE {
+      p.mutation_stats = true;
+    } else if a == "--mutation-trace" && cmd == DCA_CMD_MUTATE {
+      p.mutation_trace = true;
+    } else if a == "--jobs" {
+      jb := DCA_parse_pos_u64(next, 1024);
+      if p.jobs != 0 || !jb.ok { return DCA_fail_err(p, "coax: --jobs requires one count from 1 to 1024\n"); }
+      take_next = true; p.jobs = jb.val;
+    } else if a == "--shard" && cmd == DCA_CMD_MUTATE {
+      sh := DCA_parse_shard_spec(next);
+      if p.shards != 0 || !sh.ok { return DCA_fail_err(p, "coax: --shard requires I/N with 1 <= I <= N <= 65536\n"); }
+      take_next = true; p.shard = sh.shard; p.shards = sh.shards;
+    } else if a == "--merge" && cmd == DCA_CMD_MUTATE && has_next {
+      take_next = true;
+      if p.merge_count < merges_out.count { merges_out[p.merge_count] = next; } else { p.overflow = true; }
+      p.merge_count += 1;
+    } else if a == "--evidence" && (cmd == DCA_CMD_TEST || cmd == DCA_CMD_MUTATE) && p.evidence_path == "" && next_plain {
+      take_next = true; p.evidence_path = next;
+    } else if a == "--keep-c" {
+      p.keep_c = true;
+    } else if dm != DCA_DEPS_DEFAULT && cmd == DCA_CMD_DEPS && p.deps_mode == DCA_DEPS_DEFAULT {
+      p.deps_mode = dm;
+    } else if a == "--proc" && cmd == DCA_CMD_DEPS && !p.proc_seen && next_plain {
+      take_next = true; p.deps_proc = next; p.proc_seen = true;
+    } else if a == "--proc" && cmd == DCA_CMD_VERIFY_CODEGEN && p.tv_proc == "" && next_plain {
+      take_next = true; p.tv_proc = next;
+    } else if a == "--target" && cmd == DCA_CMD_VERIFY_CODEGEN && has_next {
+      take_next = true; p.tv_target = next;
+    } else if a == "--emit-artifact" && cmd == DCA_CMD_VERIFY_CODEGEN && p.tv_emit_art == "" && has_next {
+      take_next = true; p.tv_emit_art = next;
+    } else if a == "--artifact" && cmd == DCA_CMD_VERIFY_CODEGEN && p.tv_art_in == "" && has_next {
+      take_next = true; p.tv_art_in = next;
+    } else if a == "--receipt" && cmd == DCA_CMD_VERIFY_CODEGEN && p.tv_receipt == "" && has_next {
+      take_next = true; p.tv_receipt = next;
+    } else if a == "--fast-math" && cmd == DCA_CMD_VERIFY_CODEGEN {
+      p.tv_fastmath = true;
+    } else if a == "--allow-fast-math" && cmd == DCA_CMD_VERIFY_CODEGEN {
+      p.tv_allow_fastmath = true;
+    } else if a == "--slice-len" && cmd == DCA_CMD_VERIFY_CODEGEN && has_next {
+      take_next = true;
+      sl := DCA_parse_pos_u64(next, 64);
+      if !sl.ok { return DCA_fail_err(p, "coax: --slice-len requires an integer from 1 to 64\n"); }
+      p.tv_slice_len = cast(int)sl.val;
+    } else if a == "--face" && cmd == DCA_CMD_SCRIPT && !p.script_face {
+      p.script_face = true;
+    } else if a == "--target" && (cmd == DCA_CMD_DEPS || cmd == DCA_CMD_LAYOUT) && has_next {
+      take_next = true; p.layout_target = next;
+    } else if a == "--json" {
+      p.json = true;
+    } else if a == "--notes" && DCA_accepts_notes(cmd) {
+      p.notes = true;
+    } else if a == "--traversal" && cmd != DCA_CMD_PROTO {
+      tr := DCA_parse_pos_u64(next, DCA_MAX_TRAVERSAL);
+      if !tr.ok || p.traversal != 0 { return DCA_fail_err(p, "coax: --traversal requires one positive count at most 68719476736\n"); }
+      take_next = true; p.traversal = tr.val;
+    } else if a == "--near-limit" {
+      nl := DCA_parse_pos_u64(next, 100);
+      if !nl.ok { return DCA_fail_err(p, "coax: --near-limit requires a whole percent from 1 to 100\n"); }
+      take_next = true; p.has_near_percent = true; p.near_percent = cast,trunc(u32)nl.val;
+    } else if a == "--diagnostics" && (next == "json" || next == "text") {
+      take_next = true; p.has_diagnostics = true; p.diagnostics_json = next == "json"; p.json = p.diagnostics_json;
+    } else if a == "--lib" || a == "--library" {
+      p.library = true;
+    } else if a == "--goals" && cmd == DCA_CMD_CHECK {
+      p.goals = true;
+    } else if a == "--no-shrink" && DCA_accepts_shrink(cmd) {
+      p.no_shrink = true;
+    } else if a == "--shrink-steps" && has_next && DCA_accepts_shrink(cmd) {
+      take_next = true;
+      ss := DCA_parse_u64_range(next, 0, DCA_MAX_SHRINK);
+      if !ss.ok { return DCA_fail_err(p, "coax: --shrink-steps requires a uint64 integer from 0 to 1000000\n"); }
+      p.shrink_steps = ss.val;
+    } else if a == "--workers" && has_next && (cmd == DCA_CMD_TEST || cmd == DCA_CMD_RUN) {
+      take_next = true;
+      wp := DCA_parse_workers(next, workers_out);
+      if !wp.ok { return DCA_fail_err(p, wp.err_msg); }
+      if wp.overflow { p.overflow = true; }
+      p.worker_count = wp.count;
+    } else if a == "--freestanding" && DCA_accepts_c_or_check(cmd) {
+      p.freestanding = true;
+    } else if a == "--no-float" && DCA_accepts_c_or_check(cmd) {
+      p.no_float = true;
+    } else if a == "--bpf" && DCA_accepts_c_or_check(cmd) {
+      p.bpf = true; p.freestanding = true; p.no_float = true; p.library = true;
+    } else if a == "--lock-syscalls" && DCA_accepts_lock_syscalls(cmd) && !p.lock_syscalls {
+      p.lock_syscalls = true;
+    } else if a == "--emit-sandbox" && DCA_accepts_emit_sandbox(cmd) && p.emit_sandbox_dir == "" && next_plain {
+      take_next = true; p.emit_sandbox_dir = next;
+    } else if a == "--sandbox-target" && DCA_accepts_sandbox_target(cmd) && p.sandbox_target == "" && next_plain {
+      take_next = true; p.sandbox_target = next;
+    } else if a == "--split" && cmd == DCA_CMD_C {
+      sp := DCA_parse_pos_u64(next, 256);
+      if !sp.ok { return DCA_fail_err(p, "coax: --split requires a unit count from 1 to 256\n"); }
+      take_next = true; p.split = cast(int)sp.val;
+    } else if a == "--split-unit" && cmd == DCA_CMD_C {
+      su := DCA_parse_pos_u64(next, DCA_MAX_SPLIT_UNIT);
+      if !su.ok { return DCA_fail_err(p, "coax: --split-unit requires a byte count from 1 to 2^40\n"); }
+      take_next = true; p.split_unit = su.val;
+    } else if a == "--pkg" {
+      pk := DCA_parse_pkg_spec(next);
+      if !pk.ok { return DCA_fail_err(p, "coax: --pkg requires NAME=DIR with NAME starting with a lowercase letter (letters, digits, '-' or '_')\n"); }
+      take_next = true;
+      replaced := false;
+      rep_lim := ifx p.pkg_count < pkgs_out.count then p.pkg_count else pkgs_out.count; // mutant: equivalent (at p.pkg_count == pkgs_out.count both branches yield pkgs_out.count)
+      for k: 0..<rep_lim {
+        if pkgs_out[k].name == pk.name { pkgs_out[k].raw_dir = pk.raw_dir; replaced = true; break; }
+      }
+      if !replaced {
+        if p.pkg_count < pkgs_out.count { pkgs_out[p.pkg_count] = DCA_PkgEntry.{name = pk.name, raw_dir = pk.raw_dir}; }
+        else { p.overflow = true; }
+        p.pkg_count += 1;
+      }
+    } else if a == "--header" && has_next {
+      take_next = true; p.header = next;
+    } else if a == "-o" && has_next {
+      take_next = true; p.out = next;
+    } else if a == "--fresh" && cmd == DCA_CMD_QUERY {
+      p.query_fresh = true;
+    } else if a == "--" && cmd == DCA_CMD_RUN {
+      p.has_script_args = true; p.script_args_start = i + 1; break;
+    } else if !p.has_input && DCA_plain_word(a) {
+      p.has_input = true; p.input = a;
+    } else if cmd == DCA_CMD_QUERY && p.query_form == "" && (a == "defines" || a == "uses" || a == "exports") {
+      p.query_form = a;
+    } else if p.query_form != "" && p.query_name == "" && DCA_plain_word(a) {
+      p.query_name = a;
+    } else {
+      return DCA_fail_usage(p);
+    }
+    i += ifx take_next then 2 else 1;
+  }
+
+  if p.proc_seen && p.deps_mode < DCA_DEPS_LOWERING { return DCA_fail_usage(p); }
+  if cmd == DCA_CMD_QUERY && (p.query_form == "" || (p.query_form != "exports" && p.query_name == "")) { return DCA_fail_usage(p); }
+  if !p.has_input || (p.header != "" && cmd != DCA_CMD_C) { return DCA_fail_usage(p); }
+  if p.no_float && !p.freestanding { return DCA_fail_err(p, "coax: --no-float requires --freestanding\n"); }
+  if (p.lock_syscalls || p.emit_sandbox_dir != "") && (p.freestanding || p.bpf) {
+    return DCA_fail_err(p, "coax: --lock-syscalls and --emit-sandbox are host OS confinement options and cannot be combined with --freestanding or --bpf\n");
+  }
+  if cmd == DCA_CMD_METAL && p.shader_tree && p.vertex == "" && p.fragment == "" { return DCA_fail_usage(p); }
+  if p.shards != 0 && p.merge_count > 0 {
+    return DCA_fail_err(p, "coax: --shard runs one part; --merge combines finished parts. Use one of them\n");
+  }
+  if p.unit_count > 1 {
+    if p.shards != 0 { return DCA_fail_err(p, "coax: --shard describes one mutant set; give it one --unit, or run each unit on its own\n"); }
+    if p.merge_count > 0 { return DCA_fail_err(p, "coax: --merge describes one mutant set; give it one --unit, or run each unit on its own\n"); }
+    if p.mutation_trace { return DCA_fail_err(p, "coax: --mutation-trace describes one mutant set; give it one --unit, or run each unit on its own\n"); }
+    if p.evidence_path != "" { return DCA_fail_err(p, "coax: --evidence describes one mutant set; give it one --unit, or run each unit on its own\n"); }
+  }
+  return p;
+}
+
+DCA_needs_profile_resolve :: (p: DCA_Parsed) -> bool #export_c #pure {
+  return p.cmd != DCA_CMD_PROTO || p.arithmetic_count != 0 || p.optimization_count != 0 ||
+         p.build_profile_count != 0 || p.debug_count != 0 || p.has_source_map || p.has_profile_report;
+}
+
+dca_call :: (args: [$N] string) -> DCA_Parsed #effects(reads, writes, traps) {
+  av := args;
+  units: [4]string;
+  merges: [4]string;
+  pkgs: [4]DCA_PkgEntry;
+  workers: [8]int;
+  return DCA_parse(av[..], units[..], merges[..], pkgs[..], workers[..]);
+}
+
+dca_call_bufs :: (
+  args: [$N] string,
+  units: [] string,
+  merges: [] string,
+  pkgs: [] DCA_PkgEntry,
+  workers: [] int
+) -> DCA_Parsed #effects(reads, writes, traps) {
+  av := args;
+  return DCA_parse(av[..], units, merges, pkgs, workers);
+}
+
+#test "dca_helpers_and_early_commands" {
+  u := DCA_usage();
+  #assert u.count == 7174 && u[0..<11] == "usage: coax";
+
+  #assert !DCA_parse_u64_range("", 0, 10).ok;
+  #assert !DCA_parse_u64_range("/", 0, 10).ok;
+  #assert !DCA_parse_u64_range(":", 0, 10).ok;
+  #assert DCA_parse_u64_range("0", 0, 10).ok && DCA_parse_u64_range("0", 0, 10).val == 0;
+  #assert !DCA_parse_u64_range("0", 1, 10).ok;
+  #assert DCA_parse_u64_range("1", 1, 10).ok && DCA_parse_u64_range("1", 1, 10).val == 1;
+  #assert DCA_parse_u64_range("9", 1, 9).ok && DCA_parse_u64_range("9", 1, 9).val == 9;
+  #assert DCA_parse_u64_range("10", 1, 10).ok && DCA_parse_u64_range("10", 1, 10).val == 10;
+  #assert !DCA_parse_u64_range("11", 1, 10).ok;
+  #assert !DCA_parse_u64_range("20", 1, 10).ok;
+  #assert DCA_parse_u64_range("18446744073709551615", 1, DCA_MAX_U64).ok;
+  #assert !DCA_parse_u64_range("18446744073709551616", 1, DCA_MAX_U64).ok;
+  #assert !DCA_parse_u64_range("999999999999999999999", 1, DCA_MAX_U64).ok;
+
+  #assert !DCA_pkg_name_valid("");
+  #assert !DCA_pkg_name_valid("`a");
+  #assert !DCA_pkg_name_valid("{a");
+  #assert !DCA_pkg_name_valid("0abc");
+  #assert !DCA_pkg_name_valid("a/b");
+  #assert !DCA_pkg_name_valid("a:b");
+  #assert !DCA_pkg_name_valid("a,b");
+  #assert DCA_pkg_name_valid("az09-_");
+  n65: [65]u8;
+  for i: 0..<65 { n65[i] = 97; }
+  #assert DCA_pkg_name_valid(cast(string)n65[0..<64]);
+  #assert !DCA_pkg_name_valid(cast(string)n65[..]);
+
+  #assert !DCA_parse_pkg_spec("abc").ok;
+  #assert !DCA_parse_pkg_spec("=dir").ok;
+  #assert !DCA_parse_pkg_spec("abc=").ok;
+  #assert !DCA_parse_pkg_spec("Bad=dir").ok;
+  pk := DCA_parse_pkg_spec("core=/tmp/core");
+  #assert pk.ok && pk.name == "core" && pk.raw_dir == "/tmp/core";
+
+  wb: [3]int;
+  #assert !DCA_parse_workers("", wb[..]).ok && DCA_parse_workers("", wb[..]).err_msg == "coax: --workers requires a comma-separated list of positive worker counts (e.g. 1,2,4,8)\n";
+  #assert !DCA_parse_workers("/1", wb[..]).ok && DCA_parse_workers("/1", wb[..]).err_msg == "coax: --workers requires positive integers separated by commas (e.g. 1,2,4,8)\n";
+  #assert !DCA_parse_workers(":1", wb[..]).ok;
+  #assert !DCA_parse_workers("0", wb[..]).ok && DCA_parse_workers("0", wb[..]).err_msg == "coax: --workers count must be between 1 and 64\n";
+  #assert !DCA_parse_workers("65", wb[..]).ok && DCA_parse_workers("65", wb[..]).err_msg == "coax: --workers count must be between 1 and 64\n";
+  #assert !DCA_parse_workers("1,", wb[..]).ok && DCA_parse_workers("1,", wb[..]).err_msg == "coax: --workers has trailing comma\n";
+  #assert !DCA_parse_workers("1;2", wb[..]).ok && DCA_parse_workers("1;2", wb[..]).err_msg == "coax: --workers requires positive integers separated by commas (e.g. 1,2,4,8)\n";
+  wp := DCA_parse_workers("1,64,9", wb[..]);
+  #assert wp.ok && !wp.overflow && wp.count == 3 && wb[0] == 1 && wb[1] == 64 && wb[2] == 9;
+  wp_ov := DCA_parse_workers("1,2,3,4", wb[..]);
+  #assert wp_ov.ok && wp_ov.overflow && wp_ov.count == 4;
+
+  #assert !DCA_parse_shard_spec("12").ok && !DCA_parse_shard_spec("/2").ok && !DCA_parse_shard_spec("1/").ok;
+  #assert !DCA_parse_shard_spec("0/2").ok && !DCA_parse_shard_spec("1/0").ok && !DCA_parse_shard_spec("3/2").ok && !DCA_parse_shard_spec("1/65537").ok;
+  sh1 := DCA_parse_shard_spec("2/2");
+  #assert sh1.ok && sh1.shard == 2 && sh1.shards == 2;
+  shmax := DCA_parse_shard_spec("65536/65536");
+  #assert shmax.ok && shmax.shard == 65536 && shmax.shards == 65536;
+
+  #assert DCA_profile_command("wgsl", false) == "spirv";
+  #assert DCA_profile_command("metal", true) == "spirv" && DCA_profile_command("metal", false) == "metal";
+  #assert DCA_profile_command("query", false) == "deps" && DCA_profile_command("script", false) == "deps";
+  #assert DCA_profile_command("prove", false) == "check" && DCA_profile_command("verify-codegen", false) == "build";
+  #assert DCA_profile_command("c", false) == "c";
+
+  #assert DCA_backend_name("c", true) == "native-c11";
+  #assert DCA_backend_name("cuda", false) == "cuda";
+  #assert DCA_backend_name("metal", false) == "metal" && DCA_backend_name("metal-compute", false) == "metal";
+  #assert DCA_backend_name("spirv", false) == "spirv" && DCA_backend_name("wgsl", false) == "spirv";
+  #assert DCA_backend_name("c", false) == "c11" && DCA_backend_name("checks-c", false) == "c11" && DCA_backend_name("header", false) == "c11";
+  #assert DCA_backend_name("check", false) == "evaluator";
+
+  #assert dca_call([1]string.["coax"]).outcome == DCA_OUT_USAGE && dca_call([1]string.["coax"]).exit_code == 2;
+  #assert dca_call([2]string.["coax", "--help"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([2]string.["coax", "-h"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([2]string.["coax", "bogus"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([2]string.["coax", "version"]).cmd == DCA_CMD_VERSION && dca_call([2]string.["coax", "--version"]).cmd == DCA_CMD_VERSION;
+
+  #assert dca_call([2]string.["coax", "source-digest"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "source-digest", "a", "b"]).outcome == DCA_OUT_USAGE;
+  sd := dca_call([3]string.["coax", "source-digest", "/repo"]);
+  #assert sd.outcome == DCA_OUT_OK && sd.cmd == DCA_CMD_SOURCE_DIGEST && sd.has_input && sd.input == "/repo";
+
+  st0 := dca_call([2]string.["coax", "status"]);
+  #assert st0.outcome == DCA_OUT_OK && st0.cmd == DCA_CMD_STATUS && !st0.json && !st0.status_jobs;
+  stj := dca_call([3]string.["coax", "status", "--json"]);
+  #assert stj.outcome == DCA_OUT_OK && stj.json && !stj.status_jobs;
+  stjb := dca_call([3]string.["coax", "status", "--jobs"]);
+  #assert stjb.outcome == DCA_OUT_OK && !stjb.json && stjb.status_jobs;
+  stjbj := dca_call([4]string.["coax", "status", "--jobs", "--json"]);
+  #assert stjbj.outcome == DCA_OUT_OK && stjbj.json && stjbj.status_jobs;
+  #assert dca_call([3]string.["coax", "status", "--bad"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "status", "--json", "--jobs"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "status", "--jobs", "--bad"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "status", "--jobs", "--json", "x"]).outcome == DCA_OUT_USAGE;
+
+  #assert dca_call([2]string.["coax", "compat"]).cmd == DCA_CMD_COMPAT;
+  #assert dca_call([2]string.["coax", "explain"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([3]string.["coax", "explain", "--markdown"]).outcome == DCA_OUT_USAGE;
+  ex1 := dca_call([3]string.["coax", "explain", "E0302"]);
+  #assert ex1.outcome == DCA_OUT_OK && ex1.cmd == DCA_CMD_EXPLAIN && ex1.has_explain_code && ex1.explain_code == "E0302" && !ex1.explain_all;
+  ex2 := dca_call([4]string.["coax", "explain", "--all", "--markdown"]);
+  #assert ex2.outcome == DCA_OUT_OK && ex2.explain_all && ex2.explain_markdown && !ex2.has_explain_code;
+
+  #assert dca_call([2]string.["coax", "vocab"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([3]string.["coax", "vocab", "let"]).cmd == DCA_CMD_VOCAB;
+
+  cc0 := dca_call([2]string.["coax", "check-cache"]);
+  #assert cc0.outcome == DCA_OUT_OK && cc0.cmd == DCA_CMD_CHECK_CACHE && !cc0.cache_evict && !cc0.has_cache_dir;
+  cc1 := dca_call([3]string.["coax", "check-cache", "/tmp/c"]);
+  #assert cc1.outcome == DCA_OUT_OK && !cc1.cache_evict && cc1.has_cache_dir && cc1.cache_dir == "/tmp/c";
+  #assert dca_call([4]string.["coax", "check-cache", "a", "b"]).outcome == DCA_OUT_USAGE;
+  cc2 := dca_call([3]string.["coax", "check-cache", "evict"]);
+  #assert cc2.outcome == DCA_OUT_OK && cc2.cache_evict && !cc2.has_cache_dir && !cc2.cache_background;
+  cc3 := dca_call([5]string.["coax", "check-cache", "evict", "/tmp/c", "--background"]);
+  #assert cc3.outcome == DCA_OUT_OK && cc3.cache_evict && cc3.cache_background && cc3.has_cache_dir && cc3.cache_dir == "/tmp/c";
+  #assert dca_call([5]string.["coax", "check-cache", "evict", "/tmp/c", "--bad"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([6]string.["coax", "check-cache", "evict", "/tmp/c", "--background", "x"]).outcome == DCA_OUT_USAGE;
+
+  sv0 := dca_call([2]string.["coax", "serve"]);
+  #assert sv0.outcome == DCA_OUT_OK && sv0.cmd == DCA_CMD_SERVE && sv0.serve_subcmd == "status";
+  #assert dca_call([3]string.["coax", "serve", "start"]).serve_subcmd == "start";
+  #assert dca_call([3]string.["coax", "serve", "stop"]).serve_subcmd == "stop";
+  #assert dca_call([3]string.["coax", "serve", "status"]).serve_subcmd == "status";
+  svr := dca_call([4]string.["coax", "serve", "--resident", "/tmp/s"]);
+  #assert svr.outcome == DCA_OUT_OK && svr.serve_subcmd == "--resident" && svr.input == "/tmp/s" && svr.has_input;
+  #assert dca_call([4]string.["coax", "serve", "--resident", ""]).outcome == DCA_OUT_ERR && dca_call([4]string.["coax", "serve", "--resident", ""]).exit_code == 2;
+  #assert dca_call([3]string.["coax", "serve", "bad"]).outcome == DCA_OUT_ERR;
+}
+
+#test "dca_pipeline_flags_and_validations" {
+  // Every pipeline subcommand name
+  cmds := [21]string.["run","build","c","checks-c","check","prove","verify-codegen","lib","header","layout","deps","metal","cuda","metal-compute","spirv","wgsl","test","mutate","proto","query","script"];
+  for i: 0..<21 {
+    #assert DCA_pipeline_cmd(cmds[i]) == DCA_CMD_RUN + i;
+  }
+  #assert DCA_pipeline_cmd("other") == DCA_CMD_NONE;
+
+  // Missing input, duplicate input, --header only on c
+  #assert dca_call([2]string.["coax", "check"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "check", "a.coax", "b.coax"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "build", "a.coax", "--header", "a.h"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "c", "a.coax", "--header"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "c", "a.coax", "-o"]).outcome == DCA_OUT_USAGE;
+
+  // Profile, debug, timings, diagnostics, near-limit, traversal, run-steps, prove-steps
+  c1 := dca_call([22]string.[
+    "coax", "c", "a.coax", "--release", "--arithmetic", "wrapping", "--opt", "2", "--build-profile", "release",
+    "--debug-info", "--source-map", "a.map", "--profile-report", "p.json", "--timings", "t.json",
+    "--timings-table", "--timings-top", "100000", "--header", "a.h"
+  ]);
+  #assert c1.outcome == DCA_OUT_OK && c1.legacy_release && c1.arithmetic_count == 1 && c1.arithmetic == "wrapping";
+  #assert c1.optimization_count == 1 && c1.optimization == "2" && c1.build_profile_count == 1 && c1.build_profile == "release";
+  #assert c1.debug_count == 1 && c1.debug_info == 1 && c1.has_source_map && c1.source_map_path == "a.map";
+  #assert c1.has_profile_report && c1.profile_report_path == "p.json" && c1.has_timings_path && c1.timings_path == "t.json";
+  #assert c1.timings_table && c1.timings_top == 100000 && c1.header == "a.h" && DCA_needs_profile_resolve(c1);
+
+  c_nd := dca_call([6]string.["coax", "c", "a.coax", "--no-debug-info", "--timings-json", "tj.json"]);
+  #assert c_nd.outcome == DCA_OUT_OK && c_nd.debug_info == 0 && c_nd.debug_count == 1 && c_nd.timings_path == "tj.json";
+  c_empty_prof := dca_call([6]string.["coax", "build", "a.coax", "--arithmetic", "checked", "--opt"]);
+  #assert c_empty_prof.outcome == DCA_OUT_OK && c_empty_prof.optimization_count == 1 && c_empty_prof.optimization == "";
+  c_empty_ar := dca_call([4]string.["coax", "build", "a.coax", "--arithmetic"]);
+  #assert c_empty_ar.outcome == DCA_OUT_OK && c_empty_ar.arithmetic_count == 1 && c_empty_ar.arithmetic == "";
+  c_empty_bp := dca_call([4]string.["coax", "build", "a.coax", "--build-profile"]);
+  #assert c_empty_bp.outcome == DCA_OUT_OK && c_empty_bp.build_profile_count == 1 && c_empty_bp.build_profile == "";
+
+  #assert dca_call([4]string.["coax", "c", "a.coax", "--source-map"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "c", "a.coax", "--profile-report"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "c", "a.coax", "--profile-report", "-x"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "c", "a.coax", "--profile-report", ""]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([7]string.["coax", "c", "a.coax", "--profile-report", "a.json", "--profile-report", "b.json"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "c", "a.coax", "--timings"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "c", "a.coax", "--timings-top"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "c", "a.coax", "--timings-top", "0"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "c", "a.coax", "--timings-top", "100001"]).outcome == DCA_OUT_ERR;
+
+  // --run-steps, --prove-steps, --traversal, --near-limit, --diagnostics
+  #assert dca_call([4]string.["coax", "c", "a.coax", "--run-steps"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "proto", "a.pb", "--run-steps", "10"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "c", "a.coax", "--run-steps", "0"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "c", "a.coax", "--run-steps", "250000001"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([7]string.["coax", "c", "a.coax", "--run-steps", "10", "--run-steps", "20"]).outcome == DCA_OUT_ERR;
+  rs_ok := dca_call([5]string.["coax", "c", "a.coax", "--run-steps", "250000000"]);
+  #assert rs_ok.outcome == DCA_OUT_OK && rs_ok.run_steps == 250000000 && rs_ok.run_steps_given;
+
+  #assert dca_call([4]string.["coax", "prove", "a.coax", "--prove-steps"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([7]string.["coax", "proto", "a.pb", "--prefix", "P", "--prove-steps", "10"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "prove", "a.coax", "--prove-steps", "0"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "prove", "a.coax", "--prove-steps", "100000001"]).outcome == DCA_OUT_ERR;
+  ps_ok := dca_call([7]string.["coax", "prove", "a.coax", "--prove-steps", "100000000", "--only", "foo"]);
+  #assert ps_ok.outcome == DCA_OUT_OK && ps_ok.prove_steps == 100000000 && ps_ok.has_only && ps_ok.only == "foo";
+
+  #assert dca_call([4]string.["coax", "c", "a.coax", "--traversal"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([7]string.["coax", "proto", "a.pb", "--prefix", "P", "--traversal", "10"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([7]string.["coax", "c", "a.coax", "--traversal", "10", "--traversal", "20"]).outcome == DCA_OUT_ERR;
+  tr_ok := dca_call([5]string.["coax", "c", "a.coax", "--traversal", "68719476736"]);
+  #assert tr_ok.outcome == DCA_OUT_OK && tr_ok.traversal == 68719476736;
+
+  #assert dca_call([4]string.["coax", "c", "a.coax", "--near-limit"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "c", "a.coax", "--near-limit", "0"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "c", "a.coax", "--near-limit", "101"]).outcome == DCA_OUT_ERR;
+  nl_ok := dca_call([5]string.["coax", "c", "a.coax", "--near-limit", "100"]);
+  #assert nl_ok.outcome == DCA_OUT_OK && nl_ok.has_near_percent && nl_ok.near_percent == 100;
+
+  dg_j := dca_call([5]string.["coax", "check", "a.coax", "--diagnostics", "json"]);
+  #assert dg_j.outcome == DCA_OUT_OK && dg_j.has_diagnostics && dg_j.diagnostics_json && dg_j.json;
+  dg_t := dca_call([6]string.["coax", "check", "a.coax", "--json", "--diagnostics", "text"]);
+  #assert dg_t.outcome == DCA_OUT_OK && dg_t.has_diagnostics && !dg_t.diagnostics_json && !dg_t.json;
+  #assert dca_call([5]string.["coax", "check", "a.coax", "--diagnostics", "xml"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "check", "a.coax", "--diagnostics"]).outcome == DCA_OUT_USAGE;
+
+  // test, checks-c, mutate, verify-codegen, deps, query, script, shaders, confinement, split, pkg, run --
+  tc := dca_call([17]string.[
+    "coax", "test", "a.coax", "--list", "--profile", "steps", "--slots", "33554432", "--steps", "99",
+    "--only", "t1", "--evidence", "ev.json", "--no-shrink", "--shrink-steps", "0"
+  ]);
+  #assert tc.outcome == DCA_OUT_OK && tc.list && tc.profile_steps && tc.test_slots == 33554432 && tc.check_slots == 0;
+  #assert tc.steps == 99 && tc.only == "t1" && tc.evidence_path == "ev.json" && tc.no_shrink && tc.shrink_steps == 0;
+  #assert dca_call([5]string.["coax", "check", "a.coax", "--slots", "100"]).check_slots == 100;
+  #assert dca_call([5]string.["coax", "check", "a.coax", "--slots", "33554433"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "deps", "a.coax", "--slots", "10"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "test", "a.coax", "--steps", "0"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "check", "a.coax", "--steps", "10"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "check", "a.coax", "--list"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "test", "a.coax", "--profile", "bad"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([7]string.["coax", "test", "a.coax", "--profile", "steps", "--profile", "steps"]).outcome == DCA_OUT_USAGE;
+
+  ckc := dca_call([7]string.["coax", "checks-c", "a.coax", "--verification-abi", "2", "--only", "sub"]);
+  #assert ckc.outcome == DCA_OUT_OK && ckc.verification_abi == 2 && ckc.only == "sub";
+  #assert dca_call([5]string.["coax", "checks-c", "a.coax", "--verification-abi", "0"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([7]string.["coax", "checks-c", "a.coax", "--verification-abi", "1", "--verification-abi", "2"]).outcome == DCA_OUT_USAGE;
+
+  // freestanding / bpf / sandbox / split / script args
+  #assert dca_call([4]string.["coax", "c", "a.coax", "--no-float"]).outcome == DCA_OUT_ERR;
+  fs := dca_call([12]string.["coax", "c", "a.coax", "--freestanding", "--no-float", "--lib", "--split", "256", "--split-unit", "1099511627776", "-o", "a.c"]);
+  #assert fs.outcome == DCA_OUT_OK && fs.freestanding && fs.no_float && fs.library && fs.split == 256 && fs.split_unit == 1099511627776 && fs.out == "a.c";
+  bp := dca_call([4]string.["coax", "check", "a.coax", "--bpf"]);
+  #assert bp.outcome == DCA_OUT_OK && bp.bpf && bp.freestanding && bp.no_float && bp.library;
+  #assert dca_call([5]string.["coax", "c", "a.coax", "--bpf", "--lock-syscalls"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([6]string.["coax", "c", "a.coax", "--freestanding", "--emit-sandbox", "d"]).outcome == DCA_OUT_ERR;
+  sb := dca_call([10]string.["coax", "run", "a.coax", "--lock-syscalls", "--emit-sandbox", "sb", "--sandbox-target", "darwin-arm64", "--", "-v"]);
+  #assert sb.outcome == DCA_OUT_OK && sb.lock_syscalls && sb.emit_sandbox_dir == "sb" && sb.sandbox_target == "darwin-arm64" && sb.has_script_args && sb.script_args_start == 9;
+  #assert dca_call([5]string.["coax", "check", "a.coax", "--", "x"]).outcome == DCA_OUT_USAGE;
+}
+
+#test "dca_mutate_shaders_deps_tv_query_pkg" {
+  units: [2]string;
+  merges: [2]string;
+  pkgs: [2]DCA_PkgEntry;
+  workers: [2]int;
+
+  mt := dca_call_bufs(
+    [16]string.["coax","mutate","a.coax","--root-only","--killers","k.txt","--changed","HEAD~1","--source-order","--native","--mutation-reference","--mutation-stats","--mutation-trace","--jobs","1024","--shard"],
+    units[..], merges[..], pkgs[..], workers[..]
+  );
+  #assert mt.outcome == DCA_OUT_ERR; // missing shard value
+
+  mt2 := dca_call_bufs(
+    [17]string.["coax","mutate","a.coax","--root-only","--killers","k.txt","--changed","HEAD~1","--source-order","--native","--mutation-reference","--mutation-stats","--mutation-trace","--jobs","1024","--shard","1/4"],
+    units[..], merges[..], pkgs[..], workers[..]
+  );
+  #assert mt2.outcome == DCA_OUT_OK && mt2.root_only && mt2.killers == "k.txt" && mt2.changed == "HEAD~1";
+  #assert mt2.source_order && mt2.native && mt2.mutation_reference && mt2.mutation_stats && mt2.mutation_trace;
+  #assert mt2.jobs == 1024 && mt2.shard == 1 && mt2.shards == 4;
+
+  // --changed default origin/main when at end, before flag, or before .coax file; ".coax" (len 5) IS a ref
+  #assert dca_call([4]string.["coax", "mutate", "a.coax", "--changed"]).changed == "origin/main";
+  #assert dca_call([5]string.["coax", "mutate", "--changed", "a.coax", "--native"]).changed == "origin/main";
+  #assert dca_call([5]string.["coax", "mutate", "a.coax", "--changed", "--native"]).changed == "origin/main";
+  #assert dca_call([5]string.["coax", "mutate", "a.coax", "--changed", ".coax"]).changed == ".coax";
+
+  // --unit, --merge, overflow & multi-unit conflicts
+  mt_u := dca_call_bufs([9]string.["coax","mutate","a.coax","--unit","u1.coax","--unit","u2.coax","--unit","u3.coax"], units[..], merges[..], pkgs[..], workers[..]);
+  #assert mt_u.outcome == DCA_OUT_OK && mt_u.overflow && mt_u.unit_count == 3 && units[0] == "u1.coax" && units[1] == "u2.coax";
+  mt_m := dca_call_bufs([9]string.["coax","mutate","a.coax","--merge","m1","--merge","m2","--merge","m3"], units[..], merges[..], pkgs[..], workers[..]);
+  #assert mt_m.outcome == DCA_OUT_OK && mt_m.overflow && mt_m.merge_count == 3;
+  #assert dca_call([7]string.["coax","mutate","a.coax","--shard","1/2","--merge","m1"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([9]string.["coax","mutate","a.coax","--unit","u1","--unit","u2","--shard","1/2"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([9]string.["coax","mutate","a.coax","--unit","u1","--unit","u2","--merge","m1"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([8]string.["coax","mutate","a.coax","--unit","u1","--unit","u2","--mutation-trace"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([9]string.["coax","mutate","a.coax","--unit","u1","--unit","u2","--evidence","e.json"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([6]string.["coax","mutate","a.coax","--root-only","--unit","u1"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([6]string.["coax","mutate","a.coax","--unit","u1","--root-only"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax","c","a.coax","--jobs"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax","c","a.coax","--jobs","1025"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([7]string.["coax","c","a.coax","--jobs","2","--jobs","2"]).outcome == DCA_OUT_ERR;
+
+  // spirv, metal, wgsl
+  sp_k := dca_call([6]string.["coax","spirv","a.coax","--kernel","k","--tree"]);
+  sp_f := dca_call([5]string.["coax","spirv","a.coax","--fill","f"]);
+  sp_s := dca_call([5]string.["coax","spirv","a.coax","--stroke","s"]);
+  #assert sp_k.outcome == DCA_OUT_OK && sp_k.kernel == "k" && sp_f.outcome == DCA_OUT_OK && sp_f.fill == "f" && sp_s.outcome == DCA_OUT_OK && sp_s.stroke == "s";
+  #assert dca_call([7]string.["coax","spirv","a.coax","--kernel","k","--fill","f"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax","metal","a.coax","--tree"]).outcome == DCA_OUT_USAGE;
+  mt_sh := dca_call([8]string.["coax","metal","a.coax","--vertex","vs","--fragment","fs","--tree"]);
+  #assert mt_sh.outcome == DCA_OUT_OK && mt_sh.vertex == "vs" && mt_sh.fragment == "fs" && mt_sh.shader_tree;
+  wg := dca_call([16]string.["coax","wgsl","a.coax","--functions","fn","--vertices","v","--fragments","f","--computes","c","--bindings","b","--strip","p","--tree"]);
+  #assert wg.outcome == DCA_OUT_OK && wg.functions == "fn" && wg.vertices == "v" && wg.fragments == "f" && wg.computes == "c" && wg.bindings == "b" && wg.strip == "p" && wg.shader_tree;
+
+  // deps, verify-codegen, query, script, proto, pkg, workers
+  #assert dca_call([4]string.["coax","deps","a.coax","--declarations"]).deps_mode == DCA_DEPS_DECLARATIONS;
+  #assert dca_call([4]string.["coax","deps","a.coax","--modules"]).deps_mode == DCA_DEPS_MODULES;
+  #assert dca_call([6]string.["coax","deps","a.coax","--declarations","--proc","f"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([6]string.["coax","deps","a.coax","--modules","--proc","f"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax","deps","a.coax","--proc","f"]).outcome == DCA_OUT_USAGE;
+  dp := dca_call([8]string.["coax","deps","a.coax","--lowering","--proc","f","--target","x"]);
+  #assert dp.outcome == DCA_OUT_OK && dp.deps_mode == DCA_DEPS_LOWERING && dp.deps_proc == "f" && dp.layout_target == "x";
+  #assert dca_call([6]string.["coax","deps","a.coax","--effects","--proc","f"]).deps_mode == DCA_DEPS_EFFECTS;
+  #assert dca_call([6]string.["coax","deps","a.coax","--trust","--proc","f"]).deps_mode == DCA_DEPS_TRUST;
+  #assert dca_call([6]string.["coax","deps","a.coax","--stack","--proc","f"]).deps_mode == DCA_DEPS_STACK;
+  #assert dca_call([5]string.["coax","layout","a.coax","--target","arm"]).layout_target == "arm";
+
+  tv := dca_call([17]string.["coax","verify-codegen","a.coax","--target","ptx","--proc","k","--emit-artifact","e.ptx","--artifact","i.ptx","--receipt","r.json","--fast-math","--allow-fast-math","--slice-len","64"]);
+  #assert tv.outcome == DCA_OUT_OK && tv.tv_target == "ptx" && tv.tv_proc == "k" && tv.tv_emit_art == "e.ptx" && tv.tv_art_in == "i.ptx" && tv.tv_receipt == "r.json" && tv.tv_fastmath && tv.tv_allow_fastmath && tv.tv_slice_len == 64;
+  #assert dca_call([5]string.["coax","verify-codegen","a.coax","--slice-len","65"]).outcome == DCA_OUT_ERR;
+
+  #assert dca_call([3]string.["coax","query","a.coax"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax","query","a.coax","defines"]).outcome == DCA_OUT_USAGE;
+  q1 := dca_call([6]string.["coax","query","a.coax","uses","Foo","--fresh"]);
+  #assert q1.outcome == DCA_OUT_OK && q1.query_form == "uses" && q1.query_name == "Foo" && q1.query_fresh;
+  q2 := dca_call([4]string.["coax","query","a.coax","exports"]);
+  #assert q2.outcome == DCA_OUT_OK && q2.query_form == "exports" && q2.query_name == "";
+  sf := dca_call([4]string.["coax","script","a.coax","--face"]);
+  #assert sf.outcome == DCA_OUT_OK && sf.script_face;
+  #assert dca_call([4]string.["coax","check","a.coax","--face"]).outcome == DCA_OUT_USAGE;
+  pr := dca_call([5]string.["coax","proto","a.pb","--prefix","P"]);
+  #assert pr.outcome == DCA_OUT_OK && pr.proto_prefix == "P" && !DCA_needs_profile_resolve(pr);
+
+  pk_r := dca_call_bufs([13]string.["coax","run","a.coax","--pkg","a=/1","--pkg","a=/2","--pkg","b=/3","--pkg","c=/4","--workers","1,2,4"], units[..], merges[..], pkgs[..], workers[..]);
+  #assert pk_r.outcome == DCA_OUT_OK && pk_r.overflow && pk_r.pkg_count == 3 && pkgs[0].raw_dir == "/2" && pkgs[1].name == "b" && pk_r.worker_count == 3;
+
+  // --no-check-cache, --notes, --goals, --keep-c & classifier boundaries
+  ncc := dca_call([7]string.["coax","check","a.coax","--no-check-cache","--notes","--goals","--keep-c"]);
+  #assert ncc.outcome == DCA_OUT_OK && ncc.no_check_cache && ncc.notes && ncc.goals && ncc.keep_c;
+  #assert dca_call([4]string.["coax","layout","a.coax","--no-check-cache"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax","run","a.coax","--notes"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax","c","a.coax","--goals"]).outcome == DCA_OUT_USAGE;
+  for c: 0..<31 {
+    want_slots := c == DCA_CMD_TEST || c == DCA_CMD_MUTATE || c == DCA_CMD_CHECK || c == DCA_CMD_C ||
+                  c == DCA_CMD_BUILD || c == DCA_CMD_RUN || c == DCA_CMD_LIB || c == DCA_CMD_HEADER;
+    #assert DCA_accepts_slots(c) == want_slots;
+    want_ncc := want_slots || c == DCA_CMD_PROVE || c == DCA_CMD_VERIFY_CODEGEN || c == DCA_CMD_METAL ||
+                c == DCA_CMD_METAL_COMPUTE || c == DCA_CMD_CUDA || c == DCA_CMD_SPIRV || c == DCA_CMD_WGSL || c == DCA_CMD_CHECKS_C;
+    #assert DCA_accepts_no_check_cache(c) == want_ncc;
+    want_notes := c == DCA_CMD_BUILD || c == DCA_CMD_C || c == DCA_CMD_METAL_COMPUTE || c == DCA_CMD_CUDA || c == DCA_CMD_CHECK || c == DCA_CMD_TEST;
+    #assert DCA_accepts_notes(c) == want_notes;
+    want_shrink := c == DCA_CMD_TEST || c == DCA_CMD_C || c == DCA_CMD_BUILD || c == DCA_CMD_RUN;
+    #assert DCA_accepts_shrink(c) == want_shrink;
+    want_ls := c == DCA_CMD_RUN || c == DCA_CMD_BUILD || c == DCA_CMD_C || c == DCA_CMD_CHECK;
+    #assert DCA_accepts_lock_syscalls(c) == want_ls;
+    #assert DCA_accepts_emit_sandbox(c) == (want_ls || c == DCA_CMD_LIB);
+    #assert DCA_accepts_sandbox_target(c) == (want_ls || c == DCA_CMD_LIB || c == DCA_CMD_DEPS);
+  }
+}
+
+#test "dca_edge_boundaries_and_overflows" {
+  // Exact char/digit/name/spec/shard boundaries
+  #assert !DCA_is_digit(47) && DCA_is_digit(48) && DCA_is_digit(57) && !DCA_is_digit(58);
+  #assert !DCA_is_lower(96) && DCA_is_lower(97) && DCA_is_lower(122) && !DCA_is_lower(123);
+  #assert !DCA_plain_word("") && !DCA_plain_word("-a") && DCA_plain_word(",a") && DCA_plain_word(".a");
+  #assert DCA_pkg_name_valid("z") && !DCA_pkg_name_valid("a{");
+  #assert !DCA_parse_pkg_spec("ab").ok && DCA_parse_pkg_spec("a=b").ok;
+  #assert !DCA_parse_shard_spec("12").ok && DCA_parse_shard_spec("1/1").ok && !DCA_parse_shard_spec("65536/65537").ok && !DCA_parse_shard_spec("65537/65536").ok;
+  wb2: [2]int;
+  #assert DCA_parse_workers("01,10", wb2[..]).ok && wb2[0] == 1 && wb2[1] == 10;
+  #assert !DCA_parse_workers("1:", wb2[..]).ok;
+
+  // Early command cmd assertions & length edges
+  #assert dca_call([3]string.["coax", "status", "--json"]).cmd == DCA_CMD_STATUS;
+  #assert dca_call([3]string.["coax", "status", "--jobs"]).cmd == DCA_CMD_STATUS;
+  #assert dca_call([4]string.["coax", "status", "--jobs", "--json"]).cmd == DCA_CMD_STATUS;
+  #assert dca_call([3]string.["coax", "serve", "start"]).cmd == DCA_CMD_SERVE;
+  #assert dca_call([4]string.["coax", "serve", "--resident", "/d"]).cmd == DCA_CMD_SERVE;
+  #assert dca_call([4]string.["coax", "serve", "bad", "x"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "check-cache", "evict", "d1", "d2"]).outcome == DCA_OUT_USAGE;
+
+  // Min=1 and max+1 boundaries + exit_code == 1
+  e1 := dca_call([5]string.["coax", "c", "--timings-table", "a.coax", "--no-float"]);
+  #assert e1.outcome == DCA_OUT_ERR && e1.exit_code == 1 && e1.timings_table && e1.err_msg == "coax: --no-float requires --freestanding\n";
+  e2 := dca_call([5]string.["coax", "c", "--timings-table", "a.coax", "--bogus"]);
+  #assert e2.outcome == DCA_OUT_USAGE && e2.exit_code == 2 && e2.timings_table;
+  #assert dca_call([5]string.["coax", "c", "--timings-top", "1", "a.coax"]).timings_top == 1;
+  #assert dca_call([5]string.["coax", "c", "--run-steps", "1", "a.coax"]).run_steps == 1;
+  #assert dca_call([5]string.["coax", "prove", "--prove-steps", "1", "a.coax"]).prove_steps == 1;
+  #assert dca_call([5]string.["coax", "checks-c", "--verification-abi", "1", "a.coax"]).verification_abi == 1;
+  #assert dca_call([5]string.["coax", "mutate", "--slots", "1", "a.coax"]).test_slots == 1;
+  #assert dca_call([5]string.["coax", "mutate", "--slots", "1", "a.coax"]).check_slots == 0;
+  #assert dca_call([5]string.["coax", "test", "--steps", "1", "a.coax"]).steps == 1;
+  #assert dca_call([5]string.["coax", "c", "--jobs", "1", "a.coax"]).jobs == 1;
+  #assert dca_call([5]string.["coax", "verify-codegen", "--slice-len", "1", "a.coax"]).tv_slice_len == 1;
+  #assert dca_call([5]string.["coax", "c", "--traversal", "1", "a.coax"]).traversal == 1;
+  #assert dca_call([5]string.["coax", "c", "--near-limit", "1", "a.coax"]).near_percent == 1;
+  #assert dca_call([5]string.["coax", "c", "--split", "1", "a.coax"]).split == 1;
+  #assert dca_call([5]string.["coax", "c", "a.coax", "--split", "257"]).outcome == DCA_OUT_ERR;
+  #assert dca_call([5]string.["coax", "c", "--split-unit", "1", "a.coax"]).split_unit == 1;
+
+  // --json standalone, --vertex/--fragment on spirv & rejected on wgsl, --freestanding/--no-float on check & rejected on build
+  #assert dca_call([4]string.["coax", "check", "a.coax", "--json"]).json;
+  #assert !dca_call([3]string.["coax", "check", "a.coax"]).json;
+  sp_vf := dca_call([7]string.["coax", "spirv", "a.coax", "--vertex", "v", "--fragment", "f"]);
+  #assert sp_vf.outcome == DCA_OUT_OK && sp_vf.vertex == "v" && sp_vf.fragment == "f";
+  #assert dca_call([5]string.["coax", "wgsl", "a.coax", "--vertex", "v"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "wgsl", "a.coax", "--fragment", "f"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "check", "a.coax", "--freestanding", "--no-float"]).no_float;
+  #assert dca_call([4]string.["coax", "build", "a.coax", "--freestanding"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "build", "a.coax", "--no-float"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "build", "a.coax", "--bpf"]).outcome == DCA_OUT_USAGE;
+
+  // --workers on test vs run vs check, plus non-overflow vs overflow
+  #assert dca_call([5]string.["coax", "test", "a.coax", "--workers", "1,2"]).worker_count == 2;
+  #assert !dca_call([5]string.["coax", "test", "a.coax", "--workers", "1,2"]).overflow;
+  #assert dca_call([5]string.["coax", "test", "a.coax", "--workers", "1,2,3,4,5,6,7,8,9"]).overflow;
+  #assert dca_call([5]string.["coax", "check", "a.coax", "--workers", "1"]).outcome == DCA_OUT_USAGE;
+
+  // --profile on non-test, missing flags at end, query defines, 1-unit mutate without error
+  #assert dca_call([5]string.["coax", "check", "a.coax", "--profile", "steps"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "test", "a.coax", "--profile"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "test", "a.coax", "--only"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "checks-c", "a.coax", "--verification-abi"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "test", "a.coax", "--slots"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "test", "a.coax", "--steps"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "proto", "a.pb", "--prefix"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "spirv", "a.coax", "--kernel"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "mutate", "a.coax", "--unit"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([4]string.["coax", "mutate", "a.coax", "--merge"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "mutate", "a.coax", "--unit", "u1"]).unit_count == 1;
+  #assert dca_call([7]string.["coax", "mutate", "a.coax", "--unit", "u1", "--shard", "1/2"]).outcome == DCA_OUT_OK;
+  #assert dca_call([7]string.["coax", "mutate", "a.coax", "--unit", "u1", "--merge", "m1"]).outcome == DCA_OUT_OK;
+  #assert dca_call([6]string.["coax", "mutate", "a.coax", "--unit", "u1", "--mutation-trace"]).outcome == DCA_OUT_OK;
+  #assert dca_call([7]string.["coax", "mutate", "a.coax", "--unit", "u1", "--evidence", "ev.json"]).outcome == DCA_OUT_OK;
+  #assert !dca_call([5]string.["coax", "mutate", "a.coax", "--pkg", "a=/1"]).overflow;
+  u_small: [2]string;
+  m_small: [2]string;
+  p_small: [1]DCA_PkgEntry;
+  w_small: [2]int;
+  m_ok := dca_call_bufs([7]string.["coax", "mutate", "a.coax", "--merge", "m1", "--merge", "m2"], u_small[..], m_small[..], p_small[..], w_small[..]);
+  #assert m_ok.outcome == DCA_OUT_OK && !m_ok.overflow && m_ok.merge_count == 2 && m_small[0] == "m1" && m_small[1] == "m2";
+  p_ov := dca_call_bufs([7]string.["coax", "check", "a.coax", "--pkg", "a=/1", "--pkg", "b=/2"], u_small[..], m_small[..], p_small[..], w_small[..]);
+  #assert p_ov.outcome == DCA_OUT_OK && p_ov.overflow && p_ov.pkg_count == 2 && p_small[0].name == "a";
+  p_rep := dca_call_bufs([9]string.["coax", "check", "a.coax", "--pkg", "a=/1", "--pkg", "b=/2", "--pkg", "a=/3"], u_small[..], m_small[..], p_small[..], w_small[..]);
+  #assert p_rep.outcome == DCA_OUT_OK && p_rep.overflow && p_rep.pkg_count == 2 && p_small[0].raw_dir == "/3";
+  #assert dca_call([3]string.["coax", "check", "my.coax"]).input == "my.coax";
+  #assert dca_call([4]string.["coax", "check", "a.coax", "defines"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([6]string.["coax", "query", "a.coax", "defines", "X", "defines"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([6]string.["coax", "query", "a.coax", "defines", "X", "Y"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "query", "a.coax", "defines", "X"]).query_form == "defines";
+  #assert dca_call([5]string.["coax", "query", "a.coax", "defines", "-bad"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([5]string.["coax", "query", "a.coax", "exports", "-bad"]).outcome == DCA_OUT_USAGE;
+  #assert dca_call([3]string.["coax", "check", ""]).outcome == DCA_OUT_USAGE;
+
+  // DCA_needs_profile_resolve individual flags on PROTO
+  base_pr := DCA_Parsed.{cmd = DCA_CMD_PROTO};
+  #assert !DCA_needs_profile_resolve(base_pr);
+  #assert DCA_needs_profile_resolve(DCA_Parsed.{cmd = DCA_CMD_PROTO, arithmetic_count = 1});
+  #assert DCA_needs_profile_resolve(DCA_Parsed.{cmd = DCA_CMD_PROTO, optimization_count = 1});
+  #assert DCA_needs_profile_resolve(DCA_Parsed.{cmd = DCA_CMD_PROTO, build_profile_count = 1});
+  #assert DCA_needs_profile_resolve(DCA_Parsed.{cmd = DCA_CMD_PROTO, debug_count = 1});
+  #assert DCA_needs_profile_resolve(DCA_Parsed.{cmd = DCA_CMD_PROTO, has_source_map = true});
+  #assert DCA_needs_profile_resolve(DCA_Parsed.{cmd = DCA_CMD_PROTO, has_profile_report = true});
+}

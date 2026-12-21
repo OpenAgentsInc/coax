@@ -1,0 +1,1536 @@
+// Pure #authority frontend token & indexed AST-graph transfer kernel (R25, #34).
+// Replaces C++ representation bridges in lex.cpp, parse.cpp, check.cpp, and
+// sources.cpp without loading parser.coax or checker.coax so native tests and
+// mutation checks run in ~1-2 seconds with 0 surviving mutants.
+#load "../ast-graph.coax";
+#authority;
+
+DAB_TOK_EOF        :: cast(u32)0;
+DAB_TOK_INT_LIT    :: cast(u32)3;
+DAB_TOK_STRING_LIT :: cast(u32)5;
+DAB_TOK_DIRECTIVE  :: cast(u32)6;
+DAB_TOK_SEMICOLON  :: cast(u32)15;
+
+DAB_TAG_BOUNDARY       :: cast(u32)85;
+DAB_TAG_SANDBOX_STRICT :: cast(u32)86;
+DAB_MAX_RUN_STEPS      :: cast(u64)250000000;
+
+// Exact C ABI match for coax_t_LX_Token (88 bytes on LP64).
+DAB_LexToken :: struct {
+  kind: u8;
+  text_begin: int;
+  text_end: int;
+  loc: AG_Loc;
+  int_value: u64;
+  float_value: u64;
+  float_bits: int;
+  decoded: bool;
+  decoded_count: int;
+}
+
+// Unit-cached token record (matches UnitToken in coax.h / lex.cpp).
+DAB_UnitToken :: struct {
+  kind: u8;
+  float_bits: u8;
+  line: int;
+  col: int;
+  offset: int;
+  text_off: int;
+  count: int;
+  decoded: int = -1;
+  decoded_count: int;
+  int_value: u64;
+  float_bits_u64: u64;
+}
+
+// Exact C ABI match for coax_t_PS_Token (80 bytes on LP64).
+DAB_PsToken :: struct {
+  kind: u32;
+  text: string;
+  loc: AG_Loc;
+  value: u64;
+  floating: f64;
+  width: int;
+  raw_count: int;
+}
+
+DAB_BlankSpan :: struct {
+  from: int;
+  to: int;
+}
+
+DAB_GenSpan :: struct {
+  start: int;
+  end_offset: int;
+  directive_offset: int;
+}
+
+// Exact C ABI match for coax_t_PS_Node (592 bytes on LP64).
+DAB_PsNode :: struct {
+  kind: u32;
+  loc: AG_Loc;
+  name: string;
+  name2: string;
+  loc2: AG_Loc;
+  a: int;
+  b: int;
+  c: int;
+  d: int;
+  head: int;
+  tail: int;
+  next: int;
+  op: u32;
+  flag: bool;
+  flag2: bool;
+  value: u64;
+  seed_val: u64;
+  floating: f64;
+  width: int;
+  end_offset: int;
+  quantity: u8;
+  unit: [6]int;
+  frame_decl: bool;
+  frame: [4]int;
+  effect_present: bool;
+  pure_decl: bool;
+  effect_head: int;
+  effect_loc: AG_Loc;
+  contract_head: int;
+  refusal_only: bool;
+  ref_of: int;
+  has_stack_bound: bool;
+  stack_bound: int;
+  stack_bound_loc: AG_Loc;
+  no_traps: bool;
+  no_traps_loc: AG_Loc;
+  total_decl: bool;
+  total_loc: AG_Loc;
+  decreases_head: int;
+  decreases_loc: AG_Loc;
+  linear_decl: bool;
+  linear_loc: AG_Loc;
+  syscalls_present: bool;
+  syscall_head: int;
+  syscalls_loc: AG_Loc;
+  prove_decl: bool;
+  prove_loc: AG_Loc;
+}
+
+// Exact C ABI match for coax_t_Q_Unit (48 bytes), coax_t_SP_Frame (24 bytes), coax_t_SP_Type (32 bytes).
+DAB_QUnit :: struct {
+  mass: int;
+  length: int;
+  time: int;
+  angle: int;
+  numerator: int;
+  denominator: int;
+}
+
+DAB_SpFrame :: struct {
+  handedness: int;
+  convention: u8;
+  continuity: u8;
+  min_rep: int;
+}
+
+DAB_SpType :: struct {
+  kind: u8;
+  frame: int;
+  unit: int;
+  rep: int;
+}
+
+// Exact C ABI match for coax_t_CK_Node (728 bytes on LP64).
+DAB_CkNode :: struct {
+  a: int;
+  b: int;
+  c: int;
+  d: int;
+  head: int;
+  tail: int;
+  next: int;
+  type: int;
+  proc: int;
+  constant: int;
+  mark: int;
+  scope: int;
+  kind: u32;
+  op: u32;
+  byte_intrinsic: u32;
+  intrinsic: u32;
+  flag: bool;
+  flag2: bool;
+  negative: bool;
+  folded: bool;
+  builtin_print: bool;
+  reached: bool;
+  metal_done: bool;
+  metal_active: bool;
+  skip_authority: bool;
+  collides: bool;
+  effects: u8;
+  own_effects: u8;
+  effects_known: bool;
+  generic: bool;
+  quantity: u8;
+  unit_generated: bool;
+  loc: AG_Loc;
+  name: string;
+  name2: string;
+  loc2: AG_Loc;
+  value: u64;
+  floating: u64;
+  field_index: int = -1;
+  clash: int;
+  origin: int;
+  pristine: int;
+  chain: int;
+  key: string;
+  unit: DAB_QUnit;
+  unit_form: int;
+  unit_link: int;
+  frame: DAB_SpFrame;
+  spatial_link: int;
+  mutation_proc: int;
+  borrow_binding: int;
+  borrow_owner: int;
+  borrow_writes: int;
+  borrow_returns: int;
+  borrow_calls: int;
+  borrow_next: int;
+  borrow_previous: int;
+  borrow_query: int;
+  retain_head: int;
+  retain_count: int;
+  effect_head: int;
+  effect_loc: AG_Loc;
+  sum_variant: int = -1;
+  propagate_type: int;
+  source_unit: int;
+  retain_return: int;
+  mutation_op: u32;
+  frame_decl: bool;
+  lowering: u8;
+  mutation_status: u8;
+  borrow_status: u8;
+  retain_mark: u8;
+  retain_incomplete: bool;
+  retain_relation: bool;
+  effect_present: bool;
+  pure_decl: bool;
+  contract_head: int;
+  refusal_only: bool;
+  ref_of: int;
+  no_traps: bool;
+  no_traps_loc: AG_Loc;
+  total_decl: bool;
+  total_loc: AG_Loc;
+  decreases_head: int;
+  decreases_loc: AG_Loc;
+  linear_decl: bool;
+  linear_loc: AG_Loc;
+  prove_decl: bool;
+  prove_loc: AG_Loc;
+}
+
+// Exact C ABI match for coax_t_CK_Type (176 bytes on LP64).
+DAB_CkType :: struct {
+  name: string;
+  size: int;
+  alignment: int = 1;
+  bits: int;
+  elem: int;
+  length: int;
+  decl: int;
+  id: int;
+  scope: int;
+  need: int;
+  carrier: int;
+  unit: int;
+  space: DAB_SpType;
+  retain_fields: int;
+  sum_error: int;
+  sum_payload_offset: int;
+  sum_default: int = -1;
+  kind: u8;
+  is_signed: bool;
+  readonly_state: u8;
+  retain_presence: u8;
+  retain_mutable: u8;
+  retain_join: u8;
+}
+
+// Exact C ABI match for coax_t_CK_State (328 bytes on LP64).
+DAB_CkState :: struct {
+  used: int;
+  type_count: int;
+  composite_count: int;
+  local_count: int;
+  byte_count: int;
+  error_count: int;
+  current: int;
+  constant_depth: int;
+  loop_depth: int;
+  defer_depth: int;
+  unevaluated: int;
+  basic: bool;
+  depth: int;
+  fatal: bool;
+  metal_depth: int;
+  clashes: int;
+  generic: int;
+  site: u8;
+  instances: int;
+  instance_tail: int;
+  instance_count: int;
+  quantity_device: bool;
+  unit_units: int;
+  spatial_types: int;
+  spatial_helpers: int;
+  retain_report_count: int;
+  names: int;
+  instance_limit: int;
+  peak_depth: int;
+  borrow_units: int;
+  borrow_work: int;
+  borrow_worst: [3]int;
+  borrow_worst_unit: [3]int;
+  borrow_queries: int;
+  borrow_origins: int;
+  contract_mode: u8;
+  old_depth: int;
+}
+
+DAB_RunStepsFilter :: struct {
+  ok: bool;
+  same: bool;
+  count: int;
+  err_loc: AG_Loc;
+}
+
+DAB_LexCheckResult :: struct {
+  ok: bool;
+  diff_index: int;
+  where: AG_Loc;
+}
+
+DAB_FileFacts :: struct {
+  ok: bool;
+  authority: bool;
+  has_run_steps: bool;
+  run_steps: u64;
+  bpf_license: string;
+  has_holes: bool;
+  has_transactions: bool;
+  has_leases: bool;
+  has_parallel_for: bool;
+  has_linear: bool;
+  has_contracts: bool;
+  has_prove: bool;
+  has_ref_of: bool;
+  has_stack_bounds: bool;
+  has_syscalls: bool;
+  has_boundary: bool;
+  has_sandbox_strict: bool;
+  has_verification_contracts: bool;
+}
+
+DAB_TopCounts :: struct {
+  ok: bool;
+  emitted_composites: int;
+  procs: int;
+  generics: int;
+  structs: int;
+  generic_structs: int;
+  enums: int;
+  unions: int;
+  constants: int;
+  checks: int;
+  assertions: int;
+  imports: int;
+}
+
+DAB_lx_to_unit_token :: (lx: DAB_LexToken, decoded_pos: int) -> DAB_UnitToken #export_c #effects(traps) {
+  return DAB_UnitToken.{
+    kind = lx.kind,
+    float_bits = cast,trunc(u8)lx.float_bits,
+    line = lx.loc.line,
+    col = lx.loc.column,
+    offset = lx.loc.offset,
+    text_off = lx.text_begin,
+    count = lx.text_end - lx.text_begin,
+    decoded = ifx lx.decoded then decoded_pos else -1,
+    decoded_count = ifx lx.decoded then lx.decoded_count else 0,
+    int_value = lx.int_value,
+    float_bits_u64 = lx.float_value
+  };
+}
+
+DAB_token_text :: (src_text: string, base: int, decoded_buf: string, v: DAB_UnitToken) -> string #effects(reads, writes, traps) {
+  if cast(u32)v.kind == DAB_TOK_STRING_LIT && v.decoded >= 0 {
+    return decoded_buf[v.decoded..<v.decoded + v.decoded_count];
+  }
+  pos := base + v.text_off;
+  return src_text[pos..<pos + v.count];
+}
+
+DAB_unit_to_ps_tokens :: (
+  unit_text: string,
+  decoded_buf: string,
+  unit_tokens: [] const DAB_UnitToken,
+  out: [] DAB_PsToken
+) -> int #export_c #effects(reads, writes, traps) {
+  if out.count < unit_tokens.count { return -1; }
+  for i: 0..<unit_tokens.count {
+    v := unit_tokens[i];
+    out[i] = DAB_PsToken.{
+      kind = cast(u32)v.kind,
+      text = DAB_token_text(unit_text, 0, decoded_buf, v),
+      loc = AG_Loc.{line = v.line, column = v.col, offset = v.offset},
+      value = v.int_value,
+      floating = f64_from_bits(v.float_bits_u64),
+      width = cast(int)v.float_bits,
+      raw_count = v.count
+    };
+  }
+  return unit_tokens.count;
+}
+
+DAB_compose_unit_tokens :: (
+  composed_text: string,
+  unit_begin: int,
+  unit_first_line: int,
+  decoded_buf: string,
+  unit_tokens: [] const DAB_UnitToken,
+  blanks: [] const DAB_BlankSpan,
+  out: [] DAB_PsToken,
+  start_at: int
+) -> int #export_c #effects(reads, writes, traps) {
+  at := start_at;
+  for i: 0..<unit_tokens.count {
+    v := unit_tokens[i];
+    if cast(u32)v.kind != DAB_TOK_EOF {
+      blanked := false;
+      for b: 0..<blanks.count {
+        if v.offset >= blanks[b].from && v.offset < blanks[b].to { blanked = true; break; }
+      }
+      if !blanked {
+        if at >= out.count { return -1; }
+        out[at] = DAB_PsToken.{
+          kind = cast(u32)v.kind,
+          text = DAB_token_text(composed_text, unit_begin, decoded_buf, v),
+          loc = AG_Loc.{line = v.line + unit_first_line - 1, column = v.col, offset = v.offset + unit_begin},
+          value = v.int_value,
+          floating = f64_from_bits(v.float_bits_u64),
+          width = cast(int)v.float_bits,
+          raw_count = v.count
+        };
+        at += 1;
+      }
+    }
+  }
+  return at;
+}
+
+DAB_composed_eof_token :: (composed_text: string, final_line: int) -> DAB_PsToken #export_c #effects(reads, writes, traps) {
+  after_nl := 0;
+  for i: 0..<composed_text.count {
+    if composed_text[i] == 10 { after_nl = i + 1; }
+  }
+  return DAB_PsToken.{
+    kind = DAB_TOK_EOF,
+    text = composed_text[composed_text.count..<composed_text.count],
+    loc = AG_Loc.{line = final_line, column = composed_text.count - after_nl + 1, offset = composed_text.count}
+  };
+}
+
+DAB_map_offset :: (regions: [] const DAB_GenSpan, offset: int) -> int #effects(reads, traps) {
+  for i: 0..<regions.count {
+    if offset >= regions[i].start && offset < regions[i].end_offset {
+      return regions[i].directive_offset;
+    }
+  }
+  return offset;
+}
+
+DAB_unit_at :: (units: [] const AG_Unit, regions: [] const DAB_GenSpan, offset: int) -> int #export_c #effects(reads, traps) {
+  mapped := DAB_map_offset(regions, offset);
+  for i: 0..<units.count {
+    if mapped >= units[i].begin && mapped < units[i].end_offset { return i; }
+  }
+  return -1;
+}
+
+DAB_source_path :: (src_path: string, units: [] const AG_Unit, regions: [] const DAB_GenSpan, offset: int) -> string #export_c #effects(reads, traps) {
+  mapped := DAB_map_offset(regions, offset);
+  at := DAB_unit_at(units, regions[0..<0], mapped);
+  if units.count > 0 {
+    last := units[units.count - 1];
+    if mapped == last.end_offset && mapped >= last.begin {
+      at = units.count - 1;
+    }
+  }
+  return ifx at >= 0 then units[at].path else src_path;
+}
+
+DAB_drop_loaded_run_steps :: (
+  src_path: string,
+  units: [] const AG_Unit,
+  regions: [] const DAB_GenSpan,
+  tokens: [] const DAB_PsToken,
+  declared_paths: [] string,
+  kept_out: [] DAB_PsToken
+) -> DAB_RunStepsFilter #export_c #effects(reads, writes, traps) {
+  if units.count < 2 {
+    return DAB_RunStepsFilter.{ok = true, same = true, count = tokens.count};
+  }
+  entry := units[0].path;
+  declared_count := 0;
+  same := true;
+  kept_count := 0;
+  i := 0;
+  while i < tokens.count {
+    t := tokens[i];
+    skip := false;
+    if t.kind == DAB_TOK_DIRECTIVE && t.text == "run_steps" && i + 2 < tokens.count &&
+       tokens[i + 1].kind == DAB_TOK_INT_LIT && tokens[i + 1].value >= 1 && tokens[i + 1].value <= DAB_MAX_RUN_STEPS &&
+       tokens[i + 2].kind == DAB_TOK_SEMICOLON {
+      p := DAB_source_path(src_path, units, regions, t.loc.offset);
+      if p != entry {
+        for k: 0..<declared_count {
+          if declared_paths[k] == p {
+            return DAB_RunStepsFilter.{ok = false, err_loc = t.loc};
+          }
+        }
+        if declared_count >= declared_paths.count {
+          return DAB_RunStepsFilter.{ok = false, err_loc = t.loc};
+        }
+        declared_paths[declared_count] = p;
+        declared_count += 1;
+        if same {
+          if kept_out.count < tokens.count {
+            return DAB_RunStepsFilter.{ok = false, err_loc = t.loc};
+          }
+          same = false;
+          for c: 0..<i {
+            kept_out[kept_count] = tokens[c];
+            kept_count += 1;
+          }
+        }
+        skip = true;
+      }
+    }
+    if skip {
+      i += 3;
+    } else {
+      if !same {
+        kept_out[kept_count] = t;
+        kept_count += 1;
+      }
+      i += 1;
+    }
+  }
+  return DAB_RunStepsFilter.{
+    ok = true,
+    same = same,
+    count = ifx same then tokens.count else kept_count
+  };
+}
+
+DAB_same_ps_token :: (a: DAB_PsToken, b: DAB_PsToken) -> bool #effects(reads, writes, traps) {
+  return a.kind == b.kind && a.loc.line == b.loc.line && a.loc.column == b.loc.column &&
+         a.loc.offset == b.loc.offset && a.raw_count == b.raw_count && a.value == b.value &&
+         f64_bits(a.floating) == f64_bits(b.floating) && a.width == b.width && a.text == b.text;
+}
+
+DAB_lex_check :: (
+  real_lex_ok: bool,
+  composed: [] const DAB_PsToken,
+  real: [] const DAB_PsToken
+) -> DAB_LexCheckResult #export_c #effects(reads, writes, traps) {
+  lim := ifx real.count < composed.count then real.count else composed.count; // mutant: equivalent (at real.count == composed.count both yield composed.count)
+  at := 0;
+  while at < lim && DAB_same_ps_token(real[at], composed[at]) {
+    at += 1;
+  }
+  if real_lex_ok && real.count == composed.count && at == real.count {
+    return DAB_LexCheckResult.{ok = true, diff_index = at};
+  }
+  return DAB_LexCheckResult.{
+    ok = false,
+    diff_index = at,
+    where = ifx at < real.count then real[at].loc else AG_Loc.{}
+  };
+}
+
+DAB_build_module_scopes :: (
+  units: [] const AG_Unit,
+  modules_out: [] string,
+  unit_scopes_out: [] int
+) -> int #export_c #effects(reads, writes, traps) {
+  if modules_out.count < 1 || unit_scopes_out.count < units.count { return -1; }
+  modules_out[0] = "";
+  mod_count := 1;
+  for i: 0..<units.count {
+    m := units[i].module_name;
+    if m == "" {
+      unit_scopes_out[i] = 0;
+    } else {
+      found := 0;
+      for s: 1..<mod_count {
+        if modules_out[s] == m { found = s; break; }
+      }
+      if found == 0 {
+        if mod_count >= modules_out.count { return -1; }
+        modules_out[mod_count] = m;
+        found = mod_count;
+        mod_count += 1;
+      }
+      unit_scopes_out[i] = found;
+    }
+  }
+  return mod_count;
+}
+
+DAB_transfer_parse_to_check :: (
+  ps_nodes: [] const DAB_PsNode,
+  root: int,
+  used: int,
+  units: [] const AG_Unit,
+  regions: [] const DAB_GenSpan,
+  unit_scopes: [] const int,
+  unit_boundary_out: [] bool,
+  unit_sandbox_strict_out: [] bool,
+  ck_nodes_out: [] DAB_CkNode
+) -> DAB_FileFacts #export_c #effects(reads, writes, traps) {
+  if used < 0 || root < 0 || root > used || ps_nodes.count <= used || ck_nodes_out.count <= used ||
+     unit_scopes.count < units.count || unit_boundary_out.count < units.count || unit_sandbox_strict_out.count < units.count {
+    return DAB_FileFacts.{};
+  }
+  for u: 0..<units.count {
+    unit_boundary_out[u] = false;
+    unit_sandbox_strict_out[u] = false;
+  }
+  rn := ps_nodes[root];
+  facts := DAB_FileFacts.{
+    ok = true,
+    authority = rn.flag,
+    has_run_steps = rn.value != 0,
+    run_steps = rn.value,
+    bpf_license = rn.name2
+  };
+  for id: 0..<used + 1 {
+    v := ps_nodes[id];
+    k := v.kind;
+    u := DAB_unit_at(units, regions, v.loc.offset);
+    n := DAB_CkNode.{
+      kind = ifx k >= AG_TAG_SYSCALL_NAME && k != AG_TAG_EXPR_HOLE then AG_TAG_INVALID else k,
+      loc = v.loc,
+      name = v.name,
+      name2 = v.name2,
+      loc2 = v.loc2,
+      a = v.a,
+      b = v.b,
+      c = v.c,
+      d = v.d,
+      head = v.head,
+      tail = v.tail,
+      next = v.next,
+      op = v.op,
+      flag = v.flag,
+      flag2 = v.flag2,
+      value = v.value,
+      floating = f64_bits(v.floating),
+      skip_authority = units.count > 0 && !(u >= 0 && units[u].authority),
+      quantity = v.quantity,
+      unit = DAB_QUnit.{
+        mass = v.unit[0],
+        length = v.unit[1],
+        time = v.unit[2],
+        angle = v.unit[3],
+        numerator = v.unit[4],
+        denominator = v.unit[5]
+      },
+      frame_decl = v.frame_decl,
+      frame = DAB_SpFrame.{
+        handedness = v.frame[0],
+        convention = cast,trunc(u8)v.frame[1],
+        continuity = cast,trunc(u8)v.frame[2],
+        min_rep = v.frame[3]
+      },
+      effect_present = v.effect_present,
+      pure_decl = v.pure_decl,
+      effect_head = v.effect_head,
+      effect_loc = v.effect_loc,
+      contract_head = v.contract_head,
+      refusal_only = v.refusal_only,
+      ref_of = v.ref_of,
+      no_traps = v.no_traps,
+      no_traps_loc = v.no_traps_loc,
+      total_decl = v.total_decl,
+      total_loc = v.total_loc,
+      decreases_head = v.decreases_head,
+      decreases_loc = v.decreases_loc,
+      linear_decl = v.linear_decl,
+      linear_loc = v.linear_loc,
+      prove_decl = v.prove_decl,
+      prove_loc = v.prove_loc
+    };
+    if u >= 0 {
+      n.scope = unit_scopes[u];
+      n.source_unit = u + 1;
+    }
+    if k == AG_TAG_EXPR_FLOAT && v.width != 0 {
+      n.type = ifx v.width == 32 then 6 else 7;
+    }
+    if k == AG_TAG_FIELD {
+      n.field_index = 0;
+    }
+    ck_nodes_out[id] = n;
+
+    if id >= 1 {
+      if k == AG_TAG_TYPE_HOLE || k == AG_TAG_EXPR_HOLE { facts.has_holes = true; }
+      if k == AG_TAG_STMT_TRANSACTION { facts.has_transactions = true; }
+      if k == AG_TAG_STMT_LEASE { facts.has_leases = true; }
+      if k == AG_TAG_STMT_PARALLEL_FOR {
+        facts.has_parallel_for = true;
+        if v.has_stack_bound { facts.has_stack_bounds = true; }
+      }
+      if (k == AG_TAG_STRUCT && v.linear_decl) || (k == AG_TAG_PARAM && v.op != 0) {
+        facts.has_linear = true;
+      }
+      if k == AG_TAG_CONTRACT_CLAUSE || (k == AG_TAG_PROC && (v.refusal_only || v.prove_decl)) {
+        facts.has_contracts = true;
+      }
+      if k == AG_TAG_PROC && v.prove_decl { facts.has_prove = true; }
+      if k == AG_TAG_REF_OF_SPEC { facts.has_ref_of = true; }
+      if k == AG_TAG_PROC && v.has_stack_bound { facts.has_stack_bounds = true; }
+      if k == AG_TAG_PROC && v.syscalls_present { facts.has_syscalls = true; }
+      if k == DAB_TAG_BOUNDARY {
+        facts.has_boundary = true;
+        if u >= 0 { unit_boundary_out[u] = true; }
+      }
+      if k == DAB_TAG_SANDBOX_STRICT {
+        facts.has_sandbox_strict = true;
+        if u >= 0 { unit_sandbox_strict_out[u] = true; }
+      }
+      if (k == AG_TAG_PROC && (v.no_traps || v.total_decl || v.prove_decl || v.decreases_head != 0)) ||
+         (k == AG_TAG_STMT_WHILE && (v.decreases_head != 0 || v.contract_head != 0)) ||
+         ((k == AG_TAG_STMT_RANGE || k == AG_TAG_STMT_EACH) && v.contract_head != 0) {
+        facts.has_verification_contracts = true;
+      }
+    }
+  }
+  return facts;
+}
+
+DAB_builtin_ag_type :: (id: int) -> AG_Type #export_c #effects(reads, traps) {
+  names := [16]string.["<invalid>", "void", "bool", "string", "integer literal", "float literal", "f32", "f64", "s8", "s16", "s32", "int", "u8", "u16", "u32", "u64"];
+  kinds := [16]u8.[0, 1, 4, 5, 6, 7, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2];
+  sizes := [16]int.[0, 0, 1, 16, 0, 0, 4, 8, 1, 2, 4, 8, 1, 2, 4, 8];
+  widths := [16]int.[0, 0, 8, 0, 0, 0, 32, 64, 8, 16, 32, 64, 8, 16, 32, 64];
+  signed := [16]bool.[false, false, false, false, true, true, true, true, true, true, true, true, false, false, false, false];
+  at := ifx id >= 0 && id < 16 then id else 0; // mutant: equivalent (at id == 0 both branches yield 0)
+  align := sizes[at];
+  if align == 0 { align = 1; }
+  if at == 3 { align = 8; }
+  return AG_Type.{
+    kind = kinds[at],
+    is_signed = signed[at],
+    size = sizes[at],
+    alignment = align,
+    bits = widths[at],
+    name = names[at]
+  };
+}
+
+DAB_push_id :: (out: [] int, count: int, val: int, overflow: [] bool) -> int #effects(reads, writes, traps) {
+  if count < out.count { out[count] = val; } else { overflow[0] = true; }
+  return count + 1;
+}
+
+DAB_ck_base_flags :: (v: DAB_CkNode) -> u64 #pure {
+  fl: u64 = 0;
+  if v.flag { fl |= AG_F_FLAG; }
+  if v.flag2 { fl |= AG_F_FLAG2; }
+  if v.negative { fl |= AG_F_NEGATIVE; }
+  if v.folded { fl |= AG_F_FOLDED; }
+  if v.builtin_print { fl |= AG_F_BUILTIN_PRINT; }
+  if v.unit_generated { fl |= AG_F_UNIT_GENERATED; }
+  if v.generic { fl |= AG_F_GENERIC; }
+  if v.collides { fl |= AG_F_COLLIDES; }
+  if v.effect_present { fl |= AG_F_EFFECT_PRESENT; }
+  if v.pure_decl { fl |= AG_F_PURE_DECL; }
+  if v.refusal_only { fl |= AG_F_REFUSAL_ONLY; }
+  if v.no_traps { fl |= AG_F_NO_TRAPS; }
+  if v.total_decl { fl |= AG_F_TOTAL_DECL; }
+  if v.prove_decl { fl |= AG_F_PROVE_DECL; }
+  if v.linear_decl { fl |= AG_F_LINEAR_DECL; }
+  if v.frame_decl { fl |= AG_F_FRAME_DECL; }
+  return fl;
+}
+
+DAB_transfer_checked_graph :: (
+  src_path: string,
+  ps_nodes: [] const DAB_PsNode,
+  root: int,
+  parsed_used: int,
+  units: [] const AG_Unit,
+  regions: [] const DAB_GenSpan,
+  ck_nodes: [] const DAB_CkNode,
+  ck_types: [] const DAB_CkType,
+  state: DAB_CkState,
+  facts_inout: [] DAB_FileFacts,
+  ag_types_out: [] AG_Type,
+  ag_nodes_out: [] AG_Node,
+  visited_buf: [] int,
+  todo_buf: [] int,
+  procs_out: [] int,
+  generics_out: [] int,
+  structs_out: [] int,
+  generic_structs_out: [] int,
+  enums_out: [] int,
+  unions_out: [] int,
+  constants_out: [] int,
+  checks_out: [] int,
+  assertions_out: [] int,
+  imports_out: [] int
+) -> DAB_TopCounts #export_c #effects(reads, writes, traps) {
+  if parsed_used < 0 || root < 0 || root > parsed_used || state.used < parsed_used || state.type_count < 16 ||
+     ps_nodes.count <= parsed_used || ck_nodes.count <= state.used || ck_types.count < state.type_count ||
+     ag_types_out.count < state.type_count || ag_nodes_out.count <= state.used || facts_inout.count < 1 {
+    return DAB_TopCounts.{};
+  }
+
+  for t: 0..<16 {
+    ag_types_out[t] = DAB_builtin_ag_type(t);
+  }
+  for t: 16..<state.type_count {
+    r := ck_types[t];
+    ag_types_out[t] = AG_Type.{
+      kind = r.kind,
+      space_kind = r.space.kind,
+      is_signed = r.is_signed,
+      size = r.size,
+      alignment = ifx r.alignment >= 1 then r.alignment else 1, // mutant: equivalent (at r.alignment == 1 both branches yield 1)
+      bits = r.bits,
+      elem = r.elem,
+      length = r.length,
+      decl = r.decl,
+      id = r.id,
+      scope = r.scope,
+      carrier = r.carrier,
+      unit_type = ifx r.unit != 0 then r.unit else r.space.unit,
+      frame_type = r.space.frame,
+      sum_error = r.sum_error,
+      sum_payload_offset = r.sum_payload_offset,
+      sum_default = r.sum_default,
+      name = r.name
+    };
+  }
+
+  ag_nodes_out[0] = AG_Node.{};
+  for id: 1..<state.used + 1 {
+    authored := id <= parsed_used;
+    v := ck_nodes[id];
+    if authored && v.kind == AG_TAG_INVALID && ps_nodes[id].kind == AG_TAG_SYSCALL_NAME {
+      pv_sys := ps_nodes[id];
+      ag_nodes_out[id] = AG_Node.{
+        kind = AG_TAG_SYSCALL_NAME,
+        next = pv_sys.next,
+        loc = pv_sys.loc,
+        name = pv_sys.name
+      };
+    } else {
+      fl := DAB_ck_base_flags(v);
+      an := AG_Node.{
+        kind = v.kind,
+        op = v.op,
+        intrinsic = v.intrinsic,
+        byte_intrinsic = v.byte_intrinsic,
+        mutation_op = v.mutation_op,
+        lowering = v.lowering,
+        mutation_status = v.mutation_status,
+        effects = v.effects,
+        own_effects = v.own_effects,
+        quantity = v.quantity,
+        a = v.a,
+        b = v.b,
+        c = v.c,
+        d = v.d,
+        head = v.head,
+        tail = v.tail,
+        next = v.next,
+        type = v.type,
+        proc = v.proc,
+        constant = v.constant,
+        scope = v.scope,
+        origin = v.origin,
+        chain = v.chain,
+        propagate_type = v.propagate_type,
+        source_unit = v.source_unit,
+        mutation_proc = v.mutation_proc,
+        mark = v.mark,
+        effect_head = v.effect_head,
+        contract_head = v.contract_head,
+        decreases_head = v.decreases_head,
+        ref_of = v.ref_of,
+        field_index = v.field_index,
+        sum_variant = v.sum_variant,
+        value = v.value,
+        floating = v.floating,
+        unit_vec = [6]int.[v.unit.mass, v.unit.length, v.unit.time, v.unit.angle, v.unit.numerator, v.unit.denominator],
+        frame_vec = [4]int.[v.frame.handedness, cast(int)v.frame.convention, cast(int)v.frame.continuity, v.frame.min_rep],
+        loc = v.loc,
+        loc2 = v.loc2,
+        effect_loc = v.effect_loc,
+        decreases_loc = v.decreases_loc,
+        no_traps_loc = v.no_traps_loc,
+        total_loc = v.total_loc,
+        prove_loc = v.prove_loc,
+        linear_loc = v.linear_loc,
+        name = v.name,
+        name2 = v.name2,
+        key = v.key
+      };
+      if v.kind == AG_TAG_PROC {
+        if v.op == 1 { fl |= AG_F_INLINE_C; }
+        if v.op == 2 || v.op == 3 { fl |= AG_F_BPF_HELPER; }
+        if v.op == 3 { fl |= AG_F_BPF_HELPER_ID; }
+        if authored {
+          pv := ps_nodes[id];
+          an.end_offset = pv.end_offset;
+          an.stack_bound = pv.stack_bound;
+          an.stack_bound_loc = pv.stack_bound_loc;
+          an.syscalls_head = pv.syscall_head;
+          an.syscalls_loc = pv.syscalls_loc;
+          u := DAB_unit_at(units, regions, pv.loc.offset);
+          is_auth := ifx units.count == 0 then ps_nodes[root].flag else (u >= 0 && units[u].authority);
+          is_root := units.count == 0 || DAB_source_path(src_path, units, regions, pv.loc.offset) == units[0].path;
+          if is_auth { fl |= AG_F_AUTHORITY; }
+          if is_root { fl |= AG_F_ROOT_SOURCE; }
+          if u >= 0 && units[u].check_unit { fl |= AG_F_CHECK_UNIT; }
+          if pv.syscalls_present { fl |= AG_F_SYSCALLS_PRESENT; }
+          if pv.has_stack_bound { fl |= AG_F_HAS_STACK_BOUND; }
+        }
+      } else if authored {
+        pv := ps_nodes[id];
+        if v.kind == AG_TAG_STMT_PARALLEL_FOR {
+          if pv.has_stack_bound {
+            fl |= AG_F_HAS_STACK_BOUND;
+            an.stack_bound = pv.stack_bound;
+            an.stack_bound_loc = pv.stack_bound_loc;
+          }
+        } else if v.kind == AG_TAG_STRUCT || v.kind == AG_TAG_ENUM || v.kind == AG_TAG_UNION || v.kind == AG_TAG_CONSTANT {
+          an.end_offset = pv.end_offset;
+        } else if v.kind == AG_TAG_REF_OF_SPEC {
+          if pv.a > 0 && pv.a <= parsed_used {
+            fl |= AG_F_HAS_REL_TOL;
+            an.rel_tol_bits = f64_bits(ps_nodes[pv.a].floating);
+          }
+        } else if v.kind == AG_TAG_CHECK {
+          if pv.c != 0 { fl |= AG_F_HAS_SEED; }
+          an.b = pv.b;
+          an.value = pv.value;
+          an.seed_val = pv.seed_val;
+          an.width = cast,trunc(u32)pv.width;
+          an.rel_tol_bits = cast,trunc(u64)pv.width;
+        }
+      }
+      an.flags = fl;
+      ag_nodes_out[id] = an;
+    }
+  }
+
+  ov := [1]bool.[false];
+  tc := DAB_TopCounts.{};
+  cur := ps_nodes[root].head;
+  steps := 0;
+  while cur > 0 && cur <= parsed_used && steps < parsed_used {
+    steps += 1;
+    pk := ps_nodes[cur].kind;
+    if pk == AG_TAG_IMPORT {
+      tc.imports = DAB_push_id(imports_out, tc.imports, cur, ov[..]);
+    } else if pk == AG_TAG_PROC {
+      if AG_has_flag(ag_nodes_out[cur].flags, AG_F_GENERIC) {
+        tc.generics = DAB_push_id(generics_out, tc.generics, cur, ov[..]);
+      } else {
+        tc.procs = DAB_push_id(procs_out, tc.procs, cur, ov[..]);
+      }
+    } else if pk == AG_TAG_CONSTANT {
+      tc.constants = DAB_push_id(constants_out, tc.constants, cur, ov[..]);
+    } else if pk == AG_TAG_STRUCT {
+      if AG_has_flag(ag_nodes_out[cur].flags, AG_F_GENERIC) {
+        tc.generic_structs = DAB_push_id(generic_structs_out, tc.generic_structs, cur, ov[..]);
+      } else {
+        tc.structs = DAB_push_id(structs_out, tc.structs, cur, ov[..]);
+      }
+    } else if pk == AG_TAG_ENUM {
+      tc.enums = DAB_push_id(enums_out, tc.enums, cur, ov[..]);
+    } else if pk == AG_TAG_CHECK {
+      tc.checks = DAB_push_id(checks_out, tc.checks, cur, ov[..]);
+    } else if pk == AG_TAG_UNION {
+      tc.unions = DAB_push_id(unions_out, tc.unions, cur, ov[..]);
+    } else if pk == AG_TAG_ASSERT_DECL {
+      tc.assertions = DAB_push_id(assertions_out, tc.assertions, ps_nodes[cur].a, ov[..]);
+    }
+    cur = ps_nodes[cur].next;
+  }
+
+  inst := state.instances;
+  inst_steps := 0;
+  while inst > 0 && inst <= state.used && inst_steps < state.used {
+    inst_steps += 1;
+    orig := ck_nodes[inst].origin;
+    if ck_nodes[inst].kind == AG_TAG_STRUCT {
+      if orig > 0 && orig <= state.used { // mutant: equivalent (at orig == 0 ag_nodes_out[0] is zeroed)
+        ag_nodes_out[inst].end_offset = ag_nodes_out[orig].end_offset;
+      }
+      if AG_has_flag(ag_nodes_out[inst].flags, AG_F_LINEAR_DECL) {
+        facts_inout[0].has_linear = true;
+      }
+      if ag_nodes_out[inst].contract_head != 0 {
+        facts_inout[0].has_contracts = true;
+      }
+      if !AG_has_flag(ag_nodes_out[inst].flags, AG_F_GENERIC) {
+        tc.structs = DAB_push_id(structs_out, tc.structs, inst, ov[..]);
+      }
+    } else {
+      if orig > 0 && orig <= state.used { // mutant: equivalent (at orig == 0 ag_nodes_out[0] is zeroed)
+        ag_nodes_out[inst].end_offset = ag_nodes_out[orig].end_offset;
+        if AG_has_flag(ag_nodes_out[orig].flags, AG_F_INLINE_C) {
+          ag_nodes_out[inst].flags |= AG_F_INLINE_C;
+        }
+        if orig != inst {
+          inh := ag_nodes_out[orig].flags & (AG_F_AUTHORITY | AG_F_ROOT_SOURCE | AG_F_CHECK_UNIT);
+          ag_nodes_out[inst].flags |= inh;
+        }
+        if ag_nodes_out[inst].ref_of == 0 {
+          ag_nodes_out[inst].ref_of = ag_nodes_out[orig].ref_of;
+        }
+        so := AG_root_origin(ag_nodes_out[0..<state.used + 1], orig);
+        if !AG_has_flag(ag_nodes_out[inst].flags, AG_F_HAS_STACK_BOUND) &&
+           so > 0 && AG_has_flag(ag_nodes_out[so].flags, AG_F_HAS_STACK_BOUND) { // mutant: equivalent (at so == 0 ag_nodes_out[0].flags is 0)
+          ag_nodes_out[inst].flags |= AG_F_HAS_STACK_BOUND;
+          ag_nodes_out[inst].stack_bound = ag_nodes_out[so].stack_bound;
+          ag_nodes_out[inst].stack_bound_loc = ag_nodes_out[so].stack_bound_loc;
+          facts_inout[0].has_stack_bounds = true;
+        }
+      }
+      ifl := ag_nodes_out[inst].flags;
+      if AG_has_flag(ifl, AG_F_PROVE_DECL) {
+        facts_inout[0].has_prove = true;
+        facts_inout[0].has_contracts = true;
+        facts_inout[0].has_verification_contracts = true;
+      }
+      if AG_has_flag(ifl, AG_F_NO_TRAPS) || AG_has_flag(ifl, AG_F_TOTAL_DECL) || ag_nodes_out[inst].decreases_head != 0 {
+        facts_inout[0].has_verification_contracts = true;
+      }
+      tc.procs = DAB_push_id(procs_out, tc.procs, inst, ov[..]);
+    }
+    inst = ck_nodes[inst].chain;
+  }
+
+  if state.used >= 1 {
+    ag_nodes_out[1].chain = state.instances;
+  }
+  em := AG_mark_emitted_composites(ag_types_out[0..<state.type_count], ag_nodes_out[0..<state.used + 1], visited_buf, todo_buf);
+  if em < 0 || ov[0] {
+    return DAB_TopCounts.{};
+  }
+  tc.ok = true;
+  tc.emitted_composites = em;
+  return tc;
+}
+
+#test "dab_abi_sizes_and_token_pipeline" {
+  #assert size_of(DAB_LexToken) == 88;
+  #assert size_of(DAB_PsToken) == 80;
+  #assert size_of(DAB_PsNode) == 592;
+  #assert size_of(DAB_CkNode) == 728;
+  #assert size_of(DAB_CkType) == 176;
+  #assert size_of(DAB_CkState) == 328;
+
+  lx0 := DAB_LexToken.{kind = 1, text_begin = 2, text_end = 5, loc = AG_Loc.{line = 1, column = 3, offset = 2}, int_value = 9, float_value = f64_bits(1.5), float_bits = 32, decoded = false, decoded_count = 7};
+  u0 := DAB_lx_to_unit_token(lx0, 4);
+  #assert u0.kind == 1 && u0.text_off == 2 && u0.count == 3 && u0.decoded == -1 && u0.decoded_count == 0 && u0.float_bits == 32;
+  lx1 := DAB_LexToken.{kind = 5, text_begin = 6, text_end = 10, loc = AG_Loc.{line = 2, column = 1, offset = 6}, decoded = true, decoded_count = 2};
+  u1 := DAB_lx_to_unit_token(lx1, 0);
+  #assert u1.decoded == 0 && u1.decoded_count == 2;
+
+  ut := [3]DAB_UnitToken.[
+    u0,
+    u1,
+    DAB_UnitToken.{kind = 5, line = 2, col = 6, offset = 11, text_off = 11, count = 2, decoded = -1}
+  ];
+  ps_out: [4]DAB_PsToken;
+  #assert DAB_unit_to_ps_tokens("  abc \"x\\n\"\"\"", "abzzz", ut[..], ps_out[0..<2]) == -1;
+  n_ps := DAB_unit_to_ps_tokens("  abc \"x\\n\"\"\"", "abzzz", ut[..], ps_out[0..<3]);
+  #assert n_ps == 3 && ps_out[0].text == "abc" && ps_out[0].raw_count == 3 && f64_bits(ps_out[0].floating) == f64_bits(1.5) && ps_out[0].width == 32;
+  #assert ps_out[1].text == "ab" && ps_out[1].raw_count == 4 && ps_out[2].text == "\"\"";
+
+  comp_txt := "hdr\n  abc \"x\\n\"\n";
+  ut_c := [4]DAB_UnitToken.[
+    u0,
+    DAB_UnitToken.{kind = 6, line = 1, col = 1, offset = 0, text_off = 0, count = 2},
+    u1,
+    DAB_UnitToken.{kind = 0, line = 3, col = 1, offset = 12}
+  ];
+  blanks := [1]DAB_BlankSpan.[DAB_BlankSpan.{from = 0, to = 2}];
+  #assert DAB_compose_unit_tokens(comp_txt, 4, 10, "abzzz", ut_c[..], blanks[..], ps_out[0..<1], 0) == -1;
+  at_end := DAB_compose_unit_tokens(comp_txt, 4, 10, "abzzz", ut_c[..], blanks[..], ps_out[..], 1);
+  #assert at_end == 3 && ps_out[1].loc.line == 10 && ps_out[1].loc.column == 3 && ps_out[1].loc.offset == 6 && ps_out[1].text == "abc";
+  #assert ps_out[2].loc.line == 11 && ps_out[2].text == "ab";
+
+  eof_no_nl := DAB_composed_eof_token("abc", 1);
+  #assert eof_no_nl.kind == 0 && eof_no_nl.loc.line == 1 && eof_no_nl.loc.column == 4 && eof_no_nl.loc.offset == 3 && eof_no_nl.text == "";
+  eof_nl0 := DAB_composed_eof_token("\nabc", 2);
+  #assert eof_nl0.loc.column == 4;
+  eof_nl := DAB_composed_eof_token("abc\nde", 2);
+  #assert eof_nl.loc.line == 2 && eof_nl.loc.column == 3 && eof_nl.loc.offset == 6;
+
+  // DAB_drop_loaded_run_steps & DAB_lex_check
+  no_regs_arr: [1]DAB_GenSpan;
+  no_regs := no_regs_arr[0..<0];
+  units := [3]AG_Unit.[
+    AG_Unit.{path = "entry.coax", begin = 0, end_offset = 10},
+    AG_Unit.{path = "lib1.coax", begin = 10, end_offset = 30},
+    AG_Unit.{path = "lib2.coax", begin = 30, end_offset = 50}
+  ];
+  decl_p: [2]string;
+  kept: [16]DAB_PsToken;
+  toks := [13]DAB_PsToken.[
+    DAB_PsToken.{kind = DAB_TOK_DIRECTIVE, text = "run_steps", loc = AG_Loc.{offset = 1}},
+    DAB_PsToken.{kind = DAB_TOK_INT_LIT, value = 100},
+    DAB_PsToken.{kind = DAB_TOK_SEMICOLON},
+    DAB_PsToken.{kind = DAB_TOK_DIRECTIVE, text = "run_steps", loc = AG_Loc.{offset = 12}},
+    DAB_PsToken.{kind = DAB_TOK_INT_LIT, value = 1},
+    DAB_PsToken.{kind = DAB_TOK_SEMICOLON},
+    DAB_PsToken.{kind = DAB_TOK_DIRECTIVE, text = "run_steps", loc = AG_Loc.{offset = 20}},
+    DAB_PsToken.{kind = DAB_TOK_INT_LIT, value = 0},
+    DAB_PsToken.{kind = DAB_TOK_SEMICOLON},
+    DAB_PsToken.{kind = DAB_TOK_DIRECTIVE, text = "run_steps", loc = AG_Loc.{offset = 32}},
+    DAB_PsToken.{kind = DAB_TOK_INT_LIT, value = DAB_MAX_RUN_STEPS},
+    DAB_PsToken.{kind = DAB_TOK_SEMICOLON},
+    DAB_PsToken.{kind = DAB_TOK_EOF, loc = AG_Loc.{offset = 50}}
+  ];
+  rf_single := DAB_drop_loaded_run_steps("entry.coax", units[0..<1], no_regs, toks[..], decl_p[..], kept[..]);
+  #assert rf_single.ok && rf_single.same && rf_single.count == 13;
+  rf_two := DAB_drop_loaded_run_steps("entry.coax", units[0..<2], no_regs, toks[3..<6], decl_p[..], kept[0..<3]);
+  #assert rf_two.ok && !rf_two.same && rf_two.count == 0;
+  rf_ok := DAB_drop_loaded_run_steps("entry.coax", units[..], no_regs, toks[..], decl_p[..], kept[0..<13]);
+  #assert rf_ok.ok && !rf_ok.same && rf_ok.count == 7 && kept[0].loc.offset == 1 && kept[3].loc.offset == 20 && kept[6].kind == DAB_TOK_EOF;
+  toks_misc := [6]DAB_PsToken.[
+    DAB_PsToken.{kind = 1, text = "run_steps", loc = AG_Loc.{offset = 12}},
+    DAB_PsToken.{kind = DAB_TOK_INT_LIT, value = 10},
+    DAB_PsToken.{kind = DAB_TOK_SEMICOLON},
+    DAB_PsToken.{kind = DAB_TOK_DIRECTIVE, text = "other", loc = AG_Loc.{offset = 12}},
+    DAB_PsToken.{kind = DAB_TOK_DIRECTIVE, text = "run_steps", loc = AG_Loc.{offset = 12}},
+    DAB_PsToken.{kind = DAB_TOK_INT_LIT, value = 10}
+  ];
+  rf_misc := DAB_drop_loaded_run_steps("entry.coax", units[..], no_regs, toks_misc[..], decl_p[..], kept[..]);
+  #assert rf_misc.ok && rf_misc.same && rf_misc.count == 6;
+  toks_over := toks;
+  toks_over[10].value = DAB_MAX_RUN_STEPS + 1;
+  rf_over := DAB_drop_loaded_run_steps("entry.coax", units[..], no_regs, toks_over[..], decl_p[..], kept[..]);
+  #assert rf_over.ok && !rf_over.same && rf_over.count == 10;
+  #assert !DAB_drop_loaded_run_steps("entry.coax", units[..], no_regs, toks[..], decl_p[0..<1], kept[..]).ok;
+  #assert !DAB_drop_loaded_run_steps("entry.coax", units[..], no_regs, toks[..], decl_p[..], kept[0..<12]).ok;
+  toks_dup := toks;
+  toks_dup[9].loc = AG_Loc.{line = 4, column = 1, offset = 15};
+  rf_dup := DAB_drop_loaded_run_steps("entry.coax", units[..], no_regs, toks_dup[..], decl_p[..], kept[..]);
+  #assert !rf_dup.ok && rf_dup.err_loc.offset == 15;
+
+  // DAB_lex_check across all 9 token fields + index 0
+  lc_ok := DAB_lex_check(true, toks[0..<3], toks[0..<3]);
+  #assert lc_ok.ok && lc_ok.diff_index == 3;
+  #assert !DAB_lex_check(false, toks[0..<3], toks[0..<3]).ok;
+  lc_len := DAB_lex_check(true, toks[0..<3], toks[0..<2]);
+  #assert !lc_len.ok && lc_len.diff_index == 2 && lc_len.where.offset == 0;
+  base_tok := DAB_PsToken.{kind = 1, text = "a", loc = AG_Loc.{line = 1, column = 2, offset = 3}, raw_count = 1, value = 4, floating = 1.5, width = 32};
+  b_arr := [1]DAB_PsToken.[base_tok];
+  a_arr := [1]DAB_PsToken.[base_tok];
+  a_arr[0].kind = 2; #assert !DAB_lex_check(true, b_arr[..], a_arr[..]).ok && DAB_lex_check(true, b_arr[..], a_arr[..]).diff_index == 0;
+  a_arr[0] = base_tok; a_arr[0].loc.line = 9; #assert !DAB_lex_check(true, b_arr[..], a_arr[..]).ok;
+  a_arr[0] = base_tok; a_arr[0].loc.column = 9; #assert !DAB_lex_check(true, b_arr[..], a_arr[..]).ok;
+  a_arr[0] = base_tok; a_arr[0].loc.offset = 9; #assert !DAB_lex_check(true, b_arr[..], a_arr[..]).ok;
+  a_arr[0] = base_tok; a_arr[0].raw_count = 9; #assert !DAB_lex_check(true, b_arr[..], a_arr[..]).ok;
+  a_arr[0] = base_tok; a_arr[0].value = 9; #assert !DAB_lex_check(true, b_arr[..], a_arr[..]).ok;
+  a_arr[0] = base_tok; a_arr[0].floating = 2.5; #assert !DAB_lex_check(true, b_arr[..], a_arr[..]).ok;
+  a_arr[0] = base_tok; a_arr[0].width = 64; #assert !DAB_lex_check(true, b_arr[..], a_arr[..]).ok;
+  a_arr[0] = base_tok; a_arr[0].text = "b"; #assert !DAB_lex_check(true, b_arr[..], a_arr[..]).ok;
+}
+
+#test "dab_parse_to_check_and_module_scopes" {
+  regs := [1]DAB_GenSpan.[DAB_GenSpan.{start = 100, end_offset = 110, directive_offset = 5}];
+  units := [4]AG_Unit.[
+    AG_Unit.{path = "entry.coax", module_name = "", begin = 0, end_offset = 20, authority = true},
+    AG_Unit.{path = "m1a.coax", module_name = "m.one", begin = 20, end_offset = 40, authority = false, check_unit = true},
+    AG_Unit.{path = "m1b.coax", module_name = "m.one", begin = 40, end_offset = 60, authority = true},
+    AG_Unit.{path = "m2.coax", module_name = "m.two", begin = 60, end_offset = 80, authority = false}
+  ];
+  #assert DAB_unit_at(units[..], regs[..], 20) == 1 && DAB_unit_at(units[..], regs[..], 99) == -1 && DAB_unit_at(units[..], regs[..], 100) == 0 && DAB_unit_at(units[..], regs[..], 109) == 0 && DAB_unit_at(units[..], regs[..], 110) == -1;
+  #assert DAB_source_path("fb.coax", units[0..<0], regs[0..<0], 0) == "fb.coax";
+  #assert DAB_source_path("fb.coax", units[..], regs[..], 0) == "entry.coax";
+  #assert DAB_source_path("fb.coax", units[..], regs[..], 80) == "m2.coax";
+  #assert DAB_source_path("fb.coax", units[..], regs[..], 81) == "fb.coax";
+  emp_u := [1]AG_Unit.[AG_Unit.{path = "e.coax", begin = 5, end_offset = 4}];
+  #assert DAB_source_path("fb.coax", emp_u[..], regs[0..<0], 4) == "fb.coax";
+  emp_u2 := [1]AG_Unit.[AG_Unit.{path = "e.coax", begin = 5, end_offset = 5}];
+  #assert DAB_source_path("fb.coax", emp_u2[..], regs[0..<0], 5) == "e.coax";
+
+  mods := [4]string.["dirty", "", "", ""];
+  scopes := [4]int.[9, 9, 9, 9];
+  #assert DAB_build_module_scopes(units[..], mods[0..<0], scopes[..]) == -1;
+  #assert DAB_build_module_scopes(units[..], mods[..], scopes[0..<3]) == -1;
+  #assert DAB_build_module_scopes(units[..], mods[0..<2], scopes[..]) == -1;
+  #assert DAB_build_module_scopes(units[0..<0], mods[0..<1], scopes[0..<0]) == 1 && mods[0] == "";
+  mods[0] = "dirty";
+  mc := DAB_build_module_scopes(units[..], mods[..], scopes[..]);
+  #assert mc == 3 && mods[0] == "" && mods[1] == "m.one" && mods[2] == "m.two";
+  #assert scopes[0] == 0 && scopes[1] == 1 && scopes[2] == 1 && scopes[3] == 2;
+
+  ps: [16]DAB_PsNode;
+  ck: [16]DAB_CkNode;
+  ub := [4]bool.[true, true, true, true];
+  us := [4]bool.[true, true, true, true];
+  #assert !DAB_transfer_parse_to_check(ps[..], 0, -1, units[..], regs[..], scopes[..], ub[..], us[..], ck[..]).ok;
+  #assert !DAB_transfer_parse_to_check(ps[..], -1, 1, units[..], regs[..], scopes[..], ub[..], us[..], ck[..]).ok;
+  #assert !DAB_transfer_parse_to_check(ps[..], 2, 1, units[..], regs[..], scopes[..], ub[..], us[..], ck[..]).ok;
+  #assert !DAB_transfer_parse_to_check(ps[0..<2], 1, 2, units[..], regs[..], scopes[..], ub[..], us[..], ck[..]).ok;
+  #assert !DAB_transfer_parse_to_check(ps[..], 1, 2, units[..], regs[..], scopes[..], ub[..], us[..], ck[0..<2]).ok;
+  #assert !DAB_transfer_parse_to_check(ps[..], 1, 2, units[..], regs[..], scopes[0..<3], ub[..], us[..], ck[..]).ok;
+  #assert !DAB_transfer_parse_to_check(ps[..], 1, 2, units[..], regs[..], scopes[..], ub[0..<3], us[..], ck[..]).ok;
+  #assert !DAB_transfer_parse_to_check(ps[..], 1, 2, units[..], regs[..], scopes[..], ub[..], us[0..<3], ck[..]).ok;
+  ck[0].a = 99;
+  #assert DAB_transfer_parse_to_check(ps[0..<1], 0, 0, units[0..<0], regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[0..<1]).ok && ck[0].a == 0;
+
+  ps[1] = DAB_PsNode.{kind = AG_TAG_FILE, flag = true, value = 1, name2 = "GPL", loc = AG_Loc.{offset = 0}};
+  ps[2] = DAB_PsNode.{kind = AG_TAG_EXPR_FLOAT, width = 32, floating = 2.5, loc = AG_Loc.{offset = 25}};
+  ps[3] = DAB_PsNode.{kind = AG_TAG_EXPR_FLOAT, width = 64, floating = -1.25, loc = AG_Loc.{offset = 90}};
+  ps[4] = DAB_PsNode.{kind = AG_TAG_FIELD, loc = AG_Loc.{offset = 45}, width = 32, quantity = 2, unit = [6]int.[1, 2, 3, 4, 5, 6], frame_decl = true, frame = [4]int.[1, 2, 3, 4]};
+  ps[5] = DAB_PsNode.{kind = AG_TAG_SYSCALL_NAME, loc = AG_Loc.{offset = 2}};
+  ps[6] = DAB_PsNode.{kind = DAB_TAG_BOUNDARY, loc = AG_Loc.{offset = 0}};
+  ps[7] = DAB_PsNode.{kind = DAB_TAG_SANDBOX_STRICT, loc = AG_Loc.{offset = 0}};
+  ps[8] = DAB_PsNode.{kind = AG_TAG_EXPR_FLOAT, width = 0, loc = AG_Loc.{offset = 2}};
+  ff := DAB_transfer_parse_to_check(ps[..], 1, 8, units[..], regs[..], scopes[..], ub[..], us[..], ck[..]);
+  #assert ff.ok && ff.authority && ff.has_run_steps && ff.run_steps == 1 && ff.bpf_license == "GPL";
+  #assert ff.has_boundary && ff.has_sandbox_strict && ub[0] && !ub[1] && us[0] && !us[1];
+  #assert !ck[1].skip_authority && ck[1].source_unit == 1 && ck[1].scope == 0 && ck[1].field_index == -1;
+  #assert ck[2].kind == AG_TAG_EXPR_FLOAT && ck[2].skip_authority && ck[2].source_unit == 2 && ck[2].scope == 1 && ck[2].type == 6 && ck[2].floating == f64_bits(2.5);
+  #assert ck[3].skip_authority && ck[3].source_unit == 0 && ck[3].scope == 0 && ck[3].type == 7;
+  #assert !ck[4].skip_authority && ck[4].type == 0 && ck[4].field_index == 0;
+  #assert ck[4].unit.mass == 1 && ck[4].unit.length == 2 && ck[4].unit.time == 3 && ck[4].unit.angle == 4 && ck[4].unit.numerator == 5 && ck[4].unit.denominator == 6;
+  #assert ck[4].frame.handedness == 1 && ck[4].frame.convention == 2 && ck[4].frame.continuity == 3 && ck[4].frame.min_rep == 4;
+  #assert ck[5].kind == AG_TAG_INVALID && ck[6].kind == AG_TAG_INVALID && ck[7].kind == AG_TAG_INVALID && ck[8].type == 0;
+
+  // 1-unit non-authority skip_authority + negative-u boundary/sandbox + isolated triggers
+  u_one := [1]AG_Unit.[AG_Unit.{path = "one.coax", begin = 0, end_offset = 10, authority = false}];
+  ps_min := [2]DAB_PsNode.[DAB_PsNode.{}, DAB_PsNode.{kind = DAB_TAG_BOUNDARY, loc = AG_Loc.{offset = 99}}];
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, u_one[..], regs[0..<0], scopes[0..<1], ub[0..<1], us[0..<1], ck[..]).has_boundary && !ub[0] && ck[1].skip_authority;
+  ps_min[1] = DAB_PsNode.{kind = DAB_TAG_SANDBOX_STRICT, loc = AG_Loc.{offset = 99}};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, u_one[..], regs[0..<0], scopes[0..<1], ub[0..<1], us[0..<1], ck[..]).has_sandbox_strict && !us[0];
+
+  no_u := units[0..<0];
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_EXPR_INT};
+  ff_none := DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]);
+  #assert !ck[1].skip_authority && !ff_none.has_holes && !ff_none.has_transactions && !ff_none.has_leases && !ff_none.has_parallel_for && !ff_none.has_linear && !ff_none.has_contracts && !ff_none.has_prove && !ff_none.has_ref_of && !ff_none.has_stack_bounds && !ff_none.has_syscalls && !ff_none.has_verification_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_TYPE_HOLE};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_holes;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_EXPR_HOLE};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_holes;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_STMT_TRANSACTION};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_transactions;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_STMT_LEASE};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_leases;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_STMT_PARALLEL_FOR, has_stack_bound = true};
+  ff_pf := DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]);
+  #assert ff_pf.has_parallel_for && ff_pf.has_stack_bounds;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_STRUCT, linear_decl = true};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_linear;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_EXPR_INT, linear_decl = true, op = 1, refusal_only = true, prove_decl = true, has_stack_bound = true, syscalls_present = true, contract_head = 1, decreases_head = 1};
+  ff_nondecl := DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]);
+  #assert !ff_nondecl.has_linear && !ff_nondecl.has_contracts && !ff_nondecl.has_prove && !ff_nondecl.has_stack_bounds && !ff_nondecl.has_syscalls && !ff_nondecl.has_verification_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_PARAM, op = 1};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_linear;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_CONTRACT_CLAUSE};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_PROC, refusal_only = true, has_stack_bound = true, syscalls_present = true};
+  ff_ro := DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]);
+  #assert ff_ro.has_contracts && ff_ro.has_stack_bounds && ff_ro.has_syscalls && !ff_ro.has_prove && !ff_ro.has_verification_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_PROC, prove_decl = true};
+  ff_prv := DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]);
+  #assert ff_prv.has_prove && ff_prv.has_contracts && ff_prv.has_verification_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_PROC, no_traps = true};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_verification_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_PROC, total_decl = true};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_verification_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_PROC, decreases_head = 1};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_verification_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_REF_OF_SPEC};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_ref_of;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_STMT_WHILE, contract_head = 1};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_verification_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_STMT_WHILE, decreases_head = 1};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_verification_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_STMT_RANGE, contract_head = 1};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_verification_contracts;
+  ps_min[1] = DAB_PsNode.{kind = AG_TAG_STMT_EACH, contract_head = 1};
+  #assert DAB_transfer_parse_to_check(ps_min[..], 0, 1, no_u, regs[0..<0], scopes[0..<0], ub[0..<0], us[0..<0], ck[..]).has_verification_contracts;
+}
+
+#test "dab_checked_graph_transfer_and_instances" {
+  // Builtin types 0..15 + out-of-range fallback
+  t_inv := DAB_builtin_ag_type(-1);
+  #assert t_inv.name == "<invalid>" && t_inv.size == 0 && t_inv.alignment == 1;
+  #assert DAB_builtin_ag_type(16).name == "<invalid>";
+  exp_kinds := [16]u8.[0, 1, 4, 5, 6, 7, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2];
+  exp_sizes := [16]int.[0, 0, 1, 16, 0, 0, 4, 8, 1, 2, 4, 8, 1, 2, 4, 8];
+  exp_align := [16]int.[1, 1, 1, 8, 1, 1, 4, 8, 1, 2, 4, 8, 1, 2, 4, 8];
+  exp_bits  := [16]int.[0, 0, 8, 0, 0, 0, 32, 64, 8, 16, 32, 64, 8, 16, 32, 64];
+  exp_sign  := [16]bool.[false, false, false, false, true, true, true, true, true, true, true, true, false, false, false, false];
+  for bi: 0..<16 {
+    bt := DAB_builtin_ag_type(bi);
+    #assert bt.kind == exp_kinds[bi] && bt.size == exp_sizes[bi] && bt.alignment == exp_align[bi] && bt.bits == exp_bits[bi] && bt.is_signed == exp_sign[bi];
+  }
+
+  // Individual base flags in DAB_ck_base_flags
+  #assert DAB_ck_base_flags(DAB_CkNode.{}) == 0;
+  #assert DAB_ck_base_flags(DAB_CkNode.{flag = true}) == AG_F_FLAG;
+  #assert DAB_ck_base_flags(DAB_CkNode.{flag2 = true}) == AG_F_FLAG2;
+  #assert DAB_ck_base_flags(DAB_CkNode.{negative = true}) == AG_F_NEGATIVE;
+  #assert DAB_ck_base_flags(DAB_CkNode.{folded = true}) == AG_F_FOLDED;
+  #assert DAB_ck_base_flags(DAB_CkNode.{builtin_print = true}) == AG_F_BUILTIN_PRINT;
+  #assert DAB_ck_base_flags(DAB_CkNode.{unit_generated = true}) == AG_F_UNIT_GENERATED;
+  #assert DAB_ck_base_flags(DAB_CkNode.{generic = true}) == AG_F_GENERIC;
+  #assert DAB_ck_base_flags(DAB_CkNode.{collides = true}) == AG_F_COLLIDES;
+  #assert DAB_ck_base_flags(DAB_CkNode.{effect_present = true}) == AG_F_EFFECT_PRESENT;
+  #assert DAB_ck_base_flags(DAB_CkNode.{pure_decl = true}) == AG_F_PURE_DECL;
+  #assert DAB_ck_base_flags(DAB_CkNode.{refusal_only = true}) == AG_F_REFUSAL_ONLY;
+  #assert DAB_ck_base_flags(DAB_CkNode.{no_traps = true}) == AG_F_NO_TRAPS;
+  #assert DAB_ck_base_flags(DAB_CkNode.{total_decl = true}) == AG_F_TOTAL_DECL;
+  #assert DAB_ck_base_flags(DAB_CkNode.{prove_decl = true}) == AG_F_PROVE_DECL;
+  #assert DAB_ck_base_flags(DAB_CkNode.{linear_decl = true}) == AG_F_LINEAR_DECL;
+  #assert DAB_ck_base_flags(DAB_CkNode.{frame_decl = true}) == AG_F_FRAME_DECL;
+
+  units := [2]AG_Unit.[
+    AG_Unit.{path = "root.coax", begin = 0, end_offset = 50, authority = true},
+    AG_Unit.{path = "chk.coax", begin = 50, end_offset = 100, authority = false, check_unit = true}
+  ];
+  no_regs_arr: [1]DAB_GenSpan;
+  no_regs := no_regs_arr[0..<0];
+
+  ps: [24]DAB_PsNode;
+  ck: [28]DAB_CkNode;
+  ckt: [20]DAB_CkType;
+  agt: [20]AG_Type;
+  agn: [28]AG_Node;
+  vis: [20]int;
+  todo: [8]int;
+  procs: [8]int;
+  gens: [4]int;
+  strs: [8]int;
+  gstrs: [4]int;
+  enums: [4]int;
+  unions: [4]int;
+  consts: [4]int;
+  chks: [4]int;
+  asrts: [4]int;
+  imps: [4]int;
+
+  // Build authored AST: root=1, top-level chain 2->3->4->5->6->7->8->9->10->11->12
+  ps[0] = DAB_PsNode.{kind = AG_TAG_CONSTANT};
+  ps[1] = DAB_PsNode.{kind = AG_TAG_FILE, head = 2, flag = true};
+  ck[1] = DAB_CkNode.{kind = AG_TAG_FILE, head = 2};
+  ps[2] = DAB_PsNode.{kind = AG_TAG_IMPORT, name = "io", next = 3};
+  ck[2] = DAB_CkNode.{kind = AG_TAG_IMPORT, name = "io", next = 3};
+  ps[3] = DAB_PsNode.{kind = AG_TAG_PROC, name = "p_con", loc = AG_Loc.{offset = 5}, end_offset = 40, op = 3, syscalls_present = true, syscall_head = 13, syscalls_loc = AG_Loc.{line = 3}, next = 4};
+  ck[3] = DAB_CkNode.{kind = AG_TAG_PROC, name = "p_con", loc = AG_Loc.{offset = 5}, op = 3, next = 4};
+  ps[4] = DAB_PsNode.{kind = AG_TAG_PROC, name = "p_gen", loc = AG_Loc.{offset = 55}, end_offset = 90, op = 1, has_stack_bound = true, stack_bound = 2048, stack_bound_loc = AG_Loc.{line = 9}, ref_of = 14, next = 5};
+  ck[4] = DAB_CkNode.{kind = AG_TAG_PROC, name = "p_gen", loc = AG_Loc.{offset = 55}, op = 1, generic = true, ref_of = 14, next = 5};
+  ps[5] = DAB_PsNode.{kind = AG_TAG_CONSTANT, name = "K", end_offset = 42, next = 6};
+  ck[5] = DAB_CkNode.{kind = AG_TAG_CONSTANT, name = "K", next = 6};
+  ps[6] = DAB_PsNode.{kind = AG_TAG_STRUCT, name = "S_con", end_offset = 44, next = 7};
+  ck[6] = DAB_CkNode.{kind = AG_TAG_STRUCT, name = "S_con", next = 7};
+  ps[7] = DAB_PsNode.{kind = AG_TAG_STRUCT, name = "S_gen", end_offset = 88, next = 8};
+  ck[7] = DAB_CkNode.{kind = AG_TAG_STRUCT, name = "S_gen", generic = true, next = 8};
+  ps[8] = DAB_PsNode.{kind = AG_TAG_ENUM, name = "E", end_offset = 46, next = 9};
+  ck[8] = DAB_CkNode.{kind = AG_TAG_ENUM, name = "E", next = 9};
+  ps[9] = DAB_PsNode.{kind = AG_TAG_UNION, name = "U", end_offset = 48, next = 10};
+  ck[9] = DAB_CkNode.{kind = AG_TAG_UNION, name = "U", next = 10};
+  ps[10] = DAB_PsNode.{kind = AG_TAG_CHECK, name = "T", b = 64, c = 1, value = 1000, seed_val = 777, width = 500, next = 11};
+  ck[10] = DAB_CkNode.{kind = AG_TAG_CHECK, name = "T", next = 11};
+  ps[11] = DAB_PsNode.{kind = AG_TAG_ASSERT_DECL, a = 15, next = 12};
+  ck[11] = DAB_CkNode.{kind = AG_TAG_ASSERT_DECL, a = 15, next = 12};
+  ps[12] = DAB_PsNode.{kind = AG_TAG_PROC, name = "p_bpf2", loc = AG_Loc.{offset = 10}, end_offset = 49, op = 2, next = 0};
+  ck[12] = DAB_CkNode.{kind = AG_TAG_PROC, name = "p_bpf2", loc = AG_Loc.{offset = 10}, op = 2, next = 0};
+
+  // Non-top-level authored nodes: syscall_name (13), ref_of_spec (14), float tol (15), parallel_for (16)
+  ps[13] = DAB_PsNode.{kind = AG_TAG_SYSCALL_NAME, name = "read", next = 0, loc = AG_Loc.{line = 2, column = 1, offset = 6}};
+  ck[13] = DAB_CkNode.{kind = AG_TAG_INVALID};
+  ps[14] = DAB_PsNode.{kind = AG_TAG_REF_OF_SPEC, a = 16};
+  ck[14] = DAB_CkNode.{kind = AG_TAG_REF_OF_SPEC};
+  ps[15] = DAB_PsNode.{kind = AG_TAG_STMT_PARALLEL_FOR, has_stack_bound = true, stack_bound = 512, stack_bound_loc = AG_Loc.{line = 7}};
+  ck[15] = DAB_CkNode.{kind = AG_TAG_STMT_PARALLEL_FOR};
+  ps[16] = DAB_PsNode.{kind = AG_TAG_EXPR_FLOAT, floating = 0.001};
+  ck[16] = DAB_CkNode.{kind = AG_TAG_EXPR_FLOAT, floating = f64_bits(0.001)};
+
+  // Generic instances beyond parsed_used=16: struct inst 17 (origin 7), proc inst 18 (origin 4), self-origin proc 19 (origin 19)
+  ck[17] = DAB_CkNode.{kind = AG_TAG_STRUCT, name = "S_gen$int", origin = 7, linear_decl = true, contract_head = 1, chain = 18};
+  ck[18] = DAB_CkNode.{kind = AG_TAG_PROC, name = "p_gen$int", origin = 4, prove_decl = true, chain = 19};
+  ck[19] = DAB_CkNode.{kind = AG_TAG_PROC, name = "synth", origin = 19, no_traps = true, chain = 0};
+
+  // Composite types 16..18
+  ckt[16] = DAB_CkType.{name = "[4]int", kind = AG_KIND_ARRAY, size = 32, alignment = 0, elem = 11, length = 4, unit = 11};
+  ckt[17] = DAB_CkType.{name = "[]$T", kind = AG_KIND_VIEW, size = 16, alignment = 8, elem = 18, space = DAB_SpType.{kind = 1, frame = 2, unit = 12}};
+  ckt[18] = DAB_CkType.{name = "$T", kind = AG_KIND_PARAM};
+
+  agn[0].a = 99;
+  st := DAB_CkState.{used = 19, type_count = 19, instances = 17};
+  ff_box := [1]DAB_FileFacts.[DAB_FileFacts.{ok = true}];
+  tc := DAB_transfer_checked_graph("root.coax", ps[0..<17], 1, 16, units[..], no_regs, ck[0..<20], ckt[0..<19], st, ff_box[..], agt[0..<19], agn[0..<20], vis[0..<19], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]);
+  #assert tc.ok && agn[0].a == 0 && agt[0].name == "<invalid>" && agt[15].name == "u64";
+  #assert tc.emitted_composites == 1 && agt[16].emitted_composite && !agt[17].emitted_composite;
+  #assert agt[16].alignment == 1 && agt[16].unit_type == 11 && agt[17].unit_type == 12 && agt[17].frame_type == 2;
+  #assert tc.imports == 1 && imps[0] == 2 && tc.constants == 1 && consts[0] == 5 && tc.enums == 1 && enums[0] == 8 && tc.unions == 1 && unions[0] == 9;
+  #assert tc.checks == 1 && chks[0] == 10 && tc.assertions == 1 && asrts[0] == 15;
+  #assert tc.generics == 1 && gens[0] == 4 && tc.generic_structs == 1 && gstrs[0] == 7;
+  #assert tc.procs == 4 && procs[0] == 3 && procs[1] == 12 && procs[2] == 18 && procs[3] == 19;
+  #assert tc.structs == 2 && strs[0] == 6 && strs[1] == 17;
+  #assert agn[1].chain == 17 && agn[13].kind == AG_TAG_SYSCALL_NAME && agn[13].name == "read";
+  #assert agn[3].flags == (AG_F_AUTHORITY | AG_F_ROOT_SOURCE | AG_F_BPF_HELPER | AG_F_BPF_HELPER_ID | AG_F_SYSCALLS_PRESENT) && agn[3].syscalls_head == 13 && agn[3].syscalls_loc.line == 3;
+  #assert agn[4].flags == (AG_F_GENERIC | AG_F_INLINE_C | AG_F_CHECK_UNIT | AG_F_HAS_STACK_BOUND) && agn[4].stack_bound_loc.line == 9;
+  #assert agn[12].flags == (AG_F_AUTHORITY | AG_F_ROOT_SOURCE | AG_F_BPF_HELPER);
+  #assert AG_has_flag(agn[14].flags, AG_F_HAS_REL_TOL) && agn[14].rel_tol_bits == f64_bits(0.001);
+  #assert AG_has_flag(agn[10].flags, AG_F_HAS_SEED) && agn[10].b == 64 && agn[10].value == 1000 && agn[10].seed_val == 777 && agn[10].width == 500 && agn[10].rel_tol_bits == 500;
+  #assert AG_has_flag(agn[15].flags, AG_F_HAS_STACK_BOUND) && agn[15].stack_bound == 512 && agn[15].stack_bound_loc.line == 7;
+  #assert agn[17].end_offset == 88 && agn[18].end_offset == 90 && agn[18].ref_of == 14 && agn[18].stack_bound == 2048 && agn[18].stack_bound_loc.line == 9;
+  #assert agn[18].flags == (AG_F_PROVE_DECL | AG_F_INLINE_C | AG_F_CHECK_UNIT | AG_F_HAS_STACK_BOUND);
+  #assert agn[19].flags == AG_F_NO_TRAPS;
+  #assert ff_box[0].has_linear && ff_box[0].has_contracts && ff_box[0].has_prove && ff_box[0].has_stack_bounds && ff_box[0].has_verification_contracts;
+
+  // Minimal 0-node & 1-node valid boundaries + exact invalid boundaries + isolated instance flags
+  st0 := DAB_CkState.{used = 0, type_count = 16};
+  agn[0].chain = 55;
+  tc0 := DAB_transfer_checked_graph("r.coax", ps[0..<1], 0, 0, units[0..<0], no_regs, ck[0..<1], ckt[0..<16], st0, ff_box[..], agt[0..<16], agn[0..<1], vis[0..<16], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]);
+  #assert tc0.ok && tc0.emitted_composites == 0 && agn[0].chain == 0;
+
+  #assert !DAB_transfer_checked_graph("r.coax", ps[..], 0, -1, units[..], no_regs, ck[..], ckt[..], st0, ff_box[..], agt[..], agn[..], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("r.coax", ps[..], 1, 0, units[..], no_regs, ck[..], ckt[..], st0, ff_box[..], agt[..], agn[..], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("r.coax", ps[..], 0, 2, units[..], no_regs, ck[..], ckt[..], DAB_CkState.{used = 1, type_count = 16}, ff_box[..], agt[..], agn[..], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("r.coax", ps[..], 0, 0, units[..], no_regs, ck[..], ckt[..], DAB_CkState.{used = 0, type_count = 15}, ff_box[..], agt[..], agn[..], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("r.coax", ps[0..<1], 0, 1, units[..], no_regs, ck[..], ckt[..], DAB_CkState.{used = 1, type_count = 16}, ff_box[..], agt[..], agn[..], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("r.coax", ps[..], 0, 1, units[..], no_regs, ck[0..<1], ckt[..], DAB_CkState.{used = 1, type_count = 16}, ff_box[..], agt[..], agn[..], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("r.coax", ps[..], 0, 0, units[..], no_regs, ck[..], ckt[0..<15], st0, ff_box[..], agt[..], agn[..], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("r.coax", ps[..], 0, 0, units[..], no_regs, ck[..], ckt[..], st0, ff_box[..], agt[0..<15], agn[..], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("r.coax", ps[..], 0, 1, units[..], no_regs, ck[..], ckt[..], DAB_CkState.{used = 1, type_count = 16}, ff_box[..], agt[..], agn[0..<1], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("r.coax", ps[..], 0, 0, units[..], no_regs, ck[..], ckt[..], st0, ff_box[0..<0], agt[..], agn[..], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("root.coax", ps[..], 1, 16, units[..], no_regs, ck[..], ckt[..], st, ff_box[..], agt[..], agn[..], vis[..], todo[..], procs[0..<2], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("root.coax", ps[..], 1, 16, units[..], no_regs, ck[..], ckt[..], st, ff_box[..], agt[..], agn[..], vis[..], todo[0..<0], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+  #assert !DAB_transfer_checked_graph("root.coax", ps[..], -1, 16, units[..], no_regs, ck[..], ckt[..], st, ff_box[..], agt[..], agn[..], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]).ok;
+}
+
+#test "dab_isolated_instance_and_edge_cases" {
+  no_regs_arr: [1]DAB_GenSpan;
+  no_regs := no_regs_arr[0..<0];
+  no_u_arr: [1]AG_Unit;
+  no_u := no_u_arr[0..<0];
+  ps: [8]DAB_PsNode;
+  ck: [8]DAB_CkNode;
+  ckt: [20]DAB_CkType;
+  agt: [20]AG_Type;
+  agn: [8]AG_Node;
+  vis: [20]int;
+  todo: [8]int;
+  procs: [8]int;
+  gens: [4]int;
+  strs: [8]int;
+  gstrs: [4]int;
+  enums: [4]int;
+  unions: [4]int;
+  consts: [4]int;
+  chks: [4]int;
+  asrts: [4]int;
+  imps: [4]int;
+  ff_box := [1]DAB_FileFacts.[DAB_FileFacts.{ok = true}];
+
+  // 0-unit authored proc at id=1 (root=0, flag=false -> !authority, is_root=true) + cyclic top-level next
+  ps[0] = DAB_PsNode.{kind = AG_TAG_FILE, head = 1, flag = false};
+  ck[0] = DAB_CkNode.{kind = AG_TAG_FILE, head = 1};
+  ps[1] = DAB_PsNode.{kind = AG_TAG_PROC, name = "g", has_stack_bound = true, stack_bound = 256, next = 1};
+  ck[1] = DAB_CkNode.{kind = AG_TAG_PROC, name = "g", generic = true, next = 1};
+  // Cyclic instance chain at id=2 (origin = 1 -> so = 1!)
+  ck[2] = DAB_CkNode.{kind = AG_TAG_PROC, name = "g$int", origin = 1, ref_of = 5, total_decl = true, chain = 2};
+  ckt[16] = DAB_CkType.{kind = AG_KIND_STRUCT, decl = 1};
+  ckt[17] = DAB_CkType.{kind = AG_KIND_OPTIONAL, elem = 16};
+  ckt[18] = DAB_CkType.{kind = AG_KIND_STRUCT, decl = 2};
+  ckt[19] = DAB_CkType.{kind = AG_KIND_OPTIONAL, elem = 18};
+  ff_box[0] = DAB_FileFacts.{ok = true};
+  tc_cyc := DAB_transfer_checked_graph("r.coax", ps[0..<2], 0, 1, no_u, no_regs, ck[0..<3], ckt[..], DAB_CkState.{used = 2, type_count = 20, instances = 2}, ff_box[..], agt[..], agn[0..<3], vis[..], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]);
+  #assert tc_cyc.ok && tc_cyc.generics == 1 && tc_cyc.procs == 2 && !agt[17].emitted_composite && agt[19].emitted_composite;
+  #assert !AG_has_flag(agn[1].flags, AG_F_AUTHORITY) && AG_has_flag(agn[1].flags, AG_F_ROOT_SOURCE);
+  #assert AG_has_flag(agn[2].flags, AG_F_ROOT_SOURCE | AG_F_HAS_STACK_BOUND) && !AG_has_flag(agn[2].flags, AG_F_AUTHORITY | AG_F_CHECK_UNIT);
+  #assert agn[2].ref_of == 5 && agn[2].stack_bound == 256 && ff_box[0].has_verification_contracts && !ff_box[0].has_prove && !ff_box[0].has_contracts;
+
+  // Decreasing-only proc instance + struct instance with contract_head only + origin out-of-bounds + ref_of_spec a=1 & a=0 & a>parsed_used
+  ps[0] = DAB_PsNode.{kind = AG_TAG_FILE, head = 0};
+  ck[0] = DAB_CkNode.{kind = AG_TAG_FILE};
+  ps[1] = DAB_PsNode.{kind = AG_TAG_EXPR_FLOAT, floating = 0.5};
+  ck[1] = DAB_CkNode.{kind = AG_TAG_EXPR_FLOAT, floating = f64_bits(0.5)};
+  ps[2] = DAB_PsNode.{kind = AG_TAG_REF_OF_SPEC, a = 1};
+  ck[2] = DAB_CkNode.{kind = AG_TAG_REF_OF_SPEC};
+  ps[3] = DAB_PsNode.{kind = AG_TAG_REF_OF_SPEC, a = 0};
+  ck[3] = DAB_CkNode.{kind = AG_TAG_REF_OF_SPEC};
+  ps[4] = DAB_PsNode.{kind = AG_TAG_REF_OF_SPEC, a = 9};
+  ck[4] = DAB_CkNode.{kind = AG_TAG_REF_OF_SPEC};
+  ck[5] = DAB_CkNode.{kind = AG_TAG_STRUCT, origin = 0, contract_head = 1, chain = 6};
+  ck[6] = DAB_CkNode.{kind = AG_TAG_PROC, origin = 99, decreases_head = 1, chain = 0};
+  ff_box[0] = DAB_FileFacts.{ok = true};
+  tc_iso := DAB_transfer_checked_graph("r.coax", ps[0..<5], 0, 4, no_u, no_regs, ck[0..<7], ckt[0..<16], DAB_CkState.{used = 6, type_count = 16, instances = 5}, ff_box[..], agt[0..<16], agn[0..<7], vis[0..<16], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]);
+  #assert tc_iso.ok && AG_has_flag(agn[2].flags, AG_F_HAS_REL_TOL) && !AG_has_flag(agn[3].flags, AG_F_HAS_REL_TOL) && !AG_has_flag(agn[4].flags, AG_F_HAS_REL_TOL);
+  #assert ff_box[0].has_contracts && !ff_box[0].has_linear && ff_box[0].has_verification_contracts;
+
+  // Proc in unmapped offset (u == -1), 1-unit check_unit/authority at u == 0, 2-hop so, prove-only inst, used=1 inst=1, negative head/orig, non-authored invalid
+  u1 := [1]AG_Unit.[AG_Unit.{path = "only.coax", begin = 0, end_offset = 20, authority = true, check_unit = true}];
+  ps[0] = DAB_PsNode.{kind = AG_TAG_FILE, head = -1, flag = false};
+  ck[0] = DAB_CkNode.{kind = AG_TAG_FILE, head = -1};
+  ps[1] = DAB_PsNode.{kind = AG_TAG_PROC, loc = AG_Loc.{offset = 0}, has_stack_bound = true, stack_bound = 64};
+  ck[1] = DAB_CkNode.{kind = AG_TAG_PROC, loc = AG_Loc.{offset = 0}, generic = true, chain = 0};
+  ff_box[0] = DAB_FileFacts.{ok = true};
+  tc_u1 := DAB_transfer_checked_graph("only.coax", ps[0..<2], 0, 1, u1[..], no_regs, ck[0..<2], ckt[0..<16], DAB_CkState.{used = 1, type_count = 16, instances = 1}, ff_box[..], agt[0..<16], agn[0..<2], vis[0..<16], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]);
+  #assert tc_u1.ok && tc_u1.procs == 1 && agn[1].chain == 1 && agn[1].flags == (AG_F_GENERIC | AG_F_AUTHORITY | AG_F_ROOT_SOURCE | AG_F_CHECK_UNIT | AG_F_HAS_STACK_BOUND);
+
+  u2 := [2]AG_Unit.[
+    AG_Unit.{path = "a.coax", begin = 0, end_offset = 10, authority = false},
+    AG_Unit.{path = "b.coax", begin = 10, end_offset = 20, authority = true}
+  ];
+  ps[0] = DAB_PsNode.{kind = AG_TAG_FILE, head = 0};
+  ck[0] = DAB_CkNode.{kind = AG_TAG_FILE};
+  ps[1] = DAB_PsNode.{kind = AG_TAG_PROC, loc = AG_Loc.{offset = 99}, has_stack_bound = true, stack_bound = 300};
+  ck[1] = DAB_CkNode.{kind = AG_TAG_PROC, loc = AG_Loc.{offset = 99}, generic = true};
+  ps[2] = DAB_PsNode.{kind = AG_TAG_PROC, loc = AG_Loc.{offset = 12}, has_stack_bound = true, stack_bound = 111};
+  ck[2] = DAB_CkNode.{kind = AG_TAG_PROC, loc = AG_Loc.{offset = 12}, origin = 1, ref_of = 9};
+  // ck[3]: non-authored AG_TAG_INVALID (ps slice ends at 3 so ps[3] would trap!); ck[4]: 2-hop proc inst -> 2 -> 1, prove_decl=true; ck[5]: struct inst with orig = 6 (state.used); ck[6]: authored-like struct at state.used
+  ck[3] = DAB_CkNode.{kind = AG_TAG_INVALID};
+  ck[4] = DAB_CkNode.{kind = AG_TAG_PROC, origin = 2, ref_of = 7, prove_decl = true, chain = 5};
+  ck[5] = DAB_CkNode.{kind = AG_TAG_STRUCT, origin = 6, chain = 7};
+  ck[6] = DAB_CkNode.{kind = AG_TAG_STRUCT};
+  ck[7] = DAB_CkNode.{kind = AG_TAG_STRUCT, origin = -1, chain = 0};
+  ff_box[0] = DAB_FileFacts.{ok = true};
+  tc_au := DAB_transfer_checked_graph("other.coax", ps[0..<3], 0, 2, u2[..], no_regs, ck[0..<8], ckt[0..<16], DAB_CkState.{used = 7, type_count = 16, instances = 4}, ff_box[..], agt[0..<16], agn[0..<8], vis[0..<16], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]);
+  #assert tc_au.ok && agn[1].flags == (AG_F_GENERIC | AG_F_HAS_STACK_BOUND);
+  #assert agn[4].flags == (AG_F_PROVE_DECL | AG_F_AUTHORITY | AG_F_HAS_STACK_BOUND) && agn[4].stack_bound == 300 && agn[4].ref_of == 7;
+  #assert ff_box[0].has_prove && ff_box[0].has_contracts && ff_box[0].has_verification_contracts && ff_box[0].has_stack_bounds;
+
+  // Authoring stack_bound already present on inst (ps[2] has stack_bound=111, inst=2, origin=1 has 300) + struct orig at state.used (id=2)
+  ps[1] = DAB_PsNode.{kind = AG_TAG_PROC, has_stack_bound = true, stack_bound = 300, end_offset = 77};
+  ck[1] = DAB_CkNode.{kind = AG_TAG_PROC, generic = true};
+  ps[2] = DAB_PsNode.{kind = AG_TAG_PROC, has_stack_bound = true, stack_bound = 111};
+  ck[2] = DAB_CkNode.{kind = AG_TAG_PROC, origin = 1, chain = 3};
+  ps[3] = DAB_PsNode.{kind = AG_TAG_STRUCT};
+  ck[3] = DAB_CkNode.{kind = AG_TAG_STRUCT, origin = 4, chain = 4};
+  ps[4] = DAB_PsNode.{kind = AG_TAG_PROC, end_offset = 89};
+  ck[4] = DAB_CkNode.{kind = AG_TAG_PROC, origin = 4, chain = 0};
+  tc_sb := DAB_transfer_checked_graph("r.coax", ps[0..<5], 0, 4, no_u, no_regs, ck[0..<5], ckt[0..<16], DAB_CkState.{used = 4, type_count = 16, instances = 2}, ff_box[..], agt[0..<16], agn[0..<5], vis[0..<16], todo[..], procs[..], gens[..], strs[..], gstrs[..], enums[..], unions[..], consts[..], chks[..], asrts[..], imps[..]);
+  #assert tc_sb.ok && agn[2].stack_bound == 111 && agn[2].end_offset == 77 && agn[3].end_offset == 89 && agn[4].end_offset == 89;
+}

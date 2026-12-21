@@ -63,14 +63,14 @@ trap 'rm -rf "$work"' EXIT
   printf ')COAX_FP";\n'
 } > "$work/proto_runtime.inc"
 pids=()
-for seed in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide; do
+for seed in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide cli-args-pass diagnostics-pass; do
   "${CC:-cc}" "${c_flags[@]}" -c "bootstrap/$seed.c" -o "$work/seed-$seed.o" &
   pids+=("$!")
 done
 "${CC:-cc}" "${c_flags[@]}" -O2 -c src/host_shim.c -o "$work/host_shim.o" &
 pids+=("$!")
 for pid in "${pids[@]}"; do wait "$pid"; done
-"${CXX:-c++}" "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I bootstrap -I "$work" -o "$work/stage0" src/main.cpp "$work/host_shim.o" "$work/seed-check-domains.o" "$work/seed-mutation-schedule.o" "$work/seed-budget.o" "$work/seed-profiles.o" "$work/seed-lexer.o" "$work/seed-parser.o" "$work/seed-checker.o" "$work/seed-sources.o" "$work/seed-errors-pass.o" "$work/seed-verify-pass.o" "$work/seed-jobs-pass.o" "$work/seed-trap-elide.o" ${link_flags[@]+"${link_flags[@]}"}
+"${CXX:-c++}" "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I bootstrap -I "$work" -o "$work/stage0" src/main.cpp "$work/host_shim.o" "$work/seed-check-domains.o" "$work/seed-mutation-schedule.o" "$work/seed-budget.o" "$work/seed-profiles.o" "$work/seed-lexer.o" "$work/seed-parser.o" "$work/seed-checker.o" "$work/seed-sources.o" "$work/seed-errors-pass.o" "$work/seed-verify-pass.o" "$work/seed-jobs-pass.o" "$work/seed-trap-elide.o" "$work/seed-cli-args-pass.o" "$work/seed-diagnostics-pass.o" ${link_flags[@]+"${link_flags[@]}"}
 fi
 # Gate results. A passing stage0 gate is kept in $COAX_GATE_CACHE (default
 # ~/.cache/coax-gates/) under a key that hashes stage0's inputs, the gate's
@@ -305,7 +305,7 @@ for ctir_mod in parse_common parse_llvm parse_arm64 parse_x86_64 parse_ptx ast_l
   gate "$work/stage0" test "lib/compiler/ctir/$ctir_mod.coax" --library
   gate "$work/stage0" mutate "lib/compiler/ctir/$ctir_mod.coax" --root-only --library
 done
-for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit emit/gpu-narrow emit/cuda-emit emit/metal-compute-emit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
+for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit emit/gpu-narrow emit/cuda-emit emit/metal-compute-emit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve driver/cli-args driver/diagnostics driver/ast-build passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
   gate "$work/stage0" test "lib/compiler/$pass.coax" --library
   gate "$work/stage0" mutate "lib/compiler/$pass.coax" --root-only --library
 done
@@ -321,6 +321,12 @@ cmp bootstrap/jobs-pass.h "$work/jobs-pass.h"
 "$work/stage0" c lib/compiler/passes/trap-elide.coax --library --header "$work/trap-elide.h" > "$work/trap-elide.c"
 cmp bootstrap/trap-elide.c "$work/trap-elide.c"
 cmp bootstrap/trap-elide.h "$work/trap-elide.h"
+"$work/stage0" c lib/compiler/driver/cli-args.coax --library --header "$work/cli-args-pass.h" > "$work/cli-args-pass.c"
+cmp bootstrap/cli-args-pass.c "$work/cli-args-pass.c"
+cmp bootstrap/cli-args-pass.h "$work/cli-args-pass.h"
+"$work/stage0" c lib/compiler/driver/diagnostics.coax --library --header "$work/diagnostics-pass.h" > "$work/diagnostics-pass.c"
+cmp bootstrap/diagnostics-pass.c "$work/diagnostics-pass.c"
+cmp bootstrap/diagnostics-pass.h "$work/diagnostics-pass.h"
 gate "$work/stage0" test lib/compiler/lexer.coax
 gate "$work/stage0" mutate lib/compiler/lexer.coax
 "$work/stage0" c lib/compiler/lexer.coax --library --header "$work/lexer.h" > "$work/lexer.c"
@@ -430,7 +436,7 @@ gate "$work/coax" test lib/compiler/ctir/tv_spirv.coax --library
 for ctir_mod in parse_common parse_llvm parse_arm64 parse_x86_64 parse_ptx ast_lower emit_c_harness emit_spirv emit_ptx lockstep driver; do
   gate "$work/coax" test "lib/compiler/ctir/$ctir_mod.coax" --library
 done
-for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit emit/gpu-narrow emit/cuda-emit emit/metal-compute-emit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
+for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit emit/gpu-narrow emit/cuda-emit emit/metal-compute-emit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve driver/cli-args driver/diagnostics driver/ast-build passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
   gate "$work/coax" test "lib/compiler/$pass.coax" --library
 done
 "$work/coax" c lib/compiler/driver/errors.coax --library --header "$work/final-errors-pass.h" > "$work/final-errors-pass.c"
@@ -445,6 +451,12 @@ cmp bootstrap/jobs-pass.h "$work/final-jobs-pass.h"
 "$work/coax" c lib/compiler/passes/trap-elide.coax --library --header "$work/final-trap-elide.h" > "$work/final-trap-elide.c"
 cmp bootstrap/trap-elide.c "$work/final-trap-elide.c"
 cmp bootstrap/trap-elide.h "$work/final-trap-elide.h"
+"$work/coax" c lib/compiler/driver/cli-args.coax --library --header "$work/final-cli-args-pass.h" > "$work/final-cli-args-pass.c"
+cmp bootstrap/cli-args-pass.c "$work/final-cli-args-pass.c"
+cmp bootstrap/cli-args-pass.h "$work/final-cli-args-pass.h"
+"$work/coax" c lib/compiler/driver/diagnostics.coax --library --header "$work/final-diagnostics-pass.h" > "$work/final-diagnostics-pass.c"
+cmp bootstrap/diagnostics-pass.c "$work/final-diagnostics-pass.c"
+cmp bootstrap/diagnostics-pass.h "$work/final-diagnostics-pass.h"
 "$work/coax" c lib/compiler/lexer.coax --library --header "$work/final-lexer.h" > "$work/final-lexer.c"
 cmp bootstrap/lexer.c "$work/final-lexer.c"
 "$work/coax" c lib/compiler/parser.coax --library --header "$work/final-parser.h" > "$work/final-parser.c"

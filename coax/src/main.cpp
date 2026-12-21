@@ -40,6 +40,8 @@
 #include "profiles.h"
 #include "check-domains.h"
 #include "errors-pass.h"
+#include "cli-args-pass.h"
+#include "diagnostics-pass.h"
 #include "mutation-schedule.h"
 #include "sources.h"
 #include "verify-pass.h"
@@ -4476,85 +4478,48 @@ void *arena_alloc(Arena *a, size_t size) {
   return p;
 }
 
-std::string json_string(const std::string &s) {
-  std::string out = "\"";
-  for (unsigned char c : s) {
-    if (c == '"' || c == '\\') { out += '\\'; out += (char)c; }
-    else if (c == '\n') out += "\\n";
-    else if (c < 0x20) {
-      char buf[8];
-      snprintf(buf, sizeof buf, "\\u%04x", c);
-      out += buf;
-    } else out += (char)c;
+static coax_string ddg_sv(const std::string &s) { return {s.data(), (int64_t)s.size()}; }
+static coax_string ddg_cstr(const char *s) { return {s ? s : "", s ? (int64_t)strlen(s) : 0}; }
+template <class F> static std::string ddg_str(F &&fn, size_t init_cap = 256) {
+  for (size_t cap = init_cap;; cap *= 2) {
+    std::vector<uint8_t> buf(cap);
+    const auto r = fn(coax_v_u8{buf.data(), (int64_t)cap});
+    if (!r.overflow) return r.written > 0 ? std::string((const char *)buf.data(), (size_t)r.written) : std::string();
   }
-  return out + "\"";
+}
+static std::vector<coax_t_DDG_UnitSpan> ddg_units(const Source *src) {
+  std::vector<coax_t_DDG_UnitSpan> out;
+  if (!src) return out;
+  out.reserve(src->units.size());
+  for (const auto &u : src->units) out.push_back({ddg_sv(u->path), ddg_sv(u->text), u->begin, u->end, u->first_line});
+  return out;
+}
+static std::vector<coax_t_DDG_GenRegion> ddg_regions(const Source *src) {
+  std::vector<coax_t_DDG_GenRegion> out;
+  if (!src) return out;
+  out.reserve(src->generated.size());
+  for (const auto &r : src->generated)
+    out.push_back({r.start, r.end, {r.directive.line, r.directive.col, r.directive.offset}, ddg_sv(r.prefix)});
+  return out;
+}
+static int64_t ddg_mode() { return g_diagnostics_json ? 2 : (g_json_errors ? 1 : 0); }
+
+std::string json_string(const std::string &s) {
+  return ddg_str([&](coax_v_u8 out) { return DDG_json_string(ddg_sv(s), out); }, s.size() + 16);
 }
 
 Loc diagnostic_loc(const Source *src, Loc loc) {
-  for (const GeneratedRegion &region : src->generated)
-    if (loc.offset >= region.start && loc.offset < region.end) return region.directive;
-  return loc;
+  if (!src || src->generated.empty()) return loc;
+  const auto regs = ddg_regions(src);
+  const auto m = DDG_diagnostic_loc({regs.data(), (int64_t)regs.size()}, {loc.line, loc.col, loc.offset});
+  return {(int32_t)m.loc.line, (int32_t)m.loc.col, (int32_t)m.loc.offset};
 }
 
-// --diagnostics json (schema coax.diagnostic.v1). A span is a file, its
-// 1-based line and column, a byte offset into that file and a length: the
-// token that starts there (a name, a number or a string), one byte, or zero at
-// a line's end. A fix whose text is "add 'X'" or "add 'X' before the end of the
-// line" also carries the insertion as an edit; other fixes carry text only.
 struct PendingNote { const Source *src; Loc loc; bool has_loc; std::string message; };
 static std::vector<PendingNote> g_pending_notes;
 
 void diagnostic_note(const Source *src, Loc loc, bool has_loc, const std::string &message) {
   if (g_diagnostics_json) g_pending_notes.push_back({src, loc, has_loc, message});
-}
-
-struct FileSpan { std::string path; int32_t line = 0, col = 0, offset = 0, length = 0; const std::string *text = nullptr; };
-
-static FileSpan file_span(const Source *src, Loc loc) {
-  Loc joined = diagnostic_loc(src, loc);
-  auto point = source_point(src, joined);
-  FileSpan span;
-  span.path = point.path;
-  span.line = point.loc.line;
-  span.col = point.loc.col;
-  const std::string *text = &(src->original_text.empty() ? src->text : src->original_text);
-  int32_t offset = joined.offset;
-  for (const auto &unit : src->units)
-    if (offset >= unit->begin && offset < unit->end) { text = &unit->text; offset -= unit->begin; break; }
-  if (offset < 0) offset = 0;
-  if ((size_t)offset > text->size()) offset = (int32_t)text->size();
-  span.offset = offset;
-  span.text = text;
-  const std::string &t = *text;
-  size_t at = (size_t)offset, end = at;
-  auto word = [](unsigned char c) { return c == '_' || isalnum(c); };
-  if (at >= t.size() || t[at] == '\n') end = at;
-  else if (word((unsigned char)t[at])) { while (end < t.size() && word((unsigned char)t[end])) end++; }
-  else if (t[at] == '"') { end = at + 1; while (end < t.size() && t[end] != '"' && t[end] != '\n') end += t[end] == '\\' && end + 1 < t.size() ? 2 : 1; if (end < t.size() && t[end] == '"') end++; }
-  else end = at + 1;
-  span.length = (int32_t)(end - at);
-  return span;
-}
-
-static std::string span_json(const FileSpan &span) {
-  return "{\"file\":" + json_string(span.path) + ",\"line\":" + std::to_string(span.line) + ",\"column\":" + std::to_string(span.col) +
-         ",\"offset\":" + std::to_string(span.offset) + ",\"length\":" + std::to_string(span.length) + "}";
-}
-
-static std::string fix_edits(const FileSpan &at, const std::string &fix) {
-  if (fix.size() < 7 || fix.compare(0, 5, "add '") != 0) return "[]";
-  size_t close = fix.find('\'', 6);
-  if (close == std::string::npos) return "[]";
-  std::string insert = fix.substr(5, close - 5), rest = fix.substr(close + 1);
-  FileSpan edit = at;
-  edit.length = 0;
-  if (rest == " before the end of the line") {
-    size_t end = (size_t)at.offset;
-    while (end < at.text->size() && (*at.text)[end] != '\n') end++;
-    edit.col += (int32_t)(end - (size_t)at.offset);
-    edit.offset = (int32_t)end;
-  } else if (!rest.empty()) return "[]";
-  return "[{\"span\":" + span_json(edit) + ",\"replacement\":" + json_string(insert) + "}]";
 }
 
 static void diagnostic_json(const char *severity, const char *code, const std::string &message, const std::string &span,
@@ -4569,79 +4534,79 @@ void emit_opt_note(const Source *src, Loc loc, const char *code, const char *pas
                    const std::string &proc, const std::string &reason) {
   if (!g_opt_notes || g_quiet_errors) return;
   std::string path;
-  int32_t line = loc.line > 0 ? loc.line : 1;
+  int64_t line = loc.line > 0 ? loc.line : 1;
   if (src) {
-    Loc joined = diagnostic_loc(src, loc);
-    auto point = source_point(src, joined);
-    path = point.path;
-    if (point.loc.line > 0) line = point.loc.line;
+    const auto units = ddg_units(src);
+    const auto regs = ddg_regions(src);
+    const auto pt = DDG_source_point(ddg_sv(src->path), {units.data(), (int64_t)units.size()},
+                                     {regs.data(), (int64_t)regs.size()}, {loc.line, loc.col, loc.offset});
+    path.assign(pt.path.data, (size_t)pt.path.count);
+    if (pt.loc.line > 0) line = pt.loc.line;
   }
   const std::string dedup_key = path + "\n" + std::to_string(line) + "\n" + code + "\n" + pass + "\n" + proc + "\n" + reason;
   if (!g_emitted_opt_notes.insert(dedup_key).second) return;
-  if (g_json_errors) {
-    fprintf(stderr, "{\"kind\":\"note\",\"code\":%s,\"pass\":%s,\"proc\":%s,\"file\":%s,\"line\":%d,\"reason\":%s}\n",
-            json_string(code).c_str(), json_string(pass).c_str(), json_string(proc).c_str(),
-            json_string(path).c_str(), (int)line, json_string(reason).c_str());
-  } else {
-    fprintf(stderr, "%s:%d: note[%s] (%s): %s\n", path.c_str(), (int)line, pass, code, reason.c_str());
-  }
+  const std::string rendered = ddg_str([&](coax_v_u8 out) {
+    return DDG_render_opt_note(g_json_errors, ddg_sv(path), line, ddg_cstr(code), ddg_cstr(pass), ddg_sv(proc), ddg_sv(reason), out);
+  });
+  fputs(rendered.c_str(), stderr);
 }
 struct CapacityUse {std::string code;uint64_t used=0,limit=0;CapacityDetail detail;};
-// The refusal the next error_at reports (capacity_refusal), if any, and every resource refused.
 static std::unique_ptr<CapacityRefusal> g_pending_capacity;
 static std::set<std::string> g_refused;
-static std::map<std::string,CapacityUse> g_capacity;  // by limit name: its use nearest the limit
-// The near-limit fraction, in percent of a limit: --near-limit P, else
-// COAX_NEAR_LIMIT, else 75 (0: not chosen yet).
+static std::map<std::string,CapacityUse> g_capacity;
 static uint32_t g_near_percent = 0;
-static bool parse_near_percent(const char *text, uint32_t *out) {
-  if (!text || !*text) return false;
-  uint32_t v = 0;
-  for (const char *p = text; *p; p++) {
-    if (*p < '0' || *p > '9' || v > 100) return false;
-    v = v * 10 + (uint32_t)(*p - '0');
-  }
-  if (v < 1 || v > 100) return false;
-  *out = v;
-  return true;
-}
 uint32_t capacity_near_percent() {
   if (!g_near_percent) {
     uint32_t v = 75;
     if (const char *env = getenv("COAX_NEAR_LIMIT")) {
-      if (!parse_near_percent(env, &v)) {
-        fprintf(stderr, "coax: COAX_NEAR_LIMIT must be a whole percent from 1 to 100; using 75\n");
-        v = 75;
-      }
+      const auto p = DDG_parse_near_percent(ddg_cstr(env));
+      if (p.ok) v = p.percent;
+      else fprintf(stderr, "coax: COAX_NEAR_LIMIT must be a whole percent from 1 to 100; using 75\n");
     }
     g_near_percent = v;
   }
   return g_near_percent;
 }
 bool capacity_near(uint64_t used, uint64_t limit) {
-  if (!limit) return false;
-  const uint32_t p = capacity_near_percent();
-  // 75 is CB_near exactly: used*4 > limit*3.
-  if (p == 75) return CB_near(used, limit);
-  if (p == 100) return used >= limit;
-  return (unsigned __int128)used * 100 > (unsigned __int128)limit * p;
+  return DDG_capacity_near(used, limit, capacity_near_percent());
 }
 void capacity_rank(std::vector<CapacityConsumer> *consumers) {
-  std::stable_sort(consumers->begin(), consumers->end(), [](const CapacityConsumer &a, const CapacityConsumer &b) {
-    if (a.amount != b.amount) return a.amount > b.amount;
-    return a.loc.offset < b.loc.offset;
-  });
-  consumers->erase(std::remove_if(consumers->begin(), consumers->end(), [](const CapacityConsumer &c) { return !c.amount; }), consumers->end());
-  if (consumers->size() > CAPACITY_TOP) consumers->resize(CAPACITY_TOP);
+  if (consumers->empty()) return;
+  std::vector<char> idx_backing(consumers->size() + 1, 'i');
+  std::vector<coax_t_DDG_Consumer> items(consumers->size());
+  for (size_t i = 0; i < consumers->size(); i++) {
+    const auto &c = (*consumers)[i];
+    items[i] = {ddg_sv(c.what), c.loc.offset, c.amount, {idx_backing.data(), (int64_t)i}, {"", 0}, {"", 0}};
+  }
+  const int64_t kept = DDG_capacity_rank({items.data(), (int64_t)items.size()});
+  std::vector<CapacityConsumer> ranked;
+  ranked.reserve((size_t)kept);
+  for (int64_t k = 0; k < kept; k++) ranked.push_back(std::move((*consumers)[(size_t)items[(size_t)k].at.count]));
+  *consumers = std::move(ranked);
 }
-// Resolves each consumer's location now: the source may be gone when the report prints.
+static std::vector<coax_t_DDG_Consumer> ddg_consumers(const CapacityDetail &d) {
+  std::vector<coax_t_DDG_Consumer> out;
+  out.reserve(d.consumers.size());
+  for (const auto &c : d.consumers)
+    out.push_back({ddg_sv(c.what), c.loc.offset, c.amount, ddg_sv(c.at), ddg_sv(c.span_json), ddg_sv(c.place_json)});
+  return out;
+}
 static void freeze_detail(CapacityDetail *d) {
+  const auto units = ddg_units(d->src);
+  const auto regs = ddg_regions(d->src);
   for (CapacityConsumer &c : d->consumers) {
-    if (!c.has_loc || !d->src) { c.span_json = "null"; c.place_json = "\"file\":null,\"line\":0,\"col\":0"; continue; }
-    const SourcePoint at = source_point(d->src, c.loc);
-    c.at = at.path + ":" + std::to_string(at.loc.line) + ":" + std::to_string(at.loc.col);
-    c.span_json = span_json(file_span(d->src, c.loc));
-    c.place_json = "\"file\":" + json_string(at.path) + ",\"line\":" + std::to_string(at.loc.line) + ",\"col\":" + std::to_string(at.loc.col);
+    if (!c.has_loc || !d->src) {
+      c.span_json = "null";
+      c.place_json = ddg_str([&](coax_v_u8 out) { return DDG_place_json(false, {}, out); });
+      continue;
+    }
+    const coax_t_DDG_Loc cloc{c.loc.line, c.loc.col, c.loc.offset};
+    const auto pt = DDG_source_point(ddg_sv(d->src->path), {units.data(), (int64_t)units.size()}, {regs.data(), (int64_t)regs.size()}, cloc);
+    const auto sp = DDG_file_span(ddg_sv(d->src->path), ddg_sv(d->src->text), ddg_sv(d->src->original_text),
+                                  {units.data(), (int64_t)units.size()}, {regs.data(), (int64_t)regs.size()}, cloc);
+    c.at = ddg_str([&](coax_v_u8 out) { return DDG_point_at_text(pt, out); });
+    c.span_json = ddg_str([&](coax_v_u8 out) { return DDG_span_json(sp, out); });
+    c.place_json = ddg_str([&](coax_v_u8 out) { return DDG_place_json(true, pt, out); });
   }
   d->src = nullptr;
 }
@@ -4649,8 +4614,7 @@ void capacity_use(const char *name, const char *code, uint64_t used, uint64_t li
   if (!limit) return;
   freeze_detail(&detail);
   auto &c = g_capacity[name];
-  // Keep the use nearest its limit (used/limit largest): a limit can differ between uses.
-  if (!c.limit || (unsigned __int128)used * c.limit > (unsigned __int128)c.used * limit) c = {code, used, limit, std::move(detail)};
+  if (DDG_capacity_more_urgent(used, limit, c.used, c.limit)) c = {code, used, limit, std::move(detail)};
 }
 void capacity_use(const char *name, const char *code, uint64_t used, uint64_t limit) { capacity_use(name, code, used, limit, CapacityDetail{}); }
 // Whole-program verdicts keep frozen capacity facts, not rendered stderr.
@@ -4694,60 +4658,22 @@ static bool authority_restore_capacity(const std::string &record) {
   // call freeze_detail again, which would replace their JSON spans with null.
   for (auto &[name, c] : saved) {
     auto &now = g_capacity[name];
-    if (!now.limit || (unsigned __int128)c.used * now.limit > (unsigned __int128)now.used * c.limit) now = std::move(c);
+    if (DDG_capacity_more_urgent(c.used, c.limit, now.used, now.limit)) now = std::move(c);
   }
   return true;
 }
-static std::string capacity_text(const std::string &name, const CapacityUse &c) {
-  const uint64_t percent = (uint64_t)((unsigned __int128)c.used * 100 / c.limit);
-  const uint32_t near = capacity_near_percent();
-  const std::string threshold = near == 75 ? "above three quarters of the limit" : "above the near-limit threshold of " + std::to_string(near) + "%";
-  // A native check past its wall-time limit is not refused: the evaluator runs it (native_run.cpp, #13392).
-  const std::string past = name == "native check wall time" ? "; a check past " + std::to_string(c.limit) + " ms runs in the evaluator instead"
-                                                            : "; more than " + std::to_string(c.limit) + " fails with " + c.code;
-  return name + ": " + std::to_string(c.used) + " of " + std::to_string(c.limit) + " used (" + std::to_string(percent) + "%), " + threshold + past;
-}
-// A consumer as text: "60000 steps  a.coax:3:1  in 'build_table'".
-static std::string consumer_text(const CapacityDetail &d, const CapacityConsumer &c) {
-  return std::to_string(c.amount) + " " + d.unit + "  " + (c.at.empty() ? "" : c.at + "  ") + c.what;
-}
-static void capacity_detail_text(const char *resource, const CapacityDetail &d, bool with_fix) {
-  if (!d.consumers.empty()) {
-    fprintf(stderr, "  top users of %s:\n", resource);
-    for (const CapacityConsumer &c : d.consumers) fprintf(stderr, "    %s\n", consumer_text(d, c).c_str());
-  }
-  if (with_fix && !d.fix.empty()) fprintf(stderr, "  fix: %s\n", d.fix.c_str());
-}
-// {"resource","unit","used","limit","near_percent","consumers":[{"what","amount","span"}],"suggestion"}.
-// spans: coax.diagnostic.v1 spans; otherwise the one-line format's file, line and col.
-static std::string capacity_json(const std::string &resource, uint64_t used, uint64_t limit, const CapacityDetail &d, bool spans) {
-  std::string out = "{\"resource\":" + json_string(resource) + ",\"unit\":" + json_string(d.unit) + ",\"used\":" + std::to_string(used) +
-                    ",\"limit\":" + std::to_string(limit) + ",\"near_percent\":" + std::to_string(capacity_near_percent()) + ",\"consumers\":[";
-  bool first = true;
-  for (const CapacityConsumer &c : d.consumers) {
-    out += (first ? "" : ",") + std::string("{\"what\":") + json_string(c.what) + ",\"amount\":" + std::to_string(c.amount) +
-           (spans ? ",\"span\":" + c.span_json : "," + c.place_json) + "}";
-    first = false;
-  }
-  return out + "],\"suggestion\":" + json_string(d.fix) + "}";
-}
-// The near-limit report, once, when the command ends. A library's quiet
-// standalone check and the one-line --json format print none.
 static void capacity_notes() {
   if (g_quiet_errors || (g_json_errors && !g_diagnostics_json)) return;
+  const uint32_t near_pct = capacity_near_percent();
   for (const auto &[name, c] : g_capacity) {
-    if (!capacity_near(c.used, c.limit)) continue;
-    // A refused resource's error already listed its consumers and reduction.
-    const bool refused = g_refused.count(name) != 0;
-    if (g_diagnostics_json) {
-      const std::string fixes = c.detail.fix.empty() ? "[]" : "[{\"message\":" + json_string(c.detail.fix) + ",\"edits\":[]}]";
-      fprintf(stderr, "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"note\",\"code\":%s,\"message\":%s,\"span\":null,\"notes\":[],\"fixes\":%s,\"capacity\":%s}\n",
-              json_string(c.code).c_str(), json_string(capacity_text(name, c)).c_str(), fixes.c_str(),
-              capacity_json(name, c.used, c.limit, c.detail, true).c_str());
-    } else {
-      fprintf(stderr, "coax: note[%s]: %s\n", c.code.c_str(), capacity_text(name, c).c_str());
-      if (!refused) capacity_detail_text(name.c_str(), c.detail, true);
-    }
+    if (!DDG_capacity_near(c.used, c.limit, near_pct)) continue;
+    const auto cons = ddg_consumers(c.detail);
+    const coax_t_DDG_Capacity cap{true, g_refused.count(name) != 0, ddg_sv(name), ddg_sv(c.code),
+                                  ddg_sv(c.detail.unit), ddg_sv(c.detail.fix), c.used, c.limit, near_pct};
+    const std::string note = ddg_str([&](coax_v_u8 out) {
+      return DDG_render_capacity_note(ddg_mode(), cap, {cons.data(), (int64_t)cons.size()}, out);
+    });
+    fputs(note.c_str(), stderr);
   }
 }
 
@@ -4760,72 +4686,64 @@ void error_at(const Source *src, Loc loc, const char *code, const std::string &m
   g_error_count++;
   std::unique_ptr<CapacityRefusal> capacity = std::move(g_pending_capacity);
   if (g_quiet_errors) { g_pending_notes.clear(); return; }
-  // A capacity refusal's reduction joins the error's own fix.
-  std::string fix = given_fix;
-  if (capacity && !capacity->detail.fix.empty()) fix = fix.empty() ? capacity->detail.fix : fix + "; or " + capacity->detail.fix;
-  std::string reported = message;
-  bool generated = false;
-  for (const GeneratedRegion &region : src->generated)
-    if (loc.offset >= region.start && loc.offset < region.end) {
-      generated = true;
-      reported += " (generated proto import " + region.prefix + ")";
-    }
-  // A spelling from another language: name the Coax spelling (errors.cpp, E0225).
-  if (!capacity && !generated) {
-    const FileSpan at = file_span(src, loc);
-    IdiomRepair repair;
-    if (at.text && idiom_repair(*at.text, (size_t)at.offset, code, message, &repair)) {
-      if (repair.recode) {
-        code = "E0225";
-        reported = repair.message;
-        fix = repair.fix;
-      } else if (fix.empty()) fix = repair.fix;
-    }
+  const auto units = ddg_units(src);
+  const auto regs = ddg_regions(src);
+  const coax_string spath = src ? ddg_sv(src->path) : coax_string{"", 0};
+  const coax_string ftext = src ? ddg_sv(src->text) : coax_string{"", 0};
+  const coax_string otext = src ? ddg_sv(src->original_text) : coax_string{"", 0};
+  const auto prep = DDG_prepare_error(spath, ftext, otext, {units.data(), (int64_t)units.size()},
+                                      {regs.data(), (int64_t)regs.size()}, {loc.line, loc.col, loc.offset}, capacity != nullptr);
+  IdiomRepair cpp_rep;
+  coax_t_DDG_Repair rep{};
+  if (prep.try_idiom_repair &&
+      idiom_repair(std::string(prep.span.text.data ? prep.span.text.data : "", (size_t)prep.span.text.count),
+                   (size_t)prep.span.offset, code, message, &cpp_rep)) {
+    rep = {true, cpp_rep.recode, ddg_sv(cpp_rep.message), ddg_sv(cpp_rep.fix)};
   }
+  std::vector<coax_t_DDG_Note> notes;
+  std::vector<std::vector<coax_t_DDG_UnitSpan>> note_units;
+  std::vector<std::vector<coax_t_DDG_GenRegion>> note_regs;
   if (g_diagnostics_json) {
-    FileSpan span = file_span(src, loc);
-    std::string notes;
-    for (const PendingNote &note : g_pending_notes)
-      notes += (notes.empty() ? "" : ",") + std::string("{\"message\":") + json_string(note.message) + ",\"span\":" +
-               (note.has_loc ? span_json(file_span(note.src, note.loc)) : "null") + "}";
-    g_pending_notes.clear();
-    std::string fixes = fix.empty() ? "[]" : "[{\"message\":" + json_string(fix) + ",\"edits\":" + fix_edits(span, fix) + "}]";
-    if (capacity)
-      fprintf(stderr, "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"error\",\"code\":%s,\"message\":%s,\"span\":%s,\"notes\":[%s],\"fixes\":%s,\"capacity\":%s}\n",
-              json_string(code).c_str(), json_string(reported).c_str(), span_json(span).c_str(), notes.c_str(), fixes.c_str(),
-              capacity_json(capacity->resource, capacity->used, capacity->limit, capacity->detail, true).c_str());
-    else diagnostic_json("error", code, reported, span_json(span), notes, fixes);
-    return;
-  }
-  Loc joined = diagnostic_loc(src, loc);
-  auto point = source_point(src, joined);
-  loc = point.loc;
-  if (g_json_errors) {
-    if (capacity)
-      fprintf(stderr, "{\"file\": %s, \"line\": %d, \"col\": %d, \"code\": \"%s\", \"message\": %s, \"fix\": %s, \"capacity\": %s}\n",
-              json_string(point.path).c_str(), loc.line, loc.col, code, json_string(reported).c_str(), json_string(fix).c_str(),
-              capacity_json(capacity->resource, capacity->used, capacity->limit, capacity->detail, false).c_str());
-    else
-      fprintf(stderr, "{\"file\": %s, \"line\": %d, \"col\": %d, \"code\": \"%s\", \"message\": %s, \"fix\": %s}\n",
-              json_string(point.path).c_str(), loc.line, loc.col, code, json_string(reported).c_str(),
-              json_string(fix).c_str());
-    return;
-  }
-  fprintf(stderr, "%s:%d:%d: error[%s]: %s\n", point.path.c_str(), loc.line, loc.col, code, reported.c_str());
-  show_source(stderr, src, joined);
-  if (capacity) {
-    fprintf(stderr, "  %s: %llu%s%s needed, the limit is %llu\n", capacity->resource.c_str(), (unsigned long long)capacity->used,
-            capacity->detail.unit.empty() ? "" : " ", capacity->detail.unit.c_str(), (unsigned long long)capacity->limit);
-    capacity_detail_text(capacity->resource.c_str(), capacity->detail, false);
-  }
-  if (!fix.empty()) fprintf(stderr, "  fix: %s\n", fix.c_str());
+    note_units.reserve(g_pending_notes.size());
+    note_regs.reserve(g_pending_notes.size());
+    for (const PendingNote &pn : g_pending_notes) {
+      coax_t_DDG_FileSpan nsp{};
+      if (pn.has_loc && pn.src) {
+        note_units.push_back(ddg_units(pn.src));
+        note_regs.push_back(ddg_regions(pn.src));
+        const auto &nu = note_units.back();
+        const auto &nr = note_regs.back();
+        nsp = DDG_file_span(ddg_sv(pn.src->path), ddg_sv(pn.src->text), ddg_sv(pn.src->original_text),
+                            {nu.data(), (int64_t)nu.size()}, {nr.data(), (int64_t)nr.size()},
+                            {pn.loc.line, pn.loc.col, pn.loc.offset});
+      }
+        notes.push_back({ddg_sv(pn.message), pn.has_loc && pn.src != nullptr, nsp});
+      }
+    }
+    coax_t_DDG_Capacity cap{};
+    std::vector<coax_t_DDG_Consumer> cons;
+    if (capacity) {
+      cons = ddg_consumers(capacity->detail);
+      cap = {true, false, ddg_sv(capacity->resource), {"", 0}, ddg_sv(capacity->detail.unit),
+             ddg_sv(capacity->detail.fix), capacity->used, capacity->limit, capacity_near_percent()};
+    }
+    const std::string rendered = ddg_str([&](coax_v_u8 out) {
+      return DDG_render_error(ddg_mode(), prep, ftext, otext, {units.data(), (int64_t)units.size()},
+                              {regs.data(), (int64_t)regs.size()}, ddg_cstr(code), ddg_sv(message), ddg_sv(given_fix),
+                              rep, cap, {cons.data(), (int64_t)cons.size()}, {notes.data(), (int64_t)notes.size()}, out);
+    }, 512);
+    if (g_diagnostics_json) g_pending_notes.clear();
+    fputs(rendered.c_str(), stderr);
 }
 
 void error_after(const Source *src, Loc loc, const char *code, const std::string &message, const std::string &fix,
                  const Source *cause_src, Loc cause) {
-  const auto point = source_point(cause_src, cause);
-  const std::string note = "this may follow from the error at " + point.path + ":" + std::to_string(point.loc.line) + ":" +
-                           std::to_string(point.loc.col) + "; fix that one first";
+  const auto cu = ddg_units(cause_src);
+  const auto cr = ddg_regions(cause_src);
+  const auto cpt = DDG_source_point(cause_src ? ddg_sv(cause_src->path) : coax_string{"", 0},
+                                    {cu.data(), (int64_t)cu.size()}, {cr.data(), (int64_t)cr.size()},
+                                    {cause.line, cause.col, cause.offset});
+  const std::string note = ddg_str([&](coax_v_u8 out) { return DDG_after_note(cpt, out); });
   diagnostic_note(cause_src, cause, true, note);
   error_at(src, loc, code, message, fix);
   if (!g_quiet_errors && !g_json_errors) fprintf(stderr, "  note: %s\n", note.c_str());
@@ -4834,32 +4752,24 @@ void error_after(const Source *src, Loc loc, const char *code, const std::string
 bool error_limit() {
   static bool said = false;
   if (g_error_count < PS_report_limit()) return false;
-  if (!said && !g_quiet_errors && (g_diagnostics_json || !g_json_errors)) {
-    const std::string text = "stopped after " + std::to_string(g_error_count) + " errors; fix these and check again";
-    if (g_diagnostics_json) diagnostic_json("note", "", text, "null", "", "[]");
-    else fprintf(stderr, "coax: %s\n", text.c_str());
+  if (!said && !g_quiet_errors) {
+    const std::string line = ddg_str([&](coax_v_u8 out) { return DDG_render_error_limit(ddg_mode(), g_error_count, out); });
+    if (!line.empty()) fputs(line.c_str(), stderr);
   }
   said = true;
   return true;
 }
 
 void show_source(FILE *out, const Source *src, Loc loc) {
-  loc = diagnostic_loc(src, loc);
-  const std::string *text = &(src->original_text.empty() ? src->text : src->original_text);
-  for (const auto &unit:src->units) if (loc.offset>=unit->begin && loc.offset<unit->end) {
-    text=&unit->text;loc.offset-=unit->begin;break;
-  }
-  const std::string &t = *text;
-  size_t start = (size_t)loc.offset;
-  if (start > t.size()) start = t.size();
-  while (start > 0 && t[start - 1] != '\n') start--;
-  size_t end = start;
-  while (end < t.size() && t[end] != '\n') end++;
-  if (end > start) {
-    fprintf(out, "  %.*s\n  ", (int)(end - start), t.data() + start);
-    for (size_t i = start; i < (size_t)loc.offset && i < end; i++) fputc(t[i] == '\t' ? '\t' : ' ', out);
-    fputs("^\n", out);
-  }
+  if (!src) return;
+  const auto units = ddg_units(src);
+  const auto regs = ddg_regions(src);
+  const std::string s = ddg_str([&](coax_v_u8 buf) {
+    return DDG_show_source(ddg_sv(src->text), ddg_sv(src->original_text),
+                           {units.data(), (int64_t)units.size()}, {regs.data(), (int64_t)regs.size()},
+                           {loc.line, loc.col, loc.offset}, buf);
+  });
+  if (!s.empty()) fputs(s.c_str(), out);
 }
 
 
@@ -4948,33 +4858,45 @@ static std::string timed_path(const std::string &path) {
   const auto rel=std::filesystem::path(path).lexically_relative(std::filesystem::current_path(ec));
   return ec || rel.empty() || *rel.begin()==".." ? path : rel.string();
 }
-// The top --timings-top declarations by seconds, then by work units.
-static std::vector<const DeclCost *> top_declarations(bool by_work) {
-  std::vector<const DeclCost *> rows;
-  for (const auto &[decl, cost] : g_decl_costs.by_decl) if (cost.seconds() > 0 || cost.work() > 0 || cost.c_bytes > 0) rows.push_back(&cost);
-  std::sort(rows.begin(), rows.end(), [&](const DeclCost *a, const DeclCost *b) {
-    if (by_work ? a->work() != b->work() : a->seconds() != b->seconds()) return by_work ? a->work() > b->work() : a->seconds() > b->seconds();
-    if (a->path != b->path) return a->path < b->path;
-    return a->line != b->line ? a->line < b->line : a->name < b->name;
-  });
-  if (rows.size() > g_decl_costs.top) rows.resize(g_decl_costs.top);
-  return rows;
+static uint64_t ddg_sec_ns(double s) {
+  if (s <= 0) return 0;
+  const double ns = s * 1e9;
+  if (ns >= (double)UINT64_MAX) return UINT64_MAX;
+  const uint64_t r = (uint64_t)(ns + 0.5);
+  return r == 0 ? 1 : r;
 }
-static std::string declarations_json() {
-  std::ostringstream out;out<<std::setprecision(17);
-  out<<"{\"count\":"<<g_decl_costs.by_decl.size()<<",\"top\":"<<g_decl_costs.top;
-  for (bool by_work : {false, true}) {
-    out<<(by_work?",\"by_work\":[":",\"by_seconds\":[");bool first=true;
-    for (const DeclCost *c : top_declarations(by_work)) {
-      out<<(first?"":",")<<"{\"kind\":"<<json_string(c->kind)<<",\"name\":"<<json_string(c->name)<<",\"path\":"<<json_string(timed_path(c->path))<<",\"line\":"<<c->line
-         <<",\"seconds\":"<<c->seconds()<<",\"evaluate_seconds\":"<<c->eval_seconds<<",\"emit_seconds\":"<<c->emit_seconds<<",\"work\":"<<c->work()<<",\"nodes\":"<<c->nodes
-         <<",\"instances\":"<<c->instances<<",\"instance_nodes\":"<<c->instance_nodes<<",\"evaluated_steps\":"<<c->eval_steps<<",\"c_bytes\":"<<c->c_bytes<<"}";
-      first=false;
-    }
-    out<<"]";
+struct BuiltDeclCosts {
+  std::vector<const DeclCost *> ptrs;
+  std::vector<std::string> paths;
+  std::vector<coax_t_DDG_DeclCost> rows;
+};
+static BuiltDeclCosts build_ddg_decl_costs() {
+  BuiltDeclCosts out;
+  const size_t n = g_decl_costs.by_decl.size();
+  out.ptrs.reserve(n);
+  out.paths.reserve(n);
+  out.rows.reserve(n);
+  for (const auto &[decl, cost] : g_decl_costs.by_decl) {
+    out.ptrs.push_back(&cost);
+    out.paths.push_back(timed_path(cost.path));
   }
-  out<<"}";
-  return out.str();
+  for (size_t i = 0; i < out.ptrs.size(); i++) {
+    const DeclCost &c = *out.ptrs[i];
+    out.rows.push_back({ddg_sv(c.kind), ddg_sv(c.name), ddg_sv(out.paths[i]), c.line,
+                        ddg_sec_ns(c.eval_seconds), ddg_sec_ns(c.emit_seconds),
+                        c.nodes, c.instances, c.instance_nodes, c.eval_steps, c.c_bytes});
+  }
+  return out;
+}
+static std::vector<const DeclCost *> top_declarations(bool by_work) {
+  const auto built = build_ddg_decl_costs();
+  std::vector<int64_t> order(std::min(built.rows.size(), g_decl_costs.top));
+  const int64_t kept = DDG_rank_decl_costs({built.rows.data(), (int64_t)built.rows.size()}, by_work, g_decl_costs.top,
+                                           {order.data(), (int64_t)order.size()});
+  std::vector<const DeclCost *> out;
+  out.reserve((size_t)kept);
+  for (int64_t i = 0; i < kept; i++) out.push_back(built.ptrs[(size_t)order[(size_t)i]]);
+  return out;
 }
 static void timings_table(double total) {
   std::vector<std::string> order(std::begin(TIMED_PHASES),std::end(TIMED_PHASES));
@@ -5029,20 +4951,53 @@ static int finish_profile(int status) {
   const double total=seconds_since(g_timings.start);
   if(g_timings.table)timings_table(total);
   if(g_timings.path.empty()) return status;
-  std::ostringstream out;out<<std::setprecision(17)<<"{\"schema_version\":1,\"compiler\":"<<json_string(VERSION)<<",\"success\":"<<(status==0?"true":"false")<<",\"exit_status\":"<<status<<",\"generated_bytes\":"<<g_timings.generated_bytes<<",\"instances\":"<<g_timings.instances<<",\"instance_generated_bytes\":"<<g_timings.instance_bytes<<",\"run_steps\":"<<g_timings.run_steps<<",\"evaluated_steps\":"<<g_timings.evaluated_steps<<",\"aggregate_peak_slots\":"<<g_timings.peak_slots<<",\"aggregate_peak_containers\":"<<g_timings.peak_containers<<",\"string_peak_bytes\":"<<g_timings.peak_string_bytes<<",\"aggregate_traversal_work\":"<<g_timings.traversal_work<<",\"library_checks\":{\"cached\":"<<g_library_cached<<",\"checked\":"<<g_library_checked<<"}"<<",\"authority_checks\":{\"cached\":"<<g_authority_cached<<",\"checked\":"<<g_authority_checked<<"}"<<",\"check_reuse\":{\"reused\":"<<g_check_reuse.reused<<",\"run\":"<<g_check_reuse.ran<<"}"<<",\"parallel_checks\":"<<json_string(g_timings.parallel)<<",\"seconds\":{";
-  bool first=true;for(const auto &[phase,duration]:g_timings.seconds) {out<<(first?"":",")<<json_string(phase)<<":"<<duration;first=false;}
-  out<<(first?"":",")<<"\"total\":"<<total<<"},\"detail_seconds\":{";
-  first=true;for(const auto &[part,duration]:g_timings.detail) {out<<(first?"":",")<<json_string(part)<<":"<<duration;first=false;}
-  out<<"},\"work\":{";
-  first=true;for(const auto &[part,units]:g_timings.work) {out<<(first?"":",")<<json_string(part)<<":"<<units;first=false;}
-  out<<"},\"checks\":[";
-  first=true;for(const auto &c:g_timings.checks) {out<<(first?"":",")<<"{\"kind\":"<<json_string(c.kind)<<",\"name\":"<<json_string(c.name)<<",\"phase\":"<<json_string(c.phase)<<",\"seconds\":"<<c.seconds<<",\"steps\":"<<c.steps<<",\"cases\":"<<c.cases<<",\"passed\":"<<(c.passed?"true":"false")<<",\"reused\":"<<(c.reused?"true":"false")<<"}";first=false;}
-  out<<"],\"capacities\":[";
-  first=true;for(const auto &[name,c]:g_capacity) {out<<(first?"":",")<<"{\"name\":"<<json_string(name)<<",\"code\":"<<json_string(c.code)<<",\"used\":"<<c.used<<",\"limit\":"<<c.limit<<",\"near\":"<<(capacity_near(c.used,c.limit)?"true":"false")<<",\"capacity\":"<<capacity_json(name,c.used,c.limit,c.detail,false)<<"}";first=false;}
-  out<<"],\"declarations\":"<<declarations_json()<<",\"libraries\":[";
-  first=true;for(const auto &l:g_timings.libraries) {out<<(first?"":",")<<"{\"path\":"<<json_string(timed_path(l.path))<<",\"seconds\":"<<l.seconds<<",\"cached\":"<<(l.cached?"true":"false")<<",\"checks_alone\":"<<(l.checks?"true":"false")<<"}";first=false;}
-  out<<"]}\n";
-  if(!write_file(g_timings.path,out.str())) {fprintf(stderr,"coax: cannot write timing report '%s'\n",g_timings.path.c_str());return 1;}return status;
+  std::vector<coax_t_DDG_TimedPhase> phases, details;
+  for(const auto &[phase,duration]:g_timings.seconds) phases.push_back({ddg_sv(phase), ddg_sec_ns(duration)});
+  for(const auto &[part,duration]:g_timings.detail) details.push_back({ddg_sv(part), ddg_sec_ns(duration)});
+  std::vector<coax_t_DDG_TimedWork> works;
+  for(const auto &[part,units]:g_timings.work) works.push_back({ddg_sv(part), units});
+  std::vector<coax_t_DDG_TimedCheck> checks;
+  for(const auto &c:g_timings.checks) checks.push_back({ddg_sv(c.kind), ddg_sv(c.name), ddg_sv(c.phase), ddg_sec_ns(c.seconds), c.steps, c.cases, c.passed, c.reused});
+  const uint32_t near_pct = capacity_near_percent();
+  std::vector<coax_t_DDG_TimedCap> caps;
+  std::vector<coax_t_DDG_Consumer> all_cons;
+  for(const auto &[name,c]:g_capacity) {
+    const int64_t start = (int64_t)all_cons.size();
+    const auto cons = ddg_consumers(c.detail);
+    all_cons.insert(all_cons.end(), cons.begin(), cons.end());
+    caps.push_back({ddg_sv(name), ddg_sv(c.code), ddg_sv(c.detail.unit), ddg_sv(c.detail.fix), c.used, c.limit,
+                    DDG_capacity_near(c.used, c.limit, near_pct), near_pct, start, (int64_t)cons.size()});
+  }
+  const auto built_decls = build_ddg_decl_costs();
+  const size_t ord_cap = std::min(built_decls.rows.size(), g_decl_costs.top);
+  std::vector<int64_t> by_sec(ord_cap), by_work(ord_cap);
+  const int64_t n_sec = DDG_rank_decl_costs({built_decls.rows.data(), (int64_t)built_decls.rows.size()}, false, g_decl_costs.top, {by_sec.data(), (int64_t)by_sec.size()});
+  const int64_t n_work = DDG_rank_decl_costs({built_decls.rows.data(), (int64_t)built_decls.rows.size()}, true, g_decl_costs.top, {by_work.data(), (int64_t)by_work.size()});
+  std::vector<std::string> lib_paths;
+  lib_paths.reserve(g_timings.libraries.size());
+  for(const auto &l:g_timings.libraries) lib_paths.push_back(timed_path(l.path));
+  std::vector<coax_t_DDG_TimedLib> libs;
+  libs.reserve(g_timings.libraries.size());
+  for(size_t i = 0; i < g_timings.libraries.size(); i++) {
+    const auto &l = g_timings.libraries[i];
+    libs.push_back({ddg_sv(lib_paths[i]), ddg_sec_ns(l.seconds), l.cached, l.checks});
+  }
+  const coax_t_DDG_TimingsSummary sum{ddg_cstr(VERSION), status == 0, status, g_timings.generated_bytes, g_timings.instances,
+                                      g_timings.instance_bytes, g_timings.run_steps, g_timings.evaluated_steps,
+                                      g_timings.peak_slots, g_timings.peak_containers, g_timings.peak_string_bytes,
+                                      g_timings.traversal_work, g_library_cached, g_library_checked,
+                                      g_authority_cached, g_authority_checked, g_check_reuse.reused, g_check_reuse.ran,
+                                      ddg_sv(g_timings.parallel), ddg_sec_ns(total),
+                                      (uint64_t)g_decl_costs.by_decl.size(), (uint64_t)g_decl_costs.top};
+  const std::string json = ddg_str([&](coax_v_u8 out) {
+    return DDG_render_timings_json(sum, {phases.data(), (int64_t)phases.size()}, {details.data(), (int64_t)details.size()},
+                                   {works.data(), (int64_t)works.size()}, {checks.data(), (int64_t)checks.size()},
+                                   {caps.data(), (int64_t)caps.size()}, {all_cons.data(), (int64_t)all_cons.size()},
+                                   {built_decls.rows.data(), (int64_t)built_decls.rows.size()},
+                                   {by_sec.data(), n_sec}, {by_work.data(), n_work},
+                                   {libs.data(), (int64_t)libs.size()}, out);
+  }, 4096);
+  if(!write_file(g_timings.path,json)) {fprintf(stderr,"coax: cannot write timing report '%s'\n",g_timings.path.c_str());return 1;}return status;
 }
 
 static std::string compiler_hash();
@@ -7659,86 +7614,22 @@ static int build(const char *path, const std::string &exe, const EmitOptions &op
   return 0;
 }
 
+static std::string dca_str(coax_string s) { return s.count > 0 ? std::string(s.data, (size_t)s.count) : std::string(); }
+
 static int usage() {
-  fprintf(stderr,
-          "usage: coax run     file.coax [--release] [--lock-syscalls] [--emit-sandbox DIR] [--sandbox-target ARCH]\n"
-          "       coax build   file.coax [-o out] [--release] [--keep-c] [--lock-syscalls] [--emit-sandbox DIR] [--sandbox-target ARCH]\n"
-          "       coax lib     file.coax [-o out.o] [--release] [--keep-c] [--emit-sandbox DIR] [--sandbox-target ARCH]\n"
-          "       coax header  file.coax [-o out.h]\n"
-          "       coax c       file.coax [--release] [--freestanding [--no-float]] [--bpf] [--lock-syscalls] [--emit-sandbox DIR] [--library [--header out.h] [--split N [--split-unit BYTES]]]\n"
-          "       coax checks-c file.coax [--verification-abi 1|2] [--only SUBSTR] [-o checks.c]  verification-only checked C\n"
-          "       coax metal   file.coax [--vertex V --fragment F [--tree]] [-o out.metal]\n"
-          "       coax cuda    file.coax [--release]\n"
-          "       coax metal-compute file.coax [--release]\n"
-          "       coax spirv   file.coax [--kernel NAME | --fill A[,B,C,D] | --stroke NAME | --vertex V --fragment F [--tree]] [-o out.spv]\n"
-          "       coax wgsl    file.coax (--functions A,B | --vertices A,B --fragments C,D [--computes E,F] --bindings F [--strip P]) [--tree] [-o out.wgsl]\n"
-          "       coax check   file.coax [--slots N]  (--slots also on run, build, lib, header, c: a smaller slot limit for #authority checks)\n"
-          "       coax prove   file.coax [--only SUBSTR] [--prove-steps N] [--library] [--json]  unbounded symbolic verification (#prove)\n"
-          "       coax verify-codegen file.coax [--target llvm|arm64|x86_64|ptx|spirv|all] [--opt 0|2] [--proc NAME] [--receipt FILE] [--json]\n"
-          "       coax proto   profile.pb --prefix Name [-o output.coax]\n"
-          "       coax layout  file.coax\n"
-          "       coax script  file.coax [--face] [-o out]         a realm script's manifest JSON, or its module's C face\n"
-          "       coax deps    file.coax                           JSON source/descriptor inputs\n"
-          "       coax deps    file.coax --declarations            JSON logical owners, declaration IDs, references\n"
-          "       coax query   file.coax defines NAME | uses NAME | exports [MODULE] [--json] [--fresh]\n"
-          "       coax deps    file.coax --lowering [--proc NAME]  JSON ordered lowering: operations, traps, sequencing\n"
-          "       coax deps    file.coax --effects [--proc NAME]   JSON transitive may-effects and witness paths\n"
-          "       coax deps    file.coax --trust [--proc NAME]     JSON TCB and axiom manifest (coax.trust.v1)\n"
-          "       coax deps    file.coax --stack [--proc NAME] [--release]  JSON target-ABI call-DAG stack bounds (coax.stack.v1)\n"
-          "       coax deps    file.coax --modules                 JSON module content and dependency revisions\n"
-          "       coax compat OLD NEW [--baseline BASE]  compare concrete published surfaces\n"
-          "       coax compat --emit MODULE.coax           retain native LP64 compatibility manifest\n"
-          "       coax test    file.coax [--steps N] [--slots N] [--only SUBSTR] [--list] [--profile steps] [--evidence FILE]\n"
-          "       coax mutate  file.coax [--jobs N] [--slots N] [--shard I/N | --merge RECORD...] [--evidence FILE]\n"
-          "                    [--root-only | --unit PART.coax...] [--killers FILE] [--source-order]\n"
-          "                    [--changed [REF]] [--mutation-reference] [--mutation-stats] [--mutation-trace]\n"
-          "                    [--native]\n"
-          "                    --root-only mutates entry-source procedures; all baseline checks still run\n"
-          "                    --unit PART.coax mutates one loaded unit's procedures; every check still runs;\n"
-          "                    repeated, the checks' unmutated pass runs once and each unit reports in turn\n"
-          "                    --changed [REF] mutates only procedures whose text differs from REF\n"
-          "                    (default origin/main); every check still runs; nothing to mutate passes\n"
-          "                    --native runs each mutant's checks as native code first (one C compile);\n"
-          "                    the evaluator then confirms each kill with one check and runs its whole\n"
-          "                    schedule for the rest, so the report is the same with or without it\n"
-          "                    --killers FILE runs each mutant's last killing check first and records\n"
-          "                    this run's; the verdicts are the same with or without it\n"
-          "                    each mutant tries its likely killers first (the file's, then this run's,\n"
-          "                    then checks entering its procedure, cheapest first); --source-order\n"
-          "                    (implied by --mutation-trace) runs the rest in source order instead;\n"
-          "                    only the work changes, never the report\n"
-          "                    --jobs N evaluates mutants in up to N processes (default: $COAX_MUTATE_JOBS,\n"
-          "                    $COAX_JOBS or the build-worker budget); the report is the same for every N\n"
-          "                    --shard I/N runs mutants I-1, I-1+N, ... and prints a record on stdout\n"
-          "                    --merge RECORD (repeated) combines all N records into the full report\n"
-          "       coax explain CODE | --all [--markdown]\n"
-          "       coax vocab NAME...               (a library procedure, type, keyword, error code or foreign spelling)\n"
-          "       coax version\n"
-          "       coax source-digest ROOT          (the hash of ROOT/coax's compiler sources)\n"
-          "       coax status [--json] | --jobs [--json]   (the build-worker budget: on stderr, or alone with --jobs)\n"
-          "       coax check-cache [evict] [DIR]   (the check cache's records and bytes; evict: down to 7/8 of its limits if over one)\n"
-          "       coax serve [status|start|stop]   (the resident compiler that c, check, test, lib, header, build and deps use; COAX_SERVE=0 turns it off)\n"
-          "options: --arithmetic checked|wrapping selects runtime integer arithmetic\n       --target native-lp64 names the layout target for layout/deps (others: E0612)\n       --opt 0|1|2|3 selects native optimization for run/build/lib\n       --build-profile development|release selects BUILD_DEBUG source/layout\n       --release retains the legacy wrapping/O2/release/no-debug bundle\n       --profile-report FILE records the resolved profile and source/artifact hashes\n       --run-steps N sets the bounded aggregate compile-time work limit\n       --traversal N sets the aggregate traversal limit of the compilation and of each check without #traversal\n       --no-check-cache bypasses reads and writes in $COAX_CHECK_CACHE (same as COAX_CHECK_CACHE=0)\n       --notes emits optimization and lowering fallback notes on stderr (JSONL with --json)\n       --json prints diagnostics as JSON lines\n       --near-limit P notes each limit used above P percent (1 to 100; default 75, or COAX_NEAR_LIMIT)\n       --diagnostics json prints coax.diagnostic.v1 lines: spans, notes and fixes\n       --debug-info maps native code to original Coax source\n       --no-debug-info omits native source debugging independently\n       --source-map FILE writes debugger names/locations (implies --debug-info)\n       --timings FILE writes phase wall times and generated byte count (JSON; --timings-json FILE is the same)\n       --timings-table prints phase, check, library and declaration times on stderr\n       --timings-top N lists the N costliest declarations in those reports (default 20)\n       --pkg NAME=DIR maps #load \"@NAME/...\" to DIR (repeatable; overrides [packages] in coax.toml)\n       --jobs N runs at most N parallel check workers; every coax process shares one build-worker budget (coax status --jobs)\n");
+  const coax_string u = DCA_usage();
+  if (u.count > 0) fwrite(u.data, 1, (size_t)u.count, stderr);
   return 2;
 }
 
-static int explain(int argc, char **argv) {
-  bool all = false, markdown = false;
-  const char *code = nullptr;
-  for (int i = 2; i < argc; i++) {
-    std::string a = argv[i];
-    if (a == "--all") all = true;
-    else if (a == "--markdown") markdown = true;
-    else code = argv[i];
-  }
-  if (!all && !code) return usage();
-  const std::string_view cv(code ? code : "");
+static int explain(const coax_t_DCA_Parsed &p) {
+  const coax_string cv = p.has_explain_code ? p.explain_code : coax_string{"", 0};
   for (size_t cap = 131072;; cap *= 2) {
     std::vector<uint8_t> buf(cap);
-    const auto r = DRE_explain_render(all, markdown, {cv.data(), (int64_t)cv.size()}, {buf.data(), (int64_t)cap});
+    const auto r = DRE_explain_render(p.explain_all, p.explain_markdown, cv, {buf.data(), (int64_t)cap});
     if (r.status == -1) continue;
     if (r.status == 2) return usage();
-    if (r.status == 1) { fprintf(stderr, "coax: no error code '%s'\n", code ? code : ""); return 1; }
+    if (r.status == 1) { fprintf(stderr, "coax: no error code '%.*s'\n", (int)cv.count, cv.data ? cv.data : ""); return 1; }
     if (r.written > 0) fwrite(buf.data(), 1, (size_t)r.written, stdout);
     return 0;
   }
@@ -8394,391 +8285,139 @@ static int main_impl(int argc, char **argv) {
       if (!cr.overflow) { g_jobs.command.assign((const char *)cb.data(), (size_t)cr.len); break; }
     }
   }
-  if (cmd == "version" || cmd == "--version") {
-    puts(VERSION);
-    return 0;
+  if (cmd == "compat") return compat_command(argc, argv);
+  if (cmd == "vocab") return vocab_command(argc, argv);
+  if (cmd == "check-cache") return check_cache_command(argc, argv);
+  if (cmd == "serve") return usage();
+
+  std::vector<coax_string> all_args((size_t)argc);
+  for (int i = 0; i < argc; i++) all_args[(size_t)i] = ddg_cstr(argv[i]);
+  std::vector<coax_string> units_buf(32), merges_buf(32);
+  std::vector<coax_t_DCA_PkgEntry> pkgs_buf(32);
+  std::vector<int64_t> workers_buf(64);
+  coax_t_DCA_Parsed parsed{};
+  for (;;) {
+    parsed = DCA_parse({all_args.data(), (int64_t)all_args.size()},
+                       {units_buf.data(), (int64_t)units_buf.size()},
+                       {merges_buf.data(), (int64_t)merges_buf.size()},
+                       {pkgs_buf.data(), (int64_t)pkgs_buf.size()},
+                       {workers_buf.data(), (int64_t)workers_buf.size()});
+    if (!parsed.overflow) break;
+    if (parsed.unit_count > (int64_t)units_buf.size()) units_buf.resize((size_t)parsed.unit_count);
+    if (parsed.merge_count > (int64_t)merges_buf.size()) merges_buf.resize((size_t)parsed.merge_count);
+    if (parsed.pkg_count > (int64_t)pkgs_buf.size()) pkgs_buf.resize((size_t)parsed.pkg_count);
+    if (parsed.worker_count > (int64_t)workers_buf.size()) workers_buf.resize((size_t)parsed.worker_count);
   }
-  if (cmd == "source-digest") {
-    if (argc != 3) return usage();
-    std::string digest = compiler_source_digest(argv[2]);
+  if (parsed.cmd == 1) { puts(VERSION); return 0; }
+  if (parsed.cmd == 2 && parsed.outcome == 0) {
+    const std::string root = dca_str(parsed.input);
+    std::string digest = compiler_source_digest(root);
     if (digest.empty()) {
-      fprintf(stderr, "coax: no compiler sources to hash under '%s/coax'\n", argv[2]);
+      fprintf(stderr, "coax: no compiler sources to hash under '%s/coax'\n", root.c_str());
       return 1;
     }
     puts(digest.c_str());
     return 0;
   }
-  if (cmd == "status") {
-    // The release catalogue on stdout, byte for byte the checked documents
-    // (STATUS.md, release-status.json); the machine-wide build-worker budget
-    // after it on stderr. --jobs prints only the budget, on stdout.
-    const bool json = argc == 3 && std::string(argv[2]) == "--json";
-    const bool jobs = (argc == 3 && std::string(argv[2]) == "--jobs") ||
-                      (argc == 4 && std::string(argv[2]) == "--jobs" && std::string(argv[3]) == "--json");
-    if (jobs) { job_status(stdout, argc == 4); return 0; }
-    if (argc==2) fputs(COAX_RELEASE_STATUS_MARKDOWN,stdout);
-    else if(json) fputs(COAX_RELEASE_STATUS_JSON,stdout);
-    else return usage();
+  if (parsed.cmd == 3 && parsed.outcome == 0) {
+    if (parsed.status_jobs) { job_status(stdout, parsed.json); return 0; }
+    fputs(parsed.json ? COAX_RELEASE_STATUS_JSON : COAX_RELEASE_STATUS_MARKDOWN, stdout);
     fflush(stdout);
-    if (!json) { fputs("\n", stderr); job_status(stderr, false); }
+    if (!parsed.json) { fputs("\n", stderr); job_status(stderr, false); }
     return 0;
   }
-  if (cmd == "compat") return compat_command(argc,argv);
-  if (cmd == "explain") return explain(argc, argv);
-  if (cmd == "vocab") return vocab_command(argc, argv);
-  if (cmd == "check-cache") return check_cache_command(argc, argv);
-  if (cmd != "run" && cmd != "build" && cmd != "c" && cmd != "checks-c" && cmd != "check" && cmd != "prove" && cmd != "verify-codegen" && cmd != "lib" && cmd != "header" &&
-      cmd != "layout" && cmd != "deps" && cmd != "metal" && cmd != "cuda" && cmd != "metal-compute" && cmd != "spirv" && cmd != "wgsl" && cmd != "test" && cmd != "mutate" && cmd != "proto" && cmd != "query" && cmd != "script")
-    return usage();
+  if (parsed.cmd == 5 && parsed.outcome == 0) return explain(parsed);
 
-  const char *input = nullptr;
-  std::string out, header, proto_prefix, kernel, fill, stroke, vertex, fragment, functions, vertices, fragments, computes, bindings, strip;
-  std::string tv_target = "llvm", tv_proc, tv_emit_art, tv_art_in, tv_receipt;
-  int tv_slice_len = 8;
-  bool tv_fastmath = false, tv_allow_fastmath = false;
-  bool shader_tree = false;
+  if (parsed.has_source_map) g_timings.source_map = dca_str(parsed.source_map_path);
+  if (parsed.has_profile_report) g_semantic.path = dca_str(parsed.profile_report_path);
+  if (parsed.has_timings_path) g_timings.path = dca_str(parsed.timings_path);
+  if (parsed.timings_table) g_timings.table = true;
+  g_decl_costs.top = (size_t)parsed.timings_top;
+  if (parsed.run_steps_given) g_timings.run_steps = parsed.run_steps;
+  if (parsed.has_near_percent) g_near_percent = parsed.near_percent;
+  if (parsed.has_diagnostics) g_diagnostics_json = parsed.diagnostics_json;
+  if (parsed.json || parsed.has_diagnostics) g_json_errors = parsed.json;
+
+  if (parsed.outcome == 2) return usage();
+  if (parsed.outcome != 0) {
+    if (parsed.err_msg.count > 0) fwrite(parsed.err_msg.data, 1, (size_t)parsed.err_msg.count, stderr);
+    return (int)parsed.exit_code;
+  }
+  const std::string input_str = dca_str(parsed.input), only_str = dca_str(parsed.only);
+  const char *input = input_str.c_str();
+  const char *only = parsed.has_only ? only_str.c_str() : nullptr;
+  std::string out = dca_str(parsed.out), header = dca_str(parsed.header), proto_prefix = dca_str(parsed.proto_prefix);
+  std::string kernel = dca_str(parsed.kernel), fill = dca_str(parsed.fill), stroke = dca_str(parsed.stroke);
+  std::string vertex = dca_str(parsed.vertex), fragment = dca_str(parsed.fragment);
+  std::string functions = dca_str(parsed.functions), vertices = dca_str(parsed.vertices), fragments = dca_str(parsed.fragments);
+  std::string computes = dca_str(parsed.computes), bindings = dca_str(parsed.bindings), strip = dca_str(parsed.strip);
+  std::string tv_target = dca_str(parsed.tv_target), tv_proc = dca_str(parsed.tv_proc), tv_emit_art = dca_str(parsed.tv_emit_art);
+  std::string tv_art_in = dca_str(parsed.tv_art_in), tv_receipt = dca_str(parsed.tv_receipt);
+  int tv_slice_len = (int)parsed.tv_slice_len;
+  bool tv_fastmath = parsed.tv_fastmath, tv_allow_fastmath = parsed.tv_allow_fastmath, shader_tree = parsed.shader_tree;
+  bool keep_c = parsed.keep_c, list = parsed.list, profile_steps = parsed.profile_steps, script_face = parsed.script_face;
+  bool declarations = parsed.deps_mode == 1, modules = parsed.deps_mode == 2, lowering = parsed.deps_mode == 3;
+  bool effects = parsed.deps_mode == 4, trust = parsed.deps_mode == 5, stack = parsed.deps_mode == 6;
+  uint64_t steps = parsed.steps, test_slots = parsed.test_slots;
+  uint32_t verification_abi = parsed.verification_abi;
+
+  g_check_slots = parsed.check_slots;
+  g_traversal_limit = parsed.traversal;
+  g_shrink_steps = parsed.shrink_steps;
+  g_no_shrink = parsed.no_shrink;
+  g_no_check_cache = parsed.no_check_cache;
+  g_target = dca_str(parsed.layout_target);
+  g_lower_proc = dca_str(parsed.deps_proc);
+  if (parsed.evidence_path.count > 0) g_evidence.path = dca_str(parsed.evidence_path);
+  if (parsed.jobs) job_pool().override_jobs = parsed.jobs;
+  if (parsed.worker_count > 0) {
+    for (int64_t k = 0; k < parsed.worker_count; k++) g_worker_schedule.push_back((int)workers_buf[(size_t)k]);
+    g_eval_worker_count = g_worker_schedule.front();
+  }
+  for (int64_t k = 0; k < parsed.pkg_count; k++) {
+    std::string pkg_name, pkg_dir;
+    if (parse_package_flag(dca_str(pkgs_buf[(size_t)k].name) + "=" + dca_str(pkgs_buf[(size_t)k].raw_dir), &pkg_name, &pkg_dir))
+      g_cli_packages.push_back({pkg_name, pkg_dir});
+  }
+
   EmitOptions opts;
-  coax_t_CP_Request request{};request.debug_info=-1;
-  std::string arithmetic,optimization,build_profile;
+  opts.run_steps = parsed.run_steps;
+  opts.run_steps_given = parsed.run_steps_given;
+  opts.prove_steps = parsed.prove_steps;
+  opts.notes = parsed.notes;
+  if (parsed.notes) g_opt_notes = true;
+  opts.library = parsed.library;
+  opts.goals = parsed.goals;
+  opts.freestanding = parsed.freestanding;
+  opts.no_float = parsed.no_float;
+  opts.bpf = parsed.bpf;
+  opts.lock_syscalls = parsed.lock_syscalls;
+  opts.emit_sandbox_dir = dca_str(parsed.emit_sandbox_dir);
+  opts.sandbox_target = dca_str(parsed.sandbox_target);
+  opts.split = (int32_t)parsed.split;
+  opts.split_unit = parsed.split_unit;
+
   MutationOptions mutation;
-  bool keep_c = false;
-  bool declarations = false, modules = false, lowering = false, effects = false, trust = false, stack = false, proc_seen = false, script_face = false;
-  bool run_steps_seen = false;
-  uint64_t steps = TEST_STEPS;
-  const char *only = nullptr;
-  uint32_t verification_abi = 1;
-  bool verification_abi_seen = false;
-  bool list = false, profile_steps = false;
-  uint64_t test_slots = 0;
-  QueryRequest query;
-  for (int i = 2; i < argc; i++) {
-    std::string a = argv[i];
-    if (a == "--release") request.legacy_release = true;
-    else if(a=="--arithmetic") {++request.arithmetic_count;arithmetic=i+1<argc?argv[++i]:"";}
-    else if(a=="--opt") {++request.optimization_count;optimization=i+1<argc?argv[++i]:"";}
-    else if(a=="--build-profile") {++request.build_profile_count;build_profile=i+1<argc?argv[++i]:"";}
-    else if(a=="--debug-info") {++request.debug_count;request.debug_info=1;}
-    else if(a=="--no-debug-info") {++request.debug_count;request.debug_info=0;}
-    else if(a=="--source-map" && i+1<argc){g_timings.source_map=argv[++i];request.source_map=true;}
-    else if(a=="--profile-report") {
-      if(!g_semantic.path.empty() || i+1>=argc || !*argv[i+1] || argv[i+1][0]=='-')return usage();
-      g_semantic.path=argv[++i];
-    }
-    else if((a=="--timings" || a=="--timings-json") && i+1<argc)g_timings.path=argv[++i];
-    else if(a=="--timings-table")g_timings.table=true;
-    else if(a=="--timings-top" && i+1<argc){char *end=nullptr;const unsigned long long n=strtoull(argv[++i],&end,10);if(!end || *end || n==0 || n>100000){fprintf(stderr,"coax: --timings-top needs a count from 1 to 100000\n");return 1;}g_decl_costs.top=(size_t)n;}
-    else if (a == "--run-steps") {
-      if (run_steps_seen || i + 1 >= argc || cmd == "proto") {
-        fprintf(stderr, "coax: --run-steps requires one positive decimal value at most 250000000\n");
-        return 1;
-      }
-      const char *value = argv[++i];
-      opts.run_steps = CB_parse_steps({value, (int64_t)strlen(value)});
-      if (!opts.run_steps) {
-        fprintf(stderr, "coax: --run-steps requires one positive decimal value at most 250000000\n");
-        return 1;
-      }
-      run_steps_seen = true;
-      opts.run_steps_given = true;
-      g_timings.run_steps = opts.run_steps;
-    }
-    else if (a == "--only" && i + 1 < argc && (cmd == "test" || cmd == "checks-c" || cmd == "prove") && !only) only = argv[++i];
-    else if (a == "--prove-steps" && i + 1 < argc && cmd != "proto") {
-      const char *value = argv[++i];
-      bool digits = *value != '\0';
-      for (const char *p = value; *p; p++) digits = digits && *p >= '0' && *p <= '9';
-      errno = 0;
-      const unsigned long long parsed_steps = digits ? strtoull(value, nullptr, 10) : 0;
-      if (!digits || errno == ERANGE || !parsed_steps || parsed_steps > 100000000ULL) {
-        fprintf(stderr, "coax: --prove-steps requires one positive integer at most 100000000\n");
-        return 1;
-      }
-      opts.prove_steps = (uint64_t)parsed_steps;
-    }
-    else if (a == "--verification-abi" && cmd == "checks-c" && i + 1 < argc && !verification_abi_seen) {
-      const char *value = argv[++i];
-      uint64_t parsed = CB_parse_steps({value, (int64_t)strlen(value)});
-      if (!parsed || parsed > UINT32_MAX) return usage();
-      verification_abi = (uint32_t)parsed;
-      verification_abi_seen = true;
-    }
-    else if (a == "--list" && cmd == "test") list = true;
-    else if (a == "--profile" && cmd == "test" && i + 1 < argc && std::string(argv[i + 1]) == "steps" && !profile_steps) { profile_steps = true; ++i; }
-    else if (a == "--slots" && i + 1 < argc && (cmd == "test" || cmd == "mutate" || cmd == "check" || cmd == "c" || cmd == "build" || cmd == "run" ||
-                                                 cmd == "lib" || cmd == "header")) {
-      // A smaller value-slot limit for the checks than the test limit (a shared
-      // machine's memory); on a compile, for the checks an #authority file runs.
-      const char *value = argv[++i];
-      bool digits = *value != '\0';
-      for (const char *p = value; *p; p++) digits = digits && *p >= '0' && *p <= '9';
-      errno = 0;
-      test_slots = strtoull(value, nullptr, 10);
-      if (!digits || errno == ERANGE || !test_slots || test_slots > CB_test_slot_limit()) {
-        fprintf(stderr, "coax: --slots requires a positive count at most %llu\n", (unsigned long long)CB_test_slot_limit());
-        return 1;
-      }
-      if (cmd != "test" && cmd != "mutate") g_check_slots = test_slots;
-    }
-    else if (a == "--steps" && i + 1 < argc && cmd == "test") {
-      const char *value = argv[++i];
-      bool digits = *value != '\0';
-      for (const char *p = value; *p; p++) digits = digits && *p >= '0' && *p <= '9';
-      errno = 0;
-      steps = strtoull(value, nullptr, 10);
-      if (!digits || errno == ERANGE || !steps) {
-        fprintf(stderr, "coax: --steps requires a positive uint64 integer\n");
-        return 1;
-      }
-    }
-    else if (a == "--no-check-cache" && (cmd == "test" || cmd == "check" || cmd == "prove" || cmd == "verify-codegen" || cmd == "c" || cmd == "build" || cmd == "lib" ||
-                                         cmd == "run" || cmd == "header" || cmd == "metal" || cmd == "metal-compute" ||
-                                         cmd == "cuda" || cmd == "spirv" || cmd == "wgsl" || cmd == "checks-c" || cmd == "mutate")) {
-      g_no_check_cache = true;
-    }
-    else if (a == "--prefix" && i + 1 < argc && cmd == "proto") proto_prefix = argv[++i];
-    else if (a == "--kernel" && i + 1 < argc && cmd == "spirv" && kernel.empty() && fill.empty() && stroke.empty()) kernel = argv[++i];
-    else if (a == "--fill" && i + 1 < argc && cmd == "spirv" && kernel.empty() && fill.empty() && stroke.empty()) fill = argv[++i];
-    else if (a == "--stroke" && i + 1 < argc && cmd == "spirv" && kernel.empty() && fill.empty() && stroke.empty()) stroke = argv[++i];
-    else if (a == "--vertex" && i + 1 < argc && (cmd == "spirv" || cmd == "metal") && kernel.empty() && fill.empty() && stroke.empty() && vertex.empty()) vertex = argv[++i];
-    else if (a == "--tree" && (cmd == "spirv" || cmd == "wgsl" || cmd == "metal")) shader_tree = true;
-    else if (a == "--functions" && i + 1 < argc && cmd == "wgsl" && functions.empty()) functions = argv[++i];
-    else if (a == "--vertices" && i + 1 < argc && cmd == "wgsl" && vertices.empty()) vertices = argv[++i];
-    else if (a == "--fragments" && i + 1 < argc && cmd == "wgsl" && fragments.empty()) fragments = argv[++i];
-    else if (a == "--computes" && i + 1 < argc && cmd == "wgsl" && computes.empty()) computes = argv[++i];
-    else if (a == "--bindings" && i + 1 < argc && cmd == "wgsl" && bindings.empty()) bindings = argv[++i];
-    else if (a == "--strip" && i + 1 < argc && cmd == "wgsl" && strip.empty()) strip = argv[++i];
-    else if (a == "--fragment" && i + 1 < argc && (cmd == "spirv" || cmd == "metal") && kernel.empty() && fill.empty() && stroke.empty() && fragment.empty()) fragment = argv[++i];
-    else if (a == "--root-only" && cmd == "mutate" && mutation.units.empty()) mutation.root_only = true;
-    else if (a == "--unit" && cmd == "mutate" && i + 1 < argc && !mutation.root_only) mutation.units.push_back(argv[++i]);
-    else if (a == "--killers" && cmd == "mutate" && i + 1 < argc && mutation.killers.empty()) mutation.killers = argv[++i];
-    else if (a == "--changed" && cmd == "mutate" && mutation.changed.empty()) {
-      // --changed [REF] (#13583): REF is the next word unless it is an option or a .coax file; else origin/main.
-      const std::string next = i + 1 < argc ? argv[i + 1] : "";
-      const bool ref = !next.empty() && next[0] != '-' && !(next.size() > 5 && next.compare(next.size() - 5, 5, ".coax") == 0);
-      mutation.changed = ref ? argv[++i] : "origin/main";
-    }
-    else if (a == "--source-order" && cmd == "mutate") mutation.source_order = true;
-    else if (a == "--native" && cmd == "mutate") mutation.native = true;
-    else if (a == "--mutation-reference" && cmd == "mutate") mutation.reference = true;
-    else if (a == "--mutation-stats" && cmd == "mutate") mutation.stats = true;
-    else if (a == "--mutation-trace" && cmd == "mutate") mutation.trace = true;
-    else if (a == "--jobs") {
-      // The most build workers this process runs at once (jobs.cpp); for
-      // mutate, the mutation workers.
-      if (mutation.jobs || i + 1 >= argc || !parse_count(argv[i + 1], &mutation.jobs) || !MS_jobs_valid(mutation.jobs)) {
-        fprintf(stderr, "coax: --jobs requires one count from 1 to 1024\n");
-        return 1;
-      }
-      job_pool().override_jobs = mutation.jobs;
-      ++i;
-    }
-    else if (a == "--shard" && cmd == "mutate") {
-      std::string spec = i + 1 < argc ? argv[++i] : "";
-      size_t slash = spec.find('/');
-      if (mutation.shards || slash == std::string::npos || !parse_count(spec.substr(0, slash).c_str(), &mutation.shard) ||
-          !parse_count(spec.substr(slash + 1).c_str(), &mutation.shards) || !MS_shard_valid(mutation.shard, mutation.shards)) {
-        fprintf(stderr, "coax: --shard requires I/N with 1 <= I <= N <= 65536\n");
-        return 1;
-      }
-    }
-    else if (a == "--merge" && cmd == "mutate" && i + 1 < argc) mutation.merge.push_back(argv[++i]);
-    else if (a == "--evidence" && (cmd == "test" || cmd == "mutate") && i + 1 < argc && g_evidence.path.empty() && *argv[i + 1] && argv[i + 1][0] != '-')
-      g_evidence.path = argv[++i];
-    else if (a == "--keep-c") keep_c = true;
-    else if (a == "--declarations" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) declarations = true;
-    else if (a == "--modules" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) modules = true;
-    else if (a == "--lowering" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) lowering = true;
-    else if (a == "--effects" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) effects=true;
-    else if (a == "--trust" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) trust = true;
-    else if (a == "--stack" && cmd == "deps" && !declarations && !modules && !lowering && !effects && !trust && !stack) stack = true;
-    else if (a == "--proc" && cmd == "deps" && !proc_seen && i + 1 < argc && *argv[i + 1] && argv[i + 1][0] != '-') { g_lower_proc = argv[++i]; proc_seen = true; }
-    else if (a == "--proc" && cmd == "verify-codegen" && tv_proc.empty() && i + 1 < argc && *argv[i + 1] && argv[i + 1][0] != '-') { tv_proc = argv[++i]; }
-    else if (a == "--target" && cmd == "verify-codegen" && i + 1 < argc) { tv_target = argv[++i]; }
-    else if (a == "--emit-artifact" && cmd == "verify-codegen" && tv_emit_art.empty() && i + 1 < argc) { tv_emit_art = argv[++i]; }
-    else if (a == "--artifact" && cmd == "verify-codegen" && tv_art_in.empty() && i + 1 < argc) { tv_art_in = argv[++i]; }
-    else if (a == "--receipt" && cmd == "verify-codegen" && tv_receipt.empty() && i + 1 < argc) { tv_receipt = argv[++i]; }
-    else if (a == "--fast-math" && cmd == "verify-codegen") { tv_fastmath = true; }
-    else if (a == "--allow-fast-math" && cmd == "verify-codegen") { tv_allow_fastmath = true; }
-    else if (a == "--slice-len" && cmd == "verify-codegen" && i + 1 < argc) {
-      int n = atoi(argv[++i]);
-      if (n < 1 || n > 64) { fprintf(stderr, "coax: --slice-len requires an integer from 1 to 64\n"); return 1; }
-      tv_slice_len = n;
-    }
-    else if (a == "--face" && cmd == "script" && !script_face) script_face = true;
-    else if (a == "--target" && (cmd == "deps" || cmd == "layout") && i + 1 < argc) g_target = argv[++i];
-    else if (a == "--json") g_json_errors = true;
-    else if (a == "--notes" && (cmd == "build" || cmd == "c" || cmd == "metal-compute" || cmd == "cuda" || cmd == "check" || cmd == "test")) {
-      opts.notes = true;
-      g_opt_notes = true;
-    }
-    else if (a == "--traversal" && cmd != "proto") {
-      // The aggregate traversal budget, as --run-steps is the step budget (#12926).
-      const char *value = i + 1 < argc ? argv[i + 1] : "";
-      bool digits = *value != '\0';
-      for (const char *p = value; *p; p++) digits = digits && *p >= '0' && *p <= '9';
-      errno = 0;
-      const unsigned long long parsed = digits ? strtoull(value, nullptr, 10) : 0;
-      if (!digits || errno == ERANGE || !parsed || parsed > MAX_TRAVERSAL_LIMIT || g_traversal_limit) {
-        fprintf(stderr, "coax: --traversal requires one positive count at most %llu\n", (unsigned long long)MAX_TRAVERSAL_LIMIT);
-        return 1;
-      }
-      g_traversal_limit = parsed;
-      ++i;
-    }
-    else if (a == "--near-limit") {
-      // The near-limit report's threshold, a whole percent of each limit (#12926).
-      uint32_t percent = 0;
-      if (i + 1 >= argc || !parse_near_percent(argv[i + 1], &percent)) {
-        fprintf(stderr, "coax: --near-limit requires a whole percent from 1 to 100\n");
-        return 1;
-      }
-      g_near_percent = percent;
-      ++i;
-    }
-    else if (a == "--diagnostics" && i + 1 < argc && (std::string(argv[i + 1]) == "json" || std::string(argv[i + 1]) == "text")) {
-      g_diagnostics_json = std::string(argv[++i]) == "json";
-      g_json_errors = g_diagnostics_json;   // no text trailers or notes between the JSON lines
-    }
-    else if (a == "--lib" || a == "--library") opts.library = true;
-    else if (a == "--goals" && cmd == "check") opts.goals = true;
-    else if (a == "--no-shrink" && (cmd == "test" || cmd == "c" || cmd == "build" || cmd == "run")) g_no_shrink = true;
-    else if (a == "--shrink-steps" && i + 1 < argc && (cmd == "test" || cmd == "c" || cmd == "build" || cmd == "run")) {
-      const char *value = argv[++i];
-      bool digits = *value != '\0';
-      for (const char *p = value; *p; p++) digits = digits && *p >= '0' && *p <= '9';
-      errno = 0;
-      g_shrink_steps = strtoull(value, nullptr, 10);
-      if (!digits || errno == ERANGE || g_shrink_steps > 1000000) {
-        fprintf(stderr, "coax: --shrink-steps requires a uint64 integer from 0 to 1000000\n");
-        return 1;
-      }
-    }
-    else if (a == "--workers" && i + 1 < argc && (cmd == "test" || cmd == "run")) {
-      const char *value = argv[++i];
-      if (!*value) {
-        fprintf(stderr, "coax: --workers requires a comma-separated list of positive worker counts (e.g. 1,2,4,8)\n");
-        return 1;
-      }
-      g_worker_schedule.clear();
-      const char *p = value;
-      while (*p) {
-        if (*p < '0' || *p > '9') {
-          fprintf(stderr, "coax: --workers requires positive integers separated by commas (e.g. 1,2,4,8)\n");
-          return 1;
-        }
-        unsigned long w = 0;
-        while (*p >= '0' && *p <= '9') {
-          w = w * 10 + (unsigned long)(*p - '0');
-          if (w > 64) {
-            fprintf(stderr, "coax: --workers count must be between 1 and 64\n");
-            return 1;
-          }
-          ++p;
-        }
-        if (w < 1) {
-          fprintf(stderr, "coax: --workers count must be between 1 and 64\n");
-          return 1;
-        }
-        g_worker_schedule.push_back((int)w);
-        if (*p == ',') {
-          ++p;
-          if (!*p) {
-            fprintf(stderr, "coax: --workers has trailing comma\n");
-            return 1;
-          }
-        } else if (*p) {
-          fprintf(stderr, "coax: --workers requires positive integers separated by commas (e.g. 1,2,4,8)\n");
-          return 1;
-        }
-      }
-      g_eval_worker_count = g_worker_schedule.front();
-    }
-    else if (a == "--freestanding" && (cmd == "c" || cmd == "check")) opts.freestanding = true;
-    else if (a == "--no-float" && (cmd == "c" || cmd == "check")) opts.no_float = true;
-    else if (a == "--bpf" && (cmd == "c" || cmd == "check")) { opts.bpf = true; opts.freestanding = true; opts.no_float = true; opts.library = true; }
-    else if (a == "--lock-syscalls" && (cmd == "run" || cmd == "build" || cmd == "c" || cmd == "check") && !opts.lock_syscalls) {
-      opts.lock_syscalls = true;
-    }
-    else if (a == "--emit-sandbox" && (cmd == "run" || cmd == "build" || cmd == "lib" || cmd == "c" || cmd == "check") &&
-             opts.emit_sandbox_dir.empty() && i + 1 < argc && *argv[i + 1] && argv[i + 1][0] != '-') {
-      opts.emit_sandbox_dir = argv[++i];
-    }
-    else if (a == "--sandbox-target" && (cmd == "run" || cmd == "build" || cmd == "lib" || cmd == "c" || cmd == "check" || cmd == "deps") &&
-             opts.sandbox_target.empty() && i + 1 < argc && *argv[i + 1] && argv[i + 1][0] != '-') {
-      opts.sandbox_target = argv[++i];
-    }
-    else if (a == "--split" && cmd == "c") {
-      // A --library unit's C as up to N translation units and a shared one (#12938).
-      const char *value = i + 1 < argc ? argv[i + 1] : "";
-      char *end = nullptr;
-      long n = strtol(value, &end, 10);
-      if (!*value || *end || n < 1 || n > 256) { fprintf(stderr, "coax: --split requires a unit count from 1 to 256\n"); return 1; }
-      opts.split = (int32_t)n;
-      ++i;
-    }
-    else if (a == "--split-unit" && cmd == "c") {
-      // Bytes of procedures' C a --split part holds (#12938; default 512 KiB).
-      const char *value = i + 1 < argc ? argv[i + 1] : "";
-      char *end = nullptr;
-      unsigned long long n = strtoull(value, &end, 10);
-      if (!*value || *value == '-' || *end || n < 1 || n > (1ULL << 40)) { fprintf(stderr, "coax: --split-unit requires a byte count from 1 to 2^40\n"); return 1; }
-      opts.split_unit = n;
-      ++i;
-    }
-    else if (a == "--pkg") {
-      std::string pkg_name, pkg_dir;
-      if (i + 1 >= argc || !parse_package_flag(argv[i + 1], &pkg_name, &pkg_dir)) {
-        fprintf(stderr, "coax: --pkg requires NAME=DIR with NAME starting with a lowercase letter (letters, digits, '-' or '_')\n");
-        return 1;
-      }
-      bool replaced = false;
-      for (auto &kv : g_cli_packages) {
-        if (kv.first == pkg_name) { kv.second = pkg_dir; replaced = true; break; }
-      }
-      if (!replaced) g_cli_packages.push_back({pkg_name, pkg_dir});
-      ++i;
-    }
-    else if (a == "--header" && i + 1 < argc) header = argv[++i];
-    else if (a == "-o" && i + 1 < argc) out = argv[++i];
-    else if (a == "--fresh" && cmd == "query") query.fresh = true;
-    else if (!input && a.size() && a[0] != '-') input = argv[i];
-    else if (cmd == "query" && query.form.empty() && (a == "defines" || a == "uses" || a == "exports")) query.form = a;
-    else if (cmd == "query" && !query.form.empty() && query.name.empty() && a.size() && a[0] != '-') query.name = a;
-    else return usage();
-  }
-  if (proc_seen && !lowering && !effects && !trust && !stack) return usage();
-  if (cmd == "query" && (query.form.empty() || (query.form != "exports" && query.name.empty()))) return usage();
-  if (!input || (!header.empty() && cmd != "c")) return usage();
-  if (opts.no_float && !opts.freestanding) {
-    fprintf(stderr, "coax: --no-float requires --freestanding\n");
-    return 1;
-  }
-  if ((opts.lock_syscalls || !opts.emit_sandbox_dir.empty()) && (opts.freestanding || opts.bpf)) {
-    fprintf(stderr, "coax: --lock-syscalls and --emit-sandbox are host OS confinement options and cannot be combined with --freestanding or --bpf\n");
-    return 1;
-  }
-  if (cmd == "metal" && shader_tree && vertex.empty() && fragment.empty()) return usage();
+  mutation.root_only = parsed.root_only;
+  for (int64_t k = 0; k < parsed.unit_count; k++) mutation.units.push_back(dca_str(units_buf[(size_t)k]));
+  mutation.killers = dca_str(parsed.killers);
+  mutation.changed = dca_str(parsed.changed);
+  mutation.source_order = parsed.source_order;
+  mutation.native = parsed.native;
+  mutation.reference = parsed.mutation_reference;
+  mutation.stats = parsed.mutation_stats;
+  mutation.trace = parsed.mutation_trace;
+  mutation.jobs = parsed.jobs;
+  mutation.shard = parsed.shard;
+  mutation.shards = parsed.shards;
+  for (int64_t k = 0; k < parsed.merge_count; k++) mutation.merge.push_back(dca_str(merges_buf[(size_t)k]));
+
+  QueryRequest query{dca_str(parsed.query_form), dca_str(parsed.query_name), false, parsed.query_fresh};
+
   if (cmd == "deps" || cmd == "layout") {
-    // Layout facts are qualified for one named target; any other refuses
-    // instead of reporting the native LP64 values under another name.
     const auto t = CK_target({g_target.data(), (int64_t)g_target.size()});
     if (!t.supported) {
       fprintf(stderr, "coax: error[E0612]: layout target '%s' is unsupported: %.*s\n", g_target.c_str(), (int)t.reason.count, t.reason.data);
-      return 1;
-    }
-  }
-  if (mutation.shards && !mutation.merge.empty()) {
-    fprintf(stderr, "coax: --shard runs one part; --merge combines finished parts. Use one of them\n");
-    return 1;
-  }
-  // Several --unit share one baseline and print one report each (#13581).
-  // A shard record, a merge, a trace and an evidence file each describe one
-  // mutant set, so they take one --unit.
-  if (mutation.units.size() > 1) {
-    const char *one = mutation.shards ? "--shard" : !mutation.merge.empty() ? "--merge" : mutation.trace ? "--mutation-trace"
-                    : !g_evidence.path.empty() ? "--evidence" : nullptr;
-    if (one) {
-      fprintf(stderr, "coax: %s describes one mutant set; give it one --unit, or run each unit on its own\n", one);
       return 1;
     }
   }
@@ -8790,22 +8429,34 @@ static int main_impl(int argc, char **argv) {
   if(!g_semantic.path.empty()){fprintf(stderr,"coax: profile reports require the final compiler, not build-only stage0\n");return 1;}
   if(modules){fprintf(stderr,"coax: module revisions require the final compiler, not build-only stage0\n");return 1;}
 #endif
-  request.arithmetic={arithmetic.data(),(int64_t)arithmetic.size()};
-  request.optimization={optimization.data(),(int64_t)optimization.size()};
-  request.build_profile={build_profile.data(),(int64_t)build_profile.size()};
-  // Legacy proto emission has no runtime profile; new profile choices require
-  // one of the source commands admitted by the checked Coax resolver.
-  if(cmd!="proto" || request.arithmetic_count || request.optimization_count || request.build_profile_count || request.debug_count || request.source_map || !g_semantic.path.empty()) {
-    // coax wgsl takes the shader subset's profile, spirv's (lib/compiler/wgsl.coax)
-    const std::string profile_cmd=cmd=="wgsl" || (cmd=="metal" && (!vertex.empty() || !fragment.empty()))?"spirv":cmd=="query" || cmd=="script"?"deps":cmd=="prove"?"check":cmd=="verify-codegen"?"build":cmd;
-    auto profile=CP_resolve({profile_cmd.data(),(int64_t)profile_cmd.size()},request);
-    if(profile.error!=COAX_CP_Error_none) {
-      auto message=CP_message(profile.error);fprintf(stderr,"coax: %.*s\n",(int)message.count,message.data);return 1;
+  if (DCA_needs_profile_resolve(parsed)) {
+    coax_t_CP_Request request{};
+    request.legacy_release = parsed.legacy_release;
+    request.arithmetic_count = parsed.arithmetic_count;
+    request.arithmetic = parsed.arithmetic;
+    request.optimization_count = parsed.optimization_count;
+    request.optimization = parsed.optimization;
+    request.build_profile_count = parsed.build_profile_count;
+    request.build_profile = parsed.build_profile;
+    request.debug_count = parsed.debug_count;
+    request.debug_info = parsed.debug_info;
+    request.source_map = parsed.has_source_map;
+    const coax_string profile_cmd = DCA_profile_command(ddg_sv(cmd), !vertex.empty() || !fragment.empty());
+    auto profile = CP_resolve(profile_cmd, request);
+    if (profile.error != COAX_CP_Error_none) {
+      auto message = CP_message(profile.error);
+      fprintf(stderr, "coax: %.*s\n", (int)message.count, message.data);
+      return 1;
     }
-    opts.wrapping=profile.arithmetic==1;opts.optimization=(int)profile.optimization;
-    opts.development=profile.development;opts.debug_info=profile.debug_info;opts.profile_identity=(int)profile.identity;
-    g_semantic.selection=profile;g_semantic.command=cmd;g_semantic.resolved=true;
-    g_semantic.backend=profile.native?"native-c11":cmd=="cuda"?"cuda":cmd=="metal" || cmd=="metal-compute"?"metal":cmd=="spirv" || cmd=="wgsl"?"spirv":cmd=="c" || cmd=="checks-c" || cmd=="header"?"c11":"evaluator";
+    opts.wrapping = profile.arithmetic == 1;
+    opts.optimization = (int)profile.optimization;
+    opts.development = profile.development;
+    opts.debug_info = profile.debug_info;
+    opts.profile_identity = (int)profile.identity;
+    g_semantic.selection = profile;
+    g_semantic.command = cmd;
+    g_semantic.resolved = true;
+    g_semantic.backend = dca_str(DCA_backend_name(ddg_sv(cmd), profile.native));
   }
   for(const auto &name:{std::string(input),out,header,g_timings.source_map,g_timings.path})if(!profile_destination_disjoint(name))return 1;
   if (cmd == "proto") {
@@ -9032,7 +8683,11 @@ static int main_impl(int argc, char **argv) {
   int rc = build(input, exe, opts, false, sandbox_stem_for(input, ""));
   if (rc == 0) {
     fflush(stdout);
-    rc = run_process({exe});
+    std::vector<std::string> run_args = {exe};
+    if (parsed.has_script_args) {
+      for (int k = (int)parsed.script_args_start; k < argc; k++) run_args.push_back(argv[k]);
+    }
+    rc = run_process(run_args);
   }
   run_process({"rm", "-rf", dir});  // the program, and the .dSYM a -g build leaves on macOS
   return rc;
