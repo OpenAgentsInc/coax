@@ -31,13 +31,6 @@ if [[ -n "${COAX_HOST_TARGET:-}" ]]; then c_flags+=(-target "$COAX_HOST_TARGET")
 # It compiles the authoritative Coax importer, then we link that C11 object
 # into the standalone final compiler. Nothing is downloaded or interpreted.
 ./check-proto-cap.sh lib/proto/wire.coax lib/proto/importer.coax
-# The emitter numbers temporaries as it goes, so two ex() calls in one C++
-# expression (the operands of + are unsequenced) emit different C under Clang
-# and GCC, and a seed refreshed on one fails the other (seed-portability.sh).
-if grep -nE '\bex\([^;]*\bex\(' src/emit_c.cpp >&2; then
-  echo 'src/emit_c.cpp: emit each operand into its own variable first, in source order (above)' >&2
-  exit 1
-fi
 if [[ -n "$replay_input" ]]; then
   replay_input="$(cd "$replay_input" && pwd -P)"
   for artifact in stage0 proto_runtime.inc stage0.record; do
@@ -63,14 +56,14 @@ trap 'rm -rf "$work"' EXIT
   printf ')COAX_FP";\n'
 } > "$work/proto_runtime.inc"
 pids=()
-for seed in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide cli-args-pass diagnostics-pass; do
+for seed in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide cli-args-pass diagnostics-pass emit-c-pass; do
   "${CC:-cc}" "${c_flags[@]}" -c "bootstrap/$seed.c" -o "$work/seed-$seed.o" &
   pids+=("$!")
 done
 "${CC:-cc}" "${c_flags[@]}" -O2 -c src/host_shim.c -o "$work/host_shim.o" &
 pids+=("$!")
 for pid in "${pids[@]}"; do wait "$pid"; done
-"${CXX:-c++}" "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I bootstrap -I "$work" -o "$work/stage0" src/main.cpp "$work/host_shim.o" "$work/seed-check-domains.o" "$work/seed-mutation-schedule.o" "$work/seed-budget.o" "$work/seed-profiles.o" "$work/seed-lexer.o" "$work/seed-parser.o" "$work/seed-checker.o" "$work/seed-sources.o" "$work/seed-errors-pass.o" "$work/seed-verify-pass.o" "$work/seed-jobs-pass.o" "$work/seed-trap-elide.o" "$work/seed-cli-args-pass.o" "$work/seed-diagnostics-pass.o" ${link_flags[@]+"${link_flags[@]}"}
+"${CXX:-c++}" "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I bootstrap -I "$work" -o "$work/stage0" src/main.cpp "$work/host_shim.o" "$work/seed-check-domains.o" "$work/seed-mutation-schedule.o" "$work/seed-budget.o" "$work/seed-profiles.o" "$work/seed-lexer.o" "$work/seed-parser.o" "$work/seed-checker.o" "$work/seed-sources.o" "$work/seed-errors-pass.o" "$work/seed-verify-pass.o" "$work/seed-jobs-pass.o" "$work/seed-trap-elide.o" "$work/seed-cli-args-pass.o" "$work/seed-diagnostics-pass.o" "$work/seed-emit-c-pass.o" ${link_flags[@]+"${link_flags[@]}"}
 fi
 # Gate results. A passing stage0 gate is kept in $COAX_GATE_CACHE (default
 # ~/.cache/coax-gates/) under a key that hashes stage0's inputs, the gate's
@@ -305,7 +298,7 @@ for ctir_mod in parse_common parse_llvm parse_arm64 parse_x86_64 parse_ptx ast_l
   gate "$work/stage0" test "lib/compiler/ctir/$ctir_mod.coax" --library
   gate "$work/stage0" mutate "lib/compiler/ctir/$ctir_mod.coax" --root-only --library
 done
-for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit emit/gpu-narrow emit/cuda-emit emit/metal-compute-emit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve driver/cli-args driver/diagnostics driver/ast-build passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
+for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit emit/gpu-narrow emit/cuda-emit emit/metal-compute-emit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c emit/c11-runtime emit/c11-types emit/c11-base emit/c11-scan emit/c11-lower emit/c11-body emit/c11-admit emit/c11-checks emit/c11-driver driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve driver/cli-args driver/diagnostics driver/ast-build passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
   gate "$work/stage0" test "lib/compiler/$pass.coax" --library
   gate "$work/stage0" mutate "lib/compiler/$pass.coax" --root-only --library
 done
@@ -353,6 +346,11 @@ gate "$work/stage0" mutate lib/compiler/checker.coax
 "$work/stage0" c lib/compiler/checker.coax --library --header "$work/checker.h" > "$work/checker.c"
 if ! cmp bootstrap/checker.c "$work/checker.c" || ! cmp bootstrap/checker.h "$work/checker.h"; then
   echo "Checker seed is stale. Regenerate it with coax/refresh-checker-seed.sh using a trusted compiler." >&2
+  exit 1
+fi
+"$work/stage0" c lib/compiler/emit/c11-driver.coax --library --header "$work/emit-c-pass.h" > "$work/emit-c-pass.c"
+if ! cmp bootstrap/emit-c-pass.c "$work/emit-c-pass.c" || ! cmp bootstrap/emit-c-pass.h "$work/emit-c-pass.h"; then
+  echo "C11 emitter seed is stale. Regenerate bootstrap/emit-c-pass.{c,h} using a trusted compiler." >&2
   exit 1
 fi
 gate "$work/stage0" test lib/proto/wire.coax
@@ -436,7 +434,7 @@ gate "$work/coax" test lib/compiler/ctir/tv_spirv.coax --library
 for ctir_mod in parse_common parse_llvm parse_arm64 parse_x86_64 parse_ptx ast_lower emit_c_harness emit_spirv emit_ptx lockstep driver; do
   gate "$work/coax" test "lib/compiler/ctir/$ctir_mod.coax" --library
 done
-for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit emit/gpu-narrow emit/cuda-emit emit/metal-compute-emit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve driver/cli-args driver/diagnostics driver/ast-build passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
+for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit emit/gpu-narrow emit/cuda-emit emit/metal-compute-emit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c emit/c11-runtime emit/c11-types emit/c11-base emit/c11-scan emit/c11-lower emit/c11-body emit/c11-admit emit/c11-checks emit/c11-driver driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve driver/cli-args driver/diagnostics driver/ast-build passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
   gate "$work/coax" test "lib/compiler/$pass.coax" --library
 done
 "$work/coax" c lib/compiler/driver/errors.coax --library --header "$work/final-errors-pass.h" > "$work/final-errors-pass.c"
@@ -467,6 +465,9 @@ cmp bootstrap/checker.h "$work/final-checker.h"
 "$work/coax" c lib/compiler/sources.coax --library --header "$work/final-sources.h" > "$work/final-sources.c"
 cmp bootstrap/sources.c "$work/final-sources.c"
 cmp bootstrap/sources.h "$work/final-sources.h"
+"$work/coax" c lib/compiler/emit/c11-driver.coax --library --header "$work/final-emit-c-pass.h" > "$work/final-emit-c-pass.c"
+cmp bootstrap/emit-c-pass.c "$work/final-emit-c-pass.c"
+cmp bootstrap/emit-c-pass.h "$work/final-emit-c-pass.h"
 COAX_RELEASE_COMPILER="$PWD/$work/coax" ../scripts/coax-release.sh --check --binary "$PWD/$work/coax"
 # Publish only a fully checked build. C/header remain available for native tests.
 cp "$work/lexer.c" bin/lexer.c

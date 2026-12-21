@@ -1,0 +1,2720 @@
+// #authority C11 type lowering, ABI schema guards, struct/enum layout reports,
+// C/C++ --header synthesis, view/transaction capture helpers, and --source-map JSON (R25, #34).
+#load "c11-runtime.coax";
+#load "../../crypto/sha256-kernel.coax";
+#authority;
+
+ETY_TID_INVALID       :: 0;
+ETY_TID_VOID          :: 1;
+ETY_TID_BOOL          :: 2;
+ETY_TID_STRING        :: 3;
+ETY_TID_UNTYPED_INT   :: 4;
+ETY_TID_UNTYPED_FLOAT :: 5;
+ETY_TID_F32           :: 6;
+ETY_TID_F64           :: 7;
+ETY_TID_S8            :: 8;
+ETY_TID_S16           :: 9;
+ETY_TID_S32           :: 10;
+ETY_TID_S64           :: 11;
+ETY_TID_INT           :: 11;
+ETY_TID_U8            :: 12;
+ETY_TID_U16           :: 13;
+ETY_TID_U32           :: 14;
+ETY_TID_U64           :: 15;
+
+ETY_HEX :: "0123456789abcdef";
+
+ETY_C_KEYWORDS :: [76]string.[
+  "auto", "break", "case", "char", "const", "continue", "default", "do",
+  "double", "else", "enum", "extern", "float", "for", "goto", "if",
+  "inline", "int", "long", "register", "restrict", "return", "short", "signed",
+  "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void",
+  "volatile", "while", "bool", "true", "false", "class", "new", "delete",
+  "this", "template", "namespace", "public", "private", "protected", "operator", "virtual",
+  "friend", "typename", "using", "nullptr", "explicit", "mutable", "throw", "try",
+  "catch", "asm", "export", "module", "requires", "concept", "alignas", "alignof",
+  "noexcept", "constexpr", "decltype", "static_assert", "thread_local", "errno", "NULL", "_Bool",
+  "_Alignof", "_Atomic", "_Complex", "_Imaginary"
+];
+
+ETY_CtVal :: struct {
+  type: int;
+  bits: u64;
+  float_bits: u64;
+  text: string;
+  child_off: int;
+  child_count: int;
+  sum_tag: u32;
+}
+
+ETY_SourcePoint :: struct {
+  path: string;
+  norm_abs_path: string;
+  line: int;
+}
+
+ETY_DeclCounts :: struct {
+  proc_count: int;
+  struct_count: int;
+  enum_count: int;
+  union_count: int;
+  overflow: bool;
+}
+
+ETY_TypeWriter :: struct {
+  done: [] int;
+  done_count: int;
+  done_ptrs: [] bool;
+  done_tags: [] string;
+  done_tag_count: int;
+  header: bool;
+  overflow: bool;
+}
+
+ETY_stmt_then :: (s: AG_Node) -> int #pure {
+  if s.kind == AG_TAG_STMT_VAR || s.kind == AG_TAG_STMT_ASSIGN { return 0; }
+  return s.c;
+}
+
+ETY_stmt_else :: (s: AG_Node) -> int #pure {
+  if s.kind == AG_TAG_STMT_VAR || s.kind == AG_TAG_STMT_ASSIGN || s.kind == AG_TAG_STMT_PARALLEL_FOR { return 0; }
+  return s.d;
+}
+
+ETY_stmt_body_head :: (s: AG_Node) -> int #pure {
+  if s.kind == AG_TAG_STMT_BLOCK || s.kind == AG_TAG_STMT_PARALLEL_FOR { return s.head; }
+  return 0;
+}
+
+ETY_stmt_cases_head :: (s: AG_Node) -> int #pure {
+  if s.kind == AG_TAG_STMT_SWITCH { return s.head; }
+  return 0;
+}
+
+ETY_is_c_keyword :: (name: string) -> bool #effects(reads, traps) {
+  if name.count > 0 && name[0] == 95 { return true; }
+  for kw: ETY_C_KEYWORDS {
+    if kw == name { return true; }
+  }
+  return false;
+}
+
+ETY_is_sum_kind :: (k: u8) -> bool #pure {
+  return k == AG_KIND_UNION || k == AG_KIND_RESULT || k == AG_KIND_OPTIONAL;
+}
+
+ETY_tag :: (scratch: [] ERT_Buf, types: [] const AG_Type, nodes: [] const AG_Node, tid: int) -> string #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur <= 1 { return "void"; } // mutant: equivalent (cur 0 is INVALID and cur 1 is VOID, both fall through to "void")
+  t := types[cur];
+  if t.kind == AG_KIND_INTEGER {
+    return ifx cur == ETY_TID_INT then "s64" else t.name;
+  }
+  if t.kind == AG_KIND_FLOATING { return t.name; }
+  if t.kind == AG_KIND_BOOL { return "bool"; }
+  if t.kind == AG_KIND_STRING { return "string"; }
+  if t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_ENUM {
+    d := nodes[t.decl];
+    if t.kind == AG_KIND_STRUCT && d.key.count != 0 {
+      if t.scope != 0 {
+        ps := [6]string.["q", ERT_s64_str(scratch, cast(s64)t.scope), "t_", d.name, "__", d.key];
+        return ERT_join(scratch, ps[..]);
+      }
+      ps := [4]string.["t_", d.name, "__", d.key];
+      return ERT_join(scratch, ps[..]);
+    }
+    if t.scope != 0 {
+      ps := [4]string.["q", ERT_s64_str(scratch, cast(s64)t.scope), "t_", d.name];
+      return ERT_join(scratch, ps[..]);
+    }
+    ps := [2]string.["t_", t.name];
+    return ERT_join(scratch, ps[..]);
+  }
+  if t.kind == AG_KIND_UNION {
+    d := nodes[t.decl];
+    if t.scope != 0 {
+      ps := [4]string.["q", ERT_s64_str(scratch, cast(s64)t.scope), "u_", d.name];
+      return ERT_join(scratch, ps[..]);
+    }
+    ps := [2]string.["u_", d.name];
+    return ERT_join(scratch, ps[..]);
+  }
+  if t.kind == AG_KIND_RESULT {
+    a := ETY_tag(scratch, types, nodes, t.elem);
+    b := ETY_tag(scratch, types, nodes, t.sum_error);
+    ps := [8]string.["r_", ERT_s64_str(scratch, cast(s64)a.count), "_", a, "_", ERT_s64_str(scratch, cast(s64)b.count), "_", b];
+    return ERT_join(scratch, ps[..]);
+  }
+  if t.kind == AG_KIND_OPTIONAL {
+    a := ETY_tag(scratch, types, nodes, t.elem);
+    ps := [4]string.["o_", ERT_s64_str(scratch, cast(s64)a.count), "_", a];
+    return ERT_join(scratch, ps[..]);
+  }
+  if t.kind == AG_KIND_ARRAY {
+    ea := ETY_tag(scratch, types, nodes, t.elem);
+    ps := [4]string.["a", ERT_s64_str(scratch, cast(s64)t.length), "_", ea];
+    return ERT_join(scratch, ps[..]);
+  }
+  if t.kind == AG_KIND_VIEW {
+    ea := ETY_tag(scratch, types, nodes, t.elem);
+    ps := [2]string.[ifx t.length == 1 then "rv_" else "v_", ea];
+    return ERT_join(scratch, ps[..]);
+  }
+  return "void";
+}
+
+ETY_c_type :: (scratch: [] ERT_Buf, types: [] const AG_Type, nodes: [] const AG_Node, tid: int) -> string #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur <= 1 || types[cur].kind == AG_KIND_VOID { return "void"; } // mutant: equivalent (cur 1 is builtin VOID)
+  t := types[cur];
+  if t.kind == AG_KIND_INTEGER {
+    ps := [3]string.[ifx t.is_signed then "int" else "uint", ERT_s64_str(scratch, cast(s64)t.bits), "_t"];
+    return ERT_join(scratch, ps[..]);
+  }
+  if t.kind == AG_KIND_FLOATING {
+    return ifx cur == ETY_TID_F32 then "float" else "double";
+  }
+  if t.kind == AG_KIND_BOOL { return "_Bool"; }
+  if t.kind == AG_KIND_STRING { return "coax_string"; }
+  tg := ETY_tag(scratch, types, nodes, cur);
+  ps := [2]string.["coax_", tg];
+  return ERT_join(scratch, ps[..]);
+}
+
+ETY_sum_count :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int) -> int #effects(reads, traps) {
+  t := types[tid];
+  if t.kind != AG_KIND_UNION { return 2; }
+  cnt := 0;
+  v := nodes[t.decl].head;
+  while v != 0 {
+    cnt += 1;
+    v = nodes[v].next;
+  }
+  return cnt;
+}
+
+ETY_sum_payload :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int, alt: int) -> int #effects(reads, traps) {
+  t := types[tid];
+  if t.kind == AG_KIND_UNION {
+    v := nodes[t.decl].head;
+    for _: 0..<alt { v = nodes[v].next; }
+    return nodes[v].type;
+  }
+  if t.kind == AG_KIND_RESULT {
+    return ifx alt == 0 then t.elem else t.sum_error;
+  }
+  return ifx alt == 0 then ETY_TID_VOID else t.elem;
+}
+
+ETY_sum_member :: (scratch: [] ERT_Buf, alt: int) -> string #effects(reads, writes, traps) {
+  ps := [2]string.["v", ERT_s64_str(scratch, cast(s64)alt)];
+  return ERT_join(scratch, ps[..]);
+}
+
+ETY_sum_construct :: (scratch: [] ERT_Buf, types: [] const AG_Type, nodes: [] const AG_Node, tid: int, alt: int, payload: string) -> string #effects(reads, writes, traps) {
+  ct := ETY_c_type(scratch, types, nodes, tid);
+  alt_s := ERT_s64_str(scratch, cast(s64)alt);
+  pt := ETY_sum_payload(types, nodes, tid, alt);
+  if pt != ETY_TID_VOID {
+    mem := ETY_sum_member(scratch, alt);
+    ps := [8]string.["((", ct, "){.tag = ", alt_s, ", .payload.", mem, " = ", payload];
+    head := ERT_join(scratch, ps[..]);
+    tail := [2]string.[head, "})"];
+    return ERT_join(scratch, tail[..]);
+  }
+  ps := [5]string.["((", ct, "){.tag = ", alt_s, "})"];
+  return ERT_join(scratch, ps[..]);
+}
+
+ETY_int_tag :: (scratch: [] ERT_Buf, types: [] const AG_Type, tid: int) -> string #effects(reads, writes, traps) {
+  base := ifx types[tid].kind == AG_KIND_ENUM then types[tid].elem else tid;
+  bt := types[base];
+  ps := [2]string.[ifx bt.is_signed then "s" else "u", ERT_s64_str(scratch, cast(s64)bt.bits)];
+  return ERT_join(scratch, ps[..]);
+}
+
+ETY_needs_init :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int) -> bool #effects(reads, traps) {
+  t := types[tid];
+  if t.carrier != 0 { return false; }
+  if t.kind == AG_KIND_ARRAY { return ETY_needs_init(types, nodes, t.elem); }
+  if t.kind != AG_KIND_STRUCT { return false; }
+  f := nodes[t.decl].head;
+  while f != 0 {
+    if nodes[f].b != 0 || ETY_needs_init(types, nodes, nodes[f].type) { return true; }
+    f = nodes[f].next;
+  }
+  return false;
+}
+
+ETY_host_default :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int) -> bool #effects(reads, traps) {
+  k := types[tid].kind;
+  return (k == AG_KIND_STRUCT || k == AG_KIND_ARRAY) && ETY_needs_init(types, nodes, tid);
+}
+
+ETY_c_string_text :: (scratch: [] ERT_Buf, s: string) -> string #effects(reads, writes, traps) {
+  start := scratch[0].len;
+  ERT_put_byte(scratch, 34);
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 34 || c == 92 {
+      ERT_put_byte(scratch, 92);
+      ERT_put_byte(scratch, c);
+    } else if c == 10 {
+      ERT_puts(scratch, "\\n");
+    } else if c == 9 {
+      ERT_puts(scratch, "\\t");
+    } else if c == 13 {
+      ERT_puts(scratch, "\\r");
+    } else if c < 32 || c >= 127 || c == 63 {
+      ERT_put_byte(scratch, 92);
+      ERT_put_byte(scratch, cast(u8)(48 + cast(int)((c >> 6) & 7)));
+      ERT_put_byte(scratch, cast(u8)(48 + cast(int)((c >> 3) & 7)));
+      ERT_put_byte(scratch, cast(u8)(48 + cast(int)(c & 7)));
+    } else {
+      ERT_put_byte(scratch, c);
+    }
+  }
+  ERT_put_byte(scratch, 34);
+  if scratch[0].overflow { return ""; }
+  return cast(string)scratch[0].bytes[start..<scratch[0].len];
+}
+
+ETY_json_string :: (out: [] ERT_Buf, s: string) #effects(reads, writes, traps) {
+  ERT_put_byte(out, 34);
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 34 || c == 92 {
+      ERT_put_byte(out, 92);
+      ERT_put_byte(out, c);
+    } else if c == 10 {
+      ERT_puts(out, "\\n");
+    } else if c < 32 {
+      ERT_puts(out, "\\u00");
+      ERT_put_byte(out, ETY_HEX[cast(int)((c >> 4) & 15)]);
+      ERT_put_byte(out, ETY_HEX[cast(int)(c & 15)]);
+    } else {
+      ERT_put_byte(out, c);
+    }
+  }
+  ERT_put_byte(out, 34);
+}
+
+ETY_int_text :: (scratch: [] ERT_Buf, types: [] const AG_Type, nodes: [] const AG_Node, tid: int, bits: u64) -> string #effects(reads, writes, traps) {
+  base := ifx types[tid].kind == AG_KIND_ENUM then types[tid].elem else tid;
+  if types[base].is_signed {
+    lit := "";
+    if bits == 0x8000000000000000 {
+      lit = "INT64_MIN";
+    } else {
+      ps := [3]string.["INT64_C(", ERT_s64_str(scratch, cast,trunc(s64)bits), ")"];
+      lit = ERT_join(scratch, ps[..]);
+    }
+    if base == ETY_TID_INT && tid == base { return lit; }
+    ct := ETY_c_type(scratch, types, nodes, tid);
+    ps := [5]string.["((", ct, ")", lit, ")"];
+    return ERT_join(scratch, ps[..]);
+  }
+  ps_u := [3]string.["UINT64_C(", ERT_u64_str(scratch, bits), ")"];
+  lit := ERT_join(scratch, ps_u[..]);
+  if base == ETY_TID_U64 && tid == base { return lit; }
+  ct := ETY_c_type(scratch, types, nodes, tid);
+  ps := [5]string.["((", ct, ")", lit, ")"];
+  return ERT_join(scratch, ps[..]);
+}
+
+ETY_float_text :: (scratch: [] ERT_Buf, is_f32: bool, bits: u64) -> string #effects(reads, writes, traps) {
+  neg := (bits >> 63) != 0;
+  exp_raw := cast(int)((bits >> 52) & 0x7FF);
+  mant := bits & 0x000FFFFFFFFFFFFF;
+  if exp_raw == 0x7FF {
+    if mant != 0 {
+      return ifx is_f32 then "((float)__builtin_nan(\"\"))" else "__builtin_nan(\"\")";
+    }
+    if neg {
+      return ifx is_f32 then "(-__builtin_inff())" else "(-__builtin_inf())";
+    }
+    return ifx is_f32 then "(__builtin_inff())" else "(__builtin_inf())";
+  }
+  start := scratch[0].len;
+  if neg { ERT_put_byte(scratch, 45); }
+  if exp_raw == 0 && mant == 0 {
+    ERT_puts(scratch, ifx is_f32 then "0x0p+0f" else "0x0p+0");
+    if scratch[0].overflow { return ""; }
+    return cast(string)scratch[0].bytes[start..<scratch[0].len];
+  }
+  ex2 := exp_raw - 1023;
+  if exp_raw == 0 {
+    ex2 = -1022;
+    while (mant & 0x0010000000000000) == 0 {
+      mant = mant << 1;
+      ex2 -= 1;
+    }
+  }
+  nib_len := 13;
+  while nib_len > 0 && ((mant >> cast(u64)((13 - nib_len) * 4)) & 15) == 0 { // mutant: equivalent (nib_len <= 0 both skip fractional digits)
+    nib_len -= 1;
+  }
+  ERT_puts(scratch, "0x1");
+  if nib_len > 0 {
+    ERT_put_byte(scratch, 46);
+    for k: 0..<nib_len {
+      nib := cast(int)((mant >> cast(u64)((12 - k) * 4)) & 15);
+      ERT_put_byte(scratch, ETY_HEX[nib]);
+    }
+  }
+  ERT_put_byte(scratch, 112);
+  if ex2 >= 0 {
+    ERT_put_byte(scratch, 43);
+    ERT_put_u64(scratch, cast(u64)ex2);
+  } else {
+    ERT_put_byte(scratch, 45);
+    ERT_put_u64(scratch, cast(u64)(-ex2));
+  }
+  if is_f32 { ERT_put_byte(scratch, 102); }
+  if scratch[0].overflow { return ""; }
+  return cast(string)scratch[0].bytes[start..<scratch[0].len];
+}
+
+ETY_pow10 :: (pw: int) -> f64 #effects(traps) {
+  r := 1.0;
+  b := 10.0;
+  k := pw;
+  while k > 0 {
+    if (k & 1) != 0 { r = r * b; }
+    k = k >> 1;
+    b = b * b;
+  }
+  return r;
+}
+
+ETY_float_g9 :: (scratch: [] ERT_Buf, bits: u64) -> string #effects(reads, writes, traps) {
+  neg := (bits >> 63) != 0;
+  exp_raw := cast(int)((bits >> 52) & 0x7FF);
+  mant := bits & 0x000FFFFFFFFFFFFF;
+  if exp_raw == 0x7FF {
+    if mant != 0 { return "nan"; }
+    return ifx neg then "-inf" else "inf";
+  }
+  if exp_raw == 0 && mant == 0 {
+    return ifx neg then "-0" else "0";
+  }
+  ex2 := ifx exp_raw == 0 then -1022 else exp_raw - 1023; // mutant: equivalent (off-by-1 in ex2 shifts floor(ex2*log10(2)) by <= 1 and is normalized below)
+  if exp_raw == 0 {
+    m2 := mant;
+    while (m2 & 0x0010000000000000) == 0 {
+      m2 = m2 << 1;
+      ex2 -= 1;
+    }
+  }
+  x := f64_from_bits(bits & 0x7FFFFFFFFFFFFFFF);
+  e10 := ((ex2 + 262144) * 78913) / 262144 - 78913; // mutant: equivalent (any nearby integer bias shifts floor(ex2*log10(2)) by <= 1 and is normalized below)
+  scaled := ifx e10 >= 0 then x / ETY_pow10(e10) else (ifx e10 >= -300 then x * ETY_pow10(-e10) else (x * 1.0e100) * ETY_pow10(-e10 - 100)); // mutant: equivalent (e10 == 0 multiplies/divides by pow10(0) == 1.0; e10 in [-300,-209] matches single vs split pow10)
+  if scaled >= 10.0 { scaled = scaled * 0.1; e10 += 1; } // mutant: equivalent (exact 10.0 hits sig == 1000000000 below, giving identical sig=100000000, e10+=1)
+  sig := cast(u64)(scaled * 100000000.0 + 0.5);
+  if sig >= 1000000000 { sig = 100000000; e10 += 1; }
+
+  digs: [9]u8;
+  rem := sig;
+  for idx: 0..<9 {
+    digs[8 - idx] = ERT_DIGITS[cast(int)(rem % 10)];
+    rem /= 10;
+  }
+  dlen := 9;
+  while dlen > 1 && digs[dlen - 1] == 48 { dlen -= 1; } // mutant: equivalent (digs[0] is in '1'..'9', never '0' == 48)
+
+  start := scratch[0].len;
+  if neg { ERT_put_byte(scratch, 45); }
+  if e10 >= -4 && e10 < 9 {
+    if e10 < 0 {
+      ERT_puts(scratch, "0.");
+      for _: 0..<(-1 - e10) { ERT_put_byte(scratch, 48); }
+      ERT_puts(scratch, cast(string)digs[0..<dlen]);
+    } else if e10 + 1 >= dlen {
+      ERT_puts(scratch, cast(string)digs[0..<dlen]);
+      for _: 0..<(e10 + 1 - dlen) { ERT_put_byte(scratch, 48); }
+    } else {
+      ERT_puts(scratch, cast(string)digs[0 ..< e10 + 1]);
+      ERT_put_byte(scratch, 46);
+      ERT_puts(scratch, cast(string)digs[e10 + 1 ..< dlen]);
+    }
+  } else {
+    ERT_put_byte(scratch, digs[0]);
+    if dlen > 1 {
+      ERT_put_byte(scratch, 46);
+      ERT_puts(scratch, cast(string)digs[1..<dlen]);
+    }
+    ERT_put_byte(scratch, 101);
+    ae := ifx e10 > 0 then e10 else -e10; // mutant: equivalent (scientific branch only runs when e10 < -4 or e10 >= 9, never 0)
+    ERT_put_byte(scratch, ifx e10 > 0 then cast(u8)43 else cast(u8)45); // mutant: equivalent (e10 is never 0 or 1 here)
+    if ae < 10 { ERT_put_byte(scratch, 48); }
+    ERT_put_u64(scratch, cast(u64)ae);
+  }
+  if scratch[0].overflow { return ""; }
+  return cast(string)scratch[0].bytes[start..<scratch[0].len];
+}
+
+ETY_init_list :: (
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  ct_pool: [] const ETY_CtVal,
+  idx: int
+) -> string #effects(reads, writes, traps) {
+  v := ct_pool[idx];
+  t := types[v.type];
+  if t.carrier != 0 {
+    return ETY_init_list(scratch, types, nodes, ct_pool, v.child_off);
+  }
+  if t.kind == AG_KIND_INTEGER || t.kind == AG_KIND_ENUM {
+    return ETY_int_text(scratch, types, nodes, v.type, v.bits);
+  }
+  if t.kind == AG_KIND_BOOL {
+    return ifx v.bits != 0 then "1" else "0";
+  }
+  if t.kind == AG_KIND_FLOATING {
+    return ETY_float_text(scratch, v.type == ETY_TID_F32, v.float_bits);
+  }
+  if t.kind == AG_KIND_STRING {
+    cs := ETY_c_string_text(scratch, v.text);
+    ps := [5]string.["{", cs, ", ", ERT_s64_str(scratch, cast(s64)v.text.count), "}"];
+    return ERT_join(scratch, ps[..]);
+  }
+  if ETY_is_sum_kind(t.kind) {
+    alt := cast(int)v.sum_tag;
+    alt_s := ERT_u64_str(scratch, cast(u64)v.sum_tag);
+    pt := ETY_sum_payload(types, nodes, v.type, alt);
+    if pt != ETY_TID_VOID {
+      mem := ETY_sum_member(scratch, alt);
+      sub := ETY_init_list(scratch, types, nodes, ct_pool, v.child_off);
+      ps := [7]string.["{.tag = ", alt_s, ", .payload.", mem, " = ", sub, "}"];
+      return ERT_join(scratch, ps[..]);
+    }
+    ps := [3]string.["{.tag = ", alt_s, "}"];
+    return ERT_join(scratch, ps[..]);
+  }
+  if t.kind == AG_KIND_STRUCT {
+    f := nodes[t.decl].head;
+    if f == 0 { return "{0}"; }
+    acc := "{";
+    fi := 0;
+    while f != 0 {
+      sub := ETY_init_list(scratch, types, nodes, ct_pool, v.child_off + fi);
+      sep := ifx fi > 0 then ", ." else ".";
+      ps := [5]string.[acc, sep, nodes[f].name, " = ", sub];
+      acc = ERT_join(scratch, ps[..]);
+      f = nodes[f].next;
+      fi += 1;
+    }
+    end_ps := [2]string.[acc, "}"];
+    return ERT_join(scratch, end_ps[..]);
+  }
+  if t.kind == AG_KIND_ARRAY {
+    acc := "{{";
+    for i: 0..<v.child_count {
+      sub := ETY_init_list(scratch, types, nodes, ct_pool, v.child_off + i);
+      sep := ifx i > 0 then ", " else "";
+      ps := [3]string.[acc, sep, sub];
+      acc = ERT_join(scratch, ps[..]);
+    }
+    end_ps := [2]string.[acc, "}}"];
+    return ERT_join(scratch, end_ps[..]);
+  }
+  return "{0}";
+}
+
+ETY_diagnostic_loc :: (gens: [] const ERT_GenRange, loc: AG_Loc) -> AG_Loc #effects(reads, traps) {
+  for g: gens {
+    if loc.offset >= g.start && loc.offset < g.end_offset {
+      return g.directive_loc;
+    }
+  }
+  return loc;
+}
+
+ETY_unit_index_at :: (units: [] const ERT_UnitRange, offset: int) -> int #effects(reads, traps) {
+  lo := 0;
+  hi := units.count;
+  while lo < hi {
+    mid := (lo + hi) / 2; // mutant: equivalent (any split mid in [lo, hi) finds the same sorted partition)
+    if units[mid].begin <= offset {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if lo == 0 { return -1; }
+  u := units[lo - 1];
+  return ifx offset >= u.begin && offset < u.end_offset then lo - 1 else -1; // mutant: equivalent (binary search established u.begin <= offset)
+}
+
+ETY_source_point :: (
+  src_path: string,
+  src_norm_abs_path: string,
+  units: [] const ERT_UnitRange,
+  gens: [] const ERT_GenRange,
+  loc: AG_Loc
+) -> ETY_SourcePoint #effects(reads, traps) {
+  for g: gens {
+    if loc.offset >= g.start && loc.offset < g.end_offset {
+      return ETY_SourcePoint.{path = g.point_path, norm_abs_path = g.norm_abs_path, line = g.point_line};
+    }
+  }
+  at := ETY_unit_index_at(units, loc.offset);
+  if at < 0 && units.count != 0 { // mutant: equivalent (ETY_unit_index_at returns -1 or >= 0)
+    last := units.count - 1;
+    if loc.offset == units[last].end_offset && loc.offset >= units[last].begin {
+      at = last;
+    }
+  }
+  if at < 0 { // mutant: equivalent (at is -1 or >= 0)
+    return ETY_SourcePoint.{path = src_path, norm_abs_path = src_norm_abs_path, line = loc.line};
+  }
+  u := units[at];
+  return ETY_SourcePoint.{path = u.path, norm_abs_path = u.norm_abs_path, line = loc.line - (u.first_line - 1)};
+}
+
+ETY_put_debug_line :: (
+  out: [] ERT_Buf,
+  src_path: string,
+  src_norm_abs_path: string,
+  units: [] const ERT_UnitRange,
+  gens: [] const ERT_GenRange,
+  loc: AG_Loc
+) #effects(reads, writes, traps) {
+  pt := ETY_source_point(src_path, src_norm_abs_path, units, gens, loc);
+  ERT_puts(out, "#line ");
+  ERT_put_s64(out, cast(s64)pt.line);
+  ERT_puts(out, " \"");
+  ERT_escape_path(out, pt.norm_abs_path);
+  ERT_puts(out, "\"\n");
+}
+
+ETY_proc_scope :: (p: AG_Node) -> int #pure {
+  return ifx AG_has_flag(p.flags, AG_F_COLLIDES) then p.scope else 0;
+}
+
+ETY_proc_name_plain :: (scratch: [] ERT_Buf, p: AG_Node) -> string #effects(reads, writes, traps) {
+  if AG_has_flag(p.flags, AG_F_FLAG) || AG_has_flag(p.flags, AG_F_FLAG2) || p.name2.count != 0 {
+    return p.name;
+  }
+  sc := ETY_proc_scope(p);
+  base := "";
+  if sc != 0 {
+    ps := [4]string.["coax_q", ERT_s64_str(scratch, cast(s64)sc), "p_", p.name];
+    base = ERT_join(scratch, ps[..]);
+  } else {
+    ps := [2]string.["coax_p_", p.name];
+    base = ERT_join(scratch, ps[..]);
+  }
+  if p.origin != 0 {
+    ps := [3]string.[base, "__", p.key];
+    return ERT_join(scratch, ps[..]);
+  }
+  return base;
+}
+
+ETY_ref_proc_name_plain :: (scratch: [] ERT_Buf, p: AG_Node) -> string #effects(reads, writes, traps) {
+  sc := ETY_proc_scope(p);
+  base := "";
+  if sc != 0 {
+    ps := [4]string.["coax_q", ERT_s64_str(scratch, cast(s64)sc), "pr_", p.name];
+    base = ERT_join(scratch, ps[..]);
+  } else {
+    ps := [2]string.["coax_pr_", p.name];
+    base = ERT_join(scratch, ps[..]);
+  }
+  if p.origin != 0 {
+    ps := [3]string.[base, "__", p.key];
+    return ERT_join(scratch, ps[..]);
+  }
+  return base;
+}
+
+ETY_local_name :: (scratch: [] ERT_Buf, name: string) -> string #effects(reads, writes, traps) {
+  ps := [2]string.["l_", name];
+  return ERT_join(scratch, ps[..]);
+}
+
+ETY_put_header_prototype :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  pid: int
+) #effects(reads, writes, traps) {
+  p := nodes[pid];
+  ERT_puts(out, ETY_c_type(scratch, types, nodes, p.type));
+  ERT_put_byte(out, 32);
+  ERT_puts(out, p.name);
+  ERT_put_byte(out, 40);
+  if p.head == 0 {
+    ERT_puts(out, "void");
+  } else {
+    prm := p.head;
+    first := true;
+    while prm != 0 {
+      if !first { ERT_puts(out, ", "); }
+      first = false;
+      ERT_puts(out, ETY_c_type(scratch, types, nodes, nodes[prm].type));
+      pname := nodes[prm].name;
+      if !ETY_is_c_keyword(pname) {
+        ERT_put_byte(out, 32);
+        ERT_puts(out, pname);
+      }
+      prm = nodes[prm].next;
+    }
+  }
+  ERT_put_byte(out, 41);
+}
+
+ETY_type_has_struct_invariant :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #effects(reads, traps) {
+  cur := AG_physical_type(types, tid);
+  if cur <= 1 { return false; } // mutant: equivalent (cur 0 is INVALID and cur 1 is VOID, neither is composite)
+  t := types[cur];
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL {
+    return ETY_type_has_struct_invariant(nodes, types, t.elem);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return ETY_type_has_struct_invariant(nodes, types, t.elem) || ETY_type_has_struct_invariant(nodes, types, t.sum_error);
+  }
+  if t.kind != AG_KIND_STRUCT && t.kind != AG_KIND_UNION { return false; }
+  if t.kind == AG_KIND_STRUCT && nodes[t.decl].contract_head != 0 { return true; }
+  m := nodes[t.decl].head;
+  while m != 0 {
+    if ETY_type_has_struct_invariant(nodes, types, nodes[m].type) { return true; }
+    m = nodes[m].next;
+  }
+  return false;
+}
+
+ETY_proc_declares_writes :: (nodes: [] const AG_Node, p: AG_Node) -> bool #effects(reads, traps) {
+  if AG_has_flag(p.flags, AG_F_PURE_DECL) { return false; }
+  en := p.effect_head;
+  while en != 0 {
+    nm := nodes[en].name;
+    if nm == "writes" || nm == "all" { return true; }
+    en = nodes[en].next;
+  }
+  return false;
+}
+
+ETY_proc_checks_view_param_invariants :: (nodes: [] const AG_Node, types: [] const AG_Type, pid: int, param_idx: int) -> bool #effects(reads, writes, traps) {
+  p := nodes[pid];
+  if AG_has_flag(p.flags, AG_F_FLAG2) { return false; }
+  prm := p.head;
+  for _: 0..<param_idx { prm = nodes[prm].next; }
+  pt := types[nodes[prm].type];
+  if pt.kind != AG_KIND_VIEW || pt.length != 0 { return false; }
+  if !ETY_type_has_struct_invariant(nodes, types, pt.elem) { return false; }
+  if AG_has_flag(p.flags, AG_F_EFFECT_PRESENT) && !ETY_proc_declares_writes(nodes, p) {
+    return false;
+  }
+  return true;
+}
+
+ETY_collect_file_decls :: (
+  nodes: [] const AG_Node,
+  procs: [] int,
+  structs: [] int,
+  enums: [] int,
+  unions: [] int
+) -> ETY_DeclCounts #effects(reads, writes, traps) {
+  res := ETY_DeclCounts.{};
+  if nodes.count < 2 { return res; } // mutant: equivalent (nodes.count == 2 holds only nodes[0] and empty AG_TAG_FILE nodes[1])
+  d := nodes[1].head;
+  while d != 0 {
+    nd := nodes[d];
+    if nd.kind == AG_TAG_PROC && !AG_has_flag(nd.flags, AG_F_GENERIC) {
+      if res.proc_count >= procs.count { res.overflow = true; return res; }
+      procs[res.proc_count] = d;
+      res.proc_count += 1;
+    } else if nd.kind == AG_TAG_STRUCT && !AG_has_flag(nd.flags, AG_F_GENERIC) {
+      if res.struct_count >= structs.count { res.overflow = true; return res; }
+      structs[res.struct_count] = d;
+      res.struct_count += 1;
+    } else if nd.kind == AG_TAG_ENUM {
+      if res.enum_count >= enums.count { res.overflow = true; return res; }
+      enums[res.enum_count] = d;
+      res.enum_count += 1;
+    } else if nd.kind == AG_TAG_UNION {
+      if res.union_count >= unions.count { res.overflow = true; return res; }
+      unions[res.union_count] = d;
+      res.union_count += 1;
+    }
+    d = nd.next;
+  }
+  inst := nodes[1].chain;
+  while inst != 0 {
+    nd := nodes[inst];
+    if nd.kind == AG_TAG_STRUCT {
+      if !AG_has_flag(nd.flags, AG_F_GENERIC) {
+        if res.struct_count >= structs.count { res.overflow = true; return res; }
+        structs[res.struct_count] = inst;
+        res.struct_count += 1;
+      }
+    } else if nd.kind == AG_TAG_PROC {
+      if res.proc_count >= procs.count { res.overflow = true; return res; }
+      procs[res.proc_count] = inst;
+      res.proc_count += 1;
+    }
+    inst = nd.chain;
+  }
+  return res;
+}
+
+ETY_sorted_find_pos :: (syms: [] const string, count: int, sym: string) -> int #effects(reads, traps) {
+  lo := 0;
+  hi := count;
+  while lo < hi {
+    mid := (lo + hi) / 2; // mutant: equivalent (any split mid in [lo, hi) finds the same sorted partition)
+    if ERT_str_cmp(syms[mid], sym) < 0 {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+ETY_sorted_has_sym :: (syms: [] const string, count: int, sym: string) -> bool #effects(reads, traps) {
+  pos := ETY_sorted_find_pos(syms, count, sym);
+  return pos < count && syms[pos] == sym;
+}
+
+ETY_sorted_insert_sym :: (syms: [] string, count: int, sym: string) -> int #effects(reads, writes, traps) {
+  pos := ETY_sorted_find_pos(syms, count, sym);
+  if pos < count && syms[pos] == sym { return count; }
+  if count >= syms.count { return -1; }
+  j := count;
+  while j > pos {
+    syms[j] = syms[j - 1];
+    j -= 1;
+  }
+  syms[pos] = sym;
+  return count + 1;
+}
+
+ETY_collect_add_type :: (
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  tid: int,
+  seen_ptr: [] bool,
+  seen_arr: [] string,
+  arr_cnt: [] int,
+  seen_view: [] string,
+  view_cnt: [] int,
+  out_types: [] int,
+  out_cnt: [] int
+) -> bool #effects(reads, writes, traps) {
+  t := types[tid];
+  if t.carrier != 0 || seen_ptr[tid] { return true; }
+  seen_ptr[tid] = true;
+  if t.kind == AG_KIND_ARRAY {
+    tg := ETY_tag(scratch, types, nodes, tid);
+    if scratch[0].overflow || ETY_sorted_has_sym(seen_arr, arr_cnt[0], tg) {
+      return !scratch[0].overflow;
+    }
+    nc := ETY_sorted_insert_sym(seen_arr, arr_cnt[0], tg);
+    if nc < 0 { return false; } // mutant: equivalent (ETY_sorted_insert_sym returns -1 or >= 1, never 0)
+    arr_cnt[0] = nc;
+  } else if t.kind == AG_KIND_VIEW {
+    tg := ETY_tag(scratch, types, nodes, tid);
+    if scratch[0].overflow || ETY_sorted_has_sym(seen_view, view_cnt[0], tg) {
+      return !scratch[0].overflow;
+    }
+    nc := ETY_sorted_insert_sym(seen_view, view_cnt[0], tg);
+    if nc < 0 { return false; } // mutant: equivalent (ETY_sorted_insert_sym returns -1 or >= 1, never 0)
+    view_cnt[0] = nc;
+  }
+  if out_cnt[0] >= out_types.count { return false; }
+  out_types[out_cnt[0]] = tid;
+  out_cnt[0] += 1;
+  return true;
+}
+
+ETY_collect_types :: (
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  structs: [] const int,
+  enums: [] const int,
+  unions: [] const int,
+  seen_ptr: [] bool,
+  seen_arr: [] string,
+  seen_view: [] string,
+  out_types: [] int
+) -> int #effects(reads, writes, traps) {
+  if seen_ptr.count < types.count { return -1; }
+  for i: 0..<types.count { seen_ptr[i] = false; } // mutant: equivalent (type 0 is INVALID; collected decl/composite tids are always >= 1)
+  arr_cnt: [1]int;
+  view_cnt: [1]int;
+  out_cnt: [1]int;
+  for sd: structs {
+    if !ETY_collect_add_type(scratch, types, nodes, nodes[sd].type, seen_ptr, seen_arr, arr_cnt[..], seen_view, view_cnt[..], out_types, out_cnt[..]) { return -1; }
+  }
+  for ed: enums {
+    if !ETY_collect_add_type(scratch, types, nodes, nodes[ed].type, seen_ptr, seen_arr, arr_cnt[..], seen_view, view_cnt[..], out_types, out_cnt[..]) { return -1; }
+  }
+  for ud: unions {
+    if !ETY_collect_add_type(scratch, types, nodes, nodes[ud].type, seen_ptr, seen_arr, arr_cnt[..], seen_view, view_cnt[..], out_types, out_cnt[..]) { return -1; }
+  }
+  for tid: 16..<types.count {
+    if types[tid].emitted_composite {
+      if !ETY_collect_add_type(scratch, types, nodes, tid, seen_ptr, seen_arr, arr_cnt[..], seen_view, view_cnt[..], out_types, out_cnt[..]) { return -1; }
+    }
+  }
+  return out_cnt[0];
+}
+
+ETY_put_schema_part :: (out: [] ERT_Buf, val: string) #effects(reads, writes, traps) {
+  ERT_put_u64(out, cast(u64)val.count);
+  ERT_put_byte(out, 58);
+  ERT_puts(out, val);
+}
+
+ETY_struct_identity :: (sd: AG_Node) -> int #pure {
+  if sd.quantity == 3 { return 1; }
+  if sd.quantity == 4 { return 2; }
+  return 0;
+}
+
+ETY_header_type_schema :: (
+  schema_out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  tid: int
+) #effects(reads, writes, traps) {
+  t := types[tid];
+  id_val := ifx t.kind == AG_KIND_STRUCT then ETY_struct_identity(nodes[t.decl]) else 0;
+  ETY_put_schema_part(schema_out, ifx id_val != 0 then "coax-c-id-lp64-v1" else (ifx ETY_is_sum_kind(t.kind) then "coax-c-sum-lp64-v1" else "coax-c-type-v1"));
+  if id_val != 0 {
+    ETY_put_schema_part(schema_out, ERT_s64_str(scratch, cast(s64)id_val));
+  }
+  kname := ifx t.kind == AG_KIND_STRUCT then "struct"
+    else ifx t.kind == AG_KIND_ENUM then "enum"
+    else ifx t.kind == AG_KIND_ARRAY then "array"
+    else ifx t.kind == AG_KIND_VIEW then "view"
+    else ifx t.kind == AG_KIND_UNION then "union"
+    else ifx t.kind == AG_KIND_RESULT then "result"
+    else ifx t.kind == AG_KIND_OPTIONAL then "optional"
+    else "other";
+  ETY_put_schema_part(schema_out, kname);
+  ETY_put_schema_part(schema_out, ETY_c_type(scratch, types, nodes, tid));
+  ETY_put_schema_part(schema_out, ERT_s64_str(scratch, cast(s64)t.size));
+  ETY_put_schema_part(schema_out, ERT_s64_str(scratch, cast(s64)t.alignment));
+  if ETY_is_sum_kind(t.kind) {
+    sc := ETY_sum_count(types, nodes, tid);
+    ETY_put_schema_part(schema_out, "u32");
+    ETY_put_schema_part(schema_out, ERT_s64_str(scratch, cast(s64)t.sum_payload_offset));
+    ETY_put_schema_part(schema_out, ERT_s64_str(scratch, cast(s64)sc));
+    v := ifx t.kind == AG_KIND_UNION then nodes[t.decl].head else 0; // mutant: equivalent (v is only read when t.kind == AG_KIND_UNION)
+    for i: 0..<sc {
+      ETY_put_schema_part(schema_out, ERT_s64_str(scratch, cast(s64)i));
+      ETY_put_schema_part(schema_out, ETY_c_type(scratch, types, nodes, ETY_sum_payload(types, nodes, tid, i)));
+      if t.kind == AG_KIND_UNION {
+        ETY_put_schema_part(schema_out, nodes[v].name);
+        v = nodes[v].next;
+      }
+    }
+  } else if t.kind == AG_KIND_STRUCT {
+    fcnt := AG_list_count(nodes, nodes[t.decl].head, nodes.count);
+    ETY_put_schema_part(schema_out, ERT_s64_str(scratch, cast(s64)fcnt));
+    f := nodes[t.decl].head;
+    while f != 0 {
+      ETY_put_schema_part(schema_out, nodes[f].name);
+      ETY_put_schema_part(schema_out, ETY_c_type(scratch, types, nodes, nodes[f].type));
+      ETY_put_schema_part(schema_out, ERT_s64_str(scratch, cast(s64)nodes[f].field_index));
+      f = nodes[f].next;
+    }
+  } else if t.kind == AG_KIND_ENUM {
+    ETY_put_schema_part(schema_out, ETY_c_type(scratch, types, nodes, t.elem));
+    mcnt := AG_list_count(nodes, nodes[t.decl].head, nodes.count);
+    ETY_put_schema_part(schema_out, ERT_s64_str(scratch, cast(s64)mcnt));
+    m := nodes[t.decl].head;
+    while m != 0 {
+      ETY_put_schema_part(schema_out, nodes[m].name);
+      ETY_put_schema_part(schema_out, ERT_u64_str(scratch, nodes[m].value));
+      m = nodes[m].next;
+    }
+  } else if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_VIEW {
+    ETY_put_schema_part(schema_out, ETY_c_type(scratch, types, nodes, t.elem));
+    if t.kind == AG_KIND_ARRAY {
+      ETY_put_schema_part(schema_out, ERT_s64_str(scratch, cast(s64)t.length));
+    }
+  }
+}
+
+ETY_put_header_type_def :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  tmp: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  tid: int,
+  definition: string
+) #effects(reads, writes, traps) {
+  ct := ETY_c_type(scratch, types, nodes, tid);
+  t_mark := tmp[0].len;
+  ETY_header_type_schema(tmp, scratch, types, nodes, tid);
+  raw := cast(string)tmp[0].bytes[t_mark..<tmp[0].len];
+  h_start := scratch[0].len;
+  for i: 0..<raw.count {
+    b := raw[i];
+    ERT_put_byte(scratch, ETY_HEX[cast(int)((b >> 4) & 15)]); // mutant: equivalent (u8 >> 4 is already in 0..15)
+    ERT_put_byte(scratch, ETY_HEX[cast(int)(b & 15)]);
+  }
+  tmp[0].len = t_mark;
+  enc := cast(string)scratch[0].bytes[h_start..<scratch[0].len];
+  ERT_puts(out, "#ifdef COAX_");
+  ERT_puts(out, ct);
+  ERT_puts(out, "_DEFINED\n#ifndef COAX_SCHEMA_");
+  ERT_puts(out, ct);
+  ERT_put_byte(out, 95);
+  ERT_puts(out, enc);
+  ERT_puts(out, "\n#error \"incompatible Coax C type ");
+  ERT_puts(out, ct);
+  ERT_puts(out, "\"\n#endif\n#else\n#define COAX_");
+  ERT_puts(out, ct);
+  ERT_puts(out, "_DEFINED\n#define COAX_SCHEMA_");
+  ERT_puts(out, ct);
+  ERT_put_byte(out, 95);
+  ERT_puts(out, enc);
+  ERT_put_byte(out, 10);
+  ERT_puts(out, definition);
+  ERT_puts(out, "#endif\n");
+}
+
+ETY_tw_seen :: (
+  tw: [] ETY_TypeWriter,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  tid: int
+) -> bool #effects(reads, writes, traps) {
+  if tw[0].done_ptrs[tid] { return true; }
+  k := types[tid].kind;
+  if k == AG_KIND_ARRAY || k == AG_KIND_VIEW || ETY_is_sum_kind(k) {
+    return ETY_sorted_has_sym(tw[0].done_tags, tw[0].done_tag_count, ETY_tag(scratch, types, nodes, tid));
+  }
+  return false;
+}
+
+ETY_tw_mark_done :: (
+  tw: [] ETY_TypeWriter,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  tid: int
+) #effects(reads, writes, traps) {
+  if tw[0].done_count >= tw[0].done.count {
+    tw[0].overflow = true;
+    return;
+  }
+  tw[0].done[tw[0].done_count] = tid;
+  tw[0].done_count += 1;
+  tw[0].done_ptrs[tid] = true;
+  k := types[tid].kind;
+  if k == AG_KIND_ARRAY || k == AG_KIND_VIEW || ETY_is_sum_kind(k) {
+    nc := ETY_sorted_insert_sym(tw[0].done_tags, tw[0].done_tag_count, ETY_tag(scratch, types, nodes, tid));
+    if nc < 0 { // mutant: equivalent (ETY_sorted_insert_sym returns -1 or >= 1, never 0)
+      tw[0].overflow = true;
+      return;
+    }
+    tw[0].done_tag_count = nc;
+  }
+}
+
+ETY_tw_emit_def :: (
+  tw: [] ETY_TypeWriter,
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  tmp: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  tid: int,
+  def_str: string
+) #effects(reads, writes, traps) {
+  if tw[0].header {
+    ETY_put_header_type_def(out, scratch, tmp, types, nodes, tid, def_str);
+  } else {
+    ERT_puts(out, def_str);
+  }
+}
+
+ETY_tw_need :: (
+  tw: [] ETY_TypeWriter,
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  tmp: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  tid: int
+) #effects(reads, writes, traps) {
+  if tw[0].overflow { return; }
+  if ETY_tw_seen(tw, scratch, types, nodes, tid) { return; }
+  t := types[tid];
+  if t.carrier != 0 {
+    ETY_tw_mark_done(tw, scratch, types, nodes, tid);
+    ETY_tw_need(tw, out, scratch, tmp, types, nodes, t.carrier);
+    return;
+  }
+  if t.kind == AG_KIND_STRUCT {
+    ETY_tw_mark_done(tw, scratch, types, nodes, tid);
+    f := nodes[t.decl].head;
+    while f != 0 {
+      if types[nodes[f].type].kind != AG_KIND_VIEW {
+        ETY_tw_need(tw, out, scratch, tmp, types, nodes, nodes[f].type);
+      }
+      f = nodes[f].next;
+    }
+    f = nodes[t.decl].head;
+    while f != 0 {
+      if types[nodes[f].type].kind == AG_KIND_VIEW {
+        ETY_tw_need(tw, out, scratch, tmp, types, nodes, nodes[f].type);
+      }
+      f = nodes[f].next;
+    }
+    d_mark := tmp[0].len;
+    ERT_puts(tmp, "struct coax_");
+    ERT_puts(tmp, ETY_tag(scratch, types, nodes, tid));
+    ERT_puts(tmp, " {");
+    if nodes[t.decl].head == 0 {
+      ERT_puts(tmp, " char coax_empty;");
+    } else {
+      f = nodes[t.decl].head;
+      while f != 0 {
+        ERT_put_byte(tmp, 32);
+        ERT_puts(tmp, ETY_c_type(scratch, types, nodes, nodes[f].type));
+        ERT_put_byte(tmp, 32);
+        ERT_puts(tmp, nodes[f].name);
+        ERT_put_byte(tmp, 59);
+        f = nodes[f].next;
+      }
+    }
+    ERT_puts(tmp, " };\n");
+    ETY_tw_emit_def(tw, out, scratch, tmp, types, nodes, tid, cast(string)tmp[0].bytes[d_mark..<tmp[0].len]);
+    tmp[0].len = d_mark;
+    return;
+  }
+  if ETY_is_sum_kind(t.kind) {
+    ETY_tw_mark_done(tw, scratch, types, nodes, tid);
+    sc := ETY_sum_count(types, nodes, tid);
+    has_payload := false;
+    for i: 0..<sc {
+      pt := ETY_sum_payload(types, nodes, tid, i);
+      if pt != ETY_TID_VOID {
+        ETY_tw_need(tw, out, scratch, tmp, types, nodes, pt);
+        has_payload = true;
+      }
+    }
+    d_mark := tmp[0].len;
+    ERT_puts(tmp, "struct ");
+    ERT_puts(tmp, ETY_c_type(scratch, types, nodes, tid));
+    ERT_puts(tmp, " { uint32_t tag;");
+    if has_payload {
+      ERT_puts(tmp, " union {");
+      for i: 0..<sc {
+        pt := ETY_sum_payload(types, nodes, tid, i);
+        if pt != ETY_TID_VOID {
+          ERT_put_byte(tmp, 32);
+          ERT_puts(tmp, ETY_c_type(scratch, types, nodes, pt));
+          ERT_put_byte(tmp, 32);
+          ERT_puts(tmp, ETY_sum_member(scratch, i));
+          ERT_put_byte(tmp, 59);
+        }
+      }
+      ERT_puts(tmp, " } payload;");
+    }
+    ERT_puts(tmp, " };\n");
+    ETY_tw_emit_def(tw, out, scratch, tmp, types, nodes, tid, cast(string)tmp[0].bytes[d_mark..<tmp[0].len]);
+    tmp[0].len = d_mark;
+    return;
+  }
+  if t.kind == AG_KIND_ARRAY {
+    ETY_tw_need(tw, out, scratch, tmp, types, nodes, t.elem);
+    ETY_tw_mark_done(tw, scratch, types, nodes, tid);
+    d_mark := tmp[0].len;
+    ERT_puts(tmp, "typedef struct { ");
+    ERT_puts(tmp, ETY_c_type(scratch, types, nodes, t.elem));
+    ERT_puts(tmp, " e[");
+    ERT_put_s64(tmp, cast(s64)t.length);
+    ERT_puts(tmp, "]; } ");
+    ERT_puts(tmp, ETY_c_type(scratch, types, nodes, tid));
+    ERT_puts(tmp, ";\n");
+    ETY_tw_emit_def(tw, out, scratch, tmp, types, nodes, tid, cast(string)tmp[0].bytes[d_mark..<tmp[0].len]);
+    tmp[0].len = d_mark;
+    return;
+  }
+  if t.kind == AG_KIND_VIEW {
+    ETY_tw_mark_done(tw, scratch, types, nodes, tid);
+    ek := types[t.elem].kind;
+    if ETY_is_sum_kind(ek) {
+      d_mark := tmp[0].len;
+      ERT_puts(tmp, ifx t.length == 1 then "typedef struct { const " else "typedef struct { ");
+      ERT_puts(tmp, ETY_c_type(scratch, types, nodes, t.elem));
+      ERT_puts(tmp, " *data; int64_t count; } ");
+      ERT_puts(tmp, ETY_c_type(scratch, types, nodes, tid));
+      ERT_puts(tmp, ";\n");
+      ETY_tw_emit_def(tw, out, scratch, tmp, types, nodes, tid, cast(string)tmp[0].bytes[d_mark..<tmp[0].len]);
+      tmp[0].len = d_mark;
+      ETY_tw_need(tw, out, scratch, tmp, types, nodes, t.elem);
+      return;
+    }
+    if ek != AG_KIND_STRUCT || tw[0].header {
+      ETY_tw_need(tw, out, scratch, tmp, types, nodes, t.elem);
+    }
+    d_mark := tmp[0].len;
+    ct := ETY_c_type(scratch, types, nodes, tid);
+    ERT_puts(tmp, ifx t.length == 1 then "typedef struct { const " else "typedef struct { ");
+    ERT_puts(tmp, ETY_c_type(scratch, types, nodes, t.elem));
+    ERT_puts(tmp, " *data; int64_t count; } ");
+    ERT_puts(tmp, ct);
+    ERT_puts(tmp, ";\n");
+    def_str := cast(string)tmp[0].bytes[d_mark..<tmp[0].len];
+    shared := ek == AG_KIND_INTEGER || ek == AG_KIND_FLOATING || ek == AG_KIND_BOOL;
+    if tw[0].header {
+      ETY_put_header_type_def(out, scratch, tmp, types, nodes, tid, def_str);
+    } else if shared {
+      ERT_puts(out, "#ifndef COAX_");
+      ERT_puts(out, ct);
+      ERT_puts(out, "_DEFINED\n#define COAX_");
+      ERT_puts(out, ct);
+      ERT_puts(out, "_DEFINED\n");
+      ERT_puts(out, def_str);
+      ERT_puts(out, "#endif\n");
+    } else {
+      ERT_puts(out, def_str);
+    }
+    tmp[0].len = d_mark;
+    return;
+  }
+  if t.kind == AG_KIND_ENUM {
+    ETY_tw_mark_done(tw, scratch, types, nodes, tid);
+    d_mark := tmp[0].len;
+    ERT_puts(tmp, "typedef ");
+    ERT_puts(tmp, ETY_c_type(scratch, types, nodes, t.elem));
+    ERT_put_byte(tmp, 32);
+    ERT_puts(tmp, ETY_c_type(scratch, types, nodes, tid));
+    ERT_puts(tmp, ";\n");
+    ed := nodes[t.decl];
+    m := ed.head;
+    while m != 0 {
+      ERT_puts(tmp, "#define COAX_");
+      if t.scope != 0 {
+        ERT_put_byte(tmp, 113);
+        ERT_put_s64(tmp, cast(s64)t.scope);
+        ERT_put_byte(tmp, 95);
+      }
+      ERT_puts(tmp, ed.name);
+      ERT_put_byte(tmp, 95);
+      ERT_puts(tmp, nodes[m].name);
+      ERT_put_byte(tmp, 32);
+      ERT_puts(tmp, ETY_int_text(scratch, types, nodes, tid, nodes[m].value));
+      ERT_put_byte(tmp, 10);
+      m = nodes[m].next;
+    }
+    ETY_tw_emit_def(tw, out, scratch, tmp, types, nodes, tid, cast(string)tmp[0].bytes[d_mark..<tmp[0].len]);
+    tmp[0].len = d_mark;
+  }
+}
+
+ETY_tw_forward_structs :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  structs: [] const int,
+  unions: [] const int
+) #effects(reads, writes, traps) {
+  for ud: unions {
+    ct := ETY_c_type(scratch, types, nodes, nodes[ud].type);
+    ERT_puts(out, "typedef struct ");
+    ERT_puts(out, ct);
+    ERT_put_byte(out, 32);
+    ERT_puts(out, ct);
+    ERT_puts(out, ";\n");
+  }
+  for tid: 16..<types.count {
+    if types[tid].emitted_composite && ETY_is_sum_kind(types[tid].kind) {
+      ct := ETY_c_type(scratch, types, nodes, tid);
+      ERT_puts(out, "typedef struct ");
+      ERT_puts(out, ct);
+      ERT_put_byte(out, 32);
+      ERT_puts(out, ct);
+      ERT_puts(out, ";\n");
+    }
+  }
+  for sd: structs {
+    tid := nodes[sd].type;
+    if types[tid].carrier == 0 {
+      tg := ETY_tag(scratch, types, nodes, tid);
+      ERT_puts(out, "typedef struct coax_");
+      ERT_puts(out, tg);
+      ERT_puts(out, " coax_");
+      ERT_puts(out, tg);
+      ERT_puts(out, ";\n");
+    }
+  }
+}
+
+ETY_tw_sum_layout_asserts :: (
+  tw: [] ETY_TypeWriter,
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  alignment: string
+) #effects(reads, writes, traps) {
+  for i: 0..<tw[0].done_count {
+    tid := tw[0].done[i];
+    t := types[tid];
+    if ETY_is_sum_kind(t.kind) {
+      ct := ETY_c_type(scratch, types, nodes, tid);
+      ERT_puts(out, "COAX_LAYOUT(sizeof(");
+      ERT_puts(out, ct);
+      ERT_puts(out, ") == ");
+      ERT_put_s64(out, cast(s64)t.size);
+      ERT_puts(out, " && ");
+      ERT_puts(out, alignment);
+      ERT_put_byte(out, 40);
+      ERT_puts(out, ct);
+      ERT_puts(out, ") == ");
+      ERT_put_s64(out, cast(s64)t.alignment);
+      ERT_puts(out, ", \"sum layout of ");
+      ERT_puts(out, ct);
+      ERT_puts(out, "\");\nCOAX_LAYOUT(offsetof(");
+      ERT_puts(out, ct);
+      ERT_puts(out, ", tag) == 0, \"sum tag of ");
+      ERT_puts(out, ct);
+      ERT_puts(out, "\");\n");
+      if t.sum_payload_offset != 0 {
+        ERT_puts(out, "COAX_LAYOUT(offsetof(");
+        ERT_puts(out, ct);
+        ERT_puts(out, ", payload) == ");
+        ERT_put_s64(out, cast(s64)t.sum_payload_offset);
+        ERT_puts(out, ", \"sum payload of ");
+        ERT_puts(out, ct);
+        ERT_puts(out, "\");\n");
+      }
+    }
+  }
+}
+
+ETY_put_struct_layout_asserts :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  sd: int,
+  alignment: string
+) #effects(reads, writes, traps) {
+  d := nodes[sd];
+  tid := d.type;
+  t := types[tid];
+  ct := ETY_c_type(scratch, types, nodes, tid);
+  ERT_puts(out, "COAX_LAYOUT(sizeof(");
+  ERT_puts(out, ct);
+  ERT_puts(out, ") == ");
+  ERT_put_s64(out, cast(s64)t.size);
+  ERT_puts(out, " && ");
+  ERT_puts(out, alignment);
+  ERT_put_byte(out, 40);
+  ERT_puts(out, ct);
+  ERT_puts(out, ") == ");
+  ERT_put_s64(out, cast(s64)t.alignment);
+  ERT_puts(out, ", \"layout of ");
+  ERT_puts(out, d.name);
+  ERT_puts(out, "\");\n");
+  f := d.head;
+  while f != 0 {
+    ERT_puts(out, "COAX_LAYOUT(offsetof(");
+    ERT_puts(out, ct);
+    ERT_puts(out, ", ");
+    ERT_puts(out, nodes[f].name);
+    ERT_puts(out, ") == ");
+    ERT_put_s64(out, cast(s64)nodes[f].field_index);
+    ERT_puts(out, ", \"offset of ");
+    ERT_puts(out, d.name);
+    ERT_put_byte(out, 46);
+    ERT_puts(out, nodes[f].name);
+    ERT_puts(out, "\");\n");
+    f = nodes[f].next;
+  }
+}
+
+ETY_tw_layout_asserts :: (
+  tw: [] ETY_TypeWriter,
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  structs: [] const int
+) #effects(reads, writes, traps) {
+  ETY_tw_sum_layout_asserts(tw, out, scratch, types, nodes, "_Alignof");
+  for sd: structs {
+    if types[nodes[sd].type].carrier == 0 {
+      ETY_put_struct_layout_asserts(out, scratch, types, nodes, sd, "_Alignof");
+    }
+  }
+}
+
+ETY_header_types :: (
+  tw: [] ETY_TypeWriter,
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  tmp: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  procs: [] const int
+) #effects(reads, writes, traps) {
+  tw[0].header = true;
+  for pid: procs {
+    p := nodes[pid];
+    if (AG_has_flag(p.flags, AG_F_FLAG) || AG_has_flag(p.flags, AG_F_FLAG2)) && !AG_has_flag(p.flags, AG_F_CHECK_UNIT) {
+      ETY_tw_need(tw, out, scratch, tmp, types, nodes, p.type);
+      prm := p.head;
+      while prm != 0 {
+        ETY_tw_need(tw, out, scratch, tmp, types, nodes, nodes[prm].type);
+        prm = nodes[prm].next;
+      }
+    }
+  }
+}
+
+ETY_transaction_views :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int) -> bool #effects(reads, traps) {
+  if tid <= 1 || tid >= types.count { return false; } // mutant: equivalent (tid 0 is INVALID and tid 1 is VOID, neither is composite)
+  t := types[tid];
+  if t.kind == AG_KIND_VIEW { return t.length == 0; }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_OPTIONAL { return ETY_transaction_views(types, nodes, t.elem); }
+  if t.kind == AG_KIND_RESULT { return ETY_transaction_views(types, nodes, t.elem) || ETY_transaction_views(types, nodes, t.sum_error); }
+  if t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_UNION {
+    m := nodes[t.decl].head;
+    while m != 0 {
+      if ETY_transaction_views(types, nodes, nodes[m].type) { return true; }
+      m = nodes[m].next;
+    }
+  }
+  return false;
+}
+
+ETY_tx_capture_name :: (scratch: [] ERT_Buf, types: [] const AG_Type, nodes: [] const AG_Node, tid: int) -> string #effects(reads, writes, traps) {
+  tg := ETY_tag(scratch, types, nodes, tid);
+  ps := [2]string.["coax_tx_capture_", tg];
+  return ERT_join(scratch, ps[..]);
+}
+
+ETY_TxCapItem :: struct {
+  name: string;
+  tid: int;
+}
+
+ETY_transaction_captures :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  done_types: [] const int,
+  items_scratch: [] ETY_TxCapItem
+) -> bool #effects(reads, writes, traps) {
+  cnt := 0;
+  for tid: done_types {
+    if ETY_transaction_views(types, nodes, tid) {
+      nm := ETY_tx_capture_name(scratch, types, nodes, tid);
+      pos := 0;
+      dup := false;
+      while pos < cnt {
+        cmp := ERT_str_cmp(items_scratch[pos].name, nm);
+        if cmp >= 0 {
+          if cmp == 0 { dup = true; }
+          break;
+        }
+        pos += 1;
+      }
+      if !dup {
+        if cnt >= items_scratch.count { return false; }
+        j := cnt;
+        while j > pos {
+          items_scratch[j] = items_scratch[j - 1];
+          j -= 1;
+        }
+        items_scratch[pos] = ETY_TxCapItem.{name = nm, tid = tid};
+        cnt += 1;
+      }
+    }
+  }
+  for idx: 0..<cnt {
+    item := items_scratch[idx];
+    ERT_puts(out, "static void ");
+    ERT_puts(out, item.name);
+    ERT_puts(out, "(coax_tx_context *, const ");
+    ERT_puts(out, ETY_c_type(scratch, types, nodes, item.tid));
+    ERT_puts(out, " *, int);\n");
+  }
+  for idx: 0..<cnt {
+    item := items_scratch[idx];
+    tid := item.tid;
+    t := types[tid];
+    ERT_puts(out, "static void ");
+    ERT_puts(out, item.name);
+    ERT_puts(out, "(coax_tx_context *tx, const ");
+    ERT_puts(out, ETY_c_type(scratch, types, nodes, tid));
+    ERT_puts(out, " *value, int line) {\n");
+    ERT_puts(out, "  if (!coax_txr_depth(++tx->depth)) coax_trap(\"transaction traversal limit\",line);\n");
+    if t.kind == AG_KIND_VIEW {
+      ERT_puts(out, "  static char type_tag;\n  if (coax_tx_save(tx,value->data,value->count,(int64_t)sizeof(*value->data),line,&type_tag)) {\n");
+      if ETY_transaction_views(types, nodes, t.elem) {
+        ERT_puts(out, "    for (int64_t i=0;i<value->count;i++) ");
+        ERT_puts(out, ETY_tx_capture_name(scratch, types, nodes, t.elem));
+        ERT_puts(out, "(tx,&value->data[i],line);\n");
+      }
+      ERT_puts(out, "  }\n");
+    } else if t.kind == AG_KIND_ARRAY {
+      ERT_puts(out, "  for (int64_t i=0;i<");
+      ERT_put_s64(out, cast(s64)t.length);
+      ERT_puts(out, ";i++) ");
+      ERT_puts(out, ETY_tx_capture_name(scratch, types, nodes, t.elem));
+      ERT_puts(out, "(tx,&value->e[i],line);\n");
+    } else if t.kind == AG_KIND_STRUCT {
+      f := nodes[t.decl].head;
+      while f != 0 {
+        if ETY_transaction_views(types, nodes, nodes[f].type) {
+          ERT_puts(out, "  ");
+          ERT_puts(out, ETY_tx_capture_name(scratch, types, nodes, nodes[f].type));
+          ERT_puts(out, "(tx,&value->");
+          ERT_puts(out, nodes[f].name);
+          ERT_puts(out, ",line);\n");
+        }
+        f = nodes[f].next;
+      }
+    } else if ETY_is_sum_kind(t.kind) {
+      sc := ETY_sum_count(types, nodes, tid);
+      ERT_puts(out, "  if (value->tag >= ");
+      ERT_put_s64(out, cast(s64)sc);
+      ERT_puts(out, ") coax_trap(\"invalid sum tag\",line);\n  switch (value->tag) {\n");
+      for i: 0..<sc {
+        pt := ETY_sum_payload(types, nodes, tid, i);
+        if ETY_transaction_views(types, nodes, pt) {
+          ERT_puts(out, "    case ");
+          ERT_put_s64(out, cast(s64)i);
+          ERT_puts(out, ": ");
+          ERT_puts(out, ETY_tx_capture_name(scratch, types, nodes, pt));
+          ERT_puts(out, "(tx,&value->payload.");
+          ERT_puts(out, ETY_sum_member(scratch, i));
+          ERT_puts(out, ",line); break;\n");
+        }
+      }
+      ERT_puts(out, "    default: break;\n  }\n");
+    }
+    ERT_puts(out, "  tx->depth--;\n}\n");
+  }
+  return !out[0].overflow && !scratch[0].overflow;
+}
+
+ETY_scan_coax_calls :: (text: string, out_syms: [] string) -> int #effects(reads, writes, traps) {
+  cnt := 0;
+  n := text.count;
+  at := 0;
+  while at < n {
+    if !EM_is_c_ident_byte(text[at], false) {
+      at += 1;
+      continue;
+    }
+    end := at + 1;
+    while end < n && EM_is_c_ident_byte(text[end], false) { end += 1; } // mutant: equivalent (ident bytes are ASCII alnum/'_', never '(' == 40)
+    if end < n && text[end] == 40 && end - at > 8 && text[at ..< at + 5] == "coax_" {
+      cnt = ETY_sorted_insert_sym(out_syms, cnt, text[at..<end]);
+      if cnt < 0 { return -1; } // mutant: equivalent (ETY_sorted_insert_sym returns -1 or >= 1, never 0)
+    }
+    at = end;
+  }
+  return cnt;
+}
+
+ETY_view_helpers :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  has_uses: bool,
+  uses: string,
+  bpf: bool,
+  called_scratch: [] string,
+  emitted_scratch: [] string
+) -> bool #effects(reads, writes, traps) {
+  called_cnt := ifx has_uses then ETY_scan_coax_calls(uses, called_scratch) else 0; // mutant: equivalent (called_cnt is only read when has_uses is true)
+  if called_cnt < 0 { return false; }
+  emitted_cnt := 0;
+  for tid: 16..<types.count {
+    t := types[tid];
+    if !t.emitted_composite || t.kind != AG_KIND_VIEW { continue; }
+    tg := ETY_tag(scratch, types, nodes, tid);
+    if ETY_sorted_has_sym(emitted_scratch, emitted_cnt, tg) { continue; }
+    emitted_cnt = ETY_sorted_insert_sym(emitted_scratch, emitted_cnt, tg);
+    if emitted_cnt < 0 { return false; } // mutant: equivalent (ETY_sorted_insert_sym returns -1 or >= 1, never 0)
+    ct := ETY_c_type(scratch, types, nodes, tid);
+    el_ct := ETY_c_type(scratch, types, nodes, t.elem);
+    ep := ifx t.length == 1 then ERT_join2(scratch, "const ", el_ct) else el_ct;
+    if t.elem == ETY_TID_U8 && !bpf {
+      sb := ifx t.length == 1 then "coax_string_of_bytes_readonly" else "coax_string_of_bytes";
+      if !has_uses || ETY_sorted_has_sym(called_scratch, called_cnt, sb) {
+        ERT_puts(out, "static inline coax_string ");
+        ERT_puts(out, sb);
+        ERT_put_byte(out, 40);
+        ERT_puts(out, ct);
+        ERT_puts(out, " v) { coax_string s = {(const char *)v.data, v.count}; return s; }\n");
+      }
+    }
+    fe := ERT_join2(scratch, "coax_elem_", tg);
+    if !has_uses || ETY_sorted_has_sym(called_scratch, called_cnt, fe) {
+      if bpf {
+        ERT_puts(out, "COAX_BPF_INLINE ");
+        ERT_puts(out, ep);
+        ERT_puts(out, " *");
+        ERT_puts(out, fe);
+        ERT_puts(out, "_(");
+        ERT_puts(out, ct);
+        ERT_puts(out, " v, int64_t i, int32_t l, int *coax_bpf_fault) { (void)l; return &v.data[coax_index(i, v.count, l)]; }\n#define ");
+        ERT_puts(out, fe);
+        ERT_puts(out, "(v, i, l) ");
+        ERT_puts(out, fe);
+        ERT_puts(out, "_(v, i, l, coax_bpf_fault)\n");
+      } else {
+        ERT_puts(out, "static inline ");
+        ERT_puts(out, ep);
+        ERT_puts(out, " *");
+        ERT_puts(out, fe);
+        ERT_put_byte(out, 40);
+        ERT_puts(out, ct);
+        ERT_puts(out, " v, int64_t i, int32_t l) { return &v.data[coax_index(i, v.count, l)]; }\n");
+      }
+    }
+    fm := ERT_join2(scratch, "coax_mkview_", tg);
+    if !has_uses || ETY_sorted_has_sym(called_scratch, called_cnt, fm) {
+      if bpf {
+        ERT_puts(out, "COAX_BPF_INLINE ");
+        ERT_puts(out, ct);
+        ERT_put_byte(out, 32);
+        ERT_puts(out, fm);
+        ERT_puts(out, "_(");
+        ERT_puts(out, ep);
+        ERT_puts(out, " *data, int64_t n, int64_t lo, int64_t hi, int32_t l, int *coax_bpf_fault) {\n  (void)l; coax_slice_check(lo, hi, n, l);\n  if (*coax_bpf_fault) { ");
+        ERT_puts(out, ct);
+        ERT_puts(out, " z = {NULL, 0}; return z; }\n  ");
+        ERT_puts(out, ct);
+        ERT_puts(out, " r = {data + lo, hi - lo};\n  return r;\n}\n#define ");
+        ERT_puts(out, fm);
+        ERT_puts(out, "(data, n, lo, hi, l) ");
+        ERT_puts(out, fm);
+        ERT_puts(out, "_(data, n, lo, hi, l, coax_bpf_fault)\n");
+      } else {
+        ERT_puts(out, "static inline ");
+        ERT_puts(out, ct);
+        ERT_put_byte(out, 32);
+        ERT_puts(out, fm);
+        ERT_put_byte(out, 40);
+        ERT_puts(out, ep);
+        ERT_puts(out, " *data, int64_t n, int64_t lo, int64_t hi, int32_t l) {\n  coax_slice_check(lo, hi, n, l);\n  ");
+        ERT_puts(out, ct);
+        ERT_puts(out, " r = {data + lo, hi - lo};\n  return r;\n}\n");
+      }
+    }
+    fr := ERT_join2(scratch, "coax_reslice_", tg);
+    if !has_uses || ETY_sorted_has_sym(called_scratch, called_cnt, fr) {
+      if bpf {
+        ERT_puts(out, "COAX_BPF_INLINE ");
+        ERT_puts(out, ct);
+        ERT_put_byte(out, 32);
+        ERT_puts(out, fr);
+        ERT_puts(out, "_(");
+        ERT_puts(out, ct);
+        ERT_puts(out, " v, int64_t lo, int64_t hi, int32_t l, int *coax_bpf_fault) {\n  (void)l; coax_slice_check(lo, hi, v.count, l);\n  if (*coax_bpf_fault) { ");
+        ERT_puts(out, ct);
+        ERT_puts(out, " z = {NULL, 0}; return z; }\n  ");
+        ERT_puts(out, ct);
+        ERT_puts(out, " r = {v.data + lo, hi - lo};\n  return r;\n}\n#define ");
+        ERT_puts(out, fr);
+        ERT_puts(out, "(v, lo, hi, l) ");
+        ERT_puts(out, fr);
+        ERT_puts(out, "_(v, lo, hi, l, coax_bpf_fault)\n");
+      } else {
+        ERT_puts(out, "static inline ");
+        ERT_puts(out, ct);
+        ERT_put_byte(out, 32);
+        ERT_puts(out, fr);
+        ERT_put_byte(out, 40);
+        ERT_puts(out, ct);
+        ERT_puts(out, " v, int64_t lo, int64_t hi, int32_t l) {\n  coax_slice_check(lo, hi, v.count, l);\n  ");
+        ERT_puts(out, ct);
+        ERT_puts(out, " r = {v.data + lo, hi - lo};\n  return r;\n}\n");
+      }
+    }
+  }
+  return !out[0].overflow && !scratch[0].overflow;
+}
+
+ETY_reach_header_type :: (types: [] const AG_Type, nodes: [] const AG_Node, tid: int, reached: [] bool) #effects(reads, writes, traps) {
+  if tid <= 1 || tid >= types.count || reached[tid] { return; } // mutant: equivalent (tid 0 is INVALID and tid 1 is VOID, neither reaches structs)
+  reached[tid] = true;
+  t := types[tid];
+  if ETY_is_sum_kind(t.kind) {
+    sc := ETY_sum_count(types, nodes, tid);
+    for i: 0..<sc {
+      ETY_reach_header_type(types, nodes, ETY_sum_payload(types, nodes, tid, i), reached);
+    }
+  } else if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_VIEW {
+    ETY_reach_header_type(types, nodes, t.elem, reached);
+  } else if t.kind == AG_KIND_STRUCT {
+    f := nodes[t.decl].head;
+    while f != 0 {
+      ETY_reach_header_type(types, nodes, nodes[f].type, reached);
+      f = nodes[f].next;
+    }
+  }
+}
+
+ETY_emit_header :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  tmp: [] ERT_Buf,
+  src_path: string,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  procs: [] const int,
+  structs: [] const int,
+  unions: [] const int,
+  reached_scratch: [] bool,
+  done_scratch: [] int,
+  done_ptrs_scratch: [] bool,
+  done_tags_scratch: [] string
+) -> bool #effects(reads, writes, traps) {
+  if reached_scratch.count < types.count || done_ptrs_scratch.count < types.count { return false; }
+  for i: 0..<types.count { // mutant: equivalent (type 0 is INVALID; reached/done_ptrs only index tids >= 1)
+    reached_scratch[i] = false;
+    done_ptrs_scratch[i] = false;
+  }
+  ERT_puts(out, "/* Generated by coax0 from ");
+  ERT_puts(out, src_path);
+  ERT_puts(out, ". Do not edit: change the .coax file.\n");
+  ERT_puts(out, "   Coax int is int64_t; a Coax string or view is a pointer and a count, not\n");
+  ERT_puts(out, "   NUL-terminated; a failed check inside a call aborts the process. */\n");
+  ERT_puts(out, "#include <stddef.h>\n#include <stdint.h>\n\n");
+  ERT_puts(out, "#ifdef __cplusplus\n#define _Bool bool\n#define COAX_LAYOUT(c, m) static_assert(c, m)\n#define COAX_ALIGNOF alignof\nextern \"C\" {\n#else\n");
+  ERT_puts(out, "#define COAX_LAYOUT(c, m) _Static_assert(c, m)\n#define COAX_ALIGNOF _Alignof\n#endif\n\n");
+  ERT_puts(out, "#ifndef COAX_STRING_DEFINED\n#define COAX_STRING_DEFINED\ntypedef struct { const char *data; int64_t count; } coax_string;\n#endif\n\n");
+
+  for ud: unions {
+    ct := ETY_c_type(scratch, types, nodes, nodes[ud].type);
+    ERT_puts(out, "typedef struct ");
+    ERT_puts(out, ct);
+    ERT_put_byte(out, 32);
+    ERT_puts(out, ct);
+    ERT_puts(out, ";\n");
+  }
+  for tid: 16..<types.count {
+    if types[tid].emitted_composite && ETY_is_sum_kind(types[tid].kind) {
+      ct := ETY_c_type(scratch, types, nodes, tid);
+      ERT_puts(out, "typedef struct ");
+      ERT_puts(out, ct);
+      ERT_put_byte(out, 32);
+      ERT_puts(out, ct);
+      ERT_puts(out, ";\n");
+    }
+  }
+  for pid: procs {
+    p := nodes[pid];
+    if (AG_has_flag(p.flags, AG_F_FLAG) || AG_has_flag(p.flags, AG_F_FLAG2)) && !AG_has_flag(p.flags, AG_F_CHECK_UNIT) {
+      ETY_reach_header_type(types, nodes, p.type, reached_scratch);
+      prm := p.head;
+      while prm != 0 {
+        ETY_reach_header_type(types, nodes, nodes[prm].type, reached_scratch);
+        prm = nodes[prm].next;
+      }
+    }
+  }
+  for sd: structs {
+    tid := nodes[sd].type;
+    if reached_scratch[tid] && types[tid].carrier == 0 {
+      tg := ETY_tag(scratch, types, nodes, tid);
+      ERT_puts(out, "typedef struct coax_");
+      ERT_puts(out, tg);
+      ERT_puts(out, " coax_");
+      ERT_puts(out, tg);
+      ERT_puts(out, ";\n");
+    }
+  }
+
+  tw: [1]ETY_TypeWriter;
+  tw[0] = ETY_TypeWriter.{
+    done = done_scratch,
+    done_ptrs = done_ptrs_scratch,
+    done_tags = done_tags_scratch
+  };
+  ETY_header_types(tw[..], out, scratch, tmp, types, nodes, procs);
+  if tw[0].overflow { return false; }
+  ETY_tw_sum_layout_asserts(tw[..], out, scratch, types, nodes, "COAX_ALIGNOF");
+  for sd: structs {
+    tid := nodes[sd].type;
+    if types[tid].carrier == 0 && ETY_tw_seen(tw[..], scratch, types, nodes, tid) {
+      ETY_put_struct_layout_asserts(out, scratch, types, nodes, sd, "COAX_ALIGNOF");
+    }
+  }
+  ERT_put_byte(out, 10);
+
+  for pid: procs {
+    p := nodes[pid];
+    if AG_has_flag(p.flags, AG_F_FLAG) && !AG_has_flag(p.flags, AG_F_CHECK_UNIT) {
+      ETY_put_header_prototype(out, scratch, types, nodes, pid);
+      ERT_puts(out, ";\n");
+    }
+  }
+  for i: 0..<tw[0].done_count {
+    tid := tw[0].done[i];
+    if ETY_host_default(types, nodes, tid) {
+      ERT_puts(out, "void coax_default_");
+      ERT_puts(out, ETY_tag(scratch, types, nodes, tid));
+      ERT_put_byte(out, 40);
+      ERT_puts(out, ETY_c_type(scratch, types, nodes, tid));
+      ERT_puts(out, " *p);\n");
+    }
+  }
+  any_foreign := false;
+  for pid: procs {
+    p := nodes[pid];
+    if AG_has_flag(p.flags, AG_F_FLAG2) && !AG_has_flag(p.flags, AG_F_CHECK_UNIT) {
+      any_foreign = true;
+    }
+  }
+  if any_foreign {
+    ERT_puts(out, "\n/* Provided by the host (#foreign). */\n");
+    for pid: procs {
+      p := nodes[pid];
+      if AG_has_flag(p.flags, AG_F_FLAG2) && !AG_has_flag(p.flags, AG_F_CHECK_UNIT) {
+        ETY_put_header_prototype(out, scratch, types, nodes, pid);
+        ERT_puts(out, ";\n");
+      }
+    }
+  }
+  ERT_puts(out, "\n#ifdef __cplusplus\n}\n#undef _Bool\n#endif\n#undef COAX_LAYOUT\n#undef COAX_ALIGNOF\n");
+  return !out[0].overflow && !scratch[0].overflow && !tmp[0].overflow;
+}
+
+ETY_put_padded_s64 :: (out: [] ERT_Buf, scratch: [] ERT_Buf, v: s64, width: int) #effects(reads, writes, traps) {
+  s := ERT_s64_str(scratch, v);
+  ERT_put_spaces(out, width - s.count);
+  ERT_puts(out, s);
+}
+
+ETY_layout_report :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  structs: [] const int,
+  enums: [] const int,
+  all_types: [] const int
+) -> bool #effects(reads, writes, traps) {
+  start_len := out[0].len;
+  sums := false;
+  for tid: all_types {
+    if ETY_is_sum_kind(types[tid].kind) { sums = true; }
+  }
+  if sums {
+    ERT_puts(out, "coax-layout-sums-lp64.v1\n");
+    for tid: all_types {
+      t := types[tid];
+      if ETY_is_sum_kind(t.kind) {
+        ERT_puts(out, t.name);
+        ERT_puts(out, "  sum size ");
+        ERT_put_s64(out, cast(s64)t.size);
+        ERT_puts(out, "  align ");
+        ERT_put_s64(out, cast(s64)t.alignment);
+        ERT_puts(out, "  tag u32@0  payload@");
+        ERT_put_s64(out, cast(s64)t.sum_payload_offset);
+        ERT_put_byte(out, 10);
+        sc := ETY_sum_count(types, nodes, tid);
+        for i: 0..<sc {
+          ERT_puts(out, "  ");
+          ERT_put_s64(out, cast(s64)i);
+          ERT_puts(out, ": ");
+          ERT_puts(out, types[ETY_sum_payload(types, nodes, tid, i)].name);
+          ERT_put_byte(out, 10);
+        }
+      }
+    }
+  }
+  for sd: structs {
+    d := nodes[sd];
+    t := types[d.type];
+    ERT_puts(out, ifx d.origin != 0 then t.name else d.name);
+    ERT_puts(out, "  size ");
+    ERT_put_s64(out, cast(s64)t.size);
+    ERT_puts(out, "  align ");
+    ERT_put_s64(out, cast(s64)t.alignment);
+    ERT_put_byte(out, 10);
+    end_off := 0;
+    f := d.head;
+    while f != 0 {
+      foff := nodes[f].field_index;
+      fsz := types[nodes[f].type].size;
+      if foff > end_off {
+        ERT_puts(out, "  ");
+        ETY_put_padded_s64(out, scratch, cast(s64)end_off, 6);
+        ERT_puts(out, "  ");
+        ETY_put_padded_s64(out, scratch, cast(s64)(foff - end_off), 4);
+        ERT_puts(out, "  (padding)\n");
+      }
+      ERT_puts(out, "  ");
+      ETY_put_padded_s64(out, scratch, cast(s64)foff, 6);
+      ERT_puts(out, "  ");
+      ETY_put_padded_s64(out, scratch, cast(s64)fsz, 4);
+      ERT_puts(out, "  ");
+      ERT_puts(out, nodes[f].name);
+      ERT_puts(out, ": ");
+      ERT_puts(out, types[nodes[f].type].name);
+      ERT_put_byte(out, 10);
+      end_off = foff + fsz;
+      f = nodes[f].next;
+    }
+    if t.size > end_off && d.head != 0 {
+      ERT_puts(out, "  ");
+      ETY_put_padded_s64(out, scratch, cast(s64)end_off, 6);
+      ERT_puts(out, "  ");
+      ETY_put_padded_s64(out, scratch, cast(s64)(t.size - end_off), 4);
+      ERT_puts(out, "  (padding)\n");
+    }
+  }
+  for ed: enums {
+    d := nodes[ed];
+    t := types[d.type];
+    et := types[t.elem];
+    ERT_puts(out, d.name);
+    ERT_puts(out, "  enum ");
+    ERT_puts(out, et.name);
+    ERT_puts(out, "  size ");
+    ERT_put_s64(out, cast(s64)t.size);
+    ERT_put_byte(out, 10);
+    m := d.head;
+    while m != 0 {
+      ERT_puts(out, "  ");
+      ERT_puts(out, nodes[m].name);
+      ERT_puts(out, " = ");
+      if et.is_signed {
+        ERT_put_s64(out, cast,trunc(s64)nodes[m].value);
+      } else {
+        ERT_put_u64(out, nodes[m].value);
+      }
+      ERT_put_byte(out, 10);
+      m = nodes[m].next;
+    }
+  }
+  if out[0].len == start_len {
+    ERT_puts(out, "no structs or enums\n");
+  }
+  return !out[0].overflow && !scratch[0].overflow;
+}
+
+ETY_debug_source_hash :: (text: string, out_hex: [] u8) -> bool #effects(all) {
+  return S_hex(S_hash(text), out_hex);
+}
+
+ETY_put_debug_var :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  src_path: string,
+  src_norm_abs_path: string,
+  units: [] const ERT_UnitRange,
+  gens: [] const ERT_GenRange,
+  var_first: [] bool,
+  name: string,
+  tid: int,
+  loc: AG_Loc,
+  role: string
+) #effects(reads, writes, traps) {
+  pt := ETY_source_point(src_path, src_norm_abs_path, units, gens, loc);
+  if !var_first[0] { ERT_put_byte(out, 44); }
+  var_first[0] = false;
+  ERT_puts(out, "{\"name\":");
+  ETY_json_string(out, name);
+  ERT_puts(out, ",\"c_name\":");
+  ETY_json_string(out, ETY_local_name(scratch, name));
+  ERT_puts(out, ",\"type\":");
+  ETY_json_string(out, types[tid].name);
+  ERT_puts(out, ",\"role\":");
+  ETY_json_string(out, role);
+  ERT_puts(out, ",\"line\":");
+  ERT_put_s64(out, cast(s64)pt.line);
+  ERT_put_byte(out, 125);
+}
+
+ETY_walk_debug_stmt :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  src_path: string,
+  src_norm_abs_path: string,
+  units: [] const ERT_UnitRange,
+  gens: [] const ERT_GenRange,
+  var_first: [] bool,
+  sid: int
+) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_VAR {
+    ETY_put_debug_var(out, scratch, types, src_path, src_norm_abs_path, units, gens, var_first, s.name, s.type, s.loc, "local");
+  }
+  if s.kind == AG_TAG_STMT_RANGE || s.kind == AG_TAG_STMT_EACH {
+    ETY_put_debug_var(out, scratch, types, src_path, src_norm_abs_path, units, gens, var_first, s.name, s.type, s.loc, "loop");
+    if s.name2.count != 0 {
+      ETY_put_debug_var(out, scratch, types, src_path, src_norm_abs_path, units, gens, var_first, s.name2, ETY_TID_INT, s.loc2, "loop");
+    }
+  }
+  child := ETY_stmt_body_head(s);
+  while child != 0 {
+    ETY_walk_debug_stmt(out, scratch, types, nodes, src_path, src_norm_abs_path, units, gens, var_first, child);
+    child = nodes[child].next;
+  }
+  ETY_walk_debug_stmt(out, scratch, types, nodes, src_path, src_norm_abs_path, units, gens, var_first, ETY_stmt_then(s));
+  ETY_walk_debug_stmt(out, scratch, types, nodes, src_path, src_norm_abs_path, units, gens, var_first, ETY_stmt_else(s));
+  arm := ETY_stmt_cases_head(s);
+  while arm != 0 {
+    a := nodes[arm];
+    if a.a != 0 {
+      b := nodes[a.a];
+      ETY_put_debug_var(out, scratch, types, src_path, src_norm_abs_path, units, gens, var_first, b.name, b.type, b.loc, "case");
+    }
+    ETY_walk_debug_stmt(out, scratch, types, nodes, src_path, src_norm_abs_path, units, gens, var_first, a.b);
+    arm = a.next;
+  }
+}
+
+ETY_emit_debug_map :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  src_path: string,
+  src_norm_abs_path: string,
+  units: [] const ERT_UnitRange,
+  gens: [] const ERT_GenRange,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  procs: [] const int
+) -> bool #effects(reads, writes, traps) {
+  ERT_puts(out, "{\"schema_version\":1,\"sources\":[");
+  for u, i: units {
+    if i > 0 { ERT_put_byte(out, 44); }
+    ETY_json_string(out, u.canonical);
+  }
+  ERT_puts(out, "],\"source_hashes\":{");
+  for u, i: units {
+    if i > 0 { ERT_put_byte(out, 44); }
+    ETY_json_string(out, u.canonical);
+    ERT_put_byte(out, 58);
+    ETY_json_string(out, u.sha256);
+  }
+  ERT_puts(out, "},\"functions\":[");
+  fn_first := true;
+  for pid: procs {
+    p := nodes[pid];
+    if AG_has_flag(p.flags, AG_F_FLAG2) { continue; }
+    pt := ETY_source_point(src_path, src_norm_abs_path, units, gens, p.loc);
+    if !fn_first { ERT_put_byte(out, 44); }
+    fn_first = false;
+    ERT_puts(out, "{\"name\":");
+    ETY_json_string(out, p.name);
+    ERT_puts(out, ",\"c_name\":");
+    ETY_json_string(out, ETY_proc_name_plain(scratch, p));
+    ERT_puts(out, ",\"file\":");
+    ETY_json_string(out, pt.norm_abs_path);
+    ERT_puts(out, ",\"line\":");
+    ERT_put_s64(out, cast(s64)pt.line);
+    ERT_puts(out, ",\"variables\":[");
+    var_first := [1]bool.[true];
+    prm := p.head;
+    while prm != 0 {
+      pr := nodes[prm];
+      ETY_put_debug_var(out, scratch, types, src_path, src_norm_abs_path, units, gens, var_first[..], pr.name, pr.type, pr.loc, "parameter");
+      prm = pr.next;
+    }
+    ETY_walk_debug_stmt(out, scratch, types, nodes, src_path, src_norm_abs_path, units, gens, var_first[..], p.b);
+    ERT_puts(out, "]}");
+  }
+  ERT_puts(out, "]}\n");
+  return !out[0].overflow && !scratch[0].overflow;
+}
+
+#test "ETY tags, C types, literals (%a & %.9g), CtVal init_list, keywords, and stmt accessors" #steps 20000000 {
+  #assert ETY_stmt_then(AG_Node.{kind = AG_TAG_STMT_VAR, c = 5}) == 0;
+  #assert ETY_stmt_then(AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 5}) == 0;
+  #assert ETY_stmt_then(AG_Node.{kind = AG_TAG_STMT_IF, c = 5}) == 5;
+  #assert ETY_stmt_else(AG_Node.{kind = AG_TAG_STMT_VAR, d = 6}) == 0;
+  #assert ETY_stmt_else(AG_Node.{kind = AG_TAG_STMT_ASSIGN, d = 6}) == 0;
+  #assert ETY_stmt_else(AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 6}) == 0;
+  #assert ETY_stmt_else(AG_Node.{kind = AG_TAG_STMT_IF, d = 6}) == 6;
+  #assert ETY_stmt_body_head(AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 7}) == 7;
+  #assert ETY_stmt_body_head(AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, head = 8}) == 8;
+  #assert ETY_stmt_body_head(AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 9}) == 0;
+  #assert ETY_stmt_cases_head(AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 9}) == 9;
+  #assert ETY_stmt_cases_head(AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 7}) == 0;
+
+  #assert !ETY_is_c_keyword("") && !ETY_is_c_keyword("plain_var") && ETY_is_c_keyword("_x") && ETY_is_c_keyword("_");
+  for kw: ETY_C_KEYWORDS { #assert ETY_is_c_keyword(kw); }
+
+  sc_raw: [32768]u8;
+  sc: [1]ERT_Buf;
+  sc[0] = ERT_Buf.{bytes = sc_raw[..]};
+  ts: [36]AG_Type;
+  ns: [64]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, size = 16, alignment = 8, name = "string"};
+  ts[4] = AG_Type.{kind = AG_KIND_UNTYPED_INT, name = "untyped int"};
+  ts[5] = AG_Type.{kind = AG_KIND_UNTYPED_FLOAT, name = "untyped float"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, size = 4, alignment = 4, bits = 32, name = "f32"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, size = 8, alignment = 8, bits = 64, name = "f64"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 1, alignment = 1, bits = 8, name = "s8"};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 2, alignment = 2, bits = 16, name = "s16"};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 4, alignment = 4, bits = 32, name = "s32"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, alignment = 8, bits = 64, name = "int"};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 1, alignment = 1, bits = 8, name = "u8"};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 2, alignment = 2, bits = 16, name = "u16"};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 4, alignment = 4, bits = 32, name = "u32"};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 8, alignment = 8, bits = 64, name = "u64"};
+
+  // Structs, generic struct, scoped struct/enum/union, result, optional, array, view, carrier
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 11, b = 1, field_index = 0, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = 6, field_index = 8};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "Pair", type = 16, head = 2};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, size = 16, alignment = 8, decl = 4, name = "Pair"};
+
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, name = "Box", key = "x", type = 17};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, size = 1, alignment = 1, decl = 5, name = "Box(int)"};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, size = 1, alignment = 1, decl = 5, scope = 2, name = "Box(int)"};
+  ns[6] = AG_Node.{kind = AG_TAG_ENUM, name = "Col", type = 19, head = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_MEMBER, name = "Red", value = 0xFFFFFFFFFFFFFFFF};
+  ts[19] = AG_Type.{kind = AG_KIND_ENUM, elem = 10, size = 4, alignment = 4, decl = 6, scope = 3, name = "Col"};
+  ns[8] = AG_Node.{kind = AG_TAG_UNION, name = "Msg", type = 20, head = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_VARIANT, name = "Ping", type = 1, value = 0, next = 10};
+  ns[10] = AG_Node.{kind = AG_TAG_VARIANT, name = "Val", type = 11, value = 1};
+  ts[20] = AG_Type.{kind = AG_KIND_UNION, size = 16, alignment = 8, decl = 8, sum_payload_offset = 8, name = "Msg"};
+  ts[21] = AG_Type.{kind = AG_KIND_UNION, size = 4, alignment = 4, decl = 8, scope = 4, name = "Msg"};
+  ts[22] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 3, size = 24, alignment = 8, sum_payload_offset = 8, name = "Result(int,string)"};
+  ts[23] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 12, size = 8, alignment = 4, sum_payload_offset = 4, name = "?u8"};
+  ts[24] = AG_Type.{kind = AG_KIND_ARRAY, elem = 16, length = 3, size = 48, alignment = 8, name = "[3]Pair"};
+  ts[25] = AG_Type.{kind = AG_KIND_VIEW, elem = 12, length = 0, size = 16, alignment = 8, name = "[]u8"};
+  ts[26] = AG_Type.{kind = AG_KIND_VIEW, elem = 12, length = 1, size = 16, alignment = 8, name = "[] const u8"};
+  ts[27] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 7, size = 8, alignment = 8, name = "Metre"};
+  ts[28] = AG_Type.{kind = AG_KIND_ENUM, elem = 14, size = 4, alignment = 4, decl = 6, name = "UCol"};
+  ns[14] = AG_Node.{kind = AG_TAG_FIELD, name = "plain", type = 11};
+  ns[15] = AG_Node.{kind = AG_TAG_STRUCT, name = "NoInit", type = 30, head = 14};
+  ts[30] = AG_Type.{kind = AG_KIND_STRUCT, size = 8, alignment = 8, decl = 15, scope = 5, name = "NoInit"};
+  ts[31] = AG_Type.{kind = AG_KIND_PARAM, name = "$T"};
+
+  #assert ETY_tag(sc[..], ts[..], ns[..], 0) == "void" && ETY_tag(sc[..], ts[..], ns[..], 1) == "void" && ETY_tag(sc[..], ts[..], ns[..], 31) == "void";
+  #assert ETY_tag(sc[..], ts[..], ns[..], 11) == "s64" && ETY_tag(sc[..], ts[..], ns[..], 10) == "s32";
+  #assert ETY_tag(sc[..], ts[..], ns[..], 6) == "f32" && ETY_tag(sc[..], ts[..], ns[..], 2) == "bool" && ETY_tag(sc[..], ts[..], ns[..], 3) == "string";
+  #assert ETY_tag(sc[..], ts[..], ns[..], 16) == "t_Pair" && ETY_tag(sc[..], ts[..], ns[..], 17) == "t_Box__x";
+  #assert ETY_tag(sc[..], ts[..], ns[..], 18) == "q2t_Box__x" && ETY_tag(sc[..], ts[..], ns[..], 19) == "q3t_Col" && ETY_tag(sc[..], ts[..], ns[..], 30) == "q5t_NoInit";
+  #assert ETY_tag(sc[..], ts[..], ns[..], 20) == "u_Msg" && ETY_tag(sc[..], ts[..], ns[..], 21) == "q4u_Msg";
+  #assert ETY_tag(sc[..], ts[..], ns[..], 22) == "r_3_s64_6_string" && ETY_tag(sc[..], ts[..], ns[..], 23) == "o_2_u8";
+  #assert ETY_tag(sc[..], ts[..], ns[..], 24) == "a3_t_Pair" && ETY_tag(sc[..], ts[..], ns[..], 25) == "v_u8" && ETY_tag(sc[..], ts[..], ns[..], 26) == "rv_u8";
+  #assert ETY_tag(sc[..], ts[..], ns[..], 27) == "f64";
+
+  #assert ETY_c_type(sc[..], ts[..], ns[..], 0) == "void" && ETY_c_type(sc[..], ts[..], ns[..], 1) == "void";
+  #assert ETY_c_type(sc[..], ts[..], ns[..], 11) == "int64_t" && ETY_c_type(sc[..], ts[..], ns[..], 12) == "uint8_t";
+  #assert ETY_c_type(sc[..], ts[..], ns[..], 6) == "float" && ETY_c_type(sc[..], ts[..], ns[..], 7) == "double";
+  #assert ETY_c_type(sc[..], ts[..], ns[..], 2) == "_Bool" && ETY_c_type(sc[..], ts[..], ns[..], 3) == "coax_string";
+  #assert ETY_c_type(sc[..], ts[..], ns[..], 16) == "coax_t_Pair" && ETY_c_type(sc[..], ts[..], ns[..], 27) == "double";
+
+  #assert ETY_sum_count(ts[..], ns[..], 20) == 2 && ETY_sum_count(ts[..], ns[..], 22) == 2 && ETY_sum_count(ts[..], ns[..], 23) == 2;
+  #assert ETY_sum_payload(ts[..], ns[..], 20, 0) == 1 && ETY_sum_payload(ts[..], ns[..], 20, 1) == 11;
+  #assert ETY_sum_payload(ts[..], ns[..], 22, 0) == 11 && ETY_sum_payload(ts[..], ns[..], 22, 1) == 3;
+  #assert ETY_sum_payload(ts[..], ns[..], 23, 0) == 1 && ETY_sum_payload(ts[..], ns[..], 23, 1) == 12;
+  #assert ETY_sum_construct(sc[..], ts[..], ns[..], 20, 0, "") == "((coax_u_Msg){.tag = 0})";
+  #assert ETY_sum_construct(sc[..], ts[..], ns[..], 20, 1, "42") == "((coax_u_Msg){.tag = 1, .payload.v1 = 42})";
+  #assert ETY_int_tag(sc[..], ts[..], 19) == "s32" && ETY_int_tag(sc[..], ts[..], 14) == "u32";
+
+  #assert ETY_needs_init(ts[..], ns[..], 16) && ETY_needs_init(ts[..], ns[..], 24);
+  #assert !ETY_needs_init(ts[..], ns[..], 17) && !ETY_needs_init(ts[..], ns[..], 30) && !ETY_needs_init(ts[..], ns[..], 27) && !ETY_needs_init(ts[..], ns[..], 11);
+  // Struct whose first field has no init but second field is a struct needing init
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, name = "k", type = 11, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, name = "p", type = 16};
+  ns[13] = AG_Node.{kind = AG_TAG_STRUCT, name = "Wrap", type = 29, head = 11};
+  ts[29] = AG_Type.{kind = AG_KIND_STRUCT, decl = 13};
+  #assert ETY_needs_init(ts[..], ns[..], 29) && ETY_host_default(ts[..], ns[..], 29) && ETY_host_default(ts[..], ns[..], 24) && !ETY_host_default(ts[..], ns[..], 30);
+
+  // C string, JSON string, int_text, float_text (%a), float_g9 (%.9g)
+  sbytes := [12]u8.[0, 9, 10, 13, 31, 32, 34, 63, 64, 92, 126, 127];
+  #assert ETY_c_string_text(sc[..], cast(string)sbytes[..]) == "\"\\000\\t\\n\\r\\037 \\\"\\077@\\\\~\\177\"";
+  jb: [1]ERT_Buf;
+  jraw: [128]u8;
+  jb[0] = ERT_Buf.{bytes = jraw[..]};
+  ETY_json_string(jb[..], cast(string)sbytes[0..<10]);
+  #assert cast(string)jb[0].bytes[0..<jb[0].len] == "\"\\u0000\\u0009\\n\\u000d\\u001f \\\"?@\\\\\"";
+
+  #assert ETY_int_text(sc[..], ts[..], ns[..], 11, 5) == "INT64_C(5)";
+  #assert ETY_int_text(sc[..], ts[..], ns[..], 11, 0x8000000000000000) == "INT64_MIN";
+  #assert ETY_int_text(sc[..], ts[..], ns[..], 10, 0xFFFFFFFFFFFFFFFE) == "((int32_t)INT64_C(-2))";
+  #assert ETY_int_text(sc[..], ts[..], ns[..], 19, 0xFFFFFFFFFFFFFFFF) == "((coax_q3t_Col)INT64_C(-1))";
+  #assert ETY_int_text(sc[..], ts[..], ns[..], 15, 9) == "UINT64_C(9)";
+  #assert ETY_int_text(sc[..], ts[..], ns[..], 12, 9) == "((uint8_t)UINT64_C(9))";
+  #assert ETY_int_text(sc[..], ts[..], ns[..], 28, 7) == "((coax_t_UCol)UINT64_C(7))";
+
+  #assert ETY_float_text(sc[..], false, 0x7FF8000000000000) == "__builtin_nan(\"\")";
+  #assert ETY_float_text(sc[..], true, 0x7FF0000000000001) == "((float)__builtin_nan(\"\"))";
+  #assert ETY_float_text(sc[..], false, 0x7FF0000000000000) == "(__builtin_inf())";
+  #assert ETY_float_text(sc[..], true, 0x7FF0000000000000) == "(__builtin_inff())";
+  #assert ETY_float_text(sc[..], false, 0xFFF0000000000000) == "(-__builtin_inf())";
+  #assert ETY_float_text(sc[..], true, 0xFFF0000000000000) == "(-__builtin_inff())";
+  #assert ETY_float_text(sc[..], false, 0) == "0x0p+0" && ETY_float_text(sc[..], true, 0) == "0x0p+0f";
+  #assert ETY_float_text(sc[..], false, 0x8000000000000000) == "-0x0p+0";
+  #assert ETY_float_text(sc[..], false, 0x3FF0000000000000) == "0x1p+0";
+  #assert ETY_float_text(sc[..], true, 0x3FF8000000000000) == "0x1.8p+0f";
+  #assert ETY_float_text(sc[..], false, 0x3FF4800000000000) == "0x1.48p+0";
+  #assert ETY_float_text(sc[..], false, 0x3FB999999999999A) == "0x1.999999999999ap-4";
+  #assert ETY_float_text(sc[..], false, 0x0010000000000000) == "0x1p-1022";
+  #assert ETY_float_text(sc[..], false, 0x000C000000000000) == "0x1.8p-1023";
+  #assert ETY_float_text(sc[..], false, 0x0000000000000001) == "0x1p-1074";
+  #assert ETY_float_text(sc[..], false, 0xFFEFFFFFFFFFFFFF) == "-0x1.fffffffffffffp+1023";
+
+  #assert ETY_float_g9(sc[..], 0x7FF8000000000000) == "nan";
+  #assert ETY_float_g9(sc[..], 0x7FF0000000000000) == "inf" && ETY_float_g9(sc[..], 0xFFF0000000000000) == "-inf";
+  #assert ETY_float_g9(sc[..], 0) == "0" && ETY_float_g9(sc[..], 0x8000000000000000) == "-0";
+  #assert ETY_float_g9(sc[..], f64_bits(0.5)) == "0.5";
+  #assert ETY_float_g9(sc[..], f64_bits(1.0)) == "1" && ETY_float_g9(sc[..], f64_bits(10.0)) == "10" && ETY_float_g9(sc[..], f64_bits(10.5)) == "10.5";
+  #assert ETY_float_g9(sc[..], f64_bits(-2.0)) == "-2";
+  #assert ETY_float_g9(sc[..], f64_bits(1200.0)) == "1200";
+  #assert ETY_float_g9(sc[..], f64_bits(12.345)) == "12.345";
+  #assert ETY_float_g9(sc[..], f64_bits(0.0001)) == "0.0001";
+  #assert ETY_float_g9(sc[..], f64_bits(0.00001)) == "1e-05";
+  #assert ETY_float_g9(sc[..], f64_bits(1.25e-6)) == "1.25e-06";
+  #assert ETY_float_g9(sc[..], f64_bits(1.0e9)) == "1e+09" && ETY_float_g9(sc[..], f64_bits(1.0e10)) == "1e+10" && ETY_float_g9(sc[..], f64_bits(1.0e-10)) == "1e-10";
+  #assert ETY_float_g9(sc[..], f64_bits(1.5e20)) == "1.5e+20";
+  #assert ETY_float_g9(sc[..], f64_bits(1.0e-310)) == "1e-310" && ETY_float_g9(sc[..], 0x0000000000000001) == "4.94065646e-324";
+  #assert ETY_float_g9(sc[..], f64_bits(0.9999999999)) == "1";
+  tiny_raw: [2]u8;
+  tiny_sc: [1]ERT_Buf;
+  tiny_sc[0] = ERT_Buf.{bytes = tiny_raw[..]};
+  #assert ETY_c_string_text(tiny_sc[..], "abc") == "" && ETY_float_text(tiny_sc[..], false, 0) == "" && ETY_float_text(tiny_sc[..], false, 0x3FF0000000000000) == "" && ETY_float_g9(tiny_sc[..], f64_bits(0.5)) == "";
+
+  // CtVal init_list: carrier, int, bool, float, string, sum (unit & payload), empty struct, Pair struct, array, default
+  pool := [12]ETY_CtVal.[
+    ETY_CtVal.{type = 27, child_off = 1, child_count = 1},
+    ETY_CtVal.{type = 7, float_bits = 0x3FF0000000000000},
+    ETY_CtVal.{type = 2, bits = 1},
+    ETY_CtVal.{type = 2, bits = 0},
+    ETY_CtVal.{type = 3, text = "hi"},
+    ETY_CtVal.{type = 20, sum_tag = 0},
+    ETY_CtVal.{type = 20, sum_tag = 1, child_off = 7, child_count = 1},
+    ETY_CtVal.{type = 11, bits = 77},
+    ETY_CtVal.{type = 17},
+    ETY_CtVal.{type = 16, child_off = 10, child_count = 2},
+    ETY_CtVal.{type = 11, bits = 3},
+    ETY_CtVal.{type = 6, float_bits = 0x4000000000000000}
+  ];
+  #assert ETY_init_list(sc[..], ts[..], ns[..], pool[..], 0) == "0x1p+0";
+  #assert ETY_init_list(sc[..], ts[..], ns[..], pool[..], 2) == "1" && ETY_init_list(sc[..], ts[..], ns[..], pool[..], 3) == "0";
+  #assert ETY_init_list(sc[..], ts[..], ns[..], pool[..], 4) == "{\"hi\", 2}";
+  #assert ETY_init_list(sc[..], ts[..], ns[..], pool[..], 5) == "{.tag = 0}";
+  #assert ETY_init_list(sc[..], ts[..], ns[..], pool[..], 6) == "{.tag = 1, .payload.v1 = INT64_C(77)}";
+  #assert ETY_init_list(sc[..], ts[..], ns[..], pool[..], 8) == "{0}";
+  #assert ETY_init_list(sc[..], ts[..], ns[..], pool[..], 9) == "{.a = INT64_C(3), .b = 0x1p+1f}";
+  pool_arr := [4]ETY_CtVal.[
+    ETY_CtVal.{type = 24, child_off = 1, child_count = 2},
+    ETY_CtVal.{type = 11, bits = 1},
+    ETY_CtVal.{type = 11, bits = 2},
+    ETY_CtVal.{type = 1}
+  ];
+  #assert ETY_init_list(sc[..], ts[..], ns[..], pool_arr[..], 0) == "{{INT64_C(1), INT64_C(2)}}";
+  #assert ETY_init_list(sc[..], ts[..], ns[..], pool_arr[..], 3) == "{0}";
+}
+
+#test "ETY source mapping, invariants, decl/type collection, TypeWriter, tx captures, view helpers, header, layout, and debug map" #steps 50000000 {
+  out_raw: [65536]u8;
+  sc_raw: [65536]u8;
+  tmp_raw: [16384]u8;
+  out: [1]ERT_Buf;
+  sc: [1]ERT_Buf;
+  tmp: [1]ERT_Buf;
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  sc[0] = ERT_Buf.{bytes = sc_raw[..]};
+  tmp[0] = ERT_Buf.{bytes = tmp_raw[..]};
+
+  // 1) diagnostic_loc, unit_index_at, source_point, debug_line
+  units := [2]ERT_UnitRange.[
+    ERT_UnitRange.{path = "u0.coax", canonical = "/c/u0.coax", norm_abs_path = "/n/u0.coax", sha256 = "h0", begin = 10, end_offset = 20, first_line = 1},
+    ERT_UnitRange.{path = "u1.coax", canonical = "/c/u1.coax", norm_abs_path = "/n/u1.coax", sha256 = "h1", begin = 20, end_offset = 30, first_line = 5}
+  ];
+  gens := [1]ERT_GenRange.[
+    ERT_GenRange.{start = 40, end_offset = 50, directive_loc = AG_Loc.{line = 2, column = 1, offset = 12}, point_path = "gen.coax", norm_abs_path = "/n/gen.coax", point_line = 2}
+  ];
+  #assert ETY_diagnostic_loc(gens[..], AG_Loc.{offset = 39}).offset == 39;
+  #assert ETY_diagnostic_loc(gens[..], AG_Loc.{offset = 40}).offset == 12;
+  #assert ETY_diagnostic_loc(gens[..], AG_Loc.{offset = 50}).offset == 50;
+  #assert ETY_unit_index_at(units[..], 9) == -1 && ETY_unit_index_at(units[..], 10) == 0 && ETY_unit_index_at(units[..], 19) == 0;
+  #assert ETY_unit_index_at(units[..], 20) == 1 && ETY_unit_index_at(units[..], 30) == -1;
+  p_gen := ETY_source_point("fb.coax", "/n/fb.coax", units[..], gens[..], AG_Loc.{offset = 45, line = 99});
+  #assert p_gen.path == "gen.coax" && p_gen.norm_abs_path == "/n/gen.coax" && p_gen.line == 2;
+  p_end := ETY_source_point("fb.coax", "/n/fb.coax", units[..], gens[..], AG_Loc.{offset = 30, line = 8});
+  #assert p_end.path == "u1.coax" && p_end.line == 4;
+  p_fb := ETY_source_point("fb.coax", "/n/fb.coax", units[..], gens[..], AG_Loc.{offset = 5, line = 7});
+  #assert p_fb.path == "fb.coax" && p_fb.norm_abs_path == "/n/fb.coax" && p_fb.line == 7;
+  ETY_put_debug_line(out[..], "fb.coax", "/n/fb.coax", units[..], gens[..], AG_Loc.{offset = 22, line = 6});
+  #assert cast(string)out[0].bytes[0..<out[0].len] == "#line 2 \"/n/u1.coax\"\n";
+
+  // 2) proc_name_plain, ref_proc_name_plain, invariants
+  #assert ETY_proc_name_plain(sc[..], AG_Node.{name = "exp", flags = AG_F_FLAG}) == "exp";
+  #assert ETY_proc_name_plain(sc[..], AG_Node.{name = "forn", flags = AG_F_FLAG2}) == "forn";
+  #assert ETY_proc_name_plain(sc[..], AG_Node.{name = "bsec", name2 = "xdp"}) == "bsec";
+  #assert ETY_proc_name_plain(sc[..], AG_Node.{name = "fn", scope = 2}) == "coax_p_fn";
+  #assert ETY_proc_name_plain(sc[..], AG_Node.{name = "fn", scope = 2, flags = AG_F_COLLIDES, origin = 3, key = "k1"}) == "coax_q2p_fn__k1";
+  #assert ETY_ref_proc_name_plain(sc[..], AG_Node.{name = "fn", scope = 2}) == "coax_pr_fn";
+  #assert ETY_ref_proc_name_plain(sc[..], AG_Node.{name = "fn", scope = 2, flags = AG_F_COLLIDES, origin = 3, key = "k1"}) == "coax_q2pr_fn__k1";
+
+  ts: [46]AG_Type;
+  ns: [96]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, size = 16, alignment = 8, name = "string"};
+  ts[4] = AG_Type.{kind = AG_KIND_UNTYPED_INT, name = "untyped int"};
+  ts[5] = AG_Type.{kind = AG_KIND_UNTYPED_FLOAT, name = "untyped float"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, size = 4, alignment = 4, bits = 32, name = "f32"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, size = 8, alignment = 8, bits = 64, name = "f64"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 1, alignment = 1, bits = 8, name = "s8"};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 2, alignment = 2, bits = 16, name = "s16"};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 4, alignment = 4, bits = 32, name = "s32"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, alignment = 8, bits = 64, name = "int"};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 1, alignment = 1, bits = 8, name = "u8"};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 2, alignment = 2, bits = 16, name = "u16"};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 4, alignment = 4, bits = 32, name = "u32"};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 8, alignment = 8, bits = 64, name = "u64"};
+
+  // Struct 16: InvS (has #invariant, field u8f at 0, x: s32 at 4 [with init!], tail_b: u8 at 8, size 12 align 4, quantity=3 -> identity=1)
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 10, value = 1};
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, name = "u8f", type = 12, field_index = 0, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 10, b = 10, field_index = 4, next = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_FIELD, name = "tail_b", type = 12, field_index = 8};
+  ns[14] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10};
+  ns[15] = AG_Node.{kind = AG_TAG_STRUCT, name = "InvS", quantity = 3, type = 16, head = 11, contract_head = 14, next = 16};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, size = 12, alignment = 4, decl = 15, name = "InvS"};
+
+  // Struct 17: EmptyS (0 fields, quantity=4 -> identity=2)
+  ns[16] = AG_Node.{kind = AG_TAG_STRUCT, name = "EmptyS", quantity = 4, type = 17, next = 17};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, size = 1, alignment = 1, decl = 16, name = "EmptyS"};
+
+  // Enum 18: Mode (signed s8, scoped scope=2, Neg = -1)
+  ns[17] = AG_Node.{kind = AG_TAG_ENUM, name = "Mode", type = 18, head = 18, next = 19};
+  ns[18] = AG_Node.{kind = AG_TAG_MEMBER, name = "Neg", value = 0xFFFFFFFFFFFFFFFF};
+  ts[18] = AG_Type.{kind = AG_KIND_ENUM, elem = 8, size = 1, alignment = 1, decl = 17, scope = 2, name = "Mode"};
+
+  // Union 19: U (A: void, B: []u8 [type 20]), plus Union 29: UnitU (all void, sum_payload_offset=0)
+  ns[19] = AG_Node.{kind = AG_TAG_UNION, name = "U", type = 19, head = 20, next = 60};
+  ns[20] = AG_Node.{kind = AG_TAG_VARIANT, name = "A", type = 1, value = 0, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_VARIANT, name = "B", type = 20, value = 1};
+  ts[19] = AG_Type.{kind = AG_KIND_UNION, size = 24, alignment = 8, decl = 19, sum_payload_offset = 8, name = "U"};
+
+  ns[60] = AG_Node.{kind = AG_TAG_UNION, name = "UnitU", type = 29, head = 61, next = 22};
+  ns[61] = AG_Node.{kind = AG_TAG_VARIANT, name = "P0", type = 1, value = 0, next = 62};
+  ns[62] = AG_Node.{kind = AG_TAG_VARIANT, name = "P1", type = 1, value = 1};
+  ts[29] = AG_Type.{kind = AG_KIND_UNION, size = 4, alignment = 4, decl = 60, sum_payload_offset = 0, name = "UnitU"};
+
+  ts[20] = AG_Type.{kind = AG_KIND_VIEW, elem = 12, length = 0, size = 16, alignment = 8, emitted_composite = true, name = "[]u8"};
+  ts[21] = AG_Type.{kind = AG_KIND_VIEW, elem = 12, length = 1, size = 16, alignment = 8, emitted_composite = true, name = "[] const u8"};
+  ts[22] = AG_Type.{kind = AG_KIND_VIEW, elem = 16, length = 0, size = 16, alignment = 8, emitted_composite = true, name = "[]InvS"};
+  ts[23] = AG_Type.{kind = AG_KIND_ARRAY, elem = 20, length = 2, size = 32, alignment = 8, emitted_composite = true, name = "[2][]u8"};
+  ts[24] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 16, size = 16, alignment = 4, sum_payload_offset = 4, emitted_composite = true, name = "?InvS"};
+  ts[25] = AG_Type.{kind = AG_KIND_RESULT, elem = 17, sum_error = 20, size = 24, alignment = 8, sum_payload_offset = 8, emitted_composite = true, name = "Result(EmptyS,[]u8)"};
+  ts[26] = AG_Type.{kind = AG_KIND_VIEW, elem = 19, length = 1, size = 16, alignment = 8, emitted_composite = true, name = "[] const U"};
+  ts[27] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 7, size = 8, alignment = 8, name = "Sec"};
+
+  // Struct 28: Holder (quantity=0 -> identity=0, has view field & InvS field & plain int field)
+  ns[22] = AG_Node.{kind = AG_TAG_STRUCT, name = "Holder", type = 28, head = 23, next = 25};
+  ns[23] = AG_Node.{kind = AG_TAG_FIELD, name = "vw", type = 22, field_index = 0, next = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_FIELD, name = "iv", type = 16, field_index = 16, next = 63};
+  ns[63] = AG_Node.{kind = AG_TAG_FIELD, name = "plain", type = 11, field_index = 28};
+  ts[28] = AG_Type.{kind = AG_KIND_STRUCT, size = 40, alignment = 8, decl = 22, name = "Holder"};
+
+  // Duplicate composite tags to exercise dedup in collect_types, TypeWriter, transaction_captures, view_helpers
+  ts[30] = AG_Type.{kind = AG_KIND_VIEW, elem = 12, length = 0, size = 16, alignment = 8, emitted_composite = true, name = "[]u8"};
+  ts[31] = AG_Type.{kind = AG_KIND_ARRAY, elem = 20, length = 2, size = 32, alignment = 8, emitted_composite = true, name = "[2][]u8"};
+  ts[32] = AG_Type.{kind = AG_KIND_RESULT, elem = 17, sum_error = 16, size = 16, alignment = 4, sum_payload_offset = 4, name = "Result(EmptyS,InvS)"};
+  ts[33] = AG_Type.{kind = AG_KIND_ARRAY, elem = 16, length = 2, size = 24, alignment = 4, name = "[2]InvS"};
+  ts[34] = AG_Type.{kind = AG_KIND_VIEW, elem = 19, length = 0, size = 16, alignment = 8, emitted_composite = true, name = "[]U"};
+  ts[35] = AG_Type.{kind = AG_KIND_ENUM, elem = 12, size = 1, alignment = 1, decl = 64, name = "UE"};
+  ns[64] = AG_Node.{kind = AG_TAG_ENUM, name = "UE", type = 35, head = 65};
+  ns[65] = AG_Node.{kind = AG_TAG_MEMBER, name = "Z", value = 0};
+
+  // Procs: exported api(class: InvS, vs: []InvS, h: Holder) -> Result, exported zfn() -> void, foreign host_fn(u: [] const U, m: Mode, arr: [2][]u8, sec: Sec, uu: UnitU) -> ?InvS
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "api", type = 25, flags = AG_F_FLAG | AG_F_EFFECT_PRESENT, head = 26, effect_head = 28, b = 30, loc = AG_Loc.{line = 2, offset = 12}, next = 66};
+  ns[26] = AG_Node.{kind = AG_TAG_PARAM, name = "class", type = 16, loc = AG_Loc.{line = 2, offset = 12}, next = 27};
+  ns[27] = AG_Node.{kind = AG_TAG_PARAM, name = "vs", type = 22, loc = AG_Loc.{line = 2, offset = 14}, next = 67};
+  ns[67] = AG_Node.{kind = AG_TAG_PARAM, name = "h", type = 28, loc = AG_Loc.{line = 2, offset = 15}};
+  ns[28] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "writes"};
+  ns[66] = AG_Node.{kind = AG_TAG_PROC, name = "zfn", type = 1, flags = AG_F_FLAG, b = 36, loc = AG_Loc.{line = 3, offset = 13}, next = 29};
+  ns[29] = AG_Node.{kind = AG_TAG_PROC, name = "host_fn", type = 24, flags = AG_F_FLAG2, head = 40, next = 0};
+  ns[40] = AG_Node.{kind = AG_TAG_PARAM, name = "u", type = 26, next = 41};
+  ns[41] = AG_Node.{kind = AG_TAG_PARAM, name = "m", type = 18, next = 42};
+  ns[42] = AG_Node.{kind = AG_TAG_PARAM, name = "arr", type = 23, next = 43};
+  ns[43] = AG_Node.{kind = AG_TAG_PARAM, name = "sec", type = 27, next = 44};
+  ns[44] = AG_Node.{kind = AG_TAG_PARAM, name = "uu", type = 29};
+
+  // Body of api for debug_map: block(30) -> var(31) -> each(32, name2="idx") -> switch(33) -> case(34, binding=35, body=36)
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "locv", type = 11, loc = AG_Loc.{line = 3, offset = 15}, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "idx", type = 12, loc = AG_Loc.{line = 4, offset = 16}, loc2 = AG_Loc.{line = 4, offset = 17}, c = 33};
+  ns[35] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "cb", type = 20, loc = AG_Loc.{line = 6, offset = 21}};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns[34] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 35, b = 36};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 34};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 31};
+
+  // Generic templates ignored + concrete instances on chain
+  ns[50] = AG_Node.{kind = AG_TAG_PROC, name = "gen_t", flags = AG_F_GENERIC, next = 51};
+  ns[51] = AG_Node.{kind = AG_TAG_STRUCT, name = "GenS", flags = AG_F_GENERIC, next = 15};
+  ns[52] = AG_Node.{kind = AG_TAG_STRUCT, name = "GenS", origin = 51, type = 17, chain = 53};
+  ns[53] = AG_Node.{kind = AG_TAG_PROC, name = "gen_i", origin = 50, type = 1, b = 36};
+  ns[1] = AG_Node.{kind = AG_TAG_FILE, head = 50, chain = 52};
+
+  // Invariant & transaction_views queries
+  #assert !ETY_type_has_struct_invariant(ns[..], ts[..], 0) && !ETY_type_has_struct_invariant(ns[..], ts[..], 1) && !ETY_type_has_struct_invariant(ns[..], ts[..], 11) && !ETY_type_has_struct_invariant(ns[..], ts[..], 17) && !ETY_type_has_struct_invariant(ns[..], ts[..], 19);
+  #assert ETY_type_has_struct_invariant(ns[..], ts[..], 16) && ETY_type_has_struct_invariant(ns[..], ts[..], 24) && ETY_type_has_struct_invariant(ns[..], ts[..], 28) && ETY_type_has_struct_invariant(ns[..], ts[..], 32) && ETY_type_has_struct_invariant(ns[..], ts[..], 33);
+  #assert !ETY_transaction_views(ts[..], ns[..], 0) && !ETY_transaction_views(ts[..], ns[..], 1) && !ETY_transaction_views(ts[..], ns[..], 46) && !ETY_transaction_views(ts[..], ns[..], 21) && !ETY_transaction_views(ts[..], ns[..], 16);
+  #assert ETY_transaction_views(ts[..], ns[..], 20) && ETY_transaction_views(ts[..], ns[..], 23) && ETY_transaction_views(ts[..], ns[..], 25) && ETY_transaction_views(ts[..], ns[..], 28) && ETY_transaction_views(ts[..], ns[..], 19);
+  #assert !ETY_proc_checks_view_param_invariants(ns[..], ts[..], 25, 0);
+  #assert ETY_proc_checks_view_param_invariants(ns[..], ts[..], 25, 1);
+  #assert !ETY_proc_checks_view_param_invariants(ns[..], ts[..], 29, 0);
+  ts[22].length = 1;
+  #assert !ETY_proc_checks_view_param_invariants(ns[..], ts[..], 25, 1);
+  ts[22].length = 0;
+  ts[22].elem = 17;
+  #assert !ETY_proc_checks_view_param_invariants(ns[..], ts[..], 25, 1);
+  ts[22].elem = 16;
+  ns[28].name = "reads";
+  #assert !ETY_proc_checks_view_param_invariants(ns[..], ts[..], 25, 1);
+  ns[28].name = "all";
+  #assert ETY_proc_checks_view_param_invariants(ns[..], ts[..], 25, 1);
+  ns[25].flags = ns[25].flags | AG_F_PURE_DECL;
+  #assert !ETY_proc_checks_view_param_invariants(ns[..], ts[..], 25, 1);
+  ns[25].flags = AG_with_flag(ns[25].flags, AG_F_PURE_DECL, false);
+
+  // Collect decls & capacity overflows
+  procs: [8]int; structs: [8]int; enums: [8]int; unions: [8]int;
+  #assert !ETY_collect_file_decls(ns[0..<1], procs[..], structs[..], enums[..], unions[..]).overflow;
+  #assert ETY_collect_file_decls(ns[..], procs[0..<0], structs[..], enums[..], unions[..]).overflow;
+  #assert ETY_collect_file_decls(ns[..], procs[0..<3], structs[..], enums[..], unions[..]).overflow;
+  #assert ETY_collect_file_decls(ns[..], procs[..], structs[0..<0], enums[..], unions[..]).overflow;
+  #assert ETY_collect_file_decls(ns[..], procs[..], structs[0..<3], enums[..], unions[..]).overflow;
+  #assert ETY_collect_file_decls(ns[..], procs[..], structs[..], enums[0..<0], unions[..]).overflow;
+  #assert ETY_collect_file_decls(ns[..], procs[..], structs[..], enums[..], unions[0..<0]).overflow;
+  dc := ETY_collect_file_decls(ns[..], procs[..], structs[..], enums[..], unions[..]);
+  #assert !dc.overflow && dc.proc_count == 4 && dc.struct_count == 4 && dc.enum_count == 1 && dc.union_count == 2;
+  enums[1] = 64;
+  dc.enum_count = 2;
+
+  // Sorted helpers & collect_types capacity bounds
+  sset: [3]string;
+  #assert ETY_sorted_insert_sym(sset[..], 0, "m") == 1;
+  #assert ETY_sorted_insert_sym(sset[..], 1, "a") == 2;
+  #assert ETY_sorted_insert_sym(sset[..], 2, "z") == 3;
+  #assert ETY_sorted_insert_sym(sset[..], 3, "a") == 3 && ETY_sorted_insert_sym(sset[..], 3, "m") == 3 && ETY_sorted_insert_sym(sset[..], 3, "z") == 3;
+  #assert ETY_sorted_insert_sym(sset[..], 3, "q") == -1;
+  #assert sset[0] == "a" && sset[1] == "m" && sset[2] == "z";
+  #assert ETY_sorted_has_sym(sset[..], 3, "a") && ETY_sorted_has_sym(sset[..], 3, "z") && !ETY_sorted_has_sym(sset[..], 3, "0") && !ETY_sorted_has_sym(sset[..], 3, "zz");
+
+  sptr: [46]bool; sarr: [16]string; sview: [16]string; all_t: [32]int;
+  #assert ETY_collect_types(sc[..], ts[..], ns[..], structs[0..<dc.struct_count], enums[0..<dc.enum_count], unions[0..<dc.union_count], sptr[0..<10], sarr[..], sview[..], all_t[..]) == -1;
+  #assert ETY_collect_types(sc[..], ts[..], ns[..], structs[0..<dc.struct_count], enums[0..<dc.enum_count], unions[0..<dc.union_count], sptr[..], sarr[..], sview[..], all_t[0..<0]) == -1;
+  #assert ETY_collect_types(sc[..], ts[..], ns[..], structs[0..<0], enums[0..<dc.enum_count], unions[0..<dc.union_count], sptr[..], sarr[..], sview[..], all_t[0..<0]) == -1;
+  #assert ETY_collect_types(sc[..], ts[..], ns[..], structs[0..<0], enums[0..<0], unions[0..<dc.union_count], sptr[..], sarr[..], sview[..], all_t[0..<0]) == -1;
+  #assert ETY_collect_types(sc[..], ts[..], ns[..], structs[0..<0], enums[0..<0], unions[0..<0], sptr[..], sarr[..], sview[..], all_t[0..<0]) == -1;
+  #assert ETY_collect_types(sc[..], ts[..], ns[..], structs[0..<dc.struct_count], enums[0..<dc.enum_count], unions[0..<dc.union_count], sptr[..], sarr[0..<0], sview[..], all_t[..]) == -1;
+  #assert ETY_collect_types(sc[..], ts[..], ns[..], structs[0..<dc.struct_count], enums[0..<dc.enum_count], unions[0..<dc.union_count], sptr[..], sarr[..], sview[0..<0], all_t[..]) == -1;
+  tc := ETY_collect_types(sc[..], ts[..], ns[..], structs[0..<dc.struct_count], enums[0..<dc.enum_count], unions[0..<dc.union_count], sptr[..], sarr[..], sview[..], all_t[..]);
+  #assert tc == 15;
+
+  // TypeWriter non-header + layout_asserts + transaction_captures + view_helpers (host & bpf)
+  done_arr: [32]int; dptrs: [46]bool; dtags: [32]string;
+  tw: [1]ETY_TypeWriter;
+  tw[0] = ETY_TypeWriter.{done = done_arr[0..<1], done_ptrs = dptrs[..], done_tags = dtags[..]};
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 27);
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 16);
+  #assert tw[0].overflow;
+  for k: 0..<46 { dptrs[k] = false; }
+  tw[0] = ETY_TypeWriter.{done = done_arr[..], done_ptrs = dptrs[..], done_tags = dtags[0..<0]};
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 20);
+  #assert tw[0].overflow;
+
+  hhex: [64]u8;
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ETY_header_type_schema(out[..], sc[..], ts[..], ns[..], 1);
+  #assert cast(string)out[0].bytes[0..<out[0].len] == "14:coax-c-type-v15:other4:void1:01:1";
+  tmp[0].len = 3;
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ETY_put_header_type_def(out[..], sc[..], tmp[..], ts[..], ns[..], 18, "typedef struct coax_q2t_Box__x { uint8_t _; } coax_q2t_Box__x;\n");
+  #assert tmp[0].len == 3 && out[0].len > 40;
+
+  for k: 0..<46 { dptrs[k] = false; }
+  tw[0] = ETY_TypeWriter.{done = done_arr[..], done_ptrs = dptrs[..], done_tags = dtags[..]};
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ETY_tw_forward_structs(out[..], sc[..], ts[..], ns[..], structs[0..<dc.struct_count], unions[0..<dc.union_count]);
+  for i: 0..<tc { ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], all_t[i]); }
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 30);
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 31);
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 27);
+  ETY_tw_layout_asserts(tw[..], out[..], sc[..], ts[..], ns[..], structs[0..<dc.struct_count]);
+  tw_c := cast(string)out[0].bytes[0..<out[0].len];
+  #assert !tw[0].overflow && ETY_debug_source_hash(tw_c, hhex[..]) && cast(string)hhex[..] == "43c04b5d3e03bdfde72828d8127587a9a361f1f9802366c04b2dcaf8067b34d7";
+
+  tx_items: [16]ETY_TxCapItem;
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert !ETY_transaction_captures(out[..], sc[..], ts[..], ns[..], done_arr[0..<tw[0].done_count], tx_items[0..<1]);
+  tx_dup := [9]int.[19, 23, 28, 25, 20, 30, 22, 34, 31];
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_transaction_captures(out[..], sc[..], ts[..], ns[..], tx_dup[..], tx_items[..]);
+  tx_c := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ETY_debug_source_hash(tx_c, hhex[..]) && cast(string)hhex[..] == "51b5481b84cce5a1f9f5bb419a43b09fe95429f05e5d6d755cdaa9b340c3f07b";
+
+  // scan_coax_calls boundary (len 8 ignored vs len 9 kept + trailing ident without '(')
+  scan_s: [4]string;
+  #assert ETY_scan_coax_calls("123 coax_abc(x) coax_abcd(y) coax_abcd(z) coax_tail", scan_s[..]) == 1 && scan_s[0] == "coax_abcd";
+  #assert ETY_scan_coax_calls("coax_abcd(1) coax_efgh(2)", scan_s[0..<1]) == -1;
+
+  c_sc: [32]string; e_sc: [32]string;
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert !ETY_view_helpers(out[..], sc[..], ts[..], ns[..], true, "coax_elem_v_u8(v,0,1); coax_mkview_v_u8(d,1,0,1,1);", false, c_sc[0..<1], e_sc[..]);
+  #assert !ETY_view_helpers(out[..], sc[..], ts[..], ns[..], false, "", false, c_sc[..], e_sc[0..<1]);
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_view_helpers(out[..], sc[..], ts[..], ns[..], false, "", false, c_sc[..], e_sc[..]);
+  vh_all := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ETY_debug_source_hash(vh_all, hhex[..]) && cast(string)hhex[..] == "cd66cf979eab80e5c2b5bf65d7d027a61852c353833cd49ae9c96a1fde103b0c";
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_view_helpers(out[..], sc[..], ts[..], ns[..], true, "coax_elem_v_u8(v,0,1); coax_mkview_v_u8(d,1,0,1,1); coax_reslice_v_u8(v,0,1,1);", true, c_sc[..], e_sc[..]);
+  vh_bpf := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ETY_debug_source_hash(vh_bpf, hhex[..]) && cast(string)hhex[..] == "96b77c9f1cb1405e8a04b6e9bd611049bbcb3bfd4c0e589119e212c1c577fcf6";
+
+  // emit_header, layout_report, debug_source_hash, emit_debug_map
+  rch: [46]bool;
+  #assert !ETY_emit_header(out[..], sc[..], tmp[..], "lib.coax", ts[..], ns[..], procs[0..<dc.proc_count], structs[0..<dc.struct_count], unions[0..<dc.union_count], rch[0..<10], done_arr[..], dptrs[..], dtags[..]);
+  #assert !ETY_emit_header(out[..], sc[..], tmp[..], "lib.coax", ts[..], ns[..], procs[0..<dc.proc_count], structs[0..<dc.struct_count], unions[0..<dc.union_count], rch[..], done_arr[..], dptrs[0..<10], dtags[..]);
+  #assert !ETY_emit_header(out[..], sc[..], tmp[..], "lib.coax", ts[..], ns[..], procs[0..<dc.proc_count], structs[0..<dc.struct_count], unions[0..<dc.union_count], rch[..], done_arr[0..<1], dptrs[..], dtags[..]);
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_emit_header(out[..], sc[..], tmp[..], "lib.coax", ts[..], ns[..], procs[0..<dc.proc_count], structs[0..<dc.struct_count], unions[0..<dc.union_count], rch[..], done_arr[..], dptrs[..], dtags[..]);
+  hdr := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ETY_debug_source_hash(hdr, hhex[..]) && cast(string)hhex[..] == "540b0696f324578c323dfdb63399275a6c6394b4916e6dcc89956b718e51176d";
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_emit_header(out[..], sc[..], tmp[..], "nf.coax", ts[..], ns[..], procs[0..<2], structs[0..<dc.struct_count], unions[0..<dc.union_count], rch[..], done_arr[..], dptrs[..], dtags[..]);
+  hdr_nf := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ETY_debug_source_hash(hdr_nf, hhex[..]) && cast(string)hhex[..] == "ee21ff21018e2639faa9d175b863c039d508034b650ffc865b80b8bed868a116";
+
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_layout_report(out[..], sc[..], ts[..], ns[..], structs[0..<dc.struct_count], enums[0..<dc.enum_count], all_t[0..<tc]);
+  lay := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ETY_debug_source_hash(lay, hhex[..]) && cast(string)hhex[..] == "53fe2fd506b034334bf451d40759f1bb8352b33140cfe9a07581905cd691a3b0";
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_layout_report(out[..], sc[..], ts[..], ns[..], structs[0..<0], enums[0..<0], all_t[0..<0]);
+  #assert cast(string)out[0].bytes[0..<out[0].len] == "no structs or enums\n";
+
+  #assert ETY_debug_source_hash("abc", hhex[..]) && cast(string)hhex[..] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_emit_debug_map(out[..], sc[..], "fb.coax", "/n/fb.coax", units[..], gens[..], ts[..], ns[..], procs[0..<dc.proc_count]);
+  dm := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ETY_debug_source_hash(dm, hhex[..]) && cast(string)hhex[..] == "cb1896a653b2cf5c12a1e44fb1e3437bdd16be49edaddac903c3659b92bcc85d";
+}
+
+#test "ETY boundary, ordering, and overflow edges" #steps 50000000 {
+  units := [1]ERT_UnitRange.[ERT_UnitRange.{path = "z.coax", norm_abs_path = "/z.coax", begin = 30, end_offset = 30, first_line = 1}];
+  #assert ETY_unit_index_at(units[0..<0], 0) == -1;
+  gens := [1]ERT_GenRange.[ERT_GenRange.{start = 40, end_offset = 50, point_path = "g.coax", norm_abs_path = "/g.coax", point_line = 9}];
+  #assert ETY_source_point("f.coax", "/f.coax", units[..], gens[..], AG_Loc.{offset = 40, line = 1}).path == "g.coax";
+  #assert ETY_source_point("f.coax", "/f.coax", units[..], gens[..], AG_Loc.{offset = 50, line = 1}).path == "f.coax";
+  #assert ETY_source_point("f.coax", "/f.coax", units[..], gens[..], AG_Loc.{offset = 30, line = 2}).path == "z.coax";
+  bad_u := [1]ERT_UnitRange.[ERT_UnitRange.{path = "b.coax", norm_abs_path = "/b.coax", begin = 35, end_offset = 30, first_line = 1}];
+  #assert ETY_source_point("f.coax", "/f.coax", bad_u[..], gens[0..<0], AG_Loc.{offset = 30, line = 2}).path == "f.coax";
+
+  n2: [2]AG_Node;
+  n2[1] = AG_Node.{kind = AG_TAG_FILE, chain = 1};
+  p2: [2]int; s2: [2]int; e2: [2]int; u2: [2]int;
+  n2[1] = AG_Node.{kind = AG_TAG_FILE, head = 0};
+  #assert ETY_collect_file_decls(n2[..], p2[..], s2[..], e2[..], u2[..]).proc_count == 0;
+  n2p: [3]AG_Node;
+  n2p[1] = AG_Node.{kind = AG_TAG_FILE, head = 2};
+  n2p[2] = AG_Node.{kind = AG_TAG_PROC, name = "only"};
+  #assert ETY_collect_file_decls(n2p[..], p2[..], s2[..], e2[..], u2[..]).proc_count == 1;
+
+  ss: [4]string;
+  #assert ETY_sorted_insert_sym(ss[..], 0, "c") == 1;
+  #assert ETY_sorted_insert_sym(ss[..], 1, "b") == 2;
+  #assert ETY_sorted_insert_sym(ss[..], 2, "a") == 3;
+  #assert ss[0] == "a" && ss[1] == "b" && ss[2] == "c";
+
+  ts: [34]AG_Type;
+  ns: [64]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, alignment = 8, bits = 64, name = "int"};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 1, alignment = 1, bits = 8, name = "u8"};
+  // tid 16 IS an emitted composite sum (?u8) to test tid=16 lower bound in 16..<types.count!
+  ts[16] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 12, size = 8, alignment = 4, sum_payload_offset = 4, emitted_composite = true, name = "?u8"};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 12, length = 1, size = 16, alignment = 8, emitted_composite = true, name = "[] const u8"};
+  // ValS (18, has init + invariant), SubS (19), Holder (20: field0=[]SubS(21), field1=ValS(18)), ArrVal (22: [2]ValS), CarrierArr (23 -> [2]u8(24)), EnumE (25), UInv (26 -> ValS), UnreachedS (27), ArrElemS (28), [2]ArrElemS (29), OuterS (30 -> FieldElemS 31)
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 12, value = 5};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "v", type = 12, b = 2, field_index = 2};
+  ns[4] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 2};
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, name = "ValS", key = "2u8", origin = 1, type = 18, head = 3, contract_head = 4};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, size = 3, alignment = 1, decl = 5, name = "ValS(u8)"};
+
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "SubS", type = 19};
+  ts[19] = AG_Type.{kind = AG_KIND_STRUCT, size = 1, alignment = 1, decl = 6, name = "SubS"};
+  ts[21] = AG_Type.{kind = AG_KIND_VIEW, elem = 19, length = 0, size = 16, alignment = 8, name = "[]SubS"};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD, name = "sv", type = 21, field_index = 0, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_FIELD, name = "vs", type = 18, field_index = 16};
+  ns[9] = AG_Node.{kind = AG_TAG_STRUCT, name = "Holder2", type = 20, head = 7};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, size = 24, alignment = 8, decl = 9, name = "Holder2"};
+  ts[22] = AG_Type.{kind = AG_KIND_ARRAY, elem = 18, length = 2, size = 6, alignment = 1, name = "[2]ValS"};
+  ts[24] = AG_Type.{kind = AG_KIND_ARRAY, elem = 12, length = 2, size = 2, alignment = 1, name = "[2]u8"};
+  ts[23] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 24, size = 2, alignment = 1, name = "CarrierArr"};
+  ns[10] = AG_Node.{kind = AG_TAG_ENUM, name = "EnumE", type = 25, head = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_MEMBER, name = "E0", value = 0};
+  ts[25] = AG_Type.{kind = AG_KIND_ENUM, elem = 12, size = 1, alignment = 1, decl = 10, name = "EnumE"};
+  ns[12] = AG_Node.{kind = AG_TAG_UNION, name = "UInv", type = 26, head = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_VARIANT, name = "V", type = 18, value = 0};
+  ts[26] = AG_Type.{kind = AG_KIND_UNION, size = 8, alignment = 4, decl = 12, sum_payload_offset = 4, name = "UInv"};
+  ns[14] = AG_Node.{kind = AG_TAG_STRUCT, name = "UnreachedS", type = 27};
+  ts[27] = AG_Type.{kind = AG_KIND_STRUCT, size = 1, alignment = 1, decl = 14, name = "UnreachedS"};
+  ns[15] = AG_Node.{kind = AG_TAG_STRUCT, name = "ArrElemS", type = 28};
+  ts[28] = AG_Type.{kind = AG_KIND_STRUCT, size = 1, alignment = 1, decl = 15, name = "ArrElemS"};
+  ts[29] = AG_Type.{kind = AG_KIND_ARRAY, elem = 28, length = 2, size = 2, alignment = 1, name = "[2]ArrElemS"};
+  ns[16] = AG_Node.{kind = AG_TAG_STRUCT, name = "FieldElemS", type = 31};
+  ts[31] = AG_Type.{kind = AG_KIND_STRUCT, size = 1, alignment = 1, decl = 16, name = "FieldElemS"};
+  ns[17] = AG_Node.{kind = AG_TAG_FIELD, name = "fe", type = 31, field_index = 0};
+  ns[18] = AG_Node.{kind = AG_TAG_STRUCT, name = "OuterS", type = 30, head = 17};
+  ts[30] = AG_Type.{kind = AG_KIND_STRUCT, size = 1, alignment = 1, decl = 18, name = "OuterS"};
+
+  #assert ETY_type_has_struct_invariant(ns[..], ts[..], 26);
+
+  out_raw: [32768]u8; sc_raw: [32768]u8; tmp_raw: [220]u8; tiny_raw: [8]u8;
+  out: [1]ERT_Buf; sc: [1]ERT_Buf; tmp: [1]ERT_Buf; tiny: [1]ERT_Buf;
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; sc[0] = ERT_Buf.{bytes = sc_raw[..]}; tmp[0] = ERT_Buf.{bytes = tmp_raw[..]};
+
+  sptr: [34]bool; sarr: [8]string; sview: [8]string; all_t: [16]int;
+  tc := ETY_collect_types(sc[..], ts[..], ns[..], s2[0..<0], e2[0..<0], u2[0..<0], sptr[..], sarr[..], sview[..], all_t[..]);
+  #assert tc == 2 && all_t[0] == 16 && all_t[1] == 17;
+
+  // Isolated TypeWriter dependency ordering & tmp rewind under tight tmp_raw[220]
+  done_a: [16]int; dptrs: [34]bool; dtags: [16]string;
+  tw: [1]ETY_TypeWriter;
+  tw[0] = ETY_TypeWriter.{done = done_a[..], done_ptrs = dptrs[..], done_tags = dtags[..]};
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ETY_tw_forward_structs(out[..], sc[..], ts[..], ns[..], s2[0..<0], u2[0..<0]);
+  #assert ERT_find_from(cast(string)out[0].bytes[0..<out[0].len], "typedef struct coax_o_2_u8 coax_o_2_u8;\n", 0) == 0;
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 23); #assert tmp[0].len == 0;
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 29); #assert tmp[0].len == 0;
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 20); #assert tmp[0].len == 0;
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 22); #assert tmp[0].len == 0;
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 25); #assert tmp[0].len == 0;
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 25); #assert tmp[0].len == 0;
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 16); #assert tmp[0].len == 0;
+  ts[32] = AG_Type.{kind = AG_KIND_VIEW, elem = 26, length = 0, size = 16, alignment = 8, name = "[]UInv"};
+  ETY_tw_need(tw[..], out[..], sc[..], tmp[..], ts[..], ns[..], 32); #assert tmp[0].len == 0;
+  #assert tw[0].done_count == 12 && !tmp[0].overflow;
+  tw_iso := cast(string)out[0].bytes[0..<out[0].len];
+  p_vals := ERT_find_from(tw_iso, "struct coax_t_ValS__2u8", 0);
+  p_vsub := ERT_find_from(tw_iso, "coax_v_t_SubS;", 0);
+  p_a2v := ERT_find_from(tw_iso, "coax_a2_t_ValS__2u8;", 0);
+  p_ael := ERT_find_from(tw_iso, "struct coax_t_ArrElemS", 0);
+  p_a2ae := ERT_find_from(tw_iso, "coax_a2_t_ArrElemS;", 0);
+  #assert p_vals >= 0 && p_vsub > p_vals && p_a2v > p_vals && p_ael >= 0 && p_a2ae > p_ael && ERT_find_from(tw_iso, "coax_a2_u8;", 0) >= 0;
+  #assert ERT_find_from(tw_iso, "struct coax_t_SubS", 0) == -1;
+  p_en := ERT_find_from(tw_iso, "typedef uint8_t coax_t_EnumE;", 0);
+  #assert p_en >= 0 && ERT_find_from(tw_iso, "typedef uint8_t coax_t_EnumE;", p_en + 1) == -1;
+
+  // View helpers starting at index 0 + 9coax_ / a(coax_ + empty uses + dirty emitted_scratch + tid 16 view + overflow paths
+  scan2: [4]string;
+  #assert ETY_scan_coax_calls("9coax_abcd(x) a(coax_efgh(y))", scan2[..]) == 1 && scan2[0] == "coax_efgh";
+  c_sc: [8]string; e_sc: [8]string;
+  e_sc[0] = "rv_u8";
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_view_helpers(out[..], sc[..], ts[..], ns[..], true, "coax_string_of_bytes_readonly(x);", false, c_sc[..], e_sc[..]);
+  #assert cast(string)out[0].bytes[0..<out[0].len] == "static inline coax_string coax_string_of_bytes_readonly(coax_rv_u8 v) { coax_string s = {(const char *)v.data, v.count}; return s; }\n";
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_view_helpers(out[..], sc[..], ts[..], ns[..], true, "", false, c_sc[..], e_sc[..]) && out[0].len == 0;
+  ts_v16: [17]AG_Type;
+  ts_v16[12] = ts[12];
+  ts_v16[16] = AG_Type.{kind = AG_KIND_VIEW, elem = 12, length = 0, size = 16, alignment = 8, emitted_composite = true, name = "[]u8"};
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_view_helpers(out[..], sc[..], ts_v16[..], ns[..], true, "coax_string_of_bytes(v);", false, c_sc[..], e_sc[..]) && out[0].len > 0;
+  tiny[0] = ERT_Buf.{bytes = tiny_raw[..]};
+  #assert !ETY_view_helpers(tiny[..], sc[..], ts[..], ns[..], false, "", false, c_sc[..], e_sc[..]);
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; tiny[0] = ERT_Buf.{bytes = tiny_raw[..]};
+  #assert !ETY_view_helpers(out[..], tiny[..], ts[..], ns[..], false, "", false, c_sc[..], e_sc[..]);
+  // Result with view in variant 0 (ok) to test i=0 in sum transaction_captures!
+  ts[33] = AG_Type.{kind = AG_KIND_RESULT, elem = 21, sum_error = 19, size = 24, alignment = 8, sum_payload_offset = 8, name = "Result([]SubS,SubS)"};
+  tx_it: [4]ETY_TxCapItem; tx_d := [2]int.[21, 33];
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  #assert ETY_transaction_captures(out[..], sc[..], ts[..], ns[..], tx_d[..], tx_it[..]);
+  #assert ERT_find_from(cast(string)out[0].bytes[0..<out[0].len], "case 0: coax_tx_capture_v_t_SubS(tx,&value->payload.v0,line);", 0) >= 0;
+  tiny[0] = ERT_Buf.{bytes = tiny_raw[..]};
+  #assert !ETY_transaction_captures(tiny[..], sc[..], ts[..], ns[..], tx_d[..], tx_it[..]);
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; tiny[0] = ERT_Buf.{bytes = tiny_raw[..]};
+  #assert !ETY_transaction_captures(out[..], tiny[..], ts[..], ns[..], tx_d[..], tx_it[..]);
+
+  // Header reachability (array/view/struct-field), CHECK_UNIT exclusion, dirty rch, host_default at done[0], tight tmp_raw, overflow paths
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, name = "exp_ok", type = 18, flags = AG_F_FLAG, head = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 29, next = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 21, next = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_PARAM, name = "c", type = 30, next = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_PARAM, name = "d", type = 23};
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "chk_exp", type = 27, flags = AG_F_FLAG | AG_F_CHECK_UNIT};
+  h_procs := [2]int.[20, 25];
+  h_structs := [7]int.[5, 6, 14, 15, 16, 18, 9];
+  rch: [34]bool;
+  for k: 0..<34 { rch[k] = true; }
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; sc[0] = ERT_Buf.{bytes = sc_raw[..]}; tmp[0] = ERT_Buf.{bytes = tmp_raw[..]};
+  #assert ETY_emit_header(out[..], sc[..], tmp[..], "h.coax", ts[..], ns[..], h_procs[..], h_structs[..], u2[0..<0], rch[..], done_a[..], dptrs[..], dtags[..]) && tmp[0].len == 0;
+  hdr2 := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ERT_find_from(hdr2, "UnreachedS", 0) == -1 && ERT_find_from(hdr2, "Holder2", 0) == -1 && ERT_find_from(hdr2, "chk_exp", 0) == -1;
+  #assert ERT_find_from(hdr2, "typedef struct coax_o_2_u8 coax_o_2_u8;\n", 0) >= 0;
+  #assert ERT_find_from(hdr2, "struct coax_t_SubS {", 0) >= 0 && ERT_find_from(hdr2, "typedef struct coax_t_ArrElemS coax_t_ArrElemS;\n", 0) >= 0;
+  #assert ERT_find_from(hdr2, "typedef struct coax_t_FieldElemS coax_t_FieldElemS;\n", 0) >= 0 && ERT_find_from(hdr2, "void coax_default_t_ValS__2u8(", 0) >= 0;
+  tiny[0] = ERT_Buf.{bytes = tiny_raw[..]};
+  #assert !ETY_emit_header(tiny[..], sc[..], tmp[..], "h.coax", ts[..], ns[..], h_procs[..], h_structs[..], u2[0..<0], rch[..], done_a[..], dptrs[..], dtags[..]);
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; tiny[0] = ERT_Buf.{bytes = tiny_raw[..]};
+  #assert !ETY_emit_header(out[..], tiny[..], tmp[..], "h.coax", ts[..], ns[..], h_procs[..], h_structs[..], u2[0..<0], rch[..], done_a[..], dptrs[..], dtags[..]);
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; sc[0] = ERT_Buf.{bytes = sc_raw[..]}; tiny[0] = ERT_Buf.{bytes = tiny_raw[..]};
+  #assert !ETY_emit_header(out[..], sc[..], tiny[..], "h.coax", ts[..], ns[..], h_procs[..], h_structs[..], u2[0..<0], rch[..], done_a[..], dptrs[..], dtags[..]);
+
+  // Layout report without sums, origin=1, leading padding (foff=2), exact end (size=3==end_off), and overflow
+  l_structs := [1]int.[5]; l_all := [1]int.[18];
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; sc[0] = ERT_Buf.{bytes = sc_raw[..]};
+  #assert ETY_layout_report(out[..], sc[..], ts[..], ns[..], l_structs[..], e2[0..<0], l_all[..]);
+  #assert cast(string)out[0].bytes[0..<out[0].len] == "ValS(u8)  size 3  align 1\n       0     2  (padding)\n       2     1  v: u8\n";
+  tiny[0] = ERT_Buf.{bytes = tiny_raw[0..<1]};
+  #assert !ETY_layout_report(tiny[..], sc[..], ts[..], ns[..], l_structs[..], e2[0..<0], l_all[..]);
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; tiny[0] = ERT_Buf.{bytes = tiny_raw[0..<1]};
+  #assert !ETY_layout_report(out[..], tiny[..], ts[..], ns[..], l_structs[..], e2[0..<0], l_all[..]);
+
+  // Debug map: 1-char name2, if-else local, switch case binding at node 1 + case body local, and overflow
+  ns[1] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "b1", type = 12, loc = AG_Loc.{line = 5, offset = 30}};
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "el_loc", type = 11, loc = AG_Loc.{line = 3, offset = 30}};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_IF, d = 40, next = 42};
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c_loc", type = 11, loc = AG_Loc.{line = 6, offset = 30}};
+  ns[44] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 1, b = 43};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 44};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r", name2 = "i", type = 11, loc = AG_Loc.{line = 2, offset = 30}, loc2 = AG_Loc.{line = 2, offset = 30}, c = 47};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 41};
+  ns[46] = AG_Node.{kind = AG_TAG_PROC, name = "dm_fn", type = 1, b = 45, loc = AG_Loc.{line = 1, offset = 30}};
+  dm_p := [1]int.[46];
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; sc[0] = ERT_Buf.{bytes = sc_raw[..]};
+  #assert ETY_emit_debug_map(out[..], sc[..], "f.coax", "/f.coax", units[..], gens[0..<0], ts[..], ns[..], dm_p[..]);
+  dm2 := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ERT_find_from(dm2, "\"name\":\"i\"", 0) >= 0 && ERT_find_from(dm2, "\"name\":\"el_loc\"", 0) >= 0 && ERT_find_from(dm2, "\"name\":\"b1\"", 0) >= 0 && ERT_find_from(dm2, "\"name\":\"c_loc\"", 0) >= 0;
+  tiny[0] = ERT_Buf.{bytes = tiny_raw[0..<1]};
+  #assert !ETY_emit_debug_map(tiny[..], sc[..], "f.coax", "/f.coax", units[..], gens[0..<0], ts[..], ns[..], dm_p[..]);
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; tiny[0] = ERT_Buf.{bytes = tiny_raw[0..<1]};
+  #assert !ETY_emit_debug_map(out[..], tiny[..], "f.coax", "/f.coax", units[..], gens[0..<0], ts[..], ns[..], dm_p[..]);
+}

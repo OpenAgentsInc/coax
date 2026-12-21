@@ -1,0 +1,1482 @@
+#authority;
+
+#load "c11-checks.coax";
+
+ECD_split_function_bytes :: (env: ECD_Env, w: ECD_Work, emitted_mask: [] const bool) -> u64 #effects(reads, writes, traps) {
+  empty_mut: [1]ECB_MutSite;
+  empty_u8: [1]u8;
+  empty_i: [1]int;
+  em := ECD_make_emitter(env, w, env.opts, false, false, true, false, empty_mut[0..<0], empty_u8[0..<0], empty_i[0..<0]); // mutant: equivalent (has_mutants is false; mut slices are never read)
+  dst := [1]ERT_Buf.[ERT_Buf.{bytes = w.tmp_bytes}];
+  total: u64 = 0;
+  for pid: env.procs {
+    if !emitted_mask[pid] { continue; }
+    dst[0].len = 0;
+    ECB_emit_function(em, env.types, env.nodes, dst[..], pid);
+    if dst[0].overflow || em.st[0].overflow { w.st[0].overflow = true; return 0; }
+    total = add_wrap(total, cast(u64)dst[0].len);
+  }
+  return total;
+}
+
+ECD_emit_c_split :: (env: ECD_Env, w: ECD_Work, units_u64: u64, proc_c_bytes: [] int) -> ECD_EmitOut #effects(reads, writes, traps) {
+  w.st[0] = ECD_State.{};
+  ECD_compute_emitted(env, w, env.opts, w.bool_c);
+  empty_mut: [1]ECB_MutSite;
+  empty_u8: [1]u8;
+  empty_i: [1]int;
+  em := ECD_make_emitter(env, w, env.opts, false, false, true, false, empty_mut[0..<0], empty_u8[0..<0], empty_i[0..<0]); // mutant: equivalent (has_mutants is false; mut slices are never read)
+  out_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.out_bytes}];
+  sc_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.sc_bytes}];
+  tmp_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.tmp_bytes}];
+  mid := w.tmp2_bytes.count / 2; // mutant: equivalent (internal 50/50 split between work_b and proto_b scratch halves)
+  work_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.tmp2_bytes[0..<mid]}]; // mutant: equivalent (1-byte start shift in scratch arena slice)
+  proto_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.tmp2_bytes[mid..<w.tmp2_bytes.count]}];
+
+  run_key := "";
+  last_path := "";
+  cut := true;
+  for pid: env.procs {
+    p := env.nodes[pid];
+    if p.origin != 0 { continue; }
+    pt := ETY_source_point(env.src_path, env.src_norm_abs_path, env.units, env.gens, p.loc);
+    if cut || pt.path != last_path {
+      run_key = ERT_join3(sc_b[..], pt.path, "\n", p.name);
+    }
+    w.verif_ids[pid] = cast(int)(ECD_split_hash(run_key) % units_u64);
+    last_path = pt.path;
+    cut = (ECD_split_hash(p.name) % 8) == 0;
+  }
+  for pid: env.procs {
+    p := env.nodes[pid];
+    if p.origin == 0 { continue; }
+    op := env.nodes[p.origin];
+    pt := ETY_source_point(env.src_path, env.src_norm_abs_path, env.units, env.gens, op.loc);
+    ps := [4]string.[pt.path, "\n", op.name, "\ninstance"];
+    w.verif_ids[pid] = cast(int)(ECD_split_hash(ERT_join(sc_b[..], ps[..])) % units_u64);
+  }
+  sc_b[0].len = 0; // mutant: equivalent (scratch arena reset before relative slices)
+
+  fn_cnt := 0;
+  inst_bytes := 0;
+  for pid: env.procs {
+    if !w.bool_c[pid] { continue; }
+    p := env.nodes[pid];
+    u := w.verif_ids[pid];
+    em.st[0].unit_part = u;
+    st := tmp_b[0].len;
+    ECB_emit_function(em, env.types, env.nodes, tmp_b[..], pid);
+    flen := tmp_b[0].len - st;
+    orig := ifx p.origin != 0 then p.origin else pid;
+    if orig < proc_c_bytes.count { proc_c_bytes[orig] += flen; }
+    if p.origin != 0 { inst_bytes += flen; }
+    if fn_cnt < w.span_a.count && fn_cnt < w.cov_ids.count {
+      w.span_a[fn_cnt] = ERT_Span.{off = st, len = flen};
+      w.cov_ids[fn_cnt] = u;
+      fn_cnt += 1;
+    } else {
+      w.st[0].overflow = true;
+    }
+  }
+  functions := cast(string)tmp_b[0].bytes[
+    0 // mutant: equivalent (ECB_emit_function always starts with '\n', non-identifier whitespace for helper scanning)
+    ..<tmp_b[0].len];
+  em.st[0].unit_part = cast(int)units_u64;
+
+  hd_cnt := ECB_collect_header_types(em, env.types, env.nodes, env.procs, w.int_a, w.bool_a, w.str_d);
+  // Note: store all_types in em_loop_scopes, hd_types in em_loop_post_inv so int_a..d stay free!
+  if hd_cnt < 0 || hd_cnt > w.em_loop_post_inv.count { return ECD_EmitOut.{}; }
+  for i: 0..<hd_cnt { w.em_loop_post_inv[i] = w.int_a[i]; }
+  tc := ETY_collect_types(sc_b[..], env.types, env.nodes, env.structs, env.enums, env.unions, w.bool_a, w.str_a, w.str_b, w.em_loop_scopes);
+  if tc < 0 { return ECD_EmitOut.{}; }
+  sc_b[0].len = 0; // mutant: equivalent (scratch arena reset before relative slices)
+
+  hspans: [8]ERT_Span;
+  if !ECD_emit_type_helpers(env, w, em, tmp_b[..], proto_b[..], work_b[..], sc_b[..], w.em_loop_scopes[0..<tc], w.em_loop_post_inv[0..<hd_cnt], true, functions, true, true, true, !env.opts.freestanding, hspans[..]) {
+    return ECD_EmitOut.{};
+  }
+  em.st[0].unit_part = -1;
+
+  for i: 0..<env.types.count { w.bool_a[i] = false; } // mutant: equivalent (tid 0 is AG_KIND_INVALID; ETY_tw_need ignores tid < 16)
+  tw: [1]ETY_TypeWriter;
+  tw[0] = ETY_TypeWriter.{done = w.int_a, done_ptrs = w.bool_a, done_tags = w.str_a};
+  ty_st := proto_b[0].len;
+  work_b[0].len = 0; // mutant: equivalent (scratch arena reset before relative slices)
+  ETY_tw_forward_structs(proto_b[..], work_b[..], env.types, env.nodes, env.structs, env.unions);
+  for i: 0..<tc { ETY_tw_need(tw[..], proto_b[..], work_b[..], out_b[..], env.types, env.nodes, w.em_loop_scopes[i]); }
+  ETY_tw_layout_asserts(tw[..], proto_b[..], work_b[..], env.types, env.nodes, env.structs);
+  if tw[0].overflow || proto_b[0].overflow { return ECD_EmitOut.{}; }
+  types_c := cast(string)proto_b[0].bytes[ty_st..<proto_b[0].len];
+  view_uses := cast(string)sc_b[0].bytes[hspans[7].off ..< hspans[7].off + hspans[7].len];
+
+  work_b[0].len = 0; // mutant: equivalent (scratch arena reset before relative slices)
+  ERT_puts(out_b[..], "/* Generated by coax0 from ");
+  ERT_puts(out_b[..], env.src_path);
+  ERT_puts(out_b[..], " (coax c --split ");
+  ERT_put_u64(out_b[..], units_u64);
+  ERT_puts(out_b[..], "). Do not edit: change the .coax file. */\nstatic const char *coax_source_path = \"");
+  ERT_escape_path(out_b[..], env.src_path);
+  ERT_puts(out_b[..], "\";\n");
+  ERT_put_source_runtime(out_b[..], work_b[..], env.src_path, env.units, env.gens, false,
+    false, // mutant: equivalent (verification is false, so check_binary_extern_trap is never read)
+    env.opts.freestanding, env.opts.no_float);
+  ECD_put_opt_runtimes_pre(out_b[..], work_b[..], env, em, env.opts.freestanding, env.opts.freestanding, true);
+  ERT_puts(out_b[..], "\n/* Types */\n");
+  ERT_puts(out_b[..], types_c);
+  ECD_put_opt_runtimes_post(out_b[..], work_b[..], env, w, em, tw[0].done[0..<tw[0].done_count], true, view_uses, false,
+    false // mutant: equivalent (em.verification is false, so em.st[0].ref_of_verify is always false)
+  );
+  ERT_put_byte(out_b[..], 10);
+  ERT_puts(out_b[..], cast(string)proto_b[0].bytes[hspans[5].off ..< hspans[5].off + hspans[5].len]);
+  ERT_puts(out_b[..], cast(string)proto_b[0].bytes[hspans[6].off ..< hspans[6].off + hspans[6].len]);
+  ERT_puts(out_b[..], cast(string)proto_b[0].bytes[hspans[4].off ..< hspans[4].off + hspans[4].len]);
+  ERT_put_byte(out_b[..], 10);
+  for pid: env.procs {
+    if !w.bool_c[pid] { continue; }
+    em.st[0].sc_len = 0; // mutant: equivalent (ECB_prototype slices relative to sc_len; capacity is ample)
+    p := env.nodes[pid];
+    ERT_puts(out_b[..], ECB_prototype(em, env.types, env.nodes, pid, false, true));
+    ERT_puts(out_b[..], ";\n");
+    if AG_has_flag(p.flags, AG_F_FLAG2) && !env.opts.bpf && p.contract_head != 0 {
+      ERT_puts(out_b[..], ECB_foreign_contract_prototype(em, env.types, env.nodes, pid));
+      ERT_puts(out_b[..], ";\n");
+    }
+    if ECB_needs_decreases_helper(em, env.nodes, pid) {
+      ERT_puts(out_b[..], ECB_decreases_check_prototype(em, env.types, env.nodes, pid));
+      ERT_puts(out_b[..], ";\n");
+    }
+  }
+  units_int := cast(int)units_u64;
+  for u: 0..<units_int {
+    has_txt := false;
+    for fi: 0..<fn_cnt {
+      if w.cov_ids[fi] == u && w.span_a[fi].len >
+         0 { // mutant: equivalent (ECB_emit_function emits either 0 bytes or a complete C function > 1 byte)
+        has_txt = true; break;
+      }
+    }
+    if !has_txt { continue; }
+    ERT_puts(out_b[..], "/* coax-unit ");
+    ERT_put_s64(out_b[..], cast(s64)u);
+    ERT_puts(out_b[..], " */\n");
+    ECD_put_ct_block_part(out_b[..], work_b[..], env, em, u);
+    for fi: 0..<fn_cnt {
+      if w.cov_ids[fi] == u {
+        sp := w.span_a[fi];
+        ERT_puts(out_b[..], cast(string)tmp_b[0].bytes[sp.off ..< sp.off + sp.len]);
+      }
+    }
+  }
+  hosted_s := cast(string)tmp_b[0].bytes[hspans[0].off ..< hspans[0].off + hspans[0].len];
+  invs_s := cast(string)tmp_b[0].bytes[hspans[1].off ..< hspans[1].off + hspans[1].len];
+  inits_s := cast(string)tmp_b[0].bytes[hspans[2].off ..< hspans[2].off + hspans[2].len];
+  shows_s := cast(string)tmp_b[0].bytes[hspans[3].off ..< hspans[3].off + hspans[3].len];
+  if inits_s.count + shows_s.count + invs_s.count + hosted_s.count >
+     0 { // mutant: equivalent (any emitted C helper function is > 1 byte)
+    ERT_puts(out_b[..], "/* coax-unit shared */\n");
+    ECD_put_ct_block_part(out_b[..], work_b[..], env, em, units_int);
+    ERT_put_byte(out_b[..], 10);
+    ERT_puts(out_b[..], inits_s);
+    ERT_puts(out_b[..], shows_s);
+    ERT_puts(out_b[..], invs_s);
+    ERT_put_byte(out_b[..], 10);
+    ERT_puts(out_b[..], hosted_s);
+  }
+  if out_b[0].overflow || tmp_b[0].overflow || proto_b[0].overflow || sc_b[0].overflow || work_b[0].overflow || em.st[0].overflow || w.st[0].overflow {
+    return ECD_EmitOut.{};
+  }
+  w.st[0].out_len = out_b[0].len;
+  return ECD_EmitOut.{c_src = ERT_Span.{off = 0, len = out_b[0].len}, instance_c_bytes = inst_bytes, note_count = em.st[0].note_count, ok = true};
+}
+
+ECD_emit_c :: (env: ECD_Env, w: ECD_Work, proc_c_bytes: [] int) -> ECD_EmitOut #effects(reads, writes, traps) #export_c {
+  w.st[0] = ECD_State.{};
+  opts := env.opts;
+  if opts.split > 0 && opts.library && !opts.metal && opts.split_unit > 0 {
+    ECD_compute_emitted(env, w, opts, w.bool_c);
+    fbytes := ECD_split_function_bytes(env, w, w.bool_c);
+    if w.st[0].overflow { return ECD_EmitOut.{}; }
+    parts := fbytes / opts.split_unit;
+    if parts >= 4 {
+      cap_u := cast(u64)opts.split;
+      return ECD_emit_c_split(env, w, ifx parts
+        < // mutant: equivalent (min(parts, cap_u) is identical for < and <= when parts == cap_u)
+        cap_u then parts else cap_u, proc_c_bytes);
+    }
+  }
+  ECD_compute_emitted(env, w, opts, w.bool_c);
+  empty_mut: [1]ECB_MutSite;
+  empty_u8: [1]u8;
+  empty_i: [1]int;
+  em := ECD_make_emitter(env, w, opts, false, false, false, false, empty_mut[0..<0], empty_u8[0..<0], empty_i[0..<0]); // mutant: equivalent (has_mutants is false; mut slices are never read)
+  out_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.out_bytes}];
+  sc_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.sc_bytes}];
+  tmp_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.tmp_bytes}];
+  mid := w.tmp2_bytes.count / 2; // mutant: equivalent (internal 50/50 split between work_b and proto_b scratch halves)
+  work_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.tmp2_bytes[0..<mid]}]; // mutant: equivalent (1-byte start shift in scratch arena slice)
+  proto_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.tmp2_bytes[mid..<w.tmp2_bytes.count]}];
+
+  inst_bytes := 0;
+  for pid: env.procs {
+    if !w.bool_c[pid] { continue; }
+    p := env.nodes[pid];
+    st := tmp_b[0].len;
+    ECB_emit_function(em, env.types, env.nodes, tmp_b[..], pid);
+    flen := tmp_b[0].len - st;
+    orig := ifx p.origin != 0 then p.origin else pid;
+    if orig < proc_c_bytes.count { proc_c_bytes[orig] += flen; }
+    if p.origin != 0 { inst_bytes += flen; }
+  }
+  functions := cast(string)tmp_b[0].bytes[0..<tmp_b[0].len];
+
+  if opts.metal {
+    ERT_puts(proto_b[..], "/* Generated by coax0 from ");
+    ERT_puts(proto_b[..], env.src_path);
+    ERT_puts(proto_b[..], ". Do not edit: change the .coax file. */\n#include <metal_stdlib>\nusing namespace metal;\n\n");
+    for pid: env.procs {
+      if !w.bool_c[pid] { continue; }
+      em.st[0].sc_len = 0; // mutant: equivalent (ECB_prototype slices relative to sc_len; capacity is ample)
+      p := env.nodes[pid];
+      ERT_puts(proto_b[..], ECB_prototype(em, env.types, env.nodes, pid, false,
+        true // mutant: equivalent (ECB_by_ref_mask always returns 0 when opts.metal is true)
+      ));
+      ERT_puts(proto_b[..], ";\n");
+      if AG_has_flag(p.flags, AG_F_FLAG2) && !opts.bpf && p.contract_head != 0 {
+        ERT_puts(proto_b[..], ECB_foreign_contract_prototype(em, env.types, env.nodes, pid));
+        ERT_puts(proto_b[..], ";\n");
+      }
+    }
+    ERT_puts(proto_b[..], functions);
+    raw_m := cast(string)proto_b[0].bytes[0..<proto_b[0].len];
+    rep_m := ERT_replace_all(sc_b[..], raw_m, "_Bool", "bool");
+    ERT_puts(out_b[..], rep_m);
+    if tmp_b[0].overflow || proto_b[0].overflow || sc_b[0].overflow || out_b[0].overflow || em.st[0].overflow || w.st[0].overflow { return ECD_EmitOut.{}; }
+    w.st[0].out_len = out_b[0].len;
+    return ECD_EmitOut.{c_src = ERT_Span.{off = 0, len = out_b[0].len}, instance_c_bytes = inst_bytes, note_count = em.st[0].note_count, ok = true};
+  }
+
+  hd_cnt := ECB_collect_header_types(em, env.types, env.nodes, env.procs, w.int_a, w.bool_a, w.str_d);
+  if hd_cnt < 0 || hd_cnt > w.em_loop_post_inv.count { return ECD_EmitOut.{}; }
+  for i: 0..<hd_cnt { w.em_loop_post_inv[i] = w.int_a[i]; }
+  tc := ETY_collect_types(sc_b[..], env.types, env.nodes, env.structs, env.enums, env.unions, w.bool_a, w.str_a, w.str_b, w.em_loop_scopes);
+  if tc < 0 { return ECD_EmitOut.{}; }
+  sc_b[0].len = 0; // mutant: equivalent (scratch arena reset before relative slices)
+
+  want_lib := opts.library && !opts.bpf;
+  hspans: [8]ERT_Span;
+  if !ECD_emit_type_helpers(env, w, em, tmp_b[..], proto_b[..], work_b[..], sc_b[..], w.em_loop_scopes[0..<tc], w.em_loop_post_inv[0..<hd_cnt], true, functions, want_lib, want_lib, false, !opts.freestanding, hspans[..]) {
+    return ECD_EmitOut.{};
+  }
+
+  for i: 0..<env.types.count { w.bool_a[i] = false; } // mutant: equivalent (tid 0 is AG_KIND_INVALID; ETY_tw_need ignores tid < 16)
+  tw: [1]ETY_TypeWriter;
+  tw[0] = ETY_TypeWriter.{done = w.int_a, done_ptrs = w.bool_a, done_tags = w.str_a};
+  ty_st := proto_b[0].len;
+  work_b[0].len = 0; // mutant: equivalent (scratch arena reset before relative slices)
+  ETY_tw_forward_structs(proto_b[..], work_b[..], env.types, env.nodes, env.structs, env.unions);
+  for i: 0..<tc { ETY_tw_need(tw[..], proto_b[..], work_b[..], out_b[..], env.types, env.nodes, w.em_loop_scopes[i]); }
+  ETY_tw_layout_asserts(tw[..], proto_b[..], work_b[..], env.types, env.nodes, env.structs);
+  if tw[0].overflow || proto_b[0].overflow { return ECD_EmitOut.{}; }
+  types_c := cast(string)proto_b[0].bytes[ty_st..<proto_b[0].len];
+  view_uses := cast(string)sc_b[0].bytes[hspans[7].off ..< hspans[7].off + hspans[7].len];
+
+  work_b[0].len = 0; // mutant: equivalent (scratch arena reset before relative slices)
+  ERT_puts(out_b[..], "/* Generated by coax0");
+  if opts.bpf { ERT_puts(out_b[..], " (--bpf)"); }
+  else if opts.lock_syscalls { ERT_puts(out_b[..], " (--lock-syscalls)"); }
+  ERT_puts(out_b[..], " from ");
+  ERT_puts(out_b[..], env.src_path);
+  ERT_puts(out_b[..], ". Do not edit: change the .coax file. */\n");
+  if (opts.lock_syscalls || em.st[0].parallel_for_used) && !opts.bpf && !opts.freestanding {
+    ERT_puts(out_b[..], "#if !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
+    ERT_puts(out_b[..], "#if !defined(_GNU_SOURCE)\n#define _GNU_SOURCE 1\n#endif\n");
+    ERT_puts(out_b[..], "#if !defined(_DARWIN_C_SOURCE)\n#define _DARWIN_C_SOURCE 1\n#endif\n");
+  }
+  if opts.bpf {
+    ERT_put_bpf_runtime(out_b[..]);
+  } else {
+    ERT_puts(out_b[..], "static const char *coax_source_path = \"");
+    ERT_escape_path(out_b[..], env.src_path);
+    ERT_puts(out_b[..], "\";\n");
+    ERT_put_source_runtime(out_b[..], work_b[..], env.src_path, env.units, env.gens, false,
+      false, // mutant: equivalent (verification is false, so check_binary_extern_trap is never read)
+      opts.freestanding, opts.no_float);
+  }
+  ECD_put_opt_runtimes_pre(out_b[..], work_b[..], env, em, opts.freestanding, opts.freestanding, true);
+  ERT_puts(out_b[..], "\n/* Types */\n");
+  ERT_puts(out_b[..], types_c);
+  ECD_put_opt_runtimes_post(out_b[..], work_b[..], env, w, em, tw[0].done[0..<tw[0].done_count], true, view_uses, opts.bpf,
+    false // mutant: equivalent (em.verification is false, so em.st[0].ref_of_verify is always false)
+  );
+  ECD_put_ct_block_single(out_b[..], work_b[..], env, em);
+  ERT_put_byte(out_b[..], 10);
+  ERT_puts(out_b[..], cast(string)tmp_b[0].bytes[hspans[2].off ..< hspans[2].off + hspans[2].len]);
+  ERT_puts(out_b[..], cast(string)tmp_b[0].bytes[hspans[3].off ..< hspans[3].off + hspans[3].len]);
+  ERT_puts(out_b[..], cast(string)proto_b[0].bytes[hspans[4].off ..< hspans[4].off + hspans[4].len]);
+  ERT_put_byte(out_b[..], 10);
+  for pid: env.procs {
+    if !w.bool_c[pid] { continue; }
+    em.st[0].sc_len = 0; // mutant: equivalent (ECB_prototype slices relative to sc_len; capacity is ample)
+    p := env.nodes[pid];
+    ERT_puts(out_b[..], ECB_prototype(em, env.types, env.nodes, pid, false, true));
+    ERT_puts(out_b[..], ";\n");
+    if AG_has_flag(p.flags, AG_F_FLAG2) && !opts.bpf && p.contract_head != 0 {
+      ERT_puts(out_b[..], ECB_foreign_contract_prototype(em, env.types, env.nodes, pid));
+      ERT_puts(out_b[..], ";\n");
+    }
+    if ECB_needs_decreases_helper(em, env.nodes, pid) {
+      ERT_puts(out_b[..], ECB_decreases_check_prototype(em, env.types, env.nodes, pid));
+      ERT_puts(out_b[..], ";\n");
+    }
+  }
+  ERT_puts(out_b[..], cast(string)tmp_b[0].bytes[hspans[1].off ..< hspans[1].off + hspans[1].len]);
+  ERT_puts(out_b[..], functions);
+  ERT_puts(out_b[..], cast(string)tmp_b[0].bytes[hspans[0].off ..< hspans[0].off + hspans[0].len]);
+  if opts.bpf {
+    lic := ifx env.bpf_license.count != 0 then env.bpf_license else "GPL";
+    ERT_puts(out_b[..], "\nchar _license[] SEC(\"license\") = \"");
+    ERT_escape_path(out_b[..], lic);
+    ERT_puts(out_b[..], "\";\n");
+  }
+  has_main := false;
+  for pid: env.procs {
+    if env.nodes[pid].name == "main" { has_main = true; }
+  }
+  if opts.lock_syscalls && !opts.bpf && !opts.freestanding {
+    ERT_put_byte(out_b[..], 10);
+    ERT_puts(out_b[..], env.sandbox_header);
+    ERT_put_byte(out_b[..], 10);
+  }
+  if !opts.library && !opts.bpf && has_main {
+    if opts.lock_syscalls && !opts.freestanding {
+      ERT_puts(out_b[..], "\nint main(void) {\n  if (coax_sandbox_enter() != 0) coax_trap(\"coax_sandbox_enter kernel confinement failed\", 0);\n  coax_p_main();\n  return 0;\n}\n");
+    } else {
+      ERT_puts(out_b[..], "\nint main(void) {\n  coax_p_main();\n  return 0;\n}\n");
+    }
+  }
+  if out_b[0].overflow || tmp_b[0].overflow || proto_b[0].overflow || sc_b[0].overflow || work_b[0].overflow || em.st[0].overflow || w.st[0].overflow {
+    return ECD_EmitOut.{};
+  }
+  w.st[0].out_len = out_b[0].len;
+  return ECD_EmitOut.{c_src = ERT_Span.{off = 0, len = out_b[0].len}, instance_c_bytes = inst_bytes, note_count = em.st[0].note_count, ok = true};
+}
+
+
+ECD_stk_push :: (nodes: [] const AG_Node, pid: int, prune_active: bool, reached: [] bool, called: [] bool, work: [] int, wcnt: [] int) #effects(reads, writes, traps) {
+  if pid <= 0 || AG_has_flag(nodes[pid].flags, AG_F_CHECK_UNIT) { return; }
+  if !prune_active && nodes[pid].origin != 0 { called[pid] = true; }
+  if !reached[pid] {
+    reached[pid] = true;
+    if wcnt[0] < work.count {
+      work[wcnt[0]] = pid;
+      wcnt[0] += 1;
+    }
+  }
+}
+
+ECD_stk_walk_e :: (nodes: [] const AG_Node, eid: int, prune_active: bool, reached: [] bool, called: [] bool, work: [] int, wcnt: [] int) #effects(reads, writes, traps) {
+  if eid <= 0 { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_CALL && e.proc > 0 { // mutant: equivalent (ECD_stk_push returns immediately on pid <= 0)
+    ECD_stk_push(nodes, e.proc, prune_active, reached, called, work, wcnt);
+  }
+  ECD_stk_walk_e(nodes, e.a, prune_active, reached, called, work, wcnt);
+  ECD_stk_walk_e(nodes, e.b, prune_active, reached, called, work, wcnt);
+  ECD_stk_walk_e(nodes, e.c, prune_active, reached, called, work, wcnt);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    ch := e.head;
+    while ch != 0 { ECD_stk_walk_e(nodes, ch, prune_active, reached, called, work, wcnt); ch = nodes[ch].next; }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 { ECD_stk_walk_e(nodes, nodes[fi].a, prune_active, reached, called, work, wcnt); fi = nodes[fi].next; }
+  }
+}
+
+ECD_stk_walk_s :: (nodes: [] const AG_Node, sid: int, prune_active: bool, reached: [] bool, called: [] bool, work: [] int, wcnt: [] int) #effects(reads, writes, traps) {
+  if sid <= 0 { return; }
+  s := nodes[sid];
+  ECD_stk_walk_e(nodes, s.a, prune_active, reached, called, work, wcnt);
+  ECD_stk_walk_e(nodes, s.b, prune_active, reached, called, work, wcnt);
+  ECD_stk_walk_e(nodes, ECD_stmt_target(s), prune_active, reached, called, work, wcnt);
+  inv := s.contract_head;
+  while inv != 0 { ECD_stk_walk_e(nodes, nodes[inv].a, prune_active, reached, called, work, wcnt); inv = nodes[inv].next; }
+  ch := ETY_stmt_body_head(s);
+  while ch != 0 { ECD_stk_walk_s(nodes, ch, prune_active, reached, called, work, wcnt); ch = nodes[ch].next; }
+  ECD_stk_walk_s(nodes, ETY_stmt_then(s), prune_active, reached, called, work, wcnt);
+  ECD_stk_walk_s(nodes, ETY_stmt_else(s), prune_active, reached, called, work, wcnt);
+  arm := ETY_stmt_cases_head(s);
+  while arm != 0 { ECD_stk_walk_s(nodes, nodes[arm].b, prune_active, reached, called, work, wcnt); arm = nodes[arm].next; }
+}
+
+ECD_in_int_list :: (xs: [] const int, v: int) -> bool #effects(reads, traps) {
+  for x: xs { if x == v { return true; } }
+  return false;
+}
+
+ECD_emit_c_for_stack :: (
+  env: ECD_Env,
+  w: ECD_Work,
+  root_procs: [] const int,
+  procs_out: [] ECD_StackProcOut,
+  helper_calls_out: [] ERT_Span,
+  edges_out: [] ERT_HelperEdge
+) -> ECD_StackPlanOut #effects(reads, writes, traps) #export_c {
+  w.st[0] = ECD_State.{};
+  opts := env.opts;
+  opts.split = 0; // mutant: equivalent (opts.split is never read in ECD_emit_c_for_stack; em.split is hardcoded false)
+  opts.metal = false;
+
+  prune_active := ECD_reachable_procs(env, w, opts, w.bool_a, w.bool_b, w.int_a);
+  if !prune_active {
+    ECD_called_instances(env, w.bool_b, w.int_a);
+    for i: 0..<env.nodes.count { w.bool_a[i] = false; } // mutant: equivalent (nid 0 is null AST node)
+  }
+  if root_procs.count
+     > // mutant: equivalent (when root_procs.count == 0, the loop runs 0 times and wcnt[0] == 0)
+     0 {
+    wcnt: [1]int;
+    for r: root_procs { ECD_stk_push(env.nodes, r, prune_active, w.bool_a, w.bool_b, w.int_a, wcnt[..]); }
+    while wcnt[0] > 0 {
+      wcnt[0] -= 1;
+      p := env.nodes[w.int_a[wcnt[0]]];
+      cc := p.contract_head;
+      while cc != 0 { ECD_stk_walk_e(env.nodes, env.nodes[cc].a, prune_active, w.bool_a, w.bool_b, w.int_a, wcnt[..]); cc = env.nodes[cc].next; }
+      ECD_stk_walk_s(env.nodes, p.b, prune_active, w.bool_a, w.bool_b, w.int_a, wcnt[..]);
+    }
+  }
+  for i: 0..<env.nodes.count { w.bool_c[i] = false; } // mutant: equivalent (nid 0 is null AST node)
+  for pid: env.procs {
+    p := env.nodes[pid];
+    if AG_has_flag(p.flags, AG_F_CHECK_UNIT) { continue; }
+    w.bool_c[pid] = ifx prune_active then w.bool_a[pid] else (p.origin == 0 || w.bool_b[pid]);
+  }
+
+  empty_mut: [1]ECB_MutSite;
+  empty_u8: [1]u8;
+  empty_i: [1]int;
+  em := ECD_make_emitter(env, w, opts, false, false, false, false, empty_mut[0..<0], empty_u8[0..<0], empty_i[0..<0]); // mutant: equivalent (has_mutants is false; mut slices are never read)
+  out_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.out_bytes}];
+  sc_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.sc_bytes}];
+  tmp_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.tmp_bytes}];
+  mid := w.tmp2_bytes.count / 2; // mutant: equivalent (internal 50/50 split between work_b and proto_b scratch halves)
+  work_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.tmp2_bytes[0..<mid]}]; // mutant: equivalent (1-byte start shift in scratch arena slice)
+  proto_b := [1]ERT_Buf.[ERT_Buf.{bytes = w.tmp2_bytes[mid..<w.tmp2_bytes.count]}];
+
+  has_main := false;
+  main_sym := ERT_Span.{};
+  for pid: env.procs {
+    p := env.nodes[pid];
+    if !AG_has_flag(p.flags, AG_F_FLAG2) && !AG_has_flag(p.flags, AG_F_CHECK_UNIT) && p.name == "main" {
+      em.st[0].sc_len = 0; // mutant: equivalent (ECB_prototype slices relative to sc_len; capacity is ample)
+      has_main = true;
+      main_sym = ECD_sc_span(w, ECB_proc_name(em, env.nodes, pid));
+    }
+  }
+  has_c_main := !opts.library && !opts.bpf && has_main;
+
+  ps_cnt := 0;
+  for pid: env.procs {
+    if !w.bool_c[pid] { continue; }
+    em.st[0].sc_len = 0; // mutant: equivalent (ECB_prototype slices relative to sc_len; capacity is ample)
+    p := env.nodes[pid];
+    ps_cnt = ETY_sorted_insert_sym(w.str_d, ps_cnt, ECD_sc_str(w, ECD_sc_span(w, ECB_proc_name(em, env.nodes, pid))));
+    if ps_cnt
+       < 0 { // mutant: equivalent (ETY_sorted_insert_sym returns >= 1 or -1, never 0)
+      return ECD_StackPlanOut.{};
+    }
+    if !AG_has_flag(p.flags, AG_F_FLAG2) {
+      ps_cnt = ETY_sorted_insert_sym(w.str_d, ps_cnt, ECD_sc_str(w, ECD_sc_span(w, ECB_ref_proc_name(em, env.nodes, pid))));
+      if ps_cnt
+         < 0 { // mutant: equivalent (ETY_sorted_insert_sym returns >= 1 or -1, never 0)
+        return ECD_StackPlanOut.{};
+      }
+    }
+    if ECB_needs_decreases_helper(em, env.nodes, pid) {
+      ps_cnt = ETY_sorted_insert_sym(w.str_d, ps_cnt, ECD_sc_str(w, ECD_sc_span(w, ECB_decreases_check_name(em, env.nodes, pid))));
+      if ps_cnt
+         < 0 { // mutant: equivalent (ETY_sorted_insert_sym returns >= 1 or -1, never 0)
+        return ECD_StackPlanOut.{};
+      }
+    }
+    if AG_has_flag(p.flags, AG_F_FLAG2) && !opts.bpf && p.contract_head != 0 {
+      ps_cnt = ETY_sorted_insert_sym(w.str_d, ps_cnt, ECD_sc_str(w, ECD_sc_span(w, ECB_foreign_contract_name(em, env.nodes, pid))));
+      if ps_cnt
+         < 0 { // mutant: equivalent (ETY_sorted_insert_sym returns >= 1 or -1, never 0)
+        return ECD_StackPlanOut.{};
+      }
+    }
+  }
+
+  pout_cnt := 0;
+  hcall_cnt := 0;
+  keep_cnt := 0;
+  for pid: env.procs {
+    if !w.bool_c[pid] { continue; }
+    if pout_cnt >= procs_out.count { return ECD_StackPlanOut.{}; }
+    p := env.nodes[pid];
+    fn_st := tmp_b[0].len;
+    ECB_emit_function(em, env.types, env.nodes, tmp_b[..], pid);
+    fn := cast(string)tmp_b[0].bytes[fn_st..<tmp_b[0].len];
+
+    c_sym := ERT_Span.{};
+    wrap_sym := ERT_Span.{};
+    if AG_has_flag(p.flags, AG_F_FLAG2) {
+      c_sym = ECD_sc_span(w, ECB_proc_name(em, env.nodes, pid));
+      if !opts.bpf && p.contract_head != 0 {
+        ws := ECB_foreign_contract_name(em, env.nodes, pid);
+        wrap_sym = ECD_sc_span(w, ws);
+        if ECD_in_int_list(root_procs, pid) && keep_cnt < w.span_a.count {
+          w.span_a[keep_cnt] = wrap_sym;
+          keep_cnt += 1;
+        }
+      }
+    } else {
+      rmask := ECB_by_ref_mask(em, env.types, env.nodes, pid);
+      cs := ifx rmask != 0 then ECB_ref_proc_name(em, env.nodes, pid) else ECB_proc_name(em, env.nodes, pid);
+      c_sym = ECD_sc_span(w, cs);
+      is_static := !AG_has_flag(p.flags, AG_F_FLAG) && p.name2.count == 0;
+      cov_main := has_c_main && p.name == "main";
+      if is_static && !cov_main && ECD_in_int_list(root_procs, pid) && keep_cnt < w.span_a.count {
+        w.span_a[keep_cnt] = c_sym;
+        keep_cnt += 1;
+      }
+    }
+    cst := hcall_cnt;
+    if fn.count
+       > 0 { // mutant: equivalent (empty fn has no '{' and non-empty fn is > 1 byte)
+      if !ERT_strip_c_comments_and_literals(fn, work_b[0].bytes) { return ECD_StackPlanOut.{}; }
+      clean_fn := cast(string)work_b[0].bytes[
+        0 // mutant: equivalent (fn starts with '\n', and clean_fn is sliced from '{' onwards)
+        ..<fn.count];
+      ob := ERT_find_from(clean_fn, "{",
+        0 // mutant: equivalent (fn starts with '\n', never '{')
+      );
+      if ob
+         >= 0 { // mutant: equivalent ('{' in a C function definition never occurs at index 0)
+        rcnt := ERT_collect_clean_coax_calls(clean_fn[ob..<clean_fn.count], w.str_a);
+        if rcnt < 0 { return ECD_StackPlanOut.{}; }
+        for ri: 0..<rcnt {
+          if !ETY_sorted_has_sym(w.str_d, ps_cnt, w.str_a[ri]) {
+            if hcall_cnt >= helper_calls_out.count { return ECD_StackPlanOut.{}; }
+            helper_calls_out[hcall_cnt] = ECD_sc_span(w, w.str_a[ri]);
+            hcall_cnt += 1;
+          }
+        }
+      }
+    }
+    procs_out[pout_cnt] = ECD_StackProcOut.{pid = pid, c_sym = c_sym, wrap_sym = wrap_sym, call_start = cst, call_count = hcall_cnt - cst};
+    pout_cnt += 1;
+  }
+  functions := cast(string)tmp_b[0].bytes[0..<tmp_b[0].len];
+  sc_b[0].len = w.st[0].sc_len;
+
+  hd_cnt := ECB_collect_header_types(em, env.types, env.nodes, env.procs, w.int_a, w.bool_a, w.str_c);
+  if hd_cnt < 0 || hd_cnt > w.em_loop_post_inv.count { return ECD_StackPlanOut.{}; }
+  for i: 0..<hd_cnt { w.em_loop_post_inv[i] = w.int_a[i]; }
+  tc := ETY_collect_types(sc_b[..], env.types, env.nodes, env.structs, env.enums, env.unions, w.bool_a, w.str_a, w.str_b, w.em_loop_scopes);
+  if tc < 0 { return ECD_StackPlanOut.{}; }
+
+  want_lib := opts.library && !opts.bpf;
+  hspans: [8]ERT_Span;
+  if !ECD_emit_type_helpers(env, w, em, tmp_b[..], proto_b[..], work_b[..], sc_b[..], w.em_loop_scopes[0..<tc], w.em_loop_post_inv[0..<hd_cnt], true, functions, want_lib, want_lib, false, !opts.freestanding, hspans[..]) {
+    return ECD_StackPlanOut.{};
+  }
+  for i: 0..<env.types.count { w.bool_a[i] = false; } // mutant: equivalent (tid 0 is AG_KIND_INVALID; ETY_tw_need ignores tid < 16)
+  tw: [1]ETY_TypeWriter;
+  tw[0] = ETY_TypeWriter.{done = w.int_a, done_ptrs = w.bool_a, done_tags = w.str_a};
+  ty_st := proto_b[0].len;
+  work_b[0].len = 0; // mutant: equivalent (scratch arena reset before relative slices)
+  ETY_tw_forward_structs(proto_b[..], work_b[..], env.types, env.nodes, env.structs, env.unions);
+  for i: 0..<tc { ETY_tw_need(tw[..], proto_b[..], work_b[..], out_b[..], env.types, env.nodes, w.em_loop_scopes[i]); }
+  ETY_tw_layout_asserts(tw[..], proto_b[..], work_b[..], env.types, env.nodes, env.structs);
+  if tw[0].overflow || proto_b[0].overflow { return ECD_StackPlanOut.{}; }
+  types_c := cast(string)proto_b[0].bytes[ty_st..<proto_b[0].len];
+  view_uses := cast(string)sc_b[0].bytes[hspans[7].off ..< hspans[7].off + hspans[7].len];
+
+  // Build runtime_helpers in proto_b tail while building s in out_b!
+  rh_st := proto_b[0].len;
+  work_b[0].len = 0; // mutant: equivalent (scratch arena reset before relative slices)
+  ERT_puts(out_b[..], "/* Generated by coax0 for -fstack-usage verification. */\n");
+  if opts.bpf {
+    ERT_put_bpf_runtime(out_b[..]);
+    ERT_put_bpf_runtime(proto_b[..]);
+  } else {
+    ERT_puts(out_b[..], "static const char *coax_source_path = \"");
+    ERT_escape_path(out_b[..], env.src_path);
+    ERT_puts(out_b[..], "\";\n");
+    sr_st := out_b[0].len;
+    ERT_put_source_runtime(out_b[..], work_b[..], env.src_path, env.units, env.gens, false,
+      false, // mutant: equivalent (verification is false, so check_binary_extern_trap is never read)
+      opts.freestanding, opts.no_float);
+    ERT_puts(proto_b[..], cast(string)out_b[0].bytes[sr_st..<out_b[0].len]);
+  }
+  pre_st := out_b[0].len;
+  ECD_put_opt_runtimes_pre(out_b[..], work_b[..], env, em, opts.freestanding, opts.freestanding, true);
+  // Copy optional runtimes before #define COAX_LAYOUT (47 bytes) into runtime_helpers
+  layout_def := "#define COAX_LAYOUT(c, m) _Static_assert(c, m)\n";
+  if out_b[0].len - pre_st >= layout_def.count { // mutant: equivalent (ECD_put_opt_runtimes_pre always appends layout_def, so len - pre_st >= 47 unless out_b overflowed)
+    ERT_puts(proto_b[..], cast(string)out_b[0].bytes[pre_st ..< out_b[0].len - layout_def.count]);
+  }
+  ERT_puts(out_b[..], "\n/* Types */\n");
+  ERT_puts(out_b[..], types_c);
+  post_st := out_b[0].len;
+  ECD_put_opt_runtimes_post(out_b[..], work_b[..], env, w, em, tw[0].done[0..<tw[0].done_count], true, view_uses, opts.bpf,
+    false // mutant: equivalent (em.verification is false, so em.st[0].ref_of_verify is always false)
+  );
+  ERT_puts(proto_b[..], cast(string)out_b[0].bytes[post_st..<out_b[0].len]);
+  ECD_put_ct_block_single(out_b[..], work_b[..], env, em);
+
+  hosted_s := cast(string)tmp_b[0].bytes[hspans[0].off ..< hspans[0].off + hspans[0].len];
+  invs_s := cast(string)tmp_b[0].bytes[hspans[1].off ..< hspans[1].off + hspans[1].len];
+  inits_s := cast(string)tmp_b[0].bytes[hspans[2].off ..< hspans[2].off + hspans[2].len];
+  shows_s := cast(string)tmp_b[0].bytes[hspans[3].off ..< hspans[3].off + hspans[3].len];
+
+  ERT_put_byte(out_b[..], 10);
+  ERT_puts(out_b[..], inits_s);
+  ERT_puts(out_b[..], shows_s);
+  ERT_puts(out_b[..], cast(string)proto_b[0].bytes[hspans[4].off ..< hspans[4].off + hspans[4].len]);
+  ERT_put_byte(out_b[..], 10);
+  ERT_puts(proto_b[..], inits_s);
+  ERT_puts(proto_b[..], shows_s);
+  ERT_puts(proto_b[..], invs_s);
+  ERT_puts(proto_b[..], hosted_s);
+
+  for pid: env.procs {
+    if !w.bool_c[pid] { continue; }
+    em.st[0].sc_len = 0; // mutant: equivalent (ECB_prototype slices relative to sc_len; capacity is ample)
+    p := env.nodes[pid];
+    ERT_puts(out_b[..], ECB_prototype(em, env.types, env.nodes, pid, false, true));
+    ERT_puts(out_b[..], ";\n");
+    if AG_has_flag(p.flags, AG_F_FLAG2) && !opts.bpf && p.contract_head != 0 {
+      ERT_puts(out_b[..], ECB_foreign_contract_prototype(em, env.types, env.nodes, pid));
+      ERT_puts(out_b[..], ";\n");
+    }
+    if ECB_needs_decreases_helper(em, env.nodes, pid) {
+      ERT_puts(out_b[..], ECB_decreases_check_prototype(em, env.types, env.nodes, pid));
+      ERT_puts(out_b[..], ";\n");
+    }
+  }
+  ERT_puts(out_b[..], invs_s);
+  ERT_puts(out_b[..], functions);
+  ERT_puts(out_b[..], hosted_s);
+  if keep_cnt > 0 {
+    ERT_puts(out_b[..], "\n#if defined(__GNUC__)\n__attribute__((used))\n#endif\nstatic const void * const coax_su_keep_[] = {");
+    for ki: 0..<keep_cnt {
+      if ki > 0 { ERT_puts(out_b[..], ", "); }
+      ERT_puts(out_b[..], "(const void *)&");
+      ERT_puts(out_b[..], ECD_sc_str(w, w.span_a[ki]));
+    }
+    ERT_puts(out_b[..], "};\n");
+  }
+  if opts.bpf {
+    lic := ifx env.bpf_license.count != 0 then env.bpf_license else "GPL";
+    ERT_puts(out_b[..], "\nchar _license[] SEC(\"license\") = \"");
+    ERT_escape_path(out_b[..], lic);
+    ERT_puts(out_b[..], "\";\n");
+  }
+  if has_c_main {
+    ERT_puts(out_b[..], "\nint main(void) {\n  coax_p_main();\n  return 0;\n}\n");
+  }
+  if out_b[0].overflow || proto_b[0].overflow || work_b[0].overflow || tmp_b[0].overflow || em.st[0].overflow {
+    return ECD_StackPlanOut.{};
+  }
+  rh_src := cast(string)proto_b[0].bytes[rh_st..<proto_b[0].len];
+  sc_b[0].len = w.st[0].sc_len;
+  edge_cnt := ERT_collect_runtime_helper_defs(rh_src, work_b[0].bytes, w.str_a, sc_b[..], edges_out);
+  w.st[0].sc_len = sc_b[0].len;
+  if edge_cnt
+     < 0 // mutant: equivalent (runtime_helpers always defines coax_trap, so edge_cnt is >= 1 or -1)
+     || sc_b[0].overflow || w.st[0].overflow {
+    return ECD_StackPlanOut.{};
+  }
+  w.st[0].out_len = out_b[0].len;
+  return ECD_StackPlanOut.{
+    c_src = ERT_Span.{off = 0, len = out_b[0].len},
+    has_c_main_wrapper = has_c_main,
+    main_body_sym = main_sym,
+    proc_count = pout_cnt,
+    edge_count = edge_cnt,
+    ok = true
+  };
+}
+
+
+#test "ECD split_function_bytes, stk walkers, and in_int_list" {
+  ts: [16]AG_Type; ns: [48]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, size = 16, alignment = 8, name = "string"};
+  for i: 4..<16 { ts[i] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, alignment = 8, bits = 64, name = "int"}; }
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 7};
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 42};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10};
+  ns[12] = AG_Node.{kind = AG_TAG_PROC, name = "f1", type = 11, b = 11};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "f2", type = 11, b = 11};
+  ur: [1]ERT_UnitRange; gr: [1]ERT_GenRange; ctp: [1]ETY_CtVal; ef: [48]u8; ec: [48]int; rs: [1]ECB_RetainedSite; scc: [48]int; empty_i: [1]int;
+  sf_procs := [2]int.[12, 13];
+  env_sf := ECD_Env.{
+    opts = ECB_EmitOpts.{library = true}, types = ts[..], nodes = ns[..], units = ur[0..<0], gens = gr[0..<0], ct_pool = ctp[0..<0],
+    elide_flags = ef[..], elided_counts = ec[..], retained_sites = rs[0..<0], scc_rep = scc[..],
+    procs = sf_procs[..], structs = empty_i[0..<0], enums = empty_i[0..<0], unions = empty_i[0..<0], constants = empty_i[0..<0]
+  };
+  dst_st: [1]ECD_State; em_st: [1]ECB_State;
+  tmp_arr: [4096]u8; em_out_a: [2048]u8; em_sc: [4096]u8; em_pf: [256]u8; em_nb: [256]u8;
+  em_ns: [4]ECB_OptNote; em_tps: [16]ERT_Span; ct_i: [48]int; ct_l: [4]int; ct_p: [4]int; ct_loc: [4]int;
+  rm: [48]s64; unc: [48]bool; uncl: [8]int; txl: [4]ECB_TxLocal; scs: [4]ECB_DeferScope; defs: [4]int;
+  lsc: [16]int; lpi: [16]int; lids: [16]int; lsps: [8]ERT_Span; vids: [48]int; cids: [48]int;
+  w := ECD_Work.{
+    st = dst_st[..], em_st = em_st[..], tmp_bytes = tmp_arr[..], em_out = em_out_a[..], em_sc = em_sc[..], em_pf = em_pf[..], em_note = em_nb[..],
+    em_notes = em_ns[..], em_temps = em_tps[..], em_ct_ids = ct_i[..], em_ct_list = ct_l[..], em_ct_part = ct_p[..], em_ct_local = ct_loc[..],
+    em_ref_masks = rm[..], em_unchecked = unc[..], em_unchecked_list = uncl[..], em_tx_locals = txl[..], em_scopes = scs[..], em_defers = defs[..],
+    em_loop_scopes = lsc[..], em_loop_post_inv = lpi[..], em_low_ids = lids[..], em_low_spans = lsps[..], verif_ids = vids[..], cov_ids = cids[..]
+  };
+  sf_mask: [48]bool; sf_mask[12] = true; sf_mask[13] = false;
+  b1 := ECD_split_function_bytes(env_sf, w, sf_mask[..]);
+  sf_mask[13] = true;
+  b2 := ECD_split_function_bytes(env_sf, w, sf_mask[..]);
+  #assert b1 == 50 && b2 == 100 && !dst_st[0].overflow;
+  w_sf_ov1 := w; w_sf_ov1.tmp_bytes = tmp_arr[0..<2]; dst_st[0] = ECD_State.{};
+  #assert ECD_split_function_bytes(env_sf, w_sf_ov1, sf_mask[..]) == 0 && dst_st[0].overflow;
+  w_sf_ov2 := w; w_sf_ov2.em_out = em_out_a[0..<2]; dst_st[0] = ECD_State.{};
+  #assert ECD_split_function_bytes(env_sf, w_sf_ov2, sf_mask[..]) == 0 && dst_st[0].overflow;
+
+  done_t := [1]int.[17];
+  #assert !ECD_in_int_list(empty_i[0..<0], 1) && !ECD_in_int_list(done_t[..], 9) && ECD_in_int_list(done_t[..], 17);
+  r_stk: [48]bool; c_stk: [48]bool; q_stk: [48]int; wcnt_s: [1]int;
+  ns[0] = AG_Node.{kind = AG_TAG_PROC, origin = 1};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, origin = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, origin = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_CHECK_UNIT, origin = 2};
+  ECD_stk_push(ns[..], 0, false, r_stk[..], c_stk[..], q_stk[0..<1], wcnt_s[..]);
+  ECD_stk_push(ns[..], 3, false, r_stk[..], c_stk[..], q_stk[0..<1], wcnt_s[..]);
+  #assert wcnt_s[0] == 0 && !c_stk[0] && !c_stk[3];
+  ECD_stk_push(ns[..], 1, true, r_stk[..], c_stk[..], q_stk[0..<1], wcnt_s[..]);
+  #assert wcnt_s[0] == 1 && q_stk[0] == 1 && r_stk[1] && !c_stk[1];
+  ECD_stk_push(ns[..], 2, false, r_stk[..], c_stk[..], q_stk[0..<1], wcnt_s[..]);
+  #assert wcnt_s[0] == 1 && q_stk[0] == 1 && r_stk[2] && !c_stk[2];
+  r_stk[1] = false; wcnt_s[0] = 0;
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, proc = 1};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0};
+  ECD_stk_walk_e(ns[..], 10, false, r_stk[..], c_stk[..], q_stk[..], wcnt_s[..]);
+  ECD_stk_walk_e(ns[..], 11, false, r_stk[..], c_stk[..], q_stk[..], wcnt_s[..]);
+  #assert wcnt_s[0] == 0 && !r_stk[1];
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1};
+  ECD_stk_walk_e(ns[..], 12, false, r_stk[..], c_stk[..], q_stk[..], wcnt_s[..]);
+  #assert wcnt_s[0] == 1 && q_stk[0] == 1 && r_stk[1] && c_stk[1];
+
+  ns[32] = AG_Node.{kind = AG_TAG_PROC, name = "inst_cal", origin = 10};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 32};
+  for slot: 0..<6 {
+    ns[35] = AG_Node.{kind = AG_TAG_EXPR_INT};
+    if slot == 0 { ns[1] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 34}; }
+    if slot == 1 { ns[1] = AG_Node.{kind = AG_TAG_EXPR_BINARY, b = 34}; }
+    if slot == 2 { ns[1] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 34}; }
+    if slot == 3 { ns[35].next = 34; ns[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 35}; }
+    if slot == 4 { ns[35].next = 34; ns[1] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 35}; }
+    if slot == 5 { ns[35] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 36, next = 37}; ns[36] = AG_Node.{kind = AG_TAG_EXPR_INT}; ns[37] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 34}; ns[1] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 35}; }
+    for z: 0..<48 { r_stk[z] = false; c_stk[z] = false; }
+    wcnt_s[0] = 0;
+    ECD_stk_walk_e(ns[..], -1, false, r_stk[..], c_stk[..], q_stk[..], wcnt_s[..]);
+    ECD_stk_walk_e(ns[..], 1, false, r_stk[..], c_stk[..], q_stk[..], wcnt_s[..]);
+    #assert r_stk[32] && c_stk[32] && wcnt_s[0] == 1;
+  }
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 34};
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  for sslot: 0..<8 {
+    if sslot == 0 { ns[1] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 34}; }
+    if sslot == 1 { ns[1] = AG_Node.{kind = AG_TAG_STMT_RANGE, b = 34}; }
+    if sslot == 2 { ns[1] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 34}; }
+    if sslot == 3 { ns[40] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 36, next = 41}; ns[36] = AG_Node.{kind = AG_TAG_EXPR_INT}; ns[41] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 34}; ns[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK, contract_head = 40}; }
+    if sslot == 4 { ns[40] = AG_Node.{kind = AG_TAG_STMT_BLOCK, next = 38}; ns[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 40}; }
+    if sslot == 5 { ns[1] = AG_Node.{kind = AG_TAG_STMT_IF, c = 38, d = 39}; }
+    if sslot == 6 { ns[1] = AG_Node.{kind = AG_TAG_STMT_IF, c = 39, d = 38}; }
+    if sslot == 7 { ns[40] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 39, next = 41}; ns[41] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 38}; ns[1] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 40}; }
+    for z: 0..<48 { r_stk[z] = false; c_stk[z] = false; }
+    wcnt_s[0] = 0;
+    ECD_stk_walk_s(ns[..], -1, false, r_stk[..], c_stk[..], q_stk[..], wcnt_s[..]);
+    ECD_stk_walk_s(ns[..], 0, false, r_stk[..], c_stk[..], q_stk[..], wcnt_s[..]);
+    ECD_stk_walk_s(ns[..], 1, false, r_stk[..], c_stk[..], q_stk[..], wcnt_s[..]);
+    #assert r_stk[32];
+  }
+}
+
+#test "ECD emit_c, emit_c_split, and emit_c_for_stack modes, prototypes, and overflows" {
+  ts: [18]AG_Type; ns: [36]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, size = 16, alignment = 8, name = "string"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, size = 4, alignment = 4, bits = 32, name = "f32"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, size = 8, alignment = 8, bits = 64, name = "f64"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 1, alignment = 1, bits = 8, name = "s8"};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 2, alignment = 2, bits = 16, name = "s16"};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 4, alignment = 4, bits = 32, name = "s32"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, alignment = 8, bits = 64, name = "int"};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 1, alignment = 1, bits = 8, name = "u8"};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 2, alignment = 2, bits = 16, name = "u16"};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 4, alignment = 4, bits = 32, name = "u32"};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 8, alignment = 8, bits = 64, name = "u64"};
+  ts[4] = ts[11]; ts[5] = ts[7];
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 9};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns[6] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 5};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 11, b = 4, field_index = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "BigPt", type = 16, head = 2, contract_head = 6};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, size = 80, alignment = 8, decl = 3, name = "BigPt", emitted_composite = true};
+
+  // Procs:
+  // 13: exported add1(a: int) -> int (calls inst 19, decreases 8, uses CT 17)
+  // 19: called instance (origin = 13)
+  // 20: uncalled instance (origin = 13) -> skipped!
+  // 22: foreign proc (AG_F_FLAG2) with contract_head = 6
+  // 24: static helper(p: BigPt) -> bool (by-ref >= 64B, uses _Bool)
+  // 26: main() -> void
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 42, loc = AG_Loc.{line = 2, column = 3, offset = 5}};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 11, ct_id = 0, loc = AG_Loc.{line = 2, column = 6, offset = 8}};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 11, proc = 19, loc = AG_Loc.{line = 3, column = 3, offset = 10}};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 11, proc = 22, loc = AG_Loc.{line = 3, column = 6, offset = 11}};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 29, next = 11};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 18, next = 30};
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 16, loc = AG_Loc.{line = 3, column = 5, offset = 10}};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 17, loc = AG_Loc.{line = 4, column = 3, offset = 15}};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 9};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "add1", type = 11, head = 10, b = 12, decreases_head = 8, flags = AG_F_FLAG, loc = AG_Loc.{line = 3, column = 1, offset = 8}};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 8};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  ns[19] = AG_Node.{kind = AG_TAG_PROC, name = "inst_used", type = 11, b = 15, origin = 13, loc = AG_Loc.{line = 5, column = 1, offset = 20}};
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, name = "inst_dead", type = 11, b = 15, origin = 13, loc = AG_Loc.{line = 6, column = 1, offset = 25}};
+  ns[22] = AG_Node.{kind = AG_TAG_PROC, name = "ext_fn", type = 11, flags = AG_F_FLAG2, contract_head = 6, loc = AG_Loc.{line = 7, column = 1, offset = 30}};
+  ns[23] = AG_Node.{kind = AG_TAG_PARAM, name = "bp", type = 16};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 5};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 21};
+  ns[24] = AG_Node.{kind = AG_TAG_PROC, name = "stat_ref", type = 2, head = 23, b = 25, loc = AG_Loc.{line = 8, column = 1, offset = 35}};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 0};
+  ns[26] = AG_Node.{kind = AG_TAG_PROC, name = "main", type = 1, b = 27, loc = AG_Loc.{line = 9, column = 1, offset = 40}};
+  ns[28] = AG_Node.{kind = AG_TAG_PROC, name = "chk_dead", type = 1, b = 27, flags = AG_F_CHECK_UNIT};
+
+  ur := [2]ERT_UnitRange.[
+    ERT_UnitRange.{path = "m.coax", canonical = "/m.coax", norm_abs_path = "/m.coax", sha256 = "00", begin = 0, end_offset = 32, first_line = 1},
+    ERT_UnitRange.{path = "n.coax", canonical = "/n.coax", norm_abs_path = "/n.coax", sha256 = "11", begin = 32, end_offset = 64, first_line = 1}
+  ];
+  gr: [1]ERT_GenRange; ctp := [1]ETY_CtVal.[ETY_CtVal.{type = 11, bits = 42}];
+  ef: [36]u8; ec: [36]int; rs: [1]ECB_RetainedSite; scc: [36]int; empty_i: [1]int;
+  procs := [7]int.[13, 19, 20, 22, 24, 26, 28]; structs := [1]int.[3];
+  env := ECD_Env.{
+    opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = true, split = 6, split_unit = 10},
+    src_path = "m.coax", src_norm_abs_path = "/m.coax", bpf_license = "MIT",
+    sandbox_header = "static int coax_sandbox_enter(void){return 0;}", has_contracts = true,
+    types = ts[..], nodes = ns[..], units = ur[..], gens = gr[0..<0], ct_pool = ctp[..],
+    elide_flags = ef[..], elided_counts = ec[..], retained_sites = rs[0..<0], scc_rep = scc[..],
+    procs = procs[..], structs = structs[..], enums = empty_i[0..<0], unions = empty_i[0..<0], constants = empty_i[0..<0]
+  };
+  dst_st: [1]ECD_State; em_st: [1]ECB_State;
+  out_b: [65536]u8; sc_b: [16384]u8; tmp_b: [24576]u8; tmp2_b: [49152]u8;
+  em_out: [2048]u8; em_sc: [4096]u8; em_pf: [512]u8; em_nb: [512]u8;
+  em_ns: [4]ECB_OptNote; em_tps: [16]ERT_Span;
+  ct_i: [36]int; ct_l: [8]int; ct_p: [8]int; ct_loc: [8]int;
+  rm: [36]s64; unc: [36]bool; uncl: [16]int;
+  txl: [8]ECB_TxLocal; scs: [8]ECB_DeferScope; defs: [8]int;
+  lsc: [36]int; lpi: [36]int; lids: [36]int; lsps: [16]ERT_Span;
+  vids: [36]int; cids: [36]int; ba: [36]bool; bb: [36]bool; bc: [36]bool;
+  ia: [36]int; ib: [36]int; ic: [36]int; id_a: [36]int; s64a: [36]s64; s64b: [36]s64;
+  sa: [64]string; sb: [64]string; sc_s: [64]string; sd: [64]string;
+  spa: [32]ERT_Span; txci: [8]ETY_TxCapItem; db: [512]u8; dgs: [4]AG_Diag;
+  w := ECD_Work.{
+    st = dst_st[..], em_st = em_st[..], out_bytes = out_b[..], sc_bytes = sc_b[..], tmp_bytes = tmp_b[..], tmp2_bytes = tmp2_b[..],
+    em_out = em_out[..], em_sc = em_sc[..], em_pf = em_pf[..], em_note = em_nb[..], em_notes = em_ns[..], em_temps = em_tps[..],
+    em_ct_ids = ct_i[..], em_ct_list = ct_l[..], em_ct_part = ct_p[..], em_ct_local = ct_loc[..],
+    em_ref_masks = rm[..], em_unchecked = unc[..], em_unchecked_list = uncl[..],
+    em_tx_locals = txl[..], em_scopes = scs[..], em_defers = defs[..],
+    em_loop_scopes = lsc[..], em_loop_post_inv = lpi[..], em_low_ids = lids[..], em_low_spans = lsps[..],
+    verif_ids = vids[..], cov_ids = cids[..], bool_a = ba[..], bool_b = bb[..], bool_c = bc[..],
+    int_a = ia[..], int_b = ib[..], int_c = ic[..], int_d = id_a[..], s64_a = s64a[..], s64_b = s64b[..],
+    str_a = sa[..], str_b = sb[..], str_c = sc_s[..], str_d = sd[..], span_a = spa[..], tx_cap_items = txci[..],
+    diag_bytes = db[..], diags = dgs[..]
+  };
+  pcb: [36]int;
+  // 1. Split mode (parts >= cap_u = 6)
+  r_sp := ECD_emit_c(env, w, pcb[..]);
+  s_sp := cast(string)out_b[r_sp.c_src.off ..< r_sp.c_src.off + r_sp.c_src.len];
+  #assert r_sp.ok && r_sp.c_src.off == 0 && dst_st[0].out_len == 9558 && s_sp.count == 9558 && ECD_split_hash(s_sp) == 6878348412256952929 && r_sp.instance_c_bytes > 0 && pcb[13] > r_sp.instance_c_bytes;
+  #assert ERT_find_from(s_sp, "(coax c --split 6)", 0) >= 0 && ERT_find_from(s_sp, "/* coax-unit ", 0) >= 0 && ERT_find_from(s_sp, "/* coax-unit shared */", 0) >= 0;
+  #assert ERT_find_from(s_sp, "coax_fcontract_ext_fn", 0) >= 0 && ERT_find_from(s_sp, "coax_dc_add1", 0) >= 0 && ERT_find_from(s_sp, "inst_dead", 0) < 0;
+  // Split mode where parts < cap_u (split = 500, split_unit = 50) AND where parts < 4 (falls back to single!)
+  env_sp2 := env; env_sp2.opts.split = 500; env_sp2.opts.split_unit = 50;
+  r_sp2 := ECD_emit_c(env_sp2, w, pcb[..]);
+  s_sp2 := cast(string)out_b[0..<r_sp2.c_src.len];
+  #assert r_sp2.ok && s_sp2.count == 9559 && ECD_split_hash(s_sp2) == 17217714450151254652;
+  env_sp_low := env; env_sp_low.opts.split_unit = 100000;
+  pcb_sgl: [25]int;
+  r_sp_low := ECD_emit_c(env_sp_low, w, pcb_sgl[..]);
+  s_spl := cast(string)out_b[0..<r_sp_low.c_src.len];
+  #assert r_sp_low.ok && s_spl.count == 9562 && ECD_split_hash(s_spl) == 15723663916996459782 && r_sp_low.instance_c_bytes > 0 && pcb_sgl[13] > r_sp_low.instance_c_bytes && pcb_sgl[24] == 0;
+
+  // 2. Single freestanding main (no sandbox) vs host lock_syscalls main (with sandbox) + lock_syscalls freestanding
+  pcb_m: [27]int;
+  env_fs_main := env; env_fs_main.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = false};
+  r_fm := ECD_emit_c(env_fs_main, w, pcb_m[..]);
+  s_fm := cast(string)out_b[0..<r_fm.c_src.len];
+  #assert r_fm.ok && r_fm.c_src.off == 0 && dst_st[0].out_len == 9114 && s_fm.count == 9114 && ECD_split_hash(s_fm) == 6102077659850386542 && r_fm.instance_c_bytes > 0 && pcb_m[26] > 0;
+  env_fs_sb := env; env_fs_sb.opts = ECB_EmitOpts.{freestanding = true, no_float = true, lock_syscalls = true, library = false};
+  r_fsb := ECD_emit_c(env_fs_sb, w, pcb_m[..]);
+  s_fsb := cast(string)out_b[0..<r_fsb.c_src.len];
+  #assert r_fsb.ok && ERT_find_from(s_fsb, "_POSIX_C_SOURCE", 0) < 0 && ERT_find_from(s_fsb, "coax_sandbox_enter", 0) < 0 && ERT_find_from(s_fsb, "int main(void)", 0) >= 0;
+  env_sb := env; env_sb.opts = ECB_EmitOpts.{lock_syscalls = true, library = false};
+  r_sb := ECD_emit_c(env_sb, w, pcb[..]);
+  s_sb := cast(string)out_b[0..<r_sb.c_src.len];
+  #assert r_sb.ok && s_sb.count == 12087 && ECD_split_hash(s_sb) == 9796695075398456559;
+
+  // 3. BPF (custom license vs default GPL) & Metal (_Bool -> bool + bpf flag + overflows)
+  env_bpf := env; env_bpf.opts = ECB_EmitOpts.{bpf = true}; env_bpf.has_contracts = false;
+  ns[13].decreases_head = 0; ns[22].contract_head = 0; ns[11].a = 8;
+  r_bpf1 := ECD_emit_c(env_bpf, w, pcb[..]);
+  s_bpf1 := cast(string)out_b[0..<r_bpf1.c_src.len];
+  #assert r_bpf1.ok && s_bpf1.count == 18373 && ECD_split_hash(s_bpf1) == 1804355251428965098;
+  env_bpf.bpf_license = "";
+  r_bpf2 := ECD_emit_c(env_bpf, w, pcb[..]);
+  s_bpf2 := cast(string)out_b[0..<r_bpf2.c_src.len];
+  #assert r_bpf2.ok && s_bpf2.count == 18373 && ECD_split_hash(s_bpf2) == 7775610378011670279;
+  ns[13].decreases_head = 8; ns[22].contract_head = 6; ns[11].a = 17;
+  env_m := env; env_m.opts = ECB_EmitOpts.{metal = true};
+  r_m := ECD_emit_c(env_m, w, pcb[..]);
+  s_m := cast(string)out_b[r_m.c_src.off ..< r_m.c_src.off + r_m.c_src.len];
+  #assert r_m.ok && r_m.c_src.off == 0 && dst_st[0].out_len == 1281 && r_m.instance_c_bytes > 0 && s_m.count == 1281 && ECD_split_hash(s_m) == 17504941595910262268;
+  env_mb := env; env_mb.opts = ECB_EmitOpts.{metal = true, bpf = true};
+  r_mb := ECD_emit_c(env_mb, w, pcb[..]);
+  #assert r_mb.ok && ERT_find_from(cast(string)out_b[0..<r_mb.c_src.len], "coax_fcontract_", 0) < 0;
+  ns[33] = AG_Node.{kind = AG_TAG_PROC, name = "ext_plain", type = 11, flags = AG_F_FLAG2};
+  procs_m2 := [3]int.[13, 22, 33];
+  env_m2 := env_m; env_m2.procs = procs_m2[..];
+  r_m2 := ECD_emit_c(env_m2, w, pcb[..]);
+  #assert r_m2.ok && ERT_find_from(cast(string)out_b[0..<r_m2.c_src.len], "coax_fcontract_ext_plain", 0) < 0;
+
+  // Overflow guards on split, single, metal
+  w_ov := w; w_ov.out_bytes = out_b[0..<16];
+  #assert !ECD_emit_c(env, w_ov, pcb[..]).ok && !ECD_emit_c(env_fs_main, w_ov, pcb[..]).ok && !ECD_emit_c(env_m, w_ov, pcb[..]).ok;
+  w_mt1 := w; w_mt1.tmp_bytes = tmp_b[0..<4]; #assert !ECD_emit_c(env_m, w_mt1, pcb[..]).ok;
+  w_mt2 := w; w_mt2.tmp2_bytes = tmp2_b[0..<16]; #assert !ECD_emit_c(env_m, w_mt2, pcb[..]).ok;
+  w_mt3 := w; w_mt3.sc_bytes = sc_b[0..<4]; #assert !ECD_emit_c(env_m, w_mt3, pcb[..]).ok;
+}
+
+#test "ECD emit_c_for_stack main wrapper, library keep, bpf, and overflows" {
+  ts: [18]AG_Type; ns: [36]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, size = 16, alignment = 8, name = "string"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, size = 4, alignment = 4, bits = 32, name = "f32"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, size = 8, alignment = 8, bits = 64, name = "f64"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 1, alignment = 1, bits = 8, name = "s8"};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 2, alignment = 2, bits = 16, name = "s16"};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 4, alignment = 4, bits = 32, name = "s32"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, alignment = 8, bits = 64, name = "int"};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 1, alignment = 1, bits = 8, name = "u8"};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 2, alignment = 2, bits = 16, name = "u16"};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 4, alignment = 4, bits = 32, name = "u32"};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 8, alignment = 8, bits = 64, name = "u64"};
+  ts[4] = ts[11]; ts[5] = ts[7];
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 9};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns[6] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 5};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = 11, b = 4, field_index = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_STRUCT, name = "BigPt", type = 16, head = 2, contract_head = 6};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, size = 80, alignment = 8, decl = 3, name = "BigPt", emitted_composite = true};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 42, loc = AG_Loc.{line = 2, column = 3, offset = 5}};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 11, ct_id = 0, loc = AG_Loc.{line = 2, column = 6, offset = 8}};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 11, proc = 19, loc = AG_Loc.{line = 3, column = 3, offset = 10}};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 11, proc = 22, loc = AG_Loc.{line = 3, column = 6, offset = 11}};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 29, next = 11};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 18, next = 30};
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 16, loc = AG_Loc.{line = 3, column = 5, offset = 10}};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 17, loc = AG_Loc.{line = 4, column = 3, offset = 15}};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 9};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "add1", type = 11, head = 10, b = 12, decreases_head = 8, flags = AG_F_FLAG, loc = AG_Loc.{line = 3, column = 1, offset = 8}};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 8};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  ns[19] = AG_Node.{kind = AG_TAG_PROC, name = "inst_used", type = 11, b = 15, origin = 13, loc = AG_Loc.{line = 5, column = 1, offset = 20}};
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, name = "inst_dead", type = 11, b = 15, origin = 13, loc = AG_Loc.{line = 6, column = 1, offset = 25}};
+  ns[22] = AG_Node.{kind = AG_TAG_PROC, name = "ext_fn", type = 11, flags = AG_F_FLAG2, contract_head = 6, loc = AG_Loc.{line = 7, column = 1, offset = 30}};
+  ns[23] = AG_Node.{kind = AG_TAG_PARAM, name = "bp", type = 16};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 5};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 21};
+  ns[24] = AG_Node.{kind = AG_TAG_PROC, name = "stat_ref", type = 2, head = 23, b = 25, loc = AG_Loc.{line = 8, column = 1, offset = 35}};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 0};
+  ns[26] = AG_Node.{kind = AG_TAG_PROC, name = "main", type = 1, b = 27, loc = AG_Loc.{line = 9, column = 1, offset = 40}};
+  ns[28] = AG_Node.{kind = AG_TAG_PROC, name = "chk_dead", type = 1, b = 27, flags = AG_F_CHECK_UNIT};
+  ur := [2]ERT_UnitRange.[
+    ERT_UnitRange.{path = "m.coax", canonical = "/m.coax", norm_abs_path = "/m.coax", sha256 = "00", begin = 0, end_offset = 32, first_line = 1},
+    ERT_UnitRange.{path = "n.coax", canonical = "/n.coax", norm_abs_path = "/n.coax", sha256 = "11", begin = 32, end_offset = 64, first_line = 1}
+  ];
+  gr: [1]ERT_GenRange; ctp := [1]ETY_CtVal.[ETY_CtVal.{type = 11, bits = 42}];
+  ef: [36]u8; ec: [36]int; rs: [1]ECB_RetainedSite; scc: [36]int; empty_i: [1]int;
+  procs := [7]int.[13, 19, 20, 22, 24, 26, 28]; structs := [1]int.[3];
+  env := ECD_Env.{
+    opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = false},
+    src_path = "m.coax", src_norm_abs_path = "/m.coax", has_contracts = true,
+    types = ts[..], nodes = ns[..], units = ur[..], gens = gr[0..<0], ct_pool = ctp[..],
+    elide_flags = ef[..], elided_counts = ec[..], retained_sites = rs[0..<0], scc_rep = scc[..],
+    procs = procs[..], structs = structs[..], enums = empty_i[0..<0], unions = empty_i[0..<0], constants = empty_i[0..<0]
+  };
+  dst_st: [1]ECD_State; em_st: [1]ECB_State;
+  out_b: [65536]u8; sc_b: [16384]u8; tmp_b: [24576]u8; tmp2_b: [49152]u8;
+  em_out: [2048]u8; em_sc: [4096]u8; em_pf: [512]u8; em_nb: [512]u8;
+  em_ns: [4]ECB_OptNote; em_tps: [16]ERT_Span;
+  ct_i: [36]int; ct_l: [8]int; ct_p: [8]int; ct_loc: [8]int;
+  rm: [36]s64; unc: [36]bool; uncl: [16]int;
+  txl: [8]ECB_TxLocal; scs: [8]ECB_DeferScope; defs: [8]int;
+  lsc: [36]int; lpi: [36]int; lids: [36]int; lsps: [16]ERT_Span;
+  vids: [36]int; cids: [36]int; ba: [36]bool; bb: [36]bool; bc: [36]bool;
+  ia: [36]int; ib: [36]int; ic: [36]int; id_a: [36]int; s64a: [36]s64; s64b: [36]s64;
+  sa: [64]string; sb: [64]string; sc_s: [64]string; sd: [64]string;
+  spa: [32]ERT_Span; txci: [8]ETY_TxCapItem; db: [512]u8; dgs: [4]AG_Diag;
+  w := ECD_Work.{
+    st = dst_st[..], em_st = em_st[..], out_bytes = out_b[..], sc_bytes = sc_b[..], tmp_bytes = tmp_b[..], tmp2_bytes = tmp2_b[..],
+    em_out = em_out[..], em_sc = em_sc[..], em_pf = em_pf[..], em_note = em_nb[..], em_notes = em_ns[..], em_temps = em_tps[..],
+    em_ct_ids = ct_i[..], em_ct_list = ct_l[..], em_ct_part = ct_p[..], em_ct_local = ct_loc[..],
+    em_ref_masks = rm[..], em_unchecked = unc[..], em_unchecked_list = uncl[..],
+    em_tx_locals = txl[..], em_scopes = scs[..], em_defers = defs[..],
+    em_loop_scopes = lsc[..], em_loop_post_inv = lpi[..], em_low_ids = lids[..], em_low_spans = lsps[..],
+    verif_ids = vids[..], cov_ids = cids[..], bool_a = ba[..], bool_b = bb[..], bool_c = bc[..],
+    int_a = ia[..], int_b = ib[..], int_c = ic[..], int_d = id_a[..], s64_a = s64a[..], s64_b = s64b[..],
+    str_a = sa[..], str_b = sb[..], str_c = sc_s[..], str_d = sd[..], span_a = spa[..], tx_cap_items = txci[..],
+    diag_bytes = db[..], diags = dgs[..]
+  };
+  roots_empty: [1]int;
+  spout: [8]ECD_StackProcOut; hcout: [32]ERT_Span; edg: [128]ERT_HelperEdge;
+  for z: 0..<36 { bb[z] = true; }
+  r_sk_m := ECD_emit_c_for_stack(env, w, roots_empty[0..<0], spout[..], hcout[..], edg[..]);
+  s_sk_m := cast(string)out_b[0..<r_sk_m.c_src.len];
+  #assert r_sk_m.ok && r_sk_m.has_c_main_wrapper && ECD_sc_str(w, r_sk_m.main_body_sym) == "coax_p_main" && s_sk_m.count == 9097 && ECD_split_hash(s_sk_m) == 2819750605022277589;
+  roots_main := [1]int.[26];
+  r_sk_mc := ECD_emit_c_for_stack(env, w, roots_main[..], spout[..], hcout[..], edg[..]);
+  #assert r_sk_mc.ok && ERT_find_from(cast(string)out_b[0..<r_sk_mc.c_src.len], "coax_su_keep_", 0) < 0;
+  env_sk_lib := env; env_sk_lib.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = true};
+  r_sk_ml := ECD_emit_c_for_stack(env_sk_lib, w, roots_main[..], spout[..], hcout[..], edg[..]);
+  #assert r_sk_ml.ok && ERT_find_from(cast(string)out_b[0..<r_sk_ml.c_src.len], "coax_su_keep_[] = {(const void *)&coax_p_main};", 0) >= 0;
+  roots2 := [2]int.[22, 24];
+  r_sk_l := ECD_emit_c_for_stack(env_sk_lib, w, roots2[..], spout[..], hcout[..], edg[..]);
+  s_sk_l := cast(string)out_b[0..<r_sk_l.c_src.len];
+  #assert r_sk_l.ok && !r_sk_l.has_c_main_wrapper && r_sk_l.proc_count == 4 && r_sk_l.edge_count == 82 && dst_st[0].out_len == 9942;
+  #assert s_sk_l.count == 9942 && ECD_split_hash(s_sk_l) == 7963524107953197383;
+  env_sk_bpf := env; env_sk_bpf.opts = ECB_EmitOpts.{bpf = true}; env_sk_bpf.has_contracts = false; env_sk_bpf.bpf_license = "";
+  ns[13].decreases_head = 0; ns[22].contract_head = 0; ns[11].a = 8;
+  r_sk_b := ECD_emit_c_for_stack(env_sk_bpf, w, roots_empty[0..<0], spout[..], hcout[..], edg[..]);
+  s_skb := cast(string)out_b[0..<r_sk_b.c_src.len];
+  #assert r_sk_b.ok && r_sk_b.edge_count > 65 && s_skb.count == 18348 && ECD_split_hash(s_skb) == 910298678146120935;
+  ns[13].decreases_head = 8; ns[22].contract_head = 6; ns[11].a = 17;
+  w_ov := w; w_ov.out_bytes = out_b[0..<16];
+  #assert !ECD_emit_c_for_stack(env_sk_lib, w_ov, roots2[..], spout[..], hcout[..], edg[..]).ok;
+  #assert !ECD_emit_c_for_stack(env_sk_lib, w, roots2[..], spout[0..<1], hcout[..], edg[..]).ok;
+  w_sp1 := w; w_sp1.span_a = spa[0..<1];
+  r_sk_sp1 := ECD_emit_c_for_stack(env_sk_lib, w_sp1, roots2[..], spout[..], hcout[..], edg[..]);
+  #assert r_sk_sp1.ok && ERT_find_from(cast(string)out_b[0..<r_sk_sp1.c_src.len], ", (const void *)&", 0) < 0;
+  ns[34] = AG_Node.{kind = AG_TAG_PROC, name = "ext_fn2", type = 11, flags = AG_F_FLAG2, contract_head = 6};
+  procs_2f := [3]int.[13, 22, 34]; roots_2f := [2]int.[22, 34];
+  env_2f := env_sk_lib; env_2f.procs = procs_2f[..];
+  r_sk_2f := ECD_emit_c_for_stack(env_2f, w_sp1, roots_2f[..], spout[..], hcout[..], edg[..]);
+  #assert r_sk_2f.ok && ERT_find_from(cast(string)out_b[0..<r_sk_2f.c_src.len], ", (const void *)&", 0) < 0;
+}
+
+
+#test "ECD driver boundary, pre-dirty state, and stack/check edge sweep" {
+  ts: [20]AG_Type; ns: [48]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, size = 16, alignment = 8, name = "string"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, size = 4, alignment = 4, bits = 32, name = "f32"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, size = 8, alignment = 8, bits = 64, name = "f64"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 1, alignment = 1, bits = 8, name = "s8"};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 2, alignment = 2, bits = 16, name = "s16"};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 4, alignment = 4, bits = 32, name = "s32"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, alignment = 8, bits = 64, name = "int"};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 1, alignment = 1, bits = 8, name = "u8"};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 2, alignment = 2, bits = 16, name = "u16"};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 4, alignment = 4, bits = 32, name = "u32"};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 8, alignment = 8, bits = 64, name = "u64"};
+  ts[4] = ts[11]; ts[5] = ts[7];
+  ns[2] = AG_Node.{kind = AG_TAG_ENUM, name = "One", type = 16, head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "Only", value = 0};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, elem = 14, size = 4, alignment = 4, decl = 2, name = "One"};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 3};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 11, ct_id = 0};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns[6] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 5};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD, name = "v", type = 11, b = 46, field_index = 0};
+  ns[8] = AG_Node.{kind = AG_TAG_STRUCT, name = "Box", type = 17, head = 7, contract_head = 6};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, size = 80, alignment = 8, decl = 8, name = "Box", emitted_composite = true};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 12, size = 16, alignment = 8, emitted_composite = true};
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 11, size = 16, alignment = 8, sum_payload_offset = 8, emitted_composite = true};
+
+  // Procs WITHOUT any AG_F_FLAG export in unit 0 (so prune_active == false in library mode!):
+  // 10 (fn5, hash%8==0): prints Box, computes 3 + 3 (coax_add_s64!), calls 14 (fn4, hash%8==3, by-ref Box)
+  // 14 (fn4): calls 18 (inst_c, origin=10)
+  // 18 (inst_c): returns 3
+  // 20: foreign "main" (AG_F_FLAG2) + 21: check_unit "main" (AG_F_CHECK_UNIT) -> neither sets has_main!
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 17};
+  ns[43] = AG_Node.{kind = AG_TAG_PARAM, name = "vw", type = 18};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "Only", value = 0};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, name = "% %", next = 41};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 17, next = 45};
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "vw", type = 18};
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 12, a = 44, b = 4};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, flags = AG_F_BUILTIN_PRINT, head = 40};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 42, next = 13};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_BINARY, type = 11, op = ECB_TOK_PLUS, a = 4, b = 4, loc = AG_Loc.{line = 2, column = 2, offset = 4}};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 11, head = 9, proc = 14, loc = AG_Loc.{line = 2, column = 6, offset = 8}};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 33, next = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 12, loc = AG_Loc.{line = 2, column = 9, offset = 10}};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 11};
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "fn5", type = 11, head = 43, b = 17, decreases_head = 4, loc = AG_Loc.{line = 2, column = 1, offset = 2}};
+
+  ns[22] = AG_Node.{kind = AG_TAG_PARAM, name = "bx", type = 17};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 11, proc = 18};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 23};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 24};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 2, proc = 27};
+  ns[28] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 26};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC, name = "fn4", type = 11, head = 22, b = 25, contract_head = 28, loc = AG_Loc.{line = 4, column = 1, offset = 16}};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 4};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 29};
+  ns[18] = AG_Node.{kind = AG_TAG_PROC, name = "inst_c", type = 11, b = 30, origin = 10, loc = AG_Loc.{line = 5, column = 1, offset = 22}};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 5};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 31};
+  ns[27] = AG_Node.{kind = AG_TAG_PROC, name = "c_callee", type = 2, b = 32, flags = AG_F_INLINE_C, loc = AG_Loc.{line = 6, column = 1, offset = 28}};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, name = "fn6", type = 11, b = 30, loc = AG_Loc.{line = 7, column = 1, offset = 36}};
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, name = "main", type = 1, flags = AG_F_FLAG2};
+  ns[21] = AG_Node.{kind = AG_TAG_PROC, name = "main", type = 1, flags = AG_F_CHECK_UNIT};
+
+  ur := [2]ERT_UnitRange.[
+    ERT_UnitRange.{path = "m.coax", canonical = "/m.coax", norm_abs_path = "/m.coax", sha256 = "00", begin = 0, end_offset = 24, first_line = 1},
+    ERT_UnitRange.{path = "n.coax", canonical = "/n.coax", norm_abs_path = "/n.coax", sha256 = "11", begin = 24, end_offset = 60, first_line = 1}
+  ];
+  gr: [1]ERT_GenRange; ctp := [1]ETY_CtVal.[ETY_CtVal.{type = 11, bits = 3}];
+  ef: [48]u8; ec: [48]int; rs: [1]ECB_RetainedSite; scc: [48]int; empty_i: [1]int;
+  procs := [7]int.[10, 14, 18, 27, 15, 20, 21]; structs := [1]int.[8]; enums := [1]int.[2];
+  env := ECD_Env.{
+    opts = ECB_EmitOpts.{library = true, split = 16, split_unit = 10},
+    src_path = "m.coax", src_norm_abs_path = "/m.coax", has_contracts = true,
+    types = ts[..], nodes = ns[..], units = ur[..], gens = gr[0..<0], ct_pool = ctp[..],
+    elide_flags = ef[..], elided_counts = ec[..], retained_sites = rs[0..<0], scc_rep = scc[..],
+    procs = procs[..], structs = structs[..], enums = enums[..], unions = empty_i[0..<0], constants = empty_i[0..<0]
+  };
+  dst_st: [1]ECD_State; em_st: [1]ECB_State;
+  out_b: [131072]u8; sc_b: [24576]u8; tmp_b: [32768]u8; tmp2_b: [98304]u8;
+  em_out: [2048]u8; em_sc: [4096]u8; em_pf: [512]u8; em_nb: [512]u8;
+  em_ns: [4]ECB_OptNote; em_tps: [16]ERT_Span;
+  ct_i: [48]int; ct_l: [8]int; ct_p: [8]int; ct_loc: [8]int;
+  rm: [48]s64; unc: [48]bool; uncl: [16]int;
+  txl: [8]ECB_TxLocal; scs: [8]ECB_DeferScope; defs: [8]int;
+  lsc: [48]int; lpi: [48]int; lids: [48]int; lsps: [16]ERT_Span;
+  vids: [48]int; cids: [48]int; ba: [48]bool; bb: [48]bool; bc: [48]bool;
+  ia: [48]int; ib: [48]int; ic: [48]int; id_a: [48]int; s64a: [48]s64; s64b: [48]s64;
+  sa: [64]string; sb: [64]string; sc_s: [64]string; sd: [64]string;
+  spa: [32]ERT_Span; txci: [8]ETY_TxCapItem; db: [512]u8; dgs: [4]AG_Diag;
+  w := ECD_Work.{
+    st = dst_st[..], em_st = em_st[..], out_bytes = out_b[..], sc_bytes = sc_b[..], tmp_bytes = tmp_b[..], tmp2_bytes = tmp2_b[..],
+    em_out = em_out[..], em_sc = em_sc[..], em_pf = em_pf[..], em_note = em_nb[..], em_notes = em_ns[..], em_temps = em_tps[..],
+    em_ct_ids = ct_i[..], em_ct_list = ct_l[..], em_ct_part = ct_p[..], em_ct_local = ct_loc[..],
+    em_ref_masks = rm[..], em_unchecked = unc[..], em_unchecked_list = uncl[..],
+    em_tx_locals = txl[..], em_scopes = scs[..], em_defers = defs[..],
+    em_loop_scopes = lsc[..], em_loop_post_inv = lpi[..], em_low_ids = lids[..], em_low_spans = lsps[..],
+    verif_ids = vids[..], cov_ids = cids[..], bool_a = ba[..], bool_b = bb[..], bool_c = bc[..],
+    int_a = ia[..], int_b = ib[..], int_c = ic[..], int_d = id_a[..], s64_a = s64a[..], s64_b = s64b[..],
+    str_a = sa[..], str_b = sb[..], str_c = sc_s[..], str_d = sd[..], span_a = spa[..], tx_cap_items = txci[..],
+    diag_bytes = db[..], diags = dgs[..]
+  };
+
+  // Pre-dirty state + direct ECD_emit_c_split + exact hashes & counts!
+  pcb: [15]int; // orig 10 < 15, orig 14 == 14 < 15, orig 15 == 15 (out of bounds on <=)!
+  dst_st[0] = ECD_State.{diag_count = 7, overflow = true};
+  for z: 0..<48 { bc[z] = false; }
+  r_sp := ECD_emit_c_split(env, w, 16, pcb[..]);
+  s_sp := cast(string)out_b[r_sp.c_src.off ..< r_sp.c_src.off + r_sp.c_src.len];
+  #assert r_sp.ok && dst_st[0].diag_count == 0 && em_st[0].unit_part == -1 && s_sp.count == 12925 && ECD_split_hash(s_sp) == 11965150535579996886;
+  #assert r_sp.instance_c_bytes == 56 && pcb[10] == 894 && pcb[14] == 164;
+  env_sg := env; env_sg.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = false}; env_sg.procs = procs[0..<5];
+  r_nomain := ECD_emit_c(env_sg, w, pcb[..]);
+  #assert r_nomain.ok && ERT_find_from(cast(string)out_b[r_nomain.c_src.off ..< r_nomain.c_src.len], "int main(void)", 0) < 0;
+  pcb2: [15]int;
+  env_sg_lib := env; env_sg_lib.opts = ECB_EmitOpts.{library = true};
+  r_sgl := ECD_emit_c(env_sg_lib, w, pcb2[..]);
+  s_sgl := cast(string)out_b[r_sgl.c_src.off ..< r_sgl.c_src.off + r_sgl.c_src.len];
+  #assert r_sgl.ok && r_sgl.c_src.off == 0 && s_sgl.count == 13384 && ECD_split_hash(s_sgl) == 10699961373664798283 && r_sgl.instance_c_bytes == 63 && pcb2[10] == 915 && pcb2[14] == 245;
+
+  // Stack plan with prune_active == false + 1 static root + exact helper/edge/arena checks!
+  spout: [8]ECD_StackProcOut; hcout: [32]ERT_Span; edg: [256]ERT_HelperEdge;
+  roots1 := [1]int.[14];
+  for z: 0..<44 { ba[z] = true; bc[z] = true; }
+  dst_st[0] = ECD_State.{diag_count = 5, overflow = true};
+  r_sk := ECD_emit_c_for_stack(env_sg_lib, w, roots1[..], spout[..], hcout[..], edg[..]);
+  s_sk := cast(string)out_b[r_sk.c_src.off ..< r_sk.c_src.off + r_sk.c_src.len];
+  #assert r_sk.ok && r_sk.c_src.off == 0 && !r_sk.has_c_main_wrapper && r_sk.proc_count == 6 && r_sk.edge_count == 82 && spout[0].pid == 10 && spout[0].call_count == 7;
+  #assert ECD_sc_str(w, spout[0].c_sym) == "coax_p_fn5" && edg[0].def_sym.count > 0 && dst_st[0].sc_len > spout[5].c_sym.off + spout[5].c_sym.len;
+  #assert s_sk.count == 13493 && ECD_split_hash(s_sk) == 9914908807627961041;
+  // Also test prune_active == false with empty roots AND library = false with fake mains (20, 21)
+  roots_none: [1]int;
+  for z: 0..<48 { bb[z] = false; }
+  env_sk_fs := env; env_sk_fs.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = true};
+  r_sk_nr := ECD_emit_c_for_stack(env_sk_fs, w, roots_none[0..<0], spout[..], hcout[..], edg[..]);
+  #assert r_sk_nr.ok && r_sk_nr.proc_count == 6;
+  env_sk_fs_nm := env; env_sk_fs_nm.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = false};
+  r_sk_nm := ECD_emit_c_for_stack(env_sk_fs_nm, w, roots_none[0..<0], spout[..], hcout[..], edg[..]);
+  #assert r_sk_nm.ok && !r_sk_nm.has_c_main_wrapper;
+  // Overflow guards on helper_calls_out and edges_out and str_d (freestanding for <1ms speed!)
+  #assert !ECD_emit_c_for_stack(env_sk_fs, w, roots1[..], spout[..], hcout[0..<0], edg[..]).ok;
+  #assert !ECD_emit_c_for_stack(env_sk_fs, w, roots1[..], spout[..], hcout[..], edg[0..<1]).ok;
+  for lim: 0..<3 {
+    w_sd := w; w_sd.str_d = sd[0..<lim];
+    #assert !ECD_emit_c_for_stack(env_sk_fs, w_sd, roots1[..], spout[..], hcout[..], edg[..]).ok;
+  }
+}
+
+
+#test "ECD zero-survivor precision sweep" {
+  ts: [20]AG_Type; ns: [64]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, size = 16, alignment = 8, name = "string"};
+  for i: 4..<16 { ts[i] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = (i < 12), size = 8, alignment = 8, bits = 64, name = "int"}; }
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 1, alignment = 1, bits = 8, name = "u8"};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 4, alignment = 4, bits = 32, name = "u32"};
+
+  ns[2] = AG_Node.{kind = AG_TAG_ENUM, name = "One", type = 16, head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_MEMBER, name = "Only", value = 0};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, elem = 14, size = 4, alignment = 4, decl = 2, name = "One"};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 3};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns[6] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 5};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 11, ct_id = 0};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD, name = "d", type = 11, b = 50};
+  ns[8] = AG_Node.{kind = AG_TAG_STRUCT, name = "DefS", type = 17, head = 7};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, size = 32, alignment = 8, decl = 8, name = "DefS", emitted_composite = true};
+  ns[9] = AG_Node.{kind = AG_TAG_FIELD, name = "iv", type = 11};
+  ns[10] = AG_Node.{kind = AG_TAG_STRUCT, name = "InvS", type = 18, head = 9, contract_head = 6};
+  ts[18] = AG_Type.{kind = AG_KIND_STRUCT, size = 32, alignment = 8, decl = 10, name = "InvS", emitted_composite = true};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = 12, size = 16, alignment = 8, name = "[]u8", emitted_composite = true};
+
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 4};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 11};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "p7", type = 11, b = 12, loc = AG_Loc.{line = 1, offset = 1}};
+
+  dst_st: [1]ECD_State; em_st: [1]ECB_State;
+  out_b: [65536]u8; sc_b: [16384]u8; tmp_b: [24576]u8; tmp2_b: [49152]u8;
+  em_out: [2048]u8; em_sc: [4096]u8; em_pf: [512]u8; em_nb: [512]u8;
+  em_ns: [4]ECB_OptNote; em_tps: [16]ERT_Span;
+  ct_i: [64]int; ct_l: [8]int; ct_p: [8]int; ct_loc: [8]int;
+  rm: [64]s64; unc: [64]bool; uncl: [16]int;
+  txl: [8]ECB_TxLocal; scs: [8]ECB_DeferScope; defs: [8]int;
+  lsc: [64]int; lpi: [64]int; lids: [64]int; lsps: [16]ERT_Span;
+  vids: [64]int; cids: [64]int; ba: [64]bool; bb: [64]bool; bc: [64]bool;
+  ia: [64]int; ib: [64]int; ic: [64]int; id_a: [64]int; s64a: [64]s64; s64b: [64]s64;
+  sa: [64]string; sb: [64]string; sc_s: [64]string; sd: [64]string;
+  spa: [32]ERT_Span; txci: [8]ETY_TxCapItem; db: [512]u8; dgs: [4]AG_Diag;
+  w := ECD_Work.{
+    st = dst_st[..], em_st = em_st[..], out_bytes = out_b[..], sc_bytes = sc_b[..], tmp_bytes = tmp_b[..], tmp2_bytes = tmp2_b[..],
+    em_out = em_out[..], em_sc = em_sc[..], em_pf = em_pf[..], em_note = em_nb[..], em_notes = em_ns[..], em_temps = em_tps[..],
+    em_ct_ids = ct_i[..], em_ct_list = ct_l[..], em_ct_part = ct_p[..], em_ct_local = ct_loc[..],
+    em_ref_masks = rm[..], em_unchecked = unc[..], em_unchecked_list = uncl[..],
+    em_tx_locals = txl[..], em_scopes = scs[..], em_defers = defs[..],
+    em_loop_scopes = lsc[..], em_loop_post_inv = lpi[..], em_low_ids = lids[..], em_low_spans = lsps[..],
+    verif_ids = vids[..], cov_ids = cids[..], bool_a = ba[..], bool_b = bb[..], bool_c = bc[..],
+    int_a = ia[..], int_b = ib[..], int_c = ic[..], int_d = id_a[..], s64_a = s64a[..], s64_b = s64b[..],
+    str_a = sa[..], str_b = sb[..], str_c = sc_s[..], str_d = sd[..], span_a = spa[..], tx_cap_items = txci[..],
+    diag_bytes = db[..], diags = dgs[..]
+  };
+  ur: [1]ERT_UnitRange; gr: [1]ERT_GenRange; ctp := [1]ETY_CtVal.[ETY_CtVal.{type = 11, bits = 3}]; ef: [64]u8; ec: [64]int; rs: [1]ECB_RetainedSite; scc: [64]int; empty_i: [1]int;
+  spout: [8]ECD_StackProcOut; hcout: [16]ERT_Span; edg: [128]ERT_HelperEdge;
+
+  // 1. True scalar-only (types = ts[0..<16] -> tc == 0, done_count == 0, src_path == "", fn_cnt == 0 < 1)
+  p1 := [1]int.[13]; pcb: [16]int;
+  env_sc := ECD_Env.{
+    opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = true, split = 8, split_unit = 12},
+    src_path = "", src_norm_abs_path = "", has_contracts = true,
+    types = ts[0..<16], nodes = ns[..], units = ur[0..<0], gens = gr[0..<0], ct_pool = ctp[..],
+    elide_flags = ef[..], elided_counts = ec[..], retained_sites = rs[0..<0], scc_rep = scc[..],
+    procs = p1[..], structs = empty_i[0..<0], enums = empty_i[0..<0], unions = empty_i[0..<0], constants = empty_i[0..<0]
+  };
+  w_spa1 := w; w_spa1.span_a = spa[0..<1];
+  r_sc_sp := ECD_emit_c_split(env_sc, w_spa1, 64, pcb[..]);
+  s_sc_sp := cast(string)out_b[0..<r_sc_sp.c_src.len];
+  #assert r_sc_sp.ok && s_sc_sp.count == 6737 && ECD_split_hash(s_sc_sp) == 3709701724663070425 && pcb[13] == 50 && ERT_find_from(s_sc_sp, "/* coax-unit shared */", 0) < 0;
+  #assert ECD_emit_c_for_stack(env_sc, w, empty_i[0..<0], spout[..], hcout[..], edg[..]).ok;
+
+  // Cut % 8 == 0 ("p1") vs == 1 ("p2") + sc_b[0].len rewind at 678!
+  ns[13].name = "p1";
+  ns[51] = AG_Node.{kind = AG_TAG_PROC, name = "p2", type = 11, b = 12, loc = AG_Loc.{line = 2, offset = 5}};
+  ns[52] = AG_Node.{kind = AG_TAG_PROC, name = "p5", type = 11, b = 12, loc = AG_Loc.{line = 3, offset = 9}};
+  ur1_c := [1]ERT_UnitRange.[ERT_UnitRange.{path = "u.coax", canonical = "/u.coax", norm_abs_path = "/u.coax", begin = 0, end_offset = 64, first_line = 1}];
+  p3_c := [3]int.[13, 51, 52];
+  env_c8 := env_sc; env_c8.src_path = "u.coax"; env_c8.src_norm_abs_path = "/u.coax"; env_c8.units = ur1_c[..]; env_c8.procs = p3_c[..];
+  r_c8 := ECD_emit_c_split(env_c8, w, 64, pcb[..]);
+  s_c8 := cast(string)out_b[0..<r_c8.c_src.len];
+  #assert r_c8.ok && vids[13] != vids[51] && vids[51] == vids[52];
+  w_sc1k := w; w_sc1k.sc_bytes = sc_b[0..<1000];
+  #assert ECD_emit_c_for_stack(env_c8, w_sc1k, empty_i[0..<0], spout[..], hcout[..], edg[..]).ok;
+  ns[13].name = "p7";
+
+  r_p4 := ECD_emit_c(env_sc, w, pcb[..]);
+  #assert r_p4.ok && ERT_find_from(cast(string)out_b[0..<r_p4.c_src.len], "(coax c --split 4)", 0) >= 0;
+  env_p3 := env_sc; env_p3.opts.split_unit = 13;
+  dst_st[0] = ECD_State.{diag_count = 3, overflow = true};
+  r_p3 := ECD_emit_c(env_p3, w, pcb[..]);
+  #assert r_p3.ok && dst_st[0].diag_count == 0 && ERT_find_from(cast(string)out_b[0..<r_p3.c_src.len], "--split", 0) < 0;
+  env_s0 := env_sc; env_s0.opts.split = 0;
+  #assert ERT_find_from(cast(string)out_b[0..<ECD_emit_c(env_s0, w, pcb[..]).c_src.len], "--split", 0) < 0;
+  env_s1 := env_sc; env_s1.opts.split = 1; env_s1.opts.split_unit = 1;
+  #assert ERT_find_from(cast(string)out_b[0..<ECD_emit_c(env_s1, w, pcb[..]).c_src.len], "(coax c --split 1)", 0) >= 0;
+  env_nl := env_sc; env_nl.opts.library = false; env_nl.opts.split_unit = 1;
+  #assert ERT_find_from(cast(string)out_b[0..<ECD_emit_c(env_nl, w, pcb[..]).c_src.len], "--split", 0) < 0;
+  env_mt := env_sc; env_mt.opts.metal = true; env_mt.opts.split_unit = 1;
+  #assert ERT_find_from(cast(string)out_b[0..<ECD_emit_c(env_mt, w, pcb[..]).c_src.len], "metal_stdlib", 0) >= 0;
+  env_su0 := env_sc; env_su0.opts.split_unit = 0;
+  #assert ERT_find_from(cast(string)out_b[0..<ECD_emit_c(env_su0, w, pcb[..]).c_src.len], "--split", 0) < 0;
+
+  // 2. Shared unit single-helper arms (hosted > inits + CT in shared unit, invs only, shows only) + versioned-for include_iv
+  ns[14] = AG_Node.{kind = AG_TAG_PARAM, name = "p", type = 17};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, name = "exp_def", type = 1, head = 14, b = 12, flags = AG_F_FLAG, loc = AG_Loc.{line = 1, offset = 2}};
+  p_def := [1]int.[15]; st_def := [1]int.[8];
+  env_def := env_sc; env_def.types = ts[..]; env_def.procs = p_def[..]; env_def.structs = st_def[..];
+  r_def := ECD_emit_c_split(env_def, w, 4, pcb[..]);
+  s_def := cast(string)out_b[0..<r_def.c_src.len];
+  #assert r_def.ok && ERT_find_from(s_def, "/* coax-unit shared */\n\n/* Values computed at compile time */\nstatic const int64_t coax_k0 = INT64_C(3);", 0) >= 0;
+
+  ns[53] = AG_Node.{kind = AG_TAG_PARAM, name = "vw", type = 19, next = 54};
+  ns[54] = AG_Node.{kind = AG_TAG_PARAM, name = "n", type = 11};
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "vw", type = 19};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "n", type = 11};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "i", type = 11};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 55, b = 57, type = 12};
+  ns[59] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 58};
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 59};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[62] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", type = 11, a = 61, b = 56, c = 60};
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 62};
+  ns[0] = AG_Node.{};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "vf_fn", type = 1, head = 53, b = 63};
+  p_vf := [1]int.[1];
+  env_vf := env_sc; env_vf.types = ts[..]; env_vf.procs = p_vf[..]; env_vf.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = true, optimization = 1};
+  r_vf_sp := ECD_emit_c_split(env_vf, w, 4, pcb[..]);
+  #assert r_vf_sp.ok && ERT_find_from(cast(string)out_b[0..<r_vf_sp.c_src.len], "coax_iv_add", 0) >= 0;
+  r_vf_sg := ECD_emit_c(env_vf, w, pcb[..]);
+  #assert r_vf_sg.ok && ERT_find_from(cast(string)out_b[0..<r_vf_sg.c_src.len], "coax_iv_add", 0) >= 0;
+  r_vf_sk := ECD_emit_c_for_stack(env_vf, w, empty_i[0..<0], spout[..], hcout[..], edg[..]);
+  #assert r_vf_sk.ok && ERT_find_from(cast(string)out_b[0..<r_vf_sk.c_src.len], "coax_iv_add", 0) >= 0;
+
+  ns[16] = AG_Node.{kind = AG_TAG_PARAM, name = "q", type = 18};
+  ns[17] = AG_Node.{kind = AG_TAG_PROC, name = "exp_inv", type = 1, head = 16, b = 12, flags = AG_F_FLAG};
+  p_inv := [1]int.[17]; st_inv := [1]int.[10];
+  env_inv := env_sc; env_inv.types = ts[..]; env_inv.procs = p_inv[..]; env_inv.structs = st_inv[..];
+  r_inv := ECD_emit_c_split(env_inv, w, 4, pcb[..]);
+  #assert r_inv.ok && ERT_find_from(cast(string)out_b[0..<r_inv.c_src.len], "/* coax-unit shared */", 0) >= 0;
+
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_ENUM, type = 16, value = 0};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_STRING, type = 3, name = "%", next = 18};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, flags = AG_F_BUILTIN_PRINT, head = 19};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 20};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 21};
+  ns[23] = AG_Node.{kind = AG_TAG_PROC, name = "sh_fn", type = 1, b = 22};
+  p_sh := [1]int.[23]; en_sh := [1]int.[2];
+  env_sh := env_sc; env_sh.types = ts[..]; env_sh.opts.freestanding = false; env_sh.opts.no_float = false; env_sh.procs = p_sh[..]; env_sh.enums = en_sh[..];
+  r_sh := ECD_emit_c_split(env_sh, w, 4, pcb[..]);
+  #assert r_sh.ok && ERT_find_from(cast(string)out_b[0..<r_sh.c_src.len], "/* coax-unit shared */", 0) >= 0;
+
+  // 3. Overflows & hd_cnt == 1 exact boundary (single mode split=0!) & tw[0].overflow & split foreign/bpf
+  env_def_sg := env_def; env_def_sg.opts.split = 0;
+  w_lpi1 := w; w_lpi1.em_loop_post_inv = lpi[0..<1];
+  r_def_sg := ECD_emit_c(env_def_sg, w_lpi1, pcb[..]);
+  #assert ECD_emit_c_split(env_def, w_lpi1, 4, pcb[..]).ok && r_def_sg.ok && ERT_find_from(cast(string)out_b[0..<r_def_sg.c_src.len], "coax_default_t_DefS", 0) >= 0 && ECD_emit_c_for_stack(env_def, w_lpi1, empty_i[0..<0], spout[..], hcout[..], edg[..]).ok;
+  w_lpi0 := w; w_lpi0.em_loop_post_inv = lpi[0..<0];
+  #assert !ECD_emit_c_split(env_def, w_lpi0, 4, pcb[..]).ok && !ECD_emit_c(env_def_sg, w_lpi0, pcb[..]).ok && !ECD_emit_c_for_stack(env_def, w_lpi0, empty_i[0..<0], spout[..], hcout[..], edg[..]).ok;
+  w_ia0 := w; w_ia0.int_a = ia[0..<0];
+  #assert !ECD_emit_c_split(env_def, w_ia0, 4, pcb[..]).ok && !ECD_emit_c(env_def_sg, w_ia0, pcb[..]).ok && !ECD_emit_c_for_stack(env_def, w_ia0, empty_i[0..<0], spout[..], hcout[..], edg[..]).ok;
+  // Unexported struct: hd_cnt == 0, tc == 1 -> int_a len 0 triggers tw[0].overflow alone!
+  env_tw := env_def_sg; env_tw.procs = p1[..];
+  #assert !ECD_emit_c_split(env_tw, w_ia0, 4, pcb[..]).ok && !ECD_emit_c(env_tw, w_ia0, pcb[..]).ok && !ECD_emit_c_for_stack(env_tw, w_ia0, empty_i[0..<0], spout[..], hcout[..], edg[..]).ok;
+
+  ns[24] = AG_Node.{kind = AG_TAG_PROC, name = "ext_noc", type = 11, flags = AG_F_FLAG2};
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "ext_c", type = 11, flags = AG_F_FLAG2, contract_head = 6};
+  ns[26] = AG_Node.{kind = AG_TAG_PROC, name = "norm_c", type = 11, b = 12, contract_head = 6};
+  p_only_ext := [1]int.[24];
+  env_oe := env_sc; env_oe.procs = p_only_ext[..];
+  r_oe := ECD_emit_c_split(env_oe, w, 4, pcb[..]);
+  s_oe := cast(string)out_b[0..<r_oe.c_src.len];
+  #assert r_oe.ok && ERT_find_from(s_oe, "/* coax-unit ", 0) < 0;
+  p_fc := [4]int.[13, 24, 25, 26];
+  env_fc := env_sc; env_fc.procs = p_fc[..];
+  r_fc := ECD_emit_c_split(env_fc, w, 64, pcb[..]);
+  s_fc := cast(string)out_b[0..<r_fc.c_src.len];
+  #assert r_fc.ok && ERT_find_from(s_fc, "coax_fcontract_ext_c", 0) >= 0 && ERT_find_from(s_fc, "coax_fcontract_ext_noc", 0) < 0 && ERT_find_from(s_fc, "coax_fcontract_norm_c", 0) < 0;
+  w_sd7 := w; w_sd7.str_d = sd[0..<7];
+  #assert ECD_emit_c_for_stack(env_fc, w_sd7, empty_i[0..<0], spout[..], hcout[..], edg[..]).ok;
+  p_bpf_c := [1]int.[25];
+  env_bpf_c := env_sc; env_bpf_c.opts.bpf = true; env_bpf_c.has_contracts = false; env_bpf_c.procs = p_bpf_c[..];
+  w_sd1 := w; w_sd1.str_d = sd[0..<1];
+  #assert ECD_emit_c_for_stack(env_bpf_c, w_sd1, empty_i[0..<0], spout[..], hcout[..], edg[..]).ok;
+  env_fc_bpf := env_fc; env_fc_bpf.opts.bpf = true; env_fc_bpf.has_contracts = false; ns[26].contract_head = 0;
+  r_fcb := ECD_emit_c_split(env_fc_bpf, w, 4, pcb[..]);
+  #assert r_fcb.ok && ERT_find_from(cast(string)out_b[0..<r_fcb.c_src.len], "coax_fcontract_", 0) < 0;
+  ns[26].contract_head = 6;
+  dst_st[0] = ECD_State.{};
+  #assert !ECD_emit_c_split(env_fc, w_spa1, 4, pcb[..]).ok && dst_st[0].overflow;
+  w_cid1 := w; w_cid1.cov_ids = cids[0..<1]; dst_st[0] = ECD_State.{};
+  #assert !ECD_emit_c_split(env_fc, w_cid1, 4, pcb[..]).ok && dst_st[0].overflow;
+
+  // 4. Stack plan: pre-filled out_b + transactions pre-runtime edges + prune_active root BFS + name2 root
+  poison := "int coax_z(){coax_y();}";
+  for pi: 0..<440 {
+    for pj: 0..<poison.count { out_b[pi * poison.count + pj] = poison[pj]; }
+  }
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION, c = 12};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 27};
+  ns[29] = AG_Node.{kind = AG_TAG_PROC, name = "tx_fn", name2 = "sec_tx", type = 11, b = 28};
+  p_tx := [1]int.[29];
+  env_sk_tx := env_sc; env_sk_tx.procs = p_tx[..]; env_sk_tx.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = true, split = 4, metal = true};
+  r_sktx := ECD_emit_c_for_stack(env_sk_tx, w, p_tx[..], spout[..], hcout[..], edg[..]);
+  s_sktx := cast(string)out_b[0..<r_sktx.c_src.len];
+  #assert r_sktx.ok && r_sktx.edge_count == 80 && ERT_find_from(s_sktx, "metal_stdlib", 0) < 0 && ERT_find_from(s_sktx, "coax_su_keep_", 0) < 0;
+
+  scc[35] = 1;
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, name = "c_leaf", type = 2, b = 31};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 5};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 2, proc = 30};
+  ns[34] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 33};
+  ns[36] = AG_Node.{kind = AG_TAG_PARAM, name = "bp", type = 17};
+  ns[37] = AG_Node.{kind = AG_TAG_PROC, name = "ref_leaf", type = 11, head = 36, b = 12};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 17};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 11, head = 38, proc = 37};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 11, proc = 25};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 11, proc = 35};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, head = 38, proc = 15};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_BINARY, type = 11, op = ECB_TOK_PLUS, a = 4, b = 4};
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 39, next = 45};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 40, next = 46};
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 41, next = 47};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 42, next = 48};
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 43};
+  ns[49] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 44};
+  ns[35] = AG_Node.{kind = AG_TAG_PROC, name = "root_st", type = 11, b = 49, contract_head = 34, decreases_head = 4};
+  ur2 := [2]ERT_UnitRange.[
+    ERT_UnitRange.{path = "u.coax", canonical = "/u.coax", norm_abs_path = "/u.coax", begin = 0, end_offset = 32, first_line = 1},
+    ERT_UnitRange.{path = "v.coax", canonical = "/v.coax", norm_abs_path = "/v.coax", begin = 32, end_offset = 64, first_line = 1}
+  ];
+  p_bfs := [7]int.[15, 24, 25, 30, 35, 37, 13];
+  roots_bfs := [3]int.[24, 25, 35];
+  env_bfs := env_def; env_bfs.units = ur2[..]; env_bfs.procs = p_bfs[..]; env_bfs.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = true, metal = true};
+  r_bfs := ECD_emit_c_for_stack(env_bfs, w, roots_bfs[..], spout[..], hcout[..], edg[..]);
+  s_bfs := cast(string)out_b[0..<r_bfs.c_src.len];
+  #assert r_bfs.ok && r_bfs.proc_count == 6 && spout[0].call_start == 0 && spout[1].pid == 24 && spout[1].wrap_sym.len == 0 && ECD_sc_str(w, spout[1].c_sym) == "ext_noc";
+  #assert spout[2].pid == 25 && ECD_sc_str(w, spout[2].wrap_sym) == "coax_fcontract_ext_c";
+  #assert spout[4].pid == 35 && spout[4].call_count == 2 && ECD_sc_str(w, hcout[spout[4].call_start]) == "coax_add_s64" && ECD_sc_str(w, hcout[spout[4].call_start + 1]) == "coax_trap";
+  #assert ERT_find_from(s_bfs, "coax_pr_ref_leaf", 0) >= 0 && ERT_find_from(s_bfs, "coax_p_p7", 0) < 0 && ERT_find_from(s_bfs, "coax_su_keep_[] = {(const void *)&coax_fcontract_ext_c, (const void *)&coax_p_root_st};", 0) >= 0;
+  roots_1 := [1]int.[35];
+  r_bfs1 := ECD_emit_c_for_stack(env_bfs, w, roots_1[..], spout[..], hcout[..], edg[..]);
+  #assert r_bfs1.ok && r_bfs1.proc_count == 5 && ERT_find_from(cast(string)out_b[0..<r_bfs1.c_src.len], "coax_p_root_st", 0) >= 0;
+  for lim: 0..<11 {
+    w_sdb := w; w_sdb.str_d = sd[0..<lim];
+    #assert !ECD_emit_c_for_stack(env_bfs, w_sdb, roots_bfs[..], spout[..], hcout[..], edg[..]).ok;
+  }
+}

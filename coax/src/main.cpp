@@ -47,6 +47,7 @@
 #include "verify-pass.h"
 #include "jobs-pass.h"
 #include "trap-elide.h"
+#include "emit-c-pass.h"
 #else
 #include "proto_importer.h"
 #endif
@@ -176,7 +177,6 @@ bool idiom_repair(const std::string &text, size_t offset, const char *code, cons
 }
 }  // namespace coax
 #include "eval.cpp"
-#include "emit_c.cpp"
 namespace coax {
 static std::vector<coax_t_AG_Node> vr_sync_nodes(const File *file) {
   if (!file || !file->check_input) return {};
@@ -271,6 +271,790 @@ extern char **environ;
 
 namespace coax {
 static bool g_require_effect_declarations = true;
+
+struct WarpInfo {
+  std::set<const Stmt *> lane_loops, lane_arrays;
+  std::map<const Expr *, int64_t> lane_index;
+  std::set<const ProcDecl *> warp_kernels;
+  std::set<const Expr *> mma_calls;
+  std::map<const Stmt *, int64_t> thread_loops, thread_arrays;
+  std::map<const Expr *, int64_t> thread_index;
+  std::map<const ProcDecl *, int64_t> group_kernels;
+  std::map<const ProcDecl *, std::vector<const Stmt *>> shared_arrays;
+  std::set<const Stmt *> shared_decls, accumulators;
+  std::map<const Expr *, int> apple_calls;
+};
+WarpInfo g_warp;
+
+#ifndef COAX_BOOTSTRAP_IMPORTER
+static std::string emit_gpu_compute(const File *file, const EmitOptions &opts, bool metal) {
+  if (!file || !file->check_input || !file->src) return "";
+  auto &ag_nodes = file->check_input->ag_nodes;
+  const auto &ag_types = file->check_input->ag_types;
+  const auto &objs = file->check_input->objects;
+  const size_t n_nodes = ag_nodes.size();
+  const size_t n_types = ag_types.size();
+  for (const ProcDecl *p : file->procs) {
+    if (p && p->check_unit && p->ck_id > 0 && (size_t)p->ck_id < n_nodes)
+      ag_nodes[(size_t)p->ck_id].flags |= 512ull;
+  }
+  for (size_t id = 1; id < n_nodes && id < objs.size(); id++) {
+    const uint32_t k = ag_nodes[id].kind;
+    if (((k >= 16u && k <= 39u) || k == 87u) && objs[id]) {
+      const Expr *e = static_cast<const Expr *>(objs[id]);
+      const uint32_t want_k = e->kind == ExprKind::hole ? 87u : (uint32_t)e->kind + 16u;
+      if (want_k != k) {
+        ag_nodes[id].kind = want_k;
+        if (e->type && e->type->ck_id > 0) ag_nodes[id].type = e->type->ck_id;
+        ag_nodes[id].a = 0; ag_nodes[id].b = 0; ag_nodes[id].c = 0;
+        if (e->kind == ExprKind::int_lit || e->kind == ExprKind::bool_lit || e->kind == ExprKind::enum_value)
+          ag_nodes[id].value = e->int_value;
+        else if (e->kind == ExprKind::float_lit)
+          memcpy(&ag_nodes[id].floating, &e->float_value, 8);
+        else if (e->kind == ExprKind::string_lit)
+          ag_nodes[id].name = {e->text.data, e->text.count};
+      }
+    }
+  }
+  std::vector<int64_t> file_procs;
+  file_procs.reserve((size_t)file->procs.count);
+  for (const ProcDecl *p : file->procs) {
+    if (p && !p->check_unit && p->ck_id > 0 && (size_t)p->ck_id < n_nodes)
+      file_procs.push_back(p->ck_id);
+  }
+  std::vector<uint8_t> warp_kind(std::max<size_t>(1, n_nodes), 0u);
+  std::vector<int64_t> warp_val(std::max<size_t>(1, n_nodes), 0);
+  auto set_wk = [&](int32_t id, uint8_t wk, int64_t wv = 0) {
+    if (id > 0 && (size_t)id < n_nodes) { warp_kind[(size_t)id] = wk; warp_val[(size_t)id] = wv; }
+  };
+  for (const Stmt *s : g_warp.lane_loops) if (s) set_wk(s->ck_id, 1);
+  for (const Stmt *s : g_warp.lane_arrays) if (s) set_wk(s->ck_id, 2);
+  for (const auto &[s, sz] : g_warp.thread_loops) if (s) set_wk(s->ck_id, 3, sz);
+  for (const auto &[s, sz] : g_warp.thread_arrays) if (s) set_wk(s->ck_id, 4, sz);
+  for (const Stmt *s : g_warp.shared_decls) if (s) set_wk(s->ck_id, 5);
+  for (const Stmt *s : g_warp.accumulators) if (s) set_wk(s->ck_id, 6);
+  for (const auto &[e, k] : g_warp.lane_index) if (e) set_wk(e->ck_id, 7, k);
+  for (const auto &[e, k] : g_warp.thread_index) if (e) set_wk(e->ck_id, 8, k);
+  for (const Expr *e : g_warp.mma_calls) if (e) set_wk(e->ck_id, 9);
+  for (const auto &[e, kind] : g_warp.apple_calls) if (e) set_wk(e->ck_id, 10, kind);
+  for (const ProcDecl *p : g_warp.warp_kernels) if (p) set_wk(p->ck_id, 11);
+  for (const auto &[p, sz] : g_warp.group_kernels) if (p) set_wk(p->ck_id, 12, sz);
+
+  std::vector<int64_t> shared_off(std::max<size_t>(1, n_nodes), 0), shared_len(std::max<size_t>(1, n_nodes), 0), shared_list;
+  for (const auto &[p, decls] : g_warp.shared_arrays) {
+    if (!p || p->ck_id <= 0 || (size_t)p->ck_id >= n_nodes) continue;
+    const size_t off = shared_list.size();
+    for (const Stmt *d : decls) if (d && d->ck_id > 0 && (size_t)d->ck_id < n_nodes) shared_list.push_back(d->ck_id);
+    shared_off[(size_t)p->ck_id] = (int64_t)off;
+    shared_len[(size_t)p->ck_id] = (int64_t)(shared_list.size() - off);
+  }
+
+  std::vector<uint8_t> elide_flags(std::max<size_t>(1, n_nodes), 0u);
+  if (!opts.bpf && file->trap_elide && !file->trap_elide->codegen_disabled) {
+    for (const Expr *e : file->trap_elide->elided_exprs)
+      if (e && e->ck_id > 0 && (size_t)e->ck_id < n_nodes) elide_flags[(size_t)e->ck_id] |= 1u;
+    for (const Stmt *s : file->trap_elide->elided_assigns)
+      if (s && s->ck_id > 0 && (size_t)s->ck_id < n_nodes) elide_flags[(size_t)s->ck_id] |= 2u;
+  }
+
+  const size_t proc_cap = std::max<size_t>(4, file_procs.size() + 4);
+  std::vector<uint8_t> seen_scratch(std::max<size_t>(1, n_nodes), 0u), res_kind(std::max<size_t>(1, n_nodes), 0u), nflags(std::max<size_t>(1, n_nodes), 0u);
+  std::vector<int64_t> res_target(std::max<size_t>(1, n_nodes), 0);
+  std::vector<int32_t> callee_pidx(std::max<size_t>(1, n_nodes), -1);
+  std::vector<coax_t_EGN_NIv> node_iv(std::max<size_t>(1, n_nodes));
+  std::vector<int64_t> procs_out(proc_cap, 0), nprocs_out(1, 0), pre_note_end(1, 0), proc_note_end(proc_cap, 0);
+  std::vector<uint64_t> ro_masks(proc_cap, 0), narrow_guards(proc_cap, 0);
+  std::vector<uint8_t> has_narrow(proc_cap, 0u);
+  std::vector<int64_t> type_scratch(std::max<size_t>(64, 2 * n_types), 0);
+  std::vector<coax_t_EGN_NoteState> nst(1);
+
+  size_t note_cap = opts.notes ? 1024 : 8, nbuf_cap = opts.notes ? 131072 : 64;
+  size_t nproto_cap = 65536, fns_cap = 1048576, fbuf_cap = 524288, tbuf_cap = 131072, ebuf_cap = 262144, dyn_cap = 1048576, seg_cap = 512;
+  std::vector<coax_t_EGN_Note> notes;
+  std::vector<uint8_t> nbuf, nproto_buf, fns_buf, fbuf, tbuf, ebuf, dyn_buf;
+  std::vector<coax_string> out_segs;
+  int64_t dummy_i64 = 0, nsegs = -1;
+  for (int attempt = 0; attempt < 8; attempt++) {
+    notes.resize(note_cap); nbuf.resize(nbuf_cap); nproto_buf.resize(nproto_cap);
+    fns_buf.resize(fns_cap); fbuf.resize(fbuf_cap); tbuf.resize(tbuf_cap);
+    ebuf.resize(ebuf_cap); dyn_buf.resize(dyn_cap); out_segs.resize(seg_cap);
+    const coax_rv_s64 fp_rv = {file_procs.empty() ? &dummy_i64 : file_procs.data(), (int64_t)file_procs.size()};
+    const coax_rv_s64 sl_rv = {shared_list.empty() ? &dummy_i64 : shared_list.data(), (int64_t)shared_list.size()};
+    const coax_string sp = {file->src->path.data(), (int64_t)file->src->path.size()};
+    auto fn = metal ? EMC_emit_metal_compute : ECU_emit_cuda;
+    nsegs = fn(
+        file_ag_types(file), file_ag_nodes(file), fp_rv, sp,
+        (int64_t)opts.optimization, opts.wrapping, opts.notes,
+        {warp_kind.data(), (int64_t)warp_kind.size()}, {warp_val.data(), (int64_t)warp_val.size()},
+        {shared_off.data(), (int64_t)shared_off.size()}, {shared_len.data(), (int64_t)shared_len.size()}, sl_rv,
+        {elide_flags.data(), (int64_t)elide_flags.size()},
+        {reinterpret_cast<bool *>(seen_scratch.data()), (int64_t)seen_scratch.size()},
+        {res_kind.data(), (int64_t)res_kind.size()}, {res_target.data(), (int64_t)res_target.size()},
+        {callee_pidx.data(), (int64_t)callee_pidx.size()}, {node_iv.data(), (int64_t)node_iv.size()},
+        {nflags.data(), (int64_t)nflags.size()}, {procs_out.data(), (int64_t)procs_out.size()},
+        {nprocs_out.data(), 1}, {pre_note_end.data(), 1}, {proc_note_end.data(), (int64_t)proc_note_end.size()},
+        {ro_masks.data(), (int64_t)ro_masks.size()},
+        {reinterpret_cast<bool *>(has_narrow.data()), (int64_t)has_narrow.size()},
+        {narrow_guards.data(), (int64_t)narrow_guards.size()},
+        {type_scratch.data(), (int64_t)type_scratch.size()},
+        {notes.data(), (int64_t)notes.size()}, {nbuf.data(), (int64_t)nbuf.size()}, {nst.data(), 1},
+        {nproto_buf.data(), (int64_t)nproto_buf.size()}, {fns_buf.data(), (int64_t)fns_buf.size()},
+        {fbuf.data(), (int64_t)fbuf.size()}, {tbuf.data(), (int64_t)tbuf.size()},
+        {ebuf.data(), (int64_t)ebuf.size()}, {dyn_buf.data(), (int64_t)dyn_buf.size()},
+        {out_segs.data(), (int64_t)out_segs.size()});
+    if (nsegs >= 0) break;
+    note_cap *= 2; nbuf_cap *= 2; nproto_cap *= 2; fns_cap *= 2;
+    fbuf_cap *= 2; tbuf_cap *= 2; ebuf_cap *= 2; dyn_cap *= 2; seg_cap *= 2;
+  }
+  if (nsegs < 0) { fputs("coax: internal error: GPU emitter buffer overflow\n", stderr); abort(); }
+  if (opts.notes && file->src) {
+    auto emit_note_range = [&](int64_t lo, int64_t hi) {
+      for (int64_t ni = lo; ni < hi && ni < nst[0].count; ni++) {
+        const coax_t_EGN_Note &n = notes[(size_t)ni];
+        emit_opt_note(file->src, Loc{(int32_t)n.loc.line, (int32_t)n.loc.column, (int32_t)n.loc.offset},
+                      std::string(n.code.data, (size_t)n.code.count).c_str(),
+                      std::string(n.category.data, (size_t)n.category.count).c_str(),
+                      std::string(n.proc_name.data, (size_t)n.proc_name.count),
+                      std::string(reinterpret_cast<const char *>(nbuf.data()) + n.msg_off, (size_t)n.msg_len));
+      }
+    };
+    emit_note_range(0, pre_note_end[0]);
+    int64_t prev_end = pre_note_end[0];
+    for (int64_t pi = 0; pi < nprocs_out[0]; pi++) {
+      const ProcDecl *p = static_cast<const ProcDecl *>(file_ag_object(file, procs_out[(size_t)pi]));
+      if (p && file->trap_elide && !p->check_unit && !file->trap_elide->codegen_disabled) {
+        auto sit = file->trap_elide->summaries.find(p);
+        if (sit != file->trap_elide->summaries.end()) {
+          const ProcTrapSummary &ts = sit->second;
+          if (ts.elided_count > 0) {
+            emit_opt_note(file->src, p->loc, "N0501", "trap-elided", to_std(p->name),
+                          "statically proved and elided " + std::to_string(ts.elided_count) + " runtime trap check(s)");
+          }
+          for (const TrapRetainedSite &rs : ts.retained) {
+            if (ts.elided_count > 0 || rs.in_hot_context) {
+              emit_opt_note(file->src, rs.loc, "N0502", "trap-retained", to_std(p->name),
+                            "retained " + rs.kind + ": prove " + rs.condition + " to elide");
+            }
+          }
+        }
+      }
+      emit_note_range(prev_end, proc_note_end[(size_t)pi]);
+      prev_end = proc_note_end[(size_t)pi];
+    }
+  }
+  size_t total_bytes = 0;
+  for (int64_t i = 0; i < nsegs; i++) total_bytes += (size_t)out_segs[(size_t)i].count;
+  std::string out;
+  out.reserve(total_bytes);
+  for (int64_t i = 0; i < nsegs; i++) {
+    if (out_segs[(size_t)i].count > 0)
+      out.append(out_segs[(size_t)i].data, (size_t)out_segs[(size_t)i].count);
+  }
+  return out;
+}
+std::string emit_cuda(const File *file, const EmitOptions &opts) { return emit_gpu_compute(file, opts, false); }
+std::string emit_metal_compute(const File *file, const EmitOptions &opts) { return emit_gpu_compute(file, opts, true); }
+#else
+std::string emit_cuda(const File *, const EmitOptions &) { return ""; }
+std::string emit_metal_compute(const File *, const EmitOptions &) { return ""; }
+#endif
+
+static const char *STRICT_MATH_SEED =
+#include "../bootstrap/strict-math.inc"
+;
+static const char *TRANSACTION_SEED =
+#include "../bootstrap/transaction-runtime.inc"
+;
+size_t g_instance_c_bytes = 0;
+
+std::string debug_source_hash(const std::string &text) {
+  uint8_t out[64];
+  if (ECD_debug_source_hash({text.data(), (int64_t)text.size()}, {out, 64}))
+    return std::string(reinterpret_cast<const char *>(out), 64);
+  return "";
+}
+
+static std::string unit_text_sha(const SourceUnit &unit) {
+  if (!unit.lexed) return debug_source_hash(unit.text);
+  if (unit.lexed->text_sha.empty()) {
+    unit.lexed->text_sha = debug_source_hash(unit.text);
+    if (!unit.lexed->text_sha.empty()) serve_keep_unit(unit.lexed);
+  }
+  return unit.lexed->text_sha;
+}
+
+static std::string host_c_type(const File *file, Type t) {
+  if (!file || !t) return "void";
+  for (size_t cap = 128; cap <= (1u << 16); cap *= 2) {
+    std::vector<uint8_t> out(cap), sc(cap * 2);
+    const int64_t len = ECD_c_type(file_ag_types(file), file_ag_nodes(file), t->ck_id, {out.data(), (int64_t)out.size()}, {sc.data(), (int64_t)sc.size()});
+    if (len >= 0) return std::string(reinterpret_cast<const char *>(out.data()), (size_t)len);
+  }
+  return "void";
+}
+
+struct LoweringPolicy { bool wrapping = false, traps = true; };
+static bool lowering_sequenced(const File *file, const std::vector<const Expr *> &ops, LoweringPolicy p) {
+  std::vector<int64_t> ids;
+  ids.reserve(ops.size());
+  for (const Expr *e : ops) ids.push_back(e ? e->ck_id : 0);
+  return ECB_lowering_sequenced(file_ag_nodes(file), {ids.data(), (int64_t)ids.size()}, p.wrapping, p.traps);
+}
+static bool lowering_place_first(const File *file, const Expr *target, const Expr *value, LoweringPolicy p) {
+  return ECB_lowering_place_first(file_ag_nodes(file), target ? target->ck_id : 0, value ? value->ck_id : 0, p.wrapping, p.traps);
+}
+static bool lowering_compound_staged(const File *file, const Expr *target, const Expr *value, LoweringPolicy p) {
+  return ECB_lowering_compound_staged(file_ag_nodes(file), target ? target->ck_id : 0, value ? value->ck_id : 0, p.wrapping, p.traps);
+}
+
+struct StackProcCInfo {
+  const ProcDecl *proc = nullptr;
+  std::string c_symbol;
+  std::string wrapper_c_symbol;
+  std::vector<std::string> helper_calls;
+};
+struct StackCPlan {
+  std::string c_source;
+  bool has_c_main_wrapper = false;
+  std::string main_body_symbol;
+  std::vector<StackProcCInfo> procs;
+  std::map<std::string, std::vector<std::string>> runtime_helper_edges;
+};
+
+static int64_t flatten_ct_value(const Value &v, std::vector<coax_t_ETY_CtVal> &pool) {
+  auto fill = [&](auto &self, size_t slot, const Value &val) -> void {
+    coax_t_ETY_CtVal ec{};
+    ec.type = val.type ? val.type->ck_id : 0;
+    ec.bits = val.bits;
+    memcpy(&ec.float_bits, &val.f, 8);
+    ec.text = {val.s.data, val.s.count};
+    ec.sum_tag = val.sum_tag;
+    pool[slot] = ec;
+    if (!val.type) return;
+    if (val.type->physical || is_sum(val.type)) {
+      if (val.agg && !val.agg->empty()) {
+        const size_t ch = pool.size();
+        pool.emplace_back();
+        self(self, ch, (*val.agg)[0]);
+        pool[slot].child_off = (int64_t)ch;
+        pool[slot].child_count = 1;
+      }
+    } else if ((val.type->kind == TypeKind::struct_ || val.type->kind == TypeKind::array) && val.agg && !val.agg->empty()) {
+      const size_t n = val.agg->size();
+      const size_t base = pool.size();
+      pool.resize(base + n);
+      pool[slot].child_off = (int64_t)base;
+      pool[slot].child_count = (int64_t)n;
+      for (size_t k = 0; k < n; k++) self(self, base + k, (*val.agg)[k]);
+    }
+  };
+  const size_t root = pool.size();
+  pool.emplace_back();
+  fill(fill, root, v);
+  return (int64_t)root;
+}
+
+struct EcdBridgeInput {
+  std::string src_norm_abs, sandbox_hdr;
+  std::vector<std::string> str_pool;
+  std::vector<coax_t_ERT_UnitRange> units;
+  std::vector<coax_t_ERT_GenRange> gens;
+  std::vector<coax_t_ETY_CtVal> ct_pool;
+  std::vector<uint8_t> elide_flags;
+  std::vector<int64_t> elided_counts, scc_rep, procs, structs, enums, unions, constants;
+  std::vector<coax_t_ECB_RetainedSite> retained_sites;
+  coax_t_ECD_Env env{};
+};
+
+static bool build_ecd_input(const File *file, const EmitOptions &opts, bool need_shas, bool need_sandbox, EcdBridgeInput *in) {
+  if (!file || !file->check_input || !file->src) return false;
+  auto &ag_nodes = file->check_input->ag_nodes;
+  const auto &objs = file->check_input->objects;
+  for (const ProcDecl *p : file->procs) {
+    if (p && p->ck_id > 0 && (size_t)p->ck_id < ag_nodes.size()) {
+      if (p->check_unit) ag_nodes[(size_t)p->ck_id].flags |= 512ull;
+      else ag_nodes[(size_t)p->ck_id].flags &= ~512ull;
+    }
+  }
+  for (size_t id = 1; id < ag_nodes.size() && id < objs.size(); id++) {
+    auto &an = ag_nodes[id];
+    if (((an.kind >= 16u && an.kind <= 39u) || an.kind == 87u) && objs[id]) {
+      const auto *e = static_cast<const Expr *>(objs[id]);
+      an.old_index = e->old_index;
+      const uint32_t ek = (e->kind == ExprKind::hole) ? 87u : (16u + (uint32_t)e->kind);
+      if (an.kind != ek || ek == 16u || ek == 17u || ek == 18u || ek == 19u || ek == 32u || ek == 33u) {
+        an.kind = ek;
+        if (e->type) an.type = e->type->ck_id;
+        an.flags = e->negative ? (an.flags | 4ull) : (an.flags & ~4ull);
+        an.flags = e->folded ? (an.flags | 8ull) : (an.flags & ~8ull);
+        an.value = e->int_value;
+        memcpy(&an.floating, &e->float_value, 8);
+        if (e->kind == ExprKind::string_lit) an.name = {e->text.data, e->text.count};
+        if (!e->lhs && !e->rhs && !e->third && e->args.count == 0 && e->fields.count == 0)
+          an.a = an.b = an.c = an.head = an.tail = 0;
+      }
+      an.ct_id = (e->kind == ExprKind::ct_value && e->ct) ? flatten_ct_value(*e->ct, in->ct_pool) : -1;
+    }
+  }
+  auto scs = [](const std::string &s) -> coax_string { return {s.data(), (int64_t)s.size()}; };
+  in->src_norm_abs = std::filesystem::absolute(file->src->path).lexically_normal().string();
+  if (need_sandbox && opts.lock_syscalls && !opts.bpf && !opts.freestanding) {
+    std::string sb_stem = std::filesystem::path(file->src->path).stem().string();
+    if (sb_stem.empty()) sb_stem = "program";
+    in->sandbox_hdr = emit_c_sandbox_header(file, opts, sb_stem, compiler_executable_hash());
+  }
+  const std::string &stxt = file->src->text;
+  in->str_pool.reserve(file->src->units.size() * 2 + file->src->generated.size() * 2);
+  auto keep_str = [&](std::string &&s) -> coax_string { in->str_pool.push_back(std::move(s)); return scs(in->str_pool.back()); };
+  for (const auto &u : file->src->units) {
+    const size_t b = std::min<size_t>(stxt.size(), (size_t)std::max<int32_t>(0, u->begin));
+    const size_t e = std::min<size_t>(stxt.size(), (size_t)std::max<int32_t>(0, u->end));
+    const int64_t nl = e >= b ? (int64_t)std::count(stxt.begin() + (ptrdiff_t)b, stxt.begin() + (ptrdiff_t)e, '\n') : 0;
+    coax_string norm = keep_str(std::filesystem::absolute(u->path).lexically_normal().string());
+    coax_string sha = need_shas ? keep_str(unit_text_sha(*u)) : coax_string{nullptr, 0};
+    in->units.push_back({scs(u->path), scs(u->canonical), norm, sha, u->begin, u->end, u->first_line, nl, u->check_unit});
+  }
+  for (const auto &g : file->src->generated) {
+    const size_t gs = std::min<size_t>(stxt.size(), (size_t)std::max<int32_t>(0, g.start));
+    const size_t ge = std::min<size_t>(stxt.size(), (size_t)std::max<int32_t>(0, g.end));
+    const int64_t fl = 1 + (int64_t)std::count(stxt.begin(), stxt.begin() + (ptrdiff_t)gs, '\n');
+    const int64_t ll = 1 + (int64_t)std::count(stxt.begin(), stxt.begin() + (ptrdiff_t)ge, '\n');
+    SourcePoint pt = source_point(file->src, g.directive);
+    const SourceUnit *gu = source_unit_at(file->src, g.directive);
+    coax_string ppath = keep_str(std::move(pt.path));
+    coax_string pnorm = keep_str(std::filesystem::absolute(std::string(ppath.data, (size_t)ppath.count)).lexically_normal().string());
+    in->gens.push_back({g.start, g.end, fl, ll, {g.directive.line, g.directive.col, g.directive.offset},
+                        ppath, pt.loc.line, gu != nullptr, gu ? scs(gu->canonical) : coax_string{nullptr, 0}, pnorm});
+  }
+  const size_t nc = ag_nodes.size();
+  in->elide_flags.assign(nc, 0u);
+  in->elided_counts.assign(nc, 0);
+  in->scc_rep.assign(nc, 0);
+  const bool elide_dis = !file->trap_elide || file->trap_elide->codegen_disabled || trap_elide_disabled();
+  if (file->trap_elide) {
+    const TrapElidePlan &tp = *file->trap_elide;
+    for (const Expr *e : tp.elided_exprs) if (e && e->ck_id > 0 && (size_t)e->ck_id < nc) in->elide_flags[(size_t)e->ck_id] |= 1u;
+    for (const Stmt *s : tp.elided_assigns) if (s && s->ck_id > 0 && (size_t)s->ck_id < nc) in->elide_flags[(size_t)s->ck_id] |= 2u;
+    for (const Stmt *s : tp.proved_asserts) if (s && s->ck_id > 0 && (size_t)s->ck_id < nc) in->elide_flags[(size_t)s->ck_id] |= 4u;
+    for (const Stmt *s : tp.proved_while_decreases) if (s && s->ck_id > 0 && (size_t)s->ck_id < nc) in->elide_flags[(size_t)s->ck_id] |= 8u;
+    for (const Stmt *s : tp.proved_loop_invariants) if (s && s->ck_id > 0 && (size_t)s->ck_id < nc) in->elide_flags[(size_t)s->ck_id] |= 16u;
+    for (const Expr *e : tp.proved_call_decreases) if (e && e->ck_id > 0 && (size_t)e->ck_id < nc) in->elide_flags[(size_t)e->ck_id] |= 32u;
+    for (const auto &[p, rep] : tp.scc_rep)
+      if (p && rep && p->ck_id > 0 && rep->ck_id > 0 && (size_t)p->ck_id < nc) in->scc_rep[(size_t)p->ck_id] = rep->ck_id;
+    for (const auto &[p, ts] : tp.summaries) {
+      if (!p || p->ck_id <= 0 || (size_t)p->ck_id >= nc) continue;
+      in->elided_counts[(size_t)p->ck_id] = ts.elided_count;
+      for (const TrapRetainedSite &rs : ts.retained)
+        in->retained_sites.push_back({p->ck_id, {rs.loc.line, rs.loc.col, rs.loc.offset}, rs.in_hot_context, scs(rs.kind), scs(rs.condition)});
+    }
+  }
+  for (const ProcDecl *p : file->procs) if (p && p->ck_id > 0) in->procs.push_back(p->ck_id);
+  for (const StructDecl *d : file->structs) if (d && d->ck_id > 0) in->structs.push_back(d->ck_id);
+  for (const EnumDecl *d : file->enums) if (d && d->ck_id > 0) in->enums.push_back(d->ck_id);
+  for (const UnionDecl *d : file->unions) if (d && d->ck_id > 0) in->unions.push_back(d->ck_id);
+  for (const ConstDecl *d : file->constants) if (d && d->ck_id > 0) in->constants.push_back(d->ck_id);
+  in->env.opts = {opts.debug_info, opts.wrapping, (int64_t)opts.optimization, opts.library, opts.metal,
+                  opts.freestanding, opts.no_float, opts.bpf, opts.lock_syscalls, opts.notes, (int64_t)opts.split, opts.split_unit};
+  in->env.src_path = scs(file->src->path);
+  in->env.src_norm_abs_path = scs(in->src_norm_abs);
+  in->env.bpf_license = file->bpf_license.count ? coax_string{file->bpf_license.data, file->bpf_license.count} : coax_string{"GPL", 3};
+  in->env.sandbox_header = scs(in->sandbox_hdr);
+  in->env.strict_math_seed = {STRICT_MATH_SEED, (int64_t)strlen(STRICT_MATH_SEED)};
+  in->env.transaction_seed = {TRANSACTION_SEED, (int64_t)strlen(TRANSACTION_SEED)};
+  in->env.has_contracts = file->has_contracts;
+  in->env.elide_disabled = elide_dis;
+  in->env.types = file_ag_types_mut(file);
+  in->env.nodes = file_ag_nodes_mut(file);
+  in->env.units = {in->units.data(), (int64_t)in->units.size()};
+  in->env.gens = {in->gens.data(), (int64_t)in->gens.size()};
+  in->env.ct_pool = {in->ct_pool.data(), (int64_t)in->ct_pool.size()};
+  in->env.elide_flags = {in->elide_flags.data(), (int64_t)in->elide_flags.size()};
+  in->env.elided_counts = {in->elided_counts.data(), (int64_t)in->elided_counts.size()};
+  in->env.retained_sites = {in->retained_sites.data(), (int64_t)in->retained_sites.size()};
+  in->env.scc_rep = {in->scc_rep.data(), (int64_t)in->scc_rep.size()};
+  in->env.procs = {in->procs.data(), (int64_t)in->procs.size()};
+  in->env.structs = {in->structs.data(), (int64_t)in->structs.size()};
+  in->env.enums = {in->enums.data(), (int64_t)in->enums.size()};
+  in->env.unions = {in->unions.data(), (int64_t)in->unions.size()};
+  in->env.constants = {in->constants.data(), (int64_t)in->constants.size()};
+  return true;
+}
+
+struct EcdWorkStorage {
+  coax_t_ECD_State st{};
+  coax_t_ECB_State em_st{};
+  zvec<uint8_t> out_bytes, sc_bytes, tmp_bytes, tmp2_bytes, em_out, em_sc, em_pf, em_note, diag_bytes;
+  zvec<coax_t_ECB_OptNote> em_notes;
+  zvec<coax_t_ERT_Span> em_temps, em_low_spans, span_a;
+  zvec<int64_t> em_ct_ids, em_ct_list, em_ct_part, em_ct_local, em_ref_masks, em_unchecked_list;
+  zvec<int64_t> em_defers, em_loop_scopes, em_loop_post_inv, em_low_ids, verif_ids, cov_ids;
+  zvec<int64_t> int_a, int_b, int_c, int_d, s64_a, s64_b;
+  zvec<uint8_t> em_unchecked, bool_a, bool_b, bool_c;
+  zvec<coax_t_ECB_TxLocal> em_tx_locals;
+  zvec<coax_t_ECB_DeferScope> em_scopes;
+  zvec<coax_string> str_a, str_b, str_c, str_d;
+  zvec<coax_t_ETY_TxCapItem> tx_cap_items;
+  zvec<coax_t_AG_Diag> diags;
+  coax_t_ECD_Work view{};
+
+  void init(const File *file, const EcdBridgeInput &in, size_t scale) {
+    const size_t nc = (size_t)std::max<int64_t>(64, in.env.nodes.count + 32);
+    const size_t tc = (size_t)std::max<int64_t>(64, in.env.types.count + 32);
+    const size_t idx_cap = std::max(nc, tc) + 64;
+    const size_t list_cap = (std::max({nc, tc, in.ct_pool.size() + 64, (size_t)1024})) * scale;
+    const size_t src_sz = (file && file->src) ? file->src->text.size() : 4096;
+    const size_t byte_cap = std::max<size_t>(524288, src_sz * 8 + 262144) * scale;
+    coax_default_t_ECB_State(&em_st);
+    out_bytes.resize(byte_cap); sc_bytes.resize(byte_cap); tmp_bytes.resize(byte_cap);
+    tmp2_bytes.resize(std::max<size_t>(1048576, byte_cap));
+    em_out.resize(std::max<size_t>(262144, byte_cap / 4));
+    em_sc.resize(std::max<size_t>(524288, byte_cap / 2));
+    em_pf.resize(std::max<size_t>(65536, byte_cap / 8));
+    em_note.resize(std::max<size_t>(16384, 8192 * scale));
+    diag_bytes.resize(std::max<size_t>(32768, 16384 * scale));
+    em_notes.resize(list_cap); em_temps.resize(list_cap); em_low_spans.resize(list_cap); span_a.resize(list_cap);
+    em_ct_ids.resize(idx_cap); em_ct_list.resize(list_cap); em_ct_part.resize(list_cap); em_ct_local.resize(list_cap);
+    em_ref_masks.resize(idx_cap); em_unchecked.resize(idx_cap); em_unchecked_list.resize(list_cap);
+    em_tx_locals.resize(list_cap); em_scopes.resize(list_cap); em_defers.resize(list_cap);
+    em_loop_scopes.resize(list_cap); em_loop_post_inv.resize(list_cap); em_low_ids.resize(list_cap);
+    verif_ids.resize(idx_cap); cov_ids.resize(std::max(idx_cap, list_cap));
+    bool_a.resize(idx_cap); bool_b.resize(idx_cap); bool_c.resize(idx_cap);
+    int_a.resize(std::max(idx_cap, list_cap)); int_b.resize(std::max(idx_cap, list_cap));
+    int_c.resize(std::max(idx_cap, list_cap)); int_d.resize(std::max(idx_cap, list_cap));
+    s64_a.resize(idx_cap); s64_b.resize(idx_cap);
+    str_a.resize(list_cap); str_b.resize(list_cap); str_c.resize(list_cap); str_d.resize(list_cap);
+    tx_cap_items.resize(list_cap); diags.resize(std::max<size_t>(256, 256 * scale));
+    auto vb = [](zvec<uint8_t> &v) -> coax_v_bool { return {reinterpret_cast<bool *>(v.data()), (int64_t)v.size()}; };
+    view = {
+        {&st, 1}, {&em_st, 1},
+        {out_bytes.data(), (int64_t)out_bytes.size()}, {sc_bytes.data(), (int64_t)sc_bytes.size()},
+        {tmp_bytes.data(), (int64_t)tmp_bytes.size()}, {tmp2_bytes.data(), (int64_t)tmp2_bytes.size()},
+        {em_out.data(), (int64_t)em_out.size()}, {em_sc.data(), (int64_t)em_sc.size()},
+        {em_pf.data(), (int64_t)em_pf.size()}, {em_note.data(), (int64_t)em_note.size()},
+        {em_notes.data(), (int64_t)em_notes.size()}, {em_temps.data(), (int64_t)em_temps.size()},
+        {em_ct_ids.data(), (int64_t)em_ct_ids.size()}, {em_ct_list.data(), (int64_t)em_ct_list.size()},
+        {em_ct_part.data(), (int64_t)em_ct_part.size()}, {em_ct_local.data(), (int64_t)em_ct_local.size()},
+        {em_ref_masks.data(), (int64_t)em_ref_masks.size()}, vb(em_unchecked),
+        {em_unchecked_list.data(), (int64_t)em_unchecked_list.size()},
+        {em_tx_locals.data(), (int64_t)em_tx_locals.size()}, {em_scopes.data(), (int64_t)em_scopes.size()},
+        {em_defers.data(), (int64_t)em_defers.size()}, {em_loop_scopes.data(), (int64_t)em_loop_scopes.size()},
+        {em_loop_post_inv.data(), (int64_t)em_loop_post_inv.size()},
+        {em_low_ids.data(), (int64_t)em_low_ids.size()}, {em_low_spans.data(), (int64_t)em_low_spans.size()},
+        {verif_ids.data(), (int64_t)verif_ids.size()}, {cov_ids.data(), (int64_t)cov_ids.size()},
+        vb(bool_a), vb(bool_b), vb(bool_c),
+        {int_a.data(), (int64_t)int_a.size()}, {int_b.data(), (int64_t)int_b.size()},
+        {int_c.data(), (int64_t)int_c.size()}, {int_d.data(), (int64_t)int_d.size()},
+        {s64_a.data(), (int64_t)s64_a.size()}, {s64_b.data(), (int64_t)s64_b.size()},
+        {str_a.data(), (int64_t)str_a.size()}, {str_b.data(), (int64_t)str_b.size()},
+        {str_c.data(), (int64_t)str_c.size()}, {str_d.data(), (int64_t)str_d.size()},
+        {span_a.data(), (int64_t)span_a.size()}, {tx_cap_items.data(), (int64_t)tx_cap_items.size()},
+        {diag_bytes.data(), (int64_t)diag_bytes.size()}, {diags.data(), (int64_t)diags.size()},
+    };
+  }
+};
+
+static void emit_ecd_diags(const Source *src, const EcdWorkStorage &ws) {
+  for (int64_t i = 0; i < ws.st.diag_count && (size_t)i < ws.diags.size(); i++) {
+    const auto &d = ws.diags[(size_t)i];
+    const std::string code(d.code.data ? d.code.data : "", (size_t)d.code.count);
+    const std::string msg(d.message.data ? d.message.data : "", (size_t)d.message.count);
+    const std::string fix(d.fix.data ? d.fix.data : "", (size_t)d.fix.count);
+    const Loc loc{(int32_t)d.loc.line, (int32_t)d.loc.column, (int32_t)d.loc.offset};
+    if (d.has_cause)
+      error_after(src, loc, code.c_str(), msg, fix, src, {(int32_t)d.cause_loc.line, (int32_t)d.cause_loc.column, (int32_t)d.cause_loc.offset});
+    else
+      error_at(src, loc, code.c_str(), msg, fix);
+  }
+}
+
+static void emit_ecd_notes(const Source *src, const EcdWorkStorage &ws, int64_t note_count) {
+  if (!src || note_count <= 0) return;
+  const char *nb = reinterpret_cast<const char *>(ws.em_note.data());
+  for (int64_t i = 0; i < note_count && (size_t)i < ws.em_notes.size(); i++) {
+    const auto &n = ws.em_notes[(size_t)i];
+    emit_opt_note(src, {(int32_t)n.loc.line, (int32_t)n.loc.column, (int32_t)n.loc.offset},
+                  std::string(nb + n.code.off, (size_t)n.code.len).c_str(),
+                  std::string(nb + n.pass.off, (size_t)n.pass.len).c_str(),
+                  std::string(nb + n.proc_name.off, (size_t)n.proc_name.len),
+                  std::string(nb + n.reason.off, (size_t)n.reason.len));
+  }
+}
+
+bool inline_notes(File *file) {
+  EmitOptions opts{};
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, false, false, &in)) return false;
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    const bool ok = ECD_inline_notes(in.env, ws.view);
+    if (!ws.st.overflow) { emit_ecd_diags(file->src, ws); return ok; }
+  }
+  return false;
+}
+
+bool check_unit_calls(File *file) {
+  EmitOptions opts{};
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, false, false, &in)) return false;
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    zvec<int64_t> call_procs(std::max<size_t>(256, (size_t)in.env.nodes.count * 2 * scale));
+    zvec<int64_t> call_exprs(call_procs.size());
+    const bool ok = ECD_check_unit_calls(in.env, ws.view, {call_procs.data(), (int64_t)call_procs.size()}, {call_exprs.data(), (int64_t)call_exprs.size()});
+    if (!ws.st.overflow) {
+      for (ProcDecl *p : file->procs)
+        if (p && p->ck_id > 0 && p->ck_id < in.env.nodes.count)
+          p->check_unit = (in.env.nodes.data[p->ck_id].flags & 512ull) != 0;
+      emit_ecd_diags(file->src, ws);
+      return ok;
+    }
+  }
+  return false;
+}
+
+bool freestanding_admit(const File *file, const EmitOptions &opts) {
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, false, false, &in)) return false;
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    const bool ok = ECD_freestanding_admit(in.env, ws.view);
+    if (!ws.st.overflow) { emit_ecd_diags(file->src, ws); return ok; }
+  }
+  return false;
+}
+
+bool bpf_admit(const File *file, const EmitOptions &opts) {
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, false, false, &in)) return false;
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    zvec<int64_t> edge_callees(std::max<size_t>(256, (size_t)in.env.nodes.count * 2 * scale));
+    zvec<coax_t_AG_Loc> edge_locs(edge_callees.size());
+    const bool ok = ECD_bpf_admit(in.env, ws.view, {edge_callees.data(), (int64_t)edge_callees.size()}, {edge_locs.data(), (int64_t)edge_locs.size()});
+    if (!ws.st.overflow) { emit_ecd_diags(file->src, ws); return ok; }
+  }
+  return false;
+}
+
+std::string emit_header(const File *file) {
+  EmitOptions opts{};
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, false, false, &in)) return {};
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    const auto sp = ECD_emit_header(in.env, ws.view);
+    if (!ws.st.overflow && sp.len >= 0)
+      return std::string(reinterpret_cast<const char *>(ws.out_bytes.data()) + sp.off, (size_t)sp.len);
+  }
+  return {};
+}
+
+std::string layout_report(const File *file) {
+  EmitOptions opts{};
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, false, false, &in)) return {};
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    const auto sp = ECD_layout_report(in.env, ws.view);
+    if (!ws.st.overflow && sp.len >= 0)
+      return std::string(reinterpret_cast<const char *>(ws.out_bytes.data()) + sp.off, (size_t)sp.len);
+  }
+  return {};
+}
+
+std::string emit_debug_map(const File *file) {
+  EmitOptions opts{};
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, true, false, &in)) return {};
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    const auto sp = ECD_emit_debug_map(in.env, ws.view);
+    if (!ws.st.overflow && sp.len >= 0)
+      return std::string(reinterpret_cast<const char *>(ws.out_bytes.data()) + sp.off, (size_t)sp.len);
+  }
+  return {};
+}
+
+std::string emit_c(const File *file, const EmitOptions &opts) {
+  if (opts.cuda) return emit_cuda(file, opts);
+  if (opts.metal_compute) return emit_metal_compute(file, opts);
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, false, true, &in)) return {};
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    zvec<int64_t> proc_c_bytes((size_t)in.env.nodes.count + 1);
+    const auto res = ECD_emit_c(in.env, ws.view, {proc_c_bytes.data(), (int64_t)proc_c_bytes.size()});
+    if (res.ok && !ws.st.overflow) {
+      g_instance_c_bytes = (size_t)res.instance_c_bytes;
+      if (g_timings.on()) {
+        for (size_t oid = 1; oid < proc_c_bytes.size(); oid++) {
+          if (proc_c_bytes[oid] <= 0) continue;
+          if (const auto *o = static_cast<const ProcDecl *>(file_ag_object(file, (int64_t)oid)))
+            if (DeclCost *cost = g_decl_costs.at(file, o, "procedure", o->name, o->loc))
+              cost->c_bytes += (uint64_t)proc_c_bytes[oid];
+        }
+      }
+      emit_ecd_notes(file->src, ws, res.note_count);
+      return std::string(reinterpret_cast<const char *>(ws.out_bytes.data()) + res.c_src.off, (size_t)res.c_src.len);
+    }
+  }
+  return {};
+}
+
+struct MarshaledCheckPlan {
+  std::vector<int64_t> plan_procs;
+  std::vector<coax_t_ECD_CheckEntry> checks;
+  std::vector<coax_t_ECD_CheckDomain> domains;
+  std::vector<uint64_t> enum_vals;
+  std::vector<coax_string> enum_labels;
+};
+static void marshal_check_plan(const NativeCheckCPlan &plan, MarshaledCheckPlan *mp) {
+  mp->plan_procs.reserve(plan.procedures.size());
+  for (const ProcDecl *p : plan.procedures) mp->plan_procs.push_back(p ? p->ck_id : 0);
+  mp->checks.reserve(plan.checks.size());
+  for (const NativeCheckCEntry &ce : plan.checks) {
+    const int64_t dstart = (int64_t)mp->domains.size();
+    for (const NativeCheckDomain &dm : ce.domains) {
+      const int64_t vstart = (int64_t)mp->enum_vals.size();
+      for (size_t k = 0; k < dm.values.size(); k++) {
+        mp->enum_vals.push_back(dm.values[k]);
+        mp->enum_labels.push_back({dm.labels[k].data, dm.labels[k].count});
+      }
+      mp->domains.push_back({dm.type ? dm.type->ck_id : 0, (int64_t)dm.kind, dm.first, dm.count, vstart, (int64_t)dm.values.size()});
+    }
+    mp->checks.push_back({ce.check ? ce.check->ck_id : 0, ce.declaration_index, ce.case_count, dstart, (int64_t)ce.domains.size()});
+  }
+}
+
+std::string emit_native_checks_c_plan(const File *file, const EmitOptions &opts, const NativeCheckCPlan &plan) {
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, false, false, &in)) return {};
+  MarshaledCheckPlan mp;
+  marshal_check_plan(plan, &mp);
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    const auto res = ECD_emit_native_checks_c_plan(
+        in.env, ws.view, (int64_t)plan.verification_abi,
+        {mp.plan_procs.data(), (int64_t)mp.plan_procs.size()},
+        {mp.checks.data(), (int64_t)mp.checks.size()},
+        {mp.domains.data(), (int64_t)mp.domains.size()},
+        {mp.enum_vals.data(), (int64_t)mp.enum_vals.size()},
+        {mp.enum_labels.data(), (int64_t)mp.enum_labels.size()});
+    if (res.ok && !ws.st.overflow) {
+      g_instance_c_bytes = (size_t)res.instance_c_bytes;
+      return std::string(reinterpret_cast<const char *>(ws.out_bytes.data()) + res.c_src.off, (size_t)res.c_src.len);
+    }
+  }
+  return {};
+}
+
+std::vector<std::string> emit_check_binary_c(const File *file, const EmitOptions &opts, const NativeCheckCPlan &plan, size_t parts, NativeMutantPlan *mutants) {
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, false, false, &in)) return {};
+  MarshaledCheckPlan mp;
+  marshal_check_plan(plan, &mp);
+  std::vector<coax_t_ECB_MutSite> msites;
+  std::vector<int64_t> mut_expr_idx((size_t)in.env.nodes.count + 1, -1);
+  if (mutants) {
+    msites.reserve(mutants->sites.size());
+    for (size_t i = 0; i < mutants->sites.size(); i++) {
+      const NativeMutantSite &s = mutants->sites[i];
+      coax_t_ECB_MutSite ms{};
+      ms.id = s.id;
+      ms.kind = s.kind;
+      if (s.kind == 1 && s.expr) {
+        ms.node_id = s.expr->ck_id;
+        const ProcDecl *orig_proc = s.expr->proc;
+        s.apply();
+        ms.alt_proc = (s.expr->proc && s.expr->proc != orig_proc) ? s.expr->proc->ck_id : 0;
+        ms.alt_op = (uint32_t)s.expr->op;
+        ms.alt_val = s.expr->int_value;
+        s.undo();
+        if (ms.node_id > 0 && (size_t)ms.node_id < mut_expr_idx.size() && mut_expr_idx[(size_t)ms.node_id] < 0)
+          mut_expr_idx[(size_t)ms.node_id] = (int64_t)i;
+      } else if (s.stmt) {
+        ms.node_id = s.stmt->ck_id;
+        if (s.kind == 4) { s.apply(); ms.alt_op = (uint32_t)s.stmt->op; s.undo(); }
+      }
+      msites.push_back(ms);
+    }
+  }
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    std::vector<uint8_t> mut_emitted(mutants ? mutants->sites.size() : 0, 0u);
+    std::vector<coax_t_ERT_Span> part_spans(std::max<size_t>(16, parts * 2 + 8));
+    const auto res = ECD_emit_check_binary_c(
+        in.env, ws.view, (int64_t)parts, mutants != nullptr,
+        {msites.data(), (int64_t)msites.size()},
+        {mut_emitted.data(), (int64_t)mut_emitted.size()},
+        {mut_expr_idx.data(), (int64_t)mut_expr_idx.size()},
+        {mp.plan_procs.data(), (int64_t)mp.plan_procs.size()},
+        {mp.checks.data(), (int64_t)mp.checks.size()},
+        {mp.domains.data(), (int64_t)mp.domains.size()},
+        {mp.enum_vals.data(), (int64_t)mp.enum_vals.size()},
+        {mp.enum_labels.data(), (int64_t)mp.enum_labels.size()},
+        {part_spans.data(), (int64_t)part_spans.size()});
+    if (res.ok && !ws.st.overflow) {
+      g_instance_c_bytes = (size_t)res.instance_c_bytes;
+      if (mutants) mutants->emitted = std::move(mut_emitted);
+      std::vector<std::string> out;
+      out.reserve((size_t)res.part_count);
+      const char *ob = reinterpret_cast<const char *>(ws.out_bytes.data());
+      for (int64_t i = 0; i < res.part_count; i++)
+        out.emplace_back(ob + part_spans[(size_t)i].off, (size_t)part_spans[(size_t)i].len);
+      return out;
+    }
+  }
+  return {};
+}
+
+static StackCPlan emit_c_for_stack(const File *file, const EmitOptions &in_opts, const std::unordered_set<const ProcDecl *> &root_procs) {
+  EmitOptions opts = in_opts;
+  opts.split = 0; opts.cuda = false; opts.metal = false; opts.metal_compute = false;
+  EcdBridgeInput in;
+  StackCPlan plan;
+  if (!build_ecd_input(file, opts, false, false, &in)) return plan;
+  std::vector<int64_t> roots;
+  roots.reserve(root_procs.size());
+  for (const ProcDecl *r : root_procs) if (r && r->ck_id > 0) roots.push_back(r->ck_id);
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    zvec<coax_t_ECD_StackProcOut> p_out(std::max<size_t>(64, in.procs.size() + 16));
+    zvec<coax_t_ERT_Span> hc_out(std::max<size_t>(512, in.procs.size() * 8 * scale));
+    zvec<coax_t_ERT_HelperEdge> ed_out(std::max<size_t>(1024, 1024 * scale));
+    const auto res = ECD_emit_c_for_stack(
+        in.env, ws.view, {roots.data(), (int64_t)roots.size()},
+        {p_out.data(), (int64_t)p_out.size()},
+        {hc_out.data(), (int64_t)hc_out.size()},
+        {ed_out.data(), (int64_t)ed_out.size()});
+    if (res.ok && !ws.st.overflow) {
+      const char *ob = reinterpret_cast<const char *>(ws.out_bytes.data());
+      const char *sb = reinterpret_cast<const char *>(ws.sc_bytes.data());
+      plan.c_source.assign(ob + res.c_src.off, (size_t)res.c_src.len);
+      plan.has_c_main_wrapper = res.has_c_main_wrapper;
+      plan.main_body_symbol.assign(sb + res.main_body_sym.off, (size_t)res.main_body_sym.len);
+      plan.procs.reserve((size_t)res.proc_count);
+      for (int64_t i = 0; i < res.proc_count; i++) {
+        const auto &po = p_out[(size_t)i];
+        StackProcCInfo info;
+        info.proc = static_cast<const ProcDecl *>(file_ag_object(file, po.pid));
+        info.c_symbol.assign(sb + po.c_sym.off, (size_t)po.c_sym.len);
+        info.wrapper_c_symbol.assign(sb + po.wrap_sym.off, (size_t)po.wrap_sym.len);
+        for (int64_t k = 0; k < po.call_count; k++) {
+          const auto &sp = hc_out[(size_t)(po.call_start + k)];
+          info.helper_calls.emplace_back(sb + sp.off, (size_t)sp.len);
+        }
+        plan.procs.push_back(std::move(info));
+      }
+      for (int64_t i = 0; i < res.edge_count; i++) {
+        const auto &ed = ed_out[(size_t)i];
+        plan.runtime_helper_edges[std::string(ed.def_sym.data, (size_t)ed.def_sym.count)].emplace_back(ed.callee_sym.data, (size_t)ed.callee_sym.count);
+      }
+      return plan;
+    }
+  }
+  return plan;
+}
 
 #ifdef COAX_BOOTSTRAP_IMPORTER
 static bool effect_contracts(const File *, const EmitOptions &) { return true; }
@@ -643,8 +1427,8 @@ static bool script_report(const File *file, bool face, std::string *text) {
       if (hpid > 0) {
         const auto *hp = static_cast<const ProcDecl *>(file_ag_object(file, hpid));
         if (hp && hp->params.count >= 2 && hp->params[1].type && hp->params[1].type->elem) {
-          st_c = c_type(hp->params[1].type->elem);
-          vw_c = c_type(hp->params[1].type);
+          st_c = host_c_type(file, hp->params[1].type->elem);
+          vw_c = host_c_type(file, hp->params[1].type);
           break;
         }
       }
@@ -1235,14 +2019,18 @@ bool emit_sandbox_files(const Source *src, const File *file, const EmitOptions &
 }
 
 static std::vector<int64_t> collect_emitted_proc_ids(const File *file, const EmitOptions &opts) {
-  bool prune_active = false;
-  const std::unordered_set<const ProcDecl *> reached = reachable_procs(file, opts, &prune_active);
-  const std::set<const ProcDecl *> called = prune_active ? std::set<const ProcDecl *>{} : called_instances(file);
   std::vector<int64_t> pids;
-  for (const ProcDecl *p : file->procs) {
-    if (!p || p->check_unit || p->ck_id <= 0) continue;
-    if (prune_active ? reached.count(p) == 0 : (p->origin && !called.count(p))) continue;
-    pids.push_back(p->ck_id);
+  EcdBridgeInput in;
+  if (!build_ecd_input(file, opts, false, false, &in)) return pids;
+  for (size_t scale = 1; scale <= 64; scale *= 2) {
+    EcdWorkStorage ws; ws.init(file, in, scale);
+    ECD_compute_emitted(in.env, ws.view, in.env.opts, ws.view.bool_c);
+    if (!ws.st.overflow) {
+      for (const ProcDecl *p : file->procs)
+        if (p && p->ck_id > 0 && (size_t)p->ck_id < ws.bool_c.size() && ws.bool_c[(size_t)p->ck_id])
+          pids.push_back(p->ck_id);
+      return pids;
+    }
   }
   return pids;
 }
@@ -2060,10 +2848,12 @@ static int native_wait(pid_t pid) {
 static bool vr_plan_binary(File *file, const std::vector<bool> &want, uint64_t steps, bool emit_notes, bool ignore_least,
                            NativeCheckCPlan *out_plan, std::string *why) {
   const size_t n = (size_t)file->checks.count;
-  std::vector<Type> ctypes;
-  collect_types(file, &ctypes);
   std::vector<int64_t> sids, cids;
-  for (Type t : ctypes) if (t->kind == TypeKind::struct_ && t->struct_decl) sids.push_back(t->struct_decl->ck_id);
+  {
+    std::unordered_set<const TypeInfo *> seen_st;
+    for (const StructDecl *d : file->structs)
+      if (d && d->type && !d->type->physical && seen_st.insert(d->type).second) sids.push_back(d->ck_id);
+  }
   for (const CheckDecl *c : file->checks) cids.push_back(c->ck_id);
   std::vector<uint8_t> wbuf(n, 0), dom_ok(n, 1);
   for (size_t i = 0; i < n && i < want.size(); i++) wbuf[i] = want[i] ? 1 : 0;
@@ -5367,6 +6157,7 @@ static std::string tok_text(Tok t) {
 static bool legacy_sum_procedure(const ProcDecl *proc);
 struct LoweringReport {
   const Source *src;
+  const File *file;
   LoweringPolicy policy;
   std::string ops, unsupported;
   bool first = true;
@@ -5424,7 +6215,7 @@ struct LoweringReport {
     }
     if (!own && operands.size() < 2) return;
     std::string extra = ",\"effects\":" + effects(own, policy);
-    if (operands.size() >= 2) extra += std::string(",\"sequenced\":") + (lowering_sequenced(operands, policy) ? "true" : "false");
+    if (operands.size() >= 2) extra += std::string(",\"sequenced\":") + (lowering_sequenced(file, operands, policy) ? "true" : "false");
     if (e->kind == ExprKind::call && e->proc) {
       std::string id = declaration_id(src, 0, e->proc->name, e->proc->loc);
       extra += ",\"calls\":" + (id.empty() ? json_string(to_std(e->proc->name)) : json_string(id));
@@ -5447,11 +6238,11 @@ struct LoweringReport {
       case StmtKind::var: expr(s->expr); op("define", s->loc, ",\"name\":" + json_string(to_std(s->name))); break;
       case StmtKind::assign:
         if (s->op == Tok::equal) {
-          bool first_place = lowering_place_first(s->target, s->expr, policy);
+          bool first_place = lowering_place_first(file, s->target, s->expr, policy);
           expr(s->target); expr(s->expr);
           op("assign", s->loc, std::string(",\"place_first\":") + (first_place ? "true" : "false"));
         } else {
-          bool staged = lowering_compound_staged(s->target, s->expr, policy);
+          bool staged = lowering_compound_staged(file, s->target, s->expr, policy);
           expr(s->target); expr(s->expr);
           op(std::string("compound ") + tok_text(s->op), s->loc,
              std::string(",\"place_once\":true,\"staged\":") + (staged ? "true" : "false") + ",\"effects\":" +
@@ -5486,7 +6277,7 @@ static std::string lowering_report(const Source *src, const File *file, const Em
                       span_json(src, p->loc, p->end);
     if (p->foreign || !p->body) row += ",\"eligible\":false,\"reason\":\"no Coax body\"}";
     else {
-      LoweringReport r{src, policy};
+      LoweringReport r{src, file, policy};
       if (legacy_sum_procedure(p)) r.unsupported = "tagged values and exhaustive switch require a sum-capable lowering profile";
       else if (p->contracts.count > 0) r.unsupported = "procedure contracts are not in the lowering subset";
       else r.stmt(p->body);

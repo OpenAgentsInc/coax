@@ -53,6 +53,7 @@
 #load "emit/gpu-narrow.coax";
 #load "emit/cuda-emit.coax";
 #load "emit/metal-compute-emit.coax";
+#load "emit/c11-driver.coax";
 #load "driver.coax";
 #load "driver/errors.coax";
 #load "driver/proto.coax";

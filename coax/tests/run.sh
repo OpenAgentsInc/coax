@@ -72,6 +72,7 @@ unit_examples() {
   for src in examples/*.coax; do
     name=${src%.coax}
     [[ -f $name.out ]] || continue
+    [[ "$src" != "examples/nostr-proto.coax" || -f ../proto/descriptors/nostr-event.pb ]] || continue
     for mode in "" --release; do
       got=$("$COAX" run "$src" $mode 2>&1)
       if [[ "$got" == "$(cat "$name.out")" ]]; then pass=$((pass + 1)); else note "$src ${mode:-debug}" "output differs"; fi

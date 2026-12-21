@@ -1,0 +1,1917 @@
+// #authority C11 / freestanding / eBPF / strict-math / transaction / parallel_for
+// runtime synthesizer and StackCPlan C helper scanner (R25, #34).
+#load "../ast-graph.coax";
+#load "../emit-c.coax";
+#authority;
+
+ERT_Buf :: struct {
+  bytes: [] u8;
+  len: int;
+  overflow: bool;
+}
+
+ERT_Span :: struct {
+  off: int;
+  len: int;
+}
+
+ERT_UnitRange :: struct {
+  path: string;
+  canonical: string;
+  norm_abs_path: string;
+  sha256: string;
+  begin: int;
+  end_offset: int;
+  first_line: int;
+  newline_count: int;
+  check_unit: bool;
+}
+
+ERT_GenRange :: struct {
+  start: int;
+  end_offset: int;
+  first_line: int;
+  last_line: int;
+  directive_loc: AG_Loc;
+  point_path: string;
+  point_line: int;
+  has_unit: bool;
+  unit_canonical: string;
+  norm_abs_path: string;
+}
+
+ERT_HelperEdge :: struct {
+  def_sym: string;
+  callee_sym: string;
+}
+
+ERT_OVERFLOW :: -1;
+ERT_DIGITS :: "0123456789";
+
+ERT_put_byte :: (b: [] ERT_Buf, ch: u8) #effects(reads, writes, traps) {
+  if b[0].len >= b[0].bytes.count {
+    b[0].overflow = true;
+    return;
+  }
+  b[0].bytes[b[0].len] = ch;
+  b[0].len += 1;
+}
+
+ERT_puts :: (b: [] ERT_Buf, s: string) #effects(reads, writes, traps) {
+  if s.count > b[0].bytes.count - b[0].len {
+    b[0].overflow = true;
+    return;
+  }
+  base := b[0].len;
+  for i: 0..<s.count {
+    b[0].bytes[base + i] = s[i];
+  }
+  b[0].len = base + s.count;
+}
+
+ERT_put_lines :: (b: [] ERT_Buf, lines: [] const string) #effects(reads, writes, traps) {
+  for line: lines {
+    ERT_puts(b, line);
+  }
+}
+
+ERT_put_spaces :: (b: [] ERT_Buf, count: int) #effects(reads, writes, traps) {
+  for i: 0..<count {
+    ERT_put_byte(b, 32);
+  }
+}
+
+ERT_put_u64 :: (b: [] ERT_Buf, v: u64) #effects(reads, writes, traps) {
+  if v == 0 {
+    ERT_put_byte(b, 48);
+    return;
+  }
+  tmp: [24]u8;
+  n := 0;
+  x := v;
+  while x > 0 {
+    tmp[n] = ERT_DIGITS[cast(int)(x % 10)];
+    x /= 10;
+    n += 1;
+  }
+  if n > b[0].bytes.count - b[0].len {
+    b[0].overflow = true;
+    return;
+  }
+  base := b[0].len;
+  for i: 0..<n {
+    b[0].bytes[base + i] = tmp[n - 1 - i];
+  }
+  b[0].len = base + n;
+}
+
+ERT_put_s64 :: (b: [] ERT_Buf, v: s64) #effects(reads, writes, traps) {
+  if v < 0 {
+    ERT_put_byte(b, 45);
+    mag := cast(u64)(-(v + 1)) + 1;
+    ERT_put_u64(b, mag);
+    return;
+  }
+  ERT_put_u64(b, cast(u64)v);
+}
+
+ERT_join :: (b: [] ERT_Buf, parts: [] const string) -> string #effects(reads, writes, traps) {
+  start := b[0].len;
+  need := 0;
+  for p: parts { need += p.count; }
+  if need > b[0].bytes.count - start {
+    b[0].overflow = true;
+    return "";
+  }
+  at := start;
+  for p: parts {
+    for i: 0..<p.count {
+      b[0].bytes[at + i] = p[i];
+    }
+    at += p.count;
+  }
+  b[0].len = at;
+  return cast(string)b[0].bytes[start..<at];
+}
+
+ERT_join2 :: (b: [] ERT_Buf, p0: string, p1: string) -> string #effects(reads, writes, traps) {
+  ps := [2]string.[p0, p1];
+  return ERT_join(b, ps[..]);
+}
+
+ERT_join3 :: (b: [] ERT_Buf, p0: string, p1: string, p2: string) -> string #effects(reads, writes, traps) {
+  ps := [3]string.[p0, p1, p2];
+  return ERT_join(b, ps[..]);
+}
+
+ERT_join4 :: (b: [] ERT_Buf, p0: string, p1: string, p2: string, p3: string) -> string #effects(reads, writes, traps) {
+  ps := [4]string.[p0, p1, p2, p3];
+  return ERT_join(b, ps[..]);
+}
+
+ERT_u64_str :: (b: [] ERT_Buf, v: u64) -> string #effects(reads, writes, traps) {
+  start := b[0].len;
+  ERT_put_u64(b, v);
+  if b[0].overflow { return ""; }
+  return cast(string)b[0].bytes[start..<b[0].len];
+}
+
+ERT_s64_str :: (b: [] ERT_Buf, v: s64) -> string #effects(reads, writes, traps) {
+  start := b[0].len;
+  ERT_put_s64(b, v);
+  if b[0].overflow { return ""; }
+  return cast(string)b[0].bytes[start..<b[0].len];
+}
+
+ERT_str_cmp :: (a: string, b: string) -> int #effects(reads, traps) {
+  i := 0;
+  while i < a.count && i < b.count {
+    if a[i] < b[i] { return -1; }
+    if a[i] > b[i] { return 1; }
+    i += 1;
+  }
+  if a.count < b.count { return -1; }
+  if a.count > b.count { return 1; }
+  return 0;
+}
+
+ERT_find_from :: (s: string, needle: string, start: int) -> int #effects(reads, traps) {
+  if start < 0 || needle.count <= 0 { return -1; }
+  lim := s.count - needle.count + 1;
+  for i: start..<lim {
+    if s[i ..< i + needle.count] == needle { return i; }
+  }
+  return -1;
+}
+
+ERT_replace_all :: (scratch: [] ERT_Buf, s: string, from: string, to: string) -> string #effects(reads, writes, traps) {
+  if ERT_find_from(s, from, 0) < 0 { return s; }
+  start := scratch[0].len;
+  pos := 0;
+  while pos < s.count {
+    at := ERT_find_from(s, from, pos);
+    if at < 0 {
+      ERT_puts(scratch, s[pos..<s.count]);
+      pos = s.count;
+    } else {
+      ERT_puts(scratch, s[pos..<at]);
+      ERT_puts(scratch, to);
+      pos = at + from.count;
+    }
+  }
+  if scratch[0].overflow { return ""; }
+  return cast(string)scratch[0].bytes[start..<scratch[0].len];
+}
+
+ERT_replace_first :: (scratch: [] ERT_Buf, s: string, from: string, to: string) -> string #effects(reads, writes, traps) {
+  at := ERT_find_from(s, from, 0);
+  if at < 0 { return s; }
+  parts := [3]string.[s[0..<at], to, s[at + from.count ..< s.count]];
+  return ERT_join(scratch, parts[..]);
+}
+
+ERT_insert_static_after_nl :: (scratch: [] ERT_Buf, s: string, sig: string) -> string #effects(reads, writes, traps) {
+  nl_parts := [2]string.["\n", sig];
+  needle := ERT_join(scratch, nl_parts[..]);
+  repl_parts := [2]string.["\nstatic ", sig];
+  repl := ERT_join(scratch, repl_parts[..]);
+  if scratch[0].overflow { return ""; }
+  return ERT_replace_all(scratch, s, needle, repl);
+}
+
+ERT_escape_path :: (out: [] ERT_Buf, path: string) #effects(reads, writes, traps) {
+  for i: 0..<path.count {
+    c := path[i];
+    if c < 32 || c >= 127 {
+      ERT_put_byte(out, 92);
+      ERT_put_byte(out, cast(u8)(48 + cast(int)((c >> 6) & 7)));
+      ERT_put_byte(out, cast(u8)(48 + cast(int)((c >> 3) & 7)));
+      ERT_put_byte(out, cast(u8)(48 + cast(int)(c & 7)));
+    } else {
+      if c == 34 || c == 92 { ERT_put_byte(out, 92); }
+      ERT_put_byte(out, c);
+    }
+  }
+}
+
+ERT_escape_path_str :: (scratch: [] ERT_Buf, path: string) -> string #effects(reads, writes, traps) {
+  start := scratch[0].len;
+  ERT_escape_path(scratch, path);
+  if scratch[0].overflow { return ""; }
+  return cast(string)scratch[0].bytes[start..<scratch[0].len];
+}
+
+ERT_PF_FS_LINES :: [5]string.[
+  "\nstatic void coax_pf_run(void (*fn)(const void *, int64_t, int64_t), const void *ctx, int64_t n_items, int64_t has_sb, int64_t sb_bytes) {\n",
+  "  (void)has_sb; (void)sb_bytes;\n",
+  "  if (n_items > 0) fn(ctx, 0, n_items);\n",
+  "}\n",
+  ""
+];
+
+ERT_PF_HOST_LINES :: [75]string.[
+  "\n/* COAX_USES_PARALLEL_FOR */\n",
+  "#if !defined(_WIN32) && !defined(__wasm__)\n",
+  "#include <pthread.h>\n",
+  "#include <limits.h>\n",
+  "#include <unistd.h>\n",
+  "typedef struct { const void *ctx; int64_t wlo; int64_t whi; void (*fn)(const void *, int64_t, int64_t); } coax_pf_task_t;\n",
+  "static void *coax_pf_thread_main(void *arg) {\n",
+  "  const coax_pf_task_t *t = (const coax_pf_task_t *)arg;\n",
+  "  t->fn(t->ctx, t->wlo, t->whi);\n",
+  "  return NULL;\n",
+  "}\n",
+  "static int coax_pf_worker_count(int64_t n_items) {\n",
+  "  if (n_items <= 1) return 1;\n",
+  "  int req = 4;\n",
+  "  const char *env = getenv(\"COAX_WORKERS\");\n",
+  "  if (env && *env) {\n",
+  "    int v = atoi(env);\n",
+  "    if (v >= 1) req = v;\n",
+  "  } else {\n",
+  "    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);\n",
+  "    if (ncpu >= 1) req = ncpu > 8 ? 8 : (int)ncpu;\n",
+  "  }\n",
+  "  if (req > 64) req = 64;\n",
+  "  if ((int64_t)req > n_items) req = (int)n_items;\n",
+  "  return req < 1 ? 1 : req;\n",
+  "}\n",
+  "static void coax_pf_run(void (*fn)(const void *, int64_t, int64_t), const void *ctx, int64_t n_items, int64_t has_sb, int64_t sb_bytes) {\n",
+  "  if (n_items <= 0) return;\n",
+  "  int w_cnt = coax_pf_worker_count(n_items);\n",
+  "  if (w_cnt <= 1 && !has_sb) {\n",
+  "    fn(ctx, 0, n_items);\n",
+  "    return;\n",
+  "  }\n",
+  "  pthread_t tids[64];\n",
+  "  coax_pf_task_t tasks[64];\n",
+  "  pthread_attr_t attr;\n",
+  "  pthread_attr_init(&attr);\n",
+  "  if (has_sb) {\n",
+  "    long pg = sysconf(_SC_PAGESIZE);\n",
+  "    size_t page = (pg > 0) ? (size_t)pg : 4096u;\n",
+  "    size_t need = (size_t)(sb_bytes > 0 ? sb_bytes : 0) + page;\n",
+  "#ifdef PTHREAD_STACK_MIN\n",
+  "    if (need < (size_t)PTHREAD_STACK_MIN) need = (size_t)PTHREAD_STACK_MIN;\n",
+  "#endif\n",
+  "    size_t rem = need % page;\n",
+  "    if (rem != 0) need += (page - rem);\n",
+  "    (void)pthread_attr_setstacksize(&attr, need);\n",
+  "  }\n",
+  "  int64_t base = n_items / w_cnt;\n",
+  "  int64_t rem = n_items % w_cnt;\n",
+  "  int spawned = 0;\n",
+  "  for (int w = 0; w < w_cnt; w++) {\n",
+  "    int64_t wlo = w < rem ? w * base + w : w * base + rem;\n",
+  "    int64_t whi = w < rem ? wlo + base + 1 : wlo + base;\n",
+  "    tasks[w].ctx = ctx;\n",
+  "    tasks[w].wlo = wlo;\n",
+  "    tasks[w].whi = whi;\n",
+  "    tasks[w].fn = fn;\n",
+  "    if (pthread_create(&tids[w], &attr, coax_pf_thread_main, &tasks[w]) != 0) {\n",
+  "      for (int j = 0; j < w; j++) (void)pthread_join(tids[j], NULL);\n",
+  "      pthread_attr_destroy(&attr);\n",
+  "      abort();\n",
+  "    }\n",
+  "    spawned++;\n",
+  "  }\n",
+  "  for (int j = 0; j < spawned; j++) (void)pthread_join(tids[j], NULL);\n",
+  "  pthread_attr_destroy(&attr);\n",
+  "}\n",
+  "#else\n",
+  "static void coax_pf_run(void (*fn)(const void *, int64_t, int64_t), const void *ctx, int64_t n_items, int64_t has_sb, int64_t sb_bytes) {\n",
+  "  (void)has_sb; (void)sb_bytes;\n",
+  "  if (n_items > 0) fn(ctx, 0, n_items);\n",
+  "}\n",
+  "#endif\n",
+  ""
+];
+
+ERT_TX_UNDO_LINES :: [29]string.[
+  "\n/* The envelope owns allocations and observed addresses. Coax supplies the\n",
+  "   extent checks, before-image copies, restoration and return decision. */\n",
+  "typedef struct coax_tx_before {\n",
+  "  struct coax_tx_before *next; void *address; int64_t bytes; const void *type; _Bool saved;\n",
+  "  unsigned char before[];\n",
+  "} coax_tx_before;\n",
+  "typedef struct { coax_tx_before *head; unsigned depth; } coax_tx_context;\n",
+  "static _Bool coax_tx_save(coax_tx_context *tx, void *address, int64_t count, int64_t width, int line, const void *type) {\n",
+  "  int64_t bytes=coax_txr_bytes(count,width);\n",
+  "  if(bytes<0 || (uint64_t)bytes>SIZE_MAX-sizeof(coax_tx_before))coax_trap(\"transaction span overflow\",line);\n",
+  "  if(!bytes)return 0;\n",
+  "  _Bool covered=0;\n",
+  "  for(coax_tx_before *at=tx->head;at;at=at->next){\n",
+  "    if(type && at->type==type && at->address==address && at->bytes==bytes)return 0;\n",
+  "    if(at->saved && coax_txr_covers((uint64_t)(uintptr_t)at->address,at->bytes,(uint64_t)(uintptr_t)address,bytes))covered=1;\n",
+  "  }\n",
+  "  if(!type && covered)return 0;\n",
+  "  coax_tx_before *entry=(coax_tx_before *)malloc(sizeof(*entry)+(covered?0:(size_t)bytes));\n",
+  "  if(!entry)coax_trap(\"transaction memory exhausted\",line);\n",
+  "  entry->address=address;entry->bytes=bytes;entry->next=tx->head;entry->type=type;entry->saved=!covered;\n",
+  "  if(!covered && !coax_txr_copy((coax_txr_rv_u8){(const uint8_t *)address,bytes},(coax_txr_v_u8){entry->before,bytes}))coax_trap(\"transaction copy refused\",line);\n",
+  "  tx->head=entry;return 1;\n",
+  "}\n",
+  "static void coax_tx_close(coax_tx_context *tx, _Bool rollback) {\n",
+  "  while(tx->head){coax_tx_before *entry=tx->head;tx->head=entry->next;\n",
+  "    if(rollback && entry->saved && !coax_txr_copy((coax_txr_rv_u8){entry->before,entry->bytes},(coax_txr_v_u8){(uint8_t *)entry->address,entry->bytes}))coax_trap(\"transaction restore refused\",0);\n",
+  "    free(entry);\n",
+  "  }\n",
+  "}\n"
+];
+
+ERT_SM_NOTICE :: "/* Fixed Coax math, derived from fdlibm.\nCopyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.\nDeveloped at SunSoft, a Sun Microsystems, Inc. business.\nPermission to use, copy, modify, and distribute this software is freely\ngranted, provided that this notice is preserved. */\n";
+
+ERT_FS_HEAD_LINES :: [121]string.[
+  "/* Freestanding Coax C11 runtime: ISO C11 freestanding headers only, zero libc. */\n",
+  "#pragma STDC FP_CONTRACT OFF\n",
+  "#if defined(__GNUC__)\n",
+  "#pragma GCC diagnostic ignored \"-Wunused-function\"\n",
+  "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n",
+  "#endif\n",
+  "#include <stddef.h>\n",
+  "#include <stdint.h>\n",
+  "#include <stdbool.h>\n\n",
+  "typedef struct { const char *data; int64_t count; } coax_string;\n",
+  "#define COAX_STR(lit, n) ((coax_string){(lit), (n)})\n",
+  "#if defined(__cplusplus)\n",
+  "#define COAX_NORETURN [[noreturn]]\n",
+  "#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n",
+  "#define COAX_NORETURN _Noreturn\n",
+  "#elif defined(__GNUC__)\n",
+  "#define COAX_NORETURN __attribute__((noreturn))\n",
+  "#else\n",
+  "#define COAX_NORETURN\n",
+  "#endif\n\n",
+  "extern COAX_NORETURN void coax_os_trap(const char *file, int32_t line, const char *what);\n",
+  "COAX_NORETURN static void coax_trap(const char *what, int32_t line) {\n",
+  "  coax_os_trap(coax_source_path, line, what);\n",
+  "}\n\n",
+  "static inline int coax_fs_memcmp(const void *a, const void *b, size_t n) {\n",
+  "  const unsigned char *x = (const unsigned char *)a;\n",
+  "  const unsigned char *y = (const unsigned char *)b;\n",
+  "  for (size_t i = 0; i < n; i++) {\n",
+  "    if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;\n",
+  "  }\n",
+  "  return 0;\n",
+  "}\n",
+  "static inline void *coax_fs_memcpy(void *dst, const void *src, size_t n) {\n",
+  "  unsigned char *d = (unsigned char *)dst;\n",
+  "  const unsigned char *s = (const unsigned char *)src;\n",
+  "  for (size_t i = 0; i < n; i++) d[i] = s[i];\n",
+  "  return dst;\n",
+  "}\n",
+  "static inline void *coax_fs_memset(void *dst, int c, size_t n) {\n",
+  "  unsigned char *d = (unsigned char *)dst;\n",
+  "  for (size_t i = 0; i < n; i++) d[i] = (unsigned char)c;\n",
+  "  return dst;\n",
+  "}\n\n",
+  "#define COAX_INT_OPS(T, N, SIGNED, MIN)                                                                  \\\n",
+  "  static inline T coax_add_##N(T a, T b, int32_t l) { T r; if (__builtin_add_overflow(a, b, &r)) coax_trap(\"integer overflow in '+'\", l); return r; } \\\n",
+  "  static inline T coax_sub_##N(T a, T b, int32_t l) { T r; if (__builtin_sub_overflow(a, b, &r)) coax_trap(\"integer overflow in '-'\", l); return r; } \\\n",
+  "  static inline T coax_mul_##N(T a, T b, int32_t l) { T r; if (__builtin_mul_overflow(a, b, &r)) coax_trap(\"integer overflow in '*'\", l); return r; } \\\n",
+  "  static inline T coax_neg_##N(T a, int32_t l) { T r; if (__builtin_sub_overflow((T)0, a, &r)) coax_trap(\"integer overflow in unary '-'\", l); return r; } \\\n",
+  "  static inline T coax_wadd_##N(T a, T b) { T r; __builtin_add_overflow(a, b, &r); return r; }         \\\n",
+  "  static inline T coax_wsub_##N(T a, T b) { T r; __builtin_sub_overflow(a, b, &r); return r; }         \\\n",
+  "  static inline T coax_wmul_##N(T a, T b) { T r; __builtin_mul_overflow(a, b, &r); return r; }         \\\n",
+  "  static inline T coax_wneg_##N(T a) { T r; __builtin_sub_overflow((T)0, a, &r); return r; }           \\\n",
+  "  static inline T coax_div_##N(T a, T b, int32_t l) {                                                   \\\n",
+  "    if (b == 0) coax_trap(\"division by zero\", l);                                                       \\\n",
+  "    if (SIGNED && a == MIN && b == (T)-1) coax_trap(\"integer overflow in '/'\", l);                      \\\n",
+  "    return (T)(a / b);                                                                                  \\\n",
+  "  }                                                                                                     \\\n",
+  "  static inline T coax_mod_##N(T a, T b, int32_t l) {                                                   \\\n",
+  "    if (b == 0) coax_trap(\"division by zero in '%'\", l);                                                \\\n",
+  "    if (SIGNED && b == (T)-1) return 0;                                                                 \\\n",
+  "    return (T)(a % b);                                                                                  \\\n",
+  "  }                                                                                                     \\\n",
+  "  static inline T coax_shl_##N(T a, int64_t b, int32_t l) {                                             \\\n",
+  "    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) coax_trap(\"shift amount out of range\", l);            \\\n",
+  "    return (T)((uint64_t)a << b);                                                                       \\\n",
+  "  }                                                                                                     \\\n",
+  "  static inline T coax_shr_##N(T a, int64_t b, int32_t l) {                                             \\\n",
+  "    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) coax_trap(\"shift amount out of range\", l);            \\\n",
+  "    return (T)(a >> b);                                                                                 \\\n",
+  "  }\n",
+  "COAX_INT_OPS(int8_t, s8, 1, INT8_MIN)\n",
+  "COAX_INT_OPS(int16_t, s16, 1, INT16_MIN)\n",
+  "COAX_INT_OPS(int32_t, s32, 1, INT32_MIN)\n",
+  "COAX_INT_OPS(int64_t, s64, 1, INT64_MIN)\n",
+  "COAX_INT_OPS(uint8_t, u8, 0, 0)\n",
+  "COAX_INT_OPS(uint16_t, u16, 0, 0)\n",
+  "COAX_INT_OPS(uint32_t, u32, 0, 0)\n",
+  "COAX_INT_OPS(uint64_t, u64, 0, 0)\n\n",
+  "static inline int64_t coax_index(int64_t i, int64_t n, int32_t l) {\n",
+  "  if (i < 0 || i >= n) coax_trap(\"index out of bounds\", l);\n",
+  "  return i;\n",
+  "}\n",
+  "static inline void coax_slice_check(int64_t lo, int64_t hi, int64_t n, int32_t l) {\n",
+  "  if (lo < 0 || hi < lo || hi > n) coax_trap(\"slice out of bounds\", l);\n",
+  "}\n",
+  "static inline uint8_t coax_byte(coax_string s, int64_t i, int32_t l) { return (uint8_t)s.data[coax_index(i, s.count, l)]; }\n",
+  "static inline coax_string coax_substr(coax_string s, int64_t lo, int64_t hi, int32_t l) {\n",
+  "  coax_slice_check(lo, hi, s.count, l);\n",
+  "  coax_string r = {s.data + lo, hi - lo};\n",
+  "  return r;\n",
+  "}\n",
+  "static inline _Bool coax_string_eq(coax_string a, coax_string b) {\n",
+  "  return a.count == b.count && (a.count == 0 || coax_fs_memcmp(a.data, b.data, (size_t)a.count) == 0);\n",
+  "}\n\n",
+  "static inline int64_t coax_cast_ss(int64_t v, int64_t lo, int64_t hi, int32_t l) {\n",
+  "  if (v < lo || v > hi) coax_trap(\"cast out of range\", l);\n",
+  "  return v;\n",
+  "}\n",
+  "static inline uint64_t coax_cast_su(int64_t v, uint64_t hi, int32_t l) {\n",
+  "  if (v < 0 || (uint64_t)v > hi) coax_trap(\"cast out of range\", l);\n",
+  "  return (uint64_t)v;\n",
+  "}\n",
+  "static inline int64_t coax_cast_us(uint64_t v, int64_t hi, int32_t l) {\n",
+  "  if (v > (uint64_t)hi) coax_trap(\"cast out of range\", l);\n",
+  "  return (int64_t)v;\n",
+  "}\n",
+  "static inline uint64_t coax_cast_uu(uint64_t v, uint64_t hi, int32_t l) {\n",
+  "  if (v > hi) coax_trap(\"cast out of range\", l);\n",
+  "  return v;\n",
+  "}\n",
+  "static inline _Bool coax_bytes_overlap(const void *a, int64_t n, const void *b, int64_t m) {\n",
+  "  if(n<=0 || m<=0) return 0;\n",
+  "  uintptr_t x=(uintptr_t)a,y=(uintptr_t)b;\n",
+  "  return x<=y ? y-x<(uint64_t)n : x-y<(uint64_t)m;\n",
+  "}\n",
+  "", "", "", "", "", ""
+];
+
+ERT_FS_FLOAT_LINES :: [47]string.[
+  "\nstatic inline int64_t coax_ftoi_s(double v, int64_t lo, int64_t hi, int32_t l) {\n",
+  "  if (!(v >= -9223372036854775808.0 && v < 9223372036854775808.0)) coax_trap(\"cast out of range\", l);\n",
+  "  int64_t i = (int64_t)v;\n",
+  "  if (i < lo || i > hi) coax_trap(\"cast out of range\", l);\n",
+  "  return i;\n",
+  "}\n",
+  "static inline float coax_f32_from_bits(uint32_t x){float f;coax_fs_memcpy(&f,&x,4);return f;}\n",
+  "static inline double coax_f64_from_bits(uint64_t x){double f;coax_fs_memcpy(&f,&x,8);return f;}\n",
+  "static inline uint32_t coax_f32_bits(float f){uint32_t x;coax_fs_memcpy(&x,&f,4);return x;}\n",
+  "static inline uint64_t coax_f64_bits(double f){uint64_t x;coax_fs_memcpy(&x,&f,8);return x;}\n",
+  "static inline double coax_fs_fabs(double x) { return coax_f64_from_bits(coax_f64_bits(x) & UINT64_C(0x7fffffffffffffff)); }\n",
+  "static inline float coax_fs_fabsf(float x) { return coax_f32_from_bits(coax_f32_bits(x) & UINT32_C(0x7fffffff)); }\n",
+  "static inline double coax_fs_floor(double x) {\n",
+  "  if (x == 0.0 || !(x == x) || coax_fs_fabs(x) >= 4503599627370496.0) return x;\n",
+  "  int64_t i = (int64_t)x;\n",
+  "  double d = (double)i;\n",
+  "  return d > x ? d - 1.0 : d;\n",
+  "}\n",
+  "static inline float coax_fs_floorf(float x) {\n",
+  "  if (x == 0.0f || !(x == x) || coax_fs_fabsf(x) >= 8388608.0f) return x;\n",
+  "  int32_t i = (int32_t)x;\n",
+  "  float f = (float)i;\n",
+  "  return f > x ? f - 1.0f : f;\n",
+  "}\n",
+  "static inline double coax_fs_sqrt(double x) {\n",
+  "  if (x != x) return x;\n",
+  "  if (x < 0.0) return __builtin_nan(\"\");\n",
+  "  if (x == 0.0 || !(x - x == 0.0)) return x;\n",
+  "  double scale = 1.0;\n",
+  "  uint64_t b = coax_f64_bits(x);\n",
+  "  if ((b >> 52) == 0) { x *= 0x1p+54; scale = 0x1p-27; b = coax_f64_bits(x); }\n",
+  "  double y = coax_f64_from_bits((b >> 1) + UINT64_C(0x1ff8000000000000));\n",
+  "  for (int i = 0; i < 6; i++) y = 0.5 * (y + x / y);\n",
+  "  return y * scale;\n",
+  "}\n",
+  "static inline float coax_fs_sqrtf(float x) { return (float)coax_fs_sqrt((double)x); }\n",
+  "static inline float coax_to_f32(double v, int32_t l) {\n",
+  "  if (v == v && (v - v) == 0.0 && coax_fs_fabs(v) >= 3.4028235677973366e38) coax_trap(\"cast out of range\", l);\n",
+  "  return (float)v;\n",
+  "}\n",
+  "static inline uint64_t coax_ftoi_u(double v, uint64_t hi, int32_t l) {\n",
+  "  if (!(v > -1.0 && v < 18446744073709551616.0)) coax_trap(\"cast out of range\", l);\n",
+  "  uint64_t u = (uint64_t)v;\n",
+  "  if (u > hi) coax_trap(\"cast out of range\", l);\n",
+  "  return u;\n",
+  "}\n",
+  ""
+];
+
+ERT_BPF_LINES_A :: [175]string.[
+  "/* Restricted Coax eBPF C runtime: zero libc, fail-closed verifier-safe checks. */\n",
+  "#if defined(__GNUC__)\n",
+  "#pragma GCC diagnostic ignored \"-Wunused-function\"\n",
+  "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n",
+  "#pragma GCC diagnostic ignored \"-Wunused-label\"\n",
+  "#endif\n",
+  "#include <stddef.h>\n",
+  "#include <stdint.h>\n",
+  "#include <stdbool.h>\n\n",
+  "#ifndef SEC\n",
+  "#define SEC(name) __attribute__((section(name), used))\n",
+  "#endif\n",
+  "#ifndef COAX_BPF_INLINE\n",
+  "#define COAX_BPF_INLINE static inline __attribute__((always_inline))\n",
+  "#endif\n\n",
+  "typedef struct { const char *data; int64_t count; } coax_string;\n",
+  "#define COAX_STR(lit, n) ((coax_string){(lit), (n)})\n",
+  "#define coax_trap(what, line) ((void)(*coax_bpf_fault = 1))\n\n",
+  "COAX_BPF_INLINE int coax_fs_memcmp(const void *a, const void *b, size_t n) {\n",
+  "  const unsigned char *x = (const unsigned char *)a;\n",
+  "  const unsigned char *y = (const unsigned char *)b;\n",
+  "  for (size_t i = 0; i < n; i++) {\n",
+  "    if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;\n",
+  "  }\n",
+  "  return 0;\n",
+  "}\n",
+  "COAX_BPF_INLINE void *coax_fs_memcpy(void *dst, const void *src, size_t n) {\n",
+  "  unsigned char *d = (unsigned char *)dst;\n",
+  "  const unsigned char *s = (const unsigned char *)src;\n",
+  "  for (size_t i = 0; i < n; i++) d[i] = s[i];\n",
+  "  return dst;\n",
+  "}\n",
+  "COAX_BPF_INLINE void *coax_fs_memset(void *dst, int c, size_t n) {\n",
+  "  unsigned char *d = (unsigned char *)dst;\n",
+  "  for (size_t i = 0; i < n; i++) d[i] = (unsigned char)c;\n",
+  "  return dst;\n",
+  "}\n\n",
+  "#define COAX_BPF_SMALL_S(T, N, LO, HI)                                                                    \\\n",
+  "  COAX_BPF_INLINE T coax_add_##N##_(T a, T b, int *f) { int64_t r = (int64_t)a + (int64_t)b; if (r < LO || r > HI) { *f = 1; return 0; } return (T)r; } \\\n",
+  "  COAX_BPF_INLINE T coax_sub_##N##_(T a, T b, int *f) { int64_t r = (int64_t)a - (int64_t)b; if (r < LO || r > HI) { *f = 1; return 0; } return (T)r; } \\\n",
+  "  COAX_BPF_INLINE T coax_mul_##N##_(T a, T b, int *f) { int64_t r = (int64_t)a * (int64_t)b; if (r < LO || r > HI) { *f = 1; return 0; } return (T)r; } \\\n",
+  "  COAX_BPF_INLINE T coax_neg_##N##_(T a, int *f) { int64_t r = -(int64_t)a; if (r < LO || r > HI) { *f = 1; return 0; } return (T)r; } \\\n",
+  "  COAX_BPF_INLINE T coax_wadd_##N(T a, T b) { return (T)((uint64_t)a + (uint64_t)b); }                   \\\n",
+  "  COAX_BPF_INLINE T coax_wsub_##N(T a, T b) { return (T)((uint64_t)a - (uint64_t)b); }                   \\\n",
+  "  COAX_BPF_INLINE T coax_wmul_##N(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); }                   \\\n",
+  "  COAX_BPF_INLINE T coax_wneg_##N(T a) { return (T)((uint64_t)0 - (uint64_t)a); }                        \\\n",
+  "  COAX_BPF_INLINE T coax_div_##N##_(T a, T b, int *f) {                                                  \\\n",
+  "    if (b == 0 || (a == (T)LO && b == (T)-1)) { *f = 1; return 0; }                                      \\\n",
+  "    uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)(int64_t)a : (uint64_t)(int64_t)a;                     \\\n",
+  "    uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)(int64_t)b : (uint64_t)(int64_t)b;                     \\\n",
+  "    uint64_t q = ua / ub;                                                                                \\\n",
+  "    return ((a < 0) ^ (b < 0)) ? (T)((uint64_t)0 - q) : (T)q;                                            \\\n",
+  "  }                                                                                                      \\\n",
+  "  COAX_BPF_INLINE T coax_mod_##N##_(T a, T b, int *f) {                                                  \\\n",
+  "    if (b == 0) { *f = 1; return 0; }                                                                    \\\n",
+  "    if (b == (T)-1) return 0;                                                                            \\\n",
+  "    uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)(int64_t)a : (uint64_t)(int64_t)a;                     \\\n",
+  "    uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)(int64_t)b : (uint64_t)(int64_t)b;                     \\\n",
+  "    uint64_t r = ua % ub;                                                                                \\\n",
+  "    return a < 0 ? (T)((uint64_t)0 - r) : (T)r;                                                          \\\n",
+  "  }                                                                                                      \\\n",
+  "  COAX_BPF_INLINE T coax_shl_##N##_(T a, int64_t b, int *f) {                                            \\\n",
+  "    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) { *f = 1; return 0; }                                  \\\n",
+  "    return (T)((uint64_t)a << b);                                                                        \\\n",
+  "  }                                                                                                      \\\n",
+  "  COAX_BPF_INLINE T coax_shr_##N##_(T a, int64_t b, int *f) {                                            \\\n",
+  "    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) { *f = 1; return 0; }                                  \\\n",
+  "    return (T)(a >> b);                                                                                  \\\n",
+  "  }\n\n",
+  "#define COAX_BPF_SMALL_U(T, N, HI)                                                                       \\\n",
+  "  COAX_BPF_INLINE T coax_add_##N##_(T a, T b, int *f) { uint64_t r = (uint64_t)a + (uint64_t)b; if (r > HI) { *f = 1; return 0; } return (T)r; } \\\n",
+  "  COAX_BPF_INLINE T coax_sub_##N##_(T a, T b, int *f) { if (b > a) { *f = 1; return 0; } return (T)(a - b); } \\\n",
+  "  COAX_BPF_INLINE T coax_mul_##N##_(T a, T b, int *f) { uint64_t r = (uint64_t)a * (uint64_t)b; if (r > HI) { *f = 1; return 0; } return (T)r; } \\\n",
+  "  COAX_BPF_INLINE T coax_neg_##N##_(T a, int *f) { if (a != 0) { *f = 1; return 0; } return 0; }         \\\n",
+  "  COAX_BPF_INLINE T coax_wadd_##N(T a, T b) { return (T)((uint64_t)a + (uint64_t)b); }                   \\\n",
+  "  COAX_BPF_INLINE T coax_wsub_##N(T a, T b) { return (T)((uint64_t)a - (uint64_t)b); }                   \\\n",
+  "  COAX_BPF_INLINE T coax_wmul_##N(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); }                   \\\n",
+  "  COAX_BPF_INLINE T coax_wneg_##N(T a) { return (T)((uint64_t)0 - (uint64_t)a); }                        \\\n",
+  "  COAX_BPF_INLINE T coax_div_##N##_(T a, T b, int *f) { if (b == 0) { *f = 1; return 0; } return (T)(a / b); } \\\n",
+  "  COAX_BPF_INLINE T coax_mod_##N##_(T a, T b, int *f) { if (b == 0) { *f = 1; return 0; } return (T)(a % b); } \\\n",
+  "  COAX_BPF_INLINE T coax_shl_##N##_(T a, int64_t b, int *f) {                                            \\\n",
+  "    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) { *f = 1; return 0; }                                  \\\n",
+  "    return (T)((uint64_t)a << b);                                                                        \\\n",
+  "  }                                                                                                      \\\n",
+  "  COAX_BPF_INLINE T coax_shr_##N##_(T a, int64_t b, int *f) {                                            \\\n",
+  "    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) { *f = 1; return 0; }                                  \\\n",
+  "    return (T)(a >> b);                                                                                  \\\n",
+  "  }\n\n",
+  "COAX_BPF_SMALL_S(int8_t, s8, INT8_MIN, INT8_MAX)\n",
+  "COAX_BPF_SMALL_S(int16_t, s16, INT16_MIN, INT16_MAX)\n",
+  "COAX_BPF_SMALL_S(int32_t, s32, INT32_MIN, INT32_MAX)\n",
+  "COAX_BPF_SMALL_U(uint8_t, u8, UINT8_MAX)\n",
+  "COAX_BPF_SMALL_U(uint16_t, u16, UINT16_MAX)\n",
+  "COAX_BPF_SMALL_U(uint32_t, u32, UINT32_MAX)\n\n",
+  "COAX_BPF_INLINE int64_t coax_add_s64_(int64_t a, int64_t b, int *f) {\n",
+  "  int64_t r = (int64_t)((uint64_t)a + (uint64_t)b);\n",
+  "  if (((a ^ r) & (b ^ r)) < 0) { *f = 1; return 0; }\n",
+  "  return r;\n",
+  "}\n",
+  "COAX_BPF_INLINE int64_t coax_sub_s64_(int64_t a, int64_t b, int *f) {\n",
+  "  int64_t r = (int64_t)((uint64_t)a - (uint64_t)b);\n",
+  "  if (((a ^ b) & (a ^ r)) < 0) { *f = 1; return 0; }\n",
+  "  return r;\n",
+  "}\n",
+  "COAX_BPF_INLINE uint64_t coax_umul64_checked_(uint64_t a, uint64_t b, int *f) {\n",
+  "  uint64_t a_hi = a >> 32, a_lo = a & UINT64_C(0xffffffff);\n",
+  "  uint64_t b_hi = b >> 32, b_lo = b & UINT64_C(0xffffffff);\n",
+  "  if (a_hi != 0 && b_hi != 0) { *f = 1; return 0; }\n",
+  "  uint64_t cross = a_hi * b_lo + b_hi * a_lo;\n",
+  "  if (cross > UINT64_C(0xffffffff)) { *f = 1; return 0; }\n",
+  "  uint64_t p_lo = a_lo * b_lo;\n",
+  "  uint64_t p_hi = cross << 32;\n",
+  "  uint64_t r = p_lo + p_hi;\n",
+  "  if (r < p_lo) { *f = 1; return 0; }\n",
+  "  return r;\n",
+  "}\n",
+  "COAX_BPF_INLINE int64_t coax_mul_s64_(int64_t a, int64_t b, int *f) {\n",
+  "  uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;\n",
+  "  uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;\n",
+  "  int ov = 0;\n",
+  "  uint64_t ur = coax_umul64_checked_(ua, ub, &ov);\n",
+  "  if (ov) { *f = 1; return 0; }\n",
+  "  if ((a < 0) ^ (b < 0)) {\n",
+  "    if (ur > (uint64_t)INT64_MAX + 1u) { *f = 1; return 0; }\n",
+  "    return (int64_t)((uint64_t)0 - ur);\n",
+  "  }\n",
+  "  if (ur > (uint64_t)INT64_MAX) { *f = 1; return 0; }\n",
+  "  return (int64_t)ur;\n",
+  "}\n",
+  "COAX_BPF_INLINE int64_t coax_neg_s64_(int64_t a, int *f) {\n",
+  "  if (a == INT64_MIN) { *f = 1; return 0; }\n",
+  "  return (int64_t)((uint64_t)0 - (uint64_t)a);\n",
+  "}\n",
+  "COAX_BPF_INLINE int64_t coax_wadd_s64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }\n",
+  "COAX_BPF_INLINE int64_t coax_wsub_s64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }\n",
+  "COAX_BPF_INLINE int64_t coax_wmul_s64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }\n",
+  "COAX_BPF_INLINE int64_t coax_wneg_s64(int64_t a) { return (int64_t)((uint64_t)0 - (uint64_t)a); }\n",
+  "COAX_BPF_INLINE int64_t coax_div_s64_(int64_t a, int64_t b, int *f) {\n",
+  "  if (b == 0 || (a == INT64_MIN && b == -1)) { *f = 1; return 0; }\n",
+  "  uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;\n",
+  "  uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;\n",
+  "  uint64_t q = ua / ub;\n",
+  "  return ((a < 0) ^ (b < 0)) ? (int64_t)((uint64_t)0 - q) : (int64_t)q;\n",
+  "}\n",
+  "COAX_BPF_INLINE int64_t coax_mod_s64_(int64_t a, int64_t b, int *f) {\n",
+  "  if (b == 0) { *f = 1; return 0; }\n",
+  "  if (b == -1) return 0;\n",
+  "  uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;\n",
+  "  uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;\n",
+  "  uint64_t r = ua % ub;\n",
+  "  return a < 0 ? (int64_t)((uint64_t)0 - r) : (int64_t)r;\n",
+  "}\n",
+  "COAX_BPF_INLINE int64_t coax_shl_s64_(int64_t a, int64_t b, int *f) {\n",
+  "  if ((uint64_t)b >= 64u) { *f = 1; return 0; }\n",
+  "  return (int64_t)((uint64_t)a << b);\n",
+  "}\n",
+  "COAX_BPF_INLINE int64_t coax_shr_s64_(int64_t a, int64_t b, int *f) {\n",
+  "  if ((uint64_t)b >= 64u) { *f = 1; return 0; }\n",
+  "  return a >> b;\n",
+  "}\n\n",
+  "COAX_BPF_INLINE uint64_t coax_add_u64_(uint64_t a, uint64_t b, int *f) { uint64_t r = a + b; if (r < a) { *f = 1; return 0; } return r; }\n",
+  "COAX_BPF_INLINE uint64_t coax_sub_u64_(uint64_t a, uint64_t b, int *f) { if (b > a) { *f = 1; return 0; } return a - b; }\n",
+  "COAX_BPF_INLINE uint64_t coax_mul_u64_(uint64_t a, uint64_t b, int *f) { return coax_umul64_checked_(a, b, f); }\n",
+  "COAX_BPF_INLINE uint64_t coax_neg_u64_(uint64_t a, int *f) { if (a != 0) { *f = 1; return 0; } return 0; }\n",
+  "COAX_BPF_INLINE uint64_t coax_wadd_u64(uint64_t a, uint64_t b) { return a + b; }\n",
+  "COAX_BPF_INLINE uint64_t coax_wsub_u64(uint64_t a, uint64_t b) { return a - b; }\n",
+  "COAX_BPF_INLINE uint64_t coax_wmul_u64(uint64_t a, uint64_t b) { return a * b; }\n",
+  "COAX_BPF_INLINE uint64_t coax_wneg_u64(uint64_t a) { return (uint64_t)0 - a; }\n",
+  "COAX_BPF_INLINE uint64_t coax_div_u64_(uint64_t a, uint64_t b, int *f) { if (b == 0) { *f = 1; return 0; } return a / b; }\n",
+  "COAX_BPF_INLINE uint64_t coax_mod_u64_(uint64_t a, uint64_t b, int *f) { if (b == 0) { *f = 1; return 0; } return a % b; }\n",
+  "COAX_BPF_INLINE uint64_t coax_shl_u64_(uint64_t a, int64_t b, int *f) { if ((uint64_t)b >= 64u) { *f = 1; return 0; } return a << b; }\n",
+  "COAX_BPF_INLINE uint64_t coax_shr_u64_(uint64_t a, int64_t b, int *f) { if ((uint64_t)b >= 64u) { *f = 1; return 0; } return a >> b; }\n\n",
+  "", "", ""
+];
+
+ERT_BPF_LINES_B :: [100]string.[
+  "#define coax_add_s8(a, b, l) coax_add_s8_(a, b, coax_bpf_fault)\n",
+  "#define coax_add_s16(a, b, l) coax_add_s16_(a, b, coax_bpf_fault)\n",
+  "#define coax_add_s32(a, b, l) coax_add_s32_(a, b, coax_bpf_fault)\n",
+  "#define coax_add_s64(a, b, l) coax_add_s64_(a, b, coax_bpf_fault)\n",
+  "#define coax_add_u8(a, b, l) coax_add_u8_(a, b, coax_bpf_fault)\n",
+  "#define coax_add_u16(a, b, l) coax_add_u16_(a, b, coax_bpf_fault)\n",
+  "#define coax_add_u32(a, b, l) coax_add_u32_(a, b, coax_bpf_fault)\n",
+  "#define coax_add_u64(a, b, l) coax_add_u64_(a, b, coax_bpf_fault)\n",
+  "#define coax_sub_s8(a, b, l) coax_sub_s8_(a, b, coax_bpf_fault)\n",
+  "#define coax_sub_s16(a, b, l) coax_sub_s16_(a, b, coax_bpf_fault)\n",
+  "#define coax_sub_s32(a, b, l) coax_sub_s32_(a, b, coax_bpf_fault)\n",
+  "#define coax_sub_s64(a, b, l) coax_sub_s64_(a, b, coax_bpf_fault)\n",
+  "#define coax_sub_u8(a, b, l) coax_sub_u8_(a, b, coax_bpf_fault)\n",
+  "#define coax_sub_u16(a, b, l) coax_sub_u16_(a, b, coax_bpf_fault)\n",
+  "#define coax_sub_u32(a, b, l) coax_sub_u32_(a, b, coax_bpf_fault)\n",
+  "#define coax_sub_u64(a, b, l) coax_sub_u64_(a, b, coax_bpf_fault)\n",
+  "#define coax_mul_s8(a, b, l) coax_mul_s8_(a, b, coax_bpf_fault)\n",
+  "#define coax_mul_s16(a, b, l) coax_mul_s16_(a, b, coax_bpf_fault)\n",
+  "#define coax_mul_s32(a, b, l) coax_mul_s32_(a, b, coax_bpf_fault)\n",
+  "#define coax_mul_s64(a, b, l) coax_mul_s64_(a, b, coax_bpf_fault)\n",
+  "#define coax_mul_u8(a, b, l) coax_mul_u8_(a, b, coax_bpf_fault)\n",
+  "#define coax_mul_u16(a, b, l) coax_mul_u16_(a, b, coax_bpf_fault)\n",
+  "#define coax_mul_u32(a, b, l) coax_mul_u32_(a, b, coax_bpf_fault)\n",
+  "#define coax_mul_u64(a, b, l) coax_mul_u64_(a, b, coax_bpf_fault)\n",
+  "#define coax_neg_s8(a, l) coax_neg_s8_(a, coax_bpf_fault)\n",
+  "#define coax_neg_s16(a, l) coax_neg_s16_(a, coax_bpf_fault)\n",
+  "#define coax_neg_s32(a, l) coax_neg_s32_(a, coax_bpf_fault)\n",
+  "#define coax_neg_s64(a, l) coax_neg_s64_(a, coax_bpf_fault)\n",
+  "#define coax_neg_u8(a, l) coax_neg_u8_(a, coax_bpf_fault)\n",
+  "#define coax_neg_u16(a, l) coax_neg_u16_(a, coax_bpf_fault)\n",
+  "#define coax_neg_u32(a, l) coax_neg_u32_(a, coax_bpf_fault)\n",
+  "#define coax_neg_u64(a, l) coax_neg_u64_(a, coax_bpf_fault)\n",
+  "#define coax_div_s8(a, b, l) coax_div_s8_(a, b, coax_bpf_fault)\n",
+  "#define coax_div_s16(a, b, l) coax_div_s16_(a, b, coax_bpf_fault)\n",
+  "#define coax_div_s32(a, b, l) coax_div_s32_(a, b, coax_bpf_fault)\n",
+  "#define coax_div_s64(a, b, l) coax_div_s64_(a, b, coax_bpf_fault)\n",
+  "#define coax_div_u8(a, b, l) coax_div_u8_(a, b, coax_bpf_fault)\n",
+  "#define coax_div_u16(a, b, l) coax_div_u16_(a, b, coax_bpf_fault)\n",
+  "#define coax_div_u32(a, b, l) coax_div_u32_(a, b, coax_bpf_fault)\n",
+  "#define coax_div_u64(a, b, l) coax_div_u64_(a, b, coax_bpf_fault)\n",
+  "#define coax_mod_s8(a, b, l) coax_mod_s8_(a, b, coax_bpf_fault)\n",
+  "#define coax_mod_s16(a, b, l) coax_mod_s16_(a, b, coax_bpf_fault)\n",
+  "#define coax_mod_s32(a, b, l) coax_mod_s32_(a, b, coax_bpf_fault)\n",
+  "#define coax_mod_s64(a, b, l) coax_mod_s64_(a, b, coax_bpf_fault)\n",
+  "#define coax_mod_u8(a, b, l) coax_mod_u8_(a, b, coax_bpf_fault)\n",
+  "#define coax_mod_u16(a, b, l) coax_mod_u16_(a, b, coax_bpf_fault)\n",
+  "#define coax_mod_u32(a, b, l) coax_mod_u32_(a, b, coax_bpf_fault)\n",
+  "#define coax_mod_u64(a, b, l) coax_mod_u64_(a, b, coax_bpf_fault)\n",
+  "#define coax_shl_s8(a, b, l) coax_shl_s8_(a, b, coax_bpf_fault)\n",
+  "#define coax_shl_s16(a, b, l) coax_shl_s16_(a, b, coax_bpf_fault)\n",
+  "#define coax_shl_s32(a, b, l) coax_shl_s32_(a, b, coax_bpf_fault)\n",
+  "#define coax_shl_s64(a, b, l) coax_shl_s64_(a, b, coax_bpf_fault)\n",
+  "#define coax_shl_u8(a, b, l) coax_shl_u8_(a, b, coax_bpf_fault)\n",
+  "#define coax_shl_u16(a, b, l) coax_shl_u16_(a, b, coax_bpf_fault)\n",
+  "#define coax_shl_u32(a, b, l) coax_shl_u32_(a, b, coax_bpf_fault)\n",
+  "#define coax_shl_u64(a, b, l) coax_shl_u64_(a, b, coax_bpf_fault)\n",
+  "#define coax_shr_s8(a, b, l) coax_shr_s8_(a, b, coax_bpf_fault)\n",
+  "#define coax_shr_s16(a, b, l) coax_shr_s16_(a, b, coax_bpf_fault)\n",
+  "#define coax_shr_s32(a, b, l) coax_shr_s32_(a, b, coax_bpf_fault)\n",
+  "#define coax_shr_s64(a, b, l) coax_shr_s64_(a, b, coax_bpf_fault)\n",
+  "#define coax_shr_u8(a, b, l) coax_shr_u8_(a, b, coax_bpf_fault)\n",
+  "#define coax_shr_u16(a, b, l) coax_shr_u16_(a, b, coax_bpf_fault)\n",
+  "#define coax_shr_u32(a, b, l) coax_shr_u32_(a, b, coax_bpf_fault)\n",
+  "#define coax_shr_u64(a, b, l) coax_shr_u64_(a, b, coax_bpf_fault)\n\n",
+  "COAX_BPF_INLINE int64_t coax_index_(int64_t i, int64_t n, int *f) {\n",
+  "  if (i < 0 || i >= n) { *f = 1; return 0; }\n",
+  "  return i;\n",
+  "}\n",
+  "COAX_BPF_INLINE void coax_slice_check_(int64_t lo, int64_t hi, int64_t n, int *f) {\n",
+  "  if (lo < 0 || hi < lo || hi > n) *f = 1;\n",
+  "}\n",
+  "COAX_BPF_INLINE int64_t coax_cast_ss_(int64_t v, int64_t lo, int64_t hi, int *f) {\n",
+  "  if (v < lo || v > hi) { *f = 1; return 0; }\n",
+  "  return v;\n",
+  "}\n",
+  "COAX_BPF_INLINE uint64_t coax_cast_su_(int64_t v, uint64_t hi, int *f) {\n",
+  "  if (v < 0 || (uint64_t)v > hi) { *f = 1; return 0; }\n",
+  "  return (uint64_t)v;\n",
+  "}\n",
+  "COAX_BPF_INLINE int64_t coax_cast_us_(uint64_t v, int64_t hi, int *f) {\n",
+  "  if (v > (uint64_t)hi) { *f = 1; return 0; }\n",
+  "  return (int64_t)v;\n",
+  "}\n",
+  "COAX_BPF_INLINE uint64_t coax_cast_uu_(uint64_t v, uint64_t hi, int *f) {\n",
+  "  if (v > hi) { *f = 1; return 0; }\n",
+  "  return v;\n",
+  "}\n",
+  "#define coax_index(i, n, l) coax_index_(i, n, coax_bpf_fault)\n",
+  "#define coax_slice_check(lo, hi, n, l) coax_slice_check_(lo, hi, n, coax_bpf_fault)\n",
+  "#define coax_cast_ss(v, lo, hi, l) coax_cast_ss_(v, lo, hi, coax_bpf_fault)\n",
+  "#define coax_cast_su(v, hi, l) coax_cast_su_(v, hi, coax_bpf_fault)\n",
+  "#define coax_cast_us(v, hi, l) coax_cast_us_(v, hi, coax_bpf_fault)\n",
+  "#define coax_cast_uu(v, hi, l) coax_cast_uu_(v, hi, coax_bpf_fault)\n\n",
+  "COAX_BPF_INLINE _Bool coax_bytes_overlap(const void *a, int64_t n, const void *b, int64_t m) {\n",
+  "  if (n <= 0 || m <= 0) return 0;\n",
+  "  uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;\n",
+  "  return x <= y ? y - x < (uint64_t)n : x - y < (uint64_t)m;\n",
+  "}\n",
+  "", ""
+];
+
+ERT_HOST_RUNTIME_LINES :: [172]string.[
+  "/* Coax float arithmetic is plain IEEE, one rounding per operation: no fused\n",
+  "   multiply-add, so results match compile-time evaluation and other compilers. */\n",
+  "#pragma STDC FP_CONTRACT OFF\n",
+  "/* Generated code carries the whole runtime and keeps every declared local. */\n",
+  "#if defined(__GNUC__)\n",
+  "#pragma GCC diagnostic ignored \"-Wunused-function\"\n",
+  "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n",
+  "#endif\n",
+  "#include <stddef.h>\n",
+  "#include <stdint.h>\n",
+  "#include <stdio.h>\n",
+  "#include <stdlib.h>\n",
+  "#include <string.h>\n",
+  "#include <math.h>\n\n",
+  "typedef struct { const char *data; int64_t count; } coax_string;\n",
+  "#define COAX_STR(lit, n) ((coax_string){(lit), (n)})\n",
+  "#if defined(__cplusplus)\n",
+  "#define COAX_NORETURN [[noreturn]]\n",
+  "#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n",
+  "#define COAX_NORETURN _Noreturn\n",
+  "#elif defined(__GNUC__)\n",
+  "#define COAX_NORETURN __attribute__((noreturn))\n",
+  "#else\n",
+  "#define COAX_NORETURN\n",
+  "#endif\n\n",
+  "COAX_NORETURN static void coax_trap(const char *what, int32_t line) {\n",
+  "  fflush(stdout);\n",
+  "  fprintf(stderr, \"%s:%d: %s\\n\", coax_source_path, line, what);\n",
+  "  abort();\n",
+  "}\n\n",
+  "/* Checked arithmetic for every integer width. Debug builds call the\n",
+  "   checked forms, release builds the wrapping ones (spelled with the\n",
+  "   overflow builtins so no C undefined behavior remains). Division by zero,\n",
+  "   bad shifts, bounds and casts trap in every build. */\n",
+  "#define COAX_INT_OPS(T, N, SIGNED, MIN)                                                                  \\\n",
+  "  static inline T coax_add_##N(T a, T b, int32_t l) { T r; if (__builtin_add_overflow(a, b, &r)) coax_trap(\"integer overflow in '+'\", l); return r; } \\\n",
+  "  static inline T coax_sub_##N(T a, T b, int32_t l) { T r; if (__builtin_sub_overflow(a, b, &r)) coax_trap(\"integer overflow in '-'\", l); return r; } \\\n",
+  "  static inline T coax_mul_##N(T a, T b, int32_t l) { T r; if (__builtin_mul_overflow(a, b, &r)) coax_trap(\"integer overflow in '*'\", l); return r; } \\\n",
+  "  static inline T coax_neg_##N(T a, int32_t l) { T r; if (__builtin_sub_overflow((T)0, a, &r)) coax_trap(\"integer overflow in unary '-'\", l); return r; } \\\n",
+  "  static inline T coax_wadd_##N(T a, T b) { T r; __builtin_add_overflow(a, b, &r); return r; }         \\\n",
+  "  static inline T coax_wsub_##N(T a, T b) { T r; __builtin_sub_overflow(a, b, &r); return r; }         \\\n",
+  "  static inline T coax_wmul_##N(T a, T b) { T r; __builtin_mul_overflow(a, b, &r); return r; }         \\\n",
+  "  static inline T coax_wneg_##N(T a) { T r; __builtin_sub_overflow((T)0, a, &r); return r; }           \\\n",
+  "  static inline T coax_div_##N(T a, T b, int32_t l) {                                                   \\\n",
+  "    if (b == 0) coax_trap(\"division by zero\", l);                                                       \\\n",
+  "    if (SIGNED && a == MIN && b == (T)-1) coax_trap(\"integer overflow in '/'\", l);                      \\\n",
+  "    return (T)(a / b);                                                                                  \\\n",
+  "  }                                                                                                     \\\n",
+  "  static inline T coax_mod_##N(T a, T b, int32_t l) {                                                   \\\n",
+  "    if (b == 0) coax_trap(\"division by zero in '%'\", l);                                                \\\n",
+  "    if (SIGNED && b == (T)-1) return 0;                                                                 \\\n",
+  "    return (T)(a % b);                                                                                  \\\n",
+  "  }                                                                                                     \\\n",
+  "  static inline T coax_shl_##N(T a, int64_t b, int32_t l) {                                             \\\n",
+  "    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) coax_trap(\"shift amount out of range\", l);            \\\n",
+  "    return (T)((uint64_t)a << b);                                                                       \\\n",
+  "  }                                                                                                     \\\n",
+  "  static inline T coax_shr_##N(T a, int64_t b, int32_t l) {                                             \\\n",
+  "    if ((uint64_t)b >= (uint64_t)(8 * sizeof(T))) coax_trap(\"shift amount out of range\", l);            \\\n",
+  "    return (T)(a >> b);                                                                                 \\\n",
+  "  }\n",
+  "COAX_INT_OPS(int8_t, s8, 1, INT8_MIN)\n",
+  "COAX_INT_OPS(int16_t, s16, 1, INT16_MIN)\n",
+  "COAX_INT_OPS(int32_t, s32, 1, INT32_MIN)\n",
+  "COAX_INT_OPS(int64_t, s64, 1, INT64_MIN)\n",
+  "COAX_INT_OPS(uint8_t, u8, 0, 0)\n",
+  "COAX_INT_OPS(uint16_t, u16, 0, 0)\n",
+  "COAX_INT_OPS(uint32_t, u32, 0, 0)\n",
+  "COAX_INT_OPS(uint64_t, u64, 0, 0)\n\n",
+  "static inline int64_t coax_index(int64_t i, int64_t n, int32_t l) {\n",
+  "  if (i < 0 || i >= n) coax_trap(\"index out of bounds\", l);\n",
+  "  return i;\n",
+  "}\n",
+  "static inline void coax_slice_check(int64_t lo, int64_t hi, int64_t n, int32_t l) {\n",
+  "  if (lo < 0 || hi < lo || hi > n) coax_trap(\"slice out of bounds\", l);\n",
+  "}\n",
+  "static inline uint8_t coax_byte(coax_string s, int64_t i, int32_t l) { return (uint8_t)s.data[coax_index(i, s.count, l)]; }\n",
+  "static inline coax_string coax_substr(coax_string s, int64_t lo, int64_t hi, int32_t l) {\n",
+  "  coax_slice_check(lo, hi, s.count, l);\n",
+  "  coax_string r = {s.data + lo, hi - lo};\n",
+  "  return r;\n",
+  "}\n",
+  "static inline _Bool coax_string_eq(coax_string a, coax_string b) {\n",
+  "  return a.count == b.count && (a.count == 0 || memcmp(a.data, b.data, (size_t)a.count) == 0);\n",
+  "}\n\n",
+  "/* Checked casts: the value must fit the target, in every build. */\n",
+  "static inline int64_t coax_cast_ss(int64_t v, int64_t lo, int64_t hi, int32_t l) {\n",
+  "  if (v < lo || v > hi) coax_trap(\"cast out of range\", l);\n",
+  "  return v;\n",
+  "}\n",
+  "static inline uint64_t coax_cast_su(int64_t v, uint64_t hi, int32_t l) {\n",
+  "  if (v < 0 || (uint64_t)v > hi) coax_trap(\"cast out of range\", l);\n",
+  "  return (uint64_t)v;\n",
+  "}\n",
+  "static inline int64_t coax_cast_us(uint64_t v, int64_t hi, int32_t l) {\n",
+  "  if (v > (uint64_t)hi) coax_trap(\"cast out of range\", l);\n",
+  "  return (int64_t)v;\n",
+  "}\n",
+  "static inline uint64_t coax_cast_uu(uint64_t v, uint64_t hi, int32_t l) {\n",
+  "  if (v > hi) coax_trap(\"cast out of range\", l);\n",
+  "  return v;\n",
+  "}\n",
+  "static inline int64_t coax_ftoi_s(double v, int64_t lo, int64_t hi, int32_t l) {\n",
+  "  if (!(v >= -9223372036854775808.0 && v < 9223372036854775808.0)) coax_trap(\"cast out of range\", l);\n",
+  "  int64_t i = (int64_t)v;\n",
+  "  if (i < lo || i > hi) coax_trap(\"cast out of range\", l);\n",
+  "  return i;\n",
+  "}\n",
+  "static inline _Bool coax_bytes_overlap(const void *a, int64_t n, const void *b, int64_t m) {\n",
+  "  if(n<=0 || m<=0) return 0;\n",
+  "  uintptr_t x=(uintptr_t)a,y=(uintptr_t)b;\n",
+  "  return x<=y ? y-x<(uint64_t)n : x-y<(uint64_t)m;\n",
+  "}\n",
+  "static inline float coax_f32_from_bits(uint32_t x){float f;memcpy(&f,&x,4);return f;}\n",
+  "static inline double coax_f64_from_bits(uint64_t x){double f;memcpy(&f,&x,8);return f;}\n",
+  "static inline uint32_t coax_f32_bits(float f){uint32_t x;memcpy(&x,&f,4);return x;}\n",
+  "static inline uint64_t coax_f64_bits(double f){uint64_t x;memcpy(&x,&f,8);return x;}\n",
+  "static inline float coax_to_f32(double v, int32_t l) {\n",
+  "  /* Finite values that would round to infinity do not fit; inf and nan stay. */\n",
+  "  if (isfinite(v) && fabs(v) >= 3.4028235677973366e38) coax_trap(\"cast out of range\", l);\n",
+  "  return (float)v;\n",
+  "}\n",
+  "static inline uint64_t coax_ftoi_u(double v, uint64_t hi, int32_t l) {\n",
+  "  if (!(v > -1.0 && v < 18446744073709551616.0)) coax_trap(\"cast out of range\", l);\n",
+  "  uint64_t u = (uint64_t)v;\n",
+  "  if (u > hi) coax_trap(\"cast out of range\", l);\n",
+  "  return u;\n",
+  "}\n\n",
+  "/* Output. Floats print the shortest text that reads back as the same\n",
+  "   value, with a \".0\" when it would otherwise look like an integer. */\n",
+  "static void coax_put(coax_string s) { fwrite(s.data, 1, (size_t)s.count, stdout); }\n",
+  "static void coax_print_int(int64_t v) { printf(\"%lld\", (long long)v); }\n",
+  "static void coax_print_uint(uint64_t v) { printf(\"%llu\", (unsigned long long)v); }\n",
+  "static void coax_print_bool(_Bool v) { fputs(v ? \"true\" : \"false\", stdout); }\n",
+  "static void coax_print_float(double v, int is_f32) {\n",
+  "  char buf[64];\n",
+  "  if (v != v) { fputs(\"nan\", stdout); return; }\n",
+  "  if (v > 1.7976931348623157e308) { fputs(\"inf\", stdout); return; }\n",
+  "  if (v < -1.7976931348623157e308) { fputs(\"-inf\", stdout); return; }\n",
+  "  int p = 1;\n",
+  "  for (; p < 17; p++) {\n",
+  "    snprintf(buf, sizeof buf, \"%.*e\", p - 1, v);\n",
+  "    if (is_f32 ? (float)strtod(buf, 0) == (float)v : strtod(buf, 0) == v) break;\n",
+  "  }\n",
+  "  const char *e = strchr(buf, 'e');\n",
+  "  int exponent = e ? atoi(e + 1) : 0;\n",
+  "  if (exponent >= -5 && exponent < 17) {\n",
+  "    int decimals = p - 1 - exponent;\n",
+  "    snprintf(buf, sizeof buf, \"%.*f\", decimals > 0 ? decimals : 0, v);\n",
+  "    fputs(buf, stdout);\n",
+  "    if (!strchr(buf, '.')) fputs(\".0\", stdout);\n",
+  "  } else {\n",
+  "    snprintf(buf, sizeof buf, \"%.*g\", p, v);\n",
+  "    fputs(buf, stdout);\n",
+  "  }\n",
+  "}\n",
+  "static void coax_show_string(coax_string s) {\n",
+  "  fputc('\"', stdout);\n",
+  "  for (int64_t i = 0; i < s.count; i++) {\n",
+  "    char c = s.data[i];\n",
+  "    if (c == '\"' || c == '\\\\') { fputc('\\\\', stdout); fputc(c, stdout); }\n",
+  "    else if (c == '\\n') fputs(\"\\\\n\", stdout);\n",
+  "    else if (c == '\\t') fputs(\"\\\\t\", stdout);\n",
+  "    else if (c == '\\r') fputs(\"\\\\r\", stdout);\n",
+  "    else if (c == 0) fputs(\"\\\\0\", stdout);\n",
+  "    else fputc(c, stdout);\n",
+  "  }\n",
+  "  fputc('\"', stdout);\n",
+  "}\n",
+  "", "", ""
+];
+
+ERT_ZERO_LINES :: [8]string.[
+  "\n/* Observable stores on native and wasm. Allocation/lifetime remain caller\n",
+  "   premises; an empty view never offsets or dereferences a null pointer. */\n",
+  "static void coax_secure_zero(void *data, int64_t count, size_t width, int32_t line) {\n",
+  "  if(count<0 || (uint64_t)count>SIZE_MAX/width || (count && !data))coax_trap(\"invalid secure_zero view\",line);\n",
+  "  volatile unsigned char *p=(volatile unsigned char *)data;\n",
+  "  size_t bytes=(size_t)count*width;\n",
+  "  for(size_t i=0;i<bytes;i++)p[i]=0;\n",
+  "}\n"
+];
+
+ERT_BARRIER_LINES :: [17]string.[
+  "/* value_barrier (spec section 9): the value comes back unchanged, and the\n",
+  "   optimizer can't see through it to branch on a secret. Native: an empty asm\n",
+  "   that claims to change the register. wasm32 has no such asm: a call to an\n",
+  "   identity that is never inlined, through a volatile. */\n",
+  "#if defined(__wasm__) || !defined(__GNUC__)\n",
+  "#if defined(__GNUC__)\n",
+  "__attribute__((noinline))\n",
+  "#endif\n",
+  "static uint64_t coax_value_barrier_u64(uint64_t x){volatile uint64_t v=x;return v;}\n",
+  "#if defined(__GNUC__)\n",
+  "__attribute__((noinline))\n",
+  "#endif\n",
+  "static uint32_t coax_value_barrier_u32(uint32_t x){volatile uint32_t v=x;return v;}\n",
+  "#else\n",
+  "static inline uint64_t coax_value_barrier_u64(uint64_t x){__asm__(\"\" : \"+r\"(x));return x;}\n",
+  "static inline uint32_t coax_value_barrier_u32(uint32_t x){__asm__(\"\" : \"+r\"(x));return x;}\n",
+  "#endif\n"
+];
+
+ERT_INLINE_LINES :: [8]string.[
+  "/* #inline (spec section 7.1): the C compiler copies the body into each\n",
+  "   caller. wasm32 keeps the call: a 128-bit product is four 32-bit ones\n",
+  "   there, and a module would grow by the whole body at every call. */\n",
+  "#if defined(__GNUC__) && !defined(__wasm__)\n",
+  "#define COAX_INLINE static inline __attribute__((always_inline))\n",
+  "#else\n",
+  "#define COAX_INLINE static\n",
+  "#endif\n"
+];
+
+ERT_IV_LINES :: [16]string.[
+  "\ntypedef struct { int64_t lo, hi; } coax_iv;\n",
+  "static inline __attribute__((unused)) int coax_iv_add(coax_iv a, coax_iv b, coax_iv *r) {\n",
+  "  return !__builtin_add_overflow(a.lo, b.lo, &r->lo) && !__builtin_add_overflow(a.hi, b.hi, &r->hi);\n",
+  "}\n",
+  "static inline __attribute__((unused)) int coax_iv_sub(coax_iv a, coax_iv b, coax_iv *r) {\n",
+  "  return !__builtin_sub_overflow(a.lo, b.hi, &r->lo) && !__builtin_sub_overflow(a.hi, b.lo, &r->hi);\n",
+  "}\n",
+  "static inline __attribute__((unused)) int coax_iv_mul(coax_iv a, coax_iv b, coax_iv *r) {\n",
+  "  int64_t p[4];\n",
+  "  if (__builtin_mul_overflow(a.lo, b.lo, &p[0]) || __builtin_mul_overflow(a.lo, b.hi, &p[1]) ||\n",
+  "      __builtin_mul_overflow(a.hi, b.lo, &p[2]) || __builtin_mul_overflow(a.hi, b.hi, &p[3])) return 0;\n",
+  "  r->lo = p[0]; r->hi = p[0];\n",
+  "  for (int i = 1; i < 4; i++) { if (p[i] < r->lo) r->lo = p[i]; if (p[i] > r->hi) r->hi = p[i]; }\n",
+  "  return 1;\n",
+  "}\n",
+  ""
+];
+
+ERT_INTOPS_LINES :: [23]string.[
+  "\n#define COAX_INTOPS_CHECKED(T, N)                                                                          \\\n",
+  "  static inline __attribute__((unused)) int coax_add_checked_##N(T a, T b, T *r) { T v; if (__builtin_add_overflow(a, b, &v)) return 0; *r = v; return 1; } \\\n",
+  "  static inline __attribute__((unused)) int coax_sub_checked_##N(T a, T b, T *r) { T v; if (__builtin_sub_overflow(a, b, &v)) return 0; *r = v; return 1; } \\\n",
+  "  static inline __attribute__((unused)) int coax_mul_checked_##N(T a, T b, T *r) { T v; if (__builtin_mul_overflow(a, b, &v)) return 0; *r = v; return 1; }\n",
+  "#define COAX_INTOPS_SIGNED(T, N, MIN, MAX)                                                                 \\\n",
+  "  COAX_INTOPS_CHECKED(T, N)                                                                                \\\n",
+  "  static inline __attribute__((unused)) T coax_add_sat_##N(T a, T b) { T v; if (!__builtin_add_overflow(a, b, &v)) return v; return b < 0 ? MIN : MAX; } \\\n",
+  "  static inline __attribute__((unused)) T coax_sub_sat_##N(T a, T b) { T v; if (!__builtin_sub_overflow(a, b, &v)) return v; return b < 0 ? MAX : MIN; } \\\n",
+  "  static inline __attribute__((unused)) T coax_mul_sat_##N(T a, T b) { T v; if (!__builtin_mul_overflow(a, b, &v)) return v; return (a < 0) != (b < 0) ? MIN : MAX; }\n",
+  "#define COAX_INTOPS_UNSIGNED(T, N, MAX)                                                                    \\\n",
+  "  COAX_INTOPS_CHECKED(T, N)                                                                                \\\n",
+  "  static inline __attribute__((unused)) T coax_add_sat_##N(T a, T b) { T v; if (!__builtin_add_overflow(a, b, &v)) return v; return MAX; } \\\n",
+  "  static inline __attribute__((unused)) T coax_sub_sat_##N(T a, T b) { T v; if (!__builtin_sub_overflow(a, b, &v)) return v; return 0; } \\\n",
+  "  static inline __attribute__((unused)) T coax_mul_sat_##N(T a, T b) { T v; if (!__builtin_mul_overflow(a, b, &v)) return v; return MAX; }\n",
+  "COAX_INTOPS_SIGNED(int8_t, s8, INT8_MIN, INT8_MAX)\n",
+  "COAX_INTOPS_SIGNED(int16_t, s16, INT16_MIN, INT16_MAX)\n",
+  "COAX_INTOPS_SIGNED(int32_t, s32, INT32_MIN, INT32_MAX)\n",
+  "COAX_INTOPS_SIGNED(int64_t, s64, INT64_MIN, INT64_MAX)\n",
+  "COAX_INTOPS_UNSIGNED(uint8_t, u8, UINT8_MAX)\n",
+  "COAX_INTOPS_UNSIGNED(uint16_t, u16, UINT16_MAX)\n",
+  "COAX_INTOPS_UNSIGNED(uint32_t, u32, UINT32_MAX)\n",
+  "COAX_INTOPS_UNSIGNED(uint64_t, u64, UINT64_MAX)\n",
+  ""
+];
+
+ERT_WRAP_LINES :: [11]string.[
+  "\nstatic inline uint32_t coax_add_wrap_u32(uint32_t a,uint32_t b){return (uint32_t)(a+b);}\n",
+  "static inline uint32_t coax_sub_wrap_u32(uint32_t a,uint32_t b){return (uint32_t)(a-b);}\n",
+  "static inline uint32_t coax_mul_wrap_u32(uint32_t a,uint32_t b){return (uint32_t)(a*b);}\n",
+  "static inline uint32_t coax_rotl_u32(uint32_t a,uint32_t b){unsigned k=(unsigned)(b&31u);return (uint32_t)((a<<k)|(a>>((32u-k)&31u)));}\n",
+  "static inline uint32_t coax_rotr_u32(uint32_t a,uint32_t b){unsigned k=(unsigned)(b&31u);return (uint32_t)((a>>k)|(a<<((32u-k)&31u)));}\n",
+  "static inline uint64_t coax_add_wrap_u64(uint64_t a,uint64_t b){return (uint64_t)(a+b);}\n",
+  "static inline uint64_t coax_sub_wrap_u64(uint64_t a,uint64_t b){return (uint64_t)(a-b);}\n",
+  "static inline uint64_t coax_mul_wrap_u64(uint64_t a,uint64_t b){return (uint64_t)(a*b);}\n",
+  "static inline uint64_t coax_rotl_u64(uint64_t a,uint64_t b){unsigned k=(unsigned)(b&63u);return (uint64_t)((a<<k)|(a>>((64u-k)&63u)));}\n",
+  "static inline uint64_t coax_rotr_u64(uint64_t a,uint64_t b){unsigned k=(unsigned)(b&63u);return (uint64_t)((a>>k)|(a<<((64u-k)&63u)));}\n",
+  ""
+];
+
+ERT_WIDE_LINES :: [13]string.[
+  "\nstatic inline coax_t_CoaxU64Product coax_mul_wide(uint64_t a,uint64_t b) {\n",
+  "#if defined(__SIZEOF_INT128__) && !defined(__wasm__)\n",
+  "  unsigned __int128 p=(unsigned __int128)a*b;\n",
+  "  return (coax_t_CoaxU64Product){(uint64_t)(p>>64),(uint64_t)p};\n",
+  "#else\n",
+  "  uint64_t a0=(uint32_t)a,a1=a>>32,b0=(uint32_t)b,b1=b>>32;\n",
+  "  uint64_t p00=a0*b0,p01=a0*b1,p10=a1*b0,p11=a1*b1;\n",
+  "  uint64_t carry=(p00>>32)+(uint32_t)p01+(uint32_t)p10;\n",
+  "  return (coax_t_CoaxU64Product){p11+(p01>>32)+(p10>>32)+(carry>>32),\n",
+  "                              (p00&UINT64_C(0xffffffff))|(carry<<32)};\n",
+  "#endif\n",
+  "}\n",
+  ""
+];
+
+ERT_REF_OF_VERIFY_LINES :: [76]string.[
+  "\nstatic inline uint64_t coax_rv_ulp_f32(float a, float b) {\n",
+  "  if (isnan(a) && isnan(b)) return 0;\n",
+  "  if (isnan(a) || isnan(b)) return UINT64_MAX;\n",
+  "  if (a == b) return 0;\n",
+  "  if (isinf(a) || isinf(b)) return UINT64_MAX;\n",
+  "  uint32_t ua = 0, ub = 0;\n",
+  "  memcpy(&ua, &a, 4);\n",
+  "  memcpy(&ub, &b, 4);\n",
+  "  uint32_t oa = (ua & 0x80000000u) ? (~ua + 1u) : (ua | 0x80000000u);\n",
+  "  uint32_t ob = (ub & 0x80000000u) ? (~ub + 1u) : (ub | 0x80000000u);\n",
+  "  return (uint64_t)(oa > ob ? oa - ob : ob - oa);\n",
+  "}\n",
+  "static inline uint64_t coax_rv_ulp_f64(double a, double b) {\n",
+  "  if (isnan(a) && isnan(b)) return 0;\n",
+  "  if (isnan(a) || isnan(b)) return UINT64_MAX;\n",
+  "  if (a == b) return 0;\n",
+  "  if (isinf(a) || isinf(b)) return UINT64_MAX;\n",
+  "  uint64_t ua = 0, ub = 0;\n",
+  "  memcpy(&ua, &a, 8);\n",
+  "  memcpy(&ub, &b, 8);\n",
+  "  uint64_t oa = (ua & UINT64_C(0x8000000000000000)) ? (~ua + UINT64_C(1)) : (ua | UINT64_C(0x8000000000000000));\n",
+  "  uint64_t ob = (ub & UINT64_C(0x8000000000000000)) ? (~ub + UINT64_C(1)) : (ub | UINT64_C(0x8000000000000000));\n",
+  "  return oa > ob ? oa - ob : ob - oa;\n",
+  "}\n",
+  "static inline _Bool coax_rv_fp_ok(double a, double b, uint64_t ulp_err, _Bool has_ulp, uint64_t ulp,\n",
+  "                                  _Bool has_abs, double abs_tol, _Bool has_rel, double rel_tol) {\n",
+  "  if (ulp_err == 0) return 1;\n",
+  "  if (isnan(a) || isnan(b) || isinf(a) || isinf(b)) return 0;\n",
+  "  double abs_err = fabs(a - b);\n",
+  "  if (has_ulp && ulp_err <= ulp) return 1;\n",
+  "  if (has_abs && abs_err <= abs_tol) return 1;\n",
+  "  if (has_rel && abs_err <= rel_tol * fabs(b)) return 1;\n",
+  "  return 0;\n",
+  "}\n",
+  "static inline void coax_rv_fail_fp(const char *proc, const char *ref, const char *where, int64_t idx,\n",
+  "                            double a, double b, uint64_t ulp_err, const char *tol, int32_t line) {\n",
+  "  char loc[128], msg[512];\n",
+  "  if (idx >= 0) snprintf(loc, sizeof loc, \"%s[%lld]\", where, (long long)idx);\n",
+  "  else snprintf(loc, sizeof loc, \"%s\", where);\n",
+  "  double abs_err = (isnan(a) || isnan(b)) ? (double)NAN : fabs(a - b);\n",
+  "  if (ulp_err == UINT64_MAX)\n",
+  "    snprintf(msg, sizeof msg, \"#ref_of mismatch in '%s' against '%s' at %s: actual = %.9g, expected_ref = %.9g, abs_err = %.9g, ulp_err = inf (%s)\",\n",
+  "             proc, ref, loc, a, b, abs_err, tol);\n",
+  "  else\n",
+  "    snprintf(msg, sizeof msg, \"#ref_of mismatch in '%s' against '%s' at %s: actual = %.9g, expected_ref = %.9g, abs_err = %.9g, ulp_err = %llu (%s)\",\n",
+  "             proc, ref, loc, a, b, abs_err, (unsigned long long)ulp_err, tol);\n",
+  "  coax_trap(msg, line);\n",
+  "}\n",
+  "static inline void coax_rv_fail_i64(const char *proc, const char *ref, const char *where, int64_t idx,\n",
+  "                             int64_t a, int64_t b, int32_t line) {\n",
+  "  char loc[128], msg[512];\n",
+  "  if (idx >= 0) snprintf(loc, sizeof loc, \"%s[%lld]\", where, (long long)idx);\n",
+  "  else snprintf(loc, sizeof loc, \"%s\", where);\n",
+  "  snprintf(msg, sizeof msg, \"#ref_of mismatch in '%s' against '%s' at %s: actual = %lld, expected_ref = %lld\",\n",
+  "           proc, ref, loc, (long long)a, (long long)b);\n",
+  "  coax_trap(msg, line);\n",
+  "}\n",
+  "static inline void coax_rv_fail_u64(const char *proc, const char *ref, const char *where, int64_t idx,\n",
+  "                             uint64_t a, uint64_t b, int32_t line) {\n",
+  "  char loc[128], msg[512];\n",
+  "  if (idx >= 0) snprintf(loc, sizeof loc, \"%s[%lld]\", where, (long long)idx);\n",
+  "  else snprintf(loc, sizeof loc, \"%s\", where);\n",
+  "  snprintf(msg, sizeof msg, \"#ref_of mismatch in '%s' against '%s' at %s: actual = %llu, expected_ref = %llu\",\n",
+  "           proc, ref, loc, (unsigned long long)a, (unsigned long long)b);\n",
+  "  coax_trap(msg, line);\n",
+  "}\n",
+  "static inline void coax_rv_fail_bool(const char *proc, const char *ref, const char *where, int64_t idx,\n",
+  "                              _Bool a, _Bool b, int32_t line) {\n",
+  "  char loc[128], msg[512];\n",
+  "  if (idx >= 0) snprintf(loc, sizeof loc, \"%s[%lld]\", where, (long long)idx);\n",
+  "  else snprintf(loc, sizeof loc, \"%s\", where);\n",
+  "  snprintf(msg, sizeof msg, \"#ref_of mismatch in '%s' against '%s' at %s: actual = %s, expected_ref = %s\",\n",
+  "           proc, ref, loc, a ? \"true\" : \"false\", b ? \"true\" : \"false\");\n",
+  "  coax_trap(msg, line);\n",
+  "}\n",
+  ""
+];
+
+ERT_SM_WRAP_NAMES :: [4]string.["sin", "cos", "exp", "log"];
+
+ERT_SM_FS_EXTRA_LINES :: [15]string.[
+  "\nstatic double coax_sm_tan(double x) { return coax_sm_sin(x) / coax_sm_cos(x); }\n",
+  "static float coax_sm_tanf(float x) { return (float)coax_sm_tan((double)x); }\n",
+  "static double coax_sm_pow(double x, double y) {\n",
+  "  if (y == 0.0 || x == 1.0) return 1.0;\n",
+  "  if (x != x || y != y) return __builtin_nan(\"\");\n",
+  "  if (x > 0.0) return coax_sm_exp(y * coax_sm_log(x));\n",
+  "  if (x == 0.0) return y > 0.0 ? 0.0 : __builtin_inf();\n",
+  "  double iy = coax_fs_floor(y);\n",
+  "  if (iy != y) return __builtin_nan(\"\");\n",
+  "  double r = coax_sm_exp(y * coax_sm_log(-x));\n",
+  "  double half = iy * 0.5;\n",
+  "  return coax_fs_floor(half) == half ? r : -r;\n",
+  "}\n",
+  "static float coax_sm_powf(float x, float y) { return (float)coax_sm_pow((double)x, (double)y); }\n",
+  ""
+];
+
+ERT_TX_SIGS :: [6]string.[
+  "_Bool coax_txr_abort(",
+  "int64_t coax_txr_bytes(",
+  "uint32_t coax_txr_effects(",
+  "_Bool coax_txr_copy(",
+  "_Bool coax_txr_covers(",
+  "_Bool coax_txr_depth("
+];
+
+ERT_put_parallel_for_runtime :: (out: [] ERT_Buf, freestanding: bool) #effects(reads, writes, traps) {
+  if freestanding {
+    ERT_put_lines(out, ERT_PF_FS_LINES[..]);
+  } else {
+    ERT_put_lines(out, ERT_PF_HOST_LINES[..]);
+  }
+}
+
+ERT_put_transaction_runtime :: (out: [] ERT_Buf, scratch: [] ERT_Buf, transaction_seed: string) #effects(reads, writes, traps) {
+  mark := scratch[0].len;
+  s := ERT_replace_all(scratch, transaction_seed, "coax_", "coax_txr_");
+  s = ERT_replace_all(scratch, s, "TX_", "coax_txr_");
+  s = ERT_replace_all(scratch, s, "COAX_", "COAX_TXR_");
+  for sig: ERT_TX_SIGS {
+    s = ERT_insert_static_after_nl(scratch, s, sig);
+  }
+  if scratch[0].overflow {
+    out[0].overflow = true;
+    return;
+  }
+  ERT_puts(out, s);
+  ERT_put_lines(out, ERT_TX_UNDO_LINES[..]);
+  scratch[0].len = mark;
+}
+
+ERT_put_sm_float_wrappers :: (out: [] ERT_Buf) #effects(reads, writes, traps) {
+  for name: ERT_SM_WRAP_NAMES {
+    ERT_puts(out, "\nstatic float coax_sm_");
+    ERT_puts(out, name);
+    ERT_puts(out, "f(float x) { return (float)coax_sm_");
+    ERT_puts(out, name);
+    ERT_puts(out, "((double)x); }\n");
+  }
+}
+
+ERT_put_strict_math_runtime :: (out: [] ERT_Buf, scratch: [] ERT_Buf, strict_math_seed: string, freestanding: bool) #effects(reads, writes, traps) {
+  mark := scratch[0].len;
+  ERT_puts(out, ERT_SM_NOTICE);
+  if freestanding {
+    body := strict_math_seed;
+    at_types := ERT_find_from(body, "/* Types */", 0);
+    if at_types >= 1 {
+      body = body[at_types..<body.count];
+    }
+    froms := [17]string.[
+      "COAX_coax_", "COAX_LAYOUT(", "coax_t_", "coax_v_",
+      "coax_a66_u64", "coax_a69_u64", "coax_a3_f64", "coax_a6_f64",
+      "coax_k0", "coax_elem_", "coax_mkview_", "coax_p_",
+      "SM_", "fabs(", "floor(",
+      "coax_sm_a69_u64 l_p = ((coax_sm_a69_u64){0});",
+      "coax_sm_a3_f64 l_f = ((coax_sm_a3_f64){0});"
+    ];
+    tos := [17]string.[
+      "COAX_coax_sm_", "_Static_assert(", "coax_sm_t_", "coax_sm_v_",
+      "coax_sm_a66_u64", "coax_sm_a69_u64", "coax_sm_a3_f64", "coax_sm_a6_f64",
+      "coax_sm_k0", "coax_sm_elem_", "coax_sm_mkview_", "coax_sm_p_",
+      "coax_sm_", "coax_fs_fabs(", "coax_fs_floor(",
+      "coax_sm_a69_u64 l_p; coax_fs_memset(&l_p, 0, sizeof l_p);",
+      "coax_sm_a3_f64 l_f; coax_fs_memset(&l_f, 0, sizeof l_f);"
+    ];
+    for i: 0..<17 {
+      body = ERT_replace_all(scratch, body, froms[i], tos[i]);
+    }
+    body = ERT_insert_static_after_nl(scratch, body, "double coax_sm_");
+    if scratch[0].overflow {
+      out[0].overflow = true;
+      return;
+    }
+    ERT_puts(out, body);
+    ERT_put_sm_float_wrappers(out);
+    ERT_put_lines(out, ERT_SM_FS_EXTRA_LINES[..]);
+    scratch[0].len = mark;
+    return;
+  }
+  body := ERT_replace_all(scratch, strict_math_seed, "coax_", "coax_sm_");
+  body = ERT_replace_all(scratch, body, "SM_", "coax_sm_");
+  body = ERT_replace_all(scratch, body, "COAX_", "COAX_SM_");
+  body = ERT_insert_static_after_nl(scratch, body, "double coax_sm_");
+  if scratch[0].overflow {
+    out[0].overflow = true;
+    return;
+  }
+  ERT_puts(out, body);
+  ERT_put_sm_float_wrappers(out);
+  scratch[0].len = mark;
+}
+
+ERT_put_freestanding_runtime :: (out: [] ERT_Buf, no_float: bool) #effects(reads, writes, traps) {
+  ERT_put_lines(out, ERT_FS_HEAD_LINES[..]);
+  if !no_float {
+    ERT_put_lines(out, ERT_FS_FLOAT_LINES[..]);
+  }
+}
+
+ERT_put_bpf_runtime :: (out: [] ERT_Buf) #effects(reads, writes, traps) {
+  ERT_put_lines(out, ERT_BPF_LINES_A[..]);
+  ERT_put_lines(out, ERT_BPF_LINES_B[..]);
+}
+
+ERT_put_host_runtime :: (out: [] ERT_Buf) #effects(reads, writes, traps) {
+  ERT_put_lines(out, ERT_HOST_RUNTIME_LINES[..]);
+}
+
+ERT_put_range_row :: (out: [] ERT_Buf, first: int, last: int, base: int, fixed: bool, path: string) #effects(reads, writes, traps) {
+  ERT_puts(out, "  {");
+  ERT_put_s64(out, cast(s64)first);
+  ERT_put_byte(out, 44);
+  ERT_put_s64(out, cast(s64)last);
+  ERT_put_byte(out, 44);
+  ERT_put_s64(out, cast(s64)base);
+  ERT_puts(out, ifx fixed then ",1,\"" else ",0,\"");
+  ERT_escape_path(out, path);
+  ERT_puts(out, "\"},\n");
+}
+
+ERT_put_source_runtime :: (
+  out: [] ERT_Buf,
+  scratch: [] ERT_Buf,
+  src_path: string,
+  units: [] const ERT_UnitRange,
+  gens: [] const ERT_GenRange,
+  verification: bool,
+  check_binary_extern_trap: bool,
+  freestanding: bool,
+  no_float: bool
+) #effects(reads, writes, traps) {
+  if units.count < 2 && !verification {
+    if freestanding {
+      ERT_put_freestanding_runtime(out, no_float);
+    } else {
+      ERT_put_host_runtime(out);
+    }
+    return;
+  }
+  ERT_puts(out, "struct coax_source_range { int first, last, base, fixed; const char *path; };\n");
+  if verification {
+    vpath := ifx units.count == 0 then src_path else units[0].canonical;
+    ERT_puts(out, "static const char *coax_verification_source_path = \"");
+    ERT_escape_path(out, vpath);
+    ERT_puts(out, "\";\n");
+  }
+  ERT_puts(out, "static const struct coax_source_range coax_source_ranges[] = {\n");
+  for g: gens {
+    gpath := ifx verification && g.has_unit then g.unit_canonical else g.point_path;
+    ERT_put_range_row(out, g.first_line, g.last_line, g.point_line, true, gpath);
+  }
+  for u: units {
+    span_lines := ifx u.newline_count > 1 then u.newline_count else 1; // mutant: equivalent (both branches yield 1 when newline_count == 1)
+    upath := ifx verification then u.canonical else u.path;
+    ERT_put_range_row(out, u.first_line, u.first_line + span_lines - 1, 1, false, upath);
+  }
+  ERT_puts(out, "};\nstatic const struct coax_source_range *coax_find_source(int line) {\n");
+  ERT_puts(out, "  for (unsigned i=0;i<sizeof(coax_source_ranges)/sizeof(coax_source_ranges[0]);i++) if (line>=coax_source_ranges[i].first && line<=coax_source_ranges[i].last) return &coax_source_ranges[i];\n  return 0;\n}\n");
+  ERT_puts(out, "static const char *coax_path_for(int line) { const struct coax_source_range *r=coax_find_source(line); return r?r->path:");
+  ERT_puts(out, ifx verification then "coax_verification_source_path" else "coax_source_path");
+  ERT_puts(out, "; }\n");
+  ERT_puts(out, "static int coax_line_for(int line) { const struct coax_source_range *r=coax_find_source(line); return r?(r->fixed?r->base:r->base+line-r->first):line; }\n");
+
+  mark := scratch[0].len;
+  rt_start := scratch[0].len;
+  if freestanding {
+    ERT_put_freestanding_runtime(scratch, no_float);
+  } else {
+    ERT_put_host_runtime(scratch);
+  }
+  if scratch[0].overflow {
+    out[0].overflow = true;
+    return;
+  }
+  rt := cast(string)scratch[0].bytes[rt_start..<scratch[0].len];
+  rt = ERT_replace_first(scratch, rt, "coax_source_path, line, what", "coax_path_for(line), coax_line_for(line), what");
+  if verification {
+    trap_sig := "COAX_NORETURN static void coax_trap(const char *what, int32_t line) {";
+    handler_decl := ifx check_binary_extern_trap
+      then "typedef void (*Coax_VerificationTrapHandler_v1)(const char *, int64_t, const char *, int64_t, int64_t);\nextern Coax_VerificationTrapHandler_v1 coax_verification_trap_handler_v1;\n\nCOAX_NORETURN static void coax_trap(const char *what, int32_t line) {"
+      else "typedef void (*Coax_VerificationTrapHandler_v1)(const char *, int64_t, const char *, int64_t, int64_t);\nstatic Coax_VerificationTrapHandler_v1 coax_verification_trap_handler_v1;\nvoid coax_verification_set_trap_v1(Coax_VerificationTrapHandler_v1 handler) { coax_verification_trap_handler_v1 = handler; }\n\nCOAX_NORETURN static void coax_trap(const char *what, int32_t line) {";
+    rt = ERT_replace_first(scratch, rt, trap_sig, handler_decl);
+    flush_sig := "  fflush(stdout);\n";
+    flush_hook := "  fflush(stdout);\n  if (coax_verification_trap_handler_v1) {\n    const char *path = coax_path_for(line);\n    coax_verification_trap_handler_v1(what, (int64_t)strlen(what), path, (int64_t)strlen(path), coax_line_for(line));\n  }\n";
+    rt = ERT_replace_first(scratch, rt, flush_sig, flush_hook);
+  }
+  if scratch[0].overflow {
+    out[0].overflow = true;
+    return;
+  }
+  ERT_puts(out, rt);
+  scratch[0].len = mark;
+}
+
+ERT_INT_OPS :: [8]string.["add", "sub", "mul", "neg", "div", "mod", "shl", "shr"];
+ERT_INT_TYS :: [8]string.["s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64"];
+
+ERT_is_c_space :: (c: u8) -> bool #pure {
+  return c == 32 || (c >= 9 && c <= 13);
+}
+
+ERT_strip_c_comments_and_literals :: (src: string, clean_out: [] u8) -> bool #effects(reads, writes, traps) {
+  if clean_out.count < src.count { return false; }
+  n := src.count;
+  for k: 0..<n { clean_out[k] = 32; }
+  i := 0;
+  while i < n {
+    if i + 1 < n && src[i] == 47 && src[i + 1] == 47 {
+      while i < n && src[i] != 10 { i += 1; }
+      continue;
+    }
+    if i + 1 < n && src[i] == 47 && src[i + 1] == 42 {
+      i += 2;
+      while i + 1 < n && !(src[i] == 42 && src[i + 1] == 47) {
+        if src[i] == 10 { clean_out[i] = 10; }
+        i += 1;
+      }
+      if i + 1 < n { i += 2; }
+      continue;
+    }
+    if src[i] == 34 || src[i] == 39 {
+      q := src[i];
+      i += 1;
+      while i < n {
+        if src[i] == 92 {
+          i += 2;
+          continue;
+        }
+        if src[i] == 10 { break; }
+        ch := src[i];
+        i += 1;
+        if ch == q { break; }
+      }
+      continue;
+    }
+    clean_out[i] = src[i];
+    i += 1;
+  }
+  return true;
+}
+
+ERT_insert_sorted_sym :: (out_syms: [] string, count: int, sym: string) -> int #effects(reads, writes, traps) {
+  pos := 0;
+  while pos < count {
+    cmp := ERT_str_cmp(out_syms[pos], sym);
+    if cmp >= 0 {
+      if cmp == 0 { return count; }
+      break;
+    }
+    pos += 1;
+  }
+  if count >= out_syms.count { return ERT_OVERFLOW; }
+  j := count;
+  while j > pos {
+    out_syms[j] = out_syms[j - 1];
+    j -= 1;
+  }
+  out_syms[pos] = sym;
+  return count + 1;
+}
+
+ERT_collect_clean_coax_calls :: (clean_text: string, out_syms: [] string) -> int #effects(reads, writes, traps) {
+  count := 0;
+  n := clean_text.count;
+  i := 0;
+  while i < n {
+    if !EM_is_c_ident_byte(clean_text[i], false) {
+      i += 1;
+      continue;
+    }
+    j := i + 1;
+    while j < n && EM_is_c_ident_byte(clean_text[j], false) { j += 1; }
+    k := j;
+    while k < n && (clean_text[k] == 32 || clean_text[k] == 9) { k += 1; }
+    if k < n && clean_text[k] == 40 && j - i > 5 && clean_text[i ..< i + 5] == "coax_" {
+      count = ERT_insert_sorted_sym(out_syms, count, clean_text[i..<j]);
+      if count < 0 { return -1; } // mutant: equivalent (ERT_insert_sorted_sym returns -1 or >= 1, never 0)
+    }
+    i = j;
+  }
+  return count;
+}
+
+ERT_edge_cmp :: (a_def: string, a_cal: string, b_def: string, b_cal: string) -> int #effects(reads, traps) {
+  dc := ERT_str_cmp(a_def, b_def);
+  if dc != 0 { return dc; }
+  return ERT_str_cmp(a_cal, b_cal);
+}
+
+ERT_add_helper_edge :: (edges: [] ERT_HelperEdge, count: int, def_sym: string, callee_sym: string) -> int #effects(reads, writes, traps) {
+  pos := 0;
+  while pos < count {
+    cmp := ERT_edge_cmp(edges[pos].def_sym, edges[pos].callee_sym, def_sym, callee_sym);
+    if cmp >= 0 {
+      if cmp == 0 { return count; }
+      break;
+    }
+    pos += 1;
+  }
+  if count >= edges.count { return ERT_OVERFLOW; }
+  j := count;
+  while j > pos {
+    edges[j] = edges[j - 1];
+    j -= 1;
+  }
+  edges[pos] = ERT_HelperEdge.{def_sym = def_sym, callee_sym = callee_sym};
+  return count + 1;
+}
+
+ERT_collect_runtime_helper_defs :: (
+  runtime_src: string,
+  clean_scratch: [] u8,
+  call_scratch: [] string,
+  perm_buf: [] ERT_Buf,
+  edges_out: [] ERT_HelperEdge
+) -> int #effects(reads, writes, traps) {
+  if !ERT_strip_c_comments_and_literals(runtime_src, clean_scratch) { return -1; }
+  clean := cast(string)clean_scratch[0..<runtime_src.count];
+  n := clean.count;
+  i := 0;
+  edge_cnt := 0;
+  while i < n {
+    if clean[i] == 35 {
+      while i < n && clean[i] != 10 {
+        if clean[i] == 92 && i + 1 < n && clean[i + 1] == 10 { // mutant: equivalent (at i == n - 2 with clean[n - 1] == '\n', both paths advance i to n)
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if clean[i] != 123 {
+      i += 1;
+      continue;
+    }
+    b := i;
+    while b > 0 && ERT_is_c_space(clean[b - 1]) { b -= 1; } // mutant: equivalent (valid coax_fn() header has >= 8 bytes before '{', so b == 1 never matches)
+    def_name := "";
+    if b > 0 && clean[b - 1] == 41 { // mutant: equivalent (valid coax_fn() header has b >= 8, so b == 1 never matches)
+      pdepth := 0;
+      p := b;
+      while p > 0 { // mutant: equivalent (valid coax_fn( has '(' at index >= 6, so p == 1 never matches)
+        p -= 1;
+        if clean[p] == 41 {
+          pdepth += 1;
+        } else if clean[p] == 40 {
+          pdepth -= 1;
+          if pdepth == 0 { break; }
+        }
+      }
+      if pdepth == 0 {
+        ne := p;
+        while ne > 0 && ERT_is_c_space(clean[ne - 1]) { ne -= 1; } // mutant: equivalent (valid coax_fn identifier has >= 6 bytes, so ne == 1 never matches)
+        ns := ne;
+        while ns > 0 && EM_is_c_ident_byte(clean[ns - 1], false) { ns -= 1; }
+        if ne - ns > 5 && clean[ns ..< ns + 5] == "coax_" {
+          def_name = runtime_src[ns..<ne];
+        }
+      }
+    }
+    depth := 1;
+    body_start := i;
+    i += 1;
+    while i < n && depth > 0 {
+      if clean[i] == 123 {
+        depth += 1;
+      } else if clean[i] == 125 {
+        depth -= 1;
+      }
+      i += 1;
+    }
+    body_end := ifx depth == 0 then i - 1 else i;
+    if def_name.count != 0 {
+      call_n := ERT_collect_clean_coax_calls(clean[body_start..<body_end], call_scratch);
+      if call_n < 0 { return -1; }
+      for ci: 0..<call_n {
+        callee := call_scratch[ci];
+        if callee != def_name {
+          edge_cnt = ERT_add_helper_edge(edges_out, edge_cnt, def_name, callee);
+          if edge_cnt < 0 { return -1; } // mutant: equivalent (ERT_add_helper_edge returns -1 or >= 1, never 0)
+        }
+      }
+    }
+  }
+  for op: ERT_INT_OPS {
+    for ty: ERT_INT_TYS {
+      parts := [4]string.["coax_", op, "_", ty];
+      hsym := ERT_join(perm_buf, parts[..]);
+      if perm_buf[0].overflow { return -1; }
+      edge_cnt = ERT_add_helper_edge(edges_out, edge_cnt, hsym, "coax_trap");
+      if edge_cnt < 0 { return -1; } // mutant: equivalent (ERT_add_helper_edge returns -1 or >= 1, never 0)
+    }
+  }
+  return edge_cnt;
+}
+
+#test "ERT buffer, integer formatting, string ops, and C path escaping" {
+  raw: [64]u8;
+  b: [1]ERT_Buf;
+  b[0] = ERT_Buf.{bytes = raw[0..<4]};
+  ERT_put_byte(b[..], 65);
+  ERT_puts(b[..], "BC");
+  ERT_put_byte(b[..], 68);
+  #assert !b[0].overflow && cast(string)b[0].bytes[0..<b[0].len] == "ABCD";
+  ERT_put_byte(b[..], 69);
+  #assert b[0].overflow && b[0].len == 4;
+
+  b[0] = ERT_Buf.{bytes = raw[0..<4]};
+  ERT_puts(b[..], "ABCD");
+  #assert !b[0].overflow && b[0].len == 4 && cast(string)b[0].bytes[0..<4] == "ABCD";
+  b[0] = ERT_Buf.{bytes = raw[0..<3]};
+  ERT_puts(b[..], "ABCD");
+  #assert b[0].overflow && b[0].len == 0;
+
+  b[0] = ERT_Buf.{bytes = raw[0..<3]};
+  ERT_put_spaces(b[..], 0);
+  ERT_put_spaces(b[..], -1);
+  #assert !b[0].overflow && b[0].len == 0;
+  ERT_put_spaces(b[..], 3);
+  #assert !b[0].overflow && cast(string)b[0].bytes[0..<3] == "   ";
+  ERT_put_spaces(b[..], 1);
+  #assert b[0].overflow;
+
+  b[0] = ERT_Buf.{bytes = raw[..]};
+  #assert ERT_u64_str(b[..], 0) == "0";
+  #assert ERT_u64_str(b[..], 18446744073709551615) == "18446744073709551615";
+  #assert ERT_s64_str(b[..], 0) == "0";
+  #assert ERT_s64_str(b[..], -1) == "-1";
+  #assert ERT_s64_str(b[..], -9223372036854775807 - 1) == "-9223372036854775808";
+  #assert ERT_s64_str(b[..], 9223372036854775807) == "9223372036854775807";
+
+  b[0] = ERT_Buf.{bytes = raw[0..<3]};
+  #assert ERT_u64_str(b[..], 123) == "123" && !b[0].overflow;
+  b[0] = ERT_Buf.{bytes = raw[0..<2]};
+  #assert ERT_u64_str(b[..], 123) == "" && b[0].overflow;
+  b[0] = ERT_Buf.{bytes = raw[0..<2]};
+  #assert ERT_s64_str(b[..], -12) == "" && b[0].overflow;
+
+  b[0] = ERT_Buf.{bytes = raw[0..<3]};
+  ps := [2]string.["ab", "cd"];
+  #assert ERT_join(b[..], ps[..]) == "" && b[0].overflow;
+  b[0] = ERT_Buf.{bytes = raw[0..<4]};
+  #assert ERT_join(b[..], ps[..]) == "abcd" && !b[0].overflow;
+  b[0] = ERT_Buf.{bytes = raw[..]};
+  #assert ERT_join2(b[..], "a", "b") == "ab";
+  #assert ERT_join3(b[..], "a", "b", "c") == "abc";
+  #assert ERT_join4(b[..], "a", "b", "c", "d") == "abcd";
+
+  #assert ERT_str_cmp("abc", "abc") == 0;
+  #assert ERT_str_cmp("ab", "abc") == -1 && ERT_str_cmp("abc", "ab") == 1;
+  #assert ERT_str_cmp("abd", "abc") == 1 && ERT_str_cmp("abb", "abc") == -1;
+  #assert ERT_str_cmp("xbc", "ybc") == -1 && ERT_str_cmp("ybc", "xbc") == 1;
+
+  #assert ERT_find_from("hello world", "world", 0) == 6;
+  #assert ERT_find_from("hello world", "world", 6) == 6;
+  #assert ERT_find_from("hello world", "world", 7) == -1;
+  #assert ERT_find_from("hello", "", 0) == -1 && ERT_find_from("hello", "h", -1) == -1;
+
+  sc_raw: [256]u8;
+  sc: [1]ERT_Buf;
+  sc[0] = ERT_Buf.{bytes = sc_raw[..]};
+  #assert ERT_replace_all(sc[..], "a_b_a", "_", "::") == "a::b::a";
+  #assert ERT_replace_all(sc[..], "abc", "z", "y") == "abc";
+  #assert ERT_replace_all(sc[..], "abc", "", "y") == "abc";
+  #assert ERT_replace_first(sc[..], "x=1, x=2", "x=", "y=") == "y=1, x=2";
+  #assert ERT_replace_first(sc[..], "x=1", "z=", "y=") == "x=1";
+  #assert ERT_insert_static_after_nl(sc[..], "int a;\ndouble coax_sm_sin(double x);\n", "double coax_sm_") == "int a;\nstatic double coax_sm_sin(double x);\n";
+
+  // Escape path boundaries: 0, 31, 32, '"'(34), '\\'(92), '~'(126), 127, 255
+  ebytes := [8]u8.[0, 31, 32, 34, 92, 126, 127, 255];
+  esc := ERT_escape_path_str(sc[..], cast(string)ebytes[..]);
+  #assert esc == "\\000\\037 \\\"\\\\~\\177\\377";
+  sc_tiny: [1]ERT_Buf;
+  sc_tiny[0] = ERT_Buf.{bytes = sc_raw[0..<2]};
+  #assert ERT_escape_path_str(sc_tiny[..], "abc") == "" && sc_tiny[0].overflow;
+  sc_tiny[0] = ERT_Buf.{bytes = sc_raw[0..<5]};
+  #assert ERT_replace_all(sc_tiny[..], "a_b", "_", "012345") == "" && sc_tiny[0].overflow;
+  sc_tiny[0] = ERT_Buf.{bytes = sc_raw[0..<3]};
+  #assert ERT_insert_static_after_nl(sc_tiny[..], "\nf(", "f(") == "" && sc_tiny[0].overflow;
+}
+
+#test "ERT runtime synthesizers: host, freestanding, bpf, strict-math, transaction, parallel_for, and source_runtime" #steps 20000000 {
+  out_raw: [65536]u8;
+  sc_raw: [65536]u8;
+  out: [1]ERT_Buf;
+  sc: [1]ERT_Buf;
+
+  // 1) parallel_for_runtime
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_parallel_for_runtime(out[..], true);
+  pf_fs := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ERT_find_from(pf_fs, "(void)has_sb; (void)sb_bytes;", 0) >= 0 && ERT_find_from(pf_fs, "pthread_create", 0) < 0;
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_parallel_for_runtime(out[..], false);
+  pf_host := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ERT_find_from(pf_host, "/* COAX_USES_PARALLEL_FOR */", 0) >= 0 && ERT_find_from(pf_host, "pthread_create", 0) >= 0;
+
+  // 2) transaction_runtime
+  tx_seed := "#define COAX_FOO 1\n_Bool TX_abort(int x) { return coax_check(x); }\nint64_t TX_bytes(int64_t a, int64_t b) { return a * b; }\n";
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  sc[0] = ERT_Buf.{bytes = sc_raw[..]};
+  ERT_put_transaction_runtime(out[..], sc[..], tx_seed);
+  tx_rt := cast(string)out[0].bytes[0..<out[0].len];
+  #assert sc[0].len == 0 && ERT_find_from(tx_rt, "#define COAX_TXR_FOO 1", 0) >= 0;
+  #assert ERT_find_from(tx_rt, "\nstatic _Bool coax_txr_abort(", 0) >= 0;
+  #assert ERT_find_from(tx_rt, "\nstatic int64_t coax_txr_bytes(", 0) >= 0;
+  #assert ERT_find_from(tx_rt, "static void coax_tx_close(", 0) >= 0;
+  sc_tiny: [1]ERT_Buf;
+  sc_tiny[0] = ERT_Buf.{bytes = sc_raw[0..<8]};
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_transaction_runtime(out[..], sc_tiny[..], tx_seed);
+  #assert out[0].overflow;
+
+  // 3) strict_math_runtime (host & freestanding, with and without /* Types */)
+  sm_seed := "/* hdr */\n/* Types */\n#ifndef COAX_coax_v_u64_DEFINED\nCOAX_LAYOUT(1, \"ok\");\ncoax_a69_u64 l_p = ((coax_sm_a69_u64){0});\ndouble SM_sin(double x) { return fabs(floor(x)); }\n";
+  sm_seed2 := "/* hdr */\n/* Types */\n#ifndef COAX_coax_v_u64_DEFINED\nCOAX_LAYOUT(1, \"ok\");\ncoax_a69_u64 l_p = ((coax_a69_u64){0});\ncoax_a3_f64 l_f = ((coax_a3_f64){0});\ndouble SM_sin(double x) { return fabs(floor(x)); }\n";
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  sc[0] = ERT_Buf.{bytes = sc_raw[..]};
+  ERT_put_strict_math_runtime(out[..], sc[..], sm_seed2, false);
+  sm_h := cast(string)out[0].bytes[0..<out[0].len];
+  #assert sc[0].len == 0 && ERT_find_from(sm_h, "Fixed Coax math, derived from fdlibm", 0) == 3;
+  #assert ERT_find_from(sm_h, "COAX_SM_LAYOUT(1", 0) >= 0;
+  #assert ERT_find_from(sm_h, "\nstatic double coax_sm_sin(double x)", 0) >= 0;
+  #assert ERT_find_from(sm_h, "static float coax_sm_sinf(float x) { return (float)coax_sm_sin((double)x); }\n", 0) >= 0;
+  #assert ERT_find_from(sm_h, "static float coax_sm_logf(float x)", 0) >= 0 && ERT_find_from(sm_h, "coax_sm_pow(", 0) < 0;
+
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_strict_math_runtime(out[..], sc[..], sm_seed2, true);
+  sm_fs := cast(string)out[0].bytes[0..<out[0].len];
+  #assert sc[0].len == 0 && ERT_find_from(sm_fs, "Fixed Coax math, derived from fdlibm", 0) == 3;
+  #assert ERT_find_from(sm_fs, "/* hdr */", 0) < 0 && ERT_find_from(sm_fs, "_Static_assert(1", 0) >= 0;
+  #assert ERT_find_from(sm_fs, "COAX_coax_sm_v_u64_DEFINED", 0) >= 0;
+  #assert ERT_find_from(sm_fs, "coax_fs_memset(&l_p, 0, sizeof l_p);", 0) >= 0;
+  #assert ERT_find_from(sm_fs, "coax_fs_memset(&l_f, 0, sizeof l_f);", 0) >= 0;
+  #assert ERT_find_from(sm_fs, "static float coax_sm_sinf(float x) { return (float)coax_sm_sin((double)x); }\n", 0) >= 0;
+  #assert ERT_find_from(sm_fs, "coax_fs_fabs(coax_fs_floor(x))", 0) >= 0 && ERT_find_from(sm_fs, "coax_sm_pow(", 0) >= 0;
+
+  // Freestanding with /* Types */ at index 0 & index 1 + without /* Types */ marker + scratch overflow
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_strict_math_runtime(out[..], sc[..], "/* Types */\nint keep_sm;\n/* Types */\nCOAX_coax_z\n", true);
+  #assert ERT_find_from(cast(string)out[0].bytes[0..<out[0].len], "int keep_sm;\n/* Types */\nCOAX_coax_sm_z\n", 0) >= 0;
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_strict_math_runtime(out[..], sc[..], "x/* Types */\nCOAX_coax_z\n", true);
+  #assert ERT_find_from(cast(string)out[0].bytes[0..<out[0].len], "x/* Types */", 0) < 0 && ERT_find_from(cast(string)out[0].bytes[0..<out[0].len], "/* Types */\nCOAX_coax_sm_z\n", 0) >= 0;
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_strict_math_runtime(out[..], sc[..], "\ndouble SM_cos(double x) { return x; }\n", true);
+  #assert ERT_find_from(cast(string)out[0].bytes[0..<out[0].len], "static double coax_sm_cos(", 0) >= 0;
+  sc_tiny[0] = ERT_Buf.{bytes = sc_raw[0..<8]};
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_strict_math_runtime(out[..], sc_tiny[..], sm_seed, false);
+  #assert out[0].overflow;
+  sc_tiny[0] = ERT_Buf.{bytes = sc_raw[0..<8]};
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_strict_math_runtime(out[..], sc_tiny[..], sm_seed2, true);
+  #assert out[0].overflow;
+
+  // 4) bpf, freestanding (float & no_float), and source_runtime
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_bpf_runtime(out[..]);
+  bpf_rt := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ERT_find_from(bpf_rt, "/* Restricted Coax eBPF", 0) == 0 && ERT_find_from(bpf_rt, "#define coax_index(", 0) >= 0;
+
+  u1 := [1]ERT_UnitRange.[ERT_UnitRange.{path = "a.coax", canonical = "/abs/a.coax", first_line = 1, newline_count = 0}];
+  g0: [1]ERT_GenRange;
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_source_runtime(out[..], sc[..], "a.coax", u1[..], g0[0..<0], false, false, false, false);
+  sr_single := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ERT_find_from(sr_single, "coax_source_range", 0) < 0 && ERT_find_from(sr_single, "coax_print_float", 0) >= 0;
+
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_source_runtime(out[..], sc[..], "a.coax", u1[..], g0[0..<0], false, false, true, true);
+  sr_fs_nf := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ERT_find_from(sr_fs_nf, "coax_os_trap", 0) >= 0 && ERT_find_from(sr_fs_nf, "coax_fs_sqrt", 0) < 0;
+
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_source_runtime(out[..], sc[..], "a.coax", u1[..], g0[0..<0], false, false, true, false);
+  #assert ERT_find_from(cast(string)out[0].bytes[0..<out[0].len], "coax_fs_sqrt", 0) >= 0;
+
+  // Multi-unit + generated + verification (both static setter and check_binary extern) + empty units
+  u3 := [3]ERT_UnitRange.[
+    ERT_UnitRange.{path = "a.coax", canonical = "/c/a.coax", first_line = 1, newline_count = 0},
+    ERT_UnitRange.{path = "b.coax", canonical = "/c/b.coax", first_line = 3, newline_count = 1},
+    ERT_UnitRange.{path = "c.coax", canonical = "/c/c.coax", first_line = 5, newline_count = 2}
+  ];
+  g2 := [2]ERT_GenRange.[
+    ERT_GenRange.{first_line = 10, last_line = 12, point_path = "p.coax", point_line = 3, has_unit = true, unit_canonical = "/c/p.coax"},
+    ERT_GenRange.{first_line = 13, last_line = 13, point_path = "q.coax", point_line = 4, has_unit = false, unit_canonical = "/c/q.coax"}
+  ];
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_source_runtime(out[..], sc[..], "root.coax", u3[0..<2], g2[0..<0], false, false, true, true);
+  #assert ERT_find_from(cast(string)out[0].bytes[0..<out[0].len], "coax_source_range", 0) == 7;
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_source_runtime(out[..], sc[..], "root.coax", u3[..], g2[..], false, false, true, true);
+  sr_m := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ERT_find_from(sr_m, "struct coax_source_range { int first, last, base, fixed; const char *path; };\n", 0) == 0;
+  #assert ERT_find_from(sr_m, "static const struct coax_source_range coax_source_ranges[] = {\n  {10,12,3,1,\"p.coax\"},\n  {13,13,4,1,\"q.coax\"},\n  {1,1,1,0,\"a.coax\"},\n  {3,3,1,0,\"b.coax\"},\n  {5,6,1,0,\"c.coax\"},\n};\n", 0) >= 0;
+  #assert ERT_find_from(sr_m, "static const struct coax_source_range *coax_find_source(int line) {\n  for (unsigned i=0;i<sizeof(coax_source_ranges)/sizeof(coax_source_ranges[0]);i++)", 0) >= 0;
+  #assert ERT_find_from(sr_m, "static int coax_line_for(int line) {", 0) >= 0;
+  #assert ERT_find_from(sr_m, "coax_os_trap(coax_path_for(line), coax_line_for(line), what);", 0) >= 0;
+  #assert ERT_find_from(sr_m, "return r?r->path:coax_source_path;", 0) >= 0;
+
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_source_runtime(out[..], sc[..], "root.coax", u3[..], g2[..], true, false, false, false);
+  sr_v := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ERT_find_from(sr_v, "static const char *coax_verification_source_path = \"/c/a.coax\";", 0) >= 0;
+  #assert ERT_find_from(sr_v, "  {10,12,3,1,\"/c/p.coax\"},\n  {13,13,4,1,\"q.coax\"},\n  {1,1,1,0,\"/c/a.coax\"},\n", 0) >= 0;
+  #assert ERT_find_from(sr_v, "void coax_verification_set_trap_v1(", 0) >= 0;
+  #assert ERT_find_from(sr_v, "if (coax_verification_trap_handler_v1)", 0) >= 0;
+
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_source_runtime(out[..], sc[..], "empty.coax", u3[0..<0], g2[0..<0], true, true, false, false);
+  sr_ve := cast(string)out[0].bytes[0..<out[0].len];
+  #assert ERT_find_from(sr_ve, "static const char *coax_verification_source_path = \"empty.coax\";", 0) >= 0;
+  #assert ERT_find_from(sr_ve, "extern Coax_VerificationTrapHandler_v1 coax_verification_trap_handler_v1;\n\nCOAX_NORETURN", 0) >= 0;
+  #assert ERT_find_from(sr_ve, "coax_verification_set_trap_v1", 0) < 0;
+
+  // Scratch overflow inside ERT_put_source_runtime (at initial runtime build and at verification expansion)
+  sc_tiny[0] = ERT_Buf.{bytes = sc_raw[0..<16]};
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_source_runtime(out[..], sc_tiny[..], "a.coax", u3[..], g2[0..<0], false, false, true, true);
+  #assert out[0].overflow;
+  sc_mid: [1]ERT_Buf;
+  sc_mid[0] = ERT_Buf.{bytes = sc_raw[0..<10000]};
+  out[0] = ERT_Buf.{bytes = out_raw[..]};
+  ERT_put_source_runtime(out[..], sc_mid[..], "a.coax", u1[..], g2[0..<0], true, false, false, false);
+  #assert out[0].overflow;
+}
+
+#test "ERT C comment/literal stripper and StackCPlan runtime helper call graph scanner" #steps 20000000 {
+  #assert !ERT_is_c_space(8) && ERT_is_c_space(9) && ERT_is_c_space(13) && !ERT_is_c_space(14);
+  #assert ERT_is_c_space(32) && !ERT_is_c_space(31) && !ERT_is_c_space(33);
+
+  clean: [512]u8;
+  #assert !ERT_strip_c_comments_and_literals("abcd", clean[0..<3]);
+  #assert ERT_strip_c_comments_and_literals("abcd", clean[0..<4]) && cast(string)clean[0..<4] == "abcd";
+  src := "a // c1\nb /* l1\nl2 */ c \"s\\\"x\" 'q\\'y' /";
+  #assert ERT_strip_c_comments_and_literals(src, clean[..]);
+  cs := cast(string)clean[0..<src.count];
+  #assert ERT_find_from(cs, "c1", 0) < 0 && ERT_find_from(cs, "l1", 0) < 0 && ERT_find_from(cs, "s\\", 0) < 0 && ERT_find_from(cs, "q\\", 0) < 0;
+  #assert clean[0] == 97 && clean[7] == 10 && clean[8] == 98 && clean[15] == 10 && clean[22] == 99 && clean[src.count - 1] == 47;
+
+  // Boundary cases: // at EOF, /**/ at EOF, * inside /*...*/, char right after */ and ", \x inside ", \n inside ', unterminated /* & "\
+  #assert ERT_strip_c_comments_and_literals("x//", clean[..]) && cast(string)clean[0..<3] == "x  ";
+  #assert ERT_strip_c_comments_and_literals("a/**/", clean[..]) && cast(string)clean[0..<5] == "a    ";
+  #assert ERT_strip_c_comments_and_literals("/*a*b*/c", clean[..]) && cast(string)clean[0..<8] == "       c";
+  #assert ERT_strip_c_comments_and_literals("\"a\"b", clean[..]) && cast(string)clean[0..<4] == "   b";
+  #assert ERT_strip_c_comments_and_literals("\"\\x\"z", clean[..]) && cast(string)clean[0..<5] == "    z";
+  #assert ERT_strip_c_comments_and_literals("/*", clean[..]) && cast(string)clean[0..<2] == "  ";
+  #assert ERT_strip_c_comments_and_literals("/*a", clean[..]) && cast(string)clean[0..<3] == "  a";
+  #assert ERT_strip_c_comments_and_literals("/*\na", clean[..]) && cast(string)clean[0..<4] == "  \na";
+  #assert ERT_strip_c_comments_and_literals("\"\"x", clean[..]) && cast(string)clean[0..<3] == "  x";
+  #assert ERT_strip_c_comments_and_literals("\"a", clean[..]) && cast(string)clean[0..<2] == "  ";
+  #assert ERT_strip_c_comments_and_literals("\"\\", clean[..]) && cast(string)clean[0..<2] == "  ";
+  #assert ERT_strip_c_comments_and_literals("'a\nb", clean[..]) && cast(string)clean[0..<4] == "  \nb";
+
+  syms: [16]string;
+  cn := ERT_collect_clean_coax_calls(" coax_(); 0coax_bad(); x(coax_d()); coax_c (); coax_b\t(2); coax_nl\n(9); coax_a   (3); coax_a(4); coax_eof", syms[..]);
+  #assert cn == 4 && syms[0] == "coax_a" && syms[1] == "coax_b" && syms[2] == "coax_c" && syms[3] == "coax_d";
+  #assert ERT_collect_clean_coax_calls("coax_a(); coax_d(); coax_c(); coax_b();", syms[..]) == 4 && syms[1] == "coax_b" && syms[2] == "coax_c";
+  #assert ERT_collect_clean_coax_calls("x", syms[..]) == 0;
+  #assert ERT_collect_clean_coax_calls("coax_end()", syms[..]) == 1 && syms[0] == "coax_end";
+  #assert ERT_collect_clean_coax_calls("coax_z(); coax_y(); coax_x();", syms[0..<1]) == ERT_OVERFLOW;
+
+  // Helper definition scanner: start-of-string coax_top, leading "{", "){", " (){}", preprocessor \\\n & EOF, tight braces, nested braces, unclosed brace
+  perm_raw: [16384]u8;
+  perm: [1]ERT_Buf;
+  perm[0] = ERT_Buf.{bytes = perm_raw[..]};
+  edges: [128]ERT_HelperEdge;
+  calls_tmp: [16]string;
+  #assert ERT_collect_runtime_helper_defs("{coax_ign();}", clean[..], calls_tmp[..], perm[..], edges[..]) == 64;
+  #assert ERT_collect_runtime_helper_defs("){coax_ign();}", clean[..], calls_tmp[..], perm[..], edges[..]) == 64;
+  #assert ERT_collect_runtime_helper_defs(" () {coax_ign();}", clean[..], calls_tmp[..], perm[..], edges[..]) == 64;
+  #assert ERT_collect_runtime_helper_defs("#void coax_at0(void){coax_a0cal();}", clean[..], calls_tmp[..], perm[..], edges[..]) == 64;
+  #assert ERT_collect_runtime_helper_defs("#\nvoid coax_pp1(void){coax_pcal();}", clean[..], calls_tmp[..], perm[..], edges[..]) == 65;
+  #assert ERT_collect_runtime_helper_defs("#define X \\\n\\\nvoid coax_mdef(void){coax_mbad();}\n#a\\", clean[..], calls_tmp[..], perm[..], edges[..]) == 64;
+  #assert ERT_collect_runtime_helper_defs("#\r\\\n", clean[..], calls_tmp[..], perm[..], edges[..]) == 64;
+  #assert ERT_collect_runtime_helper_defs("#eof", clean[..], calls_tmp[..], perm[..], edges[..]) == 64;
+
+  rt_src := "coax_top(void){{coax_in();}coax_after(}\n void coax_empty(void){}{coax_not_in_empty();}\nstatic void coax_h1 (void (*cb)(int)) \n{\n  coax_h2(1); coax_h1(cb);\n  \"coax_in_str()\";\n}\nstatic void coax_(void){coax_short();}\nstatic void coax_unclosed(void){coax_u_cal(";
+  perm[0] = ERT_Buf.{bytes = perm_raw[..]};
+  en := ERT_collect_runtime_helper_defs(rt_src, clean[..], calls_tmp[..], perm[..], edges[..]);
+  // coax_top->coax_in, coax_top->coax_after, coax_h1->coax_h2, coax_unclosed->coax_u_cal + 64 int ops = 68
+  #assert en == 68;
+  found_in := false;
+  found_aft := false;
+  found_h1 := false;
+  found_unc := false;
+  for idx: 0..<en {
+    if edges[idx].def_sym == "coax_top" && edges[idx].callee_sym == "coax_in" { found_in = true; }
+    if edges[idx].def_sym == "coax_top" && edges[idx].callee_sym == "coax_after" { found_aft = true; }
+    if edges[idx].def_sym == "coax_h1" && edges[idx].callee_sym == "coax_h2" { found_h1 = true; }
+    if edges[idx].def_sym == "coax_unclosed" && edges[idx].callee_sym == "coax_u_cal" { found_unc = true; }
+    if idx > 0 {
+      #assert ERT_edge_cmp(edges[idx - 1].def_sym, edges[idx - 1].callee_sym, edges[idx].def_sym, edges[idx].callee_sym) < 0;
+    }
+  }
+  #assert found_in && found_aft && found_h1 && found_unc;
+
+  // Duplicate edge deduplication + overflow branches
+  dup_edges: [4]ERT_HelperEdge;
+  ec := ERT_add_helper_edge(dup_edges[..], 0, "coax_b", "coax_y");
+  ec = ERT_add_helper_edge(dup_edges[..], ec, "coax_b", "coax_x");
+  ec = ERT_add_helper_edge(dup_edges[..], ec, "coax_b", "coax_x");
+  ec = ERT_add_helper_edge(dup_edges[..], ec, "coax_a", "coax_z");
+  #assert ec == 3 && dup_edges[0].def_sym == "coax_a" && dup_edges[1].callee_sym == "coax_x" && dup_edges[2].callee_sym == "coax_y";
+  #assert ERT_collect_runtime_helper_defs(rt_src, clean[0..<4], calls_tmp[..], perm[..], edges[..]) == ERT_OVERFLOW;
+  #assert ERT_collect_runtime_helper_defs("void coax_f(void) { coax_a(); coax_b(); }", clean[..], calls_tmp[0..<1], perm[..], edges[..]) == ERT_OVERFLOW;
+  #assert ERT_collect_runtime_helper_defs("void coax_f(void) { coax_a(); }", clean[..], calls_tmp[..], perm[..], edges[0..<0]) == ERT_OVERFLOW;
+  #assert ERT_collect_runtime_helper_defs("void coax_f(void) { coax_a(); }", clean[..], calls_tmp[..], perm[..], edges[0..<3]) == ERT_OVERFLOW;
+  perm_tiny: [1]ERT_Buf;
+  perm_tiny[0] = ERT_Buf.{bytes = perm_raw[0..<4]};
+  #assert ERT_collect_runtime_helper_defs("int x;", clean[..], calls_tmp[..], perm_tiny[..], edges[..]) == ERT_OVERFLOW;
+}

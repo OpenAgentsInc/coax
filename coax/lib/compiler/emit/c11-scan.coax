@@ -1,0 +1,1773 @@
+// #authority C11 emitter module (R25, #34).
+#load "c11-base.coax";
+#authority;
+
+ECB_proc_name :: (em: ECB_Emitter, nodes: [] const AG_Node, pid: int) -> string #effects(reads, writes, traps) {
+  if em.verification && pid < em.verif_ids.count && em.verif_ids[pid] >= 0 {
+    return ECB_sc_join2(em, "coax_verification_body_", ECB_sc_s64(em, cast(s64)em.verif_ids[pid]));
+  }
+  b := [1]ERT_Buf.[ERT_Buf.{bytes = em.sc_bytes, len = em.st[0].sc_len}];
+  r := ETY_proc_name_plain(b[..], nodes[pid]);
+  em.st[0].sc_len = b[0].len;
+  if b[0].overflow { em.st[0].overflow = true; }
+  return ECB_sc_copy(em, r);
+}
+
+ECB_ref_proc_name :: (em: ECB_Emitter, nodes: [] const AG_Node, pid: int) -> string #effects(reads, writes, traps) {
+  if em.verification && pid < em.verif_ids.count && em.verif_ids[pid] >= 0 {
+    return ECB_sc_join3(em, "coax_verification_body_", ECB_sc_s64(em, cast(s64)em.verif_ids[pid]), "_r");
+  }
+  b := [1]ERT_Buf.[ERT_Buf.{bytes = em.sc_bytes, len = em.st[0].sc_len}];
+  r := ETY_ref_proc_name_plain(b[..], nodes[pid]);
+  em.st[0].sc_len = b[0].len;
+  if b[0].overflow { em.st[0].overflow = true; }
+  return ECB_sc_copy(em, r);
+}
+
+ECB_local_name :: (em: ECB_Emitter, name: string) -> string #effects(reads, writes, traps) {
+  return ECB_sc_join2(em, "l_", name);
+}
+
+ECB_zero_value :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] const AG_Node, tid: int) -> string #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  t := types[cur];
+  if ETY_needs_init(types, nodes, cur) {
+    return ECB_sc_join3(em, "coax_init_", ECB_tag(em, types, nodes, cur), "()");
+  }
+  if t.kind == AG_KIND_STRING { return "COAX_STR(0, 0)"; }
+  if t.kind == AG_KIND_OPTIONAL { return ECB_sum_construct(em, types, nodes, cur, t.sum_default, ""); }
+  if t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_VIEW {
+    return ECB_sc_join3(em, "((", ECB_c_type(em, types, nodes, cur), "){0})");
+  }
+  if t.kind == AG_KIND_FLOATING {
+    return ifx cur == ETY_TID_F32 then "0.0f" else "0.0";
+  }
+  return ECB_sc_join3(em, "((", ECB_c_type(em, types, nodes, cur), ")0)");
+}
+
+ECB_ct_name :: (em: ECB_Emitter, eid: int) -> string #effects(reads, writes, traps) {
+  if em.st[0].unit_part >= 0 {
+    up := em.st[0].unit_part;
+    local_cnt := 0;
+    for k: 0..<em.st[0].ct_count {
+      if em.ct_part[k] == up {
+        if em.ct_list[k] == eid {
+          return ECB_sc_join2(em, "coax_k", ECB_sc_s64(em, cast(s64)em.ct_local_id[k]));
+        }
+        local_cnt += 1;
+      }
+    }
+    cnt := em.st[0].ct_count;
+    if cnt >= em.ct_list.count || cnt >= em.ct_part.count || cnt >= em.ct_local_id.count {
+      em.st[0].overflow = true;
+      return "coax_k0";
+    }
+    em.ct_list[cnt] = eid;
+    em.ct_part[cnt] = up;
+    em.ct_local_id[cnt] = local_cnt;
+    em.st[0].ct_count = cnt + 1;
+    return ECB_sc_join2(em, "coax_k", ECB_sc_s64(em, cast(s64)local_cnt));
+  }
+  if eid >= em.ct_ids.count {
+    em.st[0].overflow = true;
+    return "coax_k0";
+  }
+  id := em.ct_ids[eid];
+  if id < 0 {
+    id = em.st[0].ct_count;
+    if id >= em.ct_list.count {
+      em.st[0].overflow = true;
+      return "coax_k0";
+    }
+    em.ct_ids[eid] = id;
+    em.ct_list[id] = eid;
+    em.st[0].ct_count = id + 1;
+  }
+  return ECB_sc_join2(em, "coax_k", ECB_sc_s64(em, cast(s64)id));
+}
+
+ECB_has_elide_bit :: (em: ECB_Emitter, nid: int, bit: u8) -> bool #effects(reads, traps) {
+  if em.has_mutants || em.elide_disabled || nid <= 0 || nid >= em.elide_flags.count { return false; }
+  return (em.elide_flags[nid] & bit) != 0;
+}
+
+ECB_can_elide_expr :: (em: ECB_Emitter, eid: int) -> bool #effects(reads, traps) {
+  return !em.opts.bpf && ECB_has_elide_bit(em, eid, ECB_ELIDE_EXPR);
+}
+
+ECB_can_elide_assign :: (em: ECB_Emitter, sid: int) -> bool #effects(reads, traps) {
+  return !em.opts.bpf && ECB_has_elide_bit(em, sid, ECB_ELIDE_ASSIGN);
+}
+
+ECB_can_elide_assert :: (em: ECB_Emitter, sid: int) -> bool #effects(reads, traps) {
+  return !em.opts.bpf && ECB_has_elide_bit(em, sid, ECB_ELIDE_ASSERT);
+}
+
+ECB_can_elide_while_decreases :: (em: ECB_Emitter, sid: int) -> bool #effects(reads, traps) {
+  return ECB_has_elide_bit(em, sid, ECB_ELIDE_WHILE_DEC);
+}
+
+ECB_can_elide_loop_invariants :: (em: ECB_Emitter, sid: int) -> bool #effects(reads, traps) {
+  return ECB_has_elide_bit(em, sid, ECB_ELIDE_LOOP_INV);
+}
+
+ECB_can_elide_call_decreases :: (em: ECB_Emitter, eid: int) -> bool #effects(reads, traps) {
+  return ECB_has_elide_bit(em, eid, ECB_ELIDE_CALL_DEC);
+}
+
+ECB_unsigned_int_c_type :: (types: [] const AG_Type, tid: int) -> string #effects(reads, traps) {
+  cur := AG_physical_type(types, tid);
+  if types[cur].kind == AG_KIND_ENUM { cur = types[cur].elem; }
+  bits := types[cur].bits;
+  if bits <= 8 { return "uint8_t"; }
+  if bits <= 16 { return "uint16_t"; }
+  if bits <= 32 { return "uint32_t"; }
+  return "uint64_t";
+}
+
+ECB_is_temp_name :: (s: string) -> bool #effects(reads, traps) {
+  if s.count <= 6 || s[0..<6] != "coax_t" { return false; }
+  for i: 6..<s.count {
+    if s[i] < 48 || s[i] > 57 { return false; }
+  }
+  return true;
+}
+
+ECB_same_scc :: (em: ECB_Emitter, a: int, b: int) -> bool #effects(reads, traps) {
+  if a <= 0 || b <= 0 { return false; }
+  if a == b { return true; }
+  if a >= em.scc_rep.count || b >= em.scc_rep.count { return false; }
+  ra := em.scc_rep[a];
+  rb := em.scc_rep[b];
+  return ra != 0 && ra == rb;
+}
+
+ECB_needs_decreases_helper :: (em: ECB_Emitter, nodes: [] const AG_Node, pid: int) -> bool #effects(reads, traps) {
+  if pid <= 0 || em.opts.bpf { return false; }
+  p := nodes[pid];
+  return !AG_has_flag(p.flags, AG_F_FLAG2) && p.decreases_head != 0;
+}
+
+ECB_decreases_check_name :: (em: ECB_Emitter, nodes: [] const AG_Node, pid: int) -> string #effects(reads, writes, traps) {
+  return ECB_sc_join2(em, "coax_dc_", ECB_proc_name(em, nodes, pid));
+}
+
+ECB_ref_of_scalar_elem :: (types: [] const AG_Type, tid: int) -> bool #effects(reads, traps) {
+  if tid <= 0 { return false; }
+  k := types[tid].kind;
+  return k == AG_KIND_INTEGER || k == AG_KIND_FLOATING || k == AG_KIND_BOOL || k == AG_KIND_ENUM;
+}
+
+ECB_ref_of_wrapper_supported :: (types: [] const AG_Type, nodes: [] const AG_Node, pid: int) -> bool #effects(reads, traps) {
+  if pid <= 0 { return false; }
+  p := nodes[pid];
+  if AG_has_flag(p.flags, AG_F_FLAG2) || p.ref_of == 0 || nodes[p.ref_of].proc == 0 { return false; }
+  if p.type != ETY_TID_VOID && !ECB_ref_of_scalar_elem(types, p.type) { return false; }
+  prm := p.head;
+  while prm != 0 {
+    pt := types[nodes[prm].type];
+    if pt.kind == AG_KIND_VIEW && !ECB_ref_of_scalar_elem(types, pt.elem) { return false; }
+    prm = nodes[prm].next;
+  }
+  return true;
+}
+
+ECB_ref_of_verify_name :: (em: ECB_Emitter, nodes: [] const AG_Node, pid: int) -> string #effects(reads, writes, traps) {
+  return ECB_sc_join2(em, "coax_rv_", ECB_proc_name(em, nodes, pid));
+}
+
+ECB_foreign_contract_name :: (em: ECB_Emitter, nodes: [] const AG_Node, pid: int) -> string #effects(reads, writes, traps) {
+  return ECB_sc_join2(em, "coax_fcontract_", ECB_proc_name(em, nodes, pid));
+}
+
+ECB_ordered_wrap :: (em: ECB_Emitter, prefix: string, inner: string, place: bool) -> string #effects(reads, writes, traps) {
+  if prefix.count == 0 { return inner; }
+  if place {
+    ps := [5]string.["(*(", prefix, "&(", inner, ")))"];
+    return ECB_sc_join(em, ps[..]);
+  }
+  return ECB_sc_join3(em, "(", ECB_sc_join2(em, prefix, inner), ")");
+}
+
+ECB_has_mut_expr :: (em: ECB_Emitter, eid: int) -> bool #effects(reads, traps) {
+  return em.has_mutants && eid > 0 && eid < em.mut_expr_idx.count && em.mut_expr_idx[eid] >= 0;
+}
+
+ECB_control :: (em: ECB_Emitter, nodes: [] const AG_Node, eid: int) -> bool #effects(reads, traps) {
+  if eid <= 0 { return false; }
+  e := nodes[eid];
+  if (e.kind == AG_TAG_EXPR_BINARY || e.kind == AG_TAG_EXPR_CALL) && ECB_has_mut_expr(em, eid) {
+    return true;
+  }
+  if (e.effects & 8) != 0 || e.kind == AG_TAG_EXPR_TRY || e.kind == AG_TAG_EXPR_OR_ELSE ||
+     (e.kind == AG_TAG_EXPR_UNARY && e.op == ECB_TOK_BANG && AG_has_flag(e.flags, AG_F_FLAG)) {
+    return true;
+  }
+  if ECB_control(em, nodes, e.a) || ECB_control(em, nodes, e.b) || ECB_control(em, nodes, e.c) {
+    return true;
+  }
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    ch := e.head;
+    while ch != 0 {
+      if ECB_control(em, nodes, ch) { return true; }
+      ch = nodes[ch].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      if ECB_control(em, nodes, nodes[fi].a) { return true; }
+      fi = nodes[fi].next;
+    }
+  }
+  return false;
+}
+
+ECB_mutant_is :: (em: ECB_Emitter, site_idx: int) -> string #effects(reads, writes, traps) {
+  if site_idx < em.mut_emitted.count {
+    em.mut_emitted[site_idx] = 1;
+  }
+  return ECB_sc_join3(em, "(coax_nm_mutant == ", ECB_sc_u64(em, em.mut_sites[site_idx].id), ")");
+}
+
+ECB_mutant_condition :: (em: ECB_Emitter, sid: int, text: string) -> string #effects(reads, writes, traps) {
+  if !em.has_mutants { return text; }
+  for i: 0..<em.mut_sites.count {
+    st := em.mut_sites[i];
+    if st.node_id == sid && st.kind == 2 {
+      is_s := ECB_mutant_is(em, i);
+      ps := [5]string.["(", is_s, " != (", text, "))"];
+      return ECB_sc_join(em, ps[..]);
+    }
+  }
+  return text;
+}
+
+ECB_bpf_check_fault :: (em: ECB_Emitter) #effects(reads, writes, traps) {
+  if !em.opts.bpf { return; }
+  ECB_line(em, "if (*coax_bpf_fault) goto coax_bpf_fail;");
+  em.st[0].bpf_fail_used = true;
+}
+
+ECB_transaction_failure :: (em: ECB_Emitter, types: [] const AG_Type, tid: int, val: string) -> string #effects(reads, writes, traps) {
+  k := types[tid].kind;
+  if k != AG_KIND_RESULT && k != AG_KIND_OPTIONAL { return "0"; }
+  kd := ifx k == AG_KIND_RESULT then "coax_txr_abort(1, " else "coax_txr_abort(2, ";
+  return ECB_sc_join3(em, kd, val, ".tag, 1)");
+}
+
+ECB_has_dot_exp_nan :: (s: string) -> bool #effects(reads, traps) {
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 46 || c == 101 || c == 69 || c == 110 { return true; }
+  }
+  return false;
+}
+
+ECB_list_sequenced :: (nodes: [] const AG_Node, head: int, is_struct_fields: bool, wrapping: bool, traps: bool) -> bool #effects(reads, traps) {
+  cur := head;
+  calls := 0;
+  nontrivial := 0;
+  trap_cnt := 0;
+  while cur != 0 {
+    eid := ifx is_struct_fields then nodes[cur].a else cur;
+    if eid > 0 {
+      if (nodes[eid].effects & 8) != 0 { return true; }
+      if ECB_has_call(nodes, eid) { calls += 1; } // mutant: equivalent (calls starts at 0 and is only tested via calls > 0)
+      if !ECB_trivial(nodes, eid) { nontrivial += 1; }
+      if ECB_lowering_may_trap(nodes, eid, wrapping, traps) { trap_cnt += 1; }
+    }
+    cur = nodes[cur].next;
+  }
+  return (calls > 0 && nontrivial >= 2) || trap_cnt >= 2;
+}
+
+ECB_show_call :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] const AG_Node, tid: int, val: string, top: bool) -> string #effects(reads, writes, traps) {
+  cur := AG_physical_type(types, tid);
+  t := types[cur];
+  if t.kind == AG_KIND_INTEGER {
+    return ECB_sc_join3(em, ifx t.is_signed then "coax_print_int(" else "coax_print_uint(", val, ")");
+  }
+  if t.kind == AG_KIND_FLOATING {
+    return ECB_sc_join3(em, "coax_print_float(", val, ifx cur == ETY_TID_F32 then ", 1)" else ", 0)");
+  }
+  if t.kind == AG_KIND_BOOL { return ECB_sc_join3(em, "coax_print_bool(", val, ")"); }
+  if t.kind == AG_KIND_STRING {
+    return ECB_sc_join3(em, ifx top then "coax_put(" else "coax_show_string(", val, ")");
+  }
+  if t.kind == AG_KIND_ENUM {
+    ps := [5]string.["coax_show_", ECB_tag(em, types, nodes, cur), "(", val, ")"];
+    return ECB_sc_join(em, ps[..]);
+  }
+  ps := [5]string.["coax_show_", ECB_tag(em, types, nodes, cur), "(&", val, ")"];
+  return ECB_sc_join(em, ps[..]);
+}
+
+ECB_print_flush :: (em: ECB_Emitter, fmt: string, run: int, upto: int) #effects(reads, writes, traps) {
+  if upto <= run { return; }
+  sub := fmt[run..<upto];
+  ps := [5]string.[" coax_put(COAX_STR(", ECB_c_str(em, sub), ", ", ECB_sc_s64(em, cast(s64)(upto - run)), "));"];
+  ECB_out_puts(em, ECB_sc_join(em, ps[..]));
+}
+
+ECB_bpf_fail_value :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] const AG_Node, tid: int) -> string #effects(reads, writes, traps) {
+  if tid <= ETY_TID_VOID { return ""; }
+  if tid == ETY_TID_BOOL { return "false"; }
+  t := types[tid];
+  ct := ECB_c_type(em, types, nodes, tid);
+  if t.kind == AG_KIND_INTEGER {
+    return ECB_sc_join3(em, "(", ct, ifx t.is_signed then ")-1" else ")0");
+  }
+  if t.kind == AG_KIND_ENUM {
+    return ECB_sc_join3(em, "(", ct, ")0");
+  }
+  return ECB_sc_join3(em, "((", ct, "){0})");
+}
+
+ECB_push_tx_local :: (em: ECB_Emitter, name: string, tid: int, writable: bool, initialized: bool) #effects(reads, writes, traps) {
+  if em.st[0].tx_local_count >= em.tx_locals.count {
+    em.st[0].overflow = true;
+    return;
+  }
+  em.tx_locals[em.st[0].tx_local_count] = ECB_TxLocal.{name = ECB_sc_span(em, name), type = tid, writable = writable, initialized = initialized};
+  em.st[0].tx_local_count += 1;
+}
+
+ECB_scope_push :: (em: ECB_Emitter, has_tx: bool, tx_ctx: string, lease_rel: int) -> int #effects(reads, writes, traps) {
+  idx := em.st[0].scope_count;
+  if idx >= em.scopes.count {
+    em.st[0].overflow = true;
+    return idx;
+  }
+  em.scopes[idx] = ECB_DeferScope.{
+    defer_start = em.st[0].defer_total,
+    defer_count = 0,
+    has_tx = has_tx,
+    tx_ctx = ifx tx_ctx.count != 0 then ECB_sc_span(em, tx_ctx) else ERT_Span.{},
+    lease_rel = lease_rel
+  };
+  em.st[0].scope_count = idx + 1;
+  return idx;
+}
+
+ECB_scope_add_defer :: (em: ECB_Emitter, sid: int) #effects(reads, writes, traps) {
+  if em.st[0].scope_count <= 0 || em.st[0].defer_total >= em.defer_stmts.count {
+    em.st[0].overflow = true;
+    return;
+  }
+  top := em.st[0].scope_count - 1;
+  em.defer_stmts[em.st[0].defer_total] = sid;
+  em.st[0].defer_total += 1;
+  em.scopes[top].defer_count += 1;
+}
+
+ECB_any_defers_from :: (em: ECB_Emitter, depth: int) -> bool #effects(reads, traps) {
+  for s: depth..<em.st[0].scope_count {
+    sc := em.scopes[s];
+    if sc.defer_count > 0 || sc.has_tx || sc.lease_rel != 0 { return true; }
+  }
+  return false;
+}
+
+ECB_compound_op :: (op: u32) -> u32 #pure {
+  if op == ECB_TOK_PLUS_EQUAL { return ECB_TOK_PLUS; }
+  if op == ECB_TOK_MINUS_EQUAL { return ECB_TOK_MINUS; }
+  if op == ECB_TOK_STAR_EQUAL { return ECB_TOK_STAR; }
+  if op == ECB_TOK_SLASH_EQUAL { return ECB_TOK_SLASH; }
+  if op == ECB_TOK_PERCENT_EQUAL { return ECB_TOK_PERCENT; }
+  if op == ECB_TOK_AMP_EQUAL { return ECB_TOK_AMP; }
+  if op == ECB_TOK_PIPE_EQUAL { return ECB_TOK_PIPE; }
+  if op == ECB_TOK_CARET_EQUAL { return ECB_TOK_CARET; }
+  if op == ECB_TOK_SHL_EQUAL { return ECB_TOK_SHL; }
+  if op == ECB_TOK_SHR_EQUAL { return ECB_TOK_SHR; }
+  return ECB_TOK_EOF;
+}
+
+ECB_in_place_type :: (em: ECB_Emitter, types: [] const AG_Type, tid: int) -> bool #effects(reads, traps) {
+  if em.opts.bpf { return false; }
+  lim: s64 = ifx em.opts.freestanding then 64 else 4096;
+  t := types[tid];
+  return t.carrier == 0 && (t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_ARRAY) && t.size >= lim;
+}
+
+ECB_in_place_lit :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] const AG_Node, eid: int) -> bool #effects(reads, traps) {
+  return eid > 0 && nodes[eid].kind == AG_TAG_EXPR_STRUCT && ECB_in_place_type(em, types, nodes[eid].type) && !ECB_control(em, nodes, eid);
+}
+
+ECB_clear_in_place :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] const AG_Node, tid: int, ptr: string) -> string #effects(reads, writes, traps) {
+  if ETY_needs_init(types, nodes, tid) {
+    ps := [5]string.["coax_initp_", ECB_tag(em, types, nodes, tid), "(", ptr, ");"];
+    return ECB_sc_join(em, ps[..]);
+  }
+  fn := ifx em.opts.freestanding then "coax_fs_memset(" else "memset(";
+  ps := [5]string.[fn, ptr, ", 0, sizeof *(", ptr, "));"];
+  return ECB_sc_join(em, ps[..]);
+}
+
+ECB_compound_expr :: (
+  em: ECB_Emitter,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  bin_op: u32,
+  ln: string,
+  target_tid: int,
+  lhs_c: string,
+  rhs_c: string,
+  elide: bool
+) -> string #effects(reads, writes, traps) {
+  t_id := AG_physical_type(types, target_tid);
+  t := types[t_id];
+  if t.kind == AG_KIND_INTEGER {
+    is_asm := bin_op == ECB_TOK_PLUS || bin_op == ECB_TOK_MINUS || bin_op == ECB_TOK_STAR;
+    if is_asm || bin_op == ECB_TOK_SLASH || bin_op == ECB_TOK_PERCENT {
+      nm := ifx bin_op == ECB_TOK_PLUS then "add" else (ifx bin_op == ECB_TOK_MINUS then "sub" else (ifx bin_op == ECB_TOK_STAR then "mul" else (ifx bin_op == ECB_TOK_SLASH then "div" else "mod")));
+      if elide {
+        ct := ECB_c_type(em, types, nodes, target_tid);
+        if is_asm {
+          ut := ECB_unsigned_int_c_type(types, target_tid);
+          op_s := ifx bin_op == ECB_TOK_PLUS then " + " else (ifx bin_op == ECB_TOK_MINUS then " - " else " * ");
+          p1 := [8]string.["((", ct, ")((", ut, ")(", lhs_c, ")", op_s];
+          p2 := [6]string.[ECB_sc_join(em, p1[..]), "(", ut, ")(", rhs_c, ")))"];
+          return ECB_sc_join(em, p2[..]);
+        }
+        op_s := ifx bin_op == ECB_TOK_SLASH then " / " else " % ";
+        p1 := [8]string.["((", ct, ")((", ct, ")(", lhs_c, ")", op_s];
+        p2 := [6]string.[ECB_sc_join(em, p1[..]), "(", ct, ")(", rhs_c, ")))"];
+        return ECB_sc_join(em, p2[..]);
+      }
+      use_w := em.opts.wrapping && is_asm;
+      fn_ps := [4]string.[ifx use_w then "coax_w" else "coax_", nm, "_", ECB_int_tag(em, types, target_tid)];
+      fn := ECB_sc_join(em, fn_ps[..]);
+      if use_w {
+        ps := [6]string.[fn, "(", lhs_c, ", ", rhs_c, ")"];
+        return ECB_sc_join(em, ps[..]);
+      }
+      ps := [8]string.[fn, "(", lhs_c, ", ", rhs_c, ", ", ln, ")"];
+      return ECB_sc_join(em, ps[..]);
+    }
+    if bin_op == ECB_TOK_SHL || bin_op == ECB_TOK_SHR {
+      if elide {
+        ct := ECB_c_type(em, types, nodes, t_id);
+        if bin_op == ECB_TOK_SHL {
+          ps := [7]string.["((", ct, ")((uint64_t)(", lhs_c, ") << (int64_t)(", rhs_c, ")))"];
+          return ECB_sc_join(em, ps[..]);
+        }
+        ps := [9]string.["((", ct, ")((", ct, ")(", lhs_c, ") >> (int64_t)(", rhs_c, ")))"];
+        return ECB_sc_join(em, ps[..]);
+      }
+      fn := ECB_sc_join2(em, ifx bin_op == ECB_TOK_SHL then "coax_shl_" else "coax_shr_", ECB_int_tag(em, types, t_id));
+      ps := [8]string.[fn, "(", lhs_c, ", (int64_t)(", rhs_c, "), ", ln, ")"];
+      return ECB_sc_join(em, ps[..]);
+    }
+  }
+  op_s := "";
+  if bin_op == ECB_TOK_PLUS { op_s = " + "; }
+  else if bin_op == ECB_TOK_MINUS { op_s = " - "; }
+  else if bin_op == ECB_TOK_STAR { op_s = " * "; }
+  else if bin_op == ECB_TOK_SLASH { op_s = " / "; }
+  else if bin_op == ECB_TOK_AMP { op_s = " & "; }
+  else if bin_op == ECB_TOK_PIPE { op_s = " | "; }
+  else if bin_op == ECB_TOK_CARET { op_s = " ^ "; }
+  ps := [5]string.["(", lhs_c, op_s, rhs_c, ")"];
+  inner := ECB_sc_join(em, ps[..]);
+  if bin_op == ECB_TOK_AMP || bin_op == ECB_TOK_PIPE || bin_op == ECB_TOK_CARET {
+    bp := [5]string.["((", ECB_c_type(em, types, nodes, target_tid), ")", inner, ")"];
+    return ECB_sc_join(em, bp[..]);
+  }
+  return inner;
+}
+
+ECB_pf_collect_inner :: (nodes: [] const AG_Node, sid: int, inner: [] string, cnt: [] int) #effects(reads, writes, traps) {
+  if sid <= 0 { return; }
+  st := nodes[sid];
+  if st.kind == AG_TAG_STMT_VAR || st.kind == AG_TAG_STMT_RANGE || st.kind == AG_TAG_STMT_EACH || st.kind == AG_TAG_STMT_LEASE {
+    ECB_str_push_uniq(inner, cnt, st.name);
+    ECB_str_push_uniq(inner, cnt, st.name2);
+  }
+  ch := ETY_stmt_body_head(st);
+  while ch != 0 {
+    ECB_pf_collect_inner(nodes, ch, inner, cnt);
+    ch = nodes[ch].next;
+  }
+  ECB_pf_collect_inner(nodes, ETY_stmt_then(st), inner, cnt);
+  ECB_pf_collect_inner(nodes, ETY_stmt_else(st), inner, cnt);
+  arm := ETY_stmt_cases_head(st);
+  while arm != 0 {
+    a := nodes[arm];
+    if a.a != 0 { ECB_str_push_uniq(inner, cnt, nodes[a.a].name); }
+    ECB_pf_collect_inner(nodes, a.b, inner, cnt);
+    arm = a.next;
+  }
+}
+
+ECB_pf_scan_caps_e :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  eid: int,
+  inner: [] const string,
+  inner_cnt: int,
+  cap_names: [] string,
+  cap_types: [] int,
+  cap_cnt: [] int
+) #effects(reads, writes, traps) {
+  if eid <= 0 { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_IDENT && e.constant == 0 && e.type > 0 && types[e.type].kind != AG_KIND_INVALID {
+    if !ECB_str_in_list(inner, inner_cnt, e.name) && !ECB_str_in_list(cap_names, cap_cnt[0], e.name) {
+      if cap_cnt[0] < cap_names.count {
+        cap_names[cap_cnt[0]] = e.name;
+        cap_types[cap_cnt[0]] = e.type;
+        cap_cnt[0] += 1;
+      }
+    }
+  }
+  ECB_pf_scan_caps_e(types, nodes, e.a, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+  ECB_pf_scan_caps_e(types, nodes, e.b, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+  ECB_pf_scan_caps_e(types, nodes, e.c, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    ch := e.head;
+    while ch != 0 {
+      ECB_pf_scan_caps_e(types, nodes, ch, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+      ch = nodes[ch].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      ECB_pf_scan_caps_e(types, nodes, nodes[fi].a, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+      fi = nodes[fi].next;
+    }
+  }
+}
+
+ECB_pf_scan_caps_s :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  sid: int,
+  inner: [] const string,
+  inner_cnt: int,
+  cap_names: [] string,
+  cap_types: [] int,
+  cap_cnt: [] int
+) #effects(reads, writes, traps) {
+  if sid <= 0 { return; }
+  st := nodes[sid];
+  tgt := ifx st.kind == AG_TAG_STMT_ASSIGN then st.c else (ifx st.kind == AG_TAG_STMT_PARALLEL_FOR then st.d else 0);
+  ECB_pf_scan_caps_e(types, nodes, st.a, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+  ECB_pf_scan_caps_e(types, nodes, st.b, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+  ECB_pf_scan_caps_e(types, nodes, tgt, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+  dec := st.decreases_head;
+  while dec != 0 {
+    ECB_pf_scan_caps_e(types, nodes, dec, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+    dec = nodes[dec].next;
+  }
+  inv := st.contract_head;
+  while inv != 0 {
+    ECB_pf_scan_caps_e(types, nodes, nodes[inv].a, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+    inv = nodes[inv].next;
+  }
+  ch := ETY_stmt_body_head(st);
+  while ch != 0 {
+    ECB_pf_scan_caps_s(types, nodes, ch, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+    ch = nodes[ch].next;
+  }
+  ECB_pf_scan_caps_s(types, nodes, ETY_stmt_then(st), inner, inner_cnt, cap_names, cap_types, cap_cnt);
+  ECB_pf_scan_caps_s(types, nodes, ETY_stmt_else(st), inner, inner_cnt, cap_names, cap_types, cap_cnt);
+  arm := ETY_stmt_cases_head(st);
+  while arm != 0 {
+    a := nodes[arm];
+    ECB_pf_scan_caps_e(types, nodes, a.d, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+    ECB_pf_scan_caps_s(types, nodes, a.b, inner, inner_cnt, cap_names, cap_types, cap_cnt);
+    arm = a.next;
+  }
+}
+
+ECB_expr_mentions_ident :: (nodes: [] const AG_Node, eid: int, nm: string) -> bool #effects(reads, traps) {
+  if eid <= 0 { return false; }
+  x := nodes[eid];
+  if x.kind == AG_TAG_EXPR_IDENT && x.constant == 0 && x.name == nm { return true; }
+  if ECB_expr_mentions_ident(nodes, x.a, nm) || ECB_expr_mentions_ident(nodes, x.b, nm) || ECB_expr_mentions_ident(nodes, x.c, nm) {
+    return true;
+  }
+  if x.kind == AG_TAG_EXPR_CALL || x.kind == AG_TAG_EXPR_ARRAY {
+    ch := x.head;
+    while ch != 0 {
+      if ECB_expr_mentions_ident(nodes, ch, nm) { return true; }
+      ch = nodes[ch].next;
+    }
+  } else if x.kind == AG_TAG_EXPR_STRUCT {
+    fi := x.head;
+    while fi != 0 {
+      if ECB_expr_mentions_ident(nodes, nodes[fi].a, nm) { return true; }
+      fi = nodes[fi].next;
+    }
+  }
+  return false;
+}
+
+ECB_build_lex_lt_cond :: (em: ECB_Emitter, cur: [] const string, prev: [] const string) -> string #effects(reads, writes, traps) {
+  if cur.count == 0 { return "0"; }
+  cond := "";
+  eq_prefix := "";
+  for i: 0..<cur.count {
+    t_ps := [5]string.["(", cur[i], " < ", prev[i], ")"];
+    term := ECB_sc_join(em, t_ps[..]);
+    if eq_prefix.count != 0 {
+      w_ps := [5]string.["(", eq_prefix, " && ", term, ")"];
+      term = ECB_sc_join(em, w_ps[..]);
+    }
+    cond = ifx cond.count == 0 then term else ECB_sc_join3(em, cond, " || ", term);
+    e_ps := [5]string.["(", cur[i], " == ", prev[i], ")"];
+    eq := ECB_sc_join(em, e_ps[..]);
+    eq_prefix = ifx eq_prefix.count == 0 then eq else ECB_sc_join3(em, eq_prefix, " && ", eq);
+  }
+  return cond;
+}
+
+ECB_VS_DECL_CAP :: 128;
+ECB_VS_CNT_CAP  :: 64;
+ECB_VS_IDX_CAP  :: 256;
+ECB_VS_POOL_CAP :: 1024;
+
+ECB_VScan :: struct {
+  loop_sid: int;
+  decl_names: [ECB_VS_DECL_CAP]string;
+  decl_counts: [ECB_VS_DECL_CAP]int;
+  decl_cnt: int;
+  assigned_names: [ECB_VS_DECL_CAP]string;
+  assigned_cnt: int;
+  counter_names: [ECB_VS_CNT_CAP]string;
+  counter_sids: [ECB_VS_CNT_CAP]int;
+  counter_cnt: int;
+  outer_key: [ECB_VS_CNT_CAP]int;
+  outer_off: [ECB_VS_CNT_CAP]int;
+  outer_len: [ECB_VS_CNT_CAP]int;
+  outer_cnt: int;
+  idx_eids: [ECB_VS_IDX_CAP]int;
+  idx_off: [ECB_VS_IDX_CAP]int;
+  idx_len: [ECB_VS_IDX_CAP]int;
+  idx_cnt: int;
+  around_pool: [ECB_VS_POOL_CAP]int;
+  around_used: int;
+  stack: [ECB_VS_CNT_CAP]int;
+  stack_len: int;
+  overflow: bool;
+}
+
+ECB_vs_inc_decl :: (v: [] ECB_VScan, nm: string) #effects(reads, writes, traps) {
+  for i: 0..<v[0].decl_cnt {
+    if v[0].decl_names[i] == nm { v[0].decl_counts[i] += 1; return; }
+  }
+  if v[0].decl_cnt >= ECB_VS_DECL_CAP { v[0].overflow = true; return; }
+  v[0].decl_names[v[0].decl_cnt] = nm;
+  v[0].decl_counts[v[0].decl_cnt] = 1;
+  v[0].decl_cnt += 1;
+}
+
+ECB_vs_decl_count :: (v: [] const ECB_VScan, nm: string) -> int #effects(reads, traps) {
+  for i: 0..<v[0].decl_cnt {
+    if v[0].decl_names[i] == nm { return v[0].decl_counts[i]; }
+  }
+  return 0;
+}
+
+ECB_vs_add_assigned :: (v: [] ECB_VScan, nm: string) #effects(reads, writes, traps) {
+  for i: 0..<v[0].assigned_cnt {
+    if v[0].assigned_names[i] == nm { return; }
+  }
+  if v[0].assigned_cnt >= ECB_VS_DECL_CAP { v[0].overflow = true; return; }
+  v[0].assigned_names[v[0].assigned_cnt] = nm;
+  v[0].assigned_cnt += 1;
+}
+
+ECB_vs_is_assigned :: (v: [] const ECB_VScan, nm: string) -> bool #effects(reads, traps) {
+  for i: 0..<v[0].assigned_cnt {
+    if v[0].assigned_names[i] == nm { return true; }
+  }
+  return false;
+}
+
+ECB_vs_set_counter :: (v: [] ECB_VScan, nm: string, sid: int) #effects(reads, writes, traps) {
+  for i: 0..<v[0].counter_cnt {
+    if v[0].counter_names[i] == nm { v[0].counter_sids[i] = sid; return; }
+  }
+  if v[0].counter_cnt >= ECB_VS_CNT_CAP { v[0].overflow = true; return; }
+  v[0].counter_names[v[0].counter_cnt] = nm;
+  v[0].counter_sids[v[0].counter_cnt] = sid;
+  v[0].counter_cnt += 1;
+}
+
+ECB_vs_save_stack :: (v: [] ECB_VScan) -> int #effects(reads, writes, traps) {
+  off := v[0].around_used;
+  n := v[0].stack_len;
+  if off + n > ECB_VS_POOL_CAP { v[0].overflow = true; return 0; }
+  for i: 0..<n { v[0].around_pool[off + i] = v[0].stack[i]; }
+  v[0].around_used = off + n;
+  return off;
+}
+
+ECB_vscan_expr :: (nodes: [] const AG_Node, eid: int, v: [] ECB_VScan) #effects(reads, writes, traps) {
+  if eid <= 0 || v[0].overflow { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_INDEX {
+    if v[0].idx_cnt >= ECB_VS_IDX_CAP { v[0].overflow = true; return; }
+    off := ECB_vs_save_stack(v);
+    if v[0].overflow { return; }
+    k := v[0].idx_cnt;
+    v[0].idx_eids[k] = eid;
+    v[0].idx_off[k] = off;
+    v[0].idx_len[k] = v[0].stack_len;
+    v[0].idx_cnt = k + 1;
+  }
+  ECB_vscan_expr(nodes, e.a, v);
+  ECB_vscan_expr(nodes, e.b, v);
+  ECB_vscan_expr(nodes, e.c, v);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    ch := e.head;
+    while ch != 0 {
+      ECB_vscan_expr(nodes, ch, v);
+      ch = nodes[ch].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      ECB_vscan_expr(nodes, nodes[fi].a, v);
+      fi = nodes[fi].next;
+    }
+  }
+}
+
+ECB_vscan_stmt :: (nodes: [] const AG_Node, sid: int, v: [] ECB_VScan) #effects(reads, writes, traps) {
+  if sid <= 0 || v[0].overflow { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_BLOCK {
+    ch := s.head;
+    while ch != 0 { ECB_vscan_stmt(nodes, ch, v); ch = nodes[ch].next; }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_VAR {
+    ECB_vs_inc_decl(v, s.name);
+    ECB_vscan_expr(nodes, s.a, v);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    if s.c > 0 && nodes[s.c].kind == AG_TAG_EXPR_IDENT {
+      ECB_vs_add_assigned(v, nodes[s.c].name);
+    }
+    ECB_vscan_expr(nodes, s.c, v);
+    ECB_vscan_expr(nodes, s.a, v);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_RANGE {
+    ECB_vs_inc_decl(v, s.name);
+    ECB_vs_set_counter(v, s.name, sid);
+    if v[0].outer_cnt >= ECB_VS_CNT_CAP || v[0].stack_len >= ECB_VS_CNT_CAP {
+      v[0].overflow = true;
+      return;
+    }
+    off := ECB_vs_save_stack(v);
+    oi := v[0].outer_cnt;
+    v[0].outer_key[oi] = sid;
+    v[0].outer_off[oi] = off;
+    v[0].outer_len[oi] = v[0].stack_len;
+    v[0].outer_cnt = oi + 1;
+    ECB_vscan_expr(nodes, s.a, v);
+    ECB_vscan_expr(nodes, s.b, v);
+    v[0].stack[v[0].stack_len] = sid;
+    v[0].stack_len += 1;
+    ECB_vscan_stmt(nodes, s.c, v);
+    v[0].stack_len -= 1;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_EACH {
+    ECB_vs_inc_decl(v, s.name);
+    if s.name2.count != 0 { ECB_vs_inc_decl(v, s.name2); }
+    ECB_vscan_expr(nodes, s.a, v);
+    ECB_vscan_stmt(nodes, s.c, v);
+    return;
+  }
+  if s.kind == AG_TAG_STMT_SWITCH {
+    ECB_vscan_expr(nodes, s.a, v);
+    arm := s.head;
+    while arm != 0 {
+      if nodes[arm].a != 0 { ECB_vs_inc_decl(v, nodes[nodes[arm].a].name); }
+      ECB_vscan_stmt(nodes, nodes[arm].b, v);
+      arm = nodes[arm].next;
+    }
+    return;
+  }
+  tgt := ifx s.kind == AG_TAG_STMT_PARALLEL_FOR then s.d else 0;
+  ECB_vscan_expr(nodes, s.a, v);
+  ECB_vscan_expr(nodes, s.b, v);
+  ECB_vscan_expr(nodes, tgt, v);
+  ECB_vscan_stmt(nodes, ETY_stmt_then(s), v);
+  ECB_vscan_stmt(nodes, ETY_stmt_else(s), v);
+}
+
+ECB_vs_invariant :: (nodes: [] const AG_Node, v: [] const ECB_VScan, nm: string) -> bool #effects(reads, traps) {
+  return ECB_vs_decl_count(v, nm) == 0 && !ECB_vs_is_assigned(v, nm) && nm != nodes[v[0].loop_sid].name;
+}
+
+ECB_vs_counter :: (nodes: [] const AG_Node, v: [] const ECB_VScan, nm: string, around: [] const int) -> int #effects(reads, traps) {
+  csid := 0;
+  for i: 0..<v[0].counter_cnt {
+    if v[0].counter_names[i] == nm { csid = v[0].counter_sids[i]; break; }
+  }
+  if csid == 0 || ECB_vs_decl_count(v, nm) != 1 || ECB_vs_is_assigned(v, nm) || nodes[csid].type != ETY_TID_INT {
+    return 0;
+  }
+  for s: around {
+    if s == csid { return csid; }
+  }
+  return 0;
+}
+
+ECB_vs_outer_slice :: (v: [] const ECB_VScan, csid: int) -> [] const int #effects(reads, traps) {
+  for i: 0..<v[0].outer_cnt {
+    if v[0].outer_key[i] == csid {
+      return v[0].around_pool[v[0].outer_off[i] ..< v[0].outer_off[i] + v[0].outer_len[i]];
+    }
+  }
+  return v[0].around_pool[0..<0];
+}
+
+ECB_vs_affine :: (types: [] const AG_Type, nodes: [] const AG_Node, eid: int, v: [] const ECB_VScan, around: [] const int, depth: int) -> bool #effects(reads, traps) {
+  if eid <= 0 || nodes[eid].type != ETY_TID_INT || depth > 64 { return false; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_INT { return true; }
+  if e.kind == AG_TAG_EXPR_IDENT {
+    if e.constant != 0 {
+      ce := nodes[e.constant].a;
+      return ce > 0 && nodes[ce].kind == AG_TAG_EXPR_INT;
+    }
+    lp := nodes[v[0].loop_sid];
+    if e.name == lp.name {
+      return lp.type == ETY_TID_INT && ECB_vs_decl_count(v, e.name) == 0 && !ECB_vs_is_assigned(v, e.name);
+    }
+    csid := ECB_vs_counter(nodes, v, e.name, around);
+    if csid != 0 {
+      outer := ECB_vs_outer_slice(v, csid);
+      return ECB_vs_affine(types, nodes, nodes[csid].a, v, outer, depth + 1) &&
+             ECB_vs_affine(types, nodes, nodes[csid].b, v, outer, depth + 1);
+    }
+    return ECB_vs_invariant(nodes, v, e.name);
+  }
+  if e.kind == AG_TAG_EXPR_BINARY {
+    if e.op == ECB_TOK_SLASH {
+      return nodes[e.b].kind == AG_TAG_EXPR_INT && cast,trunc(s64)nodes[e.b].value > 0 &&
+             ECB_vs_affine(types, nodes, e.a, v, around, depth + 1);
+    }
+    return (e.op == ECB_TOK_PLUS || e.op == ECB_TOK_MINUS || e.op == ECB_TOK_STAR) &&
+           ECB_vs_affine(types, nodes, e.a, v, around, depth + 1) &&
+           ECB_vs_affine(types, nodes, e.b, v, around, depth + 1);
+  }
+  if e.kind == AG_TAG_EXPR_FIELD {
+    return e.field_index == -2 && nodes[e.a].kind == AG_TAG_EXPR_IDENT && nodes[e.a].constant == 0 &&
+           types[nodes[e.a].type].kind == AG_KIND_VIEW && ECB_vs_invariant(nodes, v, nodes[e.a].name);
+  }
+  return false;
+}
+
+ECB_const_int_lit_node :: (nodes: [] const AG_Node, eid_in: int) -> int #effects(reads, traps) {
+  eid := eid_in;
+  if eid > 0 && nodes[eid].kind == AG_TAG_EXPR_IDENT && nodes[eid].constant != 0 && nodes[nodes[eid].constant].a != 0 {
+    eid = nodes[nodes[eid].constant].a;
+  }
+  if eid <= 0 { return 0; } // mutant: equivalent (for eid == 0, both branches return 0)
+  return ifx nodes[eid].kind == AG_TAG_EXPR_INT then eid else 0;
+}
+
+ECB_unchecked_set :: (em: ECB_Emitter, eid: int) #effects(reads, writes, traps) {
+  if eid <= 0 || eid >= em.unchecked.count { em.st[0].overflow = true; return; }
+  if !em.unchecked[eid] {
+    if em.st[0].unchecked_count >= em.unchecked_list.count { em.st[0].overflow = true; return; }
+    em.unchecked[eid] = true;
+    em.unchecked_list[em.st[0].unchecked_count] = eid;
+    em.st[0].unchecked_count += 1;
+  }
+}
+
+ECB_unchecked_clear :: (em: ECB_Emitter) #effects(reads, writes, traps) {
+  for i: 0..<em.st[0].unchecked_count {
+    em.unchecked[em.unchecked_list[i]] = false;
+  }
+  em.st[0].unchecked_count = 0;
+}
+
+ECB_push_raw_temp :: (em: ECB_Emitter, decl: string) #effects(reads, writes, traps) {
+  decl_sp := ECB_sc_span(em, decl);
+  if em.st[0].temps_count >= em.temps.count { em.st[0].overflow = true; return; }
+  em.temps[em.st[0].temps_count] = decl_sp;
+  em.st[0].temps_count += 1;
+}
+
+ECB_has_exit_checks :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] const AG_Node, pid: int) -> bool #effects(reads, writes, traps) {
+  if pid <= 0 { return false; }
+  p := nodes[pid];
+  cc := p.contract_head;
+  while cc != 0 {
+    if AG_has_flag(nodes[cc].flags, AG_F_FLAG) { return true; }
+    cc = nodes[cc].next;
+  }
+  if !AG_has_flag(p.flags, AG_F_FLAG2) && !em.opts.bpf {
+    if ETY_type_has_struct_invariant(nodes, types, p.type) { return true; }
+    prm := p.head;
+    idx := 0;
+    while prm != 0 {
+      if ETY_proc_checks_view_param_invariants(nodes, types, pid, idx) { return true; }
+      idx += 1;
+      prm = nodes[prm].next;
+    }
+  }
+  return false;
+}
+
+ECB_emit_commit_mark :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] const AG_Node, pid: int, res_expr: string) #effects(reads, writes, traps) {
+  if !em.check_binary || pid <= 0 || AG_has_flag(nodes[pid].flags, AG_F_FLAG2) { return; }
+  if pid >= em.cov_ids.count || em.cov_ids[pid] < 0 { return; }
+  slot := ECB_sc_join3(em, "coax_nc_com[", ECB_sc_s64(em, cast(s64)em.cov_ids[pid]), "] = 1;");
+  rk := types[nodes[pid].type].kind;
+  if rk == AG_KIND_RESULT {
+    ECB_line(em, ECB_sc_join4(em, "if ((", res_expr, ").tag == 0u) ", slot));
+  } else if rk == AG_KIND_OPTIONAL {
+    ECB_line(em, ECB_sc_join4(em, "if ((", res_expr, ").tag == 1u) ", slot));
+  } else {
+    ECB_line(em, slot);
+  }
+}
+
+
+#test "ECB names, zero_value, ct_name, elide flags, scc, ref_of, control, and scope helpers" {
+  ts: [28]AG_Type; ns: [64]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, size = 16, alignment = 8, name = "string"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, size = 4, alignment = 4, bits = 32, name = "f32"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, size = 8, alignment = 8, bits = 64, name = "f64"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 1, alignment = 1, bits = 8, name = "s8"};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 2, alignment = 2, bits = 16, name = "s16"};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 4, alignment = 4, bits = 32, name = "s32"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, alignment = 8, bits = 64, name = "int"};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = false, size = 8, alignment = 8, bits = 64, name = "u64"};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 5};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 11, b = 2};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "DefS", type = 16, head = 3};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, size = 8, alignment = 8, decl = 4, name = "DefS"};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 11};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "PlainS", type = 17, head = 5};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, size = 8, alignment = 8, decl = 6, name = "PlainS"};
+  ts[18] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 11, size = 16, alignment = 8, sum_payload_offset = 8, sum_default = 0, name = "?int"};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 10, size = 16, alignment = 8, sum_payload_offset = 8, name = "int!s32"};
+  ns[7] = AG_Node.{kind = AG_TAG_MEMBER, name = "E0", value = 0};
+  ns[8] = AG_Node.{kind = AG_TAG_ENUM, name = "En", type = 20, head = 7};
+  ts[20] = AG_Type.{kind = AG_KIND_ENUM, elem = 9, size = 2, alignment = 2, decl = 8, name = "En"};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 10, size = 4, alignment = 4, name = "Nom32"};
+  ts[22] = AG_Type.{kind = AG_KIND_VIEW, elem = 11, size = 16, alignment = 8, name = "[]int"};
+  ts[23] = AG_Type.{kind = AG_KIND_VIEW, elem = 3, size = 16, alignment = 8, name = "[]string"};
+
+  st: [1]ECB_State; out_b: [512]u8; sc_b: [8192]u8;
+  vids := [4]int.[-1, 3, -1, 0];
+  ct_ids := [4]int.[-1, -1, -1, -1]; ct_l: [3]int; ct_p: [3]int; ct_loc: [3]int;
+  ef := [4]u8.[0, 63, 0, 0]; scc := [5]int.[0, 2, 2, 0, 3];
+  ms := [2]ECB_MutSite.[ECB_MutSite.{id = 7, node_id = 10, kind = 1}, ECB_MutSite.{id = 9, node_id = 20, kind = 2}];
+  mut_em: [2]u8; mut_eidx := [16]int.[-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, -1, -1, -1, -1, -1];
+  txl: [2]ECB_TxLocal; scs: [3]ECB_DeferScope; defs: [2]int;
+  em := ECB_Emitter.{
+    st = st[..], out_bytes = out_b[..], sc_bytes = sc_b[..], verif_ids = vids[..],
+    ct_ids = ct_ids[..], ct_list = ct_l[..], ct_part = ct_p[..], ct_local_id = ct_loc[..],
+    elide_flags = ef[..], scc_rep = scc[..], mut_sites = ms[..], mut_emitted = mut_em[..], mut_expr_idx = mut_eidx[..],
+    tx_locals = txl[..], scopes = scs[..], defer_stmts = defs[..]
+  };
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "foo"};
+  #assert ECB_proc_name(em, ns[..], 1) == "coax_p_foo" && ECB_ref_proc_name(em, ns[..], 1) == "coax_pr_foo";
+  em_v := em; em_v.verification = true;
+  #assert ECB_proc_name(em_v, ns[..], 1) == "coax_verification_body_3" && ECB_ref_proc_name(em_v, ns[..], 1) == "coax_verification_body_3_r";
+  #assert ECB_proc_name(em_v, ns[..], 0) == "coax_p_" && ECB_local_name(em, "x") == "l_x";
+
+  #assert ECB_zero_value(em, ts[..], ns[..], 16) == "coax_init_t_DefS()";
+  #assert ECB_zero_value(em, ts[..], ns[..], 3) == "COAX_STR(0, 0)";
+  #assert ECB_zero_value(em, ts[..], ns[..], 18) == "((coax_o_3_s64){.tag = 0})";
+  #assert ECB_zero_value(em, ts[..], ns[..], 17) == "((coax_t_PlainS){0})" && ECB_zero_value(em, ts[..], ns[..], 22) == "((coax_v_s64){0})";
+  #assert ECB_zero_value(em, ts[..], ns[..], 6) == "0.0f" && ECB_zero_value(em, ts[..], ns[..], 7) == "0.0";
+  #assert ECB_zero_value(em, ts[..], ns[..], 21) == "((int32_t)0)";
+
+  // ECB_ct_name single & split
+  st[0].unit_part = -1;
+  #assert ECB_ct_name(em, 1) == "coax_k0" && ECB_ct_name(em, 2) == "coax_k1" && ECB_ct_name(em, 1) == "coax_k0";
+  #assert ECB_ct_name(em, 99) == "coax_k0" && st[0].overflow;
+  st[0].overflow = false; st[0].ct_count = 0; st[0].unit_part = 2;
+  #assert ECB_ct_name(em, 10) == "coax_k0" && ECB_ct_name(em, 11) == "coax_k1" && ECB_ct_name(em, 10) == "coax_k0";
+  st[0].unit_part = 5;
+  #assert ECB_ct_name(em, 10) == "coax_k0" && !st[0].overflow;
+  #assert ECB_ct_name(em, 12) == "coax_k0" && st[0].overflow;
+  st[0].overflow = false; st[0].unit_part = -1;
+
+  // Elide bits & unsigned_int_c_type & is_temp_name & scc & decreases & ref_of
+  #assert ECB_can_elide_expr(em, 1) && ECB_can_elide_assign(em, 1) && ECB_can_elide_assert(em, 1);
+  #assert ECB_can_elide_while_decreases(em, 1) && ECB_can_elide_loop_invariants(em, 1) && ECB_can_elide_call_decreases(em, 1);
+  #assert !ECB_can_elide_expr(em, 0) && !ECB_can_elide_expr(em, 4);
+  em_bpf := em; em_bpf.opts.bpf = true;
+  #assert !ECB_can_elide_expr(em_bpf, 1) && !ECB_can_elide_assign(em_bpf, 1) && !ECB_can_elide_assert(em_bpf, 1) && ECB_can_elide_while_decreases(em_bpf, 1);
+  em_ed := em; em_ed.elide_disabled = true; #assert !ECB_can_elide_while_decreases(em_ed, 1);
+  em_hm := em; em_hm.has_mutants = true; #assert !ECB_can_elide_while_decreases(em_hm, 1);
+
+  #assert ECB_unsigned_int_c_type(ts[..], 8) == "uint8_t" && ECB_unsigned_int_c_type(ts[..], 20) == "uint16_t";
+  #assert ECB_unsigned_int_c_type(ts[..], 21) == "uint32_t" && ECB_unsigned_int_c_type(ts[..], 11) == "uint64_t";
+  #assert !ECB_is_temp_name("coax_t") && ECB_is_temp_name("coax_t09") && !ECB_is_temp_name("coax_t/") && !ECB_is_temp_name("coax_t:") && !ECB_is_temp_name("other12");
+  #assert !ECB_same_scc(em, 0, 1) && !ECB_same_scc(em, 1, 0) && ECB_same_scc(em, 1, 1) && ECB_same_scc(em, 1, 2) && !ECB_same_scc(em, 3, 0) && !ECB_same_scc(em, 3, 4) && !ECB_same_scc(em, 1, 4) && !ECB_same_scc(em, 1, 9);
+  ns[12] = AG_Node.{kind = AG_TAG_PROC, name = "dc", decreases_head = 2};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "dc_f", flags = AG_F_FLAG2, decreases_head = 2};
+  #assert !ECB_needs_decreases_helper(em, ns[..], 0) && !ECB_needs_decreases_helper(em_bpf, ns[..], 12) && !ECB_needs_decreases_helper(em, ns[..], 13) && ECB_needs_decreases_helper(em, ns[..], 12);
+  #assert ECB_decreases_check_name(em, ns[..], 12) == "coax_dc_coax_p_dc";
+  #assert ECB_ref_of_verify_name(em, ns[..], 12) == "coax_rv_coax_p_dc" && ECB_foreign_contract_name(em, ns[..], 12) == "coax_fcontract_coax_p_dc";
+
+  #assert !ECB_ref_of_scalar_elem(ts[..], 0) && ECB_ref_of_scalar_elem(ts[..], 11) && ECB_ref_of_scalar_elem(ts[..], 6) && ECB_ref_of_scalar_elem(ts[..], 2) && ECB_ref_of_scalar_elem(ts[..], 20) && !ECB_ref_of_scalar_elem(ts[..], 3);
+  ns[14] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 1};
+  ns[15] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 22};
+  ns[16] = AG_Node.{kind = AG_TAG_PROC, name = "cand", type = 11, head = 15, ref_of = 14};
+  ns[17] = AG_Node.{kind = AG_TAG_PARAM, name = "vs", type = 23};
+  ns[18] = AG_Node.{kind = AG_TAG_PROC, name = "badv", type = 1, head = 17, ref_of = 14};
+  ns[19] = AG_Node.{kind = AG_TAG_PROC, name = "badr", type = 3, ref_of = 14};
+  #assert !ECB_ref_of_wrapper_supported(ts[..], ns[..], 0) && ECB_ref_of_wrapper_supported(ts[..], ns[..], 16) && !ECB_ref_of_wrapper_supported(ts[..], ns[..], 18) && !ECB_ref_of_wrapper_supported(ts[..], ns[..], 19);
+
+  // ordered_wrap, control, mutant_is/condition, bpf_check_fault, tx_failure, has_dot_exp_nan, list_sequenced, show_call, print_flush, bpf_fail_value, scopes
+  #assert ECB_ordered_wrap(em, "", "x", true) == "x" && ECB_ordered_wrap(em, "p, ", "x", false) == "(p, x)" && ECB_ordered_wrap(em, "p, ", "x", true) == "(*(p, &(x)))";
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 2, b = 2};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = ECB_TOK_BANG, flags = AG_F_FLAG, a = 2};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_TRY, a = 2};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, a = 2, b = 2};
+  ns[24] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 22};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 24};
+  #assert !ECB_control(em, ns[..], 0) && !ECB_control(em, ns[..], 10) && ECB_control(em_hm, ns[..], 10);
+  #assert ECB_control(em, ns[..], 21) && ECB_control(em, ns[..], 22) && ECB_control(em, ns[..], 23) && ECB_control(em, ns[..], 25);
+  #assert ECB_mutant_condition(em, 20, "c") == "c" && ECB_mutant_condition(em_hm, 20, "c") == "((coax_nm_mutant == 9) != (c))" && mut_em[1] == 1;
+  st[0].out_len = 0; ECB_bpf_check_fault(em); #assert st[0].out_len == 0;
+  ECB_bpf_check_fault(em_bpf); #assert st[0].bpf_fail_used && st[0].out_len > 0;
+  #assert ECB_transaction_failure(em, ts[..], 11, "r") == "0" && ECB_transaction_failure(em, ts[..], 19, "r") == "coax_txr_abort(1, r.tag, 1)" && ECB_transaction_failure(em, ts[..], 18, "r") == "coax_txr_abort(2, r.tag, 1)";
+  #assert !ECB_has_dot_exp_nan("123") && ECB_has_dot_exp_nan("1.2") && ECB_has_dot_exp_nan("1e2") && ECB_has_dot_exp_nan("1E2") && ECB_has_dot_exp_nan("nan");
+
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_CALL, next = 27}; ns[27] = AG_Node.{kind = AG_TAG_EXPR_BINARY, effects = 1};
+  #assert ECB_list_sequenced(ns[..], 26, false, false, true) && !ECB_list_sequenced(ns[..], 2, false, false, true);
+  #assert ECB_show_call(em, ts[..], ns[..], 11, "x", true) == "coax_print_int(x)" && ECB_show_call(em, ts[..], ns[..], 15, "x", true) == "coax_print_uint(x)";
+  #assert ECB_show_call(em, ts[..], ns[..], 6, "x", true) == "coax_print_float(x, 1)" && ECB_show_call(em, ts[..], ns[..], 7, "x", true) == "coax_print_float(x, 0)";
+  #assert ECB_show_call(em, ts[..], ns[..], 2, "x", true) == "coax_print_bool(x)";
+  #assert ECB_show_call(em, ts[..], ns[..], 3, "x", true) == "coax_put(x)" && ECB_show_call(em, ts[..], ns[..], 3, "x", false) == "coax_show_string(x)";
+  #assert ECB_show_call(em, ts[..], ns[..], 20, "x", true) == "coax_show_t_En(x)" && ECB_show_call(em, ts[..], ns[..], 17, "x", true) == "coax_show_t_PlainS(&x)";
+  st[0].out_len = 0; ECB_print_flush(em, "abc", 2, 2); #assert st[0].out_len == 0;
+  ECB_print_flush(em, "abc", 1, 3); #assert cast(string)out_b[0..<st[0].out_len] == " coax_put(COAX_STR(\"bc\", 2));";
+  #assert ECB_bpf_fail_value(em, ts[..], ns[..], 0) == "" && ECB_bpf_fail_value(em, ts[..], ns[..], 1) == "" && ECB_bpf_fail_value(em, ts[..], ns[..], 2) == "false";
+  #assert ECB_bpf_fail_value(em, ts[..], ns[..], 11) == "(int64_t)-1" && ECB_bpf_fail_value(em, ts[..], ns[..], 15) == "(uint64_t)0";
+  #assert ECB_bpf_fail_value(em, ts[..], ns[..], 20) == "(coax_t_En)0" && ECB_bpf_fail_value(em, ts[..], ns[..], 17) == "((coax_t_PlainS){0})";
+
+  ECB_push_tx_local(em, "a", 11, true, false); ECB_push_tx_local(em, "b", 11, false, true);
+  ECB_push_tx_local(em, "c", 11, true, true); #assert st[0].tx_local_count == 2 && st[0].overflow; st[0].overflow = false;
+  ECB_scope_add_defer(em, 2); #assert st[0].overflow; st[0].overflow = false;
+  s0 := ECB_scope_push(em, false, "", 0);
+  #assert s0 == 0 && !ECB_any_defers_from(em, 0);
+  ECB_scope_add_defer(em, 10);
+  #assert ECB_any_defers_from(em, 0) && !ECB_any_defers_from(em, 1);
+  _ = ECB_scope_push(em, true, "ctx0", 0);
+  #assert ECB_any_defers_from(em, 1);
+  _ = ECB_scope_push(em, false, "", 5);
+  #assert ECB_any_defers_from(em, 2);
+}
+
+#test "ECB compound_op/expr, in_place, pf scanners, lex_lt, vscan/affine, unchecked, and exit/commit" {
+  ts: [28]AG_Type; ns: [80]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, size = 8, alignment = 8, bits = 64, name = "f64"};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 4, alignment = 4, bits = 32, name = "s32"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, alignment = 8, bits = 64, name = "int"};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 11, b = 2};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "S64", type = 16, head = 3};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, size = 64, alignment = 8, decl = 4, name = "S64"};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "a", type = 11};
+  ns[6] = AG_Node.{kind = AG_TAG_STRUCT, name = "S63", type = 17, head = 5};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, size = 63, alignment = 8, decl = 6, name = "S63"};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 11, length = 511, size = 4095, alignment = 8, name = "A4095"};
+  ts[19] = AG_Type.{kind = AG_KIND_ARRAY, elem = 11, length = 512, size = 4096, alignment = 8, name = "A4096"};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 11, size = 8192, alignment = 8, name = "CarBig"};
+  ts[21] = AG_Type.{kind = AG_KIND_VIEW, elem = 11, size = 16, alignment = 8, name = "[]int"};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns[8] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 7};
+  ns[9] = AG_Node.{kind = AG_TAG_STRUCT, name = "InvS", type = 22, head = 5, contract_head = 8};
+  ts[22] = AG_Type.{kind = AG_KIND_STRUCT, size = 8, alignment = 8, decl = 9, name = "InvS"};
+  ts[23] = AG_Type.{kind = AG_KIND_VIEW, elem = 22, length = 0, size = 16, alignment = 8, name = "[]InvS"};
+  ts[24] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 10, size = 16, alignment = 8, name = "int!s32"};
+  ts[25] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 11, size = 16, alignment = 8, name = "?int"};
+
+  #assert ECB_compound_op(ECB_TOK_PLUS_EQUAL) == ECB_TOK_PLUS && ECB_compound_op(ECB_TOK_MINUS_EQUAL) == ECB_TOK_MINUS;
+  #assert ECB_compound_op(ECB_TOK_STAR_EQUAL) == ECB_TOK_STAR && ECB_compound_op(ECB_TOK_SLASH_EQUAL) == ECB_TOK_SLASH;
+  #assert ECB_compound_op(ECB_TOK_PERCENT_EQUAL) == ECB_TOK_PERCENT && ECB_compound_op(ECB_TOK_AMP_EQUAL) == ECB_TOK_AMP;
+  #assert ECB_compound_op(ECB_TOK_PIPE_EQUAL) == ECB_TOK_PIPE && ECB_compound_op(ECB_TOK_CARET_EQUAL) == ECB_TOK_CARET;
+  #assert ECB_compound_op(ECB_TOK_SHL_EQUAL) == ECB_TOK_SHL && ECB_compound_op(ECB_TOK_SHR_EQUAL) == ECB_TOK_SHR && ECB_compound_op(ECB_TOK_EQUAL) == ECB_TOK_EOF;
+
+  st: [1]ECB_State; out_b: [1024]u8; sc_b: [8192]u8; unchk: [32]bool; unchk_l: [4]int; tps: [2]ERT_Span; cids := [16]int.[-1, -1, 3, 4, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1];
+  em := ECB_Emitter.{st = st[..], out_bytes = out_b[..], sc_bytes = sc_b[..], unchecked = unchk[..], unchecked_list = unchk_l[..], temps = tps[..], cov_ids = cids[..]};
+  em_fs := em; em_fs.opts.freestanding = true;
+  em_bpf := em; em_bpf.opts.bpf = true;
+  #assert !ECB_in_place_type(em_bpf, ts[..], 19) && !ECB_in_place_type(em, ts[..], 20) && !ECB_in_place_type(em, ts[..], 18) && ECB_in_place_type(em, ts[..], 19);
+  #assert !ECB_in_place_type(em_fs, ts[..], 17) && ECB_in_place_type(em_fs, ts[..], 16);
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 16};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_TRY, a = 2};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 11};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 16, head = 12};
+  #assert !ECB_in_place_lit(em_fs, ts[..], ns[..], 0) && ECB_in_place_lit(em_fs, ts[..], ns[..], 10) && !ECB_in_place_lit(em_fs, ts[..], ns[..], 13);
+  #assert ECB_clear_in_place(em, ts[..], ns[..], 16, "p") == "coax_initp_t_S64(p);";
+  #assert ECB_clear_in_place(em, ts[..], ns[..], 17, "p") == "memset(p, 0, sizeof *(p));";
+  #assert ECB_clear_in_place(em_fs, ts[..], ns[..], 17, "p") == "coax_fs_memset(p, 0, sizeof *(p));";
+
+  // ECB_compound_expr: int checked, wrapping, elided, shifts, float, bitwise
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_PLUS, "3", 10, "x", "y", false) == "coax_add_s32(x, y, 3)";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_MINUS, "3", 10, "x", "y", true) == "((int32_t)((uint32_t)(x) - (uint32_t)(y)))";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_STAR, "3", 10, "x", "y", true) == "((int32_t)((uint32_t)(x) * (uint32_t)(y)))";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_SLASH, "3", 10, "x", "y", true) == "((int32_t)((int32_t)(x) / (int32_t)(y)))";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_PERCENT, "3", 10, "x", "y", true) == "((int32_t)((int32_t)(x) % (int32_t)(y)))";
+  em_w := em; em_w.opts.wrapping = true;
+  #assert ECB_compound_expr(em_w, ts[..], ns[..], ECB_TOK_PLUS, "3", 10, "x", "y", false) == "coax_wadd_s32(x, y)";
+  #assert ECB_compound_expr(em_w, ts[..], ns[..], ECB_TOK_SLASH, "3", 10, "x", "y", false) == "coax_div_s32(x, y, 3)";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_SHL, "3", 10, "x", "y", false) == "coax_shl_s32(x, (int64_t)(y), 3)";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_SHR, "3", 10, "x", "y", false) == "coax_shr_s32(x, (int64_t)(y), 3)";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_SHL, "3", 10, "x", "y", true) == "((int32_t)((uint64_t)(x) << (int64_t)(y)))";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_SHR, "3", 10, "x", "y", true) == "((int32_t)((int32_t)(x) >> (int64_t)(y)))";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_PLUS, "3", 7, "x", "y", false) == "(x + y)";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_MINUS, "3", 7, "x", "y", false) == "(x - y)";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_STAR, "3", 7, "x", "y", false) == "(x * y)";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_SLASH, "3", 7, "x", "y", false) == "(x / y)";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_AMP, "3", 10, "x", "y", false) == "((int32_t)(x & y))";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_PIPE, "3", 10, "x", "y", false) == "((int32_t)(x | y))";
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_CARET, "3", 10, "x", "y", false) == "((int32_t)(x ^ y))";
+
+  // parallel_for scanners & expr_mentions_ident & build_lex_lt_cond
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "in_v", next = 15};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "cap_x", type = 11};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "in_v", type = 11};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 16, a = 15};
+  ns[14].next = 17;
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  in_s: [8]string; in_c: [1]int; cap_n: [8]string; cap_t: [8]int; cap_c: [1]int;
+  ECB_pf_collect_inner(ns[..], 0, in_s[..], in_c[..]);
+  ECB_pf_collect_inner(ns[..], 18, in_s[..], in_c[..]);
+  ECB_pf_scan_caps_s(ts[..], ns[..], 0, in_s[..], in_c[0], cap_n[..], cap_t[..], cap_c[..]);
+  ECB_pf_scan_caps_s(ts[..], ns[..], 18, in_s[..], in_c[0], cap_n[..], cap_t[..], cap_c[..]);
+  #assert in_c[0] == 1 && in_s[0] == "in_v" && cap_c[0] == 1 && cap_n[0] == "cap_x" && cap_t[0] == 11;
+  ns[19] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 15};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 19};
+  #assert !ECB_expr_mentions_ident(ns[..], 0, "cap_x") && ECB_expr_mentions_ident(ns[..], 20, "cap_x") && !ECB_expr_mentions_ident(ns[..], 20, "nope");
+  empty_s: [1]string; c3 := [3]string.["a", "b", "c"]; p3 := [3]string.["x", "y", "z"];
+  #assert ECB_build_lex_lt_cond(em, empty_s[0..<0], empty_s[0..<0]) == "0";
+  #assert ECB_build_lex_lt_cond(em, c3[0..<2], p3[0..<2]) == "(a < x) || ((a == x) && (b < y))";
+
+  // VScan & affine & const_int_lit_node & unchecked & raw_temp & exit_checks & commit_mark
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 4};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "vw", type = 21};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "i", type = 11};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "j", type = 11};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_PLUS, a = 33, b = 34, type = 11};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_SLASH, a = 35, b = 31, type = 11};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 32, b = 36, type = 11};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 37};
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "j", type = 11, a = 30, b = 31, c = 38};
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", type = 11, a = 30, b = 31, c = 39};
+  vs: [1]ECB_VScan; vs[0] = ECB_VScan.{loop_sid = 40};
+  ECB_vscan_stmt(ns[..], 39, vs[..]);
+  ECB_vs_add_assigned(vs[..], "mut_v");
+  ECB_vs_add_assigned(vs[..], "mut_v");
+  #assert ECB_vs_is_assigned(vs[..], "mut_v");
+  #assert vs[0].idx_cnt == 1 && ECB_vs_decl_count(vs[..], "j") == 1 && !ECB_vs_is_assigned(vs[..], "j");
+  ar := vs[0].around_pool[vs[0].idx_off[0] ..< vs[0].idx_off[0] + vs[0].idx_len[0]];
+  #assert ECB_vs_counter(ns[..], vs[..], "j", ar) == 39 && ECB_vs_outer_slice(vs[..], 99).count == 0;
+  #assert ECB_vs_affine(ts[..], ns[..], 36, vs[..], ar, 60) && !ECB_vs_affine(ts[..], ns[..], 36, vs[..], ar, 65);
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 32, field_index = -2, type = 11};
+  #assert ECB_vs_affine(ts[..], ns[..], 41, vs[..], ar, 0);
+  ns[42] = AG_Node.{a = 31};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 42, type = 11};
+  #assert ECB_const_int_lit_node(ns[..], 43) == 31 && ECB_const_int_lit_node(ns[..], 32) == 0;
+
+  ECB_unchecked_set(em, 5); ECB_unchecked_set(em, 5);
+  #assert unchk[5] && st[0].unchecked_count == 1;
+  ECB_unchecked_clear(em); #assert !unchk[5] && st[0].unchecked_count == 0;
+  ECB_push_raw_temp(em, "int x;"); #assert st[0].temps_count == 1 && ECB_sc_str(em, tps[0]) == "int x;";
+
+  ns[50] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 7};
+  ns[51] = AG_Node.{kind = AG_TAG_PROC, name = "ec1", type = 1, contract_head = 50};
+  ns[52] = AG_Node.{kind = AG_TAG_PROC, name = "ec2", type = 22};
+  ns[53] = AG_Node.{kind = AG_TAG_PARAM, name = "vs", type = 23};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns[55] = AG_Node.{kind = AG_TAG_PROC, name = "ec3", type = 1, head = 53, b = 54, effects = 1};
+  #assert !ECB_has_exit_checks(em, ts[..], ns[..], 0) && ECB_has_exit_checks(em, ts[..], ns[..], 51) && ECB_has_exit_checks(em, ts[..], ns[..], 52) && ECB_has_exit_checks(em, ts[..], ns[..], 55);
+
+  em_cb := em; em_cb.check_binary = true;
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, type = 24};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, type = 25};
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, type = 11};
+  st[0].out_len = 0;
+  ECB_emit_commit_mark(em, ts[..], ns[..], 2, "r"); #assert st[0].out_len == 0;
+  ECB_emit_commit_mark(em_cb, ts[..], ns[..], 2, "r");
+  ECB_emit_commit_mark(em_cb, ts[..], ns[..], 3, "r");
+  ECB_emit_commit_mark(em_cb, ts[..], ns[..], 4, "r");
+  cm_s := cast(string)out_b[0..<st[0].out_len];
+  #assert ERT_find_from(cm_s, "if ((r).tag == 0u) coax_nc_com[3] = 1;", 0) >= 0;
+  #assert ERT_find_from(cm_s, "if ((r).tag == 1u) coax_nc_com[4] = 1;", 0) >= 0;
+  #assert ERT_find_from(cm_s, "coax_nc_com[5] = 1;", 0) >= 0;
+}
+
+
+#test "ECB scan zero-survivor sweep part 1: names, ct, elide, scc, ref_of, control, mutants, scopes, compound" {
+  ts: [28]AG_Type; ns: [80]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, bits = 64, name = "int"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, bits = 1, name = "bool"};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING, size = 16, alignment = 8, name = "string"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, bits = 8, name = "s8"};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, bits = 9, name = "s9"};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, bits = 16, name = "s16"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, bits = 17, name = "s17"};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, bits = 32, name = "s32"};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, bits = 33, name = "s33"};
+  ts[14] = AG_Type.{kind = AG_KIND_STRUCT, size = 4096, alignment = 8, name = "Big"};
+  ts[15] = AG_Type.{kind = AG_KIND_STRUCT, size = 64, alignment = 8, name = "Small"};
+  st: [1]ECB_State; out_b: [512]u8; sc_b: [8192]u8;
+  vids := [2]int.[0, -1];
+  ct_ids := [2]int.[-1, -1]; ct_l: [4]int; ct_p: [4]int; ct_loc: [4]int;
+  ef := [8]u8.[63, 1, 2, 4, 8, 16, 32, 0];
+  scc := [3]int.[1, 1, 1];
+  ms := [2]ECB_MutSite.[ECB_MutSite.{id = 5, node_id = 10, kind = 2}, ECB_MutSite.{id = 6, node_id = 10, kind = 1}];
+  mut_em: [1]u8; mut_eidx := [3]int.[0, 0, -1];
+  txl: [2]ECB_TxLocal; scs: [2]ECB_DeferScope; defs: [2]int;
+  em := ECB_Emitter.{
+    st = st[..], out_bytes = out_b[..], sc_bytes = sc_b[..], verif_ids = vids[..],
+    ct_ids = ct_ids[..], ct_list = ct_l[..], ct_part = ct_p[..], ct_local_id = ct_loc[..],
+    elide_flags = ef[..], scc_rep = scc[..], mut_sites = ms[..], mut_emitted = mut_em[..], mut_expr_idx = mut_eidx[..],
+    tx_locals = txl[..], scopes = scs[..], defer_stmts = defs[..]
+  };
+
+  // proc_name & ref_proc_name: verif_ids[0]==0, pid == verif_ids.count, sc_len advance & overflow
+  ns[0] = AG_Node.{kind = AG_TAG_PROC, name = "p0"};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "p2"};
+  em_v := em; em_v.verification = true;
+  #assert ECB_proc_name(em_v, ns[..], 0) == "coax_verification_body_0" && ECB_ref_proc_name(em_v, ns[..], 0) == "coax_verification_body_0_r";
+  #assert ECB_proc_name(em_v, ns[..], 2) == "coax_p_p2" && ECB_ref_proc_name(em_v, ns[..], 2) == "coax_pr_p2";
+  em_z := em; em_z.sc_bytes = sc_b[0..<0];
+  st[0] = ECB_State.{}; _ = ECB_proc_name(em_z, ns[..], 2); #assert st[0].overflow;
+  st[0] = ECB_State.{}; _ = ECB_ref_proc_name(em_z, ns[..], 2); #assert st[0].overflow;
+  st[0] = ECB_State.{}; _ = ECB_proc_name(em, ns[..], 2); #assert st[0].sc_len == 18;
+  st[0] = ECB_State.{}; _ = ECB_ref_proc_name(em, ns[..], 2); #assert st[0].sc_len == 20;
+
+  // ct_name: unit_part = 0 (eid >= ct_ids.count proves unit_part>=0 took split path!), cnt != local_cnt, separate caps
+  st[0] = ECB_State.{unit_part = 0};
+  #assert ECB_ct_name(em, 10) == "coax_k0" && !st[0].overflow;
+  st[0].unit_part = 1;
+  #assert ECB_ct_name(em, 20) == "coax_k0" && ECB_ct_name(em, 30) == "coax_k1" && ECB_ct_name(em, 30) == "coax_k1";
+  em_cl := em; em_cl.ct_list = ct_l[0..<1]; st[0] = ECB_State.{unit_part = 0, ct_count = 1};
+  _ = ECB_ct_name(em_cl, 99); #assert st[0].overflow;
+  em_cp := em; em_cp.ct_part = ct_p[0..<1]; st[0] = ECB_State.{unit_part = 0, ct_count = 1};
+  _ = ECB_ct_name(em_cp, 99); #assert st[0].overflow;
+  em_ci := em; em_ci.ct_local_id = ct_loc[0..<1]; st[0] = ECB_State.{unit_part = 0, ct_count = 1};
+  _ = ECB_ct_name(em_ci, 99); #assert st[0].overflow;
+  em_s := em; em_s.ct_list = ct_l[0..<1]; ct_ids[0] = -1; ct_ids[1] = -1; ct_l[0] = 0;
+  st[0] = ECB_State.{unit_part = -1};
+  #assert ECB_ct_name(em_s, 1) == "coax_k0" && ct_l[0] == 1 && !st[0].overflow;
+  _ = ECB_ct_name(em_s, 0); #assert st[0].overflow;
+  st[0] = ECB_State.{unit_part = -1};
+  _ = ECB_ct_name(em_s, 2); #assert st[0].overflow;
+  st[0] = ECB_State.{unit_part = -1};
+
+  // Elide single-bit isolation, nid==0, & vs |
+  #assert !ECB_can_elide_expr(em, 0) && !ECB_can_elide_expr(em, 7);
+  #assert ECB_can_elide_expr(em, 1) && !ECB_can_elide_assign(em, 1) && !ECB_can_elide_assert(em, 1);
+  #assert !ECB_can_elide_while_decreases(em, 1) && !ECB_can_elide_loop_invariants(em, 1) && !ECB_can_elide_call_decreases(em, 1);
+  #assert ECB_can_elide_assign(em, 2) && !ECB_can_elide_assert(em, 2);
+  #assert ECB_can_elide_assert(em, 3) && !ECB_can_elide_while_decreases(em, 3);
+  #assert ECB_can_elide_while_decreases(em, 4) && !ECB_can_elide_loop_invariants(em, 4);
+  #assert ECB_can_elide_loop_invariants(em, 5) && !ECB_can_elide_call_decreases(em, 5);
+  #assert ECB_can_elide_call_decreases(em, 6) && !ECB_can_elide_expr(em, 6);
+
+  // unsigned_int_c_type boundaries & is_temp_name len 7
+  #assert ECB_unsigned_int_c_type(ts[..], 8) == "uint8_t" && ECB_unsigned_int_c_type(ts[..], 9) == "uint16_t";
+  #assert ECB_unsigned_int_c_type(ts[..], 10) == "uint16_t" && ECB_unsigned_int_c_type(ts[..], 11) == "uint32_t";
+  #assert ECB_unsigned_int_c_type(ts[..], 12) == "uint32_t" && ECB_unsigned_int_c_type(ts[..], 13) == "uint64_t";
+  #assert ECB_is_temp_name("coax_t0") && !ECB_is_temp_name("coax_t");
+
+  // same_scc, needs_decreases_helper, ref_of_scalar_elem, ref_of_wrapper_supported
+  #assert !ECB_same_scc(em, 0, 1) && !ECB_same_scc(em, 1, 0) && !ECB_same_scc(em, 1, 3) && !ECB_same_scc(em, 3, 1);
+  #assert ECB_same_scc(em, 1, 2);
+  ns[0] = AG_Node.{kind = AG_TAG_PROC, decreases_head = 1};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, decreases_head = 1};
+  #assert !ECB_needs_decreases_helper(em, ns[..], 0) && ECB_needs_decreases_helper(em, ns[..], 1);
+  ts_c := ts; ts_c[1] = AG_Type.{kind = AG_KIND_BOOL};
+  #assert !ECB_ref_of_scalar_elem(ts_c[..], 0) && ECB_ref_of_scalar_elem(ts_c[..], 1);
+  ts_c2 := ts; ts_c2[2] = AG_Type.{kind = AG_KIND_STRING};
+  ns[1] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 2};
+  ns[0] = AG_Node.{kind = AG_TAG_PROC, type = 1, ref_of = 1};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, type = 1, ref_of = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, type = 1, ref_of = 1, flags = AG_F_FLAG2};
+  ns[5] = AG_Node.{kind = AG_TAG_PROC, type = 1, ref_of = 0};
+  ns[6] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 0};
+  ns[7] = AG_Node.{kind = AG_TAG_PROC, type = 1, ref_of = 6};
+  #assert !ECB_ref_of_wrapper_supported(ts_c2[..], ns[..], 0) && ECB_ref_of_wrapper_supported(ts_c2[..], ns[..], 3);
+  #assert !ECB_ref_of_wrapper_supported(ts[..], ns[..], 4) && !ECB_ref_of_wrapper_supported(ts[..], ns[..], 5) && !ECB_ref_of_wrapper_supported(ts[..], ns[..], 7);
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, type = 2, ref_of = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 3};
+  #assert ECB_ref_of_wrapper_supported(ts[..], ns[..], 1);
+
+  // has_mut_expr, control, mutant_is, mutant_condition, has_dot_exp_nan, list_sequenced
+  em_m := em; em_m.has_mutants = true;
+  #assert !ECB_has_mut_expr(em_m, 0) && ECB_has_mut_expr(em_m, 1) && !ECB_has_mut_expr(em_m, 3);
+  ns[0] = AG_Node.{};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_CALL};
+  #assert ECB_control(em_m, ns[..], 1);
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT};
+  #assert !ECB_control(em_m, ns[..], 1);
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_INT, effects = 1};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = ECB_TOK_MINUS, flags = AG_F_FLAG};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = ECB_TOK_BANG};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_TRY};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, head = 13};
+  #assert !ECB_control(em, ns[..], 10) && !ECB_control(em, ns[..], 11) && !ECB_control(em, ns[..], 12) && !ECB_control(em, ns[..], 14);
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 13};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IFX, b = 13};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 13};
+  #assert ECB_control(em, ns[..], 15) && ECB_control(em, ns[..], 16) && ECB_control(em, ns[..], 17);
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 13};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 1};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 1};
+  ns[20] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 10, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 13};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 20};
+  #assert ECB_control(em, ns[..], 18) && ECB_control(em, ns[..], 19) && ECB_control(em, ns[..], 22);
+  ns[21].a = 10; #assert !ECB_control(em, ns[..], 22);
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  #assert !ECB_control(em, ns[..], 18) && !ECB_control(em, ns[..], 19);
+  // mutant_is & mutant_condition: site_idx == mut_emitted.count, site 0 match, partial mismatch
+  #assert ECB_mutant_is(em_m, 1) == "(coax_nm_mutant == 6)";
+  #assert ECB_mutant_condition(em_m, 10, "c") == "((coax_nm_mutant == 5) != (c))" && mut_em[0] == 1;
+  ms2 := [2]ECB_MutSite.[ECB_MutSite.{id = 7, node_id = 10, kind = 1}, ECB_MutSite.{id = 8, node_id = 99, kind = 2}];
+  em_m2 := em_m; em_m2.mut_sites = ms2[..];
+  #assert ECB_mutant_condition(em_m2, 10, "c") == "c";
+  #assert ECB_has_dot_exp_nan(".5") && !ECB_has_dot_exp_nan("123");
+  // list_sequenced: eid=0 (with dirty ns[0]), eid=1, effects=1, 0 call + 2 nontrivial, 1 call + 1 trivial, 1 call + 2 nontrivial, 2 traps
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_BINARY, effects = 8};
+  ns[30] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 0};
+  #assert !ECB_list_sequenced(ns[..], 30, true, false, true);
+  ns[0] = AG_Node.{};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_BINARY, effects = 8};
+  #assert ECB_list_sequenced(ns[..], 1, false, false, true);
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_BINARY, effects = 1, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_BINARY, effects = 1};
+  #assert !ECB_list_sequenced(ns[..], 31, false, false, true);
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_CALL, next = 34};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  #assert !ECB_list_sequenced(ns[..], 33, false, false, true);
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_BINARY};
+  #assert ECB_list_sequenced(ns[..], 33, false, false, true);
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_BINARY, effects = 4, next = 36};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  #assert !ECB_list_sequenced(ns[..], 35, false, false, true);
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_BINARY, effects = 4};
+  #assert ECB_list_sequenced(ns[..], 35, false, false, true);
+
+  // bpf_fail_value, push_tx_local, scope_push, scope_add_defer, in_place_lit, compound_expr MINUS
+  #assert ECB_bpf_fail_value(em, ts[..], ns[..], 0) == "" && ECB_bpf_fail_value(em, ts[..], ns[..], 1) == "";
+  st[0] = ECB_State.{sc_len = 4};
+  ECB_push_tx_local(em, "x", 8, true, true);
+  ECB_push_tx_local(em, "y", 8, false, false);
+  #assert st[0].tx_local_count == 2 && txl[0].initialized && !txl[1].initialized && !st[0].overflow;
+  ECB_push_tx_local(em, "z", 8, false, false); #assert st[0].overflow;
+  st[0] = ECB_State.{sc_len = 4};
+  _ = ECB_scope_push(em, true, "txc", 0);
+  _ = ECB_scope_push(em, false, "", 0);
+  #assert !st[0].overflow && ECB_sc_str(em, scs[0].tx_ctx) == "txc" && scs[1].tx_ctx.off == 0 && scs[1].tx_ctx.len == 0;
+  _ = ECB_scope_push(em, false, "", 0); #assert st[0].overflow;
+  st[0].overflow = false;
+  ECB_scope_add_defer(em, 41); ECB_scope_add_defer(em, 42);
+  #assert !st[0].overflow && defs[0] == 41 && defs[1] == 42 && scs[1].defer_count == 2 && st[0].defer_total == 2;
+  ECB_scope_add_defer(em, 43); #assert st[0].overflow;
+  // in_place_lit & compound_expr non-elided MINUS
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 14};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 14};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 14};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 15};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 14, effects = 8};
+  #assert !ECB_in_place_lit(em, ts[..], ns[..], 0) && ECB_in_place_lit(em, ts[..], ns[..], 1);
+  #assert !ECB_in_place_lit(em, ts[..], ns[..], 40) && !ECB_in_place_lit(em, ts[..], ns[..], 41) && !ECB_in_place_lit(em, ts[..], ns[..], 42);
+  ns[0] = AG_Node.{};
+  #assert ECB_compound_expr(em, ts[..], ns[..], ECB_TOK_MINUS, "1", 8, "a", "b", false) == "coax_sub_s8(a, b, 1)";
+}
+
+#test "ECB scan zero-survivor sweep part 2: pf scanners, mentions_ident, vscan, affine, and exit/commit" {
+  ts: [28]AG_Type; ns: [110]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, size = 1, alignment = 1, name = "bool"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, size = 8, alignment = 8, bits = 64, name = "f64"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, alignment = 8, bits = 64, name = "int"};
+  ts[16] = AG_Type.{kind = AG_KIND_VIEW, elem = 11, size = 16, alignment = 8, name = "[]int"};
+  ns[95] = AG_Node.{kind = AG_TAG_FIELD, name = "cnt", type = 11};
+  ns[97] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 51};
+  ns[96] = AG_Node.{kind = AG_TAG_STRUCT, name = "InvS", type = 17, head = 95, contract_head = 97};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 96, size = 8, alignment = 8, name = "InvS"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 17, size = 16, alignment = 8, name = "[]InvS"};
+  ts[19] = AG_Type.{kind = AG_KIND_RESULT, elem = 11, sum_error = 11, size = 16, alignment = 8};
+
+  // 1. ECB_pf_collect_inner, ECB_pf_scan_caps_e, ECB_pf_scan_caps_s, ECB_expr_mentions_ident
+  inn: [32]string; ic: [1]int; cn: [16]string; ct: [16]int; cc: [1]int;
+  ns[1] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "cb1"};
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v_then"};
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "v_else"};
+  ns[4] = AG_Node.{kind = AG_TAG_STMT_IF, c = 2, d = 3};
+  ns[5] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "ek", name2 = "ev"};
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "ls"};
+  ns[7] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 1, b = 5, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 0, b = 6};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 7};
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_EXPR, name = "bogus_in", name2 = "bogus2"};
+  ECB_pf_collect_inner(ns[..], 4, inn[..], ic[..]);
+  ECB_pf_collect_inner(ns[..], 9, inn[..], ic[..]);
+  ECB_pf_collect_inner(ns[..], 10, inn[..], ic[..]);
+  #assert ic[0] == 6 && ECB_str_in_list(inn[..], ic[0], "v_then") && ECB_str_in_list(inn[..], ic[0], "v_else");
+  #assert ECB_str_in_list(inn[..], ic[0], "ev") && ECB_str_in_list(inn[..], ic[0], "ls") && ECB_str_in_list(inn[..], ic[0], "cb1");
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sid1"};
+  ECB_pf_collect_inner(ns[..], 1, inn[..], ic[..]);
+  #assert ECB_str_in_list(inn[..], ic[0], "sid1");
+
+  // pf_scan_caps_e: eid=1, constant!=0, type=0, type=1(VOID vs BOOL), inner skip, cap cap_names.count, a/b/c, CALL/ARRAY/STRUCT, bogus IDENT.head
+  ts_b1 := ts; ts_b1[1] = AG_Type.{kind = AG_KIND_BOOL}; ts_b1[0] = AG_Type.{kind = AG_KIND_BOOL};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c1", type = 1};
+  ECB_pf_scan_caps_e(ts_b1[..], ns[..], 1, inn[..], 0, cn[0..<1], ct[0..<1], cc[..]);
+  #assert cc[0] == 1 && cn[0] == "c1";
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c_over", type = 11};
+  ECB_pf_scan_caps_e(ts[..], ns[..], 11, inn[..], 0, cn[0..<1], ct[0..<1], cc[..]);
+  #assert cc[0] == 1;
+  cc[0] = 0;
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "k_con", type = 11, constant = 2};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "k_t0", type = 0};
+  ECB_pf_scan_caps_e(ts_b1[..], ns[..], 13, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 0;
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ca", type = 11};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "cb", type = 11};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "cc_v", type = 11};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 15, b = 16, c = 17};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "bogus_h", type = 0, head = 15};
+  ECB_pf_scan_caps_e(ts[..], ns[..], 12, inn[..], 0, cn[..], ct[..], cc[..]);
+  ECB_pf_scan_caps_e(ts[..], ns[..], 13, inn[..], 0, cn[..], ct[..], cc[..]);
+  ECB_pf_scan_caps_e(ts[..], ns[..], 14, inn[..], 0, cn[..], ct[..], cc[..]);
+  ECB_pf_scan_caps_e(ts[..], ns[..], 19, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 0;
+  ECB_pf_scan_caps_e(ts[..], ns[..], 18, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 3;
+  cc[0] = 0;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 15};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 1};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 1};
+  ns[22] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 14, next = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 16};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 22};
+  ECB_pf_scan_caps_e(ts[..], ns[..], 20, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 1 && cn[0] == "ca";
+  cc[0] = 0; ECB_pf_scan_caps_e(ts[..], ns[..], 21, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 1 && cn[0] == "ca";
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 14, next = 23};
+  ns[24].head = 1;
+  cc[0] = 0; ECB_pf_scan_caps_e(ts[..], ns[..], 24, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 1 && cn[0] == "cb";
+
+  // pf_scan_caps_s: sid=1, STMT_EXPR with node[1]=IDENT, ASSIGN c, PARALLEL_FOR d, decreases 2, contract 2, IF then/else, SWITCH arm d & b
+  cc[0] = 0;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "trap1", type = 11};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 15, b = 16};
+  ECB_pf_scan_caps_s(ts[..], ns[..], 25, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 2 && !ECB_str_in_list(cn[..], cc[0], "trap1");
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 17};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 1};
+  ECB_pf_scan_caps_s(ts[..], ns[..], 26, inn[..], 0, cn[..], ct[..], cc[..]);
+  ECB_pf_scan_caps_s(ts[..], ns[..], 27, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 4 && ECB_str_in_list(cn[..], cc[0], "cc_v") && ECB_str_in_list(cn[..], cc[0], "trap1");
+  cc[0] = 0;
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 15};
+  ns[29] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 14, next = 30};
+  ns[30] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 16};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c_else", type = 11};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 36};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_IF, decreases_head = 28, contract_head = 29, c = 26, d = 31};
+  ns[33] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 14, b = 10, next = 34};
+  ns[34] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 15, b = 26};
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 33};
+  ECB_pf_scan_caps_s(ts[..], ns[..], 32, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 4;
+  cc[0] = 0;
+  ECB_pf_scan_caps_s(ts[..], ns[..], 35, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 2;
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 15};
+  cc[0] = 0; ECB_pf_scan_caps_s(ts[..], ns[..], 1, inn[..], 0, cn[..], ct[..], cc[..]);
+  #assert cc[0] == 1;
+
+  // expr_mentions_ident: eid=1, constant!=0, a/b/c, CALL 2 args (ch=1), ARRAY (ch=1), bogus IDENT.head
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "mi", constant = 0};
+  #assert ECB_expr_mentions_ident(ns[..], 1, "mi");
+  ns[1].constant = 2; #assert !ECB_expr_mentions_ident(ns[..], 1, "mi");
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "other", head = 15};
+  #assert !ECB_expr_mentions_ident(ns[..], 19, "ca");
+  #assert ECB_expr_mentions_ident(ns[..], 18, "ca") && ECB_expr_mentions_ident(ns[..], 18, "cb") && ECB_expr_mentions_ident(ns[..], 18, "cc_v");
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 15};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 1};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 1};
+  #assert ECB_expr_mentions_ident(ns[..], 20, "ca") && !ECB_expr_mentions_ident(ns[..], 20, "cb") && ECB_expr_mentions_ident(ns[..], 21, "ca");
+}
+
+#test "ECB scan zero-survivor sweep part 3: VScan, affine, const_int_lit, unchecked, exit_checks, commit_mark" {
+  ts: [22]AG_Type; ns: [110]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, size = 8, bits = 64, name = "f64"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, bits = 64, name = "int"};
+  ts[16] = AG_Type.{kind = AG_KIND_VIEW, elem = 11, size = 16, alignment = 8, name = "[]int"};
+  ns[95] = AG_Node.{kind = AG_TAG_FIELD, name = "cnt", type = 11};
+  ns[97] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 51};
+  ns[96] = AG_Node.{kind = AG_TAG_STRUCT, name = "InvS", type = 17, head = 95, contract_head = 97};
+  ts[17] = AG_Type.{kind = AG_KIND_STRUCT, decl = 96, size = 8, alignment = 8, name = "InvS"};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 17, size = 16, alignment = 8, name = "[]InvS"};
+
+  // 1. VScan tables: 2 entries, re-increment, re-assign, re-set_counter, capacity overflows, save_stack fit & overflow
+  vs: [1]ECB_VScan;
+  ECB_vs_inc_decl(vs[..], "d0"); ECB_vs_inc_decl(vs[..], "d1"); ECB_vs_inc_decl(vs[..], "d0"); ECB_vs_inc_decl(vs[..], "d1");
+  #assert vs[0].decl_cnt == 2 && ECB_vs_decl_count(vs[..], "d0") == 2 && ECB_vs_decl_count(vs[..], "d1") == 2;
+  vs[0].decl_cnt = 128; ECB_vs_inc_decl(vs[..], "ov"); #assert vs[0].overflow;
+  vs[0].overflow = false;
+  ECB_vs_add_assigned(vs[..], "a0"); ECB_vs_add_assigned(vs[..], "a1"); ECB_vs_add_assigned(vs[..], "a0"); ECB_vs_add_assigned(vs[..], "a1");
+  #assert vs[0].assigned_cnt == 2 && ECB_vs_is_assigned(vs[..], "a0") && ECB_vs_is_assigned(vs[..], "a1") && !ECB_vs_is_assigned(vs[..], "a2");
+  vs[0].assigned_cnt = 128; ECB_vs_add_assigned(vs[..], "ov"); #assert vs[0].overflow;
+  vs[0].overflow = false;
+  ECB_vs_set_counter(vs[..], "c0", 10); ECB_vs_set_counter(vs[..], "c1", 20);
+  ECB_vs_set_counter(vs[..], "c0", 11); ECB_vs_set_counter(vs[..], "c1", 21);
+  #assert vs[0].counter_cnt == 2 && vs[0].counter_sids[0] == 11 && vs[0].counter_sids[1] == 21;
+  vs[0].counter_cnt = 64; ECB_vs_set_counter(vs[..], "ov", 1); #assert vs[0].overflow;
+  vs[0].overflow = false;
+  vs[0].around_used = 1022; vs[0].stack_len = 2; vs[0].stack[0] = 77; vs[0].stack[1] = 88;
+  off_ok := ECB_vs_save_stack(vs[..]);
+  #assert !vs[0].overflow && off_ok == 1022 && vs[0].around_used == 1024 && vs[0].around_pool[1022] == 77 && vs[0].around_pool[1023] == 88;
+  vs[0].around_used = 1023; off_ov := ECB_vs_save_stack(vs[..]);
+  #assert vs[0].overflow && off_ov == 0;
+
+  // 2. vscan_expr & vscan_stmt: eid=1, sid=1, idx_cnt==256, 2 indices, all child slots, BLOCK/VAR/ASSIGN/RANGE/EACH/SWITCH/IF/PFOR/EXPR
+  vs[0] = ECB_VScan.{loop_sid = 90};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INDEX};
+  vs[0].idx_cnt = 256; ECB_vscan_expr(ns[..], 1, vs[..]); #assert vs[0].overflow;
+  vs[0] = ECB_VScan.{loop_sid = 90, around_used = 3, stack_len = 1}; vs[0].stack[0] = 55;
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INDEX};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INDEX};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 1, b = 2, c = 3};
+  ECB_vscan_expr(ns[..], 4, vs[..]);
+  #assert vs[0].idx_cnt == 3 && vs[0].idx_eids[0] == 1 && vs[0].idx_eids[1] == 2 && vs[0].idx_off[0] == 3 && vs[0].idx_off[1] == 4;
+  // CALL 2 args (ch=1), ARRAY (ch=1), STRUCT 2 fields (fi=1), bogus IDENT.head
+  vs[0] = ECB_VScan.{loop_sid = 90};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 2};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 1};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 1};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, head = 2};
+  ECB_vscan_expr(ns[..], 6, vs[..]); #assert vs[0].idx_cnt == 1;
+  ECB_vscan_expr(ns[..], 7, vs[..]); #assert vs[0].idx_cnt == 2;
+  ECB_vscan_expr(ns[..], 8, vs[..]); #assert vs[0].idx_cnt == 2;
+  vs[0] = ECB_VScan.{loop_sid = 90};
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 5, next = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 2};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 1};
+  ECB_vscan_expr(ns[..], 10, vs[..]);
+  #assert vs[0].idx_cnt == 1 && vs[0].idx_eids[0] == 2;
+
+  // vscan_stmt: BLOCK 2 (ch=1), VAR, ASSIGN (c=0, c=1 IDENT, c=INDEX, a=INDEX), RANGE caps & a/b/stack_len, EACH, SWITCH, IF, PFOR, EXPR
+  vs[0] = ECB_VScan.{loop_sid = 90};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v1", a = 2};
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v0", next = 11};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 1};
+  ECB_vscan_stmt(ns[..], 12, vs[..]);
+  #assert ECB_vs_decl_count(vs[..], "v0") == 1 && ECB_vs_decl_count(vs[..], "v1") == 1 && vs[0].idx_cnt == 1;
+  vs[0] = ECB_VScan.{loop_sid = 90};
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "z_id"};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "as_id"};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 0, a = 2};
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 1, a = 3};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 2, a = 5};
+  ECB_vscan_stmt(ns[..], 13, vs[..]); ECB_vscan_stmt(ns[..], 14, vs[..]); ECB_vscan_stmt(ns[..], 15, vs[..]);
+  #assert !ECB_vs_is_assigned(vs[..], "z_id") && ECB_vs_is_assigned(vs[..], "as_id") && vs[0].idx_cnt == 3;
+  ns[0] = AG_Node.{};
+  // RANGE outer_cnt & stack_len caps + normal outer_key/off/len + a/b + stack_len restore
+  vs[0] = ECB_VScan.{outer_cnt = 64};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "rk", type = 11, a = 2, b = 3, c = 11};
+  ECB_vscan_stmt(ns[..], 16, vs[..]); #assert vs[0].overflow;
+  vs[0] = ECB_VScan.{stack_len = 64};
+  ECB_vscan_stmt(ns[..], 16, vs[..]); #assert vs[0].overflow;
+  vs[0] = ECB_VScan.{around_used = 2, stack_len = 1}; vs[0].stack[0] = 44;
+  ECB_vscan_stmt(ns[..], 16, vs[..]);
+  #assert vs[0].outer_cnt == 1 && vs[0].outer_key[0] == 16 && vs[0].outer_off[0] == 2 && vs[0].outer_len[0] == 1 && vs[0].stack_len == 1 && vs[0].idx_cnt == 3;
+  // EACH (with & without name2), SWITCH (a, arm a=1 & a=0), IF (a, b, c, d), PFOR (d), EXPR (with node[1]=INDEX)
+  vs[0] = ECB_VScan.{};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "ek1", name2 = "", a = 2, c = 11};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "ek2", name2 = "ev2", a = 5, c = 11};
+  ECB_vscan_stmt(ns[..], 17, vs[..]); ECB_vscan_stmt(ns[..], 18, vs[..]);
+  #assert ECB_vs_decl_count(vs[..], "ek1") == 1 && ECB_vs_decl_count(vs[..], "") == 0 && ECB_vs_decl_count(vs[..], "ev2") == 1 && vs[0].idx_cnt == 3;
+  vs[0] = ECB_VScan.{};
+  ns[1] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "sw_b1"};
+  ns[19] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 1, b = 11, next = 20};
+  ns[20] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 0, b = 11};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 2, head = 19};
+  ECB_vscan_stmt(ns[..], 21, vs[..]);
+  #assert ECB_vs_decl_count(vs[..], "sw_b1") == 1 && ECB_vs_decl_count(vs[..], "v1") == 2 && vs[0].idx_cnt == 3;
+  vs[0] = ECB_VScan.{};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INDEX};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 2, b = 3};
+  ECB_vscan_stmt(ns[..], 22, vs[..]); #assert vs[0].idx_cnt == 2;
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 1};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_IF, a = 2, c = 11, d = 23};
+  ECB_vscan_stmt(ns[..], 24, vs[..]); #assert vs[0].idx_cnt == 5;
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "at1"};
+  ECB_vscan_stmt(ns[..], 1, vs[..]); #assert ECB_vs_decl_count(vs[..], "at1") == 1;
+
+  // 3. invariant, counter, outer_slice, affine, const_int_lit_node, unchecked, raw_temp, exit_checks, commit_mark
+  vs[0] = ECB_VScan.{loop_sid = 50};
+  ns[50] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lp", type = 11};
+  ECB_vs_inc_decl(vs[..], "dc"); ECB_vs_add_assigned(vs[..], "ac");
+  #assert ECB_vs_invariant(ns[..], vs[..], "ok") && !ECB_vs_invariant(ns[..], vs[..], "dc") && !ECB_vs_invariant(ns[..], vs[..], "ac") && !ECB_vs_invariant(ns[..], vs[..], "lp");
+  // counter: 2 counters, csid=1, decl!=1, assigned, non-int type, missing from around
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "c_at_1", type = 11, a = 51, b = 52};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 4};
+  ns[53] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "c_f64", type = 7};
+  ECB_vs_inc_decl(vs[..], "c_at_1"); ECB_vs_set_counter(vs[..], "c_other", 50); ECB_vs_set_counter(vs[..], "c_at_1", 1);
+  ECB_vs_inc_decl(vs[..], "c_f64"); ECB_vs_set_counter(vs[..], "c_f64", 53);
+  ECB_vs_inc_decl(vs[..], "dc"); ECB_vs_set_counter(vs[..], "dc", 1);
+  ECB_vs_inc_decl(vs[..], "ac"); ECB_vs_set_counter(vs[..], "ac", 1);
+  ECB_vs_inc_decl(vs[..], "only_decl");
+  ar1 := [1]int.[1]; ar_none := [1]int.[99];
+  #assert ECB_vs_counter(ns[..], vs[..], "c_at_1", ar1[..]) == 1 && ECB_vs_counter(ns[..], vs[..], "only_decl", ar1[..]) == 0;
+  #assert ECB_vs_counter(ns[..], vs[..], "dc", ar1[..]) == 0 && ECB_vs_counter(ns[..], vs[..], "ac", ar1[..]) == 0;
+  #assert ECB_vs_counter(ns[..], vs[..], "c_f64", ar1[..]) == 0 && ECB_vs_counter(ns[..], vs[..], "c_at_1", ar_none[..]) == 0;
+  vs[0].outer_cnt = 2; vs[0].outer_key[0] = 50; vs[0].outer_off[0] = 0; vs[0].outer_len[0] = 1; vs[0].around_pool[0] = 77;
+  vs[0].outer_key[1] = 1; vs[0].outer_off[1] = 2; vs[0].outer_len[1] = 1; vs[0].around_pool[2] = 50;
+  #assert ECB_vs_outer_slice(vs[..], 50)[0] == 77 && ECB_vs_outer_slice(vs[..], 1).count == 1 && ECB_vs_outer_slice(vs[..], 1)[0] == 50;
+  // affine: eid=0 (dirty ns[0]), eid=1, asymmetric depth=63 for a vs b, constant ce=0/1/float, lp.name, SLASH/MINUS/STAR/AMP, FIELD, CALL
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  #assert !ECB_vs_affine(ts[..], ns[..], 0, vs[..], ar1[..], 0);
+  ns[0] = AG_Node.{};
+  #assert ECB_vs_affine(ts[..], ns[..], 51, vs[..], ar1[..], 64) && !ECB_vs_affine(ts[..], ns[..], 51, vs[..], ar1[..], 65);
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c_at_1", type = 11};
+  ns[100] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_PLUS, a = 51, b = 52, type = 11};
+  ns[1].a = 100; ns[1].b = 52;
+  #assert ECB_vs_affine(ts[..], ns[..], 54, vs[..], ar1[..], 62) && !ECB_vs_affine(ts[..], ns[..], 54, vs[..], ar1[..], 63);
+  ns[1].a = 51; ns[1].b = 100;
+  #assert ECB_vs_affine(ts[..], ns[..], 54, vs[..], ar1[..], 62) && !ECB_vs_affine(ts[..], ns[..], 54, vs[..], ar1[..], 63);
+  ns[1].b = 55; ns[55] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 11};
+  #assert !ECB_vs_affine(ts[..], ns[..], 54, vs[..], ar1[..], 0);
+  ns[1].b = 52; ns[1].a = 55;
+  #assert !ECB_vs_affine(ts[..], ns[..], 54, vs[..], ar1[..], 0);
+  ns[1].a = 51;
+  // constant ident: ce=0 (with dirty ns[0] == INT!), ce=1 INT (also tests eid==1 in affine!), ce=float
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  ns[56] = AG_Node.{a = 0}; ns[57] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 56, type = 11};
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 2};
+  ns[58] = AG_Node.{a = 1}; ns[59] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 58, type = 11};
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 7}; ns[61] = AG_Node.{a = 60}; ns[62] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 61, type = 11};
+  #assert !ECB_vs_affine(ts[..], ns[..], 57, vs[..], ar1[..], 0) && ECB_vs_affine(ts[..], ns[..], 1, vs[..], ar1[..], 0);
+  #assert ECB_vs_affine(ts[..], ns[..], 59, vs[..], ar1[..], 0) && !ECB_vs_affine(ts[..], ns[..], 62, vs[..], ar1[..], 0);
+  ns[0] = AG_Node.{};
+  // lp.name ident: ok, non-int lp, decl>0, assigned
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "lp", type = 11};
+  #assert ECB_vs_affine(ts[..], ns[..], 63, vs[..], ar1[..], 0);
+  ns[50].type = 7; #assert !ECB_vs_affine(ts[..], ns[..], 63, vs[..], ar1[..], 0); ns[50].type = 11;
+  ECB_vs_add_assigned(vs[..], "lp"); #assert !ECB_vs_affine(ts[..], ns[..], 63, vs[..], ar1[..], 0);
+  vs[0].assigned_cnt -= 1; ECB_vs_inc_decl(vs[..], "lp"); #assert !ECB_vs_affine(ts[..], ns[..], 63, vs[..], ar1[..], 0);
+  vs[0].decl_cnt -= 1;
+  // SLASH (b non-int, b=0, b=1, a non-affine, depth=63 vs 64), MINUS, STAR, AMP, rhs non-affine
+  ns[64] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 0};
+  ns[65] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[66] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_SLASH, a = 51, b = 65, type = 11};
+  #assert ECB_vs_affine(ts[..], ns[..], 66, vs[..], ar1[..], 63) && !ECB_vs_affine(ts[..], ns[..], 66, vs[..], ar1[..], 64);
+  ns[66].b = 64; #assert !ECB_vs_affine(ts[..], ns[..], 66, vs[..], ar1[..], 0);
+  ns[66].b = 55; #assert !ECB_vs_affine(ts[..], ns[..], 66, vs[..], ar1[..], 0);
+  ns[66].b = 65; ns[66].a = 55; #assert !ECB_vs_affine(ts[..], ns[..], 66, vs[..], ar1[..], 0);
+  ns[67] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_MINUS, a = 100, b = 65, type = 11};
+  ns[68] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_STAR, a = 51, b = 100, type = 11};
+  ns[69] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_AMP, a = 51, b = 65, type = 11};
+  #assert ECB_vs_affine(ts[..], ns[..], 67, vs[..], ar1[..], 62) && !ECB_vs_affine(ts[..], ns[..], 67, vs[..], ar1[..], 63);
+  #assert ECB_vs_affine(ts[..], ns[..], 68, vs[..], ar1[..], 62) && !ECB_vs_affine(ts[..], ns[..], 68, vs[..], ar1[..], 63);
+  #assert !ECB_vs_affine(ts[..], ns[..], 69, vs[..], ar1[..], 0);
+  ns[67].a = 51; ns[67].b = 55; #assert !ECB_vs_affine(ts[..], ns[..], 67, vs[..], ar1[..], 0);
+  ns[67].b = 65; ns[67].a = 55; #assert !ECB_vs_affine(ts[..], ns[..], 67, vs[..], ar1[..], 0);
+  // FIELD single-faults & CALL fallback
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ok_v", type = 16};
+  ns[71] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 70, field_index = -2, type = 11};
+  #assert ECB_vs_affine(ts[..], ns[..], 71, vs[..], ar1[..], 0) && !ECB_vs_affine(ts[..], ns[..], 55, vs[..], ar1[..], 0);
+  ns[71].field_index = 0; #assert !ECB_vs_affine(ts[..], ns[..], 71, vs[..], ar1[..], 0); ns[71].field_index = -2;
+  ns[70].constant = 1; #assert !ECB_vs_affine(ts[..], ns[..], 71, vs[..], ar1[..], 0); ns[70].constant = 0;
+  ns[70].type = 17; #assert !ECB_vs_affine(ts[..], ns[..], 71, vs[..], ar1[..], 0); ns[70].type = 16;
+  ns[70].name = "ac"; #assert !ECB_vs_affine(ts[..], ns[..], 71, vs[..], ar1[..], 0);
+  ns[71].a = 51; #assert !ECB_vs_affine(ts[..], ns[..], 71, vs[..], ar1[..], 0);
+
+  // const_int_lit_node: eid=0 (dirty ns[0]), eid=1 INT (with bogus constant->float!), IDENT with constant=0/1/72
+  ns[72] = AG_Node.{a = 51};
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 72};
+  #assert ECB_const_int_lit_node(ns[..], 0) == 0;
+  ns[0] = AG_Node.{kind = AG_TAG_EXPR_INT, a = 51};
+  #assert ECB_const_int_lit_node(ns[..], 0) == 0 && ECB_const_int_lit_node(ns[..], -1) == 0;
+  ns[74] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 0};
+  #assert ECB_const_int_lit_node(ns[..], 74) == 0;
+  ns[75] = AG_Node.{kind = AG_TAG_EXPR_INT, constant = 61};
+  #assert ECB_const_int_lit_node(ns[..], 75) == 75;
+  ns[0] = AG_Node.{};
+  ns[1] = AG_Node.{a = 51};
+  ns[76] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 1};
+  #assert ECB_const_int_lit_node(ns[..], 76) == 51;
+  ns[72] = AG_Node.{a = 1}; ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  ns[73] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 72};
+  #assert ECB_const_int_lit_node(ns[..], 73) == 1 && ECB_const_int_lit_node(ns[..], 1) == 1;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 72}; ns[72] = AG_Node.{a = 51};
+  #assert ECB_const_int_lit_node(ns[..], 1) == 51;
+  ns[72] = AG_Node.{a = 0}; #assert ECB_const_int_lit_node(ns[..], 1) == 0;
+  ns[72] = AG_Node.{a = 60}; #assert ECB_const_int_lit_node(ns[..], 1) == 0;
+
+  // unchecked_set, push_raw_temp, has_exit_checks, emit_commit_mark
+  st: [1]ECB_State; out_b: [256]u8; sc_b: [2048]u8; unchk: [2]bool; unchk_l: [1]int; tps: [1]ERT_Span;
+  cov := [2]int.[0, 0];
+  em := ECB_Emitter.{st = st[..], out_bytes = out_b[..], sc_bytes = sc_b[..], unchecked = unchk[..], unchecked_list = unchk_l[..], temps = tps[..], cov_ids = cov[..]};
+  ECB_unchecked_set(em, 0); #assert st[0].overflow; st[0].overflow = false;
+  ECB_unchecked_set(em, 2); #assert st[0].overflow; st[0].overflow = false;
+  ECB_unchecked_set(em, 1); #assert !st[0].overflow && unchk[1];
+  unchk[1] = false; ECB_unchecked_set(em, 1); #assert st[0].overflow; st[0].overflow = false;
+  ECB_push_raw_temp(em, "int a;"); #assert !st[0].overflow;
+  ECB_push_raw_temp(em, "int b;"); #assert st[0].overflow; st[0].overflow = false;
+  // has_exit_checks: pid=0 (dirty ns[0]), pid=1, 2 contracts, FLAG2, bpf, 2 params (2nd is []InvS!)
+  ns[80] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = 0, next = 81};
+  ns[81] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG};
+  ns[0] = AG_Node.{kind = AG_TAG_PROC, contract_head = 81};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, type = 1, contract_head = 80};
+  #assert !ECB_has_exit_checks(em, ts[..], ns[..], 0) && ECB_has_exit_checks(em, ts[..], ns[..], 1);
+  ns[0] = AG_Node.{};
+  ns[82] = AG_Node.{kind = AG_TAG_PARAM, name = "p_i", type = 11, next = 83};
+  ns[83] = AG_Node.{kind = AG_TAG_PARAM, name = "p_inv", type = 18};
+  ns[89] = AG_Node.{kind = AG_TAG_PARAM, name = "p_i2", type = 11};
+  ns[84] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns[85] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 82, b = 84};
+  ns[86] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 89, b = 84};
+  ns[87] = AG_Node.{kind = AG_TAG_PROC, type = 17, flags = AG_F_FLAG2};
+  em_bpf := em; em_bpf.opts.bpf = true;
+  #assert ECB_has_exit_checks(em, ts[..], ns[..], 85) && !ECB_has_exit_checks(em, ts[..], ns[..], 86);
+  #assert !ECB_has_exit_checks(em, ts[..], ns[..], 87) && !ECB_has_exit_checks(em_bpf, ts[..], ns[..], 85);
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, name = "only1", type = 18};
+  ns[88] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 1, b = 84, effects = 1};
+  #assert ECB_has_exit_checks(em, ts[..], ns[..], 88);
+  // emit_commit_mark: pid=0 (cov_ids[0]==0!), pid=1 (cov_ids[1]==0!), pid==cov_ids.count, cov_ids[1]==-1
+  em_cb := em; em_cb.check_binary = true;
+  ns[0] = AG_Node.{kind = AG_TAG_PROC, type = 11};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, type = 11};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, type = 11};
+  st[0].out_len = 0;
+  ECB_emit_commit_mark(em_cb, ts[..], ns[..], 0, "r"); #assert st[0].out_len == 0;
+  ECB_emit_commit_mark(em_cb, ts[..], ns[..], 2, "r"); #assert st[0].out_len == 0;
+  cov[1] = -1; ECB_emit_commit_mark(em_cb, ts[..], ns[..], 1, "r"); #assert st[0].out_len == 0;
+  cov[1] = 0; ECB_emit_commit_mark(em_cb, ts[..], ns[..], 1, "r"); #assert st[0].out_len > 0;
+}

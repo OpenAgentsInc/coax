@@ -615,7 +615,7 @@
         "cpu"
       ],
       "adopted_by": [
-        "coax/src/emit_c.cpp"
+        "coax/lib/compiler/emit/c11-driver.coax"
       ]
     },
     {

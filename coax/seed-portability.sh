@@ -30,12 +30,12 @@ compare() {  # compare ROOT: build stage0 from ROOT's seeds, emit, compare
     printf ')COAX_FP";\n'
   } > "$w/proto_runtime.inc"
   local objs=()
-  for s in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide cli-args-pass diagnostics-pass; do
+  for s in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide cli-args-pass diagnostics-pass emit-c-pass; do
     "${CC:-cc}" -std=c11 -O1 -c "bootstrap/$s.c" -o "$w/seed-$s.o" & objs+=("$w/seed-$s.o")
   done
-  "${CC:-cc}" -std=c11 -O1 -c src/host_shim.c -o "$w/host_shim.o" & objs+=("$w/host_shim.o")
+  "${CC:-cc}" -std=c11 -O2 -c src/host_shim.c -o "$w/host_shim.o" &
   wait
-  "${CXX:-c++}" -std=c++20 -O1 -w -DCOAX_BOOTSTRAP_IMPORTER -I bootstrap -I "$w" -o "$w/stage0" src/main.cpp "${objs[@]}"
+  "${CXX:-c++}" -std=c++20 -O1 -w -DCOAX_BOOTSTRAP_IMPORTER -I bootstrap -I "$w" -o "$w/stage0" src/main.cpp "$w/host_shim.o" "${objs[@]}"
   for s in "${seeds[@]}"; do
     "$w/stage0" c "lib/compiler/$s.coax" --library --header "$w/$s.h" > "$w/$s.c"
     if cmp -s "bootstrap/$s.c" "$w/$s.c" && cmp -s "bootstrap/$s.h" "$w/$s.h"; then echo "$s: matches"
@@ -59,6 +59,9 @@ compare() {  # compare ROOT: build stage0 from ROOT's seeds, emit, compare
   "$w/stage0" c lib/compiler/driver/diagnostics.coax --library --header "$w/diagnostics-pass.h" > "$w/diagnostics-pass.c"
   if cmp -s bootstrap/diagnostics-pass.c "$w/diagnostics-pass.c" && cmp -s bootstrap/diagnostics-pass.h "$w/diagnostics-pass.h"; then echo "diagnostics-pass: matches"
   else echo "diagnostics-pass: DIFFERS from what stage0 emits"; diff bootstrap/diagnostics-pass.c "$w/diagnostics-pass.c" | head -20 || true; rc=1; fi
+  "$w/stage0" c lib/compiler/emit/c11-driver.coax --library --header "$w/emit-c-pass.h" > "$w/emit-c-pass.c"
+  if cmp -s bootstrap/emit-c-pass.c "$w/emit-c-pass.c" && cmp -s bootstrap/emit-c-pass.h "$w/emit-c-pass.h"; then echo "emit-c-pass: matches"
+  else echo "emit-c-pass: DIFFERS from what stage0 emits"; diff bootstrap/emit-c-pass.c "$w/emit-c-pass.c" | head -20 || true; rc=1; fi
   # checks-c needs the native-check kernels in the final compiler. Stage0
   # remains the seed comparator; it deliberately refuses native check output.
   "$w/stage0" c lib/compiler/compiler.coax --library --header "$w/proto_importer.h" > "$w/proto_importer.c"
@@ -94,6 +97,6 @@ else
     --config "$ctx/cloudbuild.yaml" --service-account "projects/$project/serviceAccounts/oa-mvp-automation@$project.iam.gserviceaccount.com" \
     --default-buckets-behavior REGIONAL_USER_OWNED_BUCKET 2>&1)" && rc=0 || rc=$?
   if [[ $rc != 0 ]]; then printf '%s\n' "$out" >&2
-  else grep -E '^(lexer|sources|parser|checker|strict-math): |^fixed math: |^[<>] ' <<< "$out" || true; fi
+  else grep -E '^(lexer|sources|parser|checker|strict-math|emit-c-pass): |^fixed math: |^[<>] ' <<< "$out" || true; fi
   exit $rc
 fi

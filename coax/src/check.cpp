@@ -7,6 +7,7 @@
 #include "checker.h"
 #include "parser.h"
 #include "verify-pass.h"
+#include "emit-c-pass.h"
 #else
 #include "proto_importer.h"
 #endif
@@ -127,7 +128,6 @@ const char *type_name(Type t){return t->name.c_str();}
 Intrinsic find_intrinsic(Str name){return (Intrinsic)CK_intrinsic({name.data,name.count});}
 ByteIntrinsic find_byte_intrinsic(Str name){return (ByteIntrinsic)CK_byte_intrinsic({name.data,name.count});}
 namespace {
-bool is_c_keyword(Str name){return CK_c_keyword({name.data,name.count});}
 Loc checked_loc(coax_t_CK_Loc l){return {(int32_t)l.line,(int32_t)l.column,(int32_t)l.offset};}
 coax_t_CK_Loc checked_loc(coax_t_PS_Loc l){return {l.line,l.column,l.offset};}
 Str checked_string(Arena *arena,coax_string s){if(!s.count)return {};char *data=(char*)arena_alloc(arena,(size_t)s.count+1);memcpy(data,s.data,(size_t)s.count);data[s.count]=0;return {data,(int32_t)s.count};}
@@ -199,13 +199,15 @@ static inline coax_rv_t_AG_Node file_ag_nodes(const File *file) {
   if (!file || !file->check_input) return {nullptr, 0};
   return {file->check_input->ag_nodes.data(), (int64_t)file->check_input->ag_nodes.size()};
 }
-#ifndef COAX_BOOTSTRAP_IMPORTER
-static inline coax_v_t_AG_Node file_ag_nodes_mut(File *file) {
+static inline coax_v_t_AG_Node file_ag_nodes_mut(const File *file) {
   if (!file || !file->check_input) return {nullptr, 0};
   return {file->check_input->ag_nodes.data(), (int64_t)file->check_input->ag_nodes.size()};
 }
-#endif
 static inline coax_rv_t_AG_Type file_ag_types(const File *file) {
+  if (!file || !file->check_input) return {nullptr, 0};
+  return {file->check_input->ag_types.data(), (int64_t)file->check_input->ag_types.size()};
+}
+static inline coax_v_t_AG_Type file_ag_types_mut(const File *file) {
   if (!file || !file->check_input) return {nullptr, 0};
   return {file->check_input->ag_types.data(), (int64_t)file->check_input->ag_types.size()};
 }
@@ -637,9 +639,9 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
   if(input->ag_nodes.size()>1)input->ag_nodes[1].chain=state.instances;
   ag_push_file(file);
   std::vector<int64_t> ag_vis((size_t)state.type_count,0),ag_todo((size_t)state.type_count+8,0);
-  const int64_t ag_em=VRR_mark_emitted_composites({input->ag_types.data(),state.type_count},
+  const int64_t ag_em=ECD_mark_emitted_composites({input->ag_types.data(),state.type_count},
       {input->ag_nodes.data(),state.used+1},{ag_vis.data(),(int64_t)ag_vis.size()},{ag_todo.data(),(int64_t)ag_todo.size()});
-  if(ag_em!=(int64_t)g_composite_list.size()){fprintf(stderr,"coax: VRR_mark_emitted_composites lockstep mismatch (%lld vs %zu)\n",(long long)ag_em,g_composite_list.size());abort();}
+  if(ag_em!=(int64_t)g_composite_list.size()){fprintf(stderr,"coax: ECD_mark_emitted_composites lockstep mismatch (%lld vs %zu)\n",(long long)ag_em,g_composite_list.size());abort();}
   zvec<coax_t_PS_Node>().swap(input->parsed);
   zvec<coax_t_CK_Node>().swap(input->nodes);
   laps.lap("check.transfer");return true;
