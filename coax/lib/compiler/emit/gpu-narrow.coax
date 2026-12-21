@@ -1,0 +1,2700 @@
+// #authority GPU integer narrowing abstract interpreter (`NIv` + `Narrow`),
+// device primitive tables, and shared buffer/type/note helpers (R25, #34).
+#load "../ast-graph.coax";
+#load "../emit-c.coax";
+#authority;
+
+EGN_T_VOID :: 1;
+EGN_T_BOOL :: 2;
+EGN_T_F32  :: 6;
+EGN_T_F64  :: 7;
+EGN_T_INT  :: 11;
+EGN_T_U32  :: 14;
+EGN_T_U64  :: 15;
+
+EGN_TOK_EQUAL      :: cast(u32)23;
+EGN_TOK_PLUS_EQ    :: cast(u32)24;
+EGN_TOK_MINUS_EQ   :: cast(u32)25;
+EGN_TOK_STAR_EQ    :: cast(u32)26;
+EGN_TOK_SLASH_EQ   :: cast(u32)27;
+EGN_TOK_PERCENT_EQ :: cast(u32)28;
+EGN_TOK_AMP_EQ     :: cast(u32)29;
+EGN_TOK_PIPE_EQ    :: cast(u32)30;
+EGN_TOK_CARET_EQ   :: cast(u32)31;
+EGN_TOK_SHL_EQ     :: cast(u32)32;
+EGN_TOK_SHR_EQ     :: cast(u32)33;
+EGN_TOK_PLUS       :: cast(u32)34;
+EGN_TOK_MINUS      :: cast(u32)35;
+EGN_TOK_STAR       :: cast(u32)36;
+EGN_TOK_SLASH      :: cast(u32)37;
+EGN_TOK_PERCENT    :: cast(u32)38;
+EGN_TOK_AMP        :: cast(u32)39;
+EGN_TOK_PIPE       :: cast(u32)40;
+EGN_TOK_CARET      :: cast(u32)41;
+EGN_TOK_SHL        :: cast(u32)42;
+EGN_TOK_SHR        :: cast(u32)43;
+EGN_TOK_EQEQ       :: cast(u32)44;
+EGN_TOK_NOTEQ      :: cast(u32)45;
+EGN_TOK_LT         :: cast(u32)46;
+EGN_TOK_LE         :: cast(u32)47;
+EGN_TOK_GT         :: cast(u32)48;
+EGN_TOK_GE         :: cast(u32)49;
+EGN_TOK_ANDAND     :: cast(u32)50;
+EGN_TOK_OROR       :: cast(u32)51;
+EGN_TOK_BANG       :: cast(u32)52;
+
+EGN_S64_MIN :: cast,trunc(s64)cast(u64)0x8000000000000000;
+EGN_S64_MAX :: cast(s64)9223372036854775807;
+EGN_S32_MIN :: cast(s64)(-2147483648);
+EGN_S32_MAX :: cast(s64)2147483647;
+EGN_U32_MAX :: cast(s64)4294967295;
+
+EGN_WK_NONE         :: cast(u8)0;
+EGN_WK_LANE_LOOP    :: cast(u8)1;
+EGN_WK_LANE_ARRAY   :: cast(u8)2;
+EGN_WK_THREAD_LOOP  :: cast(u8)3;
+EGN_WK_THREAD_ARRAY :: cast(u8)4;
+EGN_WK_SHARED_DECL  :: cast(u8)5;
+EGN_WK_ACCUMULATOR  :: cast(u8)6;
+EGN_WK_LANE_INDEX   :: cast(u8)7;
+EGN_WK_THREAD_INDEX :: cast(u8)8;
+EGN_WK_MMA_CALL     :: cast(u8)9;
+EGN_WK_APPLE_CALL   :: cast(u8)10;
+EGN_WK_WARP_KERNEL  :: cast(u8)11;
+EGN_WK_GROUP_KERNEL :: cast(u8)12;
+
+EGN_NF_NONE    :: cast(u8)0;
+EGN_NF_S32     :: cast(u8)1;
+EGN_NF_U32     :: cast(u8)2;
+EGN_NF_VASSIGN :: cast(u8)4;
+EGN_NF_HAS_IV  :: cast(u8)8;
+
+EGN_I128 :: struct {
+  neg: bool;
+  hi: u64;
+  lo: u64;
+}
+
+EGN_NIv :: struct {
+  lo: s64 = 1;
+  hi: s64 = 0;
+  mask: u64 = 0;
+}
+
+EGN_Note :: struct {
+  loc: AG_Loc;
+  code: string;
+  category: string;
+  proc_name: string;
+  msg_off: int;
+  msg_len: int;
+}
+
+EGN_NoteState :: struct {
+  count: int;
+  byte_pos: int;
+  overflow: bool;
+}
+
+EGN_NarrowSummary :: struct {
+  any: bool;
+  guard: u64;
+  overflow: bool;
+}
+
+EGN_i128_s64 :: (x: s64) -> EGN_I128 #export_c #effects(reads, writes, traps) {
+  if x < 0 {
+    return EGN_I128.{neg = true, hi = 0, lo = sub_wrap(0, cast,trunc(u64)x)};
+  }
+  return EGN_I128.{neg = false, hi = 0, lo = cast,trunc(u64)x};
+}
+
+EGN_i128_neg :: (a: EGN_I128) -> EGN_I128 #export_c #pure {
+  if a.hi == 0 && a.lo == 0 { return EGN_I128.{}; }
+  return EGN_I128.{neg = !a.neg, hi = a.hi, lo = a.lo};
+}
+
+EGN_s64_min :: (a: s64, b: s64) -> s64 #export_c #pure {
+  return ifx a < b then a else b; // mutant: equivalent (when a == b, both branches return a)
+}
+
+EGN_s64_max :: (a: s64, b: s64) -> s64 #export_c #pure {
+  return ifx a > b then a else b; // mutant: equivalent (when a == b, both branches return a)
+}
+
+EGN_i128_mag_lt :: (a: EGN_I128, b: EGN_I128) -> bool #export_c #pure {
+  if a.hi != b.hi { return a.hi < b.hi; } // mutant: equivalent (a.hi == b.hi is excluded by the guard)
+  return a.lo < b.lo;
+}
+
+EGN_i128_lt :: (a: EGN_I128, b: EGN_I128) -> bool #export_c #pure {
+  if a.neg != b.neg { return a.neg; }
+  if a.neg { return EGN_i128_mag_lt(b, a); }
+  return EGN_i128_mag_lt(a, b);
+}
+
+EGN_i128_min :: (a: EGN_I128, b: EGN_I128) -> EGN_I128 #export_c #pure {
+  return ifx EGN_i128_lt(a, b) then a else b;
+}
+
+EGN_i128_max :: (a: EGN_I128, b: EGN_I128) -> EGN_I128 #export_c #pure {
+  return ifx EGN_i128_lt(a, b) then b else a;
+}
+
+EGN_i128_add :: (a: EGN_I128, b: EGN_I128) -> EGN_I128 #export_c #effects(reads, writes, traps) {
+  if a.neg == b.neg {
+    lo := add_wrap(a.lo, b.lo);
+    carry: u64 = ifx lo < a.lo then 1 else 0;
+    hi := add_wrap(add_wrap(a.hi, b.hi), carry);
+    return EGN_I128.{neg = a.neg && (hi != 0 || lo != 0), hi = hi, lo = lo};
+  }
+  big := a;
+  small := b;
+  if EGN_i128_mag_lt(a, b) {
+    big = b;
+    small = a;
+  }
+  lo := sub_wrap(big.lo, small.lo);
+  borrow: u64 = ifx big.lo < small.lo then 1 else 0;
+  hi := sub_wrap(sub_wrap(big.hi, small.hi), borrow);
+  return EGN_I128.{neg = big.neg && (hi != 0 || lo != 0), hi = hi, lo = lo};
+}
+
+EGN_i128_sub :: (a: EGN_I128, b: EGN_I128) -> EGN_I128 #export_c #effects(reads, writes, traps) {
+  return EGN_i128_add(a, EGN_i128_neg(b));
+}
+
+EGN_i128_mul_s64 :: (a: s64, b: s64) -> EGN_I128 #export_c #effects(reads, writes, traps) {
+  aa := EGN_i128_s64(a);
+  bb := EGN_i128_s64(b);
+  p := mul_wide(aa.lo, bb.lo);
+  return EGN_I128.{neg = (aa.neg != bb.neg) && (p.hi != 0 || p.lo != 0), hi = p.hi, lo = p.lo};
+}
+
+EGN_niv_empty :: (v: EGN_NIv) -> bool #export_c #pure { return v.lo > v.hi; }
+EGN_niv_fits_s32 :: (v: EGN_NIv) -> bool #export_c #pure { return !EGN_niv_empty(v) && v.lo >= EGN_S32_MIN && v.hi <= EGN_S32_MAX; }
+EGN_niv_fits_u32 :: (v: EGN_NIv) -> bool #export_c #pure { return !EGN_niv_empty(v) && v.lo >= 0 && v.hi <= EGN_U32_MAX; }
+EGN_niv_fits32 :: (v: EGN_NIv) -> bool #export_c #pure { return EGN_niv_fits_s32(v) || EGN_niv_fits_u32(v); }
+EGN_niv_eq :: (a: EGN_NIv, b: EGN_NIv) -> bool #export_c #pure { return a.lo == b.lo && a.hi == b.hi && a.mask == b.mask; }
+EGN_niv_full :: () -> EGN_NIv #export_c #pure { return EGN_NIv.{lo = EGN_S64_MIN, hi = EGN_S64_MAX, mask = 0}; }
+
+EGN_niv_make :: (lo: EGN_I128, hi: EGN_I128, mask: u64) -> EGN_NIv #export_c #effects(reads, writes, traps) {
+  min_b := EGN_I128.{neg = true, hi = 0, lo = 0x8000000000000000};
+  max_b := EGN_I128.{neg = false, hi = 0, lo = 0x7FFFFFFFFFFFFFFF};
+  if EGN_i128_lt(lo, min_b) || EGN_i128_lt(max_b, hi) { return EGN_niv_full(); }
+  rlo := ifx lo.neg then cast,trunc(s64)sub_wrap(0, lo.lo) else cast,trunc(s64)lo.lo;
+  rhi := ifx hi.neg then cast,trunc(s64)sub_wrap(0, hi.lo) else cast,trunc(s64)hi.lo;
+  rm := ifx rlo == EGN_S64_MIN && rhi == EGN_S64_MAX then cast(u64)0 else mask;
+  return EGN_NIv.{lo = rlo, hi = rhi, mask = rm};
+}
+
+EGN_niv_make_s64 :: (lo: s64, hi: s64, mask: u64) -> EGN_NIv #export_c #pure {
+  rm := ifx lo == EGN_S64_MIN && hi == EGN_S64_MAX then cast(u64)0 else mask;
+  return EGN_NIv.{lo = lo, hi = hi, mask = rm};
+}
+
+EGN_niv_join :: (a: EGN_NIv, b: EGN_NIv) -> EGN_NIv #export_c #pure {
+  if EGN_niv_empty(a) { return b; }
+  if EGN_niv_empty(b) { return a; }
+  return EGN_niv_make_s64(EGN_s64_min(a.lo, b.lo), EGN_s64_max(a.hi, b.hi), a.mask | b.mask);
+}
+
+EGN_niv_range :: (types: [] const AG_Type, tid: int) -> EGN_NIv #export_c #effects(reads, traps) {
+  bt := ifx tid >= 1 && tid < types.count && types[tid].kind == AG_KIND_ENUM then types[tid].elem else tid;
+  if bt < 1 || bt >= types.count || types[bt].kind != AG_KIND_INTEGER { return EGN_niv_full(); }
+  b := types[bt];
+  if b.bits >= 64 {
+    return ifx !b.is_signed then EGN_niv_make_s64(0, EGN_S64_MAX, 0) else EGN_niv_full();
+  }
+  if b.bits <= 0 { return EGN_niv_full(); }
+  if b.is_signed {
+    half := cast(s64)1 << (b.bits - 1);
+    return EGN_niv_make_s64(-half, half - 1, 0);
+  }
+  return EGN_niv_make_s64(0, (cast(s64)1 << b.bits) - 1, 0);
+}
+
+EGN_niv_binary :: (op: u32, a: EGN_NIv, b: EGN_NIv) -> EGN_NIv #export_c #effects(reads, writes, traps) {
+  if EGN_niv_empty(a) || EGN_niv_empty(b) { return EGN_NIv.{}; }
+  m := a.mask | b.mask;
+  al := EGN_i128_s64(a.lo);
+  ah := EGN_i128_s64(a.hi);
+  bl := EGN_i128_s64(b.lo);
+  bh := EGN_i128_s64(b.hi);
+  if op == EGN_TOK_PLUS {
+    return EGN_niv_make(EGN_i128_add(al, bl), EGN_i128_add(ah, bh), m);
+  }
+  if op == EGN_TOK_MINUS {
+    return EGN_niv_make(EGN_i128_sub(al, bh), EGN_i128_sub(ah, bl), m);
+  }
+  if op == EGN_TOK_STAR {
+    p0 := EGN_i128_mul_s64(a.lo, b.lo);
+    p1 := EGN_i128_mul_s64(a.lo, b.hi);
+    p2 := EGN_i128_mul_s64(a.hi, b.lo);
+    p3 := EGN_i128_mul_s64(a.hi, b.hi);
+    lo := EGN_i128_min(EGN_i128_min(p0, p1), EGN_i128_min(p2, p3));
+    hi := EGN_i128_max(EGN_i128_max(p0, p1), EGN_i128_max(p2, p3));
+    return EGN_niv_make(lo, hi, m);
+  }
+  if op == EGN_TOK_SLASH || op == EGN_TOK_PERCENT {
+    if b.lo < 0 {
+      if a.lo == EGN_S64_MIN || b.lo == EGN_S64_MIN { return EGN_niv_full(); }
+      big_a := EGN_s64_max(-a.lo, a.hi);
+      big_m := EGN_s64_max(-b.lo, b.hi);
+      if op == EGN_TOK_SLASH { return EGN_niv_make_s64(-big_a, big_a, m); }
+      rem_cap := EGN_s64_min(big_a, big_m - 1);
+      rlo := ifx a.lo >= 0 then cast(s64)0 else -rem_cap;
+      rhi := ifx a.hi <= 0 then cast(s64)0 else rem_cap;
+      return EGN_niv_make_s64(rlo, rhi, m);
+    }
+    if b.hi == 0 { return EGN_niv_make_s64(0, 0, m); }
+    r := EGN_NIv.{};
+    blo := b.lo;
+    if blo < 1 {
+      blo = 1;
+      r = EGN_niv_make_s64(0, 0, m);
+    }
+    if op == EGN_TOK_SLASH {
+      q0 := a.lo / blo;
+      q1 := a.lo / b.hi;
+      q2 := a.hi / blo;
+      q3 := a.hi / b.hi;
+      qlo := EGN_s64_min(EGN_s64_min(q0, q1), EGN_s64_min(q2, q3));
+      qhi := EGN_s64_max(EGN_s64_max(q0, q1), EGN_s64_max(q2, q3));
+      return EGN_niv_join(r, EGN_niv_make_s64(qlo, qhi, m));
+    }
+    bcap := b.hi - 1;
+    if a.lo >= 0 {
+      return EGN_niv_join(r, EGN_niv_make_s64(0, EGN_s64_min(a.hi, bcap), m));
+    }
+    if a.hi <= 0 {
+      return EGN_niv_join(r, EGN_niv_make_s64(EGN_s64_max(a.lo, -bcap), 0, m));
+    }
+    return EGN_niv_join(r, EGN_niv_make_s64(-bcap, bcap, m));
+  }
+  if op == EGN_TOK_AMP {
+    if a.lo >= 0 && b.lo >= 0 {
+      return EGN_niv_make_s64(0, EGN_s64_min(a.hi, b.hi), m);
+    }
+    if a.lo >= 0 { return EGN_niv_make_s64(0, a.hi, a.mask); }
+    if b.lo >= 0 { return EGN_niv_make_s64(0, b.hi, b.mask); }
+    return EGN_niv_full();
+  }
+  if op == EGN_TOK_SHR {
+    if b.lo < 0 || b.hi > 63 { return EGN_niv_full(); }
+    if a.lo > 0 { return EGN_niv_make_s64(a.lo >> b.hi, a.hi >> b.lo, m); } // mutant: equivalent (at a.lo == 0, 0 >> b.hi == 0 == 0 >> b.lo)
+    rhi := ifx a.hi > 0 then (a.hi >> b.lo) else (a.hi >> b.hi); // mutant: equivalent (at a.hi == 0, 0 >> b.lo == 0 == 0 >> b.hi)
+    return EGN_niv_make_s64(a.lo >> b.lo, rhi, m);
+  }
+  return EGN_niv_full();
+}
+
+EGN_put_str :: (buf: []u8, pos: int, s: string) -> int #export_c #effects(reads, writes, traps) {
+  if pos < 0 || pos + s.count > buf.count { return -1; }
+  for i: 0..<s.count { buf[pos + i] = s[i]; }
+  return pos + s.count;
+}
+
+EGN_put2 :: (buf: []u8, pos: int, a: string, b: string) -> int #export_c #effects(reads, writes, traps) {
+  return EGN_put_str(buf, EGN_put_str(buf, pos, a), b);
+}
+
+EGN_put3 :: (buf: []u8, pos: int, a: string, b: string, c: string) -> int #export_c #effects(reads, writes, traps) {
+  return EGN_put_str(buf, EGN_put2(buf, pos, a, b), c);
+}
+
+EGN_put_bytes :: (buf: []u8, pos: int, src: [] const u8, off: int, cnt: int) -> int #export_c #effects(reads, writes, traps) {
+  if pos < 0 || off < 0 || cnt < 0 || off + cnt > src.count || pos + cnt > buf.count { return -1; }
+  for i: 0..<cnt { buf[pos + i] = src[off + i]; }
+  return pos + cnt;
+}
+
+EGN_put_indent :: (buf: []u8, pos: int, indent: int) -> int #export_c #effects(reads, writes, traps) {
+  n := indent * 2;
+  if pos < 0 || n < 0 || pos + n > buf.count { return -1; }
+  for i: 0..<n { buf[pos + i] = 32; }
+  return pos + n;
+}
+
+EGN_put_u64 :: (buf: []u8, pos: int, v: u64) -> int #export_c #effects(reads, writes, traps) {
+  if pos < 0 { return -1; }
+  if v == 0 { return EGN_put_str(buf, pos, "0"); }
+  tmp: [24]u8;
+  n := 0;
+  cur := v;
+  while cur > 0 {
+    tmp[n] = cast,trunc(u8)(48 + (cur % 10));
+    cur = cur / 10;
+    n += 1;
+  }
+  if pos + n > buf.count { return -1; }
+  for i: 0..<n { buf[pos + i] = tmp[n - 1 - i]; }
+  return pos + n;
+}
+
+EGN_put_s64 :: (buf: []u8, pos: int, v: s64) -> int #export_c #effects(reads, writes, traps) {
+  if v < 0 {
+    return EGN_put_u64(buf, EGN_put_str(buf, pos, "-"), sub_wrap(0, cast,trunc(u64)v));
+  }
+  return EGN_put_u64(buf, pos, cast,trunc(u64)v);
+}
+
+EGN_push_note :: (
+  notes: []EGN_Note,
+  nbuf: []u8,
+  nst: []EGN_NoteState,
+  loc: AG_Loc,
+  code: string,
+  cat: string,
+  pname: string,
+  p1: string,
+  p2: string,
+  p3: string
+) #export_c #effects(reads, writes, traps) {
+  if nst[0].overflow { return; }
+  if nst[0].count >= notes.count { nst[0].overflow = true; return; }
+  start := nst[0].byte_pos;
+  endp := EGN_put3(nbuf, start, p1, p2, p3);
+  if endp < 0 { nst[0].overflow = true; return; }
+  notes[nst[0].count] = EGN_Note.{
+    loc = loc,
+    code = code,
+    category = cat,
+    proc_name = pname,
+    msg_off = start,
+    msg_len = endp - start
+  };
+  nst[0].count += 1;
+  nst[0].byte_pos = endp;
+}
+
+EGN_put_tag :: (types: [] const AG_Type, tid: int, buf: []u8, pos: int) -> int #export_c #effects(reads, writes, traps) {
+  pt := AG_physical_type(types, tid);
+  if pt == 0 { return EGN_put_str(buf, pos, "void"); }
+  t := types[pt];
+  if t.kind == AG_KIND_INTEGER {
+    return EGN_put_str(buf, pos, ifx pt == EGN_T_INT then "s64" else t.name);
+  }
+  if t.kind == AG_KIND_FLOATING { return EGN_put_str(buf, pos, t.name); }
+  if t.kind == AG_KIND_BOOL { return EGN_put_str(buf, pos, "bool"); }
+  if t.kind == AG_KIND_ARRAY {
+    cur := EGN_put_str(buf, EGN_put_s64(buf, EGN_put_str(buf, pos, "a"), t.length), "_");
+    return EGN_put_tag(types, t.elem, buf, cur);
+  }
+  if t.kind == AG_KIND_VIEW {
+    cur := EGN_put_str(buf, pos, ifx t.length == 1 then "rv_" else "v_");
+    return EGN_put_tag(types, t.elem, buf, cur);
+  }
+  return EGN_put_str(buf, pos, "void");
+}
+
+EGN_put_c_type :: (types: [] const AG_Type, tid: int, metal: bool, buf: []u8, pos: int) -> int #export_c #effects(reads, writes, traps) {
+  pt := AG_physical_type(types, tid);
+  if pt == 0 || types[pt].kind == AG_KIND_VOID { return EGN_put_str(buf, pos, "void"); }
+  t := types[pt];
+  if t.kind == AG_KIND_INTEGER {
+    cur := EGN_put_str(buf, pos, ifx t.is_signed then "int" else "uint");
+    return EGN_put_str(buf, EGN_put_s64(buf, cur, t.bits), "_t");
+  }
+  if t.kind == AG_KIND_FLOATING {
+    if t.bits == 32 { return EGN_put_str(buf, pos, "float"); }
+    return EGN_put_str(buf, pos, ifx metal then "coax_ff" else "double");
+  }
+  if t.kind == AG_KIND_BOOL { return EGN_put_str(buf, pos, "bool"); }
+  return EGN_put_tag(types, pt, buf, EGN_put_str(buf, pos, "coax_"));
+}
+
+EGN_unsigned_int_c_type :: (types: [] const AG_Type, tid: int) -> string #export_c #effects(reads, traps) {
+  pt := AG_physical_type(types, tid);
+  if pt != 0 {
+    if types[pt].bits == 8 { return "uint8_t"; }
+    if types[pt].bits == 16 { return "uint16_t"; }
+    if types[pt].bits == 32 { return "uint32_t"; }
+  }
+  return "uint64_t";
+}
+
+EGN_put_int_tag :: (types: [] const AG_Type, tid: int, buf: []u8, pos: int) -> int #export_c #effects(reads, writes, traps) {
+  pt := AG_physical_type(types, tid);
+  if pt == 0 { return EGN_put_str(buf, pos, "s64"); }
+  t := types[pt];
+  return EGN_put_s64(buf, EGN_put_str(buf, pos, ifx t.is_signed then "s" else "u"), t.bits);
+}
+
+EGN_put_int_text :: (types: [] const AG_Type, tid: int, bits: u64, metal: bool, buf: []u8, pos: int) -> int #export_c #effects(reads, writes, traps) {
+  pt := AG_physical_type(types, tid);
+  if pt == 0 { return EGN_put_str(buf, pos, "0"); }
+  t := types[pt];
+  if t.is_signed {
+    v := cast,trunc(s64)bits;
+    plain := pt == EGN_T_INT && tid == pt;
+    cur := pos;
+    if !plain {
+      cur = EGN_put_str(buf, EGN_put_c_type(types, tid, metal, buf, EGN_put_str(buf, cur, "((")), ")");
+    }
+    if v == EGN_S64_MIN {
+      cur = EGN_put_str(buf, cur, "INT64_MIN");
+    } else {
+      cur = EGN_put_str(buf, EGN_put_s64(buf, EGN_put_str(buf, cur, "INT64_C("), v), ")");
+    }
+    return ifx plain then cur else EGN_put_str(buf, cur, ")");
+  }
+  plain_u := pt == EGN_T_U64 && tid == pt;
+  cur := pos;
+  if !plain_u {
+    cur = EGN_put_str(buf, EGN_put_c_type(types, tid, metal, buf, EGN_put_str(buf, cur, "((")), ")");
+  }
+  cur = EGN_put_str(buf, EGN_put_u64(buf, EGN_put_str(buf, cur, "UINT64_C("), bits), ")");
+  return ifx plain_u then cur else EGN_put_str(buf, cur, ")");
+}
+
+EGN_str_in :: (arr: [] const string, s: string) -> bool #effects(reads, traps) {
+  for x: arr { if x == s { return true; } }
+  return false;
+}
+
+EGN_is_mma_name :: (name: string) -> bool #export_c #effects(reads) {
+  return name == "cu_mma_bf16_16x8x16";
+}
+
+EGN_is_shfl_name :: (name: string) -> bool #export_c #effects(reads, traps) {
+  arr := [6]string.[
+    "cu_shfl_xor_f32", "cu_shfl_xor_s32", "cu_shfl_sync_f32",
+    "cu_shfl_sync_s32", "cu_match_any_sync", "cu_ballot_sync"
+  ];
+  return EGN_str_in(arr[..], name);
+}
+
+EGN_is_cu_ldg_name :: (name: string) -> bool #export_c #effects(reads, traps) {
+  arr := [3]string.["cu_ldg_u32x4", "cu_ldg_cs_u32x4", "cu_ldg_last_u32x4"];
+  return EGN_str_in(arr[..], name);
+}
+
+EGN_is_cu_name :: (name: string) -> bool #export_c #effects(reads, traps) {
+  if EGN_is_mma_name(name) || EGN_is_shfl_name(name) || EGN_is_cu_ldg_name(name) { return true; }
+  arr := [5]string.["cu_dp4a", "cu_ffs", "cu_popc", "cu_f16_to_f32", "cu_f16_pair_to_f32"];
+  return EGN_str_in(arr[..], name);
+}
+
+EGN_is_vec4_load_name :: (name: string) -> bool #export_c #effects(reads, traps) {
+  return EGN_is_cu_ldg_name(name) || name == "am_load_u32x4";
+}
+
+EGN_apple_kind :: (name: string) -> int #export_c #effects(reads, traps) {
+  arr := [25]string.[
+    "am_sg_mma_64x32x32", "am_sg_spill_64x32", "am_matmul_bf16", "am_matmul_iq4",
+    "am_sg_zero_64x32", "am_sg_mma_f16_64x32x32", "am_matmul_iq4_bf16", "am_matmul_bf16_x16",
+    "am_matmul_iq4s_bf16", "am_matmul_q8s_bf16", "am_matmul_q4k_bf16", "am_matmul_q6k_bf16",
+    "am_matmul_q4s4_bf16", "am_matmul_q6s4_bf16", "am_matmul_i8_i4_gk32", "am_matmul_i8_ui4_gk32",
+    "am_matmul_i8_i4_gk128", "am_matmul_i8_ui4_gk128", "am_matmul_i8_i8_gk32", "am_matmul_i8_i8_gk128",
+    "am_moe_matmul_i8_i4", "am_moe_matmul_i8_ui4", "am_matmul_f16_tile", "am_matmul_bf16_tile",
+    "am_grid_barrier"
+  ];
+  for x, i: arr { if x == name { return i + 1; } }
+  return 0;
+}
+
+EGN_is_apple_matmul_kind :: (kind: int) -> bool #export_c #pure {
+  return kind == 3 || kind == 4 || kind >= 7;
+}
+
+EGN_am_tg_prim_size :: (name: string) -> int #export_c #effects(reads, traps) {
+  names := [40]string.[
+    "am_attn_scores_m4", "am_flash_attn_m4", "am_attn_values_m4", "am_kv_attn_gqa3_split_nb",
+    "am_dot_q8_mma32_nb", "am_kv_attn_gqa_1pass_nb", "am_kv_attn_gqa_1pass", "am_dot_q4s_mma32_nb",
+    "am_kv_attn_gqa3_split", "am_ctrl_up_apply_gf_batch", "am_topk64_s1", "am_topk64_s2",
+    "am_dot_f16_tg_write", "am_dot_f16_tg_write_rms", "am_rmsnorm_f32", "am_ctrl_up_apply_f16",
+    "am_mix_fused", "am_mix_fused_nb", "am_mix_batch_f32", "am_attn_gqa_1pass",
+    "am_ctrl_up_apply_gf_rm_nb", "am_moe_plan_nb", "am_moe_gu_iq4_tg", "am_moe_gu_iq4s_tg",
+    "am_moe_down_iq4_tg", "am_moe_down_iq4s_tg", "am_moe_gu_iq4_nb", "am_moe_gu_iq4s_nb",
+    "am_moe_down_iq4_nb", "am_moe_down_iq4s_nb", "am_moe_down_p1_iq4s_nb", "am_dspark_fold_logits_s1",
+    "am_dot_q4s_small_nb", "am_dot_q8s_small_nb", "am_dot_q4s_1row_tg", "am_dot_q8s_1row_tg",
+    "am_ctrl_up_apply_gf_rm_norm", "am_moe_gu_q4_tg", "am_moe_gu_q4s_tg", "am_moe_gu_q8s_tg"
+  ];
+  sizes := [40]int.[
+    7680, 6528, 4096, 4096, 2560, 2336, 1536, 1280,
+    1056, 1024, 656, 656, 640, 640, 640, 640,
+    640, 640, 640, 640, 544, 512, 260, 260,
+    256, 256, 256, 256, 256, 256, 256, 96,
+    40, 40, 16, 16, 4, 4, 4, 4
+  ];
+  for x, i: names { if x == name { return sizes[i]; } }
+  return 0;
+}
+
+EGN_is_device_name :: (name: string) -> bool #export_c #effects(reads, traps) {
+  if EGN_is_cu_name(name) || EGN_apple_kind(name) != 0 || EGN_am_tg_prim_size(name) != 0 { return true; }
+  extra := [38]string.[
+    "am_load_u32x4", "am_dot_s8x4", "am_dot_s8x4_u4_pair", "am_dot_s8x4_i4_pair",
+    "am_simd_xor_f32", "am_simd_xor_s32", "am_situ_batch_bf16", "am_moe_gather_bf16",
+    "am_moe_sum_gather", "am_ctrl_up_apply_gf", "am_ctrl_up_apply_gf_norm", "am_router_top8",
+    "am_conv_kv_both", "am_dot_q4_conv_2_write", "am_dot_q4_2_write_ex", "am_dot_q4s_2_write_ex",
+    "am_dot_q4s_conv_2_write", "am_dot_q4s_qrgkv_sdyn", "am_moe_down_q4_tg", "am_moe_down_q4s_tg",
+    "am_dot_q4_qrgkv", "am_dot_q4s_2_write_nb", "am_dot_q4s_8row_nb", "am_dot_q4s_qrgkv_sdyn_nb",
+    "am_dot_q4s_conv_nb", "am_moe_gu_q4s_nb", "am_moe_down_q4s_nb", "am_moe_down_p1_q4s_nb",
+    "am_conv_commit_nb", "am_dot_q8s_2_write_ex", "am_dot_q8s_conv_2_write", "am_dot_q8s_qrgkv_sdyn",
+    "am_moe_down_q8s_tg", "am_dot_q8s_2_write_nb", "am_dot_q8s_qrgkv_sdyn_nb", "am_dot_q8s_conv_nb",
+    "am_moe_gu_q8s_nb", "am_moe_down_q8s_nb"
+  ];
+  return EGN_str_in(extra[..], name);
+}
+
+EGN_prim_view_arg_readonly :: (name: string, k: int) -> bool #export_c #effects(reads, traps) {
+  if EGN_is_vec4_load_name(name) { return k == 0; }
+  if EGN_is_mma_name(name) { return k == 0 || k == 1; }
+  ak := EGN_apple_kind(name);
+  if ak == 3 || ak == 4 || ak == 7 || ak == 8 || (ak >= 11 && ak <= 14) { return k == 8 || k == 9; }
+  if ak == 9 || ak == 10 { return k >= 8 && k <= 10; }
+  if ak >= 15 && ak <= 18 { return k >= 8 && k <= 13; }
+  if ak == 19 || ak == 20 { return k >= 8 && k <= 11; }
+  if ak == 21 || ak == 22 { return k >= 11 && k <= 16; }
+  if ak == 23 || ak == 24 { return k == 13 || k == 14; }
+  return false;
+}
+
+EGN_const_expr_id :: (nodes: [] const AG_Node, eid: int) -> int #export_c #effects(reads, traps) {
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_IDENT && e.constant != 0 {
+    ce := nodes[e.constant].a;
+    return ifx nodes[ce].kind == AG_TAG_EXPR_INT then ce else 0;
+  }
+  return ifx e.kind == AG_TAG_EXPR_INT then eid else 0;
+}
+
+EGN_const_int :: (nodes: [] const AG_Node, eid: int) -> s64 #export_c #effects(reads, traps) {
+  cid := EGN_const_expr_id(nodes, eid);
+  return ifx cid != 0 then cast,trunc(s64)nodes[cid].value else -1;
+}
+
+EGN_stmt_target :: (s: AG_Node) -> int #export_c #pure {
+  return ifx s.kind == AG_TAG_STMT_ASSIGN then s.c else 0;
+}
+
+EGN_stmt_then :: (s: AG_Node) -> int #export_c #pure {
+  if s.kind == AG_TAG_STMT_IF || s.kind == AG_TAG_STMT_WHILE || s.kind == AG_TAG_STMT_RANGE || s.kind == AG_TAG_STMT_EACH || s.kind == AG_TAG_STMT_DEFER {
+    return s.c;
+  }
+  return 0;
+}
+
+EGN_NarCtx :: struct {
+  nparams: int;
+  param_names: [128]string;
+  param_types: [128]int;
+  param_assigned: [128]bool;
+  scope_names: [128]string;
+  scope_stmts: [128]int;
+  scope_sp: int;
+  loop_stack: [32]int;
+  loop_sp: int;
+  locals: [256]int;
+  local_depth: [256]int;
+  nlocals: int;
+  asgn_stmt: [512]int;
+  asgn_owner: [512]int;
+  asgn_off: [512]int;
+  asgn_len: [512]int;
+  nasgn: int;
+  around_pool: [2048]int;
+  naround: int;
+  frames: [256]EGN_NIv;
+  nframes: int;
+  recording: bool;
+  any_iv: bool;
+}
+
+EGN_is_int_local :: (nodes: [] const AG_Node, sid: int) -> bool #effects(reads, traps) {
+  s := nodes[sid];
+  return (s.kind == AG_TAG_STMT_VAR || s.kind == AG_TAG_STMT_RANGE) && s.type == EGN_T_INT;
+}
+
+EGN_nar_declare :: (types: [] const AG_Type, nodes: [] const AG_Node, ctx: []EGN_NarCtx, nm: string, sid: int) #effects(reads, writes, traps) {
+  s := nodes[sid];
+  is_view := s.kind == AG_TAG_STMT_VAR && types[s.type].kind == AG_KIND_VIEW;
+  tracked := ifx EGN_is_int_local(nodes, sid) || is_view then sid else 0;
+  ctx[0].scope_names[ctx[0].scope_sp] = nm;
+  ctx[0].scope_stmts[ctx[0].scope_sp] = tracked;
+  ctx[0].scope_sp += 1;
+}
+
+EGN_nar_resolve_expr :: (
+  nodes: [] const AG_Node,
+  eid: int,
+  ctx: []EGN_NarCtx,
+  res_kind: []u8,
+  res_target: []int
+) #effects(reads, writes, traps) {
+  if eid == 0 { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_IDENT && e.constant == 0 {
+    found := false;
+    for si: 0..<ctx[0].scope_sp {
+      idx := ctx[0].scope_sp - 1 - si;
+      if ctx[0].scope_names[idx] == e.name {
+        found = true;
+        st := ctx[0].scope_stmts[idx];
+        if st != 0 {
+          res_kind[eid] = ifx EGN_is_int_local(nodes, st) then cast(u8)1 else cast(u8)2;
+          res_target[eid] = st;
+        }
+        break;
+      }
+    }
+    if !found {
+      for pi: 0..<ctx[0].nparams {
+        if ctx[0].param_names[pi] == e.name {
+          res_kind[eid] = 3;
+          res_target[eid] = pi;
+          break;
+        }
+      }
+    }
+  }
+  EGN_nar_resolve_expr(nodes, e.a, ctx, res_kind, res_target);
+  EGN_nar_resolve_expr(nodes, e.b, ctx, res_kind, res_target);
+  EGN_nar_resolve_expr(nodes, e.c, ctx, res_kind, res_target);
+  cur := e.head;
+  while cur != 0 {
+    EGN_nar_resolve_expr(nodes, cur, ctx, res_kind, res_target);
+    cur = nodes[cur].next;
+  }
+}
+
+EGN_nar_resolve_stmt :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  sid: int,
+  ctx: []EGN_NarCtx,
+  res_kind: []u8,
+  res_target: []int,
+  nflags: []u8
+) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_BLOCK {
+    mark := ctx[0].scope_sp;
+    cur := s.head;
+    while cur != 0 {
+      EGN_nar_resolve_stmt(types, nodes, cur, ctx, res_kind, res_target, nflags);
+      cur = nodes[cur].next;
+    }
+    ctx[0].scope_sp = mark;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_VAR {
+    EGN_nar_resolve_expr(nodes, s.a, ctx, res_kind, res_target);
+    EGN_nar_declare(types, nodes, ctx, s.name, sid);
+    if EGN_is_int_local(nodes, sid) {
+      ctx[0].locals[ctx[0].nlocals] = sid;
+      ctx[0].local_depth[ctx[0].nlocals] = ctx[0].loop_sp;
+      ctx[0].nlocals += 1;
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    EGN_nar_resolve_expr(nodes, s.c, ctx, res_kind, res_target);
+    EGN_nar_resolve_expr(nodes, s.a, ctx, res_kind, res_target);
+    if nodes[s.c].kind == AG_TAG_EXPR_IDENT {
+      rk := res_kind[s.c];
+      rt := res_target[s.c];
+      if rk == 1 {
+        for li: 0..<ctx[0].nlocals {
+          if ctx[0].locals[li] == rt {
+            lsp := ctx[0].loop_sp;
+            ai := ctx[0].nasgn;
+            ctx[0].asgn_stmt[ai] = sid;
+            ctx[0].asgn_owner[ai] = li;
+            ctx[0].asgn_off[ai] = ctx[0].naround;
+            ctx[0].asgn_len[ai] = lsp;
+            for k: 0..<lsp { ctx[0].around_pool[ctx[0].naround + k] = ctx[0].loop_stack[k]; }
+            ctx[0].naround += lsp;
+            ctx[0].nasgn += 1;
+            break;
+          }
+        }
+      } else if rk == 3 {
+        ctx[0].param_assigned[rt] = true;
+      } else if rk == 2 {
+        nflags[rt] = nflags[rt] | EGN_NF_VASSIGN;
+      }
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_RANGE {
+    EGN_nar_resolve_expr(nodes, s.a, ctx, res_kind, res_target);
+    EGN_nar_resolve_expr(nodes, s.b, ctx, res_kind, res_target);
+    mark := ctx[0].scope_sp;
+    EGN_nar_declare(types, nodes, ctx, s.name, sid);
+    if EGN_is_int_local(nodes, sid) {
+      ctx[0].locals[ctx[0].nlocals] = sid;
+      ctx[0].nlocals += 1;
+    }
+    ctx[0].loop_stack[ctx[0].loop_sp] = sid;
+    ctx[0].loop_sp += 1;
+    EGN_nar_resolve_stmt(types, nodes, s.c, ctx, res_kind, res_target, nflags);
+    ctx[0].loop_sp -= 1;
+    ctx[0].scope_sp = mark;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_EACH {
+    EGN_nar_resolve_expr(nodes, s.a, ctx, res_kind, res_target);
+    mark := ctx[0].scope_sp;
+    EGN_nar_declare(types, nodes, ctx, s.name, 0);
+    if s.name2 != "" { EGN_nar_declare(types, nodes, ctx, s.name2, 0); }
+    ctx[0].loop_stack[ctx[0].loop_sp] = sid;
+    ctx[0].loop_sp += 1;
+    EGN_nar_resolve_stmt(types, nodes, s.c, ctx, res_kind, res_target, nflags);
+    ctx[0].loop_sp -= 1;
+    ctx[0].scope_sp = mark;
+    return;
+  }
+  EGN_nar_resolve_expr(nodes, s.a, ctx, res_kind, res_target);
+  EGN_nar_resolve_expr(nodes, s.b, ctx, res_kind, res_target);
+  EGN_nar_resolve_stmt(types, nodes, EGN_stmt_then(s), ctx, res_kind, res_target, nflags);
+  if s.kind == AG_TAG_STMT_IF { EGN_nar_resolve_stmt(types, nodes, s.d, ctx, res_kind, res_target, nflags); }
+}
+
+EGN_nar_mark_callee :: (nodes: [] const AG_Node, eid: int, pnames: [] const string, np: int, callee_pidx: []s32) #effects(reads, writes, traps) {
+  if eid == 0 { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_IDENT {
+    for i: 0..<np {
+      if pnames[i] == e.name {
+        callee_pidx[eid] = cast,trunc(s32)i;
+        break;
+      }
+    }
+  }
+  EGN_nar_mark_callee(nodes, e.a, pnames, np, callee_pidx);
+  EGN_nar_mark_callee(nodes, e.b, pnames, np, callee_pidx);
+  EGN_nar_mark_callee(nodes, e.c, pnames, np, callee_pidx);
+  cur := e.head;
+  while cur != 0 {
+    EGN_nar_mark_callee(nodes, cur, pnames, np, callee_pidx);
+    cur = nodes[cur].next;
+  }
+}
+
+EGN_nar_param_iv :: (types: [] const AG_Type, ctx: [] const EGN_NarCtx, i: int) -> EGN_NIv #effects(reads, traps) {
+  tid := ctx[0].param_types[i];
+  if tid != EGN_T_INT { return EGN_niv_range(types, tid); }
+  if ctx[0].param_assigned[i] { return EGN_niv_full(); }
+  if i == 0 { return EGN_niv_make_s64(0, EM_NARROW_BOUND - 1, 1); }
+  if i >= 63 { return EGN_niv_full(); }
+  return EGN_niv_make_s64(0, EM_NARROW_BOUND, cast(u64)1 << cast(u64)i);
+}
+
+EGN_nar_eval_children :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  eid: int,
+  ctx: []EGN_NarCtx,
+  res_kind: [] const u8,
+  res_target: [] const int,
+  callee_pidx: []s32,
+  node_iv: []EGN_NIv,
+  nflags: []u8
+) #effects(reads, writes, traps) {
+  e := nodes[eid];
+  _ = EGN_nar_eval(types, nodes, e.a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+  _ = EGN_nar_eval(types, nodes, e.b, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+  _ = EGN_nar_eval(types, nodes, e.c, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+  cur := e.head;
+  while cur != 0 {
+    _ = EGN_nar_eval(types, nodes, cur, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    cur = nodes[cur].next;
+  }
+}
+
+EGN_nar_eval :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  eid: int,
+  ctx: []EGN_NarCtx,
+  res_kind: [] const u8,
+  res_target: [] const int,
+  callee_pidx: []s32,
+  node_iv: []EGN_NIv,
+  nflags: []u8
+) -> EGN_NIv #effects(reads, writes, traps) {
+  if eid == 0 { return EGN_niv_full(); }
+  e := nodes[eid];
+  if types[e.type].kind != AG_KIND_INTEGER {
+    EGN_nar_eval_children(types, nodes, eid, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    return EGN_niv_full();
+  }
+  r := EGN_niv_full();
+  if e.type != EGN_T_INT {
+    EGN_nar_eval_children(types, nodes, eid, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    if e.kind == AG_TAG_EXPR_INT {
+      iv_v := cast,trunc(s64)e.value;
+      r = EGN_niv_make_s64(iv_v, iv_v, 0);
+    } else {
+      r = EGN_niv_range(types, e.type);
+    }
+  } else if e.kind == AG_TAG_EXPR_INT {
+    iv_v := cast,trunc(s64)e.value;
+    r = EGN_niv_make_s64(iv_v, iv_v, 0);
+  } else if e.kind == AG_TAG_EXPR_IDENT {
+    if e.constant != 0 {
+      ce := nodes[e.constant].a;
+      if nodes[ce].kind == AG_TAG_EXPR_INT {
+        cv := cast,trunc(s64)nodes[ce].value;
+        r = EGN_niv_make_s64(cv, cv, 0);
+      }
+    } else if res_kind[eid] == 1 {
+      r = node_iv[res_target[eid]];
+    } else if ctx[0].nframes > 0 {
+      fi := ctx[0].nframes - 1;
+      cp := cast(int)callee_pidx[eid];
+      if cp >= 0 {
+        r = ctx[0].frames[fi * 64 + cp];
+      }
+    } else if res_kind[eid] == 3 {
+      r = EGN_nar_param_iv(types, ctx[..], res_target[eid]);
+    }
+  } else if e.kind == AG_TAG_EXPR_CALL {
+    args: [64]EGN_NIv;
+    nargs := 0;
+    cur := e.head;
+    while cur != 0 {
+      args[nargs] = EGN_nar_eval(types, nodes, cur, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+      nargs += 1;
+      cur = nodes[cur].next;
+    }
+    f := e.proc;
+    if !AG_has_flag(nodes[f].flags, AG_F_FLAG2) && ctx[0].nframes < 4 {
+      rs := nodes[nodes[f].b].head;
+      if nodes[rs].kind == AG_TAG_STMT_RETURN && nodes[rs].next == 0 && nodes[nodes[rs].a].type == EGN_T_INT {
+        fp_names: [64]string;
+        nfp := 0;
+        pc := nodes[f].head;
+        while pc != 0 {
+          fp_names[nfp] = nodes[pc].name;
+          nfp += 1;
+          pc = nodes[pc].next;
+        }
+        if nfp == nargs {
+          EGN_nar_mark_callee(nodes, nodes[rs].a, fp_names[..], nfp, callee_pidx);
+          fi := ctx[0].nframes;
+          for k: 0..<nargs { ctx[0].frames[fi * 64 + k] = args[k]; }
+          ctx[0].nframes += 1;
+          saved_rec := ctx[0].recording;
+          ctx[0].recording = false;
+          r = EGN_nar_eval(types, nodes, nodes[rs].a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+          ctx[0].recording = saved_rec;
+          ctx[0].nframes -= 1;
+        }
+      }
+    }
+  } else if e.kind == AG_TAG_EXPR_BINARY {
+    la := EGN_nar_eval(types, nodes, e.a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    rb := EGN_nar_eval(types, nodes, e.b, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    r = EGN_niv_binary(e.op, la, rb);
+  } else if e.kind == AG_TAG_EXPR_UNARY {
+    la := EGN_nar_eval(types, nodes, e.a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    if EGN_niv_empty(la) {
+      r = la;
+    } else if e.op == EGN_TOK_MINUS {
+      r = EGN_niv_make(EGN_i128_neg(EGN_i128_s64(la.hi)), EGN_i128_neg(EGN_i128_s64(la.lo)), la.mask);
+    }
+  } else if e.kind == AG_TAG_EXPR_CAST {
+    la := EGN_nar_eval(types, nodes, e.a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    lty := types[nodes[e.a].type];
+    if lty.kind == AG_KIND_INTEGER && (lty.bits < 64 || (lty.bits == 64 && lty.is_signed)) {
+      r = la;
+    }
+  } else if e.kind == AG_TAG_EXPR_IFX {
+    _ = EGN_nar_eval(types, nodes, e.a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    ya := EGN_nar_eval(types, nodes, e.b, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    nb := EGN_nar_eval(types, nodes, e.c, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    r = EGN_niv_join(ya, nb);
+  } else if e.kind == AG_TAG_EXPR_FIELD {
+    EGN_nar_eval_children(types, nodes, eid, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    if e.field_index == -2 {
+      lty := types[nodes[e.a].type];
+      if lty.kind == AG_KIND_VIEW {
+        if res_kind[e.a] == 3 && !ctx[0].param_assigned[res_target[e.a]] {
+          r = EGN_niv_make_s64(0, EGN_S32_MAX, cast(u64)1 << 63);
+        } else {
+          r = EGN_niv_make_s64(0, EGN_S64_MAX, 0);
+        }
+      } else if lty.kind == AG_KIND_ARRAY {
+        r = EGN_niv_make_s64(lty.length, lty.length, 0);
+      }
+    }
+  } else {
+    EGN_nar_eval_children(types, nodes, eid, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+  }
+  if ctx[0].recording {
+    node_iv[eid] = r;
+    nflags[eid] = nflags[eid] | EGN_NF_HAS_IV;
+    ctx[0].any_iv = true;
+  }
+  return r;
+}
+
+EGN_nar_reads :: (nodes: [] const AG_Node, res_kind: [] const u8, res_target: [] const int, eid: int, local_id: int) -> bool #effects(reads, traps) {
+  if eid == 0 { return false; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_IDENT && res_kind[eid] == 1 && res_target[eid] == local_id { return true; }
+  if EGN_nar_reads(nodes, res_kind, res_target, e.a, local_id) ||
+     EGN_nar_reads(nodes, res_kind, res_target, e.b, local_id) ||
+     EGN_nar_reads(nodes, res_kind, res_target, e.c, local_id) {
+    return true;
+  }
+  cur := e.head;
+  while cur != 0 {
+    if EGN_nar_reads(nodes, res_kind, res_target, cur, local_id) { return true; }
+    cur = nodes[cur].next;
+  }
+  return false;
+}
+
+EGN_nar_increment :: (nodes: [] const AG_Node, res_kind: [] const u8, res_target: [] const int, asgn_id: int, local_id: int) -> int #effects(reads, traps) {
+  a := nodes[asgn_id];
+  if a.op == EGN_TOK_PLUS_EQ {
+    return ifx EGN_nar_reads(nodes, res_kind, res_target, a.a, local_id) then 0 else a.a;
+  }
+  if a.op != EGN_TOK_EQUAL { return 0; }
+  rhs := nodes[a.a];
+  if rhs.kind != AG_TAG_EXPR_BINARY || rhs.op != EGN_TOK_PLUS { return 0; }
+  x := rhs.a;
+  y := rhs.b;
+  if nodes[x].kind == AG_TAG_EXPR_IDENT && res_kind[x] == 1 && res_target[x] == local_id && !EGN_nar_reads(nodes, res_kind, res_target, y, local_id) {
+    return y;
+  }
+  if nodes[y].kind == AG_TAG_EXPR_IDENT && res_kind[y] == 1 && res_target[y] == local_id && !EGN_nar_reads(nodes, res_kind, res_target, x, local_id) {
+    return x;
+  }
+  return 0;
+}
+
+EGN_compound_base_op :: (op: u32) -> u32 #export_c #effects(traps) {
+  ops_in := [7]u32.[EGN_TOK_PLUS_EQ, EGN_TOK_MINUS_EQ, EGN_TOK_STAR_EQ, EGN_TOK_SLASH_EQ, EGN_TOK_PERCENT_EQ, EGN_TOK_AMP_EQ, EGN_TOK_SHR_EQ];
+  ops_out := [7]u32.[EGN_TOK_PLUS, EGN_TOK_MINUS, EGN_TOK_STAR, EGN_TOK_SLASH, EGN_TOK_PERCENT, EGN_TOK_AMP, EGN_TOK_SHR];
+  for x, i: ops_in { if x == op { return ops_out[i]; } }
+  return 0;
+}
+
+EGN_nar_defs :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  li: int,
+  ctx: []EGN_NarCtx,
+  warp_kind: [] const u8,
+  warp_val: [] const s64,
+  res_kind: [] const u8,
+  res_target: [] const int,
+  callee_pidx: []s32,
+  node_iv: []EGN_NIv,
+  nflags: []u8
+) -> EGN_NIv #effects(reads, writes, traps) {
+  l := ctx[0].locals[li];
+  ls := nodes[l];
+  r := EGN_NIv.{};
+  if ls.kind == AG_TAG_STMT_RANGE {
+    if warp_kind[l] == EGN_WK_THREAD_LOOP { return EGN_niv_make_s64(0, warp_val[l] - 1, 0); }
+    if warp_kind[l] == EGN_WK_LANE_LOOP { return EGN_niv_make_s64(0, 31, 0); }
+    lo := EGN_nar_eval(types, nodes, ls.a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    hi := EGN_nar_eval(types, nodes, ls.b, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    l128 := EGN_i128_s64(lo.lo);
+    hm1 := EGN_i128_sub(EGN_i128_s64(hi.hi), EGN_i128_s64(1));
+    r = EGN_niv_make(l128, EGN_i128_max(l128, hm1), lo.mask | hi.mask);
+  } else if ls.a != 0 {
+    r = EGN_nar_eval(types, nodes, ls.a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+  } else {
+    r = ifx AG_has_flag(ls.flags, AG_F_FLAG) then EGN_niv_full() else EGN_niv_make_s64(0, 0, 0);
+  }
+  added := EGN_I128.{};
+  added_mask: u64 = 0;
+  bounded := true;
+  for ai: 0..<ctx[0].nasgn {
+    if ctx[0].asgn_owner[ai] != li { continue; }
+    a := ctx[0].asgn_stmt[ai];
+    inc := EGN_nar_increment(nodes, res_kind, res_target, a, l);
+    if inc == 0 || ls.kind != AG_TAG_STMT_VAR { continue; }
+    ev := EGN_nar_eval(types, nodes, inc, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    if EGN_niv_empty(ev) { continue; }
+    trips: s64 = 1;
+    aoff := ctx[0].asgn_off[ai];
+    alen := ctx[0].asgn_len[ai];
+    k := ctx[0].local_depth[li];
+    while k < alen && bounded {
+      lp := ctx[0].around_pool[aoff + k];
+      k += 1;
+      if warp_kind[lp] == EGN_WK_THREAD_LOOP || warp_kind[lp] == EGN_WK_LANE_LOOP { continue; }
+      if nodes[lp].kind != AG_TAG_STMT_RANGE { bounded = false; break; }
+      llo := EGN_nar_eval(types, nodes, nodes[lp].a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+      lhi := EGN_nar_eval(types, nodes, nodes[lp].b, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+      if !EGN_niv_fits32(llo) || !EGN_niv_fits32(lhi) {
+        bounded = false;
+        break;
+      }
+      span := EGN_s64_max(0, lhi.hi - llo.lo);
+      tp := EGN_i128_mul_s64(trips, span);
+      added_mask = added_mask | llo.mask | lhi.mask;
+      if tp.hi != 0 || tp.lo > (cast(u64)1 << 40) {
+        bounded = false;
+      } else {
+        trips = cast,trunc(s64)tp.lo;
+      }
+    }
+    if ev.lo < 0 || !EGN_niv_fits32(ev) { bounded = false; }
+    if !bounded { break; }
+    added = EGN_i128_add(added, EGN_i128_mul_s64(trips, ev.hi));
+    added_mask = added_mask | ev.mask;
+  }
+  for ai: 0..<ctx[0].nasgn {
+    if ctx[0].asgn_owner[ai] != li { continue; }
+    a := ctx[0].asgn_stmt[ai];
+    if bounded && ls.kind == AG_TAG_STMT_VAR && EGN_nar_increment(nodes, res_kind, res_target, a, l) != 0 { continue; }
+    v := EGN_nar_eval(types, nodes, nodes[a].a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+    if nodes[a].op != EGN_TOK_EQUAL {
+      v = EGN_niv_binary(EGN_compound_base_op(nodes[a].op), node_iv[l], v);
+    }
+    r = EGN_niv_join(r, v);
+  }
+  if bounded && (added.hi != 0 || added.lo != 0) {
+    r = EGN_niv_make(EGN_i128_s64(r.lo), EGN_i128_add(EGN_i128_s64(r.hi), added), r.mask | added_mask);
+  }
+  return r;
+}
+
+EGN_nar_walk :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  sid: int,
+  ctx: []EGN_NarCtx,
+  res_kind: [] const u8,
+  res_target: [] const int,
+  callee_pidx: []s32,
+  node_iv: []EGN_NIv,
+  nflags: []u8
+) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  s := nodes[sid];
+  _ = EGN_nar_eval(types, nodes, s.a, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+  _ = EGN_nar_eval(types, nodes, s.b, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+  _ = EGN_nar_eval(types, nodes, EGN_stmt_target(s), ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+  if s.kind == AG_TAG_STMT_BLOCK {
+    cur := s.head;
+    while cur != 0 {
+      EGN_nar_walk(types, nodes, cur, ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+      cur = nodes[cur].next;
+    }
+    return;
+  }
+  EGN_nar_walk(types, nodes, EGN_stmt_then(s), ctx, res_kind, res_target, callee_pidx, node_iv, nflags);
+  if s.kind == AG_TAG_STMT_IF { EGN_nar_walk(types, nodes, s.d, ctx, res_kind, res_target, callee_pidx, node_iv, nflags); }
+}
+
+EGN_has_int_iv :: (nodes: [] const AG_Node, nflags: [] const u8, eid: int) -> bool #effects(reads, traps) {
+  return nodes[eid].type == EGN_T_INT && (nflags[eid] & EGN_NF_HAS_IV) != 0;
+}
+
+EGN_fits :: (nodes: [] const AG_Node, node_iv: [] const EGN_NIv, nflags: [] const u8, eid: int) -> bool #export_c #effects(reads, traps) {
+  return EGN_has_int_iv(nodes, nflags, eid) && EGN_niv_fits32(node_iv[eid]);
+}
+
+EGN_fits_s32 :: (nodes: [] const AG_Node, node_iv: [] const EGN_NIv, nflags: [] const u8, eid: int) -> bool #export_c #effects(reads, traps) {
+  return EGN_has_int_iv(nodes, nflags, eid) && EGN_niv_fits_s32(node_iv[eid]);
+}
+
+EGN_fits_u32 :: (nodes: [] const AG_Node, node_iv: [] const EGN_NIv, nflags: [] const u8, eid: int) -> bool #export_c #effects(reads, traps) {
+  return EGN_has_int_iv(nodes, nflags, eid) && EGN_niv_fits_u32(node_iv[eid]);
+}
+
+EGN_iv_mask :: (node_iv: [] const EGN_NIv, nflags: [] const u8, eid: int) -> u64 #export_c #effects(reads, traps) {
+  return ifx (nflags[eid] & EGN_NF_HAS_IV) != 0 then node_iv[eid].mask else cast(u64)0;
+}
+
+EGN_is_comparison :: (op: u32) -> bool #export_c #pure {
+  return op >= EGN_TOK_EQEQ && op <= EGN_TOK_GE;
+}
+
+EGN_is_arith32_op :: (op: u32) -> bool #export_c #pure {
+  return op >= EGN_TOK_PLUS && op <= EGN_TOK_PERCENT;
+}
+
+EGN_binary_kind :: (nodes: [] const AG_Node, node_iv: [] const EGN_NIv, nflags: [] const u8, eid: int) -> int #effects(reads, traps) {
+  if nodes[eid].kind != AG_TAG_EXPR_BINARY { return 0; }
+  e := nodes[eid];
+  if EGN_fits_s32(nodes, node_iv, nflags, e.a) && EGN_fits_s32(nodes, node_iv, nflags, e.b) {
+    if EGN_is_comparison(e.op) || (EGN_is_arith32_op(e.op) && EGN_fits_s32(nodes, node_iv, nflags, eid)) { return 1; }
+  }
+  if EGN_fits_u32(nodes, node_iv, nflags, e.a) && EGN_fits_u32(nodes, node_iv, nflags, e.b) {
+    if EGN_is_comparison(e.op) || (EGN_is_arith32_op(e.op) && EGN_fits_u32(nodes, node_iv, nflags, eid)) { return 2; }
+  }
+  return 0;
+}
+
+EGN_binary_s32 :: (nodes: [] const AG_Node, node_iv: [] const EGN_NIv, nflags: [] const u8, eid: int) -> bool #export_c #effects(reads, traps) {
+  return EGN_binary_kind(nodes, node_iv, nflags, eid) == 1;
+}
+
+EGN_binary_u32 :: (nodes: [] const AG_Node, node_iv: [] const EGN_NIv, nflags: [] const u8, eid: int) -> bool #export_c #effects(reads, traps) {
+  return EGN_binary_kind(nodes, node_iv, nflags, eid) == 2;
+}
+
+EGN_binary_site :: (nodes: [] const AG_Node, node_iv: [] const EGN_NIv, nflags: [] const u8, eid: int) -> bool #export_c #effects(reads, traps) {
+  return EGN_binary_kind(nodes, node_iv, nflags, eid) != 0;
+}
+
+EGN_view_param_depth :: (
+  nodes: [] const AG_Node,
+  res_kind: [] const u8,
+  res_target: [] const int,
+  nflags: [] const u8,
+  param_assigned: [] const bool,
+  vid: int,
+  depth: int
+) -> bool #effects(reads, traps) {
+  if nodes[vid].kind != AG_TAG_EXPR_IDENT || depth > 16 { return false; }
+  rk := res_kind[vid];
+  rt := res_target[vid];
+  if rk == 3 { return !param_assigned[rt]; }
+  if rk != 2 || (nflags[rt] & EGN_NF_VASSIGN) != 0 { return false; }
+  init_e := nodes[rt].a;
+  if nodes[init_e].kind != AG_TAG_EXPR_SLICE { return false; }
+  return EGN_view_param_depth(nodes, res_kind, res_target, nflags, param_assigned, nodes[init_e].a, depth + 1);
+}
+
+EGN_view_param :: (
+  nodes: [] const AG_Node,
+  res_kind: [] const u8,
+  res_target: [] const int,
+  nflags: [] const u8,
+  param_assigned: [] const bool,
+  vid: int
+) -> bool #export_c #effects(reads, traps) {
+  return EGN_view_param_depth(nodes, res_kind, res_target, nflags, param_assigned, vid, 0);
+}
+
+EGN_index_site :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  res_kind: [] const u8,
+  res_target: [] const int,
+  node_iv: [] const EGN_NIv,
+  nflags: [] const u8,
+  param_assigned: [] const bool,
+  eid: int
+) -> bool #export_c #effects(reads, traps) {
+  if nodes[eid].kind != AG_TAG_EXPR_INDEX { return false; }
+  e := nodes[eid];
+  if !EGN_fits(nodes, node_iv, nflags, e.b) { return false; }
+  lt := types[nodes[e.a].type];
+  if lt.kind == AG_KIND_ARRAY { return lt.length <= EGN_S32_MAX; }
+  return lt.kind == AG_KIND_VIEW && EGN_view_param(nodes, res_kind, res_target, nflags, param_assigned, e.a);
+}
+
+EGN_nar_sites_expr :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  res_kind: [] const u8,
+  res_target: [] const int,
+  node_iv: [] const EGN_NIv,
+  nflags: [] const u8,
+  param_assigned: [] const bool,
+  eid: int,
+  guard_box: []u64,
+  any_box: []bool
+) #effects(reads, writes, traps) {
+  if eid == 0 { return; }
+  e := nodes[eid];
+  if EGN_binary_site(nodes, node_iv, nflags, eid) {
+    guard_box[0] = guard_box[0] | EGN_iv_mask(node_iv, nflags, e.a) | EGN_iv_mask(node_iv, nflags, e.b) | EGN_iv_mask(node_iv, nflags, eid);
+    any_box[0] = true;
+  }
+  if EGN_index_site(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, eid) {
+    vbit: u64 = ifx types[nodes[e.a].type].kind == AG_KIND_VIEW then (cast(u64)1 << 63) else 0;
+    guard_box[0] = guard_box[0] | EGN_iv_mask(node_iv, nflags, e.b) | vbit;
+    any_box[0] = true;
+  }
+  if e.kind == AG_TAG_EXPR_CALL && EGN_is_vec4_load_name(nodes[e.proc].name) {
+    a0 := e.head;
+    a1 := nodes[a0].next;
+    a2 := nodes[a1].next;
+    if a2 != 0 && nodes[a2].next == 0 &&
+       EGN_fits(nodes, node_iv, nflags, a1) && EGN_view_param(nodes, res_kind, res_target, nflags, param_assigned, a0) {
+      guard_box[0] = guard_box[0] | EGN_iv_mask(node_iv, nflags, a1) | (cast(u64)1 << 63);
+      any_box[0] = true;
+    }
+  }
+  EGN_nar_sites_expr(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, e.a, guard_box, any_box);
+  EGN_nar_sites_expr(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, e.b, guard_box, any_box);
+  EGN_nar_sites_expr(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, e.c, guard_box, any_box);
+  cur := e.head;
+  while cur != 0 {
+    EGN_nar_sites_expr(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, cur, guard_box, any_box);
+    cur = nodes[cur].next;
+  }
+}
+
+EGN_nar_sites_stmt :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  res_kind: [] const u8,
+  res_target: [] const int,
+  node_iv: [] const EGN_NIv,
+  nflags: [] const u8,
+  param_assigned: [] const bool,
+  sid: int,
+  guard_box: []u64,
+  any_box: []bool
+) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  s := nodes[sid];
+  EGN_nar_sites_expr(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, s.a, guard_box, any_box);
+  EGN_nar_sites_expr(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, s.b, guard_box, any_box);
+  EGN_nar_sites_expr(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, EGN_stmt_target(s), guard_box, any_box);
+  if s.kind == AG_TAG_STMT_BLOCK {
+    cur := s.head;
+    while cur != 0 {
+      EGN_nar_sites_stmt(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, cur, guard_box, any_box);
+      cur = nodes[cur].next;
+    }
+    return;
+  }
+  EGN_nar_sites_stmt(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, EGN_stmt_then(s), guard_box, any_box);
+  if s.kind == AG_TAG_STMT_IF {
+    EGN_nar_sites_stmt(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned, s.d, guard_box, any_box);
+  }
+}
+
+EGN_analyze_narrow :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  pid: int,
+  warp_kind: [] const u8,
+  warp_val: [] const s64,
+  res_kind: []u8,
+  res_target: []int,
+  callee_pidx: []s32,
+  node_iv: []EGN_NIv,
+  nflags: []u8,
+  param_assigned_out: []bool,
+  emit_notes: bool,
+  notes: []EGN_Note,
+  nbuf: []u8,
+  nst: []EGN_NoteState
+) -> EGN_NarrowSummary #export_c #effects(reads, writes, traps) {
+  for i: 0..<nodes.count {
+    res_kind[i] = 0;
+    res_target[i] = 0;
+    callee_pidx[i] = -1;
+    node_iv[i] = EGN_NIv.{};
+    nflags[i] = EGN_NF_NONE;
+  }
+  ctx: [1]EGN_NarCtx;
+  pc := nodes[pid].head;
+  while pc != 0 {
+    pi := ctx[0].nparams;
+    ctx[0].param_names[pi] = nodes[pc].name;
+    ctx[0].param_types[pi] = nodes[pc].type;
+    ctx[0].nparams += 1;
+    pc = nodes[pc].next;
+  }
+  EGN_nar_resolve_stmt(types, nodes, nodes[pid].b, ctx[..], res_kind, res_target, nflags);
+  for i: 0..<ctx[0].nparams { param_assigned_out[i] = ctx[0].param_assigned[i]; }
+
+  grew: [256]int;
+  changed := true;
+  while changed {
+    changed = false;
+    for li: 0..<ctx[0].nlocals {
+      l := ctx[0].locals[li];
+      n := EGN_niv_join(node_iv[l], EGN_nar_defs(types, nodes, li, ctx[..], warp_kind, warp_val, res_kind, res_target, callee_pidx, node_iv, nflags));
+      if EGN_niv_eq(n, node_iv[l]) { continue; }
+      grew[li] += 1;
+      if grew[li] > 6 { n = EGN_niv_full(); }
+      if EGN_niv_eq(n, node_iv[l]) { continue; }
+      node_iv[l] = n;
+      changed = true;
+    }
+  }
+  ctx[0].recording = true;
+  EGN_nar_walk(types, nodes, nodes[pid].b, ctx[..], res_kind, res_target, callee_pidx, node_iv, nflags);
+
+  guard_box: [1]u64;
+  any_box: [1]bool;
+  for li: 0..<ctx[0].nlocals {
+    l := ctx[0].locals[li];
+    iv := node_iv[l];
+    if !EGN_niv_fits32(iv) { continue; }
+    use_u32 := !EGN_niv_fits_s32(iv);
+    ls := nodes[l];
+    if ls.kind == AG_TAG_STMT_RANGE && warp_kind[l] != EGN_WK_THREAD_LOOP && warp_kind[l] != EGN_WK_LANE_LOOP {
+      lo_iv := node_iv[ls.a];
+      hi_iv := node_iv[ls.b];
+      if !use_u32 && !(EGN_niv_fits_s32(lo_iv) && EGN_niv_fits_s32(hi_iv)) {
+        if EGN_niv_fits_u32(iv) && EGN_niv_fits_u32(lo_iv) && EGN_niv_fits_u32(hi_iv) {
+          use_u32 = true;
+        } else {
+          continue;
+        }
+      } else if use_u32 && !(EGN_niv_fits_u32(lo_iv) && EGN_niv_fits_u32(hi_iv)) {
+        continue;
+      }
+    }
+    nflags[l] = nflags[l] | EGN_NF_S32;
+    if use_u32 { nflags[l] = nflags[l] | EGN_NF_U32; }
+    guard_box[0] = guard_box[0] | iv.mask;
+    if ls.kind == AG_TAG_STMT_RANGE {
+      guard_box[0] = guard_box[0] | EGN_iv_mask(node_iv, nflags, ls.a) | EGN_iv_mask(node_iv, nflags, ls.b);
+    }
+    any_box[0] = true;
+  }
+  EGN_nar_sites_stmt(types, nodes, res_kind, res_target, node_iv, nflags, param_assigned_out[..], nodes[pid].b, guard_box[..], any_box[..]);
+
+  if emit_notes {
+    pname := nodes[pid].name;
+    said := false;
+    for li: 0..<ctx[0].nlocals {
+      l := ctx[0].locals[li];
+      if (nflags[l] & EGN_NF_S32) != 0 { continue; }
+      ls := nodes[l];
+      kstr := ifx ls.kind == AG_TAG_STMT_RANGE then "loop counter '" else "int local '";
+      EGN_push_note(notes, nbuf, nst, ls.loc, "N0203", "narrow-index", pname, kstr, ls.name, "' stays 64-bit on device: interval exceeds 32-bit NARROW_BOUND proof");
+      said = true;
+    }
+    if !any_box[0] && !said && ctx[0].any_iv {
+      EGN_push_note(notes, nbuf, nst, nodes[pid].loc, "N0203", "narrow-index", pname, "kernel '", pname, "' index arithmetic stays 64-bit on device: expressions exceed 32-bit NARROW_BOUND proof");
+    }
+  }
+  return EGN_NarrowSummary.{any = any_box[0], guard = guard_box[0], overflow = nst[0].overflow};
+}
+
+#test "EGN_I128 and EGN_NIv 128-bit interval and bitmask lattice" {
+  z := EGN_i128_s64(0);
+  #assert !z.neg && z.hi == 0 && z.lo == 0;
+  nz := EGN_i128_neg(z);
+  #assert !nz.neg && nz.hi == 0 && nz.lo == 0;
+  #assert !EGN_i128_mag_lt(z, z);
+  h1 := EGN_I128.{neg = false, hi = 1, lo = 5};
+  h2 := EGN_I128.{neg = false, hi = 2, lo = 0};
+  #assert EGN_i128_mag_lt(h1, h2) && !EGN_i128_mag_lt(h2, h1) && !EGN_i128_mag_lt(h1, h1);
+  // Carry & borrow across 64-bit limb boundary + zero cancellation
+  max_u := EGN_I128.{neg = false, hi = 0, lo = 0xFFFFFFFFFFFFFFFF};
+  c_res := EGN_i128_add(max_u, EGN_I128.{neg = false, hi = 0, lo = 1});
+  #assert !c_res.neg && c_res.hi == 1 && c_res.lo == 0;
+  nc_res := EGN_i128_add(EGN_i128_neg(max_u), EGN_I128.{neg = true, hi = 0, lo = 1});
+  #assert nc_res.neg && nc_res.hi == 1 && nc_res.lo == 0;
+  b_res := EGN_i128_add(c_res, EGN_I128.{neg = true, hi = 0, lo = 1});
+  #assert !b_res.neg && b_res.hi == 0 && b_res.lo == 0xFFFFFFFFFFFFFFFF;
+  b_res2 := EGN_i128_add(EGN_I128.{neg = true, hi = 0, lo = 1}, c_res);
+  #assert !b_res2.neg && b_res2.hi == 0 && b_res2.lo == 0xFFFFFFFFFFFFFFFF;
+  z_canc := EGN_i128_add(EGN_I128.{neg = true, hi = 0, lo = 5}, EGN_I128.{neg = false, hi = 0, lo = 5});
+  #assert !z_canc.neg && z_canc.hi == 0 && z_canc.lo == 0;
+  z_add := EGN_i128_add(EGN_I128.{neg = false, hi = 0, lo = 0}, EGN_I128.{neg = false, hi = 0, lo = 0});
+  #assert !z_add.neg && z_add.hi == 0 && z_add.lo == 0;
+  neg1_add := EGN_i128_add(EGN_I128.{neg = true, hi = 0, lo = 1}, EGN_I128.{neg = true, hi = 0, lo = 0});
+  #assert neg1_add.neg && neg1_add.hi == 0 && neg1_add.lo == 1;
+  mp0 := EGN_i128_mul_s64(-5, 0);
+  #assert !mp0.neg && mp0.hi == 0 && mp0.lo == 0;
+  mp_hi := EGN_i128_mul_s64(EGN_S64_MIN, 2);
+  #assert mp_hi.neg && mp_hi.hi == 1 && mp_hi.lo == 0;
+
+  mn := EGN_i128_s64(EGN_S64_MIN);
+  pos_mn := EGN_i128_neg(mn);
+  #assert EGN_niv_full().mask == 0;
+  #assert EGN_niv_eq(EGN_niv_make(pos_mn, pos_mn, 7), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_make(EGN_i128_sub(mn, EGN_i128_s64(1)), z, 7), EGN_niv_full());
+  #assert EGN_niv_make(mn, EGN_i128_s64(EGN_S64_MAX), 7).mask == 0;
+  #assert EGN_niv_eq(EGN_niv_make(mn, mn, 7), EGN_NIv.{lo = EGN_S64_MIN, hi = EGN_S64_MIN, mask = 7});
+  #assert EGN_niv_eq(EGN_niv_make(EGN_i128_s64(EGN_S64_MAX), EGN_i128_s64(EGN_S64_MAX), 7), EGN_NIv.{lo = EGN_S64_MAX, hi = EGN_S64_MAX, mask = 7});
+  #assert EGN_niv_make(mn, EGN_i128_s64(0), 9).mask == 9;
+  #assert EGN_niv_make(EGN_i128_s64(0), EGN_i128_s64(EGN_S64_MAX), 9).mask == 9;
+  #assert EGN_niv_make_s64(EGN_S64_MIN, 0, 9).mask == 9;
+  #assert EGN_niv_make_s64(0, EGN_S64_MAX, 9).mask == 9;
+  #assert EGN_niv_make_s64(EGN_S64_MIN, EGN_S64_MAX, 9).mask == 0;
+
+  #assert !EGN_niv_eq(EGN_NIv.{lo = 1, hi = 2, mask = 3}, EGN_NIv.{lo = 0, hi = 2, mask = 3});
+  #assert !EGN_niv_eq(EGN_NIv.{lo = 1, hi = 2, mask = 3}, EGN_NIv.{lo = 1, hi = 3, mask = 3});
+  #assert !EGN_niv_eq(EGN_NIv.{lo = 1, hi = 2, mask = 3}, EGN_NIv.{lo = 1, hi = 2, mask = 4});
+
+  empty := EGN_NIv.{};
+  #assert EGN_niv_empty(empty) && !EGN_niv_empty(EGN_niv_make_s64(5, 5, 0));
+  s_ok := EGN_niv_make_s64(EGN_S32_MIN, EGN_S32_MAX, 1);
+  u_ok := EGN_niv_make_s64(0, EGN_U32_MAX, 2);
+  #assert EGN_niv_fits_s32(s_ok) && !EGN_niv_fits_u32(s_ok) && EGN_niv_fits32(s_ok);
+  #assert !EGN_niv_fits_s32(u_ok) && EGN_niv_fits_u32(u_ok) && EGN_niv_fits32(u_ok);
+  #assert !EGN_niv_fits_s32(EGN_niv_make_s64(EGN_S32_MIN - 1, 0, 0));
+  #assert !EGN_niv_fits_s32(EGN_niv_make_s64(0, EGN_S32_MAX + 1, 0));
+  #assert !EGN_niv_fits_u32(EGN_niv_make_s64(-1, 0, 0));
+  #assert !EGN_niv_fits_u32(EGN_niv_make_s64(0, EGN_U32_MAX + 1, 0));
+  #assert EGN_niv_eq(EGN_niv_join(empty, s_ok), s_ok) && EGN_niv_eq(EGN_niv_join(s_ok, empty), s_ok);
+  #assert EGN_niv_eq(EGN_niv_join(EGN_niv_make_s64(5, 5, 1), EGN_niv_make_s64(5, 5, 2)), EGN_niv_make_s64(5, 5, 3));
+
+  a := EGN_niv_make_s64(-3, 5, 1);
+  b := EGN_niv_make_s64(2, 4, 2);
+  #assert EGN_niv_empty(EGN_niv_binary(EGN_TOK_PLUS, empty, b)) && EGN_niv_empty(EGN_niv_binary(EGN_TOK_PLUS, a, empty));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PLUS, a, b), EGN_niv_make_s64(-1, 9, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_MINUS, a, b), EGN_niv_make_s64(-7, 3, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_STAR, a, b), EGN_niv_make_s64(-12, 20, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_STAR, EGN_niv_make_s64(-5, -2, 1), EGN_niv_make_s64(-4, -3, 2)), EGN_niv_make_s64(6, 20, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SLASH, a, b), EGN_niv_make_s64(-1, 2, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SLASH, EGN_niv_make_s64(-8, -4, 1), EGN_niv_make_s64(1, 2, 2)), EGN_niv_make_s64(-8, -2, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, a, b), EGN_niv_make_s64(-3, 3, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, EGN_niv_make_s64(0, 2, 1), EGN_niv_make_s64(5, 5, 2)), EGN_niv_make_s64(0, 2, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, EGN_niv_make_s64(0, 9, 1), EGN_niv_make_s64(5, 5, 2)), EGN_niv_make_s64(0, 4, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, EGN_niv_make_s64(-2, 0, 1), EGN_niv_make_s64(5, 5, 2)), EGN_niv_make_s64(-2, 0, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, EGN_niv_make_s64(-9, 0, 1), EGN_niv_make_s64(5, 5, 2)), EGN_niv_make_s64(-4, 0, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, EGN_niv_make_s64(-6, 1, 1), EGN_niv_make_s64(5, 5, 2)), EGN_niv_make_s64(-4, 4, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SLASH, a, EGN_niv_make_s64(0, 0, 4)), EGN_niv_make_s64(0, 0, 5));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SLASH, EGN_niv_make_s64(4, 8, 1), EGN_niv_make_s64(0, 2, 2)), EGN_niv_make_s64(0, 8, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SLASH, EGN_niv_make_s64(-8, -4, 1), EGN_niv_make_s64(0, 2, 2)), EGN_niv_make_s64(-8, 0, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SLASH, EGN_niv_make_s64(4, 8, 1), EGN_niv_make_s64(1, 2, 2)), EGN_niv_make_s64(2, 8, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SLASH, EGN_niv_make_s64(EGN_S64_MIN, 0, 0), EGN_niv_make_s64(-2, 2, 0)), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SLASH, a, EGN_niv_make_s64(EGN_S64_MIN, 2, 0)), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SLASH, EGN_niv_make_s64(-6, 4, 1), EGN_niv_make_s64(-3, 2, 2)), EGN_niv_make_s64(-6, 6, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SLASH, EGN_niv_make_s64(-2, 6, 1), EGN_niv_make_s64(-2, 5, 2)), EGN_niv_make_s64(-6, 6, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, EGN_niv_make_s64(0, 10, 1), EGN_niv_make_s64(-4, 2, 2)), EGN_niv_make_s64(0, 3, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, EGN_niv_make_s64(0, 2, 1), EGN_niv_make_s64(-4, 2, 2)), EGN_niv_make_s64(0, 2, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, EGN_niv_make_s64(-6, 0, 1), EGN_niv_make_s64(-4, 2, 2)), EGN_niv_make_s64(-3, 0, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, EGN_niv_make_s64(-6, 1, 1), EGN_niv_make_s64(-4, 2, 2)), EGN_niv_make_s64(-3, 3, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PERCENT, EGN_niv_make_s64(-2, 4, 1), EGN_niv_make_s64(-1, 5, 2)), EGN_niv_make_s64(-4, 4, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_AMP, EGN_niv_make_s64(0, 15, 1), EGN_niv_make_s64(0, 7, 2)), EGN_niv_make_s64(0, 7, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_AMP, EGN_niv_make_s64(0, 5, 1), EGN_niv_make_s64(0, 7, 2)), EGN_niv_make_s64(0, 5, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_AMP, EGN_niv_make_s64(0, 7, 1), EGN_niv_make_s64(-1, 10, 2)), EGN_niv_make_s64(0, 7, 1));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_AMP, EGN_niv_make_s64(-1, 10, 1), EGN_niv_make_s64(0, 7, 2)), EGN_niv_make_s64(0, 7, 2));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_AMP, EGN_niv_make_s64(-1, 1, 1), EGN_niv_make_s64(-1, 1, 2)), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SHR, EGN_niv_make_s64(0, 32, 1), EGN_niv_make_s64(0, 63, 2)), EGN_niv_make_s64(0, 32, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SHR, EGN_niv_make_s64(1, 4, 1), EGN_niv_make_s64(0, 1, 2)), EGN_niv_make_s64(0, 4, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SHR, EGN_niv_make_s64(8, 32, 1), EGN_niv_make_s64(1, 2, 2)), EGN_niv_make_s64(2, 16, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SHR, EGN_niv_make_s64(-16, 0, 1), EGN_niv_make_s64(1, 2, 2)), EGN_niv_make_s64(-8, 0, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SHR, EGN_niv_make_s64(-16, 1, 1), EGN_niv_make_s64(0, 1, 2)), EGN_niv_make_s64(-16, 1, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SHR, EGN_niv_make_s64(-16, 8, 1), EGN_niv_make_s64(1, 2, 2)), EGN_niv_make_s64(-8, 4, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SHR, EGN_niv_make_s64(-16, -4, 1), EGN_niv_make_s64(1, 2, 2)), EGN_niv_make_s64(-8, -1, 3));
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SHR, b, EGN_niv_make_s64(-1, 2, 0)), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_SHR, b, EGN_niv_make_s64(0, 64, 0)), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_binary(EGN_TOK_PIPE, a, b), EGN_niv_full());
+}
+
+#test "EGN formatters, primitive tables, and Narrow analysis" {
+  ts: [24]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, name = "f64", bits = 64};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, name = "s16", bits = 16, is_signed = true};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, name = "s32", bits = 32, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8, is_signed = false};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER, name = "u16", bits = 16, is_signed = false};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, name = "u32", bits = 32, is_signed = false};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64, is_signed = false};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 6, length = 128};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 14, length = 0};
+  ts[18] = AG_Type.{kind = AG_KIND_VIEW, elem = 8, length = 1};
+  ts[19] = AG_Type.{kind = AG_KIND_ENUM, elem = 12};
+  ts[20] = AG_Type.{kind = AG_KIND_INTEGER, name = "bad0", bits = 0, is_signed = true};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 11};
+  ts[22] = AG_Type.{kind = AG_KIND_ENUM, elem = 0};
+
+  ts_mini: [4]AG_Type;
+  ts_mini[0] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true};
+  ts_mini[1] = AG_Type.{kind = AG_KIND_ENUM, elem = 2};
+  ts_mini[2] = AG_Type.{kind = AG_KIND_INTEGER, name = "s1", bits = 1, is_signed = true};
+  ts_mini[3] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  #assert EGN_niv_eq(EGN_niv_range(ts_mini[..], 0), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_range(ts_mini[..], 1), EGN_niv_make_s64(-1, 0, 0));
+  #assert EGN_niv_eq(EGN_niv_range(ts_mini[..], 2), EGN_niv_make_s64(-1, 0, 0));
+  ts_mini[1].elem = 0;
+  #assert EGN_niv_eq(EGN_niv_range(ts_mini[..], 1), EGN_niv_full());
+  ts_mini[1].elem = -1;
+  #assert EGN_niv_eq(EGN_niv_range(ts_mini[..], 1), EGN_niv_full());
+  ts_mini[1].elem = 4;
+  #assert EGN_niv_eq(EGN_niv_range(ts_mini[..], 1), EGN_niv_full());
+  ts_mini[1] = AG_Type.{kind = AG_KIND_INTEGER, name = "u8", bits = 8, is_signed = false};
+  #assert EGN_niv_eq(EGN_niv_range(ts_mini[..], 1), EGN_niv_make_s64(0, 255, 0));
+  #assert EGN_unsigned_int_c_type(ts_mini[..], 1) == "uint8_t";
+  ts_mini[1].bits = -1;
+  #assert EGN_niv_eq(EGN_niv_range(ts_mini[..], 1), EGN_niv_full());
+
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], -1), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], 0), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], 24), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], 22), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], 6), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], 20), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], 8), EGN_niv_make_s64(-128, 127, 0));
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], 12), EGN_niv_make_s64(0, 255, 0));
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], 15), EGN_niv_make_s64(0, EGN_S64_MAX, 0));
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], 11), EGN_niv_full());
+  #assert EGN_niv_eq(EGN_niv_range(ts[..], 19), EGN_niv_make_s64(0, 255, 0));
+
+  buf: [64]u8;
+  #assert EGN_put_str(buf[0..<2], 0, "abc") == -1;
+  #assert EGN_put_str(buf[0..<3], 0, "abc") == 3;
+  #assert EGN_put_str(buf[..], -1, "a") == -1;
+  p := EGN_put_indent(buf[..], 0, 2);
+  p = EGN_put3(buf[..], p, "ab", "cd", "ef");
+  #assert p == 10 && cast(string)buf[0..<p] == "    abcdef";
+  #assert EGN_put_indent(buf[0..<4], 0, 0) == 0 && EGN_put_indent(buf[0..<4], 0, 2) == 4;
+  #assert EGN_put_indent(buf[0..<3], 0, 2) == -1 && EGN_put_indent(buf[..], 0, -1) == -1 && EGN_put_indent(buf[..], -1, 1) == -1;
+  dst: [8]u8;
+  #assert EGN_put_bytes(dst[..], 0, buf[..], 4, 4) == 4 && cast(string)dst[0..<4] == "abcd";
+  #assert EGN_put_bytes(dst[..], 4, buf[..], 8, 2) == 6 && cast(string)dst[0..<6] == "abcdef";
+  #assert EGN_put_bytes(dst[..], 2, buf[..], 0, 0) == 2 && EGN_put_bytes(dst[..], 2, buf[..], 0, 6) == 8;
+  #assert EGN_put_bytes(dst[..], 3, buf[..], 0, 6) == -1;
+  #assert EGN_put_bytes(dst[..], 0, buf[..], 60, 4) == 4 && EGN_put_bytes(dst[..], 0, buf[..], 61, 4) == -1;
+  #assert EGN_put_bytes(dst[..], -1, buf[..], 0, 1) == -1 && EGN_put_bytes(dst[..], 0, buf[..], -1, 1) == -1 && EGN_put_bytes(dst[..], 0, buf[..], 0, -1) == -1;
+
+  #assert EGN_put_u64(dst[..], -1, 5) == -1 && EGN_put_u64(dst[0..<2], 0, 123) == -1;
+  #assert EGN_put_u64(dst[0..<3], 0, 123) == 3 && cast(string)dst[0..<3] == "123";
+  #assert EGN_put_u64(dst[..], 0, 0) == 1 && cast(string)dst[0..<1] == "0";
+  #assert EGN_put_s64(dst[..], 0, 0) == 1 && cast(string)dst[0..<1] == "0";
+  #assert EGN_put_s64(dst[..], 0, -45) == 3 && cast(string)dst[0..<3] == "-45";
+
+  ts_mini[1] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  #assert EGN_put_tag(ts_mini[..], 1, buf[..], 0) == 4 && cast(string)buf[0..<4] == "bool";
+  #assert EGN_put_tag(ts[..], 0, buf[..], 0) == 4 && cast(string)buf[0..<4] == "void";
+  #assert EGN_put_tag(ts[..], 1, buf[..], 0) == 4 && cast(string)buf[0..<4] == "void";
+  #assert EGN_put_tag(ts[..], 2, buf[..], 0) == 4 && cast(string)buf[0..<4] == "bool";
+  #assert EGN_put_tag(ts[..], 11, buf[..], 0) == 3 && cast(string)buf[0..<3] == "s64";
+  #assert EGN_put_tag(ts[..], 12, buf[..], 0) == 2 && cast(string)buf[0..<2] == "u8";
+  #assert EGN_put_tag(ts[..], 18, buf[..], 0) == 5 && cast(string)buf[0..<5] == "rv_s8";
+  #assert EGN_put_tag(ts[..], 17, buf[..], 0) == 5 && cast(string)buf[0..<5] == "v_u32";
+  #assert EGN_put_c_type(ts[..], 0, false, buf[..], 0) == 4 && cast(string)buf[0..<4] == "void";
+  #assert EGN_put_c_type(ts[..], 1, false, buf[..], 0) == 4 && cast(string)buf[0..<4] == "void";
+  #assert EGN_put_c_type(ts[..], 2, false, buf[..], 0) == 4 && cast(string)buf[0..<4] == "bool";
+  #assert EGN_put_c_type(ts[..], 6, true, buf[..], 0) == 5 && cast(string)buf[0..<5] == "float";
+  #assert EGN_put_c_type(ts[..], 7, false, buf[..], 0) == 6 && cast(string)buf[0..<6] == "double";
+  #assert EGN_put_c_type(ts[..], 7, true, buf[..], 0) == 7 && cast(string)buf[0..<7] == "coax_ff";
+  #assert EGN_put_c_type(ts[..], 16, false, buf[..], 0) == 13 && cast(string)buf[0..<13] == "coax_a128_f32";
+  #assert EGN_unsigned_int_c_type(ts[..], 0) == "uint64_t";
+  #assert EGN_unsigned_int_c_type(ts[..], 8) == "uint8_t" && EGN_unsigned_int_c_type(ts[..], 9) == "uint16_t";
+  #assert EGN_unsigned_int_c_type(ts[..], 10) == "uint32_t" && EGN_unsigned_int_c_type(ts[..], 11) == "uint64_t";
+  #assert EGN_put_int_tag(ts[..], 0, buf[..], 0) == 3 && cast(string)buf[0..<3] == "s64";
+  #assert EGN_put_int_tag(ts[..], 8, buf[..], 0) == 2 && cast(string)buf[0..<2] == "s8";
+  #assert EGN_put_int_tag(ts[..], 14, buf[..], 0) == 3 && cast(string)buf[0..<3] == "u32";
+  #assert EGN_put_int_text(ts[..], 0, 5, false, buf[..], 0) == 1 && cast(string)buf[0..<1] == "0";
+  n := EGN_put_int_text(ts[..], 11, cast,trunc(u64)EGN_S64_MIN, false, buf[..], 0);
+  #assert cast(string)buf[0..<n] == "INT64_MIN";
+  n = EGN_put_int_text(ts[..], 21, 5, false, buf[..], 0);
+  #assert cast(string)buf[0..<n] == "((int64_t)INT64_C(5))";
+  n = EGN_put_int_text(ts[..], 14, 7, false, buf[..], 0);
+  #assert cast(string)buf[0..<n] == "((uint32_t)UINT64_C(7))";
+  n = EGN_put_int_text(ts[..], 15, 42, false, buf[..], 0);
+  #assert cast(string)buf[0..<n] == "UINT64_C(42)";
+
+  // All 40 am_tg_prim_size entries + primitive classifiers
+  tg_names := [40]string.[
+    "am_attn_scores_m4", "am_flash_attn_m4", "am_attn_values_m4", "am_kv_attn_gqa3_split_nb",
+    "am_dot_q8_mma32_nb", "am_kv_attn_gqa_1pass_nb", "am_kv_attn_gqa_1pass", "am_dot_q4s_mma32_nb",
+    "am_kv_attn_gqa3_split", "am_ctrl_up_apply_gf_batch", "am_topk64_s1", "am_topk64_s2",
+    "am_dot_f16_tg_write", "am_dot_f16_tg_write_rms", "am_rmsnorm_f32", "am_ctrl_up_apply_f16",
+    "am_mix_fused", "am_mix_fused_nb", "am_mix_batch_f32", "am_attn_gqa_1pass",
+    "am_ctrl_up_apply_gf_rm_nb", "am_moe_plan_nb", "am_moe_gu_iq4_tg", "am_moe_gu_iq4s_tg",
+    "am_moe_down_iq4_tg", "am_moe_down_iq4s_tg", "am_moe_gu_iq4_nb", "am_moe_gu_iq4s_nb",
+    "am_moe_down_iq4_nb", "am_moe_down_iq4s_nb", "am_moe_down_p1_iq4s_nb", "am_dspark_fold_logits_s1",
+    "am_dot_q4s_small_nb", "am_dot_q8s_small_nb", "am_dot_q4s_1row_tg", "am_dot_q8s_1row_tg",
+    "am_ctrl_up_apply_gf_rm_norm", "am_moe_gu_q4_tg", "am_moe_gu_q4s_tg", "am_moe_gu_q8s_tg"
+  ];
+  tg_sizes := [40]int.[
+    7680, 6528, 4096, 4096, 2560, 2336, 1536, 1280,
+    1056, 1024, 656, 656, 640, 640, 640, 640,
+    640, 640, 640, 640, 544, 512, 260, 260,
+    256, 256, 256, 256, 256, 256, 256, 96,
+    40, 40, 16, 16, 4, 4, 4, 4
+  ];
+  for i: 0..<40 { #assert EGN_am_tg_prim_size(tg_names[i]) == tg_sizes[i]; }
+  #assert EGN_am_tg_prim_size("none") == 0;
+  #assert EGN_is_mma_name("cu_mma_bf16_16x8x16") && !EGN_is_mma_name("x");
+  #assert EGN_is_shfl_name("cu_shfl_xor_f32") && !EGN_is_shfl_name("x");
+  #assert EGN_is_cu_ldg_name("cu_ldg_u32x4") && !EGN_is_cu_ldg_name("x");
+  #assert EGN_is_cu_name("cu_mma_bf16_16x8x16") && EGN_is_cu_name("cu_shfl_xor_f32") && EGN_is_cu_name("cu_ldg_u32x4") && EGN_is_cu_name("cu_dp4a") && !EGN_is_cu_name("x");
+  #assert EGN_is_vec4_load_name("cu_ldg_u32x4") && EGN_is_vec4_load_name("am_load_u32x4") && !EGN_is_vec4_load_name("x");
+  #assert EGN_apple_kind("am_sg_mma_64x32x32") == 1 && EGN_apple_kind("am_grid_barrier") == 25 && EGN_apple_kind("x") == 0;
+  for k: 0..<26 {
+    #assert EGN_is_apple_matmul_kind(k) == (k == 3 || k == 4 || k >= 7);
+  }
+  #assert EGN_is_device_name("cu_dp4a") && EGN_is_device_name("am_sg_mma_64x32x32") && EGN_is_device_name("am_attn_scores_m4") && EGN_is_device_name("am_router_top8") && !EGN_is_device_name("x");
+  #assert EGN_prim_view_arg_readonly("am_load_u32x4", 0) && !EGN_prim_view_arg_readonly("am_load_u32x4", 1);
+  #assert EGN_prim_view_arg_readonly("cu_mma_bf16_16x8x16", 0) && EGN_prim_view_arg_readonly("cu_mma_bf16_16x8x16", 1) && !EGN_prim_view_arg_readonly("cu_mma_bf16_16x8x16", 2);
+  all_apple := [25]string.[
+    "am_sg_mma_64x32x32", "am_sg_spill_64x32", "am_matmul_bf16", "am_matmul_iq4",
+    "am_sg_zero_64x32", "am_sg_mma_f16_64x32x32", "am_matmul_iq4_bf16", "am_matmul_bf16_x16",
+    "am_matmul_iq4s_bf16", "am_matmul_q8s_bf16", "am_matmul_q4k_bf16", "am_matmul_q6k_bf16",
+    "am_matmul_q4s4_bf16", "am_matmul_q6s4_bf16", "am_matmul_i8_i4_gk32", "am_matmul_i8_ui4_gk32",
+    "am_matmul_i8_i4_gk128", "am_matmul_i8_ui4_gk128", "am_matmul_i8_i8_gk32", "am_matmul_i8_i8_gk128",
+    "am_moe_matmul_i8_i4", "am_moe_matmul_i8_ui4", "am_matmul_f16_tile", "am_matmul_bf16_tile",
+    "am_grid_barrier"
+  ];
+  for ak_nm, idx: all_apple {
+    ak := idx + 1;
+    #assert EGN_apple_kind(ak_nm) == ak;
+    lo := ifx ak == 21 || ak == 22 then 11 else ifx ak == 23 || ak == 24 then 13 else ifx EGN_is_apple_matmul_kind(ak) && ak != 25 then 8 else 99;
+    hi := ifx ak == 3 || ak == 4 || ak == 7 || ak == 8 || (ak >= 11 && ak <= 14) then 9
+          else ifx ak == 9 || ak == 10 then 10
+          else ifx ak >= 15 && ak <= 18 then 13
+          else ifx ak == 19 || ak == 20 then 11
+          else ifx ak == 21 || ak == 22 then 16
+          else ifx ak == 23 || ak == 24 then 14 else -1;
+    for k: 7..<18 {
+      #assert EGN_prim_view_arg_readonly(ak_nm, k) == (k >= lo && k <= hi);
+    }
+  }
+}
+
+#test "EGN Narrow abstract interpreter, callees, increments, view_param, and N0203 notes" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, name = "u32", bits = 32, is_signed = false};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64, is_signed = false};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 16};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 14, length = 0};
+
+  // AST helpers & note overflow
+  cns: [9]AG_Node;
+  cns[1] = AG_Node.{kind = AG_TAG_CONSTANT, a = 2};
+  cns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 9};
+  cns[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 1};
+  cns[4] = AG_Node.{kind = AG_TAG_CONSTANT, a = 5};
+  cns[5] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, constant = 1};
+  cns[6] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 0};
+  cns[7] = AG_Node.{kind = AG_TAG_CONSTANT, a = 0};
+  #assert EGN_const_int(cns[..], 0) == -1 && EGN_const_int(cns[..], 2) == 9 && EGN_const_int(cns[..], 3) == 9;
+  #assert EGN_const_int(cns[..], 5) == -1 && EGN_const_int(cns[..], 6) == -1;
+  cns[3].constant = 4;
+  #assert EGN_const_int(cns[..], 3) == -1;
+  cns[3].constant = 7;
+  #assert EGN_const_int(cns[..], 3) == -1;
+  #assert EGN_stmt_target(AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 7}) == 7 && EGN_stmt_target(AG_Node.{kind = AG_TAG_STMT_IF, c = 7}) == 0;
+  for sk: 40..<53 {
+    want_th := sk == 45 || sk == 46 || sk == 47 || sk == 48 || sk == 51;
+    #assert EGN_stmt_then(AG_Node.{kind = cast(u32)sk, c = 5}) == (ifx want_th then 5 else 0);
+  }
+  for cop, ci: [8]u32.[EGN_TOK_PLUS_EQ, EGN_TOK_MINUS_EQ, EGN_TOK_STAR_EQ, EGN_TOK_SLASH_EQ, EGN_TOK_PERCENT_EQ, EGN_TOK_AMP_EQ, EGN_TOK_SHR_EQ, EGN_TOK_PIPE_EQ] {
+    wop := [8]u32.[EGN_TOK_PLUS, EGN_TOK_MINUS, EGN_TOK_STAR, EGN_TOK_SLASH, EGN_TOK_PERCENT, EGN_TOK_AMP, EGN_TOK_SHR, 0];
+    #assert EGN_compound_base_op(cop) == wop[ci];
+  }
+
+  notes_small: [2]EGN_Note;
+  nbuf_small: [8]u8;
+  nst_s: [1]EGN_NoteState;
+  EGN_push_note(notes_small[..], nbuf_small[..], nst_s[..], AG_Loc.{line = 1}, "N1", "c", "p", "", "", "");
+  #assert nst_s[0].count == 1 && !nst_s[0].overflow && notes_small[0].msg_off == 0 && notes_small[0].msg_len == 0;
+  EGN_push_note(notes_small[..], nbuf_small[..], nst_s[..], AG_Loc.{line = 2}, "N1", "c", "p", "ab", "cd", "e");
+  #assert nst_s[0].count == 2 && !nst_s[0].overflow && notes_small[1].msg_off == 0 && notes_small[1].msg_len == 5 && nst_s[0].byte_pos == 5;
+  EGN_push_note(notes_small[..], nbuf_small[..], nst_s[..], AG_Loc.{line = 3}, "N1", "c", "p", "x", "", "");
+  #assert nst_s[0].overflow && nst_s[0].count == 2;
+  EGN_push_note(notes_small[..], nbuf_small[..], nst_s[..], AG_Loc.{line = 4}, "N1", "c", "p", "y", "", "");
+  #assert nst_s[0].overflow && nst_s[0].count == 2;
+  nst_s[0] = EGN_NoteState.{};
+  EGN_push_note(notes_small[..], nbuf_small[..], nst_s[..], AG_Loc.{line = 1}, "N1", "c", "p", "abc", "", "");
+  EGN_push_note(notes_small[..], nbuf_small[..], nst_s[..], AG_Loc.{line = 2}, "N1", "c", "p", "de", "", "");
+  #assert !nst_s[0].overflow && notes_small[1].msg_off == 3 && notes_small[1].msg_len == 2;
+  nst_s[0] = EGN_NoteState.{};
+  EGN_push_note(notes_small[..], nbuf_small[0..<2], nst_s[..], AG_Loc.{line = 1}, "N1", "c", "p", "abcd", "", "");
+  #assert nst_s[0].overflow;
+
+  // Kernel with helper call, v += e, v = v + e, v = e + v, u32 narrow, view_param slice, vec4_load, and local N0203 note
+  n2: [60]AG_Node;
+  n2[1] = AG_Node.{kind = AG_TAG_PROC, name = "helper", head = 2, b = 3, type = 11};
+  n2[2] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 11};
+  n2[3] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 4};
+  n2[4] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 5};
+  n2[5] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 6, b = 7, type = 11};
+  n2[6] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 11};
+  n2[7] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = 11};
+
+  n2[10] = AG_Node.{kind = AG_TAG_PROC, name = "ukern", flags = AG_F_FLAG, head = 11, b = 13, type = 1, loc = AG_Loc.{line = 20}};
+  n2[11] = AG_Node.{kind = AG_TAG_PARAM, name = "item", type = 11, next = 12};
+  n2[12] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 17};
+  n2[13] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  n2[14] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sub", type = 17, a = 15, next = 19};
+  n2[15] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 16, b = 17, c = 18, type = 17};
+  n2[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17};
+  n2[17] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 11};
+  n2[18] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 4, type = 11};
+  n2[19] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "acc", type = 11, a = 17, next = 20};
+  n2[20] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", type = 11, a = 17, b = 18, c = 21, next = 26};
+  n2[21] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 22};
+  n2[22] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 23, a = 24, next = 40};
+  n2[23] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "acc", type = 11};
+  n2[24] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, head = 25, type = 11};
+  n2[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "i", type = 11};
+  // acc = acc + 1; acc = 1 + acc;
+  n2[40] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 41, a = 42, next = 45};
+  n2[41] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "acc", type = 11};
+  n2[42] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 43, b = 44, type = 11};
+  n2[43] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "acc", type = 11};
+  n2[44] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  n2[45] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 46, a = 47};
+  n2[46] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "acc", type = 11};
+  n2[47] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 44, b = 48, type = 11};
+  n2[48] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "acc", type = 11};
+
+  n2[26] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "u", type = 11, a = 27, next = 30};
+  n2[27] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 28, b = 29, type = 11};
+  n2[28] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 3000000000, type = 11};
+  n2[29] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "acc", type = 11};
+  n2[30] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "wide", type = 11, a = 31, next = 34, loc = AG_Loc.{line = 25}};
+  n2[31] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_STAR, a = 32, b = 33, type = 11};
+  n2[32] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "item", type = 11};
+  n2[33] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1000000000000, type = 11};
+  n2[34] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 35};
+  n2[35] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 39, head = 36, type = 1};
+  n2[36] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "sub", type = 17, next = 37};
+  n2[37] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "acc", type = 11, next = 38};
+  n2[38] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "sub", type = 17, next = 0};
+  n2[39] = AG_Node.{kind = AG_TAG_PROC, name = "cu_ldg_u32x4"};
+
+  wk2: [60]u8;
+  wv2: [60]s64;
+  rk2: [60]u8;
+  rt2: [60]int;
+  cp2: [60]s32;
+  niv2: [60]EGN_NIv;
+  nf2: [60]u8;
+  pa2: [128]bool;
+  notes2: [8]EGN_Note;
+  nbuf2: [512]u8;
+  nst2: [1]EGN_NoteState;
+  sum2 := EGN_analyze_narrow(ts[..], n2[..], 10, wk2[..], wv2[..], rk2[..], rt2[..], cp2[..], niv2[..], nf2[..], pa2[..], true, notes2[..], nbuf2[..], nst2[..]);
+  #assert sum2.any && !sum2.overflow;
+  #assert (nf2[19] & EGN_NF_S32) != 0 && (nf2[19] & EGN_NF_U32) == 0 && niv2[19].hi == 28;
+  #assert (nf2[26] & EGN_NF_S32) != 0 && (nf2[26] & EGN_NF_U32) != 0;
+  #assert EGN_fits_u32(n2[..], niv2[..], nf2[..], 27) && EGN_binary_u32(n2[..], niv2[..], nf2[..], 27);
+  #assert (nf2[30] & EGN_NF_S32) == 0 && nst2[0].count == 1;
+  #assert cast(string)nbuf2[notes2[0].msg_off ..< notes2[0].msg_off + notes2[0].msg_len] == "int local 'wide' stays 64-bit on device: interval exceeds 32-bit NARROW_BOUND proof";
+
+  // Kernel-level N0203 note when no locals exist and index expression overflows 32 bits
+  n3: [12]AG_Node;
+  n3[1] = AG_Node.{kind = AG_TAG_PROC, name = "bigk", flags = AG_F_FLAG, head = 2, b = 4, type = 1, loc = AG_Loc.{line = 30}};
+  n3[2] = AG_Node.{kind = AG_TAG_PARAM, name = "item", type = 11, next = 3};
+  n3[3] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 17};
+  n3[4] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 5};
+  n3[5] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 6, a = 11};
+  n3[6] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 7, b = 8, type = 14};
+  n3[7] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17};
+  n3[8] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_STAR, a = 9, b = 10, type = 11};
+  n3[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "item", type = 11};
+  n3[10] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1000000000000, type = 11};
+  n3[11] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 14};
+  nst3: [1]EGN_NoteState;
+  sum3 := EGN_analyze_narrow(ts[..], n3[..], 1, wk2[0..<12], wv2[0..<12], rk2[0..<12], rt2[0..<12], cp2[0..<12], niv2[0..<12], nf2[0..<12], pa2[..], true, notes2[..], nbuf2[..], nst3[..]);
+  #assert !sum3.any && nst3[0].count == 1;
+  #assert cast(string)nbuf2[notes2[0].msg_off ..< notes2[0].msg_off + notes2[0].msg_len] == "kernel 'bigk' index arithmetic stays 64-bit on device: expressions exceed 32-bit NARROW_BOUND proof";
+}
+
+#test "EGN sites, predicates, view_param depth, and fixpoint/loop edge cases" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, name = "u32", bits = 32, is_signed = false};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64, is_signed = false};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = EGN_S32_MAX};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 14, length = 0};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = EGN_S32_MAX + 1};
+  ts[19] = AG_Type.{kind = AG_KIND_INTEGER, name = "s128", bits = 128, is_signed = true};
+
+  // Direct predicate, binary_kind, view_param depth 16 vs 17, and index_site tests
+  for op: 33..<52 {
+    uo := cast(u32)op;
+    #assert EGN_is_comparison(uo) == (uo >= EGN_TOK_EQEQ && uo <= EGN_TOK_GE);
+    #assert EGN_is_arith32_op(uo) == (uo >= EGN_TOK_PLUS && uo <= EGN_TOK_PERCENT);
+  }
+  pn: [64]AG_Node;
+  piv: [64]EGN_NIv;
+  pnf: [64]u8;
+  prk: [64]u8;
+  prt: [64]int;
+  ppa: [8]bool;
+  pn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  piv[1] = EGN_niv_make_s64(-5, 10, 4);
+  pnf[1] = EGN_NF_HAS_IV;
+  pn[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  piv[2] = EGN_niv_make_s64(0, EGN_U32_MAX, 8);
+  pnf[2] = EGN_NF_HAS_IV;
+  pn[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 14};
+  piv[3] = EGN_niv_make_s64(1, 2, 16);
+  pnf[3] = EGN_NF_HAS_IV;
+  pn[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  piv[4] = EGN_niv_make_s64(1, 2, 32);
+  pnf[4] = EGN_NF_NONE;
+  #assert !EGN_fits(pn[..], piv[..], pnf[..], 0) && EGN_fits(pn[..], piv[..], pnf[..], 1) && EGN_fits(pn[..], piv[..], pnf[..], 2);
+  #assert !EGN_fits(pn[..], piv[..], pnf[..], 3) && !EGN_fits(pn[..], piv[..], pnf[..], 4);
+  #assert EGN_fits_s32(pn[..], piv[..], pnf[..], 1) && !EGN_fits_s32(pn[..], piv[..], pnf[..], 2);
+  #assert !EGN_fits_u32(pn[..], piv[..], pnf[..], 1) && EGN_fits_u32(pn[..], piv[..], pnf[..], 2);
+  #assert EGN_iv_mask(piv[..], pnf[..], 0) == 0 && EGN_iv_mask(piv[..], pnf[..], 4) == 0 && EGN_iv_mask(piv[..], pnf[..], 1) == 4;
+
+  // Binary s32/u32: cmp vs arith vs non-arith, overflow result
+  pn[5] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_LT, a = 1, b = 1, type = 2};
+  pn[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 1, b = 1, type = 11};
+  piv[6] = EGN_niv_full(); pnf[6] = EGN_NF_HAS_IV;
+  pn[7] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_AMP, a = 1, b = 1, type = 11};
+  piv[7] = EGN_niv_make_s64(0, 5, 0); pnf[7] = EGN_NF_HAS_IV;
+  pn[8] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_GE, a = 2, b = 2, type = 2};
+  pn[9] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 2, b = 2, type = 11};
+  piv[9] = EGN_niv_full(); pnf[9] = EGN_NF_HAS_IV;
+  pn[10] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PIPE, a = 2, b = 2, type = 11};
+  piv[10] = EGN_niv_make_s64(0, 5, 0); pnf[10] = EGN_NF_HAS_IV;
+  #assert !EGN_binary_site(pn[..], piv[..], pnf[..], 0) && !EGN_binary_site(pn[..], piv[..], pnf[..], 1);
+  #assert EGN_binary_s32(pn[..], piv[..], pnf[..], 5) && !EGN_binary_u32(pn[..], piv[..], pnf[..], 5) && EGN_binary_site(pn[..], piv[..], pnf[..], 5);
+  #assert !EGN_binary_s32(pn[..], piv[..], pnf[..], 6) && !EGN_binary_s32(pn[..], piv[..], pnf[..], 7);
+  #assert EGN_binary_u32(pn[..], piv[..], pnf[..], 8) && !EGN_binary_s32(pn[..], piv[..], pnf[..], 8) && EGN_binary_site(pn[..], piv[..], pnf[..], 8);
+  #assert !EGN_binary_u32(pn[..], piv[..], pnf[..], 9) && !EGN_binary_u32(pn[..], piv[..], pnf[..], 10);
+  pn[11] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_LT, a = 1, b = 4, type = 2};
+  pn[12] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_LT, a = 4, b = 2, type = 2};
+  pn[13] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_LT, a = 2, b = 4, type = 2};
+  #assert !EGN_binary_site(pn[..], piv[..], pnf[..], 11) && !EGN_binary_site(pn[..], piv[..], pnf[..], 12) && !EGN_binary_site(pn[..], piv[..], pnf[..], 13);
+
+  // view_param chain of length 17 (v0 param -> s1..s17 slices)
+  pn[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 17};
+  prk[14] = 3; prt[14] = 0;
+  for d: 0..<18 {
+    vid := 15 + d * 2;
+    sid := 16 + d * 2;
+    prev := ifx d == 0 then 14 else (15 + (d - 1) * 2);
+    pn[sid] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = prev, type = 17};
+    pn[vid] = AG_Node.{kind = AG_TAG_EXPR_IDENT, a = sid, type = 17};
+    prk[vid] = 2; prt[vid] = vid;
+  }
+  #assert !EGN_view_param(pn[..], prk[..], prt[..], pnf[..], ppa[..], 0);
+  #assert !EGN_view_param(pn[..], prk[..], prt[..], pnf[..], ppa[..], 5);
+  #assert EGN_view_param(pn[..], prk[..], prt[..], pnf[..], ppa[..], 45);
+  #assert !EGN_view_param(pn[..], prk[..], prt[..], pnf[..], ppa[..], 47);
+  ppa[0] = true;
+  #assert !EGN_view_param(pn[..], prk[..], prt[..], pnf[..], ppa[..], 14);
+  ppa[0] = false;
+  pnf[15] = EGN_NF_VASSIGN;
+  #assert !EGN_view_param(pn[..], prk[..], prt[..], pnf[..], ppa[..], 15);
+  pnf[15] = EGN_NF_NONE;
+  prk[15] = 1;
+  #assert !EGN_view_param(pn[..], prk[..], prt[..], pnf[..], ppa[..], 15);
+  prk[15] = 2;
+  pn[15].a = 0;
+  #assert !EGN_view_param(pn[..], prk[..], prt[..], pnf[..], ppa[..], 15);
+  pn[15].a = 1;
+  #assert !EGN_view_param(pn[..], prk[..], prt[..], pnf[..], ppa[..], 15);
+
+  // index_site: array <= S32_MAX, array > S32_MAX, view param, non-index, non-fitting rhs, int lhs
+  pn[52] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 16};
+  pn[53] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18};
+  pn[54] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 52, b = 1, type = 14};
+  pn[55] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 53, b = 1, type = 14};
+  pn[56] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 14, b = 1, type = 14};
+  pn[57] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 1, b = 1, type = 14};
+  pn[58] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 52, b = 4, type = 14};
+  #assert !EGN_index_site(ts[..], pn[..], prk[..], prt[..], piv[..], pnf[..], ppa[..], 0);
+  #assert !EGN_index_site(ts[..], pn[..], prk[..], prt[..], piv[..], pnf[..], ppa[..], 1);
+  #assert EGN_index_site(ts[..], pn[..], prk[..], prt[..], piv[..], pnf[..], ppa[..], 54);
+  #assert !EGN_index_site(ts[..], pn[..], prk[..], prt[..], piv[..], pnf[..], ppa[..], 55);
+  #assert EGN_index_site(ts[..], pn[..], prk[..], prt[..], piv[..], pnf[..], ppa[..], 56);
+  #assert !EGN_index_site(ts[..], pn[..], prk[..], prt[..], piv[..], pnf[..], ppa[..], 57);
+  #assert !EGN_index_site(ts[..], pn[..], prk[..], prt[..], piv[..], pnf[..], ppa[..], 58);
+}
+
+#test "EGN Narrow deep AST coverage, fixpoint widening, loops, and callees" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, name = "s8", bits = 8, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, name = "u32", bits = 32, is_signed = false};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, name = "u64", bits = 64, is_signed = false};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 16};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 14, length = 0};
+  ts[19] = AG_Type.{kind = AG_KIND_INTEGER, name = "s128", bits = 128, is_signed = true};
+
+  // Part A: 64-param kernel + pre-dirtied buffers + param 0/1/62/63 + s8 param + assigned param
+  na: [170]AG_Node;
+  na[1] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11, next = 2};
+  na[2] = AG_Node.{kind = AG_TAG_PARAM, name = "p1", type = 11, next = 3};
+  na[3] = AG_Node.{kind = AG_TAG_PARAM, name = "ps8", type = 8, next = 4};
+  na[4] = AG_Node.{kind = AG_TAG_PARAM, name = "pmod", type = 11, next = 5};
+  for i: 4..<64 {
+    pid := i + 1;
+    nm := ifx i == 62 then "p62" else ifx i == 63 then "p63" else "px";
+    na[pid] = AG_Node.{kind = AG_TAG_PARAM, name = nm, type = 11, next = ifx i < 63 then (pid + 1) else 0};
+  }
+  na[70] = AG_Node.{kind = AG_TAG_PROC, name = "p64k", flags = AG_F_FLAG, head = 1, b = 71, type = 1};
+  na[71] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 72};
+  // pmod = 1;
+  na[72] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 73, a = 74, next = 75};
+  na[73] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "pmod", type = 11};
+  na[74] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  // a0 := p0 + EM_NARROW_BOUND (fits s32, hi == S32_MAX); a0_ov := p0 + (EM_NARROW_BOUND + 1) (u32);
+  na[75] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a0", type = 11, a = 76, next = 79};
+  na[76] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 77, b = 94, type = 11};
+  na[77] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  na[78] = AG_Node.{kind = AG_TAG_EXPR_INT, value = cast(u64)(EM_NARROW_BOUND + 1), type = 11};
+  na[94] = AG_Node.{kind = AG_TAG_EXPR_INT, value = cast(u64)EM_NARROW_BOUND, type = 11};
+  na[95] = AG_Node.{kind = AG_TAG_EXPR_INT, value = cast(u64)(EM_NARROW_BOUND - 1), type = 11};
+  na[79] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a0_ov", type = 11, a = 80, next = 81};
+  na[80] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 77, b = 78, type = 11};
+  // a1 := p1 + (EM_NARROW_BOUND - 1) (fits s32); a1_ov := p1 + EM_NARROW_BOUND (u32);
+  na[81] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a1", type = 11, a = 96, next = 83};
+  na[96] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 82, b = 95, type = 11};
+  na[82] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p1", type = 11};
+  na[83] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a1_ov", type = 11, a = 84, next = 85};
+  na[84] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 82, b = 94, type = 11};
+  na[85] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "as8", type = 11, a = 86, next = 88};
+  na[86] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 87, type = 11};
+  na[87] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ps8", type = 8};
+  na[88] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "amod", type = 11, a = 89, next = 90};
+  na[89] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "pmod", type = 11};
+  na[90] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a62", type = 11, a = 91, next = 92};
+  na[91] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p62", type = 11};
+  na[92] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "a63", type = 11, a = 93};
+  na[93] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p63", type = 11};
+
+  wka: [170]u8; wva: [170]s64; rka: [170]u8; rta: [170]int; cpa: [170]s32;
+  niva: [170]EGN_NIv; nfa: [170]u8; paa: [128]bool;
+  for i: 0..<170 { rka[i] = 9; rta[i] = 9; cpa[i] = 9; niva[i] = EGN_niv_make_s64(3, 3, 99); nfa[i] = 7; }
+  for i: 0..<128 { paa[i] = true; }
+  notes_a: [16]EGN_Note; nbuf_a: [1024]u8; nst_a: [1]EGN_NoteState;
+  suma := EGN_analyze_narrow(ts[..], na[..], 70, wka[..], wva[..], rka[..], rta[..], cpa[..], niva[..], nfa[..], paa[..], false, notes_a[..], nbuf_a[..], nst_a[..]);
+  #assert rka[1] == 0 && rta[1] == 0 && cpa[1] == -1 && EGN_niv_empty(niva[1]) && nfa[1] == 0;
+  #assert !paa[0] && !paa[1] && !paa[2] && paa[3];
+  #assert niva[77].lo == 0 && niva[77].hi == EM_NARROW_BOUND - 1 && niva[77].mask == 1;
+  #assert (nfa[75] & EGN_NF_S32) != 0 && (nfa[75] & EGN_NF_U32) == 0;
+  #assert (nfa[79] & EGN_NF_S32) != 0 && (nfa[79] & EGN_NF_U32) != 0;
+  #assert niva[82].lo == 0 && niva[82].hi == EM_NARROW_BOUND && niva[82].mask == 2;
+  #assert (nfa[81] & EGN_NF_S32) != 0 && (nfa[81] & EGN_NF_U32) == 0;
+  #assert (nfa[83] & EGN_NF_S32) != 0 && (nfa[83] & EGN_NF_U32) != 0;
+  #assert niva[85].lo == -128 && niva[85].hi == 127 && niva[85].mask == 0;
+  #assert EGN_niv_eq(niva[88], EGN_niv_full());
+  #assert niva[90].mask == (cast(u64)1 << 62) && (nfa[90] & EGN_NF_S32) != 0;
+  #assert EGN_niv_eq(niva[92], EGN_niv_full()) && (nfa[92] & EGN_NF_S32) == 0;
+  #assert suma.any && suma.guard == (cast(u64)3 | (cast(u64)1 << 62));
+
+  // Part B: 5-chain callees (depth 4 limit), 2-arg ifx+array callee, unary, cast, field .count, grew 6 vs 7, self-ref empty
+  nb: [160]AG_Node;
+  // h5(z) -> z + 1; h4(z) -> h5(z); h3(z) -> h4(z); h2(z) -> h3(z); h1(a, b) -> ifx a < b then h2(a) else b
+  for d: 0..<4 {
+    base := 1 + d * 5;
+    nb[base] = AG_Node.{kind = AG_TAG_PROC, name = "hc", head = base + 1, b = base + 2, type = 11};
+    nb[base + 1] = AG_Node.{kind = AG_TAG_PARAM, name = "z", type = 11};
+    nb[base + 2] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = base + 3};
+    nb[base + 3] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = base + 4};
+    if d == 3 {
+      nb[base + 4] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "z", type = 11};
+    } else {
+      nb[base + 4] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = base + 5, head = 25 + d, type = 11};
+      nb[25 + d] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "z", type = 11};
+    }
+  }
+  // h0(a, b) -> ifx a == b then hc0(a) else b (calls depth 4 ->hc0->hc1->hc2->hc3, whereas outer->h_extra->h0->hc0->hc1->hc2->hc3 hits depth 4 cap!)
+  nb[30] = AG_Node.{kind = AG_TAG_PROC, name = "h0", head = 31, b = 33, type = 11};
+  nb[31] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 11, next = 32};
+  nb[32] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = 11};
+  nb[33] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 34};
+  nb[34] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 35};
+  nb[35] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 36, b = 39, c = 41, type = 11};
+  nb[36] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_LT, a = 37, b = 38, type = 2};
+  nb[37] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 11};
+  nb[38] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 11};
+  nb[39] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 6, head = 40, type = 11};
+  nb[40] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 11};
+  nb[41] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = 11};
+  // h_deep(x) -> h0(x, x) -> depth 5 reaches nb[16] with nframes==4 -> niv_full()!
+  nb[42] = AG_Node.{kind = AG_TAG_PROC, name = "hd", head = 43, b = 44, type = 11};
+  nb[43] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 11};
+  nb[44] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 45};
+  nb[45] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 46};
+  nb[46] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 30, head = 47, type = 11};
+  nb[47] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 11, next = 48};
+  nb[48] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 11};
+
+  // Kernel kb: exercises h0(3, 9), h0(4, 5) (second call!), hd(3), unary -x, grew 6 (&5) vs grew 7 (&6), self-ref empty
+  nb[50] = AG_Node.{kind = AG_TAG_PROC, name = "kb", flags = AG_F_FLAG, head = 51, b = 53, type = 1};
+  nb[51] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 17, next = 52};
+  nb[52] = AG_Node.{kind = AG_TAG_PARAM, name = "vmod", type = 17};
+  nb[53] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 54};
+  // vmod = v;
+  nb[54] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 55, a = 56, next = 57};
+  nb[55] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "vmod", type = 17};
+  nb[56] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17};
+  // c_ok := h0(3, 9) -> [3, 9]; c_ok2 := h0(1, 2) -> [1, 2]; c_deep := hd(3) -> full
+  nb[57] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c_ok", type = 11, a = 58, next = 61};
+  nb[58] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 30, head = 59, type = 11};
+  nb[59] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 3, type = 11, next = 60};
+  nb[60] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 9, type = 11};
+  nb[61] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c_ok2", type = 11, a = 62, next = 65};
+  nb[62] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 30, head = 63, type = 11};
+  nb[63] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11, next = 64};
+  nb[64] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = 11};
+  nb[65] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c_deep", type = 11, a = 66, next = 68};
+  nb[66] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 42, head = 67, type = 11};
+  nb[67] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 3, type = 11};
+  // un_neg := -c_ok -> [-9, -3]; vc := v.count -> [0, S32_MAX, 1<<63]; vmc := vmod.count -> [0, S64_MAX, 0];
+  nb[68] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "un_neg", type = 11, a = 69, next = 71};
+  nb[69] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = EGN_TOK_MINUS, a = 70, type = 11};
+  nb[70] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c_ok", type = 11};
+  nb[71] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "vc", type = 11, a = 72, next = 74};
+  nb[72] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = -2, a = 73, type = 11};
+  nb[73] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17};
+  nb[74] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "vmc", type = 11, a = 75, next = 77};
+  nb[75] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = -2, a = 76, type = 11};
+  nb[76] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "vmod", type = 17};
+  // g6 := 0; g6 = (g6 + 1) & 5; -> [0, 5]; g7 := 0; g7 = (g7 + 1) & 6; -> full;
+  nb[77] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "g6", type = 11, next = 78};
+  nb[78] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 79, a = 80, next = 86};
+  nb[79] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "g6", type = 11};
+  nb[80] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_AMP, a = 81, b = 85, type = 11};
+  nb[81] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 82, b = 83, type = 11};
+  nb[82] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "g6", type = 11};
+  nb[83] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  nb[85] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5, type = 11};
+  nb[86] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "g7", type = 11, next = 87};
+  nb[87] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 88, a = 89, next = 94};
+  nb[88] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "g7", type = 11};
+  nb[89] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_AMP, a = 90, b = 93, type = 11};
+  nb[90] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 91, b = 83, type = 11};
+  nb[91] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "g7", type = 11};
+  nb[93] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 6, type = 11};
+  // self_e := self_e; after_e := self_e;
+  nb[94] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "self_e", type = 11, a = 95, next = 96};
+  nb[95] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self_e", type = 11};
+  nb[96] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "after_e", type = 11, a = 97};
+  nb[97] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = EGN_TOK_MINUS, a = 98, type = 11};
+  nb[98] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self_e", type = 11};
+
+  sumb := EGN_analyze_narrow(ts[..], nb[..], 50, wka[0..<160], wva[0..<160], rka[0..<160], rta[0..<160], cpa[0..<160], niva[0..<160], nfa[0..<160], paa[..], false, notes_a[..], nbuf_a[..], nst_a[..]);
+  #assert sumb.any && (nfa[35] & EGN_NF_HAS_IV) == 0;
+  #assert niva[57].lo == 3 && niva[57].hi == 9 && niva[61].lo == 1 && niva[61].hi == 2;
+  #assert EGN_niv_eq(niva[65], EGN_niv_full());
+  #assert niva[68].lo == -9 && niva[68].hi == -3;
+  #assert niva[71].lo == 0 && niva[71].hi == EGN_S32_MAX && niva[71].mask == (cast(u64)1 << 63);
+  #assert niva[74].lo == 0 && niva[74].hi == EGN_S64_MAX && niva[74].mask == 0;
+  #assert niva[77].lo == 0 && niva[77].hi == 5 && (nfa[77] & EGN_NF_S32) != 0;
+  #assert EGN_niv_eq(niva[86], EGN_niv_full()) && (nfa[86] & EGN_NF_S32) == 0;
+  #assert EGN_niv_eq(niva[94], EGN_niv_full()) && EGN_niv_eq(niva[96], EGN_niv_full());
+
+  // Part C: loops (thread/lane/each/nested/2^40/u32 ranges), if-else, block shadowing, casts, constants, vec4_load, reads/inc
+  nc: [220]AG_Node;
+  nc[1] = AG_Node.{kind = AG_TAG_CONSTANT, a = 2};
+  nc[2] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 7, type = 11};
+  nc[3] = AG_Node.{kind = AG_TAG_CONSTANT, a = 4};
+  nc[4] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 6};
+  // Bad callees: foreign (flag2), empty body, 2-stmt body, void return, f32 return
+  nc[5] = AG_Node.{kind = AG_TAG_PROC, name = "hf", flags = AG_F_FLAG2, b = 7, type = 11};
+  nc[6] = AG_Node.{kind = AG_TAG_PROC, name = "hemp", b = 8, type = 11};
+  nc[7] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 9};
+  nc[8] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 0};
+  nc[9] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 2};
+  nc[10] = AG_Node.{kind = AG_TAG_PROC, name = "h2s", b = 11, type = 11};
+  nc[11] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 12};
+  nc[12] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 2, next = 9};
+  nc[13] = AG_Node.{kind = AG_TAG_PROC, name = "hvoid", b = 14, type = 1};
+  nc[14] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 15};
+  nc[15] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 0};
+  nc[16] = AG_Node.{kind = AG_TAG_PROC, name = "hf32", b = 17, type = 6};
+  nc[17] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 18};
+  nc[18] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 4};
+
+  // Kernel kc(p0: int, p1: int, v: []u32, arr: [16]u32)
+  nc[20] = AG_Node.{kind = AG_TAG_PROC, name = "kc", flags = AG_F_FLAG, head = 21, b = 25, type = 1};
+  nc[21] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11, next = 22};
+  nc[22] = AG_Node.{kind = AG_TAG_PARAM, name = "p1", type = 11, next = 23};
+  nc[23] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 17, next = 24};
+  nc[24] = AG_Node.{kind = AG_TAG_PARAM, name = "arr", type = 16};
+  nc[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 26};
+  // k_c := CONST7 -> [7, 7]; k_cf := CONST_FLOAT -> full; u_lit := u32(5) -> [5, 5]; u_bin := u32(p0) + u32(1) -> [0, U32_MAX]
+  nc[26] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "k_c", type = 11, a = 27, next = 28};
+  nc[27] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "C7", constant = 1, type = 11};
+  nc[28] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "k_cf", type = 11, a = 29, next = 30};
+  nc[29] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "CF", constant = 3, type = 11};
+  nc[30] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c_u32", type = 11, a = 31, next = 34};
+  nc[31] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 32, type = 11};
+  nc[32] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 33, b = 33, type = 14};
+  nc[33] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5, type = 14};
+  // casts from u64, f32, s128 -> full; array .count -> [16, 16]; field_index -1 -> full; uninit local -> full
+  nc[34] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c_u64", type = 11, a = 35, next = 37};
+  nc[35] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 36, type = 11};
+  nc[36] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5, type = 15};
+  nc[37] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c_f32", type = 11, a = 38, next = 39};
+  nc[38] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 4, type = 11};
+  nc[39] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c_128", type = 11, a = 40, next = 42};
+  nc[40] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 41, type = 11};
+  nc[41] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5, type = 19};
+  nc[42] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "acnt", type = 11, a = 43, next = 45};
+  nc[43] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = -2, a = 44, type = 11};
+  nc[44] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "arr", type = 16};
+  nc[45] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "badf", type = 11, a = 46, next = 47};
+  nc[46] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = 0, a = 44, type = 11};
+  nc[47] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "un_v", flags = AG_F_FLAG, type = 11, next = 48};
+  // thread loop [0, 63], lane loop [0, 31], nested range loops 0..<3, inner_acc, 3..<1 (empty span 0!), 0..<5
+  nc[48] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "tacc", type = 11, next = 49};
+  nc[49] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "tid", type = 11, a = 50, b = 51, c = 52, next = 60};
+  nc[50] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 11};
+  nc[51] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 64, type = 11};
+  nc[52] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lid", type = 11, a = 50, b = 53, c = 54};
+  nc[53] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 32, type = 11};
+  nc[54] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 55, a = 56};
+  nc[55] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tacc", type = 11};
+  nc[56] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 57, b = 58, type = 11};
+  nc[57] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "tid", type = 11};
+  nc[58] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "lid", type = 11};
+  // nested: outer_a := 0; for j: 1..<4 { inner_a := 0; for k: 2..<7 { outer_a += 2; inner_a += 3; } }
+  nc[60] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "outer_a", type = 11, next = 61};
+  nc[61] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "j", type = 11, a = 62, b = 63, c = 64, next = 80};
+  nc[62] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  nc[63] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 4, type = 11};
+  nc[64] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 65};
+  nc[65] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "inner_a", type = 11, next = 66};
+  nc[66] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "k", type = 11, a = 67, b = 2, c = 68};
+  nc[67] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = 11};
+  nc[68] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 69};
+  nc[69] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 70, a = 67, next = 71};
+  nc[70] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "outer_a", type = 11};
+  nc[71] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 72, a = 73};
+  nc[72] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "inner_a", type = 11};
+  nc[73] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 3, type = 11};
+  // STMT_EACH shadowing p0 & p1, resetting bounded on unb_a after bounded +=, then STMT_IF with then & else
+  nc[80] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "unb_a", type = 11, next = 81};
+  nc[81] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 82, a = 83, next = 84};
+  nc[82] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "unb_a", type = 11};
+  nc[83] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  nc[84] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "p0", name2 = "p1", a = 44, c = 85, next = 90};
+  nc[85] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 86};
+  nc[86] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sh_chk", type = 11, a = 87, next = 88};
+  nc[87] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  nc[88] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 82, a = 62};
+  // After STMT_EACH: if (p0 < p1) { after_sh := p1; } else { v[p0] = arr[0]; }
+  nc[90] = AG_Node.{kind = AG_TAG_STMT_IF, a = 91, c = 94, d = 96, next = 102};
+  nc[91] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_LT, a = 92, b = 93, type = 2};
+  nc[92] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  nc[93] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p1", type = 11};
+  nc[94] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "after_sh", type = 11, a = 95};
+  nc[95] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p1", type = 11};
+  nc[96] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 97, a = 99};
+  nc[97] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 98, b = 92, type = 14};
+  nc[98] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17};
+  nc[99] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 44, b = 50, type = 14};
+  // u32 range upgrade: for ur1: 0..<2147483648 (iv fits s32, hi fits u32 -> use_u32 = true!); for ur2: 3000000000..<4294967296 (hi > U32_MAX -> rejected!)
+  nc[102] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ur1", type = 11, a = 50, b = 103, c = 8, next = 104};
+  nc[103] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2147483648, type = 11};
+  nc[104] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ur2", type = 11, a = 105, b = 106, c = 8};
+  nc[105] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 3000000000, type = 11};
+  nc[106] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 4294967296, type = 11};
+
+  wkc: [220]u8; wvc: [220]s64;
+  wkc[49] = EGN_WK_THREAD_LOOP; wvc[49] = 64;
+  wkc[52] = EGN_WK_LANE_LOOP;
+  rkc: [220]u8; rtc: [220]int; cpc: [220]s32; nivc: [220]EGN_NIv; nfc: [220]u8;
+  nfc[0] = EGN_NF_HAS_IV; nivc[0] = EGN_niv_make_s64(0, 0, 77);
+  sumc := EGN_analyze_narrow(ts[..], nc[..], 20, wkc[..], wvc[..], rkc[..], rtc[..], cpc[..], nivc[..], nfc[..], paa[..], false, notes_a[..], nbuf_a[..], nst_a[..]);
+  #assert nfc[0] == 0 && sumc.any && (sumc.guard & (cast(u64)1 << 63)) != 0;
+  #assert nivc[26].lo == 7 && nivc[26].hi == 7 && EGN_niv_eq(nivc[28], EGN_niv_full());
+  #assert nivc[30].lo == 0 && nivc[30].hi == EGN_U32_MAX;
+  #assert EGN_niv_eq(nivc[34], EGN_niv_full()) && EGN_niv_eq(nivc[37], EGN_niv_full()) && EGN_niv_eq(nivc[39], EGN_niv_full());
+  #assert nivc[42].lo == 16 && nivc[42].hi == 16 && EGN_niv_eq(nivc[45], EGN_niv_full()) && EGN_niv_eq(nivc[47], EGN_niv_full());
+  #assert nivc[49].lo == 0 && nivc[49].hi == 63 && nivc[52].lo == 0 && nivc[52].hi == 31 && nivc[48].hi == 94;
+  #assert nivc[60].lo == 0 && nivc[60].hi == 30 && nivc[65].lo == 0 && nivc[65].hi == 15;
+  #assert EGN_niv_eq(nivc[86], EGN_niv_full()) && EGN_niv_eq(nivc[80], EGN_niv_full());
+  #assert nivc[94].hi == EM_NARROW_BOUND && nivc[94].mask == 2;
+  #assert (nfc[102] & EGN_NF_S32) != 0 && (nfc[102] & EGN_NF_U32) != 0;
+  #assert (nfc[104] & EGN_NF_S32) == 0;
+}
+
+#test "EGN Narrow sites isolation, mask==0, nar_reads/increment, and range u32 guards" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, name = "s64", bits = 64, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, name = "u32", bits = 32, is_signed = false};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 16};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 14, length = 0};
+
+  wk: [240]u8; wv: [240]s64; rk: [240]u8; rt: [240]int; cp: [240]s32;
+  niv: [240]EGN_NIv; nf: [240]u8; pa: [128]bool;
+  notes: [16]EGN_Note; nbuf: [1024]u8; nst: [1]EGN_NoteState;
+
+  // 1) Pure mask==0 kernel: int lit, u32 lit cast, s64 cast, const, array.count, zero-init, thread/lane loops, empty range 5..<2, late -local
+  m0: [90]AG_Node;
+  m0[1] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sent", type = 11};
+  m0[2] = AG_Node.{kind = AG_TAG_CONSTANT, a = 3};
+  m0[3] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 4, type = 11};
+  m0[4] = AG_Node.{kind = AG_TAG_PROC, name = "km0", flags = AG_F_FLAG, head = 5, b = 7, type = 1};
+  m0[5] = AG_Node.{kind = AG_TAG_PARAM, name = "arr", type = 16, next = 6};
+  m0[6] = AG_Node.{kind = AG_TAG_PARAM, name = "ps64", type = 10};
+  m0[7] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 8};
+  m0[8] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "z0", type = 11, next = 9};
+  m0[9] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "l_u32", type = 11, a = 10, next = 12};
+  m0[10] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 11, type = 11};
+  m0[11] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5, type = 14};
+  m0[12] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "l_s64", type = 11, a = 13, next = 15};
+  m0[13] = AG_Node.{kind = AG_TAG_EXPR_CAST, a = 14, type = 11};
+  m0[14] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 6, type = 10};
+  m0[15] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "l_c", type = 11, a = 16, next = 17};
+  m0[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "C4", constant = 2, type = 11};
+  m0[17] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "l_ac", type = 11, a = 18, next = 20};
+  m0[18] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = -2, a = 19, type = 11};
+  m0[19] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "arr", type = 16};
+  m0[20] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "tl", type = 11, a = 3, b = 3, c = 33, next = 22};
+  m0[21] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ll", type = 11, a = 3, b = 3, c = 0};
+  m0[33] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 31};
+  m0[31] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 26, a = 32, next = 21};
+  m0[32] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  // empty range 5..<2 with z0 += 5 -> span == 0 -> z0 gets +1 from tl and -4 from late_v -> [-4, 1]!
+  m0[22] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "er", type = 11, a = 23, b = 24, c = 25, next = 30};
+  m0[23] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5, type = 11};
+  m0[24] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = 11};
+  m0[25] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 26, a = 23};
+  m0[26] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "z0", type = 11};
+  m0[27] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 26, a = 28};
+  m0[28] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = EGN_TOK_MINUS, a = 29, type = 11};
+  m0[29] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "late_v", type = 11};
+  m0[30] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "late_v", type = 11, a = 3, next = 27};
+  wk[20] = EGN_WK_THREAD_LOOP; wv[20] = 64;
+  wk[21] = EGN_WK_LANE_LOOP;
+  sm0 := EGN_analyze_narrow(ts[..], m0[..], 4, wk[0..<90], wv[0..<90], rk[0..<90], rt[0..<90], cp[0..<90], niv[0..<90], nf[0..<90], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert sm0.any && sm0.guard == 0;
+  #assert niv[8].lo == -4 && niv[8].hi == 1 && niv[9].lo == 5 && niv[12].lo == 6 && niv[15].lo == 4 && niv[17].lo == 16;
+  wk[20] = 0; wv[20] = 0; wk[21] = 0;
+
+  // 2) Isolated site kernels (no narrowed locals!) + VASSIGN + array index vbit==0 + vec4_load arity/guards + said N0203 suppression
+  // 2a: sub := v[0..<4]; sub[p0] = 0 (narrowed) vs sub = v; sub[p0] = 0 (VASSIGN blocks!)
+  s1: [30]AG_Node;
+  s1[1] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sent", type = 11};
+  s1[2] = AG_Node.{kind = AG_TAG_PROC, name = "ks1", flags = AG_F_FLAG, head = 3, b = 5, type = 1};
+  s1[3] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11, next = 4};
+  s1[4] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 17};
+  s1[5] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 6};
+  s1[6] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sub", type = 17, a = 7, next = 12};
+  s1[7] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 8, b = 9, c = 10, type = 17};
+  s1[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17};
+  s1[9] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 14};
+  s1[10] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 4, type = 14};
+  s1[12] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 13, a = 9};
+  s1[13] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 14, b = 15, type = 14};
+  s1[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "sub", type = 17};
+  s1[15] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  nst[0] = EGN_NoteState.{};
+  ss1 := EGN_analyze_narrow(ts[..], s1[..], 2, wk[0..<30], wv[0..<30], rk[0..<30], rt[0..<30], cp[0..<30], niv[0..<30], nf[0..<30], pa[..], true, notes[..], nbuf[..], nst[..]);
+  #assert ss1.any && ss1.guard == (cast(u64)1 | (cast(u64)1 << 63)) && nst[0].count == 0;
+  // Add sub = v; before s1[12]: VASSIGN blocks index_site!
+  s1[6].next = 16;
+  s1[16] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 17, a = 8, next = 12};
+  s1[17] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "sub", type = 17};
+  ss1b := EGN_analyze_narrow(ts[..], s1[..], 2, wk[0..<30], wv[0..<30], rk[0..<30], rt[0..<30], cp[0..<30], niv[0..<30], nf[0..<30], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert !ss1b.any && ss1b.guard == 0;
+
+  // 2b: array index (vbit == 0, guard == 1) & binary site inside f32/u32/slice/field/if-then/if-else & vec4_load
+  s2: [40]AG_Node;
+  s2[2] = AG_Node.{kind = AG_TAG_PROC, name = "ks2", flags = AG_F_FLAG, head = 3, b = 5, type = 1};
+  s2[3] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11, next = 4};
+  s2[4] = AG_Node.{kind = AG_TAG_PARAM, name = "arr", type = 16};
+  s2[5] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 6};
+  s2[6] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 7, a = 10};
+  s2[7] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 8, b = 9, type = 14};
+  s2[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "arr", type = 16};
+  s2[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  s2[10] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 14};
+  ss2 := EGN_analyze_narrow(ts[..], s2[..], 2, wk[0..<40], wv[0..<40], rk[0..<40], rt[0..<40], cp[0..<40], niv[0..<40], nf[0..<40], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert ss2.any && ss2.guard == 1;
+  s2[9] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 11};
+  ss2z := EGN_analyze_narrow(ts[..], s2[..], 2, wk[0..<40], wv[0..<40], rk[0..<40], rt[0..<40], cp[0..<40], niv[0..<40], nf[0..<40], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert ss2z.any && ss2z.guard == 0;
+
+  // 2c: vec4_load isolated (3 args ok vs 2 args, 4 args, non-fit, non-view, non-vec4)
+  v4: [30]AG_Node;
+  v4[1] = AG_Node.{kind = AG_TAG_PROC, name = "cu_ldg_u32x4"};
+  v4[2] = AG_Node.{kind = AG_TAG_PROC, name = "other_fn"};
+  v4[3] = AG_Node.{kind = AG_TAG_PROC, name = "kv4", flags = AG_F_FLAG, head = 4, b = 6, type = 1};
+  v4[4] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11, next = 5};
+  v4[5] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 17};
+  v4[6] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 7};
+  v4[7] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 8};
+  v4[8] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, head = 9, type = 1};
+  v4[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17, next = 10};
+  v4[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11, next = 11};
+  v4[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17, next = 0};
+  v4[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17};
+  sv4 := EGN_analyze_narrow(ts[..], v4[..], 3, wk[0..<30], wv[0..<30], rk[0..<30], rt[0..<30], cp[0..<30], niv[0..<30], nf[0..<30], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert sv4.any && sv4.guard == (cast(u64)1 | (cast(u64)1 << 63));
+  v4[10].next = 0; // 2 args
+  #assert !EGN_analyze_narrow(ts[..], v4[..], 3, wk[0..<30], wv[0..<30], rk[0..<30], rt[0..<30], cp[0..<30], niv[0..<30], nf[0..<30], pa[..], false, notes[..], nbuf[..], nst[..]).any;
+  v4[10].next = 11; v4[11].next = 12; // 4 args
+  #assert !EGN_analyze_narrow(ts[..], v4[..], 3, wk[0..<30], wv[0..<30], rk[0..<30], rt[0..<30], cp[0..<30], niv[0..<30], nf[0..<30], pa[..], false, notes[..], nbuf[..], nst[..]).any;
+  v4[11].next = 0; v4[8].proc = 2; // non-vec4
+  #assert !EGN_analyze_narrow(ts[..], v4[..], 3, wk[0..<30], wv[0..<30], rk[0..<30], rt[0..<30], cp[0..<30], niv[0..<30], nf[0..<30], pa[..], false, notes[..], nbuf[..], nst[..]).any;
+  v4[8].kind = AG_TAG_EXPR_ARRAY; v4[8].proc = 1; // non-call with proc=1
+  #assert !EGN_analyze_narrow(ts[..], v4[..], 3, wk[0..<30], wv[0..<30], rk[0..<30], rt[0..<30], cp[0..<30], niv[0..<30], nf[0..<30], pa[..], false, notes[..], nbuf[..], nst[..]).any;
+  v4[8].kind = AG_TAG_EXPR_CALL; v4[9].name = "none"; // non-view arg0
+  #assert !EGN_analyze_narrow(ts[..], v4[..], 3, wk[0..<30], wv[0..<30], rk[0..<30], rt[0..<30], cp[0..<30], niv[0..<30], nf[0..<30], pa[..], false, notes[..], nbuf[..], nst[..]).any;
+  v4[9].name = "v"; v4[10].type = 14; // non-fitting arg1
+  #assert !EGN_analyze_narrow(ts[..], v4[..], 3, wk[0..<30], wv[0..<30], rk[0..<30], rt[0..<30], cp[0..<30], niv[0..<30], nf[0..<30], pa[..], false, notes[..], nbuf[..], nst[..]).any;
+
+  // 3) said == true suppresses kernel N0203 when !any_box[0] && any_iv == true; empty kernel with nodes[1] EXPR_INT emits 0 notes
+  sn: [20]AG_Node;
+  sn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5, type = 11};
+  sn[2] = AG_Node.{kind = AG_TAG_PROC, name = "kemp", flags = AG_F_FLAG, head = 3, b = 4, type = 1};
+  sn[3] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11};
+  sn[4] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 0};
+  nst[0] = EGN_NoteState.{};
+  semp := EGN_analyze_narrow(ts[..], sn[..], 2, wk[0..<20], wv[0..<20], rk[0..<20], rt[0..<20], cp[0..<20], niv[0..<20], nf[0..<20], pa[..], true, notes[..], nbuf[..], nst[..]);
+  #assert !semp.any && nst[0].count == 0;
+  sn[4].head = 5;
+  sn[5] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "w1", type = 11, a = 6, loc = AG_Loc.{line = 77}};
+  sn[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_STAR, a = 7, b = 8, type = 11};
+  sn[7] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  sn[8] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1000000000000, type = 11};
+  nst[0] = EGN_NoteState.{};
+  ssn := EGN_analyze_narrow(ts[..], sn[..], 2, wk[0..<20], wv[0..<20], rk[0..<20], rt[0..<20], cp[0..<20], niv[0..<20], nf[0..<20], pa[..], true, notes[..], nbuf[..], nst[..]);
+  #assert !ssn.any && nst[0].count == 1 && notes[0].loc.line == 77;
+}
+
+#test "EGN Narrow nar_reads, nar_increment, 2^40 loop trips, and u32 range bounds" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, name = "u32", bits = 32, is_signed = false};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 16};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 14, length = 0};
+
+  wk: [240]u8; wv: [240]s64; rk: [240]u8; rt: [240]int; cp: [240]s32;
+  niv: [240]EGN_NIv; nf: [240]u8; pa: [128]bool;
+  notes: [16]EGN_Note; nbuf: [1024]u8; nst: [1]EGN_NoteState;
+
+  // Direct EGN_nar_reads and EGN_nar_increment tests
+  rn: [40]AG_Node;
+  rrk: [40]u8; rrt: [40]int;
+  rn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 99, name = "acc", type = 11};
+  rn[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "acc", type = 11}; rrk[2] = 1; rrt[2] = 10;
+  rn[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "oth", type = 11}; rrk[3] = 1; rrt[3] = 11;
+  rn[4] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "prm", type = 11}; rrk[4] = 3; rrt[4] = 10;
+  rn[5] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 2, b = 1};
+  rn[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 1, b = 2};
+  rn[7] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 1, b = 1, c = 2};
+  rn[8] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 9};
+  rn[9] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 2};
+  #assert !EGN_nar_reads(rn[..], rrk[..], rrt[..], 0, 10);
+  #assert !EGN_nar_reads(rn[..], rrk[..], rrt[..], 1, 10) && !EGN_nar_reads(rn[..], rrk[..], rrt[..], 3, 10) && !EGN_nar_reads(rn[..], rrk[..], rrt[..], 4, 10);
+  #assert EGN_nar_reads(rn[..], rrk[..], rrt[..], 2, 10) && EGN_nar_reads(rn[..], rrk[..], rrt[..], 5, 10);
+  #assert EGN_nar_reads(rn[..], rrk[..], rrt[..], 6, 10) && EGN_nar_reads(rn[..], rrk[..], rrt[..], 7, 10) && EGN_nar_reads(rn[..], rrk[..], rrt[..], 8, 10);
+
+  // nar_increment: += ok, += self, *= (not =), = non-binary, = minus, = x+y ok, = y+x ok, = x+x, = (x+1)+x, = other+other
+  rn[12] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, a = 1};
+  rn[13] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, a = 5};
+  rn[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_STAR_EQ, a = 5};
+  rn[15] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, a = 1};
+  rn[16] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_MINUS, a = 2, b = 1};
+  rn[17] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, a = 16};
+  rn[18] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, a = 5};
+  rn[19] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, a = 6};
+  rn[20] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 2, b = 2};
+  rn[21] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, a = 20};
+  rn[22] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 5, b = 2};
+  rn[23] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, a = 22};
+  rn[24] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 3, b = 4};
+  rn[25] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, a = 24};
+  rn[26] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 1, b = 3};
+  rn[27] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, a = 26};
+  rn[28] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 4, b = 1};
+  rn[29] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, a = 28};
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 12, 10) == 1;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 13, 10) == 0;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 14, 10) == 0;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 15, 10) == 0;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 17, 10) == 0;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 18, 10) == 1;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 19, 10) == 1;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 21, 10) == 0;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 23, 10) == 0;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 25, 10) == 0;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 27, 10) == 0;
+  #assert EGN_nar_increment(rn[..], rrk[..], rrt[..], 29, 10) == 0;
+
+  // Kernel kd: 2^20*2^20 ok vs 2^20*1048577 > 2^40 vs 2^20*2^20*2^24 (tp.hi!=0 && tp.lo==0!), added.hi!=0, masks in range/inc, *=, |=
+  nd: [180]AG_Node;
+  nd[1] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1048576, type = 11}; // 2^20
+  nd[2] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1048577, type = 11}; // 2^20 + 1
+  nd[3] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 16777216, type = 11}; // 2^24
+  nd[4] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 11};
+  nd[5] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  nd[6] = AG_Node.{kind = AG_TAG_PROC, name = "kd", flags = AG_F_FLAG, head = 7, b = 12, type = 1};
+  nd[7] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11, next = 8};
+  nd[8] = AG_Node.{kind = AG_TAG_PARAM, name = "p1", type = 11, next = 9};
+  nd[9] = AG_Node.{kind = AG_TAG_PARAM, name = "p2", type = 11, next = 10};
+  nd[10] = AG_Node.{kind = AG_TAG_PARAM, name = "p3", type = 11};
+  nd[12] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 13};
+  // t_ok := 0; for a: 0..<2^20 { for b: 0..<2^20 { t_ok += 0; } } -> bounded! [0, 0]!
+  // Whereas t_hi := 0; for a: 0..<2^20 { for b: 0..<2^20 { t_hi += 2^24; } } -> added = 2^64 (added.hi==1, added.lo==0) -> niv_full()!
+  nd[13] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "t_ok", type = 11, next = 14};
+  nd[14] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "t_hi", type = 11, next = 15};
+  nd[15] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "la", type = 11, a = 4, b = 1, c = 16, next = 22};
+  nd[16] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lb", type = 11, a = 4, b = 1, c = 17};
+  nd[17] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 18};
+  nd[18] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 19, a = 5, next = 20};
+  nd[19] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_ok", type = 11};
+  nd[20] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 21, a = 3};
+  nd[21] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_hi", type = 11};
+  // t_41 := 0; for a: 0..<2^20 { for b: 0..<(2^20+1) { t_41 += 1; } } -> tp.lo > 2^40 -> unbounded -> full!
+  nd[22] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "t_41", type = 11, next = 23};
+  nd[23] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lc", type = 11, a = 4, b = 1, c = 24, next = 28};
+  nd[24] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ld", type = 11, a = 4, b = 2, c = 25};
+  nd[25] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 26, a = 5};
+  nd[26] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_41", type = 11};
+  // t_64 := 0; for a: 0..<2^20 { for b: 0..<2^20 { for c: 0..<2^24 { t_64 += 1; } } } -> tp.hi==1, tp.lo==0 -> full!
+  nd[28] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "t_64", type = 11, next = 29};
+  nd[29] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "le", type = 11, a = 4, b = 1, c = 30, next = 36};
+  nd[30] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lf", type = 11, a = 4, b = 1, c = 31};
+  nd[31] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "lg", type = 11, a = 4, b = 3, c = 32};
+  nd[32] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 33, a = 5};
+  nd[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "t_64", type = 11};
+  // mask propagation: m_v := p0 & 1 (mask 1); for mr: (p1 & 1)..<(p2 & 3) { m_v += (p3 & 1); } -> m_v mask == 1|2|4|8 == 15!
+  nd[36] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "m_v", type = 11, a = 37, next = 40};
+  nd[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_AMP, a = 38, b = 5, type = 11};
+  nd[38] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  nd[40] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "mr", type = 11, a = 41, b = 43, c = 46, next = 50};
+  nd[41] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_AMP, a = 42, b = 5, type = 11};
+  nd[42] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p1", type = 11};
+  nd[43] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_AMP, a = 44, b = 45, type = 11};
+  nd[44] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p2", type = 11};
+  nd[45] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 3, type = 11};
+  nd[46] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 47, a = 48};
+  nd[47] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "m_v", type = 11};
+  nd[48] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_AMP, a = 49, b = 5, type = 11};
+  nd[49] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p3", type = 11};
+  // compound *= (bounded 0 * 2 == 0) vs |= (bop==0 -> full)
+  nd[50] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "cmul", type = 11, next = 51};
+  nd[51] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_STAR_EQ, c = 52, a = 45, next = 53};
+  nd[52] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "cmul", type = 11};
+  nd[53] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "cor", type = 11, next = 54};
+  nd[54] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PIPE_EQ, c = 55, a = 5};
+  nd[55] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "cor", type = 11};
+
+  smd := EGN_analyze_narrow(ts[..], nd[..], 6, wk[0..<180], wv[0..<180], rk[0..<180], rt[0..<180], cp[0..<180], niv[0..<180], nf[0..<180], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert smd.any && smd.guard == 15;
+  #assert niv[13].lo == 0 && niv[13].hi == (cast(s64)1 << 40) && EGN_niv_eq(niv[14], EGN_niv_full());
+  #assert EGN_niv_eq(niv[22], EGN_niv_full()) && EGN_niv_eq(niv[28], EGN_niv_full());
+  #assert niv[36].mask == 15 && niv[40].mask == 6;
+  #assert niv[50].lo == 0 && niv[50].hi == 0 && EGN_niv_eq(niv[53], EGN_niv_full());
+}
+
+#test "EGN Narrow scope/loop stacks, bad callees, walk/sites children, and u32 ranges" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, name = "f32", bits = 32};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, name = "int", bits = 64, is_signed = true};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, name = "u32", bits = 32, is_signed = false};
+  ts[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 14, length = 16};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 14, length = 0};
+
+  wk: [240]u8; wv: [240]s64; rk: [240]u8; rt: [240]int; cp: [240]s32;
+  niv: [240]EGN_NIv; nf: [240]u8; pa: [128]bool;
+  notes: [16]EGN_Note; nbuf: [1024]u8; nst: [1]EGN_NoteState;
+
+  // 1) 65 locals in block (kills scope_sp += 1 '1->2') + block shadow f32 restoring mark + 17 nested range & each loops x2 (kills loop_sp += 1 / -= 1)
+  ne: [240]AG_Node;
+  ne[1] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sent_int", type = 11};
+  ne[2] = AG_Node.{kind = AG_TAG_PROC, name = "ke", flags = AG_F_FLAG, head = 3, b = 5, type = 1};
+  ne[3] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11, next = 4};
+  ne[4] = AG_Node.{kind = AG_TAG_PARAM, name = "p1", type = 11};
+  ne[5] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 6};
+  // 65 f32 vars in inner block shadowing p0, then after block read p0!
+  ne[6] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10, next = 80};
+  for i: 0..<65 {
+    ne[10 + i] = AG_Node.{kind = AG_TAG_STMT_VAR, name = ifx i == 0 then "p0" else "f", type = 6, next = ifx i < 64 then (11 + i) else 76};
+  }
+  ne[76] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "in_blk", type = 11, a = 77};
+  ne[77] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  // Put 17 nested STMT_EACH FIRST (with 1-char name2="q" on i==16 shadowing param "q"!), THEN 17 nested STMT_RANGE!
+  ne[4].next = 135;
+  ne[135] = AG_Node.{kind = AG_TAG_PARAM, name = "q", type = 11};
+  ne[80] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "out_blk", type = 11, a = 81, next = 102};
+  ne[81] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  ne[82] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 11};
+  ne[83] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  for i: 0..<17 {
+    sid := 102 + i;
+    ne[sid] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "p0", name2 = ifx i == 16 then "q" else "", a = 81, c = ifx i < 16 then (sid + 1) else 130, next = ifx i == 0 then 84 else 0};
+  }
+  for i: 0..<17 {
+    sid := 84 + i;
+    ne[sid] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "p0", type = 17, a = 82, b = 83, c = ifx i < 16 then (sid + 1) else 0, next = ifx i == 0 then 125 else 0};
+  }
+  ne[130] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 120};
+  ne[120] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "in_each", type = 11, a = 121, next = 129};
+  ne[121] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 82, b = 82, c = 123, type = 11};
+  ne[122] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  ne[123] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p1", type = 11};
+  ne[129] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "in_each_q", type = 11, a = 136};
+  ne[136] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "q", type = 11};
+  ne[125] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "after_loops", type = 11, a = 126, next = 127};
+  ne[126] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  ne[127] = AG_Node.{kind = AG_TAG_STMT_LEASE, b = 128};
+  ne[128] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p1", type = 11};
+  sme := EGN_analyze_narrow(ts[..], ne[..], 2, wk[..], wv[..], rk[..], rt[..], cp[..], niv[..], nf[..], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert sme.any && EGN_niv_eq(niv[76], EGN_niv_full()) && niv[80].mask == 1;
+  #assert niv[120].lo == 0 && niv[120].hi == EM_NARROW_BOUND && niv[120].mask == 2 && EGN_niv_eq(niv[129], EGN_niv_full());
+  #assert niv[125].mask == 1 && rk[128] == 3;
+
+  // 2) Bad callees (2-stmt, void, f32, const-ident in callee) + nar_defs llo/lhi empty/wide + nrest reset (ev<0, !fits32) + u32 range guards
+  nf_n: [200]AG_Node;
+  nf_n[1] = AG_Node.{kind = AG_TAG_CONSTANT, a = 2};
+  nf_n[2] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 8, type = 11};
+  nf_n[3] = AG_Node.{kind = AG_TAG_PROC, name = "h2s", b = 4, type = 11};
+  nf_n[4] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 5};
+  nf_n[5] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 2, next = 6};
+  nf_n[6] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 2};
+  nf_n[7] = AG_Node.{kind = AG_TAG_PROC, name = "hf32", b = 8, type = 6};
+  nf_n[8] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 9};
+  nf_n[9] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 10};
+  nf_n[10] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 6};
+  nf_n[11] = AG_Node.{kind = AG_TAG_PROC, name = "hcst", head = 12, b = 13, type = 11};
+  nf_n[12] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 11};
+  nf_n[13] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  nf_n[14] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 15};
+  nf_n[15] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_PLUS, a = 16, b = 17, type = 11};
+  nf_n[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", constant = 1, type = 11}; // constant named "a"!
+  nf_n[17] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, name = "a", type = 11}; // EXPR_INT named "a"!
+
+  nf_n[20] = AG_Node.{kind = AG_TAG_PROC, name = "kf", flags = AG_F_FLAG, head = 21, b = 23, type = 1};
+  nf_n[21] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11, next = 22};
+  nf_n[22] = AG_Node.{kind = AG_TAG_PARAM, name = "p1", type = 11};
+  nf_n[23] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 24};
+  // c1 := h2s(); c2 := hf32(); c3 := hcst(100) -> 8 + 1 == 9!
+  nf_n[24] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c1", type = 11, a = 25, next = 26};
+  nf_n[25] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3, type = 11};
+  nf_n[26] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c2", type = 11, a = 27, next = 28};
+  nf_n[27] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 7, type = 11};
+  nf_n[28] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "c3", type = 11, a = 29, next = 31};
+  nf_n[29] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 11, head = 30, type = 11};
+  nf_n[30] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 100, type = 11};
+  // llo empty, lhi empty, !fits32(llo), !fits32(lhi), ev < 0 reset, !fits32(ev) reset
+  nf_n[31] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "b_llo", type = 11, next = 32};
+  nf_n[32] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "b_lhi", type = 11, next = 33};
+  nf_n[33] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "b_wlo", type = 11, next = 34};
+  nf_n[34] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "b_whi", type = 11, next = 35};
+  nf_n[35] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "r_neg", type = 11, next = 36};
+  nf_n[36] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "r_wid", type = 11, next = 37};
+  nf_n[37] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "late5", type = 11, a = 2, next = 38};
+  nf_n[38] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "rl1", type = 11, a = 39, b = 2, c = 40, next = 42};
+  nf_n[39] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "late5", type = 11};
+  nf_n[40] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 41, a = 17};
+  nf_n[41] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b_llo", type = 11};
+  nf_n[42] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "rl2", type = 11, a = 17, b = 39, c = 43, next = 45};
+  nf_n[43] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 44, a = 17};
+  nf_n[44] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b_lhi", type = 11};
+  nf_n[45] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "rl3", type = 11, a = 46, b = 2, c = 47, next = 49};
+  nf_n[46] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c1", type = 11}; // full!
+  nf_n[47] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 48, a = 17};
+  nf_n[48] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b_wlo", type = 11};
+  nf_n[49] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "rl4", type = 11, a = 17, b = 46, c = 50, next = 52};
+  nf_n[50] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 51, a = 17};
+  nf_n[51] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b_whi", type = 11};
+  // r_neg += p0; r_neg += -1; r_neg = 3;  AND  r_wid += p0; r_wid += c1;
+  nf_n[52] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 53, a = 54, next = 55};
+  nf_n[53] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "r_neg", type = 11};
+  nf_n[54] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  nf_n[55] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 53, a = 56, next = 57};
+  nf_n[56] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = EGN_TOK_MINUS, a = 17, type = 11};
+  nf_n[57] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_EQUAL, c = 53, a = 2, next = 58};
+  nf_n[58] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 59, a = 54, next = 60};
+  nf_n[59] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "r_wid", type = 11};
+  nf_n[60] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 59, a = 46, next = 62};
+  // u32 range edge cases: non-iv a, non-iv b, -1..<2^31, [0,5e9]..<2^31, 0..<-3e9, [3e9,5e9]..<3000000001
+  nf_n[62] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "uf1", type = 11, a = 10, b = 2, c = 0, next = 63};
+  nf_n[63] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "uf2", type = 11, a = 2, b = 10, c = 0, next = 64};
+  nf_n[64] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2147483648, type = 11};
+  nf_n[65] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5000000000, type = 11};
+  nf_n[66] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 3000000000, type = 11};
+  nf_n[67] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 3000000001, type = 11};
+  nf_n[68] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = EGN_TOK_MINUS, a = 66, type = 11};
+  nf_n[69] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 2, b = 17, c = 65, type = 11};
+  nf_n[70] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 2, b = 66, c = 65, type = 11};
+  nf_n[63].next = 71;
+  nf_n[71] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ur_a", type = 11, a = 56, b = 64, c = 0, next = 72};
+  nf_n[72] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ur_b", type = 11, a = 69, b = 64, c = 0, next = 73};
+  nf_n[73] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ur_c", type = 11, a = 17, b = 68, c = 0, next = 74};
+  nf_n[74] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ur_d", type = 11, a = 70, b = 67, c = 0, next = 75};
+  nf_n[75] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "sr_neg", type = 11, a = 56, b = 2, c = 0, next = 76};
+  nf_n[76] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ur_ok", type = 11, a = 17, b = 66, c = 0};
+
+  smf := EGN_analyze_narrow(ts[..], nf_n[..], 20, wk[0..<200], wv[0..<200], rk[0..<200], rt[0..<200], cp[0..<200], niv[0..<200], nf[0..<200], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert smf.any && smf.guard == 0;
+  #assert EGN_niv_eq(niv[24], EGN_niv_full()) && EGN_niv_eq(niv[26], EGN_niv_full()) && niv[28].lo == 9 && niv[28].hi == 9;
+  #assert niv[31].lo == 0 && niv[31].hi == 0 && niv[32].hi == 7 && EGN_niv_eq(niv[33], EGN_niv_full()) && EGN_niv_eq(niv[34], EGN_niv_full());
+  #assert EGN_niv_eq(niv[35], EGN_niv_full()) && EGN_niv_eq(niv[36], EGN_niv_full());
+  #assert (nf[71] & EGN_NF_S32) == 0 && (nf[72] & EGN_NF_S32) == 0 && (nf[73] & EGN_NF_S32) == 0 && (nf[74] & EGN_NF_S32) == 0;
+  #assert (nf[75] & EGN_NF_S32) != 0 && (nf[75] & EGN_NF_U32) == 0 && (nf[76] & EGN_NF_S32) != 0 && (nf[76] & EGN_NF_U32) != 0;
+
+  // 3) Isolated walk/sites children: if-then, if-else, each.a, lease.b, field->slice->ifx, call.head, thread_loop mask, non-ident .name, range-view
+  ws: [50]AG_Node;
+  ws[1] = AG_Node.{kind = AG_TAG_PROC, name = "kws", flags = AG_F_FLAG, head = 2, b = 5, type = 1};
+  ws[2] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11, next = 3};
+  ws[3] = AG_Node.{kind = AG_TAG_PARAM, name = "p1", type = 11, next = 4};
+  ws[4] = AG_Node.{kind = AG_TAG_PARAM, name = "v", type = 17};
+  ws[5] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 6};
+  ws[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  ws[11] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5, type = 11};
+  ws[12] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_LT, a = 10, b = 11, type = 2};
+  ws[13] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 2};
+  ws[14] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 12};
+
+  ws[6] = AG_Node.{kind = AG_TAG_STMT_IF, a = 13, c = 14, d = 0};
+  sws := EGN_analyze_narrow(ts[..], ws[..], 1, wk[0..<50], wv[0..<50], rk[0..<50], rt[0..<50], cp[0..<50], niv[0..<50], nf[0..<50], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert sws.any && sws.guard == 1;
+  ws[6] = AG_Node.{kind = AG_TAG_STMT_IF, a = 13, c = 0, d = 14};
+  sws = EGN_analyze_narrow(ts[..], ws[..], 1, wk[0..<50], wv[0..<50], rk[0..<50], rt[0..<50], cp[0..<50], niv[0..<50], nf[0..<50], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert sws.any && sws.guard == 1;
+  ws[15] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "v", type = 17};
+  ws[16] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 12, b = 11, c = 11, type = 14};
+  ws[17] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 13, b = 11, c = 16, type = 14};
+  ws[18] = AG_Node.{kind = AG_TAG_EXPR_SLICE, name = "v", a = 15, b = 17, c = 11, type = 17};
+  ws[6] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "x", a = 18, c = 0};
+  sws = EGN_analyze_narrow(ts[..], ws[..], 1, wk[0..<50], wv[0..<50], rk[0..<50], rt[0..<50], cp[0..<50], niv[0..<50], nf[0..<50], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert sws.any && sws.guard == 1 && rk[18] == 0;
+  ws[19] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = -2, a = 18, type = 11};
+  ws[20] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 15, b = 17, type = 11};
+  ws[6] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 19};
+  sws = EGN_analyze_narrow(ts[..], ws[..], 1, wk[0..<50], wv[0..<50], rk[0..<50], rt[0..<50], cp[0..<50], niv[0..<50], nf[0..<50], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert sws.any && sws.guard == 1;
+  ws[6] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 20};
+  sws = EGN_analyze_narrow(ts[..], ws[..], 1, wk[0..<50], wv[0..<50], rk[0..<50], rt[0..<50], cp[0..<50], niv[0..<50], nf[0..<50], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert sws.any && sws.guard == 1;
+  ws[30] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 14, next = 19};
+  ws[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 30, type = 6};
+  ws[6] = AG_Node.{kind = AG_TAG_STMT_LEASE, b = 21};
+  sws = EGN_analyze_narrow(ts[..], ws[..], 1, wk[0..<50], wv[0..<50], rk[0..<50], rt[0..<50], cp[0..<50], niv[0..<50], nf[0..<50], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert sws.any && sws.guard == 1;
+  // 3g: bounded == true, added == 0, added_mask == 1 -> local mask MUST stay 0!
+  ws[31] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "z_am", type = 11, next = 32};
+  ws[32] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "kz", type = 11, a = 35, b = 33, c = 36};
+  ws[33] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_AMP, a = 10, b = 34, type = 11};
+  ws[34] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  ws[35] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 11};
+  ws[36] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = EGN_TOK_PLUS_EQ, c = 37, a = 35};
+  ws[37] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "z_am", type = 11};
+  ws[5].head = 31;
+  sws = EGN_analyze_narrow(ts[..], ws[..], 1, wk[0..<50], wv[0..<50], rk[0..<50], rt[0..<50], cp[0..<50], niv[0..<50], nf[0..<50], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert niv[31].mask == 0;
+  ws[5].head = 6;
+  ws[22] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 15, b = 11, c = 11, type = 17};
+  ws[23] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 24};
+  ws[24] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 25, b = 11, type = 14};
+  ws[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "rv", type = 17};
+  ws[6] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "rv", type = 17, a = 22, b = 11, c = 23};
+  sws = EGN_analyze_narrow(ts[..], ws[..], 1, wk[0..<50], wv[0..<50], rk[0..<50], rt[0..<50], cp[0..<50], niv[0..<50], nf[0..<50], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert !sws.any;
+  ws[26] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 11};
+  ws[27] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_AMP, a = 10, b = 26, type = 11};
+  ws[28] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p1", type = 11};
+  ws[29] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = EGN_TOK_AMP, a = 28, b = 26, type = 11};
+  ws[6] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "tm", type = 11, a = 27, b = 29, c = 0};
+  wk[6] = EGN_WK_THREAD_LOOP; wv[6] = 32;
+  sws = EGN_analyze_narrow(ts[..], ws[..], 1, wk[0..<50], wv[0..<50], rk[0..<50], rt[0..<50], cp[0..<50], niv[0..<50], nf[0..<50], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert sws.any && sws.guard == 3;
+}

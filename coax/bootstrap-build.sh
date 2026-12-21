@@ -297,7 +297,7 @@ for ctir_mod in parse_common parse_llvm parse_arm64 parse_x86_64 parse_ptx ast_l
   gate "$work/stage0" test "lib/compiler/ctir/$ctir_mod.coax" --library
   gate "$work/stage0" mutate "lib/compiler/ctir/$ctir_mod.coax" --root-only --library
 done
-for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
+for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit emit/gpu-narrow emit/cuda-emit emit/metal-compute-emit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
   gate "$work/stage0" test "lib/compiler/$pass.coax" --library
   gate "$work/stage0" mutate "lib/compiler/$pass.coax" --root-only --library
 done
@@ -417,7 +417,7 @@ gate "$work/coax" test lib/compiler/ctir/tv_spirv.coax --library
 for ctir_mod in parse_common parse_llvm parse_arm64 parse_x86_64 parse_ptx ast_lower emit_c_harness emit_spirv emit_ptx lockstep driver; do
   gate "$work/coax" test "lib/compiler/ctir/$ctir_mod.coax" --library
 done
-for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
+for pass in ast-graph emit/spirv-tree emit/shader-tree emit/compute-common emit/compute-scan emit/compute-admit emit/gpu-narrow emit/cuda-emit emit/metal-compute-emit contracts ref-of passes/ref-of-pass passes/linear-pass passes/contracts-pass passes/lease-pass passes/goals-pass stack-bound cache-cutoff cache/canon-hash cache/records eval verify verify/plan verify/mutants verify/runner emit-c driver driver/errors driver/proto driver/compat driver/query driver/skeleton driver/jobs driver/serve passes/concurrency-pass passes/effects-facts passes/effects-render passes/stack-su passes/sandbox-emit; do
   gate "$work/coax" test "lib/compiler/$pass.coax" --library
 done
 "$work/coax" c lib/compiler/driver/errors.coax --library --header "$work/final-errors-pass.h" > "$work/final-errors-pass.c"

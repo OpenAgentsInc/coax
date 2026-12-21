@@ -48,6 +48,9 @@
 #load "verify/mutants.coax";
 #load "verify/runner.coax";
 #load "emit-c.coax";
+#load "emit/gpu-narrow.coax";
+#load "emit/cuda-emit.coax";
+#load "emit/metal-compute-emit.coax";
 #load "driver.coax";
 #load "driver/errors.coax";
 #load "driver/proto.coax";
