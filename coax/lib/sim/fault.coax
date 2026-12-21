@@ -1,0 +1,387 @@
+// Deterministic step-counter fault-injection and resource-budget harness.
+//
+// Callers own `[1] FaultSchedule` on the stack or inside a test fixture; no
+// heap storage, global state, host clock, or randomness is used.
+//
+// - `fail_at_step == 0` disables step faults (for baseline dry runs that count
+//   `step_count` and `budget_used`). `fail_at_step >= 1` triggers on the
+//   1-based operation index where `step_count` reaches `fail_at_step`,
+//   incrementing `triggered_count` and returning `fault_code` (which must be
+//   non-zero whenever `fail_at_step >= 1`).
+// - `budget_limit < 0` (`FAULT_UNLIMITED`) admits arbitrary non-negative takes
+//   up to `FAULT_MAX_UNITS` while still recording `budget_used`. A non-negative
+//   `budget_limit` enforces `budget_used + amount <= budget_limit` without
+//   signed overflow or partial mutation on refusal.
+// - After a fault-free baseline run (`fail_at_step == 0`) records
+//   `observed := sched[0].step_count`, `fault_next_sweep_step(sched, observed)`
+//   iterates `fail_at_step` across `1..=observed`, zeroing per-run counters on
+//   each step and resetting `fail_at_step` back to `0` once the sweep completes.
+#module "coax.sim.fault";
+#export FAULT_OK, FAULT_ERR_INVALID, FAULT_UNLIMITED, FAULT_MAX_UNITS,
+        FaultSchedule, fault_init, fault_reset_for_step, fault_step,
+        fault_budget_take, fault_exhausted, fault_next_sweep_step;
+#authority;
+
+FAULT_OK :: 0;
+FAULT_ERR_INVALID :: -1;
+FAULT_UNLIMITED :: -1;
+FAULT_MAX_UNITS :: 9223372036854775807;
+
+FaultSchedule :: struct {
+  fail_at_step: int;
+  fault_code: int;
+  budget_limit: int;
+  budget_used: int;
+  step_count: int;
+  triggered_count: int;
+}
+
+fault_init :: (sched: [] FaultSchedule, fail_at_step: int, fault_code: int, budget_limit: int) -> bool
+  #export_c
+  #effects(reads, writes, traps)
+{
+  if sched.count < 1 || fail_at_step < 0 || (fail_at_step != 0 && fault_code == 0) {
+    return false;
+  }
+  sched[0] = FaultSchedule.{
+    fail_at_step = fail_at_step,
+    fault_code = fault_code,
+    budget_limit = budget_limit,
+    budget_used = 0,
+    step_count = 0,
+    triggered_count = 0,
+  };
+  return true;
+}
+
+fault_reset_for_step :: (sched: [] FaultSchedule, fail_at_step: int) -> bool
+  #export_c
+  #effects(reads, writes, traps)
+{
+  if sched.count < 1 || fail_at_step < 0 || (fail_at_step != 0 && sched[0].fault_code == 0) {
+    return false;
+  }
+  sched[0].fail_at_step = fail_at_step;
+  sched[0].budget_used = 0;
+  sched[0].step_count = 0;
+  sched[0].triggered_count = 0;
+  return true;
+}
+
+fault_step :: (sched: [] FaultSchedule) -> int
+  #export_c
+  #effects(reads, writes, traps)
+{
+  if sched.count < 1 ||
+     sched[0].fail_at_step < 0 ||
+     (sched[0].fail_at_step != 0 && sched[0].fault_code == 0) ||
+     sched[0].step_count < 0 ||
+     sched[0].triggered_count < 0 ||
+     sched[0].step_count == FAULT_MAX_UNITS {
+    return FAULT_ERR_INVALID;
+  }
+  next := sched[0].step_count + 1;
+  if next == sched[0].fail_at_step {
+    if sched[0].triggered_count == FAULT_MAX_UNITS {
+      return FAULT_ERR_INVALID;
+    }
+    sched[0].step_count = next;
+    sched[0].triggered_count += 1;
+    return sched[0].fault_code;
+  }
+  sched[0].step_count = next;
+  return FAULT_OK;
+}
+
+fault_budget_take :: (sched: [] FaultSchedule, amount: int) -> bool
+  #export_c
+  #effects(reads, writes, traps)
+{
+  if sched.count < 1 || amount < 0 || sched[0].budget_used < 0 {
+    return false;
+  }
+  limit := sched[0].budget_limit;
+  used := sched[0].budget_used;
+  if limit < 0 {
+    if amount > FAULT_MAX_UNITS - used {
+      return false;
+    }
+  } else {
+    if used > limit || amount > limit - used {
+      return false;
+    }
+  }
+  sched[0].budget_used = used + amount;
+  return true;
+}
+
+fault_exhausted :: (sched: [] const FaultSchedule) -> bool
+  #export_c
+  #effects(reads, traps)
+{
+  if sched.count < 1 {
+    return true;
+  }
+  if sched[0].triggered_count > 0 {
+    return true;
+  }
+  return sched[0].budget_limit >= 0 && sched[0].budget_used >= sched[0].budget_limit;
+}
+
+fault_next_sweep_step :: (sched: [] FaultSchedule, observed_steps: int) -> bool
+  #export_c
+  #effects(reads, writes, traps)
+{
+  if sched.count < 1 || observed_steps < 0 || sched[0].fail_at_step < 0 {
+    return false;
+  }
+  if sched[0].fail_at_step >= observed_steps {
+    _ = fault_reset_for_step(sched, 0);
+    return false;
+  }
+  return fault_reset_for_step(sched, sched[0].fail_at_step + 1);
+}
+
+// --- Transactional simulation helpers used by #test and #forall ---
+
+FaultSimOutcome :: struct {
+  failed_step: int;
+  code: int;
+}
+
+fault_sim_transfer_tx :: (balances: [] int, journal: [] int, sched: [] FaultSchedule, legs: int, fee_per_leg: int) -> Result(int, FaultSimOutcome)
+  #effects(reads, writes, traps)
+{
+  #transaction {
+    moved := 0;
+    for i: 0..<legs {
+      rc := fault_step(sched);
+      if rc != FAULT_OK {
+        return Result(int, FaultSimOutcome).{err = FaultSimOutcome.{failed_step = sched[0].step_count, code = rc}};
+      }
+      if !fault_budget_take(sched, fee_per_leg) {
+        return Result(int, FaultSimOutcome).{err = FaultSimOutcome.{failed_step = sched[0].step_count, code = -200}};
+      }
+      balances[0] -= 10;
+      balances[i + 1] += 10;
+      journal[0] += 1;
+      moved += 10;
+    }
+    // Final commit checkpoint step
+    rc_commit := fault_step(sched);
+    if rc_commit != FAULT_OK {
+      return Result(int, FaultSimOutcome).{err = FaultSimOutcome.{failed_step = sched[0].step_count, code = rc_commit}};
+    }
+    journal[1] = moved;
+    return Result(int, FaultSimOutcome).{ok = moved};
+  }
+}
+
+#forall "every fault step 1..N rolls back #transaction state cleanly and final run commits" legs: 0..<5 {
+  orig_balances := [6] int.[100, 1, 2, 3, 4, 5];
+  orig_journal := [2] int.[7, 99];
+  balances := orig_balances;
+  journal := orig_journal;
+
+  sched: [1] FaultSchedule;
+  #assert fault_init(sched[..], 0, 77, FAULT_UNLIMITED);
+
+  // 1. Baseline fault-free dry run on scratch state to discover total steps (legs + 1).
+  dry_balances := orig_balances;
+  dry_journal := orig_journal;
+  switch fault_sim_transfer_tx(dry_balances[..], dry_journal[..], sched[..], legs, 3) {
+    case ok(moved) { #assert moved == legs * 10; }
+    case err(e) { #assert false; }
+  }
+  observed := sched[0].step_count;
+  #assert observed == legs + 1 && sched[0].budget_used == legs * 3 && sched[0].triggered_count == 0;
+
+  // 2. Deterministic fault sweep across every k in 1..=observed.
+  swept := 0;
+  while fault_next_sweep_step(sched[..], observed) {
+    swept += 1;
+    #assert sched[0].fail_at_step == swept && sched[0].step_count == 0 && sched[0].budget_used == 0 && sched[0].triggered_count == 0;
+    switch fault_sim_transfer_tx(balances[..], journal[..], sched[..], legs, 3) {
+      case ok(moved) { #assert false; }
+      case err(e) {
+        #assert e.failed_step == swept && e.code == 77;
+      }
+    }
+    // Every in-memory write inside #transaction must have rolled back identically.
+    for b_idx: 0..<6 { #assert balances[b_idx] == orig_balances[b_idx]; }
+    #assert journal[0] == orig_journal[0] && journal[1] == orig_journal[1];
+  }
+  #assert swept == observed && sched[0].fail_at_step == 0 && sched[0].step_count == 0;
+
+  // 3. Post-sweep execution commits cleanly because fault_next_sweep_step disarmed fail_at_step to 0.
+  switch fault_sim_transfer_tx(balances[..], journal[..], sched[..], legs, 3) {
+    case ok(moved) { #assert moved == legs * 10; }
+    case err(e) { #assert false; }
+  }
+  #assert balances[0] == 100 - legs * 10;
+  for i: 0..<legs { #assert balances[i + 1] == orig_balances[i + 1] + 10; }
+  for i: legs..<5 { #assert balances[i + 1] == orig_balances[i + 1]; }
+  #assert journal[0] == 7 + legs && journal[1] == legs * 10;
+}
+
+#forall "budget deadline refuses mid-transaction and rolls back all prior leg writes" cap_legs: 0..<4 {
+  orig := [5] int.[80, 10, 20, 30, 40];
+  balances := orig;
+  journal := [2] int.[3, 4];
+  sched: [1] FaultSchedule;
+  // Allow `cap_legs * 5` units when 4 legs require 20 units total -> fails on leg `cap_legs + 1`.
+  #assert fault_init(sched[..], 0, 55, cap_legs * 5);
+  switch fault_sim_transfer_tx(balances[..], journal[..], sched[..], 4, 5) {
+    case ok(moved) { #assert false; }
+    case err(e) {
+      #assert e.code == -200 && e.failed_step == cap_legs + 1;
+    }
+  }
+  for i: 0..<5 { #assert balances[i] == orig[i]; }
+  #assert journal[0] == 3 && journal[1] == 4;
+}
+
+#test "init, reset, and slice-count guard contracts" {
+  empty_buf: [2] FaultSchedule;
+  empty := empty_buf[0..<0];
+  #assert !fault_init(empty, 0, 1, 10);
+  #assert !fault_reset_for_step(empty, 0);
+  #assert fault_step(empty) == FAULT_ERR_INVALID;
+  #assert !fault_budget_take(empty, 0);
+  #assert fault_exhausted(empty);
+  #assert !fault_next_sweep_step(empty, 1);
+
+  // Two-element slice also works on element 0 without disturbing element 1.
+  pair: [2] FaultSchedule;
+  pair[1] = FaultSchedule.{fail_at_step = 9, fault_code = 99, budget_limit = 50, budget_used = 12, step_count = 4, triggered_count = 1};
+  #assert fault_init(pair[..], 2, -7, 25);
+  #assert pair[0].fail_at_step == 2 && pair[0].fault_code == -7 && pair[0].budget_limit == 25;
+  #assert pair[0].budget_used == 0 && pair[0].step_count == 0 && pair[0].triggered_count == 0;
+  #assert pair[1].fail_at_step == 9 && pair[1].fault_code == 99 && pair[1].budget_used == 12;
+
+  #assert fault_step(pair[..]) == FAULT_OK && pair[0].step_count == 1;
+  #assert fault_budget_take(pair[..], 10) && pair[0].budget_used == 10;
+  #assert !fault_exhausted(pair[..]);
+  #assert fault_next_sweep_step(pair[..], 3) && pair[0].fail_at_step == 3 && pair[0].step_count == 0 && pair[0].budget_used == 0;
+  #assert fault_reset_for_step(pair[..], 1) && pair[0].fail_at_step == 1 && pair[1].step_count == 4;
+
+  // Dirty schedule refuses negative fail_at_step or zero fault_code when armed, leaving fields intact.
+  s: [1] FaultSchedule;
+  s[0] = FaultSchedule.{fail_at_step = 3, fault_code = 42, budget_limit = 8, budget_used = 5, step_count = 2, triggered_count = 1};
+  #assert !fault_init(s[..], -1, 42, 8);
+  #assert !fault_init(s[..], 1, 0, 8);
+  #assert !fault_init(s[..], 5, 0, -1);
+  #assert s[0].fail_at_step == 3 && s[0].fault_code == 42 && s[0].budget_used == 5 && s[0].step_count == 2 && s[0].triggered_count == 1;
+
+  // Disarmed schedule (fail_at_step == 0) permits fault_code == 0, then refuses arming via reset while fault_code == 0.
+  #assert fault_init(s[..], 0, 0, 12);
+  #assert s[0].fail_at_step == 0 && s[0].fault_code == 0 && s[0].budget_limit == 12;
+  #assert s[0].budget_used == 0 && s[0].step_count == 0 && s[0].triggered_count == 0;
+  s[0].step_count = 4;
+  s[0].budget_used = 3;
+  s[0].triggered_count = 2;
+  #assert !fault_reset_for_step(s[..], -1) && s[0].step_count == 4;
+  #assert !fault_reset_for_step(s[..], 1) && s[0].step_count == 4 && s[0].fail_at_step == 0;
+  #assert fault_reset_for_step(s[..], 0);
+  #assert s[0].step_count == 0 && s[0].budget_used == 0 && s[0].triggered_count == 0 && s[0].budget_limit == 12;
+}
+
+#test "fault_step exact trigger, post-trigger continuation, corruption guards, and INT64_MAX bounds" {
+  s: [1] FaultSchedule;
+  #assert fault_init(s[..], 3, 404, -1);
+  #assert fault_step(s[..]) == FAULT_OK && s[0].step_count == 1 && s[0].triggered_count == 0 && !fault_exhausted(s[..]);
+  #assert fault_step(s[..]) == FAULT_OK && s[0].step_count == 2 && s[0].triggered_count == 0 && !fault_exhausted(s[..]);
+  #assert fault_step(s[..]) == 404 && s[0].step_count == 3 && s[0].triggered_count == 1 && fault_exhausted(s[..]);
+  #assert fault_step(s[..]) == FAULT_OK && s[0].step_count == 4 && s[0].triggered_count == 1 && fault_exhausted(s[..]);
+
+  // Corrupted fields are refused cleanly without mutating counters or overflowing.
+  bad: [1] FaultSchedule;
+  bad[0] = FaultSchedule.{fail_at_step = -1, fault_code = 9};
+  #assert fault_step(bad[..]) == FAULT_ERR_INVALID && bad[0].step_count == 0;
+
+  bad[0] = FaultSchedule.{fail_at_step = 1, fault_code = 0};
+  #assert fault_step(bad[..]) == FAULT_ERR_INVALID && bad[0].step_count == 0;
+
+  bad[0] = FaultSchedule.{fail_at_step = 0, fault_code = 0, step_count = -1};
+  #assert fault_step(bad[..]) == FAULT_ERR_INVALID && bad[0].step_count == -1;
+
+  bad[0] = FaultSchedule.{fail_at_step = 0, fault_code = 0, step_count = 0, triggered_count = -1};
+  #assert fault_step(bad[..]) == FAULT_ERR_INVALID && bad[0].step_count == 0;
+
+  // Exact ceiling step_count == FAULT_MAX_UNITS - 1 advances to FAULT_MAX_UNITS; next refuses.
+  bad[0] = FaultSchedule.{fail_at_step = 0, fault_code = 0, step_count = FAULT_MAX_UNITS - 1, triggered_count = 0};
+  #assert fault_step(bad[..]) == FAULT_OK && bad[0].step_count == FAULT_MAX_UNITS;
+  #assert fault_step(bad[..]) == FAULT_ERR_INVALID && bad[0].step_count == FAULT_MAX_UNITS;
+
+  // Triggering at FAULT_MAX_UNITS when triggered_count is FAULT_MAX_UNITS - 1 vs FAULT_MAX_UNITS.
+  bad[0] = FaultSchedule.{fail_at_step = FAULT_MAX_UNITS, fault_code = 91, step_count = FAULT_MAX_UNITS - 1, triggered_count = FAULT_MAX_UNITS - 1};
+  #assert fault_step(bad[..]) == 91 && bad[0].step_count == FAULT_MAX_UNITS && bad[0].triggered_count == FAULT_MAX_UNITS;
+
+  bad[0] = FaultSchedule.{fail_at_step = 2, fault_code = 91, step_count = 1, triggered_count = FAULT_MAX_UNITS};
+  #assert fault_step(bad[..]) == FAULT_ERR_INVALID && bad[0].step_count == 1 && bad[0].triggered_count == FAULT_MAX_UNITS;
+}
+
+#test "fault_budget_take and fault_exhausted exact boundaries and overflow refusal" {
+  s: [1] FaultSchedule;
+  // Zero budget: 0 is already exhausted, taking 0 succeeds, taking 1 refuses.
+  #assert fault_init(s[..], 0, 1, 0);
+  #assert fault_exhausted(s[..]);
+  #assert fault_budget_take(s[..], 0) && s[0].budget_used == 0;
+  #assert !fault_budget_take(s[..], 1) && s[0].budget_used == 0;
+  #assert !fault_budget_take(s[..], -1) && s[0].budget_used == 0;
+
+  // Finite budget = 10: exact fill, refusal without mutation, and zero take at full capacity.
+  #assert fault_init(s[..], 0, 1, 10);
+  #assert !fault_exhausted(s[..]);
+  #assert fault_budget_take(s[..], 4) && s[0].budget_used == 4 && !fault_exhausted(s[..]);
+  #assert !fault_budget_take(s[..], 7) && s[0].budget_used == 4 && !fault_exhausted(s[..]);
+  #assert fault_budget_take(s[..], 6) && s[0].budget_used == 10 && fault_exhausted(s[..]);
+  #assert fault_budget_take(s[..], 0) && s[0].budget_used == 10 && fault_exhausted(s[..]);
+  #assert !fault_budget_take(s[..], 1) && s[0].budget_used == 10;
+
+  // Corrupted budget_used (< 0 or > budget_limit) is refused even for amount == 0.
+  s[0].budget_used = -1;
+  #assert !fault_budget_take(s[..], 0) && s[0].budget_used == -1;
+  s[0].budget_used = 11;
+  #assert fault_exhausted(s[..]);
+  #assert !fault_budget_take(s[..], 0) && s[0].budget_used == 11;
+
+  // Unlimited budget (< 0) admits takes up to FAULT_MAX_UNITS and never reports budget exhaustion.
+  #assert fault_init(s[..], 0, 1, -1);
+  s[0].budget_used = FAULT_MAX_UNITS - 5;
+  #assert !fault_exhausted(s[..]);
+  #assert !fault_budget_take(s[..], 6) && s[0].budget_used == FAULT_MAX_UNITS - 5;
+  #assert fault_budget_take(s[..], 5) && s[0].budget_used == FAULT_MAX_UNITS && !fault_exhausted(s[..]);
+  #assert fault_budget_take(s[..], 0) && s[0].budget_used == FAULT_MAX_UNITS;
+  #assert !fault_budget_take(s[..], 1) && s[0].budget_used == FAULT_MAX_UNITS;
+}
+
+#test "fault_next_sweep_step zero-step, negative-step, and invalid-schedule boundaries" {
+  s: [1] FaultSchedule;
+  #assert fault_init(s[..], 0, 7, 100);
+  s[0].step_count = 5;
+  s[0].budget_used = 12;
+  s[0].triggered_count = 1;
+
+  // Negative observed_steps refuses without mutating counters.
+  #assert !fault_next_sweep_step(s[..], -1) && s[0].step_count == 5 && s[0].budget_used == 12 && s[0].triggered_count == 1;
+
+  // Corrupted negative fail_at_step refuses without mutating counters.
+  s[0].fail_at_step = -1;
+  #assert !fault_next_sweep_step(s[..], 2) && s[0].fail_at_step == -1 && s[0].step_count == 5;
+
+  // Zero observed_steps resets counters cleanly and returns false.
+  s[0].fail_at_step = 0;
+  #assert !fault_next_sweep_step(s[..], 0);
+  #assert s[0].fail_at_step == 0 && s[0].step_count == 0 && s[0].budget_used == 0 && s[0].triggered_count == 0;
+
+  // fail_at_step > observed_steps also disarms to 0 and returns false.
+  s[0].fail_at_step = 4;
+  s[0].step_count = 3;
+  #assert !fault_next_sweep_step(s[..], 2);
+  #assert s[0].fail_at_step == 0 && s[0].step_count == 0;
+
+  // Zero fault_code refuses advancing from 0 -> 1 when observed_steps >= 1.
+  #assert fault_init(s[..], 0, 0, -1);
+  #assert !fault_next_sweep_step(s[..], 1) && s[0].fail_at_step == 0;
+}

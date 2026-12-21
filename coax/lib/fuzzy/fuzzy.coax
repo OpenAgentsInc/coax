@@ -1,0 +1,1157 @@
+// Zero-allocation Smith-Waterman subsequence fuzzy matcher, optimal match-index
+// extractor, and fzf-compatible multi-term query ranker.
+//
+// Callers own all candidate, scratch (`[] s32`), and output buffers; nothing is
+// allocated on the heap, retained across calls, or read from host state.
+//
+// Capacities & refusal sentinels:
+//   - `FUZZY_MAX_NEEDLE :: 128` bytes per needle / query term pattern.
+//   - `FUZZY_MAX_HAY :: 1024` bytes per candidate haystack.
+//   - `FUZZY_MAX_TERMS :: 16` active terms per multi-term query.
+//   - `FUZZY_NO_MATCH :: -1000000000` (`s32`) when a valid input does not match.
+//   - `FUZZY_ERR_LIMIT :: -1000000001` (`s32`) when capacities, scratch sizes,
+//     enum tags, or flat-buffer slices are invalid (`fuzzy_rank_*` procedures
+//     return `FUZZY_RANK_ERR :: -1` on invalid inputs and `0..=out.count` on
+//     success).
+//
+// Scoring model (Smith-Waterman local start + Gotoh affine internal gaps):
+//   - Match base bonus: `FUZZY_SCORE_MATCH` (+16) per matched pattern byte.
+//   - Consecutive bonus: `FUZZY_BONUS_CONSECUTIVE` (+8) when `p_i == p_{i-1} + 1`.
+//   - Position / word-boundary bonuses:
+//       index 0 prefix (`FUZZY_BONUS_PREFIX` = +12)
+//       > after `/` (`FUZZY_BONUS_SLASH` = +10)
+//       > after `_`, `-`, `.`, or ASCII whitespace (`FUZZY_BONUS_DELIMITER` = +8)
+//       > ASCII `camelCase` lower-to-upper transition (`FUZZY_BONUS_CAMEL` = +6).
+//   - Internal gap of `g >= 1` skipped bytes between `p_{i-1}` and `p_i`:
+//     `-(FUZZY_PENALTY_GAP_OPEN + (g - 1) * FUZZY_PENALTY_GAP_EXTEND)` (`-3 - (g - 1)`).
+//   - Optimal match-position recovery breaks score ties co-lexicographically
+//     (earliest end position `p_{M-1}`, then `p_{M-2}`, ..., down to `p_0`).
+#module "coax.fuzzy";
+#export FuzzyCaseMode, FUZZY_CASE_SMART, FUZZY_CASE_SENSITIVE, FUZZY_CASE_INSENSITIVE,
+        FuzzyWindow, FuzzyRanked,
+        FUZZY_MAX_NEEDLE, FUZZY_MAX_HAY, FUZZY_MAX_TERMS,
+        FUZZY_SCORE_SCRATCH, FUZZY_POS_SCRATCH,
+        FUZZY_NO_MATCH, FUZZY_ERR_LIMIT, FUZZY_RANK_ERR,
+        FUZZY_SCORE_MATCH, FUZZY_BONUS_PREFIX, FUZZY_BONUS_SLASH,
+        FUZZY_BONUS_DELIMITER, FUZZY_BONUS_CAMEL, FUZZY_BONUS_CONSECUTIVE,
+        FUZZY_PENALTY_GAP_OPEN, FUZZY_PENALTY_GAP_EXTEND,
+        fuzzy_score_scratch_len, fuzzy_pos_scratch_len, fuzzy_prefilter_window,
+        fuzzy_score, fuzzy_match_positions, fuzzy_query_score,
+        fuzzy_rank_items, fuzzy_rank_flat,
+        fuzzy_c_score, fuzzy_c_match_positions, fuzzy_c_query_score;
+#authority;
+
+FuzzyCaseMode :: enum u8 {
+  smart;
+  sensitive;
+  insensitive;
+}
+
+FUZZY_CASE_SMART :: cast(u8) 0;
+FUZZY_CASE_SENSITIVE :: cast(u8) 1;
+FUZZY_CASE_INSENSITIVE :: cast(u8) 2;
+
+FUZZY_MAX_NEEDLE :: 128;
+FUZZY_MAX_HAY :: 1024;
+FUZZY_MAX_TERMS :: 16;
+
+FUZZY_SCORE_SCRATCH :: 2048;
+FUZZY_POS_SCRATCH :: 132096;
+
+FUZZY_NO_MATCH :: cast(s32) -1000000000;
+FUZZY_ERR_LIMIT :: cast(s32) -1000000001;
+FUZZY_RANK_ERR :: -1;
+FUZZY_NEG_INF :: cast(s32) -10000000;
+
+FUZZY_SCORE_MATCH :: cast(s32) 16;
+FUZZY_BONUS_PREFIX :: cast(s32) 12;
+FUZZY_BONUS_SLASH :: cast(s32) 10;
+FUZZY_BONUS_DELIMITER :: cast(s32) 8;
+FUZZY_BONUS_CAMEL :: cast(s32) 6;
+FUZZY_BONUS_CONSECUTIVE :: cast(s32) 8;
+FUZZY_PENALTY_GAP_OPEN :: cast(s32) 3;
+FUZZY_PENALTY_GAP_EXTEND :: cast(s32) 1;
+
+FuzzyWindow :: struct {
+  ok: bool;
+  start: int;
+  end: int;
+}
+
+FuzzyRanked :: struct {
+  index: s32;
+  score: s32;
+}
+
+FuzzyTermKind :: enum u8 {
+  fuzzy;
+  exact;
+  prefix;
+  suffix;
+  whole;
+}
+
+FuzzyTerm :: struct {
+  kind: FuzzyTermKind;
+  negated: bool;
+  start: int;
+  len: int;
+}
+
+FuzzyExactMatch :: struct {
+   ok: bool;
+  score: s32;
+  pos: int;
+}
+
+FuzzyDpOutcome :: struct {
+  score: s32;
+  best_end: int;
+}
+
+fuzzy_is_upper :: (b: u8) -> bool #effects(computes) {
+  return b >= 'A' && b <= 'Z';
+}
+
+fuzzy_to_lower :: (b: u8) -> u8 #effects(traps) {
+  if fuzzy_is_upper(b) {
+    return b + 32;
+  }
+  return b;
+}
+
+fuzzy_has_upper :: (s: string) -> bool #effects(reads, traps) {
+  for i: 0..<s.count {
+    if fuzzy_is_upper(s[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fuzzy_resolve_sensitive :: (needle: string, mode: FuzzyCaseMode) -> bool #effects(reads, traps) {
+  if mode == FuzzyCaseMode.sensitive {
+    return true;
+  }
+  if mode == FuzzyCaseMode.insensitive {
+    return false;
+  }
+  return fuzzy_has_upper(needle);
+}
+
+fuzzy_byte_eq :: (a: u8, b: u8, sensitive: bool) -> bool #effects(traps) {
+  if sensitive {
+    return a == b;
+  }
+  return fuzzy_to_lower(a) == fuzzy_to_lower(b);
+}
+
+fuzzy_is_space :: (b: u8) -> bool #effects(computes) {
+  return b == ' ' || b == '\t' || b == '\n' || b == '\r';
+}
+
+fuzzy_pos_bonus :: (hay: string, idx: int) -> s32 #effects(reads, traps) {
+  if idx == 0 {
+    return FUZZY_BONUS_PREFIX;
+  }
+  prev := hay[idx - 1];
+  if prev == '/' {
+    return FUZZY_BONUS_SLASH;
+  }
+  if prev == '_' || prev == '-' || prev == '.' || fuzzy_is_space(prev) {
+    return FUZZY_BONUS_DELIMITER;
+  }
+  if prev >= 'a' && prev <= 'z' && fuzzy_is_upper(hay[idx]) {
+    return FUZZY_BONUS_CAMEL;
+  }
+  return 0;
+}
+
+fuzzy_score_scratch_len :: (hay_len: int, needle_len: int) -> int #effects(traps) {
+  if hay_len < 0 || hay_len > FUZZY_MAX_HAY || needle_len < 0 || needle_len > FUZZY_MAX_NEEDLE {
+    return -1;
+  }
+  if needle_len == 0 {
+    return 0;
+  }
+  return 2 * hay_len;
+}
+
+fuzzy_pos_scratch_len :: (hay_len: int, needle_len: int) -> int #effects(traps) {
+  if hay_len < 0 || hay_len > FUZZY_MAX_HAY || needle_len < 0 || needle_len > FUZZY_MAX_NEEDLE {
+    return -1;
+  }
+  if needle_len == 0 {
+    return 0;
+  }
+  return (needle_len + 1) * hay_len;
+}
+
+// Two-pass subsequence prefilter:
+//   1. Forward scan confirms `needle` is a subsequence of `hay` and finds the
+//      earliest valid start index `start`.
+//   2. Backward scan from the end of `hay` finds the latest valid end index
+//      `end - 1`, bounding DP strictly to `hay[start..<end]` without losing any
+//      optimal alignment.
+fuzzy_prefilter_window :: (hay: string, needle: string, sensitive: bool) -> FuzzyWindow
+  #effects(reads, traps)
+{
+  if needle.count == 0 {
+    return FuzzyWindow.{ok = true};
+  }
+  win_start: int;
+  ni := 0;
+  for hi: 0..<hay.count {
+    if fuzzy_byte_eq(needle[ni], hay[hi], sensitive) {
+      if ni == 0 {
+        win_start = hi;
+      }
+      ni += 1;
+      if ni == needle.count {
+        break;
+      }
+    }
+  }
+  if ni != needle.count {
+    return FuzzyWindow.{};
+  }
+  back := hay.count - 1;
+  last_byte := needle[needle.count - 1];
+  while !fuzzy_byte_eq(last_byte, hay[back], sensitive) {
+    back -= 1;
+  }
+  return FuzzyWindow.{ok = true, start = win_start, end = back + 1};
+}
+
+fuzzy_dp_eval :: (hay: string, needle: string, sensitive: bool, win: FuzzyWindow, scratch: [] s32, record_bt: bool) -> FuzzyDpOutcome
+  #effects(reads, writes, traps)
+{
+  m := needle.count;
+  w := win.end - win.start;
+  prev_dp := scratch[0..<w];
+  curr_dp := scratch[w..<2 * w];
+
+  for c: 0..<w {
+    j := win.start + c;
+    if fuzzy_byte_eq(needle[0], hay[j], sensitive) {
+      prev_dp[c] = FUZZY_SCORE_MATCH + fuzzy_pos_bonus(hay, j);
+    } else {
+      prev_dp[c] = FUZZY_NEG_INF;
+    }
+  }
+
+  for ni: 1..<m {
+    gap_best := FUZZY_NEG_INF;
+    gap_src: s32;
+    for c: 0..<w {
+      if c >= 2 {
+        gap_best -= FUZZY_PENALTY_GAP_EXTEND;
+        open_score := prev_dp[c - 2] - FUZZY_PENALTY_GAP_OPEN;
+        if open_score > gap_best {
+          gap_best = open_score;
+          gap_src = cast(s32) (c - 2);
+        }
+      }
+      j := win.start + c;
+      if fuzzy_byte_eq(needle[ni], hay[j], sensitive) {
+        best_prev := gap_best;
+        best_src := gap_src;
+        if c >= 1 {
+          consec_score := prev_dp[c - 1] + FUZZY_BONUS_CONSECUTIVE;
+          if consec_score > best_prev {
+            best_prev = consec_score;
+            best_src = cast(s32) (c - 1);
+          }
+        }
+        curr_dp[c] = best_prev + FUZZY_SCORE_MATCH + fuzzy_pos_bonus(hay, j);
+        if record_bt {
+          scratch[2 * w + (ni - 1) * w + c] = best_src;
+        }
+      } else {
+        curr_dp[c] = FUZZY_NEG_INF;
+      }
+    }
+    for c: 0..<w {
+      prev_dp[c] = curr_dp[c];
+    }
+  }
+
+  best_final := FUZZY_NEG_INF;
+  best_end: int;
+  for c: 0..<w {
+    if prev_dp[c] > best_final {
+      best_final = prev_dp[c];
+      best_end = c;
+    }
+  }
+  return FuzzyDpOutcome.{score = best_final, best_end = best_end};
+}
+
+fuzzy_score_resolved :: (hay: string, needle: string, sensitive: bool, scratch: [] s32) -> s32
+  #effects(reads, writes, traps)
+{
+  win := fuzzy_prefilter_window(hay, needle, sensitive);
+  if !win.ok {
+    return FUZZY_NO_MATCH;
+  }
+  return fuzzy_dp_eval(hay, needle, sensitive, win, scratch, false).score;
+}
+
+fuzzy_score :: (hay: string, needle: string, mode: FuzzyCaseMode, scratch: [] s32) -> s32
+  #effects(reads, writes, traps)
+{
+  req := fuzzy_score_scratch_len(hay.count, needle.count);
+  if req < 0 || scratch.count < req {
+    return FUZZY_ERR_LIMIT;
+  }
+  if needle.count == 0 {
+    return 0;
+  }
+  sensitive := fuzzy_resolve_sensitive(needle, mode);
+  return fuzzy_score_resolved(hay, needle, sensitive, scratch);
+}
+
+fuzzy_match_positions_s32 :: (hay: string, needle: string, mode: FuzzyCaseMode, scratch: [] s32, out_positions: [] s32) -> s32
+  #effects(reads, writes, traps)
+{
+  req := fuzzy_pos_scratch_len(hay.count, needle.count);
+  if req < 0 || scratch.count < req || out_positions.count < needle.count {
+    return FUZZY_ERR_LIMIT;
+  }
+  if needle.count == 0 {
+    return 0;
+  }
+  sensitive := fuzzy_resolve_sensitive(needle, mode);
+  win := fuzzy_prefilter_window(hay, needle, sensitive);
+  if !win.ok {
+    return FUZZY_NO_MATCH;
+  }
+  dp := fuzzy_dp_eval(hay, needle, sensitive, win, scratch, true);
+  w := win.end - win.start;
+  col := dp.best_end;
+  ri := needle.count - 1;
+  while ri >= 1 {
+    out_positions[ri] = cast(s32) (win.start + col);
+    col = cast(int) scratch[2 * w + (ri - 1) * w + col];
+    ri -= 1;
+  }
+  out_positions[0] = cast(s32) (win.start + col);
+  return dp.score;
+}
+
+fuzzy_match_positions :: (hay: string, needle: string, mode: FuzzyCaseMode, scratch: [] s32, positions: [] int) -> s32
+  #effects(reads, writes, traps)
+{
+  if positions.count < needle.count || needle.count > FUZZY_MAX_NEEDLE {
+    return FUZZY_ERR_LIMIT;
+  }
+  pos32: [FUZZY_MAX_NEEDLE] s32;
+  sc := fuzzy_match_positions_s32(hay, needle, mode, scratch, pos32[0..<needle.count]);
+  if sc > FUZZY_NO_MATCH {
+    for i: 0..<needle.count {
+      positions[i] = cast(int) pos32[i];
+    }
+  }
+  return sc;
+}
+
+fuzzy_eq_at :: (hay: string, pos: int, pat: string, sensitive: bool) -> bool
+  #effects(reads, traps)
+{
+  for k: 0..<pat.count {
+    if !fuzzy_byte_eq(pat[k], hay[pos + k], sensitive) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fuzzy_contiguous_score :: (hay: string, pos: int, pat_len: int) -> s32
+  #effects(reads, traps)
+{
+  score: s32 = 0;
+  for k: 0..<pat_len {
+    score += FUZZY_SCORE_MATCH + fuzzy_pos_bonus(hay, pos + k);
+    if k > 0 {
+      score += FUZZY_BONUS_CONSECUTIVE;
+    }
+  }
+  return score;
+}
+
+fuzzy_best_exact :: (hay: string, pat: string, sensitive: bool) -> FuzzyExactMatch
+  #effects(reads, traps)
+{
+  if hay.count < pat.count {
+    return FuzzyExactMatch.{score = FUZZY_NO_MATCH};
+  }
+  best := FUZZY_NO_MATCH;
+  best_pos: int;
+  matched := false;
+  for pos: 0..<hay.count - pat.count + 1 {
+    if fuzzy_eq_at(hay, pos, pat, sensitive) {
+      s := fuzzy_contiguous_score(hay, pos, pat.count);
+      if s > best {
+        best = s;
+        best_pos = pos;
+        matched = true;
+      }
+    }
+  }
+  return FuzzyExactMatch.{ok = matched, score = best, pos = best_pos};
+}
+
+fuzzy_anchor_or_exact_score :: (hay: string, pat: string, kind: FuzzyTermKind, sensitive: bool) -> s32
+  #effects(reads, traps)
+{
+  if kind == FuzzyTermKind.whole {
+    if hay.count != pat.count || !fuzzy_eq_at(hay, 0, pat, sensitive) {
+      return FUZZY_NO_MATCH;
+    }
+    return fuzzy_contiguous_score(hay, 0, pat.count);
+  }
+  if kind == FuzzyTermKind.prefix {
+    if hay.count < pat.count || !fuzzy_eq_at(hay, 0, pat, sensitive) {
+      return FUZZY_NO_MATCH;
+    }
+    return fuzzy_contiguous_score(hay, 0, pat.count);
+  }
+  if kind == FuzzyTermKind.suffix {
+    if hay.count < pat.count || !fuzzy_eq_at(hay, hay.count - pat.count, pat, sensitive) {
+      return FUZZY_NO_MATCH;
+    }
+    return fuzzy_contiguous_score(hay, hay.count - pat.count, pat.count);
+  }
+  return fuzzy_best_exact(hay, pat, sensitive).score;
+}
+
+fuzzy_parse_query :: (query: string, out_terms: [] FuzzyTerm) -> int
+  #effects(reads, writes, traps)
+{
+  pos := 0;
+  count := 0;
+  while pos < query.count && fuzzy_is_space(query[pos]) {
+    pos += 1;
+  }
+  while pos < query.count {
+    tok_start := pos;
+    while pos < query.count && !fuzzy_is_space(query[pos]) {
+      pos += 1;
+    }
+    t_start := tok_start;
+    t_end := pos;
+    while pos < query.count && fuzzy_is_space(query[pos]) {
+      pos += 1;
+    }
+    negated := false;
+    explicit_quote := false;
+    if query[t_start] == '!' {
+      negated = true;
+      t_start += 1;
+    }
+    if t_start < t_end && query[t_start] == '\'' {
+      explicit_quote = true;
+      t_start += 1;
+    }
+    kind := ifx explicit_quote
+      then (ifx negated then FuzzyTermKind.fuzzy else FuzzyTermKind.exact)
+      else (ifx negated then FuzzyTermKind.exact else FuzzyTermKind.fuzzy);
+    if !explicit_quote {
+      has_hat := t_start < t_end && query[t_start] == '^';
+      if has_hat {
+        t_start += 1;
+      }
+      has_dollar := query[t_end - 1] == '$';
+      if has_dollar {
+        t_end -= 1;
+      }
+      if has_hat && has_dollar {
+        kind = FuzzyTermKind.whole;
+      } else if has_hat {
+        kind = FuzzyTermKind.prefix;
+      } else if has_dollar {
+        kind = FuzzyTermKind.suffix;
+      }
+    }
+    pat_len := t_end - t_start;
+    if pat_len == 0 {
+      continue;
+    }
+    if pat_len > FUZZY_MAX_NEEDLE || count >= out_terms.count {
+      return -1;
+    }
+    out_terms[count] = FuzzyTerm.{kind = kind, negated = negated, start = t_start, len = pat_len};
+    count += 1;
+  }
+  return count;
+}
+
+fuzzy_needs_dp_scratch :: (terms: [] const FuzzyTerm) -> bool
+  #effects(reads, traps)
+{
+  for i: 0..<terms.count {
+    if !terms[i].negated && terms[i].kind == FuzzyTermKind.fuzzy {
+      return true;
+    }
+  }
+  return false;
+}
+
+fuzzy_eval_terms :: (hay: string, query: string, terms: [] const FuzzyTerm, needs_dp: bool, mode: FuzzyCaseMode, scratch: [] s32) -> s32
+  #effects(reads, writes, traps)
+{
+  if hay.count > FUZZY_MAX_HAY {
+    return FUZZY_ERR_LIMIT;
+  }
+  if needs_dp && scratch.count < 2 * hay.count {
+    return FUZZY_ERR_LIMIT;
+  }
+  total: s32 = 0;
+  for i: 0..<terms.count {
+    term := terms[i];
+    pat := query[term.start..<term.start + term.len];
+    sensitive := fuzzy_resolve_sensitive(pat, mode);
+    if term.negated {
+      if term.kind == FuzzyTermKind.fuzzy {
+        if fuzzy_prefilter_window(hay, pat, sensitive).ok {
+          return FUZZY_NO_MATCH;
+        }
+      } else {
+        if fuzzy_anchor_or_exact_score(hay, pat, term.kind, sensitive) != FUZZY_NO_MATCH {
+          return FUZZY_NO_MATCH;
+        }
+      }
+    } else {
+      sc := ifx term.kind == FuzzyTermKind.fuzzy
+        then fuzzy_score_resolved(hay, pat, sensitive, scratch)
+        else fuzzy_anchor_or_exact_score(hay, pat, term.kind, sensitive);
+      if sc == FUZZY_NO_MATCH {
+        return FUZZY_NO_MATCH;
+      }
+      total += sc;
+    }
+  }
+  return total;
+}
+
+fuzzy_query_score :: (hay: string, query: string, mode: FuzzyCaseMode, scratch: [] s32) -> s32
+  #effects(reads, writes, traps)
+{
+  terms: [FUZZY_MAX_TERMS] FuzzyTerm;
+  n_terms := fuzzy_parse_query(query, terms[..]);
+  if n_terms < 0 {
+    return FUZZY_ERR_LIMIT;
+  }
+  active := terms[0..<n_terms];
+  return fuzzy_eval_terms(hay, query, active, fuzzy_needs_dp_scratch(active), mode, scratch);
+}
+
+// Strict precedence for a later index (`new_idx > prev_idx`) under
+// `(score desc, candidate byte length asc, original index asc)`.
+fuzzy_beats_earlier :: (new_score: s32, new_len: int, prev_score: s32, prev_len: int) -> bool
+  #effects(computes)
+{
+  return new_score > prev_score || (new_score == prev_score && new_len < prev_len);
+}
+
+fuzzy_rank_items :: (items: [] const string, query: string, mode: FuzzyCaseMode, scratch: [] s32, out_ranked: [] FuzzyRanked) -> int
+  #effects(reads, writes, traps)
+{
+  terms: [FUZZY_MAX_TERMS] FuzzyTerm;
+  n_terms := fuzzy_parse_query(query, terms[..]);
+  if n_terms < 0 {
+    return FUZZY_RANK_ERR;
+  }
+  active := terms[0..<n_terms];
+  needs_dp := fuzzy_needs_dp_scratch(active);
+  for i: 0..<items.count {
+    if items[i].count > FUZZY_MAX_HAY || (needs_dp && scratch.count < 2 * items[i].count) {
+      return FUZZY_RANK_ERR;
+    }
+  }
+  cap := out_ranked.count;
+  written := 0;
+  for i: 0..<items.count {
+    cand := items[i];
+    sc := fuzzy_eval_terms(cand, query, active, needs_dp, mode, scratch);
+    if sc == FUZZY_NO_MATCH || cap == 0 {
+      continue;
+    }
+    pos := written;
+    while pos > 0 && fuzzy_beats_earlier(sc, cand.count, out_ranked[pos - 1].score, items[cast(int) out_ranked[pos - 1].index].count) {
+      pos -= 1;
+    }
+    if pos == cap {
+      continue;
+    }
+    if written < cap {
+      written += 1;
+    }
+    k := written - 1;
+    while k > pos {
+      out_ranked[k] = out_ranked[k - 1];
+      k -= 1;
+    }
+    out_ranked[pos] = FuzzyRanked.{index = cast(s32) i, score = sc};
+  }
+  return written;
+}
+
+fuzzy_validate_flat :: (hay_buf: [] const u8, hay_offsets: [] const s32, hay_lengths: [] const s32, needs_dp: bool, scratch_len: int) -> bool
+  #effects(reads, traps)
+{
+  if hay_offsets.count != hay_lengths.count {
+    return false;
+  }
+  for i: 0..<hay_offsets.count {
+    off := cast(int) hay_offsets[i];
+    ln := cast(int) hay_lengths[i];
+    if off < 0 || ln < 0 || ln > FUZZY_MAX_HAY || off > hay_buf.count - ln {
+      return false;
+    }
+    if needs_dp && scratch_len < 2 * ln {
+      return false;
+    }
+  }
+  return true;
+}
+
+// --- #export_c C11 / WebAssembly flat-buffer entrypoints ---
+// (Named `fuzzy_*` per Coax E0369, which reserves the `coax_` C symbol prefix
+// for compiler runtime types and intrinsics.)
+
+fuzzy_c_score :: (hay: [] const u8, needle: [] const u8, case_mode: u8, scratch: [] s32) -> s32
+  #export_c
+  #effects(reads, writes, traps)
+{
+  if case_mode > FUZZY_CASE_INSENSITIVE {
+    return FUZZY_ERR_LIMIT;
+  }
+  return fuzzy_score(cast(string) hay, cast(string) needle, cast(FuzzyCaseMode) case_mode, scratch);
+}
+
+fuzzy_c_match_positions :: (hay: [] const u8, needle: [] const u8, case_mode: u8, scratch: [] s32, out_positions: [] s32) -> s32
+  #export_c
+  #effects(reads, writes, traps)
+{
+  if case_mode > FUZZY_CASE_INSENSITIVE {
+    return FUZZY_ERR_LIMIT;
+  }
+  return fuzzy_match_positions_s32(cast(string) hay, cast(string) needle, cast(FuzzyCaseMode) case_mode, scratch, out_positions);
+}
+
+fuzzy_c_query_score :: (hay: [] const u8, query: [] const u8, case_mode: u8, scratch: [] s32) -> s32
+  #export_c
+  #effects(reads, writes, traps)
+{
+  if case_mode > FUZZY_CASE_INSENSITIVE {
+    return FUZZY_ERR_LIMIT;
+  }
+  return fuzzy_query_score(cast(string) hay, cast(string) query, cast(FuzzyCaseMode) case_mode, scratch);
+}
+
+fuzzy_rank_flat :: (hay_buf: [] const u8, hay_offsets: [] const s32, hay_lengths: [] const s32, query: [] const u8, case_mode: u8, scratch: [] s32, out_indices: [] s32, out_scores: [] s32) -> s32
+  #export_c
+  #effects(reads, writes, traps)
+{
+  if case_mode > FUZZY_CASE_INSENSITIVE || out_indices.count != out_scores.count {
+    return cast(s32) FUZZY_RANK_ERR;
+  }
+  q_str := cast(string) query;
+  terms: [FUZZY_MAX_TERMS] FuzzyTerm;
+  n_terms := fuzzy_parse_query(q_str, terms[..]);
+  if n_terms < 0 {
+    return cast(s32) FUZZY_RANK_ERR;
+  }
+  active := terms[0..<n_terms];
+  needs_dp := fuzzy_needs_dp_scratch(active);
+  if !fuzzy_validate_flat(hay_buf, hay_offsets, hay_lengths, needs_dp, scratch.count) {
+    return cast(s32) FUZZY_RANK_ERR;
+  }
+  cap := out_indices.count;
+  written := 0;
+  for i: 0..<hay_offsets.count {
+    off := cast(int) hay_offsets[i];
+    ln := cast(int) hay_lengths[i];
+    cand := cast(string) hay_buf[off..<off + ln];
+    sc := fuzzy_eval_terms(cand, q_str, active, needs_dp, cast(FuzzyCaseMode) case_mode, scratch);
+    if sc == FUZZY_NO_MATCH || cap == 0 {
+      continue;
+    }
+    pos := written;
+    while pos > 0 && fuzzy_beats_earlier(sc, ln, out_scores[pos - 1], cast(int) hay_lengths[cast(int) out_indices[pos - 1]]) {
+      pos -= 1;
+    }
+    if pos == cap {
+      continue;
+    }
+    if written < cap {
+      written += 1;
+    }
+    k := written - 1;
+    while k > pos {
+      out_indices[k] = out_indices[k - 1];
+      out_scores[k] = out_scores[k - 1];
+      k -= 1;
+    }
+    out_indices[pos] = cast(s32) i;
+    out_scores[pos] = sc;
+  }
+  return cast(s32) written;
+}
+
+// --- Independent Reference-Twin Oracle & Exhaustive Checks ---
+
+// Combinatorial reference scorer over an explicit strictly-increasing index tuple.
+fuzzy_ref_tuple_score :: (hay: string, pos: [] const int) -> s32 #effects(reads, traps) {
+  total: s32 = 0;
+  for i: 0..<pos.count {
+    p := pos[i];
+    total += FUZZY_SCORE_MATCH + fuzzy_pos_bonus(hay, p);
+    if i > 0 {
+      prev := pos[i - 1];
+      if p == prev + 1 {
+        total += FUZZY_BONUS_CONSECUTIVE;
+      } else {
+        gap := p - prev - 1;
+        total -= FUZZY_PENALTY_GAP_OPEN + cast(s32) (gap - 1) * FUZZY_PENALTY_GAP_EXTEND;
+      }
+    }
+  }
+  return total;
+}
+
+// Brute-force co-lexicographic reference matcher for 1..3 byte needles.
+fuzzy_ref_oracle :: (hay: string, needle: string, mode: FuzzyCaseMode, out_pos: [] int) -> s32
+  #effects(reads, writes, traps)
+{
+  sens := fuzzy_resolve_sensitive(needle, mode);
+  m := needle.count;
+  n := hay.count;
+  best := FUZZY_NO_MATCH;
+  if m == 1 {
+    for p0: 0..<n {
+      if fuzzy_byte_eq(needle[0], hay[p0], sens) {
+        tup := [1] int.[p0];
+        s := fuzzy_ref_tuple_score(hay, tup[..]);
+        if s > best { best = s; out_pos[0] = p0; }
+      }
+    }
+    return best;
+  }
+  if m == 2 {
+    for p1: 1..<n {
+      if fuzzy_byte_eq(needle[1], hay[p1], sens) {
+        for p0: 0..<p1 {
+          if fuzzy_byte_eq(needle[0], hay[p0], sens) {
+            tup := [2] int.[p0, p1];
+            s := fuzzy_ref_tuple_score(hay, tup[..]);
+            if s > best { best = s; out_pos[0] = p0; out_pos[1] = p1; }
+          }
+        }
+      }
+    }
+    return best;
+  }
+  for p2: 2..<n {
+    if fuzzy_byte_eq(needle[2], hay[p2], sens) {
+      for p1: 1..<p2 {
+        if fuzzy_byte_eq(needle[1], hay[p1], sens) {
+          for p0: 0..<p1 {
+            if fuzzy_byte_eq(needle[0], hay[p0], sens) {
+              tup := [3] int.[p0, p1, p2];
+              s := fuzzy_ref_tuple_score(hay, tup[..]);
+              if s > best { best = s; out_pos[0] = p0; out_pos[1] = p1; out_pos[2] = p2; }
+            }
+          }
+        }
+      }
+    }
+  }
+  return best;
+}
+
+#forall "DP score and match positions match combinatorial reference-twin across boundaries and case modes" h_mask: 0..<32, n_kind: 0..<6, mode: FuzzyCaseMode {
+  // Alphabet mixes 'a', 'b', '/', '_', 'A', 'B' including "ab" at indices (0, 1).
+  alpha := [6] u8.['a', 'b', '/', '_', 'A', 'B'];
+  hay_buf: [6] u8;
+  for k: 0..<5 {
+    idx := ((h_mask >> k) & 1) * 3 + (k % 3);
+    hay_buf[k] = alpha[idx];
+  }
+  hay_buf[5] = ifx (h_mask & 1) == 0 then cast(u8) 'b' else cast(u8) 'B';
+  hay := cast(string) hay_buf[..];
+
+  needles := [6] string.["a", "b", "ab", "aB", "abB", "a/b"];
+  needle := needles[n_kind];
+
+  scratch: [64] s32;
+  got_pos: [3] int;
+  ref_pos: [3] int;
+
+  sc_only := fuzzy_score(hay, needle, mode, scratch[..]);
+  sc_pos := fuzzy_match_positions(hay, needle, mode, scratch[..], got_pos[0..<needle.count]);
+  sc_ref := fuzzy_ref_oracle(hay, needle, mode, ref_pos[0..<needle.count]);
+
+  #assert sc_only == sc_ref && sc_pos == sc_ref;
+  if sc_ref != FUZZY_NO_MATCH {
+    for i: 0..<needle.count {
+      #assert got_pos[i] == ref_pos[i];
+      if i > 0 { #assert got_pos[i] > got_pos[i - 1]; }
+    }
+  }
+}
+
+#test "word-boundary bonus hierarchy, ASCII case boundary bytes, and exact DP tie-breakers" {
+  scratch: [128] s32;
+  pos: [4] int;
+
+  // Bonus hierarchy: prefix (+12) > '/' (+10) > '_'/'-'/'.'/whitespace (+8) > camelCase (+6) > plain (0)
+  s_prefix := fuzzy_score("bar", "b", FuzzyCaseMode.sensitive, scratch[..]);
+  s_slash := fuzzy_score("x/bar", "b", FuzzyCaseMode.sensitive, scratch[..]);
+  s_under := fuzzy_score("x_bar", "b", FuzzyCaseMode.sensitive, scratch[..]);
+  s_dash := fuzzy_score("x-bar", "b", FuzzyCaseMode.sensitive, scratch[..]);
+  s_dot := fuzzy_score("x.bar", "b", FuzzyCaseMode.sensitive, scratch[..]);
+  s_space := fuzzy_score("x bar", "b", FuzzyCaseMode.sensitive, scratch[..]);
+  s_tab := fuzzy_score("x\tbar", "b", FuzzyCaseMode.sensitive, scratch[..]);
+  s_nl := fuzzy_score("x\nbar", "b", FuzzyCaseMode.sensitive, scratch[..]);
+  s_cr := fuzzy_score("x\rbar", "b", FuzzyCaseMode.sensitive, scratch[..]);
+  s_camel := fuzzy_score("xBar", "B", FuzzyCaseMode.sensitive, scratch[..]);
+  s_plain := fuzzy_score("xbar", "b", FuzzyCaseMode.sensitive, scratch[..]);
+
+  #assert s_prefix == 28 && s_slash == 26 && s_under == 24;
+  #assert s_dash == 24 && s_dot == 24 && s_space == 24 && s_tab == 24 && s_nl == 24 && s_cr == 24;
+  #assert s_camel == 22 && s_plain == 16;
+  #assert s_prefix > s_slash && s_slash > s_under && s_under > s_camel && s_camel > s_plain;
+
+  // Exact ASCII range boundaries for upper ('@', 'A', 'Z', '[') and lower ('`', 'a', 'z', '{')
+  #assert !fuzzy_is_upper('@') && fuzzy_is_upper('A') && fuzzy_is_upper('Z') && !fuzzy_is_upper('[');
+  #assert fuzzy_to_lower('@') == '@' && fuzzy_to_lower('A') == 'a' && fuzzy_to_lower('Z') == 'z' && fuzzy_to_lower('[') == '[';
+  #assert fuzzy_score("`A", "a", FuzzyCaseMode.smart, scratch[..]) == 16;
+  #assert fuzzy_score("aA", "a", FuzzyCaseMode.smart, scratch[..]) == 28;
+  #assert fuzzy_score("xaA", "aa", FuzzyCaseMode.smart, scratch[..]) == 16 + 16 + 8 + 6;
+  #assert fuzzy_score("xzZ", "zz", FuzzyCaseMode.smart, scratch[..]) == 16 + 16 + 8 + 6;
+  #assert fuzzy_score("x{A", "a", FuzzyCaseMode.smart, scratch[..]) == 16;
+  #assert fuzzy_score("xa@", "@", FuzzyCaseMode.smart, scratch[..]) == 16;
+  #assert fuzzy_score("xa[", "[", FuzzyCaseMode.smart, scratch[..]) == 16;
+
+  // Smart vs Sensitive vs Insensitive
+  #assert fuzzy_score("FooBar", "foobar", FuzzyCaseMode.smart, scratch[..]) > 0;
+  #assert fuzzy_score("foobar", "FooBar", FuzzyCaseMode.smart, scratch[..]) == FUZZY_NO_MATCH;
+  #assert fuzzy_score("FooBar", "FooBar", FuzzyCaseMode.smart, scratch[..]) > 0;
+  #assert fuzzy_score("foobar", "FooBar", FuzzyCaseMode.insensitive, scratch[..]) > 0;
+  #assert fuzzy_score("FooBar", "foobar", FuzzyCaseMode.sensitive, scratch[..]) == FUZZY_NO_MATCH;
+
+  // 3-row DP where column 0 matched row 0 ('a') with higher prefix+consec fake score (52) than real gapped match (44)
+  sc_3row := fuzzy_match_positions("acxxxxaxxxbxxxc", "abc", FuzzyCaseMode.sensitive, scratch[..], pos[0..<3]);
+  #assert sc_3row == 44 && pos[0] == 0 && pos[1] == 10 && pos[2] == 14;
+
+  // 3-byte co-lexicographic tie on both fuzzy_match_positions and fuzzy_ref_oracle
+  ref3: [3] int;
+  #assert fuzzy_match_positions("xabcyabc", "abc", FuzzyCaseMode.sensitive, scratch[..], pos[0..<3]) == 64;
+  #assert fuzzy_ref_oracle("xabcyabc", "abc", FuzzyCaseMode.sensitive, ref3[..]) == 64;
+  #assert pos[0] == 1 && pos[1] == 2 && pos[2] == 3;
+  #assert ref3[0] == 1 && ref3[1] == 2 && ref3[2] == 3;
+
+  // Optimal later alignment beats greedy earliest alignment ("axxxxb/ab" -> "/ab" at [7, 8])
+  sc_opt := fuzzy_match_positions("axxxxb/ab", "ab", FuzzyCaseMode.smart, scratch[..], pos[0..<2]);
+  #assert sc_opt == 50 && pos[0] == 7 && pos[1] == 8;
+
+  // Exact DP tie-breakers (co-lexicographic earliest):
+  // 1) open_score == gap_best at c = 4 on "a/axb" with "ab" -> [0, 4], score 39
+  sc_tie1 := fuzzy_match_positions("a/axb", "ab", FuzzyCaseMode.sensitive, scratch[..], pos[0..<2]);
+  #assert sc_tie1 == 39 && pos[0] == 0 && pos[1] == 4;
+
+  // 2) consec_score == best_prev at c = 3 on "axab" with "ab" -> [0, 3], score 40
+  sc_tie2 := fuzzy_match_positions("axab", "ab", FuzzyCaseMode.sensitive, scratch[..], pos[0..<2]);
+  #assert sc_tie2 == 40 && pos[0] == 0 && pos[1] == 3;
+
+  // 3) final-row tie on "xaya" with "a" -> [1], score 16
+  sc_tie3 := fuzzy_match_positions("xaya", "a", FuzzyCaseMode.sensitive, scratch[..], pos[0..<1]);
+  #assert sc_tie3 == 16 && pos[0] == 1;
+
+  // 4) exact substring tie, start=0, end-only, equal-len, short, and non-match
+  ex := fuzzy_best_exact("xabyab", "ab", true);
+  #assert ex.ok && ex.score == 40 && ex.pos == 1;
+  ex2 := fuzzy_best_exact("xab/ab", "ab", true);
+  #assert ex2.ok && ex2.score == 50 && ex2.pos == 4;
+  ex_start := fuzzy_best_exact("abx", "ab", true);
+  #assert ex_start.ok && ex_start.score == 52 && ex_start.pos == 0;
+  ex_end := fuzzy_best_exact("xab", "ab", true);
+  #assert ex_end.ok && ex_end.score == 40 && ex_end.pos == 1;
+  ex_eq := fuzzy_best_exact("ab", "ab", true);
+  #assert ex_eq.ok && ex_eq.score == 52 && ex_eq.pos == 0;
+  ex_short := fuzzy_best_exact("a", "ab", true);
+  #assert !ex_short.ok && ex_short.score == FUZZY_NO_MATCH && ex_short.pos == 0;
+  ex_miss := fuzzy_best_exact("xy", "ab", true);
+  #assert !ex_miss.ok && ex_miss.score == FUZZY_NO_MATCH && ex_miss.pos == 0;
+}
+
+#test "two-pass prefilter windows, empty needles, capacities, and scratch refusals" {
+  w0 := fuzzy_prefilter_window("abcdef", "", true);
+  #assert w0.ok && w0.start == 0 && w0.end == 0;
+
+  w1 := fuzzy_prefilter_window("zz_ab_zz", "ab", true);
+  #assert w1.ok && w1.start == 3 && w1.end == 5;
+
+  w2 := fuzzy_prefilter_window("abb", "ab", true);
+  #assert w2.ok && w2.start == 0 && w2.end == 3;
+
+  w3 := fuzzy_prefilter_window("ba", "ab", true);
+  #assert !w3.ok && w3.start == 0 && w3.end == 0;
+
+  // Scratch size helpers (including hay_len == 0 with needle_len >= 1)
+  #assert fuzzy_score_scratch_len(-1, 1) == -1 && fuzzy_score_scratch_len(0, -1) == -1;
+  #assert fuzzy_score_scratch_len(0, 1) == 0 && fuzzy_score_scratch_len(10, 0) == 0 && fuzzy_score_scratch_len(5, 2) == 10;
+  #assert fuzzy_score_scratch_len(FUZZY_MAX_HAY, FUZZY_MAX_NEEDLE) == FUZZY_SCORE_SCRATCH;
+  #assert fuzzy_score_scratch_len(FUZZY_MAX_HAY + 1, 1) == -1 && fuzzy_score_scratch_len(10, FUZZY_MAX_NEEDLE + 1) == -1;
+
+  #assert fuzzy_pos_scratch_len(-1, 1) == -1 && fuzzy_pos_scratch_len(0, -1) == -1;
+  #assert fuzzy_pos_scratch_len(0, 1) == 0 && fuzzy_pos_scratch_len(10, 0) == 0 && fuzzy_pos_scratch_len(5, 2) == 15;
+  #assert fuzzy_pos_scratch_len(FUZZY_MAX_HAY, FUZZY_MAX_NEEDLE) == FUZZY_POS_SCRATCH;
+  #assert fuzzy_pos_scratch_len(FUZZY_MAX_HAY + 1, 1) == -1 && fuzzy_pos_scratch_len(10, FUZZY_MAX_NEEDLE + 1) == -1;
+
+  // Empty needle requires 0 scratch and 0 positions; empty hay with non-empty needle returns NO_MATCH
+  empty_s: [1] s32;
+  empty_p: [1] int;
+  #assert fuzzy_score("hello", "", FuzzyCaseMode.smart, empty_s[0..<0]) == 0;
+  #assert fuzzy_score("", "a", FuzzyCaseMode.smart, empty_s[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_match_positions("hello", "", FuzzyCaseMode.smart, empty_s[0..<0], empty_p[0..<0]) == 0;
+
+  // Exact scratch boundary vs 1 element short; non-match leaves caller positions untouched
+  s10: [10] s32;
+  s15: [15] s32;
+  p2 := [2] int.[99, 88];
+  #assert fuzzy_score("abcde", "ae", FuzzyCaseMode.smart, s10[0..<9]) == FUZZY_ERR_LIMIT;
+  #assert fuzzy_score("abcde", "ae", FuzzyCaseMode.smart, s10[..]) > 0;
+  #assert fuzzy_match_positions("abcde", "ae", FuzzyCaseMode.smart, s15[0..<14], p2[..]) == FUZZY_ERR_LIMIT;
+  #assert fuzzy_match_positions("abcde", "ae", FuzzyCaseMode.smart, s15[..], p2[0..<1]) == FUZZY_ERR_LIMIT;
+  #assert fuzzy_match_positions("abcde", "zz", FuzzyCaseMode.smart, s15[..], p2[..]) == FUZZY_NO_MATCH;
+  #assert p2[0] == 99 && p2[1] == 88;
+  #assert fuzzy_match_positions("abcde", "ae", FuzzyCaseMode.smart, s15[..], p2[..]) > 0;
+  #assert p2[0] == 0 && p2[1] == 4;
+
+  // Exact max hay (1024) and max needle (128) admitted for both score and positions; 1025 and 129 refused
+  big_hay: [1025] u8;
+  big_needle: [129] u8;
+  for i: 0..<1025 { big_hay[i] = 'a'; }
+  for i: 0..<129 { big_needle[i] = 'a'; }
+  big_pos_scratch: [FUZZY_POS_SCRATCH] s32;
+  big_pos: [129] int;
+  #assert fuzzy_score(cast(string) big_hay[0..<1024], cast(string) big_needle[0..<128], FuzzyCaseMode.smart, big_pos_scratch[0..<FUZZY_SCORE_SCRATCH]) > 0;
+  #assert fuzzy_match_positions(cast(string) big_hay[0..<1024], cast(string) big_needle[0..<128], FuzzyCaseMode.smart, big_pos_scratch[..], big_pos[0..<128]) > 0;
+  #assert big_pos[0] == 0 && big_pos[127] == 127;
+  #assert fuzzy_score(cast(string) big_hay[..], "a", FuzzyCaseMode.smart, big_pos_scratch[..]) == FUZZY_ERR_LIMIT;
+  #assert fuzzy_score("a", cast(string) big_needle[..], FuzzyCaseMode.smart, big_pos_scratch[..]) == FUZZY_ERR_LIMIT;
+  #assert fuzzy_match_positions("a", cast(string) big_needle[..], FuzzyCaseMode.smart, big_pos_scratch[..], big_pos[..]) == FUZZY_ERR_LIMIT;
+}
+
+#test "multi-term fzf query operators, negations, anchors, limits, and candidate ranking" {
+  scratch: [256] s32;
+
+  // Standalone single-token bare operators at exact end-of-string (catches OOB on t_start < t_end)
+  #assert fuzzy_query_score("src/fuzzy.coax", "", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/fuzzy.coax", "  \t\n\r  ", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/fuzzy.coax", "!", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/fuzzy.coax", "!'", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/fuzzy.coax", "'", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/fuzzy.coax", "^", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/fuzzy.coax", "$", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/fuzzy.coax", "^$", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/fuzzy.coax", "!^", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/fuzzy.coax", "!$", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/fuzzy.coax", "!^$", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+
+  // Exact contiguous scores, leading single-space trim, equal-length anchors, first-byte mismatches, and negations
+  #assert fuzzy_query_score("abc", " abc", FuzzyCaseMode.sensitive, scratch[..]) == 28 + 24 + 24;
+  #assert fuzzy_query_score("abc", "^ab", FuzzyCaseMode.sensitive, scratch[0..<0]) == 52;
+  #assert fuzzy_query_score("ab", "^ab", FuzzyCaseMode.sensitive, scratch[0..<0]) == 52;
+  #assert fuzzy_query_score("ab", "'ab", FuzzyCaseMode.sensitive, scratch[0..<0]) == 52;
+  #assert fuzzy_query_score("ab", "ab$", FuzzyCaseMode.sensitive, scratch[0..<0]) == 52;
+  #assert fuzzy_query_score("xab", "ab$", FuzzyCaseMode.sensitive, scratch[0..<0]) == 40;
+  #assert fuzzy_query_score("xbc", "^abc", FuzzyCaseMode.sensitive, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("axc", "^abc", FuzzyCaseMode.sensitive, scratch[0..<0]) == FUZZY_NO_MATCH;
+
+  #assert fuzzy_query_score("src/lib/fuzzy.coax", "^src 'lib/ .coax$ !test !'zzz", FuzzyCaseMode.smart, scratch[..]) > 0;
+  #assert fuzzy_query_score("src/lib/fuzzy.coax", "^lib", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("src/lib/fuzzy.coax", "fuzzy$", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("src/lib/fuzzy.coax", "'missing", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("ab", "'abc", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("ab", "^abc", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("ab", "abc$", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("fuzzy.coax", "^fuzzy.coax$", FuzzyCaseMode.smart, scratch[0..<0]) == 28 + 9 * 24 + 8;
+  #assert fuzzy_query_score("fuzzy.coax", "^fuzzy.coa$", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("fuzzy.coax", "^uzzy.coax$", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("src/lib/fuzzy.coax", "!lib", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("src/lib/fuzzy.coax", "!'srz", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("src/lib/fuzzy.coax", "!'srw", FuzzyCaseMode.smart, scratch[0..<0]) == 0;
+  #assert fuzzy_query_score("src/lib/fuzzy.coax", "!^src", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("src/lib/fuzzy.coax", "!coax$", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+  #assert fuzzy_query_score("fuzzy.coax", "!^fuzzy.coax$", FuzzyCaseMode.smart, scratch[0..<0]) == FUZZY_NO_MATCH;
+
+  // Quoted '^literal$' is treated as exact substring, not anchor
+  #assert fuzzy_query_score("a^bc$d", "'^bc$", FuzzyCaseMode.smart, scratch[0..<0]) == 16 + 3 * 24;
+
+  // Per-term smart-case: lowercase term folds case, uppercase term enforces case
+  #assert fuzzy_query_score("src/FuzzyRank.coax", "src Rank", FuzzyCaseMode.smart, scratch[..]) > 0;
+  #assert fuzzy_query_score("src/fuzzyrank.coax", "src Rank", FuzzyCaseMode.smart, scratch[..]) == FUZZY_NO_MATCH;
+
+  // Multi-term sum equals sum of individual positive term scores
+  s1 := fuzzy_score("src/fuzzy.coax", "src", FuzzyCaseMode.smart, scratch[..]);
+  s2 := fuzzy_score("src/fuzzy.coax", "fzy", FuzzyCaseMode.smart, scratch[..]);
+  sboth := fuzzy_query_score("src/fuzzy.coax", "src fzy", FuzzyCaseMode.smart, scratch[..]);
+  #assert sboth == s1 + s2;
+  #assert fuzzy_query_score("src/fuzzy.coax", "src nomatch", FuzzyCaseMode.smart, scratch[..]) == FUZZY_NO_MATCH;
+
+  // Term count ceiling (16 vs 17) and term length ceiling (128 vs 129) and hay length ceiling (1024 vs 1025)
+  q16 := "a a a a a a a a a a a a a a a a";
+  q17 := "a a a a a a a a a a a a a a a a a";
+  #assert fuzzy_query_score("a", q16, FuzzyCaseMode.smart, scratch[..]) == 16 * 28;
+  #assert fuzzy_query_score("a", q17, FuzzyCaseMode.smart, scratch[..]) == FUZZY_ERR_LIMIT;
+
+  big_hay: [1025] u8;
+  big_term: [129] u8;
+  for i: 0..<1025 { big_hay[i] = 'a'; }
+  for i: 0..<129 { big_term[i] = 'a'; }
+  big_s: [FUZZY_SCORE_SCRATCH] s32;
+  #assert fuzzy_query_score(cast(string) big_hay[0..<1024], cast(string) big_term[0..<128], FuzzyCaseMode.smart, big_s[..]) > 0;
+  #assert fuzzy_query_score("a", cast(string) big_term[..], FuzzyCaseMode.smart, big_s[..]) == FUZZY_ERR_LIMIT;
+  #assert fuzzy_query_score(cast(string) big_hay[..], "'a", FuzzyCaseMode.smart, big_s[..]) == FUZZY_ERR_LIMIT;
+
+  // Scratch check in fuzzy_query_score triggers deterministically even when an earlier exact term wouldn't match
+  #assert fuzzy_query_score("abcdef", "'zzz abc", FuzzyCaseMode.smart, scratch[0..<11]) == FUZZY_ERR_LIMIT;
+  #assert fuzzy_query_score("abcdef", "'zzz abc", FuzzyCaseMode.smart, scratch[0..<12]) == FUZZY_NO_MATCH;
+
+  // Ranking order: (score desc, candidate byte length asc, original index asc) + Top-K truncation
+  items := [6] string.[
+    "zzzz_ab_long",   // 0: matches "ab" after '_' (score 48, len 12)
+    "xxxx_ab",        // 1: matches "ab" after '_' (score 48, len 7) -> beats 0 by shorter length
+    "yyyy_ab",        // 2: matches "ab" after '_' (score 48, len 7) -> loses to 1 by higher index
+    "ab_prefix",      // 3: matches "ab" at prefix (score 52, len 9) -> #1 highest score
+    "",               // 4: empty 0-byte candidate (no match for "ab")
+    "a___b",          // 5: gapped match (score 47, len 5) -> #5
+  ];
+  ranked: [6] FuzzyRanked;
+  n_all := fuzzy_rank_items(items[..], "ab", FuzzyCaseMode.smart, scratch[..], ranked[..]);
+  #assert n_all == 5;
+  #assert ranked[0].index == 3 && ranked[0].score == 52;
+  #assert ranked[1].index == 1 && ranked[1].score == 48;
+  #assert ranked[2].index == 2 && ranked[2].score == 48;
+  #assert ranked[3].index == 0 && ranked[3].score == 48;
+  #assert ranked[4].index == 5 && ranked[4].score == 47;
+
+  // Empty query in fuzzy_rank_items admits all candidates with score 0 ordered by (len asc, index asc)
+  n_empty_q := fuzzy_rank_items(items[..], "", FuzzyCaseMode.smart, scratch[0..<0], ranked[..]);
+  #assert n_empty_q == 6 && ranked[0].index == 4 && ranked[0].score == 0 && ranked[1].index == 5;
+  // Top-3, Top-1, and Top-0 slices
+  top3: [3] FuzzyRanked;
+  #assert fuzzy_rank_items(items[..], "ab", FuzzyCaseMode.smart, scratch[..], top3[..]) == 3;
+  #assert top3[0].index == 3 && top3[1].index == 1 && top3[2].index == 2;
+  #assert fuzzy_rank_items(items[..], "ab", FuzzyCaseMode.smart, scratch[..], top3[0..<1]) == 1 && top3[0].index == 3;
+  #assert fuzzy_rank_items(items[..], "ab", FuzzyCaseMode.smart, scratch[..], top3[0..<0]) == 0;
+
+  // Exact 1024-byte candidate succeeds in fuzzy_rank_items; 1025-byte fails
+  ok_1024 := [1] string.[cast(string) big_hay[0..<1024]];
+  #assert fuzzy_rank_items(ok_1024[..], "'a", FuzzyCaseMode.smart, scratch[0..<0], ranked[..]) == 1;
+  #assert fuzzy_rank_items(items[..], q17, FuzzyCaseMode.smart, scratch[..], ranked[..]) == FUZZY_RANK_ERR;
+  #assert fuzzy_rank_items(items[..], "ab", FuzzyCaseMode.smart, scratch[0..<23], ranked[..]) == FUZZY_RANK_ERR;
+  #assert fuzzy_rank_items(items[..], "ab", FuzzyCaseMode.smart, scratch[0..<24], ranked[..]) == 5;
+  bad_items := [1] string.[cast(string) big_hay[..]];
+  #assert fuzzy_rank_items(bad_items[..], "'a", FuzzyCaseMode.smart, scratch[..], ranked[..]) == FUZZY_RANK_ERR;
+}
+
+#test "C11 and Wasm flat-buffer #export_c procedures and validation guards" {
+  scratch: [128] s32;
+  pos: [4] s32;
+
+  hay := [9] u8.['s', 'r', 'c', '/', 'F', 'o', 'o', '.', 'c'];
+  ndl := [3] u8.['f', 'o', 'o'];
+  qry := [8] u8.['^', 's', 'r', 'c', ' ', 'f', 'o', 'o'];
+
+  // Exercise case_mode == 0 (smart), 1 (sensitive), 2 (insensitive), and 3 (invalid) on all #export_c functions
+  #assert fuzzy_c_score(hay[..], ndl[..], FUZZY_CASE_SMART, scratch[..]) == 74;
+  #assert fuzzy_c_score(hay[..], ndl[..], FUZZY_CASE_SENSITIVE, scratch[..]) == FUZZY_NO_MATCH;
+  #assert fuzzy_c_score(hay[..], ndl[..], FUZZY_CASE_INSENSITIVE, scratch[..]) == 74;
+  #assert fuzzy_c_score(hay[..], ndl[..], 3, scratch[..]) == FUZZY_ERR_LIMIT;
+
+  #assert fuzzy_c_match_positions(hay[..], ndl[..], FUZZY_CASE_INSENSITIVE, scratch[..], pos[0..<3]) == 74;
+  #assert pos[0] == 4 && pos[1] == 5 && pos[2] == 6;
+  #assert fuzzy_c_match_positions(hay[..], ndl[..], 3, scratch[..], pos[..]) == FUZZY_ERR_LIMIT;
+
+  #assert fuzzy_c_query_score(hay[..], qry[..], FUZZY_CASE_INSENSITIVE, scratch[..]) > 0;
+  #assert fuzzy_c_query_score(hay[..], qry[..], 3, scratch[..]) == FUZZY_ERR_LIMIT;
+
+  // Packed flat candidate buffer with strictly ascending scores so every insertion shifts all prior slots:
+  //   0: offset 0,  len 0 ("")         -> empty 0-byte candidate (no match for "ab")
+  //   1: offset 0,  len 5 ("a___b")    -> score 47, len 5
+  //   2: offset 5,  len 7 ("xxxx_ab")  -> score 48, len 7
+  //   3: offset 12, len 5 ("xx_ab")    -> score 48, len 5 (beats 2 by len)
+  //   4: offset 17, len 7 ("AB_LONG")  -> score 52, len 7 (matched via INSENSITIVE)
+  //   5: offset 24, len 5 ("axxxb")    -> score 39, len 5 (dropped when Top-3 is full!)
+  packed := [29] u8.[
+    'a', '_', '_', '_', 'b',
+    'x', 'x', 'x', 'x', '_', 'a', 'b',
+    'x', 'x', '_', 'a', 'b',
+    'A', 'B', '_', 'L', 'O', 'N', 'G',
+    'a', 'x', 'x', 'x', 'b',
+  ];
+  offs := [6] s32.[0, 0, 5, 12, 17, 24];
+  lens := [6] s32.[0, 5, 7, 5, 7, 5];
+  q_Ab := [2] u8.['A', 'b'];
+
+  out_idx: [6] s32;
+  out_sc: [6] s32;
+  n_c := fuzzy_rank_flat(packed[..], offs[..], lens[..], q_Ab[..], FUZZY_CASE_INSENSITIVE, scratch[..], out_idx[..], out_sc[..]);
+  #assert n_c == 5;
+  #assert out_idx[0] == 4 && out_sc[0] == 52;
+  #assert out_idx[1] == 3 && out_sc[1] == 48;
+  #assert out_idx[2] == 2 && out_sc[2] == 48;
+  #assert out_idx[3] == 1 && out_sc[3] == 47;
+  #assert out_idx[4] == 5 && out_sc[4] == 39;
+
+  // Top-3 (shifts across 3 slots when index 4 arrives after 1, 2, 3!), Top-1, and Top-0
+  #assert fuzzy_rank_flat(packed[..], offs[..], lens[..], q_Ab[..], FUZZY_CASE_INSENSITIVE, scratch[..], out_idx[0..<3], out_sc[0..<3]) == 3;
+  #assert out_idx[0] == 4 && out_sc[0] == 52;
+  #assert out_idx[1] == 3 && out_sc[1] == 48;
+  #assert out_idx[2] == 2 && out_sc[2] == 48;
+  #assert fuzzy_rank_flat(packed[..], offs[..], lens[..], q_Ab[..], FUZZY_CASE_INSENSITIVE, scratch[..], out_idx[0..<1], out_sc[0..<1]) == 1 && out_idx[0] == 4;
+  #assert fuzzy_rank_flat(packed[..], offs[..], lens[..], q_Ab[..], FUZZY_CASE_INSENSITIVE, scratch[..], out_idx[0..<0], out_sc[0..<0]) == 0;
+
+  // Validation guards on flat buffers (bad mode, mismatched outputs, mismatched offsets/lens, bad query, OOB, 1024 vs 1025)
+  #assert fuzzy_rank_flat(packed[..], offs[..], lens[..], q_Ab[..], 3, scratch[..], out_idx[..], out_sc[..]) == -1;
+  #assert fuzzy_rank_flat(packed[..], offs[..], lens[..], q_Ab[..], 0, scratch[..], out_idx[0..<2], out_sc[0..<3]) == -1;
+  #assert fuzzy_rank_flat(packed[..], offs[0..<3], lens[..], q_Ab[..], 0, scratch[..], out_idx[..], out_sc[..]) == -1;
+
+  q17_bytes := [33] u8.[
+    'a', ' ', 'a', ' ', 'a', ' ', 'a', ' ', 'a', ' ', 'a', ' ', 'a', ' ', 'a', ' ',
+    'a', ' ', 'a', ' ', 'a', ' ', 'a', ' ', 'a', ' ', 'a', ' ', 'a', ' ', 'a', ' ', 'a',
+  ];
+  #assert fuzzy_rank_flat(packed[..], offs[..], lens[..], q17_bytes[..], 0, scratch[..], out_idx[..], out_sc[..]) == -1;
+
+  bad_off_neg := [1] s32.[-1];
+  bad_len_ok := [1] s32.[1];
+  #assert fuzzy_rank_flat(packed[..], bad_off_neg[..], bad_len_ok[..], q_Ab[..], 0, scratch[..], out_idx[..], out_sc[..]) == -1;
+
+  bad_off_ok := [1] s32.[0];
+  bad_len_neg := [1] s32.[-1];
+  #assert fuzzy_rank_flat(packed[..], bad_off_ok[..], bad_len_neg[..], q_Ab[..], 0, scratch[..], out_idx[..], out_sc[..]) == -1;
+
+  oob_off := [1] s32.[26];
+  oob_len := [1] s32.[4];
+  #assert fuzzy_rank_flat(packed[..], oob_off[..], oob_len[..], q_Ab[..], 0, scratch[..], out_idx[..], out_sc[..]) == -1;
+  exact_end_off := [1] s32.[25];
+  #assert fuzzy_rank_flat(packed[..], exact_end_off[..], oob_len[..], q_Ab[..], 0, scratch[..], out_idx[..], out_sc[..]) == 0;
+
+  // Scratch refusal (needs 2 * 7 = 14 for max len 7) and 1024 vs 1025 candidate len
+  #assert fuzzy_rank_flat(packed[..], offs[..], lens[..], q_Ab[..], 2, scratch[0..<13], out_idx[..], out_sc[..]) == -1;
+  #assert fuzzy_rank_flat(packed[..], offs[..], lens[..], q_Ab[..], 2, scratch[0..<14], out_idx[..], out_sc[..]) == 5;
+
+  big_buf: [1025] u8;
+  for i: 0..<1025 { big_buf[i] = 'a'; }
+  big_off := [1] s32.[0];
+  ok_len1024 := [1] s32.[1024];
+  bad_len1025 := [1] s32.[1025];
+  big_s: [FUZZY_SCORE_SCRATCH + 4] s32;
+  #assert fuzzy_rank_flat(big_buf[..], big_off[..], ok_len1024[..], q_Ab[0..<0], 0, big_s[..], out_idx[..], out_sc[..]) == 1;
+  #assert fuzzy_rank_flat(big_buf[..], big_off[..], bad_len1025[..], q_Ab[0..<0], 0, big_s[..], out_idx[..], out_sc[..]) == -1;
+}

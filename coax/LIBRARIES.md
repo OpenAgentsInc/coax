@@ -17,6 +17,8 @@ and [network notes](lib/net/README.md) describe the larger systems.
 | --- | --- | --- |
 | [`coax.sequence`](lib/sequence.coax): `swap`, `reverse` | Small generic procedures over caller-owned mutable views; used by the Metaverse's pass formatting and Psionic's HTTP buffer rotation | Generated C; no platform shim |
 | [`coax.bounded`](lib/bounded.coax): `Bounded`, `bounded_push`, `bounded_pop`, `bounded_get`, `bounded_set`, `bounded_clear`, `bounded_view`, `bounded_full` | Fixed-capacity storage with explicit refusal, in caller-owned storage; used by Psionic's model registry and the Metaverse's fairy-forest blooms | Generated C; no platform shim |
+| [`coax.fuzzy`](lib/fuzzy/fuzzy.coax): `FuzzyCaseMode`, `FuzzyWindow`, `FuzzyRanked`, `fuzzy_score`, `fuzzy_match_positions`, `fuzzy_query_score`, `fuzzy_rank_items`, `fuzzy_rank_flat`, `fuzzy_c_score`, `fuzzy_c_match_positions`, `fuzzy_c_query_score` | Zero-allocation `#authority` Smith-Waterman subsequence matcher, optimal match-index extractor, and `fzf`-compatible multi-term ranker over caller-owned scratch and flat buffers | Generated C (`#export_c` for C11 and `wasm32`); no platform shim |
+| [`coax.sim.fault`](lib/sim/fault.coax): `FaultSchedule`, `fault_init`, `fault_reset_for_step`, `fault_step`, `fault_budget_take`, `fault_exhausted`, `fault_next_sweep_step` | Zero-allocation `#authority` deterministic step-counter fault injector and resource-budget deadline harness (Roadmap `R19`) | Generated C (`#export_c` for C11 and `wasm32`); no platform shim |
 | [`verse.hud`](../metaverse/worlds/hud.coax): the listed module exports | Shared CPU HUD geometry, used by native and Coax Native Web consumers | Generated C and the host's ordinary C/math libraries; no HUD-specific shim |
 | [URI syntax](lib/net/uri.coax) and [WebSocket framing](lib/net/ws.coax): `uri_parse`, `ws_frame_write`, `ws_frame_read` | Pure bounded protocol pieces; transport and authentication are separate consumers | Generated C; WebSocket's loaded SHA-1 source is included; no socket/TLS shim for these functions |
 | [Tool JSON](lib/json/json.coax): selected `jv_*` reads and `jo_*` writes | Caller-owned node tree and output buffer, used by Coax tools | Generated C; no platform shim |
@@ -253,6 +255,107 @@ Native callers own pointer validity, actual extents and lifetime through
 the synchronous call. Its existing tensor gate covers finite-data,
 capacity, alias and spare-tail cases. The chapter 26 recipe deliberately
 uses only metadata and scalar prediction, requiring no such observation.
+
+## Subsequence fuzzy matching and multi-term ranking
+
+**Maturity and targets:** `#authority` standard library module (`coax.fuzzy`) in
+[`lib/fuzzy/fuzzy.coax`](lib/fuzzy/fuzzy.coax), qualified for native C11 (`-O0`,
+`-O2`, ASan/UBSan) and `wasm32-wasip1` (`-O0`, `-O2`). It supplies no GPU
+implementation.
+**Verification:** `coax/bin/coax test coax/lib/fuzzy/fuzzy.coax --library`,
+`coax/bin/coax mutate coax/lib/fuzzy/fuzzy.coax --library` (zero surviving
+mutants), and `python3 coax/tests/fuzzy_sim_abi.py` (native C11 and `wasm32`
+lockstep).
+
+Load `lib/fuzzy/fuzzy.coax` for Coax string/view callers or emit a standalone C
+unit and header with `coax/bin/coax c coax/lib/fuzzy/fuzzy.coax --library --header fuzzy.h`.
+Nothing is allocated on the heap or retained after a call returns; callers own
+all input bytes, `[] s32` DP scratch slices, and output slices.
+
+Capacities and sentinels:
+- `FUZZY_MAX_NEEDLE` (`128`) bytes per needle or stripped query term,
+  `FUZZY_MAX_HAY` (`1024`) bytes per candidate haystack, and `FUZZY_MAX_TERMS`
+  (`16`) active terms per whitespace-separated query.
+- `fuzzy_score_scratch_len(hay_len, needle_len)` returns `2 * hay_len` (`0` for
+  an empty needle, `-1` outside bounds), bounded above by `FUZZY_SCORE_SCRATCH`
+  (`2048` `s32` elements).
+- `fuzzy_pos_scratch_len(hay_len, needle_len)` returns `(needle_len + 1) * hay_len`
+  (`0` for an empty needle, `-1` outside bounds), bounded above by
+  `FUZZY_POS_SCRATCH` (`132096` `s32` elements).
+- `FUZZY_NO_MATCH` (`-1000000000`) marks a valid input that did not match;
+  `FUZZY_ERR_LIMIT` (`-1000000001`) marks an oversized input, short scratch or
+  output slice, or out-of-range `case_mode` byte. Batch rankers return
+  `FUZZY_RANK_ERR` (`-1`) on invalid inputs and `0..=out.count` written matches
+  on success.
+
+Case modes (`FuzzyCaseMode :: enum u8 { smart; sensitive; insensitive; }`, C/Wasm
+bytes `FUZZY_CASE_SMART = 0`, `FUZZY_CASE_SENSITIVE = 1`,
+`FUZZY_CASE_INSENSITIVE = 2`) fold ASCII `'A'..'Z'` to lowercase; `smart` folds
+case per needle/term only when that needle/term contains no ASCII uppercase
+bytes.
+
+`fuzzy_prefilter_window` runs a lossless two-pass subsequence prefilter (forward
+scan to earliest valid start, backward scan from haystack end to latest valid
+end) before Gotoh affine-gap Smith-Waterman DP scoring: base match `+16`,
+consecutive run `+8`, prefix index `0` `+12` > `/` path separator `+10` >
+`_`/`-`/`.`/ASCII whitespace `+8` > ASCII `camelCase` transition `+6`, and
+internal gap of `g >= 1` skipped bytes `-(3 + (g - 1))`. `fuzzy_match_positions`
+writes strictly increasing matched byte offsets (`needle.count` entries) into a
+caller-owned `[] int` slice, breaking score ties co-lexicographically; non-match
+or refusal leaves the caller's `positions` slice untouched.
+
+`fuzzy_query_score` and `fuzzy_rank_items` evaluate whitespace-separated `fzf`
+queries where every positive term must match (scores sum), supporting fuzzy
+terms, `'exact` substrings, `^prefix`, `suffix$`, `^whole$`, `!neg-exact` (plus
+`!^prefix`, `!suffix$`, `!^whole$`), and `!'neg-fuzzy`. Candidates rank by
+`(score desc, candidate byte length asc, original index asc)` with exact Top-K
+retention when `out_ranked.count` is smaller than the total match count.
+
+For C11 and WebAssembly hosts (where Coax `E0369` reserves the `coax_` symbol
+prefix for compiler runtime intrinsics), `#export_c` exposes flat-buffer
+entrypoints `fuzzy_c_score`, `fuzzy_c_match_positions`, `fuzzy_c_query_score`,
+and `fuzzy_rank_flat(hay_buf, hay_offsets, hay_lengths, query, case_mode, scratch, out_indices, out_scores)`
+over packed `uint8_t` bytes and `int32_t` offset/length/output slices with zero
+pointer-struct array marshaling.
+
+## Deterministic fault-schedule and budget harness
+
+**Maturity and targets:** `#authority` standard library module (`coax.sim.fault`,
+Roadmap `R19`) in [`lib/sim/fault.coax`](lib/sim/fault.coax), qualified for
+native C11 (`-O0`, `-O2`, ASan/UBSan) and `wasm32-wasip1` (`-O0`, `-O2`).
+**Verification:** `coax/bin/coax test coax/lib/sim/fault.coax --library`,
+`coax/bin/coax mutate coax/lib/sim/fault.coax --library` (zero surviving
+mutants), and `python3 coax/tests/fuzzy_sim_abi.py`.
+
+Declare `sched: [1] FaultSchedule` in caller-owned storage and pass `sched[..]`
+to the `#export_c` procedures `fault_init`, `fault_reset_for_step`, `fault_step`,
+`fault_budget_take`, `fault_exhausted`, and `fault_next_sweep_step`. All six
+fields of `FaultSchedule` (`fail_at_step`, `fault_code`, `budget_limit`,
+`budget_used`, `step_count`, `triggered_count`) are 64-bit `int` (`int64_t`)
+values with identical 48-byte layout across LP64 C11 and `wasm32`.
+
+`fault_init(sched, fail_at_step, fault_code, budget_limit)` zeroes counters and
+refuses (`false`, mutating nothing) when `sched` is empty, `fail_at_step < 0`,
+or `fail_at_step >= 1` with `fault_code == 0`. `fail_at_step == 0` disables step
+faults so a baseline dry run can record `observed := sched[0].step_count` and
+`sched[0].budget_used`. `fault_step(sched)` advances `step_count` (up to
+`FAULT_MAX_UNITS`, refusing invalid/corrupted state with `FAULT_ERR_INVALID = -1`);
+when `step_count == fail_at_step`, it increments `triggered_count` and returns
+`fault_code`, else `FAULT_OK` (`0`).
+
+`fault_budget_take(sched, amount)` admits `amount >= 0` up to `FAULT_MAX_UNITS`
+when `budget_limit < 0` (`FAULT_UNLIMITED = -1`) or up to
+`budget_limit - budget_used` when `budget_limit >= 0`, refusing negative or
+excess takes (`false`) without signed overflow or mutating `budget_used`.
+`fault_exhausted(sched)` returns `true` when `sched` is empty, `triggered_count > 0`,
+or a non-negative `budget_limit` has `budget_used >= budget_limit`.
+
+`fault_next_sweep_step(sched, observed_steps)` iterates `fail_at_step` across
+`1..=observed_steps` via `fault_reset_for_step` (preserving `fault_code` and
+`budget_limit` while clearing per-run counters), then resets `fail_at_step` back
+to `0` and returns `false` when the sweep finishes—enabling `#test` and `#forall`
+suites to pair `FaultSchedule` with `#transaction` and verify clean rollback at
+every step `1..N`.
 
 ## Verification and adding a consumer
 
